@@ -291,4 +291,12 @@ final class StageXml {
     }
     return new StageGraph.Vector(values[0], values[1], values[2]);
   }
+
+  static int[] intPair(StageNode element, String name, String errorMessage) {
+    var parts = components(required(element, name));
+    if (parts.length != 2 || parts[0] != (int) parts[0] || parts[1] != (int) parts[1]) {
+      throw new IllegalArgumentException(errorMessage);
+    }
+    return new int[] {(int) parts[0], (int) parts[1]};
+  }
 }
