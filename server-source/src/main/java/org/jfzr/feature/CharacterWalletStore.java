@@ -69,8 +69,8 @@ final class CharacterWalletStore {
         return rows.next() ? rows.getLong(1) : 0L;
       }
     } catch (Exception currentFailure) {
-      FeatureDb.log.warn("[gold] \u8bfb\u53d6\u5931\u8d25: {}", currentFailure.getMessage());
-      return 0L;
+      throw new IllegalStateException(
+          "\u8bfb\u53d6\u91d1\u5e01\u5931\u8d25: " + goldId, currentFailure);
     }
   }
 }
