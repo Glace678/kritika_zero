@@ -67,70 +67,83 @@ public final class SoloProgressionPolicy {
       return result;
     }
 
-    // Journal positions delimit mode switches. A vanilla-era quest must never earn a deferred solo
-    // bonus.
-    long floor;
+    // Journal positions delimit mode switches. A vanilla-era completion never earns this bonus.
+    long floor = epochFloor(connection);
+    long last = Math.max(floor, questCursor(connection, role, floor));
+    QuestCompletion next = nextCompletion(connection, role, last);
+    if (next == null) {
+      return result;
+    }
+    int percent = questPercent(next.category(), tuning);
+    if (percent > 0 && next.level() > 0) {
+      long ref = CharacterProgressionDao.required(connection, Math.min(level, next.level()));
+      result += Math.min(needed, ref) * percent / (100L * launch);
+    }
+    advanceQuestCursor(connection, role, next.event());
+    return result;
+  }
+
+  private static long epochFloor(Connection connection) throws SQLException {
     try (var statement = connection.createStatement();
-        var currentRows =
-            statement.executeQuery("SELECT floor_event FROM solo_track3_epoch WHERE id=1")) {
-      if (!currentRows.next()) {
+        var rows = statement.executeQuery("SELECT floor_event FROM solo_track3_epoch WHERE id=1")) {
+      if (!rows.next()) {
         throw new SQLException("Missing solo XP epoch");
       }
-      floor = currentRows.getLong(1);
+      return rows.getLong(1);
     }
-    long last = floor;
-    try (var findSoloQuestCursor =
-        connection.prepareStatement(
-            "SELECT last_event FROM solo_quest_cursor WHERE character_id=?")) {
-      findSoloQuestCursor.setLong(1, role);
-      try (var localRows = findSoloQuestCursor.executeQuery()) {
-        if (localRows.next()) {
-          last = Math.max(last, localRows.getLong(1));
-        }
+  }
+
+  private static long questCursor(Connection connection, long role, long absent) throws SQLException {
+    try (var query = connection.prepareStatement(
+        "SELECT last_event FROM solo_quest_cursor WHERE character_id=?")) {
+      query.setLong(1, role);
+      try (var rows = query.executeQuery()) {
+        return rows.next() ? rows.getLong(1) : absent;
       }
     }
-    String sql =
-        """
-      SELECT e.rowid,q.category,q.level FROM character_exp_event e LEFT JOIN quest_rule_definition q
-      ON q.quest_id=substr(e.event_key,7,instr(substr(e.event_key,7),':')-1)
-      WHERE e.character_id=? AND e.source='quest' AND e.rowid>? ORDER BY e.rowid LIMIT 1
-      """;
-    try (var currentStatement = connection.prepareStatement(sql)) {
-      currentStatement.setLong(1, role);
-      currentStatement.setLong(2, last);
-      try (var rows2 = currentStatement.executeQuery()) {
-        if (!rows2.next()) {
-          return result;
-        }
+  }
 
-        last = rows2.getLong(1);
-        String category = rows2.getString(2);
-        int qlevel = rows2.getInt(3);
-        int percent;
-        if ("MAIN".equals(category)) {
-          percent = tuning.mainPercent();
-        } else {
-          if ("SIDE".equals(category) || "SUB".equals(category)) {
-            percent = tuning.sidePercent();
-          } else {
-            percent = 0;
-          }
-        }
+  private record QuestCompletion(long event, String category, int level) {}
 
-        if (percent > 0 && qlevel > 0) {
-          long ref = CharacterProgressionDao.required(connection, Math.min(level, qlevel));
-          result += Math.min(needed, ref) * percent / (100L * launch);
-        }
+  private static QuestCompletion nextCompletion(Connection connection, long role, long last)
+      throws SQLException {
+    String sql = """
+        SELECT e.rowid,q.category,q.level FROM character_exp_event e LEFT JOIN quest_rule_definition q
+        ON q.quest_id=substr(e.event_key,7,instr(substr(e.event_key,7),':')-1)
+        WHERE e.character_id=? AND e.source='quest' AND e.rowid>? ORDER BY e.rowid LIMIT 1
+        """;
+    try (var query = connection.prepareStatement(sql)) {
+      query.setLong(1, role);
+      query.setLong(2, last);
+      try (var rows = query.executeQuery()) {
+        return rows.next() ? new QuestCompletion(rows.getLong(1), rows.getString(2), rows.getInt(3)) : null;
       }
     }
-    try (var insertSoloQuestCursor =
-        connection.prepareStatement(
-            "INSERT INTO solo_quest_cursor(character_id,last_event) VALUES(?,?) ON CONFLICT(character_id) DO UPDATE SET last_event=excluded.last_event")) {
-      insertSoloQuestCursor.setLong(1, role);
-      insertSoloQuestCursor.setLong(2, last);
-      insertSoloQuestCursor.executeUpdate();
+  }
+
+  private static int questPercent(String category, WorldTuning tuning) {
+    if ("MAIN".equals(category)) {
+      return tuning.mainPercent();
     }
-    return result;
+    if ("SIDE".equals(category) || "SUB".equals(category)) {
+      return tuning.sidePercent();
+    }
+    return 0;
+  }
+
+  private static void advanceQuestCursor(Connection connection, long role, long event)
+      throws SQLException {
+    String sql = """
+        INSERT INTO solo_quest_cursor(character_id,last_event) VALUES(?,?)
+        ON CONFLICT(character_id) DO UPDATE SET last_event=excluded.last_event
+        """;
+    try (var insert = connection.prepareStatement(sql)) {
+      insert.setLong(1, role);
+      insert.setLong(2, event);
+      if (insert.executeUpdate() != 1 || questCursor(connection, role, Long.MIN_VALUE) != event) {
+        throw new SQLException("Solo quest XP cursor was not persisted");
+      }
+    }
   }
 
   /**

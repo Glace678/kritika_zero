@@ -228,6 +228,70 @@ public final class Phase19ProgressionProof {
     System.out.println("XP_IGNORED_RECEIPT rollback grant/level/trigger, retry exactly 32 XP, replay zero");
   }
 
+  private static void questCursorFailure(Path file, String mode) throws Exception {
+    need(!Files.exists(file), "refuse an existing database");
+    var solo = new org.jfzr.balance.SoloBalance(true, 0, 0, 0, 1, 150, 0);
+    try (var store = new Database(file.toString(), solo)) {
+      try (var connection = store.open()) {
+        schema(connection);
+        monsterRows(connection);
+        org.jfzr.balance.SoloProgressionPolicy.init(connection, true);
+      }
+      seedOwnedSoloQuest(store, mode);
+      NpcClassifier.bindSources(file.getParent().toString(), store);
+      var dao = new MonsterExperienceDao(store);
+      setSql(store, cursorTrigger(mode));
+      dbRejected(() -> dao.death(7, "ordinary", "on", "room", 99, "base", 0, false),
+          "Solo quest XP cursor was not persisted");
+      long initial = mode.equals("update") ? 1 : 0;
+      need(count(store, "SELECT COUNT(*) FROM solo_quest_cursor WHERE character_id=7") == initial,
+          "cursor fault left a row");
+      need(count(store, "SELECT COUNT(*) FROM character_exp_event") == 1, "partial grant event");
+      need(count(store, "SELECT COUNT(*) FROM monster_exp_death") == 0, "partial death receipt");
+      need(count(store, "SELECT exp FROM game_character WHERE id=7") == 0, "partial XP or trigger mutation");
+      setSql(store, "DROP TRIGGER cursor_fault");
+      pay(dao, 99, "on", "base", 0, false, 1532, "GRANTED");
+      pay(dao, 100, "on", "base", 0, false, 32, "GRANTED");
+      need(count(store, "SELECT last_event FROM solo_quest_cursor WHERE character_id=7") == 1,
+          "quest cursor did not advance");
+      need(count(store, "SELECT sum(amount) FROM character_exp_event") == 1564,
+          "quest XP was repeated or lost");
+      need(count(store, "SELECT last_event FROM solo_quest_cursor WHERE character_id=8") == 123,
+          "unrelated synthetic character cursor changed");
+    } finally {
+      NpcClassifier.bindSources(file.getParent().toString(), null);
+    }
+    System.out.println("SOLO_CURSOR " + mode + " full rollback; actual death retry 1532, next 32, replay 0");
+  }
+
+  private static void seedOwnedSoloQuest(Database store, String mode) throws Exception {
+    setSql(store, "UPDATE character_exp_curve SET required_exp=required_exp*1000");
+    setSql(store, "CREATE TABLE quest_rule_definition(quest_id PRIMARY KEY,category,level)");
+    setSql(store, "INSERT INTO quest_rule_definition VALUES('owned','MAIN',1)");
+    setSql(store, "INSERT INTO character_exp_event(character_id,event_key,amount,source) "
+        + "VALUES(7,'quest:owned:submit',0,'quest')");
+    setSql(store, "INSERT INTO solo_quest_cursor VALUES(8,123)");
+    if (mode.equals("update")) {
+      setSql(store, "INSERT INTO solo_quest_cursor VALUES(7,0)");
+    }
+  }
+
+  private static String cursorTrigger(String mode) {
+    String prefix = "CREATE TRIGGER cursor_fault ";
+    String action = switch (mode) {
+      case "insert" -> "BEFORE INSERT ON solo_quest_cursor WHEN NEW.character_id=7 BEGIN "
+          + "UPDATE game_character SET exp=999 WHERE id=7; SELECT RAISE(IGNORE); END";
+      case "update" -> "BEFORE UPDATE ON solo_quest_cursor WHEN NEW.character_id=7 BEGIN "
+          + "UPDATE game_character SET exp=999 WHERE id=7; SELECT RAISE(IGNORE); END";
+      case "deleted" -> "AFTER INSERT ON solo_quest_cursor WHEN NEW.character_id=7 BEGIN "
+          + "DELETE FROM solo_quest_cursor WHERE character_id=7; END";
+      case "rewritten" -> "AFTER INSERT ON solo_quest_cursor WHEN NEW.character_id=7 BEGIN "
+          + "UPDATE solo_quest_cursor SET last_event=0 WHERE character_id=7; END";
+      default -> throw new IllegalArgumentException(mode);
+    };
+    return prefix + action;
+  }
+
   private static void growthRules(Connection db) throws Exception {
     try (var statement = db.createStatement()) {
       statement.execute("INSERT INTO SkillPointPerLevelInfo VALUES(2,'(3,5)',7,'SkillPointInfo','1')");
@@ -246,6 +310,10 @@ public final class Phase19ProgressionProof {
   }
 
   public static void main(String[] args) throws Exception {
+    if (args.length == 3 && args[0].equals("--solo-cursor")) {
+      questCursorFailure(Path.of(args[1]), args[2]);
+      return;
+    }
     if (args.length == 2 && args[0].equals("--ignored-death")) {
       ignoredDeath(Path.of(args[1]));
       return;
