@@ -13,6 +13,8 @@ import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.Statement;
+import java.sql.SQLException;
+import java.util.HashSet;
 import org.jfzr.data.dao.QuestRulesDao;
 import org.jfzr.world.quest.QuestReferenceIndex;
 import org.slf4j.Logger;
@@ -41,9 +43,13 @@ public final class QuestRulesMigration {
         if (!seeded || Files.exists(source.resolve("QuestList.xml"))) {
           QuestCatalogMigration.reconcile(source, connection, seeded);
         }
-        if (!seeded) {
+        if (!seeded || Files.isRegularFile(source.resolve("QuestRewardByLevel.xml"))) {
           importRewardCurve(source, connection);
+        }
+        if (!seeded || Files.isRegularFile(source.resolve("QuestSetting.xml"))) {
           importLimit(source, connection);
+        }
+        if (!seeded) {
           QuestCatalogMigration.mark(connection, LEGACY_KEY, "QuestList enabled canonical definitions");
         }
         connection.commit();
@@ -80,6 +86,7 @@ public final class QuestRulesMigration {
         statement.execute(item);
       }
     }
+    requireSetting(connection, "quest.batch_main_level_gap");
   }
 
   private static void importLimit(Path source, Connection connection) throws Exception {
@@ -88,28 +95,68 @@ public final class QuestRulesMigration {
     if (Integer.parseInt(limit) <= 0) {
       throw new IllegalArgumentException("Invalid MaximumNumberOfAcceptedQuests");
     }
+    if (hasSetting(connection, "quest.max_accepted")) {
+      return;
+    }
     try (var setting = connection.prepareStatement("INSERT OR IGNORE INTO gameplay_setting VALUES(?,?,?)")) {
       setting.setString(1, "quest.max_accepted");
       setting.setString(2, limit);
       setting.setString(3, "QuestSetting.xml");
       setting.executeUpdate();
     }
+    requireSetting(connection, "quest.max_accepted");
+  }
+
+  private static boolean hasSetting(Connection connection, String key) throws SQLException {
+    try (var query = connection.prepareStatement("SELECT 1 FROM gameplay_setting WHERE key=?")) {
+      query.setString(1, key);
+      try (var row = query.executeQuery()) {
+        return row.next();
+      }
+    }
+  }
+
+  private static void requireSetting(Connection connection, String key) throws SQLException {
+    if (!hasSetting(connection, key)) {
+      throw new SQLException("Quest setting was not stored: " + key);
+    }
+  }
+
+  private static HashSet<Integer> installedLevels(Connection connection) throws SQLException {
+    var levels = new HashSet<Integer>();
+    try (var query = connection.createStatement();
+        var rows = query.executeQuery("SELECT level FROM quest_reward_by_level")) {
+      while (rows.next()) {
+        levels.add(rows.getInt(1));
+      }
+    }
+    return levels;
   }
 
   private static void importRewardCurve(Path root, Connection connection) throws Exception {
     var document = QuestRulesDao.document(root.resolve("QuestRewardByLevel.xml"));
     var rewards = (Element) document.getElementsByTagName("Rewards").item(0);
+    var installed = installedLevels(connection);
+    var expected = new HashSet<Integer>();
     try (PreparedStatement insert =
         connection.prepareStatement("INSERT OR IGNORE INTO quest_reward_by_level VALUES(?,?,?,?)")) {
       for (var row : QuestRulesDao.read(rewards).children()) {
+        int level = Integer.parseInt(row.value("key"));
+        expected.add(level);
+        if (!installed.add(level)) {
+          continue;
+        }
         var reward = row.child("value");
-        insert.setInt(1, Integer.parseInt(row.value("key")));
+        insert.setInt(1, level);
         insert.setLong(2, reward.number("Exp", 0L));
         insert.setLong(3, reward.number("Gold", 0L));
         insert.setString(4, "QuestRewardByLevel.xml");
         insert.addBatch();
       }
       insert.executeBatch();
+    }
+    if (!installedLevels(connection).containsAll(expected)) {
+      throw new SQLException("Quest reward curve import incomplete");
     }
   }
 }
