@@ -393,7 +393,58 @@ public final class QuestListMembershipRegression {
     }
   }
 
+  private static void licenseWrites(String mode) throws Exception {
+    try (var db = java.sql.DriverManager.getConnection("jdbc:sqlite::memory:");
+        var sql = db.createStatement()) {
+      sql.execute("CREATE TABLE character_stage_license(character_id INTEGER, stage_id TEXT, difficulty TEXT,"
+          + " oid INTEGER UNIQUE, license_type INTEGER, source TEXT,"
+          + " PRIMARY KEY(character_id,stage_id,difficulty))");
+      sql.execute("INSERT INTO character_stage_license VALUES(1,'Old','NORMAL',1,0,'before'),"
+          + "(1,'Old','HARD',2,0,'before'),(2,'Old','NORMAL',3,0,'other')");
+      var rule = new QuestRulesDao.Rule("OwnedQuest", "MAIN", 1, QuestRulesDao.parse("""
+          <Quest><CompleteReward><LicensesToGive><item type="pair"><key value="New"/>
+          <value value="NORMAL"/></item></LicensesToGive>
+          <LicensesToRemove><item value="Old"/></LicensesToRemove></CompleteReward></Quest>
+          """));
+      String trigger = mode.equals("insert")
+          ? "BEFORE INSERT ON character_stage_license WHEN NEW.stage_id='New'"
+          : "BEFORE DELETE ON character_stage_license WHEN OLD.difficulty='HARD'";
+      sql.execute("CREATE TRIGGER ignore_license " + trigger + " BEGIN SELECT RAISE(IGNORE); END");
+      boolean refused = false;
+      sql.execute("BEGIN IMMEDIATE");
+      try {
+        QuestAcceptanceRules.grantLicenses(db, 1, rule, "COMPLETE");
+        sql.execute("COMMIT");
+      } catch (java.sql.SQLException failure) {
+        sql.execute("ROLLBACK");
+        refused = failure.getMessage().contains("Quest stage license was not");
+      }
+      long oldCount = QuestEligibilityRules.number(db, "SELECT COUNT(*) FROM character_stage_license WHERE character_id=1 AND stage_id='Old'");
+      long newCount = QuestEligibilityRules.number(db, "SELECT COUNT(*) FROM character_stage_license WHERE character_id=1 AND stage_id='New'");
+      System.out.printf("owned-license %s refused=%s previous=%d new=%d%n", mode, refused, oldCount, newCount);
+      if (!refused || oldCount != 2 || newCount != 0) {
+        throw new AssertionError("incomplete quest license reward was committed");
+      }
+      sql.execute("DROP TRIGGER ignore_license");
+      for (int repetition = 0; repetition < 2; repetition++) {
+        sql.execute("BEGIN IMMEDIATE");
+        QuestAcceptanceRules.grantLicenses(db, 1, rule, "COMPLETE");
+        sql.execute("COMMIT");
+      }
+      long count = QuestEligibilityRules.number(db, "SELECT COUNT(*) FROM character_stage_license");
+      if (count != 2 || QuestEligibilityRules.number(db,
+          "SELECT COUNT(*) FROM character_stage_license WHERE character_id=2 AND stage_id='Old'") != 1) {
+        throw new AssertionError("license retry or other owner changed");
+      }
+      System.out.println("PASS quest reward SQLite grant/remove rollback and replay");
+    }
+  }
+
   public static void main(String[] args) throws Exception {
+    if (args.length == 2 && args[0].equals("--license-writes")) {
+      licenseWrites(args[1]);
+      return;
+    }
     acceptanceOnly();
     if (args.length == 3 && args[1].equals("--schema-startup")) {
       freshSchema(Path.of(args[0]), args[2]);
