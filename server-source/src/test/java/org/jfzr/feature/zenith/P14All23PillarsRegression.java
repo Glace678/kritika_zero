@@ -146,9 +146,16 @@ public final class P14All23PillarsRegression {
       throw new AssertionError("Effect paths, order, mixed case, source count or duplicate handling changed");
     }
     verifyWideEffectReferences(fixture, stages.resolve("effects.xml"));
+    var allocator = java.lang.management.ManagementFactory.getPlatformMXBean(
+        com.sun.management.ThreadMXBean.class);
+    long allocationBefore = allocator == null ? -1 : allocator.getCurrentThreadAllocatedBytes();
     long begin = System.nanoTime();
     var real = ExplorationEffectCatalogService.scan(realRoot).summary();
     long elapsed = System.nanoTime() - begin;
+    if (allocationBefore >= 0) {
+      long allocated = allocator.getCurrentThreadAllocatedBytes() - allocationBefore;
+      System.out.println("P22_EFFECT_ALLOCATED_BYTES " + allocated);
+    }
     var digest = java.security.MessageDigest.getInstance("SHA-256");
     for (var binding : real.bindings()) {
       digest.update((binding.toString() + "\\n").getBytes(java.nio.charset.StandardCharsets.UTF_8));
