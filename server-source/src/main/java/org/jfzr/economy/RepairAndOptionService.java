@@ -149,11 +149,7 @@ public final class RepairAndOptionService {
           if (weapon) {
             expectedSlot = Wear.WEAPON_HIT;
           } else {
-            if (accessory) {
-              expectedSlot = Wear.ACCESSORY_HIT;
-            } else {
-              expectedSlot = Wear.ARMOR_HIT;
-            }
+            expectedSlot = accessory ? Wear.ACCESSORY_HIT : Wear.ARMOR_HIT;
           }
           if (event != (expectedSlot)) {
             throw new IllegalArgumentException("Invalid wear event");
@@ -169,12 +165,12 @@ public final class RepairAndOptionService {
                         case ARMOR_HIT -> armorWear;
                         case ACCESSORY_HIT -> accessoryWear;
                       });
-          EconomyTransaction.change(
-              connection,
-              "UPDATE character_inventory SET durability=? WHERE id=? AND character_id=?",
-              next,
-              instance,
-              owner);
+          if (EconomyTransaction.change(
+                  connection,
+                  "UPDATE character_inventory SET durability=? WHERE id=? AND character_id=?",
+                  next, instance, owner) != 1) {
+            throw new SQLException("Wear durability not persisted");
+          }
           return next;
         });
   }
@@ -192,23 +188,7 @@ public final class RepairAndOptionService {
     return EconomyTransaction.write(
         db,
         connection -> {
-          var items = new ArrayList<Gear>();
-          if (selected != null) {
-            items.add(one(connection, owner, selected));
-          } else {
-            String filter =
-                includeBag
-                    ? " AND CAST(i.EquipInfo_MaxDurability AS REAL)>0 ORDER BY v.id"
-                    : " AND e.slot IS NOT NULL AND CAST(i.EquipInfo_MaxDurability AS REAL)>0 ORDER BY v.id";
-            try (var statement = connection.prepareStatement(GEAR + filter)) {
-              statement.setLong(1, owner);
-              try (var rows = statement.executeQuery()) {
-                while (rows.next()) {
-                  items.add(gear(rows));
-                }
-              }
-            }
-          }
+          var items = repairItems(connection, owner, selected, includeBag);
           var changed = new ArrayList<Gear>();
           int fee = 0;
           for (var currentGear : items) {
@@ -234,6 +214,26 @@ public final class RepairAndOptionService {
           recordOrdinaryRepair(connection, owner, fee, wallet, selected);
           return new Repair(wallet, fee, List.copyOf(changed));
         });
+  }
+
+  private static List<Gear> repairItems(
+      Connection connection, long owner, Long selected, boolean includeBag) throws SQLException {
+    if (selected != null) {
+      return List.of(one(connection, owner, selected));
+    }
+    String filter = includeBag
+        ? " AND CAST(i.EquipInfo_MaxDurability AS REAL)>0 ORDER BY v.id"
+        : " AND e.slot IS NOT NULL AND CAST(i.EquipInfo_MaxDurability AS REAL)>0 ORDER BY v.id";
+    var items = new ArrayList<Gear>();
+    try (var statement = connection.prepareStatement(GEAR + filter)) {
+      statement.setLong(1, owner);
+      try (var rows = statement.executeQuery()) {
+        while (rows.next()) {
+          items.add(gear(rows));
+        }
+      }
+    }
+    return items;
   }
 
   private void recordOrdinaryRepair(
@@ -281,18 +281,13 @@ public final class RepairAndOptionService {
             fee = chargeIdentifyMaterials(connection, owner, currentGear, consumed);
           }
           long wallet = EconomyTransaction.gold(connection, owner, -(long) fee);
-          EconomyTransaction.change(
-              connection,
-              "DELETE FROM equipment_instance_status WHERE instance_id=? AND kind='STATUS' AND source=?",
-              currentGear.id,
-              SOURCE);
-          EquipmentIdentificationValues.save(connection, currentGear, rolled, details.stats());
-          EconomyTransaction.change(
-              connection,
-              "UPDATE character_inventory SET option_choice=? WHERE id=? AND character_id=?",
-              SOURCE,
-              currentGear.id,
-              owner);
+          EquipmentIdentificationValues.replace(connection, currentGear, rolled, details.stats());
+          if (EconomyTransaction.change(
+                  connection,
+                  "UPDATE character_inventory SET option_choice=? WHERE id=? AND character_id=?",
+                  SOURCE, currentGear.id, owner) != 1) {
+            throw new SQLException("Identification state not persisted");
+          }
           if (tab != null) {
             recordIdentifyGold(connection, owner, fee, wallet);
           }
@@ -312,26 +307,26 @@ public final class RepairAndOptionService {
   private static long equipmentInstance(
       Connection connection, long owner, long instance, Integer tab, Integer slot)
       throws SQLException {
-    long target = instance;
-    if (tab != null) {
-      try (var findCharacterInventory =
-          connection.prepareStatement(
-              "SELECT id FROM character_inventory WHERE character_id=? AND tab=? AND slot_index=? AND equipped=0")) {
-        findCharacterInventory.setLong(1, owner);
-        findCharacterInventory.setInt(2, tab);
-        findCharacterInventory.setInt(3, slot);
-        try (var rows = findCharacterInventory.executeQuery()) {
-          if (!rows.next()) {
-            throw new IllegalArgumentException("No equipment in bag position");
-          }
-          target = rows.getLong(1);
-          if (rows.next()) {
-            throw new IllegalArgumentException("Ambiguous bag location");
-          }
+    if (tab == null) {
+      return instance;
+    }
+    String sql = "SELECT id FROM character_inventory "
+        + "WHERE character_id=? AND tab=? AND slot_index=? AND equipped=0";
+    try (var find = connection.prepareStatement(sql)) {
+      find.setLong(1, owner);
+      find.setInt(2, tab);
+      find.setInt(3, slot);
+      try (var rows = find.executeQuery()) {
+        if (!rows.next()) {
+          throw new IllegalArgumentException("No equipment in bag position");
         }
+        long target = rows.getLong(1);
+        if (rows.next()) {
+          throw new IllegalArgumentException("Ambiguous bag location");
+        }
+        return target;
       }
     }
-    return target;
   }
 
   private Map<String, Double> rollOptions(

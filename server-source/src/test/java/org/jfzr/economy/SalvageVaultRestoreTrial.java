@@ -49,6 +49,13 @@ public final class SalvageVaultRestoreTrial {
   private SalvageVaultRestoreTrial() {}
 
   public static void main(String[] args) throws Exception {
+    if (args.length == 5 && args[0].equals("--identify-write-fault")) {
+      Path resource = Path.of(args[3]).toRealPath();
+      Path file = copyPinnedSeed(Path.of(args[1]), Path.of(args[2]), resource,
+          "68b1c82fc3d8b9b399b1f3a2e9faec334c6c65b83caf979b5b814758010c1808", 36864);
+      identifyWriteFault(file, resource, args[4]);
+      return;
+    }
     boolean comparePrior = args.length == 4 && args[0].equals("--compare-prior-equipment");
     if (args.length == 4 && (args[0].equals("--current-equipment") || comparePrior)) {
       Path resource = Path.of(args[3]).toRealPath();
@@ -112,12 +119,14 @@ public final class SalvageVaultRestoreTrial {
       } catch (IllegalArgumentException expected) {
         require("Wrong identify state".equals(expected.getMessage()), "specific duplicate exclusion");
       }
-      require(originalStats.equals(attributes(statement)) && gold(statement) == 44900, "ordinary replay changed inventory");
+      require(originalStats.equals(attributes(statement)) && gold(statement) == 44900,
+          "ordinary replay changed inventory");
       statement.executeUpdate("UPDATE game_character SET gold=1000000 WHERE id=1");
       var repaired = service.repair(OWNER, 1L);
       var full = service.repair(OWNER, 1L);
       require(repaired.repaired().size() == 1 && repaired.fee() > 0, "repair charged once");
-      require(full.fee() == 0 && full.repaired().isEmpty() && full.wallet() == repaired.wallet(), "second repair free");
+      require(full.fee() == 0 && full.repaired().isEmpty() && full.wallet() == repaired.wallet(),
+          "second repair free");
       require(repaired.wallet() == 1000000L - repaired.fee(), "repair wallet");
       require(number(statement, "SELECT durability FROM character_inventory WHERE id=1") == 100, "durability restored");
       System.out.println("CURRENT_EQUIPMENT " + org.jfzr.admin.AdminSupport.json(java.util.Map.of(
@@ -130,6 +139,88 @@ public final class SalvageVaultRestoreTrial {
       require(attributes(statement).size() == 4, "identified attributes lost across reopen");
       require(number(statement, "SELECT durability FROM character_inventory WHERE id=1") == 100, "repair not persisted");
     }
+  }
+
+  private static void identifyWriteFault(Path file, Path resource, String fault) throws Exception {
+    try (var database = new Database(file.toString(), SoloBalance.from(new Properties()));
+        var connection = database.open(); var statement = connection.createStatement()) {
+      EquipmentMigration.apply(database, resource.toString());
+      setup(statement);
+      var service = new RepairAndOptionService(database, resource);
+      if (fault.equals("wear")) {
+        wearWriteFault(service, statement);
+        return;
+      }
+      String trigger = switch (fault) {
+        case "insert" -> "BEFORE INSERT ON equipment_instance_status WHEN NEW.instance_id=1";
+        case "flag" -> "BEFORE UPDATE OF option_choice ON character_inventory WHEN OLD.id=1";
+        case "delete" -> identifyDeleteFault(statement);
+        default -> throw new IllegalArgumentException(fault);
+      };
+      var oldStats = attributes(statement);
+      statement.execute("CREATE TRIGGER ignored_identification " + trigger + " BEGIN SELECT RAISE(IGNORE); END");
+      try {
+        service.identifyBag(OWNER, 0, 5, 2L);
+        throw new AssertionError("false successful identification fault=" + fault
+            + " gold=" + gold(statement) + " status=" + attributes(statement).size());
+      } catch (java.sql.SQLException expected) {
+        require(expected.getMessage().contains("identification")
+            || expected.getMessage().contains("Identification"), expected.toString());
+      }
+      require(gold(statement) == 50000 && oldStats.equals(attributes(statement)), "fault lost prior state");
+      require(quantity(connection, SHARD) == 61 && quantity(connection, CRYSTAL) == 51, "fault lost materials");
+      long marked = number(statement,
+          "SELECT count(*) FROM character_inventory WHERE id=1 AND option_choice='p3:SDB-identify'");
+      require(marked == 0, "fault persisted flag");
+      statement.execute("DROP TRIGGER ignored_identification");
+      var result = service.identifyBag(OWNER, 0, 5, 2L);
+      require(result.wallet() == 44900 && result.rolls().size() == 4 && attributes(statement).size() == 4,
+          "retry did not write original values exactly once");
+      require(quantity(connection, SHARD) == 0 && quantity(connection, CRYSTAL) == 0, "retry costs");
+      System.out.println("PASS identification write failure rolled back and retry persisted exactly four values: "
+          + fault);
+    }
+  }
+
+  private static void wearWriteFault(RepairAndOptionService service, Statement statement) throws Exception {
+    statement.executeUpdate("UPDATE character_inventory SET equipped=1 WHERE id=1");
+    statement.executeUpdate("INSERT INTO character_equipment(character_id,slot,equip_id,instance_id) "
+        + "SELECT 1,'MAIN_WEAPON',item_row_id,1 FROM character_inventory WHERE id=1");
+    statement.execute("CREATE TRIGGER ignored_wear BEFORE UPDATE OF durability ON character_inventory "
+        + "WHEN OLD.id=1 BEGIN SELECT RAISE(IGNORE); END");
+    try {
+      service.wear(OWNER, 1L, RepairAndOptionService.Wear.WEAPON_HIT);
+      throw new AssertionError("false successful wear fault durability=" + durability(statement));
+    } catch (java.sql.SQLException expected) {
+      require(expected.getMessage().equals("Wear durability not persisted"), expected.toString());
+    }
+    require(durability(statement) == 63.5, "fault changed wear");
+    statement.execute("DROP TRIGGER ignored_wear");
+    double next = service.wear(OWNER, 1L, RepairAndOptionService.Wear.WEAPON_HIT);
+    require(next <= 63.5 && next == durability(statement), "wear retry not persisted");
+    require(gold(statement) == 50000, "wear affected wallet");
+    statement.executeUpdate("UPDATE game_character SET gold=1000000 WHERE id=1");
+    var repaired = service.repair(OWNER, 1L);
+    var full = service.repair(OWNER, 1L);
+    require(repaired.fee() > 0 && repaired.wallet() == 1000000 - repaired.fee(), "repair price");
+    require(full.fee() == 0 && full.wallet() == repaired.wallet() && durability(statement) == 100,
+        "normal repair and repeat");
+    System.out.println("PASS normal weapon wear write failure rollback and retry, normal repair once");
+  }
+
+  private static double durability(Statement statement) throws Exception {
+    try (var row = statement.executeQuery("SELECT durability FROM character_inventory WHERE id=1")) {
+      require(row.next(), "missing fixture gear");
+      return row.getDouble(1);
+    }
+  }
+
+  private static String identifyDeleteFault(Statement statement) throws Exception {
+    statement.executeUpdate("""
+        INSERT INTO equipment_instance_status(instance_id,kind,status_key,value,source)
+        VALUES(1,'STATUS','RetiredProofOnly',2,'p3:SDB-identify')
+        """);
+    return "BEFORE DELETE ON equipment_instance_status WHEN OLD.status_key='RetiredProofOnly'";
   }
 
   private static String checkMissingValue(
