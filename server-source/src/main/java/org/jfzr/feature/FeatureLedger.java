@@ -234,36 +234,33 @@ final class FeatureLedger {
         expiry);
   }
 
+  private record DailySnapshot(long points, String lastDaily, String ticket) {}
+
+  private static DailySnapshot dailySnapshot(Connection connection, long account) throws SQLException {
+    String sql = "SELECT vip_point,last_daily_grant,noble_ticket_expire FROM account_vip WHERE account_id=?";
+    try (var statement = query(connection, sql, account); var rows = statement.executeQuery()) {
+      return rows.next()
+          ? new DailySnapshot(rows.getLong(1), rows.getString(2), rows.getString(3))
+          : new DailySnapshot(0, null, null);
+    }
+  }
+
   static boolean dailyVip(FeatureDb db, long account, LocalDateTime now) {
     String day = DailyGrants.businessDay(now).toString();
     try (var connection = db.database().open();
         var tx = new WriteTxn(connection)) {
-      long points = 0;
-      String ticket = null;
-      try (var findAccountVip =
-              query(
-                  connection,
-                  "SELECT vip_point,last_daily_grant,noble_ticket_expire FROM account_vip WHERE"
-                      + " account_id=?",
-                  account);
-          var rows = findAccountVip.executeQuery()) {
-        if (rows.next()) {
-          String previousDay = rows.getString(2);
-          if (previousDay != null
-              && previousDay.matches("[0-9]{4}-[0-9]{2}-[0-9]{2}")
-              && previousDay.compareTo(day) >= 0) {
-            return false;
-          }
-
-          points = rows.getLong(1);
-          ticket = rows.getString(3);
-        }
+      DailySnapshot snapshot = dailySnapshot(connection, account);
+      String previousDay = snapshot.lastDaily();
+      if (previousDay != null && previousDay.matches("[0-9]{4}-[0-9]{2}-[0-9]{2}")
+          && previousDay.compareTo(day) >= 0) {
+        return false;
       }
+      long points = snapshot.points();
       if (points >= FeatureConfig.VIP_POINT_CAP) {
         return false;
       }
 
-      var until = expire(ticket);
+      var until = expire(snapshot.ticket());
       long grant =
           (long) FeatureConfig.DAILY_VIP_POINT * (until != null && until.isAfter(now) ? 2 : 1);
       long next = Math.min(FeatureConfig.VIP_POINT_CAP, points + grant);
@@ -278,6 +275,13 @@ final class FeatureLedger {
           next,
           step,
           day);
+      String saved = """
+          SELECT 1 FROM account_vip
+          WHERE account_id=? AND vip_point=? AND vip_step=? AND last_daily_grant=?
+          """;
+      if (value(connection, saved, account, next, step, day) != 1) {
+        throw new SQLException("Daily loyalty grant differs from the recorded points and day");
+      }
       // The timer, account-login and character-ready paths must commit the same role receipts.
       ProgressionRewardStore.recordDailySteps(connection, account, step);
       tx.commit();

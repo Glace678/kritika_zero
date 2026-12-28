@@ -132,6 +132,21 @@ public final class SkillRefundLedgerRegression {
     require(noPurchase && points(db) == 29 && stack(db) == 1, "repeat charged a stone or minted SP");
   }
 
+  private static String rewrittenReceipt(String mode) {
+    return switch (mode) {
+      case "points" -> "AFTER UPDATE OF skill_points ON character_progression"
+          + " WHEN new.character_id=71 BEGIN UPDATE character_progression SET skill_points=old.skill_points"
+          + " WHERE character_id=71; END";
+      case "cursor" -> "AFTER INSERT ON character_skill_reset_mark"
+          + " WHEN new.character_id=71 BEGIN UPDATE character_skill_reset_mark SET last_id=0"
+          + " WHERE character_id=71; END";
+      case "stone" -> "AFTER UPDATE OF stack_count ON character_inventory"
+          + " WHEN new.id=501 BEGIN UPDATE character_inventory SET stack_count=old.stack_count"
+          + " WHERE id=501; END";
+      default -> throw new IllegalArgumentException(mode);
+    };
+  }
+
   public static void main(String[] args) throws Exception {
     Path file = Path.of(args[0]).toAbsolutePath();
     require(!Files.exists(file), "new disposable DB required");
@@ -142,6 +157,9 @@ public final class SkillRefundLedgerRegression {
       var role = new Session("owned-paid-reset", channel, Stage.GAME);
       role.characterId(71);
       role.combatPlayerHp(100);
+      if (args.length == 2) {
+        broken(db, role, rewrittenReceipt(args[1]));
+      }
       run(db, role);
     } finally {
       channel.finishAndReleaseAll();
