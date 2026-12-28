@@ -12,9 +12,11 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.HashMap;
-import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
-import java.util.Map.Entry;
+import java.util.Map;
+import java.util.Set;
+import java.util.ArrayList;
+import java.sql.SQLException;
 import org.jfzr.data.dao.QuestRulesDao;
 import org.w3c.dom.Element;
 import org.w3c.dom.Node;
@@ -33,7 +35,7 @@ public final class MonsterLootCatalogMigration {
             .resolve("Common/Database");
 
     try (Connection connection = inputDatabase.open();
-        Statement statement = connection.createStatement(); ) {
+        Statement statement = connection.createStatement()) {
       connection.setAutoCommit(false);
 
       try {
@@ -57,7 +59,7 @@ public final class MonsterLootCatalogMigration {
                     resolve(path, relative(currentValue.value("NpcDropInfoListFilePath"))))
                 .getElementsByTagName("NpcDropInfoList")
                 .item(0);
-        LinkedHashSet members = new LinkedHashSet();
+        var members = new LinkedHashSet<String>();
 
         for (Node currentNode = node.getFirstChild();
             currentNode != null;
@@ -70,10 +72,16 @@ public final class MonsterLootCatalogMigration {
         retireInactiveLootSources(connection, statement, path, members);
         insertActiveNpcLoot(connection, path, members);
 
-        statement.execute("INSERT INTO monster_loot_import VALUES('active-cn-extra-v2')");
+        if (statement.executeUpdate("INSERT INTO monster_loot_import VALUES('active-cn-extra-v2')") != 1) {
+          throw new SQLException("Active loot import marker was not saved");
+        }
         connection.commit();
       } catch (Exception failure) {
-        connection.rollback();
+        try {
+          connection.rollback();
+        } catch (SQLException rollbackFailure) {
+          failure.addSuppressed(rollbackFailure);
+        }
         throw failure;
       }
     } catch (Exception currentFailure) {
@@ -146,81 +154,92 @@ public final class MonsterLootCatalogMigration {
     }
   }
 
-  private static void retireInactiveLootSources(
-      Connection connection, Statement statement, Path path, LinkedHashSet members)
-      throws Exception {
-    LinkedHashMap orderedLookup = new LinkedHashMap();
+  private record NpcDefinition(String id, String source, String xml) {}
 
-    try (ResultSet localRows =
-        statement.executeQuery("SELECT npc_id,source FROM monster_loot_npc")) {
-      while (localRows.next()) {
-        if (!members.contains(localRows.getString(2))) {
-          orderedLookup.put(localRows.getString(1), localRows.getString(2));
+  private static void retireInactiveLootSources(
+      Connection connection, Statement statement, Path path, Set<String> members) throws Exception {
+    var inactive = new ArrayList<NpcDefinition>();
+    var sources = new LinkedHashSet<String>();
+    try (ResultSet rows = statement.executeQuery("SELECT npc_id,source,definition_xml FROM monster_loot_npc")) {
+      while (rows.next()) {
+        String source = rows.getString(2);
+        if (!members.contains(source)) {
+          inactive.add(new NpcDefinition(rows.getString(1), source, rows.getString(3)));
+          sources.add(source);
         }
       }
     }
 
-    HashMap lookup = readRetiredDefinitions(path, orderedLookup);
-    for (Entry entry :
-        (java.lang.Iterable<Entry>) (java.lang.Iterable<?>) (orderedLookup.entrySet())) {
-      String currentText =
-          (String) lookup.get((String) entry.getValue() + "\n" + (String) entry.getKey());
-      if (!(currentText != null)) {
-        continue;
-      }
-
-      try (PreparedStatement insertMonsterLootNpcRetired =
-          connection.prepareStatement(
-              "INSERT OR IGNORE INTO monster_loot_npc_retired SELECT"
-                  + " npc_id,definition_xml,source,'disabled by active NpcDropInfoList.xml;"
-                  + " original unedited import' FROM monster_loot_npc WHERE npc_id=? AND"
-                  + " source=? AND definition_xml=?")) {
-        insertMonsterLootNpcRetired.setString(1, (String) entry.getKey());
-        insertMonsterLootNpcRetired.setString(2, (String) entry.getValue());
-        insertMonsterLootNpcRetired.setString(3, currentText);
-        insertMonsterLootNpcRetired.executeUpdate();
-      }
-
-      try (PreparedStatement deleteMonsterLootNpc =
-          connection.prepareStatement(
-              "DELETE FROM monster_loot_npc WHERE npc_id=? AND source=? AND"
-                  + " definition_xml=?")) {
-        deleteMonsterLootNpc.setString(1, (String) entry.getKey());
-        deleteMonsterLootNpc.setString(2, (String) entry.getValue());
-        deleteMonsterLootNpc.setString(3, currentText);
-        deleteMonsterLootNpc.executeUpdate();
+    var originals = readRetiredDefinitions(path, sources);
+    for (var row : inactive) {
+      String original = originals.get(row.source() + "\n" + row.id());
+      if (row.xml().equals(original)) {
+        archiveOriginal(connection, row);
+        removeOriginal(connection, row);
       }
     }
   }
 
-  private static HashMap readRetiredDefinitions(Path path, LinkedHashMap orderedLookup)
-      throws Exception {
-    HashMap lookup = new HashMap();
-
-    for (String text :
-        (java.lang.Iterable<String>)
-            (java.lang.Iterable<?>) (new LinkedHashSet(orderedLookup.values()))) {
-      NodeList currentNodeList =
-          QuestRulesDao.document(resolve(path, text)).getElementsByTagName("item");
-
-      for (int currentIndex = 0; currentIndex < currentNodeList.getLength(); currentIndex++) {
-        Element localElement = (Element) currentNodeList.item(currentIndex);
-        if (localElement.getAttribute("type").equals("Apple::Sdb::NpcDropInfo")) {
-          lookup.put(
-              text + "\n" + QuestRulesDao.read(localElement).value("Id"),
-              QuestRulesDao.xml(localElement));
+  private static void archiveOriginal(Connection connection, NpcDefinition row) throws SQLException {
+    String sql = """
+        INSERT OR IGNORE INTO monster_loot_npc_retired
+        SELECT npc_id,definition_xml,source,'disabled by active NpcDropInfoList.xml; original unedited import'
+        FROM monster_loot_npc WHERE npc_id=? AND source=? AND definition_xml=?
+        """;
+    try (var archive = connection.prepareStatement(sql)) {
+      bindDefinition(archive, row);
+      if (archive.executeUpdate() == 1) {
+        return;
+      }
+    }
+    // A previously archived identical definition is safe. A conflicting archive cannot justify deletion.
+    String existing = "SELECT 1 FROM monster_loot_npc_retired WHERE npc_id=? AND source=? AND definition_xml=?";
+    try (var check = connection.prepareStatement(existing)) {
+      bindDefinition(check, row);
+      try (var match = check.executeQuery()) {
+        if (!match.next()) {
+          throw new SQLException("Inactive NPC definition was not archived");
         }
       }
     }
+  }
 
+  private static void removeOriginal(Connection connection, NpcDefinition row) throws SQLException {
+    String sql = "DELETE FROM monster_loot_npc WHERE npc_id=? AND source=? AND definition_xml=?";
+    try (var remove = connection.prepareStatement(sql)) {
+      bindDefinition(remove, row);
+      if (remove.executeUpdate() != 1) {
+        throw new SQLException("Archived NPC definition was not retired");
+      }
+    }
+  }
+
+  private static void bindDefinition(PreparedStatement statement, NpcDefinition row) throws SQLException {
+    statement.setString(1, row.id());
+    statement.setString(2, row.source());
+    statement.setString(3, row.xml());
+  }
+
+  private static Map<String, String> readRetiredDefinitions(Path path, Set<String> sources)
+      throws Exception {
+    var lookup = new HashMap<String, String>();
+    for (String source : sources) {
+      var nodes = QuestRulesDao.document(resolve(path, source)).getElementsByTagName("item");
+      for (int index = 0; index < nodes.getLength(); index++) {
+        Element item = (Element) nodes.item(index);
+        if (item.getAttribute("type").equals("Apple::Sdb::NpcDropInfo")) {
+          lookup.put(source + "\n" + QuestRulesDao.read(item).value("Id"), QuestRulesDao.xml(item));
+        }
+      }
+    }
     return lookup;
   }
 
-  private static void insertActiveNpcLoot(Connection connection, Path path, LinkedHashSet members)
+  private static void insertActiveNpcLoot(Connection connection, Path path, Set<String> members)
       throws Exception {
     try (PreparedStatement insertMonsterLootNpc =
         connection.prepareStatement("INSERT OR IGNORE INTO monster_loot_npc VALUES(?,?,?)")) {
-      for (String localText : (java.lang.Iterable<String>) (java.lang.Iterable<?>) (members)) {
+      for (String localText : members) {
         NodeList localNodeList =
             QuestRulesDao.document(resolve(path, localText)).getElementsByTagName("item");
 

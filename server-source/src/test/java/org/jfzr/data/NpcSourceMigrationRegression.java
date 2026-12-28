@@ -13,6 +13,10 @@ public final class NpcSourceMigrationRegression {
   private NpcSourceMigrationRegression() {}
 
   public static void main(String[] args) throws Exception {
+    if (args.length == 2 && args[0].equals("--retire-fault")) {
+      retirementFault(Files.createTempDirectory("npc-retirement-proof-"), args[1]);
+      return;
+    }
     if (args.length == 0) {
       run(Files.createTempDirectory("npc-source-fixture-"));
       return;
@@ -79,6 +83,107 @@ public final class NpcSourceMigrationRegression {
     }
     checkExperienceRestore(temp);
     System.out.println("PASS NPC source ownership, missing derived-table recovery and marked replay");
+  }
+
+  private static void retirementFault(Path root, String fault) throws Exception {
+    writeLootCatalog(root);
+    try (var database = new Database(root.resolve("retire.sqlite").toString());
+        var connection = database.open(); var sql = connection.createStatement()) {
+      prepareRetirement(sql, root);
+      String trigger = prepareRetirementFault(sql, fault);
+      String previous = retirementSnapshot(sql);
+      try {
+        MonsterLootCatalogMigration.apply(database, root.toString());
+        throw new AssertionError("false successful NPC retirement " + fault + " " + retirementSnapshot(sql));
+      } catch (IllegalStateException expected) {
+        requireRetirement(expected.getCause() instanceof java.sql.SQLException, expected.toString());
+      }
+      requireRetirement(retirementSnapshot(sql).equals(previous), "retirement failed to roll back");
+      if (trigger == null) {
+        sql.executeUpdate("DELETE FROM monster_loot_npc_retired WHERE npc_id='old'");
+      } else {
+        sql.execute("DROP TRIGGER retirement_fault");
+      }
+      MonsterLootCatalogMigration.apply(database, root.toString());
+      expect(sql, "SELECT count(*) FROM monster_loot_npc WHERE npc_id='old'", "0");
+      expect(sql, "SELECT count(*) FROM monster_loot_npc_retired WHERE npc_id='old'", "1");
+      expect(sql, "SELECT definition_xml FROM monster_loot_npc WHERE npc_id='edited'", "local administrator");
+      expect(sql, "SELECT count(*) FROM monster_loot_npc WHERE npc_id='new'", "1");
+      expect(sql, "SELECT count(*) FROM monster_loot_import", "1");
+      String recovered = retirementSnapshot(sql);
+      MonsterLootCatalogMigration.apply(database, root.toString());
+      requireRetirement(retirementSnapshot(sql).equals(recovered), "repeat changed retired definitions");
+      System.out.println("PASS ordinary NPC catalog retirement rollback, exact archive and marked replay "
+          + fault);
+    }
+  }
+
+  private static void writeLootCatalog(Path root) throws Exception {
+    String prefix = "Common/Database/";
+    write(root, prefix + "DBList.xml", """
+        <db><DatabaseList><CategoryDropInfoPath value="/Database/category_CN.xml"/>
+        <NpcDropInfoListFilePath value="/Database/drop-list.xml"/></DatabaseList></db>
+        """);
+    write(root, prefix + "drop-list.xml", """
+        <db><NpcDropInfoList><item value="/Database/active.xml"/></NpcDropInfoList></db>
+        """);
+    write(root, prefix + "category_CN.xml", """
+        <db><item type="Apple::Sdb::CategoryDropInfo"><Id value="ordinary-category"/></item></db>
+        """);
+    String item = "<item type=\"Apple::Sdb::NpcDropInfo\"><Id value=\"%s\"/></item>";
+    write(root, prefix + "inactive.xml", "<db>" + item.formatted("old") + item.formatted("edited") + "</db>");
+    write(root, prefix + "active.xml", "<db>" + item.formatted("new") + "</db>");
+  }
+
+  private static void prepareRetirement(Statement sql, Path root) throws Exception {
+    sql.execute("CREATE TABLE monster_ground_loot(id INTEGER PRIMARY KEY)");
+    sql.execute("CREATE TABLE monster_loot_import(source TEXT PRIMARY KEY)");
+    sql.execute("CREATE TABLE monster_loot_npc(npc_id TEXT PRIMARY KEY,definition_xml TEXT,source TEXT)");
+    sql.execute("CREATE TABLE monster_loot_category(category_id TEXT PRIMARY KEY,definition_xml TEXT,source TEXT)");
+    sql.execute("""
+        CREATE TABLE monster_loot_npc_retired(npc_id TEXT PRIMARY KEY,definition_xml TEXT,source TEXT,reason TEXT)
+        """);
+    var doc = org.jfzr.data.dao.QuestRulesDao.document(root.resolve("Common/Database/inactive.xml"));
+    var item = (org.w3c.dom.Element) doc.getElementsByTagName("item").item(0);
+    String xml = org.jfzr.data.dao.QuestRulesDao.xml(item);
+    try (var insert = sql.getConnection().prepareStatement("INSERT INTO monster_loot_npc VALUES('old',?,'inactive.xml')")) {
+      insert.setString(1, xml);
+      insert.executeUpdate();
+    }
+    sql.execute("INSERT INTO monster_loot_npc VALUES('edited','local administrator','inactive.xml')");
+  }
+
+  private static String prepareRetirementFault(Statement sql, String fault) throws Exception {
+    if (fault.equals("archive-conflict")) {
+      sql.execute("INSERT INTO monster_loot_npc_retired VALUES('old','different','inactive.xml','existing')");
+      return null;
+    }
+    String operation = switch (fault) {
+      case "archive-ignore" -> "INSERT ON monster_loot_npc_retired";
+      case "delete-ignore" -> "DELETE ON monster_loot_npc";
+      case "marker-ignore" -> "INSERT ON monster_loot_import";
+      default -> throw new IllegalArgumentException(fault);
+    };
+    sql.execute("CREATE TRIGGER retirement_fault BEFORE " + operation + " BEGIN SELECT RAISE(IGNORE); END");
+    return operation;
+  }
+
+  private static String retirementSnapshot(Statement sql) throws Exception {
+    try (var row = sql.executeQuery("""
+        SELECT (SELECT count(*) FROM monster_loot_npc)||':'||
+          (SELECT count(*) FROM monster_loot_npc_retired)||':'||
+          (SELECT count(*) FROM monster_loot_category)||':'||
+          (SELECT count(*) FROM monster_loot_import)
+        """)) {
+      row.next();
+      return row.getString(1);
+    }
+  }
+
+  private static void requireRetirement(boolean condition, String message) {
+    if (!condition) {
+      throw new AssertionError(message);
+    }
   }
 
   private static void checkExperienceRestore(Path temp) throws Exception {
