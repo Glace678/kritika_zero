@@ -106,14 +106,19 @@ final class TowerSettlement {
           connection, owner, run, difficulty, rank, id, level, vip, items.size(), cards);
       recordPerformance(connection, owner, run, metrics);
       insertRewards(connection, owner, run, items, cards);
+      requirePreparedRows(connection, owner, run, items.size() * cards, metrics != null);
       tx.execute("COMMIT");
     } catch (SQLException | RuntimeException | Error ex) {
-      try {
-        tx.execute("ROLLBACK");
-      } catch (SQLException rollback) {
-        ex.addSuppressed(rollback);
-      }
+      rollback(tx, ex);
       throw ex;
+    }
+  }
+
+  private static void rollback(Statement tx, Throwable failure) {
+    try {
+      tx.execute("ROLLBACK");
+    } catch (SQLException suppressed) {
+      failure.addSuppressed(suppressed);
     }
   }
 
@@ -126,24 +131,22 @@ final class TowerSettlement {
       findStageSettlementRun.setInt(1, owner);
       findStageSettlementRun.setString(2, run);
       try (var rs = findStageSettlementRun.executeQuery()) {
-        if (rs.next()) {
-          if (!ChaosTower.ID.equals(rs.getString(1))
-              || !difficulty.equals(rs.getString(2))
-              || !id.equals(rs.getString(3))) {
-            throw new IllegalStateException("Tower settlement identity conflict");
-          }
-
-          tx.execute("COMMIT");
-          return true;
+        if (!rs.next()) {
+          return false;
         }
+        if (!ChaosTower.ID.equals(rs.getString(1))
+            || !difficulty.equals(rs.getString(2))
+            || !id.equals(rs.getString(3))) {
+          throw new IllegalStateException("Tower settlement identity conflict");
+        }
+        tx.execute("COMMIT");
+        return true;
       }
     }
-    return false;
   }
 
   private static boolean currentMembership(Connection connection, Database db, int owner)
       throws SQLException {
-    boolean vip;
     try (var findGameCharacter =
         connection.prepareStatement(
             "SELECT ch.account_id,v.membership_expire FROM game_character ch LEFT JOIN account_vip v ON v.account_id=ch.account_id WHERE ch.id=?")) {
@@ -157,10 +160,9 @@ final class TowerSettlement {
             FeaturePackets.parseExpire(
                 SoloQuality.effectiveMembership(
                     connection, db.solo(), rs.getLong(1), rs.getString(2)));
-        vip = end != null && end.isAfter(LocalDateTime.now());
+        return end != null && end.isAfter(LocalDateTime.now());
       }
     }
-    return vip;
   }
 
   private static void insertSettlement(
@@ -188,25 +190,29 @@ final class TowerSettlement {
       insertStageSettlementRun.setInt(8, vip ? 1 : 0);
       insertStageSettlementRun.setInt(9, itemCount);
       insertStageSettlementRun.setInt(10, cards);
-      insertStageSettlementRun.executeUpdate();
+      if (insertStageSettlementRun.executeUpdate() != 1) {
+        throw new SQLException("Tower settlement was not stored");
+      }
     }
   }
 
   private static void recordPerformance(
       Connection connection, int owner, String run, RunMetrics.Snapshot metrics)
       throws SQLException {
-    if (metrics != null) {
-      try (var insertSoloRunPerformance =
-          connection.prepareStatement(
-              "INSERT INTO solo_run_performance(character_id,run_id,kills,hits,deaths,score,tier) VALUES(?,?,?,?,?,?,?)")) {
-        insertSoloRunPerformance.setInt(1, owner);
-        insertSoloRunPerformance.setString(2, run);
-        insertSoloRunPerformance.setLong(3, metrics.kills());
-        insertSoloRunPerformance.setLong(4, metrics.hitsTaken());
-        insertSoloRunPerformance.setLong(5, metrics.deaths());
-        insertSoloRunPerformance.setLong(6, metrics.score());
-        insertSoloRunPerformance.setString(7, metrics.tier());
-        insertSoloRunPerformance.executeUpdate();
+    if (metrics == null) {
+      return;
+    }
+    try (var insertSoloRunPerformance = connection.prepareStatement(
+        "INSERT INTO solo_run_performance(character_id,run_id,kills,hits,deaths,score,tier) VALUES(?,?,?,?,?,?,?)")) {
+      insertSoloRunPerformance.setInt(1, owner);
+      insertSoloRunPerformance.setString(2, run);
+      insertSoloRunPerformance.setLong(3, metrics.kills());
+      insertSoloRunPerformance.setLong(4, metrics.hitsTaken());
+      insertSoloRunPerformance.setLong(5, metrics.deaths());
+      insertSoloRunPerformance.setLong(6, metrics.score());
+      insertSoloRunPerformance.setString(7, metrics.tier());
+      if (insertSoloRunPerformance.executeUpdate() != 1) {
+        throw new SQLException("Tower performance was not stored");
       }
     }
   }
@@ -219,21 +225,44 @@ final class TowerSettlement {
     try (var insertStageSettlementReward =
         connection.prepareStatement(
             "INSERT INTO stage_settlement_reward(character_id,run_id,card_index,reward_index,reward_type,kind,item_id,item_row_id,quantity,gold,grade,item_level) SELECT ?,?,?,?,0,'ITEM',Id,row_id,?,0,COALESCE(Grade,''),COALESCE(CAST(ItemLevel AS INTEGER),1) FROM ItemInfo WHERE Id=? ORDER BY row_id LIMIT 1")) {
-      for (int i = 0; i < cards; i++) {
-        for (int j = 0; j < items.size(); j++) {
-          insertReward(insertStageSettlementReward, owner, run, i, j, items.get(j));
+      for (int card = 0; card < cards; card++) {
+        for (int reward = 0; reward < items.size(); reward++) {
+          insertReward(insertStageSettlementReward, owner, run, card, reward, items.get(reward));
+        }
+      }
+    }
+  }
+
+  private static void requirePreparedRows(Connection connection, int owner, String run,
+      int rewards, boolean performance) throws SQLException {
+    requireCount(connection, "stage_settlement_run", owner, run, 1);
+    requireCount(connection, "stage_settlement_reward", owner, run, rewards);
+    if (performance) {
+      requireCount(connection, "solo_run_performance", owner, run, 1);
+    }
+  }
+
+  private static void requireCount(Connection connection, String table, int owner, String run, int expected)
+      throws SQLException {
+    String query = "SELECT count(*) FROM " + table + " WHERE character_id=? AND run_id=?";
+    try (var select = connection.prepareStatement(query)) {
+      select.setInt(1, owner);
+      select.setString(2, run);
+      try (var row = select.executeQuery()) {
+        if (!row.next() || row.getInt(1) != expected) {
+          throw new SQLException("Incomplete tower settlement rows: " + table);
         }
       }
     }
   }
 
   private static void insertReward(
-      PreparedStatement statement, int owner, String run, int i, int j, Reward currentReward)
+      PreparedStatement statement, int owner, String run, int card, int reward, Reward currentReward)
       throws SQLException {
     statement.setInt(1, owner);
     statement.setString(2, run);
-    statement.setInt(3, i);
-    statement.setInt(4, j);
+    statement.setInt(3, card);
+    statement.setInt(4, reward);
     statement.setInt(5, currentReward.count);
     statement.setString(6, currentReward.item);
     if (statement.executeUpdate() != 1) {
