@@ -368,7 +368,33 @@ public final class QuestListMembershipRegression {
     }
   }
 
+  private static void acceptanceOnly() throws Exception {
+    for (String xml : List.of(
+        "<Quest><CompleteCondition><AcceptCondition value='wrong'/></CompleteCondition></Quest>",
+        "<Quest><AcceptCondition><A value='one'/><A value='two'/></AcceptCondition></Quest>",
+        "<Quest><AcceptCondition value='first'/><AcceptCondition value='second'/></Quest>",
+        "<AcceptCondition><AcceptCondition value='child'/></AcceptCondition>")) {
+      var expected = QuestRulesDao.read(QuestRulesDao.documentText(xml).getDocumentElement())
+          .child("AcceptCondition");
+      if (!QuestRulesDao.parseAcceptance(xml).equals(expected)) {
+        throw new AssertionError("selected direct acceptance differs from the complete tree");
+      }
+    }
+    try {
+      QuestRulesDao.parseAcceptance("<Quest><AcceptCondition/><CompleteCondition></Quest>");
+      throw new AssertionError("malformed suffix discarded after acceptance");
+    } catch (org.xml.sax.SAXParseException expected) {
+      if (expected.getLineNumber() < 1) {
+        throw new AssertionError("missing original XML error location", expected);
+      }
+    }
+    if (!QuestRulesDao.parseAcceptance("<Quest><AcceptCondition value='next'/></Quest>").text().equals("next")) {
+      throw new AssertionError("parser did not recover after the failed suffix");
+    }
+  }
+
   public static void main(String[] args) throws Exception {
+    acceptanceOnly();
     if (args.length == 3 && args[1].equals("--schema-startup")) {
       freshSchema(Path.of(args[0]), args[2]);
       return;
