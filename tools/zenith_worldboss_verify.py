@@ -125,12 +125,13 @@ def compare_tables(sql, document):
                         for v in document.findall("Schedules/item/value/item")]
     scopes = ("Range", "FinishRewardId", "DamageRewards/item/key", "DamageRewards/item/value",
               "GuildRankRewards/item/key", "GuildRankRewards/item/value")
-    rules = [tuple(attributes(x, tag) for tag in scopes) for x in document.findall("RewardPerLevel/item")]
+    reward_levels = document.findall("RewardPerLevel/item")
+    rules = [tuple(attributes(x, tag) for tag in scopes) for x in reward_levels]
     source = ("WorldBossInfo_CN.xml",)
     require(list(sql.execute(pluck[0], source)) == static_schedules, "SQL schedule field drift")
     require(list(sql.execute(pluck[1], source)) == rules, "SQL reward prefix drift")
     ranks = []
-    for rule in document.findall("RewardPerLevel/item"):
+    for rule in reward_levels:
         positions = rule.findall("PlayerRankRewards/item") + rule.findall("PlayerRankPercentRewards/item")
         ranks.extend((attributes(x, "ConditionRange"), attributes(x, "RewardId")) for x in positions)
     declared = ("SELECT ConditionRange,RewardId FROM PlayerRankReward "
