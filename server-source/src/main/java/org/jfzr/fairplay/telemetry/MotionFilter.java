@@ -18,6 +18,9 @@ import org.jfzr.physics.Vec;
  * drag for the exact linear/Gaussian diagnostic, not to disguise model mismatch.
  */
 public final class MotionFilter {
+  public static final long MAX_SEQUENCE_GAP = 65_536L;
+  private static final double MAX_POSTERIOR_SPEED = 1e6;
+
   public record Dynamics(double accelerationBound, double drag, double noiseDensity) {
     public Dynamics {
       if (!(accelerationBound > 0
@@ -75,12 +78,12 @@ public final class MotionFilter {
 
     Axis predict(double dt, double input, Dynamics dynamics) {
       double dragSpeed = dynamics.drag() * Math.abs(speed);
-      double acceleration = input - dragSpeed * speed;
-      double predictedPosition = position + dt * (speed + 0.5 * dt * acceleration);
-      double predictedSpeed = speed + dt * acceleration;
-      // Derivative of v|v| is 2|v|, including the continuous extension at v = 0.
-      double jx = dt * (1 - dt * dragSpeed);
-      double jv = 1 - 2 * dt * dragSpeed;
+      double denom = 1.0 + dt * dragSpeed;
+      double predictedSpeed = (speed + dt * input) / denom;
+      double predictedPosition = position + 0.5 * dt * (speed + predictedSpeed);
+      // Semi-implicit drag keeps jv in (0, 1] and matches the exact linear model when drag == 0.
+      double jv = 1.0 / (denom * denom);
+      double jx = 0.5 * dt * (1.0 + jv);
       double noise = dynamics.noiseDensity() * dt;
       // Integrating white acceleration preserves its position-speed correlation.
       double varianceX = xx + jx * (2 * xv + jx * vv) + noise * dt * dt / 3;
@@ -112,7 +115,7 @@ public final class MotionFilter {
   private Axis[] axes = new Axis[3];
   private long previousNanos;
   private long receiptNanos = -1;
-  private long sequence;
+  private long sequence = -1L;
 
   public MotionFilter(Dynamics model, Vec origin, Vec initialVelocity, long epochNanos) {
     if (model == null || epochNanos < 0) {
@@ -139,7 +142,10 @@ public final class MotionFilter {
     if (dt > 2 || frame.acceleration().length() > dynamics.accelerationBound()) {
       throw new IllegalArgumentException("Requires new motion epoch or valid skill authority");
     }
-    long skipped = frame.sequence() - sequence - 1;
+    long skipped = sequence < 0 ? 0L : frame.sequence() - sequence - 1;
+    if (frame.sequence() >= Long.MAX_VALUE - MAX_SEQUENCE_GAP || skipped > MAX_SEQUENCE_GAP) {
+      throw new IllegalArgumentException("Requires new motion epoch or valid sequence step");
+    }
     double variance = frame.variance(skipped);
     double distance = 0;
     double smallest = Double.POSITIVE_INFINITY;
@@ -150,6 +156,10 @@ public final class MotionFilter {
       distance += residual * residual / (forecast.xx() + variance);
       proposed[index] = forecast.joseph(residual, variance);
       smallest = Math.min(smallest, proposed[index].minimumPivot());
+      if (!Double.isFinite(proposed[index].speed())
+          || Math.abs(proposed[index].speed()) > MAX_POSTERIOR_SPEED) {
+        throw new ArithmeticException("Rejected unstable EKF velocity");
+      }
     }
     if (!Double.isFinite(distance)) {
       throw new ArithmeticException("Non-finite innovation");

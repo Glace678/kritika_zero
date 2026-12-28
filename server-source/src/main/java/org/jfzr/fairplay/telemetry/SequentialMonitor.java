@@ -84,12 +84,30 @@ public final class SequentialMonitor {
     }
     count++;
     for (Metric metric : CHANNELS) {
-      int index = metric.ordinal();
-      Interval bounds = calibration.interval(metric);
-      double observation = reading.value(metric);
-      minus[index].add(observation < bounds.low(), count);
-      plus[index].add(observation > bounds.high(), count);
+      recordChannel(metric, reading.value(metric));
     }
+  }
+
+  public void addWindowOnly(
+      String profession, double interval, double damageRate, double goldRate) {
+    if (!calibration.profession().equals(profession) || count >= HORIZON) {
+      throw new IllegalStateException("Start a separately budgeted class epoch");
+    }
+    if (!(interval >= 0 && damageRate >= 0 && goldRate >= 0)
+        || !Double.isFinite(interval + damageRate + goldRate)) {
+      throw new IllegalArgumentException("Expected finite nonnegative readings");
+    }
+    count++;
+    recordChannel(Metric.INTERVAL, interval);
+    recordChannel(Metric.DPS, damageRate);
+    recordChannel(Metric.YIELD, goldRate);
+  }
+
+  private void recordChannel(Metric metric, double observation) {
+    int index = metric.ordinal();
+    Interval bounds = calibration.interval(metric);
+    minus[index].add(observation < bounds.low(), count);
+    plus[index].add(observation > bounds.high(), count);
   }
 
   public List<Trace> traces() {
