@@ -12,7 +12,6 @@ import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
-import java.sql.ResultSet;
 import java.sql.Statement;
 import org.jfzr.data.Database;
 import org.slf4j.Logger;
@@ -38,27 +37,18 @@ public final class FrameUidDao {
     }
   }
 
-  public int frameUidOf(String frameUidOfKey) {
-    if (frameUidOfKey != null && !frameUidOfKey.isBlank()) {
-      try (Connection connection = this.db.open();
-          PreparedStatement findClassFrameUid =
-              connection.prepareStatement(
-                  "SELECT frame_uid FROM class_frame_uid WHERE class_code = ? LIMIT 1"); ) {
-        findClassFrameUid.setString(1, frameUidOfKey);
-
-        try (ResultSet rows = findClassFrameUid.executeQuery()) {
-          if (rows.next()) {
-            int number = rows.getInt(1);
-            return rows.wasNull() ? 0 : number;
-          } else {
-            return 0;
-          }
-        }
-      } catch (Exception failure) {
-        log.warn("\u67e5 class_frame_uid \u5931\u8d25 {}: {}", frameUidOfKey, failure.toString());
-        return 0;
+  public int frameUidOf(String classCode) {
+    if (classCode == null || classCode.isBlank()) {
+      return 0;
+    }
+    String sql = "SELECT frame_uid FROM class_frame_uid WHERE class_code = ? LIMIT 1";
+    try (var connection = db.open(); var query = connection.prepareStatement(sql)) {
+      query.setString(1, classCode);
+      try (var rows = query.executeQuery()) {
+        return rows.next() ? rows.getInt(1) : 0;
       }
-    } else {
+    } catch (Exception failure) {
+      log.warn("查 class_frame_uid 失败 {}: {}", classCode, failure.toString());
       return 0;
     }
   }
@@ -80,46 +70,38 @@ public final class FrameUidDao {
     }
   }
 
-  public void ensureDefaultsFromResource(String ensureDefaultsFromResourceKey) {
-    try (InputStream input = FrameUidDao.class.getResourceAsStream(ensureDefaultsFromResourceKey)) {
+  public void ensureDefaultsFromResource(String resource) {
+    try (InputStream input = FrameUidDao.class.getResourceAsStream(resource)) {
       if (input == null) {
-        throw new IllegalStateException(
-            "Missing frame UID resource: " + ensureDefaultsFromResourceKey);
+        throw new IllegalStateException("Missing frame UID resource: " + resource);
       }
-
-      String text;
-      try (BufferedReader bufferedReader =
-          new BufferedReader(new InputStreamReader(input, StandardCharsets.UTF_8))) {
-        while ((text = bufferedReader.readLine()) != null) {
-          text = text.trim();
-          if (!(!text.isEmpty() && !text.startsWith("#"))) {
-            continue;
-          }
-
-          String[] split = text.split("\\t", -1);
-          if (!(split.length >= 2)) {
-            continue;
-          }
-
-          int number = Integer.parseInt(split[1].trim());
-          String currentText = split.length > 2 ? split[2].trim() : "resource-config";
-
-          try (Connection connection = this.db.open();
-              PreparedStatement insertClassFrameUid =
-                  connection.prepareStatement(
-                      "INSERT OR IGNORE INTO class_frame_uid(class_code,frame_uid,source,note)"
-                          + " VALUES(?,?,?,?)"); ) {
-            insertClassFrameUid.setString(1, split[0].trim());
-            insertClassFrameUid.setInt(2, number);
-            insertClassFrameUid.setString(3, "official-frame-resource");
-            insertClassFrameUid.setString(4, currentText);
-            insertClassFrameUid.executeUpdate();
-          }
+      try (var reader = new BufferedReader(new InputStreamReader(input, StandardCharsets.UTF_8))) {
+        for (String line; (line = reader.readLine()) != null; ) {
+          registerDefault(line.trim());
         }
       }
     } catch (Exception failure) {
-      throw new IllegalStateException(
-          "Load frame UID resource failed: " + ensureDefaultsFromResourceKey, failure);
+      throw new IllegalStateException("Load frame UID resource failed: " + resource, failure);
+    }
+  }
+
+  private void registerDefault(String line) throws Exception {
+    if (line.isEmpty() || line.startsWith("#")) {
+      return;
+    }
+    String[] fields = line.split("\\t", -1);
+    if (fields.length < 2) {
+      return;
+    }
+    int frameUid = Integer.parseInt(fields[1].trim());
+    String note = fields.length > 2 ? fields[2].trim() : "resource-config";
+    String sql = "INSERT OR IGNORE INTO class_frame_uid(class_code,frame_uid,source,note) VALUES(?,?,?,?)";
+    try (var connection = db.open(); var insert = connection.prepareStatement(sql)) {
+      insert.setString(1, fields[0].trim());
+      insert.setInt(2, frameUid);
+      insert.setString(3, "official-frame-resource");
+      insert.setString(4, note);
+      insert.executeUpdate();
     }
   }
 }

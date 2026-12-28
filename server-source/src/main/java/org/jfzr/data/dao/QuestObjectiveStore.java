@@ -5,10 +5,9 @@
 package org.jfzr.data.dao;
 
 import java.sql.Connection;
-import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.sql.Statement;
+import org.jfzr.feature.WriteTxn;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
@@ -91,37 +90,31 @@ final class QuestObjectiveStore {
 
   static List<QuestDao.Objective> killConditions(QuestDao owner, QuestDao.Def def) {
     var entries = new ArrayList<QuestDao.Objective>();
-
-    try (Connection connection = owner.db.open();
-        PreparedStatement findNpcCondition =
-            connection.prepareStatement(
-                "SELECT Type, Key, Value, ApprovedStages, row_id FROM NpcCondition WHERE"
-                    + " _parent_table='Quest' AND _parent_row_id=? ORDER BY CAST(_ordinal AS"
-                    + " INTEGER), row_id")) {
-      findNpcCondition.setString(1, Long.toString(def.rowId()));
-
-      try (ResultSet currentRows = findNpcCondition.executeQuery()) {
-        while (currentRows.next()) {
-          var special = summon(connection, def, currentRows);
-          if (special.isPresent()) {
-            entries.add(new QuestDao.Objective(special.get()));
-            continue;
-          }
-          int number = Integer.parseInt(currentRows.getString(3));
-          entries.add(
-              new QuestDao.Objective(
-                  currentRows.getString(1),
-                  currentRows.getString(2),
-                  number,
-                  number,
-                  currentRows.getString(4) == null ? def.stageIds() : currentRows.getString(4)));
+    String sql = "SELECT Type, Key, Value, ApprovedStages, row_id FROM NpcCondition WHERE"
+        + " _parent_table='Quest' AND _parent_row_id=? ORDER BY CAST(_ordinal AS INTEGER), row_id";
+    try (var connection = owner.db.open(); var query = connection.prepareStatement(sql)) {
+      query.setString(1, Long.toString(def.rowId()));
+      try (var rows = query.executeQuery()) {
+        while (rows.next()) {
+          entries.add(readObjective(connection, def, rows));
         }
       }
-
       return List.copyOf(entries);
     } catch (Exception failure) {
       throw new IllegalStateException("Read quest objectives: " + def.questId(), failure);
     }
+  }
+
+  private static QuestDao.Objective readObjective(Connection connection, QuestDao.Def def,
+      ResultSet row) throws SQLException {
+    var special = summon(connection, def, row);
+    if (special.isPresent()) {
+      return new QuestDao.Objective(special.get());
+    }
+    int number = Integer.parseInt(row.getString(3));
+    String stages = row.getString(4);
+    return new QuestDao.Objective(row.getString(1), row.getString(2), number, number,
+        stages == null ? def.stageIds() : stages);
   }
 
   static boolean accept(QuestDao owner, long character, QuestDao.Def definition) {
@@ -130,25 +123,18 @@ final class QuestObjectiveStore {
       return false;
     }
     String quest = definition.questId();
-    try (var connection = owner.db.open(); var transaction = connection.createStatement()) {
-      transaction.execute("BEGIN IMMEDIATE");
-      try {
-        if (unsafeAlias(connection, character, quest, objectives)) {
-          transaction.execute("ROLLBACK");
-          return false;
-        }
-        boolean accepted = markAccepted(connection, character, quest);
-        if (accepted) {
-          clearObjectives(connection, character, quest);
-          insertObjectives(connection, character, quest, objectives, false);
-          addQuestNotice(connection, character, quest);
-        }
-        transaction.execute("COMMIT");
-        return accepted;
-      } catch (Exception failure) {
-        TransactionRollback.statement(transaction, failure);
-        throw failure;
+    try (var connection = owner.db.open(); var transaction = new WriteTxn(connection)) {
+      if (unsafeAlias(connection, character, quest, objectives)) {
+        return false;
       }
+      boolean accepted = markAccepted(connection, character, quest);
+      if (accepted) {
+        clearObjectives(connection, character, quest);
+        insertObjectives(connection, character, quest, objectives, false);
+        addQuestNotice(connection, character, quest);
+      }
+      transaction.commit();
+      return accepted;
     } catch (Exception failure) {
       throw new IllegalStateException("Accept quest failed", failure);
     }
@@ -227,66 +213,38 @@ final class QuestObjectiveStore {
     if (unresolved(objectives)) {
       return;
     }
-    try (var connection = owner.db.open(); var transaction = connection.createStatement()) {
-      transaction.execute("BEGIN IMMEDIATE");
-      try {
-        String state = QuestProgressStore.readState(connection, character, quest, null);
-        boolean completed = "COMPLETABLE".equals(state);
-        if ((completed || "ACCEPTED".equals(state)) && !unsafeAlias(connection, character, quest, objectives)) {
-          insertObjectives(connection, character, quest, objectives, completed);
-        }
-        transaction.execute("COMMIT");
-      } catch (Exception failure) {
-        TransactionRollback.statement(transaction, failure);
-        throw failure;
+    try (var connection = owner.db.open(); var transaction = new WriteTxn(connection)) {
+      String state = QuestProgressStore.readState(connection, character, quest, null);
+      boolean completed = "COMPLETABLE".equals(state);
+      if ((completed || "ACCEPTED".equals(state)) && !unsafeAlias(connection, character, quest, objectives)) {
+        insertObjectives(connection, character, quest, objectives, completed);
       }
+      transaction.commit();
     } catch (Exception failure) {
       throw new IllegalStateException("Initialize quest objectives failed", failure);
     }
   }
 
 
-  static boolean recordKill(QuestDao owner,
-      long recordKillId,
-      String recordKillKey,
-      String inputRecordKillKey,
-      String localRecordKillKey) {
-    try (Connection connection = owner.db.open();
-        Statement tx = connection.createStatement()) {
-      tx.execute("BEGIN IMMEDIATE");
-
-      try {
-        var rule = QuestRulesDao.find(connection, recordKillKey);
-        if (rule != null
-            && !QuestNpcScope.permits(connection, recordKillId, rule, inputRecordKillKey, localRecordKillKey)) {
-          tx.execute("ROLLBACK");
+  static boolean recordKill(QuestDao owner, long character, String quest, String stage, String target) {
+    try (var connection = owner.db.open(); var tx = new WriteTxn(connection)) {
+      var rule = QuestRulesDao.find(connection, quest);
+      if (rule != null && !QuestNpcScope.permits(connection, character, rule, stage, target)) {
+        return false;
+      }
+      var alternative = QuestNpcScope.alternative(rule, stage, target);
+      int number = decrementKill(connection, character, quest, stage, target, alternative);
+      if (number > 0 && rule != null) {
+        // Publish completability only when the simultaneous objectives agree.
+        if (QuestSummonRequirement.unresolved(rule)) {
           return false;
         }
-        var alternative = QuestNpcScope.alternative(rule, inputRecordKillKey, localRecordKillKey);
-        int number = decrementKill(connection, recordKillId, recordKillKey,
-            inputRecordKillKey, localRecordKillKey, alternative);
-
-        if (number > 0) {
-          // A kill can be only one of several simultaneous objectives. Never publish a
-          // COMPLETABLE state before the inventory, difficulty and stage predicates agree.
-          if (rule != null && QuestSummonRequirement.unresolved(rule)) {
-            tx.execute("ROLLBACK");
-            return false;
-          }
-          if (rule != null) {
-            QuestRuntimeDao.refresh(connection, recordKillId, rule);
-          }
-        }
-
-        tx.execute("COMMIT");
-        return number > 0;
-      } catch (Exception failure) {
-        TransactionRollback.statement(tx, failure);
-        throw failure;
+        QuestRuntimeDao.refresh(connection, character, rule);
       }
-
-    } catch (Exception currentFailure) {
-      throw new IllegalStateException("Record quest kill failed", currentFailure);
+      tx.commit();
+      return number > 0;
+    } catch (Exception failure) {
+      throw new IllegalStateException("Record quest kill failed", failure);
     }
   }
 

@@ -87,7 +87,47 @@ public final class ZenithStarterWeaponRegression {
     System.out.println("PASS catalog and preview: " + classes);
   }
 
+  private static void verifyMappings(Path file) throws Exception {
+    require(!java.nio.file.Files.exists(file), "fresh mapping fixture only");
+    try (var db = new org.jfzr.data.Database(file.toString());
+        var connection = db.open(); var sql = connection.createStatement()) {
+      sql.execute("CREATE TABLE weapon_uid_map(item_id INTEGER PRIMARY KEY,uid_lo,uid_mid,uid_hi,"
+          + "class_code,attack_power)");
+      sql.execute("CREATE TABLE weapon_attr_map(item_id,attr_key,attr_value)");
+      sql.execute("INSERT INTO weapon_uid_map VALUES(20,1,2,3,'A',NULL),(10,4,5,6,'B',0),"
+          + "(30,7,8,9,'C',3.25)");
+      sql.execute("INSERT INTO weapon_attr_map VALUES(20,'b',NULL),(20,'a',3.5),(10,'foreign',9)");
+      var weapon = new WeaponUidDao(db);
+      var ordered = weapon.all();
+      require(new java.util.ArrayList<>(ordered.keySet()).equals(java.util.List.of(10L, 20L, 30L)), "map order");
+      require(weapon.findByItemId(10).hasAttackPower(), "explicit zero differs from absent");
+      require(!weapon.findByItemId(20).hasAttackPower(), "missing attack power fabricated");
+      require(weapon.findWeaponFromEquipIds(" , bad, 99, 30, 10").equals(ordered.get(30L)), "first valid mapping");
+      require(weapon.findWeaponFromEquipIds(null) == null && weapon.findByItemId(99) == null, "absent mappings");
+      require(weapon.attrsOf(20).equals(java.util.List.of(new WeaponUidDao.Attr("a", 3.5),
+          new WeaponUidDao.Attr("b", 0.0))), "ordered owner-only attrs and explicit null default");
+      var frame = new FrameUidDao(db);
+      frame.ensureSchema();
+      frame.put("ownedA", 99, "retained");
+      frame.ensureDefaultsFromResource("/phase22-frame-uid-owned.tsv");
+      require(frame.frameUidOf("ownedA") == 99 && frame.frameUidOf("ownedB") == 222
+          && frame.frameUidOf("ownedC") == 333, "default seed overwrote retained frame");
+      require(frame.frameUidOf(null) == 0 && frame.frameUidOf("unmapped") == 0, "absent frame");
+      try (var rows = sql.executeQuery("SELECT class_code,frame_uid,source,note FROM class_frame_uid ORDER BY class_code")) {
+        while (rows.next()) {
+          System.out.printf("FRAME:%s:%d:%s:%s%n", rows.getString(1), rows.getInt(2),
+              rows.getString(3), rows.getString(4));
+        }
+      }
+      System.out.println("MAPPINGS " + ordered + " " + weapon.attrsOf(20));
+    }
+  }
+
   public static void main(String[] args) throws Exception {
+    if (args.length == 2 && args[0].equals("--mapping")) {
+      verifyMappings(Path.of(args[1]));
+      return;
+    }
     regression();
     System.out.println("PASS stale metadata, wrong slots, level, inherited template, duplicate and missing rows");
     if (args.length == 1) {

@@ -21,7 +21,7 @@ public final class QuestChainProgressRegression {
   private static final int OWNER = 1;
 
   public static void main(String[] args) throws Exception {
-    if (args.length != 2) {
+    if (args.length != 2 && args.length != 3) {
       throw new IllegalArgumentException("Expected Database root and separate test work directory");
     }
     Path resource = Path.of(args[0]).toRealPath();
@@ -37,6 +37,10 @@ public final class QuestChainProgressRegression {
       var result = dao.accept(OWNER, ID);
       System.out.println("accept=" + result);
       expect(db, "ACCEPTED");
+      if (args.length == 3) {
+        checkStageFault(db, dao, args[2]);
+        return;
+      }
       removeOnlyTrialChainCounter(db);
       dao.refresh(OWNER);
       expect(db, "ACCEPTED");
@@ -68,6 +72,59 @@ public final class QuestChainProgressRegression {
       }
     }
     System.out.println("chain states and reopen passed");
+  }
+
+  private static void checkStageFault(Database db, QuestRuntimeDao dao, String mode) throws Exception {
+    dao.stageEvent(OWNER, "Ep03Stage02", 1, true, "setup", metrics(1, 1).questEvidence());
+    String trigger = switch (mode) {
+      case "ignored" -> "CREATE TRIGGER stage_fault BEFORE INSERT ON p3_quest_stage_event "
+          + "WHEN NEW.run_id='fault' BEGIN UPDATE character_quest_counter SET remaining_count=0 "
+          + "WHERE character_id=1 AND kind='CHAINS'; SELECT RAISE(IGNORE); END";
+      case "rolled-back" -> "CREATE TRIGGER stage_fault BEFORE UPDATE OF remaining_count "
+          + "ON character_quest_counter WHEN OLD.kind='CHAINS' AND NEW.remaining_count=0 "
+          + "BEGIN SELECT RAISE(ROLLBACK,'quest-stage-counter-fault'); END";
+      default -> throw new IllegalArgumentException("Unknown isolated fault " + mode);
+    };
+    try (var connection = db.open(); var sql = connection.createStatement()) {
+      sql.execute(trigger);
+    }
+    String expected = mode.equals("ignored")
+        ? "Quest stage receipt was not persisted" : "quest-stage-counter-fault";
+    try {
+      dao.stageEvent(OWNER, STAGE, 1, true, "fault", metrics(4, 10).questEvidence());
+      throw new AssertionError("stage event failure ignored");
+    } catch (IllegalStateException failure) {
+      if (failure.getCause() == null || !failure.getCause().getMessage().contains(expected)) {
+        throw new AssertionError("lost original stage failure", failure);
+      }
+    }
+    expect(db, "ACCEPTED");
+    checkStageReceipt(db, 0, 1);
+    try (var connection = db.open(); var sql = connection.createStatement()) {
+      sql.execute("DROP TRIGGER stage_fault");
+    }
+    dao.stageEvent(OWNER, STAGE, 1, true, "fault", metrics(4, 10).questEvidence());
+    expect(db, "COMPLETABLE");
+    dao.stageEvent(OWNER, STAGE, 1, true, "fault", metrics(4, 10).questEvidence());
+    checkStageReceipt(db, 1, 0);
+    System.out.println("STAGE_FAULT " + mode + " original cause, no partial receipt/counter, retry once");
+  }
+
+  private static void checkStageReceipt(Database db, int receipts, int remaining) throws Exception {
+    try (var connection = db.open(); var sql = connection.createStatement()) {
+      checkCount(sql, "SELECT COUNT(*) FROM p3_quest_stage_event WHERE character_id=1 AND run_id='fault'",
+          receipts);
+      checkCount(sql, "SELECT remaining_count FROM character_quest_counter WHERE character_id=1 AND kind='CHAINS'",
+          remaining);
+    }
+  }
+
+  private static void checkCount(java.sql.Statement statement, String query, int expected) throws Exception {
+    try (var rows = statement.executeQuery(query)) {
+      if (!rows.next() || rows.getInt(1) != expected || rows.next()) {
+        throw new AssertionError("stage receipt or chain counter was not atomic");
+      }
+    }
   }
 
   private static void removeOnlyTrialChainCounter(Database db) throws Exception {

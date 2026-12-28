@@ -232,7 +232,7 @@ final class QuestActionCoordinator {
   }
 
   static void readAcceptedStageQuests(
-      Connection currentConnection, long stageEventId, ArrayList entries) throws SQLException {
+      Connection currentConnection, long stageEventId, List<String> entries) throws SQLException {
     try (PreparedStatement findCharacterQuest =
         currentConnection.prepareStatement(
             "SELECT quest_id FROM character_quest WHERE character_id=? AND state='ACCEPTED'")) {
