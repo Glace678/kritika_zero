@@ -129,8 +129,9 @@ final class RuneEnhancement {
           conn, owner, rune.inventoryId(), rune.remaining() + rune.usedCount(), rune.usedCount());
     }
     EnhanceInventoryWrites.updateOne(
-        conn, "UPDATE character_inventory SET enhance_level=? WHERE id=? AND character_id=?",
-        next, target.id(), owner);
+        conn,
+        "UPDATE character_inventory SET enhance_level=? WHERE id=? AND character_id=? AND enhance_level=?",
+        next, target.id(), owner, target.level());
     EnhanceInventoryWrites.updateOne(conn,
         "INSERT INTO solo_enhance_blessing(instance_id,character_id,misses) VALUES(?,?,?) "
             + "ON CONFLICT(instance_id) DO UPDATE SET misses=excluded.misses,character_id=excluded.character_id",
@@ -145,7 +146,7 @@ final class RuneEnhancement {
         "SELECT v.id,v.enhance_level,CAST(COALESCE(NULLIF(i.ItemLevel,''),'1') AS INTEGER),"
             + "i.EquipInfo_EquipPart,i.EnhanceInfo_Enable,ch.gold "
             + "FROM character_inventory v JOIN game_character ch ON ch.id=v.character_id "
-            + "JOIN ItemInfo i ON i.row_id=v.item_row_id "
+            + "JOIN ItemInfo i ON i.row_id=v.item_row_id AND i.Id=v.item_id "
             + "WHERE v.character_id=? AND v.tab=? AND v.slot_index=? AND v.equipped=0 AND v.stack_count=1";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, owner);

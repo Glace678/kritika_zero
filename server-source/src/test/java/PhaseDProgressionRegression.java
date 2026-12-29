@@ -218,6 +218,13 @@ public final class PhaseDProgressionRegression {
         "gift box containing rune substring must not grant rune bonus");
     check(EnhanceSync.runeBonusBps(null) == 0 && !EnhanceSync.isProtectionItem(null),
         "null item id must safely return no bonus and no protection");
+    expectIllegalArg(() -> org.jfzr.balance.EnhanceService.validateEnhanceablePart("MAIN_WEAPON", " false ", 0),
+        "trimmed false EnhanceInfo_Enable must be rejected");
+    expectIllegalArg(() -> org.jfzr.balance.EnhanceService.validateEnhanceablePart("MAIN_WEAPON", " 0 ", 0),
+        "trimmed 0 EnhanceInfo_Enable must be rejected");
+    org.jfzr.balance.EnhanceService.validateEnhanceablePart("MAIN_WEAPON", null, 0);
+    org.jfzr.balance.EnhanceService.validateEnhanceablePart("MAIN_WEAPON", "", 0);
+    org.jfzr.balance.EnhanceService.validateEnhanceablePart("MAIN_WEAPON", "   ", 0);
   }
 
   private static void expectIllegalArg(Runnable action, String message) {
@@ -291,8 +298,31 @@ public final class PhaseDProgressionRegression {
     try {
       seedAlternatingSchema(altDb);
       var normalFailSvc = new org.jfzr.balance.EnhanceService(altDb, new FixedRng(9999));
+      RuneUpgradeWritingRegression.checkNormalBlessingRollback(altDb, normalFailSvc, "INSERT ON solo_enhance_blessing");
       var n1 = normalFailSvc.apply(1, 0, 0, 4, org.jfzr.balance.EnhanceService.MATERIAL);
       check(!n1.improved() && n1.level() == 11 && n1.losses() == 1, "first normal +11 fail");
+      RuneUpgradeWritingRegression.checkNormalBlessingRollback(altDb, normalFailSvc, "UPDATE ON solo_enhance_blessing");
+      exec(altDb, "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,stack_count,equipped,tab,enhance_level) "
+          + "VALUES(98,1,2,2,7098,0,'Spoofed_Sword',1,1,0,0,0)");
+      try {
+        expectIllegalArg(() -> {
+          try {
+            normalFailSvc.apply(1, 0, 2, 4, org.jfzr.balance.EnhanceService.MATERIAL);
+          } catch (java.sql.SQLException ex) {
+            throw new AssertionError("Unexpected SQLException: " + ex.getMessage(), ex);
+          }
+        }, "EnhanceService must reject item_row_id/item_id mismatch");
+        expectIllegalArg(() -> {
+          try {
+            EnhanceSync.applyWithRunes(altDb, 1, 0, 2, 4, org.jfzr.balance.EnhanceService.MATERIAL,
+                Map.of(), false, new FixedRng(0), List.of());
+          } catch (java.sql.SQLException ex) {
+            throw new AssertionError("Unexpected SQLException: " + ex.getMessage(), ex);
+          }
+        }, "RuneEnhancement must reject item_row_id/item_id mismatch");
+      } finally {
+        exec(altDb, "DELETE FROM character_inventory WHERE id=98");
+      }
       var r1 = EnhanceSync.applyWithRunes(
           altDb, 1, 0, 0, 4, org.jfzr.balance.EnhanceService.MATERIAL,
           Map.of(6, 1), true, new FixedRng(9999), List.of());
@@ -470,6 +500,13 @@ public final class PhaseDProgressionRegression {
             + "<RequiredTierAttackPowerRange value=\"(0, 1000)\"/>"
             + "<RequiredItems type=\"associative_array\"><item>"
             + "<key value=\"Material_Ore\"/><value value=\"2\"/></item></RequiredItems>"
+            + "</value></item>"
+            + "<item><key type=\"int\" value=\"2\"/><value type=\"Apple::Sdb::ShopInfo::CraftItem\">"
+            + "<OutputItemId value=\"Sword_Test\"/><OutputItemStackCount value=\"1\"/>"
+            + "<RequiredGold value=\"500\"/><RequiredLevelRange value=\"(0, 100)\"/>"
+            + "<RequiredTierAttackPowerRange value=\"(0, 1000)\"/>"
+            + "<RequiredItems type=\"associative_array\"><item>"
+            + "<key value=\"Material_Ore\"/><value value=\"1\"/></item></RequiredItems>"
             + "</value></item></CraftItems></item></list></root>");
     CraftingService crafting = new CraftingService(db, res);
     check("ShopTest.xml".equals(crafting.sourcePathOf(new CraftingService.Key("SHOP_TEST", 1))),
@@ -489,7 +526,28 @@ public final class PhaseDProgressionRegression {
     check(resCraft.wallet() == goldBefore - 500 && resCraft.fee() == 500
         && queryLong(db, "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE item_id='Material_Ore'") == 3,
         "craft commits gold fee, material deduction, and output grant");
-    System.out.println("PASS crafting bind tracking, rollback on shortage, and atomic commit");
+    long equipGoldBefore = queryLong(db, "SELECT gold FROM game_character WHERE id=1");
+    long equipMatsBefore = queryLong(db, "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE item_id='Material_Ore'");
+    long swordsBefore = queryLong(db, "SELECT COUNT(*) FROM character_inventory WHERE item_id='Sword_Test'");
+    exec(db, "CREATE TRIGGER pause_craft_init BEFORE UPDATE OF enhance_level ON character_inventory BEGIN SELECT RAISE(IGNORE); END");
+    boolean initRollbackOk = false;
+    try {
+      crafting.craft(1, "NPC_Smith", 2, 1, 0.0);
+    } catch (java.sql.SQLException expected) {
+      initRollbackOk = expected.getMessage().contains("Crafted equipment initialization failed");
+    } finally {
+      exec(db, "DROP TRIGGER pause_craft_init");
+    }
+    check(initRollbackOk
+        && queryLong(db, "SELECT gold FROM game_character WHERE id=1") == equipGoldBefore
+        && queryLong(db, "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE item_id='Material_Ore'") == equipMatsBefore
+        && queryLong(db, "SELECT COUNT(*) FROM character_inventory WHERE item_id='Sword_Test'") == swordsBefore,
+        "craft equipment initialization failure must roll back gold, materials, and granted gear");
+    var equipCraft = crafting.craft(1, "NPC_Smith", 2, 1, 0.0);
+    check(equipCraft.wallet() == equipGoldBefore - 500
+        && queryLong(db, "SELECT COUNT(*) FROM character_inventory WHERE item_id='Sword_Test'") == swordsBefore + 1,
+        "craft equipment succeeds cleanly once initialization write is unblocked");
+    System.out.println("PASS crafting bind tracking, rollback on shortage/init-write-failure, and atomic commit");
   }
 
   private static void testQuestExtensions(Database db) throws Exception {

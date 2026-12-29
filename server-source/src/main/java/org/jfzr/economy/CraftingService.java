@@ -339,13 +339,17 @@ public final class CraftingService {
       // unidentified loot.
       var row = grant.item();
       if (grant.added() == 1 && row.count() == 1) {
-        EconomyTransaction.change(
-            connection,
-            "UPDATE character_inventory SET enhance_level=(SELECT CAST(COALESCE(NULLIF(EquipInfo_InitialEnhanceLevel,''),NULLIF(EnhanceInfo_InitialEnhanceLevel,''),'0') AS INTEGER) FROM ItemInfo WHERE row_id=?) WHERE id=? AND character_id=? AND EXISTS(SELECT 1 FROM ItemInfo WHERE row_id=? AND InventoryTab='EQUIPMENT_TAB')",
-            row.itemRowId(),
-            row.id(),
-            owner,
-            row.itemRowId());
+        int updated =
+            EconomyTransaction.change(
+                connection,
+                "UPDATE character_inventory SET enhance_level=(SELECT CAST(COALESCE(NULLIF(EquipInfo_InitialEnhanceLevel,''),NULLIF(EnhanceInfo_InitialEnhanceLevel,''),'0') AS INTEGER) FROM ItemInfo WHERE row_id=?) WHERE id=? AND character_id=? AND EXISTS(SELECT 1 FROM ItemInfo WHERE row_id=? AND InventoryTab='EQUIPMENT_TAB')",
+                row.itemRowId(),
+                row.id(),
+                owner,
+                row.itemRowId());
+        if (updated != 1) {
+          throw new SQLException("Crafted equipment initialization failed");
+        }
       }
     }
   }
