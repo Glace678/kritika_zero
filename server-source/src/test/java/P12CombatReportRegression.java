@@ -4,6 +4,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import org.jfzr.combat.EncounterGeometry;
 import org.jfzr.combat.HitFeedbackValidator;
 import org.jfzr.combat.SkillCast;
 import org.jfzr.combat.ToughnessEngine;
@@ -74,8 +75,12 @@ public final class P12CombatReportRegression {
   }
 
   static byte[] positionSyncBody(float x, float y, float z, int ts) {
+    return positionSyncBody(1, x, y, z, ts);
+  }
+
+  static byte[] positionSyncBody(int serial, float x, float y, float z, int ts) {
     byte[] body = new byte[20];
-    put32(body, 0, 1);
+    put32(body, 0, serial);
     putF32(body, 4, x);
     putF32(body, 8, y);
     putF32(body, 12, z);
@@ -84,8 +89,12 @@ public final class P12CombatReportRegression {
   }
 
   static byte[] rebirthPoseBody(float x, float y, float z) {
+    return rebirthPoseBody(1, x, y, z);
+  }
+
+  static byte[] rebirthPoseBody(int serial, float x, float y, float z) {
     byte[] body = new byte[28];
-    put32(body, 0, 1);
+    put32(body, 0, serial);
     putF32(body, 4, x);
     putF32(body, 8, y);
     putF32(body, 12, z);
@@ -390,6 +399,131 @@ public final class P12CombatReportRegression {
     check(validator.claimBasic(7, wrappedAt), "reset clears basic dedup window");
   }
 
+  private static void setRawScenePose(Session session, float[] pos, float[] dir) throws Exception {
+    var villageField = Session.class.getDeclaredField("village");
+    villageField.setAccessible(true);
+    Object village = villageField.get(session);
+    var posField = village.getClass().getDeclaredField("scenePosition");
+    posField.setAccessible(true);
+    posField.set(village, pos);
+    var dirField = village.getClass().getDeclaredField("sceneDirection");
+    dirField.setAccessible(true);
+    dirField.set(village, dir);
+  }
+
+  private static void verifyEncounterGeometryRejectsInvalidAndRebirth() throws Exception {
+    Session session = new Session("p12-geo-reject", null, Stage.GAME);
+    session.villageEntry(false);
+    session.identityFrameSent(true);
+    session.playerSerial(702);
+
+    var geometry = new EncounterGeometry();
+    geometry.npc(9001, new EncounterGeometry.Pose(0, 0, 1, 0));
+    long now = 10_000_000_000L;
+    Packet syncAtBack = new Packet(
+        P12CombatReports.OP_POSITION_SYNC, positionSyncBody(702, -100f, 0f, 0f, 1000));
+
+    // Non-finite scenePosition / sceneDirection or zero facing must not initialize geometry.
+    float[][] badPositions = {
+        {Float.NaN, 0f, 0f},
+        {Float.POSITIVE_INFINITY, 0f, 0f},
+        {0f, Float.NEGATIVE_INFINITY, 0f},
+        {1f, 2f}
+    };
+    float[] validDir = {1f, 0f, 0f};
+    for (float[] badPos : badPositions) {
+      setRawScenePose(session, badPos, validDir);
+      geometry.observe(session, syncAtBack, now);
+      check(geometry.acceptedPosition(now) == null, "invalid scenePosition rejected");
+      check(geometry.latestAcceptedPosition(now, 2_000_000_000L) == null, "no latest pos on bad pos");
+      check(!geometry.behind(9001, now), "behind false on bad scenePosition");
+    }
+
+    float[] validBackPos = {-100f, 0f, 0f};
+    float[][] badDirections = {{0f, 0f, 0f}, {Float.NaN, 0f, 0f}, {Float.POSITIVE_INFINITY, 0f, 0f}, {1f, 0f}};
+    for (float[] badDir : badDirections) {
+      setRawScenePose(session, validBackPos, badDir);
+      geometry.observe(session, syncAtBack, now);
+      check(geometry.acceptedPosition(now) == null, "invalid sceneDirection rejected");
+      check(!geometry.behind(9001, now), "behind false on bad sceneDirection");
+    }
+
+    // Zero direction via public setter and non-finite packet payloads must also be rejected.
+    session.scenePosition(validBackPos);
+    session.sceneDirection(new float[] {0f, 0f, 0f});
+    geometry.observe(session, syncAtBack, now);
+    check(!geometry.behind(9001, now), "zero direction via setter rejected");
+
+    session.sceneDirection(validDir);
+    geometry.observe(session, new Packet(
+        P12CombatReports.OP_POSITION_SYNC, positionSyncBody(702, Float.NaN, 0f, 0f, 1000)), now);
+    geometry.observe(session, new Packet(
+        P12CombatReports.OP_POSITION_SYNC, positionSyncBody(702, Float.POSITIVE_INFINITY, 0f, 0f, 1000)), now);
+    check(geometry.acceptedPosition(now) == null, "non-finite packet payload rejected");
+    check(!geometry.behind(9001, now), "non-finite packet cannot grant behind");
+
+    // OP_REBIRTH_POS (0x0968) must be ignored by EncounterGeometry.observe.
+    Packet rebirth = new Packet(
+        P12CombatReports.OP_REBIRTH_POS, rebirthPoseBody(702, -100f, 0f, 0f));
+    geometry.observe(session, rebirth, now);
+    geometry.observe(session, rebirth, now + 100_000_000L);
+    check(geometry.acceptedPosition(now + 100_000_000L) == null, "0x0968 ignored");
+    check(geometry.latestAcceptedPosition(now + 100_000_000L, 2_000_000_000L) == null, "0x0968 no latest");
+    check(!geometry.behind(9001, now + 100_000_000L), "0x0968 cannot grant behind");
+
+    // First OP_POSITION_SYNC only anchors origin and never grants instant behind on poisoned pose.
+    geometry.observe(session, syncAtBack, now + 200_000_000L);
+    check(geometry.acceptedPosition(now + 200_000_000L) == null, "first packet only anchors");
+    check(!geometry.behind(9001, now + 200_000_000L), "single packet behind boss denied");
+  }
+
+  private static void verifyEncounterGeometryLegitMovementAndTeleport() {
+    Session session = new Session("p12-geo-valid", null, Stage.GAME);
+    session.villageEntry(false);
+    session.identityFrameSent(true);
+    session.playerSerial(703);
+    session.scenePosition(new float[] {0f, 5f, 100f});
+    session.sceneDirection(new float[] {0f, 0f, -1f});
+
+    var geometry = new EncounterGeometry();
+    geometry.npc(9001, new EncounterGeometry.Pose(0, 0, 1, 0));
+    var origin = new org.jfzr.game.VerifiedPracticeEntry.Pose(0f, 5f, 100f, 0f, 0f, -1f);
+    long t0 = 20_000_000_000L;
+
+    // Anchor at valid sector entry.
+    geometry.observe(session, new Packet(
+        P12CombatReports.OP_POSITION_SYNC, positionSyncBody(703, 0f, 5f, 100f, 1000)), t0);
+    check(geometry.stillAtPracticeOrigin(origin), "still at origin after anchor");
+    check(!geometry.behind(9001, t0), "not behind after anchor");
+
+    // Teleport over speed budget rejected.
+    long t1 = t0 + 100_000_000L;
+    geometry.observe(session, new Packet(
+        P12CombatReports.OP_POSITION_SYNC, positionSyncBody(703, -5000f, 5f, 0f, 1100)), t1);
+    check(geometry.acceptedPosition(t1) == null, "teleport rejected");
+    check(geometry.latestAcceptedPosition(t1, 2_000_000_000L) == null, "teleport has no latest");
+    check(!geometry.behind(9001, t1), "teleport cannot grant behind");
+
+    // Move within speed budget behind enemy, then step toward enemy so facing aligns.
+    long t2 = t1 + 100_000_000L;
+    geometry.observe(session, new Packet(
+        P12CombatReports.OP_POSITION_SYNC, positionSyncBody(703, -100f, 5f, 0f, 1200)), t2);
+    check(geometry.acceptedPosition(t2) != null, "valid move accepted");
+    check(!geometry.stillAtPracticeOrigin(origin), "left practice origin after move");
+
+    long t3 = t2 + 100_000_000L;
+    geometry.observe(session, new Packet(
+        P12CombatReports.OP_POSITION_SYNC, positionSyncBody(703, -80f, 5f, 0f, 1300)), t3);
+    check(geometry.behind(9001, t3), "legitimate flank behind enemy returns true");
+    var latest = geometry.latestAcceptedPosition(t3 + 500_000_000L, 2_000_000_000L);
+    check(latest != null && latest.x() == -80.0 && latest.y() == 5.0 && latest.z() == 0.0,
+        "latestAcceptedPosition returns verified coordinates");
+    check(geometry.latestAcceptedPosition(t3 + 2_000_000_000L, 2_000_000_000L) == null,
+        "latestAcceptedPosition expires at maxAgeNanos");
+    check(geometry.latestAcceptedPosition(t3 - 1L, 2_000_000_000L) == null,
+        "latestAcceptedPosition rejects negative age");
+  }
+
   public static void main(String[] arguments) throws Exception {
     check(P12CombatReports.supports(18750), "supports damage");
     check(P12CombatReports.supports(12148), "supports change hp results");
@@ -422,6 +556,8 @@ public final class P12CombatReportRegression {
     verifyCombatActionRouterLocksAuthoritativeHpMp();
     verifyProjectileHitCap();
     verifyBasicToughnessBurstDedup();
+    verifyEncounterGeometryRejectsInvalidAndRebirth();
+    verifyEncounterGeometryLegitMovementAndTeleport();
 
     System.out.println("{\"assertions\":" + checks + "}");
   }

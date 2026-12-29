@@ -19,6 +19,8 @@ public final class EncounterGeometry {
     }
   }
 
+  private static final int OP_REBIRTH_POS = 0x0968;
+
   private final Map<Integer, Pose> enemies = new HashMap<>();
   private List<SdbSectorReader.Pop> base;
   private Pose player;
@@ -80,46 +82,80 @@ public final class EncounterGeometry {
     if (clientSession.villageEntry()
         || !clientSession.identityFrameSent()
         || clientSession.playerSerial() == 0
+        || packet.opcode() == OP_REBIRTH_POS
         || !LootPositionCodec.supports(packet.opcode())) {
       return;
     }
 
     try {
       for (var pt : LootPositionCodec.read(packet.opcode(), packet.body())) {
-        if (pt.serial() != clientSession.playerSerial()) {
+        if (pt.serial() != clientSession.playerSerial()
+            || !Double.isFinite(pt.x())
+            || !Double.isFinite(pt.y())
+            || !Double.isFinite(pt.z())) {
           continue;
         }
-
         if (player == null) {
-          float[] pos = clientSession.scenePosition(), dir = clientSession.sceneDirection();
-          if (pos == null || dir == null) {
-            return;
-          }
-          player = new Pose(pos[0], pos[2], dir[0], dir[2]);
-          playerHeight = pos[1];
-          credit = 100;
-          tick = now;
+          anchorInitialPose(clientSession, now);
+          return;
         }
-        credit = Math.min(600, credit + Math.max(0, now - tick) * 1e-9 * 1200);
-        tick = now;
-        double dx = pt.x() - player.x, dz = pt.z() - player.z, n = Math.hypot(dx, dz);
-        double spent =
-            useVerticalTravel ? HitFeedbackValidator.travel(dx, pt.y() - playerHeight, dz) : n;
-        if (!Double.isFinite(spent) || spent > credit) {
-          continue;
-        }
-
-        credit -= spent;
-        playerHeight = pt.y();
-        accepted = now;
-        double x = pt.x(), z = pt.z();
-        double faceX = n > .5 ? dx / n : player.dx;
-        double faceZ = n > .5 ? dz / n : player.dz;
-        player = new Pose(x, z, faceX, faceZ);
+        advancePose(pt, now);
       }
     } catch (IllegalArgumentException ignored) {
       /* no authoritative position update */
     }
+  }
+
+  private void anchorInitialPose(Session clientSession, long now) {
+    float[] pos = clientSession.scenePosition();
+    float[] dir = clientSession.sceneDirection();
+    Pose init = initialPose(pos, dir);
+    if (init == null) {
+      return;
+    }
+    player = init;
+    playerHeight = pos[1];
+    credit = 100;
+    tick = now;
+  }
+
+  private void advancePose(LootPositionCodec.Position pt, long now) {
+    credit = Math.min(600, credit + Math.max(0, now - tick) * 1e-9 * 1200);
+    tick = now;
+    double dx = pt.x() - player.x;
+    double dz = pt.z() - player.z;
+    double n = Math.hypot(dx, dz);
+    double spent =
+        useVerticalTravel ? HitFeedbackValidator.travel(dx, pt.y() - playerHeight, dz) : n;
+    if (!Double.isFinite(spent) || spent > credit) {
+      return;
+    }
+    double faceX = n > .5 ? dx / n : player.dx;
+    double faceZ = n > .5 ? dz / n : player.dz;
+    Pose next = new Pose(pt.x(), pt.z(), faceX, faceZ);
+    if (!next.valid()) {
+      return;
+    }
+    credit -= spent;
+    playerHeight = pt.y();
+    accepted = now;
+    player = next;
+  }
+
+  private static Pose initialPose(float[] pos, float[] dir) {
+    if (pos == null || pos.length < 3 || dir == null || dir.length < 3) {
+      return null;
+    }
+    if (!Float.isFinite(pos[0])
+        || !Float.isFinite(pos[1])
+        || !Float.isFinite(pos[2])
+        || !Float.isFinite(dir[0])
+        || !Float.isFinite(dir[1])
+        || !Float.isFinite(dir[2])) {
+      return null;
+    }
+    Pose init = new Pose(pos[0], pos[2], dir[0], dir[2]);
+    return init.valid() ? init : null;
   }
 
   public boolean stillAtPracticeOrigin(org.jfzr.game.VerifiedPracticeEntry.Pose origin) {
@@ -134,6 +170,20 @@ public final class EncounterGeometry {
         : null;
   }
 
+  public org.jfzr.physics.Vec latestAcceptedPosition(long now, long maxAgeNanos) {
+    if (player == null
+        || !player.valid()
+        || accepted == 0
+        || !Double.isFinite(playerHeight)) {
+      return null;
+    }
+    long age = now - accepted;
+    if (age < 0 || age >= maxAgeNanos) {
+      return null;
+    }
+    return new org.jfzr.physics.Vec(player.x, playerHeight, player.z);
+  }
+
   public void inspectPosition(org.jfzr.world.stage.StageObservation.Row row) {
     if (player != null && accepted != 0) {
       row.position(player.x, playerHeight, player.z);
@@ -141,7 +191,10 @@ public final class EncounterGeometry {
   }
 
   public boolean behind(int serial, long now) {
-    return accepted != 0 && now - accepted < 2_000_000_000L && behind(player, enemies.get(serial));
+    return accepted != 0
+        && now - accepted >= 0
+        && now - accepted < 2_000_000_000L
+        && behind(player, enemies.get(serial));
   }
 
   public static boolean behind(Pose pose, Pose inputPose) {
