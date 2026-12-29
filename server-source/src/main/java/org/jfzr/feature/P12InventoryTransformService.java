@@ -170,7 +170,23 @@ public final class P12InventoryTransformService {
       StarEngraveService.levelUp(stateDao, characterId, clientSession, packet, overrides);
       return;
     }
+    if (opcode == OP_MAKE_JEWEL_SOCKET) {
+      JewelSocketService.makeJewelSocket(stateDao, characterId, clientSession, packet, overrides);
+      return;
+    }
+    if (opcode == OP_UPGRADE_JEWEL_SOCKET) {
+      JewelSocketService.upgradeJewelSocket(stateDao, characterId, clientSession, packet, overrides);
+      return;
+    }
+    if (opcode == OP_INSERT_JEWEL_ITEM) {
+      JewelSocketService.insertJewelItem(stateDao, characterId, clientSession, packet, overrides);
+      return;
+    }
     if (opcode == OP_UPGRADE_JEWEL_ITEM) {
+      if (packet.bodyLength() > 0) {
+        JewelSocketService.upgradeJewelItem(stateDao, characterId, clientSession, packet, overrides);
+        return;
+      }
       P12StockSaveBridge.StockActionResult stock =
           P12StockSaveBridge.upgradeJewelItemAtomic(stateDao, characterId);
       if (cannotDeliverLiveGrant(clientSession, stock)) {
