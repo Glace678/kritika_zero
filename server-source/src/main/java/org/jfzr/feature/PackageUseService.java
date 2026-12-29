@@ -11,9 +11,7 @@ import org.jfzr.game.GameContext;
 import org.jfzr.protocol.ConsumableUseCodec;
 import org.jfzr.protocol.PackageUseCodec;
 import org.jfzr.protocol.Packet;
-import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
-import org.jfzr.protocol.QuestCodec;
 import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.session.Session;
 import org.slf4j.Logger;
@@ -46,14 +44,14 @@ public final class PackageUseService {
   private static PackageSource resolvePackageSource(
       GameContext gameContext,
       Session clientSession,
-      Packet packet,
+      String requestedItem,
       PackageUseCodec.Request currentRequest) {
     int currentTab = currentRequest.tab();
     int currentSlot = currentRequest.slot();
     if (currentTab < 0 || currentSlot == 65535) {
       List entries =
           gameContext.features().db().inventory((long) clientSession.characterId()).stream()
-              .filter(invRow -> !invRow.equipped() && invRow.itemId().equals(requestItem(packet)))
+              .filter(invRow -> !invRow.equipped() && invRow.itemId().equals(requestedItem))
               .toList();
       if (entries.size() != 1) {
         throw new IllegalArgumentException("Package source is not unique");
@@ -77,7 +75,8 @@ public final class PackageUseService {
         throw new IllegalArgumentException("Unverified cash/key package request");
       }
 
-      var source = resolvePackageSource(gameContext, clientSession, packet, currentRequest);
+      var source =
+          resolvePackageSource(gameContext, clientSession, currentRequest.item(), currentRequest);
       int currentTab = source.tab(), currentSlot = source.slot();
       outcome =
           new ConsumableUseDao(gameContext.database())
@@ -108,6 +107,14 @@ public final class PackageUseService {
       outcome = new ConsumableUseDao.Outcome("INVALID_DATA", "", null, 0, List.of(), "");
     }
 
+    publishOutcome(gameContext, clientSession, currentRequest, outcome);
+  }
+
+  private static void publishOutcome(
+      GameContext gameContext,
+      Session clientSession,
+      PackageUseCodec.Request currentRequest,
+      ConsumableUseDao.Outcome outcome) {
     if (outcome.ok()) {
       publishOpenedPackage(gameContext, clientSession, outcome);
     }
@@ -120,26 +127,20 @@ public final class PackageUseService {
         clientSession,
         new Packet(58770, new PacketWriter().u8(outcome.ok() ? 1 : 0).toByteArray()));
     if (!outcome.ok()) {
-      boolean absentPackageSupport = outcome.code().equals("UNSUPPORTED_PACKAGE");
-      String text;
-      if (outcome.code().equals("INVENTORY_FULL")) {
-        text = "\u80cc\u5305\u7a7a\u95f4\u4e0d\u8db3\uff0c\u793c\u5305\u5df2\u4fdd\u7559\u3002";
-      } else {
-        if (absentPackageSupport) {
-          text =
-              "\u8be5\u793c\u5305\u6682\u4e0d\u652f\u6301\uff0c\u7269\u54c1\u5df2\u4fdd\u7559\u3002";
-        } else {
-          text =
-              "\u793c\u5305\u6761\u4ef6\u6216\u9009\u62e9\u4e0d\u5339\u914d\uff0c\u7269"
-                  + "\u54c1\u5df2\u4fdd\u7559\u3002";
-        }
-      }
-
-      gameContext.sendPacket(clientSession, new Packet(3695, RoleListBuilder.wstr(text)));
+      gameContext.sendPacket(
+          clientSession, new Packet(3695, RoleListBuilder.wstr(failureNotice(outcome.code()))));
     }
   }
 
-  private static String requestItem(Packet packet) {
-    return QuestCodec.readString(new PacketReader(packet.body()));
+  private static String failureNotice(String code) {
+    return switch (code) {
+      case "INVENTORY_FULL" ->
+          "\u80cc\u5305\u7a7a\u95f4\u4e0d\u8db3\uff0c\u793c\u5305\u5df2\u4fdd\u7559\u3002";
+      case "UNSUPPORTED_PACKAGE" ->
+          "\u8be5\u793c\u5305\u6682\u4e0d\u652f\u6301\uff0c\u7269\u54c1\u5df2\u4fdd\u7559\u3002";
+      default ->
+          "\u793c\u5305\u6761\u4ef6\u6216\u9009\u62e9\u4e0d\u5339\u914d\uff0c\u7269"
+              + "\u54c1\u5df2\u4fdd\u7559\u3002";
+    };
   }
 }
