@@ -8,145 +8,272 @@ package org.jfzr.game;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.HashMap;
 import java.util.Map;
 import org.jfzr.data.Database;
 
 public final class StageCombatPowerCalculator {
+  private static final Map<String, Double> NATIVE_DEFAULTS =
+      Map.of(
+          "percent", 100.0,
+          "primary_step", 20.0,
+          "primary_linear", 5.0E-4,
+          "primary_step_bonus", 0.03,
+          "attack_factor", 1.0,
+          "critical_BaseProbability", 1.0,
+          "critical_DeltaPerValueDiff", 1.0,
+          "critical_Min", 0.0,
+          "critical_Max", 6.0);
+
   private final Database db;
 
   public StageCombatPowerCalculator(Database inputDb) {
     this.db = inputDb;
   }
 
+  public record Breakdown(
+      String primaryStatusId,
+      double baseAttack,
+      double primaryAdjustedAttack,
+      double expectedCriticalFactor,
+      double attackSpeedFactor,
+      double damageFactor,
+      float totalCombatPower,
+      boolean usedFallback,
+      boolean clamped) {}
+
+  private record LookupValue<T>(T value, boolean fallback) {}
+
   public float calculate(String classId, int characterLevel, Map<String, Double> characterStats) {
+    return calculateBreakdown(classId, characterLevel, characterStats).totalCombatPower();
+  }
+
+  public Breakdown calculateBreakdown(
+      String classId, int characterLevel, Map<String, Double> characterStats) {
+    Map<String, Double> safeStats = characterStats == null ? Map.of() : characterStats;
     try (Connection connection = db.open()) {
-      Map<String, Double> combatSettings = loadSettings(connection);
-      String primaryStatusId = loadPrimaryStatusId(connection, classId);
-      double requiredCriticalRating = loadRequiredCriticalRating(connection, characterLevel);
+      LookupValue<Map<String, Double>> settings = loadSettings(connection);
+      LookupValue<String> primaryStatusId = loadPrimaryStatusId(connection, classId);
+      LookupValue<Double> requiredCritical = loadRequiredCriticalRating(connection, characterLevel);
+      boolean fallback =
+          settings.fallback() || primaryStatusId.fallback() || requiredCritical.fallback();
       return combineCombatFactors(
-          combatSettings, characterStats, primaryStatusId, requiredCriticalRating);
+          settings.value(), safeStats, primaryStatusId.value(), requiredCritical.value(), fallback);
     } catch (Exception failure) {
       throw new IllegalStateException("Calculate native combat power failed", failure);
     }
   }
 
-  private static Map<String, Double> loadSettings(Connection connection)
-      throws java.sql.SQLException {
-    Map<String, Double> settings = new HashMap<>();
-
-    try (Statement statement = connection.createStatement();
-        ResultSet rows =
-            statement.executeQuery("SELECT key,value FROM stage_combat_power_setting"); ) {
-      while (rows.next()) {
-        settings.put(rows.getString(1), rows.getDouble(2));
+  private static boolean hasRelation(Connection connection, String tableName) throws SQLException {
+    String sql =
+        "SELECT 1 FROM sqlite_schema WHERE name=? COLLATE NOCASE AND type IN ('table','view')";
+    try (PreparedStatement query = connection.prepareStatement(sql)) {
+      query.setString(1, tableName);
+      try (ResultSet rows = query.executeQuery()) {
+        return rows.next();
       }
     }
-    return settings;
   }
 
-  private static String loadPrimaryStatusId(Connection connection, String classId)
-      throws java.sql.SQLException {
+  private static LookupValue<Map<String, Double>> loadSettings(Connection connection)
+      throws SQLException {
+    Map<String, Double> settings = new HashMap<>(NATIVE_DEFAULTS);
+    if (!hasRelation(connection, "stage_combat_power_setting")) {
+      return new LookupValue<>(settings, true);
+    }
+    int loaded = 0;
+    try (Statement statement = connection.createStatement();
+        ResultSet rows =
+            statement.executeQuery("SELECT key,value FROM stage_combat_power_setting")) {
+      while (rows.next()) {
+        double value = rows.getDouble(2);
+        if (Double.isFinite(value)) {
+          settings.put(rows.getString(1), value);
+          loaded++;
+        }
+      }
+    }
+    return new LookupValue<>(settings, loaded < NATIVE_DEFAULTS.size());
+  }
+
+  private static LookupValue<String> loadPrimaryStatusId(Connection connection, String classId)
+      throws SQLException {
+    if (classId == null || classId.isBlank() || !hasRelation(connection, "ClassInfo")) {
+      return new LookupValue<>("", true);
+    }
     try (PreparedStatement findClassInfo =
         connection.prepareStatement(
             "SELECT BaseStatusId FROM ClassInfo WHERE Id=? ORDER BY row_id LIMIT 1")) {
       findClassInfo.setString(1, classId);
-
       try (ResultSet currentRows = findClassInfo.executeQuery()) {
         if (!currentRows.next()) {
-          throw new IllegalArgumentException("Unknown combat power class");
+          return new LookupValue<>("", true);
         }
-
-        return currentRows.getString(1);
+        String baseStatusId = currentRows.getString(1);
+        return new LookupValue<>(baseStatusId == null ? "" : baseStatusId, false);
       }
     }
   }
 
-  private static double loadRequiredCriticalRating(Connection connection, int characterLevel)
-      throws java.sql.SQLException {
-    try (PreparedStatement findStageCombatPowerCriticalRequirement =
+  private static LookupValue<Double> loadRequiredCriticalRating(
+      Connection connection, int characterLevel) throws SQLException {
+    if (!hasRelation(connection, "stage_combat_power_critical_requirement")) {
+      return new LookupValue<>(0.0, true);
+    }
+    try (PreparedStatement exact =
         connection.prepareStatement(
             "SELECT required_rating FROM stage_combat_power_critical_requirement WHERE level=?")) {
-      findStageCombatPowerCriticalRequirement.setInt(1, characterLevel);
-
-      try (ResultSet localRows = findStageCombatPowerCriticalRequirement.executeQuery()) {
-        if (!localRows.next()) {
-          throw new IllegalArgumentException(
-              "Missing critical rating requirement for level" + characterLevel);
+      exact.setInt(1, characterLevel);
+      try (ResultSet rows = exact.executeQuery()) {
+        if (rows.next()) {
+          double value = rows.getDouble(1);
+          if (Double.isFinite(value) && value > 0.0) {
+            return new LookupValue<>(value, false);
+          }
         }
-
-        return localRows.getDouble(1);
       }
     }
+    try (PreparedStatement nearest =
+        connection.prepareStatement(
+            "SELECT required_rating FROM stage_combat_power_critical_requirement"
+                + " WHERE required_rating > 0 ORDER BY ABS(level - ?), level LIMIT 1")) {
+      nearest.setInt(1, characterLevel);
+      try (ResultSet rows = nearest.executeQuery()) {
+        if (rows.next()) {
+          double value = rows.getDouble(1);
+          if (Double.isFinite(value) && value > 0.0) {
+            return new LookupValue<>(value, true);
+          }
+        }
+      }
+    }
+    return new LookupValue<>(0.0, true);
   }
 
-  private static float combineCombatFactors(
+  private static Breakdown combineCombatFactors(
       Map<String, Double> combatSettings,
       Map<String, Double> characterStats,
       String primaryStatusId,
-      double requiredCriticalRating) {
-    float percentScale = setting(combatSettings, "percent");
-    float primaryStatus =
+      double requiredCriticalRating,
+      boolean usedFallback) {
+    double percentScale = positiveSetting(combatSettings, "percent", 100.0);
+    double primaryStep = positiveSetting(combatSettings, "primary_step", 20.0);
+    double primaryStatus =
         primaryStatusId != null && !primaryStatusId.isBlank()
-            ? value(characterStats, primaryStatusId)
-            : 0.0F;
-    int baseAttack =
-        (int) (value(characterStats, "AttackPower") * setting(combatSettings, "attack_factor"));
-    float primarySteps = primaryStatus / setting(combatSettings, "primary_step");
-    float wholePrimarySteps = (float) Math.floor((double) primarySteps);
-    float primaryStepBonus =
-        (float)
-            ((double) wholePrimarySteps * (Double) combatSettings.get("primary_step_bonus")
-                + (double) primaryStatus * (Double) combatSettings.get("primary_linear"));
-    int primaryAdjustedAttack =
-        baseAttack + (int) ((double) primaryStepBonus * (double) baseAttack);
-    float scaledAttackSpeed = value(characterStats, "AttackSpeed") * percentScale;
-    double criticalBaseProbability =
-        (Double) combatSettings.get("critical_BaseProbability")
-            + ((double) ((int) value(characterStats, "CriticalRating")) - requiredCriticalRating)
-                / requiredCriticalRating
-                * (Double) combatSettings.get("critical_DeltaPerValueDiff");
-    criticalBaseProbability =
-        Math.max(
-            (Double) combatSettings.get("critical_Min"),
-            Math.min((Double) combatSettings.get("critical_Max"), criticalBaseProbability));
-    float scaledCriticalProbability =
-        (float)
-            (Math.max(
-                    0.0,
-                    criticalBaseProbability + (double) value(characterStats, "CriticalBonusRate"))
-                * (double) percentScale);
-    float generalCriticalDamage = value(characterStats, "CriticalDamageRate") * percentScale;
-    float monsterCriticalDamage =
-        value(characterStats, "CriticalDamageRatePlusToMonster") * percentScale;
-    float scaledDamageBonus = value(characterStats, "DamagePlusRate") * percentScale;
-    float combinedCriticalDamage = generalCriticalDamage + monsterCriticalDamage;
+            ? nonNegativeValue(characterStats, primaryStatusId)
+            : 0.0;
+    double baseAttack =
+        safeFloor(nonNegativeValue(characterStats, "AttackPower") * setting(combatSettings, "attack_factor"));
+    double primaryAdjustedAttack =
+        computeAdjustedAttack(baseAttack, primaryStatus, primaryStep, combatSettings);
+    double attackSpeedFactor = nonNegativeValue(characterStats, "AttackSpeed");
     double expectedCriticalFactor =
-        ((double) combinedCriticalDamage - (double) percentScale)
-                * (double) scaledCriticalProbability
-                / (double) percentScale
-            + (double) percentScale;
-    double damageFactor =
-        ((double) scaledDamageBonus + (double) percentScale) / (double) percentScale;
-    return (float)
-        (expectedCriticalFactor
-            * (double) primaryAdjustedAttack
-            * ((double) scaledAttackSpeed / (double) percentScale)
-            / (double) percentScale
-            * damageFactor);
+        computeExpectedCriticalFactor(
+            combatSettings, characterStats, requiredCriticalRating, percentScale);
+    double scaledDamageBonus = finiteValue(characterStats, "DamagePlusRate") * percentScale;
+    double damageFactor = Math.max(0.0, (scaledDamageBonus + percentScale) / percentScale);
+    double rawTotal =
+        expectedCriticalFactor
+            * primaryAdjustedAttack
+            * attackSpeedFactor
+            / percentScale
+            * damageFactor;
+    boolean clamped = !Double.isFinite(rawTotal) || rawTotal < 0.0 || rawTotal > Float.MAX_VALUE;
+    float totalCombatPower = clampFloat(rawTotal);
+    return new Breakdown(
+        primaryStatusId == null ? "" : primaryStatusId,
+        baseAttack,
+        primaryAdjustedAttack,
+        expectedCriticalFactor,
+        attackSpeedFactor,
+        damageFactor,
+        totalCombatPower,
+        usedFallback,
+        clamped);
   }
 
-  private static float value(Map<String, Double> lookup, String valueKey) {
-    return lookup.getOrDefault(valueKey, 0.0).floatValue();
+  private static double computeAdjustedAttack(
+      double baseAttack, double primaryStatus, double primaryStep, Map<String, Double> settings) {
+    double wholePrimarySteps = Math.floor(primaryStatus / primaryStep);
+    double primaryStepBonus =
+        wholePrimarySteps * setting(settings, "primary_step_bonus")
+            + primaryStatus * setting(settings, "primary_linear");
+    double bonusAttack = safeFloor(Math.max(0.0, primaryStepBonus) * baseAttack);
+    double sum = baseAttack + bonusAttack;
+    return Double.isFinite(sum) ? sum : Double.MAX_VALUE;
   }
 
-  private static float setting(Map<String, Double> lookup, String settingKey) {
-    Double doubleValue = (Double) lookup.get(settingKey);
-    if (doubleValue != null && Double.isFinite(doubleValue)) {
-      return doubleValue.floatValue();
-    } else {
-      throw new IllegalStateException("Missing combat power setting" + settingKey);
+  private static double computeExpectedCriticalFactor(
+      Map<String, Double> combatSettings,
+      Map<String, Double> characterStats,
+      double requiredCriticalRating,
+      double percentScale) {
+    double critBase = setting(combatSettings, "critical_BaseProbability");
+    double critDelta = setting(combatSettings, "critical_DeltaPerValueDiff");
+    double critMin = setting(combatSettings, "critical_Min");
+    double critMax = Math.max(critMin, setting(combatSettings, "critical_Max"));
+    double criticalBaseProbability = critBase;
+    if (requiredCriticalRating > 0.0 && Double.isFinite(requiredCriticalRating)) {
+      double critRating = safeFloor(nonNegativeValue(characterStats, "CriticalRating"));
+      criticalBaseProbability =
+          critBase + (critRating - requiredCriticalRating) / requiredCriticalRating * critDelta;
     }
+    criticalBaseProbability = Math.max(critMin, Math.min(critMax, criticalBaseProbability));
+    double scaledCriticalProbability =
+        Math.max(0.0, criticalBaseProbability + finiteValue(characterStats, "CriticalBonusRate"))
+            * percentScale;
+    double combinedCriticalDamage =
+        (finiteValue(characterStats, "CriticalDamageRate")
+                + finiteValue(characterStats, "CriticalDamageRatePlusToMonster"))
+            * percentScale;
+    double expected =
+        (combinedCriticalDamage - percentScale) * scaledCriticalProbability / percentScale
+            + percentScale;
+    return Double.isFinite(expected) ? Math.max(0.0, expected) : Double.MAX_VALUE;
+  }
+
+  private static double safeFloor(double value) {
+    if (!Double.isFinite(value) || value <= 0.0) {
+      return 0.0;
+    }
+    return Math.floor(value);
+  }
+
+  private static float clampFloat(double value) {
+    if (Double.isNaN(value) || value <= 0.0) {
+      return 0.0F;
+    }
+    if (value >= Float.MAX_VALUE) {
+      return Float.MAX_VALUE;
+    }
+    return (float) value;
+  }
+
+  private static double finiteValue(Map<String, Double> lookup, String key) {
+    Double raw = lookup.get(key);
+    if (raw == null || !Double.isFinite(raw)) {
+      return 0.0;
+    }
+    return raw;
+  }
+
+  private static double nonNegativeValue(Map<String, Double> lookup, String key) {
+    return Math.max(0.0, finiteValue(lookup, key));
+  }
+
+  private static double setting(Map<String, Double> lookup, String key) {
+    Double value = lookup.get(key);
+    if (value != null && Double.isFinite(value)) {
+      return value;
+    }
+    return NATIVE_DEFAULTS.getOrDefault(key, 0.0);
+  }
+
+  private static double positiveSetting(
+      Map<String, Double> lookup, String key, double fallbackValue) {
+    double value = setting(lookup, key);
+    return value > 0.0 && Double.isFinite(value) ? value : fallbackValue;
   }
 }

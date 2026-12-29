@@ -27,7 +27,7 @@ final class RoleCreatedProjection {
     if (currentSnapshot.active().isEmpty() && currentSnapshot.completed().isEmpty()) {
       Map<String, Object> lookup = new LinkedHashMap<>();
       putNewRoleInventory(lookup, inputSnapshot);
-      putNewRoleQuestAndSocialFields(lookup, inputSnapshot);
+      putNewRoleQuestAndSocialFields(lookup, inputSnapshot, currentSnapshot);
       putNewRoleMissionAndUsageFields(lookup, inputSnapshot);
       putNewRoleLateGameFields(lookup, inputSnapshot);
 
@@ -63,13 +63,13 @@ final class RoleCreatedProjection {
             "StaticInfo",
             inputSnapshot.staticInfo(),
             "DynamicInfo",
-            inputSnapshot.dynamicInfo(),
+            RoleSnapshotProjector.enrichDynamicInfo(this.ctx, inputSnapshot),
             "Skills",
             inputSnapshot.skills(),
             "QuickSlots",
             this.panels.quickSlots(inputSnapshot),
             "Licenses",
-            List.of(),
+            RoleSnapshotProjector.stageLicenses(this.ctx, inputSnapshot.character().id()),
             "EquipItems",
             inputSnapshot.equipmentGroups(),
             "SubAvatarSlots",
@@ -88,7 +88,8 @@ final class RoleCreatedProjection {
             RoleAppearanceValues.m("List", List.of(), "NextSerial", 0L)));
   }
 
-  private void putNewRoleQuestAndSocialFields(Map<String, Object> lookup, Snapshot inputSnapshot) {
+  private void putNewRoleQuestAndSocialFields(
+      Map<String, Object> lookup, Snapshot inputSnapshot, QuestDao.Snapshot questSnapshot) {
     lookup.putAll(
         RoleAppearanceValues.m(
             "AcceptedQuests",
@@ -96,7 +97,7 @@ final class RoleCreatedProjection {
             "PartyAcceptedQuests",
             List.of(),
             "QuestsOnNoticeList",
-            List.of(),
+            questSnapshot.notices(),
             "CraftsOnNoticeList",
             List.of(),
             "UpgradesOnNoticeList",
@@ -109,10 +110,13 @@ final class RoleCreatedProjection {
             List.of(),
             "TitleSubGroupStepRewardEventOption",
             List.of(),
+            // RolePlayerInfoNativeCodec enforces an empty list for ActiveTitles; active titles
+            // are projected via TitleSelectionSync (0x0641 -> 0x23b5) and RoleSnapshotProjector.
             "ActiveTitles",
             List.of(),
             "SelectedTitles",
-            this.panels.selectedTitleValues(inputSnapshot),
+            RoleSnapshotProjector.selectedTitleValues(
+                this.ctx.database(), inputSnapshot.character().id()),
             "Tutorials",
             inputSnapshot.etc().get("Tutorials"),
             "CustomizingData",
@@ -153,17 +157,8 @@ final class RoleCreatedProjection {
             "CompletedDailyToDoList",
             List.of(),
             "DailyTodoAchievement",
-            RoleAppearanceValues.m(
-                "DayPoint",
-                0L,
-                "WeekPoint",
-                0L,
-                "WeekReward",
-                0L,
-                "UserResetCount",
-                0L,
-                "IsWeeklyRewardReceived",
-                0L),
+            RoleSnapshotProjector.dailyTodoAchievement(
+                this.ctx.database(), inputSnapshot.character().id()),
             "EventMissions",
             List.of(),
             "Abilities",

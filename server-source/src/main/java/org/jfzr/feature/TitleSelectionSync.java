@@ -5,7 +5,7 @@
 
 package org.jfzr.feature;
 
-import org.jfzr.data.dao.QuestAuxiliaryDao;
+import java.time.Instant;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.*;
 import org.jfzr.session.Session;
@@ -30,10 +30,14 @@ final class TitleSelectionSync {
       return true;
     }
 
+    long nowEpochSec = Instant.now().getEpochSecond();
     if (packet.opcode() == 0x0641) {
       NativeRequestEnvelope.payload(packet, 0, 0);
+      TitleSelection.pruneExpiredAt(
+          gameContext.database(), clientSession.characterId(), nowEpochSec);
       for (var title :
-          new QuestAuxiliaryDao(gameContext.database()).titles(clientSession.characterId(), "")) {
+          RoleSnapshotProjector.activeOwnedTitles(
+              gameContext.database(), clientSession.characterId(), nowEpochSec)) {
         gameContext.sendPacket(
             clientSession, new Packet(0x23b5, QuestAuxiliaryCodec.activeTitle(title)));
       }
@@ -46,7 +50,8 @@ final class TitleSelectionSync {
       }
 
       var character = gameContext.characters().findById(clientSession.characterId());
-      TitleSelection.set(gameContext.database(), character.id(), (int) slot, title);
+      TitleSelection.setAt(
+          gameContext.database(), character.id(), (int) slot, title, nowEpochSec);
       gameContext.sendPacket(
           clientSession,
           new Packet(
@@ -63,8 +68,9 @@ final class TitleSelectionSync {
     var role = new RoleBusinessFrames(gameContext);
     gameContext.sendPacket(
         clientSession,
-        role.byOpcode(
-            role.snapshot(clientSession.account(), character, clientSession.villageEntry()), 8002));
+        RoleSnapshotProjector.selectedTitlesPacket(
+            gameContext,
+            role.snapshot(clientSession.account(), character, clientSession.villageEntry())));
     ActorEquipmentStatusSync.publish(gameContext, clientSession);
     return true;
   }

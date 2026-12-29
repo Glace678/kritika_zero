@@ -12,7 +12,6 @@ import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.EquipmentSnapshot;
 import org.jfzr.game.GameContext;
 import org.jfzr.game.StageBusinessFrames;
-import org.jfzr.game.StageCombatPowerCalculator;
 import org.jfzr.session.Session;
 import static org.jfzr.protocol.ServerFrameCatalog.NO_CATALOG_ROUTE;
 
@@ -24,22 +23,8 @@ final class CatalogWorldViews {
     if (currentCharacter == null) {
       return null;
     }
-
-    Number value =
-        role != null
-            ? (Number) role.dynamicInfo().get("VillageDps")
-            : null;
-    if (value == null) {
-      var gear = context.equipment().snapshot(currentCharacter.id());
-      String cls = context.classCodeOf(currentCharacter.classId());
-      value =
-          new StageCombatPowerCalculator(context.database())
-              .calculate(
-                  cls,
-                  currentCharacter.level(),
-                  context.playerStatuses().calculate(cls, currentCharacter.level(), gear).values());
-    }
-    return NativeScalarCodec.encode(packetIndex, Map.of("Value", value.longValue()));
+    long value = RoleSnapshotProjector.combatPower(context, role, currentCharacter);
+    return NativeScalarCodec.encode(packetIndex, Map.of("Value", value));
   }
 
   private static boolean usesDedicatedSender(int opcode) {
@@ -60,6 +45,28 @@ final class CatalogWorldViews {
     if (character != null && RoleBusinessFrames.supports(opcode)) {
       var roles = new RoleBusinessFrames(context);
       var current = useSnapshot ? snapshot : roles.snapshot(actor.account(), character, actor.villageEntry());
+      if (opcode == 8002) {
+        return RoleSnapshotProjector.selectedTitlesPacket(context, current);
+      }
+      if (opcode == 15724) {
+        return new Packet(
+            15724,
+            RoleDynamicNativeCodec.encode(
+                RoleAppearanceValues.identity(
+                    current, "DynamicInfo", RoleSnapshotProjector.enrichDynamicInfo(context, current))));
+      }
+      if (opcode == 16947) {
+        return new Packet(
+            16947,
+            RolePartialNativeCodec.encode(
+                16947,
+                RoleAppearanceValues.withIdentity(
+                    current,
+                    RoleAppearanceValues.m(
+                        "DailyTodoAchievement",
+                        RoleSnapshotProjector.dailyTodoAchievement(
+                            context.database(), character.id())))));
+      }
       return roles.byOpcode(current, opcode);
     }
     return switch (opcode) {
