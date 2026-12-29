@@ -17,7 +17,14 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
@@ -223,6 +230,14 @@ public final class P12BingoEventRegression {
     }
   }
 
+  private static void registerActiveEvents(Database db, String... eventIds) {
+    P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+    long now = System.currentTimeMillis();
+    for (String eventId : eventIds) {
+      P12BingoEventService.registerEventWindow(dao, eventId, true, now - 60_000L, now + 600_000L);
+    }
+  }
+
   private static void verifyReadOnlyIdempotency(Database db, Session session) throws Exception {
     DecodedBingoData first = queryBingoData(db, session, "EVT_READONLY");
     DecodedBingoData second = queryBingoData(db, session, "EVT_READONLY");
@@ -238,6 +253,12 @@ public final class P12BingoEventRegression {
     check(
         queryInt(db, "SELECT count(*) FROM p12_event_progress WHERE event_key='bingo_opens'") == 0,
         "0xF722 does not touch legacy bingo_opens counter");
+    // Minimal DB without stock inventory must reject client-specified selectedNumber
+    DecodedItemUse forgedCell = useBingoItem(db, session, "EVT_READONLY", 1, 0, 0, 0);
+    check(forgedCell.result() != 0, "minimal DB rejects client-specified selectedNumber");
+    check(
+        queryInt(db, "SELECT count(*) FROM p12_bingo_board WHERE event_id='EVT_READONLY'") == 0,
+        "rejected client-specified draw does not create board row");
   }
 
   private static void verify25DrawsDeduplication(Database db, Session session) throws Exception {
@@ -358,6 +379,7 @@ public final class P12BingoEventRegression {
     try (Database db = new Database(stockDbPath.toString())) {
       try {
         seedStockInventory(db, 7001);
+        registerActiveEvents(db, "EVT_STOCK_ROLLBACK", "EVT_LINES", "EVT_EMPTY_NO_RESET", "EVT_RESET_CAP");
         Session session = makeSession(7001);
         String eventId = "EVT_STOCK_ROLLBACK";
         for (int cell = 0; cell < 4; cell++) {
@@ -367,13 +389,16 @@ public final class P12BingoEventRegression {
         check(
             queryInt(db, "SELECT stack_count FROM character_inventory WHERE character_id=7001 AND slot_index=0")
                 == 6,
-            "4 draws consumed 4 bingo tickets");
+            "4 draws consumed 4 select bingo tickets");
         // Empty slot rejected without mutating board
         check(useBingoItem(db, session, eventId, 1, 0, 9, 4).result() != 0, "missing ticket slot rejected");
         check(
             queryInt(db, "SELECT opened_mask FROM p12_bingo_board WHERE event_id='EVT_STOCK_ROLLBACK'")
                 == 0x0F,
             "missing ticket did not mutate opened_mask");
+
+        verifyTicketWhitelistAndServerDraw(db, session, eventId);
+        verifyEventWhitelistAndResetCap(db, session);
 
         // Simulate reward-grant failure mid-transaction using a SQLite trigger
         try (Connection connection = db.open();
@@ -433,13 +458,269 @@ public final class P12BingoEventRegression {
     }
   }
 
+  private static void verifyTicketWhitelistAndServerDraw(
+      Database db, Session session, String eventId) throws Exception {
+    int maskBefore =
+        queryInt(db, "SELECT opened_mask FROM p12_bingo_board WHERE event_id='" + eventId + "'");
+    // Slot 2 holds Cheap_Potion -> must be rejected without deducting stack or opening cell
+    DecodedItemUse potionAttempt =
+        useBingoItem(db, session, eventId, 1, 0, 2, P12BingoEventService.AUTO_SELECT);
+    check(potionAttempt.result() != 0, "non-bingo item slot rejected");
+    check(
+        queryInt(db, "SELECT stack_count FROM character_inventory WHERE character_id=7001 AND slot_index=2")
+            == 50,
+        "non-bingo item stack_count unchanged");
+    check(
+        queryInt(db, "SELECT opened_mask FROM p12_bingo_board WHERE event_id='" + eventId + "'")
+            == maskBefore,
+        "non-bingo item did not mutate board");
+
+    // Slot 3 holds equipped bingo ticket -> must be rejected
+    DecodedItemUse equippedAttempt =
+        useBingoItem(db, session, eventId, 1, 0, 3, P12BingoEventService.AUTO_SELECT);
+    check(equippedAttempt.result() != 0, "equipped bingo ticket rejected");
+    check(
+        queryInt(db, "SELECT stack_count FROM character_inventory WHERE character_id=7001 AND slot_index=3")
+            == 2,
+        "equipped bingo ticket stack_count unchanged");
+
+    // Slot 1 holds normal P12_Bingo_Ticket -> client-specified selectedNumber must be rejected
+    DecodedItemUse forcedCellAttempt = useBingoItem(db, session, eventId, 1, 0, 1, 12);
+    check(forcedCellAttempt.result() != 0, "normal ticket rejects client-specified selectedNumber");
+    check(
+        queryInt(db, "SELECT stack_count FROM character_inventory WHERE character_id=7001 AND slot_index=1")
+            == 5,
+        "rejected client-specified draw kept normal ticket stack intact");
+    check(
+        queryInt(db, "SELECT opened_mask FROM p12_bingo_board WHERE event_id='" + eventId + "'")
+            == maskBefore,
+        "rejected client-specified draw did not mutate board");
+
+    // Normal P12_Bingo_Ticket with AUTO_SELECT succeeds on an active event
+    String normalEventId = "EVT_NORMAL_DRAW";
+    registerActiveEvents(db, normalEventId);
+    DecodedItemUse randomDraw =
+        useBingoItem(db, session, normalEventId, 1, 0, 1, P12BingoEventService.AUTO_SELECT);
+    check(randomDraw.result() == 0, "normal ticket AUTO_SELECT succeeds");
+    check(
+        randomDraw.selectedNumber() >= 0 && randomDraw.selectedNumber() < 25,
+        "normal ticket AUTO_SELECT picked valid cell");
+    check(
+        queryInt(db, "SELECT stack_count FROM character_inventory WHERE character_id=7001 AND slot_index=1")
+            == 4,
+        "normal ticket AUTO_SELECT deducted 1 ticket");
+  }
+
+  private static void verifyEventWhitelistAndResetCap(Database db, Session session) throws Exception {
+    P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+    long now = System.currentTimeMillis();
+    // Unregistered eventId rejected across query/draw/reset/stack
+    check(queryBingoData(db, session, "EVT_FAKE_999").result() != 0, "unregistered 0xF722 rejected");
+    check(
+        useBingoItem(db, session, "EVT_FAKE_999", 1, 0, 1, P12BingoEventService.AUTO_SELECT).result()
+            != 0,
+        "unregistered 0x1A4A rejected");
+    check(resetBoard(db, session, "EVT_FAKE_999", 1).result() != 0, "unregistered 0x06B3 rejected");
+    claimStackReward(db, session, "EVT_FAKE_999", 1);
+    check(
+        queryInt(db, "SELECT count(*) FROM p12_bingo_board WHERE event_id='EVT_FAKE_999'") == 0,
+        "unregistered eventId created no board row");
+
+    // Non-bingo event config key (fatigue_event) must not authorize bingo eventId
+    P12EventConfigStore.configureWindow(
+        dao, P12EventConfigStore.EVENT_KEY_FATIGUE, true, now - 60_000L, now + 60_000L);
+    check(
+        useBingoItem(
+                db,
+                session,
+                P12EventConfigStore.EVENT_KEY_FATIGUE,
+                1,
+                0,
+                1,
+                P12BingoEventService.AUTO_SELECT)
+            .result()
+            != 0,
+        "fatigue_event key does not authorize bingo draw");
+
+    // Disabled / future / expired windows rejected
+    P12BingoEventService.registerEventWindow(dao, "EVT_DISABLED", false, now - 60_000L, now + 60_000L);
+    P12BingoEventService.registerEventWindow(dao, "EVT_FUTURE", true, now + 60_000L, now + 120_000L);
+    P12BingoEventService.registerEventWindow(dao, "EVT_EXPIRED", true, now - 120_000L, now - 60_000L);
+    for (String inactiveId : List.of("EVT_DISABLED", "EVT_FUTURE", "EVT_EXPIRED")) {
+      check(queryBingoData(db, session, inactiveId).result() != 0, inactiveId + " query rejected");
+      check(
+          useBingoItem(db, session, inactiveId, 1, 0, 1, P12BingoEventService.AUTO_SELECT).result()
+              != 0,
+          inactiveId + " draw rejected");
+      check(
+          queryInt(db, "SELECT count(*) FROM p12_bingo_board WHERE event_id='" + inactiveId + "'")
+              == 0,
+          inactiveId + " created no board row");
+    }
+
+    // MAX_RESET_COUNT = 20 cannot be bypassed by resetting again or switching to a forged eventId
+    try (Connection connection = db.open();
+        PreparedStatement insertCap =
+            connection.prepareStatement(
+                "INSERT INTO p12_bingo_board "
+                    + "(character_id, event_id, board_number, opened_mask, claimed_line_mask, "
+                    + "stack_reward_mask, reset_count, updated_at) "
+                    + "VALUES (7001, 'EVT_RESET_CAP', 21, 31, 1, 0, ?, ?)")) {
+      insertCap.setInt(1, P12BingoEventService.MAX_RESET_COUNT);
+      insertCap.setLong(2, now);
+      insertCap.executeUpdate();
+    }
+    check(
+        resetBoard(db, session, "EVT_RESET_CAP", 21).result() != 0,
+        "reset rejected at MAX_RESET_COUNT = 20");
+    check(
+        useBingoItem(db, session, "EVT_FAKE_BYPASS_21", 1, 0, 1, P12BingoEventService.AUTO_SELECT)
+            .result()
+            != 0,
+        "forged eventId cannot bypass MAX_RESET_COUNT");
+    check(
+        queryInt(db, "SELECT count(*) FROM p12_bingo_board WHERE event_id='EVT_FAKE_BYPASS_21'")
+            == 0,
+        "forged bypass eventId created no board row");
+  }
+
+  private static void verifyConcurrentLastTicketDraw(Path concurrentDbPath) throws Exception {
+    try (Database db = new Database(concurrentDbPath.toString())) {
+      try {
+        seedStockInventory(db, 7002);
+        try (Connection connection = db.open();
+            Statement statement = connection.createStatement()) {
+          statement.execute(
+              "UPDATE character_inventory SET stack_count = 1 "
+                  + "WHERE character_id = 7002 AND slot_index = 1");
+        }
+        registerActiveEvents(db, "EVT_CONCURRENT");
+        Session session = makeSession(7002);
+        int threads = 6;
+        ExecutorService pool = Executors.newFixedThreadPool(threads);
+        CountDownLatch ready = new CountDownLatch(threads);
+        CountDownLatch start = new CountDownLatch(1);
+        List<Future<Integer>> futures = new ArrayList<>();
+        try {
+          for (int i = 0; i < threads; i++) {
+            futures.add(
+                pool.submit(
+                    () -> {
+                      ready.countDown();
+                      start.await();
+                      return useBingoItem(
+                              db, session, "EVT_CONCURRENT", 1, 0, 1, P12BingoEventService.AUTO_SELECT)
+                          .result();
+                    }));
+          }
+          check(ready.await(5, TimeUnit.SECONDS), "concurrent workers ready");
+          start.countDown();
+          int successes = 0;
+          int rejections = 0;
+          for (Future<Integer> future : futures) {
+            if (future.get(10, TimeUnit.SECONDS) == 0) {
+              successes++;
+            } else {
+              rejections++;
+            }
+          }
+          check(successes == 1 && rejections == threads - 1, "only 1 concurrent draw consumes last ticket");
+        } finally {
+          pool.shutdownNow();
+        }
+        check(
+            queryInt(
+                    db,
+                    "SELECT count(*) FROM character_inventory WHERE character_id=7002 AND slot_index=1")
+                == 0,
+            "last ticket row deleted after single winning draw");
+        int openedMask =
+            queryInt(db, "SELECT opened_mask FROM p12_bingo_board WHERE event_id='EVT_CONCURRENT'");
+        check(Integer.bitCount(openedMask) == 1, "exactly 1 cell opened across concurrent draws");
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(db);
+      }
+    }
+  }
+
+  private static void verifyWindowSwitchAndClockRollback(Path clockDbPath) throws Exception {
+    long base = 1_800_000_000_000L;
+    AtomicLong fakeNow = new AtomicLong(base + 5_000L);
+    P12BingoEventService.setClockForTesting(fakeNow::get);
+    try (Database db = new Database(clockDbPath.toString())) {
+      try {
+        seedStockInventory(db, 7003);
+        P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+        P12BingoEventService.registerEventWindow(dao, "EVT_WIN_A", true, base, base + 10_000L);
+        P12BingoEventService.registerEventWindow(
+            dao, "EVT_WIN_B", true, base + 20_000L, base + 30_000L);
+        Session session = makeSession(7003);
+
+        // At base + 5s: EVT_WIN_A active, EVT_WIN_B not yet started
+        check(
+            useBingoItem(db, session, "EVT_WIN_A", 1, 0, 1, P12BingoEventService.AUTO_SELECT).result()
+                == 0,
+            "EVT_WIN_A active at +5s");
+        check(
+            useBingoItem(db, session, "EVT_WIN_B", 1, 0, 1, P12BingoEventService.AUTO_SELECT).result()
+                != 0,
+            "EVT_WIN_B rejected before start at +5s");
+
+        // Advance to base + 15s (between windows): both rejected
+        fakeNow.set(base + 15_000L);
+        check(
+            useBingoItem(db, session, "EVT_WIN_A", 1, 0, 1, P12BingoEventService.AUTO_SELECT).result()
+                != 0,
+            "EVT_WIN_A rejected after end_at at +15s");
+        check(
+            useBingoItem(db, session, "EVT_WIN_B", 1, 0, 1, P12BingoEventService.AUTO_SELECT).result()
+                != 0,
+            "EVT_WIN_B rejected before start at +15s");
+
+        // Advance to base + 25s: EVT_WIN_B active, EVT_WIN_A expired
+        fakeNow.set(base + 25_000L);
+        check(
+            useBingoItem(db, session, "EVT_WIN_B", 1, 0, 1, P12BingoEventService.AUTO_SELECT).result()
+                == 0,
+            "EVT_WIN_B active at +25s");
+        check(
+            useBingoItem(db, session, "EVT_WIN_A", 1, 0, 1, P12BingoEventService.AUTO_SELECT).result()
+                != 0,
+            "EVT_WIN_A stays expired at +25s");
+
+        // Clock rollback to base + 5s must NOT reopen expired EVT_WIN_A
+        fakeNow.set(base + 5_000L);
+        check(
+            useBingoItem(db, session, "EVT_WIN_A", 1, 0, 1, P12BingoEventService.AUTO_SELECT).result()
+                != 0,
+            "clock rollback to +5s cannot bypass EVT_WIN_A end_at");
+
+        // Advance to base + 35s (EVT_WIN_B expired), then roll back to +25s -> must remain rejected
+        fakeNow.set(base + 35_000L);
+        check(
+            useBingoItem(db, session, "EVT_WIN_B", 1, 0, 1, P12BingoEventService.AUTO_SELECT).result()
+                != 0,
+            "EVT_WIN_B rejected at +35s");
+        fakeNow.set(base + 25_000L);
+        check(
+            useBingoItem(db, session, "EVT_WIN_B", 1, 0, 1, P12BingoEventService.AUTO_SELECT).result()
+                != 0,
+            "clock rollback to +25s cannot bypass EVT_WIN_B end_at");
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(db);
+      }
+    } finally {
+      P12BingoEventService.setClockForTesting(null);
+    }
+  }
+
   private static void seedStockInventory(Database db, int characterId) throws Exception {
     try (Connection connection = db.open();
         Statement statement = connection.createStatement()) {
       statement.execute(
-          "CREATE TABLE game_character(id INTEGER PRIMARY KEY, account_id INTEGER, name TEXT)");
+          "CREATE TABLE IF NOT EXISTS game_character(id INTEGER PRIMARY KEY, account_id INTEGER, name TEXT)");
       statement.execute(
-          "CREATE TABLE character_inventory("
+          "CREATE TABLE IF NOT EXISTS character_inventory("
               + "id INTEGER PRIMARY KEY AUTOINCREMENT,"
               + "character_id INTEGER NOT NULL,"
               + "slot_key INTEGER NOT NULL,"
@@ -454,41 +735,87 @@ public final class P12BingoEventRegression {
               + "equipped INTEGER NOT NULL DEFAULT 0,"
               + "tab INTEGER NOT NULL DEFAULT 0)");
       try (PreparedStatement insertChar =
-          connection.prepareStatement("INSERT INTO game_character VALUES (?, 1001, 'BingoHero')")) {
+          connection.prepareStatement(
+              "INSERT OR IGNORE INTO game_character VALUES (?, 1001, 'BingoHero')")) {
         insertChar.setInt(1, characterId);
         insertChar.executeUpdate();
       }
-      try (PreparedStatement insertTicket =
-          connection.prepareStatement(
-              "INSERT INTO character_inventory "
-                  + "(character_id, slot_key, slot_index, item_serial, item_id, stack_count, equipped, tab) "
-                  + "VALUES (?, 100, 0, 9001, 'P12_Bingo_Ticket', 10, 0, 0)")) {
-        insertTicket.setInt(1, characterId);
-        insertTicket.executeUpdate();
-      }
+      insertInventoryRow(
+          connection, characterId, 100, 0, 9001, P12BingoEventService.SELECT_TICKET_ITEM_ID, 10, 0);
+      insertInventoryRow(
+          connection, characterId, 101, 1, 9002, P12BingoEventService.NORMAL_TICKET_ITEM_ID, 5, 0);
+      insertInventoryRow(connection, characterId, 102, 2, 9003, "Cheap_Potion", 50, 0);
+      insertInventoryRow(
+          connection, characterId, 103, 3, 9004, P12BingoEventService.NORMAL_TICKET_ITEM_ID, 2, 1);
+    }
+  }
+
+  private static void insertInventoryRow(
+      Connection connection,
+      int characterId,
+      int slotKey,
+      int slotIndex,
+      int serial,
+      String itemId,
+      int stackCount,
+      int equipped)
+      throws Exception {
+    try (PreparedStatement insertItem =
+        connection.prepareStatement(
+            "INSERT INTO character_inventory "
+                + "(character_id, slot_key, slot_index, item_serial, item_id, stack_count, equipped, tab) "
+                + "VALUES (?, ?, ?, ?, ?, ?, ?, 0)")) {
+      insertItem.setInt(1, characterId);
+      insertItem.setInt(2, slotKey);
+      insertItem.setInt(3, slotIndex);
+      insertItem.setInt(4, serial);
+      insertItem.setString(5, itemId);
+      insertItem.setInt(6, stackCount);
+      insertItem.setInt(7, equipped);
+      insertItem.executeUpdate();
     }
   }
 
   public static void main(String[] args) throws Exception {
     Path tempDir = Files.createTempDirectory("jfzr-p12-bingo-reg-");
     Path minimalDbPath = tempDir.resolve("bingo-minimal.db");
+    Path linesDbPath = tempDir.resolve("bingo-lines.db");
     Path stockDbPath = tempDir.resolve("bingo-stock.db");
+    Path concurrentDbPath = tempDir.resolve("bingo-concurrent.db");
+    Path clockDbPath = tempDir.resolve("bingo-clock.db");
     Session session = makeSession(7001);
     try {
       try (Database db = new Database(minimalDbPath.toString())) {
         try {
+          registerActiveEvents(db, "EVT_READONLY", "EVT_AUTO_25");
           verifyReadOnlyIdempotency(db, session);
           verify25DrawsDeduplication(db, session);
+        } finally {
+          P12WaveRouter.shutdownBatchEngine(db);
+        }
+      }
+      try (Database db = new Database(linesDbPath.toString())) {
+        try {
+          seedStockInventory(db, 7001);
+          try (Connection connection = db.open();
+              Statement statement = connection.createStatement()) {
+            statement.execute(
+                "UPDATE character_inventory SET stack_count = 30 "
+                    + "WHERE character_id = 7001 AND slot_index = 0");
+          }
+          registerActiveEvents(db, "EVT_LINES", "EVT_EMPTY_NO_RESET");
           verifyLinesAndStackRewards(db, session);
         } finally {
           P12WaveRouter.shutdownBatchEngine(db);
         }
       }
-      verifyReloginAndReset(minimalDbPath, session);
+      verifyReloginAndReset(linesDbPath, session);
       verifyStockInventoryAndAtomicRollback(stockDbPath);
+      verifyConcurrentLastTicketDraw(concurrentDbPath);
+      verifyWindowSwitchAndClockRollback(clockDbPath);
       System.out.println("{\"p12BingoAssertions\":" + assertions + ",\"status\":\"PASS\"}");
     } finally {
-      for (Path path : List.of(minimalDbPath, stockDbPath)) {
+      for (Path path : List.of(minimalDbPath, linesDbPath, stockDbPath, concurrentDbPath, clockDbPath)) {
         Files.deleteIfExists(path);
         Files.deleteIfExists(Path.of(path + "-wal"));
         Files.deleteIfExists(Path.of(path + "-shm"));
