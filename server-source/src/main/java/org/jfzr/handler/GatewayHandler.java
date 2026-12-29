@@ -84,9 +84,22 @@ public final class GatewayHandler implements StageHandler.RawObserver, StageHand
   }
 
   private void handlePacket(Session clientSession, Packet packet) {
+    if (clientSession.isRevoked()) {
+      closeChannelQuietly(clientSession);
+      return;
+    }
+    if (clientSession.account().isEmpty() && packet.opcode() != OP_LOGON) {
+      log.warn(
+          "[Gateway] rejected unauthenticated packet op=0x{} session={}",
+          Integer.toHexString(packet.opcode()).toUpperCase(),
+          clientSession.id());
+      clientSession.revoke();
+      closeChannelQuietly(clientSession);
+      return;
+    }
     this.requests.beginPacket(clientSession, packet);
     switch (packet.opcode()) {
-      case 28971:
+      case OP_LOGON:
         this.handleLogOn(clientSession, packet);
         break;
       case 32119:
@@ -102,6 +115,10 @@ public final class GatewayHandler implements StageHandler.RawObserver, StageHand
   }
 
   private void handleLogOn(Session clientSession, Packet packet) {
+    if (!clientSession.account().isEmpty()) {
+      rejectLogOn(clientSession, clientSession.account(), "duplicate logon on authenticated session");
+      return;
+    }
     try {
       ClientLogon clientLogon = ClientLogon.read(packet);
       String account = clientLogon.account() == null ? "" : clientLogon.account();
@@ -253,6 +270,9 @@ public final class GatewayHandler implements StageHandler.RawObserver, StageHand
 
   private static void rejectLogOn(Session clientSession, String account, String reason) {
     log.warn("[Gateway] rejected logon account='{}': {}", account, reason);
+    if (clientSession != null) {
+      clientSession.revoke();
+    }
     closeChannelQuietly(clientSession);
   }
 
