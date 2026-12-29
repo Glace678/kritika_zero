@@ -313,8 +313,23 @@ public final class P12WaveStateDao {
       String itemsA,
       String itemsB,
       String state) {
+    upsertTradeEscrow(
+        tradeId, initiatorId, partnerId, goldA, goldB, 0L, 0L, itemsA, itemsB, state);
+  }
+
+  public void upsertTradeEscrow(
+      String tradeId,
+      int initiatorId,
+      int partnerId,
+      long goldA,
+      long goldB,
+      long diaA,
+      long diaB,
+      String itemsA,
+      String itemsB,
+      String state) {
     WaveMarketOrders.upsertTradeEscrow(
-        this, tradeId, initiatorId, partnerId, goldA, goldB, itemsA, itemsB, state);
+        this, tradeId, initiatorId, partnerId, goldA, goldB, diaA, diaB, itemsA, itemsB, state);
   }
 
   public void upsertGuildCompetition(int characterId, String mode, int score, int stageCleared) {

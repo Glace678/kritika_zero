@@ -9,12 +9,18 @@ package org.jfzr.economy.zenith;
 import static org.jfzr.economy.zenith.LedgerFixture.ints;
 import static org.jfzr.economy.zenith.LedgerFixture.sale;
 
+import java.nio.file.Files;
 import java.sql.SQLException;
 import java.util.Arrays;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import org.jfzr.balance.EnhanceService;
+import org.jfzr.balance.SoloBalance;
+import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
+import org.jfzr.economy.TradeModels;
 import org.jfzr.feature.P12SocialService;
 import org.jfzr.feature.P12StockSaveBridge;
 import org.jfzr.feature.P12WaveRouter;
@@ -42,6 +48,7 @@ public final class ZenithLedgerRegression {
       fx.check(P12StockSaveBridge.isEnabled(), "stock bridge disabled by default");
       firstRollback(fx);
       trade(fx);
+      fallbackTradabilityAndDiaLedger(fx);
       cash(fx);
       concurrentBuy(fx);
       saleAndFood(fx);
@@ -184,8 +191,12 @@ public final class ZenithLedgerRegression {
     fx.dispatch(fx.bob, 0x410E, ints(40, 20));
     fx.dispatch(fx.alice, 0xD57C, ints());
     var before = P12SocialService.currentTrade(1);
+    fx.check(fx.value("SELECT count(*) FROM p12_trade_escrow WHERE trade_id=? AND state='LOCKED' "
+        + "AND dia_a=100 AND dia_b=20", before.tradeId()) == 1, "locked dia persisted");
     fx.check(fx.result(fx.alice, 0x5005, ints()) != 0, "same-party approval");
     fx.check(fx.result(fx.bob, 0x5005, ints()) == 0, "valid second approval");
+    fx.check(fx.value("SELECT count(*) FROM p12_trade_escrow WHERE trade_id=? AND state='COMMITTED' "
+        + "AND dia_a=20 AND dia_b=100", before.tradeId()) == 1, "committed dia persisted");
     fx.wallet(1, 999950, 9919);
     fx.wallet(2, 1000050, 10075);
     fx.check(fx.value("SELECT count(*) FROM character_inventory") == 66, "full inventories preserved");
@@ -212,6 +223,99 @@ public final class ZenithLedgerRegression {
     fx.wallet(1, 999950, 9919);
     fx.wallet(2, 1000050, 10075);
     fx.check(fx.value(JOURNAL) == 26, "no ledger drift");
+  }
+
+  private static void fallbackTradabilityAndDiaLedger(LedgerFixture fx) throws Exception {
+    fx.exec("""
+        INSERT INTO ItemInfo(row_id,Id,InventoryTab,BindType) VALUES
+          (14,'Bound_Sword_01','EQUIPMENT_TAB','BIND_ON_PICKUP'),
+          (16,'Quest_Key_01','QUEST_TAB','NONE')
+        """);
+    fx.insert(1, 5, 0, 9101, 14, 1);
+    fx.insert(1, 2, 0, 9102, 16, 1);
+    long timedRow = fx.insert(1, 5, 1, 9103, 3, 1);
+    fx.exec("UPDATE character_inventory SET expire_time='2027-01-01 00:00:00' WHERE id=?", timedRow);
+
+    long goldA0 = fx.value("SELECT gold FROM game_character WHERE id=1");
+    long goldB0 = fx.value("SELECT gold FROM game_character WHERE id=2");
+    long diaA0 = fx.value("SELECT dia FROM game_character WHERE id=1");
+    long diaB0 = fx.value("SELECT dia FROM game_character WHERE id=2");
+    var dao = new P12WaveStateDao(fx.db, P12WaveRouter.batchEngineFor(fx.db));
+    int[][] blocked = {{5, 0, 9101}, {2, 0, 9102}, {5, 1, 9103}};
+    for (int[] spec : blocked) {
+      fx.check(P12StockSaveBridge.resolveStockItemUidBySlot(dao, 1, spec[0], spec[1]) == -1L,
+          "findSlotUid rejects prohibited uid=" + spec[2]);
+      fx.dispatch(fx.alice, 0xFDC8, RoleListBuilder.wstr("LedgerBob"));
+      fx.dispatch(fx.bob, 0xA631, ints(0));
+      fx.dispatch(fx.alice, 0x7FAB, ints(0, spec[0], spec[1], 1));
+      fx.check(P12SocialService.currentTrade(1).itemsA().isEmpty(),
+          "fallback putItem did not escrow prohibited uid=" + spec[2]);
+      fx.dispatch(fx.alice, 0xD57C, ints());
+      fx.check(fx.result(fx.bob, 0x5005, ints()) != 0,
+          "fallback commit rejected empty trade after blocked uid=" + spec[2]);
+      String directId = "direct-blocked-" + spec[2];
+      var before = new P12SocialService.TradeEscrowState(directId, 1, 2, "LedgerBob",
+          50, 20, 10, 0, Set.of((long) spec[2]), Set.of(), "LOCKED");
+      var after = new P12SocialService.TradeEscrowState(directId, 1, 2, "LedgerBob",
+          10, 0, 50, 20, Set.of(), Set.of((long) spec[2]), "COMMITTED");
+      dao.upsertTradeEscrow(directId, 1, 2, 50, 10, 20, 0, "" + spec[2], "", "LOCKED");
+      fx.check(P12StockSaveBridge.commitBilateralTradeAtomic(dao, before, after, "", "" + spec[2])
+          == P12StockSaveBridge.Outcome.REJECTED, "direct commit rejects prohibited uid=" + spec[2]);
+    }
+    fx.check(fx.value("SELECT character_id FROM character_inventory WHERE item_serial=9101") == 1, "bound stays with 1");
+    fx.check(fx.value("SELECT character_id FROM character_inventory WHERE item_serial=9102") == 1, "quest stays with 1");
+    fx.check(fx.value("SELECT character_id FROM character_inventory WHERE item_serial=9103") == 1, "timed stays with 1");
+    fx.wallet(1, goldA0, diaA0);
+    fx.wallet(2, goldB0, diaB0);
+
+    String tamperId = "tamper-dia-check";
+    var lockedBefore = new P12SocialService.TradeEscrowState(tamperId, 1, 2, "LedgerBob",
+        100, 80, 40, 20, Set.of(), Set.of(), "LOCKED");
+    var lockedAfter = new P12SocialService.TradeEscrowState(tamperId, 1, 2, "LedgerBob",
+        40, 20, 100, 80, Set.of(), Set.of(), "COMMITTED");
+    dao.upsertTradeEscrow(tamperId, 1, 2, 100, 40, 80, 20, "", "", "LOCKED");
+    fx.exec("UPDATE p12_trade_escrow SET dia_a=999 WHERE trade_id=?", tamperId);
+    try {
+      new TradeJournal(fx.observer, lockedBefore, lockedAfter, null);
+      throw new AssertionError("TradeJournal must reject tampered dia_a");
+    } catch (BusinessRejectionException expected) {
+      fx.check("Offer not locked or changed".equals(expected.getMessage()), "tampered dia message");
+    }
+    fx.check(P12StockSaveBridge.commitBilateralTradeAtomic(dao, lockedBefore, lockedAfter, "", "")
+        == P12StockSaveBridge.Outcome.REJECTED, "tampered dia commit rejected");
+    fx.wallet(1, goldA0, diaA0);
+    fx.wallet(2, goldB0, diaB0);
+    verifyLegacyEscrowMigration(fx);
+  }
+
+  private static void verifyLegacyEscrowMigration(LedgerFixture fx) throws Exception {
+    var legacyPath = Files.createTempDirectory("zenith-legacy-escrow-").resolve("legacy.db");
+    try (var legacyDb = new Database(legacyPath.toString(), SoloBalance.VANILLA)) {
+      try (var conn = legacyDb.open(); var st = conn.createStatement()) {
+        st.execute("""
+            CREATE TABLE p12_trade_escrow (
+              trade_id TEXT PRIMARY KEY, initiator_id INTEGER NOT NULL, partner_id INTEGER NOT NULL,
+              gold_a INTEGER NOT NULL CHECK(gold_a >= 0), gold_b INTEGER NOT NULL CHECK(gold_b >= 0),
+              items_a TEXT NOT NULL DEFAULT '', items_b TEXT NOT NULL DEFAULT '',
+              state TEXT NOT NULL, updated_at INTEGER NOT NULL)
+            """);
+        st.execute("INSERT INTO p12_trade_escrow VALUES ('old-1',1,2,10,20,'','','LOCKED',1)");
+      }
+      var legacyDao = new P12WaveStateDao(legacyDb);
+      fx.check("LOCKED".equals(legacyDao.loadTradeEscrowState("old-1")), "legacy row readable");
+      legacyDao.upsertTradeEscrow("new-1", 1, 2, 30, 40, 50, 60, "", "", "LOCKED");
+      try (var conn = legacyDb.open()) {
+        legacyDao.ensureSchema(conn);
+        fx.check(TradeModels.columnExists(conn, "p12_trade_escrow", "dia_a"), "dia_a migrated");
+        fx.check(TradeModels.columnExists(conn, "p12_trade_escrow", "dia_b"), "dia_b migrated");
+        fx.check(UnifiedGameLedgerRepository.scalar(conn,
+            "SELECT count(*) FROM p12_trade_escrow WHERE trade_id='old-1' AND dia_a=0 AND dia_b=0") == 1,
+            "legacy row defaults to zero dia");
+        fx.check(UnifiedGameLedgerRepository.scalar(conn,
+            "SELECT count(*) FROM p12_trade_escrow WHERE trade_id='new-1' AND dia_a=50 AND dia_b=60") == 1,
+            "new row stores dia");
+      }
+    }
   }
 
   private static long register(LedgerFixture fx, int gold, int dia) {

@@ -33,10 +33,12 @@ public final class TradeJournal {
     }
     String query = """
         SELECT count(*) FROM p12_trade_escrow WHERE trade_id=? AND state='LOCKED'
-          AND initiator_id=? AND partner_id=? AND gold_a=? AND gold_b=? AND items_a=? AND items_b=?
+          AND initiator_id=? AND partner_id=? AND gold_a=? AND gold_b=? AND dia_a=? AND dia_b=?
+          AND items_a=? AND items_b=?
         """;
     if (scalar(connection, query, before.tradeId(), before.initiatorId(), before.partnerId(),
-        before.gold(), before.partnerGold(), ids(before.itemsA()), ids(before.itemsB())) != 1) {
+        before.gold(), before.partnerGold(), before.dia(), before.partnerDia(),
+        ids(before.itemsA()), ids(before.itemsB())) != 1) {
       throw new BusinessRejectionException("Offer not locked or changed");
     }
     trade = before;

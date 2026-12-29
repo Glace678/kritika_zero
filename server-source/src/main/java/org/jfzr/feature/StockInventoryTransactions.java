@@ -51,9 +51,22 @@ final class StockInventoryTransactions {
 
   private static long findSlotUid(Connection connection, int character, int tab, int slot, boolean withTab)
       throws SQLException {
-    String filter = withTab ? "AND tab=? " : "";
-    String sql = "SELECT id,item_serial,COALESCE(item_serial_hi,0) FROM character_inventory "
-        + "WHERE character_id=? " + filter + "AND slot_index=? AND equipped=0 LIMIT 2";
+    boolean hasItemInfo = TradeModels.tableExists(connection, "ItemInfo");
+    boolean hasExpireTime = TradeModels.columnExists(connection, "character_inventory", "expire_time");
+    String filter = withTab ? "AND v.tab=? " : "";
+    String expireCol = hasExpireTime ? ",v.expire_time" : ",NULL";
+    String itemCols = hasItemInfo ? ",i.BindType,i.InventoryTab" : ",NULL,NULL";
+    String joinItemInfo =
+        hasItemInfo ? "LEFT JOIN ItemInfo i ON i.row_id=v.item_row_id AND i.Id=v.item_id " : "";
+    String sql =
+        "SELECT v.id,v.item_serial,COALESCE(v.item_serial_hi,0)"
+            + expireCol
+            + itemCols
+            + " FROM character_inventory v "
+            + joinItemInfo
+            + "WHERE v.character_id=? "
+            + filter
+            + "AND v.slot_index=? AND v.equipped=0 LIMIT 2";
     try (var query = connection.prepareStatement(sql)) {
       query.setInt(1, character);
       int slotParameter = 2;
@@ -67,9 +80,23 @@ final class StockInventoryTransactions {
           return -1L;
         }
         long uid = readInventoryUid(rows);
+        if (!isTradableSlotRow(rows, hasItemInfo, hasExpireTime)) {
+          return -1L;
+        }
         return rows.next() ? -1L : uid;
       }
     }
+  }
+
+  private static boolean isTradableSlotRow(
+      ResultSet rows, boolean hasItemInfo, boolean hasExpireTime) throws SQLException {
+    if (hasExpireTime) {
+      String expireTime = rows.getString(4);
+      if (expireTime != null && !expireTime.isBlank()) {
+        return false;
+      }
+    }
+    return !hasItemInfo || TradeModels.isTradable(rows.getString(5), rows.getString(6));
   }
 
   private static long readInventoryUid(ResultSet rows) throws SQLException {

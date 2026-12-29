@@ -158,7 +158,8 @@ public final class ZenithLedgerProperties {
         secondDia, Set.of(aliceUid), Set.of(bobUid), "LOCKED");
     var after = new TradeEscrowState(key, 1, 2, "LedgerBob", secondGold, secondDia, firstGold,
         firstDia, Set.of(bobUid), Set.of(aliceUid), "COMMITTED");
-    dao.upsertTradeEscrow(key, 1, 2, firstGold, secondGold, "" + aliceUid, "" + bobUid, "LOCKED");
+    dao.upsertTradeEscrow(
+        key, 1, 2, firstGold, secondGold, firstDia, secondDia, "" + aliceUid, "" + bobUid, "LOCKED");
     int fault = random.nextInt(20) == 0 ? 11 : 0;
     boolean committed = measure("trade", seed, fault,
         () -> P12StockSaveBridge.commitBilateralTradeAtomic(dao, before, after, "" + bobUid, "" + aliceUid)
