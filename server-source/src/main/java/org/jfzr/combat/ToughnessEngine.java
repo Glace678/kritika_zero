@@ -196,13 +196,11 @@ public final class ToughnessEngine {
     }
 
     double maximum = ToughnessCatalog.number(values, "MaxToughnessGauge", 0);
+    // Require the exact SDB level row. No invented level fallback.
     if (!catalog.hasUnit(stats.actor().level())) {
       return;
     }
 
-    double unit =
-        catalog.unit(
-            stats.actor().level()); // Require the exact SDB level row. No invented level fallback.
     String rank = stats.actor().rank();
     double share;
     if ("BOSS".equals(rank)) {
@@ -219,13 +217,13 @@ public final class ToughnessEngine {
       maximum = stats.maxHp() * share;
       nativeGauge = false;
     }
-    if (!Double.isFinite(maximum) || maximum <= 0 || unit <= 0) {
+    if (!Double.isFinite(maximum) || maximum <= 0) {
       return;
     }
 
     double factor =
         ToughnessCatalog.number(values, "Difficult_" + difficulty + "_Tg_MaxGaugeRate", 1);
-    if (!Double.isFinite(factor) || factor <= 0) {
+    if (factor <= 0) {
       return;
     }
 
