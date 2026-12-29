@@ -507,6 +507,8 @@ public final class Phase18GuildEquipmentParity {
     directCatalog(root);
     recoverPartialClassDefaults(root);
     GuildInvitationStorageRegression.run(root.resolve("guild-invitation-receipts"));
+    GuildMigrationStorageCases.run(root.resolve("guild-migration-receipts"));
+    GuildMigrationStorageCases.dungeon(root.resolve("ordinary-return-schema.sqlite"));
     System.out.println("guild: two applicants; officer rule; atomic rollback; one approval; owners isolated");
     System.out.println("gear: two owners; 201,203,202 / 301; absent slot stays null");
   }

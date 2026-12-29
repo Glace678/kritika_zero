@@ -13,9 +13,12 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import org.jfzr.data.dao.QuestRulesDao;
+import org.jfzr.data.dao.TransactionRollback;
 import org.w3c.dom.Element;
 import org.w3c.dom.NodeList;
 
@@ -44,7 +47,7 @@ public final class GuildMigration {
         reconcileNoviceGuild(statement);
         connection.commit();
       } catch (Exception failure) {
-        connection.rollback();
+        TransactionRollback.connection(connection, failure);
         throw failure;
       }
     } catch (Exception currentFailure) {
@@ -62,21 +65,42 @@ public final class GuildMigration {
 
   private static void saveMissingRules(Connection connection, List<Rule> rules) throws SQLException {
     var existing = new HashSet<String>();
-    try (Statement query = connection.createStatement(); ResultSet keys = query.executeQuery("SELECT key FROM guild_rule")) {
+    try (Statement query = connection.createStatement();
+        ResultSet keys = query.executeQuery("SELECT key FROM guild_rule")) {
       while (keys.next()) {
         existing.add(keys.getString(1));
       }
     }
-    try (PreparedStatement insert = connection.prepareStatement("INSERT OR IGNORE INTO guild_rule(key,value,source) VALUES(?,?,?)")) {
-      for (Rule rule : rules) {
-        if (!existing.contains(rule.key())) {
-          insert.setString(1, rule.key());
-          insert.setString(2, rule.value());
-          insert.setString(3, rule.source());
-          insert.addBatch();
-        }
+    List<Rule> missing = rules.stream().filter(rule -> !existing.contains(rule.key())).toList();
+    if (missing.isEmpty()) {
+      return;
+    }
+    String sql = "INSERT OR IGNORE INTO guild_rule(key,value,source) VALUES(?,?,?)";
+    try (PreparedStatement insert = connection.prepareStatement(sql)) {
+      for (Rule rule : missing) {
+        insert.setString(1, rule.key());
+        insert.setString(2, rule.value());
+        insert.setString(3, rule.source());
+        insert.addBatch();
       }
       insert.executeBatch();
+    }
+    requireNewRules(connection, missing);
+  }
+
+  private static void requireNewRules(Connection connection, List<Rule> missing) throws SQLException {
+    // Existing local customization is preserved; only newly authored rows must match the input.
+    var stored = new HashMap<String, List<String>>();
+    try (var query = connection.createStatement();
+        var rows = query.executeQuery("SELECT key,value,source FROM guild_rule")) {
+      while (rows.next()) {
+        stored.put(rows.getString(1), Arrays.asList(rows.getString(2), rows.getString(3)));
+      }
+    }
+    for (Rule rule : missing) {
+      if (!List.of(rule.value(), rule.source()).equals(stored.get(rule.key()))) {
+        throw new SQLException("New guild rule not stored: " + rule.key());
+      }
     }
   }
 
@@ -156,6 +180,16 @@ public final class GuildMigration {
     saveMissingRules(connection, rules);
   }
 
+  private static void requireNoviceGuild(Statement statement) throws SQLException {
+    String sql = "SELECT 1 FROM game_guild WHERE novice=1"
+        + " AND guild_id=(SELECT value FROM guild_rule WHERE key='novice_id')";
+    try (var rows = statement.executeQuery(sql)) {
+      if (!rows.next()) {
+        throw new SQLException("Configured novice guild not stored");
+      }
+    }
+  }
+
   private static void reconcileNoviceGuild(Statement statement) throws SQLException {
     // A conflicting INSERT still advances SQLite AUTOINCREMENT. Select no row when the guild exists.
     statement.executeUpdate("""
@@ -170,6 +204,7 @@ public final class GuildMigration {
           SELECT 1 FROM game_guild WHERE guild_id=(SELECT value FROM guild_rule WHERE key='novice_id')
         )
         """);
+    requireNoviceGuild(statement);
     statement.execute(
         "DELETE FROM guild_application WHERE guild_id IN (SELECT id FROM game_guild WHERE"
             + " novice=1)");

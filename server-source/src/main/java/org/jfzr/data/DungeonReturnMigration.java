@@ -11,6 +11,8 @@ import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
+import org.jfzr.data.dao.TransactionRollback;
 
 public final class DungeonReturnMigration {
   private DungeonReturnMigration() {}
@@ -21,34 +23,42 @@ public final class DungeonReturnMigration {
       connection.setAutoCommit(false);
 
       try {
-        HashSet members = new HashSet();
-
-        try (ResultSet rows =
-            statement.executeQuery("PRAGMA table_info(character_dungeon_entry)")) {
-          while (rows.next()) {
-            members.add(rows.getString("name"));
-          }
-        }
+        Set<String> members = columns(statement);
 
         if (members.isEmpty()) {
           throw new IllegalStateException(
               "Dungeon-entry schema must exist before return-point migration");
         }
 
-        for (String text :
-            List.of("origin_sector TEXT", "origin_x REAL", "origin_y REAL", "origin_z REAL")) {
-          if (!members.contains(text.split(" ")[0])) {
-            statement.execute("ALTER TABLE character_dungeon_entry ADD COLUMN " + text);
-          }
-        }
+        addMissingColumns(statement, members);
 
         connection.commit();
       } catch (Exception failure) {
-        connection.rollback();
+        TransactionRollback.connection(connection, failure);
         throw failure;
       }
     } catch (Exception currentFailure) {
       throw new IllegalStateException("Migrate dungeon return coordinates failed", currentFailure);
     }
+  }
+
+  private static void addMissingColumns(Statement statement, Set<String> members)
+      throws java.sql.SQLException {
+    for (String text :
+        List.of("origin_sector TEXT", "origin_x REAL", "origin_y REAL", "origin_z REAL")) {
+      if (!members.contains(text.split(" ")[0])) {
+        statement.execute("ALTER TABLE character_dungeon_entry ADD COLUMN " + text);
+      }
+    }
+  }
+
+  private static Set<String> columns(Statement statement) throws java.sql.SQLException {
+    Set<String> members = new HashSet<>();
+    try (ResultSet rows = statement.executeQuery("PRAGMA table_info(character_dungeon_entry)")) {
+      while (rows.next()) {
+        members.add(rows.getString("name"));
+      }
+    }
+    return members;
   }
 }
