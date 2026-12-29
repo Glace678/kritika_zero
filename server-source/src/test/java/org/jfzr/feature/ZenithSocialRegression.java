@@ -195,10 +195,22 @@ public final class ZenithSocialRegression {
     expect(bob, 0x4FB4, wide("Alice"), true);
     expect(bob, 0x4FB4, wide("Alice"), false);
     check(dao.loadEventProgress(102, "best_friend_gifts") == 1, "duplicate receipt");
-    expect(alice, 0xD2A3, target("Casey", 1030), true);
+    expect(alice, 0xD2A3, target("Casey", 1030), false);
+    check(dao.loadFriendRelations(101).size() == 2, "second best friend must be rejected");
+    check(number(expect(alice, 0x5CC9, EMPTY, true), "GiftCount") == 2, "existing best friend gift stays usable");
+    expect(bob, 0x4FB4, wide("Alice"), true);
+    try (Connection connection = db.open(); Statement statement = connection.createStatement()) {
+      statement.execute("INSERT INTO p12_friend_relation(character_id,target_name,relation_type,memo,updated_at) "
+          + "VALUES(101,'Casey','BEST_FRIEND','',1)");
+    }
     expect(alice, 0x5CC9, EMPTY, false);
     expect(alice, 0x65EF, EMPTY, false);
-    check(dao.loadFriendRelations(101).size() == 3, "ambiguous cancellation");
+    check(dao.loadFriendRelations(101).size() == 3, "legacy dirty best friend ambiguity protection");
+    try (Connection connection = db.open(); Statement statement = connection.createStatement()) {
+      statement.execute("DELETE FROM p12_friend_relation WHERE character_id=101 AND target_name='Casey'");
+    }
+    var aliceRemoved = expect(alice, 0x65EF, EMPTY, true);
+    check("Bob".equals(aliceRemoved.get("TargetAccountId")), "alice best friend cancellation restored");
     var removed = expect(bob, 0x65EF, EMPTY, true);
     check("Alice".equals(removed.get("TargetAccountId")), "empty-body cancellation lost target");
     check(dao.loadFriendRelations(102).isEmpty(), "target not removed");

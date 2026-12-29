@@ -194,6 +194,39 @@ public final class PhaseFLifeGmRegression {
         && mentorEssence(db, 2) == P12FriendMentorService.GRADUATION_ESSENCE, "essence exactly once for both players");
     check(scalar(db, "SELECT gold FROM game_character WHERE id=1") == mentorGoldBefore + P12FriendMentorService.GRADUATION_GOLD, "mentor reward gold");
     check(scalar(db, "SELECT gold FROM game_character WHERE id=2") == pupilGoldBefore + P12FriendMentorService.GRADUATION_GOLD, "apprentice reward gold");
+
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("INSERT OR IGNORE INTO account(id,login,password_hash) VALUES"
+          + "(203,'m_203',''),(204,'m_204',''),(205,'p_205',''),(206,'p_206',''),(207,'p_207',''),(208,'p_208','')");
+      st.execute("INSERT OR IGNORE INTO game_character(id,account_id,slot_index,name,class_id,level,gold) VALUES"
+          + "(201,1,1,'SameAcctAlt',1,20,1000),"
+          + "(202,2,1,'PupilAlt',2,20,1000),"
+          + "(203,203,0,'Mentor203',1,70,5000),"
+          + "(204,204,0,'Mentor204',1,70,5000),"
+          + "(205,205,0,'Pupil205',2,20,1000),"
+          + "(206,206,0,'Pupil206',2,20,1000),"
+          + "(207,207,0,'Pupil207',2,20,1000),"
+          + "(208,208,0,'Pupil208',2,20,1000)");
+    }
+    rejects(() -> P12FriendMentorService.applyMentor(dao, r1, 1, 201), "same account alt cannot bind");
+    rejects(() -> P12FriendMentorService.applyMentor(dao, r1, 1, 2), "graduated pair cannot re-apply");
+    rejects(() -> P12FriendMentorService.applyMentor(dao, r2, 2, 1), "graduated pair cannot reverse re-apply");
+
+    long a1 = P12FriendMentorService.applyMentor(dao, r1, 203, 202);
+    long a2 = P12FriendMentorService.applyMentor(dao, r1, 204, 202);
+    check(P12FriendMentorService.replyMentor(dao, 203, a1, true), "apprentice first active mentor accepted");
+    check(!P12FriendMentorService.replyMentor(dao, 204, a2, true), "apprentice second active mentor rejected");
+
+    long mb1 = P12FriendMentorService.applyMentor(dao, r1, 204, 205);
+    long mb2 = P12FriendMentorService.applyMentor(dao, r1, 204, 206);
+    long mb3 = P12FriendMentorService.applyMentor(dao, r1, 204, 207);
+    long mb4 = P12FriendMentorService.applyMentor(dao, r1, 204, 208);
+    check(P12FriendMentorService.replyMentor(dao, 204, mb1, true), "mentor active apprentice 1");
+    check(P12FriendMentorService.replyMentor(dao, 204, mb2, true), "mentor active apprentice 2");
+    check(P12FriendMentorService.replyMentor(dao, 204, mb3, true), "mentor active apprentice 3");
+    check(!P12FriendMentorService.replyMentor(dao, 204, mb4, true), "mentor 4th active apprentice rejected");
+    P12FriendMentorService.breakOrDeleteMentor(dao, 205, false);
+    check(P12FriendMentorService.replyMentor(dao, 204, mb4, true), "mentor 4th apprentice accepted after BROKEN");
   }
 
   private static void requireMentorGoldRoom(
