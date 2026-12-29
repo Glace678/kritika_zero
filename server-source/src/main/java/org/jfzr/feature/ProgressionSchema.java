@@ -29,8 +29,16 @@ final class ProgressionSchema {
                     slot_type INTEGER NOT NULL,
                     imprinting_id TEXT NOT NULL,
                     imprinting_grade INTEGER NOT NULL,
+                    instance_id INTEGER,
                     PRIMARY KEY (character_id, slot_type)
                 )
+                """);
+      ensureImprintingSlotInstanceColumn(connection);
+      st.execute(
+          """
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_p8_imprinting_slot_instance
+                    ON p8_imprinting_slot(instance_id)
+                    WHERE instance_id IS NOT NULL
                 """);
       st.execute(
           """
@@ -39,6 +47,18 @@ final class ProgressionSchema {
                     coin_count INTEGER NOT NULL DEFAULT 0 CHECK(coin_count >= 0)
                 )
                 """);
+    }
+  }
+
+  private static void ensureImprintingSlotInstanceColumn(Connection connection) throws SQLException {
+    try (var st = connection.createStatement();
+        var cols = st.executeQuery("PRAGMA table_info(p8_imprinting_slot)")) {
+      while (cols.next()) {
+        if ("instance_id".equalsIgnoreCase(cols.getString("name"))) {
+          return;
+        }
+      }
+      st.execute("ALTER TABLE p8_imprinting_slot ADD COLUMN instance_id INTEGER");
     }
   }
 

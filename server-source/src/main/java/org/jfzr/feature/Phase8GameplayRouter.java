@@ -272,22 +272,16 @@ public final class Phase8GameplayRouter {
       throws Exception {
     var packetReader = new PacketReader(NativeRequestEnvelope.payload(packet, 4, 4));
     int slotType = (int) packetReader.u32();
-    if (slotType < 0 || slotType > 16) {
+    if (slotType < 0 || slotType > MAX_IMPRINTING_SLOT) {
       throw new IllegalArgumentException("Invalid imprinting slotType");
     }
-
-    try (var connection = ctx.database().open();
-        var txn = new WriteTxn(connection)) {
-      ProgressionSchema.ensureSchema(connection);
-      ProgressionSchema.exec(
-          connection,
-          "DELETE FROM p8_imprinting_slot WHERE character_id=? AND slot_type=?",
-          (long) clientSession.characterId(),
-          slotType);
-      txn.commit();
-    }
+    ImprintingStore.unequipImprinting(ctx.database(), clientSession.characterId(), slotType);
     ctx.sendPacket(
         clientSession, imprintingUnequipReply(clientSession.playerSerial(), 0, slotType));
+  }
+
+  public static void unequipImprinting(Database db, long owner, int slotType) throws Exception {
+    ImprintingStore.unequipImprinting(db, owner, slotType);
   }
 
   public static Packet imprintingUnequipReply(int playerSerial, int result, int slotType) {

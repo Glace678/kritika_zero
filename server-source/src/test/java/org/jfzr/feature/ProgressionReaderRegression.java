@@ -10,6 +10,7 @@ import java.sql.SQLException;
 import java.util.List;
 import org.jfzr.data.Database;
 import org.jfzr.data.EquipmentMigration;
+import org.jfzr.data.dao.InventoryActionDao;
 import org.jfzr.util.SlotKey;
 
 public final class ProgressionReaderRegression {
@@ -45,10 +46,8 @@ public final class ProgressionReaderRegression {
     verifyImprintingGuardrails(folder);
     if (args[1].equals("equip")) {
       verifyImprintingSlotAndStockGuards(folder);
-      if (args[1].equals("insert")) {
-      verifyProductionCompose(folder);
+      verifyEquippedInstanceBindingAndGuards(folder);
     }
-  }
   }
 
   private static void verifyImprintingGuardrails(java.nio.file.Path folder) throws Exception {
@@ -315,12 +314,19 @@ public final class ProgressionReaderRegression {
         var sql = conn.createStatement()) {
       ProgressionSchema.ensureSchema(conn);
       sql.execute("CREATE TABLE game_character(id INTEGER PRIMARY KEY,delete_at INTEGER)");
-      sql.execute("CREATE TABLE character_inventory(id INTEGER PRIMARY KEY,character_id,item_row_id,item_id,"
-          + "tab,slot_index,stack_count,equipped,enhance_level)");
+      sql.execute("CREATE TABLE character_inventory("
+          + "id INTEGER PRIMARY KEY AUTOINCREMENT,character_id INTEGER NOT NULL,"
+          + "slot_key INTEGER NOT NULL,slot_index INTEGER NOT NULL,item_serial INTEGER NOT NULL,"
+          + "item_serial_hi INTEGER DEFAULT 0,item_id TEXT NOT NULL,item_row_id INTEGER DEFAULT 0,"
+          + "grade TEXT DEFAULT 'LOW',durability REAL DEFAULT 100,stack_count INTEGER DEFAULT 1,"
+          + "equipped INTEGER DEFAULT 0,enhance_level INTEGER NOT NULL DEFAULT 0,"
+          + "tab INTEGER NOT NULL DEFAULT 0)");
       sql.execute("INSERT INTO game_character VALUES(11,NULL)");
       sql.execute("INSERT INTO p8_imprinting_wallet VALUES(11,100)");
-      sql.execute("INSERT INTO character_inventory VALUES"
-          + "(1,11,0,'SmallImp',3,0,1,0,0),(2,11,0,'BigImp',3,1,1,0,0)");
+      sql.execute("INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,"
+          + "item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,enhance_level,tab) VALUES"
+          + "(1,11," + SlotKey.of(0) + ",0,1,0,'SmallImp',0,'LOW',100,1,0,0,3),"
+          + "(2,11," + SlotKey.of(1) + ",1,2,0,'BigImp',0,'LOW',100,1,0,0,3)");
       expectIllegalArg(() -> ImprintingStore.equipImprinting(db, 11, 0, "SmallImp", 0),
           "missing ImprintingInfo table must fail closed");
       sql.execute("CREATE TABLE ImprintingInfo(Id TEXT PRIMARY KEY,BigImprintingTag TEXT)");
@@ -355,13 +361,14 @@ public final class ProgressionReaderRegression {
         "rejected second-slot equip must keep slotCount=1");
     require(ImprintingStore.equipImprinting(db, 11, 0, "SmallImp", 0) == 0,
         "same-slot overwrite must succeed without double counting");
-    sql.execute("INSERT INTO p8_imprinting_slot VALUES(11,2,'BigImp',0)");
+    sql.execute("INSERT INTO p8_imprinting_slot(character_id,slot_type,imprinting_id,imprinting_grade)"
+        + " VALUES(11,2,'BigImp',0)");
     expectIllegalArg(() -> ImprintingStore.equipImprinting(db, 11, 1, "BigImp", 0),
         "equipping when another slot already occupies sole copy must be rejected");
-    sql.execute("DELETE FROM p8_imprinting_slot WHERE character_id=11 AND slot_type=2");
+    ImprintingStore.unequipImprinting(db, 11, 2);
     require(ImprintingStore.equipImprinting(db, 11, -1, "BigImp", 0) == 1,
         "big imprinting equip succeeds once other slot is freed");
-    sql.execute("DELETE FROM p8_imprinting_slot WHERE character_id=11 AND slot_type=1");
+    ImprintingStore.unequipImprinting(db, 11, 1);
   }
 
   private static void verifyConsumeReservationGuards(
@@ -376,24 +383,127 @@ public final class ProgressionReaderRegression {
         "compose consuming equipped sole copy must be rejected");
     require(number(conn, smallInv) == 1 && number(conn, smallSlots) == 1,
         "rejected disassemble/compose must preserve invCount=1 and slotCount=1");
-    sql.execute("UPDATE character_inventory SET stack_count=2 WHERE id=1");
+    sql.execute("INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,"
+        + "item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,enhance_level,tab)"
+        + " VALUES(10,11," + SlotKey.of(2) + ",2,10,0,'SmallImp',0,'LOW',100,1,0,0,3)");
     expectIllegalArg(() -> ImprintingStore.composeImprinting(db, 11, "SmallImp", 1, 1),
         "compose needing 2 copies with 1 equipped must be rejected");
     ImprintingStore.disassembleImprinting(db, 11, "SmallImp", 0, 1);
     require(number(conn, smallInv) == 1 && number(conn, smallSlots) == 1,
         "disassembling unequipped surplus copy must leave equipped copy intact");
-    sql.execute("DELETE FROM p8_imprinting_slot WHERE character_id=11 AND slot_type=0");
+    ImprintingStore.unequipImprinting(db, 11, 0);
     ImprintingStore.disassembleImprinting(db, 11, "SmallImp", 0, 1);
     require(number(conn, smallInv) == 0 && number(conn, smallSlots) == 0,
         "disassemble after unequip must succeed with invCount=0 and slotCount=0");
-    sql.execute("INSERT INTO character_inventory VALUES(3,11,0,'SmallImp',3,2,2,0,0)");
+    sql.execute("INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,"
+        + "item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,enhance_level,tab)"
+        + " VALUES(11,11," + SlotKey.of(2) + ",2,11,0,'SmallImp',0,'LOW',100,2,0,0,3)");
     ImprintingStore.equipImprinting(db, 11, 0, "SmallImp", 0);
-    sql.execute("DELETE FROM p8_imprinting_slot WHERE character_id=11 AND slot_type=0");
+    ImprintingStore.unequipImprinting(db, 11, 0);
     ImprintingStore.composeImprinting(db, 11, "SmallImp", 1, 1);
     require(number(conn, smallInv) == 0
         && number(conn, "SELECT coalesce(sum(stack_count),0) FROM character_inventory "
             + "WHERE character_id=11 AND item_id='SmallImp' AND enhance_level=1") == 1,
         "compose after unequip must consume 2 grade-0 copies and grant 1 grade-1 copy");
+  }
+
+  private static void verifyEquippedInstanceBindingAndGuards(Path folder) throws Exception {
+    try (var db = new Database(folder.resolve("imprint-instance-binding.db").toString());
+        var conn = db.open();
+        var sql = conn.createStatement()) {
+      seedInstanceBindingFixture(conn, sql);
+      var actions = new InventoryActionDao(db);
+
+      // 1. Equip from stack of 2 -> splits into 1 equipped=1, stack_count=1 + 1 unequipped in slot 0.
+      require(ImprintingStore.equipImprinting(db, 11, 0, "ImpA", 0) == 0, "equip ImpA into slot 0");
+      long boundId = number(conn, "SELECT instance_id FROM p8_imprinting_slot WHERE character_id=11 AND slot_type=0");
+      require(boundId > 0, "p8_imprinting_slot must bind instance_id");
+      require(number(conn, "SELECT count(*) FROM character_inventory WHERE id=" + boundId
+          + " AND character_id=11 AND equipped=1 AND stack_count=1 AND slot_index=-1 AND tab=3") == 1,
+          "bound row must be equipped=1, stack_count=1, slot_index=-1");
+      require(number(conn, "SELECT stack_count FROM character_inventory WHERE id=1") == 1,
+          "unequipped stack must decrement 2->1");
+
+      // 2. SEC-08 discard probe: can only discard unequipped copy; second discard rejected, no ghost slot.
+      var firstDiscard = actions.remove(11L, "MATERIAL_TAB", 0, 1);
+      require(firstDiscard.ok() && firstDiscard.remaining() == 0, "discarding unequipped surplus succeeds");
+      var ghostDiscard = actions.remove(11L, "MATERIAL_TAB", 0, 1);
+      require(!ghostDiscard.ok() && "NO_ITEM".equals(ghostDiscard.code()),
+          "discarding sole equipped imprinting must be rejected with NO_ITEM");
+      require(number(conn, "SELECT count(*) FROM character_inventory WHERE id=" + boundId + " AND equipped=1") == 1,
+          "equipped imprinting instance must survive discard attempt");
+      expectIllegalArg(() -> ImprintingStore.composeImprinting(db, 11, "ImpA", 1, 1),
+          "compose cannot consume equipped imprinting");
+
+      // 3. Same-slot replacement atomically returns old ImpA to bag and equips ImpB.
+      require(ImprintingStore.equipImprinting(db, 11, 0, "ImpB", 0) == 0, "replace slot 0 with ImpB");
+      long impBId = number(conn, "SELECT instance_id FROM p8_imprinting_slot WHERE character_id=11 AND slot_type=0");
+      require(impBId != boundId && number(conn, "SELECT count(*) FROM character_inventory WHERE id=" + impBId
+          + " AND item_id='ImpB' AND equipped=1 AND stack_count=1") == 1, "ImpB bound as equipped=1");
+      require(number(conn, "SELECT coalesce(sum(stack_count),0) FROM character_inventory WHERE character_id=11"
+          + " AND item_id='ImpA' AND equipped=0") == 1, "replaced ImpA returned to unequipped bag");
+
+      // 4. Full-bag unequip rejects and rolls back atomically; freeing a slot allows unequip; repeat unequip is idempotent.
+      sql.execute("INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,"
+          + "item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,enhance_level,tab) VALUES"
+          + "(20,11," + SlotKey.of(1) + ",1,20,0,'Filler',103,'LOW',100,1,0,0,3),"
+          + "(21,11," + SlotKey.of(2) + ",2,21,0,'Filler',103,'LOW',100,1,0,0,3)");
+      expectIllegalArg(() -> ImprintingStore.unequipImprinting(db, 11, 0),
+          "unequip on full bag with no mergeable stack must fail and roll back");
+      require(number(conn, "SELECT count(*) FROM p8_imprinting_slot WHERE character_id=11 AND slot_type=0") == 1
+          && number(conn, "SELECT count(*) FROM character_inventory WHERE id=" + impBId + " AND equipped=1") == 1,
+          "full-bag unequip failure must roll back both slot and equipped instance");
+      sql.execute("DELETE FROM character_inventory WHERE id=21");
+      ImprintingStore.unequipImprinting(db, 11, 0);
+      ImprintingStore.unequipImprinting(db, 11, 0); // idempotent repeat
+      require(number(conn, "SELECT count(*) FROM p8_imprinting_slot WHERE character_id=11") == 0
+          && number(conn, "SELECT count(*) FROM character_inventory WHERE character_id=11 AND equipped=1") == 0
+          && number(conn, "SELECT coalesce(sum(stack_count),0) FROM character_inventory WHERE character_id=11"
+              + " AND item_id='ImpB' AND equipped=0") == 1,
+          "unequip returned ImpB and repeat unequip stayed idempotent");
+
+      // 5. Legacy soft-reservation rows (instance_id IS NULL): existing stock binds, orphan is cleaned.
+      sql.execute("INSERT INTO p8_imprinting_slot(character_id,slot_type,imprinting_id,imprinting_grade,instance_id) VALUES"
+          + "(11,0,'ImpA',0,NULL),(11,1,'GhostBig',0,NULL)");
+      ImprintingStore.unequipImprinting(db, 11, 1);
+      require(number(conn, "SELECT count(*) FROM p8_imprinting_slot WHERE character_id=11 AND slot_type=1") == 0,
+          "orphan legacy slot must be cleaned up");
+      long migratedId = number(conn, "SELECT instance_id FROM p8_imprinting_slot WHERE character_id=11 AND slot_type=0");
+      require(migratedId > 0 && number(conn, "SELECT count(*) FROM character_inventory WHERE id=" + migratedId
+          + " AND item_id='ImpA' AND equipped=1 AND stack_count=1") == 1,
+          "legacy slot with stock must smoothly bind to equipped=1 instance");
+      System.out.println("PASS imprinting equipped=1 binding, SEC-08 discard block, replace, full-bag rollback, legacy migration");
+    }
+  }
+
+  private static void seedInstanceBindingFixture(Connection conn, java.sql.Statement sql) throws SQLException {
+    ProgressionSchema.ensureSchema(conn);
+    sql.execute("CREATE TABLE game_character(id INTEGER PRIMARY KEY, level INTEGER NOT NULL DEFAULT 1, delete_at INTEGER)");
+    sql.execute("CREATE TABLE character_inventory_expansion(character_id INTEGER PRIMARY KEY, paid_expand_level INTEGER DEFAULT 0)");
+    sql.execute("CREATE TABLE InventoryExtendLevelInfo(ExpandLevel INTEGER, SlotSize INTEGER, CashInventoryNumber INTEGER, src_file TEXT)");
+    sql.execute("CREATE TABLE inventory_tab_map(code TEXT, tab_value INTEGER, scope TEXT)");
+    sql.execute("CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT, InventoryTab TEXT, MaxStackCount INTEGER, Grade TEXT, EquipInfo_MaxDurability REAL, Discardable TEXT)");
+    sql.execute("CREATE TABLE ImprintingInfo(Id TEXT PRIMARY KEY, BigImprintingTag TEXT)");
+    sql.execute("CREATE TABLE character_inventory("
+        + "id INTEGER PRIMARY KEY AUTOINCREMENT,character_id INTEGER NOT NULL,"
+        + "slot_key INTEGER NOT NULL,slot_index INTEGER NOT NULL,item_serial INTEGER NOT NULL,"
+        + "item_serial_hi INTEGER DEFAULT 0,item_id TEXT NOT NULL,item_row_id INTEGER DEFAULT 0,"
+        + "grade TEXT DEFAULT 'LOW',durability REAL DEFAULT 100,stack_count INTEGER DEFAULT 1,"
+        + "equipped INTEGER DEFAULT 0,enhance_level INTEGER NOT NULL DEFAULT 0,"
+        + "option_choice TEXT DEFAULT '',tab INTEGER NOT NULL DEFAULT 0)");
+    sql.execute("INSERT INTO game_character VALUES(11,1,NULL)");
+    sql.execute("INSERT INTO InventoryExtendLevelInfo VALUES(1,3,0,'GeneralInfo_CN.xml')");
+    sql.execute("INSERT INTO inventory_tab_map VALUES('MATERIAL_TAB',3,'ROLE')");
+    sql.execute("INSERT INTO ItemInfo VALUES"
+        + "(101,'ImpA','MATERIAL_TAB',10,'RARE',100.0,'true'),"
+        + "(102,'ImpB','MATERIAL_TAB',10,'RARE',100.0,'true'),"
+        + "(103,'Filler','MATERIAL_TAB',1,'LOW',100.0,'true')");
+    sql.execute("INSERT INTO ImprintingInfo VALUES('ImpA',''),('ImpB',''),('GhostBig','BIG')");
+    sql.execute("INSERT INTO p8_imprinting_wallet VALUES(11,100)");
+    sql.execute("INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,"
+        + "item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,enhance_level,tab) VALUES"
+        + "(1,11," + SlotKey.of(0) + ",0,1,0,'ImpA',101,'RARE',100,2,0,0,3),"
+        + "(2,11," + SlotKey.of(1) + ",1,2,0,'ImpB',102,'RARE',100,1,0,0,3)");
   }
 
   @FunctionalInterface
