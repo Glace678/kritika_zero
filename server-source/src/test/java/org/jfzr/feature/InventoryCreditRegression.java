@@ -53,6 +53,7 @@ public final class InventoryCreditRegression {
       checkHistoricalStorageTabs(db, inventory);
       checkRolledBackCredit(db, inventory);
       checkFreshViewsAndNewlyAvailableSlot(db, inventory);
+      InventorySlotTypeCases.check();
     }
     System.out.println("PASS actual inventory credit snapshot, stable slots, storage transfer and rollback");
   }

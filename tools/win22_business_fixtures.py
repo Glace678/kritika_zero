@@ -48,6 +48,7 @@ def verify(jar, work):
     files.append(source / "org/jfzr/data/dao/StageLicenseRefreshRegression.java")
     files.append(source / "org/jfzr/data/dao/GuildInvitationStorageRegression.java")
     files.append(source / "org/jfzr/data/dao/StageDepartureRegression.java")
+    files.append(source / "org/jfzr/feature/InventorySlotTypeCases.java")
     # Scene and governance fixtures share one runnable entry; compile the ordinary support class.
     files.append(source / "org/jfzr/game/GuildGovernanceRegression.java")
     cmd = ["javac", "--release", "21", "-encoding", "UTF-8", "-cp", cp, "-d", classes, *files]
