@@ -210,9 +210,24 @@ public final class Database implements AutoCloseable {
       if (!physical.isReadOnly()) {
         throw new SQLException("Expected SQLite read-only mode");
       }
+      try (Statement statement = physical.createStatement()) {
+        statement.execute("PRAGMA query_only = ON");
+        statement.execute("PRAGMA trusted_schema = OFF");
+        verifyReadOnlyPragma(statement, "query_only", 1);
+        verifyReadOnlyPragma(statement, "trusted_schema", 0);
+      }
     } catch (Throwable failure) {
       closeQuietly(physical, failure);
       throw failure;
+    }
+  }
+
+  private static void verifyReadOnlyPragma(Statement statement, String pragma, int expected)
+      throws SQLException {
+    try (ResultSet rows = statement.executeQuery("PRAGMA " + pragma)) {
+      if (!rows.next() || rows.getInt(1) != expected) {
+        throw new SQLException("Expected SQLite PRAGMA " + pragma + " = " + expected);
+      }
     }
   }
 

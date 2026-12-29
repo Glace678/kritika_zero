@@ -22,7 +22,9 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database.ReadTurn;
+import org.jfzr.feature.WriteTxn;
 
 public final class DatabaseLeaseLifecycleRegression {
   private static final String SELECT_ONE = "SELECT 1";
@@ -38,6 +40,8 @@ public final class DatabaseLeaseLifecycleRegression {
       verifyGuardCloseRetiresOnRuntimeException(root.resolve("guard-rt.db"));
       verifyGuardCloseRetiresOnError(root.resolve("guard-err.db"));
       verifyCloseLeaseRetiresAndClosesAllChildren(root.resolve("lease-rt.db"));
+      verifyReadOnlySnapshotPragmasAndWriteTxnGuard(root.resolve("readonly-snapshot.db"));
+      verifyPrepareStatementNullRetiresLease(root.resolve("null-sql.db"));
       System.out.println("DatabaseLeaseLifecycleRegression passed");
     } finally {
       deleteTree(root);
@@ -194,6 +198,89 @@ public final class DatabaseLeaseLifecycleRegression {
       expect(turn.idle == null, "dirty connection must not be returned to turn.idle");
       expect(physicalClosed.get(), "physical connection must be retired and closed");
       expectCounts(db, 0, 0, 0, "database counts must be zero after closeLease() retirement");
+    }
+  }
+
+  private static void verifyReadOnlySnapshotPragmasAndWriteTxnGuard(Path dbFile) throws Exception {
+    try (Database writer = new Database(dbFile.toString());
+        Connection conn = writer.open();
+        Statement stmt = conn.createStatement()) {
+      stmt.execute("CREATE TABLE sample_items(id INTEGER PRIMARY KEY, label TEXT)");
+      stmt.execute("INSERT INTO sample_items(id, label) VALUES (1, 'ok')");
+    }
+    EventExecutor loop = new DefaultEventExecutor();
+    try (Database snapshot = Database.readOnlySnapshot(dbFile, SoloBalance.VANILLA)) {
+      runOnLoop(loop, () -> assertSnapshotPragmasAndReads(snapshot));
+      expectCounts(snapshot, 0, 1, 1, "read-only SELECT should remain reusable on event loop");
+      runOnLoop(loop, () -> assertSnapshotBlocksWriteTxn(snapshot));
+      expectCounts(snapshot, 0, 0, 0, "blocked WriteTxn must retire lease and leave zero counts");
+      runOnLoop(loop, () -> assertSnapshotBlocksSetAutoCommit(snapshot));
+      expectCounts(
+          snapshot, 0, 0, 0, "blocked setAutoCommit(false) must retire lease and leave zero counts");
+    } finally {
+      loop.shutdownGracefully(0, 1, TimeUnit.SECONDS).sync();
+    }
+  }
+
+  private static void assertSnapshotPragmasAndReads(Database snapshot) throws SQLException {
+    try (Connection roConn = snapshot.open()) {
+      expect(roConn.isReadOnly(), "read-only snapshot connection must report isReadOnly=true");
+      expect(queryPragmaInt(roConn, "query_only") == 1, "expected PRAGMA query_only = 1");
+      expect(queryPragmaInt(roConn, "trusted_schema") == 0, "expected PRAGMA trusted_schema = 0");
+      try (Statement stmt = roConn.createStatement();
+          ResultSet rs = stmt.executeQuery("PRAGMA table_info(sample_items)")) {
+        expect(rs.next(), "read-only PRAGMA table_info must succeed on snapshot");
+      }
+    }
+    runSelectQuery(snapshot);
+  }
+
+  private static void assertSnapshotBlocksWriteTxn(Database snapshot) throws SQLException {
+    try (Connection roConn = snapshot.open()) {
+      SQLException failure = expectThrows(SQLException.class, () -> new WriteTxn(roConn));
+      expect(
+          failure.getMessage() != null
+              && failure.getMessage().contains("Read-only snapshot does not allow write transactions"),
+          "unexpected WriteTxn failure message: " + failure.getMessage());
+      expect(roConn.getAutoCommit(), "blocked WriteTxn must not leave an open transaction");
+    }
+  }
+
+  private static void assertSnapshotBlocksSetAutoCommit(Database snapshot) throws SQLException {
+    try (Connection roConn = snapshot.open()) {
+      SQLException failure =
+          expectThrows(SQLException.class, () -> roConn.setAutoCommit(false));
+      expect(
+          failure.getMessage() != null
+              && failure.getMessage().contains("Read-only snapshot does not allow write transactions"),
+          "unexpected setAutoCommit failure message: " + failure.getMessage());
+      expect(roConn.getAutoCommit(), "blocked setAutoCommit(false) must keep autoCommit=true");
+    }
+  }
+
+  private static void verifyPrepareStatementNullRetiresLease(Path dbFile) throws Exception {
+    EventExecutor loop = new DefaultEventExecutor();
+    try (Database db = new Database(dbFile.toString())) {
+      runOnLoop(loop, () -> runSelectQuery(db));
+      expectCounts(db, 0, 1, 1, "warm lease should be idle before null SQL call");
+      runOnLoop(
+          loop,
+          () -> {
+            try (Connection conn = db.open()) {
+              expectThrows(SQLException.class, () -> conn.prepareStatement(null));
+            }
+          });
+      expectCounts(db, 0, 0, 0, "prepareStatement(null) must retire dirty lease without reusing it");
+    } finally {
+      loop.shutdownGracefully(0, 1, TimeUnit.SECONDS).sync();
+    }
+  }
+
+  private static int queryPragmaInt(Connection conn, String pragma) throws SQLException {
+    try (Statement stmt = conn.createStatement();
+        ResultSet rs = stmt.executeQuery("PRAGMA " + pragma)) {
+      expect(rs.next(), "expected result row for PRAGMA " + pragma);
+      return rs.getInt(1);
     }
   }
 
