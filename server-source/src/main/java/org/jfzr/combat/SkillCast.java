@@ -44,6 +44,8 @@ public final class SkillCast {
     }
   }
 
+  static final long MIN_MULTI_HIT_PULSE_NANOS = 10_000_000L;
+
   private long castSequence;
   private final Map<String, Long> ready = new HashMap<>();
   private double lastMp = Double.NaN;
@@ -61,7 +63,8 @@ public final class SkillCast {
   private long nextEligible;
   private long pulse;
 
-  private record Learned(int level, NativeLaunchClock clock, PracticeDoubleSlash.Plan practice) {}
+  private record Learned(
+      int level, NativeLaunchClock clock, PracticeDoubleSlash.Plan practice, boolean baseLaunch) {}
 
   public void clearWindow() {
     contacts = List.of();
@@ -229,11 +232,13 @@ public final class SkillCast {
     }
     List<Double> projectile = new ArrayList<>(
         RegisteredProjectileCatalog.rates(root).getOrDefault(definition.id, List.of()));
+    boolean untrusted = RegisteredProjectileCatalog.isUntrusted(root, definition.id);
     Learned learned = readLearnedSkill(db, clientSession, definition, projectile, root, launches);
     if (learned == null) {
       return false;
     }
-    return openCastWindow(clientSession, definition, projectile, learned, now);
+    return openCastWindow(
+        clientSession, definition, projectile, learned, untrusted && !learned.baseLaunch(), now);
   }
 
   private boolean coolingDown(Definition definition, long now) {
@@ -254,7 +259,8 @@ public final class SkillCast {
       return reject("unverified ordinary practice owner or skill");
     }
     var plan = source.plan();
-    return openCastWindow(actor, source.definition(), plan.rates(), new Learned(1, null, plan), now);
+    return openCastWindow(
+        actor, source.definition(), plan.rates(), new Learned(1, null, plan, false), false, now);
   }
 
   private static boolean readPracticeSkill(Database db, Session actor) {
@@ -306,6 +312,7 @@ public final class SkillCast {
       Path root, NativeLaunchBook launches) {
     int lv;
     NativeLaunchClock clock = null;
+    boolean baseLaunch = false;
     try (Connection connection = db.open();
         PreparedStatement findCharacterSkill =
             connection.prepareStatement(
@@ -318,32 +325,30 @@ public final class SkillCast {
           return null;
         }
       }
-      // Explicit projectile XML is authoritative when present. Otherwise, legacy SkillIds may
-      // point exclusively to conditional variants, even when their count matches AttackNum.
-      if (projectile.isEmpty()) {
-        if (!RegisteredProjectileCatalog.appendLegacyRates(connection, definition.id, projectile)) {
-          reject("missing legacy projectile definitions");
-          return null;
-        }
-        if (launches != null
-            && launches.useBase(db, root, connection, clientSession, definition, lv, projectile)) {
-          // The named direct shot is neutral. Leave the base skill's per-contact rate untouched.
-          projectile.clear();
-          clock = launches.unitClock(definition.id, clientSession);
-        }
+      if (projectile.isEmpty()
+          && !RegisteredProjectileCatalog.appendLegacyRates(connection, definition.id, projectile)) {
+        reject("missing legacy projectile definitions");
+        return null;
+      }
+      if (launches != null
+          && launches.useBase(db, root, connection, clientSession, definition, lv, projectile)) {
+        // The named direct shot is neutral. Leave the base skill's per-contact rate untouched.
+        projectile.clear();
+        clock = launches.unitClock(definition.id, clientSession);
+        baseLaunch = true;
       }
 
     } catch (SQLException sqlFailure) {
       throw new IllegalStateException("Cannot read learned skill", sqlFailure);
     }
-    return new Learned(lv, clock, null);
+    return new Learned(lv, clock, null, baseLaunch);
   }
 
   private void setTiming(long now, int count, NativeLaunchClock clock) {
     if (clock == null) {
       until = now + (long) (Math.clamp(count * .3 + .5, .8, 6) * 1e9);
-      nextEligible = 0;
-      pulse = 0;
+      nextEligible = now;
+      pulse = count > 1 ? MIN_MULTI_HIT_PULSE_NANOS : 0;
       return;
     }
     nextEligible = now + clock.first();
@@ -351,8 +356,21 @@ public final class SkillCast {
     until = now + clock.end();
   }
 
+  private static double fallbackRateScale(
+      Definition definition, List<Double> projectile, boolean untrustedFallback) {
+    if (projectile.isEmpty() && !untrustedFallback) {
+      return 1d;
+    }
+    org.slf4j.LoggerFactory.getLogger(SkillCast.class).warn(
+        "Invalid or untrusted projectile rates for {} (hits={}, entries={}, untrusted={});"
+            + " splitting base rate evenly",
+        definition.id, definition.hits, projectile.size(), untrustedFallback);
+    return 1d / definition.hits;
+  }
+
   private boolean openCastWindow(
-      Session clientSession, Definition definition, List<Double> projectile, Learned learned, long now) {
+      Session clientSession, Definition definition, List<Double> projectile,
+      Learned learned, boolean untrustedFallback, long now) {
     int lv = learned.level();
     double total = definition.rateAt(lv),
         mp = clientSession.combatPlayerMp(),
@@ -383,12 +401,14 @@ public final class SkillCast {
     boolean mapped =
         projectile.size() == definition.hits
             && projectile.stream().allMatch(x -> Double.isFinite(x) && x > 0);
+    double fallbackScale = mapped ? 1d : fallbackRateScale(definition, projectile, untrustedFallback);
     // Skill rates are per segment in SDB; 75% and 125% projectiles retain their native relative
     // power.
     for (int i = 0; i < definition.hits; i++) {
+      double scale = mapped ? projectile.get(i) / 100 : fallbackScale;
       parts.add(
           new Contact(
-              total * (mapped ? projectile.get(i) / 100 : 1),
+              total * scale,
               named(definition.element),
               named(definition.physical),
               definition.id,
