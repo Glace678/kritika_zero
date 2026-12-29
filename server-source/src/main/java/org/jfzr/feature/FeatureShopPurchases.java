@@ -7,7 +7,8 @@
 package org.jfzr.feature;
 
 import java.nio.charset.StandardCharsets;
-import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.LongSupplier;
 import org.jfzr.data.dao.InventoryCapacityDao;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.InventoryCapacitySync;
@@ -19,11 +20,19 @@ import org.slf4j.LoggerFactory;
 
 final class FeatureShopPurchases {
   private static final Logger log = LoggerFactory.getLogger(FeatureHandler.class);
+  static final long EXPAND_REPLAY_WINDOW_MS = 3_000L;
+
+  private record ExpandReplayEntry(
+      String sessionId, String bodyHex, String requestKey, long expiresAtMs) {}
+
   private final GameContext ctx;
   private final FeatureDb db;
   private final FeatureService service;
   private final FeatureHandler handler;
   private final FeatureCatalogRequests catalog;
+  private final LongSupplier clockMs;
+  private final ConcurrentHashMap<Long, ExpandReplayEntry> expandReplayByCharacter =
+      new ConcurrentHashMap<>();
 
   FeatureShopPurchases(
       GameContext ctx,
@@ -31,11 +40,22 @@ final class FeatureShopPurchases {
       FeatureService service,
       FeatureHandler handler,
       FeatureCatalogRequests catalog) {
+    this(ctx, db, service, handler, catalog, System::currentTimeMillis);
+  }
+
+  FeatureShopPurchases(
+      GameContext ctx,
+      FeatureDb db,
+      FeatureService service,
+      FeatureHandler handler,
+      FeatureCatalogRequests catalog,
+      LongSupplier clockMs) {
     this.ctx = ctx;
     this.db = db;
     this.service = service;
     this.handler = handler;
     this.catalog = catalog;
+    this.clockMs = clockMs;
   }
 
   private void onSoloPurchase(
@@ -130,16 +150,46 @@ final class FeatureShopPurchases {
     }
   }
 
+  String resolveExpandRequestKey(Session clientSession, byte[] body) {
+    long nowMs = this.clockMs.getAsLong();
+    if (this.expandReplayByCharacter.size() > 1024) {
+      this.expandReplayByCharacter
+          .entrySet()
+          .removeIf(entry -> nowMs >= entry.getValue().expiresAtMs());
+    }
+    long characterId = clientSession.characterId();
+    String sessionId = clientSession.id() == null ? "" : clientSession.id();
+    String bodyHex = Hex.toHex(body, 0, body.length);
+    long replayBucket = Math.floorDiv(nowMs, EXPAND_REPLAY_WINDOW_MS);
+    ExpandReplayEntry active =
+        this.expandReplayByCharacter.compute(
+            characterId,
+            (id, previous) -> {
+              if (previous != null
+                  && nowMs < previous.expiresAtMs()
+                  && previous.sessionId().equals(sessionId)
+                  && previous.bodyHex().equals(bodyHex)) {
+                return previous;
+              }
+              String key =
+                  "expand:" + sessionId + ":" + characterId + ":" + bodyHex + ":" + replayBucket;
+              return new ExpandReplayEntry(
+                  sessionId, bodyHex, key, nowMs + EXPAND_REPLAY_WINDOW_MS);
+            });
+    return active.requestKey();
+  }
+
   void onExpandInventory(Session clientSession, Packet packet) {
     if (clientSession.characterId() > 0 && packet.bodyLength() == 3) {
       InventoryCapacityDao.Purchase currentPurchase;
+      String requestKey = resolveExpandRequestKey(clientSession, packet.body());
       try {
         currentPurchase =
             new InventoryCapacityDao(this.ctx.database())
                 .purchase(
                     (long) clientSession.characterId(),
                     handler.resolveAccountId(clientSession),
-                    UUID.randomUUID().toString());
+                    requestKey);
       } catch (RuntimeException runtimeException) {
         log.warn(
             "[inventory-expand] purchase failed char={}: {}",

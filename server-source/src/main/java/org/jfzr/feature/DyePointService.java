@@ -172,7 +172,9 @@ public final class DyePointService {
     try {
       long product = DyePointCodec.product(packet.body());
       accountId = gameContext.features().resolveAccountId(clientSession);
-      dyePurchase = new SessionValuesDao(gameContext.database()).buyDye(accountId, product);
+      dyePurchase =
+          new SessionValuesDao(gameContext.database())
+              .buyDye(accountId, (long) clientSession.characterId(), product);
     } catch (IllegalArgumentException rejected) {
       gameContext.sendRaw(clientSession, DyePointCodec.result(false));
       return;

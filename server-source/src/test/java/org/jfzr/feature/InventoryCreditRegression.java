@@ -4,21 +4,35 @@
 // 【修改指南】修改物品、槽位或事务时，同时核对已提交目录、堆叠、无空间及提交失败。
 package org.jfzr.feature;
 
+import io.netty.channel.embedded.EmbeddedChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Properties;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import org.jfzr.balance.SoloBalance;
+import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.InventoryActionDao;
 import org.jfzr.data.dao.InventoryCapacityDao;
+import org.jfzr.data.dao.SessionValuesDao;
+import org.jfzr.game.GameContext;
 import org.jfzr.protocol.InventoryActionCodec;
+import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.RoleProtocolDefaults;
+import org.jfzr.session.Session;
+import org.jfzr.session.Stage;
 
 public final class InventoryCreditRegression {
   private InventoryCreditRegression() {}
@@ -26,6 +40,10 @@ public final class InventoryCreditRegression {
   public static void main(String[] args) throws Exception {
     Path root = Files.createDirectory(Path.of(args[0]));
     try (Database db = new Database(root.resolve("inventory.sqlite").toString())) {
+      if (args.length == 2 && args[1].equals("expansion-policy")) {
+        checkDirectPurchaseHardening(root);
+        return;
+      }
       if (args.length == 2 && args[1].startsWith("expansion-")) {
         checkExpansion(db, args[1].substring("expansion-".length()));
         return;
@@ -58,6 +76,7 @@ public final class InventoryCreditRegression {
       checkRolledBackCredit(db, inventory);
       checkFreshViewsAndNewlyAvailableSlot(db, inventory);
     }
+    checkDirectPurchaseHardening(root);
     System.out.println("PASS actual inventory credit snapshot, stable slots, storage transfer and rollback");
   }
 
@@ -510,6 +529,305 @@ public final class InventoryCreditRegression {
   private static boolean holdingWriteReservation(Thread worker) {
     return Arrays.stream(worker.getStackTrace()).anyMatch(frame ->
         frame.getClassName().equals(WriteTxn.class.getName()) && frame.getMethodName().equals("<init>"));
+  }
+
+  private static void checkDirectPurchaseHardening(Path root) throws Exception {
+    checkExpandHandlerReplayAndConcurrency(root.resolve("expand-replay.sqlite"));
+    checkExpansionPricingAndPolicyGates(root.resolve("expand-policy.sqlite"));
+    checkDyePricingPolicyAndOverflow(root.resolve("dye-policy.sqlite"));
+    System.out.println("PASS direct-purchase deterministic idempotency, pricing, policy gates and rollback");
+  }
+
+  private static void checkExpandHandlerReplayAndConcurrency(Path dbPath) throws Exception {
+    Path cfgPath = dbPath.resolveSibling(dbPath.getFileName() + ".properties");
+    Properties props = new Properties();
+    props.setProperty("db.path", dbPath.toString());
+    props.setProperty("singleplayer.rebalance.enabled", "false");
+    try (var out = Files.newOutputStream(cfgPath)) {
+      props.store(out, "expand replay regression");
+    }
+    String previous = System.getProperty("jfzr.config");
+    ServerConfig config;
+    try {
+      System.setProperty("jfzr.config", cfgPath.toString());
+      config = ServerConfig.load();
+    } finally {
+      if (previous == null) {
+        System.clearProperty("jfzr.config");
+      } else {
+        System.setProperty("jfzr.config", previous);
+      }
+    }
+    try (Database db = new Database(dbPath.toString(), SoloBalance.VANILLA)) {
+      db.applySchema();
+      seedFullDirectPurchaseDb(db);
+      var ctor = GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
+      ctor.setAccessible(true);
+      GameContext ctx = ctor.newInstance(config, db);
+      FeatureHandler handler = ctx.features();
+      FeatureDb featureDb = handler.db();
+      FeatureService service = new FeatureService(featureDb);
+      FeatureCatalogRequests catalog = new FeatureCatalogRequests(ctx, featureDb, handler);
+      AtomicLong clockMs = new AtomicLong(2_500L);
+      FeatureShopPurchases purchases =
+          new FeatureShopPurchases(ctx, featureDb, service, handler, catalog, clockMs::get);
+      EmbeddedChannel channel = new EmbeddedChannel();
+      try {
+        Session session = new Session("expand-sess-1", channel, Stage.GAME);
+        session.account("buyer");
+        session.accountId(7L);
+        session.characterId(1);
+        Packet req = new Packet(25353, new byte[] {1, 2, 3});
+        var ready = new CountDownLatch(2);
+        var go = new CountDownLatch(1);
+        try (var pool = Executors.newFixedThreadPool(2)) {
+          var f1 = pool.submit(() -> {
+            ready.countDown();
+            go.await(2, TimeUnit.SECONDS);
+            purchases.onExpandInventory(session, req);
+            return null;
+          });
+          var f2 = pool.submit(() -> {
+            ready.countDown();
+            go.await(2, TimeUnit.SECONDS);
+            purchases.onExpandInventory(session, req);
+            return null;
+          });
+          require(ready.await(2, TimeUnit.SECONDS), "concurrent expand workers did not start");
+          go.countDown();
+          f1.get(4, TimeUnit.SECONDS);
+          f2.get(4, TimeUnit.SECONDS);
+        }
+        require(purchaseFrame(db).equals("400/1001/1/1"),
+            "concurrent double-click charged or expanded twice: " + purchaseFrame(db));
+        clockMs.set(3_500L);
+        purchases.onExpandInventory(session, req);
+        require(purchaseFrame(db).equals("400/1001/1/1"),
+            "in-window boundary-crossing replay charged twice: " + purchaseFrame(db));
+        clockMs.set(5_500L);
+        purchases.onExpandInventory(session, req);
+        require(purchaseFrame(db).equals("250/1002/2/2"),
+            "post-window click failed to advance to next tier: " + purchaseFrame(db));
+        clockMs.set(9_000L);
+        purchases.onExpandInventory(session, req);
+        require(purchaseFrame(db).equals("250/1002/2/2"),
+            "maximum tier replay modified state: " + purchaseFrame(db));
+      } finally {
+        channel.finishAndReleaseAll();
+      }
+    }
+  }
+
+  private static void seedFullDirectPurchaseDb(Database db) throws SQLException {
+    try (var connection = db.open(); var sql = connection.createStatement()) {
+      sql.execute("PRAGMA journal_mode=WAL");
+      sql.execute("CREATE TABLE IF NOT EXISTS account(id INTEGER PRIMARY KEY,login TEXT,password_hash TEXT DEFAULT '',cash_point INT,bound_cash_point INT DEFAULT 0)");
+      sql.execute("CREATE TABLE IF NOT EXISTS game_character(id INTEGER PRIMARY KEY,account_id INT,slot_index INT DEFAULT 0,name TEXT DEFAULT 'Hero',class_id INT DEFAULT 1,level INT DEFAULT 5)");
+      sql.execute("CREATE TABLE IF NOT EXISTS character_inventory_expansion(character_id INTEGER PRIMARY KEY,"
+          + "paid_expand_level INT,updated_at TEXT)");
+      sql.execute("CREATE TABLE IF NOT EXISTS InventoryExtendLevelInfo(ExpandLevel INT,SlotSize INT,CashInventoryNumber INT,src_file TEXT)");
+      sql.execute("CREATE TABLE IF NOT EXISTS inventory_expansion_product(expand_level INTEGER PRIMARY KEY,oid_product INT)");
+      sql.execute("CREATE TABLE IF NOT EXISTS direct_purchase_product(oid_product INTEGER PRIMARY KEY,price INT,discount_price INT,"
+          + "product_type INT,enabled INT,is_cash_usable INT,usable_class INT DEFAULT 0,"
+          + "sale_period_micros INTEGER DEFAULT 0,limit_week TEXT DEFAULT '',limit_time TEXT DEFAULT '',"
+          + "is_buyable_vip INT DEFAULT 0,account_max_quantity INT DEFAULT 0,purchase_interval INT DEFAULT 0,"
+          + "limit_product_count INT DEFAULT 0,sold_count INT DEFAULT 0)");
+      sql.execute("CREATE TABLE IF NOT EXISTS inventory_expansion_purchase(character_id INT,expand_level INT,oid_product INT,cash_price INT)");
+      sql.execute("CREATE TABLE IF NOT EXISTS inventory_expansion_request(character_id INT,request_key TEXT,expand_level INT,"
+          + "PRIMARY KEY(character_id,request_key))");
+      sql.execute("CREATE TABLE IF NOT EXISTS account_dye_point(account_id INTEGER PRIMARY KEY,points INT)");
+      sql.execute("CREATE TABLE IF NOT EXISTS dye_point_product(oid_product INTEGER PRIMARY KEY,points INT)");
+      sql.execute("CREATE TABLE IF NOT EXISTS dye_point_purchase(account_id INT,oid_product INT,cash_cost INT,"
+          + "points_added INT,old_points INT,new_points INT)");
+      sql.execute("INSERT OR REPLACE INTO account(id,login,cash_point) VALUES(7,'buyer',500),(8,'other',500)");
+      sql.execute("INSERT OR REPLACE INTO game_character(id,account_id,slot_index,name,class_id,level)"
+          + " VALUES(1,7,0,'Hero1',1,5),(2,7,1,'Hero2',3,5),(3,8,0,'Hero3',3,5)");
+      sql.execute("DELETE FROM InventoryExtendLevelInfo");
+      sql.execute("INSERT INTO InventoryExtendLevelInfo VALUES(1,24,0,'GeneralInfo_CN.xml'),"
+          + "(1001,56,1,'GeneralInfo_CN.xml'),(1002,64,2,'GeneralInfo_CN.xml')");
+      sql.execute("INSERT OR REPLACE INTO inventory_expansion_product(expand_level,oid_product) VALUES(1001,101),(1002,102)");
+      sql.execute("INSERT OR REPLACE INTO direct_purchase_product(oid_product,price,discount_price,product_type,enabled,is_cash_usable)"
+          + " VALUES(101,120,100,5,1,1),(102,150,0,6,1,1),(201,100,60,1,1,1)");
+      sql.execute("INSERT OR REPLACE INTO dye_point_product(oid_product,points) VALUES(201,10)");
+    }
+  }
+
+  private static void checkExpansionPricingAndPolicyGates(Path dbPath) throws Exception {
+    try (Database db = new Database(dbPath.toString())) {
+      seedFullDirectPurchaseDb(db);
+      var capacity = new InventoryCapacityDao(db);
+      try (var conn = db.open(); var sql = conn.createStatement()) {
+        // Zero price, negative price, and discount_price > price must be rejected.
+        sql.execute("UPDATE direct_purchase_product SET price=0,discount_price=0 WHERE oid_product=101");
+        require(capacity.purchase(1, 7, "zero").code().equals("UNAVAILABLE"), "zero price accepted");
+        sql.execute("UPDATE direct_purchase_product SET price=-10,discount_price=0 WHERE oid_product=101");
+        require(capacity.purchase(1, 7, "neg").code().equals("UNAVAILABLE"), "negative price accepted");
+        sql.execute("UPDATE direct_purchase_product SET price=100,discount_price=120 WHERE oid_product=101");
+        require(capacity.purchase(1, 7, "inv-disc").code().equals("UNAVAILABLE"), "inverted discount accepted");
+        sql.execute("UPDATE direct_purchase_product SET price=120,discount_price=100 WHERE oid_product=101");
+
+        // Sale period, limit_week, limit_time, purchase_interval.
+        LocalDateTime now = LocalDateTime.now();
+        long expired = RoleProtocolDefaults.micros(now.minusMinutes(5));
+        sql.execute("UPDATE direct_purchase_product SET sale_period_micros=" + expired + " WHERE oid_product=101");
+        require(capacity.purchase(1, 7, "exp-sale").code().equals("UNAVAILABLE"), "expired sale accepted");
+        sql.execute("UPDATE direct_purchase_product SET sale_period_micros=-1 WHERE oid_product=101");
+        require(capacity.purchase(1, 7, "neg-sale").code().equals("UNAVAILABLE"), "negative sale accepted");
+        long future = RoleProtocolDefaults.micros(now.plusHours(1));
+        sql.execute("UPDATE direct_purchase_product SET sale_period_micros=" + future + " WHERE oid_product=101");
+
+        sql.execute("UPDATE direct_purchase_product SET limit_week='BAD_TOKEN' WHERE oid_product=101");
+        require(capacity.purchase(1, 7, "bad-week").code().equals("UNAVAILABLE"), "invalid limit_week accepted");
+        String wrongDay = now.getDayOfWeek().plus(1).name();
+        sql.execute("UPDATE direct_purchase_product SET limit_week='" + wrongDay + "' WHERE oid_product=101");
+        require(capacity.purchase(1, 7, "wrong-week").code().equals("UNAVAILABLE"), "wrong day accepted");
+        sql.execute("UPDATE direct_purchase_product SET limit_week='" + now.getDayOfWeek().name() + "' WHERE oid_product=101");
+
+        sql.execute("UPDATE direct_purchase_product SET limit_time='99:99-25:00' WHERE oid_product=101");
+        require(capacity.purchase(1, 7, "bad-time").code().equals("UNAVAILABLE"), "invalid limit_time accepted");
+        String outsideWindow = formatOutsideWindow(now.toLocalTime());
+        sql.execute("UPDATE direct_purchase_product SET limit_time='" + outsideWindow + "' WHERE oid_product=101");
+        require(capacity.purchase(1, 7, "out-time").code().equals("UNAVAILABLE"), "outside limit_time accepted");
+        sql.execute("UPDATE direct_purchase_product SET limit_time='00:00-24:00' WHERE oid_product=101");
+
+        sql.execute("UPDATE direct_purchase_product SET purchase_interval=30 WHERE oid_product=101");
+        require(capacity.purchase(1, 7, "interval").code().equals("UNAVAILABLE"), "purchase_interval accepted");
+        sql.execute("UPDATE direct_purchase_product SET purchase_interval=0 WHERE oid_product=101");
+
+        // VIP fail-closed when account_vip table is absent, then expired, then active.
+        sql.execute("UPDATE direct_purchase_product SET is_buyable_vip=1 WHERE oid_product=101");
+        require(capacity.purchase(1, 7, "no-vip-table").code().equals("UNAVAILABLE"), "missing account_vip accepted");
+        sql.execute("CREATE TABLE account_vip(account_id INTEGER PRIMARY KEY,vip_step INT,membership_expire TEXT,noble_ticket_expire TEXT)");
+        String pastTs = now.minusDays(1).format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss"));
+        String futureTs = now.plusDays(1).format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss"));
+        sql.execute("INSERT INTO account_vip VALUES(7,1,'" + pastTs + "','')");
+        require(capacity.purchase(1, 7, "expired-vip").code().equals("UNAVAILABLE"), "expired VIP accepted");
+        sql.execute("UPDATE account_vip SET membership_expire='" + futureTs + "' WHERE account_id=7");
+
+        // Usable class mismatch vs match.
+        sql.execute("UPDATE direct_purchase_product SET usable_class=3 WHERE oid_product=101");
+        require(capacity.purchase(1, 7, "wrong-class").code().equals("UNAVAILABLE"), "wrong usable_class accepted");
+
+        // Trigger rollback must restore sold_count as well as cash_point.
+        sql.execute("UPDATE direct_purchase_product SET limit_product_count=1,sold_count=0,account_max_quantity=1 WHERE oid_product=101");
+        sql.execute("CREATE TRIGGER abort_exp_req BEFORE INSERT ON inventory_expansion_request BEGIN SELECT RAISE(IGNORE); END");
+        boolean rolledBack = false;
+        try {
+          capacity.purchase(2, 7, "trig-fail");
+        } catch (IllegalStateException expected) {
+          rolledBack = true;
+        }
+        require(rolledBack, "trigger failure did not throw");
+        require(scalarInt(conn, "SELECT sold_count FROM direct_purchase_product WHERE oid_product=101") == 0,
+            "sold_count drifted after rollback");
+        require(scalarInt(conn, "SELECT cash_point FROM account WHERE id=7") == 500,
+            "cash_point drifted after rollback");
+        sql.execute("DROP TRIGGER abort_exp_req");
+
+        // Succeeds for character 2 (class_id=3, active VIP, within all windows).
+        var ok = capacity.purchase(2, 7, "valid-exp");
+        require(ok.ok() && ok.changed() && ok.cash() == 400, "valid policy expansion rejected");
+        require(scalarInt(conn, "SELECT sold_count FROM direct_purchase_product WHERE oid_product=101") == 1,
+            "sold_count did not increment");
+
+        // Global limit exhausted blocks another account (character 3, account 8, class 3, active VIP).
+        sql.execute("INSERT INTO account_vip VALUES(8,2,'','')");
+        require(capacity.purchase(3, 8, "sold-out").code().equals("UNAVAILABLE"),
+            "global limit_product_count exceeded");
+
+        // Account max quantity blocks another character on same account even when global stock is raised.
+        sql.execute("UPDATE direct_purchase_product SET limit_product_count=5,usable_class=0 WHERE oid_product=101");
+        require(capacity.purchase(1, 7, "acct-max").code().equals("UNAVAILABLE"),
+            "account_max_quantity exceeded");
+      }
+    }
+  }
+
+  private static void checkDyePricingPolicyAndOverflow(Path dbPath) throws Exception {
+    try (Database db = new Database(dbPath.toString())) {
+      seedFullDirectPurchaseDb(db);
+      var store = new SessionValuesDao(db);
+      try (var conn = db.open(); var sql = conn.createStatement()) {
+        // Zero, negative, and inverted discount rejected.
+        sql.execute("UPDATE direct_purchase_product SET price=0,discount_price=0 WHERE oid_product=201");
+        require(!store.buyDye(7, 2, 201).success(), "zero-price dye accepted");
+        sql.execute("UPDATE direct_purchase_product SET price=-5,discount_price=0 WHERE oid_product=201");
+        require(!store.buyDye(7, 2, 201).success(), "negative-price dye accepted");
+        sql.execute("UPDATE direct_purchase_product SET price=50,discount_price=80 WHERE oid_product=201");
+        require(!store.buyDye(7, 2, 201).success(), "inverted-discount dye accepted");
+        sql.execute("UPDATE direct_purchase_product SET price=100,discount_price=60 WHERE oid_product=201");
+
+        // Policy checks: expired sale, invalid week/time, purchase_interval, missing VIP table, usable_class.
+        LocalDateTime now = LocalDateTime.now();
+        sql.execute("UPDATE direct_purchase_product SET sale_period_micros="
+            + RoleProtocolDefaults.micros(now.minusMinutes(1)) + " WHERE oid_product=201");
+        require(!store.buyDye(7, 2, 201).success(), "expired dye accepted");
+        sql.execute("UPDATE direct_purchase_product SET sale_period_micros="
+            + RoleProtocolDefaults.micros(now.plusHours(1)) + ",limit_week='NOPE' WHERE oid_product=201");
+        require(!store.buyDye(7, 2, 201).success(), "invalid dye limit_week accepted");
+        sql.execute("UPDATE direct_purchase_product SET limit_week='" + now.getDayOfWeek().name()
+            + "',limit_time='" + formatOutsideWindow(now.toLocalTime()) + "' WHERE oid_product=201");
+        require(!store.buyDye(7, 2, 201).success(), "outside dye limit_time accepted");
+        sql.execute("UPDATE direct_purchase_product SET limit_time='00:00-24:00',purchase_interval=10 WHERE oid_product=201");
+        require(!store.buyDye(7, 2, 201).success(), "dye purchase_interval accepted");
+        sql.execute("UPDATE direct_purchase_product SET purchase_interval=0,is_buyable_vip=1 WHERE oid_product=201");
+        require(!store.buyDye(7, 2, 201).success(), "dye missing account_vip accepted");
+
+        sql.execute("CREATE TABLE account_vip(account_id INTEGER PRIMARY KEY,vip_step INT,membership_expire TEXT,noble_ticket_expire TEXT)");
+        sql.execute("INSERT INTO account_vip VALUES(7,2,'',''),(8,2,'','')");
+        sql.execute("UPDATE direct_purchase_product SET usable_class=3 WHERE oid_product=201");
+        require(!store.buyDye(7, 201).success(), "legacy 2-arg buyDye must fail-closed when usable_class!=0");
+        require(!store.buyDye(7, 1, 201).success(), "wrong class dye accepted");
+
+        // Integer.MAX_VALUE overflow protection (must not debit cash or sold_count).
+        sql.execute("UPDATE direct_purchase_product SET limit_product_count=1,sold_count=0,account_max_quantity=1 WHERE oid_product=201");
+        sql.execute("INSERT INTO account_dye_point VALUES(7," + (Integer.MAX_VALUE - 5) + ")");
+        require(!store.buyDye(7, 2, 201).success(), "dye Integer.MAX_VALUE overflow accepted");
+        require(scalarInt(conn, "SELECT sold_count FROM direct_purchase_product WHERE oid_product=201") == 0,
+            "sold_count changed on dye overflow");
+        sql.execute("UPDATE account_dye_point SET points=0 WHERE account_id=7");
+
+        // Trigger failure on dye_point_purchase rolls back sold_count, cash_point, and account_dye_point.
+        sql.execute("CREATE TRIGGER ignore_dye_receipt BEFORE INSERT ON dye_point_purchase BEGIN SELECT RAISE(IGNORE); END");
+        boolean receiptFailed = false;
+        try {
+          store.buyDye(7, 2, 201);
+        } catch (IllegalStateException expected) {
+          receiptFailed = true;
+        }
+        require(receiptFailed, "ignored dye receipt did not throw");
+        require(scalarInt(conn, "SELECT sold_count FROM direct_purchase_product WHERE oid_product=201") == 0,
+            "dye sold_count drifted after rollback");
+        require(scalarInt(conn, "SELECT cash_point FROM account WHERE id=7") == 500,
+            "dye cash_point drifted after rollback");
+        require(store.dyePoints(7) == 0, "dye points drifted after rollback");
+        sql.execute("DROP TRIGGER ignore_dye_receipt");
+
+        // Valid purchase succeeds, increments sold_count, and enforces global & account limits.
+        var ok = store.buyDye(7, 2, 201);
+        require(ok.success() && ok.after() == 10 && ok.price() == 60 && ok.cash() == 440,
+            "valid dye purchase failed");
+        require(scalarInt(conn, "SELECT sold_count FROM direct_purchase_product WHERE oid_product=201") == 1,
+            "dye sold_count did not increment");
+        require(!store.buyDye(8, 3, 201).success(), "dye global limit exceeded");
+        sql.execute("UPDATE direct_purchase_product SET limit_product_count=5 WHERE oid_product=201");
+        require(!store.buyDye(7, 2, 201).success(), "dye account_max_quantity exceeded");
+      }
+    }
+  }
+
+  private static String formatOutsideWindow(LocalTime now) {
+    LocalTime start = now.plusHours(2);
+    LocalTime end = now.plusHours(3);
+    DateTimeFormatter hm = DateTimeFormatter.ofPattern("HH:mm");
+    return start.format(hm) + "-" + end.format(hm);
+  }
+
+  private static int scalarInt(Connection conn, String sql) throws SQLException {
+    try (var st = conn.createStatement(); var rs = st.executeQuery(sql)) {
+      require(rs.next(), "missing scalar row: " + sql);
+      return rs.getInt(1);
+    }
   }
 
   private static void require(boolean condition, String message) {
