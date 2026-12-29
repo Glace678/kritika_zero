@@ -27,8 +27,14 @@ public final class ServerTuning {
           Map.entry("quarantine", 85.),
           Map.entry("suspend", 100.),
           Map.entry("enforce", 1.));
+  public static final Set<String> SECURITY_POLICY_KEYS =
+      Set.of("enforce", "observe", "correct", "quarantine", "suspend");
   final Map<String, Double> values = new ConcurrentHashMap<>(DEFAULT);
   final Map<Long, Long> mutes = new ConcurrentHashMap<>();
+
+  public static boolean isSecurityPolicyKey(String key) {
+    return key != null && SECURITY_POLICY_KEYS.contains(key);
+  }
 
   public static boolean silenced(Database db, long role) {
     var serverTuning = ACTIVE.get(db);
