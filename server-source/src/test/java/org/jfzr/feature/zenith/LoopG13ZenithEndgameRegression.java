@@ -16,6 +16,7 @@ import java.util.Map;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 
 public final class LoopG13ZenithEndgameRegression {
@@ -34,6 +35,7 @@ public final class LoopG13ZenithEndgameRegression {
         testEndlessRiftAffixesAndStateMachine();
         testEndlessRiftBlessingsAndResume(db);
         testEndlessRiftAtomicRewardAndLeaderboard(db);
+        testEndlessRiftSessionHardening(db);
       }
       testBossAvatarPhasesMechanicsAndQuota();
       testCrossLevelBalanceBoundaries();
@@ -55,7 +57,7 @@ public final class LoopG13ZenithEndgameRegression {
           + "name TEXT UNIQUE NOT NULL, level INTEGER NOT NULL DEFAULT 70,"
           + "gold INTEGER NOT NULL DEFAULT 10000)");
       st.execute("INSERT INTO game_character(id,account_id,name,level,gold) VALUES"
-          + " (101,1,'RiftHeroA',70,10000),(102,2,'RiftHeroB',70,10000)");
+          + " (101,1,'RiftHeroA',70,10000),(102,2,'RiftHeroB',70,10000),(103,3,'RiftHeroC',70,10000)");
     }
   }
 
@@ -205,6 +207,114 @@ public final class LoopG13ZenithEndgameRegression {
     check(board.size() == 2 && board.get(0).characterId() == 102L && board.get(0).bestFloor() == 2
         && board.get(1).characterId() == 101L && board.get(1).bestFloor() == 1,
         "Leaderboard sorted descending by best_floor and atomically committed");
+  }
+
+  private static void testEndlessRiftSessionHardening(Database db) throws Exception {
+    EndlessRiftSessionService rift = new EndlessRiftSessionService();
+    verifyCrossRunIsolationAndDefaultWeek(db, rift);
+    verifyDisconnectAutoResumeStatusAndExit(db, rift);
+    verifyExplicitWeekAndAtomicBlessingWrite(db, rift);
+  }
+
+  private static void verifyCrossRunIsolationAndDefaultWeek(
+      Database db, EndlessRiftSessionService rift) throws Exception {
+    rift.handlePacket(db, 103L,
+        new Packet(EndlessRiftSessionService.OP_RIFT_ENTER, new PacketWriter().u64(55555L).toByteArray()));
+    long defaultWeekId = queryLong(db, "SELECT week_id FROM rift_sessions WHERE character_id=103");
+    check(defaultWeekId > 0L, "OP_RIFT_ENTER without weekId must persist non-zero UTC week_id");
+    check(rift.currentAffixes(103L).equals(EndlessRiftSessionService.resolveAffixes(defaultWeekId, 55555L, 1)),
+        "OP_RIFT_ENTER affixes must match persisted non-zero week_id");
+
+    rift.handlePacket(db, 103L,
+        new Packet(EndlessRiftSessionService.OP_RIFT_PROGRESS, new PacketWriter().u32(0).u8(1).toByteArray()));
+    rift.handlePacket(db, 103L,
+        new Packet(EndlessRiftSessionService.OP_RIFT_PROGRESS, new PacketWriter().u32(1).u8(1).toByteArray()));
+    check(queryLong(db, "SELECT max_cleared_floor FROM rift_sessions WHERE character_id=103") == 2L,
+        "Run 1 persisted max_cleared_floor=2");
+    Packet exitRun1 = rift.handlePacket(db, 103L,
+        new Packet(EndlessRiftSessionService.OP_RIFT_EXIT, new byte[0]));
+    check(new PacketReader(exitRun1.body()).u32() == 0L, "Run 1 exit succeeded");
+
+    rift.handlePacket(db, 103L,
+        new Packet(EndlessRiftSessionService.OP_RIFT_ENTER, new PacketWriter().u64(66666L).toByteArray()));
+    check(queryLong(db, "SELECT max_cleared_floor FROM rift_sessions WHERE character_id=103") == 0L,
+        "New run must reset persisted max_cleared_floor to 0");
+    rift.disconnectSession(103L);
+    var resumedRun2 = rift.resumeRun(db, 103L).orElseThrow();
+    check(resumedRun2.floor() == 1, "Resumed run 2 starts on floor 1");
+    var blockedReward = rift.claimReward(db, 103L, 2);
+    check(!blockedReward.claimed() && !blockedReward.alreadyClaimed(),
+        "New run on floor 1 must not claim floor 2 reward after disconnect resume");
+  }
+
+  private static void verifyDisconnectAutoResumeStatusAndExit(
+      Database db, EndlessRiftSessionService rift) throws Exception {
+    rift.handlePacket(db, 103L,
+        new Packet(EndlessRiftSessionService.OP_RIFT_PROGRESS, new PacketWriter().u32(2).u8(1).toByteArray()));
+    rift.disconnectSession(103L);
+    Packet statusAfterDisconnect = rift.handlePacket(db, 103L,
+        new Packet(EndlessRiftSessionService.OP_RIFT_STATUS, new byte[0]));
+    PacketReader statusReader = new PacketReader(statusAfterDisconnect.body());
+    check(statusReader.u32() == 0L && statusReader.u32() == 2L,
+        "OP_RIFT_STATUS must auto-resume active session after disconnect");
+
+    rift.disconnectSession(103L);
+    Packet exitAfterDisconnect = rift.handlePacket(db, 103L,
+        new Packet(EndlessRiftSessionService.OP_RIFT_EXIT, new byte[0]));
+    PacketReader exitReader = new PacketReader(exitAfterDisconnect.body());
+    check(exitReader.u32() == 0L && exitReader.u32() == 1L,
+        "OP_RIFT_EXIT must auto-resume and return cleared floor count after disconnect");
+    check(queryLong(db, "SELECT active FROM rift_sessions WHERE character_id=103") == 0L,
+        "OP_RIFT_EXIT after disconnect must mark DB session active=0");
+    check(rift.resumeRun(db, 103L).isEmpty(), "Exited session must not resume");
+    Packet statusAfterExit = rift.handlePacket(db, 103L,
+        new Packet(EndlessRiftSessionService.OP_RIFT_STATUS, new byte[0]));
+    check(new PacketReader(statusAfterExit.body()).u32() == 1L,
+        "OP_RIFT_STATUS after exit must return status 1");
+  }
+
+  private static void verifyExplicitWeekAndAtomicBlessingWrite(
+      Database db, EndlessRiftSessionService rift) throws Exception {
+    Packet enterWithWeek = rift.handlePacket(db, 103L,
+        new Packet(EndlessRiftSessionService.OP_RIFT_ENTER,
+            new PacketWriter().u64(77777L).u64(3001L).toByteArray()));
+    check(new PacketReader(enterWithWeek.body()).u32() == 0L, "OP_RIFT_ENTER with explicit weekId succeeded");
+    check(queryLong(db, "SELECT week_id FROM rift_sessions WHERE character_id=103") == 3001L,
+        "OP_RIFT_ENTER with explicit weekId must persist week_id=3001");
+    check(rift.currentAffixes(103L).equals(EndlessRiftSessionService.resolveAffixes(3001L, 77777L, 1)),
+        "OP_RIFT_ENTER with explicit weekId must drive affix resolution");
+
+    rift.handlePacket(db, 103L,
+        new Packet(EndlessRiftSessionService.OP_RIFT_PROGRESS, new PacketWriter().u32(0).u8(1).toByteArray()));
+    List<String> pendingBefore = rift.pendingBlessingChoices(103L);
+    check(pendingBefore.size() == 3, "Expected 3 pending blessings before DB failure test");
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("CREATE TRIGGER rift_fail_blessing BEFORE INSERT ON rift_session_blessings"
+          + " BEGIN SELECT RAISE(ABORT,'blessing store offline'); END");
+    }
+    boolean blessingWriteFailed = false;
+    try {
+      rift.chooseBlessing(db, 103L, pendingBefore.getFirst());
+    } catch (IllegalStateException expected) {
+      blessingWriteFailed = true;
+    } finally {
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute("DROP TRIGGER IF EXISTS rift_fail_blessing");
+      }
+    }
+    check(blessingWriteFailed, "Blessing DB trigger failure must throw IllegalStateException");
+    check(rift.ownedBlessings(103L).isEmpty(), "Failed blessing write must not mutate ownedBlessings");
+    check(rift.pendingBlessingChoices(103L).equals(pendingBefore),
+        "Failed blessing write must keep pendingBlessings intact");
+    check(queryLong(db, "SELECT count(*) FROM rift_session_blessings WHERE character_id=103") == 0L,
+        "Failed blessing write must not persist blessing row");
+
+    List<String> ownedAfterRetry = rift.chooseBlessing(db, 103L, pendingBefore.getFirst());
+    check(ownedAfterRetry.equals(List.of(pendingBefore.getFirst()))
+        && rift.pendingBlessingChoices(103L).isEmpty(),
+        "Blessing retry after DB recovery succeeds and clears pending offer");
+    check(queryLong(db, "SELECT count(*) FROM rift_session_blessings WHERE character_id=103") == 1L,
+        "Blessing retry persisted exactly one row");
   }
 
   private static void testBossAvatarPhasesMechanicsAndQuota() {

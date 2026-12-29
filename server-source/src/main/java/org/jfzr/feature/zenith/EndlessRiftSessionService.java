@@ -11,6 +11,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -292,8 +293,6 @@ public final class EndlessRiftSessionService {
 
   public List<String> chooseBlessing(Database db, long characterId, String blessingId) {
     MutableSession s = require(characterId);
-    int acquiredFloor;
-    List<String> ownedCopy;
     synchronized (s) {
       if (blessingId == null || !s.pendingBlessings.contains(blessingId)) {
         throw new IllegalArgumentException("Blessing not in current 3-pick-1 offer: " + blessingId);
@@ -304,13 +303,12 @@ public final class EndlessRiftSessionService {
       if (s.ownedBlessings.size() >= MAX_BLESSINGS) {
         throw new IllegalStateException("Blessing capacity limit reached");
       }
+      int acquiredFloor = Math.max(1, s.maxClearedFloor);
+      persistBlessingChoice(db, s, blessingId, acquiredFloor);
       s.ownedBlessings.add(blessingId);
       s.pendingBlessings = List.of();
-      acquiredFloor = Math.max(1, s.maxClearedFloor);
-      ownedCopy = List.copyOf(s.ownedBlessings);
+      return List.copyOf(s.ownedBlessings);
     }
-    persistBlessingChoice(db, s, blessingId, acquiredFloor);
-    return ownedCopy;
   }
 
   public void disconnectSession(long characterId) {
@@ -345,8 +343,7 @@ public final class EndlessRiftSessionService {
     }
     PacketReader reader = new PacketReader(packet.body() == null ? new byte[0] : packet.body());
     return switch (packet.opcode()) {
-      case OP_RIFT_ENTER -> handleEnter(db, characterId,
-          reader.remaining() >= 8 ? reader.u64() : System.nanoTime());
+      case OP_RIFT_ENTER -> handleEnterPacket(db, characterId, reader);
       case OP_RIFT_MOVE -> handleMove(db, characterId, reader.remaining() >= 4 ? (int) reader.u32() : -1);
       case OP_RIFT_PROGRESS -> handleProgressFloor(
           db, characterId,
@@ -354,17 +351,31 @@ public final class EndlessRiftSessionService {
           reader.remaining() >= 1 && reader.u8() != 0);
       case OP_RIFT_CLAIM_REWARD -> handleClaimReward(
           db, characterId, reader.remaining() >= 4 ? (int) reader.u32() : 0);
-      case OP_RIFT_STATUS -> handleQueryStatus(characterId);
+      case OP_RIFT_STATUS -> handleQueryStatus(db, characterId);
       case OP_RIFT_EXIT -> handleExit(db, characterId);
       default -> throw new IllegalArgumentException("Unsupported EndlessRift opcode");
     };
   }
 
+  private Packet handleEnterPacket(Database db, long characterId, PacketReader reader) {
+    long seed = reader.remaining() >= 8 ? reader.u64() : System.nanoTime();
+    long weekId = reader.remaining() >= 8 ? reader.u64() : currentUtcWeekId();
+    return handleEnter(db, characterId, seed, weekId);
+  }
+
+  private static long currentUtcWeekId() {
+    return Math.max(1L, Instant.now().getEpochSecond() / (7L * 86400L));
+  }
+
   public Packet handleEnter(Database db, long characterId, long seed) {
+    return handleEnter(db, characterId, seed, currentUtcWeekId());
+  }
+
+  public Packet handleEnter(Database db, long characterId, long seed, long weekId) {
     if (characterId <= 0L) {
       return statusPacket(S2C_RIFT_ENTER, 1, null);
     }
-    RiftFloorState state = startRun(characterId, seed);
+    RiftFloorState state = startRun(characterId, seed, weekId);
     persistSession(db, sessions.get(characterId), true, true);
     return statusPacket(S2C_RIFT_ENTER, 0, state);
   }
@@ -538,7 +549,15 @@ public final class EndlessRiftSessionService {
   }
 
   public Packet handleQueryStatus(long characterId) {
+    return handleQueryStatus(null, characterId);
+  }
+
+  public Packet handleQueryStatus(Database db, long characterId) {
     MutableSession s = sessions.get(characterId);
+    if (s == null && db != null) {
+      resumeRun(db, characterId);
+      s = sessions.get(characterId);
+    }
     if (s == null) {
       return statusPacket(S2C_RIFT_STATUS, 1, null);
     }
@@ -548,38 +567,44 @@ public final class EndlessRiftSessionService {
   }
 
   public Packet handleExit(Database db, long characterId) {
+    if (db != null && !sessions.containsKey(characterId)) {
+      resumeRun(db, characterId);
+    }
     MutableSession removed = sessions.remove(characterId);
     if (removed == null) {
       return new Packet(S2C_RIFT_EXIT, new PacketWriter().u32(1).u32(0).toByteArray());
     }
+    int maxCleared;
     synchronized (removed) {
       removed.phase = FloorPhase.EXITED;
+      maxCleared = removed.maxClearedFloor;
     }
     persistSession(db, removed, false, false);
-    return new Packet(S2C_RIFT_EXIT, new PacketWriter().u32(0).u32(removed.maxClearedFloor).toByteArray());
+    return new Packet(S2C_RIFT_EXIT, new PacketWriter().u32(0).u32(maxCleared).toByteArray());
   }
 
-  private void persistSession(Database db, MutableSession s, boolean active, boolean resetBlessings) {
+  private void persistSession(Database db, MutableSession s, boolean active, boolean resetRun) {
     if (db == null || s == null) {
       return;
     }
     try (Connection conn = db.open(); WriteTxn tx = new WriteTxn(conn)) {
       ensureSchema(conn);
-      if (resetBlessings) {
+      if (resetRun) {
         try (PreparedStatement del = conn.prepareStatement(
             "DELETE FROM rift_session_blessings WHERE character_id=?")) {
           del.setLong(1, s.characterId);
           del.executeUpdate();
         }
       }
-      writeSessionRow(conn, s, active);
+      writeSessionRow(conn, s, active, resetRun, null);
       tx.commit();
     } catch (SQLException failure) {
       throw new IllegalStateException("EndlessRift session persist failed", failure);
     }
   }
 
-  private static void writeSessionRow(Connection conn, MutableSession s, boolean active)
+  private static void writeSessionRow(
+      Connection conn, MutableSession s, boolean active, boolean resetRun, String pendingCsvOverride)
       throws SQLException {
     RiftFloorState st;
     int maxCleared;
@@ -589,15 +614,18 @@ public final class EndlessRiftSessionService {
       st = s.snapshot();
       maxCleared = s.maxClearedFloor;
       phaseName = s.phase.name();
-      pendingCsv = String.join(",", s.pendingBlessings);
+      pendingCsv = pendingCsvOverride != null ? pendingCsvOverride : String.join(",", s.pendingBlessings);
     }
+    String maxClearedExpr = resetRun
+        ? "max_cleared_floor=excluded.max_cleared_floor"
+        : "max_cleared_floor=max(max_cleared_floor,excluded.max_cleared_floor)";
     String sql = "INSERT INTO rift_sessions"
         + "(character_id,seed,week_id,current_floor,current_cell,max_cleared_floor,"
         + "floor_phase,pending_blessings,active,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)"
         + " ON CONFLICT(character_id) DO UPDATE SET"
         + " seed=excluded.seed,week_id=excluded.week_id,current_floor=excluded.current_floor,"
         + " current_cell=excluded.current_cell,"
-        + " max_cleared_floor=max(max_cleared_floor,excluded.max_cleared_floor),"
+        + " " + maxClearedExpr + ","
         + " floor_phase=excluded.floor_phase,pending_blessings=excluded.pending_blessings,"
         + " active=excluded.active,updated_at=excluded.updated_at";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
@@ -630,7 +658,7 @@ public final class EndlessRiftSessionService {
         ps.setLong(4, System.currentTimeMillis());
         ps.executeUpdate();
       }
-      writeSessionRow(conn, s, true);
+      writeSessionRow(conn, s, true, false, "");
       tx.commit();
     } catch (SQLException failure) {
       throw new IllegalStateException("EndlessRift blessing persist failed", failure);
