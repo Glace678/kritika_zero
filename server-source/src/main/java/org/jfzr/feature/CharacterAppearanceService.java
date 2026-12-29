@@ -8,8 +8,11 @@ package org.jfzr.feature;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -20,6 +23,7 @@ import org.jfzr.data.Database;
 /** Aggregates immutable character appearance views, quick presets, and AOI observer snapshots. */
 public final class CharacterAppearanceService {
   public static final int MAX_PRESETS = 8;
+  private static final int DYE_BATCH_SIZE = 200;
 
   private final ConcurrentHashMap<Long, ConcurrentHashMap<Integer, AppearancePreset>> presets =
       new ConcurrentHashMap<>();
@@ -136,22 +140,37 @@ public final class CharacterAppearanceService {
   }
 
   public AppearanceSnapshot snapshot(Database db, long characterId) {
-    return snapshot(db, characterId, resolveActorName(db, characterId));
+    return snapshot(db, characterId, null);
   }
 
-  public AppearanceSnapshot snapshot(Database db, long characterId, String actorId) {
+  public AppearanceSnapshot snapshot(Database db, long characterId, String actorIdOverride) {
     validateCharacter(db, characterId);
-    var worn = Phase3Gear.worn(db, characterId);
-    var instanceIds = worn.stream().map(Phase3Gear.Worn::instance).toList();
-    var palettes = AvatarDyes.palettes(db, instanceIds);
     var catalog = resolveCatalog(db);
-    var parts = buildDisplayedParts(worn, palettes, catalog);
-    var visibility = readAvatarVisibility(db, characterId);
-    var hidden = readHiddenEquipments(db, characterId);
-    long revision = readRevision(db, characterId);
-    var bonuses = WardrobeStatusBonuses.breakdown(db, characterId);
-    return new AppearanceSnapshot(
-        characterId, actorId, revision, parts, visibility, hidden, bonuses);
+    try (Connection connection = db.open()) {
+      connection.setAutoCommit(false);
+      Throwable primary = null;
+      try {
+        String characterName = requireActiveCharacterName(connection, characterId);
+        String resolvedActorId = actorIdOverride != null ? actorIdOverride : characterName;
+        var worn = readWorn(connection, characterId);
+        var instanceIds = worn.stream().map(Phase3Gear.Worn::instance).toList();
+        var palettes = readPalettes(connection, instanceIds);
+        var parts = buildDisplayedParts(worn, palettes, catalog);
+        var visibility = readAvatarVisibility(connection, characterId, worn);
+        var hidden = readHiddenEquipments(connection, characterId);
+        long revision = readRevision(connection, characterId);
+        var bonuses = WardrobeStatusBonuses.breakdown(connection, worn);
+        return new AppearanceSnapshot(
+            characterId, resolvedActorId, revision, parts, visibility, hidden, bonuses);
+      } catch (Throwable failure) {
+        primary = failure;
+        throw failure;
+      } finally {
+        rollbackReadOnly(connection, primary);
+      }
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Read character appearance snapshot", failure);
+    }
   }
 
   public ObserverSnapshot observerSnapshot(Database db, long characterId, String actorId) {
@@ -284,61 +303,161 @@ public final class CharacterAppearanceService {
     return List.copyOf(colors);
   }
 
-  @SuppressWarnings("unchecked")
-  private static Map<Integer, Map<Integer, Boolean>> readAvatarVisibility(
-      Database db, long characterId) {
-    var result = new TreeMap<Integer, Map<Integer, Boolean>>();
-    for (var tabEntry : WearPreferences.avatar(db, characterId)) {
-      int tab = ((Number) tabEntry.get("Key")).intValue();
-      var slots = new TreeMap<Integer, Boolean>();
-      for (var slotEntry : (List<Map<String, Object>>) tabEntry.get("Value")) {
-        int slot = ((Number) slotEntry.get("Key")).intValue();
-        boolean visible = ((Number) slotEntry.get("Value")).intValue() != 0;
-        slots.put(slot, visible);
+  private static void rollbackReadOnly(Connection connection, Throwable primary)
+      throws SQLException {
+    try {
+      if (!connection.getAutoCommit()) {
+        connection.rollback();
       }
-      if (!slots.isEmpty()) {
-        result.put(tab, Map.copyOf(slots));
+    } catch (SQLException rollbackErr) {
+      if (primary != null) {
+        primary.addSuppressed(rollbackErr);
+      } else {
+        throw rollbackErr;
       }
-    }
-    return Map.copyOf(result);
-  }
-
-  private static Map<Integer, Boolean> readHiddenEquipments(Database db, long characterId) {
-    var result = new TreeMap<Integer, Boolean>();
-    for (var entry : WearPreferences.hidden(db, characterId)) {
-      int selector = ((Number) entry.get("Key")).intValue();
-      boolean hidden = ((Number) entry.get("Value")).intValue() != 0;
-      result.put(selector, hidden);
-    }
-    return Map.copyOf(result);
-  }
-
-  private static long readRevision(Database db, long characterId) {
-    try (Connection connection = db.open()) {
-      if (!hasTable(connection, "p3_status_revision")) {
-        return 0L;
-      }
-      try (var ps =
-          connection.prepareStatement("SELECT revision FROM p3_status_revision WHERE character_id=?")) {
-        ps.setLong(1, characterId);
-        try (var rows = ps.executeQuery()) {
-          return rows.next() ? rows.getLong(1) : 0L;
-        }
-      }
-    } catch (SQLException failure) {
-      throw new IllegalStateException("Read appearance status revision", failure);
     }
   }
 
-  private static String resolveActorName(Database db, long characterId) {
-    try (Connection connection = db.open();
-        var ps = connection.prepareStatement("SELECT name FROM game_character WHERE id=?")) {
+  private static String requireActiveCharacterName(Connection connection, long characterId)
+      throws SQLException {
+    try (var ps =
+        connection.prepareStatement(
+            "SELECT name FROM game_character WHERE id=? AND delete_at IS NULL")) {
       ps.setLong(1, characterId);
       try (var rows = ps.executeQuery()) {
-        return rows.next() ? Objects.toString(rows.getString(1), "") : "";
+        if (!rows.next()) {
+          throw new IllegalArgumentException("Unknown or deleted character: " + characterId);
+        }
+        return Objects.toString(rows.getString(1), "");
       }
-    } catch (SQLException failure) {
-      throw new IllegalStateException("Read character actor name", failure);
+    }
+  }
+
+  private static List<Phase3Gear.Worn> readWorn(Connection connection, long characterId)
+      throws SQLException {
+    var wornList = new ArrayList<Phase3Gear.Worn>();
+    String sql =
+        """
+        SELECT f.tab,f.slot,v.id,i.row_id,i.Id,v.grade,v.durability,v.item_serial,
+               v.item_serial_hi,v.enhance_level,coalesce(p.visible,f.visible),
+               coalesce(i.EquipInfo_PetInfoId,''),coalesce(i.EquipInfo_EquipmentSetInfoId,''),
+               i.EquipInfo_Status_key,i.EquipInfo_Status_value
+        FROM p3_worn f
+        JOIN character_inventory v
+          ON v.id=f.instance AND v.character_id=f.character_id AND v.equipped=1
+        JOIN ItemInfo i ON i.row_id=v.item_row_id AND i.Id=v.item_id
+        LEFT JOIN p4_avatar_visibility p
+          ON p.character_id=f.character_id AND p.tab=f.tab AND p.slot=f.slot
+        WHERE f.character_id=?
+        ORDER BY f.tab,f.slot
+        """;
+    try (var ps = connection.prepareStatement(sql)) {
+      ps.setLong(1, characterId);
+      try (var rows = ps.executeQuery()) {
+        while (rows.next()) {
+          long serial = (rows.getLong(8) & 0xffffffffL) | (rows.getLong(9) << 32);
+          wornList.add(
+              new Phase3Gear.Worn(
+                  rows.getInt(1), rows.getInt(2), rows.getLong(3), rows.getLong(4),
+                  rows.getString(5), rows.getString(6), rows.getFloat(7), serial,
+                  rows.getInt(10), rows.getInt(11) != 0, rows.getString(12),
+                  rows.getString(13), rows.getString(14), rows.getString(15)));
+        }
+      }
+    }
+    return List.copyOf(wornList);
+  }
+
+  private static Map<Long, Map<Integer, Integer>> readPalettes(
+      Connection connection, List<Long> instanceIds) throws SQLException {
+    var ids = new ArrayList<>(new LinkedHashSet<>(instanceIds));
+    if (ids.isEmpty()) {
+      return Map.of();
+    }
+    var result = new HashMap<Long, Map<Integer, Integer>>();
+    for (int start = 0; start < ids.size(); start += DYE_BATCH_SIZE) {
+      readPaletteBatch(connection, ids, start, result);
+    }
+    return result;
+  }
+
+  private static void readPaletteBatch(
+      Connection connection,
+      List<Long> ids,
+      int start,
+      Map<Long, Map<Integer, Integer>> result)
+      throws SQLException {
+    int count = Math.min(DYE_BATCH_SIZE, ids.size() - start);
+    String marks = String.join(",", Collections.nCopies(count, "?"));
+    String sql =
+        "SELECT instance,channel,color FROM p3_dye WHERE instance IN ("
+            + marks
+            + ") ORDER BY instance,channel";
+    try (var ps = connection.prepareStatement(sql)) {
+      for (int i = 0; i < count; i++) {
+        ps.setLong(i + 1, ids.get(start + i));
+      }
+      try (var rows = ps.executeQuery()) {
+        while (rows.next()) {
+          result
+              .computeIfAbsent(rows.getLong(1), ignored -> new TreeMap<>())
+              .put(rows.getInt(2), rows.getInt(3));
+        }
+      }
+    }
+  }
+
+  private static Map<Integer, Map<Integer, Boolean>> readAvatarVisibility(
+      Connection connection, long characterId, List<Phase3Gear.Worn> worn) throws SQLException {
+    var byTab = new TreeMap<Integer, Map<Integer, Boolean>>();
+    try (var ps =
+        connection.prepareStatement(
+            "SELECT tab,slot,visible FROM p4_avatar_visibility WHERE character_id=? ORDER BY tab,slot")) {
+      ps.setLong(1, characterId);
+      try (var rows = ps.executeQuery()) {
+        while (rows.next()) {
+          byTab
+              .computeIfAbsent(rows.getInt(1), ignored -> new TreeMap<>())
+              .put(rows.getInt(2), rows.getInt(3) != 0);
+        }
+      }
+    }
+    for (var item : worn) {
+      if (item.tab() == 1 || item.tab() == 2) {
+        byTab
+            .computeIfAbsent(item.tab(), ignored -> new TreeMap<>())
+            .putIfAbsent(item.slot(), item.visible());
+      }
+    }
+    return immutableNestedMap(byTab);
+  }
+
+  private static Map<Integer, Boolean> readHiddenEquipments(
+      Connection connection, long characterId) throws SQLException {
+    var result = new TreeMap<Integer, Boolean>();
+    try (var ps =
+        connection.prepareStatement(
+            "SELECT selector,hidden FROM p4_hidden_equipment WHERE character_id=? ORDER BY selector")) {
+      ps.setLong(1, characterId);
+      try (var rows = ps.executeQuery()) {
+        while (rows.next()) {
+          result.put(rows.getInt(1), rows.getInt(2) != 0);
+        }
+      }
+    }
+    return Map.copyOf(result);
+  }
+
+  private static long readRevision(Connection connection, long characterId) throws SQLException {
+    if (!hasTable(connection, "p3_status_revision")) {
+      return 0L;
+    }
+    try (var ps =
+        connection.prepareStatement("SELECT revision FROM p3_status_revision WHERE character_id=?")) {
+      ps.setLong(1, characterId);
+      try (var rows = ps.executeQuery()) {
+        return rows.next() ? rows.getLong(1) : 0L;
+      }
     }
   }
 
