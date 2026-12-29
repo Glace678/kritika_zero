@@ -5,6 +5,8 @@
 
 package org.jfzr.feature;
 
+import java.sql.Connection;
+import java.sql.SQLException;
 import java.time.LocalDateTime;
 import java.util.List;
 import org.slf4j.Logger;
@@ -114,6 +116,10 @@ public final class FeatureService {
 
   boolean dailyVip(long account, LocalDateTime now) {
     return FeatureConfig.VIP_DAILY && FeatureLedger.dailyVip(db, account, now);
+  }
+
+  boolean dailyVip(Connection connection, long account, LocalDateTime now) throws SQLException {
+    return FeatureConfig.VIP_DAILY && FeatureLedger.dailyVipInTxn(connection, account, now);
   }
 
   public int grantStepRewards(long accountId, int lastStep, List<Long> characterIds) {
