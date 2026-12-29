@@ -81,6 +81,11 @@ final class GmDataOperations {
             + "account TEXT PRIMARY KEY, "
             + "role TEXT NOT NULL CHECK(role IN ('SUPER_ADMIN','GM_OPERATOR','VIEWER')), "
             + "granted_at INTEGER NOT NULL, granted_by TEXT NOT NULL)");
+    update(
+        connection,
+        "CREATE TABLE IF NOT EXISTS p9_gm_mail_dispatches("
+            + "mail_id INTEGER PRIMARY KEY, owner INTEGER NOT NULL, actor TEXT NOT NULL, "
+            + "batch_milestone INTEGER NOT NULL, sent_at INTEGER NOT NULL, recalled_at INTEGER)");
   }
 
   List<Map<String, Object>> recentAudit() throws Exception {
