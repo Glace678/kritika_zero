@@ -51,6 +51,8 @@ public final class ObservationStream {
       double distance = update.get().squaredDistance();
       monitor.add(
           profession, new Reading(distance, sample.interval, sample.damageRate, sample.goldRate));
+    } else {
+      monitor.addWindowOnly(profession, sample.interval, sample.damageRate, sample.goldRate);
     }
     return update;
   }

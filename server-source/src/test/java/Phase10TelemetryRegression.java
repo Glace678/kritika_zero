@@ -280,6 +280,8 @@ public final class Phase10TelemetryRegression {
         filter.observe(frame).isPresent() && filter.observe(frame).isEmpty(),
         "Duplicate acceptance");
     invalidMotion(filter);
+    motionStabilityContracts();
+    staleWindowContracts(tied);
   }
 
   private void invalidMotion(MotionFilter filter) {
@@ -291,5 +293,63 @@ public final class Phase10TelemetryRegression {
       require(
           filter.observe(next).orElseThrow().minimumPivot() > 0, "Partial mutation after overflow");
     }
+  }
+
+  private void motionStabilityContracts() {
+    var dragged = new MotionFilter(new Dynamics(32, 0.002, 1.0), Vec.ZERO, Vec.ZERO, 0);
+    var zeroSeq = dragged.observe(new Frame(0, 16_666_667L, 176_666_667L, 160, Vec.ZERO, Vec.ZERO));
+    require(zeroSeq.isPresent() && zeroSeq.get().missing() == 0L, "Sequence 0 first frame rejected");
+    try {
+      dragged.observe(
+          new Frame(Long.MAX_VALUE, 33_333_334L, 193_333_334L, 160, Vec.ZERO, Vec.ZERO));
+      throw new AssertionError("Long.MAX_VALUE sequence not rejected");
+    } catch (IllegalArgumentException expected) {
+      var afterMax =
+          dragged.observe(new Frame(1, 33_333_334L, 193_333_334L, 160, Vec.ZERO, Vec.ZERO));
+      require(afterMax.isPresent() && afterMax.get().missing() == 0L, "Sequence locked by max");
+    }
+    boolean jumpRejected = false;
+    try {
+      dragged.observe(
+          new Frame(2, 50_000_001L, 210_000_001L, 160, new Vec(1e12, 0, 0), Vec.ZERO));
+    } catch (ArithmeticException expected) {
+      jumpRejected = true;
+    }
+    require(jumpRejected, "Adversarial 1e12 jump not rejected before commit");
+    for (int step = 3; step <= 12; step++) {
+      long eventNanos = step * 16_666_667L;
+      var update =
+          dragged.observe(
+              new Frame(step, eventNanos, eventNanos + 160_000_000L, 160, Vec.ZERO, Vec.ZERO));
+      require(
+          update.isPresent() && update.get().minimumPivot() > 0,
+          "Subsequent normal frame failed after jump at step " + step);
+    }
+    var highDrag = new MotionFilter(new Dynamics(32, 0.5, 1.0), Vec.ZERO, new Vec(1000, 0, 0), 0);
+    for (int step = 1; step <= 10; step++) {
+      long eventNanos = step * 50_000_000L;
+      var update =
+          highDrag.observe(
+              new Frame(step, eventNanos, eventNanos + 160_000_000L, 160, Vec.ZERO, Vec.ZERO));
+      require(
+          update.isPresent() && update.get().minimumPivot() > 0,
+          "Semi-implicit drag diverged at step " + step);
+    }
+  }
+
+  private void staleWindowContracts(SplitCalibration tied) {
+    var stream =
+        new ObservationStream(tied, new Dynamics(32, 0.002, 1.0), Vec.ZERO, Vec.ZERO, 0);
+    var anchor = new Frame(10, 100_000_000L, 260_000_000L, 160, Vec.ZERO, Vec.ZERO);
+    require(
+        stream.add(anchor, new ObservationStream.Window(1, 2, 3)).isPresent(),
+        "Anchor frame not accepted");
+    for (int i = 1; i <= 20; i++) {
+      var stale = new Frame(5, 50_000_000L, 260_000_000L + i, 160, Vec.ZERO, Vec.ZERO);
+      var extreme = new ObservationStream.Window(1, 1e9, 1e6);
+      require(stream.add(stale, extreme).isEmpty(), "Stale motion frame unexpectedly accepted");
+    }
+    require(stream.monitor().observations() == 21, "Stale windows not counted");
+    require(stream.monitor().review(), "Extreme windows with stale motion frames missed review");
   }
 }
