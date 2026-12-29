@@ -7,6 +7,7 @@ package org.jfzr.data.dao;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
 
@@ -33,199 +34,188 @@ final class EquipmentInstances {
     }
   }
 
-  static void prepareInstances(EquipmentDao owner, Connection connection, long prepareInstancesId)
+  private record Entry(String slot, long equipId, long instanceId, String itemId,
+      String grade, String maxDurability, boolean definitionFound) {}
+
+  static void prepareInstances(EquipmentDao owner, Connection connection, long characterId)
       throws Exception {
-    ArrayList currentEntries = new ArrayList();
-
-    try (PreparedStatement findCharacterEquipment =
-        connection.prepareStatement(
-            "SELECT"
-                + " e.slot,e.equip_id,e.instance_id,d.item_def_id,d.grade,i.EquipInfo_MaxDurability,i.row_id"
-                + " FROM character_equipment e LEFT JOIN item_detail d ON d.equip_id=e.equip_id"
-                + " LEFT JOIN ItemInfo i ON i.row_id=(SELECT MIN(j.row_id) FROM ItemInfo j WHERE"
-                + " j.Id=d.item_def_id) WHERE e.character_id=? ORDER BY e.slot")) {
-      findCharacterEquipment.setLong(1, prepareInstancesId);
-
-      try (ResultSet rows = findCharacterEquipment.executeQuery()) {
+    var entries = new ArrayList<Entry>();
+    String sql = "SELECT e.slot,e.equip_id,e.instance_id,d.item_def_id,d.grade,i.EquipInfo_MaxDurability,i.row_id"
+        + " FROM character_equipment e LEFT JOIN item_detail d ON d.equip_id=e.equip_id"
+        + " LEFT JOIN ItemInfo i ON i.row_id=(SELECT MIN(j.row_id) FROM ItemInfo j WHERE"
+        + " j.Id=d.item_def_id) WHERE e.character_id=? ORDER BY e.slot";
+    try (var query = connection.prepareStatement(sql)) {
+      query.setLong(1, characterId);
+      try (var rows = query.executeQuery()) {
         while (rows.next()) {
-          currentEntries.add(
-              new Object[] {
-                rows.getString(1),
-                rows.getLong(2),
-                rows.getObject(3),
-                rows.getString(4),
-                rows.getString(5),
-                rows.getString(6),
-                rows.getObject(7)
-              });
+          long instanceId = rows.getObject(3) instanceof Number number ? number.longValue() : 0L;
+          entries.add(new Entry(rows.getString(1), rows.getLong(2), instanceId,
+              rows.getString(4), rows.getString(5), rows.getString(6), rows.getObject(7) != null));
         }
       }
     }
-
-    for (Object[] arguments :
-        (java.lang.Iterable<Object[]>) (java.lang.Iterable<?>) (currentEntries)) {
-      prepareEquipmentInstance(connection, prepareInstancesId, arguments);
+    for (var entry : entries) {
+      prepareEquipmentInstance(connection, characterId, entry);
     }
-
-    clearStaleEquipped(connection, prepareInstancesId);
+    clearStaleEquipped(connection, characterId);
   }
 
-  static void clearStaleEquipped(Connection connection, long clearStaleEquippedId)
+  static void clearStaleEquipped(Connection connection, long characterId) throws Exception {
+    var stale = new ArrayList<Long>();
+    String sql = "SELECT id FROM character_inventory WHERE character_id=? AND equipped<>0 AND id NOT IN"
+        + " (SELECT instance_id FROM character_equipment WHERE character_id=? AND instance_id IS NOT NULL)"
+        + (EquipmentDefinitionStatus.hasTable(connection, "p3_worn")
+            ? " AND id NOT IN (SELECT instance FROM p3_worn)" : "");
+    try (var query = connection.prepareStatement(sql)) {
+      query.setLong(1, characterId);
+      query.setLong(2, characterId);
+      try (var rows = query.executeQuery()) {
+        while (rows.next()) {
+          stale.add(rows.getLong(1));
+        }
+      }
+    }
+    if (stale.isEmpty()) {
+      return;
+    }
+    try (var update = connection.prepareStatement("UPDATE character_inventory SET equipped=0 WHERE id=?")) {
+      for (long instanceId : stale) {
+        update.setLong(1, instanceId);
+        writeOne(update);
+      }
+    }
+  }
+
+  static void ensureSerial(Connection connection, long instanceId) throws Exception {
+    boolean assign;
+    try (var query = connection.prepareStatement("SELECT item_serial,item_serial_hi FROM character_inventory WHERE id=?")) {
+      query.setLong(1, instanceId);
+      try (var rows = query.executeQuery()) {
+        assign = rows.next() && rows.getLong(1) == 0L && rows.getLong(2) == 0L;
+      }
+    }
+    if (!assign) {
+      return;
+    }
+    if (instanceId > 4294967295L) {
+      throw new IllegalStateException("Equipment serial namespace exhausted");
+    }
+    try (var update = connection.prepareStatement("UPDATE character_inventory SET item_serial=?,item_serial_hi=? WHERE id=?")) {
+      update.setLong(1, instanceId);
+      update.setLong(2, 1246124626L);
+      update.setLong(3, instanceId);
+      writeOne(update);
+    }
+  }
+
+  private static void prepareEquipmentInstance(Connection connection, long characterId, Entry entry)
       throws Exception {
-    ArrayList currentEntries = new ArrayList();
-
-    try (PreparedStatement findCharacterInventory =
-        connection.prepareStatement(
-            "SELECT id FROM character_inventory WHERE character_id=? AND equipped<>0 AND id NOT IN"
-                + " (SELECT instance_id FROM character_equipment WHERE character_id=? AND"
-                + " instance_id IS NOT NULL)"
-                + (EquipmentDefinitionStatus.hasTable(connection, "p3_worn")
-                    ? " AND id NOT IN (SELECT instance FROM p3_worn)"
-                    : ""))) {
-      findCharacterInventory.setLong(1, clearStaleEquippedId);
-      findCharacterInventory.setLong(2, clearStaleEquippedId);
-
-      try (ResultSet rows = findCharacterInventory.executeQuery()) {
-        while (rows.next()) {
-          currentEntries.add(rows.getLong(1));
-        }
+    if (entry.itemId == null || entry.itemId.isBlank() || !entry.definitionFound) {
+      throw new IllegalStateException("Unknown equipped definition: " + characterId
+          + "/" + entry.slot + "=" + entry.equipId);
+    }
+    Existing match = matchingInstance(connection, characterId, entry);
+    if (match != Existing.MISSING) {
+      ensureSerial(connection, entry.instanceId);
+      if (match == Existing.NEEDS_EQUIP) {
+        markEquipped(connection, entry.instanceId);
       }
+      return;
     }
 
-    for (long identifier : (java.lang.Iterable<Long>) (java.lang.Iterable<?>) (currentEntries)) {
-      try (PreparedStatement updateCharacterInventory =
-          connection.prepareStatement("UPDATE character_inventory SET equipped=0 WHERE id=?")) {
-        updateCharacterInventory.setLong(1, identifier);
-        updateCharacterInventory.executeUpdate();
+    long instanceId = replacementInstance(connection, characterId, entry.itemId, entry.slot);
+    boolean created = instanceId == 0L;
+    if (created) {
+      instanceId = createReplacementInstance(connection, characterId, entry);
+    }
+    ensureSerial(connection, instanceId);
+    if (instanceId > 0L) {
+      try (var update = connection.prepareStatement(
+          "UPDATE character_inventory SET equipped=0 WHERE id=? AND character_id=?")) {
+        update.setLong(1, entry.instanceId);
+        update.setLong(2, characterId);
+        update.executeUpdate(); // Old instance can have been removed already.
+      }
+    }
+    attachInstance(connection, characterId, entry.slot, instanceId);
+    if (!created) {
+      markEquipped(connection, instanceId);
+    }
+  }
+
+  private enum Existing { MISSING, EQUIPPED, NEEDS_EQUIP }
+
+  private static Existing matchingInstance(Connection connection, long characterId, Entry entry)
+      throws SQLException {
+    if (entry.instanceId <= 0L) {
+      return Existing.MISSING;
+    }
+    try (var query = connection.prepareStatement(
+        "SELECT equipped=0 FROM character_inventory WHERE id=? AND character_id=? AND item_id=?")) {
+      query.setLong(1, entry.instanceId);
+      query.setLong(2, characterId);
+      query.setString(3, entry.itemId);
+      try (var rows = query.executeQuery()) {
+        if (!rows.next()) {
+          return Existing.MISSING;
+        }
+        return rows.getBoolean(1) ? Existing.NEEDS_EQUIP : Existing.EQUIPPED;
       }
     }
   }
 
-  static void ensureSerial(Connection connection, long ensureSerialId) throws Exception {
-    boolean enabled;
-    try (PreparedStatement findCharacterInventory =
-        connection.prepareStatement(
-            "SELECT item_serial,item_serial_hi FROM character_inventory WHERE id=?")) {
-      findCharacterInventory.setLong(1, ensureSerialId);
-
-      try (ResultSet rows = findCharacterInventory.executeQuery()) {
-        enabled = rows.next() && rows.getLong(1) == 0L && rows.getLong(2) == 0L;
-      }
-    }
-
-    if (enabled) {
-      if (ensureSerialId > 4294967295L) {
-        throw new IllegalStateException("Equipment serial namespace exhausted");
-      }
-
-      try (PreparedStatement updateCharacterInventory =
-          connection.prepareStatement(
-              "UPDATE character_inventory SET item_serial=?,item_serial_hi=? WHERE id=?")) {
-        updateCharacterInventory.setLong(1, ensureSerialId);
-        updateCharacterInventory.setLong(2, 1246124626L);
-        updateCharacterInventory.setLong(3, ensureSerialId);
-        updateCharacterInventory.executeUpdate();
-      }
+  private static void attachInstance(Connection connection, long characterId, String slot,
+      long instanceId) throws SQLException {
+    try (var update = connection.prepareStatement(
+        "UPDATE character_equipment SET instance_id=? WHERE character_id=? AND slot=?")) {
+      update.setLong(1, instanceId);
+      update.setLong(2, characterId);
+      update.setString(3, slot);
+      writeOne(update);
     }
   }
 
-  static void prepareEquipmentInstance(
-      Connection connection, long prepareInstancesId, Object[] arguments) throws Exception {
-    String text = (String) arguments[3];
-    if (text == null || text.isBlank() || arguments[6] == null) {
-      throw new IllegalStateException(
-          "Unknown equipped definition: "
-              + prepareInstancesId
-              + "/"
-              + arguments[0]
-              + "="
-              + arguments[1]);
-    }
-
-    long identifier = arguments[2] instanceof Number number ? number.longValue() : 0L;
-    boolean enabled = false;
-    if (identifier > 0L) {
-      try (PreparedStatement findCharacterInventory =
-          connection.prepareStatement(
-              "SELECT 1 FROM character_inventory WHERE id=? AND character_id=? AND item_id=?")) {
-        findCharacterInventory.setLong(1, identifier);
-        findCharacterInventory.setLong(2, prepareInstancesId);
-        findCharacterInventory.setString(3, text);
-
-        try (ResultSet currentRows = findCharacterInventory.executeQuery()) {
-          enabled = currentRows.next();
+  private static void markEquipped(Connection connection, long instanceId) throws SQLException {
+    // A reused instance may already have the desired flag; require a write only when it needs changing.
+    try (var query = connection.prepareStatement("SELECT equipped IS NOT 1 FROM character_inventory WHERE id=?")) {
+      query.setLong(1, instanceId);
+      try (var rows = query.executeQuery()) {
+        if (!rows.next()) {
+          throw new SQLException("equipment instance disappeared");
+        }
+        if (!rows.getBoolean(1)) {
+          return;
         }
       }
     }
-
-    if (enabled) {
-      ensureSerial(connection, identifier);
-      try (var fix =
-          connection.prepareStatement(
-              "UPDATE character_inventory SET equipped=1 WHERE id=? AND equipped=0")) {
-        fix.setLong(1, identifier);
-        fix.executeUpdate();
-      }
-    } else {
-      long currentIdentifier = identifier;
-      identifier = 0L;
-
-      identifier = replacementInstance(connection, prepareInstancesId, text, (String) arguments[0]);
-
-      if (identifier == 0L) {
-        identifier = createReplacementInstance(connection, prepareInstancesId, arguments, text);
-      }
-
-      ensureSerial(connection, identifier);
-      if (identifier > 0L) {
-        try (PreparedStatement updateCharacterInventory =
-            connection.prepareStatement(
-                "UPDATE character_inventory SET equipped=0 WHERE id=? AND character_id=?")) {
-          updateCharacterInventory.setLong(1, currentIdentifier);
-          updateCharacterInventory.setLong(2, prepareInstancesId);
-          updateCharacterInventory.executeUpdate();
-        }
-      }
-
-      try (PreparedStatement updateCharacterEquipment =
-          connection.prepareStatement(
-              "UPDATE character_equipment SET instance_id=? WHERE character_id=? AND slot=?")) {
-        updateCharacterEquipment.setLong(1, identifier);
-        updateCharacterEquipment.setLong(2, prepareInstancesId);
-        updateCharacterEquipment.setString(3, (String) arguments[0]);
-        updateCharacterEquipment.executeUpdate();
-      }
-
-      try (PreparedStatement currentUpdateCharacterInventory =
-          connection.prepareStatement("UPDATE character_inventory SET equipped=1 WHERE id=?")) {
-        currentUpdateCharacterInventory.setLong(1, identifier);
-        currentUpdateCharacterInventory.executeUpdate();
-      }
+    try (var update = connection.prepareStatement("UPDATE character_inventory SET equipped=1 WHERE id=?")) {
+      update.setLong(1, instanceId);
+      writeOne(update);
     }
   }
 
-  static long createReplacementInstance(
-      Connection connection, long prepareInstancesId, Object[] arguments, String text)
-      throws java.sql.SQLException {
-    try (PreparedStatement insertCharacterInventory =
-        connection.prepareStatement(
-            "INSERT INTO"
-                + (" character_inventory(character_id,slot_key,slot_index,item_serial,item_"
-                    + "serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped)")
-                + " VALUES(?,0,-1,0,0,?,?,?,?,1,1)")) {
-      insertCharacterInventory.setLong(1, prepareInstancesId);
-      insertCharacterInventory.setString(2, text);
-      insertCharacterInventory.setLong(3, (Long) arguments[1]);
-      insertCharacterInventory.setString(4, (String) arguments[4]);
-      insertCharacterInventory.setDouble(
-          5, (double) EquipmentDefinitionStatus.parseFloat((String) arguments[5], 100.0F));
-      insertCharacterInventory.executeUpdate();
+  private static long createReplacementInstance(Connection connection, long characterId, Entry entry)
+      throws SQLException {
+    String sql = "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+        + "item_id,item_row_id,grade,durability,stack_count,equipped) VALUES(?,0,-1,0,0,?,?,?,?,1,1)";
+    try (var insert = connection.prepareStatement(sql)) {
+      insert.setLong(1, characterId);
+      insert.setString(2, entry.itemId);
+      insert.setLong(3, entry.equipId);
+      insert.setString(4, entry.grade);
+      insert.setDouble(5, EquipmentDefinitionStatus.parseFloat(entry.maxDurability, 100.0F));
+      writeOne(insert);
     }
-
     try (Statement statement = connection.createStatement();
-        ResultSet localRows = statement.executeQuery("SELECT last_insert_rowid()"); ) {
-      localRows.next();
-      return localRows.getLong(1);
+        ResultSet rows = statement.executeQuery("SELECT last_insert_rowid()")) {
+      rows.next();
+      return rows.getLong(1);
+    }
+  }
+
+  private static void writeOne(PreparedStatement statement) throws SQLException {
+    if (statement.executeUpdate() != 1) {
+      throw new SQLException("equipment change did not write one row");
     }
   }
 }

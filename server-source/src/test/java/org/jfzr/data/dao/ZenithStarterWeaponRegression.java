@@ -123,7 +123,106 @@ public final class ZenithStarterWeaponRegression {
     }
   }
 
+  private static void loadoutSchema(org.jfzr.data.Database db) throws SQLException {
+    try (var connection = db.open(); var sql = connection.createStatement()) {
+      seed(connection);
+      sql.execute("ALTER TABLE ItemInfo ADD COLUMN EquipInfo_MaxDurability TEXT");
+      sql.execute("UPDATE ItemInfo SET EquipInfo_MaxDurability='100'");
+      sql.execute("CREATE TABLE game_character(id INTEGER PRIMARY KEY,class_id INTEGER,level INTEGER)");
+      sql.execute("CREATE TABLE character_equipment(character_id INTEGER,slot TEXT,equip_id INTEGER,"
+          + "instance_id INTEGER,source TEXT,PRIMARY KEY(character_id,slot))");
+      sql.execute("CREATE TABLE item_detail(equip_id INTEGER PRIMARY KEY,item_def_id TEXT,grade TEXT)");
+      sql.execute("CREATE TABLE character_inventory(id INTEGER PRIMARY KEY AUTOINCREMENT,"
+          + "character_id INTEGER,slot_key INTEGER,slot_index INTEGER,item_serial INTEGER,item_serial_hi INTEGER,"
+          + "item_id TEXT,item_row_id INTEGER,grade TEXT,durability REAL,stack_count INTEGER,equipped INTEGER)");
+      sql.execute("INSERT INTO game_character VALUES(41,2,1)");
+      sql.execute("INSERT INTO item_detail VALUES(2,'knife','LOW'),(3,'hat','LOW')");
+      sql.execute("INSERT INTO character_equipment VALUES(41,'HEAD',3,NULL,'owned')");
+      sql.execute("INSERT INTO character_inventory VALUES(1,41,0,-1,1001,0,'stale',4,'LOW',100,1,1),"
+          + "(2,41,0,-1,0,0,'hat',3,'LOW',100,1,0)");
+    }
+  }
+
+  private static long count(org.jfzr.data.Database db, String query) throws SQLException {
+    try (var connection = db.open();
+        var statement = connection.createStatement();
+        var rows = statement.executeQuery(query)) {
+      require(rows.next(), "expected a count");
+      return rows.getLong(1);
+    }
+  }
+
+  private static void loadoutSql(org.jfzr.data.Database db, String text) throws SQLException {
+    try (var connection = db.open(); var statement = connection.createStatement()) {
+      statement.execute(text);
+    }
+  }
+
+  private static void verifyPreparedLoadout(org.jfzr.data.Database db, EquipmentDao equipment)
+      throws SQLException {
+    equipment.ensureDefaults(41, 2);
+    require(count(db, "SELECT count(*) FROM character_equipment e JOIN character_inventory i"
+        + " ON i.id=e.instance_id AND i.character_id=e.character_id WHERE e.character_id=41"
+        + " AND i.equipped=1 AND i.item_serial=i.id AND i.item_serial_hi=1246124626"
+        + " AND i.item_row_id=e.equip_id AND i.durability=100 AND i.stack_count=1") == 2,
+        "ordinary repaired and newly granted slots must have complete instances");
+    require(count(db, "SELECT count(*) FROM character_inventory WHERE character_id=41") == 3,
+        "normal two instances plus stale unequipped item");
+    require(count(db, "SELECT equipped FROM character_inventory WHERE id=1") == 0,
+        "clear old equipped flag");
+    long serialState = count(db, "SELECT sum(item_serial) FROM character_inventory WHERE character_id=41");
+    equipment.ensureDefaults(41, 2);
+    require(count(db, "SELECT count(*) FROM character_inventory WHERE character_id=41") == 3
+        && count(db, "SELECT sum(item_serial) FROM character_inventory WHERE character_id=41") == serialState,
+        "normal retry does not duplicate instances or serials");
+  }
+
+  private static void verifyLoadoutFault(org.jfzr.data.Database db, String trigger) throws SQLException {
+    loadoutSchema(db);
+    var equipment = new EquipmentDao(db);
+    if (!trigger.isEmpty()) {
+      loadoutSql(db, "CREATE TRIGGER unavailable_write BEFORE " + trigger + " BEGIN SELECT RAISE(IGNORE); END");
+      boolean rejected = false;
+      try {
+        equipment.ensureDefaults(41, 2);
+      } catch (IllegalStateException failure) {
+        rejected = failure.getCause() instanceof SQLException;
+      } finally {
+        loadoutSql(db, "DROP TRIGGER unavailable_write");
+      }
+      require(rejected, "ordinary incomplete equipment write must be reported");
+      require(count(db, "SELECT count(*) FROM character_equipment WHERE character_id=41") == 1
+          && count(db, "SELECT count(*) FROM character_equipment WHERE instance_id IS NOT NULL") == 0
+          && count(db, "SELECT count(*) FROM character_inventory WHERE character_id=41") == 2
+          && count(db, "SELECT equipped FROM character_inventory WHERE id=1") == 1
+          && count(db, "SELECT equipped+item_serial+item_serial_hi FROM character_inventory WHERE id=2") == 0,
+          "ordinary failed preparation rolls back every change");
+    }
+    verifyPreparedLoadout(db, equipment);
+  }
+
+  private static void verifyOrdinaryLoadout(Path directory, boolean faults) throws Exception {
+    java.nio.file.Files.createDirectory(directory);
+    String[] cases = faults ? new String[] {
+        "INSERT ON character_inventory",
+        "UPDATE OF item_serial ON character_inventory",
+        "UPDATE OF instance_id ON character_equipment",
+        "UPDATE OF equipped ON character_inventory WHEN NEW.id<>1 AND NEW.equipped=1",
+        "UPDATE OF equipped ON character_inventory WHEN NEW.id=1 AND NEW.equipped=0"
+    } : new String[] {""};
+    for (int ordinal = 0; ordinal < cases.length; ordinal++) {
+      try (var db = new org.jfzr.data.Database(directory.resolve("case-" + ordinal + ".sqlite").toString())) {
+        verifyLoadoutFault(db, cases[ordinal]);
+      }
+    }
+    System.out.println("ORDINARY_LOADOUT_RECEIPTS cases=" + cases.length + " faults=" + faults);
+  }
+
   public static void main(String[] args) throws Exception {
+    if (args.length == 2 && java.util.List.of("--loadout", "--loadout-fault").contains(args[0])) {
+      verifyOrdinaryLoadout(Path.of(args[1]), args[0].equals("--loadout-fault"));
+      return;
+    }
     if (args.length == 2 && args[0].equals("--mapping")) {
       verifyMappings(Path.of(args[1]));
       return;
