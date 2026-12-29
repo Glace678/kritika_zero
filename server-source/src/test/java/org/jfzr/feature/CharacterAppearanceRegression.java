@@ -127,8 +127,63 @@ public final class CharacterAppearanceRegression {
         require(Double.compare(breakdown.totalBonuses().get("ATK"), 35.0) == 0, "total ATK = 15 + 20");
         require(WardrobeStatusBonuses.bonuses(conn, wear).equals(breakdown.totalBonuses()),
             "bonuses() matches breakdown().totalBonuses()");
+        verifyWardrobeThresholdAndDedupEdgeCases(db, conn);
       }
     }
+  }
+
+  private static void verifyWardrobeThresholdAndDedupEdgeCases(
+      Database db, java.sql.Connection conn) throws Exception {
+    sql(db,
+        "INSERT INTO EquipmentSetInfo VALUES(2,'SET_INVALID','UPPER','Item/EquipmentSetAvatarInfo_CN.xml')",
+        "INSERT INTO EquipEffectInfo VALUES"
+            + "(20,'EquipmentSetInfo','2',0),"
+            + "(21,'EquipmentSetInfo','2',-1),"
+            + "(22,'EquipmentSetInfo','1',1)",
+        "INSERT INTO IncreaseStatus VALUES"
+            + "(200,'EquipEffectInfo','20','ATK','ADD',333.0),"
+            + "(201,'EquipEffectInfo','21','HP','ADD',444.0),"
+            + "(202,'EquipEffectInfo','22','','ADD',555.0),"
+            + "(203,'EquipEffectInfo','22','   ','ADD',666.0),"
+            + "(204,'EquipEffectInfo','22',NULL,'ADD',777.0)");
+
+    // Wearing HEAD of SET_INVALID yields 0 eligible parts (only UPPER allowed),
+    // and SET_A has blank/null statId rows; none of these invalid rows may trigger.
+    var invalidSetWear = List.of(
+        new Phase3Gear.Worn(1, 1, 5001L, 1L, "AvHeadInvalid", "RARE", 100f, 5001L, 0, true, "",
+            "SET_INVALID", "ATK", "4"),
+        new Phase3Gear.Worn(1, 4, 5002L, 2L, "AvUpperA", "RARE", 100f, 5002L, 0, true, "",
+            "SET_A", "HP", "12"));
+    var invalidSetBreakdown = WardrobeStatusBonuses.breakdown(conn, invalidSetWear);
+    require(invalidSetBreakdown.setBonuses().isEmpty() && invalidSetBreakdown.setDetails().isEmpty(),
+        "non-positive MinEquipedCount and blank/null statId must produce no set bonuses");
+    require(Double.compare(invalidSetBreakdown.totalBonuses().get("ATK"), 4.0) == 0
+        && Double.compare(invalidSetBreakdown.totalBonuses().get("HP"), 12.0) == 0,
+        "only legitimate item stats remain when invalid set rows are filtered");
+
+    // Duplicate instanceId (6001L) placed in new slot (1,4) must be rejected without polluting
+    // slot (1,4), so subsequent valid instance (6002L) in slot (1,4) is still counted.
+    var dupInstanceWear = List.of(
+        new Phase3Gear.Worn(1, 1, 6001L, 1L, "AvHead1", "RARE", 100f, 6001L, 0, true, "",
+            "", "ATK", "10"),
+        new Phase3Gear.Worn(1, 4, 6001L, 2L, "AvUpperDupInst", "RARE", 100f, 6001L, 0, true, "",
+            "", "ATK", "999"),
+        new Phase3Gear.Worn(1, 4, 6002L, 2L, "AvUpperLegit", "RARE", 100f, 6002L, 0, true, "",
+            "", "HP", "50"),
+        // Non-positive instanceId still deduplicates by tab:slot only
+        new Phase3Gear.Worn(1, 7, 0L, 3L, "AvLowerTemplate1", "RARE", 100f, 0L, 0, true, "",
+            "", "DEF", "6"),
+        new Phase3Gear.Worn(1, 8, 0L, 4L, "AvShoesTemplate", "RARE", 100f, 0L, 0, true, "",
+            "", "DEF", "4"),
+        new Phase3Gear.Worn(1, 7, 0L, 3L, "AvLowerTemplateDupSlot", "RARE", 100f, 0L, 0, true, "",
+            "", "DEF", "888"));
+    var dedupBreakdown = WardrobeStatusBonuses.breakdown(conn, dupInstanceWear);
+    require(Double.compare(dedupBreakdown.itemBonuses().get("ATK"), 10.0) == 0,
+        "duplicate instanceId on new slot rejected");
+    require(Double.compare(dedupBreakdown.itemBonuses().get("HP"), 50.0) == 0,
+        "subsequent valid instance on same slot still counted");
+    require(Double.compare(dedupBreakdown.itemBonuses().get("DEF"), 10.0) == 0,
+        "non-positive instanceId deduplicates by tab:slot only");
   }
 
   private static void testDyePointServiceAndRollback(Path dbPath, AppearanceCatalog catalog)
