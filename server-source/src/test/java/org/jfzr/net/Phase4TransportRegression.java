@@ -432,7 +432,7 @@ public final class Phase4TransportRegression {
   private static void activeHeartbeatStaysConnected() throws Exception {
     var sessions = new SessionManager();
     var codec = new FrameCodec(FrameCodec.Mode.FRAMED, 4096);
-    var probe = new CountingStageHandler(Stage.GAME);
+    var probe = new CountingStageHandler(Stage.GAME, "player1");
     var now = new AtomicLong();
     var conn = new ConnectionHandler(sessions, codec, null, Stage.GAME, probe);
     var pipe = openFrozen(45, now, conn);
@@ -446,6 +446,189 @@ public final class Phase4TransportRegression {
       System.out.println("active_heartbeat_kept_alive=true");
     } finally {
       pipe.finishAndReleaseAll();
+    }
+  }
+
+  private static byte[] slowDripHeader(int totalLength) {
+    byte[] header = new byte[6];
+    header[0] = (byte) (totalLength & 0xFF);
+    header[1] = (byte) ((totalLength >>> 8) & 0xFF);
+    header[2] = (byte) (FrameCodec.HASH_NETSTREAM & 0xFF);
+    header[3] = (byte) ((FrameCodec.HASH_NETSTREAM >>> 8) & 0xFF);
+    header[4] = 0x34;
+    header[5] = 0x12;
+    return header;
+  }
+
+  private static void slowDripOneByteDoesNotRefreshReadIdle() {
+    var sessions = new SessionManager();
+    var codec = new FrameCodec(FrameCodec.Mode.FRAMED, 4096);
+    var probe = new CountingStageHandler(Stage.WORLD_STATUS);
+    var now = new AtomicLong();
+    var conn = new ConnectionHandler(sessions, codec, null, Stage.WORLD_STATUS, probe, now::get);
+    var pipe = openFrozen(15, now, conn);
+    try {
+      ByteBuf header = Unpooled.wrappedBuffer(slowDripHeader(FrameCodec.MAX_FRAME_U16));
+      pipe.writeInbound(header);
+      require(header.refCnt() == 0, "slow-drip header ByteBuf leaked");
+      advance(pipe, now, 14);
+      ByteBuf drip = Unpooled.wrappedBuffer(new byte[] {0x01});
+      pipe.writeInbound(drip);
+      require(drip.refCnt() == 0, "slow-drip 1B ByteBuf leaked");
+      require(pipe.isActive() && sessions.size() == 1, "closed before 15s read idle");
+      advance(pipe, now, 1);
+      pipe.runPendingTasks();
+      require(!pipe.isActive(), "1B slow-drip bypassed 15s READER_IDLE");
+      require(
+          sessions.size() == 0 && conn.accCapacity() == 0 && probe.disconnects.get() == 1,
+          "slow-drip close leaked session or acc buffer");
+      System.out.println("probe1a_slow_drip_closed=true sessions=0 acc=0");
+    } finally {
+      pipe.finishAndReleaseAll();
+    }
+  }
+
+  private static void fragmentedValidFrameRefreshesReadIdle() {
+    var sessions = new SessionManager();
+    var codec = new FrameCodec(FrameCodec.Mode.FRAMED, 4096);
+    var probe = new CountingStageHandler(Stage.GAME, "player1");
+    var now = new AtomicLong();
+    var conn = new ConnectionHandler(sessions, codec, null, Stage.GAME, probe, now::get);
+    var pipe = openFrozen(45, now, conn);
+    try {
+      byte[] frame = FrameCodec.packetBuffer(FrameCodec.HASH_NETSTREAM, 0x6101, new byte[64]);
+      advance(pipe, now, 20);
+      ByteBuf part1 = Unpooled.wrappedBuffer(frame, 0, 20);
+      pipe.writeInbound(part1);
+      require(part1.refCnt() == 0 && pipe.isActive(), "first fragment failed");
+      advance(pipe, now, 20);
+      ByteBuf part2 = Unpooled.wrappedBuffer(frame, 20, frame.length - 20);
+      pipe.writeInbound(part2);
+      require(part2.refCnt() == 0 && probe.packets.get() == 1, "second fragment did not complete frame");
+      advance(pipe, now, 44);
+      require(pipe.isActive() && sessions.size() == 1, "completed frame did not refresh read idle");
+      advance(pipe, now, 1);
+      pipe.runPendingTasks();
+      require(!pipe.isActive() && sessions.size() == 0, "idle timeout after completed frame failed");
+      System.out.println("fragmented_valid_frame_refreshes_idle=true");
+    } finally {
+      pipe.finishAndReleaseAll();
+    }
+  }
+
+  private static void dumpModeRefreshesReadIdleOnRawBytes() {
+    var sessions = new SessionManager();
+    var codec = new FrameCodec(FrameCodec.Mode.DUMP, 4096);
+    var probe = new CountingStageHandler(Stage.GAME);
+    var now = new AtomicLong();
+    var conn = new ConnectionHandler(sessions, codec, null, Stage.GAME, probe, now::get);
+    var pipe = openFrozen(15, now, conn);
+    try {
+      for (int i = 0; i < 3; i++) {
+        advance(pipe, now, 10);
+        ByteBuf raw = Unpooled.wrappedBuffer(new byte[] {0x42});
+        pipe.writeInbound(raw);
+        require(raw.refCnt() == 0, "DUMP raw ByteBuf leaked");
+        require(pipe.isActive() && sessions.size() == 1, "DUMP mode closed despite raw bytes at step " + i);
+      }
+      advance(pipe, now, 15);
+      pipe.runPendingTasks();
+      require(!pipe.isActive() && sessions.size() == 0, "DUMP mode did not idle-close when silent");
+      System.out.println("dump_mode_raw_idle_refresh=true");
+    } finally {
+      pipe.finishAndReleaseAll();
+    }
+  }
+
+  private static void unauthenticatedHeartbeatDoesNotKeepAlive() {
+    byte[] hb = FrameCodec.packetBuffer(FrameCodec.HASH_COMPRESSED, FrameCodec.OP_HEARTBEAT, new byte[0]);
+    for (Stage stage : new Stage[] {Stage.GAME, Stage.GATEWAY}) {
+      var sessions = new SessionManager();
+      var codec = new FrameCodec(FrameCodec.Mode.FRAMED, 4096);
+      var probe = new CountingStageHandler(stage);
+      var now = new AtomicLong();
+      var conn = new ConnectionHandler(sessions, codec, null, stage, probe, now::get);
+      var pipe = openFrozen(45, now, conn);
+      try {
+        for (int i = 0; i < 4; i++) {
+          advance(pipe, now, 10);
+          ByteBuf buf = Unpooled.wrappedBuffer(hb);
+          pipe.writeInbound(buf);
+          require(buf.refCnt() == 0, "unauth heartbeat ByteBuf leaked");
+        }
+        advance(pipe, now, 5);
+        pipe.runPendingTasks();
+        require(!pipe.isActive(), stage + " unauth heartbeat kept connection alive past 45s");
+        require(
+            sessions.size() == 0 && conn.accCapacity() == 0,
+            stage + " unauth heartbeat close leaked state");
+      } finally {
+        pipe.finishAndReleaseAll();
+      }
+    }
+
+    var wsSessions = new SessionManager();
+    var wsCodec = new FrameCodec(FrameCodec.Mode.FRAMED, 4096);
+    var wsProbe = new CountingStageHandler(Stage.WORLD_STATUS);
+    var wsNow = new AtomicLong();
+    var wsConn = new ConnectionHandler(wsSessions, wsCodec, null, Stage.WORLD_STATUS, wsProbe, wsNow::get);
+    var wsPipe = openFrozen(15, wsNow, wsConn);
+    try {
+      for (int i = 0; i < 3; i++) {
+        advance(wsPipe, wsNow, 10);
+        wsPipe.writeInbound(Unpooled.wrappedBuffer(hb));
+        require(wsPipe.isActive() && wsSessions.size() == 1, "WORLD_STATUS heartbeat closed at step " + i);
+      }
+      System.out.println("probe2_unauth_heartbeat_blocked=true world_status_hb_kept=true");
+    } finally {
+      wsPipe.finishAndReleaseAll();
+    }
+  }
+
+  private static void additionalHeaderDisconnectsUnauthAndSuppressesAuthKeepalive() {
+    byte[] fcaa = FrameCodec.packetBuffer(FrameCodec.HASH_ADDITIONAL, 0x0001, new byte[4]);
+    for (Stage stage : new Stage[] {Stage.GAME, Stage.GATEWAY}) {
+      var sessions = new SessionManager();
+      var codec = new FrameCodec(FrameCodec.Mode.FRAMED, 4096);
+      var probe = new CountingStageHandler(stage);
+      var now = new AtomicLong();
+      var conn = new ConnectionHandler(sessions, codec, null, stage, probe, now::get);
+      var pipe = openFrozen(45, now, conn);
+      try {
+        ByteBuf burst = Unpooled.buffer(fcaa.length * 3);
+        burst.writeBytes(fcaa).writeBytes(fcaa).writeBytes(fcaa);
+        pipe.writeInbound(burst);
+        pipe.runPendingTasks();
+        require(burst.refCnt() == 0, stage + " 0xFCAA ByteBuf leaked");
+        require(!pipe.isActive(), stage + " unauth 0xFCAA did not close connection");
+        require(
+            sessions.size() == 0 && conn.accCapacity() == 0 && probe.packets.get() == 0,
+            stage + " unauth 0xFCAA leaked state");
+      } finally {
+        pipe.finishAndReleaseAll();
+      }
+    }
+
+    var authSessions = new SessionManager();
+    var authCodec = new FrameCodec(FrameCodec.Mode.FRAMED, 4096);
+    var authProbe = new CountingStageHandler(Stage.GAME, "player1");
+    var authNow = new AtomicLong();
+    var authConn = new ConnectionHandler(authSessions, authCodec, null, Stage.GAME, authProbe, authNow::get);
+    var authPipe = openFrozen(45, authNow, authConn);
+    try {
+      for (int i = 0; i < 4; i++) {
+        advance(authPipe, authNow, 10);
+        ByteBuf buf = Unpooled.wrappedBuffer(fcaa);
+        authPipe.writeInbound(buf);
+        require(buf.refCnt() == 0, "auth 0xFCAA ByteBuf leaked");
+        require(authPipe.isActive(), "auth 0xFCAA closed prematurely at step " + i);
+      }
+      advance(authPipe, authNow, 5);
+      authPipe.runPendingTasks();
+      require(!authPipe.isActive() && authSessions.size() == 0, "auth 0xFCAA refreshed read idle");
+      System.out.println("probe2_fcaa_unauth_closed=true auth_fcaa_no_keepalive=true");
+    } finally {
+      authPipe.finishAndReleaseAll();
     }
   }
 
@@ -746,12 +929,18 @@ public final class Phase4TransportRegression {
 
   private static final class CountingStageHandler implements StageHandler.DisconnectObserver {
     private final Stage stage;
+    private final String autoAccount;
     private final AtomicInteger connects = new AtomicInteger();
     private final AtomicInteger packets = new AtomicInteger();
     private final AtomicInteger disconnects = new AtomicInteger();
 
     private CountingStageHandler(Stage stage) {
+      this(stage, "");
+    }
+
+    private CountingStageHandler(Stage stage, String autoAccount) {
       this.stage = stage;
+      this.autoAccount = autoAccount == null ? "" : autoAccount;
     }
 
     @Override
@@ -761,6 +950,9 @@ public final class Phase4TransportRegression {
 
     @Override
     public void onConnect(Session session) {
+      if (!autoAccount.isEmpty()) {
+        session.account(autoAccount);
+      }
       connects.incrementAndGet();
     }
 
@@ -792,6 +984,11 @@ public final class Phase4TransportRegression {
     silentConnectionReadIdleDisconnect();
     halfPacketIdleAndBufferShrink();
     activeHeartbeatStaysConnected();
+    slowDripOneByteDoesNotRefreshReadIdle();
+    fragmentedValidFrameRefreshesReadIdle();
+    dumpModeRefreshesReadIdleOnRawBytes();
+    unauthenticatedHeartbeatDoesNotKeepAlive();
+    additionalHeaderDisconnectsUnauthAndSuppressesAuthKeepalive();
     connectionQuotaLimitsAndIdempotency();
   }
 }

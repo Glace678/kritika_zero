@@ -4,7 +4,7 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】调整超时逻辑后跑 Phase4TransportRegression 与 TcpEventLoopOwnershipRegression。
 package org.jfzr.net;
 
-import io.netty.buffer.ByteBuf;
+import io.netty.channel.Channel;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.util.concurrent.ScheduledFuture;
@@ -69,12 +69,20 @@ final class ReadIdleHandler extends ChannelInboundHandlerAdapter {
     ctx.fireChannelActive();
   }
 
-  @Override
-  public void channelRead(ChannelHandlerContext ctx, Object msg) {
-    if (!(msg instanceof ByteBuf buf) || buf.readableBytes() > 0) {
+  void recordReadProgress() {
+    if (!this.destroyed) {
       this.lastReadNanos = this.clock.getAsLong();
     }
-    ctx.fireChannelRead(msg);
+  }
+
+  static void recordReadProgress(Channel channel) {
+    if (channel == null) {
+      return;
+    }
+    ReadIdleHandler handler = channel.pipeline().get(ReadIdleHandler.class);
+    if (handler != null) {
+      handler.recordReadProgress();
+    }
   }
 
   @Override

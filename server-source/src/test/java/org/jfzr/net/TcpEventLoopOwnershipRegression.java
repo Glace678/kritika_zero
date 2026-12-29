@@ -33,6 +33,8 @@ public final class TcpEventLoopOwnershipRegression {
       checkQuotaLimits();
       checkPerIpDisabledAndGlobalLimit();
       checkReadIdleAndHeartbeatLoopback();
+      checkSlowDripLoopback();
+      checkUnauthenticatedControlFramesLoopback();
       return;
     }
     boolean boss = args[0].equals("boss");
@@ -103,7 +105,9 @@ public final class TcpEventLoopOwnershipRegression {
       int port = service.port();
       try (var s1 = connect(port);
           var s2 = connect(port)) {
-        await(() -> sessions.size() == 2 && quota.activeGlobal() == 2, "two accepted connections");
+        await(
+            () -> sessions.size() == 2 && quota.activeGlobal() == 2 && handler.connects.get() == 2,
+            "two accepted connections");
         try (var rejected = connect(port)) {
           rejected.setSoTimeout(2000);
           require(rejected.getInputStream().read() == -1, "over-quota connection was not closed");
@@ -220,6 +224,138 @@ public final class TcpEventLoopOwnershipRegression {
       require(in.available() == 0, "unexpected server response to heartbeat");
     }
     await(() -> sessions.size() == 0 && quota.activeGlobal() == 0, "active socket released");
+  }
+
+  private static void checkSlowDripLoopback() throws Exception {
+    var sessions = new SessionManager();
+    var codec = new FrameCodec(FrameCodec.Mode.FRAMED, 4096);
+    var handler = new CountingHandler(Stage.WORLD_STATUS);
+    var quota = new ConnectionQuota(10, 10);
+    try (var service =
+        new TcpService(
+            "127.0.0.1",
+            0,
+            Stage.WORLD_STATUS,
+            handler,
+            null,
+            null,
+            null,
+            quota,
+            200L,
+            () -> new ConnectionHandler(sessions, codec, null, Stage.WORLD_STATUS, handler))) {
+      service.start();
+      int port = service.port();
+      byte[] header = new byte[6];
+      header[0] = (byte) 0xFF;
+      header[1] = (byte) 0xFF;
+      header[2] = (byte) (FrameCodec.HASH_NETSTREAM & 0xFF);
+      header[3] = (byte) ((FrameCodec.HASH_NETSTREAM >>> 8) & 0xFF);
+      header[4] = 0x34;
+      header[5] = 0x12;
+      boolean closedByServer = false;
+      try (var drip = connect(port)) {
+        await(() -> sessions.size() == 1 && quota.activeGlobal() == 1, "slow-drip connected");
+        drip.setSoTimeout(50);
+        OutputStream out = drip.getOutputStream();
+        InputStream in = drip.getInputStream();
+        out.write(header);
+        out.flush();
+        for (int i = 0; i < 20; i++) {
+          Thread.sleep(50);
+          try {
+            out.write(0x01);
+            out.flush();
+          } catch (java.io.IOException closed) {
+            closedByServer = true;
+            break;
+          }
+          try {
+            if (in.read() == -1) {
+              closedByServer = true;
+              break;
+            }
+          } catch (java.net.SocketTimeoutException ignored) {
+            // Still open; continue dripping until server closes on READER_IDLE.
+          }
+        }
+        if (!closedByServer) {
+          drip.setSoTimeout(1000);
+          closedByServer = in.read() == -1;
+        }
+      }
+      require(closedByServer, "1B slow-drip loopback socket was not closed by server");
+      await(() -> sessions.size() == 0 && quota.activeGlobal() == 0, "slow-drip resources released");
+      System.out.println("LOOPBACK probe1b_slow_drip_closed=true sessions=0 quota=0");
+    }
+  }
+
+  private static void checkUnauthenticatedControlFramesLoopback() throws Exception {
+    byte[] hb = FrameCodec.packetBuffer(FrameCodec.HASH_COMPRESSED, FrameCodec.OP_HEARTBEAT, new byte[0]);
+    byte[] fcaa = FrameCodec.packetBuffer(FrameCodec.HASH_ADDITIONAL, 0x0001, new byte[4]);
+    for (Stage stage : new Stage[] {Stage.GAME, Stage.GATEWAY}) {
+      var sessions = new SessionManager();
+      var codec = new FrameCodec(FrameCodec.Mode.FRAMED, 4096);
+      var handler = new CountingHandler(stage);
+      var quota = new ConnectionQuota(10, 10);
+      try (var service =
+          new TcpService(
+              "127.0.0.1",
+              0,
+              stage,
+              handler,
+              null,
+              null,
+              null,
+              quota,
+              200L,
+              () -> new ConnectionHandler(sessions, codec, null, stage, handler))) {
+        service.start();
+        int port = service.port();
+
+        boolean hbClosed = false;
+        try (var hbSock = connect(port)) {
+          await(() -> sessions.size() == 1 && quota.activeGlobal() == 1, stage + " unauth hb connected");
+          hbSock.setSoTimeout(50);
+          OutputStream out = hbSock.getOutputStream();
+          InputStream in = hbSock.getInputStream();
+          for (int i = 0; i < 20; i++) {
+            Thread.sleep(50);
+            try {
+              out.write(hb);
+              out.flush();
+            } catch (java.io.IOException closed) {
+              hbClosed = true;
+              break;
+            }
+            try {
+              if (in.read() == -1) {
+                hbClosed = true;
+                break;
+              }
+            } catch (java.net.SocketTimeoutException ignored) {
+              // Continue until READER_IDLE closes unauthenticated heartbeat socket.
+            }
+          }
+          if (!hbClosed) {
+            hbSock.setSoTimeout(1000);
+            hbClosed = in.read() == -1;
+          }
+        }
+        require(hbClosed, stage + " unauth heartbeat socket was not closed on READER_IDLE");
+        await(() -> sessions.size() == 0 && quota.activeGlobal() == 0, stage + " unauth hb released");
+
+        try (var fcaaSock = connect(port)) {
+          await(() -> sessions.size() == 1 && quota.activeGlobal() == 1, stage + " unauth 0xFCAA connected");
+          fcaaSock.setSoTimeout(2000);
+          OutputStream out = fcaaSock.getOutputStream();
+          out.write(fcaa);
+          out.flush();
+          require(fcaaSock.getInputStream().read() == -1, stage + " unauth 0xFCAA socket was not closed");
+        }
+        await(() -> sessions.size() == 0 && quota.activeGlobal() == 0, stage + " unauth 0xFCAA released");
+      }
+    }
+    System.out.println("LOOPBACK probe2_unauth_hb_and_fcaa_closed=true sessions=0 quota=0");
   }
 
   private static Socket connect(int port) throws Exception {
