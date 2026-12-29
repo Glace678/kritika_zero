@@ -266,6 +266,24 @@ final class Phase9Expansion {
       throws Exception {
     int cube = request.i(0), lockedSlot = request.i(1), locked = request.i(2);
     require(one(connection, "SELECT count(*) FROM p9_force WHERE owner=?", owner) > 0);
+    // CLEAN_ROOM_XML/CUSTOM：每个已激活魔方槽绑定一个已解锁力量方块，未绑定时自动分配首个闲置方块。
+    if (one(connection, "SELECT count(*) FROM p9_force WHERE owner=? AND cube=?", owner, cube)
+        == 0) {
+      require(
+          exec(
+                  connection,
+                  "UPDATE p9_force SET cube=? WHERE owner=? AND k=(SELECT k FROM p9_force"
+                      + " WHERE owner=? AND cube<0 ORDER BY k LIMIT 1)",
+                  cube,
+                  owner,
+                  owner)
+              == 1);
+    }
+    if (locked != 0 && lockedSlot != cube) {
+      require(
+          one(connection, "SELECT count(*) FROM p9_cubes WHERE owner=? AND slot=?", owner, lockedSlot)
+              == 1);
+    }
     exec(
         connection,
         "INSERT INTO p9_cubes VALUES(?,?,?,1) ON CONFLICT(owner,slot) DO UPDATE SET"
@@ -273,17 +291,6 @@ final class Phase9Expansion {
         owner,
         cube,
         locked != 0 ? lockedSlot : -1);
-    // CLEAN_ROOM_XML/CUSTOM：每个已激活魔方槽绑定一个已解锁力量方块，未绑定时自动分配首个闲置方块。
-    if (one(connection, "SELECT count(*) FROM p9_force WHERE owner=? AND cube=?", owner, cube)
-        == 0) {
-      exec(
-          connection,
-          "UPDATE p9_force SET cube=? WHERE owner=? AND k=(SELECT k FROM p9_force"
-              + " WHERE owner=? AND cube<0 ORDER BY k LIMIT 1)",
-          cube,
-          owner,
-          owner);
-    }
     catalog.activate(connection, owner, cube, locked != 0);
     try (var findP =
         connection.prepareStatement(

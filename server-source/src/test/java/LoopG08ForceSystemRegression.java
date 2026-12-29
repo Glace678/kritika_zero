@@ -61,6 +61,7 @@ public final class LoopG08ForceSystemRegression {
         testEnhancePityCurveAndRollback(db, game);
         testActivationSwitchAndAggregation(db, game, tmp.toString());
         testWireCodecAndBoundaryValidation(db, game);
+        testActiveCubeBindingAndLockedSlotGuard(db, tmp.toString());
       }
       System.out.println("PASS LoopG08ForceSystemRegression assertions=" + assertions);
     } finally {
@@ -359,6 +360,44 @@ public final class LoopG08ForceSystemRegression {
     byte[] badBool = Arrays.copyOf(validActive, validActive.length);
     badBool[badBool.length - 1] = 2;
     rejects(() -> Phase9Wire.parse(0xD652, badBool), "0xD652 非法布尔值 2 应 fail-closed");
+  }
+
+  private static void testActiveCubeBindingAndLockedSlotGuard(Database db, String root)
+      throws Exception {
+    execSql(db, "INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,gold)"
+        + " VALUES (2,1,1,'CubeGuardHero',1,60,50000)");
+    var peer = new Phase9Endgame(db, 2L, root, Clock.systemUTC());
+    int f1 = (int) OpcodeHash.hash("Force01");
+    int f2 = (int) OpcodeHash.hash("Force02");
+
+    // 仅解锁 Force01 后激活槽位 0 成功并自动绑定 Force01。
+    Phase9ForceActivities.unlock(peer, f1);
+    Packet slot0Ok = dispatchWire(peer, 0xD652, 0, 0, 0);
+    check(slot0Ok != null && readIntLe(slot0Ok.body(), 0) == 0, "仅解锁 Force01 激活槽位 0 成功");
+    check(Phase9BinaryVerifier.verify(0xD652, slot0Ok.body()), "槽位 0 激活回包格式有效");
+    check(scalar(db, "SELECT cube FROM p9_force WHERE owner=2 AND k=" + f1) == 0, "Force01 绑定槽位 0");
+
+    // 无闲置力量方块时激活槽位 1 必须失败回滚，p9_cubes 与 p9_cube_roll 无槽位 1 残留。
+    Packet noIdle = dispatchWire(peer, 0xD652, 1, 0, 0);
+    check(noIdle != null && readIntLe(noIdle.body(), 0) == 1, "无闲置方块激活槽位 1 返回 status=1");
+    check(scalar(db, "SELECT count(*) FROM p9_cubes WHERE owner=2 AND slot=1") == 0, "槽位 1 无 p9_cubes 残留");
+    check(scalar(db, "SELECT count(*) FROM p9_cube_roll WHERE owner=2 AND slot=1") == 0, "槽位 1 无 p9_cube_roll 残留");
+
+    // locked=1 且 lockedSlot=3（未激活）必须返回 status=1 且回滚，不改写槽位 0 的 locked。
+    Packet badLockedSlot = dispatchWire(peer, 0xD652, 0, 3, 1);
+    check(badLockedSlot != null && readIntLe(badLockedSlot.body(), 0) == 1, "未激活 lockedSlot=3 返回 status=1");
+    check(scalar(db, "SELECT locked FROM p9_cubes WHERE owner=2 AND slot=0") == -1, "失败回滚保持 locked=-1");
+
+    // 解锁 Force02 后激活槽位 1（锁定已激活槽位 0）成功，聚合属性同时包含两个魔方槽。
+    execSql(db, "INSERT INTO p9_goods(owner,item,n) VALUES (2,'Force_Core',2)");
+    Phase9ForceActivities.unlock(peer, f2);
+    Packet slot1Ok = dispatchWire(peer, 0xD652, 1, 0, 1);
+    check(slot1Ok != null && readIntLe(slot1Ok.body(), 0) == 0, "解锁 Force02 后激活槽位 1 成功");
+    check(Phase9BinaryVerifier.verify(0xD652, slot1Ok.body()), "槽位 1 激活回包格式有效");
+    check(scalar(db, "SELECT cube FROM p9_force WHERE owner=2 AND k=" + f2) == 1, "Force02 绑定槽位 1");
+    Map<String, Double> stats = Phase9ForceActivities.aggregateActiveStats(db, 2L, root);
+    check(Math.abs(stats.getOrDefault("cube.CubeAttack_1", 0.0) - 10.0) < 1e-6, "聚合包含 cube.CubeAttack_1");
+    check(Math.abs(stats.getOrDefault("cube.CubeAttack_2", 0.0) - 10.0) < 1e-6, "聚合包含 cube.CubeAttack_2");
   }
 
   private static byte[] encodeWire(int op, Object... fields) {
