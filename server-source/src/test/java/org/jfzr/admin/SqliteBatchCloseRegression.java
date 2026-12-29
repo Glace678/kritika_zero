@@ -5,9 +5,14 @@
  */
 package org.jfzr.admin;
 
+import java.lang.reflect.Field;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
+import java.sql.SQLException;
+import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
@@ -26,6 +31,9 @@ public final class SqliteBatchCloseRegression {
     checkTwoClosers(folder);
     checkCallback(folder);
     checkWriterRecovery(folder);
+    checkReaderRecovery(folder);
+    checkPostCommitCleanup(folder);
+    checkWorkerFatalNoHang(folder);
     checkBusyRetry(folder);
     checkShutdownDrainAndClosedSubmit(folder);
     Path file = folder.resolve("batch-owner-shutdown.db");
@@ -44,6 +52,9 @@ public final class SqliteBatchCloseRegression {
       case "close" -> checkTwoClosers(folder);
       case "callback" -> checkCallback(folder);
       case "recovery" -> checkWriterRecovery(folder);
+      case "reader-recovery" -> checkReaderRecovery(folder);
+      case "post-commit-cleanup" -> checkPostCommitCleanup(folder);
+      case "worker-fatal" -> checkWorkerFatalNoHang(folder);
       case "busy" -> checkBusyRetry(folder);
       case "drain" -> checkShutdownDrainAndClosedSubmit(folder);
       case "all" -> check(folder);
@@ -463,6 +474,202 @@ public final class SqliteBatchCloseRegression {
         || !"WAL batch engine closed".equals(closedCause.getMessage())
         || engine.errors() != errorsBefore + 1) {
       throw new AssertionError("closed submit did not report expected message or increment errors", closedCause);
+    }
+  }
+
+  private static void checkReaderRecovery(Path folder) throws Exception {
+    Path path = folder.resolve("batch-reader-recovery.db");
+    Connection finalReader;
+    try (Database db = new Database(path.toString())) {
+      try (var engine = new SqliteWriteBatchEngine(db, 5, 1)) {
+        Connection firstReader = engine.read(link -> link);
+        firstReader.close();
+        int probe = engine.read(link -> scalar(link, "SELECT 1"));
+        Connection rebuilt = engine.read(link -> link);
+        if (probe != 1 || rebuilt == firstReader || rebuilt.isClosed()
+            || engine.read(link -> scalar(link, "PRAGMA query_only")) != 1) {
+          throw new AssertionError("closed reader was not rebuilt as query_only connection");
+        }
+        int callbackValue = engine.read(link -> {
+          link.close();
+          return 7;
+        });
+        int afterCallbackProbe = engine.read(link -> scalar(link, "SELECT 1"));
+        finalReader = engine.read(link -> link);
+        if (callbackValue != 7 || afterCallbackProbe != 1 || finalReader == rebuilt
+            || finalReader.isClosed()
+            || engine.read(link -> scalar(link, "PRAGMA query_only")) != 1) {
+          throw new AssertionError("reader closed inside callback was not rebuilt cleanly");
+        }
+      }
+      if (!finalReader.isClosed()) {
+        throw new AssertionError("rebuilt reader lease was not closed on engine shutdown");
+      }
+    } finally {
+      Files.deleteIfExists(path);
+    }
+    System.out.println("WAL_READER_RECOVERY closed reader rebuilt with query_only=ON");
+  }
+
+  private static void checkPostCommitCleanup(Path folder) throws Exception {
+    Path path = folder.resolve("batch-post-commit-cleanup.db");
+    try (Database db = new Database(path.toString());
+        var engine = new SqliteWriteBatchEngine(db, 5, 1)) {
+      engine.write(true, link -> execute(link, "CREATE TABLE post_commit_ok(value INTEGER)"));
+      Connection realWriter = engine.write(true, link -> link);
+      var statementClosed = new AtomicBoolean();
+      var autoCommitState = new AtomicBoolean(false);
+      var rollbackAfterCommit = new AtomicBoolean();
+      var committedSeen = new AtomicBoolean();
+      Connection proxy = wrapPostCommitWriter(
+          realWriter, statementClosed, autoCommitState, committedSeen, rollbackAfterCommit);
+      long commitsBefore = engine.commits();
+      long errorsBefore = engine.errors();
+      setWriterField(engine, proxy);
+      try {
+        int inserted = engine.write(true, link -> execute(link, "INSERT INTO post_commit_ok VALUES(42)"));
+        if (inserted != 1 || !statementClosed.get() || !committedSeen.get()
+            || rollbackAfterCommit.get() || !autoCommitState.get()
+            || engine.commits() != commitsBefore + 1 || engine.errors() != errorsBefore
+            || engine.read(link -> scalar(link, "SELECT sum(value) FROM post_commit_ok")) != 42) {
+          throw new AssertionError("post-commit cleanup failure corrupted batch result or autoCommit");
+        }
+      } finally {
+        setWriterField(engine, realWriter);
+      }
+    } finally {
+      Files.deleteIfExists(path);
+    }
+    System.out.println("WAL_POST_COMMIT_CLEANUP commit preserved, no rollback, autoCommit restored");
+  }
+
+  private static Connection wrapPostCommitWriter(
+      Connection delegate,
+      AtomicBoolean statementClosed,
+      AtomicBoolean autoCommitState,
+      AtomicBoolean committedSeen,
+      AtomicBoolean rollbackAfterCommit) {
+    return (Connection) Proxy.newProxyInstance(
+        Connection.class.getClassLoader(),
+        new Class<?>[] {Connection.class},
+        (proxy, method, args) -> {
+          String name = method.getName();
+          if ("getAutoCommit".equals(name)) {
+            return autoCommitState.get();
+          }
+          if ("setAutoCommit".equals(name)) {
+            autoCommitState.set((Boolean) args[0]);
+            return null;
+          }
+          if ("createStatement".equals(name) && (args == null || args.length == 0)) {
+            Statement realStatement = delegate.createStatement();
+            return wrapPostCommitStatement(
+                realStatement, statementClosed, committedSeen, rollbackAfterCommit);
+          }
+          return invokeUnwrapped(delegate, method, args);
+        });
+  }
+
+  private static Statement wrapPostCommitStatement(
+      Statement delegate,
+      AtomicBoolean statementClosed,
+      AtomicBoolean committedSeen,
+      AtomicBoolean rollbackAfterCommit) {
+    var batchStatement = new AtomicBoolean();
+    return (Statement) Proxy.newProxyInstance(
+        Statement.class.getClassLoader(),
+        new Class<?>[] {Statement.class},
+        (proxy, method, args) -> {
+          String name = method.getName();
+          if ("execute".equals(name) && args != null && args.length == 1 && args[0] instanceof String sql) {
+            if (sql.startsWith("SAVEPOINT")) {
+              batchStatement.set(true);
+            } else if ("COMMIT".equalsIgnoreCase(sql)) {
+              committedSeen.set(true);
+            } else if ("ROLLBACK".equalsIgnoreCase(sql) && committedSeen.get()) {
+              rollbackAfterCommit.set(true);
+            }
+          }
+          if ("close".equals(name) && batchStatement.get()) {
+            statementClosed.set(true);
+            delegate.close();
+            throw new SQLException("simulated post-commit statement close failure");
+          }
+          return invokeUnwrapped(delegate, method, args);
+        });
+  }
+
+  private static void checkWorkerFatalNoHang(Path folder) throws Exception {
+    Path path = folder.resolve("batch-worker-fatal.db");
+    try (Database db = new Database(path.toString())) {
+      var engine = new SqliteWriteBatchEngine(db, 5, 1);
+      Connection realWriter = engine.write(true, link -> link);
+      var armFatal = new AtomicBoolean();
+      Connection fatalWriter = (Connection) Proxy.newProxyInstance(
+          Connection.class.getClassLoader(),
+          new Class<?>[] {Connection.class},
+          (proxy, method, args) -> {
+            if ("isClosed".equals(method.getName()) && armFatal.get()) {
+              throw new AssertionError("simulated fatal writer error");
+            }
+            return invokeUnwrapped(realWriter, method, args);
+          });
+      setWriterField(engine, fatalWriter);
+      try {
+        var started = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var holding = engine.submit(true, link -> {
+          started.countDown();
+          await(release);
+          return 0;
+        });
+        await(started);
+        var trigger = engine.submit(true, link -> {
+          armFatal.set(true);
+          throw new Error("trigger fatal recovery");
+        });
+        var queued1 = engine.submit(false, link -> 1);
+        var queued2 = engine.submit(false, link -> 2);
+        release.countDown();
+        holding.get(5, TimeUnit.SECONDS);
+        Throwable triggerCause = failure(trigger);
+        Throwable queued1Cause = failure(queued1);
+        Throwable queued2Cause = failure(queued2);
+        Throwable afterFatal = failure(engine.submit(true, link -> 3));
+        if (!(triggerCause instanceof AssertionError)
+            || !triggerCause.getMessage().contains("simulated fatal writer error")
+            || queued1Cause != triggerCause
+            || queued2Cause != triggerCause
+            || !(afterFatal instanceof IllegalStateException)
+            || afterFatal.getCause() != triggerCause) {
+          throw new AssertionError("fatal writer loop did not fail all pending and new futures", triggerCause);
+        }
+      } finally {
+        armFatal.set(false);
+        setWriterField(engine, realWriter);
+        engine.close();
+      }
+      if (!realWriter.isClosed()) {
+        throw new AssertionError("writer connection was not closed after fatal loop exit");
+      }
+    } finally {
+      Files.deleteIfExists(path);
+    }
+    System.out.println("WAL_WORKER_FATAL pending and subsequent futures failed without hanging");
+  }
+
+  private static void setWriterField(SqliteWriteBatchEngine engine, Connection value) throws Exception {
+    Field writerField = SqliteWriteBatchEngine.class.getDeclaredField("writer");
+    writerField.setAccessible(true);
+    writerField.set(engine, value);
+  }
+
+  private static Object invokeUnwrapped(
+      Object target, java.lang.reflect.Method method, Object[] args) throws Throwable {
+    try {
+      return method.invoke(target, args);
+    } catch (InvocationTargetException failure) {
+      throw failure.getTargetException();
     }
   }
 }
