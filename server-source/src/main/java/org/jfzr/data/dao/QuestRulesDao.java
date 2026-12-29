@@ -178,6 +178,22 @@ public final class QuestRulesDao {
     public QuestRulesDao.Value reward(String inputKey) {
       return this.root.child(inputKey.equals("ACCEPT") ? "AcceptReward" : "CompleteReward");
     }
+
+    public int repeatCount() {
+      return QuestRulesDao.repeatCount(this.accept(), this.root);
+    }
+  }
+
+  static int repeatCount(QuestRulesDao.Value accept) {
+    return repeatCount(accept, null);
+  }
+
+  static int repeatCount(QuestRulesDao.Value accept, QuestRulesDao.Value root) {
+    String raw = accept.value("RepeatCount");
+    if (raw.isBlank() && root != null) {
+      raw = root.value("RepeatCount");
+    }
+    return raw.isBlank() ? 0 : Integer.parseInt(raw.trim());
   }
 
   public static record Value(

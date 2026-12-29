@@ -180,7 +180,7 @@ final class QuestHistorySnapshot {
   private static Map<String, List<QuestDao.StageObjective>> countersByQuest(Connection db, long character)
       throws SQLException {
     String sql = """
-        SELECT q.quest_id,d.target,MAX(CASE WHEN d.kind='CLEAR' THEN d.remaining_count ELSE 0 END),
+        SELECT q.quest_id,d.target,MAX(CASE WHEN d.kind IN ('CLEAR','CLEAR_ALL_SECTOR') THEN d.remaining_count ELSE 0 END),
                MAX(CASE WHEN d.kind='ENTER' THEN d.remaining_count ELSE 0 END)
           FROM character_quest q JOIN character_quest_counter d
             ON d.character_id=q.character_id AND d.quest_id=(q.quest_id||'')

@@ -174,6 +174,8 @@ final class QuestRequests {
           "\u5c1a\u672a\u5b8c\u6210\u524d\u7f6e\u4efb\u52a1\uff1a" + failureDetail;
       case "QUEST_ALREADY_COMPLETED", "QUEST_CYCLE_COMPLETED" ->
           "\u8be5\u4efb\u52a1\u5df2\u5b8c\u6210\uff0c\u4e0d\u80fd\u91cd\u590d\u63a5\u53d6";
+      case "QUEST_REPEAT_LIMIT" ->
+          "\u8be5\u91cd\u590d\u4efb\u52a1\u5df2\u8fbe\u5230\u53ef\u5b8c\u6210\u6b21\u6570\u4e0a\u9650";
       case "EXCLUSIVE_QUEST_COMPLETED", "EXCLUSIVE_QUEST_ACTIVE" ->
           "\u4e0e\u5f53\u524d\u4efb\u52a1\u4e92\u65a5\uff1a" + failureDetail;
       case "ACCEPT_ITEM_REQUIRED" ->

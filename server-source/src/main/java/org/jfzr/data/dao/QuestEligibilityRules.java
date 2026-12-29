@@ -94,6 +94,9 @@ final class QuestEligibilityRules {
     if ("once".equals(cycle) && hasHistory(db, owner, rule.id())) {
       return "QUEST_ALREADY_COMPLETED";
     }
+    if ("REPEAT".equals(rule.category()) && repeatLimitReached(rule, cycle)) {
+      return "QUEST_REPEAT_LIMIT";
+    }
     String completed = "SELECT COUNT(*) FROM character_quest_reward_event WHERE character_id=?"
         + " AND quest_id=? AND event='COMPLETE' AND cycle=?";
     if (number(db, completed, owner, rule.id(), cycle) > 0) {
@@ -101,6 +104,11 @@ final class QuestEligibilityRules {
     }
     String preceding = questHistoryFailure(db, owner, accept);
     return preceding.isEmpty() ? questRequirementsFailure(db, owner, accept) : preceding;
+  }
+
+  private static boolean repeatLimitReached(QuestRulesDao.Rule rule, String cycle) {
+    int limit = rule.repeatCount();
+    return limit > 0 && Long.parseLong(cycle) >= limit;
   }
 
   static int setting(Connection inputConnection, String settingKey) throws Exception {

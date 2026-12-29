@@ -200,7 +200,7 @@ final class QuestStageProgress {
     }
   }
 
-  void recordStageEvent(Session clientSession, boolean enabled) {
+  void recordStageEvent(Session clientSession, boolean enabled, boolean allSectorsCleared) {
     long characterId = (long) clientSession.characterId();
     Set<String> members = new HashSet<>();
 
@@ -216,7 +216,8 @@ final class QuestStageProgress {
         clientSession.dungeonDifficulty(),
         enabled,
         clientSession.dungeonRunId(),
-        enabled ? clientSession.stageRoom().metrics().questEvidence() : null);
+        enabled ? clientSession.stageRoom().metrics().questEvidence() : null,
+        enabled && allSectorsCleared);
     Set<String> currentMembers = new LinkedHashSet<>();
     PendingStateChanges currentPendingStateChanges =
         this.pendingStateChanges.get(clientSession);

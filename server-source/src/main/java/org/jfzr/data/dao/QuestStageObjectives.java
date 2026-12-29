@@ -15,6 +15,8 @@ import java.util.Set;
 import org.jfzr.feature.WriteTxn;
 
 final class QuestStageObjectives {
+  static final String CLEAR_ALL_SECTOR = "CLEAR_ALL_SECTOR";
+
   static Set<String> recordSuccessfulEnhancement(Connection connection, long owner, long item,
       int oldLevel, int newLevel, List<String> grades) throws SQLException {
     try {
@@ -45,13 +47,19 @@ final class QuestStageObjectives {
         return;
       }
     }
+    if (hasCounter(connection, character, quest, kind, target)) {
+      return;
+    }
+    throw new SQLException("Quest objective counter was not persisted: " + quest + "/" + kind);
+  }
+
+  static boolean hasCounter(Connection connection, long character, String quest, String kind,
+      String target) throws SQLException {
     try (var query = connection.prepareStatement(
         "SELECT 1 FROM character_quest_counter WHERE character_id=? AND quest_id=? AND kind=? AND target=?")) {
       bindCounter(query, character, quest, kind, target);
       try (var rows = query.executeQuery()) {
-        if (!rows.next()) {
-          throw new SQLException("Quest objective counter was not persisted: " + quest + "/" + kind);
-        }
+        return rows.next();
       }
     }
   }
@@ -113,12 +121,18 @@ final class QuestStageObjectives {
 
   static void stageEvent(QuestRuntimeDao owner,
       long stageEventId, String stageEventKey, int stageEventIndex, boolean enabled) {
-    stageEvent(owner, stageEventId, stageEventKey, stageEventIndex, enabled, null, null);
+    stageEvent(owner, stageEventId, stageEventKey, stageEventIndex, enabled, null, null, false);
   }
 
   static void stageEvent(QuestRuntimeDao owner,
       long character, String stage, int wireDifficulty, boolean cleared, String run,
       org.jfzr.balance.RunMetrics.QuestEvidence evidence) {
+    stageEvent(owner, character, stage, wireDifficulty, cleared, run, evidence, false);
+  }
+
+  static void stageEvent(QuestRuntimeDao owner,
+      long character, String stage, int wireDifficulty, boolean cleared, String run,
+      org.jfzr.balance.RunMetrics.QuestEvidence evidence, boolean allSectorsCleared) {
     try (var connection = owner.db.open(); var tx = new WriteTxn(connection)) {
       var quests = new ArrayList<String>();
       QuestActionCoordinator.readAcceptedStageQuests(connection, character, quests);
@@ -130,7 +144,8 @@ final class QuestStageObjectives {
         if (run != null && !run.isBlank() && !recordStageEventOnce(connection, character, run, quest, cleared)) {
           continue;
         }
-        applyVerifiedStageObjectives(connection, character, rule, cleared, evidence, stage, quest);
+        applyVerifiedStageObjectives(
+            connection, character, rule, cleared, allSectorsCleared, evidence, stage, quest);
       }
       tx.commit();
     } catch (Exception failure) {
@@ -142,6 +157,7 @@ final class QuestStageObjectives {
       long stageEventId,
       QuestRulesDao.Rule currentRule,
       boolean enabled,
+      boolean allSectorsCleared,
       org.jfzr.balance.RunMetrics.QuestEvidence evidence,
       String stageEventKey,
       String currentText)
@@ -153,19 +169,29 @@ final class QuestStageObjectives {
           evidence, stageEventKey, currentText);
     }
 
-    try (PreparedStatement currentUpdateCharacterQuestCounter =
-        currentConnection.prepareStatement(
-            "UPDATE character_quest_counter SET remaining_count=MAX(0,remaining_count-1)"
-                + " WHERE character_id=? AND quest_id=? AND kind=? AND target IN (?,?)")) {
-      currentUpdateCharacterQuestCounter.setLong(1, stageEventId);
-      currentUpdateCharacterQuestCounter.setString(2, currentText);
-      currentUpdateCharacterQuestCounter.setString(3, enabled ? "CLEAR" : "ENTER");
-      currentUpdateCharacterQuestCounter.setString(4, stageEventKey);
-      currentUpdateCharacterQuestCounter.setString(5, "*");
-      currentUpdateCharacterQuestCounter.executeUpdate();
+    decrementCounter(
+        currentConnection, stageEventId, currentText, enabled ? "CLEAR" : "ENTER", stageEventKey);
+    if (enabled && allSectorsCleared) {
+      decrementCounter(
+          currentConnection, stageEventId, currentText, CLEAR_ALL_SECTOR, stageEventKey);
     }
 
     QuestActionCoordinator.refresh(currentConnection, stageEventId, currentRule);
+  }
+
+  private static void decrementCounter(Connection connection, long character, String quest,
+      String kind, String stage) throws SQLException {
+    try (PreparedStatement update =
+        connection.prepareStatement(
+            "UPDATE character_quest_counter SET remaining_count=MAX(0,remaining_count-1)"
+                + " WHERE character_id=? AND quest_id=? AND kind=? AND target IN (?,?)")) {
+      update.setLong(1, character);
+      update.setString(2, quest);
+      update.setString(3, kind);
+      update.setString(4, stage);
+      update.setString(5, "*");
+      update.executeUpdate();
+    }
   }
 
   private static void applyPerformanceObjectives(Connection connection, long character,

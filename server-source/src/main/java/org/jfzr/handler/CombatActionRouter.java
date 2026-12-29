@@ -227,8 +227,23 @@ public final class CombatActionRouter {
         return;
       }
     }
-    game.questSync.stageEvent(clientSession, true);
+    game.questSync.stageEvent(clientSession, true, allSectorsCleared(game, clientSession));
     game.stageSettlement.open(clientSession);
+  }
+
+  private static boolean allSectorsCleared(GameHandler game, Session clientSession) {
+    String currentStage = clientSession.currentStage();
+    if (currentStage == null || currentStage.isBlank()) {
+      return false;
+    }
+    List<String> sectors = game.ctx.stageInfos().sectors(currentStage);
+    String currentSector = clientSession.combatSector();
+    return !sectors.isEmpty()
+        && sectors.stream()
+            .allMatch(
+                sectorId ->
+                    sectorId.equals(currentSector)
+                        || clientSession.clearedSectors().contains(currentStage + "/" + sectorId));
   }
 
   static void sendWarpGateOpen(GameHandler game, Session clientSession, String trigger) {
@@ -255,7 +270,7 @@ public final class CombatActionRouter {
                     clientSession
                         .clearedSectors()
                         .contains(currentStage + "/" + sectorId))) {
-      game.questSync.stageEvent(clientSession, true);
+      game.questSync.stageEvent(clientSession, true, true);
     }
 
     log.info(

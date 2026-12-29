@@ -61,7 +61,8 @@ public final class QuestRuntimeDao {
   }
 
   static final Set<String> KNOWN_ACCEPT_FIELDS = Set.of("Classes", "Level", "Items", "Licenses",
-      "PrecedingQuests", "PrecedingQuestsTypeOr", "InacceptableQuests", "InacceptableWhenCompleted");
+      "PrecedingQuests", "PrecedingQuestsTypeOr", "InacceptableQuests", "InacceptableWhenCompleted",
+      "RepeatCount");
 
   public QuestRuntimeDao.Outcome accept(long acceptId, String acceptKey) {
     return QuestActionCoordinator.accept(this, acceptId, acceptKey);
@@ -95,7 +96,15 @@ public final class QuestRuntimeDao {
   public void stageEvent(long stageEventId, String stageEventKey, int stageEventIndex,
       boolean enabled, String run, org.jfzr.balance.RunMetrics.QuestEvidence evidence) {
     QuestStageObjectives.stageEvent(
-        this, stageEventId, stageEventKey, stageEventIndex, enabled, run, evidence);
+        this, stageEventId, stageEventKey, stageEventIndex, enabled, run, evidence, false);
+  }
+
+  public void stageEvent(long stageEventId, String stageEventKey, int stageEventIndex,
+      boolean enabled, String run, org.jfzr.balance.RunMetrics.QuestEvidence evidence,
+      boolean allSectorsCleared) {
+    QuestStageObjectives.stageEvent(
+        this, stageEventId, stageEventKey, stageEventIndex, enabled, run, evidence,
+        allSectorsCleared);
   }
 
   public boolean allowsDifficulty(String allowsDifficultyKey, int allowsDifficultyIndex) {
