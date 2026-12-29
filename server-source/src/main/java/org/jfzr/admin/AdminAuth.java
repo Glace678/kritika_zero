@@ -72,11 +72,24 @@ final class AdminAuth {
     }
   }
 
+  private static boolean hasValidSecretChars(char[] secret) {
+    if (Character.isWhitespace(secret[0]) || Character.isWhitespace(secret[secret.length - 1])) {
+      return false;
+    }
+    for (char c : secret) {
+      if (Character.isISOControl(c)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   AdminAuth(Map<String, char[]> secrets) throws Exception {
     try {
       for (var entry : secrets.entrySet()) {
         var secret = entry.getValue();
         check(secret != null && secret.length >= 18 && secret.length <= 128, "password_18_to_128");
+        check(hasValidSecretChars(secret), "password_invalid_chars");
         var role =
             switch (entry.getKey()) {
               case "admin" -> Role.SUPER_ADMIN;

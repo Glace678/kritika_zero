@@ -212,6 +212,7 @@ public final class AdminControlPlaneRegression {
         }
       }
       var sessions = new SessionManager();
+      verifyInvalidPasswordRejection(db, sessions);
       try (var api = new AdminControlPlane(db, sessions, 0, secrets)) {
         base = URI.create("http://127.0.0.1:" + api.port());
         if (args.length > 0 && args[0].equals("--preview")) {
@@ -242,6 +243,41 @@ public final class AdminControlPlaneRegression {
 
     System.out.println("{\"offlineOnlyAssertions\":" + (assertions - readOnly) + "}");
     System.out.println("{\"httpReadOnlyAssertions\":" + readOnly + ",\"writesEnabled\":false}");
+  }
+
+  private static void verifyInvalidPasswordRejection(Database db, SessionManager sessions)
+      throws Exception {
+    List<String> invalidPasswords =
+        List.of(
+            " ".repeat(20),
+            "ValidPrefix1\r\nValidSuff1",
+            "ValidPrefix12\0ValidSuff1",
+            "ValidPrefix12\tValidSuff1",
+            " ValidPassphrase12345678",
+            "ValidPassphrase12345678 ",
+            " ValidPassphrase123456 ");
+    for (String candidate : invalidPasswords) {
+      char[] raw = candidate.toCharArray();
+      var badSecrets = new HashMap<String, char[]>();
+      badSecrets.put("admin", raw);
+      boolean rejected = false;
+      try (var unused = new AdminControlPlane(db, sessions, 0, badSecrets)) {
+        // Expected constructor rejection.
+      } catch (IllegalArgumentException expected) {
+        rejected = "password_invalid_chars".equals(expected.getMessage());
+      }
+      check(rejected, "invalid password should be rejected");
+      boolean cleared = true;
+      for (char c : raw) {
+        cleared &= (c == '\0');
+      }
+      check(cleared, "rejected password array should be zeroed");
+    }
+    var phraseSecrets = new HashMap<String, char[]>();
+    phraseSecrets.put("admin", "correct horse battery staple".toCharArray());
+    try (var api = new AdminControlPlane(db, sessions, 0, phraseSecrets)) {
+      check(api.port() > 0, "interior-space passphrase accepted");
+    }
   }
 
   private static void verifyPublicAssetsAndAuthentication() throws Exception {
