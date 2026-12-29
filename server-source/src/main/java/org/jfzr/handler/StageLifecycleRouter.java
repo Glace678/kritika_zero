@@ -327,23 +327,15 @@ final class StageLifecycleRouter {
       log.warn("[Game]   进关失败：session 无有效角色（characterId={}）", clientSession.characterId());
       return;
     }
+    if (rejectIfAlreadyEntered(clientSession)) {
+      return;
+    }
 
     GameHandler.EntryRoute entryRoute = RoleSelection.resolveEntryRoute(game, currentCharacter);
     String currentStage = entryRoute.stage();
     String currentSector = entryRoute.sector();
     if (entryRoute.village()) {
-      try {
-        boolean currentState = game.ctx.tutorials().state(currentCharacter.id()).tutorialDone();
-        boolean completeTutorial =
-            currentState || "village".equalsIgnoreCase(System.getProperty("jfzr.entryRoute", "tutorial"));
-        game.ctx.progress().recordVillageEnter(currentCharacter.id(), currentStage, completeTutorial);
-        if (!currentState && completeTutorial) {
-          TutorialProgressSync.publishCompletion(game.ctx, clientSession, currentCharacter.name());
-        }
-      } catch (RuntimeException runtimeException) {
-        log.warn(
-            "[Game]   \u8bb0\u5f55\u8fdb\u6751\u5931\u8d25: {}", runtimeException.getMessage());
-      }
+      recordInitialVillageEnter(game, clientSession, currentCharacter, currentStage);
     }
 
     clientSession.villageEntry(entryRoute.village());
@@ -362,5 +354,46 @@ final class StageLifecycleRouter {
         currentStage,
         currentSector);
     RoleIdentityFrames.sendEnter151IfPending(game, clientSession);
+  }
+
+  private static boolean rejectIfAlreadyEntered(Session clientSession) {
+    String activeStage = clientSession.currentStage();
+    String activeRunId = clientSession.dungeonRunId();
+    boolean hasStage = activeStage != null && !activeStage.isBlank();
+    boolean hasRunId = activeRunId != null && !activeRunId.isBlank();
+    boolean hasTower =
+        clientSession.stageRoom() != null
+            && clientSession.stageRoom().combat() != null
+            && clientSession.stageRoom().combat().hasTower();
+    if (!hasStage && !hasRunId && !hasTower) {
+      return false;
+    }
+    log.warn(
+        "[Game]   拒绝重复 StageEnter(0x67EE)：会话已入场或处于副本态 characterId={} currentStage={} dungeonRunId={} hasTower={}",
+        clientSession.characterId(),
+        activeStage,
+        activeRunId,
+        hasTower);
+    return true;
+  }
+
+  private static void recordInitialVillageEnter(
+      GameHandler game,
+      Session clientSession,
+      CharacterDao.Character currentCharacter,
+      String currentStage) {
+    try {
+      boolean currentState = game.ctx.tutorials().state(currentCharacter.id()).tutorialDone();
+      boolean completeTutorial =
+          currentState
+              || "village".equalsIgnoreCase(System.getProperty("jfzr.entryRoute", "tutorial"));
+      game.ctx.progress().recordVillageEnter(currentCharacter.id(), currentStage, completeTutorial);
+      if (!currentState && completeTutorial) {
+        TutorialProgressSync.publishCompletion(game.ctx, clientSession, currentCharacter.name());
+      }
+    } catch (RuntimeException runtimeException) {
+      log.warn(
+          "[Game]   \u8bb0\u5f55\u8fdb\u6751\u5931\u8d25: {}", runtimeException.getMessage());
+    }
   }
 }
