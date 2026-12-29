@@ -13,7 +13,10 @@ import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.Base64;
 import java.util.HexFormat;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.AccountDao;
@@ -417,6 +420,20 @@ public final class PhaseASecurityRegression {
     }
     String ok = AdminDbConsole.execute(db, "SELECT id, login FROM account WHERE login = 'alice' LIMIT 5");
     check(ok.contains("login=alice") && ok.contains("OK rows=1"), "safe parameterized SELECT succeeded");
+    String selectAll = AdminDbConsole.execute(db, "SELECT * FROM account LIMIT 5");
+    check(selectAll.contains("OK rows="), "SELECT * FROM account succeeded with safe columns");
+    check(selectAll.contains("login=alice"), "SELECT * FROM account returns non-sensitive columns");
+    check(!selectAll.toLowerCase(Locale.ROOT).contains("password_hash"),
+        "SELECT * FROM account excludes password_hash column");
+    for (String hash : queryAccountPasswordHashes(db)) {
+      check(!selectAll.contains(hash), "SELECT * FROM account does not leak password_hash value");
+    }
+    check(AdminDbConsole.execute(db, "SELECT password_hash FROM account LIMIT 5").startsWith("REJECT"),
+        "explicit SELECT password_hash rejected");
+    check(AdminDbConsole.execute(db, "SELECT id, PASSWORD_HASH FROM account LIMIT 5").startsWith("REJECT"),
+        "explicit mixed-case SELECT PASSWORD_HASH rejected");
+    check(AdminDbConsole.execute(db, "SELECT id FROM account WHERE password_hash = 'x' LIMIT 5").startsWith("REJECT"),
+        "WHERE password_hash filter rejected");
     check(queryInt(db, "SELECT COUNT(*) FROM account") >= 1, "account table intact after SQLi attempts");
   }
 
@@ -603,6 +620,22 @@ public final class PhaseASecurityRegression {
     check(Integer.valueOf(1).equals(r3.get("Result")), "0x2184 3rd renew rejected at purchase_limit=2");
     check(queryInt(db, "SELECT cash_point FROM account WHERE id=1") == 1300, "0x2184 deducted 200 total and held on 3rd reject");
     check(dao.loadProgressionLevel(201, "intrusion_shop_renew", 0) == 2, "intrusion_shop_renew capped at 2");
+  }
+
+  private static List<String> queryAccountPasswordHashes(Database db) throws Exception {
+    List<String> hashes = new ArrayList<>();
+    try (Connection conn = db.open();
+        PreparedStatement stmt = conn.prepareStatement("SELECT password_hash FROM account");
+        ResultSet rows = stmt.executeQuery()) {
+      while (rows.next()) {
+        String hash = rows.getString(1);
+        if (hash != null && !hash.isEmpty()) {
+          hashes.add(hash);
+        }
+      }
+    }
+    check(!hashes.isEmpty(), "test DB has seeded account password hashes");
+    return hashes;
   }
 
   private static int queryInt(Database db, String sql) throws Exception {

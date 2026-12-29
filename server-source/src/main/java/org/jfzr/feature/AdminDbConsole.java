@@ -17,9 +17,10 @@ import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
-import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Matcher;
@@ -54,6 +55,8 @@ public final class AdminDbConsole {
           "character_equipment",
           "inventory_tab_map",
           "game_character");
+  private static final Map<String, Set<String>> EXCLUDED_COLUMNS =
+      Map.of("account", Set.of("password_hash"));
 
   private record ParsedQuery(
       String table, List<String> columns, String whereCol, Object whereVal, int limit) {}
@@ -102,13 +105,8 @@ public final class AdminDbConsole {
 
     Files.deleteIfExists(CMD);
     if (!text.isEmpty()) {
-      String currentExecute = execute(database, text);
+      String currentExecute = executeInternal(database, text, "local-file");
       Files.writeString(OUT, currentExecute, StandardCharsets.UTF_8);
-      log.info(
-          "[admin] \u2605\u5df2\u6267\u884c\u547d\u4ee4\uff08{} \u5b57\u7b26\uff09\u21d2"
-              + " \u7ed3\u679c {} \u5b57\u7b26",
-          text.length(),
-          currentExecute.length());
     }
   }
 
@@ -139,7 +137,7 @@ public final class AdminDbConsole {
     }
   }
 
-  private static void appendQueryResult(
+  private static int appendQueryResult(
       PreparedStatement statement, StringBuilder textBuilder) throws SQLException {
     try (ResultSet currentRows = statement.executeQuery()) {
       ResultSetMetaData metadata = currentRows.getMetaData();
@@ -156,15 +154,24 @@ public final class AdminDbConsole {
         textBuilder.append('\n');
       }
       textBuilder.append("OK rows=").append(index).append('\n');
+      return index;
     }
   }
 
   public static String execute(Database database, String rawCommand) throws Exception {
+    return executeInternal(database, rawCommand, "direct");
+  }
+
+  private static String executeInternal(Database database, String rawCommand, String source)
+      throws Exception {
+    String operator = System.getProperty("user.name", "unknown");
     if (database == null || rawCommand == null) {
+      log.info("[admin-audit] source={} operator={} status=REJECT reason=empty_command", source, operator);
       return "REJECT 空命令\n";
     }
     ParsedQuery query = parseAllowedQuery(rawCommand.trim());
     if (query == null) {
+      log.info("[admin-audit] source={} operator={} status=REJECT reason=disallowed_query", source, operator);
       return "REJECT 非白名单只读查询: " + rawCommand.trim() + "\n";
     }
     StringBuilder out = new StringBuilder();
@@ -175,13 +182,25 @@ public final class AdminDbConsole {
       Set<String> validColumns = loadTableColumns(connection, query.table());
       String sql = buildParameterizedSql(query, validColumns);
       if (sql == null) {
+        log.info(
+            "[admin-audit] source={} operator={} status=REJECT table={} reason=invalid_column_or_table",
+            source,
+            operator,
+            query.table());
         return "REJECT 非法列名或表不存在: " + query.table() + "\n";
       }
       try (PreparedStatement statement = connection.prepareStatement(sql)) {
         if (query.whereCol() != null) {
           statement.setObject(1, query.whereVal());
         }
-        appendQueryResult(statement, out);
+        int rowCount = appendQueryResult(statement, out);
+        log.info(
+            "[admin-audit] source={} operator={} status=OK table={} columns=[{}] rows={}",
+            source,
+            operator,
+            query.table(),
+            formatColumnSummary(query, validColumns),
+            rowCount);
       }
     }
     return out.toString();
@@ -253,14 +272,18 @@ public final class AdminDbConsole {
 
   private static Set<String> loadTableColumns(Connection connection, String table)
       throws SQLException {
-    Set<String> cols = new HashSet<>();
+    Set<String> cols = new LinkedHashSet<>();
     if (!ALLOWED_TABLES.contains(table)) {
       return cols;
     }
+    Set<String> excluded = EXCLUDED_COLUMNS.getOrDefault(table, Set.of());
     try (Statement stmt = connection.createStatement();
         ResultSet rows = stmt.executeQuery("PRAGMA table_info(\"" + table + "\")")) {
       while (rows.next()) {
-        cols.add(rows.getString(2).toLowerCase(Locale.ROOT));
+        String col = rows.getString(2).toLowerCase(Locale.ROOT);
+        if (!excluded.contains(col)) {
+          cols.add(col);
+        }
       }
     }
     return cols;
@@ -270,18 +293,13 @@ public final class AdminDbConsole {
     if (validColumns.isEmpty()) {
       return null;
     }
-    String selectExpr;
-    if (query.columns().size() == 1 && "*".equals(query.columns().get(0))) {
-      selectExpr = "*";
-    } else {
-      for (String col : query.columns()) {
-        if (!validColumns.contains(col)) {
-          return null;
-        }
-      }
-      selectExpr = String.join(", ", query.columns());
+    List<String> selectedColumns = resolveSelectedColumns(query, validColumns);
+    if (selectedColumns == null || selectedColumns.isEmpty()) {
+      return null;
     }
-    StringBuilder sql = new StringBuilder("SELECT ").append(selectExpr).append(" FROM \"").append(query.table()).append('"');
+    String selectExpr = quoteIdentifiers(selectedColumns);
+    StringBuilder sql =
+        new StringBuilder("SELECT ").append(selectExpr).append(" FROM \"").append(query.table()).append('"');
     if (query.whereCol() != null) {
       if (!validColumns.contains(query.whereCol())) {
         return null;
@@ -290,5 +308,30 @@ public final class AdminDbConsole {
     }
     sql.append(" LIMIT ").append(query.limit());
     return sql.toString();
+  }
+
+  private static List<String> resolveSelectedColumns(ParsedQuery query, Set<String> validColumns) {
+    if (query.columns().size() == 1 && "*".equals(query.columns().get(0))) {
+      return new ArrayList<>(validColumns);
+    }
+    for (String col : query.columns()) {
+      if (!validColumns.contains(col)) {
+        return null;
+      }
+    }
+    return query.columns();
+  }
+
+  private static String quoteIdentifiers(List<String> columns) {
+    List<String> quoted = new ArrayList<>(columns.size());
+    for (String col : columns) {
+      quoted.add("\"" + col + "\"");
+    }
+    return String.join(", ", quoted);
+  }
+
+  private static String formatColumnSummary(ParsedQuery query, Set<String> validColumns) {
+    List<String> selected = resolveSelectedColumns(query, validColumns);
+    return selected == null ? "" : String.join(",", selected);
   }
 }
