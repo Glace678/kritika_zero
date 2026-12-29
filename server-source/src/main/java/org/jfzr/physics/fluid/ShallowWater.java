@@ -17,6 +17,7 @@ import java.util.Arrays;
 public final class ShallowWater {
     public static final double GRAVITY = 9.81;
     static final double DRY_TOLERANCE = 1e-10;
+    static final double MIN_CELL_SPACING = 1e-3;
     // Symmetric HLL cancels a donor cell's two opposite velocity terms (see PROOF.md).
     private static final double SYMMETRIC_CFL = 0.45;
     private static final double ASYMMETRIC_CFL = 0.225;
@@ -64,8 +65,8 @@ public final class ShallowWater {
 
     public ShallowWater(int width, int height, double dx, double dy, double[] bed, boolean[] activeCells,
             boolean symmetricHll) {
-        if (width < 1 || height < 1 || !Double.isFinite(dx) || !Double.isFinite(dy)
-                || !(dx > 0.0) || !(dy > 0.0) || bed.length != Math.multiplyExact(width, height)) {
+        if (width < 1 || height < 1 || !isValidCellSpacing(dx, dy)
+                || bed.length != Math.multiplyExact(width, height)) {
             throw new IllegalArgumentException("Invalid patch geometry");
         }
         this.width = width;
@@ -330,6 +331,15 @@ public final class ShallowWater {
             throw new IndexOutOfBoundsException("Point outside the water patch");
         }
         return y * width + x;
+    }
+
+    static boolean isValidCellSpacing(double dx, double dy) {
+        if (!Double.isFinite(dx) || !Double.isFinite(dy)
+                || !(dx >= MIN_CELL_SPACING) || !(dy >= MIN_CELL_SPACING)) {
+            return false;
+        }
+        double area = dx * dy;
+        return Double.isFinite(area) && area > 0.0;
     }
 
     private static void requireFinite(double value) {

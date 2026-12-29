@@ -3,6 +3,10 @@
 // 【线程模型与不变量】单线程隔离夹具，断言零未捕获异常、有限速度及明确非法参数拒绝。
 // 【安全修改指南（供人类与轻量 AI 阅读）】仅覆盖边界契约，不改动既有基线回归断言。
 
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
 import org.jfzr.physics.FluidDragModel;
@@ -10,6 +14,8 @@ import org.jfzr.physics.ServerPhysicsWorld;
 import org.jfzr.physics.Vec;
 import org.jfzr.physics.WaterZoneInteractionService;
 import org.jfzr.physics.WaterZoneInteractionService.Zone;
+import org.jfzr.physics.fluid.NavTerrain;
+import org.jfzr.physics.fluid.ShallowWater;
 
 public final class WaterPhysicsBoundaryRegressionTest {
   private static int assertions;
@@ -163,12 +169,130 @@ public final class WaterPhysicsBoundaryRegressionTest {
     check(shoreline.vertices().size() == 4, "shoreline zero depth accepted");
   }
 
-  public static void main(String[] args) {
+  private static String nestedArrays(int depth) {
+    return "[".repeat(depth) + "0" + "]".repeat(depth);
+  }
+
+  private static String nestedObjects(int depth) {
+    return "{\"a\":".repeat(depth) + "0" + "}".repeat(depth);
+  }
+
+  private static List<Zone> loadTempNavJson(String json) throws IOException, SQLException {
+    Path file = Files.createTempFile("water-nav-boundary-", ".json");
+    try {
+      Files.writeString(file, json);
+      return WaterZoneInteractionService.load(file);
+    } finally {
+      Files.deleteIfExists(file);
+    }
+  }
+
+  private static void expectNavJsonSqlFailure(String json, String expectedFragment, String label)
+      throws IOException {
+    assertions++;
+    try {
+      loadTempNavJson(json);
+    } catch (SQLException ex) {
+      if (ex.getMessage() == null || !ex.getMessage().contains(expectedFragment)) {
+        throw new AssertionError(
+            label + ": expected SQLException containing '" + expectedFragment + "' got '"
+                + ex.getMessage() + "'");
+      }
+      return;
+    }
+    throw new AssertionError(label + ": expected SQLException");
+  }
+
+  private static void deepJsonNestingValidation() throws Exception {
+    String shallowJson = "{\"extra\":" + nestedArrays(64) + ",\"zones\":[]}";
+    check(loadTempNavJson(shallowJson).isEmpty(), "64-level nested array unknown field accepted");
+
+    String shallowObjJson = "{\"extra\":" + nestedObjects(64) + ",\"zones\":[]}";
+    check(loadTempNavJson(shallowObjJson).isEmpty(), "64-level nested object unknown field accepted");
+
+    expectNavJsonSqlFailure(
+        "{\"extra\":" + nestedArrays(65) + ",\"zones\":[]}",
+        "json nesting too deep",
+        "65-level nested array rejected as SQLException");
+    expectNavJsonSqlFailure(
+        "{\"extra\":" + nestedObjects(65) + ",\"zones\":[]}",
+        "json nesting too deep",
+        "65-level nested object rejected as SQLException");
+    expectNavJsonSqlFailure(
+        "{\"extra\":" + nestedArrays(12_000) + ",\"zones\":[]}",
+        "json nesting too deep",
+        "12000-level nested array rejected without StackOverflowError");
+  }
+
+  private static Zone spacedRectZone(String map, double dx, double dz) {
+    return new Zone(
+        map,
+        List.of(
+            new Vec(0.0, 0.5, 0.0),
+            new Vec(dx, 0.5, 0.0),
+            new Vec(dx, 0.5, dz),
+            new Vec(0.0, 0.5, dz)),
+        1.0,
+        1.2,
+        0.7);
+  }
+
+  private static void degenerateGridSpacingValidation() {
+    double[] bed = {0.0, 0.0, 0.0, 0.0};
+    expectIllegalArgument(
+        () -> new ShallowWater(2, 2, 1e-200, 1e-200, bed),
+        "Invalid patch geometry",
+        "ShallowWater rejects 1e-200 subnormal area");
+    expectIllegalArgument(
+        () -> new ShallowWater(2, 2, 5e-4, 0.5, bed),
+        "Invalid patch geometry",
+        "ShallowWater rejects dx below 1e-3");
+    expectIllegalArgument(
+        () -> new ShallowWater(2, 2, 0.5, 5e-4, bed),
+        "Invalid patch geometry",
+        "ShallowWater rejects dy below 1e-3");
+    expectIllegalArgument(
+        () -> new ShallowWater(2, 2, 1e200, 1e200, bed),
+        "Invalid patch geometry",
+        "ShallowWater rejects area overflow");
+
+    Zone tinyZone = spacedRectZone("tiny", 1e-200, 1e-200);
+    Zone subMmZone = spacedRectZone("submm", 5e-4, 5e-4);
+    expectIllegalArgument(
+        () -> NavTerrain.fromZones(List.of(tinyZone)),
+        "Malformed rectangular nav-v2 terrain tile",
+        "NavTerrain rejects 1e-200 rectangle");
+    expectIllegalArgument(
+        () -> NavTerrain.fromZones(List.of(subMmZone)),
+        "Malformed rectangular nav-v2 terrain tile",
+        "NavTerrain rejects sub-millimetre rectangle");
+
+    NavTerrain validTerrain = NavTerrain.fromZones(List.of(spacedRectZone("ok", 0.12, 0.12)));
+    check(
+        validTerrain.locateZone(tinyZone, 4, 4).isEmpty(),
+        "NavTerrain.locateZone returns empty for degenerate tile");
+
+    ShallowWater validWater = new ShallowWater(2, 2, 0.12, 0.12, bed);
+    validWater.initializeLake(0.5);
+    double work = validWater.impulse(0, 0, 0.05, 0.0);
+    check(Double.isFinite(work) && work > 0.0, "valid 0.12m patch impulse produces finite work");
+    double dt = validWater.step(0.01);
+    check(Double.isFinite(dt) && dt > 0.0, "valid 0.12m patch steps cleanly");
+
+    ShallowWater minWater = new ShallowWater(2, 2, 1e-3, 1e-3, bed);
+    minWater.initializeLake(0.5);
+    double minWork = minWater.impulse(0, 0, 1e-6, 0.0);
+    check(Double.isFinite(minWork) && minWork > 0.0, "minimum 1e-3m patch impulse finite");
+  }
+
+  public static void main(String[] args) throws Exception {
     microsecondBurstAndJitter();
     monotonicTimestampWraparound();
     extremeDisplacementAtOneNanosecond();
     fluidEnergyValidation();
     zoneDepthValidation();
+    deepJsonNestingValidation();
+    degenerateGridSpacingValidation();
     System.out.println("WaterPhysicsBoundaryRegressionTest PASS assertions=" + assertions);
   }
 }

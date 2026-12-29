@@ -226,7 +226,7 @@ public final class NavTerrain {
                 && northeast.z() == northwest.z() && northwest.x() == southwest.x();
         double dx = northeast.x() - southwest.x();
         double dz = northeast.z() - southwest.z();
-        if (!aligned || !(dx > 0.0) || !(dz > 0.0) || !Double.isFinite(dx) || !Double.isFinite(dz)) {
+        if (!aligned || !ShallowWater.isValidCellSpacing(dx, dz)) {
             return null;
         }
         // The legacy parser exposes depth as Vec.y; convert back to bed elevation after averaging.
