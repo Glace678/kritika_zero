@@ -284,7 +284,7 @@ public final class AdminControlPlane implements AutoCloseable {
     var user = auth.validate(token, addr, headers.getFirst("X-P9-CSRF"), post);
     if (post && path.equals("/api/logout")) {
       auth.logout(token);
-      data.record(user.user(), "logout");
+      data.record(user.user(), user.role(), "logout");
       httpExchange
           .getResponseHeaders()
           .set("Set-Cookie", "P9=; Max-Age=0; Path=/; SameSite=Strict; HttpOnly");
@@ -298,7 +298,7 @@ public final class AdminControlPlane implements AutoCloseable {
     }
     if (post && gm != null && path.equals("/api/gm")) {
       var res = gm.execute(user, body(httpExchange));
-      data.record(user.user(), "gm:" + res.getOrDefault("action", "op"));
+      data.record(user.user(), user.role(), "gm:" + res.getOrDefault("action", "op"));
       reply(httpExchange, 200, res);
       return;
     }
@@ -319,7 +319,7 @@ public final class AdminControlPlane implements AutoCloseable {
         .set(
             "Set-Cookie",
             "P9=" + id.token() + "; Path=/; SameSite=Strict; HttpOnly; Max-Age=1800");
-    data.record(id.profile().user(), "login");
+    data.record(id.profile().user(), id.profile().role(), "login");
     profile(httpExchange, id.profile());
   }
 
@@ -334,7 +334,7 @@ public final class AdminControlPlane implements AutoCloseable {
         var key = lookup.getOrDefault("view", "live");
         var out = data.view(key, lookup, user.role());
         if (!key.equals("live") && !key.equals("audit")) {
-          data.record(user.user(), "view:" + key);
+          data.record(user.user(), user.role(), "view:" + key);
         }
 
         reply(httpExchange, 200, Map.of("rows", out, "at", now(), "view", key));

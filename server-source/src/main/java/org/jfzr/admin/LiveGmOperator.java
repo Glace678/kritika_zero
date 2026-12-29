@@ -17,6 +17,7 @@ import java.util.*;
 import java.util.function.BiConsumer;
 import org.jfzr.data.Database;
 import org.jfzr.fairplay.FairPlayBanStore;
+import org.jfzr.feature.WriteTxn;
 import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
 import org.jfzr.session.SessionManager;
@@ -161,7 +162,7 @@ public final class LiveGmOperator {
     return scalar(connection, "SELECT last_insert_rowid()");
   }
 
-  static boolean verifyAuditChain(Connection connection) throws Exception {
+  public static boolean verifyAuditChain(Connection connection) throws Exception {
     ensureSchema(connection);
     String prev = "0".repeat(64);
     for (var lookup : rows(connection, AUDIT_SELECT + " ORDER BY id")) {
@@ -295,20 +296,58 @@ public final class LiveGmOperator {
 
   public static void grantGmRole(Database db, String account, String role, String grantedBy)
       throws Exception {
-    check(account != null && !account.isBlank() && account.length() <= 64, "gm_account");
+    check(db != null, "gm_db");
+    check(account != null && !account.isBlank() && account.length() <= 64
+        && account.codePoints().noneMatch(Character::isISOControl), "gm_account");
+    check(role != null && !role.isBlank(), "gm_role");
     AdminAuth.Role parsed = AdminAuth.Role.valueOf(role.trim().toUpperCase(Locale.ROOT));
+    check(grantedBy == null || grantedBy.codePoints().noneMatch(Character::isISOControl),
+        "gm_grantor");
     String grantor = (grantedBy == null || grantedBy.isBlank()) ? "system" : grantedBy.trim();
-    try (Connection conn = db.open()) {
-      ensureSchema(conn);
-      update(
-          conn,
-          "INSERT INTO p9_gm_roles(account,role,granted_at,granted_by) VALUES(?,?,?,?) "
-              + "ON CONFLICT(account) DO UPDATE SET role=excluded.role,granted_at=excluded.granted_at,granted_by=excluded.granted_by",
-          account.trim(),
-          parsed.name(),
-          now(),
-          grantor);
+    check(grantor.length() <= 64, "gm_grantor");
+    String trimmedAccount = account.trim();
+    LiveGmOperator op = activeInstance;
+    if (op != null && op.db == db) {
+      op.sql.write(true, conn -> {
+        grantGmRoleInTxn(conn, trimmedAccount, parsed, grantor);
+        return null;
+      });
+      return;
     }
+    try (Connection conn = db.open();
+        WriteTxn tx = WriteTxn.withFiveSecondWait(conn)) {
+      grantGmRoleInTxn(conn, trimmedAccount, parsed, grantor);
+      tx.commit();
+    }
+  }
+
+  private static void grantGmRoleInTxn(
+      Connection conn, String trimmedAccount, AdminAuth.Role parsed, String grantor)
+      throws Exception {
+    ensureSchema(conn);
+    var existing = rows(conn, "SELECT role FROM p9_gm_roles WHERE account=?", trimmedAccount);
+    String beforeRole = existing.isEmpty() ? "NONE" : String.valueOf(existing.getFirst().get("role"));
+    update(conn,
+        "INSERT INTO p9_gm_roles(account,role,granted_at,granted_by) VALUES(?,?,?,?) "
+            + "ON CONFLICT(account) DO UPDATE SET role=excluded.role,granted_at=excluded.granted_at,granted_by=excluded.granted_by",
+        trimmedAccount, parsed.name(), now(), grantor);
+    var grantorLogin = new AdminAuth.Login(grantor, AdminAuth.Role.SUPER_ADMIN, "", now(), "system");
+    appendAudit(conn, grantorLogin, "grant_gm_role", "account:" + trimmedAccount,
+        Map.of("role", beforeRole), Map.of("role", parsed.name(), "grantedBy", grantor), null);
+  }
+
+  void recordConsoleEvent(String actor, AdminAuth.Role role, String action, String target)
+      throws Exception {
+    check(actor != null && !actor.isBlank(), "console_actor");
+    check(role != null, "console_role");
+    check(action != null && !action.isBlank(), "console_action");
+    String safeTarget = target == null ? "" : target;
+    var login = new AdminAuth.Login(actor, role, "", now(), "console");
+    sql.write(true, conn -> {
+      ensureSchema(conn);
+      return appendAudit(
+          conn, login, action, safeTarget, Map.of(), Map.of("source", "console"), null);
+    });
   }
 
   public static Map<String, Object> dispatchInGameGmCommand(Session sender, String rawCommand)
