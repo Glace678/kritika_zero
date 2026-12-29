@@ -41,7 +41,7 @@ public final class TownTravelSync {
     String sector = gameContext.stageInfos().startingSector(village);
     // 落盘成功后才离开旧房间；失败时角色仍可在原处重试。
     gameContext.progress().recordVillageEnter(character.id(), village);
-    resetVillageTravelState(clientSession, village, sector);
+    resetVillageTravelState(gameContext, clientSession, village, sector);
     if (opcode == 59232) {
       gameContext.sendPacket(clientSession, new Packet(58399, new PacketWriter().u32(0L).toByteArray()));
     }
@@ -76,9 +76,12 @@ public final class TownTravelSync {
   }
 
   private static void resetVillageTravelState(
-      Session clientSession, String destinationStage, String startingSector) {
+      GameContext gameContext, Session clientSession, String destinationStage, String startingSector) {
+    String previousRunId = clientSession.dungeonRunId();
+    long previousCharacterId = clientSession.characterId();
     clientSession.pendingVillageReturn(null);
     clientSession.dungeonRunId(null);
+    MonsterLootSync.purgeRunIfChanged(gameContext, previousCharacterId, previousRunId, null);
     clientSession.dungeonRunStartedAtMillis(0L);
     clientSession.villageASent(false);
     clientSession.villageCSent(false);

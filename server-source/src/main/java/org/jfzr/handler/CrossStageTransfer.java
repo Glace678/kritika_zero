@@ -12,6 +12,7 @@ import java.sql.Statement;
 import java.util.UUID;
 import org.jfzr.data.dao.StageInfoDao;
 import org.jfzr.data.dao.StageLicenseDao;
+import org.jfzr.game.MonsterLootSync;
 import org.jfzr.game.StageBusinessFrames;
 import org.jfzr.game.VillageReturnSync;
 import org.jfzr.protocol.CombatHandler;
@@ -202,6 +203,9 @@ final class CrossStageTransfer {
     float[] s = target.spawn();
     session.scenePosition(new float[] {s[0], s[1], s[2]});
     session.sceneDirection(new float[] {s[3], 0.0F, s[4]});
+    String previousRunId = session.dungeonRunId();
+    long previousCharacterId = session.characterId();
+    String nextRunId = toVillage ? null : UUID.randomUUID().toString();
     if (toVillage) {
       session.dungeonRunId(null);
       session.dungeonRunStartedAtMillis(0L);
@@ -209,7 +213,7 @@ final class CrossStageTransfer {
       session.villageCSent(false);
       session.pendingLoadEndBody(null);
     } else {
-      session.dungeonRunId(UUID.randomUUID().toString());
+      session.dungeonRunId(nextRunId);
       session.dungeonRunStartedAtMillis(System.currentTimeMillis());
       session.sectorResetStage(dest.stageId());
       session.loadRound(0);
@@ -220,6 +224,7 @@ final class CrossStageTransfer {
           CombatHandler.buildChangeSectorLoadEnd(
               session.playerSerial(), s[0], s[1], s[2], s[3], 0.0F, s[4]));
     }
+    MonsterLootSync.purgeRunIfChanged(game.ctx, previousCharacterId, previousRunId, nextRunId);
     session.pendingSectorName(dest.sectorId());
   }
 

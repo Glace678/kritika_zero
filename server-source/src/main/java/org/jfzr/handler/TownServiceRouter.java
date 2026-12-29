@@ -191,7 +191,10 @@ final class TownServiceRouter {
       }
     }
 
+    String previousRunId = clientSession.dungeonRunId();
+    long previousCharacterId = clientSession.characterId();
     clientSession.dungeonRunId(null);
+    MonsterLootSync.purgeRunIfChanged(game.ctx, previousCharacterId, previousRunId, null);
     clientSession.dungeonRunStartedAtMillis(0L);
     clientSession.villageEntry(true);
     clientSession.resetQuestActors();

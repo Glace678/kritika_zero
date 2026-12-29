@@ -204,6 +204,52 @@ public final class MonsterLootSync {
         loot.ground((long) session.characterId(), session.dungeonRunId(), session.combatSector()));
   }
 
+  public static void purgeRunIfChanged(
+      GameContext context, long characterId, String previousRunId, String nextRunId) {
+    if (context == null || characterId <= 0L
+        || previousRunId == null || previousRunId.isBlank()
+        || previousRunId.equals(nextRunId)) {
+      return;
+    }
+    try {
+      new MonsterLootDao(context.database()).purgeRun(characterId, previousRunId);
+    } catch (RuntimeException failure) {
+      log.warn("[loot] purge run failed char={} run={}: {}",
+          characterId, previousRunId, failure.getMessage());
+    }
+  }
+
+  public static void purgeCharacterSafely(GameContext context, long characterId) {
+    if (context != null) {
+      purgeCharacterSafely(context.database(), characterId);
+    }
+  }
+
+  public static void purgeCharacterSafely(org.jfzr.data.Database database, long characterId) {
+    if (database == null || characterId <= 0L) {
+      return;
+    }
+    try {
+      new MonsterLootDao(database).purgeCharacter(characterId);
+    } catch (RuntimeException failure) {
+      log.warn("[loot] purge character failed char={}: {}", characterId, failure.getMessage());
+    }
+  }
+
+  public static void purgeExpiredCharactersSafely(org.jfzr.data.Database database) {
+    if (database == null) {
+      return;
+    }
+    try {
+      int deleted = new MonsterLootDao(database).purgeStaleCharacters();
+      if (deleted > 0) {
+        log.info("[loot] purged {} stale character loot rows on startup", deleted);
+      }
+    } catch (RuntimeException failure) {
+      log.warn("[loot] startup purge stale characters failed: {}", failure.getMessage());
+    }
+  }
+
   private static void emit(GameContext context, Session session, List<MonsterLootDao.Ground> ground) {
     var unsent = ground.stream().filter(drop -> !session.lootActorSent(drop.serial())).toList();
     if (unsent.isEmpty()) {

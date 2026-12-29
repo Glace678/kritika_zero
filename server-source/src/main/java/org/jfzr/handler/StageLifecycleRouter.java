@@ -12,6 +12,7 @@ import java.util.concurrent.ThreadLocalRandom;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.StageLicenseDao;
 import org.jfzr.game.DungeonEntry;
+import org.jfzr.game.MonsterLootSync;
 import org.jfzr.game.StageBusinessFrames;
 import org.jfzr.game.StageLicenseSync;
 import org.jfzr.game.TutorialProgressSync;
@@ -79,10 +80,17 @@ final class StageLifecycleRouter {
           boolean reset = prepareStageEntry(game, clientSession, currentStage, request, route);
           if (reset) {
             clientSession.stageRoom().transfers().resetRun(clientSession);
+            String previousRunId = clientSession.dungeonRunId();
+            long previousCharacterId = clientSession.characterId();
+            String nextRunId = clientSession.villageEntry() ? null : UUID.randomUUID().toString();
             if (!clientSession.villageEntry()) {
-              clientSession.dungeonRunId(UUID.randomUUID().toString());
+              clientSession.dungeonRunId(nextRunId);
               clientSession.dungeonRunStartedAtMillis(System.currentTimeMillis());
+            } else {
+              clientSession.dungeonRunId(null);
+              clientSession.dungeonRunStartedAtMillis(0L);
             }
+            MonsterLootSync.purgeRunIfChanged(game.ctx, previousCharacterId, previousRunId, nextRunId);
 
             clientSession.sectorResetStage(clientSession.currentStage());
             clientSession.stageRoom().combat().resetSectorClear();

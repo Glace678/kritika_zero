@@ -123,6 +123,8 @@ final class SessionGatewayRouter {
   }
 
   static void onListPlayers(GameHandler game, Session clientSession, Packet packet) {
+    org.jfzr.game.MonsterLootSync.purgeRunIfChanged(
+        game.ctx, clientSession.characterId(), clientSession.dungeonRunId(), null);
     clientSession.characterId(-1);
     clientSession.equipmentSnapshot(null);
     clientSession.equipmentPublishedRevision(null);
@@ -141,12 +143,14 @@ final class SessionGatewayRouter {
     clientSession.equipmentListRevisions().clear();
     List<CharacterDao.Character> characterList =
         loginId.isEmpty() ? List.of() : game.ctx.characters().listByLogin(loginId);
-    List<CharacterDao.Character> visibleCharacters =
-        characterList.stream()
-            .filter(
-                inputCharacter ->
-                    !game.ctx.characters().isDeleteExpired(loginId, inputCharacter.name()))
-            .toList();
+    List<CharacterDao.Character> visibleCharacters = new java.util.ArrayList<>();
+    for (CharacterDao.Character inputCharacter : characterList) {
+      if (game.ctx.characters().isDeleteExpired(loginId, inputCharacter.name())) {
+        org.jfzr.game.MonsterLootSync.purgeCharacterSafely(game.ctx, inputCharacter.id());
+      } else {
+        visibleCharacters.add(inputCharacter);
+      }
+    }
     log.info(
         "[Game] \u5e93\u4e2d\u89d2\u8272 {} \u4e2a: {}",
         visibleCharacters.size(),
