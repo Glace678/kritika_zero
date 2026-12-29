@@ -465,6 +465,7 @@ public final class LoopG14ZenithPillarsRegression {
           "New token with 0 pity must fail");
       check(svc.listClaimReceipts(reopened, 701L).size() == 1, "Exactly one claim receipt persisted");
     }
+    ReturneeWishlistRegression.verifyAll(dir.resolve("returnee_contract"));
     System.out.println("[PASS] ReturneeWishlist pity persistence & idempotent claim");
   }
 
