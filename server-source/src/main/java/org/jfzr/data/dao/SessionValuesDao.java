@@ -10,12 +10,20 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.time.DayOfWeek;
 import java.time.LocalDate;
+import java.time.LocalTime;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeParseException;
+import java.util.EnumSet;
+import java.util.Locale;
 import org.jfzr.data.Database;
 import org.jfzr.feature.DailyGrants;
 import org.jfzr.feature.WriteTxn;
 
 public final class SessionValuesDao {
+  private static final DateTimeFormatter CLOCK_SEC = DateTimeFormatter.ofPattern("H:mm:ss");
+  private static final DateTimeFormatter CLOCK_MIN = DateTimeFormatter.ofPattern("H:mm");
   private final Database db;
 
   public SessionValuesDao(Database inputDb) {
@@ -203,19 +211,32 @@ public final class SessionValuesDao {
   }
 
   public DyePurchase buyDye(long account, long product) {
+    return buyDye(account, -1L, product);
+  }
+
+  public DyePurchase buyDye(long account, long characterId, long product) {
     try (var connection = db.open(); var write = WriteTxn.withFiveSecondWait(connection)) {
       int before = dyePoints(connection, account);
       int cash = readDyeAccountCash(connection, account);
       var offer = dyeOffer(connection, product);
-      if (offer == null || offer.price < 0 || offer.points <= 0 || cash < offer.price
+      if (offer == null
+          || offer.points <= 0
+          || offer.policy.effectivePrice() <= 0
+          || !InventoryCapacityDao.isDirectPolicyAllowed(
+              connection, offer.policy, account, characterId, product, false)
+          || cash < offer.policy.effectivePrice()
           || (long) before + offer.points > Integer.MAX_VALUE) {
         return new DyePurchase(false, before, before, 0, cash);
       }
+      if (!InventoryCapacityDao.reserveDirectStock(connection, product, offer.policy)) {
+        return new DyePurchase(false, before, before, 0, cash);
+      }
+      int price = offer.policy.effectivePrice();
       int after = Math.addExact(before, offer.points);
-      debitDyeCurrency(connection, account, offer.price, after);
-      recordDyePurchase(connection, account, product, offer, before, after);
+      debitDyeCurrency(connection, account, price, after);
+      recordDyePurchase(connection, account, product, offer.points, price, before, after);
       write.commit();
-      return new DyePurchase(true, before, after, offer.price, cash - offer.price);
+      return new DyePurchase(true, before, after, price, cash - price);
     } catch (SQLException failure) {
       throw new IllegalStateException("Purchase dye points failed", failure);
     }
@@ -233,18 +254,23 @@ public final class SessionValuesDao {
     }
   }
 
-  private record DyeOffer(int points, int price) {}
+  private record DyeOffer(int points, InventoryCapacityDao.DirectPolicy policy) {}
 
   private static DyeOffer dyeOffer(Connection connection, long product) throws SQLException {
-    String sql = """
-        SELECT d.points,CASE WHEN p.discount_price>0 THEN p.discount_price ELSE p.price END
-        FROM dye_point_product d JOIN direct_purchase_product p ON p.oid_product=d.oid_product
-        WHERE d.oid_product=? AND p.enabled=1 AND p.is_cash_usable=1
-        """;
+    var cols = InventoryCapacityDao.tableColumns(connection, "direct_purchase_product");
+    String sql = "SELECT d.points,p.price,p.discount_price,"
+        + InventoryCapacityDao.policySelectColumns(cols)
+        + " FROM dye_point_product d JOIN direct_purchase_product p ON p.oid_product=d.oid_product"
+        + " WHERE d.oid_product=? AND p.enabled=1 AND p.is_cash_usable=1";
     try (var query = connection.prepareStatement(sql)) {
       query.setLong(1, product);
       try (var rows = query.executeQuery()) {
-        return rows.next() ? new DyeOffer(rows.getInt(1), rows.getInt(2)) : null;
+        if (!rows.next()) {
+          return null;
+        }
+        var policy = InventoryCapacityDao.readDirectPolicy(
+            rows, 4, rows.getInt(2), rows.getInt(3), cols.contains("sold_count"));
+        return new DyeOffer(rows.getInt(1), policy);
       }
     }
   }
@@ -265,26 +291,135 @@ public final class SessionValuesDao {
     try (var update = connection.prepareStatement(credit)) {
       update.setLong(1, account);
       update.setInt(2, after);
-      update.executeUpdate();
+      if (update.executeUpdate() != 1) {
+        throw new IllegalStateException("Dye points were not saved");
+      }
     }
   }
 
-  private static void recordDyePurchase(Connection connection, long account, long product,
-      DyeOffer offer, int before, int after) throws SQLException {
+  private static void recordDyePurchase(
+      Connection connection, long account, long product, int points, int price, int before, int after)
+      throws SQLException {
     String sql = "INSERT INTO dye_point_purchase(account_id,oid_product,cash_cost,points_added,old_points,new_points)"
         + " VALUES(?,?,?,?,?,?)";
     try (var insert = connection.prepareStatement(sql)) {
       insert.setLong(1, account);
       insert.setLong(2, product);
-      insert.setInt(3, offer.price);
-      insert.setInt(4, offer.points);
+      insert.setInt(3, price);
+      insert.setInt(4, points);
       insert.setInt(5, before);
       insert.setInt(6, after);
-      insert.executeUpdate();
+      if (insert.executeUpdate() != 1) {
+        throw new IllegalStateException("Dye purchase receipt was not recorded");
+      }
     }
   }
 
   public record DyePurchase(boolean success, int before, int after, int price, int cash) {}
 
   public record Fatigue(int base, int membership, int baseMax, int membershipMax, int spent) {}
+
+  static boolean withinLimitWeek(String raw, DayOfWeek currentDay) {
+    if (raw == null || raw.isBlank()) {
+      return true;
+    }
+    EnumSet<DayOfWeek> allowed = EnumSet.noneOf(DayOfWeek.class);
+    for (String token : raw.trim().split("[,;|/\\s]+")) {
+      if (token.isEmpty() || !addDayToken(allowed, token)) {
+        return false;
+      }
+    }
+    return !allowed.isEmpty() && allowed.contains(currentDay);
+  }
+
+  private static boolean addDayToken(EnumSet<DayOfWeek> target, String token) {
+    int dash = token.indexOf('-');
+    if (dash < 0) {
+      DayOfWeek day = parseDayOfWeek(token);
+      if (day == null) {
+        return false;
+      }
+      target.add(day);
+      return true;
+    }
+    DayOfWeek start = parseDayOfWeek(token.substring(0, dash));
+    DayOfWeek end = parseDayOfWeek(token.substring(dash + 1));
+    if (start == null || end == null) {
+      return false;
+    }
+    DayOfWeek cursor = start;
+    target.add(cursor);
+    while (cursor != end) {
+      cursor = cursor.plus(1);
+      target.add(cursor);
+    }
+    return true;
+  }
+
+  private static DayOfWeek parseDayOfWeek(String raw) {
+    return switch (raw.trim().toUpperCase(Locale.ROOT)) {
+      case "1", "MON", "MONDAY" -> DayOfWeek.MONDAY;
+      case "2", "TUE", "TUES", "TUESDAY" -> DayOfWeek.TUESDAY;
+      case "3", "WED", "WEDNESDAY" -> DayOfWeek.WEDNESDAY;
+      case "4", "THU", "THUR", "THURS", "THURSDAY" -> DayOfWeek.THURSDAY;
+      case "5", "FRI", "FRIDAY" -> DayOfWeek.FRIDAY;
+      case "6", "SAT", "SATURDAY" -> DayOfWeek.SATURDAY;
+      case "0", "7", "SUN", "SUNDAY" -> DayOfWeek.SUNDAY;
+      default -> null;
+    };
+  }
+
+  static boolean withinLimitTime(String raw, LocalTime currentTime) {
+    if (raw == null || raw.isBlank()) {
+      return true;
+    }
+    boolean matched = false;
+    for (String window : raw.trim().split("[,;]+")) {
+      String trimmed = window.trim();
+      if (trimmed.isEmpty()) {
+        return false;
+      }
+      Boolean hit = matchesTimeWindow(trimmed, currentTime);
+      if (hit == null) {
+        return false;
+      }
+      if (hit) {
+        matched = true;
+      }
+    }
+    return matched;
+  }
+
+  private static Boolean matchesTimeWindow(String window, LocalTime currentTime) {
+    int sep = window.indexOf('-');
+    if (sep < 0) {
+      sep = window.indexOf('~');
+    }
+    if (sep <= 0 || sep >= window.length() - 1) {
+      return null;
+    }
+    LocalTime start = parseClockTime(window.substring(0, sep));
+    LocalTime end = parseClockTime(window.substring(sep + 1));
+    if (start == null || end == null) {
+      return null;
+    }
+    if (!start.isAfter(end)) {
+      return !currentTime.isBefore(start) && !currentTime.isAfter(end);
+    }
+    return !currentTime.isBefore(start) || !currentTime.isAfter(end);
+  }
+
+  private static LocalTime parseClockTime(String raw) {
+    String value = raw.trim();
+    if ("24:00".equals(value) || "24:00:00".equals(value)) {
+      return LocalTime.MAX;
+    }
+    try {
+      return value.chars().filter(ch -> ch == ':').count() == 2
+          ? LocalTime.parse(value, CLOCK_SEC)
+          : LocalTime.parse(value, CLOCK_MIN);
+    } catch (DateTimeParseException invalid) {
+      return null;
+    }
+  }
 }

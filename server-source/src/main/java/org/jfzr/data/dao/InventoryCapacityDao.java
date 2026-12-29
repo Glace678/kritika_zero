@@ -7,8 +7,17 @@
 package org.jfzr.data.dao;
 
 import java.sql.Connection;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeParseException;
+import java.util.HashSet;
+import java.util.Locale;
+import java.util.Set;
 import org.jfzr.data.Database;
 import org.jfzr.feature.FeatureConfig;
+import org.jfzr.feature.FeaturePackets;
+import org.jfzr.protocol.RoleProtocolDefaults;
 
 public final class InventoryCapacityDao {
   private final Database db;
@@ -122,7 +131,16 @@ public final class InventoryCapacityDao {
 
   public static record State(int wireLevel, int slots) {}
 
-  private record Offer(int level, long productId, int price, int type, boolean available) {}
+  private record Offer(int level, long productId, int type, boolean available, DirectPolicy policy) {
+    int price() {
+      return policy.effectivePrice();
+    }
+  }
+
+  record DirectPolicy(
+      int price, int discountPrice, int effectivePrice, int usableClass, long salePeriodMicros,
+      String limitWeek, String limitTime, int isBuyableVip, int accountMaxQuantity,
+      int purchaseInterval, int limitProductCount, int soldCount, boolean hasSoldCountColumn) {}
 
   private static int readExpansionCash(Connection connection, long role, long account) throws Exception {
     String sql = "SELECT a.cash_point FROM game_character ch JOIN account a ON a.id=ch.account_id"
@@ -154,9 +172,10 @@ public final class InventoryCapacityDao {
   }
 
   private static Offer nextOffer(Connection connection, int level) throws Exception {
-    String sql = "SELECT e.expand_level,e.oid_product,"
-        + "CASE WHEN p.discount_price>0 THEN p.discount_price ELSE p.price END,"
-        + "p.product_type,p.enabled,p.is_cash_usable FROM inventory_expansion_product e"
+    Set<String> cols = tableColumns(connection, "direct_purchase_product");
+    String sql = "SELECT e.expand_level,e.oid_product,p.price,p.discount_price,p.product_type,"
+        + "p.enabled,p.is_cash_usable," + policySelectColumns(cols)
+        + " FROM inventory_expansion_product e"
         + " LEFT JOIN direct_purchase_product p ON p.oid_product=e.oid_product"
         + " WHERE e.expand_level>? ORDER BY e.expand_level LIMIT 1";
     try (var query = connection.prepareStatement(sql)) {
@@ -165,8 +184,15 @@ public final class InventoryCapacityDao {
         if (!rows.next()) {
           return null;
         }
-        boolean available = rows.getObject(3) != null && rows.getInt(5) == 1 && rows.getInt(6) == 1;
-        return new Offer(rows.getInt(1), rows.getLong(2), rows.getInt(3), rows.getInt(4), available);
+        boolean hasProduct = rows.getObject(3) != null;
+        int price = hasProduct ? rows.getInt(3) : 0;
+        int discountPrice = hasProduct ? rows.getInt(4) : 0;
+        DirectPolicy policy = hasProduct
+            ? readDirectPolicy(rows, 8, price, discountPrice, cols.contains("sold_count"))
+            : null;
+        boolean available = hasProduct && rows.getInt(6) == 1 && rows.getInt(7) == 1
+            && policy.effectivePrice() > 0;
+        return new Offer(rows.getInt(1), rows.getLong(2), rows.getInt(5), available, policy);
       }
     }
   }
@@ -183,11 +209,15 @@ public final class InventoryCapacityDao {
     if (offer == null) {
       return new Purchase("MAXIMUM", false, before, cash, 0);
     }
-    if (!offer.available()) {
+    if (!offer.available()
+        || !isDirectPolicyAllowed(connection, offer.policy(), account, role, offer.productId(), true)) {
       return new Purchase("UNAVAILABLE", false, before, cash, 0);
     }
     if (cash < offer.price()) {
       return new Purchase("NO_CASH", false, before, cash, offer.type());
+    }
+    if (!reserveDirectStock(connection, offer.productId(), offer.policy())) {
+      return new Purchase("UNAVAILABLE", false, before, cash, 0);
     }
     payAndUnlock(connection, role, account, offer);
     writePurchaseReceipts(connection, role, key, offer);
@@ -235,6 +265,185 @@ public final class InventoryCapacityDao {
       request.setInt(3, offer.level());
       if (request.executeUpdate() != 1) {
         throw new IllegalStateException("Inventory expansion request was not recorded");
+      }
+    }
+  }
+
+  static int resolveEffectivePrice(int price, int discountPrice) {
+    if (price <= 0 || discountPrice < 0 || discountPrice > price) {
+      return 0;
+    }
+    return discountPrice > 0 ? discountPrice : price;
+  }
+
+  static Set<String> tableColumns(Connection connection, String table) throws SQLException {
+    Set<String> columns = new HashSet<>();
+    try (var query = connection.createStatement();
+        var rows = query.executeQuery("PRAGMA table_info(" + table + ")")) {
+      while (rows.next()) {
+        columns.add(rows.getString("name").toLowerCase(Locale.ROOT));
+      }
+    }
+    return columns;
+  }
+
+  static String policySelectColumns(Set<String> cols) {
+    return selectCol(cols, "usable_class", "0") + ","
+        + selectCol(cols, "sale_period_micros", "0") + ","
+        + selectCol(cols, "limit_week", "''") + ","
+        + selectCol(cols, "limit_time", "''") + ","
+        + selectCol(cols, "is_buyable_vip", "0") + ","
+        + selectCol(cols, "account_max_quantity", "0") + ","
+        + selectCol(cols, "purchase_interval", "0") + ","
+        + selectCol(cols, "limit_product_count", "0") + ","
+        + selectCol(cols, "sold_count", "0");
+  }
+
+  private static String selectCol(Set<String> cols, String name, String fallback) {
+    return cols.contains(name) ? "p." + name : fallback;
+  }
+
+  static DirectPolicy readDirectPolicy(
+      ResultSet rows, int firstIndex, int price, int discountPrice, boolean hasSoldCount)
+      throws SQLException {
+    return new DirectPolicy(
+        price,
+        discountPrice,
+        resolveEffectivePrice(price, discountPrice),
+        rows.getInt(firstIndex),
+        rows.getLong(firstIndex + 1),
+        rows.getString(firstIndex + 2),
+        rows.getString(firstIndex + 3),
+        rows.getInt(firstIndex + 4),
+        rows.getInt(firstIndex + 5),
+        rows.getInt(firstIndex + 6),
+        rows.getInt(firstIndex + 7),
+        rows.getInt(firstIndex + 8),
+        hasSoldCount);
+  }
+
+  static boolean isDirectPolicyAllowed(
+      Connection connection,
+      DirectPolicy policy,
+      long accountId,
+      long characterId,
+      long oidProduct,
+      boolean expansion)
+      throws SQLException {
+    if (policy == null || policy.effectivePrice() <= 0 || policy.purchaseInterval() != 0
+        || policy.accountMaxQuantity() < 0 || policy.limitProductCount() < 0) {
+      return false;
+    }
+    if (policy.limitProductCount() > 0
+        && (!policy.hasSoldCountColumn() || policy.soldCount() >= policy.limitProductCount())) {
+      return false;
+    }
+    LocalDateTime now = LocalDateTime.now();
+    if (policy.salePeriodMicros() < 0
+        || (policy.salePeriodMicros() > 0
+            && policy.salePeriodMicros() < RoleProtocolDefaults.micros(now))) {
+      return false;
+    }
+    if (!SessionValuesDao.withinLimitWeek(policy.limitWeek(), now.getDayOfWeek())
+        || !SessionValuesDao.withinLimitTime(policy.limitTime(), now.toLocalTime())) {
+      return false;
+    }
+    if (policy.isBuyableVip() != 0 && !hasActiveVip(connection, accountId, now)) {
+      return false;
+    }
+    if (policy.usableClass() != 0
+        && !matchesUsableClass(connection, accountId, characterId, policy.usableClass())) {
+      return false;
+    }
+    return policy.accountMaxQuantity() == 0
+        || withinAccountLimit(connection, accountId, oidProduct, policy.accountMaxQuantity(), expansion);
+  }
+
+  static boolean reserveDirectStock(Connection connection, long oidProduct, DirectPolicy policy)
+      throws SQLException {
+    if (policy.limitProductCount() <= 0) {
+      return true;
+    }
+    if (!policy.hasSoldCountColumn()) {
+      return false;
+    }
+    String sql = "UPDATE direct_purchase_product SET sold_count=sold_count+1"
+        + " WHERE oid_product=? AND sold_count<limit_product_count";
+    try (var update = connection.prepareStatement(sql)) {
+      update.setLong(1, oidProduct);
+      return update.executeUpdate() == 1;
+    }
+  }
+
+  private static boolean hasActiveVip(Connection connection, long accountId, LocalDateTime now)
+      throws SQLException {
+    Set<String> cols = tableColumns(connection, "account_vip");
+    if (cols.isEmpty()) {
+      return false;
+    }
+    String sql = "SELECT "
+        + (cols.contains("vip_step") ? "vip_step" : "0") + ","
+        + (cols.contains("membership_expire") ? "membership_expire" : "''") + ","
+        + (cols.contains("noble_ticket_expire") ? "noble_ticket_expire" : "''")
+        + " FROM account_vip WHERE account_id=?";
+    try (var query = connection.prepareStatement(sql)) {
+      query.setLong(1, accountId);
+      try (var rows = query.executeQuery()) {
+        if (!rows.next()) {
+          return false;
+        }
+        if (rows.getInt(1) > 1) {
+          return true;
+        }
+        return isUnexpired(rows.getString(2), now) || isUnexpired(rows.getString(3), now);
+      }
+    }
+  }
+
+  private static boolean isUnexpired(String raw, LocalDateTime now) {
+    if (raw == null || raw.isBlank()) {
+      return false;
+    }
+    try {
+      LocalDateTime expiry = FeaturePackets.parseExpire(raw);
+      return expiry != null && expiry.isAfter(now);
+    } catch (DateTimeParseException invalidExpiry) {
+      return false;
+    }
+  }
+
+  private static boolean matchesUsableClass(
+      Connection connection, long accountId, long characterId, int usableClass) throws SQLException {
+    if (characterId <= 0) {
+      return false;
+    }
+    Set<String> cols = tableColumns(connection, "game_character");
+    if (!cols.contains("class_id")) {
+      return false;
+    }
+    String sql = "SELECT class_id FROM game_character WHERE id=? AND account_id=?";
+    try (var query = connection.prepareStatement(sql)) {
+      query.setLong(1, characterId);
+      query.setLong(2, accountId);
+      try (var rows = query.executeQuery()) {
+        return rows.next() && rows.getInt(1) == usableClass;
+      }
+    }
+  }
+
+  private static boolean withinAccountLimit(
+      Connection connection, long accountId, long oidProduct, int accountMax, boolean expansion)
+      throws SQLException {
+    String sql = expansion
+        ? "SELECT COUNT(*) FROM inventory_expansion_purchase p"
+            + " JOIN game_character ch ON ch.id=p.character_id"
+            + " WHERE ch.account_id=? AND p.oid_product=?"
+        : "SELECT COUNT(*) FROM dye_point_purchase WHERE account_id=? AND oid_product=?";
+    try (var query = connection.prepareStatement(sql)) {
+      query.setLong(1, accountId);
+      query.setLong(2, oidProduct);
+      try (var rows = query.executeQuery()) {
+        return rows.next() && rows.getInt(1) < accountMax;
       }
     }
   }
