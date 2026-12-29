@@ -59,6 +59,7 @@ CREATE TABLE IF NOT EXISTS game_character (
 );
 
 CREATE INDEX IF NOT EXISTS idx_character_account ON game_character(account_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_character_active_name ON game_character(name) WHERE delete_at IS NULL;
 
 CREATE TABLE IF NOT EXISTS character_skill (
     character_id INTEGER NOT NULL REFERENCES game_character(id) ON DELETE CASCADE,

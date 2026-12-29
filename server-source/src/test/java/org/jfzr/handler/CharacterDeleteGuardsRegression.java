@@ -27,6 +27,10 @@ import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
+import java.sql.SQLException;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 public final class CharacterDeleteGuardsRegression {
   private static final int OP_CREATE_REPLY = 1230;
@@ -57,6 +61,9 @@ public final class CharacterDeleteGuardsRegression {
       Files.deleteIfExists(Path.of(dbPath + "-shm"));
       Files.deleteIfExists(workDir);
     }
+      verifyCrossAccountActiveNameUniqueness(ctx, game);
+      verifyConcurrentCrossAccountCreationRace(ctx);
+          "CHARACTER_DELETE_GUARDS_OK: select-pending, select-expired, delete-expired, restore-expired, create-purge, rolelist-purge, cross-account-unique-name, concurrent-create-race");
   }
 
   private static GameContext openMinimalContext(ServerConfig config) throws Exception {
@@ -343,5 +350,170 @@ public final class CharacterDeleteGuardsRegression {
     if (!condition) {
       throw new AssertionError(reason);
     }
+  }
+
+  private static void verifyCrossAccountActiveNameUniqueness(GameContext ctx, GameHandler game)
+      throws Exception {
+    String loginA = "dup_acc_a";
+    String loginB = "dup_acc_b";
+    String loginC = "dup_acc_c";
+    long accAId = ctx.accounts().findOrCreate(loginA, "").id();
+    long accBId = ctx.accounts().findOrCreate(loginB, "").id();
+    long accCId = ctx.accounts().findOrCreate(loginC, "").id();
+    CharacterDao dao = ctx.characters();
+
+    CharacterDao.Character heroA = dao.create(loginA, 0, "SharedHero", 1, 1, null, null);
+    require(heroA != null, "account A must create SharedHero");
+    require(dao.nameExists("SharedHero"), "global nameExists must see active SharedHero");
+    require(dao.nameExists(loginB, "SharedHero"), "2-arg nameExists must see other account active SharedHero");
+
+    EmbeddedChannel chB = new EmbeddedChannel();
+    EmbeddedChannel chA = new EmbeddedChannel();
+    try {
+      Session sessionB = new Session("dup-b-session", chB, Stage.GAME);
+      sessionB.account(loginB);
+      sessionB.accountId(accBId);
+      int slotB = CharacterLifecycle.availableCreationSlot(game, sessionB, loginB, "SharedHero", 1);
+      require(slotB == -1, "account B availableCreationSlot must reject duplicate active name");
+      List<Packet> createReplies = drainPackets(chB);
+      require(
+          hasExactPayload(createReplies, OP_CREATE_REPLY, CreateReplyBuilder.buildNg(6)),
+          "account B duplicate name must reply OP_CREATE_REPLY with buildNg(6)");
+
+      require(
+          dao.create(accBId, 0, "SharedHero", 1) == null,
+          "CharacterDao.create(long) must reject cross-account duplicate active name");
+      require(
+          dao.create(loginB, 0, "SharedHero", 1, 1, null, null) == null,
+          "CharacterDao.create(login) must reject cross-account duplicate active name");
+      require(
+          countActiveByName(ctx.database(), "SharedHero") == 1,
+          "active SharedHero row count must remain 1");
+      assertRawDuplicateActiveInsertFails(ctx.database(), accBId, "SharedHero");
+
+      // Account A enters 72h delete cooldown -> Account B can create SharedHero -> Account A restore must fail cleanly
+      require(dao.markDeleted(loginA, "SharedHero"), "account A markDeleted must succeed");
+      require(!dao.nameExists("SharedHero"), "pending-delete character must not block active nameExists");
+      CharacterDao.Character heroB = dao.create(loginB, 0, "SharedHero", 1, 1, null, null);
+      require(heroB != null, "account B must be able to create SharedHero while A is pending delete");
+      require(countActiveByName(ctx.database(), "SharedHero") == 1, "active SharedHero count must stay 1");
+
+      Session sessionA = new Session("dup-a-session", chA, Stage.GAME);
+      sessionA.account(loginA);
+      sessionA.accountId(accAId);
+      drainPackets(chA);
+      CharacterLifecycle.onRestorePlayer(game, sessionA, new Packet(0, wstrPacket("SharedHero")));
+      List<Packet> restoreConflictReplies = drainPackets(chA);
+      require(
+          hasReplyCode(restoreConflictReplies, OP_RESTORE_REPLY, 1),
+          "RestorePlayer with active name conflict must reply NG (1)");
+      require(
+          restoreConflictReplies.size() == 1,
+          "RestorePlayer with active name conflict must not push role list");
+      require(
+          rawDeleteAt(ctx.database(), loginA, "SharedHero") != null,
+          "conflicted restore must keep account A delete_at intact");
+
+      // After account B expires and is purged, account A can restore; after A expires and is purged, account C can create
+      String past = LocalDateTime.now().minusHours(2).toString();
+      setDeleteAt(ctx.database(), loginB, "SharedHero", past);
+      require(dao.purgeExpiredByLogin(loginB) == 1, "expired account B character must be purged");
+      require(
+          dao.restore(loginA, "SharedHero"),
+          "CharacterDao.restore must succeed once conflicting active character is purged");
+      require(
+          rawDeleteAt(ctx.database(), loginA, "SharedHero") == null
+              && countActiveByName(ctx.database(), "SharedHero") == 1,
+          "restored account A character must be the single active SharedHero");
+
+      setDeleteAt(ctx.database(), loginA, "SharedHero", past);
+      require(dao.purgeExpiredByLogin(loginA) == 1, "expired account A character must be purged");
+      CharacterDao.Character heroC = dao.create(accCId, 0, "SharedHero", 1);
+      require(heroC != null && countActiveByName(ctx.database(), "SharedHero") == 1,
+          "account C must be able to reuse SharedHero after full purge");
+    } finally {
+      chB.finishAndReleaseAll();
+      chA.finishAndReleaseAll();
+    }
+  }
+
+  private static void verifyConcurrentCrossAccountCreationRace(GameContext ctx) throws Exception {
+    int threads = 6;
+    String[] logins = new String[threads];
+    for (int i = 0; i < threads; i++) {
+      logins[i] = "race_acc_" + i;
+      ctx.accounts().findOrCreate(logins[i], "");
+    }
+    CharacterDao dao = ctx.characters();
+    CyclicBarrier barrier = new CyclicBarrier(threads);
+    AtomicInteger successes = new AtomicInteger();
+    AtomicReference<Throwable> unexpected = new AtomicReference<>();
+    Thread[] workers = new Thread[threads];
+    for (int i = 0; i < threads; i++) {
+      final String login = logins[i];
+      workers[i] =
+          new Thread(
+              () -> {
+                try {
+                  barrier.await();
+                  CharacterDao.Character created =
+                      dao.create(login, 0, "RaceHero", 1, 1, null, null);
+                  if (created != null) {
+                    successes.incrementAndGet();
+                  }
+                } catch (Throwable failure) {
+                  unexpected.compareAndSet(null, failure);
+                }
+              });
+      workers[i].start();
+    }
+    for (Thread worker : workers) {
+      worker.join(10_000L);
+      require(!worker.isAlive(), "concurrent creation worker timed out");
+    }
+    if (unexpected.get() != null) {
+      throw new AssertionError("concurrent creation threw unexpected error", unexpected.get());
+    }
+    require(successes.get() == 1, "exactly 1 concurrent creation must succeed, got " + successes.get());
+    require(
+        countActiveByName(ctx.database(), "RaceHero") == 1,
+        "concurrent creation must leave exactly 1 active RaceHero row");
+  }
+
+  private static boolean hasExactPayload(List<Packet> packets, int opcode, byte[] expected) {
+    for (Packet packet : packets) {
+      if (packet.opcode() == opcode && Arrays.equals(packet.body(), expected)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static int countActiveByName(Database db, String name) throws Exception {
+    try (var conn = db.open();
+        PreparedStatement ps =
+            conn.prepareStatement(
+                "SELECT COUNT(*) FROM game_character WHERE name = ? AND delete_at IS NULL")) {
+      ps.setString(1, name);
+      try (var rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
+    }
+  }
+
+  private static void assertRawDuplicateActiveInsertFails(Database db, long accountId, String name)
+      throws Exception {
+    boolean rejected = false;
+    try (var conn = db.open();
+        PreparedStatement ps =
+            conn.prepareStatement(
+                "INSERT INTO game_character(account_id, slot_index, name) VALUES(?, 0, ?)")) {
+      ps.setLong(1, accountId);
+      ps.setString(2, name);
+      ps.executeUpdate();
+    } catch (SQLException expected) {
+      rejected = true;
+    }
+    require(rejected, "idx_character_active_name must reject raw duplicate active insert");
   }
 }
