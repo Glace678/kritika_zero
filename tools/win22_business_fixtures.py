@@ -48,6 +48,7 @@ def verify(jar, work):
     files.append(source / "org/jfzr/data/dao/StageLicenseRefreshRegression.java")
     files.append(source / "org/jfzr/data/dao/GuildInvitationStorageRegression.java")
     files.append(source / "org/jfzr/data/dao/GuildMigrationStorageCases.java")
+    files.append(source / "org/jfzr/data/dao/DirectPurchaseSeedStorageCases.java")
     files.append(source / "org/jfzr/data/dao/StageDepartureRegression.java")
     files.append(source / "org/jfzr/feature/InventorySlotTypeCases.java")
     # Scene and governance fixtures share one runnable entry; compile the ordinary support class.
