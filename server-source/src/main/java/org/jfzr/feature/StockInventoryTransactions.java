@@ -370,10 +370,43 @@ final class StockInventoryTransactions {
       String grade,
       int stackCount)
       throws SQLException {
+    return grantInventoryItemWithSlotInTx(
+        connection, characterId, itemId, itemRowId, grade, stackCount, 0, 0);
+  }
+
+  static GrantedItem grantInventoryItemWithSlotInTx(
+      Connection connection,
+      int characterId,
+      String itemId,
+      long itemRowId,
+      String grade,
+      int stackCount,
+      int targetTab,
+      int maxPossessionLimit)
+      throws SQLException {
+    int grantCount = Math.max(1, stackCount);
+    if (targetTab < 0) {
+      throw new BusinessRejectionException("Invalid inventory tab: " + targetTab);
+    }
+    if (maxPossessionLimit > 0) {
+      long owned = countOwnedItemInTx(connection, characterId, itemId);
+      long nextOwned;
+      try {
+        nextOwned = Math.addExact(owned, (long) grantCount);
+      } catch (ArithmeticException overflow) {
+        throw new BusinessRejectionException("Possession limit arithmetic overflow");
+      }
+      if (nextOwned > maxPossessionLimit) {
+        throw new BusinessRejectionException(
+            "Possession limit exceeded for item " + itemId + " (limit=" + maxPossessionLimit + ")");
+      }
+    }
     boolean hasTab = StockLedgerRows.hasColumn(connection, "character_inventory", "tab");
-    int capacity = resolveTabCapacityInTx(connection, characterId, 0);
+    int effectiveTab = hasTab ? targetTab : 0;
+    int capacity = resolveTabCapacityInTx(connection, characterId, effectiveTab);
     int freeSlot =
-        nextUnusedSlot(loadUsedSlots(connection, characterId, 0, hasTab, Set.of()), capacity);
+        nextUnusedSlot(
+            loadUsedSlots(connection, characterId, effectiveTab, hasTab, Set.of()), capacity);
     if (freeSlot < 0) {
       throw new BusinessRejectionException("Inventory full for character " + characterId);
     }
@@ -381,12 +414,12 @@ final class StockInventoryTransactions {
     long lo = uid & 0xFFFFFFFFL;
     long hi = (uid >>> 32) & 0xFFFFFFFFL;
     String tabColumn = hasTab ? ",tab" : "";
-    String tabValue = hasTab ? ",0" : "";
+    String tabPlaceholder = hasTab ? ",?" : "";
     String insertSql =
         "INSERT INTO character_inventory "
             + "(character_id, slot_key, slot_index, item_serial, item_serial_hi, item_id, "
             + "item_row_id, grade, durability, stack_count, equipped" + tabColumn + ") "
-            + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 100.0, ?, 0" + tabValue + ")";
+            + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 100.0, ?, 0" + tabPlaceholder + ")";
     try (PreparedStatement insert = connection.prepareStatement(insertSql)) {
       insert.setInt(1, characterId);
       insert.setInt(2, InventoryDao.SLOT_KEY_BASE + freeSlot);
@@ -396,12 +429,29 @@ final class StockInventoryTransactions {
       insert.setString(6, itemId);
       insert.setLong(7, itemRowId);
       insert.setString(8, grade);
-      insert.setInt(9, Math.max(1, stackCount));
+      insert.setInt(9, grantCount);
+      if (hasTab) {
+        insert.setInt(10, effectiveTab);
+      }
       if (insert.executeUpdate() != 1) {
         throw new BusinessRejectionException("Inventory grant was not applied");
       }
     }
-    return new GrantedItem(uid, 0, freeSlot);
+    return new GrantedItem(uid, effectiveTab, freeSlot);
+  }
+
+  private static long countOwnedItemInTx(Connection connection, int characterId, String itemId)
+      throws SQLException {
+    String sql =
+        "SELECT COALESCE(SUM(stack_count), 0) FROM character_inventory "
+            + "WHERE character_id = ? AND item_id = ?";
+    try (PreparedStatement query = connection.prepareStatement(sql)) {
+      query.setInt(1, characterId);
+      query.setString(2, itemId);
+      try (ResultSet rows = query.executeQuery()) {
+        return rows.next() ? rows.getLong(1) : 0L;
+      }
+    }
   }
 
   private static int resolveTabCapacityInTx(Connection connection, int characterId, int tab)
