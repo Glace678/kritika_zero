@@ -186,6 +186,10 @@ public final class PhaseEPvpRaidRegression {
     verifyRaidAuthAndStageGating(dao, wk);
     verifyRaidContributionAndLockoutRejection(dao, wk);
     verifyRaidMemberCapAndLeaderLeave(dao, wk);
+    verifyInProgressLeaderDisconnectTransfersLeader(dao, wk);
+    verifySingleActiveRaidAndCreateLockoutGuard(dao);
+    verifyUnimplementedMemberOpcodeReturnsFailure(dao);
+    verifyUpdateStageStateFailureSuppressesReply(dao, wk);
   }
 
   private static void verifyRaidAuthAndStageGating(P12WaveStateDao dao, String wk) throws Exception {
@@ -236,14 +240,19 @@ public final class PhaseEPvpRaidRegression {
     check(!RaidInstanceService.isLockedOut(dao, 612, "CONTRIB_RAID", wk), "zero dmg not locked");
     check(!RaidInstanceService.isLockedOut(dao, 613, "CONTRIB_RAID", wk), "dead mate not locked");
     int raidA = RaidInstanceService.createRaid(dao, 614, 614L, "L614", "LockA", "LOCK_EDGE", 2);
-    int raidB = RaidInstanceService.createRaid(dao, 614, 614L, "L614", "LockB", "LOCK_EDGE", 2);
+    check(raidA > 0, "raidA created");
     check(RaidInstanceService.startRaid(dao, raidA, 614, wk), "raidA start");
-    check(RaidInstanceService.startRaid(dao, raidB, 614, wk), "raidB start");
     check(RaidInstanceService.advancePhase(dao, raidA, 100) == 2, "raidA phase 2");
-    check(RaidInstanceService.advancePhase(dao, raidB, 100) == 2, "raidB phase 2");
     check(RaidInstanceService.recordMemberDamage(dao, raidA, 614, 500L), "raidA dmg");
-    check(RaidInstanceService.recordMemberDamage(dao, raidB, 614, 500L), "raidB dmg");
     RaidInstanceService.completeRaidClear(dao, raidA, wk, 100L, 10L, "Core");
+    String otherWeek = RaidInstanceService.weekKey(Instant.parse("2026-12-29T12:00:00Z"));
+    int raidB = RaidInstanceService.createRaid(dao, 615, 615L, "L615", "LockB", "LOCK_EDGE", 2);
+    check(raidB > 0, "raidB created by unlocked helper");
+    check(RaidInstanceService.joinRaid(dao, raidB, 614, 614L, "L614", 1, otherWeek),
+        "614 joined raidB under separate week");
+    check(RaidInstanceService.startRaid(dao, raidB, 615, wk), "raidB start");
+    check(RaidInstanceService.advancePhase(dao, raidB, 100) == 2, "raidB phase 2");
+    check(RaidInstanceService.recordMemberDamage(dao, raidB, 614, 500L), "raidB dmg");
     expectReject(() -> RaidInstanceService.completeRaidClear(dao, raidB, wk, 100L, 10L, "Core"),
         "all locked out raid rejected");
     verifyRaidPhaseAndProgress(dao, raidB, "IN_PROGRESS", 2, 100);
@@ -269,6 +278,107 @@ public final class PhaseEPvpRaidRegression {
     verifyRaidLeaderAndState(dao, leaveRaid, 633, "RECRUITING");
     sendMemberAction(dao, 633, RaidInstanceService.OP_LEAVE_RAID);
     verifyRaidLeaderAndState(dao, leaveRaid, 633, "DISBANDED");
+  }
+
+  private static void verifyInProgressLeaderDisconnectTransfersLeader(P12WaveStateDao dao, String wk)
+      throws Exception {
+    int raid = RaidInstanceService.createRaid(dao, 641, 6410L, "L641", "ProgLeadDisc", "PROG_DISC", 2);
+    check(raid > 0, "prog disconnect raid created");
+    check(RaidInstanceService.joinRaid(dao, raid, 642, 6420L, "M642", 2, wk), "642 joined prog raid");
+    check(RaidInstanceService.startRaid(dao, raid, 641, wk), "prog raid started");
+    RaidInstanceService.onDisconnect(dao, 641);
+    verifyRaidLeaderAndState(dao, raid, 642, "IN_PROGRESS");
+    check(queryInt(dao, "SELECT leader_account_id FROM raid_instance WHERE raid_serial=" + raid) == 6420,
+        "in-progress leader account transferred to 6420");
+    check(Boolean.TRUE.equals(sendMemberAction(dao, 642, RaidInstanceService.OP_RAID_FAIL).get("IsSuccess")),
+        "new leader can OP_RAID_FAIL after in-progress leader disconnect");
+    verifyRaidLeaderAndState(dao, raid, 642, "FAILED");
+
+    int residualA = RaidInstanceService.createRaid(dao, 643, 6430L, "L643", "ResA", "RES_R1", 2);
+    int residualB = RaidInstanceService.createRaid(dao, 644, 6440L, "L644", "ResB", "RES_R2", 2);
+    check(residualA > 0 && residualB > 0, "residual raids created");
+    try (Connection conn = dao.database().open(); PreparedStatement ps = conn.prepareStatement(
+        "INSERT INTO raid_member(raid_serial,character_id,account_id,player_name,class_type,level,"
+            + "party_index,is_ready,in_waiting_village,member_state,damage_dealt,joined_at) "
+            + "VALUES(?,643,6430,'L643',1,50,0,0,0,1,0,2)")) {
+      ps.setInt(1, residualB);
+      ps.executeUpdate();
+    }
+    RaidInstanceService.onDisconnect(dao, 643);
+    verifyRaidLeaderAndState(dao, residualA, 643, "DISBANDED");
+    check(queryInt(dao, "SELECT count(*) FROM raid_member WHERE character_id=643") == 0,
+        "single disconnect cleaned all residual active raids");
+    RaidInstanceService.onDisconnect(dao, 644);
+  }
+
+  private static void verifySingleActiveRaidAndCreateLockoutGuard(P12WaveStateDao dao) throws Exception {
+    String currentWk = RaidInstanceService.weekKey(Instant.now());
+    int raid1 = RaidInstanceService.createRaid(dao, 651, 6510L, "L651", "SingleA", "SINGLE_R", 2);
+    check(raid1 > 0, "651 created first raid");
+    check(RaidInstanceService.createRaid(dao, 651, 6510L, "L651", "SingleB", "SINGLE_R2", 2) == 0,
+        "active member cannot create second raid");
+    int raid2 = RaidInstanceService.createRaid(dao, 652, 6520L, "L652", "OtherRaid", "SINGLE_R2", 2);
+    check(raid2 > 0, "652 created separate raid");
+    check(!RaidInstanceService.joinRaid(dao, raid2, 651, 6510L, "L651", 1, currentWk),
+        "active member cannot join another raid");
+    check(RaidInstanceService.startRaid(dao, raid1, 651, currentWk), "raid1 started");
+    check(RaidInstanceService.advancePhase(dao, raid1, 100) == 2, "raid1 phase 2");
+    check(RaidInstanceService.recordMemberDamage(dao, raid1, 651, 500L), "raid1 damage");
+    RaidInstanceService.completeRaidClear(dao, raid1, currentWk, 100L, 10L, "Core");
+    check(RaidInstanceService.createRaid(dao, 651, 6510L, "L651", "LockedAgain", "SINGLE_R", 2) == 0,
+        "locked-out character cannot createRaid for same region this week");
+    int unlockedRegionRaid = RaidInstanceService.createRaid(
+        dao, 651, 6510L, "L651", "UnlockedRegion", "SINGLE_R_OTHER", 2);
+    check(unlockedRegionRaid > 0, "cleared character can createRaid for unlocked region");
+    RaidInstanceService.onDisconnect(dao, 651);
+    RaidInstanceService.onDisconnect(dao, 652);
+  }
+
+  private static void verifyUnimplementedMemberOpcodeReturnsFailure(P12WaveStateDao dao) {
+    int raid = RaidInstanceService.createRaid(dao, 661, 6610L, "L661", "MgmtRaid", "MGMT_R", 2);
+    check(raid > 0, "mgmt raid created");
+    check(Integer.valueOf(1).equals(
+        sendMemberAction(dao, 661, RaidInstanceService.OP_KICK_MEMBER).get("Result")),
+        "unimplemented OP_KICK_MEMBER returns Result=1");
+    check(Integer.valueOf(1).equals(
+        sendMemberAction(dao, 661, RaidInstanceService.OP_CHANGE_LEADER).get("Result")),
+        "unimplemented OP_CHANGE_LEADER returns Result=1");
+    check(Integer.valueOf(1).equals(
+        sendMemberAction(dao, 661, RaidInstanceService.OP_EDIT_RAID).get("Result")),
+        "unimplemented OP_EDIT_RAID returns Result=1");
+    check(Integer.valueOf(0).equals(
+        sendMemberAction(dao, 661, RaidInstanceService.OP_CHANGE_READY).get("Result")),
+        "implemented OP_CHANGE_READY returns Result=0");
+    check(Integer.valueOf(1).equals(
+        sendMemberAction(dao, 669, RaidInstanceService.OP_CHANGE_READY).get("Result")),
+        "no active raid member opcode returns Result=1");
+    check(Integer.valueOf(1).equals(
+        sendMemberAction(dao, 669, RaidInstanceService.OP_KICK_MEMBER).get("Result")),
+        "no active raid unimplemented opcode returns Result=1");
+    RaidInstanceService.onDisconnect(dao, 661);
+  }
+
+  private static void verifyUpdateStageStateFailureSuppressesReply(P12WaveStateDao dao, String wk) {
+    int raid = RaidInstanceService.createRaid(dao, 671, 6710L, "L671", "StageSupp", "SUPP_R", 2);
+    check(raid > 0, "stage suppress raid created");
+    check(RaidInstanceService.joinRaid(dao, raid, 672, 6720L, "M672", 2, wk), "672 joined");
+    check(RaidInstanceService.startRaid(dao, raid, 671, wk), "stage suppress raid started");
+    Map<String, Object> nonLeaderOv = sendMemberAction(dao, 672, RaidInstanceService.OP_UPDATE_STAGE_STATE);
+    check(Integer.valueOf(1).equals(nonLeaderOv.get("Result")),
+        "non-leader OP_UPDATE_STAGE_STATE returns Result=1");
+    check(Boolean.TRUE.equals(nonLeaderOv.get("zenith.suppressUnresolvedReply")),
+        "non-leader OP_UPDATE_STAGE_STATE sets zenith.suppressUnresolvedReply=true");
+    Map<String, Object> noRaidOv = sendMemberAction(dao, 679, RaidInstanceService.OP_UPDATE_STAGE_STATE);
+    check(Integer.valueOf(1).equals(noRaidOv.get("Result"))
+        && Boolean.TRUE.equals(noRaidOv.get("zenith.suppressUnresolvedReply")),
+        "no-active-raid OP_UPDATE_STAGE_STATE suppresses reply");
+    check(RaidInstanceService.advancePhase(dao, raid, 100) == 2, "stage suppress phase 2");
+    Map<String, Object> leaderOkOv = sendMemberAction(dao, 671, RaidInstanceService.OP_UPDATE_STAGE_STATE);
+    check(Integer.valueOf(0).equals(leaderOkOv.get("Result"))
+        && !Boolean.TRUE.equals(leaderOkOv.get("zenith.suppressUnresolvedReply")),
+        "valid leader OP_UPDATE_STAGE_STATE returns Result=0 without suppression");
+    RaidInstanceService.onDisconnect(dao, 671);
+    RaidInstanceService.onDisconnect(dao, 672);
   }
 
   private static void verifyRaidPhaseAndProgress(

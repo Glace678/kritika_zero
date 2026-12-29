@@ -82,6 +82,23 @@ final class RaidInstanceStore {
     }
   }
 
+  static List<Integer> findActiveRaids(Connection conn, int characterId) throws SQLException {
+    List<Integer> raids = new ArrayList<>();
+    String sql = "SELECT r.raid_serial FROM raid_instance r "
+        + "JOIN raid_member m ON m.raid_serial=r.raid_serial "
+        + "WHERE m.character_id=? AND r.state IN ('RECRUITING','IN_PROGRESS') "
+        + "ORDER BY r.raid_serial ASC";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          raids.add(rs.getInt(1));
+        }
+      }
+    }
+    return raids;
+  }
+
   static List<Integer> loadContributingMemberIds(Connection conn, int raidSerial) throws SQLException {
     List<Integer> ids = new ArrayList<>();
     String sql = "SELECT character_id FROM raid_member "
@@ -361,7 +378,8 @@ final class RaidInstanceStore {
   }
 
   static NextLeader findNextMember(Connection conn, int raidSerial) throws SQLException {
-    String sql = "SELECT character_id, account_id FROM raid_member WHERE raid_serial=? ORDER BY character_id ASC LIMIT 1";
+    String sql = "SELECT character_id, account_id FROM raid_member "
+        + "WHERE raid_serial=? ORDER BY joined_at ASC, character_id ASC LIMIT 1";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, raidSerial);
       try (ResultSet rs = ps.executeQuery()) {

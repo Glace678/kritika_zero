@@ -95,6 +95,10 @@ public final class RaidInstanceService {
     int phases = Math.max(1, maxPhases);
     return dao.runAtomic(true, conn -> {
       RaidInstanceStore.ensureSchema(conn);
+      if (RaidInstanceStore.findActiveRaid(conn, leaderId) > 0
+          || RaidInstanceStore.isLockedOut(conn, leaderId, regionId, weekKey(Instant.now()))) {
+        return 0;
+      }
       long now = System.currentTimeMillis();
       String sql = "INSERT INTO raid_instance(title,region_id,leader_id,leader_account_id,"
           + "state,current_phase,max_phases,is_recruit,progress_point,created_at,updated_at) "
@@ -133,6 +137,9 @@ public final class RaidInstanceService {
       }
       if (RaidInstanceStore.isMember(conn, raidSerial, characterId)) {
         return true;
+      }
+      if (RaidInstanceStore.findActiveRaid(conn, characterId) > 0) {
+        return false;
       }
       if (RaidInstanceStore.countMembers(conn, raidSerial) >= MAX_RAID_MEMBERS) {
         return false;
@@ -382,13 +389,14 @@ public final class RaidInstanceService {
       handleLifecycleOpcode(dao, characterId, op, overrides);
       return;
     }
+    boolean[] applied = {false};
     int active = dao.runAtomic(true, conn -> {
       if (!hasRaidTable(conn)) {
         return 0;
       }
       int raidSerial = RaidInstanceStore.findActiveRaid(conn, characterId);
       if (raidSerial > 0) {
-        applyMemberEditAtomic(conn, raidSerial, characterId, op);
+        applied[0] = applyMemberEditAtomic(conn, raidSerial, characterId, op);
       }
       return raidSerial;
     });
@@ -397,7 +405,7 @@ public final class RaidInstanceService {
     overrides.put("PlayerId", account);
     overrides.put("OidPlayer", (long) Math.max(0, characterId));
     overrides.put("OidAccount", accountId);
-    overrides.put("Result", 0);
+    overrides.put("Result", active > 0 && applied[0] ? 0 : 1);
   }
 
   private static void handleLifecycleOpcode(
@@ -425,6 +433,9 @@ public final class RaidInstanceService {
       return;
     }
     overrides.put("Result", ok ? 0 : 1);
+    if (op == OP_UPDATE_STAGE_STATE && !ok) {
+      overrides.put("zenith.suppressUnresolvedReply", true);
+    }
   }
 
   public static void onDisconnect(P12WaveStateDao dao, int characterId) {
@@ -447,15 +458,22 @@ public final class RaidInstanceService {
     if (!PvpMatchService.hasTable(conn, "raid_member")) {
       return;
     }
-    int raidSerial = RaidInstanceStore.findActiveRaid(conn, characterId);
-    if (raidSerial <= 0) {
+    List<Integer> activeRaids = RaidInstanceStore.findActiveRaids(conn, characterId);
+    if (activeRaids.isEmpty()) {
       return;
     }
+    long now = System.currentTimeMillis();
+    for (int raidSerial : activeRaids) {
+      onDisconnectRaidAtomic(conn, raidSerial, characterId, now);
+    }
+  }
+
+  private static void onDisconnectRaidAtomic(
+      Connection conn, int raidSerial, int characterId, long now) throws SQLException {
     RaidInstanceStore.RaidStateInfo info = RaidInstanceStore.loadRaidStateInfo(conn, raidSerial);
     if (info == null) {
       return;
     }
-    long now = System.currentTimeMillis();
     if ("RECRUITING".equals(info.state())) {
       RaidInstanceStore.removeMember(conn, raidSerial, characterId);
       RaidInstanceStore.NextLeader next = RaidInstanceStore.findNextMember(conn, raidSerial);
@@ -468,26 +486,30 @@ public final class RaidInstanceService {
     }
     if ("IN_PROGRESS".equals(info.state())) {
       RaidInstanceStore.removeMember(conn, raidSerial, characterId);
-      if (RaidInstanceStore.findNextMember(conn, raidSerial) == null) {
+      RaidInstanceStore.NextLeader next = RaidInstanceStore.findNextMember(conn, raidSerial);
+      if (next == null) {
         RaidInstanceStore.failRaidInTx(conn, raidSerial, now);
+      } else if (info.leaderId() == characterId) {
+        RaidInstanceStore.transferLeader(conn, raidSerial, next, now);
       }
     }
   }
 
-
-  private static void applyMemberEditAtomic(Connection conn, int active, int characterId, int op)
+  private static boolean applyMemberEditAtomic(Connection conn, int active, int characterId, int op)
       throws SQLException {
     if (op == OP_LEAVE_RAID) {
       RaidInstanceStore.leaveRaidAndSyncLeader(conn, active, characterId, System.currentTimeMillis());
-      return;
+      return true;
     }
     if (op == OP_CHANGE_READY) {
       RaidInstanceStore.updateMemberFlag(conn, "is_ready", active, characterId, true);
-      return;
+      return true;
     }
     if (op == OP_JOIN_WAITING || op == OP_LEAVE_WAITING) {
       RaidInstanceStore.updateMemberFlag(
           conn, "in_waiting_village", active, characterId, op == OP_JOIN_WAITING);
+      return true;
     }
+    return false;
   }
 }
