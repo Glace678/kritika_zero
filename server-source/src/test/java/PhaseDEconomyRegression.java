@@ -57,6 +57,7 @@ public final class PhaseDEconomyRegression {
       testCrossPlayerMailAndFullBagRollback(db);
       testAuctionFullCategoriesAndAccounting(db);
       testAuctionExpiryViaMail(db);
+      testTradeUidCollisionSelfHealingAndRecoveryIsolation();
     }
     System.out.println("PASS PhaseDEconomyRegression checks=" + checks);
   }
@@ -435,5 +436,152 @@ public final class PhaseDEconomyRegression {
     mail.claimDetailed(3L, carolMails.getFirst().message().id());
     check(scalar(db, "SELECT gold FROM game_character WHERE id=3") == c3 - 200L, "Carol paid winning bid");
     check(scalar(db, "SELECT stack_count FROM character_inventory WHERE character_id=3 AND item_id='Material_Ore_01'") == 2L, "Carol received won stack");
+  }
+
+  private static void testTradeUidCollisionSelfHealingAndRecoveryIsolation() throws Exception {
+    testProbe2CollisionSettle();
+    testProbe2CollisionCancel();
+    testProbe2CollisionCrashRecoveryAndIsolation();
+  }
+
+  private static Database openProbe2Db(Path dbPath) throws Exception {
+    Database db = new Database(dbPath.toString(), SoloBalance.VANILLA);
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("CREATE TABLE game_character (id INTEGER PRIMARY KEY, name TEXT, gold INTEGER, dia INTEGER, level INTEGER DEFAULT 1, delete_at TEXT)");
+      st.execute("CREATE TABLE inventory_tab_map (tab_value INTEGER PRIMARY KEY, code TEXT, scope TEXT)");
+      st.execute("INSERT INTO inventory_tab_map VALUES (0,'EQUIPMENT_TAB','ROLE'),(1,'CONSUME_TAB','ROLE'),(2,'QUEST_TAB','ROLE'),(3,'MATERIAL_TAB','ROLE'),(4,'AVATAR_TAB','ROLE')");
+      st.execute("CREATE TABLE character_inventory_expansion (character_id INTEGER PRIMARY KEY, paid_expand_level INTEGER DEFAULT 0)");
+      st.execute("CREATE TABLE InventoryExtendLevelInfo (src_file TEXT, ExpandLevel INTEGER, SlotSize INTEGER, CashInventoryNumber INTEGER)");
+      st.execute("INSERT INTO InventoryExtendLevelInfo VALUES ('GeneralInfo_CN.xml', 1, 32, 0)");
+      st.execute("CREATE TABLE character_inventory (id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER, slot_key INTEGER, slot_index INTEGER, item_serial INTEGER, item_serial_hi INTEGER DEFAULT 0, item_id TEXT, item_row_id INTEGER, grade TEXT, durability REAL, stack_count INTEGER, equipped INTEGER DEFAULT 0, tab INTEGER, enhance_level INTEGER DEFAULT 0, option_choice TEXT, expire_time TEXT)");
+      st.execute("CREATE TABLE ItemInfo (row_id INTEGER PRIMARY KEY, Id TEXT, BindType TEXT, InventoryTab TEXT, MarketCategory TEXT, ItemLevel INTEGER DEFAULT 10, Grade TEXT DEFAULT 'RARE', MaxStackCount INTEGER DEFAULT 1, MaxPossessionLimit INTEGER DEFAULT 0, EquipInfo_MaxDurability REAL DEFAULT 100)");
+      st.execute("INSERT INTO game_character(id,name,gold,dia,level) VALUES (1,'Alice',5000,1000,60),(2,'Bob',5000,1000,60),(3,'Carol',5000,1000,60)");
+      st.execute("INSERT INTO ItemInfo(row_id,Id,BindType,InventoryTab,MarketCategory,ItemLevel,Grade,MaxStackCount) VALUES "
+          + "(10,'Equip_Blade_01','NONE','EQUIPMENT_TAB','010101',60,'RARE',1),"
+          + "(14,'Bound_Sword_01','BIND_ON_PICKUP','EQUIPMENT_TAB','010101',60,'RARE',1)");
+      // Seed baseline max item_serial=1000 so Alice's RewardInventory.give receives item_serial=1001.
+      st.execute("INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab) "
+          + "VALUES (2,1,0,1000,0,'Bound_Sword_01',14,'RARE',100.0,1,0,0)");
+    }
+    TradeTransactionService.installSchema(db);
+    return db;
+  }
+
+  private static String setupProbe2Collision(Database db, TradeTransactionService svc) throws Exception {
+    try (Connection conn = db.open()) {
+      RewardInventory.give(conn, 1L, "Equip_Blade_01", 1);
+    }
+    check(scalar(db, "SELECT item_serial FROM character_inventory WHERE character_id=1 AND item_id='Equip_Blade_01'") == 1001L,
+        "probe2 Alice reward gets item_serial=1001");
+    assertProbe2Conservation(db, 15000L, 3000L, 0L, 2L, "before escrow");
+
+    var open = svc.beginOpenTrade(1L, 2L, "Bob");
+    String tradeId = open.tradeId();
+    var esc = svc.putItem(1L, tradeId, 0, 0, 1, 1001L);
+    check(esc.itemUid() == 1001L && esc.originUid() == 1001L, "probe2 Alice escrows 1001");
+    svc.putCurrency(1L, tradeId, "GOLD", 500L);
+    assertProbe2Conservation(db, 15000L, 3000L, 0L, 2L, "after escrow");
+
+    try (Connection conn = db.open()) {
+      RewardInventory.give(conn, 3L, "Equip_Blade_01", 1);
+    }
+    check(scalar(db, "SELECT item_serial FROM character_inventory WHERE character_id=3 AND item_id='Equip_Blade_01'") == 1001L,
+        "probe2 Carol reward collides on item_serial=1001");
+    assertProbe2Conservation(db, 15000L, 3000L, 0L, 3L, "after Carol collision");
+    return tradeId;
+  }
+
+  private static void assertProbe2Conservation(
+      Database db, long initGold, long initDia, long diaFee, long expectedItems, String stage)
+      throws Exception {
+    long totalGold = scalar(db, "SELECT COALESCE(SUM(gold),0) FROM game_character")
+        + scalar(db, "SELECT COALESCE(SUM(amount),0) FROM trade_escrow_currency WHERE asset='GOLD' AND state='HELD'");
+    long totalDia = scalar(db, "SELECT COALESCE(SUM(dia),0) FROM game_character")
+        + scalar(db, "SELECT COALESCE(SUM(amount),0) FROM trade_escrow_currency WHERE asset='DIA' AND state='HELD'")
+        + diaFee;
+    long totalItems = scalar(db, "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory")
+        + scalar(db, "SELECT COALESCE(SUM(stack_count),0) FROM trade_escrow_items WHERE state='HELD'");
+    long rowCount = scalar(db, "SELECT COUNT(*) FROM character_inventory");
+    long distinctUid = scalar(db,
+        "SELECT COUNT(DISTINCT COALESCE(NULLIF(((COALESCE(item_serial_hi,0)<<32)|(item_serial&4294967295)),0),id)) FROM character_inventory");
+    check(totalGold == initGold, "probe2 gold conserved " + stage);
+    check(totalDia == initDia, "probe2 dia conserved " + stage);
+    check(totalItems == expectedItems, "probe2 items conserved " + stage);
+    check(distinctUid == rowCount, "probe2 inventory UIDs strictly unique " + stage);
+  }
+
+  private static void testProbe2CollisionSettle() throws Exception {
+    Path dir = Files.createTempDirectory("jfzr-probe2-settle-");
+    try (Database db = openProbe2Db(dir.resolve("settle.db"))) {
+      var svc = new TradeTransactionService(db);
+      String tradeId = setupProbe2Collision(db, svc);
+      svc.firstConfirm(1L, tradeId);
+      var res = svc.secondConfirmAndSettle(2L, tradeId);
+      check("COMMITTED".equals(res.status()) && res.itemsMovedToPartner() == 1, "probe2 collision settle committed");
+      check(res.initiatorGoldAfter() == 4500L && res.partnerGoldAfter() == 5500L, "probe2 settle gold moved");
+      check(scalar(db, "SELECT item_serial_hi FROM character_inventory WHERE character_id=2 AND item_id='Equip_Blade_01'") == 0x50000000L,
+          "probe2 Bob received high-segment UID");
+      check(scalar(db, "SELECT COUNT(*) FROM character_inventory WHERE character_id=3 AND item_serial=1001 AND item_serial_hi=0") == 1L,
+          "probe2 Carol 1001 untouched on settle");
+      check(scalar(db, "SELECT origin_uid FROM trade_escrow_items WHERE trade_id='" + tradeId + "'") == 1001L,
+          "probe2 settle origin_uid preserved");
+      check(scalar(db, "SELECT COUNT(*) FROM trade_escrow_items WHERE state='HELD'") == 0L
+          && scalar(db, "SELECT COUNT(*) FROM trade_escrow_currency WHERE state='HELD'") == 0L,
+          "probe2 settle held escrow cleared");
+      assertProbe2Conservation(db, 15000L, 3000L, res.diaFee(), 3L, "after settle");
+    }
+  }
+
+  private static void testProbe2CollisionCancel() throws Exception {
+    Path dir = Files.createTempDirectory("jfzr-probe2-cancel-");
+    try (Database db = openProbe2Db(dir.resolve("cancel.db"))) {
+      var svc = new TradeTransactionService(db);
+      String tradeId = setupProbe2Collision(db, svc);
+      var cancelled = svc.cancelTrade(1L, tradeId);
+      check("ROLLED_BACK".equals(cancelled.status()), "probe2 collision cancel rolled back");
+      check(gold(db, 1L) == 5000L, "probe2 cancel Alice gold returned");
+      check(scalar(db, "SELECT item_serial_hi FROM character_inventory WHERE character_id=1 AND item_id='Equip_Blade_01'") == 0x50000000L,
+          "probe2 Alice received reallocated high-segment UID on cancel");
+      check(scalar(db, "SELECT COUNT(*) FROM character_inventory WHERE character_id=3 AND item_serial=1001 AND item_serial_hi=0") == 1L,
+          "probe2 Carol 1001 untouched on cancel");
+      check(scalar(db, "SELECT origin_uid FROM trade_escrow_items WHERE trade_id='" + tradeId + "'") == 1001L,
+          "probe2 cancel origin_uid preserved");
+      check(scalar(db, "SELECT COUNT(*) FROM trade_escrow_items WHERE state='HELD'") == 0L
+          && scalar(db, "SELECT COUNT(*) FROM trade_escrow_currency WHERE state='HELD'") == 0L,
+          "probe2 cancel held escrow cleared");
+      assertProbe2Conservation(db, 15000L, 3000L, 0L, 3L, "after cancel");
+    }
+  }
+
+  private static void testProbe2CollisionCrashRecoveryAndIsolation() throws Exception {
+    Path dir = Files.createTempDirectory("jfzr-probe2-recover-");
+    try (Database db = openProbe2Db(dir.resolve("recover.db"))) {
+      var svc = new TradeTransactionService(db);
+      String tradeId = setupProbe2Collision(db, svc);
+      // Inject a separate corrupted pending session to verify per-session isolation during startup recovery.
+      exec(db, "INSERT INTO trade_sessions(trade_id,initiator_id,partner_id,target_name,status,first_confirmer_id,version,created_at,updated_at) "
+          + "VALUES('tr-corrupt-1',999999,2,'Bob','OPEN',0,0,1,1)");
+      exec(db, "INSERT INTO trade_escrow_currency(trade_id,owner_id,asset,amount,state) "
+          + "VALUES('tr-corrupt-1',999999,'GOLD',100,'HELD')");
+      var rec = TradeTransactionService.recoverPendingEscrows(db);
+      check(rec.sessionsRolledBack() == 1 && rec.itemsReturned() == 1
+          && rec.goldReturned() == 500L && rec.diaReturned() == 0L,
+          "probe2 crash recovery isolated corrupted session and recovered valid colliding trade");
+      check("ROLLED_BACK".equals(svc.getSession(tradeId).status()), "probe2 recovered trade rolled back");
+      check("OPEN".equals(svc.getSession("tr-corrupt-1").status()), "corrupted session skipped without crashing");
+      check(gold(db, 1L) == 5000L, "probe2 recovery Alice gold returned");
+      check(scalar(db, "SELECT item_serial_hi FROM character_inventory WHERE character_id=1 AND item_id='Equip_Blade_01'") == 0x50000000L,
+          "probe2 Alice received reallocated high-segment UID on crash recovery");
+      check(scalar(db, "SELECT COUNT(*) FROM character_inventory WHERE character_id=3 AND item_serial=1001 AND item_serial_hi=0") == 1L,
+          "probe2 Carol 1001 untouched on crash recovery");
+      check(scalar(db, "SELECT origin_uid FROM trade_escrow_items WHERE trade_id='" + tradeId + "'") == 1001L,
+          "probe2 recovery origin_uid preserved");
+      check(scalar(db, "SELECT COUNT(*) FROM trade_escrow_items WHERE trade_id='" + tradeId + "' AND state='HELD'") == 0L
+          && scalar(db, "SELECT COUNT(*) FROM trade_escrow_currency WHERE trade_id='" + tradeId + "' AND state='HELD'") == 0L,
+          "probe2 recovery held escrow cleared");
+      // Remove synthetic corrupted row before verifying Alice/Bob/Carol global conservation.
+      exec(db, "DELETE FROM trade_escrow_currency WHERE trade_id='tr-corrupt-1'");
+      assertProbe2Conservation(db, 15000L, 3000L, 0L, 3L, "after crash recovery");
+    }
   }
 }

@@ -18,8 +18,11 @@ import org.jfzr.data.dao.InventoryCapacityDao;
 import org.jfzr.data.dao.InventoryDao;
 import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.util.SlotKey;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 public final class TradeModels {
+  private static final Logger log = LoggerFactory.getLogger(TradeModels.class);
   private static final Set<String> TRADABLE_BINDS = Set.of("NONE", "BIND_ON_EQUIP");
   private static final long SPLIT_UID_BASE = 0x5000000000000001L;
   private static final int BUSY_RETRY_LIMIT = 25;
@@ -194,6 +197,42 @@ public final class TradeModels {
         "SELECT 1 FROM character_inventory WHERE "
             + "COALESCE(NULLIF(((COALESCE(item_serial_hi,0)<<32)|(item_serial&4294967295)),0),id)=?"
             + " LIMIT 1";
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      stmt.setLong(1, uid);
+      try (ResultSet rows = stmt.executeQuery()) {
+        return rows.next();
+      }
+    }
+  }
+
+  public static EscrowedItemSpec resolveNonCollidingUid(
+      Connection connection, long escrowId, EscrowedItemSpec spec) throws SQLException {
+    if (!inventoryHasUid(connection, spec.itemUid())) {
+      return spec;
+    }
+    long nextUid;
+    do {
+      nextUid = allocateSplitUid(connection);
+    } while (inventoryHasUid(connection, nextUid) || escrowHasHeldUid(connection, nextUid));
+    int updated =
+        EconomyTransaction.change(
+            connection,
+            "UPDATE trade_escrow_items SET item_uid=? WHERE escrow_id=? AND state='HELD'",
+            nextUid, escrowId);
+    if (updated != 1) {
+      throw new IllegalStateException("Failed to reallocate colliding escrow UID: " + escrowId);
+    }
+    log.warn(
+        "Reallocated colliding trade escrow UID: escrowId={} oldUid={} newUid={}",
+        escrowId, spec.itemUid(), nextUid);
+    return new EscrowedItemSpec(
+        nextUid, spec.originUid(), spec.itemId(), spec.itemRowId(), spec.grade(),
+        spec.durability(), spec.stackCount(), spec.enhanceLevel(), spec.optionChoice(),
+        spec.tab(), spec.originSlot());
+  }
+
+  private static boolean escrowHasHeldUid(Connection connection, long uid) throws SQLException {
+    String sql = "SELECT 1 FROM trade_escrow_items WHERE item_uid=? AND state='HELD' LIMIT 1";
     try (PreparedStatement stmt = connection.prepareStatement(sql)) {
       stmt.setLong(1, uid);
       try (ResultSet rows = stmt.executeQuery()) {

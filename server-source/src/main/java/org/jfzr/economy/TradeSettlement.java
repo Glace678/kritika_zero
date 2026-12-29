@@ -70,28 +70,34 @@ final class TradeSettlement {
     if (items.isEmpty() && offers.initiator().empty() && offers.partner().empty()) {
       throw new IllegalArgumentException("Cannot commit empty trade");
     }
-    Set<Long> before = new HashSet<>();
+    Set<Long> seenOriginal = new HashSet<>();
     for (var item : items) {
-      if (!before.add(item.itemUid()) || TradeModels.inventoryHasUid(conn, item.itemUid())) {
+      if (!seenOriginal.add(item.itemUid())) {
         throw new IllegalStateException("UID conservation failure: " + item.itemUid());
       }
     }
+    Set<Long> expectedUids = new HashSet<>();
     int toPartner = 0;
     for (var item : items) {
+      EscrowedItemSpec resolved =
+          TradeModels.resolveNonCollidingUid(conn, item.escrowId(), toSpec(item));
+      if (!expectedUids.add(resolved.itemUid())) {
+        throw new IllegalStateException("UID conservation failure: " + resolved.itemUid());
+      }
       boolean fromInitiator = item.ownerId() == session.initiatorId();
       long target = fromInitiator ? session.partnerId() : session.initiatorId();
-      TradeModels.insertRestoredItem(conn, target, toSpec(item));
+      TradeModels.insertRestoredItem(conn, target, resolved);
       if (target == session.partnerId()) {
         toPartner++;
       }
     }
     Set<Long> after = new HashSet<>();
-    for (var item : items) {
-      if (TradeModels.inventoryHasUid(conn, item.itemUid())) {
-        after.add(item.itemUid());
+    for (long uid : expectedUids) {
+      if (TradeModels.inventoryHasUid(conn, uid)) {
+        after.add(uid);
       }
     }
-    if (!before.equals(after)) {
+    if (!expectedUids.equals(after) || after.size() != items.size()) {
       throw new IllegalStateException("UID conservation mismatch after swap");
     }
     EconomyTransaction.change(conn,
@@ -134,7 +140,9 @@ final class TradeSettlement {
     String tradeId = session.tradeId();
     var items = loadEscrowedItems(conn, tradeId, "HELD");
     for (var item : items) {
-      TradeModels.insertRestoredItem(conn, item.ownerId(), toSpec(item));
+      EscrowedItemSpec resolved =
+          TradeModels.resolveNonCollidingUid(conn, item.escrowId(), toSpec(item));
+      TradeModels.insertRestoredItem(conn, item.ownerId(), resolved);
     }
     EconomyTransaction.change(conn,
         "UPDATE trade_escrow_items SET state='RETURNED' WHERE trade_id=? AND state='HELD'", tradeId);
