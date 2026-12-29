@@ -47,17 +47,15 @@ public final class BuildCoachService {
       Set<String> equippedItems,
       Set<String> equippedSkills,
       BuildcraftSynergyService.ArchetypeRule rule) {
-    GuideDocument.require(
-        rule != null && rule.archetypeId() != null && !rule.archetypeId().isBlank(),
-        "valid archetype rule required");
-    Set<String> items = equippedItems == null ? Set.of() : equippedItems;
-    Set<String> skills = equippedSkills == null ? Set.of() : equippedSkills;
+    GuideDocument.require(rule != null, "valid archetype rule required");
+    Set<String> items = BuildcraftSynergyService.normalizeIds(equippedItems);
+    Set<String> skills = BuildcraftSynergyService.normalizeIds(equippedSkills);
     List<String> matchedItems = partition(rule.requiredItems(), items, true);
     List<String> missingItems = partition(rule.requiredItems(), items, false);
     List<String> matchedSkills = partition(rule.requiredSkills(), skills, true);
     List<String> missingSkills = partition(rule.requiredSkills(), skills, false);
-    int reqItems = Math.max(0, rule.minRequiredItems());
-    int reqSkills = Math.max(0, rule.minRequiredSkills());
+    int reqItems = rule.minRequiredItems();
+    int reqSkills = rule.minRequiredSkills();
     boolean activated = (reqItems > 0 || reqSkills > 0)
         && matchedItems.size() >= reqItems
         && matchedSkills.size() >= reqSkills;
@@ -66,13 +64,12 @@ public final class BuildCoachService {
   }
 
   private static List<String> partition(Set<String> required, Set<String> owned, boolean present) {
-    if (required == null || required.isEmpty()) {
+    Set<String> normalized = BuildcraftSynergyService.normalizeIds(required);
+    if (normalized.isEmpty()) {
       return List.of();
     }
-    return required.stream()
-        .filter(Objects::nonNull)
-        .map(String::strip)
-        .filter(id -> !id.isEmpty() && owned.contains(id) == present)
+    return normalized.stream()
+        .filter(id -> owned.contains(id) == present)
         .sorted()
         .toList();
   }
