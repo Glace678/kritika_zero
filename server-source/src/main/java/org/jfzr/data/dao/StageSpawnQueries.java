@@ -109,7 +109,7 @@ final class StageSpawnQueries {
       var area = stage.sectors().get(inputBaseNpcsKey);
       return area == null ? List.of() : area.initial().stream().map(StageGraph.Population::npc).toList();
     }
-    List entries;
+    List<String> entries;
     try (Connection connection = this.db.open()) {
       long sectorRowId = SdbSectorReader.sectorRowId(connection, baseNpcsKey, inputBaseNpcsKey);
       entries =
@@ -149,32 +149,35 @@ final class StageSpawnQueries {
     if (id == null) {
       return false;
     }
-
     var ids = bossIds;
-    if (ids == null) {
-      synchronized (this) {
-        if ((ids = bossIds) == null) {
-          var loaded = new java.util.HashSet<String>();
-          try (Connection connection = db.open()) {
-            boolean hasNamed = StageStartPositions.hasTable(connection, "NamedNpc");
-            String sql = hasNamed
-                ? "SELECT Id FROM Npc WHERE upper(Rank)='BOSS' AND Id IS NOT NULL UNION ALL SELECT Id FROM NamedNpc WHERE upper(Rank)='BOSS' AND Id IS NOT NULL"
-                : "SELECT Id FROM Npc WHERE upper(Rank)='BOSS' AND Id IS NOT NULL";
-            try (PreparedStatement findNpc = connection.prepareStatement(sql);
-                ResultSet rows = findNpc.executeQuery()) {
-              while (rows.next()) {
-                loaded.add(rows.getString(1));
-              }
-            }
-          } catch (SQLException sqlFailure) {
-            throw new IllegalStateException("Read NPC ranks failed", sqlFailure);
-          }
-          bossIds = ids = java.util.Set.copyOf(loaded);
+    if (ids != null) {
+      return ids.contains(id);
+    }
+    synchronized (this) {
+      if (bossIds == null) {
+        bossIds = loadBossIds();
+      }
+      return bossIds.contains(id);
+    }
+  }
+
+  private java.util.Set<String> loadBossIds() {
+    var loaded = new java.util.HashSet<String>();
+    try (Connection connection = db.open()) {
+      String sql = "SELECT Id FROM Npc WHERE upper(Rank)='BOSS' AND Id IS NOT NULL";
+      if (StageStartPositions.hasTable(connection, "NamedNpc")) {
+        sql += " UNION ALL SELECT Id FROM NamedNpc WHERE upper(Rank)='BOSS' AND Id IS NOT NULL";
+      }
+      try (PreparedStatement findNpc = connection.prepareStatement(sql);
+          ResultSet rows = findNpc.executeQuery()) {
+        while (rows.next()) {
+          loaded.add(rows.getString(1));
         }
       }
+    } catch (SQLException sqlFailure) {
+      throw new IllegalStateException("Read NPC ranks failed", sqlFailure);
     }
-
-    return ids.contains(id);
+    return java.util.Set.copyOf(loaded);
   }
 
   boolean bossNpc(String bossNpcKey, String inputBossNpcKey, String localBossNpcKey) {

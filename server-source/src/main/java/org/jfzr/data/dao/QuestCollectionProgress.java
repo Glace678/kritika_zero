@@ -5,6 +5,7 @@
 package org.jfzr.data.dao;
 
 import java.sql.Connection;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -141,7 +142,6 @@ final class QuestCollectionProgress {
 
   static List<QuestRulesDao.Rule> activeItemRules(Connection inputConnection, long owner)
       throws Exception {
-    var result = new ArrayList<QuestRulesDao.Rule>();
     try (var findCharacterQuest =
         inputConnection.prepareStatement(
             """
@@ -152,17 +152,18 @@ final class QuestCollectionProgress {
             """)) {
       findCharacterQuest.setLong(1, owner);
       try (var rows = findCharacterQuest.executeQuery()) {
-        while (rows.next()) {
-          var currentRule =
-              new QuestRulesDao.Rule(
-                  rows.getString(1),
-                  rows.getString(2),
-                  rows.getInt(3),
-                  QuestRulesDao.parse(rows.getString(4)));
-          if (!currentRule.complete().child("Items").children().isEmpty()) {
-            result.add(currentRule);
-          }
-        }
+        return readItemRules(rows);
+      }
+    }
+  }
+
+  private static List<QuestRulesDao.Rule> readItemRules(ResultSet rows) throws Exception {
+    var result = new ArrayList<QuestRulesDao.Rule>();
+    while (rows.next()) {
+      var currentRule = new QuestRulesDao.Rule(rows.getString(1), rows.getString(2), rows.getInt(3),
+          QuestRulesDao.parse(rows.getString(4)));
+      if (!currentRule.complete().child("Items").children().isEmpty()) {
+        result.add(currentRule);
       }
     }
     return result;

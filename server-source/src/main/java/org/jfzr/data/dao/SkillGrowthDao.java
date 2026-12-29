@@ -8,6 +8,7 @@ package org.jfzr.data.dao;
 
 import java.sql.Connection;
 import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Types;
 import java.util.LinkedHashMap;
@@ -52,19 +53,23 @@ public final class SkillGrowthDao {
       """;
 
   private static Map<String, Integer> targets(Connection connection, long characterId) throws SQLException {
-    var targets = new LinkedHashMap<String, Integer>();
     try (var query = connection.prepareStatement(RULES)) {
       query.setLong(1, characterId);
       try (var rows = query.executeQuery()) {
-        while (rows.next()) {
-          int maximum = rows.getInt(5);
-          int limit = rows.getInt(7);
-          int target = level(rows.getInt(2), rows.getInt(3), rows.getInt(4), maximum, rows.getInt(6),
-              limit == 0 ? maximum : limit);
-          if (target > 0) {
-            targets.put(rows.getString(1), target);
-          }
-        }
+        return readGrowthTargets(rows);
+      }
+    }
+  }
+
+  private static Map<String, Integer> readGrowthTargets(ResultSet rows) throws SQLException {
+    var targets = new LinkedHashMap<String, Integer>();
+    while (rows.next()) {
+      int maximum = rows.getInt(5);
+      int limit = rows.getInt(7);
+      int target = level(rows.getInt(2), rows.getInt(3), rows.getInt(4), maximum, rows.getInt(6),
+          limit == 0 ? maximum : limit);
+      if (target > 0) {
+        targets.put(rows.getString(1), target);
       }
     }
     return targets;

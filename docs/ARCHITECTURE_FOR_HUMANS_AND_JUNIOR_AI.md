@@ -210,3 +210,7 @@ GameStartupData 利用现有启动任务作用域加载不可变祝福与原生�
 ### 五个现役普通玩法投影与显示边界的可读性重构（CP233）
 
 MonsterLootSync 先以清晰无效高度条件落回原地面值；SkillResetSync 将已有实付消耗行汇总从遍历中独立出来，事务与槽位、石头规则不变；TownCombatPowerSync、StageMonsterRoster 的现有普通显示投影改为卫语句；GameMessageDelivery 拆开已有教程展示、诊断准备与已捕获经验的条件，不改变传输门禁或对外格式。固定同口径扫描这五类11→0（深度7、长函数1、长代码行3全部清零），均≤450行。实际JDK21 -Xlint:all -Werror编译，W03既有12/12；旧与新私有GroundDropFramesRegression、SkillRefundLedgerRegression四运行4/4。这里是自有组件与普通业务回归，并非原客户端全系统验收。
+
+### 七个普通静态/业务投影的批量简化（CP234）
+
+StageSpawnQueries 按原 SQL 和锁发布不可变首领名称集合，拆出首次加载；原生分类查询仍可重试，NamedNpc 可选，大小写、去重、未知值和已发布快照语义不变。SkillInstanceDao、SkillGrowthDao、QuestCollectionProgress、SoloSetLootCatalog 分离实际行遍历与 SQL 绑定，既有顺序、事务、选择公式不变；RoleLifecycleValues 消除无意义嵌套/raw类型而保持原13空页及VIP查询条件，CombatFloorEffects逐次读取位置和方向，未改字段顺序或效果。固定同口径这七类AST 9→0（深度7/长行2），JDK21 -Xlint:all -Werror原生产字节码精确覆盖，普通W03 12/12；另四既有私有用例每次旧/新各运行共8/8，首领快照已有回归增加明确源表缺失修复后重试、可选NamedNpc、大小写及快照不变五个控制。并非原版游戏或18系统TCP。

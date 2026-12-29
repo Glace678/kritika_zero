@@ -62,9 +62,14 @@ final class CombatFloorEffects {
     }
     int owner = (int) r.u32();
     int serial = (int) r.u32();
-    float px = CombatReportValues.readF32(r), py = CombatReportValues.readF32(r), pz = CombatReportValues.readF32(r);
-    float dx = CombatReportValues.readF32(r), dy = CombatReportValues.readF32(r), dz = CombatReportValues.readF32(r);
-    if (buffs.updateFloor(owner, serial, px, py, pz, dx, dy, dz)) {
+    float positionX = CombatReportValues.readF32(r);
+    float positionY = CombatReportValues.readF32(r);
+    float positionZ = CombatReportValues.readF32(r);
+    float directionX = CombatReportValues.readF32(r);
+    float directionY = CombatReportValues.readF32(r);
+    float directionZ = CombatReportValues.readF32(r);
+    if (buffs.updateFloor(owner, serial, positionX, positionY, positionZ,
+        directionX, directionY, directionZ)) {
       state.floorOpCount++;
     }
   }
