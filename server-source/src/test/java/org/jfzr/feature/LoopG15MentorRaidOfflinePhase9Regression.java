@@ -67,6 +67,16 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
     throw new AssertionError("Expected rejection: " + msg);
   }
 
+  private static void expectBusinessReject(Runnable op, String expectedCode, String msg) {
+    try {
+      op.run();
+    } catch (BusinessRejectionException ex) {
+      check(expectedCode.equals(ex.getMessage()), msg + " (got: " + ex.getMessage() + ")");
+      return;
+    }
+    throw new AssertionError("Expected BusinessRejectionException: " + msg);
+  }
+
   private static long scalar(Database db, String sql, Object... args) throws Exception {
     try (Connection conn = db.open();
         PreparedStatement ps = conn.prepareStatement(sql)) {
@@ -142,10 +152,22 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
     long b1 = P12FriendMentorService.applyMentor(dao, r1, 1, 2);
     check(P12FriendMentorService.replyMentor(dao, 1, b1, true), "accept binding b1");
 
-    // 1. Bilateral milestone reward + anti-rebind duplicate prevention
+    // 1. Bilateral milestone reward + reserved key guard + case-insensitive anti-rebind dedup
     P12FriendMentorService.recordMilestone(dao, b1, 50);
     long mGold0 = scalar(db, "SELECT gold FROM game_character WHERE id=1");
     long pGold0 = scalar(db, "SELECT gold FROM game_character WHERE id=2");
+    expectBusinessReject(
+        () -> MentorGraduation.claimMilestoneReward(dao, b1, "GRADUATION", 50, 1000L, 2),
+        "reserved_milestone_id",
+        "reserved GRADUATION milestone rejected");
+    expectBusinessReject(
+        () -> MentorGraduation.claimMilestoneReward(dao, b1, "graduation", 50, 1000L, 2),
+        "reserved_milestone_id",
+        "reserved lowercase graduation milestone rejected");
+    expectBusinessReject(
+        () -> MentorGraduation.claimMilestoneReward(dao, b1, " Graduation ", 50, 1000L, 2),
+        "reserved_milestone_id",
+        "reserved whitespace graduation milestone rejected");
     check(
         MentorGraduation.claimMilestoneReward(dao, b1, "MS_50", 50, 1000L, 2),
         "first milestone MS_50 claim succeeds");
@@ -153,11 +175,24 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
         !MentorGraduation.claimMilestoneReward(dao, b1, "MS_50", 50, 1000L, 2),
         "duplicate MS_50 on same binding rejected");
     check(
+        !MentorGraduation.claimMilestoneReward(dao, b1, "ms_50", 50, 1000L, 2),
+        "lowercase ms_50 on same binding rejected");
+    check(
+        !MentorGraduation.claimMilestoneReward(dao, b1, "Ms_50", 50, 1000L, 2),
+        "mixed-case Ms_50 on same binding rejected");
+    check(
+        !MentorGraduation.claimMilestoneReward(dao, b1, " ms_50 ", 50, 1000L, 2),
+        "padded lowercase ms_50 on same binding rejected");
+    check(
         scalar(db, "SELECT gold FROM game_character WHERE id=1") == mGold0 + 1000L
             && scalar(db, "SELECT gold FROM game_character WHERE id=2") == pGold0 + 1000L,
         "milestone gold credited once to both");
+    check(
+        scalar(db, "SELECT n FROM p9_goods WHERE owner=1 AND item='P9_Essence'") == 2L
+            && scalar(db, "SELECT n FROM p9_goods WHERE owner=2 AND item='P9_Essence'") == 2L,
+        "milestone essence credited once to both");
 
-    // Break and re-bind same pair -> cannot re-claim MS_50
+    // Break and re-bind same pair -> cannot re-claim MS_50 or case variants
     P12FriendMentorService.breakOrDeleteMentor(dao, 2, false);
     long b2 = P12FriendMentorService.applyMentor(dao, r1, 1, 2);
     check(P12FriendMentorService.replyMentor(dao, 1, b2, true), "re-bind same pair");
@@ -165,6 +200,33 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
     check(
         !MentorGraduation.claimMilestoneReward(dao, b2, "MS_50", 50, 1000L, 2),
         "re-bound pair cannot re-claim MS_50");
+    check(
+        !MentorGraduation.claimMilestoneReward(dao, b2, "ms_50", 50, 1000L, 2),
+        "re-bound pair cannot re-claim lowercase ms_50");
+    check(
+        !MentorGraduation.claimMilestoneReward(dao, b2, "Ms_50", 50, 1000L, 2),
+        "re-bound pair cannot re-claim mixed-case Ms_50");
+    check(
+        !MentorGraduation.claimMilestoneReward(dao, b2, " ms_50 ", 50, 1000L, 2),
+        "re-bound pair cannot re-claim padded ms_50");
+    exec(
+        db,
+        "INSERT INTO p12_mentor_reward_claim("
+            + "mentor_id,apprentice_id,milestone_id,binding_id,claimed_at) "
+            + "VALUES(1,2,'ms_legacy',"
+            + b2
+            + ",1740000000)");
+    check(
+        !MentorGraduation.claimMilestoneReward(dao, b2, "MS_LEGACY", 50, 1000L, 2),
+        "legacy lowercase claim row blocks uppercase replay");
+    check(
+        scalar(db, "SELECT gold FROM game_character WHERE id=1") == mGold0 + 1000L
+            && scalar(db, "SELECT gold FROM game_character WHERE id=2") == pGold0 + 1000L,
+        "re-bound case-variant attempts do not grant extra gold");
+    check(
+        scalar(db, "SELECT n FROM p9_goods WHERE owner=1 AND item='P9_Essence'") == 2L
+            && scalar(db, "SELECT n FROM p9_goods WHERE owner=2 AND item='P9_Essence'") == 2L,
+        "re-bound case-variant attempts do not grant extra essence");
 
     // 2. Graduation rollback on gold cap, then success, then anti-rebind graduation prevention
     long mGoldBeforeGrad = scalar(db, "SELECT gold FROM game_character WHERE id=1");
