@@ -272,6 +272,7 @@ public final class Phase9EndgameAndWaterRegression {
     Phase9ForceToleranceRollbackRegression.runAll();
     Phase9LedgerPersistenceRegression.runAll();
     Phase9HomesteadInventoryRegression.runAll();
+    SaveGuardianCanonicalChunksRegression.runAll();
     System.out.println("Phase9EndgameAndWaterRegression PASS assertions=" + count);
   }
 
