@@ -1,4 +1,5 @@
 import java.io.*;
+import java.lang.reflect.*;
 import java.net.*;
 import java.net.http.*;
 import java.nio.file.*;
@@ -239,6 +240,7 @@ public final class AdminControlPlaneRegression {
         } else {
           boundedTimeline(db);
           browser();
+          verifySessionQuotaAndSuperAdminReserve(db, sessions);
           verifyDefaultCookieWithoutSecure(secrets, db, sessions);
           verifyFailClosedConfig(db, sessions);
           verifyNonLoopbackChildProcess();
@@ -427,6 +429,115 @@ public final class AdminControlPlaneRegression {
         "pre-edit data");
     check(restored.contains("\"digest\":\"" + point + "\""), "original digest");
     check(!field(restored, "chain").equals(field(saved, "chain")), "audit not rolled back");
+  }
+
+  @SuppressWarnings("unchecked")
+  private static Map<String, Object> activeSessions(AdminControlPlane plane) throws Exception {
+    Field authField = AdminControlPlane.class.getDeclaredField("auth");
+    authField.setAccessible(true);
+    Object auth = authField.get(plane);
+    Field activeField = auth.getClass().getDeclaredField("active");
+    activeField.setAccessible(true);
+    return (Map<String, Object>) activeField.get(auth);
+  }
+
+  private static Object syntheticLogin(String user, String roleName, long expires)
+      throws Exception {
+    Class<?> roleClass = Class.forName("org.jfzr.admin.AdminAuth$Role");
+    Object role = null;
+    for (Object constant : roleClass.getEnumConstants()) {
+      if (constant.toString().equals(roleName)) {
+        role = constant;
+        break;
+      }
+    }
+    Class<?> loginClass = Class.forName("org.jfzr.admin.AdminAuth$Login");
+    Constructor<?> ctor =
+        loginClass.getDeclaredConstructor(
+            String.class, roleClass, String.class, long.class, String.class);
+    ctor.setAccessible(true);
+    return ctor.newInstance(user, role, "csrf-" + user, expires, "127.0.0.1");
+  }
+
+  private static void verifySessionQuotaAndSuperAdminReserve(Database db, SessionManager sessions)
+      throws Exception {
+    var secrets = new HashMap<String, char[]>();
+    for (var name : List.of("admin", "operator", "viewer")) {
+      secrets.put(name, TEST_PASSWORD.toCharArray());
+    }
+    URI savedBase = base;
+    try (var plane = new AdminControlPlane(db, sessions, 0, secrets)) {
+      base = URI.create("http://127.0.0.1:" + plane.port());
+      Map<String, Object> active = activeSessions(plane);
+
+      // 1. Per-user cap & rolling eviction (P06: 20 consecutive viewer logins keep only latest 8).
+      List<Account> viewerSessions = new ArrayList<>();
+      for (int i = 0; i < 20; i++) {
+        viewerSessions.add(login("viewer", "VIEWER"));
+      }
+      check(active.size() == 8, "viewer capped at 8 active sessions, got " + active.size());
+      for (int i = 0; i < 12; i++) {
+        get("/api/session", viewerSessions.get(i), 401);
+      }
+      for (int i = 12; i < 20; i++) {
+        get("/api/session", viewerSessions.get(i), 200);
+      }
+      var adminOk = login("admin", "SUPER_ADMIN");
+      get("/api/session", adminOk, 200);
+
+      // 2. Eviction orders by expires ascending when expires differ.
+      active.clear();
+      long future = AdminSupport.now() + 3600;
+      for (int i = 0; i < 8; i++) {
+        long exp = (i == 3) ? (AdminSupport.now() + 60) : (future + i);
+        active.put("viewer-exp-" + i, syntheticLogin("viewer", "VIEWER", exp));
+      }
+      login("viewer", "VIEWER");
+      check(!active.containsKey("viewer-exp-3"), "smallest expires session evicted first");
+      check(active.size() == 8, "viewer remains at cap after expires-based eviction");
+
+      // 3. SUPER_ADMIN reserved slots: 496 non-admin limit vs 512 full limit.
+      active.clear();
+      long validUntil = AdminSupport.now() + 1800;
+      for (int i = 0; i < 496; i++) {
+        active.put("syn-" + i, syntheticLogin("ext-" + i, "VIEWER", validUntil));
+      }
+      post("/api/login", null, "user=viewer&password=" + TEST_PASSWORD, 429);
+      post("/api/login", null, "user=operator&password=" + TEST_PASSWORD, 429);
+      var reservedAdmin = login("admin", "SUPER_ADMIN");
+      get("/api/session", reservedAdmin, 200);
+      check(active.size() == 497, "admin uses reserved slot 497");
+
+      // 4. Expired session cleanup frees slot for non-admin login.
+      active.clear();
+      for (int i = 0; i < 495; i++) {
+        active.put("syn-live-" + i, syntheticLogin("ext-" + i, "VIEWER", validUntil));
+      }
+      active.put("syn-expired", syntheticLogin("ext-expired", "VIEWER", AdminSupport.now() - 1));
+      var viewerAfterCleanup = login("viewer", "VIEWER");
+      get("/api/session", viewerAfterCleanup, 200);
+      check(!active.containsKey("syn-expired") && active.size() == 496, "expired session purged");
+
+      // 5. Full 512 cap blocks new admin when admin has 0 sessions, but rolls over when at 8.
+      active.clear();
+      for (int i = 0; i < 512; i++) {
+        active.put("full-" + i, syntheticLogin("ext-" + i, "VIEWER", validUntil));
+      }
+      post("/api/login", null, "user=admin&password=" + TEST_PASSWORD, 429);
+
+      active.clear();
+      for (int i = 0; i < 504; i++) {
+        active.put("mix-" + i, syntheticLogin("ext-" + i, "VIEWER", validUntil));
+      }
+      for (int i = 0; i < 8; i++) {
+        active.put("adm-" + i, syntheticLogin("admin", "SUPER_ADMIN", validUntil + i));
+      }
+      var rolledAdmin = login("admin", "SUPER_ADMIN");
+      get("/api/session", rolledAdmin, 200);
+      check(!active.containsKey("adm-0") && active.size() == 512, "admin rolls over oldest at 512");
+    } finally {
+      base = savedBase;
+    }
   }
 
   private static void verifyDefaultCookieWithoutSecure(
