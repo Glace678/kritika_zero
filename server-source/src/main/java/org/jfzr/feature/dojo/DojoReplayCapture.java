@@ -47,13 +47,8 @@ final class DojoReplayCapture {
         if (q == END) {
           break;
         }
-        try {
-          if (cancel) {
-            return;
-          }
-          sink.append(q);
-        } finally {
-          framesPool.release(q);
+        if (!appendBorrowed(sink, q)) {
+          return;
         }
       }
       if (!cancel && failed == null) {
@@ -61,6 +56,18 @@ final class DojoReplayCapture {
       }
     } catch (IOException | InterruptedException | RuntimeException e) {
       failed = e;
+    }
+  }
+
+  private boolean appendBorrowed(MatchReplayArchiveService sink, int[][] frame) throws IOException {
+    try {
+      if (cancel) {
+        return false;
+      }
+      sink.append(frame);
+      return true;
+    } finally {
+      framesPool.release(frame);
     }
   }
 
@@ -113,13 +120,15 @@ final class DojoReplayCapture {
       }
       worker.join(8500);
       if (worker.isAlive()) {
-        abort();
         throw new IOException("recorder did not finish");
       }
       if (failed != null) {
         throw new IOException("recording failed", failed);
       }
       return frames;
+    } catch (IOException failure) {
+      abort();
+      throw failure;
     } catch (InterruptedException e) {
       Thread.currentThread().interrupt();
       abort();
@@ -129,7 +138,12 @@ final class DojoReplayCapture {
 
   void abort() {
     cancel = true;
-    queue.clear();
+    int[][] frame;
+    while ((frame = queue.poll()) != null) {
+      if (frame != END) {
+        framesPool.release(frame);
+      }
+    }
     queue.offer(END);
   }
 }

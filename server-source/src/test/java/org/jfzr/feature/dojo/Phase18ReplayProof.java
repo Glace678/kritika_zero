@@ -9,6 +9,7 @@ import java.nio.file.*;
 import java.security.*;
 import java.util.*;
 import org.jfzr.feature.replay.MatchReplayArchiveService;
+import org.jfzr.runtime.p18.ArenaPacketPool;
 
 public final class Phase18ReplayProof {
   private Phase18ReplayProof() {}
@@ -163,7 +164,76 @@ public final class Phase18ReplayProof {
         id, registration.size(), reference.size(), inputs.size());
   }
 
+  private static Object field(Object object, String name) throws Exception {
+    var declared = object.getClass().getDeclaredField(name);
+    declared.setAccessible(true);
+    return declared.get(object);
+  }
+
+  private static int countReturned(ArenaPacketPool pool) {
+    var borrowed = new ArrayList<int[][]>();
+    for (int i = 0; i < 512; i++) {
+      var frame = pool.tryBorrow();
+      if (frame != null) {
+        borrowed.add(frame);
+      }
+    }
+    borrowed.forEach(pool::release);
+    return borrowed.size();
+  }
+
+  private static void abortPool(Path dir, Path zstd) throws Exception {
+    var room = new SparringRoom(70, SparringRoom.Mode.AUTHORED_PRACTICE);
+    Path partial = dir.resolve("abandoned.kd2");
+    room.startReplay(partial, zstd);
+    Object capture = field(room, "replay");
+    var queue = (java.util.Queue<?>) field(capture, "queue");
+    var worker = (Thread) field(capture, "worker");
+    var pool = (ArenaPacketPool) field(capture, "framesPool");
+    int backlog = 0;
+    for (int tick = 0; tick < 1024 && backlog < 128; tick++) {
+      room.advance();
+      backlog = queue.size();
+    }
+    if (backlog < 128) {
+      room.abortReplay();
+      throw new AssertionError("Require a genuine recorder backlog, observed " + backlog);
+    }
+    room.abortReplay();
+    worker.join(8500);
+    if (worker.isAlive() || room.isRecording() || Files.exists(partial)) {
+      throw new AssertionError("Detached recorder still running or abandoned output published");
+    }
+    try (var paths = Files.list(dir)) {
+      if (paths.anyMatch(path -> path.getFileName().toString().startsWith(".p18-record-"))) {
+        throw new AssertionError("Temporary replay blocks not closed");
+      }
+    }
+    int returned = countReturned(pool);
+
+    // Same owner room can immediately start a new real, independently sealed replay.
+    Path retry = dir.resolve("retry.kd2");
+    room.startReplay(retry, zstd);
+    for (int tick = 0; tick < 41; tick++) {
+      room.advance();
+    }
+    if (room.finishReplay() != 41 || !Files.isRegularFile(retry)) {
+      throw new AssertionError("Valid recording after abort was not sealed");
+    }
+    var digest = MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(retry));
+    String checksum = HexFormat.of().formatHex(digest);
+    System.out.printf("ABORT backlog=%d returned=%d retryFrames=41 retryBytes=%d retrySha=%s%n",
+        backlog, returned, Files.size(retry), checksum);
+    if (returned != 512) {
+      throw new AssertionError("Abandoned recording lost " + (512 - returned) + " borrowed buffers");
+    }
+  }
+
   public static void main(String[] args) throws Exception {
+    if (args.length == 3 && "--abort-pool".equals(args[0])) {
+      abortPool(Path.of(args[1]), Path.of(args[2]));
+      return;
+    }
     if (args.length == 3 && "--stagger-sight".equals(args[0])) {
       try (var book = new StockNpcDecisionBook(Path.of(args[1]), args[2])) {
         DojoStaggerSightRegression.verify(book);
