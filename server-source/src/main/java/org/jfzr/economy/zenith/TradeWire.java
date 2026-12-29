@@ -26,11 +26,24 @@ public final class TradeWire {
     if (size < 0) {
       return null;
     }
-    byte[] body = EconomyEnvelope.body(session, packet, size, opcode == 0xFDC8 ? 516 : size);
+    int maxSize = switch (opcode) {
+      case 0xFDC8 -> 516;
+      case 0xD57C, 0x5005 -> 4;
+      default -> size;
+    };
+    byte[] body = EconomyEnvelope.body(session, packet, size, maxSize);
     if (body == null) {
       return null;
     }
     var reader = new PacketReader(body);
+    if (opcode == 0xD57C || opcode == 0x5005) {
+      if (body.length != 0 && body.length != 4) {
+        return null;
+      }
+      if (body.length == 4 && reader.u32() > Integer.MAX_VALUE) {
+        return null;
+      }
+    }
     if (opcode == 0xFDC8 && (reader.u16() * 2 + 2 != body.length
         || body[body.length - 1] != 0 || body[body.length - 2] != 0)) {
       return null;

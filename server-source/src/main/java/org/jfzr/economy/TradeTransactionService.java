@@ -233,10 +233,14 @@ public final class TradeTransactionService {
         db,
         connection -> {
           ensureSchema(connection);
-          requireActiveCharacter(connection, partnerId);
+          String partnerName = requireActiveCharacterName(connection, partnerId);
           TradeSession session = loadSession(connection, tradeId);
           if (!"PENDING".equals(session.status()) || session.initiatorId() == partnerId) {
             throw new IllegalArgumentException("Trade is not awaiting partner answer");
+          }
+          String expectedTarget = session.targetName() == null ? "" : session.targetName().trim();
+          if (expectedTarget.isEmpty() || !expectedTarget.equals(partnerName)) {
+            throw new IllegalArgumentException("Trade target mismatch");
           }
           if (!accept) {
             return TradeSettlement.returnSession(connection, session);
@@ -254,6 +258,21 @@ public final class TradeTransactionService {
           }
           return loadSession(connection, tradeId);
         });
+  }
+
+  private static String requireActiveCharacterName(Connection connection, long characterId)
+      throws SQLException {
+    String sql = "SELECT name FROM game_character WHERE id=? AND delete_at IS NULL";
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      stmt.setLong(1, characterId);
+      try (ResultSet rows = stmt.executeQuery()) {
+        if (!rows.next()) {
+          throw new IllegalArgumentException("Inactive or unknown character: " + characterId);
+        }
+        String name = rows.getString(1);
+        return name == null ? "" : name.trim();
+      }
+    }
   }
 
   public EscrowedItem putItem(
