@@ -226,13 +226,16 @@ final class QuestRewardGrantor {
         }
       }
     }
+    boolean allowExpirable = onAccept || QuestCollectionProgress.allowsExpirableItems(rule);
     for (var item : amounts.entrySet()) {
       int quantity = Integer.parseInt(item.getValue());
       if (batch && needed.containsKey(item.getKey())) {
-        quantity = (int) Math.min(quantity, RewardInventory.count(connection, owner, item.getKey()));
+        quantity = (int) Math.min(quantity,
+            RewardInventory.count(connection, owner, item.getKey(), allowExpirable));
       }
       if (quantity > 0) {
-        removed.addAll(RewardInventory.remove(connection, owner, item.getKey(), quantity));
+        removed.addAll(
+            RewardInventory.remove(connection, owner, item.getKey(), quantity, allowExpirable));
       }
     }
   }

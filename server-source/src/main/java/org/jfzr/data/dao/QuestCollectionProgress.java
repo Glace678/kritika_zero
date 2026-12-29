@@ -45,10 +45,21 @@ final class QuestCollectionProgress {
         && stageConditionsReady(db, role, rule);
   }
 
+  static boolean allowsExpirableItems(QuestRulesDao.Rule rule) {
+    return allowsExpirableItems(rule.complete());
+  }
+
+  private static boolean allowsExpirableItems(QuestRulesDao.Value complete) {
+    String raw = complete.child("IsAllowExpirableItems").text().trim();
+    return raw.isEmpty() || (!raw.equalsIgnoreCase("false") && !raw.equals("0"));
+  }
+
   private static boolean ownsCollectedItems(Connection db, long role, QuestRulesDao.Value complete)
       throws Exception {
+    boolean allowExpirable = allowsExpirableItems(complete);
     for (var item : complete.child("Items").pairs().entrySet()) {
-      if (RewardInventory.count(db, role, item.getKey()) < Long.parseLong(item.getValue())) {
+      if (RewardInventory.count(db, role, item.getKey(), allowExpirable)
+          < Long.parseLong(item.getValue())) {
         return false;
       }
     }
@@ -193,6 +204,7 @@ final class QuestCollectionProgress {
     long owner = context.owner();
     String run = context.run(), sector = context.sector(), stage = context.stage();
     String npc = context.npc(), rank = context.rank();
+    boolean allowExpirable = allowsExpirableItems(rule);
 
     for (var drop : rule.root().child("QuestItemDropInfos").children()) {
       var id = drop.value("ItemId");
@@ -211,7 +223,7 @@ final class QuestCollectionProgress {
 
       long deficit =
           Long.parseLong(needed.get(id))
-              - RewardInventory.count(inputConnection, owner, id)
+              - RewardInventory.count(inputConnection, owner, id, allowExpirable)
               - planned.getOrDefault(id, 0)
               - QuestEligibilityRules.number(
                   inputConnection,

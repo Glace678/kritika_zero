@@ -17,6 +17,10 @@ import org.jfzr.feature.FeatureDb;
 import org.jfzr.util.SlotKey;
 
 public final class RewardInventory {
+  private static final String PERMANENT_ONLY = "coalesce(expire_time,'')=''";
+  private static final String NOT_EXPIRED =
+      "(coalesce(expire_time,'')='' OR julianday(expire_time)>julianday('now'))";
+
   private RewardInventory() {}
 
   public static List<FeatureDb.InventoryChange> give(
@@ -40,12 +44,18 @@ public final class RewardInventory {
 
   public static List<Removed> remove(Connection connection, long owner, String item, int quantity)
       throws Exception {
-    if (quantity < 0 || count(connection, owner, item) < quantity) {
+    return remove(connection, owner, item, quantity, true);
+  }
+
+  public static List<Removed> remove(
+      Connection connection, long owner, String item, int quantity, boolean allowExpirable)
+      throws Exception {
+    if (quantity < 0 || count(connection, owner, item, allowExpirable) < quantity) {
       throw new IllegalArgumentException("Required reward item missing: " + item);
     }
     var changes = new ArrayList<Removed>();
     int remaining = quantity;
-    for (var row : rows(connection, owner, item)) {
+    for (var row : rows(connection, owner, item, expiryFilter(allowExpirable))) {
       if (remaining == 0) {
         break;
       }
@@ -85,10 +95,18 @@ public final class RewardInventory {
   }
 
   public static long count(Connection connection, long countId, String countKey) throws Exception {
+    return count(connection, countId, countKey, true);
+  }
+
+  public static long count(
+      Connection connection, long countId, String countKey, boolean allowExpirable)
+      throws Exception {
     long identifier;
     try (PreparedStatement findCharacterInventory =
         connection.prepareStatement(
-            "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE character_id=? AND item_id=? AND equipped=0 AND slot_index>=0")) {
+            "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE character_id=? AND"
+                + " item_id=? AND equipped=0 AND slot_index>=0 AND "
+                + expiryFilter(allowExpirable))) {
       findCharacterInventory.setLong(1, countId);
       findCharacterInventory.setString(2, countKey);
 
@@ -114,13 +132,21 @@ public final class RewardInventory {
     }
   }
 
-  private static List<FeatureDb.InvRow> rows(Connection connection, long rowsId, String rowsKey)
+  private static String expiryFilter(boolean allowExpirable) {
+    return allowExpirable ? NOT_EXPIRED : PERMANENT_ONLY;
+  }
+
+  private static List<FeatureDb.InvRow> rows(
+      Connection connection, long rowsId, String rowsKey, String expiryPredicate)
       throws Exception {
     var entries = new ArrayList<FeatureDb.InvRow>();
 
     try (PreparedStatement findCharacterInventory =
         connection.prepareStatement(
-            "SELECT id,slot_index,tab,item_row_id,item_id,stack_count,equipped,option_choice FROM character_inventory WHERE character_id=? AND item_id=? ORDER BY tab,slot_index,id")) {
+            "SELECT id,slot_index,tab,item_row_id,item_id,stack_count,equipped,option_choice FROM"
+                + " character_inventory WHERE character_id=? AND item_id=? AND "
+                + expiryPredicate
+                + " ORDER BY tab,slot_index,id")) {
       findCharacterInventory.setLong(1, rowsId);
       findCharacterInventory.setString(2, rowsKey);
 
@@ -186,7 +212,7 @@ public final class RewardInventory {
 
   private static int fillRewardStacks(Connection connection, long owner, String item, int remaining,
       RewardDefinition reward, int capacity, List<FeatureDb.InventoryChange> changes) throws Exception {
-    for (var row : rows(connection, owner, item)) {
+    for (var row : rows(connection, owner, item, PERMANENT_ONLY)) {
       if (remaining == 0) {
         break;
       }
