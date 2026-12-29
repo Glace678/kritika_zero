@@ -17,6 +17,10 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.RewardInventory;
@@ -118,9 +122,33 @@ public final class P12GachaBoardRegression {
     }
   }
 
+  private static void activateEvent(Database db, String eventId) {
+    P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+    P12EventConfigStore.configureWindow(dao, eventId, true, 0L, 0L);
+  }
+
+  private static void assertUnopenedCellsMasked(List<WireCell> cells, String label) {
+    for (WireCell cell : cells) {
+      if (!cell.opened()) {
+        check(
+            cell.rewardLevel() == 0 && cell.itemId().isEmpty() && cell.stackCount() == 0,
+            label + " unopened cell #" + cell.index() + " masked");
+      } else {
+        check(
+            cell.rewardLevel() >= 1
+                && cell.rewardLevel() <= 4
+                && !cell.itemId().isEmpty()
+                && cell.stackCount() > 0,
+            label + " opened cell #" + cell.index() + " reveals real reward");
+      }
+    }
+  }
+
   private static void verifyReadOnlyAndFull16PickAndResetLimits(Database db) throws Exception {
     Session session = makeSession(9001, "GachaTester");
     String eventId = "EVT_SPRING_GACHA";
+    activateEvent(db, P12GachaBoardService.DEFAULT_EVENT_ID);
+    activateEvent(db, eventId);
     byte[] eventBody = RoleListBuilder.wstr(eventId);
 
     // 1. Read-only 0xE93B (empty body and explicit eventId) must not write DB.
@@ -133,7 +161,11 @@ public final class P12GachaBoardRegression {
     WireBoardReply initialBoard = decodeBoardReply(fullGet.body(), false);
     check(initialBoard.result() == 0 && initialBoard.cells().size() == 16, "0xE93B returns 16 cells");
     check(initialBoard.cells().stream().noneMatch(WireCell::opened), "0xE93B all 16 cells unopened");
+    assertUnopenedCellsMasked(initialBoard.cells(), "initial 0xE93B");
     check(initialBoard.rewardInfos().size() == 4, "0xE93B returns 4 reward tiers");
+    check(
+        initialBoard.rewardInfos().stream().mapToInt(WireRewardInfo::remaining).sum() == 16,
+        "0xE93B RewardInfos aggregate remaining == 16");
     check(
         scalarInt(db, "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='p12_gacha_board'") == 0,
         "0xE93B read-only did not mutate database");
@@ -186,6 +218,7 @@ public final class P12GachaBoardRegression {
       check(resetReply.result() == 0 && resetReply.resetCount() == resetNum, "reset #" + resetNum + " succeeded");
       check(resetReply.cells().size() == 16 && resetReply.cells().stream().noneMatch(WireCell::opened),
           "reset #" + resetNum + " cleared all 16 cells");
+      assertUnopenedCellsMasked(resetReply.cells(), "reset #" + resetNum);
       check(
           scalarInt(db, "SELECT opened_mask FROM p12_gacha_board WHERE character_id=9001 AND event_id='" + eventId + "'")
               == 0,
@@ -239,10 +272,33 @@ public final class P12GachaBoardRegression {
             == maskBeforeLimit,
         "rejected over-limit reset did not alter opened_mask");
 
+    // 6b. Switching to a forged unregistered eventId cannot bypass DEFAULT_MAX_RESET_COUNT=3.
+    byte[] fakeEventBody = RoleListBuilder.wstr("EVT_GACHA_FAKE_2");
+    Packet fakeGet = dispatchOne(db, session, P12EventSessionService.OP_EVENT_GACHA_GET, fakeEventBody);
+    Map<String, Object> fakeGetDec = P12BinaryWireCodec.decodeReply(
+        P12BinaryWireCodec.route(P12EventSessionService.OP_EVENT_GACHA_GET), fakeGet.body());
+    check(
+        ((Number) fakeGetDec.get("Result")).intValue() == P12GachaBoardService.ERR_INVALID_REQUEST,
+        "forged eventId rejected on 0xE93B");
+    Map<String, Object> fakePick = pick(db, session, fakeEventBody);
+    check(
+        ((Number) fakePick.get("Result")).intValue() == P12GachaBoardService.ERR_INVALID_REQUEST
+            && Boolean.FALSE.equals(fakePick.get("IsOpened")),
+        "forged eventId rejected on 0x8001");
+    Packet fakeReset = dispatchOne(db, session, P12EventSessionService.OP_EVENT_GACHA_RESET, fakeEventBody);
+    WireBoardReply fakeResetDec = decodeBoardReply(fakeReset.body(), true);
+    check(
+        fakeResetDec.result() == P12GachaBoardService.ERR_INVALID_REQUEST,
+        "forged eventId rejected on 0x5F92");
+    check(
+        scalarInt(db, "SELECT COUNT(*) FROM p12_gacha_board WHERE event_id='EVT_GACHA_FAKE_2'") == 0,
+        "forged eventId did not create board row");
+
     // 7. Relogin persistence: fresh Session queries 0xE93B and sees exact persisted state.
     Session reloginSession = makeSession(9001, "GachaTester");
     Packet reloginGet = dispatchOne(db, reloginSession, P12EventSessionService.OP_EVENT_GACHA_GET, eventBody);
     WireBoardReply reloginBoard = decodeBoardReply(reloginGet.body(), false);
+    assertUnopenedCellsMasked(reloginBoard.cells(), "relogin 0xE93B");
     int wireMask = 0;
     for (WireCell cell : reloginBoard.cells()) {
       if (cell.opened()) {
@@ -263,6 +319,7 @@ public final class P12GachaBoardRegression {
     Database db = new Database(dbPath.toString());
     try {
       seedInventoryTables(db);
+      activateEvent(db, "EVT_INV_GACHA");
       Session session = makeSession(9101, "InvTester");
       byte[] eventBody = RoleListBuilder.wstr("EVT_INV_GACHA");
 
@@ -340,6 +397,188 @@ public final class P12GachaBoardRegression {
     }
   }
 
+  private static void verifyEventWhitelistAndExpiration() throws Exception {
+    Path tempDir = Files.createTempDirectory("jfzr-gacha-evt-");
+    Path dbPath = tempDir.resolve("gacha-evt.db");
+    Database db = new Database(dbPath.toString());
+    try {
+      Session session = makeSession(9201, "EventTester");
+      P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+
+      // 1. Unregistered eventId when p12_event_config does not exist yet -> fail-closed.
+      byte[] missingBody = RoleListBuilder.wstr("EVT_UNREGISTERED");
+      assertEventRejectedAllOps(db, session, missingBody, "unregistered event");
+      check(
+          scalarInt(db, "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='p12_gacha_board'") == 0,
+          "unregistered event did not create p12_gacha_board");
+
+      // 2. Disabled and expired events -> fail-closed.
+      long now = System.currentTimeMillis();
+      P12EventConfigStore.configureWindow(dao, "EVT_DISABLED", false, 0L, 0L);
+      P12EventConfigStore.configureWindow(dao, "EVT_EXPIRED", true, now - 120_000L, now - 60_000L);
+      assertEventRejectedAllOps(db, session, RoleListBuilder.wstr("EVT_DISABLED"), "disabled event");
+      assertEventRejectedAllOps(db, session, RoleListBuilder.wstr("EVT_EXPIRED"), "expired event");
+
+      // 3. Active event works, then rejects all operations once expired.
+      String expiringId = "EVT_EXPIRING_LIVE";
+      byte[] expiringBody = RoleListBuilder.wstr(expiringId);
+      P12EventConfigStore.configureWindow(dao, expiringId, true, now - 60_000L, now + 60_000L);
+      Map<String, Object> okPick = pick(db, session, expiringBody);
+      check(((Number) okPick.get("Result")).intValue() == 0, "active event pick succeeds");
+      int maskBeforeExpire = scalarInt(
+          db, "SELECT opened_mask FROM p12_gacha_board WHERE character_id=9201 AND event_id='" + expiringId + "'");
+      check(maskBeforeExpire != 0, "active event persisted opened_mask");
+
+      P12EventConfigStore.configureWindow(dao, expiringId, true, now - 120_000L, now - 1_000L);
+      assertEventRejectedAllOps(db, session, expiringBody, "newly expired event");
+      check(
+          scalarInt(
+              db, "SELECT opened_mask FROM p12_gacha_board WHERE character_id=9201 AND event_id='" + expiringId + "'")
+              == maskBeforeExpire,
+          "expired event did not mutate opened_mask");
+    } finally {
+      P12WaveRouter.shutdownBatchEngine(db);
+      db.close();
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(Path.of(dbPath + "-wal"));
+      Files.deleteIfExists(Path.of(dbPath + "-shm"));
+      Files.deleteIfExists(tempDir);
+    }
+  }
+
+  private static void assertEventRejectedAllOps(
+      Database db, Session session, byte[] eventBody, String label) {
+    Packet getPkt = dispatchOne(db, session, P12EventSessionService.OP_EVENT_GACHA_GET, eventBody);
+    Map<String, Object> getDec = P12BinaryWireCodec.decodeReply(
+        P12BinaryWireCodec.route(P12EventSessionService.OP_EVENT_GACHA_GET), getPkt.body());
+    check(
+        ((Number) getDec.get("Result")).intValue() == P12GachaBoardService.ERR_INVALID_REQUEST,
+        label + " rejected on 0xE93B");
+    Map<String, Object> pickDec = pick(db, session, eventBody);
+    check(
+        ((Number) pickDec.get("Result")).intValue() == P12GachaBoardService.ERR_INVALID_REQUEST
+            && Boolean.FALSE.equals(pickDec.get("IsOpened")),
+        label + " rejected on 0x8001");
+    Packet resetPkt = dispatchOne(db, session, P12EventSessionService.OP_EVENT_GACHA_RESET, eventBody);
+    WireBoardReply resetDec = decodeBoardReply(resetPkt.body(), true);
+    check(
+        resetDec.result() == P12GachaBoardService.ERR_INVALID_REQUEST,
+        label + " rejected on 0x5F92");
+  }
+
+  private static void verifyConcurrentPickAndResetAtomicity() throws Exception {
+    Path tempDir = Files.createTempDirectory("jfzr-gacha-conc-");
+    Path dbPath = tempDir.resolve("gacha-conc.db");
+    Database db = new Database(dbPath.toString());
+    ExecutorService pool = Executors.newFixedThreadPool(6);
+    try {
+      seedInventoryTables(db);
+      String eventId = "EVT_CONCURRENT_GACHA";
+      activateEvent(db, eventId);
+      byte[] eventBody = RoleListBuilder.wstr(eventId);
+      Session session = makeSession(9301, "ConcTester");
+      try (Connection conn = db.open();
+          PreparedStatement stmt = conn.prepareStatement(
+              "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+                  + "item_id,item_row_id,grade,durability,stack_count,equipped,tab) "
+                  + "VALUES(9301,100,0,1,0,?,1,'NORMAL',100.0,10,0,0)")) {
+        stmt.setString(1, P12GachaBoardService.COST_ITEM_ID);
+        stmt.executeUpdate();
+      }
+
+      // 1. Concurrent picks on the exact same cell index 5: only 1 succeeds, 1 ticket deducted.
+      byte[] pickCell5 = new PacketWriter().bytes(eventBody).u32(5).toByteArray();
+      CountDownLatch pickGate = new CountDownLatch(1);
+      List<Future<Integer>> pickFutures = new ArrayList<>();
+      for (int i = 0; i < 6; i++) {
+        pickFutures.add(pool.submit(() -> {
+          pickGate.await();
+          Map<String, Object> res = pick(db, makeSession(9301, "ConcTester"), pickCell5);
+          return ((Number) res.get("Result")).intValue();
+        }));
+      }
+      pickGate.countDown();
+      int pickOk = 0;
+      int pickAlreadyOpened = 0;
+      for (Future<Integer> f : pickFutures) {
+        int code = f.get();
+        if (code == P12GachaBoardService.ERR_OK) {
+          pickOk++;
+        } else if (code == P12GachaBoardService.ERR_CELL_ALREADY_OPENED) {
+          pickAlreadyOpened++;
+        }
+      }
+      check(pickOk == 1 && pickAlreadyOpened == 5, "concurrent same-cell pick: 1 ok, 5 already opened");
+      try (Connection conn = db.open()) {
+        check(
+            RewardInventory.count(conn, 9301, P12GachaBoardService.COST_ITEM_ID) == 9L,
+            "concurrent same-cell pick deducted exactly 1 ticket");
+      }
+      check(
+          scalarInt(db, "SELECT COUNT(*) FROM p12_gacha_board_reward_ledger WHERE character_id=9301 AND cell_index=5")
+              == 1,
+          "concurrent same-cell pick recorded exactly 1 ledger row");
+
+      // 2. Advance to reset_count=2 and open grand prize so only 1 reset quota remains.
+      P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+      for (int r = 0; r < 2; r++) {
+        P12GachaBoardService.BoardState board = P12GachaBoardService.queryBoardReadOnly(dao, 9301, eventId);
+        int grandIdx = board.cells().stream().filter(c -> c.rewardLevel() == 1).findFirst().orElseThrow().index();
+        if ((board.openedMask() & (1 << grandIdx)) == 0) {
+          Map<String, Object> gp = pick(db, session, new PacketWriter().bytes(eventBody).u32(grandIdx).toByteArray());
+          check(((Number) gp.get("Result")).intValue() == 0, "open grand prize before reset #" + (r + 1));
+        }
+        Packet resetPkt = dispatchOne(db, session, P12EventSessionService.OP_EVENT_GACHA_RESET, eventBody);
+        WireBoardReply resetDec = decodeBoardReply(resetPkt.body(), true);
+        check(resetDec.result() == 0 && resetDec.resetCount() == r + 1, "setup reset #" + (r + 1));
+      }
+      P12GachaBoardService.BoardState boardBeforeFinal = P12GachaBoardService.queryBoardReadOnly(dao, 9301, eventId);
+      int finalGrandIdx =
+          boardBeforeFinal.cells().stream().filter(c -> c.rewardLevel() == 1).findFirst().orElseThrow().index();
+      Map<String, Object> finalGp =
+          pick(db, session, new PacketWriter().bytes(eventBody).u32(finalGrandIdx).toByteArray());
+      check(((Number) finalGp.get("Result")).intValue() == 0, "open grand prize before final concurrent reset");
+
+      // 3. Concurrent resets on final quota (2 -> 3): exactly 1 succeeds, 5 hit ERR_RESET_LIMIT_REACHED.
+      CountDownLatch resetGate = new CountDownLatch(1);
+      List<Future<WireBoardReply>> resetFutures = new ArrayList<>();
+      for (int i = 0; i < 6; i++) {
+        resetFutures.add(pool.submit(() -> {
+          resetGate.await();
+          Packet pkt = dispatchOne(
+              db, makeSession(9301, "ConcTester"), P12EventSessionService.OP_EVENT_GACHA_RESET, eventBody);
+          return decodeBoardReply(pkt.body(), true);
+        }));
+      }
+      resetGate.countDown();
+      int resetOk = 0;
+      int resetLimit = 0;
+      for (Future<WireBoardReply> f : resetFutures) {
+        WireBoardReply reply = f.get();
+        if (reply.result() == P12GachaBoardService.ERR_OK) {
+          resetOk++;
+          check(reply.resetCount() == P12GachaBoardService.DEFAULT_MAX_RESET_COUNT, "winning reset has count=3");
+          assertUnopenedCellsMasked(reply.cells(), "winning concurrent reset");
+        } else if (reply.result() == P12GachaBoardService.ERR_RESET_LIMIT_REACHED) {
+          resetLimit++;
+        }
+      }
+      check(resetOk == 1 && resetLimit == 5, "concurrent final reset: 1 ok, 5 limit reached");
+      check(
+          scalarInt(db, "SELECT reset_count FROM p12_gacha_board WHERE character_id=9301 AND event_id='" + eventId + "'")
+              == P12GachaBoardService.DEFAULT_MAX_RESET_COUNT,
+          "persisted reset_count == 3 after concurrent reset");
+    } finally {
+      pool.shutdownNow();
+      P12WaveRouter.shutdownBatchEngine(db);
+      db.close();
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(Path.of(dbPath + "-wal"));
+      Files.deleteIfExists(Path.of(dbPath + "-shm"));
+      Files.deleteIfExists(tempDir);
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path tempDir = Files.createTempDirectory("jfzr-gacha-board-");
     Path dbPath = tempDir.resolve("gacha.db");
@@ -347,6 +586,8 @@ public final class P12GachaBoardRegression {
     try {
       verifyReadOnlyAndFull16PickAndResetLimits(db);
       verifyInventoryCostRewardAndRollback();
+      verifyEventWhitelistAndExpiration();
+      verifyConcurrentPickAndResetAtomicity();
       System.out.println("{\"p12GachaBoardAssertions\":" + assertions + ",\"status\":\"PASS\"}");
     } finally {
       P12WaveRouter.shutdownBatchEngine(db);
