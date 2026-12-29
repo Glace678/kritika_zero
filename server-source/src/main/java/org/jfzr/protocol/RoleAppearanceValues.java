@@ -15,6 +15,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import org.jfzr.data.dao.CharacterDao;
+import org.jfzr.data.dao.TransactionRollback;
 import org.jfzr.game.GameContext;
 
 final class RoleAppearanceValues {
@@ -39,7 +40,7 @@ final class RoleAppearanceValues {
       }
     }
 
-    ArrayList entries = new ArrayList();
+    var entries = new ArrayList<Map<String, Object>>();
 
     try (PreparedStatement findCharacterProtocolCustomizing =
         connection.prepareStatement(
@@ -70,56 +71,104 @@ final class RoleAppearanceValues {
     return m("CustomizingPartDatas", entries, "SelectedSkinColorIndex", (long) customizingIndex);
   }
 
-  void saveCustomizing(long saveCustomizingId, List<Map<String, Object>> entries) {
-    try {
-      try (Connection connection = this.ctx.database().open();
-          PreparedStatement insertCharacterProtocolCustomizing =
-              connection.prepareStatement(
-                  "INSERT INTO character_protocol_customizing VALUES(?,?,?,?,?,?) ON"
-                      + " CONFLICT(character_id,part_type) DO UPDATE SET"
-                      + " mesh_index=excluded.mesh_index,color1_index=excluded.color1_index,"
-                      + "color2_index=excluded.color2_index,source=excluded.source"); ) {
-        connection.setAutoCommit(false);
+  void saveCustomizing(long characterId, List<Map<String, Object>> entries) {
+    saveAppearance(characterId, entries, null);
+  }
 
-        for (Map lookup : entries) {
-          insertCharacterProtocolCustomizing.setLong(1, saveCustomizingId);
-          insertCharacterProtocolCustomizing.setString(2, (String) lookup.get("PartType"));
-          insertCharacterProtocolCustomizing.setInt(
-              3, ((Number) lookup.get("SelectedMeshInfoIndex")).intValue());
-          insertCharacterProtocolCustomizing.setInt(
-              4, ((Number) lookup.get("SelectedPart1ColorIndex")).intValue());
-          insertCharacterProtocolCustomizing.setInt(
-              5, ((Number) lookup.get("SelectedPart2ColorIndex")).intValue());
-          insertCharacterProtocolCustomizing.setString(
-              6, "verified create request customizing indices");
-          insertCharacterProtocolCustomizing.addBatch();
+  void saveCustomizing(long characterId, PlayerManagement.Customizing customizing) {
+    saveAppearance(characterId, customizing.parts(), customizing.skinIndex());
+  }
+
+  // Both cosmetic parts and skin are one user-visible appearance change.
+  private void saveAppearance(long characterId, List<Map<String, Object>> entries,
+      Integer skinIndex) {
+    try (Connection connection = ctx.database().open()) {
+      connection.setAutoCommit(false);
+      try {
+        saveParts(connection, characterId, entries);
+        if (skinIndex != null) {
+          saveSkin(connection, characterId, skinIndex);
         }
-
-        insertCharacterProtocolCustomizing.executeBatch();
         connection.commit();
+      } catch (SQLException | RuntimeException failure) {
+        TransactionRollback.connection(connection, failure);
+        throw failure;
       }
-    } catch (SQLException sqlFailure) {
-      throw new IllegalStateException("Save role customizing failed", sqlFailure);
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Save role customizing transaction failed", failure);
     }
   }
 
-  void saveCustomizing(
-      long saveCustomizingId, PlayerManagement.Customizing inputCustomizing) {
-    this.saveCustomizing(saveCustomizingId, inputCustomizing.parts());
+  private static final String PART_SOURCE = "verified create request customizing indices";
+  private static final String SKIN_SOURCE = "verified create request";
 
-    try {
-      try (Connection connection = this.ctx.database().open();
-          PreparedStatement insertCharacterProtocolCustomizingState =
-              connection.prepareStatement(
-                  "INSERT INTO character_protocol_customizing_state VALUES(?,?,'verified create"
-                      + " request') ON CONFLICT(character_id) DO UPDATE SET"
-                      + " skin_index=excluded.skin_index,source=excluded.source"); ) {
-        insertCharacterProtocolCustomizingState.setLong(1, saveCustomizingId);
-        insertCharacterProtocolCustomizingState.setInt(2, inputCustomizing.skinIndex());
-        insertCharacterProtocolCustomizingState.executeUpdate();
+  private static void saveParts(Connection connection, long characterId,
+      List<Map<String, Object>> entries) throws SQLException {
+    try (var write = connection.prepareStatement("""
+            INSERT INTO character_protocol_customizing VALUES(?,?,?,?,?,?)
+            ON CONFLICT(character_id,part_type) DO UPDATE SET
+              mesh_index=excluded.mesh_index,color1_index=excluded.color1_index,
+              color2_index=excluded.color2_index,source=excluded.source
+            """);
+        var read = connection.prepareStatement("""
+            SELECT 1 FROM character_protocol_customizing
+            WHERE character_id=? AND part_type=? AND mesh_index=? AND color1_index=?
+              AND color2_index=? AND source=? COLLATE BINARY
+            """)) {
+      write.setLong(1, characterId);
+      read.setLong(1, characterId);
+      for (var part : entries) {
+        String partType = (String) part.get("PartType");
+        int mesh = ((Number) part.get("SelectedMeshInfoIndex")).intValue();
+        int color1 = ((Number) part.get("SelectedPart1ColorIndex")).intValue();
+        int color2 = ((Number) part.get("SelectedPart2ColorIndex")).intValue();
+        write.setString(2, partType);
+        write.setInt(3, mesh);
+        write.setInt(4, color1);
+        write.setInt(5, color2);
+        write.setString(6, PART_SOURCE);
+        if (write.executeUpdate() != 1) {
+          throw new SQLException("Appearance part was not written: " + partType);
+        }
+        read.setString(2, partType);
+        read.setInt(3, mesh);
+        read.setInt(4, color1);
+        read.setInt(5, color2);
+        read.setString(6, PART_SOURCE);
+        verifyWritten(read, "Appearance part was not persisted: " + partType);
       }
-    } catch (SQLException sqlFailure) {
-      throw new IllegalStateException("Save customizing skin index failed", sqlFailure);
+    }
+  }
+
+  private static void saveSkin(Connection connection, long characterId, int skinIndex)
+      throws SQLException {
+    try (var write = connection.prepareStatement("""
+            INSERT INTO character_protocol_customizing_state VALUES(?,?,?)
+            ON CONFLICT(character_id) DO UPDATE SET
+              skin_index=excluded.skin_index,source=excluded.source
+            """);
+        var read = connection.prepareStatement("""
+            SELECT 1 FROM character_protocol_customizing_state
+            WHERE character_id=? AND skin_index=? AND source=? COLLATE BINARY
+            """)) {
+      write.setLong(1, characterId);
+      write.setInt(2, skinIndex);
+      write.setString(3, SKIN_SOURCE);
+      if (write.executeUpdate() != 1) {
+        throw new SQLException("Appearance skin was not written");
+      }
+      read.setLong(1, characterId);
+      read.setInt(2, skinIndex);
+      read.setString(3, SKIN_SOURCE);
+      verifyWritten(read, "Appearance skin was not persisted");
+    }
+  }
+
+  private static void verifyWritten(PreparedStatement read, String failure) throws SQLException {
+    try (var row = read.executeQuery()) {
+      if (!row.next()) {
+        throw new SQLException(failure);
+      }
     }
   }
 
@@ -154,7 +203,7 @@ final class RoleAppearanceValues {
 
   static Map<String, Object> metadata(Connection connection, long metadataId)
       throws SQLException {
-    LinkedHashMap orderedLookup;
+    Map<String, Object> orderedLookup;
     try (PreparedStatement findGameCharacter =
         connection.prepareStatement(
             "SELECT"
@@ -168,7 +217,7 @@ final class RoleAppearanceValues {
           throw new IllegalArgumentException("Unknown character");
         }
 
-        LinkedHashMap currentOrderedLookup = new LinkedHashMap();
+        var currentOrderedLookup = new LinkedHashMap<String, Object>();
 
         for (String text : List.of("created_at", "updated_at", "delete_at", "daily_time")) {
           currentOrderedLookup.put(text, rows.getString(text));
@@ -215,21 +264,23 @@ final class RoleAppearanceValues {
       }
 
       try (ResultSet rows = statement.executeQuery()) {
-        while (rows.next()) {
-          String currentText = rows.getString(1);
-          String localText = rows.getString(2);
-
-          set(
-              lookup,
-              currentText,
-              switch (localText) {
-                case "string" -> rows.getString(3);
-                case "float" -> Float.parseFloat(rows.getString(3));
-                case "integer" -> Long.parseLong(rows.getString(3));
-                default -> throw new IllegalStateException("Unknown role scalar type");
-              });
-        }
+        applyConfiguredRows(rows, lookup);
       }
+    }
+  }
+
+  private static void applyConfiguredRows(ResultSet rows, Map<String, Object> lookup)
+      throws SQLException {
+    while (rows.next()) {
+      String field = rows.getString(1);
+      String type = rows.getString(2);
+      Object value = switch (type) {
+        case "string" -> rows.getString(3);
+        case "float" -> Float.parseFloat(rows.getString(3));
+        case "integer" -> Long.parseLong(rows.getString(3));
+        default -> throw new IllegalStateException("Unknown role scalar type");
+      };
+      set(lookup, field, value);
     }
   }
 
@@ -237,10 +288,12 @@ final class RoleAppearanceValues {
     String[] split = setKey.split("\\.");
 
     for (int currentIndex = 0; currentIndex < split.length - 1; currentIndex++) {
-      if (!(lookup.get(split[currentIndex]) instanceof Map child)) {
+      if (!(lookup.get(split[currentIndex]) instanceof Map<?, ?> child)) {
         throw new IllegalArgumentException("Unknown role scalar path " + setKey);
       }
-      lookup = child;
+      @SuppressWarnings("unchecked")
+      var next = (Map<String, Object>) child;
+      lookup = next;
     }
 
     if (!lookup.containsKey(split[split.length - 1])) {
@@ -252,14 +305,15 @@ final class RoleAppearanceValues {
 
   static Map<String, Object> identity(
       RoleBusinessFrames.Snapshot inputSnapshot, Object... arguments) {
-    Map lookup = m("AccountId", inputSnapshot.account(), "PlayerId", inputSnapshot.character().name());
+    Map<String, Object> lookup = m("AccountId", inputSnapshot.account(),
+        "PlayerId", inputSnapshot.character().name());
     lookup.putAll(m(arguments));
     return lookup;
   }
 
   static Map<String, Object> withIdentity(
       RoleBusinessFrames.Snapshot inputSnapshot, Map<String, Object> lookup) {
-    Map currentLookup = identity(inputSnapshot);
+    Map<String, Object> currentLookup = identity(inputSnapshot);
     currentLookup.putAll(lookup);
     return currentLookup;
   }
