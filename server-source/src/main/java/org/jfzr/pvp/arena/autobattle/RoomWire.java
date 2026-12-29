@@ -40,7 +40,8 @@ final class RoomWire {
     String filter = """
         FROM p14_auto_room r JOIN game_character c ON c.id=r.owner_id
         WHERE c.delete_at IS NULL AND (? OR NOT EXISTS(
-          SELECT 1 FROM p14_auto_seat s WHERE s.room_id=r.id AND s.seat=1))
+          SELECT 1 FROM p14_auto_seat s JOIN game_character gc ON gc.id=s.character_id
+          WHERE s.room_id=r.id AND s.seat=1 AND gc.delete_at IS NULL))
         """;
     int count = store.scalar("SELECT count(*) " + filter, all);
     long pageCount = ((long) count + size - 1) / size;
@@ -51,8 +52,11 @@ final class RoomWire {
     int length = HEADER_SIZE;
     for (int id : ids) {
       byte[] entry = encode(store.room(id));
-      length += ITEM_HEADER_SIZE + entry.length;
-      require(length <= FRAME_LIMIT, "room page exceeds frame");
+      int entryBytes = ITEM_HEADER_SIZE + entry.length;
+      if (length + entryBytes > FRAME_LIMIT) {
+        continue;
+      }
+      length += entryBytes;
       records.add(entry);
     }
     reply.put("MaxPageCount", pageCount);

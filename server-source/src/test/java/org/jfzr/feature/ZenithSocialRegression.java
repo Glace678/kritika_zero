@@ -458,32 +458,56 @@ public final class ZenithSocialRegression {
   }
 
   private void unresolvedEnd() throws Exception {
-    var live = new EmbeddedChannel();
+    var route = P12BinaryWireCodec.route(0xDDCD);
+    var liveA = new EmbeddedChannel();
+    var liveB = new EmbeddedChannel();
     try {
-      Session online = new Session("local-channel", live, null);
-      online.characterId(101);
-      online.accountId(FIRST);
-      online.account("Alice");
-      List<Packet> emitted = new ArrayList<>();
-      boolean handled = P12WaveRouter.dispatch(db, P12WaveRouter.batchEngineFor(db), online,
-          new Packet(0xDDCD, ZenithSocialLoopback.businessWire(0xDDCD, EMPTY, 0)), emitted::add);
-      check(handled && emitted.size() == 1, "expected authoritative end reply, got " + emitted.size());
-      var route = P12BinaryWireCodec.route(0xDDCD);
-      check(emitted.getFirst().opcode() == route.s2cOpcode(), "unexpected end reply opcode");
-      var endReply = P12BinaryWireCodec.decodeReply(route, emitted.getFirst().body());
-      check(endReply != null, "end reply failed to decode");
+      Session onlineA = new Session("local-channel-a", liveA, null);
+      onlineA.characterId(101);
+      onlineA.accountId(FIRST);
+      onlineA.account("Alice");
+      Session onlineB = new Session("local-channel-b", liveB, null);
+      onlineB.characterId(102);
+      onlineB.accountId(SECOND);
+      onlineB.account("Bob");
+      List<Packet> emittedA = new ArrayList<>();
+      boolean handledA = P12WaveRouter.dispatch(db, P12WaveRouter.batchEngineFor(db), onlineA,
+          new Packet(0xDDCD, ZenithSocialLoopback.businessWire(0xDDCD, EMPTY, 0)), emittedA::add);
+      check(handledA && emittedA.size() == 1, "expected owner end reply, got " + emittedA.size());
+      check(emittedA.getFirst().opcode() == route.s2cOpcode(), "unexpected owner reply opcode");
+      var endA = P12BinaryWireCodec.decodeReply(route, emittedA.getFirst().body());
+      long goldAfterFirst = Long.parseLong(scalar("SELECT gold FROM game_character WHERE id=101"));
+      List<Packet> emittedB = new ArrayList<>();
+      boolean handledB = P12WaveRouter.dispatch(db, P12WaveRouter.batchEngineFor(db), onlineB,
+          new Packet(0xDDCD, ZenithSocialLoopback.businessWire(0xDDCD, EMPTY, 0)), emittedB::add);
+      check(handledB && emittedB.size() == 1, "expected guest end reply, got " + emittedB.size());
+      check(emittedB.getFirst().opcode() == route.s2cOpcode(), "unexpected guest reply opcode");
+      var endB = P12BinaryWireCodec.decodeReply(route, emittedB.getFirst().body());
+      int roundA = ((Number) endA.get("CurrentRound")).intValue();
+      int roundB = ((Number) endB.get("CurrentRound")).intValue();
+      check(roundA > 0 && roundA == roundB, "0x29F0 CurrentRound mismatch");
+      check(endA.get("WonTeamType").equals(endB.get("WonTeamType")), "0x29F0 WonTeamType mismatch");
+      String winnerName = String.valueOf(endA.get("WonTeamPlayerId"));
+      check(("Wind".equals(winnerName) || "Snow".equals(winnerName))
+          && winnerName.equals(endB.get("WonTeamPlayerId")), "0x29F0 WonTeamPlayerId mismatch");
+      check(Boolean.TRUE.equals(endA.get("IsRoomOwner"))
+          && Boolean.FALSE.equals(endB.get("IsRoomOwner")), "0x29F0 IsRoomOwner mismatch");
+      check(Long.parseLong(scalar("SELECT gold FROM game_character WHERE id=101")) == goldAfterFirst,
+          "second 0xDDCD double-credited gold");
       P12WaveRouter.flushBatchEngine(db);
       check("1".equals(scalar("SELECT hit_count FROM p12_wave_audit_log WHERE c2s_opcode=56781"
           + " AND character_id=101")), "settlement not audited");
     } finally {
-      live.finishAndReleaseAll();
+      liveA.finishAndReleaseAll();
+      liveB.finishAndReleaseAll();
     }
     check("1".equals(scalar("SELECT count(*) FROM p14_auto_battle_log")), "authoritative battle log missing");
     check("2".equals(scalar("SELECT count(*) FROM p14_auto_rating")), "rating rows missing");
     check("1".equals(scalar("SELECT sum(clear_count) FROM p12_autobattle_session")), "winner clear missing");
     int winnerId = Integer.parseInt(scalar("SELECT winner_id FROM p14_auto_battle_log LIMIT 1"));
     check(dao.loadProgressionLevel(winnerId, "autobattle_clears", 0) == 1, "winner progress missing");
-    check(rejectEnd(alice), "duplicate 0xDDCD accepted");
+    check(rejectEnd(alice), "3rd 0xDDCD by owner accepted");
+    check(rejectEnd(bob), "3rd 0xDDCD by guest accepted");
     check("1".equals(scalar("SELECT count(*) FROM p14_auto_battle_log")), "duplicate 0xDDCD re-settled");
     check("1".equals(scalar("SELECT count(*) FROM character_inventory")), "unearned item");
     check("7".equals(scalar("SELECT stack_count FROM character_inventory WHERE id=8")), "lost material");
@@ -518,6 +542,9 @@ public final class ZenithSocialRegression {
     expect(alice, 0xCE20, EMPTY, false);
     expect(alice, 0xCE20, create("missing", 0), false);
     expect(alice, 0xCE20, create("RgCd01_St01", 1), false);
+    byte[] tooLong = new PacketWriter().bytes(wide("A".repeat(33))).u32(0)
+        .bytes(wide("")).bytes(wide("RgCd01_St01")).toByteArray();
+    expect(alice, 0xCE20, tooLong, false);
     var open = expect(alice, 0xCE20, create("RgCd01_St01", 0), true);
     int room = (int) number(open, "RoomNumber");
     check(room > 0, "bad room id");
@@ -529,6 +556,7 @@ public final class ZenithSocialRegression {
     expect(casey, 0xEB2A, join(room), false);
     selections();
     unresolvedEnd();
+    hardeningNegatives(room);
     expect(bob, 0x6162, wide("Wind"), false);
     expect(alice, 0x6162, wide("Snow"), true);
     check("0".equals(scalar("SELECT count(*) FROM p14_auto_card")), "cards retained after kick");
@@ -536,6 +564,40 @@ public final class ZenithSocialRegression {
     expect(alice, 0x8EFD, EMPTY, true);
     check("0".equals(scalar("SELECT count(*) FROM p14_auto_room")), "owner left ghost room");
     check("0".equals(scalar("SELECT count(*) FROM p14_auto_seat")), "owner left ghost seats");
+  }
+
+  private void hardeningNegatives(int room) throws Exception {
+    // Locked phase: ready(false) and KickPlayer rejected; LeaveRoom forfeits ELO with 0 gold.
+    expect(alice, 0xA3D6, new byte[] {1}, true);
+    expect(bob, 0xA3D6, new byte[] {1}, true);
+    expect(alice, 0x034B, card("Card_Growth_Ep03_DeadWalker", true), true);
+    verifyBoard(alice, 1, 0, true);
+    expect(bob, 0xA3D6, new byte[] {0}, false);
+    expect(alice, 0x6162, wide("Snow"), false);
+    int bobRatingBefore = Integer.parseInt(scalar("SELECT rating FROM p14_auto_rating WHERE character_id=102"));
+    long aliceGoldBefore = Long.parseLong(scalar("SELECT gold FROM game_character WHERE id=101"));
+    expect(bob, 0x8EFD, EMPTY, true);
+    int bobRatingAfter = Integer.parseInt(scalar("SELECT rating FROM p14_auto_rating WHERE character_id=102"));
+    check(bobRatingAfter < bobRatingBefore, "locked leave did not penalize ELO");
+    check(Long.parseLong(scalar("SELECT gold FROM game_character WHERE id=101")) == aliceGoldBefore,
+        "forfeit granted gold");
+    // Oversized legacy title in DB does not break GetRoomList.
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("INSERT INTO p14_auto_room(title,stage_id,owner_id,cost) VALUES('"
+          + "Z".repeat(40000) + "','RgCd01_St01',103,0)");
+      st.execute("INSERT INTO p14_auto_seat(character_id,account_id,room_id,seat,state)"
+          + " SELECT 103,1030,id,0,'WAITING' FROM p14_auto_room WHERE owner_id=103");
+    }
+    byte[] listReq = new PacketWriter().u32(1).u32(10).u32(0).u8(1).toByteArray();
+    SocialBody listBody = new SocialBody(new Packet(0x94EB, raw(bob, 0x4921, listReq)));
+    check(listBody.number() == 0 && listBody.u16() == 14635 && listBody.u16() == 14652,
+        "room list failed with legacy oversized title");
+    check(listBody.number() == 1, "oversized legacy room was not skipped cleanly");
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("DELETE FROM p14_auto_room WHERE owner_id=103");
+    }
+    // Re-join bob so remaining rooms() kick/race checks continue cleanly.
+    expect(bob, 0xEB2A, join(room), true);
   }
 
   private void run() throws Exception {
