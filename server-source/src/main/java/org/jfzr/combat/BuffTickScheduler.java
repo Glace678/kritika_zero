@@ -32,6 +32,8 @@ public final class BuffTickScheduler implements AutoCloseable {
   private static final Logger log = LoggerFactory.getLogger(BuffTickScheduler.class);
   private static final long DEFAULT_TICK_MS = 200L;
   private static final int MAX_FLOORS = 4096;
+  private static final int MAX_FLOORS_PER_OWNER = 64;
+  private static final long MAX_FLOOR_DURATION_MS = 600_000L;
   private static final long WALL_CLOCK_THRESHOLD_MS = 1_000_000_000_000L;
 
   public record BuffSpec(
@@ -310,7 +312,7 @@ public final class BuffTickScheduler implements AutoCloseable {
     floors.keySet().removeIf(key -> key.ownerSerial() == actorSerial);
   }
 
-  public void addFloor(FloorEffect floor) {
+  public synchronized void addFloor(FloorEffect floor) {
     if (floor == null || !hasFiniteCoords(floor)) {
       return;
     }
@@ -319,18 +321,33 @@ public final class BuffTickScheduler implements AutoCloseable {
       floors.remove(key);
       return;
     }
-    if (!floors.containsKey(key) && floors.size() >= MAX_FLOORS) {
-      log.warn("[buff] Floor capacity {} reached; dropping floor {}", MAX_FLOORS, floor.floorId());
+    long nowMs = effectiveNowMs();
+    if (floor.endTimeMs() == Long.MAX_VALUE
+        || floor.endTimeMs() > saturatingAdd(nowMs, MAX_FLOOR_DURATION_MS)) {
+      log.warn("[buff] Floor {} for owner {} rejected due to excessive endTimeMs {} (now={})",
+          floor.floorId(), floor.ownerSerial(), floor.endTimeMs(), nowMs);
       return;
+    }
+    if (!floors.containsKey(key)) {
+      pruneExpiredFloors(nowMs);
+      if (countOwnerFloors(floor.ownerSerial()) >= MAX_FLOORS_PER_OWNER) {
+        log.warn("[buff] Owner {} floor quota {} reached; dropping floor {}",
+            floor.ownerSerial(), MAX_FLOORS_PER_OWNER, floor.floorId());
+        return;
+      }
+      if (floors.size() >= MAX_FLOORS) {
+        log.warn("[buff] Floor capacity {} reached; dropping floor {}", MAX_FLOORS, floor.floorId());
+        return;
+      }
     }
     floors.put(key, floor);
   }
 
-  public boolean removeFloor(int ownerSerial, int floorSerial) {
+  public synchronized boolean removeFloor(int ownerSerial, int floorSerial) {
     return floors.remove(new FloorKey(ownerSerial, floorSerial)) != null;
   }
 
-  public boolean updateFloor(
+  public synchronized boolean updateFloor(
       int ownerSerial, int floorSerial,
       float posX, float posY, float posZ,
       float dirX, float dirY, float dirZ) {
@@ -347,7 +364,7 @@ public final class BuffTickScheduler implements AutoCloseable {
         != null;
   }
 
-  public List<FloorEffect> activeFloors(long nowMs) {
+  public synchronized List<FloorEffect> activeFloors(long nowMs) {
     pruneExpiredFloors(nowMs);
     return List.copyOf(floors.values());
   }
@@ -502,7 +519,25 @@ public final class BuffTickScheduler implements AutoCloseable {
   }
 
   private void pruneExpiredFloors(long nowMs) {
-    floors.values().removeIf(floor -> floor.endTimeMs() <= 0L || nowMs >= floor.endTimeMs());
+    long pruneNowMs = sanitizeFloorPruneNowMs(nowMs);
+    floors.values().removeIf(floor -> floor.endTimeMs() <= 0L || pruneNowMs >= floor.endTimeMs());
+  }
+
+  private long sanitizeFloorPruneNowMs(long nowMs) {
+    if (nowMs >= Long.MAX_VALUE - MAX_FLOOR_DURATION_MS) {
+      return effectiveNowMs();
+    }
+    return nowMs;
+  }
+
+  private int countOwnerFloors(int ownerSerial) {
+    int count = 0;
+    for (FloorKey existingKey : floors.keySet()) {
+      if (existingKey.ownerSerial() == ownerSerial) {
+        count++;
+      }
+    }
+    return count;
   }
 
   private boolean isActorDead(int actorSerial) {

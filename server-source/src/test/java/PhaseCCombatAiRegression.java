@@ -381,6 +381,68 @@ public final class PhaseCCombatAiRegression {
       Thread.sleep(70L);
     }
     verifyBuffTickSchedulerHardening();
+    verifyBuffTickSchedulerFloorGuards();
+  }
+
+  private static void verifyBuffTickSchedulerFloorGuards() {
+    try (BuffTickScheduler buffs = new BuffTickScheduler(50L, null, null)) {
+      buffs.tickOnce(1_000L);
+
+      // (a) Reject Long.MAX_VALUE and excessive floor durations (> 600_000ms)
+      buffs.addFloor(new BuffTickScheduler.FloorEffect(
+          701, 1, "F_Perm", 0, 0, 0, 0, 0, 1, Long.MAX_VALUE, true));
+      buffs.addFloor(new BuffTickScheduler.FloorEffect(
+          701, 2, "F_TooLong", 0, 0, 0, 0, 0, 1, 1_000L + 600_001L, true));
+      check(buffs.activeFloors(1_000L).isEmpty(),
+          "Long.MAX_VALUE and over-cap duration floors rejected");
+
+      // (b) Per-owner quota caps a single owner at 64 while another owner still succeeds
+      for (int i = 0; i < 70; i++) {
+        buffs.addFloor(new BuffTickScheduler.FloorEffect(
+            701, 100 + i, "F_Spam_" + i, 0, 0, 0, 0, 0, 1, 11_000L, true));
+      }
+      long owner701Count = buffs.activeFloors(1_000L).stream()
+          .filter(f -> f.ownerSerial() == 701).count();
+      check(owner701Count == 64L, "single owner capped at per-owner floor quota (64)");
+
+      buffs.addFloor(new BuffTickScheduler.FloorEffect(
+          702, 1, "F_OtherOwner", 1, 2, 3, 0, 0, 1, 21_000L, true));
+      long owner702Count = buffs.activeFloors(1_000L).stream()
+          .filter(f -> f.ownerSerial() == 702).count();
+      check(owner702Count == 1L, "other owner can still add floor when attacker hits quota");
+
+      // Updating an existing floor key for a full owner still succeeds with valid duration,
+      // while attempting to overwrite it with Long.MAX_VALUE is rejected
+      buffs.addFloor(new BuffTickScheduler.FloorEffect(
+          701, 100, "F_Spam_0_Updated", 5, 6, 7, 0, 0, 1, 12_000L, true));
+      buffs.addFloor(new BuffTickScheduler.FloorEffect(
+          701, 100, "F_Spam_0_Perm", 5, 6, 7, 0, 0, 1, Long.MAX_VALUE, true));
+      BuffTickScheduler.FloorEffect updated = buffs.activeFloors(1_000L).stream()
+          .filter(f -> f.ownerSerial() == 701 && f.floorSerial() == 100)
+          .findFirst().orElseThrow();
+      check("F_Spam_0_Updated".equals(updated.floorId()) && updated.endTimeMs() == 12_000L,
+          "existing floor updates within cap and ignores Long.MAX_VALUE overwrite");
+
+      // (c) activeFloors(Long.MAX_VALUE) must not wipe active unexpired floors,
+      // while real expired timestamps still prune normally
+      List<BuffTickScheduler.FloorEffect> afterSentinel = buffs.activeFloors(Long.MAX_VALUE);
+      check(afterSentinel.size() == 65, "activeFloors(Long.MAX_VALUE) does not wipe active floors");
+      List<BuffTickScheduler.FloorEffect> afterNearMax = buffs.activeFloors(Long.MAX_VALUE - 10L);
+      check(afterNearMax.size() == 65, "activeFloors(near Long.MAX_VALUE) does not wipe active floors");
+
+      List<BuffTickScheduler.FloorEffect> afterOwner701Expired = buffs.activeFloors(12_000L);
+      check(afterOwner701Expired.size() == 1 && afterOwner701Expired.get(0).ownerSerial() == 702,
+          "real expired timestamp prunes expired floors and keeps unexpired ones");
+
+      // Lazy prune on addFloor allows owner 701 to add again once clock advances past expiry
+      buffs.tickOnce(12_000L);
+      buffs.addFloor(new BuffTickScheduler.FloorEffect(
+          701, 500, "F_AfterExpiry", 0, 0, 0, 0, 0, 1, 25_000L, true));
+      check(buffs.activeFloors(12_000L).size() == 2,
+          "owner can add new floor after previous floors expire");
+      check(buffs.activeFloors(25_000L).isEmpty(),
+          "all floors pruned once real clock reaches expiry");
+    }
   }
 
   private static void verifyBuffTickSchedulerHardening() {
