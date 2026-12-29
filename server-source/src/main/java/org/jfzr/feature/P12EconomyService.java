@@ -6,6 +6,7 @@
 
 package org.jfzr.feature;
 
+import java.math.BigInteger;
 import java.security.SecureRandom;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -23,6 +24,8 @@ import org.jfzr.data.dao.P12ContentCatalogDao;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.TradeModels;
+import org.jfzr.economy.zenith.StockIdentity;
+import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.session.Session;
@@ -65,6 +68,8 @@ public final class P12EconomyService {
   public static final int OP_CASHSHOP_EXPAND_AVATAR_QS = 0xFD93;
 
   private static final SecureRandom LUCKY_RNG = new SecureRandom();
+  private static final BigInteger FEE_BPS_DENOMINATOR = BigInteger.valueOf(10000L);
+  private static final BigInteger MAX_WALLET_GOLD = BigInteger.valueOf(Integer.MAX_VALUE);
   private static final Map<Database, Boolean> BETTING_SCHEMA_READY =
       Collections.synchronizedMap(new WeakHashMap<>());
 
@@ -274,18 +279,7 @@ public final class P12EconomyService {
       return true;
     }
     ensureBettingSchema(stateDao);
-    long now = System.currentTimeMillis();
-    BettingRound active = stateDao.runAtomic(false, P12EconomyService::loadLatestBettingRound);
-    int roundId = 1;
-    if (active != null) {
-      boolean closed = !"OPEN".equals(active.state()) || (active.closeAt() > 0L && now >= active.closeAt());
-      if (closed) {
-        overrides.put("Result", 1);
-        return true;
-      }
-      roundId = active.roundId();
-    }
-    var stock = P12StockSaveBridge.placeBettingStakeAtomic(stateDao, characterId, roundId, bettingType, stake);
+    var stock = P12StockSaveBridge.placeBettingStakeAtomic(stateDao, characterId, 1, bettingType, stake);
     if (!stock.applied()) {
       overrides.put("Result", 1);
       return true;
@@ -344,17 +338,46 @@ public final class P12EconomyService {
           return 0L;
         }
         long[] pools = readRoundPools(conn, roundId, round.winningOption());
-        long distributable = pools[0] - (pools[0] * round.feeBps() / 10000L);
+        long distributable = computeDistributablePool(pools[0], round.feeBps());
         long winningPool = pools[1];
         long payout = settleCharacterTicketsInTx(conn, characterId, roundId, round.winningOption(), distributable, winningPool, now);
         if (payout > 0L) {
-          StockLedgerRows.adjustCharacterWallet(conn, characterId, payout, 0L);
+          long[] after = StockLedgerRows.adjustCharacterWallet(conn, characterId, payout, 0L);
+          if (UnifiedGameLedgerRepository.enabled() && StockIdentity.hasIdentityColumns(conn)) {
+            var journal = new UnifiedGameLedgerRepository(conn, OP_BETTING_REWARD, null);
+            StockIdentity.assertWallet(conn, characterId, after[0], after[1]);
+            journal.grant(characterId, "betting", "GOLD", 0, payout, after[0]);
+          }
         }
         return payout;
       });
     } catch (BusinessRejectionException rejected) {
       return 0L;
     }
+  }
+
+  public static long computeDistributablePool(long totalPool, int feeBps) {
+    if (totalPool <= 0L) {
+      return 0L;
+    }
+    int safeFeeBps = Math.max(0, Math.min(10000, feeBps));
+    BigInteger total = BigInteger.valueOf(totalPool);
+    BigInteger fee = total.multiply(BigInteger.valueOf(safeFeeBps)).divide(FEE_BPS_DENOMINATOR);
+    return total.subtract(fee).longValueExact();
+  }
+
+  public static long computeTicketPayout(long stake, long distributable, long winPool) {
+    if (stake <= 0L || distributable <= 0L || winPool <= 0L) {
+      return 0L;
+    }
+    BigInteger exact =
+        BigInteger.valueOf(stake)
+            .multiply(BigInteger.valueOf(distributable))
+            .divide(BigInteger.valueOf(winPool));
+    if (exact.signum() < 0 || exact.compareTo(MAX_WALLET_GOLD) > 0) {
+      throw new BusinessRejectionException("Betting ticket payout exceeds wallet ceiling");
+    }
+    return exact.longValueExact();
   }
 
   private static int findClaimableSettledRound(Connection conn, int characterId) throws SQLException {
@@ -392,8 +415,15 @@ public final class P12EconomyService {
         up.setString(1, nextStatus);
         up.setLong(2, now);
         up.setLong(3, t[0]);
-        if (up.executeUpdate() == 1 && won) {
-          totalPayout = Math.addExact(totalPayout, Math.multiplyExact(t[2], distributable) / winPool);
+        if (up.executeUpdate() != 1) {
+          throw new BusinessRejectionException("Betting ticket status update was not applied");
+        }
+        if (won) {
+          long ticketPayout = computeTicketPayout(t[2], distributable, winPool);
+          totalPayout += ticketPayout;
+          if (totalPayout < 0L || totalPayout > Integer.MAX_VALUE) {
+            throw new BusinessRejectionException("Betting total payout exceeds wallet ceiling");
+          }
         }
       }
     }
@@ -467,7 +497,7 @@ public final class P12EconomyService {
     double rate = 0.0;
     if (round != null && round.winningOption() >= 0) {
       long[] pools = readRoundPools(conn, roundId, round.winningOption());
-      long dist = pools[0] - (pools[0] * round.feeBps() / 10000L);
+      long dist = computeDistributablePool(pools[0], round.feeBps());
       rate = pools[1] > 0L ? (double) dist / (double) pools[1] : 0.0;
     }
     return new BettingPoolSummary(roundId, round == null ? "" : round.state(), totalStake, totalCount,
