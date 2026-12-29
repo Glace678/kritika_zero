@@ -5,6 +5,8 @@
 
 package org.jfzr.game;
 
+import java.util.LinkedHashSet;
+import java.util.Set;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.CharacterTutorialDao;
 import org.jfzr.protocol.Packet;
@@ -34,14 +36,16 @@ public final class TutorialProgressSync {
           return packet;
         } else {
           CharacterTutorialDao.State currentState = gameContext.tutorials().state(character.id());
+          Set<String> sanitizedMarkers =
+              sanitizeMarkers(character.id(), currentState.markers());
           byte[] synchronize =
               TutorialNoticeCodec.synchronize(
-                  packet.body(), currentState.managed(), currentState.markers());
+                  packet.body(), currentState.managed(), sanitizedMarkers);
           log.info(
               "[tutorial-state] char={} name={} tutorialDone={} markers={} snapshot before"
                   + " selection/loading",
               new Object[] {
-                character.id(), currentString, currentState.tutorialDone(), currentState.markers()
+                character.id(), currentString, currentState.tutorialDone(), sanitizedMarkers
               });
           return new Packet(packet.opcode(), synchronize);
         }
@@ -75,14 +79,37 @@ public final class TutorialProgressSync {
         .toByteArray();
   }
 
+  static Set<String> sanitizeMarkers(long characterId, Set<String> markers) {
+    LinkedHashSet<String> sanitized = new LinkedHashSet<>();
+    int invalidCount = 0;
+    int overflowCount = 0;
+    for (String marker : markers) {
+      if (!TutorialNoticeCodec.isValidTutorialId(marker)) {
+        invalidCount++;
+      } else if (sanitized.size() >= CharacterTutorialDao.MAX_MARKERS_PER_CHARACTER) {
+        overflowCount++;
+      } else {
+        sanitized.add(marker);
+      }
+    }
+    if (invalidCount > 0 || overflowCount > 0) {
+      log.warn(
+          "[tutorial-state] char={} filtered {} invalid and {} overflow historical markers",
+          characterId,
+          invalidCount,
+          overflowCount);
+    }
+    return Set.copyOf(sanitized);
+  }
+
   public static Report parseReport(byte[] body) {
     if (body == null || body.length < 4) {
       return null;
     }
     try {
       PacketReader reader = new PacketReader(body);
-      String playerId = readWideString(reader, 512);
-      String tutorialId = readWideString(reader, 1024);
+      String playerId = readWideString(reader, TutorialNoticeCodec.MAX_TUTORIAL_ID_LENGTH + 1);
+      String tutorialId = readWideString(reader, TutorialNoticeCodec.MAX_TUTORIAL_ID_LENGTH + 1);
       int trailing = reader.remaining();
       if (trailing != 0 && trailing != 3) {
         return null;

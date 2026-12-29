@@ -12,40 +12,42 @@ import java.util.LinkedHashSet;
 import java.util.Set;
 
 public final class TutorialNoticeCodec {
+  public static final int MAX_TUTORIAL_ID_LENGTH = 511;
+  public static final int MAX_TUTORIAL_COUNT = 4096;
+
   private TutorialNoticeCodec() {}
+
+  public static boolean isValidTutorialId(String tutorialId) {
+    if (tutorialId == null || tutorialId.isEmpty() || tutorialId.length() > MAX_TUTORIAL_ID_LENGTH) {
+      return false;
+    }
+    for (int index = 0; index < tutorialId.length(); index++) {
+      char ch = tutorialId.charAt(index);
+      if (Character.isISOControl(ch) || Character.isWhitespace(ch)) {
+        return false;
+      }
+    }
+    return true;
+  }
 
   public static byte[] merge(byte[] payload, Collection<String> values) {
     if (values.isEmpty()) {
       return payload;
-    } else {
-      TutorialNoticeCodec.Span span = tutorials(payload);
-      LinkedHashSet members = new LinkedHashSet<>(span.ids());
-
-      for (String text : values) {
-        if (text == null || text.isBlank() || text.length() > 1023 || text.indexOf(0) >= 0) {
-          throw new IllegalArgumentException("Invalid tutorial notice id");
-        }
-
-        members.add(text);
-      }
-
-      if (members.equals(span.ids())) {
-        return payload;
-      } else {
-        PacketWriter packetWriter =
-            new PacketWriter()
-                .bytes(Arrays.copyOfRange(payload, 0, span.countAt()))
-                .u32((long) members.size());
-
-        for (String currentText : (java.lang.Iterable<String>) (java.lang.Iterable<?>) (members)) {
-          packetWriter.bytes(RoleListBuilder.wstr(currentText));
-        }
-
-        return packetWriter
-            .bytes(Arrays.copyOfRange(payload, span.end(), payload.length))
-            .toByteArray();
-      }
     }
+    TutorialNoticeCodec.Span span = tutorials(payload);
+    LinkedHashSet<String> members = new LinkedHashSet<>(span.ids());
+
+    for (String text : values) {
+      if (!isValidTutorialId(text)) {
+        throw new IllegalArgumentException("Invalid tutorial notice id");
+      }
+      members.add(text);
+    }
+
+    if (members.size() > MAX_TUTORIAL_COUNT) {
+      throw new IllegalArgumentException("Invalid tutorial count");
+    }
+    return writeSpan(payload, span, members);
   }
 
   public static Set<String> read(byte[] payload) {
@@ -55,33 +57,39 @@ public final class TutorialNoticeCodec {
   public static byte[] synchronize(
       byte[] payload, Collection<String> values, Collection<String> inputValues) {
     TutorialNoticeCodec.Span span = tutorials(payload);
-    LinkedHashSet members = new LinkedHashSet<>(span.ids());
+    LinkedHashSet<String> members = new LinkedHashSet<>(span.ids());
     members.removeAll(values);
 
     for (String text : inputValues) {
-      if (text == null || text.isBlank() || text.length() > 1023 || text.indexOf(0) >= 0) {
+      if (!isValidTutorialId(text)) {
         throw new IllegalArgumentException("Invalid tutorial state marker");
       }
-
       members.add(text);
     }
 
+    if (members.size() > MAX_TUTORIAL_COUNT) {
+      throw new IllegalArgumentException("Invalid tutorial count");
+    }
+    return writeSpan(payload, span, members);
+  }
+
+  private static byte[] writeSpan(
+      byte[] payload, TutorialNoticeCodec.Span span, Set<String> members) {
     if (members.equals(span.ids())) {
       return payload;
-    } else {
-      PacketWriter packetWriter =
-          new PacketWriter()
-              .bytes(Arrays.copyOfRange(payload, 0, span.countAt()))
-              .u32((long) members.size());
-
-      for (String currentText : (java.lang.Iterable<String>) (java.lang.Iterable<?>) (members)) {
-        packetWriter.bytes(RoleListBuilder.wstr(currentText));
-      }
-
-      return packetWriter
-          .bytes(Arrays.copyOfRange(payload, span.end(), payload.length))
-          .toByteArray();
     }
+    PacketWriter packetWriter =
+        new PacketWriter()
+            .bytes(Arrays.copyOfRange(payload, 0, span.countAt()))
+            .u32((long) members.size());
+
+    for (String currentText : members) {
+      packetWriter.bytes(RoleListBuilder.wstr(currentText));
+    }
+
+    return packetWriter
+        .bytes(Arrays.copyOfRange(payload, span.end(), payload.length))
+        .toByteArray();
   }
 
   private static TutorialNoticeCodec.Span tutorials(byte[] payload) {

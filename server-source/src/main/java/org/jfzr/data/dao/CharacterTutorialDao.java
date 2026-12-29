@@ -14,12 +14,28 @@ import java.sql.Statement;
 import java.util.LinkedHashSet;
 import java.util.Set;
 import org.jfzr.data.Database;
+import org.jfzr.protocol.TutorialNoticeCodec;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 public final class CharacterTutorialDao {
+  public static final int MAX_MARKERS_PER_CHARACTER = 1024;
+  private static final Logger log = LoggerFactory.getLogger(CharacterTutorialDao.class);
+
   private final Database database;
+  private final int maxMarkersPerCharacter;
 
   public CharacterTutorialDao(Database inputDatabase) {
+    this(inputDatabase, MAX_MARKERS_PER_CHARACTER);
+  }
+
+  public CharacterTutorialDao(Database inputDatabase, int maxMarkersPerCharacter) {
+    if (maxMarkersPerCharacter < 1
+        || maxMarkersPerCharacter > TutorialNoticeCodec.MAX_TUTORIAL_COUNT) {
+      throw new IllegalArgumentException("Invalid max tutorial markers limit");
+    }
     this.database = inputDatabase;
+    this.maxMarkersPerCharacter = maxMarkersPerCharacter;
   }
 
   public CharacterTutorialDao.State state(long stateId) {
@@ -93,25 +109,78 @@ public final class CharacterTutorialDao {
     return currentState;
   }
 
-  public void report(long reportId, String reportKey) {
-    if (reportId > 0L
-        && reportKey != null
-        && !reportKey.isBlank()
-        && reportKey.length() <= 1023
-        && reportKey.indexOf(0) < 0) {
-      try (Connection connection = this.database.open();
-          PreparedStatement insertCharacterTutorialState =
-              connection.prepareStatement(
-                  "INSERT OR IGNORE INTO character_tutorial_state(character_id,tutorial_id)"
-                      + " VALUES(?,?)"); ) {
-        insertCharacterTutorialState.setLong(1, reportId);
-        insertCharacterTutorialState.setString(2, reportKey);
-        insertCharacterTutorialState.executeUpdate();
-      } catch (SQLException sqlFailure) {
-        throw new IllegalStateException("Save character tutorial report failed", sqlFailure);
-      }
-    } else {
+  public boolean report(long reportId, String reportKey) {
+    if (reportId <= 0L || !TutorialNoticeCodec.isValidTutorialId(reportKey)) {
       throw new IllegalArgumentException("Invalid character tutorial report");
+    }
+    try (Connection connection = this.database.open()) {
+      return insertReportInTransaction(connection, reportId, reportKey);
+    } catch (SQLException sqlFailure) {
+      throw new IllegalStateException("Save character tutorial report failed", sqlFailure);
+    }
+  }
+
+  private boolean insertReportInTransaction(
+      Connection connection, long reportId, String reportKey) throws SQLException {
+    connection.setAutoCommit(false);
+    try {
+      if (markerExists(connection, reportId, reportKey)) {
+        connection.commit();
+        return true;
+      }
+      int currentCount = markerCount(connection, reportId);
+      if (currentCount >= this.maxMarkersPerCharacter) {
+        connection.rollback();
+        log.warn(
+            "[tutorial-state] char={} reached marker limit ({}/{}), rejecting new marker={}",
+            reportId,
+            currentCount,
+            this.maxMarkersPerCharacter,
+            reportKey);
+        return false;
+      }
+      insertMarker(connection, reportId, reportKey);
+      connection.commit();
+      return true;
+    } catch (SQLException sqlFailure) {
+      connection.rollback();
+      throw sqlFailure;
+    }
+  }
+
+  private static boolean markerExists(Connection connection, long reportId, String reportKey)
+      throws SQLException {
+    try (PreparedStatement check =
+        connection.prepareStatement(
+            "SELECT 1 FROM character_tutorial_state WHERE character_id=? AND tutorial_id=?")) {
+      check.setLong(1, reportId);
+      check.setString(2, reportKey);
+      try (ResultSet rows = check.executeQuery()) {
+        return rows.next();
+      }
+    }
+  }
+
+  private static int markerCount(Connection connection, long reportId) throws SQLException {
+    try (PreparedStatement count =
+        connection.prepareStatement(
+            "SELECT COUNT(*) FROM character_tutorial_state WHERE character_id=?")) {
+      count.setLong(1, reportId);
+      try (ResultSet rows = count.executeQuery()) {
+        return rows.next() ? rows.getInt(1) : 0;
+      }
+    }
+  }
+
+  private static void insertMarker(Connection connection, long reportId, String reportKey)
+      throws SQLException {
+    try (PreparedStatement insert =
+        connection.prepareStatement(
+            "INSERT OR IGNORE INTO character_tutorial_state(character_id,tutorial_id)"
+                + " VALUES(?,?)")) {
+      insert.setLong(1, reportId);
+      insert.setString(2, reportKey);
+      insert.executeUpdate();
     }
   }
 
