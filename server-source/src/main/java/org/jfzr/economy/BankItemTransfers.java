@@ -40,12 +40,16 @@ final class BankItemTransfers {
 
   record DepositSource(
       FeatureDb.InvRow bag,
+      long resolvedItemRowId,
       int enhancement,
       String grade,
       double durability,
       String expireTime,
       String bindType,
-      String inventoryTab) {}
+      String inventoryTab,
+      boolean metadataMissing) {}
+
+  record ItemMetadata(long rowId, String bindType, String inventoryTab) {}
 
   private record StatusRow(String kind, String key, double value, String source) {}
 
@@ -58,23 +62,64 @@ final class BankItemTransfers {
     return source;
   }
 
+  static boolean hasItemInfoIdColumn(Connection connection) throws SQLException {
+    return StockIdentity.table(connection, "ItemInfo")
+        && hasTableColumn(connection, "ItemInfo", "Id");
+  }
+
+  private static boolean hasItemInfoMetadataColumns(Connection connection) throws SQLException {
+    return StockIdentity.table(connection, "ItemInfo")
+        && hasTableColumn(connection, "ItemInfo", "BindType")
+        && hasTableColumn(connection, "ItemInfo", "InventoryTab");
+  }
+
+  static ItemMetadata resolveItemMetadata(Connection connection, long itemRowId, String itemId)
+      throws SQLException {
+    if (!hasItemInfoMetadataColumns(connection)) {
+      return null;
+    }
+    boolean hasId = hasTableColumn(connection, "ItemInfo", "Id");
+    if (itemRowId > 0) {
+      String sql = hasId
+          ? "SELECT row_id,BindType,InventoryTab FROM ItemInfo WHERE row_id=? AND Id=? LIMIT 1"
+          : "SELECT row_id,BindType,InventoryTab FROM ItemInfo WHERE row_id=? LIMIT 1";
+      try (var query = connection.prepareStatement(sql)) {
+        query.setLong(1, itemRowId);
+        if (hasId) {
+          query.setString(2, itemId);
+        }
+        try (var rows = query.executeQuery()) {
+          if (!rows.next()) {
+            return null;
+          }
+          return new ItemMetadata(rows.getLong(1), rows.getString(2), rows.getString(3));
+        }
+      }
+    }
+    if (!hasId || itemId == null || itemId.isBlank()) {
+      return null;
+    }
+    String fallbackSql =
+        "SELECT row_id,BindType,InventoryTab FROM ItemInfo WHERE Id=? ORDER BY row_id LIMIT 1";
+    try (var query = connection.prepareStatement(fallbackSql)) {
+      query.setString(1, itemId);
+      try (var rows = query.executeQuery()) {
+        if (!rows.next()) {
+          return null;
+        }
+        return new ItemMetadata(rows.getLong(1), rows.getString(2), rows.getString(3));
+      }
+    }
+  }
+
   private static DepositSource readBagSlot(
       Connection connection, long characterId, int tab, int slot) throws SQLException {
-    boolean hasItemInfo =
-        StockIdentity.table(connection, "ItemInfo")
-            && hasTableColumn(connection, "ItemInfo", "BindType")
-            && hasTableColumn(connection, "ItemInfo", "InventoryTab");
     boolean hasExpire = hasTableColumn(connection, "character_inventory", "expire_time");
-    String sql = hasItemInfo
-        ? "SELECT v.id,v.slot_index,v.tab,v.item_row_id,v.item_id,v.stack_count,v.equipped,"
-            + "COALESCE(v.option_choice,''),COALESCE(v.enhance_level,0),COALESCE(v.grade,''),"
-            + "COALESCE(v.durability,0)," + (hasExpire ? "v.expire_time" : "NULL") + ",i.BindType,i.InventoryTab "
-            + "FROM character_inventory v "
-            + "LEFT JOIN ItemInfo i ON i.row_id=v.item_row_id AND i.Id=v.item_id "
-            + "WHERE v.character_id=? AND v.equipped=0 AND v.tab=? AND v.slot_index=?"
-        : "SELECT id,slot_index,tab,item_row_id,item_id,stack_count,equipped,"
+    String expireCol = hasExpire ? "expire_time" : "NULL";
+    String sql =
+        "SELECT id,slot_index,tab,item_row_id,item_id,stack_count,equipped,"
             + "COALESCE(option_choice,''),COALESCE(enhance_level,0),COALESCE(grade,''),"
-            + "COALESCE(durability,0)," + (hasExpire ? "expire_time" : "NULL") + ",NULL,NULL "
+            + "COALESCE(durability,0)," + expireCol + " "
             + "FROM character_inventory WHERE character_id=? AND equipped=0 AND tab=? AND slot_index=?";
     try (var findCharacterInventory = connection.prepareStatement(sql)) {
       findCharacterInventory.setLong(1, characterId);
@@ -84,32 +129,69 @@ final class BankItemTransfers {
         if (!rows.next()) {
           return null;
         }
+        long rawRowId = rows.getLong(4);
+        String itemId = rows.getString(5);
         FeatureDb.InvRow bag =
             new FeatureDb.InvRow(
                 rows.getLong(1),
                 rows.getInt(2),
                 rows.getInt(3),
-                rows.getLong(4),
-                rows.getString(5),
+                rawRowId,
+                itemId,
                 rows.getInt(6),
                 false,
                 rows.getString(8));
-        return new DepositSource(
+        return buildDepositSource(
+            connection,
             bag,
             rows.getInt(9),
             rows.getString(10),
             rows.getDouble(11),
-            rows.getString(12),
-            rows.getString(13),
-            rows.getString(14));
+            rows.getString(12));
       }
     }
+  }
+
+  private static DepositSource buildDepositSource(
+      Connection connection,
+      FeatureDb.InvRow bag,
+      int enhancement,
+      String grade,
+      double durability,
+      String expireTime)
+      throws SQLException {
+    long resolvedRowId = bag.itemRowId();
+    if (!hasItemInfoMetadataColumns(connection)) {
+      return new DepositSource(
+          bag, resolvedRowId, enhancement, grade, durability, expireTime, null, null, false);
+    }
+    ItemMetadata metadata = resolveItemMetadata(connection, bag.itemRowId(), bag.itemId());
+    if (metadata == null) {
+      return new DepositSource(
+          bag, resolvedRowId, enhancement, grade, durability, expireTime, null, null, true);
+    }
+    if (bag.itemRowId() <= 0 && metadata.rowId() > 0) {
+      resolvedRowId = metadata.rowId();
+    }
+    return new DepositSource(
+        bag,
+        resolvedRowId,
+        enhancement,
+        grade,
+        durability,
+        expireTime,
+        metadata.bindType(),
+        metadata.inventoryTab(),
+        false);
   }
 
   static void requireBankableItem(int toCategory, DepositSource deposit) {
     String expireTime = deposit.expireTime();
     if (expireTime != null && !expireTime.isBlank()) {
       throw new IllegalArgumentException("Timed items cannot be stored in bank");
+    }
+    if (deposit.metadataMissing()) {
+      throw new IllegalArgumentException("Unknown item cannot be stored in bank");
     }
     String rawTab = deposit.inventoryTab();
     String tab = rawTab == null ? "" : rawTab.trim().toUpperCase(Locale.ROOT);
@@ -122,24 +204,32 @@ final class BankItemTransfers {
   }
 
   static void requireSharedBankable(Connection connection, BankItem item) throws SQLException {
-    String sql = "SELECT BindType,InventoryTab FROM ItemInfo WHERE row_id=? AND Id=? LIMIT 1";
-    try (var query = connection.prepareStatement(sql)) {
-      query.setLong(1, item.itemRowId());
-      query.setString(2, item.itemId());
-      try (var rows = query.executeQuery()) {
-        if (!rows.next() || !TradeModels.isTradable(rows.getString(1), rows.getString(2))) {
-          throw new IllegalArgumentException("Bound or non-tradable item cannot enter shared bank");
-        }
-      }
+    ItemMetadata metadata = resolveItemMetadata(connection, item.itemRowId(), item.itemId());
+    if (metadata == null || !TradeModels.isTradable(metadata.bindType(), metadata.inventoryTab())) {
+      throw new IllegalArgumentException("Bound or non-tradable item cannot enter shared bank");
     }
   }
 
-  private static int maxStackCount(Connection connection, long itemRowId) throws SQLException {
-    if (!StockIdentity.table(connection, "ItemInfo")) {
+  private static int maxStackCount(Connection connection, long itemRowId, String itemId)
+      throws SQLException {
+    if (!StockIdentity.table(connection, "ItemInfo")
+        || !hasTableColumn(connection, "ItemInfo", "MaxStackCount")) {
       return 1;
     }
-    try (var query = connection.prepareStatement("SELECT MaxStackCount FROM ItemInfo WHERE row_id=?")) {
-      query.setLong(1, itemRowId);
+    if (itemRowId > 0) {
+      try (var query = connection.prepareStatement("SELECT MaxStackCount FROM ItemInfo WHERE row_id=?")) {
+        query.setLong(1, itemRowId);
+        try (var rows = query.executeQuery()) {
+          return rows.next() ? Math.max(1, rows.getInt(1)) : 1;
+        }
+      }
+    }
+    if (!hasTableColumn(connection, "ItemInfo", "Id") || itemId == null || itemId.isBlank()) {
+      return 1;
+    }
+    try (var query = connection.prepareStatement(
+        "SELECT MaxStackCount FROM ItemInfo WHERE Id=? ORDER BY row_id LIMIT 1")) {
+      query.setString(1, itemId);
       try (var rows = query.executeQuery()) {
         return rows.next() ? Math.max(1, rows.getInt(1)) : 1;
       }
@@ -155,8 +245,12 @@ final class BankItemTransfers {
       double durability,
       String optionChoice) {
     static MergeItem from(BankItem item) {
+      return from(item, item.itemRowId());
+    }
+
+    static MergeItem from(BankItem item, long resolvedItemRowId) {
       return new MergeItem(
-          item.itemRowId(),
+          resolvedItemRowId,
           item.itemId(),
           item.stackCount(),
           item.enhanceLevel(),
@@ -168,7 +262,7 @@ final class BankItemTransfers {
     static MergeItem from(DepositSource source) {
       FeatureDb.InvRow bag = source.bag();
       return new MergeItem(
-          bag.itemRowId(),
+          source.resolvedItemRowId(),
           bag.itemId(),
           bag.count(),
           source.enhancement(),
@@ -196,7 +290,7 @@ final class BankItemTransfers {
     if (!sameAttributes) {
       throw new IllegalArgumentException(occupiedMessage);
     }
-    int maxStack = maxStackCount(connection, existing.itemRowId());
+    int maxStack = maxStackCount(connection, existing.itemRowId(), existing.itemId());
     if (maxStack <= 1) {
       throw new IllegalArgumentException(occupiedMessage);
     }
@@ -229,7 +323,7 @@ final class BankItemTransfers {
               toCategory,
               toPage,
               toSlot,
-              bagBefore.itemRowId(),
+              deposit.resolvedItemRowId(),
               bagBefore.itemId(),
               count,
               enh,
@@ -311,13 +405,15 @@ final class BankItemTransfers {
       Connection connection,
       long characterId,
       BankItem src,
+      long resolvedItemRowId,
       DepositSource destExisting,
       int toTab,
       int toSlot,
       int count)
       throws SQLException {
     if (destExisting == null) {
-      return insertWithdrawnItem(connection, characterId, src, toTab, toSlot, count);
+      return insertWithdrawnItem(
+          connection, characterId, src, resolvedItemRowId, toTab, toSlot, count);
     }
     FeatureDb.InvRow destBag = destExisting.bag();
     if (hasBankStatus(connection, src.id()) || hasEquipmentStatus(connection, destBag.id())) {
@@ -327,7 +423,7 @@ final class BankItemTransfers {
         validateMergeStack(
             connection,
             MergeItem.from(destExisting),
-            MergeItem.from(src),
+            MergeItem.from(src, resolvedItemRowId),
             count,
             "Destination bag slot occupied");
     requireAffected(
@@ -350,7 +446,13 @@ final class BankItemTransfers {
   }
 
   static FeatureDb.InvRow insertWithdrawnItem(
-      Connection connection, long characterId, BankItem src, int toTab, int toSlot, int count)
+      Connection connection,
+      long characterId,
+      BankItem src,
+      long resolvedItemRowId,
+      int toTab,
+      int toSlot,
+      int count)
       throws SQLException {
     boolean hasSerialCols =
         TradeModels.columnExists(connection, "character_inventory", "item_serial")
@@ -367,7 +469,7 @@ final class BankItemTransfers {
               SlotKey.of(toSlot),
               toSlot,
               serial,
-              src.itemRowId(),
+              resolvedItemRowId,
               src.itemId(),
               toTab,
               count,
@@ -385,7 +487,7 @@ final class BankItemTransfers {
                   + "VALUES(?,?,?,?,?,?,0,?,?,?,?)",
               characterId,
               toSlot,
-              src.itemRowId(),
+              resolvedItemRowId,
               src.itemId(),
               toTab,
               count,
@@ -401,7 +503,7 @@ final class BankItemTransfers {
         insertedId,
         toSlot,
         toTab,
-        src.itemRowId(),
+        resolvedItemRowId,
         src.itemId(),
         count,
         false,
