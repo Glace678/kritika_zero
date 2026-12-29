@@ -270,6 +270,34 @@ public final class LoopG07CollectionSoulRegression {
     Phase9WireCardCollection.unequipDeckSlot(db, 1L, 0, root);
     rejects(() -> Phase9WireCardCollection.unequipDeckSlot(db, 1L, 0, root), "unequip empty slot");
     check(Phase9WireCardCollection.deckSummary(db, 1L).equippedCount() == 0, "deck summary cleared after unequip");
+
+    // Static catalog validation: collectCards rejects unknown card IDs
+    rejects(() -> Phase9WireCardCollection.collectCards(db, 1L, "Card_Invalid_Bogus", 1, root),
+        "reject card id absent from RandomCardInfo");
+    check(scalar(db, "SELECT count(*) FROM account_login_card WHERE account_id=1 AND card_id='Card_Invalid_Bogus'") == 0,
+        "unknown card id not persisted");
+
+    // 0x135B random card mint with empty text and grade filter; 0x7151 still requires exact Id
+    execSql(db, "INSERT INTO p9_traits(owner,k,v) VALUES(101,'points',20) ON CONFLICT(owner,k) DO UPDATE SET v=v+20");
+    long totalBeforeRandom = scalar(db, "SELECT coalesce(sum(count),0) FROM account_login_card WHERE account_id=1");
+    Packet emptyRandomCard = Phase9GameplayRouter.dispatch(game, wirePacket(0x135B, "", 1), null, 1, 2L);
+    check(emptyRandomCard.body()[0] == 0, "0x135B empty text mints random card");
+    check(scalar(db, "SELECT coalesce(sum(count),0) FROM account_login_card WHERE account_id=1") == totalBeforeRandom + 1,
+        "0x135B empty text incremented card count");
+    Packet gradeRandomCard = Phase9GameplayRouter.dispatch(game, wirePacket(0x135B, "RARE", 1), null, 1, 3L);
+    check(gradeRandomCard.body()[0] == 0, "0x135B valid grade mints matching random card");
+    long betaCount = scalar(db, "SELECT count FROM account_login_card WHERE account_id=1 AND card_id='Card_Beta'");
+    check(betaCount >= 1, "0x135B RARE minted Card_Beta");
+    Packet emptyExactCard = Phase9GameplayRouter.dispatch(game, wirePacket(0x7151, "", 1), null, 1, 4L);
+    check(emptyExactCard.body()[0] == 1, "0x7151 empty text rejected");
+
+    // 0x9510 on unequipped card removes zero-inventory zombie row
+    Packet fullDisassemble = Phase9GameplayRouter.dispatch(game, wirePacket(0x9510, "Card_Beta", (int) betaCount), null, 1, 5L);
+    check(fullDisassemble.body()[0] == 0, "0x9510 disassembles all copies of unequipped card");
+    check(scalar(db, "SELECT count(*) FROM account_login_card WHERE account_id=1 AND card_id='Card_Beta'") == 0,
+        "0x9510 deleted unequipped card row at count=0");
+    check(scalar(db, "SELECT count(*) FROM account_login_card WHERE count=0") == 0,
+        "no count=0 zombie rows remain in account_login_card");
   }
 
   private static void testEquipmentCollectionsAndMilestones(Database db, String root) throws Exception {
