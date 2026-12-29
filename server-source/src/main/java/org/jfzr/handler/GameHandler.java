@@ -219,7 +219,9 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
         org.jfzr.party.PartyModels.PARTY_C2S_OPCODES.stream().mapToInt(Integer::intValue).toArray());
     index.game(
         "social.megaphone",
-        (h, s, p) -> org.jfzr.economy.ChatSync.handleUseMegaphone(h.ctx, s, p, null),
+        (h, s, p) ->
+            org.jfzr.economy.ChatSync.handleUseMegaphone(
+                h.ctx, s, p, megaphoneVerifier(h.ctx.database(), h.ctx::sendPacket)),
         org.jfzr.economy.ChatSync.OP_USE_MEGAPHONE);
     index.game(
         "aoi.movement",
@@ -230,6 +232,50 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
           }
         },
         0x66DC, 0xA8B2, 0x1379);
+  }
+
+  public static org.jfzr.economy.ChatSync.MegaphoneItemVerifier megaphoneVerifier(
+      org.jfzr.data.Database db, java.util.function.BiConsumer<Session, Packet> packetSink) {
+    return (sender, tab, slot) -> {
+      if (sender == null || sender.characterId() <= 0) {
+        return false;
+      }
+      org.jfzr.data.dao.ConsumableUseDao.Outcome outcome;
+      try {
+        outcome =
+            new org.jfzr.data.dao.ConsumableUseDao(db)
+                .consumeMegaphone(
+                    (long) sender.characterId(),
+                    tab,
+                    slot,
+                    sender.villageEntry(),
+                    sender.combatPlayerHp() == 0.0);
+        log.info(
+            "[megaphone] char={} tab={} slot={} code={} effect={}",
+            sender.characterId(),
+            tab,
+            slot,
+            outcome.code(),
+            outcome.effect());
+      } catch (RuntimeException failure) {
+        log.warn(
+            "[megaphone] consume failed char={} tab={} slot={}: {}",
+            sender.characterId(),
+            tab,
+            slot,
+            failure.getMessage());
+        return false;
+      }
+      if (!outcome.ok()) {
+        return false;
+      }
+      packetSink.accept(
+          sender,
+          new Packet(
+              60812,
+              org.jfzr.protocol.ConsumableUseCodec.used(outcome.before(), outcome.remaining())));
+      return true;
+    };
   }
 
   public void handleSlashOrGmCommand(Session session, String raw) {

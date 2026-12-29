@@ -232,7 +232,7 @@ public final class ChatSync {
       case "/p" -> new ChatRequest(Channel.PARTY, "", rest, "");
       case "/g" -> new ChatRequest(Channel.GUILD, "", rest, "");
       case "/all" -> new ChatRequest(Channel.GLOBAL, "", rest, "");
-      case "/gp" -> new ChatRequest(Channel.MEGAPHONE, "", rest, "standard");
+      case "/gp" -> null;
       case "/w" -> parseWhisper(rest);
       default -> new ChatRequest(Channel.VILLAGE, "", text, "");
     };
@@ -253,6 +253,9 @@ public final class ChatSync {
       Session sender,
       ChatRequest req,
       ChannelDelivery out) {
+    if (req.channel() == Channel.MEGAPHONE) {
+      return new Result(Status.ITEM_REJECTED, 0, "", "");
+    }
     ScopeKey expected = scope(sender);
     if (expected == null) {
       return new Result(Status.INVALID_SENDER, 0, "", "");
@@ -310,7 +313,8 @@ public final class ChatSync {
   public static Result handleUseMegaphone(
       GameContext ctx, Session sender, Packet packet, MegaphoneItemVerifier verifier) {
     Objects.requireNonNull(ctx);
-    return handleUseMegaphone(ctx.database(), ctx.sessions(), sender, packet, verifier, ctx::sendPacket);
+    return handleUseMegaphone(
+        ctx, ctx.database(), ctx.sessions(), sender, packet, verifier, ctx::sendPacket);
   }
 
   public static Result handleUseMegaphone(
@@ -320,25 +324,53 @@ public final class ChatSync {
       Packet packet,
       MegaphoneItemVerifier verifier,
       java.util.function.BiConsumer<Session, Packet> packetSink) {
-    if (packet == null || packet.opcode() != OP_USE_MEGAPHONE || scope(sender) == null) {
+    return handleUseMegaphone(null, db, sessions, sender, packet, verifier, packetSink);
+  }
+
+  private static Result handleUseMegaphone(
+      GameContext ctx,
+      Database db,
+      SessionManager sessions,
+      Session sender,
+      Packet packet,
+      MegaphoneItemVerifier verifier,
+      java.util.function.BiConsumer<Session, Packet> packetSink) {
+    Objects.requireNonNull(sessions);
+    Objects.requireNonNull(packetSink);
+    ScopeKey expected = scope(sender);
+    if (packet == null || packet.opcode() != OP_USE_MEGAPHONE || expected == null) {
       return new Result(Status.INVALID_SENDER, 0, "", "");
     }
     MegaphoneRequest req;
+    String message;
     try {
       req = decodeUseMegaphone(packet.body());
-    } catch (IllegalArgumentException badWire) {
+      message = plain(req.message());
+    } catch (IllegalArgumentException badInput) {
       return new Result(Status.INVALID_TEXT, 0, "", "");
     }
-    if (verifier != null && !verifier.consume(sender, req.tabCategory(), req.slotIndex())) {
+    int owner = sender.characterId();
+    String senderName = resolveSenderName(ctx, db, sender, owner);
+    if (senderName == null) {
+      return new Result(Status.INVALID_SENDER, 0, "", message);
+    }
+    if (!ChatMessagePolicy.canAllow(sessions, owner, Channel.MEGAPHONE, System.nanoTime())) {
+      return new Result(Status.RATE_LIMITED, 0, "", message);
+    }
+    if (verifier == null || !verifier.consume(sender, req.tabCategory(), req.slotIndex())) {
       return new Result(Status.ITEM_REJECTED, 0, "", "");
     }
+    ChatMessagePolicy.record(sessions, owner, Channel.MEGAPHONE, System.nanoTime());
     ChatRequest chat = new ChatRequest(Channel.MEGAPHONE, "", req.message(), req.designType());
-    return route(
-        null,
+    return dispatchToAudience(
         db,
         sessions,
         sender,
+        expected,
+        owner,
+        senderName,
         chat,
+        message,
         (peer, ch, name, text, design) ->
             packetSink.accept(peer, encodeBroadcastToWorld("WORLD", name, text, design, 0)));
   }
