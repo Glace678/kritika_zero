@@ -70,8 +70,9 @@ public final class CombatActionRouter {
       double mpAfter = clientSession.combatPlayerMp();
       long spentMp = mpBefore > 0.0 && mpAfter >= 0.0 && mpBefore >= mpAfter
           ? Math.round(mpBefore - mpAfter) : 0L;
+      long cooldownMs = resolveSkillCooldownMs(game.ctx, skillHash);
       org.jfzr.fairplay.FairPlayReportBridge.checkSkillCast(
-          game.ctx.database(), clientSession, skillHash, 0L, spentMp);
+          game.ctx.database(), clientSession, skillHash, cooldownMs, spentMp);
       game.ctx.sendPacket(
           clientSession,
           new Packet(
@@ -83,6 +84,17 @@ public final class CombatActionRouter {
         clientSession.stageRoom().scheduleAuthoredPractice(game.ctx.authoredPractice());
       }
     }
+  }
+
+  static long resolveSkillCooldownMs(GameContext ctx, int skillHash) {
+    if (ctx == null || ctx.config() == null) {
+      return 0L;
+    }
+    String root = ctx.config().effectiveResourceRoot();
+    if (root == null || root.isBlank()) {
+      return 0L;
+    }
+    return org.jfzr.combat.SkillCast.cooldownMillis(java.nio.file.Path.of(root), skillHash);
   }
 
   static void onStageReward(GameHandler game, Session clientSession, Packet packet) {

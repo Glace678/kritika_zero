@@ -24,6 +24,14 @@ final class RegisteredSkillCatalog {
     return CATALOG.computeIfAbsent(root.toAbsolutePath().normalize(), RegisteredSkillCatalog::readSkillCatalog);
   }
 
+  static long cooldownMillis(Path root, int skillHash) {
+    if (root == null) {
+      return 0L;
+    }
+    Definition definition = load(root).get(skillHash);
+    return definition == null ? 0L : definition.cooldownMillis();
+  }
+
   private static Map<Integer, Definition> readSkillCatalog(Path root) {
     Map<Integer, Definition> definitions = new HashMap<>();
     Set<Integer> ambiguous = new HashSet<>();
@@ -93,10 +101,53 @@ final class RegisteredSkillCatalog {
     return values.getFirst().getAttribute("value");
   }
 
+  private static int optionalNonNegativeInt(Element fields, String key) {
+    var values = CombatXml.children(fields, key);
+    if (values.isEmpty()) {
+      return 0;
+    }
+    if (values.size() != 1) {
+      throw new NumberFormatException("Duplicate skill integer");
+    }
+    int parsed = Integer.parseInt(values.getFirst().getAttribute("value").trim());
+    if (parsed < 0) {
+      throw new NumberFormatException("Negative skill prerequisite");
+    }
+    return parsed;
+  }
+
+  private static Set<String> readUsableClassTypes(Element item) {
+    var lists = CombatXml.children(item, "UsableClassTypeList");
+    if (lists.isEmpty()) {
+      return Set.of();
+    }
+    Element list = lists.getFirst();
+    Set<String> result = new HashSet<>();
+    for (Element entry : CombatXml.children(list, "item")) {
+      String value = entry.getAttribute("value").trim();
+      if (!value.isEmpty()) {
+        result.add(value);
+      }
+    }
+    if (!result.isEmpty()) {
+      return Set.copyOf(result);
+    }
+    String raw = list.getAttribute("value").trim();
+    for (String token : raw.split("\\|")) {
+      String value = token.trim();
+      if (!value.isEmpty()) {
+        result.add(value);
+      }
+    }
+    return Set.copyOf(result);
+  }
+
   static Definition definition(Element item, String id) {
     var details = CombatXml.children(item, "SkillDetailInfo");
     if (details.size() != 1 || CombatXml.children(item, "ElementalAttribute").size() > 1
-        || CombatXml.children(item, "PhysicalAttribute").size() > 1) {
+        || CombatXml.children(item, "PhysicalAttribute").size() > 1
+        || CombatXml.children(item, "OwnerClassType").size() > 1
+        || CombatXml.children(item, "UsableClassTypeList").size() > 1) {
       return null;
     }
     Element fields = details.getFirst();
@@ -107,6 +158,8 @@ final class RegisteredSkillCatalog {
       double growth = Double.parseDouble(number(fields, "AttackPowerRatePerLevel"));
       double mp = Double.parseDouble(number(fields, "ConsumeMp"));
       double cooldown = Double.parseDouble(number(fields, "Cooldown"));
+      int minLevel = optionalNonNegativeInt(fields, "MinLevelToLearn");
+      int learnInterval = optionalNonNegativeInt(fields, "LearnInterval");
       if (max < 1 || count < 1 || count > 256 || power <= 0 || growth < 0 || mp < 0 || cooldown < 0
           || !Double.isFinite(power + growth + mp + cooldown)
           || !Double.isFinite(power + (max - 1) * growth)
@@ -116,7 +169,11 @@ final class RegisteredSkillCatalog {
       return new Definition(
           id, max, count, power, growth, mp, cooldown,
           CombatXml.val(item, "ElementalAttribute").toUpperCase(Locale.ROOT),
-          CombatXml.val(item, "PhysicalAttribute").toUpperCase(Locale.ROOT));
+          CombatXml.val(item, "PhysicalAttribute").toUpperCase(Locale.ROOT),
+          CombatXml.val(item, "OwnerClassType").trim(),
+          readUsableClassTypes(item),
+          minLevel,
+          learnInterval);
     } catch (NumberFormatException malformed) {
       org.slf4j.LoggerFactory.getLogger(SkillCast.class)
           .warn("Omitting nonnumeric or ambiguous active skill: {}",

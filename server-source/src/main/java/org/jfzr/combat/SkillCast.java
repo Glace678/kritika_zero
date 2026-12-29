@@ -16,18 +16,45 @@ import org.w3c.dom.Element;
 /** Immutable definitions are shared; cooldowns, MP and the finite contact budget are not. */
 public final class SkillCast {
   public record Definition(
-      String id,
-      int max,
-      int hits,
-      double rate,
-      double growth,
-      double mp,
-      double cooldown,
-      String element,
-      String physical) {
+      String id, int max, int hits, double rate, double growth, double mp, double cooldown,
+      String element, String physical, String ownerClassType, Set<String> usableClassTypes,
+      int minLevelToLearn, int learnInterval) {
+    public Definition {
+      ownerClassType = ownerClassType == null ? "" : ownerClassType;
+      usableClassTypes = usableClassTypes == null ? Set.of() : Set.copyOf(usableClassTypes);
+    }
+
+    public Definition(
+        String id, int max, int hits, double rate, double growth, double mp, double cooldown,
+        String element, String physical) {
+      this(id, max, hits, rate, growth, mp, cooldown, element, physical, "", Set.of(), 0, 0);
+    }
+
     /** 与正常施放提交共用的原定义冷却；不虚构角色 CDR 通道。 */
     public long ordinaryCooldownNanos() {
       return (long)Math.ceil(cooldown * 1e9);
+    }
+
+    public long cooldownMillis() {
+      return Math.max(0L, (long) Math.ceil(cooldown * 1000.0));
+    }
+
+    public boolean hasClassConstraint() {
+      return !ownerClassType.isBlank() || !usableClassTypes.isEmpty();
+    }
+
+    public boolean permitsClass(String classId) {
+      if (!hasClassConstraint()) {
+        return true;
+      }
+      if (classId == null || classId.isBlank()) {
+        return false;
+      }
+      return classId.equals(ownerClassType) || usableClassTypes.contains(classId);
+    }
+
+    public long requiredCharacterLevel(int learnedLevel) {
+      return minLevelToLearn + (learnedLevel - 1L) * learnInterval;
     }
 
     public double rateAt(int level) {
@@ -61,6 +88,24 @@ public final class SkillCast {
   private long until;
   private long nextEligible;
   private long pulse;
+  private long lastCooldownMs;
+
+  private static final String LEARNED_SKILL_BASE_SQL = """
+      SELECT skill.level, role.level
+      FROM character_skill skill
+      JOIN game_character role ON role.id=skill.character_id
+      JOIN account a ON a.id=role.account_id
+      WHERE role.id=? AND a.id=? AND a.login=? AND role.delete_at IS NULL AND skill.skill_id=?
+      """;
+
+  private static final String LEARNED_SKILL_CLASS_SQL = """
+      SELECT skill.level, role.level, ci.Id
+      FROM character_skill skill
+      JOIN game_character role ON role.id=skill.character_id
+      JOIN account a ON a.id=role.account_id
+      JOIN ClassInfo ci ON CAST(ci.ClassType AS INTEGER)=role.class_id
+      WHERE role.id=? AND a.id=? AND a.login=? AND role.delete_at IS NULL AND skill.skill_id=?
+      """;
 
   private record Learned(int level, NativeLaunchClock clock, PracticeDoubleSlash.Plan practice) {}
 
@@ -78,8 +123,17 @@ public final class SkillCast {
   public void reset() {
     practice = null;
     castingSerial = 0;
+    lastCooldownMs = 0L;
     ready.clear();
     clearWindow();
+  }
+
+  public long lastCooldownMillis() {
+    return lastCooldownMs;
+  }
+
+  public static long cooldownMillis(Path root, int skillHash) {
+    return RegisteredSkillCatalog.cooldownMillis(root, skillHash);
   }
 
   public void bindPractice(Database database, Path root, Session owner) {
@@ -211,13 +265,17 @@ public final class SkillCast {
     return start(db, root, clientSession, body, now, null);
   }
 
+  private static boolean hasLivingHp(double hp) {
+    return Double.isFinite(hp) && (hp > 0.0 || hp == -1.0);
+  }
+
   public boolean start(Database db, Path root, Session clientSession, byte[] body, long now,
       NativeLaunchBook launches) {
     if (clientSession == null
         || clientSession.villageEntry()
         || clientSession.characterId() <= 0
         || clientSession.playerSerial() == 0
-        || clientSession.combatPlayerHp() == 0) {
+        || !hasLivingHp(clientSession.combatPlayerHp())) {
       return reject("dead or unbound actor");
     }
 
@@ -290,7 +348,7 @@ public final class SkillCast {
         || actor.playerSerial() != castingSerial || !Objects.equals(practiceRun, actor.dungeonRunId())) {
       return null;
     }
-    if (actor.combatPlayerHp() == 0) {
+    if (!hasLivingHp(actor.combatPlayerHp())) {
       return null;
     }
     var second = practicePlan.segments().getLast();
@@ -306,22 +364,50 @@ public final class SkillCast {
     return contacts.getFirst();
   }
 
+  private static int readVerifiedSkillLevel(
+      Connection connection, Session clientSession, Definition definition) throws SQLException {
+    String account = clientSession.account();
+    if (clientSession.accountId() <= 0 || account == null || account.isBlank()) {
+      reject("unbound account");
+      return -1;
+    }
+    boolean checkClass = definition.hasClassConstraint();
+    String sql = checkClass ? LEARNED_SKILL_CLASS_SQL : LEARNED_SKILL_BASE_SQL;
+    try (PreparedStatement query = connection.prepareStatement(sql)) {
+      query.setInt(1, clientSession.characterId());
+      query.setLong(2, clientSession.accountId());
+      query.setString(3, account);
+      query.setString(4, definition.id);
+      try (ResultSet rs = query.executeQuery()) {
+        if (!rs.next()) {
+          reject("not learned or ineligible character");
+          return -1;
+        }
+        int lv = rs.getInt(1);
+        int charLevel = rs.getInt(2);
+        String classId = checkClass ? rs.getString(3) : "";
+        if (rs.next() || lv < 1 || lv > definition.max) {
+          reject("not learned or invalid learned level");
+          return -1;
+        }
+        if (!definition.permitsClass(classId) || charLevel < definition.requiredCharacterLevel(lv)) {
+          reject("class or level prerequisite not met");
+          return -1;
+        }
+        return lv;
+      }
+    }
+  }
+
   private static Learned readLearnedSkill(
       Database db, Session clientSession, Definition definition, List<Double> projectile,
       Path root, NativeLaunchBook launches) {
     int lv;
     NativeLaunchClock clock = null;
-    try (Connection connection = db.open();
-        PreparedStatement findCharacterSkill =
-            connection.prepareStatement(
-                "SELECT level FROM character_skill WHERE character_id=? AND skill_id=?")) {
-      findCharacterSkill.setInt(1, clientSession.characterId());
-      findCharacterSkill.setString(2, definition.id);
-      try (ResultSet rs = findCharacterSkill.executeQuery()) {
-        if (!rs.next() || (lv = rs.getInt(1)) < 1 || lv > definition.max) {
-          reject("not learned or invalid learned level");
-          return null;
-        }
+    try (Connection connection = db.open()) {
+      lv = readVerifiedSkillLevel(connection, clientSession, definition);
+      if (lv < 1) {
+        return null;
       }
       // Explicit projectile XML is authoritative when present. Otherwise, legacy SkillIds may
       // point exclusively to conditional variants, even when their count matches AttackNum.
@@ -406,6 +492,7 @@ public final class SkillCast {
     contacts = List.copyOf(parts);
     next = 0;
     long cd = definition.ordinaryCooldownNanos();
+    lastCooldownMs = definition.cooldownMillis();
     ready.put(definition.id, now + cd);
     setAcceptedTiming(clientSession, now, definition, learned);
     org.jfzr.practice.zenith.PracticeContacts.opened(
