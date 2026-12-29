@@ -116,8 +116,8 @@ public final class CharacterDao {
     try (Connection connection = db.open()) {
       return insertCharacter(connection, owner, slot, name, classId, 1, null, null);
     } catch (java.sql.SQLException failure) {
-      log.warn("Unable to create character for account {} in slot {}", owner, slot, failure);
-      return null;
+      throw new IllegalStateException(
+          "Could not create character for account " + owner + " in slot " + slot, failure);
     }
   }
 
@@ -311,11 +311,8 @@ public final class CharacterDao {
       updateGameCharacter.setInt(1, updateGenderIndex);
       updateGameCharacter.setLong(2, updateGenderId);
       updateGameCharacter.executeUpdate();
-    } catch (Exception currentFailure) {
-      log.warn(
-          "\u66f4\u65b0\u6027\u522b\u5931\u8d25 id={}: {}",
-          updateGenderId,
-          currentFailure.toString());
+    } catch (java.sql.SQLException currentFailure) {
+      throw new IllegalStateException("更新性别失败 id=" + updateGenderId, currentFailure);
     }
   }
 
