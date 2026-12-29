@@ -179,14 +179,51 @@ final class PartyState {
     return acc.isEmpty() ? "Player" + memberSession.characterId() : acc;
   }
 
+  record LeaderReconcile(PartySnapshot after, List<MemberSnapshot> pruned, boolean leaderChanged) {
+    static final LeaderReconcile NONE = new LeaderReconcile(null, List.of(), false);
+  }
+
+  void broadcastLeaderReconcile(LeaderReconcile reconcile) {
+    if (reconcile == null || reconcile.after() == null) {
+      return;
+    }
+    PartySnapshot after = reconcile.after();
+    for (MemberSnapshot removed : reconcile.pruned()) {
+      broadcast(after,
+          PartyModels.encodeLeave(removed.name(), removed.actorSerial(), after.leaderName(), false), -1);
+    }
+    if (reconcile.leaderChanged()) {
+      broadcast(after, PartyModels.encodeSetLeader(after.leaderName()), -1);
+    }
+  }
+
+  static boolean isActiveGameSession(Session session) {
+    return session != null
+        && session.stage() == Stage.GAME
+        && session.characterId() > 0
+        && session.channel() != null
+        && session.channel().isActive()
+        && !session.isRevoked();
+  }
+
+  boolean hasOtherActiveSessionForChar(Session excluded, int charId) {
+    if (charId <= 0) {
+      return false;
+    }
+    for (Session other : sessions.byStage(Stage.GAME)) {
+      if (other != excluded && other.characterId() == charId && isActiveGameSession(other)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   Session findSessionByName(String name) {
     if (name == null || name.isBlank()) {
       return null;
     }
     for (Session memberSession : sessions.byStage(Stage.GAME)) {
-      if (memberSession.characterId() > 0
-          && memberSession.channel().isActive()
-          && name.equals(displayName(memberSession))) {
+      if (isActiveGameSession(memberSession) && name.equals(displayName(memberSession))) {
         return memberSession;
       }
     }
@@ -198,7 +235,7 @@ final class PartyState {
       return null;
     }
     for (Session memberSession : sessions.byStage(Stage.GAME)) {
-      if (memberSession.characterId() == charId && memberSession.channel().isActive()) {
+      if (memberSession.characterId() == charId && isActiveGameSession(memberSession)) {
         return memberSession;
       }
     }

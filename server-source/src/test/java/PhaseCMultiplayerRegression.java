@@ -6,6 +6,7 @@
 import io.netty.channel.embedded.EmbeddedChannel;
 import java.nio.charset.StandardCharsets;
 import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -20,6 +21,10 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import org.jfzr.config.ServerConfig;
@@ -949,6 +954,11 @@ public final class PhaseCMultiplayerRegression {
     testLeaderUnbindTransfersLeaderAndReclaimsEmptyParty();
     testCharSelectSessionRejectsInvite();
     testStartEnterWaitingPrunesStaleGhostMember();
+    testSameAccountDisplacementSwitchCharAndCharSelect();
+    testSameAccountDisplacementViaGameHandlerOnDisconnect();
+    testSameCharReconnectDisconnectDoesNotKickActiveSession();
+    testTransferLeaderOfflineRejectedAndGhostLeaderSelfHealing();
+    testConcurrentLeaderDisconnectAndTeammateOps();
   }
 
   private static void testMemberUnbindDoesNotBlockEnterWaiting() {
@@ -1046,6 +1056,296 @@ public final class PhaseCMultiplayerRegression {
         "case4 Alice received OP_S2C_LEAVE for pruned ghost");
     check(rxOps.getOrDefault(1, List.of()).contains(PartyModels.OP_S2C_COMPLETE_ENTER_WAITING),
         "case4 Alice received OP_S2C_COMPLETE_ENTER_WAITING");
+  }
+
+  private static void testSameAccountDisplacementSwitchCharAndCharSelect() {
+    // Scenario A1: same-account displacement switching to another character (101 -> 104).
+    SessionManager sessions = new SessionManager();
+    Map<Integer, List<Integer>> rxOps = new HashMap<>();
+    PartyRuntimeService parties = new PartyRuntimeService(sessions, new RoomInviteLobbyService(),
+        st -> true, (peer, pkt) -> rxOps.computeIfAbsent(peer.characterId(),
+            k -> new ArrayList<>()).add(pkt.opcode()));
+    Session aliceOld = makeSession(sessions, 101, "Alice", "TownA", "S1", 0f, 0f);
+    Session bob = makeSession(sessions, 102, "Bob", "TownA", "S1", 5f, 0f);
+    check(sessions.claimAccountOwnership(aliceOld) == null, "A1 aliceOld claims ownership");
+    var created = parties.createParty(aliceOld, "RunA1", "TownA", 101, "Stage1", 1, 4, "", false);
+    check(created.status() == PartyModels.Status.OK, "A1 create party");
+    int partySerial = created.party().partySerial();
+    check(parties.invite(aliceOld, "Bob").status() == PartyModels.Status.OK, "A1 invite Bob");
+    check(parties.respondInvite(bob, 0).status() == PartyModels.Status.OK, "A1 Bob accept");
+    rxOps.clear();
+
+    Session aliceAlt = makeSession(sessions, 104, "Alice", "TownA", "S1", 1f, 0f);
+    check(sessions.claimAccountOwnership(aliceAlt) == aliceOld, "A1 aliceAlt displaces aliceOld");
+    aliceOld.revoke();
+    check(!sessions.releaseAccountOwnership(aliceOld), "A1 evicted old session owned=false");
+    parties.onDisconnect(aliceOld);
+
+    check(parties.getMyPartyInfo(101) == null, "A1 old char 101 removed from party");
+    var after = parties.getPartyInfo(partySerial);
+    check(after != null && after.leaderCharId() == 102, "A1 Bob promoted to leader");
+    check(rxOps.getOrDefault(102, List.of()).contains(PartyModels.OP_S2C_LEAVE),
+        "A1 Bob received OP_S2C_LEAVE");
+    check(rxOps.getOrDefault(102, List.of()).contains(PartyModels.OP_S2C_SET_LEADER),
+        "A1 Bob received OP_S2C_SET_LEADER");
+    check(parties.setReady(bob, true).status() == PartyModels.Status.OK, "A1 Bob setReady");
+    check(parties.startEnterWaiting(bob, 1).status() == PartyModels.Status.OK,
+        "A1 Bob startEnterWaiting succeeds after leader promotion");
+
+    // Scenario A2: same-account displacement staying on character select (charId=-1).
+    SessionManager sm2 = new SessionManager();
+    Map<Integer, List<Integer>> rx2 = new HashMap<>();
+    PartyRuntimeService parties2 = new PartyRuntimeService(sm2, new RoomInviteLobbyService(),
+        st -> true, (peer, pkt) -> rx2.computeIfAbsent(peer.characterId(),
+            k -> new ArrayList<>()).add(pkt.opcode()));
+    Session aOld2 = makeSession(sm2, 101, "Alice", "TownA", "S1", 0f, 0f);
+    Session b2 = makeSession(sm2, 102, "Bob", "TownA", "S1", 5f, 0f);
+    sm2.claimAccountOwnership(aOld2);
+    int serial2 = parties2.createParty(aOld2, "RunA2", "TownA", 101, "Stage1", 1, 4, "", false)
+        .party().partySerial();
+    parties2.invite(aOld2, "Bob");
+    parties2.respondInvite(b2, 0);
+    rx2.clear();
+
+    Session aCharSelect = new Session("s-charselect", new EmbeddedChannel(), Stage.GAME);
+    aCharSelect.account("Alice");
+    aCharSelect.characterId(-1);
+    sm2.add(aCharSelect);
+    check(sm2.claimAccountOwnership(aCharSelect) == aOld2, "A2 charSelect displaces aOld2");
+    aOld2.revoke();
+    check(!sm2.releaseAccountOwnership(aOld2), "A2 evicted old session owned=false");
+    parties2.onDisconnect(aOld2);
+    check(parties2.getMyPartyInfo(101) == null, "A2 old char 101 removed on char-select displacement");
+    check(parties2.getPartyInfo(serial2).leaderCharId() == 102, "A2 Bob promoted to leader");
+  }
+
+  private static void testSameAccountDisplacementViaGameHandlerOnDisconnect() {
+    Path dir = null;
+    try {
+      dir = Files.createTempDirectory("jfzr-party-gh-");
+      Path dbPath = dir.resolve("party-gh.db");
+      Path resDir = Files.isDirectory(Path.of("resource-minimal"))
+          ? Path.of("resource-minimal")
+          : Path.of("../resource-minimal");
+      ServerConfig base = ServerConfig.load();
+      ServerConfig config = new ServerConfig(
+          base.bindAddress(), base.worldStatusPort(), base.gatewayPort(), base.gamePort(),
+          dbPath.toString(), resDir.toAbsolutePath().toString(), base.frameMode(), base.frameDumpLimit(),
+          base.worldName(), base.worldStatusText(), base.advertiseHost(), base.logLevel(),
+          base.worldStatusReplyEnabled(), base.worldStatusReplyOp(), base.handshakeReplyEnabled(),
+          base.loginBatchReplayEnabled(), base.loginBatchReplyIndices(), base.autoAdvanceEnabled(),
+          base.autoAdvanceSec(), base.roleListFrom(), base.roleListTo(), base.keepAliveSec(),
+          base.keepAliveEnabled(), base.worldStatusPushHex(), base.soloBalance());
+      try (Database gameDb = new Database(dbPath.toString(), config.soloBalance())) {
+        gameDb.applySchema();
+        try (Connection conn = gameDb.open(); Statement st = conn.createStatement()) {
+          st.execute("CREATE TABLE IF NOT EXISTS StageInfo(row_id INTEGER PRIMARY KEY, Id TEXT)");
+          st.execute("CREATE TABLE IF NOT EXISTS Sector(row_id INTEGER PRIMARY KEY, Id TEXT,"
+              + " _parent_table TEXT, _parent_row_id TEXT, _ordinal INTEGER)");
+        }
+        Constructor<GameContext> ctor =
+            GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
+        ctor.setAccessible(true);
+        try (GameContext ctx = ctor.newInstance(config, gameDb)) {
+          GameHandler handler = new GameHandler(ctx);
+          Field partyField = GameHandler.class.getDeclaredField("partyService");
+          partyField.setAccessible(true);
+          PartyRuntimeService partyService = (PartyRuntimeService) partyField.get(handler);
+          Session aliceOld = makeSession(ctx.sessions(), 101, "Alice", "TownA", "S1", 0f, 0f);
+          Session bob = makeSession(ctx.sessions(), 102, "Bob", "TownA", "S1", 5f, 0f);
+          ctx.sessions().claimAccountOwnership(aliceOld);
+          int serial = partyService.createParty(aliceOld, "GHRun", "TownA", 101, "Stage1", 1, 4, "", false)
+              .party().partySerial();
+          partyService.invite(aliceOld, "Bob");
+          partyService.respondInvite(bob, 0);
+
+          Session aliceAlt = makeSession(ctx.sessions(), 104, "Alice", "TownB", "S1", 1f, 0f);
+          check(ctx.sessions().claimAccountOwnership(aliceAlt) == aliceOld, "GH aliceAlt displaces aliceOld");
+          aliceOld.revoke();
+          handler.onDisconnect(aliceOld);
+
+          check(partyService.getMyPartyInfo(101) == null,
+              "GH owned=false disconnect still removes old char 101 from party");
+          check(partyService.getPartyInfo(serial) != null
+                  && partyService.getPartyInfo(serial).leaderCharId() == 102,
+              "GH owned=false disconnect promotes Bob to leader");
+          check(partyService.setReady(bob, true).status() == PartyModels.Status.OK, "GH Bob ready");
+          check(partyService.startEnterWaiting(bob, 1).status() == PartyModels.Status.OK,
+              "GH Bob startEnterWaiting OK");
+        }
+      }
+    } catch (Exception ex) {
+      throw new AssertionError("testSameAccountDisplacementViaGameHandlerOnDisconnect failed", ex);
+    } finally {
+      if (dir != null) {
+        try {
+          Files.deleteIfExists(dir.resolve("party-gh.db"));
+          Files.deleteIfExists(dir);
+        } catch (Exception ignored) {
+        }
+      }
+    }
+  }
+
+  private static void testSameCharReconnectDisconnectDoesNotKickActiveSession() {
+    // Scenario B: same-account same-character reconnect (101 -> 101).
+    SessionManager sessions = new SessionManager();
+    PartyRuntimeService parties = new PartyRuntimeService(sessions, new RoomInviteLobbyService(),
+        st -> true, (peer, pkt) -> {});
+    Session oldSess = makeSession(sessions, 101, "Alice", "TownA", "S1", 0f, 0f);
+    Session newSess = makeSession(sessions, 101, "Alice", "TownB", "S1", 0f, 0f);
+    check(sessions.claimAccountOwnership(oldSess) == null, "B oldSess claims ownership");
+    check(sessions.claimAccountOwnership(newSess) == oldSess, "B newSess displaces oldSess");
+    oldSess.revoke();
+
+    check(parties.createParty(newSess, "ReconnectParty", "TownB", 101, "Stage1", 1, 4, "", true).status()
+        == PartyModels.Status.OK, "B newSess creates party");
+    parties.onDisconnect(oldSess);
+    check(parties.memberIdsOf(101).contains(101),
+        "B displaced oldSess disconnect must not kick active same-char newSess");
+
+    newSess.revoke();
+    parties.onDisconnect(newSess);
+    check(parties.getMyPartyInfo(101) == null, "B active newSess disconnect removes party membership");
+  }
+
+  private static void testTransferLeaderOfflineRejectedAndGhostLeaderSelfHealing() {
+    // Scenario C1: transferLeader to revoked/inactive member returns TARGET_OFFLINE (code 2).
+    SessionManager sessions = new SessionManager();
+    Map<Integer, List<Integer>> rxOps = new HashMap<>();
+    PartyRuntimeService parties = new PartyRuntimeService(sessions, new RoomInviteLobbyService(),
+        st -> true, (peer, pkt) -> rxOps.computeIfAbsent(peer.characterId(),
+            k -> new ArrayList<>()).add(pkt.opcode()));
+    Session alice = makeSession(sessions, 1, "Alice", "TownA", "S1", 0f, 0f);
+    Session bob = makeSession(sessions, 2, "Bob", "TownA", "S1", 5f, 0f);
+    Session carol = makeSession(sessions, 3, "Carol", "TownA", "S1", 8f, 0f);
+    int partySerial = parties.createParty(alice, "RunC1", "TownA", 101, "Stage1", 1, 4, "", false)
+        .party().partySerial();
+    parties.invite(alice, "Bob");
+    parties.respondInvite(bob, 0);
+    bob.revoke();
+    var transferRes = parties.transferLeader(alice, "Bob");
+    check(transferRes.status() == PartyModels.Status.TARGET_OFFLINE && transferRes.code() == 2,
+        "C1 transferLeader to revoked member returns TARGET_OFFLINE(2), got " + transferRes.status());
+    check(parties.getPartyInfo(partySerial).leaderCharId() == 1, "C1 Alice remains leader");
+
+    // Scenario C2: Alice leaves when only offline ghost Bob remains -> empty party reclaimed.
+    parties.leave(alice);
+    check(parties.getPartyInfo(partySerial) == null && parties.getMyPartyInfo(2) == null,
+        "C2 leave with only offline ghost reclaims empty party");
+
+    // Scenario C3: leader revoked without disconnect callback self-heals on startEnterWaiting.
+    SessionManager sm2 = new SessionManager();
+    Map<Integer, List<Integer>> rx2 = new HashMap<>();
+    PartyRuntimeService parties2 = new PartyRuntimeService(sm2, new RoomInviteLobbyService(),
+        st -> true, (peer, pkt) -> rx2.computeIfAbsent(peer.characterId(),
+            k -> new ArrayList<>()).add(pkt.opcode()));
+    Session a2 = makeSession(sm2, 11, "Alice", "TownA", "S1", 0f, 0f);
+    Session b2 = makeSession(sm2, 12, "Bob", "TownA", "S1", 5f, 0f);
+    int serial2 = parties2.createParty(a2, "RunC3", "TownA", 101, "Stage1", 1, 4, "", false)
+        .party().partySerial();
+    parties2.invite(a2, "Bob");
+    parties2.respondInvite(b2, 0);
+    parties2.setReady(b2, true);
+    rx2.clear();
+    a2.revoke(); // Abnormal inactivity without disconnect callback.
+    var startRes = parties2.startEnterWaiting(b2, 1);
+    check(startRes.status() == PartyModels.Status.OK,
+        "C3 Bob startEnterWaiting self-heals offline leader, got " + startRes.status());
+    check(parties2.getMyPartyInfo(11) == null && parties2.getPartyInfo(serial2).leaderCharId() == 12,
+        "C3 ghost leader pruned and Bob promoted");
+    check(rx2.getOrDefault(12, List.of()).contains(PartyModels.OP_S2C_LEAVE)
+            && rx2.getOrDefault(12, List.of()).contains(PartyModels.OP_S2C_SET_LEADER),
+        "C3 Bob received OP_S2C_LEAVE and OP_S2C_SET_LEADER");
+
+    // Scenario C4: leader channel closed without disconnect callback self-heals on requestJoinParty.
+    SessionManager sm3 = new SessionManager();
+    Map<Integer, List<Integer>> rx3 = new HashMap<>();
+    PartyRuntimeService parties3 = new PartyRuntimeService(sm3, new RoomInviteLobbyService(),
+        st -> true, (peer, pkt) -> rx3.computeIfAbsent(peer.characterId(),
+            k -> new ArrayList<>()).add(pkt.opcode()));
+    Session a3 = makeSession(sm3, 21, "Alice", "TownA", "S1", 0f, 0f);
+    Session b3 = makeSession(sm3, 22, "Bob", "TownA", "S1", 5f, 0f);
+    Session c3 = makeSession(sm3, 23, "Carol", "TownA", "S1", 8f, 0f);
+    int serial3 = parties3.createParty(a3, "RunC4", "TownA", 101, "Stage1", 1, 4, "", false)
+        .party().partySerial();
+    parties3.invite(a3, "Bob");
+    parties3.respondInvite(b3, 0);
+    rx3.clear();
+    ((EmbeddedChannel) a3.channel()).finishAndReleaseAll(); // Channel inactive without disconnect callback.
+    var joinRes = parties3.requestJoinParty(c3, "Bob", "");
+    check(joinRes.status() == PartyModels.Status.OK,
+        "C4 Carol requestJoinParty self-heals offline leader, got " + joinRes.status());
+    check(parties3.getMyPartyInfo(21) == null && parties3.getPartyInfo(serial3).leaderCharId() == 22,
+        "C4 ghost leader pruned and Bob promoted");
+    check(rx3.getOrDefault(22, List.of()).contains(PartyModels.OP_S2C_LEAVE)
+            && rx3.getOrDefault(22, List.of()).contains(PartyModels.OP_S2C_SET_LEADER)
+            && rx3.getOrDefault(22, List.of()).contains(PartyModels.OP_S2C_ON_JOIN_PARTY),
+        "C4 Bob received LEAVE, SET_LEADER, and ON_JOIN_PARTY");
+    check(carol.characterId() == 3, "C1 unused carol sanity");
+  }
+
+  private static void testConcurrentLeaderDisconnectAndTeammateOps() {
+    ExecutorService pool = Executors.newFixedThreadPool(2);
+    try {
+      for (int round = 0; round < 50; round++) {
+        SessionManager sessions = new SessionManager();
+        PartyRuntimeService parties = new PartyRuntimeService(sessions, new RoomInviteLobbyService(),
+            st -> true, (peer, pkt) -> {});
+        Session alice = makeSession(sessions, 101, "Alice", "TownA", "S1", 0f, 0f);
+        Session bob = makeSession(sessions, 102, "Bob", "TownA", "S1", 5f, 0f);
+        Session carol = makeSession(sessions, 103, "Carol", "TownA", "S1", 8f, 0f);
+        int serial = parties.createParty(alice, "Race" + round, "TownA", 101, "Stage1", 1, 4, "", false)
+            .party().partySerial();
+        parties.invite(alice, "Bob");
+        parties.respondInvite(bob, 0);
+        parties.invite(alice, "Carol");
+        parties.respondInvite(carol, 0);
+        parties.setReady(bob, true);
+        parties.setReady(carol, true);
+
+        alice.revoke();
+        CountDownLatch start = new CountDownLatch(1);
+        final int r = round;
+        Future<?> t1 = pool.submit(() -> {
+          try {
+            start.await();
+          } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+          }
+          parties.onDisconnect(alice);
+        });
+        Future<?> t2 = pool.submit(() -> {
+          try {
+            start.await();
+          } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+          }
+          if ((r & 1) == 0) {
+            parties.startEnterWaiting(bob, 1);
+          } else {
+            parties.kick(bob, "Carol");
+          }
+        });
+        start.countDown();
+        t1.get(5, TimeUnit.SECONDS);
+        t2.get(5, TimeUnit.SECONDS);
+
+        check(parties.getMyPartyInfo(101) == null, "race round " + round + ": Alice removed");
+        var snap = parties.getPartyInfo(serial);
+        check(snap != null, "race round " + round + ": party still alive with online teammates");
+        check(snap.leaderCharId() == 102, "race round " + round + ": Bob is unique online leader");
+        for (var m : snap.members()) {
+          check(parties.getMyPartyInfo(m.characterId()) != null
+                  && parties.getMyPartyInfo(m.characterId()).partySerial() == serial,
+              "race round " + round + ": byMember consistent for " + m.characterId());
+        }
+      }
+    } catch (Exception ex) {
+      throw new AssertionError("testConcurrentLeaderDisconnectAndTeammateOps failed", ex);
+    } finally {
+      pool.shutdownNow();
+    }
   }
 
   private static int joinNotices(Map<Integer, List<Integer>> received, int id) {

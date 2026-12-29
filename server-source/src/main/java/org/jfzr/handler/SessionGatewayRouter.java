@@ -338,11 +338,13 @@ final class SessionGatewayRouter {
     if (persistSharedState && session.characterId() > 0) {
       MonsterExperienceSync.drain(game.ctx, session);
       persistVillageOnExit(game, session);
-      game.partyService.onDisconnect(session);
       P12SocialService.onCharacterDisconnect(game.ctx.database(), session.characterId());
       game.cleanupOnlineModesOnDisconnect(session);
       org.jfzr.game.MonsterLootSync.purgeRunIfChanged(
           game.ctx, session.characterId(), session.dungeonRunId(), null);
+    }
+    if (session.characterId() > 0) {
+      game.partyService.onDisconnect(session);
     }
     StageWarpPresence.forget(session);
     if (game.villagePositions != null) {
