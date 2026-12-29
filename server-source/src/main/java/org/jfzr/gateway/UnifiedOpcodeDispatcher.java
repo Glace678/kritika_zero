@@ -18,7 +18,12 @@ public final class UnifiedOpcodeDispatcher<T> {
     void run(T host, Session session, Packet packet) throws Exception;
   }
 
-  public record Target<T>(String name, Preparation preparation, Action<T> action) {
+  public record Target<T>(
+      String name, Preparation preparation, Action<T> action, boolean requiresCharacter) {
+    public Target(String name, Preparation preparation, Action<T> action) {
+      this(name, preparation, action, true);
+    }
+
     public Target {
       if (name == null || name.isBlank()) {
         throw new IllegalArgumentException("missing owner");
@@ -27,6 +32,13 @@ public final class UnifiedOpcodeDispatcher<T> {
       if ((preparation == Preparation.ISOLATED) != (action == null)) {
         throw new IllegalArgumentException("isolated targets must have no executable behavior");
       }
+    }
+
+    Target<T> withRequiresCharacter(boolean required) {
+      if (this.requiresCharacter == required) {
+        return this;
+      }
+      return new Target<>(name, preparation, action, required);
     }
   }
 
@@ -109,38 +121,51 @@ public final class UnifiedOpcodeDispatcher<T> {
       register(Scope.ALL, name, Preparation.POSITION, action, ops);
     }
 
-    @SuppressWarnings("unchecked")
     public UnifiedOpcodeDispatcher<T> freeze(IntPredicate binary, Target<T> wire, Target<T> unknown) {
+      return freeze(binary, op -> false, wire, unknown);
+    }
+
+    @SuppressWarnings("unchecked")
+    public UnifiedOpcodeDispatcher<T> freeze(
+        IntPredicate binary, IntPredicate preCharacterAllowed, Target<T> wire, Target<T> unknown) {
       Objects.requireNonNull(binary);
+      Objects.requireNonNull(preCharacterAllowed);
       Objects.requireNonNull(wire);
       Objects.requireNonNull(unknown);
       var isolated = new Target<T>("isolated", Preparation.ISOLATED, null);
+      var wireGated = wire.withRequiresCharacter(true);
+      var unknownGated = unknown.withRequiresCharacter(true);
       Slot<T> quarantine = new Slot<>(isolated, isolated, isolated);
-      Slot<T> vacant = new Slot<>(unknown, unknown, unknown);
-      Slot<T> schema = new Slot<>(wire, wire, wire);
+      Slot<T> vacant = new Slot<>(unknownGated, unknownGated, unknownGated);
+      Slot<T> schema = new Slot<>(wireGated, wireGated, wireGated);
       Slot<T>[] frozen = (Slot<T>[]) new Slot<?>[SPACE];
       for (int op = 0; op < SPACE; op++) {
         if (isolation.test(op)) {
           frozen[op] = quarantine;
           continue;
         }
-        Slot<T> fallback = vacant;
-        if (binary.test(op)) {
-          fallback = schema;
-        }
-        frozen[op] = finalizeSlot(op, fallback);
+        Slot<T> fallback = binary.test(op) ? schema : vacant;
+        boolean requiresCharacter = !preCharacterAllowed.test(op);
+        frozen[op] = finalizeSlot(op, fallback, requiresCharacter);
       }
       return new UnifiedOpcodeDispatcher<>(frozen);
     }
 
-    private Slot<T> finalizeSlot(int op, Slot<T> fallback) {
-      if (vanilla[op] == null && solo[op] == null && endgame[op] == null) {
+    private Slot<T> finalizeSlot(int op, Slot<T> fallback, boolean requiresCharacter) {
+      if (vanilla[op] == null && solo[op] == null && endgame[op] == null && requiresCharacter) {
         return fallback;
       }
       return new Slot<>(
-          Objects.requireNonNullElse(vanilla[op], fallback.vanilla()),
-          Objects.requireNonNullElse(solo[op], fallback.solo()),
-          Objects.requireNonNullElse(endgame[op], fallback.endgame()));
+          applyGate(Objects.requireNonNullElse(vanilla[op], fallback.vanilla()), requiresCharacter),
+          applyGate(Objects.requireNonNullElse(solo[op], fallback.solo()), requiresCharacter),
+          applyGate(Objects.requireNonNullElse(endgame[op], fallback.endgame()), requiresCharacter));
+    }
+
+    private Target<T> applyGate(Target<T> target, boolean requiresCharacter) {
+      if (target.preparation() == Preparation.ISOLATED) {
+        return target.withRequiresCharacter(true);
+      }
+      return target.withRequiresCharacter(requiresCharacter);
     }
   }
 }

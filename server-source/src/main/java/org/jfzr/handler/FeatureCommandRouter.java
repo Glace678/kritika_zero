@@ -70,6 +70,9 @@ final class FeatureCommandRouter {
   }
 
   static void serviceRequest(GameHandler game, Session session, Packet packet) {
+    if (session.characterId() <= 0) {
+      return;
+    }
     if (packet.bodyLength() != 0 && packet.bodyLength() != 3) {
       return;
     }
@@ -86,6 +89,9 @@ final class FeatureCommandRouter {
   }
 
   static void binaryRequest(GameHandler game, Session session, Packet packet) throws Exception {
+    if (session.characterId() <= 0) {
+      return;
+    }
     requireDispatch(game, P12WaveRouter.tryHandle(game.ctx, session, packet), packet);
   }
 
@@ -187,6 +193,9 @@ final class FeatureCommandRouter {
   }
 
   static void onSyncProgress(GameHandler game, Session clientSession, Packet packet) {
+    if (clientSession.characterId() <= 0) {
+      return;
+    }
     byte[] currentBody = packet.body();
     int number = currentBody != null && currentBody.length >= 4 ? RoleSelection.readU32(currentBody, 0) : 0;
     int currentNumber = number >= 92 ? 100 : number;

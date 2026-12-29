@@ -45,6 +45,8 @@ public final class ZenithDispatchRegression {
       0xe292, 0xe6aa, 0xe990, 0xe9f1, 0xf077, 0xf3b8, 0xfca0);
   private static final BitSet DENY = codes(
       0x0019, 0x764e, 0xa528, 0x35df, 0x38f0, 0xa14c, 0xd9d9, 0xdce6);
+  private static final BitSet PRE_CHARACTER = codes(
+      4761, 0xD102, 0xF707, 46725, 58300, 52247, 36015, 27262, 14686, 43611, 48859, 0x97DB);
   private static final int SPACE = 65536;
   private static final UnifiedOpcodeDispatcher<GameHandler> INDEX = GameHandler.buildRoutes();
   private static volatile int digest;
@@ -89,6 +91,16 @@ public final class ZenithDispatchRegression {
     builder.game("late", guard, 4);
     if (snapshot.resolve(4, false, true) != fallback) {
       throw new AssertionError("table changed after freeze");
+    }
+    var gated = builder.freeze(n -> n == 5, n -> n == 2 || n == 0x19, fallback, fallback);
+    if (gated.resolve(2, false, false).requiresCharacter()) {
+      throw new AssertionError("whitelisted opcode must not require character");
+    }
+    if (!gated.resolve(3, true, false).requiresCharacter()
+        || !gated.resolve(5, false, false).requiresCharacter()
+        || !gated.resolve(4, false, true).requiresCharacter()
+        || !gated.resolve(0x19, false, false).requiresCharacter()) {
+      throw new AssertionError("non-whitelisted or isolated opcode must require character");
     }
     if (INDEX.resolve(-1, false, false) != null || INDEX.resolve(SPACE, false, false) != null) {
       throw new AssertionError("out-of-range alias");
@@ -144,6 +156,7 @@ public final class ZenithDispatchRegression {
     int direct = 0;
     int schema = 0;
     int isolated = 0;
+    int preCharacter = 0;
     for (int op = 0; op < SPACE; op++) {
       var target = INDEX.resolve(op, solo, expansion);
       String kind = actual(target);
@@ -153,6 +166,19 @@ public final class ZenithDispatchRegression {
       }
       if (!expected(op, solo, expansion).equals(kind)) {
         throw new AssertionError("different route: " + op + " " + target.name());
+      }
+      boolean allowPreChar = PRE_CHARACTER.get(op);
+      if (OpcodeCatalog.isPreCharacterAllowed(op) != allowPreChar) {
+        throw new AssertionError("pre-character catalog mismatch: " + op);
+      }
+      if (target.requiresCharacter() == allowPreChar) {
+        throw new AssertionError("wrong requiresCharacter gate: " + op + " " + target.name());
+      }
+      if (allowPreChar) {
+        if (!"direct".equals(kind)) {
+          throw new AssertionError("pre-character opcode is not direct: " + op);
+        }
+        preCharacter++;
       }
       if ("direct".equals(kind)) {
         direct++;
@@ -165,8 +191,11 @@ public final class ZenithDispatchRegression {
         out.write(op + "\t" + solo + "\t" + expansion + "\t" + target.name() + "\t" + target.preparation() + "\n");
       }
     }
-    System.out.printf("solo=%b expansion=%b direct=%d binary=%d isolated=%d%n",
-        solo, expansion, direct, schema, isolated);
+    if (preCharacter != 12) {
+      throw new AssertionError("expected exactly 12 pre-character opcodes, got " + preCharacter);
+    }
+    System.out.printf("solo=%b expansion=%b direct=%d binary=%d isolated=%d preCharacter=%d%n",
+        solo, expansion, direct, schema, isolated, preCharacter);
   }
 
   private static void sweep(int times) {
@@ -176,6 +205,9 @@ public final class ZenithDispatchRegression {
       op = (op * 25173 + 13849) & 65535;
       var target = INDEX.resolve(op, (i & 4) == 0, (i & 8) != 0);
       value += target.name().length();
+      if (target.requiresCharacter()) {
+        value++;
+      }
     }
     digest = value;
   }
