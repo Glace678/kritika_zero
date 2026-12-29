@@ -65,7 +65,12 @@ public final class WardrobeStatusBonuses {
         String statId = rows.getString(2);
         String increaseType = rows.getString(3);
         double value = rows.getDouble(4);
-        if (eligible.size() >= minCount && "ADD".equals(increaseType) && Double.isFinite(value)) {
+        if (minCount > 0
+            && eligible.size() >= minCount
+            && statId != null
+            && !statId.isBlank()
+            && "ADD".equals(increaseType)
+            && Double.isFinite(value)) {
           setStats.merge(statId, value, Double::sum);
           details.add(new SetBonusDetail(setId, eligible.size(), eligible, minCount, statId, value));
         }
@@ -168,10 +173,18 @@ public final class WardrobeStatusBonuses {
 
   private static boolean recordUniqueWorn(
       Worn worn, Set<String> seenSlots, Set<Long> seenInstances) {
-    if (!seenSlots.add(worn.tab() + ":" + worn.slot())) {
+    String slotKey = worn.tab() + ":" + worn.slot();
+    if (seenSlots.contains(slotKey)) {
       return false;
     }
-    return worn.instance() <= 0 || seenInstances.add(worn.instance());
+    if (worn.instance() > 0 && seenInstances.contains(worn.instance())) {
+      return false;
+    }
+    seenSlots.add(slotKey);
+    if (worn.instance() > 0) {
+      seenInstances.add(worn.instance());
+    }
+    return true;
   }
 
   private static void recordSetPart(Worn worn, Map<String, Set<String>> counts) {
