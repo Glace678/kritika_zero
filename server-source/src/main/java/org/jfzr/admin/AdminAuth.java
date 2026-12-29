@@ -36,8 +36,13 @@ final class AdminAuth {
   }
 
   private static final SecureRandom RANDOM = new SecureRandom();
+  static final int MAX_TOTAL_SESSIONS = 512;
+  static final int MAX_SESSIONS_PER_USER = 8;
+  static final int RESERVED_SUPER_ADMIN_SLOTS = 16;
   private final byte[] signing = bytes(32);
   private final Map<String, Login> active = new ConcurrentHashMap<>();
+  private final Map<String, Long> issuedOrder = new ConcurrentHashMap<>();
+  private long nextSessionOrder = 0L;
   private final Map<String, Throttle> attempts = new LinkedHashMap<>();
   private final Map<String, Credential> credentials = new HashMap<>();
 
@@ -147,19 +152,53 @@ final class AdminAuth {
       synchronized (attempts) {
         attempts.remove(address);
       }
-      active.values().removeIf(token -> token.expires() <= now());
-      if (active.size() >= 512) {
-        throw new Denied(429);
-      }
-
-      String id = random(32);
-      var session = new Login(user, row.role, random(24), now() + 1800, address);
-      active.put(id, session);
-      return new Issued(id + "." + mac(id), session);
+      return issueSession(user, row.role, address);
     } finally {
       Arrays.fill(password, '\0');
       loginSlots.release();
     }
+  }
+
+  private Issued issueSession(String user, Role role, String address) throws Exception {
+    int limit =
+        role == Role.SUPER_ADMIN
+            ? MAX_TOTAL_SESSIONS
+            : MAX_TOTAL_SESSIONS - RESERVED_SUPER_ADMIN_SLOTS;
+    String id = random(32);
+    String csrf = random(24);
+    Login session;
+    synchronized (active) {
+      long currentTime = now();
+      active.values().removeIf(existing -> existing.expires() <= currentTime);
+      issuedOrder.keySet().retainAll(active.keySet());
+      List<Map.Entry<String, Login>> userSessions = findUserSessions(user);
+      int evictCount = Math.max(0, userSessions.size() - MAX_SESSIONS_PER_USER + 1);
+      if (active.size() - evictCount >= limit) {
+        throw new Denied(429);
+      }
+      for (int i = 0; i < evictCount; i++) {
+        String victimId = userSessions.get(i).getKey();
+        active.remove(victimId);
+        issuedOrder.remove(victimId);
+      }
+      session = new Login(user, role, csrf, currentTime + 1800, address);
+      active.put(id, session);
+      issuedOrder.put(id, ++nextSessionOrder);
+    }
+    return new Issued(id + "." + mac(id), session);
+  }
+
+  private List<Map.Entry<String, Login>> findUserSessions(String user) {
+    List<Map.Entry<String, Login>> sessions = new ArrayList<>();
+    for (var entry : active.entrySet()) {
+      if (user.equals(entry.getValue().user())) {
+        sessions.add(entry);
+      }
+    }
+    sessions.sort(
+        Comparator.<Map.Entry<String, Login>>comparingLong(entry -> entry.getValue().expires())
+            .thenComparingLong(entry -> issuedOrder.getOrDefault(entry.getKey(), 0L)));
+    return sessions;
   }
 
   Login validate(String token, String address, String csrf, boolean write) throws Exception {
@@ -185,6 +224,8 @@ final class AdminAuth {
   }
 
   void logout(String token) {
-    active.remove(token.substring(0, 43));
+    String id = token.substring(0, 43);
+    active.remove(id);
+    issuedOrder.remove(id);
   }
 }
