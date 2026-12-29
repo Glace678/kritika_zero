@@ -77,6 +77,22 @@ public final class LoopG06HomesteadLifecycleRegression {
     throw new AssertionError("Expected rejection: " + label);
   }
 
+  private static void rejectsWithMessage(ThrowingOp op, String expectedSubstring, String label)
+      throws Exception {
+    try {
+      op.run();
+    } catch (IllegalArgumentException expected) {
+      if (expected.getMessage() == null || !expected.getMessage().contains(expectedSubstring)) {
+        throw new AssertionError(
+            "Expected message containing '" + expectedSubstring + "' for " + label
+                + ", got: " + expected.getMessage());
+      }
+      passed++;
+      return;
+    }
+    throw new AssertionError("Expected rejection: " + label);
+  }
+
   private static void seed(Path dir, Database db) throws Exception {
     Path sdb = Files.createDirectories(dir.resolve("Common/Database"));
     Files.writeString(
@@ -472,6 +488,172 @@ public final class LoopG06HomesteadLifecycleRegression {
     check(scalar(db, "SELECT count(*) FROM p9_fishing WHERE owner=1") == 0, "fishing cast cleared after success");
   }
 
+  private static void testFishingHardening(Path dir, Database db) throws Exception {
+    TestClock clock = new TestClock();
+    Phase9Endgame game = new Phase9Endgame(db, 1, dir.toString(), clock);
+    ServerPhysicsWorld world = createWaterWorld(dir);
+    int equipTab = InventoryTabIndex.of("EQUIPMENT_TAB");
+    int consumeTab = InventoryTabIndex.of("CONSUME_TAB");
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement()) {
+      st.executeUpdate("DELETE FROM p9_fishing WHERE owner=1");
+      st.executeUpdate("DELETE FROM character_inventory WHERE character_id=1");
+    }
+
+    // 1. Cross-tab same slot_index: EQUIPMENT_TAB bait-like item must NEVER be consumed
+    insertInv(db, 1, equipTab, 2, "Equip_Bait_Charm", 1);
+    world.observe(7, "town", new Vec(3, 1, 3), 100L);
+    rejects(
+        () -> Phase9HomesteadActivities.prepareWithBait(game, world, 7, 101L, 2),
+        "prepareWithBait rejects when only EQUIPMENT_TAB has Bait-named item at slot 2");
+    check(
+        scalar(
+                db,
+                "SELECT stack_count FROM character_inventory WHERE character_id=1 AND tab=? AND slot_index=2",
+                equipTab)
+            == 1,
+        "EQUIPMENT_TAB item untouched when CONSUME_TAB slot is empty");
+    check(scalar(db, "SELECT count(*) FROM p9_fishing WHERE owner=1") == 0, "no cast created on tab mismatch");
+
+    insertInv(db, 1, consumeTab, 2, "Consume_Fishing_Bait_02", 4);
+    String baitId = Phase9HomesteadActivities.prepareWithBait(game, world, 7, 102L, 2);
+    check("Consume_Fishing_Bait_02".equals(baitId), "consumed bait from CONSUME_TAB at slot 2");
+    check(
+        scalar(
+                db,
+                "SELECT stack_count FROM character_inventory WHERE character_id=1 AND tab=? AND slot_index=2",
+                equipTab)
+            == 1,
+        "EQUIPMENT_TAB item preserved when CONSUME_TAB shares slot 2");
+    check(
+        scalar(
+                db,
+                "SELECT stack_count FROM character_inventory WHERE character_id=1 AND tab=? AND slot_index=2",
+                consumeTab)
+            == 3,
+        "CONSUME_TAB bait decremented from 4 to 3");
+
+    // 2. Duplicate cast during active window rejected without deducting bait
+    rejectsWithMessage(
+        () -> Phase9HomesteadActivities.prepareWithBait(game, world, 7, 103L, 2),
+        "Active fishing cast already exists",
+        "duplicate prepareWithBait rejected during active cast");
+    rejectsWithMessage(
+        () -> Phase9HomesteadActivities.prepareWithBaitItem(game, world, 7, 104L, "Consume_Fishing_Bait_02"),
+        "Active fishing cast already exists",
+        "duplicate prepareWithBaitItem rejected during active cast");
+    check(
+        scalar(
+                db,
+                "SELECT stack_count FROM character_inventory WHERE character_id=1 AND tab=? AND slot_index=2",
+                consumeTab)
+            == 3,
+        "bait count unchanged after duplicate cast rejections");
+
+    // 3. Clock rollback (now < at) rejects catch without falsely expiring/deleting active cast
+    clock.sec -= 5;
+    world.observe(7, "town", new Vec(3, 1, 3), 200L);
+    rejects(() -> game.catchFishDetail(world, 7, 201L), "clock rollback catch rejected");
+    check(scalar(db, "SELECT count(*) FROM p9_fishing WHERE owner=1") == 1, "clock rollback preserves active cast");
+    clock.sec += 5;
+
+    // 4. Cancel active cast allows subsequent prepareWithBait and deducts 1 bait
+    Phase9HomesteadActivities.cancel(game);
+    check(scalar(db, "SELECT count(*) FROM p9_fishing WHERE owner=1") == 0, "cancel removes active cast");
+    Phase9HomesteadActivities.prepareWithBait(game, world, 7, 300L, 2);
+    check(
+        scalar(
+                db,
+                "SELECT stack_count FROM character_inventory WHERE character_id=1 AND tab=? AND slot_index=2",
+                consumeTab)
+            == 2,
+        "prepareWithBait after cancel deducts 1 bait");
+
+    // 5. After timeout (>20s), re-casting with bait auto-purges expired cast and deducts 1 bait
+    clock.sec += 25;
+    world.observe(7, "town", new Vec(3, 1, 3), 25_000_000_000L);
+    Phase9HomesteadActivities.prepareWithBait(game, world, 7, 25_000_000_010L, 2);
+    check(
+        scalar(
+                db,
+                "SELECT stack_count FROM character_inventory WHERE character_id=1 AND tab=? AND slot_index=2",
+                consumeTab)
+            == 1,
+        "re-cast after timeout deducts 1 bait");
+    check(
+        scalar(db, "SELECT at FROM p9_fishing WHERE owner=1") == clock.sec,
+        "expired cast replaced with fresh timestamp");
+
+    // 6. After timeout (>20s), different actor reeling in purges expired cast and throws expired
+    clock.sec += 25;
+    world.observe(9, "town", new Vec(3, 1, 3), 50_000_000_000L);
+    rejectsWithMessage(
+        () -> game.catchFishDetail(world, 9, 50_000_000_010L),
+        "Fishing cast expired",
+        "cross-actor reel-in on expired cast throws expired");
+    check(
+        scalar(db, "SELECT count(*) FROM p9_fishing WHERE owner=1") == 0,
+        "cross-actor reel-in purges expired cast row");
+
+    // 7. Explicit tab overload + authoritative inventory_tab_map lookup
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement()) {
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS inventory_tab_map("
+              + "tab_value INTEGER PRIMARY KEY,scope TEXT NOT NULL,code TEXT NOT NULL,"
+              + "name_cn TEXT NOT NULL,evidence TEXT)");
+      st.execute(
+          "INSERT OR REPLACE INTO inventory_tab_map VALUES(11,'ROLE','CONSUME_TAB','消耗','test')");
+    }
+    insertInv(db, 1, 11, 6, "Consume_Mapped_Bait", 2);
+    try (Connection conn = db.open()) {
+      String mapped = HomesteadInventoryBridge.consumeBaitAtSlot(conn, 1, 6);
+      check("Consume_Mapped_Bait".equals(mapped), "inventory_tab_map resolves authoritative CONSUME_TAB");
+      String explicit = HomesteadInventoryBridge.consumeBaitAtSlot(conn, 1, 2, equipTab);
+      check("Equip_Bait_Charm".equals(explicit), "explicit tab overload consumes requested tab");
+    }
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement()) {
+      st.execute("DROP TABLE inventory_tab_map");
+    }
+
+    // 8. Minimal 3-column character_inventory (no slot_index/tab) fails fast on consumeBaitAtSlot
+    Path minDir = Files.createTempDirectory("g06-min-inv-");
+    try {
+      Properties props = new Properties();
+      props.setProperty("singleplayer.rebalance.enabled", "true");
+      try (Database minDb = new Database(minDir.resolve("min.db").toString(), SoloBalance.from(props));
+          Connection conn = minDb.open();
+          Statement st = conn.createStatement()) {
+        st.execute(
+            "CREATE TABLE character_inventory("
+                + "character_id INTEGER NOT NULL,item_id TEXT NOT NULL,stack_count INTEGER NOT NULL)");
+        st.execute("INSERT INTO character_inventory VALUES(1,'Consume_Fishing_Bait_01',2)");
+        rejects(
+            () -> HomesteadInventoryBridge.consumeBaitAtSlot(conn, 1, 0),
+            "minimal 3-column inventory rejects consumeBaitAtSlot");
+      }
+    } finally {
+      deleteTree(minDir);
+    }
+
+    // 9. FishingDropRuleInfos.xml read-only fallback probing
+    Path fallbackRoot = Files.createTempDirectory("g06-fish-fallback-");
+    try {
+      Path xmlDir = Files.createDirectories(fallbackRoot.resolve("Common/Database"));
+      Files.writeString(
+          xmlDir.resolve("FishingDropRuleInfos.xml"),
+          """
+          <allm><DropRules>
+            <item><ItemId value="Fish_Fallback_Trout"/><Grade value="HIGH"/><Weight value="100"/><InventoryTab value="MATERIAL_TAB"/></item>
+          </DropRules></allm>""");
+      var picked = Phase9HomesteadActivities.pickFishLoot(fallbackRoot.toString(), 42L);
+      check("Fish_Fallback_Trout".equals(picked.itemId()), "FishingDropRuleInfos.xml fallback loaded");
+    } finally {
+      deleteTree(fallbackRoot);
+    }
+  }
+
   private static void deleteTree(Path root) throws Exception {
     try (var walk = Files.walk(root)) {
       walk.sorted(Comparator.reverseOrder()).forEach(p -> p.toFile().delete());
@@ -488,6 +670,7 @@ public final class LoopG06HomesteadLifecycleRegression {
       testPlantLifecycle(dir, db);
       testFishingLifecycle(dir, db);
       testInventoryFullRollback(dir, db);
+      testFishingHardening(dir, db);
       System.out.println("LoopG06HomesteadLifecycleRegression PASS assertions=" + passed);
     } finally {
       deleteTree(dir);

@@ -78,25 +78,57 @@ final class HomesteadInventoryBridge {
   static String consumeBaitAtSlot(Connection connection, long owner, int slotIndex)
       throws SQLException {
     Phase9Endgame.require(owner > 0 && slotIndex >= 0);
+    int tab = resolveTabValue(connection, "CONSUME_TAB");
+    return consumeBaitAtSlot(connection, owner, slotIndex, tab);
+  }
+
+  static String consumeBaitAtSlot(Connection connection, long owner, int slotIndex, int tab)
+      throws SQLException {
+    Phase9Endgame.require(owner > 0 && slotIndex >= 0 && tab >= 0);
     Set<String> cols = inventoryColumns(connection);
     Phase9Endgame.require(cols.contains("character_id") && cols.contains("item_id"));
     Phase9Endgame.require(cols.contains("slot_index"));
+    boolean hasTab = cols.contains("tab");
+    String tabClause = hasTab ? " AND tab=?" : "";
     String equipClause = cols.contains("equipped") ? " AND equipped=0" : "";
     String sql =
         "SELECT rowid,item_id,stack_count FROM character_inventory "
-            + "WHERE character_id=? AND slot_index=? AND item_id LIKE '%Bait%' "
-            + "AND stack_count>=1"
+            + "WHERE character_id=? AND slot_index=?"
+            + tabClause
+            + " AND item_id LIKE '%Bait%' AND stack_count>=1"
             + equipClause
             + " ORDER BY rowid LIMIT 1";
     try (PreparedStatement ps = connection.prepareStatement(sql)) {
       ps.setLong(1, owner);
       ps.setInt(2, slotIndex);
+      if (hasTab) {
+        ps.setInt(3, tab);
+      }
       try (ResultSet rs = ps.executeQuery()) {
         Phase9Endgame.require(rs.next());
         StackRow row = new StackRow(rs.getLong(1), rs.getInt(3));
         String baitId = rs.getString(2);
         deductRow(connection, row, 1);
         return baitId;
+      }
+    }
+  }
+
+  static int resolveTabValue(Connection connection, String tabCode) throws SQLException {
+    int fallback = InventoryTabIndex.of(tabCode);
+    if (!hasTable(connection, "inventory_tab_map")) {
+      return fallback;
+    }
+    Set<String> mapCols = tableColumns(connection, "inventory_tab_map");
+    if (!mapCols.contains("code") || !mapCols.contains("tab_value")) {
+      return fallback;
+    }
+    String sql =
+        "SELECT tab_value FROM inventory_tab_map WHERE code=? AND code<>'PENDING' LIMIT 1";
+    try (PreparedStatement ps = connection.prepareStatement(sql)) {
+      ps.setString(1, tabCode);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : fallback;
       }
     }
   }
