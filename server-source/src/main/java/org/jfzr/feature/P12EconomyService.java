@@ -23,6 +23,7 @@ import org.jfzr.data.dao.P12ContentCatalogDao;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.TradeModels;
+import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.session.Session;
@@ -64,6 +65,8 @@ public final class P12EconomyService {
   public static final int OP_CASHSHOP_USE_COUPON = 0xE700;
   public static final int OP_CASHSHOP_EXPAND_AVATAR_QS = 0xFD93;
 
+  private static final int MAX_BET_TICKETS_PER_ROUND = 10;
+  private static final long MAX_BET_STAKE = 10_000_000L;
   private static final SecureRandom LUCKY_RNG = new SecureRandom();
   private static final Map<Database, Boolean> BETTING_SCHEMA_READY =
       Collections.synchronizedMap(new WeakHashMap<>());
@@ -250,7 +253,7 @@ public final class P12EconomyService {
       };
       overrides.put("TotalTicketCount", (long) pool.totalTickets());
       overrides.put("MyBettedTicketCount", (long) pool.myTickets());
-      overrides.put("MyBettableTicketCount", Math.max(0L, 10L - pool.myTickets()));
+      overrides.put("MyBettableTicketCount", Math.max(0L, (long) MAX_BET_TICKETS_PER_ROUND - pool.myTickets()));
       overrides.put("BettingState", stateCode);
       overrides.put("WinCaseIndex", (long) Math.max(0, pool.winningOption()));
       overrides.put("WinCasePlayerId", pool.winPlayerName());
@@ -262,6 +265,10 @@ public final class P12EconomyService {
 
   private static boolean handleBettingRequest(
       P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides) {
+    if (!P12StockSaveBridge.isEnabled()) {
+      overrides.put("Result", 1);
+      return true;
+    }
     byte[] body = packet.body();
     if (body == null || body.length < 8) {
       overrides.put("Result", 1);
@@ -274,25 +281,98 @@ public final class P12EconomyService {
       return true;
     }
     ensureBettingSchema(stateDao);
-    long now = System.currentTimeMillis();
-    BettingRound active = stateDao.runAtomic(false, P12EconomyService::loadLatestBettingRound);
-    int roundId = 1;
-    if (active != null) {
-      boolean closed = !"OPEN".equals(active.state()) || (active.closeAt() > 0L && now >= active.closeAt());
-      if (closed) {
-        overrides.put("Result", 1);
-        return true;
-      }
-      roundId = active.roundId();
-    }
-    var stock = P12StockSaveBridge.placeBettingStakeAtomic(stateDao, characterId, roundId, bettingType, stake);
-    if (!stock.applied()) {
+    if (!placeBettingStakeAtomic(stateDao, characterId, bettingType, stake)) {
       overrides.put("Result", 1);
       return true;
     }
     overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
     overrides.put("Result", 0);
     return true;
+  }
+
+  private static boolean placeBettingStakeAtomic(
+      P12WaveStateDao stateDao, int characterId, int optionId, long stake) {
+    if (stateDao == null || characterId <= 0 || stake <= 0L || stake > Integer.MAX_VALUE) {
+      return false;
+    }
+    if (!enforceRuntimeArbitrageGuard(stateDao)) {
+      return false;
+    }
+    long now = System.currentTimeMillis();
+    try {
+      return stateDao.runAtomic(true, conn ->
+          placeBettingStakeInTx(conn, characterId, optionId, stake, now));
+    } catch (BusinessRejectionException rejected) {
+      return false;
+    }
+  }
+
+  private static boolean placeBettingStakeInTx(
+      Connection conn, int characterId, int optionId, long stake, long now) throws SQLException {
+    if (!hasStockWallet(conn, characterId)) {
+      return false;
+    }
+    BettingRound active = loadLatestBettingRound(conn);
+    int roundId = 1;
+    if (active != null) {
+      boolean closed = !"OPEN".equals(active.state())
+          || (active.closeAt() > 0L && now >= active.closeAt());
+      if (closed) {
+        return false;
+      }
+      roundId = active.roundId();
+    }
+    if (countCharacterRoundTickets(conn, characterId, roundId) >= MAX_BET_TICKETS_PER_ROUND) {
+      return false;
+    }
+    long nextGold = StockLedgerRows.adjustCharacterWallet(conn, characterId, -stake, 0L)[0];
+    long ticketId = StockLedgerRows.insertBettingTicketInTx(
+        conn, characterId, roundId, optionId, stake, now);
+    if (ticketId <= 0L) {
+      throw new BusinessRejectionException("Failed to persist betting ticket");
+    }
+    String poolAccount = bettingPoolAccount(roundId);
+    var ledger = new UnifiedGameLedgerRepository(
+        conn, OP_BETTING_REQUEST, "bet:stake:" + roundId + ":" + ticketId);
+    long poolAfter = Math.addExact(queryBettingPoolBalance(conn, poolAccount), stake);
+    ledger.transfer(
+        UnifiedGameLedgerRepository.player(characterId), poolAccount, "GOLD", 0L, stake, nextGold, poolAfter);
+    return true;
+  }
+
+  private static boolean hasStockWallet(Connection conn, int characterId) throws SQLException {
+    return TradeModels.tableExists(conn, "game_character")
+        && hasColumn(conn, "game_character", "dia")
+        && StockLedgerRows.hasStockCharacter(conn, characterId);
+  }
+
+  private static int countCharacterRoundTickets(Connection conn, int characterId, int roundId)
+      throws SQLException {
+    String sql = "SELECT COUNT(*) FROM p12_betting_ticket WHERE character_id = ? AND round_id = ?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, characterId);
+      ps.setInt(2, roundId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
+    }
+  }
+
+  private static String bettingPoolAccount(int roundId) {
+    return "betting:round:" + roundId;
+  }
+
+  private static long queryBettingPoolBalance(Connection conn, String poolAccount) throws SQLException {
+    String sql = "SELECT COALESCE(SUM(CASE WHEN sink_account = ? AND side = 1 THEN delta_amount"
+        + " WHEN source_account = ? AND side = -1 THEN delta_amount ELSE 0 END), 0)"
+        + " FROM economy_double_entry_journal";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, poolAccount);
+      ps.setString(2, poolAccount);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getLong(1) : 0L;
+      }
+    }
   }
 
   private static boolean handleBettingReward(
@@ -311,7 +391,7 @@ public final class P12EconomyService {
       stateDao.putPreference(characterId, "betting_last_reward", "CLAIMED");
       return true;
     }
-    if (!P12StockSaveBridge.isEnabled() || !Boolean.getBoolean(P12StockSaveBridge.STOCK_SYNC_FLAG)) {
+    if (!P12StockSaveBridge.isEnabled()) {
       overrides.put("IsSucceeded", false);
       overrides.put("Result", 1);
       return true;
@@ -332,7 +412,7 @@ public final class P12EconomyService {
     long now = System.currentTimeMillis();
     try {
       return stateDao.runAtomic(true, conn -> {
-        if (!TradeModels.tableExists(conn, "game_character") || !StockLedgerRows.hasStockCharacter(conn, characterId)) {
+        if (!hasStockWallet(conn, characterId)) {
           return 0L;
         }
         int roundId = findClaimableSettledRound(conn, characterId);
@@ -344,11 +424,19 @@ public final class P12EconomyService {
           return 0L;
         }
         long[] pools = readRoundPools(conn, roundId, round.winningOption());
-        long distributable = pools[0] - (pools[0] * round.feeBps() / 10000L);
+        long totalPool = pools[0];
         long winningPool = pools[1];
-        long payout = settleCharacterTicketsInTx(conn, characterId, roundId, round.winningOption(), distributable, winningPool, now);
+        long distributable = totalPool - (totalPool * round.feeBps() / 10000L);
+        long payout = settleCharacterTicketsInTx(
+            conn, characterId, roundId, round.winningOption(), totalPool, distributable, winningPool, now);
         if (payout > 0L) {
-          StockLedgerRows.adjustCharacterWallet(conn, characterId, payout, 0L);
+          long nextGold = StockLedgerRows.adjustCharacterWallet(conn, characterId, payout, 0L)[0];
+          String poolAccount = bettingPoolAccount(roundId);
+          var ledger = new UnifiedGameLedgerRepository(
+              conn, OP_BETTING_REWARD, "bet:payout:" + roundId + ":" + characterId);
+          long poolAfter = Math.max(0L, queryBettingPoolBalance(conn, poolAccount) - payout);
+          ledger.transfer(
+              poolAccount, UnifiedGameLedgerRepository.player(characterId), "GOLD", 0L, payout, poolAfter, nextGold);
         }
         return payout;
       });
@@ -369,9 +457,11 @@ public final class P12EconomyService {
   }
 
   private static long settleCharacterTicketsInTx(
-      Connection conn, int characterId, int roundId, int winOpt, long distributable, long winPool, long now)
+      Connection conn, int characterId, int roundId, int winOpt,
+      long totalPool, long distributable, long winPool, long now)
       throws SQLException {
     long totalPayout = 0L;
+    boolean refundAll = winPool == 0L && totalPool > 0L;
     List<long[]> tickets = new ArrayList<>();
     try (PreparedStatement ps = conn.prepareStatement(
         "SELECT ticket_id, option_id, stake FROM p12_betting_ticket"
@@ -385,19 +475,35 @@ public final class P12EconomyService {
       }
     }
     for (long[] t : tickets) {
-      boolean won = t[1] == winOpt && winPool > 0L;
-      String nextStatus = won ? "CLAIMED" : "LOST";
-      try (PreparedStatement up = conn.prepareStatement(
-          "UPDATE p12_betting_ticket SET status = ?, updated_at = ? WHERE ticket_id = ? AND status = 'PLACED'")) {
-        up.setString(1, nextStatus);
-        up.setLong(2, now);
-        up.setLong(3, t[0]);
-        if (up.executeUpdate() == 1 && won) {
-          totalPayout = Math.addExact(totalPayout, Math.multiplyExact(t[2], distributable) / winPool);
-        }
-      }
+      totalPayout = Math.addExact(
+          totalPayout, settleSingleTicketInTx(conn, t, winOpt, refundAll, distributable, winPool, now));
     }
     return totalPayout;
+  }
+
+  private static long settleSingleTicketInTx(
+      Connection conn, long[] ticket, int winOpt, boolean refundAll, long distributable, long winPool, long now)
+      throws SQLException {
+    boolean won = !refundAll && ticket[1] == winOpt && winPool > 0L;
+    String nextStatus = "LOST";
+    if (refundAll) {
+      nextStatus = "REFUNDED";
+    } else if (won) {
+      nextStatus = "CLAIMED";
+    }
+    try (PreparedStatement up = conn.prepareStatement(
+        "UPDATE p12_betting_ticket SET status = ?, updated_at = ? WHERE ticket_id = ? AND status = 'PLACED'")) {
+      up.setString(1, nextStatus);
+      up.setLong(2, now);
+      up.setLong(3, ticket[0]);
+      if (up.executeUpdate() != 1) {
+        return 0L;
+      }
+    }
+    if (refundAll) {
+      return ticket[2];
+    }
+    return won ? Math.multiplyExact(ticket[2], distributable) / winPool : 0L;
   }
 
   private static BettingRound loadLatestBettingRound(Connection conn) throws SQLException {
@@ -691,20 +797,34 @@ public final class P12EconomyService {
 
   private static long readBettingStake(byte[] body) {
     if (body == null || body.length < 8) {
-      return 100L;
+      return 0L;
     }
     PacketReader reader = new PacketReader(body);
     reader.u32();
-    if (body.length >= 12) {
-      int tag16 = reader.u16();
-      int type16 = reader.u16();
-      if (type16 == 14652 && tag16 > 0) {
-        long count = reader.u32();
-        return Math.max(1L, Math.min(100000L, count == 0L ? 100L : count * 100L));
-      }
-      return 100L;
+    if (body.length == 8) {
+      long rawStake = reader.u32();
+      return rawStake > 0L && rawStake <= MAX_BET_STAKE ? rawStake : 0L;
     }
-    long rawStake = reader.u32();
-    return rawStake > 0L && rawStake <= 10000000L ? rawStake : 100L;
+    if (body.length < 12) {
+      return 0L;
+    }
+    int tag16 = reader.u16();
+    int type16 = reader.u16();
+    if (type16 == 14652 && tag16 > 0) {
+      long count = reader.u32();
+      return count > 0L && count <= 1000L ? count * 100L : 0L;
+    }
+    if (tag16 != 0 || type16 != 0) {
+      return 0L;
+    }
+    if (body.length == 12) {
+      long stake32 = reader.u32();
+      return stake32 > 0L && stake32 <= MAX_BET_STAKE ? stake32 : 0L;
+    }
+    if (body.length == 16) {
+      long stake64 = reader.u64();
+      return stake64 > 0L && stake64 <= MAX_BET_STAKE ? stake64 : 0L;
+    }
+    return 0L;
   }
 }
