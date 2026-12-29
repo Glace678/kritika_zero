@@ -30,16 +30,7 @@ import org.slf4j.LoggerFactory;
 import static org.jfzr.handler.OpcodeCatalog.*;
 
 public final class GameHandler implements StageHandler.DisconnectObserver {
-  static final int INITIAL_SKILL_LEVEL = 1;
-  static final int FIRST_SKILL_SLOT = 1;
   static final Logger log = LoggerFactory.getLogger(GameHandler.class);
-  static final long ALL_LOAD_END_DELAY_MS = 50L;
-  static final long TUTORIAL_A_FALLBACK_MS =
-      Long.getLong("jfzr.tutorialAFallbackMs", 30000L);
-  @Deprecated static final long TUTORIAL_A_DELAY_MS = 1500L;
-  static final long JOIN_VILLAGE_FALLBACK_MS =
-      Long.getLong("jfzr.joinVillageFallbackMs", 45000L);
-  static final long JOIN_VILLAGE_DELAY_MS = Long.getLong("jfzr.joinVillageDelayMs", 6000L);
   final GameContext ctx;
   final FeatureHandler features;
   final InventoryActions inventoryActions;
@@ -48,11 +39,8 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
   final GuildHandler guild;
   final SkillActions skills;
   final StageSettlementSync stageSettlement;
-  static final int CREATE_DEFAULT_LEVEL = 1;
   static final boolean EXTRA_SWITCH_FRAMES =
       Boolean.parseBoolean(System.getProperty("jfzr.extraSwitchFrames", "true"));
-  static final boolean SWITCH_LOAD_END =
-      Boolean.parseBoolean(System.getProperty("jfzr.switchLoadEnd", "true"));
   static final boolean SECTOR_SWITCH_ENABLED =
       Boolean.parseBoolean(System.getProperty("jfzr.sectorSwitch", "true"));
   static final boolean WARP_UPLINK_LOG =
@@ -63,10 +51,6 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
       Boolean.parseBoolean(System.getProperty("jfzr.fcaaProbe", "false"));
   static final long FCAA_PROBE_INTERVAL_MS =
       Long.getLong("jfzr.fcaaProbeIntervalMs", 5000L);
-  static final int NOTICE_LIST_TAG = 960289610;
-  static final int QUEST_STATE_FIELD_TAG = 57287;
-  static final int QUEST_STATE_CONTAINER_TAG = 52878;
-  static final int NPC_FRAME_SERIAL_OFF = 58;
   final org.jfzr.net.aoi.SpatialAoiGrid.Scenes aoi =
       Boolean.parseBoolean(System.getProperty("jfzr.p9.aoi", "true"))
           ? new org.jfzr.net.aoi.SpatialAoiGrid.Scenes()
