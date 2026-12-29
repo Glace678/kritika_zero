@@ -217,6 +217,37 @@ public final class ZenithSocialRegression {
     expect(alice, 0x5CC9, wide("Bob"), false);
   }
 
+  private void bestFriendAccountQuota() throws Exception {
+    Session alt = actor(104, FIRST, "Alice");
+    expect(alice, 0xD2A3, target("Bob", SECOND), true);
+    expect(bob, 0xA682, bestResp(2, FIRST, "Alice"), true);
+    expect(alice, 0xD2A3, target("Bob", SECOND), true);
+    expect(alt, 0xD2A3, target("Bob", SECOND), false);
+    expect(alt, 0xD2A3, target("Casey", 1030L), false);
+    String bestCountSql = "SELECT count(*) FROM p12_friend_relation rel "
+        + "JOIN game_character ch ON ch.id=rel.character_id AND ch.delete_at IS NULL "
+        + "WHERE ch.account_id=" + FIRST + " AND rel.relation_type='BEST_FRIEND'";
+    check("1".equals(scalar(bestCountSql)), "account best friend quota exceeded");
+    check(dao.loadFriendRelations(104).isEmpty(), "alt character created best friend row");
+    expect(bob, 0x5CC9, EMPTY, true);
+    expect(alice, 0x4FB4, wide("Bob"), true);
+    try (Connection connection = db.open(); Statement statement = connection.createStatement()) {
+      statement.execute("UPDATE game_character SET delete_at='2026-01-01T00:00:00Z' WHERE id=101");
+    }
+    try {
+      expect(alt, 0xD2A3, target("Casey", 1030L), true);
+      expect(alt, 0x65EF, EMPTY, true);
+    } finally {
+      try (Connection connection = db.open(); Statement statement = connection.createStatement()) {
+        statement.execute("UPDATE game_character SET delete_at=NULL WHERE id=101");
+      }
+      expect(alice, 0x65EF, EMPTY, true);
+      expect(bob, 0x65EF, EMPTY, true);
+    }
+    check(dao.loadFriendRelations(102).isEmpty() && dao.loadFriendRelations(104).isEmpty(),
+        "account quota test left residual rows");
+  }
+
   private static byte[] friendResp(int response, String peerName, String actorName) {
     return new PacketWriter().u32(response).bytes(wide(peerName)).bytes(wide(actorName)).toByteArray();
   }
@@ -808,6 +839,7 @@ public final class ZenithSocialRegression {
     selectedIdentity();
     missingFriends();
     friends();
+    bestFriendAccountQuota();
     friendResponseGuards();
     mentors();
 

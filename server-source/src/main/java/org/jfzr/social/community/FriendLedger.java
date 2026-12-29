@@ -142,11 +142,22 @@ final class FriendLedger {
   }
 
   private int countByKind(String kind) throws SQLException {
-    String sql = """
-        SELECT COUNT(*) FROM p12_friend_relation WHERE character_id=? AND relation_type=?
-        """;
+    boolean best = BEST.equals(kind);
+    String sql = best
+        ? """
+            SELECT COUNT(*) FROM p12_friend_relation rel
+            JOIN game_character ch ON ch.id=rel.character_id AND ch.delete_at IS NULL
+            WHERE ch.account_id=? AND rel.relation_type=?
+            """
+        : """
+            SELECT COUNT(*) FROM p12_friend_relation WHERE character_id=? AND relation_type=?
+            """;
     try (PreparedStatement statement = connection.prepareStatement(sql)) {
-      statement.setInt(1, actor.characterId());
+      if (best) {
+        statement.setLong(1, actor.accountId());
+      } else {
+        statement.setInt(1, actor.characterId());
+      }
       statement.setString(2, kind);
       try (ResultSet rows = statement.executeQuery()) {
         return rows.next() ? rows.getInt(1) : 0;
