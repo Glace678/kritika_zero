@@ -60,6 +60,8 @@ public final class RaidInstanceService {
       OP_START_RAID, OP_LEAVE_RAID, OP_CHANGE_LEADER, OP_REMOVE_TIMEOUT,
       OP_REG_REQUESTER, OP_REQ_SIMPLE_INFO, OP_CHANGE_READY, OP_ANSWER_JOIN);
 
+  public static final int MAX_RAID_MEMBERS = 8;
+
   private RaidInstanceService() {}
 
   public record RaidSummary(
@@ -129,6 +131,12 @@ public final class RaidInstanceService {
       if (region.isEmpty() || RaidInstanceStore.isLockedOut(conn, characterId, region, weekKey)) {
         return false;
       }
+      if (RaidInstanceStore.isMember(conn, raidSerial, characterId)) {
+        return true;
+      }
+      if (RaidInstanceStore.countMembers(conn, raidSerial) >= MAX_RAID_MEMBERS) {
+        return false;
+      }
       int lvl = RaidInstanceStore.loadMemberLevel(conn, characterId);
       long now = System.currentTimeMillis();
       RaidInstanceStore.insertMember(conn, raidSerial, characterId, accountId, playerName, classType, lvl, now);
@@ -143,31 +151,18 @@ public final class RaidInstanceService {
     }
     return dao.runAtomic(true, conn -> {
       RaidInstanceStore.ensureSchema(conn);
-      String sql = "SELECT leader_id, region_id, state FROM raid_instance WHERE raid_serial=?";
-      int leaderId = 0;
-      String region = "";
-      String state = "";
-      try (PreparedStatement ps = conn.prepareStatement(sql)) {
-        ps.setInt(1, raidSerial);
-        try (ResultSet rs = ps.executeQuery()) {
-          if (!rs.next()) {
-            return false;
-          }
-          leaderId = rs.getInt(1);
-          region = rs.getString(2);
-          state = rs.getString(3);
-        }
-      }
-      if (leaderId != actorId || !"RECRUITING".equals(state)
-          || RaidInstanceStore.isLockedOut(conn, actorId, region, weekKey)) {
-        return false;
-      }
-      try (PreparedStatement up = conn.prepareStatement(
-          "UPDATE raid_instance SET state='IN_PROGRESS', current_phase=1, updated_at=? WHERE raid_serial=?")) {
-        up.setLong(1, System.currentTimeMillis());
-        up.setInt(2, raidSerial);
-        return up.executeUpdate() == 1;
-      }
+      return RaidInstanceStore.startRaid(conn, raidSerial, actorId, weekKey, System.currentTimeMillis());
+    });
+  }
+
+  public static boolean recordMemberDamage(
+      P12WaveStateDao dao, int raidSerial, int characterId, long damage) {
+    if (dao == null || raidSerial <= 0 || characterId <= 0 || damage <= 0L) {
+      return false;
+    }
+    return dao.runAtomic(true, conn -> {
+      RaidInstanceStore.ensureSchema(conn);
+      return RaidInstanceStore.addMemberDamage(conn, raidSerial, characterId, damage);
     });
   }
 
@@ -225,8 +220,10 @@ public final class RaidInstanceService {
     RaidInstanceStore.ensureSchema(conn);
     String region = "";
     String state = "";
+    int currentPhase = 0;
+    int maxPhases = 0;
     try (PreparedStatement ps = conn.prepareStatement(
-        "SELECT region_id, state FROM raid_instance WHERE raid_serial=?")) {
+        "SELECT region_id, state, current_phase, max_phases FROM raid_instance WHERE raid_serial=?")) {
       ps.setInt(1, raidSerial);
       try (ResultSet rs = ps.executeQuery()) {
         if (!rs.next()) {
@@ -234,10 +231,16 @@ public final class RaidInstanceService {
         }
         region = rs.getString(1);
         state = rs.getString(2);
+        currentPhase = rs.getInt(3);
+        maxPhases = rs.getInt(4);
       }
     }
     if (!"IN_PROGRESS".equals(state)) {
       throw new BusinessRejectionException("Raid cannot settle while " + state + ": " + raidSerial);
+    }
+    if (currentPhase < maxPhases) {
+      throw new BusinessRejectionException(
+          "Raid phases incomplete (" + currentPhase + "/" + maxPhases + "): " + raidSerial);
     }
     return distributeLootAndLock(conn, raidSerial, region, weekKey, goldPool, diaPool, bossItemId);
   }
@@ -246,15 +249,18 @@ public final class RaidInstanceService {
       Connection conn, int raidSerial, String region, String weekKey,
       long goldPool, long diaPool, String bossItemId) throws SQLException {
     long now = System.currentTimeMillis();
-    List<Integer> all = RaidInstanceStore.loadMemberIds(conn, raidSerial);
+    List<Integer> contributors = RaidInstanceStore.loadContributingMemberIds(conn, raidSerial);
     List<Integer> eligible = new ArrayList<>();
     List<Integer> locked = new ArrayList<>();
-    for (int id : all) {
+    for (int id : contributors) {
       if (RaidInstanceStore.isLockedOut(conn, id, region, weekKey)) {
         locked.add(id);
       } else {
         eligible.add(id);
       }
+    }
+    if (eligible.isEmpty()) {
+      throw new BusinessRejectionException("No eligible contributing members for raid: " + raidSerial);
     }
     List<RaidLootGrant> grants = new ArrayList<>();
     int count = eligible.size();
@@ -328,13 +334,17 @@ public final class RaidInstanceService {
     }
     return dao.runAtomic(true, conn -> {
       RaidInstanceStore.ensureSchema(conn);
-      try (PreparedStatement ps = conn.prepareStatement(
-          "UPDATE raid_instance SET state='FAILED', updated_at=? "
-              + "WHERE raid_serial=? AND state IN ('RECRUITING','IN_PROGRESS')")) {
-        ps.setLong(1, System.currentTimeMillis());
-        ps.setInt(2, raidSerial);
-        return ps.executeUpdate() == 1;
-      }
+      return RaidInstanceStore.failRaid(conn, raidSerial, System.currentTimeMillis());
+    });
+  }
+
+  public static boolean failRaid(P12WaveStateDao dao, int raidSerial, int actorId) {
+    if (dao == null || raidSerial <= 0 || actorId <= 0) {
+      return false;
+    }
+    return dao.runAtomic(true, conn -> {
+      RaidInstanceStore.ensureSchema(conn);
+      return RaidInstanceStore.failRaidByLeader(conn, raidSerial, actorId, System.currentTimeMillis());
     });
   }
 
@@ -368,25 +378,20 @@ public final class RaidInstanceService {
   private static void handleMemberAndLifecyclePacket(
       P12WaveStateDao dao, int characterId, long accountId, String account, int op,
       Map<String, Object> overrides) {
-    String wk = weekKey(Instant.now());
-    int active = findActiveRaidSafe(dao, characterId);
-    if (op == OP_START_RAID) {
-      boolean ok = active > 0 && startRaid(dao, active, characterId, wk);
-      overrides.put("Result", ok ? 0 : 1);
+    if (op == OP_START_RAID || op == OP_RAID_FAIL || op == OP_UPDATE_STAGE_STATE) {
+      handleLifecycleOpcode(dao, characterId, op, overrides);
       return;
     }
-    if (op == OP_RAID_FAIL) {
-      overrides.put("IsSuccess", active > 0 && failRaid(dao, active));
-      return;
-    }
-    if (op == OP_UPDATE_STAGE_STATE) {
-      int nextPhase = active > 0 ? advancePhase(dao, active, 100) : -1;
-      overrides.put("Result", nextPhase > 0 ? 0 : 1);
-      return;
-    }
-    if (active > 0) {
-      applyMemberEdit(dao, active, characterId, op);
-    }
+    int active = dao.runAtomic(true, conn -> {
+      if (!hasRaidTable(conn)) {
+        return 0;
+      }
+      int raidSerial = RaidInstanceStore.findActiveRaid(conn, characterId);
+      if (raidSerial > 0) {
+        applyMemberEditAtomic(conn, raidSerial, characterId, op);
+      }
+      return raidSerial;
+    });
     overrides.put("RaidSerial", active);
     overrides.put("ConditionResult", 0);
     overrides.put("PlayerId", account);
@@ -395,30 +400,46 @@ public final class RaidInstanceService {
     overrides.put("Result", 0);
   }
 
-  private static void applyMemberEdit(P12WaveStateDao dao, int active, int characterId, int op) {
-    if (op != OP_LEAVE_RAID && op != OP_CHANGE_READY && op != OP_JOIN_WAITING && op != OP_LEAVE_WAITING) {
+  private static void handleLifecycleOpcode(
+      P12WaveStateDao dao, int characterId, int op, Map<String, Object> overrides) {
+    String wk = weekKey(Instant.now());
+    boolean ok = dao.runAtomic(true, conn -> {
+      if (!hasRaidTable(conn)) {
+        return false;
+      }
+      int active = RaidInstanceStore.findActiveRaid(conn, characterId);
+      if (active <= 0) {
+        return false;
+      }
+      long now = System.currentTimeMillis();
+      if (op == OP_START_RAID) {
+        return RaidInstanceStore.startRaid(conn, active, characterId, wk, now);
+      }
+      if (op == OP_RAID_FAIL) {
+        return RaidInstanceStore.failRaidByLeader(conn, active, characterId, now);
+      }
+      return RaidInstanceStore.isLeaderStageCompleted(conn, active, characterId);
+    });
+    if (op == OP_RAID_FAIL) {
+      overrides.put("IsSuccess", ok);
       return;
     }
-    dao.runAtomic(true, conn -> {
-      RaidInstanceStore.ensureSchema(conn);
-      switch (op) {
-        case OP_LEAVE_RAID -> RaidInstanceStore.removeMember(conn, active, characterId);
-        case OP_CHANGE_READY -> RaidInstanceStore.updateMemberFlag(conn, "is_ready", active, characterId, true);
-        default -> RaidInstanceStore.updateMemberFlag(conn, "in_waiting_village", active,
-            characterId, op == OP_JOIN_WAITING);
-      }
-      return null;
-    });
+    overrides.put("Result", ok ? 0 : 1);
   }
 
-  private static int findActiveRaidSafe(P12WaveStateDao dao, int characterId) {
-    try (Connection conn = dao.database().open()) {
-      if (!hasRaidTable(conn)) {
-        return 0;
-      }
-      return RaidInstanceStore.findActiveRaid(conn, characterId);
-    } catch (SQLException failure) {
-      throw new IllegalStateException("Failed to find active raid", failure);
+  private static void applyMemberEditAtomic(Connection conn, int active, int characterId, int op)
+      throws SQLException {
+    if (op == OP_LEAVE_RAID) {
+      RaidInstanceStore.leaveRaidAndSyncLeader(conn, active, characterId, System.currentTimeMillis());
+      return;
+    }
+    if (op == OP_CHANGE_READY) {
+      RaidInstanceStore.updateMemberFlag(conn, "is_ready", active, characterId, true);
+      return;
+    }
+    if (op == OP_JOIN_WAITING || op == OP_LEAVE_WAITING) {
+      RaidInstanceStore.updateMemberFlag(
+          conn, "in_waiting_village", active, characterId, op == OP_JOIN_WAITING);
     }
   }
 }
