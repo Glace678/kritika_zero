@@ -8,8 +8,10 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.Statement;
+import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneId;
+import java.time.ZonedDateTime;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -732,6 +734,161 @@ public final class LoopG09TitleSnapshotCombatPowerRegression {
     System.out.println("PASS expiry clamp, 0x23b5 wire decode, and missing meta table fallback");
   }
 
+  private static void testDailyTodoBusinessDayAndWeeklyRewardsProjection(Path tempDir)
+      throws Exception {
+    ZoneId shanghai = ZoneId.of("Asia/Shanghai");
+    Instant thursdayEarlyMorning =
+        ZonedDateTime.of(2026, 12, 31, 1, 0, 0, 0, shanghai).toInstant();
+    Instant thursdayAfterCutoff =
+        ZonedDateTime.of(2026, 12, 31, 6, 0, 0, 0, shanghai).toInstant();
+
+    // Missing p4_daily_mission table must fall back conservatively to all 0L without throwing.
+    Path emptyDbPath = tempDir.resolve("daily-empty.db");
+    try (Database emptyDb = openSoloDb(emptyDbPath)) {
+      var missing = RoleSnapshotProjector.dailyTodoAchievementAt(emptyDb, 1L, thursdayEarlyMorning);
+      check(
+          Long.valueOf(0L).equals(missing.get("DayPoint"))
+              && Long.valueOf(0L).equals(missing.get("WeekPoint"))
+              && Long.valueOf(0L).equals(missing.get("WeekReward"))
+              && Long.valueOf(0L).equals(missing.get("UserResetCount"))
+              && Long.valueOf(0L).equals(missing.get("IsWeeklyRewardReceived")),
+          "missing p4_daily_mission table must return all 0L");
+    }
+
+    // Seed p4_daily_mission spanning prior week, current business week (W:2026-12-24), and
+    // cross-midnight business day (2026-12-30) queried at Thursday 01:00 Asia/Shanghai.
+    Path dbPath = tempDir.resolve("daily-business-day.db");
+    try (Database db = openSoloDb(dbPath)) {
+      exec(
+          db,
+          "CREATE TABLE p4_daily_mission("
+              + "owner INTEGER NOT NULL, mission TEXT NOT NULL, period TEXT NOT NULL,"
+              + "accepted_at INTEGER NOT NULL, claimed_at INTEGER, points INTEGER NOT NULL DEFAULT 0,"
+              + "PRIMARY KEY(owner, mission, period))");
+      long prevWeekBeforeCutoff =
+          ZonedDateTime.of(2026, 12, 24, 5, 59, 0, 0, shanghai).toEpochSecond();
+      long earlierThisWeek = ZonedDateTime.of(2026, 12, 25, 10, 0, 0, 0, shanghai).toEpochSecond();
+      long sameBusinessDayBeforeMidnight =
+          ZonedDateTime.of(2026, 12, 30, 23, 30, 0, 0, shanghai).toEpochSecond();
+      long sameBusinessDayAfterMidnight =
+          ZonedDateTime.of(2026, 12, 31, 0, 30, 0, 0, shanghai).toEpochSecond();
+
+      exec(
+          db,
+          "INSERT INTO p4_daily_mission VALUES"
+              + "(1,'M_PREV','2026-12-23',"
+              + prevWeekBeforeCutoff
+              + ","
+              + prevWeekBeforeCutoff
+              + ",5),"
+              + "(1,'M_WEEK','2026-12-25',"
+              + earlierThisWeek
+              + ","
+              + earlierThisWeek
+              + ",4),"
+              + "(1,'M_DAY1','2026-12-30',"
+              + sameBusinessDayBeforeMidnight
+              + ","
+              + sameBusinessDayBeforeMidnight
+              + ",2),"
+              + "(1,'M_DAY2','2026-12-30',"
+              + sameBusinessDayAfterMidnight
+              + ","
+              + sameBusinessDayAfterMidnight
+              + ",2),"
+              + "(1,'WEEKLY_BOX:1','W:2026-12-24',"
+              + earlierThisWeek
+              + ","
+              + earlierThisWeek
+              + ",0),"
+              + "(1,'WEEKLY_BOX:2','W:2026-12-24',"
+              + earlierThisWeek
+              + ",NULL,0),"
+              + "(1,'USER_RESET:1','2026-12-30',"
+              + sameBusinessDayAfterMidnight
+              + ","
+              + sameBusinessDayAfterMidnight
+              + ",0),"
+              + "(1,'USER_RESET:2','2026-12-30',"
+              + sameBusinessDayAfterMidnight
+              + ",NULL,0),"
+              + "(2,'M_OTHER','2026-12-30',"
+              + sameBusinessDayAfterMidnight
+              + ","
+              + sameBusinessDayAfterMidnight
+              + ",5),"
+              + "(2,'WEEKLY_BOX:1','W:2026-12-24',"
+              + earlierThisWeek
+              + ","
+              + earlierThisWeek
+              + ",0)");
+
+      var early = RoleSnapshotProjector.dailyTodoAchievementAt(db, 1L, thursdayEarlyMorning);
+      check(
+          Long.valueOf(4L).equals(early.get("DayPoint"))
+              && Long.valueOf(7L).equals(early.get("WeekPoint"))
+              && Long.valueOf(1L).equals(early.get("WeekReward"))
+              && Long.valueOf(1L).equals(early.get("UserResetCount"))
+              && Long.valueOf(1L).equals(early.get("IsWeeklyRewardReceived")),
+          "Thursday 01:00 must align to business day 2026-12-30 & week W:2026-12-24 with real rewards, got "
+              + early);
+
+      // Verify DayPoint cap at 5L.
+      exec(
+          db,
+          "INSERT INTO p4_daily_mission VALUES(1,'M_DAY3','2026-12-30',"
+              + sameBusinessDayAfterMidnight
+              + ","
+              + sameBusinessDayAfterMidnight
+              + ",3)");
+      var capped = RoleSnapshotProjector.dailyTodoAchievementAt(db, 1L, thursdayEarlyMorning);
+      check(
+          Long.valueOf(5L).equals(capped.get("DayPoint"))
+              && Long.valueOf(7L).equals(capped.get("WeekPoint")),
+          "DayPoint and WeekPoint must remain capped at 5L and 7L");
+
+      // Verify opcode 16947 wire round-trip with non-zero weekly reward & reset fields.
+      byte[] encoded16947 =
+          RolePartialNativeCodec.encode(
+              16947,
+              RoleProtocolDefaults.map(
+                  "AccountId", "acc1", "PlayerId", "hero1", "DailyTodoAchievement", early));
+      var decoded16947 = RolePartialNativeCodec.decode(16947, encoded16947);
+      check(decoded16947.opcode() == 16947, "opcode 16947 must round-trip cleanly");
+
+      // At 06:00 Thursday cutoff, business day rolls to 2026-12-31 and week rolls to W:2026-12-31.
+      var afterCutoff = RoleSnapshotProjector.dailyTodoAchievementAt(db, 1L, thursdayAfterCutoff);
+      check(
+          Long.valueOf(0L).equals(afterCutoff.get("DayPoint"))
+              && Long.valueOf(0L).equals(afterCutoff.get("WeekPoint"))
+              && Long.valueOf(0L).equals(afterCutoff.get("WeekReward"))
+              && Long.valueOf(0L).equals(afterCutoff.get("UserResetCount"))
+              && Long.valueOf(0L).equals(afterCutoff.get("IsWeeklyRewardReceived")),
+          "Thursday 06:00 cutoff must roll into new business day & week");
+
+      // Invalid characterId <= 0 returns all 0L.
+      var invalidOwner = RoleSnapshotProjector.dailyTodoAchievementAt(db, 0L, thursdayEarlyMorning);
+      check(
+          Long.valueOf(0L).equals(invalidOwner.get("DayPoint"))
+              && Long.valueOf(0L).equals(invalidOwner.get("WeekReward")),
+          "characterId <= 0 must return all 0L");
+    }
+
+    // Solo disabled returns all 0L.
+    try (Database disabledDb = new Database(dbPath.toString(), SoloBalance.VANILLA)) {
+      var disabled =
+          RoleSnapshotProjector.dailyTodoAchievementAt(disabledDb, 1L, thursdayEarlyMorning);
+      check(
+          Long.valueOf(0L).equals(disabled.get("DayPoint"))
+              && Long.valueOf(0L).equals(disabled.get("WeekPoint"))
+              && Long.valueOf(0L).equals(disabled.get("WeekReward"))
+              && Long.valueOf(0L).equals(disabled.get("UserResetCount"))
+              && Long.valueOf(0L).equals(disabled.get("IsWeeklyRewardReceived")),
+          "solo-disabled DB must return all 0L");
+    }
+    System.out.println("PASS daily todo achievement: 06:00 business-day cutoff, weekly rewards, reset counts, fallbacks");
+  }
+
   public static void main(String[] args) throws Exception {
     Path tempDir = Files.createTempDirectory("loop-g09-reg-");
     try {
@@ -739,6 +896,7 @@ public final class LoopG09TitleSnapshotCombatPowerRegression {
       testCombatPowerPrecisionAndBounds(tempDir);
       testSnapshotProjectionAndReloginParity(tempDir);
       testExpiryClampAndMissingMetaFallback(tempDir);
+      testDailyTodoBusinessDayAndWeeklyRewardsProjection(tempDir);
       System.out.println("ALL LOOP G09 REGRESSION CHECKS PASSED");
     } finally {
       try (var stream = Files.walk(tempDir)) {
