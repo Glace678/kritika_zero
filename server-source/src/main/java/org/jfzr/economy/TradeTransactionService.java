@@ -12,18 +12,55 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
-import java.time.Instant;
+import java.time.Clock;
 import java.util.List;
 import java.util.UUID;
 import org.jfzr.data.Database;
 import org.jfzr.economy.TradeModels.*;
 
 public final class TradeTransactionService {
+  public static final String CONFIRM_COOLDOWN_MS_PROP = "jfzr.trade.confirmCooldownMs";
+  public static final long DEFAULT_CONFIRM_COOLDOWN_MS = 3000L;
   private static final int DIA_FEE_DIVISOR = 20;
   private final Database db;
+  private final Clock clock;
+  private final Long configuredCooldownMs;
 
   public TradeTransactionService(Database db) {
+    this(db, Clock.systemUTC(), null);
+  }
+
+  public TradeTransactionService(Database db, Clock clock, long confirmCooldownMs) {
+    this(db, clock, Long.valueOf(Math.max(0L, confirmCooldownMs)));
+  }
+
+  private TradeTransactionService(Database db, Clock clock, Long configuredCooldownMs) {
     this.db = db;
+    this.clock = clock == null ? Clock.systemUTC() : clock;
+    this.configuredCooldownMs = configuredCooldownMs;
+  }
+
+  public long confirmCooldownMs() {
+    if (configuredCooldownMs != null) {
+      return configuredCooldownMs;
+    }
+    return resolveConfirmCooldownMs();
+  }
+
+  private long nowMillis() {
+    return clock.millis();
+  }
+
+  private static long resolveConfirmCooldownMs() {
+    String raw = System.getProperty(CONFIRM_COOLDOWN_MS_PROP);
+    if (raw == null || raw.isBlank()) {
+      return DEFAULT_CONFIRM_COOLDOWN_MS;
+    }
+    try {
+      return Math.max(0L, Long.parseLong(raw.trim()));
+    } catch (NumberFormatException ignored) {
+      return DEFAULT_CONFIRM_COOLDOWN_MS;
+    }
   }
 
   public static long calculateDiaFee(long diaAmount) {
@@ -48,7 +85,11 @@ public final class TradeTransactionService {
               + "status TEXT NOT NULL CHECK(status IN "
               + "('PENDING','OPEN','FIRST_CONFIRMED','COMMITTED','ROLLED_BACK')),"
               + "first_confirmer_id INTEGER NOT NULL DEFAULT 0, version INTEGER NOT NULL DEFAULT 0,"
-              + "created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)");
+              + "created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,"
+              + "offer_updated_ms INTEGER NOT NULL DEFAULT 0)");
+      if (!TradeModels.columnExists(connection, "trade_sessions", "offer_updated_ms")) {
+        stmt.execute("ALTER TABLE trade_sessions ADD COLUMN offer_updated_ms INTEGER NOT NULL DEFAULT 0");
+      }
       stmt.execute(
           "CREATE TABLE IF NOT EXISTS trade_escrow_items ("
               + "escrow_id INTEGER PRIMARY KEY AUTOINCREMENT,"
@@ -84,7 +125,7 @@ public final class TradeTransactionService {
           ensureSchema(connection);
           requireActiveCharacter(connection, initiatorId);
           requireNoActiveTrade(connection, initiatorId);
-          long now = Instant.now().getEpochSecond();
+          long now = nowMillis() / 1000L;
           String tradeId = "tr-" + initiatorId + "-" + UUID.randomUUID();
           EconomyTransaction.change(
               connection,
@@ -109,7 +150,7 @@ public final class TradeTransactionService {
           requireActiveCharacter(connection, partnerId);
           requireNoActiveTrade(connection, initiatorId);
           requireNoActiveTrade(connection, partnerId);
-          long now = Instant.now().getEpochSecond();
+          long now = nowMillis() / 1000L;
           String tradeId = "tr-" + initiatorId + "-" + UUID.randomUUID();
           EconomyTransaction.change(
               connection,
@@ -138,7 +179,7 @@ public final class TradeTransactionService {
             return TradeSettlement.returnSession(connection, session);
           }
           requireNoActiveTrade(connection, partnerId);
-          long now = Instant.now().getEpochSecond();
+          long now = nowMillis() / 1000L;
           int updated =
               EconomyTransaction.change(
                   connection,
@@ -168,7 +209,7 @@ public final class TradeTransactionService {
                   connection, ownerId, tab, slotIndex, count, expectedUid);
           requireUidNotHeld(connection, spec.itemUid());
           long escrowId = insertEscrowItem(connection, session.tradeId(), ownerId, spec);
-          bumpVersion(connection, session.tradeId());
+          bumpOfferVersion(connection, session.tradeId(), nowMillis());
           return loadEscrowItem(connection, escrowId);
         });
   }
@@ -188,7 +229,7 @@ public final class TradeTransactionService {
           ensureSchema(connection);
           requireOpenParticipant(connection, ownerId, tradeId);
           var held = holdCurrency(connection, ownerId, tradeId, normalized, amount);
-          bumpVersion(connection, tradeId);
+          bumpOfferVersion(connection, tradeId, nowMillis());
           return held;
         });
   }
@@ -203,7 +244,7 @@ public final class TradeTransactionService {
       requireOpenParticipant(connection, ownerId, tradeId);
       holdCurrency(connection, ownerId, tradeId, "GOLD", gold);
       holdCurrency(connection, ownerId, tradeId, "DIA", dia);
-      bumpVersion(connection, tradeId);
+      bumpOfferVersion(connection, tradeId, nowMillis());
       return null;
     });
   }
@@ -222,6 +263,19 @@ public final class TradeTransactionService {
   }
 
   public TradeSession firstConfirm(long actorId, String tradeId) throws Exception {
+    return firstConfirmInternal(actorId, tradeId, null);
+  }
+
+  public TradeSession firstConfirm(long actorId, String tradeId, int expectedVersion)
+      throws Exception {
+    if (expectedVersion < 0) {
+      throw new IllegalArgumentException("Invalid expected trade version");
+    }
+    return firstConfirmInternal(actorId, tradeId, expectedVersion);
+  }
+
+  private TradeSession firstConfirmInternal(
+      long actorId, String tradeId, Integer expectedVersion) throws Exception {
     if (actorId <= 0L || tradeId == null || tradeId.isBlank()) {
       throw new IllegalArgumentException("Invalid first confirmation");
     }
@@ -233,21 +287,34 @@ public final class TradeTransactionService {
           if (!"OPEN".equals(session.status()) || session.partnerId() <= 0L) {
             throw new IllegalArgumentException("Trade is not open for confirmation");
           }
-          long now = Instant.now().getEpochSecond();
+          long nowMs = nowMillis();
+          requireCooldownElapsed(session, nowMs);
           int updated =
-              EconomyTransaction.change(
-                  connection,
-                  "UPDATE trade_sessions SET status='FIRST_CONFIRMED',first_confirmer_id=?,"
-                      + "version=version+1,updated_at=? WHERE trade_id=? AND status='OPEN' AND partner_id>0",
-                  actorId, now, tradeId);
+              updateFirstConfirm(connection, actorId, tradeId, nowMs / 1000L, expectedVersion);
           if (updated != 1) {
-            throw new IllegalStateException("Trade confirmation raced concurrently");
+            throw new IllegalStateException(
+                expectedVersion != null
+                    ? "Trade version mismatch"
+                    : "Trade confirmation raced concurrently");
           }
           return loadSession(connection, tradeId);
         });
   }
 
   public SettlementResult secondConfirmAndSettle(long actorId, String tradeId) throws Exception {
+    return secondConfirmInternal(actorId, tradeId, null);
+  }
+
+  public SettlementResult secondConfirmAndSettle(
+      long actorId, String tradeId, int expectedVersion) throws Exception {
+    if (expectedVersion < 0) {
+      throw new IllegalArgumentException("Invalid expected trade version");
+    }
+    return secondConfirmInternal(actorId, tradeId, expectedVersion);
+  }
+
+  private SettlementResult secondConfirmInternal(
+      long actorId, String tradeId, Integer expectedVersion) throws Exception {
     if (actorId <= 0L || tradeId == null || tradeId.isBlank()) {
       throw new IllegalArgumentException("Invalid final confirmation");
     }
@@ -261,18 +328,28 @@ public final class TradeTransactionService {
               || session.partnerId() <= 0L) {
             throw new IllegalArgumentException("Trade requires counterparty confirmation");
           }
-          long now = Instant.now().getEpochSecond();
+          long nowMs = nowMillis();
+          requireCooldownElapsed(session, nowMs);
           int claimed =
-              EconomyTransaction.change(
-                  connection,
-                  "UPDATE trade_sessions SET status='COMMITTED',version=version+1,updated_at=? "
-                      + "WHERE trade_id=? AND status='FIRST_CONFIRMED' AND first_confirmer_id<>?",
-                  now, tradeId, actorId);
+              updateSecondConfirm(connection, actorId, tradeId, nowMs / 1000L, expectedVersion);
           if (claimed != 1) {
-            throw new IllegalStateException("Trade settlement already claimed");
+            throw new IllegalStateException(
+                expectedVersion != null
+                    ? "Trade version mismatch"
+                    : "Trade settlement already claimed");
           }
           return TradeSettlement.commit(connection, session);
         });
+  }
+
+  private void requireCooldownElapsed(TradeSession session, long nowMs) {
+    long cooldownMs = confirmCooldownMs();
+    if (cooldownMs <= 0L || session.offerUpdatedMs() <= 0L) {
+      return;
+    }
+    if (nowMs - session.offerUpdatedMs() < cooldownMs) {
+      throw new IllegalStateException("Trade offer recently modified; wait before confirming");
+    }
   }
 
   public TradeSession cancelTrade(long actorId, String tradeId) throws Exception {

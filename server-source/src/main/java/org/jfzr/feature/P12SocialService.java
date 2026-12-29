@@ -226,19 +226,27 @@ public final class P12SocialService {
       overrides.put("Dia", (int) dia);
       return;
     }
-    handleLiveTradeFinalize(service, characterId, actorName, tradeId, opcode, overrides);
+    handleLiveTradeFinalize(service, characterId, actorName, tradeId, opcode, body, overrides);
   }
 
   private static void handleLiveTradeFinalize(org.jfzr.economy.TradeTransactionService service,
-      int characterId, String actorName, String tradeId, int opcode, Map<String, Object> overrides)
-      throws Exception {
+      int characterId, String actorName, String tradeId, int opcode, byte[] body,
+      Map<String, Object> overrides) throws Exception {
     if (opcode == OP_TRADE_FIRST_CONFIRM) {
-      service.firstConfirm(characterId, tradeId);
+      Integer expectedVersion = parseOptionalExpectedVersion(body);
+      if (expectedVersion != null) {
+        service.firstConfirm(characterId, tradeId, expectedVersion);
+      } else {
+        service.firstConfirm(characterId, tradeId);
+      }
       overrides.put("Confirmer", actorName);
       return;
     }
     if (opcode == OP_TRADE_SECOND_CONFIRM) {
-      var settled = service.secondConfirmAndSettle(characterId, tradeId);
+      Integer expectedVersion = parseOptionalExpectedVersion(body);
+      var settled = expectedVersion != null
+          ? service.secondConfirmAndSettle(characterId, tradeId, expectedVersion)
+          : service.secondConfirmAndSettle(characterId, tradeId);
       overrides.put("Confirmer", actorName);
       overrides.put("DiaFee", (int) settled.diaFee());
       overrides.put("Result", 0);
@@ -251,6 +259,20 @@ public final class P12SocialService {
       return;
     }
     overrides.put("Result", 1);
+  }
+
+  private static Integer parseOptionalExpectedVersion(byte[] body) {
+    if (body == null || body.length == 0) {
+      return null;
+    }
+    if (body.length != 4) {
+      throw new IllegalArgumentException("Invalid trade confirm payload length: " + body.length);
+    }
+    long raw = new PacketReader(body).u32();
+    if (raw > Integer.MAX_VALUE) {
+      throw new IllegalArgumentException("Invalid expected trade version: " + raw);
+    }
+    return (int) raw;
   }
 
   private static String resolveActiveLiveTradeId(org.jfzr.economy.TradeTransactionService service,
