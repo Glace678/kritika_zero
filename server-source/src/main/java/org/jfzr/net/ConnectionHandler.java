@@ -30,6 +30,7 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
   private int accLen;
   private long lastRxAtNanos;
   private boolean idleWarned;
+  private boolean unwritableLogged;
   private boolean disconnectDelivered;
 
   public ConnectionHandler(GameContext gameContext, Stage inputStage, StageHandler stageHandler) {
@@ -40,6 +41,7 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
 
   public void channelActive(ChannelHandlerContext channelContext) {
     this.disconnectDelivered = false;
+    this.unwritableLogged = false;
     this.session = new Session(this.ctx.sessions().nextId(), channelContext.channel(), this.stage);
     this.ctx.sessions().add(this.session);
     this.acc = new byte[this.ctx.frameCodec().dumpLimit() * 4];
@@ -303,6 +305,24 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
         this.ctx.sessions().remove(closing);
       }
     }
+  }
+
+  @Override
+  public void channelWritabilityChanged(ChannelHandlerContext channelContext) {
+    var channel = channelContext.channel();
+    boolean writable = channel.isWritable();
+    boolean transitioned = WriteBatchScope.onWritabilityChanged(channel, writable);
+    if (!writable && transitioned && !this.unwritableLogged) {
+      this.unwritableLogged = true;
+      Object target = this.session != null ? this.session : channel.remoteAddress();
+      log.warn(
+          "[{}] 出站缓冲触及高水位（channel 暂不可写），pendingBytes={}",
+          target,
+          WriteBatchScope.pendingOutboundBytes(channel));
+    } else if (writable && transitioned) {
+      this.unwritableLogged = false;
+    }
+    channelContext.fireChannelWritabilityChanged();
   }
 
   public void exceptionCaught(ChannelHandlerContext channelContext, Throwable error) {
