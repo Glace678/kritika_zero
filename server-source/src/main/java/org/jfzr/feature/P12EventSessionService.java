@@ -51,6 +51,7 @@ public final class P12EventSessionService {
   public static final int OP_EVENT_GACHA_RESET = 0x5F92;
   public static final int OP_EVENT_LUCKY_DRAW = 0x6008;
   public static final int OP_EVENT_GACHA_PICK = 0x8001;
+  public static final int OP_EVENT_GACHA_GET = 0xE93B;
   public static final int OP_SCHOOL_ATTENDANCE_V2 = 0x8E56;
   public static final int OP_EVENT_KEYPUSH_REWARD = 0x9734;
   public static final int OP_EVENT_BUILDING = 0xA3D1;
@@ -97,7 +98,7 @@ public final class P12EventSessionService {
           EventRequests.school(stateDao, characterId, clientSession, packet, overrides);
           return;
         }
-        handleEvent(stateDao, characterId, opcode, packet, overrides);
+        handleEvent(stateDao, characterId, clientSession, opcode, packet, overrides);
         return;
       }
       // 两种 SimplePlayerInfo 均为单个 PlayerId 上报，非角色选择、授权或授奖命令。
@@ -219,13 +220,14 @@ public final class P12EventSessionService {
   private static void handleEvent(
       P12WaveStateDao stateDao,
       int characterId,
+      Session clientSession,
       int opcode,
       Packet packet,
       Map<String, Object> overrides) {
     if (handleEventAttendanceAndBingo(stateDao, characterId, opcode, packet, overrides)) {
       return;
     }
-    if (handleEventGachaAndMinigames(stateDao, characterId, opcode, packet, overrides)) {
+    if (handleEventGachaAndMinigames(stateDao, characterId, clientSession, opcode, packet, overrides)) {
       return;
     }
     stateDao.incrementEventProgress(characterId, "event_" + Integer.toHexString(opcode), 1);
@@ -298,15 +300,20 @@ public final class P12EventSessionService {
   private static boolean handleEventGachaAndMinigames(
       P12WaveStateDao stateDao,
       int characterId,
+      Session clientSession,
       int opcode,
       Packet packet,
       Map<String, Object> overrides) {
-    if (opcode == OP_EVENT_GACHA_PICK || opcode == OP_EVENT_GACHA_RESET) {
-      int opens = stateDao.incrementEventProgress(characterId, "gacha_board_ops", 1);
-      overrides.put("Index", opens % 16);
-      overrides.put("RewardLevel", 1);
-      overrides.put("IsOpened", true);
-      overrides.put("GachaBoardResetCount", opens);
+    if (opcode == OP_EVENT_GACHA_GET) {
+      P12GachaBoardService.handleGetBoard(stateDao, characterId, clientSession, packet, overrides);
+      return true;
+    }
+    if (opcode == OP_EVENT_GACHA_PICK) {
+      P12GachaBoardService.handlePickCell(stateDao, characterId, clientSession, packet, overrides);
+      return true;
+    }
+    if (opcode == OP_EVENT_GACHA_RESET) {
+      P12GachaBoardService.handleResetBoard(stateDao, characterId, clientSession, packet, overrides);
       return true;
     }
     if (opcode == OP_EVENT_PUZZLE_INFO || opcode == OP_EVENT_PUZZLE_USE) {
