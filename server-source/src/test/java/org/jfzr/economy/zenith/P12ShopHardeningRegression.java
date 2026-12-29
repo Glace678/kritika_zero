@@ -15,6 +15,9 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.InventoryDao;
@@ -50,6 +53,9 @@ public final class P12ShopHardeningRegression {
     total += verifyScenarioAOnlineGuardsAndBackpackSync();
     total += verifyScenarioBPetCatalogAndDoubleEntryLedger();
     total += verifyScenarioCUidAnchorAndExpandedBagCapacity();
+    total += verifyScenarioDEnvelopeShortPacketAndNonCanonicalNpc();
+    total += verifyScenarioESellItemFiltersAndPetTabMapping();
+    total += verifyScenarioFMaxPossessionLimitAndConcurrency();
     return total;
   }
 
@@ -69,6 +75,7 @@ public final class P12ShopHardeningRegression {
       fx.exec("ALTER TABLE ItemInfo ADD COLUMN EquipInfo_Status_value TEXT");
       fx.exec("CREATE TABLE IF NOT EXISTS item_detail(equip_id INTEGER PRIMARY KEY, attack_power REAL DEFAULT 0)");
       fx.exec("CREATE TABLE IF NOT EXISTS equipment_instance_status(instance_id INTEGER, kind TEXT, status_key TEXT, value REAL, source TEXT)");
+      seedCanonicalShopCatalog(fx);
       fx.insert(1, 1, 0, 5001L, 2, 3);
       fx.insert(1, 1, 1, 5002L, 2, 5);
       int vendorHash = ItemHash.of(VENDOR);
@@ -130,18 +137,23 @@ public final class P12ShopHardeningRegression {
         assertSlotSync(fx, invSync.get(0), 1L, 0L, 0L);
         assertSlotSync(fx, invSync.get(1), 1L, 1L, 3L);
 
-        // 5. Alive in village -> online 0xAFE6 pet adoption emits Result=0, 9317 gold sync, and 60812 acquired packet
+        // 5. Alive in village -> signed online 0xAFE6 pet adoption emits Result=0, 9317 gold sync, and 60812 acquired packet on PET_TAB=6
         drainPackets(ch);
         fx.check(
             P12WaveRouter.tryHandle(
-                ctx, online, new Packet(P12InventoryTransformService.OP_SHOP_ADOPT_PET, adopt47)),
+                ctx,
+                online,
+                LedgerFixture.signed(P12InventoryTransformService.OP_SHOP_ADOPT_PET, adopt47)),
             "online adoptPet handled");
         List<Packet> adoptFrames = drainPackets(ch);
         fx.wallet(1, 1_000_750L, 10_000L);
         fx.check(adoptFrames.stream().anyMatch(p -> p.opcode() == 9317), "online adoptPet sends gold sync 9317");
         List<Packet> adoptInv = adoptFrames.stream().filter(p -> p.opcode() == 60812).toList();
         fx.check(adoptInv.size() == 1, "online adoptPet sends 60812 acquired packet");
-        assertSlotSync(fx, adoptInv.getFirst(), 0L, 0L, 1L);
+        assertSlotSync(fx, adoptInv.getFirst(), 6L, 0L, 1L);
+        fx.check(
+            fx.value("SELECT tab FROM character_inventory WHERE character_id=1 AND item_id='P12_Pet_47'") == 6L,
+            "online adoptPet persists pet into PET_TAB=6");
         fx.audit();
         P12WaveRouter.shutdownBatchEngine(fx.db);
       } finally {
@@ -227,6 +239,376 @@ public final class P12ShopHardeningRegression {
           "expanded pet placed into slot 32");
       fx.audit();
       return fx.checks();
+    }
+  }
+
+  private static int verifyScenarioDEnvelopeShortPacketAndNonCanonicalNpc() throws Exception {
+    try (var fx = new LedgerFixture()) {
+      prepareOnlineSchema(fx);
+      seedCanonicalShopCatalog(fx);
+      try (var tx = new WriteTxn(fx.observer)) {
+        LedgerSchema.install(fx.observer);
+        tx.commit();
+      }
+      fx.exec("""
+          INSERT INTO p12_content_shop_item(shop_entry_id,shop_id,output_item_id,category,price,stack_count,source_xml)
+          VALUES ('pet:1001','fixture','P12_Pet_1001','PET',500,1,'fixture.xml')
+          """);
+      fx.insert(1, 1, 0, 5101L, 2, 3);
+      var ch = new EmbeddedChannel();
+      try (var ctx = openGameContext(fx.directory, fx.db)) {
+        Session online = new Session("online-d", ch, Stage.GAME);
+        online.account("LedgerAlice");
+        online.accountId(101L);
+        online.characterId(1);
+        online.playerSerial(501);
+        online.villageEntry(true);
+        online.combatPlayerHp(100.0);
+        online.questNpc(10, VENDOR);
+
+        // 1. Empty, 2-byte short, and unsigned 0xAFE6 must all be rejected without falling back to 1001
+        assertOnlineRejected(fx, ctx, ch, online, P12InventoryTransformService.OP_SHOP_ADOPT_PET, new byte[0]);
+        assertOnlineRejected(fx, ctx, ch, online, P12InventoryTransformService.OP_SHOP_ADOPT_PET, new byte[] {1, 2});
+        assertOnlineRawRejected(
+            fx,
+            ctx,
+            ch,
+            online,
+            new Packet(P12InventoryTransformService.OP_SHOP_ADOPT_PET, ints(47)));
+        fx.wallet(1, 1_000_000L, 10_000L);
+        fx.check(fx.value("SELECT count(*) FROM character_inventory WHERE character_id=1") == 1,
+            "rejected envelope/short 0xAFE6 must not grant pet");
+        fx.check(fx.value(JOURNAL) == 0, "rejected envelope/short 0xAFE6 must not write journal");
+
+        // 2. Visible non-shop NPC (not in FixedNpcInfo) -> reject both 0xAFE6 and 0xFA1F
+        Session nonShopSession = new Session("online-d-nonshop", ch, Stage.GAME);
+        nonShopSession.account("LedgerAlice");
+        nonShopSession.accountId(101L);
+        nonShopSession.characterId(1);
+        nonShopSession.playerSerial(501);
+        nonShopSession.villageEntry(true);
+        nonShopSession.combatPlayerHp(100.0);
+        nonShopSession.questNpc(20, "QuestOnlyNpc");
+        byte[] sellNonShop = buildBatchSell(ItemHash.of("QuestOnlyNpc"), new int[][] {{1, 0, 1}});
+        assertOnlineRejected(
+            fx, ctx, ch, nonShopSession, P12InventoryTransformService.OP_SHOP_SELL_ITEMS, sellNonShop);
+        assertOnlineRejected(
+            fx, ctx, ch, nonShopSession, P12InventoryTransformService.OP_SHOP_ADOPT_PET, ints(47));
+        assertOnlineRejected(
+            fx,
+            ctx,
+            ch,
+            nonShopSession,
+            P12InventoryTransformService.OP_SHOP_ADOPT_PET,
+            ints(ItemHash.of("QuestOnlyNpc"), 47));
+
+        // 3. Visible non-canonical shop NPC (ShopInfo.IsCanonical=0) -> reject both 0xAFE6 and 0xFA1F
+        Session nonCanonicalSession = new Session("online-d-noncanon", ch, Stage.GAME);
+        nonCanonicalSession.account("LedgerAlice");
+        nonCanonicalSession.accountId(101L);
+        nonCanonicalSession.characterId(1);
+        nonCanonicalSession.playerSerial(501);
+        nonCanonicalSession.villageEntry(true);
+        nonCanonicalSession.combatPlayerHp(100.0);
+        nonCanonicalSession.questNpc(21, "EventVendor");
+        byte[] sellNonCanonical = buildBatchSell(ItemHash.of("EventVendor"), new int[][] {{1, 0, 1}});
+        assertOnlineRejected(
+            fx, ctx, ch, nonCanonicalSession, P12InventoryTransformService.OP_SHOP_SELL_ITEMS, sellNonCanonical);
+        assertOnlineRejected(
+            fx, ctx, ch, nonCanonicalSession, P12InventoryTransformService.OP_SHOP_ADOPT_PET, ints(47));
+        assertOnlineRejected(
+            fx,
+            ctx,
+            ch,
+            nonCanonicalSession,
+            P12InventoryTransformService.OP_SHOP_ADOPT_PET,
+            ints(ItemHash.of("EventVendor"), 47));
+
+        fx.wallet(1, 1_000_000L, 10_000L);
+        fx.check(fx.value("SELECT count(*) FROM character_inventory WHERE character_id=1") == 1,
+            "non-canonical NPC rejections must not mutate inventory");
+        fx.check(fx.value(JOURNAL) == 0, "non-canonical NPC rejections must not write journal");
+        P12WaveRouter.shutdownBatchEngine(fx.db);
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(fx.db);
+        ch.finishAndReleaseAll();
+      }
+      return fx.checks();
+    }
+  }
+
+  private static int verifyScenarioESellItemFiltersAndPetTabMapping() throws Exception {
+    try (var fx = new LedgerFixture()) {
+      prepareOnlineSchema(fx);
+      seedCanonicalShopCatalog(fx);
+      seedSellItemPetCatalog(fx);
+      var ch = new EmbeddedChannel();
+      try (var ctx = openGameContext(fx.directory, fx.db)) {
+        Session online = new Session("online-e", ch, Stage.GAME);
+        online.account("LedgerAlice");
+        online.accountId(101L);
+        online.characterId(1);
+        online.playerSerial(501);
+        online.villageEntry(true);
+        online.combatPlayerHp(100.0);
+        online.questNpc(10, VENDOR);
+
+        // Multi-currency, limited, windowed, level-gated, class-gated, and non-canonical pets must all be rejected
+        for (String blockedPet : List.of(
+            "Pet_GuildCoin",
+            "Pet_Limited",
+            "Pet_Windowed",
+            "Pet_HighLevel",
+            "Pet_WrongClass",
+            "Pet_NonCanonical")) {
+          assertOnlineRejected(
+              fx,
+              ctx,
+              ch,
+              online,
+              P12InventoryTransformService.OP_SHOP_ADOPT_PET,
+              ints(ItemHash.of(blockedPet)));
+        }
+        fx.wallet(1, 1_000_000L, 10_000L);
+        fx.check(fx.value("SELECT count(*) FROM character_inventory WHERE character_id=1") == 0,
+            "filtered SellItem pets must not be granted");
+
+        // Valid pure-gold GOODS canonical PET_TAB offer succeeds and lands in tab=6 (PET_TAB)
+        drainPackets(ch);
+        fx.check(
+            P12WaveRouter.tryHandle(
+                ctx,
+                online,
+                LedgerFixture.signed(
+                    P12InventoryTransformService.OP_SHOP_ADOPT_PET,
+                    ints(ItemHash.of("Pet_ValidGold")))),
+            "valid SellItem pet adoption handled");
+        List<Packet> frames = drainPackets(ch);
+        fx.wallet(1, 999_200L, 10_000L);
+        fx.check(
+            fx.value("SELECT count(*) FROM character_inventory WHERE character_id=1 AND item_id='Pet_ValidGold' AND tab=6 AND slot_index=0 AND stack_count=1") == 1,
+            "valid SellItem pet must be stored in PET_TAB=6 slot 0");
+        fx.check(frames.stream().anyMatch(p -> p.opcode() == 9317), "valid SellItem pet sends gold sync 9317");
+        List<Packet> invFrames = frames.stream().filter(p -> p.opcode() == 60812).toList();
+        fx.check(invFrames.size() == 1, "valid SellItem pet sends 60812 slot sync");
+        assertSlotSync(fx, invFrames.getFirst(), 6L, 0L, 1L);
+        fx.check(fx.value(JOURNAL + " WHERE reason_opcode=0xAFE6") == 4,
+            "valid SellItem pet writes 4 balanced journal rows");
+        fx.audit();
+        P12WaveRouter.shutdownBatchEngine(fx.db);
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(fx.db);
+        ch.finishAndReleaseAll();
+      }
+      return fx.checks();
+    }
+  }
+
+  private static int verifyScenarioFMaxPossessionLimitAndConcurrency() throws Exception {
+    int total = 0;
+    // 1. Sequential double-adopt against MaxPossessionLimit=1
+    try (var fx = new LedgerFixture()) {
+      prepareOnlineSchema(fx);
+      seedCanonicalShopCatalog(fx);
+      seedSellItemPetCatalog(fx);
+      var ch = new EmbeddedChannel();
+      try (var ctx = openGameContext(fx.directory, fx.db)) {
+        Session online = new Session("online-f", ch, Stage.GAME);
+        online.account("LedgerAlice");
+        online.accountId(101L);
+        online.characterId(1);
+        online.playerSerial(501);
+        online.villageEntry(true);
+        online.combatPlayerHp(100.0);
+        online.questNpc(10, VENDOR);
+        byte[] adoptUnique = ints(ItemHash.of("Pet_UniqueLimit1"));
+
+        drainPackets(ch);
+        fx.check(
+            P12WaveRouter.tryHandle(
+                ctx,
+                online,
+                LedgerFixture.signed(P12InventoryTransformService.OP_SHOP_ADOPT_PET, adoptUnique)),
+            "first limited pet adoption handled");
+        drainPackets(ch);
+        assertOnlineRejected(
+            fx, ctx, ch, online, P12InventoryTransformService.OP_SHOP_ADOPT_PET, adoptUnique);
+        fx.wallet(1, 999_100L, 10_000L);
+        fx.check(
+            fx.value("SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE character_id=1 AND item_id='Pet_UniqueLimit1'") == 1,
+            "sequential MaxPossessionLimit=1 holds exactly 1 pet");
+        fx.check(fx.value(JOURNAL + " WHERE reason_opcode=0xAFE6") == 4,
+            "sequential MaxPossessionLimit=1 writes exactly 4 journal rows");
+        fx.audit();
+        P12WaveRouter.shutdownBatchEngine(fx.db);
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(fx.db);
+        ch.finishAndReleaseAll();
+      }
+      total += fx.checks();
+    }
+
+    // 2. Concurrent two-thread adopt against MaxPossessionLimit=1
+    try (var fx = new LedgerFixture()) {
+      prepareOnlineSchema(fx);
+      seedCanonicalShopCatalog(fx);
+      seedSellItemPetCatalog(fx);
+      var dao = new P12WaveStateDao(fx.db);
+      int uniqueHash = ItemHash.of("Pet_UniqueLimit1");
+      var ready = new CountDownLatch(2);
+      var start = new CountDownLatch(1);
+      try (var pool = Executors.newFixedThreadPool(2)) {
+        List<Future<P12StockSaveBridge.StockActionResult>> futures = new ArrayList<>();
+        for (int worker = 0; worker < 2; worker++) {
+          futures.add(
+              pool.submit(
+                  () -> {
+                    ready.countDown();
+                    start.await();
+                    return P12StockSaveBridge.adoptPetFromShopAtomic(dao, 1, uniqueHash);
+                  }));
+        }
+        ready.await();
+        start.countDown();
+        int succeeded = 0;
+        int rejected = 0;
+        for (Future<P12StockSaveBridge.StockActionResult> future : futures) {
+          var res = future.get();
+          if (res.applied()) {
+            succeeded++;
+          } else if (res.rejected()) {
+            rejected++;
+          }
+        }
+        fx.check(succeeded == 1 && rejected == 1,
+            "concurrent MaxPossessionLimit=1 must succeed once and reject once");
+      }
+      fx.wallet(1, 999_100L, 10_000L);
+      fx.check(
+          fx.value("SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE character_id=1 AND item_id='Pet_UniqueLimit1'") == 1,
+          "concurrent MaxPossessionLimit=1 holds exactly 1 pet");
+      fx.check(fx.value(JOURNAL + " WHERE reason_opcode=0xAFE6") == 4,
+          "concurrent MaxPossessionLimit=1 writes exactly 4 journal rows");
+      fx.audit();
+      total += fx.checks();
+    }
+    return total;
+  }
+
+  private static void prepareOnlineSchema(LedgerFixture fx) throws Exception {
+    fx.db.applySchema();
+    for (String col : List.of(
+        "class_id", "level", "exp", "slot_index",
+        "part_head", "part_upper", "part_lower", "part_hand", "part_foot", "part_face", "part_eye",
+        "color_head", "color_upper", "color_lower", "color_hand", "color_foot", "color_face", "color_eye")) {
+      fx.exec("ALTER TABLE game_character ADD COLUMN " + col + " INTEGER DEFAULT 0");
+    }
+    fx.exec("UPDATE game_character SET level=60, class_id=1 WHERE id=1");
+    fx.exec("ALTER TABLE ItemInfo ADD COLUMN EquipInfo_MaxDurability REAL DEFAULT 100.0");
+    fx.exec("ALTER TABLE ItemInfo ADD COLUMN src_file TEXT DEFAULT 'Item.xml'");
+    fx.exec("ALTER TABLE ItemInfo ADD COLUMN EquipInfo_Status_key TEXT");
+    fx.exec("ALTER TABLE ItemInfo ADD COLUMN EquipInfo_Status_value TEXT");
+    fx.exec("CREATE TABLE IF NOT EXISTS item_detail(equip_id INTEGER PRIMARY KEY, attack_power REAL DEFAULT 0)");
+    fx.exec("CREATE TABLE IF NOT EXISTS equipment_instance_status(instance_id INTEGER, kind TEXT, status_key TEXT, value REAL, source TEXT)");
+  }
+
+  private static void seedCanonicalShopCatalog(LedgerFixture fx) throws Exception {
+    fx.exec("CREATE TABLE IF NOT EXISTS inventory_tab_map(tab_value INTEGER PRIMARY KEY, scope TEXT NOT NULL, code TEXT NOT NULL, name_cn TEXT, evidence TEXT)");
+    fx.exec("""
+        INSERT OR IGNORE INTO inventory_tab_map(tab_value, scope, code) VALUES
+          (0, 'ROLE', 'EQUIPMENT_TAB'),
+          (1, 'ROLE', 'CONSUME_TAB'),
+          (6, 'PET', 'PET_TAB')
+        """);
+    fx.exec("CREATE TABLE IF NOT EXISTS ClassInfo(row_id INTEGER PRIMARY KEY, ClassType INTEGER, Id TEXT)");
+    fx.exec("INSERT OR IGNORE INTO ClassInfo(row_id, ClassType, Id) VALUES (1, 1, 'WARRIOR'), (2, 2, 'ROGUE')");
+    fx.exec("CREATE TABLE IF NOT EXISTS ShopInfo(row_id INTEGER PRIMARY KEY, Id TEXT, IsCanonical INTEGER)");
+    fx.exec("INSERT OR IGNORE INTO ShopInfo(row_id, Id, IsCanonical) VALUES (10, 'CanonPetShop', 1), (20, 'EventNonCanonShop', 0)");
+    fx.exec("CREATE TABLE IF NOT EXISTS FixedNpcInfo(row_id INTEGER PRIMARY KEY, Id TEXT, Shop_table TEXT, Shop_row_id INTEGER)");
+    fx.exec("""
+        INSERT OR IGNORE INTO FixedNpcInfo(row_id, Id, Shop_table, Shop_row_id) VALUES
+          (1, 'Gilbert', 'ShopInfo', 10),
+          (2, 'EventVendor', 'ShopInfo', 20)
+        """);
+  }
+
+  private static void seedSellItemPetCatalog(LedgerFixture fx) throws Exception {
+    fx.exec("""
+        INSERT INTO ItemInfo(row_id, Id, InventoryTab, Grade, MaxStackCount, MaxPossessionLimit) VALUES
+          (201, 'Pet_GuildCoin', 'PET_TAB', 'RARE', 1, 0),
+          (202, 'Pet_Limited', 'PET_TAB', 'RARE', 1, 0),
+          (203, 'Pet_Windowed', 'PET_TAB', 'RARE', 1, 0),
+          (204, 'Pet_HighLevel', 'PET_TAB', 'RARE', 1, 0),
+          (205, 'Pet_WrongClass', 'PET_TAB', 'RARE', 1, 0),
+          (206, 'Pet_NonCanonical', 'PET_TAB', 'RARE', 1, 0),
+          (207, 'Pet_ValidGold', 'PET_TAB', 'EPIC', 1, 0),
+          (208, 'Pet_UniqueLimit1', 'PET_TAB', 'LEGEND', 1, 1)
+        """);
+    fx.exec("""
+        CREATE TABLE SellItem(
+          row_id INTEGER PRIMARY KEY,
+          Shop_row_id INTEGER,
+          RowKind TEXT,
+          SellItemRef_row_id INTEGER,
+          OutputItemId TEXT,
+          Price_Gold TEXT,
+          RegisterTime TEXT,
+          UnRegisterTime TEXT,
+          RequiredGuildLevelRange TEXT,
+          RequiredKirenosLevel TEXT,
+          RequiredLevelRange TEXT,
+          RequiredTierAttackPowerRange TEXT,
+          VisibleClassType TEXT,
+          Price_FriendPoint TEXT,
+          Price_GuildCoin TEXT,
+          Price_ImprintingCoin TEXT,
+          Price_WarPoint TEXT,
+          Price_MemberSiegeCoin TEXT,
+          Price_DestinyPoint TEXT,
+          Price_MentorPoint TEXT,
+          Price_MenteePoint TEXT,
+          Price_Mileage TEXT
+        )
+        """);
+    fx.exec("""
+        INSERT INTO SellItem(
+          row_id, Shop_row_id, RowKind, SellItemRef_row_id, OutputItemId, Price_Gold,
+          RegisterTime, UnRegisterTime, RequiredGuildLevelRange, RequiredKirenosLevel,
+          RequiredLevelRange, RequiredTierAttackPowerRange, VisibleClassType,
+          Price_FriendPoint, Price_GuildCoin, Price_ImprintingCoin, Price_WarPoint,
+          Price_MemberSiegeCoin, Price_DestinyPoint, Price_MentorPoint, Price_MenteePoint, Price_Mileage
+        ) VALUES
+          (1001, 10, 'GOODS', NULL, 'Pet_GuildCoin', '500', '', '', '', '0', '(1,70)', '', 'WARRIOR', '0', '10', '0', '0', '0', '0', '0', '0', '0'),
+          (1002, 10, 'GOODS', NULL, 'Pet_Limited', '500', '', '', '', '0', '(1,70)', '', 'WARRIOR', '0', '0', '0', '0', '0', '0', '0', '0', '0'),
+          (1003, 10, 'LIMIT', 1002, NULL, '0', '', '', '', '0', '', '', '', '0', '0', '0', '0', '0', '0', '0', '0', '0'),
+          (1004, 10, 'GOODS', NULL, 'Pet_Windowed', '500', '2026-01-01 00:00:00', '', '', '0', '(1,70)', '', 'WARRIOR', '0', '0', '0', '0', '0', '0', '0', '0', '0'),
+          (1005, 10, 'GOODS', NULL, 'Pet_HighLevel', '500', '', '', '', '0', '(70,80)', '', 'WARRIOR', '0', '0', '0', '0', '0', '0', '0', '0', '0'),
+          (1006, 10, 'GOODS', NULL, 'Pet_WrongClass', '500', '', '', '', '0', '(1,70)', '', 'ROGUE|MAGE', '0', '0', '0', '0', '0', '0', '0', '0', '0'),
+          (1007, 20, 'GOODS', NULL, 'Pet_NonCanonical', '500', '', '', '', '0', '(1,70)', '', 'WARRIOR', '0', '0', '0', '0', '0', '0', '0', '0', '0'),
+          (1008, 10, 'GOODS', NULL, 'Pet_ValidGold', '800', '', '', '', '0', '(1,70)', '', 'WARRIOR|ROGUE', '0', '0', '0', '0', '0', '0', '0', '0', '0'),
+          (1009, 10, 'GOODS', NULL, 'Pet_UniqueLimit1', '900', '', '', '', '0', '(1,70)', '', 'WARRIOR', '0', '0', '0', '0', '0', '0', '0', '0', '0')
+        """);
+  }
+
+  private static void assertOnlineRawRejected(
+      LedgerFixture fx,
+      GameContext ctx,
+      EmbeddedChannel ch,
+      Session online,
+      Packet packet) {
+    drainPackets(ch);
+    fx.check(P12WaveRouter.tryHandle(ctx, online, packet), "route handled");
+    List<Packet> frames = drainPackets(ch);
+    var route = P12BinaryWireCodec.route(packet.opcode());
+    if (route.emitsReply()) {
+      fx.check(frames.size() == 1,
+          "rejected raw online shop request sends only reply packet (got=" + frames.size() + ")");
+      Map<String, Object> decoded =
+          P12BinaryWireCodec.decodeReply(route, frames.getFirst().body());
+      fx.check(((Number) decoded.get("Result")).intValue() == 1, "rejected raw online shop returns Result=1");
+    } else {
+      fx.check(frames.isEmpty(),
+          "rejected one-way raw online shop request emits no frames (got=" + frames.size() + ")");
     }
   }
 

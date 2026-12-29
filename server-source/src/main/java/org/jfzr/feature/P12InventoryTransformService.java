@@ -9,6 +9,7 @@ package org.jfzr.feature;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Predicate;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.economy.zenith.EconomyEnvelope;
 import org.jfzr.economy.zenith.PetFoodSelection;
@@ -122,9 +123,34 @@ public final class P12InventoryTransformService {
       overrides.put("Result", 1);
       return;
     }
-    int itemHash = packet.bodyLength() >= 4 ? (int) new PacketReader(packet.body()).u32() : 1001;
+    byte[] payload = EconomyEnvelope.body(clientSession, packet, 4, 8);
+    if (payload == null || (payload.length != 4 && payload.length != 8)) {
+      overrides.put("Result", 1);
+      return;
+    }
+    boolean online = clientSession.channel() != null;
+    PacketReader reader = new PacketReader(payload);
+    String visibleNpc = null;
+    int itemHash;
+    if (payload.length == 8) {
+      int fixedNpcHash = (int) reader.u32();
+      itemHash = (int) reader.u32();
+      if (online) {
+        visibleNpc = clientSession.visibleNpc(fixedNpcHash);
+        if (visibleNpc == null) {
+          overrides.put("Result", 1);
+          return;
+        }
+      }
+    } else {
+      itemHash = (int) reader.u32();
+    }
+    Predicate<String> npcVisible = online && visibleNpc == null ? clientSession::hasQuestNpc : null;
+    long tierAttackPower =
+        (long) clientSession.actorStatusValues().getOrDefault("TierAttackPower", 0.0).doubleValue();
     P12StockSaveBridge.StockActionResult stock =
-        P12StockSaveBridge.adoptPetFromShopAtomic(stateDao, characterId, itemHash);
+        P12StockSaveBridge.adoptPetFromShopAtomic(
+            stateDao, characterId, itemHash, visibleNpc, npcVisible, tierAttackPower, online);
     if (cannotDeliverLiveGrant(clientSession, stock)) {
       overrides.put("Result", 1);
       return;
@@ -156,13 +182,17 @@ public final class P12InventoryTransformService {
     int minimum = clientSession.channel() == null ? 4 : 28;
     byte[] payload = EconomyEnvelope.body(clientSession, packet, minimum, 12 + MAX_SELL_BATCH * 16);
     DecodedSellItems decoded = decodeSellItemsRequests(payload);
-    if (clientSession.channel() != null
-        && clientSession.visibleNpc(decoded.fixedNpcHash()) == null) {
-      overrides.put("Result", 1);
-      return;
+    String visibleNpc = null;
+    if (clientSession.channel() != null) {
+      visibleNpc = clientSession.visibleNpc(decoded.fixedNpcHash());
+      if (visibleNpc == null) {
+        overrides.put("Result", 1);
+        return;
+      }
     }
     P12StockSaveBridge.StockActionResult stock =
-        P12StockSaveBridge.sellInventoryItemsAtomic(stateDao, characterId, decoded.items());
+        P12StockSaveBridge.sellInventoryItemsAtomic(
+            stateDao, characterId, decoded.items(), visibleNpc);
     if (stock.rejected()) {
       overrides.put("Result", 1);
       return;

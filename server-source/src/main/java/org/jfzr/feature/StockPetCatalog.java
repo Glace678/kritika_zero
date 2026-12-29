@@ -10,7 +10,9 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.Arrays;
 import java.util.List;
+import java.util.regex.Pattern;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.economy.zenith.StockIdentity;
@@ -21,17 +23,43 @@ import org.jfzr.feature.P12StockSaveBridge.StockActionResult;
 import org.jfzr.protocol.ItemHash;
 
 final class StockPetCatalog {
+  private static final Pattern RANGE = Pattern.compile("\\(\\s*(\\d+)\\s*,\\s*(\\d+)\\s*\\)");
+
   private StockPetCatalog() {}
 
-  record PetOffer(String itemId, long itemRowId, long price, String grade) {}
+  record PetOffer(
+      String itemId,
+      long itemRowId,
+      long price,
+      String grade,
+      int inventoryTab,
+      int maxPossessionLimit) {}
+
+  private record ActorProfile(int level, String classId) {}
 
   static StockActionResult adoptPetInTx(
-      Connection connection, int characterId, int itemHash, long nowMillis) throws SQLException {
-    PetOffer offer = resolvePetOfferInTx(connection, itemHash);
+      Connection connection,
+      int characterId,
+      int itemHash,
+      long nowMillis,
+      List<Integer> allowedShopRowIds,
+      long tierAttackPower,
+      boolean online)
+      throws SQLException {
+    PetOffer offer =
+        resolvePetOfferInTx(
+            connection, characterId, itemHash, allowedShopRowIds, tierAttackPower, online);
     long[] after = StockLedgerRows.adjustCharacterWallet(connection, characterId, -offer.price(), 0L);
     StockInventoryTransactions.GrantedItem granted =
         StockInventoryTransactions.grantInventoryItemWithSlotInTx(
-            connection, characterId, offer.itemId(), offer.itemRowId(), offer.grade(), 1);
+            connection,
+            characterId,
+            offer.itemId(),
+            offer.itemRowId(),
+            offer.grade(),
+            1,
+            offer.inventoryTab(),
+            offer.maxPossessionLimit());
     int adopted =
         StockLedgerRows.incrementProgressionInTx(
             connection, characterId, "pets_adopted", "ADOPTED", 1, nowMillis);
@@ -57,12 +85,21 @@ final class StockPetCatalog {
         List.of(new InventorySlotSync(granted.tab(), granted.slot(), 1)));
   }
 
-  static PetOffer resolvePetOfferInTx(Connection connection, int itemHash) throws SQLException {
+  static PetOffer resolvePetOfferInTx(
+      Connection connection,
+      int characterId,
+      int itemHash,
+      List<Integer> allowedShopRowIds,
+      long tierAttackPower,
+      boolean online)
+      throws SQLException {
     PetOffer fromContent = findInContentShop(connection, itemHash);
     if (fromContent != null) {
       return fromContent;
     }
-    PetOffer fromStock = findInStockShop(connection, itemHash);
+    PetOffer fromStock =
+        findInStockShop(
+            connection, characterId, itemHash, allowedShopRowIds, tierAttackPower, online);
     if (fromStock != null) {
       return fromStock;
     }
@@ -76,7 +113,8 @@ final class StockPetCatalog {
     }
     String sql =
         "SELECT shop_entry_id, output_item_id, price FROM p12_content_shop_item "
-            + "WHERE UPPER(category) = 'PET' AND price > 0";
+            + "WHERE UPPER(category) = 'PET' AND price > 0 "
+            + "ORDER BY shop_entry_id";
     try (PreparedStatement query = connection.prepareStatement(sql);
         ResultSet rows = query.executeQuery()) {
       while (rows.next()) {
@@ -86,37 +124,238 @@ final class StockPetCatalog {
         if (matchesPetHash(entryId, itemId, itemHash) && price > 0L) {
           String grade = resolveItemGrade(connection, itemId);
           long rowId = resolveItemRowId(connection, itemId, itemHash);
-          return new PetOffer(itemId, rowId, price, grade);
+          int targetTab = resolveContentPetTab(connection, itemId);
+          int maxPossessionLimit = resolveMaxPossessionLimit(connection, itemId);
+          return new PetOffer(itemId, rowId, price, grade, targetTab, maxPossessionLimit);
         }
       }
     }
     return null;
   }
 
-  private static PetOffer findInStockShop(Connection connection, int itemHash) throws SQLException {
+  private static PetOffer findInStockShop(
+      Connection connection,
+      int characterId,
+      int itemHash,
+      List<Integer> allowedShopRowIds,
+      long tierAttackPower,
+      boolean online)
+      throws SQLException {
     if (!TradeModels.tableExists(connection, "SellItem")
-        || !TradeModels.tableExists(connection, "ItemInfo")) {
+        || !TradeModels.tableExists(connection, "ItemInfo")
+        || !TradeModels.tableExists(connection, "ShopInfo")) {
       return null;
     }
+    boolean hasTabMap = TradeModels.tableExists(connection, "inventory_tab_map");
+    if (online && !hasTabMap) {
+      throw new BusinessRejectionException("Missing inventory_tab_map for online pet shop");
+    }
+    boolean hasMaxPossession =
+        TradeModels.columnExists(connection, "ItemInfo", "MaxPossessionLimit");
+    ActorProfile actor = readActorProfile(connection, characterId, online);
+    String tabSelect = hasTabMap ? "m.tab_value" : "0";
+    String tabJoin =
+        hasTabMap
+            ? "JOIN inventory_tab_map m ON m.code = i.InventoryTab AND m.code <> 'PENDING' "
+            : "";
+    String maxLimitSelect =
+        hasMaxPossession ? "COALESCE(CAST(i.MaxPossessionLimit AS INTEGER), 0)" : "0";
+    String shopFilter = buildShopFilterClause(allowedShopRowIds);
     String sql =
-        "SELECT i.row_id, i.Id, CAST(si.Price_Gold AS INTEGER), COALESCE(i.Grade, '') "
-            + "FROM SellItem si JOIN ItemInfo i ON i.Id = si.OutputItemId "
-            + "WHERE CAST(si.Price_Gold AS INTEGER) > 0 AND i.InventoryTab = 'PET_TAB'";
-    try (PreparedStatement query = connection.prepareStatement(sql);
-        ResultSet rows = query.executeQuery()) {
-      while (rows.next()) {
-        long rowId = rows.getLong(1);
-        String itemId = rows.getString(2);
-        long price = rows.getLong(3);
-        if (itemId != null && !itemId.isBlank() && price > 0L
-            && (ItemHash.of(itemId) == itemHash || rowId == itemHash)) {
+        "SELECT i.row_id, i.Id, CAST(si.Price_Gold AS INTEGER), COALESCE(i.Grade, ''), "
+            + tabSelect
+            + ", "
+            + maxLimitSelect
+            + ", si.RequiredLevelRange, si.RequiredTierAttackPowerRange, si.VisibleClassType "
+            + "FROM SellItem si "
+            + "JOIN ShopInfo s ON s.row_id = si.Shop_row_id AND s.IsCanonical = 1 "
+            + "JOIN ItemInfo i ON i.Id = si.OutputItemId "
+            + tabJoin
+            + "WHERE si.RowKind = 'GOODS' "
+            + shopFilter
+            + "AND CAST(si.Price_Gold AS INTEGER) > 0 "
+            + "AND i.InventoryTab = 'PET_TAB' "
+            + "AND COALESCE(si.RegisterTime, '') = '' "
+            + "AND COALESCE(si.UnRegisterTime, '') = '' "
+            + "AND COALESCE(si.RequiredGuildLevelRange, '') = '' "
+            + "AND COALESCE(CAST(si.RequiredKirenosLevel AS INTEGER), 0) = 0 "
+            + "AND NOT EXISTS (SELECT 1 FROM SellItem l "
+            + "WHERE l.RowKind = 'LIMIT' AND l.SellItemRef_row_id = si.row_id) "
+            + "AND COALESCE(CAST(si.Price_FriendPoint AS INTEGER), 0) = 0 "
+            + "AND COALESCE(CAST(si.Price_GuildCoin AS INTEGER), 0) = 0 "
+            + "AND COALESCE(CAST(si.Price_ImprintingCoin AS INTEGER), 0) = 0 "
+            + "AND COALESCE(CAST(si.Price_WarPoint AS INTEGER), 0) = 0 "
+            + "AND COALESCE(CAST(si.Price_MemberSiegeCoin AS INTEGER), 0) = 0 "
+            + "AND COALESCE(CAST(si.Price_DestinyPoint AS INTEGER), 0) = 0 "
+            + "AND COALESCE(CAST(si.Price_MentorPoint AS INTEGER), 0) = 0 "
+            + "AND COALESCE(CAST(si.Price_MenteePoint AS INTEGER), 0) = 0 "
+            + "AND COALESCE(CAST(si.Price_Mileage AS INTEGER), 0) = 0 "
+            + "ORDER BY si.row_id";
+    try (PreparedStatement query = connection.prepareStatement(sql)) {
+      if (allowedShopRowIds != null) {
+        for (int index = 0; index < allowedShopRowIds.size(); index++) {
+          query.setInt(index + 1, allowedShopRowIds.get(index));
+        }
+      }
+      try (ResultSet rows = query.executeQuery()) {
+        while (rows.next()) {
+          long rowId = rows.getLong(1);
+          String itemId = rows.getString(2);
+          long price = rows.getLong(3);
+          if (itemId == null || itemId.isBlank() || price <= 0L) {
+            continue;
+          }
+          if (ItemHash.of(itemId) != itemHash && rowId != itemHash) {
+            continue;
+          }
+          String levelRange = rows.getString(7);
+          String tierRange = rows.getString(8);
+          String visibleClasses = rows.getString(9);
+          if (!isOfferEligibleForActor(actor, tierAttackPower, levelRange, tierRange, visibleClasses)) {
+            continue;
+          }
           String rawGrade = rows.getString(4);
           String grade = rawGrade != null && !rawGrade.isBlank() ? rawGrade : "RARE";
-          return new PetOffer(itemId, rowId, price, grade);
+          int targetTab = rows.getInt(5);
+          int maxPossessionLimit = Math.max(0, rows.getInt(6));
+          return new PetOffer(itemId, rowId, price, grade, targetTab, maxPossessionLimit);
         }
       }
     }
     return null;
+  }
+
+  private static String buildShopFilterClause(List<Integer> allowedShopRowIds) {
+    if (allowedShopRowIds == null) {
+      return "";
+    }
+    StringBuilder clause = new StringBuilder("AND si.Shop_row_id IN (");
+    for (int index = 0; index < allowedShopRowIds.size(); index++) {
+      if (index > 0) {
+        clause.append(", ");
+      }
+      clause.append('?');
+    }
+    clause.append(") ");
+    return clause.toString();
+  }
+
+  private static ActorProfile readActorProfile(
+      Connection connection, int characterId, boolean online) throws SQLException {
+    boolean hasClassInfo = TradeModels.tableExists(connection, "ClassInfo");
+    boolean hasLevel = TradeModels.columnExists(connection, "game_character", "level");
+    boolean hasClassId = TradeModels.columnExists(connection, "game_character", "class_id");
+    if (!hasClassInfo || !hasLevel || !hasClassId) {
+      if (online) {
+        throw new BusinessRejectionException("Missing character level or ClassInfo for pet shop");
+      }
+      return null;
+    }
+    String sql =
+        "SELECT ch.level, ci.Id FROM game_character ch "
+            + "JOIN ClassInfo ci ON CAST(ci.ClassType AS INTEGER) = ch.class_id "
+            + "WHERE ch.id = ? ORDER BY ci.row_id LIMIT 1";
+    try (PreparedStatement query = connection.prepareStatement(sql)) {
+      query.setInt(1, characterId);
+      try (ResultSet rows = query.executeQuery()) {
+        if (!rows.next()) {
+          throw new BusinessRejectionException("Missing character class profile: " + characterId);
+        }
+        return new ActorProfile(rows.getInt(1), rows.getString(2));
+      }
+    }
+  }
+
+  private static boolean isOfferEligibleForActor(
+      ActorProfile actor,
+      long tierAttackPower,
+      String levelRange,
+      String tierRange,
+      String visibleClasses) {
+    if (actor == null) {
+      return (levelRange == null || levelRange.isBlank())
+          && (tierRange == null || tierRange.isBlank())
+          && (visibleClasses == null || visibleClasses.isBlank());
+    }
+    return inRange(levelRange, actor.level())
+        && inRange(tierRange, tierAttackPower)
+        && visibleToClass(visibleClasses, actor.classId());
+  }
+
+  private static boolean inRange(String range, long value) {
+    if (range == null || range.isBlank()) {
+      return true;
+    }
+    var matcher = RANGE.matcher(range);
+    return matcher.matches()
+        && value >= Long.parseLong(matcher.group(1))
+        && value <= Long.parseLong(matcher.group(2));
+  }
+
+  private static boolean visibleToClass(String classes, String characterClass) {
+    if (classes == null || classes.isBlank()) {
+      return true;
+    }
+    if (characterClass == null || characterClass.isBlank()) {
+      return false;
+    }
+    return Arrays.asList(classes.split("\\|")).contains(characterClass);
+  }
+
+  private static int resolveContentPetTab(Connection connection, String itemId)
+      throws SQLException {
+    if (!TradeModels.tableExists(connection, "inventory_tab_map")) {
+      return 0;
+    }
+    if (TradeModels.tableExists(connection, "ItemInfo") && hasItemInfoRow(connection, itemId)) {
+      String sql =
+          "SELECT m.tab_value FROM ItemInfo i "
+              + "JOIN inventory_tab_map m ON m.code = i.InventoryTab AND m.code <> 'PENDING' "
+              + "WHERE i.Id = ? ORDER BY i.row_id LIMIT 1";
+      try (PreparedStatement query = connection.prepareStatement(sql)) {
+        query.setString(1, itemId);
+        try (ResultSet rows = query.executeQuery()) {
+          if (!rows.next()) {
+            throw new BusinessRejectionException("Unmapped inventory tab for pet item: " + itemId);
+          }
+          return rows.getInt(1);
+        }
+      }
+    }
+    String petTabSql =
+        "SELECT tab_value FROM inventory_tab_map "
+            + "WHERE code = 'PET_TAB' AND code <> 'PENDING' LIMIT 1";
+    try (PreparedStatement query = connection.prepareStatement(petTabSql);
+        ResultSet rows = query.executeQuery()) {
+      return rows.next() ? rows.getInt(1) : 0;
+    }
+  }
+
+  private static boolean hasItemInfoRow(Connection connection, String itemId) throws SQLException {
+    String sql = "SELECT 1 FROM ItemInfo WHERE Id = ? LIMIT 1";
+    try (PreparedStatement query = connection.prepareStatement(sql)) {
+      query.setString(1, itemId);
+      try (ResultSet rows = query.executeQuery()) {
+        return rows.next();
+      }
+    }
+  }
+
+  private static int resolveMaxPossessionLimit(Connection connection, String itemId)
+      throws SQLException {
+    if (!TradeModels.tableExists(connection, "ItemInfo")
+        || !TradeModels.columnExists(connection, "ItemInfo", "MaxPossessionLimit")) {
+      return 0;
+    }
+    String sql =
+        "SELECT COALESCE(CAST(MaxPossessionLimit AS INTEGER), 0) "
+            + "FROM ItemInfo WHERE Id = ? ORDER BY row_id LIMIT 1";
+    try (PreparedStatement query = connection.prepareStatement(sql)) {
+      query.setString(1, itemId);
+      try (ResultSet rows = query.executeQuery()) {
+        return rows.next() ? Math.max(0, rows.getInt(1)) : 0;
+      }
+    }
   }
 
   private static boolean matchesPetHash(String entryId, String itemId, int itemHash) {
