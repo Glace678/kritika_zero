@@ -5,13 +5,21 @@
 package org.jfzr;
 
 import io.netty.channel.EventLoopGroup;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.jfzr.admin.SqliteWriteBatchEngine;
 import org.jfzr.combat.BuffTickScheduler;
 import org.jfzr.combat.ai.MonsterAiScheduler;
 import org.jfzr.config.ServerConfig;
+import org.jfzr.data.Database;
+import org.jfzr.feature.Phase9Auction;
 import org.jfzr.game.GameContext;
 import org.jfzr.handler.GameHandler;
 import org.jfzr.handler.GatewayHandler;
@@ -23,7 +31,11 @@ import org.jfzr.session.Stage;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-final class ServerListenerRun implements AutoCloseable {
+public final class ServerListenerRun implements AutoCloseable {
+  public static final String AUCTION_EXPIRY_SCHEDULER_PROP = "jfzr.p9.auction.expiryScheduler";
+  public static final String AUCTION_EXPIRY_INTERVAL_PROP = "jfzr.p9.auction.expiryIntervalSec";
+  private static final long DEFAULT_AUCTION_EXPIRY_INTERVAL_SEC = 30L;
+  private static final long MIN_AUCTION_EXPIRY_INTERVAL_SEC = 5L;
   private static final Logger log = LoggerFactory.getLogger(Bootstrap.class);
   private final ServerConfig config;
   private final GameContext context;
@@ -34,6 +46,7 @@ final class ServerListenerRun implements AutoCloseable {
   private SqliteWriteBatchEngine lane;
   private BuffTickScheduler buffScheduler;
   private MonsterAiScheduler aiScheduler;
+  private AuctionExpiryScheduler auctionExpiryScheduler;
   private LauncherApi launcher;
 
   private ServerListenerRun(ServerConfig config, GameContext context) {
@@ -41,15 +54,34 @@ final class ServerListenerRun implements AutoCloseable {
     this.context = context;
   }
 
+  public static boolean isAuctionExpirySchedulerEnabled() {
+    return Boolean.parseBoolean(System.getProperty(AUCTION_EXPIRY_SCHEDULER_PROP, "true"));
+  }
+
+  public static long auctionExpiryIntervalSec() {
+    long raw = Long.getLong(AUCTION_EXPIRY_INTERVAL_PROP, DEFAULT_AUCTION_EXPIRY_INTERVAL_SEC);
+    return Math.max(MIN_AUCTION_EXPIRY_INTERVAL_SEC, raw);
+  }
+
+  public static AuctionExpiryScheduler startAuctionExpirySchedulerIfEnabled(Database db) {
+    if (!isAuctionExpirySchedulerEnabled()) {
+      return null;
+    }
+    var scheduler = new AuctionExpiryScheduler(db, auctionExpiryIntervalSec());
+    scheduler.start();
+    return scheduler;
+  }
+
   static void run(ServerConfig config, GameContext context, boolean endgame,
-      boolean buff, boolean ai) throws Exception {
+      boolean buff, boolean ai, boolean auctionExpiry, long auctionExpiryIntervalSec) throws Exception {
     try (var runtime = new ServerListenerRun(config, context)) {
-      runtime.start(endgame, buff, ai);
+      runtime.start(endgame, buff, ai, auctionExpiry, auctionExpiryIntervalSec);
       runtime.awaitShutdown();
     }
   }
 
-  private void start(boolean endgame, boolean buff, boolean ai) throws Exception {
+  private void start(boolean endgame, boolean buff, boolean ai,
+      boolean auctionExpiry, long auctionExpiryIntervalSec) throws Exception {
     context.preloadStages();
     boss = TcpService.createSharedBoss();
     worker = TcpService.createSharedWorker();
@@ -62,7 +94,7 @@ final class ServerListenerRun implements AutoCloseable {
     }
     listeners.add(new TcpService(config.bindAddress(), config.gamePort(), Stage.GAME,
         new GameHandler(context, lane), context, boss, worker));
-    startSchedulers(buff, ai);
+    startSchedulers(buff, ai, auctionExpiry, auctionExpiryIntervalSec);
     for (TcpService listener : listeners) {
       listener.start();
     }
@@ -71,7 +103,8 @@ final class ServerListenerRun implements AutoCloseable {
     }
   }
 
-  private void startSchedulers(boolean buff, boolean ai) {
+  private void startSchedulers(
+      boolean buff, boolean ai, boolean auctionExpiry, long auctionExpiryIntervalSec) {
     if (buff) {
       buffScheduler = new BuffTickScheduler(this::broadcast, null);
       org.jfzr.feature.P12CombatReports.bindDefaultBuffScheduler(buffScheduler);
@@ -81,6 +114,11 @@ final class ServerListenerRun implements AutoCloseable {
       aiScheduler = new MonsterAiScheduler(() -> MonsterAiScheduler.TargetSnapshot.NONE,
           null, this::broadcast);
       aiScheduler.start();
+    }
+    if (auctionExpiry) {
+      auctionExpiryScheduler =
+          new AuctionExpiryScheduler(context.database(), auctionExpiryIntervalSec);
+      auctionExpiryScheduler.start();
     }
   }
 
@@ -147,6 +185,9 @@ final class ServerListenerRun implements AutoCloseable {
   private void stopSchedulers() {
     org.jfzr.handler.CombatActionRouter.clearCombatReportListener();
     org.jfzr.admin.LiveGmOperator.setGlobalNoticeBroadcaster(null);
+    if (auctionExpiryScheduler != null) {
+      auctionExpiryScheduler.close();
+    }
     if (aiScheduler != null) {
       aiScheduler.close();
     }
@@ -164,6 +205,93 @@ final class ServerListenerRun implements AutoCloseable {
       lane.close();
     } catch (java.sql.SQLException laneCloseFailure) {
       log.warn("P9 lane close", laneCloseFailure);
+    }
+  }
+
+  public static final class AuctionExpiryScheduler implements AutoCloseable {
+    private static final Logger schedulerLog =
+        LoggerFactory.getLogger(AuctionExpiryScheduler.class);
+    private static final AtomicInteger threadSeq = new AtomicInteger(1);
+    private final Database db;
+    private final long intervalSec;
+    private final AtomicBoolean running = new AtomicBoolean(false);
+    private volatile ScheduledExecutorService executor;
+    private volatile ScheduledFuture<?> task;
+
+    public AuctionExpiryScheduler(Database db, long intervalSec) {
+      this.db = db;
+      this.intervalSec = Math.max(MIN_AUCTION_EXPIRY_INTERVAL_SEC, intervalSec);
+    }
+
+    public long intervalSec() {
+      return intervalSec;
+    }
+
+    public boolean isRunning() {
+      return running.get();
+    }
+
+    public synchronized void start() {
+      if (!running.compareAndSet(false, true)) {
+        return;
+      }
+      ScheduledExecutorService pool =
+          Executors.newSingleThreadScheduledExecutor(this::newDaemonThread);
+      this.executor = pool;
+      this.task =
+          pool.scheduleWithFixedDelay(this::safeTick, 0L, intervalSec, TimeUnit.SECONDS);
+    }
+
+    public synchronized void stop() {
+      if (!running.compareAndSet(true, false)) {
+        return;
+      }
+      ScheduledFuture<?> currentTask = this.task;
+      this.task = null;
+      if (currentTask != null) {
+        currentTask.cancel(false);
+      }
+      ScheduledExecutorService pool = this.executor;
+      this.executor = null;
+      if (pool == null) {
+        return;
+      }
+      pool.shutdownNow();
+      try {
+        pool.awaitTermination(2L, TimeUnit.SECONDS);
+      } catch (InterruptedException interrupted) {
+        Thread.currentThread().interrupt();
+        schedulerLog.warn("[auction] Interrupted while stopping AuctionExpiryScheduler");
+      }
+    }
+
+    @Override
+    public void close() {
+      stop();
+    }
+
+    private void safeTick() {
+      if (!Phase9Auction.isEnabled()) {
+        return;
+      }
+      try {
+        Phase9Auction.ExpiryReport report =
+            Phase9Auction.settleExpiredListings(db, Instant.now().getEpochSecond());
+        if (report.expiredReturned() > 0 || report.wonSettled() > 0) {
+          schedulerLog.info(
+              "[auction] Settled expired listings: returned={} won={} fees={}",
+              report.expiredReturned(), report.wonSettled(), report.totalFees());
+        }
+      } catch (Exception failure) {
+        schedulerLog.warn(
+            "[auction] Expiry settlement tick failed: {}", failure.getMessage(), failure);
+      }
+    }
+
+    private Thread newDaemonThread(Runnable runnable) {
+      Thread thread = new Thread(runnable, "jfzr-auction-expiry-" + threadSeq.getAndIncrement());
+      thread.setDaemon(true);
+      return thread;
     }
   }
 }
