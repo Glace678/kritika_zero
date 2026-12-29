@@ -11,12 +11,16 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
+import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.Map;
 import java.util.LinkedHashSet;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.jfzr.data.dao.QuestRulesDao;
+import org.jfzr.data.dao.TransactionRollback;
 import org.w3c.dom.Element;
 import org.w3c.dom.Node;
 import org.w3c.dom.NodeList;
@@ -33,7 +37,7 @@ public final class MonsterLootMigration {
         importIfNeeded(connection, statement, root.toAbsolutePath().normalize());
         connection.commit();
       } catch (Exception failure) {
-        connection.rollback();
+        TransactionRollback.connection(connection, failure);
         throw failure;
       }
     } catch (Exception failure) {
@@ -58,7 +62,10 @@ public final class MonsterLootMigration {
     importCanonicalLootNpcs(connection, statement, catalog);
     importNativeMonsterGoldRates(connection, root);
     importMonsterRanks(connection, catalog);
-    statement.execute("INSERT OR IGNORE INTO monster_loot_import VALUES('enabled-cn-v1')");
+    statement.executeUpdate("INSERT OR IGNORE INTO monster_loot_import VALUES('enabled-cn-v1')");
+    if (NpcImportSchema.LOOT.inspect(statement) != NpcImportSchema.State.READY) {
+      throw new SQLException("Static monster loot import marker was not saved");
+    }
   }
 
   private static void prepareMonsterLootTables(Statement statement) throws Exception {
@@ -106,6 +113,7 @@ public final class MonsterLootMigration {
             .getElementsByTagName("ItemDropRuleInfos")
             .item(0);
 
+    var expected = new HashSet<RuleKey>();
     try (PreparedStatement insertMonsterLootRule =
         connection.prepareStatement("INSERT OR IGNORE INTO monster_loot_rule VALUES(?,?,?,?,?)")) {
       for (Node currentNode = node.getFirstChild();
@@ -116,7 +124,7 @@ public final class MonsterLootMigration {
         }
 
         String currentKey = element.getAttribute("value").replace("/Database/", "");
-        if (!(!currentKey.isBlank())) {
+        if (currentKey.isBlank()) {
           continue;
         }
 
@@ -130,22 +138,39 @@ public final class MonsterLootMigration {
           throw new IllegalArgumentException("Drop path escapes database root");
         }
 
-        RuleSubtrees.read(path2, rule -> batchCnDropRule(insertMonsterLootRule, rule, currentKey));
+        RuleSubtrees.read(path2, rule ->
+            expected.add(batchCnDropRule(insertMonsterLootRule, rule, currentKey)));
       }
-
       insertMonsterLootRule.executeBatch();
     }
+    requireRuleKeys(connection, expected);
   }
 
-  private static void batchCnDropRule(PreparedStatement insert, Element element, String source)
+  private record RuleKey(String name, String difficulty, String rank) {}
+
+  private static RuleKey batchCnDropRule(PreparedStatement insert, Element element, String source)
       throws Exception {
     QuestRulesDao.Value value = QuestRulesDao.read(element);
-    insert.setString(1, value.value("DropRuleName"));
-    insert.setString(2, value.value("Difficulty"));
-    insert.setString(3, value.value("Rank"));
+    var key = new RuleKey(value.value("DropRuleName"), value.value("Difficulty"), value.value("Rank"));
+    insert.setString(1, key.name());
+    insert.setString(2, key.difficulty());
+    insert.setString(3, key.rank());
     insert.setString(4, QuestRulesDao.xml(element));
     insert.setString(5, source);
     insert.addBatch();
+    return key;
+  }
+
+  private static void requireRuleKeys(Connection connection, Set<RuleKey> expected) throws SQLException {
+    try (var query = connection.createStatement();
+        var rows = query.executeQuery("SELECT rule_id,difficulty,rank FROM monster_loot_rule")) {
+      while (rows.next()) {
+        expected.remove(new RuleKey(rows.getString(1), rows.getString(2), rows.getString(3)));
+      }
+    }
+    if (!expected.isEmpty()) {
+      throw new SQLException("Missing authored monster loot rule: " + expected.iterator().next());
+    }
   }
 
   private static void importCanonicalLootNpcs(
@@ -153,26 +178,30 @@ public final class MonsterLootMigration {
     var drops = NpcDefinitionSources.firstFiles(statement, NpcDefinitionSources.DROP_NPCS);
     try (var insert = connection.prepareStatement(
         "INSERT OR IGNORE INTO monster_loot_npc VALUES(?,?,?)")) {
-      addCanonicalRows(insert, catalog, drops, "Apple::Sdb::NpcDropInfo");
+      var expected = addCanonicalRows(insert, catalog, drops, "Apple::Sdb::NpcDropInfo");
+      requireKeys(connection, "SELECT npc_id FROM monster_loot_npc", expected);
     }
     var definitions = NpcDefinitionSources.firstFiles(statement, NpcDefinitionSources.ROOT_NPCS);
     try (var insert = connection.prepareStatement(
         "INSERT OR IGNORE INTO monster_loot_npc_definition VALUES(?,?,?)")) {
-      addCanonicalRows(insert, catalog, definitions, "Apple::Sdb::Npc");
+      var expected = addCanonicalRows(insert, catalog, definitions, "Apple::Sdb::Npc");
+      requireKeys(connection, "SELECT npc_id FROM monster_loot_npc_definition", expected);
     }
   }
 
-  private static void addCanonicalRows(PreparedStatement insert, Path catalog,
+  private static Set<String> addCanonicalRows(PreparedStatement insert, Path catalog,
       Map<String, String> files, String expectedType) throws Exception {
+    var expected = new HashSet<String>();
     for (String source : new LinkedHashSet<>(files.values())) {
       NodeList items = QuestRulesDao.document(catalog.resolve(source)).getElementsByTagName("item");
-      addSourceRows(insert, items, files, source, expectedType);
+      addSourceRows(insert, items, files, source, expectedType, expected);
     }
     insert.executeBatch();
+    return expected;
   }
 
   private static void addSourceRows(PreparedStatement insert, NodeList items,
-      Map<String, String> files, String source, String expectedType) throws Exception {
+      Map<String, String> files, String source, String expectedType, Set<String> expected) throws Exception {
     for (int index = 0; index < items.getLength(); index++) {
       Element item = (Element) items.item(index);
       if (!expectedType.equals(item.getAttribute("type"))) {
@@ -182,6 +211,7 @@ public final class MonsterLootMigration {
       if (!source.equals(files.get(id))) {
         continue;
       }
+      expected.add(id);
       insert.setString(1, id);
       insert.setString(2, QuestRulesDao.xml(item));
       insert.setString(3, source);
@@ -205,23 +235,27 @@ public final class MonsterLootMigration {
                     + "ionRate|BossRate)|\\[\"([^\"]+)\"\\])\\s*=\\s*([0-9.eE+-]+)\\s*;"))
             .matcher(localText);
 
+    var expected = new HashSet<String>();
     try (PreparedStatement insertMonsterLootGold =
         connection.prepareStatement("INSERT OR IGNORE INTO monster_loot_gold VALUES(?,?)")) {
       while (matcher.find()) {
-        insertMonsterLootGold.setString(
-            1, matcher.group(1) == null ? matcher.group(2) : matcher.group(1));
+        String key = matcher.group(1) == null ? matcher.group(2) : matcher.group(1);
+        expected.add(key);
+        insertMonsterLootGold.setString(1, key);
         insertMonsterLootGold.setDouble(2, Double.parseDouble(matcher.group(3)));
         insertMonsterLootGold.addBatch();
       }
 
       insertMonsterLootGold.executeBatch();
     }
+    requireKeys(connection, "SELECT key FROM monster_loot_gold", expected);
   }
 
   private static void importMonsterRanks(Connection connection, Path localPath) throws Exception {
     NodeList nodeList2 =
         QuestRulesDao.document(localPath.resolve("Rank/Ranks.xml")).getElementsByTagName("item");
     int number = 0;
+    var expected = new HashSet<String>();
 
     try (PreparedStatement insertMonsterLootRank =
         connection.prepareStatement("INSERT OR IGNORE INTO monster_loot_rank VALUES(?,?,?)")) {
@@ -229,7 +263,9 @@ public final class MonsterLootMigration {
         Element element3 = (Element) nodeList2.item(index2);
         if (element3.getAttribute("type").equals("Apple::Sdb::Rank")) {
           QuestRulesDao.Value value3 = QuestRulesDao.read(element3);
-          insertMonsterLootRank.setString(1, value3.value("Id"));
+          String id = value3.value("Id");
+          expected.add(id);
+          insertMonsterLootRank.setString(1, id);
           insertMonsterLootRank.setInt(2, number++);
           insertMonsterLootRank.setInt(3, (int) value3.number("ItemDropCount", 1L));
           insertMonsterLootRank.addBatch();
@@ -237,6 +273,20 @@ public final class MonsterLootMigration {
       }
 
       insertMonsterLootRank.executeBatch();
+    }
+    requireKeys(connection, "SELECT rank FROM monster_loot_rank", expected);
+  }
+
+  // Existing values intentionally survive INSERT OR IGNORE; every authored key must still exist.
+  private static void requireKeys(Connection connection, String select, Set<String> expected)
+      throws SQLException {
+    try (var query = connection.createStatement(); var rows = query.executeQuery(select)) {
+      while (rows.next()) {
+        expected.remove(rows.getString(1));
+      }
+    }
+    if (!expected.isEmpty()) {
+      throw new SQLException("Missing authored monster loot key: " + expected.iterator().next());
     }
   }
 }

@@ -13,6 +13,10 @@ public final class NpcSourceMigrationRegression {
   private NpcSourceMigrationRegression() {}
 
   public static void main(String[] args) throws Exception {
+    if (args.length == 2 && args[0].equals("--cold-loot-fault")) {
+      coldLootFault(Files.createTempDirectory("npc-cold-loot-proof-"), args[1]);
+      return;
+    }
     if (args.length == 2 && args[0].equals("--retire-fault")) {
       retirementFault(Files.createTempDirectory("npc-retirement-proof-"), args[1]);
       return;
@@ -83,6 +87,79 @@ public final class NpcSourceMigrationRegression {
     }
     checkExperienceRestore(temp);
     System.out.println("PASS NPC source ownership, missing derived-table recovery and marked replay");
+  }
+
+  private static void seedColdLoot(Path root, Statement sql) throws Exception {
+    write(root, "Common/Script/Formula/NpcStatus.lua",
+        "NpcStatus[\"Gold\"].Basis=12; NpcStatus[\"Gold\"].Increment=4;");
+    write(root, "Common/Database/DropRuleInfos.xml",
+        "<db><ItemDropRuleInfos><item value='/Database/rules.xml'/></ItemDropRuleInfos></db>");
+    write(root, "Common/Database/rules.xml",
+        "<db><item type='Apple::Sdb::ItemDropRule'><DropRuleName value='r'/><Difficulty value='n'/>"
+            + "<Rank value='small'/></item></db>");
+    write(root, "Common/Database/Rank/Ranks.xml",
+        "<db><item type='Apple::Sdb::Rank'><Id value='small'/><ItemDropCount value='1'/></item></db>");
+    write(root, "Common/Database/a.xml", definitions("12", false));
+    write(root, "Common/Database/b.xml", definitions("91", true));
+    seed(sql);
+    for (String ddl : new String[]{
+        "CREATE TABLE monster_loot_import(source TEXT PRIMARY KEY)",
+        "CREATE TABLE monster_loot_rule(rule_id TEXT,difficulty TEXT,rank TEXT,definition_xml TEXT,source TEXT,PRIMARY KEY(rule_id,difficulty,rank))",
+        "CREATE TABLE monster_loot_npc(npc_id TEXT PRIMARY KEY,definition_xml TEXT,source TEXT)",
+        "CREATE TABLE monster_loot_npc_definition(npc_id TEXT PRIMARY KEY,definition_xml TEXT,source TEXT)",
+        "CREATE TABLE monster_loot_gold(key TEXT PRIMARY KEY,value REAL)",
+        "CREATE TABLE monster_loot_rank(rank TEXT PRIMARY KEY,wire_rank INTEGER,drop_count INTEGER)"
+    }) {
+      sql.execute(ddl);
+    }
+    sql.execute("INSERT INTO monster_loot_gold VALUES('Basis',77)");
+  }
+
+  private static void coldLootFault(Path root, String fault) throws Exception {
+    try (var database = new Database(root.resolve("cold.sqlite").toString());
+        var connection = database.open(); var sql = connection.createStatement()) {
+      seedColdLoot(root, sql);
+      String target = switch (fault) {
+        case "rule" -> "monster_loot_rule";
+        case "drop" -> "monster_loot_npc";
+        case "npc" -> "monster_loot_npc_definition";
+        case "gold" -> "monster_loot_gold";
+        case "rank" -> "monster_loot_rank";
+        case "marker" -> "monster_loot_import";
+        default -> throw new IllegalArgumentException(fault);
+      };
+      sql.execute("CREATE TRIGGER cold_fixture BEFORE INSERT ON " + target
+          + (fault.equals("gold") ? " WHEN NEW.key='Increment'" : "")
+          + " BEGIN SELECT RAISE(IGNORE); END");
+      try {
+        MonsterLootMigration.apply(database, root.toString());
+        throw new AssertionError("Missing cold loot write reported success: " + fault);
+      } catch (IllegalStateException expected) {
+        requireRetirement(expected.getCause() instanceof java.sql.SQLException, expected.toString());
+      }
+      assertColdLootRollback(sql);
+      sql.execute("DROP TRIGGER cold_fixture");
+      MonsterLootMigration.apply(database, root.toString());
+      MonsterLootMigration.apply(database, root.toString());
+      expect(sql, "SELECT count(*) FROM monster_loot_import", "1");
+      expect(sql, "SELECT count(*) FROM monster_loot_rule", "1");
+      expect(sql, "SELECT count(*) FROM monster_loot_npc", "2");
+      expect(sql, "SELECT count(*) FROM monster_loot_npc_definition", "2");
+      expect(sql, "SELECT value FROM monster_loot_gold WHERE key='Basis'", "77.0");
+      expect(sql, "SELECT value FROM monster_loot_gold WHERE key='Increment'", "4.0");
+      expect(sql, "SELECT count(*) FROM monster_loot_rank", "1");
+      System.out.println("PASS ordinary cold loot abort preserves local data and exact retry: " + fault);
+    }
+  }
+
+  private static void assertColdLootRollback(Statement sql) throws Exception {
+    for (String table : new String[]{"monster_loot_import", "monster_loot_rule",
+        "monster_loot_npc", "monster_loot_npc_definition", "monster_loot_rank"}) {
+      expect(sql, "SELECT count(*) FROM " + table, "0");
+    }
+    expect(sql, "SELECT count(*) FROM monster_loot_gold", "1");
+    expect(sql, "SELECT value FROM monster_loot_gold WHERE key='Basis'", "77.0");
+    expect(sql, "SELECT count(*) FROM sqlite_schema WHERE name='monster_ground_loot'", "0");
   }
 
   private static void retirementFault(Path root, String fault) throws Exception {
