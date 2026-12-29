@@ -43,10 +43,11 @@ final class PvpPacketHandler {
       String roomName = tryReadWideString(packet.body(), 0);
       String finalName = roomName.isEmpty() ? "ArenaRoom" : roomName;
       int room = PvpMatchService.createRoom(dao, characterId, name, finalName, "1V1", "Arena01",
-          2, 3, op == PvpMatchService.OP_CREATE_ROOM);
+          2, 3, false);
       overrides.put("RoomName", finalName);
       overrides.put("RoomSerial", room);
       overrides.put("RoomNumber", (long) room);
+      overrides.put("IsRankGame", false);
       if (op == PvpMatchService.OP_TRIAL) {
         overrides.put("Result", room > 0 ? 0 : 1);
       } else {

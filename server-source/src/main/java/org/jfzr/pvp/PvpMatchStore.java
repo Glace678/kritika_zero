@@ -188,6 +188,10 @@ final class PvpMatchStore {
     if (hasActiveRoomOtherThan(conn, owner, room) || isQueued(conn, owner)) {
       return false;
     }
+    long accountId = resolveAccountId(conn, owner);
+    if (accountId > 0L && hasSameAccountInRoom(conn, room, owner, accountId)) {
+      return false;
+    }
     if (members.size() >= capacity) {
       return false;
     }
@@ -433,6 +437,114 @@ final class PvpMatchStore {
       ps.setInt(2, selfId);
       try (ResultSet rs = ps.executeQuery()) {
         return rs.next() ? rs.getInt(1) : 0;
+      }
+    }
+  }
+
+  record QueuedOpponent(int characterId, String playerName) {}
+
+  static boolean hasCharacterAccountColumn(Connection conn) throws SQLException {
+    if (!PvpMatchService.hasTable(conn, "game_character")) {
+      return false;
+    }
+    try (Statement stmt = conn.createStatement();
+        ResultSet rs = stmt.executeQuery("PRAGMA table_info(game_character)")) {
+      while (rs.next()) {
+        if ("account_id".equalsIgnoreCase(rs.getString("name"))) {
+          return true;
+        }
+      }
+      return false;
+    }
+  }
+
+  static long resolveAccountId(Connection conn, int characterId) throws SQLException {
+    if (characterId <= 0 || !hasCharacterAccountColumn(conn)) {
+      return 0L;
+    }
+    try (PreparedStatement ps = conn.prepareStatement("SELECT account_id FROM game_character WHERE id=?")) {
+      ps.setInt(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          return 0L;
+        }
+        long accountId = rs.getLong(1);
+        return accountId > 0L ? accountId : 0L;
+      }
+    }
+  }
+
+  static boolean sameAccount(Connection conn, int charA, int charB) throws SQLException {
+    if (charA <= 0 || charB <= 0) {
+      return false;
+    }
+    long accountA = resolveAccountId(conn, charA);
+    if (accountA <= 0L) {
+      return false;
+    }
+    long accountB = resolveAccountId(conn, charB);
+    return accountB > 0L && accountA == accountB;
+  }
+
+  static boolean hasSameAccountActive(Connection conn, int characterId, long accountId) throws SQLException {
+    String sql = "SELECT 1 WHERE EXISTS ("
+        + "SELECT 1 FROM pvp_match_queue q "
+        + "JOIN game_character gc ON gc.id=q.character_id "
+        + "WHERE q.status='WAITING' AND q.character_id<>? AND gc.account_id=?"
+        + ") OR EXISTS ("
+        + "SELECT 1 FROM pvp_room r "
+        + "JOIN pvp_room_member m ON m.room_serial=r.room_serial "
+        + "JOIN game_character gc ON gc.id=m.character_id "
+        + "WHERE r.state<>'SETTLED' AND m.character_id<>? AND gc.account_id=?)";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, characterId);
+      ps.setLong(2, accountId);
+      ps.setInt(3, characterId);
+      ps.setLong(4, accountId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
+  }
+
+  static boolean hasSameAccountInRoom(
+      Connection conn, int roomSerial, int characterId, long accountId) throws SQLException {
+    String sql = "SELECT 1 FROM pvp_room_member m "
+        + "JOIN game_character gc ON gc.id=m.character_id "
+        + "WHERE m.room_serial=? AND m.character_id<>? AND gc.account_id=? LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, roomSerial);
+      ps.setInt(2, characterId);
+      ps.setLong(3, accountId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
+  }
+
+  static QueuedOpponent findQueuedOpponent(
+      Connection conn, String mode, int characterId, int myRating, long accountId) throws SQLException {
+    boolean filterAccount = accountId > 0L;
+    String sql = filterAccount
+        ? "SELECT character_id, player_name FROM pvp_match_queue "
+            + "WHERE mode=? AND status='WAITING' AND character_id<>? "
+            + "AND NOT EXISTS (SELECT 1 FROM game_character gc "
+            + "WHERE gc.id=pvp_match_queue.character_id AND gc.account_id=?) "
+            + "ORDER BY ABS(rating - ?) ASC, queued_at ASC LIMIT 1"
+        : "SELECT character_id, player_name FROM pvp_match_queue "
+            + "WHERE mode=? AND status='WAITING' AND character_id<>? "
+            + "ORDER BY ABS(rating - ?) ASC, queued_at ASC LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, mode);
+      ps.setInt(2, characterId);
+      if (filterAccount) {
+        ps.setLong(3, accountId);
+        ps.setInt(4, myRating);
+      } else {
+        ps.setInt(3, myRating);
+      }
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? new QueuedOpponent(rs.getInt(1), rs.getString(2)) : null;
       }
     }
   }

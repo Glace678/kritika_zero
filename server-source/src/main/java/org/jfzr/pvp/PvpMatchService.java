@@ -193,25 +193,15 @@ public final class PvpMatchService {
     if (PvpMatchStore.hasActiveRoomOtherThan(conn, characterId, 0)) {
       return new QueueMatchResult(false, 0, 0, "IN_ACTIVE_ROOM");
     }
+    long accountId = PvpMatchStore.resolveAccountId(conn, characterId);
+    if (accountId > 0L && PvpMatchStore.hasSameAccountActive(conn, characterId, accountId)) {
+      return new QueueMatchResult(false, 0, 0, "SAME_ACCOUNT_ACTIVE");
+    }
     long now = System.currentTimeMillis();
     int myRating = PvpMatchStore.ensurePlayerRating(conn, characterId, playerName, now)[0];
-    int oppId = 0;
-    String oppName = "";
-    String findSql = "SELECT character_id, player_name FROM pvp_match_queue "
-        + "WHERE mode=? AND status='WAITING' AND character_id<>? "
-        + "ORDER BY ABS(rating - ?) ASC, queued_at ASC LIMIT 1";
-    try (PreparedStatement ps = conn.prepareStatement(findSql)) {
-      ps.setString(1, mode);
-      ps.setInt(2, characterId);
-      ps.setInt(3, myRating);
-      try (ResultSet rs = ps.executeQuery()) {
-        if (rs.next()) {
-          oppId = rs.getInt(1);
-          oppName = rs.getString(2);
-        }
-      }
-    }
-    if (oppId <= 0) {
+    PvpMatchStore.QueuedOpponent opponent =
+        PvpMatchStore.findQueuedOpponent(conn, mode, characterId, myRating, accountId);
+    if (opponent == null || opponent.characterId() <= 0) {
       try (PreparedStatement ps = conn.prepareStatement(
           "INSERT INTO pvp_match_queue(character_id,player_name,mode,rating,status,queued_at) "
               + "VALUES(?,?,?,?,'WAITING',?) ON CONFLICT(character_id) DO UPDATE SET "
@@ -225,6 +215,8 @@ public final class PvpMatchService {
       }
       return new QueueMatchResult(false, 0, 0, "QUEUED");
     }
+    int oppId = opponent.characterId();
+    String oppName = opponent.playerName();
     int roomSerial = PvpMatchStore.insertRoom(conn, "Match-" + oppId + "-" + characterId,
         oppId, mode, "1V1", "Arena01", 2, 3, true, true, now);
     PvpMatchStore.upsertRoomMember(conn, roomSerial, oppId, oppName, 1, 0, true);
@@ -293,12 +285,22 @@ public final class PvpMatchService {
     if (!PvpMatchStore.verifyOpposingMembers(conn, roomSerial, winnerId, loserId)) {
       throw new BusinessRejectionException("Participants must be opposing members of room: " + roomSerial);
     }
+    if (meta.ranked() && PvpMatchStore.sameAccount(conn, winnerId, loserId)) {
+      throw new BusinessRejectionException("Same-account ranked settlement rejected");
+    }
     return recordResult(conn, roomSerial, meta.ranked(), winnerId, loserId, draw, System.currentTimeMillis());
   }
 
   static MatchSettlement recordResult(
       Connection conn, int roomSerial, boolean ranked, int winnerId, int loserId,
       boolean draw, long now) throws SQLException {
+    if (ranked && PvpMatchStore.sameAccount(conn, winnerId, loserId)) {
+      int wRating = PvpMatchStore.readRatingPoints(conn, winnerId);
+      int lRating = PvpMatchStore.readRatingPoints(conn, loserId);
+      PvpMatchStore.markRoomSettled(conn, roomSerial, now);
+      return new MatchSettlement(0L, roomSerial, winnerId, loserId, draw,
+          wRating, wRating, lRating, lRating, tierForRating(wRating), tierForRating(lRating));
+    }
     int wBefore;
     int wAfter;
     int lBefore;
