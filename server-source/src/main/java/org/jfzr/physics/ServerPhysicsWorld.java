@@ -115,7 +115,15 @@ public final class ServerPhysicsWorld {
 
   /** Collision query without moving a body or publishing a water interaction. */
   public boolean blocked(Vec origin, Vec target) {
-    return enabled && firstHit(origin, target.minus(origin)) != null;
+    if (!enabled) {
+      return false;
+    }
+    if (deltaFinite(origin, target)) {
+      return firstHit(origin, target.minus(origin)) != null;
+    }
+    Vec mid = midpoint(origin, target);
+    return firstHit(origin, mid.minus(origin)) != null
+        || firstHit(mid, target.minus(mid)) != null;
   }
 
   private SweptColliderCCD.Hit firstHit(Vec origin, Vec delta) {
@@ -123,6 +131,42 @@ public final class ServerPhysicsWorld {
       return indexedSolids.first(origin, delta, HULL);
     }
     return SweptColliderCCD.first(origin, delta, HULL, solids);
+  }
+
+  private record SweepOutcome(Vec point, SweptColliderCCD.Hit hit) {}
+
+  private static boolean deltaFinite(Vec origin, Vec target) {
+    return Double.isFinite(target.x() - origin.x())
+        && Double.isFinite(target.y() - origin.y())
+        && Double.isFinite(target.z() - origin.z());
+  }
+
+  private static Vec midpoint(Vec origin, Vec target) {
+    return new Vec(
+        origin.x() * 0.5 + target.x() * 0.5,
+        origin.y() * 0.5 + target.y() * 0.5,
+        origin.z() * 0.5 + target.z() * 0.5);
+  }
+
+  private SweepOutcome sweepSegment(Vec origin, Vec target) {
+    Vec move = target.minus(origin);
+    var hit = firstHit(origin, move);
+    if (hit == null) {
+      return new SweepOutcome(target, null);
+    }
+    return new SweepOutcome(origin.add(move.scale(Math.max(0, hit.t() - 1e-6))), hit);
+  }
+
+  private SweepOutcome sweep(Vec origin, Vec target) {
+    if (deltaFinite(origin, target)) {
+      return sweepSegment(origin, target);
+    }
+    Vec mid = midpoint(origin, target);
+    SweepOutcome first = sweepSegment(origin, mid);
+    if (first.hit() != null) {
+      return first;
+    }
+    return sweepSegment(mid, target);
   }
 
   public boolean enabled() {
@@ -134,16 +178,22 @@ public final class ServerPhysicsWorld {
       return new Response(target, Vec.ZERO, -1);
     }
 
-    Vec p = positions.getOrDefault(actor, target);
-    Vec move = target.minus(p);
-    var hit = firstHit(p, move);
-    if (hit != null) {
-      target = p.add(move.scale(Math.max(0, hit.t() - 1e-6)));
+    Vec previous = positions.get(actor);
+    if (previous == null) {
+      var hit = firstHit(target, Vec.ZERO);
+      if (hit != null) {
+        return new Response(target, Vec.ZERO, hit.id());
+      }
+      var sample = water.update(actor, map, target, now);
+      positions.put(actor, sample.point());
+      return new Response(sample.point(), sample.velocity(), -1);
     }
 
-    var sample = water.update(actor, map, target, now);
+    SweepOutcome outcome = sweep(previous, target);
+    var sample = water.update(actor, map, outcome.point(), now);
     positions.put(actor, sample.point());
-    return new Response(sample.point(), sample.velocity(), hit == null ? -1 : hit.id());
+    return new Response(
+        sample.point(), sample.velocity(), outcome.hit() == null ? -1 : outcome.hit().id());
   }
 
   public synchronized List<WaterZoneInteractionService.Event> drain() {

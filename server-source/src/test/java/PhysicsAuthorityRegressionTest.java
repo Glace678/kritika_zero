@@ -44,6 +44,51 @@ public final class PhysicsAuthorityRegressionTest {
     check(w.observe(2, "x", v(80, 1, 1), 2).position().x() < .8, "clip");
     w.clear();
     check(w.observe(2, "x", v(80, 1, 1), 3).position().x() == 80, "room reset");
+
+    double microEps = Math.scalb(1.0, -44);
+    var microHit =
+        SweptColliderCCD.first(
+            v(1 - microEps, 1, 1), v(2 * microEps, 0, 0), Vec.ZERO, List.of(wall));
+    check(microHit != null && microHit.id() == 9, "micro-step cross");
+    close(microHit.t(), 0.5);
+    close(microHit.normal().x(), -1);
+
+    var thin = new SweptColliderCCD.Box(11, v(1, 0, 0), v(1, 2, 2));
+    var thinMicro =
+        SweptColliderCCD.first(
+            v(1 - microEps, 1, 1), v(2 * microEps, 0, 0), Vec.ZERO, List.of(thin));
+    check(thinMicro != null && thinMicro.id() == 11, "thin wall micro-step");
+    close(thinMicro.t(), 0.5);
+    var thinFace = SweptColliderCCD.first(v(1, 1, 1), v(1, 0, 0), Vec.ZERO, List.of(thin));
+    check(thinFace != null && thinFace.id() == 11, "thin wall face-start");
+    close(thinFace.t(), 0);
+    close(thinFace.normal().x(), -1);
+    var thinFaceBack = SweptColliderCCD.first(v(1, 1, 1), v(-1, 0, 0), Vec.ZERO, List.of(thin));
+    check(thinFaceBack != null && thinFaceBack.id() == 11, "thin wall face-start back");
+    close(thinFaceBack.t(), 0);
+    close(thinFaceBack.normal().x(), 1);
+
+    var giant = new SweptColliderCCD.Box(12, v(0, 0, 0), v(1e308, 2, 2));
+    var giantHit =
+        SweptColliderCCD.first(v(-1e308, 1, 1), v(1.5e308, 0, 0), Vec.ZERO, List.of(giant));
+    check(giantHit != null && giantHit.id() == 12, "large coordinate sweep");
+    close(giantHit.t(), 2.0 / 3.0);
+
+    var largeWorld = new ServerPhysicsWorld(true, List.of(wall), List.of(), false, e -> {});
+    check(largeWorld.blocked(v(-1e308, 1, 1), v(1e308, 1, 1)), "large coordinate blocked");
+    check(
+        largeWorld.observe(3, "x", v(-1e308, 1, 1), 1_000_000_000L).hit() == -1,
+        "large coordinate initial observe");
+    var largeMove = largeWorld.observe(3, "x", v(1e308, 1, 1), 2_000_000_000L);
+    check(largeMove.hit() == 9 && largeMove.position().x() < .8, "large coordinate observe clip");
+
+    var spawnWorld = new ServerPhysicsWorld(true, List.of(wall), List.of(), false, e -> {});
+    var inside = spawnWorld.observe(5, "x", v(1.02, 1, 1), 1);
+    check(inside.hit() == 9 && inside.velocity().equals(Vec.ZERO), "first observe inside wall");
+    var validStart = spawnWorld.observe(5, "x", v(5, 1, 1), 2);
+    check(validStart.hit() == -1 && validStart.position().x() == 5, "no invalid position stored");
+    var laterHit = spawnWorld.observe(5, "x", v(0, 1, 1), 3);
+    check(laterHit.hit() == 9 && laterHit.position().x() > 1.2, "subsequent move clipped");
   }
 
   static void knockback() {

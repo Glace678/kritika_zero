@@ -41,34 +41,59 @@ public final class SweptColliderCCD {
   private static Hit against(Vec p, Vec d, Vec half, Box box) {
     double enter = Double.NEGATIVE_INFINITY, exit = Double.POSITIVE_INFINITY;
     Vec normal = Vec.ZERO;
+    boolean degenerateAxis = false;
     for (int i = 0; i < 3; i++) {
-      double a = box.min.at(i) - half.at(i) - p.at(i), end = box.max.at(i) + half.at(i) - p.at(i);
-      double v = d.at(i);
-      if (Math.abs(v) < 1e-12) {
+      double a = box.min.at(i) - half.at(i) - p.at(i);
+      double end = box.max.at(i) + half.at(i) - p.at(i);
+      double rawV = d.at(i);
+      double v = rawV;
+      if (!Double.isFinite(a) || !Double.isFinite(end)) {
+        a = box.min.at(i) * 0.25 - half.at(i) * 0.25 - p.at(i) * 0.25;
+        end = box.max.at(i) * 0.25 + half.at(i) * 0.25 - p.at(i) * 0.25;
+        v = rawV * 0.25;
+      }
+      if (rawV == 0.0) {
         if (a > 0 || end < 0) {
           return null;
         }
-
         continue;
       }
-      double near = Math.min(a / v, end / v), far = Math.max(a / v, end / v);
+      if (a == end) {
+        degenerateAxis = true;
+      }
+      double t0 = safeDivide(a, v, rawV);
+      double t1 = safeDivide(end, v, rawV);
+      double near = Math.min(t0, t1), far = Math.max(t0, t1);
       if (near > enter) {
         enter = near;
-        double n = -Math.signum(v);
-        double normalX = i == 0 ? n : 0;
-        double normalY = i == 1 ? n : 0;
-        double normalZ = i == 2 ? n : 0;
-        normal = new Vec(normalX, normalY, normalZ);
+        normal = axisNormal(i, -Math.signum(rawV));
       }
       exit = Math.min(exit, far);
       if (exit < enter) {
         return null;
       }
     }
-    if (exit <= 0 || enter > 1) {
+    if (exit < 0 || enter > 1 || (exit == 0 && !(enter == 0 && degenerateAxis))) {
       return null;
     }
 
     return new Hit(box.id, Math.max(enter, 0), normal);
+  }
+
+  private static double safeDivide(double num, double den, double rawDen) {
+    if (den != 0.0) {
+      return num / den;
+    }
+    if (num == 0.0) {
+      return 0.0;
+    }
+    return (num > 0.0) == (rawDen > 0.0) ? Double.POSITIVE_INFINITY : Double.NEGATIVE_INFINITY;
+  }
+
+  private static Vec axisNormal(int axis, double n) {
+    double normalX = axis == 0 ? n : 0;
+    double normalY = axis == 1 ? n : 0;
+    double normalZ = axis == 2 ? n : 0;
+    return new Vec(normalX, normalY, normalZ);
   }
 }
