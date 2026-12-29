@@ -303,6 +303,7 @@ public final class Session {
     String next = accountName == null ? "" : accountName;
     if (!this.account.equals(next)) {
       discardAccountMana();
+      this.accountId = -1L;
     }
     this.account = next;
   }
@@ -313,6 +314,9 @@ public final class Session {
         || role.id() <= 0 || role.id() > Integer.MAX_VALUE
         || role.slot() < 0 || role.slot() >= roleMana.length) {
       throw new IllegalArgumentException("Invalid character seat");
+    }
+    if (this.accountId > 0L && role.accountId() != this.accountId) {
+      throw new IllegalStateException("Character account mismatch with bound session accountId");
     }
     if (manaOwnerId > 0 && role.accountId() != manaOwnerId) {
       throw new IllegalStateException("Character account changed without a new login");
@@ -331,6 +335,7 @@ public final class Session {
       }
     }
     characterId(id);
+    this.accountId = role.accountId();
     manaOwnerId = role.accountId();
     selectedManaSlot = role.slot();
     ManaSeat seat = roleMana[selectedManaSlot];

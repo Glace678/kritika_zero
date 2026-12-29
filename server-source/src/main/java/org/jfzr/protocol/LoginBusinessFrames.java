@@ -276,8 +276,7 @@ public final class LoginBusinessFrames {
     if (session.account() == null || session.account().isBlank()) {
       throw new IllegalArgumentException("Authenticated account required");
     }
-    // The gateway's Session.accountId is a protocol hash, not the database key.
-    // Resolve the key from the bound login, never from request bytes.
+    // Resolve the active non-banned database key from the bound login, never from request bytes.
     try (var connection = this.db.open();
         var query =
             connection.prepareStatement("SELECT id FROM account WHERE login=? AND banned=0")) {
@@ -382,7 +381,13 @@ public final class LoginBusinessFrames {
         return false;
       }
 
+      AccountDao.Account row = this.accounts.findByLogin(account);
+      if (row == null || row.id() <= 0L || row.banned()) {
+        return false;
+      }
+
       session.account(account);
+      session.accountId(row.id());
       return true;
     } catch (IllegalArgumentException ex) {
       return false;
