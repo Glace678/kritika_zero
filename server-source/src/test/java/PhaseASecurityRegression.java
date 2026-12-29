@@ -17,6 +17,7 @@ import java.security.MessageDigest;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
@@ -39,6 +40,7 @@ import org.jfzr.data.dao.AccountDao;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.DirectPurchaseMigration;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.fairplay.FairPlayBanStore;
 import org.jfzr.feature.AdminDbConsole;
 import org.jfzr.feature.P12CombatStageService;
 import org.jfzr.feature.P12EconomyService;
@@ -105,6 +107,7 @@ public final class PhaseASecurityRegression {
 
       testUnselectedCharacterGate(dir);
       testGatewayEntryAndRelogonGuard(dir);
+      testAccountLoginNocaseAndLauncherBan(dir);
     } finally {
       Files.deleteIfExists(dbPath);
       Files.deleteIfExists(Path.of(dbPath + "-wal"));
@@ -1485,5 +1488,103 @@ public final class PhaseASecurityRegression {
     w.bytes("sig".getBytes(StandardCharsets.ISO_8859_1));
     w.u8(0);
     return new Packet(28971, w.toByteArray());
+  }
+
+  private static void testAccountLoginNocaseAndLauncherBan(Path dir) throws Exception {
+    Path dbPath = dir.resolve("nocase-ban.db");
+    try (Database db = new Database(dbPath.toString())) {
+      db.applySchema();
+      LauncherAccounts launcher = new LauncherAccounts(db);
+      AccountDao accountDao = new AccountDao(db);
+
+      launcher.register("AliceUser", "StrongPass1!");
+      expectThrows(
+          () -> launcher.register("aliceuser", "OtherPass1!"),
+          "register rejects lowercase variant aliceuser after AliceUser");
+      expectThrows(
+          () -> launcher.register("ALICEUSER", "OtherPass1!"),
+          "register rejects uppercase variant ALICEUSER after AliceUser");
+      verifyNocaseIndexAndLookups(db, launcher, accountDao);
+      verifyLauncherCharsetAndFairPlayBan(db, launcher);
+    } finally {
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(Path.of(dbPath + "-wal"));
+      Files.deleteIfExists(Path.of(dbPath + "-shm"));
+    }
+  }
+
+  private static void verifyNocaseIndexAndLookups(
+      Database db, LauncherAccounts launcher, AccountDao accountDao) throws Exception {
+    boolean rawConflict = false;
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement()) {
+      st.execute("INSERT INTO account(login,password_hash) VALUES('aliceuser','x')");
+    } catch (SQLException expected) {
+      rawConflict = true;
+    }
+    check(rawConflict, "schema.sql idx_account_login_nocase blocks case-variant INSERT");
+
+    AccountDao.Account byExact = accountDao.findByLogin("AliceUser");
+    AccountDao.Account byLower = accountDao.findByLogin("aliceuser");
+    AccountDao.Account createdLower = accountDao.findOrCreate("aliceuser", "OtherPass1!");
+    check(byExact != null && byLower != null && byExact.id() == byLower.id(),
+        "AccountDao.findByLogin matches case-insensitively");
+    check(createdLower.id() == byExact.id(),
+        "AccountDao.findOrCreate reuses existing case-variant account");
+    check(queryInt(db, "SELECT COUNT(*) FROM account") == 1,
+        "account table contains only one row for AliceUser/aliceuser");
+
+    long gwExact = GatewayHandler.lookupExistingAccountId(db, "AliceUser");
+    long gwLower = GatewayHandler.lookupExistingAccountId(db, "aliceuser");
+    check(gwExact == byExact.id() && gwLower == byExact.id(),
+        "GatewayHandler.lookupExistingAccountId matches case-insensitively");
+    System.setProperty(GatewayHandler.ALLOW_TEST_AUTO_CREATE_PROP, "true");
+    try {
+      check(GatewayHandler.authenticateOrCreateAccount(db, "aliceuser", "OtherPass1!") == -1L,
+          "GatewayHandler rejects wrong password on case-variant without creating duplicate");
+      check(GatewayHandler.authenticateOrCreateAccount(db, "aliceuser", "StrongPass1!") == byExact.id(),
+          "GatewayHandler authenticates case-variant with original password");
+    } finally {
+      System.clearProperty(GatewayHandler.ALLOW_TEST_AUTO_CREATE_PROP);
+    }
+    check(launcher.authenticate("AliceUser", "StrongPass1!"),
+        "launcher authenticates AliceUser before ban");
+    check(launcher.authenticate("aliceuser", "StrongPass1!"),
+        "launcher authenticates aliceuser before ban");
+  }
+
+  private static void verifyLauncherCharsetAndFairPlayBan(Database db, LauncherAccounts launcher)
+      throws Exception {
+    String tooLong = "a".repeat(33);
+    expectThrows(() -> launcher.register("bad.name", "StrongPass1!"),
+        "launcher rejects dot in account name");
+    expectThrows(() -> launcher.register("bad-name", "StrongPass1!"),
+        "launcher rejects hyphen in account name");
+    expectThrows(() -> launcher.register(tooLong, "StrongPass1!"),
+        "launcher rejects 33-char account name");
+    check(!GatewayHandler.isValidAccountName("bad.name")
+            && !GatewayHandler.isValidAccountName("bad-name")
+            && !GatewayHandler.isValidAccountName(tooLong),
+        "GatewayHandler aligns charset and length bounds with LauncherAccounts");
+    check(!launcher.authenticate(tooLong, "StrongPass1!"),
+        "launcher.authenticate rejects 33-char account name");
+
+    long banId;
+    try (Connection conn = db.open()) {
+      banId = FairPlayBanStore.ban(conn, "ACCOUNT", "aliceuser", 3600L, "nocase_test", "gm");
+    }
+    check(banId > 0L, "FairPlayBanStore recorded active ACCOUNT ban");
+    check(!launcher.authenticate("AliceUser", "StrongPass1!"),
+        "launcher rejects AliceUser when FairPlay ACCOUNT ban is active");
+    check(!launcher.authenticate("aliceuser", "StrongPass1!"),
+        "launcher rejects aliceuser when FairPlay ACCOUNT ban is active");
+    check(FairPlayBanStore.activeBan(db, "AliceUser", 0L, "") != null,
+        "FairPlayBanStore.activeBan matches AliceUser");
+
+    try (Connection conn = db.open()) {
+      check(FairPlayBanStore.unban(conn, banId, "gm"), "FairPlayBanStore unban succeeded");
+    }
+    check(launcher.authenticate("AliceUser", "StrongPass1!"),
+        "launcher accepts AliceUser again after FairPlay unban");
   }
 }
