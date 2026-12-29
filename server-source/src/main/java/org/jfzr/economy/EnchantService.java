@@ -7,13 +7,12 @@
 package org.jfzr.economy;
 
 import java.sql.Connection;
-import org.jfzr.feature.WriteTxn;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
-import java.util.ArrayList;
-import java.util.LinkedHashMap;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeParseException;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -21,6 +20,9 @@ import java.util.Set;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.random.RandomGenerator;
 import org.jfzr.data.Database;
+import org.jfzr.feature.FeaturePackets;
+import org.jfzr.feature.WriteTxn;
+import org.jfzr.util.InventoryTabIndex;
 
 /** Persistent enchant service backed by SQLite character_item_enchants. */
 public final class EnchantService {
@@ -31,7 +33,8 @@ public final class EnchantService {
           "AVATAR_LOWER", "AVATAR_HAND", "AVATAR_FOOT", "WING", "BADGE", "WAPPEN");
   private static final Set<String> EQUIP_PARTS =
       Set.of("MAIN_WEAPON", "SUB_WEAPON", "HEAD", "UPPER", "LOWER", "HAND", "FOOT",
-          "SHOULDER", "BELT", "EAR", "NECK", "FINGER", "RING", "BRACELET", "DICE", "BELTACC");
+          "SHOULDER", "BELT", "EAR", "EARRING", "NECK", "NECKLACE", "FINGER", "RING",
+          "BRACELET", "DICE", "BELTACC");
   private static final Map<String, Float> GRADE_MULT =
       Map.of("LOW", 1.0f, "MIDDLE", 1.4f, "HIGH", 1.9f, "RARE", 2.6f, "LEGENDARY", 3.5f, "MYTH", 4.5f);
   private static final String SCHEMA_SQL =
@@ -118,7 +121,7 @@ public final class EnchantService {
     }
     try (Connection conn = db.open()) {
       ensureSchema(conn);
-      return loadEnchants(conn, characterId, targetInventoryId);
+      return EnchantWireQueries.loadEnchants(conn, characterId, targetInventoryId);
     }
   }
 
@@ -172,10 +175,16 @@ public final class EnchantService {
 
   private static ItemSnap readOwnedItem(Connection conn, long characterId, long inventoryId)
       throws SQLException {
+    boolean hasExpire = TradeModels.columnExists(conn, "character_inventory", "expire_time");
+    boolean hasTab = TradeModels.columnExists(conn, "character_inventory", "tab");
+    boolean hasItemTab = TradeModels.columnExists(conn, "ItemInfo", "InventoryTab");
     String sql =
         "SELECT v.id,v.item_id,v.stack_count,v.equipped,COALESCE(i.EquipInfo_EquipPart,''),"
             + "COALESCE(i.Grade,'LOW'),CAST(COALESCE(NULLIF(i.ItemLevel,''),'1') AS INTEGER),"
-            + "COALESCE(i.UsableInfo_UseEffect,'') "
+            + "COALESCE(i.UsableInfo_UseEffect,''),"
+            + (hasExpire ? "COALESCE(v.expire_time,'')," : "'',")
+            + (hasTab ? "COALESCE(v.tab,0)," : "0,")
+            + (hasItemTab ? "COALESCE(i.InventoryTab,'') " : "'' ")
             + "FROM character_inventory v JOIN ItemInfo i ON i.row_id=v.item_row_id "
             + "WHERE v.id=? AND v.character_id=?";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
@@ -185,11 +194,38 @@ public final class EnchantService {
         if (!rs.next()) {
           throw new IllegalArgumentException("Item not owned by character: " + inventoryId);
         }
+        validateItemState(conn, inventoryId, rs.getString(9), rs.getInt(10), rs.getString(11));
         return new ItemSnap(
             rs.getLong(1), rs.getString(2), rs.getInt(3), rs.getInt(4) != 0,
             rs.getString(5).toUpperCase(Locale.ROOT), rs.getString(6).toUpperCase(Locale.ROOT),
             Math.max(1, rs.getInt(7)), rs.getString(8).toUpperCase(Locale.ROOT));
       }
+    }
+  }
+
+  private static void validateItemState(
+      Connection conn, long inventoryId, String expireTime, int tab, String inventoryTab)
+      throws SQLException {
+    if (expireTime != null && !expireTime.isBlank()) {
+      LocalDateTime parsed;
+      try {
+        parsed = FeaturePackets.parseExpire(expireTime);
+      } catch (DateTimeParseException ex) {
+        throw new IllegalArgumentException("Invalid item expiration: " + inventoryId, ex);
+      }
+      if (parsed == null || !parsed.isAfter(LocalDateTime.now())) {
+        throw new IllegalArgumentException("Item has expired: " + inventoryId);
+      }
+    }
+    if (tab < 0 || tab >= InventoryTabIndex.TAB_COUNT) {
+      throw new IllegalArgumentException("Invalid inventory tab: " + tab);
+    }
+    String normTab = inventoryTab == null ? "" : inventoryTab.trim().toUpperCase(Locale.ROOT);
+    if ("QUEST_TAB".equals(normTab) || "PENDING".equals(normTab)) {
+      throw new IllegalArgumentException("Unsupported inventory tab: " + normTab);
+    }
+    if (!normTab.isEmpty() && TradeModels.tableExists(conn, "inventory_tab_map")) {
+      EnchantWireQueries.verifyMappedTab(conn, normTab, tab);
     }
   }
 
@@ -319,40 +355,37 @@ public final class EnchantService {
     }
   }
 
-  private static EnchantEntry readEnchantEntry(ResultSet row) throws SQLException {
-    return new EnchantEntry(
-        row.getLong(1), row.getInt(2), row.getString(3), row.getString(4), row.getString(5),
-        row.getString(6), row.getString(7), row.getFloat(8), row.getFloat(9), row.getLong(10));
-  }
-
-  private static List<EnchantEntry> loadEnchants(Connection conn, long characterId, long inventoryId)
+  public static int bindMarketProductEnchants(
+      Connection conn, long characterId, long marketProductId, long inventoryId)
       throws SQLException {
-    String sql =
-        "SELECT inventory_id,slot_index,enchant_id,scroll_item_id,grade,stat_key,"
-            + "increase_type,stat_value,relative_rate,applied_at "
-            + "FROM character_item_enchants WHERE character_id=? AND inventory_id=? ORDER BY slot_index";
-    List<EnchantEntry> out = new ArrayList<>();
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setLong(1, characterId);
-      ps.setLong(2, inventoryId);
-      try (ResultSet rs = ps.executeQuery()) {
-        while (rs.next()) {
-          out.add(readEnchantEntry(rs));
-        }
-      }
+    if (characterId <= 0L || marketProductId == 0L || inventoryId <= 0L) {
+      throw new IllegalArgumentException("Invalid market enchant binding parameters");
     }
-    return List.copyOf(out);
-  }
-
-  public static void bindMarketProductEnchants(Connection conn, long marketProductId, long inventoryId)
-      throws SQLException {
     ensureSchema(conn);
-    String sql = "UPDATE character_item_enchants SET market_product_id=? WHERE inventory_id=?";
+    String sql =
+        "UPDATE character_item_enchants SET market_product_id=? "
+            + "WHERE character_id=? AND inventory_id=?";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, marketProductId);
-      ps.setLong(2, inventoryId);
-      ps.executeUpdate();
+      ps.setLong(2, characterId);
+      ps.setLong(3, inventoryId);
+      int updated = ps.executeUpdate();
+      if (updated <= 0) {
+        throw new IllegalArgumentException(
+            "No owned enchants bound for character " + characterId + " inventory " + inventoryId);
+      }
+      return updated;
     }
+  }
+
+  @Deprecated
+  public static void bindMarketProductEnchants(Connection conn, long marketProductId, long inventoryId)
+      throws SQLException {
+    long ownerId = EnchantWireQueries.resolveInventoryOwner(conn, inventoryId);
+    if (ownerId <= 0L) {
+      throw new IllegalArgumentException("Inventory item not found for market bind: " + inventoryId);
+    }
+    bindMarketProductEnchants(conn, ownerId, marketProductId, inventoryId);
   }
 
   public static Map<Integer, String> loadMarketEnchantIds(long marketProductId) {
@@ -362,81 +395,76 @@ public final class EnchantService {
     }
     try (Connection conn = current.open()) {
       ensureSchema(conn);
-      return queryMarketEnchantIds(conn, marketProductId);
+      return EnchantWireQueries.queryMarketEnchantIds(conn, marketProductId);
     } catch (SQLException ex) {
       throw new IllegalStateException(
           "Failed to load market enchant IDs for product " + marketProductId, ex);
     }
   }
 
-  private static Map<Integer, String> queryMarketEnchantIds(Connection conn, long marketProductId)
-      throws SQLException {
-    String sql = "SELECT slot_index,enchant_id FROM character_item_enchants WHERE market_product_id=? ORDER BY slot_index";
-    Map<Integer, String> out = new LinkedHashMap<>();
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setLong(1, marketProductId);
-      try (ResultSet rs = ps.executeQuery()) {
-        while (rs.next()) {
-          out.put(rs.getInt(1), rs.getString(2));
-        }
-      }
-    }
-    return Map.copyOf(out);
+  public static List<Map<String, Object>> toWireEnchants(List<EnchantEntry> entries) {
+    return EnchantWireQueries.toWireEnchants(entries);
   }
 
-  public static List<Map<String, Object>> toWireEnchants(List<EnchantEntry> entries) {
-    if (entries == null || entries.isEmpty()) {
+  public static List<Map<String, Object>> loadWireEnchants(
+      Connection conn, long characterId, long inventoryId) throws SQLException {
+    if (conn == null || characterId <= 0L || inventoryId <= 0L
+        || !TradeModels.tableExists(conn, "character_item_enchants")) {
       return List.of();
     }
-    List<Map<String, Object>> wireList = new ArrayList<>(entries.size());
-    for (EnchantEntry e : entries) {
-      Map<String, Object> statusNode = new LinkedHashMap<>();
-      statusNode.put("Id", e.statKey());
-      statusNode.put("IncreaseType", e.increaseType());
-      statusNode.put("Value", e.statValue());
-      statusNode.put("RelativeRate", e.relativeRate());
-      Map<String, Object> enchantData = new LinkedHashMap<>();
-      enchantData.put("Id", e.enchantId());
-      enchantData.put("Statuses", List.of(Map.of("Value", statusNode)));
-      enchantData.put("EventOptions", List.of());
-      Map<String, Object> mapEntry = new LinkedHashMap<>();
-      mapEntry.put("Key", Integer.toUnsignedLong(e.slotIndex()));
-      mapEntry.put("Value", enchantData);
-      wireList.add(mapEntry);
-    }
-    return List.copyOf(wireList);
+    return toWireEnchants(EnchantWireQueries.loadEnchants(conn, characterId, inventoryId));
   }
 
+  public static List<Map<String, Object>> loadWireEnchants(long characterId, long inventoryId) {
+    Database current = defaultDatabase;
+    if (current == null || characterId <= 0L || inventoryId <= 0L) {
+      return List.of();
+    }
+    try (Connection conn = current.open()) {
+      return loadWireEnchants(conn, characterId, inventoryId);
+    } catch (SQLException ex) {
+      throw new IllegalStateException(
+          "Failed to load enchants for character " + characterId + " item " + inventoryId, ex);
+    }
+  }
+
+  public static List<Map<String, Object>> loadWireEnchantsByInventoryId(long inventoryId) {
+    Database current = defaultDatabase;
+    if (current == null || inventoryId <= 0L) {
+      return List.of();
+    }
+    try (Connection conn = current.open()) {
+      if (!TradeModels.tableExists(conn, "character_item_enchants")) {
+        return List.of();
+      }
+      return EnchantWireQueries.queryWireEnchantsByInventoryId(conn, inventoryId);
+    } catch (SQLException ex) {
+      throw new IllegalStateException("Failed to load enchants for inventory " + inventoryId, ex);
+    }
+  }
+
+  public static List<Map<String, Object>> loadWireEnchantsBySerial(long characterId, long itemSerial) {
+    return characterId <= 0L ? List.of() : loadWireBySerialInternal(characterId, itemSerial);
+  }
+
+  @Deprecated
   public static List<Map<String, Object>> loadWireEnchantsBySerial(long itemSerial) {
+    return loadWireBySerialInternal(0L, itemSerial);
+  }
+
+  private static List<Map<String, Object>> loadWireBySerialInternal(long characterId, long itemSerial) {
     Database current = defaultDatabase;
     if (current == null || itemSerial <= 0L) {
       return List.of();
     }
     try (Connection conn = current.open()) {
-      ensureSchema(conn);
-      return queryWireEnchantsBySerial(conn, itemSerial);
+      if (!TradeModels.tableExists(conn, "character_item_enchants")) {
+        return List.of();
+      }
+      return EnchantWireQueries.queryWireEnchantsBySerial(conn, characterId, itemSerial);
     } catch (SQLException ex) {
       throw new IllegalStateException("Failed to load enchants for item serial " + itemSerial, ex);
     }
-  }
-
-  private static List<Map<String, Object>> queryWireEnchantsBySerial(Connection conn, long serial)
-      throws SQLException {
-    String sql =
-        "SELECT e.inventory_id,e.slot_index,e.enchant_id,e.scroll_item_id,e.grade,e.stat_key,"
-            + "e.increase_type,e.stat_value,e.relative_rate,e.applied_at "
-            + "FROM character_item_enchants e JOIN character_inventory v ON v.id=e.inventory_id "
-            + "WHERE v.item_serial=? ORDER BY e.slot_index";
-    List<EnchantEntry> out = new ArrayList<>();
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setLong(1, serial);
-      try (ResultSet rs = ps.executeQuery()) {
-        while (rs.next()) {
-          out.add(readEnchantEntry(rs));
-        }
-      }
-    }
-    return toWireEnchants(out);
   }
 
 }
