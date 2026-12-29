@@ -10,12 +10,19 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
+import org.jfzr.economy.BankLedgerRows.ExtAttrRow;
 import org.jfzr.economy.BankService.BankItem;
 import org.jfzr.economy.BankService.MoveResult;
 import org.jfzr.economy.zenith.StockIdentity;
 import org.jfzr.feature.FeatureDb;
 import org.jfzr.util.SlotKey;
+import static org.jfzr.economy.BankLedgerRows.deleteEquipmentExtAttrs;
 import static org.jfzr.economy.BankLedgerRows.findSlot;
+import static org.jfzr.economy.BankLedgerRows.hasBankExtAttrs;
+import static org.jfzr.economy.BankLedgerRows.readBankExtAttrs;
+import static org.jfzr.economy.BankLedgerRows.readEquipmentExtAttrs;
+import static org.jfzr.economy.BankLedgerRows.restoreBankExtAttrsToEquipment;
+import static org.jfzr.economy.BankLedgerRows.writeBankExtAttrs;
 
 final class BankItemTransfers {
   private BankItemTransfers() {}
@@ -208,6 +215,7 @@ final class BankItemTransfers {
 
   static BankItem depositIntoSlot(
       Connection connection,
+      long characterId,
       long owner,
       int toCategory,
       int toPage,
@@ -219,7 +227,12 @@ final class BankItemTransfers {
     FeatureDb.InvRow bagBefore = deposit.bag();
     int enh = deposit.enhancement();
     boolean hasStatus = hasEquipmentStatus(connection, bagBefore.id());
+    List<ExtAttrRow> extAttrs = readEquipmentExtAttrs(connection, characterId, bagBefore.id());
+    boolean hasExtAttrs = !extAttrs.isEmpty();
     if (existing == null) {
+      if (count < bagBefore.count() && (hasStatus || hasExtAttrs)) {
+        throw new IllegalArgumentException("Partial deposit unsupported for customized item");
+      }
       requireAffected(
           EconomyTransaction.change(
               connection,
@@ -241,9 +254,15 @@ final class BankItemTransfers {
       if (hasStatus) {
         copyEquipmentStatusToBank(connection, bagBefore.id(), stored.id());
       }
+      if (hasExtAttrs) {
+        writeBankExtAttrs(connection, stored.id(), extAttrs);
+      }
       return stored;
     }
-    if (hasStatus || hasBankStatus(connection, existing.id())) {
+    if (hasStatus
+        || hasBankStatus(connection, existing.id())
+        || hasExtAttrs
+        || hasBankExtAttrs(connection, existing.id())) {
       throw new IllegalArgumentException("Destination bank slot occupied");
     }
     int merged =
@@ -278,6 +297,7 @@ final class BankItemTransfers {
             "DELETE FROM equipment_instance_status WHERE instance_id=?",
             bagBefore.id());
       }
+      deleteEquipmentExtAttrs(connection, characterId, bagBefore.id());
     } else {
       int left = bagBefore.count() - count;
       requireAffected(
@@ -316,11 +336,18 @@ final class BankItemTransfers {
       int toSlot,
       int count)
       throws SQLException {
+    boolean srcCustomized =
+        hasBankStatus(connection, src.id()) || hasBankExtAttrs(connection, src.id());
     if (destExisting == null) {
+      if (count < src.stackCount() && srcCustomized) {
+        throw new IllegalArgumentException("Partial withdrawal unsupported for customized item");
+      }
       return insertWithdrawnItem(connection, characterId, src, toTab, toSlot, count);
     }
     FeatureDb.InvRow destBag = destExisting.bag();
-    if (hasBankStatus(connection, src.id()) || hasEquipmentStatus(connection, destBag.id())) {
+    if (srcCustomized
+        || hasEquipmentStatus(connection, destBag.id())
+        || !readEquipmentExtAttrs(connection, characterId, destBag.id()).isEmpty()) {
       throw new IllegalArgumentException("Destination bag slot occupied");
     }
     int merged =
@@ -397,6 +424,7 @@ final class BankItemTransfers {
     }
     long insertedId = EconomyTransaction.lastId(connection);
     restoreBankStatusToEquipment(connection, src.id(), insertedId);
+    restoreBankExtAttrsToEquipment(connection, src.id(), characterId, insertedId);
     return new FeatureDb.InvRow(
         insertedId,
         toSlot,
@@ -442,6 +470,9 @@ final class BankItemTransfers {
       requireAffected(moved, 1);
       return new MoveResult(source, null, null, to.read(connection));
     }
+    if (hasBankStatus(connection, source.id()) || hasBankExtAttrs(connection, source.id())) {
+      throw new IllegalArgumentException("Partial move unsupported for customized item");
+    }
     int left = EconomyTransaction.change(connection,
         "UPDATE p8_bank_item SET stack_count=? WHERE id=?", source.stackCount() - count, source.id());
     requireAffected(left, 1);
@@ -456,6 +487,8 @@ final class BankItemTransfers {
     }
     List<StatusRow> sourceStatus = readBankStatus(connection, source.id());
     List<StatusRow> targetStatus = readBankStatus(connection, target.id());
+    List<ExtAttrRow> sourceExtAttrs = readBankExtAttrs(connection, source.id());
+    List<ExtAttrRow> targetExtAttrs = readBankExtAttrs(connection, target.id());
     // Slots are unique and must stay in range, so swap both snapshots inside this transaction.
     int cleared = EconomyTransaction.change(connection,
         "DELETE FROM p8_bank_item WHERE id IN (?,?)", source.id(), target.id());
@@ -466,6 +499,8 @@ final class BankItemTransfers {
     BankItem toAfter = to.read(connection);
     writeBankStatus(connection, toAfter.id(), sourceStatus);
     writeBankStatus(connection, fromAfter.id(), targetStatus);
+    writeBankExtAttrs(connection, toAfter.id(), sourceExtAttrs);
+    writeBankExtAttrs(connection, fromAfter.id(), targetExtAttrs);
     return new MoveResult(source, fromAfter, target, toAfter);
   }
 
