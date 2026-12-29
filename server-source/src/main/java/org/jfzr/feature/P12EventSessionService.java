@@ -237,7 +237,8 @@ public final class P12EventSessionService {
     if (handleEventGachaAndMinigames(stateDao, characterId, opcode, packet, overrides)) {
       return;
     }
-    stateDao.incrementEventProgress(characterId, "event_" + Integer.toHexString(opcode), 1);
+    throw new BusinessRejectionException(
+        "unregistered event opcode: 0x" + Integer.toHexString(opcode));
   }
 
   private static boolean handleEventAttendanceAndBingo(
@@ -320,6 +321,15 @@ public final class P12EventSessionService {
       return true;
     }
     return false;
+  }
+
+  private static String minigameDailyKey(int opcode) {
+    return switch (opcode) {
+      case OP_EVENT_PAPER_AIRPLANE -> "paper_airplane";
+      case OP_EVENT_KEYPUSH_START -> "keypush_start";
+      case OP_EVENT_KEYPUSH_REWARD -> "keypush_reward";
+      default -> "event_building";
+    };
   }
 
   private static boolean verifySecondPassword(

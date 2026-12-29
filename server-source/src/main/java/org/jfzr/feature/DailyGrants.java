@@ -71,7 +71,7 @@ public final class DailyGrants {
     return ZonedDateTime.now(ZONE).toLocalDateTime();
   }
 
-  static LocalDate businessDay(LocalDateTime stamp) {
+  public static LocalDate businessDay(LocalDateTime stamp) {
     LocalDate date = stamp.toLocalDate();
     return stamp.toLocalTime().isBefore(CUT) ? date.minusDays(1) : date;
   }
