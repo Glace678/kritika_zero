@@ -55,6 +55,12 @@ final class StageLifecycleRouter {
 
   static void onStageEnterMid(GameHandler game, Session clientSession, Packet packet) {
     StartStagePacket.Result request = StartStagePacket.parse(packet.body());
+    if (request != null
+        && !request.restart()
+        && clientSession.stageRoom().combat().hasTower()
+        && request.handle() == org.jfzr.protocol.ItemHash.of(org.jfzr.combat.ChaosTower.ID)) {
+      return;
+    }
     DungeonEntry.authorize(
         game.ctx,
         clientSession,
@@ -77,7 +83,8 @@ final class StageLifecycleRouter {
                       java.util.concurrent.ThreadLocalRandom.current())
                   : null;
           RoleIdentityFrames.sendEnter151IfPending(game, clientSession);
-          boolean reset = prepareStageEntry(game, clientSession, currentStage, request, route);
+          boolean reset = prepareStageEntry(
+              game, clientSession, currentStage, request, route, accepted.entryRecorded());
           if (reset) {
             String previousRunId = clientSession.dungeonRunId();
             long previousCharacterId = clientSession.characterId();
@@ -137,7 +144,8 @@ final class StageLifecycleRouter {
       Session clientSession,
       StageLicenseDao.Stage currentStage,
       StartStagePacket.Result request,
-      org.jfzr.combat.ChaosTower route) {
+      org.jfzr.combat.ChaosTower route,
+      boolean entryRecorded) {
     boolean firstEntry = request.firstEntry();
     boolean tutorialASent = clientSession.tutorialASent();
     boolean previousVillage = clientSession.villageEntry();
@@ -156,7 +164,8 @@ final class StageLifecycleRouter {
         tutorialASent && !previousVillage && !Objects.equals(previousStage, currentStage.id()));
     boolean dungeonReentry =
         !targetVillage && (wasInDungeon || previousDifficulty != request.difficulty());
-    if (!targetVillage
+    if (!entryRecorded
+        && !targetVillage
         && (leavingVillage
             || firstEntry
             || request.restart()

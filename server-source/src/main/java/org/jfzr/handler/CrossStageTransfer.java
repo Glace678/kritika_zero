@@ -83,6 +83,7 @@ final class CrossStageTransfer {
     if (difficulty == null || difficulty.isBlank()) {
       difficulty = "NORMAL";
     }
+    boolean entryRecorded = false;
     if (!DungeonEntry.allowCrossStage(
         game.ctx, session, destination.stageId(), session.dungeonDifficulty(), difficulty, toVillage)) {
       return;
@@ -92,7 +93,19 @@ final class CrossStageTransfer {
           session.characterId(), destination.stageId());
       return;
     }
-    if (!persistCrossStageTransition(game, session, fromStage, fromSector, fromGate, destination, toVillage, difficulty)) {
+    if (!toVillage && session.characterId() > 0) {
+      DungeonEntry.Consumption consumption = DungeonEntry.authorizeCrossStage(
+          game.ctx, session, destination.stageId(), difficulty, fromStage);
+      if (consumption == null) {
+        log.warn("[Game] Cross-stage warp denied (resource gate): char={} target={} diff={}",
+            session.characterId(), destination.stageId(), difficulty);
+        return;
+      }
+      entryRecorded = consumption.entryRecorded();
+    }
+    }
+    if (!persistCrossStageTransition(
+        game, session, fromStage, fromSector, fromGate, destination, toVillage, difficulty, entryRecorded)) {
       return;
     }
     applyCrossStageSessionState(game, session, destination, target, toVillage);
@@ -156,7 +169,8 @@ final class CrossStageTransfer {
 
   private static boolean persistCrossStageTransition(
       GameHandler game, Session session, String fromStage, String fromSector,
-      String fromGate, StageInfoDao.Destination dest, boolean toVillage, String difficulty) {
+      String fromGate, StageInfoDao.Destination dest, boolean toVillage, String difficulty,
+      boolean entryRecorded) {
     long charId = session.characterId();
     if (charId <= 0L) {
       return false;
@@ -187,7 +201,7 @@ final class CrossStageTransfer {
       }
       if (toVillage) {
         game.ctx.progress().recordVillageEnter(charId, dest.stageId(), false);
-      } else {
+      } else if (!entryRecorded) {
         StageLicenseDao.ReturnPoint returnPoint = session.villageEntry() ? VillageReturnSync.departure(session) : null;
         String originVillage = session.villageEntry() ? fromStage : null;
         game.ctx.stageLicenses().recordEntry(charId, dest.stageId(), difficulty, originVillage, returnPoint);

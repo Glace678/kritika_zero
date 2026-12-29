@@ -78,12 +78,15 @@ public final class StageBusinessFrames {
 
   public Packet start(Session clientSession, StartStagePacket.Result result) {
     if (result != null && result.handle() == ItemHash.of(stage(clientSession))) {
+      boolean intrusion = accepted != null ? accepted.verifiedIntrusionItem() : result.intrusionItem();
+      int mazeStep = accepted != null ? accepted.verifiedMazeStep() : result.parallelMazeStep();
+      int affixLevel = accepted != null ? accepted.verifiedAffixLevel() : result.affixLevel();
       return this.start(
           clientSession,
           result.restart(),
-          result.intrusionItem(),
-          result.parallelMazeStep(),
-          result.affixLevel(),
+          intrusion,
+          mazeStep,
+          affixLevel,
           result);
     } else {
       throw new IllegalArgumentException("Start request does not match the selected stage");
@@ -314,7 +317,7 @@ public final class StageBusinessFrames {
 
   public Packet miscs(Session session) { return notices.miscs(session); }
 
-  public Packet loadEnd(Session session) { return notices.loadEnd(session); }
+  public Packet loadEnd(Session session) { return notices.loadEnd(session, accepted); }
 
   public List<Packet> questTail(Session session) { return notices.questTail(session); }
 

@@ -7,22 +7,58 @@ package org.jfzr.game;
 
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.time.LocalDate;
+import java.util.Collections;
+import java.util.Map;
+import java.util.WeakHashMap;
 import java.util.function.Consumer;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.StageLicenseDao;
 import org.jfzr.protocol.ItemHash;
+import org.jfzr.data.dao.VipEffectsDao;
+import org.jfzr.feature.DailyGrants;
+import org.jfzr.feature.SoloEndgamePolicy;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.protocol.StageLicenseCodec;
 import org.jfzr.protocol.StartStagePacket;
 import org.jfzr.session.Session;
+import org.jfzr.world.stage.ParallelMazeRules;
+import org.jfzr.world.stage.StageEntryResourceTxn;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 public final class DungeonEntry {
   private static final Logger log = LoggerFactory.getLogger(DungeonEntry.class);
+  private static final Map<Session, EntryReceipt> RECEIPTS =
+      Collections.synchronizedMap(new WeakHashMap<>());
 
   private DungeonEntry() {}
+
+  public record Consumption(
+      boolean usedFatigueTicket,
+      boolean usedPlayCountTicket,
+      int remainingDailyCount,
+      String ticketId,
+      boolean entryRecorded,
+      boolean dailyLimited) {
+    static final Consumption NONE = new Consumption(false, false, 0, "", false, false);
+  }
+
+  private record EntryReceipt(int characterId, String stageId, Consumption consumption) {}
+
+  static Consumption latestConsumption(Session session, String stageId) {
+    if (session == null || session.characterId() <= 0 || stageId == null) {
+      return null;
+    }
+    EntryReceipt receipt = RECEIPTS.get(session);
+    if (receipt == null
+        || receipt.characterId() != session.characterId()
+        || !stageId.equals(receipt.stageId())) {
+      return null;
+    }
+    return receipt.consumption();
+  }
 
   public static StageLicenseDao.Stage authorize(
       GameContext gameContext, Session clientSession, StartStagePacket.Result inputResult) {
@@ -61,6 +97,9 @@ public final class DungeonEntry {
     if (!inRange(stage.enterLevels(), character.level())) {
       return reject(gameContext, clientSession, character, 15, "outside configured entry level range");
     }
+    if (isRandomSectorStage(gameContext, stage.id())) {
+      return reject(gameContext, clientSession, character, 15, "random-sector stage requires route plan");
+    }
     var pose = practiceEntry(gameContext, clientSession, inputResult, character, stage.id(), difficulty);
     if (pose == null && !hasEntry(gameContext, stage.id(), inputResult.difficulty())) {
       return reject(gameContext, clientSession, character, 15,
@@ -71,8 +110,56 @@ public final class DungeonEntry {
       return reject(gameContext, clientSession, character, StageLicenseCodec.BLOCK_STAGE,
           "random-sector stage requires persisted route plan");
     }
+
+    var mazeCheck = verifyMaze(gameContext, clientSession, character, stage.id(), inputResult);
+    if (!mazeCheck.allowed()) {
+      return reject(gameContext, clientSession, character, 15, mazeCheck.reason());
+    }
+    String originVillage = clientSession.villageEntry() ? clientSession.currentStage() : null;
+    StageLicenseDao.ReturnPoint returnPoint =
+        clientSession.villageEntry() ? VillageReturnSync.departure(clientSession) : null;
+    Consumption consumption = consumeResources(
+        gameContext, clientSession, character, stage.id(), difficulty, originVillage, returnPoint, mazeCheck);
+    if (consumption == null) {
+      return reject(gameContext, clientSession, character, 15, "insufficient entry resources");
+    }
     logAuthorization(character, inputResult, stage, difficulty);
-    return deliver(gameContext, clientSession, inputResult, accepted, character, stage, difficulty, pose);
+    return deliver(
+        gameContext, clientSession, inputResult, accepted, character, stage, difficulty, pose, mazeCheck, consumption);
+  }
+
+  public static Consumption authorizeCrossStage(
+      GameContext gameContext,
+      Session clientSession,
+      String stageId,
+      String difficulty,
+      String fromStage) {
+    CharacterDao.Character character = clientSession.characterId() > 0
+        ? gameContext.characters().findById(clientSession.characterId()) : null;
+    if (character == null || stageId == null || stageId.isBlank()) {
+      reject(gameContext, clientSession, character, 15, "invalid cross-stage request");
+      return null;
+    }
+    if (isRandomSectorStage(gameContext, stageId)) {
+      reject(gameContext, clientSession, character, 15, "random-sector stage requires route plan");
+      return null;
+    }
+    var maze = gameContext.stageInfos().catalog().references().maze();
+    var mazeCheck = ParallelMazeRules.verifyEntry(maze, stageId, 0, 0, false, 0L);
+    if (!mazeCheck.allowed()) {
+      reject(gameContext, clientSession, character, 15, mazeCheck.reason());
+      return null;
+    }
+    String originVillage = clientSession.villageEntry() ? fromStage : null;
+    StageLicenseDao.ReturnPoint returnPoint =
+        clientSession.villageEntry() ? VillageReturnSync.departure(clientSession) : null;
+    Consumption consumption = consumeResources(
+        gameContext, clientSession, character, stageId, difficulty, originVillage, returnPoint, mazeCheck);
+    if (consumption == null) {
+      reject(gameContext, clientSession, character, 15, "insufficient cross-stage entry resources");
+      return null;
+    }
+    return consumption;
   }
 
   private static StageLicenseDao.Stage reject(GameContext game, Session player,
@@ -92,7 +179,8 @@ public final class DungeonEntry {
       game.sendPacket(player, new Packet(1293, StageLicenseCodec.failure(character.name(), 9)));
       return null;
     }
-    return deliver(game, player, request, accepted, character, stage, difficulty, null);
+    var nonMaze = new ParallelMazeRules.EntryCheck(true, "village", null, 0, 0, false);
+    return deliver(game, player, request, accepted, character, stage, difficulty, null, nonMaze, Consumption.NONE);
   }
 
   public static boolean allowCrossStage(
@@ -187,11 +275,14 @@ public final class DungeonEntry {
       CharacterDao.Character character,
       StageLicenseDao.Stage stage,
       String difficulty,
-      VerifiedPracticeEntry.Pose pose) {
+      VerifiedPracticeEntry.Pose pose,
+      ParallelMazeRules.EntryCheck mazeCheck,
+      Consumption consumption) {
     if (accepted == null) {
       return stage;
     }
-    var frame = new FrameInput(context, session, request, character, stage, difficulty, pose);
+    var frame = new FrameInput(
+        context, session, request, character, stage, difficulty, pose, mazeCheck, consumption);
     try {
       accepted.accept(frame);
     } finally {
@@ -212,12 +303,16 @@ public final class DungeonEntry {
     private final int level;
     private final String difficulty;
     private final VerifiedPracticeEntry.Pose practicePose;
+    private final int verifiedMazeStep;
+    private final int verifiedAffixLevel;
+    private final boolean verifiedIntrusionItem;
+    private final Consumption consumption;
     private boolean active = true;
 
     private FrameInput(
         GameContext context, Session owner, StartStagePacket.Result request,
         CharacterDao.Character character, StageLicenseDao.Stage destination, String difficulty,
-        VerifiedPracticeEntry.Pose pose) {
+        VerifiedPracticeEntry.Pose pose, ParallelMazeRules.EntryCheck mazeCheck, Consumption consumption) {
       this.context = context;
       this.owner = owner;
       this.request = request;
@@ -228,6 +323,10 @@ public final class DungeonEntry {
       this.level = character.level();
       this.difficulty = difficulty;
       this.practicePose = pose;
+      this.verifiedMazeStep = mazeCheck.verifiedStep();
+      this.verifiedAffixLevel = mazeCheck.verifiedAffixLevel();
+      this.verifiedIntrusionItem = mazeCheck.verifiedIntrusionItem();
+      this.consumption = consumption;
     }
 
     public void bindPractice(GameContext game, Session player, StartStagePacket.Result packet) {
@@ -237,9 +336,12 @@ public final class DungeonEntry {
       }
     }
 
-    public StageLicenseDao.Stage stage() {
-      return destination;
-    }
+    public StageLicenseDao.Stage stage() { return destination; }
+    public boolean entryRecorded() { return consumption.entryRecorded(); }
+    public Consumption consumption() { return consumption; }
+    int verifiedMazeStep() { return verifiedMazeStep; }
+    int verifiedAffixLevel() { return verifiedAffixLevel; }
+    boolean verifiedIntrusionItem() { return verifiedIntrusionItem; }
 
     void check(GameContext game, Session player, StartStagePacket.Result packet) {
       if (Thread.currentThread() != worker || !active || game != context || player != owner
@@ -253,13 +355,92 @@ public final class DungeonEntry {
       }
     }
 
-    int level() {
-      return level;
-    }
+    int level() { return level; }
+    String difficulty() { return difficulty; }
+  }
 
-    String difficulty() {
-      return difficulty;
+  private static ParallelMazeRules.EntryCheck verifyMaze(
+      GameContext game, Session session, CharacterDao.Character character,
+      String stageId, StartStagePacket.Result request) {
+    var maze = game.stageInfos().catalog().references().maze();
+    long combatPower = 0L;
+    if (maze != null && maze.id().equals(stageId)) {
+      combatPower = serverCombatPower(game, session, character);
     }
+    return ParallelMazeRules.verifyEntry(
+        maze, stageId, request.parallelMazeStep(), request.affixLevel(), request.intrusionItem(), combatPower);
+  }
+
+  private static long serverCombatPower(
+      GameContext game, Session session, CharacterDao.Character character) {
+    try {
+      Map<String, Double> stats = session.actorStatusValues();
+      String classCode = game.classCodeOf(character.classId());
+      if (stats == null || stats.isEmpty()) {
+        var snapshot = game.equipment().snapshot(character.id());
+        stats = game.playerStatuses().calculate(classCode, character.level(), snapshot).values();
+      }
+      float power = new StageCombatPowerCalculator(game.database())
+          .calculate(classCode, character.level(), stats);
+      return Float.isFinite(power) && power >= 0.0F ? (long) power : 0L;
+    } catch (RuntimeException failure) {
+      log.warn("[dungeon-entry] combat power calculation failed char={}: {}", character.id(), failure.getMessage());
+      return 0L;
+    }
+  }
+
+  private static Consumption consumeResources(
+      GameContext game, Session session, CharacterDao.Character character, String stageId,
+      String difficulty, String originVillage, StageLicenseDao.ReturnPoint returnPoint,
+      ParallelMazeRules.EntryCheck mazeCheck) {
+    var db = game.database();
+    boolean enforceFatigue = !db.solo().enabled() || StageEntryResourceTxn.enforceFatigueInSolo(game.stageInfos());
+    int fatigueCost = enforceFatigue ? StageEntryResourceTxn.fatigueCostForStage(game.stageInfos(), stageId) : 0;
+    int maxDaily = maxDailyPlayCount(game, stageId);
+    var maze = game.stageInfos().catalog().references().maze();
+    SoloEndgamePolicy.Mode endgameMode = db.solo().enabled()
+        ? SoloEndgamePolicy.modeForStage(stageId, maze == null ? null : maze.id()) : null;
+    if (fatigueCost <= 0 && maxDaily <= 0 && endgameMode == null && mazeCheck.step() == null) {
+      RECEIPTS.put(session, new EntryReceipt((int) character.id(), stageId, Consumption.NONE));
+      return Consumption.NONE;
+    }
+    VipEffectsDao.Active vip = fatigueCost > 0
+        ? new VipEffectsDao(db).activeForCharacter(character.id()) : null;
+    LocalDate day = DailyGrants.businessDay();
+    var req = new StageEntryResourceTxn.Request(
+        character.id(), stageId, difficulty, originVillage, returnPoint, day, fatigueCost, vip,
+        maxDaily, endgameMode, game.config().effectiveResourceRoot(), maze, mazeCheck);
+    try {
+      var out = StageEntryResourceTxn.execute(db, game.stageInfos(), req);
+      if (out == null) {
+        return null;
+      }
+      var summary = new Consumption(
+          out.usedFatigueTicket(), out.usedPlayCountTicket(), out.remainingDailyCount(),
+          out.ticketId(), out.entryRecorded(), out.dailyLimited());
+      RECEIPTS.put(session, new EntryReceipt((int) character.id(), stageId, summary));
+      return summary;
+    } catch (SQLException | IllegalArgumentException | IllegalStateException failure) {
+      log.warn("[dungeon-entry] resource transaction rejected char={} stage={}: {}",
+          character.id(), stageId, failure.getMessage());
+      return null;
+    }
+  }
+
+  private static int maxDailyPlayCount(GameContext game, String stageId) {
+    StageEntryIndex index = game.stageEntryIndex();
+    String raw = index != null ? index.lookup(stageId).dailyLimit()
+        : StageEntryResourceTxn.readStageColumn(game.database(), "MaxDailyPlayCount", stageId);
+    return StageEntryResourceTxn.parsePositiveInt(raw);
+  }
+
+  private static boolean isRandomSectorStage(GameContext game, String stageId) {
+    StageEntryIndex index = game.stageEntryIndex();
+    if (index != null) {
+      return index.lookup(stageId).randomSectors();
+    }
+    return Boolean.parseBoolean(
+        StageEntryResourceTxn.readStageColumn(game.database(), "RandomSector_Enable", stageId));
   }
 
   private static void logAuthorization(
