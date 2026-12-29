@@ -8,7 +8,11 @@ package org.jfzr.admin;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -21,6 +25,9 @@ public final class SqliteBatchCloseRegression {
     checkSavepoint(folder);
     checkTwoClosers(folder);
     checkCallback(folder);
+    checkWriterRecovery(folder);
+    checkBusyRetry(folder);
+    checkShutdownDrainAndClosedSubmit(folder);
     Path file = folder.resolve("batch-owner-shutdown.db");
     try (Database db = new Database(file.toString())) {
       checkResources(db);
@@ -36,6 +43,9 @@ public final class SqliteBatchCloseRegression {
       case "savepoint" -> checkSavepoint(folder);
       case "close" -> checkTwoClosers(folder);
       case "callback" -> checkCallback(folder);
+      case "recovery" -> checkWriterRecovery(folder);
+      case "busy" -> checkBusyRetry(folder);
+      case "drain" -> checkShutdownDrainAndClosedSubmit(folder);
       case "all" -> check(folder);
       default -> throw new IllegalArgumentException(args[1]);
     }
@@ -311,6 +321,148 @@ public final class SqliteBatchCloseRegression {
         || !interrupted.get() || !writer.isClosed() || !reader.isClosed()) {
       throw new AssertionError("interrupted close did not drain and release its owned connections",
           problem.get());
+    }
+  }
+
+  private static void checkWriterRecovery(Path folder) throws Exception {
+    Path path = folder.resolve("batch-writer-recovery.db");
+    try (Database db = new Database(path.toString());
+        var engine = new SqliteWriteBatchEngine(db, 5, 1)) {
+      engine.write(true, link -> execute(link, "CREATE TABLE recovered(value INTEGER)"));
+      Connection firstWriter = engine.write(true, link -> link);
+      firstWriter.close();
+      engine.write(true, link -> execute(link, "INSERT INTO recovered VALUES(1)"));
+      Connection dirtyWriter = engine.write(true, link -> link);
+      if (dirtyWriter == firstWriter) {
+        throw new AssertionError("closed writer was not replaced");
+      }
+      execute(dirtyWriter, "BEGIN IMMEDIATE");
+      Throwable dirtyFailure = failure(engine.submit(true,
+          link -> execute(link, "INSERT INTO recovered VALUES(2)")));
+      if (dirtyFailure == null) {
+        throw new AssertionError("expected dirty transaction failure");
+      }
+      engine.write(true, link -> execute(link, "INSERT INTO recovered VALUES(3)"));
+      if (!dirtyWriter.isClosed()) {
+        throw new AssertionError("dirty writer connection was not retired");
+      }
+      if (engine.read(link -> scalar(link, "SELECT sum(value) FROM recovered")) != 4) {
+        throw new AssertionError("writer recovery lost or duplicated writes");
+      }
+    } finally {
+      Files.deleteIfExists(path);
+    }
+    System.out.println("WAL_WRITER_RECOVERY closed and dirty-transaction writer rebuilt cleanly");
+  }
+
+  private static void checkBusyRetry(Path folder) throws Exception {
+    Path path = folder.resolve("batch-busy-retry.db");
+    try (Database db = new Database(path.toString());
+        var engine = new SqliteWriteBatchEngine(db, 10, 1)) {
+      engine.write(true, link -> execute(link, "CREATE TABLE busy_items(value INTEGER)"));
+      engine.write(true, link -> execute(link, "PRAGMA busy_timeout=0"));
+      var unlockError = new AtomicReference<Exception>();
+      try (Connection blocker = db.open()) {
+        execute(blocker, "BEGIN IMMEDIATE");
+        Thread releaser = Thread.ofPlatform().name("test-busy-releaser").start(() -> {
+          try {
+            Thread.sleep(60);
+            execute(blocker, "ROLLBACK");
+          } catch (Exception failure) {
+            unlockError.set(failure);
+          }
+        });
+        List<CompletableFuture<Integer>> futures = new ArrayList<>();
+        for (int i = 0; i < 7; i++) {
+          int value = i + 1;
+          futures.add(engine.submit(false, link -> execute(link, "INSERT INTO busy_items VALUES(" + value + ")")));
+        }
+        futures.add(engine.submit(true, link -> execute(link, "INSERT INTO busy_items VALUES(8)")));
+        for (CompletableFuture<Integer> future : futures) {
+          future.get(5, TimeUnit.SECONDS);
+        }
+        releaser.join(5000);
+        if (releaser.isAlive() || unlockError.get() != null) {
+          throw new AssertionError("busy lock releaser failed", unlockError.get());
+        }
+      }
+      if (engine.errors() != 0 || engine.read(link -> scalar(link, "SELECT count(*) FROM busy_items")) != 8) {
+        throw new AssertionError("transient SQLITE_BUSY retry failed or dropped batch items");
+      }
+    } finally {
+      Files.deleteIfExists(path);
+    }
+    System.out.println("WAL_BUSY_RETRY transient SQLITE_BUSY recovered without failing batch");
+  }
+
+  private static void checkShutdownDrainAndClosedSubmit(Path folder) throws Exception {
+    Path path = folder.resolve("batch-shutdown-drain.db");
+    try (Database db = new Database(path.toString())) {
+      var engine = new SqliteWriteBatchEngine(db, 10, 1);
+      long commitsAfterDrain;
+      try {
+        engine.write(true, link -> execute(link, "CREATE TABLE drained(value INTEGER)"));
+        var started = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var holding = engine.submit(true, link -> {
+          started.countDown();
+          await(release);
+          return 0;
+        });
+        await(started);
+        List<CompletableFuture<Integer>> pending = new ArrayList<>(200);
+        for (int i = 1; i <= 200; i++) {
+          int value = i;
+          pending.add(engine.submit(false, link -> execute(link, "INSERT INTO drained VALUES(" + value + ")")));
+        }
+        var closeError = new AtomicReference<Exception>();
+        Thread closer = Thread.ofPlatform().name("test-shutdown-drain-closer").start(() -> {
+          try {
+            engine.close();
+          } catch (Exception failure) {
+            closeError.set(failure);
+          }
+        });
+        try {
+          waitUntilBlockedOrDone(closer);
+        } finally {
+          release.countDown();
+        }
+        closer.join(5000);
+        if (closer.isAlive() || closeError.get() != null) {
+          throw new AssertionError("shutdown drain close failed", closeError.get());
+        }
+        holding.get(5, TimeUnit.SECONDS);
+        for (CompletableFuture<Integer> future : pending) {
+          future.get(5, TimeUnit.SECONDS);
+        }
+        commitsAfterDrain = engine.commits();
+        if (commitsAfterDrain > 10) {
+          throw new AssertionError("shutdown drain degraded to per-item commits: " + commitsAfterDrain);
+        }
+        assertClosedSubmit(engine);
+      } finally {
+        engine.close();
+      }
+      try (Connection fresh = db.open()) {
+        if (scalar(fresh, "SELECT count(*) FROM drained") != 200) {
+          throw new AssertionError("shutdown drain did not persist all 200 writes");
+        }
+      }
+      System.out.println("WAL_SHUTDOWN_DRAIN batched drain commits=" + commitsAfterDrain
+          + " closed submit rejected cleanly");
+    } finally {
+      Files.deleteIfExists(path);
+    }
+  }
+
+  private static void assertClosedSubmit(SqliteWriteBatchEngine engine) throws Exception {
+    long errorsBefore = engine.errors();
+    Throwable closedCause = failure(engine.submit(true, link -> 1));
+    if (!(closedCause instanceof RejectedExecutionException)
+        || !"WAL batch engine closed".equals(closedCause.getMessage())
+        || engine.errors() != errorsBefore + 1) {
+      throw new AssertionError("closed submit did not report expected message or increment errors", closedCause);
     }
   }
 }
