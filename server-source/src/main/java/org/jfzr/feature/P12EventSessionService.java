@@ -323,15 +323,6 @@ public final class P12EventSessionService {
     return false;
   }
 
-  private static String minigameDailyKey(int opcode) {
-    return switch (opcode) {
-      case OP_EVENT_PAPER_AIRPLANE -> "paper_airplane";
-      case OP_EVENT_KEYPUSH_START -> "keypush_start";
-      case OP_EVENT_KEYPUSH_REWARD -> "keypush_reward";
-      default -> "event_building";
-    };
-  }
-
   private static boolean verifySecondPassword(
       P12WaveStateDao stateDao, int characterId, byte[] body) {
     return verifySecondPasswordRaw(stateDao, characterId, P12WireDecoders.tryReadWideString(body));
