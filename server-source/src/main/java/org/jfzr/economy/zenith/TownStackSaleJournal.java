@@ -1,7 +1,7 @@
-/* 【模块职责】按原商人票据为普通堆叠的部分出售与回购记金币和物品双录。
- * 【上游入口与下游输出】TownShopSync 在真实卖价及背包槽位确定后调用；钱包更新后写入统一账本。
- * 【线程模型与不变量】沿用同一 BEGIN IMMEDIATE；堆叠必须留在原实例、原槽位及原 UID。
- * 【安全修改指南】不要用行号替代原 UID；无已入账票据不补历史，也不重记单件回购。
+/* 【模块职责】按原商人票据为普通堆叠的部分及整堆出售与回购记金币和物品双录。
+ * 【上游入口与下游输出】TownShopSync 在未被保险箱接管时调用；钱包更新后写入统一账本。
+ * 【线程模型与不变量】沿用同一 BEGIN IMMEDIATE；部分出售保留原槽 UID，整堆出售核对余量为零。
+ * 【安全修改指南】不要用行号替代原 UID；无已入账票据不补历史，并与保险箱严格互斥。
  */
 
 package org.jfzr.economy.zenith;
@@ -34,27 +34,33 @@ public final class TownStackSaleJournal {
     private final Stock before;
     private final int units;
     private final long unitGold;
+    private final boolean full;
 
-    private Sale(long owner, long row, Stock before, int units, long unitGold) {
+    private Sale(long owner, long row, Stock before, int units, long unitGold, boolean full) {
       this.owner = owner;
       this.row = row;
       this.before = before;
       this.units = units;
       this.unitGold = unitGold;
+      this.full = full;
     }
 
     public void record(Connection db, long ticket, String vendor, long beforeGold, long afterGold, long dia)
         throws SQLException {
       int remaining = before.count() - units;
-      var expected = new Stock(before.item(), before.uid(), before.tab(), before.slot(), remaining);
       long proceeds = Math.multiplyExact(unitGold, units);
-      if (!expected.equals(stock(db, owner, row)) || afterGold != Math.addExact(beforeGold, proceeds)) {
-        throw new SQLException("Partial merchant sale state diverged");
+      boolean stockOk = full
+          ? remaining == 0 && stock(db, owner, row) == null
+          : remaining > 0
+              && new Stock(before.item(), before.uid(), before.tab(), before.slot(), remaining)
+                  .equals(stock(db, owner, row));
+      if (!stockOk || afterGold != Math.addExact(beforeGold, proceeds)) {
+        throw new SQLException("Merchant sale state diverged");
       }
       StockIdentity.assertStack(db, owner, before.uid(), before.item(), remaining);
       StockIdentity.assertWallet(db, owner, afterGold, dia);
       String asset = UnifiedGameLedgerRepository.item(before.item());
-      var lot = new Lot(owner, vendor, ticket, before.uid(), before.item(), units, proceeds);
+      var lot = new Lot(owner, vendor, ticket, before.uid(), before.item(), units, proceeds, full);
       verifyTicket(db, lot, row);
       var journal = new UnifiedGameLedgerRepository(db, SELL, lot.key("sell"));
       journal.consume(owner, SHOP, asset, before.uid(), units, remaining);
@@ -64,25 +70,27 @@ public final class TownStackSaleJournal {
 
   public static Sale capture(Connection db, Database database, long owner, long row,
       int count, int units, long unitGold) throws SQLException {
-    if (units >= count || !database.solo().enabled() || !UnifiedGameLedgerRepository.enabled()
-        || !StockIdentity.hasIdentityColumns(db)) {
+    if (units <= 0 || units > count || !database.solo().enabled()
+        || !UnifiedGameLedgerRepository.enabled() || !StockIdentity.hasIdentityColumns(db)) {
       return null;
     }
     var before = stock(db, owner, row);
     if (before == null || before.uid() == 0 || before.count() != count) {
-      throw new SQLException("Partial merchant sale has no canonical source UID");
+      throw new SQLException("Merchant sale has no canonical source UID");
     }
     LedgerSchema.install(db);
     if (StockIdentity.owned(db, owner, row) != before.uid()) {
-      throw new SQLException("Partial merchant sale stock ownership diverged");
+      throw new SQLException("Merchant sale stock ownership diverged");
     }
     StockIdentity.assertStack(db, owner, before.uid(), before.item(), count);
-    return new Sale(owner, row, before, units, unitGold);
+    return new Sale(owner, row, before, units, unitGold, units == count);
   }
 
-  public record Lot(long owner, String vendor, long ticket, long parent, String item, int count, long price) {
+  public record Lot(
+      long owner, String vendor, long ticket, long parent, String item, int count, long price, boolean full) {
     private String key(String action) {
-      return "town-partial:" + action + ":" + ticket + ":" + owner + ":" + vendor;
+      String prefix = full ? "town-full:" : "town-partial:";
+      return prefix + action + ":" + ticket + ":" + owner + ":" + vendor;
     }
   }
 
@@ -99,7 +107,8 @@ public final class TownStackSaleJournal {
 
     public void record(Connection connection, long row, int tab, int slot, long wallet) throws SQLException {
       var item = stock(connection, lot.owner(), row);
-      if (item == null || item.uid() == 0 || item.uid() == lot.parent() || item.count() != lot.count()
+      boolean uidOk = item != null && item.uid() != 0 && (lot.full() || item.uid() != lot.parent());
+      if (!uidOk || item.count() != lot.count()
           || !lot.item().equals(item.item()) || item.tab() != tab || item.slot() != slot
           || Math.subtractExact(gold, lot.price()) != wallet) {
         throw new SQLException("Merchant repurchase item or wallet diverged");
@@ -132,12 +141,13 @@ public final class TownStackSaleJournal {
   private static void verifyTicket(Connection db, Lot lot, long row) throws SQLException {
     long matching = scalar(db, """
         SELECT count(*) FROM track2_merchant_sale
-        WHERE id=? AND owner=? AND vendor=? AND original_instance=? AND was_full=0
+        WHERE id=? AND owner=? AND vendor=? AND original_instance=? AND was_full=?
           AND ((coalesce(serial_hi,0)<<32)|(serial_lo&4294967295))=?
           AND item_id=? AND amount=? AND sold_for=?
-        """, lot.ticket(), lot.owner(), lot.vendor(), row, lot.parent(), lot.item(), lot.count(), lot.price());
+        """, lot.ticket(), lot.owner(), lot.vendor(), row, lot.full() ? 1 : 0,
+        lot.parent(), lot.item(), lot.count(), lot.price());
     if (matching != 1) {
-      throw new SQLException("Partial merchant sale disagrees with its native ticket");
+      throw new SQLException("Merchant sale disagrees with its native ticket");
     }
   }
 

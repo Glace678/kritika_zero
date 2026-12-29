@@ -100,8 +100,8 @@ public final class TownShopSync {
         TownPurchaseJournal.record(connection,
             new TownPurchaseJournal.Receipt(id, actor.gold(), wallet, actor.dia(), units, add));
       }
-      if (sale != null && sale.partial() != null) {
-        sale.partial().record(connection, sale.ticket(), vendor, actor.gold(), wallet, actor.dia());
+      if (sale != null && sale.journal() != null) {
+        sale.journal().record(connection, sale.ticket(), vendor, actor.gold(), wallet, actor.dia());
       }
       tx.execute("COMMIT");
       return new Result(wallet, add, a, b);
@@ -228,7 +228,7 @@ public final class TownShopSync {
     return new Purchase(wallet - cost, additions, units);
   }
 
-  private record Sale(long gold, TownStackSaleJournal.Sale partial, long ticket) {}
+  private record Sale(long gold, TownStackSaleJournal.Sale journal, long ticket) {}
 
   private static Sale sellInventorySlot(
       Connection connection, Database db, long id, String vendor, int a, int b, int n, long wallet)
@@ -259,9 +259,12 @@ public final class TownShopSync {
           throw new IllegalArgumentException("Native gold bound");
         }
 
-        var partial = TownStackSaleJournal.capture(connection, db, id, instance, count, n, price);
         var intent = new MerchantRecoveryVault.SaleIntent(id, vendor, instance, n, proceeds);
         var recovery = MerchantRecoveryVault.capture(connection, db, intent);
+        TownStackSaleJournal.Sale journal =
+            recovery == null
+                ? TownStackSaleJournal.capture(connection, db, id, instance, count, n, price)
+                : null;
         long sale =
             org.jfzr.economy.BuyBackService.remember(connection, id, vendor, instance, n, price);
         if (db.solo().enabled()) {
@@ -270,7 +273,7 @@ public final class TownShopSync {
 
         updateSoldInventory(connection, id, n, instance, count);
         MerchantRecoveryVault.settle(connection, recovery, sale, wallet);
-        return new Sale(wallet, partial, sale);
+        return new Sale(wallet, journal, sale);
       }
     }
   }
