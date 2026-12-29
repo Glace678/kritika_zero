@@ -270,26 +270,59 @@ public final class MonsterLootSync {
 
     int owner = clientSession.characterId();
     if (owner <= 0 || clientSession.villageEntry() || clientSession.dungeonRunId() == null) {
-      gameContext.sendPacket(clientSession, new Packet(51373, GroundLootCodec.result(number, 2)));
+      rejectPickup(gameContext, clientSession, number, 2);
       return;
     }
-
     if (clientSession.combatPlayerHp() == 0.0) {
-      gameContext.sendPacket(clientSession, new Packet(51373, GroundLootCodec.result(number, 1)));
+      rejectPickup(gameContext, clientSession, number, 1);
+      return;
+    }
+    if (!clientSession.lootActorSent(number)) {
+      log.warn("[loot] pickup rejected unseen actor character={} serial={}", owner, number);
+      rejectPickup(gameContext, clientSession, number, 2);
+      return;
+    }
+    float[] position = clientSession.scenePosition();
+    if (!hasValidScenePosition(position)) {
+      log.warn("[loot] pickup rejected invalid scene position character={} serial={}", owner, number);
+      rejectPickup(gameContext, clientSession, number, 2);
       return;
     }
 
     MonsterLootDao.Claim claim;
     try {
       claim = new MonsterLootDao(gameContext.database())
-          .claim(owner, clientSession.dungeonRunId(), clientSession.combatSector(), number);
+          .claim(owner, clientSession.dungeonRunId(), clientSession.combatSector(), number,
+              position[0], position[1], position[2]);
     } catch (IllegalStateException failure) {
       log.warn("[loot] pickup failed character={} serial={} cause={}",
           new Object[] {clientSession.characterId(), number, failure.getMessage()});
-      gameContext.sendPacket(clientSession, new Packet(51373, GroundLootCodec.result(number, 2)));
+      rejectPickup(gameContext, clientSession, number, 2);
       return;
     }
 
+    publishPickupResult(gameContext, quests, clientSession, owner, number, claim);
+  }
+
+  private static boolean hasValidScenePosition(float[] position) {
+    return position != null
+        && position.length >= 3
+        && Float.isFinite(position[0])
+        && Float.isFinite(position[1])
+        && Float.isFinite(position[2]);
+  }
+
+  private static void rejectPickup(GameContext gameContext, Session clientSession, int number, int code) {
+    gameContext.sendPacket(clientSession, new Packet(51373, GroundLootCodec.result(number, code)));
+  }
+
+  private static void publishPickupResult(
+      GameContext gameContext,
+      QuestSync quests,
+      Session clientSession,
+      int owner,
+      int number,
+      MonsterLootDao.Claim claim) {
     for (FeatureDb.InventoryChange inventoryChange : claim.changes()) {
       gameContext.sendPacket(
           clientSession, new Packet(60812, BackpackSender.buildAcquired(inventoryChange)));

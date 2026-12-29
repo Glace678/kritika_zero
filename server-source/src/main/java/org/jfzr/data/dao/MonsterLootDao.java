@@ -48,6 +48,18 @@ public final class MonsterLootDao {
     return GroundLootClaims.claim(this, claimId, claimKey, inputClaimKey, claimIndex);
   }
 
+  public MonsterLootDao.Claim claim(
+      long claimId,
+      String claimKey,
+      String inputClaimKey,
+      int claimIndex,
+      float playerX,
+      float playerY,
+      float playerZ) {
+    return GroundLootClaims.claim(
+        this, claimId, claimKey, inputClaimKey, claimIndex, playerX, playerY, playerZ);
+  }
+
   public int purgeRun(long characterId, String runId) {
     return GroundLootPersistence.purgeRun(this.db, characterId, runId);
   }
