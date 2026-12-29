@@ -87,8 +87,7 @@ final class MailEscrow {
     for (EscrowedItemSpec spec : extracted) {
       insertAttachment(conn, mailId, spec);
     }
-    boolean plainGold = dia == 0L && quartz == 0L && extracted.isEmpty();
-    if (plainGold && gold > 0L && UnifiedGameLedgerRepository.enabled()) {
+    if (gold > 0L && UnifiedGameLedgerRepository.enabled()) {
       OrdinaryMailJournal.sent(conn, sender, recipient, mailId, (int) gold, goldAfter);
     }
     return new SendResult(mailId, goldAfter, diaAfter, quartzAfter);
