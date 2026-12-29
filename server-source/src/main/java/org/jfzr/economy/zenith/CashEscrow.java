@@ -52,6 +52,14 @@ public record CashEscrow(long order, int seller, long gold, long dia) {
     journal.transfer(escrow(), player(seller), "GOLD", 0, gold, 0, nextGold);
   }
 
+  public void cancelToMail(Connection connection, long mailId) throws SQLException {
+    if (mailId <= 0L) {
+      throw new BusinessRejectionException("Invalid refund mail id");
+    }
+    var journal = new UnifiedGameLedgerRepository(connection, 0x057A, "settle:" + escrow());
+    journal.transfer(escrow(), "escrow:mail:" + seller + ":" + mailId, "GOLD", 0, gold, 0, gold);
+  }
+
   public void match(Connection connection, int buyer, long[] buyerWallet, long[] sellerWallet)
       throws SQLException {
     var journal = new UnifiedGameLedgerRepository(connection, 0xCB21, "settle:" + escrow());

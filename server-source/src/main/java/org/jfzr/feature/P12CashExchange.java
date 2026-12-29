@@ -18,6 +18,7 @@ import java.util.WeakHashMap;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
+import org.jfzr.economy.MailService;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.economy.zenith.CashEscrow;
 import org.jfzr.economy.zenith.EconomyEnvelope;
@@ -26,6 +27,8 @@ import org.jfzr.feature.P12EconomyService.CashExchangeOrderView;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.session.Session;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import static org.jfzr.feature.P12EconomyService.OP_CASH_EXCHANGE_BUY_GOLD;
 import static org.jfzr.feature.P12EconomyService.OP_CASH_EXCHANGE_BUY_INFO;
 import static org.jfzr.feature.P12EconomyService.OP_CASH_EXCHANGE_GOLD_LIST;
@@ -34,8 +37,10 @@ import static org.jfzr.feature.P12EconomyService.OP_CASH_EXCHANGE_REGISTER;
 import static org.jfzr.feature.P12EconomyService.OP_CASH_EXCHANGE_UNREGISTER;
 
 final class P12CashExchange {
+  private static final Logger LOG = LoggerFactory.getLogger(P12CashExchange.class);
   private static final long HOUR_MS = 3_600_000L;
   private static final long DEFAULT_ORDER_HOURS = 24L;
+  static final long DEFAULT_ORDER_DURATION_MS = DEFAULT_ORDER_HOURS * HOUR_MS;
   private static final int PAGE_SIZE = 10;
   private static final Map<Database, Boolean> META_SCHEMA_READY =
       Collections.synchronizedMap(new WeakHashMap<>());
@@ -228,8 +233,13 @@ final class P12CashExchange {
       overrides.put("Result", 1);
       return true;
     }
+    long orderId;
     if (stock.applied()) {
       overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
+      orderId = stock.primaryId();
+    } else {
+      orderId = stateDao.insertCashExchangeOrder(characterId, goldAmount, rate, "LISTED");
+      recordOrderMeta(stateDao, orderId, characterId, goldAmount, salePrice, expiresAtMillis);
     }
     long orderId = stock.primaryId();
     String seller = clientSession.account() == null ? "" : clientSession.account();
@@ -464,6 +474,7 @@ final class P12CashExchange {
     if (escrow == null) {
       return P12StockSaveBridge.Outcome.NOT_APPLICABLE;
     }
+    assertOrderNotExpiredInTx(connection, orderId, nowMillis);
     int sellerId = (int) escrow[0];
     long remGold = escrow[1];
     long remDia = escrow[2];
@@ -488,6 +499,28 @@ final class P12CashExchange {
         "DIA", 0, buyDia, buyer[1], seller[1]);
     updatePartialMeta(connection, orderId, nextRemGold, remDia - buyDia, nowMillis);
     return P12StockSaveBridge.Outcome.COMMITTED;
+  }
+
+  static void assertOrderNotExpiredInTx(Connection connection, long orderId, long nowMillis)
+      throws SQLException {
+    if (!TradeModels.tableExists(connection, "p12_cash_exchange_meta")) {
+      return;
+    }
+    String sql = "SELECT expires_at, status FROM p12_cash_exchange_meta WHERE order_id = ?";
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      stmt.setLong(1, orderId);
+      try (ResultSet rows = stmt.executeQuery()) {
+        if (!rows.next()) {
+          return;
+        }
+        long expiresAt = rows.getLong(1);
+        String status = rows.getString(2);
+        boolean activeStatus = "LISTED".equals(status) || "PARTIAL".equals(status);
+        if ((expiresAt > 0L && nowMillis >= expiresAt) || !activeStatus) {
+          throw new BusinessRejectionException("Exchange order expired");
+        }
+      }
+    }
   }
 
   private static boolean isExactRatio(long buyGold, long buyDia, long remGold, long remDia) {
@@ -587,6 +620,12 @@ final class P12CashExchange {
       return stateDao.runAtomic(
           true, connection -> executeExpireSingleOrderInTx(connection, orderId, nowMillis));
     } catch (BusinessRejectionException rejected) {
+      LOG.warn(
+          "Cash exchange order expiry rejected: orderId={}, sellerId={}, remainingGold={}, reason={}",
+          candidate.orderId(),
+          candidate.sellerId(),
+          candidate.remainingGold(),
+          rejected.getMessage());
       return false;
     }
   }
@@ -651,6 +690,34 @@ final class P12CashExchange {
     quote.cancel(connection, nextGold);
   }
 
+  private static void refundExpiredEscrowInTx(Connection connection, ExpiredCandidate candidate)
+      throws SQLException {
+    var quote =
+        CashEscrow.withdraw(
+            connection, candidate.orderId(), candidate.sellerId(), candidate.remainingGold());
+    long currentGold = StockLedgerRows.readCharacterWallet(connection, candidate.sellerId())[0];
+    if (candidate.remainingGold() <= (long) Integer.MAX_VALUE - currentGold) {
+      long nextGold =
+          StockLedgerRows.adjustCharacterWallet(
+              connection, candidate.sellerId(), candidate.remainingGold(), 0L)[0];
+      quote.cancel(connection, nextGold);
+      return;
+    }
+    long mailId =
+        MailService.deliverCurrencyMail(
+            connection,
+            candidate.sellerId(),
+            "cash_exchange:expire:" + candidate.orderId(),
+            "点券挂单到期退回",
+            "您的点券交易所挂单已到期，因钱包余额接近上限，剩余托管金币已随信退回。",
+            Math.toIntExact(candidate.remainingGold()),
+            0L,
+            0L,
+            "点券交易所",
+            "CASH_EXCHANGE");
+    quote.cancelToMail(connection, mailId);
+  }
+
   static List<CashExchangeOrderView> listActiveOrders(
       P12WaveStateDao stateDao, int characterId, boolean all) {
     if (stateDao == null) {
@@ -707,6 +774,32 @@ final class P12CashExchange {
     if (orderId <= 0L) {
       return;
     }
+    String sql =
+        "INSERT OR REPLACE INTO p12_cash_exchange_meta"
+            + "(order_id, seller_id, initial_gold, remaining_gold, initial_dia, remaining_dia,"
+            + " expires_at, status, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, 'LISTED', ?)";
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      stmt.setLong(1, orderId);
+      stmt.setInt(2, sellerId);
+      stmt.setLong(3, gold);
+      stmt.setLong(4, gold);
+      stmt.setLong(5, dia);
+      stmt.setLong(6, dia);
+      stmt.setLong(7, expiresAt);
+      stmt.setLong(8, now);
+      stmt.executeUpdate();
+    }
+  }
+
+  static void recordOrderMetaInTx(
+      Connection connection,
+      long orderId,
+      int sellerId,
+      long gold,
+      long dia,
+      long expiresAt,
+      long now)
+      throws SQLException {
     String sql =
         "INSERT OR REPLACE INTO p12_cash_exchange_meta"
             + "(order_id, seller_id, initial_gold, remaining_gold, initial_dia, remaining_dia,"

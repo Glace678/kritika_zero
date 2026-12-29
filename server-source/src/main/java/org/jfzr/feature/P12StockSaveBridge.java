@@ -140,6 +140,16 @@ public final class P12StockSaveBridge {
 
   public static StockActionResult registerQuotedGoldAtomic(
       P12WaveStateDao stateDao, int characterId, long goldAmount, long salePrice) {
+    long expiresAtMillis = System.currentTimeMillis() + P12CashExchange.DEFAULT_ORDER_DURATION_MS;
+    return registerQuotedGoldAtomic(stateDao, characterId, goldAmount, salePrice, expiresAtMillis);
+  }
+
+  public static StockActionResult registerQuotedGoldAtomic(
+      P12WaveStateDao stateDao,
+      int characterId,
+      long goldAmount,
+      long salePrice,
+      long expiresAtMillis) {
     if (salePrice <= 0L || salePrice > Integer.MAX_VALUE) {
       return new StockActionResult(Outcome.REJECTED, 0L, 0L);
     }
@@ -150,6 +160,7 @@ public final class P12StockSaveBridge {
     if (!P12EconomyService.enforceRuntimeArbitrageGuard(stateDao)) {
       return new StockActionResult(Outcome.REJECTED, 0L, 0L);
     }
+    P12CashExchange.ensureMetaSchema(stateDao);
     long nowMillis = System.currentTimeMillis();
     try {
       return stateDao.runAtomic(
@@ -171,6 +182,8 @@ public final class P12StockSaveBridge {
             long orderId = StockLedgerRows.insertExchangeOrder(
                 connection, characterId, goldAmount, rate, nowMillis);
             new CashEscrow(orderId, characterId, goldAmount, salePrice).register(connection, nextGold);
+            P12CashExchange.recordOrderMetaInTx(
+                connection, orderId, characterId, goldAmount, salePrice, expiresAtMillis, nowMillis);
             return new StockActionResult(Outcome.COMMITTED, orderId, nextGold);
           });
     } catch (BusinessRejectionException rejected) {
@@ -238,6 +251,7 @@ public final class P12StockSaveBridge {
             if (!StockLedgerRows.claimIdemInTx(connection, buyerId, idemKey, "CashExchange.BuyGold", nowMillis)) {
               throw new BusinessRejectionException("Duplicate BuyGold idempotency key");
             }
+            P12CashExchange.assertOrderNotExpiredInTx(connection, orderId, nowMillis);
             P12WaveStateDao.CashExchangeOrderRow order =
                 StockLedgerRows.matchListedOrderInTx(connection, orderId, nowMillis);
             if (order == null) {
