@@ -150,7 +150,25 @@ public final class VillagePositionStream {
         return register(session, slot);
       }
     }
+    int reclaimed = reclaimStaleSeats();
+    if (reclaimed >= 0) {
+      return register(session, reclaimed);
+    }
     return null;
+  }
+
+  private int reclaimStaleSeats() {
+    int firstFree = -1;
+    for (int slot = 0; slot < members.length; slot++) {
+      Seat candidate = members[slot];
+      if (candidate != null && !candidate.current(sessions)) {
+        forget(candidate.session);
+        if (firstFree < 0) {
+          firstFree = slot;
+        }
+      }
+    }
+    return firstFree;
   }
 
   private Seat register(Session session, int slot) {
@@ -210,7 +228,14 @@ public final class VillagePositionStream {
       return;
     }
     for (Seat viewer : members) {
-      if (viewer != null && (viewer == actor || grid.follows(viewer.slot, actor.slot))) {
+      if (viewer == null) {
+        continue;
+      }
+      if (!viewer.current(sessions)) {
+        forget(viewer.session);
+        continue;
+      }
+      if (viewer == actor || grid.follows(viewer.slot, actor.slot)) {
         wake(viewer);
       }
     }

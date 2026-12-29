@@ -5,6 +5,8 @@
 package org.jfzr.net.aoi;
 
 import java.util.*;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Predicate;
 import org.jfzr.session.*;
 
 /**
@@ -114,12 +116,30 @@ public final class SpatialAoiGrid<T> {
     }
   }
 
+  public synchronized int removeIf(Predicate<T> shouldRemove) {
+    if (shouldRemove == null || location.isEmpty()) {
+      return 0;
+    }
+    ArrayList<T> stale = new ArrayList<>();
+    for (T id : location.keySet()) {
+      if (shouldRemove.test(id)) {
+        stale.add(id);
+      }
+    }
+    for (T id : stale) {
+      remove(id);
+    }
+    return stale.size();
+  }
+
   public synchronized int size() {
     return location.size();
   }
 
   public static final class Scenes {
+    private static final int SWEEP_INTERVAL = 64;
     private final SpatialAoiGrid<Session> grid = new SpatialAoiGrid<>(24);
+    private final AtomicInteger queryCount = new AtomicInteger();
 
     public void update(Session clientSession) {
       float[] position = clientSession.scenePosition();
@@ -142,13 +162,40 @@ public final class SpatialAoiGrid<T> {
       grid.remove(clientSession);
     }
 
+    int size() {
+      return grid.size();
+    }
+
+    private static boolean isLiveVillageSession(Session session, SessionManager manager) {
+      return session != null
+          && session.channel().isActive()
+          && manager.get(session.id()) == session
+          && session.stage() == Stage.GAME
+          && session.villageEntry()
+          && session.characterId() > 0
+          && session.currentStage() != null
+          && !session.currentStage().isBlank();
+    }
+
     public Collection<Session> candidates(Session clientSession, SessionManager manager) {
       if (!clientSession.villageEntry() || clientSession.scenePosition() == null) {
         return manager.byStage(Stage.GAME);
       }
 
       update(clientSession);
-      return grid.nearby(clientSession);
+      List<Session> nearby = grid.nearby(clientSession);
+      List<Session> live = new ArrayList<>(nearby.size());
+      for (Session peer : nearby) {
+        if (isLiveVillageSession(peer, manager)) {
+          live.add(peer);
+        } else {
+          grid.remove(peer);
+        }
+      }
+      if ((queryCount.incrementAndGet() & (SWEEP_INTERVAL - 1)) == 0) {
+        grid.removeIf(session -> !isLiveVillageSession(session, manager));
+      }
+      return live;
     }
   }
 }
