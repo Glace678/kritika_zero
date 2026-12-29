@@ -136,23 +136,29 @@ final class GuildGovernance {
         });
   }
 
-  static int cancel(GuildDao owner, long cancelId, long inputCancelId, String cancelKey) {
+  static GuildDao.Change cancel(
+      GuildDao owner, long cancelId, long inputCancelId, String cancelKey) {
     return owner.transaction(
         connection -> {
           GuildDao.Guild currentGuild = GuildDirectory.find(connection, inputCancelId, cancelKey);
-          if (currentGuild != null && !currentGuild.novice()) {
-            try (PreparedStatement deleteGuildApplication =
-                connection.prepareStatement(
-                    "DELETE FROM guild_application WHERE guild_id=? AND character_id=?")) {
-              deleteGuildApplication.setLong(1, currentGuild.oid());
-              deleteGuildApplication.setLong(2, cancelId);
-              deleteGuildApplication.executeUpdate();
-            }
-
-            return 0;
-          } else {
-            return 1;
+          if (currentGuild == null || currentGuild.novice()) {
+            return new GuildDao.Change(1, currentGuild, cancelId, false);
           }
+          if (cancelKey != null && !cancelKey.isBlank() && !currentGuild.id().equals(cancelKey)) {
+            return new GuildDao.Change(1, currentGuild, cancelId, false);
+          }
+          int deleted;
+          try (PreparedStatement deleteGuildApplication =
+              connection.prepareStatement(
+                  "DELETE FROM guild_application WHERE guild_id=? AND character_id=?")) {
+            deleteGuildApplication.setLong(1, currentGuild.oid());
+            deleteGuildApplication.setLong(2, cancelId);
+            deleted = deleteGuildApplication.executeUpdate();
+          }
+          if (deleted > 0) {
+            return new GuildDao.Change(0, currentGuild, cancelId, true);
+          }
+          return new GuildDao.Change(1, currentGuild, cancelId, false);
         });
   }
 
