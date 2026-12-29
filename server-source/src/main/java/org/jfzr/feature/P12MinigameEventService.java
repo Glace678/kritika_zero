@@ -1,7 +1,7 @@
 /* 【模块职责】独立管理纸飞机(0x12BB)、按键连打(0x4B53/0x9734)与盖楼(0xA3D1)的状态机与发奖。
- * 【上游入口与下游输出】P12EventSessionService 委派四条小游戏路由；写入 p12_minigame_state 及奖励账本。
- * 【线程模型与不变量】建表在独立幂等 ensureSchema 提交；单次请求在原子事务内完成消耗、更新与发奖，最高分单调不减。
- * 【安全修改指南（供人类与轻量 AI 阅读）】变更阈值、防作弊上限或事务逻辑后运行 P12MinigameEventRegression 与 P12AllWavesRegression。
+ * 【上游入口与下游输出】P12EventSessionService 委派四条小游戏路由；写入 p12_minigame_state、每日限次表及钱包。
+ * 【线程模型与不变量】建表在独立幂等 ensureSchema 提交；单次请求在原子事务内完成限次占坑、扣费、状态更新与防溢出 CAS 发奖。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】变更阈值、防作弊上限或事务逻辑后运行 P12MinigameEventRegression 与 Phase19ProgressionProof。
  */
 
 package org.jfzr.feature;
@@ -11,13 +11,13 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
-import java.time.LocalDate;
+import java.time.Instant;
 import java.util.Map;
 import java.util.WeakHashMap;
+import java.util.concurrent.ThreadLocalRandom;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
-import org.jfzr.economy.TradeModels;
 import org.jfzr.protocol.Packet;
 import org.jfzr.social.community.SocialBody;
 
@@ -26,6 +26,10 @@ public final class P12MinigameEventService {
   public static final String GAME_PAPER_AIRPLANE = "PAPER_AIRPLANE";
   public static final String GAME_KEYPUSH = "KEYPUSH";
   public static final String GAME_BUILDING = "BUILDING";
+
+  public static final String EVENT_KEY_PAPER_AIRPLANE = "minigame:paper_airplane";
+  public static final String EVENT_KEY_KEYPUSH = "minigame:keypush";
+  public static final String EVENT_KEY_BUILDING = "minigame:building";
 
   public static final String TICKET_PAPER_AIRPLANE = "minigame_paper_airplane_ticket";
   public static final String TICKET_KEYPUSH = "minigame_keypush_ticket";
@@ -40,15 +44,24 @@ public final class P12MinigameEventService {
   public static final int PAPER_AIRPLANE_MAX_DISTANCE = 1000;
   public static final int PAPER_AIRPLANE_JACKPOT_THRESHOLD = 800;
   public static final int KEYPUSH_MAX_SCORE = 100_000;
+  public static final long KEYPUSH_MIN_ELAPSED_MS = 1_000L;
+  public static final long KEYPUSH_MAX_SCORE_PER_SECOND = 1_000L;
   public static final int BUILDING_MAX_STEP = 5;
   public static final int BUILDING_MAX_FLOOR = 10_000;
 
-  public static final long PAPER_AIRPLANE_GOLD_COST = 1_000L;
-  public static final long KEYPUSH_GOLD_COST = 500L;
-  public static final long BUILDING_GOLD_COST = 1_000L;
+  public static final int PAPER_AIRPLANE_DAILY_LIMIT = 5;
+  public static final int KEYPUSH_DAILY_LIMIT = 5;
+  public static final int BUILDING_DAILY_LIMIT = 5;
 
-  private static final String SCHEMA_DDL =
-      """
+  public static final long PAPER_AIRPLANE_GOLD_COST = 1_000L;
+  public static final long PAPER_AIRPLANE_NORMAL_GOLD_REWARD = 400L;
+  public static final long PAPER_AIRPLANE_MAX_GOLD_REWARD = 1_500L;
+  public static final long KEYPUSH_GOLD_COST = 500L;
+  public static final long KEYPUSH_MAX_GOLD_REWARD = 450L;
+  public static final long BUILDING_GOLD_COST = 1_000L;
+  public static final long BUILDING_MAX_GOLD_REWARD = 800L;
+
+  private static final String SCHEMA_DDL = """
       CREATE TABLE IF NOT EXISTS p12_minigame_state (
         character_id INTEGER NOT NULL,
         game_type TEXT NOT NULL CHECK(game_type IN ('PAPER_AIRPLANE', 'KEYPUSH', 'BUILDING')),
@@ -60,19 +73,27 @@ public final class P12MinigameEventService {
         last_play_date TEXT NOT NULL DEFAULT '',
         updated_at INTEGER NOT NULL,
         PRIMARY KEY (character_id, game_type)
-      )
-      """;
+      )""";
+
+  private static final String DAILY_PARTICIPATION_DDL = """
+      CREATE TABLE IF NOT EXISTS p12_event_daily_participation(
+        character_id INTEGER NOT NULL, event_key TEXT NOT NULL, business_day TEXT NOT NULL,
+        play_count INTEGER NOT NULL DEFAULT 0 CHECK(play_count >= 0), updated_at INTEGER NOT NULL,
+        PRIMARY KEY(character_id,event_key,business_day)
+      ) WITHOUT ROWID""";
+
+  private static final String DAILY_PARTICIPATION_UPSERT = """
+      INSERT INTO p12_event_daily_participation(character_id,event_key,business_day,play_count,updated_at)
+      VALUES(?,?,?,1,?)
+      ON CONFLICT(character_id,event_key,business_day) DO UPDATE SET
+        play_count=play_count+1, updated_at=excluded.updated_at
+      WHERE play_count < ?""";
 
   private static final WeakHashMap<Database, SchemaGate> SCHEMA_GATES = new WeakHashMap<>();
 
   public record MinigameState(
-      int playCount,
-      int currentValue,
-      int bestScore,
-      boolean activeSession,
-      int jackpotCount,
-      String lastPlayDate,
-      long updatedAt) {}
+      int playCount, int currentValue, int bestScore, boolean activeSession,
+      int jackpotCount, String lastPlayDate, long updatedAt) {}
 
   private record PaperAirplaneOutcome(int distance, int maxDistance, boolean jackpot) {}
 
@@ -87,12 +108,10 @@ public final class P12MinigameEventService {
         if (committed) {
           return;
         }
-        stateDao.runAtomic(
-            true,
-            connection -> {
-              ensureSchema(connection);
-              return null;
-            });
+        stateDao.runAtomic(true, connection -> {
+          ensureSchema(connection);
+          return null;
+        });
         committed = true;
       }
     }
@@ -103,6 +122,7 @@ public final class P12MinigameEventService {
   public static void ensureSchema(Connection connection) throws SQLException {
     try (Statement statement = connection.createStatement()) {
       statement.execute(SCHEMA_DDL);
+      statement.execute(DAILY_PARTICIPATION_DDL);
     }
   }
 
@@ -116,19 +136,20 @@ public final class P12MinigameEventService {
   }
 
   public static void handlePaperAirplane(
-      P12WaveStateDao stateDao,
-      int characterId,
-      Packet packet,
-      Map<String, Object> overrides) {
+      P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides) {
+    handlePaperAirplane(stateDao, characterId, packet, overrides, System.currentTimeMillis());
+  }
+
+  static void handlePaperAirplane(
+      P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides,
+      long nowMillis) {
     SocialBody.require(characterId > 0 && packet != null, "invalid paper airplane actor");
-    int throwPower = parseOptionalInt(packet.body(), 0, PAPER_AIRPLANE_MAX_DISTANCE, "paper airplane");
+    parseOptionalInt(packet.body(), 0, PAPER_AIRPLANE_MAX_DISTANCE, "paper airplane");
+    requireEventActive(stateDao, EVENT_KEY_PAPER_AIRPLANE, nowMillis);
     ensureSchemaCommitted(stateDao);
-    String today = LocalDate.now().toString();
-    long nowMillis = System.currentTimeMillis();
-    PaperAirplaneOutcome outcome =
-        stateDao.runAtomic(
-            true,
-            connection -> runPaperAirplaneTx(connection, characterId, throwPower, today, nowMillis));
+    String businessDay = DailyGrants.businessDay(Instant.ofEpochMilli(nowMillis)).toString();
+    PaperAirplaneOutcome outcome = stateDao.runAtomic(
+        true, connection -> runPaperAirplaneTx(connection, characterId, businessDay, nowMillis));
     overrides.put("Result", 0);
     overrides.put("CurrentDistance", outcome.distance());
     overrides.put("MaxDistance", outcome.maxDistance());
@@ -136,52 +157,60 @@ public final class P12MinigameEventService {
   }
 
   public static void handleKeypushStart(
-      P12WaveStateDao stateDao,
-      int characterId,
-      Packet packet,
-      Map<String, Object> overrides) {
+      P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides) {
+    handleKeypushStart(stateDao, characterId, packet, overrides, System.currentTimeMillis());
+  }
+
+  static void handleKeypushStart(
+      P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides,
+      long nowMillis) {
     SocialBody.require(characterId > 0 && packet != null, "invalid keypush start actor");
     parseOptionalInt(packet.body(), 0, Integer.MAX_VALUE, "keypush start");
+    requireEventActive(stateDao, EVENT_KEY_KEYPUSH, nowMillis);
     ensureSchemaCommitted(stateDao);
-    String today = LocalDate.now().toString();
-    long nowMillis = System.currentTimeMillis();
-    int playCount =
-        stateDao.runAtomic(
-            true, connection -> runKeypushStartTx(connection, characterId, today, nowMillis));
+    String businessDay = DailyGrants.businessDay(Instant.ofEpochMilli(nowMillis)).toString();
+    int playCount = stateDao.runAtomic(
+        true, connection -> runKeypushStartTx(connection, characterId, businessDay, nowMillis));
     overrides.put("Result", 0);
     overrides.put("PlayCount", playCount);
   }
 
   public static void handleKeypushReward(
-      P12WaveStateDao stateDao,
-      int characterId,
-      Packet packet,
-      Map<String, Object> overrides) {
+      P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides) {
+    handleKeypushReward(stateDao, characterId, packet, overrides, System.currentTimeMillis());
+  }
+
+  static void handleKeypushReward(
+      P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides,
+      long nowMillis) {
     SocialBody.require(characterId > 0 && packet != null, "invalid keypush reward actor");
     int score = parseExactInt(packet.body(), 0, KEYPUSH_MAX_SCORE, "keypush score");
+    requireEventActive(stateDao, EVENT_KEY_KEYPUSH, nowMillis);
     ensureSchemaCommitted(stateDao);
-    long nowMillis = System.currentTimeMillis();
-    int highestScore =
-        stateDao.runAtomic(
-            true, connection -> runKeypushRewardTx(connection, characterId, score, nowMillis));
+    String businessDay = DailyGrants.businessDay(Instant.ofEpochMilli(nowMillis)).toString();
+    int highestScore = stateDao.runAtomic(
+        true,
+        connection -> runKeypushRewardTx(connection, characterId, score, businessDay, nowMillis));
     overrides.put("Result", 0);
     overrides.put("HighestScore", highestScore);
   }
 
   public static void handleBuilding(
-      P12WaveStateDao stateDao,
-      int characterId,
-      Packet packet,
-      Map<String, Object> overrides) {
+      P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides) {
+    handleBuilding(stateDao, characterId, packet, overrides, System.currentTimeMillis());
+  }
+
+  static void handleBuilding(
+      P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides,
+      long nowMillis) {
     SocialBody.require(characterId > 0 && packet != null, "invalid building actor");
     int rawStep = parseOptionalInt(packet.body(), 0, BUILDING_MAX_STEP, "building step");
     int step = rawStep == 0 ? 1 : rawStep;
+    requireEventActive(stateDao, EVENT_KEY_BUILDING, nowMillis);
     ensureSchemaCommitted(stateDao);
-    String today = LocalDate.now().toString();
-    long nowMillis = System.currentTimeMillis();
-    int floorCount =
-        stateDao.runAtomic(
-            true, connection -> runBuildingTx(connection, characterId, step, today, nowMillis));
+    String businessDay = DailyGrants.businessDay(Instant.ofEpochMilli(nowMillis)).toString();
+    int floorCount = stateDao.runAtomic(
+        true, connection -> runBuildingTx(connection, characterId, step, businessDay, nowMillis));
     overrides.put("Result", 0);
     overrides.put("BuildingFloorCount", floorCount);
   }
@@ -192,61 +221,81 @@ public final class P12MinigameEventService {
     return stateDao.runAtomic(false, connection -> selectState(connection, characterId, gameType));
   }
 
+  private static void requireEventActive(
+      P12WaveStateDao stateDao, String eventKey, long nowMillis) {
+    if (!P12EventConfigStore.isEventActive(stateDao, eventKey, nowMillis)) {
+      throw new BusinessRejectionException("minigame event is not active: " + eventKey);
+    }
+  }
+
   private static PaperAirplaneOutcome runPaperAirplaneTx(
-      Connection connection, int characterId, int throwPower, String today, long nowMillis)
+      Connection connection, int characterId, String businessDay, long nowMillis)
       throws SQLException {
-    consumeEntryCost(connection, characterId, TICKET_PAPER_AIRPLANE, PAPER_AIRPLANE_GOLD_COST, nowMillis);
+    String effectiveDay = claimDailyQuota(
+        connection, characterId, EVENT_KEY_PAPER_AIRPLANE, businessDay,
+        PAPER_AIRPLANE_DAILY_LIMIT, nowMillis);
+    consumeEntryCost(
+        connection, characterId, TICKET_PAPER_AIRPLANE, PAPER_AIRPLANE_GOLD_COST, nowMillis);
     MinigameState prev = selectState(connection, characterId, GAME_PAPER_AIRPLANE);
     int nextPlayCount = prev == null ? 1 : Math.addExact(prev.playCount(), 1);
-    int distance = computeFlightDistance(characterId, nextPlayCount, throwPower);
-    int prevBest = prev == null ? 0 : prev.bestScore();
-    int bestDistance = Math.max(prevBest, distance);
+    int distance = computeFlightDistance();
+    int bestDistance = Math.max(prev == null ? 0 : prev.bestScore(), distance);
     boolean jackpot = distance >= PAPER_AIRPLANE_JACKPOT_THRESHOLD;
     int prevJackpots = prev == null ? 0 : prev.jackpotCount();
     int jackpotCount = jackpot ? Math.addExact(prevJackpots, 1) : prevJackpots;
-    MinigameState next =
-        new MinigameState(
-            nextPlayCount, distance, bestDistance, false, jackpotCount, today, nowMillis);
+    MinigameState next = new MinigameState(
+        nextPlayCount, distance, bestDistance, false, jackpotCount, effectiveDay, nowMillis);
     upsertState(connection, characterId, GAME_PAPER_AIRPLANE, next);
     String rewardKey = jackpot ? REWARD_PAPER_AIRPLANE_JACKPOT : REWARD_PAPER_AIRPLANE;
-    long goldReward = jackpot ? 5_000L : 500L;
-    int tokenReward = jackpot ? 5 : 1;
+    long goldReward = jackpot ? PAPER_AIRPLANE_MAX_GOLD_REWARD : PAPER_AIRPLANE_NORMAL_GOLD_REWARD;
+    int tokenReward = jackpot ? 3 : 1;
     grantReward(connection, characterId, rewardKey, goldReward, tokenReward, nowMillis);
     return new PaperAirplaneOutcome(distance, bestDistance, jackpot);
   }
 
   private static int runKeypushStartTx(
-      Connection connection, int characterId, String today, long nowMillis) throws SQLException {
+      Connection connection, int characterId, String businessDay, long nowMillis)
+      throws SQLException {
     MinigameState prev = selectState(connection, characterId, GAME_KEYPUSH);
     if (prev != null && prev.activeSession()) {
       throw new BusinessRejectionException("keypush session already active");
     }
+    String effectiveDay = resolveEffectiveDay(connection, characterId, EVENT_KEY_KEYPUSH, businessDay);
+    if (currentDailyCount(connection, characterId, EVENT_KEY_KEYPUSH, effectiveDay)
+        >= KEYPUSH_DAILY_LIMIT) {
+      throw new BusinessRejectionException("daily minigame limit reached");
+    }
     consumeEntryCost(connection, characterId, TICKET_KEYPUSH, KEYPUSH_GOLD_COST, nowMillis);
     int nextPlayCount = prev == null ? 1 : Math.addExact(prev.playCount(), 1);
-    MinigameState next =
-        new MinigameState(
-            nextPlayCount,
-            prev == null ? 0 : prev.currentValue(),
-            prev == null ? 0 : prev.bestScore(),
-            true,
-            prev == null ? 0 : prev.jackpotCount(),
-            today,
-            nowMillis);
+    int prevValue = prev == null ? 0 : prev.currentValue();
+    int prevBest = prev == null ? 0 : prev.bestScore();
+    int prevJackpots = prev == null ? 0 : prev.jackpotCount();
+    MinigameState next = new MinigameState(
+        nextPlayCount, prevValue, prevBest, true, prevJackpots, effectiveDay, nowMillis);
     upsertState(connection, characterId, GAME_KEYPUSH, next);
     return nextPlayCount;
   }
 
   private static int runKeypushRewardTx(
-      Connection connection, int characterId, int score, long nowMillis) throws SQLException {
+      Connection connection, int characterId, int score, String businessDay, long nowMillis)
+      throws SQLException {
     MinigameState prev = selectState(connection, characterId, GAME_KEYPUSH);
     if (prev == null || !prev.activeSession()) {
       throw new BusinessRejectionException("keypush session not active");
     }
+    long elapsedMs = nowMillis - prev.updatedAt();
+    if (elapsedMs < KEYPUSH_MIN_ELAPSED_MS) {
+      throw new BusinessRejectionException("keypush session elapsed time too short");
+    }
+    if (score > maxKeypushScoreForElapsed(elapsedMs)) {
+      throw new BusinessRejectionException("keypush score rate exceeded");
+    }
+    claimDailyQuota(
+        connection, characterId, EVENT_KEY_KEYPUSH, businessDay, KEYPUSH_DAILY_LIMIT, nowMillis);
     int bestScore = Math.max(prev.bestScore(), score);
-    String settleSql =
-        "UPDATE p12_minigame_state "
-            + "SET current_value = ?, best_score = ?, active_session = 0, updated_at = ? "
-            + "WHERE character_id = ? AND game_type = ? AND active_session = 1";
+    String settleSql = "UPDATE p12_minigame_state "
+        + "SET current_value = ?, best_score = ?, active_session = 0, updated_at = ? "
+        + "WHERE character_id = ? AND game_type = ? AND active_session = 1";
     try (PreparedStatement statement = connection.prepareStatement(settleSql)) {
       statement.setInt(1, score);
       statement.setInt(2, bestScore);
@@ -257,15 +306,17 @@ public final class P12MinigameEventService {
         throw new BusinessRejectionException("keypush session already settled");
       }
     }
-    long goldReward = Math.min(20_000L, 500L + (score / 100L) * 100L);
-    int tokenReward = Math.max(1, Math.min(10, 1 + score / 2_000));
+    long goldReward = Math.min(KEYPUSH_MAX_GOLD_REWARD, 100L + (score / 500L) * 50L);
+    int tokenReward = Math.max(1, Math.min(5, 1 + score / 2_000));
     grantReward(connection, characterId, REWARD_KEYPUSH, goldReward, tokenReward, nowMillis);
     return bestScore;
   }
 
   private static int runBuildingTx(
-      Connection connection, int characterId, int step, String today, long nowMillis)
+      Connection connection, int characterId, int step, String businessDay, long nowMillis)
       throws SQLException {
+    String effectiveDay = claimDailyQuota(
+        connection, characterId, EVENT_KEY_BUILDING, businessDay, BUILDING_DAILY_LIMIT, nowMillis);
     MinigameState prev = selectState(connection, characterId, GAME_BUILDING);
     int prevFloor = prev == null ? 0 : prev.currentValue();
     int nextFloor = Math.addExact(prevFloor, step);
@@ -276,28 +327,79 @@ public final class P12MinigameEventService {
     consumeEntryCost(connection, characterId, TICKET_BUILDING, totalGoldCost, nowMillis);
     int nextPlayCount = prev == null ? 1 : Math.addExact(prev.playCount(), 1);
     int bestFloor = Math.max(prev == null ? 0 : prev.bestScore(), nextFloor);
-    MinigameState next =
-        new MinigameState(
-            nextPlayCount,
-            nextFloor,
-            bestFloor,
-            false,
-            prev == null ? 0 : prev.jackpotCount(),
-            today,
-            nowMillis);
+    int prevJackpots = prev == null ? 0 : prev.jackpotCount();
+    MinigameState next = new MinigameState(
+        nextPlayCount, nextFloor, bestFloor, false, prevJackpots, effectiveDay, nowMillis);
     upsertState(connection, characterId, GAME_BUILDING, next);
     int tier = Math.min(10, 1 + nextFloor / 5);
-    grantReward(connection, characterId, REWARD_BUILDING, 400L * tier, tier, nowMillis);
+    long goldReward = Math.min(BUILDING_MAX_GOLD_REWARD, 300L + 50L * tier);
+    grantReward(connection, characterId, REWARD_BUILDING, goldReward, tier, nowMillis);
     return bestFloor;
   }
 
-  private static int computeFlightDistance(int characterId, int playCount, int throwPower) {
-    if (throwPower > 0) {
-      return Math.max(PAPER_AIRPLANE_MIN_DISTANCE, Math.min(PAPER_AIRPLANE_MAX_DISTANCE, throwPower));
+  private static int computeFlightDistance() {
+    return ThreadLocalRandom.current()
+        .nextInt(PAPER_AIRPLANE_MIN_DISTANCE, PAPER_AIRPLANE_MAX_DISTANCE + 1);
+  }
+
+  private static long maxKeypushScoreForElapsed(long elapsedMs) {
+    long maxWindowMs = (KEYPUSH_MAX_SCORE * 1_000L) / KEYPUSH_MAX_SCORE_PER_SECOND;
+    if (elapsedMs >= maxWindowMs) {
+      return KEYPUSH_MAX_SCORE;
     }
-    int spread = PAPER_AIRPLANE_MAX_DISTANCE - PAPER_AIRPLANE_MIN_DISTANCE + 1;
-    int hash = Math.abs(characterId * 31 + playCount * 173);
-    return PAPER_AIRPLANE_MIN_DISTANCE + (hash % spread);
+    return (elapsedMs * KEYPUSH_MAX_SCORE_PER_SECOND) / 1_000L;
+  }
+
+  private static String resolveEffectiveDay(
+      Connection connection, int characterId, String eventKey, String businessDay)
+      throws SQLException {
+    String sql = "SELECT MAX(business_day) FROM p12_event_daily_participation "
+        + "WHERE character_id = ? AND event_key = ?";
+    try (PreparedStatement statement = connection.prepareStatement(sql)) {
+      statement.setInt(1, characterId);
+      statement.setString(2, eventKey);
+      try (ResultSet rows = statement.executeQuery()) {
+        if (rows.next()) {
+          String maxDay = rows.getString(1);
+          if (maxDay != null && businessDay.compareTo(maxDay) < 0) {
+            return maxDay;
+          }
+        }
+      }
+    }
+    return businessDay;
+  }
+
+  private static int currentDailyCount(
+      Connection connection, int characterId, String eventKey, String businessDay)
+      throws SQLException {
+    String sql = "SELECT play_count FROM p12_event_daily_participation "
+        + "WHERE character_id = ? AND event_key = ? AND business_day = ?";
+    try (PreparedStatement statement = connection.prepareStatement(sql)) {
+      statement.setInt(1, characterId);
+      statement.setString(2, eventKey);
+      statement.setString(3, businessDay);
+      try (ResultSet rows = statement.executeQuery()) {
+        return rows.next() ? rows.getInt(1) : 0;
+      }
+    }
+  }
+
+  private static String claimDailyQuota(
+      Connection connection, int characterId, String eventKey, String businessDay,
+      int dailyLimit, long nowMillis) throws SQLException {
+    String effectiveDay = resolveEffectiveDay(connection, characterId, eventKey, businessDay);
+    try (PreparedStatement statement = connection.prepareStatement(DAILY_PARTICIPATION_UPSERT)) {
+      statement.setInt(1, characterId);
+      statement.setString(2, eventKey);
+      statement.setString(3, effectiveDay);
+      statement.setLong(4, nowMillis);
+      statement.setInt(5, dailyLimit);
+      if (statement.executeUpdate() != 1) {
+        throw new BusinessRejectionException("daily minigame limit reached");
+      }
+    }
+    return effectiveDay;
   }
 
   private static int parseOptionalInt(byte[] body, int min, int max, String label) {
@@ -317,10 +419,9 @@ public final class P12MinigameEventService {
   private static void consumeEntryCost(
       Connection connection, int characterId, String ticketKey, long goldCost, long nowMillis)
       throws SQLException {
-    String consumeTicketSql =
-        "UPDATE p12_event_progress "
-            + "SET progress_value = progress_value - 1, updated_at = ? "
-            + "WHERE character_id = ? AND event_key = ? AND progress_value >= 1";
+    String consumeTicketSql = "UPDATE p12_event_progress "
+        + "SET progress_value = progress_value - 1, updated_at = ? "
+        + "WHERE character_id = ? AND event_key = ? AND progress_value >= 1";
     try (PreparedStatement statement = connection.prepareStatement(consumeTicketSql)) {
       statement.setLong(1, nowMillis);
       statement.setInt(2, characterId);
@@ -329,35 +430,17 @@ public final class P12MinigameEventService {
         return;
       }
     }
-    if (!TradeModels.tableExists(connection, "game_character")) {
-      return;
-    }
-    String deductGoldSql = "UPDATE game_character SET gold = gold - ? WHERE id = ? AND gold >= ?";
-    try (PreparedStatement statement = connection.prepareStatement(deductGoldSql)) {
-      statement.setLong(1, goldCost);
-      statement.setInt(2, characterId);
-      statement.setLong(3, goldCost);
-      if (statement.executeUpdate() != 1) {
-        throw new BusinessRejectionException("insufficient minigame ticket or gold");
-      }
-    }
+    StockLedgerRows.adjustCharacterWallet(connection, characterId, -goldCost, 0L);
   }
 
   private static void grantReward(
-      Connection connection,
-      int characterId,
-      String rewardKey,
-      long goldReward,
-      int tokenReward,
-      long nowMillis)
-      throws SQLException {
-    String grantTokenSql =
-        "INSERT INTO p12_event_progress "
-            + "(character_id, event_key, progress_value, updated_at) "
-            + "VALUES (?, ?, ?, ?) "
-            + "ON CONFLICT(character_id, event_key) DO UPDATE SET "
-            + "progress_value = progress_value + excluded.progress_value, "
-            + "updated_at = excluded.updated_at";
+      Connection connection, int characterId, String rewardKey,
+      long goldReward, int tokenReward, long nowMillis) throws SQLException {
+    String grantTokenSql = "INSERT INTO p12_event_progress "
+        + "(character_id, event_key, progress_value, updated_at) VALUES (?, ?, ?, ?) "
+        + "ON CONFLICT(character_id, event_key) DO UPDATE SET "
+        + "progress_value = progress_value + excluded.progress_value, "
+        + "updated_at = excluded.updated_at";
     try (PreparedStatement statement = connection.prepareStatement(grantTokenSql)) {
       statement.setInt(1, characterId);
       statement.setString(2, rewardKey);
@@ -365,23 +448,13 @@ public final class P12MinigameEventService {
       statement.setLong(4, nowMillis);
       statement.executeUpdate();
     }
-    if (!TradeModels.tableExists(connection, "game_character")) {
-      return;
-    }
-    String creditGoldSql = "UPDATE game_character SET gold = gold + ? WHERE id = ?";
-    try (PreparedStatement statement = connection.prepareStatement(creditGoldSql)) {
-      statement.setLong(1, goldReward);
-      statement.setInt(2, characterId);
-      statement.executeUpdate();
-    }
+    StockLedgerRows.adjustCharacterWallet(connection, characterId, goldReward, 0L);
   }
 
   private static MinigameState selectState(
       Connection connection, int characterId, String gameType) throws SQLException {
-    String sql =
-        "SELECT play_count, current_value, best_score, active_session, jackpot_count, "
-            + "last_play_date, updated_at "
-            + "FROM p12_minigame_state WHERE character_id = ? AND game_type = ?";
+    String sql = "SELECT play_count, current_value, best_score, active_session, jackpot_count, "
+        + "last_play_date, updated_at FROM p12_minigame_state WHERE character_id = ? AND game_type = ?";
     try (PreparedStatement statement = connection.prepareStatement(sql)) {
       statement.setInt(1, characterId);
       statement.setString(2, gameType);
@@ -390,13 +463,8 @@ public final class P12MinigameEventService {
           return null;
         }
         return new MinigameState(
-            rows.getInt(1),
-            rows.getInt(2),
-            rows.getInt(3),
-            rows.getInt(4) == 1,
-            rows.getInt(5),
-            rows.getString(6),
-            rows.getLong(7));
+            rows.getInt(1), rows.getInt(2), rows.getInt(3), rows.getInt(4) == 1,
+            rows.getInt(5), rows.getString(6), rows.getLong(7));
       }
     }
   }
@@ -404,19 +472,14 @@ public final class P12MinigameEventService {
   private static void upsertState(
       Connection connection, int characterId, String gameType, MinigameState state)
       throws SQLException {
-    String sql =
-        "INSERT INTO p12_minigame_state "
-            + "(character_id, game_type, play_count, current_value, best_score, active_session, "
-            + "jackpot_count, last_play_date, updated_at) "
-            + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
-            + "ON CONFLICT(character_id, game_type) DO UPDATE SET "
-            + "play_count = excluded.play_count, "
-            + "current_value = excluded.current_value, "
-            + "best_score = excluded.best_score, "
-            + "active_session = excluded.active_session, "
-            + "jackpot_count = excluded.jackpot_count, "
-            + "last_play_date = excluded.last_play_date, "
-            + "updated_at = excluded.updated_at";
+    String sql = "INSERT INTO p12_minigame_state "
+        + "(character_id, game_type, play_count, current_value, best_score, active_session, "
+        + "jackpot_count, last_play_date, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
+        + "ON CONFLICT(character_id, game_type) DO UPDATE SET "
+        + "play_count = excluded.play_count, current_value = excluded.current_value, "
+        + "best_score = excluded.best_score, active_session = excluded.active_session, "
+        + "jackpot_count = excluded.jackpot_count, last_play_date = excluded.last_play_date, "
+        + "updated_at = excluded.updated_at";
     try (PreparedStatement statement = connection.prepareStatement(sql)) {
       statement.setInt(1, characterId);
       statement.setString(2, gameType);
