@@ -1,0 +1,357 @@
+/* 【模块职责】定向验证 SQLite 租约并发开关竞态、非受检异常退休及正常读缓存复用。
+ * 【上游入口与下游输出】独立 main 入口；直接驱动同包 Database 与 DatabaseLease，仅读写临时库。
+ * 【线程模型与不变量】使用独立 Netty DefaultEventExecutor 与同步屏障，停服或异常退休后计数必须归零。
+ * 【安全修改指南】不连接真实存档；保留并发 open/close 竞态、Throwable 强制退休与正常缓存命中三组断言。
+ */
+package org.jfzr.data;
+
+import io.netty.util.concurrent.DefaultEventExecutor;
+import io.netty.util.concurrent.EventExecutor;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.util.Arrays;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.jfzr.data.Database.ReadTurn;
+
+public final class DatabaseLeaseLifecycleRegression {
+  private static final String SELECT_ONE = "SELECT 1";
+
+  private DatabaseLeaseLifecycleRegression() {}
+
+  public static void main(String[] args) throws Exception {
+    Path root = Files.createTempDirectory("db-lease-lifecycle-");
+    try {
+      verifyNormalEventLoopReuse(root.resolve("reuse.db"));
+      verifyConcurrentOpenCloseRace(root, true);
+      verifyConcurrentOpenCloseRace(root, false);
+      verifyGuardCloseRetiresOnRuntimeException(root.resolve("guard-rt.db"));
+      verifyGuardCloseRetiresOnError(root.resolve("guard-err.db"));
+      verifyCloseLeaseRetiresAndClosesAllChildren(root.resolve("lease-rt.db"));
+      System.out.println("DatabaseLeaseLifecycleRegression passed");
+    } finally {
+      deleteTree(root);
+    }
+  }
+
+  private static void verifyNormalEventLoopReuse(Path dbFile) throws Exception {
+    EventExecutor loop = new DefaultEventExecutor();
+    try (Database db = new Database(dbFile.toString())) {
+      runOnLoop(loop, () -> runSelectQuery(db));
+      expectCounts(db, 0, 1, 1, "first read lease should return idle connection and cached statement");
+      long beforeHits = db.statementCacheHits();
+      runOnLoop(loop, () -> runSelectQuery(db));
+      expect(db.statementCacheHits() > beforeHits, "expected statement cache hit on second event-loop read");
+      expectCounts(db, 0, 1, 1, "second read lease should preserve idle connection and cached statement");
+      db.close();
+      expectCounts(db, 0, 0, 0, "closed database must have zero leases and zero cached statements");
+    } finally {
+      loop.shutdownGracefully(0, 1, TimeUnit.SECONDS).sync();
+    }
+  }
+
+  private static void verifyConcurrentOpenCloseRace(Path root, boolean warmIdle) throws Exception {
+    EventExecutor loop = new DefaultEventExecutor();
+    try {
+      for (int round = 0; round < 60; round++) {
+        Path dbFile = root.resolve((warmIdle ? "warm-" : "cold-") + round + ".db");
+        runOpenCloseRaceRound(loop, dbFile, warmIdle, round);
+      }
+    } finally {
+      loop.shutdownGracefully(0, 1, TimeUnit.SECONDS).sync();
+    }
+  }
+
+  private static void runOpenCloseRaceRound(
+      EventExecutor loop, Path dbFile, boolean warmIdle, int round) throws Exception {
+    try (Database db = new Database(dbFile.toString())) {
+      if (warmIdle) {
+        runOnLoop(loop, () -> runSelectQuery(db));
+        expectCounts(db, 0, 1, 1, "warm round " + round + " should start with cached idle connection");
+      }
+      CyclicBarrier barrier = new CyclicBarrier(2);
+      Future<Throwable> opener = loop.submit(() -> raceOpen(db, barrier));
+      barrier.await(5, TimeUnit.SECONDS);
+      db.close();
+      Throwable openFailure = opener.get(5, TimeUnit.SECONDS);
+      if (openFailure != null) {
+        expect(
+            openFailure instanceof SQLException,
+            "unexpected failure from racing open(): " + openFailure);
+      }
+      expectCounts(db, 0, 0, 0, "round " + round + " leaked handle or prepared cache after close()");
+    }
+  }
+
+  private static Throwable raceOpen(Database db, CyclicBarrier barrier) {
+    try {
+      barrier.await(5, TimeUnit.SECONDS);
+      try (Connection lease = db.open()) {
+        if (!lease.isClosed()) {
+          try (PreparedStatement ps = lease.prepareStatement(SELECT_ONE);
+              ResultSet rs = ps.executeQuery()) {
+            rs.next();
+          }
+        }
+      }
+      return null;
+    } catch (Throwable failure) {
+      return failure;
+    }
+  }
+
+  private static void verifyGuardCloseRetiresOnRuntimeException(Path dbFile) throws Exception {
+    try (Database db = new Database(dbFile.toString())) {
+      ReadTurn turn = new ReadTurn();
+      RuntimeException primary = new RuntimeException("clearParameters boom");
+      SQLException secondary = new SQLException("statement close boom");
+      AtomicBoolean closedFlag = new AtomicBoolean(false);
+      AtomicBoolean physicalClosed = new AtomicBoolean(false);
+      PreparedStatement failingPs =
+          proxyPreparedStatement(primary, secondary, closedFlag);
+      Connection physical = proxyConnection(failingPs, physicalClosed);
+      DatabaseLease lease = new DatabaseLease(db, turn, physical);
+
+      PreparedStatement guarded = lease.connection.prepareStatement(SELECT_ONE);
+      RuntimeException caught = expectThrows(RuntimeException.class, guarded::close);
+      expect(caught == primary, "primary RuntimeException must not be masked");
+      expect(
+          Arrays.asList(caught.getSuppressed()).contains(secondary),
+          "secondary close failure must be attached as suppressed");
+      expect(closedFlag.get(), "underlying statement must be closed on Guard.close() failure");
+      expect(!lease.reusable, "Guard.close() must mark lease non-reusable on RuntimeException");
+
+      lease.connection.close();
+      expect(turn.idle == null, "dirty physical connection must not return to turn.idle");
+      expect(physicalClosed.get(), "retired physical connection must be closed");
+      expectCounts(db, 0, 0, 0, "database counts must be zero after Guard.close() retirement");
+    }
+  }
+
+  private static void verifyGuardCloseRetiresOnError(Path dbFile) throws Exception {
+    try (Database db = new Database(dbFile.toString())) {
+      ReadTurn turn = new ReadTurn();
+      Error primary = new InternalError("clearParameters error");
+      AtomicBoolean closedFlag = new AtomicBoolean(false);
+      AtomicBoolean physicalClosed = new AtomicBoolean(false);
+      PreparedStatement failingPs = proxyPreparedStatement(primary, null, closedFlag);
+      Connection physical = proxyConnection(failingPs, physicalClosed);
+      DatabaseLease lease = new DatabaseLease(db, turn, physical);
+
+      PreparedStatement guarded = lease.connection.prepareStatement(SELECT_ONE);
+      Error caught = expectThrows(Error.class, guarded::close);
+      expect(caught == primary, "primary Error must be rethrown verbatim");
+      expect(closedFlag.get(), "underlying statement must be closed on Guard.close() Error");
+      expect(!lease.reusable, "Guard.close() must mark lease non-reusable on Error");
+
+      lease.connection.close();
+      expect(turn.idle == null, "connection retired on Error must not return to turn.idle");
+      expect(physicalClosed.get(), "physical connection must be closed on Error retirement");
+      expectCounts(db, 0, 0, 0, "database counts must be zero after Error retirement");
+    }
+  }
+
+  private static void verifyCloseLeaseRetiresAndClosesAllChildren(Path dbFile) throws Exception {
+    try (Database db = new Database(dbFile.toString())) {
+      ReadTurn turn = new ReadTurn();
+      RuntimeException failureA = new RuntimeException("child A close boom");
+      SQLException failureB = new SQLException("child B close boom");
+      AtomicInteger closeCalls = new AtomicInteger(0);
+      AtomicBoolean healthyClosed = new AtomicBoolean(false);
+      AtomicBoolean physicalClosed = new AtomicBoolean(false);
+
+      Statement stmtA = proxyStatement(failureA, closeCalls, null);
+      Statement stmtB = proxyStatement(failureB, closeCalls, null);
+      Statement stmtC = proxyStatement(null, closeCalls, healthyClosed);
+      Connection physical = proxyConnection(null, physicalClosed);
+      DatabaseLease lease = new DatabaseLease(db, turn, physical);
+      lease.children.add(stmtA);
+      lease.children.add(stmtB);
+      lease.children.add(stmtC);
+
+      Throwable caught = expectThrows(Throwable.class, lease.connection::close);
+      expect(
+          caught == failureA || caught == failureB,
+          "primary failure from closeLease() must be preserved: " + caught);
+      Throwable other = caught == failureA ? failureB : failureA;
+      expect(
+          Arrays.asList(caught.getSuppressed()).contains(other),
+          "secondary child failure must be recorded as suppressed");
+      expect(closeCalls.get() == 3, "all child statements must be attempted on closeLease()");
+      expect(healthyClosed.get(), "remaining healthy statement must be closed");
+      expect(!lease.reusable, "closeLease() must mark lease non-reusable on Throwable");
+      expect(lease.children.isEmpty(), "children set must be cleared after closeLease()");
+      expect(turn.idle == null, "dirty connection must not be returned to turn.idle");
+      expect(physicalClosed.get(), "physical connection must be retired and closed");
+      expectCounts(db, 0, 0, 0, "database counts must be zero after closeLease() retirement");
+    }
+  }
+
+  private static PreparedStatement proxyPreparedStatement(
+      Throwable clearFailure, Throwable closeFailure, AtomicBoolean closedFlag) {
+    return (PreparedStatement)
+        Proxy.newProxyInstance(
+            DatabaseLeaseLifecycleRegression.class.getClassLoader(),
+            new Class<?>[] {PreparedStatement.class},
+            (proxy, method, args) -> {
+              String name = method.getName();
+              if ("clearParameters".equals(name) && clearFailure != null) {
+                throw clearFailure;
+              }
+              if ("close".equals(name)) {
+                closedFlag.set(true);
+                if (closeFailure != null) {
+                  throw closeFailure;
+                }
+                return null;
+              }
+              if ("isClosed".equals(name)) {
+                return closedFlag.get();
+              }
+              return defaultReturn(method.getReturnType());
+            });
+  }
+
+  private static Statement proxyStatement(
+      Throwable closeFailure, AtomicInteger closeCalls, AtomicBoolean closedFlag) {
+    return (Statement)
+        Proxy.newProxyInstance(
+            DatabaseLeaseLifecycleRegression.class.getClassLoader(),
+            new Class<?>[] {Statement.class},
+            (proxy, method, args) -> {
+              if ("close".equals(method.getName())) {
+                closeCalls.incrementAndGet();
+                if (closedFlag != null) {
+                  closedFlag.set(true);
+                }
+                if (closeFailure != null) {
+                  throw closeFailure;
+                }
+                return null;
+              }
+              return defaultReturn(method.getReturnType());
+            });
+  }
+
+  private static Connection proxyConnection(
+      PreparedStatement prepared, AtomicBoolean closedFlag) {
+    return (Connection)
+        Proxy.newProxyInstance(
+            DatabaseLeaseLifecycleRegression.class.getClassLoader(),
+            new Class<?>[] {Connection.class},
+            (proxy, method, args) -> {
+              String name = method.getName();
+              if ("prepareStatement".equals(name)) {
+                return prepared;
+              }
+              if ("close".equals(name)) {
+                closedFlag.set(true);
+                return null;
+              }
+              if ("isClosed".equals(name)) {
+                return closedFlag.get();
+              }
+              return defaultReturn(method.getReturnType());
+            });
+  }
+
+  private static Object defaultReturn(Class<?> type) {
+    if (type == boolean.class) {
+      return false;
+    }
+    if (type == int.class) {
+      return 0;
+    }
+    if (type == long.class) {
+      return 0L;
+    }
+    return null;
+  }
+
+  private static void runSelectQuery(Database db) throws SQLException {
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement(SELECT_ONE);
+        ResultSet rs = ps.executeQuery()) {
+      expect(rs.next() && rs.getInt(1) == 1, "expected SELECT 1 to return 1");
+    }
+  }
+
+  private static void runOnLoop(EventExecutor loop, ThrowingAction action) throws Exception {
+    Future<Throwable> future =
+        loop.submit(
+            () -> {
+              try {
+                action.run();
+                return null;
+              } catch (Throwable failure) {
+                return failure;
+              }
+            });
+    Throwable failure = future.get(5, TimeUnit.SECONDS);
+    if (failure instanceof Exception ex) {
+      throw ex;
+    }
+    if (failure instanceof Error err) {
+      throw err;
+    }
+    if (failure != null) {
+      throw new AssertionError("unexpected throwable", failure);
+    }
+  }
+
+  private static <T extends Throwable> T expectThrows(Class<T> type, ThrowingAction action) {
+    try {
+      action.run();
+    } catch (Throwable failure) {
+      Throwable actual =
+          failure instanceof InvocationTargetException ite ? ite.getCause() : failure;
+      if (type.isInstance(actual)) {
+        return type.cast(actual);
+      }
+      throw new AssertionError("expected " + type.getName() + " but got " + actual, actual);
+    }
+    throw new AssertionError("expected " + type.getName() + " to be thrown");
+  }
+
+  private static void expectCounts(
+      Database db, int checkedOut, int idle, int cached, String message) {
+    int[] actual = db.openLeaseCounts();
+    int[] expected = {checkedOut, idle, cached};
+    expect(
+        Arrays.equals(actual, expected),
+        message + ": expected=" + Arrays.toString(expected) + " actual=" + Arrays.toString(actual));
+  }
+
+  private static void expect(boolean ok, String message) {
+    if (!ok) {
+      throw new AssertionError(message);
+    }
+  }
+
+  private static void deleteTree(Path root) throws Exception {
+    if (!Files.exists(root)) {
+      return;
+    }
+    try (var stream = Files.walk(root)) {
+      var paths = stream.sorted((a, b) -> b.compareTo(a)).toList();
+      for (Path path : paths) {
+        Files.deleteIfExists(path);
+      }
+    }
+  }
+
+  @FunctionalInterface
+  private interface ThrowingAction {
+    void run() throws Throwable;
+  }
+}

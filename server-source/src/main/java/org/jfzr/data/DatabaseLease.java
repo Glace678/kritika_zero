@@ -105,22 +105,51 @@ final class DatabaseLease implements java.lang.reflect.InvocationHandler {
     return call(physical, method, args);
   }
 
-  private void closeLease() throws SQLException {
+  private void closeLease() throws Throwable {
     if (done) {
       return;
     }
     done = true;
+    Throwable primary = null;
     try {
       for (Statement currentStatement : children) {
         try {
           currentStatement.close();
-        } catch (SQLException sqlFailure) {
+        } catch (Throwable failure) {
           reusable = false;
+          primary = recordFailure(primary, failure);
         }
       }
     } finally {
       children.clear();
-      owner.release(turn, physical, reusable);
+      try {
+        owner.release(turn, physical, reusable);
+      } catch (Throwable releaseFailure) {
+        primary = recordFailure(primary, releaseFailure);
+      }
+    }
+    if (primary != null) {
+      throw primary;
+    }
+  }
+
+  private static Throwable recordFailure(Throwable primary, Throwable failure) {
+    if (primary == null) {
+      return failure;
+    }
+    if (failure != primary) {
+      primary.addSuppressed(failure);
+    }
+    return primary;
+  }
+
+  private static void closeStatementSuppressed(Statement statement, Throwable primary) {
+    try {
+      statement.close();
+    } catch (Throwable closeFailure) {
+      if (closeFailure != primary) {
+        primary.addSuppressed(closeFailure);
+      }
     }
   }
 
@@ -152,37 +181,39 @@ final class DatabaseLease implements java.lang.reflect.InvocationHandler {
       }
     }
 
-    void close() throws SQLException {
+    void close() throws Throwable {
       if (closed || done) {
         return;
       }
       closed = true;
       cursor++;
       children.remove(inputStatement);
+      boolean closingStatement = false;
       try {
-        if (clean && reusable) {
-          var ps = (java.sql.PreparedStatement) inputStatement;
-          if (current != null) {
-            current.close();
-            current = null;
-          }
-          ps.clearParameters();
-          ps.clearBatch();
-          ps.clearWarnings();
-          if (owner.give(turn, physical, key, ps)) {
-            return;
-          }
+        if (clean && reusable && recyclePrepared()) {
+          return;
         }
+        closingStatement = true;
         inputStatement.close();
-      } catch (SQLException ex) {
+      } catch (Throwable ex) {
         reusable = false;
-        try {
-          inputStatement.close();
-        } catch (SQLException sqlFailure) {
-          ex.addSuppressed(sqlFailure);
+        if (!closingStatement) {
+          closeStatementSuppressed(inputStatement, ex);
         }
         throw ex;
       }
+    }
+
+    private boolean recyclePrepared() throws SQLException {
+      var ps = (java.sql.PreparedStatement) inputStatement;
+      if (current != null) {
+        current.close();
+        current = null;
+      }
+      ps.clearParameters();
+      ps.clearBatch();
+      ps.clearWarnings();
+      return owner.give(turn, physical, key, ps);
     }
 
     public Object invoke(Object value, java.lang.reflect.Method inputMethod, Object[] arguments)

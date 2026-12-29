@@ -172,7 +172,7 @@ public final class Database implements AutoCloseable {
   public Connection open() throws SQLException {
     io.netty.util.concurrent.EventExecutor executor =
         io.netty.util.internal.ThreadExecutorMap.currentExecutor();
-    ReadTurn turn = null;
+    ReadTurn turn;
     Connection physical = null;
     synchronized (this) {
       if (closed) {
@@ -180,27 +180,50 @@ public final class Database implements AutoCloseable {
       }
 
       turn = readerTurn(executor);
-      if (turn != null) {
+      if (turn != null && turn.idle != null) {
         physical = turn.idle;
         turn.idle = null;
+        checkedOut.add(physical);
       }
     }
-    if (physical == null) {
-      physical = DriverManager.getConnection(jdbcUrl, connectOptions);
-      if (readOnlySnapshot && !physical.isReadOnly()) {
-        physical.close();
-        throw new SQLException("Expected SQLite read-only mode");
-      }
+    if (physical != null) {
+      return new DatabaseLease(this, turn, physical).connection;
+    }
+
+    physical = DriverManager.getConnection(jdbcUrl, connectOptions);
+    if (readOnlySnapshot) {
+      verifyReadOnly(physical);
     }
 
     synchronized (this) {
       if (closed) {
-        physical.close();
+        closePhysical(physical);
         throw new SQLException("Database is closed");
       }
       checkedOut.add(physical);
     }
     return new DatabaseLease(this, turn, physical).connection;
+  }
+
+  private static void verifyReadOnly(Connection physical) throws SQLException {
+    try {
+      if (!physical.isReadOnly()) {
+        throw new SQLException("Expected SQLite read-only mode");
+      }
+    } catch (Throwable failure) {
+      closeQuietly(physical, failure);
+      throw failure;
+    }
+  }
+
+  private static void closeQuietly(Connection inputConnection, Throwable primary) {
+    try {
+      inputConnection.close();
+    } catch (Throwable closeFailure) {
+      if (closeFailure != primary) {
+        primary.addSuppressed(closeFailure);
+      }
+    }
   }
 
   // Called under the database lock; termination removes this loop's cached connection.
