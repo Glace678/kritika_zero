@@ -113,7 +113,7 @@ public final class ToughnessEngine {
   private static final class Target {
     int serial;
     double maximum, current;
-    boolean nativeGauge, broken;
+    boolean nativeGauge, broken, hasImmuneUntil;
     long breakUntil, immuneUntil, resetNanos, immunity;
     Map<String, String> values;
   }
@@ -252,7 +252,12 @@ public final class ToughnessEngine {
         ToughnessCatalog.number(values, "TG_Off_ResetTime", policy.fallbackBreakNanos() / 1e9);
     double immunity =
         ToughnessCatalog.number(values, "TG_UnhitableTime", policy.immunityNanos() / 1e9);
-    if (seconds <= 0 || seconds > 120 || immunity < 0 || immunity > 120) {
+    if (!Double.isFinite(seconds)
+        || seconds <= 0
+        || seconds > 120
+        || !Double.isFinite(immunity)
+        || immunity < 0
+        || immunity > 120) {
       throw new IllegalArgumentException("Invalid native TG duration");
     }
 
@@ -336,7 +341,7 @@ public final class ToughnessEngine {
     Target currentTarget = targets.get(serial);
     if (currentTarget == null
         || currentTarget.broken
-        || now < currentTarget.immuneUntil
+        || (currentTarget.hasImmuneUntil && now - currentTarget.immuneUntil < 0L)
         || hit.type() == null
         || !Double.isFinite(hit.appliedDamage() + hit.skillRate())
         || hit.appliedDamage() <= 0
@@ -364,7 +369,7 @@ public final class ToughnessEngine {
     currentTarget.current = Math.max(0, currentTarget.current - amount);
     if (currentTarget.current == 0) {
       currentTarget.broken = true;
-      currentTarget.breakUntil = Math.addExact(now, currentTarget.resetNanos);
+      currentTarget.breakUntil = now + currentTarget.resetNanos;
     }
     mark(currentTarget);
     return true;
@@ -372,8 +377,11 @@ public final class ToughnessEngine {
 
   public synchronized void advance(long now) {
     for (Target currentTarget : targets.values()) {
-      if (currentTarget.broken && now >= currentTarget.breakUntil) {
+      if (currentTarget.broken && now - currentTarget.breakUntil >= 0L) {
         restore(currentTarget, currentTarget.breakUntil);
+      }
+      if (currentTarget.hasImmuneUntil && now - currentTarget.immuneUntil >= 0L) {
+        currentTarget.hasImmuneUntil = false;
       }
     }
   }
@@ -416,7 +424,8 @@ public final class ToughnessEngine {
     target.current = target.maximum;
     target.broken = false;
     target.breakUntil = 0;
-    target.immuneUntil = Math.addExact(immunityBase, target.immunity);
+    target.immuneUntil = immunityBase + target.immunity;
+    target.hasImmuneUntil = target.immunity > 0;
     mark(target);
   }
 

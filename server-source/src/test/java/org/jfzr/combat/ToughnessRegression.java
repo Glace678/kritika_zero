@@ -295,8 +295,81 @@ public final class ToughnessRegression {
     Files.write(out, rows);
   }
 
+  private static void wraparound() throws Exception {
+    var fresh = ToughnessEngine.fixture(POLICY, 7, 200, true, Map.of());
+    check(fresh.hit(7, hit(1, 0, 1, 5, ToughnessEngine.HitType.BASIC), Long.MIN_VALUE + 10L), "fresh negative now");
+    var engine = ToughnessEngine.fixture(POLICY, 12, 200, true, Map.of());
+    long t0 = Long.MAX_VALUE - 500L;
+    check(engine.hit(12, hit(1, 0, 1, 5, ToughnessEngine.HitType.BASIC), t0 - 10L), "pre-wrap hit");
+    check(engine.hit(12, hit(2, 0, 1, 5, ToughnessEngine.HitType.CRASH), t0), "wrap break hit");
+    long breakUntil = t0 + 1500L;
+    long immuneUntil = breakUntil + 1000L;
+    check(engine.snapshot(12, breakUntil - 1L).broken(), "wrap break before deadline");
+    check(!engine.snapshot(12, breakUntil).broken(), "wrap break recovers at exact deadline");
+    check(!engine.hit(12, hit(3, 0, 1, 5, ToughnessEngine.HitType.BASIC), immuneUntil - 1L), "wrap immunity active");
+    check(engine.hit(12, hit(3, 0, 1, 5, ToughnessEngine.HitType.BASIC), immuneUntil), "wrap immunity ends");
+    engine.phase(12, Long.MAX_VALUE - 100L);
+    check(!engine.hit(12, hit(4, 0, 1, 5, ToughnessEngine.HitType.BASIC), Long.MAX_VALUE + 899L), "wrap phase immune");
+    check(engine.hit(12, hit(4, 0, 1, 5, ToughnessEngine.HitType.BASIC), Long.MAX_VALUE + 900L), "wrap phase ends");
+    var mods = new CombatModifiers();
+    long start = Long.MAX_VALUE - 50L, end = start + 100L;
+    mods.put("timed", Map.of("AttackPower", 10.0), end);
+    mods.putPermanent("perm", Map.of("AttackPower", 5.0));
+    var base = Map.of("AttackPower", 100.0);
+    check(mods.apply(base, start).get("AttackPower") == 115.0, "wrap timed+perm before wrap");
+    check(mods.apply(base, end - 1L).get("AttackPower") == 115.0, "wrap timed+perm after wrap");
+    check(mods.apply(base, end).get("AttackPower") == 105.0, "wrap timed expires, perm stays");
+    check(mods.apply(base, Long.MAX_VALUE).get("AttackPower") == 105.0, "perm survives MAX_VALUE");
+    check(mods.apply(base, Long.MIN_VALUE).get("AttackPower") == 105.0, "perm survives MIN_VALUE");
+    towerBuffBounds();
+  }
+
+  private static void towerBuffBounds() throws Exception {
+    Path dir = Files.createTempDirectory("tower-buffs-bounds-");
+    try {
+      Path db = Files.createDirectories(dir.resolve("Common/Database/Buff"));
+      String[] durs = {"Infinity", "-Infinity", "NaN", "0", "-2", "86401", "-1", "10"};
+      StringBuilder defs = new StringBuilder("<Root><Buffs>");
+      StringBuilder floors = new StringBuilder("<SelectBuffListOnFloor>");
+      StringBuilder table = new StringBuilder("<BuffTable>");
+      for (int i = 0; i < durs.length; i++) {
+        String id = "B" + i;
+        defs.append("<item><Id value='").append(id)
+            .append("'/><StateId value='Buff_SetStatusDelta'/><Levels><item><Level value='1'/><Params>")
+            .append("<item><key value='StatusId'/><value value='AttackPower'/></item>")
+            .append("<item><key value='StatusDeltaValue'/><value value='5'/></item>")
+            .append("</Params></item></Levels></item>");
+        floors.append("<item><key value='").append(i + 1)
+            .append("'/><value><item value='").append(id).append("'/></value></item>");
+        table.append("<item><ConditionFunc value=''/><StartTime value='0'/><BuffId value='")
+            .append(id).append("'/><Level value='1'/><Duration value='").append(durs[i]).append("'/></item>");
+      }
+      Files.writeString(db.resolve("StageBuff.xml"), defs.append("</Buffs></Root>").toString());
+      Files.writeString(dir.resolve("Common/Database/StatusDeltaInfo.xml"), "<Root><List/></Root>");
+      var cfg = CombatXml.parseBytes(("<Cfg>" + floors + "</SelectBuffListOnFloor>" + table + "</BuffTable></Cfg>")
+          .getBytes(StandardCharsets.UTF_8));
+      var buffs = new TowerBuffs(dir, cfg);
+      var mods = new CombatModifiers();
+      var rng = new Random(0);
+      for (int floor = 1; floor <= 6; floor++) {
+        check(!buffs.claim(floor, new HashSet<>(), mods, Long.MAX_VALUE - 10L, rng), "reject bad duration " + floor);
+      }
+      long now = Long.MAX_VALUE - 100L;
+      check(buffs.claim(7, new HashSet<>(), mods, now, rng), "accept permanent -1");
+      check(buffs.claim(8, new HashSet<>(), mods, now, rng), "accept finite timed 10s");
+      long timedEnd = now + 10_000_000_000L;
+      check(mods.apply(Map.of("AttackPower", 10.0), timedEnd - 1L).get("AttackPower") == 20.0, "tower timed+perm");
+      check(mods.apply(Map.of("AttackPower", 10.0), timedEnd).get("AttackPower") == 15.0, "tower timed expired");
+    } finally {
+      try (var walk = Files.walk(dir)) {
+        walk.sorted(Comparator.reverseOrder()).forEach(p -> p.toFile().delete());
+      }
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     lifecycle();
+    wraparound();
     batch();
     tuning();
     wire();
