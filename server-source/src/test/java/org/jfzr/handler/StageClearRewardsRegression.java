@@ -51,6 +51,7 @@ public final class StageClearRewardsRegression {
     if (args.length == 1) {
       dailySettlement(java.nio.file.Path.of(args[0]).toRealPath());
     }
+    crossPathIdempotency();
     System.out.println("PASS: credit, duplicate, XP rollback, missing receipt and failed license retry;"
         + " each award once");
   }
@@ -397,6 +398,173 @@ public final class StageClearRewardsRegression {
         || scalar(db, "SELECT count(*) FROM stage_clear_commit") != receipts) {
       throw new AssertionError("A failed or repeated clear incorrectly changed gold or receipt count");
     }
+  }
+
+  private static void crossPathIdempotency() throws Exception {
+    var home = java.nio.file.Files.createTempDirectory("stage-clear-cross-path-");
+    var file = home.resolve("fixture.sqlite");
+    try (var db = new org.jfzr.data.Database(file.toString(), org.jfzr.balance.SoloBalance.VANILLA)) {
+      var cards = new org.jfzr.data.dao.StageSettlementDao(db, new java.util.Random(42));
+      try (var conn = db.open()) {
+        installCrossPathFixture(conn);
+        verifyCardOnlyRun(conn, cards, "run-card-only-no-table", 1000L, 10L, 0L);
+        verifyClearThenCard(conn, cards, "run-clear-then-card", 1145L, 70L, 1L);
+        verifyCardThenClear(conn, cards, "run-card-then-clear", 1290L, 130L, 2L);
+        verifyCardOnlyRun(conn, cards, "run-card-only-with-table", 1435L, 190L, 3L);
+      }
+    } finally {
+      for (String suffix : java.util.List.of("", "-wal", "-shm", "-journal")) {
+        java.nio.file.Files.deleteIfExists(home.resolve("fixture.sqlite" + suffix));
+      }
+      java.nio.file.Files.deleteIfExists(home);
+    }
+  }
+
+  private static void verifyCardOnlyRun(Connection conn, org.jfzr.data.dao.StageSettlementDao cards,
+      String run, long goldBefore, long xpBefore, long gemsBefore) throws Exception {
+    cards.prepare(7, run, "StCross", "HARD", "SS", 2);
+    var claim = cards.claim(7, run, 0);
+    if (!claim.ok() || claim.replay()) {
+      throw new AssertionError("Card-only claim failed: " + run);
+    }
+    assertCrossPathState(conn, run, goldBefore + 145L, xpBefore + 60L, gemsBefore + 1L, 100L, 20L, 40L, 20L);
+  }
+
+  private static void verifyClearThenCard(Connection conn, org.jfzr.data.dao.StageSettlementDao cards,
+      String run, long goldBefore, long xpBefore, long gemsBefore) throws Exception {
+    var first = StageClearRewards.commit(conn, 7, run, "StCross", "HARD", 12, CLEAR);
+    if (!first.committed() || first.goldAfter() != goldBefore + 120L || first.expGranted() != 60L) {
+      throw new AssertionError("0x3BBF clear commit did not grant single net gold/xp");
+    }
+    cards.prepare(7, run, "StCross", "HARD", "SS", 2);
+    var claim = cards.claim(7, run, 0);
+    if (!claim.ok() || claim.replay()) {
+      throw new AssertionError("0x1B1D claim after 0x3BBF failed");
+    }
+    assertCrossPathState(conn, run, goldBefore + 145L, xpBefore + 60L, gemsBefore + 1L, 0L, 0L, 0L, 0L);
+    var clearReplay = StageClearRewards.commit(conn, 7, run, "StCross", "HARD", 12, CLEAR);
+    var cardReplay = cards.claim(7, run, 0);
+    if (!clearReplay.alreadyCleared() || clearReplay.committed() || !cardReplay.ok() || !cardReplay.replay()) {
+      throw new AssertionError("Replay after 0x3BBF->0x1B1D was not idempotent");
+    }
+    assertCrossPathState(conn, run, goldBefore + 145L, xpBefore + 60L, gemsBefore + 1L, 0L, 0L, 0L, 0L);
+  }
+
+  private static void verifyCardThenClear(Connection conn, org.jfzr.data.dao.StageSettlementDao cards,
+      String run, long goldBefore, long xpBefore, long gemsBefore) throws Exception {
+    cards.prepare(7, run, "StCross", "HARD", "SS", 2);
+    var claim = cards.claim(7, run, 0);
+    if (!claim.ok() || claim.replay()) {
+      throw new AssertionError("0x1B1D claim before 0x3BBF failed");
+    }
+    var clear = StageClearRewards.commit(conn, 7, run, "StCross", "HARD", 12, CLEAR);
+    if (!clear.committed() || clear.goldAfter() != goldBefore + 145L || clear.expGranted() != 0L) {
+      throw new AssertionError("0x3BBF after 0x1B1D double-granted rewards");
+    }
+    if (scalar(conn, "SELECT clear_gold FROM stage_clear_commit WHERE character_id=7 AND run_id='" + run + "'") != 0L
+        || scalar(conn, "SELECT clear_exp FROM stage_clear_commit WHERE character_id=7 AND run_id='" + run + "'") != 0L) {
+      throw new AssertionError("stage_clear_commit after 0x1B1D must record zero clear_gold and clear_exp");
+    }
+    assertCrossPathState(conn, run, goldBefore + 145L, xpBefore + 60L, gemsBefore + 1L, 100L, 20L, 40L, 20L);
+    var cardReplay = cards.claim(7, run, 0);
+    var clearReplay = StageClearRewards.commit(conn, 7, run, "StCross", "HARD", 12, CLEAR);
+    if (!cardReplay.ok() || !cardReplay.replay() || !clearReplay.alreadyCleared() || clearReplay.committed()) {
+      throw new AssertionError("Replay after 0x1B1D->0x3BBF was not idempotent");
+    }
+    assertCrossPathState(conn, run, goldBefore + 145L, xpBefore + 60L, gemsBefore + 1L, 100L, 20L, 40L, 20L);
+  }
+
+  private static void assertCrossPathState(Connection conn, String run, long expectedGold, long expectedXp,
+      long expectedGems, long goldBase, long goldDiff, long xpBase, long xpDiff) throws SQLException {
+    if (scalar(conn, "SELECT gold FROM game_character WHERE id=7") != expectedGold
+        || scalar(conn, "SELECT exp FROM game_character WHERE id=7") != expectedXp
+        || scalar(conn, "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE character_id=7 AND item_id='TestGem'") != expectedGems) {
+      throw new AssertionError("Unexpected gold/xp/item state for " + run);
+    }
+    if (scalar(conn, "SELECT stage_base FROM p3_stage_ledger WHERE character_id=7 AND run_id='" + run + "' AND asset='GOLD'") != goldBase
+        || scalar(conn, "SELECT difficulty_delta FROM p3_stage_ledger WHERE character_id=7 AND run_id='" + run + "' AND asset='GOLD'") != goldDiff
+        || scalar(conn, "SELECT stage_base FROM p3_stage_ledger WHERE character_id=7 AND run_id='" + run + "' AND asset='XP'") != xpBase
+        || scalar(conn, "SELECT difficulty_delta FROM p3_stage_ledger WHERE character_id=7 AND run_id='" + run + "' AND asset='XP'") != xpDiff
+        || scalar(conn, "SELECT SUM(amount) FROM p3_stage_posting WHERE character_id=7 AND run_id='" + run + "'") != 0L) {
+      throw new AssertionError("Unexpected ledger or non-zero posting balance for " + run);
+    }
+    if (scalar(conn, "SELECT COUNT(*) FROM character_exp_event WHERE character_id=7 AND event_key='stage:clear:" + run + "' AND source='STAGE_CLEAR'") != 1L
+        || scalar(conn, "SELECT COUNT(*) FROM character_exp_event WHERE character_id=7 AND event_key LIKE '%" + run + "'") != 1L) {
+      throw new AssertionError("Expected exactly one unified stage:clear XP event for " + run);
+    }
+  }
+
+  private static void installCrossPathFixture(Connection conn) throws SQLException {
+    try (var sql = conn.createStatement()) {
+      sql.execute("CREATE TABLE account(id INTEGER PRIMARY KEY,cash_point INTEGER,bound_cash_point INTEGER)");
+      sql.execute("INSERT INTO account VALUES(1,0,0)");
+      sql.execute("CREATE TABLE account_vip(account_id INTEGER PRIMARY KEY,membership_expire TEXT)");
+      sql.execute("INSERT INTO account_vip VALUES(1,'2099-01-01 00:00:00')");
+      sql.execute("CREATE TABLE game_character(id INTEGER PRIMARY KEY,account_id INTEGER,class_id INTEGER,"
+          + "level INTEGER,exp INTEGER,gold INTEGER,updated_at TEXT)");
+      sql.execute("INSERT INTO game_character VALUES(7,1,1,1,10,1000,CURRENT_TIMESTAMP)");
+      sql.execute("CREATE TABLE character_progression(character_id INTEGER PRIMARY KEY,skill_points INTEGER,updated_at TEXT)");
+      sql.execute("CREATE TABLE character_exp_curve(level INTEGER PRIMARY KEY,required_exp INTEGER)");
+      sql.execute("INSERT INTO character_exp_curve VALUES(1,1000),(2,1000),(3,1000),(4,1000),(5,1000)");
+      sql.execute("CREATE TABLE character_exp_event(character_id INTEGER,event_key TEXT,amount INTEGER,source TEXT,"
+          + "old_level INTEGER,new_level INTEGER,old_exp INTEGER,new_exp INTEGER,old_sp INTEGER,new_sp INTEGER,"
+          + "base_amount INTEGER,multiplier INTEGER,PRIMARY KEY(character_id,event_key))");
+      sql.execute("CREATE TABLE gameplay_setting(key TEXT PRIMARY KEY,value TEXT)");
+      sql.execute("INSERT INTO gameplay_setting VALUES('progression.max_level','5'),('progression.experience_multiplier','1')");
+      sql.execute("CREATE TABLE ClassInfo(row_id INTEGER PRIMARY KEY,Id TEXT,ClassType TEXT)");
+      sql.execute("INSERT INTO ClassInfo VALUES(1,'WARRIOR','1')");
+      sql.execute("CREATE TABLE skill_level_growth_rule(skill_id TEXT,enabled INTEGER)");
+      sql.execute("CREATE TABLE Skill(row_id INTEGER PRIMARY KEY,Id TEXT,OwnerClassType TEXT,UsableClassTypeList TEXT,"
+          + "SkillType TEXT,SkillDetailInfo_SpToLearn TEXT,SkillDetailInfo_MinLevelToLearn INTEGER,"
+          + "SkillDetailInfo_LearnInterval INTEGER,SkillDetailInfo_MaxLevel INTEGER,"
+          + "SkillDetailInfo_AutoLearnSkillLevel INTEGER,SkillDetailInfo_LimitedLevel INTEGER)");
+      sql.execute("CREATE TABLE StageInfo(row_id INTEGER PRIMARY KEY,Id TEXT,StageType TEXT,Level INTEGER,"
+          + "ClearExp INTEGER,ClearGold INTEGER,StageClearRewardRule_Id TEXT,"
+          + "StageClearRewardRule_EquipableItemLevelRange TEXT,StageClearRewardRule_VipAdditionalRewardId TEXT)");
+      sql.execute("INSERT INTO StageInfo VALUES(1,'StCross','STAGE',10,40,100,'R_GOLD','(10,10)','R_ITEM')");
+      sql.execute("CREATE TABLE StageDifficultySettingInfo(row_id INTEGER PRIMARY KEY,Id TEXT,"
+          + "StageClearBonus_ExpBonusRate TEXT,StageClearBonus_GoldBonusRate TEXT)");
+      sql.execute("INSERT INTO StageDifficultySettingInfo VALUES(1,'HARD','0.5','0.2')");
+      installCrossPathInventoryAndRules(sql);
+      sql.execute("CREATE TABLE stage_difficulty_enum(name TEXT PRIMARY KEY,wire_value INTEGER)");
+      sql.execute("CREATE TABLE stage_difficulty_rule(stage_id TEXT,difficulty TEXT)");
+      sql.execute("CREATE TABLE character_stage_clear(character_id INTEGER,run_id TEXT,stage_id TEXT,"
+          + "difficulty TEXT,next_difficulty TEXT,PRIMARY KEY(character_id,run_id))");
+      sql.execute("CREATE TABLE character_stage_license(character_id INTEGER,stage_id TEXT,difficulty TEXT,"
+          + "oid INTEGER UNIQUE,license_type INTEGER,source TEXT,PRIMARY KEY(character_id,stage_id,difficulty))");
+      sql.execute("INSERT INTO stage_difficulty_enum VALUES('NORMAL',1),('HARD',2)");
+    }
+  }
+
+  private static void installCrossPathInventoryAndRules(java.sql.Statement sql) throws SQLException {
+    org.jfzr.data.StageSettlementMigration.createSettlementTables(sql);
+    sql.execute("INSERT INTO stage_settlement_rule VALUES('R_GOLD','HARD','SS',"
+        + "'<item><CategoryDropInfoIds><item value=\"CAT_GOLD\"/></CategoryDropInfoIds>"
+        + "<RandomDropInfo><DropCount value=\"0\"/></RandomDropInfo></item>','test')");
+    sql.execute("INSERT INTO stage_settlement_rule VALUES('R_ITEM','HARD','SS',"
+        + "'<item><CategoryDropInfoIds><item value=\"CAT_ITEM\"/></CategoryDropInfoIds>"
+        + "<RandomDropInfo><DropCount value=\"0\"/></RandomDropInfo></item>','test')");
+    sql.execute("CREATE TABLE monster_loot_category(category_id TEXT PRIMARY KEY,definition_xml TEXT)");
+    sql.execute("INSERT INTO monster_loot_category VALUES('CAT_GOLD','<item><DropCount value=\"1.0f\"/>"
+        + "<DropProbability value=\"100.0f\"/><Gold><AmountRange value=\"(25,25)\"/><DropCount value=\"(1,1)\"/>"
+        + "<Probability value=\"100.0\"/></Gold><DropInfos/></item>')");
+    sql.execute("INSERT INTO monster_loot_category VALUES('CAT_ITEM','<item><DropCount value=\"1.0f\"/>"
+        + "<DropProbability value=\"100.0f\"/><Gold><DropCount value=\"(0,0)\"/><Probability value=\"(0.00)\"/></Gold>"
+        + "<DropInfos><item><Id value=\"TestGem\"/><Probability value=\"100.0\"/></item></DropInfos></item>')");
+    sql.execute("CREATE TABLE inventory_tab_map(code TEXT,tab_value INTEGER,scope TEXT)");
+    sql.execute("INSERT INTO inventory_tab_map VALUES('MISC',2,'CHARACTER')");
+    sql.execute("CREATE TABLE InventoryExtendLevelInfo(src_file TEXT,Level INTEGER,InventorySize INTEGER,ExtendPrice INTEGER)");
+    sql.execute("INSERT INTO InventoryExtendLevelInfo VALUES('GeneralInfo_CN.xml',1,40,0)");
+    sql.execute("CREATE TABLE character_inventory_expansion(character_id INTEGER PRIMARY KEY,paid_expand_level INTEGER)");
+    sql.execute("CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY,Id TEXT,Grade TEXT,ItemLevel INTEGER,"
+        + "InventoryTab TEXT,MaxStackCount INTEGER,MaxPossessionLimit INTEGER,EquipInfo_MaxDurability REAL)");
+    sql.execute("INSERT INTO ItemInfo VALUES(2,'TestGem','HIGH',10,'MISC',99,0,0)");
+    sql.execute("CREATE TABLE character_inventory(id INTEGER PRIMARY KEY AUTOINCREMENT,character_id INTEGER,"
+        + "slot_key INTEGER,slot_index INTEGER,item_serial INTEGER,item_serial_hi INTEGER,item_id TEXT,"
+        + "item_row_id INTEGER,grade TEXT,durability REAL,stack_count INTEGER,equipped INTEGER,tab INTEGER,"
+        + "option_choice TEXT,enhance_level INTEGER NOT NULL DEFAULT 0)");
+    sql.execute("CREATE TABLE equipment_instance_status(instance_id INTEGER,kind TEXT,status_key TEXT,"
+        + "value REAL,source TEXT,PRIMARY KEY(instance_id,kind,status_key))");
   }
 
   private static long scalar(Connection db, String query) throws SQLException {
