@@ -37,6 +37,23 @@ public final class StagePortals {
     }
   }
 
+  public static boolean hasGate(StageGraph stage, String sectorId, String gateId) {
+    if (stage == null || sectorId == null || gateId == null) {
+      return false;
+    }
+    var sector = stage.sectors().get(sectorId);
+    if (sector != null && sector.gates().containsKey(gateId)) {
+      return true;
+    }
+    var endpoint = new Endpoint(stage.id(), sectorId, gateId);
+    for (var link : stage.links()) {
+      if (link.endpoints().contains(endpoint)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   public static boolean contains(StageGraph stage, Endpoint endpoint) {
     if (!stage.id().equals(endpoint.stage())) {
       return false;

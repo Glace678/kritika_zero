@@ -235,6 +235,14 @@ public final class PhaseBStageReplayRegression {
         "character_inventory_expansion", "inventory_expansion_product", "quest_rule_definition",
         "equipment_slot_map", "p4_account_collection"), false);
     try (Connection c = db.open(); Statement s = c.createStatement()) {
+      s.execute("CREATE TABLE IF NOT EXISTS ClassInfo(row_id INTEGER PRIMARY KEY, Id TEXT, ClassType TEXT, BaseClass TEXT)");
+      s.execute("CREATE TABLE IF NOT EXISTS stage_default_license(class_code TEXT, stage_id TEXT, difficulty TEXT, source TEXT)");
+      s.execute("CREATE TABLE IF NOT EXISTS quest_stage_license_reward(stage_id TEXT, difficulty TEXT, quest_id TEXT, event TEXT)");
+      s.execute("CREATE TABLE IF NOT EXISTS character_quest(character_id INTEGER, quest_id TEXT, state TEXT, on_notice INTEGER DEFAULT 0, notice_order INTEGER, PRIMARY KEY(character_id, quest_id))");
+      s.execute("CREATE TABLE IF NOT EXISTS character_quest_history(character_id INTEGER, quest_id TEXT, completed_at INTEGER, submitted_at INTEGER, archived_at INTEGER, PRIMARY KEY(character_id, quest_id))");
+      s.execute("CREATE TABLE IF NOT EXISTS character_dungeon_entry(id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER, stage_id TEXT, difficulty TEXT, origin_village TEXT, origin_sector TEXT, origin_x REAL, origin_y REAL, origin_z REAL, entered_at INTEGER)");
+      s.execute("CREATE TABLE IF NOT EXISTS equipment_slot_map(slot_name TEXT, group_name TEXT, slot_index INTEGER, equip_part INTEGER, tab_name TEXT, enabled INTEGER, note TEXT)");
+      s.execute("INSERT OR IGNORE INTO ClassInfo(row_id, Id, ClassType, BaseClass) VALUES(1,'WARRIOR','1','')");
       s.execute("INSERT OR IGNORE INTO equipment_slot_map VALUES('MAIN_WEAPON','BASIC',0,0,'EQUIPMENT_TAB',1,NULL)");
       seedWorldAndAccountRows(s);
     }
@@ -299,6 +307,8 @@ public final class PhaseBStageReplayRegression {
     s.execute("INSERT OR IGNORE INTO WarpGate VALUES(1,'WarpGateLinkInfo','1','0','WarpGate01','(1,2)','(0,0,1)','Ep01Village01','Sector01','WarpGate01')");
     s.execute("INSERT OR IGNORE INTO WarpGate VALUES(2,'WarpGateLinkInfo','1','0','WarpGate01','(5,6)','(0,0,1)','Ep02Village02','Sector01','WarpGate01')");
     s.execute("INSERT OR IGNORE INTO WarpGate VALUES(3,'Sector','2','0','WarpGate01','(5,6)','(0,0,1)','Ep02Village02','Sector01','WarpGate01')");
+    s.execute("INSERT OR IGNORE INTO WarpGate VALUES(6,'Sector','1','1','WarpGate02','(2,2)','(0,0,1)','Ep01Village01','Sector01','WarpGate02')");
+    s.execute("INSERT OR IGNORE INTO WarpGate VALUES(7,'Sector','2','1','OtherStageGate','(6,6)','(0,0,1)','Ep02Village02','Sector01','OtherStageGate')");
     s.execute("INSERT OR IGNORE INTO WarpGateLinkInfo VALUES(2,'StageInfo','1','1')");
     s.execute("INSERT OR IGNORE INTO WarpGate VALUES(4,'WarpGateLinkInfo','2','0','LockedStageGate','(1,2)','(0,0,1)','Ep01Village01','Sector01','LockedStageGate')");
     s.execute("INSERT OR IGNORE INTO WarpGate VALUES(5,'WarpGateLinkInfo','2','1','LockedStageGate','(0,0)','(0,0,1)','Ep01Stage01','Sector01','LockedStageGate')");
@@ -373,11 +383,21 @@ public final class PhaseBStageReplayRegression {
     check("Ep01Village01".equals(session.currentStage()), "unlicensed cross-stage warp rejected");
 
     session.dungeonDifficulty(1);
+    byte[] preWarpStep = new org.jfzr.protocol.PacketWriter()
+        .bytes(RoleListBuilder.wstr("HeroB2")).u8(1).bytes(RoleListBuilder.wstr("WarpGate01")).toByteArray();
+    dispatch(handler, session, 0x75AA, preWarpStep);
+    drainOpcodes(channel);
+    check(queryInt(db, "SELECT COUNT(*) FROM character_location_effect_state WHERE character_id=1") == 1,
+        "warp gate state persisted before cross-village warp");
     dispatch(handler, session, 0xD753, buildChangeSectorBody("WarpGate01"));
     List<Integer> ops = drainOpcodes(channel);
     check("Ep02Village02".equals(session.currentStage()) && session.villageEntry(),
         "cross-village warp transitioned session to Ep02Village02");
     check(ops.contains(42021) && ops.contains(60229), "cross-village warp emitted JoinVillage & clock: " + ops);
+    check(org.jfzr.handler.StageSectorRouter.activeWarpGateState(1L, "Ep01Village01", "Sector01") == null,
+        "cross-village warp cleared active warp gate state");
+    check(queryInt(db, "SELECT COUNT(*) FROM character_location_effect_state WHERE character_id=1") == 0,
+        "cross-village warp cleared persisted warp gate rows");
     check("Ep02Village02".equals(queryString(db, "SELECT to_stage FROM character_warp_transition WHERE character_id=1")),
         "cross-village warp persisted in character_warp_transition");
     check("Ep02Village02".equals(queryString(db, "SELECT current_village FROM character_progress WHERE character_id=1")),

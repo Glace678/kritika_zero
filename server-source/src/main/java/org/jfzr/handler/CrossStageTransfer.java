@@ -215,6 +215,7 @@ final class CrossStageTransfer {
   private static void applyCrossStageSessionState(
       GameHandler game, Session session, StageInfoDao.Destination dest,
       CrossStageTarget target, boolean toVillage) {
+    StageWarpPresence.clearCharacter(game.ctx.database(), session);
     session.stageRoom().transfers().resetRun(session);
     session.identityFrameSent(false);
     session.currentStage(dest.stageId());

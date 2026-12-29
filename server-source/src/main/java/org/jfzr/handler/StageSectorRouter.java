@@ -27,6 +27,7 @@ import static org.jfzr.handler.GameHandler.log;
 
 public final class StageSectorRouter {
   private static final int F_STEP_IN_WARP_GATE = 25479;
+  private static final int MAX_WARP_GATE_CHARS = 256;
 
   public record WarpGateState(
       long characterId,
@@ -110,8 +111,21 @@ public final class StageSectorRouter {
     if (gateId.isBlank() || clientSession.characterId() <= 0) {
       return;
     }
-    String stageId = clientSession.currentStage() == null ? "" : clientSession.currentStage();
-    String sectorId = clientSession.combatSector() == null ? "" : clientSession.combatSector();
+    CharacterDao.Character character = CombatActionRouter.charOf(game, clientSession);
+    if (character == null || character.name() == null || character.name().isBlank()) {
+      return;
+    }
+    String stageId = clientSession.currentStage();
+    String sectorId = clientSession.combatSector();
+    if (stageId == null || stageId.isBlank() || sectorId == null || sectorId.isBlank()) {
+      return;
+    }
+    if (!isValidWarpGate(game, clientSession, stageId, sectorId, gateId)) {
+      log.debug(
+          "[Game] Rejected invalid warp gate 0x75AA char={} stage={} sector={} gate={}",
+          clientSession.characterId(), stageId, sectorId, gateId);
+      return;
+    }
     long charId = clientSession.characterId();
     String effect = resolveLocationEffect(game, stageId, sectorId, gateId);
     WarpGateState state = new WarpGateState(
@@ -119,18 +133,69 @@ public final class StageSectorRouter {
     if (!StageWarpPresence.store(game.ctx.database(), clientSession, state)) {
       return;
     }
-    CharacterDao.Character character = CombatActionRouter.charOf(game, clientSession);
-    String playerId = event.playerId();
-    if (playerId.isBlank() && character != null) {
-      playerId = character.name();
+    byte[] reply = new PacketWriter()
+        .bytes(RoleListBuilder.wstr(character.name()))
+        .u8(event.stepIn() ? 1 : 0)
+        .bytes(RoleListBuilder.wstr(gateId))
+        .toByteArray();
+    game.ctx.sendPacket(clientSession, new Packet(F_STEP_IN_WARP_GATE, reply));
+  }
+
+  private static boolean isValidWarpGate(
+      GameHandler game, Session clientSession, String stageId, String sectorId, String gateId) {
+    String lookupStage = stageId;
+    String lookupSector = sectorId;
+    var room = clientSession.stageRoom().combat();
+    if (room.hasTower()) {
+      var source = room.tower().source();
+      lookupStage = source.stage();
+      lookupSector = source.sector();
     }
-    if (!playerId.isBlank()) {
-      byte[] reply = new PacketWriter()
-          .bytes(RoleListBuilder.wstr(playerId))
-          .u8(event.stepIn() ? 1 : 0)
-          .bytes(RoleListBuilder.wstr(gateId))
-          .toByteArray();
-      game.ctx.sendPacket(clientSession, new Packet(F_STEP_IN_WARP_GATE, reply));
+    if (lookupStage == null || lookupStage.isBlank() || lookupSector == null || lookupSector.isBlank()) {
+      return false;
+    }
+    var stageGraph = game.ctx.stageInfos().catalog().stage(lookupStage);
+    if (org.jfzr.world.stage.StagePortals.hasGate(stageGraph, lookupSector, gateId)) {
+      return true;
+    }
+    return hasStaticWarpGate(game, lookupStage, lookupSector, gateId);
+  }
+
+  private static boolean hasStaticWarpGate(
+      GameHandler game, String stageId, String sectorId, String gateId) {
+    String sectorSql =
+        "SELECT 1 FROM WarpGate g"
+            + " JOIN Sector s ON g._parent_table='Sector' AND g._parent_row_id=CAST(s.row_id AS TEXT)"
+            + " JOIN StageInfo t ON s._parent_table='StageInfo' AND s._parent_row_id=CAST(t.row_id AS TEXT)"
+            + " WHERE t.Id=? AND s.Id=? AND g.Id=? LIMIT 1";
+    String linkSql =
+        "SELECT 1 FROM WarpGate"
+            + " WHERE _parent_table='WarpGateLinkInfo' AND StageId=? AND SectorId=? AND WarpGateId=? LIMIT 1";
+    try (Connection conn = game.ctx.database().open()) {
+      if (!tableExists(conn, "WarpGate")) {
+        return false;
+      }
+      if (tableExists(conn, "Sector") && tableExists(conn, "StageInfo")
+          && queryGateExists(conn, sectorSql, stageId, sectorId, gateId)) {
+        return true;
+      }
+      return queryGateExists(conn, linkSql, stageId, sectorId, gateId);
+    } catch (SQLException ex) {
+      log.warn("[Game] validate warp gate failed {}/{}/{}: {}", stageId, sectorId, gateId, ex.getMessage());
+      return false;
+    }
+  }
+
+  private static boolean queryGateExists(
+      Connection conn, String sql, String stageId, String sectorId, String gateId)
+      throws SQLException {
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, stageId);
+      ps.setString(2, sectorId);
+      ps.setString(3, gateId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
     }
   }
 
@@ -159,7 +224,7 @@ public final class StageSectorRouter {
       throw new IllegalArgumentException("Missing utf16 length");
     }
     int chars = reader.u16();
-    if (chars < 0 || chars > 256 || chars * 2 > reader.remaining()) {
+    if (chars < 0 || chars > MAX_WARP_GATE_CHARS || chars * 2 > reader.remaining()) {
       throw new IllegalArgumentException("Invalid utf16 length");
     }
     byte[] raw = reader.bytes(chars * 2);
@@ -172,7 +237,7 @@ public final class StageSectorRouter {
       return "";
     }
     int chars = (body[offset] & 255) | ((body[offset + 1] & 255) << 8);
-    if (chars <= 0 || offset + 2 + chars * 2 > body.length) {
+    if (chars <= 0 || chars > MAX_WARP_GATE_CHARS || offset + 2 + chars * 2 > body.length) {
       return "";
     }
     return new String(body, offset + 2, chars * 2, StandardCharsets.UTF_16LE).replace("\u0000", "");
@@ -263,6 +328,7 @@ public final class StageSectorRouter {
       return;
     }
 
+    StageWarpPresence.clearCharacter(game.ctx.database(), clientSession);
     room.enterSectorAfterGate(clientSession, tower.source().sector());
     clientSession.clearWaveAckCounts();
     clientSession.combatBossSector(tower.last());
@@ -322,6 +388,7 @@ public final class StageSectorRouter {
       clientSession.pendingReopenGate(destination.sectorId());
     }
 
+    StageWarpPresence.clearCharacter(game.ctx.database(), clientSession);
     game.questSync.drainDeaths(clientSession);
     MonsterExperienceSync.drain(game.ctx, clientSession);
     clientSession.stageRoom().combat().enterSectorAfterGate(clientSession, destination.sectorId());
