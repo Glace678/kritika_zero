@@ -113,7 +113,7 @@ final class PracticeDoubleSlash {
     require(GROUP.equals(CombatXml.val(item, "OwnerClassType"))
         && "ACTIVE".equals(CombatXml.val(item, "SkillType"))
         && "false".equals(CombatXml.val(item, "NeedTarget")));
-    var definition = SkillCast.definition(item, SKILL);
+    var definition = RegisteredSkillCatalog.definition(item, SKILL);
     var expected = new SkillCast.Definition(SKILL, 25, 2, 600, 74, .06, 3, "NONE", "SLASH");
     require(expected.equals(definition));
     return definition;
