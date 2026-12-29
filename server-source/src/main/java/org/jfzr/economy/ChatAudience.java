@@ -217,11 +217,70 @@ final class ChatAudience {
     if (match == null) {
       return Status.TARGET_OFFLINE;
     }
+    if (match != sender && isWhisperBlocked(db, match.characterId(), sender.characterId())) {
+      return Status.BLOCKED;
+    }
     out.add(match);
     if (match != sender) {
       out.add(sender);
     }
     return Status.OK;
+  }
+
+  private static boolean isWhisperBlocked(Database db, int recipientCharId, int senderCharId) {
+    if (db == null || recipientCharId <= 0 || senderCharId <= 0) {
+      return false;
+    }
+    try (Connection conn = db.open()) {
+      if (!tableExists(conn, "p12_friend_relation")) {
+        return false;
+      }
+      String sql =
+          hasDeleteAtColumn(conn)
+              ? "SELECT 1 FROM p12_friend_relation rel "
+                  + "JOIN game_character sender_ch ON sender_ch.id = ? "
+                  + "JOIN game_character sibling ON sibling.account_id = sender_ch.account_id "
+                  + "AND (sibling.id = sender_ch.id OR sibling.delete_at IS NULL) "
+                  + "WHERE rel.character_id = ? AND rel.relation_type = 'BLOCKED' "
+                  + "AND rel.target_name = sibling.name LIMIT 1"
+              : "SELECT 1 FROM p12_friend_relation rel "
+                  + "JOIN game_character sender_ch ON sender_ch.id = ? "
+                  + "JOIN game_character sibling ON sibling.account_id = sender_ch.account_id "
+                  + "WHERE rel.character_id = ? AND rel.relation_type = 'BLOCKED' "
+                  + "AND rel.target_name = sibling.name LIMIT 1";
+      try (PreparedStatement ps = conn.prepareStatement(sql)) {
+        ps.setInt(1, senderCharId);
+        ps.setInt(2, recipientCharId);
+        try (ResultSet rs = ps.executeQuery()) {
+          return rs.next();
+        }
+      }
+    } catch (SQLException ex) {
+      log.warn(
+          "[Chat] Blocklist lookup failed for recipient={}, sender={}: {}",
+          recipientCharId,
+          senderCharId,
+          ex.getMessage());
+      return false;
+    }
+  }
+
+  private static boolean tableExists(Connection conn, String tableName) throws SQLException {
+    String sql = "SELECT 1 FROM sqlite_schema WHERE type='table' AND name=? LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, tableName);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
+  }
+
+  private static boolean hasDeleteAtColumn(Connection conn) throws SQLException {
+    String sql = "SELECT 1 FROM pragma_table_info('game_character') WHERE name='delete_at' LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql);
+        ResultSet rs = ps.executeQuery()) {
+      return rs.next();
+    }
   }
 
   static void runOnPeer(Session peer, Runnable task) {

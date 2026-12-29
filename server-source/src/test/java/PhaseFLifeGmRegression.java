@@ -192,6 +192,23 @@ public final class PhaseFLifeGmRegression {
     rejects(() -> P12FriendMentorService.applyMentor(dao, r2, 1, 2), "mismatched registId rejected");
     P12FriendMentorService.breakOrDeleteMentor(dao, 2, true);
     rejects(() -> P12FriendMentorService.applyMentor(dao, 0, 2, 1), "inactive mentor registration rejected");
+
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.executeUpdate(
+          "INSERT INTO p12_friend_relation(character_id,target_name,relation_type,memo,updated_at) "
+              + "VALUES(1,'PupilTwo','BLOCKED','',1)");
+    }
+    try {
+      P12FriendMentorService.applyMentor(dao, r1, 1, 2);
+      throw new AssertionError("Expected blocked_by_mentor rejection");
+    } catch (P12WaveStateDao.BusinessRejectionException ex) {
+      check("blocked_by_mentor".equals(ex.getMessage()), "mentor blocklist rejection reason");
+    }
+    check(scalar(db, "SELECT COUNT(*) FROM p12_mentor_binding") == 0, "blocked mentor apply inserts no binding");
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.executeUpdate(
+          "DELETE FROM p12_friend_relation WHERE character_id=1 AND target_name='PupilTwo' AND relation_type='BLOCKED'");
+    }
     long applyId = P12FriendMentorService.applyMentor(dao, r1, 1, 2);
     check(P12FriendMentorService.replyMentor(dao, 1, applyId, true), "mentor accept binding");
     long mentorGoldBefore = scalar(db, "SELECT gold FROM game_character WHERE id=1");

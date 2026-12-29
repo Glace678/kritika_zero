@@ -86,10 +86,11 @@ public final class P12AllWavesRegression {
       statement.execute("CREATE TABLE game_character(id INTEGER PRIMARY KEY,account_id INTEGER,"
           + "name TEXT,level INTEGER,delete_at TEXT)");
       statement.execute("INSERT INTO account(id,login) VALUES (42014002,'AetherTester'),(998877,'BestPal'),"
-          + "(998878,'SoulMate'),(998879,'AetherAlly'),(998880,'Spammer')");
+          + "(998878,'SoulMate'),(998879,'AetherAlly'),(998880,'Spammer'),(998881,'BlockLogin'),(998882,'HostLogin')");
       statement.execute("INSERT INTO game_character VALUES (7001,42014002,'AetherTester',39,NULL),"
           + "(7002,998877,'BestPal',33,NULL),(7003,998878,'SoulMate',34,NULL),"
-          + "(7004,998879,'AetherAlly',35,NULL),(7005,998880,'Spammer',36,NULL)");
+          + "(7004,998879,'AetherAlly',35,NULL),(7005,998880,'Spammer',36,NULL),"
+          + "(7006,998881,'BlockChar',37,NULL),(7007,998882,'HostChar',38,NULL)");
     }
   }
 
@@ -102,6 +103,7 @@ public final class P12AllWavesRegression {
         verifyFriendIdentities(directory, actor);
         verifyFriendInviteResponseGuards(directory, actor);
         verifyMentorSecurity(directory, actor);
+        verifyBlocklistEnforcement(directory, actor);
         verifyTutorialIdentity(directory, actor);
       } finally {
         P12WaveRouter.shutdownBatchEngine(directory);
@@ -465,6 +467,86 @@ public final class P12AllWavesRegression {
         "OP_DELETE_MENTOR ok");
     check(queryCount(database, "SELECT COUNT(*) FROM p12_mentor_registration WHERE id=" + allyRegistId + " AND active=0") == 1,
         "registration deactivated after OP_DELETE_MENTOR");
+  }
+
+
+  private static boolean isAccepted(Map<String, Object> decoded) {
+    Object value = decoded.get("Result");
+    return value instanceof Boolean flag ? flag : ((Number) value).intValue() == 0;
+  }
+
+  private static void verifyBlocklistEnforcement(Database database, Session unusedActor) {
+    Session host = makeSession(7007, 42007, "HostLogin");
+    host.accountId(998882L);
+    Session blocked = makeSession(7006, 42006, "BlockLogin");
+    blocked.accountId(998881L);
+    P12WaveStateDao stateDao = new P12WaveStateDao(database, P12WaveRouter.batchEngineFor(database));
+
+    check(
+        isAccepted(
+            dispatchAndDecode(
+                database,
+                host,
+                P12FriendMentorService.OP_ADD_BEST_FRIEND,
+                new PacketWriter().bytes(RoleListBuilder.wstr("BlockLogin")).u64(998881L).toByteArray())),
+        "host adds BlockLogin as best friend");
+    check(
+        isAccepted(
+            dispatchAndDecode(
+                database,
+                blocked,
+                P12FriendMentorService.OP_RESP_ADD_BEST_FRIEND,
+                new PacketWriter().u32(2).u64(998882L).bytes(RoleListBuilder.wstr("HostLogin")).toByteArray())),
+        "BlockChar accepts HostLogin as best friend");
+
+    check(
+        isAccepted(
+            dispatchAndDecode(
+                database,
+                host,
+                P12FriendMentorService.OP_ADD_BLOCKING,
+                RoleListBuilder.wstr("BlockChar"))),
+        "host blocks BlockChar");
+    Map<String, String> hostRelations = stateDao.loadFriendRelations(host.characterId());
+    check("BLOCKED".equals(hostRelations.get("BlockChar")), "BlockChar recorded as BLOCKED");
+    check(!hostRelations.containsKey("BlockLogin"), "blocking cleared BEST_FRIEND to BlockLogin");
+
+    byte[] addFriendBody =
+        new PacketWriter()
+            .bytes(RoleListBuilder.wstr("HostChar"))
+            .bytes(RoleListBuilder.wstr("BlockChar"))
+            .toByteArray();
+    byte[] addBestBody =
+        new PacketWriter().bytes(RoleListBuilder.wstr("HostLogin")).u64(998882L).toByteArray();
+    byte[] applyMentorBody = new PacketWriter().u64(1L).u64(7007L).toByteArray();
+
+    check(!isAccepted(dispatchAndDecode(database, blocked, P12FriendMentorService.OP_ADD_FRIEND, addFriendBody)),
+        "blocked user cannot add friend");
+    check(!isAccepted(dispatchAndDecode(database, blocked, P12FriendMentorService.OP_ADD_BEST_FRIEND, addBestBody)),
+        "blocked user cannot add best friend");
+    check(!isAccepted(dispatchAndDecode(database, blocked, P12FriendMentorService.OP_SEND_BEST_PRESENT, new byte[0])),
+        "blocked user cannot send best present");
+    check(!isAccepted(dispatchAndDecode(database, blocked, P12FriendMentorService.OP_APPLY_MENTOR, applyMentorBody)),
+        "blocked user cannot apply mentor");
+    check(P12FriendMentorService.listBindings(stateDao, 7007).isEmpty(),
+        "blocked mentor apply created no binding");
+
+    check(
+        isAccepted(
+            dispatchAndDecode(
+                database,
+                host,
+                P12FriendMentorService.OP_DELETE_BLOCKING,
+                RoleListBuilder.wstr("BlockChar"))),
+        "host unblocks BlockChar");
+    check(isAccepted(dispatchAndDecode(database, blocked, P12FriendMentorService.OP_ADD_FRIEND, addFriendBody)),
+        "unblocked user can add friend");
+    check(isAccepted(dispatchAndDecode(database, blocked, P12FriendMentorService.OP_ADD_BEST_FRIEND, addBestBody)),
+        "unblocked user can add best friend");
+    check(isAccepted(dispatchAndDecode(database, blocked, P12FriendMentorService.OP_APPLY_MENTOR, applyMentorBody)),
+        "unblocked user can apply mentor");
+    check(P12FriendMentorService.listBindings(stateDao, 7007).size() == 1,
+        "unblocked mentor apply created binding");
   }
 
   private static void verifyAll482Routes(Database database, Session clientSession) {

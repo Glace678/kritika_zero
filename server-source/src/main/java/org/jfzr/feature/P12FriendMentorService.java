@@ -287,6 +287,8 @@ public final class P12FriendMentorService {
           long apprenticeAccountId = activeCharacterAccount(conn, apprenticeId);
           SocialBody.require(mentorAccountId != apprenticeAccountId, "same_account_mentor_apply");
           requireActiveMentorRegistration(conn, registId, mentorId);
+
+          requireNotBlockedByMentor(conn, mentorId, apprenticeId);
           exec(
               conn,
               "INSERT INTO p12_mentor_binding(regist_id,mentor_id,apprentice_id,status,milestone_points,graduation_claimed,updated_at) "
@@ -319,6 +321,35 @@ public final class P12FriendMentorService {
         ? scalar(conn, "SELECT COUNT(*) FROM p12_mentor_registration WHERE id=? AND character_id=? AND active=1", registId, mentorId)
         : scalar(conn, "SELECT COUNT(*) FROM p12_mentor_registration WHERE character_id=? AND active=1", mentorId);
     SocialBody.require(matched > 0, "inactive_mentor_registration");
+  }
+
+
+  private static void requireNotBlockedByMentor(Connection conn, long mentorId, long apprenticeId)
+      throws SQLException {
+    try (PreparedStatement checkTable =
+        conn.prepareStatement(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='game_character' LIMIT 1");
+        ResultSet tableRows = checkTable.executeQuery()) {
+      if (!tableRows.next()) {
+        return;
+      }
+    }
+    String sql =
+        "SELECT 1 FROM p12_friend_relation rel "
+            + "JOIN game_character app ON app.id = ? "
+            + "JOIN game_character sibling ON sibling.account_id = app.account_id "
+            + "AND (sibling.id = app.id OR sibling.delete_at IS NULL) "
+            + "WHERE rel.character_id = ? AND rel.relation_type = 'BLOCKED' "
+            + "AND rel.target_name = sibling.name LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, apprenticeId);
+      ps.setLong(2, mentorId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (rs.next()) {
+          throw new BusinessRejectionException("blocked_by_mentor");
+        }
+      }
+    }
   }
 
   public static boolean replyMentor(

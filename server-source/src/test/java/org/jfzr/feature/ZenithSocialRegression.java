@@ -331,6 +331,40 @@ public final class ZenithSocialRegression {
     check("BROKEN".equals(scalar("SELECT status FROM p12_mentor_binding WHERE id=" + applyId)), "mentor broken");
   }
 
+
+  private void blockedSocialAndBestCleanup() throws Exception {
+    expect(bob, 0xD2A3, target("Casey", 1030), true);
+    byte[] caseyAccept = new PacketWriter().u32(2).u64(SECOND).bytes(wide("Bob")).toByteArray();
+    expect(casey, 0xA682, caseyAccept, true);
+    check("BEST_FRIEND".equals(dao.loadFriendRelations(102).get("Casey")), "bob best friend Casey");
+    check("BEST_FRIEND".equals(dao.loadFriendRelations(103).get("Bob")), "casey best friend Bob");
+    expect(casey, 0x5CC9, EMPTY, true);
+
+    expect(bob, 0xF391, wide("Rain"), true);
+    var bobRelations = dao.loadFriendRelations(102);
+    check("BLOCKED".equals(bobRelations.get("Rain")), "bob blocked Rain");
+    check(!bobRelations.containsKey("Casey"), "blocking cleared bob's BEST_FRIEND to Casey");
+    expect(casey, 0x0E4C, pair("Snow", "Rain"), false);
+    expect(casey, 0xD2A3, target("Bob", SECOND), false);
+    expect(casey, 0x5CC9, EMPTY, false);
+
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.executeUpdate(
+          "INSERT INTO p12_friend_relation(character_id,target_name,relation_type,memo,updated_at) "
+              + "VALUES(102,'Casey','BEST_FRIEND','',1)");
+    }
+    expect(casey, 0x5CC9, EMPTY, false);
+    expect(bob, 0x4FB4, wide("Casey"), false);
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.executeUpdate(
+          "DELETE FROM p12_friend_relation WHERE character_id=102 AND target_name='Casey' AND relation_type='BEST_FRIEND'");
+    }
+
+    expect(bob, 0x2A79, wide("Rain"), true);
+    expect(casey, 0x0E4C, pair("Snow", "Rain"), true);
+    expect(casey, 0xD2A3, target("Bob", SECOND), true);
+  }
+
   private List<Packet> embeddedTutorial(Session online, byte[] body) {
     List<Packet> frames = new ArrayList<>();
     check(P12WaveRouter.dispatch(db, P12WaveRouter.batchEngineFor(db), online,
@@ -733,6 +767,8 @@ public final class ZenithSocialRegression {
     friends();
     friendResponseGuards();
     mentors();
+
+    blockedSocialAndBestCleanup();
     tutorial();
     events();
     pairedTutorialEvidence();
