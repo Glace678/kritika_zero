@@ -1,7 +1,7 @@
-/* 【模块职责】在已有写事务连接上安全分配低 32 位库存序列号并跨表探测 UID 占用。
- * 【上游入口与下游输出】RewardInventory 与 BuyBackService 传入写事务连接；读取 character_inventory 与按需存在的 economy_auction_escrow。
- * 【线程模型与不变量】依赖调用方持有的 BEGIN IMMEDIATE 写锁，禁止自开连接或提交；过滤 item_serial_hi=0 并校验 0xFFFFFFFFL 上界。
- * 【安全修改指南（供人类与轻量 AI 阅读）】新增物品托管表时同步纳入本分配器，并运行 ZenithLedgerRegression 与 InventorySerialAllocationRegression。
+/* 【模块职责】维护全局单调递增的低 32 位物品序列号持久化状态，并跨表探测 UID 占用防止删装或托管回退撞号。
+ * 【上游入口与下游输出】EquipmentMigration 启动建表；RewardInventory、InventoryBagStore 与 BuyBackService 在写事务内取号与判重。
+ * 【线程模型与不变量】须在调用方已持有的 SQLite 写事务内调用；序列严格单调递增且不低于现存表最大低位，超过 0xFFFFFFFF 时拒绝分配。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】不向 character_inventory 增列或加外键；同步核对 SalvageSerialMonotonicRegression 与 InventorySerialAllocationRegression。
  */
 
 package org.jfzr.data.dao;
@@ -10,16 +10,30 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
+import org.jfzr.economy.zenith.StockIdentity;
 
 public final class InventorySerialAllocator {
+  private static final long BASE_FLOOR = 100_000L;
   private static final long MAX_LOW_SERIAL = 0xFFFFFFFFL;
-  private static final String MAX_INVENTORY_LOW_SQL =
-      "SELECT COALESCE(MAX(item_serial),0) FROM character_inventory WHERE COALESCE(item_serial_hi,0)=0";
-  private static final String HAS_ESCROW_TABLE_SQL =
-      "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='economy_auction_escrow')";
-  private static final String MAX_ESCROW_LOW_SQL =
-      "SELECT COALESCE(MAX(item_uid),0) FROM economy_auction_escrow WHERE item_uid BETWEEN 1 AND 4294967295";
+
+  private static final String CREATE_TABLE = """
+      CREATE TABLE IF NOT EXISTS item_serial_seq (
+        id INTEGER PRIMARY KEY CHECK(id=1),
+        next_serial INTEGER NOT NULL
+      )
+      """;
+  private static final String MAX_INVENTORY = """
+      SELECT COALESCE(MAX(item_serial), 0) FROM character_inventory
+      WHERE COALESCE(item_serial_hi, 0) = 0
+      """;
+  private static final String MAX_SALVAGE = """
+      SELECT COALESCE(MAX(item_serial), 0) FROM p14_salvage_recovery
+      WHERE COALESCE(item_serial_hi, 0) = 0
+      """;
+  private static final String MAX_AUCTION = """
+      SELECT COALESCE(MAX(item_uid), 0) FROM economy_auction_escrow
+      WHERE item_uid BETWEEN 1 AND 4294967295
+      """;
   private static final String INVENTORY_UID_EXISTS_SQL =
       "SELECT EXISTS(SELECT 1 FROM character_inventory WHERE COALESCE(item_serial_hi,0)=? AND item_serial=?)";
   private static final String ESCROW_UID_EXISTS_SQL =
@@ -27,21 +41,41 @@ public final class InventorySerialAllocator {
 
   private InventorySerialAllocator() {}
 
+  public static void ensureSchema(Connection connection) throws SQLException {
+    try (var statement = connection.createStatement()) {
+      statement.execute(CREATE_TABLE);
+    }
+    if (readCurrent(connection) != null) {
+      return;
+    }
+    long initialNext = computeInitialNext(connection);
+    try (var insert = connection.prepareStatement(
+        "INSERT OR IGNORE INTO item_serial_seq(id, next_serial) VALUES(1, ?)")) {
+      insert.setLong(1, initialNext);
+      insert.executeUpdate();
+    }
+  }
+
   public static long nextLowSerial(Connection connection) throws SQLException {
-    long inventoryMax = queryLong(connection, MAX_INVENTORY_LOW_SQL);
-    long escrowMax = hasEscrowTable(connection) ? queryLong(connection, MAX_ESCROW_LOW_SQL) : 0L;
-    if (inventoryMax < 0 || escrowMax < 0) {
-      throw new BusinessRejectionException("Inventory serial limit");
+    ensureSchema(connection);
+    Long current = readCurrent(connection);
+    if (current == null) {
+      throw new SQLException("Inventory serial sequence row missing");
     }
-    long currentMax = Math.max(inventoryMax, escrowMax);
-    if (currentMax >= MAX_LOW_SERIAL) {
-      throw new BusinessRejectionException("Inventory serial limit");
+    long liveFloor = computeLiveNext(connection);
+    long serial = Math.max(current, liveFloor);
+    if (serial <= 0L || serial > MAX_LOW_SERIAL) {
+      throw new IllegalArgumentException("Inventory serial limit");
     }
-    long next = currentMax + 1L;
-    if (next <= 0 || next > MAX_LOW_SERIAL) {
-      throw new BusinessRejectionException("Inventory serial limit");
+    try (var update = connection.prepareStatement(
+        "UPDATE item_serial_seq SET next_serial=? WHERE id=1 AND next_serial=?")) {
+      update.setLong(1, serial + 1L);
+      update.setLong(2, current);
+      if (update.executeUpdate() != 1) {
+        throw new SQLException("Inventory serial sequence update was not persisted");
+      }
     }
-    return next;
+    return serial;
   }
 
   public static boolean isUidOccupied(Connection connection, long serialHi, long serialLo)
@@ -49,7 +83,7 @@ public final class InventorySerialAllocator {
     if (existsInInventory(connection, serialHi, serialLo)) {
       return true;
     }
-    if (!hasEscrowTable(connection)) {
+    if (!StockIdentity.table(connection, "economy_auction_escrow")) {
       return false;
     }
     long uid = (serialHi << 32) | (serialLo & MAX_LOW_SERIAL);
@@ -72,15 +106,38 @@ public final class InventorySerialAllocator {
     }
   }
 
-  private static boolean hasEscrowTable(Connection connection) throws SQLException {
-    return queryLong(connection, HAS_ESCROW_TABLE_SQL) != 0L;
+  private static Long readCurrent(Connection connection) throws SQLException {
+    try (var statement = connection.createStatement();
+        var rows = statement.executeQuery("SELECT next_serial FROM item_serial_seq WHERE id=1")) {
+      return rows.next() ? rows.getLong(1) : null;
+    }
   }
 
-  private static long queryLong(Connection connection, String sql) throws SQLException {
-    try (PreparedStatement statement = connection.prepareStatement(sql);
-        ResultSet rows = statement.executeQuery()) {
-      rows.next();
-      return rows.getLong(1);
+  private static long computeInitialNext(Connection connection) throws SQLException {
+    return Math.max(BASE_FLOOR + 1L, computeLiveNext(connection));
+  }
+
+  private static long computeLiveNext(Connection connection) throws SQLException {
+    long maxExisting = 0L;
+    if (StockIdentity.table(connection, "character_inventory")) {
+      maxExisting = Math.max(maxExisting, queryMax(connection, MAX_INVENTORY));
+    }
+    if (StockIdentity.table(connection, "p14_salvage_recovery")) {
+      maxExisting = Math.max(maxExisting, queryMax(connection, MAX_SALVAGE));
+    }
+    if (StockIdentity.table(connection, "economy_auction_escrow")) {
+      maxExisting = Math.max(maxExisting, queryMax(connection, MAX_AUCTION));
+    }
+    if (maxExisting < 0L || maxExisting >= MAX_LOW_SERIAL) {
+      return MAX_LOW_SERIAL + 1L;
+    }
+    return maxExisting + 1L;
+  }
+
+  private static long queryMax(Connection connection, String sql) throws SQLException {
+    try (var statement = connection.createStatement();
+        var rows = statement.executeQuery(sql)) {
+      return rows.next() ? rows.getLong(1) : 0L;
     }
   }
 }

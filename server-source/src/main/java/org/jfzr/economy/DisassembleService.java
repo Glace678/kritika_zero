@@ -115,7 +115,7 @@ public final class DisassembleService {
       retainRecoverableEquipment(connection, owner, inputs, itemOutputs);
     }
     long wallet = EconomyTransaction.gold(connection, owner, -(long) fee);
-    // 先分配材料，防止旧版分配器把刚销毁的最大序列号重新分配给新材料。
+    // 保持先发材料后删装备的既有事务顺序；低位序列唯一性现由持久化单调序列器 item_serial_seq 保证。
     List<FeatureDb.InventoryChange> grants = new ArrayList<>();
     for (var entry : rewards.entrySet()) {
       grants.addAll(RewardInventory.give(connection, owner, entry.getKey(), entry.getValue()));

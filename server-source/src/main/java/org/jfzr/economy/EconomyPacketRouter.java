@@ -4,6 +4,7 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】新增交易必须登记编号并验证失败回滚、满包和重复请求。
 package org.jfzr.economy;
 
+import java.sql.SQLException;
 import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.game.GameContext;
 import org.jfzr.gateway.RequestGroup;
@@ -18,6 +19,7 @@ import org.slf4j.LoggerFactory;
  * packets.
  */
 public final class EconomyPacketRouter {
+  private static final Logger log = LoggerFactory.getLogger(EconomyPacketRouter.class);
   private static final int CRAFT = 0xE4E4, REPAIR = 0xD1E1, CLAIM = 0x3096, DELETE = 0x28F6;
 
   private static void end(PacketReader packetReader) {
@@ -84,17 +86,27 @@ public final class EconomyPacketRouter {
         | IllegalArgumentException
         | ArithmeticException
         | RewardInventory.Full invalid) {
-      if (clientSession.characterId() > 0) {
+      if (clientSession != null && clientSession.characterId() > 0) {
         sendFailureReply(ctx, clientSession, op, REJECT);
       }
+    } catch (SQLException failure) {
+      logSqlFailure(op, clientSession != null ? clientSession.characterId() : 0L, failure, failure);
+      if (clientSession != null && clientSession.characterId() > 0) {
+        sendFailureReply(ctx, clientSession, op, TRANSIENT_FAILURE);
+      }
     } catch (Exception failure) {
-      log.error(
-          "[Economy] local town transaction failed op=0x{} session={} char={}",
-          Integer.toHexString(op).toUpperCase(),
-          clientSession.id(),
-          clientSession.characterId(),
-          failure);
-      if (clientSession.characterId() > 0) {
+      SQLException sqlCause = findSqlCause(failure);
+      if (sqlCause != null) {
+        logSqlFailure(op, clientSession != null ? clientSession.characterId() : 0L, sqlCause, failure);
+      } else {
+        log.error(
+            "[Economy] local town transaction failed op=0x{} session={} char={}",
+            Integer.toHexString(op).toUpperCase(),
+            clientSession != null ? clientSession.id() : "null",
+            clientSession != null ? clientSession.characterId() : 0,
+            failure);
+      }
+      if (clientSession != null && clientSession.characterId() > 0) {
         sendFailureReply(ctx, clientSession, op, TRANSIENT_FAILURE);
       }
     }
@@ -115,6 +127,27 @@ public final class EconomyPacketRouter {
     } else {
       ctx.sendPacket(clientSession, new Packet(3695, RoleListBuilder.wstr(fallbackMessage)));
     }
+  }
+
+
+  private static void logSqlFailure(int op, long characterId, SQLException rootCause, Throwable failure) {
+    log.error(
+        "Local town transaction database error: opcode=0x{} characterId={} rootCause={}",
+        Integer.toHexString(op),
+        characterId,
+        rootCause.getMessage(),
+        failure);
+  }
+
+  private static SQLException findSqlCause(Throwable failure) {
+    Throwable current = failure;
+    for (int depth = 0; current != null && depth < 16; depth++) {
+      if (current instanceof SQLException sql) {
+        return sql;
+      }
+      current = current.getCause();
+    }
+    return null;
   }
 
   private static void dispatch(

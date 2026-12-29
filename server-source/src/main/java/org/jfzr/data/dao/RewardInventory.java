@@ -238,6 +238,7 @@ public final class RewardInventory {
   private static void allocateRewardStacks(Connection connection, long owner, String item, int remaining,
       RewardDefinition reward, int capacity, List<FeatureDb.InventoryChange> changes) throws Exception {
     var occupied = occupiedSlots(connection, owner, reward.tab());
+    InventorySerialAllocator.ensureSchema(connection);
     int slot = 0;
     try (var insert = connection.prepareStatement(INSERT_STACK); var ids = connection.createStatement()) {
       while (remaining > 0) {
