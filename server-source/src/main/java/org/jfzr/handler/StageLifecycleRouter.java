@@ -92,6 +92,7 @@ final class StageLifecycleRouter {
             MonsterLootSync.purgeRunIfChanged(
                 game.ctx, previousCharacterId, previousRunId, clientSession.dungeonRunId());
           }
+          StageWarpPresence.clearCharacter(game.ctx.database(), clientSession);
           configureStageSector(game, clientSession, combat, route, reset);
           accepted.bindPractice(game.ctx, clientSession, request);
           if (clientSession.villageEntry()) {
