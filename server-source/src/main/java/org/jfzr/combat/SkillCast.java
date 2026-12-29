@@ -11,7 +11,6 @@ import java.util.*;
 import org.jfzr.data.Database;
 import org.jfzr.protocol.*;
 import org.jfzr.session.Session;
-import org.w3c.dom.Element;
 
 /** Immutable definitions are shared; cooldowns, MP and the finite contact budget are not. */
 public final class SkillCast {
@@ -125,10 +124,6 @@ public final class SkillCast {
 
   static Map<Integer, Definition> load(Path root) {
     return RegisteredSkillCatalog.load(root);
-  }
-
-  static Definition definition(Element item, String id) {
-    return RegisteredSkillCatalog.definition(item, id);
   }
 
   private static boolean reject(String reason) {
