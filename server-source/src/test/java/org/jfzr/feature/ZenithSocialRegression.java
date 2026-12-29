@@ -77,6 +77,16 @@ public final class ZenithSocialRegression {
     checks.incrementAndGet();
   }
 
+  private boolean hasBestFriend(int characterId, String targetLogin) throws Exception {
+    return "1".equals(scalar("SELECT count(*) FROM p12_best_friend_relation WHERE character_id="
+        + characterId + " AND target_login='" + targetLogin + "'"));
+  }
+
+  private int bestFriendCount(int characterId) throws Exception {
+    return Integer.parseInt(scalar(
+        "SELECT count(*) FROM p12_best_friend_relation WHERE character_id=" + characterId));
+  }
+
   private String scalar(String sql) throws Exception {
     try (Connection connection = db.open();
         Statement statement = connection.createStatement();
@@ -188,15 +198,15 @@ public final class ZenithSocialRegression {
     byte[] accept = new PacketWriter().u32(2).u64(FIRST).bytes(wide("Alice")).toByteArray();
     expect(bob, 0xA682, accept, true);
     expect(alice, 0xC172, pair("Bob", "你好🌙"), true);
-    check("你好🌙".equals(scalar("SELECT memo FROM p12_friend_relation WHERE target_name='Bob'")), "memo");
+    check("你好🌙".equals(scalar("SELECT memo FROM p12_best_friend_relation WHERE character_id=101 AND target_login='Bob'")), "memo");
     expect(alice, 0xC172, wide("Bob"), false);
-    check("你好🌙".equals(scalar("SELECT memo FROM p12_friend_relation WHERE target_name='Bob'")), "memo loss");
+    check("你好🌙".equals(scalar("SELECT memo FROM p12_best_friend_relation WHERE character_id=101 AND target_login='Bob'")), "memo loss");
     check(number(expect(alice, 0x5CC9, EMPTY, true), "GiftCount") == 1, "outgoing count");
     expect(bob, 0x4FB4, wide("Alice"), true);
     expect(bob, 0x4FB4, wide("Alice"), false);
     check(dao.loadEventProgress(102, "best_friend_gifts") == 1, "duplicate receipt");
     expect(alice, 0xD2A3, target("Casey", 1030), false);
-    check(dao.loadFriendRelations(101).size() == 2, "second best friend must be rejected");
+    check(dao.loadFriendRelations(101).size() == 1 && bestFriendCount(101) == 1, "second best friend must be rejected");
     check(number(expect(alice, 0x5CC9, EMPTY, true), "GiftCount") == 2, "existing best friend gift stays usable");
     expect(bob, 0x4FB4, wide("Alice"), true);
     try (Connection connection = db.open(); Statement statement = connection.createStatement()) {
@@ -205,13 +215,14 @@ public final class ZenithSocialRegression {
     }
     expect(alice, 0x5CC9, EMPTY, false);
     expect(alice, 0x65EF, EMPTY, false);
-    check(dao.loadFriendRelations(101).size() == 3, "legacy dirty best friend ambiguity protection");
+    check(dao.loadFriendRelations(101).size() == 2 && bestFriendCount(101) == 1, "legacy dirty best friend ambiguity protection");
     try (Connection connection = db.open(); Statement statement = connection.createStatement()) {
       statement.execute("DELETE FROM p12_friend_relation WHERE character_id=101 AND target_name='Casey'");
     }
     var aliceRemoved = expect(alice, 0x65EF, EMPTY, true);
     check("Bob".equals(aliceRemoved.get("TargetAccountId")), "alice best friend cancellation restored");
-    check(dao.loadFriendRelations(102).isEmpty(), "bob best friend row not cleared on alice cancel");
+    check(dao.loadFriendRelations(102).isEmpty() && bestFriendCount(102) == 0 && bestFriendCount(101) == 0,
+        "bob best friend row not cleared on alice cancel");
     expect(bob, 0x65EF, EMPTY, false);
     expect(alice, 0x5CC9, wide("Bob"), false);
   }
@@ -223,11 +234,11 @@ public final class ZenithSocialRegression {
     expect(alice, 0xD2A3, target("Bob", SECOND), true);
     expect(alt, 0xD2A3, target("Bob", SECOND), false);
     expect(alt, 0xD2A3, target("Casey", 1030L), false);
-    String bestCountSql = "SELECT count(*) FROM p12_friend_relation rel "
+    String bestCountSql = "SELECT count(*) FROM p12_best_friend_relation rel "
         + "JOIN game_character ch ON ch.id=rel.character_id AND ch.delete_at IS NULL "
-        + "WHERE ch.account_id=" + FIRST + " AND rel.relation_type='BEST_FRIEND'";
+        + "WHERE ch.account_id=" + FIRST;
     check("1".equals(scalar(bestCountSql)), "account best friend quota exceeded");
-    check(dao.loadFriendRelations(104).isEmpty(), "alt character created best friend row");
+    check(dao.loadFriendRelations(104).isEmpty() && bestFriendCount(104) == 0, "alt character created best friend row");
     expect(bob, 0x5CC9, EMPTY, true);
     expect(alice, 0x4FB4, wide("Bob"), true);
     try (Connection connection = db.open(); Statement statement = connection.createStatement()) {
@@ -243,7 +254,8 @@ public final class ZenithSocialRegression {
       expect(alice, 0x65EF, EMPTY, true);
       expect(bob, 0x65EF, EMPTY, false);
     }
-    check(dao.loadFriendRelations(102).isEmpty() && dao.loadFriendRelations(104).isEmpty(),
+    check(dao.loadFriendRelations(102).isEmpty() && dao.loadFriendRelations(104).isEmpty()
+            && bestFriendCount(102) == 0 && bestFriendCount(104) == 0,
         "account quota test left residual rows");
   }
 
@@ -271,9 +283,9 @@ public final class ZenithSocialRegression {
     expect(casey, 0xED55, friendResp(0, "Snow", "Rain"), false);
 
     expect(bob, 0xD2A3, target("Casey", 1030L), true);
-    check("BEST_FRIEND".equals(dao.loadFriendRelations(102).get("Casey")), "pending best row missing");
+    check(hasBestFriend(102, "Casey"), "pending best row missing");
     expect(casey, 0xA682, bestResp(0, SECOND, "Bob"), true);
-    check(dao.loadFriendRelations(102).get("Casey") == null, "declined best row not deleted");
+    check(!hasBestFriend(102, "Casey"), "declined best row not deleted");
     expect(casey, 0xA682, bestResp(0, SECOND, "Bob"), false);
 
     expect(bob, 0x0E4C, pair("Rain", "Snow"), true);
@@ -284,20 +296,21 @@ public final class ZenithSocialRegression {
     expect(bob, 0xD2A3, target("Casey", 1030L), true);
     expect(casey, 0xA682, bestResp(1, SECOND, "Bob"), true);
     expect(casey, 0xA682, bestResp(0, SECOND, "Bob"), false);
-    check("BEST_FRIEND".equals(dao.loadFriendRelations(102).get("Casey")), "established best row deleted");
+    check(hasBestFriend(102, "Casey"), "established best row deleted");
 
     expect(bob, P12FriendMentorService.OP_DELETE_FRIEND, pair("Rain", "Snow"), true);
     check(dao.loadFriendRelations(103).get("Snow") == null, "casey friend row not cleared on bob delete");
     expect(casey, P12FriendMentorService.OP_DELETE_FRIEND, pair("Snow", "Rain"), false);
     expect(bob, 0x65EF, EMPTY, true);
-    check(dao.loadFriendRelations(103).get("Bob") == null, "casey best friend row not cleared on bob cancel");
+    check(!hasBestFriend(103, "Bob") && !hasBestFriend(102, "Casey"), "casey best friend row not cleared on bob cancel");
     expect(casey, 0x65EF, EMPTY, false);
 
     expect(bob, 0x0E4C, pair("Rain", "Snow"), true);
     expect(bob, P12FriendMentorService.OP_CANCEL_ADD_FRIEND, pair("Rain", "Snow"), true);
     expect(casey, 0xED55, friendResp(1, "Snow", "Rain"), false);
     expect(casey, 0xED55, friendResp(0, "Snow", "Rain"), false);
-    check(dao.loadFriendRelations(102).isEmpty() && dao.loadFriendRelations(103).isEmpty(),
+    check(dao.loadFriendRelations(102).isEmpty() && dao.loadFriendRelations(103).isEmpty()
+            && bestFriendCount(102) == 0 && bestFriendCount(103) == 0,
         "withdrawn invite left residual rows");
     softDeletedSenderGuard();
   }
@@ -319,7 +332,8 @@ public final class ZenithSocialRegression {
     expect(alice, P12FriendMentorService.OP_DELETE_FRIEND, pair("Snow", "Wind"), true);
     expect(alice, 0x65EF, EMPTY, true);
     check("0".equals(scalar("SELECT count(*) FROM p12_friend_relation WHERE character_id=102"
-        + " AND target_name IN ('Wind','Alice')")), "bob orphan rows remain after alice unilateral removal");
+        + " AND target_name IN ('Wind','Alice')")) && bestFriendCount(102) == 0,
+        "bob orphan rows remain after alice unilateral removal");
     expect(bob, P12FriendMentorService.OP_DELETE_FRIEND, pair("Wind", "Snow"), false);
     expect(bob, 0x65EF, EMPTY, false);
 
@@ -331,7 +345,9 @@ public final class ZenithSocialRegression {
       expect(alice, 0xA682, bestResp(mode, SECOND, "Bob"), false);
     }
     check("0".equals(scalar("SELECT count(*) FROM p12_friend_relation WHERE character_id IN (101,102)"
-        + " AND relation_type IN ('FRIEND','BEST_FRIEND')")), "forged accept under deny+block persisted row");
+        + " AND relation_type IN ('FRIEND','BEST_FRIEND')"))
+        && "0".equals(scalar("SELECT count(*) FROM p12_best_friend_relation WHERE character_id IN (101,102)")),
+        "forged accept under deny+block persisted row");
 
     // Legacy orphan BEST_FRIEND row on Bob's side must still be rejected by accept-branch block check
     try (Connection conn = db.open(); Statement st = conn.createStatement()) {
@@ -342,7 +358,8 @@ public final class ZenithSocialRegression {
       for (int mode : new int[] {1, 2}) {
         expect(alice, 0xA682, bestResp(mode, SECOND, "Bob"), false);
       }
-      check(dao.loadFriendRelations(101).isEmpty(), "blocked alice accepted legacy orphan best-friend row");
+      check(dao.loadFriendRelations(101).isEmpty() && bestFriendCount(101) == 0,
+          "blocked alice accepted legacy orphan best-friend row");
     } finally {
       try (Connection conn = db.open(); Statement st = conn.createStatement()) {
         st.execute("DELETE FROM p12_friend_relation WHERE character_id=102 AND target_name='Alice'");
@@ -360,7 +377,8 @@ public final class ZenithSocialRegression {
     expect(bob, 0x4FB4, wide("Alice"), true);
 
     expect(bob, 0xF391, wide("Wind"), true);
-    check(dao.loadFriendRelations(101).isEmpty(), "alice friendly rows not cleared when bob blocked");
+    check(dao.loadFriendRelations(101).isEmpty() && bestFriendCount(101) == 0 && bestFriendCount(102) == 0,
+        "alice friendly rows not cleared when bob blocked");
     var bobAfterBlock = dao.loadFriendRelations(102);
     check(bobAfterBlock.size() == 1 && "BLOCKED".equals(bobAfterBlock.get("Wind")),
         "bob should keep only BLOCKED row after blocking");
@@ -409,7 +427,7 @@ public final class ZenithSocialRegression {
     } finally {
       try (Connection connection = db.open(); Statement statement = connection.createStatement()) {
         statement.execute("UPDATE game_character SET delete_at=NULL WHERE id=102");
-        statement.execute("DELETE FROM p12_friend_relation WHERE character_id=102 AND target_name='Casey'");
+        statement.execute("DELETE FROM p12_best_friend_relation WHERE character_id=102 AND target_login='Casey'");
       }
     }
   }
@@ -475,14 +493,15 @@ public final class ZenithSocialRegression {
     expect(bob, 0xD2A3, target("Casey", 1030), true);
     byte[] caseyAccept = new PacketWriter().u32(2).u64(SECOND).bytes(wide("Bob")).toByteArray();
     expect(casey, 0xA682, caseyAccept, true);
-    check("BEST_FRIEND".equals(dao.loadFriendRelations(102).get("Casey")), "bob best friend Casey");
-    check("BEST_FRIEND".equals(dao.loadFriendRelations(103).get("Bob")), "casey best friend Bob");
+    check(hasBestFriend(102, "Casey"), "bob best friend Casey");
+    check(hasBestFriend(103, "Bob"), "casey best friend Bob");
     expect(casey, 0x5CC9, EMPTY, true);
 
     expect(bob, 0xF391, wide("Rain"), true);
     var bobRelations = dao.loadFriendRelations(102);
     check("BLOCKED".equals(bobRelations.get("Rain")), "bob blocked Rain");
-    check(!bobRelations.containsKey("Casey"), "blocking cleared bob's BEST_FRIEND to Casey");
+    check(!hasBestFriend(102, "Casey") && !hasBestFriend(103, "Bob"),
+        "blocking cleared bob's BEST_FRIEND to Casey");
     expect(casey, 0x0E4C, pair("Snow", "Rain"), false);
     expect(casey, 0xD2A3, target("Bob", SECOND), false);
     expect(casey, 0x5CC9, EMPTY, false);
@@ -657,8 +676,8 @@ public final class ZenithSocialRegression {
     Session south = actor(2, 2L, "p14qa_south");
     byte[] request = target("p14qa_south", 2L);
     String hash = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(request));
-    String sql = "SELECT count(*) FROM p12_friend_relation WHERE relation_type='BEST_FRIEND' "
-        + "AND character_id=1 AND target_name='p14qa_south'";
+    String sql = "SELECT count(*) FROM p12_best_friend_relation WHERE character_id=1 "
+        + "AND target_login='p14qa_south'";
     String before = scalar(sql);
     ack(south, 0x72DA, new byte[] {1});
     expect(north, 0xD2A3, request, false);
@@ -671,7 +690,7 @@ public final class ZenithSocialRegression {
     check(number(application, "RequesterOidAccount") == 1L, "wrong sender directory");
     byte[] response = new PacketWriter().u32(2).u64(1L).bytes(wide("p14qa_north")).toByteArray();
     expect(south, 0xA682, response, true);
-    check("BEST_FRIEND".equals(dao.loadFriendRelations(2).get("p14qa_north")), "reciprocal row");
+    check(hasBestFriend(2, "p14qa_north"), "reciprocal row");
     System.out.printf("{\"friend_business_sha256\":\"%s\",\"counts\":[%s,%s,%s]}%n", hash, before, denied, after);
     var firstVisit = expect(north, 0xD634, EMPTY, true);
     expect(north, 0xD634, EMPTY, false);
@@ -995,6 +1014,81 @@ public final class ZenithSocialRegression {
     expect(bob, 0xEB2A, join(room), true);
   }
 
+  private void bestFriendBlockNamespaceIsolation() throws Exception {
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("INSERT INTO account(id,login) VALUES(2001,'AliceAcc'),(2002,'BobLogin'),"
+          + "(2003,'ThirdAcc'),(2004,'CarolAcc')");
+      st.execute("INSERT INTO game_character(id,account_id,slot_index,name,level) VALUES"
+          + "(201,2001,0,'A1',50),(202,2002,0,'B1',50),"
+          + "(203,2003,0,'BobLogin',50),(204,2004,0,'C1',50)");
+    }
+    Session a1 = actor(201, 2001L, "AliceAcc");
+    Session b1 = actor(202, 2002L, "BobLogin");
+    Session c1 = actor(204, 2004L, "CarolAcc");
+
+    // 1. INV-08: A1 & B1(login=BobLogin) become best friends; A1 blocks third-party char named 'BobLogin'
+    expect(a1, 0xD2A3, target("BobLogin", 2002L), true);
+    expect(b1, 0xA682, bestResp(2, 2001L, "AliceAcc"), true);
+    expect(a1, 0xC172, pair("BobLogin", "keep-memo"), true);
+    expect(a1, 0xF391, wide("BobLogin"), true);
+    check("BLOCKED".equals(dao.loadFriendRelations(201).get("BobLogin")),
+        "third-party char BobLogin should be BLOCKED in p12_friend_relation");
+    check(hasBestFriend(201, "BobLogin") && hasBestFriend(202, "AliceAcc"),
+        "mutual best friend rows must stay intact after blocking same-name third-party char");
+    check("keep-memo".equals(scalar(
+        "SELECT memo FROM p12_best_friend_relation WHERE character_id=201 AND target_login='BobLogin'")),
+        "best friend memo must remain intact");
+    expect(a1, 0xC172, pair("BobLogin", "still-editable"), true);
+    expect(a1, 0x5CC9, EMPTY, true);
+    expect(b1, 0x4FB4, wide("AliceAcc"), true);
+
+    // 2. Reverse scenario: A1 blocks actual best friend's character B1 -> both sides cleared & B1 quota freed
+    expect(a1, 0xF391, wide("B1"), true);
+    check("BLOCKED".equals(dao.loadFriendRelations(201).get("B1")), "B1 recorded as BLOCKED");
+    check(bestFriendCount(201) == 0 && bestFriendCount(202) == 0,
+        "blocking actual best friend char must clear both sides");
+    expect(b1, 0xD2A3, target("CarolAcc", 2004L), true);
+    expect(c1, 0xA682, bestResp(2, 2002L, "BobLogin"), true);
+    check(hasBestFriend(202, "CarolAcc") && hasBestFriend(204, "BobLogin"),
+        "B1 quota must be freed to establish new best friend with CarolAcc");
+    expect(b1, 0x65EF, EMPTY, true);
+    expect(a1, 0x2A79, wide("BobLogin"), true);
+    expect(a1, 0x2A79, wide("B1"), true);
+
+    // 3. Legacy migration: manually insert BEST_FRIEND in p12_friend_relation, then block same-name third-party char
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("INSERT INTO p12_friend_relation(character_id,target_name,relation_type,memo,updated_at) "
+          + "VALUES(201,'BobLogin','BEST_FRIEND','legacy-note',1),"
+          + "(202,'AliceAcc','BEST_FRIEND','',1)");
+    }
+    expect(a1, 0xF391, wide("BobLogin"), true);
+    check("BLOCKED".equals(dao.loadFriendRelations(201).get("BobLogin")),
+        "BLOCKED written cleanly after legacy migration");
+    check("0".equals(scalar("SELECT count(*) FROM p12_friend_relation WHERE relation_type='BEST_FRIEND'")),
+        "legacy BEST_FRIEND rows must be removed from p12_friend_relation after migration");
+    check(hasBestFriend(201, "BobLogin") && hasBestFriend(202, "AliceAcc"),
+        "legacy BEST_FRIEND rows must be migrated into p12_best_friend_relation");
+    check("legacy-note".equals(scalar(
+        "SELECT memo FROM p12_best_friend_relation WHERE character_id=201 AND target_login='BobLogin'")),
+        "migrated legacy memo must be preserved");
+    expect(a1, 0x5CC9, EMPTY, true);
+    expect(b1, 0x4FB4, wide("AliceAcc"), true);
+
+    // 4. Defense in depth: BLOCKED must not overwrite non-FRIEND rows in p12_friend_relation
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("INSERT INTO p12_friend_relation(character_id,target_name,relation_type,memo,updated_at) "
+          + "VALUES(201,'C1','CUSTOM_LEGACY','',1)");
+    }
+    expect(a1, 0xF391, wide("C1"), false);
+    check("CUSTOM_LEGACY".equals(dao.loadFriendRelations(201).get("C1")),
+        "BLOCKED must not overwrite non-FRIEND relation_type");
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("DELETE FROM p12_friend_relation WHERE character_id=201 AND target_name='C1'");
+    }
+    expect(a1, 0x65EF, EMPTY, true);
+    expect(a1, 0x2A79, wide("BobLogin"), true);
+  }
+
   private void run() throws Exception {
     selectedIdentity();
     missingFriends();
@@ -1002,6 +1096,7 @@ public final class ZenithSocialRegression {
     bestFriendAccountQuota();
     friendResponseGuards();
     bidirectionalCleanupAndBlockAcceptGuards();
+    bestFriendBlockNamespaceIsolation();
     mentors();
 
     blockedSocialAndBestCleanup();
