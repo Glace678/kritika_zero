@@ -4,6 +4,9 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】新增安全修复时补充正反两例并保持临时库清理完整。
 
 import java.nio.charset.StandardCharsets;
+import io.netty.channel.embedded.EmbeddedChannel;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
@@ -29,15 +32,20 @@ import org.jfzr.feature.AdminDbConsole;
 import org.jfzr.feature.P12CombatStageService;
 import org.jfzr.feature.P12EconomyService;
 import org.jfzr.feature.Phase8GameplayRouter;
+import org.jfzr.game.GameContext;
+import org.jfzr.handler.GameHandler;
 import org.jfzr.handler.GatewayHandler;
 import org.jfzr.launcher.LauncherAccounts;
 import org.jfzr.launcher.LauncherApi;
 import org.jfzr.protocol.LoginBusinessFrames;
+import org.jfzr.party.PartyRuntimeService;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
+import org.jfzr.session.AccountRegistry;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
+import org.jfzr.session.SessionManager;
 
 public final class PhaseASecurityRegression {
   private static int assertions;
@@ -79,10 +87,15 @@ public final class PhaseASecurityRegression {
       testCombatCheatFlags(db);
       testAdminDbConsoleSqli(db);
       testSwitchChannelClaimAndBanCheck(db, dbPath);
+
+      testAccountSessionExclusivity(dir);
     } finally {
       Files.deleteIfExists(dbPath);
       Files.deleteIfExists(Path.of(dbPath + "-wal"));
       Files.deleteIfExists(Path.of(dbPath + "-shm"));
+      Files.deleteIfExists(dir.resolve("exclusivity.db"));
+      Files.deleteIfExists(dir.resolve("exclusivity.db-wal"));
+      Files.deleteIfExists(dir.resolve("exclusivity.db-shm"));
       Files.deleteIfExists(dir);
     }
     testP12EntitlementSecurity();
@@ -736,6 +749,139 @@ public final class PhaseASecurityRegression {
       stmt.setInt(1, banned ? 1 : 0);
       stmt.setLong(2, accountId);
       stmt.executeUpdate();
+    }
+  }
+
+
+  private static void testAccountSessionExclusivity(Path dir) throws Exception {
+    verifySessionManagerOwnership();
+    verifyAccountRegistrySingleTicketEviction();
+    verifyDisplacedDisconnectIsolation(dir);
+  }
+
+  private static void verifySessionManagerOwnership() {
+    SessionManager sessions = new SessionManager();
+    Session oldSess = new Session("old-game-1", null, Stage.GAME);
+    oldSess.account("alice");
+    Session newSess = new Session("new-game-2", null, Stage.GAME);
+    newSess.account("alice");
+
+    check(sessions.claimAccountOwnership(oldSess) == null, "first game ownership claim returns null");
+    check(sessions.isActiveAccountOwner(oldSess), "oldSess owns account initially");
+    check(sessions.claimAccountOwnership(newSess) == oldSess, "second game ownership claim returns oldSess");
+    check(sessions.isActiveAccountOwner(newSess), "newSess is active account owner after takeover");
+    check(!sessions.isActiveAccountOwner(oldSess), "oldSess lost account ownership after takeover");
+    check(!sessions.releaseAccountOwnership(oldSess), "releasing displaced oldSess returns false");
+    check(sessions.isActiveAccountOwner(newSess), "releasing oldSess does not affect newSess ownership");
+    check(sessions.releaseAccountOwnership(newSess), "releasing active newSess returns true");
+    check(!sessions.isActiveAccountOwner(newSess), "newSess no longer owns account after release");
+  }
+
+  private static void verifyAccountRegistrySingleTicketEviction() {
+    AccountRegistry registry = new AccountRegistry();
+    String token1 = registry.issue("Local", "alice");
+    String token2 = registry.issue("Local", "alice");
+    check(!registry.claim("Local", "alice", token1), "older pending ticket evicted for same account");
+    check(registry.claim("Local", "alice", token2), "latest pending ticket can be claimed once");
+    check(!registry.claim("Local", "alice", token2), "latest pending ticket cannot be claimed twice");
+  }
+
+  private static void verifyDisplacedDisconnectIsolation(Path dir) throws Exception {
+    Path dbPath = dir.resolve("exclusivity.db");
+    Path resDir = Files.isDirectory(Path.of("resource-minimal"))
+        ? Path.of("resource-minimal")
+        : Path.of("../resource-minimal");
+    ServerConfig base = ServerConfig.load();
+    ServerConfig config =
+        new ServerConfig(
+            base.bindAddress(), base.worldStatusPort(), base.gatewayPort(), base.gamePort(),
+            dbPath.toString(), resDir.toAbsolutePath().toString(), base.frameMode(), base.frameDumpLimit(),
+            base.worldName(), base.worldStatusText(), base.advertiseHost(), base.logLevel(),
+            base.worldStatusReplyEnabled(), base.worldStatusReplyOp(), base.handshakeReplyEnabled(),
+            base.loginBatchReplayEnabled(), base.loginBatchReplyIndices(), base.autoAdvanceEnabled(),
+            base.autoAdvanceSec(), base.roleListFrom(), base.roleListTo(), base.keepAliveSec(),
+            base.keepAliveEnabled(), base.worldStatusPushHex(), base.soloBalance());
+    try (Database gameDb = new Database(dbPath.toString(), config.soloBalance())) {
+      gameDb.applySchema();
+      Constructor<GameContext> ctor =
+          GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
+      ctor.setAccessible(true);
+      try (GameContext ctx = ctor.newInstance(config, gameDb)) {
+        GameHandler handler = new GameHandler(ctx);
+        Field partyField = GameHandler.class.getDeclaredField("partyService");
+        partyField.setAccessible(true);
+        PartyRuntimeService partyService = (PartyRuntimeService) partyField.get(handler);
+        verifyDisconnectFlow(ctx, handler, partyService);
+      }
+    }
+  }
+
+  private static void verifyDisconnectFlow(
+      GameContext ctx, GameHandler handler, PartyRuntimeService partyService) throws Exception {
+    long accId = ctx.accounts().findOrCreate("alice", "").id();
+    int charId = Math.toIntExact(ctx.characters().create(accId, 0, "Alice", 1).id());
+    EmbeddedChannel oldCh = new EmbeddedChannel();
+    EmbeddedChannel newCh = new EmbeddedChannel();
+    try {
+      Session oldSess = new Session("disc-old", oldCh, Stage.GAME);
+      oldSess.account("alice");
+      oldSess.accountId(accId);
+      oldSess.characterId(charId);
+      oldSess.currentStage("TownA");
+      oldSess.villageEntry(true);
+
+      Session newSess = new Session("disc-new", newCh, Stage.GAME);
+      newSess.account("alice");
+      newSess.accountId(accId);
+      newSess.characterId(charId);
+      newSess.currentStage("TownB");
+      newSess.villageEntry(true);
+
+      try (Connection conn = ctx.database().open();
+          Statement st = conn.createStatement()) {
+        st.execute("CREATE TABLE IF NOT EXISTS StageInfo(row_id INTEGER PRIMARY KEY, Id TEXT)");
+        st.execute("CREATE TABLE IF NOT EXISTS Sector(row_id INTEGER PRIMARY KEY, Id TEXT,"
+            + " _parent_table TEXT, _parent_row_id TEXT, _ordinal INTEGER)");
+        st.execute("INSERT INTO character_progress(character_id, current_village) VALUES(" + charId + ", 'TownB')");
+      }
+      ctx.sessions().add(oldSess);
+      ctx.sessions().add(newSess);
+      check(ctx.sessions().claimAccountOwnership(oldSess) == null, "oldSess claims ownership first");
+      check(ctx.sessions().claimAccountOwnership(newSess) == oldSess, "newSess displaces oldSess");
+      oldSess.revoke();
+
+      partyService.createParty(newSess, "ExclusivityParty", "TownB", 0, "", 0, 4, "", true);
+      check(partyService.memberIdsOf(charId).contains(charId), "newSess joined party before oldSess disconnect");
+
+      String villageSql = "SELECT current_village FROM character_progress WHERE character_id=" + charId;
+      handler.onDisconnect(oldSess);
+      check("TownB".equals(queryString(ctx.database(), villageSql)),
+          "displaced oldSess disconnect does not overwrite current_village with TownA");
+      check(partyService.memberIdsOf(charId).contains(charId),
+          "displaced oldSess disconnect does not kick newSess from party");
+      check(ctx.sessions().isActiveAccountOwner(newSess),
+          "newSess retains ownership after displaced oldSess disconnect");
+
+      newSess.currentStage("TownC");
+      newSess.villageEntry(true);
+      handler.onDisconnect(newSess);
+      check("TownC".equals(queryString(ctx.database(), villageSql)),
+          "active newSess disconnect persists current_village TownC");
+      check(!partyService.memberIdsOf(charId).contains(charId),
+          "active newSess disconnect removes party membership");
+      check(!ctx.sessions().isActiveAccountOwner(newSess),
+          "active newSess releases ownership on disconnect");
+    } finally {
+      oldCh.finishAndReleaseAll();
+      newCh.finishAndReleaseAll();
+    }
+  }
+
+  private static String queryString(Database db, String sql) throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement stmt = conn.prepareStatement(sql);
+        ResultSet rows = stmt.executeQuery()) {
+      return rows.next() ? rows.getString(1) : "";
     }
   }
 

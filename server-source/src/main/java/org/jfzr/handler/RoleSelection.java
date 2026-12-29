@@ -151,6 +151,10 @@ final class RoleSelection {
     if (rejectSuspendedCharacter(game, clientSession, currentCharacter)) {
       return;
     }
+    if (rejectStaleOwner(game, clientSession)) {
+      return;
+    }
+
     if (rejectDeletedCharacter(game, clientSession, currentCharacter)) {
       return;
     }
@@ -201,6 +205,22 @@ final class RoleSelection {
     }
     return true;
   }
+
+  private static boolean rejectStaleOwner(GameHandler game, Session clientSession) {
+    if (!clientSession.isRevoked() && game.ctx.sessions().isActiveAccountOwner(clientSession)) {
+      return false;
+    }
+    log.warn(
+        "[Game] 忽略非活跃所有权会话选角 account={} session={} revoked={}",
+        clientSession.account(),
+        clientSession.id(),
+        clientSession.isRevoked());
+    if (clientSession.channel() != null) {
+      clientSession.channel().close();
+    }
+    return true;
+  }
+
 
   private static boolean rejectDeletedCharacter(
       GameHandler game, Session clientSession, CharacterDao.Character currentCharacter) {
