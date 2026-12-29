@@ -7,7 +7,10 @@
 package org.jfzr.data.sdb;
 
 import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -25,6 +28,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.stream.Stream;
+import javax.xml.XMLConstants;
 import javax.xml.stream.XMLInputFactory;
 import javax.xml.stream.XMLStreamConstants;
 import javax.xml.stream.XMLStreamException;
@@ -44,37 +48,78 @@ public final class SdbImporter {
   }
 
   public List<TableResult> importAll(Path directory) {
-    Path root = directory.toAbsolutePath().normalize();
-    if (!Files.isDirectory(root)) {
-      throw new IllegalArgumentException("不是目录: " + root);
-    }
+    Path realRoot = resolveRealRoot(directory);
     rows = new SdbImportRows();
-    List<Path> files;
-    try (Stream<Path> walk = Files.walk(root)) {
-      files = walk.filter(Files::isRegularFile)
-          .filter(path -> path.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".xml"))
-          .sorted().toList();
-    } catch (java.io.IOException | java.io.UncheckedIOException failure) {
-      throw new IllegalStateException("枚举目录失败: " + root, failure);
-    }
+    List<Path> files = collectXmlFiles(realRoot);
     log.info("发现 {} 个 XML 文件", files.size());
     if (!files.isEmpty()) {
-      importFiles(root, files);
+      importFiles(realRoot, files);
     }
     return rows.report();
   }
 
+  private static Path resolveRealRoot(Path directory) {
+    Path normalized = directory.toAbsolutePath().normalize();
+    if (!Files.isDirectory(normalized)) {
+      throw new IllegalArgumentException("不是目录: " + normalized);
+    }
+    try {
+      Path realRoot = normalized.toRealPath();
+      if (!Files.isDirectory(realRoot, LinkOption.NOFOLLOW_LINKS)) {
+        throw new IllegalArgumentException("不是目录: " + realRoot);
+      }
+      return realRoot;
+    } catch (IOException failure) {
+      throw new IllegalArgumentException("无法解析真实目录: " + normalized, failure);
+    }
+  }
+
+  private static List<Path> collectXmlFiles(Path realRoot) {
+    List<Path> files = new ArrayList<>();
+    try (Stream<Path> walk = Files.walk(realRoot)) {
+      for (Path path : (Iterable<Path>) walk::iterator) {
+        if (Files.isSymbolicLink(path)) {
+          throw new IllegalArgumentException("SDB 目录不允许符号链接: " + path);
+        }
+        if (isXmlRegularFile(path)) {
+          files.add(verifySafeFile(realRoot, path));
+        }
+      }
+    } catch (IOException | UncheckedIOException failure) {
+      throw new IllegalStateException("枚举目录失败: " + realRoot, failure);
+    }
+    Collections.sort(files);
+    return files;
+  }
+
+  private static boolean isXmlRegularFile(Path path) {
+    return Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)
+        && path.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".xml");
+  }
+
+  private static Path verifySafeFile(Path realRoot, Path file) throws IOException {
+    if (Files.isSymbolicLink(file)) {
+      throw new IllegalArgumentException("SDB 源文件不允许符号链接: " + file);
+    }
+    Path realFile = file.toRealPath();
+    if (!realFile.startsWith(realRoot)
+        || !Files.isRegularFile(realFile, LinkOption.NOFOLLOW_LINKS)) {
+      throw new IllegalArgumentException("SDB 源文件越界或非常规文件: " + file);
+    }
+    return realFile;
+  }
+
   // The staging database is private to this import. Keep one session, but commit each source.
-  private void importFiles(Path root, List<Path> files) {
-    String sourceName = root.relativize(files.getFirst()).toString().replace('\\', '/');
+  private void importFiles(Path realRoot, List<Path> files) {
+    String sourceName = realRoot.relativize(files.getFirst()).toString().replace('\\', '/');
     try (var connection = db.open()) {
       connection.setAutoCommit(false);
       try {
         createImportMetadataTables(connection);
         var factory = sourceFactory();
         for (Path file : files) {
-          sourceName = root.relativize(file).toString().replace('\\', '/');
-          importFile(connection, file, sourceName, factory);
+          sourceName = realRoot.relativize(file).toString().replace('\\', '/');
+          importFile(connection, realRoot, file, sourceName, factory);
           connection.commit();
         }
       } catch (Exception failure) {
@@ -87,16 +132,23 @@ public final class SdbImporter {
   }
 
   private static XMLInputFactory sourceFactory() {
-    XMLInputFactory factory = XMLInputFactory.newInstance();
-    factory.setProperty("javax.xml.stream.isCoalescing", Boolean.TRUE);
-    factory.setProperty("javax.xml.stream.supportDTD", Boolean.FALSE);
-    factory.setProperty("javax.xml.stream.isSupportingExternalEntities", Boolean.FALSE);
+    XMLInputFactory factory = XMLInputFactory.newDefaultFactory();
+    factory.setProperty(XMLInputFactory.IS_COALESCING, Boolean.TRUE);
+    factory.setProperty(XMLInputFactory.SUPPORT_DTD, Boolean.FALSE);
+    factory.setProperty(XMLInputFactory.IS_SUPPORTING_EXTERNAL_ENTITIES, Boolean.FALSE);
+    factory.setProperty(XMLConstants.ACCESS_EXTERNAL_DTD, "");
+    factory.setXMLResolver(
+        (publicId, systemId, baseUri, namespace) -> {
+          throw new XMLStreamException("External XML references are forbidden");
+        });
     return factory;
   }
 
-  private void importFile(Connection connection, Path file, String sourceFile, XMLInputFactory factory)
+  private void importFile(
+      Connection connection, Path realRoot, Path file, String sourceFile, XMLInputFactory factory)
       throws Exception {
-    byte[] bytes = Files.readAllBytes(file);
+    Path safeFile = verifySafeFile(realRoot, file);
+    byte[] bytes = Files.readAllBytes(safeFile);
     String digest = java.util.HexFormat.of()
         .formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(bytes));
     if (sourceAlreadyImported(connection, sourceFile, digest)) {
@@ -257,6 +309,9 @@ public final class SdbImporter {
     void read(XMLStreamReader reader) throws XMLStreamException {
       while (reader.hasNext()) {
         int event = reader.next();
+        if (event == XMLStreamConstants.DTD || event == XMLStreamConstants.ENTITY_REFERENCE) {
+          throw new XMLStreamException("DTD and entity references are forbidden in SDB XML");
+        }
         if (event == XMLStreamConstants.START_ELEMENT) {
           handleStart(reader);
         } else if (event == XMLStreamConstants.END_ELEMENT) {
