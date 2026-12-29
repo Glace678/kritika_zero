@@ -31,6 +31,7 @@ final class AiRoomDrainRegression {
       confirmRetired(room, second, "clear");
       var third = register(room, 745, observed, existing);
       room.stop();
+      third.join(3000);
       require(!third.isAlive() && !room.isRunning(), "repopulated worker leaked at shutdown");
     }
     System.out.println("PASS two genuinely drained AI workers and a third ordinary rearm");

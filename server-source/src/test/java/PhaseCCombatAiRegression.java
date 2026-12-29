@@ -177,6 +177,11 @@ public final class PhaseCCombatAiRegression {
       check(live.size() == 1, "only one AI worker was armed for the first NPC");
       scheduler.stop();
       check(!scheduler.isRunning(), "stopped room disabled");
+      for (Thread thread : Thread.getAllStackTraces().keySet()) {
+        if (live.contains(thread.threadId())) {
+          thread.join(3000);
+        }
+      }
       live.retainAll(aiWorkers());
       check(live.isEmpty(), "the previously armed ordinary worker must terminate");
     }
