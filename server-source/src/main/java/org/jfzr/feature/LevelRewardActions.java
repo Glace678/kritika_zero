@@ -5,50 +5,74 @@
 
 package org.jfzr.feature;
 
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.List;
 import org.jfzr.data.Database;
 import org.jfzr.game.GameContext;
-import org.jfzr.session.Session;
+import org.jfzr.protocol.NativeRequestEnvelope;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
-import org.jfzr.protocol.NativeRequestEnvelope;
 import org.jfzr.protocol.RoleProtocolDefaults;
+import org.jfzr.session.Session;
 
-final class LevelRewardActions {
+public final class LevelRewardActions {
+  private static final int RESULT_OK = 0;
+  private static final int RESULT_DUPLICATE = 1;
+
+  public record DailyClaim(
+      int resultCode, long ticks, String businessDay, ProgressionRewardGrantor.GrantResult grant) {}
+
+  public record PointClaim(int resultCode, ProgressionRewardGrantor.GrantResult grant) {}
+
+  public record LevelClaim(
+      int resultCode, List<Integer> claimedLevels, ProgressionRewardGrantor.GrantResult grant) {}
+
   private LevelRewardActions() {}
 
   static void handleLevelUpDaily(GameContext ctx, Session clientSession, Packet packet)
       throws Exception {
     NativeRequestEnvelope.payload(packet, 0, 0);
-    String dayKey = java.time.LocalDate.now(ZoneOffset.UTC).toString();
-    ProgressionRewardGrantor.grantDailyLevelUpReward(
-        ctx.database(), clientSession.characterId(), dayKey);
-    long nowTicks = RoleProtocolDefaults.micros(LocalDateTime.now(ZoneOffset.UTC));
-    ctx.sendPacket(clientSession, Phase8GameplayRouter.levelUpDailyReply(nowTicks, 0));
+    DailyClaim claim = claimDailyLevelUp(ctx.database(), clientSession.characterId(), Instant.now());
+    if (claim.grant().newlyClaimed()) {
+      syncGrantedAssets(ctx, clientSession, claim.grant());
+    }
+    ctx.sendPacket(
+        clientSession, Phase8GameplayRouter.levelUpDailyReply(claim.ticks(), claim.resultCode()));
+  }
+
+  public static DailyClaim claimDailyLevelUp(Database db, long owner, Instant now)
+      throws Exception {
+    String dayKey = DailyGrants.businessDay(now).toString();
+    ProgressionRewardGrantor.GrantResult grant =
+        ProgressionRewardGrantor.grantDailyLevelUpReward(db, owner, dayKey);
+    if (!grant.newlyClaimed()) {
+      return new DailyClaim(RESULT_DUPLICATE, 0L, dayKey, grant);
+    }
+    long ticks = RoleProtocolDefaults.micros(LocalDateTime.ofInstant(now, ZoneOffset.UTC));
+    return new DailyClaim(RESULT_OK, ticks, dayKey, grant);
   }
 
   static void handleLevelUpPoint(GameContext ctx, Session clientSession, Packet packet)
       throws Exception {
     NativeRequestEnvelope.payload(packet, 0, 0);
-    int milestone = Math.max(10, resolveLevel(ctx.database(), clientSession.characterId()) * 10);
-    ProgressionRewardGrantor.grantLevelPointReward(
-        ctx.database(), clientSession.characterId(), milestone);
-    ctx.sendPacket(clientSession, Phase8GameplayRouter.levelUpPointReply(0));
+    PointClaim claim = claimLevelUpPoint(ctx.database(), clientSession.characterId());
+    if (claim.grant().newlyClaimed()) {
+      syncGrantedAssets(ctx, clientSession, claim.grant());
+    }
+    ctx.sendPacket(clientSession, Phase8GameplayRouter.levelUpPointReply(claim.resultCode()));
   }
 
-  private static int resolveLevel(Database db, long owner) throws SQLException {
-    try (var connection = db.open();
-        var ps =
-            connection.prepareStatement(
-                "SELECT level FROM game_character WHERE id=? AND delete_at IS NULL")) {
-      ps.setLong(1, owner);
-      try (var rs = ps.executeQuery()) {
-        return rs.next() ? Math.max(1, rs.getInt(1)) : 1;
-      }
-    }
+  public static PointClaim claimLevelUpPoint(Database db, long owner) throws Exception {
+    ProgressionRewardGrantor.GrantResult grant =
+        ProgressionRewardGrantor.grantNextLevelPointReward(db, owner);
+    int code = grant.newlyClaimed() ? RESULT_OK : RESULT_DUPLICATE;
+    return new PointClaim(code, grant);
   }
 
   static void handleLevelUpReward(GameContext ctx, Session clientSession, Packet packet)
@@ -60,23 +84,77 @@ final class LevelRewardActions {
     }
 
     long owner = clientSession.characterId();
-    var claimedLevels = claimLevelReward(ctx.database(), owner, level);
-    ctx.sendPacket(clientSession, Phase8GameplayRouter.levelUpRewardReply(claimedLevels, 0));
+    LevelClaim claim = claimLevelRewardAtomic(ctx.database(), owner, level);
+    if (claim.grant().newlyClaimed()) {
+      syncGrantedAssets(ctx, clientSession, claim.grant());
+    }
+    ctx.sendPacket(
+        clientSession,
+        Phase8GameplayRouter.levelUpRewardReply(claim.claimedLevels(), claim.resultCode()));
   }
 
-  static List<Integer> claimLevelReward(Database db, long owner, int level)
+  static List<Integer> claimLevelReward(Database db, long owner, int level) throws Exception {
+    return claimLevelRewardAtomic(db, owner, level).claimedLevels();
+  }
+
+  public static LevelClaim claimLevelRewardAtomic(Database db, long owner, int level)
       throws Exception {
-    ProgressionRewardGrantor.grantLevelReward(db, owner, level);
-    try (var connection = db.open();
-        var txn = new WriteTxn(connection)) {
-      ProgressionSchema.ensureSchema(connection);
-      ProgressionSchema.exec(
-          connection,
-          "INSERT INTO p8_levelup_reward(character_id,reward_level,claimed_at) VALUES(?,?,unixepoch()) ON CONFLICT DO NOTHING",
-          owner,
-          level);
-      txn.commit();
+    if (owner <= 0 || level < 1 || level > 100) {
+      throw new IllegalArgumentException("Invalid reward level");
     }
-    return ProgressionRewardGrantor.claimedLevelRewards(db, owner);
+    try (var connection = db.open();
+        var txn = WriteTxn.withFiveSecondWait(connection)) {
+      ProgressionRewardGrantor.ensureSchema(connection);
+      ProgressionSchema.ensureSchema(connection);
+      ProgressionRewardGrantor.GrantResult grant = claimLevelInTxn(connection, owner, level);
+      List<Integer> claimedLevels = ProgressionRewardGrantor.claimedLevelRewards(connection, owner);
+      txn.commit();
+      int code = grant.newlyClaimed() ? RESULT_OK : RESULT_DUPLICATE;
+      return new LevelClaim(code, claimedLevels, grant);
+    }
+  }
+
+  private static ProgressionRewardGrantor.GrantResult claimLevelInTxn(
+      Connection connection, long owner, int level) throws Exception {
+    if (hasLegacyLevelReward(connection, owner, level)) {
+      return ProgressionRewardGrantor.alreadyClaimedLevelReward(connection, owner, level);
+    }
+    ProgressionRewardGrantor.GrantResult grant =
+        ProgressionRewardGrantor.grantLevelReward(connection, owner, level);
+    if (grant.newlyClaimed()) {
+      int inserted =
+          ProgressionSchema.exec(
+              connection,
+              "INSERT OR IGNORE INTO p8_levelup_reward(character_id,reward_level,claimed_at) VALUES(?,?,?)",
+              owner,
+              level,
+              System.currentTimeMillis() / 1000L);
+      if (inserted != 1) {
+        throw new SQLException("p8_levelup_reward was not persisted");
+      }
+    }
+    return grant;
+  }
+
+  private static boolean hasLegacyLevelReward(Connection connection, long owner, int level)
+      throws SQLException {
+    String sql = "SELECT 1 FROM p8_levelup_reward WHERE character_id=? AND reward_level=?";
+    try (PreparedStatement ps = connection.prepareStatement(sql)) {
+      ps.setLong(1, owner);
+      ps.setInt(2, level);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
+  }
+
+  private static void syncGrantedAssets(
+      GameContext ctx, Session clientSession, ProgressionRewardGrantor.GrantResult result) {
+    for (var item : result.items()) {
+      ctx.sendPacket(clientSession, new Packet(60812, BackpackSender.buildAcquired(item)));
+    }
+    if (result.goldGranted() > 0L) {
+      GoldSender.send(ctx, clientSession, result.newGoldBalance());
+    }
   }
 }

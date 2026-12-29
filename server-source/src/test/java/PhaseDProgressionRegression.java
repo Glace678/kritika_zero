@@ -264,6 +264,23 @@ public final class PhaseDProgressionRegression {
     check(lv1.newlyClaimed() && lv1.goldGranted() == 15000L && !lv1.items().isEmpty()
         && !lvDup.newlyClaimed() && lvDup.goldGranted() == 0L && lvDup.items().isEmpty(),
         "level reward grants real items/gold and blocks duplicate claim");
+    boolean unLeveledDailyRejected = false;
+    try {
+      ProgressionRewardGrantor.grantDailyLevelUpReward(db, 1, "2026-12-22");
+    } catch (IllegalArgumentException expected) {
+      unLeveledDailyRejected = true;
+    }
+    boolean unLeveledPointRejected = false;
+    try {
+      ProgressionRewardGrantor.grantLevelPointReward(db, 1, 30);
+    } catch (IllegalArgumentException expected) {
+      unLeveledPointRejected = true;
+    }
+    check(unLeveledDailyRejected && unLeveledPointRejected,
+        "daily and point rewards reject un-leveled character");
+    try (Connection conn = db.open()) {
+      ProgressionRewardGrantor.recordLevelUp(conn, 1, 3, java.time.LocalDate.of(2026, 12, 22));
+    }
     var daily1 = ProgressionRewardGrantor.grantDailyLevelUpReward(db, 1, "2026-12-22");
     var dailyDup = ProgressionRewardGrantor.grantDailyLevelUpReward(db, 1, "2026-12-22");
     var pt1 = ProgressionRewardGrantor.grantLevelPointReward(db, 1, 30);
