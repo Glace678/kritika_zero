@@ -15,11 +15,17 @@ import org.jfzr.session.*;
 
 /** This surface reads bounded projections only. No selectable SQL, secrets, or raw packet data. */
 final class ConsoleData {
+  private static final long BACKUPS_TTL_NANOS = 5_000_000_000L;
+
+  private record BackupsSnapshot(long atNanos, List<Map<String, Object>> rows) {}
+
   private final Database db;
   private final SessionManager sessions;
   private final SqliteWriteBatchEngine sql, observed;
   private final LiveGmOperator gm;
   private final Semaphore verifying = new Semaphore(1);
+  private final Object backupsLock = new Object();
+  private volatile BackupsSnapshot backupsCache;
   private final Deque<Map<String, Object>> history = new ArrayDeque<>();
   private final Map<Session, long[]> prior = new IdentityHashMap<>();
   private long sequence, lastTime;
@@ -171,6 +177,24 @@ final class ConsoleData {
   }
 
   private List<Map<String, Object>> backups() throws Exception {
+    long now = System.nanoTime();
+    var cached = backupsCache;
+    if (cached != null && now - cached.atNanos() < BACKUPS_TTL_NANOS) {
+      return cached.rows();
+    }
+    synchronized (backupsLock) {
+      now = System.nanoTime();
+      cached = backupsCache;
+      if (cached != null && now - cached.atNanos() < BACKUPS_TTL_NANOS) {
+        return cached.rows();
+      }
+      var rows = List.copyOf(scanBackups());
+      backupsCache = new BackupsSnapshot(System.nanoTime(), rows);
+      return rows;
+    }
+  }
+
+  private List<Map<String, Object>> scanBackups() throws Exception {
     var dir = db.file().resolveSibling(db.file().getFileName() + ".guard");
     if (!Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS)) {
       return List.of();

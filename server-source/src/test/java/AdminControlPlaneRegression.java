@@ -234,6 +234,7 @@ public final class AdminControlPlaneRegression {
                   org.jfzr.fairplay.FairPlayEnforcementEngine.Policy.standard());
           var event = org.jfzr.fairplay.CombatConsistencyValidator.damage(141, 100);
           org.jfzr.fairplay.SessionObservations.add(db, scorer.assess(1, 1000, event));
+          browser(db);
           System.out.println("LOCAL_QA " + base + " " + TEST_PASSWORD);
           System.out.flush();
           System.in.read();
@@ -800,6 +801,50 @@ public final class AdminControlPlaneRegression {
           // Best-effort cleanup of test sockets.
         }
       }
+    }
+  }
+
+  private static HttpResponse<InputStream> openEventStream(Account account) throws Exception {
+    return CLIENT.send(
+        request("/api/events", account).GET().build(), HttpResponse.BodyHandlers.ofInputStream());
+  }
+
+  private static String readFirstSseLine(InputStream stream) throws IOException {
+    var reader = new BufferedReader(new InputStreamReader(stream));
+    return reader.readLine();
+  }
+
+  private static String extractRowsJson(String body) {
+    var matcher = Pattern.compile("\"rows\":(\\[[^\\]]*\\])").matcher(body);
+    check(matcher.find(), "rows array in response");
+    return matcher.group(1);
+  }
+
+  private static void verifyBackupsCache(Database db, Account admin) throws Exception {
+    long startNanos = System.nanoTime();
+    String firstRows = extractRowsJson(get("/api/view?view=backups", admin, 200).body());
+    String secondRows = extractRowsJson(get("/api/view?view=backups", admin, 200).body());
+    check(firstRows.equals(secondRows), "backups view returns consistent cached snapshot");
+
+    Path guardDir = db.file().resolveSibling(db.file().getFileName() + ".guard");
+    byte[] content = "cached-ttl-probe\n".getBytes();
+    String hash = AdminSupport.sha(new String(content));
+    String probeName = "9999999999999999-" + hash + ".idx";
+    Path probeFile = guardDir.resolve(probeName);
+    Files.write(probeFile, content);
+    try {
+      String cachedRows = extractRowsJson(get("/api/view?view=backups", admin, 200).body());
+      check(cachedRows.equals(firstRows), "backups cache reuses snapshot within 5s TTL");
+      check(!cachedRows.contains(probeName), "new backup hidden until 5s TTL expires");
+
+      long remainingMillis = Math.max(0L, 5200L - (System.nanoTime() - startNanos) / 1_000_000L);
+      if (remainingMillis > 0) {
+        Thread.sleep(remainingMillis);
+      }
+      String refreshedRows = extractRowsJson(get("/api/view?view=backups", admin, 200).body());
+      check(refreshedRows.contains(probeName), "backups cache refreshes after 5s TTL");
+    } finally {
+      Files.deleteIfExists(probeFile);
     }
   }
 }
