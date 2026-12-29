@@ -25,6 +25,7 @@ public final class Locale {
       "ko-KR", "zh-Hans", "zh-Hant", "en-EN", "ja-JP", "ru-RU", "th-TH", "pt-BR",
       "id-ID", "vi-VN", "es-ES", "fr-FR", "de-DE", "tr-TR", "pl-PL", "it-IT");
 
+  private static final Map<String, String> CANONICAL_TAGS = canonicalTags();
   private static final Logger log = LoggerFactory.getLogger(Locale.class);
   private static final Map<String, Map<String, String>> MULTI = new ConcurrentHashMap<>();
   private static volatile Map<String, String> MAP = Map.of();
@@ -169,8 +170,11 @@ public final class Locale {
   }
 
   public static String zh(String key) {
+    if (key == null || key.isEmpty()) {
+      return null;
+    }
     awaitLoaded();
-    return key != null && !key.isEmpty() ? MAP.get(key) : null;
+    return MAP.get(key);
   }
 
   public static String zhOr(String key, String fallback) {
@@ -198,12 +202,19 @@ public final class Locale {
       return "zh-Hans";
     }
     String lower = localeTag.trim().toLowerCase(java.util.Locale.ROOT);
-    for (String supported : SUPPORTED_LOCALES) {
-      if (supported.toLowerCase(java.util.Locale.ROOT).equals(lower)) {
-        return supported;
-      }
+    String supported = CANONICAL_TAGS.get(lower);
+    if (supported == null) {
+      throw new IllegalArgumentException("Unsupported locale tag: " + localeTag);
     }
-    throw new IllegalArgumentException("Unsupported locale tag: " + localeTag);
+    return supported;
+  }
+
+  private static Map<String, String> canonicalTags() {
+    var tags = new HashMap<String, String>();
+    for (String supported : SUPPORTED_LOCALES) {
+      tags.put(supported.toLowerCase(java.util.Locale.ROOT), supported);
+    }
+    return Map.copyOf(tags);
   }
 
   public static synchronized int reloadLocale(String resourceRoot, String localeTag) {

@@ -16,6 +16,10 @@ public final class LocaleImportRegression {
   private LocaleImportRegression() {}
 
   public static void main(String[] args) throws Exception {
+    if (args.length == 1 && args[0].equals("--empty-key-deferred")) {
+      verifyEmptyKeyDeferred(Files.createTempDirectory("owned-empty-locale-key-"));
+      return;
+    }
     if (args.length == 1 && args[0].equals("--multi-root")) {
       verifyMultiLocaleRoot(Files.createTempDirectory("owned-locale-roots-"));
       return;
@@ -95,6 +99,29 @@ public final class LocaleImportRegression {
     Path directory = Files.createDirectories(root.resolve("Common/Database"));
     Files.writeString(directory.resolve("FontConfig_" + tag + ".txt"),
         "tr \"" + OWNED_TRANSLATION + "\" = \"" + text + "\"\n");
+  }
+
+  private static void verifyEmptyKeyDeferred(Path root) throws Exception {
+    writeLocale(root, "zh-Hans", "initial");
+    Locale.preloadAsync(root.toString());
+    require(Locale.zh(null) == null && Locale.zh("") == null, "empty key contract");
+    // A lookup with no key must not consume the selected deferred map.
+    writeLocale(root, "zh-Hans", "before-first-real-key");
+    require("before-first-real-key".equals(Locale.zh(OWNED_TRANSLATION)),
+        "empty lookup loaded the deferred dictionary");
+    for (String tag : Locale.SUPPORTED_LOCALES) {
+      String mixed = " " + tag.toUpperCase(java.util.Locale.ROOT) + " ";
+      require(tag.equals(Locale.normalizeTag(mixed)), "case-insensitive locale " + tag);
+    }
+    require("zh-Hans".equals(Locale.normalizeTag(null))
+        && "zh-Hans".equals(Locale.normalizeTag("  ")), "default locale");
+    try {
+      Locale.normalizeTag("not-a-locale");
+      throw new AssertionError("unsupported locale accepted");
+    } catch (IllegalArgumentException expected) {
+      require(expected.getMessage().contains("not-a-locale"), "unsupported locale diagnostic");
+    }
+    System.out.println("PASS empty key leaves deferred dictionary intact and all 16 tags normalize");
   }
 
   private static void verifyMultiLocaleRoot(Path workspace) throws Exception {
