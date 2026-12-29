@@ -166,12 +166,23 @@ public final class RoleSnapshotProjector {
   }
 
   public static Map<String, Object> dailyTodoAchievement(Database db, long characterId) {
+    return dailyTodoAchievementAt(db, characterId, Instant.now());
+  }
+
+  public static Map<String, Object> dailyTodoAchievementAt(
+      Database db, long characterId, Instant now) {
     long dayPoint = 0L;
     long weekPoint = 0L;
+    long weekReward = 0L;
+    long userResetCount = 0L;
+    long weeklyRewardReceived = 0L;
     if (db.solo().enabled() && characterId > 0L && hasRelation(db, "p4_daily_mission")) {
-      long[] points = queryDailyMissionPoints(db, characterId);
-      dayPoint = points[0];
-      weekPoint = points[1];
+      long[] metrics = queryDailyMissionAchievement(db, characterId, now);
+      dayPoint = metrics[0];
+      weekPoint = metrics[1];
+      weekReward = metrics[2];
+      userResetCount = metrics[3];
+      weeklyRewardReceived = weekReward > 0L ? 1L : 0L;
     }
     return RoleAppearanceValues.m(
         "DayPoint",
@@ -179,35 +190,48 @@ public final class RoleSnapshotProjector {
         "WeekPoint",
         weekPoint,
         "WeekReward",
-        0L,
+        weekReward,
         "UserResetCount",
-        0L,
+        userResetCount,
         "IsWeeklyRewardReceived",
-        0L);
+        weeklyRewardReceived);
   }
 
-  private static long[] queryDailyMissionPoints(Database db, long owner) {
-    LocalDate day = LocalDate.now(SERVER_ZONE);
-    LocalDate week = day.with(TemporalAdjusters.previousOrSame(DayOfWeek.THURSDAY));
-    long dayStart = day.atTime(6, 0).atZone(SERVER_ZONE).toEpochSecond();
-    long weekStart = week.atTime(6, 0).atZone(SERVER_ZONE).toEpochSecond();
-    long nextDayStart = day.plusDays(1).atTime(6, 0).atZone(SERVER_ZONE).toEpochSecond();
+  private static long[] queryDailyMissionAchievement(Database db, long owner, Instant now) {
+    Instant effectiveNow = now == null ? Instant.now() : now;
+    LocalDate businessDay = effectiveNow.atZone(SERVER_ZONE).minusHours(6).toLocalDate();
+    LocalDate businessWeek = businessDay.with(TemporalAdjusters.previousOrSame(DayOfWeek.THURSDAY));
+    long dayStart = businessDay.atTime(6, 0).atZone(SERVER_ZONE).toEpochSecond();
+    long weekStart = businessWeek.atTime(6, 0).atZone(SERVER_ZONE).toEpochSecond();
+    long nextDayStart = businessDay.plusDays(1).atTime(6, 0).atZone(SERVER_ZONE).toEpochSecond();
+    String dayPeriod = businessDay.toString();
+    String weekPeriod = "W:" + businessWeek;
     String sql =
-        "SELECT coalesce(sum(CASE WHEN claimed_at>=? THEN points ELSE 0 END),0),"
-            + " coalesce(sum(points),0)"
-            + " FROM p4_daily_mission WHERE owner=? AND claimed_at>=? AND claimed_at<?";
+        "SELECT coalesce(sum(CASE WHEN claimed_at>=? AND claimed_at<? THEN points ELSE 0 END),0),"
+            + " coalesce(sum(CASE WHEN claimed_at>=? AND claimed_at<? THEN points ELSE 0 END),0),"
+            + " coalesce(sum(CASE WHEN period=? AND mission LIKE 'WEEKLY_BOX:%' THEN 1 ELSE 0 END),0),"
+            + " coalesce(sum(CASE WHEN period=? AND mission LIKE 'USER_RESET:%' THEN 1 ELSE 0 END),0)"
+            + " FROM p4_daily_mission WHERE owner=? AND claimed_at IS NOT NULL";
     try (Connection connection = db.open();
         PreparedStatement statement = connection.prepareStatement(sql)) {
       statement.setLong(1, dayStart);
-      statement.setLong(2, owner);
+      statement.setLong(2, nextDayStart);
       statement.setLong(3, weekStart);
       statement.setLong(4, nextDayStart);
+      statement.setString(5, weekPeriod);
+      statement.setString(6, dayPeriod);
+      statement.setLong(7, owner);
       try (ResultSet rows = statement.executeQuery()) {
         rows.next();
-        return new long[] {Math.min(5L, rows.getLong(1)), Math.min(7L, rows.getLong(2))};
+        return new long[] {
+          Math.min(5L, rows.getLong(1)),
+          Math.min(7L, rows.getLong(2)),
+          rows.getLong(3),
+          rows.getLong(4)
+        };
       }
     } catch (SQLException failure) {
-      throw new IllegalStateException("Read daily mission points failed", failure);
+      throw new IllegalStateException("Read daily mission achievement failed", failure);
     }
   }
 
