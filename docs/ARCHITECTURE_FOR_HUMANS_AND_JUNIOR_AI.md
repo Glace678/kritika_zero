@@ -206,3 +206,7 @@ GameStartupData 利用现有启动任务作用域加载不可变祝福与原生�
 在已核验不含实际玩家的同一静态正样本副本上，SQLite 3.45.1 每组八交错、剔除两暖身；Projectile(SkillIds,Id,AttackPowerRate) 有明确非空谓词的部分覆盖索引，实际聚合候选11.623→1.128ms并去掉GROUP BY临时树；Skill(ActionListInfo_StartActionId) WHERE SkillType=ACTIVE 的部分索引祝福299.189→1.188ms。其他单项及联合方案更慢，避免多装无意义索引。现有 Database.applySchema 既有事务及真实表/列检查安装，仅静态数据、不读实际玩家记录。真实 JDK21 SQLite 五查询的完整结果摘要相同，全部自动命中，不强制提示；旧祝福453.293→新暖3.268ms，旧投射989.337→新暖1.408ms。首次建索引schema组件141.650ms，暖schema 69.841→69.835ms并保持schema_version。普通W03 12/12和现有大小写/缺列视图/原回滚启动用例验证。
 
 同一初始私有DB字节的两隔离站真实三端口普通启动，剔除两暖身后各有效3/3，中位 9.124→8.644s、RSS 705122304→710471680 B、private 172015616→175116288 B；未达到预设7%相对整机性能选择及绝对<2.5s门槛。八张真实静态表前后逐行一致，1祝福/3投射、587关卡与2067任务在所有监听前完成。仅按已独立满足的真实 SQLite 索引/等价查询要求保留，不把整机目标记为通过。
+
+### 五个现役普通玩法投影与显示边界的可读性重构（CP233）
+
+MonsterLootSync 先以清晰无效高度条件落回原地面值；SkillResetSync 将已有实付消耗行汇总从遍历中独立出来，事务与槽位、石头规则不变；TownCombatPowerSync、StageMonsterRoster 的现有普通显示投影改为卫语句；GameMessageDelivery 拆开已有教程展示、诊断准备与已捕获经验的条件，不改变传输门禁或对外格式。固定同口径扫描这五类11→0（深度7、长函数1、长代码行3全部清零），均≤450行。实际JDK21 -Xlint:all -Werror编译，W03既有12/12；旧与新私有GroundDropFramesRegression、SkillRefundLedgerRegression四运行4/4。这里是自有组件与普通业务回归，并非原客户端全系统验收。

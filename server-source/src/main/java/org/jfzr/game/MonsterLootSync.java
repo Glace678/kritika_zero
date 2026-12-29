@@ -32,25 +32,23 @@ public final class MonsterLootSync {
   private MonsterLootSync() {}
 
   public static void notePosition(Session clientSession, Packet packet) {
-    if (clientSession != null
-        && !clientSession.villageEntry()
-        && LootPositionCodec.supports(packet.opcode())) {
-      try {
-        for (LootPositionCodec.Position currentPosition :
-            LootPositionCodec.read(packet.opcode(), packet.body())) {
-          if (clientSession.questNpcId(currentPosition.serial()) != null) {
-            clientSession.lootPosition(currentPosition.serial(), currentPosition.vector());
-          }
+    if (clientSession == null || clientSession.villageEntry()
+        || !LootPositionCodec.supports(packet.opcode())) {
+      return;
+    }
+    try {
+      for (LootPositionCodec.Position currentPosition :
+          LootPositionCodec.read(packet.opcode(), packet.body())) {
+        if (clientSession.questNpcId(currentPosition.serial()) != null) {
+          clientSession.lootPosition(currentPosition.serial(), currentPosition.vector());
         }
-      } catch (IllegalArgumentException illegalArgumentException) {
-        log.warn(
-                "[loot-position] Ignored invalid native report op={} length={}: {}",
-                new Object[] {
-                  Integer.toHexString(packet.opcode()),
-                  packet.bodyLength(),
-                  illegalArgumentException.getMessage()
-                });
       }
+    } catch (IllegalArgumentException invalidReport) {
+      log.warn(
+          "[loot-position] Ignored invalid native report op={} length={}: {}",
+          Integer.toHexString(packet.opcode()),
+          packet.bodyLength(),
+          invalidReport.getMessage());
     }
   }
 
@@ -164,7 +162,7 @@ public final class MonsterLootSync {
       String questNpcId,
       float[] floatArray) {
     try {
-      List currentEntries =
+      List<MonsterLootDao.Ground> currentEntries =
           monsterLootDao.death(
               (long) clientSession.characterId(),
               clientSession.dungeonRunId(),
@@ -270,17 +268,9 @@ public final class MonsterLootSync {
   }
 
   private static float height(GameContext context, Session session) throws java.sql.SQLException {
-    try (var db = context.database().open();
-        var find = db.prepareStatement("SELECT SectorCenterPosition FROM Sector WHERE row_id=?")) {
-      find.setLong(1, SdbSectorReader.sectorRowId(db, session.currentStage(), session.combatSector()));
-      try (var rows = find.executeQuery()) {
-        if (rows.next()) {
-          var center = SdbSectorReader.parseVec(rows.getString(1));
-          if (center != null && center.length == 3 && Float.isFinite((float) center[1])) {
-            return (float) center[1];
-          }
-        }
-      }
+    float centerHeight = sectorHeight(context, session);
+    if (Float.isFinite(centerHeight)) {
+      return centerHeight;
     }
     // Only the cosmetic vertical drop location falls back, never loot, owner, or pickup permission.
     float[] position = session.scenePosition();
@@ -288,5 +278,22 @@ public final class MonsterLootSync {
       return position[1];
     }
     return 0.0F;
+  }
+
+  private static float sectorHeight(GameContext context, Session session) throws java.sql.SQLException {
+    try (var db = context.database().open();
+        var find = db.prepareStatement("SELECT SectorCenterPosition FROM Sector WHERE row_id=?")) {
+      find.setLong(1, SdbSectorReader.sectorRowId(db, session.currentStage(), session.combatSector()));
+      try (var rows = find.executeQuery()) {
+        if (!rows.next()) {
+          return Float.NaN;
+        }
+        var center = SdbSectorReader.parseVec(rows.getString(1));
+        if (center == null || center.length != 3 || !Float.isFinite((float) center[1])) {
+          return Float.NaN;
+        }
+        return (float) center[1];
+      }
+    }
   }
 }

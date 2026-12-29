@@ -130,10 +130,11 @@ final class StageMonsterRoster {
   String npcForSerial(Session clientSession, int inputNpcSerial) {
     if (clientSession != null) {
       return clientSession.questNpcId(inputNpcSerial);
-    } else {
-      Integer regionIndex = registryIndex.get(inputNpcSerial);
-      return regionIndex != null ? StageCombatWire.baseNpc(room.sectors.sectorOf(clientSession), regionIndex) : null;
     }
+    Integer regionIndex = registryIndex.get(inputNpcSerial);
+    return regionIndex != null
+        ? StageCombatWire.baseNpc(room.sectors.sectorOf(clientSession), regionIndex)
+        : null;
   }
 
   /** Capture registered actors on their only writer lane, never from planned frames. */
@@ -168,7 +169,8 @@ final class StageMonsterRoster {
 
   boolean retireOnWriter(Session owner, org.jfzr.world.stage.StageObjectPermit permit) {
     if (owner == null || permit == null || owner.stageRoom().combat() != room || room.formulas == null
-        || room.boundRun == null || !room.boundRun.equals(owner.dungeonRunId()) || owner.playerSerial() != room.playerSerial
+        || room.boundRun == null || !room.boundRun.equals(owner.dungeonRunId())
+        || owner.playerSerial() != room.playerSerial
         || !java.util.Objects.equals(room.boundStage, owner.currentStage())
         || room.boundDifficulty != owner.dungeonDifficulty() || !permit.authorizes(owner)) {
       return false;
@@ -177,7 +179,8 @@ final class StageMonsterRoster {
     int serial = permit.serial();
     if (serial == room.playerSerial || serial == room.settlement.read().bossSerial() || owner.isTrialMentor(serial)
         || !permit.npc().equals(owner.questNpcId(serial)) || destroyed.containsKey(serial)
-        || opponents.containsKey(serial) || room.sectors.alive.containsKey(serial) || pendingAlive.containsKey(serial)
+        || opponents.containsKey(serial) || room.sectors.alive.containsKey(serial)
+        || pendingAlive.containsKey(serial)
         || !namesBySerial.containsKey(serial) || !unlinkScriptedActor(owner, permit)) {
       return false;
     }
