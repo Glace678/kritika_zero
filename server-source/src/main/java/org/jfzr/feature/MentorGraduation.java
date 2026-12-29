@@ -70,13 +70,16 @@ final class MentorGraduation {
         conn -> {
           ensureMentorSchema(conn);
           ensureClaimSchema(conn);
+          int dbLevel = queryCharacterLevel(conn, apprenticeId);
+          if (dbLevel < GRADUATION_LEVEL) {
+            return false;
+          }
           Long activeBindingId = findActiveBindingIdForApprentice(conn, apprenticeId);
           if (activeBindingId == null) {
             return false;
           }
           MentorBinding b = MentorReadModel.queryBinding(conn, activeBindingId);
-          int effectiveLevel = Math.max(currentLevel, queryCharacterLevel(conn, apprenticeId));
-          return graduateBinding(conn, b, effectiveLevel);
+          return graduateBinding(conn, b, dbLevel);
         });
   }
 
@@ -126,6 +129,7 @@ final class MentorGraduation {
           ensureMentorSchema(conn);
           ensureClaimSchema(conn);
           MentorBinding b = MentorReadModel.queryBinding(conn, bindingId);
+          validateMentorPair(b);
           if (!"ACTIVE".equals(b.status()) || b.milestonePoints() < requiredPoints) {
             return false;
           }
@@ -140,6 +144,7 @@ final class MentorGraduation {
 
   private static boolean graduateBinding(
       Connection conn, MentorBinding b, int apprenticeLevel) throws SQLException {
+    validateMentorPair(b);
     boolean eligible =
         b.milestonePoints() >= GRADUATION_POINTS || apprenticeLevel >= GRADUATION_LEVEL;
     if (!"ACTIVE".equals(b.status()) || b.graduated() || !eligible) {
@@ -178,12 +183,31 @@ final class MentorGraduation {
     return inserted == 1;
   }
 
+  private static void validateMentorPair(MentorBinding b) {
+    if (b.mentorId() <= 0 || b.apprenticeId() <= 0 || b.mentorId() == b.apprenticeId()) {
+      throw new BusinessRejectionException("invalid_mentor_pair");
+    }
+  }
+
   private static int queryCharacterLevel(Connection conn, long characterId) throws SQLException {
     try (PreparedStatement ps =
-        conn.prepareStatement("SELECT level FROM game_character WHERE id=?")) {
+        conn.prepareStatement("SELECT level FROM game_character WHERE id=? AND delete_at IS NULL")) {
       ps.setLong(1, characterId);
       try (ResultSet rs = ps.executeQuery()) {
         return rs.next() ? rs.getInt(1) : 0;
+      }
+    }
+  }
+
+  private static void requireActiveCharacter(Connection conn, long characterId)
+      throws SQLException {
+    String sql = "SELECT 1 FROM game_character WHERE id=? AND delete_at IS NULL";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          throw new BusinessRejectionException("mentor_character_not_found");
+        }
       }
     }
   }
@@ -207,13 +231,15 @@ final class MentorGraduation {
       int credited =
           exec(
               conn,
-              "UPDATE game_character SET gold=gold+? WHERE id=? AND gold+?<=2147483647",
+              "UPDATE game_character SET gold=gold+? WHERE id=? AND delete_at IS NULL AND gold+?<=2147483647",
               goldReward,
               characterId,
               goldReward);
       if (credited != 1) {
         throw new BusinessRejectionException("graduation_gold_unavailable");
       }
+    } else if (essenceReward > 0) {
+      requireActiveCharacter(conn, characterId);
     }
     if (essenceReward > 0) {
       exec(

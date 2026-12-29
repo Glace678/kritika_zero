@@ -67,6 +67,18 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
     throw new AssertionError("Expected rejection: " + msg);
   }
 
+  private static void expectBusinessReject(Runnable op, String expectedReason, String msg) {
+    try {
+      op.run();
+    } catch (BusinessRejectionException ex) {
+      check(
+          expectedReason.equals(ex.getMessage()),
+          msg + " (expected reason=" + expectedReason + ", actual=" + ex.getMessage() + ")");
+      return;
+    }
+    throw new AssertionError("Expected BusinessRejectionException: " + msg);
+  }
+
   private static long scalar(Database db, String sql, Object... args) throws Exception {
     try (Connection conn = db.open();
         PreparedStatement ps = conn.prepareStatement(sql)) {
@@ -234,6 +246,134 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
         p1.items().size() == 3 && p2.items().size() == allBindings.size() - 3,
         "page slices consistent");
     check(pOut.items().isEmpty() && pOut.totalCount() == allBindings.size(), "out-of-range page empty");
+
+    // 5. Authoritative DB level, soft-delete/ghost character guards, and self-mentor rejection
+    testMentorGraduationValidationGuards(db, dao, r2);
+  }
+
+  private static void testMentorGraduationValidationGuards(
+      Database db, P12WaveStateDao dao, long mentor2RegistId) throws Exception {
+    // 5a. Forged level on low-level (lv20) apprentice does not trigger auto-graduation
+    exec(db, "UPDATE game_character SET level=20 WHERE id=6");
+    long bForged = P12FriendMentorService.applyMentor(dao, mentor2RegistId, 8, 6);
+    check(P12FriendMentorService.replyMentor(dao, 8, bForged, true), "bind lv20 pupil6 to mentor2");
+    long m2Gold0 = scalar(db, "SELECT gold FROM game_character WHERE id=8");
+    long p6Gold0 = scalar(db, "SELECT gold FROM game_character WHERE id=6");
+    check(
+        !MentorGraduation.autoGraduateOnLevelUp(dao, 6, 60),
+        "forged level 60 for db level 20 apprentice rejected");
+    check(
+        scalar(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='ACTIVE'", bForged)
+            == 1,
+        "forged level keeps binding ACTIVE");
+    check(
+        scalar(db, "SELECT gold FROM game_character WHERE id=8") == m2Gold0
+            && scalar(db, "SELECT gold FROM game_character WHERE id=6") == p6Gold0,
+        "forged level leaves both golds unchanged");
+
+    // 5b. Soft-deleted lv60 apprentice blocked from auto-graduation & manual claim rolls back
+    exec(db, "UPDATE game_character SET level=60, delete_at='2026-12-29T00:00:00Z' WHERE id=6");
+    check(
+        !MentorGraduation.checkAutoGraduation(dao, 6),
+        "soft-deleted lv60 apprentice does not auto-graduate");
+    check(
+        !MentorGraduation.autoGraduateOnLevelUp(dao, 6, 60),
+        "soft-deleted lv60 apprentice does not auto-graduate on level up");
+    P12FriendMentorService.recordMilestone(dao, bForged, 100);
+    long m2Essence0 =
+        scalar(db, "SELECT COALESCE(SUM(n),0) FROM p9_goods WHERE owner=8 AND item='P9_Essence'");
+    expectBusinessReject(
+        () -> MentorGraduation.claim(dao, bForged),
+        "graduation_gold_unavailable",
+        "manual claim for soft-deleted apprentice rejects and rolls back");
+    check(
+        scalar(db, "SELECT gold FROM game_character WHERE id=8") == m2Gold0
+            && scalar(db, "SELECT gold FROM game_character WHERE id=6") == p6Gold0,
+        "soft-deleted manual claim rollback preserves gold");
+    check(
+        scalar(db, "SELECT COALESCE(SUM(n),0) FROM p9_goods WHERE owner=8 AND item='P9_Essence'")
+                == m2Essence0
+            && scalar(db, "SELECT COUNT(*) FROM p9_goods WHERE owner=6") == 0,
+        "soft-deleted manual claim rollback preserves essence");
+    check(
+        scalar(
+                db,
+                "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='ACTIVE' AND graduation_claimed=0",
+                bForged)
+            == 1,
+        "soft-deleted manual claim rollback keeps binding ACTIVE");
+    check(
+        scalar(db, "SELECT COUNT(*) FROM p12_mentor_reward_claim WHERE binding_id=?", bForged) == 0,
+        "soft-deleted manual claim rollback writes no claim record");
+
+    // 5c. Essence-only milestone rejects soft-deleted and nonexistent characters with zero writes
+    expectBusinessReject(
+        () -> MentorGraduation.claimMilestoneReward(dao, bForged, "MS_ESSENCE_DEL", 50, 0L, 5),
+        "mentor_character_not_found",
+        "essence-only milestone rejects soft-deleted apprentice");
+    check(
+        scalar(db, "SELECT COUNT(*) FROM p9_goods WHERE owner=6") == 0
+            && scalar(
+                    db,
+                    "SELECT COALESCE(SUM(n),0) FROM p9_goods WHERE owner=8 AND item='P9_Essence'")
+                == m2Essence0
+            && scalar(
+                    db,
+                    "SELECT COUNT(*) FROM p12_mentor_reward_claim WHERE milestone_id='MS_ESSENCE_DEL'")
+                == 0,
+        "essence-only soft-deleted rejection leaves p9_goods and claim table untouched");
+
+    exec(
+        db,
+        "INSERT INTO p12_mentor_binding(regist_id,mentor_id,apprentice_id,status,milestone_points,graduation_claimed,updated_at) "
+            + "VALUES("
+            + mentor2RegistId
+            + ",8,9999,'ACTIVE',100,0,1740000000)");
+    long bGhost =
+        scalar(db, "SELECT id FROM p12_mentor_binding WHERE mentor_id=8 AND apprentice_id=9999");
+    expectBusinessReject(
+        () -> MentorGraduation.claimMilestoneReward(dao, bGhost, "MS_ESSENCE_GHOST", 50, 0L, 5),
+        "mentor_character_not_found",
+        "essence-only milestone rejects nonexistent apprentice 9999");
+    check(
+        scalar(db, "SELECT COUNT(*) FROM p9_goods WHERE owner=9999") == 0
+            && scalar(
+                    db,
+                    "SELECT COALESCE(SUM(n),0) FROM p9_goods WHERE owner=8 AND item='P9_Essence'")
+                == m2Essence0
+            && scalar(
+                    db,
+                    "SELECT COUNT(*) FROM p12_mentor_reward_claim WHERE milestone_id='MS_ESSENCE_GHOST'")
+                == 0,
+        "essence-only ghost rejection leaves p9_goods and claim table untouched");
+
+    // 5d. Self-mentor corrupted binding row rejected for both claim and claimMilestoneReward
+    exec(
+        db,
+        "INSERT INTO p12_mentor_binding(regist_id,mentor_id,apprentice_id,status,milestone_points,graduation_claimed,updated_at) "
+            + "VALUES(0,7,7,'ACTIVE',100,0,1740000000)");
+    long bSelf =
+        scalar(db, "SELECT id FROM p12_mentor_binding WHERE mentor_id=7 AND apprentice_id=7");
+    long p7Gold0 = scalar(db, "SELECT gold FROM game_character WHERE id=7");
+    long p7Essence0 =
+        scalar(db, "SELECT COALESCE(SUM(n),0) FROM p9_goods WHERE owner=7 AND item='P9_Essence'");
+    expectBusinessReject(
+        () -> MentorGraduation.claim(dao, bSelf),
+        "invalid_mentor_pair",
+        "self-mentor graduation claim rejected");
+    expectBusinessReject(
+        () -> MentorGraduation.claimMilestoneReward(dao, bSelf, "MS_SELF", 50, 1000L, 3),
+        "invalid_mentor_pair",
+        "self-mentor milestone claim rejected");
+    check(
+        scalar(db, "SELECT gold FROM game_character WHERE id=7") == p7Gold0
+            && scalar(
+                    db,
+                    "SELECT COALESCE(SUM(n),0) FROM p9_goods WHERE owner=7 AND item='P9_Essence'")
+                == p7Essence0
+            && scalar(db, "SELECT COUNT(*) FROM p12_mentor_reward_claim WHERE binding_id=?", bSelf)
+                == 0,
+        "self-mentor rejections grant zero rewards and write no claim records");
   }
 
   private static void testSoloRaidAndActivityRank(Database db) throws Exception {
