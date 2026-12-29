@@ -58,6 +58,9 @@ public final class CharacterAppearanceRegression {
     require(catalog.hasColor(0) && catalog.hasColor(1) && !catalog.hasColor(999), "color lookup");
     require(catalog.resolveColor(999).equals(catalog.colors.get(0)), "missing color degrades to base 0");
     require(catalog.isDyeable("NormalHat", "RARE", "HEAD", true), "dyeable normal item");
+    require(catalog.isDyeable("NormalHat", null, "HEAD", true), "null grade does not throw NPE");
+    require(catalog.isDyeable("NormalHat", "RARE", null, true), "null equipPart does not throw NPE");
+    require(!catalog.isDyeable("BannedHat", null, null, true), "limited item blocked with null grade/part");
     require(!catalog.isDyeable("BannedHat", "RARE", "HEAD", true), "limited item blocked");
     require(!catalog.isDyeable("NormalHat", "BANNED_GRADE", "HEAD", true), "limited grade blocked");
     require(!catalog.isDyeable("NormalHat", "RARE", "FOOTPRINT", true), "limited part blocked");
@@ -79,6 +82,32 @@ public final class CharacterAppearanceRegression {
         "missing catalog degrades cleanly");
     AppearanceCatalog fallbackNull = AppearanceCatalog.loadOrFallback(null);
     require(fallbackNull.resolveColor(1).equals(AppearanceCatalog.DEFAULT_RGBA), "null root degrades cleanly");
+
+    // Decoupled fallback: valid AvatarDyeColorInfo.xml without GuildInfo.xml preserves dye colors
+    Path dyeOnlyRoot = writeValidXmlCatalog(work.resolve("res-dye-only"));
+    Files.delete(dyeOnlyRoot.resolve("Common/Database/GuildInfo.xml"));
+    AppearanceCatalog dyeOnly = AppearanceCatalog.loadOrFallback(dyeOnlyRoot);
+    require(dyeOnly.hasColor(1) && dyeOnly.resolveColor(1).equals(catalog.resolveColor(1)),
+        "missing GuildInfo.xml preserves valid dye color 1");
+    require(dyeOnly.thresholds.equals(List.of(0))
+            && dyeOnly.loginXp == 0
+            && dyeOnly.fatigueXp == 0
+            && dyeOnly.spPerLevel == 0
+            && "".equals(dyeOnly.soloPassive),
+        "missing GuildInfo.xml degrades guild fields safely");
+
+    // Decoupled fallback: broken AvatarDyeColorInfo.xml with valid GuildInfo.xml preserves guild config
+    AppearanceCatalog badDyeGoodGuild = AppearanceCatalog.loadOrFallback(badRoot);
+    require(badDyeGoodGuild.hasColor(0)
+            && !badDyeGoodGuild.hasColor(1)
+            && badDyeGoodGuild.resolveColor(0).equals(AppearanceCatalog.DEFAULT_RGBA),
+        "broken dye XML degrades dye catalog only");
+    require(badDyeGoodGuild.thresholds.equals(List.of(0))
+            && badDyeGoodGuild.loginXp == 5
+            && badDyeGoodGuild.fatigueXp == 1
+            && badDyeGoodGuild.spPerLevel == 1
+            && "G1".equals(badDyeGoodGuild.soloPassive),
+        "broken dye XML preserves valid guild config");
   }
 
   private static void testWardrobeStatusBonuses(Path dbPath) throws Exception {
