@@ -8,23 +8,28 @@ package org.jfzr.handler;
 
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.embedded.EmbeddedChannel;
+import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.PreparedStatement;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.game.GameContext;
+import org.jfzr.protocol.CreateReplyBuilder;
+import org.jfzr.protocol.OpcodeHash;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
 
 public final class CharacterDeleteGuardsRegression {
+  private static final int OP_CREATE_REPLY = 1230;
   private static final int OP_DELETE_REPLY = 43570;
   private static final int OP_RESTORE_REPLY = 11629;
 
@@ -41,8 +46,9 @@ public final class CharacterDeleteGuardsRegression {
       GameHandler game = new GameHandler(ctx);
       verifySelectionAndLifecycleGuards(ctx, game);
       verifyLazyPurgeInCreationAndRoleList(ctx, game);
+      verifyCreateClassValidation(ctx, game);
       System.out.println(
-          "CHARACTER_DELETE_GUARDS_OK: select-pending, select-expired, delete-expired, restore-expired, create-purge, rolelist-purge");
+          "CHARACTER_DELETE_GUARDS_OK: select-pending, select-expired, delete-expired, restore-expired, create-purge, rolelist-purge, create-class-validation");
     } finally {
       restoreProp("jfzr.db.path", prevDb);
       restoreProp("jfzr.resource.root", prevRes);
@@ -62,6 +68,7 @@ public final class CharacterDeleteGuardsRegression {
           var schema = connection.createStatement()) {
         require(input != null, "missing /gameplay_defaults.sql");
         schema.executeUpdate(new String(input.readAllBytes(), StandardCharsets.UTF_8));
+        seedClassInfoFixture(schema);
       }
       org.jfzr.data.EquipmentMigration.apply(database, config.resourceRoot());
       var constructor = GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
@@ -175,6 +182,86 @@ public final class CharacterDeleteGuardsRegression {
     } finally {
       listChannel.finishAndReleaseAll();
     }
+  }
+
+  private static void seedClassInfoFixture(java.sql.Statement schema) throws Exception {
+    schema.executeUpdate(
+        "CREATE TABLE IF NOT EXISTS ClassInfo("
+            + "row_id INTEGER PRIMARY KEY, Id TEXT, ClassType TEXT, IsCreateableClass TEXT)");
+    schema.executeUpdate(
+        "INSERT OR IGNORE INTO ClassInfo(row_id, Id, ClassType, IsCreateableClass) VALUES "
+            + "(1, 'WARRIOR', '1', 'true'),"
+            + "(2, 'BERSERKER', '2', 'false'),"
+            + "(3, 'SHADOW_MAGE', '3', '0'),"
+            + "(25, 'F_SCYTHE_00', '25', '1')");
+  }
+
+  private static void verifyCreateClassValidation(GameContext ctx, GameHandler game)
+      throws Exception {
+    String login = "create_class_guard_acc";
+    long accountId = ctx.accounts().findOrCreate(login, "").id();
+    CharacterDao dao = ctx.characters();
+    byte[] expectedNg = CreateReplyBuilder.buildNg(6);
+    EmbeddedChannel channel = new EmbeddedChannel();
+    try {
+      Session session = new Session("create-class-guard", channel, Stage.GAME);
+      session.account(login);
+      session.accountId(accountId);
+
+      assertCreateRejected(game, session, channel, dao, login, "GhostClass", 29, expectedNg);
+      assertCreateRejected(game, session, channel, dao, login, "EarlyPromoted", 2, expectedNg);
+      assertCreateRejected(game, session, channel, dao, login, "ZeroFlagClass", 3, expectedNg);
+
+      drainPackets(channel);
+      int warriorSlot = CharacterLifecycle.availableCreationSlot(game, session, login, "BaseWarrior", 1);
+      require(warriorSlot == 0, "creatable base class (true) must be accepted, got " + warriorSlot);
+      int sideClassSlot = CharacterLifecycle.availableCreationSlot(game, session, login, "SideScythe", 25);
+      require(sideClassSlot == 0, "creatable base class (1) must be accepted, got " + sideClassSlot);
+      require(drainPackets(channel).isEmpty(), "valid base classes must not emit NG replies");
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  private static void assertCreateRejected(
+      GameHandler game,
+      Session session,
+      EmbeddedChannel channel,
+      CharacterDao dao,
+      String login,
+      String name,
+      int classType,
+      byte[] expectedNg) {
+    drainPackets(channel);
+    CharacterLifecycle.onCreatePlayer(game, session, new Packet(0, buildCreatePacketBody(name, classType)));
+    List<Packet> replies = drainPackets(channel);
+    require(
+        replies.size() == 1
+            && replies.get(0).opcode() == OP_CREATE_REPLY
+            && Arrays.equals(replies.get(0).body(), expectedNg),
+        "invalid classType=" + classType + " must reply with CreateReplyBuilder.buildNg(6)");
+    require(
+        dao.findByName(login, name) == null && dao.listByLogin(login).isEmpty(),
+        "rejected classType=" + classType + " must not persist to game_character");
+  }
+
+  private static byte[] buildCreatePacketBody(String name, int classType) {
+    ByteArrayOutputStream out = new ByteArrayOutputStream(64);
+    out.writeBytes(RoleListBuilder.wstr(name));
+    CharacterLifecycle.writeU32(out, 0);
+    CharacterLifecycle.writeU32(out, classType);
+    writeU16(out, OpcodeHash.hash16("CustomizingData"));
+    writeU16(out, OpcodeHash.hash16("Apple::CustomizingData"));
+    writeU16(out, OpcodeHash.hash16("CustomizingPartDatas"));
+    writeU16(out, 14652);
+    CharacterLifecycle.writeU32(out, 0);
+    CharacterLifecycle.writeU32(out, 0);
+    return out.toByteArray();
+  }
+
+  private static void writeU16(ByteArrayOutputStream out, int value) {
+    out.write(value & 0xFF);
+    out.write((value >>> 8) & 0xFF);
   }
 
   private static byte[] wstrPacket(String value) {
