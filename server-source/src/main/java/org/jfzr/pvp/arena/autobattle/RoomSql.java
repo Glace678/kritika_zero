@@ -126,6 +126,7 @@ final class RoomSql {
   }
 
   Room room(int number) throws SQLException {
+    purgeDeletedGuests(number);
     String members = """
         SELECT s.character_id,s.account_id,ch.name,ch.level,s.state,s.seat FROM p14_auto_seat s
         JOIN game_character ch ON ch.id=s.character_id AND ch.account_id=s.account_id
@@ -141,6 +142,16 @@ final class RoomSql {
     return rooms.getFirst();
   }
 
+  private void purgeDeletedGuests(int roomId) throws SQLException {
+    String sql = """
+        DELETE FROM p14_auto_seat
+        WHERE room_id=? AND seat=1 AND EXISTS(
+          SELECT 1 FROM game_character ch
+          WHERE ch.id=p14_auto_seat.character_id AND ch.delete_at IS NOT NULL)
+        """;
+    update(sql, roomId);
+  }
+
   void enter(CommunityIdentity player, int number, boolean owner) throws SQLException {
     String sql = """
         INSERT INTO p14_auto_seat(character_id,account_id,room_id,seat,state) VALUES(?,?,?,?,'WAITING')
@@ -151,6 +162,127 @@ final class RoomSql {
 
   void state(int character, String state) throws SQLException {
     change("UPDATE p14_auto_seat SET state=? WHERE character_id=?", state, character);
+  }
+
+  record Receipt(int rounds, int ownerId, int winnerId, int winnerGold, int loserGold) {}
+
+  private static final int BASE_RATING = 1000;
+  private static final long GOLD_COOLDOWN_MS = 60_000L;
+  private static final int DAILY_GOLD_MATCH_LIMIT = 10;
+  private static final long DAY_MS = 86_400_000L;
+
+  static void ensureBattleSchema(Connection conn) throws SQLException {
+    try (Statement st = conn.createStatement()) {
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS p14_auto_rating ("
+              + "character_id INTEGER PRIMARY KEY, rating INTEGER NOT NULL DEFAULT 1000,"
+              + "wins INTEGER NOT NULL DEFAULT 0, losses INTEGER NOT NULL DEFAULT 0,"
+              + "updated_at INTEGER NOT NULL)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS p14_auto_battle_log ("
+              + "battle_id INTEGER PRIMARY KEY AUTOINCREMENT, room_id INTEGER NOT NULL,"
+              + "stage_id TEXT NOT NULL, owner_id INTEGER NOT NULL, guest_id INTEGER NOT NULL,"
+              + "winner_id INTEGER NOT NULL, loser_id INTEGER NOT NULL, seed_hex TEXT NOT NULL,"
+              + "rounds INTEGER NOT NULL, owner_power INTEGER NOT NULL, guest_power INTEGER NOT NULL,"
+              + "owner_rating_delta INTEGER NOT NULL, guest_rating_delta INTEGER NOT NULL,"
+              + "winner_reward_gold INTEGER NOT NULL, loser_reward_gold INTEGER NOT NULL,"
+              + "settled_at INTEGER NOT NULL)");
+    }
+  }
+
+  static int loadRating(Connection conn, int characterId) throws SQLException {
+    String sql = "SELECT rating FROM p14_auto_rating WHERE character_id=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : BASE_RATING;
+      }
+    }
+  }
+
+  int cappedGold(int characterId, int baseGold, long now) throws SQLException {
+    if (baseGold <= 0) {
+      return 0;
+    }
+    String recentSql = "SELECT COALESCE(MAX(settled_at),0) FROM p14_auto_battle_log"
+        + " WHERE (winner_id=? AND winner_reward_gold>0) OR (loser_id=? AND loser_reward_gold>0)";
+    List<Long> last = read(recentSql, rs -> rs.getLong(1), characterId, characterId);
+    if (!last.isEmpty() && last.getFirst() > 0 && now - last.getFirst() < GOLD_COOLDOWN_MS) {
+      return 0;
+    }
+    long dayStart = now - Math.floorMod(now, DAY_MS);
+    String dailySql = "SELECT count(*) FROM p14_auto_battle_log WHERE settled_at>=?"
+        + " AND ((winner_id=? AND winner_reward_gold>0) OR (loser_id=? AND loser_reward_gold>0))";
+    if (scalar(dailySql, dayStart, characterId, characterId) >= DAILY_GOLD_MATCH_LIMIT) {
+      return 0;
+    }
+    return baseGold;
+  }
+
+  Receipt loadReceipt(int battleId, int roomId, int characterId) throws SQLException {
+    String sql = "SELECT rounds,owner_id,winner_id,winner_reward_gold,loser_reward_gold"
+        + " FROM p14_auto_battle_log WHERE battle_id=? AND room_id=? AND (owner_id=? OR guest_id=?)";
+    List<Receipt> rows = read(sql, rs -> new Receipt(
+        rs.getInt(1), rs.getInt(2), rs.getInt(3), rs.getInt(4), rs.getInt(5)),
+        battleId, roomId, characterId, characterId);
+    require(rows.size() == 1, "settlement receipt missing");
+    return rows.getFirst();
+  }
+
+  String characterName(int characterId) throws SQLException {
+    List<String> names = read("SELECT name FROM game_character WHERE id=?",
+        rs -> rs.getString(1), characterId);
+    return names.isEmpty() ? "" : names.getFirst();
+  }
+
+  int persistOutcome(
+      Room room, Seat owner, Seat guest, AutoBattleRooms.BattleOutcome out,
+      long now, boolean grantProgression) throws SQLException {
+    String logSql =
+        "INSERT INTO p14_auto_battle_log(room_id,stage_id,owner_id,guest_id,winner_id,loser_id,"
+            + "seed_hex,rounds,owner_power,guest_power,owner_rating_delta,guest_rating_delta,"
+            + "winner_reward_gold,loser_reward_gold,settled_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+            + " RETURNING battle_id";
+    int battleId = scalar(logSql, room.number(), room.stage(), owner.character(),
+        guest.character(), out.winnerId(), out.loserId(), out.seedHex(), out.rounds(),
+        out.ownerPower(), out.guestPower(), out.ownerRatingDelta(), out.guestRatingDelta(),
+        out.winnerRewardGold(), out.loserRewardGold(), now);
+    upsertRating(owner.character(), out.ownerRatingDelta(), out.winnerId() == owner.character(), now);
+    upsertRating(guest.character(), out.guestRatingDelta(), out.winnerId() == guest.character(), now);
+    if (out.winnerRewardGold() > 0) {
+      update("UPDATE game_character SET gold=gold+? WHERE id=? AND gold+?<=2147483647",
+          out.winnerRewardGold(), out.winnerId(), out.winnerRewardGold());
+    }
+    if (out.loserRewardGold() > 0) {
+      update("UPDATE game_character SET gold=gold+? WHERE id=? AND gold+?<=2147483647",
+          out.loserRewardGold(), out.loserId(), out.loserRewardGold());
+    }
+    if (grantProgression) {
+      update(
+          "INSERT INTO p12_progression_state(character_id,state_key,state_value,level_value,updated_at)"
+              + " VALUES(?,'autobattle_clears','SETTLED',1,?) ON CONFLICT(character_id,state_key)"
+              + " DO UPDATE SET state_value='SETTLED',level_value=level_value+1,updated_at=excluded.updated_at",
+          out.winnerId(), now);
+      project(out.winnerId(), room.stage(), "SETTLED_WIN");
+      update(
+          "UPDATE p12_autobattle_session SET clear_count=COALESCE((SELECT level_value FROM"
+              + " p12_progression_state WHERE character_id=? AND state_key='autobattle_clears'),0),"
+              + " updated_at=? WHERE character_id=?",
+          out.winnerId(), now, out.winnerId());
+      project(out.loserId(), room.stage(), "SETTLED_LOSS");
+    }
+    return battleId;
+  }
+
+  private void upsertRating(int characterId, int delta, boolean won, long now) throws SQLException {
+    String sql =
+        "INSERT INTO p14_auto_rating(character_id,rating,wins,losses,updated_at) VALUES(?,?,?,?,?)"
+            + " ON CONFLICT(character_id) DO UPDATE SET rating=max(0,rating+excluded.rating-?),"
+            + "wins=wins+excluded.wins,losses=losses+excluded.losses,updated_at=excluded.updated_at";
+    int next = Math.max(0, BASE_RATING + delta);
+    int wins = won ? 1 : 0;
+    int losses = won ? 0 : 1;
+    update(sql, characterId, next, wins, losses, now, BASE_RATING);
   }
 
   void project(int character, String stage, String status) throws SQLException {

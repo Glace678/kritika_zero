@@ -19,11 +19,13 @@ import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.feature.P12EconomyService;
+import org.jfzr.feature.P12StockSaveBridge;
 import org.jfzr.feature.ContractAndLuckyService;
 import org.jfzr.feature.Phase9CollectionActivities;
 import org.jfzr.feature.Phase9Endgame;
 import org.jfzr.feature.Phase9ForceActivities;
 import org.jfzr.feature.zenith.EndlessRiftSessionService;
+import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.Phase8EconomyCodec;
@@ -145,6 +147,11 @@ public final class PhaseEWorldBossEndgameRegression {
       Session sA = session(chA, "alice", 1L, 101);
       Session sB = session(chB, "bob", 2L, 102);
       Map<String, Object> rep = new HashMap<>();
+      byte[] longTitle = new PacketWriter().bytes(wstr("T".repeat(33))).u32(0).u16(1).u16(0)
+          .bytes(wstr("RgCd01_St01")).toByteArray();
+      AutoBattleRooms.apply(dao, 101, sA, new Packet(0xCE20, longTitle), rep);
+      check(!Integer.valueOf(0).equals(rep.get("Result")), "overlong room title rejected");
+      rep.clear();
       byte[] createBody = new PacketWriter().bytes(wstr("Room1")).u32(0).u16(
           1).u16(0).bytes(wstr("RgCd01_St01")).toByteArray();
       AutoBattleRooms.apply(dao, 101, sA, new Packet(0xCE20, createBody), rep);
@@ -152,30 +159,143 @@ public final class PhaseEWorldBossEndgameRegression {
       rep.clear();
       AutoBattleRooms.apply(dao, 102, sB, new Packet(0xEB2A,
           new PacketWriter().u32(roomNo).u16(1).u16(0).toByteArray()), rep);
-      AutoBattleRooms.apply(dao, 101, sA, new Packet(0xA3D6, new byte[] {1}), new HashMap<>());
-      AutoBattleRooms.apply(dao, 102, sB, new Packet(0xA3D6, new byte[] {1}), new HashMap<>());
-      AutoBattleRooms.apply(dao, 101, sA, new Packet(0x034B,
-          new PacketWriter().bytes(wstr("Card_Growth_Ep03_DeadWalker")).u8(1).toByteArray()), new HashMap<>());
-      AutoBattleRooms.apply(dao, 102, sB, new Packet(0x034B,
-          new PacketWriter().bytes(wstr("Card_Rg08Ed_Dragon_A")).u8(1).toByteArray()), new HashMap<>());
-      AutoBattleRooms.apply(dao, 101, sA, new Packet(0x3208, new byte[0]), new HashMap<>());
-      AutoBattleRooms.apply(dao, 102, sB, new Packet(0x3208, new byte[0]), new HashMap<>());
-      AutoBattleRooms.apply(dao, 101, sA, new Packet(0x2EC2, new byte[0]), new HashMap<>());
-      AutoBattleRooms.apply(dao, 102, sB, new Packet(0x2EC2, new byte[0]), new HashMap<>());
-      Map<String, Object> settle = new HashMap<>();
-      AutoBattleRooms.apply(dao, 101, sA, new Packet(0xDDCD, new byte[0]), settle);
-      check(Integer.valueOf(0).equals(settle.get("Result")) && settle.get("WinnerId") != null,
-          "0xDDCD settled");
+      playToPositioned(dao, sA, sB);
+      var endRoute = P12BinaryWireCodec.route(0xDDCD);
+      Map<String, Object> settleA = new HashMap<>();
+      AutoBattleRooms.apply(dao, 101, sA, new Packet(0xDDCD, new byte[0]), settleA);
+      check(Boolean.TRUE.equals(settleA.get(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY)),
+          "owner gold sync flag set");
+      var wireA = P12BinaryWireCodec.decodeReply(endRoute,
+          P12BinaryWireCodec.encodeReply(endRoute, settleA).body());
+      Map<String, Object> settleB = new HashMap<>();
+      AutoBattleRooms.apply(dao, 102, sB, new Packet(0xDDCD, new byte[0]), settleB);
+      check(Boolean.TRUE.equals(settleB.get(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY)),
+          "guest gold sync flag set");
+      var wireB = P12BinaryWireCodec.decodeReply(endRoute,
+          P12BinaryWireCodec.encodeReply(endRoute, settleB).body());
+      int roundA = ((Number) wireA.get("CurrentRound")).intValue();
+      int roundB = ((Number) wireB.get("CurrentRound")).intValue();
+      check(roundA > 0 && roundA == roundB, "0x29F0 CurrentRound synced");
+      check(wireA.get("WonTeamType").equals(wireB.get("WonTeamType")), "0x29F0 WonTeamType synced");
+      String winnerName = String.valueOf(wireA.get("WonTeamPlayerId"));
+      check(("HeroA".equals(winnerName) || "HeroB".equals(winnerName))
+          && winnerName.equals(wireB.get("WonTeamPlayerId")), "0x29F0 WonTeamPlayerId synced");
+      check(Boolean.TRUE.equals(wireA.get("IsRoomOwner"))
+          && Boolean.FALSE.equals(wireB.get("IsRoomOwner")), "0x29F0 IsRoomOwner per-actor");
       Map<String, Object> replay = new HashMap<>();
       AutoBattleRooms.apply(dao, 101, sA, new Packet(0xDDCD, new byte[0]), replay);
-      check(!Integer.valueOf(0).equals(replay.get("Result")), "0xDDCD replay rejected");
+      check(Integer.valueOf(1).equals(replay.get("Result")), "3rd 0xDDCD rejected");
       try (Connection conn = db.open(); var rs = conn.createStatement(
           ).executeQuery("SELECT count(*) FROM p14_auto_battle_log")) {
-        check(rs.next() && rs.getInt(1) == 1, "battle log persisted");
+        check(rs.next() && rs.getInt(1) == 1, "battle log persisted once");
       }
+      verifyAutoBattleHardening(db, dao, sA, sB, roomNo);
     } finally {
       chA.finishAndReleaseAll();
       chB.finishAndReleaseAll();
+    }
+  }
+
+  private static void playToPositioned(P12WaveStateDao dao, Session sA, Session sB) {
+    int idA = sA.characterId();
+    int idB = sB.characterId();
+    AutoBattleRooms.apply(dao, idA, sA, new Packet(0xA3D6, new byte[] {1}), new HashMap<>());
+    AutoBattleRooms.apply(dao, idB, sB, new Packet(0xA3D6, new byte[] {1}), new HashMap<>());
+    AutoBattleRooms.apply(dao, idA, sA, new Packet(0x034B,
+        new PacketWriter().bytes(wstr("Card_Growth_Ep03_DeadWalker")).u8(1).toByteArray()), new HashMap<>());
+    AutoBattleRooms.apply(dao, idB, sB, new Packet(0x034B,
+        new PacketWriter().bytes(wstr("Card_Rg08Ed_Dragon_A")).u8(1).toByteArray()), new HashMap<>());
+    AutoBattleRooms.apply(dao, idA, sA, new Packet(0x3208, new byte[0]), new HashMap<>());
+    AutoBattleRooms.apply(dao, idB, sB, new Packet(0x3208, new byte[0]), new HashMap<>());
+    AutoBattleRooms.apply(dao, idA, sA, new Packet(0x2EC2, new byte[0]), new HashMap<>());
+    AutoBattleRooms.apply(dao, idB, sB, new Packet(0x2EC2, new byte[0]), new HashMap<>());
+  }
+
+  private static void verifyAutoBattleHardening(
+      Database db, P12WaveStateDao dao, Session sA, Session sB, int roomNo) throws Exception {
+    long goldBeforeCooldown = queryLong(db, "SELECT gold FROM game_character WHERE id=101");
+    playToPositioned(dao, sA, sB);
+    Map<String, Object> kickLocked = new HashMap<>();
+    AutoBattleRooms.apply(dao, 101, sA, new Packet(0x6162, wstr("HeroB")), kickLocked);
+    check(Integer.valueOf(1).equals(kickLocked.get("Result")), "kick rejected while locked");
+    Map<String, Object> cdSettle = new HashMap<>();
+    AutoBattleRooms.apply(dao, 101, sA, new Packet(0xDDCD, new byte[0]), cdSettle);
+    check(!Boolean.TRUE.equals(cdSettle.get(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY)),
+        "cooldown match skips gold sync");
+    AutoBattleRooms.apply(dao, 102, sB, new Packet(0xDDCD, new byte[0]), new HashMap<>());
+    check(queryLong(db, "SELECT gold FROM game_character WHERE id=101") == goldBeforeCooldown,
+        "cooldown match grants 0 gold");
+    // Ready(false) blocked once rival locks; LeaveRoom forfeits ELO without granting gold.
+    AutoBattleRooms.apply(dao, 101, sA, new Packet(0xA3D6, new byte[] {1}), new HashMap<>());
+    AutoBattleRooms.apply(dao, 102, sB, new Packet(0xA3D6, new byte[] {1}), new HashMap<>());
+    AutoBattleRooms.apply(dao, 101, sA, new Packet(0x034B,
+        new PacketWriter().bytes(wstr("Card_Growth_Ep03_DeadWalker")).u8(1).toByteArray()), new HashMap<>());
+    AutoBattleRooms.apply(dao, 101, sA, new Packet(0x3208, new byte[0]), new HashMap<>());
+    Map<String, Object> unreadyBlocked = new HashMap<>();
+    AutoBattleRooms.apply(dao, 102, sB, new Packet(0xA3D6, new byte[] {0}), unreadyBlocked);
+    check(Integer.valueOf(1).equals(unreadyBlocked.get("Result")), "unready rejected after rival lock");
+    int ratingBeforeForfeit = AutoBattleRooms.loadRating(db.open(), 102);
+    long goldBeforeForfeit = queryLong(db, "SELECT gold FROM game_character WHERE id=101");
+    Map<String, Object> leaveForfeit = new HashMap<>();
+    AutoBattleRooms.apply(dao, 102, sB, new Packet(0x8EFD, new byte[0]), leaveForfeit);
+    check(!Integer.valueOf(1).equals(leaveForfeit.get("Result")), "locked leave accepted as forfeit");
+    check(AutoBattleRooms.loadRating(db.open(), 102) < ratingBeforeForfeit, "forfeit lowered leaver ELO");
+    check(queryLong(db, "SELECT gold FROM game_character WHERE id=101") == goldBeforeForfeit,
+        "forfeit grants 0 gold");
+    // Soft-deleted guest seat purged so a fresh guest can join.
+    var chC = new EmbeddedChannel();
+    try {
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute("INSERT INTO account(id,login,banned) VALUES (3,'carol',0)");
+        st.execute("INSERT INTO game_character(id,account_id,name,level,gold) VALUES (103,3,'HeroC',60,50000)");
+      }
+      AutoBattleRooms.apply(dao, 102, sB, new Packet(0xEB2A,
+          new PacketWriter().u32(roomNo).u16(1).u16(0).toByteArray()), new HashMap<>());
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute("UPDATE game_character SET delete_at='2026-01-01T00:00:00Z' WHERE id=102");
+      }
+      Session sC = session(chC, "carol", 3L, 103);
+      Map<String, Object> joinAfterDelete = new HashMap<>();
+      AutoBattleRooms.apply(dao, 103, sC, new Packet(0xEB2A,
+          new PacketWriter().u32(roomNo).u16(1).u16(0).toByteArray()), joinAfterDelete);
+      check("HeroA".equals(joinAfterDelete.get("OwnerPlayerId")), "new guest joined after soft-deleted guest");
+      // Daily gold cap: after 10 gold-rewarded matches today (outside cooldown), next match grants 0 gold.
+      long oldTs = System.currentTimeMillis() - 120_000L;
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute("UPDATE p14_auto_battle_log SET settled_at=" + oldTs);
+        for (int i = 0; i < 9; i++) {
+          st.execute("INSERT INTO p14_auto_battle_log(room_id,stage_id,owner_id,guest_id,"
+              + "winner_id,loser_id,seed_hex,rounds,owner_power,guest_power,owner_rating_delta,"
+              + "guest_rating_delta,winner_reward_gold,loser_reward_gold,settled_at) VALUES("
+              + roomNo + ",'RgCd01_St01',101,103,101,103,'cap',1,100,90,0,0,160,50," + (oldTs - i * 1000L) + ")");
+        }
+      }
+      long goldBeforeCap = queryLong(db, "SELECT gold FROM game_character WHERE id=101");
+      playToPositioned(dao, sA, sC);
+      AutoBattleRooms.apply(dao, 101, sA, new Packet(0xDDCD, new byte[0]), new HashMap<>());
+      AutoBattleRooms.apply(dao, 103, sC, new Packet(0xDDCD, new byte[0]), new HashMap<>());
+      check(queryLong(db, "SELECT gold FROM game_character WHERE id=101") == goldBeforeCap,
+          "daily cap match grants 0 gold");
+      // Legacy oversized room title does not break GetRoomList pagination.
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute("UPDATE p14_auto_room SET title='" + "X".repeat(40000) + "' WHERE id=" + roomNo);
+      }
+      Map<String, Object> listRep = new HashMap<>();
+      AutoBattleRooms.apply(dao, 101, sA, new Packet(0x4921,
+          new PacketWriter().u32(1).u32(10).u32(0).u8(1).toByteArray()), listRep);
+      check(!Integer.valueOf(1).equals(listRep.get("Result")), "room list succeeded with oversized title");
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute("UPDATE p14_auto_room SET title='Room1' WHERE id=" + roomNo);
+      }
+    } finally {
+      chC.finishAndReleaseAll();
+    }
+  }
+
+  private static long queryLong(Database db, String sql) throws Exception {
+    try (Connection conn = db.open(); var rs = conn.createStatement().executeQuery(sql)) {
+      check(rs.next(), "query missing row: " + sql);
+      return rs.getLong(1);
     }
   }
 
