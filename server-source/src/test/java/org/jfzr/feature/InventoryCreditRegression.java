@@ -18,6 +18,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.InventoryActionDao;
 import org.jfzr.data.dao.InventoryCapacityDao;
+import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.protocol.InventoryActionCodec;
 
 public final class InventoryCreditRegression {
@@ -41,7 +42,7 @@ public final class InventoryCreditRegression {
       }
       FeatureDb inventory = new FeatureDb(db);
       if (args.length > 1 && args[1].startsWith("consume-")) {
-        checkConsumptionWrite(db, inventory, args[1].endsWith("delete"));
+        checkConsumptionWrite(db, args[1].endsWith("delete"));
         return;
       }
       if (args.length > 1) {
@@ -49,13 +50,13 @@ public final class InventoryCreditRegression {
         return;
       }
       checkInventoryActions(db, inventory, "both");
-      checkConsumptionWrite(db, inventory, false);
-      checkConsumptionWrite(db, inventory, true);
-      checkCapChangedBeforeCredit(db, inventory);
-      checkNormalCredit(db, inventory);
+      checkConsumptionWrite(db, false);
+      checkConsumptionWrite(db, true);
+      checkCapChangedBeforeCredit(db);
+      checkNormalCredit(db);
       checkStorageTransfer(db, inventory);
       checkHistoricalStorageTabs(db, inventory);
-      checkRolledBackCredit(db, inventory);
+      checkRolledBackCredit(db);
       checkFreshViewsAndNewlyAvailableSlot(db, inventory);
     }
     System.out.println("PASS actual inventory credit snapshot, stable slots, storage transfer and rollback");
@@ -85,9 +86,10 @@ public final class InventoryCreditRegression {
 
   private static void checkRewardMaxPossession(Database db) throws Exception {
     try (var connection = db.open(); var sql = connection.createStatement()) {
-      sql.execute("ALTER TABLE ItemInfo ADD COLUMN MaxPossessionLimit INT DEFAULT 0");
-      sql.execute("INSERT INTO ItemInfo VALUES(2,'UniqueHelm',1,'BAG','RARE','100',1)");
-      sql.execute("INSERT INTO ItemInfo VALUES(3,'TwinRing',1,'BAG','RARE','100',2)");
+      sql.execute("INSERT INTO ItemInfo(row_id,Id,MaxStackCount,InventoryTab,Grade,EquipInfo_MaxDurability,MaxPossessionLimit)"
+          + " VALUES(2,'UniqueHelm',1,'BAG','RARE','100',1)");
+      sql.execute("INSERT INTO ItemInfo(row_id,Id,MaxStackCount,InventoryTab,Grade,EquipInfo_MaxDurability,MaxPossessionLimit)"
+          + " VALUES(3,'TwinRing',1,'BAG','RARE','100',2)");
       sql.execute("INSERT INTO character_inventory VALUES(10,1,0,-1,10,0,'UniqueHelm',2,'RARE',100,1,1,1,NULL)");
       sql.execute("INSERT INTO character_inventory VALUES(11,2,0,-1,11,0,'TwinRing',3,'RARE',100,1,1,1,NULL)");
       sql.execute("INSERT INTO character_inventory VALUES(12,3,0,-1,12,0,'Ore',1,'LOW',100,1,1,1,NULL)");
@@ -251,9 +253,10 @@ public final class InventoryCreditRegression {
     try (var conn = db.open(); var sql = conn.createStatement()) {
       sql.execute("PRAGMA journal_mode=WAL");
       sql.execute("CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY,Id TEXT,MaxStackCount INT,"
-          + "InventoryTab TEXT,Grade TEXT,EquipInfo_MaxDurability TEXT)");
+          + "InventoryTab TEXT,Grade TEXT,EquipInfo_MaxDurability TEXT,MaxPossessionLimit INT DEFAULT 0,"
+          + "Discardable TEXT)");
       sql.execute("CREATE TABLE inventory_tab_map(code TEXT,tab_value INT,scope TEXT)");
-      sql.execute("INSERT INTO ItemInfo VALUES(1,'Ore',10,'BAG','LOW','100')");
+      sql.execute("INSERT INTO ItemInfo VALUES(1,'Ore',10,'BAG','LOW','100',0,NULL)");
       sql.execute("INSERT INTO inventory_tab_map VALUES('BAG',1,'ACCOUNT')");
       sql.execute("""
           CREATE TABLE character_inventory(id INTEGER PRIMARY KEY,character_id INT,slot_key INT,
@@ -264,22 +267,29 @@ public final class InventoryCreditRegression {
     }
   }
 
-  private static void checkInventoryActions(Database db, FeatureDb inventory, String mode) throws Exception {
-    try (var connection = db.open(); var sql = connection.createStatement()) {
-      sql.execute("ALTER TABLE ItemInfo ADD COLUMN Discardable TEXT");
+  private static List<FeatureDb.InventoryChange> giveViaReward(
+      Database db, long owner, String item, int quantity) throws Exception {
+    try (var connection = db.open(); var tx = new WriteTxn(connection)) {
+      var changes = RewardInventory.give(connection, owner, item, quantity);
+      tx.commit();
+      return changes;
     }
+  }
+
+  private static void checkInventoryActions(Database db, FeatureDb inventory, String mode) throws Exception {
     if (!mode.equals("discard")) {
       checkSortedItem(db, inventory);
     }
     if (!mode.equals("sort")) {
-      checkDiscardedItem(db, inventory);
+      checkDiscardedItem(db);
     }
   }
 
   private static void checkSortedItem(Database db, FeatureDb inventory) throws Exception {
     var actions = new InventoryActionDao(db);
     var move = List.of(new InventoryActionCodec.Swap(0, 6));
-    require(inventory.addInventory(98, 1, "Ore", 2, 1) == 0, "sort fixture");
+    var seeded = giveViaReward(db, 98, "Ore", 2);
+    require(seeded.size() == 1 && seeded.getFirst().item().slot() == 0, "sort fixture");
     try (var connection = db.open(); var sql = connection.createStatement()) {
       sql.execute("""
           CREATE TRIGGER reject_sort BEFORE UPDATE OF slot_index ON character_inventory
@@ -294,9 +304,10 @@ public final class InventoryCreditRegression {
     require(inventory.inventory(98).get(0).slot() == 6 && stacks(db, 98).equals(List.of(2)), "sort retry");
   }
 
-  private static void checkDiscardedItem(Database db, FeatureDb inventory) throws Exception {
+  private static void checkDiscardedItem(Database db) throws Exception {
     var actions = new InventoryActionDao(db);
-    require(inventory.addInventory(99, 1, "Ore", 2, 1) == 0, "discard fixture");
+    var seeded = giveViaReward(db, 99, "Ore", 2);
+    require(seeded.size() == 1 && seeded.getFirst().item().slot() == 0, "discard fixture");
     try (var connection = db.open(); var sql = connection.createStatement()) {
       sql.execute("""
           CREATE TRIGGER reject_discard BEFORE UPDATE OF stack_count ON character_inventory
@@ -312,22 +323,30 @@ public final class InventoryCreditRegression {
     require(actions.remove(99, "BAG", 0, 1).code().equals("NO_ITEM"), "empty slot retry");
   }
 
-  private static void checkConsumptionWrite(Database db, FeatureDb inventory, boolean exhaust) throws Exception {
+  private static void checkConsumptionWrite(Database db, boolean exhaust) throws Exception {
     int owner = exhaust ? 95 : 96;
-    require(inventory.addInventory(owner, 1, "Ore", 3, 1) == 0, "seed owned stack");
-    long id = inventory.inventory(owner).getFirst().id();
+    var seeded = giveViaReward(db, owner, "Ore", 3);
+    require(seeded.size() == 1 && seeded.getFirst().item().slot() == 0, "seed owned stack");
+    var actions = new InventoryActionDao(db);
     int quantity = exhaust ? 3 : 1;
     String action = exhaust ? "DELETE" : "UPDATE OF stack_count";
     try (var connection = db.open(); var setup = connection.createStatement()) {
       setup.execute("CREATE TRIGGER hold_consumption BEFORE " + action + " ON character_inventory "
           + "WHEN OLD.character_id=" + owner + " BEGIN SELECT RAISE(IGNORE); END");
-      int reported = inventory.consumeInventory(id, quantity);
-      require(reported == -1 && stacks(db, owner).equals(List.of(3)),
-          "ignored " + action + " reported " + reported);
+      try {
+        actions.remove(owner, "BAG", 0, quantity);
+        throw new AssertionError("ignored " + action + " returned normally");
+      } catch (IllegalStateException expected) {
+        require(expected.getCause() instanceof IllegalStateException
+            && expected.getCause().getMessage().contains("Removal row changed"),
+            "unexpected ignored removal failure: " + expected.getCause());
+      }
+      require(stacks(db, owner).equals(List.of(3)), "ignored " + action + " changed stack");
       setup.execute("DROP TRIGGER hold_consumption");
     }
     int expected = 3 - quantity;
-    require(inventory.consumeInventory(id, quantity) == expected, "ordinary consume retry");
+    var retried = actions.remove(owner, "BAG", 0, quantity);
+    require(retried.ok() && retried.remaining() == expected, "ordinary remove retry");
     require(stacks(db, owner).equals(exhaust ? List.of() : List.of(2)), "retry applied the wrong count");
     System.out.println("PASS ignored " + action + " keeps three; normal retry " + expected);
   }
@@ -345,7 +364,7 @@ public final class InventoryCreditRegression {
     }
   }
 
-  private static void checkCapChangedBeforeCredit(Database db, FeatureDb inventory) throws Exception {
+  private static void checkCapChangedBeforeCredit(Database db) throws Exception {
     var claimant = new AtomicReference<Thread>();
     var launched = new CountDownLatch(1);
     try (var pool = Executors.newSingleThreadExecutor();
@@ -356,12 +375,13 @@ public final class InventoryCreditRegression {
       var credit = pool.submit(() -> {
         claimant.set(Thread.currentThread());
         launched.countDown();
-        return inventory.addInventory(7, 1, "Ore", 6, 1);
+        return giveViaReward(db, 7, "Ore", 6);
       });
       require(launched.await(2, TimeUnit.SECONDS), "credit did not start");
       awaitWriteReservation(claimant.get());
       revision.commit();
-      require(credit.get(4, TimeUnit.SECONDS) == 0, "first new slot changed");
+      var changes = credit.get(4, TimeUnit.SECONDS);
+      require(changes.size() == 3 && changes.getFirst().item().slot() == 0, "first new slot changed");
     }
     var sizes = stacks(db, 7);
     require(sizes.equals(List.of(2, 2, 2)), "credit used a stale pre-transaction stack cap: " + sizes);
@@ -378,14 +398,19 @@ public final class InventoryCreditRegression {
     throw new AssertionError("the real credit did not reach the held SQLite writer reservation");
   }
 
-  private static void checkNormalCredit(Database db, FeatureDb inventory) throws Exception {
-    require(inventory.addInventory(7, 1, "Ore", 1, 1) == 3, "next free bag slot changed");
-    require(inventory.addInventory(7, 1, "Ore", 1, 1) == -1, "legacy stack-only return changed");
+  private static void checkNormalCredit(Database db) throws Exception {
+    var first = giveViaReward(db, 7, "Ore", 1);
+    require(first.size() == 1 && first.getFirst().item().slot() == 3 && first.getFirst().item().count() == 1,
+        "next free bag slot changed");
+    var merged = giveViaReward(db, 7, "Ore", 1);
+    require(merged.size() == 1 && merged.getFirst().item().slot() == 3 && merged.getFirst().item().count() == 2,
+        "partial stack merge changed");
     require(stacks(db, 7).equals(List.of(2, 2, 2, 2)), "committed stack-only credit missing");
   }
 
   private static void checkStorageTransfer(Database db, FeatureDb inventory) throws Exception {
-    require(inventory.addInventory(9, 1, "Ore", 1, 1) == 0, "seed claimant");
+    var seeded = giveViaReward(db, 9, "Ore", 1);
+    require(seeded.size() == 1 && seeded.getFirst().item().slot() == 0, "seed claimant");
     try (var connection = db.open(); var claim = new WriteTxn(connection)) {
       var changes = CashStorageStacks.transferStorageStacks(inventory, connection, 9, 1, "Ore", 4);
       require(changes != null && changes.size() == 3, "unexpected storage claim changes");
@@ -425,7 +450,7 @@ public final class InventoryCreditRegression {
     require(inventory.storage(81, true).size() == 1, "remaining storage changed");
   }
 
-  private static void checkRolledBackCredit(Database db, FeatureDb inventory) throws Exception {
+  private static void checkRolledBackCredit(Database db) throws Exception {
     try (var conn = db.open(); var sql = conn.createStatement()) {
       sql.execute("""
           CREATE TRIGGER fail_second BEFORE INSERT ON character_inventory
@@ -434,10 +459,11 @@ public final class InventoryCreditRegression {
           """);
     }
     try {
-      inventory.addInventory(10, 1, "Ore", 5, 1);
+      giveViaReward(db, 10, "Ore", 5);
       throw new AssertionError("second-slot failure was ignored");
-    } catch (IllegalStateException expected) {
-      require(expected.getCause() instanceof SQLException, "unexpected inventory rejection");
+    } catch (SQLException expected) {
+      require(expected.getMessage().contains("fixture interrupted second slot"),
+          "unexpected inventory rejection: " + expected.getMessage());
     }
     require(stacks(db, 10).isEmpty(), "a failed multi-stack credit left a partial item");
   }

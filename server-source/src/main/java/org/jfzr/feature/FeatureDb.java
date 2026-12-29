@@ -151,10 +151,6 @@ public final class FeatureDb {
     return CharacterWalletStore.gold(this, goldId);
   }
 
-  public int consumeInventory(long consumeInventoryId, int consumeInventoryIndex) {
-    return InventoryStackWrites.consumeInventory(this, consumeInventoryId, consumeInventoryIndex);
-  }
-
   public long reviveStone(long reviveStoneId) {
     return DailyReviveStore.reviveStone(this, reviveStoneId);
   }
@@ -226,16 +222,6 @@ public final class FeatureDb {
 
   public int maxStack(long maxStackId) {
     return InventoryBagStore.maxStack(this, maxStackId);
-  }
-
-  public int addInventory(
-      long addInventoryId, long inputAddInventoryId, String addInventoryKey, int addInventoryIndex) {
-    return InventoryStackWrites.addInventory(
-        this, addInventoryId, inputAddInventoryId, addInventoryKey, addInventoryIndex);
-  }
-
-  public int addInventory(long cid, long row, String item, int count, int requestedTab) {
-    return InventoryStackWrites.addInventory(this, cid, row, item, count, requestedTab);
   }
 
   public void setOptionChoice(long setOptionChoiceId, String setOptionChoiceKey) {
