@@ -366,6 +366,30 @@ public final class CharacterAppearanceRegression {
       byte[] dupHiddenWire = RoleOtherPlayerNativeCodec.encode(dupHiddenMap);
       expectThrows(AssertionError.class, () -> AppearanceWireCheck.verifyOtherPlayerPacket(dupHiddenWire),
           "duplicate HiddenEquipments selector rejected");
+      // actorId contract: 2-arg & null override resolve game_character.name; non-null override wins
+      var snapNullOverride = service.snapshot(db, 1L, null);
+      require("HeroOne".equals(snapNullOverride.actorId()), "null actorIdOverride resolves name");
+      var snapCustomActor = service.snapshot(db, 1L, "CustomActor");
+      require("CustomActor".equals(snapCustomActor.actorId()), "explicit actorIdOverride wins");
+      require(Boolean.TRUE.equals(snap.avatarVisibility().get(2).get(1)),
+          "worn slot without p4_avatar_visibility row falls back to p3_worn.visible");
+
+      // Unknown character must be rejected on both 2-arg and 3-arg snapshot
+      expectThrows(IllegalArgumentException.class, () -> service.snapshot(db, 999L),
+          "unknown character 2-arg snapshot rejected");
+      expectThrows(IllegalArgumentException.class, () -> service.snapshot(db, 999L, "CustomActor"),
+          "unknown character 3-arg snapshot rejected");
+
+      // Soft-deleted character must be rejected
+      sql(db, "INSERT INTO game_character VALUES(2,1,'DeletedHero',NULL)");
+      require("DeletedHero".equals(service.snapshot(db, 2L).actorId()), "active character 2 snapshot");
+      sql(db, "UPDATE game_character SET delete_at='2026-01-01T00:00:00Z' WHERE id=2");
+      expectThrows(IllegalArgumentException.class, () -> service.snapshot(db, 2L),
+          "soft-deleted character 2-arg snapshot rejected");
+      expectThrows(IllegalArgumentException.class, () -> service.snapshot(db, 2L, "CustomActor"),
+          "soft-deleted character 3-arg snapshot rejected");
+      expectThrows(IllegalArgumentException.class, () -> service.observerSnapshot(db, 2L, "DeletedHero"),
+          "soft-deleted character observerSnapshot rejected");
 
       // VisibleAvatar packet check (16326)
       byte[] visWire = RolePartialNativeCodec.encode(16326, minimalVisibleAvatarMap(db, 1L));
