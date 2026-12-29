@@ -54,10 +54,12 @@ final class PartyDirectoryOps {
           if (p.autoAccept) {
             p.members.put(m.charId, m);
             state.byMember.put(m.charId, p);
+            state.clearPendingInvitesForChar(m.charId);
+            state.clearPendingJoinsForChar(m.charId);
             state.bridgeJoinRoom(p, m.charId);
             autoJoined = true;
           } else {
-            var request = new JoinRequestRecord(p.serial, m.charId, m.name, System.nanoTime());
+            var request = new JoinRequestRecord(p.serial, m.charId, m.name, state.nowNs());
             state.pendingJoins.put(p.serial + "#" + m.name, request);
           }
           snap = p.snapshot();
@@ -97,7 +99,8 @@ final class PartyDirectoryOps {
         return new ActionResult(p == null ? Status.NOT_IN_PARTY : Status.LEADER_ONLY, 3, "DENIED", null);
       }
       req = state.pendingJoins.remove(p.serial + "#" + requesterName);
-      if (req == null) {
+      if (req == null
+          || PartyState.isExpired(req.createdAtNs(), state.nowNs(), PartyModels.JOIN_REQUEST_TTL_NS)) {
         state.sink.accept(leader,
             PartyModels.encodeIntResult(PartyModels.OP_S2C_ACCEPT_JOIN_PARTY_RESULT, 1));
         return new ActionResult(Status.NO_PENDING_JOIN, 1, "NO_PENDING_JOIN", p.snapshot());
@@ -108,6 +111,8 @@ final class PartyDirectoryOps {
         MutableMember m = state.memberFromSession(joiner);
         p.members.put(m.charId, m);
         state.byMember.put(m.charId, p);
+        state.clearPendingInvitesForChar(m.charId);
+        state.clearPendingJoinsForChar(m.charId);
         state.bridgeJoinRoom(p, m.charId);
         added = m.snapshot();
       }
