@@ -9,6 +9,7 @@ import java.sql.*;
 import java.util.*;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.InventoryCapacityDao;
+import org.jfzr.economy.zenith.StockIdentity;
 import org.jfzr.economy.zenith.TownStackSaleJournal;
 import org.jfzr.util.SlotKey;
 
@@ -69,6 +70,7 @@ public final class BuyBackService {
             SELECT ?,kind,status_key,value,source FROM equipment_instance_status WHERE instance_id=?""",
         ticket,
         instance);
+    snapshotCompanions(connection, ticket, instance);
     EconomyTransaction.change(
         connection,
         """
@@ -130,7 +132,7 @@ public final class BuyBackService {
           long wallet = EconomyTransaction.gold(connection, owner, -sale.price());
           Serial serial = restoredSerial(connection, sale);
           restoreInventory(connection, owner, ticket, sale, slot, serial);
-          long instance = finalizeSale(connection, owner, vendor, ticket, sale.misses());
+          long instance = finalizeSale(connection, owner, vendor, ticket, sale, serial);
           if (journal != null) {
             journal.record(connection, instance, sale.tab(), slot, wallet);
           }
@@ -305,10 +307,78 @@ public final class BuyBackService {
     }
   }
 
+  private static void ensureCompanionTables(Connection connection) throws SQLException {
+    try (var statement = connection.createStatement()) {
+      statement.execute(
+          """
+          CREATE TABLE IF NOT EXISTS track2_merchant_pity (
+           sale INTEGER PRIMARY KEY REFERENCES track2_merchant_sale(id) ON DELETE CASCADE,
+           level INTEGER NOT NULL CHECK(level BETWEEN 0 AND 20),
+           misses INTEGER NOT NULL CHECK(misses BETWEEN 0 AND 100)
+          )""");
+      statement.execute(
+          """
+          CREATE TABLE IF NOT EXISTS track2_merchant_dye (
+           sale INTEGER NOT NULL REFERENCES track2_merchant_sale(id) ON DELETE CASCADE,
+           channel INTEGER NOT NULL CHECK(channel BETWEEN 0 AND 3),
+           color INTEGER NOT NULL, PRIMARY KEY(sale,channel)
+          )""");
+    }
+  }
+
+  private static void snapshotCompanions(Connection connection, long ticket, long instance)
+      throws SQLException {
+    ensureCompanionTables(connection);
+    if (StockIdentity.table(connection, "economy_enhance_pity")) {
+      EconomyTransaction.change(
+          connection,
+          """
+          INSERT INTO track2_merchant_pity(sale,level,misses)
+          SELECT ?,level,misses FROM economy_enhance_pity WHERE instance_id=?""",
+          ticket,
+          instance);
+    }
+    if (StockIdentity.table(connection, "p3_dye")) {
+      EconomyTransaction.change(
+          connection,
+          """
+          INSERT INTO track2_merchant_dye(sale,channel,color)
+          SELECT ?,channel,color FROM p3_dye WHERE instance=?""",
+          ticket,
+          instance);
+    }
+  }
+
+  private static void restoreCompanions(
+      Connection connection, long ticket, long instance, Serial serial) throws SQLException {
+    if (StockIdentity.table(connection, "economy_enhance_pity")) {
+      long combined = (serial.high() << 32) | (serial.low() & 0xffffffffL);
+      long restoredUid = combined != 0 ? combined : instance;
+      EconomyTransaction.change(
+          connection,
+          """
+          INSERT INTO economy_enhance_pity(instance_id,item_uid,level,misses)
+          SELECT ?,?,level,misses FROM track2_merchant_pity WHERE sale=?""",
+          instance,
+          restoredUid,
+          ticket);
+    }
+    if (StockIdentity.table(connection, "p3_dye")) {
+      EconomyTransaction.change(
+          connection,
+          """
+          INSERT INTO p3_dye(instance,channel,color)
+          SELECT ?,channel,color FROM track2_merchant_dye WHERE sale=?""",
+          instance,
+          ticket);
+    }
+  }
+
   private static long finalizeSale(
-      Connection connection, long owner, String vendor, long ticket, int misses)
+      Connection connection, long owner, String vendor, long ticket, Sale sale, Serial serial)
       throws SQLException {
     long instance = EconomyTransaction.lastId(connection);
+    ensureCompanionTables(connection);
     EconomyTransaction.change(
         connection,
         """
@@ -316,13 +386,16 @@ public final class BuyBackService {
            SELECT ?,kind,status_key,value,source FROM track2_merchant_status WHERE sale=?""",
         instance,
         ticket);
-    if (misses > 0) {
+    if (sale.misses() > 0) {
       EconomyTransaction.change(
           connection,
           "INSERT INTO solo_enhance_blessing(instance_id,character_id,misses) VALUES(?,?,?)",
           instance,
           owner,
-          misses);
+          sale.misses());
+    }
+    if (sale.full()) {
+      restoreCompanions(connection, ticket, instance, serial);
     }
 
     if (EconomyTransaction.change(
