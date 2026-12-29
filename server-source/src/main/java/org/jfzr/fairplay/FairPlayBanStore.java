@@ -8,22 +8,36 @@ package org.jfzr.fairplay;
 import static org.jfzr.admin.AdminSupport.*;
 import java.net.InetSocketAddress;
 import java.sql.*;
-import org.jfzr.fairplay.telemetry.ReviewFamily;
 import java.util.*;
-import java.util.concurrent.ConcurrentHashMap;
 import org.jfzr.data.Database;
+import org.jfzr.fairplay.telemetry.ReviewFamily;
 import org.jfzr.feature.WriteTxn;
 import org.jfzr.session.Session;
 import org.jfzr.session.SessionManager;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Persistent ban ledger and optional live enforcement bridge for self-hosted community servers.
  * Enforces ACCOUNT / CHARACTER / IP suspensions cleanly at login and during live sessions.
  */
 public final class FairPlayBanStore {
+  private static final Logger log = LoggerFactory.getLogger(FairPlayBanStore.class);
   private static final Set<String> VALID_TYPES = Set.of("ACCOUNT", "CHARACTER", "IP");
-  private static final Set<Database> INITIALIZED =
-      Collections.newSetFromMap(Collections.synchronizedMap(new WeakHashMap<>()));
+  private static final String TABLE_PRESENCE_SQL =
+      "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='p9_fairplay_bans'";
+  private static final String FAIL_CLOSED_PROP = "jfzr.p9.banCheckFailClosed";
+  private static final Map<String, Object> STORE_UNAVAILABLE_BAN =
+      Map.of(
+          "id", -1L,
+          "target_type", "SYSTEM",
+          "target_value", "",
+          "reason", "fairplay_store_unavailable",
+          "expires_at", 0L,
+          "actor", "system");
+  private static final Object INIT_LOCK = new Object();
+  private static final Set<Database> INITIALIZED = Collections.newSetFromMap(new WeakHashMap<>());
+  private static final Set<Database> TABLE_PRESENT = Collections.newSetFromMap(new WeakHashMap<>());
   private static final Map<Database, Object> WRITE_LOCKS =
       Collections.synchronizedMap(new WeakHashMap<>());
 
@@ -41,10 +55,8 @@ public final class FairPlayBanStore {
   public static ObservationSummary observeOnly(Connection snapshot, ReviewFamily.Report report)
       throws SQLException {
     Objects.requireNonNull(report);
-    String presence =
-        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='p9_fairplay_bans'";
     long rows = 0;
-    if (scalar(snapshot, presence) > 0) {
+    if (scalar(snapshot, TABLE_PRESENCE_SQL) > 0) {
       rows = scalar(snapshot, "SELECT COUNT(*) FROM p9_fairplay_bans");
     }
     return new ObservationSummary(report, rows);
@@ -72,11 +84,7 @@ public final class FairPlayBanStore {
   }
 
   private static void initOnce(Database db) throws SQLException {
-    if (INITIALIZED.contains(db)) {
-      return;
-    }
-
-    synchronized (writeLock(db)) {
+    synchronized (INIT_LOCK) {
       if (INITIALIZED.contains(db)) {
         return;
       }
@@ -84,7 +92,27 @@ public final class FairPlayBanStore {
         ensureSchema(connection);
       }
       INITIALIZED.add(db);
+      TABLE_PRESENT.add(db);
     }
+  }
+
+  private static boolean hasBanTable(Database db, Connection connection) throws SQLException {
+    synchronized (INIT_LOCK) {
+      if (TABLE_PRESENT.contains(db)) {
+        return true;
+      }
+    }
+    if (scalar(connection, TABLE_PRESENCE_SQL) == 0) {
+      return false;
+    }
+    synchronized (INIT_LOCK) {
+      TABLE_PRESENT.add(db);
+    }
+    return true;
+  }
+
+  private static boolean isFailClosed() {
+    return !"false".equalsIgnoreCase(System.getProperty(FAIL_CLOSED_PROP, "true").trim());
   }
 
   public static long ban(
@@ -111,6 +139,9 @@ public final class FairPlayBanStore {
     check(VALID_TYPES.contains(type), "ban_target_type");
     String val = targetValue == null ? "" : targetValue.trim();
     check(!val.isEmpty() && val.length() <= 128, "ban_target_value");
+    if ("ACCOUNT".equals(type)) {
+      val = val.toLowerCase(Locale.ROOT);
+    }
     check(durationSeconds >= 0 && durationSeconds <= 315_360_000L, "ban_duration");
     String why = (reason == null || reason.isBlank()) ? "gm_action" : reason.trim();
     if (why.length() > 200) {
@@ -151,52 +182,65 @@ public final class FairPlayBanStore {
       return null;
     }
 
-    try {
-      initOnce(db);
-      long t = now();
-      try (var connection = db.open()) {
-        if (account != null && !account.isBlank()) {
-          var hit =
-              rows(
-                  connection,
-                  "SELECT id,target_type,target_value,reason,expires_at,actor FROM p9_fairplay_bans "
-                      + "WHERE active=1 AND target_type='ACCOUNT' AND target_value=? "
-                      + "AND (expires_at=0 OR expires_at>?) ORDER BY id DESC LIMIT 1",
-                  account.trim(),
-                  t);
-          if (!hit.isEmpty()) {
-            return hit.getFirst();
-          }
-        }
-        if (characterId > 0) {
-          var hit =
-              rows(
-                  connection,
-                  "SELECT id,target_type,target_value,reason,expires_at,actor FROM p9_fairplay_bans "
-                      + "WHERE active=1 AND target_type='CHARACTER' AND target_value=? "
-                      + "AND (expires_at=0 OR expires_at>?) ORDER BY id DESC LIMIT 1",
-                  Long.toString(characterId),
-                  t);
-          if (!hit.isEmpty()) {
-            return hit.getFirst();
-          }
-        }
-        if (ip != null && !ip.isBlank()) {
-          var hit =
-              rows(
-                  connection,
-                  "SELECT id,target_type,target_value,reason,expires_at,actor FROM p9_fairplay_bans "
-                      + "WHERE active=1 AND target_type='IP' AND target_value=? "
-                      + "AND (expires_at=0 OR expires_at>?) ORDER BY id DESC LIMIT 1",
-                  ip.trim(),
-                  t);
-          if (!hit.isEmpty()) {
-            return hit.getFirst();
-          }
-        }
+    try (var connection = db.open()) {
+      if (!hasBanTable(db, connection)) {
+        return null;
       }
-    } catch (Exception ignored) {
-      // Never crash login path on transient read issue
+      return queryActiveBan(connection, account, characterId, ip, now());
+    } catch (Exception failure) {
+      boolean failClosed = isFailClosed();
+      log.error(
+          "[FairPlay] activeBan lookup failed account={} characterId={} ip={} failClosed={}",
+          account,
+          characterId,
+          ip,
+          failClosed,
+          failure);
+      return failClosed ? STORE_UNAVAILABLE_BAN : null;
+    }
+  }
+
+  private static Map<String, Object> queryActiveBan(
+      Connection connection, String account, long characterId, String ip, long now)
+      throws SQLException {
+    if (account != null && !account.isBlank()) {
+      var hit =
+          rows(
+              connection,
+              "SELECT id,target_type,target_value,reason,expires_at,actor FROM p9_fairplay_bans "
+                  + "WHERE active=1 AND target_type='ACCOUNT' AND LOWER(target_value)=? "
+                  + "AND (expires_at=0 OR expires_at>?) ORDER BY id DESC LIMIT 1",
+              account.trim().toLowerCase(Locale.ROOT),
+              now);
+      if (!hit.isEmpty()) {
+        return hit.getFirst();
+      }
+    }
+    if (characterId > 0) {
+      var hit =
+          rows(
+              connection,
+              "SELECT id,target_type,target_value,reason,expires_at,actor FROM p9_fairplay_bans "
+                  + "WHERE active=1 AND target_type='CHARACTER' AND target_value=? "
+                  + "AND (expires_at=0 OR expires_at>?) ORDER BY id DESC LIMIT 1",
+              Long.toString(characterId),
+              now);
+      if (!hit.isEmpty()) {
+        return hit.getFirst();
+      }
+    }
+    if (ip != null && !ip.isBlank()) {
+      var hit =
+          rows(
+              connection,
+              "SELECT id,target_type,target_value,reason,expires_at,actor FROM p9_fairplay_bans "
+                  + "WHERE active=1 AND target_type='IP' AND target_value=? "
+                  + "AND (expires_at=0 OR expires_at>?) ORDER BY id DESC LIMIT 1",
+              ip.trim(),
+              now);
+      if (!hit.isEmpty()) {
+        return hit.getFirst();
+      }
     }
     return null;
   }
@@ -207,10 +251,7 @@ public final class FairPlayBanStore {
 
   public static List<Map<String, Object>> list(Connection connection, boolean activeOnly)
       throws SQLException {
-    if (scalar(
-            connection,
-            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='p9_fairplay_bans'")
-        == 0) {
+    if (scalar(connection, TABLE_PRESENCE_SQL) == 0) {
       return List.of();
     }
     long t = now();
