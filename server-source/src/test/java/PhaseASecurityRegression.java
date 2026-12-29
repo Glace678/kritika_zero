@@ -101,6 +101,7 @@ public final class PhaseASecurityRegression {
       st.execute("CREATE TABLE p12_lucky_config(round_id INTEGER PRIMARY KEY,"
           + " min_number INTEGER, max_number INTEGER, draw_cost_gold INTEGER, active INTEGER)");
       st.execute("CREATE TABLE p12_gm_privilege(account_login TEXT PRIMARY KEY, gm_level INTEGER)");
+      st.execute("CREATE TABLE ImprintingInfo(Id TEXT PRIMARY KEY, BigImprintingTag TEXT)");
     }
   }
 
@@ -240,6 +241,10 @@ public final class PhaseASecurityRegression {
   }
 
   private static void testImprintingAndAwakening(Database db) throws Exception {
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement()) {
+      st.execute("INSERT INTO ImprintingInfo(Id,BigImprintingTag) VALUES('Imp_A','')");
+    }
     expectThrows(() -> Phase8GameplayRouter.equipImprinting(db, 101, 0, "Fake_Imp", 20),
         "unowned imprinting equip rejected");
     expectThrows(() -> Phase8GameplayRouter.disassembleImprinting(db, 101, "Fake_Imp", 0, 5),
@@ -262,6 +267,12 @@ public final class PhaseASecurityRegression {
     check(queryInt(db, "SELECT stack_count FROM character_inventory WHERE character_id=101 AND item_id='Imp_A' AND enhance_level=0") == 2,
         "inventory stack decremented 4->2");
     Phase8GameplayRouter.updateImprintingCoins(db, 101, 18);
+    expectThrows(() -> Phase8GameplayRouter.composeImprinting(db, 101, "Imp_A", 1, 1),
+        "compose rejected when equipped imprinting is not unequipped");
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement()) {
+      st.execute("DELETE FROM p8_imprinting_slot WHERE character_id=101 AND slot_type=0");
+    }
     int afterCompose = Phase8GameplayRouter.composeImprinting(db, 101, "Imp_A", 1, 1);
     check(afterCompose == 0, "compose deducted 20 coins and 2x grade-0 materials");
     check(queryInt(db, "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE character_id=101 AND item_id='Imp_A' AND enhance_level=1") == 1,

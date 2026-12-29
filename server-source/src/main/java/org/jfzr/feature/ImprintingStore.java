@@ -30,7 +30,7 @@ final class ImprintingStore {
       requireActiveCharacter(connection, owner);
       requireInventoryTable(connection);
       int slotType = resolveAndValidateImprintingSlot(connection, requestedSlot, id);
-      requireOwnedImprintingItem(connection, owner, id, grade, 1, false);
+      requireEquipStockAvailable(connection, owner, id, grade, slotType);
       int changed = ProgressionSchema.exec(
           connection,
           "INSERT INTO p8_imprinting_slot(character_id,slot_type,imprinting_id,imprinting_grade) VALUES(?,?,?,?) "
@@ -117,12 +117,17 @@ final class ImprintingStore {
 
   private static int resolveAndValidateImprintingSlot(
       Connection connection, int requestedSlot, String id) throws SQLException {
-    int derivedSlot = TradeModels.tableExists(connection, "ImprintingInfo") ? catalogSlot(connection, id) : 0;
-    int slotType = requestedSlot >= 0 ? requestedSlot : derivedSlot;
-    if (slotType < 0 || slotType > MAX_IMPRINTING_SLOT) {
+    if (!TradeModels.tableExists(connection, "ImprintingInfo")) {
+      throw new IllegalArgumentException("ImprintingInfo catalog unavailable");
+    }
+    int derivedSlot = catalogSlot(connection, id);
+    if (requestedSlot < 0) {
+      return derivedSlot;
+    }
+    if (requestedSlot > MAX_IMPRINTING_SLOT || requestedSlot != derivedSlot) {
       throw new IllegalArgumentException("Invalid imprinting slotType");
     }
-    return slotType;
+    return requestedSlot;
   }
 
   private static int catalogSlot(Connection connection, String id) throws SQLException {
@@ -154,35 +159,75 @@ final class ImprintingStore {
     }
   }
 
-  private static void requireOwnedImprintingItem(
-      Connection connection, long owner, String id, int grade, int needed, boolean unequippedOnly)
-      throws SQLException {
+  private static void requireEquipStockAvailable(
+      Connection connection, long owner, String id, int grade, int slotType) throws SQLException {
+    long equippedOtherSlots = countEquippedOtherSlots(connection, owner, id, grade, slotType);
+    long owned = sumUnequippedImprintingStock(connection, owner, id, grade);
+    if (owned < equippedOtherSlots + 1L) {
+      throw new IllegalArgumentException("Insufficient unequipped imprinting items");
+    }
+  }
+
+  private static long sumUnequippedImprintingStock(
+      Connection connection, long owner, String id, int grade) throws SQLException {
     String sql =
-        unequippedOnly
-            ? "SELECT COALESCE(SUM(stack_count), 0) FROM character_inventory"
-                + " WHERE character_id=? AND item_id=? AND enhance_level=? AND equipped=0"
-            : "SELECT COALESCE(SUM(stack_count), 0) FROM character_inventory"
-                + " WHERE character_id=? AND item_id=? AND enhance_level=?";
+        "SELECT COALESCE(SUM(stack_count), 0) FROM character_inventory"
+            + " WHERE character_id=? AND item_id=? AND enhance_level=? AND tab=3 AND equipped=0";
     try (PreparedStatement stmt = connection.prepareStatement(sql)) {
       stmt.setLong(1, owner);
       stmt.setString(2, id);
       stmt.setInt(3, grade);
       try (ResultSet rows = stmt.executeQuery()) {
-        long owned = rows.next() ? rows.getLong(1) : 0L;
-        if (owned < needed) {
-          throw new IllegalArgumentException("Insufficient owned imprinting items");
-        }
+        return rows.next() ? rows.getLong(1) : 0L;
+      }
+    }
+  }
+
+  private static long countEquippedImprintingSlots(
+      Connection connection, long owner, String id, int grade) throws SQLException {
+    String sql =
+        "SELECT COUNT(*) FROM p8_imprinting_slot"
+            + " WHERE character_id=? AND imprinting_id=? AND imprinting_grade=?";
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      stmt.setLong(1, owner);
+      stmt.setString(2, id);
+      stmt.setInt(3, grade);
+      try (ResultSet rows = stmt.executeQuery()) {
+        return rows.next() ? rows.getLong(1) : 0L;
+      }
+    }
+  }
+
+  private static long countEquippedOtherSlots(
+      Connection connection, long owner, String id, int grade, int slotType) throws SQLException {
+    String sql =
+        "SELECT COUNT(*) FROM p8_imprinting_slot"
+            + " WHERE character_id=? AND imprinting_id=? AND imprinting_grade=? AND slot_type<>?";
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      stmt.setLong(1, owner);
+      stmt.setString(2, id);
+      stmt.setInt(3, grade);
+      stmt.setInt(4, slotType);
+      try (ResultSet rows = stmt.executeQuery()) {
+        return rows.next() ? rows.getLong(1) : 0L;
       }
     }
   }
 
   private static void consumeOwnedImprintingItems(
       Connection connection, long owner, String id, int grade, int count) throws SQLException {
-    requireOwnedImprintingItem(connection, owner, id, grade, count, true);
+    long owned = sumUnequippedImprintingStock(connection, owner, id, grade);
+    if (owned < count) {
+      throw new IllegalArgumentException("Insufficient owned imprinting items");
+    }
+    long equippedCount = countEquippedImprintingSlots(connection, owner, id, grade);
+    if (owned - equippedCount < count) {
+      throw new IllegalArgumentException("Imprinting item is currently equipped");
+    }
     int remaining = count;
     String selectSql =
         "SELECT id, stack_count FROM character_inventory"
-            + " WHERE character_id=? AND item_id=? AND enhance_level=? AND equipped=0 ORDER BY id ASC";
+            + " WHERE character_id=? AND item_id=? AND enhance_level=? AND tab=3 AND equipped=0 ORDER BY id ASC";
     try (PreparedStatement stmt = connection.prepareStatement(selectSql)) {
       stmt.setLong(1, owner);
       stmt.setString(2, id);

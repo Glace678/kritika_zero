@@ -39,6 +39,9 @@ public final class ProgressionReaderRegression {
           "other role's imprint changed");
       System.out.println("PASS imprint wallet/material/result/slot rollback and ordinary retry");
     }
+    if (args[1].equals("equip")) {
+      verifyImprintingSlotAndStockGuards(folder);
+    }
   }
 
   private static void seedImprint(Connection db, String mode) throws Exception {
@@ -47,6 +50,8 @@ public final class ProgressionReaderRegression {
       sql.execute("CREATE TABLE game_character(id INTEGER PRIMARY KEY,delete_at INTEGER)");
       sql.execute("CREATE TABLE character_inventory(id INTEGER PRIMARY KEY,character_id,item_row_id,item_id,"
           + "tab,slot_index,stack_count,equipped,enhance_level)");
+      sql.execute("CREATE TABLE ImprintingInfo(Id TEXT PRIMARY KEY,BigImprintingTag TEXT)");
+      sql.execute("INSERT INTO ImprintingInfo VALUES('OwnedImp',''),('BigImp','BIG')");
       sql.execute("INSERT INTO game_character VALUES(11,NULL),(22,NULL)");
       sql.execute("INSERT INTO p8_imprinting_wallet VALUES(11,100)");
       sql.execute("INSERT INTO character_inventory VALUES(1,11,0,'OwnedImp',3,0,2,0,0),"
@@ -141,6 +146,107 @@ public final class ProgressionReaderRegression {
           "persisted level order or duplicates incorrect");
     }
     System.out.println("PASS wallet failure rolled back item/claim/gold; retry and replay granted exactly once");
+  }
+
+  private static void verifyImprintingSlotAndStockGuards(java.nio.file.Path folder) throws Exception {
+    try (var db = new Database(folder.resolve("imprint-guards.db").toString());
+        var conn = db.open();
+        var sql = conn.createStatement()) {
+      ProgressionSchema.ensureSchema(conn);
+      sql.execute("CREATE TABLE game_character(id INTEGER PRIMARY KEY,delete_at INTEGER)");
+      sql.execute("CREATE TABLE character_inventory(id INTEGER PRIMARY KEY,character_id,item_row_id,item_id,"
+          + "tab,slot_index,stack_count,equipped,enhance_level)");
+      sql.execute("INSERT INTO game_character VALUES(11,NULL)");
+      sql.execute("INSERT INTO p8_imprinting_wallet VALUES(11,100)");
+      sql.execute("INSERT INTO character_inventory VALUES"
+          + "(1,11,0,'SmallImp',3,0,1,0,0),(2,11,0,'BigImp',3,1,1,0,0)");
+      expectIllegalArg(() -> ImprintingStore.equipImprinting(db, 11, 0, "SmallImp", 0),
+          "missing ImprintingInfo table must fail closed");
+      sql.execute("CREATE TABLE ImprintingInfo(Id TEXT PRIMARY KEY,BigImprintingTag TEXT)");
+      sql.execute("INSERT INTO ImprintingInfo VALUES('SmallImp',''),('BigImp','BIG')");
+      verifySlotClassificationGuards(db, conn);
+      verifyEquipStockGuards(db, conn, sql);
+      verifyConsumeReservationGuards(db, conn, sql);
+      System.out.println("PASS imprint slot classification fail-closed and equipped stock reservation");
+    }
+  }
+
+  private static void verifySlotClassificationGuards(Database db, Connection conn) throws Exception {
+    expectIllegalArg(() -> ImprintingStore.equipImprinting(db, 11, 0, "UnknownImp", 0),
+        "unknown imprinting id must fail closed");
+    expectIllegalArg(() -> ImprintingStore.equipImprinting(db, 11, 1, "SmallImp", 0),
+        "small imprinting into big slot must be rejected");
+    expectIllegalArg(() -> ImprintingStore.equipImprinting(db, 11, 0, "BigImp", 0),
+        "big imprinting into small slot must be rejected");
+    require(number(conn, "SELECT count(*) FROM p8_imprinting_slot WHERE character_id=11") == 0,
+        "rejected cross-category equip must not mutate p8_imprinting_slot");
+  }
+
+  private static void verifyEquipStockGuards(
+      Database db, Connection conn, java.sql.Statement sql) throws Exception {
+    require(ImprintingStore.equipImprinting(db, 11, -1, "SmallImp", 0) == 0,
+        "small imprinting derived slot must be 0");
+    require(number(conn, "SELECT count(*) FROM p8_imprinting_slot WHERE character_id=11") == 1,
+        "first equip must occupy 1 slot");
+    expectIllegalArg(() -> ImprintingStore.equipImprinting(db, 11, 2, "SmallImp", 0),
+        "equipping single copy to second slot must be rejected");
+    require(number(conn, "SELECT count(*) FROM p8_imprinting_slot WHERE character_id=11") == 1,
+        "rejected second-slot equip must keep slotCount=1");
+    require(ImprintingStore.equipImprinting(db, 11, 0, "SmallImp", 0) == 0,
+        "same-slot overwrite must succeed without double counting");
+    sql.execute("INSERT INTO p8_imprinting_slot VALUES(11,2,'BigImp',0)");
+    expectIllegalArg(() -> ImprintingStore.equipImprinting(db, 11, 1, "BigImp", 0),
+        "equipping when another slot already occupies sole copy must be rejected");
+    sql.execute("DELETE FROM p8_imprinting_slot WHERE character_id=11 AND slot_type=2");
+    require(ImprintingStore.equipImprinting(db, 11, -1, "BigImp", 0) == 1,
+        "big imprinting equip succeeds once other slot is freed");
+    sql.execute("DELETE FROM p8_imprinting_slot WHERE character_id=11 AND slot_type=1");
+  }
+
+  private static void verifyConsumeReservationGuards(
+      Database db, Connection conn, java.sql.Statement sql) throws Exception {
+    String smallInv = "SELECT coalesce(sum(stack_count),0) FROM character_inventory "
+        + "WHERE character_id=11 AND item_id='SmallImp' AND enhance_level=0";
+    String smallSlots = "SELECT count(*) FROM p8_imprinting_slot "
+        + "WHERE character_id=11 AND imprinting_id='SmallImp' AND imprinting_grade=0";
+    expectIllegalArg(() -> ImprintingStore.disassembleImprinting(db, 11, "SmallImp", 0, 1),
+        "disassemble of equipped sole copy must be rejected");
+    expectIllegalArg(() -> ImprintingStore.composeImprinting(db, 11, "SmallImp", 1, 1),
+        "compose consuming equipped sole copy must be rejected");
+    require(number(conn, smallInv) == 1 && number(conn, smallSlots) == 1,
+        "rejected disassemble/compose must preserve invCount=1 and slotCount=1");
+    sql.execute("UPDATE character_inventory SET stack_count=2 WHERE id=1");
+    expectIllegalArg(() -> ImprintingStore.composeImprinting(db, 11, "SmallImp", 1, 1),
+        "compose needing 2 copies with 1 equipped must be rejected");
+    ImprintingStore.disassembleImprinting(db, 11, "SmallImp", 0, 1);
+    require(number(conn, smallInv) == 1 && number(conn, smallSlots) == 1,
+        "disassembling unequipped surplus copy must leave equipped copy intact");
+    sql.execute("DELETE FROM p8_imprinting_slot WHERE character_id=11 AND slot_type=0");
+    ImprintingStore.disassembleImprinting(db, 11, "SmallImp", 0, 1);
+    require(number(conn, smallInv) == 0 && number(conn, smallSlots) == 0,
+        "disassemble after unequip must succeed with invCount=0 and slotCount=0");
+    sql.execute("INSERT INTO character_inventory VALUES(3,11,0,'SmallImp',3,2,2,0,0)");
+    ImprintingStore.equipImprinting(db, 11, 0, "SmallImp", 0);
+    sql.execute("DELETE FROM p8_imprinting_slot WHERE character_id=11 AND slot_type=0");
+    ImprintingStore.composeImprinting(db, 11, "SmallImp", 1, 1);
+    require(number(conn, smallInv) == 0
+        && number(conn, "SELECT coalesce(sum(stack_count),0) FROM character_inventory "
+            + "WHERE character_id=11 AND item_id='SmallImp' AND enhance_level=1") == 1,
+        "compose after unequip must consume 2 grade-0 copies and grant 1 grade-1 copy");
+  }
+
+  @FunctionalInterface
+  private interface ThrowingAction {
+    void run() throws Exception;
+  }
+
+  private static void expectIllegalArg(ThrowingAction action, String message) throws Exception {
+    try {
+      action.run();
+    } catch (IllegalArgumentException expected) {
+      return;
+    }
+    throw new AssertionError(message);
   }
 
   private static boolean claimed(Database db, int level) throws SQLException {
