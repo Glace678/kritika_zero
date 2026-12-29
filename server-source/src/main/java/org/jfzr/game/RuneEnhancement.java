@@ -24,9 +24,17 @@ import org.jfzr.economy.zenith.StockIdentity;
 import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 import org.jfzr.game.EnhanceSync.ConsumedRune;
 import org.jfzr.game.EnhanceSync.RuneEnhanceResult;
+import org.jfzr.util.InventoryTabIndex;
 
 final class RuneEnhancement {
-  private static final int CONSUME_TAB = 1;
+  static final int MAX_PROTECTION_RUNES_PER_ATTEMPT = 1;
+  static final int MAX_BONUS_RUNES_PER_ATTEMPT = 8;
+  static final int MAX_RUNE_BONUS_BPS = 2500;
+  static final int MAX_TOTAL_RUNES_PER_ATTEMPT =
+      MAX_BONUS_RUNES_PER_ATTEMPT + MAX_PROTECTION_RUNES_PER_ATTEMPT;
+
+  private static final int CONSUME_TAB = InventoryTabIndex.of("CONSUME_TAB");
+  private static final int MATERIAL_TAB = InventoryTabIndex.of("MATERIAL_TAB");
 
   private RuneEnhancement() {}
 
@@ -177,12 +185,13 @@ final class RuneEnhancement {
     }
     String sql =
         "SELECT id,stack_count,tab FROM character_inventory "
-            + "WHERE character_id=? AND tab=? AND item_id=? AND slot_index=? AND equipped=0";
+            + "WHERE character_id=? AND tab IN (?,?) AND item_id=? AND slot_index=? AND equipped=0";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, owner);
       ps.setInt(2, CONSUME_TAB);
-      ps.setString(3, EnhanceService.MATERIAL);
-      ps.setInt(4, slot);
+      ps.setInt(3, MATERIAL_TAB);
+      ps.setString(4, EnhanceService.MATERIAL);
+      ps.setInt(5, slot);
       try (ResultSet rs = ps.executeQuery()) {
         if (!rs.next()) {
           throw new IllegalArgumentException("Missing material: " + EnhanceService.MATERIAL);
@@ -204,40 +213,92 @@ final class RuneEnhancement {
     }
     List<ConsumedRune> out = new ArrayList<>();
     int bonusBps = 0;
-    boolean hasProtection = false;
+    int bonusRuneCount = 0;
+    int protectionCount = 0;
     Set<Long> consumedIds = new HashSet<>();
     String sql =
         "SELECT id,item_id,stack_count,tab FROM character_inventory "
             + "WHERE character_id=? AND tab=? AND slot_index=? AND equipped=0";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       for (Map.Entry<Integer, Integer> entry : runeIndexes.entrySet()) {
-        ps.setLong(1, owner);
-        ps.setInt(2, CONSUME_TAB);
-        ps.setInt(3, entry.getKey());
-        ConsumedRune rune = readRune(targetId, stoneId, consumedIds, entry, ps);
+        ConsumedRune rune = readValidatedRune(owner, targetId, stoneId, consumedIds, entry, ps);
         out.add(rune);
-        bonusBps += runeBonusBps(rune.itemId()) * rune.usedCount();
-        hasProtection = hasProtection || isProtectionItem(rune.itemId());
+        int itemBonusBps = runeBonusBps(rune.itemId());
+        if (itemBonusBps > 0) {
+          bonusRuneCount = safeAdd(bonusRuneCount, rune.usedCount());
+          bonusBps = safeAdd(bonusBps, safeMultiply(itemBonusBps, rune.usedCount()));
+          checkBonusLimits(bonusRuneCount, bonusBps);
+        }
+        if (isProtectionItem(rune.itemId())) {
+          protectionCount = safeAdd(protectionCount, rune.usedCount());
+          checkProtectionLimit(protectionCount);
+        }
       }
     }
-    return new RuneSelection(out, bonusBps, hasProtection);
+    return new RuneSelection(out, bonusBps, protectionCount > 0);
+  }
+
+  private static void checkBonusLimits(int bonusRuneCount, int bonusBps) {
+    if (bonusRuneCount > MAX_BONUS_RUNES_PER_ATTEMPT || bonusBps > MAX_RUNE_BONUS_BPS) {
+      throw new IllegalArgumentException("Enhance rune bonus limit exceeded");
+    }
+  }
+
+  private static void checkProtectionLimit(int protectionCount) {
+    if (protectionCount > MAX_PROTECTION_RUNES_PER_ATTEMPT) {
+      throw new IllegalArgumentException("At most one protection scroll is allowed per attempt");
+    }
+  }
+
+  private static ConsumedRune readValidatedRune(
+      long owner,
+      long targetId,
+      long stoneId,
+      Set<Long> consumedIds,
+      Map.Entry<Integer, Integer> entry,
+      PreparedStatement ps)
+      throws SQLException {
+    Integer slot = entry.getKey();
+    Integer used = entry.getValue();
+    if (slot == null || slot < 0 || used == null || used < 1) {
+      throw new IllegalArgumentException("Invalid enhance rune slot or count");
+    }
+    ps.setLong(1, owner);
+    ps.setInt(2, CONSUME_TAB);
+    ps.setInt(3, slot);
+    return readRune(targetId, stoneId, consumedIds, slot, used, ps);
+  }
+
+  private static int safeAdd(int left, int right) {
+    try {
+      return Math.addExact(left, right);
+    } catch (ArithmeticException ex) {
+      throw new IllegalArgumentException("Enhance rune total overflow", ex);
+    }
+  }
+
+  private static int safeMultiply(int left, int right) {
+    try {
+      return Math.multiplyExact(left, right);
+    } catch (ArithmeticException ex) {
+      throw new IllegalArgumentException("Enhance rune bonus overflow", ex);
+    }
   }
 
   private static ConsumedRune readRune(
-      long targetId, long stoneId, Set<Long> consumedIds, Map.Entry<Integer, Integer> entry, PreparedStatement ps)
+      long targetId, long stoneId, Set<Long> consumedIds, int slot, int used, PreparedStatement ps)
       throws SQLException {
     try (ResultSet rs = ps.executeQuery()) {
       if (!rs.next()) {
-        throw new IllegalArgumentException("Missing enhance rune at slot " + entry.getKey());
+        throw new IllegalArgumentException("Missing enhance rune at slot " + slot);
       }
       long id = rs.getLong(1);
       String itemId = rs.getString(2);
       int stack = rs.getInt(3);
       int tab = rs.getInt(4);
       if (rs.next()) {
-        throw new IllegalArgumentException("Ambiguous enhance rune at slot " + entry.getKey());
+        throw new IllegalArgumentException("Ambiguous enhance rune at slot " + slot);
       }
-      int used = entry.getValue();
       if (id == targetId || id == stoneId || !consumedIds.add(id)) {
         throw new IllegalArgumentException("Rune slot conflicts with enhance material");
       }
@@ -245,7 +306,7 @@ final class RuneEnhancement {
       if (used < 1 || stack < used || !isRune) {
         throw new IllegalArgumentException("Invalid enhance rune item: " + itemId);
       }
-      return new ConsumedRune(id, tab, entry.getKey(), itemId, used, stack - used);
+      return new ConsumedRune(id, tab, slot, itemId, used, stack - used);
     }
   }
 }

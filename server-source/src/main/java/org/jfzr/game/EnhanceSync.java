@@ -96,10 +96,18 @@ public final class EnhanceSync {
       return null;
     }
     Map<Integer, Integer> runes = new LinkedHashMap<>();
+    int totalQty = 0;
     for (int i = 0; i < count; i++) {
       int runeSlot = (int) reader.u32();
       int qty = runeKind == 52878 ? (int) reader.u32() : 1;
-      if (runeSlot < 0 || qty < 1 || qty > 10 || runes.containsKey(runeSlot)) {
+      if (runeSlot < 0
+          || qty < 1
+          || qty > RuneEnhancement.MAX_BONUS_RUNES_PER_ATTEMPT
+          || runes.containsKey(runeSlot)) {
+        return null;
+      }
+      totalQty += qty;
+      if (totalQty > RuneEnhancement.MAX_TOTAL_RUNES_PER_ATTEMPT) {
         return null;
       }
       runes.put(runeSlot, qty);
@@ -257,7 +265,13 @@ public final class EnhanceSync {
       RandomGenerator rng,
       List<String> questGrades)
       throws SQLException {
-    if (characterId <= 0 || tab < 0 || slot < 0 || stoneSlot < 0 || !EnhanceService.MATERIAL.equals(stoneId)) {
+    if (db == null
+        || !db.solo().enabled()
+        || characterId <= 0
+        || tab < 0
+        || slot < 0
+        || stoneSlot < 0
+        || !EnhanceService.MATERIAL.equals(stoneId)) {
       throw new IllegalArgumentException("Invalid rune enhance parameters");
     }
     try (Connection conn = db.open();
