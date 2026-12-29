@@ -15,14 +15,24 @@ import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
 
 final class GmCommunityOperations {
+  private static final Set<String> VALID_KICK_TYPES = Set.of("ACCOUNT", "CHARACTER", "IP");
   private final GmOperationServices services;
 
   GmCommunityOperations(GmOperationServices services) { this.services = services; }
 
   Map<String, Object> kickSession(AdminAuth.Login user, Map<String, String> args)
       throws Exception {
-    String targetType =
-        args.getOrDefault("target_type", "CHARACTER").trim().toUpperCase(Locale.ROOT);
+    String rawType = args.get("target_type");
+    if (rawType == null) {
+      rawType = "CHARACTER";
+    }
+    check(rawType.codePoints().noneMatch(Character::isISOControl), "invalid_target_type");
+    String targetType = rawType.strip().toUpperCase(Locale.ROOT);
+    check(
+        !targetType.isBlank()
+            && targetType.length() <= 16
+            && VALID_KICK_TYPES.contains(targetType),
+        "invalid_target_type");
     String targetValue = text(args, "target_value", 96);
     int kicked = FairPlayBanStore.kickMatching(services.sessions(), targetType, targetValue);
     long auditId =
@@ -42,23 +52,45 @@ final class GmCommunityOperations {
     return Map.of("ok", true, "action", "kick", "kicked", kicked, "auditId", auditId);
   }
 
+  private static void persistMute(
+      Connection connection, long charId, long until, long nowTs, String actor) throws SQLException {
+    check(
+        scalar(
+                connection,
+                "SELECT COUNT(*) FROM game_character WHERE id=? AND delete_at IS NULL",
+                charId)
+            == 1,
+        "character_not_found");
+    if (until == 0) {
+      update(connection, "DELETE FROM p9_character_mutes WHERE character_id=?", charId);
+      return;
+    }
+    update(
+        connection,
+        "INSERT INTO p9_character_mutes(character_id,mute_until,updated_at,updated_by) "
+            + "VALUES(?,?,?,?) ON CONFLICT(character_id) DO UPDATE SET "
+            + "mute_until=excluded.mute_until,updated_at=excluded.updated_at,"
+            + "updated_by=excluded.updated_by",
+        charId,
+        until,
+        nowTs,
+        actor);
+  }
+
   Map<String, Object> muteCharacter(AdminAuth.Login user, Map<String, String> args)
       throws Exception {
     long charId = number(args, "id", 1, Integer.MAX_VALUE);
     long seconds = number(args, "seconds", 0, 86400 * 30);
     long prev = services.tuning().mutes.getOrDefault(charId, 0L);
-    long until = seconds == 0 ? 0L : now() + seconds;
-    if (until == 0) {
-      services.tuning().mutes.remove(charId);
-    } else {
-      services.tuning().mutes.put(charId, until);
-    }
+    long nowTs = now();
+    long until = seconds == 0 ? 0L : nowTs + seconds;
 
     long auditId =
         services.sql().write(
             true,
             connection -> {
               GmDataOperations.ensureSchema(connection);
+              persistMute(connection, charId, until, nowTs, user.user());
               return services.audit().append(
                   connection,
                   user,
@@ -68,6 +100,11 @@ final class GmCommunityOperations {
                   Map.of("mute_until", until),
                   null);
             });
+    if (until == 0) {
+      services.tuning().mutes.remove(charId);
+    } else {
+      services.tuning().mutes.put(charId, until);
+    }
     return Map.of(
         "ok",
         true,
