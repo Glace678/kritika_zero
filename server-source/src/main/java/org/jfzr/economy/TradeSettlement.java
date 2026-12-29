@@ -150,8 +150,7 @@ final class TradeSettlement {
     for (var row : loadCurrencies(conn, tradeId, true)) {
       boolean isGold = "GOLD".equals(row.asset());
       if (row.amount() > 0) {
-        String column = isGold ? "gold" : "dia";
-        TradeModels.adjustCharacterCurrency(conn, row.ownerId(), column, row.amount());
+        refundCurrencyOrMail(conn, tradeId, row.ownerId(), row.asset(), row.amount());
       }
       if (isGold) {
         gold += row.amount();
@@ -165,6 +164,30 @@ final class TradeSettlement {
         "UPDATE trade_sessions SET status='ROLLED_BACK',version=version+1,updated_at=? WHERE trade_id=?",
         Instant.now().getEpochSecond(), tradeId);
     return new Refund(items.size(), gold, diamonds);
+  }
+
+  private static void refundCurrencyOrMail(
+      Connection conn, String tradeId, long ownerId, String asset, long amount) throws SQLException {
+    if (amount <= 0L) {
+      return;
+    }
+    boolean isGold = "GOLD".equals(asset);
+    String column = isGold ? "gold" : "dia";
+    long current = TradeModels.readCharacterCurrency(conn, ownerId, column);
+    if (amount <= (long) Integer.MAX_VALUE - current) {
+      TradeModels.adjustCharacterCurrency(conn, ownerId, column, amount);
+      return;
+    }
+    if (amount > Integer.MAX_VALUE) {
+      throw new IllegalArgumentException("Refund currency exceeds wallet limit: " + amount);
+    }
+    String sourceKey = "trade-refund-currency:" + tradeId + ":" + ownerId + ":" + asset;
+    int goldMail = isGold ? Math.toIntExact(amount) : 0;
+    long diaMail = isGold ? 0L : amount;
+    MailService.deliverCurrencyMail(
+        conn, ownerId, sourceKey, "交易取消退回",
+        "钱包已达上限，已将交易托管货币退回至系统邮件。",
+        goldMail, diaMail, 0L, MailService.DEFAULT_SENDER, "SYSTEM");
   }
 
   private static void restoreEscrowedItem(Connection conn, String tradeId, EscrowedItem item)
