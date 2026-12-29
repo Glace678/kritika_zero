@@ -12,6 +12,7 @@ import java.sql.Statement;
 import java.util.UUID;
 import org.jfzr.data.dao.StageInfoDao;
 import org.jfzr.data.dao.StageLicenseDao;
+import org.jfzr.game.DungeonEntry;
 import org.jfzr.game.StageBusinessFrames;
 import org.jfzr.game.VillageReturnSync;
 import org.jfzr.protocol.CombatHandler;
@@ -113,6 +114,12 @@ final class CrossStageTransfer {
       return null;
     }
     if (!"VILLAGE".equalsIgnoreCase(stageType) && !"STAGE".equalsIgnoreCase(stageType)) {
+      return null;
+    }
+    if ("STAGE".equalsIgnoreCase(stageType)
+        && DungeonEntry.hasRandomSectors(game.ctx, dest.stageId())) {
+      log.warn("[Game] Cross-stage warp denied (random-sector stage requires persisted route plan): target={}",
+          dest.stageId());
       return null;
     }
     float[] spawn = resolveCrossStageSpawn(game, dest);
