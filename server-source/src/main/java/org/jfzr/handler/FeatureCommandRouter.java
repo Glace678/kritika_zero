@@ -9,7 +9,6 @@ import org.jfzr.economy.EconomyPacketRouter;
 import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.feature.P4FeatureRouter;
 import org.jfzr.feature.Phase9GameplayRouter;
-import org.jfzr.game.MailInboxSync;
 import org.jfzr.game.StageBusinessFrames;
 import org.jfzr.game.StageLicenseSync;
 import org.jfzr.game.StageServiceNpcSync;
@@ -42,8 +41,6 @@ final class FeatureCommandRouter {
       index.register(Scope.ENDGAME, "endgame." + shape.system(), Preparation.IMMEDIATE,
           FeatureCommandRouter::endgameRequest, shape.opcode());
     }
-    index.register(Scope.VANILLA, "character.mail", Preparation.POSITION,
-        (h, s, p) -> MailInboxSync.onPacket(h.ctx, s, p), 0xf150);
     index.positioned("town.travel", (h, s, p) -> TownTravelSync.onPacket(h.ctx, s, p),
         OP_TOWN_TRAVEL_EE28, OP_TOWN_TRAVEL_E760);
     index.positioned("town.service", FeatureCommandRouter::serviceRequest, OP_TOWN_SERVICE);
