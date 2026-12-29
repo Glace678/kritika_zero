@@ -24,6 +24,9 @@ import org.jfzr.physics.fluid.WaterInteraction;
  * numerics in LiveWaterPatches, not in the zone parser.
  */
 public final class WaterZoneInteractionService {
+  private static final double MIN_VELOCITY_DT_SECONDS = 0.016;
+  private static final double MAX_OBSERVED_SPEED = 64.0;
+
   public record Zone(String map, List<Vec> vertices, double y, double limit, double drag) {
     public Zone {
       vertices = List.copyOf(vertices);
@@ -36,6 +39,11 @@ public final class WaterZoneInteractionService {
           || drag < 0
           || drag > 12) {
         throw new IllegalArgumentException("invalid navigation zone");
+      }
+      for (Vec vertex : vertices) {
+        if (vertex.y() < 0.0) {
+          throw new IllegalArgumentException("invalid navigation zone");
+        }
       }
     }
 
@@ -197,11 +205,11 @@ public final class WaterZoneInteractionService {
   /** Area effect input must already be approved by the authoritative skill system. */
   public Optional<ContactResult> areaContact(int actor, Vec impulseVelocity, long now) {
     Sample current = observations.get(actor);
-    if (waves == null
-        || current == null
-        || current.zone == null
-        || now < current.time
-        || now - current.time > 500_000_000L) {
+    if (waves == null || current == null || current.zone == null) {
+      return Optional.empty();
+    }
+    long elapsed = now - current.time;
+    if (elapsed < 0L || elapsed > 500_000_000L) {
       return Optional.empty();
     }
     waves.advance(now);
@@ -240,19 +248,19 @@ public final class WaterZoneInteractionService {
 
   public Sample update(int actor, String map, Vec point, long now) {
     Sample old = observations.get(actor);
-    if (old != null && now <= old.time) {
+    long elapsed = old == null ? 0L : now - old.time;
+    if (old != null && elapsed <= 0L) {
       return old;
     }
 
     if (waves != null) {
       waves.advance(now);
     }
-    double seconds = old == null ? 0 : (now - old.time) * 1e-9;
-    Vec velocity =
-        old == null || seconds > 2 ? Vec.ZERO : point.minus(old.point).scale(1. / seconds);
+    double seconds = old == null ? 0.0 : elapsed * 1e-9;
+    Vec velocity = estimateVelocity(old, point, seconds);
     Zone zone = grid.at(map, point);
-    long last = old == null ? 0 : old.emitted;
-    double depth = zone == null ? 0 : zone.depth(point);
+    long last = old == null ? 0L : old.emitted;
+    double depth = zone == null ? 0.0 : Math.max(0.0, zone.depth(point));
     boolean arriving = zone != null && arrivesOnWater(zone, old);
     boolean leaving = zone == null && old != null && old.zone != null;
     boolean moving = velocity.planar() > .15 || velocity.y() < -3.5;
@@ -301,13 +309,35 @@ public final class WaterZoneInteractionService {
     return arriving ? "enter" : "step";
   }
 
+  private static Vec estimateVelocity(Sample old, Vec point, double seconds) {
+    if (old == null || seconds > 2.0) {
+      return Vec.ZERO;
+    }
+    double velocityDt = Math.max(seconds, MIN_VELOCITY_DT_SECONDS);
+    double vx = (point.x() - old.point.x()) / velocityDt;
+    double vy = (point.y() - old.point.y()) / velocityDt;
+    double vz = (point.z() - old.point.z()) / velocityDt;
+    if (!Double.isFinite(vx) || !Double.isFinite(vy) || !Double.isFinite(vz)) {
+      return Vec.ZERO;
+    }
+    double speed = Math.hypot(Math.hypot(vx, vy), vz);
+    if (!Double.isFinite(speed)) {
+      return Vec.ZERO;
+    }
+    if (speed > MAX_OBSERVED_SPEED) {
+      double scale = MAX_OBSERVED_SPEED / speed;
+      return new Vec(vx * scale, vy * scale, vz * scale);
+    }
+    return new Vec(vx, vy, vz);
+  }
+
   public boolean canFish(int actor, long now) {
     Sample sample = observations.get(actor);
-    return sample != null
-        && sample.zone != null
-        && sample.velocity.planar() <= .5
-        && now >= sample.time
-        && now - sample.time <= 5_000_000_000L;
+    if (sample == null || sample.zone == null || sample.velocity.planar() > .5) {
+      return false;
+    }
+    long elapsed = now - sample.time;
+    return elapsed >= 0L && elapsed <= 5_000_000_000L;
   }
 
   public void forget(int actor) {

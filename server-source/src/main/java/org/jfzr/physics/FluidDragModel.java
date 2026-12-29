@@ -18,6 +18,10 @@ public final class FluidDragModel {
   }
 
   public static double energy(Vec v, double depth) {
+    if (v == null || !Double.isFinite(depth) || depth < 0.0) {
+      throw new IllegalArgumentException("fluid input");
+    }
+
     return Math.min(
         1, Math.hypot(v.planar() * .09, Math.max(0, -v.y()) * .22) * Math.clamp(depth * 3, .2, 1));
   }
