@@ -1,0 +1,308 @@
+// 【模块职责】封装基础属性养成的 SQLite 事务内归属校验、材料扣减、状态表更新与 STATUS 终值同步。
+// 【上游入口与下游输出】仅由 BaseStatusProgressionService 在 runAtomic 单事务内调用。
+// 【线程模型与不变量】依赖上层事务原子回滚；只写 kind='STATUS' 且 source='P12_BASE_STATUS'，遇他源主键冲突即拒绝。
+// 【安全修改指南（供人类与轻量 AI 阅读）】调整 SQL 后运行 BaseStatusProgressionRegression 验证回滚、归属与防覆盖契约。
+
+package org.jfzr.feature;
+
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.List;
+import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
+import org.jfzr.economy.TradeModels;
+
+final class BaseStatusPersistence {
+  static final String STATUS_SOURCE = "P12_BASE_STATUS";
+
+  private BaseStatusPersistence() {}
+
+  record BaseStatusState(
+      String baseStatusId,
+      float currentValue,
+      int increaseSteps,
+      int overrideCount,
+      long blockExpirationMs) {}
+
+  private record StackRow(long id, int stackCount) {}
+
+  static void requireStockTables(Connection conn) throws SQLException {
+    boolean ok =
+        TradeModels.tableExists(conn, "game_character")
+            && TradeModels.tableExists(conn, "character_inventory")
+            && TradeModels.tableExists(conn, "equipment_instance_status");
+    if (!ok) {
+      throw new BusinessRejectionException("Required stock equipment tables unavailable");
+    }
+  }
+
+  static long resolveOwnedEquipmentInstance(Connection conn, int characterId, int tab, int slot)
+      throws SQLException {
+    boolean hasTab = StockLedgerRows.hasColumn(conn, "character_inventory", "tab");
+    String sql =
+        hasTab
+            ? "SELECT id FROM character_inventory WHERE character_id = ? AND tab = ? AND slot_index = ? LIMIT 2"
+            : "SELECT id FROM character_inventory WHERE character_id = ? AND slot_index = ? LIMIT 2";
+    try (PreparedStatement query = conn.prepareStatement(sql)) {
+      query.setInt(1, characterId);
+      if (hasTab) {
+        query.setInt(2, tab);
+        query.setInt(3, slot);
+      } else {
+        query.setInt(2, slot);
+      }
+      try (ResultSet rows = query.executeQuery()) {
+        if (!rows.next()) {
+          throw new BusinessRejectionException("Target equipment not owned by character");
+        }
+        long instanceId = rows.getLong(1);
+        if (rows.next()) {
+          throw new BusinessRejectionException("Ambiguous target equipment slot");
+        }
+        return instanceId;
+      }
+    }
+  }
+
+  static String resolveStoneItemIdAtSlot(
+      Connection conn, int characterId, long targetInstanceId, int stoneTab, int stoneSlot)
+      throws SQLException {
+    boolean hasTab = StockLedgerRows.hasColumn(conn, "character_inventory", "tab");
+    String sql =
+        hasTab
+            ? "SELECT id, item_id FROM character_inventory "
+                + "WHERE character_id = ? AND tab = ? AND slot_index = ? AND equipped = 0 LIMIT 2"
+            : "SELECT id, item_id FROM character_inventory "
+                + "WHERE character_id = ? AND slot_index = ? AND equipped = 0 LIMIT 2";
+    try (PreparedStatement query = conn.prepareStatement(sql)) {
+      query.setInt(1, characterId);
+      if (hasTab) {
+        query.setInt(2, stoneTab);
+        query.setInt(3, stoneSlot);
+      } else {
+        query.setInt(2, stoneSlot);
+      }
+      try (ResultSet rows = query.executeQuery()) {
+        if (!rows.next()) {
+          throw new BusinessRejectionException("Override stone slot empty");
+        }
+        long stoneId = rows.getLong(1);
+        String itemId = rows.getString(2);
+        if (rows.next() || stoneId == targetInstanceId || itemId == null || itemId.isBlank()) {
+          throw new BusinessRejectionException("Invalid override stone slot");
+        }
+        return itemId;
+      }
+    }
+  }
+
+  static boolean deductGold(Connection conn, int characterId, long goldCost) throws SQLException {
+    if (goldCost <= 0L) {
+      return false;
+    }
+    StockLedgerRows.adjustCharacterWallet(conn, characterId, -goldCost, 0L);
+    return true;
+  }
+
+  static void consumeStoneAtSlot(
+      Connection conn,
+      int characterId,
+      long targetInstanceId,
+      int stoneTab,
+      int stoneSlot,
+      String stoneItemId,
+      int needed)
+      throws SQLException {
+    boolean hasTab = StockLedgerRows.hasColumn(conn, "character_inventory", "tab");
+    String sql =
+        hasTab
+            ? "SELECT id, stack_count FROM character_inventory "
+                + "WHERE character_id = ? AND tab = ? AND slot_index = ? AND item_id = ? AND equipped = 0"
+            : "SELECT id, stack_count FROM character_inventory "
+                + "WHERE character_id = ? AND slot_index = ? AND item_id = ? AND equipped = 0";
+    try (PreparedStatement query = conn.prepareStatement(sql)) {
+      query.setInt(1, characterId);
+      int idx = 2;
+      if (hasTab) {
+        query.setInt(idx++, stoneTab);
+      }
+      query.setInt(idx++, stoneSlot);
+      query.setString(idx, stoneItemId);
+      try (ResultSet rows = query.executeQuery()) {
+        if (!rows.next()) {
+          throw new BusinessRejectionException("Override stone missing");
+        }
+        long rowId = rows.getLong(1);
+        int stack = rows.getInt(2);
+        if (rowId == targetInstanceId || stack < needed) {
+          throw new BusinessRejectionException("Insufficient override stone stack");
+        }
+        deductInventoryStack(conn, characterId, rowId, stack, needed);
+      }
+    }
+  }
+
+  static void consumeMaterialById(
+      Connection conn, int characterId, long excludeInstanceId, String itemId, int needed)
+      throws SQLException {
+    if (needed <= 0) {
+      return;
+    }
+    if (itemId == null || itemId.isBlank()) {
+      throw new BusinessRejectionException("Missing configured material item ID");
+    }
+    List<StackRow> stacks = loadMaterialStacks(conn, characterId, excludeInstanceId, itemId);
+    int remaining = needed;
+    for (StackRow stack : stacks) {
+      if (remaining <= 0) {
+        break;
+      }
+      int take = Math.min(remaining, stack.stackCount());
+      deductInventoryStack(conn, characterId, stack.id(), stack.stackCount(), take);
+      remaining -= take;
+    }
+    if (remaining > 0) {
+      throw new BusinessRejectionException("Insufficient material: " + itemId);
+    }
+  }
+
+  private static List<StackRow> loadMaterialStacks(
+      Connection conn, int characterId, long excludeInstanceId, String itemId) throws SQLException {
+    String sql =
+        "SELECT id, stack_count FROM character_inventory "
+            + "WHERE character_id = ? AND item_id = ? AND equipped = 0 AND stack_count > 0 AND id <> ? "
+            + "ORDER BY id ASC";
+    List<StackRow> stacks = new ArrayList<>();
+    try (PreparedStatement query = conn.prepareStatement(sql)) {
+      query.setInt(1, characterId);
+      query.setString(2, itemId);
+      query.setLong(3, excludeInstanceId);
+      try (ResultSet rows = query.executeQuery()) {
+        while (rows.next()) {
+          stacks.add(new StackRow(rows.getLong(1), rows.getInt(2)));
+        }
+      }
+    }
+    return stacks;
+  }
+
+  private static void deductInventoryStack(
+      Connection conn, int characterId, long rowId, int currentStack, int take) throws SQLException {
+    String updateSql =
+        "UPDATE character_inventory SET stack_count = stack_count - ? "
+            + "WHERE id = ? AND character_id = ? AND stack_count >= ?";
+    try (PreparedStatement update = conn.prepareStatement(updateSql)) {
+      update.setInt(1, take);
+      update.setLong(2, rowId);
+      update.setInt(3, characterId);
+      update.setInt(4, take);
+      if (update.executeUpdate() != 1) {
+        throw new BusinessRejectionException("Concurrent material consumption detected");
+      }
+    }
+    if (currentStack == take) {
+      String deleteSql =
+          "DELETE FROM character_inventory WHERE id = ? AND character_id = ? AND stack_count = 0";
+      try (PreparedStatement delete = conn.prepareStatement(deleteSql)) {
+        delete.setLong(1, rowId);
+        delete.setInt(2, characterId);
+        delete.executeUpdate();
+      }
+    }
+  }
+
+  static BaseStatusState loadState(Connection conn, int characterId, long instanceId)
+      throws SQLException {
+    String sql =
+        "SELECT base_status_id, current_value, increase_steps, override_count, block_expiration_ms "
+            + "FROM p12_base_status_state WHERE character_id = ? AND instance_id = ?";
+    try (PreparedStatement query = conn.prepareStatement(sql)) {
+      query.setInt(1, characterId);
+      query.setLong(2, instanceId);
+      try (ResultSet rows = query.executeQuery()) {
+        if (!rows.next()) {
+          return null;
+        }
+        return new BaseStatusState(
+            rows.getString(1), rows.getFloat(2), rows.getInt(3), rows.getInt(4), rows.getLong(5));
+      }
+    }
+  }
+
+  static void upsertState(
+      Connection conn,
+      int characterId,
+      long instanceId,
+      String statusId,
+      float value,
+      int increaseSteps,
+      int overrideCount,
+      long blockExpirationMs,
+      long nowMs)
+      throws SQLException {
+    String sql =
+        "INSERT INTO p12_base_status_state "
+            + "(character_id, instance_id, base_status_id, current_value, "
+            + "increase_steps, override_count, block_expiration_ms, updated_at) "
+            + "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+            + "ON CONFLICT(character_id, instance_id) DO UPDATE SET "
+            + "base_status_id = excluded.base_status_id, "
+            + "current_value = excluded.current_value, "
+            + "increase_steps = excluded.increase_steps, "
+            + "override_count = excluded.override_count, "
+            + "block_expiration_ms = excluded.block_expiration_ms, "
+            + "updated_at = excluded.updated_at";
+    try (PreparedStatement stmt = conn.prepareStatement(sql)) {
+      stmt.setInt(1, characterId);
+      stmt.setLong(2, instanceId);
+      stmt.setString(3, statusId);
+      stmt.setDouble(4, value);
+      stmt.setInt(5, increaseSteps);
+      stmt.setInt(6, overrideCount);
+      stmt.setLong(7, blockExpirationMs);
+      stmt.setLong(8, nowMs);
+      if (stmt.executeUpdate() != 1) {
+        throw new BusinessRejectionException("Base status state upsert failed");
+      }
+    }
+  }
+
+  static void syncInstanceStatus(
+      Connection conn, long instanceId, String statusKey, float value) throws SQLException {
+    try (PreparedStatement deleteOld =
+        conn.prepareStatement(
+            "DELETE FROM equipment_instance_status "
+                + "WHERE instance_id = ? AND kind = 'STATUS' AND source = ?")) {
+      deleteOld.setLong(1, instanceId);
+      deleteOld.setString(2, STATUS_SOURCE);
+      deleteOld.executeUpdate();
+    }
+    try (PreparedStatement checkConflict =
+        conn.prepareStatement(
+            "SELECT source FROM equipment_instance_status "
+                + "WHERE instance_id = ? AND kind = 'STATUS' AND status_key = ? LIMIT 1")) {
+      checkConflict.setLong(1, instanceId);
+      checkConflict.setString(2, statusKey);
+      try (ResultSet rows = checkConflict.executeQuery()) {
+        if (rows.next()) {
+          throw new BusinessRejectionException(
+              "Status key occupied by another subsystem: " + rows.getString(1));
+        }
+      }
+    }
+    try (PreparedStatement insert =
+        conn.prepareStatement(
+            "INSERT INTO equipment_instance_status "
+                + "(instance_id, kind, status_key, value, source) VALUES (?, 'STATUS', ?, ?, ?)")) {
+      insert.setLong(1, instanceId);
+      insert.setString(2, statusKey);
+      insert.setDouble(3, value);
+      insert.setString(4, STATUS_SOURCE);
+      if (insert.executeUpdate() != 1) {
+        throw new BusinessRejectionException("Failed to persist resolved STATUS row");
+      }
+    }
+  }
+}
