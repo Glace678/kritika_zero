@@ -123,8 +123,11 @@ public final class ChatSync {
         && org.jfzr.feature.zenith.guides.CharacterBuildGuides.matches(request.rawText())) {
       return privateGuide(ctx, sender, request.rawText(), out);
     }
-    if (request.channel() == Channel.VILLAGE && handleSlashMeta(ctx, sender, request.rawText(), out)) {
-      return new Result(Status.OK, 1, "SYSTEM", "");
+    if (request.channel() == Channel.VILLAGE) {
+      Result slashMeta = handleSlashMeta(ctx, sender, request.rawText(), out);
+      if (slashMeta != null) {
+        return slashMeta;
+      }
     }
     return route(ctx, ctx.database(), ctx.sessions(), sender, request, out);
   }
@@ -161,7 +164,7 @@ public final class ChatSync {
     if (character == null) {
       return new Result(Status.INVALID_SENDER, 0, "", "");
     }
-    if (!ChatMessagePolicy.allow(ctx.sessions(), owner, Channel.VILLAGE, System.nanoTime())) {
+    if (!ChatMessagePolicy.allow(ctx.sessions(), sender.account(), Channel.VILLAGE, System.nanoTime())) {
       return new Result(Status.RATE_LIMITED, 0, "", "");
     }
     boolean queued = ctx.characterGuides().submit(character, sender.equipmentSnapshot(), message,
@@ -178,34 +181,39 @@ public final class ChatSync {
     return new Result(Status.OK, 1, "GUIDE", "");
   }
 
-  private static boolean handleSlashMeta(
+  private static Result handleSlashMeta(
       GameContext ctx, Session sender, String raw, ChannelDelivery out) {
     if (raw == null || scope(sender) == null) {
-      return false;
+      return null;
     }
     String message = raw.strip();
-    if (message.equals("/perf") || message.equals("/perf report")) {
+    boolean isPerf = message.equals("/perf") || message.equals("/perf report");
+    boolean isRoom = message.equals("/room") || message.startsWith("/room ");
+    if (!isPerf && !isRoom) {
+      return null;
+    }
+    if (!ChatMessagePolicy.allow(ctx.sessions(), sender.account(), Channel.VILLAGE, System.nanoTime())) {
+      return new Result(Status.RATE_LIMITED, 0, "", "");
+    }
+    if (isPerf) {
       String text =
           "本会话：收帧 " + sender.receivedFrames()
               + "；收字节 " + sender.receivedBytes()
               + "；发字节 " + sender.sentBytes();
       runOnPeer(sender, () -> out.send(sender, Channel.VILLAGE, "PERF", text, ""));
-      return true;
+      return new Result(Status.OK, 1, "SYSTEM", "");
     }
-    if (message.equals("/room") || message.startsWith("/room ")) {
-      var view =
-          ctx.roomInvites()
-              .act(sender.characterId(), message, s -> !ctx.stageInfos().sectors(s).isEmpty(), System.nanoTime());
-      runOnPeer(
-          sender,
-          () -> {
-            for (String row : view.chatLines()) {
-              out.send(sender, Channel.VILLAGE, "ROOM", plain(row), "");
-            }
-          });
-      return true;
-    }
-    return false;
+    var view =
+        ctx.roomInvites()
+            .act(sender.characterId(), message, s -> !ctx.stageInfos().sectors(s).isEmpty(), System.nanoTime());
+    runOnPeer(
+        sender,
+        () -> {
+          for (String row : view.chatLines()) {
+            out.send(sender, Channel.VILLAGE, "ROOM", plain(row), "");
+          }
+        });
+    return new Result(Status.OK, 1, "SYSTEM", "");
   }
 
   public static Result dispatchSlashCommand(
@@ -270,13 +278,12 @@ public final class ChatSync {
       return new Result(Status.INVALID_TEXT, 0, "", "");
     }
     int owner = sender.characterId();
-    Object rateKey = sessions;
-    if (!ChatMessagePolicy.allow(rateKey, owner, req.channel(), System.nanoTime())) {
-      return new Result(Status.RATE_LIMITED, 0, "", message);
-    }
     String senderName = resolveSenderName(ctx, db, sender, owner);
     if (senderName == null) {
       return new Result(Status.INVALID_SENDER, 0, "", message);
+    }
+    if (!ChatMessagePolicy.allow(sessions, rateAccount(sender, owner), req.channel(), System.nanoTime())) {
+      return new Result(Status.RATE_LIMITED, 0, "", message);
     }
     return dispatchToAudience(
         db, sessions, sender, expected, owner, senderName, req, message, design, out);
@@ -347,9 +354,11 @@ public final class ChatSync {
     }
     MegaphoneRequest req;
     String message;
+    String sanitizedDesign;
     try {
       req = decodeUseMegaphone(packet.body());
       message = plain(req.message());
+      sanitizedDesign = ChatMessagePolicy.plainDesignType(req.designType());
     } catch (IllegalArgumentException badInput) {
       return new Result(Status.INVALID_TEXT, 0, "", "");
     }
@@ -358,14 +367,15 @@ public final class ChatSync {
     if (senderName == null) {
       return new Result(Status.INVALID_SENDER, 0, "", message);
     }
-    if (!ChatMessagePolicy.canAllow(sessions, owner, Channel.MEGAPHONE, System.nanoTime())) {
+    String accountKey = rateAccount(sender, owner);
+    if (!ChatMessagePolicy.canAllow(sessions, accountKey, Channel.MEGAPHONE, System.nanoTime())) {
       return new Result(Status.RATE_LIMITED, 0, "", message);
     }
     if (verifier == null || !verifier.consume(sender, req.tabCategory(), req.slotIndex())) {
       return new Result(Status.ITEM_REJECTED, 0, "", "");
     }
-    ChatMessagePolicy.record(sessions, owner, Channel.MEGAPHONE, System.nanoTime());
-    ChatRequest chat = new ChatRequest(Channel.MEGAPHONE, "", req.message(), req.designType());
+    ChatMessagePolicy.record(sessions, accountKey, Channel.MEGAPHONE, System.nanoTime());
+    ChatRequest chat = new ChatRequest(Channel.MEGAPHONE, "", req.message(), sanitizedDesign);
     return dispatchToAudience(
         db,
         sessions,
@@ -375,6 +385,7 @@ public final class ChatSync {
         senderName,
         chat,
         message,
+        sanitizedDesign,
         (peer, ch, name, text, design) ->
             packetSink.accept(peer, encodeBroadcastToWorld("WORLD", name, text, design, 0)));
   }
@@ -407,4 +418,9 @@ public final class ChatSync {
   }
 
   private ChatSync() {}
+
+  private static String rateAccount(Session sender, int owner) {
+    String acc = sender == null ? null : sender.account();
+    return (acc == null || acc.isBlank()) ? ("role:" + owner) : acc;
+  }
 }

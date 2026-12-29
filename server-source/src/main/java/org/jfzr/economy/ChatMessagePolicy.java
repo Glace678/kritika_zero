@@ -1,7 +1,7 @@
-/* 【模块职责】处理聊天下边界的文本长度、敏感词与原频道限频规则。
- * 【上游入口与下游输出】普通聊天和私有服务命令复用同一文本策略；不改接收人或持久化状态。
- * 【线程模型与不变量】限频按会话集合和当前角色分别记账；敏感词变更仍通过公开入口。
- * 【安全修改指南（供人类与轻量 AI 阅读）】保持代码点上限、频道窗口和默认词，避免把控制信息当聊天内容。
+/* 【模块职责】处理聊天下边界的文本长度、敏感词与按账号合并的单频道/跨频道限频规则。
+ * 【上游入口与下游输出】普通聊天、斜杠元命令与私有攻略复用同一文本与频控策略；不改接收人或持久化状态。
+ * 【线程模型与不变量】限频按会话管理器与规范化账号记账，受静态同步锁保护并按访问序 LRU 驱逐防占满拒服。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】保持代码点上限、单频道与跨频道窗口及单调时钟语义，避免把控制信息当聊天内容。
  */
 package org.jfzr.economy;
 
@@ -12,6 +12,8 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
+import java.util.EnumMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -19,14 +21,68 @@ import java.util.WeakHashMap;
 import java.util.regex.Pattern;
 
 final class ChatMessagePolicy {
-  private static final int MAX_BUCKETS = 512;
+  private static final int MAX_ACCOUNT_BUCKETS = 4096;
   private static final int MAX_DESIGN_CODE_POINTS = 32;
   private static final long NORMAL_WINDOW = Duration.ofSeconds(5).toNanos();
   private static final long MEGAPHONE_WINDOW = Duration.ofSeconds(10).toNanos();
+  private static final long CROSS_CHANNEL_WINDOW = NORMAL_WINDOW;
+  private static final int CROSS_CHANNEL_LIMIT = 8;
 
-  private record BucketKey(int characterId, Channel channel) {}
+  private static final class AccountQuota {
+    private final EnumMap<Channel, ArrayDeque<Long>> byChannel = new EnumMap<>(Channel.class);
+    private final ArrayDeque<Long> allChannels = new ArrayDeque<>();
 
-  private static final Map<Object, Map<BucketKey, ArrayDeque<Long>>> BUCKETS =
+    boolean tryAcquire(Channel channel, long now) {
+      prune(allChannels, now, CROSS_CHANNEL_WINDOW);
+      var deque = byChannel.computeIfAbsent(channel, k -> new ArrayDeque<>());
+      prune(deque, now, windowFor(channel));
+      if (allChannels.size() >= CROSS_CHANNEL_LIMIT || deque.size() >= limitFor(channel)) {
+        return false;
+      }
+      allChannels.addLast(now);
+      deque.addLast(now);
+      return true;
+    }
+
+    boolean canAcquire(Channel channel, long now) {
+      prune(allChannels, now, CROSS_CHANNEL_WINDOW);
+      var deque = byChannel.get(channel);
+      if (deque != null) {
+        prune(deque, now, windowFor(channel));
+      }
+      return allChannels.size() < CROSS_CHANNEL_LIMIT
+          && (deque == null || deque.size() < limitFor(channel));
+    }
+
+    void recordAcquire(Channel channel, long now) {
+      prune(allChannels, now, CROSS_CHANNEL_WINDOW);
+      var deque = byChannel.computeIfAbsent(channel, k -> new ArrayDeque<>());
+      prune(deque, now, windowFor(channel));
+      allChannels.addLast(now);
+      deque.addLast(now);
+    }
+
+    boolean isExpired(long now) {
+      if (!allChannels.isEmpty() && now - allChannels.peekLast() < CROSS_CHANNEL_WINDOW) {
+        return false;
+      }
+      for (var entry : byChannel.entrySet()) {
+        var deque = entry.getValue();
+        if (!deque.isEmpty() && now - deque.peekLast() < windowFor(entry.getKey())) {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    private static void prune(ArrayDeque<Long> deque, long now, long window) {
+      while (!deque.isEmpty() && now - deque.peekFirst() >= window) {
+        deque.removeFirst();
+      }
+    }
+  }
+
+  private static final Map<Object, LinkedHashMap<String, AccountQuota>> BUCKETS =
       new WeakHashMap<>();
   private static volatile List<Pattern> profanityPatterns =
       compileProfanity(List.of("spamword", "cheatgold", "hacktool"));
@@ -122,58 +178,77 @@ final class ChatMessagePolicy {
     return 4;
   }
 
-  static synchronized boolean canAllow(Object ownerKey, int role, Channel channel, long now) {
+  private static String normalizeAccount(String account) {
+    if (account == null) {
+      return "";
+    }
+    return account.strip().toLowerCase(Locale.ROOT);
+  }
+
+  private static void evictIfFull(LinkedHashMap<String, AccountQuota> map, long now) {
+    if (map.size() < MAX_ACCOUNT_BUCKETS) {
+      return;
+    }
+    map.entrySet().removeIf(e -> e.getValue().isExpired(now));
+    if (map.size() < MAX_ACCOUNT_BUCKETS) {
+      return;
+    }
+    var oldest = map.entrySet().iterator();
+    if (oldest.hasNext()) {
+      oldest.next();
+      oldest.remove();
+    }
+  }
+
+  static synchronized boolean allow(Object ownerKey, String account, Channel channel, long now) {
+    String accountKey = normalizeAccount(account);
+    if (accountKey.isEmpty()) {
+      return false;
+    }
+    var map = BUCKETS.computeIfAbsent(ownerKey, k -> new LinkedHashMap<>(64, 0.75f, true));
+    var quota = map.get(accountKey);
+    if (quota == null) {
+      evictIfFull(map, now);
+      quota = new AccountQuota();
+      map.put(accountKey, quota);
+    }
+    return quota.tryAcquire(channel, now);
+
+  static synchronized boolean canAllow(Object ownerKey, String account, Channel channel, long now) {
+    String accountKey = normalizeAccount(account);
+    if (accountKey.isEmpty()) {
+      return false;
+    }
     var map = BUCKETS.get(ownerKey);
     if (map == null) {
       return true;
     }
-    var deque = map.get(new BucketKey(role, channel));
-    if (deque == null) {
-      if (map.size() >= MAX_BUCKETS) {
-        evictExpired(map, now);
-      }
-      return map.size() < MAX_BUCKETS;
+    var quota = map.get(accountKey);
+    return quota == null || quota.canAcquire(channel, now);
+  }
+
+  static synchronized void record(Object ownerKey, String account, Channel channel, long now) {
+    String accountKey = normalizeAccount(account);
+    if (accountKey.isEmpty()) {
+      return;
     }
-    trimExpired(deque, windowFor(channel), now);
-    return deque.size() < limitFor(channel);
+    var map = BUCKETS.computeIfAbsent(ownerKey, k -> new LinkedHashMap<>(64, 0.75f, true));
+    var quota = map.get(accountKey);
+    if (quota == null) {
+      evictIfFull(map, now);
+      quota = new AccountQuota();
+      map.put(accountKey, quota);
+    }
+    quota.recordAcquire(channel, now);
+  }
+
+  static synchronized boolean canAllow(Object ownerKey, int role, Channel channel, long now) {
+    return canAllow(ownerKey, "role:" + role, channel, now);
   }
 
   static synchronized void record(Object ownerKey, int role, Channel channel, long now) {
-    var map = BUCKETS.computeIfAbsent(ownerKey, k -> new HashMap<>());
-    var key = new BucketKey(role, channel);
-    var deque = map.get(key);
-    if (deque == null) {
-      if (map.size() >= MAX_BUCKETS) {
-        evictExpired(map, now);
-      }
-      if (map.size() >= MAX_BUCKETS) {
-        return;
-      }
-      deque = new ArrayDeque<>();
-      map.put(key, deque);
-    }
-    trimExpired(deque, windowFor(channel), now);
-    deque.addLast(now);
+    record(ownerKey, "role:" + role, channel, now);
   }
-
-  static synchronized boolean allow(Object ownerKey, int role, Channel channel, long now) {
-    if (!canAllow(ownerKey, role, channel, now)) {
-      return false;
-    }
-    record(ownerKey, role, channel, now);
-    return true;
-  }
-
-  private static void evictExpired(Map<BucketKey, ArrayDeque<Long>> map, long now) {
-    map.entrySet()
-        .removeIf(
-            e -> e.getValue().isEmpty() || now - e.getValue().peekLast() >= windowFor(e.getKey().channel()));
-  }
-
-  private static void trimExpired(ArrayDeque<Long> deque, long window, long now) {
-    while (!deque.isEmpty() && now - deque.peekFirst() >= window) {
-      deque.removeFirst();
-    }
   }
 
   private ChatMessagePolicy() {}

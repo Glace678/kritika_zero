@@ -5,6 +5,7 @@
 
 import io.netty.channel.embedded.EmbeddedChannel;
 import java.nio.charset.StandardCharsets;
+import java.lang.reflect.Constructor;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -18,6 +19,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
+import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.ConsumableUseDao;
 import org.jfzr.data.dao.EquipmentDao;
@@ -27,6 +29,7 @@ import org.jfzr.economy.ChatSync.ChatRequest;
 import org.jfzr.economy.ChatSync.Status;
 import org.jfzr.feature.room.RoomInviteLobbyService;
 import org.jfzr.handler.GameHandler;
+import org.jfzr.game.GameContext;
 import org.jfzr.net.aoi.VillagePositionStream;
 import org.jfzr.net.aoi.VillagePositionStream.ActionSync;
 import org.jfzr.party.PartyDungeonSync;
@@ -141,6 +144,7 @@ public final class PhaseCMultiplayerRegression {
       testChatDesignTypeAndUnicodeProfanity(db);
 
       testWhisperBlocklist(db);
+      testChatAccountRateLimitAndLruAntiDos(db, tmpDir);
       testParty17OpcodesAndDungeonSync();
       testAoiDefaultsAndMovementBroadcast();
       System.out.println("PASS: PhaseCMultiplayerRegression (chat + megaphone + rate-limit + audit + party 17-op + dungeon sync + AOI 0x66DC/0xA8B2/0x1379)");
@@ -446,6 +450,173 @@ public final class PhaseCMultiplayerRegression {
       check("*** and ***".equals(ChatSync.plain("A+B and [VIP]")), "regex metachar profanity literal");
     } finally {
       ChatSync.setProfanityTerms(Set.of("spamword", "cheatgold", "hacktool"));
+    }
+  }
+
+  private static void testChatAccountRateLimitAndLruAntiDos(Database db, Path tmpDir)
+      throws Exception {
+    testCrossChannelAccountCap(db);
+    testSameAccountCharacterSwitchQuota(db);
+    testFullBucketLruAntiDos(tmpDir);
+    testSlashMetaRateLimit(tmpDir);
+  }
+
+  private static void testCrossChannelAccountCap(Database db) {
+    SessionManager sm = new SessionManager();
+    Session alice = makeSession(sm, 1, "Alice", "TownA", "S1", 0f, 0f);
+    Session bob = makeSession(sm, 2, "Bob", "TownA", "S1", 10f, 0f);
+    Session carol = makeSession(sm, 3, "Carol", "TownB", "S1", 0f, 0f);
+    Session dave = makeSession(sm, 4, "Dave", "TownB", "S1", 10f, 0f);
+    ChatSync.setPartyResolver(id -> (id == 1 || id == 2) ? Set.of(1, 2) : Set.of());
+    ChatSync.ChannelDelivery sink = (p, ch, sender, txt, d) -> {};
+    List<ChatRequest> cycle = List.of(
+        new ChatRequest(Channel.GLOBAL, "", "c-global", ""),
+        new ChatRequest(Channel.VILLAGE, "", "c-village", ""),
+        new ChatRequest(Channel.PARTY, "", "c-party", ""),
+        new ChatRequest(Channel.GUILD, "", "c-guild", ""),
+        new ChatRequest(Channel.WHISPER, "Dave", "c-whisper", ""));
+    int allowed = 0;
+    for (int i = 0; i < 12; i++) {
+      Status st = ChatSync.sendChat(db, sm, alice, cycle.get(i % cycle.size()), sink).status();
+      if (i < 8) {
+        check(st == Status.OK, "cross-channel msg #" + (i + 1) + " should pass, got " + st);
+        allowed++;
+      } else {
+        check(st == Status.RATE_LIMITED,
+            "cross-channel msg #" + (i + 1) + " should be RATE_LIMITED, got " + st);
+      }
+    }
+    drain(alice, bob, carol, dave);
+    check(allowed == 8, "cross-channel 5s cap must be exactly 8, got " + allowed);
+  }
+
+  private static void testSameAccountCharacterSwitchQuota(Database db) throws Exception {
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.executeUpdate("INSERT INTO game_character VALUES(101,1,1,'AliceAlt',1,20,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0)");
+    }
+    SessionManager sm = new SessionManager();
+    Session aliceA = makeSession(sm, 1, "Alice", "TownA", "S1", 0f, 0f);
+    Session aliceB = makeSession(sm, 101, "Alice", "TownA", "S1", 2f, 0f);
+    Session spoofed = makeSession(sm, 2, "Alice", "TownA", "S1", 4f, 0f);
+    ChatSync.ChannelDelivery sink = (p, ch, sender, txt, d) -> {};
+    check(ChatSync.sendChat(db, sm, spoofed, new ChatRequest(Channel.GLOBAL, "", "spoof", ""), sink).status()
+        == Status.INVALID_SENDER, "invalid sender must be rejected before quota accounting");
+    for (int i = 0; i < 4; i++) {
+      Status st = ChatSync.sendChat(db, sm, aliceA, new ChatRequest(Channel.GLOBAL, "", "a-" + i, ""), sink).status();
+      check(st == Status.OK, "char A msg #" + (i + 1) + " should pass");
+    }
+    Status switched = ChatSync.sendChat(db, sm, aliceB, new ChatRequest(Channel.GLOBAL, "", "b-0", ""), sink).status();
+    drain(aliceA, aliceB, spoofed);
+    check(switched == Status.RATE_LIMITED,
+        "switching to same-account alt must share quota and return RATE_LIMITED, got " + switched);
+  }
+
+  private static GameContext openSlashContext(Database db, Path emptyRes) throws Exception {
+    db.applySchema();
+    ServerConfig cfg = ServerConfig.load();
+    Constructor<GameContext> ctor = GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
+    ctor.setAccessible(true);
+    return ctor.newInstance(cfg, db);
+  }
+
+  private static void testFullBucketLruAntiDos(Path tmpDir) throws Exception {
+    int floodCount = 4120;
+    Path emptyRes = tmpDir.resolve("dos-res");
+    Path dosDbPath = tmpDir.resolve("dos.db");
+    Files.createDirectories(emptyRes);
+    String prevRoot = System.getProperty("jfzr.resourceRoot");
+    System.setProperty("jfzr.resourceRoot", emptyRes.toString());
+    try (Database dosDb = new Database(dosDbPath.toString());
+         GameContext ctx = openSlashContext(dosDb, emptyRes)) {
+      try (Connection conn = dosDb.open(); Statement st = conn.createStatement()) {
+        st.executeUpdate("INSERT INTO account(id,login,password_hash,publisher) VALUES(1,'FreshHero','h','t'),(2,'Bob','h','t')");
+        st.executeUpdate("INSERT INTO game_character(id,account_id,slot_index,name,class_id,level) VALUES(1,1,0,'FreshHero',1,20),(2,2,0,'Bob',1,20)");
+      }
+      ChatSync.ChannelDelivery noop = (p, ch, sender, txt, d) -> {};
+      long started = System.nanoTime();
+      var sharedChannel = new EmbeddedChannel();
+      try {
+        for (int i = 1; i <= floodCount; i++) {
+          var s = new Session("dos-" + i, sharedChannel, Stage.GAME);
+          s.account("dos-" + i);
+          s.characterId(10000 + i);
+          s.playerSerial(20000 + i);
+          s.villageEntry(true);
+          s.currentStage("TownA");
+          Status st = ChatSync.dispatchSlashCommand(ctx, s, "/perf", noop).status();
+          check(st == Status.OK, "flood bucket #" + i + " expected OK, got " + st);
+        }
+        sharedChannel.runPendingTasks();
+      } finally {
+        sharedChannel.finishAndReleaseAll();
+      }
+      Session fresh = makeSession(ctx.sessions(), 1, "FreshHero", "TownA", "S1", 0f, 0f);
+      Session listener = makeSession(ctx.sessions(), 2, "Bob", "TownA", "S1", 5f, 0f);
+      Map<Integer, List<String>> inbox = new HashMap<>();
+      ChatSync.ChannelDelivery sink = (p, ch, sender, txt, d) ->
+          inbox.computeIfAbsent(p.characterId(), k -> new ArrayList<>()).add(sender + ":" + txt);
+      var res = ChatSync.sendChat(ctx, fresh, new ChatRequest(Channel.GLOBAL, "", "hello world", ""), sink);
+      long elapsedNs = System.nanoTime() - started;
+      drain(fresh, listener);
+      check(elapsedNs < 4_500_000_000L,
+          "flood + fresh send must finish within 5s window to exercise LRU eviction, took ms=" + (elapsedNs / 1_000_000L));
+      check(res.status() == Status.OK && res.delivered() == 2,
+          "fresh account after >4096 buckets must succeed, got " + res);
+      check(inbox.getOrDefault(2, List.of()).contains("FreshHero:hello world"),
+          "fresh account message must be delivered to peer");
+    } finally {
+      if (prevRoot == null) {
+        System.clearProperty("jfzr.resourceRoot");
+      } else {
+        System.setProperty("jfzr.resourceRoot", prevRoot);
+      }
+      Files.deleteIfExists(dosDbPath);
+      Files.deleteIfExists(emptyRes);
+    }
+  }
+
+  private static void testSlashMetaRateLimit(Path tmpDir) throws Exception {
+    Path emptyRes = tmpDir.resolve("empty-res");
+    Path slashDbPath = tmpDir.resolve("slash-meta.db");
+    Files.createDirectories(emptyRes);
+    String prevRoot = System.getProperty("jfzr.resourceRoot");
+    System.setProperty("jfzr.resourceRoot", emptyRes.toString());
+    try (Database slashDb = new Database(slashDbPath.toString());
+         GameContext ctx = openSlashContext(slashDb, emptyRes)) {
+      Session alice = makeSession(ctx.sessions(), 1, "Alice", "TownA", "S1", 0f, 0f);
+      Session bob = makeSession(ctx.sessions(), 2, "Bob", "TownA", "S1", 5f, 0f);
+      Session carol = makeSession(ctx.sessions(), 3, "Carol", "TownA", "S1", 8f, 0f);
+      Map<Integer, List<String>> inbox = new HashMap<>();
+      ChatSync.ChannelDelivery sink = (p, ch, sender, txt, d) ->
+          inbox.computeIfAbsent(p.characterId(), k -> new ArrayList<>()).add(sender + ":" + txt);
+      for (int i = 0; i < 4; i++) {
+        var r = ChatSync.dispatchSlashCommand(ctx, alice, "/perf", sink);
+        check(r.status() == Status.OK, "/perf #" + (i + 1) + " should pass");
+      }
+      var perfLimited = ChatSync.dispatchSlashCommand(ctx, alice, "/perf", sink);
+      drain(alice, bob, carol);
+      check(perfLimited.status() == Status.RATE_LIMITED,
+          "5th /perf must return RATE_LIMITED, got " + perfLimited.status());
+      check(!inbox.containsKey(2), "/perf must never leak to town peers");
+
+      inbox.clear();
+      for (int i = 0; i < 4; i++) {
+        var r = ChatSync.dispatchSlashCommand(ctx, carol, "/room", sink);
+        check(r.status() == Status.OK, "/room #" + (i + 1) + " should pass");
+      }
+      var roomLimited = ChatSync.dispatchSlashCommand(ctx, carol, "/room", sink);
+      drain(alice, bob, carol);
+      check(roomLimited.status() == Status.RATE_LIMITED,
+          "5th /room must return RATE_LIMITED, got " + roomLimited.status());
+      check(!inbox.containsKey(2), "/room must never leak to town peers");
+    } finally {
+      if (prevRoot == null) {
+        System.clearProperty("jfzr.resourceRoot");
+      } else {
+        System.setProperty("jfzr.resourceRoot", prevRoot);
+      }
+      Files.deleteIfExists(slashDbPath);
+      Files.deleteIfExists(emptyRes);
     }
   }
 
