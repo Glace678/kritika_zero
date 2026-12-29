@@ -37,6 +37,8 @@ public final class VillagePositionStream {
   private static final long DEFAULT_ACTION_MIN_INTERVAL_MS = 0L;
   private static final long MILLIS_TO_NANOS = 1_000_000L;
   private static final long SECOND = 1_000_000_000L;
+  private static final int PENDING_FAST_CHECK_LIMIT = 16;
+  private static final long PENDING_RECHECK_INTERVAL_NANOS = 250_000_000L;
   private final SessionManager sessions;
   private final BiConsumer<Session, Packet> send;
   private final LongSupplier clock;
@@ -54,6 +56,8 @@ public final class VillagePositionStream {
   private final IdentityHashMap<Session, MotionState> motionStates = new IdentityHashMap<>();
   private final Seat[] members = new Seat[CAPACITY];
   private final int[] selected = new int[CAPACITY];
+  private final ArrayList<Session> pendingGameSessions = new ArrayList<>();
+  private long lastPendingCheckNanos = Long.MIN_VALUE;
   private int lastSyncedSessionCount = -1;
   private boolean allGameSessionsIndexed;
   private int coldSyncCount;
@@ -174,6 +178,7 @@ public final class VillagePositionStream {
 
   public synchronized void forget(Session session) {
     movementGrid.remove(session);
+    pendingGameSessions.remove(session);
     fanoutTimestamps.remove(session);
     motionStates.remove(session);
     spatial.forget(session);
@@ -528,20 +533,64 @@ public final class VillagePositionStream {
   private synchronized void ensureMovementGridSynced() {
     int currentCount = sessions.size();
     if (allGameSessionsIndexed && movementGrid.size() > 0 && currentCount == lastSyncedSessionCount) {
+      if (!pendingGameSessions.isEmpty()) {
+        promoteReadyPendingSessions();
+      }
       return;
     }
     coldSyncCount++;
+    pendingGameSessions.clear();
     boolean allIndexed = true;
     for (Session peer : sessions.byStage(Stage.GAME)) {
-      if (!movementGrid.contains(peer)) {
-        indexMovementPeer(peer);
-        if (!movementGrid.contains(peer)) {
-          allIndexed = false;
-        }
+      if (movementGrid.contains(peer)) {
+        continue;
+      }
+      indexMovementPeer(peer);
+      if (movementGrid.contains(peer)) {
+        continue;
+      }
+      if (!canBroadcast(peer) || !validPoint(peer.scenePosition())) {
+        pendingGameSessions.add(peer);
+      } else {
+        allIndexed = false;
       }
     }
+    lastPendingCheckNanos = clock.getAsLong();
     allGameSessionsIndexed = allIndexed;
     lastSyncedSessionCount = currentCount;
+  }
+
+  private void promoteReadyPendingSessions() {
+    if (pendingGameSessions.size() > PENDING_FAST_CHECK_LIMIT) {
+      long now = clock.getAsLong();
+      if (lastPendingCheckNanos != Long.MIN_VALUE
+          && now - lastPendingCheckNanos < PENDING_RECHECK_INTERVAL_NANOS) {
+        return;
+      }
+      lastPendingCheckNanos = now;
+    }
+    for (int i = pendingGameSessions.size() - 1; i >= 0; i--) {
+      Session peer = pendingGameSessions.get(i);
+      if (movementGrid.contains(peer)) {
+        removePendingAt(i);
+        continue;
+      }
+      if (!canBroadcast(peer) || !validPoint(peer.scenePosition())) {
+        continue;
+      }
+      indexMovementPeer(peer);
+      if (movementGrid.contains(peer)) {
+        removePendingAt(i);
+      }
+    }
+  }
+
+  private void removePendingAt(int index) {
+    int last = pendingGameSessions.size() - 1;
+    if (index != last) {
+      pendingGameSessions.set(index, pendingGameSessions.get(last));
+    }
+    pendingGameSessions.remove(last);
   }
 
   synchronized int coldSyncCount() {

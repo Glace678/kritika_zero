@@ -285,6 +285,71 @@ public final class VillageFanoutTest {
     }
   }
 
+  private static void testUnreadySessionsDoNotThrashColdSyncAndPromoteWhenReady() {
+    SessionManager sm = new SessionManager();
+    AtomicLong clock = new AtomicLong(0L);
+    List<Session> all = new ArrayList<>();
+    Map<Integer, Integer> rxCounts = new HashMap<>();
+    VillagePositionStream stream =
+        new VillagePositionStream(
+            sm,
+            (peer, pkt) -> rxCounts.merge(peer.characterId(), 1, Integer::sum),
+            clock::get,
+            10.0);
+    try {
+      Session alice = makeSession(sm, 1, "TownA", "Square", 0f, 0f, true);
+      Session bob = makeSession(sm, 2, "TownA", "Square", 20f, 0f, true);
+      all.add(alice);
+      all.add(bob);
+
+      Session charSelect = new Session("s-charselect", new EmbeddedChannel(), Stage.GAME);
+      charSelect.characterId(-1);
+      sm.add(charSelect);
+      all.add(charSelect);
+
+      for (int i = 0; i < 50; i++) {
+        Session empty = new Session("s-empty-" + i, new EmbeddedChannel(), Stage.GAME);
+        sm.add(empty);
+        all.add(empty);
+      }
+
+      for (int step = 1; step <= 100; step++) {
+        clock.addAndGet(60L * MS);
+        Packet pkt = VillagePositionStream.encodePositionSync(
+            alice.playerSerial(), new float[] {step % 5, 0f, 0f}, step);
+        int sent = stream.onMovementUplink(alice, pkt);
+        require(sent == 1, "expected 1 ready peer delivered at step " + step + ", got " + sent);
+      }
+      require(stream.coldSyncCount() == 1,
+          "expected exactly 1 initial cold sync with 0 steady-state delta, got " + stream.coldSyncCount());
+      require(rxCounts.getOrDefault(2, 0) == 100,
+          "ready peer bob must receive all 100 uplinks, got " + rxCounts.getOrDefault(2, 0));
+
+      charSelect.characterId(3);
+      charSelect.playerSerial(1003);
+      charSelect.identityFrameSent(true);
+      charSelect.villageEntry(true);
+      charSelect.currentStage("TownA");
+      charSelect.combatSector("Square");
+      charSelect.scenePosition(new float[] {30f, 0f, 0f});
+      charSelect.sceneDirection(new float[] {0f, 0f, 1f});
+
+      clock.addAndGet(300L * MS);
+      Packet promotePkt = VillagePositionStream.encodePositionSync(
+          alice.playerSerial(), new float[] {2f, 0f, 0f}, 101);
+      int deliveredAfterReady = stream.onMovementUplink(alice, promotePkt);
+      require(deliveredAfterReady == 2,
+          "newly ready pending session must be promoted into movementGrid, got " + deliveredAfterReady);
+      require(rxCounts.getOrDefault(3, 0) == 1,
+          "promoted session must receive broadcast without reconnecting, got " + rxCounts.getOrDefault(3, 0));
+      require(stream.coldSyncCount() == 1,
+          "promotion must not trigger a full cold sync, got " + stream.coldSyncCount());
+      System.out.println("PASS: unready sessions isolated without cold-sync thrashing & promoted when ready");
+    } finally {
+      closeAll(all);
+    }
+  }
+
   public static void main(String[] args) {
     testSpatialGridRadiusAndContains();
     test200CrowdFanoutCap();
@@ -292,6 +357,7 @@ public final class VillageFanoutTest {
     testSteadyStateZeroFullScanAndMetricHit();
     testSameOpcodeThrottleAndCrossOpcodeIsolation();
     testPropertyOverrides();
+    testUnreadySessionsDoNotThrashColdSyncAndPromoteWhenReady();
     System.out.println("PASS: VillageFanoutTest all assertions verified");
   }
 }
