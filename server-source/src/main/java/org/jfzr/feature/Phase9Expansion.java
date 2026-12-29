@@ -198,19 +198,25 @@ final class Phase9Expansion {
 
   int execute(Phase9Wire.Request request, ServerPhysicsWorld world, int actor, long nanos)
       throws Exception {
+    require(request != null && request.shape() != null);
     int op = request.shape().opcode();
     switch (op) {
       case 0x3C1B:
         return fishBait(request, world, actor, nanos);
       case 0xD652:
         var catalog = game.forces();
+        validateActiveCubeRequest(request, catalog);
         return game.write(inputConnection -> activate(inputConnection, request, catalog));
       case 0x1192:
-        game.change(request.i(0), request.i(1), data);
-        // The local profile stores one pending roll. It does not claim a stat until it has been
-        // saved.
+        // CLEAN_ROOM_XML：ChangeForce(0x1192) 仅包含 ForceIdHash 与 OptionIdHash，非法/零值直接拒绝。
+        require(request.fields().size() == 2);
+        int forceHash = request.i(0);
+        int optionHash = request.i(1);
+        require(forceHash != 0 && optionHash != 0);
+        game.change(forceHash, optionHash, data);
+        // CUSTOM：洗练后写入暂存槽（pending），尚未调用 SaveForce(0xE6AA) 前未确认生效。
         data.forceSaved = false;
-        return request.i(1);
+        return optionHash;
       case 0x0C24:
         PlantPresentation.dismiss(game, request.i(0));
         return request.i(0);
@@ -240,12 +246,25 @@ final class Phase9Expansion {
             });
   }
 
+  private static void validateActiveCubeRequest(
+      Phase9Wire.Request request, Phase9ForceCatalog catalog) {
+    require(request.fields().size() == 3);
+    int cube = request.i(0);
+    int lockedSlot = request.i(1);
+    int locked = request.i(2);
+    int maxCubes = catalog.maxCubeCount();
+    // CLEAN_ROOM_XML：CubeIndex 上限取自 PowerOfChaosInfo.xml (MaxCubeCount=5)。
+    require(cube >= 0 && cube < maxCubes);
+    require(locked == 0 || locked == 1);
+    require(lockedSlot >= -1 && lockedSlot < maxCubes);
+    // CUSTOM：启用锁定时（locked==1）禁止传入 -1 占位槽位，避免无校验放行。
+    require(locked == 0 || lockedSlot >= 0);
+  }
+
   private int activate(
       Connection connection, Phase9Wire.Request request, Phase9ForceCatalog catalog)
       throws Exception {
     int cube = request.i(0), lockedSlot = request.i(1), locked = request.i(2);
-    // CubeIndex is a slot, not ForceIdHash. Limits: PowerOfChaosInfo.xml, MaxCubeCount=5.
-    require(cube >= 0 && cube < 5 && lockedSlot >= -1 && lockedSlot < 5);
     require(one(connection, "SELECT count(*) FROM p9_force WHERE owner=?", owner) > 0);
     exec(
         connection,
@@ -254,8 +273,7 @@ final class Phase9Expansion {
         owner,
         cube,
         locked != 0 ? lockedSlot : -1);
-    // The original CLI models one active force per unlocked cube. Bind only if not already
-    // assigned.
+    // CLEAN_ROOM_XML/CUSTOM：每个已激活魔方槽绑定一个已解锁力量方块，未绑定时自动分配首个闲置方块。
     if (one(connection, "SELECT count(*) FROM p9_force WHERE owner=? AND cube=?", owner, cube)
         == 0) {
       exec(

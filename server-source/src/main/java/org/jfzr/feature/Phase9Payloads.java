@@ -154,8 +154,12 @@ final class Phase9Payloads {
   }
 
   static void cubes(PacketWriter packetWriter, int selected, Phase9ResponseData data) {
-    // Cube position is the vector offset; carry unoccupied earlier slots explicitly.
+    require(data != null);
+    validateCubeRecords(data.cubes);
+    // CLEAN_ROOM_XML：Infos 向量下标即魔方槽位，上限为 PowerOfChaosInfo.xml MaxCubeCount=5。
     int n = data.cubes.isEmpty() ? 0 : data.cubes.getLast().index() + 1;
+    require(n >= 0 && n <= Phase9ForceCatalog.MAX_CUBE_COUNT);
+    require(selected >= 0 && selected < Phase9ForceCatalog.MAX_CUBE_COUNT);
     group(packetWriter, "Infos", false, n);
     int entry = 0;
     for (int i = 0; i < n; i++) {
@@ -176,19 +180,33 @@ final class Phase9Payloads {
     packetWriter.u32(selected);
   }
 
+  private static void validateCubeRecords(List<Phase9ResponseData.Cube> rows) {
+    int prev = -1;
+    for (var row : rows) {
+      require(row != null && row.index() > prev && row.index() < Phase9ForceCatalog.MAX_CUBE_COUNT);
+      require(row.grade() >= 0 && row.stat() != null && Float.isFinite(row.value()));
+      prev = row.index();
+    }
+  }
+
   static void change(PacketWriter packetWriter, int id, Phase9ResponseData data) {
+    require(data != null);
+    require(data.currentForce.size() <= 256 && data.forceOptions.size() <= 256);
     object(packetWriter.u32(id), "NewForce", "Force");
-    group(packetWriter, "IncreaseStatuses", true, data.currentForce.size());
-    for (var currentEntry : data.currentForce.entrySet()) {
-      wide(packetWriter, currentEntry.getKey()).f32(currentEntry.getValue());
-    }
-
-    group(packetWriter, "TempIncreaseStatuses", true, data.forceOptions.size());
-    for (var localEntry : data.forceOptions.entrySet()) {
-      wide(packetWriter, localEntry.getKey()).f32(localEntry.getValue());
-    }
-
+    writeForceStatusMap(packetWriter, "IncreaseStatuses", data.currentForce);
+    writeForceStatusMap(packetWriter, "TempIncreaseStatuses", data.forceOptions);
     packetWriter.u8(data.forceSaved ? 1 : 0);
+  }
+
+  private static void writeForceStatusMap(
+      PacketWriter packetWriter, String key, Map<String, Float> statuses) {
+    group(packetWriter, key, true, statuses.size());
+    for (var entry : statuses.entrySet()) {
+      String statKey = entry.getKey();
+      Float statVal = entry.getValue();
+      require(statKey != null && !statKey.isEmpty() && statVal != null && Float.isFinite(statVal));
+      wide(packetWriter, statKey).f32(statVal);
+    }
   }
 
   static void explore(PacketWriter packetWriter, int op, int status, Phase9ResponseData data) {
