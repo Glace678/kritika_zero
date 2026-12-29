@@ -10,6 +10,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
@@ -53,7 +54,14 @@ public final class GuildExpeditionService {
         + "updated_at INTEGER NOT NULL, PRIMARY KEY (run_id, character_id))",
     "CREATE TABLE IF NOT EXISTS guild_expedition_wallet ("
         + "character_id INTEGER PRIMARY KEY, diamonds INTEGER NOT NULL DEFAULT 0, "
-        + "updated_at INTEGER NOT NULL)"
+        + "updated_at INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS guild_expedition_claim_lock ("
+        + "character_id INTEGER NOT NULL, stage_hash INTEGER NOT NULL, "
+        + "week_key TEXT NOT NULL, run_id INTEGER NOT NULL, "
+        + "guild_id INTEGER NOT NULL, claimed_at INTEGER NOT NULL, "
+        + "PRIMARY KEY (character_id, stage_hash, week_key))",
+    "CREATE UNIQUE INDEX IF NOT EXISTS ux_guild_expedition_active_stage "
+        + "ON guild_expedition_run(guild_id, stage_hash) WHERE settled = 0"
   };
 
   private GuildExpeditionService() {}
@@ -87,6 +95,9 @@ public final class GuildExpeditionService {
     String safeName = guildName == null ? "" : guildName;
     return dao.runAtomic(true, conn -> {
       ensureSchema(conn);
+      if (hasActiveExpedition(conn, guildId, stageHash)) {
+        return 0L;
+      }
       String sql = "INSERT INTO guild_expedition_run(guild_id,guild_name,stage_hash,boss_max_hp,"
           + "boss_remaining_hp,state,started_at) VALUES(?,?,?,?,?,'ACTIVE',?)";
       try (PreparedStatement ps = conn.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS)) {
@@ -102,6 +113,18 @@ public final class GuildExpeditionService {
         }
       }
     });
+  }
+
+  private static boolean hasActiveExpedition(Connection conn, int guildId, int stageHash)
+      throws SQLException {
+    String sql = "SELECT 1 FROM guild_expedition_run WHERE guild_id=? AND stage_hash=? AND settled=0 LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, guildId);
+      ps.setInt(2, stageHash);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
   }
 
   public static long recordBossDamage(
@@ -182,50 +205,60 @@ public final class GuildExpeditionService {
     }
   }
 
+  // 仅供受信任服务端内部定时结算与既有回归夹具调用；协议入口必须调用带 actorCharacterId 的 4 参数重载。
   public static DiamondSplitResult settleAndDistributeDiamonds(
       P12WaveStateDao dao, long runId, long diamondPool) {
     if (dao == null || runId <= 0L || diamondPool < 0L) {
       throw new BusinessRejectionException("Invalid diamond split request");
     }
-    return dao.runAtomic(true, conn -> settleAtomic(conn, runId, diamondPool));
+    return dao.runAtomic(true, conn -> settleAtomic(conn, runId, diamondPool, null));
   }
 
-  private static DiamondSplitResult settleAtomic(Connection conn, long runId, long diamondPool)
-      throws SQLException {
+  public static DiamondSplitResult settleAndDistributeDiamonds(
+      P12WaveStateDao dao, long runId, long diamondPool, int actorCharacterId) {
+    if (dao == null || runId <= 0L || diamondPool < 0L || actorCharacterId <= 0) {
+      throw new BusinessRejectionException("Invalid diamond split request");
+    }
+    return dao.runAtomic(true, conn -> settleAtomic(conn, runId, diamondPool, actorCharacterId));
+  }
+
+  private static DiamondSplitResult settleAtomic(
+      Connection conn, long runId, long diamondPool, Integer actorCharacterId) throws SQLException {
     ensureSchema(conn);
+    int guildId;
+    int stageHash;
     try (PreparedStatement ps = conn.prepareStatement(
-        "SELECT state, boss_remaining_hp, settled FROM guild_expedition_run WHERE run_id=?")) {
+        "SELECT guild_id, stage_hash, state, boss_remaining_hp, settled "
+            + "FROM guild_expedition_run WHERE run_id=?")) {
       ps.setLong(1, runId);
       try (ResultSet rs = ps.executeQuery()) {
         if (!rs.next()) {
           throw new BusinessRejectionException("Expedition not found: " + runId);
         }
-        String state = rs.getString(1);
-        long bossRemainingHp = rs.getLong(2);
-        int settled = rs.getInt(3);
+        guildId = rs.getInt(1);
+        stageHash = rs.getInt(2);
+        String state = rs.getString(3);
+        long bossRemainingHp = rs.getLong(4);
+        int settled = rs.getInt(5);
         if (settled != 0 || !"BOSS_DEFEATED".equals(state) || bossRemainingHp != 0L) {
           throw new BusinessRejectionException(
               "Expedition not eligible for settlement: " + runId);
         }
       }
     }
-    List<MemberShare> raw = loadRawContributions(conn, runId);
+    if (actorCharacterId != null) {
+      requireGuildOfficer(conn, guildId, actorCharacterId);
+    }
+    long now = System.currentTimeMillis();
+    String weekKey = RaidInstanceService.weekKey(Instant.ofEpochMilli(now));
+    List<MemberShare> raw = loadRawContributions(conn, runId, guildId, stageHash, weekKey);
     long totalDamage = raw.stream().mapToLong(MemberShare::damageDealt).sum();
     if (raw.isEmpty() || totalDamage <= 0L) {
       throw new BusinessRejectionException("No damage contributors to split diamonds");
     }
     List<MemberShare> shares = computeHamiltonSplit(raw, totalDamage, diamondPool);
-    long now = System.currentTimeMillis();
     for (MemberShare share : shares) {
-      try (PreparedStatement up = conn.prepareStatement(
-          "UPDATE guild_expedition_contrib SET diamonds_awarded=?, updated_at=? WHERE run_id=? AND character_id=?")) {
-        up.setLong(1, share.diamonds());
-        up.setLong(2, now);
-        up.setLong(3, runId);
-        up.setInt(4, share.characterId());
-        up.executeUpdate();
-      }
-      creditExpeditionWallet(conn, share.characterId(), share.diamonds(), now);
+      awardMemberShare(conn, runId, guildId, stageHash, weekKey, share, now);
     }
     try (PreparedStatement up = conn.prepareStatement(
         "UPDATE guild_expedition_run SET state='CLEARED', diamond_pool=?, settled=1, completed_at=? WHERE run_id=?")) {
@@ -235,6 +268,64 @@ public final class GuildExpeditionService {
       up.executeUpdate();
     }
     return new DiamondSplitResult(runId, diamondPool, totalDamage, shares);
+  }
+
+  private static void requireGuildOfficer(Connection conn, int guildId, int actorCharacterId)
+      throws SQLException {
+    if (!PvpMatchService.hasTable(conn, "guild_member") || !hasGuildMemberGradeColumn(conn)) {
+      throw new BusinessRejectionException("Guild officer authority metadata unavailable");
+    }
+    String sql = "SELECT 1 FROM guild_member "
+        + "WHERE character_id=? AND guild_id=? AND grade IN ('MASTER', 'MANAGER')";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, actorCharacterId);
+      ps.setInt(2, guildId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          throw new BusinessRejectionException(
+              "Character " + actorCharacterId + " lacks officer authority for guild " + guildId);
+        }
+      }
+    }
+  }
+
+  private static boolean hasGuildMemberGradeColumn(Connection conn) throws SQLException {
+    try (Statement stmt = conn.createStatement();
+        ResultSet rs = stmt.executeQuery("PRAGMA table_info(guild_member)")) {
+      while (rs.next()) {
+        if ("grade".equalsIgnoreCase(rs.getString("name"))) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  private static void awardMemberShare(
+      Connection conn, long runId, int guildId, int stageHash, String weekKey,
+      MemberShare share, long now) throws SQLException {
+    try (PreparedStatement up = conn.prepareStatement(
+        "UPDATE guild_expedition_contrib SET diamonds_awarded=?, updated_at=? WHERE run_id=? AND character_id=?")) {
+      up.setLong(1, share.diamonds());
+      up.setLong(2, now);
+      up.setLong(3, runId);
+      up.setInt(4, share.characterId());
+      up.executeUpdate();
+    }
+    if (share.diamonds() > 0L) {
+      String lockSql = "INSERT INTO guild_expedition_claim_lock("
+          + "character_id,stage_hash,week_key,run_id,guild_id,claimed_at) VALUES(?,?,?,?,?,?)";
+      try (PreparedStatement lock = conn.prepareStatement(lockSql)) {
+        lock.setInt(1, share.characterId());
+        lock.setInt(2, stageHash);
+        lock.setString(3, weekKey);
+        lock.setLong(4, runId);
+        lock.setInt(5, guildId);
+        lock.setLong(6, now);
+        lock.executeUpdate();
+      }
+      creditExpeditionWallet(conn, share.characterId(), share.diamonds(), now);
+    }
   }
 
   private static List<MemberShare> computeHamiltonSplit(
@@ -361,13 +452,25 @@ public final class GuildExpeditionService {
     }
   }
 
-  private static List<MemberShare> loadRawContributions(Connection conn, long runId)
+  private static List<MemberShare> loadRawContributions(
+      Connection conn, long runId, int guildId, int stageHash, String weekKey)
       throws SQLException {
+    if (!PvpMatchService.hasTable(conn, "guild_member")) {
+      throw new BusinessRejectionException("Guild membership table unavailable");
+    }
     List<MemberShare> list = new ArrayList<>();
-    String sql = "SELECT character_id, player_name, damage_dealt FROM guild_expedition_contrib "
-        + "WHERE run_id=? AND damage_dealt>0 ORDER BY character_id ASC";
+    String sql = "SELECT c.character_id, c.player_name, c.damage_dealt "
+        + "FROM guild_expedition_contrib c "
+        + "INNER JOIN guild_member gm ON gm.character_id = c.character_id AND gm.guild_id = ? "
+        + "WHERE c.run_id=? AND c.damage_dealt>0 "
+        + "AND NOT EXISTS (SELECT 1 FROM guild_expedition_claim_lock l "
+        + "WHERE l.character_id = c.character_id AND l.stage_hash = ? AND l.week_key = ?) "
+        + "ORDER BY c.character_id ASC";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setLong(1, runId);
+      ps.setInt(1, guildId);
+      ps.setLong(2, runId);
+      ps.setInt(3, stageHash);
+      ps.setString(4, weekKey);
       try (ResultSet rs = ps.executeQuery()) {
         while (rs.next()) {
           list.add(new MemberShare(rs.getInt(1), rs.getString(2), rs.getLong(3), 0L));
