@@ -9,7 +9,10 @@ import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import io.netty.buffer.ByteBuf;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.util.stream.Stream;
 import java.security.MessageDigest;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -95,6 +98,7 @@ public final class PhaseASecurityRegression {
       testImprintingAndAwakening(db);
       testCombatCheatFlags(db);
       testAdminDbConsoleSqli(db);
+      testAdminDbConsoleFileIo(db);
       testSwitchChannelClaimAndBanCheck(db, dbPath);
 
       testAccountSessionExclusivity(dir);
@@ -479,6 +483,93 @@ public final class PhaseASecurityRegression {
     check(AdminDbConsole.execute(db, "SELECT id FROM account WHERE password_hash = 'x' LIMIT 5").startsWith("REJECT"),
         "WHERE password_hash filter rejected");
     check(queryInt(db, "SELECT COUNT(*) FROM account") >= 1, "account table intact after SQLi attempts");
+  }
+
+  private static void testAdminDbConsoleFileIo(Database db) throws Exception {
+    Path workDir = Files.createTempDirectory("admin-db-console-io-");
+    Path realSubdir = Files.createDirectory(workDir.resolve("real-dir"));
+    Path linkSubdir = Files.createSymbolicLink(workDir.resolve("link-dir"), realSubdir);
+    Path sensitiveRead = workDir.resolve("sensitive-read.txt");
+    Path sensitiveWrite = workDir.resolve("sensitive-write.txt");
+    Files.writeString(sensitiveRead, "SELECT id, login FROM account LIMIT 1\n", StandardCharsets.UTF_8);
+    Files.writeString(sensitiveWrite, "SENTINEL_UNTOUCHED", StandardCharsets.UTF_8);
+    try {
+      Path cmd = workDir.resolve("admin_cmd.txt");
+      Path out = workDir.resolve("admin_out.txt");
+
+      // 1. Valid regular command file succeeds, consumes CMD, and writes OUT with 0600 (POSIX).
+      Files.writeString(cmd, "\ufeffSELECT id, login FROM account WHERE login = 'alice' LIMIT 5", StandardCharsets.UTF_8);
+      check(AdminDbConsole.processCommandFile(db, cmd, out), "valid regular CMD file processed");
+      check(Files.notExists(cmd, LinkOption.NOFOLLOW_LINKS), "valid regular CMD consumed");
+      String outText = Files.readString(out, StandardCharsets.UTF_8);
+      check(outText.contains("login=alice") && outText.contains("OK rows=1"), "valid CMD produced expected output");
+      if (out.getFileSystem().supportedFileAttributeViews().contains("posix")) {
+        String perms = PosixFilePermissions.toString(Files.getPosixFilePermissions(out, LinkOption.NOFOLLOW_LINKS));
+        check("rw-------".equals(perms), "OUT file created with 0600 POSIX permissions, got " + perms);
+      }
+
+      // 2. Boundary size (exact 64 KiB) is accepted.
+      String baseQuery = "SELECT id, login FROM account WHERE login = 'alice' LIMIT 5";
+      String exactMax = baseQuery + " ".repeat(AdminDbConsole.MAX_CMD_BYTES - baseQuery.length());
+      Files.writeString(cmd, exactMax, StandardCharsets.UTF_8);
+      check(Files.size(cmd) == AdminDbConsole.MAX_CMD_BYTES, "exact 64 KiB CMD prepared");
+      check(AdminDbConsole.processCommandFile(db, cmd, out), "exact 64 KiB CMD accepted");
+      check(Files.notExists(cmd, LinkOption.NOFOLLOW_LINKS), "exact 64 KiB CMD consumed");
+
+      // 3. Oversized CMD (> 64 KiB) is rejected and safely cleaned up without modifying OUT.
+      Files.deleteIfExists(out);
+      String oversized = "SELECT id FROM account LIMIT 1" + " ".repeat(AdminDbConsole.MAX_CMD_BYTES);
+      Files.writeString(cmd, oversized, StandardCharsets.UTF_8);
+      check(Files.size(cmd) > AdminDbConsole.MAX_CMD_BYTES, "oversized CMD prepared");
+      check(!AdminDbConsole.processCommandFile(db, cmd, out), "oversized CMD (>64 KiB) rejected");
+      check(Files.notExists(cmd, LinkOption.NOFOLLOW_LINKS), "oversized CMD safely cleaned up");
+      check(Files.notExists(out, LinkOption.NOFOLLOW_LINKS), "OUT not created for oversized CMD");
+
+      // 4. Symlink CMD is rejected without tampering with target or writing OUT.
+      Path symlinkCmd = Files.createSymbolicLink(workDir.resolve("cmd_link.txt"), sensitiveRead);
+      check(!AdminDbConsole.processCommandFile(db, symlinkCmd, out), "symlink CMD rejected");
+      check(Files.isSymbolicLink(symlinkCmd), "symlink CMD left untouched");
+      check(Files.notExists(out, LinkOption.NOFOLLOW_LINKS), "OUT not created for symlink CMD");
+      check("SELECT id, login FROM account LIMIT 1\n".equals(Files.readString(sensitiveRead, StandardCharsets.UTF_8)),
+          "symlink CMD target untouched");
+
+      // 5. Symlink OUT (existing target & dangling target) is rejected with zero target tampering.
+      Path symlinkOut = Files.createSymbolicLink(workDir.resolve("out_link.txt"), sensitiveWrite);
+      Files.writeString(cmd, baseQuery, StandardCharsets.UTF_8);
+      check(!AdminDbConsole.processCommandFile(db, cmd, symlinkOut), "symlink OUT rejected");
+      check("SENTINEL_UNTOUCHED".equals(Files.readString(sensitiveWrite, StandardCharsets.UTF_8)),
+          "symlink OUT target untouched");
+      check(Files.isSymbolicLink(symlinkOut), "symlink OUT preserved");
+
+      Path danglingTarget = workDir.resolve("dangling-secret.txt");
+      Path danglingOut = Files.createSymbolicLink(workDir.resolve("dangling_out.txt"), danglingTarget);
+      Files.writeString(cmd, baseQuery, StandardCharsets.UTF_8);
+      check(!AdminDbConsole.processCommandFile(db, cmd, danglingOut), "dangling symlink OUT rejected");
+      check(Files.notExists(danglingTarget, LinkOption.NOFOLLOW_LINKS), "dangling symlink target not created");
+
+      // 6. Symlink parent directory for CMD or OUT is rejected.
+      Path linkedDirCmd = linkSubdir.resolve("admin_cmd.txt");
+      Path linkedDirOut = linkSubdir.resolve("admin_out.txt");
+      Files.writeString(realSubdir.resolve("admin_cmd.txt"), baseQuery, StandardCharsets.UTF_8);
+      check(!AdminDbConsole.processCommandFile(db, linkedDirCmd, out), "symlink parent CMD rejected");
+      Files.writeString(cmd, baseQuery, StandardCharsets.UTF_8);
+      check(!AdminDbConsole.processCommandFile(db, cmd, linkedDirOut), "symlink parent OUT rejected");
+      check(Files.notExists(realSubdir.resolve("admin_out.txt"), LinkOption.NOFOLLOW_LINKS),
+          "symlink parent OUT target not created");
+
+      // 7. Verify no leaked temporary output files remain.
+      try (Stream<Path> entries = Files.list(workDir)) {
+        long tempCount = entries.filter(p -> p.getFileName().toString().startsWith(".admin_out_")).count();
+        check(tempCount == 0, "no leaked .admin_out_ temp files");
+      }
+    } finally {
+      try (Stream<Path> walk = Files.walk(workDir)) {
+        List<Path> paths = walk.sorted((a, b) -> b.compareTo(a)).toList();
+        for (Path p : paths) {
+          Files.deleteIfExists(p);
+        }
+      }
+    }
   }
 
   private static void testP12EntitlementSecurity() throws Exception {
