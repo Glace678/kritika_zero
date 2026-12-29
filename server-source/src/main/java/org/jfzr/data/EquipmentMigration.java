@@ -6,23 +6,17 @@
 
 package org.jfzr.data;
 
-import java.io.ByteArrayInputStream;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
 import java.nio.file.Path;
-import java.security.MessageDigest;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
-import javax.xml.stream.XMLInputFactory;
-import javax.xml.stream.XMLStreamReader;
 import org.jfzr.data.dao.EquipmentDao;
 
 public final class EquipmentMigration {
@@ -47,7 +41,7 @@ public final class EquipmentMigration {
           resourceRoot != null && !resourceRoot.isBlank()
               ? Path.of(resourceRoot).toAbsolutePath().normalize()
               : database.file().getParent().resolve("../../Resource").normalize();
-      importLevelFactors(connection, path.resolve("Common/Database/ItemStatusByLevel.xml"));
+      EquipmentLevelFactors.apply(connection, path.resolve("Common/Database/ItemStatusByLevel.xml"));
       if (hasColumn(connection, "ClassInfo", "DefaultEquipment_key")) {
         importClassDefaults(connection);
       }
@@ -140,112 +134,6 @@ public final class EquipmentMigration {
       append.setString(7, key.slot());
       append.addBatch();
     }
-  }
-
-  private static void importLevelFactors(Connection connection, Path sourcePath) throws Exception {
-    if (!Files.isRegularFile(sourcePath)) {
-      return;
-    }
-    if (unchangedLevelFactors(connection, sourcePath)) {
-      return;
-    }
-    // Always publish the digest of the exact buffer read by the XML parser, even if an editor replaced it.
-    byte[] document = Files.readAllBytes(sourcePath);
-    String digest = "sha256:" + HexFormat.of().formatHex(
-        MessageDigest.getInstance("SHA-256").digest(document));
-    // Both the old source projection and its receipt remain intact if parsing or any SQL operation fails.
-    try (var remove = connection.prepareStatement(
-        "DELETE FROM equipment_level_status WHERE source='ItemStatusByLevel.xml'")) {
-      remove.executeUpdate();
-    }
-    writeLevelFactors(connection, document);
-    try (var receipt = connection.prepareStatement(
-        "INSERT INTO equipment_meta(key,value) VALUES('level-factor-source',?)"
-            + " ON CONFLICT(key) DO UPDATE SET value=excluded.value")) {
-      receipt.setString(1, digest);
-      receipt.executeUpdate();
-    }
-  }
-
-  private static boolean unchangedLevelFactors(Connection connection, Path source) throws Exception {
-    String prior;
-    try (var query = connection.prepareStatement(
-            "SELECT value FROM equipment_meta WHERE key='level-factor-source'");
-        var row = query.executeQuery()) {
-      if (!row.next()) {
-        return false;
-      }
-      prior = row.getString(1);
-    }
-    if (!prior.startsWith("sha256:")) {
-      return false;
-    }
-
-    var digest = MessageDigest.getInstance("SHA-256");
-    byte[] block = new byte[64 * 1024];
-    try (var input = Files.newInputStream(source)) {
-      for (int count; (count = input.read(block)) != -1; ) {
-        digest.update(block, 0, count);
-      }
-    }
-    return prior.equals("sha256:" + HexFormat.of().formatHex(digest.digest()));
-  }
-
-  private static void writeLevelFactors(Connection connection, byte[] document) throws Exception {
-    XMLInputFactory xml = XMLInputFactory.newFactory();
-    xml.setProperty("javax.xml.stream.supportDTD", false);
-    xml.setProperty("javax.xml.stream.isSupportingExternalEntities", false);
-    String upsert = "INSERT INTO equipment_level_status(level,status_key,factor,source)"
-        + " VALUES(?,?,?,'ItemStatusByLevel.xml') ON CONFLICT(level,status_key)"
-        + " DO UPDATE SET factor=excluded.factor WHERE equipment_level_status.source=excluded.source";
-    try (var input = new ByteArrayInputStream(document);
-        var insert = connection.prepareStatement(upsert)) {
-      XMLStreamReader reader = xml.createXMLStreamReader(input);
-      try {
-        if (addLevelFactors(reader, insert) == 0) {
-          throw new javax.xml.stream.XMLStreamException("No equipment level factors in source");
-        }
-      } finally {
-        reader.close();
-      }
-      insert.executeBatch();
-    }
-  }
-
-  private static int addLevelFactors(XMLStreamReader reader, PreparedStatement insert) throws Exception {
-    int level = 0;
-    String status = null;
-    int count = 0;
-    while (reader.hasNext()) {
-      if (reader.next() != javax.xml.stream.XMLStreamConstants.START_ELEMENT) {
-        continue;
-      }
-      String name = reader.getLocalName();
-      String type = reader.getAttributeValue(null, "type");
-      String value = reader.getAttributeValue(null, "value");
-      if ("key".equals(name) && "int".equals(type)) {
-        level = Integer.parseInt(value);
-        status = null;
-      } else if ("key".equals(name) && "wstring".equals(type)) {
-        status = value;
-      } else if ("value".equals(name) && ("float".equals(type) || "int".equals(type))) {
-        if (level <= 0 || status == null) {
-          throw new javax.xml.stream.XMLStreamException("Equipment factor has no level/status key");
-        }
-        insert.setInt(1, level);
-        insert.setString(2, status);
-        // Every signed 32-bit integer has an exact double representation; do not truncate fractions.
-        double factor = "int".equals(type) ? Integer.parseInt(value) : Double.parseDouble(value);
-        if (!Double.isFinite(factor)) {
-          throw new javax.xml.stream.XMLStreamException("Non-finite equipment factor for " + status);
-        }
-        insert.setDouble(3, factor);
-        insert.addBatch();
-        count++;
-        status = null;
-      }
-    }
-    return count;
   }
 
   private static boolean exists(Connection connection, String tableName) throws Exception {
