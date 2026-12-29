@@ -245,15 +245,13 @@ public final class P12ContentCatalogDao {
     try (PreparedStatement statement = connection.prepareStatement(selectSql)) {
       statement.setInt(1, level);
       try (ResultSet rows = statement.executeQuery()) {
-        if (rows.next()) {
-          long parsed = parseExpRangeLower(rows.getString(1));
-          if (parsed > 0L) {
-            return OptionalLong.of(parsed);
-          }
+        if (!rows.next()) {
+          return OptionalLong.empty();
         }
+        long parsed = parseExpRangeLower(rows.getString(1));
+        return parsed > 0L ? OptionalLong.of(parsed) : OptionalLong.empty();
       }
     }
-    return OptionalLong.empty();
   }
 
   private static long parseExpRangeLower(String raw) {

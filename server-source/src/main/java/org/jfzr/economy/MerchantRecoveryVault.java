@@ -117,22 +117,26 @@ public final class MerchantRecoveryVault {
       if (!exists(connection)) {
         return List.of();
       }
-      var out = new ArrayList<Offer>();
-      try (var read = connection.prepareStatement("""
-          SELECT v.ticket,m.vendor,v.item_id,v.enhance_level,m.price
-          FROM p14_salvage_recovery v JOIN p14_merchant_recovery m USING(ticket)
-          WHERE v.character_id=? ORDER BY v.ticket DESC LIMIT 64
-          """)) {
-        read.setLong(1, authorizedOwner);
-        try (var rows = read.executeQuery()) {
-          while (rows.next()) {
-            out.add(new Offer(
-                rows.getLong(1), rows.getString(2), rows.getString(3), rows.getInt(4), rows.getLong(5)));
-          }
+      return offers(connection, authorizedOwner);
+    }
+  }
+
+  private static List<Offer> offers(Connection connection, long owner) throws SQLException {
+    var out = new ArrayList<Offer>();
+    try (var read = connection.prepareStatement("""
+        SELECT v.ticket,m.vendor,v.item_id,v.enhance_level,m.price
+        FROM p14_salvage_recovery v JOIN p14_merchant_recovery m USING(ticket)
+        WHERE v.character_id=? ORDER BY v.ticket DESC LIMIT 64
+        """)) {
+      read.setLong(1, owner);
+      try (var rows = read.executeQuery()) {
+        while (rows.next()) {
+          out.add(new Offer(
+              rows.getLong(1), rows.getString(2), rows.getString(3), rows.getInt(4), rows.getLong(5)));
         }
       }
-      return List.copyOf(out);
     }
+    return List.copyOf(out);
   }
 
   public BuyBackService.Restored restore(long authorizedOwner, long ticket) throws Exception {
