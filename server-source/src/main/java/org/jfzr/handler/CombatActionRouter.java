@@ -7,6 +7,8 @@ package org.jfzr.handler;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.WeakHashMap;
+import org.jfzr.combat.HitFeedbackValidator;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.game.GameContext;
 import org.jfzr.game.MonsterExperienceSync;
@@ -207,41 +209,135 @@ public final class CombatActionRouter {
       PROJECTILE_HIT_HEADER_BYTES
           + MAX_HITS_PER_PACKET * PROJECTILE_HIT_ENTRY_BYTES
           + PROJECTILE_HIT_TAIL_BYTES;
+  private static final WeakHashMap<Session, HitFeedbackValidator> SESSION_HIT_GUARDS = new WeakHashMap<>();
 
   public static byte[] capProjectileHitBody(byte[] body) {
-    if (body == null || body.length < 12) {
-      return body;
-    }
-    if (StageCombatState.readU32Static(body, 0) != PROJECTILE_HIT_MAGIC) {
+    if (body == null || body.length < 12 || StageCombatState.readU32Static(body, 0) != PROJECTILE_HIT_MAGIC) {
       return body;
     }
     long claimedHits = Integer.toUnsignedLong(StageCombatState.readU32Static(body, 4));
-    int availableHits =
-        Math.max(
-            0,
-            (body.length - PROJECTILE_HIT_HEADER_BYTES - PROJECTILE_HIT_TAIL_BYTES)
-                / PROJECTILE_HIT_ENTRY_BYTES);
+    int availableHits = Math.max(0, (body.length - PROJECTILE_HIT_HEADER_BYTES - PROJECTILE_HIT_TAIL_BYTES) / PROJECTILE_HIT_ENTRY_BYTES);
+    int inspectHits = (int) Math.min(Math.min(claimedHits, MAX_HITS_PER_PACKET), availableHits);
+    if (inspectHits > 1) {
+      byte[] deduped = dedupProjectileHitEntries(body, claimedHits, availableHits, inspectHits);
+      if (deduped != null) {
+        return deduped;
+      }
+    }
     if (claimedHits <= MAX_HITS_PER_PACKET && availableHits <= MAX_HITS_PER_PACKET) {
       return body;
     }
     int cappedHits = (int) Math.min(claimedHits, MAX_HITS_PER_PACKET);
     int cappedLength = Math.min(body.length, PROJECTILE_HIT_MAX_BYTES);
-    log.warn(
-        "[combat] 0xA6B8 单包命中条数超限 claimed={} available={} max={} len={} → 裁剪至 {} 条/{}B",
-        new Object[] {
-          claimedHits, availableHits, MAX_HITS_PER_PACKET, body.length, cappedHits, cappedLength
-        });
+    log.warn("[combat] 0xA6B8 单包命中条数超限 claimed={} available={} max={} len={} → 裁剪至 {} 条/{}B",
+        new Object[] {claimedHits, availableHits, MAX_HITS_PER_PACKET, body.length, cappedHits, cappedLength});
     byte[] trimmed = Arrays.copyOf(body, cappedLength);
-    trimmed[4] = (byte) (cappedHits & 0xFF);
-    trimmed[5] = (byte) ((cappedHits >>> 8) & 0xFF);
-    trimmed[6] = (byte) ((cappedHits >>> 16) & 0xFF);
-    trimmed[7] = (byte) ((cappedHits >>> 24) & 0xFF);
+    writeU32(trimmed, 4, cappedHits);
     return trimmed;
   }
 
+  public static byte[] filterProjectileHitRate(Session session, byte[] body, long nowNanos) {
+    if (session == null || body == null || body.length < 12
+        || StageCombatState.readU32Static(body, 0) != PROJECTILE_HIT_MAGIC) {
+      return body;
+    }
+    long claimedHits = Integer.toUnsignedLong(StageCombatState.readU32Static(body, 4));
+    int availableHits = Math.max(0, (body.length - PROJECTILE_HIT_HEADER_BYTES - PROJECTILE_HIT_TAIL_BYTES) / PROJECTILE_HIT_ENTRY_BYTES);
+    int inspectHits = (int) Math.min(Math.min(claimedHits, MAX_HITS_PER_PACKET), availableHits);
+    if (inspectHits <= 0) {
+      return body;
+    }
+    HitFeedbackValidator guard;
+    synchronized (SESSION_HIT_GUARDS) {
+      guard = SESSION_HIT_GUARDS.computeIfAbsent(session, ignored -> new HitFeedbackValidator());
+    }
+    boolean[] keep = new boolean[inspectHits];
+    int keptHits = 0;
+    for (int i = 0; i < inspectHits; i++) {
+      int hitOffset = PROJECTILE_HIT_HEADER_BYTES + i * PROJECTILE_HIT_ENTRY_BYTES;
+      int targetSerial = StageCombatState.readU32Static(body, hitOffset + 8);
+      int attackerSerial = StageCombatState.readU32Static(body, hitOffset + 12);
+      if ((targetSerial == 0 && attackerSerial == 0) || guard.claimPair(attackerSerial, targetSerial, nowNanos)) {
+        keep[i] = true;
+        keptHits++;
+      }
+    }
+    if (keptHits == inspectHits) {
+      return body;
+    }
+    log.warn("[combat] 0xA6B8 会话同目标高频命中过滤 hits={} → 保留 {} 条", new Object[] {inspectHits, keptHits});
+    return repackProjectileHits(body, inspectHits, keep, keptHits);
+  }
+
+  private static byte[] dedupProjectileHitEntries(byte[] body, long claimedHits, int availableHits, int inspectHits) {
+    long[] seenPairs = new long[inspectHits];
+    boolean[] keep = new boolean[inspectHits];
+    int seenCount = 0;
+    int keptHits = 0;
+    for (int i = 0; i < inspectHits; i++) {
+      int hitOffset = PROJECTILE_HIT_HEADER_BYTES + i * PROJECTILE_HIT_ENTRY_BYTES;
+      int targetSerial = StageCombatState.readU32Static(body, hitOffset + 8);
+      int attackerSerial = StageCombatState.readU32Static(body, hitOffset + 12);
+      if (targetSerial == 0 && attackerSerial == 0) {
+        keep[i] = true;
+        keptHits++;
+        continue;
+      }
+      long pairKey = (((long) attackerSerial) << 32) | (targetSerial & 0xFFFFFFFFL);
+      if (!containsLong(seenPairs, seenCount, pairKey)) {
+        seenPairs[seenCount++] = pairKey;
+        keep[i] = true;
+        keptHits++;
+      }
+    }
+    if (keptHits == inspectHits) {
+      return null;
+    }
+    byte[] repacked = repackProjectileHits(body, inspectHits, keep, keptHits);
+    log.warn("[combat] 0xA6B8 单包同目标去重 claimed={} available={} → 保留 {} 条/{}B",
+        new Object[] {claimedHits, availableHits, keptHits, repacked.length});
+    return repacked;
+  }
+
+  private static boolean containsLong(long[] values, int count, long target) {
+    for (int i = 0; i < count; i++) {
+      if (values[i] == target) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static byte[] repackProjectileHits(byte[] body, int inspectHits, boolean[] keep, int keptHits) {
+    byte[] out = new byte[PROJECTILE_HIT_HEADER_BYTES + keptHits * PROJECTILE_HIT_ENTRY_BYTES + PROJECTILE_HIT_TAIL_BYTES];
+    System.arraycopy(body, 0, out, 0, 4);
+    writeU32(out, 4, keptHits);
+    int dstOffset = PROJECTILE_HIT_HEADER_BYTES;
+    for (int i = 0; i < inspectHits; i++) {
+      if (keep[i]) {
+        System.arraycopy(body, PROJECTILE_HIT_HEADER_BYTES + i * PROJECTILE_HIT_ENTRY_BYTES, out, dstOffset, PROJECTILE_HIT_ENTRY_BYTES);
+        dstOffset += PROJECTILE_HIT_ENTRY_BYTES;
+      }
+    }
+    System.arraycopy(body, body.length - PROJECTILE_HIT_TAIL_BYTES, out, dstOffset, PROJECTILE_HIT_TAIL_BYTES);
+    return out;
+  }
+
+  private static void writeU32(byte[] out, int offset, int value) {
+    out[offset] = (byte) (value & 0xFF);
+    out[offset + 1] = (byte) ((value >>> 8) & 0xFF);
+    out[offset + 2] = (byte) ((value >>> 16) & 0xFF);
+    out[offset + 3] = (byte) ((value >>> 24) & 0xFF);
+  }
+
   static void onProjectileHit(GameHandler game, Session clientSession, Packet packet) {
+    byte[] payload = filterProjectileHitRate(clientSession, capProjectileHitBody(packet.body()), System.nanoTime());
+    if (payload != null && payload.length >= PROJECTILE_HIT_HEADER_BYTES
+        && StageCombatState.readU32Static(payload, 0) == PROJECTILE_HIT_MAGIC
+        && StageCombatState.readU32Static(payload, 4) == 0) {
+      return;
+    }
     org.jfzr.combat.CombatFeedbackSync.start(game.ctx, clientSession);
-    byte[] payload = capProjectileHitBody(packet.body());
     int onHitReport =
         clientSession
             .stageRoom()

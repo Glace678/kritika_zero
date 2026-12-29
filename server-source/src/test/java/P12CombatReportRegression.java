@@ -358,6 +358,79 @@ public final class P12CombatReportRegression {
     check(CombatActionRouter.capProjectileHitBody(null) == null, "null body unchanged");
   }
 
+  private static byte[] projectileHitBodyWithEntries(int attackerSerial, int[] targetSerials) {
+    byte[] body = projectileHitBody(targetSerials.length, targetSerials.length);
+    for (int i = 0; i < targetSerials.length; i++) {
+      int hitOffset = 8 + i * 109;
+      body[hitOffset] = (byte) (i + 1);
+      put32(body, hitOffset + 8, targetSerials[i]);
+      put32(body, hitOffset + 12, attackerSerial);
+    }
+    body[body.length - 3] = 0x11;
+    body[body.length - 2] = 0x22;
+    body[body.length - 1] = 0x33;
+    return body;
+  }
+
+  private static void verifyProjectileHitDedupAndRateLimit() {
+    int[] dupTargets = new int[CombatActionRouter.MAX_HITS_PER_PACKET];
+    for (int i = 0; i < dupTargets.length; i++) {
+      dupTargets[i] = 2001;
+    }
+    byte[] dup32 = projectileHitBodyWithEntries(1001, dupTargets);
+    byte[] deduped = CombatActionRouter.capProjectileHitBody(dup32);
+    check(deduped != dup32, "32 duplicate same-target hits repacked");
+    check(StageCombatState.readU32Static(deduped, 0) == 960267203, "dedup preserves magic");
+    check(StageCombatState.readU32Static(deduped, 4) == 1, "32 duplicate hits compressed to 1");
+    check(deduped.length == 8 + 109 + 3, "deduped single-hit length is 120");
+    check(StageCombatState.readU32Static(deduped, 8 + 8) == 2001, "dedup preserves targetSerial");
+    check(StageCombatState.readU32Static(deduped, 8 + 12) == 1001, "dedup preserves attackerSerial");
+    check(deduped[8] == 1, "dedup keeps first occurrence entry");
+    check(
+        deduped[117] == 0x11 && deduped[118] == 0x22 && deduped[119] == 0x33,
+        "dedup preserves 3-byte tail");
+
+    int[] aoeTargets = new int[16];
+    for (int i = 0; i < aoeTargets.length; i++) {
+      aoeTargets[i] = 2001 + i;
+    }
+    byte[] aoe16 = projectileHitBodyWithEntries(1001, aoeTargets);
+    check(
+        CombatActionRouter.capProjectileHitBody(aoe16) == aoe16,
+        "16 distinct-target AOE hits pass through unchanged");
+
+    Session sessionA = new Session("p12-rate-a", null, Stage.GAME);
+    Session sessionB = new Session("p12-rate-b", null, Stage.GAME);
+    byte[] hit2001 = projectileHitBodyWithEntries(1001, new int[] {2001});
+    byte[] hit2002 = projectileHitBodyWithEntries(1001, new int[] {2002});
+    byte[] mixed = projectileHitBodyWithEntries(1001, new int[] {2001, 2003});
+    long t0 = 1_000_000_000L;
+    long withinWindow = t0 + HitFeedbackValidator.BASIC_MIN_INTERVAL_NANOS - 1L;
+    long afterWindow = t0 + HitFeedbackValidator.BASIC_MIN_INTERVAL_NANOS;
+
+    check(
+        CombatActionRouter.filterProjectileHitRate(sessionA, hit2001, t0) == hit2001,
+        "first hit on target passes rate guard unchanged");
+    byte[] throttled = CombatActionRouter.filterProjectileHitRate(sessionA, hit2001, withinWindow);
+    check(StageCombatState.readU32Static(throttled, 4) == 0, "in-window replay filtered to 0 hits");
+    check(throttled.length == 11, "all-filtered payload shrinks to header + tail");
+    check(
+        CombatActionRouter.filterProjectileHitRate(sessionA, hit2002, withinWindow) == hit2002,
+        "distinct target in same window passes rate guard");
+
+    byte[] partial = CombatActionRouter.filterProjectileHitRate(sessionA, mixed, withinWindow);
+    check(StageCombatState.readU32Static(partial, 4) == 1, "mixed packet keeps unthrottled target");
+    check(partial.length == 120, "mixed packet repacks to 120 bytes");
+    check(StageCombatState.readU32Static(partial, 8 + 8) == 2003, "mixed packet retains target 2003");
+
+    check(
+        CombatActionRouter.filterProjectileHitRate(sessionA, hit2001, afterWindow) == hit2001,
+        "after window expires same target passes rate guard");
+    check(
+        CombatActionRouter.filterProjectileHitRate(sessionB, hit2001, withinWindow) == hit2001,
+        "independent session unaffected by sessionA rate window");
+  }
+
   private static void verifyBasicToughnessBurstDedup() {
     var policy = new ToughnessEngine.Policy(true, 1.15, .45, .3, .2, 1500, 1000);
     var engine = ToughnessEngine.fixture(policy, 101, 500, false, Map.of());
@@ -555,6 +628,7 @@ public final class P12CombatReportRegression {
     verifyCrossSessionRiskPersistenceAndRemoteIp();
     verifyCombatActionRouterLocksAuthoritativeHpMp();
     verifyProjectileHitCap();
+    verifyProjectileHitDedupAndRateLimit();
     verifyBasicToughnessBurstDedup();
 
     System.out.println("{\"assertions\":" + checks + "}");
