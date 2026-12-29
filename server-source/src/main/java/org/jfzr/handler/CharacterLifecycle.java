@@ -176,6 +176,15 @@ final class CharacterLifecycle {
       game.ctx.sendPacket(clientSession, new Packet(1230, CreateReplyBuilder.buildNg(6)));
       return -1;
     }
+    String classCode = game.ctx.classCodeOf(classType);
+    if (!isCreatableBaseClass(game, classType, classCode)) {
+      log.warn(
+          "[Game]   创建被拒：非法或不可初始创建的职业 ClassType={} ({})",
+          classType,
+          classCode);
+      game.ctx.sendPacket(clientSession, new Packet(1230, CreateReplyBuilder.buildNg(6)));
+      return -1;
+    }
     int nextFreeSlot = game.ctx.characters().nextFreeSlot(loginName);
     if (nextFreeSlot < 0) {
       log.warn("[Game]   \u521b\u5efa\u88ab\u62d2\uff1a\u65e0\u7a7a\u95f2\u69fd\u4f4d");
@@ -183,6 +192,31 @@ final class CharacterLifecycle {
       return -1;
     }
     return nextFreeSlot;
+  }
+
+  private static boolean isCreatableBaseClass(
+      GameHandler game, int classType, String classCode) {
+    if (classCode == null || classCode.isBlank() || "UNKNOWN".equals(classCode)) {
+      return false;
+    }
+    String sql =
+        "SELECT 1 FROM ClassInfo WHERE CAST(ClassType AS INTEGER) = ? AND Id = ?"
+            + " AND lower(trim(COALESCE(IsCreateableClass, ''))) IN ('true', '1') LIMIT 1";
+    try (var connection = game.ctx.database().open();
+        var query = connection.prepareStatement(sql)) {
+      query.setInt(1, classType);
+      query.setString(2, classCode);
+      try (var rows = query.executeQuery()) {
+        return rows.next();
+      }
+    } catch (Exception failure) {
+      log.warn(
+          "[Game]   创建被拒：校验 ClassInfo 可创建职业失败 ClassType={} ({}): {}",
+          classType,
+          classCode,
+          failure.toString());
+      return false;
+    }
   }
 
   static void onDeletePlayer(GameHandler game, Session clientSession, Packet packet) {
