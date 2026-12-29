@@ -319,6 +319,10 @@ final class BankItemTransfers {
     if (destExisting == null) {
       return insertWithdrawnItem(connection, characterId, src, toTab, toSlot, count);
     }
+    String expireTime = destExisting.expireTime();
+    if (expireTime != null && !expireTime.isBlank()) {
+      throw new IllegalArgumentException("Destination bag slot occupied");
+    }
     FeatureDb.InvRow destBag = destExisting.bag();
     if (hasBankStatus(connection, src.id()) || hasEquipmentStatus(connection, destBag.id())) {
       throw new IllegalArgumentException("Destination bag slot occupied");
