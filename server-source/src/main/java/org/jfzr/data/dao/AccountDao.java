@@ -49,6 +49,17 @@ public final class AccountDao {
     }
   }
 
+  public Account findByLogin(String login) {
+    if (login == null || login.isBlank()) {
+      return null;
+    }
+    try (Connection connection = db.open()) {
+      return findByLogin(connection, login);
+    } catch (Exception failure) {
+      throw new IllegalStateException("Account lookup failed", failure);
+    }
+  }
+
   private static Account findByLogin(Connection connection, String login)
       throws java.sql.SQLException {
     try (PreparedStatement select =

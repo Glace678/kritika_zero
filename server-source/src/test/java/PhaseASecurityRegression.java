@@ -14,12 +14,16 @@ import java.sql.Statement;
 import java.util.Base64;
 import java.util.HexFormat;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import org.jfzr.balance.SoloBalance;
+import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.AccountDao;
+import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.feature.AdminDbConsole;
 import org.jfzr.feature.P12CombatStageService;
@@ -28,9 +32,12 @@ import org.jfzr.feature.Phase8GameplayRouter;
 import org.jfzr.handler.GatewayHandler;
 import org.jfzr.launcher.LauncherAccounts;
 import org.jfzr.launcher.LauncherApi;
+import org.jfzr.protocol.LoginBusinessFrames;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.session.Session;
+import org.jfzr.session.Stage;
 
 public final class PhaseASecurityRegression {
   private static int assertions;
@@ -71,6 +78,7 @@ public final class PhaseASecurityRegression {
       testImprintingAndAwakening(db);
       testCombatCheatFlags(db);
       testAdminDbConsoleSqli(db);
+      testSwitchChannelClaimAndBanCheck(db, dbPath);
     } finally {
       Files.deleteIfExists(dbPath);
       Files.deleteIfExists(Path.of(dbPath + "-wal"));
@@ -111,6 +119,9 @@ public final class PhaseASecurityRegression {
       st.execute("CREATE TABLE p12_lucky_config(round_id INTEGER PRIMARY KEY,"
           + " min_number INTEGER, max_number INTEGER, draw_cost_gold INTEGER, active INTEGER)");
       st.execute("CREATE TABLE p12_gm_privilege(account_login TEXT PRIMARY KEY, gm_level INTEGER)");
+      st.execute("CREATE TABLE login_protocol_config(key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+      st.execute("INSERT INTO login_protocol_config(key,value) VALUES('default.channel.id','CH_01')");
+      st.execute("INSERT INTO login_protocol_config(key,value) VALUES('gateway.channel.id','GW_01')");
     }
   }
 
@@ -636,6 +647,87 @@ public final class PhaseASecurityRegression {
     }
     check(!hashes.isEmpty(), "test DB has seeded account password hashes");
     return hashes;
+  }
+
+  private static void testSwitchChannelClaimAndBanCheck(Database db, Path dbPath) throws Exception {
+    AccountDao accountDao = new AccountDao(db);
+    check(accountDao.findByLogin(null) == null, "findByLogin returns null for null");
+    check(accountDao.findByLogin("   ") == null, "findByLogin returns null for blank");
+    check(accountDao.findByLogin("no_such_user") == null, "findByLogin does not auto-create");
+    long aliceId = GatewayHandler.lookupExistingAccountId(db, "alice");
+    ServerConfig config =
+        new ServerConfig(
+            "127.0.0.1", 23333, 23332, 23331, dbPath.toString(), "", ServerConfig.FrameMode.FRAMED,
+            4096, "TestWorld", "COMFORTABLE", "127.0.0.1", "INFO", false, 65389, false, false,
+            "13", false, 6, 8, 30, 15, false, "", SoloBalance.VANILLA);
+    LoginBusinessFrames frames = new LoginBusinessFrames(db, config, accountDao, () -> 0);
+
+    Session gwAlice = new Session("sec-gw-alice", null, Stage.GATEWAY);
+    gwAlice.account("alice");
+    byte[] validClaim = extractSwitchClaimBody(frames.allowSwitchChannel(gwAlice).body());
+    Session gameSession = new Session("sec-game-alice", null, Stage.GAME);
+    check(frames.claimSwitch(gameSession, validClaim), "valid switch-channel claim succeeds");
+    check("alice".equals(gameSession.account()), "claimSwitch binds session account");
+    check(gameSession.accountId() == aliceId && aliceId > 0L, "claimSwitch binds DB accountId");
+
+    byte[] preBanClaim = extractSwitchClaimBody(frames.allowSwitchChannel(gwAlice).body());
+    setAccountBanned(db, aliceId, true);
+    try {
+      Session bannedSession = new Session("sec-game-banned", null, Stage.GAME);
+      check(!frames.claimSwitch(bannedSession, preBanClaim), "banned account rejected at claimSwitch");
+      check(bannedSession.account().isEmpty(), "rejected claimSwitch leaves account empty");
+      check(bannedSession.accountId() == -1L, "rejected claimSwitch leaves accountId unbound");
+
+      System.setProperty(P12CombatStageService.GM_ACCOUNTS_PROP, "alice");
+      try {
+        check(
+            !P12CombatStageService.hasGmPrivilege(new P12WaveStateDao(db), gameSession),
+            "online banned session blocked by hasGmPrivilege");
+      } finally {
+        System.clearProperty(P12CombatStageService.GM_ACCOUNTS_PROP);
+      }
+    } finally {
+      setAccountBanned(db, aliceId, false);
+    }
+
+    verifySelectCharacterAndAccountReset(gameSession, aliceId);
+  }
+
+  private static void verifySelectCharacterAndAccountReset(Session gameSession, long aliceId) {
+    CharacterDao.Character foreignRole =
+        new CharacterDao.Character(202L, aliceId + 1L, 0, "Foreign", 1, 1, 0L, 0L, 0L, null, null);
+    boolean threwMismatch = false;
+    try {
+      gameSession.selectCharacter(foreignRole);
+    } catch (IllegalStateException expected) {
+      threwMismatch = true;
+    }
+    check(threwMismatch, "selectCharacter rejects foreign accountId");
+    gameSession.account("bob");
+    check(gameSession.accountId() == -1L, "session.account switch resets accountId to -1");
+    gameSession.selectCharacter(foreignRole);
+    check(gameSession.accountId() == aliceId + 1L, "selectCharacter syncs unbound session accountId");
+  }
+
+  private static byte[] extractSwitchClaimBody(byte[] allowBody) {
+    PacketReader reader = new PacketReader(allowBody);
+    reader.u32();
+    int start = 4;
+    for (int i = 0; i < 3; i++) {
+      int chars = reader.u16();
+      reader.bytes(chars * 2);
+    }
+    int end = allowBody.length - reader.remaining();
+    return Arrays.copyOfRange(allowBody, start, end);
+  }
+
+  private static void setAccountBanned(Database db, long accountId, boolean banned) throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement stmt = conn.prepareStatement("UPDATE account SET banned = ? WHERE id = ?")) {
+      stmt.setInt(1, banned ? 1 : 0);
+      stmt.setLong(2, accountId);
+      stmt.executeUpdate();
+    }
   }
 
   private static int queryInt(Database db, String sql) throws Exception {
