@@ -184,10 +184,14 @@ public final class NativeLaunchBook {
 
   NativeLaunchClock unitClock(String name, Session actor) {
     var rule = verified.get(name);
-    if (rule == null || actor.actorStatusValues().getOrDefault("AttackSpeed", Double.NaN) != 1.0) {
+    if (rule == null) {
       return null;
     }
-    return rule.clock();
+    double speed = actor.actorStatusValues().getOrDefault("AttackSpeed", Double.NaN);
+    if (!Double.isFinite(speed) || speed <= 0.0d) {
+      return null;
+    }
+    return rule.clock().scaled(speed);
   }
 
   private static List<Double> variants(Connection conn, Path folder, String skill) throws Exception {
