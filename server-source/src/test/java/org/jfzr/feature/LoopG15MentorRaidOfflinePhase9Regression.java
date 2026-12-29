@@ -289,6 +289,18 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
         !MentorGraduation.checkAutoGraduation(dao, 3),
         "auto-graduation is idempotent");
 
+    // Graduated pair (both sides have active capacity) and reverse pair are rejected
+    check(!MentorReadModel.canBind(dao, 8, 3), "graduated pair rejected by canBind");
+    check(!MentorReadModel.canBind(dao, 3, 8), "reverse graduated pair rejected by canBind");
+    expectRejectCode(
+        () -> MentorReadModel.validateCapacity(dao, 8, 3),
+        "mentor_pair_already_bound",
+        "graduated pair rejected by validateCapacity");
+    expectRejectCode(
+        () -> MentorReadModel.validateCapacity(dao, 3, 8),
+        "mentor_pair_already_bound",
+        "reverse graduated pair rejected by validateCapacity");
+
     // 4. Mentor/Apprentice capacity limits & paginated read-model consistency
     for (long pupilId : new long[] {4, 5}) {
       check(MentorReadModel.canBind(dao, 1, pupilId), "mentor1 has capacity for " + pupilId);
@@ -312,6 +324,47 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
         p1.items().size() == 3 && p2.items().size() == allBindings.size() - 3,
         "page slices consistent");
     check(pOut.items().isEmpty() && pOut.totalCount() == allBindings.size(), "out-of-range page empty");
+
+    // 5. Pair-uniqueness alignment (BROKEN allowed, PENDING blocked) and read-model input guards
+    check(MentorReadModel.canBind(dao, 8, 2), "BROKEN-only pair allowed by canBind");
+    MentorReadModel.validateCapacity(dao, 8, 2);
+    assertions++;
+    check(MentorReadModel.canBind(dao, 2, 8), "reverse BROKEN-only pair allowed by canBind");
+    MentorReadModel.validateCapacity(dao, 2, 8);
+    assertions++;
+
+    long pendingBid = P12FriendMentorService.applyMentor(dao, r2, 8, 6);
+    check(pendingBid > 0, "created pending binding for pair (8,6)");
+    check(!MentorReadModel.canBind(dao, 8, 6), "PENDING pair rejected by canBind");
+    check(!MentorReadModel.canBind(dao, 6, 8), "reverse PENDING pair rejected by canBind");
+    expectRejectCode(
+        () -> MentorReadModel.validateCapacity(dao, 8, 6),
+        "mentor_pair_already_bound",
+        "PENDING pair rejected by validateCapacity");
+    expectRejectCode(
+        () -> MentorReadModel.validateCapacity(dao, 6, 8),
+        "mentor_pair_already_bound",
+        "reverse PENDING pair rejected by validateCapacity");
+
+    expectRejectCode(
+        () -> MentorReadModel.listBindings(null, 1),
+        "invalid_mentor_actor",
+        "listBindings rejects null dao");
+    expectRejectCode(
+        () -> MentorReadModel.listBindings(dao, 0),
+        "invalid_mentor_actor",
+        "listBindings rejects zero actorId");
+    expectRejectCode(
+        () -> MentorReadModel.listBindings(dao, -1),
+        "invalid_mentor_actor",
+        "listBindings rejects negative actorId");
+
+    var nullArgsPage =
+        MentorReadModel.listIdsWithArgs(
+            dao, "SELECT id FROM p12_mentor_binding", 1, 10, (Object[]) null);
+    check(
+        nullArgsPage.totalCount() >= allBindings.size() && !nullArgsPage.items().isEmpty(),
+        "listIdsWithArgs handles null varargs without NPE");
   }
 
   private static void testSoloRaidAndActivityRank(Database db) throws Exception {
