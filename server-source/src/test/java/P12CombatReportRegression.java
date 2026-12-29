@@ -1,14 +1,22 @@
+import io.netty.channel.embedded.EmbeddedChannel;
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.SocketAddress;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import org.jfzr.admin.AdminSupport;
 import org.jfzr.combat.HitFeedbackValidator;
 import org.jfzr.combat.SkillCast;
 import org.jfzr.combat.ToughnessEngine;
 import org.jfzr.data.Database;
+import org.jfzr.fairplay.FairPlayBanStore;
 import org.jfzr.fairplay.FairPlayReportBridge;
+import org.jfzr.fairplay.FairPlayRiskRegistry;
 import org.jfzr.fairplay.SessionObservations;
 import org.jfzr.fairplay.Signal;
 import org.jfzr.feature.P12CombatReports;
@@ -390,6 +398,131 @@ public final class P12CombatReportRegression {
     check(validator.claimBasic(7, wrappedAt), "reset clears basic dedup window");
   }
 
+  private static EmbeddedChannel channelWithRemoteIp(String ip, int port) throws Exception {
+    SocketAddress peer = new InetSocketAddress(InetAddress.getByName(ip), port);
+    return new EmbeddedChannel() {
+      @Override
+      protected SocketAddress remoteAddress0() {
+        return peer;
+      }
+    };
+  }
+
+  private static void verifyCrossSessionRiskPersistenceAndRemoteIp() throws Exception {
+    Path dir = Files.createTempDirectory("p12-fairplay-cross-session-");
+    Path dbPath = dir.resolve("cross-session.sqlite");
+    String prevFairplayEnforce = System.getProperty("jfzr.p9.fairplayEnforce");
+    String prevReportEnforce = System.getProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP);
+    EmbeddedChannel ch1 = channelWithRemoteIp("203.0.113.41", 41001);
+    EmbeddedChannel ch2 = channelWithRemoteIp("203.0.113.42", 41002);
+    EmbeddedChannel ch3 = channelWithRemoteIp("203.0.113.43", 41003);
+    Session s1 = new Session("p12-cross-s1", ch1, Stage.GAME);
+    Session s2 = new Session("p12-cross-s2", ch2, Stage.GAME);
+    Session s3 = new Session("p12-cross-s3", ch3, Stage.GAME);
+    Session noChannel = new Session("p12-no-ch", null, Stage.GAME);
+    s1.account("cross_cheater");
+    s1.characterId(301);
+    s2.account("  CROSS_CHEATER ");
+    s2.characterId(302);
+    s3.account("cross_bridge_proj");
+    s3.characterId(401);
+    try (Database db = new Database(dbPath.toString())) {
+      System.setProperty("jfzr.p9.fairplayEnforce", "true");
+      System.setProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP, "true");
+
+      // 1. Remote IP extraction normalization & fallback
+      check("".equals(FairPlayReportBridge.extractRemoteIp(null)), "null session yields empty IP");
+      check("".equals(FairPlayReportBridge.extractRemoteIp(noChannel)), "null channel yields empty IP");
+      check(
+          "203.0.113.42".equals(FairPlayReportBridge.extractRemoteIp(s2)),
+          "resolved InetSocketAddress yields normalized remote IP");
+
+      // 2. Two COOLDOWN(60) alerts across clearState + reconnect/character switch -> AUTO_SUSPEND
+      check(
+          FairPlayReportBridge.checkSkillCast(db, s1, 0x2001, 5000L, 10L).allowedEvent(),
+          "cross-session first cast baseline ok");
+      Signal firstCd = FairPlayReportBridge.checkSkillCast(db, s1, 0x2001, 5000L, 10L);
+      check(firstCd.kind() == Signal.Kind.COOLDOWN, "first rapid recast triggers COOLDOWN(60)");
+      check(FairPlayRiskRegistry.size(db) >= 1, "FairPlayRiskRegistry records account after first alert");
+      check(
+          FairPlayBanStore.activeBan(db, "cross_cheater", 301, "") == null,
+          "single COOLDOWN(60) does not ban yet");
+      check(!s1.isRevoked(), "session1 not revoked after single COOLDOWN(60)");
+
+      // Simulate character switch / disconnect clearing session transient state
+      P12CombatReports.clearState(s1);
+      check(FairPlayReportBridge.lastSignal(s1) == Signal.OK, "clearState clears transient session state");
+      check(FairPlayRiskRegistry.size(db) >= 1, "clearState preserves FairPlayRiskRegistry entry");
+
+      // Second session / character triggers second COOLDOWN(60) -> cumulative >= 100 -> AUTO_SUSPEND
+      check(
+          FairPlayReportBridge.checkSkillCast(db, s2, 0x2002, 5000L, 10L).allowedEvent(),
+          "session2 first cast baseline ok");
+      Signal secondCd = FairPlayReportBridge.checkSkillCast(db, s2, 0x2002, 5000L, 10L);
+      check(secondCd.kind() == Signal.Kind.COOLDOWN, "session2 rapid recast triggers COOLDOWN(60)");
+      Map<String, Object> ban = FairPlayBanStore.activeBan(db, "cross_cheater", 302, "");
+      check(ban != null, "cross-session two COOLDOWN(60) alerts persist active ban");
+      check(s2.isRevoked(), "banned session2 is revoked");
+      check(!ch2.isOpen(), "banned session2 channel is closed");
+      try (var conn = db.open()) {
+        long evidenceRows = AdminSupport.scalar(conn, "SELECT COUNT(*) FROM p9_fairplay_evidence");
+        long banRows = AdminSupport.scalar(conn, "SELECT COUNT(*) FROM p9_fairplay_bans WHERE active=1");
+        check(evidenceRows >= 2, "p9_fairplay_evidence persisted both alerts");
+        check(banRows >= 1, "p9_fairplay_bans persisted AUTO_SUSPEND row");
+      }
+
+      // 3. Cross-link accumulation: FairPlayReportBridge(60) + StageProjectileContact(50) -> AUTO_SUSPEND(110)
+      check(
+          FairPlayReportBridge.checkSkillCast(db, s3, 0x3001, 5000L, 10L).allowedEvent(),
+          "cross-link bridge first cast ok");
+      Signal bridgeAlert = FairPlayReportBridge.checkSkillCast(db, s3, 0x3001, 5000L, 10L);
+      check(bridgeAlert.kind() == Signal.Kind.COOLDOWN, "cross-link bridge triggers COOLDOWN(60)");
+      check(
+          FairPlayBanStore.activeBan(db, "cross_bridge_proj", 401, "") == null,
+          "cross-link not banned after bridge 60");
+
+      StageCombatState room = new StageCombatState();
+      Field combatDbField = StageCombatState.class.getDeclaredField("combatDb");
+      combatDbField.setAccessible(true);
+      combatDbField.set(room, db);
+      Method recordViolation =
+          Class.forName("org.jfzr.protocol.StageProjectileContact")
+              .getDeclaredMethod(
+                  "recordIntegrityViolation", StageCombatState.class, Session.class, Signal.class);
+      recordViolation.setAccessible(true);
+      recordViolation.invoke(null, room, s3, new Signal(Signal.Kind.RANGE, 50, 9000, 4000, false));
+
+      Map<String, Object> crossBan = FairPlayBanStore.activeBan(db, "cross_bridge_proj", 401, "");
+      check(crossBan != null, "FairPlayReportBridge(60) + StageProjectileContact(50) triggers AUTO_SUSPEND");
+      check(
+          String.valueOf(crossBan.get("reason")).contains("RANGE"),
+          "cross-link ban reason reflects StageProjectileContact RANGE signal");
+      check(
+          ((Number) crossBan.get("expires_at")).longValue() == 0L,
+          "cross-link score ~110 triggers permanent AUTO_SUSPEND (expires_at=0)");
+      check(s3.isRevoked() && !ch3.isOpen(), "cross-link banned session3 revoked and closed");
+    } finally {
+      P12CombatReports.clearState(s1);
+      P12CombatReports.clearState(s2);
+      P12CombatReports.clearState(s3);
+      ch1.close();
+      ch2.close();
+      ch3.close();
+      if (prevFairplayEnforce == null) {
+        System.clearProperty("jfzr.p9.fairplayEnforce");
+      } else {
+        System.setProperty("jfzr.p9.fairplayEnforce", prevFairplayEnforce);
+      }
+      if (prevReportEnforce == null) {
+        System.clearProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP);
+      } else {
+        System.setProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP, prevReportEnforce);
+      }
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(dir);
+    }
+  }
+
   public static void main(String[] arguments) throws Exception {
     check(P12CombatReports.supports(18750), "supports damage");
     check(P12CombatReports.supports(12148), "supports change hp results");
@@ -419,6 +552,7 @@ public final class P12CombatReportRegression {
     check(P12CombatReports.decodeHeal(new byte[12]) == null, "heal truncated");
 
     verifyFairPlayPositionAndResourceGates();
+    verifyCrossSessionRiskPersistenceAndRemoteIp();
     verifyCombatActionRouterLocksAuthoritativeHpMp();
     verifyProjectileHitCap();
     verifyBasicToughnessBurstDedup();

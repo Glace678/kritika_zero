@@ -1,10 +1,11 @@
 // 【模块职责】按会话生命周期桥接移动与战斗一致性验证器，并统一执行灰度观察或拦截门控。
-// 【上游入口与下游输出】P12CombatReports 与 CombatActionRouter 调用本桥接器；复用 FairPlayEnforcementEngine 与 FairPlayBanStore 输出信号与观察记录。
-// 【线程模型与不变量】按会话标识同步隔离验证器状态，清理时同步移除；所有检查捕获非致命异常，不中断网络事件循环。
-// 【安全修改指南（供人类与轻量 AI 阅读）】默认 jfzr.p9.enforceReports=false 仅观察计分；修改后复跑 P12CombatReportRegression 与 FairPlayValidatorRegression。
+// 【上游入口与下游输出】P12CombatReports 与 CombatActionRouter 调用本桥接器；复用 FairPlayRiskRegistry、FairPlayEnforcementEngine 与 FairPlayBanStore 输出信号与封禁记录。
+// 【线程模型与不变量】按会话标识同步隔离瞬态检测器状态，账号级风控分由 FairPlayRiskRegistry 按库隔离并跨切角/重连保留；所有检查捕获非致命异常，不中断网络事件循环。
+// 【安全修改指南（供人类与轻量 AI 阅读）】默认 jfzr.p9.enforceReports=false 仅观察计分；修改后复跑 P12CombatReportRegression、LiveGmAndBanRegression 与 FairPlayValidatorRegression。
 
 package org.jfzr.fairplay;
 
+import java.net.InetSocketAddress;
 import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
 import org.jfzr.admin.ServerTuning;
@@ -37,8 +38,6 @@ public final class FairPlayReportBridge {
   private static final class SessionState {
     MovementConsistencyValidator movement;
     CombatConsistencyValidator combat = new CombatConsistencyValidator(INITIAL_CAST_ENERGY);
-    final FairPlayEnforcementEngine scorer =
-        new FairPlayEnforcementEngine(FairPlayEnforcementEngine.Policy.standard());
     long lastServerMs;
     long lastClientMs;
     long lastDecisionMs;
@@ -234,25 +233,28 @@ public final class FairPlayReportBridge {
     if (signal == null || signal.allowedEvent()) {
       return;
     }
-    FairPlayEnforcementEngine.Decision decision;
+    long owner = ownerOf(session);
+    long nowMs;
     synchronized (state) {
-      if (db != null) {
-        state.scorer.configure(policyFor(db));
-      }
-      long owner = ownerOf(session);
-      long nowMs = nextDecisionMs(state);
-      decision = state.scorer.assess(owner, nowMs, signal);
+      nowMs = nextDecisionMs(state);
     }
     if (db == null) {
+      var decision =
+          new FairPlayEnforcementEngine(FairPlayEnforcementEngine.Policy.standard())
+              .assessMonotonic(owner, nowMs, signal);
       SessionObservations.add(null, decision);
       return;
     }
+    var engine = FairPlayRiskRegistry.engineFor(db, session.account(), owner, policyFor(db));
+    FairPlayEnforcementEngine.Decision decision = engine.assessMonotonic(owner, nowMs, signal);
     boolean enforceBan =
         Boolean.getBoolean("jfzr.p9.fairplayEnforce")
             && ServerTuning.factor(db, "enforce") >= 0.5;
+    String remoteIp = extractRemoteIp(session);
     try {
       long banId =
-          FairPlayBanStore.enforceDecision(db, null, decision, session.account(), "", enforceBan);
+          FairPlayBanStore.enforceDecision(
+              db, null, decision, session.account(), remoteIp, enforceBan);
       if (banId > 0) {
         session.revoke();
         if (session.channel() != null) {
@@ -263,6 +265,17 @@ public final class FairPlayReportBridge {
       log.warn("[fairplay] report enforcement fallback to observation: {}", failure.getMessage());
       SessionObservations.add(db, decision);
     }
+  }
+
+  public static String extractRemoteIp(Session session) {
+    if (session == null || session.channel() == null) {
+      return "";
+    }
+    var addr = session.channel().remoteAddress();
+    if (addr instanceof InetSocketAddress isa && isa.getAddress() != null) {
+      return isa.getAddress().getHostAddress();
+    }
+    return "";
   }
 
   private static FairPlayEnforcementEngine.Policy policyFor(Database db) {
