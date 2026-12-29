@@ -82,13 +82,13 @@ final class ChatAudience {
       String senderName,
       ChatRequest req,
       String message,
+      String design,
       ChannelDelivery out) {
     List<Session> recipients = new ArrayList<>();
     Status lookupStatus = collectRecipients(db, sessions, sender, expected, owner, req, recipients);
     if (lookupStatus != Status.OK) {
       return new Result(lookupStatus, 0, senderName, message);
     }
-    String design = req.designType() == null ? "" : plainOptional(req.designType());
     int scheduled = 0;
     for (Session peer : recipients) {
       int recipientId = peer.characterId();
@@ -222,14 +222,6 @@ final class ChatAudience {
       out.add(sender);
     }
     return Status.OK;
-  }
-
-  private static String plainOptional(String value) {
-    String stripped = value.strip();
-    if (stripped.isEmpty()) {
-      return "";
-    }
-    return stripped.length() > 32 ? stripped.substring(0, 32) : stripped;
   }
 
   static void runOnPeer(Session peer, Runnable task) {

@@ -4,6 +4,7 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】新增协议用例须核对真实 wire 编解码回读，不得跳过 17/17 覆盖断言。
 
 import io.netty.channel.embedded.EmbeddedChannel;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -27,6 +28,7 @@ import org.jfzr.party.PartyModels;
 import org.jfzr.party.PartyModels.LootRule;
 import org.jfzr.party.PartyRuntimeService;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleBusinessFrames;
 import org.jfzr.session.Session;
@@ -91,6 +93,7 @@ public final class PhaseCMultiplayerRegression {
     try (Database db = new Database(dbPath.toString())) {
       initDb(db);
       testChatChannelsAndGuards(db);
+      testChatDesignTypeAndUnicodeProfanity(db);
       testParty17OpcodesAndDungeonSync();
       testAoiDefaultsAndMovementBroadcast();
       System.out.println("PASS: PhaseCMultiplayerRegression (chat + megaphone + rate-limit + audit + party 17-op + dungeon sync + AOI 0x66DC/0xA8B2/0x1379)");
@@ -180,6 +183,88 @@ public final class PhaseCMultiplayerRegression {
     check(worldPackets.size() == 8 && worldPackets
         .stream().allMatch(pk -> pk.opcode() == ChatSync.OP_BROADCAST_TO_WORLD),
         "0x4E4A emitted to all 4 peers x2");
+  }
+
+  private static String readWString(PacketReader r) {
+    int count = r.u16();
+    byte[] raw = r.bytes(count * 2);
+    return new String(raw, 0, raw.length - 2, StandardCharsets.UTF_16LE);
+  }
+
+  private static String decodeBroadcastPremiumType(Packet pkt) {
+    PacketReader r = new PacketReader(pkt.body());
+    readWString(r);
+    readWString(r);
+    readWString(r);
+    return readWString(r);
+  }
+
+  private static void testChatDesignTypeAndUnicodeProfanity(Database db) {
+    testChatDesignTypeSanitization(db);
+    testUnicodeProfanityMasking();
+  }
+
+  private static void testChatDesignTypeSanitization(Database db) {
+    SessionManager sm = new SessionManager();
+    Session alice = makeSession(sm, 1, "Alice", "TownA", "S1", 0f, 0f);
+    Session bob = makeSession(sm, 2, "Bob", "TownA", "S1", 10f, 0f);
+    List<Packet> worldPackets = new ArrayList<>();
+
+    Packet htmlPkt = ChatSync.encodeUseMegaphone(1, 0, "hello", "<font size='99'>");
+    var htmlRes = ChatSync.handleUseMegaphone(db, sm, alice, htmlPkt, (s, t, sl) -> true,
+        (p, pk) -> worldPackets.add(pk));
+    drain(alice, bob);
+    check(htmlRes.status() == Status.OK && worldPackets.size() == 2, "html design megaphone ok");
+    check("&lt;font size='99'&gt;".equals(decodeBroadcastPremiumType(worldPackets.get(0))),
+        "0x4E4A PremiumType escaped");
+    var megaHistory = ChatSync.recentHistory(db, Channel.MEGAPHONE, 1);
+    check(!megaHistory.isEmpty() && "&lt;font size='99'&gt;".equals(megaHistory.get(0).designType()),
+        "chat_audit_log designType escaped");
+
+    worldPackets.clear();
+    for (String badDesign : List.of("a\nb", "gold\u200B", "\u202Egold", "\n")) {
+      Packet badPkt = ChatSync.encodeUseMegaphone(1, 0, "hi", badDesign);
+      var badRes = ChatSync.handleUseMegaphone(db, sm, bob, badPkt, (s, t, sl) -> true,
+          (p, pk) -> worldPackets.add(pk));
+      drain(alice, bob);
+      check(badRes.status() == Status.INVALID_TEXT && worldPackets.isEmpty(),
+          "control/format designType rejected with zero packets");
+    }
+
+    String exact32 = "a".repeat(31) + "\uD83D\uDE00";
+    assertMegaphoneDesign(db, sm, alice, bob, "emoji32", exact32, exact32);
+    assertMegaphoneDesign(db, sm, alice, bob, "emoji33", exact32 + "Z", exact32);
+  }
+
+  private static void assertMegaphoneDesign(
+      Database db, SessionManager sm, Session alice, Session bob,
+      String msg, String rawDesign, String expectedDesign) {
+    List<Packet> worldPackets = new ArrayList<>();
+    Packet pkt = ChatSync.encodeUseMegaphone(1, 0, msg, rawDesign);
+    var res = ChatSync.handleUseMegaphone(db, sm, bob, pkt, (s, t, sl) -> true,
+        (p, pk) -> worldPackets.add(pk));
+    drain(alice, bob);
+    check(res.status() == Status.OK && worldPackets.size() == 2, msg + " megaphone ok");
+    String wire = decodeBroadcastPremiumType(worldPackets.get(0));
+    check(expectedDesign.equals(wire)
+        && wire.codePoints().noneMatch(c -> c == 0xFFFD || Character.getType(c) == Character.SURROGATE),
+        msg + " surrogate pair intact on wire");
+  }
+
+  private static void testUnicodeProfanityMasking() {
+    check("\u0130***".equals(ChatSync.plain("\u0130spamword")), "U+0130 profanity no OOB");
+    check("\u0130***XY".equals(ChatSync.plain("\u0130spamwordXY")), "U+0130 profanity suffix intact");
+    String emojiMasked = ChatSync.plain("\u0130spamword\uD83D\uDE00");
+    check("\u0130***\uD83D\uDE00".equals(emojiMasked)
+        && emojiMasked.codePoints().noneMatch(c -> Character.getType(c) == Character.SURROGATE),
+        "U+0130 profanity emoji intact without lone surrogate");
+
+    ChatSync.setProfanityTerms(Set.of("a+b", "[vip]"));
+    try {
+      check("*** and ***".equals(ChatSync.plain("A+B and [VIP]")), "regex metachar profanity literal");
+    } finally {
+      ChatSync.setProfanityTerms(Set.of("spamword", "cheatgold", "hacktool"));
+    }
   }
 
   private static void sendParty(
