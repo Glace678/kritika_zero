@@ -64,6 +64,8 @@ final class Phase9HomesteadActivities {
     }
   }
 
+  private record CastRow(long at, int actor) {}
+
   static String prepareWithBait(
       Phase9Endgame ctx, ServerPhysicsWorld world, int actor, long nanos, int baitSlot)
       throws Exception {
@@ -72,15 +74,8 @@ final class Phase9HomesteadActivities {
     synchronized (ownerLock(ctx.who)) {
       return ctx.write(
           connection -> {
-            String baitId = HomesteadInventoryBridge.consumeBaitAtSlot(connection, ctx.who, baitSlot);
-            exec(
-                connection,
-                "INSERT INTO p9_fishing VALUES(?,?,?) ON CONFLICT(owner) DO UPDATE SET"
-                    + " at=excluded.at,actor=excluded.actor",
-                ctx.who,
-                ctx.now(),
-                actor);
-            return baitId;
+            beginExclusiveCast(connection, ctx.who, ctx.now(), actor);
+            return HomesteadInventoryBridge.consumeBaitAtSlot(connection, ctx.who, baitSlot);
           });
     }
   }
@@ -96,17 +91,27 @@ final class Phase9HomesteadActivities {
     synchronized (ownerLock(ctx.who)) {
       ctx.write(
           connection -> {
+            beginExclusiveCast(connection, ctx.who, ctx.now(), actor);
             Phase9Endgame.require(
                 HomesteadInventoryBridge.consumeItemById(connection, ctx.who, baitItemId, 1));
-            exec(
-                connection,
-                "INSERT INTO p9_fishing VALUES(?,?,?) ON CONFLICT(owner) DO UPDATE SET"
-                    + " at=excluded.at,actor=excluded.actor",
-                ctx.who,
-                ctx.now(),
-                actor);
             return true;
           });
+    }
+  }
+
+  private static void beginExclusiveCast(
+      Connection connection, long owner, long now, int actor) throws SQLException {
+    long cutoff = now - FISHING_MAX_SECONDS;
+    exec(connection, "DELETE FROM p9_fishing WHERE owner=? AND at<?", owner, cutoff);
+    int inserted =
+        exec(
+            connection,
+            "INSERT OR IGNORE INTO p9_fishing(owner,at,actor) VALUES(?,?,?)",
+            owner,
+            now,
+            actor);
+    if (inserted != 1) {
+      throw new IllegalArgumentException("Active fishing cast already exists");
     }
   }
 
@@ -154,19 +159,38 @@ final class Phase9HomesteadActivities {
     return caught;
   }
 
+  private static CastRow readCast(Connection connection, long owner) throws SQLException {
+    String sql = "SELECT at,actor FROM p9_fishing WHERE owner=?";
+    try (PreparedStatement ps = connection.prepareStatement(sql)) {
+      ps.setLong(1, owner);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          throw new IllegalArgumentException("No matching record");
+        }
+        return new CastRow(rs.getLong(1), rs.getInt(2));
+      }
+    }
+  }
+
   private static FishCatch settleCatch(
       Phase9Endgame ctx, Connection connection, int actor, long nanos) throws Exception {
-    long at = one(connection, "SELECT at FROM p9_fishing WHERE owner=? AND actor=?", ctx.who, actor);
+    CastRow cast = readCast(connection, ctx.who);
     long now = ctx.now();
-    long elapsed = now - at;
+    long elapsed = now - cast.at();
     if (elapsed > FISHING_MAX_SECONDS) {
-      exec(connection, "DELETE FROM p9_fishing WHERE owner=? AND at=?", ctx.who, at);
+      exec(connection, "DELETE FROM p9_fishing WHERE owner=? AND at=?", ctx.who, cast.at());
       return null;
     }
-    Phase9Endgame.require(elapsed >= FISHING_MIN_SECONDS);
+    Phase9Endgame.require(cast.actor() == actor && elapsed >= FISHING_MIN_SECONDS);
     Phase9Endgame.require(
-        exec(connection, "DELETE FROM p9_fishing WHERE owner=? AND at=?", ctx.who, at) == 1);
-    long seed = at * 31L + ctx.who * 17L + Math.abs(nanos % 997L);
+        exec(
+                connection,
+                "DELETE FROM p9_fishing WHERE owner=? AND at=? AND actor=?",
+                ctx.who,
+                cast.at(),
+                actor)
+            == 1);
+    long seed = cast.at() * 31L + ctx.who * 17L + Math.abs(nanos % 997L);
     FishLoot loot = pickFishLoot(ctx.root, seed);
     int spread = Math.max(1, loot.maxGold() - loot.minGold() + 1);
     int gold = loot.minGold() + (int) Math.floorMod(seed, (long) spread);

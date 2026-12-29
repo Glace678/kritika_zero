@@ -188,9 +188,14 @@ final class HomesteadFishingCatalog {
     }
   }
 
+  private static final List<String> DROP_RULE_RELATIVE_PATHS =
+      List.of(
+          "Common/Database/FishingDropRules_CN.xml",
+          "Common/Database/FishingDropRuleInfos.xml");
+
   private static List<FishLoot> loadOrDefault(Path root) {
-    Path file = root.resolve("Common/Database/FishingDropRules_CN.xml");
-    if (!Files.isRegularFile(file)) {
+    Path file = resolveDropRuleFile(root);
+    if (file == null) {
       return DEFAULT_LOOT_TABLE;
     }
     try {
@@ -199,6 +204,16 @@ final class HomesteadFishingCatalog {
     } catch (Exception ex) {
       throw new IllegalArgumentException("Invalid fishing drop rules: " + file, ex);
     }
+  }
+
+  private static Path resolveDropRuleFile(Path root) {
+    for (String relativePath : DROP_RULE_RELATIVE_PATHS) {
+      Path candidate = root.resolve(relativePath);
+      if (Files.isRegularFile(candidate)) {
+        return candidate;
+      }
+    }
+    return null;
   }
 
   private static List<FishLoot> parseXml(Path file) throws Exception {
