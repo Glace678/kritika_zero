@@ -12,6 +12,8 @@ final class WaterZoneJsonCursor {
     1_000_000_000_000L, 10_000_000_000_000L, 100_000_000_000_000L, 1_000_000_000_000_000L
   };
 
+  private static final int MAX_SKIP_DEPTH = 64;
+
   final String json;
   final int length;
   int cursor;
@@ -52,13 +54,17 @@ final class WaterZoneJsonCursor {
   }
 
   void skipValue() {
+    skipValue(0);
+  }
+
+  private void skipValue(int depth) {
     skipWs();
     if (cursor == length) {
       throw new IllegalArgumentException("unexpected eof");
     }
     switch (json.charAt(cursor)) {
-      case '{' -> skipContainer('}');
-      case '[' -> skipContainer(']');
+      case '{' -> skipContainer('}', depth);
+      case '[' -> skipContainer(']', depth);
       case '"' -> str();
       case 't' -> lit("true");
       case 'f' -> lit("false");
@@ -67,7 +73,10 @@ final class WaterZoneJsonCursor {
     }
   }
 
-  private void skipContainer(char end) {
+  private void skipContainer(char end, int depth) {
+    if (depth >= MAX_SKIP_DEPTH) {
+      throw new IllegalArgumentException("json nesting too deep");
+    }
     cursor++;
     skipWs();
     if (take(end)) {
@@ -80,7 +89,7 @@ final class WaterZoneJsonCursor {
         skipWs();
         expect(':');
       }
-      skipValue();
+      skipValue(depth + 1);
       skipWs();
       if (cursor == length) {
         throw new IllegalArgumentException(end == '}' ? "unclosed obj" : "unclosed arr");
