@@ -5,11 +5,21 @@
 
 package org.jfzr.feature;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.attribute.PosixFilePermission;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -34,6 +44,9 @@ public final class AdminDbConsole {
   private static final AtomicBoolean STARTED = new AtomicBoolean();
   private static final Path CMD = Paths.get("data", "admin_cmd.txt");
   private static final Path OUT = Paths.get("data", "admin_out.txt");
+  public static final int MAX_CMD_BYTES = 65_536;
+  private static final Set<PosixFilePermission> OWNER_READ_WRITE =
+      PosixFilePermissions.fromString("rw-------");
   private static final int MAX_ROWS = 200;
   private static final Pattern IDENT_PATTERN = Pattern.compile("^[A-Za-z_][A-Za-z0-9_]{0,63}$");
   private static final Pattern SELECT_PATTERN =
@@ -97,24 +110,150 @@ public final class AdminDbConsole {
     };
   }
 
-  private static void executePendingCommand(Database database) throws Exception {
-    String text = Files.readString(CMD, StandardCharsets.UTF_8).trim();
+  public static boolean processCommandFile(Database database, Path cmdPath, Path outPath)
+      throws Exception {
+    String text = readCommandSafely(cmdPath);
+    if (text == null) {
+      return false;
+    }
     if (text.startsWith("\ufeff")) {
       text = text.substring(1);
     }
+    text = text.trim();
+    if (text.isEmpty()) {
+      return true;
+    }
+    return writeOutputSafely(outPath, executeInternal(database, text, "local-file"));
+  }
 
-    Files.deleteIfExists(CMD);
-    if (!text.isEmpty()) {
-      String currentExecute = executeInternal(database, text, "local-file");
-      Files.writeString(OUT, currentExecute, StandardCharsets.UTF_8);
+  private static String readCommandSafely(Path cmdPath) throws IOException {
+    if (!isSafeParentDirectory(cmdPath)) {
+      return null;
+    }
+    BasicFileAttributes attrs = readNoFollowAttributes(cmdPath);
+    if (attrs == null) {
+      return null;
+    }
+    if (attrs.isSymbolicLink() || !attrs.isRegularFile()) {
+      log.warn("[admin] 拒绝读取非法命令文件(非常规文件或符号链接): {}", cmdPath);
+      return null;
+    }
+    if (attrs.size() > MAX_CMD_BYTES) {
+      log.warn("[admin] 拒绝读取超大命令文件({} > {} 字节): {}", attrs.size(), MAX_CMD_BYTES, cmdPath);
+      safeDeleteCommandFile(cmdPath);
+      return null;
+    }
+    byte[] rawBytes;
+    try (InputStream in = Files.newInputStream(cmdPath, LinkOption.NOFOLLOW_LINKS)) {
+      rawBytes = readBoundedBytes(in, MAX_CMD_BYTES);
+    }
+    safeDeleteCommandFile(cmdPath);
+    if (rawBytes == null) {
+      log.warn("[admin] 拒绝读取超过 {} 字节上限的命令文件: {}", MAX_CMD_BYTES, cmdPath);
+      return null;
+    }
+    return new String(rawBytes, StandardCharsets.UTF_8);
+  }
+
+  private static byte[] readBoundedBytes(InputStream in, int maxBytes) throws IOException {
+    ByteArrayOutputStream out = new ByteArrayOutputStream(Math.min(maxBytes, 4096));
+    byte[] buf = new byte[4096];
+    int total = 0;
+    while (true) {
+      int read = in.read(buf, 0, Math.min(buf.length, (maxBytes + 1) - total));
+      if (read < 0) {
+        return out.toByteArray();
+      }
+      total += read;
+      if (total > maxBytes) {
+        return null;
+      }
+      out.write(buf, 0, read);
     }
   }
 
-  private static void recordFailedCommand(Throwable failure) {
-    Throwable currentFailure = failure;
+  private static void safeDeleteCommandFile(Path cmdPath) throws IOException {
+    BasicFileAttributes attrs = readNoFollowAttributes(cmdPath);
+    if (attrs != null && !attrs.isSymbolicLink() && attrs.isRegularFile()) {
+      Files.deleteIfExists(cmdPath);
+    }
+  }
 
+  private static boolean writeOutputSafely(Path outPath, String content) throws IOException {
+    if (!isSafeParentDirectory(outPath) || !isSafeOutputTarget(outPath)) {
+      return false;
+    }
+    Path parent = outPath.getParent() == null ? Paths.get(".") : outPath.getParent();
+    Path tempFile = createRestrictedTempFile(parent);
+    boolean moved = false;
     try {
-      Files.writeString(OUT, "ERROR " + currentFailure, StandardCharsets.UTF_8);
+      Files.writeString(
+          tempFile, content, StandardCharsets.UTF_8, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING);
+      if (!isSafeParentDirectory(outPath) || !isSafeOutputTarget(outPath)) {
+        return false;
+      }
+      moved = moveTempIntoPlace(tempFile, outPath);
+      return moved;
+    } finally {
+      if (!moved) {
+        Files.deleteIfExists(tempFile);
+      }
+    }
+  }
+
+  private static boolean moveTempIntoPlace(Path tempFile, Path outPath) throws IOException {
+    try {
+      Files.move(tempFile, outPath, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+      return true;
+    } catch (AtomicMoveNotSupportedException fallback) {
+      if (!isSafeOutputTarget(outPath)) {
+        return false;
+      }
+      Files.move(tempFile, outPath, StandardCopyOption.REPLACE_EXISTING);
+      return true;
+    }
+  }
+
+  private static Path createRestrictedTempFile(Path parent) throws IOException {
+    try {
+      return Files.createTempFile(
+          parent, ".admin_out_", ".tmp", PosixFilePermissions.asFileAttribute(OWNER_READ_WRITE));
+    } catch (UnsupportedOperationException nonPosix) {
+      log.debug("[admin] 文件系统不支持 POSIX 权限，降级创建临时输出文件: {}", nonPosix.toString());
+      return Files.createTempFile(parent, ".admin_out_", ".tmp");
+    }
+  }
+
+  private static BasicFileAttributes readNoFollowAttributes(Path path) throws IOException {
+    try {
+      return Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+    } catch (NoSuchFileException missing) {
+      return null;
+    }
+  }
+
+  private static boolean isSafeParentDirectory(Path path) throws IOException {
+    Path parent = path.getParent() == null ? Paths.get(".") : path.getParent();
+    BasicFileAttributes attrs = readNoFollowAttributes(parent);
+    if (attrs == null || attrs.isSymbolicLink() || !attrs.isDirectory()) {
+      log.warn("[admin] 拒绝访问非法父目录(不存在、非常规目录或符号链接): {}", parent);
+      return false;
+    }
+    return true;
+  }
+
+  private static boolean isSafeOutputTarget(Path outPath) throws IOException {
+    BasicFileAttributes attrs = readNoFollowAttributes(outPath);
+    if (attrs != null && (attrs.isSymbolicLink() || !attrs.isRegularFile())) {
+      log.warn("[admin] 拒绝覆盖非法输出路径(非常规文件或符号链接): {}", outPath);
+      return false;
+    }
+    return true;
+  }
+
+  private static void recordFailedCommand(Throwable failure) {
+    try {
+      writeOutputSafely(OUT, "ERROR " + failure);
     } catch (IOException ioException) {
       log.warn("[admin] 写入错误结果失败: {}", ioException.toString());
     }
@@ -126,8 +265,8 @@ public final class AdminDbConsole {
     while (true) {
       try {
         Thread.sleep(1000L);
-        if (Files.exists(CMD)) {
-          executePendingCommand(database);
+        if (Files.exists(CMD, LinkOption.NOFOLLOW_LINKS)) {
+          processCommandFile(database, CMD, OUT);
         }
       } catch (InterruptedException interruptedException) {
         return;
