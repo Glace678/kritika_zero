@@ -7,10 +7,12 @@ package org.jfzr.net.aoi;
 
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
+import java.util.Objects;
 import org.jfzr.protocol.OpcodeHash;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
+import org.jfzr.session.Session;
 import static org.jfzr.net.aoi.VillagePositionStream.ActionSync;
 import static org.jfzr.net.aoi.VillagePositionStream.DirectionSync;
 import static org.jfzr.net.aoi.VillagePositionStream.PositionSync;
@@ -21,7 +23,92 @@ import static org.jfzr.net.aoi.VillagePositionStream.OP_POSITION_SYNC;
 final class VillageMotionFields {
   private VillageMotionFields() {}
 
+  enum StampKind { NONE, POSITION, ACTION }
+
+  static final class MotionState {
+    int characterId;
+    boolean villageEntry;
+    String stage;
+    String sector;
+    Object stageRoom;
+    long lastAcceptedNanos;
+    int lastPositionTimestamp = -1;
+    int lastActionClientTime = -1;
+    boolean initialized;
+
+    boolean sameContext(Session session) {
+      return initialized
+          && characterId == session.characterId()
+          && villageEntry == session.villageEntry()
+          && Objects.equals(stage, session.currentStage())
+          && Objects.equals(sector, session.combatSector())
+          && stageRoom == session.stageRoom();
+    }
+
+    void resetContext(Session session) {
+      characterId = session.characterId();
+      villageEntry = session.villageEntry();
+      stage = session.currentStage();
+      sector = session.combatSector();
+      stageRoom = session.stageRoom();
+      lastPositionTimestamp = -1;
+      lastActionClientTime = -1;
+      initialized = true;
+    }
+  }
+
   private static final int MAP_TYPE_TAG = 52878;
+  private static final int ACTION_HEADER_BYTES = 13;
+  private static final int ACTION_PARAMS_HEADER_BYTES = 8;
+  private static final int ACTION_TAIL_BYTES = 37;
+  private static final double DEFAULT_MAX_COORD_METRES = 10_000.0;
+  private static final double MAX_SAFE_COORD_METRES = 1e7;
+  private static final double DEFAULT_BURST_METRES = 15.0;
+  private static final double DEFAULT_MAX_SPEED_MPS = 35.0;
+  private static final double MAX_BURST_SECONDS = 2.0;
+
+  record MotionLimits(double maxWorldCoord, double burstMetres, double maxSpeedMps) {
+    static MotionLimits fromProperties(double unitsPerMetre) {
+      double maxCoordMetres = Math.min(
+          positiveDoubleProperty("jfzr.p14.aoi.maxCoordMetres", DEFAULT_MAX_COORD_METRES),
+          MAX_SAFE_COORD_METRES);
+      double burst = positiveDoubleProperty("jfzr.p14.aoi.burstMetres", DEFAULT_BURST_METRES);
+      double maxSpeed = positiveDoubleProperty("jfzr.p14.aoi.maxSpeedMps", DEFAULT_MAX_SPEED_MPS);
+      return new MotionLimits(maxCoordMetres * unitsPerMetre, burst, maxSpeed);
+    }
+
+    double allowedMetres(double elapsedSeconds) {
+      double clamped = Math.min(Math.max(0.0, elapsedSeconds), MAX_BURST_SECONDS);
+      return burstMetres + maxSpeedMps * clamped;
+    }
+  }
+
+  private static double positiveDoubleProperty(String key, double fallback) {
+    String raw = System.getProperty(key);
+    if (raw == null || raw.isBlank()) {
+      return fallback;
+    }
+    try {
+      double parsed = Double.parseDouble(raw.trim());
+      if (Double.isFinite(parsed) && parsed > 0.0) {
+        return parsed;
+      }
+      return fallback;
+    } catch (NumberFormatException badNumber) {
+      return fallback;
+    }
+  }
+
+  static boolean validPoint(float[] pos, double maxWorldCoord) {
+    return pos != null
+        && pos.length == 3
+        && Float.isFinite(pos[0])
+        && Float.isFinite(pos[1])
+        && Float.isFinite(pos[2])
+        && Math.abs(pos[0]) <= maxWorldCoord
+        && Math.abs(pos[1]) <= maxWorldCoord
+        && Math.abs(pos[2]) <= maxWorldCoord;
+  }
 
   static Packet encodePositionSync(int serial, float[] pos, int timeStamp) {
     PacketWriter writer = new PacketWriter();
@@ -85,12 +172,18 @@ final class VillageMotionFields {
 
   static ActionSync decodeActionSync(byte[] body) {
     PacketReader reader = new PacketReader(body);
+    if (reader.remaining() < ACTION_HEADER_BYTES) {
+      throw new IllegalArgumentException("Truncated ActionSyncPacket (0x66DC)");
+    }
     int serial = (int) reader.u32();
     int actionSerial = (int) reader.u32();
     int actionHash = (int) reader.u32();
     boolean hasParams = reader.u8() != 0;
     Map<String, String> params = new java.util.LinkedHashMap<>();
     if (hasParams) {
+      if (reader.remaining() < ACTION_PARAMS_HEADER_BYTES) {
+        throw new IllegalArgumentException("Truncated ActionSync Params header");
+      }
       if (reader.u16() != OpcodeHash.hash16("Params") || reader.u16() != MAP_TYPE_TAG) {
         throw new IllegalArgumentException("Invalid ActionSync Params header");
       }
@@ -101,6 +194,9 @@ final class VillageMotionFields {
       for (int i = 0; i < count; i++) {
         params.put(readWString(reader), readWString(reader));
       }
+    }
+    if (reader.remaining() < ACTION_TAIL_BYTES) {
+      throw new IllegalArgumentException("Truncated ActionSyncPacket (0x66DC) tail");
     }
     float x = f32(reader);
     float y = f32(reader);
@@ -123,6 +219,9 @@ final class VillageMotionFields {
   }
 
   private static String readWString(PacketReader reader) {
+    if (reader.remaining() < 2) {
+      throw new IllegalArgumentException("Truncated UTF-16LE wstring");
+    }
     int count = reader.u16();
     if (count == 0 || reader.remaining() < count * 2) {
       throw new IllegalArgumentException("Invalid UTF-16LE wstring");
