@@ -278,15 +278,19 @@ public final class QuestSync {
   }
 
   public void stageEvent(Session clientSession, boolean enabled) {
+    stageEvent(clientSession, enabled, false);
+  }
+
+  public void stageEvent(Session clientSession, boolean enabled, boolean allSectorsCleared) {
     if (clientSession.characterId() > 0 && !clientSession.villageEntry()) {
-      stageProgress.recordStageEvent(clientSession, enabled);
+      stageProgress.recordStageEvent(clientSession, enabled, allSectorsCleared);
       this.restore(clientSession);
     }
   }
 
   public void recordEntry(Session clientSession) {
     if (clientSession.characterId() > 0 && !clientSession.villageEntry()) {
-      stageProgress.recordStageEvent(clientSession, false);
+      stageProgress.recordStageEvent(clientSession, false, false);
     }
   }
 }

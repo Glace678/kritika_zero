@@ -133,10 +133,16 @@ final class QuestAvailabilityRegistrar {
     if (enters > 0) {
       QuestStageObjectives.counter(db, owner, quest, "ENTER", stageId, (int) enters);
     }
-    if (conditions.number("ClearCount", 0L) > 0
-        || QuestEligibilityRules.truth(conditions.value("ClearAllSector"))) {
-      int clears = (int) conditions.number("ClearCount", 1L);
-      QuestStageObjectives.counter(db, owner, quest, "CLEAR", stageId, clears);
+    boolean clearAllSector = QuestEligibilityRules.truth(conditions.value("ClearAllSector"));
+    long configuredClears = conditions.number("ClearCount", 0L);
+    if (clearAllSector) {
+      if (!QuestStageObjectives.hasCounter(db, owner, quest, "CLEAR", stageId)) {
+        int clears = Math.max(1, (int) conditions.number("ClearCount", 1L));
+        QuestStageObjectives.counter(
+            db, owner, quest, QuestStageObjectives.CLEAR_ALL_SECTOR, stageId, clears);
+      }
+    } else if (configuredClears > 0) {
+      QuestStageObjectives.counter(db, owner, quest, "CLEAR", stageId, (int) configuredClears);
     }
   }
 }

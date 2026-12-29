@@ -235,14 +235,15 @@ final class QuestAvailabilityIndex {
     }
   }
 
-  record AcceptRule(String id, String category, Set<String> classes, double min, double max,
-      List<String> all, List<String> any, List<String> exclusiveActive,
+  record AcceptRule(String id, String category, int repeatCount, Set<String> classes, double min,
+      double max, List<String> all, List<String> any, List<String> exclusiveActive,
       List<String> exclusiveCompleted, Map<String, String> items, Map<String, String> licenses,
       boolean supported) {
     static AcceptRule from(String id, String category, QuestRulesDao.Value accept) {
       var bounds = QuestRuntimeDao.questLevelBounds(accept.value("Level"));
       boolean validLevel = bounds == null || bounds.length == 2;
-      return new AcceptRule(id, category, Set.copyOf(accept.child("Classes").strings()),
+      return new AcceptRule(id, category, QuestRulesDao.repeatCount(accept),
+          Set.copyOf(accept.child("Classes").strings()),
           bounds == null || !validLevel ? Double.NEGATIVE_INFINITY : bounds[0],
           bounds == null || !validLevel ? Double.POSITIVE_INFINITY : bounds[1],
           accept.child("PrecedingQuests").strings(), accept.child("PrecedingQuestsTypeOr").strings(),
@@ -337,24 +338,9 @@ final class QuestAvailabilityIndex {
     }
 
     private boolean eligible(AcceptRule rule) throws Exception {
-      if (!rule.supported()) {
+      if (!rule.supported() || !cycleEligible(rule)) {
         return false;
       }
-
-      String cycle = switch (rule.category()) {
-        case "DAILY", "LIMIT_DAILY" -> this.day.toString();
-        case "WEEKLY" -> this.day.with(DayOfWeek.MONDAY).toString();
-        case "REPEAT" -> Long.toString(this.cycleCount.getOrDefault(rule.id(), 0L));
-        default -> "once";
-      };
-      if ("once".equals(cycle) && this.history.contains(rule.id())) {
-        return false;
-      }
-
-      if (this.cycles.getOrDefault(rule.id(), Set.of()).contains(cycle)) {
-        return false;
-      }
-
       if (!this.history.containsAll(rule.all())) {
         return false;
       }
@@ -388,6 +374,25 @@ final class QuestAvailabilityIndex {
         }
       }
       return true;
+    }
+
+    private boolean cycleEligible(AcceptRule rule) {
+      long repeatCompleted = this.cycleCount.getOrDefault(rule.id(), 0L);
+      String cycle = switch (rule.category()) {
+        case "DAILY", "LIMIT_DAILY" -> this.day.toString();
+        case "WEEKLY" -> this.day.with(DayOfWeek.MONDAY).toString();
+        case "REPEAT" -> Long.toString(repeatCompleted);
+        default -> "once";
+      };
+      if ("once".equals(cycle) && this.history.contains(rule.id())) {
+        return false;
+      }
+      if ("REPEAT".equals(rule.category())
+          && rule.repeatCount() > 0
+          && repeatCompleted >= rule.repeatCount()) {
+        return false;
+      }
+      return !this.cycles.getOrDefault(rule.id(), Set.of()).contains(cycle);
     }
   }
 
