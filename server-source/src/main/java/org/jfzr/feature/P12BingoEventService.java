@@ -15,6 +15,8 @@ import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.function.LongSupplier;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
@@ -27,6 +29,9 @@ import org.jfzr.protocol.PacketWriter;
  */
 public final class P12BingoEventService {
   public static final String DEFAULT_EVENT_ID = "BINGO_DEFAULT";
+  public static final String EVENT_CONFIG_KEY_PREFIX = P12BingoBoardStore.EVENT_CONFIG_KEY_PREFIX;
+  public static final String NORMAL_TICKET_ITEM_ID = P12BingoBoardStore.NORMAL_TICKET_ITEM_ID;
+  public static final String SELECT_TICKET_ITEM_ID = P12BingoBoardStore.SELECT_TICKET_ITEM_ID;
   public static final int AUTO_SELECT = -1;
   public static final int CELL_COUNT = 25;
   public static final int LINE_COUNT = 12;
@@ -63,6 +68,25 @@ public final class P12BingoEventService {
   /** Idempotently commits bingo DDL outside any rollbackable business transaction. */
   public static void ensureSchema(Database database) {
     P12BingoBoardStore.ensureSchema(database);
+  }
+
+  /** Returns the namespaced {@code p12_event_config} key for a bingo event ID. */
+  public static String eventConfigKey(String eventId) {
+    return P12BingoBoardStore.eventConfigKey(eventId);
+  }
+
+  /** Controlled registration entry for enabling/configuring a bingo event window. */
+  public static void registerEventWindow(
+      P12WaveStateDao stateDao,
+      String eventId,
+      boolean enabled,
+      long startAtMillis,
+      long endAtMillis) {
+    P12BingoBoardStore.registerEventWindow(stateDao, eventId, enabled, startAtMillis, endAtMillis);
+  }
+
+  static void setClockForTesting(LongSupplier clock) {
+    P12BingoBoardStore.setClockForTesting(clock);
   }
 
   /** Computes the 12-bit completed line mask for a 25-bit opened board mask. */
@@ -107,6 +131,10 @@ public final class P12BingoEventService {
       P12WaveStateDao stateDao, int characterId, byte[] body, Map<String, Object> overrides) {
     boolean emptyProbe = body == null || body.length == 0;
     String eventId = emptyProbe ? DEFAULT_EVENT_ID : parseSingleEventId(body);
+    if (!emptyProbe) {
+      P12BingoBoardStore.requireActiveEvent(
+          stateDao, eventId, P12BingoBoardStore.currentEffectiveMillis());
+    }
     BoardState board = P12BingoBoardStore.loadBoardReadOnly(stateDao.database(), characterId, eventId);
     overrides.put("Result", 0);
     overrides.put("EventId", board.eventId());
@@ -123,7 +151,8 @@ public final class P12BingoEventService {
   private static void handleBingoItemUse(
       P12WaveStateDao stateDao, int characterId, byte[] body, Map<String, Object> overrides) {
     ItemUseRequest req = parseItemUseRequest(body);
-    long nowMillis = System.currentTimeMillis();
+    long nowMillis = P12BingoBoardStore.currentEffectiveMillis();
+    P12BingoBoardStore.requireActiveEvent(stateDao, req.eventId(), nowMillis);
     DrawOutcome outcome =
         stateDao.runAtomic(
             true, connection -> executeDrawInTx(connection, characterId, req, nowMillis));
@@ -143,10 +172,15 @@ public final class P12BingoEventService {
     if (req.boardNumber() > 0 && req.boardNumber() != current.boardNumber()) {
       throw new BusinessRejectionException("Stale bingo board number");
     }
-    int chosenCell = resolveTargetCell(current, req.selectedNumber());
     boolean stockBacked = P12BingoBoardStore.hasStockInventory(connection);
+    boolean clientSelected = req.selectedNumber() != AUTO_SELECT;
+    if (clientSelected && !stockBacked) {
+      throw new BusinessRejectionException("Client-selected bingo cell requires select ticket");
+    }
+    int chosenCell = resolveTargetCell(current, req.selectedNumber(), clientSelected);
     if (stockBacked) {
-      P12BingoBoardStore.consumeBingoTicketInTx(connection, characterId, req.tabIndex(), req.slotIndex());
+      P12BingoBoardStore.consumeBingoTicketInTx(
+          connection, characterId, req.tabIndex(), req.slotIndex(), clientSelected);
     }
     int nextOpened = current.openedMask() | (1 << chosenCell);
     int newLines = computeCompletedLines(nextOpened) & ~current.claimedLineMask();
@@ -179,7 +213,8 @@ public final class P12BingoEventService {
     if (threshold < 1 || threshold > LINE_COUNT) {
       throw new BusinessRejectionException("Invalid bingo stack reward threshold: " + threshold);
     }
-    long nowMillis = System.currentTimeMillis();
+    long nowMillis = P12BingoBoardStore.currentEffectiveMillis();
+    P12BingoBoardStore.requireActiveEvent(stateDao, eventId, nowMillis);
     stateDao.runAtomic(
         true, connection -> claimStackRewardInTx(connection, characterId, eventId, threshold, nowMillis));
   }
@@ -231,7 +266,8 @@ public final class P12BingoEventService {
       throw new BusinessRejectionException("Invalid bingo reset payload");
     }
     int expectedBoard = requestedBoard;
-    long nowMillis = System.currentTimeMillis();
+    long nowMillis = P12BingoBoardStore.currentEffectiveMillis();
+    P12BingoBoardStore.requireActiveEvent(stateDao, eventId, nowMillis);
     int nextBoardNumber =
         stateDao.runAtomic(
             true, connection -> resetBoardInTx(connection, characterId, eventId, expectedBoard, nowMillis));
@@ -272,13 +308,17 @@ public final class P12BingoEventService {
     return nextBoard;
   }
 
-  private static int resolveTargetCell(BoardState board, int selectedNumber) {
+  private static int resolveTargetCell(
+      BoardState board, int selectedNumber, boolean allowClientSelection) {
     int openedMask = board.openedMask() & FULL_BOARD_MASK;
     if (openedMask == FULL_BOARD_MASK) {
       throw new BusinessRejectionException("Bingo board is already complete");
     }
     if (selectedNumber == AUTO_SELECT) {
-      return selectUnopenedCell(board, openedMask);
+      return selectUnopenedCell(openedMask);
+    }
+    if (!allowClientSelection) {
+      throw new BusinessRejectionException("Client-selected bingo cell requires select ticket");
     }
     if (selectedNumber < 0 || selectedNumber >= CELL_COUNT) {
       throw new BusinessRejectionException("Bingo cell index out of range: " + selectedNumber);
@@ -289,9 +329,9 @@ public final class P12BingoEventService {
     return selectedNumber;
   }
 
-  private static int selectUnopenedCell(BoardState board, int openedMask) {
+  private static int selectUnopenedCell(int openedMask) {
     int unopenedCount = CELL_COUNT - Integer.bitCount(openedMask);
-    int targetOrdinal = Math.floorMod(mixDrawSeed(board), unopenedCount);
+    int targetOrdinal = ThreadLocalRandom.current().nextInt(unopenedCount);
     int seen = 0;
     for (int cell = 0; cell < CELL_COUNT; cell++) {
       if ((openedMask & (1 << cell)) != 0) {
@@ -303,16 +343,6 @@ public final class P12BingoEventService {
       seen++;
     }
     throw new BusinessRejectionException("No unopened bingo cell available");
-  }
-
-  private static int mixDrawSeed(BoardState board) {
-    int hash = board.characterId() * 31 + board.eventId().hashCode();
-    hash = hash * 31 + board.boardNumber();
-    hash = hash * 31 + board.openedMask();
-    hash ^= (hash >>> 16);
-    hash *= 0x7feb352d;
-    hash ^= (hash >>> 15);
-    return hash;
   }
 
   private static void grantNewLineRewardsInTx(

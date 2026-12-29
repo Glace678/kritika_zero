@@ -11,14 +11,27 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.Set;
 import java.util.WeakHashMap;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.LongSupplier;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.feature.P12BingoEventService.BoardState;
 
 final class P12BingoBoardStore {
+  static final String EVENT_CONFIG_KEY_PREFIX = "bingo:";
+  static final String NORMAL_TICKET_ITEM_ID = "P12_Bingo_Ticket";
+  static final String SELECT_TICKET_ITEM_ID = "P12_Bingo_Select_Ticket";
+  private static final Set<String> ALLOWED_TICKET_ITEM_IDS =
+      Set.of(NORMAL_TICKET_ITEM_ID, SELECT_TICKET_ITEM_ID);
+
+  private static volatile LongSupplier wallClock = System::currentTimeMillis;
+  private static final AtomicLong HIGH_WATER_MILLIS = new AtomicLong(0L);
+
   private static final Object SCHEMA_LOCK = new Object();
   private static final WeakHashMap<Database, Boolean> ENSURED_DBS = new WeakHashMap<>();
 
@@ -46,6 +59,42 @@ final class P12BingoBoardStore {
           + "PRIMARY KEY (character_id, event_id, board_number, reward_key))";
 
   private P12BingoBoardStore() {}
+
+  static String eventConfigKey(String eventId) {
+    return EVENT_CONFIG_KEY_PREFIX + eventId;
+  }
+
+  static void registerEventWindow(
+      P12WaveStateDao stateDao,
+      String eventId,
+      boolean enabled,
+      long startAtMillis,
+      long endAtMillis) {
+    if (eventId == null || eventId.isBlank() || !eventId.equals(eventId.strip())) {
+      throw new IllegalArgumentException("Invalid bingo eventId");
+    }
+    if (startAtMillis > 0L && endAtMillis > 0L && endAtMillis < startAtMillis) {
+      throw new IllegalArgumentException("Invalid bingo event window");
+    }
+    P12EventConfigStore.configureWindow(
+        stateDao, eventConfigKey(eventId), enabled, startAtMillis, endAtMillis);
+  }
+
+  static void setClockForTesting(LongSupplier clock) {
+    wallClock = clock != null ? clock : System::currentTimeMillis;
+    HIGH_WATER_MILLIS.set(0L);
+  }
+
+  static long currentEffectiveMillis() {
+    long now = wallClock.getAsLong();
+    return HIGH_WATER_MILLIS.accumulateAndGet(now, Math::max);
+  }
+
+  static void requireActiveEvent(P12WaveStateDao stateDao, String eventId, long nowMillis) {
+    if (!P12EventConfigStore.isEventActive(stateDao, eventConfigKey(eventId), nowMillis)) {
+      throw new BusinessRejectionException("Inactive or unregistered bingo event: " + eventId);
+    }
+  }
 
   static void ensureSchema(Database database) {
     if (database == null) {
@@ -165,8 +214,21 @@ final class P12BingoBoardStore {
         && TradeModels.tableExists(connection, "character_inventory");
   }
 
-  static void consumeBingoTicketInTx(
-      Connection connection, int characterId, int tabIndex, int slotIndex) throws SQLException {
+  static boolean isAllowedTicketItem(String itemId) {
+    return itemId != null && ALLOWED_TICKET_ITEM_IDS.contains(itemId);
+  }
+
+  static boolean isSelectTicketItem(String itemId) {
+    return SELECT_TICKET_ITEM_ID.equals(itemId);
+  }
+
+  static String consumeBingoTicketInTx(
+      Connection connection,
+      int characterId,
+      int tabIndex,
+      int slotIndex,
+      boolean requireSelectTicket)
+      throws SQLException {
     if (tabIndex < 0 || slotIndex < 0) {
       throw new BusinessRejectionException("Invalid bingo ticket inventory slot");
     }
@@ -176,11 +238,12 @@ final class P12BingoBoardStore {
     boolean hasTab = StockLedgerRows.hasColumn(connection, "character_inventory", "tab");
     String selectSql =
         hasTab
-            ? "SELECT id, stack_count FROM character_inventory "
+            ? "SELECT id, item_id, stack_count FROM character_inventory "
                 + "WHERE character_id = ? AND tab = ? AND slot_index = ? AND equipped = 0 LIMIT 2"
-            : "SELECT id, stack_count FROM character_inventory "
+            : "SELECT id, item_id, stack_count FROM character_inventory "
                 + "WHERE character_id = ? AND slot_index = ? AND equipped = 0 LIMIT 2";
     long rowId;
+    String itemId;
     int stackCount;
     try (PreparedStatement query = connection.prepareStatement(selectSql)) {
       query.setInt(1, characterId);
@@ -195,13 +258,21 @@ final class P12BingoBoardStore {
           throw new BusinessRejectionException("Missing bingo ticket at slot " + slotIndex);
         }
         rowId = rows.getLong(1);
-        stackCount = rows.getInt(2);
+        itemId = rows.getString(2);
+        stackCount = rows.getInt(3);
+        if (!isAllowedTicketItem(itemId)) {
+          throw new BusinessRejectionException("Item is not a valid bingo ticket: " + itemId);
+        }
+        if (requireSelectTicket && !isSelectTicketItem(itemId)) {
+          throw new BusinessRejectionException("Client-selected bingo cell requires select ticket");
+        }
         if (stackCount < 1 || rows.next()) {
           throw new BusinessRejectionException("Invalid bingo ticket stack at slot " + slotIndex);
         }
       }
     }
-    deductSingleTicketInTx(connection, characterId, rowId, stackCount);
+    deductSingleTicketInTx(connection, characterId, rowId, itemId, stackCount);
+    return itemId;
   }
 
   static void grantRewardItemInTx(
@@ -224,15 +295,18 @@ final class P12BingoBoardStore {
   }
 
   private static void deductSingleTicketInTx(
-      Connection connection, int characterId, long rowId, int stackCount) throws SQLException {
+      Connection connection, int characterId, long rowId, String itemId, int stackCount)
+      throws SQLException {
     String sql =
         stackCount > 1
             ? "UPDATE character_inventory SET stack_count = stack_count - 1 "
-                + "WHERE id = ? AND character_id = ? AND equipped = 0 AND stack_count >= 1"
-            : "DELETE FROM character_inventory WHERE id = ? AND character_id = ? AND equipped = 0";
+                + "WHERE id = ? AND character_id = ? AND item_id = ? AND equipped = 0 AND stack_count >= 1"
+            : "DELETE FROM character_inventory "
+                + "WHERE id = ? AND character_id = ? AND item_id = ? AND equipped = 0 AND stack_count = 1";
     try (PreparedStatement statement = connection.prepareStatement(sql)) {
       statement.setLong(1, rowId);
       statement.setInt(2, characterId);
+      statement.setString(3, itemId);
       if (statement.executeUpdate() != 1) {
         throw new BusinessRejectionException("Concurrent bingo ticket consumption rejected");
       }
