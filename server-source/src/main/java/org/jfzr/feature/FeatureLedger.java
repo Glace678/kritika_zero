@@ -29,12 +29,16 @@ final class FeatureLedger {
 
       return statement;
     } catch (SQLException ex) {
-      try {
-        statement.close();
-      } catch (SQLException close) {
-        ex.addSuppressed(close);
-      }
+      closeAfterFailure(statement, ex);
       throw ex;
+    }
+  }
+
+  private static void closeAfterFailure(PreparedStatement statement, SQLException primary) {
+    try {
+      statement.close();
+    } catch (SQLException close) {
+      primary.addSuppressed(close);
     }
   }
 
@@ -118,17 +122,20 @@ final class FeatureLedger {
     if (item.member) {
       extend(connection, account, FeatureService.parseDays(item.memo), DailyGrants.now());
     } else {
+      int slot = db.nextSlotIndex(connection, role, "PURCHASE");
       write(
           connection,
           "INSERT INTO"
               + " character_cash_storage(character_id,item_row_id,item_id,product_id,"
               + "status,tab,slot_index,stack_count)"
               + " VALUES(?,?,?,?,'STORED','PURCHASE',?,1)",
-          role,
-          item.row,
-          item.item,
-          id,
-          db.nextSlotIndex(connection, role, "PURCHASE"));
+          role, item.row, item.item, id, slot);
+      String saved = """
+          SELECT 1 FROM character_cash_storage WHERE rowid=last_insert_rowid()
+          AND character_id=? AND item_row_id=? AND item_id IS ? AND product_id=?
+          AND status='STORED' AND tab='PURCHASE' AND slot_index=? AND stack_count=1
+          """;
+      requireSaved(connection, saved, role, item.row, item.item, id, slot);
     }
   }
 
@@ -165,32 +172,48 @@ final class FeatureLedger {
           return storageFailure;
         }
       }
+      int cashAfter = cash - item.price;
       write(
           connection,
           "UPDATE account SET cash_point=cash_point-? WHERE id=? AND cash_point>=?",
-          item.price,
-          account,
-          item.price);
+          item.price, account, item.price);
       deliverPurchasedProduct(connection, db, account, role, id, item);
-      write(
-          connection,
-          "INSERT INTO"
-              + " cash_purchase_log(account_id,character_id,product_id,price_point,cash_point_after,result)"
-              + " VALUES(?,?,?,?,?,'OK')",
-          account,
-          role,
-          id,
-          item.price,
-          cash - item.price);
+      recordPurchase(connection, account, role, id, item.price, cashAfter);
+      requireSaved(connection, "SELECT 1 FROM account WHERE id=? AND cash_point=?",
+          account, cashAfter);
       tx.commit();
       return new FeatureService.Result(
           true,
           "OK",
           item.member ? "会员续费 " + FeatureService.parseDays(item.memo) + " 天" : "购买成功",
-          cash - item.price);
+          cashAfter);
     } catch (SQLException ex) {
       throw new IllegalStateException("Local checkout rolled back", ex);
     }
+  }
+
+  private static void requireSaved(Connection connection, String sql, Object... args)
+      throws SQLException {
+    if (value(connection, sql, args) != 1) {
+      throw new SQLException("Local ledger saved values differ from the purchase");
+    }
+  }
+
+  private static void recordPurchase(
+      Connection connection, long account, long role, String id, int price, int cashAfter)
+      throws SQLException {
+    write(
+        connection,
+        "INSERT INTO"
+            + " cash_purchase_log(account_id,character_id,product_id,price_point,cash_point_after,result)"
+            + " VALUES(?,?,?,?,?,'OK')",
+        account, role, id, price, cashAfter);
+    String saved = """
+        SELECT 1 FROM cash_purchase_log WHERE rowid=last_insert_rowid()
+        AND account_id=? AND character_id=? AND product_id=? AND price_point=?
+        AND cash_point_after=? AND result='OK'
+        """;
+    requireSaved(connection, saved, account, role, id, price, cashAfter);
   }
 
   static void extend(FeatureDb db, long account, int days) {
@@ -232,6 +255,8 @@ final class FeatureLedger {
             + " membership_expire=excluded.membership_expire,updated_at=CURRENT_TIMESTAMP",
         account,
         expiry);
+    requireSaved(connection,
+        "SELECT 1 FROM account_vip WHERE account_id=? AND membership_expire=?", account, expiry);
   }
 
   private record DailySnapshot(long points, String lastDaily, String ticket) {}

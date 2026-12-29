@@ -814,7 +814,61 @@ public class RecoveryRegression {
         "PASS: concurrent live scene leases, wrap and safe reuse; committed quest notification isolation");
   }
 
+  private static void verifyCheckoutWriteReceipts(Path root, String fault) throws Exception {
+    try (var db = new org.jfzr.data.Database(root.resolve("isolated-checkout.sqlite").toString())) {
+      createCommerceFixtures(db);
+      var dao = new org.jfzr.feature.FeatureDb(db);
+      var service = new org.jfzr.feature.FeatureService(dao);
+      String trigger = switch (fault) {
+        case "wallet" -> "AFTER UPDATE OF cash_point ON account BEGIN UPDATE account SET cash_point=8 WHERE id=NEW.id; END";
+        case "storage-delete" -> "AFTER INSERT ON character_cash_storage BEGIN DELETE FROM character_cash_storage WHERE rowid=NEW.rowid; END";
+        case "storage-fields" -> "AFTER INSERT ON character_cash_storage BEGIN UPDATE character_cash_storage SET stack_count=2 WHERE rowid=NEW.rowid; END";
+        case "receipt" -> "AFTER INSERT ON cash_purchase_log BEGIN UPDATE cash_purchase_log SET cash_point_after=-1 WHERE rowid=NEW.rowid; END";
+        case "expiry" -> "AFTER INSERT ON account_vip BEGIN UPDATE account_vip SET membership_expire='2000-01-01 00:00:00' WHERE account_id=NEW.account_id; END";
+        default -> throw new IllegalArgumentException(fault);
+      };
+      try (var connection = db.open(); var sql = connection.createStatement()) {
+        sql.execute("DROP TRIGGER fixture_disk_error");
+        sql.execute("CREATE TRIGGER fixture_bad_receipt " + trigger);
+      }
+      boolean membership = fault.equals("expiry");
+      String product = membership ? "month" : "gear";
+      try {
+        service.purchase(1, 7, product);
+        throw new AssertionError("Unexpected successful checkout after a bad saved value: " + fault);
+      } catch (IllegalStateException expected) {
+        if (!(expected.getCause() instanceof java.sql.SQLException)) {
+          throw expected;
+        }
+      }
+      if (dao.cashPoint(1) != 12 || ledgerValue(db, "SELECT COUNT(*) FROM cash_purchase_log") != 0
+          || ledgerValue(db, "SELECT COUNT(*) FROM character_cash_storage") != 0
+          || ledgerValue(db, "SELECT COUNT(*) FROM account_vip") != 0) {
+        throw new AssertionError("Failed checkout did not roll back atomically: " + fault);
+      }
+      try (var connection = db.open(); var sql = connection.createStatement()) {
+        sql.execute("DROP TRIGGER fixture_bad_receipt");
+      }
+      int remaining = membership ? 8 : 9;
+      if (!service.purchase(1, 7, product).ok() || dao.cashPoint(1) != remaining
+          || ledgerValue(db, "SELECT COUNT(*) FROM cash_purchase_log WHERE cash_point_after=" + remaining) != 1
+          || ledgerValue(db, "SELECT COUNT(*) FROM character_cash_storage") != (membership ? 0 : 1)
+          || ledgerValue(db, "SELECT COUNT(*) FROM account_vip") != (membership ? 1 : 0)) {
+        throw new AssertionError("Clean retry did not write the exact transaction");
+      }
+      System.out.println("PASS: checkout ordinary rollback and exact retry: " + fault);
+    }
+  }
+
   public static void main(String[] args) throws Exception {
+    if (args[0].equals("--checkout-write-receipts")) {
+      verifyCheckoutWriteReceipts(Path.of(args[1]), args[2]);
+      return;
+    }
+    if (args[0].equals("--checkout-original")) {
+      auditCommerce(Path.of(args[1]));
+      return;
+    }
     verifyOpcodeRegistry();
 
     lifecycleContracts();
