@@ -8,6 +8,7 @@ package org.jfzr.feature;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.time.Clock;
+import java.time.Instant;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
@@ -30,6 +31,10 @@ public final class DailyMissionService {
     this.db = Objects.requireNonNull(db);
     this.rules = Objects.requireNonNull(rules);
     this.clock = Objects.requireNonNull(clock);
+  }
+
+  Instant now() {
+    return clock.instant();
   }
 
   public LocalDate currentDay() {
@@ -58,6 +63,10 @@ public final class DailyMissionService {
   public boolean isOnce(String id) {
     var rule = rules.rules().get(id);
     return rule != null && rule.period() == DailyMissionRules.Period.ONCE;
+  }
+
+  public boolean isDailyBox(String id) {
+    return id != null && rules.dailyBoxes().stream().anyMatch(box -> box.id().equals(id));
   }
 
   private static java.util.TreeMap<String, Integer> remainingTargets(

@@ -8,7 +8,6 @@ package org.jfzr.feature;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.time.Clock;
-import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Map;
@@ -75,7 +74,7 @@ public final class DailyMissionSync {
     }
   }
 
-  private static void claimDailyMissions(
+  static void claimDailyMissions(
       GameContext gameContext,
       Session clientSession,
       DailyMissionService missions,
@@ -91,17 +90,20 @@ public final class DailyMissionSync {
 
       DailyMissionService.Claimed grant;
       try {
-        grant = missions.claim(owner, id);
+        grant =
+            missionType == 2 && missions.isDailyBox(id)
+                ? missions.claimDailyBox(owner, id)
+                : missions.claim(owner, id);
       } catch (IllegalArgumentException | RewardInventory.Full rejected) {
         LOG.debug("Daily claim was not committed ({})", rejected.getClass().getSimpleName());
         continue;
       }
-      complete.add(id);
       if (grant.granted()) {
+        complete.add(id);
         publishDailyClaim(gameContext, clientSession, grant);
       }
     }
-    gameContext.sendPacket(clientSession, DailyMissionWire.complete(complete, Instant.now()));
+    gameContext.sendPacket(clientSession, DailyMissionWire.complete(complete, missions.now()));
     gameContext.sendPacket(clientSession, achievementPacket(missions.achievement(owner)));
   }
 
