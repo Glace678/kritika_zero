@@ -163,8 +163,11 @@ public final class P12InventoryTransformService {
       return;
     }
     if (opcode == OP_STAR_ENGRAVE_PIECE) {
-      int pieces = stateDao.incrementProgressionLevel(characterId, "star_engrave_pieces", "OK", 1);
-      overrides.put("IsMakeSuccess", pieces > 0);
+      StarEngraveService.makePiece(stateDao, characterId, clientSession, packet, overrides);
+      return;
+    }
+    if (opcode == OP_STAR_ENGRAVE_LEVELUP) {
+      StarEngraveService.levelUp(stateDao, characterId, clientSession, packet, overrides);
       return;
     }
     if (opcode == OP_UPGRADE_JEWEL_ITEM) {
