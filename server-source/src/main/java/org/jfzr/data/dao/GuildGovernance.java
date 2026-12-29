@@ -7,6 +7,7 @@ package org.jfzr.data.dao;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.util.List;
 import java.util.Map;
 
@@ -44,32 +45,48 @@ final class GuildGovernance {
         });
   }
 
-  static GuildDao.Change breakup(GuildDao owner, long breakupId, String breakupKey) {
-    return owner.transaction(
-        connection -> {
-          GuildDao.Guild currentGuild = GuildDirectory.current(connection, breakupId);
-          if (currentGuild == null || !currentGuild.id().equals(breakupKey)) {
-            return new GuildDao.Change(1, currentGuild, breakupId, false);
-          } else if (!currentGuild.novice() && currentGuild.master() == breakupId) {
-            for (String text : List.of("guild_member", "guild_application", "guild_invitation")) {
-              try (PreparedStatement statement =
-                  connection.prepareStatement("DELETE FROM " + text + " WHERE guild_id=?")) {
-                statement.setLong(1, currentGuild.oid());
-                statement.executeUpdate();
-              }
-            }
+  static GuildDao.Change breakup(GuildDao owner, long role, String guildKey) {
+    return owner.transaction(connection -> {
+      GuildDao.Guild guild = GuildDirectory.current(connection, role);
+      if (guild == null || !guild.id().equals(guildKey)) {
+        return new GuildDao.Change(1, guild, role, false);
+      }
+      if (guild.novice() || guild.master() != role) {
+        return new GuildDao.Change(2, guild, role, false);
+      }
+      for (String table : List.of("guild_member", "guild_application", "guild_invitation")) {
+        deleteGuildRows(connection, table, "guild_id", guild.oid());
+      }
+      deleteGuildRows(connection, "game_guild", "id", guild.oid());
+      requireDissolved(connection, guild.oid());
+      return new GuildDao.Change(0, guild, role, true);
+    });
+  }
 
-            try (PreparedStatement deleteGameGuild =
-                connection.prepareStatement("DELETE FROM game_guild WHERE id=?")) {
-              deleteGameGuild.setLong(1, currentGuild.oid());
-              deleteGameGuild.executeUpdate();
-            }
+  private static void deleteGuildRows(Connection connection, String table, String column, long id)
+      throws SQLException {
+    try (PreparedStatement delete = connection.prepareStatement(
+        "DELETE FROM " + table + " WHERE " + column + "=?")) {
+      delete.setLong(1, id);
+      delete.executeUpdate();
+    }
+  }
 
-            return new GuildDao.Change(0, currentGuild, breakupId, true);
-          } else {
-            return new GuildDao.Change(2, currentGuild, breakupId, false);
-          }
-        });
+  private static void requireDissolved(Connection connection, long id) throws SQLException {
+    String sql = "SELECT EXISTS(SELECT 1 FROM game_guild WHERE id=?)"
+        + " OR EXISTS(SELECT 1 FROM guild_member WHERE guild_id=?)"
+        + " OR EXISTS(SELECT 1 FROM guild_application WHERE guild_id=?)"
+        + " OR EXISTS(SELECT 1 FROM guild_invitation WHERE guild_id=?)";
+    try (PreparedStatement query = connection.prepareStatement(sql)) {
+      for (int parameter = 1; parameter <= 4; parameter++) {
+        query.setLong(parameter, id);
+      }
+      try (ResultSet rows = query.executeQuery()) {
+        if (!rows.next() || rows.getBoolean(1)) {
+          throw new SQLException("Guild dissolution left persisted rows");
+        }
+      }
+    }
   }
 
   static GuildDao.Change kick(GuildDao owner, long kickId, String kickKey, String inputKickKey) {
@@ -137,41 +154,30 @@ final class GuildGovernance {
         });
   }
 
-  static Map<String, Object> dynamic(GuildDao owner, long dynamicId) {
-    GuildMembership.reconcile(owner, dynamicId);
-    GuildDao.Guild currentGuild = GuildDirectory.current(owner, dynamicId);
-    String text =
-        currentGuild == null
-            ? "UNKNOWN"
-            : GuildDirectory.members(owner, currentGuild.oid()).stream()
-                .filter(member -> member.character() == dynamicId)
-                .findFirst()
-                .map(GuildDao.Member::grade)
-                .orElse("UNKNOWN");
-    String currentText = "NONE";
-
+  static Map<String, Object> dynamic(GuildDao owner, long role) {
+    GuildMembership.reconcile(owner, role);
+    // The guild ID, grade and novice state belong to the same SQLite read snapshot.
+    String sql = "SELECT COALESCE(g.id,0),"
+        + " CASE WHEN g.id IS NULL OR ch.id IS NULL THEN 'UNKNOWN' ELSE COALESCE(m.grade,'UNKNOWN') END,"
+        + " CASE WHEN n.character_id IS NULL THEN 'NONE' ELSE n.state END"
+        + " FROM (SELECT ? AS character_id) r"
+        + " LEFT JOIN guild_member m ON m.character_id=r.character_id"
+        + " LEFT JOIN game_guild g ON g.id=m.guild_id"
+        + " LEFT JOIN game_character ch ON ch.id=r.character_id"
+        + " LEFT JOIN character_novice_guild n ON n.character_id=r.character_id";
     try (Connection connection = owner.db.open();
-        PreparedStatement findCharacterNoviceGuild =
-            connection.prepareStatement(
-                "SELECT state FROM character_novice_guild WHERE character_id=?"); ) {
-      findCharacterNoviceGuild.setLong(1, dynamicId);
-
-      try (ResultSet rows = findCharacterNoviceGuild.executeQuery()) {
-        if (rows.next()) {
-          currentText = rows.getString(1);
+        PreparedStatement query = connection.prepareStatement(sql)) {
+      query.setLong(1, role);
+      try (ResultSet rows = query.executeQuery()) {
+        if (!rows.next()) {
+          throw new SQLException("Guild dynamic view missing");
         }
+        return Map.of("OidGuild", rows.getLong(1), "GradeInGuild", rows.getString(2),
+            "NoviceGuildJoin", rows.getString(3));
       }
     } catch (Exception failure) {
       throw new IllegalStateException(failure);
     }
-
-    return Map.of(
-        "OidGuild",
-        currentGuild == null ? 0L : currentGuild.oid(),
-        "GradeInGuild",
-        text,
-        "NoviceGuildJoin",
-        currentText);
   }
 
   static GuildDao.Change edit(

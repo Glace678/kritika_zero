@@ -41,17 +41,14 @@ public record WorldTuning(
   public int kills(int level) {
     if (level <= 15) {
       return novice;
-    } else {
-      if (level <= 35) {
-        return rising;
-      } else {
-        if (level <= 55) {
-          return veteran;
-        } else {
-          return endgame;
-        }
-      }
     }
+    if (level <= 35) {
+      return rising;
+    }
+    if (level <= 55) {
+      return veteran;
+    }
+    return endgame;
   }
 
   public static WorldTuning from(Properties properties) {

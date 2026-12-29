@@ -38,6 +38,14 @@ public final class QuestRawXmlImportRegression {
   private QuestRawXmlImportRegression() {}
 
   public static void main(String[] args) throws Exception {
+    if (args.length == 4 && args[0].equals("--progression-fault")) {
+      progressionFault(Path.of(args[1]).toRealPath(), Path.of(args[2]), args[3]);
+      return;
+    }
+    if (args.length == 4 && args[0].equals("--title-fault")) {
+      titleFault(Path.of(args[1]).toRealPath(), Path.of(args[2]), args[3]);
+      return;
+    }
     check(args.length == CASES.size() + 3, "Expected exactly twelve static XML sources");
     Path root = Path.of(args[0]).toRealPath();
     Path work = Path.of(args[1]).toRealPath();
@@ -184,6 +192,167 @@ public final class QuestRawXmlImportRegression {
         check(rows.next() && rows.getLong(1) == rows.getLong(2), "Wrong source rows");
         return rows.getLong(1);
       }
+    }
+  }
+
+  private static void progressionFault(Path resource, Path scratch, String fault) throws Exception {
+    check(!Files.exists(scratch) && !scratch.toAbsolutePath().startsWith(resource),
+        "fresh separate progression fixture");
+    Files.createDirectories(scratch);
+    try (var db = new Database(scratch.resolve("owned-progression.sqlite").toString());
+        var connection = db.open(); var sql = connection.createStatement()) {
+      sql.execute("CREATE TABLE character_exp_curve(level INTEGER PRIMARY KEY,required_exp INTEGER,source TEXT)");
+      sql.execute("CREATE TABLE gameplay_setting(key TEXT PRIMARY KEY,value TEXT,source TEXT)");
+      sql.execute("INSERT INTO character_exp_curve VALUES(1,123456,'administrator')");
+      if (!fault.equals("warm-parity")) {
+        rejectProgressionWrite(db, sql, resource, fault);
+      }
+      org.jfzr.data.ProgressionMigration.apply(db, resource.toString());
+      verifyProgressionRows(sql, resource);
+      measureWarmProgression(db, sql, resource, !fault.equals("warm-parity"));
+    }
+  }
+
+  private static void rejectProgressionWrite(Database db, java.sql.Statement sql, Path resource, String fault)
+      throws Exception {
+    String target = switch (fault) {
+      case "curve-ignore" -> "INSERT ON character_exp_curve WHEN NEW.level=2";
+      case "maximum-ignore" -> "INSERT ON gameplay_setting WHEN NEW.key='progression.max_level'";
+      default -> throw new IllegalArgumentException(fault);
+    };
+    sql.execute("CREATE TRIGGER rejected_progression BEFORE " + target + " BEGIN SELECT RAISE(IGNORE); END");
+    try {
+      org.jfzr.data.ProgressionMigration.apply(db, resource.toString());
+      throw new AssertionError("false successful ordinary progression " + fault + " rows="
+          + rowCount(sql, "SELECT count(*) FROM character_exp_curve"));
+    } catch (IllegalStateException failure) {
+      check(failure.getCause() instanceof java.sql.SQLException, failure.toString());
+    }
+    check(rowCount(sql, "SELECT count(*) FROM character_exp_curve") == 1
+        && rowCount(sql, "SELECT count(*) FROM gameplay_setting") == 0, "partial progression import");
+    sql.execute("DROP TRIGGER rejected_progression");
+  }
+
+  private static void verifyProgressionRows(java.sql.Statement sql, Path resource) throws Exception {
+    Path catalog = resource.resolve("Common/Database");
+    var curve = org.jfzr.data.dao.QuestRulesDao.document(catalog.resolve("ExpTable.xml"));
+    var elements = ((org.w3c.dom.Element) curve.getElementsByTagName("ExpTable").item(0)).getChildNodes();
+    var values = new java.util.ArrayList<Long>();
+    for (int index = 0; index < elements.getLength(); index++) {
+      if (elements.item(index) instanceof org.w3c.dom.Element element && element.getTagName().equals("item")) {
+        values.add(Long.parseLong(element.getAttribute("value")));
+      }
+    }
+    var info = org.jfzr.data.dao.QuestRulesDao.document(catalog.resolve("GeneralInfo_CN.xml"));
+    var max = (org.w3c.dom.Element) info.getElementsByTagName("MaxLevel").item(0);
+    int maximum = Integer.parseInt(max.getAttribute("value"));
+    try (var rows = sql.executeQuery("SELECT level,required_exp,source FROM character_exp_curve ORDER BY level")) {
+      for (int index = 0; index < values.size(); index++) {
+        check(rows.next() && rows.getInt(1) == index + 1, "missing original level");
+        long expected = index == 0 ? 123456 : values.get(index);
+        check(rows.getLong(2) == expected, "source experience mismatch");
+      }
+      check(!rows.next(), "extra levels");
+    }
+    check(rowCount(sql, "SELECT CAST(value AS INTEGER) FROM gameplay_setting WHERE key='progression.max_level'")
+        == maximum, "original maximum mismatch");
+    System.out.printf("PROGRESSION_ROWS levels=%d maximum=%d original_admin=123456%n", values.size(), maximum);
+  }
+
+  private static void measureWarmProgression(Database db, java.sql.Statement sql, Path resource, boolean checked)
+      throws Exception {
+    sql.execute("CREATE TABLE progression_attempts(curve INTEGER,maximum INTEGER)");
+    sql.execute("INSERT INTO progression_attempts VALUES(0,0)");
+    sql.execute("""
+        CREATE TRIGGER count_existing_curve BEFORE INSERT ON character_exp_curve
+        BEGIN UPDATE progression_attempts SET curve=curve+1; END
+        """);
+    sql.execute("""
+        CREATE TRIGGER count_existing_maximum BEFORE INSERT ON gameplay_setting
+        BEGIN UPDATE progression_attempts SET maximum=maximum+1; END
+        """);
+    org.jfzr.data.ProgressionMigration.apply(db, resource.toString());
+    long curve = rowCount(sql, "SELECT curve FROM progression_attempts");
+    long maximum = rowCount(sql, "SELECT maximum FROM progression_attempts");
+    verifyProgressionRows(sql, resource);
+    if (checked) {
+      check(curve == 0 && maximum == 0, "warm progression retried already existing definitions");
+    }
+    System.out.printf("PROGRESSION_WARM attempted_curve=%d attempted_maximum=%d%n", curve, maximum);
+  }
+
+  private static void titleFault(Path resource, Path scratch, String fault) throws Exception {
+    check(!Files.exists(scratch) && !scratch.toAbsolutePath().startsWith(resource),
+        "fresh separate title fixture");
+    Files.createDirectories(scratch);
+    var expected = titleIds(resource);
+    check(expected.size() > 1, "original title definitions unavailable");
+    var ids = expected.iterator();
+    String local = ids.next(), rejected = ids.next();
+    try (var db = new Database(scratch.resolve("owned-title.sqlite").toString());
+        var connection = db.open(); var sql = connection.createStatement()) {
+      sql.execute("CREATE TABLE gameplay_import_state(source TEXT PRIMARY KEY,stamp TEXT)");
+      sql.execute("CREATE TABLE quest_title_definition(title_id TEXT PRIMARY KEY,definition_xml TEXT,source TEXT)");
+      try (var insert = connection.prepareStatement("INSERT INTO quest_title_definition VALUES(?,'administrator','local')")) {
+        insert.setString(1, local);
+        insert.executeUpdate();
+      }
+      String trigger = switch (fault) {
+        case "title-ignore" -> "INSERT ON quest_title_definition WHEN NEW.title_id='"
+            + rejected.replace("'", "''") + "'";
+        case "marker-ignore" -> "INSERT ON gameplay_import_state WHEN NEW.source='quest-title-v1'";
+        default -> throw new IllegalArgumentException(fault);
+      };
+      sql.execute("CREATE TRIGGER ignored_title BEFORE " + trigger + " BEGIN SELECT RAISE(IGNORE); END");
+      try {
+        org.jfzr.data.QuestAuxiliaryMigration.apply(db, resource.toString());
+        throw new AssertionError("false successful title catalog " + fault + " rows=" + titleCount(sql));
+      } catch (IllegalStateException expectedFailure) {
+        check(expectedFailure.getCause() instanceof java.sql.SQLException, expectedFailure.toString());
+      }
+      check(titleCount(sql) == 1 && rowCount(sql, "SELECT count(*) FROM gameplay_import_state") == 0,
+          "title migration partial commit");
+      sql.execute("DROP TRIGGER ignored_title");
+      org.jfzr.data.QuestAuxiliaryMigration.apply(db, resource.toString());
+      org.jfzr.data.QuestAuxiliaryMigration.apply(db, resource.toString());
+      check(titleCount(sql) == expected.size(), "missing original definitions after retry");
+      check(rowCount(sql, "SELECT count(*) FROM gameplay_import_state WHERE source='quest-title-v1'") == 1,
+          "title marker should survive replay once");
+      check(rowCount(sql, "SELECT count(*) FROM quest_title_definition WHERE definition_xml='administrator'") == 1,
+          "local title override changed");
+      System.out.println("PASS actual title catalog " + expected.size()
+          + " rows with write rollback, exact retry and replay");
+    }
+  }
+
+  private static java.util.Set<String> titleIds(Path resource) throws Exception {
+    byte[] data = Files.readAllBytes(resource.resolve("Common/Database/Title/TitleInfo_CN.xml"));
+    boolean wide = data.length > 1 && (data[0] & 255) == 255 && (data[1] & 255) == 254;
+    String text = new String(data, wide ? StandardCharsets.UTF_16LE : StandardCharsets.UTF_8);
+    if (text.startsWith("\ufeff")) {
+      text = text.substring(1);
+    }
+    var nodes = org.jfzr.data.dao.QuestRulesDao.documentText(text).getElementsByTagName("item");
+    var ids = new java.util.LinkedHashSet<String>();
+    for (int index = 0; index < nodes.getLength(); index++) {
+      var item = (org.w3c.dom.Element) nodes.item(index);
+      if (item.getAttribute("type").equals("Apple::Sdb::TitleInfo")) {
+        ids.add(org.jfzr.data.dao.QuestRulesDao.read(item).value("Id"));
+      }
+    }
+    return ids;
+  }
+
+  private static long titleCount(java.sql.Statement sql) throws Exception {
+    return rowCount(sql, "SELECT count(*) FROM quest_title_definition");
+  }
+
+  private static long rowCount(java.sql.Statement sql, String query) throws Exception {
+    try (var row = sql.executeQuery(query)) {
+      if (!row.next()) {
+        throw new AssertionError("missing fixture row");
+      }
+      return row.getLong(1);
     }
   }
 

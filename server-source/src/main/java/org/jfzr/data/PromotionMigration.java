@@ -22,6 +22,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.stream.Stream;
 import org.jfzr.data.dao.QuestRulesDao;
+import org.jfzr.data.dao.TransactionRollback;
 import org.w3c.dom.Element;
 import org.w3c.dom.NodeList;
 
@@ -40,43 +41,44 @@ public final class PromotionMigration {
       connection.setAutoCommit(false);
 
       try {
-        for (String text :
-            Database.splitStatements(new String(input.readAllBytes(), StandardCharsets.UTF_8))) {
-          statement.execute(text);
+        for (String sql : Database.splitStatements(new String(input.readAllBytes(), StandardCharsets.UTF_8))) {
+          statement.execute(sql);
         }
-
         preserveOriginalTutorialRoute(statement);
-        boolean enabled;
-        try (ResultSet rows =
-            statement.executeQuery(
-                "SELECT 1 FROM gameplay_import_state WHERE source='promotion-local-npc-v1'")) {
-          enabled = rows.next();
-        }
-
-        if (!enabled) {
+        if (!marked(connection, "promotion-local-npc-v1")) {
           importLocalPromotionMentors(database, applyKey, connection, statement);
         }
-
         matchCanonicalTrialMentors(connection, statement);
-
-        boolean currentEnabled;
-        try (ResultSet rows2 =
-            statement.executeQuery(
-                "SELECT 1 FROM gameplay_import_state WHERE source='promotion-default-slots-v1'")) {
-          currentEnabled = rows2.next();
-        }
-
-        if (!currentEnabled) {
+        if (!marked(connection, "promotion-default-slots-v1")) {
           importDefaultQuickSlots(database, applyKey, connection, statement);
         }
 
         connection.commit();
       } catch (Exception failure) {
-        connection.rollback();
+        TransactionRollback.connection(connection, failure);
         throw failure;
       }
     } catch (Exception currentFailure) {
       throw new IllegalStateException("Migrate promotion rules failed", currentFailure);
+    }
+  }
+
+  private static boolean marked(Connection db, String name) throws Exception {
+    try (var query = db.prepareStatement("SELECT 1 FROM gameplay_import_state WHERE source=?")) {
+      query.setString(1, name);
+      try (var rows = query.executeQuery()) {
+        return rows.next();
+      }
+    }
+  }
+
+  private static void markImported(Connection db, String name, String note) throws Exception {
+    try (var insert = db.prepareStatement("INSERT INTO gameplay_import_state VALUES(?,?)")) {
+      insert.setString(1, name);
+      insert.setString(2, note);
+      if (insert.executeUpdate() != 1 || !marked(db, name)) {
+        throw new java.sql.SQLException("Promotion import marker not recorded: " + name);
+      }
     }
   }
 
@@ -140,9 +142,8 @@ public final class PromotionMigration {
       return;
     }
 
-    statement.execute(
-        "INSERT INTO gameplay_import_state VALUES('promotion-local-npc-v1','Canonical"
-            + " promotion TRAIN stages plus proven SummonFixedNpc action states')");
+    markImported(connection, "promotion-local-npc-v1",
+        "Canonical promotion TRAIN stages plus proven SummonFixedNpc action states");
   }
 
   private static void loadSummonNpcActions(Path path, HashMap<String, String> lookup) throws Exception {
@@ -218,29 +219,24 @@ public final class PromotionMigration {
 
   private static void matchCanonicalTrialMentors(Connection connection, Statement statement)
       throws Exception {
-    try (ResultSet localRows =
-        statement.executeQuery("SELECT DISTINCT stage_id,npc_id,source FROM promotion_local_npc")) {
-      while (localRows.next()) {
-        String text2 = localRows.getString(1);
-        String text3 = localRows.getString(2);
-        String text4 = localRows.getString(3);
-        String text5 = text4.replace('\\', '/');
-        String text6 = text5.substring(text5.lastIndexOf(47) + 1, text5.length() - 4);
-
-        try (PreparedStatement insertPromotionTrialMentor =
-            connection.prepareStatement(
-                "INSERT OR IGNORE INTO promotion_trial_mentor SELECT ?,n.Id,?,? FROM Npc n JOIN"
-                    + " PopInfo p ON p.NpcId=n.Id JOIN Sector s ON CAST(p._parent_row_id AS"
-                    + " INTEGER)=s.row_id JOIN StageInfo t ON CAST(s._parent_row_id AS"
-                    + " INTEGER)=t.row_id WHERE n.ActionListId=? AND t.Id=? AND"
-                    + " p._parent_type='Apple::Sdb::Sector'")) {
-          insertPromotionTrialMentor.setString(1, text2);
-          insertPromotionTrialMentor.setString(2, text3);
-          insertPromotionTrialMentor.setString(3, text4);
-          insertPromotionTrialMentor.setString(4, text6);
-          insertPromotionTrialMentor.setString(5, text2);
-          insertPromotionTrialMentor.executeUpdate();
-        }
+    String insertSql = "INSERT OR IGNORE INTO promotion_trial_mentor SELECT ?,n.Id,?,? FROM Npc n JOIN"
+        + " PopInfo p ON p.NpcId=n.Id JOIN Sector s ON CAST(p._parent_row_id AS INTEGER)=s.row_id"
+        + " JOIN StageInfo t ON CAST(s._parent_row_id AS INTEGER)=t.row_id"
+        + " WHERE n.ActionListId=? AND t.Id=? AND p._parent_type='Apple::Sdb::Sector'";
+    try (var rows = statement.executeQuery("SELECT DISTINCT stage_id,npc_id,source FROM promotion_local_npc");
+        var insert = connection.prepareStatement(insertSql)) {
+      while (rows.next()) {
+        String stage = rows.getString(1);
+        String trainer = rows.getString(2);
+        String source = rows.getString(3);
+        String path = source.replace('\\', '/');
+        String action = path.substring(path.lastIndexOf('/') + 1, path.length() - 4);
+        insert.setString(1, stage);
+        insert.setString(2, trainer);
+        insert.setString(3, source);
+        insert.setString(4, action);
+        insert.setString(5, stage);
+        insert.executeUpdate();
       }
     }
   }
@@ -255,48 +251,65 @@ public final class PromotionMigration {
             .toAbsolutePath()
             .normalize()
             .resolve("Common/Database");
-    HashSet members = new HashSet();
-
-    try (ResultSet rows3 = statement.executeQuery("SELECT DISTINCT src_file FROM ClassInfo")) {
-      while (rows3.next()) {
-        members.add(rows3.getString(1));
+    var sources = new HashSet<String>();
+    try (var rows = statement.executeQuery("SELECT DISTINCT src_file FROM ClassInfo")) {
+      while (rows.next()) {
+        sources.add(rows.getString(1));
       }
     }
 
-    for (String text7 : (java.lang.Iterable<String>) (java.lang.Iterable<?>) (members)) {
-      NodeList currentNodeList =
-          QuestRulesDao.document(localPath.resolve(text7)).getElementsByTagName("item");
-
-      for (int currentIndex = 0; currentIndex < currentNodeList.getLength(); currentIndex++) {
-        Element currentElement = (Element) currentNodeList.item(currentIndex);
-        if (currentElement.getAttribute("type").equals("Apple::Sdb::ClassInfo")) {
-          QuestRulesDao.Value value2 = QuestRulesDao.read(currentElement);
-
-          insertDefaultSkillSlots(connection, value2, text7);
-        }
+    var expected = new HashSet<Slot>();
+    String insertSql = "INSERT OR IGNORE INTO promotion_default_quick_slot VALUES(?,?,?,?)";
+    try (var insert = connection.prepareStatement(insertSql)) {
+      for (String source : sources) {
+        importClassSlots(insert, localPath.resolve(source), source, expected);
       }
     }
-
-    statement.execute(
-        "INSERT INTO gameplay_import_state VALUES('promotion-default-slots-v1','Complete"
-            + " canonical ClassInfo.DefaultQuickSlot associative arrays')");
+    // Preserve existing custom commands, but never certify an absent authored slot.
+    requireImportedSlots(statement, expected);
+    markImported(connection, "promotion-default-slots-v1",
+        "Complete canonical ClassInfo.DefaultQuickSlot associative arrays");
   }
 
-  private static void insertDefaultSkillSlots(
-      Connection connection, QuestRulesDao.Value value2, String text7) throws Exception {
-    for (QuestRulesDao.Value value3 : value2.child("DefaultQuickSlot").children()) {
-      QuestRulesDao.Value value4 = value3.child("value");
-      if (value4.value("QuickSlotType").equals("SKILL")) {
-        try (PreparedStatement insertPromotionDefaultQuickSlot =
-            connection.prepareStatement(
-                "INSERT OR IGNORE INTO promotion_default_quick_slot VALUES(?,?,?,?)")) {
-          insertPromotionDefaultQuickSlot.setString(1, value2.value("Id"));
-          insertPromotionDefaultQuickSlot.setInt(2, Integer.parseInt(value3.value("key")));
-          insertPromotionDefaultQuickSlot.setString(3, value4.value("Command"));
-          insertPromotionDefaultQuickSlot.setString(4, text7);
-          insertPromotionDefaultQuickSlot.executeUpdate();
-        }
+  private static void importClassSlots(PreparedStatement insert, Path file, String source,
+      HashSet<Slot> expected) throws Exception {
+    NodeList nodes = QuestRulesDao.document(file).getElementsByTagName("item");
+    for (int index = 0; index < nodes.getLength(); index++) {
+      var element = (Element) nodes.item(index);
+      if (element.getAttribute("type").equals("Apple::Sdb::ClassInfo")) {
+        insertDefaultSkillSlots(insert, QuestRulesDao.read(element), source, expected);
       }
+    }
+  }
+
+  private record Slot(String classId, int slot) {}
+
+  private static void requireImportedSlots(Statement statement, HashSet<Slot> expected) throws Exception {
+    try (var rows = statement.executeQuery("SELECT class_id,slot FROM promotion_default_quick_slot")) {
+      while (rows.next()) {
+        expected.remove(new Slot(rows.getString(1), rows.getInt(2)));
+      }
+    }
+    if (!expected.isEmpty()) {
+      throw new java.sql.SQLException("Missing authored promotion default quick slots");
+    }
+  }
+
+  private static void insertDefaultSkillSlots(PreparedStatement insert, QuestRulesDao.Value profession,
+      String source, HashSet<Slot> expected) throws Exception {
+    String classId = profession.value("Id");
+    for (var entry : profession.child("DefaultQuickSlot").children()) {
+      var slot = entry.child("value");
+      if (!slot.value("QuickSlotType").equals("SKILL")) {
+        continue;
+      }
+      int number = Integer.parseInt(entry.value("key"));
+      insert.setString(1, classId);
+      insert.setInt(2, number);
+      insert.setString(3, slot.value("Command"));
+      insert.setString(4, source);
+      insert.executeUpdate();
+      expected.add(new Slot(classId, number));
     }
   }
 }

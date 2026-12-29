@@ -7,6 +7,7 @@
 package org.jfzr.world.quest;
 
 import java.sql.Connection;
+import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import org.jfzr.data.dao.QuestRulesDao.Rule;
 import org.jfzr.data.dao.QuestRulesDao.Value;
@@ -264,10 +265,8 @@ public final class QuestNpcScope {
       lookup.setInt(3, Integer.parseInt(range.group(2)));
       for (String required : prior) {
         lookup.setString(4, required);
-        try (var rows = lookup.executeQuery()) {
-          if (!rows.next()) {
-            return false;
-          }
+        if (!hasRow(lookup)) {
+          return false;
         }
       }
     }
@@ -330,23 +329,29 @@ public final class QuestNpcScope {
   }
 
   public static boolean hasBlankLegacyStage(Connection db, long owner, Rule rule) throws SQLException {
-    for (Value goal : rule.complete().child("NpcConditions").children()) {
-      if (stages(rule, goal, "").isEmpty()) {
-        continue;
-      }
-      String sql = "SELECT 1 FROM character_quest_objective WHERE character_id=? AND quest_id=? "
-          + "AND condition_type='ID' AND condition_key=? AND approved_stages=''";
-      try (var query = db.prepareStatement(sql)) {
-        query.setLong(1, owner);
-        query.setString(2, rule.id());
-        query.setString(3, goal.value("Key"));
-        try (var rows = query.executeQuery()) {
-          if (rows.next()) {
-            return true;
-          }
+    var goals = rule.complete().child("NpcConditions").children().stream()
+        .filter(goal -> !stages(rule, goal, "").isEmpty()).iterator();
+    if (!goals.hasNext()) {
+      return false;
+    }
+    String sql = "SELECT 1 FROM character_quest_objective WHERE character_id=? AND quest_id=? "
+        + "AND condition_type='ID' AND condition_key=? AND approved_stages=''";
+    try (var query = db.prepareStatement(sql)) {
+      query.setLong(1, owner);
+      query.setString(2, rule.id());
+      while (goals.hasNext()) {
+        query.setString(3, goals.next().value("Key"));
+        if (hasRow(query)) {
+          return true;
         }
       }
     }
     return false;
+  }
+
+  private static boolean hasRow(PreparedStatement query) throws SQLException {
+    try (var rows = query.executeQuery()) {
+      return rows.next();
+    }
   }
 }

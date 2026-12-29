@@ -191,11 +191,7 @@ final class MonsterDropGeneration {
     }
     QuestRuntimeDao.appendCollectibles(
         db, character, run, sector, stage, difficulty, npc, rank, items, owner.random);
-    try (var receipt = db.prepareStatement("INSERT INTO monster_loot_death VALUES(?,?,?,?,?)")) {
-      GroundLootCatalog.identity(receipt, character, run, sector, serial);
-      receipt.setString(5, npc);
-      receipt.executeUpdate();
-    }
+    GroundLootPersistence.recordDeath(db, character, run, sector, serial, npc);
     return new MonsterLootDao.PreparedMonsterLoot(nativeRank, items);
   }
 

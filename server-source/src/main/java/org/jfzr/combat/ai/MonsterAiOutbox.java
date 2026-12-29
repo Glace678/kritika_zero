@@ -6,6 +6,7 @@ package org.jfzr.combat.ai;
 
 import java.util.ArrayDeque;
 import java.util.Map;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import org.jfzr.protocol.P12ConditionalS2cCodec;
 import org.jfzr.protocol.Packet;
@@ -15,7 +16,7 @@ import org.slf4j.LoggerFactory;
 final class MonsterAiOutbox {
   private static final Logger log = LoggerFactory.getLogger(MonsterAiOutbox.class);
   private record Delivery(
-      MonsterAiBrain.AiEvent event, P12ConditionalS2cCodec.ActionSyncData sync) {}
+      MonsterAiBrain.AiEvent event, P12ConditionalS2cCodec.ActionSyncData sync, BooleanSupplier current) {}
 
   private final ArrayDeque<Delivery> pending = new ArrayDeque<>();
   private final Consumer<MonsterAiBrain.AiEvent> observer;
@@ -28,12 +29,13 @@ final class MonsterAiOutbox {
     this.sender = sender;
   }
 
-  synchronized boolean capture(MonsterAiBrain brain, MonsterAiBrain.AiEvent event, long nowMs) {
+  synchronized boolean capture(MonsterAiBrain brain, MonsterAiBrain.AiEvent event, long nowMs,
+      BooleanSupplier current) {
     if (observer == null && sender == null) {
       return false;
     }
     var sync = sender == null ? null : brain.toActionSyncData(sequence++, nowMs / 1000.0F);
-    pending.addLast(new Delivery(event, sync));
+    pending.addLast(new Delivery(event, sync, current));
     if (draining) {
       return false;
     }
@@ -43,22 +45,35 @@ final class MonsterAiOutbox {
 
   void drain() {
     for (Delivery row = next(); row != null; row = next()) {
-      if (observer != null) {
-        try {
-          observer.accept(row.event());
-        } catch (RuntimeException failure) {
-          log.warn("Monster AI observer failed for serial {}", row.event().serial(), failure);
-        }
+      if (!row.current().getAsBoolean()) {
+        continue;
       }
-      if (row.sync() != null) {
-        try {
-          var packet = P12ConditionalS2cCodec.encodeActionSync(
-              P12ConditionalS2cCodec.OP_ACTION_SYNC, row.sync());
-          sender.accept(packet);
-        } catch (RuntimeException failure) {
-          log.warn("Monster AI synchronization failed for serial {}", row.event().serial(), failure);
-        }
+      notifyObserver(row);
+      // The observer can synchronously remove or replace this registration.
+      if (row.sync() != null && row.current().getAsBoolean()) {
+        send(row);
       }
+    }
+  }
+
+  private void notifyObserver(Delivery row) {
+    if (observer == null) {
+      return;
+    }
+    try {
+      observer.accept(row.event());
+    } catch (RuntimeException failure) {
+      log.warn("Monster AI observer failed for serial {}", row.event().serial(), failure);
+    }
+  }
+
+  private void send(Delivery row) {
+    try {
+      var packet = P12ConditionalS2cCodec.encodeActionSync(
+          P12ConditionalS2cCodec.OP_ACTION_SYNC, row.sync());
+      sender.accept(packet);
+    } catch (RuntimeException failure) {
+      log.warn("Monster AI synchronization failed for serial {}", row.event().serial(), failure);
     }
   }
 

@@ -11,12 +11,16 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
+import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.LinkedHashSet;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.jfzr.data.dao.QuestRulesDao;
+import org.jfzr.data.dao.TransactionRollback;
 import org.w3c.dom.Element;
 import org.w3c.dom.NodeList;
 
@@ -32,7 +36,7 @@ public final class NpcVitalMigration {
         importIfNeeded(connection, statement, root.toAbsolutePath().normalize());
         connection.commit();
       } catch (Exception failure) {
-        connection.rollback();
+        TransactionRollback.connection(connection, failure);
         throw failure;
       }
     } catch (Exception failure) {
@@ -52,11 +56,15 @@ public final class NpcVitalMigration {
     importNpcDefaults(connection, catalog, npcFiles);
     var raceFiles = NpcDefinitionSources.firstFiles(statement, NpcDefinitionSources.RACES);
     importRaces(connection, catalog, raceFiles);
-    statement.execute("INSERT OR IGNORE INTO npc_vital_import VALUES('npc-life-v1')");
+    statement.executeUpdate("INSERT OR IGNORE INTO npc_vital_import VALUES('npc-life-v1')");
+    if (NpcImportSchema.VITAL.inspect(statement) != NpcImportSchema.State.READY) {
+      throw new SQLException("NPC vital import marker was not saved");
+    }
   }
 
   private static void importNpcDefaults(Connection connection, Path root, Map<String, String> files)
       throws Exception {
+    var expected = new HashSet<String>();
     try (var insert = connection.prepareStatement(
         "INSERT OR IGNORE INTO npc_vital_default VALUES(?,?,?,?,?,?)")) {
       for (String source : new LinkedHashSet<>(files.values())) {
@@ -64,14 +72,15 @@ public final class NpcVitalMigration {
         if (!path.startsWith(root)) {
           throw new IllegalArgumentException("NPC source escapes database root");
         }
-        addNpcDefaults(insert, path, source, files);
+        addNpcDefaults(insert, path, source, files, expected);
       }
       insert.executeBatch();
     }
+    requireKeys(connection, "SELECT npc_id FROM npc_vital_default", expected);
   }
 
   private static void addNpcDefaults(PreparedStatement insert, Path path, String source,
-      Map<String, String> files) throws Exception {
+      Map<String, String> files, Set<String> expected) throws Exception {
     NodeList items = QuestRulesDao.document(path).getElementsByTagName("item");
     for (int index = 0; index < items.getLength(); index++) {
       Element item = (Element) items.item(index);
@@ -83,6 +92,7 @@ public final class NpcVitalMigration {
       if (!source.equals(files.get(id))) {
         continue;
       }
+      expected.add(id);
       var defaults = npc.child("DefaultStatus").pairs();
       var absolute = npc.child("AbsoulteStatusValue").pairs();
       var growth = npc.child("IncreaseStatusRate").pairs();
@@ -98,17 +108,19 @@ public final class NpcVitalMigration {
 
   private static void importRaces(Connection connection, Path root, Map<String, String> files)
       throws Exception {
+    var expected = new HashSet<String>();
     try (var insert = connection.prepareStatement(
         "INSERT OR IGNORE INTO npc_vital_race VALUES(?,?)")) {
       for (String source : new LinkedHashSet<>(files.values())) {
-        addRaces(insert, root.resolve(source), source, files);
+        addRaces(insert, root.resolve(source), source, files, expected);
       }
       insert.executeBatch();
     }
+    requireKeys(connection, "SELECT race_id FROM npc_vital_race", expected);
   }
 
   private static void addRaces(PreparedStatement insert, Path path, String source,
-      Map<String, String> files) throws Exception {
+      Map<String, String> files, Set<String> expected) throws Exception {
     NodeList items = QuestRulesDao.document(path).getElementsByTagName("item");
     for (int index = 0; index < items.getLength(); index++) {
       var race = QuestRulesDao.read((Element) items.item(index));
@@ -116,6 +128,7 @@ public final class NpcVitalMigration {
       if (!source.equals(files.get(id))) {
         continue;
       }
+      expected.add(id);
       insert.setString(1, id);
       insert.setDouble(2, number(race.child("StatusIncreaseRate").pairs().get("MaxHp"), 1.0));
       insert.addBatch();
@@ -173,40 +186,67 @@ public final class NpcVitalMigration {
                 ("NpcStatus\\[\"MaxHp\"\\]\\[(\\d+)\\]\\.(Basis|EliteRate|NamedRate|Champ"
                     + "ionRate|BossRate)\\s*=\\s*([0-9.eE+-]+)\\s*;"))
             .matcher(currentRead);
-    int currentNumber = 0;
+    importHpLevels(connection, matcher);
+    importClassRates(connection, currentRead);
+    importLittleHpPolicy(connection, path);
+  }
+
+  private record HpKey(int level, String kind) {}
+
+  private static void importHpLevels(Connection connection, Matcher matcher) throws Exception {
+    var expected = new HashSet<HpKey>();
 
     try (PreparedStatement insertNpcVitalLevel =
         connection.prepareStatement("INSERT OR IGNORE INTO npc_vital_level VALUES(?,?,?)")) {
       while (matcher.find()) {
-        insertNpcVitalLevel.setInt(1, Integer.parseInt(matcher.group(1)));
-        insertNpcVitalLevel.setString(2, matcher.group(2));
+        var key = new HpKey(Integer.parseInt(matcher.group(1)), matcher.group(2));
+        expected.add(key);
+        insertNpcVitalLevel.setInt(1, key.level());
+        insertNpcVitalLevel.setString(2, key.kind());
         insertNpcVitalLevel.setDouble(3, Double.parseDouble(matcher.group(3)));
         insertNpcVitalLevel.addBatch();
-        currentNumber++;
+
       }
 
       insertNpcVitalLevel.executeBatch();
     }
 
-    if (currentNumber == 0) {
+    if (expected.isEmpty()) {
       throw new IllegalStateException("Missing native NPC HP curve");
     }
+    try (var query = connection.createStatement();
+        var rows = query.executeQuery("SELECT level,kind FROM npc_vital_level")) {
+      while (rows.next()) {
+        expected.remove(new HpKey(rows.getInt(1), rows.getString(2)));
+      }
+    }
+    if (!expected.isEmpty()) {
+      throw new SQLException("Missing authored NPC HP curve: " + expected.iterator().next());
+    }
+  }
 
+  private static void importClassRates(Connection connection, String currentRead) throws Exception {
     Matcher currentMatcher =
         Pattern.compile("NpcStatus\\[\"MaxHp\"\\]\\[\"([^\"]+)\"\\]\\s*=\\s*([0-9.eE+-]+)\\s*;")
             .matcher(currentRead);
 
+    var expected = new HashSet<String>();
     try (PreparedStatement insertNpcVitalClass =
         connection.prepareStatement("INSERT OR IGNORE INTO npc_vital_class VALUES(?,?)")) {
       while (currentMatcher.find()) {
-        insertNpcVitalClass.setString(1, currentMatcher.group(1));
+        String name = currentMatcher.group(1);
+        expected.add(name);
+        insertNpcVitalClass.setString(1, name);
         insertNpcVitalClass.setDouble(2, Double.parseDouble(currentMatcher.group(2)));
         insertNpcVitalClass.addBatch();
       }
 
       insertNpcVitalClass.executeBatch();
     }
+    requireKeys(connection, "SELECT class_type FROM npc_vital_class", expected);
+  }
 
+  private static void importLittleHpPolicy(Connection connection, Path path) throws Exception {
     Matcher localMatcher =
         Pattern.compile("actor:SetMaxHp\\(\\s*stat\\s*\\*\\s*([0-9.eE+-]+)\\s*\\)")
             .matcher(read(path.resolve("Common/Script/Formula/UpdateStatus.lua")));
@@ -219,6 +259,20 @@ public final class NpcVitalMigration {
             "INSERT OR IGNORE INTO npc_vital_policy VALUES('little_hp_rate',?)")) {
       insertNpcVitalPolicy.setDouble(1, Double.parseDouble(localMatcher.group(1)));
       insertNpcVitalPolicy.executeUpdate();
+    }
+    requireKeys(connection, "SELECT key FROM npc_vital_policy", new HashSet<>(Set.of("little_hp_rate")));
+  }
+
+  // An existing local rule can be customized; the authored key cannot be missing.
+  private static void requireKeys(Connection connection, String select, Set<String> expected)
+      throws SQLException {
+    try (var query = connection.createStatement(); var rows = query.executeQuery(select)) {
+      while (rows.next()) {
+        expected.remove(rows.getString(1));
+      }
+    }
+    if (!expected.isEmpty()) {
+      throw new SQLException("Missing authored NPC vital key: " + expected.iterator().next());
     }
   }
 }

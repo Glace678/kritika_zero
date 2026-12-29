@@ -49,80 +49,79 @@ public final class FormulaTables {
   private static FormulaTables read(Path root) {
     Path path = root.resolve("Common/Script/Formula");
     try {
-      Map<String, Double> lookup = new HashMap<>(), currentLookup = new HashMap<>();
-      for (String line :
-          Files.readAllLines(path.resolve("NpcStatus.lua"), StandardCharsets.ISO_8859_1)) {
-        Matcher matcher = NPC.matcher(line);
-        if (matcher.find()) {
-          lookup.put(
-              key(matcher.group(1), matcher.group(2), matcher.group(3), matcher.group(4)),
-              Double.parseDouble(matcher.group(5)));
-        }
-      }
-      for (String line :
-          Files.readAllLines(path.resolve("RequiredValueTable.lua"), StandardCharsets.ISO_8859_1)) {
-        Matcher currentMatcher = SCALAR.matcher(line);
-        if (currentMatcher.find()) {
-          currentLookup.put(
-              key(currentMatcher.group(1), currentMatcher.group(2)),
-              Double.parseDouble(currentMatcher.group(3)));
-        }
-      }
-      if (!lookup.containsKey("MaxHp/1/Basis")
-          || !currentLookup.containsKey("RequiredArmorList/1")) {
+      var npcRates = npcRates(path.resolve("NpcStatus.lua"));
+      var requiredRates = requiredRates(path.resolve("RequiredValueTable.lua"));
+      if (!npcRates.containsKey("MaxHp/1/Basis") || !requiredRates.containsKey("RequiredArmorList/1")) {
         throw new IllegalArgumentException("Incomplete NPC/required value curves");
       }
-
-      var factory = DocumentBuilderFactory.newInstance();
-      factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
-      factory.setAttribute(XMLConstants.ACCESS_EXTERNAL_DTD, "");
-      factory.setAttribute(XMLConstants.ACCESS_EXTERNAL_SCHEMA, "");
-      var settings =
-          (Element)
-              factory
-                  .newDocumentBuilder()
-                  .parse(root.resolve("Common/Database/Stage/StageDifficultySettings.xml").toFile())
-                  .getDocumentElement()
-                  .getElementsByTagName("StageDifficultySettings")
-                  .item(0);
-      Map<String, Map<String, Double>> ds = new HashMap<>();
-      for (Node node = settings.getFirstChild(); node != null; node = node.getNextSibling()) {
-        if (!(node instanceof Element element) || !element.getTagName().equals("item")) {
-          continue;
-        }
-
-        String id = ((Element) element.getElementsByTagName("Id").item(0)).getAttribute("value");
-        Map<String, Double> rates = new HashMap<>();
-        Element currentElement =
-            (Element) element.getElementsByTagName("StatusIncreaseRate").item(0);
-        for (Node child = currentElement.getFirstChild();
-            child != null;
-            child = child.getNextSibling()) {
-          if (!(child instanceof Element item) || !item.getTagName().equals("item")) {
-            continue;
-          }
-
-          String text = ((Element) item.getElementsByTagName("key").item(0)).getAttribute("value");
-          String currentText =
-              ((Element) item.getElementsByTagName("value").item(0)).getAttribute("value");
-          double x = Double.parseDouble(currentText);
-          if (!Double.isFinite(x) || x < 0) {
-            throw new IOException("Invalid difficulty factor: " + id + "/" + text);
-          }
-
-          rates.put(text, x);
-        }
-        ds.put(id, Map.copyOf(rates));
-      }
-      if (!ds.containsKey("NORMAL")) {
-        throw new IOException("Missing NORMAL difficulty configuration");
-      }
-
-      return new FormulaTables(root, lookup, currentLookup, ds);
+      return new FormulaTables(root, npcRates, requiredRates, difficultyRates(root));
     } catch (Exception ex) {
       throw new IllegalStateException(
           "Cannot load combat data from configured local resource root", ex);
     }
+  }
+
+  private static Map<String, Double> npcRates(Path file) throws IOException {
+    var rates = new HashMap<String, Double>();
+    for (String line : Files.readAllLines(file, StandardCharsets.ISO_8859_1)) {
+      Matcher matcher = NPC.matcher(line);
+      if (matcher.find()) {
+        rates.put(key(matcher.group(1), matcher.group(2), matcher.group(3), matcher.group(4)),
+            Double.parseDouble(matcher.group(5)));
+      }
+    }
+    return rates;
+  }
+
+  private static Map<String, Double> requiredRates(Path file) throws IOException {
+    var rates = new HashMap<String, Double>();
+    for (String line : Files.readAllLines(file, StandardCharsets.ISO_8859_1)) {
+      Matcher matcher = SCALAR.matcher(line);
+      if (matcher.find()) {
+        rates.put(key(matcher.group(1), matcher.group(2)), Double.parseDouble(matcher.group(3)));
+      }
+    }
+    return rates;
+  }
+
+  private static Map<String, Map<String, Double>> difficultyRates(Path root) throws Exception {
+    var factory = DocumentBuilderFactory.newInstance();
+    factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
+    factory.setAttribute(XMLConstants.ACCESS_EXTERNAL_DTD, "");
+    factory.setAttribute(XMLConstants.ACCESS_EXTERNAL_SCHEMA, "");
+    var settings = (Element) factory.newDocumentBuilder()
+        .parse(root.resolve("Common/Database/Stage/StageDifficultySettings.xml").toFile())
+        .getDocumentElement().getElementsByTagName("StageDifficultySettings").item(0);
+    var difficulties = new HashMap<String, Map<String, Double>>();
+    for (Node node = settings.getFirstChild(); node != null; node = node.getNextSibling()) {
+      if (!(node instanceof Element element) || !element.getTagName().equals("item")) {
+        continue;
+      }
+      String id = ((Element) element.getElementsByTagName("Id").item(0)).getAttribute("value");
+      difficulties.put(id, difficultyFactors(element, id));
+    }
+    if (!difficulties.containsKey("NORMAL")) {
+      throw new IOException("Missing NORMAL difficulty configuration");
+    }
+    return difficulties;
+  }
+
+  private static Map<String, Double> difficultyFactors(Element element, String id) throws IOException {
+    var rates = new HashMap<String, Double>();
+    Element factors = (Element) element.getElementsByTagName("StatusIncreaseRate").item(0);
+    for (Node child = factors.getFirstChild(); child != null; child = child.getNextSibling()) {
+      if (!(child instanceof Element item) || !item.getTagName().equals("item")) {
+        continue;
+      }
+      String name = ((Element) item.getElementsByTagName("key").item(0)).getAttribute("value");
+      String literal = ((Element) item.getElementsByTagName("value").item(0)).getAttribute("value");
+      double factor = Double.parseDouble(literal);
+      if (!Double.isFinite(factor) || factor < 0) {
+        throw new IOException("Invalid difficulty factor: " + id + "/" + name);
+      }
+      rates.put(name, factor);
+    }
+    return Map.copyOf(rates);
   }
 
   private static String key(String... parts) {

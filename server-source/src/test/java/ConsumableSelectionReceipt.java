@@ -221,7 +221,90 @@ public final class ConsumableSelectionReceipt {
     System.out.println("PASS valid direct use and durable rollback after fault");
   }
 
+  private static void canonicalImport(Path database, Path directory) throws Exception {
+    // This entry receives only a new isolated static catalog projection, not the live database.
+    var method = org.jfzr.data.ConsumableMigration.class.getDeclaredMethod(
+        "importCanonicalConsumables", Connection.class, java.sql.Statement.class, Path.class);
+    method.setAccessible(true);
+    try (var connection = java.sql.DriverManager.getConnection("jdbc:sqlite:" + database);
+        var statement = connection.createStatement()) {
+      connection.setAutoCommit(false);
+      method.invoke(null, connection, statement, directory);
+      connection.commit();
+    }
+    System.out.println("Existing canonical consumable importer completed");
+  }
+
+  private static void verifyRecoveredTitleFixture() throws Exception {
+    var method = org.jfzr.data.ConsumableMigration.class.getDeclaredMethod(
+        "applyRecoveredTitle", Connection.class, java.sql.ResultSet.class, long.class,
+        String.class, String.class);
+    method.setAccessible(true);
+    try (var connection = java.sql.DriverManager.getConnection("jdbc:sqlite::memory:");
+        var statement = connection.createStatement()) {
+      statement.execute("CREATE TABLE consumable_item_definition(item_id TEXT,definition_xml TEXT)");
+      statement.execute("CREATE TABLE quest_title_definition(title_id TEXT)");
+      statement.execute("CREATE TABLE character_quest_title(character_id INT,title_id TEXT,"
+          + "source_quest TEXT,PRIMARY KEY(character_id,title_id))");
+      statement.execute("CREATE TABLE consumable_repair_event(repair_id TEXT PRIMARY KEY,"
+          + "character_id INT,title_id TEXT,evidence_sha256 TEXT)");
+      String xml = "<item><UsableInfo><UseEffect value='ACTIVE_TITLE'/><Params>"
+          + "<item type='pair'><key value='TitleId'/><value value='PracticeTitle'/></item>"
+          + "</Params></UsableInfo></item>";
+      try (var insert = connection.prepareStatement("INSERT INTO consumable_item_definition VALUES(?,?)")) {
+        insert.setString(1, "wrong");
+        insert.setString(2, xml.replace("ACTIVE_TITLE", "OTHER"));
+        insert.executeUpdate();
+        insert.setString(1, "right");
+        insert.setString(2, xml);
+        insert.executeUpdate();
+      }
+      for (String item : List.of("missing", "wrong", "right")) {
+        exerciseTitleFixture(method, connection, item);
+      }
+      assertThat(countRows(statement, "character_quest_title") == 0, "unverified title written");
+      assertThat(countRows(statement, "consumable_repair_event") == 0, "unverified receipt written");
+      statement.execute("INSERT INTO quest_title_definition VALUES('PracticeTitle')");
+      exerciseTitleFixture(method, connection, "right");
+      assertThat(countRows(statement, "character_quest_title") == 1, "confirmed title missing");
+      try (var rows = statement.executeQuery("SELECT repair_id,character_id,title_id,evidence_sha256"
+          + " FROM consumable_repair_event")) {
+        String expected = java.util.HexFormat.of().formatHex(java.security.MessageDigest
+            .getInstance("SHA-256").digest("first\nnext".getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        assertThat(rows.next() && rows.getString(1).equals("synthetic") && rows.getLong(2) == 1
+            && rows.getString(3).equals("PracticeTitle") && rows.getString(4).equals(expected)
+            && !rows.next(), "confirmed receipt changed");
+      }
+      System.out.println("Synthetic recovered title effect and receipt parity: PASS");
+    }
+  }
+
+  private static void exerciseTitleFixture(java.lang.reflect.Method method, Connection connection,
+      String item) throws Exception {
+    try (var query = connection.prepareStatement("SELECT ? AS item_id,'synthetic' AS repair_id")) {
+      query.setString(1, item);
+      try (var rows = query.executeQuery()) {
+        assertThat(rows.next(), "synthetic input");
+        method.invoke(null, connection, rows, 1L, "first", "next");
+      }
+    }
+  }
+
+  private static long countRows(java.sql.Statement statement, String table) throws Exception {
+    try (var rows = statement.executeQuery("SELECT COUNT(*) FROM " + table)) {
+      return rows.next() ? rows.getLong(1) : -1;
+    }
+  }
+
   public static void main(String[] args) throws Exception {
+    if (args.length == 1 && "--synthetic-title-repair".equals(args[0])) {
+      verifyRecoveredTitleFixture();
+      return;
+    }
+    if (args.length == 3 && "--canonical-import".equals(args[0])) {
+      canonicalImport(Path.of(args[1]), Path.of(args[2]));
+      return;
+    }
     Path dbPath = Path.of(args[0]);
     assertThat(!Files.exists(dbPath), "must create a new synthetic database");
     Database database = new Database(dbPath.toString());

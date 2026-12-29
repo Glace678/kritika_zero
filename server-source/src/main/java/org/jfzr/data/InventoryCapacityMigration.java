@@ -9,6 +9,7 @@ package org.jfzr.data;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.sql.Statement;
 
 public final class InventoryCapacityMigration {
@@ -43,36 +44,63 @@ public final class InventoryCapacityMigration {
                     + " END,product_type FROM direct_purchase_product WHERE oid_product=? AND"
                     + " is_cash_usable<>0 AND enabled=1");
         PreparedStatement insertInventoryExpansionProduct =
-            connection.prepareStatement(
-                "INSERT INTO inventory_expansion_product VALUES(?,?,?,?,?)"); ) {
+            connection.prepareStatement("INSERT INTO inventory_expansion_product VALUES(?,?,?,?,?)");
+        PreparedStatement verifyInventoryExpansionProduct = connection.prepareStatement("""
+            SELECT 1 FROM inventory_expansion_product WHERE expand_level=? AND oid_product=?
+            AND price_point=? AND product_type=? AND source=?
+            """)) {
       while (rows.next()) {
         long identifier = rows.getLong(1);
-        int number = rows.getInt(3);
-        int currentNumber = number > 0 ? 1000 + number : rows.getInt(2);
-        findInventoryExpansionProduct.setInt(1, currentNumber);
-
-        try (ResultSet currentRows = findInventoryExpansionProduct.executeQuery()) {
-          if (currentRows.next()) {
-            continue;
-          }
+        int bagNumber = rows.getInt(3);
+        int expandLevel = bagNumber > 0 ? 1000 + bagNumber : rows.getInt(2);
+        if (mappingExists(findInventoryExpansionProduct, expandLevel)) {
+          continue;
         }
+        var price = configuredPrice(findDirectPurchaseProduct, identifier);
+        saveExpansionProduct(insertInventoryExpansionProduct, verifyInventoryExpansionProduct,
+            expandLevel, identifier, price);
+      }
+    }
+  }
 
-        findDirectPurchaseProduct.setLong(1, identifier);
+  private static boolean mappingExists(PreparedStatement query, int level) throws SQLException {
+    query.setInt(1, level);
+    try (var rows = query.executeQuery()) {
+      return rows.next();
+    }
+  }
 
-        try (ResultSet localRows = findDirectPurchaseProduct.executeQuery()) {
-          if (!localRows.next()) {
-            throw new IllegalStateException(
-                "Expansion product needs an authoritative configured price: " + identifier);
-          }
+  private record ProductPrice(int points, int type) {}
 
-          insertInventoryExpansionProduct.setInt(1, currentNumber);
-          insertInventoryExpansionProduct.setLong(2, identifier);
-          insertInventoryExpansionProduct.setInt(3, localRows.getInt(1));
-          insertInventoryExpansionProduct.setInt(4, localRows.getInt(2));
-          insertInventoryExpansionProduct.setString(
-              5, "DirectPurchaseProductInfo.xml + direct_purchase_product business price");
-          insertInventoryExpansionProduct.executeUpdate();
-        }
+  private static ProductPrice configuredPrice(PreparedStatement query, long id) throws SQLException {
+    query.setLong(1, id);
+    try (var rows = query.executeQuery()) {
+      if (!rows.next()) {
+        throw new IllegalStateException("Expansion product needs an authoritative configured price: " + id);
+      }
+      return new ProductPrice(rows.getInt(1), rows.getInt(2));
+    }
+  }
+
+  private static void bindProduct(PreparedStatement statement, int level, long id, ProductPrice price)
+      throws SQLException {
+    statement.setInt(1, level);
+    statement.setLong(2, id);
+    statement.setInt(3, price.points());
+    statement.setInt(4, price.type());
+    statement.setString(5, "DirectPurchaseProductInfo.xml + direct_purchase_product business price");
+  }
+
+  private static void saveExpansionProduct(PreparedStatement insert, PreparedStatement verify,
+      int level, long id, ProductPrice price) throws SQLException {
+    bindProduct(insert, level, id, price);
+    if (insert.executeUpdate() != 1) {
+      throw new SQLException("Inventory expansion product write affected no row");
+    }
+    bindProduct(verify, level, id, price);
+    try (var rows = verify.executeQuery()) {
+      if (!rows.next()) {
+        throw new SQLException("Inventory expansion product differs from the configured price");
       }
     }
   }

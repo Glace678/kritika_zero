@@ -16,6 +16,22 @@ public final class LocaleImportRegression {
   private LocaleImportRegression() {}
 
   public static void main(String[] args) throws Exception {
+    if (args.length == 1 && args[0].equals("--multi-root")) {
+      verifyMultiLocaleRoot(Files.createTempDirectory("owned-locale-roots-"));
+      return;
+    }
+    if (args.length == 1 && args[0].equals("--small-dictionary")) {
+      verifySmallDictionary(Files.createTempDirectory("owned-small-locale-"), false);
+      return;
+    }
+    if (args.length == 1 && args[0].equals("--small-dictionary-warm")) {
+      verifySmallDictionary(Files.createTempDirectory("owned-small-locale-warm-"), true);
+      return;
+    }
+    if (args.length == 2 && args[0].equals("--dictionary-digest")) {
+      verifyDictionaryDigest(args[1]);
+      return;
+    }
     if (args.length != 3 || !List.of("full", "cold", "absent", "source-switch", "cold-race").contains(args[0])) {
       throw new IllegalArgumentException(
           "full|cold|absent|source-switch|cold-race <original Resource> <new temporary database>");
@@ -59,6 +75,76 @@ public final class LocaleImportRegression {
     } finally {
       database.close();
     }
+  }
+
+  private static final String OWNED_TRANSLATION = "Phase22.OwnedMultiRoot";
+
+  private static void writeLocale(Path root, String tag, String text) throws Exception {
+    Path directory = Files.createDirectories(root.resolve("Common/Database"));
+    Files.writeString(directory.resolve("FontConfig_" + tag + ".txt"),
+        "tr \"" + OWNED_TRANSLATION + "\" = \"" + text + "\"\n");
+  }
+
+  private static void verifyMultiLocaleRoot(Path workspace) throws Exception {
+    Path first = workspace.resolve("first"), second = workspace.resolve("second");
+    writeLocale(first, "zh-Hans", "first-zh");
+    writeLocale(first, "en-EN", "first-en");
+    writeLocale(second, "zh-Hans", "second-zh");
+    writeLocale(second, "en-EN", "second-en");
+    Locale.preloadAsync(first.toString());
+    require(Locale.reloadLocale(first.toString(), "en-EN") == 1, "first locale did not load");
+    require("first-en".equals(Locale.text("en-EN", OWNED_TRANSLATION)), "first English missing");
+    require("first-zh".equals(Locale.zh(OWNED_TRANSLATION)), "first Chinese missing");
+    Locale.preloadAsync(second.toString());
+    require(Locale.loadEntries(workspace.resolve("absent").toString()).isEmpty(), "unexpected absent source");
+    require("second-zh".equals(Locale.text("en-EN", OWNED_TRANSLATION)),
+        "Stale translated language crossed the selected resource root");
+    require(Locale.reloadLocale(second.toString(), "en-EN") == 1, "second locale did not load");
+    require("second-en".equals(Locale.text("en-EN", OWNED_TRANSLATION)), "second English missing");
+    Locale.reloadLocale(first.toString(), "en-EN");
+    require("first-en".equals(Locale.text("en-EN", OWNED_TRANSLATION)), "explicit English root did not switch");
+    require("first-zh".equals(Locale.zh(OWNED_TRANSLATION)), "explicit reload mixed two resource roots");
+    Locale.loadEntries(second.toString());
+    require("second-zh".equals(Locale.text("en-EN", OWNED_TRANSLATION)), "explicit Chinese source mixed language");
+    System.out.println("PASS ordinary multi-language resource-root ownership");
+  }
+
+  private static void verifySmallDictionary(Path root, boolean warmed) throws Exception {
+    writeLocale(root, "en-EN", "test-value");
+    if (warmed) {
+      Locale.reloadLocale(root.toString(), "en-EN");
+      require("test-value".equals(Locale.text("en-EN", OWNED_TRANSLATION)), "warm dictionary missing");
+    }
+    var allocator = java.lang.management.ManagementFactory.getPlatformMXBean(
+        com.sun.management.ThreadMXBean.class);
+    long thread = Thread.currentThread().threadId();
+    long before = allocator.getThreadAllocatedBytes(thread);
+    require(Locale.reloadLocale(root.toString(), "en-EN") == 1, "small locale did not load");
+    long after = allocator.getThreadAllocatedBytes(thread);
+    require("test-value".equals(Locale.text("en-EN", OWNED_TRANSLATION)), "incorrect small locale text");
+    require(before >= 0 && after >= before, "allocation counter unavailable");
+    System.out.println("OWNED_SMALL_DICTIONARY_ALLOCATED_BYTES=" + (after - before));
+  }
+
+  private static void verifyDictionaryDigest(String root) throws Exception {
+    var entries = Locale.loadEntries(root);
+    require(!entries.isEmpty(), "missing original dictionary");
+    var digest = java.security.MessageDigest.getInstance("SHA-256");
+    try (var sink = new java.io.DataOutputStream(
+        new java.security.DigestOutputStream(java.io.OutputStream.nullOutputStream(), digest))) {
+      for (String key : entries.keySet().stream().sorted().toList()) {
+        writeText(sink, key);
+        writeText(sink, entries.get(key));
+      }
+    }
+    System.out.printf("OWNED_DICTIONARY entries=%d sha256=%s%n",
+        entries.size(), java.util.HexFormat.of().formatHex(digest.digest()));
+  }
+
+  private static void writeText(java.io.DataOutputStream sink, String text) throws Exception {
+    byte[] bytes = text.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+    sink.writeInt(bytes.length);
+    sink.write(bytes);
   }
 
   private static void verifyConcurrentInstall(Database db, Path root) throws Exception {

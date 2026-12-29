@@ -67,11 +67,49 @@ public final class DailyVipGrantRegression {
     expect(owner.vip(77).point() == 105 && receipts(connection).equals(all), "same day replay changed ledger values");
   }
 
+  private static void rewrittenGrant(Connection connection, FeatureDb owner, FeatureService service,
+      String mode) throws Exception {
+    String field = switch (mode) {
+      case "point" -> "vip_point";
+      case "step" -> "vip_step";
+      case "day" -> "last_daily_grant";
+      default -> throw new IllegalArgumentException(mode);
+    };
+    try (var sql = connection.createStatement()) {
+      sql.execute("DROP TRIGGER fixture_receipt_offline");
+      sql.execute("CREATE TRIGGER changed_value AFTER UPDATE OF " + field + " ON account_vip"
+          + " WHEN new.account_id=77 BEGIN UPDATE account_vip SET " + field + "=old." + field
+          + " WHERE account_id=77; END");
+      try {
+        service.dailyVip(77);
+        throw new AssertionError("unwritten daily grant reported success");
+      } catch (IllegalStateException failure) {
+        expect(failure.getCause() instanceof java.sql.SQLException, "missing SQLite failure");
+      }
+      var rollback = owner.vip(77);
+      expect(rollback.point() == 95 && rollback.step() == 1 && rollback.lastDaily() == null,
+          "failed grant advanced points, step or day");
+      expect(receipts(connection).isEmpty(), "failed grant credited role receipts");
+      sql.execute("DROP TRIGGER changed_value");
+      expect(service.dailyVip(77), "normal retry failed");
+      var grant = owner.vip(77);
+      expect(grant.point() == 105 && grant.step() == 2 && grant.lastDaily() != null, "normal grant differs");
+      expect(receipts(connection).equals(List.of("701:1", "701:2", "702:1", "702:2")),
+          "normal retry receipts differ");
+      expect(!service.dailyVip(77) && owner.vip(77).point() == 105, "repeated grant changed points");
+    }
+    System.out.println("PASS ordinary loyalty point/step/day persisted " + mode);
+  }
+
   public static void main(String[] args) throws Exception {
     try (var database = new Database(Path.of(args[0]).toString()); var connection = database.open()) {
       create(connection);
       var owner = new FeatureDb(database);
-      check(connection, owner, new FeatureService(owner));
+      if (args.length == 2) {
+        rewrittenGrant(connection, owner, new FeatureService(owner), args[1]);
+      } else {
+        check(connection, owner, new FeatureService(owner));
+      }
     }
     System.out.println("PASS daily point/role receipt transaction, login retry and same-day replay");
   }

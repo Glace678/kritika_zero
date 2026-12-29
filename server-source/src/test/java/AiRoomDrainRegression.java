@@ -12,6 +12,8 @@ import org.jfzr.combat.ai.MonsterAiScheduler;
 
 final class AiRoomDrainRegression {
   static void verify() throws Exception {
+    removedMembershipCannotDeliver(false);
+    removedMembershipCannotDeliver(true);
     preservesLatestObservation();
     terminalActorsDoNotPoll();
     var observed = new AtomicReference<CountDownLatch>();
@@ -32,6 +34,54 @@ final class AiRoomDrainRegression {
       require(!third.isAlive() && !room.isRunning(), "repopulated worker leaked at shutdown");
     }
     System.out.println("PASS two genuinely drained AI workers and a third ordinary rearm");
+  }
+
+  public static void main(String[] args) {
+    if (args.length != 1 || !(args[0].equals("same") || args[0].equals("replace"))) {
+      throw new IllegalArgumentException("Expected same or replace ordinary actor membership");
+    }
+    removedMembershipCannotDeliver(args[0].equals("same"));
+  }
+
+  private static void removedMembershipCannotDeliver(boolean sameBrain) {
+    var reference = new AtomicReference<MonsterAiScheduler>();
+    var original = new MonsterAiBrain(781, MonsterAiBrain.Tier.NORMAL, 0, 0, 300, 0);
+    var replacement = sameBrain ? original
+        : new MonsterAiBrain(781, MonsterAiBrain.Tier.NORMAL, 0, 0, 300, 0);
+    var observed = new java.util.ArrayList<MonsterAiBrain.AiEvent>();
+    var sent = new java.util.concurrent.atomic.AtomicInteger();
+    try (var room = new MonsterAiScheduler(
+        () -> new MonsterAiScheduler.TargetSnapshot(9, 90, 0, true),
+        event -> {
+          observed.add(event);
+          if (observed.size() == 1) {
+            replaceDuringObservation(reference.get(), original, replacement, sameBrain);
+          }
+        }, packet -> sent.incrementAndGet())) {
+      reference.set(room);
+      room.register(original);
+      room.tickOnce(1000);
+      int expectedEvents = sameBrain ? 1 : 2;
+      int expectedSent = sameBrain ? 0 : 1;
+      require(observed.size() == expectedEvents && sent.get() == expectedSent,
+          "retired room membership delivered stale work: " + observed.size() + "/" + sent.get());
+      require(room.brain(781) == replacement, "replacement identity lost");
+    }
+    System.out.println("AI_MEMBERSHIP reentrant removal and re-registration suppress stale delivery");
+  }
+
+  private static void replaceDuringObservation(MonsterAiScheduler room, MonsterAiBrain previous,
+      MonsterAiBrain replacement, boolean sameBrain) {
+    room.applyDamage(previous.serial(), 1000, 1001);
+    if (sameBrain) {
+      room.clear();
+    } else {
+      require(room.unregister(previous.serial()) == previous, "original membership removal");
+    }
+    room.register(replacement);
+    if (!sameBrain) {
+      room.tickOnce(1100);
+    }
   }
 
   static void preservesLatestObservation() {

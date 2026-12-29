@@ -8,121 +8,195 @@ import java.sql.Connection;
 import java.sql.SQLException;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
-import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Map.Entry;
+import java.util.HashMap;
+import java.util.Map;
 
 final class GroundLootPersistence {
   static List<MonsterLootDao.Ground> persistGroundDrops(
       Connection connection,
-      long deathId,
-      String deathKey,
-      String deathKey2,
-      int deathIndex,
-      float amount,
-      float inputAmount,
-      float localAmount,
-      int localNumber,
-      List<MonsterLootDao.Item> currentEntries)
+      long character,
+      String run,
+      String sector,
+      int serial,
+      float x,
+      float y,
+      float z,
+      int rank,
+      List<MonsterLootDao.Item> items)
       throws Exception {
-    ArrayList localEntries = new ArrayList();
-    int number2 = 0;
+    var ground = new ArrayList<MonsterLootDao.Ground>();
+    int ordinal = 0;
 
-    for (MonsterLootDao.Item currentItem :
-        (java.lang.Iterable<MonsterLootDao.Item>) (java.lang.Iterable<?>) (currentEntries)) {
-      if (currentItem.count() > 0
-          && (!currentItem.id().equals("Gold") || currentItem.gold() > 0L)) {
-        long identifier =
+    for (MonsterLootDao.Item item : items) {
+      if (item.count() > 0
+          && (!item.id().equals("Gold") || item.gold() > 0L)) {
+        long id =
             insertGroundItem(
                 connection,
-                deathId,
-                deathKey,
-                deathKey2,
-                deathIndex,
-                number2++,
-                amount,
-                inputAmount,
-                localAmount,
-                localNumber,
-                currentItem);
-        persistGroundItemStatuses(connection, identifier, currentItem);
+                character,
+                run,
+                sector,
+                serial,
+                ordinal++,
+                x,
+                y,
+                z,
+                rank,
+                item);
+        persistGroundItemStatuses(connection, id, item);
 
-        MonsterLootDao.Ground currentGround =
+        MonsterLootDao.Ground drop =
             new MonsterLootDao.Ground(
-                identifier,
-                deathId,
-                deathKey,
-                deathKey2,
-                deathIndex,
-                currentItem,
-                amount,
-                inputAmount,
-                localAmount,
-                localNumber,
+                id,
+                character,
+                run,
+                sector,
+                serial,
+                item,
+                x,
+                y,
+                z,
+                rank,
                 "GROUND");
-        currentGround.serial();
-        localEntries.add(currentGround);
+        drop.serial();
+        ground.add(drop);
       }
     }
 
-    return localEntries;
+    return ground;
   }
 
   static void persistGroundItemStatuses(
-      Connection connection, long identifier, MonsterLootDao.Item currentItem) throws Exception {
-    for (Entry entry : currentItem.status().entrySet()) {
-      try (PreparedStatement insertMonsterGroundStatus =
-          connection.prepareStatement("INSERT INTO monster_ground_status VALUES(?,?,?)")) {
-        insertMonsterGroundStatus.setLong(1, identifier);
-        insertMonsterGroundStatus.setString(2, (String) entry.getKey());
-        insertMonsterGroundStatus.setDouble(3, (Double) entry.getValue());
-        insertMonsterGroundStatus.executeUpdate();
+      Connection connection, long id, MonsterLootDao.Item item) throws Exception {
+    if (item.status().isEmpty()) {
+      return;
+    }
+    try (var insert = connection.prepareStatement("INSERT INTO monster_ground_status VALUES(?,?,?)")) {
+      insert.setLong(1, id);
+      for (var entry : item.status().entrySet()) {
+        insert.setString(2, entry.getKey());
+        insert.setDouble(3, entry.getValue());
+        if (insert.executeUpdate() != 1) {
+          throw new SQLException("Ground loot status was not persisted");
+        }
+      }
+    }
+    verifyGroundStatuses(connection, id, item);
+  }
+
+  // A single readback binds all rolled attributes to this generated ground identity.
+  private static void verifyGroundStatuses(Connection db, long id, MonsterLootDao.Item item)
+      throws SQLException {
+    var remaining = new HashMap<>(item.status());
+    try (var query = db.prepareStatement(
+        "SELECT status_key,value FROM monster_ground_status WHERE loot_id=?")) {
+      query.setLong(1, id);
+      try (var rows = query.executeQuery()) {
+        verifyGroundStatusRows(rows, remaining);
+      }
+    }
+    if (!remaining.isEmpty()) {
+      throw new SQLException("Ground loot status was not persisted");
+    }
+  }
+
+  private static void verifyGroundStatusRows(ResultSet rows, Map<String, Double> remaining)
+      throws SQLException {
+    while (rows.next()) {
+      Double expected = remaining.remove(rows.getString(1));
+      double value = rows.getDouble(2);
+      if (rows.wasNull() || expected == null || value != expected) {
+        throw new SQLException("Ground loot status was not persisted");
       }
     }
   }
 
   static long insertGroundItem(
       Connection connection,
-      long deathId,
-      String deathKey,
-      String deathKey2,
-      int deathIndex,
-      int number2,
-      float amount,
-      float inputAmount,
-      float localAmount,
-      int localNumber,
-      MonsterLootDao.Item currentItem)
+      long character,
+      String run,
+      String sector,
+      int serial,
+      int ordinal,
+      float x,
+      float y,
+      float z,
+      int rank,
+      MonsterLootDao.Item item)
       throws Exception {
-    long identifier;
+    long id;
     try (PreparedStatement insertMonsterGroundLoot =
         connection.prepareStatement(
             "INSERT INTO monster_ground_loot(character_id,run_id,sector_id,npc_serial,ordinal,item_id,quantity,gold,grade,status_xml,x,y,z,npc_rank,enhance_level) VALUES(?,?,?,?,?,?,?,?,?,'',?,?,?,?,?)",
             1)) {
-      GroundLootCatalog.identity(insertMonsterGroundLoot, deathId, deathKey, deathKey2, deathIndex);
-      insertMonsterGroundLoot.setInt(5, number2);
-      insertMonsterGroundLoot.setString(6, currentItem.id());
-      insertMonsterGroundLoot.setInt(7, currentItem.count());
-      insertMonsterGroundLoot.setLong(8, currentItem.gold());
-      insertMonsterGroundLoot.setString(9, currentItem.grade());
-      insertMonsterGroundLoot.setFloat(10, amount);
-      insertMonsterGroundLoot.setFloat(11, inputAmount);
-      insertMonsterGroundLoot.setFloat(12, localAmount);
-      insertMonsterGroundLoot.setInt(13, localNumber);
-      insertMonsterGroundLoot.setInt(14, currentItem.enhanceLevel());
-      insertMonsterGroundLoot.executeUpdate();
+      GroundLootCatalog.identity(insertMonsterGroundLoot, character, run, sector, serial);
+      insertMonsterGroundLoot.setInt(5, ordinal);
+      insertMonsterGroundLoot.setString(6, item.id());
+      insertMonsterGroundLoot.setInt(7, item.count());
+      insertMonsterGroundLoot.setLong(8, item.gold());
+      insertMonsterGroundLoot.setString(9, item.grade());
+      insertMonsterGroundLoot.setFloat(10, x);
+      insertMonsterGroundLoot.setFloat(11, y);
+      insertMonsterGroundLoot.setFloat(12, z);
+      insertMonsterGroundLoot.setInt(13, rank);
+      insertMonsterGroundLoot.setInt(14, item.enhanceLevel());
+      if (insertMonsterGroundLoot.executeUpdate() != 1) {
+        throw new SQLException("Ground loot row was not persisted");
+      }
 
       try (ResultSet rows3 = insertMonsterGroundLoot.getGeneratedKeys()) {
         if (!rows3.next()) {
           throw new IllegalStateException("Missing loot identity");
         }
 
-        identifier = rows3.getLong(1);
+        id = rows3.getLong(1);
       }
     }
 
-    return identifier;
+    requireGroundIdentity(connection, id, character, run, sector, serial, ordinal);
+    return id;
+  }
+
+  private static void requireGroundIdentity(Connection db, long id, long character,
+      String run, String sector, int serial, int ordinal) throws SQLException {
+    String sql = """
+        SELECT id FROM monster_ground_loot
+        WHERE character_id=? AND run_id=? AND sector_id=? AND npc_serial=? AND ordinal=?
+        """;
+    try (var query = db.prepareStatement(sql)) {
+      GroundLootCatalog.identity(query, character, run, sector, serial);
+      query.setInt(5, ordinal);
+      try (var rows = query.executeQuery()) {
+        if (!rows.next() || rows.getLong(1) != id || rows.next()) {
+          throw new SQLException("Ground loot row was not persisted");
+        }
+      }
+    }
+  }
+
+  static void recordDeath(Connection db, long character, String run, String sector, int serial,
+      String npc) throws SQLException {
+    try (var receipt = db.prepareStatement("INSERT INTO monster_loot_death VALUES(?,?,?,?,?)")) {
+      GroundLootCatalog.identity(receipt, character, run, sector, serial);
+      receipt.setString(5, npc);
+      if (receipt.executeUpdate() != 1) {
+        throw new SQLException("Ground loot death receipt was not persisted");
+      }
+    }
+    String sql = """
+        SELECT npc_id FROM monster_loot_death
+        WHERE character_id=? AND run_id=? AND sector_id=? AND npc_serial=?
+        """;
+    try (var query = db.prepareStatement(sql)) {
+      GroundLootCatalog.identity(query, character, run, sector, serial);
+      try (var rows = query.executeQuery()) {
+        if (!rows.next() || !npc.equals(rows.getString(1)) || rows.next()) {
+          throw new SQLException("Ground loot death receipt was not persisted");
+        }
+      }
+    }
   }
 
   static boolean alreadyDropped(Connection db, long character, String run, String sector, int serial)

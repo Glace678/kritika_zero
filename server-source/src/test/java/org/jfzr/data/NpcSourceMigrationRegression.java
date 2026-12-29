@@ -13,6 +13,18 @@ public final class NpcSourceMigrationRegression {
   private NpcSourceMigrationRegression() {}
 
   public static void main(String[] args) throws Exception {
+    if (args.length == 1 && args[0].equals("--experience-ignored-write")) {
+      checkExperienceRestore(Files.createTempDirectory("npc-xp-ignored-write-"));
+      return;
+    }
+    if (args.length == 2 && args[0].equals("--cold-vital-fault")) {
+      coldVitalFault(Files.createTempDirectory("npc-cold-vital-proof-"), args[1]);
+      return;
+    }
+    if (args.length == 2 && args[0].equals("--cold-loot-fault")) {
+      coldLootFault(Files.createTempDirectory("npc-cold-loot-proof-"), args[1]);
+      return;
+    }
     if (args.length == 2 && args[0].equals("--retire-fault")) {
       retirementFault(Files.createTempDirectory("npc-retirement-proof-"), args[1]);
       return;
@@ -83,6 +95,146 @@ public final class NpcSourceMigrationRegression {
     }
     checkExperienceRestore(temp);
     System.out.println("PASS NPC source ownership, missing derived-table recovery and marked replay");
+  }
+
+  private static void seedColdVital(Path root, Statement sql) throws Exception {
+    write(root, "Common/Script/Formula/NpcStatus.lua",
+        "NpcStatus[\"MaxHp\"][1].Basis=100; NpcStatus[\"MaxHp\"][2].Basis=200;"
+            + " NpcStatus[\"MaxHp\"][\"NORMAL\"]=1;");
+    write(root, "Common/Script/Formula/UpdateStatus.lua", "actor:SetMaxHp(stat * 0.5)");
+    write(root, "Common/Database/a.xml", definitions("12", false));
+    write(root, "Common/Database/b.xml", definitions("91", true));
+    seed(sql);
+    for (String ddl : new String[]{
+        "CREATE TABLE npc_vital_import(source TEXT PRIMARY KEY)",
+        "CREATE TABLE npc_vital_level(level INTEGER,kind TEXT,value REAL,PRIMARY KEY(level,kind))",
+        "CREATE TABLE npc_vital_class(class_type TEXT PRIMARY KEY,rate REAL)",
+        "CREATE TABLE npc_vital_default(npc_id TEXT PRIMARY KEY,hit_counter REAL,absolute_hp REAL,hp_rate REAL,little_hp INTEGER,source TEXT)",
+        "CREATE TABLE npc_vital_race(race_id TEXT PRIMARY KEY,hp_rate REAL)",
+        "CREATE TABLE npc_vital_policy(key TEXT PRIMARY KEY,value REAL)"
+    }) {
+      sql.execute(ddl);
+    }
+    sql.execute("INSERT INTO npc_vital_level VALUES(1,'Basis',75)");
+  }
+
+  private static void coldVitalFault(Path root, String fault) throws Exception {
+    try (var database = new Database(root.resolve("vital.sqlite").toString());
+        var connection = database.open(); var sql = connection.createStatement()) {
+      seedColdVital(root, sql);
+      String table = switch (fault) {
+        case "level" -> "npc_vital_level";
+        case "class" -> "npc_vital_class";
+        case "default" -> "npc_vital_default";
+        case "race" -> "npc_vital_race";
+        case "policy" -> "npc_vital_policy";
+        case "marker" -> "npc_vital_import";
+        default -> throw new IllegalArgumentException(fault);
+      };
+      sql.execute("CREATE TRIGGER vital_fixture BEFORE INSERT ON " + table
+          + (fault.equals("level") ? " WHEN NEW.level=2" : "")
+          + " BEGIN SELECT RAISE(IGNORE); END");
+      try {
+        NpcVitalMigration.apply(database, root.toString());
+        throw new AssertionError("Missing cold vital write reported success: " + fault);
+      } catch (IllegalStateException expected) {
+        requireRetirement(expected.getCause() instanceof java.sql.SQLException, expected.toString());
+      }
+      for (String name : new String[]{"npc_vital_import", "npc_vital_class",
+          "npc_vital_default", "npc_vital_race", "npc_vital_policy"}) {
+        expect(sql, "SELECT count(*) FROM " + name, "0");
+      }
+      expect(sql, "SELECT count(*) FROM npc_vital_level", "1");
+      expect(sql, "SELECT value FROM npc_vital_level WHERE level=1", "75.0");
+      sql.execute("DROP TRIGGER vital_fixture");
+      verifyColdVitalRetry(database, root, sql);
+      System.out.println("PASS ordinary cold vital abort preserves local data and exact retry: " + fault);
+    }
+  }
+
+  private static void verifyColdVitalRetry(Database database, Path root, Statement sql) throws Exception {
+    NpcVitalMigration.apply(database, root.toString());
+    NpcVitalMigration.apply(database, root.toString());
+    expect(sql, "SELECT count(*) FROM npc_vital_import", "1");
+    expect(sql, "SELECT value FROM npc_vital_level WHERE level=1", "75.0");
+    expect(sql, "SELECT value FROM npc_vital_level WHERE level=2", "200.0");
+    expect(sql, "SELECT count(*) FROM npc_vital_class", "1");
+    expect(sql, "SELECT count(*) FROM npc_vital_default", "2");
+    expect(sql, "SELECT count(*) FROM npc_vital_race", "2");
+    expect(sql, "SELECT value FROM npc_vital_policy", "0.5");
+  }
+
+  private static void seedColdLoot(Path root, Statement sql) throws Exception {
+    write(root, "Common/Script/Formula/NpcStatus.lua",
+        "NpcStatus[\"Gold\"].Basis=12; NpcStatus[\"Gold\"].Increment=4;");
+    write(root, "Common/Database/DropRuleInfos.xml",
+        "<db><ItemDropRuleInfos><item value='/Database/rules.xml'/></ItemDropRuleInfos></db>");
+    write(root, "Common/Database/rules.xml",
+        "<db><item type='Apple::Sdb::ItemDropRule'><DropRuleName value='r'/><Difficulty value='n'/>"
+            + "<Rank value='small'/></item></db>");
+    write(root, "Common/Database/Rank/Ranks.xml",
+        "<db><item type='Apple::Sdb::Rank'><Id value='small'/><ItemDropCount value='1'/></item></db>");
+    write(root, "Common/Database/a.xml", definitions("12", false));
+    write(root, "Common/Database/b.xml", definitions("91", true));
+    seed(sql);
+    for (String ddl : new String[]{
+        "CREATE TABLE monster_loot_import(source TEXT PRIMARY KEY)",
+        "CREATE TABLE monster_loot_rule(rule_id TEXT,difficulty TEXT,rank TEXT,definition_xml TEXT,source TEXT,PRIMARY KEY(rule_id,difficulty,rank))",
+        "CREATE TABLE monster_loot_npc(npc_id TEXT PRIMARY KEY,definition_xml TEXT,source TEXT)",
+        "CREATE TABLE monster_loot_npc_definition(npc_id TEXT PRIMARY KEY,definition_xml TEXT,source TEXT)",
+        "CREATE TABLE monster_loot_gold(key TEXT PRIMARY KEY,value REAL)",
+        "CREATE TABLE monster_loot_rank(rank TEXT PRIMARY KEY,wire_rank INTEGER,drop_count INTEGER)"
+    }) {
+      sql.execute(ddl);
+    }
+    sql.execute("INSERT INTO monster_loot_gold VALUES('Basis',77)");
+  }
+
+  private static void coldLootFault(Path root, String fault) throws Exception {
+    try (var database = new Database(root.resolve("cold.sqlite").toString());
+        var connection = database.open(); var sql = connection.createStatement()) {
+      seedColdLoot(root, sql);
+      String target = switch (fault) {
+        case "rule" -> "monster_loot_rule";
+        case "drop" -> "monster_loot_npc";
+        case "npc" -> "monster_loot_npc_definition";
+        case "gold" -> "monster_loot_gold";
+        case "rank" -> "monster_loot_rank";
+        case "marker" -> "monster_loot_import";
+        default -> throw new IllegalArgumentException(fault);
+      };
+      sql.execute("CREATE TRIGGER cold_fixture BEFORE INSERT ON " + target
+          + (fault.equals("gold") ? " WHEN NEW.key='Increment'" : "")
+          + " BEGIN SELECT RAISE(IGNORE); END");
+      try {
+        MonsterLootMigration.apply(database, root.toString());
+        throw new AssertionError("Missing cold loot write reported success: " + fault);
+      } catch (IllegalStateException expected) {
+        requireRetirement(expected.getCause() instanceof java.sql.SQLException, expected.toString());
+      }
+      assertColdLootRollback(sql);
+      sql.execute("DROP TRIGGER cold_fixture");
+      MonsterLootMigration.apply(database, root.toString());
+      MonsterLootMigration.apply(database, root.toString());
+      expect(sql, "SELECT count(*) FROM monster_loot_import", "1");
+      expect(sql, "SELECT count(*) FROM monster_loot_rule", "1");
+      expect(sql, "SELECT count(*) FROM monster_loot_npc", "2");
+      expect(sql, "SELECT count(*) FROM monster_loot_npc_definition", "2");
+      expect(sql, "SELECT value FROM monster_loot_gold WHERE key='Basis'", "77.0");
+      expect(sql, "SELECT value FROM monster_loot_gold WHERE key='Increment'", "4.0");
+      expect(sql, "SELECT count(*) FROM monster_loot_rank", "1");
+      System.out.println("PASS ordinary cold loot abort preserves local data and exact retry: " + fault);
+    }
+  }
+
+  private static void assertColdLootRollback(Statement sql) throws Exception {
+    for (String table : new String[]{"monster_loot_import", "monster_loot_rule",
+        "monster_loot_npc", "monster_loot_npc_definition", "monster_loot_rank"}) {
+      expect(sql, "SELECT count(*) FROM " + table, "0");
+    }
+    expect(sql, "SELECT count(*) FROM monster_loot_gold", "1");
+    expect(sql, "SELECT value FROM monster_loot_gold WHERE key='Basis'", "77.0");
+    expect(sql, "SELECT count(*) FROM sqlite_schema WHERE name='monster_ground_loot'", "0");
   }
 
   private static void retirementFault(Path root, String fault) throws Exception {
@@ -214,6 +366,13 @@ public final class NpcSourceMigrationRegression {
       expectExperienceSourceFailure(database, root, "XP rule write fixture");
       expect(sql, "SELECT count(*) FROM sqlite_schema WHERE name='monster_exp_level_diff'", "0");
       sql.executeUpdate("DROP TRIGGER stop_test_xp");
+      sql.executeUpdate("DELETE FROM monster_exp_multiplier WHERE kind='RANK' AND name='ELITE'");
+      sql.executeUpdate("CREATE TRIGGER skip_fixture_xp BEFORE INSERT ON monster_exp_multiplier"
+          + " WHEN NEW.name='ELITE' BEGIN SELECT RAISE(IGNORE); END");
+      expectExperienceSourceFailure(database, root, null);
+      expect(sql, "SELECT count(*) FROM sqlite_schema WHERE name='monster_exp_level_diff'", "0");
+      expect(sql, "SELECT count(*) FROM monster_exp_multiplier WHERE name='ELITE'", "0");
+      sql.executeUpdate("DROP TRIGGER skip_fixture_xp");
       MonsterExperienceMigration.apply(database, root.toString());
       expect(sql, "SELECT intercept FROM monster_exp_level_diff WHERE min_difference=-5", "1.0");
       expect(sql, "SELECT multiplier FROM monster_exp_multiplier WHERE name='ELITE'", "2.5");
@@ -233,7 +392,7 @@ public final class NpcSourceMigrationRegression {
   private static void expectExperienceSourceFailure(Database database, Path root, String primary) {
     try {
       MonsterExperienceMigration.apply(database, root.toString());
-      throw new AssertionError("Marked XP restore accepted a missing rules source");
+      throw new AssertionError("XP rule restore falsely reported complete");
     } catch (IllegalStateException failure) {
       Throwable cause = failure.getCause();
       if (cause == null) {

@@ -29,13 +29,16 @@ public final class Locale {
   private static final Map<String, Map<String, String>> MULTI = new ConcurrentHashMap<>();
   private static volatile Map<String, String> MAP = Map.of();
   private static Path loadedFile;
+  private static Path activeDirectory;
   private static volatile String deferredRoot;
 
   private Locale() {}
 
   public static synchronized void preloadAsync(String root) {
     // Normal sessions use SQLite. Keep the translated map lazy until a real lookup needs it.
-    deferredRoot = dictionaryFile(root, "zh-Hans").equals(loadedFile) ? null : root;
+    Path file = dictionaryFile(root, "zh-Hans");
+    selectDirectory(file);
+    deferredRoot = file.equals(loadedFile) ? null : root;
   }
 
   private static void awaitLoaded() {
@@ -51,17 +54,20 @@ public final class Locale {
   }
 
   public static synchronized void load(String root) {
+    selectDirectory(dictionaryFile(root, "zh-Hans"));
     if (loadEntries(root).isEmpty()) {
       loadedFile = null;
       MAP = Map.of();
+      deferredRoot = null;
     }
   }
 
   /** Stable map for this particular source, even if another import selects a different root later. */
   public static synchronized Map<String, String> loadEntries(String root) {
     Path file = dictionaryFile(root, "zh-Hans");
-    deferredRoot = null;
     if (file.equals(loadedFile)) {
+      selectDirectory(file);
+      deferredRoot = null;
       return MAP;
     }
     if (!Files.isRegularFile(file)) {
@@ -89,16 +95,32 @@ public final class Locale {
     return Path.of(root, "Common", "Database", "FontConfig_" + tag + ".txt").toAbsolutePath().normalize();
   }
 
+  // Caller owns the loader lock. One selected directory must supply all active languages.
+  private static boolean selectDirectory(Path file) {
+    Path directory = file.getParent();
+    if (directory.equals(activeDirectory)) {
+      return false;
+    }
+    MULTI.clear();
+    activeDirectory = directory;
+    return true;
+  }
+
   private static synchronized void publishChinese(Path file, Map<String, String> entries) {
+    selectDirectory(file);
     loadedFile = file;
     MAP = entries;
     deferredRoot = null;
   }
 
   private static Map<String, String> readDictionary(Path file) throws IOException {
-    var parsed = new HashMap<String, String>(400_000);
+    // The full original dictionaries retain their normal capacity; a tiny authored pack does not reserve it.
+    long bytes = Files.size(file);
+    int capacity = (int) Math.min(400_000, Math.max(16, bytes / 32));
+    int buffer = (int) Math.min(1048576, Math.max(8192, bytes));
+    var parsed = new HashMap<String, String>(capacity);
     try (var reader = new BufferedReader(
-        new InputStreamReader(Files.newInputStream(file), StandardCharsets.UTF_8), 1048576)) {
+        new InputStreamReader(Files.newInputStream(file), StandardCharsets.UTF_8), buffer)) {
       String line;
       while ((line = reader.readLine()) != null) {
         appendTranslation(line, parsed);
@@ -179,7 +201,7 @@ public final class Locale {
     throw new IllegalArgumentException("Unsupported locale tag: " + localeTag);
   }
 
-  public static int reloadLocale(String resourceRoot, String localeTag) {
+  public static synchronized int reloadLocale(String resourceRoot, String localeTag) {
     String tag = normalizeTag(localeTag);
     Path file = dictionaryFile(resourceRoot, tag);
     if (!Files.isRegularFile(file)) {
@@ -194,6 +216,9 @@ public final class Locale {
     if ("zh-Hans".equals(tag)) {
       publishChinese(file, immutable);
     } else {
+      if (selectDirectory(file)) {
+        deferredRoot = resourceRoot;
+      }
       MULTI.put(tag, immutable);
     }
     return immutable.size();

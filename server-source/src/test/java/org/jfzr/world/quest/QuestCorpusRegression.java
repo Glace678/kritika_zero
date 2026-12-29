@@ -32,6 +32,15 @@ public final class QuestCorpusRegression {
   private QuestCorpusRegression() {}
 
   public static void main(String[] args) throws Exception {
+    if (args.length == 2 && args[0].equals("--fingerprint")) {
+      fingerprint(Path.of(args[1]));
+      return;
+    }
+    if (args.length == 5 && args[0].equals("--defaults-fault")) {
+      defaultsFault(Path.of(args[1]).toRealPath(), Path.of(args[2]).toRealPath(),
+          Path.of(args[3]).toRealPath(), args[4]);
+      return;
+    }
     if (args.length != 4) {
       throw new IllegalArgumentException("Expected Resource root, static-only seed, scratch directory and Sdb");
     }
@@ -62,6 +71,112 @@ public final class QuestCorpusRegression {
       Files.deleteIfExists(Path.of(file + "-wal"));
       Files.deleteIfExists(Path.of(file + "-shm"));
     }
+  }
+
+  private static void fingerprint(Path root) throws Exception {
+    var bean = (com.sun.management.ThreadMXBean) java.lang.management.ManagementFactory.getThreadMXBean();
+    if (!bean.isThreadAllocatedMemoryEnabled()) {
+      bean.setThreadAllocatedMemoryEnabled(true);
+    }
+    String expected = QuestXmlCorpus.fingerprint(root);
+    long id = Thread.currentThread().threadId();
+    for (int round = 0; round < 5; round++) {
+      long startBytes = bean.getThreadAllocatedBytes(id);
+      long start = System.nanoTime();
+      String hash = QuestXmlCorpus.fingerprint(root);
+      long elapsed = System.nanoTime() - start;
+      long bytes = bean.getThreadAllocatedBytes(id) - startBytes;
+      require(expected.equals(hash), "unchanged original authored tree");
+      System.out.println("FINGERPRINT " + hash + " " + elapsed + " " + bytes);
+    }
+  }
+
+  private static void defaultsFault(Path root, Path seed, Path scratch, String mode) throws Exception {
+    require(seed.getFileName().toString().equals("static-only.db"), "static projection only");
+    require(!scratch.startsWith(root), "separate scratch");
+    Path file = scratch.resolve("quest-default-fixture.db");
+    require(Files.notExists(file), "fresh isolated fixture");
+    String url = "jdbc:sqlite:" + seed.toUri().toASCIIString() + "?mode=ro&immutable=1";
+    try (var reference = DriverManager.getConnection(url);
+        var database = new Database(file.toString())) {
+      createFixture(database, reference);
+      try (var connection = database.open();
+          var sql = connection.createStatement()) {
+        prepareDefaultsFault(sql, mode);
+        if (mode.equals("warm-partial")) {
+          QuestRulesMigration.apply(database, root.toString());
+          sql.execute("DELETE FROM quest_reward_by_level WHERE level=75");
+          sql.execute("DELETE FROM gameplay_setting WHERE key='quest.max_accepted'");
+          QuestRulesMigration.apply(database, root.toString());
+          assertDefaults(connection, 150);
+          System.out.println("PASS repaired marked ordinary quest defaults");
+          return;
+        }
+        verifyDefaultsRollback(database, connection, root, mode);
+        sql.execute("DROP TRIGGER ignore_default");
+        QuestRulesMigration.apply(database, root.toString());
+        assertDefaults(connection, 150);
+        sql.execute("""
+            CREATE TRIGGER forbid_curve_rewrite BEFORE INSERT ON quest_reward_by_level
+            BEGIN SELECT RAISE(ABORT,'ordinary warm curve rewritten'); END
+            """);
+        QuestRulesMigration.apply(database, root.toString());
+        assertDefaults(connection, 150);
+        System.out.println("PASS complete ordinary quest defaults rollback and retry " + mode);
+      }
+    }
+  }
+
+  private static void prepareDefaultsFault(java.sql.Statement sql, String mode) throws Exception {
+    sql.execute("""
+        CREATE TABLE quest_reward_by_level(level INTEGER PRIMARY KEY,exp INTEGER NOT NULL,
+          gold INTEGER NOT NULL,source TEXT NOT NULL)
+        """);
+    sql.execute("INSERT INTO quest_reward_by_level VALUES(1,777,888,'administrator')");
+    switch (mode) {
+      case "curve-ignore" -> sql.execute("""
+          CREATE TRIGGER ignore_default BEFORE INSERT ON quest_reward_by_level
+          WHEN NEW.level=75 BEGIN SELECT RAISE(IGNORE); END
+          """);
+      case "limit-ignore" -> sql.execute("""
+          CREATE TRIGGER ignore_default BEFORE INSERT ON gameplay_setting
+          WHEN NEW.key='quest.max_accepted' BEGIN SELECT RAISE(IGNORE); END
+          """);
+      case "batch-gap-ignore" -> sql.execute("""
+          CREATE TRIGGER ignore_default BEFORE INSERT ON gameplay_setting
+          WHEN NEW.key='quest.batch_main_level_gap' BEGIN SELECT RAISE(IGNORE); END
+          """);
+      case "warm-partial" -> { }
+      default -> throw new IllegalArgumentException("Unknown defaults case: " + mode);
+    }
+  }
+
+  private static void verifyDefaultsRollback(Database database, Connection connection, Path root, String mode)
+      throws Exception {
+    try {
+      QuestRulesMigration.apply(database, root.toString());
+      throw new AssertionError("false successful ordinary quest defaults " + mode);
+    } catch (IllegalStateException expected) {
+      require(expected.getCause() instanceof java.sql.SQLException, expected.toString());
+    }
+    require(number(connection, "SELECT COUNT(*) FROM quest_reward_by_level") == 1, "partial curve");
+    require(number(connection, "SELECT COUNT(*) FROM gameplay_setting") == 0, "partial settings");
+    require(number(connection, "SELECT COUNT(*) FROM gameplay_import_state") == 0, "premature receipts");
+    require(number(connection, "SELECT COUNT(*) FROM sqlite_master WHERE name='quest_rule_definition'") == 0,
+        "partial schema and rules");
+    require(number(connection, "SELECT exp FROM quest_reward_by_level WHERE level=1") == 777,
+        "administrator level changed during rollback");
+  }
+
+  private static void assertDefaults(Connection connection, int expected) throws Exception {
+    require(number(connection, "SELECT COUNT(*) FROM quest_reward_by_level") == expected, "incomplete reward curve");
+    require(number(connection, "SELECT exp FROM quest_reward_by_level WHERE level=1") == 777,
+        "administrator level changed");
+    require(number(connection, "SELECT COUNT(*) FROM gameplay_setting WHERE key='quest.max_accepted'") == 1,
+        "missing quest limit");
+    require(number(connection, "SELECT COUNT(*) FROM gameplay_setting WHERE key='quest.batch_main_level_gap'") == 1,
+        "missing batch default");
+    require(number(connection, "SELECT COUNT(*) FROM gameplay_import_state") == 2, "incomplete receipts");
   }
 
   private static void verifyDifficulty(Connection reference, QuestXmlCorpus.Snapshot catalog) throws Exception {

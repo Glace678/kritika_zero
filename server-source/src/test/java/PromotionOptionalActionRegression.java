@@ -215,6 +215,8 @@ public final class PromotionOptionalActionRegression {
         CREATE TABLE character_protocol_skill(oid INTEGER PRIMARY KEY,character_id INT,skill_id TEXT,catalapis_consume_count INT,
           bonus_point INT DEFAULT 0,bonus_cooldown REAL DEFAULT 0,overclock_point INT DEFAULT 0,UNIQUE(character_id,skill_id));
         CREATE TABLE character_skill_spending(character_id INT,skill_id TEXT,old_level INT,new_level INT,sp_cost INT);
+        CREATE TABLE character_skill_event(serial INTEGER PRIMARY KEY AUTOINCREMENT,character_id INTEGER NOT NULL,
+          skill_id TEXT NOT NULL,event_id TEXT NOT NULL,UNIQUE(character_id,skill_id,event_id));
         CREATE TABLE OverrideSkillInfo(row_id INT,_parent_table TEXT,_parent_row_id TEXT,SkillLevelRange TEXT,SpToLearn INT);
         CREATE TABLE PrecedingSkill(row_id INT,_parent_table TEXT,_parent_row_id TEXT,SkillId TEXT,Level INT);
         CREATE TABLE EventOptionInfo(row_id INT,_parent_table TEXT,_parent_row_id TEXT,SkillLevelRange TEXT,EventOptionIds TEXT,Id TEXT);
@@ -373,10 +375,51 @@ public final class PromotionOptionalActionRegression {
     }
   }
 
+  private static void missingReceipt(Fixture fixture, String mode) throws Exception {
+    boolean mentor = mode.equals("mentor-marker");
+    if (mentor) {
+      putAction(fixture, ACTION);
+    }
+    try (var db = fixture.open();
+        var connection = db.open();
+        var sql = connection.createStatement()) {
+      if (mode.equals("slot")) {
+        sql.execute("CREATE TABLE promotion_default_quick_slot(class_id TEXT,slot INTEGER,"
+            + "skill_id TEXT,source TEXT,PRIMARY KEY(class_id,slot))");
+        sql.execute("CREATE TRIGGER ignored_write BEFORE INSERT ON promotion_default_quick_slot"
+            + " BEGIN SELECT RAISE(IGNORE); END");
+      } else {
+        String marker = mentor ? "promotion-local-npc-v1" : "promotion-default-slots-v1";
+        sql.execute("CREATE TRIGGER ignored_write BEFORE INSERT ON gameplay_import_state"
+            + " WHEN new.source='" + marker + "' BEGIN SELECT RAISE(IGNORE); END");
+      }
+    }
+    try {
+      rejects(fixture, java.sql.SQLException.class);
+    } catch (AssertionError failure) {
+      if (failure.getMessage().contains("malformed local assets did not abort")) {
+        throw new AssertionError("unwritten promotion migration reported success", failure);
+      }
+      throw failure;
+    }
+    try (var db = fixture.open();
+        var connection = db.open();
+        var sql = connection.createStatement()) {
+      sql.execute("DROP TRIGGER ignored_write");
+    }
+    migrate(fixture, mentor);
+    migrate(fixture, mentor);
+    System.out.println("PASS ordinary promotion import receipt " + mode);
+  }
+
   public static void main(String[] args) throws Exception {
     Path root = Files.createTempDirectory(Path.of(args[0]).toRealPath(), "promotion-action-test-");
     if (args.length == 2 && "--ability-edits".equals(args[1])) {
       ordinaryAbilities(root);
+      return;
+    }
+    if (args.length == 3 && "--import-receipt".equals(args[1])) {
+      missingReceipt(fixture(root, "receipt"), args[2]);
       return;
     }
     delayed(fixture(root, "missing"), false);

@@ -10,7 +10,6 @@ import java.util.List;
 import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.HashSet;
 import java.util.Set;
-import java.util.function.Predicate;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
@@ -41,10 +40,17 @@ public final class MonsterAiScheduler implements AutoCloseable {
   private final int threadCount;
   private final Supplier<TargetSnapshot> targetSupplier;
   private final MonsterAiOutbox outbox;
-  private final ConcurrentSkipListMap<Integer, MonsterAiBrain> brains = new ConcurrentSkipListMap<>();
+  private static final class Registration {
+    final MonsterAiBrain brain;
+
+    Registration(MonsterAiBrain brain) {
+      this.brain = brain;
+    }
+  }
+
+  private final ConcurrentSkipListMap<Integer, Registration> brains = new ConcurrentSkipListMap<>();
   private static final int MAX_ATTACKERS = 4;
-  private final Set<MonsterAiBrain> attackers = new HashSet<>();
-  private final Predicate<MonsterAiBrain> windup = this::reserveWindup;
+  private final Set<Registration> attackers = new HashSet<>();
   private volatile int lastGranted;
   private final AtomicInteger threadSeq = new AtomicInteger(1);
   private final AtomicBoolean running = new AtomicBoolean(false);
@@ -120,7 +126,8 @@ public final class MonsterAiScheduler implements AutoCloseable {
   }
 
   private boolean hasLivingActor() {
-    for (var brain : brains.values()) {
+    for (var registration : brains.values()) {
+      var brain = registration.brain;
       synchronized (brain) {
         if (!brain.isDead()) {
           return true;
@@ -153,9 +160,12 @@ public final class MonsterAiScheduler implements AutoCloseable {
     if (brain == null) {
       return;
     }
-    var previous = brains.put(brain.serial(), brain);
-    if (previous != null && previous != brain) {
-      freeWindup(previous);
+    synchronized (attackers) {
+      var previous = brains.get(brain.serial());
+      if (previous == null || previous.brain != brain) {
+        brains.put(brain.serial(), new Registration(brain));
+        attackers.remove(previous);
+      }
     }
     if (running.get() && executor == null) {
       startWhenPopulated();
@@ -163,17 +173,20 @@ public final class MonsterAiScheduler implements AutoCloseable {
   }
 
   public MonsterAiBrain unregister(int serial) {
-    var removed = brains.remove(serial);
-    freeWindup(removed);
-    return removed;
+    synchronized (attackers) {
+      var removed = brains.remove(serial);
+      attackers.remove(removed);
+      return removed == null ? null : removed.brain;
+    }
   }
 
   public MonsterAiBrain brain(int serial) {
-    return brains.get(serial);
+    var registration = brains.get(serial);
+    return registration == null ? null : registration.brain;
   }
 
   public Collection<MonsterAiBrain> allBrains() {
-    return List.copyOf(brains.values());
+    return brains.values().stream().map(registration -> registration.brain).toList();
   }
 
   public void clear() {
@@ -193,39 +206,42 @@ public final class MonsterAiScheduler implements AutoCloseable {
   private List<MonsterAiBrain.AiEvent> tickLivingRoom(long nowMs) {
     TargetSnapshot provided = targetSupplier.get();
     TargetSnapshot target = provided == null ? TargetSnapshot.NONE : provided;
-    Function<MonsterAiBrain, MonsterAiBrain.AiEvent> tick =
-        brain -> brain.tick(nowMs, target.x(), target.z(), target.alive(), windup);
     List<MonsterAiBrain.AiEvent> events = new ArrayList<>();
     int cursor = lastGranted;
-    tickGroup(brains.tailMap(cursor, false).values(), nowMs, tick, events);
-    tickGroup(brains.headMap(cursor, true).values(), nowMs, tick, events);
+    tickGroup(brains.tailMap(cursor, false).values(), nowMs, target, events);
+    tickGroup(brains.headMap(cursor, true).values(), nowMs, target, events);
     return List.copyOf(events);
   }
 
-  private void tickGroup(Collection<MonsterAiBrain> group, long nowMs,
-      Function<MonsterAiBrain, MonsterAiBrain.AiEvent> tick, List<MonsterAiBrain.AiEvent> events) {
-    for (MonsterAiBrain brain : group) {
-      var event = change(brain, nowMs, tick);
+  private void tickGroup(Collection<Registration> group, long nowMs,
+      TargetSnapshot target, List<MonsterAiBrain.AiEvent> events) {
+    for (var registration : group) {
+      var event = change(registration, nowMs, brain -> brain.tick(
+          nowMs, target.x(), target.z(), target.alive(), ignored -> reserveWindup(registration)));
       if (event != null) {
         events.add(event);
       }
     }
   }
 
-  private boolean reserveWindup(MonsterAiBrain brain) {
+  private boolean current(Registration registration) {
+    return brains.get(registration.brain.serial()) == registration;
+  }
+
+  private boolean reserveWindup(Registration registration) {
     synchronized (attackers) {
-      if (brains.get(brain.serial()) != brain || attackers.size() >= MAX_ATTACKERS) {
+      if (!current(registration) || attackers.size() >= MAX_ATTACKERS) {
         return false;
       }
-      attackers.add(brain);
-      lastGranted = brain.serial();
+      attackers.add(registration);
+      lastGranted = registration.brain.serial();
       return true;
     }
   }
 
-  private void freeWindup(MonsterAiBrain brain) {
+  private void freeWindup(Registration registration) {
     synchronized (attackers) {
-      attackers.remove(brain);
+      attackers.remove(registration);
     }
   }
 
@@ -235,31 +251,32 @@ public final class MonsterAiScheduler implements AutoCloseable {
   }
 
   public MonsterAiBrain.AiEvent applyDamage(int serial, double amount, long nowMs) {
-    var brain = brains.get(serial);
-    return brain == null ? null : change(brain, nowMs, current -> current.applyDamage(amount, nowMs));
+    var registration = brains.get(serial);
+    return registration == null ? null : change(registration, nowMs, brain -> brain.applyDamage(amount, nowMs));
   }
 
   public MonsterAiBrain.AiEvent tryInterrupt(int serial, long nowMs) {
-    var brain = brains.get(serial);
-    return brain == null ? null : change(brain, nowMs, current -> current.tryInterrupt(nowMs));
+    var registration = brains.get(serial);
+    return registration == null ? null : change(registration, nowMs, brain -> brain.tryInterrupt(nowMs));
   }
 
-  private MonsterAiBrain.AiEvent change(MonsterAiBrain brain, long nowMs,
+  private MonsterAiBrain.AiEvent change(Registration registration, long nowMs,
       Function<MonsterAiBrain, MonsterAiBrain.AiEvent> action) {
+    var brain = registration.brain;
     MonsterAiBrain.AiEvent event;
     boolean deliver;
     synchronized (brain) {
-      if (brains.get(brain.serial()) != brain) {
+      if (!current(registration)) {
         return null;
       }
       event = action.apply(brain);
       if ((event != null || brain.isDead()) && !activeAttack(brain.state())) {
-        freeWindup(brain);
+        freeWindup(registration);
       }
-      if (event == null) {
+      if (event == null || !current(registration)) {
         return null;
       }
-      deliver = outbox.capture(brain, event, nowMs);
+      deliver = outbox.capture(brain, event, nowMs, () -> current(registration));
     }
     if (deliver) {
       outbox.drain();

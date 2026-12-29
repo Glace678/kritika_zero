@@ -414,9 +414,74 @@ public final class Phase18RewardTransfersParity {
         "following rollover no longer replenishes the daily allowance");
   }
 
+  private static void generatedStatuses(Database db, String mode) throws Exception {
+    sql(db, "CREATE TABLE monster_loot_death(character_id,run_id,sector_id,npc_serial,npc_id)",
+        "CREATE TABLE monster_ground_loot(id INTEGER PRIMARY KEY AUTOINCREMENT,character_id,run_id,sector_id,"
+            + "npc_serial,ordinal,item_id,quantity,gold,grade,status_xml,x,y,z,npc_rank,enhance_level)",
+        "CREATE TABLE monster_ground_status(loot_id,status_key,value)",
+        "INSERT INTO monster_ground_status VALUES(99,'unrelated',7.0)");
+    String trigger = switch (mode) {
+      case "deleted" -> "AFTER INSERT ON monster_ground_status WHEN NEW.status_key='owned-bonus'"
+          + " BEGIN DELETE FROM monster_ground_status WHERE loot_id=NEW.loot_id AND status_key=NEW.status_key; END";
+      case "rewritten" -> "AFTER INSERT ON monster_ground_status WHEN NEW.status_key='owned-bonus'"
+          + " BEGIN UPDATE monster_ground_status SET value=9 WHERE loot_id=NEW.loot_id AND status_key=NEW.status_key; END";
+      default -> throw new IllegalArgumentException(mode);
+    };
+    sql(db, "CREATE TRIGGER owned_status_fault " + trigger);
+    try {
+      generateOwnedGear(db);
+      throw new AssertionError("False successful generated ground status");
+    } catch (java.sql.SQLException failure) {
+      check(failure.getMessage().contains("Ground loot status was not persisted"), "wrong SQL cause");
+    }
+    check(scalar(db, "SELECT count(*) FROM monster_loot_death") == 0, "partial death receipt");
+    check(scalar(db, "SELECT count(*) FROM monster_ground_loot") == 0, "partial ground item");
+    check(scalar(db, "SELECT count(*) FROM monster_ground_status") == 1, "partial rolled attributes");
+    sql(db, "DROP TRIGGER owned_status_fault");
+    long ground = generateOwnedGear(db);
+    check(scalar(db, "SELECT count(*) FROM monster_loot_death") == 1, "normal receipt");
+    check(scalar(db, "SELECT count(*) FROM monster_ground_status WHERE loot_id=" + ground) == 3,
+        "normal status count");
+    check(scalar(db, "SELECT count(*) FROM monster_ground_status WHERE loot_id=" + ground
+        + " AND status_key='owned-bonus' AND value=7.25") == 1, "normal exact bonus");
+    check(scalar(db, "SELECT count(*) FROM monster_ground_status WHERE loot_id=" + ground
+        + " AND status_key='owned-zero' AND value=0") == 1, "normal zero bonus");
+    check(scalar(db, "SELECT count(*) FROM monster_ground_status WHERE loot_id=99 AND value=7") == 1,
+        "unrelated status changed");
+    try (var connection = db.open()) {
+      check(GroundLootPersistence.alreadyDropped(connection, 11, "run", "sec", 43), "replay receipt absent");
+    }
+    System.out.printf("GENERATED_STATUS %s one receipt/one item/three precise statuses%n", mode);
+  }
+
+  private static long generateOwnedGear(Database db) throws Exception {
+    var item = new MonsterLootDao.Item("OwnedGear", 1, 0, "HIGH",
+        Map.of("owned-bonus", 7.25, "owned-speed", 1.5, "owned-zero", -0.0), 7);
+    try (var connection = db.open(); var txn = org.jfzr.feature.WriteTxn.withFiveSecondWait(connection)) {
+      GroundLootPersistence.recordDeath(connection, 11, "run", "sec", 43, "OwnedNpc");
+      var drops = GroundLootPersistence.persistGroundDrops(connection, 11, "run", "sec", 43,
+          1, 2, 3, 0, List.of(item));
+      check(drops.size() == 1, "normal generated item count");
+      long id = scalarGroundId(connection);
+      txn.commit();
+      return id;
+    }
+  }
+
+  private static long scalarGroundId(java.sql.Connection connection) throws Exception {
+    try (var query = connection.createStatement(); var rows = query.executeQuery("SELECT id FROM monster_ground_loot")) {
+      check(rows.next(), "missing generated ground identity");
+      return rows.getLong(1);
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     var folder = Files.createDirectory(Path.of(args[0]));
     try (var db = new Database(folder.resolve("only.db").toString())) {
+      if (args.length == 2 && args[1].startsWith("generated-")) {
+        generatedStatuses(db, args[1].substring(10));
+        return;
+      }
       seed(db);
       if (args.length == 2 && args[1].startsWith("ground-")) {
         groundWrites(db, args[1].substring(7));

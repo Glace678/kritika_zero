@@ -68,16 +68,12 @@ public final class SoloCatalogPolicy {
     int tierCapacity;
     if (level >= 55) {
       tierCapacity = 80;
+    } else if (level >= 35) {
+      tierCapacity = 64;
+    } else if (level >= 15) {
+      tierCapacity = 48;
     } else {
-      if (level >= 35) {
-        tierCapacity = 64;
-      } else {
-        if (level >= 15) {
-          tierCapacity = 48;
-        } else {
-          tierCapacity = 35;
-        }
-      }
+      tierCapacity = 35;
     }
     return Math.max(vanilla, tierCapacity);
   }

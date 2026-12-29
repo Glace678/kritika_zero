@@ -307,6 +307,21 @@ final class SkillResetSync {
         throw new SQLException("Skill reset cursor was not recorded");
       }
     }
+    String receipt = """
+        SELECT 1 FROM character_progression p JOIN character_skill_reset_mark m
+          ON m.character_id=p.character_id
+        WHERE p.character_id=? AND p.skill_points=? AND m.last_id=?
+        """;
+    try (var query = connection.prepareStatement(receipt)) {
+      query.setLong(1, characterId);
+      query.setInt(2, after);
+      query.setLong(3, high);
+      try (var rows = query.executeQuery()) {
+        if (!rows.next()) {
+          throw new SQLException("Skill reset receipt differs from recorded refund");
+        }
+      }
+    }
   }
 
   private static void consumeStone(Connection connection, long characterId, FeatureDb.InvRow stone)
@@ -320,6 +335,24 @@ final class SkillResetSync {
       change.setInt(3, stone.count());
       if (change.executeUpdate() != 1) {
         throw new SQLException("Reset stone changed during transaction");
+      }
+    }
+    verifyStoneDebit(connection, characterId, stone);
+  }
+
+  private static void verifyStoneDebit(Connection connection, long role, FeatureDb.InvRow stone)
+      throws SQLException {
+    int remaining = stone.count() - 1;
+    try (var query = connection.prepareStatement(
+        "SELECT character_id,stack_count FROM character_inventory WHERE id=?")) {
+      query.setLong(1, stone.id());
+      try (var rows = query.executeQuery()) {
+        boolean present = rows.next();
+        boolean exact = remaining == 0 ? !present
+            : present && rows.getLong(1) == role && rows.getInt(2) == remaining;
+        if (!exact) {
+          throw new SQLException("Reset stone debit differs from the requested count");
+        }
       }
     }
   }

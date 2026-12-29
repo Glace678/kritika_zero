@@ -5,10 +5,8 @@
 package org.jfzr;
 
 import java.nio.file.Path;
-import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
-import java.util.concurrent.CountDownLatch;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Locale;
 import org.jfzr.data.dao.AccountDao;
@@ -17,12 +15,6 @@ import org.jfzr.data.sdb.LocalizeImporter;
 import org.jfzr.data.sdb.RelationBuilder;
 import org.jfzr.data.sdb.SdbImporter;
 import org.jfzr.game.GameContext;
-import org.jfzr.handler.GameHandler;
-import org.jfzr.handler.GatewayHandler;
-import org.jfzr.handler.WorldStatusHandler;
-import org.jfzr.launcher.LauncherApi;
-import org.jfzr.net.TcpService;
-import org.jfzr.session.Stage;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -229,201 +221,8 @@ public final class Bootstrap {
         || opcode == org.jfzr.feature.P12CombatReports.OP_CHANGE_MP_RESULTS;
   }
 
-  private static void broadcastToGameSessions(GameContext gameContext, org.jfzr.protocol.Packet packet) {
-    if (packet == null) {
-      return;
-    }
-    for (var session : gameContext.sessions().byStage(Stage.GAME)) {
-      if (session.characterId() > 0 && session.channel() != null && session.channel().isActive()) {
-        gameContext.sendPacket(session, packet);
-      }
-    }
+  private static void startListeners(ServerConfig config, GameContext context) throws Exception {
+    ServerListenerRun.run(config, context, endgameEnabled(),
+        boolProp("jfzr.combat.buffScheduler", true), boolProp("jfzr.combat.aiScheduler", true));
   }
-
-  private static void startListeners(ServerConfig serverConfig, GameContext gameContext)
-      throws Exception {
-    gameContext.preloadStages();
-    var sharedBoss = TcpService.createSharedBoss();
-    var sharedWorker = TcpService.createSharedWorker();
-    ArrayList<TcpService> listeners = new ArrayList<>();
-    listeners.add(
-        new TcpService(
-            serverConfig.bindAddress(),
-            serverConfig.worldStatusPort(),
-            Stage.WORLD_STATUS,
-            new WorldStatusHandler(gameContext),
-            gameContext,
-            sharedBoss,
-            sharedWorker));
-    listeners.add(
-        new TcpService(
-            serverConfig.bindAddress(),
-            serverConfig.gatewayPort(),
-            Stage.GATEWAY,
-            new GatewayHandler(gameContext),
-            gameContext,
-            sharedBoss,
-            sharedWorker));
-    org.jfzr.admin.SqliteWriteBatchEngine lane;
-    try {
-      lane =
-          endgameEnabled() && gameContext.database().solo().enabled()
-              ? new org.jfzr.admin.SqliteWriteBatchEngine(gameContext.database(), 5, 2)
-              : null;
-    } catch (Exception failure) {
-      TcpService.shutdownGroup(sharedBoss);
-      TcpService.shutdownGroup(sharedWorker);
-      gameContext.close();
-      throw failure;
-    }
-    listeners.add(
-        new TcpService(
-            serverConfig.bindAddress(),
-            serverConfig.gamePort(),
-            Stage.GAME,
-            new GameHandler(gameContext, lane),
-            gameContext,
-            sharedBoss,
-            sharedWorker));
-
-    org.jfzr.combat.BuffTickScheduler buffScheduler = null;
-    org.jfzr.combat.ai.MonsterAiScheduler aiScheduler = null;
-    LauncherApi launcherApi;
-    try {
-      if (boolProp("jfzr.combat.buffScheduler", true)) {
-        buffScheduler =
-            new org.jfzr.combat.BuffTickScheduler(
-                pkt -> broadcastToGameSessions(gameContext, pkt), null);
-        org.jfzr.feature.P12CombatReports.bindDefaultBuffScheduler(buffScheduler);
-        buffScheduler.start();
-      }
-      if (boolProp("jfzr.combat.aiScheduler", true)) {
-        aiScheduler =
-            new org.jfzr.combat.ai.MonsterAiScheduler(
-                () -> org.jfzr.combat.ai.MonsterAiScheduler.TargetSnapshot.NONE,
-                null,
-                pkt -> broadcastToGameSessions(gameContext, pkt));
-        aiScheduler.start();
-      }
-      for (TcpService service : listeners) {
-        service.start();
-      }
-      launcherApi =
-          Boolean.getBoolean("jfzr.launcher.enabled") ? new LauncherApi(gameContext) : null;
-    } catch (Exception startupFailure) {
-      stopSchedulers(buffScheduler, aiScheduler);
-      gameContext.stopReturneeExitObservations();
-      listeners.forEach(TcpService::close);
-      TcpService.shutdownGroup(sharedBoss);
-      TcpService.shutdownGroup(sharedWorker);
-      releaseLane(lane);
-      gameContext.close();
-      throw startupFailure;
-    }
-
-    waitForShutdown(
-        serverConfig,
-        gameContext,
-        listeners,
-        sharedBoss,
-        sharedWorker,
-        lane,
-        launcherApi,
-        buffScheduler,
-        aiScheduler);
-  }
-
-  private static void stopSchedulers(
-      org.jfzr.combat.BuffTickScheduler buffScheduler,
-      org.jfzr.combat.ai.MonsterAiScheduler aiScheduler) {
-    org.jfzr.handler.CombatActionRouter.clearCombatReportListener();
-    org.jfzr.admin.LiveGmOperator.setGlobalNoticeBroadcaster(null);
-    if (aiScheduler != null) {
-      aiScheduler.close();
-    }
-    if (buffScheduler != null) {
-      buffScheduler.close();
-      org.jfzr.feature.P12CombatReports.bindDefaultBuffScheduler(null);
-    }
-  }
-
-  private static void waitForShutdown(
-      ServerConfig serverConfig,
-      GameContext gameContext,
-      List<TcpService> listeners,
-      io.netty.channel.EventLoopGroup sharedBoss,
-      io.netty.channel.EventLoopGroup sharedWorker,
-      org.jfzr.admin.SqliteWriteBatchEngine lane,
-      LauncherApi launcherApi,
-      org.jfzr.combat.BuffTickScheduler buffScheduler,
-      org.jfzr.combat.ai.MonsterAiScheduler aiScheduler)
-      throws Exception {
-    CountDownLatch shutdownSignal = new CountDownLatch(1);
-    java.util.concurrent.atomic.AtomicBoolean closing =
-        new java.util.concurrent.atomic.AtomicBoolean();
-    Runnable cleanup =
-        () -> {
-          if (!closing.compareAndSet(false, true)) {
-            return;
-          }
-
-          log.info("收到退出信号，正在关闭 ...");
-          stopSchedulers(buffScheduler, aiScheduler);
-          gameContext.stopReturneeExitObservations();
-          listeners.forEach(TcpService::close);
-          TcpService.shutdownGroup(sharedBoss);
-          TcpService.shutdownGroup(sharedWorker);
-          if (launcherApi != null) {
-            launcherApi.close();
-          }
-
-          releaseLane(lane);
-          gameContext.close();
-          shutdownSignal.countDown();
-        };
-    Runtime.getRuntime().addShutdownHook(new Thread(cleanup, "server-shutdown"));
-    log.info(
-        "服务端就绪。客户端 systemconfig 请指向 gateway={}:{}",
-        serverConfig.advertiseHost(),
-        serverConfig.gatewayPort());
-    log.info("当前 opcode 待实现清单: {}", gameContext.unhandledOpcodes());
-    if (Boolean.getBoolean("jfzr.p9.heapInfo")) {
-      // Same DiagnosticCommand operation as jcmd GC.heap_info, without opening a diagnostics
-      // listener.
-      var commands = java.lang.management.ManagementFactory.getPlatformMBeanServer();
-      var object = new javax.management.ObjectName("com.sun.management:type=DiagnosticCommand");
-      Object info =
-          commands.invoke(
-              object,
-              "gcHeapInfo",
-              new Object[] {new String[0]},
-              new String[] {String[].class.getName()});
-      log.info("P9_HEAP {}", info);
-    }
-    String controlFile = System.getProperty("jfzr.control.file", "");
-    try (var console =
-            org.jfzr.admin.AdminControlPlane.configured(
-                gameContext.database(), gameContext.sessions(), lane);
-        LocalControl control =
-            controlFile.isBlank()
-                ? null
-                : new LocalControl(controlFile, shutdownSignal::countDown)) {
-      shutdownSignal.await();
-    } finally {
-      cleanup.run();
-    }
-  }
-
-  private static void releaseLane(org.jfzr.admin.SqliteWriteBatchEngine lane) {
-    if (lane == null) {
-      return;
-    }
-
-    try {
-      lane.close();
-    } catch (java.sql.SQLException laneCloseFailure) {
-      log.warn("P9 lane close", laneCloseFailure);
-    }
-  }
-
 }
