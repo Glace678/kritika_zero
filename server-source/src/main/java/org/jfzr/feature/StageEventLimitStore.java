@@ -12,11 +12,19 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Clock;
 import java.time.Instant;
+import java.time.LocalDate;
+import java.time.ZoneOffset;
+import java.time.temporal.WeekFields;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketWriter;
+import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.session.Session;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -210,6 +218,22 @@ public final class StageEventLimitStore {
     long accountId = resolveAccountIdReadOnly(dao, clientSession, characterId);
     AccountStageLimitSnapshot snapshot = loadAccountLimits(dao, accountId, clock.instant());
     overrides.put("Index", (long) Math.max(snapshot.dailyUsed().size(), snapshot.weeklyUsed().size()));
+    if (!snapshot.dailyUsed().isEmpty()) {
+      overrides.put("DailyList", encodeLimitMap(snapshot.dailyUsed()));
+    }
+    if (!snapshot.weeklyUsed().isEmpty()) {
+      overrides.put("WeeklyList", encodeLimitMap(snapshot.weeklyUsed()));
+    }
+  }
+
+  private static ContainerPayload encodeLimitMap(Map<String, Integer> usage) {
+    List<Map.Entry<byte[], byte[]>> entries = new ArrayList<>(usage.size());
+    for (Map.Entry<String, Integer> entry : usage.entrySet()) {
+      byte[] key = RoleListBuilder.wstr(entry.getKey());
+      byte[] value = new PacketWriter().u32(entry.getValue()).toByteArray();
+      entries.add(Map.entry(key, value));
+    }
+    return ContainerPayload.mapOf(entries);
   }
 
   static void handleNpcHuntingEnd(

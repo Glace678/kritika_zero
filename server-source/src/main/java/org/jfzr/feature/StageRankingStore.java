@@ -14,7 +14,10 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketWriter;
+import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.session.Session;
 
 public final class StageRankingStore {
@@ -43,6 +46,8 @@ public final class StageRankingStore {
           + "score_point, clear_time_ms, dps, is_overcome, updated_at "
           + "FROM g12_stage_wave_rank WHERE board_type = ?) "
           + "ORDER BY " + PERFORMANCE_ORDER_SQL + ", character_id ASC LIMIT ? OFFSET ?";
+  public static final int ARENA_RANK_ELEM_TYPE16 = 26330;
+  public static final int MONSTER_WAVE_RANK_ELEM_TYPE16 = 12713;
 
   private static final String CREATE_TABLE_SQL =
       "CREATE TABLE IF NOT EXISTS g12_stage_wave_rank ("
@@ -294,7 +299,7 @@ public final class StageRankingStore {
     StageRankPage page = isSearch
         ? resolveSearchPage(dao, boardType, characterId, body)
         : resolveListPage(dao, boardType, characterId, body);
-    writeRankOverrides(overrides, page, isSearch, body);
+    writeRankOverrides(overrides, page, isMonsterWave, isSearch, body);
   }
 
   static void handleArenaInfo(
@@ -356,7 +361,11 @@ public final class StageRankingStore {
   }
 
   private static void writeRankOverrides(
-      Map<String, Object> overrides, StageRankPage page, boolean isSearch, byte[] body) {
+      Map<String, Object> overrides,
+      StageRankPage page,
+      boolean isMonsterWave,
+      boolean isSearch,
+      byte[] body) {
     StageRankEntry target = page.targetEntry();
     boolean explicitSearchMiss =
         isSearch && !P12WireDecoders.tryReadWideStringAt(body, 0).trim().isEmpty() && target == null;
@@ -376,6 +385,34 @@ public final class StageRankingStore {
     overrides.put("IsMyRank", page.targetIsSelf());
     overrides.put("ClassType", target == null ? 0 : target.classType());
     overrides.put("UpdateDateTime", target == null ? 0L : target.updatedAt());
+    if (!page.entries().isEmpty()) {
+      overrides.put("Top100RankList", encodeRankList(page, isMonsterWave));
+    }
+  }
+
+  private static ContainerPayload encodeRankList(StageRankPage page, boolean isMonsterWave) {
+    List<byte[]> items = new ArrayList<>(page.entries().size());
+    for (StageRankEntry entry : page.entries()) {
+      items.add(encodeRankEntry(entry, page.totalRankCount(), isMonsterWave));
+    }
+    int elemType16 = isMonsterWave ? MONSTER_WAVE_RANK_ELEM_TYPE16 : ARENA_RANK_ELEM_TYPE16;
+    return ContainerPayload.arrayOf(items, elemType16);
+  }
+
+  private static byte[] encodeRankEntry(
+      StageRankEntry entry, int totalRankCount, boolean isMonsterWave) {
+    PacketWriter writer = new PacketWriter()
+        .u32(entry.rank())
+        .u64(entry.characterId())
+        .bytes(RoleListBuilder.wstr(entry.playerName()))
+        .u32(entry.level())
+        .u64(entry.dps())
+        .u32(entry.scorePoint());
+    if (!isMonsterWave) {
+      writer.u32(entry.clearSectorCount()).u32(totalRankCount);
+    }
+    writer.u8(entry.overcome() ? 1 : 0);
+    return writer.toByteArray();
   }
 
   private static int clampPageSize(int requestedSize) {

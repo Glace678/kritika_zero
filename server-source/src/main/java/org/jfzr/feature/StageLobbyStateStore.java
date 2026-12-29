@@ -12,11 +12,15 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.Locale;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
+import org.jfzr.protocol.PacketWriter;
 import org.jfzr.session.Session;
 
 public final class StageLobbyStateStore {
@@ -33,6 +37,7 @@ public final class StageLobbyStateStore {
         + "difficulty INTEGER NOT NULL, "
         + "route_index INTEGER NOT NULL DEFAULT 0, "
         + "is_pvp INTEGER NOT NULL DEFAULT 0, "
+        + "classes_csv TEXT NOT NULL DEFAULT '', "
         + "state TEXT NOT NULL DEFAULT 'ACTIVE', "
         + "updated_at INTEGER NOT NULL)",
     "CREATE TABLE IF NOT EXISTS g12_dice_roll_log ("
@@ -52,7 +57,8 @@ public final class StageLobbyStateStore {
       String sectorId,
       int difficulty,
       int routeIndex,
-      boolean pvp) {}
+      boolean pvp,
+      List<Integer> classes) {}
 
   private record DiceOutcome(boolean accepted, int rollValue) {}
 
@@ -61,7 +67,17 @@ public final class StageLobbyStateStore {
       for (String ddl : SCHEMA_DDL) {
         stmt.execute(ddl);
       }
+      if (!hasWatchableClassesColumn(conn)) {
+        stmt.execute("ALTER TABLE g12_watchable_stage_room ADD COLUMN classes_csv TEXT NOT NULL DEFAULT ''");
+      }
     }
+  }
+
+  public static void registerWatchableRoom(
+      P12WaveStateDao dao, long roomNumber, int hostCharacterId, int stageHash,
+      String sectorId, int difficulty, int routeIndex, boolean pvp) {
+    registerWatchableRoom(
+        dao, roomNumber, hostCharacterId, stageHash, sectorId, difficulty, routeIndex, pvp, List.of());
   }
 
   public static void registerWatchableRoom(
@@ -72,21 +88,25 @@ public final class StageLobbyStateStore {
       String sectorId,
       int difficulty,
       int routeIndex,
-      boolean pvp) {
+      boolean pvp,
+      List<Integer> classes) {
     if (dao == null || roomNumber <= 0L || hostCharacterId <= 0 || sectorId == null || sectorId.isBlank()) {
       return;
     }
+    String classesCsv = encodeClassesCsv(classes);
     long now = System.currentTimeMillis();
     dao.runAtomic(true, conn -> {
       ensureSchema(conn);
       String sql =
           "INSERT INTO g12_watchable_stage_room "
-              + "(room_number, host_character_id, stage_hash, sector_id, difficulty, route_index, is_pvp, state, updated_at) "
-              + "VALUES (?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?) "
+              + "(room_number, host_character_id, stage_hash, sector_id, difficulty, route_index, "
+              + "is_pvp, classes_csv, state, updated_at) "
+              + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?) "
               + "ON CONFLICT(room_number) DO UPDATE SET host_character_id = excluded.host_character_id, "
               + "stage_hash = excluded.stage_hash, sector_id = excluded.sector_id, "
               + "difficulty = excluded.difficulty, route_index = excluded.route_index, "
-              + "is_pvp = excluded.is_pvp, state = 'ACTIVE', updated_at = excluded.updated_at";
+              + "is_pvp = excluded.is_pvp, classes_csv = excluded.classes_csv, "
+              + "state = 'ACTIVE', updated_at = excluded.updated_at";
       try (PreparedStatement ps = conn.prepareStatement(sql)) {
         ps.setLong(1, roomNumber);
         ps.setInt(2, hostCharacterId);
@@ -95,7 +115,8 @@ public final class StageLobbyStateStore {
         ps.setInt(5, difficulty);
         ps.setInt(6, routeIndex);
         ps.setInt(7, pvp ? 1 : 0);
-        ps.setLong(8, now);
+        ps.setString(8, classesCsv);
+        ps.setLong(9, now);
         ps.executeUpdate();
       }
       return null;
@@ -141,6 +162,9 @@ public final class StageLobbyStateStore {
     overrides.put("SelectedRouteIndex", room.routeIndex());
     overrides.put("IsPvp", room.pvp());
     overrides.put("RoomNumber", room.roomNumber());
+    if (!room.classes().isEmpty()) {
+      overrides.put("Classes", encodeClassesPayload(room.classes()));
+    }
   }
 
   static void handleRoleCombatSelect(
@@ -371,9 +395,11 @@ public final class StageLobbyStateStore {
       if (!hasWatchableTable(conn)) {
         return null;
       }
+      String classesCol = hasWatchableClassesColumn(conn) ? "classes_csv" : "''";
       String sql =
-          "SELECT room_number, host_character_id, stage_hash, sector_id, difficulty, route_index, is_pvp "
-              + "FROM g12_watchable_stage_room WHERE room_number = ? AND state = 'ACTIVE' LIMIT 1";
+          "SELECT room_number, host_character_id, stage_hash, sector_id, difficulty, "
+              + "route_index, is_pvp, " + classesCol
+              + " FROM g12_watchable_stage_room WHERE room_number = ? AND state = 'ACTIVE' LIMIT 1";
       try (PreparedStatement ps = conn.prepareStatement(sql)) {
         ps.setLong(1, roomNumber);
         try (ResultSet rs = ps.executeQuery()) {
@@ -382,11 +408,55 @@ public final class StageLobbyStateStore {
           }
           return new WatchableRoom(
               rs.getLong(1), rs.getInt(2), rs.getInt(3), rs.getString(4),
-              rs.getInt(5), rs.getInt(6), rs.getInt(7) != 0);
+              rs.getInt(5), rs.getInt(6), rs.getInt(7) != 0, parseClassesCsv(rs.getString(8)));
         }
       }
     } catch (SQLException failure) {
       throw new IllegalStateException("Failed to query watchable stage room " + roomNumber, failure);
+    }
+  }
+
+  private static String encodeClassesCsv(List<Integer> classes) {
+    if (classes == null || classes.isEmpty()) {
+      return "";
+    }
+    return classes.stream()
+        .filter(id -> id != null && id > 0)
+        .map(String::valueOf)
+        .collect(java.util.stream.Collectors.joining(","));
+  }
+
+  private static List<Integer> parseClassesCsv(String raw) {
+    if (raw == null || raw.isBlank()) {
+      return List.of();
+    }
+    List<Integer> result = new ArrayList<>();
+    for (String part : raw.split(",")) {
+      int value = (int) Math.min(Integer.MAX_VALUE, parseNonNegativeLong(part));
+      if (value > 0) {
+        result.add(value);
+      }
+    }
+    return List.copyOf(result);
+  }
+
+  private static ContainerPayload encodeClassesPayload(List<Integer> classes) {
+    List<byte[]> items = new ArrayList<>(classes.size());
+    for (int classId : classes) {
+      items.add(new PacketWriter().u32(classId).toByteArray());
+    }
+    return ContainerPayload.arrayOf(items, 0);
+  }
+
+  private static boolean hasWatchableClassesColumn(Connection conn) throws SQLException {
+    try (Statement stmt = conn.createStatement();
+        ResultSet rs = stmt.executeQuery("PRAGMA table_info(g12_watchable_stage_room)")) {
+      while (rs.next()) {
+        if ("classes_csv".equalsIgnoreCase(rs.getString(2))) {
+          return true;
+        }
+      }
+      return false;
     }
   }
 
