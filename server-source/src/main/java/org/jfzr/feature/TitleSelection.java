@@ -194,8 +194,10 @@ public final class TitleSelection {
       try (var find =
           connection.prepareStatement(
               """
-              SELECT d.definition_xml FROM character_quest_title t JOIN quest_title_definition d
-                ON d.title_id=t.title_id WHERE t.character_id=? AND t.title_id=?
+              SELECT d.definition_xml FROM character_quest_title t
+                JOIN game_character c ON c.id=t.character_id AND c.delete_at IS NULL
+                JOIN quest_title_definition d ON d.title_id=t.title_id
+                WHERE t.character_id=? AND t.title_id=?
               """)) {
         find.setLong(1, owner);
         find.setString(2, titleId);
@@ -220,7 +222,7 @@ public final class TitleSelection {
 
   public static long renewAt(
       Database db, long owner, String titleId, long durationSeconds, long nowEpochSec) {
-    if (owner <= 0 || titleId == null || titleId.isBlank()) {
+    if (!db.solo().enabled() || owner <= 0 || titleId == null || titleId.isBlank()) {
       throw new IllegalArgumentException("Invalid title renewal target");
     }
     if (durationSeconds < 0L) {
@@ -229,6 +231,10 @@ public final class TitleSelection {
     P4Sdb.id(titleId);
     try (Connection connection = db.open();
         var txn = new WriteTxn(connection)) {
+      if (!DailyMissionService.exists(
+          connection, "SELECT 1 FROM game_character WHERE id=? AND delete_at IS NULL", owner)) {
+        throw new IllegalArgumentException("No active owner");
+      }
       OwnedTitle owned = checkedOwnedTitle(connection, owner, titleId, nowEpochSec, false);
       long nextExpiry =
           TitleLifecycle.stackedExpiry(owned.expiresAt(), durationSeconds, nowEpochSec);
@@ -324,7 +330,7 @@ public final class TitleSelection {
             titleId,
             oid,
             expiresAt,
-            expiresAt <= 0L,
+            expiresAt == 0L,
             events,
             effectiveStatus,
             definition.baseStatus(),
