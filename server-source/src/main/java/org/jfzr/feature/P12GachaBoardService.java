@@ -107,7 +107,7 @@ public final class P12GachaBoardService {
   public static void handleGetBoard(
       P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides) {
     EventRequest req = P12GachaBoardCodec.parseEventRequest(packet.body());
-    if (!req.valid()) {
+    if (!req.valid() || !P12EventConfigStore.isEventActive(stateDao, req.eventId())) {
       overrides.put("Result", ERR_INVALID_REQUEST);
       overrides.put("GachaBoardResetCount", 0);
       return;
@@ -141,7 +141,7 @@ public final class P12GachaBoardService {
   public static void handlePickCell(
       P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides) {
     PickRequest req = P12GachaBoardCodec.parsePickRequest(packet.body());
-    if (!req.valid()) {
+    if (!req.valid() || !P12EventConfigStore.isEventActive(stateDao, req.eventId())) {
       rejectPick(overrides, ERR_INVALID_REQUEST);
       return;
     }
@@ -166,7 +166,7 @@ public final class P12GachaBoardService {
   public static void handleResetBoard(
       P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides) {
     EventRequest req = P12GachaBoardCodec.parseEventRequest(packet.body());
-    if (!req.valid()) {
+    if (!req.valid() || !P12EventConfigStore.isEventActive(stateDao, req.eventId())) {
       overrides.put("Result", ERR_INVALID_REQUEST);
       overrides.put("GachaBoardResetCount", 0);
       return;

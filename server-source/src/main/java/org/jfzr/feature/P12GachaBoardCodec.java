@@ -123,11 +123,12 @@ final class P12GachaBoardCodec {
     List<byte[]> items = new ArrayList<>(state.cells().size());
     for (CellEntry cell : state.cells()) {
       boolean opened = (state.openedMask() & (1 << cell.index())) != 0;
+      int rewardLevel = opened ? cell.rewardLevel() : 0;
       String itemId = opened ? cell.itemId() : "";
       int stackCount = opened ? cell.stackCount() : 0;
       byte[] encoded = new PacketWriter()
           .u32(cell.index())
-          .u32(cell.rewardLevel())
+          .u32(rewardLevel)
           .u8(opened ? 1 : 0)
           .bytes(RoleListBuilder.wstr(itemId))
           .u32(stackCount)
