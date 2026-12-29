@@ -13,6 +13,11 @@ import java.sql.Statement;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
 import org.jfzr.protocol.Packet;
@@ -36,6 +41,7 @@ public final class LoopG13ZenithEndgameRegression {
         testEndlessRiftAtomicRewardAndLeaderboard(db);
       }
       testBossAvatarPhasesMechanicsAndQuota();
+      testBossAvatarPersistenceAndGuards(dbPath);
       testCrossLevelBalanceBoundaries();
       testStyleDirectorDecayAndCaps();
       testBlackboxCapacityAndReadOnlyReplay();
@@ -220,6 +226,24 @@ public final class LoopG13ZenithEndgameRegression {
     check(!quad.soloMode() && Math.abs(quad.hpMultiplier() - 2.95) < 1e-9 && quad.damageMultiplier() > 1.0,
         "4-player scaling must scale HP and damage");
 
+    // Invalid parameters must not consume daily attempts
+    boolean badParams = false;
+    try {
+      svc.startTrackedEncounter("", "Boss_Test", 101L, 1, 1000.0, "2026-12-28");
+    } catch (IllegalArgumentException expected) {
+      badParams = true;
+    }
+    check(badParams && svc.remainingAttempts(101L, "Boss_Test", "2026-12-28") == 3,
+        "Blank sessionId must not consume daily attempt");
+    badParams = false;
+    try {
+      svc.startTrackedEncounter("sess-bad", "Boss_Test", 101L, 0, -5.0, "2026-12-28");
+    } catch (IllegalArgumentException expected) {
+      badParams = true;
+    }
+    check(badParams && svc.remainingAttempts(null, 101L, "Boss_Test", "2026-12-28") == 3,
+        "Invalid challengerCount/HP must not consume daily attempt and db==null falls back");
+
     // Multi-phase HP thresholds & mechanic state machine
     var s = svc.startTrackedEncounter("sess-a", "Boss_Test", 101L, 1, 1000.0, "2026-12-28");
     check(s.phase() == BossAvatarEncounterService.BossPhase.PHASE_1_NORMAL
@@ -245,8 +269,14 @@ public final class LoopG13ZenithEndgameRegression {
     check(s.mechanic() == BossAvatarEncounterService.PhaseMechanic.STANDARD_ASSAULT,
         "Legal Phase 2 mechanic transition succeeded");
 
+    // Same-phase hit (65% -> 60% HP) must preserve manually transitioned mechanic
+    s = svc.applyDamage(s, 50.0, 0.0);
+    check(s.phase() == BossAvatarEncounterService.BossPhase.PHASE_2_PRESSURE
+        && s.mechanic() == BossAvatarEncounterService.PhaseMechanic.STANDARD_ASSAULT,
+        "Same-phase damage must preserve manually transitioned mechanic");
+
     // Drop to 30% HP -> Phase 3 Enraged
-    s = svc.applyDamage(s, 350.0, 0.0);
+    s = svc.applyDamage(s, 300.0, 0.0);
     check(s.phase() == BossAvatarEncounterService.BossPhase.PHASE_3_ENRAGED
         && s.mechanic() == BossAvatarEncounterService.PhaseMechanic.BERSERK_BARRAGE && s.enraged(),
         "HP <= 40% triggers PHASE_3_ENRAGED and BERSERK_BARRAGE");
@@ -254,18 +284,21 @@ public final class LoopG13ZenithEndgameRegression {
     // Active encounter cannot claim reward
     check(!svc.claimEncounterReward(s, 101L).claimed(), "Active encounter cannot claim reward");
 
-    // Defeat boss -> claim reward once, dedup second claim
+    // Defeat boss -> claim reward once, dedup second claim, reject unrelated player above challengerCount
     s = svc.applyDamage(s, 500.0, 300.0);
     check(!s.active() && s.phase() == BossAvatarEncounterService.BossPhase.DEFEATED
         && s.mechanic() == BossAvatarEncounterService.PhaseMechanic.TERMINATED,
         "Lethal hit transitions to DEFEATED / TERMINATED");
     var r1 = svc.claimEncounterReward(s, 101L);
     var r2 = svc.claimEncounterReward(s, 101L);
+    var rOther = svc.claimEncounterReward(null, s, 202L);
     check(r1.claimed() && r1.gold() > 0 && r1.tokens() == 2, "First defeat reward claimed");
     check(!r2.claimed() && r2.alreadyClaimed() && r2.gold() == 0, "Duplicate reward claim deduplicated");
+    check(!rOther.claimed() && !rOther.alreadyClaimed() && rOther.gold() == 0,
+        "Solo defeated session must reject second unrelated claimant");
 
     // Abandoned encounter cannot claim reward
-    var ab = svc.startTrackedEncounter("sess-b", "Boss_Test", 101L, 2, 1000.0, "2026-12-28");
+    var ab = svc.startTrackedEncounter(null, "sess-b", "Boss_Test", 101L, 2, 1000.0, "2026-12-28");
     ab = svc.endEncounter(ab);
     check(ab.phase() == BossAvatarEncounterService.BossPhase.ABANDONED
         && !svc.claimEncounterReward(ab, 101L).claimed(), "Abandoned encounter cannot claim reward");
@@ -280,6 +313,95 @@ public final class LoopG13ZenithEndgameRegression {
       quotaBlocked = true;
     }
     check(quotaBlocked, "4th daily attempt must be rejected");
+  }
+
+  private static void testBossAvatarPersistenceAndGuards(String dbPath) throws Exception {
+    var def = new BossAvatarEncounterService.RoleCombatDefinition(
+        "Boss_Test", Map.of("ROLE_ATTACKER_NEAR", "BossSlash"));
+    var svc1 = BossAvatarEncounterService.fromDefinitions(Map.of("Boss_Test", def));
+    BossAvatarEncounterService.AvatarSession defeatedSolo;
+    try (Database db1 = new Database(dbPath, new SoloBalance(true, 0, 0, 0, 1, 150, 0))) {
+      boolean badRejected = false;
+      try {
+        svc1.startTrackedEncounter(db1, " ", "Boss_Test", 101L, 1, 1000.0, "2026-12-29");
+      } catch (IllegalArgumentException expected) {
+        badRejected = true;
+      }
+      check(badRejected && svc1.remainingAttempts(db1, 101L, "Boss_Test", "2026-12-29") == 3,
+          "DB tracked encounter invalid params must not consume daily attempt");
+
+      var s1 = svc1.startTrackedEncounter(db1, "sess-db-1", "Boss_Test", 101L, 1, 1000.0, "2026-12-29");
+      defeatedSolo = svc1.applyDamage(s1, 1200.0, 300.0);
+      var c1 = svc1.claimEncounterReward(db1, defeatedSolo, 101L);
+      check(c1.claimed() && c1.gold() == 500 && c1.tokens() == 2, "DB solo reward claim succeeded");
+      var cOther = svc1.claimEncounterReward(db1, defeatedSolo, 102L);
+      check(!cOther.claimed() && !cOther.alreadyClaimed(),
+          "DB solo reward rejects unrelated player above challengerCount");
+
+      var s2 = svc1.startTrackedEncounter(db1, "sess-db-2", "Boss_Test", 101L, 2, 1000.0, "2026-12-29");
+      var abandoned = svc1.endEncounter(s2);
+      var cAb = svc1.claimEncounterReward(db1, abandoned, 101L);
+      check(!cAb.claimed() && !cAb.alreadyClaimed(), "DB abandoned encounter rejects reward claim");
+      check(svc1.remainingAttempts(db1, 101L, "Boss_Test", "2026-12-29") == 1,
+          "DB remaining attempts persisted at 1");
+    }
+
+    // New service instance connected to the same SQLite file simulates server restart
+    var svc2 = BossAvatarEncounterService.fromDefinitions(Map.of("Boss_Test", def));
+    try (Database db2 = new Database(dbPath, new SoloBalance(true, 0, 0, 0, 1, 150, 0))) {
+      check(svc2.remainingAttempts(db2, 101L, "Boss_Test", "2026-12-29") == 1,
+          "Restarted service observes persisted remaining attempts");
+      var dupAfterRestart = svc2.claimEncounterReward(db2, defeatedSolo, 101L);
+      check(!dupAfterRestart.claimed() && dupAfterRestart.alreadyClaimed(),
+          "Restarted service deduplicates already-claimed reward");
+      var capAfterRestart = svc2.claimEncounterReward(db2, defeatedSolo, 102L);
+      check(!capAfterRestart.claimed() && !capAfterRestart.alreadyClaimed(),
+          "Restarted service enforces challengerCount reward cap");
+
+      svc2.startTrackedEncounter(db2, "sess-db-3", "Boss_Test", 101L, 1, 1000.0, "2026-12-29");
+      check(svc2.remainingAttempts(db2, 101L, "Boss_Test", "2026-12-29") == 0,
+          "3rd persisted attempt exhausts quota");
+      boolean fourthBlocked = false;
+      try {
+        svc2.startTrackedEncounter(db2, "sess-db-4", "Boss_Test", 101L, 1, 1000.0, "2026-12-29");
+      } catch (IllegalStateException expected) {
+        fourthBlocked = true;
+      }
+      check(fourthBlocked, "4th persisted attempt blocked across restart");
+
+      // Concurrent attempts must never exceed MAX_DAILY_ATTEMPTS
+      int workers = 8;
+      CountDownLatch startGate = new CountDownLatch(1);
+      AtomicInteger okCount = new AtomicInteger();
+      AtomicInteger blockedCount = new AtomicInteger();
+      ExecutorService pool = Executors.newFixedThreadPool(workers);
+      try {
+        for (int i = 0; i < workers; i++) {
+          int idx = i;
+          pool.submit(() -> {
+            try {
+              startGate.await();
+              svc2.startTrackedEncounter(
+                  db2, "sess-conc-" + idx, "Boss_Test", 303L, 1, 1000.0, "2026-12-29");
+              okCount.incrementAndGet();
+            } catch (IllegalStateException limitReached) {
+              blockedCount.incrementAndGet();
+            } catch (InterruptedException interrupted) {
+              Thread.currentThread().interrupt();
+            }
+          });
+        }
+        startGate.countDown();
+        pool.shutdown();
+        check(pool.awaitTermination(15, TimeUnit.SECONDS), "Concurrency pool finished");
+      } finally {
+        pool.shutdownNow();
+      }
+      check(okCount.get() == BossAvatarEncounterService.MAX_DAILY_ATTEMPTS
+          && blockedCount.get() == workers - BossAvatarEncounterService.MAX_DAILY_ATTEMPTS
+          && svc2.remainingAttempts(db2, 303L, "Boss_Test", "2026-12-29") == 0,
+          "Concurrent DB tracked encounters must cap strictly at MAX_DAILY_ATTEMPTS");
+    }
   }
 
   private static void testCrossLevelBalanceBoundaries() {
