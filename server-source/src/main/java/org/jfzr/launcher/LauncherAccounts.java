@@ -4,18 +4,11 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】仅用新建库和合成账户验证正常注册及登录。
 package org.jfzr.launcher;
 
-import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
-import java.security.SecureRandom;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
-import java.util.Base64;
-import java.util.HexFormat;
-import java.util.Locale;
-import javax.crypto.SecretKeyFactory;
-import javax.crypto.spec.PBEKeySpec;
 import org.jfzr.data.Database;
+import org.jfzr.handler.GatewayHandler;
 
 public final class LauncherAccounts {
   private final Database db;
@@ -47,70 +40,29 @@ public final class LauncherAccounts {
 
   public boolean authenticate(String authenticateKey, String inputAuthenticateKey)
       throws Exception {
-    if (authenticateKey.length() <= 64 && inputAuthenticateKey.length() <= 128) {
-      boolean enabled;
-      try (Connection connection = this.db.open();
-          PreparedStatement findAccount =
-              connection.prepareStatement(
-                  "SELECT password_hash,banned FROM account WHERE login=?"); ) {
-        findAccount.setString(1, authenticateKey);
-
-        try (ResultSet rows = findAccount.executeQuery()) {
-          enabled =
-              rows.next() && rows.getInt(2) == 0 && verify(inputAuthenticateKey, rows.getString(1));
-        }
-      }
-
-      return enabled;
-    } else {
+    if (authenticateKey == null
+        || authenticateKey.isEmpty()
+        || authenticateKey.length() > 64
+        || inputAuthenticateKey == null
+        || inputAuthenticateKey.isEmpty()
+        || inputAuthenticateKey.length() > 128) {
       return false;
+    }
+    try (Connection connection = this.db.open();
+        PreparedStatement findAccount =
+            connection.prepareStatement(
+                "SELECT password_hash,banned FROM account WHERE login=?"); ) {
+      findAccount.setString(1, authenticateKey);
+
+      try (ResultSet rows = findAccount.executeQuery()) {
+        return rows.next()
+            && rows.getInt(2) == 0
+            && GatewayHandler.verifySaltedPassword(inputAuthenticateKey, rows.getString(1));
+      }
     }
   }
 
   public static String hash(String hashKey) throws Exception {
-    byte[] buffer = new byte[16];
-    new SecureRandom().nextBytes(buffer);
-    return "pbkdf2$210000$"
-        + Base64.getEncoder().encodeToString(buffer)
-        + "$"
-        + Base64.getEncoder().encodeToString(derive(hashKey, buffer, 210000));
-  }
-
-  private static byte[] derive(String deriveKey, byte[] payload, int deriveIndex) throws Exception {
-    PBEKeySpec pbeKeySpec = new PBEKeySpec(deriveKey.toCharArray(), payload, deriveIndex, 256);
-
-    byte[] currentPayload;
-    try {
-      currentPayload =
-          SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
-              .generateSecret(pbeKeySpec)
-              .getEncoded();
-    } finally {
-      pbeKeySpec.clearPassword();
-    }
-
-    return currentPayload;
-  }
-
-  private static boolean verify(String verifyKey, String inputVerifyKey) throws Exception {
-    if (inputVerifyKey == null) {
-      return false;
-    } else if (inputVerifyKey.startsWith("pbkdf2$")) {
-      String[] split = inputVerifyKey.split("\\$");
-      return split.length != 4
-          ? false
-          : MessageDigest.isEqual(
-              derive(verifyKey, Base64.getDecoder().decode(split[2]), Integer.parseInt(split[1])),
-              Base64.getDecoder().decode(split[3]));
-    } else {
-      String formatHex =
-          HexFormat.of()
-              .formatHex(
-                  MessageDigest.getInstance("SHA-256")
-                      .digest(verifyKey.getBytes(StandardCharsets.UTF_8)));
-      return MessageDigest.isEqual(
-          formatHex.getBytes(StandardCharsets.US_ASCII),
-          inputVerifyKey.toLowerCase(Locale.ROOT).getBytes(StandardCharsets.US_ASCII));
-    }
+    return GatewayHandler.hashSaltedPassword(hashKey);
   }
 }

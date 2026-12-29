@@ -6,14 +6,14 @@
 
 package org.jfzr.data.dao;
 
-import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import org.jfzr.data.Database;
+import org.jfzr.handler.GatewayHandler;
 
 public final class AccountDao {
+  private static final String LOCKED_PASSWORD_HASH = "!locked";
   private final Database db;
 
   public AccountDao(Database inputDb) {
@@ -27,11 +27,15 @@ public final class AccountDao {
         return existing;
       }
 
+      String storedHash =
+          password == null || password.isEmpty()
+              ? LOCKED_PASSWORD_HASH
+              : GatewayHandler.hashSaltedPassword(password);
       try (PreparedStatement insert =
           connection.prepareStatement(
               "INSERT INTO account(login,password_hash,publisher) VALUES(?,?,'tencent') ON CONFLICT(login) DO NOTHING")) {
         insert.setString(1, login);
-        insert.setString(2, sha256(password == null ? "" : password));
+        insert.setString(2, storedHash);
         insert.executeUpdate();
       }
       Account stored = findByLogin(connection, login);
@@ -113,18 +117,6 @@ public final class AccountDao {
       throw new IllegalStateException(
           "\u8c03\u6574\u70b9\u5238\u5931\u8d25: " + adjustCashPointId, currentFailure);
     }
-  }
-
-  private static String sha256(String sha256Key) throws Exception {
-    MessageDigest messageDigest = MessageDigest.getInstance("SHA-256");
-    byte[] digest = messageDigest.digest(sha256Key.getBytes(StandardCharsets.UTF_8));
-    StringBuilder textBuilder = new StringBuilder(digest.length * 2);
-
-    for (byte flag : digest) {
-      textBuilder.append(String.format("%02x", flag));
-    }
-
-    return textBuilder.toString();
   }
 
   public static record Account(
