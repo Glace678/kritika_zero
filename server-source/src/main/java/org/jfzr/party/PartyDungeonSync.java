@@ -8,9 +8,11 @@ package org.jfzr.party;
 import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.function.BiConsumer;
 import org.jfzr.party.PartyModels.LootRule;
@@ -71,8 +73,8 @@ public final class PartyDungeonSync {
     final String sectorId;
     final int difficulty;
     final int parallelMazeStep;
-    final LootRule lootRule;
-    final int leaderCharId;
+    LootRule lootRule;
+    int leaderCharId;
     final List<Integer> memberOrder;
     int waveIndex = 1;
     int roundRobinCursor;
@@ -126,20 +128,72 @@ public final class PartyDungeonSync {
 
   public RunSnapshot beginRun(
       PartySnapshot party, String stageId, String sectorId, int difficulty, int parallelMazeStep) {
+    return beginRunIfAbsent(party, stageId, sectorId, difficulty, parallelMazeStep);
+  }
+
+  public RunSnapshot beginRunIfAbsent(
+      PartySnapshot party, String stageId, String sectorId, int difficulty, int parallelMazeStep) {
+    RunSnapshot snap =
+        registerRunIfAbsent(party, stageId, sectorId, difficulty, parallelMazeStep);
+    notifyRunStarted(snap);
+    return snap;
+  }
+
+  RunSnapshot registerRunIfAbsent(
+      PartySnapshot party, String stageId, String sectorId, int difficulty, int parallelMazeStep) {
     if (party == null || party.members().isEmpty()) {
       return null;
     }
-    RunSnapshot snap;
     synchronized (this) {
+      MutableRun existing = runs.get(party.partySerial());
+      if (existing != null && !existing.completed) {
+        return null;
+      }
       MutableRun run = new MutableRun(party, stageId, sectorId, difficulty, parallelMazeStep);
       runs.put(party.partySerial(), run);
-      snap = run.snapshot();
+      return run.snapshot();
+    }
+  }
+
+  void notifyRunStarted(RunSnapshot snap) {
+    if (snap == null) {
+      return;
     }
     DungeonEventListener cb = listener;
     if (cb != null) {
       cb.onRunStarted(snap);
     }
-    return snap;
+  }
+
+  public synchronized boolean hasActiveRun(int partySerial) {
+    MutableRun run = runs.get(partySerial);
+    return run != null && !run.completed;
+  }
+
+  public synchronized void syncPartyState(int partySerial, PartySnapshot party) {
+    MutableRun run = runs.get(partySerial);
+    if (run == null || run.completed) {
+      return;
+    }
+    if (party == null || party.members().isEmpty()) {
+      runs.remove(partySerial);
+      return;
+    }
+    Set<Integer> activeIds = new HashSet<>();
+    run.memberOrder.clear();
+    for (MemberSnapshot m : party.members()) {
+      int id = m.characterId();
+      activeIds.add(id);
+      run.memberOrder.add(id);
+      run.vitals.putIfAbsent(id, new MemberVitals(id, m.hp(), m.maxHp(), m.mp(), m.maxMp()));
+    }
+    run.vitals.keySet().retainAll(activeIds);
+    run.leaderCharId =
+        activeIds.contains(party.leaderCharId()) ? party.leaderCharId() : run.memberOrder.get(0);
+    if (party.lootRule() != null) {
+      run.lootRule = party.lootRule();
+    }
+    run.roundRobinCursor = Math.floorMod(run.roundRobinCursor, run.memberOrder.size());
   }
 
   public RunSnapshot advanceWave(
@@ -179,7 +233,7 @@ public final class PartyDungeonSync {
     MonsterHpSnapshot updated;
     synchronized (this) {
       MutableRun run = runs.get(partySerial);
-      if (run == null || run.completed) {
+      if (run == null || run.completed || !run.memberOrder.contains(attackerCharId)) {
         return null;
       }
       MonsterHpSnapshot prev = run.monsters.get(monsterSerial);

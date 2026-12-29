@@ -32,6 +32,8 @@ import org.jfzr.session.Stage;
 
 /** Live 17-op PartySystem runtime bridged to RoomInviteLobbyService and PartyDungeonSync. */
 public final class PartyRuntimeService {
+  private record EnterCompletion(PartySnapshot party, PartyDungeonSync.RunSnapshot run) {}
+
   private final PartyState state;
   private final BiPredicate<Session, String> warpGateValidator;
 
@@ -158,7 +160,9 @@ public final class PartyRuntimeService {
       }
       reconcile = reconcileLeaderIfOfflineLocked(p);
       error = requireLeaderLocked(p, inviter.characterId());
-      if (error == null && p.members.size() >= p.maxMemberCount) {
+      if (error == null && state.dungeonSync.hasActiveRun(p.serial)) {
+        error = new ActionResult(Status.INVALID_STATE, 9, "RUN_IN_PROGRESS", p.snapshot());
+      } else if (error == null && p.members.size() >= p.maxMemberCount) {
         error = new ActionResult(Status.PARTY_FULL, 4, "PARTY_FULL", p.snapshot());
       } else if (error == null && state.byMember.containsKey(target.characterId())) {
         error = new ActionResult(Status.ALREADY_IN_PARTY, 5, "TARGET_IN_PARTY", p.snapshot());
@@ -211,6 +215,12 @@ public final class PartyRuntimeService {
         failure = state.validateInviteAcceptLocked(inv, invitee.characterId(), state.nowNs());
         if (failure == null) {
           MutableParty p = state.parties.get(inv.partySerial());
+          if (state.dungeonSync.hasActiveRun(p.serial)) {
+            failure = new ActionResult(Status.INVALID_STATE, 9, "RUN_IN_PROGRESS", p.snapshot());
+          }
+        }
+        if (failure == null) {
+          MutableParty p = state.parties.get(inv.partySerial());
           MutableMember m = state.memberFromSession(invitee);
           p.members.put(m.charId, m);
           state.byMember.put(m.charId, p);
@@ -255,7 +265,7 @@ public final class PartyRuntimeService {
   public ActionResult kick(Session leader, String targetName) {
     PartySnapshot before = null;
     PartySnapshot after = null;
-    PartySnapshot completed = null;
+    EnterCompletion completed = null;
     MutableMember removed = null;
     LeaderReconcile reconcile = LeaderReconcile.NONE;
     ActionResult error = null;
@@ -277,7 +287,10 @@ public final class PartyRuntimeService {
           state.clearPendingForMemberInParty(p.serial, removed.charId);
           state.bridgeLeaveRoom(removed.charId);
           completed = tryCompleteEnterWaitingLocked(p);
-          after = completed != null ? completed : p.snapshot();
+          after = completed != null ? completed.party() : p.snapshot();
+          if (completed == null) {
+            state.dungeonSync.syncPartyState(p.serial, after);
+          }
         }
       }
     }
@@ -298,7 +311,7 @@ public final class PartyRuntimeService {
   private ActionResult leaveInternal(Session member, boolean disconnectGuard) {
     PartySnapshot before;
     PartySnapshot after = null;
-    PartySnapshot completed = null;
+    EnterCompletion completed = null;
     MutableMember removed;
     List<MemberSnapshot> pruned = List.of();
     String nextLeader = "";
@@ -334,8 +347,11 @@ public final class PartyRuntimeService {
           state.clearPendingInvitesByInviter(p.serial, oldLeaderCharId);
         }
         completed = tryCompleteEnterWaitingLocked(p);
-        after = completed != null ? completed : p.snapshot();
+        after = completed != null ? completed.party() : p.snapshot();
         nextLeader = after.leaderName();
+        if (completed == null) {
+          state.dungeonSync.syncPartyState(p.serial, after);
+        }
       }
     }
     state.broadcast(before, PartyModels.encodeLeave(removed.name, removed.actorSerial, nextLeader,
@@ -377,6 +393,7 @@ public final class PartyRuntimeService {
             state.clearPendingInvitesByInviter(p.serial, oldLeaderCharId);
           }
           snap = p.snapshot();
+          state.dungeonSync.syncPartyState(p.serial, snap);
         }
       }
     }
@@ -390,7 +407,7 @@ public final class PartyRuntimeService {
 
   public ActionResult setReady(Session member, boolean ready) {
     PartySnapshot snap;
-    PartySnapshot completed;
+    EnterCompletion completed;
     synchronized (state) {
       MutableParty p = state.byMember.get(member.characterId());
       if (p == null) {
@@ -400,7 +417,7 @@ public final class PartyRuntimeService {
       m.ready = ready;
       state.bridgeReadyRoom(m.charId, ready);
       completed = ready ? tryCompleteEnterWaitingLocked(p) : null;
-      snap = completed != null ? completed : p.snapshot();
+      snap = completed != null ? completed.party() : p.snapshot();
     }
     state.broadcast(snap, PartyModels.encodeReadyState(member.playerSerial(), ready), -1);
     finishEnterWaiting(completed);
@@ -410,7 +427,7 @@ public final class PartyRuntimeService {
   public ActionResult startEnterWaiting(Session leader, int parallelMazeStep) {
     PartySnapshot snap = null;
     List<MemberSnapshot> pruned = List.of();
-    PartySnapshot completed = null;
+    EnterCompletion completed = null;
     LeaderReconcile reconcile = LeaderReconcile.NONE;
     ActionResult error = null;
     synchronized (state) {
@@ -421,8 +438,7 @@ public final class PartyRuntimeService {
       reconcile = reconcileLeaderIfOfflineLocked(p);
       error = requireLeaderLocked(p, leader.characterId());
       if (error == null) {
-        PartyDungeonSync.RunSnapshot activeRun = state.dungeonSync.snapshot(p.serial);
-        if (activeRun != null && !activeRun.completed()) {
+        if (state.dungeonSync.hasActiveRun(p.serial)) {
           error = new ActionResult(Status.INVALID_STATE, 9, "RUN_IN_PROGRESS", p.snapshot());
         } else {
           pruned = state.pruneInactiveMembers(p, leader.characterId());
@@ -430,7 +446,7 @@ public final class PartyRuntimeService {
           p.parallelMazeStep = parallelMazeStep;
           state.bridgeLaunchRoom(leader.characterId());
           completed = tryCompleteEnterWaitingLocked(p);
-          snap = completed != null ? completed : p.snapshot();
+          snap = completed != null ? completed.party() : p.snapshot();
         }
       }
     }
@@ -446,7 +462,7 @@ public final class PartyRuntimeService {
         parallelMazeStep), -1);
     if (completed != null) {
       finishEnterWaiting(completed);
-      return new ActionResult(Status.OK, 0, "STARTED", completed);
+      return new ActionResult(Status.OK, 0, "STARTED", completed.party());
     }
     return new ActionResult(Status.NOT_READY, 7, "WAITING", snap);
   }
@@ -483,12 +499,20 @@ public final class PartyRuntimeService {
     if (leaderChanged) {
       state.clearPendingInvitesByInviter(p.serial, oldLeaderId);
     }
-    return new LeaderReconcile(p.snapshot(), pruned, leaderChanged);
+    PartySnapshot reconciledSnap = p.snapshot();
+    state.dungeonSync.syncPartyState(p.serial, reconciledSnap);
+    return new LeaderReconcile(reconciledSnap, pruned, leaderChanged);
   }
 
-  private PartySnapshot tryCompleteEnterWaitingLocked(MutableParty p) {
+  private EnterCompletion tryCompleteEnterWaitingLocked(MutableParty p) {
     if (!p.enterWaiting || p.members.isEmpty()
         || !p.members.values().stream().allMatch(m -> m.ready)) {
+      return null;
+    }
+    PartySnapshot launchSnap = p.snapshot();
+    PartyDungeonSync.RunSnapshot runSnap = state.dungeonSync.registerRunIfAbsent(
+        launchSnap, launchSnap.stageId(), "S1", launchSnap.difficulty(), launchSnap.parallelMazeStep());
+    if (runSnap == null) {
       return null;
     }
     p.enterWaiting = false;
@@ -496,18 +520,17 @@ public final class PartyRuntimeService {
       m.ready = false;
       state.bridgeReadyRoom(m.charId, false);
     }
-    return p.snapshot();
+    return new EnterCompletion(p.snapshot(), runSnap);
   }
 
-  private void finishEnterWaiting(PartySnapshot completed) {
+  private void finishEnterWaiting(EnterCompletion completed) {
     if (completed == null) {
       return;
     }
-    state.dungeonSync.beginRun(
-        completed, completed.stageId(), "S1", completed.difficulty(), completed.parallelMazeStep());
-    state.broadcast(completed,
+    state.dungeonSync.notifyRunStarted(completed.run());
+    state.broadcast(completed.party(),
         PartyModels.encodeStepU32(
-            PartyModels.OP_S2C_COMPLETE_ENTER_WAITING, completed.parallelMazeStep()), -1);
+            PartyModels.OP_S2C_COMPLETE_ENTER_WAITING, completed.party().parallelMazeStep()), -1);
   }
 
   public ActionResult cancelEnterWaiting(Session actor) {
@@ -618,6 +641,8 @@ public final class PartyRuntimeService {
           error = new ActionResult(Status.PARTY_NOT_FOUND, 1, "PARTY_NOT_FOUND", null);
         } else if (p.leaderCharId != leader.characterId()) {
           error = new ActionResult(Status.LEADER_ONLY, 3, "LEADER_ONLY", p.snapshot());
+        } else if (state.dungeonSync.hasActiveRun(p.serial)) {
+          error = new ActionResult(Status.INVALID_STATE, 9, "RUN_IN_PROGRESS", p.snapshot());
         } else {
           p.title = title == null ? "" : title;
           p.region = region == null ? "" : region;
