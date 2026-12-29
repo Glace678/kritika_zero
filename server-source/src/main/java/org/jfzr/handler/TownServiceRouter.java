@@ -156,12 +156,16 @@ final class TownServiceRouter {
     log.info(
         "[Game] \u2605ReturnVillage(0x943F) \u6536\u5230 body={}",
         Hex.toHex(packet.body(), 0, Math.min(packet.bodyLength(), 40)));
-    MonsterExperienceSync.drain(game.ctx, clientSession);
-    resetDungeonStateOnReturnVillage(game, clientSession);
     CharacterDao.Character currentCharacter =
         clientSession.characterId() > 0
             ? game.ctx.characters().findById((long) clientSession.characterId())
             : null;
+    if (currentCharacter == null) {
+      log.warn("[Game]   回城失败：session 无有效角色（characterId={}）", clientSession.characterId());
+      return;
+    }
+    MonsterExperienceSync.drain(game.ctx, clientSession);
+    resetDungeonStateOnReturnVillage(game, clientSession);
     String text = returnVillageFor(game, currentCharacter);
 
     StageLicenseDao.ReturnPoint returnPoint =

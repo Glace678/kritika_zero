@@ -4,6 +4,7 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】修改行为前用 ZenithDispatchRegression 与对应玩家场景核对。
 package org.jfzr.handler;
 
+import java.util.Set;
 import org.jfzr.economy.EconomyPacketRouter;
 import org.jfzr.feature.EquipmentActions;
 import org.jfzr.feature.FeatureHandler;
@@ -172,6 +173,22 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
       clientSession.channel().close();
     }
   }
+  private static final Set<String> PRE_CHARACTER_ROUTES =
+      Set.of(
+          "gateway.enter",
+          "gateway.switch",
+          "gateway.selection",
+          "gateway.list",
+          "gateway.create",
+          "gateway.select",
+          "gateway.restore",
+          "gateway.delete",
+          "gateway.clock",
+          "gateway.confirm",
+          "gateway.command",
+          "gateway.settings",
+          "economy.catalog",
+          "unregistered");
   private static final UnifiedOpcodeDispatcher<GameHandler> UPLINKS = buildRoutes();
 
   static UnifiedOpcodeDispatcher<GameHandler> buildRoutes() {
@@ -200,11 +217,9 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
     index.game(
         "endgame.rift",
         (h, s, p) -> {
-          if (s.characterId() > 0) {
-            Packet reply = h.endlessRift.handlePacket(h.ctx.database(), s.characterId(), p);
-            if (reply != null) {
-              h.ctx.sendPacket(s, reply);
-            }
+          Packet reply = h.endlessRift.handlePacket(h.ctx.database(), s.characterId(), p);
+          if (reply != null) {
+            h.ctx.sendPacket(s, reply);
           }
         },
         org.jfzr.feature.zenith.EndlessRiftSessionService.OP_RIFT_ENTER,
@@ -260,6 +275,14 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
     if (target == null || target.preparation() == Preparation.ISOLATED) {
       return;
     }
+    if (session.characterId() <= 0 && !allowsUnselectedCharacter(target)) {
+      log.warn(
+          "[Game] rejected unselected-character packet route={} op={} account={}",
+          target.name(),
+          packet.opcodeHex(),
+          session.account());
+      return;
+    }
     try {
       if (target.preparation() != Preparation.IMMEDIATE) {
         TownServiceRouter.notePosition(this, session, packet);
@@ -279,6 +302,10 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
     } catch (Exception failure) {
       logRouteFailure(packet, target, failure);
     }
+  }
+
+  private static boolean allowsUnselectedCharacter(Target<GameHandler> target) {
+    return PRE_CHARACTER_ROUTES.contains(target.name());
   }
 
   private void logRouteFailure(Packet packet, Target<GameHandler> target, Exception failure) {
