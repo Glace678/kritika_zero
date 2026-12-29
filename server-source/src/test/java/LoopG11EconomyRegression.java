@@ -1,0 +1,398 @@
+// 【模块职责】验证 Loop G11 金钻交易所、赛事竞猜、幸运数字、商城持久化配额与资产守恒闭环。
+// 【上游入口与下游输出】在隔离临时 SQLite 上直接分发 P12 协议并回查主表、托管表、复式账本与配额表。
+// 【线程模型与不变量】单测独占临时库，验证托管守恒、封盘拒注、原子派彩防重领、灯笼词条锁定扣费与无套利环。
+// 【安全修改指南】以 java -ea LoopG11EconomyRegression 运行，不得读写正式玩家存档或篡改原版经济数值。
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import org.jfzr.data.Database;
+import org.jfzr.data.dao.P12ContentCatalogDao;
+import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.feature.P12EconomyService;
+import org.jfzr.feature.P12StockSaveBridge;
+import org.jfzr.feature.P12WaveRouter;
+import org.jfzr.protocol.P12BinaryWireCodec;
+import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketWriter;
+import org.jfzr.session.Session;
+
+public final class LoopG11EconomyRegression {
+  private static int assertions;
+
+  private LoopG11EconomyRegression() {}
+
+  private static void check(boolean cond, String label) {
+    assertions++;
+    if (!cond) {
+      throw new AssertionError("LoopG11EconomyRegression failed: " + label);
+    }
+  }
+
+  private static Session makeSession(int charId, long accountId, String name) {
+    Session s = new Session("g11-" + charId, null, null);
+    s.characterId(charId);
+    s.accountId(accountId);
+    s.playerSerial(charId * 10);
+    s.account(name);
+    return s;
+  }
+
+  private static long queryLong(Database db, String sql, Object... args) throws Exception {
+    try (Connection conn = db.open(); PreparedStatement ps = conn.prepareStatement(sql)) {
+      for (int i = 0; i < args.length; i++) {
+        ps.setObject(i + 1, args[i]);
+      }
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getLong(1) : 0L;
+      }
+    }
+  }
+
+  private static void exec(Database db, String sql) throws Exception {
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute(sql);
+    }
+  }
+
+  private static long[] wallet(Database db, int charId) throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement("SELECT gold, dia FROM game_character WHERE id=?")) {
+      ps.setInt(1, charId);
+      try (ResultSet rs = ps.executeQuery()) {
+        rs.next();
+        return new long[] {rs.getLong(1), rs.getLong(2)};
+      }
+    }
+  }
+
+  private static Map<String, Object> dispatch(Database db, Session actor, int opcode, byte[] body) {
+    List<Packet> sink = new ArrayList<>();
+    P12WaveRouter.dispatch(db, actor, new Packet(opcode, body), sink::add);
+    if (sink.isEmpty()) {
+      return Map.of();
+    }
+    return P12BinaryWireCodec.decodeReply(P12BinaryWireCodec.route(opcode), sink.get(0).body());
+  }
+
+  private static void seedBaseSchema(Database db) throws Exception {
+    exec(db, "CREATE TABLE account(id INTEGER PRIMARY KEY, login TEXT UNIQUE,"
+        + " cash_point INTEGER NOT NULL DEFAULT 0, banned INTEGER NOT NULL DEFAULT 0)");
+    exec(db, "CREATE TABLE game_character(id INTEGER PRIMARY KEY, account_id INTEGER,"
+        + " name TEXT, gold INTEGER NOT NULL DEFAULT 0, dia INTEGER NOT NULL DEFAULT 0,"
+        + " delete_at TEXT, updated_at TEXT)");
+    exec(db, "CREATE TABLE cash_product(product_id TEXT PRIMARY KEY, oid_product INTEGER,"
+        + " price_point INTEGER, discount_price INTEGER DEFAULT 0, on_shelf INTEGER,"
+        + " is_cash_usable INTEGER, is_gold_usable INTEGER DEFAULT 0,"
+        + " purchase_limit INTEGER DEFAULT 0, account_max_quantity INTEGER DEFAULT 0)");
+    exec(db, "CREATE TABLE cash_purchase_log(id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        + " account_id INTEGER, character_id INTEGER, product_id TEXT,"
+        + " price_point INTEGER, cash_point_after INTEGER, result TEXT)");
+    exec(db, "CREATE TABLE p12_lucky_config(round_id INTEGER PRIMARY KEY,"
+        + " min_number INTEGER, max_number INTEGER, draw_cost_gold INTEGER, active INTEGER)");
+    exec(db, "INSERT INTO account VALUES(1,'Alice',5000,0),(2,'Bob',5000,0),(3,'Carol',5000,0),(4,'Dave',5000,0)");
+    exec(db, "INSERT INTO game_character VALUES"
+        + "(101,1,'Alice',10000,500,NULL,'now'),"
+        + "(102,2,'Bob',10000,500,NULL,'now'),"
+        + "(103,3,'Carol',10000,500,NULL,'now'),"
+        + "(104,4,'Dave',10000,500,NULL,'now')");
+  }
+
+  private static void verifyCashExchangeLoop(Database db, P12WaveStateDao dao) throws Exception {
+    Session alice = makeSession(101, 1L, "Alice");
+    Session bob = makeSession(102, 2L, "Bob");
+    long[] a0 = wallet(db, 101);
+    long[] b0 = wallet(db, 102);
+
+    // 1. Register 1000 gold for 100 dia (24h)
+    Map<String, Object> reg = dispatch(db, alice, P12EconomyService.OP_CASH_EXCHANGE_REGISTER,
+        new PacketWriter().u32(1000).u32(100).u32(24).toByteArray());
+    long order1 = ((Number) reg.get("CashExchangeSerial")).longValue();
+    check(order1 > 0L, "exchange register creates order");
+    check(wallet(db, 101)[0] == a0[0] - 1000L, "register escrows 1000 gold");
+    check(P12EconomyService.listActiveCashExchangeOrders(dao, 101, false).size() == 1, "active order listed");
+
+    // 2. Reject bad-ratio partial buy (400 gold, 39 dia)
+    Map<String, Object> badPartial = dispatch(db, bob, P12EconomyService.OP_CASH_EXCHANGE_BUY_GOLD,
+        new PacketWriter().u64(order1).u32(400).u32(39).toByteArray());
+    check(((Number) badPartial.get("Result")).intValue() == 1, "non-proportional partial buy rejected");
+    check(wallet(db, 102)[0] == b0[0] && wallet(db, 102)[1] == b0[1], "rejected partial leaves buyer untouched");
+
+    // 3. Valid partial buy (400 gold, 40 dia)
+    Map<String, Object> okPartial = dispatch(db, bob, P12EconomyService.OP_CASH_EXCHANGE_BUY_GOLD,
+        new PacketWriter().u64(order1).u32(400).u32(40).toByteArray());
+    check(((Number) okPartial.get("Result")).intValue() == 0, "exact-ratio partial buy succeeds");
+    long[] a1 = wallet(db, 101);
+    long[] b1 = wallet(db, 102);
+    check(P12EconomyService.verifyCashExchangeConservation(
+        a0[0], a0[1], b0[0], b0[1], a1[0], a1[1], b1[0], b1[1], 600L, 0L),
+        "partial fill conserves gold+dia+escrow");
+    Map<String, Object> buyInfo = dispatch(db, bob, P12EconomyService.OP_CASH_EXCHANGE_BUY_INFO, new byte[0]);
+    check(((Number) buyInfo.get("Gold")).longValue() == 600L
+        && ((Number) buyInfo.get("SalePrice")).longValue() == 60L,
+        "0xC843 reports real remaining gold=600, dia=60");
+
+    // 4. Full match of remaining (600 gold, 60 dia) + replay block
+    Map<String, Object> okFinal = dispatch(db, bob, P12EconomyService.OP_CASH_EXCHANGE_BUY_GOLD,
+        new PacketWriter().u64(order1).u32(600).u32(60).toByteArray());
+    check(((Number) okFinal.get("Result")).intValue() == 0, "remaining partial fills to MATCHED");
+    Map<String, Object> replay = dispatch(db, bob, P12EconomyService.OP_CASH_EXCHANGE_BUY_GOLD,
+        new PacketWriter().u64(order1).u32(600).u32(60).toByteArray());
+    check(((Number) replay.get("Result")).intValue() == 1, "matched order replay rejected");
+    long[] a2 = wallet(db, 101);
+    long[] b2 = wallet(db, 102);
+    check(P12EconomyService.verifyCashExchangeConservation(
+        a0[0], a0[1], b0[0], b0[1], a2[0], a2[1], b2[0], b2[1], 0L, 0L),
+        "completed order conserves total gold and dia");
+
+    // 5. Partial fill then cancel refunds exact remainder (700 gold)
+    Map<String, Object> reg2 = dispatch(db, alice, P12EconomyService.OP_CASH_EXCHANGE_REGISTER,
+        new PacketWriter().u32(1000).u32(100).u32(24).toByteArray());
+    long order2 = ((Number) reg2.get("CashExchangeSerial")).longValue();
+    check(((Number) dispatch(db, bob, P12EconomyService.OP_CASH_EXCHANGE_BUY_GOLD,
+        new PacketWriter().u64(order2).u32(300).u32(30).toByteArray()).get("Result")).intValue() == 0,
+        "partial 300/30 before cancel");
+    long goldBeforeCancel = wallet(db, 101)[0];
+    check(((Number) dispatch(db, alice, P12EconomyService.OP_CASH_EXCHANGE_UNREGISTER,
+        new PacketWriter().u64(order2).toByteArray()).get("Result")).intValue() == 0,
+        "cancel after partial succeeds");
+    check(wallet(db, 101)[0] == goldBeforeCancel + 700L, "cancel refunds exact 700 remaining gold");
+    check(((Number) dispatch(db, alice, P12EconomyService.OP_CASH_EXCHANGE_UNREGISTER,
+        new PacketWriter().u64(order2).toByteArray()).get("Result")).intValue() == 1,
+        "duplicate cancel rejected");
+
+    // 6. Stale order expiration sweep refunds escrowed gold and balances ledger
+    Map<String, Object> reg3 = dispatch(db, alice, P12EconomyService.OP_CASH_EXCHANGE_REGISTER,
+        new PacketWriter().u32(500).u32(50).u32(1).toByteArray());
+    long order3 = ((Number) reg3.get("CashExchangeSerial")).longValue();
+    long goldBeforeExpire = wallet(db, 101)[0];
+    long futureMs = System.currentTimeMillis() + 7_200_000L;
+    int swept = P12EconomyService.expireCashExchangeOrders(dao, futureMs);
+    check(swept == 1, "expired 1 stale order");
+    check(wallet(db, 101)[0] == goldBeforeExpire + 500L, "expiration refunds 500 escrowed gold");
+    check(P12EconomyService.expireCashExchangeOrders(dao, futureMs) == 0, "second sweep does not double-refund");
+    check(((Number) dispatch(db, bob, P12EconomyService.OP_CASH_EXCHANGE_BUY_GOLD,
+        new PacketWriter().u64(order3).u32(500).u32(50).toByteArray()).get("Result")).intValue() == 1,
+        "expired order cannot be purchased");
+    check(queryLong(db, "SELECT COUNT(*) FROM economy_cash_escrow") == 0L, "escrow table clean after sweep");
+    check(queryLong(db, "SELECT COUNT(*) FROM (SELECT tx_id,pair_no FROM economy_double_entry_journal"
+        + " GROUP BY tx_id,pair_no HAVING count(*)<>2 OR sum(delta_amount)<>0)") == 0L,
+        "double-entry journal strictly balanced");
+  }
+
+  private static void verifyBettingLoop(Database db, P12WaveStateDao dao) throws Exception {
+    Session alice = makeSession(101, 1L, "Alice");
+    Session bob = makeSession(102, 2L, "Bob");
+    Session carol = makeSession(103, 3L, "Carol");
+    Session dave = makeSession(104, 4L, "Dave");
+    long aliceBefore = wallet(db, 101)[0];
+    long bobBefore = wallet(db, 102)[0];
+    long carolBefore = wallet(db, 103)[0];
+    long daveBefore = wallet(db, 104)[0];
+
+    P12EconomyService.openBettingRound(dao, 10, System.currentTimeMillis() + 60_000L, 500);
+    check(((Number) dispatch(db, alice, P12EconomyService.OP_BETTING_REQUEST,
+        new PacketWriter().u32(1).u32(1000).toByteArray()).get("Result")).intValue() == 0, "Alice bets 1000 opt1");
+    check(((Number) dispatch(db, bob, P12EconomyService.OP_BETTING_REQUEST,
+        new PacketWriter().u32(2).u32(3000).toByteArray()).get("Result")).intValue() == 0, "Bob bets 3000 opt2");
+    check(((Number) dispatch(db, carol, P12EconomyService.OP_BETTING_REQUEST,
+        new PacketWriter().u32(1).u32(1000).toByteArray()).get("Result")).intValue() == 0, "Carol bets 1000 opt1");
+
+    var pool = P12EconomyService.loadBettingPoolSummary(dao, 10, 101);
+    check(pool.totalPoolStake() == 5000L && pool.totalTickets() == 3 && pool.myStake() == 1000L,
+        "real betting pool totals accurate");
+    Map<String, Object> info = dispatch(db, alice, P12EconomyService.OP_BETTING_INFO, new byte[0]);
+    check(((Number) info.get("TotalTicketCount")).longValue() == 3L
+        && ((Number) info.get("MyBettedTicketCount")).longValue() == 1L,
+        "0xBCE9 reflects real total and personal ticket counts");
+
+    // Close round (封盘) -> reject late bet
+    P12EconomyService.closeBettingRound(dao, 10);
+    check(((Number) dispatch(db, dave, P12EconomyService.OP_BETTING_REQUEST,
+        new PacketWriter().u32(1).u32(500).toByteArray()).get("Result")).intValue() == 1,
+        "closed round rejects late bet");
+    check(wallet(db, 104)[0] == daveBefore, "rejected late bet leaves wallet untouched");
+
+    // Reject claim before settlement
+    check(Boolean.FALSE.equals(dispatch(db, alice, P12EconomyService.OP_BETTING_REWARD, new byte[0]).get("IsSucceeded")),
+        "cannot claim before round settled");
+
+    // Settle round: option 1 wins -> distributable = 5000 - 250 = 4750, each opt1 1000 stake gets 2375
+    P12EconomyService.settleBettingRound(dao, 10, 1, "ChampionA");
+    check(Boolean.TRUE.equals(dispatch(db, alice, P12EconomyService.OP_BETTING_REWARD, new byte[0]).get("IsSucceeded")),
+        "Alice claims winning payout");
+    check(wallet(db, 101)[0] == aliceBefore - 1000L + 2375L, "Alice received exact 2375 parimutuel payout");
+    check(Boolean.FALSE.equals(dispatch(db, alice, P12EconomyService.OP_BETTING_REWARD, new byte[0]).get("IsSucceeded")),
+        "Alice double-claim blocked");
+    check(wallet(db, 101)[0] == aliceBefore - 1000L + 2375L, "Alice wallet unchanged after double-claim");
+
+    check(Boolean.TRUE.equals(dispatch(db, carol, P12EconomyService.OP_BETTING_REWARD, new byte[0]).get("IsSucceeded")),
+        "Carol claims winning payout");
+    check(wallet(db, 103)[0] == carolBefore - 1000L + 2375L, "Carol received exact 2375 payout");
+
+    check(Boolean.FALSE.equals(dispatch(db, bob, P12EconomyService.OP_BETTING_REWARD, new byte[0]).get("IsSucceeded")),
+        "Bob losing ticket receives no payout");
+    check(wallet(db, 102)[0] == bobBefore - 3000L, "Bob wallet unchanged on losing claim");
+    check(P12EconomyService.verifyBettingPoolConservation(5000L, 4750L, 250L), "betting pool conserved");
+  }
+
+  private static void verifyLuckyNumbersLoop(Database db, P12WaveStateDao dao) throws Exception {
+    exec(db, "INSERT INTO p12_lucky_config VALUES(20, 1, 100, 100, 1)");
+    Session alice = makeSession(101, 1L, "Alice");
+    Session bob = makeSession(102, 2L, "Bob");
+    long aliceGold = wallet(db, 101)[0];
+
+    // Pick valid & out-of-range
+    Map<String, Object> badPick = new LinkedHashMap<>();
+    P12EconomyService.handleWave2(dao, 101, alice, "LuckyNumbersSystem",
+        new Packet(P12EconomyService.OP_LUCKY_CHANGE_NUMBER, new PacketWriter().u32(999).toByteArray()), badPick);
+    check(Integer.valueOf(1).equals(badPick.get("Result")), "out-of-range lucky pick rejected");
+
+    // Lantern draw + lantern affix lock cost deduction
+    Map<String, Object> lanternDraw = new LinkedHashMap<>();
+    P12EconomyService.handleWave2(dao, 101, alice, "LuckyNumbersSystem",
+        new Packet(P12EconomyService.OP_LUCKY_DRAW_LANTERN, new byte[0]), lanternDraw);
+    check(lanternDraw.get("Number") instanceof Long, "lantern draw succeeded");
+    check(wallet(db, 101)[0] == aliceGold - 100L, "lantern draw deducted 100 gold");
+
+    Map<String, Object> fixOut = new LinkedHashMap<>();
+    P12EconomyService.handleWave2(dao, 101, alice, "LuckyNumbersSystem",
+        new Packet(P12EconomyService.OP_LUCKY_FIX_AFFIX, new PacketWriter().u32(1).toByteArray()), fixOut);
+    check(Boolean.TRUE.equals(fixOut.get("IsFixed")), "lantern affix lock succeeded");
+    check(wallet(db, 101)[0] == aliceGold - 200L, "lantern affix lock deducted 100 gold");
+
+    Map<String, Object> rerollOut = new LinkedHashMap<>();
+    P12EconomyService.handleWave2(dao, 101, alice, "LuckyNumbersSystem",
+        new Packet(P12EconomyService.OP_LUCKY_REROLL_AFFIX, new byte[0]), rerollOut);
+    check(((Number) rerollOut.get("RerollCount")).longValue() == 1L, "reroll incremented RerollCount");
+    check(wallet(db, 101)[0] == aliceGold - 300L, "reroll deducted 100 gold");
+
+    // Insufficient gold blocks lantern affix lock
+    exec(db, "UPDATE game_character SET gold = 50 WHERE id = 102");
+    exec(db, "INSERT INTO p12_lucky_numbers(character_id,round_id,numbers_csv,status,updated_at)"
+        + " VALUES(102,20,'LANTERN:88','PICKED',1000)");
+    Map<String, Object> poorLock = new LinkedHashMap<>();
+    P12EconomyService.handleWave2(dao, 102, bob, "LuckyNumbersSystem",
+        new Packet(P12EconomyService.OP_LUCKY_FIX_AFFIX, new PacketWriter().u32(1).toByteArray()), poorLock);
+    check(Integer.valueOf(1).equals(poorLock.get("Result")), "insufficient gold rejects affix lock");
+    check(wallet(db, 102)[0] == 50L, "rejected affix lock leaves gold untouched");
+
+    // Real leaderboard query (lantern vs normal draw)
+    exec(db, "INSERT INTO p12_lucky_numbers(character_id,round_id,numbers_csv,status,updated_at)"
+        + " VALUES(103,20,'DRAW:77','PICKED',1000)");
+    var lanternBoard = P12EconomyService.loadLuckyLeaderboard(dao, true, 10);
+    var drawBoard = P12EconomyService.loadLuckyLeaderboard(dao, false, 10);
+    check(lanternBoard.size() == 2, "lantern leaderboard returns 2 real entries");
+    check(drawBoard.size() == 1 && drawBoard.get(0).characterId() == 103 && drawBoard.get(0).bestNumber() == 77L,
+        "normal draw leaderboard returns Carol with bestNumber=77");
+    Map<String, Object> rankReply = new LinkedHashMap<>();
+    P12EconomyService.handleWave2(dao, 101, alice, "LuckyNumbersSystem",
+        new Packet(P12EconomyService.OP_LUCKY_LANTERN_RANK, new byte[0]), rankReply);
+    check(Boolean.TRUE.equals(rankReply.get("SyncUI"))
+        && Integer.valueOf(2).equals(rankReply.get("_luckyRankCount")),
+        "0xCA27 populates real lantern leaderboard count");
+  }
+
+  private static void verifyCashShopQuotas(Database db, P12WaveStateDao dao) throws Exception {
+    exec(db, "INSERT INTO cash_product VALUES"
+        + "('entitlement_c6d4',1001,200,0,1,1,0,0,0),"
+        + "('entitlement_c6c4',1002,100,0,1,1,0,0,0),"
+        + "('entitlement_e2c7',1003,150,0,1,1,0,0,0),"
+        + "('entitlement_7e88',1004,150,0,1,1,0,0,0),"
+        + "('entitlement_fd93',1005,150,0,1,1,0,0,0),"
+        + "('entitlement_40',1006,300,0,1,1,0,0,0)");
+    Session alice = makeSession(101, 1L, "Alice");
+    long cashStart = queryLong(db, "SELECT cash_point FROM account WHERE id=1");
+
+    // MultiPet one-time unlock (max 1)
+    check(((Number) dispatch(db, alice, P12EconomyService.OP_CASHSHOP_MULTI_PET, new byte[0]).get("Result")).intValue() == 0,
+        "1st MultiPet unlock succeeds");
+    check(P12EconomyService.loadCashShopQuotaUsed(dao, 101, "multi_pet_unlock") == 1, "MultiPet quota persisted");
+    check(((Number) dispatch(db, alice, P12EconomyService.OP_CASHSHOP_MULTI_PET, new byte[0]).get("Result")).intValue() == 1,
+        "2nd MultiPet unlock rejected by quota");
+    check(queryLong(db, "SELECT cash_point FROM account WHERE id=1") == cashStart - 200L,
+        "rejected MultiPet did not deduct cash");
+
+    // PlantSlot max 4
+    for (int i = 0; i < 4; i++) {
+      check(((Number) dispatch(db, alice, P12EconomyService.OP_CASHSHOP_PLANT_SLOT, new byte[0]).get("Result")).intValue() == 0,
+          "PlantSlot purchase " + (i + 1) + " succeeds");
+    }
+    check(((Number) dispatch(db, alice, P12EconomyService.OP_CASHSHOP_PLANT_SLOT, new byte[0]).get("Result")).intValue() == 1,
+        "5th PlantSlot purchase rejected by max=4 quota");
+
+    // PlayerSlot, BankExpand, AvatarQuickSlotExpand persist quota
+    check(((Number) dispatch(db, alice, P12EconomyService.OP_CASHSHOP_ADD_PLAYER_SLOT, new byte[0]).get("PremiumPlayerSlot")).longValue() == 1L,
+        "PlayerSlot expands");
+    dispatch(db, alice, P12EconomyService.OP_CASHSHOP_BANK_EXPAND, new byte[0]);
+    dispatch(db, alice, P12EconomyService.OP_CASHSHOP_EXPAND_AVATAR_QS, new byte[0]);
+    check(P12EconomyService.loadCashShopQuotaUsed(dao, 101, "premium_player_slot") == 1
+        && P12EconomyService.loadCashShopQuotaUsed(dao, 101, "bank_expand") == 1
+        && P12EconomyService.loadCashShopQuotaUsed(dao, 101, "avatar_quickslot_expand") == 1,
+        "expansion quotas persisted");
+
+    // PeriodPackage + 0x0353 CheckBuyable
+    Map<String, Object> beforeBuyable = dispatch(db, alice, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE, new byte[0]);
+    check(((Number) beforeBuyable.get("Result")).intValue() == 0
+        && ((Number) beforeBuyable.get("RemainDate")).longValue() == 0L,
+        "0x0353 buyable before period package purchase");
+    check(((Number) dispatch(db, alice, P12EconomyService.OP_CASHSHOP_PERIOD_PKG, new byte[0]).get("Result")).intValue() == 0,
+        "1st PeriodPackage purchase succeeds");
+    Map<String, Object> afterBuyable = dispatch(db, alice, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE, new byte[0]);
+    check(((Number) afterBuyable.get("Result")).intValue() == 1
+        && ((Number) afterBuyable.get("RemainDate")).longValue() == 30L,
+        "0x0353 reports active period package with RemainDate=30");
+    long cashAfterPeriod = queryLong(db, "SELECT cash_point FROM account WHERE id=1");
+    check(((Number) dispatch(db, alice, P12EconomyService.OP_CASHSHOP_PERIOD_PKG, new byte[0]).get("Result")).intValue() == 1,
+        "duplicate active PeriodPackage rejected");
+    check(queryLong(db, "SELECT cash_point FROM account WHERE id=1") == cashAfterPeriod,
+        "rejected PeriodPackage did not deduct cash");
+  }
+
+  private static void verifyArbitrageAudit(Database db) throws Exception {
+    P12ContentCatalogDao.applyContentSchema(db);
+    exec(db, "INSERT OR REPLACE INTO p12_content_item_price VALUES('FairPotion','Item.xml','NORMAL',1,50,200,1)");
+    exec(db, "INSERT OR REPLACE INTO p12_content_shop_item VALUES('s:1','NPC','FairPotion','ITEM',200,1,'Shop.xml')");
+    P12EconomyService.clearArbitrageCache(db);
+    var fair = P12EconomyService.auditRuntimeShopArbitrage(new P12ContentCatalogDao(db));
+    check(fair.offersAudited() == 1 && !fair.arbitrageDetected(), "fair shop has zero arbitrage cycle");
+  }
+
+  public static void main(String[] args) throws Exception {
+    String prevStockSync = System.getProperty(P12StockSaveBridge.STOCK_SYNC_FLAG);
+    System.setProperty(P12StockSaveBridge.STOCK_SYNC_FLAG, "true");
+    Path dir = Files.createTempDirectory("jfzr-loop-g11-");
+    Path dbPath = dir.resolve("g11.db");
+    Database db = new Database(dbPath.toString());
+    try {
+      seedBaseSchema(db);
+      P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+      verifyCashExchangeLoop(db, dao);
+      verifyBettingLoop(db, dao);
+      verifyLuckyNumbersLoop(db, dao);
+      verifyCashShopQuotas(db, dao);
+      verifyArbitrageAudit(db);
+      System.out.printf("{\"loopG11Assertions\":%d,\"status\":\"PASS\"}%n", assertions);
+    } finally {
+      if (prevStockSync == null) {
+        System.clearProperty(P12StockSaveBridge.STOCK_SYNC_FLAG);
+      } else {
+        System.setProperty(P12StockSaveBridge.STOCK_SYNC_FLAG, prevStockSync);
+      }
+      P12WaveRouter.shutdownBatchEngine(db);
+      P12EconomyService.clearArbitrageCache(db);
+      db.close();
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(Path.of(dbPath + "-wal"));
+      Files.deleteIfExists(Path.of(dbPath + "-shm"));
+      Files.deleteIfExists(dir);
+    }
+  }
+}

@@ -116,6 +116,45 @@ final class P12MarketAudit {
     return unionBefore.equals(unionAfter);
   }
 
+  static boolean verifyCashExchangeConservation(
+      long sellerGoldBefore,
+      long sellerDiaBefore,
+      long buyerGoldBefore,
+      long buyerDiaBefore,
+      long sellerGoldAfter,
+      long sellerDiaAfter,
+      long buyerGoldAfter,
+      long buyerDiaAfter,
+      long escrowedGoldDelta,
+      long feeDia) {
+    if (sellerGoldBefore < 0L || sellerDiaBefore < 0L || buyerGoldBefore < 0L || buyerDiaBefore < 0L
+        || sellerGoldAfter < 0L || sellerDiaAfter < 0L || buyerGoldAfter < 0L || buyerDiaAfter < 0L
+        || feeDia < 0L) {
+      return false;
+    }
+    try {
+      long goldBefore = Math.addExact(sellerGoldBefore, buyerGoldBefore);
+      long goldAfter = Math.addExact(Math.addExact(sellerGoldAfter, buyerGoldAfter), escrowedGoldDelta);
+      long diaBefore = Math.addExact(sellerDiaBefore, buyerDiaBefore);
+      long diaAfter = Math.addExact(Math.addExact(sellerDiaAfter, buyerDiaAfter), feeDia);
+      return goldBefore == goldAfter && diaBefore == diaAfter;
+    } catch (ArithmeticException overflow) {
+      return false;
+    }
+  }
+
+  static boolean verifyBettingPoolConservation(
+      long totalPoolStake, long totalPayout, long feeCollected) {
+    if (totalPoolStake < 0L || totalPayout < 0L || feeCollected < 0L) {
+      return false;
+    }
+    try {
+      return Math.addExact(totalPayout, feeCollected) <= totalPoolStake;
+    } catch (ArithmeticException overflow) {
+      return false;
+    }
+  }
+
   static boolean hasNegativeWeightArbitrageCycle(List<PriceEdge> edges) {
     if (edges == null || edges.isEmpty()) {
       return false;
