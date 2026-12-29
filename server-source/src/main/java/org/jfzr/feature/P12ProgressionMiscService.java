@@ -162,7 +162,10 @@ public final class P12ProgressionMiscService {
       Packet packet,
       Map<String, Object> overrides) {
     int opcode = packet.opcode();
-    if (opcode == OP_SET_AGGRO_TARGET || opcode == OP_UPGRADE_ABILITY || opcode == OP_CHANGE_SKILL_TAB) {
+    if (opcode == OP_SET_AGGRO_TARGET
+        || opcode == OP_UPGRADE_ABILITY
+        || opcode == OP_EQUIP_ABILITIES
+        || opcode == OP_CHANGE_SKILL_TAB) {
       packet = SocialBody.businessPacket(clientSession, packet);
     }
     if (opcode == OP_SET_AGGRO_TARGET) {
@@ -182,6 +185,10 @@ public final class P12ProgressionMiscService {
     }
     if (opcode == OP_UPGRADE_ABILITY) {
       AbilityLedger.upgrade(stateDao, characterId, clientSession, packet, overrides);
+      return;
+    }
+    if (opcode == OP_EQUIP_ABILITIES) {
+      AbilityLedger.equip(stateDao, characterId, clientSession, packet, overrides);
       return;
     }
     if (opcode == OP_CHANGE_SKILL_TAB) {
