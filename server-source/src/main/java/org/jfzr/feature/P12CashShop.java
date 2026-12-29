@@ -31,6 +31,20 @@ final class P12CashShop {
   private P12CashShop() {}
 
   private static final long THIRTY_DAYS_MS = 30L * 86400_000L;
+  private static final P12EntitlementTransactions.QuotaRule PLAYER_SLOT_QUOTA =
+      new P12EntitlementTransactions.QuotaRule("premium_player_slot", 8, false);
+  private static final P12EntitlementTransactions.QuotaRule BANK_EXPAND_QUOTA =
+      new P12EntitlementTransactions.QuotaRule("bank_expand", 6, false);
+  private static final P12EntitlementTransactions.QuotaRule PLANT_SLOT_QUOTA =
+      new P12EntitlementTransactions.QuotaRule("plant_premium_slot", 4, false);
+  private static final P12EntitlementTransactions.QuotaRule MULTI_PET_QUOTA =
+      new P12EntitlementTransactions.QuotaRule("multi_pet_unlock", 1, false);
+  private static final P12EntitlementTransactions.QuotaRule AVATAR_QS_QUOTA =
+      new P12EntitlementTransactions.QuotaRule("avatar_quickslot_expand", 4, false);
+  private static final P12EntitlementTransactions.QuotaRule PERIOD_PKG_QUOTA =
+      new P12EntitlementTransactions.QuotaRule("period_package", 0, true);
+  private static final P12EntitlementTransactions.QuotaRule VIP_BOOST_QUOTA =
+      new P12EntitlementTransactions.QuotaRule("vip_boost", 0, false);
 
   static void handleCashShop(
       P12WaveStateDao stateDao,
@@ -73,7 +87,12 @@ final class P12CashShop {
       return;
     }
     if (opcode == OP_CASHSHOP_CHECK_BUYABLE) {
-      overrides.put("RemainDate", 30L);
+      long oidProduct = packet.bodyLength() >= 4 ? new PacketReader(packet.body()).u32() : 0L;
+      var status =
+          P12EntitlementTransactions.checkBuyableStatus(
+              stateDao, characterId, oidProduct, PERIOD_PKG_QUOTA);
+      overrides.put("Result", status.buyable() ? 0 : 1);
+      overrides.put("RemainDate", status.remainDays());
     }
   }
 
@@ -124,7 +143,7 @@ final class P12CashShop {
     if (opcode == OP_CASHSHOP_ADD_PLAYER_SLOT) {
       P12EntitlementTransactions.EntitlementPurchase purchased =
           P12EntitlementTransactions.purchaseEntitlementAtomic(
-              stateDao, characterId, opcode, 0L, "premium_player_slot", 0L, null, 0);
+              stateDao, characterId, opcode, 0L, "premium_player_slot", 0L, null, 0, PLAYER_SLOT_QUOTA);
       if (purchased == null) {
         overrides.put("Result", 1);
         return true;
@@ -143,22 +162,45 @@ final class P12CashShop {
           "Capacity",
           0,
           null,
+          AVATAR_QS_QUOTA,
           overrides);
     }
-    if (opcode == OP_CASHSHOP_VIP_BOOST
-        || opcode == OP_CASHSHOP_PERIOD_PKG
-        || opcode == OP_CASHSHOP_BANK_EXPAND
-        || opcode == OP_CASHSHOP_PLANT_SLOT
-        || opcode == OP_CASHSHOP_MULTI_PET) {
-      String key = "entitlement_" + Integer.toHexString(opcode);
+    if (opcode == OP_CASHSHOP_BANK_EXPAND) {
+      return purchaseSimpleQuotaEntitlement(
+          stateDao, characterId, opcode, 0L, "bank_capacity", 8, BANK_EXPAND_QUOTA, overrides);
+    }
+    if (opcode == OP_CASHSHOP_PLANT_SLOT) {
+      return purchaseSimpleQuotaEntitlement(
+          stateDao, characterId, opcode, 0L, "plant_slot_capacity", 1, PLANT_SLOT_QUOTA, overrides);
+    }
+    if (opcode == OP_CASHSHOP_MULTI_PET) {
+      return purchaseSimpleQuotaEntitlement(
+          stateDao, characterId, opcode, 0L, null, 0, MULTI_PET_QUOTA, overrides);
+    }
+    if (opcode == OP_CASHSHOP_VIP_BOOST || opcode == OP_CASHSHOP_PERIOD_PKG) {
       long expiresAt = System.currentTimeMillis() + THIRTY_DAYS_MS;
-      P12EntitlementTransactions.EntitlementPurchase purchased =
-          P12EntitlementTransactions.purchaseEntitlementAtomic(
-              stateDao, characterId, opcode, 0L, key, expiresAt, null, 0);
-      overrides.put("Result", purchased == null ? 1 : 0);
-      return true;
+      var rule = opcode == OP_CASHSHOP_PERIOD_PKG ? PERIOD_PKG_QUOTA : VIP_BOOST_QUOTA;
+      return purchaseSimpleQuotaEntitlement(
+          stateDao, characterId, opcode, expiresAt, null, 0, rule, overrides);
     }
     return false;
+  }
+
+  private static boolean purchaseSimpleQuotaEntitlement(
+      P12WaveStateDao stateDao,
+      int characterId,
+      int opcode,
+      long expiresAt,
+      String progKey,
+      int progDelta,
+      P12EntitlementTransactions.QuotaRule quotaRule,
+      Map<String, Object> overrides) {
+    String key = "entitlement_" + Integer.toHexString(opcode);
+    P12EntitlementTransactions.EntitlementPurchase purchased =
+        P12EntitlementTransactions.purchaseEntitlementAtomic(
+            stateDao, characterId, opcode, 0L, key, expiresAt, progKey, progDelta, quotaRule);
+    overrides.put("Result", purchased == null ? 1 : 0);
+    return true;
   }
 
   private static boolean purchaseCustomPackage(
@@ -231,13 +273,29 @@ final class P12CashShop {
       int baseValue,
       String prefKey,
       Map<String, Object> overrides) {
+    return purchaseProgressionEntitlement(
+        stateDao, characterId, opcode, entitlementKey, progKey, delta, replyField, baseValue, prefKey, null, overrides);
+  }
+
+  private static boolean purchaseProgressionEntitlement(
+      P12WaveStateDao stateDao,
+      int characterId,
+      int opcode,
+      String entitlementKey,
+      String progKey,
+      int delta,
+      String replyField,
+      int baseValue,
+      String prefKey,
+      P12EntitlementTransactions.QuotaRule quotaRule,
+      Map<String, Object> overrides) {
     P12EntitlementTransactions.PreferenceWrite preference =
         prefKey == null
             ? null
             : P12EntitlementTransactions.PreferenceWrite.fromProgress(prefKey, baseValue, delta);
     P12EntitlementTransactions.EntitlementPurchase purchased =
         P12EntitlementTransactions.purchaseEntitlementAtomic(
-            stateDao, characterId, opcode, 0L, entitlementKey, 0L, progKey, delta, preference);
+            stateDao, characterId, opcode, 0L, entitlementKey, 0L, progKey, delta, preference, quotaRule);
     if (purchased == null) {
       overrides.put("Result", 1);
       return true;
