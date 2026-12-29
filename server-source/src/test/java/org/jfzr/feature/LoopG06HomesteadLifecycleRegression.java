@@ -472,6 +472,193 @@ public final class LoopG06HomesteadLifecycleRegression {
     check(scalar(db, "SELECT count(*) FROM p9_fishing WHERE owner=1") == 0, "fishing cast cleared after success");
   }
 
+  private static void testBridgeCapacityTabAndMultiStack(Path dir) throws Exception {
+    Path subDir = Files.createDirectories(dir.resolve("bridge-cases"));
+    Properties props = new Properties();
+    props.setProperty("singleplayer.rebalance.enabled", "true");
+
+    // 1. Missing character_inventory_expansion & empty InventoryExtendLevelInfo fallback
+    try (Database db = new Database(subDir.resolve("cap.db").toString(), SoloBalance.from(props))) {
+      seed(subDir, db);
+      try (Connection conn = db.open();
+          Statement st = conn.createStatement()) {
+        st.execute(
+            "CREATE TABLE inventory_tab_map(tab_value INTEGER PRIMARY KEY,scope TEXT NOT NULL,"
+                + "code TEXT NOT NULL,name_cn TEXT NOT NULL,evidence TEXT)");
+        st.execute(
+            "INSERT INTO inventory_tab_map VALUES"
+                + "(3,'ROLE','MATERIAL_TAB','材料','test'),"
+                + "(6,'PET','PET_TAB','宠物','test'),"
+                + "(99,'ROLE','PENDING','待定','test')");
+        st.execute(
+            "CREATE TABLE InventoryExtendLevelInfo("
+                + "src_file TEXT,ExpandLevel INTEGER,SlotSize INTEGER,CashInventoryNumber INTEGER)");
+        st.execute(
+            "INSERT INTO InventoryExtendLevelInfo VALUES('GeneralInfo_CN.xml',1,40,0)");
+        // character_inventory_expansion intentionally absent -> must NOT throw SQLiteException
+        int capWithoutExp = HomesteadInventoryBridge.resolveCapacity(conn, 1, 3);
+        check(
+            capWithoutExp == Math.max(1, FeatureConfig.INVENTORY_CAP),
+            "resolveCapacity falls back when character_inventory_expansion is missing");
+        HomesteadInventoryBridge.grantItem(conn, 1, "Herb_NoExp", "MATERIAL_TAB", "LOW", 2);
+        check(
+            scalar(db, "SELECT stack_count FROM character_inventory WHERE character_id=1 AND item_id='Herb_NoExp'")
+                == 2,
+            "grantItem succeeds when character_inventory_expansion is missing");
+
+        // Add character_inventory_expansion but remove GeneralInfo_CN.xml -> must NOT throw IllegalStateException
+        st.execute(
+            "CREATE TABLE character_inventory_expansion("
+                + "character_id INTEGER PRIMARY KEY,paid_expand_level INTEGER DEFAULT 0)");
+        st.execute("DELETE FROM InventoryExtendLevelInfo");
+        int capEmptyConfig = HomesteadInventoryBridge.resolveCapacity(conn, 1, 3);
+        check(
+            capEmptyConfig == Math.max(1, FeatureConfig.INVENTORY_CAP),
+            "resolveCapacity falls back when InventoryExtendLevelInfo has no GeneralInfo_CN.xml");
+
+        // Restore GeneralInfo_CN.xml -> uses authoritative InventoryCapacityDao capacity
+        st.execute(
+            "INSERT INTO InventoryExtendLevelInfo VALUES('GeneralInfo_CN.xml',1,40,0)");
+        int capAuthoritative = HomesteadInventoryBridge.resolveCapacity(conn, 1, 3);
+        check(capAuthoritative >= 40, "resolveCapacity uses InventoryCapacityDao when all 3 tables ready");
+
+        // 2. Authoritative inventory_tab_map + ItemInfo.InventoryTab resolution
+        st.execute(
+            "CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY,Id TEXT,MaxStackCount INTEGER,"
+                + "EquipInfo_MaxDurability REAL,InventoryTab TEXT)");
+        st.execute(
+            "INSERT INTO ItemInfo VALUES"
+                + "(1,'Pet_Egg_Mapped',5,100,'PET_TAB'),"
+                + "(2,'Item_Pending_Tab',5,100,'PENDING'),"
+                + "(3,'Item_Stack5',5,100,'MATERIAL_TAB'),"
+                + "(4,'Item_ZeroStack',0,100,'MATERIAL_TAB')");
+        check(
+            HomesteadInventoryBridge.resolveTab(conn, "Pet_Egg_Mapped", "MATERIAL_TAB") == 6,
+            "resolveTab prefers ItemInfo.InventoryTab via inventory_tab_map (PET_TAB->6)");
+        check(
+            HomesteadInventoryBridge.resolveTab(conn, "Unknown_Item", "PET_TAB") == 6,
+            "resolveTab maps fallbackTabCode via inventory_tab_map");
+        check(
+            HomesteadInventoryBridge.resolveTab(conn, "Item_Pending_Tab", "UNMAPPED_CODE")
+                == InventoryTabIndex.of("UNMAPPED_CODE"),
+            "resolveTab ignores PENDING and falls back to InventoryTabIndex.of");
+        HomesteadInventoryBridge.grantItem(conn, 1, "Pet_Egg_Mapped", "MATERIAL_TAB", "RARE", 1);
+        check(
+            scalar(db, "SELECT tab FROM character_inventory WHERE character_id=1 AND item_id='Pet_Egg_Mapped'")
+                == 6,
+            "grantItem writes authoritative tab from inventory_tab_map");
+
+        // 3. MaxStackCount=5 multi-slot split: count=8 -> 5 + 3
+        st.execute("DELETE FROM character_inventory WHERE character_id=1");
+        HomesteadInventoryBridge.grantItem(conn, 1, "Item_Stack5", "MATERIAL_TAB", "HIGH", 8);
+        List<Integer> stacks = new ArrayList<>();
+        try (PreparedStatement ps =
+            conn.prepareStatement(
+                "SELECT stack_count FROM character_inventory WHERE character_id=1 "
+                    + "AND item_id='Item_Stack5' ORDER BY slot_index")) {
+          try (ResultSet rs = ps.executeQuery()) {
+            while (rs.next()) {
+              stacks.add(rs.getInt(1));
+            }
+          }
+        }
+        check(
+            stacks.size() == 2 && stacks.get(0) == 5 && stacks.get(1) == 3,
+            "MaxStackCount=5 splits count=8 into 5+3 across two slots");
+
+        // MaxStackCount <= 0 falls back to DEFAULT_MAX_STACK (9999)
+        HomesteadInventoryBridge.grantItem(conn, 1, "Item_ZeroStack", "MATERIAL_TAB", "LOW", 12);
+        check(
+            scalar(db, "SELECT count(*) FROM character_inventory WHERE character_id=1 AND item_id='Item_ZeroStack'")
+                == 1
+                && scalar(db, "SELECT stack_count FROM character_inventory WHERE character_id=1 AND item_id='Item_ZeroStack'")
+                    == 12,
+            "MaxStackCount<=0 falls back to DEFAULT_MAX_STACK");
+
+        // 4. Only 1 free slot left + partial stack(4) cannot fit count=8 (needs 2 new slots) -> atomic rollback
+        st.execute("DELETE FROM character_inventory WHERE character_id=1");
+        int cap = HomesteadInventoryBridge.resolveCapacity(conn, 1, 3);
+        insertInv(db, 1, 3, 0, "Item_Stack5", 4);
+        for (int s = 1; s < cap - 1; s++) {
+          insertInv(db, 1, 3, s, "Filler_" + s, 1);
+        }
+        // Exactly 1 free slot (cap - 1) and 1 existing space on slot 0 -> max capacity 6 < 8
+        Phase9Endgame txGame = new Phase9Endgame(db, 1, subDir.toString(), new TestClock());
+        long goldBefore = scalar(db, "SELECT gold FROM game_character WHERE id=1");
+        long goodsBefore = txGame.count("Item_Stack5");
+        rejects(
+            () ->
+                txGame.write(
+                    txConn -> {
+                      txGame.credit(txConn, "Item_Stack5", 8);
+                      txGame.gold(txConn, 100);
+                      HomesteadInventoryBridge.grantItem(
+                          txConn, 1, "Item_Stack5", "MATERIAL_TAB", "HIGH", 8);
+                      return true;
+                    }),
+            "multi-slot grant with only 1 free slot throws INVENTORY_FULL");
+        check(
+            scalar(db, "SELECT stack_count FROM character_inventory WHERE character_id=1 AND slot_index=0")
+                == 4,
+            "existing partial stack untouched on multi-slot INVENTORY_FULL");
+        check(
+            scalar(db, "SELECT count(*) FROM character_inventory WHERE character_id=1 AND slot_index=" + (cap - 1))
+                == 0,
+            "last free slot untouched on multi-slot INVENTORY_FULL");
+        check(
+            scalar(db, "SELECT gold FROM game_character WHERE id=1") == goldBefore,
+            "gold rolled back on multi-slot INVENTORY_FULL");
+        check(
+            txGame.count("Item_Stack5") == goodsBefore,
+            "p9_goods rolled back on multi-slot INVENTORY_FULL");
+      }
+    }
+
+    // 5. Missing required column in character_inventory fails fast with IllegalStateException
+    try (Database brokenDb =
+        new Database(subDir.resolve("broken-inv.db").toString(), SoloBalance.from(props))) {
+      try (Connection conn = brokenDb.open();
+          Statement st = conn.createStatement()) {
+        // Absent character_inventory table (e.g. Phase18PlantDisplayProof) returns cleanly
+        HomesteadInventoryBridge.grantItem(conn, 1, "Herb_NoTable", "MATERIAL_TAB", "LOW", 1);
+
+        st.execute("CREATE TABLE character_inventory(character_id INTEGER NOT NULL)");
+        boolean failedFast = false;
+        try {
+          HomesteadInventoryBridge.grantItem(conn, 1, "Herb_Broken", "MATERIAL_TAB", "LOW", 1);
+        } catch (IllegalStateException expected) {
+          failedFast = true;
+        }
+        check(failedFast, "character_inventory missing item_id fails fast with IllegalStateException");
+      }
+    }
+
+    // 6. Minimal character_inventory (no slot_index/tab) honors maxStack & equipped=0 & pre-check
+    try (Database minDb =
+        new Database(subDir.resolve("minimal-inv.db").toString(), SoloBalance.from(props))) {
+      try (Connection conn = minDb.open();
+          Statement st = conn.createStatement()) {
+        st.execute(
+            "CREATE TABLE character_inventory("
+                + "character_id INTEGER,item_id TEXT,stack_count INTEGER,equipped INTEGER DEFAULT 0)");
+        st.execute("CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY,Id TEXT,MaxStackCount INTEGER)");
+        st.execute("INSERT INTO ItemInfo VALUES(1,'Min_Stack5',5)");
+        st.execute("INSERT INTO character_inventory VALUES(1,'Min_Stack5',2,1)");
+        HomesteadInventoryBridge.grantItem(conn, 1, "Min_Stack5", "MATERIAL_TAB", "LOW", 8);
+        check(
+            scalar(minDb, "SELECT stack_count FROM character_inventory WHERE character_id=1 AND equipped=1")
+                == 2,
+            "grantMinimal does not mutate equipped=1 row");
+        check(
+            scalar(minDb, "SELECT count(*) FROM character_inventory WHERE character_id=1 AND equipped=0")
+                == 2
+                && scalar(minDb, "SELECT sum(stack_count) FROM character_inventory WHERE character_id=1 AND equipped=0")
+                    == 8,
+            "grantMinimal splits count=8 into 2 unequipped rows under MaxStackCount=5");
+      }
+    }
+  }
+
   private static void deleteTree(Path root) throws Exception {
     try (var walk = Files.walk(root)) {
       walk.sorted(Comparator.reverseOrder()).forEach(p -> p.toFile().delete());
@@ -488,6 +675,7 @@ public final class LoopG06HomesteadLifecycleRegression {
       testPlantLifecycle(dir, db);
       testFishingLifecycle(dir, db);
       testInventoryFullRollback(dir, db);
+      testBridgeCapacityTabAndMultiStack(dir);
       System.out.println("LoopG06HomesteadLifecycleRegression PASS assertions=" + passed);
     } finally {
       deleteTree(dir);
