@@ -2,12 +2,17 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
+import org.jfzr.combat.HitFeedbackValidator;
+import org.jfzr.combat.SkillCast;
+import org.jfzr.combat.ToughnessEngine;
 import org.jfzr.data.Database;
 import org.jfzr.fairplay.FairPlayReportBridge;
 import org.jfzr.fairplay.SessionObservations;
 import org.jfzr.fairplay.Signal;
 import org.jfzr.feature.P12CombatReports;
+import org.jfzr.handler.CombatActionRouter;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.StageCombatState;
 import org.jfzr.session.Session;
 
 /** P12 Wave 1 regression: wire-exact decode of the four combat report uplinks and FairPlay gate. */
@@ -201,6 +206,101 @@ public final class P12CombatReportRegression {
     }
   }
 
+  private static byte[] projectileHitBody(int claimedHits, int payloadHits) {
+    byte[] body = new byte[8 + payloadHits * 109 + 3];
+    put32(body, 0, 960267203);
+    put32(body, 4, claimedHits);
+    return body;
+  }
+
+  private static void verifyProjectileHitCap() {
+    int maxHits = CombatActionRouter.MAX_HITS_PER_PACKET;
+    int maxBytes = 8 + maxHits * 109 + 3;
+
+    byte[] burst601 = projectileHitBody(601, 601);
+    byte[] capped = CombatActionRouter.capProjectileHitBody(burst601);
+    check(capped != burst601, "601-hit packet returns trimmed copy");
+    check(StageCombatState.readU32Static(burst601, 4) == 601, "original 601-hit buffer unchanged");
+    check(StageCombatState.readU32Static(capped, 0) == 960267203, "magic preserved after trim");
+    check(StageCombatState.readU32Static(capped, 4) == maxHits, "601-hit header clamped to cap");
+    check(capped.length == maxBytes, "601-hit payload truncated to cap length");
+
+    byte[] exactLimit = projectileHitBody(maxHits, maxHits);
+    check(
+        CombatActionRouter.capProjectileHitBody(exactLimit) == exactLimit,
+        "exact cap-limit packet passes through unchanged");
+
+    byte[] normal = projectileHitBody(3, 3);
+    check(
+        CombatActionRouter.capProjectileHitBody(normal) == normal,
+        "normal 3-hit packet passes through unchanged");
+
+    byte[] inflatedHeader = projectileHitBody(601, 5);
+    byte[] cappedHeader = CombatActionRouter.capProjectileHitBody(inflatedHeader);
+    check(StageCombatState.readU32Static(cappedHeader, 4) == maxHits, "inflated header clamped");
+    check(cappedHeader.length == inflatedHeader.length, "short body length preserved");
+
+    byte[] oversizedTail = projectileHitBody(2, 601);
+    byte[] cappedTail = CombatActionRouter.capProjectileHitBody(oversizedTail);
+    check(StageCombatState.readU32Static(cappedTail, 4) == 2, "small claimed count preserved");
+    check(cappedTail.length == maxBytes, "oversized body truncated to cap length");
+
+    byte[] unsignedMax = projectileHitBody(-1, 100);
+    byte[] cappedUnsigned = CombatActionRouter.capProjectileHitBody(unsignedMax);
+    check(
+        StageCombatState.readU32Static(cappedUnsigned, 4) == maxHits,
+        "unsigned 0xFFFFFFFF claimed count clamped");
+    check(cappedUnsigned.length == maxBytes, "unsigned max body truncated");
+
+    byte[] badMagic = new byte[64];
+    put32(badMagic, 0, 0x12345678);
+    put32(badMagic, 4, 601);
+    check(CombatActionRouter.capProjectileHitBody(badMagic) == badMagic, "non-magic unchanged");
+    byte[] shortBody = new byte[8];
+    check(CombatActionRouter.capProjectileHitBody(shortBody) == shortBody, "short body unchanged");
+    check(CombatActionRouter.capProjectileHitBody(null) == null, "null body unchanged");
+  }
+
+  private static void verifyBasicToughnessBurstDedup() {
+    var policy = new ToughnessEngine.Policy(true, 1.15, .45, .3, .2, 1500, 1000);
+    var engine = ToughnessEngine.fixture(policy, 101, 500, false, Map.of());
+    long now = 1_000_000_000L;
+    for (int i = 0; i < 10; i++) {
+      engine.accepted(101, null, 100, false, now);
+    }
+    var afterBurst = engine.snapshot(101, now);
+    check(!afterBurst.broken(), "10 same-ns basic attacks must not break target");
+    check(
+        afterBurst.current() == 400.0,
+        "only 1 of 10 same-ns basic attacks reduces toughness");
+
+    // Within window -> rejected; at exact window boundary -> accepted
+    long beforeBoundary = now + HitFeedbackValidator.BASIC_MIN_INTERVAL_NANOS - 1L;
+    engine.accepted(101, null, 100, false, beforeBoundary);
+    check(engine.snapshot(101, beforeBoundary).current() == 400.0, "within basic window rejected");
+
+    long atBoundary = now + HitFeedbackValidator.BASIC_MIN_INTERVAL_NANOS;
+    engine.accepted(101, null, 100, false, atBoundary);
+    check(engine.snapshot(101, atBoundary).current() == 300.0, "at basic window accepted");
+
+    // Legitimate skill contact at same nanosecond still accepted
+    var skill = new SkillCast.Contact(1.0, "Fire", "Smash", "P6_UNMAPPED_ID", 1L, 0);
+    engine.accepted(101, skill, 50, false, atBoundary);
+    check(engine.snapshot(101, atBoundary).current() == 250.0, "skill contact unaffected");
+
+    // Per-target isolation and wrap-safe nanoTime check across Long.MAX_VALUE -> Long.MIN_VALUE
+    var validator = new HitFeedbackValidator();
+    long nearMax = Long.MAX_VALUE - 50_000_000L;
+    check(validator.claimBasic(7, nearMax), "first basic claim near Long.MAX_VALUE");
+    check(validator.claimBasic(8, nearMax), "distinct target basic claim at same ns accepted");
+    long wrappedBefore = nearMax + HitFeedbackValidator.BASIC_MIN_INTERVAL_NANOS - 1L;
+    check(!validator.claimBasic(7, wrappedBefore), "wrap-around inside window rejected");
+    long wrappedAt = nearMax + HitFeedbackValidator.BASIC_MIN_INTERVAL_NANOS;
+    check(validator.claimBasic(7, wrappedAt), "wrap-around at window boundary accepted");
+    validator.reset();
+    check(validator.claimBasic(7, wrappedAt), "reset clears basic dedup window");
+  }
+
   public static void main(String[] arguments) throws Exception {
     check(P12CombatReports.supports(18750), "supports damage");
     check(P12CombatReports.supports(12148), "supports change hp results");
@@ -230,6 +330,8 @@ public final class P12CombatReportRegression {
     check(P12CombatReports.decodeHeal(new byte[12]) == null, "heal truncated");
 
     verifyFairPlayPositionAndResourceGates();
+    verifyProjectileHitCap();
+    verifyBasicToughnessBurstDedup();
 
     System.out.println("{\"assertions\":" + checks + "}");
   }

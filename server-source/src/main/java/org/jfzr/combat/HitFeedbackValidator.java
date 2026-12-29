@@ -14,13 +14,50 @@ import java.util.*;
 public final class HitFeedbackValidator {
   public record ContactId(long cast, int segment, int target, boolean basic) {}
 
+  public static final long BASIC_MIN_INTERVAL_NANOS = 100_000_000L;
+
   private final LinkedHashMap<ContactId, Long> seen = new LinkedHashMap<>();
+  private final LinkedHashMap<Integer, Long> lastBasicByTarget = new LinkedHashMap<>();
   private static final long RETENTION = 8_000_000_000L;
   private static final int LIMIT = 8192;
 
   // IDs are minted by the room. Retire a cast monotonically per independent ID stream so eviction
   // cannot make an old contact new again. Timer comparisons use differences (nanoTime wrap-safe).
   private final long[] retired = new long[2];
+
+  public synchronized boolean claimBasic(int target, long now) {
+    return claimBasic(target, now, BASIC_MIN_INTERVAL_NANOS);
+  }
+
+  public synchronized boolean claimBasic(int target, long now, long windowNanos) {
+    if (target <= 0 || windowNanos <= 0) {
+      return false;
+    }
+    Long last = lastBasicByTarget.get(target);
+    if (last != null && !(now - last >= windowNanos)) {
+      return false;
+    }
+    evictExpiredBasics(now, windowNanos);
+    if (lastBasicByTarget.size() >= LIMIT && !lastBasicByTarget.containsKey(target)) {
+      var oldest = lastBasicByTarget.keySet().iterator().next();
+      lastBasicByTarget.remove(oldest);
+    }
+    lastBasicByTarget.remove(target);
+    lastBasicByTarget.put(target, now);
+    return true;
+  }
+
+  private void evictExpiredBasics(long now, long windowNanos) {
+    long retention = Math.max(RETENTION, windowNanos);
+    var it = lastBasicByTarget.entrySet().iterator();
+    while (it.hasNext()) {
+      if (now - it.next().getValue() >= retention) {
+        it.remove();
+      } else {
+        break;
+      }
+    }
+  }
 
   public synchronized boolean claim(long cast, int segment, int target, long now) {
     return claim(cast, segment, target, now, false);
@@ -67,6 +104,7 @@ public final class HitFeedbackValidator {
 
   public synchronized void reset() {
     seen.clear();
+    lastBasicByTarget.clear();
     Arrays.fill(retired, 0);
   }
 
