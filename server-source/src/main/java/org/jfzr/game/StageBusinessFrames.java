@@ -149,18 +149,26 @@ public final class StageBusinessFrames {
     return context.stageInfos().effectiveStageLevel(stage, character);
   }
 
-  private void checkRoute(String stage) {
-    StageEntryIndex index = context.stageEntryIndex();
-    boolean random;
-    if (index != null) {
-      random = index.lookup(stage).randomSectors();
-    } else {
-      random = readRandomFlag(stage);
+  public boolean supportsStageRoute(String stage) {
+    if (stage == null || stage.isBlank()) {
+      return false;
     }
-    if (random) {
+    return !isRandomSectorStage(stage);
+  }
+
+  private void checkRoute(String stage) {
+    if (isRandomSectorStage(stage)) {
       throw new IllegalStateException(
           "Random-sector stage requires an explicit persisted route plan: " + stage);
     }
+  }
+
+  private boolean isRandomSectorStage(String stage) {
+    StageEntryIndex index = context.stageEntryIndex();
+    if (index != null) {
+      return index.lookup(stage).randomSectors();
+    }
+    return readRandomFlag(stage);
   }
 
   private boolean readRandomFlag(String stage) {

@@ -1,0 +1,395 @@
+// 【模块职责】无头自包含回归测试：覆盖跨关传送前置准入、路由预检、同名扇区重置与回城退房清理。
+// 【上游入口与下游输出】基于 EmbeddedChannel 与 Database.applySchema() 临时 SQLite 库，直接驱动 CrossStageTransfer 与 StageLoadRouter。
+// 【线程模型与不变量】所有状态隔离在临时目录与内存 Channel，结束后自动清理，不依赖私有 jfzr.db 或外部 Resource。
+// 【安全修改指南】新增跨关门禁或运行态重置字段时，同步补充断言并验证零脏写与不误发副本尾帧。
+package org.jfzr.handler;
+
+import io.netty.buffer.ByteBuf;
+import io.netty.channel.embedded.EmbeddedChannel;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.ResultSet;
+import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.jfzr.balance.SoloBalance;
+import org.jfzr.config.ServerConfig;
+import org.jfzr.data.Database;
+import org.jfzr.data.dao.StageInfoDao;
+import org.jfzr.game.GameContext;
+import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.StageCombatState;
+import org.jfzr.session.Session;
+import org.jfzr.session.Stage;
+import org.jfzr.session.StageRoom;
+
+public final class CrossStageTransferBoundaryRegression {
+  private static int checks;
+
+  private CrossStageTransferBoundaryRegression() {}
+
+  public static void main(String[] args) throws Exception {
+    System.setProperty("jfzr.replay.legacyFallback", "false");
+    Path dir = Files.createTempDirectory("cross-stage-boundary-");
+    var config = buildConfig(dir.resolve("test.db"), dir.toString());
+    var db = new Database(config.databasePath(), SoloBalance.VANILLA);
+    EmbeddedChannel channel = new EmbeddedChannel();
+    GameContext ctx = null;
+    try {
+      seedTempResources(dir);
+      seedTempDb(db);
+      ctx = constructContext(config, db);
+      GameHandler handler = new GameHandler(ctx);
+      testUnselectedCharacterRejected(handler, channel, db);
+      testAuthorizationDeniedWithoutDirtyWrites(handler, ctx, channel, db);
+      testRandomSectorPrecheckRejected(handler, ctx, channel, db);
+      testSameNamedSectorResetsRuntimeState(handler, ctx, channel, db);
+      testCrossStageReturnVillageLeavesRoomAndClearsPending(handler, ctx, channel, db);
+      System.out.println("PASS CrossStageTransferBoundaryRegression checks=" + checks);
+    } finally {
+      channel.finishAndReleaseAll();
+      if (ctx != null) {
+        ctx.close();
+      } else {
+        db.close();
+      }
+      deleteTempDir(dir);
+    }
+  }
+
+  private static void testUnselectedCharacterRejected(
+      GameHandler handler, EmbeddedChannel channel, Database db) throws Exception {
+    Session session = new Session("no-char", channel, Stage.GAME);
+    session.currentStage("StageA");
+    session.combatSector("Sector01");
+    session.villageEntry(false);
+    var dest = new StageInfoDao.Destination("StageB", "Sector01", "WarpGate01");
+    CrossStageTransfer.useCrossStageLink(handler, session, "StageA", "Sector01", "WarpGate01", dest);
+    List<Integer> ops = drainOpcodes(channel);
+    check("StageA".equals(session.currentStage()), "unselected char keeps currentStage");
+    check("Sector01".equals(session.combatSector()), "unselected char keeps combatSector");
+    check(ops.isEmpty(), "unselected char emits no packets: " + ops);
+    check(warpTransitionCount(db) == 0, "unselected char writes no warp transition");
+  }
+
+  private static void testAuthorizationDeniedWithoutDirtyWrites(
+      GameHandler handler, GameContext ctx, EmbeddedChannel channel, Database db) throws Exception {
+    Session session = newSelectedSession(ctx, channel, 1L);
+    session.currentStage("StageA");
+    session.combatSector("Sector01");
+    session.villageEntry(false);
+
+    var levelGated = new StageInfoDao.Destination("StageHighLevel", "Sector01", "WarpGate01");
+    CrossStageTransfer.useCrossStageLink(handler, session, "StageA", "Sector01", "WarpGate01", levelGated);
+    check("StageA".equals(session.currentStage()), "out-of-range level keeps currentStage");
+    check(drainOpcodes(channel).isEmpty(), "out-of-range level emits no packets");
+    check(warpTransitionCount(db) == 0, "out-of-range level writes no warp transition");
+
+    var unlicensed = new StageInfoDao.Destination("StageUnlicensed", "Sector01", "WarpGate01");
+    CrossStageTransfer.useCrossStageLink(handler, session, "StageA", "Sector01", "WarpGate01", unlicensed);
+    check("StageA".equals(session.currentStage()), "missing license keeps currentStage");
+    check(drainOpcodes(channel).isEmpty(), "missing license emits no packets");
+    check(warpTransitionCount(db) == 0, "missing license writes no warp transition");
+
+    var lockedVillage = new StageInfoDao.Destination("VillageLocked", "Sector01", "WarpGate01");
+    CrossStageTransfer.useCrossStageLink(handler, session, "StageA", "Sector01", "WarpGate01", lockedVillage);
+    check("StageA".equals(session.currentStage()) && !session.villageEntry(), "locked village denied");
+    check(drainOpcodes(channel).isEmpty(), "locked village emits no packets");
+    check(warpTransitionCount(db) == 0, "locked village writes no warp transition");
+  }
+
+  private static void testRandomSectorPrecheckRejected(
+      GameHandler handler, GameContext ctx, EmbeddedChannel channel, Database db) throws Exception {
+    Session session = newSelectedSession(ctx, channel, 1L);
+    session.currentStage("StageA");
+    session.combatSector("Sector01");
+    session.villageEntry(false);
+
+    var randomStage = new StageInfoDao.Destination("StageRandom", "Sector01", "WarpGate01");
+    CrossStageTransfer.useCrossStageLink(handler, session, "StageA", "Sector01", "WarpGate01", randomStage);
+    check("StageA".equals(session.currentStage()), "random-sector stage keeps currentStage");
+    check("Sector01".equals(session.combatSector()), "random-sector stage keeps combatSector");
+    check(drainOpcodes(channel).isEmpty(), "random-sector stage emits no packets");
+    check(warpTransitionCount(db) == 0, "random-sector stage writes no warp transition");
+  }
+
+  private static void testSameNamedSectorResetsRuntimeState(
+      GameHandler handler, GameContext ctx, EmbeddedChannel channel, Database db) throws Exception {
+    Session session = newSelectedSession(ctx, channel, 1L);
+    session.currentStage("StageA");
+    session.combatSector("Sector01");
+    session.villageEntry(false);
+    session.dungeonRunId("run-stage-a");
+    session.clearedSectors().add("StageA/Sector01");
+    session.pendingSectorTail(new int[] {1, 2, 3, 4, 0, -1});
+
+    StageCombatState combat = session.stageRoom().combat();
+    markSectorClearedAndSettled(combat);
+    check(readSectorCleared(combat), "precondition: StageA/Sector01 cleared=true");
+    check(combat.settlementDone(), "precondition: StageA/Sector01 settlementDone=true");
+    long generationBefore = combat.sectorEntryGeneration();
+    AtomicInteger staleDeferred = new AtomicInteger();
+    session.stageRoom().transfers().deferLoadEnd(session, 10L, staleDeferred::incrementAndGet);
+
+    var dest = new StageInfoDao.Destination("StageB", "Sector01", "WarpGate01");
+    CrossStageTransfer.useCrossStageLink(handler, session, "StageA", "Sector01", "WarpGate01", dest);
+    List<Integer> ops = drainOpcodes(channel);
+    channel.advanceTimeBy(100L, java.util.concurrent.TimeUnit.MILLISECONDS);
+    channel.runPendingTasks();
+
+    check("StageB".equals(session.currentStage()), "transitioned to StageB");
+    check("Sector01".equals(session.combatSector()), "entered same-named Sector01");
+    check("StageB".equals(session.sectorResetStage()), "sectorResetStage updated to StageB");
+    check("Sector01".equals(session.pendingSectorName()), "pendingSectorName set for dungeon cross-stage");
+    check(combat.sectorEntryGeneration() > generationBefore, "entryGeneration strictly incremented");
+    check(!readSectorCleared(combat), "same-named sector cleared reset to false");
+    check(!combat.settlementDone(), "same-named sector settlementDone reset to false");
+    check(session.clearedSectors().isEmpty(), "clearedSectors emptied");
+    check(session.pendingSectorTail() == null, "pendingSectorTail cleared");
+    check(staleDeferred.get() == 0, "old deferred transfer callback cancelled by resetRun");
+    check(ops.contains(36249) && ops.contains(60229), "emitted StartStage and clock: " + ops);
+    check("StageB".equals(queryString(db, "SELECT to_stage FROM character_warp_transition WHERE character_id=1")),
+        "persisted StageB transition");
+  }
+
+  private static void testCrossStageReturnVillageLeavesRoomAndClearsPending(
+      GameHandler handler, GameContext ctx, EmbeddedChannel channel, Database db) throws Exception {
+    Session session = newSelectedSession(ctx, channel, 1L);
+    session.currentStage("StageB");
+    session.combatSector("Sector01");
+    session.villageEntry(false);
+    session.dungeonRunId("run-stage-b");
+    session.availableAllScanned(true);
+    session.pendingSectorName("Sector01");
+    session.pendingSectorTail(new int[] {1, 2, 3, 4, 0, -1});
+    StageRoom oldRoom = session.stageRoom();
+
+    var villageDest = new StageInfoDao.Destination("VillageUnlocked", "Sector01", "WarpGate01");
+    CrossStageTransfer.useCrossStageLink(handler, session, "StageB", "Sector01", "WarpGate01", villageDest);
+    List<Integer> warpOps = drainOpcodes(channel);
+
+    check("VillageUnlocked".equals(session.currentStage()), "transitioned to VillageUnlocked");
+    check(session.villageEntry(), "villageEntry set to true");
+    check(session.stageRoom() != oldRoom, "old dungeon StageRoom retired via leaveStageRoom");
+    check(session.pendingSectorName() == null, "pendingSectorName cleared on return village");
+    check(session.pendingSectorTail() == null, "pendingSectorTail cleared on return village");
+    check(warpOps.contains(42021) && warpOps.contains(60229), "emitted JoinVillage and clock: " + warpOps);
+    check("VillageUnlocked".equals(queryString(db, "SELECT current_village FROM character_progress WHERE character_id=1")),
+        "persisted village enter");
+
+    StageLoadRouter.onStageLoaded(handler, session, new Packet(0x9033, new byte[0]));
+    List<Integer> loadedOps = drainOpcodes(channel);
+    check(session.pendingSectorName() == null, "pendingSectorName remains null after StageLoaded");
+    check(loadedOps.contains(12378), "VillageLoadEnd emitted on village StageLoaded: " + loadedOps);
+    check(!loadedOps.contains(0x15F7), "no dungeon AllLoadEnd emitted on village StageLoaded: " + loadedOps);
+  }
+
+  private static Session newSelectedSession(GameContext ctx, EmbeddedChannel channel, long charId) {
+    Session session = new Session("boundary-" + charId, channel, Stage.GAME);
+    session.account("boundaryUser");
+    session.accountId(1L);
+    session.playerSerial(1001);
+    var role = ctx.characters().findById(charId);
+    check(role != null, "seeded character exists");
+    session.selectCharacter(role);
+    session.dungeonDifficulty(1);
+    return session;
+  }
+
+  private static void markSectorClearedAndSettled(StageCombatState combat) throws Exception {
+    Field sectorsField = StageCombatState.class.getDeclaredField("sectors");
+    sectorsField.setAccessible(true);
+    Object sectors = sectorsField.get(combat);
+    Field clearedField = sectors.getClass().getDeclaredField("cleared");
+    clearedField.setAccessible(true);
+    clearedField.setBoolean(sectors, true);
+
+    combat.setBossSerial(777);
+    Field settlementField = StageCombatState.class.getDeclaredField("settlement");
+    settlementField.setAccessible(true);
+    Object settlement = settlementField.get(combat);
+    var markDead = settlement.getClass().getDeclaredMethod("markDead", int.class);
+    markDead.setAccessible(true);
+    markDead.invoke(settlement, 777);
+    var publish = settlement.getClass().getDeclaredMethod("publish");
+    publish.setAccessible(true);
+    publish.invoke(settlement);
+  }
+
+  private static boolean readSectorCleared(StageCombatState combat) throws Exception {
+    Field sectorsField = StageCombatState.class.getDeclaredField("sectors");
+    sectorsField.setAccessible(true);
+    Object sectors = sectorsField.get(combat);
+    Field clearedField = sectors.getClass().getDeclaredField("cleared");
+    clearedField.setAccessible(true);
+    return clearedField.getBoolean(sectors);
+  }
+
+  private static void seedTempDb(Database db) throws Exception {
+    db.applySchema();
+    try (Connection c = db.open(); Statement s = c.createStatement()) {
+      createStaticTables(s);
+      seedWorldRows(s);
+    }
+  }
+
+  private static void createStaticTables(Statement s) throws Exception {
+    s.execute("ALTER TABLE character_progress ADD COLUMN tutorial_end_at TEXT");
+    s.execute("CREATE TABLE IF NOT EXISTS StageInfo(row_id INTEGER PRIMARY KEY, Id TEXT, StageType TEXT, StartingSectorId TEXT, StartingPosition TEXT, StartingRectangle TEXT, ClearExp TEXT, ClearGold TEXT, Level TEXT, IsStageLevelByPlayer TEXT, RandomSector_Enable TEXT, MaxDailyPlayCount TEXT, MinimumLevelToGetLicense TEXT, OpenAllDifficultiesByLevelUp TEXT, EnterLevelRange TEXT, StageClearRewardRule_Id TEXT, LinkedStageId TEXT)");
+    s.execute("CREATE TABLE IF NOT EXISTS Sector(row_id INTEGER PRIMARY KEY, _parent_table TEXT, _parent_row_id TEXT, _ordinal TEXT, Id TEXT, SectorCenterPosition TEXT, SectorPath TEXT, IsBossSector TEXT)");
+    s.execute("CREATE TABLE IF NOT EXISTS PopInfo(row_id INTEGER PRIMARY KEY, _parent_table TEXT, _parent_row_id TEXT, _parent_type TEXT, _ordinal TEXT, NpcId TEXT, Position TEXT, Direction TEXT, LocationId TEXT, TeamId TEXT)");
+    s.execute("CREATE TABLE IF NOT EXISTS FixedNpc(row_id INTEGER PRIMARY KEY, _parent_table TEXT, _parent_row_id TEXT, _ordinal TEXT, Id TEXT, Position TEXT, Direction TEXT, Scale TEXT)");
+    s.execute("CREATE TABLE IF NOT EXISTS FixedNpcByQuest(row_id INTEGER PRIMARY KEY, _parent_table TEXT, _parent_row_id TEXT, _ordinal TEXT, Visible TEXT, QuestId TEXT, QuestType TEXT, MinimumDifficulty TEXT)");
+    s.execute("CREATE TABLE IF NOT EXISTS WarpGate(row_id INTEGER PRIMARY KEY, _parent_table TEXT, _parent_row_id TEXT, _ordinal TEXT, Id TEXT, Position TEXT, Direction TEXT, StageId TEXT, SectorId TEXT, WarpGateId TEXT)");
+    s.execute("CREATE TABLE IF NOT EXISTS WarpGateLinkInfo(row_id INTEGER PRIMARY KEY, _parent_table TEXT, _parent_row_id TEXT, _ordinal TEXT)");
+    s.execute("CREATE TABLE IF NOT EXISTS ClassInfo(row_id INTEGER PRIMARY KEY, Id TEXT, ClassType TEXT, DefaultQuest TEXT)");
+    s.execute("CREATE TABLE IF NOT EXISTS Quest(row_id INTEGER PRIMARY KEY, Id TEXT, Category TEXT, CompleteNpc TEXT, AcceptNpc TEXT, StageIds TEXT, src_file TEXT)");
+    s.execute("CREATE TABLE IF NOT EXISTS quest_rule_definition(quest_id TEXT PRIMARY KEY, category TEXT)");
+    s.execute("CREATE TABLE IF NOT EXISTS gameplay_setting(key TEXT PRIMARY KEY, value TEXT)");
+    s.execute("CREATE TABLE IF NOT EXISTS stage_difficulty_enum(name TEXT PRIMARY KEY, wire_value INTEGER, evidence TEXT)");
+    s.execute("CREATE TABLE IF NOT EXISTS stage_difficulty_rule(stage_id TEXT, difficulty TEXT, PRIMARY KEY(stage_id, difficulty))");
+    s.execute("CREATE TABLE IF NOT EXISTS stage_default_license(class_code TEXT, stage_id TEXT, difficulty TEXT, source TEXT)");
+    s.execute("CREATE TABLE IF NOT EXISTS quest_stage_license_reward(stage_id TEXT, difficulty TEXT, quest_id TEXT, event TEXT)");
+    s.execute("CREATE TABLE IF NOT EXISTS character_stage_license(character_id INTEGER, stage_id TEXT, difficulty TEXT, oid INTEGER, license_type INTEGER, source TEXT, PRIMARY KEY(character_id, stage_id, difficulty))");
+    s.execute("CREATE TABLE IF NOT EXISTS character_dungeon_entry(id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER, stage_id TEXT, difficulty TEXT, origin_village TEXT, origin_sector TEXT, origin_x REAL, origin_y REAL, origin_z REAL, entered_at INTEGER)");
+    s.execute("CREATE TABLE IF NOT EXISTS character_quest(character_id INTEGER, quest_id TEXT, state TEXT, on_notice INTEGER DEFAULT 0, notice_order INTEGER, PRIMARY KEY(character_id, quest_id))");
+    s.execute("CREATE TABLE IF NOT EXISTS character_quest_history(character_id INTEGER, quest_id TEXT, completed_at INTEGER, submitted_at INTEGER, archived_at INTEGER, PRIMARY KEY(character_id, quest_id))");
+    s.execute("CREATE TABLE IF NOT EXISTS character_quest_title(character_id INTEGER, oid INTEGER, title_id TEXT, source_quest TEXT)");
+    s.execute("CREATE TABLE IF NOT EXISTS character_quest_permanent_stat(character_id INTEGER, status_key TEXT, value INTEGER)");
+    s.execute("CREATE TABLE IF NOT EXISTS character_quest_equip_unlock(character_id INTEGER, equip_part TEXT)");
+    s.execute("CREATE TABLE IF NOT EXISTS quest_equip_part_enum(name TEXT PRIMARY KEY, wire_value INTEGER)");
+    s.execute("CREATE TABLE IF NOT EXISTS sector_frame_segment(stage_id TEXT, sector_id TEXT, phase TEXT, start_frame INTEGER, end_frame INTEGER)");
+    s.execute("CREATE TABLE IF NOT EXISTS stage_frame_segment(stage_id TEXT, phase TEXT, start_frame INTEGER, end_frame INTEGER)");
+  }
+
+  private static void seedWorldRows(Statement s) throws Exception {
+    s.execute("INSERT OR IGNORE INTO gameplay_setting VALUES('default_village','VillageUnlocked'),('warp_spawn_margin','1.0'),('stage_license.level_unlock','false')");
+    s.execute("INSERT OR IGNORE INTO stage_difficulty_enum VALUES('NORMAL',1,'test'),('CHALLENGE',2,'test')");
+    s.execute("INSERT OR IGNORE INTO ClassInfo VALUES(1,'WARRIOR','1','')");
+    s.execute("INSERT OR IGNORE INTO StageInfo VALUES(1,'StageA','STAGE','Sector01','(0,0)','(0,0,4,4)','100','100','5','false','false','0','1','false','(1,60)','','')");
+    s.execute("INSERT OR IGNORE INTO StageInfo VALUES(2,'StageB','STAGE','Sector01','(1,2)','(0,0,4,4)','100','100','5','false','false','0','1','false','(1,60)','','')");
+    s.execute("INSERT OR IGNORE INTO StageInfo VALUES(3,'StageHighLevel','STAGE','Sector01','(0,0)','(0,0,4,4)','100','100','25','false','false','0','1','false','(20,30)','','')");
+    s.execute("INSERT OR IGNORE INTO StageInfo VALUES(4,'StageUnlicensed','STAGE','Sector01','(0,0)','(0,0,4,4)','100','100','5','false','false','0','1','false','(1,60)','','')");
+    s.execute("INSERT OR IGNORE INTO StageInfo VALUES(5,'StageRandom','STAGE','Sector01','(0,0)','(0,0,4,4)','100','100','5','false','true','0','1','false','(1,60)','','')");
+    s.execute("INSERT OR IGNORE INTO StageInfo VALUES(6,'VillageUnlocked','VILLAGE','Sector01','(3,4)','(0,0,8,8)','0','0','1','false','false','0','1','false','','','')");
+    s.execute("INSERT OR IGNORE INTO StageInfo VALUES(7,'VillageLocked','VILLAGE','Sector01','(3,4)','(0,0,8,8)','0','0','30','false','false','0','30','false','','','')");
+    for (int i = 1; i <= 7; i++) {
+      s.execute("INSERT OR IGNORE INTO Sector VALUES(" + i + ",'StageInfo','" + i + "','0','Sector01','(0,0,0)','sector_" + i + "','false')");
+    }
+    for (int i = 1; i <= 5; i++) {
+      s.execute("INSERT OR IGNORE INTO PopInfo VALUES(" + i + ",'Sector','" + i + "','Apple::Sdb::Sector','0','TestGoblin','(2,0,2)','(0,0,1)','','1')");
+    }
+    for (String stage : List.of("StageA", "StageB", "StageHighLevel", "StageUnlicensed", "StageRandom")) {
+      s.execute("INSERT OR IGNORE INTO stage_difficulty_rule VALUES('" + stage + "','NORMAL')");
+    }
+    s.execute("INSERT OR IGNORE INTO account(id,login,password_hash,cash_point) VALUES(1,'boundaryUser','x',0)");
+    s.execute("INSERT OR IGNORE INTO game_character(id,account_id,slot_index,name,class_id,level,exp,gold) VALUES(1,1,0,'HeroBoundary',1,5,0,100)");
+    s.execute("INSERT OR IGNORE INTO character_progress(character_id,tutorial_done,current_village) VALUES(1,1,'VillageUnlocked')");
+    s.execute("INSERT OR IGNORE INTO character_stage_license VALUES(1,'StageA','NORMAL',1,0,'TEST')");
+    s.execute("INSERT OR IGNORE INTO character_stage_license VALUES(1,'StageB','NORMAL',2,0,'TEST')");
+    s.execute("INSERT OR IGNORE INTO character_stage_license VALUES(1,'StageHighLevel','NORMAL',3,0,'TEST')");
+    s.execute("INSERT OR IGNORE INTO character_stage_license VALUES(1,'StageRandom','NORMAL',4,0,'TEST')");
+  }
+
+  private static ServerConfig buildConfig(Path dbPath, String resourceRoot) {
+    return new ServerConfig(
+        "127.0.0.1", 23333, 23332, 23331,
+        dbPath.toString(), resourceRoot, ServerConfig.FrameMode.FRAMED, 4096,
+        "TestWorld", "COMFORTABLE", "127.0.0.1", "INFO",
+        false, 65389, false, false, "13", false, 6, 8, 30, 15, false, "",
+        SoloBalance.VANILLA);
+  }
+
+  private static GameContext constructContext(ServerConfig config, Database db) throws Exception {
+    Constructor<GameContext> ctor = GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
+    ctor.setAccessible(true);
+    return ctor.newInstance(config, db);
+  }
+
+  private static List<Integer> drainOpcodes(EmbeddedChannel channel) {
+    channel.runPendingTasks();
+    List<Integer> opcodes = new ArrayList<>();
+    for (Object msg = channel.readOutbound(); msg != null; msg = channel.readOutbound()) {
+      if (!(msg instanceof ByteBuf buf)) {
+        continue;
+      }
+      try {
+        appendOpcodes(buf, opcodes);
+      } finally {
+        buf.release();
+      }
+    }
+    return opcodes;
+  }
+
+  private static void appendOpcodes(ByteBuf buffer, List<Integer> opcodes) {
+    byte[] bytes = new byte[buffer.readableBytes()];
+    buffer.readBytes(bytes);
+    for (int offset = 0; offset + 6 <= bytes.length; ) {
+      int length = (bytes[offset] & 255) | ((bytes[offset + 1] & 255) << 8);
+      if (length < 6 || length > bytes.length - offset) {
+        return;
+      }
+      opcodes.add((bytes[offset + 4] & 255) | ((bytes[offset + 5] & 255) << 8));
+      offset += length;
+    }
+  }
+
+  private static int warpTransitionCount(Database db) throws Exception {
+    try (Connection conn = db.open()) {
+      if (!StageSectorRouter.tableExists(conn, "character_warp_transition")) {
+        return 0;
+      }
+      try (Statement st = conn.createStatement();
+          ResultSet rs = st.executeQuery("SELECT COUNT(*) FROM character_warp_transition")) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
+    }
+  }
+
+  private static String queryString(Database db, String sql) throws Exception {
+    try (Connection conn = db.open(); Statement st = conn.createStatement(); ResultSet rs = st.executeQuery(sql)) {
+      return rs.next() ? rs.getString(1) : null;
+    }
+  }
+
+  private static void seedTempResources(Path root) throws Exception {
+    Path formulaDir = root.resolve("Common/Script/Formula");
+    Path stageDir = root.resolve("Common/Database/Stage");
+    Files.createDirectories(formulaDir);
+    Files.createDirectories(stageDir);
+    Files.writeString(formulaDir.resolve("NpcStatus.lua"), "NpcStatus[\"MaxHp\"][1].Basis = 100;\n");
+    Files.writeString(formulaDir.resolve("RequiredValueTable.lua"), "RequiredArmorList[1] = 10;\n");
+    Files.writeString(
+        stageDir.resolve("StageDifficultySettings.xml"),
+        "<allm><StageDifficultySettings><item><Id value=\"NORMAL\"/><StatusIncreaseRate>"
+            + "<item><key value=\"MaxHp\"/><value value=\"1.0\"/></item>"
+            + "</StatusIncreaseRate></item></StageDifficultySettings></allm>\n");
+  }
+
+  private static void deleteTempDir(Path dir) throws Exception {
+    if (dir == null || !Files.exists(dir)) {
+      return;
+    }
+    try (var walk = Files.walk(dir)) {
+      walk.sorted(java.util.Comparator.reverseOrder()).forEach(path -> {
+        try {
+          Files.deleteIfExists(path);
+        } catch (java.io.IOException ignored) {
+          throw new java.io.UncheckedIOException(ignored);
+        }
+      });
+    }
+  }
+
+  private static void check(boolean ok, String label) {
+    checks++;
+    if (!ok) {
+      throw new AssertionError("FAIL: " + label);
+    }
+  }
+}

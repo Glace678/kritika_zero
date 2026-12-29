@@ -12,6 +12,7 @@ import java.sql.Statement;
 import java.util.UUID;
 import org.jfzr.data.dao.StageInfoDao;
 import org.jfzr.data.dao.StageLicenseDao;
+import org.jfzr.game.DungeonEntry;
 import org.jfzr.game.StageBusinessFrames;
 import org.jfzr.game.VillageReturnSync;
 import org.jfzr.protocol.CombatHandler;
@@ -66,6 +67,10 @@ final class CrossStageTransfer {
   static void useCrossStageLink(
       GameHandler game, Session session, String fromStage, String fromSector,
       String fromGate, StageInfoDao.Destination destination) {
+    if (session.characterId() <= 0) {
+      log.warn("[Game] Cross-stage warp denied (no character): target={}", destination.stageId());
+      return;
+    }
     CrossStageTarget target = resolveCrossStageTarget(game, destination);
     if (target == null) {
       log.warn("[Game] Invalid cross-stage target: {}/{}/{}",
@@ -77,10 +82,13 @@ final class CrossStageTransfer {
     if (difficulty == null || difficulty.isBlank()) {
       difficulty = "NORMAL";
     }
-    if (!toVillage && session.characterId() > 0
-        && !game.ctx.stageLicenses().allowed(session.characterId(), destination.stageId(), difficulty)) {
-      log.warn("[Game] Cross-stage warp denied (no license): char={} target={} diff={}",
-          session.characterId(), destination.stageId(), difficulty);
+    if (!DungeonEntry.allowCrossStage(
+        game.ctx, session, destination.stageId(), session.dungeonDifficulty(), difficulty, toVillage)) {
+      return;
+    }
+    if (!toVillage && !new StageBusinessFrames(game.ctx).supportsStageRoute(destination.stageId())) {
+      log.warn("[Game] Cross-stage warp denied (unsupported route): char={} target={}",
+          session.characterId(), destination.stageId());
       return;
     }
     if (!persistCrossStageTransition(game, session, fromStage, fromSector, fromGate, destination, toVillage, difficulty)) {
@@ -144,7 +152,7 @@ final class CrossStageTransfer {
       String fromGate, StageInfoDao.Destination dest, boolean toVillage, String difficulty) {
     long charId = session.characterId();
     if (charId <= 0L) {
-      return true;
+      return false;
     }
     try (Connection conn = game.ctx.database().open(); Statement stmt = conn.createStatement()) {
       stmt.execute(
@@ -187,28 +195,28 @@ final class CrossStageTransfer {
   private static void applyCrossStageSessionState(
       GameHandler game, Session session, StageInfoDao.Destination dest,
       CrossStageTarget target, boolean toVillage) {
-    session.stageRoom().transfers().cancel();
-    session.clearedSectors().clear();
-    session.clearWaveAckCounts();
-    session.pendingSectorTail(null);
-    session.pendingReopenGate(null);
-    session.monsterDeathOpenedDoor(false);
-    session.changeSectorLoadEndSent(false);
+    session.stageRoom().transfers().resetRun(session);
     session.identityFrameSent(false);
     session.currentStage(dest.stageId());
     session.villageEntry(toVillage);
-    session.stageRoom().combat().setCurrentSector(session, dest.sectorId());
-    session.combatBossSector(!toVillage && game.ctx.stageInfos().bossSector(dest.stageId(), dest.sectorId()));
     float[] s = target.spawn();
     session.scenePosition(new float[] {s[0], s[1], s[2]});
     session.sceneDirection(new float[] {s[3], 0.0F, s[4]});
     if (toVillage) {
+      session.leaveStageRoom();
+      session.combatSector(dest.sectorId());
+      session.combatBossSector(false);
+      session.sectorResetStage(null);
       session.dungeonRunId(null);
       session.dungeonRunStartedAtMillis(0L);
       session.villageASent(false);
       session.villageCSent(false);
+      session.pendingSectorName(null);
+      session.pendingSectorTail(null);
       session.pendingLoadEndBody(null);
     } else {
+      session.stageRoom().combat().enterSectorAfterGate(session, dest.sectorId());
+      session.combatBossSector(game.ctx.stageInfos().bossSector(dest.stageId(), dest.sectorId()));
       session.dungeonRunId(UUID.randomUUID().toString());
       session.dungeonRunStartedAtMillis(System.currentTimeMillis());
       session.sectorResetStage(dest.stageId());
@@ -219,8 +227,8 @@ final class CrossStageTransfer {
       session.pendingLoadEndBody(
           CombatHandler.buildChangeSectorLoadEnd(
               session.playerSerial(), s[0], s[1], s[2], s[3], 0.0F, s[4]));
+      session.pendingSectorName(dest.sectorId());
     }
-    session.pendingSectorName(dest.sectorId());
   }
 
   private static void emitCrossStagePackets(
