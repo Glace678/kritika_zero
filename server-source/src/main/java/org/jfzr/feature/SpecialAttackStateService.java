@@ -1,0 +1,401 @@
+/* 【模块职责】维护特殊攻击状态机、觉醒能量冷却与持续时间过期、以及房间战斗目标校验。
+ * 【上游入口与下游输出】由 P12ProgressionMiscService 委派进入，读写 p12_special_attack_session 并镜像 special_attacks，回填 Serial/TargetSerial。
+ * 【线程模型与不变量】建表 DDL 按库在独立预提交事务中幂等完成；状态流转在单次 runAtomic 内执行，业务拒绝抛 BusinessRejectionException。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】修改状态流转、冷却或目标校验后，运行 SpecialAttackStateMachineRegression 与 P12AllWavesRegression。
+ */
+
+package org.jfzr.feature;
+
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.util.Map;
+import java.util.WeakHashMap;
+import org.jfzr.data.Database;
+import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
+import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketReader;
+import org.jfzr.protocol.StageCombatState;
+import org.jfzr.session.Session;
+import org.jfzr.session.StageRoom;
+import org.jfzr.social.community.SocialBody;
+
+/**
+ * Authoritative Wave 4 server-side state machine for SpecialAttackSystem
+ * ({@code 0x6AB1} Activate, {@code 0x1B23} Start, {@code 0x421F} Inactivate).
+ */
+public final class SpecialAttackStateService {
+  public static final int REQUIRED_GAUGE = 100;
+  public static final int MAX_GAUGE = 1000;
+  public static final long ACTIVE_DURATION_MS = 15_000L;
+  public static final long COOLDOWN_MS = 30_000L;
+  public static final String AWAKENING_STATE_KEY = "awakening_unlocked";
+  public static final String SPECIAL_ATTACKS_STATE_KEY = "special_attacks";
+
+  private static final String CREATE_TABLE_DDL =
+      "CREATE TABLE IF NOT EXISTS p12_special_attack_session ("
+          + "character_id INTEGER PRIMARY KEY,"
+          + "state TEXT NOT NULL DEFAULT 'IDLE',"
+          + "target_serial INTEGER NOT NULL DEFAULT 0,"
+          + "gauge_value INTEGER NOT NULL DEFAULT 0,"
+          + "activated_at_ms INTEGER NOT NULL DEFAULT 0,"
+          + "expires_at_ms INTEGER NOT NULL DEFAULT 0,"
+          + "cooldown_until_ms INTEGER NOT NULL DEFAULT 0,"
+          + "trigger_count INTEGER NOT NULL DEFAULT 0,"
+          + "updated_at INTEGER NOT NULL DEFAULT 0)";
+
+  private static final WeakHashMap<Database, Boolean> SCHEMA_READY = new WeakHashMap<>();
+
+  public enum State {
+    IDLE,
+    ACTIVATED,
+    STARTED;
+
+    static State fromDb(String raw) {
+      if ("ACTIVATED".equals(raw)) {
+        return ACTIVATED;
+      }
+      if ("STARTED".equals(raw)) {
+        return STARTED;
+      }
+      return IDLE;
+    }
+  }
+
+  public record SessionSnapshot(
+      int characterId, State state, int targetSerial, int gaugeValue,
+      long activatedAtMs, long expiresAtMs, long cooldownUntilMs, int triggerCount, long updatedAt) {}
+
+  private record TransitionOutcome(boolean accepted, String rejectReason, int resolvedTargetSerial) {
+    static TransitionOutcome accept(int targetSerial) {
+      return new TransitionOutcome(true, "", targetSerial);
+    }
+
+    static TransitionOutcome reject(String reason) {
+      return new TransitionOutcome(false, reason, 0);
+    }
+  }
+
+  private SpecialAttackStateService() {}
+
+  public static void handle(
+      P12WaveStateDao stateDao, int characterId, Session clientSession,
+      Packet packet, Map<String, Object> overrides) {
+    handle(stateDao, characterId, clientSession, packet, overrides, System.currentTimeMillis());
+  }
+
+  public static void handle(
+      P12WaveStateDao stateDao, int characterId, Session clientSession,
+      Packet packet, Map<String, Object> overrides, long nowMs) {
+    SocialBody.require(stateDao != null, "missing state dao");
+    SocialBody.require(characterId > 0, "invalid character id");
+    Packet business = SocialBody.businessPacket(clientSession, packet);
+    SocialBody.require(clientSession.characterId() == characterId, "character mismatch");
+
+    int playerSerial = clientSession.playerSerial();
+    StageCombatState combat = requireBoundCombat(clientSession, playerSerial);
+    int opcode = business.opcode();
+    int requestedTarget = parseTargetSerial(opcode, business.body(), playerSerial);
+    validateTargetForOpcode(opcode, requestedTarget, combat.monsterSerials());
+
+    ensureSchemaPreCommitted(stateDao);
+    TransitionOutcome outcome = stateDao.runAtomic(
+        true, conn -> applyTransition(conn, characterId, opcode, requestedTarget, nowMs));
+    if (!outcome.accepted()) {
+      throw new BusinessRejectionException(outcome.rejectReason());
+    }
+    if (opcode == P12ProgressionMiscService.OP_SPECIAL_ATTACK_ACTIVATE
+        || opcode == P12ProgressionMiscService.OP_SPECIAL_ATTACK_INACTIVATE) {
+      overrides.put("Serial", playerSerial);
+      overrides.put("TargetSerial", outcome.resolvedTargetSerial());
+    }
+  }
+
+  public static void setAwakened(P12WaveStateDao stateDao, int characterId, boolean awakened) {
+    SocialBody.require(stateDao != null && characterId > 0, "invalid awakening target");
+    stateDao.upsertProgressionState(
+        characterId, AWAKENING_STATE_KEY, awakened ? "AWAKENED" : "LOCKED", awakened ? 1 : 0);
+  }
+
+  public static void chargeGauge(
+      P12WaveStateDao stateDao, int characterId, int gaugeValue, long nowMs) {
+    SocialBody.require(stateDao != null && characterId > 0, "invalid gauge target");
+    int clamped = Math.max(0, Math.min(MAX_GAUGE, gaugeValue));
+    ensureSchemaPreCommitted(stateDao);
+    stateDao.runAtomic(true, conn -> {
+      ensureRowExists(conn, characterId, nowMs);
+      String sql = "UPDATE p12_special_attack_session SET gauge_value=?, updated_at=? WHERE character_id=?";
+      try (PreparedStatement ps = conn.prepareStatement(sql)) {
+        ps.setInt(1, clamped);
+        ps.setLong(2, nowMs);
+        ps.setInt(3, characterId);
+        ps.executeUpdate();
+      }
+      return null;
+    });
+  }
+
+  public static SessionSnapshot loadSnapshot(P12WaveStateDao stateDao, int characterId) {
+    SocialBody.require(stateDao != null && characterId > 0, "invalid snapshot target");
+    ensureSchemaPreCommitted(stateDao);
+    return stateDao.runAtomic(true, conn -> readRow(conn, characterId));
+  }
+
+  private static StageCombatState requireBoundCombat(Session clientSession, int playerSerial) {
+    SocialBody.require(playerSerial > 0, "no player in scene");
+    StageRoom room = clientSession.stageRoom();
+    SocialBody.require(room != null, "no bound stage room");
+    StageCombatState combat = room.combat();
+    SocialBody.require(combat != null && combat.playerSerial() == playerSerial, "outside bound combat room");
+    return combat;
+  }
+
+  private static int parseTargetSerial(int opcode, byte[] body, int playerSerial) {
+    boolean supported = opcode == P12ProgressionMiscService.OP_SPECIAL_ATTACK_ACTIVATE
+        || opcode == P12ProgressionMiscService.OP_SPECIAL_ATTACK_START
+        || opcode == P12ProgressionMiscService.OP_SPECIAL_ATTACK_INACTIVATE;
+    SocialBody.require(supported, "unsupported special attack opcode");
+    SocialBody.require(body.length == 4 || body.length == 8, "invalid special attack payload");
+    PacketReader reader = new PacketReader(body);
+    if (body.length == 8) {
+      int claimedSerial = (int) reader.u32();
+      SocialBody.require(claimedSerial == playerSerial, "mismatched attacker serial");
+    }
+    return (int) reader.u32();
+  }
+
+  private static void validateTargetForOpcode(
+      int opcode, int requestedTarget, Map<Integer, String> monsters) {
+    if (opcode == P12ProgressionMiscService.OP_SPECIAL_ATTACK_START) {
+      SocialBody.require(
+          requestedTarget > 0 && monsters.containsKey(requestedTarget),
+          "invalid special attack target");
+      return;
+    }
+    if (opcode == P12ProgressionMiscService.OP_SPECIAL_ATTACK_ACTIVATE) {
+      SocialBody.require(requestedTarget >= 0, "negative special attack target");
+      if (requestedTarget > 0) {
+        SocialBody.require(monsters.containsKey(requestedTarget), "target not in combat room");
+      }
+      return;
+    }
+    SocialBody.require(requestedTarget >= 0, "negative inactivate target");
+  }
+
+  private static void ensureSchemaPreCommitted(P12WaveStateDao stateDao) {
+    Database database = stateDao.database();
+    synchronized (SCHEMA_READY) {
+      if (Boolean.TRUE.equals(SCHEMA_READY.get(database))) {
+        return;
+      }
+    }
+    stateDao.runAtomic(true, conn -> {
+      try (Statement st = conn.createStatement()) {
+        st.execute(CREATE_TABLE_DDL);
+      }
+      return null;
+    });
+    synchronized (SCHEMA_READY) {
+      SCHEMA_READY.put(database, Boolean.TRUE);
+    }
+  }
+
+  private static TransitionOutcome applyTransition(
+      Connection conn, int characterId, int opcode, int requestedTarget, long nowMs)
+      throws SQLException {
+    ensureRowExists(conn, characterId, nowMs);
+    SessionSnapshot current = readRow(conn, characterId);
+    boolean expired = current.expiresAtMs() > 0L && nowMs >= current.expiresAtMs();
+    if (expired) {
+      current = expireToIdle(conn, current, nowMs);
+    }
+    if (opcode == P12ProgressionMiscService.OP_SPECIAL_ATTACK_ACTIVATE) {
+      return handleActivate(conn, current, requestedTarget, nowMs);
+    }
+    if (opcode == P12ProgressionMiscService.OP_SPECIAL_ATTACK_START) {
+      return handleStart(conn, current, requestedTarget, nowMs, expired);
+    }
+    return handleInactivate(conn, current, requestedTarget, nowMs, expired);
+  }
+
+  private static TransitionOutcome handleActivate(
+      Connection conn, SessionSnapshot current, int requestedTarget, long nowMs)
+      throws SQLException {
+    if (current.state() != State.IDLE) {
+      return TransitionOutcome.reject("special attack already active");
+    }
+    if (!isAwakened(conn, current.characterId())) {
+      return TransitionOutcome.reject("awakening precondition not met");
+    }
+    if (nowMs < current.cooldownUntilMs()) {
+      return TransitionOutcome.reject("special attack on cooldown");
+    }
+    if (current.gaugeValue() < REQUIRED_GAUGE) {
+      return TransitionOutcome.reject("insufficient special attack gauge");
+    }
+    updateSession(
+        conn, current.characterId(), State.ACTIVATED, requestedTarget, current.gaugeValue(),
+        nowMs, nowMs + ACTIVE_DURATION_MS, current.cooldownUntilMs(), current.triggerCount(), nowMs);
+    return TransitionOutcome.accept(requestedTarget);
+  }
+
+  private static TransitionOutcome handleStart(
+      Connection conn, SessionSnapshot current, int requestedTarget, long nowMs, boolean expired)
+      throws SQLException {
+    if (expired) {
+      return TransitionOutcome.reject("special attack expired");
+    }
+    if (current.state() != State.ACTIVATED) {
+      return TransitionOutcome.reject("special attack not activated");
+    }
+    if (current.gaugeValue() < REQUIRED_GAUGE) {
+      return TransitionOutcome.reject("insufficient special attack gauge");
+    }
+    int nextGauge = current.gaugeValue() - REQUIRED_GAUGE;
+    int nextTriggers = current.triggerCount() + 1;
+    updateSession(
+        conn, current.characterId(), State.STARTED, requestedTarget, nextGauge,
+        current.activatedAtMs(), current.expiresAtMs(), nowMs + COOLDOWN_MS, nextTriggers, nowMs);
+    mirrorProgressionState(conn, current.characterId(), State.STARTED.name(), nextTriggers, nowMs);
+    return TransitionOutcome.accept(requestedTarget);
+  }
+
+  private static TransitionOutcome handleInactivate(
+      Connection conn, SessionSnapshot current, int requestedTarget, long nowMs, boolean expired)
+      throws SQLException {
+    if (expired) {
+      return TransitionOutcome.reject("special attack expired");
+    }
+    if (current.state() == State.IDLE) {
+      return TransitionOutcome.reject("special attack not active");
+    }
+    if (requestedTarget > 0 && current.targetSerial() > 0 && requestedTarget != current.targetSerial()) {
+      return TransitionOutcome.reject("mismatched inactivate target");
+    }
+    int replyTarget = current.targetSerial() > 0 ? current.targetSerial() : requestedTarget;
+    updateSession(
+        conn, current.characterId(), State.IDLE, 0, current.gaugeValue(),
+        0L, 0L, current.cooldownUntilMs(), current.triggerCount(), nowMs);
+    mirrorProgressionState(
+        conn, current.characterId(), State.IDLE.name(), current.triggerCount(), nowMs);
+    return TransitionOutcome.accept(replyTarget);
+  }
+
+  private static SessionSnapshot expireToIdle(
+      Connection conn, SessionSnapshot current, long nowMs) throws SQLException {
+    updateSession(
+        conn, current.characterId(), State.IDLE, 0, current.gaugeValue(),
+        0L, 0L, current.cooldownUntilMs(), current.triggerCount(), nowMs);
+    mirrorProgressionState(
+        conn, current.characterId(), State.IDLE.name(), current.triggerCount(), nowMs);
+    return new SessionSnapshot(
+        current.characterId(), State.IDLE, 0, current.gaugeValue(),
+        0L, 0L, current.cooldownUntilMs(), current.triggerCount(), nowMs);
+  }
+
+  private static boolean isAwakened(Connection conn, int characterId) throws SQLException {
+    String sql =
+        "SELECT level_value FROM p12_progression_state "
+            + "WHERE character_id=? AND state_key=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, characterId);
+      ps.setString(2, AWAKENING_STATE_KEY);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() && rs.getInt(1) > 0;
+      }
+    }
+  }
+
+  private static void ensureRowExists(Connection conn, int characterId, long nowMs)
+      throws SQLException {
+    String sql =
+        "INSERT OR IGNORE INTO p12_special_attack_session "
+            + "(character_id, state, target_serial, gauge_value, activated_at_ms, "
+            + "expires_at_ms, cooldown_until_ms, trigger_count, updated_at) "
+            + "VALUES (?, 'IDLE', 0, 0, 0, 0, 0, 0, ?)";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, characterId);
+      ps.setLong(2, nowMs);
+      ps.executeUpdate();
+    }
+  }
+
+  private static SessionSnapshot readRow(Connection conn, int characterId) throws SQLException {
+    String sql =
+        "SELECT state, target_serial, gauge_value, activated_at_ms, expires_at_ms, "
+            + "cooldown_until_ms, trigger_count, updated_at "
+            + "FROM p12_special_attack_session WHERE character_id=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          return new SessionSnapshot(characterId, State.IDLE, 0, 0, 0L, 0L, 0L, 0, 0L);
+        }
+        return new SessionSnapshot(
+            characterId,
+            State.fromDb(rs.getString(1)),
+            rs.getInt(2),
+            rs.getInt(3),
+            rs.getLong(4),
+            rs.getLong(5),
+            rs.getLong(6),
+            rs.getInt(7),
+            rs.getLong(8));
+      }
+    }
+  }
+
+  private static void updateSession(
+      Connection conn,
+      int characterId,
+      State state,
+      int targetSerial,
+      int gaugeValue,
+      long activatedAtMs,
+      long expiresAtMs,
+      long cooldownUntilMs,
+      int triggerCount,
+      long updatedAt)
+      throws SQLException {
+    String sql =
+        "UPDATE p12_special_attack_session "
+            + "SET state=?, target_serial=?, gauge_value=?, activated_at_ms=?, "
+            + "expires_at_ms=?, cooldown_until_ms=?, trigger_count=?, updated_at=? "
+            + "WHERE character_id=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, state.name());
+      ps.setInt(2, targetSerial);
+      ps.setInt(3, gaugeValue);
+      ps.setLong(4, activatedAtMs);
+      ps.setLong(5, expiresAtMs);
+      ps.setLong(6, cooldownUntilMs);
+      ps.setInt(7, triggerCount);
+      ps.setLong(8, updatedAt);
+      ps.setInt(9, characterId);
+      ps.executeUpdate();
+    }
+  }
+
+  private static void mirrorProgressionState(
+      Connection conn, int characterId, String stateValue, int triggerCount, long nowMs)
+      throws SQLException {
+    String sql =
+        "INSERT INTO p12_progression_state "
+            + "(character_id, state_key, state_value, level_value, updated_at) "
+            + "VALUES (?, ?, ?, ?, ?) "
+            + "ON CONFLICT(character_id, state_key) DO UPDATE SET "
+            + "state_value=excluded.state_value, level_value=excluded.level_value, "
+            + "updated_at=excluded.updated_at";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, characterId);
+      ps.setString(2, SPECIAL_ATTACKS_STATE_KEY);
+      ps.setString(3, stateValue);
+      ps.setInt(4, triggerCount);
+      ps.setLong(5, nowMs);
+      ps.executeUpdate();
+    }
+  }
+}

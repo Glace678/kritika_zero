@@ -126,7 +126,11 @@ public final class P12ProgressionMiscService {
       handleDailyTodo(stateDao, characterId, clientSession, packet, overrides);
       return;
     }
-    handleWave4AuxiliarySystems(stateDao, characterId, clientSession, systemName, packet, overrides);
+    try {
+      handleWave4AuxiliarySystems(stateDao, characterId, clientSession, systemName, packet, overrides);
+    } catch (BusinessRejectionException rejected) {
+      SocialBody.reject(packet, overrides);
+    }
   }
 
   public static void handleWave5(
@@ -363,21 +367,7 @@ public final class P12ProgressionMiscService {
       Map<String, Object> overrides) {
     int opcode = packet.opcode();
     if ("SpecialAttackSystem".equals(systemName)) {
-      byte[] body = packet.body();
-      int serial = clientSession.playerSerial();
-      int targetSerial = 1;
-      if (opcode == OP_SPECIAL_ATTACK_START) {
-        targetSerial = body != null && body.length >= 4 ? (int) new PacketReader(body).u32() : 1;
-      } else if (body != null && body.length >= 8) {
-        PacketReader reader = new PacketReader(body);
-        serial = (int) reader.u32();
-        targetSerial = (int) reader.u32();
-      } else if (body != null && body.length >= 4) {
-        targetSerial = (int) new PacketReader(body).u32();
-      }
-      overrides.put("Serial", serial);
-      overrides.put("TargetSerial", targetSerial);
-      stateDao.incrementProgressionLevel(characterId, "special_attacks", "USED", 1);
+      SpecialAttackStateService.handle(stateDao, characterId, clientSession, packet, overrides);
       return;
     }
     if ("ContractSystem".equals(systemName)) {
