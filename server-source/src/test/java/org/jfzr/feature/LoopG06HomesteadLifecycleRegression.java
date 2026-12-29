@@ -859,9 +859,212 @@ public final class LoopG06HomesteadLifecycleRegression {
       testInventoryFullRollback(dir, db);
       testFishingHardening(dir, db);
       testBridgeCapacityTabAndMultiStack(dir);
+      testSlotUnlockAccelerationAndMultiSlot(dir, db);
+    }
+    testOfflineMaturityReopen(dir, dbFile, props);
+    try (Database _noop = null) {
       System.out.println("LoopG06HomesteadLifecycleRegression PASS assertions=" + passed);
     } finally {
       deleteTree(dir);
+    }
+  }
+
+  private static void testSlotUnlockAccelerationAndMultiSlot(Path dir, Database db)
+      throws Exception {
+    TestClock clock = new TestClock();
+    Phase9Endgame game = new Phase9Endgame(db, 1, dir.toString(), clock);
+    int matTab = InventoryTabIndex.of("MATERIAL_TAB");
+    int consumeTab = InventoryTabIndex.of("CONSUME_TAB");
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement()) {
+      st.executeUpdate("DELETE FROM character_inventory WHERE character_id=1");
+      st.executeUpdate("DELETE FROM p9_garden WHERE owner=1");
+    }
+
+    // 1. Normalized catalog cache key & slot limits from PlantInfo_CN.xml
+    var limits = Phase9Plants.slotLimits(dir.toString());
+    check(limits.freeSlots() == 1 && limits.premiumSlots() == 2, "slot limits parsed from XML");
+    check(
+        Phase9Plants.catalog(dir.toString()) == Phase9Plants.catalog(dir.resolve(".").toString()),
+        "Phase9Plants.catalog normalizes root path key");
+
+    // 2. Slot unlock persistence, strict locked-slot rejection, and clarified sow semantics
+    check(
+        Phase9HomesteadActivities.unlockedSlots(game) == Phase9HomesteadActivities.MAX_GARDEN_SLOTS,
+        "uninitialized character defaults to legacy MAX_GARDEN_SLOTS");
+    check(Phase9HomesteadActivities.initGardenSlots(game) == 1, "initGardenSlots starts at FreeSlotMaxCount=1");
+    check(Phase9HomesteadActivities.unlockedSlots(game) == 1, "unlockedSlots reads persisted 1");
+    insertInv(db, 1, matTab, 0, "Plant_Seed_Plant_Low_Herb", 2);
+    long goldBeforeLocked = scalar(db, "SELECT gold FROM game_character WHERE id=1");
+    rejects(() -> game.sow("Plant_Low_Herb", 1), "sow rejects locked slot 1");
+    rejects(
+        () -> Phase9HomesteadActivities.sowWithSeed(game, "Plant_Low_Herb", 1, "Plant_Seed_Plant_Low_Herb"),
+        "sowWithSeed rejects locked slot 1");
+    check(scalar(db, "SELECT gold FROM game_character WHERE id=1") == goldBeforeLocked, "locked sow preserves gold");
+    check(
+        scalar(db, "SELECT stack_count FROM character_inventory WHERE character_id=1 AND item_id='Plant_Seed_Plant_Low_Herb'")
+            == 2,
+        "locked sowWithSeed preserves seed");
+
+    rejects(() -> Phase9HomesteadActivities.unlockGardenSlot(game, 0), "cannot re-unlock slot 0");
+    rejects(() -> Phase9HomesteadActivities.unlockGardenSlot(game, 2), "cannot skip slot 1");
+    rejects(() -> Phase9HomesteadActivities.unlockGardenSlot(game, -1), "reject negative unlock slot");
+    rejects(() -> Phase9HomesteadActivities.unlockGardenSlot(game, 6), "reject out-of-bounds unlock slot");
+    check(Phase9HomesteadActivities.unlockGardenSlot(game, 1) == 2, "unlock slot 1 -> 2 unlocked slots");
+    check(Phase9HomesteadActivities.unlockedSlots(game) == 2, "unlockedSlots reflects 2");
+    check(Phase9HomesteadActivities.initGardenSlots(game) == 2, "initGardenSlots does not downgrade unlocked count");
+
+    // Default sow is gold-only compatibility path and does not silently consume inventory seed
+    game.sow("Plant_Low_Herb", 0);
+    check(
+        scalar(db, "SELECT stack_count FROM character_inventory WHERE character_id=1 AND item_id='Plant_Seed_Plant_Low_Herb'")
+            == 2,
+        "default sow does not silently consume seed");
+    // Strict sowWithSeed in newly unlocked slot 1 consumes seed + gold
+    Phase9HomesteadActivities.sowWithSeed(game, "Plant_Low_Herb", 1, "Plant_Seed_Plant_Low_Herb");
+    check(
+        scalar(db, "SELECT stack_count FROM character_inventory WHERE character_id=1 AND item_id='Plant_Seed_Plant_Low_Herb'")
+            == 1,
+        "sowWithSeed consumes 1 seed in unlocked slot 1");
+
+    // 3. Same-species multi-slot presentation (summon + summonSlot + isolated dismissal)
+    PlantPresentation.summon(game, "Plant_Low_Herb");
+    check(game.plantView.displayedSlot() == 0, "summon selects lowest owned slot when same species in 0 and 1");
+    PlantPresentation.summonSlot(game, 1);
+    check(game.plantView.displayedSlot() == 1, "summonSlot switches display to slot 1");
+    rejects(() -> PlantPresentation.summonSlot(game, 4), "summonSlot rejects empty slot");
+    rejects(() -> PlantPresentation.summonSlot(game, -1), "summonSlot rejects negative slot");
+    rejects(() -> PlantPresentation.summonSlot(game, 6), "summonSlot rejects out-of-bounds slot");
+    game.uproot(1);
+    check(game.plantView.displayedSlot() == -1, "uproot dismisses displayed slot 1");
+    check(game.activeGardenSlots().size() == 1 && game.activeGardenSlots().getFirst().slot() == 0,
+        "uprooting slot 1 keeps slot 0 intact");
+    PlantPresentation.summon(game, "Plant_Low_Herb");
+    check(game.plantView.displayedSlot() == 0, "summon displays remaining slot 0");
+    game.sow("Plant_Low_Herb", 1);
+    game.uproot(1);
+    check(game.plantView.displayedSlot() == 0, "uprooting non-displayed slot 1 preserves displayed slot 0");
+
+    // 4. Growth acceleration (15s per food, atomic deduction, clamp to now, mature rejection)
+    insertInv(db, 1, consumeTab, 0, "CN_ACBindCash_Plant_Food_01", 5);
+    insertInv(db, 1, consumeTab, 1, "Consume_HP_Potion", 2);
+    long readyBefore = scalar(db, "SELECT ready FROM p9_garden WHERE owner=1 AND slot=0");
+    rejects(
+        () -> Phase9HomesteadActivities.accelerateGrowth(game, 0, "CN_ACBindCash_Plant_Food_01", 0),
+        "accelerateGrowth rejects count=0");
+    rejects(
+        () -> Phase9HomesteadActivities.accelerateGrowth(game, 0, "Consume_HP_Potion", 1),
+        "accelerateGrowth rejects non-food item");
+    rejects(
+        () -> Phase9HomesteadActivities.accelerateGrowth(game, 1, "CN_ACBindCash_Plant_Food_01", 1),
+        "accelerateGrowth rejects empty slot");
+    rejects(
+        () -> Phase9HomesteadActivities.accelerateGrowth(game, 0, "CN_ACBindCash_Plant_Food_01", 10),
+        "accelerateGrowth rejects insufficient food");
+    check(
+        scalar(db, "SELECT ready FROM p9_garden WHERE owner=1 AND slot=0") == readyBefore,
+        "failed accelerateGrowth rolls back ready time");
+    check(
+        scalar(db, "SELECT stack_count FROM character_inventory WHERE character_id=1 AND item_id='CN_ACBindCash_Plant_Food_01'")
+            == 5,
+        "failed accelerateGrowth preserves food stack");
+
+    long readyAfter2 =
+        Phase9HomesteadActivities.accelerateGrowth(game, 0, "CN_ACBindCash_Plant_Food_01", 2);
+    check(readyAfter2 == readyBefore - 30L, "2 plant foods reduce ready by 30s");
+    check(
+        scalar(db, "SELECT stack_count FROM character_inventory WHERE character_id=1 AND item_id='CN_ACBindCash_Plant_Food_01'")
+            == 3,
+        "food stack decremented by 2");
+    clock.sec += 80;
+    rejects(() -> game.harvest(0), "still immature with 10s remaining");
+    long readyClamped =
+        Phase9HomesteadActivities.accelerateGrowth(game, 0, "CN_ACBindCash_Plant_Food_01", 1);
+    check(readyClamped == clock.sec, "accelerateGrowth clamps ready to ctx.now()");
+    check(
+        scalar(db, "SELECT stack_count FROM character_inventory WHERE character_id=1 AND item_id='CN_ACBindCash_Plant_Food_01'")
+            == 2,
+        "clamped acceleration consumed 1 food");
+    rejects(
+        () -> Phase9HomesteadActivities.accelerateGrowth(game, 0, "CN_ACBindCash_Plant_Food_01", 1),
+        "accelerateGrowth rejects already-mature plant");
+    check(
+        scalar(db, "SELECT stack_count FROM character_inventory WHERE character_id=1 AND item_id='CN_ACBindCash_Plant_Food_01'")
+            == 2,
+        "mature acceleration rejection preserves food");
+
+    // 5. Concurrent multi-threaded harvest: strictly idempotent (1 of 8 succeeds)
+    long goldBeforeConc = scalar(db, "SELECT gold FROM game_character WHERE id=1");
+    long essenceBeforeConc = game.count("P9_Essence");
+    long rewardBeforeConc = game.count("Plant_Harvest_Plant_Low_Herb");
+    long traitsBeforeConc =
+        scalar(db, "SELECT coalesce(sum(v),0) FROM p9_traits WHERE owner=1 AND k='harvests'");
+    int threads = 8;
+    CyclicBarrier barrier = new CyclicBarrier(threads);
+    AtomicInteger okCount = new AtomicInteger();
+    AtomicInteger rejectCount = new AtomicInteger();
+    try (ExecutorService pool = Executors.newFixedThreadPool(threads)) {
+      List<Future<?>> futures = new ArrayList<>();
+      for (int i = 0; i < threads; i++) {
+        futures.add(
+            pool.submit(
+                () -> {
+                  try {
+                    barrier.await();
+                    game.harvest(0);
+                    okCount.incrementAndGet();
+                  } catch (IllegalArgumentException expected) {
+                    rejectCount.incrementAndGet();
+                  } catch (Exception ex) {
+                    throw new RuntimeException(ex);
+                  }
+                }));
+      }
+      for (Future<?> f : futures) {
+        f.get();
+      }
+    }
+    check(okCount.get() == 1 && rejectCount.get() == threads - 1, "concurrent harvest strictly idempotent");
+    check(scalar(db, "SELECT gold FROM game_character WHERE id=1") == goldBeforeConc + 20, "concurrent harvest gold once");
+    check(game.count("P9_Essence") == essenceBeforeConc + 1, "concurrent harvest essence once");
+    check(game.count("Plant_Harvest_Plant_Low_Herb") == rewardBeforeConc + 1, "concurrent harvest reward once");
+    check(
+        scalar(db, "SELECT coalesce(sum(v),0) FROM p9_traits WHERE owner=1 AND k='harvests'")
+            == traitsBeforeConc + 1,
+        "concurrent harvest trait once");
+    check(game.plantView.displayedSlot() == -1, "harvest dismisses displayed slot 0");
+
+    // 6. Seed an immature plant for offline reopen maturity check
+    game.sow("Plant_Low_Herb", 1);
+    check(
+        Phase9HomesteadActivities.activeSlotStatuses(game).getFirst().remainingSeconds() == 120L,
+        "plant seeded before DB close");
+  }
+
+  private static void testOfflineMaturityReopen(Path dir, Path dbFile, Properties props)
+      throws Exception {
+    TestClock offlineClock = new TestClock();
+    offlineClock.sec += 80 + 120;
+    try (Database reopened = new Database(dbFile.toString(), SoloBalance.from(props))) {
+      Phase9Endgame game = new Phase9Endgame(reopened, 1, dir.toString(), offlineClock);
+      check(
+          Phase9HomesteadActivities.unlockedSlots(game) == 2,
+          "unlockedSlots persisted across DB reopen");
+      var statuses = Phase9HomesteadActivities.activeSlotStatuses(game);
+      check(
+          statuses.size() == 1
+              && statuses.getFirst().slot() == 1
+              && statuses.getFirst().mature()
+              && statuses.getFirst().stage() == Phase9Plants.GrowthStage.MATURE
+              && statuses.getFirst().remainingSeconds() == 0L,
+          "plant matured offline across DB reopen");
+      long rewardBefore = game.count("Plant_Harvest_Plant_Low_Herb");
+      game.harvest(1);
+      rejects(() -> game.harvest(1), "offline mature plant cannot be harvested twice");
+      check(
+          game.count("Plant_Harvest_Plant_Low_Herb") == rewardBefore + 1,
+          "offline harvest granted reward once");
+      check(game.activeGardenSlots().isEmpty(), "garden empty after offline harvest");
     }
   }
 }

@@ -12,8 +12,16 @@ import org.jfzr.physics.ServerPhysicsWorld;
 
 final class Phase9HomesteadActivities {
   static final int MAX_GARDEN_SLOTS = 6;
+  static final long PLANT_FOOD_ACCELERATE_SECONDS = 15L;
   static final long FISHING_MIN_SECONDS = 3L;
   static final long FISHING_MAX_SECONDS = 20L;
+
+  private static final String GARDEN_SLOTS_DDL =
+      "CREATE TABLE IF NOT EXISTS p9_garden_slots("
+          + "owner INTEGER PRIMARY KEY,"
+          + "unlocked_slots INTEGER NOT NULL CHECK(unlocked_slots>=1 AND unlocked_slots<="
+          + MAX_GARDEN_SLOTS
+          + "))";
 
   record FishLoot(String itemId, String tabCode, String grade, int weight, int minGold, int maxGold) {}
 
@@ -209,6 +217,107 @@ final class Phase9HomesteadActivities {
     return HomesteadFishingCatalog.listCodex(ctx);
   }
 
+  private static void ensureGardenSlotsTable(Connection connection) throws SQLException {
+    try (Statement st = connection.createStatement()) {
+      st.execute(GARDEN_SLOTS_DDL);
+    }
+  }
+
+  private static Integer queryExplicitUnlockedSlots(Connection connection, long owner)
+      throws SQLException {
+    if (one(
+            connection,
+            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='p9_garden_slots'")
+        == 0) {
+      return null;
+    }
+    try (PreparedStatement ps =
+        connection.prepareStatement(
+            "SELECT unlocked_slots FROM p9_garden_slots WHERE owner=?")) {
+      ps.setLong(1, owner);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : null;
+      }
+    }
+  }
+
+  private static void validateSlotUnlocked(Connection connection, long owner, int slot)
+      throws SQLException {
+    Integer explicit = queryExplicitUnlockedSlots(connection, owner);
+    if (explicit != null) {
+      Phase9Endgame.require(explicit >= 1 && explicit <= MAX_GARDEN_SLOTS && slot < explicit);
+    }
+  }
+
+  private static boolean isPlantFoodItem(String foodItemId) {
+    if (foodItemId == null || foodItemId.isBlank()) {
+      return false;
+    }
+    String lower = foodItemId.toLowerCase(Locale.ROOT);
+    int plantPos = lower.indexOf("plant");
+    return plantPos >= 0 && lower.indexOf("food", plantPos + 5) >= 0;
+  }
+
+  static int unlockedSlots(Phase9Endgame ctx) throws Exception {
+    return ctx.read(
+        connection -> {
+          Integer explicit = queryExplicitUnlockedSlots(connection, ctx.who);
+          return explicit == null ? MAX_GARDEN_SLOTS : explicit;
+        });
+  }
+
+  static int initGardenSlots(Phase9Endgame ctx) throws Exception {
+    return initGardenSlots(ctx, false);
+  }
+
+  static int initGardenSlots(Phase9Endgame ctx, boolean includePremium) throws Exception {
+    Phase9Plants.GardenSlotLimits limits = Phase9Plants.slotLimits(ctx.root);
+    int configured =
+        includePremium
+            ? Math.addExact(limits.freeSlots(), limits.premiumSlots())
+            : limits.freeSlots();
+    int baseline = Math.min(MAX_GARDEN_SLOTS, Math.max(1, configured));
+    synchronized (ownerLock(ctx.who)) {
+      return ctx.write(
+          connection -> {
+            ensureGardenSlotsTable(connection);
+            exec(
+                connection,
+                "INSERT OR IGNORE INTO p9_garden_slots(owner,unlocked_slots) VALUES(?,?)",
+                ctx.who,
+                baseline);
+            return (int)
+                one(
+                    connection,
+                    "SELECT unlocked_slots FROM p9_garden_slots WHERE owner=?",
+                    ctx.who);
+          });
+    }
+  }
+
+  static int unlockGardenSlot(Phase9Endgame ctx, int slotIndex) throws Exception {
+    Phase9Endgame.require(slotIndex >= 0 && slotIndex < MAX_GARDEN_SLOTS);
+    Phase9Plants.GardenSlotLimits limits = Phase9Plants.slotLimits(ctx.root);
+    int defaultBaseline = Math.min(MAX_GARDEN_SLOTS, Math.max(1, limits.freeSlots()));
+    synchronized (ownerLock(ctx.who)) {
+      return ctx.write(
+          connection -> {
+            ensureGardenSlotsTable(connection);
+            Integer explicit = queryExplicitUnlockedSlots(connection, ctx.who);
+            int currentUnlocked = explicit == null ? defaultBaseline : explicit;
+            Phase9Endgame.require(slotIndex == currentUnlocked);
+            int nextUnlocked = slotIndex + 1;
+            exec(
+                connection,
+                "INSERT INTO p9_garden_slots(owner,unlocked_slots) VALUES(?,?)"
+                    + " ON CONFLICT(owner) DO UPDATE SET unlocked_slots=excluded.unlocked_slots",
+                ctx.who,
+                nextUnlocked);
+            return nextUnlocked;
+          });
+    }
+  }
+
   static void sow(Phase9Endgame ctx, String id) throws Exception {
     sow(ctx, id, 0);
   }
@@ -220,6 +329,7 @@ final class Phase9HomesteadActivities {
     synchronized (ownerLock(ctx.who)) {
       ctx.write(
           connection -> {
+            validateSlotUnlocked(connection, ctx.who, slot);
             Phase9Endgame.require(
                 exec(
                         connection,
@@ -229,7 +339,6 @@ final class Phase9HomesteadActivities {
                         spec.id(),
                         Math.addExact(ctx.now(), spec.growthSeconds()))
                     == 1);
-            HomesteadInventoryBridge.consumeAnySeed(connection, ctx.who, spec.id(), spec.seedItem());
             ctx.gold(connection, -spec.seedCost());
             return true;
           });
@@ -247,6 +356,7 @@ final class Phase9HomesteadActivities {
     synchronized (ownerLock(ctx.who)) {
       ctx.write(
           connection -> {
+            validateSlotUnlocked(connection, ctx.who, slot);
             Phase9Endgame.require(
                 HomesteadInventoryBridge.consumeItemById(connection, ctx.who, seedItemId, 1));
             Phase9Endgame.require(
@@ -260,6 +370,38 @@ final class Phase9HomesteadActivities {
                     == 1);
             ctx.gold(connection, -spec.seedCost());
             return true;
+          });
+    }
+  }
+
+  static long accelerateGrowth(Phase9Endgame ctx, int slot, String foodItemId, int count)
+      throws Exception {
+    Phase9Endgame.require(slot >= 0 && slot < MAX_GARDEN_SLOTS);
+    Phase9Endgame.require(count > 0);
+    Phase9Endgame.require(isPlantFoodItem(foodItemId));
+    long reductionSeconds = Math.multiplyExact((long) count, PLANT_FOOD_ACCELERATE_SECONDS);
+    synchronized (ownerLock(ctx.who)) {
+      return ctx.write(
+          connection -> {
+            long now = ctx.now();
+            Phase9Endgame.require(
+                exec(
+                        connection,
+                        "UPDATE p9_garden SET ready=max(?,ready-?) WHERE owner=? AND slot=? AND"
+                            + " ready>?",
+                        now,
+                        reductionSeconds,
+                        ctx.who,
+                        slot,
+                        now)
+                    == 1);
+            Phase9Endgame.require(
+                HomesteadInventoryBridge.consumeItemById(connection, ctx.who, foodItemId, count));
+            return one(
+                connection,
+                "SELECT ready FROM p9_garden WHERE owner=? AND slot=?",
+                ctx.who,
+                slot);
           });
     }
   }
