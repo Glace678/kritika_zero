@@ -272,10 +272,35 @@ final class CharacterLifecycle {
       if (other != clientSession
           && currentAccount.equals(other.account())
           && other.characterId() == deletedCharacterId) {
-        SessionGatewayRouter.unbindActiveCharacter(game, other);
-        other.revoke();
-        GameHandler.closeChannelQuietly(other);
+        evictDeletedCharacterSession(game, other, deletedCharacterId);
       }
+    }
+  }
+
+  private static void evictDeletedCharacterSession(
+      GameHandler game, Session other, long deletedCharacterId) {
+    other.revoke();
+    Runnable evict =
+        () -> {
+          if (other.characterId() == deletedCharacterId) {
+            SessionGatewayRouter.unbindActiveCharacter(game, other);
+          }
+          GameHandler.closeChannelQuietly(other);
+        };
+    var channel = other.channel();
+    if (channel == null || !channel.isRegistered() || channel.eventLoop() == null) {
+      evict.run();
+      return;
+    }
+    var loop = channel.eventLoop();
+    if (loop.inEventLoop()) {
+      evict.run();
+      return;
+    }
+    try {
+      loop.execute(evict);
+    } catch (java.util.concurrent.RejectedExecutionException closing) {
+      evict.run();
     }
   }
 

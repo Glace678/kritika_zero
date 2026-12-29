@@ -519,13 +519,10 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
       this.activeGameSessions.remove(session.account(), session);
     }
     boolean owned = this.ctx.sessions().releaseAccountOwnership(session);
-    if (owned) {
-      cleanupOnlineModesOnDisconnect(session);
-    }
     SessionGatewayRouter.onDisconnect(this, session, owned);
   }
 
-  private void cleanupOnlineModesOnDisconnect(Session session) {
+  void cleanupOnlineModesOnDisconnect(Session session) {
     if (session == null || session.characterId() <= 0 || this.ctx == null || this.ctx.database() == null) {
       return;
     }

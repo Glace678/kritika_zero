@@ -5,12 +5,27 @@
 
 package org.jfzr.session;
 
+import io.netty.bootstrap.Bootstrap;
+import io.netty.bootstrap.ServerBootstrap;
+import io.netty.channel.Channel;
+import io.netty.channel.ChannelInboundHandlerAdapter;
+import io.netty.channel.ChannelInitializer;
+import io.netty.channel.MultiThreadIoEventLoopGroup;
+import io.netty.channel.local.LocalAddress;
+import io.netty.channel.local.LocalChannel;
+import io.netty.channel.local.LocalIoHandler;
+import io.netty.channel.local.LocalServerChannel;
+import java.lang.reflect.Field;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.jfzr.data.dao.StageLicenseDao;
 import org.jfzr.game.SessionSelectionSync;
 import org.jfzr.protocol.LoadingGate;
+import org.jfzr.world.stage.StageGraph;
+import org.jfzr.world.stage.StageWaveRuntime;
 
 public final class CharacterSwitchStateIsolationRegression {
   private static int checks;
@@ -203,11 +218,93 @@ public final class CharacterSwitchStateIsolationRegression {
     assertDungeonReset(session, "repeat53506WhenAlreadyDeselected");
   }
 
-  public static void main(String[] args) {
+  @SuppressWarnings("unchecked")
+  private static void putPendingWave(
+      StageWaveRuntime waves, StageGraph.Key key, ScheduledFuture<?> future) {
+    try {
+      Field field = StageWaveRuntime.class.getDeclaredField("pending");
+      field.setAccessible(true);
+      ((Map<StageGraph.Key, ScheduledFuture<?>>) field.get(waves)).put(key, future);
+    } catch (ReflectiveOperationException failure) {
+      throw new AssertionError("Failed to seed pending wave task", failure);
+    }
+  }
+
+  private static void ownerEventLoopSwitchRetiresWaves() throws Exception {
+    var worker = new MultiThreadIoEventLoopGroup(1, LocalIoHandler.newFactory());
+    var accepting = new MultiThreadIoEventLoopGroup(1, LocalIoHandler.newFactory());
+    var addr = new LocalAddress("char-switch-wave-retire");
+    Channel listener = null;
+    Channel ch = null;
+    try {
+      listener =
+          new ServerBootstrap()
+              .group(accepting)
+              .channel(LocalServerChannel.class)
+              .childHandler(
+                  new ChannelInitializer<LocalChannel>() {
+                    @Override
+                    protected void initChannel(LocalChannel child) {
+                      child.pipeline().addLast(new ChannelInboundHandlerAdapter());
+                    }
+                  })
+              .bind(addr)
+              .syncUninterruptibly()
+              .channel();
+      ch =
+          new Bootstrap()
+              .group(worker)
+              .channel(LocalChannel.class)
+              .handler(new ChannelInboundHandlerAdapter())
+              .connect(addr)
+              .syncUninterruptibly()
+              .channel();
+
+      Session session = new Session("char-switch-wave", ch, Stage.GAME);
+      session.account("switch-tester");
+      Channel ownerCh = ch;
+      ownerCh
+          .eventLoop()
+          .submit(
+              () -> {
+                session.characterId(101);
+                StageRoom roomA = session.stageRoom();
+                ScheduledFuture<?> waveA =
+                    ownerCh.eventLoop().schedule(() -> {}, 60, TimeUnit.SECONDS);
+                putPendingWave(roomA.waves(), new StageGraph.Key(1, 1), waveA);
+
+                session.characterId(202);
+                check(session.stageRoom() != roomA, "owner-loop switch rotates StageRoom");
+                check(waveA.isCancelled(), "owner-loop switch cancels pending wave task");
+
+                StageRoom roomB = session.stageRoom();
+                ScheduledFuture<?> waveB =
+                    ownerCh.eventLoop().schedule(() -> {}, 60, TimeUnit.SECONDS);
+                putPendingWave(roomB.waves(), new StageGraph.Key(2, 1), waveB);
+
+                SessionSelectionSync.reset(session);
+                check(session.stageRoom() != roomB, "owner-loop reset rotates StageRoom");
+                check(waveB.isCancelled(), "owner-loop reset cancels pending wave task");
+              })
+          .syncUninterruptibly();
+    } finally {
+      if (ch != null) {
+        ch.close().syncUninterruptibly();
+      }
+      if (listener != null) {
+        listener.close().syncUninterruptibly();
+      }
+      worker.shutdownGracefully(0, 5, TimeUnit.SECONDS).syncUninterruptibly();
+      accepting.shutdownGracefully(0, 5, TimeUnit.SECONDS).syncUninterruptibly();
+    }
+  }
+
+  public static void main(String[] args) throws Exception {
     directSwitchWithout53506();
     listPlayersWithout53506ThenSelect();
     sameCharacterIdIsIdempotent();
     standard53506ResetPreserved();
+    ownerEventLoopSwitchRetiresWaves();
     System.out.println("CharacterSwitchStateIsolationRegression: " + checks + " checks passed");
   }
 }
