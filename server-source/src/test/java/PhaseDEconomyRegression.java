@@ -32,6 +32,10 @@ public final class PhaseDEconomyRegression {
     Path dbPath = dir.resolve("test.db");
     try (Database db = new Database(dbPath.toString(), SoloBalance.VANILLA)) {
       initSchema(db);
+      if (args.length == 1 && args[0].startsWith("--ordinary-storage-")) {
+        OrdinaryEconomyStorageRegression.run(db, args[0].substring("--ordinary-storage-".length()));
+        return;
+      }
       if (args.length == 1 && args[0].startsWith("--listing-")) {
         AuctionExpiryAndPriceRegression.run(db, args[0]);
         return;

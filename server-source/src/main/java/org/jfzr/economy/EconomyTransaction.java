@@ -66,6 +66,9 @@ final class EconomyTransaction {
         throw new SQLException("Wallet not updated");
       }
     }
+    if (wallet(connection, owner) != next) {
+      throw new SQLException("Gold wallet update did not persist exactly");
+    }
     return next;
   }
 
