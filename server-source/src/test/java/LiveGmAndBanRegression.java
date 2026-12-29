@@ -113,7 +113,7 @@ public final class LiveGmAndBanRegression {
         String charRb = verifyCharacterEdit(db, adminClient, base, aCookie, csrf);
         verifyCharacterRollback(db, adminClient, base, aCookie, csrf, charRb);
 
-        verifyMailLifecycle(adminClient, base, aCookie, csrf);
+        verifyMailLifecycle(db, adminClient, base, aCookie, csrf);
         verifyMuteAndBroadcast(db, adminClient, base, aCookie, csrf);
         verifyTemporaryBanLifecycle(db, adminClient, base, aCookie, csrf);
         verifyAutomaticSuspension(db, sessions);
@@ -180,6 +180,12 @@ public final class LiveGmAndBanRegression {
               + "VALUES(20,2,0,'HeroB',20,2,300,1000)");
       AdminSupport.update(
           connection, "INSERT INTO character_vip(character_id,vip_step) VALUES(10,2)");
+      AdminSupport.update(
+          connection,
+          "CREATE TABLE IF NOT EXISTS ItemInfo("
+              + "row_id INTEGER PRIMARY KEY AUTOINCREMENT, Id TEXT UNIQUE NOT NULL)");
+      AdminSupport.update(
+          connection, "INSERT OR IGNORE INTO ItemInfo(Id) VALUES('Event_Bind_EnhanceStone')");
     }
   }
 
@@ -330,9 +336,57 @@ public final class LiveGmAndBanRegression {
     }
   }
 
+  private static long countRowsIfTableExists(Database db, String table) throws Exception {
+    try (var conn = db.open()) {
+      if (AdminSupport.scalar(
+              conn, "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?", table)
+          == 0) {
+        return 0L;
+      }
+      return AdminSupport.scalar(conn, "SELECT COUNT(*) FROM " + table);
+    }
+  }
+
+  private static String auditRollbackToken(Database db, long auditId) throws Exception {
+    try (var conn = db.open()) {
+      var found =
+          AdminSupport.rows(
+              conn, "SELECT rollback_token FROM p9_admin_audit_log WHERE id=?", auditId);
+      return found.isEmpty() ? null : String.valueOf(found.getFirst().get("rollback_token"));
+    }
+  }
+
   private static void verifyMailLifecycle(
-      HttpClient adminClient, String base, String aCookie, String csrf) throws Exception {
-    // 6. Live GM mail send (single & broadcast all) + recall
+      Database db, HttpClient adminClient, String base, String aCookie, String csrf)
+      throws Exception {
+    // 6. Live GM mail send (catalog validation, single & broadcast, caps) + single & batch recall
+    long mailBeforeBad = countRowsIfTableExists(db, "track2_mail");
+    long auditBeforeBad = countRowsIfTableExists(db, "p9_admin_audit_log");
+    var badItemRes =
+        post(
+            adminClient,
+            base + "/api/gm",
+            aCookie,
+            csrf,
+            form(
+                "action",
+                "send_mail",
+                "owner",
+                "10",
+                "title",
+                "非法道具",
+                "gold",
+                "100",
+                "item",
+                "NON_EXISTENT_TYPO_ITEM_999",
+                "qty",
+                "1"));
+    ok(badItemRes.statusCode() == 400, "unknown item rejected 400 got=" + badItemRes.statusCode());
+    ok(
+        countRowsIfTableExists(db, "track2_mail") == mailBeforeBad
+            && countRowsIfTableExists(db, "p9_admin_audit_log") == auditBeforeBad,
+        "unknown item writes zero mail and audit rows");
+
     var mailRes =
         post(
             adminClient,
@@ -357,6 +411,15 @@ public final class LiveGmAndBanRegression {
     ok(
         mailRes.statusCode() == 200 && mailRes.body().contains("\"sentCount\":1"),
         "single mail sent");
+    String singleBatchId = extractJsonString(mailRes.body(), "batchId");
+    long singleAuditId = extractJsonLong(mailRes.body(), "auditId");
+    ok(
+        singleBatchId != null && singleBatchId.startsWith("mail_batch_"),
+        "single mail returns batchId");
+    ok(
+        singleBatchId.equals(auditRollbackToken(db, singleAuditId)),
+        "single mail audit rollback_token equals batchId");
+
     var mailView = get(adminClient, base + "/api/view?view=mail&owner=10", aCookie);
     ok(
         mailView.statusCode() == 200 && mailView.body().contains("Event_Bind_EnhanceStone"),
@@ -369,7 +432,7 @@ public final class LiveGmAndBanRegression {
             aCookie,
             csrf,
             form("action", "recall_mail", "mail_id", Long.toString(mailId)));
-    ok(recallRes.statusCode() == 200, "unclaimed mail recalled");
+    ok(recallRes.statusCode() == 200, "unclaimed mail recalled by mail_id");
 
     var allMailRes =
         post(
@@ -381,6 +444,203 @@ public final class LiveGmAndBanRegression {
     ok(
         allMailRes.statusCode() == 200 && allMailRes.body().contains("\"sentCount\":2"),
         "broadcast mail to all 2 chars");
+    String batchId = extractJsonString(allMailRes.body(), "batchId");
+    long allAuditId = extractJsonLong(allMailRes.body(), "auditId");
+    ok(batchId != null && batchId.startsWith("mail_batch_"), "broadcast mail returns batchId");
+    ok(
+        batchId.equals(auditRollbackToken(db, allAuditId)),
+        "broadcast mail audit rollback_token equals batchId");
+
+    // Mark HeroA (owner=10) mail as claimed; batch recall must only delete HeroB's unclaimed mail
+    long batchMilestone = -Long.parseLong(batchId.substring("mail_batch_".length()));
+    try (var conn = db.open()) {
+      int marked =
+          AdminSupport.update(
+              conn,
+              "UPDATE track2_mail SET claimed=1 WHERE milestone=? AND owner=10",
+              batchMilestone);
+      ok(marked == 1, "marked owner=10 broadcast mail as claimed");
+    }
+
+    var badBatchRecall =
+        post(
+            adminClient,
+            base + "/api/gm",
+            aCookie,
+            csrf,
+            form("action", "recall_mail", "batch_id", "invalid_batch_0"));
+    ok(badBatchRecall.statusCode() == 400, "malformed batch_id rejected 400");
+
+    var batchRecallRes =
+        post(
+            adminClient,
+            base + "/api/gm",
+            aCookie,
+            csrf,
+            form("action", "recall_mail", "batch_id", batchId));
+    ok(
+        batchRecallRes.statusCode() == 200
+            && extractJsonLong(batchRecallRes.body(), "recalledCount") == 1
+            && batchId.equals(extractJsonString(batchRecallRes.body(), "batchId")),
+        "batch recall recalled 1 unclaimed mail got=" + batchRecallRes.body());
+    try (var conn = db.open()) {
+      ok(
+          AdminSupport.scalar(
+                  conn,
+                  "SELECT deleted FROM track2_mail WHERE milestone=? AND owner=10",
+                  batchMilestone)
+              == 0,
+          "claimed mail not deleted by batch recall");
+      ok(
+          AdminSupport.scalar(
+                  conn,
+                  "SELECT deleted FROM track2_mail WHERE milestone=? AND owner=20",
+                  batchMilestone)
+              == 1,
+          "unclaimed mail deleted by batch recall");
+    }
+
+    var repeatRecallRes =
+        post(
+            adminClient,
+            base + "/api/gm",
+            aCookie,
+            csrf,
+            form("action", "recall_mail", "batch_id", batchId));
+    ok(repeatRecallRes.statusCode() == 400, "repeat batch recall rejected 400");
+
+    verifyMailMissingCatalogAndCaps(db, adminClient, base, aCookie, csrf);
+  }
+
+  private static void verifyMailMissingCatalogAndCaps(
+      Database db, HttpClient adminClient, String base, String aCookie, String csrf)
+      throws Exception {
+    // Missing ItemInfo table must fail-closed for item attachments while still allowing gold-only
+    try (var conn = db.open()) {
+      AdminSupport.update(conn, "ALTER TABLE ItemInfo RENAME TO ItemInfo_bak");
+    }
+    try {
+      long mailBefore = countRowsIfTableExists(db, "track2_mail");
+      long auditBefore = countRowsIfTableExists(db, "p9_admin_audit_log");
+      var noCatalogItemRes =
+          post(
+              adminClient,
+              base + "/api/gm",
+              aCookie,
+              csrf,
+              form(
+                  "action",
+                  "send_mail",
+                  "owner",
+                  "10",
+                  "item",
+                  "Event_Bind_EnhanceStone",
+                  "qty",
+                  "1"));
+      ok(noCatalogItemRes.statusCode() == 400, "missing ItemInfo rejects item attachment 400");
+      ok(
+          countRowsIfTableExists(db, "track2_mail") == mailBefore
+              && countRowsIfTableExists(db, "p9_admin_audit_log") == auditBefore,
+          "missing ItemInfo writes zero mail and audit rows");
+
+      var goldOnlyRes =
+          post(
+              adminClient,
+              base + "/api/gm",
+              aCookie,
+              csrf,
+              form("action", "send_mail", "owner", "10", "gold", "50"));
+      ok(goldOnlyRes.statusCode() == 200, "gold-only mail allowed even without ItemInfo");
+    } finally {
+      try (var conn = db.open()) {
+        AdminSupport.update(conn, "ALTER TABLE ItemInfo_bak RENAME TO ItemInfo");
+      }
+    }
+
+    // Aggregate gold/item caps (11 active chars) and recipient count cap (1001 active chars)
+    try {
+      try (var conn = db.open()) {
+        conn.setAutoCommit(false);
+        for (int i = 1001; i <= 1009; i++) {
+          AdminSupport.update(
+              conn,
+              "INSERT INTO game_character(id,account_id,slot_index,name,level,class_id,exp,gold) "
+                  + "VALUES(?,1,?,'CapChar' || ?,10,1,0,0)",
+              i,
+              i,
+              i);
+        }
+        conn.commit();
+      }
+      long mailBeforeCaps = countRowsIfTableExists(db, "track2_mail");
+      long auditBeforeCaps = countRowsIfTableExists(db, "p9_admin_audit_log");
+
+      var goldCapRes =
+          post(
+              adminClient,
+              base + "/api/gm",
+              aCookie,
+              csrf,
+              form("action", "send_mail", "owner", "0", "gold", "1000000000"));
+      ok(goldCapRes.statusCode() == 400, "aggregate gold cap exceeded returns 400");
+      ok(
+          countRowsIfTableExists(db, "track2_mail") == mailBeforeCaps
+              && countRowsIfTableExists(db, "p9_admin_audit_log") == auditBeforeCaps,
+          "aggregate gold cap rejection writes zero rows");
+
+      var itemCapRes =
+          post(
+              adminClient,
+              base + "/api/gm",
+              aCookie,
+              csrf,
+              form(
+                  "action",
+                  "send_mail",
+                  "owner",
+                  "0",
+                  "gold",
+                  "0",
+                  "item",
+                  "Event_Bind_EnhanceStone",
+                  "qty",
+                  "9999"));
+      ok(itemCapRes.statusCode() == 400, "aggregate item qty cap exceeded returns 400");
+      ok(
+          countRowsIfTableExists(db, "track2_mail") == mailBeforeCaps
+              && countRowsIfTableExists(db, "p9_admin_audit_log") == auditBeforeCaps,
+          "aggregate item qty cap rejection writes zero rows");
+
+      try (var conn = db.open()) {
+        conn.setAutoCommit(false);
+        for (int i = 1010; i <= 2000; i++) {
+          AdminSupport.update(
+              conn,
+              "INSERT INTO game_character(id,account_id,slot_index,name,level,class_id,exp,gold) "
+                  + "VALUES(?,1,?,'CapChar' || ?,10,1,0,0)",
+              i,
+              i,
+              i);
+        }
+        conn.commit();
+      }
+      var recipientCapRes =
+          post(
+              adminClient,
+              base + "/api/gm",
+              aCookie,
+              csrf,
+              form("action", "send_mail", "owner", "0", "gold", "100"));
+      ok(recipientCapRes.statusCode() == 400, "recipient cap >1000 rejected 400");
+      ok(
+          countRowsIfTableExists(db, "track2_mail") == mailBeforeCaps
+              && countRowsIfTableExists(db, "p9_admin_audit_log") == auditBeforeCaps,
+          "recipient cap rejection writes zero rows");
+    } finally {
+      try (var conn = db.open()) {
+        AdminSupport.update(conn, "DELETE FROM game_character WHERE id >= 1001");
+      }
+    }
   }
 
   private static void verifyMuteAndBroadcast(
@@ -782,6 +1042,10 @@ public final class LiveGmAndBanRegression {
         "RSS reported on Windows");
     try (var connection2 = db.open()) {
       ok(FairPlayEnforcementEngine.verifyJournal(connection2), "fairplay evidence chain valid");
+      var verifyAudit =
+          LiveGmOperator.class.getDeclaredMethod("verifyAuditChain", java.sql.Connection.class);
+      verifyAudit.setAccessible(true);
+      ok((Boolean) verifyAudit.invoke(null, connection2), "gm audit chain valid");
     }
     var auditView = get(adminClient, base + "/api/view?view=audit", aCookie);
     ok(
