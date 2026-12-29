@@ -4,6 +4,7 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】改路由或好友权限时补正反两例，以 java -ea P12AllWavesRegression 复查事件和计数。
 
 import io.netty.channel.EventLoopGroup;
+import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.channel.nio.NioEventLoopGroup;
 import io.netty.channel.socket.nio.NioSocketChannel;
 import java.nio.file.Files;
@@ -30,6 +31,7 @@ import org.jfzr.feature.P12InventoryTransformService;
 import org.jfzr.feature.P12ProgressionMiscService;
 import org.jfzr.feature.P12SocialService;
 import org.jfzr.feature.P12WaveRouter;
+import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.OpcodeHash;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
@@ -98,6 +100,7 @@ public final class P12AllWavesRegression {
         Session actor = makeSession(7001, 42001, "AetherTester");
         actor.accountId(42014002L);
         verifyFriendIdentities(directory, actor);
+        verifyMentorSecurity(directory, actor);
         verifyTutorialIdentity(directory, actor);
       } finally {
         P12WaveRouter.shutdownBatchEngine(directory);
@@ -183,6 +186,171 @@ public final class P12AllWavesRegression {
             && ((Number) decBf.get("TargetOidAccount")).longValue() == 998877L
             && "BestPal".equals(decBf.get("TargetAccountId")),
         "0xA682 ResponseAddBestFriend offsets 0/4/12 decoded");
+  }
+
+  private static byte[] wrapNativeEnvelope(int opcode, byte[] payload, int sequence) {
+    byte[] body = java.util.Arrays.copyOf(payload, payload.length + 3);
+    body[payload.length] = (byte) sequence;
+    byte[] frame = FrameCodec.packetBuffer(FrameCodec.HASH_NETSTREAM, opcode, body);
+    int checksum = 0;
+    for (int offset = 0; offset < frame.length - 2; offset++) {
+      checksum ^= Byte.toUnsignedInt(frame[offset]) << 8;
+      for (int bit = 0; bit < Byte.SIZE; bit++) {
+        int poly = (checksum & 0x8000) == 0 ? 0 : 0x8005;
+        checksum = ((checksum << 1) ^ poly) & 0xFFFF;
+      }
+    }
+    body[payload.length + 1] = (byte) (checksum >>> 8);
+    body[payload.length + 2] = (byte) checksum;
+    return body;
+  }
+
+  private static Map<String, Object> dispatchAndDecode(
+      Database database, Session session, int opcode, byte[] body) {
+    List<Packet> sink = new ArrayList<>();
+    check(P12WaveRouter.dispatch(
+            database, P12WaveRouter.batchEngineFor(database), session, new Packet(opcode, body), sink::add),
+        "mentor route dispatched 0x" + Integer.toHexString(opcode));
+    check(sink.size() == 1, "mentor route single reply 0x" + Integer.toHexString(opcode));
+    return P12BinaryWireCodec.decodeReply(P12BinaryWireCodec.route(opcode), sink.get(0).body());
+  }
+
+  private static long queryCount(Database database, String sql) throws Exception {
+    try (Connection conn = database.open();
+        Statement st = conn.createStatement();
+        var rs = st.executeQuery(sql)) {
+      check(rs.next(), "count row present");
+      return rs.getLong(1);
+    }
+  }
+
+  private static void verifyMentorSecurity(Database database, Session actor) throws Exception {
+    try (Connection conn = database.open(); Statement st = conn.createStatement()) {
+      st.execute("INSERT INTO account(id,login,banned) VALUES (1,'MentorOneAcc',0),(998881,'BannedAcc',1)");
+      st.execute("INSERT INTO game_character VALUES "
+          + "(1,1,'MentorOne',70,NULL),(7006,42014002,'AetherAlt',30,NULL),"
+          + "(7007,998879,'DeletedChar',35,'2026-01-01'),(7008,998881,'BannedChar',35,NULL)");
+    }
+    Session mentorOne = makeSession(1, 42000, "MentorOneAcc");
+    Session bestPal = makeSession(7002, 42002, "BestPal");
+    Session aetherAlt = makeSession(7006, 42006, "AetherTester");
+    Session aetherAlly = makeSession(7004, 42004, "AetherAlly");
+
+    Map<String, Object> reg1 = dispatchAndDecode(database, mentorOne, P12FriendMentorService.OP_REGIST_MENTOR, new byte[0]);
+    check(((Number) reg1.get("Result")).intValue() == 0, "char 1 mentor regist ok");
+    long char1RegistId = ((Number) reg1.get("OidRegist")).longValue();
+    check(char1RegistId > 0 && "MentorOne".equals(reg1.get("CharacterName")), "char 1 regist authoritative name");
+
+    byte[] applyChar1 = new PacketWriter().u64(char1RegistId).u64(1L).toByteArray();
+    Map<String, Object> app1 = dispatchAndDecode(database, bestPal, P12FriendMentorService.OP_APPLY_MENTOR, applyChar1);
+    check(((Number) app1.get("Result")).intValue() == 0, "cross-account apply to char 1 ok");
+    long char1ApplyId = ((Number) app1.get("OidApply")).longValue();
+
+    // 1. Unselected session (characterId == 0) rejected on all 11 mentor opcodes; char 1 untouched
+    Session unselected = makeSession(0, 99999, "AetherTester");
+    int[] allMentorOps = {
+      P12FriendMentorService.OP_REGIST_MENTOR, P12FriendMentorService.OP_DELETE_MENTOR,
+      P12FriendMentorService.OP_APPLY_MENTOR, P12FriendMentorService.OP_REPLY_MENTOR,
+      P12FriendMentorService.OP_BREAK_MENTOR, P12FriendMentorService.OP_BREAK_MENTOR_AGREE,
+      P12FriendMentorService.OP_MENTOR_APPLY_LIST, P12FriendMentorService.OP_MENTOR_REGIST_LIST,
+      P12FriendMentorService.OP_MENTOR_BOARD_LIST, P12FriendMentorService.OP_MENTOR_BOARD_POST,
+      P12FriendMentorService.OP_MENTOR_BOARD_REPLY
+    };
+    for (int op : allMentorOps) {
+      byte[] payload = op == P12FriendMentorService.OP_APPLY_MENTOR ? applyChar1
+          : (op == P12FriendMentorService.OP_REPLY_MENTOR ? new PacketWriter().u64(char1ApplyId).toByteArray() : new byte[0]);
+      Map<String, Object> denied = dispatchAndDecode(database, unselected, op, payload);
+      check(((Number) denied.get("Result")).intValue() != 0, "unselected session rejected for 0x" + Integer.toHexString(op));
+    }
+    Session wrongOwner = makeSession(1, 99998, "AetherTester");
+    check(((Number) dispatchAndDecode(database, wrongOwner, P12FriendMentorService.OP_DELETE_MENTOR, new byte[0]).get("Result")).intValue() != 0,
+        "mismatched owner rejected for OP_DELETE_MENTOR");
+    check(queryCount(database, "SELECT COUNT(*) FROM p12_mentor_registration WHERE id=" + char1RegistId + " AND active=1") == 1,
+        "char 1 registration untouched after spoofing");
+    check(queryCount(database, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=" + char1ApplyId + " AND status='PENDING'") == 1,
+        "char 1 binding untouched after spoofing");
+
+    // 2. EmbeddedChannel requires NativeRequestEnvelope
+    EmbeddedChannel channel = new EmbeddedChannel();
+    long allyRegistId;
+    try {
+      Session netAlly = new Session("p12-net-ally", channel, null);
+      netAlly.characterId(7004);
+      netAlly.playerSerial(42004);
+      netAlly.account("AetherAlly");
+      Map<String, Object> bareDenied = dispatchAndDecode(database, netAlly, P12FriendMentorService.OP_REGIST_MENTOR, new byte[0]);
+      check(((Number) bareDenied.get("Result")).intValue() != 0, "bare mentor packet rejected on real channel");
+      check(queryCount(database, "SELECT COUNT(*) FROM p12_mentor_registration WHERE character_id=7004 AND active=1") == 0,
+          "bare packet did not persist registration");
+      byte[] wrapped = wrapNativeEnvelope(P12FriendMentorService.OP_REGIST_MENTOR, new byte[0], 1);
+      Map<String, Object> envOk = dispatchAndDecode(database, netAlly, P12FriendMentorService.OP_REGIST_MENTOR, wrapped);
+      check(((Number) envOk.get("Result")).intValue() == 0, "enveloped mentor packet accepted on real channel");
+      allyRegistId = ((Number) envOk.get("OidRegist")).longValue();
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+
+    // 3. Invalid OP_APPLY_MENTOR payloads rejected without clamping to 1L or fallback registerMentor
+    Map<String, Object> altReg = dispatchAndDecode(database, aetherAlt, P12FriendMentorService.OP_REGIST_MENTOR, new byte[0]);
+    check(((Number) altReg.get("Result")).intValue() == 0, "alt mentor regist ok");
+    long altRegistId = ((Number) altReg.get("OidRegist")).longValue();
+    long regCountBefore = queryCount(database, "SELECT COUNT(*) FROM p12_mentor_registration");
+    long bindCountBefore = queryCount(database, "SELECT COUNT(*) FROM p12_mentor_binding");
+    List<byte[]> badApplies = List.of(
+        new byte[0],
+        new byte[15],
+        new PacketWriter().u64(-1L).u64(7004L).toByteArray(),
+        new PacketWriter().u64(0L).u64(0L).toByteArray(),
+        new PacketWriter().u64(0L).u64(-1L).toByteArray(),
+        new PacketWriter().u64(0L).u64(7001L).toByteArray(),
+        new PacketWriter().u64(0L).u64(99999L).toByteArray(),
+        new PacketWriter().u64(0L).u64(7007L).toByteArray(),
+        new PacketWriter().u64(0L).u64(7008L).toByteArray(),
+        new PacketWriter().u64(altRegistId).u64(7006L).toByteArray(),
+        new PacketWriter().u64(0L).u64(7003L).toByteArray(),
+        new PacketWriter().u64(char1RegistId).u64(7004L).toByteArray());
+    for (byte[] bad : badApplies) {
+      Map<String, Object> denied = dispatchAndDecode(database, actor, P12FriendMentorService.OP_APPLY_MENTOR, bad);
+      check(((Number) denied.get("Result")).intValue() != 0, "invalid OP_APPLY_MENTOR rejected len=" + bad.length);
+    }
+    check(queryCount(database, "SELECT COUNT(*) FROM p12_mentor_registration") == regCountBefore,
+        "invalid OP_APPLY_MENTOR did not insert registration");
+    check(queryCount(database, "SELECT COUNT(*) FROM p12_mentor_binding") == bindCountBefore,
+        "invalid OP_APPLY_MENTOR did not insert binding");
+
+    // 4. Unauthorized / invalid OP_REPLY_MENTOR rejected
+    byte[] replyChar1 = new PacketWriter().u64(char1ApplyId).toByteArray();
+    check(((Number) dispatchAndDecode(database, actor, P12FriendMentorService.OP_REPLY_MENTOR, replyChar1).get("Result")).intValue() != 0,
+        "third-party OP_REPLY_MENTOR rejected");
+    check(((Number) dispatchAndDecode(database, mentorOne, P12FriendMentorService.OP_REPLY_MENTOR, new byte[4]).get("Result")).intValue() != 0,
+        "short OP_REPLY_MENTOR rejected");
+    check(((Number) dispatchAndDecode(database, mentorOne, P12FriendMentorService.OP_REPLY_MENTOR, new PacketWriter().u64(999999L).toByteArray()).get("Result")).intValue() != 0,
+        "missing applyId OP_REPLY_MENTOR rejected");
+    check(queryCount(database, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=" + char1ApplyId + " AND status='PENDING'") == 1,
+        "binding remains PENDING after unauthorized reply");
+    check(((Number) dispatchAndDecode(database, mentorOne, P12FriendMentorService.OP_REPLY_MENTOR, replyChar1).get("Result")).intValue() == 0,
+        "mentor OP_REPLY_MENTOR accept ok");
+    check(((Number) dispatchAndDecode(database, mentorOne, P12FriendMentorService.OP_REPLY_MENTOR, replyChar1).get("Result")).intValue() != 0,
+        "duplicate OP_REPLY_MENTOR rejected");
+
+    // 5. Normal cross-account lifecycle
+    byte[] applyAlly = new PacketWriter().u64(allyRegistId).u64(7004L).toByteArray();
+    Map<String, Object> allyApp = dispatchAndDecode(database, actor, P12FriendMentorService.OP_APPLY_MENTOR, applyAlly);
+    check(((Number) allyApp.get("Result")).intValue() == 0, "valid cross-account OP_APPLY_MENTOR ok");
+    long allyApplyId = ((Number) allyApp.get("OidApply")).longValue();
+    check(((Number) dispatchAndDecode(database, aetherAlly, P12FriendMentorService.OP_REPLY_MENTOR,
+        new PacketWriter().u64(allyApplyId).toByteArray()).get("Result")).intValue() == 0,
+        "mentor reply accept ok");
+    check(((Number) dispatchAndDecode(database, actor, P12FriendMentorService.OP_MENTOR_APPLY_LIST, new byte[0]).get("Result")).intValue() == 0,
+        "OP_MENTOR_APPLY_LIST ok");
+    check(((Number) dispatchAndDecode(database, actor, P12FriendMentorService.OP_BREAK_MENTOR, new byte[0]).get("Result")).intValue() == 0,
+        "OP_BREAK_MENTOR ok");
+    check(queryCount(database, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=" + allyApplyId + " AND status='BROKEN'") == 1,
+        "binding transitioned to BROKEN");
+    check(((Number) dispatchAndDecode(database, aetherAlly, P12FriendMentorService.OP_DELETE_MENTOR, new byte[0]).get("Result")).intValue() == 0,
+        "OP_DELETE_MENTOR ok");
+    check(queryCount(database, "SELECT COUNT(*) FROM p12_mentor_registration WHERE id=" + allyRegistId + " AND active=0") == 1,
+        "registration deactivated after OP_DELETE_MENTOR");
   }
 
   private static void verifyAll482Routes(Database database, Session clientSession) {

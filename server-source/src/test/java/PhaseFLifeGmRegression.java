@@ -180,6 +180,17 @@ public final class PhaseFLifeGmRegression {
         P12FriendMentorService.listIds(
             dao, "SELECT id FROM p12_mentor_registration WHERE active=1 ORDER BY id DESC", 1, 1);
     check(page1.items().size() == 1 && page1.totalCount() == 2 && page1.totalPages() == 2, "real mentor pagination");
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,gold,delete_at) "
+          + "VALUES(3,1,1,'SameAccAlt',1,50,100,NULL),(4,2,1,'DeletedPupil',2,20,100,'2026-01-01')");
+    }
+    rejects(() -> P12FriendMentorService.applyMentor(dao, -1, 1, 2), "negative registId rejected");
+    rejects(() -> P12FriendMentorService.applyMentor(dao, r1, 1, 3), "same-account mentor apply rejected");
+    rejects(() -> P12FriendMentorService.applyMentor(dao, r1, 1, 4), "soft-deleted apprentice rejected");
+    rejects(() -> P12FriendMentorService.applyMentor(dao, r1, 999, 2), "missing mentor rejected");
+    rejects(() -> P12FriendMentorService.applyMentor(dao, r2, 1, 2), "mismatched registId rejected");
+    P12FriendMentorService.breakOrDeleteMentor(dao, 2, true);
+    rejects(() -> P12FriendMentorService.applyMentor(dao, 0, 2, 1), "inactive mentor registration rejected");
     long applyId = P12FriendMentorService.applyMentor(dao, r1, 1, 2);
     check(P12FriendMentorService.replyMentor(dao, 1, applyId, true), "mentor accept binding");
     long mentorGoldBefore = scalar(db, "SELECT gold FROM game_character WHERE id=1");

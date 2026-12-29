@@ -12,13 +12,13 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Instant;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
+import org.jfzr.social.community.CommunityIdentity;
 import org.jfzr.social.community.FriendRequests;
 import org.jfzr.social.community.SocialBody;
 
@@ -126,60 +126,65 @@ public final class P12FriendMentorService {
       Session clientSession,
       Packet packet,
       Map<String, Object> overrides) {
-    if (!handleMentor(stateDao, characterId, clientSession, packet.opcode(), packet, overrides)) {
-      try {
-        Packet decoded = SocialBody.businessPacket(clientSession, packet);
+    try {
+      Packet decoded = SocialBody.businessPacket(clientSession, packet);
+      if (!handleMentor(stateDao, characterId, clientSession, decoded, overrides)) {
         FriendRequests.apply(stateDao, characterId, clientSession, decoded, overrides);
-      } catch (BusinessRejectionException rejected) {
-        SocialBody.reject(packet, overrides);
       }
+    } catch (BusinessRejectionException rejected) {
+      SocialBody.reject(packet, overrides);
     }
+  }
+
+  private static boolean isMentorOpcode(int opcode) {
+    return switch (opcode) {
+      case OP_REGIST_MENTOR, OP_DELETE_MENTOR, OP_APPLY_MENTOR, OP_REPLY_MENTOR,
+          OP_BREAK_MENTOR, OP_BREAK_MENTOR_AGREE, OP_MENTOR_BOARD_POST, OP_MENTOR_BOARD_REPLY,
+          OP_MENTOR_REGIST_LIST, OP_MENTOR_APPLY_LIST, OP_MENTOR_BOARD_LIST -> true;
+      default -> false;
+    };
+  }
+
+  private static CommunityIdentity resolveMentorActor(
+      P12WaveStateDao stateDao, int characterId, Session clientSession) {
+    return stateDao.runAtomic(true, conn -> {
+      CommunityIdentity actor = CommunityIdentity.owner(conn, clientSession);
+      SocialBody.require(characterId == actor.characterId(), "character changed during operation");
+      return actor;
+    });
   }
 
   private static boolean handleMentor(
       P12WaveStateDao stateDao,
       int characterId,
       Session clientSession,
-      int opcode,
       Packet packet,
       Map<String, Object> overrides) {
-    String actor = clientSession.account() == null ? "" : clientSession.account();
-    long oid = Math.max(1L, characterId);
+    int opcode = packet.opcode();
+    if (!isMentorOpcode(opcode)) {
+      return false;
+    }
+    CommunityIdentity actor = resolveMentorActor(stateDao, characterId, clientSession);
+    long oid = actor.characterId();
+    String actorName = actor.name();
     byte[] body = packet.body() == null ? new byte[0] : packet.body();
     if (opcode == OP_REGIST_MENTOR) {
-      long registId = registerMentor(stateDao, oid, actor, 0, "Mentor", actor);
+      long registId = registerMentor(stateDao, oid, actorName, 0, "Mentor", actorName);
       overrides.put("OidRegist", registId);
       overrides.put("OidPlayer", oid);
       overrides.put("ClassType", 1);
-      overrides.put("CharacterName", actor);
+      overrides.put("CharacterName", actorName);
       return true;
     }
     if (opcode == OP_APPLY_MENTOR) {
-      long targetRegist = body.length >= 8 ? Math.max(0L, readLongAt(body, 0)) : 0L;
-      long targetMentor = body.length >= 16 ? Math.max(1L, readLongAt(body, 8)) : 0L;
-      long applyId =
-          targetMentor > 0 && targetMentor != oid
-              ? applyMentor(stateDao, targetRegist, targetMentor, oid)
-              : registerMentor(stateDao, oid, actor, 0, "MentorApply", actor);
-      overrides.put("OidRegist", targetRegist == 0 ? oid : targetRegist);
-      overrides.put("OidApply", applyId);
-      overrides.put("OidPlayer", oid);
-      overrides.put("ClassType", 1);
-      overrides.put("CharacterName", actor);
+      handleMentorApply(stateDao, oid, actorName, body, overrides);
       return true;
     }
     if (opcode == OP_REPLY_MENTOR) {
-      long applyId = body.length >= 8 ? Math.max(0L, readLongAt(body, 0)) : 0L;
-      boolean accept = body.length < 17 || body[16] != 0;
-      replyMentor(stateDao, oid, applyId, accept);
-      overrides.put("OidApply", applyId);
-      overrides.put("OidRegist", oid);
-      overrides.put("RequestType", accept ? 1 : 0);
+      handleMentorReply(stateDao, oid, body, overrides);
       return true;
     }
-    if (opcode == OP_DELETE_MENTOR
-        || opcode == OP_BREAK_MENTOR
-        || opcode == OP_BREAK_MENTOR_AGREE) {
+    if (opcode == OP_DELETE_MENTOR || opcode == OP_BREAK_MENTOR || opcode == OP_BREAK_MENTOR_AGREE) {
       breakOrDeleteMentor(stateDao, oid, opcode == OP_DELETE_MENTOR);
       overrides.put("OidApply", oid);
       overrides.put("OidRegist", oid);
@@ -187,6 +192,34 @@ public final class P12FriendMentorService {
       return true;
     }
     return handleMentorListOrBoard(stateDao, oid, opcode, body, overrides);
+  }
+
+  private static void handleMentorApply(
+      P12WaveStateDao stateDao, long oid, String actorName, byte[] body, Map<String, Object> overrides) {
+    SocialBody.require(body.length >= 16, "mentor_apply_short_body");
+    long targetRegist = readLongAt(body, 0);
+    long targetMentor = readLongAt(body, 8);
+    SocialBody.require(targetRegist >= 0 && targetMentor > 0 && targetMentor != oid, "invalid_mentor_target");
+    long applyId = applyMentor(stateDao, targetRegist, targetMentor, oid);
+    overrides.put("OidRegist", targetRegist == 0 ? oid : targetRegist);
+    overrides.put("OidApply", applyId);
+    overrides.put("OidPlayer", oid);
+    overrides.put("ClassType", 1);
+    overrides.put("CharacterName", actorName);
+  }
+
+  private static void handleMentorReply(
+      P12WaveStateDao stateDao, long oid, byte[] body, Map<String, Object> overrides) {
+    SocialBody.require(body.length >= 8, "mentor_reply_short_body");
+    long applyId = readLongAt(body, 0);
+    SocialBody.require(applyId > 0, "invalid_mentor_apply_id");
+    boolean accept = body.length < 17 || body[16] != 0;
+    if (!replyMentor(stateDao, oid, applyId, accept)) {
+      throw new BusinessRejectionException("mentor_reply_unmatched");
+    }
+    overrides.put("OidApply", applyId);
+    overrides.put("OidRegist", oid);
+    overrides.put("RequestType", accept ? 1 : 0);
   }
 
   private static boolean handleMentorListOrBoard(
@@ -242,13 +275,18 @@ public final class P12FriendMentorService {
 
   public static long applyMentor(
       P12WaveStateDao stateDao, long registId, long mentorId, long apprenticeId) {
-    if (mentorId <= 0 || apprenticeId <= 0 || mentorId == apprenticeId) {
+    if (registId < 0 || mentorId <= 0 || apprenticeId <= 0 || mentorId == apprenticeId) {
       throw new BusinessRejectionException("invalid_mentor_pair");
     }
     return stateDao.runAtomic(
         true,
         conn -> {
           ensureMentorSchema(conn);
+          CommunityIdentity.requireDirectory(conn);
+          long mentorAccountId = activeCharacterAccount(conn, mentorId);
+          long apprenticeAccountId = activeCharacterAccount(conn, apprenticeId);
+          SocialBody.require(mentorAccountId != apprenticeAccountId, "same_account_mentor_apply");
+          requireActiveMentorRegistration(conn, registId, mentorId);
           exec(
               conn,
               "INSERT INTO p12_mentor_binding(regist_id,mentor_id,apprentice_id,status,milestone_points,graduation_claimed,updated_at) "
@@ -259,6 +297,28 @@ public final class P12FriendMentorService {
               Instant.now().getEpochSecond());
           return scalar(conn, "SELECT last_insert_rowid()");
         });
+  }
+
+  private static long activeCharacterAccount(Connection conn, long characterId) throws SQLException {
+    String sql = "SELECT ch.account_id FROM game_character ch JOIN account a ON a.id=ch.account_id "
+        + "WHERE ch.id=? AND ch.delete_at IS NULL AND a.banned=0";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        SocialBody.require(rs.next(), "mentor_character_unavailable");
+        long accountId = rs.getLong(1);
+        SocialBody.require(accountId > 0, "mentor_character_unavailable");
+        return accountId;
+      }
+    }
+  }
+
+  private static void requireActiveMentorRegistration(
+      Connection conn, long registId, long mentorId) throws SQLException {
+    long matched = registId > 0
+        ? scalar(conn, "SELECT COUNT(*) FROM p12_mentor_registration WHERE id=? AND character_id=? AND active=1", registId, mentorId)
+        : scalar(conn, "SELECT COUNT(*) FROM p12_mentor_registration WHERE character_id=? AND active=1", mentorId);
+    SocialBody.require(matched > 0, "inactive_mentor_registration");
   }
 
   public static boolean replyMentor(
