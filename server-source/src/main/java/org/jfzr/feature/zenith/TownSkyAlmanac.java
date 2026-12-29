@@ -16,13 +16,30 @@ public final class TownSkyAlmanac {
 
   private TownSkyAlmanac() {}
 
+  /**
+   * Exports almanac samples starting at 00:00:00 UTC of {@code utcDate}.
+   *
+   * @param utcDate UTC start date (must be non-null and on or after 1970-01-01)
+   * @param days number of 72-minute in-game days to export (1..32); each in-game day emits 96 rows
+   *     at 45-second steps ({@code 4_320_000 ms}), not UTC calendar days
+   * @param out destination stream (must be non-null)
+   */
   public static void writeUtcDate(LocalDate utcDate, int days, PrintStream out) {
     Objects.requireNonNull(utcDate, "utcDate required");
     long start = utcDate.atStartOfDay().toInstant(ZoneOffset.UTC).toEpochMilli();
     write(start, days, out);
   }
 
+  /**
+   * Exports almanac samples starting at {@code start} epoch milliseconds.
+   *
+   * @param start non-negative starting timestamp in UTC epoch milliseconds
+   * @param days number of 72-minute in-game days to export (1..32); each in-game day emits 96 rows
+   *     at 45-second steps ({@code 4_320_000 ms}), not UTC calendar days
+   * @param out destination stream (must be non-null)
+   */
   static void write(long start, int days, PrintStream out) {
+    Objects.requireNonNull(out, "out required");
     if (days < 1 || days > 32 || start < 0) {
       throw new IllegalArgumentException("days must be 1..32; start must be non-negative");
     }

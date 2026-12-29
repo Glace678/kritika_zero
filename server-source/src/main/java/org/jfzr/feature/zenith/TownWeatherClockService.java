@@ -13,6 +13,7 @@ import java.time.ZoneOffset;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.SplittableRandom;
+import java.util.regex.Pattern;
 
 public final class TownWeatherClockService {
   public enum Weather {
@@ -65,6 +66,7 @@ public final class TownWeatherClockService {
   // 1 game day = 72 real minutes (4,320,000 ms); weather step = 15 real minutes (900,000 ms)
   private static final long GAME_DAY_MS = 4_320_000L;
   private static final long WEATHER_WINDOW_MS = 900_000L;
+  private static final Pattern ZONE_TOKEN_SEPARATOR = Pattern.compile("[^a-z0-9]+");
   private static final double[][] MARKOV = {
       {0.55, 0.25, 0.10, 0.02, 0.04, 0.04}, // SUNNY
       {0.25, 0.35, 0.25, 0.08, 0.05, 0.02}, // OVERCAST
@@ -98,6 +100,9 @@ public final class TownWeatherClockService {
   }
 
   public DayPhase dayPhaseAt(double gameHour) {
+    if (!Double.isFinite(gameHour)) {
+      throw new IllegalArgumentException("gameHour must be finite");
+    }
     double normalized = ((gameHour % 24.0) + 24.0) % 24.0;
     if (normalized >= 5.0 && normalized < 7.0) {
       return DayPhase.DAWN;
@@ -132,14 +137,17 @@ public final class TownWeatherClockService {
   }
 
   private static double zoneMultiplier(String zoneId) {
-    String lower = zoneId.toLowerCase(Locale.ROOT);
-    if (lower.contains("citadel") || lower.contains("sanctum")) {
-      return 1.20;
+    String[] tokens = ZONE_TOKEN_SEPARATOR.split(zoneId.toLowerCase(Locale.ROOT));
+    boolean hasHarborOrPort = false;
+    for (String token : tokens) {
+      if ("citadel".equals(token) || "sanctum".equals(token)) {
+        return 1.20;
+      }
+      if ("harbor".equals(token) || "port".equals(token)) {
+        hasHarborOrPort = true;
+      }
     }
-    if (lower.contains("harbor") || lower.contains("port")) {
-      return 1.10;
-    }
-    return 1.00;
+    return hasHarborOrPort ? 1.10 : 1.00;
   }
 
   private static double baseExpBonus(Weather weather) {
@@ -213,7 +221,14 @@ public final class TownWeatherClockService {
 
   public Weather weatherForWindow(long windowIndex) {
     int state = 0;
-    long base = Math.max(0L, windowIndex - 16L);
+    long base;
+    if (windowIndex >= 0L) {
+      base = Math.max(0L, windowIndex - 16L);
+    } else if (windowIndex < Long.MIN_VALUE + 16L) {
+      base = Long.MIN_VALUE;
+    } else {
+      base = windowIndex - 16L;
+    }
     for (long step = base; step <= windowIndex; step++) {
       double u = new SplittableRandom(step * 0x9E3779B97F4A7C15L ^ 0x517CC1B727220A95L).nextDouble();
       double acc = 0.0;

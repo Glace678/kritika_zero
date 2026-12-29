@@ -23,6 +23,7 @@ import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.HashMap;
+import java.util.EnumSet;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
@@ -997,12 +998,20 @@ public final class LoopG14ZenithPillarsRegression {
         "Zone buff multipliers must apply deterministically");
     checkThrows(IllegalArgumentException.class,
         () -> utcClock.queryZoneBuff("   ", sampleMs), "Blank zoneId must be rejected");
+    verifyTownWeatherEdgeContracts(utcClock, sampleMs, townBuff, harborBuff, citadelBuff);
 
     ByteArrayOutputStream baos = new ByteArrayOutputStream();
     TownSkyAlmanac.writeUtcDate(LocalDate.of(2027, 1, 1), 1, new PrintStream(baos, true, StandardCharsets.UTF_8));
     String[] lines = baos.toString(StandardCharsets.UTF_8).strip().split("\\R");
     check(lines.length == 97 && "P18_TOWN_ALMANAC_V1".equals(lines[0]),
         "Almanac UTC export must produce header + 96 rows");
+    try {
+      TownSkyAlmanac.writeUtcDate(LocalDate.of(2027, 1, 1), 1, null);
+      throw new AssertionError("FAIL (Null out must throw NPE): succeeded unexpectedly");
+    } catch (NullPointerException expected) {
+      check("out required".equals(expected.getMessage()),
+          "Almanac null out must report 'out required'");
+    }
 
     var hub = ZenithPillarHub.create(dir);
     try {
@@ -1144,6 +1153,44 @@ public final class LoopG14ZenithPillarsRegression {
     check("Stage_01".equals(tok.stageId()) && tok.resetLatencyMicros() >= 1L,
         "Restart token must strip stageId and compute positive latency");
     System.out.println("[PASS] DojoAndQol anti-salvage normalization, DPS bounds & restart validation");
+  }
+
+  private static void verifyTownWeatherEdgeContracts(
+      TownWeatherClockService clock,
+      long sampleMs,
+      TownWeatherClockService.ZoneWeatherBuff townBuff,
+      TownWeatherClockService.ZoneWeatherBuff harborBuff,
+      TownWeatherClockService.ZoneWeatherBuff citadelBuff) {
+    EnumSet<TownWeatherClockService.Weather> negWeathers = EnumSet.noneOf(TownWeatherClockService.Weather.class);
+    for (long w = -1L; w >= -100L; w--) {
+      var first = clock.weatherForWindow(w);
+      var repeat = clock.weatherForWindow(w);
+      check(first == repeat, "Negative window weather must be deterministic for window " + w);
+      negWeathers.add(first);
+    }
+    check(negWeathers.size() > 1, "Negative windows must produce varied weather instead of constant SUNNY");
+    var minBoundary = clock.weatherForWindow(Long.MIN_VALUE);
+    check(minBoundary != null && minBoundary == clock.weatherForWindow(Long.MIN_VALUE),
+        "Long.MIN_VALUE window must be deterministic without underflow");
+
+    var portalBuff = clock.queryZoneBuff("portal_room", sampleMs);
+    var supportBuff = clock.queryZoneBuff("support_camp", sampleMs);
+    var sepOnlyBuff = clock.queryZoneBuff("---", sampleMs);
+    var harborCitadelBuff = clock.queryZoneBuff("harbor_citadel", sampleMs);
+    check(Double.compare(portalBuff.expBonusRate(), townBuff.expBonusRate()) == 0
+        && Double.compare(supportBuff.expBonusRate(), townBuff.expBonusRate()) == 0
+        && Double.compare(sepOnlyBuff.expBonusRate(), townBuff.expBonusRate()) == 0,
+        "Substrings like portal_room/support_camp and separator-only zones must use 1.00x multiplier");
+    check(Double.compare(harborCitadelBuff.expBonusRate(), citadelBuff.expBonusRate()) == 0
+        && harborBuff.expBonusRate() > townBuff.expBonusRate(),
+        "Token priority must keep citadel (1.20x) over harbor (1.10x)");
+
+    checkThrows(IllegalArgumentException.class,
+        () -> clock.dayPhaseAt(Double.NaN), "dayPhaseAt(NaN) must throw IllegalArgumentException");
+    checkThrows(IllegalArgumentException.class,
+        () -> clock.dayPhaseAt(Double.POSITIVE_INFINITY), "dayPhaseAt(+Inf) must throw IllegalArgumentException");
+    checkThrows(IllegalArgumentException.class,
+        () -> clock.dayPhaseAt(Double.NEGATIVE_INFINITY), "dayPhaseAt(-Inf) must throw IllegalArgumentException");
   }
 
   private static String createMiniBuildCatalog(Path file) throws Exception {
