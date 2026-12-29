@@ -204,7 +204,8 @@ public final class P12InventoryTransformService {
       Packet packet,
       Map<String, Object> overrides) {
     int opcode = packet.opcode();
-    if (handleInventoryQuickSlotsAndStatus(stateDao, characterId, opcode, packet, overrides)) {
+    if (handleInventoryQuickSlotsAndStatus(
+        stateDao, characterId, clientSession, opcode, packet, overrides)) {
       return;
     }
     if (handleInventorySocialAndPet(
@@ -218,6 +219,7 @@ public final class P12InventoryTransformService {
   private static boolean handleInventoryQuickSlotsAndStatus(
       P12WaveStateDao stateDao,
       int characterId,
+      Session clientSession,
       int opcode,
       Packet packet,
       Map<String, Object> overrides) {
@@ -248,17 +250,8 @@ public final class P12InventoryTransformService {
       return true;
     }
     if (opcode == OP_UNLOCK_EQUIP_SLOT) {
-      byte[] body = packet.body();
-      int tab = 0;
-      if (body != null && body.length >= 10) {
-        tab = P12WireDecoders.readIntAt(body, 6);
-      } else if (body != null && body.length >= 4) {
-        tab = P12WireDecoders.readIntAt(body, 0);
-      }
-      int slot = body != null && body.length >= 12 ? readI16(body, 10) : 0;
-      overrides.put("TabIndex", tab);
-      overrides.put("SlotIndex", slot);
-      stateDao.incrementProgressionLevel(characterId, "unlocked_equip_slots", "UNLOCKED", 1);
+      EquipSlotUnlockService.handleUnlockEquipSlot(
+          stateDao, characterId, clientSession, packet, overrides);
       return true;
     }
     return false;
