@@ -18,6 +18,12 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
@@ -671,6 +677,7 @@ public final class PhaseCMultiplayerRegression {
     check(seen.equals(PartyModels.PARTY_C2S_OPCODES), "expected all 17 party ops, got " + seen.size());
     testPartyCharacterUnbindAndSessionGuards();
     testEnterWaitingStateMachine();
+    testPartyDungeonRuntimeSyncAndConcurrency();
   }
 
   private static void testPartyCharacterUnbindAndSessionGuards() {
@@ -1113,6 +1120,294 @@ public final class PhaseCMultiplayerRegression {
     check(secondRun != null && !firstRunId.equals(secondRun.runId())
         && secondRun.waveIndex() == 1, "new runId created after completion");
     checkWaitingReset(f.parties(), f.partySerial(), "post-complete restart");
+  }
+
+  private static void testPartyDungeonRuntimeSyncAndConcurrency() {
+    testRuntimeLeaderTransferLeaveAndDropSync();
+    testRuntimeCombatOutsiderAndDepartedGuard();
+    testRuntimeLootRuleAndConfigJoinGuards();
+    testConcurrentEnterWaitingSingleRunId();
+    testConcurrentMemberMutationWithDropsAndDamage();
+  }
+
+  private static void testRuntimeLeaderTransferLeaveAndDropSync() {
+    SessionManager sessions = new SessionManager();
+    PartyRuntimeService parties =
+        new PartyRuntimeService(sessions, new RoomInviteLobbyService(), st -> true, (p, pk) -> {});
+    Session alice = makeSession(sessions, 101, "Alice", "TownA", "S1", 0f, 0f);
+    Session bob = makeSession(sessions, 102, "Bob", "TownA", "S1", 5f, 0f);
+    Session carol = makeSession(sessions, 103, "Carol", "TownA", "S1", 8f, 0f);
+    var created = parties.createParty(alice, "SyncRun", "TownA", 101, "TownA", 2, 4, "", false);
+    int partySerial = created.party().partySerial();
+    check(parties.invite(alice, "Bob").status() == PartyModels.Status.OK, "syncA invite Bob");
+    check(parties.respondInvite(bob, 0).status() == PartyModels.Status.OK, "syncA Bob accept");
+    check(parties.setLootRule(alice, LootRule.LEADER_MASTER).status() == PartyModels.Status.OK,
+        "syncA set LEADER_MASTER");
+    parties.setReady(alice, true);
+    parties.setReady(bob, true);
+    check(parties.startEnterWaiting(alice, 1).status() == PartyModels.Status.OK, "syncA start run");
+
+    check(parties.transferLeader(alice, "Bob").status() == PartyModels.Status.OK,
+        "syncA transfer leader to Bob");
+    check(parties.leave(alice).status() == PartyModels.Status.OK, "syncA Alice leaves");
+
+    PartyDungeonSync ds = parties.dungeonSync();
+    var dropMaster = ds.assignDrop(partySerial, "syncA-master-1", "Relic_A", 1, 102);
+    check(dropMaster != null && dropMaster.ownerCharId() == 102,
+        "syncA LEADER_MASTER drop must go to 102 after ex-leader 101 left, got "
+            + (dropMaster == null ? "null" : dropMaster.ownerCharId()));
+    var runSnap = ds.snapshot(partySerial);
+    check(runSnap != null && !runSnap.memberVitals().containsKey(101)
+        && runSnap.memberVitals().containsKey(102), "syncA vitals removed 101 and kept 102");
+
+    check(parties.setLootRule(bob, LootRule.ROUND_ROBIN).status() == PartyModels.Status.OK,
+        "syncA switch ROUND_ROBIN");
+    for (int i = 0; i < 6; i++) {
+      var d = ds.assignDrop(partySerial, "syncA-rr-" + i, "Gem_A", 1, 102);
+      check(d != null && d.ownerCharId() == 102, "syncA ROUND_ROBIN only assigns to 102");
+    }
+    check(parties.setLootRule(bob, LootRule.RANDOM).status() == PartyModels.Status.OK,
+        "syncA switch RANDOM");
+    for (int i = 0; i < 12; i++) {
+      var d = ds.assignDrop(partySerial, "syncA-rand-" + i, "Gem_B", 1, 102);
+      check(d != null && d.ownerCharId() == 102, "syncA RANDOM only assigns to 102");
+    }
+
+    // Also verify kick removes kicked member from active run drops and vitals.
+    check(ds.completeRun(partySerial).completed(), "syncA complete first run");
+    check(parties.invite(bob, "Carol").status() == PartyModels.Status.OK, "syncA invite Carol");
+    check(parties.respondInvite(carol, 0).status() == PartyModels.Status.OK, "syncA Carol accept");
+    check(parties.setLootRule(bob, LootRule.ROUND_ROBIN).status() == PartyModels.Status.OK,
+        "syncA reset ROUND_ROBIN");
+    parties.setReady(bob, true);
+    parties.setReady(carol, true);
+    check(parties.startEnterWaiting(bob, 2).status() == PartyModels.Status.OK, "syncA start run 2");
+    check(parties.kick(bob, "Carol").status() == PartyModels.Status.OK, "syncA kick Carol mid-run");
+    for (int i = 0; i < 6; i++) {
+      var d = ds.assignDrop(partySerial, "syncA-kick-" + i, "Gem_C", 1, 102);
+      check(d != null && d.ownerCharId() == 102, "syncA kicked 103 never receives drops");
+    }
+    check(!ds.snapshot(partySerial).memberVitals().containsKey(103),
+        "syncA kicked 103 removed from vitals");
+  }
+
+  private static void testRuntimeCombatOutsiderAndDepartedGuard() {
+    SessionManager sessions = new SessionManager();
+    PartyRuntimeService parties =
+        new PartyRuntimeService(sessions, new RoomInviteLobbyService(), st -> true, (p, pk) -> {});
+    Session alice = makeSession(sessions, 101, "Alice", "TownA", "S1", 0f, 0f);
+    Session bob = makeSession(sessions, 102, "Bob", "TownA", "S1", 5f, 0f);
+    Session carol = makeSession(sessions, 103, "Carol", "TownA", "S1", 8f, 0f);
+    var created = parties.createParty(alice, "CombatRun", "TownA", 101, "TownA", 2, 4, "", false);
+    int partySerial = created.party().partySerial();
+    parties.invite(alice, "Bob");
+    parties.respondInvite(bob, 0);
+    parties.setReady(alice, true);
+    parties.setReady(bob, true);
+    check(parties.startEnterWaiting(alice, 1).status() == PartyModels.Status.OK, "syncB start run");
+
+    PartyDungeonSync ds = parties.dungeonSync();
+    AtomicInteger hpEvents = new AtomicInteger();
+    ds.setListener(new PartyDungeonSync.DungeonEventListener() {
+      @Override public void onMonsterHpChanged(
+          PartyDungeonSync.RunSnapshot run, PartyDungeonSync.MonsterHpSnapshot m, int atk) {
+        hpEvents.incrementAndGet();
+      }
+    });
+    check(ds.advanceWave(partySerial, 1, Map.of(9001, 500L)) != null, "syncB spawn monster 9001");
+    check(parties.transferLeader(alice, "Bob").status() == PartyModels.Status.OK, "syncB transfer");
+    check(parties.leave(alice).status() == PartyModels.Status.OK, "syncB Alice leaves");
+
+    check(ds.applyMonsterDamage(partySerial, 9001, 100L, carol.characterId()) == null,
+        "syncB outsider Carol(103) damage must be rejected");
+    check(ds.applyMonsterDamage(partySerial, 9001, 100L, alice.characterId()) == null,
+        "syncB departed Alice(101) damage must be rejected");
+    check(hpEvents.get() == 0 && ds.snapshot(partySerial).monsters().get(9001).hp() == 500L,
+        "syncB rejected attacks keep HP=500 and fire 0 listener events");
+
+    var bobHit = ds.applyMonsterDamage(partySerial, 9001, 120L, bob.characterId());
+    check(bobHit != null && bobHit.hp() == 380L && hpEvents.get() == 1,
+        "syncB in-party Bob(102) damage succeeds with HP=380");
+  }
+
+  private static void testRuntimeLootRuleAndConfigJoinGuards() {
+    SessionManager sessions = new SessionManager();
+    Map<Integer, List<Packet>> rxPackets = new HashMap<>();
+    PartyRuntimeService parties = new PartyRuntimeService(sessions, new RoomInviteLobbyService(),
+        st -> true, (peer, pkt) ->
+            rxPackets.computeIfAbsent(peer.characterId(), k -> new ArrayList<>()).add(pkt));
+    Session alice = makeSession(sessions, 101, "Alice", "TownA", "S1", 0f, 0f);
+    Session bob = makeSession(sessions, 102, "Bob", "TownA", "S1", 5f, 0f);
+    Session carol = makeSession(sessions, 103, "Carol", "TownA", "S1", 8f, 0f);
+    Session dave = makeSession(sessions, 104, "Dave", "TownA", "S1", 12f, 0f);
+    var created = parties.createParty(alice, "CfgRun", "TownA", 101, "TownA", 2, 4, "", false);
+    int partySerial = created.party().partySerial();
+    parties.invite(alice, "Bob");
+    parties.respondInvite(bob, 0);
+    // Queue a pending invite for Carol and a pending join request for Dave before starting the run.
+    check(parties.invite(alice, "Carol").status() == PartyModels.Status.OK, "syncC pre-run invite Carol");
+    check(parties.requestJoinParty(dave, "Alice", "").status() == PartyModels.Status.OK,
+        "syncC pre-run join req Dave");
+    check(parties.setLootRule(alice, LootRule.FREE_FOR_ALL).status() == PartyModels.Status.OK,
+        "syncC initial FFA");
+    parties.setReady(alice, true);
+    parties.setReady(bob, true);
+    check(parties.startEnterWaiting(alice, 1).status() == PartyModels.Status.OK, "syncC start run");
+
+    PartyDungeonSync ds = parties.dungeonSync();
+    var dFfa = ds.assignDrop(partySerial, "syncC-ffa", "Item_1", 1, 101);
+    check(dFfa != null && dFfa.freeForAll() && dFfa.ownerCharId() == 0, "syncC initial drop FFA");
+    check(parties.setLootRule(alice, LootRule.LEADER_MASTER).status() == PartyModels.Status.OK,
+        "syncC runtime setLootRule LEADER_MASTER");
+    var dMaster = ds.assignDrop(partySerial, "syncC-master", "Item_2", 1, 102);
+    check(dMaster != null && !dMaster.freeForAll() && dMaster.rule() == LootRule.LEADER_MASTER
+        && dMaster.ownerCharId() == 101, "syncC runtime setLootRule takes effect immediately");
+
+    rxPackets.values().forEach(List::clear);
+    var cfgBlocked = parties.changePartyInfo(
+        alice, partySerial, "HackedTitle", "TownB", 999, 5, 4, "pw", true);
+    check(cfgBlocked.status() == PartyModels.Status.INVALID_STATE && cfgBlocked.code() == 9
+        && "RUN_IN_PROGRESS".equals(cfgBlocked.message()),
+        "syncC runtime changePartyInfo returns INVALID_STATE(RUN_IN_PROGRESS)");
+    check("CfgRun".equals(parties.getPartyInfo(partySerial).title()),
+        "syncC party title unchanged while run active");
+    List<Packet> alicePkts = rxPackets.getOrDefault(101, List.of());
+    Packet failCfgPkt = alicePkts.stream()
+        .filter(pk -> pk.opcode() == PartyModels.OP_S2C_CHANGE_PARTY_INFO_RESULT)
+        .findFirst().orElse(null);
+    check(failCfgPkt != null && new PacketReader(failCfgPkt.body()).u32() == 9,
+        "syncC failure OP_S2C_CHANGE_PARTY_INFO_RESULT sent with code 9");
+
+    // Mid-run join guards: invite, respondInvite, requestJoinParty, acceptJoinParty.
+    check(parties.invite(alice, "Dave").status() == PartyModels.Status.INVALID_STATE,
+        "syncC runtime invite rejected");
+    var respBlocked = parties.respondInvite(carol, 0);
+    check(respBlocked.status() == PartyModels.Status.INVALID_STATE
+        && "RUN_IN_PROGRESS".equals(respBlocked.message())
+        && parties.getMyPartyInfo(103) == null, "syncC runtime respondInvite rejected");
+    var reqBlocked = parties.requestJoinParty(carol, "Alice", "");
+    check(reqBlocked.status() == PartyModels.Status.INVALID_STATE
+        && "RUN_IN_PROGRESS".equals(reqBlocked.message()), "syncC runtime requestJoinParty rejected");
+    var accBlocked = parties.acceptJoinParty(alice, "Dave", true);
+    check(accBlocked.status() == PartyModels.Status.INVALID_STATE
+        && "RUN_IN_PROGRESS".equals(accBlocked.message())
+        && parties.getMyPartyInfo(104) == null, "syncC runtime acceptJoinParty rejected");
+
+    check(ds.completeRun(partySerial).completed(), "syncC completeRun");
+    var cfgOk = parties.changePartyInfo(
+        alice, partySerial, "AfterComplete", "TownA", 101, 3, 4, "", false);
+    check(cfgOk.status() == PartyModels.Status.OK
+        && "AfterComplete".equals(parties.getPartyInfo(partySerial).title()),
+        "syncC changePartyInfo allowed after completeRun");
+  }
+
+  private static void testConcurrentEnterWaitingSingleRunId() {
+    ExecutorService pool = Executors.newFixedThreadPool(2);
+    try {
+      for (int round = 0; round < 50; round++) {
+        var f = makeThreeMemberParty();
+        f.parties().setReady(f.alice(), true);
+        f.parties().setReady(f.bob(), true);
+        List<String> startedRunIds = new CopyOnWriteArrayList<>();
+        f.parties().dungeonSync().setListener(new PartyDungeonSync.DungeonEventListener() {
+          @Override public void onRunStarted(PartyDungeonSync.RunSnapshot run) {
+            startedRunIds.add(run.runId());
+          }
+        });
+        CountDownLatch gate = new CountDownLatch(1);
+        Future<?> t1 = pool.submit(() -> {
+          awaitLatch(gate);
+          f.parties().startEnterWaiting(f.alice(), 1);
+        });
+        Future<?> t2 = pool.submit(() -> {
+          awaitLatch(gate);
+          f.parties().setReady(f.carol(), true);
+        });
+        gate.countDown();
+        waitFuture(t1, "concurrent enterWaiting t1 round " + round);
+        waitFuture(t2, "concurrent enterWaiting t2 round " + round);
+        var snap = f.parties().dungeonSync().snapshot(f.partySerial());
+        check(snap != null, "concurrent enterWaiting round " + round + " created run");
+        check(startedRunIds.size() == 1 && snap.runId().equals(startedRunIds.get(0)),
+            "concurrent enterWaiting round " + round + " produced exactly 1 runId, got "
+                + startedRunIds.size());
+      }
+    } finally {
+      pool.shutdownNow();
+    }
+  }
+
+  private static void testConcurrentMemberMutationWithDropsAndDamage() {
+    ExecutorService pool = Executors.newFixedThreadPool(3);
+    try {
+      for (int round = 0; round < 50; round++) {
+        var f = makeThreeMemberParty();
+        f.parties().setLootRule(f.alice(), LootRule.ROUND_ROBIN);
+        f.parties().setReady(f.alice(), true);
+        f.parties().setReady(f.bob(), true);
+        f.parties().setReady(f.carol(), true);
+        check(f.parties().startEnterWaiting(f.alice(), 1).status() == PartyModels.Status.OK,
+            "concurrent mutate round " + round + " start ok");
+        PartyDungeonSync ds = f.parties().dungeonSync();
+        ds.advanceWave(f.partySerial(), 1, Map.of(9001, 10_000L));
+        CountDownLatch gate = new CountDownLatch(1);
+        int rIdx = round;
+        Future<?> mutator = pool.submit(() -> {
+          awaitLatch(gate);
+          f.parties().transferLeader(f.alice(), "Bob");
+          f.parties().setLootRule(f.bob(), (rIdx % 2 == 0) ? LootRule.LEADER_MASTER : LootRule.RANDOM);
+          f.parties().kick(f.bob(), "Carol");
+          f.parties().leave(f.alice());
+        });
+        Future<?> dropper = pool.submit(() -> {
+          awaitLatch(gate);
+          for (int i = 0; i < 10; i++) {
+            var d = ds.assignDrop(f.partySerial(), "c-" + rIdx + "-" + i, "Orb", 1, 2);
+            check(d != null && Set.of(1, 2, 3).contains(d.ownerCharId()),
+                "concurrent drop owner valid");
+          }
+        });
+        Future<?> attacker = pool.submit(() -> {
+          awaitLatch(gate);
+          for (int i = 0; i < 10; i++) {
+            check(ds.applyMonsterDamage(f.partySerial(), 9001, 10L, 999) == null,
+                "concurrent outsider 999 always rejected");
+            ds.applyMonsterDamage(f.partySerial(), 9001, 10L, 2);
+            ds.applyMonsterDamage(f.partySerial(), 9001, 10L, 1);
+          }
+        });
+        gate.countDown();
+        waitFuture(mutator, "concurrent mutator round " + round);
+        waitFuture(dropper, "concurrent dropper round " + round);
+        waitFuture(attacker, "concurrent attacker round " + round);
+        // After all mutations complete, only Bob(2) remains in the party.
+        var finalDrop = ds.assignDrop(f.partySerial(), "final-" + round, "Crown", 1, 2);
+        check(finalDrop != null && finalDrop.ownerCharId() == 2,
+            "concurrent round " + round + " final drop must go to sole survivor Bob(2)");
+        check(ds.applyMonsterDamage(f.partySerial(), 9001, 10L, 1) == null
+            && ds.applyMonsterDamage(f.partySerial(), 9001, 10L, 3) == null,
+            "concurrent round " + round + " departed 1 and kicked 3 rejected");
+      }
+    } finally {
+      pool.shutdownNow();
+    }
+  }
+
+  private static void awaitLatch(CountDownLatch gate) {
+    try {
+      gate.await(5, TimeUnit.SECONDS);
+    } catch (InterruptedException ex) {
+      Thread.currentThread().interrupt();
+      throw new AssertionError("latch interrupted", ex);
+    }
+  }
+
+  private static void waitFuture(Future<?> future, String label) {
+    try {
+      future.get(5, TimeUnit.SECONDS);
+    } catch (Exception ex) {
+      throw new AssertionError(label + " failed", ex);
+    }
   }
 
   private static void testAoiDefaultsAndMovementBroadcast() {
