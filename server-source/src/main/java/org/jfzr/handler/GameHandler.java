@@ -4,6 +4,9 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】修改行为前用 ZenithDispatchRegression 与对应玩家场景核对。
 package org.jfzr.handler;
 
+import java.util.LinkedHashSet;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import org.jfzr.economy.EconomyPacketRouter;
 import org.jfzr.feature.EquipmentActions;
 import org.jfzr.feature.FeatureHandler;
@@ -60,6 +63,8 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
   final org.jfzr.feature.zenith.EndlessRiftSessionService endlessRift =
       new org.jfzr.feature.zenith.EndlessRiftSessionService();
   final org.jfzr.party.PartyRuntimeService partyService;
+  private final ConcurrentHashMap<String, Session> activeGameSessions = new ConcurrentHashMap<>();
+  private final Object switchEvictionLock = new Object();
 
   public GameHandler(GameContext inputCtx) {
     this(inputCtx, null);
@@ -108,6 +113,9 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
       if (rejectSuspendedSwitch(clientSession)) {
         return;
       }
+      if (!evictDuplicateGameSessions(clientSession)) {
+        return;
+      }
       this.ctx.observeReturneeLogin(clientSession);
     } else if (packet.opcode() == OP_SWITCH_CHANNEL) {
       closeChannelQuietly(clientSession);
@@ -149,6 +157,41 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
       return isa.getAddress().getHostAddress();
     }
     return "";
+  }
+
+  private boolean evictDuplicateGameSessions(Session clientSession) {
+    String account = clientSession.account();
+    if (account == null || account.isEmpty()) {
+      return true;
+    }
+    Set<Session> evicted = new LinkedHashSet<>();
+    synchronized (this.switchEvictionLock) {
+      if (clientSession.isRevoked()) {
+        closeChannelQuietly(clientSession);
+        return false;
+      }
+      Session previous = this.activeGameSessions.put(account, clientSession);
+      if (previous != null && previous != clientSession) {
+        evicted.add(previous);
+      }
+      for (Session other : this.ctx.sessions().byStage(Stage.GAME)) {
+        if (other != clientSession && account.equals(other.account())) {
+          evicted.add(other);
+        }
+      }
+      for (Session oldSession : evicted) {
+        oldSession.revoke();
+      }
+    }
+    for (Session oldSession : evicted) {
+      log.warn(
+          "[Game] Evicting duplicate game session account={} oldSession={} newSession={}",
+          account,
+          oldSession.id(),
+          clientSession.id());
+      closeChannelQuietly(oldSession);
+    }
+    return true;
   }
 
   private static void closeChannelQuietly(Session clientSession) {
@@ -271,6 +314,9 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
 
   @Override
   public void onDisconnect(Session session) {
+    if (session != null && !session.account().isEmpty()) {
+      this.activeGameSessions.remove(session.account(), session);
+    }
     StageWarpPresence.forget(session);
     this.partyService.onDisconnect(session);
     SessionGatewayRouter.onDisconnect(this, session);
