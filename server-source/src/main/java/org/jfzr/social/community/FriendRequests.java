@@ -88,11 +88,17 @@ public final class FriendRequests {
     if (opcode == OP_SEARCH_ACCOUNT) {
       return;
     }
-    if (opcode == OP_CANCEL_BEST_FRIEND || (opcode == OP_RESP_ADD_BEST_FRIEND && accept == 0)) {
+    if (opcode == OP_CANCEL_BEST_FRIEND) {
       ledger.remove(target, BEST);
       return;
     }
-    if (opcode == OP_ADD_BEST_FRIEND) {
+    if (opcode == OP_RESP_ADD_BEST_FRIEND) {
+      if (accept == 0) {
+        ledger.declineIncomingInvite(BEST, target, accountId, 0);
+        return;
+      }
+      ledger.requireIncomingInvite(BEST, accountId, 0);
+    } else if (opcode == OP_ADD_BEST_FRIEND) {
       ledger.requireInvitationsAllowed(accountId, 0);
     }
     ledger.save(target, BEST);
@@ -178,8 +184,9 @@ public final class FriendRequests {
       }
       case OP_RESPONSE_ADD_FRIEND -> {
         if (response == 0) {
-          ledger.remove(name, FRIEND);
+          ledger.declineIncomingInvite(FRIEND, name, target.accountId(), target.characterId());
         } else {
+          ledger.requireIncomingInvite(FRIEND, target.accountId(), target.characterId());
           ledger.save(name, FRIEND);
         }
       }

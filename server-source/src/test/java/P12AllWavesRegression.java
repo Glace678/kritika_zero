@@ -98,6 +98,7 @@ public final class P12AllWavesRegression {
         Session actor = makeSession(7001, 42001, "AetherTester");
         actor.accountId(42014002L);
         verifyFriendIdentities(directory, actor);
+        verifyFriendInviteResponseGuards(directory, actor);
         verifyTutorialIdentity(directory, actor);
       } finally {
         P12WaveRouter.shutdownBatchEngine(directory);
@@ -171,6 +172,20 @@ public final class P12AllWavesRegression {
         "BEST_FRIEND".equals(stateDao.loadFriendRelations(characterId).get("SoulMate")),
         "Wave 3 BestFriend persisted");
 
+    Session bestPal = makeSession(7002, 42002, "BestPal");
+    bestPal.accountId(998877L);
+    sink.clear();
+    P12WaveRouter.dispatch(
+        database,
+        bestPal,
+        new Packet(
+            P12FriendMentorService.OP_ADD_BEST_FRIEND,
+            new PacketWriter().bytes(RoleListBuilder.wstr("AetherTester")).u64(42014002L).toByteArray()),
+        sink::add);
+    check(
+        "BEST_FRIEND".equals(stateDao.loadFriendRelations(7002).get("AetherTester")),
+        "BestPal incoming best-friend invite persisted");
+
     sink.clear();
     byte[] bfBody = new PacketWriter().u32(2).u64(998877L).bytes(RoleListBuilder.wstr("BestPal")).toByteArray();
     P12WaveRouter.dispatch(
@@ -183,6 +198,105 @@ public final class P12AllWavesRegression {
             && ((Number) decBf.get("TargetOidAccount")).longValue() == 998877L
             && "BestPal".equals(decBf.get("TargetAccountId")),
         "0xA682 ResponseAddBestFriend offsets 0/4/12 decoded");
+  }
+
+  private static Map<String, Object> dispatchAndDecode(
+      Database database, Session session, int opcode, byte[] body) {
+    List<Packet> sink = new ArrayList<>();
+    P12WaveRouter.dispatch(database, session, new Packet(opcode, body), sink::add);
+    check(sink.size() == 1, "expected 1 reply for op=" + opcode);
+    return P12BinaryWireCodec.decodeReply(P12BinaryWireCodec.route(opcode), sink.get(0).body());
+  }
+
+  private static boolean replySucceeded(Map<String, Object> decoded) {
+    Object value = decoded.get("Result");
+    return value instanceof Boolean flag ? flag : ((Number) value).intValue() == 0;
+  }
+
+  private static void verifyFriendInviteResponseGuards(Database database, Session clientSession) {
+    P12WaveStateDao stateDao = new P12WaveStateDao(database, P12WaveRouter.batchEngineFor(database));
+    Session soulMate = makeSession(7003, 42003, "SoulMate");
+    soulMate.accountId(998878L);
+    Session ally = makeSession(7004, 42004, "AetherAlly");
+    ally.accountId(998879L);
+    verifyFriendDeclineGuards(database, stateDao, clientSession, soulMate, ally);
+    verifyForgedInviteResponses(database, stateDao, clientSession, ally);
+  }
+
+  private static void verifyFriendDeclineGuards(
+      Database database, P12WaveStateDao stateDao, Session clientSession, Session soulMate, Session ally) {
+    byte[] declineEstablishedBf =
+        new PacketWriter().u32(0).u64(998877L).bytes(RoleListBuilder.wstr("BestPal")).toByteArray();
+    check(
+        !replySucceeded(
+            dispatchAndDecode(
+                database, clientSession, P12FriendMentorService.OP_RESP_ADD_BEST_FRIEND, declineEstablishedBf)),
+        "decline must reject established reciprocal best friend");
+    check(
+        "BEST_FRIEND".equals(stateDao.loadFriendRelations(7002).get("AetherTester")),
+        "decline must not delete peer row of established best friend");
+
+    byte[] declinePendingBf =
+        new PacketWriter().u32(0).u64(42014002L).bytes(RoleListBuilder.wstr("AetherTester")).toByteArray();
+    check(
+        replySucceeded(
+            dispatchAndDecode(
+                database, soulMate, P12FriendMentorService.OP_RESP_ADD_BEST_FRIEND, declinePendingBf)),
+        "decline pending best-friend invite returns Result=0");
+    check(
+        stateDao.loadFriendRelations(7001).get("SoulMate") == null,
+        "decline pending best-friend invite deletes sender row");
+    check(
+        !replySucceeded(
+            dispatchAndDecode(
+                database, soulMate, P12FriendMentorService.OP_RESP_ADD_BEST_FRIEND, declinePendingBf)),
+        "repeat best-friend decline without pending invite fails");
+
+    byte[] declinePendingFriend =
+        new PacketWriter()
+            .u32(0)
+            .bytes(RoleListBuilder.wstr("AetherTester"))
+            .bytes(RoleListBuilder.wstr("AetherAlly"))
+            .toByteArray();
+    check(
+        replySucceeded(
+            dispatchAndDecode(database, ally, P12SocialService.OP_RESPONSE_ADD_FRIEND, declinePendingFriend)),
+        "decline pending friend invite returns Result=0");
+    check(
+        stateDao.loadFriendRelations(7001).get("AetherAlly") == null,
+        "decline pending friend invite deletes sender row");
+    check(
+        !replySucceeded(
+            dispatchAndDecode(database, ally, P12SocialService.OP_RESPONSE_ADD_FRIEND, declinePendingFriend)),
+        "repeat friend decline without pending invite fails");
+  }
+
+  private static void verifyForgedInviteResponses(
+      Database database, P12WaveStateDao stateDao, Session clientSession, Session ally) {
+    P12WaveRouter.dispatch(
+        database, ally, new Packet(P12FriendMentorService.OP_UPDATE_FRIEND_OPTION, new byte[] {1}), p -> {});
+    for (int mode : new int[] {1, 2}) {
+      byte[] forgedFriend =
+          new PacketWriter()
+              .u32(mode)
+              .bytes(RoleListBuilder.wstr("AetherAlly"))
+              .bytes(RoleListBuilder.wstr("AetherTester"))
+              .toByteArray();
+      check(
+          !replySucceeded(
+              dispatchAndDecode(database, clientSession, P12SocialService.OP_RESPONSE_ADD_FRIEND, forgedFriend)),
+          "friend response without pending invite rejected under deny mode=" + mode);
+      byte[] forgedBf =
+          new PacketWriter().u32(mode).u64(998879L).bytes(RoleListBuilder.wstr("AetherAlly")).toByteArray();
+      check(
+          !replySucceeded(
+              dispatchAndDecode(
+                  database, clientSession, P12FriendMentorService.OP_RESP_ADD_BEST_FRIEND, forgedBf)),
+          "best-friend response without pending invite rejected under deny mode=" + mode);
+    }
+    check(
+        stateDao.loadFriendRelations(7001).get("AetherAlly") == null,
+        "forged responses must not persist unilateral rows");
   }
 
   private static void verifyAll482Routes(Database database, Session clientSession) {
