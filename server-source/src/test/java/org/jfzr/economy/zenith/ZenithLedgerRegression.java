@@ -58,6 +58,7 @@ public final class ZenithLedgerRegression {
       auctions(fx);
       enhancement(fx);
       ordinaryMail(fx);
+      stageClear(fx);
       immutable(fx);
       fx.audit();
       int hardeningChecks = P12ShopHardeningRegression.verifyAll();
@@ -580,6 +581,28 @@ public final class ZenithLedgerRegression {
           WHEN source_account=? AND side=-1 THEN delta_amount ELSE 0 END),0)
         FROM economy_double_entry_journal
         """, escrow, escrow) == escrowNet, "mail escrow balance for " + mailId);
+  }
+
+  private static void stageClear(LedgerFixture fx) throws Exception {
+    long before = fx.value("SELECT gold FROM game_character WHERE id=1");
+    long after = before + 250L;
+    try (var tx = new WriteTxn(fx.observer)) {
+      fx.exec("UPDATE game_character SET gold=? WHERE id=1", after);
+      StageGoldJournal.recordClear(fx.observer, 1L, "zenith-stage-clear-1", before, after, 250L);
+      tx.commit();
+    }
+    fx.check(fx.value("SELECT gold FROM game_character WHERE id=1") == after, "stage clear gold persisted");
+    fx.check(fx.value("SELECT count(*) FROM economy_ledger_tx WHERE request_key=? AND reason_opcode=0x3BBF",
+        "stage:clear-gold:1:zenith-stage-clear-1") == 1, "stage clear ledger tx recorded");
+    fx.check(fx.value(JOURNAL + " WHERE reason_opcode=0x3BBF AND source_account='system:stage_clear'"
+        + " AND sink_account='character:1' AND asset_type='GOLD'") == 2, "stage clear double-entry pair");
+    try (var tx = new WriteTxn(fx.observer)) {
+      StageGoldJournal.recordClear(fx.observer, 1L, "zenith-stage-clear-1", after, after + 250L, 250L);
+      tx.commit();
+      throw new AssertionError("duplicate stage clear request_key must reject");
+    } catch (BusinessRejectionException expected) {
+      fx.check("Duplicate settlement".equals(expected.getMessage()), "duplicate stage clear rejected");
+    }
   }
 
   private static void immutable(LedgerFixture fx) throws Exception {

@@ -17,6 +17,8 @@ import org.jfzr.balance.StageLedger;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.StageLicenseClear;
 import org.jfzr.data.dao.CharacterProgressionDao;
+import org.jfzr.economy.zenith.StageGoldJournal;
+import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 import org.jfzr.feature.DailyMissionSync;
 import org.jfzr.feature.DailyMissionRules;
 import org.jfzr.feature.DailyMissionService;
@@ -216,6 +218,7 @@ final class StageClearRewards {
     boolean licenseRecorded =
         StageLicenseClear.record(conn, charId, runId, stageId, difficulty)
             == StageLicenseClear.Result.RECORDED;
+    long goldDelta = goldAfter - goldBefore;
     insertClearCommit(
         conn,
         charId,
@@ -224,8 +227,11 @@ final class StageClearRewards {
         difficulty,
         clearTimeSec,
         appliedExp,
-        goldAfter - goldBefore,
+        goldDelta,
         body);
+    if (UnifiedGameLedgerRepository.enabled() && goldDelta > 0L) {
+      StageGoldJournal.recordClear(conn, charId, runId, goldBefore, goldAfter, goldDelta);
+    }
     return new ClearCommitResult(
         true, false, licenseRecorded, goldBefore, goldAfter, appliedExp, prog, difficulty);
   }
@@ -356,16 +362,22 @@ final class StageClearRewards {
 
   private static long applyCharacterGold(Connection conn, long charId, long before, long delta)
       throws SQLException {
-    long capped = delta > Long.MAX_VALUE - before ? Long.MAX_VALUE : before + delta;
+    if (before < 0L || before > Integer.MAX_VALUE || delta < 0L) {
+      throw new IllegalStateException("Stage-clear gold exceeds native range");
+    }
+    long updated = Math.addExact(before, delta);
+    if (updated > Integer.MAX_VALUE) {
+      throw new IllegalStateException("Stage-clear gold exceeds native range");
+    }
     try (PreparedStatement ps =
         conn.prepareStatement("UPDATE game_character SET gold=? WHERE id=?")) {
-      ps.setLong(1, capped);
+      ps.setLong(1, updated);
       ps.setLong(2, charId);
       if (ps.executeUpdate() != 1) {
         throw new SQLException("Stage-clear character changed during transaction");
       }
     }
-    return capped;
+    return updated;
   }
 
   private static void publishClearUpdates(

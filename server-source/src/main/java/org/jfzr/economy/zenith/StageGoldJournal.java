@@ -11,17 +11,37 @@ import java.sql.SQLException;
 import org.jfzr.protocol.StageSettlementCodec;
 
 public final class StageGoldJournal {
+  private static final int CLEAR_OPCODE = 0x3BBF;
+
   private StageGoldJournal() {}
 
   public static void record(
       Connection connection, long owner, String run, long before, long after, long expected)
       throws SQLException {
+    post(connection, StageSettlementCodec.REQUEST, "stage:ordinary-gold:", owner, run, before, after, expected);
+  }
+
+  public static void recordClear(
+      Connection connection, long owner, String run, long before, long after, long expected)
+      throws SQLException {
+    post(connection, CLEAR_OPCODE, "stage:clear-gold:", owner, run, before, after, expected);
+  }
+
+  private static void post(
+      Connection connection,
+      int opcode,
+      String keyPrefix,
+      long owner,
+      String run,
+      long before,
+      long after,
+      long expected)
+      throws SQLException {
     long actual = Math.subtractExact(after, before);
     if (actual != expected || actual <= 0) {
       throw new SQLException("Unbalanced unified stage gold");
     }
-    var ledger = new UnifiedGameLedgerRepository(
-        connection, StageSettlementCodec.REQUEST, "stage:ordinary-gold:" + owner + ":" + run);
+    var ledger = new UnifiedGameLedgerRepository(connection, opcode, keyPrefix + owner + ":" + run);
     ledger.grant(owner, "stage_clear", "GOLD", 0, actual, after);
   }
 }
