@@ -8,24 +8,42 @@ import java.io.*;
 import java.net.*;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
+import java.security.MessageDigest;
 import java.security.SecureRandom;
+import java.util.Arrays;
 import java.util.HexFormat;
 
 /** Loopback-only, per-run authenticated status and graceful shutdown endpoint. */
 final class LocalControl implements AutoCloseable {
   private static final System.Logger log = System.getLogger(LocalControl.class.getName());
+  private static final int MAX_REQUEST_BYTES = 256;
+  private static final int FAILURE_THRESHOLD = 3;
+  private static final int MAX_FAILURE_STREAK = 8;
+  private static final long BASE_BACKOFF_MS = 250L;
+  private static final long MAX_BACKOFF_MS = 8000L;
+
+  private enum Command {
+    NONE,
+    PING,
+    STOP
+  }
+
   private final ServerSocket server;
   private final Path state;
   private final java.nio.channels.FileChannel ownership;
   private final String token;
+  private final byte[] tokenBytes;
   private final Runnable stop;
   private volatile boolean closed;
+  private int consecutiveFailures;
+  private long blockedUntilNanos;
 
   LocalControl(String filename, Runnable stop) throws IOException {
     this.stop = stop;
     byte[] random = new byte[32];
     new SecureRandom().nextBytes(random);
     token = HexFormat.of().formatHex(random);
+    tokenBytes = token.getBytes(StandardCharsets.US_ASCII);
     state = Path.of(filename).toAbsolutePath();
     Files.createDirectories(state.getParent());
     ownership =
@@ -88,26 +106,7 @@ final class LocalControl implements AutoCloseable {
   private void serve() {
     while (!closed) {
       try (Socket socket = server.accept()) {
-        socket.setSoTimeout(2000);
-        ByteArrayOutputStream request = new ByteArrayOutputStream();
-        for (int i = 0; i < 256; i++) {
-          int b = socket.getInputStream().read();
-          if (b < 0 || b == '\n') {
-            break;
-          }
-
-          request.write(b);
-        }
-        String command = request.toString(StandardCharsets.US_ASCII).trim();
-        boolean shutdown = command.equals("STOP " + token);
-        boolean valid = shutdown || command.equals("PING " + token);
-        socket
-            .getOutputStream()
-            .write(
-                (valid ? "OK " + ProcessHandle.current().pid() + "\n" : "DENIED\n")
-                    .getBytes(StandardCharsets.US_ASCII));
-        socket.getOutputStream().flush();
-        if (shutdown) {
+        if (handleConnection(socket)) {
           stop.run();
           return;
         }
@@ -117,6 +116,120 @@ final class LocalControl implements AutoCloseable {
         }
       }
     }
+  }
+
+  private boolean handleConnection(Socket socket) throws IOException {
+    socket.setSoTimeout(2000);
+    if (isInCooldown(System.nanoTime())) {
+      writeReply(socket, "DENIED\n");
+      return false;
+    }
+    Command command = authenticate(readLine(socket.getInputStream()));
+    if (command == Command.NONE) {
+      recordFailure();
+      writeReply(socket, "DENIED\n");
+      return false;
+    }
+    consecutiveFailures = 0;
+    blockedUntilNanos = 0L;
+    writeReply(socket, "OK " + ProcessHandle.current().pid() + "\n");
+    return command == Command.STOP;
+  }
+
+  private boolean isInCooldown(long nowNanos) {
+    return consecutiveFailures >= FAILURE_THRESHOLD && (blockedUntilNanos - nowNanos) > 0L;
+  }
+
+  private void recordFailure() {
+    consecutiveFailures = Math.min(MAX_FAILURE_STREAK, consecutiveFailures + 1);
+    if (consecutiveFailures < FAILURE_THRESHOLD) {
+      return;
+    }
+    long backoffMs =
+        Math.min(
+            MAX_BACKOFF_MS,
+            BASE_BACKOFF_MS << Math.min(5, consecutiveFailures - FAILURE_THRESHOLD));
+    blockedUntilNanos = System.nanoTime() + backoffMs * 1_000_000L;
+    // Keep the control token, raw payload, and local paths out of the auth log.
+    log.log(
+        System.Logger.Level.WARNING,
+        "Local control auth rejected (consecutive={0}, cooldownMs={1})",
+        consecutiveFailures,
+        backoffMs);
+  }
+
+  private Command authenticate(byte[] line) {
+    if (line == null || line.length == 0) {
+      return Command.NONE;
+    }
+    int space = indexOfSpace(line);
+    if (space <= 0 || space >= line.length - 1) {
+      return Command.NONE;
+    }
+    Command verb = parseVerb(line, space);
+    if (verb == Command.NONE || !isPrintableToken(line, space + 1)) {
+      return Command.NONE;
+    }
+    byte[] presented = Arrays.copyOfRange(line, space + 1, line.length);
+    return MessageDigest.isEqual(tokenBytes, presented) ? verb : Command.NONE;
+  }
+
+  private static byte[] readLine(InputStream in) throws IOException {
+    byte[] buffer = new byte[MAX_REQUEST_BYTES];
+    int length = 0;
+    while (true) {
+      int b = in.read();
+      if (b < 0 || b == '\n') {
+        break;
+      }
+      if (length == MAX_REQUEST_BYTES) {
+        return null;
+      }
+      buffer[length++] = (byte) b;
+    }
+    if (length > 0 && buffer[length - 1] == '\r') {
+      length--;
+    }
+    return Arrays.copyOf(buffer, length);
+  }
+
+  private static int indexOfSpace(byte[] line) {
+    for (int i = 0; i < line.length; i++) {
+      if (line[i] == ' ') {
+        return i;
+      }
+    }
+    return -1;
+  }
+
+  private static Command parseVerb(byte[] line, int length) {
+    if (length != 4) {
+      return Command.NONE;
+    }
+    String verb = new String(line, 0, length, StandardCharsets.US_ASCII);
+    if ("STOP".equals(verb)) {
+      return Command.STOP;
+    }
+    if ("PING".equals(verb)) {
+      return Command.PING;
+    }
+    return Command.NONE;
+  }
+
+  private static boolean isPrintableToken(byte[] line, int offset) {
+    for (int i = offset; i < line.length; i++) {
+      int b = line[i] & 0xFF;
+      if (b <= 0x20 || b >= 0x7F) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private static void writeReply(Socket socket, String text) throws IOException {
+    OutputStream out = socket.getOutputStream();
+    out.write(text.getBytes(StandardCharsets.US_ASCII));
+    out.flush();
   }
 
   @Override
