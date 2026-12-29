@@ -120,6 +120,18 @@ public final class SpatialAoiGrid<T> {
 
   public static final class Scenes {
     private final SpatialAoiGrid<Session> grid = new SpatialAoiGrid<>(24);
+    private final double unitsPerMetre;
+
+    public Scenes() {
+      this(VillagePositionStream.configuredUnitsPerMetre());
+    }
+
+    public Scenes(double unitsPerMetre) {
+      if (!Double.isFinite(unitsPerMetre) || unitsPerMetre <= 0) {
+        throw new IllegalArgumentException("a positive world-units-per-metre scale is required");
+      }
+      this.unitsPerMetre = unitsPerMetre;
+    }
 
     public void update(Session clientSession) {
       float[] position = clientSession.scenePosition();
@@ -134,8 +146,8 @@ public final class SpatialAoiGrid<T> {
           clientSession,
           clientSession.currentStage(),
           clientSession.combatSector(),
-          position[0],
-          position[2]);
+          position[0] / unitsPerMetre,
+          position[2] / unitsPerMetre);
     }
 
     public void forget(Session clientSession) {

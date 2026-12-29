@@ -34,7 +34,7 @@ public final class VillagePositionStream {
   private final double unitsPerMetre;
   private final long origin;
   private final TieredInterestGrid grid = new TieredInterestGrid(CAPACITY);
-  private final SpatialAoiGrid.Scenes spatial = new SpatialAoiGrid.Scenes();
+  private final SpatialAoiGrid.Scenes spatial;
   private final IdentityHashMap<Session, Seat> active = new IdentityHashMap<>();
   private final Seat[] members = new Seat[CAPACITY];
   private final int[] selected = new int[CAPACITY];
@@ -85,13 +85,17 @@ public final class VillagePositionStream {
     return opcode == OP_ACTION_SYNC || opcode == OP_POSITION_SYNC || opcode == OP_DIRECTION_SYNC;
   }
 
+  static double configuredUnitsPerMetre() {
+    String scale = System.getProperty("jfzr.p14.aoi.unitsPerMetre", "10.0");
+    return Double.parseDouble(scale);
+  }
+
   public static VillagePositionStream configured(GameContext context) {
     if (!isEnabled()) {
       return null;
     }
-    String scale = System.getProperty("jfzr.p14.aoi.unitsPerMetre", "10.0");
     return new VillagePositionStream(
-        context.sessions(), context::sendPacket, System::nanoTime, Double.parseDouble(scale));
+        context.sessions(), context::sendPacket, System::nanoTime, configuredUnitsPerMetre());
   }
 
   public VillagePositionStream(SessionManager registry, BiConsumer<Session, Packet> sink,
@@ -103,6 +107,7 @@ public final class VillagePositionStream {
     send = sink;
     this.clock = clock;
     unitsPerMetre = scale;
+    this.spatial = new SpatialAoiGrid.Scenes(scale);
     origin = clock.getAsLong();
   }
 
