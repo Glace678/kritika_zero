@@ -39,6 +39,56 @@ public final class ProgressionReaderRegression {
           "other role's imprint changed");
       System.out.println("PASS imprint wallet/material/result/slot rollback and ordinary retry");
     }
+    verifyImprintingGuardrails(folder);
+  }
+
+  private static void verifyImprintingGuardrails(java.nio.file.Path folder) throws Exception {
+    try (var db = new Database(folder.resolve("imprint-guardrails.db").toString());
+        var connection = db.open();
+        var sql = connection.createStatement()) {
+      seedImprint(connection, "equip");
+      sql.execute("INSERT INTO character_inventory VALUES"
+          + "(10,11,0,'CheapPotion',1,0,20,0,0),"
+          + "(11,11,0,'NotInCatalog',3,2,5,0,0),"
+          + "(12,11,0,'OwnedImp',1,1,4,0,0)");
+      long coinsBefore = number(connection, "SELECT coin_count FROM p8_imprinting_wallet WHERE character_id=11");
+      long totalBefore = number(connection, "SELECT coalesce(sum(stack_count),0) FROM character_inventory WHERE character_id=11");
+      expectIllegalArgument(() -> ImprintingStore.disassembleImprinting(db, 11, "CheapPotion", 0, 5),
+          "non-catalog tab=1 item disassembly rejected");
+      expectIllegalArgument(() -> ImprintingStore.disassembleImprinting(db, 11, "NotInCatalog", 0, 1),
+          "non-catalog tab=3 item disassembly rejected");
+      expectIllegalArgument(() -> ImprintingStore.disassembleImprinting(db, 11, "OwnedImp", 0, 3),
+          "tab=1 copy of catalog item must not be consumed");
+      expectIllegalArgument(() -> ImprintingStore.composeImprinting(db, 11, "OwnedImp", 0, 1),
+          "grade=0 zero-material compose rejected");
+      require(number(connection, "SELECT coin_count FROM p8_imprinting_wallet WHERE character_id=11") == coinsBefore,
+          "rejected imprinting operations mutated wallet");
+      require(number(connection, "SELECT coalesce(sum(stack_count),0) FROM character_inventory WHERE character_id=11") == totalBefore,
+          "rejected imprinting operations mutated inventory");
+    }
+    verifyMissingCatalogFailClosed(folder);
+    System.out.println("PASS imprinting fail-closed catalog, tab=3 isolation, and upgrade-only compose");
+  }
+
+  private static void verifyMissingCatalogFailClosed(java.nio.file.Path folder) throws Exception {
+    try (var db = new Database(folder.resolve("imprint-missing-catalog.db").toString());
+        var connection = db.open();
+        var sql = connection.createStatement()) {
+      seedImprint(connection, "equip");
+      sql.execute("DROP TABLE ImprintingInfo");
+      long coinsBefore = number(connection, "SELECT coin_count FROM p8_imprinting_wallet WHERE character_id=11");
+      long totalBefore = number(connection, "SELECT coalesce(sum(stack_count),0) FROM character_inventory WHERE character_id=11");
+      expectIllegalArgument(() -> ImprintingStore.equipImprinting(db, 11, 0, "OwnedImp", 0),
+          "missing ImprintingInfo rejects equip");
+      expectIllegalArgument(() -> ImprintingStore.disassembleImprinting(db, 11, "OwnedImp", 0, 1),
+          "missing ImprintingInfo rejects disassemble");
+      expectIllegalArgument(() -> ImprintingStore.composeImprinting(db, 11, "OwnedImp", 1, 1),
+          "missing ImprintingInfo rejects compose");
+      require(number(connection, "SELECT coin_count FROM p8_imprinting_wallet WHERE character_id=11") == coinsBefore,
+          "missing catalog mutated wallet");
+      require(number(connection, "SELECT coalesce(sum(stack_count),0) FROM character_inventory WHERE character_id=11") == totalBefore,
+          "missing catalog mutated inventory");
+    }
   }
 
   private static void seedImprint(Connection db, String mode) throws Exception {
@@ -47,6 +97,8 @@ public final class ProgressionReaderRegression {
       sql.execute("CREATE TABLE game_character(id INTEGER PRIMARY KEY,delete_at INTEGER)");
       sql.execute("CREATE TABLE character_inventory(id INTEGER PRIMARY KEY,character_id,item_row_id,item_id,"
           + "tab,slot_index,stack_count,equipped,enhance_level)");
+      sql.execute("CREATE TABLE ImprintingInfo(Id TEXT PRIMARY KEY,BigImprintingTag TEXT)");
+      sql.execute("INSERT INTO ImprintingInfo VALUES('OwnedImp','')");
       sql.execute("INSERT INTO game_character VALUES(11,NULL),(22,NULL)");
       sql.execute("INSERT INTO p8_imprinting_wallet VALUES(11,100)");
       sql.execute("INSERT INTO character_inventory VALUES(1,11,0,'OwnedImp',3,0,2,0,0),"
@@ -158,5 +210,19 @@ public final class ProgressionReaderRegression {
     if (!ok) {
       throw new AssertionError(message);
     }
+  }
+
+  @FunctionalInterface
+  private interface ThrowingAction {
+    void run() throws Exception;
+  }
+
+  private static void expectIllegalArgument(ThrowingAction action, String message) throws Exception {
+    try {
+      action.run();
+    } catch (IllegalArgumentException expected) {
+      return;
+    }
+    throw new AssertionError("Expected IllegalArgumentException: " + message);
   }
 }

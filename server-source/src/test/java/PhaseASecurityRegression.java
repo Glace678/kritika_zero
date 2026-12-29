@@ -240,17 +240,24 @@ public final class PhaseASecurityRegression {
   }
 
   private static void testImprintingAndAwakening(Database db) throws Exception {
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement()) {
+      st.execute("CREATE TABLE IF NOT EXISTS ImprintingInfo(Id TEXT PRIMARY KEY, BigImprintingTag TEXT)");
+      st.execute("INSERT OR IGNORE INTO ImprintingInfo(Id, BigImprintingTag) VALUES('Imp_A', '')");
+    }
     expectThrows(() -> Phase8GameplayRouter.equipImprinting(db, 101, 0, "Fake_Imp", 20),
         "unowned imprinting equip rejected");
     expectThrows(() -> Phase8GameplayRouter.disassembleImprinting(db, 101, "Fake_Imp", 0, 5),
         "unowned imprinting disassembly blocked (no coin mint)");
     expectThrows(() -> Phase8GameplayRouter.composeImprinting(db, 101, "Imp_A", 0, 1),
-        "free compose rejected without coins");
+        "grade=0 compose rejected");
     try (Connection conn = db.open();
         Statement st = conn.createStatement()) {
       st.execute("INSERT INTO character_inventory(character_id,item_id,tab,slot_index,stack_count,equipped,enhance_level)"
-          + " VALUES(101,'Imp_A',3,0,4,0,0)");
+          + " VALUES(101,'Imp_A',3,0,4,0,0),(101,'Cheap_Potion',1,0,10,0,0)");
     }
+    expectThrows(() -> Phase8GameplayRouter.disassembleImprinting(db, 101, "Cheap_Potion", 0, 5),
+        "non-catalog tab=1 item disassembly rejected");
     expectThrows(() -> Phase8GameplayRouter.equipImprinting(db, 101, 0, "Imp_A", 5),
         "forged imprinting grade rejected");
     expectThrows(() -> Phase8GameplayRouter.equipImprinting(db, 101, 99, "Imp_A", 0),
@@ -262,6 +269,8 @@ public final class PhaseASecurityRegression {
     check(queryInt(db, "SELECT stack_count FROM character_inventory WHERE character_id=101 AND item_id='Imp_A' AND enhance_level=0") == 2,
         "inventory stack decremented 4->2");
     Phase8GameplayRouter.updateImprintingCoins(db, 101, 18);
+    expectThrows(() -> Phase8GameplayRouter.composeImprinting(db, 101, "Imp_A", 0, 1),
+        "grade=0 zero-material compose rejected even with coins");
     int afterCompose = Phase8GameplayRouter.composeImprinting(db, 101, "Imp_A", 1, 1);
     check(afterCompose == 0, "compose deducted 20 coins and 2x grade-0 materials");
     check(queryInt(db, "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE character_id=101 AND item_id='Imp_A' AND enhance_level=1") == 1,

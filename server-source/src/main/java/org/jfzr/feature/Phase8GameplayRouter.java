@@ -302,7 +302,7 @@ public final class Phase8GameplayRouter {
     String id = QuestCodec.readString(packetReader);
     int grade = (int) packetReader.u32();
     int count = (int) packetReader.u32();
-    if (packetReader.remaining() != 0 || id.isBlank() || grade < 0 || grade > MAX_IMPRINTING_GRADE
+    if (packetReader.remaining() != 0 || id.isBlank() || grade < 1 || grade > MAX_IMPRINTING_GRADE
         || count < 1 || count > 100) {
       throw new IllegalArgumentException("Invalid imprinting compose");
     }
