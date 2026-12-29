@@ -11,6 +11,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.Collections;
+import java.util.Locale;
 import java.util.Map;
 import java.util.WeakHashMap;
 import org.jfzr.data.Database;
@@ -41,7 +42,13 @@ final class P12EntitlementTransactions {
 
   record BuyableStatus(boolean buyable, long remainDays) {}
 
-  record EntitlementPurchase(int quantity, int progressedValue) {}
+  record EntitlementPurchase(int quantity, int progressedValue, long expiresAt) {
+    EntitlementPurchase(int quantity, int progressedValue) {
+      this(quantity, progressedValue, 0L);
+    }
+  }
+
+  private record BuyableTarget(int opcode, long oidProduct, QuotaRule quotaRule, String entitlementKey) {}
 
   record PreferenceWrite(String key, String fixedValue, int baseValue, int minDelta) {
     static PreferenceWrite fixed(String key, String value) {
@@ -132,6 +139,18 @@ final class P12EntitlementTransactions {
         stateDao, characterId, opcode, oidProduct, entitlementKey, expiresAt, progKey, progDelta, null, quotaRule);
   }
 
+  static EntitlementPurchase purchaseDurationEntitlementAtomic(
+      P12WaveStateDao stateDao,
+      int characterId,
+      int opcode,
+      long oidProduct,
+      String entitlementKey,
+      long durationMs,
+      QuotaRule quotaRule) {
+    return runPurchaseAtomic(
+        stateDao, characterId, opcode, oidProduct, entitlementKey, 0L, durationMs, null, 0, null, quotaRule);
+  }
+
   static EntitlementPurchase purchaseEntitlementAtomic(
       P12WaveStateDao stateDao,
       int characterId,
@@ -139,6 +158,22 @@ final class P12EntitlementTransactions {
       long oidProduct,
       String entitlementKey,
       long expiresAt,
+      String progKey,
+      int progDelta,
+      PreferenceWrite preference,
+      QuotaRule quotaRule) {
+    return runPurchaseAtomic(
+        stateDao, characterId, opcode, oidProduct, entitlementKey, expiresAt, 0L, progKey, progDelta, preference, quotaRule);
+  }
+
+  private static EntitlementPurchase runPurchaseAtomic(
+      P12WaveStateDao stateDao,
+      int characterId,
+      int opcode,
+      long oidProduct,
+      String entitlementKey,
+      long expiresAt,
+      long durationMs,
       String progKey,
       int progDelta,
       PreferenceWrite preference,
@@ -161,6 +196,7 @@ final class P12EntitlementTransactions {
                   oidProduct,
                   entitlementKey,
                   expiresAt,
+                  durationMs,
                   progKey,
                   progDelta,
                   preference,
@@ -173,6 +209,15 @@ final class P12EntitlementTransactions {
 
   static BuyableStatus checkBuyableStatus(
       P12WaveStateDao stateDao, int characterId, long oidProduct, QuotaRule defaultRule) {
+    return checkBuyableStatus(stateDao, characterId, 0, oidProduct, defaultRule);
+  }
+
+  static BuyableStatus checkBuyableStatus(
+      P12WaveStateDao stateDao,
+      int characterId,
+      int requestedOpcode,
+      long oidProduct,
+      QuotaRule defaultRule) {
     if (stateDao == null || characterId <= 0) {
       return new BuyableStatus(false, 0L);
     }
@@ -180,33 +225,160 @@ final class P12EntitlementTransactions {
     long now = System.currentTimeMillis();
     return stateDao.runAtomic(
         false,
-        connection -> {
-          if (!TradeModels.tableExists(connection, "cash_product")) {
-            return new BuyableStatus(false, 0L);
+        connection ->
+            evaluateBuyableInTx(connection, characterId, requestedOpcode, oidProduct, defaultRule, now));
+  }
+
+  private static BuyableStatus evaluateBuyableInTx(
+      Connection connection,
+      int characterId,
+      int requestedOpcode,
+      long oidProduct,
+      QuotaRule defaultRule,
+      long now)
+      throws SQLException {
+    if (!TradeModels.tableExists(connection, "cash_product")
+        || !TradeModels.tableExists(connection, "game_character")) {
+      return new BuyableStatus(false, 0L);
+    }
+    BuyableTarget target =
+        resolveBuyableTarget(connection, requestedOpcode, oidProduct, defaultRule);
+    if (target == null) {
+      return new BuyableStatus(false, 0L);
+    }
+    CatalogOffer offer =
+        P12EntitlementCatalogGuard.lookupEntitlementOffer(
+            connection, target.opcode(), target.oidProduct());
+    if (offer == null || offer.base().price() <= 0L) {
+      return new BuyableStatus(false, 0L);
+    }
+    QuotaRule rule = target.quotaRule();
+    String quotaKey = rule != null ? rule.quotaKey() : offer.base().productId();
+    QuotaState state = readQuotaRow(connection, characterId, quotaKey);
+    long remainDays =
+        state.expiresAt() > now
+            ? Math.max(1L, (state.expiresAt() - now + DAY_MS - 1L) / DAY_MS)
+            : 0L;
+    if (!passesCatalogGuardReadOnly(connection, characterId, target, offer)
+        || !isGlobalStockAvailable(connection, offer)) {
+      return new BuyableStatus(false, remainDays);
+    }
+    int defaultMax = rule != null ? rule.defaultMaxCount() : 0;
+    int maxCount = effectiveMaxCount(defaultMax, offer.purchaseLimit());
+    boolean activeBlocked = rule != null && rule.rejectWhileActive() && state.expiresAt() > now;
+    boolean countBlocked = maxCount > 0 && state.usedCount() >= maxCount;
+    return new BuyableStatus(!activeBlocked && !countBlocked, remainDays);
+  }
+
+  private static boolean passesCatalogGuardReadOnly(
+      Connection connection, int characterId, BuyableTarget target, CatalogOffer offer)
+      throws SQLException {
+    try {
+      BuyerIdentity buyer = P12EntitlementCatalogGuard.resolveBuyer(connection, characterId);
+      P12EntitlementCatalogGuard.validateOfferConstraints(
+          connection, buyer, characterId, target.opcode(), target.entitlementKey(), offer);
+      return true;
+    } catch (BusinessRejectionException rejected) {
+      return false;
+    }
+  }
+
+  private static boolean isGlobalStockAvailable(Connection connection, CatalogOffer offer)
+      throws SQLException {
+    if (!offer.hasSoldCount() || !offer.hasLimitProductCount()) {
+      return true;
+    }
+    String sql =
+        "SELECT COALESCE(sold_count, 0), COALESCE(limit_product_count, 0)"
+            + " FROM cash_product WHERE product_id = ? LIMIT 1";
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      stmt.setString(1, offer.base().productId());
+      try (ResultSet rows = stmt.executeQuery()) {
+        if (!rows.next()) {
+          return false;
+        }
+        int sold = rows.getInt(1);
+        int limit = rows.getInt(2);
+        return limit <= 0 || sold < limit;
+      }
+    }
+  }
+
+  private static BuyableTarget resolveBuyableTarget(
+      Connection connection, int requestedOpcode, long oidProduct, QuotaRule defaultRule)
+      throws SQLException {
+    if (requestedOpcode > 0) {
+      QuotaRule rule = P12CashShop.quotaRuleForOpcode(requestedOpcode);
+      if (rule == null && requestedOpcode == P12EconomyService.OP_CASHSHOP_PERIOD_PKG) {
+        rule = defaultRule;
+      }
+      return new BuyableTarget(
+          requestedOpcode,
+          oidProduct,
+          rule,
+          P12CashShop.entitlementKeyForOpcode(requestedOpcode, oidProduct));
+    }
+    if (oidProduct <= 0L) {
+      int opcode = P12EconomyService.OP_CASHSHOP_PERIOD_PKG;
+      QuotaRule rule = defaultRule != null ? defaultRule : P12CashShop.quotaRuleForOpcode(opcode);
+      return new BuyableTarget(opcode, 0L, rule, P12CashShop.entitlementKeyForOpcode(opcode, 0L));
+    }
+    return resolveTargetByOid(connection, oidProduct);
+  }
+
+  private static BuyableTarget resolveTargetByOid(Connection connection, long oidProduct)
+      throws SQLException {
+    boolean hasCategory = hasProductColumn(connection, "category");
+    String sql =
+        hasCategory
+            ? "SELECT product_id, COALESCE(category, '') FROM cash_product"
+                + " WHERE oid_product = ? AND on_shelf = 1 LIMIT 1"
+            : "SELECT product_id, '' FROM cash_product"
+                + " WHERE oid_product = ? AND on_shelf = 1 LIMIT 1";
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      stmt.setLong(1, oidProduct);
+      try (ResultSet rows = stmt.executeQuery()) {
+        if (rows.next()) {
+          int inferred = inferOpcodeFromProduct(rows.getString(1), rows.getString(2));
+          if (inferred <= 0) {
+            return null;
           }
-          EntitlementOffer offer =
-              lookupEntitlementOffer(connection, P12EconomyService.OP_CASHSHOP_PERIOD_PKG, oidProduct);
-          if (offer == null) {
-            return new BuyableStatus(false, 0L);
-          }
-          String quotaKey = defaultRule != null ? defaultRule.quotaKey() : offer.productId();
-          int maxCount =
-              effectiveMaxCount(
-                  defaultRule != null ? defaultRule.defaultMaxCount() : 0, offer.purchaseLimit());
-          QuotaState state = readQuotaRow(connection, characterId, quotaKey);
-          long remainDays =
-              state.expiresAt() > now ? Math.max(1L, (state.expiresAt() - now + DAY_MS - 1L) / DAY_MS) : 0L;
-          boolean activeBlocked = defaultRule != null && defaultRule.rejectWhileActive() && state.expiresAt() > now;
-          boolean countBlocked = maxCount > 0 && state.usedCount() >= maxCount;
-          boolean buyable = !activeBlocked && !countBlocked;
-          if (buyable && offer.accountLimit() > 0 && TradeModels.tableExists(connection, "game_character")) {
-            long accountId = resolveAccountIdOrZero(connection, characterId);
-            if (accountId > 0L && countAccountPurchases(connection, accountId, offer.productId()) >= offer.accountLimit()) {
-              buyable = false;
-            }
-          }
-          return new BuyableStatus(buyable, remainDays);
-        });
+          return new BuyableTarget(
+              inferred,
+              oidProduct,
+              P12CashShop.quotaRuleForOpcode(inferred),
+              P12CashShop.entitlementKeyForOpcode(inferred, oidProduct));
+        }
+      }
+    }
+    int asOpcode = (int) oidProduct;
+    if (oidProduct <= 0xFFFFL && P12CashShop.quotaRuleForOpcode(asOpcode) != null) {
+      return new BuyableTarget(
+          asOpcode,
+          0L,
+          P12CashShop.quotaRuleForOpcode(asOpcode),
+          P12CashShop.entitlementKeyForOpcode(asOpcode, 0L));
+    }
+    return null;
+  }
+
+  private static int inferOpcodeFromProduct(String productId, String category) {
+    String pid = productId == null ? "" : productId.trim().toLowerCase(Locale.ROOT);
+    String cat = category == null ? "" : category.trim().toUpperCase(Locale.ROOT);
+    if ("BATTLE_PASS".equals(cat) || pid.startsWith("battle_pass_")) {
+      return P12EconomyService.OP_CASHSHOP_BUY_BATTLE_PASS;
+    }
+    if ("CUSTOM_PACKAGE".equals(cat) || pid.startsWith("custom_package_")) {
+      return P12EconomyService.OP_CASHSHOP_BUY_CUSTOM;
+    }
+    if (!pid.startsWith("entitlement_")) {
+      return 0;
+    }
+    try {
+      return Integer.parseInt(pid.substring("entitlement_".length()), 16);
+    } catch (NumberFormatException ignored) {
+      return 0;
+    }
   }
 
   static QuotaState loadQuotaState(P12WaveStateDao stateDao, int characterId, String quotaKey) {
@@ -219,16 +391,11 @@ final class P12EntitlementTransactions {
 
   private static void enforceQuotaInTx(
       Connection connection,
-      long accountId,
       int characterId,
-      EntitlementOffer offer,
+      CatalogOffer offer,
       QuotaRule quotaRule,
       long now)
       throws SQLException {
-    if (offer.accountLimit() > 0
-        && countAccountPurchases(connection, accountId, offer.productId()) >= offer.accountLimit()) {
-      throw new BusinessRejectionException("Account purchase limit reached");
-    }
     if (quotaRule == null) {
       return;
     }
@@ -294,22 +461,6 @@ final class P12EntitlementTransactions {
     }
   }
 
-  private static int countAccountPurchases(Connection connection, long accountId, String productId)
-      throws SQLException {
-    if (!TradeModels.tableExists(connection, "cash_purchase_log")) {
-      return 0;
-    }
-    String sql =
-        "SELECT COUNT(*) FROM cash_purchase_log WHERE account_id = ? AND product_id = ? AND result = 'OK'";
-    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
-      stmt.setLong(1, accountId);
-      stmt.setString(2, productId);
-      try (ResultSet rows = stmt.executeQuery()) {
-        return rows.next() ? rows.getInt(1) : 0;
-      }
-    }
-  }
-
   private static boolean hasProductColumn(Connection connection, String columnName) throws SQLException {
     try (Statement st = connection.createStatement();
         ResultSet rows = st.executeQuery("PRAGMA table_info(cash_product)")) {
@@ -322,48 +473,33 @@ final class P12EntitlementTransactions {
     return false;
   }
 
-  private static EntitlementOffer lookupEntitlementOffer(
-      Connection connection, int opcode, long oidProduct) throws SQLException {
-    boolean byOid = oidProduct > 0L;
-    boolean hasLimit = hasProductColumn(connection, "purchase_limit");
-    boolean hasAcctLimit = hasProductColumn(connection, "account_max_quantity");
-    String limitCols =
-        (hasLimit ? ", COALESCE(purchase_limit, 0)" : ", 0")
-            + (hasAcctLimit ? ", COALESCE(account_max_quantity, 0)" : ", 0");
-    String where = byOid ? "WHERE oid_product = ? AND on_shelf = 1 LIMIT 1" : "WHERE product_id = ? AND on_shelf = 1 LIMIT 1";
-    String sql =
-        "SELECT product_id, price_point, COALESCE(discount_price, 0), is_cash_usable, is_gold_usable"
-            + limitCols
-            + " FROM cash_product "
-            + where;
-    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
-      if (byOid) {
-        stmt.setLong(1, oidProduct);
-      } else {
-        stmt.setString(1, "entitlement_" + Integer.toHexString(opcode));
-      }
-      try (ResultSet rows = stmt.executeQuery()) {
-        if (!rows.next()) {
-          return null;
-        }
-        long basePrice = rows.getLong(2);
-        long discount = rows.getLong(3);
-        long effective = discount > 0L && discount <= basePrice ? discount : basePrice;
-        boolean cashUsable = rows.getInt(4) == 1;
-        boolean goldUsable = rows.getInt(5) == 1;
-        if (effective <= 0L || (!cashUsable && !goldUsable)) {
-          return null;
-        }
-        return new EntitlementOffer(
-            rows.getString(1), effective, cashUsable, Math.max(0, rows.getInt(6)), Math.max(0, rows.getInt(7)));
-      }
+  private static long resolveEffectiveExpiresAt(
+      Connection connection,
+      int characterId,
+      String entitlementKey,
+      QuotaRule quotaRule,
+      long expiresAt,
+      long durationMs,
+      long now)
+      throws SQLException {
+    if (durationMs <= 0L) {
+      return expiresAt;
     }
+    long existing = readEntitlementExpiresAt(connection, characterId, entitlementKey);
+    if (quotaRule != null) {
+      QuotaState quotaState = readQuotaRow(connection, characterId, quotaRule.quotaKey());
+      existing = Math.max(existing, quotaState.expiresAt());
+    }
+    return Math.max(existing, now) + durationMs;
   }
 
-  private static long resolveAccountIdOrZero(Connection connection, int characterId) throws SQLException {
-    String sql = "SELECT account_id FROM game_character WHERE id = ? AND delete_at IS NULL";
+  private static long readEntitlementExpiresAt(
+      Connection connection, int characterId, String productKey) throws SQLException {
+    String sql =
+        "SELECT expires_at FROM p12_cashshop_entitlement WHERE character_id = ? AND product_key = ?";
     try (PreparedStatement stmt = connection.prepareStatement(sql)) {
       stmt.setInt(1, characterId);
+      stmt.setString(2, productKey);
       try (ResultSet rows = stmt.executeQuery()) {
         return rows.next() ? rows.getLong(1) : 0L;
       }
@@ -377,6 +513,7 @@ final class P12EntitlementTransactions {
       long oidProduct,
       String entitlementKey,
       long expiresAt,
+      long durationMs,
       String progKey,
       int progDelta,
       PreferenceWrite preference,
@@ -396,18 +533,18 @@ final class P12EntitlementTransactions {
     BuyerIdentity buyer = P12EntitlementCatalogGuard.resolveBuyer(connection, characterId);
     P12EntitlementCatalogGuard.validateOfferConstraints(
         connection, buyer, characterId, opcode, entitlementKey, offer);
-    EntitlementOffer quotaOffer = lookupEntitlementOffer(connection, opcode, oidProduct);
-    if (quotaOffer == null) {
-      quotaOffer = offer.base();
-    }
-    enforceQuotaInTx(connection, buyer.accountId(), characterId, quotaOffer, quotaRule, now);
+    enforceQuotaInTx(connection, characterId, offer, quotaRule, now);
     P12EntitlementCatalogGuard.consumeGlobalStockInTx(connection, offer);
     long balanceAfter = deductCurrency(connection, buyer.accountId(), characterId, offer.base());
     recordGoldLedgerInTx(connection, characterId, opcode, offer.base(), balanceAfter);
-    int quantity = upsertEntitlementInTx(connection, characterId, entitlementKey, expiresAt);
+    long effectiveExpiresAt =
+        resolveEffectiveExpiresAt(
+            connection, characterId, entitlementKey, quotaRule, expiresAt, durationMs, now);
+    int quantity = upsertEntitlementInTx(connection, characterId, entitlementKey, effectiveExpiresAt);
     if (quotaRule != null) {
-      int effectiveMax = effectiveMaxCount(quotaRule.defaultMaxCount(), quotaOffer.purchaseLimit());
-      upsertQuotaInTx(connection, characterId, quotaRule.quotaKey(), effectiveMax, expiresAt, now);
+      int effectiveMax = effectiveMaxCount(quotaRule.defaultMaxCount(), offer.purchaseLimit());
+      upsertQuotaInTx(
+          connection, characterId, quotaRule.quotaKey(), effectiveMax, effectiveExpiresAt, now);
     }
     int progressed =
         progKey == null ? 0 : incrementProgressionInTx(connection, characterId, progKey, progDelta);
@@ -426,7 +563,7 @@ final class P12EntitlementTransactions {
         offer.base().productId(),
         offer.base().price(),
         cashPointAfter);
-    return new EntitlementPurchase(quantity, progressed);
+    return new EntitlementPurchase(quantity, progressed, effectiveExpiresAt);
   }
 
   private static void recordGoldLedgerInTx(

@@ -41,10 +41,37 @@ final class P12CashShop {
       new P12EntitlementTransactions.QuotaRule("multi_pet_unlock", 1, false);
   private static final P12EntitlementTransactions.QuotaRule AVATAR_QS_QUOTA =
       new P12EntitlementTransactions.QuotaRule("avatar_quickslot_expand", 4, false);
+  private static final P12EntitlementTransactions.QuotaRule SOUL_SLOT_QUOTA =
+      new P12EntitlementTransactions.QuotaRule("soul_capacity_expand", 8, false);
   private static final P12EntitlementTransactions.QuotaRule PERIOD_PKG_QUOTA =
       new P12EntitlementTransactions.QuotaRule("period_package", 0, true);
   private static final P12EntitlementTransactions.QuotaRule VIP_BOOST_QUOTA =
       new P12EntitlementTransactions.QuotaRule("vip_boost", 0, false);
+
+  static P12EntitlementTransactions.QuotaRule quotaRuleForOpcode(int opcode) {
+    return switch (opcode) {
+      case OP_CASHSHOP_ADD_PLAYER_SLOT -> PLAYER_SLOT_QUOTA;
+      case OP_CASHSHOP_BANK_EXPAND -> BANK_EXPAND_QUOTA;
+      case OP_CASHSHOP_PLANT_SLOT -> PLANT_SLOT_QUOTA;
+      case OP_CASHSHOP_MULTI_PET -> MULTI_PET_QUOTA;
+      case OP_CASHSHOP_EXPAND_AVATAR_QS -> AVATAR_QS_QUOTA;
+      case OP_CASHSHOP_EXPAND_SOUL -> SOUL_SLOT_QUOTA;
+      case OP_CASHSHOP_PERIOD_PKG -> PERIOD_PKG_QUOTA;
+      case OP_CASHSHOP_VIP_BOOST -> VIP_BOOST_QUOTA;
+      default -> null;
+    };
+  }
+
+  static String entitlementKeyForOpcode(int opcode, long oidProduct) {
+    return switch (opcode) {
+      case OP_CASHSHOP_ADD_PLAYER_SLOT -> "premium_player_slot";
+      case OP_CASHSHOP_EXPAND_AVATAR_QS -> "avatar_quickslot_expand";
+      case OP_CASHSHOP_EXPAND_SOUL -> "soul_capacity_expand";
+      case OP_CASHSHOP_BUY_CUSTOM -> "custom_package";
+      case OP_CASHSHOP_BUY_BATTLE_PASS -> "battle_pass:" + oidProduct;
+      default -> "entitlement_" + Integer.toHexString(opcode);
+    };
+  }
 
   static void handleCashShop(
       P12WaveStateDao stateDao,
@@ -87,10 +114,18 @@ final class P12CashShop {
       return;
     }
     if (opcode == OP_CASHSHOP_CHECK_BUYABLE) {
-      long oidProduct = packet.bodyLength() >= 4 ? new PacketReader(packet.body()).u32() : 0L;
+      long oidProduct = 0L;
+      int targetOpcode = 0;
+      if (packet.bodyLength() >= 4) {
+        PacketReader reader = new PacketReader(packet.body());
+        oidProduct = reader.u32();
+        if (reader.remaining() >= 4) {
+          targetOpcode = (int) reader.u32();
+        }
+      }
       var status =
           P12EntitlementTransactions.checkBuyableStatus(
-              stateDao, characterId, oidProduct, PERIOD_PKG_QUOTA);
+              stateDao, characterId, targetOpcode, oidProduct, PERIOD_PKG_QUOTA);
       overrides.put("Result", status.buyable() ? 0 : 1);
       overrides.put("RemainDate", status.remainDays());
     }
@@ -125,6 +160,7 @@ final class P12CashShop {
           "SoulCapacity",
           16,
           "soul_capacity",
+          SOUL_SLOT_QUOTA,
           overrides);
     }
     if (opcode == OP_CASHSHOP_BUY_BATTLE_PASS) {
@@ -177,13 +213,31 @@ final class P12CashShop {
       return purchaseSimpleQuotaEntitlement(
           stateDao, characterId, opcode, 0L, null, 0, MULTI_PET_QUOTA, overrides);
     }
-    if (opcode == OP_CASHSHOP_VIP_BOOST || opcode == OP_CASHSHOP_PERIOD_PKG) {
+    if (opcode == OP_CASHSHOP_VIP_BOOST) {
+      return purchaseVipBoost(stateDao, characterId, overrides);
+    }
+    if (opcode == OP_CASHSHOP_PERIOD_PKG) {
       long expiresAt = System.currentTimeMillis() + THIRTY_DAYS_MS;
-      var rule = opcode == OP_CASHSHOP_PERIOD_PKG ? PERIOD_PKG_QUOTA : VIP_BOOST_QUOTA;
       return purchaseSimpleQuotaEntitlement(
-          stateDao, characterId, opcode, expiresAt, null, 0, rule, overrides);
+          stateDao, characterId, opcode, expiresAt, null, 0, PERIOD_PKG_QUOTA, overrides);
     }
     return false;
+  }
+
+  private static boolean purchaseVipBoost(
+      P12WaveStateDao stateDao, int characterId, Map<String, Object> overrides) {
+    String key = "entitlement_" + Integer.toHexString(OP_CASHSHOP_VIP_BOOST);
+    P12EntitlementTransactions.EntitlementPurchase purchased =
+        P12EntitlementTransactions.purchaseDurationEntitlementAtomic(
+            stateDao, characterId, OP_CASHSHOP_VIP_BOOST, 0L, key, THIRTY_DAYS_MS, VIP_BOOST_QUOTA);
+    if (purchased == null) {
+      overrides.put("Result", 1);
+      overrides.put("BoostExpiredTime", 0L);
+      return true;
+    }
+    overrides.put("Result", 0);
+    overrides.put("BoostExpiredTime", purchased.expiresAt());
+    return true;
   }
 
   private static boolean purchaseSimpleQuotaEntitlement(
@@ -260,21 +314,6 @@ final class P12CashShop {
         true);
     overrides.put("OidProduct", (int) productId);
     return true;
-  }
-
-  private static boolean purchaseProgressionEntitlement(
-      P12WaveStateDao stateDao,
-      int characterId,
-      int opcode,
-      String entitlementKey,
-      String progKey,
-      int delta,
-      String replyField,
-      int baseValue,
-      String prefKey,
-      Map<String, Object> overrides) {
-    return purchaseProgressionEntitlement(
-        stateDao, characterId, opcode, entitlementKey, progKey, delta, replyField, baseValue, prefKey, null, overrides);
   }
 
   private static boolean purchaseProgressionEntitlement(
