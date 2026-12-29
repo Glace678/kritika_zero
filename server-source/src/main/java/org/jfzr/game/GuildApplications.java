@@ -6,6 +6,8 @@ package org.jfzr.game;
 
 import static org.jfzr.game.GuildSync.number;
 import static org.jfzr.game.GuildSync.text;
+import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import org.jfzr.data.dao.CharacterDao;
@@ -192,12 +194,11 @@ final class GuildApplications {
 
   void cancelGuildApplication(
       Session clientSession, long characterId, Map<String, Object> lookup) {
-    GuildDao.Guild guild3 = this.dao.find(number(lookup, "OidGuild"), text(lookup, "GuildId"));
-    int cancel =
+    GuildDao.Change cancelled =
         this.dao.cancel(characterId, number(lookup, "OidGuild"), text(lookup, "GuildId"));
-    GuildSync.send(ctx, clientSession, 30280, GuildSync.m("Result", (long) cancel));
-    if (guild3 != null && cancel == 0) {
-      this.notifyApplicants(guild3);
+    GuildSync.send(ctx, clientSession, 30280, GuildSync.m("Result", (long) cancelled.result()));
+    if (cancelled.changed() && cancelled.guild() != null) {
+      this.notifyApplicants(cancelled.guild());
     }
   }
 
@@ -230,13 +231,30 @@ final class GuildApplications {
   }
 
   private void notifyApplicants(GuildDao.Guild inputGuild) {
-    for (Session clientSession : this.ctx.sessions().all()) {
-      if (clientSession.characterId() > 0) {
-        GuildDao.Guild currentGuild = this.dao.current((long) clientSession.characterId());
-        if (currentGuild != null && currentGuild.oid() == inputGuild.oid()) {
-          this.applicants(clientSession, inputGuild.id());
-        }
+    var reviewers = new HashSet<Long>();
+    for (GuildDao.Member member : this.dao.members(inputGuild.oid())) {
+      if ("MASTER".equals(member.grade()) || "MANAGER".equals(member.grade())) {
+        reviewers.add(member.character());
       }
+    }
+    if (reviewers.isEmpty()) {
+      return;
+    }
+    var targets = new ArrayList<Session>();
+    for (Session clientSession : this.ctx.sessions().all()) {
+      if (clientSession.characterId() > 0 && reviewers.contains((long) clientSession.characterId())) {
+        targets.add(clientSession);
+      }
+    }
+    if (targets.isEmpty()) {
+      return;
+    }
+    var rows =
+        this.dao.applicants(inputGuild.oid()).stream()
+            .map(GuildApplications::applicantRow)
+            .toList();
+    for (Session target : targets) {
+      sendApplicants(target, 0L, rows);
     }
   }
 

@@ -105,7 +105,7 @@ public final class GuildDao {
     return GuildGovernance.kick(this, kickId, kickKey, inputKickKey);
   }
 
-  public int cancel(long cancelId, long inputCancelId, String cancelKey) {
+  public GuildDao.Change cancel(long cancelId, long inputCancelId, String cancelKey) {
     return GuildGovernance.cancel(this, cancelId, inputCancelId, cancelKey);
   }
 

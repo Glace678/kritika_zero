@@ -616,6 +616,66 @@ public final class ZenithGuildStageRegression {
     }
   }
 
+  private static void cancelApplication(GuildHandler handler, Session session, String guild, long oid) {
+    byte[] encoded = org.jfzr.protocol.GuildCodec.encode(54617, GuildSync.m("GuildId", guild, "OidGuild", oid));
+    require(handler.handle(session, 54617, java.util.Arrays.copyOf(encoded, encoded.length + 3)), "handled 54617");
+  }
+
+  private static long cancelResult(java.util.List<org.jfzr.protocol.Packet> packets) {
+    var reply = packets.stream().filter(p -> p.opcode() == 30280).findFirst().orElseThrow();
+    return ((Number) org.jfzr.protocol.GuildCodec.decode(30280, reply.body()).values().get("Result")).longValue();
+  }
+
+  private static void verifyCancelApplicationValidationAndNotify() throws Exception {
+    var dir = java.nio.file.Files.createTempDirectory("guild-cancel-notify-");
+    var cfg = new org.jfzr.config.ServerConfig("127.0.0.1", 39138, 39136, 39135, dir.resolve("t.db").toString(),
+        dir.toString(), org.jfzr.config.ServerConfig.FrameMode.FRAMED, 4096, "TestWorld", "OK",
+        "127.0.0.1", "INFO", false, 0, false, false, "", false, 6, 8, 30, 15, false, "",
+        org.jfzr.balance.SoloBalance.VANILLA);
+    try (var db = new org.jfzr.data.Database(cfg.databasePath())) {
+      seedInvitationFixture(dir, db);
+      commandSql(db, "INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,exp,gold)"
+          + " VALUES(14,1,4,'NormalMember',1,99,0,100)");
+      commandSql(db, "INSERT INTO guild_member VALUES(14,701,'NORMAL','','',0,0,0)");
+      commandSql(db, "INSERT INTO guild_application VALUES(701,12,'Please accept',0)");
+      try (var ctx = new GameContext(cfg, db, org.jfzr.protocol.WaveSpawner.prepareResourceRoot(dir.toString()))) {
+        var handler = new GuildHandler(ctx);
+        Session master = onlineSession(ctx, "master", 10);
+        Session outsider = onlineSession(ctx, "outsider", 11);
+        Session applicant = onlineSession(ctx, "applicant", 12);
+        Session normal = onlineSession(ctx, "normal", 14);
+        cancelApplication(handler, outsider, "WrongGuild", 701L);
+        require(cancelResult(drainFrames(outsider)) == 1L && drainFrames(master).isEmpty()
+            && drainFrames(normal).isEmpty() && guildCount(db, "guild_application", 701) == 1,
+            "outsider mismatched guild cancel must fail without broadcast");
+        cancelApplication(handler, outsider, "InviteDemo", 701L);
+        require(cancelResult(drainFrames(outsider)) == 1L && drainFrames(master).isEmpty()
+            && drainFrames(normal).isEmpty() && guildCount(db, "guild_application", 701) == 1,
+            "outsider matching guild cancel must fail without broadcast");
+        cancelApplication(handler, applicant, "WrongGuild", 701L);
+        require(cancelResult(drainFrames(applicant)) == 1L && drainFrames(master).isEmpty()
+            && drainFrames(normal).isEmpty() && guildCount(db, "guild_application", 701) == 1,
+            "applicant mismatched guild cancel must fail without broadcast");
+        cancelApplication(handler, applicant, "InviteDemo", 701L);
+        require(cancelResult(drainFrames(applicant)) == 0L && guildCount(db, "guild_application", 701) == 0,
+            "legal applicant cancel must succeed and delete row");
+        var masterFrames = drainFrames(master);
+        require(masterFrames.size() == 1 && masterFrames.getFirst().opcode() == 48053,
+            "master must receive single 48053 update");
+        var masterPayload = org.jfzr.protocol.GuildCodec.decode(48053, masterFrames.getFirst().body()).values();
+        require(((Number) masterPayload.get("Result")).longValue() == 0L
+            && ((java.util.List<?>) masterPayload.get("ApplicantList")).isEmpty(),
+            "master 48053 must carry Result=0 and empty ApplicantList");
+        require(drainFrames(normal).isEmpty(), "normal member must not receive 48053 error frame");
+        cancelApplication(handler, applicant, "InviteDemo", 701L);
+        require(cancelResult(drainFrames(applicant)) == 1L && drainFrames(master).isEmpty()
+            && drainFrames(normal).isEmpty(),
+            "replayed cancel must return Result=1 without broadcast");
+        System.out.println("PASS guild cancel 54617 validation & manager-only 48053 notify");
+      }
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     if (args.length == 2 && "--ordinary-governance".equals(args[0])) {
       governanceFixture(args[1]);
@@ -629,6 +689,7 @@ public final class ZenithGuildStageRegression {
     paired(client);
     governanceFixture("invite-revocation");
     verifyInvitationReplyBroadcast();
+    verifyCancelApplicationValidationAndNotify();
     System.out.println("PASS ZenithGuildStageRegression: absent, selecting, 200 ordered transitions");
   }
 }
