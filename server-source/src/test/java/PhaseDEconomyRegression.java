@@ -73,6 +73,7 @@ public final class PhaseDEconomyRegression {
       testMixedMailDoubleEntryConservation(db);
       testEscrowEnchantAndPityPreservation(db);
       testFallbackTradeTradabilityAndEscrowDia();
+      AuctionExpiryAndPriceRegression.wireStackAndUnifiedLimit();
     }
     System.out.println("PASS PhaseDEconomyRegression checks=" + checks);
   }

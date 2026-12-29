@@ -141,6 +141,19 @@ public final class Phase9Auction {
         });
   }
 
+  static long countActiveListingsAcrossTables(Connection conn, long sellerId) throws SQLException {
+    long active = 0L;
+    if (TradeModels.tableExists(conn, "auction_listings")) {
+      active += one(
+          conn, "SELECT count(*) FROM auction_listings WHERE seller_id=? AND status='ACTIVE'", sellerId);
+    }
+    if (TradeModels.tableExists(conn, "p9_trades")) {
+      active += one(
+          conn, "SELECT count(*) FROM p9_trades WHERE owner=? AND qty>0", sellerId);
+    }
+    return active;
+  }
+
   static long insertFullListing(
       Connection conn, long sellerId, int tab, int slotIndex, int count,
       long buyoutPrice, long startBid, long durationSec, long nowSec) throws SQLException {
@@ -148,9 +161,7 @@ public final class Phase9Auction {
     if (buyoutPrice > Integer.MAX_VALUE || startBid > Integer.MAX_VALUE) {
       throw new IllegalArgumentException("Auction price exceeds the supported wallet amount");
     }
-    long activeCount = one(
-        conn, "SELECT count(*) FROM auction_listings WHERE seller_id=? AND status='ACTIVE'", sellerId);
-    require(activeCount < MAX_ACTIVE_LISTINGS);
+    require(countActiveListingsAcrossTables(conn, sellerId) < MAX_ACTIVE_LISTINGS);
     EscrowedItemSpec spec =
         TradeModels.extractItemForEscrow(conn, sellerId, tab, slotIndex, count, 0L);
     var meta = readItemMarketMeta(conn, spec.itemRowId(), spec.itemId());
