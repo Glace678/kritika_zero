@@ -24,8 +24,7 @@ final class PartyDirectoryOps {
       PartyState state, Session requester, String targetLeaderName, String password) {
     Session target = state.findSessionByName(targetLeaderName);
     if (target == null) {
-      state.sink.accept(requester, PartyModels.encodeIntResult(PartyModels.OP_S2C_JOIN_PARTY_RESULT, 2));
-      return new ActionResult(Status.TARGET_OFFLINE, 2, "TARGET_OFFLINE", null);
+      return rejectJoin(state, requester, Status.TARGET_OFFLINE, 2, "TARGET_OFFLINE");
     }
     PartySnapshot snap;
     Session leader;
@@ -35,24 +34,19 @@ final class PartyDirectoryOps {
       MutableParty p = state.byMember.get(target.characterId());
       if (p == null || state.byMember.containsKey(requester.characterId())) {
         int code = p == null ? 1 : 5;
-        state.sink.accept(requester, PartyModels.encodeIntResult(PartyModels.OP_S2C_JOIN_PARTY_RESULT,
-            code));
         var reason = p == null ? Status.PARTY_NOT_FOUND : Status.ALREADY_IN_PARTY;
-        return new ActionResult(reason, code, "REJECTED", null);
+        return rejectJoin(state, requester, reason, code, "REJECTED");
       }
       if (!p.password.isEmpty() && !p.password.equals(password == null ? "" : password)) {
-        state.sink.accept(requester, PartyModels.encodeIntResult(PartyModels.OP_S2C_JOIN_PARTY_RESULT, 8));
-        return new ActionResult(Status.WRONG_PASSWORD, 8, "WRONG_PASSWORD", null);
+        return rejectJoin(state, requester, Status.WRONG_PASSWORD, 8, "WRONG_PASSWORD");
       }
       if (p.members.size() >= p.maxMemberCount) {
-        state.sink.accept(requester, PartyModels.encodeIntResult(PartyModels.OP_S2C_JOIN_PARTY_RESULT, 4));
-        return new ActionResult(Status.PARTY_FULL, 4, "PARTY_FULL", null);
+        return rejectJoin(state, requester, Status.PARTY_FULL, 4, "PARTY_FULL");
       }
       // A visible member can outlast a leader change. Only the current leader receives a join request.
       leader = state.findSessionByCharId(p.leaderCharId);
       if (leader == null) {
-        state.sink.accept(requester, PartyModels.encodeIntResult(PartyModels.OP_S2C_JOIN_PARTY_RESULT, 2));
-        return new ActionResult(Status.TARGET_OFFLINE, 2, "TARGET_OFFLINE", null);
+        return rejectJoin(state, requester, Status.TARGET_OFFLINE, 2, "TARGET_OFFLINE");
       }
       MutableMember m = state.memberFromSession(requester);
       joinerSnap = m.snapshot();
@@ -74,6 +68,13 @@ final class PartyDirectoryOps {
       state.sink.accept(requester, PartyModels.encodePartyInfoResult(snap, true));
     }
     return new ActionResult(Status.OK, 0, autoJoined ? "AUTO_JOINED" : "REQUESTED", snap);
+  }
+
+  private static ActionResult rejectJoin(
+      PartyState state, Session requester, Status status, int code, String message) {
+    state.sink.accept(
+        requester, PartyModels.encodeIntResult(PartyModels.OP_S2C_JOIN_PARTY_RESULT, code));
+    return new ActionResult(status, code, message, null);
   }
 
   static ActionResult acceptJoin(
@@ -105,14 +106,14 @@ final class PartyDirectoryOps {
       }
       snap = p.snapshot();
     }
-    return finishAcceptJoin(state, leader, req, accepted, snap, added);
+    return finishAcceptJoin(state, leader, req, snap, added);
   }
 
   private static ActionResult finishAcceptJoin(
-      PartyState state, Session leader, JoinRequestRecord req, boolean accepted,
+      PartyState state, Session leader, JoinRequestRecord req,
       PartySnapshot snap, MemberSnapshot added) {
     Session joiner = state.findSessionByCharId(req.requesterCharId());
-    int code = accepted && added != null ? 0 : 1;
+    int code = added != null ? 0 : 1;
     state.sink.accept(leader, PartyModels.encodeIntResult(PartyModels.OP_S2C_ACCEPT_JOIN_PARTY_RESULT,
         code));
     if (joiner != null) {
