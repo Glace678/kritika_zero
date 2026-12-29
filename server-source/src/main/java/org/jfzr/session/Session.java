@@ -60,7 +60,6 @@ public final class Session {
 
   private volatile ICryptor enc = IdentityCryptor.INSTANCE;
   private volatile ICryptor dec = IdentityCryptor.INSTANCE;
-  private final StringBuilder txTrace = new StringBuilder();
   private volatile int handshakeEncKey;
   private volatile int handshakeDecKey;
   private volatile int handshakeGst;
