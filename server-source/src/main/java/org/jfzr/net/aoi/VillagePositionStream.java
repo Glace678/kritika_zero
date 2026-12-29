@@ -445,36 +445,61 @@ public final class VillagePositionStream {
     long now = clock.getAsLong();
     MotionState state = motionStates.get(sender);
     boolean sameCtx = state != null && state.sameContext(sender);
-    if (sameCtx
-        && kind == StampKind.POSITION
-        && state.hasPositionTimestamp
-        && (stamp - state.lastPositionTimestamp) < 0) {
-      return false;
-    }
-    if (sameCtx
-        && kind == StampKind.ACTION
-        && state.hasActionClientTime
-        && (stamp - state.lastActionClientTime) < 0) {
+    if (!acceptTimestamp(state, sameCtx, kind, stamp)) {
       return false;
     }
     float[] prev = sender.scenePosition();
     if (prev != null && prev.length >= 3) {
-      double elapsedSec = sameCtx ? (now - state.lastAcceptedNanos) / 1e9 : 0.0;
-      double allowed = limits.allowedMetres(elapsedSec);
+      double clamped = MotionLimits.clampElapsed(sameCtx ? (now - state.lastAcceptedNanos) / 1e9 : 0.0);
+      double availHoriz = (sameCtx ? state.horizBudget : limits.burstMetres()) + limits.maxSpeedMps() * clamped;
+      double availClimb = (sameCtx ? state.climbBudget : limits.climbBurstMetres()) + limits.maxClimbSpeedMps() * clamped;
+      double availFall = (sameCtx ? state.fallBudget : limits.fallBurstMetres()) + limits.maxFallSpeedMps() * clamped;
       double horiz = Math.hypot(pos[0] - prev[0], pos[2] - prev[2]) / unitsPerMetre;
-      double vert = Math.abs(pos[1] - prev[1]) / unitsPerMetre;
-      if (horiz > allowed || vert > allowed) {
+      double dy = (pos[1] - prev[1]) / unitsPerMetre;
+      double climb = Math.max(0.0, dy);
+      double fall = Math.max(0.0, -dy);
+      if (horiz > availHoriz || climb > availClimb || fall > availFall) {
         return false;
       }
+      state = ensureMotionState(sender, state, sameCtx);
+      state.setBudgets(
+          Math.min(limits.burstMetres(), availHoriz - horiz),
+          Math.min(limits.climbBurstMetres(), availClimb - climb),
+          Math.min(limits.fallBurstMetres(), availFall - fall));
+    } else {
+      state = ensureMotionState(sender, state, sameCtx);
     }
+    recordAcceptedStamp(state, now, kind, stamp);
+    return true;
+  }
+
+  private static boolean acceptTimestamp(MotionState state, boolean sameCtx, StampKind kind, int stamp) {
+    if (!sameCtx) {
+      return true;
+    }
+    if (kind == StampKind.POSITION
+        && state.hasPositionTimestamp
+        && (stamp - state.lastPositionTimestamp) < 0) {
+      return false;
+    }
+    return kind != StampKind.ACTION
+        || !state.hasActionClientTime
+        || (stamp - state.lastActionClientTime) >= 0;
+  }
+
+  private MotionState ensureMotionState(Session sender, MotionState state, boolean sameCtx) {
     if (state == null) {
       state = new MotionState();
       motionStates.put(sender, state);
     }
     if (!sameCtx) {
-      state.resetContext(sender);
+      state.resetContext(sender, limits);
       fanoutTimestamps.remove(sender);
     }
+    return state;
+  }
+
+  private static void recordAcceptedStamp(MotionState state, long now, StampKind kind, int stamp) {
     state.lastAcceptedNanos = now;
     if (kind == StampKind.POSITION) {
       state.lastPositionTimestamp = stamp;
@@ -483,7 +508,6 @@ public final class VillagePositionStream {
       state.lastActionClientTime = stamp;
       state.hasActionClientTime = true;
     }
-    return true;
   }
 
   private boolean canBroadcast(Session sender) {
