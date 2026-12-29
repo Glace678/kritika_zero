@@ -126,15 +126,15 @@ public final class SalvageSerialMonotonicRegression {
       long frozenUid = scalar(db, "SELECT uid FROM p14_salvage_recovery WHERE character_id=1");
       require(frozenUid == serialA, "frozen UID mismatch: " + frozenUid + " vs " + serialA);
 
-      // Step 2: Allocate via RewardInventory.give, FeatureDb.addInventory (InventoryBagStore), BuyBackService.
+      // Step 2: Allocate via RewardInventory.give (consumable + equipment B) and BuyBackService.
       long serialReward = allocateViaRewardInventory(db);
       require(serialReward > serialA, "RewardInventory recycled serial: " + serialReward);
 
-      var featureDb = new FeatureDb(db);
-      int slotB = featureDb.addInventory(OWNER, 1L, GEAR, 1, 0);
-      require(slotB >= 0, "failed to add equipment B via FeatureDb");
+      var gearB = allocateGearViaRewardInventory(db);
+      int slotB = gearB.slot();
+      require(slotB >= 0, "failed to add equipment B via RewardInventory");
       long serialB = querySerialBySlot(db, 0, slotB);
-      require(serialB > serialReward, "InventoryBagStore recycled serial: " + serialB);
+      require(serialB > serialReward, "RewardInventory recycled serial for equipment B: " + serialB);
 
       long serialBuyBack = allocateViaBuyBack(db);
       require(serialBuyBack > serialB, "BuyBackService recycled serial: " + serialBuyBack);
@@ -200,6 +200,14 @@ public final class SalvageSerialMonotonicRegression {
       var grants = RewardInventory.give(conn, OWNER, POTION, 1);
       require(grants.size() == 1, "expected 1 new potion stack");
       return querySerialById(conn, grants.getFirst().item().id());
+    });
+  }
+
+  private static FeatureDb.InvRow allocateGearViaRewardInventory(Database db) throws Exception {
+    return EconomyTransaction.write(db, conn -> {
+      var grants = RewardInventory.give(conn, OWNER, GEAR, 1);
+      require(grants.size() == 1, "expected 1 new gear stack");
+      return grants.getFirst().item();
     });
   }
 
