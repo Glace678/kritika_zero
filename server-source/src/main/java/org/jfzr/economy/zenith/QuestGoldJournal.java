@@ -41,6 +41,16 @@ public final class QuestGoldJournal {
 
   public static void record(Connection connection, Receipt receipt, FixedItem fixed, List<InventoryChange> grants)
       throws Exception {
+    record(connection, receipt, fixed, grants, 0x0138);
+  }
+
+  public static void record(
+      Connection connection, Receipt receipt, FixedItem fixed, List<InventoryChange> grants,
+      int opcode)
+      throws Exception {
+    if (opcode != 0x0138 && opcode != 0xC752) {
+      throw new IllegalArgumentException("Unsupported quest journal opcode: " + opcode);
+    }
     long gold = Math.subtractExact(receipt.after(), receipt.before());
     String wallet = "SELECT count(*) FROM game_character WHERE id=? AND typeof(gold)='integer' AND gold=?";
     String completion = """
@@ -56,7 +66,7 @@ public final class QuestGoldJournal {
     // Length prefix keeps quest IDs and cycles unambiguous, independent of punctuation in source IDs.
     String key = "quest:ordinary-gold:" + receipt.owner() + ":" + receipt.quest().length() + ":"
         + receipt.quest() + ":" + receipt.cycle();
-    var journal = new UnifiedGameLedgerRepository(connection, 0x0138, key);
+    var journal = new UnifiedGameLedgerRepository(connection, opcode, key);
     if (gold > 0) {
       journal.grant(receipt.owner(), "quest", "GOLD", 0, gold, receipt.after());
     }

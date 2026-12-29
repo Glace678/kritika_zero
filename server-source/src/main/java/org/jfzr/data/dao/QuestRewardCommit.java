@@ -35,8 +35,8 @@ final class QuestRewardCommit {
     int currentNumber =
         QuestRewardGrantor.registerRewardEvent(
             currentConnection, mutateId, mutateKey, currentText, currentCycle, inputMutateKey);
-    boolean journaled = !inputEnabled && !enabled && currentNumber > 0
-        && owner.db.solo().enabled() && UnifiedGameLedgerRepository.enabled();
+    boolean journaled = !inputEnabled && currentNumber > 0
+        && UnifiedGameLedgerRepository.enabled();
     QuestGoldJournal.FixedItem fixed = null;
     if (journaled && inputMutateKey.isBlank()) {
       fixed = QuestGoldJournal.beforeFixed(currentConnection, mutateId, currentValue);
@@ -62,7 +62,8 @@ final class QuestRewardCommit {
     if (journaled && (grant.currentGold() > currentRole.gold() || fixed != null)) {
       var receipt = new QuestGoldJournal.Receipt(
           mutateId, mutateKey, currentCycle, currentRole.gold(), grant.currentGold());
-      QuestGoldJournal.record(currentConnection, receipt, fixed, entries);
+      QuestGoldJournal.record(
+          currentConnection, receipt, fixed, entries, enabled ? 0xC752 : 0x0138);
     }
 
     currentStatement.execute("COMMIT");

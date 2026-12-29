@@ -282,7 +282,9 @@ final class QuestRewardGrantor {
              currentConnection.prepareStatement("UPDATE game_character SET gold=? WHERE id=?")) {
       updateGameCharacter.setLong(1, currentGold);
       updateGameCharacter.setLong(2, mutateId);
-      updateGameCharacter.executeUpdate();
+      if (updateGameCharacter.executeUpdate() != 1) {
+        throw new IllegalStateException("Quest character disappeared");
+      }
     }
     return new QuestRuntimeDao.QuestCredit(change, currentGold);
   }
