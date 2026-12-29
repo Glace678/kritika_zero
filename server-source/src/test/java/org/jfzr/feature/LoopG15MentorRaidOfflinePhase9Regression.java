@@ -67,6 +67,17 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
     throw new AssertionError("Expected rejection: " + msg);
   }
 
+  private static void expectRejectCode(Runnable op, String expectedCode, String msg) {
+    try {
+      op.run();
+    } catch (BusinessRejectionException ex) {
+      check(expectedCode.equals(ex.getMessage()),
+          msg + " (expected=" + expectedCode + ", actual=" + ex.getMessage() + ")");
+      return;
+    }
+    throw new AssertionError("Expected BusinessRejectionException(" + expectedCode + "): " + msg);
+  }
+
   private static long scalar(Database db, String sql, Object... args) throws Exception {
     try (Connection conn = db.open();
         PreparedStatement ps = conn.prepareStatement(sql)) {
@@ -283,6 +294,7 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
         "weekly lock prevents re-entry same week");
     var nextWeek = SoloRaidDirector.startRun(dao, 1, "RgRd01", 3, wk2);
     check(nextWeek.currentPhase() == 1 && !nextWeek.weeklyLocked(), "next week unlocked");
+    testSoloRaidKeyNormalizationAndRestart(dao, db, wk1);
 
     // Activity ranking accumulation & consistency
     check(PartyAndRankActivity.topActivityRanks(dao, "EVENT_WINTER", 10).isEmpty(), "empty rank list");
@@ -307,6 +319,80 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
           mine != null && mine.rank() == entry.rank() && mine.score() == entry.score(),
           "leaderboard and my-rank consistent for char " + entry.characterId());
     }
+  }
+
+  private static void testSoloRaidKeyNormalizationAndRestart(
+      P12WaveStateDao dao, Database db, String lockedWeek) throws Exception {
+    // 1. Whitespace-padded keys share the same normalized lock & run state
+    check(SoloRaidDirector.isWeeklyLocked(dao, 1, " RgRd01 ", " " + lockedWeek + "\t"),
+        "padded key sees existing weekly lock");
+    var paddedCleared = SoloRaidDirector.queryRunState(dao, 1, " RgRd01 ", " " + lockedWeek + " ");
+    check(paddedCleared != null && "RgRd01".equals(paddedCleared.regionId())
+            && lockedWeek.equals(paddedCleared.weekKey()) && paddedCleared.weeklyLocked(),
+        "padded queryRunState returns normalized key");
+    expectRejectCode(() -> SoloRaidDirector.startRun(dao, 1, " RgRd01 ", 3, " " + lockedWeek + " "),
+        "solo_raid_weekly_locked", "padded key cannot bypass weekly lock");
+    expectRejectCode(() -> SoloRaidDirector.failPhase(dao, 1, "RgRd01", lockedWeek),
+        "solo_raid_weekly_locked", "failPhase rejects cleared weekly-locked run");
+
+    var trimmedStart = SoloRaidDirector.startRun(dao, 2, " RgRd02 ", 1, " 2026-W01 ");
+    check("RgRd02".equals(trimmedStart.regionId()) && "2026-W01".equals(trimmedStart.weekKey()),
+        "startRun stores and returns normalized keys");
+    var trimmedClear = SoloRaidDirector.advancePhase(dao, 2, "\tRgRd02\n", 1, " 2026-W01 ");
+    check("CLEARED".equals(trimmedClear.status()) && trimmedClear.weeklyLocked(),
+        "padded advancePhase clears normalized run");
+    check(SoloRaidDirector.isWeeklyLocked(dao, 2, "RgRd02", "2026-W01"),
+        "unpadded isWeeklyLocked sees lock written via padded key");
+
+    // 2. Invalid ISO week keys rejected on writes and return false/null on reads
+    for (String badWeek : new String[] {"not-a-week", "2025-W53", "2026-W00", "2026-W54", "   "}) {
+      expectRejectCode(() -> SoloRaidDirector.startRun(dao, 3, "RgRd03", 2, badWeek),
+          "invalid_solo_raid_key", "startRun rejects invalid week " + badWeek);
+      expectRejectCode(() -> SoloRaidDirector.advancePhase(dao, 3, "RgRd03", 1, badWeek),
+          "invalid_solo_raid_key", "advancePhase rejects invalid week " + badWeek);
+      expectRejectCode(() -> SoloRaidDirector.failPhase(dao, 3, "RgRd03", badWeek),
+          "invalid_solo_raid_key", "failPhase rejects invalid week " + badWeek);
+      expectRejectCode(() -> SoloRaidDirector.retryPhase(dao, 3, "RgRd03", badWeek, 3),
+          "invalid_solo_raid_key", "retryPhase rejects invalid week " + badWeek);
+      check(!SoloRaidDirector.isWeeklyLocked(dao, 3, "RgRd03", badWeek),
+          "isWeeklyLocked returns false for invalid week " + badWeek);
+      check(SoloRaidDirector.queryRunState(dao, 3, "RgRd03", badWeek) == null,
+          "queryRunState returns null for invalid week " + badWeek);
+    }
+    for (String validWeek : new String[] {"2025-W52", "2026-W01", "2026-W53", "2027-W01"}) {
+      var crossYear = SoloRaidDirector.startRun(dao, 4, "RgRd04", 2, validWeek);
+      check(validWeek.equals(crossYear.weekKey()), "valid ISO week accepted: " + validWeek);
+    }
+
+    // 3. IN_PROGRESS maxPhases validation vs idempotent return
+    var inProg = SoloRaidDirector.startRun(dao, 5, "RgRd05", 2, "2026-W10");
+    var sameStart = SoloRaidDirector.startRun(dao, 5, "RgRd05", 2, "2026-W10");
+    check(sameStart.equals(inProg), "IN_PROGRESS startRun with same maxPhases is idempotent");
+    expectRejectCode(() -> SoloRaidDirector.startRun(dao, 5, "RgRd05", 3, "2026-W10"),
+        "solo_raid_phases_mismatch", "IN_PROGRESS startRun rejects mismatched maxPhases");
+
+    // 4. FAILED state after retry exhaustion restarts from phase 1 and can clear
+    SoloRaidDirector.advancePhase(dao, 5, "RgRd05", 1, "2026-W10");
+    SoloRaidDirector.failPhase(dao, 5, "RgRd05", "2026-W10");
+    SoloRaidDirector.retryPhase(dao, 5, "RgRd05", "2026-W10", 1);
+    SoloRaidDirector.failPhase(dao, 5, "RgRd05", "2026-W10");
+    expectRejectCode(() -> SoloRaidDirector.retryPhase(dao, 5, "RgRd05", "2026-W10", 1),
+        "solo_raid_retry_limit_reached", "retry exhausted before restart");
+    var restarted = SoloRaidDirector.startRun(dao, 5, "RgRd05", 2, "2026-W10");
+    check(restarted.currentPhase() == 1 && "IN_PROGRESS".equals(restarted.status())
+            && restarted.failCount() == 2 && restarted.retryCount() == 0 && !restarted.weeklyLocked(),
+        "FAILED startRun restarts at phase 1, preserves failCount, resets retryCount");
+    SoloRaidDirector.advancePhase(dao, 5, "RgRd05", 1, "2026-W10");
+    var restartedClear = SoloRaidDirector.advancePhase(dao, 5, "RgRd05", 2, "2026-W10");
+    check("CLEARED".equals(restartedClear.status()) && restartedClear.weeklyLocked(),
+        "restarted run can clear and set weekly lock");
+
+    // 5. failPhase enforces weekly lock even if a stale IN_PROGRESS row exists alongside lock
+    SoloRaidDirector.startRun(dao, 6, "RgRd06", 2, "2026-W11");
+    exec(db, "INSERT INTO p9_solo_raid_weekly_lock(character_id,region_id,week_key,cleared_at) "
+        + "VALUES(6,'RgRd06','2026-W11',1740000000)");
+    expectRejectCode(() -> SoloRaidDirector.failPhase(dao, 6, "RgRd06", "2026-W11"),
+        "solo_raid_weekly_locked", "failPhase enforces weekly lock before IN_PROGRESS transition");
   }
 
   private static void testOfflineAndPhase9Wiring(Path dir, Database db) throws Exception {

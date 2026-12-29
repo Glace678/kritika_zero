@@ -14,10 +14,12 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Instant;
+import java.time.LocalDate;
 import java.time.ZoneOffset;
 import java.time.temporal.WeekFields;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.regex.Pattern;
 import javax.xml.XMLConstants;
 import javax.xml.parsers.DocumentBuilderFactory;
 import org.jfzr.data.dao.P12WaveStateDao;
@@ -202,6 +204,11 @@ public final class SoloRaidDirector {
 
   public static final int DEFAULT_MAX_RETRIES = 3;
 
+  private static final Pattern WEEK_KEY_PATTERN =
+      Pattern.compile("^(\\d{4})-W(0[1-9]|[1-4]\\d|5[0-3])$");
+
+  private record NormalizedKey(String regionId, String weekKey) {}
+
   public record RunState(
       long characterId,
       String regionId,
@@ -223,42 +230,63 @@ public final class SoloRaidDirector {
 
   public static RunState startRun(
       P12WaveStateDao dao, long characterId, String regionId, int maxPhases, String weekKey) {
-    validateKey(dao, characterId, regionId, weekKey);
+    NormalizedKey key = requireKey(dao, characterId, regionId, weekKey);
     if (maxPhases < 1 || maxPhases > 16) {
       throw new BusinessRejectionException("invalid_solo_raid_phases");
     }
     return dao.runAtomic(true, conn -> {
       ensureSoloRaidSchema(conn);
-      if (hasWeeklyLock(conn, characterId, regionId, weekKey)) {
+      if (hasWeeklyLock(conn, characterId, key.regionId(), key.weekKey())) {
         throw new BusinessRejectionException("solo_raid_weekly_locked");
       }
-      RunState existing = loadRunState(conn, characterId, regionId, weekKey);
-      if (existing != null && "CLEARED".equals(existing.status())) {
-        throw new BusinessRejectionException("solo_raid_weekly_locked");
-      }
+      RunState existing = loadRunState(conn, characterId, key.regionId(), key.weekKey());
       if (existing != null) {
-        return existing;
+        return handleExistingRun(conn, characterId, key, maxPhases, existing);
       }
       execSql(conn,
           "INSERT INTO p9_solo_raid_progress(character_id,region_id,week_key,current_phase,"
               + "max_phases,status,fail_count,retry_count,updated_at) VALUES(?,?,?,1,?,'IN_PROGRESS',0,0,?)",
-          characterId, regionId, weekKey, maxPhases, Instant.now().getEpochSecond());
-      return new RunState(characterId, regionId, weekKey, 1, maxPhases, "IN_PROGRESS", 0, 0, false);
+          characterId, key.regionId(), key.weekKey(), maxPhases, Instant.now().getEpochSecond());
+      return new RunState(characterId, key.regionId(), key.weekKey(), 1, maxPhases,
+          "IN_PROGRESS", 0, 0, false);
     });
+  }
+
+  private static RunState handleExistingRun(
+      Connection conn, long characterId, NormalizedKey key, int maxPhases, RunState existing)
+      throws SQLException {
+    if ("CLEARED".equals(existing.status())) {
+      throw new BusinessRejectionException("solo_raid_weekly_locked");
+    }
+    if ("IN_PROGRESS".equals(existing.status())) {
+      if (existing.maxPhases() != maxPhases) {
+        throw new BusinessRejectionException("solo_raid_phases_mismatch");
+      }
+      return existing;
+    }
+    if ("FAILED".equals(existing.status())) {
+      execSql(conn,
+          "UPDATE p9_solo_raid_progress SET current_phase=1, max_phases=?, status='IN_PROGRESS', "
+              + "retry_count=0, updated_at=? WHERE character_id=? AND region_id=? AND week_key=?",
+          maxPhases, Instant.now().getEpochSecond(), characterId, key.regionId(), key.weekKey());
+      return new RunState(characterId, key.regionId(), key.weekKey(), 1, maxPhases,
+          "IN_PROGRESS", existing.failCount(), 0, false);
+    }
+    throw new BusinessRejectionException("invalid_solo_raid_state");
   }
 
   public static RunState advancePhase(
       P12WaveStateDao dao, long characterId, String regionId, int expectedPhase, String weekKey) {
-    validateKey(dao, characterId, regionId, weekKey);
+    NormalizedKey key = requireKey(dao, characterId, regionId, weekKey);
     if (expectedPhase < 1) {
       throw new BusinessRejectionException("invalid_solo_raid_phase");
     }
     return dao.runAtomic(true, conn -> {
       ensureSoloRaidSchema(conn);
-      if (hasWeeklyLock(conn, characterId, regionId, weekKey)) {
+      if (hasWeeklyLock(conn, characterId, key.regionId(), key.weekKey())) {
         throw new BusinessRejectionException("solo_raid_weekly_locked");
       }
-      RunState cur = loadRunState(conn, characterId, regionId, weekKey);
+      RunState cur = loadRunState(conn, characterId, key.regionId(), key.weekKey());
       if (cur == null || !"IN_PROGRESS".equals(cur.status())) {
         throw new BusinessRejectionException("solo_raid_not_in_progress");
       }
@@ -269,45 +297,48 @@ public final class SoloRaidDirector {
       boolean cleared = expectedPhase >= cur.maxPhases();
       int nextPhase = cleared ? cur.maxPhases() : expectedPhase + 1;
       String nextStatus = cleared ? "CLEARED" : "IN_PROGRESS";
-      updateProgress(conn, characterId, regionId, weekKey, nextPhase, nextStatus,
+      updateProgress(conn, characterId, key.regionId(), key.weekKey(), nextPhase, nextStatus,
           cur.failCount(), cur.retryCount(), now);
       if (cleared) {
         execSql(conn,
             "INSERT OR IGNORE INTO p9_solo_raid_weekly_lock(character_id,region_id,week_key,cleared_at) VALUES(?,?,?,?)",
-            characterId, regionId, weekKey, now);
+            characterId, key.regionId(), key.weekKey(), now);
       }
-      return new RunState(characterId, regionId, weekKey, nextPhase, cur.maxPhases(),
+      return new RunState(characterId, key.regionId(), key.weekKey(), nextPhase, cur.maxPhases(),
           nextStatus, cur.failCount(), cur.retryCount(), cleared);
     });
   }
 
   public static RunState failPhase(
       P12WaveStateDao dao, long characterId, String regionId, String weekKey) {
-    validateKey(dao, characterId, regionId, weekKey);
+    NormalizedKey key = requireKey(dao, characterId, regionId, weekKey);
     return dao.runAtomic(true, conn -> {
       ensureSoloRaidSchema(conn);
-      RunState cur = loadRunState(conn, characterId, regionId, weekKey);
+      if (hasWeeklyLock(conn, characterId, key.regionId(), key.weekKey())) {
+        throw new BusinessRejectionException("solo_raid_weekly_locked");
+      }
+      RunState cur = loadRunState(conn, characterId, key.regionId(), key.weekKey());
       if (cur == null || !"IN_PROGRESS".equals(cur.status())) {
         throw new BusinessRejectionException("solo_raid_not_in_progress");
       }
       int nextFail = cur.failCount() + 1;
-      updateProgress(conn, characterId, regionId, weekKey, cur.currentPhase(), "FAILED",
+      updateProgress(conn, characterId, key.regionId(), key.weekKey(), cur.currentPhase(), "FAILED",
           nextFail, cur.retryCount(), Instant.now().getEpochSecond());
-      return new RunState(characterId, regionId, weekKey, cur.currentPhase(), cur.maxPhases(),
+      return new RunState(characterId, key.regionId(), key.weekKey(), cur.currentPhase(), cur.maxPhases(),
           "FAILED", nextFail, cur.retryCount(), false);
     });
   }
 
   public static RunState retryPhase(
       P12WaveStateDao dao, long characterId, String regionId, String weekKey, int maxRetries) {
-    validateKey(dao, characterId, regionId, weekKey);
+    NormalizedKey key = requireKey(dao, characterId, regionId, weekKey);
     int limit = maxRetries <= 0 ? DEFAULT_MAX_RETRIES : maxRetries;
     return dao.runAtomic(true, conn -> {
       ensureSoloRaidSchema(conn);
-      if (hasWeeklyLock(conn, characterId, regionId, weekKey)) {
+      if (hasWeeklyLock(conn, characterId, key.regionId(), key.weekKey())) {
         throw new BusinessRejectionException("solo_raid_weekly_locked");
       }
-      RunState cur = loadRunState(conn, characterId, regionId, weekKey);
+      RunState cur = loadRunState(conn, characterId, key.regionId(), key.weekKey());
       if (cur == null || !"FAILED".equals(cur.status())) {
         throw new BusinessRejectionException("solo_raid_not_failed");
       }
@@ -315,42 +346,79 @@ public final class SoloRaidDirector {
         throw new BusinessRejectionException("solo_raid_retry_limit_reached");
       }
       int nextRetry = cur.retryCount() + 1;
-      updateProgress(conn, characterId, regionId, weekKey, cur.currentPhase(), "IN_PROGRESS",
+      updateProgress(conn, characterId, key.regionId(), key.weekKey(), cur.currentPhase(), "IN_PROGRESS",
           cur.failCount(), nextRetry, Instant.now().getEpochSecond());
-      return new RunState(characterId, regionId, weekKey, cur.currentPhase(), cur.maxPhases(),
+      return new RunState(characterId, key.regionId(), key.weekKey(), cur.currentPhase(), cur.maxPhases(),
           "IN_PROGRESS", cur.failCount(), nextRetry, false);
     });
   }
 
   public static boolean isWeeklyLocked(
       P12WaveStateDao dao, long characterId, String regionId, String weekKey) {
-    if (dao == null || characterId <= 0 || regionId == null || regionId.isBlank()
-        || weekKey == null || weekKey.isBlank()) {
+    NormalizedKey key = tryNormalizeKey(dao, characterId, regionId, weekKey);
+    if (key == null) {
       return false;
     }
     return dao.runAtomic(false, conn ->
         tableExists(conn, "p9_solo_raid_weekly_lock")
-            && hasWeeklyLock(conn, characterId, regionId, weekKey));
+            && hasWeeklyLock(conn, characterId, key.regionId(), key.weekKey()));
   }
 
   public static RunState queryRunState(
       P12WaveStateDao dao, long characterId, String regionId, String weekKey) {
-    if (dao == null || characterId <= 0 || regionId == null || regionId.isBlank()
-        || weekKey == null || weekKey.isBlank()) {
+    NormalizedKey key = tryNormalizeKey(dao, characterId, regionId, weekKey);
+    if (key == null) {
       return null;
     }
     return dao.runAtomic(false, conn ->
         tableExists(conn, "p9_solo_raid_progress")
-            ? loadRunState(conn, characterId, regionId, weekKey)
+            ? loadRunState(conn, characterId, key.regionId(), key.weekKey())
             : null);
   }
 
-  private static void validateKey(
+  private static String normalizeRegionId(String regionId) {
+    if (regionId == null) {
+      return null;
+    }
+    String trimmed = regionId.trim();
+    return trimmed.isEmpty() ? null : trimmed;
+  }
+
+  private static String normalizeWeekKey(String weekKey) {
+    if (weekKey == null) {
+      return null;
+    }
+    String trimmed = weekKey.trim();
+    var matcher = WEEK_KEY_PATTERN.matcher(trimmed);
+    if (!matcher.matches()) {
+      return null;
+    }
+    int year = Integer.parseInt(matcher.group(1));
+    int week = Integer.parseInt(matcher.group(2));
+    int maxWeek = LocalDate.of(year, 12, 28).get(WeekFields.ISO.weekOfWeekBasedYear());
+    return week <= maxWeek ? trimmed : null;
+  }
+
+  private static NormalizedKey tryNormalizeKey(
       P12WaveStateDao dao, long characterId, String regionId, String weekKey) {
-    if (dao == null || characterId <= 0 || regionId == null || regionId.isBlank()
-        || weekKey == null || weekKey.isBlank()) {
+    if (dao == null || characterId <= 0) {
+      return null;
+    }
+    String normalizedRegion = normalizeRegionId(regionId);
+    String normalizedWeek = normalizeWeekKey(weekKey);
+    if (normalizedRegion == null || normalizedWeek == null) {
+      return null;
+    }
+    return new NormalizedKey(normalizedRegion, normalizedWeek);
+  }
+
+  private static NormalizedKey requireKey(
+      P12WaveStateDao dao, long characterId, String regionId, String weekKey) {
+    NormalizedKey key = tryNormalizeKey(dao, characterId, regionId, weekKey);
+    if (key == null) {
       throw new BusinessRejectionException("invalid_solo_raid_key");
     }
+    return key;
   }
 
   private static void ensureSoloRaidSchema(Connection conn) throws SQLException {
