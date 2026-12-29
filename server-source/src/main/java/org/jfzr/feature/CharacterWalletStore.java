@@ -7,6 +7,13 @@ package org.jfzr.feature;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.util.ArrayDeque;
+import java.util.Collections;
+import java.util.Deque;
+import java.util.IdentityHashMap;
+import java.util.Locale;
+import java.util.Set;
 
 final class CharacterWalletStore {
   static int cashPoint(FeatureDb owner, long cashPointId) {
@@ -33,10 +40,53 @@ final class CharacterWalletStore {
       try (ResultSet rows = findAccount.executeQuery()) {
         return rows.next() ? rows.getInt(1) : 0;
       }
-    } catch (Exception failure) {
-      FeatureDb.log.warn("Bound cash read failed; preserving legacy zero fallback", failure);
-      return 0;
+    } catch (Exception currentFailure) {
+      if (isMissingBoundCashColumn(currentFailure)) {
+        FeatureDb.log.warn(
+            "Bound cash column missing; preserving legacy zero fallback for account {}",
+            boundCashPointId,
+            currentFailure);
+        return 0;
+      }
+      throw new IllegalStateException("读取绑定点券失败: " + boundCashPointId, currentFailure);
     }
+  }
+
+  private static boolean isMissingBoundCashColumn(Throwable failure) {
+    Deque<Throwable> pending = new ArrayDeque<>();
+    Set<Throwable> visited = Collections.newSetFromMap(new IdentityHashMap<>());
+    if (failure != null) {
+      pending.add(failure);
+    }
+    while (!pending.isEmpty()) {
+      Throwable current = pending.removeFirst();
+      if (!visited.add(current)) {
+        continue;
+      }
+      if (current instanceof SQLException sqlFailure
+          && isMissingBoundCashMessage(sqlFailure.getMessage())) {
+        return true;
+      }
+      enqueueRelated(pending, current);
+    }
+    return false;
+  }
+
+  private static void enqueueRelated(Deque<Throwable> pending, Throwable current) {
+    if (current.getCause() != null) {
+      pending.addLast(current.getCause());
+    }
+    if (current instanceof SQLException sqlFailure && sqlFailure.getNextException() != null) {
+      pending.addLast(sqlFailure.getNextException());
+    }
+  }
+
+  private static boolean isMissingBoundCashMessage(String message) {
+    if (message == null) {
+      return false;
+    }
+    String lower = message.toLowerCase(Locale.ROOT);
+    return lower.contains("no such column") && lower.contains("bound_cash_point");
   }
 
   static boolean deductCash(FeatureDb owner, long deductCashId, int deductCashIndex) {

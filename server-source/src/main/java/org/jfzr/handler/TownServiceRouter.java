@@ -122,7 +122,9 @@ final class TownServiceRouter {
     try {
       game.ctx.sendPacket(clientSession, new ShopBusinessFrames(game.ctx).directProducts());
     } catch (RuntimeException ex) {
-      log.warn("[Game] dynamic direct-purchase catalog failed: {}", ex.getMessage());
+      log.warn("[Game] dynamic direct-purchase catalog failed", ex);
+      game.ctx.sendPacket(
+          clientSession, new Packet(3695, RoleListBuilder.wstr("直购商城目录暂时不可用，请稍后重试。")));
       return;
     }
     if (clientSession.vipFrameSent()) {
