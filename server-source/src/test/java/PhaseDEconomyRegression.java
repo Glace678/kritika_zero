@@ -57,6 +57,7 @@ public final class PhaseDEconomyRegression {
       testCrossPlayerMailAndFullBagRollback(db);
       testAuctionFullCategoriesAndAccounting(db);
       testAuctionExpiryViaMail(db);
+      testMixedMailDoubleEntryConservation(db);
     }
     System.out.println("PASS PhaseDEconomyRegression checks=" + checks);
   }
@@ -347,11 +348,16 @@ public final class PhaseDEconomyRegression {
     long bobD0 = scalar(db, "SELECT dia FROM game_character WHERE id=2");
     expectFail(() -> mail.claimDetailed(2L, mailId), "full bag rolls back claim");
     check(scalar(db, "SELECT claimed FROM track2_mail WHERE id=" + mailId) == 0L, "mail still unclaimed");
+    check(mailLedgerTxCount(db, 2L, mailId) == 1L, "full-bag rollback keeps only send tx");
+    check(mailEscrowNet(db, 2L, mailId) == 250L, "full-bag rollback keeps escrow open");
     check(scalar(db, "SELECT gold FROM game_character WHERE id=2") == bobG0, "Bob gold unchanged after rollback");
     check(scalar(db, "SELECT dia FROM game_character WHERE id=2") == bobD0, "Bob dia unchanged after rollback");
     check(mail.getQuartz(2L) == 0L, "Bob quartz unchanged after rollback");
     exec(db, "DELETE FROM character_inventory WHERE character_id=2 AND item_serial=9031");
     var claimed = mail.claimDetailed(2L, mailId);
+    check(mailLedgerTxCount(db, 2L, mailId) == 2L, "retry claim records settlement tx");
+    check(mailJournalRowCount(db, 2L, mailId) == 4L, "retry claim completes four journal legs");
+    check(mailEscrowNet(db, 2L, mailId) == 0L, "retry claim zeros escrow balance");
     check(claimed.gold() == bobG0 + 250L && claimed.dia() == bobD0 + 120L
         && claimed.quartz() == 80L, "claimed all currencies");
     check(claimed.grants().size() == 1, "claimed 1 item");
@@ -435,5 +441,84 @@ public final class PhaseDEconomyRegression {
     mail.claimDetailed(3L, carolMails.getFirst().message().id());
     check(scalar(db, "SELECT gold FROM game_character WHERE id=3") == c3 - 200L, "Carol paid winning bid");
     check(scalar(db, "SELECT stack_count FROM character_inventory WHERE character_id=3 AND item_id='Material_Ore_01'") == 2L, "Carol received won stack");
+  }
+
+  private static void testMixedMailDoubleEntryConservation(Database db) throws Exception {
+    var mail = new MailService(db);
+    exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+        + "item_id,item_row_id,grade,durability,stack_count,equipped,tab) VALUES "
+        + "(1,701,10,7001,0,'Consume_Potion_01',12,'MIDDLE',0.0,1,0,1),"
+        + "(1,702,11,7002,0,'Consume_Potion_01',12,'MIDDLE',0.0,1,0,1),"
+        + "(1,703,12,7003,0,'Consume_Potion_01',12,'MIDDLE',0.0,1,0,1),"
+        + "(1,704,13,7004,0,'Consume_Potion_01',12,'MIDDLE',0.0,1,0,1)");
+    long totalGold0 = scalar(db, "SELECT sum(gold) FROM game_character WHERE id IN (1,2)");
+    long totalDia0 = scalar(db, "SELECT sum(dia) FROM game_character WHERE id IN (1,2)");
+    long totalQuartz0 = mail.getQuartz(1L) + mail.getQuartz(2L);
+    long totalItems0 = scalar(db, "SELECT count(*) FROM character_inventory WHERE item_serial IN (7001,7002,7003,7004)");
+    long pureGoldId = mail.sendMail(1L, "Bob", "PureGold", "400g", 400L, 0L, 0L, List.of()).mailId();
+    long goldItemId = mail.sendMail(1L, "Bob", "GoldItem", "400g+1i", 400L, 0L, 0L,
+        List.of(new AttachmentSpec(1, 10, 1))).mailId();
+    long goldCurrId = mail.sendMail(1L, "Bob", "GoldCurr", "400g+50d+30q", 400L, 50L, 30L, List.of()).mailId();
+    long pureItemId = mail.sendMail(1L, "Bob", "PureItem", "0g+1i", 0L, 0L, 0L,
+        List.of(new AttachmentSpec(1, 11, 1))).mailId();
+    for (long id : new long[] {pureGoldId, goldItemId, goldCurrId}) {
+      mail.claimDetailed(2L, id);
+      check(mailLedgerTxCount(db, 2L, id) == 2L, "gold mail tx count=2 for " + id);
+      check(mailJournalRowCount(db, 2L, id) == 4L, "gold mail journal rows=4 for " + id);
+      check(mailEscrowNet(db, 2L, id) == 0L, "gold mail escrow zeroed for " + id);
+    }
+    mail.claimDetailed(2L, pureItemId);
+    check(mailLedgerTxCount(db, 2L, pureItemId) == 0L, "zero-gold mail writes no gold tx");
+    check(mailJournalRowCount(db, 2L, pureItemId) == 0L, "zero-gold mail writes no gold journal");
+    testMixedMailLegacyCompatibility(db, mail);
+    check(scalar(db, "SELECT sum(gold) FROM game_character WHERE id IN (1,2)") == totalGold0, "gold conserved");
+    check(scalar(db, "SELECT sum(dia) FROM game_character WHERE id IN (1,2)") == totalDia0, "dia conserved");
+    check(mail.getQuartz(1L) + mail.getQuartz(2L) == totalQuartz0, "quartz conserved");
+    check(scalar(db, "SELECT count(*) FROM character_inventory WHERE item_serial IN (7001,7002,7003,7004)")
+        == totalItems0, "items conserved");
+  }
+
+  private static void testMixedMailLegacyCompatibility(Database db, MailService mail) throws Exception {
+    long unbookedId;
+    System.setProperty("jfzr.ledger.legacyFallback", "true");
+    try {
+      unbookedId = mail.sendMail(1L, "Bob", "LegacyMixed", "pre-fix", 150L, 10L, 0L,
+          List.of(new AttachmentSpec(1, 12, 1))).mailId();
+    } finally {
+      System.clearProperty("jfzr.ledger.legacyFallback");
+    }
+    mail.claimDetailed(2L, unbookedId);
+    check(mailLedgerTxCount(db, 2L, unbookedId) == 0L, "legacy unbooked mixed mail claims without ledger");
+    long bookedId = mail.sendMail(1L, "Bob", "FallbackSettle", "booked", 150L, 10L, 0L,
+        List.of(new AttachmentSpec(1, 13, 1))).mailId();
+    System.setProperty("jfzr.ledger.legacyFallback", "true");
+    try {
+      mail.claimDetailed(2L, bookedId);
+    } finally {
+      System.clearProperty("jfzr.ledger.legacyFallback");
+    }
+    check(mailLedgerTxCount(db, 2L, bookedId) == 2L, "booked mixed mail settles under legacyFallback");
+    check(mailJournalRowCount(db, 2L, bookedId) == 4L, "booked mixed mail has 4 legs under legacyFallback");
+    check(mailEscrowNet(db, 2L, bookedId) == 0L, "booked mixed mail escrow zeroed under legacyFallback");
+  }
+
+  private static long mailLedgerTxCount(Database db, long recipient, long mailId) throws Exception {
+    return scalar(db, "SELECT count(*) FROM economy_ledger_tx WHERE request_key IN ("
+        + "'ordinary-mail:send:" + recipient + ":" + mailId + "',"
+        + "'ordinary-mail:claim:" + recipient + ":" + mailId + "')");
+  }
+
+  private static long mailJournalRowCount(Database db, long recipient, long mailId) throws Exception {
+    return scalar(db, "SELECT count(*) FROM economy_double_entry_journal j "
+        + "JOIN economy_ledger_tx t ON t.tx_id=j.tx_id WHERE t.request_key IN ("
+        + "'ordinary-mail:send:" + recipient + ":" + mailId + "',"
+        + "'ordinary-mail:claim:" + recipient + ":" + mailId + "')");
+  }
+
+  private static long mailEscrowNet(Database db, long recipient, long mailId) throws Exception {
+    String escrow = "escrow:mail:" + recipient + ":" + mailId;
+    return scalar(db, "SELECT coalesce(sum(CASE WHEN sink_account='" + escrow + "' AND side=1 THEN delta_amount "
+        + "WHEN source_account='" + escrow + "' AND side=-1 THEN delta_amount ELSE 0 END),0) "
+        + "FROM economy_double_entry_journal");
   }
 }

@@ -11,10 +11,13 @@ import static org.jfzr.economy.zenith.LedgerFixture.sale;
 
 import java.sql.SQLException;
 import java.util.Arrays;
+import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import org.jfzr.balance.EnhanceService;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.economy.MailService;
+import org.jfzr.economy.MailService.AttachmentSpec;
 import org.jfzr.feature.P12SocialService;
 import org.jfzr.feature.P12StockSaveBridge;
 import org.jfzr.feature.P12WaveRouter;
@@ -47,6 +50,7 @@ public final class ZenithLedgerRegression {
       saleAndFood(fx);
       auctions(fx);
       enhancement(fx);
+      ordinaryMail(fx);
       immutable(fx);
       fx.audit();
       System.out.printf("{\"assertions\":%d,\"journalRows\":%d,\"source\":\"isolated_p9_p12\"}%n",
@@ -368,6 +372,90 @@ public final class ZenithLedgerRegression {
     fx.check(fx.value(JOURNAL) == rows && fx.value("SELECT gold FROM game_character WHERE id=1") == prior,
         "failed enhancement restored funds and journal");
     StockIdentity.assertStack(fx.observer, 1, 8005, EnhanceService.MATERIAL, 1);
+  }
+
+  private static void ordinaryMail(LedgerFixture fx) throws Exception {
+    fx.exec("ALTER TABLE game_character ADD COLUMN delete_at TEXT");
+    fx.exec("""
+        CREATE TABLE IF NOT EXISTS track2_mail (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          owner INTEGER NOT NULL REFERENCES game_character(id) ON DELETE CASCADE,
+          milestone INTEGER NOT NULL, title TEXT NOT NULL, message TEXT NOT NULL,
+          sent_at INTEGER NOT NULL, gold INTEGER NOT NULL CHECK(gold>=0),
+          item TEXT NOT NULL, quantity INTEGER NOT NULL CHECK(quantity>=0),
+          is_read INTEGER NOT NULL DEFAULT 0, claimed INTEGER NOT NULL DEFAULT 0,
+          deleted INTEGER NOT NULL DEFAULT 0, UNIQUE(owner,milestone)
+        )
+        """);
+    var mail = new MailService(fx.db);
+    mail.creditQuartz(1L, 100L);
+    fx.insert(1, 1, 10, 7101, 2, 1);
+    fx.insert(1, 1, 11, 7102, 2, 1);
+    long totalGold0 = fx.value("SELECT sum(gold) FROM game_character WHERE id IN (1,2)");
+    long totalDia0 = fx.value("SELECT sum(dia) FROM game_character WHERE id IN (1,2)");
+    long totalQuartz0 = mail.getQuartz(1L) + mail.getQuartz(2L);
+    long totalItems0 = fx.value("SELECT count(*) FROM character_inventory WHERE item_serial IN (7101,7102)");
+    long pureGold = mail.sendMail(1L, "LedgerBob", "PureGold", "400g", 400L, 0L, 0L, List.of()).mailId();
+    long goldItem = mail.sendMail(1L, "LedgerBob", "GoldItem", "400g+1i", 400L, 0L, 0L,
+        List.of(new AttachmentSpec(1, 10, 1))).mailId();
+    long goldCurr = mail.sendMail(1L, "LedgerBob", "GoldCurr", "400g+50d+30q", 400L, 50L, 30L, List.of()).mailId();
+    long pureItem = mail.sendMail(1L, "LedgerBob", "PureItem", "0g+1i", 0L, 0L, 0L,
+        List.of(new AttachmentSpec(1, 11, 1))).mailId();
+    for (long id : new long[] {pureGold, goldItem, goldCurr}) {
+      mail.claimDetailed(2L, id);
+      assertMailLedger(fx, 2L, id, 2L, 4L, 0L);
+    }
+    mail.claimDetailed(2L, pureItem);
+    assertMailLedger(fx, 2L, pureItem, 0L, 0L, 0L);
+    ordinaryMailLegacyEdgeCases(fx, mail);
+    fx.check(fx.value("SELECT sum(gold) FROM game_character WHERE id IN (1,2)") == totalGold0, "mail gold conserved");
+    fx.check(fx.value("SELECT sum(dia) FROM game_character WHERE id IN (1,2)") == totalDia0, "mail dia conserved");
+    fx.check(mail.getQuartz(1L) + mail.getQuartz(2L) == totalQuartz0, "mail quartz conserved");
+    fx.check(fx.value("SELECT count(*) FROM character_inventory WHERE item_serial IN (7101,7102)")
+        == totalItems0, "mail items conserved");
+  }
+
+  private static void ordinaryMailLegacyEdgeCases(LedgerFixture fx, MailService mail) throws Exception {
+    fx.insert(1, 1, 12, 7103, 2, 1);
+    fx.insert(1, 1, 13, 7104, 2, 1);
+    long unbooked;
+    System.setProperty("jfzr.ledger.legacyFallback", "true");
+    try {
+      unbooked = mail.sendMail(1L, "LedgerBob", "LegacyMixed", "unbooked", 120L, 10L, 0L,
+          List.of(new AttachmentSpec(1, 12, 1))).mailId();
+    } finally {
+      System.clearProperty("jfzr.ledger.legacyFallback");
+    }
+    mail.claimDetailed(2L, unbooked);
+    assertMailLedger(fx, 2L, unbooked, 0L, 0L, 0L);
+    long booked = mail.sendMail(1L, "LedgerBob", "FallbackMixed", "booked", 120L, 10L, 0L,
+        List.of(new AttachmentSpec(1, 13, 1))).mailId();
+    System.setProperty("jfzr.ledger.legacyFallback", "true");
+    try {
+      mail.claimDetailed(2L, booked);
+    } finally {
+      System.clearProperty("jfzr.ledger.legacyFallback");
+    }
+    assertMailLedger(fx, 2L, booked, 2L, 4L, 0L);
+  }
+
+  private static void assertMailLedger(
+      LedgerFixture fx, long recipient, long mailId, long txCount, long journalRows, long escrowNet)
+      throws SQLException {
+    String sendKey = "ordinary-mail:send:" + recipient + ":" + mailId;
+    String claimKey = "ordinary-mail:claim:" + recipient + ":" + mailId;
+    String escrow = "escrow:mail:" + recipient + ":" + mailId;
+    fx.check(fx.value("SELECT count(*) FROM economy_ledger_tx WHERE request_key IN (?,?)", sendKey, claimKey)
+        == txCount, "mail tx count for " + mailId);
+    fx.check(fx.value("""
+        SELECT count(*) FROM economy_double_entry_journal j
+        JOIN economy_ledger_tx t ON t.tx_id=j.tx_id WHERE t.request_key IN (?,?)
+        """, sendKey, claimKey) == journalRows, "mail journal rows for " + mailId);
+    fx.check(fx.value("""
+        SELECT coalesce(sum(CASE WHEN sink_account=? AND side=1 THEN delta_amount
+          WHEN source_account=? AND side=-1 THEN delta_amount ELSE 0 END),0)
+        FROM economy_double_entry_journal
+        """, escrow, escrow) == escrowNet, "mail escrow balance for " + mailId);
   }
 
   private static void immutable(LedgerFixture fx) throws Exception {

@@ -50,7 +50,7 @@ public final class OrdinaryMailJournal {
           return null;
         }
         String sender = rows.getString(2);
-        require(mail.gold() > 0 && mail.count() == 0 && "".equals(mail.item()));
+        require(mail.gold() > 0);
         require(sender != null && sender.matches("character:[1-9][0-9]{0,18}")
             && !sender.equals(UnifiedGameLedgerRepository.player(recipient)));
         proof(rows, sender, sink, -mail.gold(), -1);
