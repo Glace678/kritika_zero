@@ -103,7 +103,7 @@ public final class AdminControlPlaneRegression {
     check(!"0".repeat(64).equals(parent), "window is not whole history");
   }
 
-  private static void browser() throws Exception {
+  private static void browser(Database db) throws Exception {
     verifyPublicAssetsAndAuthentication();
 
     var viewer = login("viewer", "VIEWER");
@@ -111,6 +111,7 @@ public final class AdminControlPlaneRegression {
     var admin = login("admin", "SUPER_ADMIN");
     verifyViewPermissions(viewer, operator, admin);
     verifyReadOnlySearchAndInspection(viewer, operator, admin);
+    verifyBackupsCache(db, admin);
     String readOnlyAudit = get("/api/view?view=audit", admin, 200).body();
     check(readOnlyAudit.contains("\"event\":\"login\""), "read-only audit records login");
     check(
@@ -238,7 +239,7 @@ public final class AdminControlPlaneRegression {
           System.in.read();
         } else {
           boundedTimeline(db);
-          browser();
+          browser(db);
           verifyDefaultCookieWithoutSecure(secrets, db, sessions);
           verifyFailClosedConfig(db, sessions);
           verifyNonLoopbackChildProcess();
@@ -353,21 +354,98 @@ public final class AdminControlPlaneRegression {
     get(text2 + "not_a_view", admin, 404);
   }
 
+  private static HttpResponse<InputStream> openEventStream(Account account) throws Exception {
+    return CLIENT.send(
+        request("/api/events", account).GET().build(), HttpResponse.BodyHandlers.ofInputStream());
+  }
+
+  private static String readFirstSseLine(InputStream stream) throws IOException {
+    var reader = new BufferedReader(new InputStreamReader(stream));
+    return reader.readLine();
+  }
+
+  private static String extractRowsJson(String body) {
+    var matcher = Pattern.compile("\"rows\":(\\[[^\\]]*\\])").matcher(body);
+    check(matcher.find(), "rows array in response");
+    return matcher.group(1);
+  }
+
+  private static void verifyBackupsCache(Database db, Account admin) throws Exception {
+    long startNanos = System.nanoTime();
+    String firstRows = extractRowsJson(get("/api/view?view=backups", admin, 200).body());
+    String secondRows = extractRowsJson(get("/api/view?view=backups", admin, 200).body());
+    check(firstRows.equals(secondRows), "backups view returns consistent cached snapshot");
+
+    Path guardDir = db.file().resolveSibling(db.file().getFileName() + ".guard");
+    byte[] content = "cached-ttl-probe\n".getBytes();
+    String hash = AdminSupport.sha(new String(content));
+    String probeName = "9999999999999999-" + hash + ".idx";
+    Path probeFile = guardDir.resolve(probeName);
+    Files.write(probeFile, content);
+    try {
+      String cachedRows = extractRowsJson(get("/api/view?view=backups", admin, 200).body());
+      check(cachedRows.equals(firstRows), "backups cache reuses snapshot within 5s TTL");
+      check(!cachedRows.contains(probeName), "new backup hidden until 5s TTL expires");
+
+      long remainingMillis = Math.max(0L, 5200L - (System.nanoTime() - startNanos) / 1_000_000L);
+      if (remainingMillis > 0) {
+        Thread.sleep(remainingMillis);
+      }
+      String refreshedRows = extractRowsJson(get("/api/view?view=backups", admin, 200).body());
+      check(refreshedRows.contains(probeName), "backups cache refreshes after 5s TTL");
+    } finally {
+      Files.deleteIfExists(probeFile);
+    }
+  }
+
   private static void verifyEventStream(Account viewer, Account admin) throws Exception {
-    try (var in =
-        CLIENT
-            .send(request("/api/events", admin).GET().build(), HttpResponse.BodyHandlers.ofLines())
-            .body()) {
-      String event = in.findFirst().orElseThrow();
-      check(event.startsWith("data: {") && event.contains("signalRevision"), "SSE invalidation");
-      check(!event.contains("owner") && !event.contains("digest"), "SSE no actor data");
+    var firstViewerResp = openEventStream(viewer);
+    check(firstViewerResp.statusCode() == 200, "viewer 1st SSE stream 200");
+    try (var firstStream = firstViewerResp.body()) {
+      String firstEvent = readFirstSseLine(firstStream);
+      check(
+          firstEvent != null && firstEvent.startsWith("data: {") && !firstEvent.contains("signalRevision"),
+          "operator-only invalidation");
+
+      var secondViewerResp = openEventStream(viewer);
+      check(secondViewerResp.statusCode() == 200, "viewer 2nd SSE stream 200");
+      try (var secondStream = secondViewerResp.body()) {
+        String secondEvent = readFirstSseLine(secondStream);
+        check(
+            secondEvent != null && secondEvent.startsWith("data: {") && !secondEvent.contains("signalRevision"),
+            "viewer 2nd SSE stream receives event");
+
+        get("/api/events", viewer, 429);
+
+        var adminResp = openEventStream(admin);
+        check(adminResp.statusCode() == 200, "SUPER_ADMIN SSE unaffected by viewer quota");
+        try (var adminStream = adminResp.body()) {
+          String adminEvent = readFirstSseLine(adminStream);
+          check(
+              adminEvent != null
+                  && adminEvent.startsWith("data: {")
+                  && adminEvent.contains("signalRevision"),
+              "SSE invalidation");
+          check(
+              !adminEvent.contains("owner") && !adminEvent.contains("digest"),
+              "SSE no actor data");
+        }
+      }
     }
-    try (var in =
-        CLIENT
-            .send(request("/api/events", viewer).GET().build(), HttpResponse.BodyHandlers.ofLines())
-            .body()) {
-      check(!in.findFirst().orElseThrow().contains("signalRevision"), "operator-only invalidation");
+
+    boolean recovered = false;
+    for (int attempt = 0; attempt < 25; attempt++) {
+      var retryResp = openEventStream(viewer);
+      try (var retryStream = retryResp.body()) {
+        if (retryResp.statusCode() == 200) {
+          String event = readFirstSseLine(retryStream);
+          recovered = event != null && event.startsWith("data: {");
+          break;
+        }
+      }
+      Thread.sleep(200);
     }
+    check(recovered, "viewer SSE quota released after streams close");
   }
 
   private static void verifyRehearsalPermissions() throws Exception {

@@ -11,6 +11,7 @@ import java.io.*;
 import java.net.*;
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.jfzr.data.Database;
 import org.jfzr.session.SessionManager;
 
@@ -57,7 +58,10 @@ public final class AdminControlPlane implements AutoCloseable {
   private final String bindHost;
   private final String adminHost;
   private final boolean secureCookie;
+  private static final int MAX_USER_STREAMS = 2;
   private final Semaphore inFlight = new Semaphore(48), streams = new Semaphore(12);
+  private final Semaphore generalStreams = new Semaphore(10);
+  private final ConcurrentHashMap<String, AtomicInteger> userStreams = new ConcurrentHashMap<>();
   private final ExecutorService tasks = Executors.newVirtualThreadPerTaskExecutor();
   private volatile boolean closed;
 
@@ -370,7 +374,7 @@ public final class AdminControlPlane implements AutoCloseable {
       throws Exception {
     switch (path) {
       case "/api/session" -> profile(httpExchange, user);
-      case "/api/events" -> stream(httpExchange, token, addr);
+      case "/api/events" -> stream(httpExchange, token, addr, user);
       case "/api/view" -> {
         var lookup = parse(httpExchange.getRequestURI().getRawQuery());
         var key = lookup.getOrDefault("view", "live");
@@ -413,8 +417,53 @@ public final class AdminControlPlane implements AutoCloseable {
             mode));
   }
 
-  private void stream(HttpExchange httpExchange, String token, String addr) throws Exception {
-    if (!streams.tryAcquire()) {
+  private boolean tryAcquireUserStream(String username) {
+    boolean[] acquired = {false};
+    userStreams.compute(
+        username,
+        (key, count) -> {
+          if (count == null) {
+            acquired[0] = true;
+            return new AtomicInteger(1);
+          }
+          if (count.get() < MAX_USER_STREAMS) {
+            count.incrementAndGet();
+            acquired[0] = true;
+          }
+          return count;
+        });
+    return acquired[0];
+  }
+
+  private void releaseUserStream(String username) {
+    userStreams.computeIfPresent(
+        username, (key, count) -> count.decrementAndGet() <= 0 ? null : count);
+  }
+
+  private boolean acquireStreamSlot(String username, boolean isAdmin) {
+    if (!tryAcquireUserStream(username)) {
+      return false;
+    }
+    if (!isAdmin && !generalStreams.tryAcquire()) {
+      releaseUserStream(username);
+      return false;
+    }
+    if (streams.tryAcquire()) {
+      return true;
+    }
+    if (!isAdmin) {
+      generalStreams.release();
+    }
+    releaseUserStream(username);
+    return false;
+  }
+
+  private void stream(
+      HttpExchange httpExchange, String token, String addr, AdminAuth.Login initialUser)
+      throws Exception {
+    String username = initialUser.user();
+    boolean isAdmin = initialUser.role() == AdminAuth.Role.SUPER_ADMIN;
+    if (!acquireStreamSlot(username, isAdmin)) {
       throw new AdminAuth.Denied(429);
     }
 
@@ -431,6 +480,10 @@ public final class AdminControlPlane implements AutoCloseable {
       }
     } finally {
       streams.release();
+      if (!isAdmin) {
+        generalStreams.release();
+      }
+      releaseUserStream(username);
     }
   }
 
