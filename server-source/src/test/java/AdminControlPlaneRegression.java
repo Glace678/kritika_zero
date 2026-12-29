@@ -177,6 +177,10 @@ public final class AdminControlPlaneRegression {
       rehearsal(args);
       return;
     }
+    if (args.length > 0 && args[0].equals("--nonloopback-child")) {
+      verifyNonLoopbackConfiguredChild();
+      return;
+    }
     var dir = Files.createTempDirectory("p9-console-");
     try (var db = new Database(dir.resolve("fixture.db").toString())) {
       try (var connection = db.open();
@@ -226,6 +230,9 @@ public final class AdminControlPlaneRegression {
         } else {
           boundedTimeline(db);
           browser();
+          verifyDefaultCookieWithoutSecure(secrets, db, sessions);
+          verifyFailClosedConfig(db, sessions);
+          verifyNonLoopbackChildProcess();
         }
         try (var currentConnection = db.open()) {
           check(
@@ -376,5 +383,197 @@ public final class AdminControlPlaneRegression {
         "pre-edit data");
     check(restored.contains("\"digest\":\"" + point + "\""), "original digest");
     check(!field(restored, "chain").equals(field(saved, "chain")), "audit not rolled back");
+  }
+
+  private static void verifyDefaultCookieWithoutSecure(
+      Map<String, char[]> secrets, Database db, SessionManager sessions) throws Exception {
+    var copy = new HashMap<String, char[]>();
+    copy.put("admin", TEST_PASSWORD.toCharArray());
+    String prev = System.getProperty("jfzr.p9.adminSecureCookie");
+    System.clearProperty("jfzr.p9.adminSecureCookie");
+    try (var plain = new AdminControlPlane(db, sessions, 0, copy)) {
+      URI savedBase = base;
+      base = URI.create("http://127.0.0.1:" + plain.port());
+      try {
+        var res = post("/api/login", null, "user=admin&password=" + TEST_PASSWORD, 200);
+        String cookie = res.headers().firstValue("Set-Cookie").orElseThrow();
+        check(!cookie.contains("Secure"), "default login cookie omits Secure");
+      } finally {
+        base = savedBase;
+      }
+    } finally {
+      if (prev != null) {
+        System.setProperty("jfzr.p9.adminSecureCookie", prev);
+      }
+    }
+  }
+
+  private static void expectConfiguredFailure(
+      Database db, SessionManager sessions, Map<String, String> props, String expectedCode)
+      throws Exception {
+    List<String> keys =
+        List.of(
+            "jfzr.p9.adminPort",
+            "jfzr.p9.adminBind",
+            "jfzr.p9.adminAllow",
+            "jfzr.p9.adminHost",
+            "jfzr.p9.adminSecureCookie");
+    var previous = new HashMap<String, String>();
+    for (String key : keys) {
+      String val = System.getProperty(key);
+      if (val != null) {
+        previous.put(key, val);
+      }
+      System.clearProperty(key);
+    }
+    for (var entry : props.entrySet()) {
+      System.setProperty(entry.getKey(), entry.getValue());
+    }
+    try {
+      try (var unexpected = AdminControlPlane.configured(db, sessions)) {
+        throw new AssertionError("expected IllegalArgumentException(" + expectedCode + ")");
+      }
+    } catch (IllegalArgumentException ex) {
+      check(
+          expectedCode.equals(ex.getMessage()),
+          "expected " + expectedCode + " got " + ex.getMessage());
+    } finally {
+      for (String key : keys) {
+        System.clearProperty(key);
+      }
+      for (var entry : previous.entrySet()) {
+        System.setProperty(entry.getKey(), entry.getValue());
+      }
+    }
+  }
+
+  private static void verifyFailClosedConfig(Database db, SessionManager sessions)
+      throws Exception {
+    expectConfiguredFailure(
+        db,
+        sessions,
+        Map.of("jfzr.p9.adminPort", "18080", "jfzr.p9.adminBind", "0.0.0.0"),
+        "allow_cidr_required");
+    expectConfiguredFailure(
+        db,
+        sessions,
+        Map.of(
+            "jfzr.p9.adminPort",
+            "18080",
+            "jfzr.p9.adminBind",
+            "10.0.0.5",
+            "jfzr.p9.adminAllow",
+            "0.0.0.0/0"),
+        "prefix");
+    expectConfiguredFailure(
+        db,
+        sessions,
+        Map.of("jfzr.p9.adminPort", "18080", "jfzr.p9.adminBind", "999.0.0.1"),
+        "bind_host");
+    expectConfiguredFailure(
+        db,
+        sessions,
+        Map.of("jfzr.p9.adminPort", "18080", "jfzr.p9.adminBind", "01.2.3.4"),
+        "bind_host");
+    expectConfiguredFailure(
+        db,
+        sessions,
+        Map.of(
+            "jfzr.p9.adminPort",
+            "18080",
+            "jfzr.p9.adminBind",
+            "0.0.0.0",
+            "jfzr.p9.adminAllow",
+            "127.0.0.1/32"),
+        "admin_host_required");
+    for (String badHost : List.of("*.example.com", "a/b", "a@b", "999.0.0.1", "0.0.0.0")) {
+      expectConfiguredFailure(
+          db,
+          sessions,
+          Map.of(
+              "jfzr.p9.adminPort",
+              "18080",
+              "jfzr.p9.adminBind",
+              "0.0.0.0",
+              "jfzr.p9.adminAllow",
+              "127.0.0.1/32",
+              "jfzr.p9.adminHost",
+              badHost),
+          "admin_host");
+    }
+  }
+
+  private static void verifyNonLoopbackChildProcess() throws Exception {
+    String javaBin = Path.of(System.getProperty("java.home"), "bin", "java").toString();
+    var pb =
+        new ProcessBuilder(
+            javaBin,
+            "-Xmx256m",
+            "-cp",
+            System.getProperty("java.class.path"),
+            "AdminControlPlaneRegression",
+            "--nonloopback-child");
+    pb.environment().put("P9_ADMIN_PASSWORD", TEST_PASSWORD);
+    pb.redirectErrorStream(true);
+    Process child = pb.start();
+    String output = new String(child.getInputStream().readAllBytes());
+    int code = child.waitFor();
+    check(code == 0, "nonloopback child failed (" + code + "): " + output);
+  }
+
+  private static String rawHttpGet(int port, String hostHeader, String originHeader)
+      throws Exception {
+    try (var sock = new Socket("127.0.0.1", port)) {
+      sock.setSoTimeout(3000);
+      var req = new StringBuilder();
+      req.append("GET / HTTP/1.1\r\n");
+      req.append("Host: ").append(hostHeader).append("\r\n");
+      if (originHeader != null) {
+        req.append("Origin: ").append(originHeader).append("\r\n");
+      }
+      req.append("Connection: close\r\n\r\n");
+      sock.getOutputStream().write(req.toString().getBytes());
+      sock.getOutputStream().flush();
+      return new String(sock.getInputStream().readAllBytes());
+    }
+  }
+
+  private static void verifyNonLoopbackConfiguredChild() throws Exception {
+    String password = System.getenv("P9_ADMIN_PASSWORD");
+    check(password != null && password.length() >= 18, "child password env");
+    int port;
+    try (var probe = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
+      port = probe.getLocalPort();
+    }
+    System.setProperty("jfzr.p9.adminPort", Integer.toString(port));
+    System.setProperty("jfzr.p9.adminBind", "0.0.0.0");
+    System.setProperty("jfzr.p9.adminAllow", "127.0.0.1/32");
+    System.setProperty("jfzr.p9.adminHost", "127.0.0.1");
+    System.setProperty("jfzr.p9.adminSecureCookie", "true");
+    var dir = Files.createTempDirectory("p9-nonloopback-");
+    try (var db = new Database(dir.resolve("fixture.db").toString());
+        var api = AdminControlPlane.configured(db, new SessionManager())) {
+      check(api != null, "configured non-loopback started");
+      int boundPort = api.port();
+      String spoofed = rawHttpGet(boundPort, "evil.attacker.example:" + boundPort, null);
+      check(spoofed.startsWith("HTTP/1.1 403") && spoofed.contains("access_denied"), "spoofed host 403");
+      String badOrigin =
+          rawHttpGet(
+              boundPort, "127.0.0.1:" + boundPort, "http://evil.attacker.example:" + boundPort);
+      check(badOrigin.startsWith("HTTP/1.1 403"), "spoofed origin 403");
+      String valid = rawHttpGet(boundPort, "127.0.0.1:" + boundPort, null);
+      check(valid.startsWith("HTTP/1.1 200"), "valid host 200");
+
+      base = URI.create("http://127.0.0.1:" + boundPort);
+      var loginResp = post("/api/login", null, "user=admin&password=" + password, 200);
+      String loginCookie = loginResp.headers().firstValue("Set-Cookie").orElseThrow();
+      check(loginCookie.contains("; Secure"), "secure cookie on login");
+      Matcher csrf = Pattern.compile("\"csrf\":\"([^\"]+)\"").matcher(loginResp.body());
+      check(csrf.find(), "child csrf");
+      var logoutResp =
+          post("/api/logout", new Account(loginCookie.split(";")[0], csrf.group(1)), "", 200);
+      String logoutCookie = logoutResp.headers().firstValue("Set-Cookie").orElseThrow();
+      check(logoutCookie.contains("; Secure"), "secure cookie on logout");
+    }
   }
 }
