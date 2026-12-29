@@ -112,7 +112,7 @@ public final class P12EventSessionService {
   private static boolean needsEventBody(int opcode) {
     return switch (opcode) {
       case OP_SCHOOL_ATTENDANCE_V1, OP_SCHOOL_ATTENDANCE_V2,
-          OP_EVENT_CONTINUOUS_ATTEND, OP_EVENT_ATTEND_COUNT,
+          OP_EVENT_ATTEND_ROULETTE, OP_EVENT_CONTINUOUS_ATTEND, OP_EVENT_ATTEND_COUNT,
           OP_EVENT_LUCKY_DRAW, OP_EVENT_PRESENT_READY -> true;
       default -> false;
     };
@@ -237,20 +237,8 @@ public final class P12EventSessionService {
       int opcode,
       Packet packet,
       Map<String, Object> overrides) {
-    if (opcode == OP_EVENT_CONTINUOUS_ATTEND || opcode == OP_EVENT_ATTEND_COUNT) {
-      new SocialBody(packet).done();
-      int days = stateDao.loadEventProgress(characterId, "continuous_attend");
-      overrides.put("ContinuousAttendCount", days);
-      overrides.put("AttendCount", days);
-      overrides.put("AttendRoulettePosition", stateDao.loadEventProgress(characterId, "attendance_position"));
-      return true;
-    }
-    if (opcode == OP_EVENT_ATTEND_ROULETTE) {
-      int days = stateDao.incrementEventProgress(characterId, "continuous_attend", 1);
-      overrides.put("ContinuousAttendCount", days);
-      overrides.put("AttendCount", days);
-      overrides.put("AttendRoulettePosition", days % 12);
-      overrides.put("Count", 1);
+    if (P12AttendanceRouletteService.handleDefault(
+        stateDao, characterId, opcode, packet, overrides)) {
       return true;
     }
     if (opcode == OP_BINGO_DATA || opcode == OP_EVENT_BINGO_USE || opcode == OP_EVENT_RESET_BOARD) {
