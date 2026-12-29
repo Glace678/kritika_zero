@@ -17,8 +17,11 @@ import java.util.List;
 import java.util.UUID;
 import org.jfzr.data.Database;
 import org.jfzr.economy.TradeModels.*;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 public final class TradeTransactionService {
+  private static final Logger log = LoggerFactory.getLogger(TradeTransactionService.class);
   private static final int DIA_FEE_DIVISOR = 20;
   private final Database db;
 
@@ -292,22 +295,45 @@ public final class TradeTransactionService {
   }
 
   public static RecoveryReport recoverPendingEscrows(Database db) throws Exception {
-    return TradeModels.runImmediate(
-        db,
-        connection -> {
-          ensureSchema(connection);
-          List<TradeSession> pending = listPendingSessions(connection);
-          int items = 0;
-          long gold = 0L;
-          long dia = 0L;
-          for (TradeSession session : pending) {
-            var refund = TradeSettlement.refund(connection, session);
-            items += refund.items();
-            gold += refund.gold();
-            dia += refund.diamonds();
-          }
-          return new RecoveryReport(pending.size(), items, gold, dia);
-        });
+    List<TradeSession> pending =
+        TradeModels.runImmediate(
+            db,
+            connection -> {
+              ensureSchema(connection);
+              return listPendingSessions(connection);
+            });
+    int rolledBack = 0;
+    int items = 0;
+    long gold = 0L;
+    long dia = 0L;
+    for (TradeSession session : pending) {
+      var refund = recoverSingleSession(db, session);
+      if (refund == null) {
+        continue;
+      }
+      rolledBack++;
+      items += refund.items();
+      gold += refund.gold();
+      dia += refund.diamonds();
+    }
+    return new RecoveryReport(rolledBack, items, gold, dia);
+  }
+
+  private static TradeSettlement.Refund recoverSingleSession(Database db, TradeSession session) {
+    try {
+      return TradeModels.runImmediate(
+          db,
+          connection -> {
+            TradeSession current = loadSession(connection, session.tradeId());
+            if ("COMMITTED".equals(current.status()) || "ROLLED_BACK".equals(current.status())) {
+              return null;
+            }
+            return TradeSettlement.refund(connection, current);
+          });
+    } catch (Exception ex) {
+      log.error("Failed to recover pending trade escrow session={}, skipping", session.tradeId(), ex);
+      return null;
+    }
   }
 
   public TradeSession getSession(String tradeId) throws Exception {
