@@ -485,7 +485,9 @@ public final class P12DeepeningRegression {
       statement.execute(
           "INSERT INTO p12_content_shop_item "
               + "(shop_entry_id, shop_id, output_item_id, category, price, stack_count, source_xml) "
-              + "VALUES ('s1:1:Potion_HP', 'Gilbert', 'Potion_HP', 'ITEM', 1000, 1, 'ShopInfo.xml')");
+              + "VALUES ('s1:1:Potion_HP', 'Gilbert', 'Potion_HP', 'ITEM', 1000, 1, 'ShopInfo.xml'), "
+              + "('pet:77', 'Gilbert', 'P12_Pet_77', 'PET', 500, 1, 'ShopInfo.xml'), "
+              + "('pet:88', 'Gilbert', 'P12_Pet_88', 'PET', 500, 1, 'ShopInfo.xml')");
     }
   }
 

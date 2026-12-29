@@ -152,34 +152,35 @@ public final class P12WaveRouter {
     boolean canBatch =
         channel != null && channel.eventLoop() != null && channel.eventLoop().inEventLoop();
     AtomicBoolean stockWalletDirty = new AtomicBoolean();
-    boolean handled;
+    List<P12StockSaveBridge.InventorySlotSync> stockInventorySync = new ArrayList<>();
     if (canBatch) {
       try (WriteBatchScope ignored = context.writeBatch(clientSession)) {
-        handled =
-            dispatchInternal(
-                context.database(),
-                batchEngine,
-                clientSession,
-                packet,
-                reply -> context.sendPacket(clientSession, reply),
-                stockWalletDirty);
-        if (stockWalletDirty.get()) {
-          GoldSender.sendVerbatim(context, clientSession);
-        }
+        return dispatchAndSync(
+            context, batchEngine, clientSession, packet, stockWalletDirty, stockInventorySync);
       }
-      return handled;
     }
-    handled =
+    return dispatchAndSync(
+        context, batchEngine, clientSession, packet, stockWalletDirty, stockInventorySync);
+  }
+
+  private static boolean dispatchAndSync(
+      GameContext context,
+      SqliteWriteBatchEngine batchEngine,
+      Session clientSession,
+      Packet packet,
+      AtomicBoolean stockWalletDirty,
+      List<P12StockSaveBridge.InventorySlotSync> stockInventorySync) {
+    boolean handled =
         dispatchInternal(
             context.database(),
             batchEngine,
             clientSession,
             packet,
             reply -> context.sendPacket(clientSession, reply),
-            stockWalletDirty);
-    if (stockWalletDirty.get()) {
-      GoldSender.sendVerbatim(context, clientSession);
-    }
+            stockWalletDirty,
+            stockInventorySync);
+    P12StockSyncSender.syncAfterCommit(
+        context, clientSession, stockWalletDirty.get(), stockInventorySync);
     return handled;
   }
 
@@ -194,7 +195,8 @@ public final class P12WaveRouter {
       Session clientSession,
       Packet packet,
       Consumer<Packet> replySink) {
-    return dispatchInternal(database, explicitBatchEngine, clientSession, packet, replySink, null);
+    return dispatchInternal(
+        database, explicitBatchEngine, clientSession, packet, replySink, null, null);
   }
 
   private static boolean dispatchInternal(
@@ -203,7 +205,8 @@ public final class P12WaveRouter {
       Session clientSession,
       Packet packet,
       Consumer<Packet> replySink,
-      AtomicBoolean stockWalletDirty) {
+      AtomicBoolean stockWalletDirty,
+      List<P12StockSaveBridge.InventorySlotSync> stockInventorySync) {
     if (!isEnabled() || database == null || clientSession == null || packet == null) {
       return false;
     }
@@ -227,6 +230,14 @@ public final class P12WaveRouter {
     if (stockWalletDirty != null
         && Boolean.TRUE.equals(overrides.get(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY))) {
       stockWalletDirty.set(true);
+    }
+    if (stockInventorySync != null
+        && overrides.get(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY) instanceof List<?> slots) {
+      for (Object entry : slots) {
+        if (entry instanceof P12StockSaveBridge.InventorySlotSync slotSync) {
+          stockInventorySync.add(slotSync);
+        }
+      }
     }
     stateDao.recordHit(
         characterId,
@@ -315,7 +326,7 @@ public final class P12WaveRouter {
   }
 
   private static EventExecutorGroup resolveOwnerGroup(Channel channel) {
-    if (channel == null || channel.eventLoop() == null) {
+    if (channel == null || channel.eventLoop() == null || channel instanceof io.netty.channel.embedded.EmbeddedChannel) {
       return null;
     }
     EventExecutorGroup owner = channel.eventLoop().parent();

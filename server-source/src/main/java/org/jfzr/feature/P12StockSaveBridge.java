@@ -31,6 +31,7 @@ import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 public final class P12StockSaveBridge {
   public static final String STOCK_SYNC_FLAG = "jfzr.p12.stockSync";
   public static final String STOCK_GOLD_SYNC_KEY = "_p12StockGoldSync";
+  public static final String STOCK_INVENTORY_SYNC_KEY = "_p12StockInventorySync";
   static final long PET_ADOPT_GOLD_COST = 500L;
   static final long JEWEL_UPGRADE_GOLD_COST = 250L;
 
@@ -42,7 +43,14 @@ public final class P12StockSaveBridge {
     NOT_APPLICABLE
   }
 
-  public record StockActionResult(Outcome outcome, long primaryId, long secondaryValue) {
+  public record InventorySlotSync(int tab, int slot, int acquiredDelta) {}
+
+  public record StockActionResult(
+      Outcome outcome, long primaryId, long secondaryValue, List<InventorySlotSync> syncedSlots) {
+    public StockActionResult(Outcome outcome, long primaryId, long secondaryValue) {
+      this(outcome, primaryId, secondaryValue, List.of());
+    }
+
     public boolean applied() {
       return this.outcome == Outcome.COMMITTED;
     }
@@ -324,12 +332,7 @@ public final class P12StockSaveBridge {
     if (!hasInventoryOwner(connection, character)) {
       return new StockActionResult(Outcome.NOT_APPLICABLE, 0L, 0L);
     }
-    StockLedgerRows.adjustCharacterWallet(connection, character, -PET_ADOPT_GOLD_COST, 0L);
-    long uid = StockInventoryTransactions.grantInventoryItemInTx(
-        connection, character, "P12_Pet_" + itemHash, itemHash, "RARE", 1);
-    int adopted = StockLedgerRows.incrementProgressionInTx(
-        connection, character, "pets_adopted", "ADOPTED", 1, now);
-    return new StockActionResult(Outcome.COMMITTED, uid, adopted);
+    return StockPetCatalog.adoptPetInTx(connection, character, itemHash, now);
   }
 
   private static boolean hasInventoryOwner(Connection connection, int character) throws SQLException {
