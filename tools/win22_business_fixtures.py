@@ -46,6 +46,8 @@ def verify(jar, work):
     # The reward transfer fixture uses this support class; it is not a thirteenth runnable case.
     files.append(source / "org/jfzr/data/dao/StageSettlementHistoryRegression.java")
     files.append(source / "org/jfzr/data/dao/StageLicenseRefreshRegression.java")
+    files.append(source / "org/jfzr/data/dao/GuildInvitationStorageRegression.java")
+    files.append(source / "org/jfzr/data/dao/StageDepartureRegression.java")
     # Scene and governance fixtures share one runnable entry; compile the ordinary support class.
     files.append(source / "org/jfzr/game/GuildGovernanceRegression.java")
     cmd = ["javac", "--release", "21", "-encoding", "UTF-8", "-cp", cp, "-d", classes, *files]

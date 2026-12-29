@@ -33,6 +33,51 @@ final class WavePreferenceWriteCases {
     require(states.loadProgressionLevel(31, "progress", 0) == 7, "progress count");
     System.out.println("WAVE_STATE_RECEIPTS writes=6 faults=6 retries=6");
     verifyCounterReceipts(states, batched);
+    verifyAtomicWork(database, states);
+  }
+
+  private static void verifyAtomicWork(Database database, P12WaveStateDao states) throws Exception {
+    execute(database, "CREATE TABLE ordinary_atomic_work(id INTEGER PRIMARY KEY)");
+    int first = states.runAtomic(true, db -> writeAtomic(db, 1));
+    require(first == 1, "ordinary atomic result");
+    try {
+      states.runAtomic(true, db -> {
+        writeAtomic(db, 2);
+        throw new P12WaveStateDao.BusinessRejectionException("ordinary rollback");
+      });
+      throw new AssertionError("business rejection swallowed");
+    } catch (P12WaveStateDao.BusinessRejectionException expected) {
+      require(expected.getMessage().equals("ordinary rollback"), "business error changed");
+    }
+    try {
+      states.runAtomic(false, db -> {
+        writeAtomic(db, 2);
+        return writeAtomic(db, 1);
+      });
+      throw new AssertionError("SQL failure swallowed");
+    } catch (IllegalStateException expected) {
+      require(expected.getMessage().startsWith("P12 atomic "), "SQL error changed");
+    }
+    require(atomicCount(database) == 1, "partial atomic write survived");
+    require(states.runAtomic(false, db -> writeAtomic(db, 2)) == 1, "normal retry");
+    require(atomicCount(database) == 2, "normal retry not stored");
+    System.out.println("WAVE_ATOMIC_WORK business and SQL rollback, normal retry exact");
+  }
+
+  private static int writeAtomic(Connection db, int id) throws SQLException {
+    try (var insert = db.prepareStatement("INSERT INTO ordinary_atomic_work VALUES(?)")) {
+      insert.setInt(1, id);
+      return insert.executeUpdate();
+    }
+  }
+
+  private static long atomicCount(Database database) throws SQLException {
+    try (var db = database.open();
+        var query = db.createStatement();
+        var rows = query.executeQuery("SELECT count(*) FROM ordinary_atomic_work")) {
+      require(rows.next(), "atomic count");
+      return rows.getLong(1);
+    }
   }
 
   private static void exercise(Database database, WriteCase entry) throws Exception {

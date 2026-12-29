@@ -75,16 +75,7 @@ public final class P12WaveStateDao {
   public <T> T runAtomic(boolean immediate, SqlWriteWork<T> work) {
     ensureSchemaCommitted();
     if (this.batchEngine != null) {
-      try {
-        return this.batchEngine.write(immediate, work::execute);
-      } catch (BusinessRejectionException rejected) {
-        throw rejected;
-      } catch (Exception failure) {
-        if (failure.getCause() instanceof BusinessRejectionException rejected) {
-          throw rejected;
-        }
-        throw new IllegalStateException("P12 atomic WAL write failed", failure);
-      }
+      return runBatchAtomic(immediate, work);
     }
     try (Connection connection = this.database.open();
         WriteTxn transaction = new WriteTxn(connection)) {
@@ -95,6 +86,19 @@ public final class P12WaveStateDao {
       throw rejected;
     } catch (SQLException failure) {
       throw new IllegalStateException("P12 atomic SQLite write failed", failure);
+    }
+  }
+
+  private <T> T runBatchAtomic(boolean immediate, SqlWriteWork<T> work) {
+    try {
+      return this.batchEngine.write(immediate, work::execute);
+    } catch (BusinessRejectionException rejected) {
+      throw rejected;
+    } catch (Exception failure) {
+      if (failure.getCause() instanceof BusinessRejectionException rejected) {
+        throw rejected;
+      }
+      throw new IllegalStateException("P12 atomic WAL write failed", failure);
     }
   }
 

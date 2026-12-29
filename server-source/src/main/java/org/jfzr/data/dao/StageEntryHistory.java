@@ -39,7 +39,8 @@ final class StageEntryHistory {
             character_id,stage_id,difficulty,origin_village,origin_sector,origin_x,origin_y,origin_z)
         VALUES(?,?,?,?,?,?,?,?)
         """;
-    try (var connection = database.open(); var txn = new WriteTxn(connection);
+    try (var connection = database.open();
+        var txn = new WriteTxn(connection);
         var add = connection.prepareStatement(sql)) {
       add.setLong(1, character);
       add.setString(2, stage);

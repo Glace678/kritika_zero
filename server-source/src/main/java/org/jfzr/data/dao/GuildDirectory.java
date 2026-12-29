@@ -203,13 +203,14 @@ final class GuildDirectory {
           continue;
         }
         String guild = rows.getString(3);
-        if (rows.getInt(4) != 0) {
-          if (noviceName == null) {
-            noviceName = rule(connection, "novice_name");
-          }
-          guild = noviceName;
+        if (rows.getInt(4) == 0) {
+          labels.add(new GuildDao.FloatingLabel(player, guild, rows.getString(5)));
+          continue;
         }
-        labels.add(new GuildDao.FloatingLabel(player, guild, rows.getString(5)));
+        if (noviceName == null) {
+          noviceName = rule(connection, "novice_name");
+        }
+        labels.add(new GuildDao.FloatingLabel(player, noviceName, rows.getString(5)));
       }
     }
   }
