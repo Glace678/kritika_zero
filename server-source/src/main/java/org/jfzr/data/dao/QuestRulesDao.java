@@ -6,6 +6,7 @@
 
 package org.jfzr.data.dao;
 
+import java.io.InputStream;
 import java.io.StringReader;
 import java.io.StringWriter;
 import java.nio.file.Path;
@@ -107,6 +108,10 @@ public final class QuestRulesDao {
 
   public static Document document(Path path) throws Exception {
     return factory().newDocumentBuilder().parse(path.toFile());
+  }
+
+  public static Document document(InputStream source) throws Exception {
+    return factory().newDocumentBuilder().parse(source);
   }
 
   public static Document documentText(String documentTextKey) throws Exception {

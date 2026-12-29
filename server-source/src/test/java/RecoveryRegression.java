@@ -972,7 +972,108 @@ public class RecoveryRegression {
     }
   }
 
+  private static void actorDefaultsFault(Path directory, String fault) throws Exception {
+    Path sourceDirectory = Files.createDirectories(directory.resolve("Common/Database"));
+    Path source = sourceDirectory.resolve("Actor.xml");
+    String xml = """
+        <?xml version="1.0" encoding="UTF-16"?>
+        <db><item type="Apple::Sdb::ClassInfo"><Id value="Fighter"/>
+        <DefaultStatus type="associative_array">
+          <item type="pair"><key value="Hp"/><value value="25"/></item>
+          <item type="pair"><key value="SkillRate"/><value value="1.0"/></item>
+        </DefaultStatus></item></db>
+        """;
+    Files.writeString(source, xml, java.nio.charset.StandardCharsets.UTF_16);
+    try (var db = new org.jfzr.data.Database(directory.resolve("actor.sqlite").toString())) {
+      installActorDefaultsFixture(db, directory);
+      prepareActorDefaultsFault(db, fault);
+      expectActorDefaultsFailure(db, directory, fault);
+      if (ledgerValue(db, "SELECT count(*) FROM class_actor_status_default") != 1
+          || ledgerValue(db, "SELECT count(*) FROM class_actor_status_source") != 0) {
+        throw new AssertionError("Class actor failed import was not rolled back: " + fault);
+      }
+      try (var connection = db.open(); var sql = connection.createStatement()) {
+        sql.execute("DROP TRIGGER fixture_actor");
+      }
+      org.jfzr.data.ClassActorStatusMigration.apply(db, directory.toString());
+      org.jfzr.data.ClassActorStatusMigration.apply(db, directory.toString());
+      verifyActorDefaults(db, source, fault);
+    }
+  }
+
+  private static void installActorDefaultsFixture(org.jfzr.data.Database db, Path directory)
+      throws Exception {
+    try (var connection = db.open(); var sql = connection.createStatement()) {
+      sql.execute("CREATE TABLE ClassInfo(src_file TEXT)");
+      sql.execute("INSERT INTO ClassInfo VALUES('Actor.xml')");
+      sql.execute("CREATE TABLE role_protocol_status_type(status_key TEXT PRIMARY KEY,status_type TEXT)");
+      sql.execute("INSERT INTO role_protocol_status_type VALUES('Hp','Int')");
+    }
+    org.jfzr.data.ClassActorStatusMigration.apply(db, directory.toString());
+    try (var connection = db.open(); var sql = connection.createStatement()) {
+      sql.execute("UPDATE class_actor_status_default SET value='99' WHERE status_key='Hp'");
+      sql.execute("DELETE FROM class_actor_status_default WHERE status_key='SkillRate'");
+      sql.execute("DELETE FROM class_actor_status_source");
+    }
+  }
+
+  private static void prepareActorDefaultsFault(org.jfzr.data.Database db, String fault)
+      throws Exception {
+    String action = switch (fault) {
+      case "default-ignored" -> "BEFORE INSERT ON class_actor_status_default "
+          + "BEGIN SELECT RAISE(IGNORE); END";
+      case "default-rewritten" -> "AFTER INSERT ON class_actor_status_default "
+          + "BEGIN UPDATE class_actor_status_default SET value='bad' "
+          + "WHERE class_id=NEW.class_id AND status_key=NEW.status_key; END";
+      case "digest-ignored" -> "BEFORE INSERT ON class_actor_status_source "
+          + "BEGIN SELECT RAISE(IGNORE); END";
+      case "digest-rewritten" -> "AFTER INSERT ON class_actor_status_source "
+          + "BEGIN UPDATE class_actor_status_source SET sha256='bad' WHERE source_file=NEW.source_file; END";
+      default -> throw new IllegalArgumentException(fault);
+    };
+    try (var connection = db.open(); var sql = connection.createStatement()) {
+      sql.execute("CREATE TRIGGER fixture_actor " + action);
+    }
+  }
+
+  private static void expectActorDefaultsFailure(
+      org.jfzr.data.Database db, Path directory, String fault) throws Exception {
+    try {
+      org.jfzr.data.ClassActorStatusMigration.apply(db, directory.toString());
+      throw new AssertionError("Incomplete actor defaults import reported success: " + fault);
+    } catch (IllegalStateException failure) {
+      if (!(failure.getCause() instanceof java.sql.SQLException)) {
+        throw failure;
+      }
+    }
+  }
+
+  private static void verifyActorDefaults(org.jfzr.data.Database db, Path source, String fault)
+      throws Exception {
+    if (ledgerValue(db, "SELECT count(*) FROM class_actor_status_default WHERE "
+        + "status_key='Hp' AND status_type='Int' AND value='99'") != 1
+        || ledgerValue(db, "SELECT count(*) FROM class_actor_status_default WHERE "
+        + "status_key='SkillRate' AND status_type='String' AND value='1.0'") != 1
+        || ledgerValue(db, "SELECT count(*) FROM class_actor_status_default") != 2) {
+      throw new AssertionError("Class actor defaults lost an original or local value");
+    }
+    String expected = java.util.HexFormat.of().formatHex(java.security.MessageDigest
+        .getInstance("SHA-256").digest(Files.readAllBytes(source)));
+    try (var connection = db.open();
+        var sql = connection.createStatement();
+        var rows = sql.executeQuery("SELECT sha256 FROM class_actor_status_source")) {
+      if (!rows.next() || !expected.equals(rows.getString(1)) || rows.next()) {
+        throw new AssertionError("Class actor source fingerprint differs");
+      }
+    }
+    System.out.println("PASS actor defaults exact snapshot and rollback: " + fault);
+  }
+
   public static void main(String[] args) throws Exception {
+    if (args[0].equals("--actor-default-write-receipts")) {
+      actorDefaultsFault(Path.of(args[1]), args[2]);
+      return;
+    }
     if (args[0].equals("--combat-power-write-receipts")) {
       combatPowerWriteFault(Path.of(args[1]), args[2]);
       return;
