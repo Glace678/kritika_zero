@@ -74,6 +74,15 @@ public final class DungeonEntry {
       Session clientSession,
       StartStagePacket.Result inputResult,
       Consumer<FrameInput> accepted) {
+    return authorize(gameContext, clientSession, inputResult, null, accepted);
+  }
+
+  public static StageLicenseDao.Stage authorize(
+      GameContext gameContext,
+      Session clientSession,
+      StartStagePacket.Result inputResult,
+      Runnable beforeDebit,
+      Consumer<FrameInput> accepted) {
     CharacterDao.Character character = clientSession.characterId() > 0
         ? gameContext.characters().findById(clientSession.characterId()) : null;
     if (character == null || inputResult == null) {
@@ -112,11 +121,14 @@ public final class DungeonEntry {
     if (!mazeCheck.allowed()) {
       return reject(gameContext, clientSession, character, 15, mazeCheck.reason());
     }
+    if (!runBeforeDebit(beforeDebit, character, stage.id())) {
+      return reject(gameContext, clientSession, character, 15, "pre-debit preparation failed");
+    }
     String originVillage = clientSession.villageEntry() ? clientSession.currentStage() : null;
     StageLicenseDao.ReturnPoint returnPoint =
         clientSession.villageEntry() ? VillageReturnSync.departure(clientSession) : null;
     Consumption consumption = consumeResources(
-        gameContext, clientSession, character, stage.id(), difficulty, originVillage, returnPoint, mazeCheck);
+        gameContext, clientSession, character, stage.id(), difficulty, originVillage, returnPoint, mazeCheck, null);
     if (consumption == null) {
       return reject(gameContext, clientSession, character, 15, "insufficient entry resources");
     }
@@ -131,6 +143,16 @@ public final class DungeonEntry {
       String stageId,
       String difficulty,
       String fromStage) {
+    return authorizeCrossStage(gameContext, clientSession, stageId, difficulty, fromStage, null);
+  }
+
+  public static Consumption authorizeCrossStage(
+      GameContext gameContext,
+      Session clientSession,
+      String stageId,
+      String difficulty,
+      String fromStage,
+      StageEntryResourceTxn.BeforeCommitHook beforeCommit) {
     CharacterDao.Character character = clientSession.characterId() > 0
         ? gameContext.characters().findById(clientSession.characterId()) : null;
     if (character == null || stageId == null || stageId.isBlank()) {
@@ -147,12 +169,27 @@ public final class DungeonEntry {
     StageLicenseDao.ReturnPoint returnPoint =
         clientSession.villageEntry() ? VillageReturnSync.departure(clientSession) : null;
     Consumption consumption = consumeResources(
-        gameContext, clientSession, character, stageId, difficulty, originVillage, returnPoint, mazeCheck);
+        gameContext, clientSession, character, stageId, difficulty, originVillage, returnPoint, mazeCheck, beforeCommit);
     if (consumption == null) {
       reject(gameContext, clientSession, character, 15, "insufficient cross-stage entry resources");
       return null;
     }
     return consumption;
+  }
+
+  private static boolean runBeforeDebit(
+      Runnable beforeDebit, CharacterDao.Character character, String stageId) {
+    if (beforeDebit == null) {
+      return true;
+    }
+    try {
+      beforeDebit.run();
+      return true;
+    } catch (IllegalArgumentException | IllegalStateException failure) {
+      log.warn("[dungeon-entry] pre-debit preparation failed char={} stage={}: {}",
+          character.id(), stageId, failure.getMessage());
+      return false;
+    }
   }
 
   private static StageLicenseDao.Stage reject(GameContext game, Session player,
@@ -385,7 +422,7 @@ public final class DungeonEntry {
   private static Consumption consumeResources(
       GameContext game, Session session, CharacterDao.Character character, String stageId,
       String difficulty, String originVillage, StageLicenseDao.ReturnPoint returnPoint,
-      ParallelMazeRules.EntryCheck mazeCheck) {
+      ParallelMazeRules.EntryCheck mazeCheck, StageEntryResourceTxn.BeforeCommitHook beforeCommit) {
     var db = game.database();
     boolean enforceFatigue = !db.solo().enabled() || StageEntryResourceTxn.enforceFatigueInSolo(game.stageInfos());
     int fatigueCost = enforceFatigue ? StageEntryResourceTxn.fatigueCostForStage(game.stageInfos(), stageId) : 0;
@@ -393,7 +430,11 @@ public final class DungeonEntry {
     var maze = game.stageInfos().catalog().references().maze();
     SoloEndgamePolicy.Mode endgameMode = db.solo().enabled()
         ? SoloEndgamePolicy.modeForStage(stageId, maze == null ? null : maze.id()) : null;
-    if (fatigueCost <= 0 && maxDaily <= 0 && endgameMode == null && mazeCheck.step() == null) {
+    if (fatigueCost <= 0
+        && maxDaily <= 0
+        && endgameMode == null
+        && mazeCheck.step() == null
+        && beforeCommit == null) {
       RECEIPTS.put(session, new EntryReceipt((int) character.id(), stageId, Consumption.NONE));
       return Consumption.NONE;
     }
@@ -404,7 +445,7 @@ public final class DungeonEntry {
         character.id(), stageId, difficulty, originVillage, returnPoint, day, fatigueCost, vip,
         maxDaily, endgameMode, game.config().effectiveResourceRoot(), maze, mazeCheck);
     try {
-      var out = StageEntryResourceTxn.execute(db, game.stageInfos(), req);
+      var out = StageEntryResourceTxn.execute(db, game.stageInfos(), req, beforeCommit);
       if (out == null) {
         return null;
       }
@@ -413,7 +454,7 @@ public final class DungeonEntry {
           out.ticketId(), out.entryRecorded(), out.dailyLimited());
       RECEIPTS.put(session, new EntryReceipt((int) character.id(), stageId, summary));
       return summary;
-    } catch (SQLException | IllegalArgumentException | IllegalStateException failure) {
+    } catch (SQLException | RuntimeException failure) {
       log.warn("[dungeon-entry] resource transaction rejected char={} stage={}: {}",
           character.id(), stageId, failure.getMessage());
       return null;

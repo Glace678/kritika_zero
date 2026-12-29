@@ -49,6 +49,7 @@ public final class CrossStageTransferBoundaryRegression {
       testRandomSectorPrecheckRejected(handler, ctx, channel, db);
       testSameNamedSectorResetsRuntimeState(handler, ctx, channel, db);
       testCrossStageReturnVillageLeavesRoomAndClearsPending(handler, ctx, channel, db);
+      testZeroCostCrossStagePersistFailureRollsBackEntry(handler, ctx, channel, db);
       System.out.println("PASS CrossStageTransferBoundaryRegression checks=" + checks);
     } finally {
       channel.finishAndReleaseAll();
@@ -186,6 +187,49 @@ public final class CrossStageTransferBoundaryRegression {
     check(session.pendingSectorName() == null, "pendingSectorName remains null after StageLoaded");
     check(loadedOps.contains(12378), "VillageLoadEnd emitted on village StageLoaded: " + loadedOps);
     check(!loadedOps.contains(0x15F7), "no dungeon AllLoadEnd emitted on village StageLoaded: " + loadedOps);
+  }
+
+  private static void testZeroCostCrossStagePersistFailureRollsBackEntry(
+      GameHandler handler, GameContext ctx, EmbeddedChannel channel, Database db) throws Exception {
+    int entriesBefore = entryCount(db, 1L);
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("DELETE FROM character_warp_transition WHERE character_id=1");
+      st.execute(
+          "CREATE TRIGGER trg_boundary_warp_fail BEFORE INSERT ON character_warp_transition "
+              + "BEGIN SELECT RAISE(ABORT, 'injected_warp_fail'); END");
+    }
+    try {
+      Session session = newSelectedSession(ctx, channel, 1L);
+      session.currentStage("StageA");
+      session.combatSector("Sector01");
+      session.villageEntry(false);
+
+      var dest = new StageInfoDao.Destination("StageB", "Sector01", "WarpGate01");
+      CrossStageTransfer.useCrossStageLink(handler, session, "StageA", "Sector01", "WarpGate01", dest);
+      List<Integer> ops = drainOpcodes(channel);
+      check(ops.contains(1293), "zero-cost cross-stage persist failure emits 1293: " + ops);
+      check(!ops.contains(36249) && !ops.contains(60229),
+          "zero-cost cross-stage persist failure emits no business packets: " + ops);
+      check("StageA".equals(session.currentStage()) && !session.villageEntry(),
+          "zero-cost cross-stage persist failure keeps session unchanged");
+      check(entryCount(db, 1L) == entriesBefore,
+          "zero-cost cross-stage persist failure rolls back character_dungeon_entry");
+      check(warpTransitionCount(db) == 0,
+          "zero-cost cross-stage persist failure leaves no warp transition row");
+    } finally {
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute("DROP TRIGGER IF EXISTS trg_boundary_warp_fail");
+      }
+    }
+  }
+
+  private static int entryCount(Database db, long charId) throws Exception {
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement();
+        ResultSet rs = st.executeQuery(
+            "SELECT COUNT(*) FROM character_dungeon_entry WHERE character_id=" + charId)) {
+      return rs.next() ? rs.getInt(1) : 0;
+    }
   }
 
   private static Session newSelectedSession(GameContext ctx, EmbeddedChannel channel, long charId) {

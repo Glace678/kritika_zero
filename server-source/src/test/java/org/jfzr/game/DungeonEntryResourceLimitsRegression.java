@@ -50,6 +50,7 @@ public final class DungeonEntryResourceLimitsRegression {
   private static final String STAGE_RANDOM = "TestStageRandom";
   private static final String STAGE_VILLAGE = "TestVillage";
   private static final String STAGE_ENDGAME = "WorldBoss_Test_01";
+  private static final String STAGE_CROSS_ENDGAME = "WorldBoss_Cross_01";
   private static final String TICKET_ID = "Item_Maze_Ticket_01";
   private static final String SECTOR = "Sector01";
 
@@ -80,6 +81,9 @@ public final class DungeonEntryResourceLimitsRegression {
         testDailyAndEndgameLimits(ctx);
         testParamTamperingAndRandomSector(ctx);
         testCrossStageAndChaosTowerEarlyReturn(ctx);
+        testCrossStagePersistFailureRollsBackAllResources(ctx);
+        testChaosTowerPrebuildFailureDoesNotDebit(ctx);
+        testConcurrentCrossStageWarp(ctx);
       }
       System.out.println("DUNGEON_ENTRY_RESOURCE_LIMITS_REGRESSION OK");
     } finally {
@@ -128,6 +132,28 @@ public final class DungeonEntryResourceLimitsRegression {
             + "</item></ToughnessGaugeInfo></allm>");
     Files.writeString(stageDir.resolve(STAGE_MAZE + ".xml"), minimalStageXml(STAGE_MAZE));
     Files.writeString(dbDir.resolve("ParallelMazeInfo.xml"), minimalMazeXml());
+    Path buffDir = Files.createDirectories(dbDir.resolve("Buff"));
+    Files.writeString(buffDir.resolve("StageBuff.xml"), "<allm><Buffs/></allm>");
+    Files.writeString(dbDir.resolve("StatusDeltaInfo.xml"), "<allm><StatusDeltaInfos/></allm>");
+    Files.writeString(dbDir.resolve("ChaosTowerInfo_CN.xml"), minimalChaosTowerXml());
+  }
+
+  private static String minimalChaosTowerXml() {
+    StringBuilder floors = new StringBuilder();
+    for (int f = 1; f <= 20; f++) {
+      floors.append("<item><key value=\"").append(f).append("\"/><value>")
+          .append("<NpcStatusBonus><item><key value=\"AttackPower\"/><value value=\"1.0\"/></item>")
+          .append("<item><key value=\"MaxHp\"/><value value=\"1.0\"/></item>")
+          .append("<item><key value=\"DamageMinusRate\"/><value value=\"0.0\"/></item></NpcStatusBonus>")
+          .append("<RewardId value=\"R1\"/></value></item>");
+    }
+    return "<allm><ChaosTowerInfo>"
+        + "<StageId value=\"ChaosTower_Rank\"/><Enable value=\"true\"/><NpcLevel value=\"10\"/>"
+        + "<CandidateStageInfos><item><key value=\"TestStageNormal\"/><value value=\"Sector01\"/></item></CandidateStageInfos>"
+        + "<FloorInfos><item><key value=\"1\"/><value>" + floors + "</value></item></FloorInfos>"
+        + "<RewardTable><item><key value=\"R1\"/><value><item><key value=\"Gold\"/><value value=\"10\"/></item></value></item></RewardTable>"
+        + "<SelectBuffListOnFloor/><BuffTable/>"
+        + "</ChaosTowerInfo></allm>";
   }
 
   private static String minimalStageXml(String stageId) {
@@ -200,7 +226,8 @@ public final class DungeonEntryResourceLimitsRegression {
               + " MaxDailyPlayCount TEXT, RandomSector_Enable TEXT, src_file TEXT)");
       st.execute(
           "CREATE TABLE Sector(row_id INTEGER PRIMARY KEY, _parent_table TEXT, _parent_row_id TEXT,"
-              + " _ordinal TEXT, Id TEXT, StartingPosition TEXT, SectorPath TEXT)");
+              + " _ordinal TEXT, Id TEXT, StartingPosition TEXT, SectorPath TEXT,"
+              + " IsBossSector TEXT DEFAULT 'false')");
       st.execute(
           "CREATE TABLE PopInfo(row_id INTEGER PRIMARY KEY, _parent_table TEXT, _parent_row_id TEXT,"
               + " _parent_type TEXT, _ordinal TEXT, NpcId TEXT, Position TEXT, Direction TEXT,"
@@ -260,13 +287,14 @@ public final class DungeonEntryResourceLimitsRegression {
             + " (4,'TestStageMaze','STAGE','1','true','10','false','(1,99)','0','false','m.xml'),"
             + " (5,'TestStageRandom','STAGE','1','true','10','false','(1,99)','0','true','r.xml'),"
             + " (6,'ChaosTower_Rank','STAGE','1','true','10','false','(1,99)','2','false','t.xml'),"
-            + " (7,'WorldBoss_Test_01','STAGE','1','true','10','false','(1,99)','0','false','e.xml')",
+            + " (7,'WorldBoss_Test_01','STAGE','1','true','10','false','(1,99)','0','false','e.xml'),"
+            + " (8,'WorldBoss_Cross_01','STAGE','1','true','10','false','(1,99)','2','false','ec.xml')",
         "INSERT INTO Sector(row_id,_parent_table,_parent_row_id,_ordinal,Id,StartingPosition,SectorPath) VALUES"
             + " (1,'StageInfo','1','0','Sector01','0,0,0','v.sec'),(2,'StageInfo','2','0','Sector01','0,0,0','n.sec'),"
             + " (3,'StageInfo','3','0','Sector01','0,0,0','d.sec'),(4,'StageInfo','4','0','Sector01','0,0,0','m.sec'),"
             + " (8,'StageInfo','4','1','SectorBoss','0,0,0','mb.sec'),"
             + " (5,'StageInfo','5','0','Sector01','0,0,0','r.sec'),(6,'StageInfo','6','0','Sector01','0,0,0','t.sec'),"
-            + " (7,'StageInfo','7','0','Sector01','0,0,0','e.sec')",
+            + " (7,'StageInfo','7','0','Sector01','0,0,0','e.sec'),(9,'StageInfo','8','0','Sector01','0,0,0','ec.sec')",
         "INSERT INTO PopInfo(row_id,_parent_table,_parent_row_id,_parent_type,_ordinal,NpcId,"
             + "Position,Direction,LocationId,TeamId) VALUES"
             + " (1,'Sector','2','Apple::Sdb::Sector','0','Mob01','0,0,0','0,0,1','Loc1','Enemy'),"
@@ -275,11 +303,14 @@ public final class DungeonEntryResourceLimitsRegression {
             + " (7,'Sector','8','Apple::Sdb::Sector','0','Mob01','(0, 0, 0)','(0, 0, 1)','Loc1','Enemy'),"
             + " (4,'Sector','5','Apple::Sdb::Sector','0','Mob01','0,0,0','0,0,1','Loc1','Enemy'),"
             + " (5,'Sector','6','Apple::Sdb::Sector','0','Mob01','0,0,0','0,0,1','Loc1','Enemy'),"
-            + " (6,'Sector','7','Apple::Sdb::Sector','0','Mob01','0,0,0','0,0,1','Loc1','Enemy')",
-        "INSERT INTO WarpGateLinkInfo(row_id, Id) VALUES(1, 'Link_V_to_N')",
+            + " (6,'Sector','7','Apple::Sdb::Sector','0','Mob01','0,0,0','0,0,1','Loc1','Enemy'),"
+            + " (8,'Sector','9','Apple::Sdb::Sector','0','Mob01','0,0,0','0,0,1','Loc1','Enemy')",
+        "INSERT INTO WarpGateLinkInfo(row_id, Id) VALUES(1, 'Link_V_to_N'),(2, 'Link_V_to_CrossEndgame')",
         "INSERT INTO WarpGate(row_id,_parent_table,_parent_row_id,StageId,SectorId,WarpGateId) VALUES"
             + " (1,'WarpGateLinkInfo','1','TestVillage','Sector01','WarpToNormal'),"
-            + " (2,'WarpGateLinkInfo','1','TestStageNormal','Sector01','WarpFromVillage')",
+            + " (2,'WarpGateLinkInfo','1','TestStageNormal','Sector01','WarpFromVillage'),"
+            + " (3,'WarpGateLinkInfo','2','TestVillage','Sector01','WarpToCrossEndgame'),"
+            + " (4,'WarpGateLinkInfo','2','WorldBoss_Cross_01','Sector01','WarpFromVillageCross')",
         "INSERT OR REPLACE INTO stage_difficulty_rule(stage_id, difficulty) "
             + "SELECT Id, 'NORMAL' FROM StageInfo",
         "INSERT OR REPLACE INTO gameplay_setting(key, value) VALUES"
@@ -291,7 +322,7 @@ public final class DungeonEntryResourceLimitsRegression {
 
   private static void seedCharacters(GameContext ctx) throws Exception {
     String today = DailyGrants.businessDay().toString();
-    for (int id = 1; id <= 5; id++) {
+    for (int id = 1; id <= 8; id++) {
       execSql(ctx,
           "INSERT INTO account(id, login, password_hash) VALUES(" + id + ", 'u" + id + "', 'h')",
           "INSERT INTO game_character(id, account_id, slot_index, name, class_id, level, gold)"
@@ -467,6 +498,131 @@ public final class DungeonEntryResourceLimitsRegression {
     }
   }
 
+  private static void testCrossStagePersistFailureRollsBackAllResources(GameContext ctx) throws Exception {
+    execSql(ctx,
+        "CREATE TABLE IF NOT EXISTS character_warp_transition("
+            + "character_id INTEGER PRIMARY KEY, from_stage TEXT NOT NULL, from_sector TEXT NOT NULL,"
+            + "from_gate TEXT NOT NULL, to_stage TEXT NOT NULL, to_sector TEXT NOT NULL,"
+            + "to_gate TEXT NOT NULL, transition_type TEXT NOT NULL, transitioned_at INTEGER NOT NULL)",
+        "CREATE TRIGGER trg_inject_warp_fail BEFORE INSERT ON character_warp_transition "
+            + "BEGIN SELECT RAISE(ABORT, 'injected_warp_fail'); END");
+    GameHandler handler = new GameHandler(ctx);
+    var channel = new EmbeddedChannel();
+    try {
+      Session session = makeSession(6, 6, STAGE_VILLAGE, true, channel);
+      session.account("u6");
+      handler.onPacket(session, buildSectorChangePacket("WarpToCrossEndgame"));
+      List<Integer> ops = drainOpcodes(channel);
+      check(ops.contains(1293), "cross-stage persist failure must emit 1293: " + ops);
+      check(!ops.contains(36249) && !ops.contains(60229),
+          "cross-stage persist failure must emit no business packets: " + ops);
+      check(STAGE_VILLAGE.equals(session.currentStage()) && session.villageEntry(),
+          "cross-stage persist failure must keep session unchanged");
+      check(queryInt(ctx, "SELECT base_spent FROM character_fatigue WHERE character_id=6") == 0,
+          "cross-stage persist failure must roll back fatigue");
+      check(queryInt(ctx, "SELECT COUNT(*) FROM character_dungeon_entry WHERE character_id=6") == 0,
+          "cross-stage persist failure must roll back character_dungeon_entry");
+      check(queryInt(ctx, "SELECT COUNT(*) FROM p4_solo_endgame_progress WHERE character_id=6") == 0,
+          "cross-stage persist failure must roll back solo endgame quota");
+      check(queryInt(ctx, "SELECT COUNT(*) FROM character_warp_transition WHERE character_id=6") == 0,
+          "cross-stage persist failure must leave no warp transition row");
+    } finally {
+      execSql(ctx, "DROP TRIGGER IF EXISTS trg_inject_warp_fail");
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  private static void testChaosTowerPrebuildFailureDoesNotDebit(GameContext ctx) throws Exception {
+    GameHandler handler = new GameHandler(ctx);
+    var channel = new EmbeddedChannel();
+    try {
+      Session session = makeSession(7, 7, STAGE_VILLAGE, true, channel);
+      session.account("u7");
+      byte[] body = encodeStartStageBody(ChaosTower.ID, false);
+      handler.onPacket(session, new Packet(53775, body));
+      List<Integer> ops = drainOpcodes(channel);
+      check(ops.contains(1293), "ChaosTower prebuild failure must emit 1293: " + ops);
+      check(STAGE_VILLAGE.equals(session.currentStage()) && session.villageEntry(),
+          "ChaosTower prebuild failure must keep session unchanged");
+      check(queryInt(ctx, "SELECT base_spent FROM character_fatigue WHERE character_id=7") == 0,
+          "ChaosTower prebuild failure must not deduct fatigue");
+      check(queryInt(ctx, "SELECT COUNT(*) FROM character_dungeon_entry WHERE character_id=7") == 0,
+          "ChaosTower prebuild failure must not deduct daily count");
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  private static void testConcurrentCrossStageWarp(GameContext ctx) throws Exception {
+    int baseMax = queryInt(ctx, "SELECT base_max FROM fatigue_rule WHERE id=1");
+    String today = DailyGrants.businessDay().toString();
+    var mode = org.jfzr.feature.SoloEndgamePolicy.Mode.WORLD_BOSS;
+    String period = org.jfzr.feature.SoloEndgamePolicy.currentPeriod(mode);
+    int limit = org.jfzr.feature.SoloEndgamePolicy.maxSoloRuns(mode);
+    execSql(ctx,
+        "UPDATE character_fatigue SET business_day='" + today + "', base_spent=" + (baseMax - 1)
+            + ", membership_spent=0 WHERE character_id=8",
+        "INSERT INTO character_dungeon_entry(character_id, stage_id, difficulty, entered_at)"
+            + " VALUES(8, '" + STAGE_CROSS_ENDGAME + "', 'NORMAL', '" + today + " 08:00:00')",
+        "INSERT OR REPLACE INTO p4_solo_endgame_progress"
+            + "(character_id, mode, content_id, period, clear_count, updated_at)"
+            + " VALUES(8, 'WORLD_BOSS', '" + STAGE_CROSS_ENDGAME + "', '" + period + "', "
+            + (limit - 1) + ", '2026-01-01')");
+
+    int threads = 6;
+    var ready = new CountDownLatch(threads);
+    var go = new CountDownLatch(1);
+    var ok = new AtomicInteger();
+    var denied = new AtomicInteger();
+    GameHandler handler = new GameHandler(ctx);
+    try (var pool = Executors.newFixedThreadPool(threads)) {
+      List<Future<?>> futures = new ArrayList<>();
+      for (int i = 0; i < threads; i++) {
+        futures.add(pool.submit(() -> {
+          var channel = new EmbeddedChannel();
+          try {
+            Session session = makeSession(8, 8, STAGE_VILLAGE, true, channel);
+            session.account("u8");
+            ready.countDown();
+            go.await(5, TimeUnit.SECONDS);
+            handler.onPacket(session, buildSectorChangePacket("WarpToCrossEndgame"));
+            List<Integer> ops = drainOpcodes(channel);
+            if (STAGE_CROSS_ENDGAME.equals(session.currentStage())
+                && !session.villageEntry()
+                && ops.contains(36249)
+                && ops.contains(60229)) {
+              ok.incrementAndGet();
+            } else if (ops.contains(1293) && STAGE_VILLAGE.equals(session.currentStage())) {
+              denied.incrementAndGet();
+            }
+          } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+          } finally {
+            channel.finishAndReleaseAll();
+          }
+        }));
+      }
+      check(ready.await(5, TimeUnit.SECONDS), "cross-stage workers did not become ready");
+      go.countDown();
+      for (Future<?> f : futures) {
+        f.get(15, TimeUnit.SECONDS);
+      }
+    }
+    check(ok.get() == 1 && denied.get() == threads - 1,
+        "expected 1 cross-stage success and " + (threads - 1) + " rejects, got " + ok.get() + "/" + denied.get());
+    check(queryInt(ctx, "SELECT base_spent FROM character_fatigue WHERE character_id=8") == baseMax,
+        "concurrent cross-stage fatigue must equal base_max");
+    check(queryInt(ctx, "SELECT COUNT(*) FROM character_dungeon_entry WHERE character_id=8 AND stage_id='"
+        + STAGE_CROSS_ENDGAME + "'") == 2,
+        "concurrent cross-stage daily rows must be capped at 2");
+    check(queryInt(ctx, "SELECT clear_count FROM p4_solo_endgame_progress WHERE character_id=8 AND content_id='"
+        + STAGE_CROSS_ENDGAME + "'") == limit,
+        "concurrent cross-stage endgame clear_count must equal limit");
+    check(queryInt(ctx, "SELECT COUNT(*) FROM character_warp_transition WHERE character_id=8 AND to_stage='"
+        + STAGE_CROSS_ENDGAME + "'") == 1,
+        "concurrent cross-stage must persist exactly 1 warp transition row");
+  }
+
   private static void installDummyTower(Session session) throws Exception {
     var ctor = ChaosTower.class.getDeclaredConstructors()[0];
     ctor.setAccessible(true);
@@ -520,23 +676,24 @@ public final class DungeonEntryResourceLimitsRegression {
   }
 
   private static boolean drainReceived1293(EmbeddedChannel channel) {
+    return drainOpcodes(channel).contains(1293);
+  }
+
+  private static List<Integer> drainOpcodes(EmbeddedChannel channel) {
+    List<Integer> opcodes = new ArrayList<>();
     Object msg;
-    boolean saw1293 = false;
     while ((msg = channel.readOutbound()) != null) {
       if (msg instanceof ByteBuf buf) {
         try {
           if (buf.readableBytes() >= 6) {
-            int opcode = buf.getUnsignedShortLE(4);
-            if (opcode == 1293) {
-              saw1293 = true;
-            }
+            opcodes.add(buf.getUnsignedShortLE(4));
           }
         } finally {
           buf.release();
         }
       }
     }
-    return saw1293;
+    return opcodes;
   }
 
   private static Session makeSession(

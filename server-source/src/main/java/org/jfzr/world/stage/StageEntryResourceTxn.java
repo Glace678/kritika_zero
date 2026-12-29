@@ -22,11 +22,17 @@ import org.jfzr.data.dao.StageInfoDao;
 import org.jfzr.data.dao.StageLicenseDao;
 import org.jfzr.data.dao.VipEffectsDao;
 import org.jfzr.economy.TradeModels;
+import org.jfzr.feature.DailyGrants;
 import org.jfzr.feature.SoloEndgamePolicy;
 import org.jfzr.feature.WriteTxn;
 
 public final class StageEntryResourceTxn {
   private static final DateTimeFormatter TIME_FMT = DateTimeFormatter.ofPattern("HH:mm:ss");
+
+  @FunctionalInterface
+  public interface BeforeCommitHook {
+    void run(Connection conn, boolean entryRecorded) throws SQLException;
+  }
 
   private StageEntryResourceTxn() {}
 
@@ -98,6 +104,12 @@ public final class StageEntryResourceTxn {
 
   public static Outcome execute(Database db, StageInfoDao stageInfos, Request req)
       throws SQLException {
+    return execute(db, stageInfos, req, null);
+  }
+
+  public static Outcome execute(
+      Database db, StageInfoDao stageInfos, Request req, BeforeCommitHook beforeCommit)
+      throws SQLException {
     try (Connection conn = db.open(); WriteTxn tx = WriteTxn.withFiveSecondWait(conn)) {
       if (req.fatigueCost() > 0
           && TradeModels.tableExists(conn, "character_fatigue")
@@ -124,9 +136,108 @@ public final class StageEntryResourceTxn {
       if (ticketId == null) {
         return null;
       }
+      if (beforeCommit != null) {
+        beforeCommit.run(conn, entryRecorded);
+      }
       tx.commit();
       return new Outcome(
           false, !ticketId.isEmpty(), remainingDaily, ticketId, entryRecorded, req.maxDaily() > 0);
+    }
+  }
+
+  public static void recordEntryInTxn(Connection conn, Request req) throws SQLException {
+    recordEntryInTxn(
+        conn,
+        req.characterId(),
+        req.stageId(),
+        req.difficulty(),
+        req.originVillage(),
+        req.returnPoint(),
+        req.day());
+  }
+
+  public static void recordEntryInTxn(
+      Connection conn,
+      long characterId,
+      String stageId,
+      String difficulty,
+      String originVillage,
+      StageLicenseDao.ReturnPoint returnPoint)
+      throws SQLException {
+    recordEntryInTxn(
+        conn, characterId, stageId, difficulty, originVillage, returnPoint, DailyGrants.businessDay());
+  }
+
+  private static void recordEntryInTxn(
+      Connection conn,
+      long characterId,
+      String stageId,
+      String difficulty,
+      String originVillage,
+      StageLicenseDao.ReturnPoint returnPoint,
+      LocalDate day)
+      throws SQLException {
+    if (returnPoint != null
+        && (returnPoint.characterId() != characterId
+            || !returnPoint.village().equals(originVillage))) {
+      throw new IllegalArgumentException("Departure point belongs to another character or village");
+    }
+    String stamp = day + " " + LocalTime.now(ZoneOffset.ofHours(8)).format(TIME_FMT);
+    int inserted =
+        returnPoint != null
+            ? insertEntryWithReturn(
+                conn, characterId, stageId, difficulty, originVillage, returnPoint, stamp)
+            : insertEntryBasic(conn, characterId, stageId, difficulty, originVillage, stamp);
+    if (inserted != 1) {
+      throw new SQLException("Dungeon entry was not recorded");
+    }
+  }
+
+  private static int insertEntryBasic(
+      Connection conn,
+      long characterId,
+      String stageId,
+      String difficulty,
+      String originVillage,
+      String stamp)
+      throws SQLException {
+    String sql =
+        "INSERT INTO character_dungeon_entry(character_id,stage_id,difficulty,origin_village,entered_at) "
+            + "VALUES(?,?,?,?,?)";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, characterId);
+      ps.setString(2, stageId);
+      ps.setString(3, difficulty);
+      ps.setString(4, originVillage);
+      ps.setString(5, stamp);
+      return ps.executeUpdate();
+    }
+  }
+
+  private static int insertEntryWithReturn(
+      Connection conn,
+      long characterId,
+      String stageId,
+      String difficulty,
+      String originVillage,
+      StageLicenseDao.ReturnPoint point,
+      String stamp)
+      throws SQLException {
+    String sql =
+        "INSERT INTO character_dungeon_entry("
+            + "character_id,stage_id,difficulty,origin_village,origin_sector,origin_x,origin_y,origin_z,entered_at) "
+            + "VALUES(?,?,?,?,?,?,?,?,?)";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, characterId);
+      ps.setString(2, stageId);
+      ps.setString(3, difficulty);
+      ps.setString(4, originVillage);
+      ps.setString(5, point.sector());
+      ps.setFloat(6, point.x());
+      ps.setFloat(7, point.y());
+      ps.setFloat(8, point.z());
+      ps.setString(9, stamp);
+      return ps.executeUpdate();
     }
   }
 

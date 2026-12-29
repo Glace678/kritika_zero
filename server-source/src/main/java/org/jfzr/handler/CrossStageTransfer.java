@@ -19,6 +19,7 @@ import org.jfzr.game.VillageReturnSync;
 import org.jfzr.protocol.CombatHandler;
 import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
+import org.jfzr.world.stage.StageEntryResourceTxn;
 import static org.jfzr.handler.GameHandler.log;
 
 final class CrossStageTransfer {
@@ -83,7 +84,6 @@ final class CrossStageTransfer {
     if (difficulty == null || difficulty.isBlank()) {
       difficulty = "NORMAL";
     }
-    boolean entryRecorded = false;
     if (!DungeonEntry.allowCrossStage(
         game.ctx, session, destination.stageId(), session.dungeonDifficulty(), difficulty, toVillage)) {
       return;
@@ -93,22 +93,40 @@ final class CrossStageTransfer {
           session.characterId(), destination.stageId());
       return;
     }
-    if (!toVillage && session.characterId() > 0) {
-      DungeonEntry.Consumption consumption = DungeonEntry.authorizeCrossStage(
-          game.ctx, session, destination.stageId(), difficulty, fromStage);
-      if (consumption == null) {
-        log.warn("[Game] Cross-stage warp denied (resource gate): char={} target={} diff={}",
-            session.characterId(), destination.stageId(), difficulty);
+    if (toVillage) {
+      if (!persistCrossStageTransition(game, session, fromStage, fromSector, fromGate, destination)) {
         return;
       }
-      entryRecorded = consumption.entryRecorded();
-    }
-    if (!persistCrossStageTransition(
-        game, session, fromStage, fromSector, fromGate, destination, toVillage, difficulty, entryRecorded)) {
+    } else if (!authorizeAndPersistStageCrossStage(
+        game, session, fromStage, fromSector, fromGate, destination, difficulty)) {
       return;
     }
     applyCrossStageSessionState(game, session, destination, target, toVillage);
     emitCrossStagePackets(game, session, destination, target, toVillage);
+  }
+
+  private static boolean authorizeAndPersistStageCrossStage(
+      GameHandler game, Session session, String fromStage, String fromSector,
+      String fromGate, StageInfoDao.Destination destination, String difficulty) {
+    long charId = session.characterId();
+    StageLicenseDao.ReturnPoint returnPoint =
+        session.villageEntry() ? VillageReturnSync.departure(session) : null;
+    String originVillage = session.villageEntry() ? fromStage : null;
+    StageEntryResourceTxn.BeforeCommitHook persistHook = (conn, entryRecorded) -> {
+      if (!entryRecorded) {
+        StageEntryResourceTxn.recordEntryInTxn(
+            conn, charId, destination.stageId(), difficulty, originVillage, returnPoint);
+      }
+      upsertWarpTransition(conn, charId, fromStage, fromSector, fromGate, destination, false);
+    };
+    DungeonEntry.Consumption consumption = DungeonEntry.authorizeCrossStage(
+        game.ctx, session, destination.stageId(), difficulty, fromStage, persistHook);
+    if (consumption == null) {
+      log.warn("[Game] Cross-stage warp denied (resource gate): char={} target={} diff={}",
+          charId, destination.stageId(), difficulty);
+      return false;
+    }
+    return true;
   }
 
   private static CrossStageTarget resolveCrossStageTarget(GameHandler game, StageInfoDao.Destination dest) {
@@ -168,47 +186,50 @@ final class CrossStageTransfer {
 
   private static boolean persistCrossStageTransition(
       GameHandler game, Session session, String fromStage, String fromSector,
-      String fromGate, StageInfoDao.Destination dest, boolean toVillage, String difficulty,
-      boolean entryRecorded) {
+      String fromGate, StageInfoDao.Destination dest) {
     long charId = session.characterId();
     if (charId <= 0L) {
       return false;
     }
-    try (Connection conn = game.ctx.database().open(); Statement stmt = conn.createStatement()) {
+    try {
+      try (Connection conn = game.ctx.database().open()) {
+        upsertWarpTransition(conn, charId, fromStage, fromSector, fromGate, dest, true);
+      }
+      game.ctx.progress().recordVillageEnter(charId, dest.stageId(), false);
+      return true;
+    } catch (SQLException | RuntimeException ex) {
+      log.warn("[Game] persist cross-stage warp failed char={} -> {}: {}", charId, dest.stageId(), ex.getMessage());
+      return false;
+    }
+  }
+
+  private static void upsertWarpTransition(
+      Connection conn, long charId, String fromStage, String fromSector,
+      String fromGate, StageInfoDao.Destination dest, boolean toVillage) throws SQLException {
+    try (Statement stmt = conn.createStatement()) {
       stmt.execute(
           "CREATE TABLE IF NOT EXISTS character_warp_transition("
               + "character_id INTEGER PRIMARY KEY, from_stage TEXT NOT NULL, from_sector TEXT NOT NULL,"
               + "from_gate TEXT NOT NULL, to_stage TEXT NOT NULL, to_sector TEXT NOT NULL,"
               + "to_gate TEXT NOT NULL, transition_type TEXT NOT NULL, transitioned_at INTEGER NOT NULL)");
-      String sql =
-          "INSERT INTO character_warp_transition VALUES(?,?,?,?,?,?,?,?,?)"
-              + " ON CONFLICT(character_id) DO UPDATE SET"
-              + " from_stage=excluded.from_stage, from_sector=excluded.from_sector, from_gate=excluded.from_gate,"
-              + " to_stage=excluded.to_stage, to_sector=excluded.to_sector, to_gate=excluded.to_gate,"
-              + " transition_type=excluded.transition_type, transitioned_at=excluded.transitioned_at";
-      try (PreparedStatement ps = conn.prepareStatement(sql)) {
-        ps.setLong(1, charId);
-        ps.setString(2, fromStage);
-        ps.setString(3, fromSector);
-        ps.setString(4, fromGate);
-        ps.setString(5, dest.stageId());
-        ps.setString(6, dest.sectorId());
-        ps.setString(7, dest.gateId() == null ? "" : dest.gateId());
-        ps.setString(8, toVillage ? "VILLAGE" : "STAGE");
-        ps.setLong(9, System.currentTimeMillis());
-        ps.executeUpdate();
-      }
-      if (toVillage) {
-        game.ctx.progress().recordVillageEnter(charId, dest.stageId(), false);
-      } else if (!entryRecorded) {
-        StageLicenseDao.ReturnPoint returnPoint = session.villageEntry() ? VillageReturnSync.departure(session) : null;
-        String originVillage = session.villageEntry() ? fromStage : null;
-        game.ctx.stageLicenses().recordEntry(charId, dest.stageId(), difficulty, originVillage, returnPoint);
-      }
-      return true;
-    } catch (SQLException | RuntimeException ex) {
-      log.warn("[Game] persist cross-stage warp failed char={} -> {}: {}", charId, dest.stageId(), ex.getMessage());
-      return false;
+    }
+    String sql =
+        "INSERT INTO character_warp_transition VALUES(?,?,?,?,?,?,?,?,?)"
+            + " ON CONFLICT(character_id) DO UPDATE SET"
+            + " from_stage=excluded.from_stage, from_sector=excluded.from_sector, from_gate=excluded.from_gate,"
+            + " to_stage=excluded.to_stage, to_sector=excluded.to_sector, to_gate=excluded.to_gate,"
+            + " transition_type=excluded.transition_type, transitioned_at=excluded.transitioned_at";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, charId);
+      ps.setString(2, fromStage);
+      ps.setString(3, fromSector);
+      ps.setString(4, fromGate);
+      ps.setString(5, dest.stageId());
+      ps.setString(6, dest.sectorId());
+      ps.setString(7, dest.gateId() == null ? "" : dest.gateId());
+      ps.setString(8, toVillage ? "VILLAGE" : "STAGE");
+      ps.setLong(9, System.currentTimeMillis());
+      ps.executeUpdate();
     }
   }
 
