@@ -245,18 +245,23 @@ final class ClassSkillCatalog {
       findCharacterSkill.setLong(1, transferSkillIdsId);
 
       try (ResultSet rows = findCharacterSkill.executeQuery()) {
-        while (rows.next()) {
-          String text = rows.getString(2);
-          if (text != null && !text.equals(transferSkillIdsKey) && !"UNKNOWN".equals(text)) {
-            entries.add(rows.getString(1));
-          }
-        }
+        readTransferSkills(rows, transferSkillIdsKey, entries);
       }
 
       return entries;
     } catch (Exception failure) {
       throw new IllegalStateException(
           "\u8bfb\u8f6c\u804c\u6280\u80fd\u5931\u8d25: " + transferSkillIdsId, failure);
+    }
+  }
+
+  private static void readTransferSkills(ResultSet rows, String currentClass,
+      List<String> entries) throws java.sql.SQLException {
+    while (rows.next()) {
+      String ownerClass = rows.getString(2);
+      if (ownerClass != null && !ownerClass.equals(currentClass) && !"UNKNOWN".equals(ownerClass)) {
+        entries.add(rows.getString(1));
+      }
     }
   }
 

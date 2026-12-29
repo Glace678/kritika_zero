@@ -34,63 +34,58 @@ public final class CharacterTutorialDao {
 
   private CharacterTutorialDao.State initializeAndReadTutorialState(
       Connection connection, long stateId) throws Exception {
-    CharacterTutorialDao.State currentState;
-
     connection.setAutoCommit(false);
-
     try {
-      boolean currentEnabled = false;
-
-      try (PreparedStatement findCharacterProgress =
-          connection.prepareStatement(
-              "SELECT tutorial_done FROM character_progress WHERE character_id=?")) {
-        findCharacterProgress.setLong(1, stateId);
-
-        try (ResultSet rows = findCharacterProgress.executeQuery()) {
-          if (rows.next()) {
-            currentEnabled = rows.getInt(1) != 0;
-          }
-        }
-      }
-
-      LinkedHashSet members = new LinkedHashSet();
-      LinkedHashSet currentMembers = new LinkedHashSet();
-
-      try (Statement statement = connection.createStatement();
-          ResultSet currentRows =
-              statement.executeQuery(
-                  "SELECT tutorial_id,enabled FROM tutorial_progress_marker ORDER BY"
-                      + " tutorial_id"); ) {
-        while (currentRows.next()) {
-          members.add(currentRows.getString(1));
-          if (currentEnabled && currentRows.getInt(2) != 0) {
-            currentMembers.add(currentRows.getString(1));
-          }
-        }
-      }
-
-      try (PreparedStatement findCharacterTutorialState =
-          connection.prepareStatement(
-              "SELECT tutorial_id FROM character_tutorial_state WHERE character_id=? ORDER BY"
-                  + " tutorial_id")) {
-        findCharacterTutorialState.setLong(1, stateId);
-
-        try (ResultSet localRows = findCharacterTutorialState.executeQuery()) {
-          while (localRows.next()) {
-            currentMembers.add(localRows.getString(1));
-          }
-        }
-      }
-
+      boolean tutorialDone = readTutorialDone(connection, stateId);
+      Set<String> managed = new LinkedHashSet<>();
+      Set<String> reported = new LinkedHashSet<>();
+      readManagedMarkers(connection, tutorialDone, managed, reported);
+      readReportedMarkers(connection, stateId, reported);
       connection.commit();
-      currentState =
-          new CharacterTutorialDao.State(
-              currentEnabled, Set.copyOf(members), Set.copyOf(currentMembers));
+      return new State(tutorialDone, Set.copyOf(managed), Set.copyOf(reported));
     } catch (Exception failure) {
       connection.rollback();
       throw failure;
     }
-    return currentState;
+  }
+
+  private static boolean readTutorialDone(Connection connection, long stateId)
+      throws SQLException {
+    try (PreparedStatement find = connection.prepareStatement(
+        "SELECT tutorial_done FROM character_progress WHERE character_id=?")) {
+      find.setLong(1, stateId);
+      try (ResultSet rows = find.executeQuery()) {
+        return rows.next() && rows.getInt(1) != 0;
+      }
+    }
+  }
+
+  private static void readManagedMarkers(Connection connection, boolean tutorialDone,
+      Set<String> managed, Set<String> reported) throws SQLException {
+    try (Statement statement = connection.createStatement();
+        ResultSet rows = statement.executeQuery(
+            "SELECT tutorial_id,enabled FROM tutorial_progress_marker ORDER BY tutorial_id")) {
+      while (rows.next()) {
+        managed.add(rows.getString(1));
+        if (tutorialDone && rows.getInt(2) != 0) {
+          reported.add(rows.getString(1));
+        }
+      }
+    }
+  }
+
+  private static void readReportedMarkers(Connection connection, long stateId,
+      Set<String> reported) throws SQLException {
+    try (PreparedStatement find = connection.prepareStatement(
+        "SELECT tutorial_id FROM character_tutorial_state WHERE character_id=? ORDER BY"
+            + " tutorial_id")) {
+      find.setLong(1, stateId);
+      try (ResultSet rows = find.executeQuery()) {
+        while (rows.next()) {
+          reported.add(rows.getString(1));
+        }
+      }
+    }
   }
 
   public void report(long reportId, String reportKey) {
@@ -117,7 +112,7 @@ public final class CharacterTutorialDao {
 
   public Set<String> derivedMarkers(long derivedMarkersId) {
     CharacterTutorialDao.State currentState = this.state(derivedMarkersId);
-    LinkedHashSet members = new LinkedHashSet<>(currentState.markers());
+    Set<String> members = new LinkedHashSet<>(currentState.markers());
     members.retainAll(currentState.managed());
     return Set.copyOf(members);
   }

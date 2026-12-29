@@ -21,23 +21,17 @@ public final class CharacterStatusDao {
   }
 
   public Map<String, Double> all(long allId) {
-    LinkedHashMap orderedLookup = new LinkedHashMap();
-
-    try {
-      try (Connection connection = this.db.open();
-          PreparedStatement findCharacterStatus =
-              connection.prepareStatement(
-                  "SELECT status_key, value FROM character_status WHERE character_id = ?"); ) {
-        findCharacterStatus.setLong(1, allId);
-
-        try (ResultSet rows = findCharacterStatus.executeQuery()) {
-          while (rows.next()) {
-            orderedLookup.put(rows.getString(1), rows.getDouble(2));
-          }
+    Map<String, Double> ordered = new LinkedHashMap<>();
+    try (Connection connection = db.open();
+        PreparedStatement findStatus = connection.prepareStatement(
+            "SELECT status_key, value FROM character_status WHERE character_id = ?")) {
+      findStatus.setLong(1, allId);
+      try (ResultSet rows = findStatus.executeQuery()) {
+        while (rows.next()) {
+          ordered.put(rows.getString(1), rows.getDouble(2));
         }
       }
-
-      return orderedLookup;
+      return ordered;
     } catch (Exception failure) {
       throw new IllegalStateException("\u8bfb\u5c5e\u6027\u5931\u8d25: " + allId, failure);
     }
