@@ -122,31 +122,58 @@ final class ChatMessagePolicy {
     return 4;
   }
 
-  static synchronized boolean allow(Object ownerKey, int role, Channel channel, long now) {
+  static synchronized boolean canAllow(Object ownerKey, int role, Channel channel, long now) {
+    var map = BUCKETS.get(ownerKey);
+    if (map == null) {
+      return true;
+    }
+    var deque = map.get(new BucketKey(role, channel));
+    if (deque == null) {
+      if (map.size() >= MAX_BUCKETS) {
+        evictExpired(map, now);
+      }
+      return map.size() < MAX_BUCKETS;
+    }
+    trimExpired(deque, windowFor(channel), now);
+    return deque.size() < limitFor(channel);
+  }
+
+  static synchronized void record(Object ownerKey, int role, Channel channel, long now) {
     var map = BUCKETS.computeIfAbsent(ownerKey, k -> new HashMap<>());
     var key = new BucketKey(role, channel);
-    long window = windowFor(channel);
     var deque = map.get(key);
     if (deque == null) {
       if (map.size() >= MAX_BUCKETS) {
-        map.entrySet()
-            .removeIf(
-                e -> e.getValue().isEmpty() || now - e.getValue().peekLast() >= windowFor(e.getKey().channel()));
+        evictExpired(map, now);
       }
       if (map.size() >= MAX_BUCKETS) {
-        return false;
+        return;
       }
       deque = new ArrayDeque<>();
       map.put(key, deque);
     }
+    trimExpired(deque, windowFor(channel), now);
+    deque.addLast(now);
+  }
+
+  static synchronized boolean allow(Object ownerKey, int role, Channel channel, long now) {
+    if (!canAllow(ownerKey, role, channel, now)) {
+      return false;
+    }
+    record(ownerKey, role, channel, now);
+    return true;
+  }
+
+  private static void evictExpired(Map<BucketKey, ArrayDeque<Long>> map, long now) {
+    map.entrySet()
+        .removeIf(
+            e -> e.getValue().isEmpty() || now - e.getValue().peekLast() >= windowFor(e.getKey().channel()));
+  }
+
+  private static void trimExpired(ArrayDeque<Long> deque, long window, long now) {
     while (!deque.isEmpty() && now - deque.peekFirst() >= window) {
       deque.removeFirst();
     }
-    if (deque.size() >= limitFor(channel)) {
-      return false;
-    }
-    deque.addLast(now);
-    return true;
   }
 
   private ChatMessagePolicy() {}

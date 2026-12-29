@@ -9,9 +9,11 @@ package org.jfzr.data.dao;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.jfzr.data.Database;
 import org.jfzr.feature.FeatureDb;
 import static org.jfzr.data.dao.ConsumableEffects.applyVerifiedConsumable;
@@ -19,6 +21,8 @@ import static org.jfzr.data.dao.ConsumableEffects.recordConsumableUsage;
 import static org.jfzr.data.dao.ConsumableEffects.rejectOutsideItemLevel;
 
 public final class ConsumableUseDao {
+  public static final String MEGAPHONE_EFFECT = "USE_MEGAPHONE";
+  private static final Set<String> MEGAPHONE_EFFECTS = Set.of(MEGAPHONE_EFFECT, "MEGAPHONE");
   private final Database db;
   private final PermanentVehicleCollection.Scope vehicleScope;
   private final boolean vehicleFixture;
@@ -282,6 +286,159 @@ public final class ConsumableUseDao {
     recordConsumableUsage(connection, owner, source, 0, "NONE", 0, PermanentVehicleCollection.EFFECT, vehicle);
     statement.execute("COMMIT");
     return new Outcome("OK", PermanentVehicleCollection.EFFECT, source, 0, List.of(), vehicle);
+  }
+
+  public ConsumableUseDao.Outcome consumeMegaphone(
+      long characterId, int tab, int slot, boolean inVillage, boolean dead) {
+    try (Connection connection = this.db.open();
+        Statement statement = connection.createStatement()) {
+      statement.execute("PRAGMA busy_timeout=5000");
+      statement.execute("BEGIN IMMEDIATE");
+      try {
+        if (dead) {
+          return reject(statement, "PLAYER_IS_DEAD");
+        }
+        int capacity = InventoryCapacityDao.capacity(connection, characterId, tab);
+        if (slot < 0 || slot >= capacity) {
+          return reject(statement, "INVALID_SLOT");
+        }
+        return consumeMegaphoneInSlot(connection, statement, characterId, tab, slot, inVillage);
+      } catch (Exception failure) {
+        statement.execute("ROLLBACK");
+        throw failure;
+      }
+    } catch (Exception currentFailure) {
+      throw new IllegalStateException("Consume megaphone rolled back", currentFailure);
+    }
+  }
+
+  private ConsumableUseDao.Outcome consumeMegaphoneInSlot(
+      Connection connection,
+      Statement statement,
+      long characterId,
+      int tab,
+      int slot,
+      boolean inVillage)
+      throws Exception {
+    FeatureDb.InvRow invRow;
+    String definitionXml;
+    String sql =
+        "SELECT v.id,v.item_row_id,v.item_id,v.stack_count,v.option_choice,d.definition_xml "
+            + "FROM character_inventory v "
+            + "JOIN ItemInfo i ON i.row_id=v.item_row_id AND i.Id=v.item_id "
+            + "JOIN inventory_tab_map m ON m.tab_value=v.tab AND m.code=i.InventoryTab "
+            + "JOIN consumable_item_definition d ON d.item_id=v.item_id "
+            + "WHERE v.character_id=? AND v.tab=? AND v.slot_index=? AND v.equipped=0";
+    try (PreparedStatement query = connection.prepareStatement(sql)) {
+      query.setLong(1, characterId);
+      query.setInt(2, tab);
+      query.setInt(3, slot);
+      try (ResultSet rows = query.executeQuery()) {
+        if (!rows.next()) {
+          return reject(statement, "NO_USABLE_ITEM");
+        }
+        invRow = FeatureDb.InvRow.fromBagResultSet(rows, tab, slot);
+        definitionXml = rows.getString(6);
+        if (rows.next()) {
+          throw new IllegalStateException("Duplicate inventory slot");
+        }
+      }
+    }
+    if (invRow.count() < 1) {
+      return reject(statement, "NO_USABLE_ITEM");
+    }
+    return applyVerifiedMegaphone(connection, statement, characterId, inVillage, invRow, definitionXml);
+  }
+
+  private ConsumableUseDao.Outcome applyVerifiedMegaphone(
+      Connection connection,
+      Statement statement,
+      long characterId,
+      boolean inVillage,
+      FeatureDb.InvRow invRow,
+      String definitionXml)
+      throws Exception {
+    QuestRulesDao.Value usable = QuestRulesDao.parse(definitionXml).child("UsableInfo");
+    String effect = usable.value("UseEffect");
+    if (!MEGAPHONE_EFFECTS.contains(effect)) {
+      return reject(statement, "UNVERIFIED_EFFECT");
+    }
+    if (inVillage && "false".equalsIgnoreCase(usable.value("CanUseInVillage"))) {
+      return reject(statement, "CANNOT_USE_IN_VILLAGE");
+    }
+    if (!usable.child("DailyUseCountLimit").empty()
+        || !usable.child("PlayerInfoStates").empty()) {
+      return reject(statement, "UNVERIFIED_CONDITION");
+    }
+    Outcome invalidLevel = rejectOutsideItemLevel(connection, statement, characterId, usable);
+    if (invalidLevel != null) {
+      return invalidLevel;
+    }
+    String category = usable.value("CooldownCategory");
+    long startedAt = System.currentTimeMillis();
+    long duration = megaphoneCooldownDuration(connection, statement, characterId, category, startedAt);
+    if (duration < 0L) {
+      return new Outcome(duration == -1L ? "UNKNOWN_COOLDOWN" : "COOLDOWN_NOT_FINISHED", "", null, 0, List.of(), "");
+    }
+    int remaining = invRow.count() - 1;
+    debitMegaphoneStack(connection, characterId, invRow, remaining);
+    recordConsumableUsage(connection, characterId, invRow, duration, category, startedAt, effect, "");
+    statement.execute("COMMIT");
+    return new Outcome("OK", effect, invRow, remaining, List.of(), "");
+  }
+
+  private static long megaphoneCooldownDuration(
+      Connection connection, Statement statement, long owner, String category, long now)
+      throws Exception {
+    if (category.isBlank() || category.equals("NONE")) {
+      return 0L;
+    }
+    String sql =
+        "SELECT Cooldown FROM ItemCooldownInfo WHERE Id=? "
+            + "ORDER BY CASE WHEN src_file='Item/ItemCooldown_CN.xml' THEN 0 ELSE 1 END,row_id LIMIT 1";
+    long duration;
+    try (PreparedStatement query = connection.prepareStatement(sql)) {
+      query.setString(1, category);
+      try (ResultSet rows = query.executeQuery()) {
+        if (!rows.next()) {
+          statement.execute("ROLLBACK");
+          return -1L;
+        }
+        duration = Math.multiplyExact(rows.getLong(1), 1000L);
+      }
+    }
+    String clock = "SELECT expires_ms FROM character_item_cooldown WHERE character_id=? AND category=?";
+    try (PreparedStatement query = connection.prepareStatement(clock)) {
+      query.setLong(1, owner);
+      query.setString(2, category);
+      try (ResultSet rows = query.executeQuery()) {
+        if (rows.next() && rows.getLong(1) > now) {
+          statement.execute("ROLLBACK");
+          return -2L;
+        }
+      }
+    }
+    return duration;
+  }
+
+  private static void debitMegaphoneStack(
+      Connection connection, long owner, FeatureDb.InvRow source, int remaining) throws SQLException {
+    String where = " WHERE id=? AND character_id=? AND stack_count=?";
+    String sql =
+        (remaining == 0 ? "DELETE FROM character_inventory" : "UPDATE character_inventory SET stack_count=?")
+            + where;
+    try (PreparedStatement update = connection.prepareStatement(sql)) {
+      int param = 1;
+      if (remaining != 0) {
+        update.setInt(param++, remaining);
+      }
+      update.setLong(param++, source.id());
+      update.setLong(param++, owner);
+      update.setInt(param, source.count());
+      if (update.executeUpdate() != 1) {
+        throw new IllegalStateException("Input stack changed");
+      }
+    }
   }
 
 }

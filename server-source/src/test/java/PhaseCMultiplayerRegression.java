@@ -8,6 +8,8 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -15,18 +17,23 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.ConsumableUseDao;
+import org.jfzr.data.dao.EquipmentDao;
 import org.jfzr.economy.ChatSync;
 import org.jfzr.economy.ChatSync.Channel;
 import org.jfzr.economy.ChatSync.ChatRequest;
 import org.jfzr.economy.ChatSync.Status;
 import org.jfzr.feature.room.RoomInviteLobbyService;
+import org.jfzr.handler.GameHandler;
 import org.jfzr.net.aoi.VillagePositionStream;
 import org.jfzr.net.aoi.VillagePositionStream.ActionSync;
 import org.jfzr.party.PartyDungeonSync;
 import org.jfzr.party.PartyModels;
 import org.jfzr.party.PartyModels.LootRule;
 import org.jfzr.party.PartyRuntimeService;
+import org.jfzr.protocol.InventoryItemBusiness;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
@@ -73,6 +80,44 @@ public final class PhaseCMultiplayerRegression {
         st.executeUpdate("INSERT INTO game_character VALUES(" + i + "," + i + ",0,'" + name + "',1,20,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0)");
       }
       st.executeUpdate("INSERT INTO guild_member VALUES(99,1),(99,3)");
+      initMegaphoneFixtureTables(st);
+    }
+    InventoryItemBusiness.bind(db, new EquipmentDao(db, ""));
+  }
+
+  private static void initMegaphoneFixtureTables(Statement st) throws Exception {
+    st.execute("CREATE TABLE inventory_tab_map(tab_value INTEGER, code TEXT, scope TEXT)");
+    st.execute("CREATE TABLE InventoryExtendLevelInfo(ExpandLevel INTEGER, SlotSize INTEGER, CashInventoryNumber INTEGER, src_file TEXT)");
+    st.execute("CREATE TABLE character_inventory_expansion(character_id INTEGER PRIMARY KEY, paid_expand_level INTEGER, updated_at TEXT)");
+    st.execute("CREATE TABLE ItemInfo(row_id INTEGER, Id TEXT, InventoryTab TEXT, UsableInfo_UseEffect TEXT, Grade TEXT, EquipInfo_MaxDurability REAL, EquipInfo_EquipPart TEXT, ItemLevel TEXT, src_file TEXT, EquipInfo_Status_key TEXT, EquipInfo_Status_value TEXT)");
+    st.execute("CREATE TABLE item_detail(equip_id INTEGER, attack_power REAL)");
+    st.execute("CREATE TABLE consumable_item_definition(item_id TEXT PRIMARY KEY, definition_xml TEXT)");
+    st.execute("CREATE TABLE character_inventory(id INTEGER PRIMARY KEY, character_id INTEGER, tab INTEGER, slot_index INTEGER, item_row_id INTEGER, item_id TEXT, stack_count INTEGER, option_choice TEXT, equipped INTEGER DEFAULT 0, grade TEXT DEFAULT 'NORMAL', durability REAL DEFAULT 0, enhance_level INTEGER DEFAULT 0, expire_time TEXT DEFAULT '')");
+    st.execute("CREATE TABLE character_item_use_event(event_id TEXT, character_id INTEGER, item_id TEXT, inventory_id INTEGER, effect TEXT, result_detail TEXT)");
+    st.execute("CREATE TABLE equipment_instance_status(instance_id INTEGER, kind TEXT, status_key TEXT, value REAL)");
+    st.executeUpdate("INSERT INTO inventory_tab_map VALUES(1,'CONSUME_TAB','ROLE')");
+    st.executeUpdate("INSERT INTO InventoryExtendLevelInfo VALUES(1,48,0,'GeneralInfo_CN.xml')");
+    st.executeUpdate("INSERT INTO ItemInfo VALUES(101,'ITEM_MEGAPHONE_STD','CONSUME_TAB','USE_MEGAPHONE','NORMAL',0,'NONE','1','','','')");
+    st.executeUpdate("INSERT INTO ItemInfo VALUES(102,'ITEM_GIFT_BOX','CONSUME_TAB','OPEN_ITEMPACKAGE','NORMAL',0,'NONE','1','','','')");
+    st.executeUpdate("INSERT INTO consumable_item_definition VALUES('ITEM_MEGAPHONE_STD','<item><UsableInfo><UseEffect value=\"USE_MEGAPHONE\"/><CanUseInVillage value=\"true\"/><CooldownCategory value=\"NONE\"/></UsableInfo></item>')");
+    st.executeUpdate("INSERT INTO consumable_item_definition VALUES('ITEM_GIFT_BOX','<item><UsableInfo><UseEffect value=\"OPEN_ITEMPACKAGE\"/><CanUseInVillage value=\"true\"/><CooldownCategory value=\"NONE\"/></UsableInfo></item>')");
+    // Bob (charId=2): 3 megaphones in tab 1 slot 0
+    st.executeUpdate("INSERT INTO character_inventory(id,character_id,tab,slot_index,item_row_id,item_id,stack_count,option_choice,equipped) VALUES(1001,2,1,0,101,'ITEM_MEGAPHONE_STD',3,'',0)");
+    // Dave (charId=4): 2 megaphones in slot 0, 2 non-megaphone gift boxes in slot 1 (slot 5 empty)
+    st.executeUpdate("INSERT INTO character_inventory(id,character_id,tab,slot_index,item_row_id,item_id,stack_count,option_choice,equipped) VALUES(1002,4,1,0,101,'ITEM_MEGAPHONE_STD',2,'',0)");
+    st.executeUpdate("INSERT INTO character_inventory(id,character_id,tab,slot_index,item_row_id,item_id,stack_count,option_choice,equipped) VALUES(1003,4,1,1,102,'ITEM_GIFT_BOX',2,'',0)");
+  }
+
+  private static int queryStackCount(Database db, long invId) {
+    try (Connection conn = db.open();
+        PreparedStatement ps =
+            conn.prepareStatement("SELECT stack_count FROM character_inventory WHERE id=?")) {
+      ps.setLong(1, invId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
+    } catch (Exception ex) {
+      throw new AssertionError("queryStackCount failed", ex);
     }
   }
 
@@ -183,6 +228,103 @@ public final class PhaseCMultiplayerRegression {
     check(worldPackets.size() == 8 && worldPackets
         .stream().allMatch(pk -> pk.opcode() == ChatSync.OP_BROADCAST_TO_WORLD),
         "0x4E4A emitted to all 4 peers x2");
+
+    testMegaphonePrecheckConsumableAndGpGuard(db, sm, alice, bob, carol, dave, sink);
+  }
+
+  private static void testMegaphonePrecheckConsumableAndGpGuard(
+      Database db, SessionManager sm, Session alice, Session bob, Session carol, Session dave,
+      ChatSync.ChannelDelivery sink) {
+    // 1. verifier == null -> ITEM_REJECTED and 0 frames
+    List<Packet> nullOut = new ArrayList<>();
+    Packet okPkt = ChatSync.encodeUseMegaphone(1, 0, "Hello World!", "standard");
+    var nullRes = ChatSync.handleUseMegaphone(db, sm, alice, okPkt, null, (p, pk) -> nullOut.add(pk));
+    drain(alice, bob, carol, dave);
+    check(nullRes.status() == Status.ITEM_REJECTED && nullOut.isEmpty(),
+        "null verifier fail-closed ITEM_REJECTED");
+
+    // 2. Invalid text (empty, overlong, control char) -> INVALID_TEXT, verifier calls == 0
+    AtomicInteger badTextCalls = new AtomicInteger();
+    ChatSync.MegaphoneItemVerifier counting = (s, t, sl) -> {
+      badTextCalls.incrementAndGet();
+      return true;
+    };
+    for (String bad : List.of("", "x".repeat(500), "bad\u0007text")) {
+      Packet badPkt = ChatSync.encodeUseMegaphone(1, 0, bad, "standard");
+      var r = ChatSync.handleUseMegaphone(db, sm, alice, badPkt, counting, (p, pk) -> nullOut.add(pk));
+      check(r.status() == Status.INVALID_TEXT, "invalid megaphone text rejected: " + bad.length());
+    }
+    check(badTextCalls.get() == 0 && nullOut.isEmpty(), "invalid text must not invoke verifier");
+
+    // 3. Valid megaphone consumable (Bob slot 0, stack=3) called 3 times via real GameHandler verifier
+    List<Packet> slotUpdates = new ArrayList<>();
+    List<Packet> bobWorld = new ArrayList<>();
+    AtomicInteger bobConsumeCalls = new AtomicInteger();
+    ChatSync.MegaphoneItemVerifier realBobVerifier =
+        GameHandler.megaphoneVerifier(db, (p, pk) -> slotUpdates.add(pk));
+    ChatSync.MegaphoneItemVerifier trackedBob = (s, t, sl) -> {
+      bobConsumeCalls.incrementAndGet();
+      return realBobVerifier.consume(s, t, sl);
+    };
+    var b1 = ChatSync.handleUseMegaphone(db, sm, bob, okPkt, trackedBob, (p, pk) -> bobWorld.add(pk));
+    var b2 = ChatSync.handleUseMegaphone(db, sm, bob, okPkt, trackedBob, (p, pk) -> bobWorld.add(pk));
+    var b3 = ChatSync.handleUseMegaphone(db, sm, bob, okPkt, trackedBob, (p, pk) -> bobWorld.add(pk));
+    drain(alice, bob, carol, dave);
+    check(b1.status() == Status.OK && b2.status() == Status.OK && b3.status() == Status.RATE_LIMITED,
+        "real megaphone 2 ok + 3rd rate-limited");
+    check(bobConsumeCalls.get() == 2 && queryStackCount(db, 1001) == 1,
+        "rate-limited 3rd call must not debit stack (remaining=1)");
+    check(slotUpdates.size() == 2 && slotUpdates.stream().allMatch(pk -> pk.opcode() == 60812),
+        "60812 slot sync emitted twice for 2 successful broadcasts");
+    check(bobWorld.size() == 8, "0x4E4A emitted to 4 peers x2");
+
+    testMegaphoneInvalidSlotAndGpBypass(db, sm, alice, bob, carol, dave, sink);
+  }
+
+  private static void testMegaphoneInvalidSlotAndGpBypass(
+      Database db, SessionManager sm, Session alice, Session bob, Session carol, Session dave,
+      ChatSync.ChannelDelivery sink) {
+    // 4. Empty slot & non-megaphone consumable via real ConsumableUseDao must return ITEM_REJECTED
+    //    and NOT consume megaphone rate-limit quota for subsequent valid broadcasts
+    List<Packet> daveSlots = new ArrayList<>();
+    List<Packet> daveWorld = new ArrayList<>();
+    ChatSync.MegaphoneItemVerifier realDave =
+        GameHandler.megaphoneVerifier(db, (p, pk) -> daveSlots.add(pk));
+    Packet emptySlotPkt = ChatSync.encodeUseMegaphone(1, 5, "empty slot", "standard");
+    Packet giftBoxPkt = ChatSync.encodeUseMegaphone(1, 1, "not a megaphone", "standard");
+    Packet validDavePkt = ChatSync.encodeUseMegaphone(1, 0, "valid megaphone", "standard");
+
+    var emptyRes = ChatSync.handleUseMegaphone(db, sm, dave, emptySlotPkt, realDave, (p, pk) -> daveWorld.add(pk));
+    var nonMegaRes = ChatSync.handleUseMegaphone(db, sm, dave, giftBoxPkt, realDave, (p, pk) -> daveWorld.add(pk));
+    check(emptyRes.status() == Status.ITEM_REJECTED && nonMegaRes.status() == Status.ITEM_REJECTED,
+        "empty slot and non-megaphone slot rejected");
+    check(queryStackCount(db, 1003) == 2 && daveSlots.isEmpty() && daveWorld.isEmpty(),
+        "non-megaphone stack untouched and no packets sent");
+
+    var d1 = ChatSync.handleUseMegaphone(db, sm, dave, validDavePkt, realDave, (p, pk) -> daveWorld.add(pk));
+    var d2 = ChatSync.handleUseMegaphone(db, sm, dave, validDavePkt, realDave, (p, pk) -> daveWorld.add(pk));
+    drain(alice, bob, carol, dave);
+    check(d1.status() == Status.OK && d2.status() == Status.OK,
+        "prior ITEM_REJECTED must not consume 2/10s megaphone quota");
+    check(queryStackCount(db, 1002) == 0 && daveSlots.size() == 2 && daveWorld.size() == 8,
+        "dave megaphone stack depleted cleanly to 0 with 2x 60812 and 8x 0x4E4A");
+
+    // Direct DAO check on non-megaphone effect code
+    var daoReject = new ConsumableUseDao(db).consumeMegaphone(4L, 1, 1, true, false);
+    check(!daoReject.ok() && "UNVERIFIED_EFFECT".equals(daoReject.code()),
+        "non-megaphone UseEffect fail-closed UNVERIFIED_EFFECT");
+
+    // 5. /gp slash bypass and direct sendChat(Channel.MEGAPHONE) blocked
+    List<String> gpDelivered = new ArrayList<>();
+    ChatSync.ChannelDelivery gpSink = (p, ch, sender, txt, d) -> gpDelivered.add(ch + ":" + txt);
+    var slashGp = ChatSync.dispatchSlashCommand(null, alice, "/gp hello", gpSink);
+    var directMega = ChatSync.sendChat(
+        db, sm, alice, new ChatRequest(Channel.MEGAPHONE, "", "bypass", "standard"), gpSink);
+    drain(alice, bob, carol, dave);
+    check(slashGp.status() != Status.OK && slashGp.delivered() == 0 && gpDelivered.isEmpty(),
+        "/gp slash command must not broadcast megaphone");
+    check(directMega.status() == Status.ITEM_REJECTED && directMega.delivered() == 0 && gpDelivered.isEmpty(),
+        "sendChat(Channel.MEGAPHONE) must return ITEM_REJECTED");
   }
 
   private static String readWString(PacketReader r) {
