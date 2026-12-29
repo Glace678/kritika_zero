@@ -5,12 +5,21 @@
 
 package org.jfzr.feature;
 
+import java.sql.Connection;
+import java.sql.SQLException;
+import java.time.DayOfWeek;
+import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.ZoneId;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
+import java.time.temporal.TemporalAdjusters;
+import java.util.ArrayList;
+import java.util.List;
+import org.jfzr.data.dao.CharacterProgressionDao;
+import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.game.GameContext;
 import org.jfzr.session.Session;
 import org.slf4j.Logger;
@@ -18,8 +27,9 @@ import org.slf4j.LoggerFactory;
 
 public final class DailyGrants {
   private static final Logger log = LoggerFactory.getLogger(DailyGrants.class);
-  private static final ZoneId ZONE = ZoneId.of("+8");
-  private static final LocalTime CUT = LocalTime.of(6, 0);
+  static final ZoneId ZONE = ZoneId.of("Asia/Shanghai");
+  static final LocalTime CUT = LocalTime.of(6, 0);
+  static final DayOfWeek WEEKLY_RESET_DAY = DayOfWeek.THURSDAY;
   private static final DateTimeFormatter FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
   public static final int DAILY_REVIVE = 3;
 
@@ -27,6 +37,34 @@ public final class DailyGrants {
 
   public static LocalDate businessDay() {
     return businessDay(now());
+  }
+
+  public static LocalDate businessDay(Instant instant) {
+    return instant.atZone(ZONE).minusHours(CUT.getHour()).toLocalDate();
+  }
+
+  public static LocalDate businessWeek(LocalDate day) {
+    return day.with(TemporalAdjusters.previousOrSame(WEEKLY_RESET_DAY));
+  }
+
+  public static LocalDate businessWeek(Instant instant) {
+    return businessWeek(businessDay(instant));
+  }
+
+  public static long dayStartEpochSecond(LocalDate day) {
+    return day.atTime(CUT).atZone(ZONE).toEpochSecond();
+  }
+
+  public static long nextDayStartEpochSecond(LocalDate day) {
+    return dayStartEpochSecond(day.plusDays(1));
+  }
+
+  public static long weekStartEpochSecond(LocalDate day) {
+    return dayStartEpochSecond(businessWeek(day));
+  }
+
+  public static long nextWeekStartEpochSecond(LocalDate day) {
+    return dayStartEpochSecond(businessWeek(day).plusWeeks(1));
   }
 
   static LocalDateTime now() {
@@ -92,5 +130,82 @@ public final class DailyGrants {
     }
 
     return db.dailyRevival(role, stamp);
+  }
+
+  static DailyMissionService.Claimed grantReward(
+      Connection connection, long owner, String xpKey, DailyMissionRules.Reward reward)
+      throws Exception {
+    var grants = new ArrayList<FeatureDb.InventoryChange>();
+    for (var entry : reward.items().entrySet()) {
+      grants.addAll(RewardInventory.give(connection, owner, entry.getKey(), entry.getValue()));
+    }
+    long gold = wallet(connection, owner, reward.gold());
+    CharacterProgressionDao.Change xp =
+        reward.xp() == 0
+            ? null
+            : CharacterProgressionDao.grant(connection, owner, xpKey, reward.xp(), "DAILY_TODO");
+    return new DailyMissionService.Claimed(true, gold, xp, List.copyOf(grants));
+  }
+
+  static long wallet(Connection connection, long owner, int gain) throws SQLException {
+    try (var update =
+        connection.prepareStatement(
+            "UPDATE game_character SET gold=gold+? WHERE id=? AND delete_at IS NULL"
+                + " AND gold BETWEEN 0 AND ? RETURNING gold")) {
+      update.setInt(1, gain);
+      update.setLong(2, owner);
+      update.setInt(3, Integer.MAX_VALUE - gain);
+      try (var row = update.executeQuery()) {
+        if (!row.next()) {
+          throw new IllegalArgumentException("Wallet cannot accept daily reward");
+        }
+        return row.getLong(1);
+      }
+    }
+  }
+
+  static void insertClaimed(
+      Connection connection, long owner, String mission, String period, long epoch, int points)
+      throws SQLException {
+    String sql =
+        "INSERT INTO p4_daily_mission(owner,mission,period,accepted_at,claimed_at,points)"
+            + " VALUES(?,?,?,?,?,?) ON CONFLICT(owner,mission,period) DO NOTHING";
+    if (DailyMissionService.change(connection, sql, owner, mission, period, epoch, epoch, points)
+        != 1) {
+      throw new SQLException("Daily reward receipt already exists");
+    }
+  }
+
+  static int[] rawPoints(Connection connection, long owner, LocalDate day) throws SQLException {
+    String sql =
+        "SELECT coalesce(sum(CASE WHEN claimed_at>=? AND claimed_at<? THEN points ELSE 0 END),0),"
+            + " coalesce(sum(points),0) FROM p4_daily_mission"
+            + " WHERE owner=? AND claimed_at>=? AND claimed_at<?";
+    try (var statement = connection.prepareStatement(sql)) {
+      statement.setLong(1, dayStartEpochSecond(day));
+      statement.setLong(2, nextDayStartEpochSecond(day));
+      statement.setLong(3, owner);
+      statement.setLong(4, weekStartEpochSecond(day));
+      statement.setLong(5, nextDayStartEpochSecond(day));
+      try (var row = statement.executeQuery()) {
+        row.next();
+        return new int[] {row.getInt(1), row.getInt(2)};
+      }
+    }
+  }
+
+  static int countPrefix(Connection connection, long owner, String prefix, String period)
+      throws SQLException {
+    String sql =
+        "SELECT count(*) FROM p4_daily_mission"
+            + " WHERE owner=? AND period=? AND claimed_at IS NOT NULL AND mission LIKE ?";
+    try (var statement = connection.prepareStatement(sql)) {
+      statement.setLong(1, owner);
+      statement.setString(2, period);
+      statement.setString(3, prefix + "%");
+      try (var row = statement.executeQuery()) {
+        return row.next() ? row.getInt(1) : 0;
+      }
+    }
   }
 }

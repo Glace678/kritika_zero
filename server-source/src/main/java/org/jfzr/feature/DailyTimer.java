@@ -5,10 +5,7 @@
 
 package org.jfzr.feature;
 
-import java.time.Duration;
-import java.time.LocalTime;
-import java.time.ZoneId;
-import java.time.ZonedDateTime;
+import java.time.Instant;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -19,7 +16,6 @@ import org.slf4j.LoggerFactory;
 
 public final class DailyTimer {
   private static final Logger log = LoggerFactory.getLogger(DailyTimer.class);
-  private static final ZoneId ZONE = ZoneId.of("+8");
 
   private DailyTimer() {}
 
@@ -46,14 +42,17 @@ public final class DailyTimer {
   }
 
   static long delayToNextCut() {
-    ZonedDateTime zonedDateTime = ZonedDateTime.now(ZONE);
-    ZonedDateTime currentZonedDateTime =
-        zonedDateTime.toLocalDate().atTime(LocalTime.of(6, 0)).atZone(ZONE);
-    if (!currentZonedDateTime.isAfter(zonedDateTime)) {
-      currentZonedDateTime = currentZonedDateTime.plusDays(1L);
-    }
+    return delayToNextCut(Instant.now());
+  }
 
-    return Math.max(1L, Duration.between(zonedDateTime, currentZonedDateTime).getSeconds());
+  static long delayToNextCut(Instant now) {
+    long nextCut = DailyGrants.nextDayStartEpochSecond(DailyGrants.businessDay(now));
+    return Math.max(1L, nextCut - now.getEpochSecond());
+  }
+
+  static long delayToNextWeeklyCut(Instant now) {
+    long nextCut = DailyGrants.nextWeekStartEpochSecond(DailyGrants.businessDay(now));
+    return Math.max(1L, nextCut - now.getEpochSecond());
   }
 
   private static void fire(GameContext gameContext, FeatureHandler featureHandler) {

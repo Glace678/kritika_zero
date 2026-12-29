@@ -8,7 +8,9 @@ package org.jfzr.feature;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.time.DayOfWeek;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
@@ -24,15 +26,20 @@ public final class DailyMissionRules {
     NPC_KILL,
     ATTEMPT_ENHANCE,
     INHERIT_ENHANCE,
-    DISASSEMBLE
+    DISASSEMBLE,
+    DAY_POINT,
+    WEEK_POINT
   }
 
   public enum Period {
     ONCE,
-    DAY
+    DAY,
+    WEEK
   }
 
   public record Reward(int gold, long xp, int points, Map<String, Integer> items) {}
+
+  public record AchievementBox(String id, int requiredPoints, Reward reward) {}
 
   public record Rule(
       String id,
@@ -49,10 +56,21 @@ public final class DailyMissionRules {
 
   private final Map<String, Rule> rules;
   private final int unsupported;
+  private final List<AchievementBox> dailyBoxes;
+  private final List<AchievementBox> weeklyBoxes;
+  private final int maxUserResetCount;
 
-  private DailyMissionRules(Map<String, Rule> rules, int unsupported) {
+  private DailyMissionRules(
+      Map<String, Rule> rules,
+      int unsupported,
+      List<AchievementBox> dailyBoxes,
+      List<AchievementBox> weeklyBoxes,
+      int maxUserResetCount) {
     this.rules = Collections.unmodifiableMap(new TreeMap<>(rules));
     this.unsupported = unsupported;
+    this.dailyBoxes = List.copyOf(dailyBoxes);
+    this.weeklyBoxes = List.copyOf(weeklyBoxes);
+    this.maxUserResetCount = maxUserResetCount;
   }
 
   public static DailyMissionRules load(Path resource) throws IOException {
@@ -79,7 +97,11 @@ public final class DailyMissionRules {
         unsupported++;
       }
     }
-    return new DailyMissionRules(rules, unsupported);
+    Element support = P4Sdb.load(resource, "DailyTodo/DailyTodoSupportInfo.xml");
+    var dailyBoxes = parseBoxes(support, "DailyRewards", "DailyReward");
+    var weeklyBoxes = parseBoxes(support, "WeeklyRewards", "WeeklyReward");
+    int maxReset = parseMaxReset(support);
+    return new DailyMissionRules(rules, unsupported, dailyBoxes, weeklyBoxes, maxReset);
   }
 
   public Map<String, Rule> rules() {
@@ -88,6 +110,40 @@ public final class DailyMissionRules {
 
   public int unsupported() {
     return unsupported;
+  }
+
+  public List<AchievementBox> dailyBoxes() {
+    return dailyBoxes;
+  }
+
+  public List<AchievementBox> weeklyBoxes() {
+    return weeklyBoxes;
+  }
+
+  public int maxDailyBoxPoints() {
+    return dailyBoxes.stream().mapToInt(AchievementBox::requiredPoints).max().orElse(0);
+  }
+
+  public int maxWeeklyBoxPoints() {
+    return weeklyBoxes.stream().mapToInt(AchievementBox::requiredPoints).max().orElse(0);
+  }
+
+  public static Reward mergeRewards(List<AchievementBox> boxes) {
+    int gold = 0;
+    long xp = 0;
+    var items = new TreeMap<String, Integer>();
+    for (var box : boxes) {
+      gold = Math.addExact(gold, box.reward().gold());
+      xp = Math.addExact(xp, box.reward().xp());
+      for (var entry : box.reward().items().entrySet()) {
+        items.merge(entry.getKey(), entry.getValue(), Math::addExact);
+      }
+    }
+    return new Reward(gold, xp, 0, Collections.unmodifiableMap(items));
+  }
+
+  public int maxUserResetCount() {
+    return maxUserResetCount;
   }
 
   private static Rule parseCompleteCondition(
@@ -150,6 +206,27 @@ public final class DailyMissionRules {
           Map.of("*", count(P4Sdb.integer(complete, condition, 0))),
           reward);
     }
+    if (conditions.equals(Set.of("DayPoint"))
+        || conditions.equals(Set.of("WeekPoint"))
+        || conditions.equals(Set.of("DailyTodoAchievementPoint"))) {
+      String condition = conditions.iterator().next();
+      Event event =
+          "WeekPoint".equals(condition) || period == Period.WEEK
+              ? Event.WEEK_POINT
+              : Event.DAY_POINT;
+      return new Rule(
+          P4Sdb.id(id),
+          period,
+          min,
+          150,
+          0,
+          0,
+          previous,
+          days,
+          event,
+          Map.of("*", count(P4Sdb.integer(complete, condition, 0))),
+          reward);
+    }
     return null;
   }
 
@@ -171,16 +248,11 @@ public final class DailyMissionRules {
 
     String type = P4Sdb.value(row, "MissionType");
     String reset = P4Sdb.value(row, "ResetType");
-    if (!reset.isEmpty() && !"DAILY".equals(reset)) {
+    if (!reset.isEmpty() && !"DAILY".equals(reset) && !"WEEKLY".equals(reset)) {
       return null;
     }
 
-    Period period =
-        switch (type) {
-          case "ONCE" -> Period.ONCE;
-          case "GROUP", "REPEAT" -> Period.DAY;
-          default -> throw new IllegalArgumentException("Unrecognized mission period");
-        };
+    Period period = resolvePeriod(type, reset);
     int min = P4Sdb.integer(accept, "Level", P4Sdb.integer(row, "ShowLevel", 1));
     var days =
         P4Sdb.values(accept, "DayOfWeeks").stream()
@@ -260,5 +332,81 @@ public final class DailyMissionRules {
     }
 
     return new Reward(gold, xp, points, Collections.unmodifiableMap(items));
+  }
+
+  private static Period resolvePeriod(String type, String reset) {
+    if ("ONCE".equals(type) && reset.isEmpty()) {
+      return Period.ONCE;
+    }
+    if ("WEEKLY".equals(reset) && ("GROUP".equals(type) || "REPEAT".equals(type) || "WEEKLY".equals(type))) {
+      return Period.WEEK;
+    }
+    if ("WEEKLY".equals(type) && reset.isEmpty()) {
+      return Period.WEEK;
+    }
+    if ("GROUP".equals(type) || "REPEAT".equals(type)) {
+      return Period.DAY;
+    }
+    throw new IllegalArgumentException("Unrecognized mission period");
+  }
+
+  private static List<AchievementBox> parseBoxes(Element support, String groupTag, String itemTag) {
+    if (support == null) {
+      return List.of();
+    }
+    var boxes = new ArrayList<AchievementBox>();
+    var seen = new java.util.HashSet<String>();
+    var container = P4Sdb.child(support, groupTag);
+    List<Element> entries = container != null ? P4Sdb.elements(container) : P4Sdb.elements(support);
+    for (Element entry : entries) {
+      if (container == null && !itemTag.equals(entry.getTagName())) {
+        continue;
+      }
+      var box = readBox(entry);
+      if (box != null && seen.add(box.id())) {
+        boxes.add(box);
+      }
+    }
+    boxes.sort(Comparator.comparingInt(AchievementBox::requiredPoints).thenComparing(AchievementBox::id));
+    return List.copyOf(boxes);
+  }
+
+  private static AchievementBox readBox(Element entry) {
+    try {
+      String id = P4Sdb.id(P4Sdb.value(entry, "Id"));
+      int required = boxThreshold(entry);
+      Element rewardNode = P4Sdb.child(entry, "CompleteReward");
+      if (rewardNode == null) {
+        rewardNode = P4Sdb.child(entry, "Reward");
+      }
+      if (rewardNode == null) {
+        return null;
+      }
+      Reward reward = reward(rewardNode);
+      if (reward.points() != 0) {
+        return null;
+      }
+      return new AchievementBox(id, required, reward);
+    } catch (IllegalArgumentException ignored) {
+      return null;
+    }
+  }
+
+  private static int boxThreshold(Element entry) {
+    for (String tag : List.of("RequiredPoint", "Point", "WeekPoint", "DayPoint")) {
+      int value = P4Sdb.integer(entry, tag, 0);
+      if (value > 0) {
+        return count(value);
+      }
+    }
+    throw new IllegalArgumentException("Missing box threshold");
+  }
+
+  private static int parseMaxReset(Element support) {
+    if (support == null) {
+      return 0;
+    }
+    int limit = P4Sdb.integer(support, "MaxUserResetCount", 0);
+    return (limit >= 0 && limit <= 10) ? limit : 0;
   }
 }

@@ -8,9 +8,7 @@ package org.jfzr.feature;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.time.Clock;
-import java.time.Instant;
 import java.time.LocalDate;
-import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -18,14 +16,12 @@ import java.util.Map;
 import java.util.Objects;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.CharacterProgressionDao;
-import org.jfzr.data.dao.RewardInventory;
 
 /**
  * Local authoritatively-counted daily missions; never accept a reported completion as a gameplay
  * event.
  */
 public final class DailyMissionService {
-  private static final ZoneId SERVER_ZONE = ZoneId.of("Asia/Shanghai");
   private final Database db;
   private final DailyMissionRules rules;
   private final Clock clock;
@@ -37,11 +33,11 @@ public final class DailyMissionService {
   }
 
   public LocalDate currentDay() {
-    return businessDay(clock.instant());
+    return DailyGrants.businessDay(clock.instant());
   }
 
-  private static LocalDate businessDay(Instant time) {
-    return time.atZone(SERVER_ZONE).minusHours(6).toLocalDate();
+  public LocalDate currentWeek() {
+    return DailyGrants.businessWeek(currentDay());
   }
 
   public record Claimed(
@@ -51,6 +47,13 @@ public final class DailyMissionService {
       List<FeatureDb.InventoryChange> items) {}
 
   public record State(String id, boolean completable, Map<String, Integer> remaining) {}
+
+  public record Achievement(
+      int dayPoint,
+      int weekPoint,
+      int weekReward,
+      int userResetCount,
+      boolean weeklyRewardReceived) {}
 
   public boolean isOnce(String id) {
     var rule = rules.rules().get(id);
@@ -89,7 +92,7 @@ public final class DailyMissionService {
     try (var connection = db.open();
         var txn = new WriteTxn(connection)) {
       var now = clock.instant();
-      var day = businessDay(now);
+      var day = DailyGrants.businessDay(now);
       int level = level(connection, owner);
       for (String id : new LinkedHashSet<>(requests)) {
         if (!isOnce(id)) {
@@ -136,7 +139,7 @@ public final class DailyMissionService {
     try (var connection = db.open();
         var txn = new WriteTxn(connection)) {
       var now = clock.instant();
-      var day = businessDay(now);
+      var day = DailyGrants.businessDay(now);
       int level = level(connection, owner);
       if (level < rule.minLevel()
           || level > rule.maxLevel()
@@ -227,43 +230,129 @@ public final class DailyMissionService {
     try (var connection = db.open();
         var txn = new WriteTxn(connection)) {
       var now = clock.instant();
-      String period = key(businessDay(now), rule);
+      LocalDate day = DailyGrants.businessDay(now);
+      String period = key(day, rule);
       int level = level(connection, owner);
       if (isClaimed(connection, owner, id, period)) {
         txn.commit();
         return new Claimed(false, -1, null, List.of());
       }
-      if (!unclaimed(connection, owner, id, period)
-          || !complete(connection, owner, rule, period, level)) {
+      boolean accepted = unclaimed(connection, owner, id, period);
+      if ((!accepted && !isPointRule(rule)) || !complete(connection, owner, rule, period, level, day)) {
         throw new IllegalArgumentException("Daily mission is not claimable");
       }
-      var reward = rule.reward();
-      var grants = new ArrayList<FeatureDb.InventoryChange>();
-      for (var entry : reward.items().entrySet()) {
-        grants.addAll(RewardInventory.give(connection, owner, entry.getKey(), entry.getValue()));
-      }
-      long gold = wallet(connection, owner, reward.gold());
-      CharacterProgressionDao.Change xp =
-          reward.xp() == 0
-              ? null
-              : CharacterProgressionDao.grant(
-                  connection, owner, "p4-daily:" + period + ":" + id, reward.xp(), "DAILY_TODO");
-      if (change(
-              connection,
-              """
-              UPDATE p4_daily_mission SET claimed_at=?,points=? WHERE owner=? AND mission=? AND period=?
-              AND claimed_at IS NULL
-              """,
-              now.getEpochSecond(),
-              reward.points(),
-              owner,
-              id,
-              period)
-          != 1) {
-        throw new SQLException("Daily claim state changed");
-      }
+      recordMissionReceipt(connection, owner, id, period, now.getEpochSecond(), rule.reward().points(), accepted);
+      var granted = DailyGrants.grantReward(connection, owner, "p4-daily:" + period + ":" + id, rule.reward());
       txn.commit();
-      return new Claimed(true, gold, xp, List.copyOf(grants));
+      return granted;
+    }
+  }
+
+  public Claimed claimDailyBox(long owner, String boxId) throws Exception {
+    requireEnabled();
+    var box = rules.dailyBoxes().stream().filter(b -> b.id().equals(boxId)).findFirst()
+        .orElseThrow(() -> new IllegalArgumentException("Unsupported daily box"));
+    try (var connection = db.open(); var txn = new WriteTxn(connection)) {
+      var now = clock.instant();
+      LocalDate day = DailyGrants.businessDay(now);
+      level(connection, owner);
+      String period = day.toString();
+      String receipt = "DAILY_BOX:" + box.id();
+      if (isClaimed(connection, owner, receipt, period)) {
+        txn.commit();
+        return new Claimed(false, -1, null, List.of());
+      }
+      if (DailyGrants.rawPoints(connection, owner, day)[0] < box.requiredPoints()) {
+        throw new IllegalArgumentException("Daily box threshold not reached");
+      }
+      DailyGrants.insertClaimed(connection, owner, receipt, period, now.getEpochSecond(), 0);
+      var granted = DailyGrants.grantReward(connection, owner, "p4-daily-box:" + period + ":" + box.id(), box.reward());
+      txn.commit();
+      return granted;
+    }
+  }
+
+  public Claimed claimWeeklyReward(long owner) throws Exception {
+    requireEnabled();
+    if (rules.weeklyBoxes().isEmpty()) {
+      throw new IllegalArgumentException("Weekly reward is not configured");
+    }
+    try (var connection = db.open(); var txn = new WriteTxn(connection)) {
+      var now = clock.instant();
+      LocalDate day = DailyGrants.businessDay(now);
+      String weekPeriod = "W:" + DailyGrants.businessWeek(day);
+      level(connection, owner);
+      var pending = unlockedPendingWeeklyBoxes(connection, owner, day, weekPeriod);
+      if (pending.isEmpty()) {
+        txn.commit();
+        return new Claimed(false, -1, null, List.of());
+      }
+      for (var box : pending) {
+        DailyGrants.insertClaimed(connection, owner, "WEEKLY_BOX:" + box.id(), weekPeriod, now.getEpochSecond(), 0);
+      }
+      String xpKey = "p4-daily-week:" + weekPeriod + ":" + pending.getLast().id();
+      var granted = DailyGrants.grantReward(connection, owner, xpKey, DailyMissionRules.mergeRewards(pending));
+      txn.commit();
+      return granted;
+    }
+  }
+
+  public boolean resetDaily(long owner) throws SQLException {
+    requireEnabled();
+    if (rules.maxUserResetCount() <= 0) {
+      return false;
+    }
+    try (var connection = db.open(); var txn = new WriteTxn(connection)) {
+      var now = clock.instant();
+      String period = DailyGrants.businessDay(now).toString();
+      level(connection, owner);
+      int used = DailyGrants.countPrefix(connection, owner, "USER_RESET:", period);
+      if (used >= rules.maxUserResetCount()) {
+        txn.commit();
+        return false;
+      }
+      DailyGrants.insertClaimed(connection, owner, "USER_RESET:" + (used + 1), period, now.getEpochSecond(), 0);
+      change(connection, "DELETE FROM p4_daily_mission WHERE owner=? AND period=? AND claimed_at IS NULL",
+          owner, period);
+      txn.commit();
+      return true;
+    }
+  }
+
+  private List<DailyMissionRules.AchievementBox> unlockedPendingWeeklyBoxes(
+      Connection connection, long owner, LocalDate day, String weekPeriod) throws SQLException {
+    int weekPoint = DailyGrants.rawPoints(connection, owner, day)[1];
+    var pending = new ArrayList<DailyMissionRules.AchievementBox>();
+    int unlocked = 0;
+    for (var box : rules.weeklyBoxes()) {
+      if (weekPoint >= box.requiredPoints()) {
+        unlocked++;
+        if (!isClaimed(connection, owner, "WEEKLY_BOX:" + box.id(), weekPeriod)) {
+          pending.add(box);
+        }
+      }
+    }
+    if (unlocked == 0) {
+      throw new IllegalArgumentException("Weekly reward threshold not reached");
+    }
+    return pending;
+  }
+
+  private static boolean isPointRule(DailyMissionRules.Rule rule) {
+    return rule.event() == DailyMissionRules.Event.DAY_POINT
+        || rule.event() == DailyMissionRules.Event.WEEK_POINT;
+  }
+
+  private static void recordMissionReceipt(
+      Connection connection, long owner, String id, String period, long epoch, int points, boolean accepted)
+      throws SQLException {
+    if (!accepted) {
+      DailyGrants.insertClaimed(connection, owner, id, period, epoch, points);
+      return;
+    }
+    String sql = "UPDATE p4_daily_mission SET claimed_at=?,points=? WHERE owner=? AND mission=? AND period=? AND claimed_at IS NULL";
+    if (change(connection, sql, epoch, points, owner, id, period) != 1) {
+      throw new SQLException("Daily claim state changed");
     }
   }
 
@@ -272,61 +361,38 @@ public final class DailyMissionService {
   }
 
   private boolean complete(
-      Connection connection, long owner, DailyMissionRules.Rule rule, String key, int level)
+      Connection connection, long owner, DailyMissionRules.Rule rule, String key, int level, LocalDate day)
       throws SQLException {
     if (rule.event() == null) {
       return withinCompletionLevel(rule, level);
     }
-
+    if (isPointRule(rule)) {
+      int required = rule.targets().getOrDefault("*", Integer.MAX_VALUE);
+      int[] pts = DailyGrants.rawPoints(connection, owner, day);
+      int actual = rule.event() == DailyMissionRules.Event.WEEK_POINT ? pts[1] : pts[0];
+      return actual >= required;
+    }
     // Stage alternatives are OR in the registered XML, not an all-targets requirement.
     return remainingTargets(connection, owner, rule.id(), key, rule).containsValue(0);
   }
 
-  private static long wallet(Connection connection, long owner, int gain) throws SQLException {
-    try (var updateGameCharacter =
-        connection.prepareStatement(
-            """
-            UPDATE game_character SET gold=gold+? WHERE id=? AND delete_at IS NULL AND gold BETWEEN 0 AND ?
-            RETURNING gold
-            """)) {
-      updateGameCharacter.setInt(1, gain);
-      updateGameCharacter.setLong(2, owner);
-      updateGameCharacter.setInt(3, Integer.MAX_VALUE - gain);
-      try (var row = updateGameCharacter.executeQuery()) {
-        if (!row.next()) {
-          throw new IllegalArgumentException("Wallet cannot accept daily reward");
-        }
-
-        return row.getLong(1);
-      }
-    }
-  }
-
   public Map<String, Integer> points(long owner) throws SQLException {
-    LocalDate day = currentDay();
-    LocalDate week =
-        day.with(java.time.temporal.TemporalAdjusters.previousOrSame(java.time.DayOfWeek.THURSDAY));
-    try (var connection = db.open();
-        var statement =
-            connection.prepareStatement(
-                """
-                SELECT coalesce(sum(CASE WHEN claimed_at>=? THEN points ELSE 0 END),0),coalesce(sum(points),0)
-                FROM p4_daily_mission WHERE owner=? AND claimed_at>=? AND claimed_at<?
-                """)) {
-      statement.setLong(1, dailyBoundary(day));
-      statement.setLong(2, owner);
-      statement.setLong(3, dailyBoundary(week));
-      statement.setLong(4, dailyBoundary(day.plusDays(1)));
-      try (var row = statement.executeQuery()) {
-        row.next();
-        return Map.of(
-            "DayPoint", Math.min(5, row.getInt(1)), "WeekPoint", Math.min(7, row.getInt(2)));
-      }
-    }
+    var state = achievement(owner);
+    return Map.of("DayPoint", state.dayPoint(), "WeekPoint", state.weekPoint());
   }
 
-  private static long dailyBoundary(LocalDate day) {
-    return day.atTime(6, 0).atZone(SERVER_ZONE).toEpochSecond();
+  public Achievement achievement(long owner) throws SQLException {
+    LocalDate day = currentDay();
+    String weekPeriod = "W:" + DailyGrants.businessWeek(day);
+    try (var connection = db.open()) {
+      int[] pts = DailyGrants.rawPoints(connection, owner, day);
+      int dayCap = Math.max(5, rules.maxDailyBoxPoints());
+      int weekCap = Math.max(7, rules.maxWeeklyBoxPoints());
+      int weekClaimed = DailyGrants.countPrefix(connection, owner, "WEEKLY_BOX:", weekPeriod);
+      int resets = DailyGrants.countPrefix(connection, owner, "USER_RESET:", day.toString());
+      return new Achievement(
+          Math.min(dayCap, pts[0]), Math.min(weekCap, pts[1]), weekClaimed, resets, weekClaimed > 0);
+    }
   }
 
   private static int level(Connection connection, long owner) throws SQLException {
@@ -402,7 +468,11 @@ public final class DailyMissionService {
   }
 
   private static String key(LocalDate day, DailyMissionRules.Rule rule) {
-    return rule.period() == DailyMissionRules.Period.ONCE ? "ONCE" : day.toString();
+    return switch (rule.period()) {
+      case ONCE -> "ONCE";
+      case DAY -> day.toString();
+      case WEEK -> "W:" + DailyGrants.businessWeek(day);
+    };
   }
 
   private DailyMissionRules.Rule requireRule(String id) {

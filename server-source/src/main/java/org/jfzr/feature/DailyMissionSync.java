@@ -102,7 +102,57 @@ public final class DailyMissionSync {
       }
     }
     gameContext.sendPacket(clientSession, DailyMissionWire.complete(complete, Instant.now()));
-    gameContext.sendPacket(clientSession, DailyMissionWire.points(missions.points(owner)));
+    gameContext.sendPacket(clientSession, achievementPacket(missions.achievement(owner)));
+  }
+
+  static Packet achievementPacket(DailyMissionService.Achievement achievement) {
+    return new Packet(
+        0x0069,
+        new org.jfzr.protocol.PacketWriter()
+            .fieldTag("Achievement")
+            .u16(30598)
+            .u32(achievement.dayPoint())
+            .u32(achievement.weekPoint())
+            .u32(achievement.weekReward())
+            .u32(achievement.userResetCount())
+            .u8(achievement.weeklyRewardReceived() ? 1 : 0)
+            .toByteArray());
+  }
+
+  private static void handleWeeklyReward(
+      GameContext gameContext, Session clientSession, DailyMissionService missions, long owner)
+      throws Exception {
+    int resultCode = 1;
+    try {
+      var grant = missions.claimWeeklyReward(owner);
+      if (grant.granted()) {
+        publishDailyClaim(gameContext, clientSession, grant);
+        resultCode = 0;
+      }
+    } catch (IllegalArgumentException | RewardInventory.Full rejected) {
+      LOG.debug("Weekly daily-todo reward rejected ({})", rejected.getClass().getSimpleName());
+    }
+    gameContext.sendPacket(
+        clientSession,
+        new Packet(0x6A90, new org.jfzr.protocol.PacketWriter().u32(resultCode).toByteArray()));
+    gameContext.sendPacket(clientSession, achievementPacket(missions.achievement(owner)));
+  }
+
+  private static void handleResetDailyTodo(
+      GameContext gameContext, Session clientSession, DailyMissionService missions, long owner)
+      throws Exception {
+    int resultCode = 1;
+    try {
+      if (missions.resetDaily(owner)) {
+        resultCode = 0;
+      }
+    } catch (IllegalArgumentException rejected) {
+      LOG.debug("Daily todo reset rejected ({})", rejected.getMessage());
+    }
+    gameContext.sendPacket(
+        clientSession,
+        new Packet(0x8671, new org.jfzr.protocol.PacketWriter().u32(resultCode).toByteArray()));
+    gameContext.sendPacket(clientSession, achievementPacket(missions.achievement(owner)));
   }
 
   static boolean tryHandle(GameContext gameContext, Session clientSession, Packet packet) {
@@ -123,21 +173,13 @@ public final class DailyMissionSync {
       var missions = service(gameContext);
       long owner = clientSession.characterId();
       if (op == 0x1537) {
-        // RequestDailyTodoWeeklyReward (0B) -> 0x6A90 DailyTodoWeeklyRewardResult(Result=0) +
-        // 0x0069 points
         org.jfzr.protocol.NativeRequestEnvelope.payload(packet, 0, 0);
-        gameContext.sendPacket(
-            clientSession,
-            new Packet(0x6A90, new org.jfzr.protocol.PacketWriter().u32(0).toByteArray()));
-        gameContext.sendPacket(clientSession, DailyMissionWire.points(missions.points(owner)));
+        handleWeeklyReward(gameContext, clientSession, missions, owner);
         return true;
       }
       if (op == 0x27e2) {
-        // RequestResetDailyTodo (0B) -> 0x8671 ResetDailyTodoResult(Result=0)
         org.jfzr.protocol.NativeRequestEnvelope.payload(packet, 0, 0);
-        gameContext.sendPacket(
-            clientSession,
-            new Packet(0x8671, new org.jfzr.protocol.PacketWriter().u32(0).toByteArray()));
+        handleResetDailyTodo(gameContext, clientSession, missions, owner);
         return true;
       }
       var nativeCmd = DailyMissionWire.read(packet);
