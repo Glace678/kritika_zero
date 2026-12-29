@@ -29,7 +29,26 @@ public final class TitleSelection {
       long expiresAt,
       boolean permanent,
       List<String> eventOptions,
-      Map<String, Double> status) {}
+      Map<String, Double> status,
+      Map<String, Double> baseStatus,
+      Map<String, Double> periodStatus) {
+    public SelectedDetail(
+        int slot,
+        String id,
+        long oid,
+        long expiresAt,
+        boolean permanent,
+        List<String> eventOptions,
+        Map<String, Double> status) {
+      this(slot, id, oid, expiresAt, permanent, eventOptions, status, status, Map.of());
+    }
+  }
+
+  public record TitleEvaluation(
+      Map<String, Double> baseStatus,
+      Map<String, Double> periodStatus,
+      long expiresAt,
+      boolean active) {}
 
   public record BonusSummary(
       List<SelectedDetail> equipped,
@@ -151,6 +170,19 @@ public final class TitleSelection {
 
   public static List<String> pruneExpiredAt(Database db, long owner, long nowEpochSec) {
     return bonusSummary(db, owner, nowEpochSec).expiredUnequipped();
+  }
+
+  public static TitleEvaluation evaluateTitle(
+      String definitionXml, Long metaExpiresAt, long nowEpochSec) {
+    var definition = TitleLifecycle.parseDefinition(definitionXml);
+    var meta =
+        metaExpiresAt == null
+            ? TitleLifecycle.MetaRow.EMPTY
+            : new TitleLifecycle.MetaRow(true, List.of(), metaExpiresAt);
+    long expiresAt = TitleLifecycle.resolveExpiresAt(meta, definition);
+    boolean active = TitleLifecycle.isActiveAt(expiresAt, nowEpochSec);
+    return new TitleEvaluation(
+        definition.baseStatus(), definition.periodStatus(), expiresAt, active);
   }
 
   public static boolean isOwnedActiveAt(Database db, long owner, String titleId, long nowEpochSec) {
@@ -286,7 +318,17 @@ public final class TitleSelection {
     }
     var effectiveStatus = TitleLifecycle.effectiveStatus(definition, expiresAt, nowEpochSec);
     var events = TitleLifecycle.resolveEventOptions(meta, definition);
-    active.add(new SelectedDetail(slot, titleId, oid, expiresAt, expiresAt <= 0L, events, effectiveStatus));
+    active.add(
+        new SelectedDetail(
+            slot,
+            titleId,
+            oid,
+            expiresAt,
+            expiresAt <= 0L,
+            events,
+            effectiveStatus,
+            definition.baseStatus(),
+            definition.periodStatus()));
   }
 
   private static void deleteSlots(Connection connection, long owner, List<Integer> slots)

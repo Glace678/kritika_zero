@@ -3,6 +3,7 @@
 // 【线程模型与不变量】单线程隔离临时库，不修改生产存档，结束后自动清理临时目录。
 // 【安全修改指南（供人类与轻量 AI 阅读）】构建后用 javac + java 直接执行，全项 PASS 方可交付。
 
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -10,6 +11,7 @@ import java.sql.Statement;
 import java.time.LocalDate;
 import java.time.ZoneId;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
@@ -18,6 +20,8 @@ import org.jfzr.data.Database;
 import org.jfzr.data.dao.QuestAuxiliaryDao;
 import org.jfzr.feature.TitleSelection;
 import org.jfzr.game.StageCombatPowerCalculator;
+import org.jfzr.protocol.OpcodeHash;
+import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.RolePartialNativeCodec;
 import org.jfzr.protocol.RoleProtocolDefaults;
 import org.jfzr.protocol.RoleSnapshotProjector;
@@ -501,6 +505,23 @@ public final class LoopG09TitleSnapshotCombatPowerRegression {
           "Title_Timed".equals(slot2.get("TitleId"))
               && Long.valueOf(expectedMicros).equals(slot2.get("ExpirationTime")),
           "timed title must project real DB expiration micros on relogin");
+      @SuppressWarnings("unchecked")
+      List<Map<String, Object>> slot2BaseStatus = (List<Map<String, Object>>) slot2.get("Status");
+      @SuppressWarnings("unchecked")
+      Map<String, Object> slot2Period = (Map<String, Object>) slot2.get("PeriodOption");
+      @SuppressWarnings("unchecked")
+      List<Map<String, Object>> slot2PeriodStatus =
+          (List<Map<String, Object>>) slot2Period.get("Status");
+      check(
+          slot2BaseStatus.size() == 1
+              && "AttackPower".equals(slot2BaseStatus.get(0).get("Key"))
+              && Double.compare(((Number) slot2BaseStatus.get(0).get("Value")).doubleValue(), 20.0)
+                  == 0,
+          "8002 Status must carry native baseStatus only");
+      check(
+          slot2PeriodStatus.size() == 2
+              && Long.valueOf(expectedMicros).equals(slot2Period.get("ExpirationTime")),
+          "8002 PeriodOption must carry native periodStatus and real expiration micros");
 
       // Wire round-trip via RolePartialNativeCodec (opcode 8002).
       byte[] encoded8002 =
@@ -510,6 +531,35 @@ public final class LoopG09TitleSnapshotCombatPowerRegression {
                   "AccountId", "acc1", "PlayerId", "hero1", "SelectedTitles", selectedWire));
       var decoded8002 = RolePartialNativeCodec.decode(8002, encoded8002);
       check(decoded8002.opcode() == 8002, "opcode 8002 must round-trip cleanly");
+
+      // 0x23b5 wire payload check for both permanent and timed active titles.
+      var activeViews = RoleSnapshotProjector.activeOwnedTitleViews(reloginDb, 1L, now);
+      check(activeViews.size() == 2, "activeOwnedTitleViews must return both active titles");
+      DecodedActiveTitle permWire =
+          decodeActiveTitlePayload(RoleSnapshotProjector.activeTitlePayload(activeViews.get(0)));
+      check(
+          "Title_Perm".equals(permWire.titleId())
+              && "G_1".equals(permWire.group())
+              && "SG_1".equals(permWire.subgroup())
+              && permWire.expirationMicros()
+                  == RoleSnapshotProjector.PERMANENT_TITLE_EXPIRATION_MICROS
+              && permWire.periodExpirationMicros() == 0L
+              && permWire.periodStatus().isEmpty()
+              && Float.compare(permWire.baseStatus().get("AttackPower"), 120.0F) == 0
+              && Float.compare(permWire.baseStatus().get("Strength"), 25.0F) == 0,
+          "0x23b5 permanent title must encode permanent expiration, zero period expiration, and baseStatus");
+      DecodedActiveTitle timedWire =
+          decodeActiveTitlePayload(RoleSnapshotProjector.activeTitlePayload(activeViews.get(1)));
+      check(
+          "Title_Timed".equals(timedWire.titleId())
+              && timedWire.expirationMicros() == expectedMicros
+              && timedWire.periodExpirationMicros() == expectedMicros
+              && timedWire.baseStatus().size() == 1
+              && Float.compare(timedWire.baseStatus().get("AttackPower"), 20.0F) == 0
+              && timedWire.periodStatus().size() == 2
+              && Float.compare(timedWire.periodStatus().get("AttackPower"), 80.0F) == 0
+              && Float.compare(timedWire.periodStatus().get("CriticalRating"), 50.0F) == 0,
+          "0x23b5 timed title must encode real expiration micros and PeriodOption.Status");
 
       // Active owned titles filter excludes expired titles.
       var activeBefore = RoleSnapshotProjector.activeOwnedTitles(reloginDb, 1L, now);
@@ -545,12 +595,150 @@ public final class LoopG09TitleSnapshotCombatPowerRegression {
     System.out.println("PASS snapshot projection: relogin title expiry, opcode 8002 round-trip, unlocked slots, daily points");
   }
 
+  private record DecodedActiveTitle(
+      String group,
+      String subgroup,
+      String titleId,
+      long oid,
+      Map<String, Float> baseStatus,
+      Map<String, Float> periodStatus,
+      long periodExpirationMicros,
+      long expirationMicros) {}
+
+  private static String readWstr(PacketReader reader) {
+    int codeUnits = reader.u16();
+    byte[] raw = reader.bytes(codeUnits * 2);
+    String decoded = new String(raw, StandardCharsets.UTF_16LE);
+    return decoded.endsWith("\u0000") ? decoded.substring(0, decoded.length() - 1) : decoded;
+  }
+
+  private static Map<String, Float> readStatusMap(PacketReader reader) {
+    check(reader.u16() == OpcodeHash.hash16("Status"), "expected Status fieldTag");
+    check(reader.u16() == OpcodeHash.hash16("associative_array"), "expected associative_array tag");
+    long count = reader.u32();
+    var map = new LinkedHashMap<String, Float>();
+    for (long i = 0; i < count; i++) {
+      String key = readWstr(reader);
+      float value = Float.intBitsToFloat((int) reader.u32());
+      map.put(key, value);
+    }
+    return map;
+  }
+
+  private static DecodedActiveTitle decodeActiveTitlePayload(byte[] payload) {
+    var reader = new PacketReader(payload);
+    check(reader.u32() == 0L, "0x23b5 header u32 must be 0");
+    String group = readWstr(reader);
+    String subgroup = readWstr(reader);
+    check(reader.u16() == OpcodeHash.hash16("Title"), "expected Title tag");
+    check(reader.u16() == OpcodeHash.hash16("Apple::Title"), "expected Apple::Title tag");
+    String titleId = readWstr(reader);
+    long oid = reader.u64();
+    Map<String, Float> baseStatus = readStatusMap(reader);
+    check(reader.u16() == OpcodeHash.hash16("EventOptions"), "expected EventOptions tag");
+    check(reader.u16() == OpcodeHash.hash16("array"), "expected array tag");
+    check(reader.u32() == 0L, "expected empty EventOptions");
+    check(reader.u16() == OpcodeHash.hash16("PeriodOption"), "expected PeriodOption tag");
+    check(
+        reader.u16() == OpcodeHash.hash16("Apple::Title::PeriodOptionInfo"),
+        "expected PeriodOptionInfo tag");
+    Map<String, Float> periodStatus = readStatusMap(reader);
+    check(reader.u16() == OpcodeHash.hash16("EventOptions"), "expected Period EventOptions tag");
+    check(reader.u16() == OpcodeHash.hash16("array"), "expected Period array tag");
+    check(reader.u32() == 0L, "expected empty Period EventOptions");
+    check(reader.u16() == OpcodeHash.hash16("ExpirationTime"), "expected Period ExpirationTime");
+    check(reader.u16() == OpcodeHash.hash16("Apple::DateTime"), "expected Period DateTime tag");
+    long periodExpiration = reader.u64();
+    check(reader.u16() == OpcodeHash.hash16("ExpirationTime"), "expected Title ExpirationTime");
+    check(reader.u16() == OpcodeHash.hash16("Apple::DateTime"), "expected Title DateTime tag");
+    long expiration = reader.u64();
+    check(reader.remaining() == 0, "0x23b5 payload must have no trailing bytes");
+    return new DecodedActiveTitle(
+        group, subgroup, titleId, oid, baseStatus, periodStatus, periodExpiration, expiration);
+  }
+
+  private static void testExpiryClampAndMissingMetaFallback(Path tempDir) throws Exception {
+    long permMicros = RoleSnapshotProjector.PERMANENT_TITLE_EXPIRATION_MICROS;
+    check(
+        RoleSnapshotProjector.appleMicrosFromEpochSec(-100L) == permMicros,
+        "negative epochSec must clamp to permanent micros");
+    check(
+        RoleSnapshotProjector.appleMicrosFromEpochSec(0L) == permMicros,
+        "zero epochSec must clamp to permanent micros");
+    check(
+        RoleSnapshotProjector.appleMicrosFromEpochSec(RoleSnapshotProjector.MAX_SAFE_EPOCH_SEC)
+            == permMicros,
+        "MAX_SAFE_EPOCH_SEC must clamp to permanent micros");
+    check(
+        RoleSnapshotProjector.appleMicrosFromEpochSec(Long.MAX_VALUE) == permMicros,
+        "Long.MAX_VALUE must clamp to permanent micros without throwing DateTimeException");
+    long normalMicros = RoleSnapshotProjector.appleMicrosFromEpochSec(1_760_007_200L);
+    check(
+        normalMicros > 0L && normalMicros < permMicros,
+        "normal future epochSec must yield finite positive micros below permanent upper bound");
+
+    // Saturated renewal (Long.MAX_VALUE) must project safely through 8002 and 0x23b5.
+    Path saturatedDbPath = tempDir.resolve("saturated-expiry.db");
+    long now = 1_760_000_000L;
+    try (Database db = openSoloDb(saturatedDbPath)) {
+      seedTitleSchema(db);
+      exec(
+          db,
+          "INSERT INTO character_quest_title_meta(character_id, title_id, event_options, expires_at)"
+              + " VALUES(1, 'Title_Timed', 'Rare_Drop_05', "
+              + (now + 3600L)
+              + ")");
+      long saturated = TitleSelection.renewAt(db, 1L, "Title_Timed", Long.MAX_VALUE, now);
+      check(saturated == Long.MAX_VALUE, "renewAt must saturate to Long.MAX_VALUE");
+      TitleSelection.setAt(db, 1L, 0, "Title_Timed", now);
+
+      var selectedWire = RoleSnapshotProjector.selectedTitleValuesAt(db, 1L, now);
+      @SuppressWarnings("unchecked")
+      Map<String, Object> slot0 = (Map<String, Object>) selectedWire.get(0).get("Value");
+      check(
+          "Title_Timed".equals(slot0.get("TitleId"))
+              && Long.valueOf(permMicros).equals(slot0.get("ExpirationTime")),
+          "saturated expiry title must project clamped permanent micros in 8002 without crashing");
+      byte[] encoded8002 =
+          RolePartialNativeCodec.encode(
+              8002,
+              RoleProtocolDefaults.map(
+                  "AccountId", "acc1", "PlayerId", "hero1", "SelectedTitles", selectedWire));
+      check(
+          RolePartialNativeCodec.decode(8002, encoded8002).opcode() == 8002,
+          "saturated expiry 8002 packet must encode and decode cleanly");
+
+      var views = RoleSnapshotProjector.activeOwnedTitleViews(db, 1L, now);
+      var timedView =
+          views.stream().filter(v -> "Title_Timed".equals(v.id())).findFirst().orElseThrow();
+      DecodedActiveTitle decoded =
+          decodeActiveTitlePayload(RoleSnapshotProjector.activeTitlePayload(timedView));
+      check(
+          decoded.expirationMicros() == permMicros && decoded.periodExpirationMicros() == permMicros,
+          "saturated expiry 0x23b5 payload must clamp micros without crashing");
+    }
+
+    // Fallback when optional character_quest_title_meta table does not exist.
+    Path noMetaDbPath = tempDir.resolve("no-meta-table.db");
+    try (Database db = openSoloDb(noMetaDbPath)) {
+      seedTitleSchema(db);
+      exec(db, "DROP TABLE character_quest_title_meta");
+      var views = RoleSnapshotProjector.activeOwnedTitleViews(db, 1L, now);
+      var legacyTitles = RoleSnapshotProjector.activeOwnedTitles(db, 1L, now);
+      check(
+          views.size() == 2 && legacyTitles.size() == 2,
+          "single-connection activeOwnedTitles must degrade gracefully when meta table is absent");
+    }
+    System.out.println("PASS expiry clamp, 0x23b5 wire decode, and missing meta table fallback");
+  }
+
   public static void main(String[] args) throws Exception {
     Path tempDir = Files.createTempDirectory("loop-g09-reg-");
     try {
       testTitleLifecycleAndRenewal(tempDir);
       testCombatPowerPrecisionAndBounds(tempDir);
       testSnapshotProjectionAndReloginParity(tempDir);
+      testExpiryClampAndMissingMetaFallback(tempDir);
       System.out.println("ALL LOOP G09 REGRESSION CHECKS PASSED");
     } finally {
       try (var stream = Files.walk(tempDir)) {

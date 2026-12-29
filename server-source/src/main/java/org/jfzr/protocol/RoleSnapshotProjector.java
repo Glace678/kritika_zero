@@ -17,6 +17,7 @@ import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.time.temporal.TemporalAdjusters;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -31,12 +32,31 @@ import org.jfzr.game.StageCombatPowerCalculator;
 
 public final class RoleSnapshotProjector {
   public static final long PERMANENT_TITLE_EXPIRATION_MICROS = 271389657600000000L;
+  public static final long MAX_SAFE_EPOCH_SEC = 253_402_300_799L;
   private static final ZoneId SERVER_ZONE = ZoneId.of("Asia/Shanghai");
+  private static final String TITLE_SUBGROUP_SQL =
+      "SELECT Id FROM TitleSubGroupInfo WHERE instr('|'||TitleList||'|','|'||?||'|')>0"
+          + " ORDER BY CASE WHEN src_file='Title/TitleSubGroupInfo_CN.xml' THEN 0 ELSE 1 END,"
+          + " row_id LIMIT 1";
+  private static final String TITLE_GROUP_SQL =
+      "SELECT Id FROM TitleGroupInfo WHERE instr('|'||TitleSubGroupList||'|','|'||?||'|')>0"
+          + " ORDER BY CASE WHEN src_file='Title/TitleGroupInfo_CN.xml' THEN 0 ELSE 1 END,"
+          + " row_id LIMIT 1";
+
+  public record ActiveTitleView(
+      long oid,
+      String id,
+      String group,
+      String subgroup,
+      long expiresAt,
+      boolean permanent,
+      Map<String, Double> baseStatus,
+      Map<String, Double> periodStatus) {}
 
   private RoleSnapshotProjector() {}
 
   public static long appleMicrosFromEpochSec(long epochSec) {
-    if (epochSec <= 0L) {
+    if (epochSec <= 0L || epochSec >= MAX_SAFE_EPOCH_SEC) {
       return PERMANENT_TITLE_EXPIRATION_MICROS;
     }
     LocalDateTime utc = LocalDateTime.ofEpochSecond(epochSec, 0, ZoneOffset.UTC);
@@ -57,11 +77,8 @@ public final class RoleSnapshotProjector {
               ? PERMANENT_TITLE_EXPIRATION_MICROS
               : appleMicrosFromEpochSec(detail.expiresAt());
       long periodExpirationMicros = detail.permanent() ? 0L : expirationMicros;
-      var status =
-          new TreeMap<>(detail.status())
-              .entrySet().stream()
-                  .map(entry -> RoleAppearanceValues.m("Key", entry.getKey(), "Value", entry.getValue()))
-                  .toList();
+      var baseStatus = statusEntries(detail.baseStatus());
+      var periodStatus = statusEntries(detail.periodStatus());
       data.set(
           detail.slot(),
           RoleAppearanceValues.m(
@@ -72,13 +89,13 @@ public final class RoleSnapshotProjector {
                   "OidTitle",
                   detail.oid(),
                   "Status",
-                  status,
+                  baseStatus,
                   "EventOptions",
                   List.of(),
                   "PeriodOption",
                   RoleAppearanceValues.m(
                       "Status",
-                      List.of(),
+                      periodStatus,
                       "EventOptions",
                       List.of(),
                       "ExpirationTime",
@@ -87,6 +104,16 @@ public final class RoleSnapshotProjector {
                   expirationMicros)));
     }
     return data;
+  }
+
+  private static List<Map<String, Object>> statusEntries(Map<String, Double> status) {
+    if (status == null || status.isEmpty()) {
+      return List.of();
+    }
+    return new TreeMap<>(status)
+        .entrySet().stream()
+            .map(entry -> RoleAppearanceValues.m("Key", entry.getKey(), "Value", entry.getValue()))
+            .toList();
   }
 
   public static Packet selectedTitlesPacket(
@@ -102,18 +129,153 @@ public final class RoleSnapshotProjector {
                     selectedTitleValues(context.database(), snapshot.character().id())))));
   }
 
-  public static List<QuestAuxiliaryDao.Title> activeOwnedTitles(
+  public static List<ActiveTitleView> activeOwnedTitleViews(
       Database db, long characterId, long nowEpochSec) {
-    if (characterId <= 0L || !hasRelation(db, "character_quest_title")) {
+    if (characterId <= 0L) {
       return List.of();
     }
-    var active = new ArrayList<QuestAuxiliaryDao.Title>();
-    for (QuestAuxiliaryDao.Title title : new QuestAuxiliaryDao(db).titles(characterId, "")) {
-      if (TitleSelection.isOwnedActiveAt(db, characterId, title.id(), nowEpochSec)) {
-        active.add(title);
+    try (Connection connection = db.open()) {
+      if (!hasRelation(connection, "character_quest_title")) {
+        return List.of();
+      }
+      boolean hasMeta = hasRelation(connection, "character_quest_title_meta");
+      return queryActiveOwnedTitles(connection, characterId, nowEpochSec, hasMeta);
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Read active owned titles failed", failure);
+    }
+  }
+
+  public static List<QuestAuxiliaryDao.Title> activeOwnedTitles(
+      Database db, long characterId, long nowEpochSec) {
+    var result = new ArrayList<QuestAuxiliaryDao.Title>();
+    for (ActiveTitleView view : activeOwnedTitleViews(db, characterId, nowEpochSec)) {
+      result.add(
+          new QuestAuxiliaryDao.Title(
+              view.oid(),
+              view.id(),
+              view.group(),
+              view.subgroup(),
+              toFloatStatus(view.baseStatus())));
+    }
+    return List.copyOf(result);
+  }
+
+  public static byte[] activeTitlePayload(ActiveTitleView title) {
+    long expirationMicros =
+        title.permanent()
+            ? PERMANENT_TITLE_EXPIRATION_MICROS
+            : appleMicrosFromEpochSec(title.expiresAt());
+    long periodExpirationMicros = title.permanent() ? 0L : expirationMicros;
+    PacketWriter writer =
+        new PacketWriter()
+            .u32(0L)
+            .bytes(RoleListBuilder.wstr(title.group()))
+            .bytes(RoleListBuilder.wstr(title.subgroup()))
+            .fieldTag("Title")
+            .fieldTag("Apple::Title")
+            .bytes(RoleListBuilder.wstr(title.id()))
+            .u64(title.oid());
+    writeTitleStatus(writer, title.baseStatus());
+    writer.fieldTag("EventOptions").fieldTag("array").u32(0L);
+    writer.fieldTag("PeriodOption").fieldTag("Apple::Title::PeriodOptionInfo");
+    writeTitleStatus(writer, title.periodStatus());
+    writer.fieldTag("EventOptions").fieldTag("array").u32(0L);
+    writer.fieldTag("ExpirationTime").fieldTag("Apple::DateTime").u64(periodExpirationMicros);
+    writer.fieldTag("ExpirationTime").fieldTag("Apple::DateTime").u64(expirationMicros);
+    return writer.toByteArray();
+  }
+
+  private static List<ActiveTitleView> queryActiveOwnedTitles(
+      Connection connection, long characterId, long nowEpochSec, boolean hasMeta)
+      throws SQLException {
+    String sql =
+        hasMeta
+            ? "SELECT t.oid, t.title_id, d.definition_xml, m.expires_at"
+                + " FROM character_quest_title t"
+                + " JOIN quest_title_definition d ON d.title_id = t.title_id"
+                + " LEFT JOIN character_quest_title_meta m"
+                + " ON m.character_id = t.character_id AND m.title_id = t.title_id"
+                + " WHERE t.character_id = ? ORDER BY t.oid"
+            : "SELECT t.oid, t.title_id, d.definition_xml, NULL"
+                + " FROM character_quest_title t"
+                + " JOIN quest_title_definition d ON d.title_id = t.title_id"
+                + " WHERE t.character_id = ? ORDER BY t.oid";
+    var active = new ArrayList<ActiveTitleView>();
+    Map<String, String> groupBySubgroup = new HashMap<>();
+    try (PreparedStatement query = connection.prepareStatement(sql)) {
+      query.setLong(1, characterId);
+      try (ResultSet rows = query.executeQuery()) {
+        while (rows.next()) {
+          collectActiveTitleRow(connection, rows, nowEpochSec, groupBySubgroup, active);
+        }
       }
     }
     return List.copyOf(active);
+  }
+
+  private static void collectActiveTitleRow(
+      Connection connection,
+      ResultSet rows,
+      long nowEpochSec,
+      Map<String, String> groupBySubgroup,
+      List<ActiveTitleView> active)
+      throws SQLException {
+    long oid = rows.getLong(1);
+    String titleId = rows.getString(2);
+    String xml = rows.getString(3);
+    long rawExpiry = rows.getLong(4);
+    Long metaExpiresAt = rows.wasNull() ? null : rawExpiry;
+    TitleSelection.TitleEvaluation eval =
+        TitleSelection.evaluateTitle(xml, metaExpiresAt, nowEpochSec);
+    if (!eval.active()) {
+      return;
+    }
+    String subgroup = matchingTitleGroup(connection, TITLE_SUBGROUP_SQL, titleId);
+    String group = groupBySubgroup.get(subgroup);
+    if (group == null) {
+      group = matchingTitleGroup(connection, TITLE_GROUP_SQL, subgroup);
+      groupBySubgroup.put(subgroup, group);
+    }
+    if (group.isBlank() || subgroup.isBlank()) {
+      throw new IllegalStateException("Missing title group membership: " + titleId);
+    }
+    active.add(
+        new ActiveTitleView(
+            oid,
+            titleId,
+            group,
+            subgroup,
+            eval.expiresAt(),
+            eval.expiresAt() <= 0L,
+            eval.baseStatus(),
+            eval.periodStatus()));
+  }
+
+  private static String matchingTitleGroup(Connection connection, String sql, String member)
+      throws SQLException {
+    try (PreparedStatement query = connection.prepareStatement(sql)) {
+      query.setString(1, member);
+      try (ResultSet rows = query.executeQuery()) {
+        return rows.next() ? rows.getString(1) : "";
+      }
+    }
+  }
+
+  private static Map<String, Float> toFloatStatus(Map<String, Double> status) {
+    if (status == null || status.isEmpty()) {
+      return Map.of();
+    }
+    var converted = new TreeMap<String, Float>();
+    status.forEach((key, value) -> converted.put(key, value.floatValue()));
+    return Map.copyOf(converted);
+  }
+
+  private static void writeTitleStatus(PacketWriter writer, Map<String, Double> status) {
+    Map<String, Double> safe = status == null ? Map.of() : status;
+    writer.fieldTag("Status").fieldTag("associative_array").u32((long) safe.size());
+    new TreeMap<>(safe)
+        .forEach(
+            (key, value) -> writer.bytes(RoleListBuilder.wstr(key)).f32(value.floatValue()));
   }
 
   public static Map<String, Object> enrichDynamicInfo(
@@ -232,16 +394,21 @@ public final class RoleSnapshotProjector {
   }
 
   private static boolean hasRelation(Database db, String tableName) {
+    try (Connection connection = db.open()) {
+      return hasRelation(connection, tableName);
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Check optional snapshot relation failed: " + tableName, failure);
+    }
+  }
+
+  private static boolean hasRelation(Connection connection, String tableName) throws SQLException {
     String sql =
         "SELECT 1 FROM sqlite_schema WHERE name=? COLLATE NOCASE AND type IN ('table','view')";
-    try (Connection connection = db.open();
-        PreparedStatement query = connection.prepareStatement(sql)) {
+    try (PreparedStatement query = connection.prepareStatement(sql)) {
       query.setString(1, tableName);
       try (ResultSet rows = query.executeQuery()) {
         return rows.next();
       }
-    } catch (SQLException failure) {
-      throw new IllegalStateException("Check optional snapshot relation failed: " + tableName, failure);
     }
   }
 }
