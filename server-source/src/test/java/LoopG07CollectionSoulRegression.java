@@ -1,0 +1,425 @@
+// 【模块职责】验证 Loop G07 卡片收藏升星/卡组、装备图鉴/里程碑、被动属性缓存失效与灵魂库容量/槽位/事务回滚。
+// 【上下游】独立临时 SQLite 与合成 SDB XML 目录回归入口，不触碰生产库；全绿打印 PASS 摘要。
+// 【线程模型与不变量】单线程按域验证；严禁扣卡不升星、重复领奖、缓存脏读、灵魂越界或回滚资产丢失。
+// 【安全修改指南（供人类与轻量 AI 阅读）】变更 G07 业务时同步扩展正反例；运行前先执行 python3 server-source/build.py。
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.Statement;
+import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.util.List;
+import java.util.Map;
+import org.jfzr.balance.SoloBalance;
+import org.jfzr.data.Database;
+import org.jfzr.feature.CardDeckSupport;
+import org.jfzr.feature.CollectionPassiveService;
+import org.jfzr.feature.CollectionPassiveService.Category;
+import org.jfzr.feature.EquipmentCollectionSupport;
+import org.jfzr.feature.EquipmentCollectionSupport.MilestoneRule;
+import org.jfzr.feature.Phase9Endgame;
+import org.jfzr.feature.Phase9GameplayRouter;
+import org.jfzr.feature.Phase9WireCardCollection;
+import org.jfzr.feature.Phase9WireEquipmentCollections;
+import org.jfzr.feature.Phase9WireSoulInventory;
+import org.jfzr.protocol.FrameCodec;
+import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketWriter;
+import org.jfzr.protocol.Phase9Wire;
+
+public final class LoopG07CollectionSoulRegression {
+  @FunctionalInterface
+  private interface Action {
+    void run() throws Exception;
+  }
+
+  private static int assertions;
+
+  private static void check(boolean ok, String msg) {
+    if (!ok) {
+      throw new AssertionError("FAIL: " + msg);
+    }
+    assertions++;
+  }
+
+  private static void rejects(Action action, String msg) {
+    try {
+      action.run();
+    } catch (IllegalArgumentException | IllegalStateException | java.sql.SQLException expected) {
+      assertions++;
+      return;
+    } catch (Exception unexpected) {
+      throw new AssertionError("Unexpected exception for " + msg + ": " + unexpected, unexpected);
+    }
+    throw new AssertionError("Should reject: " + msg);
+  }
+
+  private static long scalar(Database db, String sql) throws Exception {
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement();
+        var rs = st.executeQuery(sql)) {
+      check(rs.next(), "missing row for " + sql);
+      return rs.getLong(1);
+    }
+  }
+
+  private static void execSql(Database db, String sql) throws Exception {
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement()) {
+      st.execute(sql);
+    }
+  }
+
+  private static Packet wirePacket(int op, Object... fields) {
+    var shape =
+        Phase9Wire.shapes().stream()
+            .filter(s -> s.opcode() == op)
+            .findFirst()
+            .orElseThrow();
+    byte[] payload = Phase9Wire.encode(new Phase9Wire.Request(shape, List.of(fields)));
+    byte[] current = java.util.Arrays.copyOf(payload, payload.length + 3);
+    int crc = 0;
+    var header =
+        new PacketWriter()
+            .u16(FrameCodec.HEADER_LEN + current.length)
+            .u16(FrameCodec.HASH_NETSTREAM)
+            .u16(op);
+    for (byte v : header.bytes(payload).u8(0).toByteArray()) {
+      crc ^= (v & 255) << 8;
+      for (int i = 0; i < 8; i++) {
+        crc = ((crc << 1) ^ ((crc & 32768) != 0 ? 0x8005 : 0)) & 65535;
+      }
+    }
+    current[current.length - 2] = (byte) (crc >>> 8);
+    current[current.length - 1] = (byte) crc;
+    return new Packet(op, current);
+  }
+
+  public static void main(String[] args) throws Exception {
+    Path tmpDir = Files.createTempDirectory("loop-g07-reg-");
+    try {
+      Path resRoot = prepareStaticResources(tmpDir.resolve("res"));
+      String dbPath = tmpDir.resolve("g07.db").toString();
+      try (Database db = new Database(dbPath, new SoloBalance(true, 0, 0, 0, 1, 150, 0))) {
+        seedSchema(db);
+        testCardCollectionAndDeck(db, resRoot.toString());
+        testEquipmentCollectionsAndMilestones(db, resRoot.toString());
+        testPassiveCacheAndInvalidation(db, resRoot.toString());
+        testSoulInventoryCapacitySlotsAndRollback(db, resRoot.toString());
+      }
+      System.out.println("PASS LoopG07CollectionSoulRegression assertions=" + assertions);
+    } finally {
+      try (var stream = Files.walk(tmpDir)) {
+        stream.sorted((a, b) -> b.compareTo(a)).forEach(p -> p.toFile().delete());
+      }
+    }
+  }
+
+  private static Path prepareStaticResources(Path root) throws Exception {
+    Path dbDir = Files.createDirectories(root.resolve("Common/Database"));
+    Files.writeString(
+        dbDir.resolve("PetCollectionInfo_CN.xml"),
+        """
+        <allm><Collections>
+          <item><Id value="PetSet1"/><TargetItemIds><item value="Item_Pet_1"/></TargetItemIds>
+            <RewardStatus><item><key value="AttackPower"/><value value="10.0"/></item></RewardStatus>
+          </item>
+          <item><Id value="PetSet2"/><TargetItemIds><item value="Item_Pet_2"/></TargetItemIds>
+            <RewardStatus><item><key value="AttackPower"/><value value="15.0"/></item>
+              <item><key value="CritRate"/><value value="2.5"/></item></RewardStatus>
+          </item>
+          <item><Id value="PetSet3"/><TargetItemIds><item value="Item_Pet_3"/></TargetItemIds>
+            <RewardStatus><item><key value="MaxHp"/><value value="200.0"/></item></RewardStatus>
+          </item>
+          <item><Id value="PetSet4"/><TargetItemIds><item value="Item_Pet_4"/></TargetItemIds>
+            <RewardStatus><item><key value="Defense"/><value value="30.0"/></item></RewardStatus>
+          </item>
+        </Collections></allm>
+        """);
+    Files.writeString(
+        dbDir.resolve("CardCollectionInfo_CN.xml"),
+        """
+        <allm><Collections>
+          <item><Id value="Card_Alpha"/>
+            <RewardStatus><item><key value="AttackPower"/><value value="12.0"/></item></RewardStatus>
+          </item>
+          <item><Id value="Card_Beta"/>
+            <RewardStatus><item><key value="CritRate"/><value value="3.0"/></item></RewardStatus>
+          </item>
+        </Collections></allm>
+        """);
+    return root;
+  }
+
+  private static void seedSchema(Database db) throws Exception {
+    execSql(
+        db,
+        "CREATE TABLE account (id INTEGER PRIMARY KEY, login TEXT UNIQUE NOT NULL)");
+    execSql(
+        db,
+        "CREATE TABLE game_character (id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL,"
+            + " name TEXT UNIQUE NOT NULL, level INTEGER NOT NULL DEFAULT 60,"
+            + " gold INTEGER NOT NULL DEFAULT 50000)");
+    execSql(
+        db,
+        "CREATE TABLE character_inventory (id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            + " character_id INTEGER NOT NULL, item_id TEXT NOT NULL,"
+            + " stack_count INTEGER NOT NULL DEFAULT 1, slot_index INTEGER DEFAULT 0,"
+            + " tab INTEGER DEFAULT 1, equipped INTEGER DEFAULT 0)");
+    execSql(
+        db,
+        "CREATE TABLE p4_account_collection (account_id INTEGER NOT NULL,"
+            + " category TEXT NOT NULL, collection_id TEXT NOT NULL,"
+            + " PRIMARY KEY(account_id,category,collection_id))");
+    execSql(
+        db,
+        "CREATE TABLE account_login_card (account_id INTEGER NOT NULL, card_id TEXT NOT NULL,"
+            + " count INTEGER NOT NULL DEFAULT 0, level INTEGER NOT NULL DEFAULT 0,"
+            + " win_count INTEGER NOT NULL DEFAULT 0, draw_count INTEGER NOT NULL DEFAULT 0,"
+            + " lose_count INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(account_id,card_id))");
+    execSql(
+        db,
+        "CREATE TABLE account_login_redraw_card (account_id INTEGER NOT NULL,"
+            + " oid_card INTEGER NOT NULL, card_hash INTEGER NOT NULL, expiration_time TEXT,"
+            + " redraw_count INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(account_id,oid_card))");
+    execSql(db, "CREATE TABLE RandomCardInfo (Id TEXT, Grade TEXT)");
+    execSql(db, "CREATE TABLE SoulInfo (Id TEXT, Grade TEXT)");
+    execSql(
+        db,
+        "CREATE TABLE ItemInfo (row_id INTEGER PRIMARY KEY, Id TEXT, Grade TEXT,"
+            + " UsableInfo_Params_key TEXT, UsableInfo_Params_value TEXT)");
+    Phase9Endgame.install(db);
+    execSql(db, "INSERT INTO account VALUES (1,'alice'),(2,'bob')");
+    execSql(db, "INSERT INTO game_character VALUES (101,1,'HeroA',60,50000),(102,2,'HeroB',60,50000)");
+    execSql(db, "INSERT INTO RandomCardInfo VALUES ('Card_Alpha','LOW'),('Card_Beta','RARE')");
+    execSql(db, "INSERT INTO SoulInfo VALUES ('Soul_Fire','MIDDLE'),('Soul_Ice','RARE')");
+    execSql(
+        db,
+        "INSERT INTO ItemInfo(Id,Grade,UsableInfo_Params_key,UsableInfo_Params_value) VALUES"
+            + " ('Item_Soul_Fire','MIDDLE','SoulId','Soul_Fire'),"
+            + " ('Crest_Item_A','MIDDLE','CrestId','Crest_A')");
+    execSql(
+        db,
+        "INSERT INTO character_inventory(character_id,item_id,stack_count,slot_index,tab) VALUES"
+            + " (101,'Item_Pet_1',1,10,1),(101,'Item_Pet_2',1,11,1),(101,'Item_Pet_3',1,12,1),"
+            + " (101,'Crest_Item_A',2,20,1),(101,'Item_Soul_Fire',5,21,1)");
+  }
+
+  private static void testCardCollectionAndDeck(Database db, String root) throws Exception {
+    Phase9WireCardCollection.collectCards(db, 1L, "Card_Alpha", 4, root);
+    Phase9WireCardCollection.collectCards(db, 1L, "Card_Alpha", 2, root);
+    check(scalar(db, "SELECT count FROM account_login_card WHERE account_id=1 AND card_id='Card_Alpha'") == 6,
+        "card count accumulated");
+
+    Phase9WireCardCollection.equipDeckSlot(db, 1L, 0, "Card_Alpha", root, 1000L);
+    rejects(() -> Phase9WireCardCollection.equipDeckSlot(db, 1L, 1, "Card_Alpha", root, 1001L),
+        "duplicate card in second deck slot");
+    rejects(() -> Phase9WireCardCollection.equipDeckSlot(db, 1L, 5, "Card_Alpha", root, 1001L),
+        "out-of-bounds deck slot");
+    rejects(() -> Phase9WireCardCollection.equipDeckSlot(db, 1L, 1, "Card_Beta", root, 1001L),
+        "equip unowned card");
+
+    // Star synthesis: level 0 -> 1 consumes 1, leaves 5
+    Phase9WireCardCollection.upgradeCardStar(db, 1L, "Card_Alpha", 1, root);
+    check(scalar(db, "SELECT count FROM account_login_card WHERE account_id=1 AND card_id='Card_Alpha'") == 5
+            && scalar(db, "SELECT level FROM account_login_card WHERE account_id=1 AND card_id='Card_Alpha'") == 1,
+        "star upgrade 0->1 atomic");
+    // Wrong cost (need 2 for 1->2)
+    rejects(() -> Phase9WireCardCollection.upgradeCardStar(db, 1L, "Card_Alpha", 1, root),
+        "wrong consume count for level 1->2");
+
+    // Atomic rollback test: fail deck summary refresh mid-transaction -> neither count nor level changes
+    execSql(
+        db,
+        "CREATE TRIGGER abort_deck_summary BEFORE INSERT ON p9_card_deck_summary"
+            + " BEGIN SELECT RAISE(ABORT,'simulated summary failure'); END");
+    rejects(() -> Phase9WireCardCollection.upgradeCardStar(db, 1L, "Card_Alpha", 2, root),
+        "star upgrade rollback on summary failure");
+    execSql(db, "DROP TRIGGER abort_deck_summary");
+    check(scalar(db, "SELECT count FROM account_login_card WHERE account_id=1 AND card_id='Card_Alpha'") == 5
+            && scalar(db, "SELECT level FROM account_login_card WHERE account_id=1 AND card_id='Card_Alpha'") == 1,
+        "card count and star level fully rolled back");
+
+    // Retry succeeds: level 1 -> 2 consumes 2, leaves 3
+    Phase9WireCardCollection.upgradeCardStar(db, 1L, "Card_Alpha", 2, root);
+    check(scalar(db, "SELECT count FROM account_login_card WHERE account_id=1 AND card_id='Card_Alpha'") == 3
+            && scalar(db, "SELECT level FROM account_login_card WHERE account_id=1 AND card_id='Card_Alpha'") == 2,
+        "star upgrade 1->2 succeeded after trigger removal");
+
+    // Battle outcome stats
+    Phase9WireCardCollection.recordBattleOutcome(db, 1L, "Card_Alpha", CardDeckSupport.BattleOutcome.WIN, root);
+    Phase9WireCardCollection.recordBattleOutcome(db, 1L, "Card_Alpha", CardDeckSupport.BattleOutcome.DRAW, root);
+    Phase9WireCardCollection.recordBattleOutcome(db, 1L, "Card_Alpha", CardDeckSupport.BattleOutcome.LOSS, root);
+    rejects(() -> Phase9WireCardCollection.recordBattleOutcome(db, 1L, "Card_Beta", CardDeckSupport.BattleOutcome.WIN, root),
+        "battle outcome on unowned card");
+
+    var summary = Phase9WireCardCollection.deckSummary(db, 1L);
+    check(summary.equippedCount() == 1 && summary.totalStarLevel() == 2
+            && summary.totalWins() == 1 && summary.totalDraws() == 1 && summary.totalLosses() == 1
+            && Double.valueOf(12.0).equals(summary.staticPassiveStats().get("AttackPower")),
+        "deck summary persisted accurately");
+
+    // Equipped card cannot have its last copy disassembled via 0x9510
+    var clock = Clock.fixed(Instant.ofEpochSecond(1_720_000_000L), ZoneOffset.UTC);
+    var game = new Phase9Endgame(db, 101L, root, clock);
+    Packet failDisassemble = Phase9GameplayRouter.dispatch(game, wirePacket(0x9510, "Card_Alpha", 3), null, 1, 1L);
+    check(failDisassemble.body()[0] == 1, "cannot disassemble last copy of equipped card");
+
+    Phase9WireCardCollection.unequipDeckSlot(db, 1L, 0, root);
+    rejects(() -> Phase9WireCardCollection.unequipDeckSlot(db, 1L, 0, root), "unequip empty slot");
+    check(Phase9WireCardCollection.deckSummary(db, 1L).equippedCount() == 0, "deck summary cleared after unequip");
+  }
+
+  private static void testEquipmentCollectionsAndMilestones(Database db, String root) throws Exception {
+    var m50 = new MilestoneRule("PET_50", 50, "P9_Essence", 10);
+    var m75 = new MilestoneRule("PET_75", 75, "P9_Essence", 20);
+
+    // Unknown entry and missing item rejected
+    rejects(() -> Phase9WireEquipmentCollections.registerEntry(db, root, 101L, Category.PET, "NoSuchPet"),
+        "unknown collection entry");
+    rejects(() -> Phase9WireEquipmentCollections.registerEntry(db, root, 101L, Category.PET, "PetSet4"),
+        "missing required target item");
+
+    // Register 1/4 = 25%
+    Phase9WireEquipmentCollections.registerEntry(db, root, 101L, Category.PET, "PetSet1");
+    rejects(() -> Phase9WireEquipmentCollections.registerEntry(db, root, 101L, Category.PET, "PetSet1"),
+        "duplicate collection registration");
+    var p1 = Phase9WireEquipmentCollections.categoryProgress(db, root, 1L, Category.PET);
+    check(p1.unlockedCount() == 1 && p1.totalCount() == 4 && p1.percentage() == 25.0, "progress 25%");
+    rejects(() -> Phase9WireEquipmentCollections.claimMilestone(db, root, 101L, Category.PET, m50, 1000L),
+        "milestone below threshold");
+
+    // Register 2/4 = 50% with combined atomic milestone payout rollback check
+    execSql(
+        db,
+        "CREATE TRIGGER abort_milestone_goods BEFORE INSERT ON p9_goods"
+            + " BEGIN SELECT RAISE(ABORT,'simulated payout failure'); END");
+    rejects(
+        () -> Phase9WireEquipmentCollections.registerEntryAndClaimMilestones(
+            db, root, 101L, Category.PET, "PetSet2", List.of(m50), 1000L),
+        "combined register + milestone rollback on payout failure");
+    execSql(db, "DROP TRIGGER abort_milestone_goods");
+    check(scalar(db, "SELECT count(*) FROM p4_account_collection WHERE account_id=1 AND collection_id='PetSet2'") == 0
+            && scalar(db, "SELECT count(*) FROM p9_goods WHERE owner=101 AND item='P9_Essence'") == 0,
+        "registration and milestone reward rolled back together");
+
+    // Retry succeeds atomically
+    List<String> granted =
+        Phase9WireEquipmentCollections.registerEntryAndClaimMilestones(
+            db, root, 101L, Category.PET, "PetSet2", List.of(m50, m75), 1000L);
+    check(granted.equals(List.of("PET_50")), "50% milestone granted once");
+    check(scalar(db, "SELECT n FROM p9_goods WHERE owner=101 AND item='P9_Essence'") == 10,
+        "milestone reward credited");
+    rejects(() -> Phase9WireEquipmentCollections.claimMilestone(db, root, 101L, Category.PET, m50, 1001L),
+        "duplicate milestone claim rejected");
+
+    // Non-authoritative 0x5B01 duplicate crest registration rejected
+    var clock = Clock.fixed(Instant.ofEpochSecond(1_720_000_000L), ZoneOffset.UTC);
+    var game = new Phase9Endgame(db, 101L, root, clock);
+    Packet firstCrest = Phase9GameplayRouter.dispatch(game, wirePacket(0x5B01, 20), null, 1, 1L);
+    Packet dupCrest = Phase9GameplayRouter.dispatch(game, wirePacket(0x5B01, 20), null, 1, 2L);
+    check(firstCrest.body()[0] == 0 && dupCrest.body()[0] == 1, "fallback crest rejects duplicate");
+  }
+
+  private static void testPassiveCacheAndInvalidation(Database db, String root) throws Exception {
+    CollectionPassiveService.invalidateAll();
+    long missBefore = CollectionPassiveService.cacheMisses();
+    long hitBefore = CollectionPassiveService.cacheHits();
+
+    Map<String, Double> b1 = CollectionPassiveService.bonuses(db, root, 101L);
+    check(Double.valueOf(25.0).equals(b1.get("AttackPower"))
+            && Double.valueOf(2.5).equals(b1.get("CritRate")),
+        "initial aggregated pet passive stats");
+    check(CollectionPassiveService.cacheMisses() == missBefore + 1, "first read is cache miss");
+
+    Map<String, Double> b2 = CollectionPassiveService.bonuses(db, root, 101L);
+    check(b2.equals(b1) && CollectionPassiveService.cacheHits() == hitBefore + 1,
+        "second read is cache hit");
+
+    // Equip card with static bonus -> invalidates cache and reflects updated sum
+    Phase9WireCardCollection.equipDeckSlot(db, 1L, 0, "Card_Alpha", root, 2000L);
+    Map<String, Double> b3 = CollectionPassiveService.bonuses(db, root, 101L);
+    check(Double.valueOf(37.0).equals(b3.get("AttackPower")),
+        "card deck static bonus merged after cache invalidation");
+
+    // Unequip card -> invalidates cache and removes card bonus
+    Phase9WireCardCollection.unequipDeckSlot(db, 1L, 0, root);
+    Map<String, Double> b4 = CollectionPassiveService.bonuses(db, root, 101L);
+    check(Double.valueOf(25.0).equals(b4.get("AttackPower")),
+        "card bonus removed after unequip invalidation");
+
+    // Register PetSet3 via service -> invalidates cache and adds MaxHp=200
+    Phase9WireEquipmentCollections.registerEntry(db, root, 101L, Category.PET, "PetSet3");
+    Map<String, Double> b5 = CollectionPassiveService.bonuses(db, root, 101L);
+    check(Double.valueOf(200.0).equals(b5.get("MaxHp")), "new collection entry reflected immediately");
+
+    // Direct SQL write to p4_account_collection (simulating external writer) -> fingerprint detects change
+    execSql(db, "INSERT INTO p4_account_collection VALUES (1,'PET','PetSet4')");
+    Map<String, Double> b6 = CollectionPassiveService.bonuses(db, root, 101L);
+    check(Double.valueOf(30.0).equals(b6.get("Defense")),
+        "direct DB mutation auto-detected without stale cache");
+    check(CollectionPassiveService.bonuses(db, root, 102L).isEmpty(), "cross-account cache isolation");
+  }
+
+  private static void testSoulInventoryCapacitySlotsAndRollback(Database db, String root)
+      throws Exception {
+    long s0 = Phase9WireSoulInventory.storeSoulAtSlot(db, 101L, "Soul_Fire", 0, true, 0);
+    long s1 = Phase9WireSoulInventory.storeSoulAtSlot(db, 101L, "Soul_Ice", 1, true, 1);
+    long s2 = Phase9WireSoulInventory.storeSoulAtSlot(db, 101L, "Soul_Fire", 0, false, 2);
+
+    // Slot move & swap + bounds/duplicate rejection
+    Phase9WireSoulInventory.moveOrSwapSlot(db, 101L, 0, 5);
+    check(Phase9WireSoulInventory.listSlots(db, 101L).get(5).equals(s0)
+            && !Phase9WireSoulInventory.listSlots(db, 101L).containsKey(0),
+        "move soul to empty slot");
+    Phase9WireSoulInventory.moveOrSwapSlot(db, 101L, 5, 1);
+    var slots = Phase9WireSoulInventory.listSlots(db, 101L);
+    check(slots.get(1).equals(s0) && slots.get(5).equals(s1), "swap two occupied soul slots");
+    rejects(() -> Phase9WireSoulInventory.moveOrSwapSlot(db, 101L, 1, 1), "self move");
+    rejects(() -> Phase9WireSoulInventory.moveOrSwapSlot(db, 101L, 0, 3), "move from empty slot");
+    rejects(() -> Phase9WireSoulInventory.moveOrSwapSlot(db, 101L, -1, 3), "negative slot");
+    rejects(() -> Phase9WireSoulInventory.moveOrSwapSlot(db, 101L, 1, 256), "slot >= 256");
+
+    // Equip / unequip & duplicate rejection
+    rejects(() -> Phase9WireSoulInventory.equipSoul(db, 101L, s2), "equip unidentified soul");
+    Phase9WireSoulInventory.equipSoul(db, 101L, s0);
+    rejects(() -> Phase9WireSoulInventory.equipSoul(db, 101L, s0), "duplicate equip");
+    rejects(() -> Phase9WireSoulInventory.disassembleSouls(db, 101L, List.of(s0)), "disassemble equipped soul");
+    Phase9WireSoulInventory.equipSoul(db, 101L, s1);
+    check(scalar(db, "SELECT equipped FROM p9_souls WHERE oid=" + s0) == 0
+            && scalar(db, "SELECT equipped FROM p9_souls WHERE oid=" + s1) == 1,
+        "equipping second soul unequips first");
+    Phase9WireSoulInventory.unequipSoul(db, 101L, s1);
+    rejects(() -> Phase9WireSoulInventory.unequipSoul(db, 101L, s1), "duplicate unequip");
+
+    // Disassemble validation & rollback
+    rejects(() -> Phase9WireSoulInventory.disassembleSouls(db, 101L, List.of(s0, s0)), "duplicate oid in batch");
+    execSql(
+        db,
+        "CREATE TRIGGER abort_soul_essence BEFORE UPDATE ON p9_goods"
+            + " BEGIN SELECT RAISE(ABORT,'simulated essence failure'); END");
+    rejects(() -> Phase9WireSoulInventory.disassembleSouls(db, 101L, List.of(s0, s1)),
+        "disassemble rollback on essence credit failure");
+    execSql(db, "DROP TRIGGER abort_soul_essence");
+    check(scalar(db, "SELECT count(*) FROM p9_souls WHERE owner=101") == 3
+            && Phase9WireSoulInventory.listSlots(db, 101L).size() == 3,
+        "zero soul loss or slot drift on rollback");
+
+    long essenceBefore = scalar(db, "SELECT n FROM p9_goods WHERE owner=101 AND item='P9_Essence'");
+    check(Phase9WireSoulInventory.disassembleSouls(db, 101L, List.of(s0, s1)) == 2, "disassemble 2 souls");
+    check(scalar(db, "SELECT n FROM p9_goods WHERE owner=101 AND item='P9_Essence'") == essenceBefore + 2
+            && scalar(db, "SELECT count(*) FROM p9_souls WHERE owner=101") == 1
+            && Phase9WireSoulInventory.listSlots(db, 101L).size() == 1,
+        "disassemble deleted souls, freed slots, credited essence");
+
+    // Capacity limit 256 check on character 102
+    for (int slot = 0; slot < Phase9WireSoulInventory.MAX_SOUL_CAPACITY; slot++) {
+      Phase9WireSoulInventory.storeSoulAtSlot(db, 102L, "Soul_Fire", 0, false, slot);
+    }
+    check(scalar(db, "SELECT count(*) FROM p9_souls WHERE owner=102") == 256, "filled to 256 capacity");
+    rejects(() -> Phase9WireSoulInventory.storeSoulAtSlot(db, 102L, "Soul_Fire", 0, false, 0),
+        "257th soul rejected at capacity");
+  }
+}

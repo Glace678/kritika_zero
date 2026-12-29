@@ -8,13 +8,69 @@ import static org.jfzr.feature.Phase9Endgame.*;
 
 import java.sql.*;
 import java.util.*;
+import org.jfzr.data.Database;
 import org.jfzr.protocol.*;
 
-final class Phase9WireCardCollection {
+public final class Phase9WireCardCollection {
   private Phase9WireCardCollection() {}
 
+  public static void collectCards(
+      Database db, long acct, String key, int n, String resourceRoot) throws SQLException {
+    require(db != null && acct > 0 && key != null && !key.isBlank());
+    try (Connection connection = db.open();
+        WriteTxn tx = new WriteTxn(connection)) {
+      mint(connection, acct, key, n);
+      CardDeckSupport.refreshSummaryIfPresent(connection, acct, resourceRoot);
+      tx.commit();
+    }
+    CollectionPassiveService.invalidateAccount(acct);
+  }
+
+  public static void upgradeCardStar(
+      Database db, long acct, String cardId, int consumeCount, String resourceRoot)
+      throws SQLException {
+    require(db != null);
+    try (Connection connection = db.open();
+        WriteTxn tx = new WriteTxn(connection)) {
+      CardDeckSupport.upgradeStarInTxn(connection, acct, cardId, consumeCount, resourceRoot);
+      tx.commit();
+    }
+    CollectionPassiveService.invalidateAccount(acct);
+  }
+
+  public static void equipDeckSlot(
+      Database db, long acct, int slotIndex, String cardId, String resourceRoot, long nowSec)
+      throws SQLException {
+    CardDeckSupport.equipSlot(db, acct, slotIndex, cardId, resourceRoot, nowSec);
+  }
+
+  public static void unequipDeckSlot(Database db, long acct, int slotIndex, String resourceRoot)
+      throws SQLException {
+    CardDeckSupport.unequipSlot(db, acct, slotIndex, resourceRoot);
+  }
+
+  public static void recordBattleOutcome(
+      Database db,
+      long acct,
+      String cardId,
+      CardDeckSupport.BattleOutcome outcome,
+      String resourceRoot)
+      throws SQLException {
+    CardDeckSupport.recordBattleOutcome(db, acct, cardId, outcome, resourceRoot);
+  }
+
+  public static List<CardDeckSupport.DeckSlot> listDeckSlots(Database db, long acct)
+      throws SQLException {
+    return CardDeckSupport.listDeckSlots(db, acct);
+  }
+
+  public static CardDeckSupport.DeckSummary deckSummary(Database db, long acct)
+      throws SQLException {
+    return CardDeckSupport.readDeckSummary(db, acct);
+  }
+
   static void mint(Connection connection, long acct, String key, int n) throws SQLException {
-    require(n >= 1 && n <= 999);
+    require(acct > 0 && key != null && !key.isBlank() && n >= 1 && n <= 999);
     exec(
         connection,
         "INSERT INTO account_login_card(account_id,card_id,count) VALUES(?,?,?)"
@@ -27,33 +83,28 @@ final class Phase9WireCardCollection {
   static int spendDuplicateCards(
       Phase9Expansion ctx, Connection connection, Phase9Wire.Request request, long acct, int op)
       throws Exception {
+    String cardId = request.text(0);
     int n = request.i(1);
-    require(n > 0 && n <= 999);
+    require(acct > 0 && cardId != null && !cardId.isBlank() && n > 0 && n <= 999);
     if (op == 0x544F) {
-      require(
-          exec(
-                  connection,
-                  "UPDATE account_login_card SET count=count-?,level=level+1 WHERE account_id=?"
-                      + " AND card_id=? AND count>? AND level<15 AND level+1=?",
-                  n,
-                  acct,
-                  request.text(0),
-                  n,
-                  n)
-              == 1);
+      CardDeckSupport.upgradeStarInTxn(connection, acct, cardId, n, ctx.game.root);
     } else {
+      boolean equipped = CardDeckSupport.isEquipped(connection, acct, cardId);
+      String guard = equipped ? " AND count>?" : " AND count>=?";
       require(
           exec(
                   connection,
                   "UPDATE account_login_card SET count=count-? WHERE account_id=? AND card_id=?"
-                      + " AND count>=?",
+                      + guard,
                   n,
                   acct,
-                  request.text(0),
+                  cardId,
                   n)
               == 1);
       ctx.add(connection, "points", n);
+      CardDeckSupport.refreshSummaryIfPresent(connection, acct, ctx.game.root);
     }
+    CollectionPassiveService.invalidateAccount(acct);
     return n;
   }
 
@@ -88,6 +139,7 @@ final class Phase9WireCardCollection {
         acct,
         grade);
     ctx.add(connection, "points", total);
+    CollectionPassiveService.invalidateAccount(acct);
     return total;
   }
 
@@ -101,6 +153,7 @@ final class Phase9WireCardCollection {
     if (op == 0x4FBB) {
       String card = ctx.take(connection, request.i(0), 1, request.i(1), "Card_*");
       mint(connection, acct, card, request.i(1));
+      CollectionPassiveService.invalidateAccount(acct);
       return request.i(1);
     }
     if (op == 0x7151 || op == 0x135B) {
@@ -117,6 +170,7 @@ final class Phase9WireCardCollection {
       }
 
       mint(connection, acct, id, n);
+      CollectionPassiveService.invalidateAccount(acct);
       return n;
     }
     if (op == 0xF3B8 || op == 0x1CDC) {
@@ -190,6 +244,7 @@ final class Phase9WireCardCollection {
               == 1);
       mint(connection, acct, entry.getValue(), 1);
     }
+    CollectionPassiveService.invalidateAccount(acct);
     return ids.size();
   }
 }

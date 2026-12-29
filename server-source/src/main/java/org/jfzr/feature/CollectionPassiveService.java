@@ -64,6 +64,8 @@ public final class CollectionPassiveService {
   }
 
   private static final Map<Path, Map<String, Entry>> CATALOG_CACHE = new ConcurrentHashMap<>();
+  private static final Map<Path, Map<String, Map<String, Double>>> CARD_CATALOG_CACHE =
+      new ConcurrentHashMap<>();
 
   private CollectionPassiveService() {}
 
@@ -74,6 +76,35 @@ public final class CollectionPassiveService {
 
     Path key = Path.of(resourceRoot).toAbsolutePath().normalize();
     return CATALOG_CACHE.computeIfAbsent(key, CollectionPassiveService::loadCatalog);
+  }
+
+  public static Map<String, Map<String, Double>> cardCatalog(String resourceRoot) {
+    if (resourceRoot == null || resourceRoot.isBlank()) {
+      return Map.of();
+    }
+
+    Path key = Path.of(resourceRoot).toAbsolutePath().normalize();
+    return CARD_CATALOG_CACHE.computeIfAbsent(key, CollectionPassiveService::loadCardCatalog);
+  }
+
+  public static void invalidateAccount(long accountId) {
+    CollectionPassiveCache.invalidateAccount(accountId);
+  }
+
+  static void invalidateForCharacter(Connection connection, long characterId) throws SQLException {
+    CollectionPassiveCache.invalidateForCharacter(connection, characterId);
+  }
+
+  public static void invalidateAll() {
+    CollectionPassiveCache.invalidateAll();
+  }
+
+  public static long cacheHits() {
+    return CollectionPassiveCache.hits();
+  }
+
+  public static long cacheMisses() {
+    return CollectionPassiveCache.misses();
   }
 
   private static void appendCollectionStatus(Element item, Map<String, Double> status) {
@@ -194,6 +225,43 @@ public final class CollectionPassiveService {
     return dbf;
   }
 
+  private static Map<String, Map<String, Double>> loadCardCatalog(Path root) {
+    Path xmlPath = root.resolve("Common/Database/CardCollectionInfo_CN.xml");
+    if (!Files.isRegularFile(xmlPath)) {
+      return Map.of();
+    }
+    Map<String, Map<String, Double>> out = new LinkedHashMap<>();
+    try {
+      String text = readCollectionXml(xmlPath);
+      var doc = definitionReader().newDocumentBuilder().parse(new InputSource(new StringReader(text)));
+      var collections = doc.getElementsByTagName("Collections");
+      for (int i = 0; i < collections.getLength(); i++) {
+        readCardCollectionItems(collections.item(i), out);
+      }
+    } catch (Exception ex) {
+      log.warn("[collection] failed reading {}: {}", xmlPath.getFileName(), ex.getMessage());
+      return Map.of();
+    }
+    return Collections.unmodifiableMap(out);
+  }
+
+  private static void readCardCollectionItems(Node parent, Map<String, Map<String, Double>> out) {
+    for (Node child = parent.getFirstChild(); child != null; child = child.getNextSibling()) {
+      if (!(child instanceof Element item) || !"item".equals(item.getTagName())) {
+        continue;
+      }
+      String id = childAttr(item, "Id");
+      if (id == null || id.isBlank()) {
+        continue;
+      }
+      Map<String, Double> status = new LinkedHashMap<>();
+      appendCollectionStatus(item, status);
+      if (!status.isEmpty()) {
+        out.put(id, Map.copyOf(status));
+      }
+    }
+  }
+
   private static Map<String, Entry> loadCatalog(Path root) {
     Path dbDir = root.resolve("Common/Database");
     Map<String, Entry> out = new LinkedHashMap<>();
@@ -259,6 +327,9 @@ public final class CollectionPassiveService {
       ps.setString(3, collectionId);
       int changed = ps.executeUpdate();
       tx.commit();
+      if (changed > 0) {
+        invalidateAccount(accountId);
+      }
       return changed > 0;
     } catch (SQLException ex) {
       throw new IllegalStateException("Unlock collection failed: " + key, ex);
@@ -300,7 +371,7 @@ public final class CollectionPassiveService {
       return Map.of();
     }
 
-    return bonusesForKeys(resourceRoot, unlockedForCharacter(db, characterId));
+    return CollectionPassiveCache.resolveBonuses(db, resourceRoot, characterId);
   }
 
   static Map<String, Double> bonusesForKeys(String resourceRoot, List<String> unlocked) {

@@ -8,25 +8,69 @@ import static org.jfzr.feature.Phase9Endgame.*;
 
 import java.sql.*;
 import java.util.*;
+import org.jfzr.data.Database;
 import org.jfzr.protocol.*;
 
-final class Phase9WireEquipmentCollections {
+public final class Phase9WireEquipmentCollections {
   private Phase9WireEquipmentCollections() {}
+
+  public static void registerEntry(
+      Database db,
+      String resourceRoot,
+      long characterId,
+      CollectionPassiveService.Category category,
+      String collectionId)
+      throws SQLException {
+    EquipmentCollectionSupport.registerEntry(db, resourceRoot, characterId, category, collectionId);
+  }
+
+  public static List<String> registerEntryAndClaimMilestones(
+      Database db,
+      String resourceRoot,
+      long characterId,
+      CollectionPassiveService.Category category,
+      String collectionId,
+      List<EquipmentCollectionSupport.MilestoneRule> milestones,
+      long nowSec)
+      throws SQLException {
+    return EquipmentCollectionSupport.registerEntryAndClaimMilestones(
+        db, resourceRoot, characterId, category, collectionId, milestones, nowSec);
+  }
+
+  public static void claimMilestone(
+      Database db,
+      String resourceRoot,
+      long characterId,
+      CollectionPassiveService.Category category,
+      EquipmentCollectionSupport.MilestoneRule rule,
+      long nowSec)
+      throws SQLException {
+    EquipmentCollectionSupport.claimMilestone(
+        db, resourceRoot, characterId, category, rule, nowSec);
+  }
+
+  public static EquipmentCollectionSupport.CategoryProgress categoryProgress(
+      Database db, String resourceRoot, long accountId, CollectionPassiveService.Category category)
+      throws SQLException {
+    return EquipmentCollectionSupport.categoryProgress(db, resourceRoot, accountId, category);
+  }
 
   static int appearance(
       Phase9Expansion ctx, Connection connection, Phase9Wire.Request request, long acct)
       throws Exception {
     switch (request.shape().opcode()) {
       case 0xE292 -> {
+        int active = request.i(0);
+        require(active == 0 || active == 1);
         require(
             exec(
                     connection,
                     "UPDATE p9_selection SET active=? WHERE owner=? AND expires>?",
-                    request.i(0),
+                    active,
                     ctx.owner,
                     ctx.now)
                 == 1);
-        return request.i(0);
+        return active;
       }
       case 0x70F6 -> {
         return exec(
@@ -36,20 +80,22 @@ final class Phase9WireEquipmentCollections {
             ctx.now);
       }
       case 0xE9F1 -> {
+        String appearanceId = request.text(0);
+        require(appearanceId != null && !appearanceId.isBlank());
         require(
             one(
                     connection,
                     "SELECT count(*) FROM p4_account_collection WHERE account_id=?"
                         + " AND collection_id=? AND category='TRANSFORM'",
                     acct,
-                    request.text(0))
+                    appearanceId)
                 > 0);
         return exec(
             connection,
             "INSERT OR REPLACE INTO p9_selection VALUES(?,?,?,0,?)",
             ctx.owner,
             request.i(1),
-            request.text(0),
+            appearanceId,
             Long.MAX_VALUE);
       }
       default -> {
@@ -90,11 +136,20 @@ final class Phase9WireEquipmentCollections {
       } else {
         item = ctx.take(connection, request.i(0), 1, 1, "*Crest*");
         ctx.data.crest = ctx.fromItem(connection, item, "CrestId");
+        require(
+            one(
+                    connection,
+                    "SELECT coalesce(sum(v),0) FROM p9_traits WHERE owner=? AND k=?",
+                    ctx.owner,
+                    "crest:" + ctx.data.crest)
+                == 0);
       }
       ctx.add(connection, "crest:" + ctx.data.crest, 1);
+      CollectionPassiveService.invalidateForCharacter(connection, ctx.owner);
       return 1;
     }
     item = request.text(op == 0x2267 ? 1 : 0);
+    require(item != null && !item.isBlank());
     require(
         one(connection, "SELECT v FROM p9_traits WHERE owner=? AND k=?", ctx.owner, "crest:" + item)
             > 0);
