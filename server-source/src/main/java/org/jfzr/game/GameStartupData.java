@@ -4,6 +4,7 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】用真实服务入口测准备时间并核对三监听就绪顺序。
 package org.jfzr.game;
 
+import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -11,6 +12,8 @@ import java.sql.SQLException;
 import java.util.LinkedHashSet;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executors;
+import org.jfzr.combat.NativeLaunchBook;
+import org.jfzr.combat.SkillBlessingBook;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 import org.jfzr.data.EquipmentMigration;
@@ -49,6 +52,13 @@ final class GameStartupData {
     }
   }
 
+  record CombatCatalog(SkillBlessingBook blessings, NativeLaunchBook launches) {}
+
+  static CombatCatalog loadCombat(Database database, Path resources) {
+    return new CombatCatalog(SkillBlessingBook.load(database, resources),
+        NativeLaunchBook.load(database, resources));
+  }
+
   static GameContext openGameData(ServerConfig config) {
     // Static stage/NPC XML and a migrated SQLite file share no mutable data.
     // Both must finish before publishing the view, creating handlers, or listening.
@@ -65,8 +75,12 @@ final class GameStartupData {
         FeatureSchema.apply(database, config.effectiveResourceRoot());
         // The quest index reads only committed migrated catalog rows. No session or listener exists yet.
         var quests = CompletableFuture.supplyAsync(() -> new QuestRuntimeDao(database, true), reader);
-        var context = stages.thenApply(view -> new GameContext(config, database, view));
-        CompletableFuture.allOf(quests, context).join();
+        // Immutable combat books read only committed static catalogs. They do not depend on
+        // session services or the stage view; overlap their loading with the remaining stages.
+        Path resources = Path.of(config.effectiveResourceRoot());
+        var combat = CompletableFuture.supplyAsync(() -> loadCombat(database, resources), reader);
+        var context = stages.thenApply(view -> new GameContext(config, database, view, combat::join));
+        CompletableFuture.allOf(quests, combat, context).join();
         var ready = context.join();
         ready.usePreloadedQuests(quests.join());
         return ready;
