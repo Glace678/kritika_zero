@@ -40,6 +40,7 @@ public final class MonsterAiScheduler implements AutoCloseable {
   private final int threadCount;
   private final Supplier<TargetSnapshot> targetSupplier;
   private final MonsterAiOutbox outbox;
+  private final long originNanos = System.nanoTime();
   private static final class Registration {
     final MonsterAiBrain brain;
 
@@ -284,18 +285,25 @@ public final class MonsterAiScheduler implements AutoCloseable {
     return event;
   }
 
+  private long monotonicNowMs() {
+    return Math.max(0L, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - originNanos));
+  }
+
   private void safeScheduledTick(ScheduledExecutorService owner) {
     if (executor != owner) {
       return;
     }
-    if (!hasLivingActor()) {
-      retireInactiveRoom(owner);
-      return;
-    }
     try {
-      tickLivingRoom(System.currentTimeMillis());
-    } catch (RuntimeException failure) {
-      log.warn("[ai] Tick failed: {}", failure.getMessage());
+      if (!hasLivingActor()) {
+        retireInactiveRoom(owner);
+        return;
+      }
+      tickLivingRoom(monotonicNowMs());
+    } catch (VirtualMachineError fatal) {
+      log.error("[ai] Fatal VM error during scheduled tick", fatal);
+      throw fatal;
+    } catch (Throwable failure) {
+      log.error("[ai] Scheduled tick failed", failure);
     }
   }
 

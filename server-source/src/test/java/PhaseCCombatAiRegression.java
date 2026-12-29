@@ -51,6 +51,7 @@ public final class PhaseCCombatAiRegression {
     verifyOrderedEvents(false);
     verifyOrderedEvents(true);
     verifyUnavailableObserver();
+    verifyBoundaryAndOutboxRecovery();
     if (args.length == 1 && "--ordinary-ai".equals(args[0])) {
       System.out.println("PASS ordinary tiered AI, lifecycle and event order: " + assertions);
       return;
@@ -132,8 +133,9 @@ public final class PhaseCCombatAiRegression {
     elite.tick(100, 50, 0, true);
     elite.tick(400, 50, 0, true);
     double beforeSpace = elite.posX();
-    elite.tick(500, 50, 0, true);
-    check(elite.posX() < beforeSpace, "elite smart spacing retreats when too close");
+    MonsterAiBrain.AiEvent retreat = elite.tick(500, 50, 0, true);
+    check(elite.posX() < beforeSpace && elite.dirX() > 0.99 && retreat != null && retreat.dirX() > 0.99,
+        "elite smart spacing retreats while facing target");
     check(elite.state() == MonsterAiBrain.State.TELEGRAPH, "elite telegraph");
     elite.tick(1250, 100, 0, true);
     check(elite.state() == MonsterAiBrain.State.ATTACK, "elite attack");
@@ -148,8 +150,11 @@ public final class PhaseCCombatAiRegression {
     check(inter != null && inter.toState() == MonsterAiBrain.State.RECOVER && boss.isCounterWindow(),
         "boss interrupt opens counter window");
     MonsterAiBrain.AiEvent enr2 = boss.applyDamage(1100, 800);
-    check(enr2 != null && enr2.toState() == MonsterAiBrain.State.ENRAGE && boss.phase() == 2,
-        "boss phase 2 enrage");
+    check(enr2 != null && enr2.toState() == MonsterAiBrain.State.ENRAGE && boss.phase() == 2
+        && !boss.isCounterWindow() && boss.comboStep() == 0, "boss phase 2 enrage");
+    MonsterAiBrain.AiEvent afterEnr = boss.tick(1450, 180, 0, true);
+    check(afterEnr != null && afterEnr.toState() == MonsterAiBrain.State.APPROACH
+        && boss.currentSkillId().isEmpty() && boss.comboStep() == 0, "boss enrage exit clears state");
     MonsterAiBrain.AiEvent enr3 = boss.applyDamage(500, 1500);
     check(enr3 != null && enr3.toState() == MonsterAiBrain.State.ENRAGE && boss.phase() == 3,
         "boss phase 3 enrage");
@@ -210,8 +215,9 @@ public final class PhaseCCombatAiRegression {
       check(!events.isEmpty() && !emitted.isEmpty(), "scheduler emits 0x66DC on transition");
       Packet announced = emitted.get(0);
       check(announced.opcode() == P12ConditionalS2cCodec.OP_ACTION_SYNC, "scheduler packet opcode 0x66DC");
-      check(P12ConditionalS2cCodec.decodeActionSync(announced.opcode(), announced.body()).serial() == 201,
-          "scheduler 0x66DC round-trip serial");
+      var decoded = P12ConditionalS2cCodec.decodeActionSync(announced.opcode(), announced.body());
+      check(decoded.serial() == 201 && Math.abs(decoded.clientAbsoluteTime() - 0.1F) < 0.001F,
+          "scheduler 0x66DC round-trip serial and small timestamp");
       scheduler.start();
       check(scheduler.isRunning(), "scheduler running");
       Thread.sleep(80L);
@@ -291,6 +297,48 @@ public final class PhaseCCombatAiRegression {
     }
     check(observed.get() == 2 && packets.equals(List.of("AGGRO", "DEAD")),
         "one optional observer failure cannot discard a captured packet or strand the next event");
+  }
+
+  private static void verifyBoundaryAndOutboxRecovery() {
+    for (double[] bad : new double[][] {{Double.NaN, 0}, {0, Double.POSITIVE_INFINITY}}) {
+      boolean rejected = false;
+      try {
+        new MonsterAiBrain(991, MonsterAiBrain.Tier.NORMAL, bad[0], bad[1], 500, 0);
+      } catch (IllegalArgumentException expected) {
+        rejected = true;
+      }
+      check(rejected, "non-finite start coords rejected");
+    }
+    MonsterAiBrain cancel = new MonsterAiBrain(992, MonsterAiBrain.Tier.BOSS, 0, 0, 1000, 0);
+    cancel.tick(100, 150, 0, true);
+    cancel.tick(400, 150, 0, true);
+    cancel.tick(500, 150, 0, true);
+    MonsterAiBrain.AiEvent idle = cancel.tick(600, 150, 0, false);
+    check(idle != null && idle.toState() == MonsterAiBrain.State.IDLE
+        && cancel.currentSkillId().isEmpty() && cancel.comboStep() == 0, "telegraph cancel clears state");
+    var calls = new java.util.concurrent.atomic.AtomicInteger();
+    List<Float> times = new ArrayList<>();
+    try (var room = new MonsterAiScheduler(() -> new MonsterAiScheduler.TargetSnapshot(20, 80, 0, true),
+        event -> {
+          if (calls.getAndIncrement() == 0) {
+            throw new AssertionError("simulated observer error");
+          }
+        },
+        packet -> times.add(P12ConditionalS2cCodec.decodeActionSync(
+            packet.opcode(), packet.body()).clientAbsoluteTime()))) {
+      long epoch = 1_750_000_000_000L;
+      room.register(new MonsterAiBrain(413, MonsterAiBrain.Tier.NORMAL, 0, 0, 300, epoch));
+      boolean threw = false;
+      try {
+        room.tickOnce(epoch);
+      } catch (AssertionError expected) {
+        threw = true;
+      }
+      check(threw, "observer Error propagated");
+      room.applyDamage(413, 1000, epoch + 100L);
+      check(calls.get() == 2 && times.size() == 1 && Math.abs(times.get(0) - 0.1F) < 0.001F,
+          "outbox recovers after Error and preserves ms precision");
+    }
   }
 
   private static void await(java.util.concurrent.CountDownLatch gate) {
