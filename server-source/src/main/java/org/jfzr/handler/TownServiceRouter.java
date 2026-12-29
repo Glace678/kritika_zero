@@ -197,7 +197,10 @@ final class TownServiceRouter {
             : "origin_village/current_village \u94fe");
     recordReturnVillageProgress(game, clientSession, currentCharacter, text, gate.completeTutorial());
 
+    String previousRunId = clientSession.dungeonRunId();
+    long previousCharacterId = clientSession.characterId();
     clientSession.dungeonRunId(null);
+    MonsterLootSync.purgeRunIfChanged(game.ctx, previousCharacterId, previousRunId, null);
     clientSession.dungeonRunStartedAtMillis(0L);
     clientSession.villageEntry(true);
     clientSession.resetQuestActors();

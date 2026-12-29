@@ -119,6 +119,7 @@ public final class MonsterLootCatalogMigration {
           "ALTER TABLE monster_ground_loot ADD COLUMN enhance_level INTEGER NOT NULL DEFAULT"
               + " 0");
     }
+    MonsterLootMigration.ensureRuntimeLootSchema(statement);
   }
 
   private static void importConfiguredCategories(

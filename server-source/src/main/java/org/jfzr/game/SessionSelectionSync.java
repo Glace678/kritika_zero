@@ -34,6 +34,8 @@ public final class SessionSelectionSync {
           beforeReset.run();
         } else if (clientSession.characterId() > 0) {
           MonsterExperienceSync.drain(gameContext, clientSession);
+          MonsterLootSync.purgeRunIfChanged(
+              gameContext, clientSession.characterId(), clientSession.dungeonRunId(), null);
         }
 
         reset(clientSession);

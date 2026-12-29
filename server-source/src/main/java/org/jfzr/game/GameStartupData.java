@@ -63,6 +63,7 @@ final class GameStartupData {
         EquipmentMigration.apply(database, config.resourceRoot());
         GameplayMigration.apply(database, config.resourceRoot());
         FeatureSchema.apply(database, config.effectiveResourceRoot());
+        MonsterLootSync.purgeExpiredCharactersSafely(database);
         // The quest index reads only committed migrated catalog rows. No session or listener exists yet.
         var quests = CompletableFuture.supplyAsync(() -> new QuestRuntimeDao(database, true), reader);
         var context = stages.thenApply(view -> new GameContext(config, database, view));

@@ -12,6 +12,7 @@ import java.util.concurrent.ThreadLocalRandom;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.StageLicenseDao;
 import org.jfzr.game.DungeonEntry;
+import org.jfzr.game.MonsterLootSync;
 import org.jfzr.game.StageBusinessFrames;
 import org.jfzr.game.StageLicenseSync;
 import org.jfzr.game.TutorialProgressSync;
@@ -78,7 +79,11 @@ final class StageLifecycleRouter {
           RoleIdentityFrames.sendEnter151IfPending(game, clientSession);
           boolean reset = prepareStageEntry(game, clientSession, currentStage, request, route);
           if (reset) {
+            String previousRunId = clientSession.dungeonRunId();
+            long previousCharacterId = clientSession.characterId();
             resetRunState(clientSession);
+            MonsterLootSync.purgeRunIfChanged(
+                game.ctx, previousCharacterId, previousRunId, clientSession.dungeonRunId());
           }
           configureStageSector(game, clientSession, combat, route, reset);
           accepted.bindPractice(game.ctx, clientSession, request);

@@ -17,6 +17,7 @@ import org.jfzr.feature.FeatureDb;
 
 public final class MonsterLootDao {
   public static final int SERIAL_BASE = 1610612736;
+  public static final int MAX_RUN_SERIAL = 536870911;
 
   final Database db;
 
@@ -45,6 +46,18 @@ public final class MonsterLootDao {
   public MonsterLootDao.Claim claim(
       long claimId, String claimKey, String inputClaimKey, int claimIndex) {
     return GroundLootClaims.claim(this, claimId, claimKey, inputClaimKey, claimIndex);
+  }
+
+  public int purgeRun(long characterId, String runId) {
+    return GroundLootPersistence.purgeRun(this.db, characterId, runId);
+  }
+
+  public int purgeCharacter(long characterId) {
+    return GroundLootPersistence.purgeCharacter(this.db, characterId);
+  }
+
+  public int purgeStaleCharacters() {
+    return GroundLootPersistence.purgeStaleCharacters(this.db);
   }
 
   public static QuestRulesDao.Value npcDefinition(Connection connection, String npcDefinitionKey)
@@ -113,10 +126,19 @@ public final class MonsterLootDao {
   }
 
   public static record Ground(long id, long character, String run, String sector, int npcSerial,
-      MonsterLootDao.Item item, float x, float y, float z, int rank, String state) {
+      MonsterLootDao.Item item, float x, float y, float z, int rank, String state, int runSerial) {
+    public Ground(long id, long character, String run, String sector, int npcSerial,
+        MonsterLootDao.Item item, float x, float y, float z, int rank, String state) {
+      this(id, character, run, sector, npcSerial, item, x, y, z, rank, state, legacyRunSerial(id));
+    }
+
+    private static int legacyRunSerial(long id) {
+      return id > 0L && id <= MAX_RUN_SERIAL ? (int) id : 0;
+    }
+
     public int serial() {
-      if (this.id > 0L && this.id <= 536870911L) {
-        return 1610612736 + (int) this.id;
+      if (this.runSerial > 0 && this.runSerial <= MAX_RUN_SERIAL) {
+        return SERIAL_BASE + this.runSerial;
       } else {
         throw new IllegalStateException("Ground-loot serial space exhausted");
       }
