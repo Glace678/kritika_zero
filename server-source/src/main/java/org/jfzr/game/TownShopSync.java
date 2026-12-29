@@ -9,6 +9,7 @@ import java.sql.*;
 import java.util.*;
 import java.util.regex.Pattern;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.economy.MerchantRecoveryVault;
 import org.jfzr.economy.zenith.StockIdentity;
@@ -373,7 +374,10 @@ public final class TownShopSync {
       GoldSender.send(ctx, clientSession, result.gold());
       ctx.sendPacket(
           clientSession, new Packet(buy ? 0x40DF : 0x8A17, EquipmentActionCodec.result(0)));
-    } catch (IllegalArgumentException | RewardInventory.Full failure) {
+    } catch (IllegalArgumentException
+        | RewardInventory.Full
+        | BusinessRejectionException
+        | ArithmeticException failure) {
       ctx.sendPacket(
           clientSession, new Packet(3695, RoleListBuilder.wstr("该物品当前不可交易，或金币、背包空间不足。")));
     } catch (Exception currentFailure) {
