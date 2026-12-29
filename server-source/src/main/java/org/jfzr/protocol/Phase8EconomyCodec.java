@@ -226,6 +226,9 @@ public final class Phase8EconomyCodec {
     int tab = (int) packetReader.u32();
     int slot = packetReader.u16();
     String evalId = QuestCodec.readString(packetReader);
+    if (itemId.isBlank() || tab < 0) {
+      throw new IllegalArgumentException("Invalid Reidentify item or tab");
+    }
     if (packetReader.u16() != OpcodeHash.hash16("ChangeOptions") || packetReader.u16() != MAP_TAG) {
       throw new IllegalArgumentException("Invalid ChangeOptions map header");
     }
@@ -238,7 +241,9 @@ public final class Phase8EconomyCodec {
     for (int i = 0; i < count; i++) {
       int key = (int) packetReader.u32();
       String val = QuestCodec.readString(packetReader);
-      opts.put(key, val);
+      if (key < 0 || val.isBlank() || opts.putIfAbsent(key, val) != null) {
+        throw new IllegalArgumentException("Invalid ChangeOptions entry");
+      }
     }
     if (packetReader.remaining() != 0) {
       throw new IllegalArgumentException("Trailing Reidentify payload");
