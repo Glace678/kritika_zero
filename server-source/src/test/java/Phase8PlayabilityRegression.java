@@ -353,16 +353,21 @@ public final class Phase8PlayabilityRegression {
                     CREATE TABLE IF NOT EXISTS character_inventory(
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
                         character_id INTEGER NOT NULL,
-                        item_row_id INTEGER NOT NULL,
+                        slot_key INTEGER NOT NULL,
+                        slot_index INTEGER NOT NULL,
+                        item_serial INTEGER NOT NULL,
+                        item_serial_hi INTEGER DEFAULT 0,
                         item_id TEXT NOT NULL,
-                        tab INTEGER NOT NULL DEFAULT 0,
-                        slot_index INTEGER NOT NULL DEFAULT 0,
-                        stack_count INTEGER NOT NULL DEFAULT 1,
-                        equipped INTEGER NOT NULL DEFAULT 0,
+                        item_row_id INTEGER DEFAULT 0,
+                        grade TEXT DEFAULT 'LOW',
+                        durability REAL DEFAULT 100,
+                        stack_count INTEGER DEFAULT 1,
+                        equipped INTEGER DEFAULT 0,
                         enhance_level INTEGER NOT NULL DEFAULT 0,
-                        grade TEXT NOT NULL DEFAULT '',
-                        durability REAL NOT NULL DEFAULT 0,
-                        option_choice TEXT NOT NULL DEFAULT ''
+                        created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                        option_choice TEXT,
+                        expire_time TEXT,
+                        tab INTEGER NOT NULL DEFAULT 0
                     )
                     """);
         st.execute(
@@ -394,8 +399,10 @@ public final class Phase8PlayabilityRegression {
         st.execute(
             "INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,gold) VALUES(102,10,1,'TesterB',2,60,1000)");
         st.execute(
-            "INSERT INTO character_inventory(id,character_id,item_row_id,item_id,tab,slot_index,stack_count,equipped,enhance_level,grade,durability,option_choice) "
-                + "VALUES(5001,101,99,'Event_Bind_EnhanceStone',3,2,10,0,0,'RARE',0,'')");
+            "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,item_row_id,item_id,tab,stack_count,equipped,enhance_level,grade,durability,option_choice) "
+                + "VALUES(5001,101,"
+                + org.jfzr.util.SlotKey.of(2)
+                + ",2,100001,0,99,'Event_Bind_EnhanceStone',3,10,0,0,'RARE',0,'')");
       }
       bankLifecycle(db);
       routerPersistence(db);

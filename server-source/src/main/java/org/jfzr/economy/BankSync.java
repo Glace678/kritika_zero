@@ -5,6 +5,7 @@
 
 package org.jfzr.economy;
 
+import java.sql.SQLException;
 import java.time.LocalDateTime;
 import java.time.temporal.ChronoUnit;
 import java.util.List;
@@ -14,6 +15,8 @@ import org.jfzr.feature.GoldSender;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.*;
 import org.jfzr.session.Session;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Native BankSystem wire router (10 C2S opcodes -> 14 S2C responses) verified from JFZR.exe
@@ -21,6 +24,7 @@ import org.jfzr.session.Session;
  * MOVE(4), REMOVE(5), EXPIRED(6).
  */
 public final class BankSync {
+  private static final Logger log = LoggerFactory.getLogger(BankSync.class);
   private static final long NO_LOCK =
       ChronoUnit.MICROS.between(
           LocalDateTime.of(1400, 1, 1, 0, 0), LocalDateTime.of(1900, 1, 1, 0, 0));
@@ -64,8 +68,9 @@ public final class BankSync {
       return false;
     }
 
+    int owner = clientSession == null ? 0 : clientSession.characterId();
     try {
-      int owner = EconomySession.owner(ctx, clientSession, true);
+      owner = EconomySession.owner(ctx, clientSession, true);
       var bank = new BankService(ctx.database());
       switch (op) {
         case OP_INIT_C2S -> initializeBank(ctx, clientSession, packet, owner, bank);
@@ -80,6 +85,13 @@ public final class BankSync {
         case OP_REMOVE_C2S -> removeBankItem(ctx, clientSession, packet, owner, bank);
       }
     } catch (IllegalArgumentException | IndexOutOfBoundsException | ArithmeticException rejected) {
+      sendError(ctx, clientSession, op);
+    } catch (SQLException failure) {
+      log.error(
+          "Local bank SQL operation failed: opcode=0x{}, characterId={}",
+          Integer.toHexString(op),
+          owner,
+          failure);
       sendError(ctx, clientSession, op);
     } catch (Exception failure) {
       throw new IllegalStateException("Local bank operation failed", failure);

@@ -19,6 +19,7 @@ import static org.jfzr.economy.BankItemTransfers.depositIntoSlot;
 import static org.jfzr.economy.BankItemTransfers.moveToEmptySlot;
 import static org.jfzr.economy.BankItemTransfers.readDepositSource;
 import static org.jfzr.economy.BankItemTransfers.readDestinationBag;
+import static org.jfzr.economy.BankItemTransfers.requireAffected;
 import static org.jfzr.economy.BankItemTransfers.requireBankablePity;
 import static org.jfzr.economy.BankItemTransfers.swapBankSlots;
 import static org.jfzr.economy.BankLedgerRows.compactSlot;
@@ -236,11 +237,16 @@ public final class BankService {
               creditBag(connection, characterId, src, destExisting, toTab, toSlot, count);
           BankItem bankAfter = null;
           if (count == src.stackCount()) {
-            EconomyTransaction.change(connection, "DELETE FROM p8_bank_item WHERE id=?", src.id());
+            requireAffected(
+                EconomyTransaction.change(
+                    connection, "DELETE FROM p8_bank_item WHERE id=?", src.id()),
+                1);
           } else {
             int left = src.stackCount() - count;
-            EconomyTransaction.change(
-                connection, "UPDATE p8_bank_item SET stack_count=? WHERE id=?", left, src.id());
+            requireAffected(
+                EconomyTransaction.change(
+                    connection, "UPDATE p8_bank_item SET stack_count=? WHERE id=?", left, src.id()),
+                1);
             bankAfter = findSlot(connection, owner, fromCategory, fromPage, fromSlot);
           }
           return new WithdrawResult(src, bankAfter, bagAfter, toTab, toSlot);
@@ -327,14 +333,19 @@ public final class BankService {
           }
 
           if (count == src.stackCount()) {
-            EconomyTransaction.change(connection, "DELETE FROM p8_bank_item WHERE id=?", src.id());
+            requireAffected(
+                EconomyTransaction.change(
+                    connection, "DELETE FROM p8_bank_item WHERE id=?", src.id()),
+                1);
             return null;
           }
-          EconomyTransaction.change(
-              connection,
-              "UPDATE p8_bank_item SET stack_count=? WHERE id=?",
-              src.stackCount() - count,
-              src.id());
+          requireAffected(
+              EconomyTransaction.change(
+                  connection,
+                  "UPDATE p8_bank_item SET stack_count=? WHERE id=?",
+                  src.stackCount() - count,
+                  src.id()),
+              1);
           return findSlot(connection, owner, category, page, slot);
         });
   }
