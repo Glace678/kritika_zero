@@ -12,8 +12,12 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.CharacterTutorialDao;
 import org.jfzr.protocol.PacketWriter;
@@ -31,6 +35,8 @@ public final class TutorialReportLimitRegression {
       initSchema(db);
       verifyDaoLimitsAndIdempotency(db);
       verifySyncAndMergeWithValidAndDirtyHistory(db);
+      verifyConcurrentReportsNearLimit(db);
+      verifyConcurrentDuplicateMarkerReport(db);
     } finally {
       Files.deleteIfExists(dbFile);
       Files.deleteIfExists(tempDir);
@@ -121,6 +127,139 @@ public final class TutorialReportLimitRegression {
     expectIllegalArg(
         () -> TutorialNoticeCodec.merge(basePayload, List.of("z".repeat(512))),
         "merge must reject 512-char key");
+  }
+
+  private static void verifyConcurrentReportsNearLimit(Database db) throws Exception {
+    long charId = 40L;
+    seedMarkers(db, charId, 1020);
+    check(rowCount(db, charId) == 1020, "expected 1020 seeded markers");
+
+    CharacterTutorialDao dao = new CharacterTutorialDao(db);
+    int threads = 8;
+    int callsPerThread = 2;
+    CountDownLatch ready = new CountDownLatch(threads);
+    CountDownLatch start = new CountDownLatch(1);
+    AtomicInteger returnedTrue = new AtomicInteger();
+    AtomicInteger returnedFalse = new AtomicInteger();
+    List<Throwable> failures = new CopyOnWriteArrayList<>();
+
+    List<Thread> workers = new ArrayList<>(threads);
+    for (int t = 0; t < threads; t++) {
+      int workerIndex = t;
+      Thread worker =
+          new Thread(
+              () ->
+                  runDistinctReportWorker(
+                      dao,
+                      charId,
+                      workerIndex,
+                      callsPerThread,
+                      ready,
+                      start,
+                      returnedTrue,
+                      returnedFalse,
+                      failures));
+      worker.start();
+      workers.add(worker);
+    }
+
+    ready.await();
+    start.countDown();
+    for (Thread worker : workers) {
+      worker.join();
+    }
+
+    check(
+        failures.isEmpty(),
+        "concurrent reports threw unexpected exceptions: " + failures.size()
+            + (failures.isEmpty() ? "" : " first=" + failures.get(0)));
+    check(returnedTrue.get() == 4, "expected 4 accepted reports, got " + returnedTrue.get());
+    check(returnedFalse.get() == 12, "expected 12 rejected reports, got " + returnedFalse.get());
+    check(rowCount(db, charId) == 1024, "expected final row count 1024, got " + rowCount(db, charId));
+  }
+
+  private static void runDistinctReportWorker(
+      CharacterTutorialDao dao,
+      long charId,
+      int workerIndex,
+      int callsPerThread,
+      CountDownLatch ready,
+      CountDownLatch start,
+      AtomicInteger returnedTrue,
+      AtomicInteger returnedFalse,
+      List<Throwable> failures) {
+    ready.countDown();
+    try {
+      start.await();
+      for (int i = 0; i < callsPerThread; i++) {
+        String key = String.format("Conc_%02d_%02d", workerIndex, i);
+        if (dao.report(charId, key)) {
+          returnedTrue.incrementAndGet();
+        } else {
+          returnedFalse.incrementAndGet();
+        }
+      }
+    } catch (Throwable failure) {
+      failures.add(failure);
+    }
+  }
+
+  private static void verifyConcurrentDuplicateMarkerReport(Database db) throws Exception {
+    long charId = 41L;
+    CharacterTutorialDao dao = new CharacterTutorialDao(db);
+    int threads = 8;
+    CountDownLatch ready = new CountDownLatch(threads);
+    CountDownLatch start = new CountDownLatch(1);
+    AtomicInteger returnedTrue = new AtomicInteger();
+    List<Throwable> failures = new CopyOnWriteArrayList<>();
+
+    List<Thread> workers = new ArrayList<>(threads);
+    for (int t = 0; t < threads; t++) {
+      Thread worker =
+          new Thread(
+              () -> {
+                ready.countDown();
+                try {
+                  start.await();
+                  if (dao.report(charId, "ConcurrentDupMarker")) {
+                    returnedTrue.incrementAndGet();
+                  }
+                } catch (Throwable failure) {
+                  failures.add(failure);
+                }
+              });
+      worker.start();
+      workers.add(worker);
+    }
+
+    ready.await();
+    start.countDown();
+    for (Thread worker : workers) {
+      worker.join();
+    }
+
+    check(
+        failures.isEmpty(),
+        "concurrent duplicate reports threw unexpected exceptions: " + failures.size()
+            + (failures.isEmpty() ? "" : " first=" + failures.get(0)));
+    check(returnedTrue.get() == threads, "expected all 8 duplicate reports to return true");
+    check(rowCount(db, charId) == 1, "expected exactly 1 row for concurrent duplicate marker");
+  }
+
+  private static void seedMarkers(Database db, long charId, int count) throws Exception {
+    try (Connection conn = db.open()) {
+      conn.setAutoCommit(false);
+      try (PreparedStatement insert =
+          conn.prepareStatement(
+              "INSERT OR IGNORE INTO character_tutorial_state(character_id,tutorial_id)"
+                  + " VALUES(?,?)")) {
+        for (int index = 0; index < count; index++) {
+          insertRaw(insert, charId, String.format("Seed_%04d", index));
+        }
+        insert.executeBatch();
+      }
+      conn.commit();
+    }
   }
 
   private static void seedDirtyHistory(Database db, long charId) throws Exception {

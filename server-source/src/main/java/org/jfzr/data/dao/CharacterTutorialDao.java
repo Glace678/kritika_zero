@@ -14,6 +14,7 @@ import java.sql.Statement;
 import java.util.LinkedHashSet;
 import java.util.Set;
 import org.jfzr.data.Database;
+import org.jfzr.feature.WriteTxn;
 import org.jfzr.protocol.TutorialNoticeCodec;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -122,15 +123,14 @@ public final class CharacterTutorialDao {
 
   private boolean insertReportInTransaction(
       Connection connection, long reportId, String reportKey) throws SQLException {
-    connection.setAutoCommit(false);
-    try {
+    try (WriteTxn txn = WriteTxn.withFiveSecondWait(connection)) {
       if (markerExists(connection, reportId, reportKey)) {
-        connection.commit();
+        txn.commit();
         return true;
       }
       int currentCount = markerCount(connection, reportId);
       if (currentCount >= this.maxMarkersPerCharacter) {
-        connection.rollback();
+        txn.rollback();
         log.warn(
             "[tutorial-state] char={} reached marker limit ({}/{}), rejecting new marker={}",
             reportId,
@@ -140,11 +140,8 @@ public final class CharacterTutorialDao {
         return false;
       }
       insertMarker(connection, reportId, reportKey);
-      connection.commit();
+      txn.commit();
       return true;
-    } catch (SQLException sqlFailure) {
-      connection.rollback();
-      throw sqlFailure;
     }
   }
 
