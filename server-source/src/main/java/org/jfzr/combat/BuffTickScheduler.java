@@ -17,6 +17,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 import org.jfzr.protocol.OpcodeHash;
 import org.jfzr.protocol.P12ConditionalS2cCodec;
 import org.jfzr.protocol.Packet;
@@ -30,6 +31,8 @@ import org.slf4j.LoggerFactory;
 public final class BuffTickScheduler implements AutoCloseable {
   private static final Logger log = LoggerFactory.getLogger(BuffTickScheduler.class);
   private static final long DEFAULT_TICK_MS = 200L;
+  private static final int MAX_FLOORS = 4096;
+  private static final long WALL_CLOCK_THRESHOLD_MS = 1_000_000_000_000L;
 
   public record BuffSpec(
       String buffId,
@@ -44,7 +47,15 @@ public final class BuffTickScheduler implements AutoCloseable {
       boolean refreshOnStack,
       boolean global) {
     public BuffSpec {
+      if (!Double.isFinite(dotPerStack) || !Double.isFinite(hotPerStack)) {
+        throw new IllegalArgumentException("dotPerStack and hotPerStack must be finite");
+      }
       statDeltas = statDeltas == null ? Map.of() : Map.copyOf(statDeltas);
+      for (double delta : statDeltas.values()) {
+        if (!Double.isFinite(delta)) {
+          throw new IllegalArgumentException("statDeltas values must be finite");
+        }
+      }
       category = category == null ? "" : category;
       maxStacks = Math.max(1, maxStacks);
       level = Math.max(1, level);
@@ -79,8 +90,10 @@ public final class BuffTickScheduler implements AutoCloseable {
       this.casterSerial = casterSerial;
       this.spec = spec;
       this.stacks = 1;
-      this.endTimeMs = spec.durationMs() > 0L ? nowMs + spec.durationMs() : Long.MAX_VALUE;
-      this.nextTickMs = spec.tickIntervalMs() > 0L ? nowMs + spec.tickIntervalMs() : Long.MAX_VALUE;
+      this.endTimeMs =
+          spec.durationMs() > 0L ? saturatingAdd(nowMs, spec.durationMs()) : Long.MAX_VALUE;
+      this.nextTickMs =
+          spec.tickIntervalMs() > 0L ? saturatingAdd(nowMs, spec.tickIntervalMs()) : Long.MAX_VALUE;
     }
 
     private float remainingSeconds(long nowMs) {
@@ -117,6 +130,7 @@ public final class BuffTickScheduler implements AutoCloseable {
   private final AtomicBoolean running = new AtomicBoolean(false);
   private volatile ScheduledExecutorService executor;
   private volatile ScheduledFuture<?> task;
+  private long lastObservedNowMs = Long.MIN_VALUE;
 
   public BuffTickScheduler(Consumer<Packet> packetEmitter, Consumer<TickEffect> hpDeltaListener) {
     this(DEFAULT_TICK_MS, packetEmitter, hpDeltaListener);
@@ -194,6 +208,7 @@ public final class BuffTickScheduler implements AutoCloseable {
     if (spec == null || spec.buffId() == null || spec.buffId().isBlank()) {
       throw new IllegalArgumentException("BuffSpec and buffId must not be null or blank");
     }
+    observeNow(nowMs);
     Map<Integer, ActiveBuff> map =
         actorBuffs.computeIfAbsent(actorSerial, ignored -> new LinkedHashMap<>());
     ActiveBuff existing = findById(map, spec.buffId());
@@ -201,7 +216,7 @@ public final class BuffTickScheduler implements AutoCloseable {
     if (existing != null) {
       existing.stacks = Math.min(existing.spec.maxStacks(), existing.stacks + 1);
       if (existing.spec.refreshOnStack() && spec.durationMs() > 0L) {
-        existing.endTimeMs = nowMs + spec.durationMs();
+        existing.endTimeMs = saturatingAdd(nowMs, spec.durationMs());
       }
       target = existing;
     } else {
@@ -214,27 +229,11 @@ public final class BuffTickScheduler implements AutoCloseable {
   }
 
   public synchronized int detachAll(int actorSerial, boolean includeGlobal, long nowMs) {
-    Map<Integer, ActiveBuff> map = actorBuffs.get(actorSerial);
-    if (map == null || map.isEmpty()) {
-      return 0;
-    }
-    List<P12ConditionalS2cCodec.BuffDurationEntry> changes = new ArrayList<>();
-    var it = map.values().iterator();
-    while (it.hasNext()) {
-      ActiveBuff buff = it.next();
-      if (!includeGlobal && buff.spec.global()) {
-        continue;
-      }
-      changes.add(buff.wireEntry(nowMs, true));
-      it.remove();
-    }
-    if (!changes.isEmpty()) {
-      emitBuffChanges(actorSerial, changes);
-    }
-    return changes.size();
+    return detachMatching(actorSerial, buff -> includeGlobal || !buff.spec.global(), nowMs);
   }
 
   public synchronized int detachById(int actorSerial, String buffId, int count, long nowMs) {
+    observeNow(nowMs);
     if (buffId == null || buffId.isBlank() || count <= 0) {
       return 0;
     }
@@ -250,6 +249,7 @@ public final class BuffTickScheduler implements AutoCloseable {
     buff.stacks -= removedStacks;
     if (buff.stacks <= 0) {
       map.remove(buff.buffSerial);
+      pruneEmptyActor(actorSerial, map);
       emitBuffChanges(actorSerial, List.of(buff.wireEntry(nowMs, true)));
     } else {
       emitBuffChanges(actorSerial, List.of(buff.wireEntry(nowMs, false)));
@@ -258,6 +258,7 @@ public final class BuffTickScheduler implements AutoCloseable {
   }
 
   public synchronized boolean detachBySerial(int actorSerial, int buffSerial, long nowMs) {
+    observeNow(nowMs);
     Map<Integer, ActiveBuff> map = actorBuffs.get(actorSerial);
     if (map == null) {
       return false;
@@ -266,39 +267,63 @@ public final class BuffTickScheduler implements AutoCloseable {
     if (removed == null) {
       return false;
     }
+    pruneEmptyActor(actorSerial, map);
     emitBuffChanges(actorSerial, List.of(removed.wireEntry(nowMs, true)));
     return true;
   }
 
   public synchronized int detachByCategory(int actorSerial, String category, long nowMs) {
     if (category == null || category.isBlank()) {
+      observeNow(nowMs);
       return 0;
     }
+    return detachMatching(actorSerial, buff -> category.equalsIgnoreCase(buff.spec.category()), nowMs);
+  }
+
+  private int detachMatching(int actorSerial, Predicate<ActiveBuff> matcher, long nowMs) {
+    observeNow(nowMs);
     Map<Integer, ActiveBuff> map = actorBuffs.get(actorSerial);
     if (map == null || map.isEmpty()) {
+      pruneEmptyActor(actorSerial, map);
       return 0;
     }
     List<P12ConditionalS2cCodec.BuffDurationEntry> changes = new ArrayList<>();
     var it = map.values().iterator();
     while (it.hasNext()) {
       ActiveBuff buff = it.next();
-      if (!category.equalsIgnoreCase(buff.spec.category())) {
+      if (!matcher.test(buff)) {
         continue;
       }
       changes.add(buff.wireEntry(nowMs, true));
       it.remove();
     }
+    pruneEmptyActor(actorSerial, map);
     if (!changes.isEmpty()) {
       emitBuffChanges(actorSerial, changes);
     }
     return changes.size();
   }
 
+  public synchronized void removeActor(int actorSerial) {
+    actorBuffs.remove(actorSerial);
+    actorHps.remove(actorSerial);
+    floors.keySet().removeIf(key -> key.ownerSerial() == actorSerial);
+  }
+
   public void addFloor(FloorEffect floor) {
-    if (floor == null) {
+    if (floor == null || !hasFiniteCoords(floor)) {
       return;
     }
-    floors.put(new FloorKey(floor.ownerSerial(), floor.floorSerial()), floor);
+    FloorKey key = new FloorKey(floor.ownerSerial(), floor.floorSerial());
+    if (floor.endTimeMs() <= 0L) {
+      floors.remove(key);
+      return;
+    }
+    if (!floors.containsKey(key) && floors.size() >= MAX_FLOORS) {
+      log.warn("[buff] Floor capacity {} reached; dropping floor {}", MAX_FLOORS, floor.floorId());
+      return;
+    }
+    floors.put(key, floor);
   }
 
   public boolean removeFloor(int ownerSerial, int floorSerial) {
@@ -309,6 +334,9 @@ public final class BuffTickScheduler implements AutoCloseable {
       int ownerSerial, int floorSerial,
       float posX, float posY, float posZ,
       float dirX, float dirY, float dirZ) {
+    if (!hasFiniteCoords(posX, posY, posZ, dirX, dirY, dirZ)) {
+      return false;
+    }
     FloorKey key = new FloorKey(ownerSerial, floorSerial);
     return floors.computeIfPresent(
             key,
@@ -320,29 +348,42 @@ public final class BuffTickScheduler implements AutoCloseable {
   }
 
   public List<FloorEffect> activeFloors(long nowMs) {
-    floors.values().removeIf(floor -> floor.endTimeMs() > 0L && nowMs >= floor.endTimeMs());
+    pruneExpiredFloors(nowMs);
     return List.copyOf(floors.values());
   }
 
   public synchronized List<BuffSnapshot> activeBuffs(int actorSerial, long nowMs) {
+    observeNow(nowMs);
     Map<Integer, ActiveBuff> map = actorBuffs.get(actorSerial);
     if (map == null || map.isEmpty()) {
+      pruneEmptyActor(actorSerial, map);
       return List.of();
     }
     List<BuffSnapshot> out = new ArrayList<>(map.size());
     for (ActiveBuff buff : map.values()) {
-      out.add(buff.snapshot(nowMs));
+      if (nowMs < buff.endTimeMs) {
+        out.add(buff.snapshot(nowMs));
+      }
     }
     return List.copyOf(out);
   }
 
   public synchronized Map<String, Double> activeStatDeltas(int actorSerial) {
+    return activeStatDeltas(actorSerial, effectiveNowMs());
+  }
+
+  public synchronized Map<String, Double> activeStatDeltas(int actorSerial, long nowMs) {
+    observeNow(nowMs);
     Map<Integer, ActiveBuff> map = actorBuffs.get(actorSerial);
     if (map == null || map.isEmpty()) {
+      pruneEmptyActor(actorSerial, map);
       return Map.of();
     }
     Map<String, Double> totals = new HashMap<>();
     for (ActiveBuff buff : map.values()) {
+      if (nowMs >= buff.endTimeMs) {
+        continue;
+      }
       int stacks = buff.stacks;
       buff.spec.statDeltas().forEach((k, v) -> totals.merge(k, v * stacks, Double::sum));
     }
@@ -350,7 +391,8 @@ public final class BuffTickScheduler implements AutoCloseable {
   }
 
   public synchronized List<TickEffect> tickOnce(long nowMs) {
-    floors.values().removeIf(floor -> floor.endTimeMs() > 0L && nowMs >= floor.endTimeMs());
+    observeNow(nowMs);
+    pruneExpiredFloors(nowMs);
     List<TickEffect> effects = new ArrayList<>();
     for (Map.Entry<Integer, Map<Integer, ActiveBuff>> entry : actorBuffs.entrySet()) {
       tickActor(entry.getKey(), entry.getValue(), nowMs, effects);
@@ -361,45 +403,56 @@ public final class BuffTickScheduler implements AutoCloseable {
   private void tickActor(
       int actorSerial, Map<Integer, ActiveBuff> map, long nowMs, List<TickEffect> effects) {
     List<P12ConditionalS2cCodec.BuffDurationEntry> wireUpdates = new ArrayList<>();
+    List<TickEffect> actorEffects = new ArrayList<>();
     var it = map.values().iterator();
     while (it.hasNext()) {
       ActiveBuff buff = it.next();
-      double delta = computePeriodicDelta(buff, nowMs);
+      double delta = effectivePeriodicDelta(actorSerial, buff, nowMs);
       boolean expired = nowMs >= buff.endTimeMs;
       double newHp = delta == 0.0 ? actorHp(actorSerial) : applyActorHpDelta(actorSerial, delta);
-      if (delta != 0.0 || expired) {
-        TickEffect effect =
-            new TickEffect(
-                actorSerial, buff.buffSerial, buff.spec.buffId(),
-                delta, newHp, expired, expired ? 0 : buff.stacks);
-        effects.add(effect);
-        if (hpDeltaListener != null) {
-          hpDeltaListener.accept(effect);
-        }
-      }
       if (expired) {
         wireUpdates.add(buff.wireEntry(nowMs, true));
         it.remove();
       } else if (delta != 0.0) {
         wireUpdates.add(buff.wireEntry(nowMs, false));
       }
+      if (delta != 0.0 || expired) {
+        TickEffect effect =
+            new TickEffect(
+                actorSerial, buff.buffSerial, buff.spec.buffId(),
+                delta, newHp, expired, expired ? 0 : buff.stacks);
+        effects.add(effect);
+        actorEffects.add(effect);
+      }
+    }
+    pruneEmptyActor(actorSerial, map);
+    for (TickEffect effect : actorEffects) {
+      notifyHpDelta(effect);
     }
     if (!wireUpdates.isEmpty()) {
       emitBuffChanges(actorSerial, wireUpdates);
     }
   }
 
+  private double effectivePeriodicDelta(int actorSerial, ActiveBuff buff, long nowMs) {
+    double delta = computePeriodicDelta(buff, nowMs);
+    if (!Double.isFinite(delta) || delta == 0.0 || isActorDead(actorSerial)) {
+      return 0.0;
+    }
+    return delta;
+  }
+
   private double computePeriodicDelta(ActiveBuff buff, long nowMs) {
     if (buff.spec.tickIntervalMs() <= 0L || nowMs < buff.nextTickMs) {
       return 0.0;
     }
-    buff.nextTickMs = nowMs + buff.spec.tickIntervalMs();
+    buff.nextTickMs = saturatingAdd(nowMs, buff.spec.tickIntervalMs());
     return (buff.spec.hotPerStack() - buff.spec.dotPerStack()) * buff.stacks;
   }
 
   private double applyActorHpDelta(int actorSerial, double delta) {
     ActorHp current = actorHps.get(actorSerial);
-    if (current == null || current.hp() <= 0.0) {
+    if (!Double.isFinite(delta) || current == null || current.hp() <= 0.0) {
       return current == null ? -1.0 : current.hp();
     }
     double updated = Math.clamp(current.hp() + delta, 0.0, current.maxHp());
@@ -415,6 +468,18 @@ public final class BuffTickScheduler implements AutoCloseable {
     }
   }
 
+  private void notifyHpDelta(TickEffect effect) {
+    if (hpDeltaListener == null) {
+      return;
+    }
+    try {
+      hpDeltaListener.accept(effect);
+    } catch (RuntimeException failure) {
+      log.warn("[buff] HP delta listener failed for actor {}: {}",
+          effect.actorSerial(), failure.getMessage());
+    }
+  }
+
   private void emitBuffChanges(
       int actorSerial, List<P12ConditionalS2cCodec.BuffDurationEntry> entries) {
     if (packetEmitter == null || entries.isEmpty()) {
@@ -423,7 +488,61 @@ public final class BuffTickScheduler implements AutoCloseable {
     Packet packet =
         P12ConditionalS2cCodec.encodeChangeBuffDuration(
             new P12ConditionalS2cCodec.ChangeBuffDurationData(actorSerial, entries));
-    packetEmitter.accept(packet);
+    try {
+      packetEmitter.accept(packet);
+    } catch (RuntimeException failure) {
+      log.warn("[buff] Packet emitter failed for actor {}: {}", actorSerial, failure.getMessage());
+    }
+  }
+
+  private void pruneEmptyActor(int actorSerial, Map<Integer, ActiveBuff> map) {
+    if (map != null && map.isEmpty()) {
+      actorBuffs.remove(actorSerial, map);
+    }
+  }
+
+  private void pruneExpiredFloors(long nowMs) {
+    floors.values().removeIf(floor -> floor.endTimeMs() <= 0L || nowMs >= floor.endTimeMs());
+  }
+
+  private boolean isActorDead(int actorSerial) {
+    ActorHp current = actorHps.get(actorSerial);
+    return current != null && current.hp() <= 0.0;
+  }
+
+  private void observeNow(long nowMs) {
+    if (nowMs > lastObservedNowMs) {
+      lastObservedNowMs = nowMs;
+    }
+  }
+
+  private long effectiveNowMs() {
+    if (lastObservedNowMs == Long.MIN_VALUE) {
+      return System.currentTimeMillis();
+    }
+    if (lastObservedNowMs >= WALL_CLOCK_THRESHOLD_MS) {
+      return Math.max(lastObservedNowMs, System.currentTimeMillis());
+    }
+    return lastObservedNowMs;
+  }
+
+  private static long saturatingAdd(long base, long delta) {
+    long sum = base + delta;
+    if (((base ^ sum) & (delta ^ sum)) < 0L) {
+      return delta >= 0L ? Long.MAX_VALUE : Long.MIN_VALUE;
+    }
+    return sum;
+  }
+
+  private static boolean hasFiniteCoords(FloorEffect floor) {
+    return hasFiniteCoords(
+        floor.posX(), floor.posY(), floor.posZ(), floor.dirX(), floor.dirY(), floor.dirZ());
+  }
+
+  private static boolean hasFiniteCoords(
+      float px, float py, float pz, float dx, float dy, float dz) {
+    return Float.isFinite(px) && Float.isFinite(py) && Float.isFinite(pz)
+        && Float.isFinite(dx) && Float.isFinite(dy) && Float.isFinite(dz);
   }
 
   private ActiveBuff findById(Map<Integer, ActiveBuff> map, String buffId) {
