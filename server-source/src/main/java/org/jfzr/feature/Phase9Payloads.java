@@ -44,21 +44,7 @@ final class Phase9Payloads {
 
   static void cards(Phase9Endgame phase9Endgame, PacketWriter packetWriter, boolean success)
       throws SQLException {
-    var records = new ArrayList<Card>();
-    if (success) {
-      try (var connection = phase9Endgame.db.open();
-          var findAccountLoginCard =
-              connection.prepareStatement(
-                  "SELECT card_id,count,level FROM account_login_card"
-                      + " WHERE account_id=(SELECT account_id FROM game_character WHERE id=?) ORDER BY card_id LIMIT 256")) {
-        findAccountLoginCard.setLong(1, phase9Endgame.who);
-        try (var rs = findAccountLoginCard.executeQuery()) {
-          while (rs.next()) {
-            records.add(new Card(rs.getString(1), rs.getInt(2), rs.getInt(3)));
-          }
-        }
-      }
-    }
+    List<Card> records = success ? readCards(phase9Endgame) : List.of();
     group(packetWriter, "Cards", true, records.size());
     int i = 0;
     for (var card : records) {
@@ -70,27 +56,28 @@ final class Phase9Payloads {
     }
   }
 
+  private static List<Card> readCards(Phase9Endgame game) throws SQLException {
+    var records = new ArrayList<Card>();
+    try (var connection = game.db.open();
+        var query = connection.prepareStatement(
+            "SELECT card_id,count,level FROM account_login_card"
+                + " WHERE account_id=(SELECT account_id FROM game_character WHERE id=?) ORDER BY card_id LIMIT 256")) {
+      query.setLong(1, game.who);
+      try (var rows = query.executeQuery()) {
+        while (rows.next()) {
+          records.add(new Card(rows.getString(1), rows.getInt(2), rows.getInt(3)));
+        }
+      }
+    }
+    return records;
+  }
+
   private record Redraw(long id, int hash, long until, int count) {}
 
   static void redrawn(
       Phase9Endgame phase9Endgame, PacketWriter packetWriter, String key, boolean success)
       throws SQLException {
-    var rows = new ArrayList<Redraw>();
-    if (success) {
-      try (var connection = phase9Endgame.db.open();
-          var findAccountLoginRedrawCard =
-              connection.prepareStatement(
-                  "SELECT oid_card,card_hash,expiration_time,redraw_count"
-                      + " FROM account_login_redraw_card WHERE account_id=(SELECT account_id FROM game_character WHERE id=?)"
-                      + " ORDER BY oid_card LIMIT 64")) {
-        findAccountLoginRedrawCard.setLong(1, phase9Endgame.who);
-        try (var rs = findAccountLoginRedrawCard.executeQuery()) {
-          while (rs.next()) {
-            rows.add(new Redraw(rs.getLong(1), rs.getInt(2), rs.getLong(3), rs.getInt(4)));
-          }
-        }
-      }
-    }
+    List<Redraw> rows = success ? readRedrawn(phase9Endgame) : List.of();
     group(packetWriter, key, false, rows.size());
     int i = 0;
     for (var redraw : rows) {
@@ -99,6 +86,23 @@ final class Phase9Payloads {
           .u32(redraw.hash());
       time(packetWriter, "ExpirationTime", redraw.until()).u32(redraw.count());
     }
+  }
+
+  private static List<Redraw> readRedrawn(Phase9Endgame game) throws SQLException {
+    var records = new ArrayList<Redraw>();
+    try (var connection = game.db.open();
+        var query = connection.prepareStatement(
+            "SELECT oid_card,card_hash,expiration_time,redraw_count"
+                + " FROM account_login_redraw_card WHERE account_id=(SELECT account_id FROM game_character WHERE id=?)"
+                + " ORDER BY oid_card LIMIT 64")) {
+      query.setLong(1, game.who);
+      try (var rows = query.executeQuery()) {
+        while (rows.next()) {
+          records.add(new Redraw(rows.getLong(1), rows.getInt(2), rows.getLong(3), rows.getInt(4)));
+        }
+      }
+    }
+    return records;
   }
 
   private static void soul(
