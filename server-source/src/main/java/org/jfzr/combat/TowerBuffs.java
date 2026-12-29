@@ -13,6 +13,8 @@ import org.w3c.dom.Element;
  * Tower choices are drawn once per earned floor. Never consume a client-supplied delta or buff id.
  */
 final class TowerBuffs {
+  private static final double MAX_DURATION_SECONDS = 86400.0;
+
   private record Effect(Map<String, Double> values, double seconds) {}
 
   private final Map<Integer, List<String>> pools = new HashMap<>();
@@ -89,7 +91,8 @@ final class TowerBuffs {
         }
       }
       double sec = Double.parseDouble(CombatXml.val(element2, "Duration"));
-      if ((sec == -1 || sec > 0)
+      if (Double.isFinite(sec)
+          && (sec == -1.0 || (sec > 0.0 && sec <= MAX_DURATION_SECONDS))
           && !add.isEmpty()
           && add.values().stream().allMatch(Double::isFinite)) {
         effects.put(id, new Effect(Map.copyOf(add), sec));
@@ -125,10 +128,11 @@ final class TowerBuffs {
       return false;
     }
     // Script-only states require their actual host, not an invented fixed bonus.
-    mods.put(
-        id,
-        effect.values,
-        effect.seconds < 0 ? Long.MAX_VALUE : now + (long) (effect.seconds * 1e9));
+    if (effect.seconds < 0) {
+      mods.putPermanent(id, effect.values);
+    } else {
+      mods.put(id, effect.values, now + Math.round(effect.seconds * 1e9));
+    }
     return true;
   }
 }
