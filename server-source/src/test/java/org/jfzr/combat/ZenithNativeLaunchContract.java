@@ -40,9 +40,9 @@ public final class ZenithNativeLaunchContract {
       actor.accountId(10);
       actor.playerSerial(31520);
       actor.actorStatusValues(Map.of("MaxHp", 1000d, "MaxMp", 100000d, "AttackSpeed", 1d));
+      actor.characterId(1);
       actor.combatPlayerHp(1000);
       actor.currentStage(owner.currentStage());
-      actor.characterId(1);
       var result = suite.measure(actor, solo);
       result.add(String.valueOf(suite.mismatches()));
       return String.join("\t", result);
@@ -84,6 +84,7 @@ public final class ZenithNativeLaunchContract {
     List<Double> shot = paid(actor, "HandShot", live);
     List<Double> spell = paid(actor, "MoltenCore", live);
     actor.characterId(8);
+    actor.currentStage("Ep01Stage01");
     List<Double> oldRush = paid(actor, "StarRush", null);
     List<Double> rush = paid(actor, "StarRush", live);
     require(oldShot.size() == 1 && oldSpell.size() == 1 && oldRush.size() == 4);

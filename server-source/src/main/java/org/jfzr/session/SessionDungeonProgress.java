@@ -271,4 +271,33 @@ final class SessionDungeonProgress {
 
     this.combatSector = inputCombatSector;
   }
+
+  void resetForCharacterSwitch() {
+    this.gate.discard("character switch");
+    this.dungeonRunId(null);
+    this.dungeonRunStartedAtMillis = 0L;
+    this.currentStage = null;
+    this.combatSector = null;
+    this.entrySector = null;
+    this.sectorResetStage = null;
+    this.pendingSectorName = null;
+    this.pendingSectorTail = null;
+    this.pendingLoadEndBody = null;
+    this.pendingReopenGate = null;
+    this.pendingSpawnBodies = null;
+    this.clearedSectors.clear();
+    this.waveAckCounts.clear();
+    this.stageLicenseCharacterId = -1L;
+    this.stageLicenseWires = Map.of();
+    this.loadRound = 0;
+    this.dungeonDifficulty = 1;
+    this.tutorialASent = false;
+    this.nextStageEntry = false;
+    this.postEnterSent = false;
+    this.round1TailSent = false;
+    this.availableAllScanned = false;
+    this.monsterDeathOpenedDoor = false;
+    this.changeSectorLoadEndSent = false;
+    this.combatBossSector = false;
+  }
 }
