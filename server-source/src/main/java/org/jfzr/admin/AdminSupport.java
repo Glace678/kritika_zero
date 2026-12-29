@@ -131,8 +131,40 @@ public final class AdminSupport {
     return System.currentTimeMillis() / 1000;
   }
 
+  public static boolean isValidIpv4(String address) {
+    if (address == null) {
+      return false;
+    }
+    try {
+      Cidr.bits(address);
+      return true;
+    } catch (IllegalArgumentException ex) {
+      return false;
+    }
+  }
+
+  public static boolean isValidHost(String host) {
+    if (host == null || host.isEmpty() || host.length() > 253) {
+      return false;
+    }
+    if (isValidIpv4(host)) {
+      return !"0.0.0.0".equals(host);
+    }
+    String[] labels = host.split("\\.", -1);
+    for (String label : labels) {
+      if (label.isEmpty() || label.length() > 63) {
+        return false;
+      }
+      if (!label.matches("[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")) {
+        return false;
+      }
+    }
+    String last = labels[labels.length - 1];
+    return !last.matches("[0-9]+");
+  }
+
   public record Cidr(int network, int mask) {
-    static int bits(String address) {
+    public static int bits(String address) {
       String[] pcs = address.split("\\.", -1);
       check(pcs.length == 4, "IPv4");
       int value = 0;
