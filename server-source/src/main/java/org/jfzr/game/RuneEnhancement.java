@@ -84,7 +84,8 @@ final class RuneEnhancement {
 
   private static Target readEnhanceTarget(Connection conn, long owner, int tab, int slot) throws SQLException {
     String sql =
-        "SELECT v.id,v.enhance_level,CAST(COALESCE(NULLIF(i.ItemLevel,''),'1') AS INTEGER),ch.gold "
+        "SELECT v.id,v.enhance_level,CAST(COALESCE(NULLIF(i.ItemLevel,''),'1') AS INTEGER),"
+            + "i.EquipInfo_EquipPart,i.EnhanceInfo_Enable,ch.gold "
             + "FROM character_inventory v JOIN game_character ch ON ch.id=v.character_id "
             + "JOIN ItemInfo i ON i.row_id=v.item_row_id "
             + "WHERE v.character_id=? AND v.tab=? AND v.slot_index=? AND v.equipped=0 AND v.stack_count=1";
@@ -96,22 +97,39 @@ final class RuneEnhancement {
         if (!rs.next()) {
           throw new IllegalArgumentException("No eligible equipment at slot " + slot);
         }
-        return new Target(rs.getLong(1), rs.getInt(2), rs.getInt(3), rs.getLong(4));
+        long id = rs.getLong(1);
+        int curEnh = rs.getInt(2);
+        int itemLevel = rs.getInt(3);
+        String part = rs.getString(4);
+        String flag = rs.getString(5);
+        long gold = rs.getLong(6);
+        if (rs.next()) {
+          throw new IllegalArgumentException("Ambiguous equipment location");
+        }
+        EnhanceService.validateEnhanceablePart(part, flag, curEnh);
+        return new Target(id, curEnh, itemLevel, gold);
       }
     }
   }
 
   private static Stone readSlotItem(Connection conn, long owner, int slot, String itemId) throws SQLException {
+    if (!EnhanceService.MATERIAL.equals(itemId)) {
+      throw new IllegalArgumentException("Unsupported enhance stone: " + itemId);
+    }
     String sql = "SELECT id,stack_count,tab FROM character_inventory WHERE character_id=? AND item_id=? AND slot_index=? AND equipped=0";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, owner);
-      ps.setString(2, itemId);
+      ps.setString(2, EnhanceService.MATERIAL);
       ps.setInt(3, slot);
       try (ResultSet rs = ps.executeQuery()) {
         if (!rs.next()) {
-          throw new IllegalArgumentException("Missing material: " + itemId);
+          throw new IllegalArgumentException("Missing material: " + EnhanceService.MATERIAL);
         }
-        return new Stone(rs.getLong(1), rs.getInt(2), rs.getInt(3));
+        Stone stone = new Stone(rs.getLong(1), rs.getInt(2), rs.getInt(3));
+        if (rs.next()) {
+          throw new IllegalArgumentException("Ambiguous enhance stone at slot " + slot);
+        }
+        return stone;
       }
     }
   }

@@ -54,7 +54,7 @@ public final class PhaseDProgressionRegression {
     exec(db, "CREATE TABLE character_inventory_expansion(character_id INT, paid_expand_level INT)");
     exec(db, "CREATE TABLE InventoryExtendLevelInfo(ExpandLevel INT, SlotSize INT, CashInventoryNumber INT, src_file TEXT)");
     exec(db, "CREATE TABLE inventory_tab_map(code TEXT, tab_value INT, scope TEXT)");
-    exec(db, "CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT, InventoryTab TEXT, MaxStackCount INT, MaxPossessionLimit INT, Grade TEXT, EquipInfo_MaxDurability REAL, EquipInfo_EquipPart TEXT, ItemLevel TEXT, UsableInfo_UseEffect TEXT, EquipInfo_InitialEnhanceLevel TEXT, EnhanceInfo_InitialEnhanceLevel TEXT)");
+    exec(db, "CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT, InventoryTab TEXT, MaxStackCount INT, MaxPossessionLimit INT, Grade TEXT, EquipInfo_MaxDurability REAL, EquipInfo_EquipPart TEXT, ItemLevel TEXT, UsableInfo_UseEffect TEXT, EquipInfo_InitialEnhanceLevel TEXT, EnhanceInfo_InitialEnhanceLevel TEXT, EnhanceInfo_Enable TEXT)");
     exec(db, "CREATE TABLE character_inventory(id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INT, slot_key INT, slot_index INT, item_serial INT, item_serial_hi INT, item_id TEXT, item_row_id INT, grade TEXT, durability REAL, stack_count INT, equipped INT, tab INT, enhance_level INT DEFAULT 0, option_choice TEXT, UNIQUE(character_id, tab, slot_index))");
     exec(db, "CREATE TABLE solo_enhance_blessing(instance_id INT PRIMARY KEY, character_id INT, misses INT)");
     exec(db, "CREATE TABLE gameplay_setting(key TEXT, value TEXT)");
@@ -71,14 +71,16 @@ public final class PhaseDProgressionRegression {
 
   static void seedItemsAndInventory(Database db) throws Exception {
     exec(db, "INSERT INTO ItemInfo VALUES"
-        + "(1,'Sword_Test','EQUIPMENT_TAB',1,0,'RARE',100.0,'MAIN_WEAPON','40','','0','0'),"
-        + "(2,'Enchant_Attack_Rare','CONSUME_TAB',10,0,'RARE',0.0,'','40','ENCHANT','0','0'),"
-        + "(3,'Enchant_Critical_High','CONSUME_TAB',10,0,'HIGH',0.0,'','40','ENCHANT','0','0'),"
-        + "(4,'Avatar_Enchant_01','CONSUME_TAB',10,0,'HIGH',0.0,'','40','ENCHANT_AVATAR','0','0'),"
-        + "(5,'Event_Bind_EnhanceStone','CONSUME_TAB',99,0,'MIDDLE',0.0,'','18','','0','0'),"
-        + "(6,'Event_Bind_GoldRune','CONSUME_TAB',99,0,'LEGENDARY',0.0,'','49','','0','0'),"
-        + "(7,'Event_Bind_ProtectScroll','CONSUME_TAB',99,0,'RARE',0.0,'','40','','0','0'),"
-        + "(8,'Material_Ore','MATERIAL_TAB',99,0,'LOW',0.0,'','10','','0','0')");
+        + "(1,'Sword_Test','EQUIPMENT_TAB',1,0,'RARE',100.0,'MAIN_WEAPON','40','','0','0','true'),"
+        + "(2,'Enchant_Attack_Rare','CONSUME_TAB',10,0,'RARE',0.0,'','40','ENCHANT','0','0',''),"
+        + "(3,'Enchant_Critical_High','CONSUME_TAB',10,0,'HIGH',0.0,'','40','ENCHANT','0','0',''),"
+        + "(4,'Avatar_Enchant_01','CONSUME_TAB',10,0,'HIGH',0.0,'','40','ENCHANT_AVATAR','0','0',''),"
+        + "(5,'Event_Bind_EnhanceStone','CONSUME_TAB',99,0,'MIDDLE',0.0,'','18','','0','0',''),"
+        + "(6,'Event_Bind_GoldRune','CONSUME_TAB',99,0,'LEGENDARY',0.0,'','49','','0','0',''),"
+        + "(7,'Event_Bind_ProtectScroll','CONSUME_TAB',99,0,'RARE',0.0,'','40','','0','0',''),"
+        + "(8,'Material_Ore','MATERIAL_TAB',99,0,'LOW',0.0,'','10','','0','0',''),"
+        + "(9,'Sword_NoEnhance','EQUIPMENT_TAB',1,0,'RARE',100.0,'MAIN_WEAPON','40','','0','0','false'),"
+        + "(10,'Cheap_Potion','CONSUME_TAB',99,0,'LOW',0.0,'','1','','0','0','')");
     exec(db, "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level) VALUES"
         + "(10,1,0,0,5001,0,'Sword_Test',1,'RARE',100.0,1,0,0,11),"
         + "(11,1,1,1,5002,0,'Enchant_Attack_Rare',2,'RARE',0.0,2,0,1,0),"
@@ -87,7 +89,9 @@ public final class PhaseDProgressionRegression {
         + "(14,1,4,4,5005,0,'Event_Bind_EnhanceStone',5,'MIDDLE',0.0,20,0,1,0),"
         + "(15,1,5,5,5006,0,'Event_Bind_GoldRune',6,'LEGENDARY',0.0,2,0,1,0),"
         + "(16,1,6,6,5007,0,'Event_Bind_ProtectScroll',7,'RARE',0.0,1,0,1,0),"
-        + "(17,1,0,0,5008,0,'Material_Ore',8,'LOW',0.0,5,0,3,0)");
+        + "(17,1,0,0,5008,0,'Material_Ore',8,'LOW',0.0,5,0,3,0),"
+        + "(18,1,1,1,5009,0,'Sword_NoEnhance',9,'RARE',100.0,1,0,0,0),"
+        + "(19,1,7,7,5010,0,'Cheap_Potion',10,'LOW',0.0,5,0,1,0)");
   }
 
   private static void testEnchantAndCodec(Database db) throws Exception {
@@ -124,8 +128,36 @@ public final class PhaseDProgressionRegression {
     System.out.println("PASS enchant apply/replace/remove + NativeItemCodec round-trip + market lookup");
   }
 
+  private static void assertRuneEnhanceRejected(
+      Database db, int tab, int slot, int stoneSlot, String stoneId,
+      long targetInvId, long stoneInvId, String reason) throws Exception {
+    long goldBefore = queryLong(db, "SELECT gold FROM game_character WHERE id=1");
+    long enhBefore = queryLong(db, "SELECT enhance_level FROM character_inventory WHERE id=" + targetInvId);
+    long stoneBefore = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=" + stoneInvId);
+    long runeBefore = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=15");
+    boolean rejected = false;
+    try {
+      EnhanceSync.applyWithRunes(db, 1, tab, slot, stoneSlot, stoneId,
+          Map.of(5, 1), false, new FixedRng(0), List.of());
+    } catch (IllegalArgumentException expected) {
+      rejected = true;
+    }
+    check(rejected
+        && queryLong(db, "SELECT gold FROM game_character WHERE id=1") == goldBefore
+        && queryLong(db, "SELECT enhance_level FROM character_inventory WHERE id=" + targetInvId) == enhBefore
+        && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=" + stoneInvId) == stoneBefore
+        && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=15") == runeBefore,
+        reason);
+  }
+
   private static void testEnhanceRunes(Database db) throws Exception {
     RuneUpgradeWritingRegression.check(db);
+    assertRuneEnhanceRejected(db, 0, 0, 7, "Cheap_Potion", 10, 19,
+        "non-Event_Bind_EnhanceStone material must be rejected atomically");
+    assertRuneEnhanceRejected(db, 1, 3, 4, "Event_Bind_EnhanceStone", 13, 14,
+        "single-stack non-equipment target must be rejected atomically");
+    assertRuneEnhanceRejected(db, 0, 1, 4, "Event_Bind_EnhanceStone", 18, 14,
+        "equipment with EnhanceInfo_Enable=false must be rejected atomically");
     boolean fakeProtectRejected = false;
     long goldBefore = queryLong(db, "SELECT gold FROM game_character WHERE id=1");
     try {

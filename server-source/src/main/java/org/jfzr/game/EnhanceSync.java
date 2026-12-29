@@ -256,7 +256,7 @@ public final class EnhanceSync {
       RandomGenerator rng,
       List<String> questGrades)
       throws SQLException {
-    if (characterId <= 0 || tab < 0 || slot < 0 || stoneSlot < 0 || stoneId == null || stoneId.isBlank()) {
+    if (characterId <= 0 || tab < 0 || slot < 0 || stoneSlot < 0 || !EnhanceService.MATERIAL.equals(stoneId)) {
       throw new IllegalArgumentException("Invalid rune enhance parameters");
     }
     try (Connection conn = db.open();
