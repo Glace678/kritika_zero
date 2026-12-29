@@ -16,8 +16,10 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import javax.xml.XMLConstants;
 import javax.xml.parsers.DocumentBuilderFactory;
+import org.jfzr.feature.WriteTxn;
 import org.w3c.dom.Element;
 import org.w3c.dom.Node;
 
@@ -58,6 +60,9 @@ public final class ReturneeWishlistService {
     factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
     var doc = factory.newDocumentBuilder().parse(new ByteArrayInputStream(view));
     var root = (Element) doc.getElementsByTagName("ReturneeInfo").item(0);
+    if (root == null) {
+      throw new IllegalArgumentException("Missing <ReturneeInfo> root element: " + xmlPath);
+    }
     boolean enabled = Boolean.parseBoolean(attr(root, "IsEnableReturneeSystem"));
     double expBonus = Double.parseDouble(attr(root, "ExpBonusRateForReturnee"));
     int extraBoxes = Integer.parseInt(attr(root, "RewardItemCountForReturnee"));
@@ -114,6 +119,22 @@ public final class ReturneeWishlistService {
     }
   }
 
+  @FunctionalInterface
+  private interface SqlAction<T> {
+    T run() throws SQLException;
+  }
+
+  private <T> T inWriteTxn(Connection conn, SqlAction<T> action) throws SQLException {
+    if (!conn.getAutoCommit()) {
+      return action.run();
+    }
+    try (WriteTxn tx = WriteTxn.withFiveSecondWait(conn)) {
+      T result = action.run();
+      tx.commit();
+      return result;
+    }
+  }
+
   public WishlistStatus setWishlist(
       Connection conn, long characterId, String targetItemId, int threshold, long nowMs)
       throws SQLException {
@@ -122,18 +143,24 @@ public final class ReturneeWishlistService {
       throw new IllegalArgumentException("Invalid wishlist parameters");
     }
     String cleanItem = targetItemId.strip();
-    ensureSchema(conn);
-    try (var ps = conn.prepareStatement(
-        "INSERT INTO p14_returnee_wishlist(character_id,target_item_id,clears,threshold,updated_at_ms) "
-            + "VALUES(?,?,0,?,?) ON CONFLICT(character_id) DO UPDATE SET "
-            + "target_item_id=excluded.target_item_id, clears=0, threshold=excluded.threshold, updated_at_ms=excluded.updated_at_ms")) {
-      ps.setLong(1, characterId);
-      ps.setString(2, cleanItem);
-      ps.setInt(3, threshold);
-      ps.setLong(4, nowMs);
-      ps.executeUpdate();
-    }
-    return new WishlistStatus(characterId, cleanItem, 0, threshold, false);
+    return inWriteTxn(conn, () -> {
+      ensureSchema(conn);
+      try (var ps = conn.prepareStatement(
+          "INSERT INTO p14_returnee_wishlist(character_id,target_item_id,clears,threshold,updated_at_ms) "
+              + "VALUES(?,?,0,?,?) ON CONFLICT(character_id) DO UPDATE SET "
+              + "clears = CASE WHEN p14_returnee_wishlist.target_item_id = excluded.target_item_id "
+              + "THEN p14_returnee_wishlist.clears ELSE 0 END, "
+              + "target_item_id = excluded.target_item_id, "
+              + "threshold = excluded.threshold, "
+              + "updated_at_ms = excluded.updated_at_ms")) {
+        ps.setLong(1, characterId);
+        ps.setString(2, cleanItem);
+        ps.setInt(3, threshold);
+        ps.setLong(4, nowMs);
+        ps.executeUpdate();
+      }
+      return readStatus(conn, characterId);
+    });
   }
 
   public WishlistStatus recordStageClear(
@@ -141,49 +168,31 @@ public final class ReturneeWishlistService {
     if (characterId <= 0 || nowMs < 0) {
       throw new IllegalArgumentException("Invalid stage clear parameters");
     }
-    ensureSchema(conn);
     int increment = isReturnee && policy.enabled() ? 2 : 1;
-    try (var ps = conn.prepareStatement(
-        "UPDATE p14_returnee_wishlist SET clears = clears + ?, updated_at_ms = ? WHERE character_id = ?")) {
-      ps.setInt(1, increment);
-      ps.setLong(2, nowMs);
-      ps.setLong(3, characterId);
-      if (ps.executeUpdate() == 0) {
-        throw new IllegalStateException("Wishlist not set for character: " + characterId);
+    return inWriteTxn(conn, () -> {
+      ensureSchema(conn);
+      try (var ps = conn.prepareStatement(
+          "UPDATE p14_returnee_wishlist SET clears = clears + ?, updated_at_ms = ? WHERE character_id = ?")) {
+        ps.setInt(1, increment);
+        ps.setLong(2, nowMs);
+        ps.setLong(3, characterId);
+        if (ps.executeUpdate() == 0) {
+          throw new IllegalStateException("Wishlist not set for character: " + characterId);
+        }
       }
-    }
-    return readStatus(conn, characterId);
+      return readStatus(conn, characterId);
+    });
   }
 
   public String claimGuaranteedItem(Connection conn, long characterId, long nowMs) throws SQLException {
     if (characterId <= 0 || nowMs < 0) {
       throw new IllegalArgumentException("Invalid claim parameters");
     }
-    ensureSchema(conn);
-    boolean managedTx = conn.getAutoCommit();
-    if (managedTx) {
-      conn.setAutoCommit(false);
-    }
-    try {
-      WishlistStatus st = readStatus(conn, characterId);
-      if (!st.guaranteedReady()) {
-        throw new IllegalStateException("Wishlist pity threshold not yet reached");
-      }
-      resetPityAtomic(conn, characterId, nowMs);
-      if (managedTx) {
-        conn.commit();
-      }
-      return st.targetItemId();
-    } catch (SQLException | RuntimeException e) {
-      if (managedTx) {
-        conn.rollback();
-      }
-      throw e;
-    } finally {
-      if (managedTx) {
-        conn.setAutoCommit(true);
-      }
-    }
+    String auditToken = "legacy-" + characterId + "-" + nowMs + "-" + UUID.randomUUID();
+    return inWriteTxn(conn, () -> {
+      ensureSchema(conn);
+      return executeFreshClaim(conn, characterId, auditToken, nowMs).itemId();
+    });
   }
 
   public ClaimReceipt claimGuaranteedItemIdempotent(
@@ -192,44 +201,59 @@ public final class ReturneeWishlistService {
       throw new IllegalArgumentException("Invalid idempotent claim parameters");
     }
     String token = claimToken.strip();
+    return inWriteTxn(conn, () -> claimInsideTxn(conn, characterId, token, nowMs));
+  }
+
+  private ClaimReceipt claimInsideTxn(
+      Connection conn, long characterId, String token, long nowMs) throws SQLException {
     ensureSchema(conn);
-    boolean managedTx = conn.getAutoCommit();
-    if (managedTx) {
-      conn.setAutoCommit(false);
+    ClaimReceipt existing = findClaimReceipt(conn, token);
+    if (existing != null) {
+      return verifyReceiptOwner(existing, characterId, token);
     }
     try {
-      ClaimReceipt existing = findClaimReceipt(conn, token);
-      if (existing != null) {
-        if (existing.characterId() != characterId) {
-          throw new IllegalArgumentException("Claim token belongs to another character: " + token);
-        }
-        if (managedTx) {
-          conn.commit();
-        }
-        return existing;
+      return executeFreshClaim(conn, characterId, token, nowMs);
+    } catch (SQLException e) {
+      if (!isConstraintViolation(e)) {
+        throw e;
       }
-      ClaimReceipt fresh = executeFreshClaim(conn, characterId, token, nowMs);
-      if (managedTx) {
-        conn.commit();
-      }
-      return fresh;
-    } catch (SQLException | RuntimeException e) {
-      if (managedTx) {
-        conn.rollback();
+      ClaimReceipt raced = findClaimReceipt(conn, token);
+      if (raced != null) {
+        return verifyReceiptOwner(raced, characterId, token);
       }
       throw e;
-    } finally {
-      if (managedTx) {
-        conn.setAutoCommit(true);
+    } catch (IllegalStateException e) {
+      ClaimReceipt raced = findClaimReceipt(conn, token);
+      if (raced != null) {
+        return verifyReceiptOwner(raced, characterId, token);
       }
+      throw e;
     }
+  }
+
+  private static ClaimReceipt verifyReceiptOwner(
+      ClaimReceipt receipt, long characterId, String token) {
+    if (receipt.characterId() != characterId) {
+      throw new IllegalArgumentException("Claim token belongs to another character: " + token);
+    }
+    return receipt;
+  }
+
+  private static boolean isConstraintViolation(SQLException e) {
+    if ((e.getErrorCode() & 0xFF) == 19) {
+      return true;
+    }
+    String message = e.getMessage();
+    return message != null && message.contains("SQLITE_CONSTRAINT");
   }
 
   public List<ClaimReceipt> listClaimReceipts(Connection conn, long characterId) throws SQLException {
     if (characterId <= 0) {
       throw new IllegalArgumentException("Positive characterId required");
     }
-    ensureSchema(conn);
+    if (!tableExists(conn, "p14_returnee_wishlist_claim")) {
+      return List.of();
+    }
     List<ClaimReceipt> out = new ArrayList<>();
     try (var ps = conn.prepareStatement(
         "SELECT claim_token, target_item_id, claimed_at_ms FROM p14_returnee_wishlist_claim "
@@ -292,7 +316,12 @@ public final class ReturneeWishlistService {
   }
 
   public WishlistStatus readStatus(Connection conn, long characterId) throws SQLException {
-    ensureSchema(conn);
+    if (characterId <= 0) {
+      throw new IllegalArgumentException("Positive characterId required");
+    }
+    if (!tableExists(conn, "p14_returnee_wishlist")) {
+      throw new IllegalStateException("Wishlist missing for character: " + characterId);
+    }
     try (var ps = conn.prepareStatement(
         "SELECT target_item_id, clears, threshold FROM p14_returnee_wishlist WHERE character_id = ?")) {
       ps.setLong(1, characterId);
@@ -304,6 +333,16 @@ public final class ReturneeWishlistService {
         int clears = rs.getInt(2);
         int threshold = rs.getInt(3);
         return new WishlistStatus(characterId, item, clears, threshold, clears >= threshold);
+      }
+    }
+  }
+
+  private static boolean tableExists(Connection conn, String tableName) throws SQLException {
+    try (var ps = conn.prepareStatement(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?")) {
+      ps.setString(1, tableName);
+      try (var rs = ps.executeQuery()) {
+        return rs.next();
       }
     }
   }
