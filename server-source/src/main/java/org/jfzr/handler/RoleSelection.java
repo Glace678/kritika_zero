@@ -152,6 +152,9 @@ final class RoleSelection {
       return;
     }
 
+    if (clientSession.characterId() > 0 && clientSession.characterId() != currentCharacter.id()) {
+      game.partyService.onCharacterUnbind(clientSession);
+    }
     clientSession.selectCharacter(currentCharacter);
     long observedOwner = currentCharacter.accountId();
     game.ctx

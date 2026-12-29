@@ -231,6 +231,111 @@ public final class PhaseCMultiplayerRegression {
     exerciseDungeonAndCleanup(parties, sessions, seen, rxOps, leader, member, applicant, guest,
         created.partySerial());
     check(seen.equals(PartyModels.PARTY_C2S_OPCODES), "expected all 17 party ops, got " + seen.size());
+    testPartyCharacterUnbindAndSessionGuards();
+  }
+
+  private static void testPartyCharacterUnbindAndSessionGuards() {
+    testMemberUnbindDoesNotBlockEnterWaiting();
+    testLeaderUnbindTransfersLeaderAndReclaimsEmptyParty();
+    testCharSelectSessionRejectsInvite();
+    testStartEnterWaitingPrunesStaleGhostMember();
+  }
+
+  private static void testMemberUnbindDoesNotBlockEnterWaiting() {
+    SessionManager sessions = new SessionManager();
+    Map<Integer, List<Integer>> rxOps = new HashMap<>();
+    PartyRuntimeService parties = new PartyRuntimeService(sessions, new RoomInviteLobbyService(),
+        st -> true, (peer, pkt) -> rxOps.computeIfAbsent(peer.characterId(),
+            k -> new ArrayList<>()).add(pkt.opcode()));
+    Session alice = makeSession(sessions, 1, "Alice", "TownA", "S1", 0f, 0f);
+    Session bob = makeSession(sessions, 2, "Bob", "TownA", "S1", 5f, 0f);
+    check(parties.createParty(alice, "Run1", "TownA", 101, "Stage1", 1, 4, "", false).status()
+        == PartyModels.Status.OK, "case1 create party");
+    check(parties.invite(alice, "Bob").status() == PartyModels.Status.OK, "case1 invite Bob");
+    check(parties.respondInvite(bob, 0).status() == PartyModels.Status.OK, "case1 Bob accept");
+    rxOps.clear();
+    // Bob unbinds before characterId is reset to -1 while Bob is NOT ready.
+    parties.onCharacterUnbind(bob);
+    bob.characterId(-1);
+    check(parties.getMyPartyInfo(2) == null, "case1 Bob removed from party");
+    check(parties.memberIdsOf(1).equals(Set.of(1)), "case1 only Alice remains");
+    check(rxOps.getOrDefault(1, List.of()).contains(PartyModels.OP_S2C_LEAVE),
+        "case1 Alice received OP_S2C_LEAVE");
+    check(parties.setReady(alice, true).status() == PartyModels.Status.OK, "case1 Alice ready");
+    check(parties.handle(alice, new Packet(PartyModels.OP_C2S_START_ENTER_WAITING,
+        new PacketWriter().u32(1).toByteArray())), "case1 start enter waiting handled");
+    check(rxOps.getOrDefault(1, List.of()).contains(PartyModels.OP_S2C_COMPLETE_ENTER_WAITING),
+        "case1 Alice received OP_S2C_COMPLETE_ENTER_WAITING");
+  }
+
+  private static void testLeaderUnbindTransfersLeaderAndReclaimsEmptyParty() {
+    SessionManager sessions = new SessionManager();
+    Map<Integer, List<Integer>> rxOps = new HashMap<>();
+    PartyRuntimeService parties = new PartyRuntimeService(sessions, new RoomInviteLobbyService(),
+        st -> true, (peer, pkt) -> rxOps.computeIfAbsent(peer.characterId(),
+            k -> new ArrayList<>()).add(pkt.opcode()));
+    Session alice = makeSession(sessions, 1, "Alice", "TownA", "S1", 0f, 0f);
+    Session bob = makeSession(sessions, 2, "Bob", "TownA", "S1", 5f, 0f);
+    Session carol = makeSession(sessions, 3, "Carol", "TownA", "S1", 8f, 0f);
+    var created = parties.createParty(alice, "Run2", "TownA", 101, "Stage1", 1, 4, "", false);
+    int partySerial = created.party().partySerial();
+    check(parties.invite(alice, "Bob").status() == PartyModels.Status.OK, "case2 invite Bob");
+    check(parties.respondInvite(bob, 0).status() == PartyModels.Status.OK, "case2 Bob accept");
+    parties.onCharacterUnbind(alice);
+    alice.characterId(-1);
+    var afterLeaderUnbind = parties.getPartyInfo(partySerial);
+    check(afterLeaderUnbind != null && afterLeaderUnbind.leaderCharId() == 2,
+        "case2 leader transferred to Bob");
+    check(rxOps.getOrDefault(2, List.of()).contains(PartyModels.OP_S2C_SET_LEADER),
+        "case2 Bob received OP_S2C_SET_LEADER");
+    var joinRes = parties.requestJoinParty(carol, "Bob", "");
+    check(joinRes.status() == PartyModels.Status.OK,
+        "case2 Carol requestJoinParty no longer TARGET_OFFLINE, got " + joinRes.status());
+    parties.onCharacterUnbind(bob);
+    bob.characterId(-1);
+    check(parties.getPartyInfo(partySerial) == null, "case2 empty party reclaimed");
+  }
+
+  private static void testCharSelectSessionRejectsInvite() {
+    SessionManager sessions = new SessionManager();
+    PartyRuntimeService parties = new PartyRuntimeService(sessions, new RoomInviteLobbyService(),
+        st -> true, (peer, pkt) -> {});
+    Session alice = makeSession(sessions, 1, "Alice", "TownA", "S1", 0f, 0f);
+    Session dave = makeSession(sessions, 4, "Dave", "TownA", "S1", 12f, 0f);
+    check(parties.createParty(alice, "Run3", "TownA", 101, "Stage1", 1, 4, "", false).status()
+        == PartyModels.Status.OK, "case3 create party");
+    dave.characterId(-1);
+    check(parties.invite(alice, "Dave").status() == PartyModels.Status.TARGET_OFFLINE,
+        "case3 char-select session returns TARGET_OFFLINE");
+    check(parties.respondInvite(dave, 0).status() == PartyModels.Status.NO_PENDING_INVITE,
+        "case3 no pending invite recorded for characterId -1");
+  }
+
+  private static void testStartEnterWaitingPrunesStaleGhostMember() {
+    SessionManager sessions = new SessionManager();
+    Map<Integer, List<Integer>> rxOps = new HashMap<>();
+    PartyRuntimeService parties = new PartyRuntimeService(sessions, new RoomInviteLobbyService(),
+        st -> true, (peer, pkt) -> rxOps.computeIfAbsent(peer.characterId(),
+            k -> new ArrayList<>()).add(pkt.opcode()));
+    Session alice = makeSession(sessions, 1, "Alice", "TownA", "S1", 0f, 0f);
+    Session bob = makeSession(sessions, 2, "Bob", "TownA", "S1", 5f, 0f);
+    check(parties.createParty(alice, "Run4", "TownA", 101, "Stage1", 1, 4, "", false).status()
+        == PartyModels.Status.OK, "case4 create party");
+    check(parties.invite(alice, "Bob").status() == PartyModels.Status.OK, "case4 invite Bob");
+    check(parties.respondInvite(bob, 0).status() == PartyModels.Status.OK, "case4 Bob accept");
+    check(parties.setReady(alice, true).status() == PartyModels.Status.OK, "case4 Alice ready");
+    // Simulate abnormal stale ghost member whose session switched character without unbinding.
+    bob.characterId(200);
+    rxOps.clear();
+    var startRes = parties.startEnterWaiting(alice, 1);
+    check(startRes.status() == PartyModels.Status.OK,
+        "case4 stale ghost pruned and enter waiting succeeded, got " + startRes.status());
+    check(parties.getMyPartyInfo(2) == null && parties.memberIdsOf(1).equals(Set.of(1)),
+        "case4 ghost member cleaned from party");
+    check(rxOps.getOrDefault(1, List.of()).contains(PartyModels.OP_S2C_LEAVE),
+        "case4 Alice received OP_S2C_LEAVE for pruned ghost");
+    check(rxOps.getOrDefault(1, List.of()).contains(PartyModels.OP_S2C_COMPLETE_ENTER_WAITING),
+        "case4 Alice received OP_S2C_COMPLETE_ENTER_WAITING");
   }
 
   private static int joinNotices(Map<Integer, List<Integer>> received, int id) {

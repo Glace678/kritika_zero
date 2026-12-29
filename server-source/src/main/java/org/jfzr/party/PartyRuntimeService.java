@@ -278,6 +278,7 @@ public final class PartyRuntimeService {
 
   public ActionResult startEnterWaiting(Session leader, int parallelMazeStep) {
     PartySnapshot snap;
+    List<MemberSnapshot> pruned;
     boolean allReady;
     synchronized (state) {
       MutableParty p = state.byMember.get(leader.characterId());
@@ -287,11 +288,16 @@ public final class PartyRuntimeService {
       if (p.leaderCharId != leader.characterId()) {
         return new ActionResult(Status.LEADER_ONLY, 3, "LEADER_ONLY", p.snapshot());
       }
+      pruned = state.pruneInactiveMembers(p, leader.characterId());
       p.enterWaiting = true;
       p.parallelMazeStep = parallelMazeStep;
       allReady = p.members.values().stream().allMatch(m -> m.ready);
       state.bridgeLaunchRoom(leader.characterId());
       snap = p.snapshot();
+    }
+    for (MemberSnapshot removed : pruned) {
+      state.broadcast(snap, PartyModels.encodeLeave(removed.name(), removed.actorSerial(),
+          snap.leaderName(), false), -1);
     }
     state.broadcast(snap, PartyModels.encodeStepU32(PartyModels.OP_S2C_START_ENTER_WAITING,
         parallelMazeStep), -1);
@@ -436,12 +442,16 @@ public final class PartyRuntimeService {
     return PartyDirectoryOps.syncMemberInfo(state, member, hp, maxHp, mp, maxMp, level, classType);
   }
 
-  public void onDisconnect(Session session) {
+  public void onCharacterUnbind(Session session) {
     if (session != null && session.characterId() > 0) {
       synchronized (state) {
         state.pendingInvites.remove(session.account() + "#" + session.characterId());
       }
       leave(session);
     }
+  }
+
+  public void onDisconnect(Session session) {
+    onCharacterUnbind(session);
   }
 }
