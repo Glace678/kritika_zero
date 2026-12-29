@@ -24,6 +24,7 @@ import java.util.List;
 import javax.xml.stream.XMLInputFactory;
 import javax.xml.stream.XMLStreamReader;
 import org.jfzr.data.dao.EquipmentDao;
+import org.jfzr.data.dao.InventorySerialAllocator;
 
 public final class EquipmentMigration {
   private EquipmentMigration() {}
@@ -384,6 +385,8 @@ public final class EquipmentMigration {
       statement2.execute(
           "CREATE INDEX IF NOT EXISTS idx_item_detail_definition ON item_detail(item_def_id)");
     }
+
+    InventorySerialAllocator.ensureSchema(connection);
   }
 
   private static void rewriteLegacyEquipmentAliases(Connection connection) throws Exception {

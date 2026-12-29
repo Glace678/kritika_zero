@@ -7,10 +7,10 @@ package org.jfzr.feature;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
-import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
 import org.jfzr.data.dao.InventoryCapacityDao;
+import org.jfzr.data.dao.InventorySerialAllocator;
 import org.jfzr.util.SlotKey;
 
 final class InventoryBagStore {
@@ -178,10 +178,6 @@ final class InventoryBagStore {
   }
 
   static long nextSerial(Connection connection) throws Exception {
-    try (Statement statement = connection.createStatement();
-        ResultSet rows = statement.executeQuery(
-            "SELECT COALESCE(MAX(item_serial), 100000) + 1 FROM character_inventory");) {
-      return rows.next() ? rows.getLong(1) : 100001L;
-    }
+    return InventorySerialAllocator.nextLowSerial(connection);
   }
 }

@@ -9,6 +9,7 @@ import java.sql.*;
 import java.util.*;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.InventoryCapacityDao;
+import org.jfzr.data.dao.InventorySerialAllocator;
 import org.jfzr.economy.zenith.TownStackSaleJournal;
 import org.jfzr.util.SlotKey;
 
@@ -245,9 +246,7 @@ public final class BuyBackService {
     long original = sale.original(), serialHi = sale.serialHi(), serialLo = sale.serialLo();
     boolean full = sale.full();
     // On split stacks the still-owned remainder keeps its ID/serial. For a fully sold item
-    // preserve its ID.
-    // Other inventory producers allocate MAX(serial)+1: if they recycled a sold serial,
-    // allocate a new display serial.
+    // preserve its ID unless its display serial is already occupied in active inventory.
     try (var localFindCharacterInventory =
         connection.prepareStatement(
             "SELECT EXISTS(SELECT 1 FROM character_inventory WHERE id=?),EXISTS(SELECT 1 FROM character_inventory WHERE COALESCE(item_serial_hi,0)=? AND item_serial=?)")) {
@@ -269,17 +268,7 @@ public final class BuyBackService {
   }
 
   private static Serial allocateSerial(Connection connection) throws SQLException {
-    try (var statement = connection.createStatement();
-        var rows3 =
-            statement.executeQuery(
-                "SELECT COALESCE(MAX(item_serial),0)+1 FROM character_inventory WHERE COALESCE(item_serial_hi,0)=0")) {
-      rows3.next();
-      long serialLo = rows3.getLong(1);
-      if (serialLo > 0xffffffffL) {
-        throw new IllegalArgumentException("Inventory serial limit");
-      }
-      return new Serial(0, serialLo);
-    }
+    return new Serial(0, InventorySerialAllocator.nextLowSerial(connection));
   }
 
   private static void restoreInventory(

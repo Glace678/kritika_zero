@@ -4,18 +4,22 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】新增交易必须登记编号并验证失败回滚、满包和重复请求。
 package org.jfzr.economy;
 
+import java.sql.SQLException;
 import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.game.GameContext;
 import org.jfzr.gateway.RequestGroup;
 import org.jfzr.gateway.UnifiedOpcodeDispatcher.Scope;
 import org.jfzr.protocol.*;
 import org.jfzr.session.Session;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Routes binary-verified native local economy, disassembly, reidentify, repair, mail and bank
  * packets.
  */
 public final class EconomyPacketRouter {
+  private static final Logger log = LoggerFactory.getLogger(EconomyPacketRouter.class);
   private static final int CRAFT = 0xE4E4, REPAIR = 0xD1E1, CLAIM = 0x3096, DELETE = 0x28F6;
 
   private static void end(PacketReader packetReader) {
@@ -80,24 +84,58 @@ public final class EconomyPacketRouter {
         | IllegalArgumentException
         | ArithmeticException
         | RewardInventory.Full invalid) {
-      if (clientSession.characterId() > 0) {
-        if (op == 0x6F6B) {
-          ctx.sendPacket(
-              clientSession,
-              Phase8EconomyCodec.disassemblyResult(
-                  1, java.util.List.of(), java.util.List.of(), 0, java.util.List.of()));
-        } else if (op == 0xCA0C) {
-          ctx.sendPacket(clientSession, Phase8EconomyCodec.reassignOptionResult(1));
-        } else if (op == 0xDAFF) {
-          ctx.sendPacket(clientSession, Phase8EconomyCodec.reidentifyResult(1, 0, null, 0));
-        } else {
-          ctx.sendPacket(clientSession, new Packet(3695, RoleListBuilder.wstr(REJECT)));
-        }
-      }
+      sendFailure(ctx, clientSession, op);
+    } catch (SQLException failure) {
+      logSqlFailure(op, clientSession.characterId(), failure, failure);
+      sendFailure(ctx, clientSession, op);
     } catch (Exception failure) {
+      SQLException sqlCause = findSqlCause(failure);
+      if (sqlCause != null) {
+        logSqlFailure(op, clientSession.characterId(), sqlCause, failure);
+        sendFailure(ctx, clientSession, op);
+        return true;
+      }
       throw new IllegalStateException("Local town transaction failed", failure);
     }
     return true;
+  }
+
+  private static void logSqlFailure(int op, long characterId, SQLException rootCause, Throwable failure) {
+    log.error(
+        "Local town transaction database error: opcode=0x{} characterId={} rootCause={}",
+        Integer.toHexString(op),
+        characterId,
+        rootCause.getMessage(),
+        failure);
+  }
+
+  private static SQLException findSqlCause(Throwable failure) {
+    Throwable current = failure;
+    for (int depth = 0; current != null && depth < 16; depth++) {
+      if (current instanceof SQLException sql) {
+        return sql;
+      }
+      current = current.getCause();
+    }
+    return null;
+  }
+
+  private static void sendFailure(GameContext ctx, Session clientSession, int op) {
+    if (clientSession.characterId() <= 0) {
+      return;
+    }
+    if (op == 0x6F6B) {
+      ctx.sendPacket(
+          clientSession,
+          Phase8EconomyCodec.disassemblyResult(
+              1, java.util.List.of(), java.util.List.of(), 0, java.util.List.of()));
+    } else if (op == 0xCA0C) {
+      ctx.sendPacket(clientSession, Phase8EconomyCodec.reassignOptionResult(1));
+    } else if (op == 0xDAFF) {
+      ctx.sendPacket(clientSession, Phase8EconomyCodec.reidentifyResult(1, 0, null, 0));
+    } else {
+      ctx.sendPacket(clientSession, new Packet(3695, RoleListBuilder.wstr(REJECT)));
+    }
   }
 
   private static void dispatch(

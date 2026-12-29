@@ -218,12 +218,13 @@ public final class RewardInventory {
   private static final String INSERT_STACK = """
       INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,
                                      item_id,item_row_id,grade,durability,stack_count,equipped,tab)
-      VALUES(?,?,?,(SELECT COALESCE(MAX(item_serial),0)+1 FROM character_inventory),0,?,?,?,?,?,0,?)
+      VALUES(?,?,?,?,0,?,?,?,?,?,0,?)
       """;
 
   private static void allocateRewardStacks(Connection connection, long owner, String item, int remaining,
       RewardDefinition reward, int capacity, List<FeatureDb.InventoryChange> changes) throws Exception {
     var occupied = occupiedSlots(connection, owner, reward.tab());
+    InventorySerialAllocator.ensureSchema(connection);
     int slot = 0;
     try (var insert = connection.prepareStatement(INSERT_STACK); var ids = connection.createStatement()) {
       while (remaining > 0) {
@@ -234,7 +235,8 @@ public final class RewardInventory {
           throw new Full();
         }
         int stack = Math.min(remaining, reward.maxStack());
-        var row = insertStack(insert, ids, owner, item, reward, slot, stack);
+        long serial = InventorySerialAllocator.nextLowSerial(connection);
+        var row = insertStack(insert, ids, owner, item, reward, slot, stack, serial);
         changes.add(new FeatureDb.InventoryChange(row, stack));
         remaining -= stack;
         slot++; // These inserts always take the first free slot; no earlier one can reopen here.
@@ -243,16 +245,17 @@ public final class RewardInventory {
   }
 
   private static FeatureDb.InvRow insertStack(PreparedStatement insert, Statement ids, long owner,
-      String item, RewardDefinition reward, int slot, int stack) throws Exception {
+      String item, RewardDefinition reward, int slot, int stack, long serial) throws Exception {
     insert.setLong(1, owner);
     insert.setInt(2, SlotKey.of(slot));
     insert.setInt(3, slot);
-    insert.setString(4, item);
-    insert.setLong(5, reward.rowId());
-    insert.setString(6, reward.grade());
-    insert.setDouble(7, reward.durability());
-    insert.setInt(8, stack);
-    insert.setInt(9, reward.tab());
+    insert.setLong(4, serial);
+    insert.setString(5, item);
+    insert.setLong(6, reward.rowId());
+    insert.setString(7, reward.grade());
+    insert.setDouble(8, reward.durability());
+    insert.setInt(9, stack);
+    insert.setInt(10, reward.tab());
     if (insert.executeUpdate() != 1) {
       throw new java.sql.SQLException("Reward stack insert was not persisted");
     }
