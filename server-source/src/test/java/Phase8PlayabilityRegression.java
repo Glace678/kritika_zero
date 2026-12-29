@@ -407,6 +407,7 @@ public final class Phase8PlayabilityRegression {
       }
       bankLifecycle(db);
       routerPersistence(db);
+      imprintingSerialAndCoinOverflow(tmpDir);
       reidentifyRouterFailClosed(db, tmpDir);
     } finally {
       try (var walk = Files.walk(tmpDir)) {
@@ -686,5 +687,107 @@ public final class Phase8PlayabilityRegression {
         luaDir.resolve("GetDisassembleOutputId.lua"),
         "function GetDisassembleOutputId(l,g) return 'Mat' end\n");
     return res;
+  }
+
+  private static void imprintingSerialAndCoinOverflow(Path tmpDir) throws Exception {
+    try (var db = new Database(tmpDir.resolve("p8-imprint-serial.db").toString())) {
+      db.applySchema();
+      org.jfzr.data.EquipmentMigration.apply(db);
+      try (Connection conn = db.open();
+          var st = conn.createStatement()) {
+        st.execute("CREATE TABLE IF NOT EXISTS ImprintingInfo(Id TEXT PRIMARY KEY,BigImprintingTag TEXT)");
+        st.execute("INSERT INTO ImprintingInfo VALUES('Imp_Seq','')");
+        st.execute("INSERT INTO account(id,login,password_hash) VALUES(10,'p8_seq','')");
+        st.execute(
+            "INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,gold) "
+                + "VALUES(101,10,0,'SeqHero',1,60,1000)");
+        st.execute(
+            "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+                + "item_row_id,item_id,tab,stack_count,equipped,enhance_level,grade,durability,option_choice) "
+                + "VALUES(1,101,"
+                + org.jfzr.util.SlotKey.of(0)
+                + ",0,1,0,0,'Imp_Seq',3,6,0,0,'LOW',100.0,'')");
+        st.execute("INSERT OR REPLACE INTO item_serial_seq(id,next_serial) VALUES(1,5000)");
+      }
+      Phase8GameplayRouter.updateImprintingCoins(db, 101, 200);
+      Phase8GameplayRouter.composeImprinting(db, 101, "Imp_Seq", 1, 1);
+      req(
+          queryLong(
+                  db,
+                  "SELECT item_serial FROM character_inventory WHERE character_id=101 AND item_id='Imp_Seq' AND enhance_level=1")
+              == 5000L,
+          "composed imprinting must allocate serial from item_serial_seq (>= 5000)");
+      req(
+          queryLong(db, "SELECT next_serial FROM item_serial_seq WHERE id=1") == 5001L,
+          "item_serial_seq must advance to 5001 after new imprinting insert");
+
+      // Merging into existing grade-1 stack must not consume a new serial.
+      Phase8GameplayRouter.composeImprinting(db, 101, "Imp_Seq", 1, 1);
+      req(
+          queryLong(
+                  db,
+                  "SELECT stack_count FROM character_inventory WHERE character_id=101 AND item_id='Imp_Seq' AND enhance_level=1")
+              == 2L,
+          "second grade-1 compose merges into existing stack");
+      req(
+          queryLong(db, "SELECT next_serial FROM item_serial_seq WHERE id=1") == 5001L,
+          "stack merge must not advance item_serial_seq");
+
+      // Composing grade-2 inserts a new stack and consumes serial 5001 -> next_serial 5002.
+      Phase8GameplayRouter.composeImprinting(db, 101, "Imp_Seq", 2, 1);
+      req(
+          queryLong(
+                  db,
+                  "SELECT item_serial FROM character_inventory WHERE character_id=101 AND item_id='Imp_Seq' AND enhance_level=2")
+              == 5001L,
+          "grade-2 composed imprinting must allocate monotonic serial 5001");
+      req(
+          queryLong(db, "SELECT next_serial FROM item_serial_seq WHERE id=1") == 5002L,
+          "item_serial_seq must advance to 5002");
+
+      // Coin int32 overflow protection and full transaction rollback.
+      try (Connection conn = db.open();
+          var st = conn.createStatement()) {
+        st.execute(
+            "UPDATE p8_imprinting_wallet SET coin_count="
+                + (Integer.MAX_VALUE - 1)
+                + " WHERE character_id=101");
+        st.execute(
+            "UPDATE character_inventory SET stack_count=5 WHERE character_id=101 AND item_id='Imp_Seq' AND enhance_level=0");
+      }
+      boolean overflowRejected = false;
+      try {
+        Phase8GameplayRouter.disassembleImprinting(db, 101, "Imp_Seq", 0, 2);
+      } catch (IllegalStateException expected) {
+        overflowRejected = true;
+      }
+      req(overflowRejected, "disassemble exceeding Integer.MAX_VALUE coins must throw IllegalStateException");
+      req(
+          queryLong(db, "SELECT coin_count FROM p8_imprinting_wallet WHERE character_id=101")
+              == (long) Integer.MAX_VALUE - 1L,
+          "overflowed disassemble must roll back wallet balance");
+      req(
+          queryLong(
+                  db,
+                  "SELECT stack_count FROM character_inventory WHERE character_id=101 AND item_id='Imp_Seq' AND enhance_level=0")
+              == 5L,
+          "overflowed disassemble must roll back consumed imprinting items");
+
+      int exactMax = Phase8GameplayRouter.disassembleImprinting(db, 101, "Imp_Seq", 0, 1);
+      req(exactMax == Integer.MAX_VALUE, "exact Integer.MAX_VALUE coin credit must succeed");
+
+      boolean directOverflowRejected = false;
+      try {
+        Phase8GameplayRouter.updateImprintingCoins(db, 101, 1);
+      } catch (IllegalStateException expected) {
+        directOverflowRejected = true;
+      }
+      req(directOverflowRejected, "direct coin credit past Integer.MAX_VALUE must throw IllegalStateException");
+      req(
+          queryLong(db, "SELECT coin_count FROM p8_imprinting_wallet WHERE character_id=101")
+              == (long) Integer.MAX_VALUE,
+          "wallet must remain at Integer.MAX_VALUE without wrap-around");
+    }
+    System.out.println("PASS: Imprinting compose serial monotonicity & coin int32 overflow rollback");
   }
 }

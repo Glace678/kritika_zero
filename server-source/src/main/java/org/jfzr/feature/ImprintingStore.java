@@ -15,6 +15,7 @@ import java.util.List;
 import java.util.Set;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.InventoryCapacityDao;
+import org.jfzr.data.dao.InventorySerialAllocator;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.util.SlotKey;
 import static org.jfzr.feature.Phase8GameplayRouter.COMPOSE_COIN_COST_PER_UNIT;
@@ -31,7 +32,7 @@ final class ImprintingStore {
       INSERT INTO character_inventory(
           character_id,slot_key,slot_index,item_serial,item_serial_hi,
           item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level)
-      VALUES(?,?,?,(SELECT COALESCE(MAX(item_serial),0)+1 FROM character_inventory),0,?,?,?,?,?,0,?,?)
+      VALUES(?,?,?,?,0,?,?,?,?,?,0,?,?)
       """;
 
   private record ItemMeta(long rowId, int maxStack, String grade, double durability) {}
@@ -393,7 +394,7 @@ final class ImprintingStore {
           throw new IllegalArgumentException("Inventory capacity exceeded");
         }
         int stack = Math.min(remaining, meta.maxStack());
-        insertImprintingStack(insert, owner, id, grade, meta, slot, stack);
+        insertImprintingStack(connection, insert, owner, id, grade, meta, slot, stack);
         remaining -= stack;
         slot++;
       }
@@ -401,6 +402,7 @@ final class ImprintingStore {
   }
 
   private static void insertImprintingStack(
+      Connection connection,
       PreparedStatement insert,
       long owner,
       String id,
@@ -409,16 +411,18 @@ final class ImprintingStore {
       int slot,
       int stack)
       throws SQLException {
+    long serial = InventorySerialAllocator.nextLowSerial(connection);
     insert.setLong(1, owner);
     insert.setInt(2, SlotKey.of(slot));
     insert.setInt(3, slot);
-    insert.setString(4, id);
-    insert.setLong(5, meta.rowId());
-    insert.setString(6, meta.grade());
-    insert.setDouble(7, meta.durability());
-    insert.setInt(8, stack);
-    insert.setInt(9, IMPRINTING_TAB);
-    insert.setInt(10, grade);
+    insert.setLong(4, serial);
+    insert.setString(5, id);
+    insert.setLong(6, meta.rowId());
+    insert.setString(7, meta.grade());
+    insert.setDouble(8, meta.durability());
+    insert.setInt(9, stack);
+    insert.setInt(10, IMPRINTING_TAB);
+    insert.setInt(11, grade);
     if (insert.executeUpdate() != 1) {
       throw new SQLException("Imprinting result was not inserted");
     }

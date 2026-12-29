@@ -35,19 +35,38 @@ final class ImprintingCoins {
 
   static int creditImprintingCoinsInTx(Connection connection, long owner, int delta)
       throws SQLException {
+    if (delta <= 0) {
+      throw new IllegalArgumentException("Imprinting coin credit delta must be positive");
+    }
     ProgressionSchema.exec(
         connection,
         "INSERT INTO p8_imprinting_wallet(character_id,coin_count) VALUES(?,0) ON CONFLICT DO NOTHING",
         owner);
+    int maxBefore = Integer.MAX_VALUE - delta;
     int changed = ProgressionSchema.exec(
         connection,
-        "UPDATE p8_imprinting_wallet SET coin_count=coin_count+? WHERE character_id=?",
+        "UPDATE p8_imprinting_wallet SET coin_count=coin_count+? WHERE character_id=? AND coin_count<=?",
         delta,
-        owner);
+        owner,
+        maxBefore);
     if (changed != 1) {
+      if (readImprintingCoinsLong(connection, owner) > maxBefore) {
+        throw new IllegalStateException("Imprinting wallet credit exceeded int32 limit");
+      }
       throw new SQLException("Imprinting wallet credit was not saved");
     }
     return readImprintingCoins(connection, owner);
+  }
+
+  private static long readImprintingCoinsLong(Connection connection, long owner)
+      throws SQLException {
+    try (PreparedStatement stmt =
+        connection.prepareStatement("SELECT coin_count FROM p8_imprinting_wallet WHERE character_id=?")) {
+      stmt.setLong(1, owner);
+      try (ResultSet rows = stmt.executeQuery()) {
+        return rows.next() ? rows.getLong(1) : 0L;
+      }
+    }
   }
 
   private static int readImprintingCoins(Connection connection, long owner) throws SQLException {
