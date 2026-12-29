@@ -20,6 +20,7 @@ import org.jfzr.data.sdb.SdbRelationLayout.Pointer;
 import java.util.LinkedHashSet;
 import java.util.List;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.TransactionRollback;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -196,17 +197,27 @@ public final class RelationBuilder {
   private void buildDerived() throws Exception {
     try (var connection = db.open()) {
       connection.setAutoCommit(false);
-      if (tableExists(connection, "ShopInfo")) {
-        classifyShops(connection);
-      }
-      if (tableExists(connection, "SellItem")) {
-        addColumn(connection, "SellItem", "RowKind", "TEXT");
-        try (var statement = connection.createStatement()) {
-          statement.executeUpdate("UPDATE SellItem SET RowKind = CASE"
-              + " WHEN _parent_table = 'LimitedNpcShopItemInfo' THEN 'LIMIT' ELSE 'GOODS' END");
+      try {
+        if (tableExists(connection, "ShopInfo")) {
+          classifyShops(connection);
         }
+        if (tableExists(connection, "SellItem")) {
+          updateSellItemRowKind(connection);
+        }
+        connection.commit();
+      } catch (Exception failure) {
+        TransactionRollback.connection(connection, failure);
+        throw failure;
       }
-      connection.commit();
+    }
+  }
+
+  private static void updateSellItemRowKind(Connection connection) throws Exception {
+    addColumn(connection, "SellItem", "RowKind", "TEXT");
+    try (var statement = connection.createStatement()) {
+      statement.executeUpdate(
+          "UPDATE SellItem SET RowKind = CASE"
+              + " WHEN _parent_table = 'LimitedNpcShopItemInfo' THEN 'LIMIT' ELSE 'GOODS' END");
     }
   }
 
@@ -245,47 +256,51 @@ public final class RelationBuilder {
   }
 
   private long buildContextualSellItem() throws Exception {
-    long identifier = 0L;
-
     try (Connection connection = this.db.open()) {
       if (!tableExists(connection, "SellItem")) {
         return 0L;
       }
 
       connection.setAutoCommit(false);
-      addColumn(connection, "SellItem", "Shop_row_id", "INTEGER");
-      addColumn(connection, "SellItem", "SellItemRef_row_id", "INTEGER");
-      addColumn(connection, "SellItem", "SellItemRef_shop_id", "TEXT");
-
-      try (Statement statement = connection.createStatement()) {
-        statement.executeUpdate(
-            "UPDATE SellItem SET Shop_row_id = CASE WHEN _parent_table = 'ShopInfo' THEN CAST(_parent_row_id AS INTEGER) ELSE (SELECT l.Shop_row_id FROM LimitedNpcShopItemInfo l WHERE l.row_id = CAST(SellItem._parent_row_id AS INTEGER)) END");
-        statement.executeUpdate(
-            "UPDATE SellItem SET SellItemRef_shop_id = (SELECT l.Id FROM LimitedNpcShopItemInfo l WHERE l.row_id = CAST(SellItem._parent_row_id AS INTEGER))");
-        statement.executeUpdate(
-            "UPDATE SellItem SET SellItemRef_row_id = (SELECT si.row_id FROM SellItem si JOIN ShopInfo sp ON CAST(si._parent_row_id AS INTEGER) = sp.row_id WHERE si._parent_type = 'Apple::Sdb::ShopInfo'   AND sp.Id = SellItem.SellItemRef_shop_id   AND si.Id = SellItem.SellItemId ORDER BY (sp.IsCanonical = 1) DESC, si.row_id LIMIT 1) WHERE SellItemId IS NOT NULL AND SellItemId <> ''");
-        statement.executeUpdate(
-            "CREATE INDEX IF NOT EXISTS idx_SellItem_Shop_row_id ON SellItem (Shop_row_id)");
-        statement.executeUpdate(
-            "CREATE INDEX IF NOT EXISTS idx_SellItem_SellItemRef_row_id ON SellItem (SellItemRef_row_id)");
+      try {
+        populateContextualSellItem(connection);
+        long currentScalar =
+            scalar(connection, "SELECT COUNT(*) FROM SellItem WHERE RowKind = 'GOODS'");
+        long localScalar =
+            scalar(connection, "SELECT COUNT(*) FROM SellItem WHERE RowKind = 'LIMIT'");
+        long scalar2 =
+            scalar(
+                connection,
+                "SELECT COUNT(*) FROM SellItem WHERE RowKind = 'LIMIT' AND SellItemRef_row_id IS NOT NULL");
+        connection.commit();
+        log.info(
+            "  SellItem: \u5546\u54c1={} \u9650\u8d2d={}\uff08\u540c\u5e97\u89e3\u6790 {}\uff09",
+            new Object[] {currentScalar, localScalar, scalar2});
+        return scalar2;
+      } catch (Exception failure) {
+        TransactionRollback.connection(connection, failure);
+        throw failure;
       }
-
-      connection.commit();
-      long currentScalar =
-          scalar(connection, "SELECT COUNT(*) FROM SellItem WHERE RowKind = 'GOODS'");
-      long localScalar =
-          scalar(connection, "SELECT COUNT(*) FROM SellItem WHERE RowKind = 'LIMIT'");
-      long scalar2 =
-          scalar(
-              connection,
-              "SELECT COUNT(*) FROM SellItem WHERE RowKind = 'LIMIT' AND SellItemRef_row_id IS NOT NULL");
-      log.info(
-          "  SellItem: \u5546\u54c1={} \u9650\u8d2d={}\uff08\u540c\u5e97\u89e3\u6790 {}\uff09",
-          new Object[] {currentScalar, localScalar, scalar2});
-      identifier = scalar2;
     }
+  }
 
-    return identifier;
+  private static void populateContextualSellItem(Connection connection) throws Exception {
+    addColumn(connection, "SellItem", "Shop_row_id", "INTEGER");
+    addColumn(connection, "SellItem", "SellItemRef_row_id", "INTEGER");
+    addColumn(connection, "SellItem", "SellItemRef_shop_id", "TEXT");
+
+    try (Statement statement = connection.createStatement()) {
+      statement.executeUpdate(
+          "UPDATE SellItem SET Shop_row_id = CASE WHEN _parent_table = 'ShopInfo' THEN CAST(_parent_row_id AS INTEGER) ELSE (SELECT l.Shop_row_id FROM LimitedNpcShopItemInfo l WHERE l.row_id = CAST(SellItem._parent_row_id AS INTEGER)) END");
+      statement.executeUpdate(
+          "UPDATE SellItem SET SellItemRef_shop_id = (SELECT l.Id FROM LimitedNpcShopItemInfo l WHERE l.row_id = CAST(SellItem._parent_row_id AS INTEGER))");
+      statement.executeUpdate(
+          "UPDATE SellItem SET SellItemRef_row_id = (SELECT si.row_id FROM SellItem si JOIN ShopInfo sp ON CAST(si._parent_row_id AS INTEGER) = sp.row_id WHERE si._parent_type = 'Apple::Sdb::ShopInfo'   AND sp.Id = SellItem.SellItemRef_shop_id   AND si.Id = SellItem.SellItemId ORDER BY (sp.IsCanonical = 1) DESC, si.row_id LIMIT 1) WHERE SellItemId IS NOT NULL AND SellItemId <> ''");
+      statement.executeUpdate(
+          "CREATE INDEX IF NOT EXISTS idx_SellItem_Shop_row_id ON SellItem (Shop_row_id)");
+      statement.executeUpdate(
+          "CREATE INDEX IF NOT EXISTS idx_SellItem_SellItemRef_row_id ON SellItem (SellItemRef_row_id)");
+    }
   }
 
   public static record Report(
