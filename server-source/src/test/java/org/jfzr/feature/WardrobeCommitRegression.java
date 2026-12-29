@@ -97,7 +97,7 @@ public final class WardrobeCommitRegression {
             + "EquipInfo_LimitLevel,StatusCondition_key)",
         "CREATE TABLE ClassInfo(ClassType,EquipCategories)",
         "CREATE TABLE character_inventory(id INTEGER PRIMARY KEY,character_id,item_row_id,item_id,tab,"
-            + "slot_index,slot_key,stack_count,equipped,option_choice)",
+            + "slot_index,slot_key,stack_count,equipped,option_choice,expire_time TEXT)",
         "CREATE TABLE character_equipment(character_id,slot,equip_id,instance_id,source,updated_at,"
             + "PRIMARY KEY(character_id,slot))",
         "INSERT INTO game_character VALUES(1,10,1),(2,10,1)",
@@ -106,10 +106,10 @@ public final class WardrobeCommitRegression {
         "INSERT INTO equipment_slot_map VALUES('HEAD','','EQUIPMENT_TAB','BASIC',0,0,1)",
         "INSERT INTO ItemInfo VALUES(1,'Hat','HEAD','ARMOR','(1,99)','')",
         "INSERT INTO ClassInfo VALUES(1,'ARMOR')",
-        "INSERT INTO character_inventory VALUES(101,1,1,'Hat',4,2,2,1,0,''),"
-            + "(102,2,1,'Hat',4,2,2,1,0,'')");
+        "INSERT INTO character_inventory VALUES(101,1,1,'Hat',4,2,2,1,0,'',''),"
+            + "(102,2,1,'Hat',4,2,2,1,0,'','')");
     if (swap) {
-      sql(db, "INSERT INTO character_inventory VALUES(103,1,1,'Hat',4,-1,0,1,1,'')",
+      sql(db, "INSERT INTO character_inventory VALUES(103,1,1,'Hat',4,-1,0,1,1,'','')",
           "INSERT INTO character_equipment VALUES(1,'HEAD',1,103,'before',0)");
     }
   }

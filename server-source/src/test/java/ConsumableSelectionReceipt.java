@@ -63,7 +63,7 @@ public final class ConsumableSelectionReceipt {
         """
         CREATE TABLE character_inventory(id INTEGER PRIMARY KEY,character_id INT,slot_key INT,slot_index INT,
           item_serial INT,item_serial_hi INT,item_id TEXT,item_row_id INT,grade TEXT,durability REAL,
-          stack_count INT,equipped INT,tab INT,option_choice TEXT,UNIQUE(character_id,tab,slot_index))
+          stack_count INT,equipped INT,tab INT,option_choice TEXT,expire_time TEXT,UNIQUE(character_id,tab,slot_index))
         """,
         "CREATE TABLE gameplay_setting(key TEXT,value TEXT)",
         "CREATE TABLE consumable_item_definition(item_id TEXT PRIMARY KEY,definition_xml TEXT)",
