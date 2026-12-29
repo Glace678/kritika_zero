@@ -58,6 +58,7 @@ public final class LoopG08ForceSystemRegression {
         var game = new Phase9Endgame(db, 1L, tmp.toString(), Clock.systemUTC());
         testUnlockPrerequisitesAndRollback(db, game);
         testRerollDualSlotStateMachine(db, game, tmp.toString());
+        testResourceRootFallbackAndXmlWhitelist(db, tmp.toString(), tmp);
         testEnhancePityCurveAndRollback(db, game);
         testActivationSwitchAndAggregation(db, game, tmp.toString());
         testWireCodecAndBoundaryValidation(db, game);
@@ -238,6 +239,45 @@ public final class LoopG08ForceSystemRegression {
     Map<String, Double> afterDiscard = Phase9ForceActivities.aggregateActiveStats(db, 1L, root);
     check(Math.abs(afterDiscard.getOrDefault("AttackPower", 0.0) - 10.0) < 1e-6, "放弃后保留原 AttackPower=10");
     check(Math.abs(afterDiscard.getOrDefault("CritRate", 0.0) - 0.50) < 1e-6, "放弃后保留原 CritRate=0.50");
+  }
+
+  private static void testResourceRootFallbackAndXmlWhitelist(
+      Database db, String root, Path tmp) throws Exception {
+    int f1 = (int) OpcodeHash.hash("Force01");
+    Path emptyRoot = Files.createDirectories(tmp.resolve("empty-res"));
+    String prevRoot = System.getProperty("jfzr.resourceRoot");
+    try {
+      System.setProperty("jfzr.resourceRoot", root);
+      Map<String, Double> snapStats = Phase9ForceActivities.querySnapshot(db, 1L).aggregatedStats();
+      Map<String, Double> twoArgAgg = Phase9ForceActivities.aggregateActiveStats(db, 1L);
+      Map<String, Double> threeArgAgg = Phase9ForceActivities.aggregateActiveStats(db, 1L, root);
+      check(Math.abs(snapStats.getOrDefault("CritRate", 0.0) - 0.50) < 1e-6, "两参 querySnapshot 回退 jfzr.resourceRoot 缩放 CritRate=0.50");
+      check(Math.abs(twoArgAgg.getOrDefault("CritRate", 0.0) - 0.50) < 1e-6, "两参 aggregateActiveStats 缩放 CritRate=0.50");
+      check(Math.abs(threeArgAgg.getOrDefault("CritRate", 0.0) - 0.50) < 1e-6, "三参 aggregateActiveStats 缩放 CritRate=0.50");
+
+      execSql(db, "INSERT INTO p9_force_stats(owner,k,name,applied,pending) VALUES (1," + f1 + ",'RogueStat',9999,9999)");
+      execSql(db, "UPDATE p9_force_stats SET applied=999 WHERE owner=1 AND k=" + f1 + " AND name='AttackPower'");
+      Map<String, Double> filtered = Phase9ForceActivities.querySnapshot(db, 1L).aggregatedStats();
+      check(!filtered.containsKey("RogueStat"), "XML 模式过滤未登记脏词条 RogueStat");
+      check(Math.abs(filtered.getOrDefault("AttackPower", 0.0) - 100.0) < 1e-6, "XML 模式超上限 AttackPower 裁剪至 cap=100");
+
+      execSql(db, "INSERT INTO p9_force(owner,k,opt,saved,cube) VALUES (1,1001,2001,2001,4)");
+      execSql(db, "INSERT INTO p9_force_stats(owner,k,name,applied,pending) VALUES (1,1001,'SynthStat',25,25)");
+      check(!Phase9ForceActivities.querySnapshot(db, 1L).aggregatedStats().containsKey("SynthStat"), "XML 模式忽略未登记合成词条");
+      System.setProperty("jfzr.resourceRoot", emptyRoot.toString());
+      check(Math.abs(Phase9ForceActivities.querySnapshot(db, 1L).aggregatedStats().getOrDefault("SynthStat", 0.0) - 25.0) < 1e-6, "无 XML 最小夹具模式保留合成词条汇总");
+      System.clearProperty("jfzr.resourceRoot");
+      check(Math.abs(Phase9ForceActivities.querySnapshot(db, 1L).aggregatedStats().getOrDefault("SynthStat", 0.0) - 25.0) < 1e-6, "清除 resourceRoot 时保留合成词条汇总");
+    } finally {
+      execSql(db, "DELETE FROM p9_force_stats WHERE owner=1 AND (name='RogueStat' OR k=1001)");
+      execSql(db, "DELETE FROM p9_force WHERE owner=1 AND k=1001");
+      execSql(db, "UPDATE p9_force_stats SET applied=10 WHERE owner=1 AND k=" + f1 + " AND name='AttackPower'");
+      if (prevRoot == null) {
+        System.clearProperty("jfzr.resourceRoot");
+      } else {
+        System.setProperty("jfzr.resourceRoot", prevRoot);
+      }
+    }
   }
 
   private static void testEnhancePityCurveAndRollback(Database db, Phase9Endgame game)
