@@ -13,6 +13,7 @@ import java.security.*;
 import java.sql.*;
 import java.util.*;
 import org.jfzr.admin.AdminSupport;
+import org.jfzr.feature.WriteTxn;
 import org.jfzr.feature.zenith.guides.*;
 
 public final class CommunityBuildGuideService implements AutoCloseable {
@@ -162,12 +163,50 @@ public final class CommunityBuildGuideService implements AutoCloseable {
     return (String) r.get(0).get("card");
   }
 
-  public String current(String role) throws SQLException {
+  private static void requireRole(String role) {
+    require(role != null && !role.isBlank(), "non-blank role required");
+  }
+
+  private static void requirePage(int page, int pageSize) {
+    require(page >= 1, "page must be >= 1");
+    require(pageSize >= 1 && pageSize <= MAX_PAGE_SIZE, "pageSize must be 1.." + MAX_PAGE_SIZE);
+  }
+
+  @FunctionalInterface
+  private interface SqlSupplier<T> {
+    T get() throws SQLException;
+  }
+
+  private <T> T readSnapshot(SqlSupplier<T> action) throws SQLException {
+    shelf.setAutoCommit(false);
+    try {
+      T result = action.get();
+      shelf.commit();
+      return result;
+    } catch (SQLException | RuntimeException e) {
+      try {
+        shelf.rollback();
+      } catch (SQLException suppressed) {
+        e.addSuppressed(suppressed);
+      }
+      throw e;
+    } finally {
+      shelf.setAutoCommit(true);
+    }
+  }
+
+  private String currentUnchecked(String role) throws SQLException {
     var rows = AdminSupport.rows(shelf, "SELECT id FROM p18_pinned_builds WHERE role=?", role);
     return rows.isEmpty() ? "stock" : (String) rows.get(0).get("id");
   }
 
+  public String current(String role) throws SQLException {
+    requireRole(role);
+    return currentUnchecked(role);
+  }
+
   public String pin(String role, String id) throws SQLException {
+    requireRole(role);
     stored(role, id);
     AdminSupport.update(
         shelf,
@@ -178,14 +217,29 @@ public final class CommunityBuildGuideService implements AutoCloseable {
   }
 
   public boolean like(String role, String id, boolean liked) throws SQLException {
-    stored(role, id);
-    AdminSupport.update(
-        shelf,
-        "UPDATE p18_community_builds SET liked=? WHERE role=? AND id=?",
-        liked ? 1 : 0,
-        role,
-        id);
-    return liked;
+    requireRole(role);
+    try (var tx = WriteTxn.withFiveSecondWait(shelf)) {
+      stored(role, id);
+      AdminSupport.update(
+          shelf,
+          "UPDATE p18_community_builds SET liked=? WHERE role=? AND id=?",
+          liked ? 1 : 0,
+          role,
+          id);
+      if (liked) {
+        AdminSupport.update(
+            shelf,
+            "INSERT OR IGNORE INTO p18_build_likes(role,id,actor_id,created_at_ms)"
+                + " VALUES(?,?,0,unixepoch()*1000)",
+            role,
+            id);
+      } else {
+        AdminSupport.update(
+            shelf, "DELETE FROM p18_build_likes WHERE role=? AND id=? AND actor_id=0", role, id);
+      }
+      tx.commit();
+      return liked;
+    }
   }
 
   public ReactionSummary toggleLike(
@@ -201,26 +255,41 @@ public final class CommunityBuildGuideService implements AutoCloseable {
   private ReactionSummary toggleReaction(
       String table, String role, String id, long actorId, boolean active, long nowMs)
       throws SQLException {
+    requireRole(role);
     require(actorId > 0 && nowMs >= 0, "positive actorId and non-negative timestamp required");
-    stored(role, id);
-    if (active) {
-      AdminSupport.update(
-          shelf,
-          "INSERT OR IGNORE INTO " + table + "(role,id,actor_id,created_at_ms) VALUES(?,?,?,?)",
-          role,
-          id,
-          actorId,
-          nowMs);
-    } else {
-      AdminSupport.update(
-          shelf, "DELETE FROM " + table + " WHERE role=? AND id=? AND actor_id=?", role, id, actorId);
+    try (var tx = WriteTxn.withFiveSecondWait(shelf)) {
+      stored(role, id);
+      if (active) {
+        AdminSupport.update(
+            shelf,
+            "INSERT OR IGNORE INTO " + table + "(role,id,actor_id,created_at_ms) VALUES(?,?,?,?)",
+            role,
+            id,
+            actorId,
+            nowMs);
+      } else {
+        AdminSupport.update(
+            shelf,
+            "DELETE FROM " + table + " WHERE role=? AND id=? AND actor_id=?",
+            role,
+            id,
+            actorId);
+      }
+      var summary = readReactionSummary(role, id, actorId);
+      tx.commit();
+      return summary;
     }
-    return reactionSummary(role, id, actorId);
   }
 
   public ReactionSummary reactionSummary(String role, String id, long actorId) throws SQLException {
+    requireRole(role);
     require(actorId > 0, "positive actorId required");
     stored(role, id);
+    return readReactionSummary(role, id, actorId);
+  }
+
+  private ReactionSummary readReactionSummary(String role, String id, long actorId)
+      throws SQLException {
     int likes = countReactions("p18_build_likes", role, id);
     int favs = countReactions("p18_build_favorites", role, id);
     boolean likedByActor = hasReaction("p18_build_likes", role, id, actorId);
@@ -247,59 +316,112 @@ public final class CommunityBuildGuideService implements AutoCloseable {
     return !rows.isEmpty();
   }
 
+  private static final String BUILD_LIST_SELECT =
+      "SELECT b.id,b.title,"
+          + "MAX(b.liked,COALESCE(lc.cnt,0)) AS like_count,"
+          + "MAX(b.liked,COALESCE(lc.cnt,0)) AS liked,"
+          + "b.id=? AS pinned "
+          + "FROM p18_community_builds b "
+          + "LEFT JOIN (SELECT role,id,COUNT(*) AS cnt FROM p18_build_likes "
+          + "WHERE role=? GROUP BY role,id) lc ON lc.role=b.role AND lc.id=b.id "
+          + "WHERE b.role=? ORDER BY pinned DESC,like_count DESC,b.title,b.id";
+
+  private static final String FAVORITE_LIST_SELECT =
+      "SELECT b.id,b.title,"
+          + "MAX(b.liked,COALESCE(lc.cnt,0)) AS like_count,"
+          + "MAX(b.liked,COALESCE(lc.cnt,0)) AS liked,"
+          + "b.id=? AS pinned,f.created_at_ms AS favorited_at_ms "
+          + "FROM p18_build_favorites f JOIN p18_community_builds b "
+          + "ON f.role=b.role AND f.id=b.id "
+          + "LEFT JOIN (SELECT role,id,COUNT(*) AS cnt FROM p18_build_likes "
+          + "WHERE role=? GROUP BY role,id) lc ON lc.role=b.role AND lc.id=b.id "
+          + "WHERE f.role=? AND f.actor_id=? ORDER BY f.created_at_ms DESC,b.id ASC";
+
   public List<Map<String, Object>> listFavorites(String role, long actorId) throws SQLException {
+    requireRole(role);
     require(actorId > 0, "positive actorId required");
-    return AdminSupport.rows(
-        shelf,
-        "SELECT b.id,b.title,b.liked,b.id=? AS pinned,f.created_at_ms AS favorited_at_ms "
-            + "FROM p18_build_favorites f JOIN p18_community_builds b "
-            + "ON f.role=b.role AND f.id=b.id "
-            + "WHERE f.role=? AND f.actor_id=? ORDER BY f.created_at_ms DESC,b.id ASC",
-        current(role),
-        role,
-        actorId);
+    return readSnapshot(
+        () ->
+            AdminSupport.rows(
+                shelf, FAVORITE_LIST_SELECT, currentUnchecked(role), role, role, actorId));
+  }
+
+  public BuildPage listFavoritesPage(String role, long actorId, int page, int pageSize)
+      throws SQLException {
+    requireRole(role);
+    require(actorId > 0, "positive actorId required");
+    requirePage(page, pageSize);
+    return readSnapshot(
+        () -> {
+          var cntRows =
+              AdminSupport.rows(
+                  shelf,
+                  "SELECT COUNT(*) AS cnt FROM p18_build_favorites f JOIN p18_community_builds b "
+                      + "ON f.role=b.role AND f.id=b.id WHERE f.role=? AND f.actor_id=?",
+                  role,
+                  actorId);
+          int totalItems = cntRows.isEmpty() ? 0 : ((Number) cntRows.get(0).get("cnt")).intValue();
+          int totalPages = Math.max(1, (totalItems + pageSize - 1) / pageSize);
+          if (totalItems == 0 || page > totalPages) {
+            return new BuildPage(page, pageSize, totalItems, totalPages, false, false, List.of());
+          }
+          int offset = (page - 1) * pageSize;
+          List<Map<String, Object>> items =
+              AdminSupport.rows(
+                  shelf,
+                  FAVORITE_LIST_SELECT + " LIMIT ? OFFSET ?",
+                  currentUnchecked(role),
+                  role,
+                  role,
+                  actorId,
+                  pageSize,
+                  offset);
+          return new BuildPage(
+              page, pageSize, totalItems, totalPages, page > 1, page < totalPages, List.copyOf(items));
+        });
   }
 
   public List<Map<String, Object>> list(String role) throws SQLException {
-    return AdminSupport.rows(
-        shelf,
-        "SELECT id,title,liked,id=? AS pinned FROM p18_community_builds WHERE role=? ORDER BY"
-            + " pinned DESC,liked DESC,title,id",
-        current(role),
-        role);
+    requireRole(role);
+    return readSnapshot(
+        () -> AdminSupport.rows(shelf, BUILD_LIST_SELECT, currentUnchecked(role), role, role));
   }
 
   public BuildPage listPage(String role, int page, int pageSize) throws SQLException {
-    require(page >= 1, "page must be >= 1");
-    require(pageSize >= 1 && pageSize <= MAX_PAGE_SIZE, "pageSize must be 1.." + MAX_PAGE_SIZE);
-    var cntRows =
-        AdminSupport.rows(
-            shelf, "SELECT COUNT(*) AS cnt FROM p18_community_builds WHERE role=?", role);
-    int totalItems = cntRows.isEmpty() ? 0 : ((Number) cntRows.get(0).get("cnt")).intValue();
-    int totalPages = Math.max(1, (totalItems + pageSize - 1) / pageSize);
-    if (totalItems == 0 || page > totalPages) {
-      return new BuildPage(
-          page, pageSize, totalItems, totalPages, page > 1 && totalItems > 0, false, List.of());
-    }
-    int offset = (page - 1) * pageSize;
-    List<Map<String, Object>> items =
-        AdminSupport.rows(
-            shelf,
-            "SELECT id,title,liked,id=? AS pinned FROM p18_community_builds WHERE role=? "
-                + "ORDER BY pinned DESC,liked DESC,title,id LIMIT ? OFFSET ?",
-            current(role),
-            role,
-            pageSize,
-            offset);
-    return new BuildPage(
-        page, pageSize, totalItems, totalPages, page > 1, page < totalPages, List.copyOf(items));
+    requireRole(role);
+    requirePage(page, pageSize);
+    return readSnapshot(
+        () -> {
+          var cntRows =
+              AdminSupport.rows(
+                  shelf, "SELECT COUNT(*) AS cnt FROM p18_community_builds WHERE role=?", role);
+          int totalItems = cntRows.isEmpty() ? 0 : ((Number) cntRows.get(0).get("cnt")).intValue();
+          int totalPages = Math.max(1, (totalItems + pageSize - 1) / pageSize);
+          if (totalItems == 0 || page > totalPages) {
+            return new BuildPage(page, pageSize, totalItems, totalPages, false, false, List.of());
+          }
+          int offset = (page - 1) * pageSize;
+          List<Map<String, Object>> items =
+              AdminSupport.rows(
+                  shelf,
+                  BUILD_LIST_SELECT + " LIMIT ? OFFSET ?",
+                  currentUnchecked(role),
+                  role,
+                  role,
+                  pageSize,
+                  offset);
+          return new BuildPage(
+              page, pageSize, totalItems, totalPages, page > 1, page < totalPages, List.copyOf(items));
+        });
   }
 
   public String export(String role, String id) throws SQLException, IOException {
+    requireRole(role);
     return GuideShareCode.encode(stored(role, id));
   }
 
   public GuideDocument read(String role, String id) throws SQLException {
+    requireRole(role);
     return stock.verify(role, stored(role, id));
   }
 

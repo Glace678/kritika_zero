@@ -245,11 +245,26 @@ public final class LoopG14ZenithPillarsRegression {
           "Page 1 pagination metadata mismatch");
       check(p2.items().size() == 2 && p2.hasPrev() && p2.hasNext(), "Page 2 pagination mismatch");
       check(p3.items().size() == 1 && p3.hasPrev() && !p3.hasNext(), "Page 3 pagination mismatch");
-      check(p4.items().isEmpty() && !p4.hasNext(), "Overflow page must return empty list");
+      check(p4.items().isEmpty() && !p4.hasPrev() && !p4.hasNext(), "Overflow page must return empty list with hasPrev=false");
       checkThrows(IllegalArgumentException.class, () -> svc.listPage("WARRIOR", 0, 2), "page=0 rejected");
       checkThrows(IllegalArgumentException.class, () -> svc.listPage("WARRIOR", 1, 0), "pageSize=0 rejected");
       checkThrows(IllegalArgumentException.class, () -> svc.listPage("WARRIOR", 1, 51), "pageSize>50 rejected");
       check(!id1.equals(id2), "Distinct guides have distinct IDs");
+
+      // Role validation across entry points
+      checkThrows(IllegalArgumentException.class, () -> svc.list(null), "list(null) rejected");
+      checkThrows(IllegalArgumentException.class, () -> svc.list("  "), "list(blank) rejected");
+      checkThrows(IllegalArgumentException.class, () -> svc.listPage(null, 1, 10), "listPage(null) rejected");
+      checkThrows(IllegalArgumentException.class, () -> svc.listFavorites(null, 1L), "listFavorites(null) rejected");
+      checkThrows(IllegalArgumentException.class, () -> svc.listFavoritesPage("  ", 1L, 1, 10), "listFavoritesPage(blank) rejected");
+      checkThrows(IllegalArgumentException.class, () -> svc.current(null), "current(null) rejected");
+      checkThrows(IllegalArgumentException.class, () -> svc.pin(null, id1), "pin(null) rejected");
+      checkThrows(IllegalArgumentException.class, () -> svc.like(null, id1, true), "like(null) rejected");
+      checkThrows(IllegalArgumentException.class, () -> svc.toggleLike(null, id1, 1L, true, 1L), "toggleLike(null) rejected");
+      checkThrows(IllegalArgumentException.class, () -> svc.toggleFavorite(" ", id1, 1L, true, 1L), "toggleFavorite(blank) rejected");
+      checkThrows(IllegalArgumentException.class, () -> svc.reactionSummary(null, id1, 1L), "reactionSummary(null) rejected");
+      checkThrows(IllegalArgumentException.class, () -> svc.export(null, id1), "export(null) rejected");
+      checkThrows(IllegalArgumentException.class, () -> svc.read(null, id1), "read(null) rejected");
     }
 
     // Reopen shelf to verify persistence of reactions
@@ -260,7 +275,109 @@ public final class LoopG14ZenithPillarsRegression {
           && summary.likedByActor() && summary.favoritedByActor(),
           "Deduplicated likes/favorites must persist across reopen");
     }
+
+    verifyCommunityGuideLikeTruthSourceAndFavoritesPage(dir, catalogPath, sha);
     System.out.println("[PASS] CommunityBuildGuide like/favorite dedup & pagination boundaries");
+  }
+
+  private static void verifyCommunityGuideLikeTruthSourceAndFavoritesPage(
+      Path dir, Path catalogPath, String sha) throws Exception {
+    Path shelfPath = dir.resolve("shelf_likes_truth.sqlite");
+    try (var catalog = new StockBuildCatalog(catalogPath, sha);
+        var svc = new CommunityBuildGuideService(catalog, shelfPath)) {
+      svc.ensureReference("WARRIOR");
+      String alphaId = svc.save("WARRIOR", guideJson("WARRIOR", "Alpha Unliked"));
+      String zetaId = svc.save("WARRIOR", guideJson("WARRIOR", "Zeta Popular"));
+
+      // totalItems=3, pageSize=2 -> totalPages=2, page=99 must return hasPrev=false, hasNext=false
+      var overflow = svc.listPage("WARRIOR", 99, 2);
+      check(overflow.totalItems() == 3 && overflow.totalPages() == 2
+          && overflow.items().isEmpty() && !overflow.hasPrev() && !overflow.hasNext(),
+          "Out-of-range page 99 must return empty items with hasPrev=false and hasNext=false");
+
+      // 3 distinct actors like Zeta Popular
+      svc.toggleLike("WARRIOR", zetaId, 2001L, true, 1000L);
+      svc.toggleLike("WARRIOR", zetaId, 2002L, true, 1001L);
+      svc.toggleLike("WARRIOR", zetaId, 2003L, true, 1002L);
+
+      var listed = svc.list("WARRIOR");
+      var paged = svc.listPage("WARRIOR", 1, 10).items();
+      int listIdxAlpha = indexOfGuide(listed, alphaId);
+      int listIdxZeta = indexOfGuide(listed, zetaId);
+      int pageIdxAlpha = indexOfGuide(paged, alphaId);
+      int pageIdxZeta = indexOfGuide(paged, zetaId);
+      check(listIdxZeta >= 0 && listIdxAlpha >= 0 && listIdxZeta < listIdxAlpha,
+          "3-like Zeta Popular must rank before 0-like Alpha Unliked in list()");
+      check(pageIdxZeta >= 0 && pageIdxAlpha >= 0 && pageIdxZeta < pageIdxAlpha,
+          "3-like Zeta Popular must rank before 0-like Alpha Unliked in listPage()");
+      check(((Number) listed.get(listIdxZeta).get("like_count")).intValue() == 3
+          && ((Number) listed.get(listIdxZeta).get("liked")).intValue() == 3,
+          "Zeta Popular like_count and liked must equal 3 in list()");
+      check(((Number) paged.get(pageIdxZeta).get("like_count")).intValue() == 3
+          && ((Number) paged.get(pageIdxZeta).get("liked")).intValue() == 3,
+          "Zeta Popular like_count and liked must equal 3 in listPage()");
+
+      // Unlike all 3 -> Alpha Unliked returns ahead of Zeta Popular alphabetically
+      svc.toggleLike("WARRIOR", zetaId, 2001L, false, 1010L);
+      svc.toggleLike("WARRIOR", zetaId, 2002L, false, 1011L);
+      svc.toggleLike("WARRIOR", zetaId, 2003L, false, 1012L);
+      var afterUnlike = svc.list("WARRIOR");
+      int idxA2 = indexOfGuide(afterUnlike, alphaId);
+      int idxZ2 = indexOfGuide(afterUnlike, zetaId);
+      check(idxA2 < idxZ2 && ((Number) afterUnlike.get(idxZ2).get("like_count")).intValue() == 0
+          && ((Number) afterUnlike.get(idxZ2).get("liked")).intValue() == 0,
+          "After unliking all 3, Alpha Unliked must return ahead of Zeta Popular with like_count=0");
+
+      // Legacy like() compatibility via actor_id=0
+      svc.like("WARRIOR", zetaId, true);
+      var afterLegacyLike = svc.list("WARRIOR");
+      int idxZLegacy = indexOfGuide(afterLegacyLike, zetaId);
+      check(idxZLegacy < indexOfGuide(afterLegacyLike, alphaId)
+          && ((Number) afterLegacyLike.get(idxZLegacy).get("like_count")).intValue() == 1
+          && ((Number) afterLegacyLike.get(idxZLegacy).get("liked")).intValue() == 1,
+          "Legacy like(true) must reflect in unified like_count and ranking");
+      svc.like("WARRIOR", zetaId, false);
+
+      // Paginated favorites (5 favorites total)
+      String b3 = svc.save("WARRIOR", guideJson("WARRIOR", "Fav Guide 3"));
+      String b4 = svc.save("WARRIOR", guideJson("WARRIOR", "Fav Guide 4"));
+      String b5 = svc.save("WARRIOR", guideJson("WARRIOR", "Fav Guide 5"));
+      svc.toggleFavorite("WARRIOR", alphaId, 1001L, true, 100L);
+      svc.toggleFavorite("WARRIOR", zetaId, 1001L, true, 200L);
+      svc.toggleFavorite("WARRIOR", b3, 1001L, true, 300L);
+      svc.toggleFavorite("WARRIOR", b4, 1001L, true, 400L);
+      svc.toggleFavorite("WARRIOR", b5, 1001L, true, 500L);
+
+      var favP1 = svc.listFavoritesPage("WARRIOR", 1001L, 1, 2);
+      var favP3 = svc.listFavoritesPage("WARRIOR", 1001L, 3, 2);
+      var favP4 = svc.listFavoritesPage("WARRIOR", 1001L, 4, 2);
+      check(favP1.totalItems() == 5 && favP1.totalPages() == 3 && favP1.items().size() == 2
+          && !favP1.hasPrev() && favP1.hasNext()
+          && b5.equals(favP1.items().get(0).get("id"))
+          && b4.equals(favP1.items().get(1).get("id"))
+          && favP1.items().get(0).containsKey("like_count")
+          && favP1.items().get(0).containsKey("liked")
+          && favP1.items().get(0).containsKey("pinned")
+          && ((Number) favP1.items().get(0).get("favorited_at_ms")).longValue() == 500L,
+          "listFavoritesPage page 1 mismatch");
+      check(favP3.items().size() == 1 && favP3.hasPrev() && !favP3.hasNext()
+          && alphaId.equals(favP3.items().get(0).get("id")),
+          "listFavoritesPage page 3 mismatch");
+      check(favP4.items().isEmpty() && !favP4.hasPrev() && !favP4.hasNext(),
+          "listFavoritesPage overflow page 4 must have hasPrev=false and hasNext=false");
+      checkThrows(IllegalArgumentException.class,
+          () -> svc.listFavoritesPage("WARRIOR", 1001L, 1, 51),
+          "listFavoritesPage pageSize>50 rejected");
+    }
+  }
+
+  private static int indexOfGuide(List<Map<String, Object>> rows, String id) {
+    for (int i = 0; i < rows.size(); i++) {
+      if (id.equals(rows.get(i).get("id"))) {
+        return i;
+      }
+    }
+    return -1;
   }
 
   private static void verifyExplorationUnlockPersistence(Path dir) throws Exception {
