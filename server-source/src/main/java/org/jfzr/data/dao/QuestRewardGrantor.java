@@ -72,40 +72,62 @@ final class QuestRewardGrantor {
     }
   }
 
+  private static final String ITEM_EQUIP_CATEGORY_SQL =
+      "SELECT EquipInfo_EquipCategory FROM ItemInfo WHERE Id=? ORDER BY row_id LIMIT 1";
+
   static String selectReward(Connection connection, QuestRulesDao.Value definition,
       QuestRuntimeDao.Role role) throws Exception {
     var items = definition.child("SelectableItems").pairs().keySet();
     if (items.isEmpty()) {
       return "";
     }
-    String sql = "SELECT EquipInfo_EquipCategory FROM ItemInfo WHERE Id=? ORDER BY row_id LIMIT 1";
-    try (var lookup = connection.prepareStatement(sql)) {
+    try (var lookup = connection.prepareStatement(ITEM_EQUIP_CATEGORY_SQL)) {
       return firstAllowedReward(lookup, items, role);
+    }
+  }
+
+  static boolean isSelectableForRole(Connection connection, QuestRuntimeDao.Role role,
+      String itemId) throws Exception {
+    if (itemId == null || itemId.isBlank()) {
+      return false;
+    }
+    try (var lookup = connection.prepareStatement(ITEM_EQUIP_CATEGORY_SQL)) {
+      return isSelectableForRole(lookup, allowedCategories(role), itemId);
     }
   }
 
   private static String firstAllowedReward(PreparedStatement lookup, Iterable<String> items,
       QuestRuntimeDao.Role role) throws Exception {
-    List<String> allowed = null;
+    List<String> allowed = allowedCategories(role);
     for (String item : items) {
-      lookup.setString(1, item);
-      try (var rows = lookup.executeQuery()) {
-        if (!rows.next()) {
-          continue;
-        }
-        String category = rows.getString(1);
-        if (category == null || category.isBlank()) {
-          return item;
-        }
-        if (allowed == null) {
-          allowed = Arrays.asList(role.categories().split("\\|"));
-        }
-        if (allowed.contains(category)) {
-          return item;
-        }
+      if (isSelectableForRole(lookup, allowed, item)) {
+        return item;
       }
     }
     return "";
+  }
+
+  private static boolean isSelectableForRole(PreparedStatement lookup, List<String> allowed,
+      String itemId) throws Exception {
+    lookup.setString(1, itemId);
+    try (var rows = lookup.executeQuery()) {
+      if (!rows.next()) {
+        return false;
+      }
+      String category = rows.getString(1);
+      if (category == null || category.isBlank()) {
+        return true;
+      }
+      return allowed.contains(category);
+    }
+  }
+
+  private static List<String> allowedCategories(QuestRuntimeDao.Role role) {
+    String categories = role == null ? null : role.categories();
+    if (categories == null || categories.isBlank()) {
+      return List.of();
+    }
+    return Arrays.asList(categories.split("\\|"));
   }
 
   static void archiveCompletedQuest(Connection currentConnection, long mutateId, String mutateKey,

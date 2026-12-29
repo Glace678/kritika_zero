@@ -94,9 +94,7 @@ final class QuestRewardCommit {
     QuestRulesDao.Value currentValue = currentRule.reward(currentText);
     var lookup = currentValue.child("SelectableItems").pairs();
     inputMutateKey = inputMutateKey == null ? "" : inputMutateKey;
-    boolean invalidSelection = lookup.isEmpty()
-        ? !inputMutateKey.isBlank() : !lookup.containsKey(inputMutateKey);
-    if (invalidSelection) {
+    if (isInvalidSelection(currentConnection, currentRole, lookup, inputMutateKey)) {
       currentStatement.execute("ROLLBACK");
       return QuestRuntimeDao.Outcome.fail("INVALID_SELECTION");
     }
@@ -115,5 +113,16 @@ final class QuestRewardCommit {
         currentCycle,
         currentValue,
         lookup);
+  }
+
+  private static boolean isInvalidSelection(Connection connection, QuestRuntimeDao.Role role,
+      Map<String, String> lookup, String selectedItem) throws Exception {
+    if (lookup.isEmpty()) {
+      return !selectedItem.isBlank();
+    }
+    if (!lookup.containsKey(selectedItem)) {
+      return true;
+    }
+    return !QuestRewardGrantor.isSelectableForRole(connection, role, selectedItem);
   }
 }
