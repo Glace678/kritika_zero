@@ -146,6 +146,7 @@ public final class PhaseCMultiplayerRegression {
       testChatDesignTypeAndUnicodeProfanity(db);
 
       testWhisperBlocklist(db);
+      testAccountBlocklistAllChannelsAndEdgeCases(tmpDir);
       testChatAccountRateLimitAndLruAntiDos(db, tmpDir);
       testParty17OpcodesAndDungeonSync();
       testAoiDefaultsAndMovementBroadcast();
@@ -242,6 +243,169 @@ public final class PhaseCMultiplayerRegression {
     drain(alice, bob);
     check(resumed.status() == Status.OK && resumed.delivered() == 2, "unblocked whisper resumed");
     check(inbox.containsKey(1) && inbox.containsKey(2), "unblocked whisper delivered to recipient and sender");
+  }
+
+  private static void initBlocklistMatrixDb(Database db) throws Exception {
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("CREATE TABLE account(id INTEGER PRIMARY KEY, login TEXT UNIQUE, password_hash TEXT, publisher TEXT)");
+      st.execute("CREATE TABLE game_character(id INTEGER PRIMARY KEY, account_id INTEGER, slot_index INTEGER, name TEXT, class_id INTEGER, level INTEGER, exp INTEGER, gold INTEGER, dia INTEGER,"
+          + "part_head INTEGER, part_upper INTEGER, part_lower INTEGER, part_hand INTEGER, part_foot INTEGER, part_face INTEGER, part_eye INTEGER,"
+          + "color_head INTEGER, color_upper INTEGER, color_lower INTEGER, color_hand INTEGER, color_foot INTEGER, color_face INTEGER, color_eye INTEGER, delete_at TEXT)");
+      st.execute("CREATE TABLE guild_member(guild_id INTEGER, character_id INTEGER)");
+      st.execute("CREATE TABLE p12_friend_relation(character_id INTEGER NOT NULL, target_name TEXT NOT NULL, relation_type TEXT NOT NULL, memo TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL, PRIMARY KEY (character_id, target_name))");
+      st.executeUpdate("INSERT INTO account VALUES(1,'Alice','h','t'),(2,'Bob','h','t'),(3,'Carol','h','t')");
+      st.executeUpdate("INSERT INTO game_character VALUES(101,1,0,'Alice',1,20,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,NULL)");
+      st.executeUpdate("INSERT INTO game_character VALUES(104,1,1,'AliceAlt',1,20,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,NULL)");
+      st.executeUpdate("INSERT INTO game_character VALUES(102,2,0,'Bob',1,20,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,NULL)");
+      st.executeUpdate("INSERT INTO game_character VALUES(105,2,1,'BobAlt',1,20,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,NULL)");
+      st.executeUpdate("INSERT INTO game_character VALUES(103,3,0,'Carol',1,20,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,NULL)");
+      st.executeUpdate("INSERT INTO guild_member VALUES(88,101),(88,104),(88,102),(88,105),(88,103)");
+      st.executeUpdate("INSERT INTO p12_friend_relation VALUES(102,'Alice','BLOCKED','',1)");
+    }
+  }
+
+  private static Session[] buildBlocklistSessions(SessionManager sm) {
+    Session alice = makeSession(sm, 101, "Alice", "TownA", "S1", 0f, 0f);
+    Session aliceAlt = makeSession(sm, 104, "Alice", "TownA", "S1", 2f, 0f);
+    Session bob = makeSession(sm, 102, "Bob", "TownA", "S1", 4f, 0f);
+    Session bobAlt = makeSession(sm, 105, "Bob", "TownA", "S1", 6f, 0f);
+    Session carol = makeSession(sm, 103, "Carol", "TownA", "S1", 8f, 0f);
+    return new Session[] {alice, aliceAlt, bob, bobAlt, carol};
+  }
+
+  private static Set<Integer> sendAndCollectRecipients(
+      Database db, SessionManager sm, Session sender, Channel ch, String text, Session[] all) {
+    Set<Integer> received = new HashSet<>();
+    ChatSync.Result res;
+    if (ch == Channel.MEGAPHONE) {
+      Packet pkt = ChatSync.encodeUseMegaphone(1, 0, text, "standard");
+      res = ChatSync.handleUseMegaphone(db, sm, sender, pkt, (s, t, sl) -> true,
+          (peer, pk) -> received.add(peer.characterId()));
+    } else {
+      res = ChatSync.sendChat(db, sm, sender, new ChatRequest(ch, "", text, ""),
+          (peer, c, name, msg, d) -> received.add(peer.characterId()));
+    }
+    drain(all);
+    check(res.status() == Status.OK, ch + " send expected OK, got " + res.status());
+    check(res.delivered() == received.size(),
+        ch + " delivered count mismatch: result=" + res.delivered() + ", actual=" + received.size());
+    var audit = ChatSync.recentHistory(db, ch, 1);
+    check(!audit.isEmpty() && audit.get(0).delivered() == received.size(),
+        ch + " audit delivered_count mismatch: audit=" + (audit.isEmpty() ? -1 : audit.get(0).delivered())
+            + ", actual=" + received.size());
+    return received;
+  }
+
+  private static void assertBlockedWhisper(
+      Database db, SessionManager sm, Session sender, String target, Session[] all, String label) {
+    Set<Integer> received = new HashSet<>();
+    var res = ChatSync.sendChat(db, sm, sender, new ChatRequest(Channel.WHISPER, target, "blocked", ""),
+        (peer, c, name, msg, d) -> received.add(peer.characterId()));
+    drain(all);
+    check(res.status() == Status.BLOCKED && res.delivered() == 0 && received.isEmpty(),
+        label + " expected BLOCKED/0, got " + res.status() + "/" + res.delivered() + "/" + received);
+  }
+
+  private static void testAccountBlocklistAllChannelsAndEdgeCases(Path tmpDir) throws Exception {
+    Path blockDbPath = tmpDir.resolve("sec12-blocklist.db");
+    try (Database blockDb = new Database(blockDbPath.toString())) {
+      initBlocklistMatrixDb(blockDb);
+      ChatSync.setPartyResolver(id -> Set.of(101, 102, 103, 104, 105));
+      try {
+        // 1. Bob(102) blocks Alice(101): all 5 broadcast channels exclude Bob(102) & BobAlt(105),
+        //    while retaining sender(101) and Carol(103); whispers to Bob(102) & BobAlt(105) return BLOCKED.
+        SessionManager sm1 = new SessionManager();
+        Session[] s1 = buildBlocklistSessions(sm1);
+        for (Channel ch : List.of(Channel.VILLAGE, Channel.GLOBAL, Channel.PARTY, Channel.GUILD, Channel.MEGAPHONE)) {
+          Set<Integer> rx = sendAndCollectRecipients(blockDb, sm1, s1[0], ch, "hi-" + ch, s1);
+          check(rx.contains(101) && rx.contains(103), ch + " must deliver to sender and Carol, got " + rx);
+          check(!rx.contains(102) && !rx.contains(105), ch + " must filter Bob and BobAlt, got " + rx);
+        }
+        assertBlockedWhisper(blockDb, sm1, s1[0], "Bob", s1, "Alice->Bob whisper");
+        assertBlockedWhisper(blockDb, sm1, s1[0], "BobAlt", s1, "Alice->BobAlt whisper");
+
+        // 2. Soft-delete Alice(101): AliceAlt(104) still blocked for whispers and broadcasts.
+        try (Connection conn = blockDb.open(); Statement st = conn.createStatement()) {
+          st.executeUpdate("UPDATE game_character SET delete_at='2026-12-29T00:00:00' WHERE id=101");
+        }
+        SessionManager sm2 = new SessionManager();
+        Session[] s2 = buildBlocklistSessions(sm2);
+        assertBlockedWhisper(blockDb, sm2, s2[1], "Bob", s2, "Soft-deleted AliceAlt->Bob whisper");
+        assertBlockedWhisper(blockDb, sm2, s2[1], "BobAlt", s2, "Soft-deleted AliceAlt->BobAlt whisper");
+        for (Channel ch : List.of(Channel.VILLAGE, Channel.GLOBAL, Channel.PARTY, Channel.GUILD, Channel.MEGAPHONE)) {
+          Set<Integer> rx = sendAndCollectRecipients(blockDb, sm2, s2[1], ch, "alt-" + ch, s2);
+          check(rx.contains(104) && rx.contains(103), "soft-delete " + ch + " must deliver to AliceAlt and Carol, got " + rx);
+          check(!rx.contains(102) && !rx.contains(105), "soft-delete " + ch + " must filter Bob and BobAlt, got " + rx);
+        }
+
+        // 3. Control group: Carol(103) delivers normally to Bob(102) & BobAlt(105) on all channels and whispers.
+        SessionManager sm3 = new SessionManager();
+        Session[] s3 = buildBlocklistSessions(sm3);
+        for (Channel ch : List.of(Channel.VILLAGE, Channel.GLOBAL, Channel.PARTY, Channel.GUILD, Channel.MEGAPHONE)) {
+          Set<Integer> rx = sendAndCollectRecipients(blockDb, sm3, s3[4], ch, "carol-" + ch, s3);
+          check(rx.contains(102) && rx.contains(105) && rx.contains(103),
+              "Carol control " + ch + " must reach Bob, BobAlt, Carol, got " + rx);
+        }
+        for (String target : List.of("Bob", "BobAlt")) {
+          Set<Integer> rx = new HashSet<>();
+          var res = ChatSync.sendChat(blockDb, sm3, s3[4], new ChatRequest(Channel.WHISPER, target, "hi", ""),
+              (peer, c, name, msg, d) -> rx.add(peer.characterId()));
+          drain(s3);
+          check(res.status() == Status.OK && res.delivered() == 2 && rx.contains(103),
+              "Carol control whisper to " + target + " must succeed, got " + res);
+        }
+
+        // 4. Unblock recovery: deleting BLOCKED restores all channels and whispers for Alice & AliceAlt.
+        try (Connection conn = blockDb.open(); Statement st = conn.createStatement()) {
+          st.executeUpdate("DELETE FROM p12_friend_relation WHERE character_id=102 AND target_name='Alice'");
+        }
+        SessionManager sm4 = new SessionManager();
+        Session[] s4 = buildBlocklistSessions(sm4);
+        for (Channel ch : List.of(Channel.VILLAGE, Channel.GLOBAL, Channel.PARTY, Channel.GUILD, Channel.MEGAPHONE)) {
+          Set<Integer> rx = sendAndCollectRecipients(blockDb, sm4, s4[1], ch, "resumed-" + ch, s4);
+          check(rx.contains(102) && rx.contains(105) && rx.contains(104),
+              "unblocked " + ch + " must reach Bob and BobAlt, got " + rx);
+        }
+        Set<Integer> whisperRx = new HashSet<>();
+        var resumedW = ChatSync.sendChat(blockDb, sm4, s4[1], new ChatRequest(Channel.WHISPER, "BobAlt", "back", ""),
+            (peer, c, name, msg, d) -> whisperRx.add(peer.characterId()));
+        drain(s4);
+        check(resumedW.status() == Status.OK && resumedW.delivered() == 2
+            && whisperRx.equals(Set.of(104, 105)), "unblocked AliceAlt->BobAlt whisper must succeed");
+      } finally {
+        ChatSync.setPartyResolver(null);
+      }
+    } finally {
+      Files.deleteIfExists(blockDbPath);
+    }
+    testBlocklistSqlExceptionFailClosed(tmpDir);
+  }
+
+  private static void testBlocklistSqlExceptionFailClosed(Path tmpDir) throws Exception {
+    Path brokenDbPath = tmpDir.resolve("sec12-broken-blocklist.db");
+    try (Database brokenDb = new Database(brokenDbPath.toString())) {
+      try (Connection conn = brokenDb.open(); Statement st = conn.createStatement()) {
+        st.execute("CREATE TABLE account(id INTEGER PRIMARY KEY, login TEXT UNIQUE, password_hash TEXT, publisher TEXT)");
+        st.execute("CREATE TABLE game_character(id INTEGER PRIMARY KEY, account_id INTEGER, slot_index INTEGER, name TEXT, class_id INTEGER, level INTEGER, exp INTEGER, gold INTEGER, dia INTEGER,"
+            + "part_head INTEGER, part_upper INTEGER, part_lower INTEGER, part_hand INTEGER, part_foot INTEGER, part_face INTEGER, part_eye INTEGER,"
+            + "color_head INTEGER, color_upper INTEGER, color_lower INTEGER, color_hand INTEGER, color_foot INTEGER, color_face INTEGER, color_eye INTEGER)");
+        // Table exists but lacks expected columns to trigger SQLException on blocklist queries.
+        st.execute("CREATE TABLE p12_friend_relation(broken_only INTEGER)");
+        st.executeUpdate("INSERT INTO account VALUES(1,'Alice','h','t'),(2,'Bob','h','t')");
+        st.executeUpdate("INSERT INTO game_character VALUES(101,1,0,'Alice',1,20,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0)");
+        st.executeUpdate("INSERT INTO game_character VALUES(102,2,0,'Bob',1,20,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0)");
+      }
+      SessionManager sm = new SessionManager();
+      Session alice = makeSession(sm, 101, "Alice", "TownA", "S1", 0f, 0f);
+      Session bob = makeSession(sm, 102, "Bob", "TownA", "S1", 4f, 0f);
+      assertBlockedWhisper(brokenDb, sm, alice, "Bob", new Session[] {alice, bob}, "SQLException fail-closed whisper");
+      Set<Integer> villageRx = sendAndCollectRecipients(
+          brokenDb, sm, alice, Channel.VILLAGE, "fail-closed", new Session[] {alice, bob});
+      check(villageRx.equals(Set.of(101)),
+          "SQLException fail-closed village must retain only sender, got " + villageRx);
+    } finally {
+      Files.deleteIfExists(brokenDbPath);
+    }
   }
 
   private static void testChatRateLimitAndMegaphone(

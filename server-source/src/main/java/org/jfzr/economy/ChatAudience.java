@@ -8,6 +8,7 @@ package org.jfzr.economy;
 import static org.jfzr.economy.ChatSync.*;
 import java.sql.*;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
@@ -89,6 +90,9 @@ final class ChatAudience {
     if (lookupStatus != Status.OK) {
       return new Result(lookupStatus, 0, senderName, message);
     }
+    if (req.channel() != Channel.WHISPER) {
+      recipients = filterBlockedRecipients(db, sender, owner, recipients);
+    }
     int scheduled = 0;
     for (Session peer : recipients) {
       int recipientId = peer.characterId();
@@ -134,7 +138,7 @@ final class ChatAudience {
     if (req.channel() == Channel.GUILD) {
       return collectGuild(db, sessions, owner, recipients);
     }
-    return collectWhisper(db, sessions, sender, req.targetName(), recipients);
+    return collectWhisper(db, sessions, sender, owner, req.targetName(), recipients);
   }
 
   private static void addActiveGameSessions(SessionManager sessions, List<Session> recipients) {
@@ -197,7 +201,12 @@ final class ChatAudience {
   }
 
   private static Status collectWhisper(
-      Database db, SessionManager sessions, Session sender, String targetName, List<Session> out) {
+      Database db,
+      SessionManager sessions,
+      Session sender,
+      int owner,
+      String targetName,
+      List<Session> out) {
     if (targetName == null || targetName.isBlank()) {
       return Status.TARGET_OFFLINE;
     }
@@ -217,7 +226,7 @@ final class ChatAudience {
     if (match == null) {
       return Status.TARGET_OFFLINE;
     }
-    if (match != sender && isWhisperBlocked(db, match.characterId(), sender.characterId())) {
+    if (match != sender && isWhisperBlocked(db, match.characterId(), owner)) {
       return Status.BLOCKED;
     }
     out.add(match);
@@ -225,6 +234,97 @@ final class ChatAudience {
       out.add(sender);
     }
     return Status.OK;
+  }
+
+  private record BlockedTargets(Set<Integer> charIds, Set<Long> accountIds) {
+    static final BlockedTargets EMPTY = new BlockedTargets(Set.of(), Set.of());
+
+    boolean isEmpty() {
+      return charIds.isEmpty() && accountIds.isEmpty();
+    }
+
+    boolean matches(Session peer) {
+      if (charIds.contains(peer.characterId())) {
+        return true;
+      }
+      return peer.accountId() > 0L && accountIds.contains(peer.accountId());
+    }
+  }
+
+  private static List<Session> filterBlockedRecipients(
+      Database db, Session sender, int ownerCharId, List<Session> recipients) {
+    if (db == null || ownerCharId <= 0 || !hasOtherPeer(recipients, sender)) {
+      return recipients;
+    }
+    BlockedTargets blocked;
+    try (Connection conn = db.open()) {
+      if (!tableExists(conn, "p12_friend_relation")) {
+        return recipients;
+      }
+      blocked = loadBlockedTargets(conn, ownerCharId);
+    } catch (SQLException ex) {
+      log.warn(
+          "[Chat] Blocklist batch lookup failed for sender={}: {}",
+          ownerCharId,
+          ex.getMessage());
+      return retainOnlySender(recipients, sender);
+    }
+    if (blocked.isEmpty()) {
+      return recipients;
+    }
+    List<Session> filtered = new ArrayList<>(recipients.size());
+    for (Session peer : recipients) {
+      if (peer == sender || !blocked.matches(peer)) {
+        filtered.add(peer);
+      }
+    }
+    return filtered;
+  }
+
+  private static boolean hasOtherPeer(List<Session> recipients, Session sender) {
+    for (Session peer : recipients) {
+      if (peer != sender) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static List<Session> retainOnlySender(List<Session> recipients, Session sender) {
+    List<Session> retained = new ArrayList<>(1);
+    for (Session peer : recipients) {
+      if (peer == sender) {
+        retained.add(peer);
+      }
+    }
+    return retained;
+  }
+
+  private static BlockedTargets loadBlockedTargets(Connection conn, int ownerCharId)
+      throws SQLException {
+    Set<Integer> charIds = new HashSet<>();
+    Set<Long> accountIds = new HashSet<>();
+    String sql =
+        "SELECT DISTINCT peer_ch.id, peer_ch.account_id "
+            + "FROM p12_friend_relation rel "
+            + "JOIN game_character sender_ch ON sender_ch.id = ? "
+            + "JOIN game_character sibling ON sibling.account_id = sender_ch.account_id "
+            + "JOIN game_character blocker ON blocker.id = rel.character_id "
+            + "JOIN game_character peer_ch ON peer_ch.account_id = blocker.account_id "
+            + "WHERE rel.relation_type = 'BLOCKED' AND rel.target_name = sibling.name";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, ownerCharId);
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          charIds.add(rs.getInt(1));
+          accountIds.add(rs.getLong(2));
+        }
+      }
+    }
+    if (charIds.isEmpty() && accountIds.isEmpty()) {
+      return BlockedTargets.EMPTY;
+    }
+    return new BlockedTargets(charIds, accountIds);
   }
 
   private static boolean isWhisperBlocked(Database db, int recipientCharId, int senderCharId) {
@@ -235,33 +335,33 @@ final class ChatAudience {
       if (!tableExists(conn, "p12_friend_relation")) {
         return false;
       }
-      String sql =
-          hasDeleteAtColumn(conn)
-              ? "SELECT 1 FROM p12_friend_relation rel "
-                  + "JOIN game_character sender_ch ON sender_ch.id = ? "
-                  + "JOIN game_character sibling ON sibling.account_id = sender_ch.account_id "
-                  + "AND (sibling.id = sender_ch.id OR sibling.delete_at IS NULL) "
-                  + "WHERE rel.character_id = ? AND rel.relation_type = 'BLOCKED' "
-                  + "AND rel.target_name = sibling.name LIMIT 1"
-              : "SELECT 1 FROM p12_friend_relation rel "
-                  + "JOIN game_character sender_ch ON sender_ch.id = ? "
-                  + "JOIN game_character sibling ON sibling.account_id = sender_ch.account_id "
-                  + "WHERE rel.character_id = ? AND rel.relation_type = 'BLOCKED' "
-                  + "AND rel.target_name = sibling.name LIMIT 1";
-      try (PreparedStatement ps = conn.prepareStatement(sql)) {
-        ps.setInt(1, senderCharId);
-        ps.setInt(2, recipientCharId);
-        try (ResultSet rs = ps.executeQuery()) {
-          return rs.next();
-        }
-      }
+      return hasAccountBlockRelation(conn, recipientCharId, senderCharId);
     } catch (SQLException ex) {
       log.warn(
           "[Chat] Blocklist lookup failed for recipient={}, sender={}: {}",
           recipientCharId,
           senderCharId,
           ex.getMessage());
-      return false;
+      return true;
+    }
+  }
+
+  private static boolean hasAccountBlockRelation(
+      Connection conn, int recipientCharId, int senderCharId) throws SQLException {
+    String sql =
+        "SELECT 1 FROM game_character recipient_ch "
+            + "JOIN game_character blocker ON blocker.account_id = recipient_ch.account_id "
+            + "JOIN p12_friend_relation rel "
+            + "ON rel.character_id = blocker.id AND rel.relation_type = 'BLOCKED' "
+            + "JOIN game_character sender_ch ON sender_ch.id = ? "
+            + "JOIN game_character sibling ON sibling.account_id = sender_ch.account_id "
+            + "WHERE recipient_ch.id = ? AND rel.target_name = sibling.name LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, senderCharId);
+      ps.setInt(2, recipientCharId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
     }
   }
 
@@ -272,14 +372,6 @@ final class ChatAudience {
       try (ResultSet rs = ps.executeQuery()) {
         return rs.next();
       }
-    }
-  }
-
-  private static boolean hasDeleteAtColumn(Connection conn) throws SQLException {
-    String sql = "SELECT 1 FROM pragma_table_info('game_character') WHERE name='delete_at' LIMIT 1";
-    try (PreparedStatement ps = conn.prepareStatement(sql);
-        ResultSet rs = ps.executeQuery()) {
-      return rs.next();
     }
   }
 
