@@ -91,32 +91,10 @@ public final class StageCombatPowerCalculator {
         primaryStatusId != null && !primaryStatusId.isBlank()
             ? value(characterStats, primaryStatusId)
             : 0.0F;
-    int baseAttack =
-        (int) (value(characterStats, "AttackPower") * setting(combatSettings, "attack_factor"));
-    float primarySteps = primaryStatus / setting(combatSettings, "primary_step");
-    float wholePrimarySteps = (float) Math.floor((double) primarySteps);
-    float primaryStepBonus =
-        (float)
-            ((double) wholePrimarySteps * (Double) combatSettings.get("primary_step_bonus")
-                + (double) primaryStatus * (Double) combatSettings.get("primary_linear"));
-    int primaryAdjustedAttack =
-        baseAttack + (int) ((double) primaryStepBonus * (double) baseAttack);
+    int primaryAdjustedAttack = adjustedAttack(combatSettings, characterStats, primaryStatus);
     float scaledAttackSpeed = value(characterStats, "AttackSpeed") * percentScale;
-    double criticalBaseProbability =
-        (Double) combatSettings.get("critical_BaseProbability")
-            + ((double) ((int) value(characterStats, "CriticalRating")) - requiredCriticalRating)
-                / requiredCriticalRating
-                * (Double) combatSettings.get("critical_DeltaPerValueDiff");
-    criticalBaseProbability =
-        Math.max(
-            (Double) combatSettings.get("critical_Min"),
-            Math.min((Double) combatSettings.get("critical_Max"), criticalBaseProbability));
     float scaledCriticalProbability =
-        (float)
-            (Math.max(
-                    0.0,
-                    criticalBaseProbability + (double) value(characterStats, "CriticalBonusRate"))
-                * (double) percentScale);
+        scaledCriticalProbability(combatSettings, characterStats, requiredCriticalRating, percentScale);
     float generalCriticalDamage = value(characterStats, "CriticalDamageRate") * percentScale;
     float monsterCriticalDamage =
         value(characterStats, "CriticalDamageRatePlusToMonster") * percentScale;
@@ -137,16 +115,46 @@ public final class StageCombatPowerCalculator {
             * damageFactor);
   }
 
+  private static int adjustedAttack(Map<String, Double> combatSettings,
+      Map<String, Double> characterStats, float primaryStatus) {
+    int baseAttack =
+        (int) (value(characterStats, "AttackPower") * setting(combatSettings, "attack_factor"));
+    float primarySteps = primaryStatus / setting(combatSettings, "primary_step");
+    float wholePrimarySteps = (float) Math.floor((double) primarySteps);
+    float primaryStepBonus =
+        (float)
+            ((double) wholePrimarySteps * combatSettings.get("primary_step_bonus")
+                + (double) primaryStatus * combatSettings.get("primary_linear"));
+    return baseAttack + (int) ((double) primaryStepBonus * (double) baseAttack);
+  }
+
+  private static float scaledCriticalProbability(Map<String, Double> combatSettings,
+      Map<String, Double> characterStats, double requiredCriticalRating, float percentScale) {
+    double criticalBaseProbability =
+        combatSettings.get("critical_BaseProbability")
+            + ((double) ((int) value(characterStats, "CriticalRating")) - requiredCriticalRating)
+                / requiredCriticalRating
+                * combatSettings.get("critical_DeltaPerValueDiff");
+    criticalBaseProbability =
+        Math.max(
+            combatSettings.get("critical_Min"),
+            Math.min(combatSettings.get("critical_Max"), criticalBaseProbability));
+    return (float)
+            (Math.max(
+                    0.0,
+                    criticalBaseProbability + (double) value(characterStats, "CriticalBonusRate"))
+                * (double) percentScale);
+  }
+
   private static float value(Map<String, Double> lookup, String valueKey) {
     return lookup.getOrDefault(valueKey, 0.0).floatValue();
   }
 
   private static float setting(Map<String, Double> lookup, String settingKey) {
-    Double doubleValue = (Double) lookup.get(settingKey);
-    if (doubleValue != null && Double.isFinite(doubleValue)) {
-      return doubleValue.floatValue();
-    } else {
+    Double amount = lookup.get(settingKey);
+    if (amount == null || !Double.isFinite(amount)) {
       throw new IllegalStateException("Missing combat power setting" + settingKey);
     }
+    return amount.floatValue();
   }
 }
