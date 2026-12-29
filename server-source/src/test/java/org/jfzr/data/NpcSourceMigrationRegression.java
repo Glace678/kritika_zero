@@ -13,6 +13,10 @@ public final class NpcSourceMigrationRegression {
   private NpcSourceMigrationRegression() {}
 
   public static void main(String[] args) throws Exception {
+    if (args.length == 1 && args[0].equals("--experience-ignored-write")) {
+      checkExperienceRestore(Files.createTempDirectory("npc-xp-ignored-write-"));
+      return;
+    }
     if (args.length == 2 && args[0].equals("--cold-vital-fault")) {
       coldVitalFault(Files.createTempDirectory("npc-cold-vital-proof-"), args[1]);
       return;
@@ -362,6 +366,13 @@ public final class NpcSourceMigrationRegression {
       expectExperienceSourceFailure(database, root, "XP rule write fixture");
       expect(sql, "SELECT count(*) FROM sqlite_schema WHERE name='monster_exp_level_diff'", "0");
       sql.executeUpdate("DROP TRIGGER stop_test_xp");
+      sql.executeUpdate("DELETE FROM monster_exp_multiplier WHERE kind='RANK' AND name='ELITE'");
+      sql.executeUpdate("CREATE TRIGGER skip_fixture_xp BEFORE INSERT ON monster_exp_multiplier"
+          + " WHEN NEW.name='ELITE' BEGIN SELECT RAISE(IGNORE); END");
+      expectExperienceSourceFailure(database, root, null);
+      expect(sql, "SELECT count(*) FROM sqlite_schema WHERE name='monster_exp_level_diff'", "0");
+      expect(sql, "SELECT count(*) FROM monster_exp_multiplier WHERE name='ELITE'", "0");
+      sql.executeUpdate("DROP TRIGGER skip_fixture_xp");
       MonsterExperienceMigration.apply(database, root.toString());
       expect(sql, "SELECT intercept FROM monster_exp_level_diff WHERE min_difference=-5", "1.0");
       expect(sql, "SELECT multiplier FROM monster_exp_multiplier WHERE name='ELITE'", "2.5");
@@ -381,7 +392,7 @@ public final class NpcSourceMigrationRegression {
   private static void expectExperienceSourceFailure(Database database, Path root, String primary) {
     try {
       MonsterExperienceMigration.apply(database, root.toString());
-      throw new AssertionError("Marked XP restore accepted a missing rules source");
+      throw new AssertionError("XP rule restore falsely reported complete");
     } catch (IllegalStateException failure) {
       Throwable cause = failure.getCause();
       if (cause == null) {

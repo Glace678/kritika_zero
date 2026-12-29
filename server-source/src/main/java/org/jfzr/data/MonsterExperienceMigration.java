@@ -15,6 +15,8 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.Statement;
 import java.util.LinkedHashMap;
+import java.util.HashSet;
+import java.util.Set;
 import java.sql.SQLException;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -112,32 +114,51 @@ public final class MonsterExperienceMigration {
     Matcher matcher =
         Pattern.compile("(?m)^\\s*NpcStatus\\[\"Exp\"\\]\\[(\\d+)\\]\\s*=\\s*(\\d+)\\s*;")
             .matcher(npcStatus);
-    int number = 0;
+    var levels = new HashSet<Integer>();
 
     try (PreparedStatement insertMonsterExpCurve =
         connection.prepareStatement(
             "INSERT OR IGNORE INTO monster_exp_curve"
                 + " VALUES(?,?,'NpcStatus.lua/Exp[level]')")) {
       while (matcher.find()) {
-        insertMonsterExpCurve.setInt(1, Integer.parseInt(matcher.group(1)));
+        int level = Integer.parseInt(matcher.group(1));
+        levels.add(level);
+        insertMonsterExpCurve.setInt(1, level);
         insertMonsterExpCurve.setLong(2, Long.parseLong(matcher.group(2)));
         insertMonsterExpCurve.addBatch();
-        number++;
+
       }
 
       insertMonsterExpCurve.executeBatch();
     }
 
-    if (number == 0) {
+    if (levels.isEmpty()) {
       throw new IllegalStateException("Missing NPC experience level table");
     }
+    try (var rows = statement.executeQuery("SELECT level FROM monster_exp_curve")) {
+      while (rows.next()) {
+        levels.remove(rows.getInt(1));
+      }
+    }
+    requirePresent(levels, "experience level");
 
-    importNpcRankAndClassRates(connection, npcStatus);
+    var rates = importNpcRankAndClassRates(connection, npcStatus);
     statement.execute(
         "INSERT OR IGNORE INTO monster_exp_multiplier"
             + " VALUES('RANK','NORMAL',1,'UpdateStatus.lua/GetNpcStatus normal-rank identity"
             + " multiplier')");
+    rates.add(new RateKey("RANK", "NORMAL"));
+    try (var rows = statement.executeQuery("SELECT kind,name FROM monster_exp_multiplier")) {
+      while (rows.next()) {
+        rates.remove(new RateKey(rows.getString(1), rows.getString(2)));
+      }
+    }
+    requirePresent(rates, "experience multiplier");
   }
+
+  private record RateKey(String kind, String name) {}
+
+  private record DiffRange(int minimum, int maximum) {}
 
   private static void importStageExperienceAdjustments(
       Connection connection, Statement statement, Path path) throws Exception {
@@ -150,6 +171,7 @@ public final class MonsterExperienceMigration {
 
     QuestRulesDao.Value currentValue = QuestRulesDao.read((Element) nodeList.item(0));
 
+    var ranges = new HashSet<DiffRange>();
     try (PreparedStatement insertMonsterExpLevelDiff =
         connection.prepareStatement(
             "INSERT OR IGNORE INTO monster_exp_level_diff"
@@ -161,8 +183,10 @@ public final class MonsterExperienceMigration {
           throw new IllegalStateException("Invalid experience level-difference range");
         }
 
-        insertMonsterExpLevelDiff.setInt(1, (int) amounts[0]);
-        insertMonsterExpLevelDiff.setInt(2, (int) amounts[1]);
+        var range = new DiffRange((int) amounts[0], (int) amounts[1]);
+        ranges.add(range);
+        insertMonsterExpLevelDiff.setInt(1, range.minimum());
+        insertMonsterExpLevelDiff.setInt(2, range.maximum());
         insertMonsterExpLevelDiff.setDouble(3, Double.parseDouble(localValue.value("Slope")));
         insertMonsterExpLevelDiff.setDouble(4, Double.parseDouble(localValue.value("Intercept")));
         insertMonsterExpLevelDiff.addBatch();
@@ -171,7 +195,14 @@ public final class MonsterExperienceMigration {
       insertMonsterExpLevelDiff.executeBatch();
     }
 
-    importExperienceBounds(connection, currentValue);
+    try (var rows = statement.executeQuery("SELECT min_difference,max_difference FROM monster_exp_level_diff")) {
+      while (rows.next()) {
+        ranges.remove(new DiffRange(rows.getInt(1), rows.getInt(2)));
+      }
+    }
+    requirePresent(ranges, "experience level-difference range");
+
+    var settings = importExperienceBounds(connection, currentValue);
     statement.execute(
         "INSERT OR IGNORE INTO monster_exp_setting"
             + " VALUES('npc_default_give_exp','true','00556A90 GiveExpWhenDie"
@@ -180,23 +211,37 @@ public final class MonsterExperienceMigration {
         "INSERT OR IGNORE INTO monster_exp_setting"
             + " VALUES('stage_default_give_exp','true','0080B560 EnableGiveExpWhenNpcDie"
             + " default=true')");
-    statement.execute(
+    settings.add("npc_default_give_exp");
+    settings.add("stage_default_give_exp");
+    try (var rows = statement.executeQuery("SELECT key FROM monster_exp_setting")) {
+      while (rows.next()) {
+        settings.remove(rows.getString(1));
+      }
+    }
+    requirePresent(settings, "experience setting");
+    statement.executeUpdate(
         "INSERT OR IGNORE INTO monster_exp_import(source) VALUES('NpcStatus.lua + GeneralInfo_CN.xml"
             + " v1')");
+    if (NpcImportSchema.EXPERIENCE.inspect(statement) != NpcImportSchema.State.READY) {
+      throw new SQLException("Monster experience import marker was not saved");
+    }
   }
 
-  private static void importNpcRankAndClassRates(Connection connection, String npcStatus)
+  private static Set<RateKey> importNpcRankAndClassRates(Connection connection, String npcStatus)
       throws Exception {
     Matcher currentMatcher =
         Pattern.compile("(?m)^\\s*NpcStatus\\[\"Exp\"\\]\\[\"([^\"]+)\"\\]\\s*=\\s*([0-9.]+)\\s*;")
             .matcher(npcStatus);
 
+    var expected = new HashSet<RateKey>();
     try (PreparedStatement insertMonsterExpMultiplier =
         connection.prepareStatement(
             "INSERT OR IGNORE INTO monster_exp_multiplier"
                 + " VALUES('CLASS',?,?,'NpcStatus.lua/Exp[class]')")) {
       while (currentMatcher.find()) {
-        insertMonsterExpMultiplier.setString(1, currentMatcher.group(1));
+        String name = currentMatcher.group(1);
+        expected.add(new RateKey("CLASS", name));
+        insertMonsterExpMultiplier.setString(1, name);
         insertMonsterExpMultiplier.setDouble(2, Double.parseDouble(currentMatcher.group(2)));
         insertMonsterExpMultiplier.addBatch();
       }
@@ -214,17 +259,19 @@ public final class MonsterExperienceMigration {
             "INSERT OR IGNORE INTO monster_exp_multiplier"
                 + " VALUES('RANK',?,?,'NpcStatus.lua/Exp rank rate')")) {
       while (localMatcher.find()) {
-        currentInsertMonsterExpMultiplier.setString(
-            1, localMatcher.group(1).toUpperCase(java.util.Locale.ROOT));
+        String name = localMatcher.group(1).toUpperCase(java.util.Locale.ROOT);
+        expected.add(new RateKey("RANK", name));
+        currentInsertMonsterExpMultiplier.setString(1, name);
         currentInsertMonsterExpMultiplier.setDouble(2, Double.parseDouble(localMatcher.group(2)));
         currentInsertMonsterExpMultiplier.addBatch();
       }
 
       currentInsertMonsterExpMultiplier.executeBatch();
     }
+    return expected;
   }
 
-  private static void importExperienceBounds(
+  private static Set<String> importExperienceBounds(
       Connection connection, QuestRulesDao.Value currentValue) throws Exception {
     double[] currentAmounts =
         SdbSectorReader.parseVec(currentValue.value("StageLevelDiffExpRateLimit"));
@@ -253,6 +300,13 @@ public final class MonsterExperienceMigration {
       }
 
       insertMonsterExpSetting.executeBatch();
+    }
+    return new HashSet<>(orderedLookup.keySet());
+  }
+
+  private static void requirePresent(Set<?> missing, String description) throws SQLException {
+    if (!missing.isEmpty()) {
+      throw new SQLException("Missing authored " + description + ": " + missing.iterator().next());
     }
   }
 }
