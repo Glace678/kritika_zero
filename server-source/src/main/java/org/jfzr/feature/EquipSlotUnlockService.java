@@ -77,7 +77,7 @@ public final class EquipSlotUnlockService {
       overrides.put("Result", 1);
       return;
     }
-    P12TransformStateSchema.ensureEquipSlotUnlockSchema(stateDao);
+    EquipSlotUnlockSchema.ensureEquipSlotUnlockSchema(stateDao);
     if (!isValidRequest(body, tabIndex, slotIndex, characterId)) {
       overrides.put("Result", 1);
       return;

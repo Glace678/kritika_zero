@@ -11,7 +11,7 @@ import java.util.WeakHashMap;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 
-final class P12TransformStateSchema {
+final class EquipSlotUnlockSchema {
   private static final String EQUIP_SLOT_UNLOCK_AUDIT_DDL =
       "CREATE TABLE IF NOT EXISTS p12_equip_slot_unlock_audit ("
           + "character_id INTEGER NOT NULL,"
@@ -26,7 +26,7 @@ final class P12TransformStateSchema {
 
   private static final WeakHashMap<Database, SchemaGuard> GUARDS = new WeakHashMap<>();
 
-  private P12TransformStateSchema() {}
+  private EquipSlotUnlockSchema() {}
 
   static void ensureEquipSlotUnlockSchema(P12WaveStateDao stateDao) {
     if (stateDao == null || stateDao.database() == null) {
