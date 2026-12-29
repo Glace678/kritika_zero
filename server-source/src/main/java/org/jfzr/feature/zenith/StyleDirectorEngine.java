@@ -11,6 +11,11 @@ import java.util.List;
 import java.util.Map;
 
 public final class StyleDirectorEngine {
+  public static final double MIN_SCORE = 0.0;
+  public static final double MAX_SCORE = 100.0;
+  public static final long DECAY_GRACE_MS = 1500L;
+  public static final double DECAY_POINTS_PER_SEC = 12.0;
+
   public enum StyleRank { D, C, B, A, S, SS, SSS }
 
   public enum SdfShape { CIRCLE, RING, CONE, LINE }
@@ -23,8 +28,8 @@ public final class StyleDirectorEngine {
 
   public StyleReport evaluateStyle(
       List<Integer> recentSkillIds, int perfectParries, int perfectEvades, int superArmorBreaks) {
-    if (recentSkillIds.isEmpty()) {
-      return new StyleReport(0.0, 0.0, StyleRank.D, 0);
+    if (recentSkillIds == null || recentSkillIds.isEmpty()) {
+      return new StyleReport(0.0, MIN_SCORE, StyleRank.D, 0);
     }
     Map<Integer, Integer> counts = new HashMap<>();
     for (int id : recentSkillIds) {
@@ -37,11 +42,53 @@ public final class StyleDirectorEngine {
       entropy -= p * (Math.log(p) / Math.log(2.0));
     }
     double diversityScore = entropy * 30.0 + Math.min(20.0, recentSkillIds.size() * 1.5);
-    double bonus = Math.max(0, perfectParries) * 14.0 + Math.max(0, perfectEvades) * 10.0
-        + Math.max(0, superArmorBreaks) * 12.0;
+    double bonus = Math.clamp(perfectParries, 0, 100) * 14.0
+        + Math.clamp(perfectEvades, 0, 100) * 10.0
+        + Math.clamp(superArmorBreaks, 0, 100) * 12.0;
     double spamPenalty = counts.size() == 1 && recentSkillIds.size() >= 3 ? 0.35 : 1.0;
-    double score = Math.min(100.0, (diversityScore + bonus) * spamPenalty);
+    double score = Math.clamp((diversityScore + bonus) * spamPenalty, MIN_SCORE, MAX_SCORE);
     return new StyleReport(entropy, score, rankForScore(score), counts.size());
+  }
+
+  public StyleReport evaluateStyle(
+      List<Integer> recentSkillIds,
+      int perfectParries,
+      int perfectEvades,
+      int superArmorBreaks,
+      long elapsedIdleMs) {
+    return applyDecay(
+        evaluateStyle(recentSkillIds, perfectParries, perfectEvades, superArmorBreaks),
+        elapsedIdleMs);
+  }
+
+  public StyleReport applyDecay(StyleReport current, long elapsedIdleMs) {
+    if (current == null) {
+      return new StyleReport(0.0, MIN_SCORE, StyleRank.D, 0);
+    }
+    double clamped = Double.isFinite(current.score())
+        ? Math.clamp(current.score(), MIN_SCORE, MAX_SCORE)
+        : MIN_SCORE;
+    if (elapsedIdleMs <= DECAY_GRACE_MS) {
+      return new StyleReport(
+          current.shannonEntropyBits(), clamped, rankForScore(clamped), current.distinctSkills());
+    }
+    double decaySec = (elapsedIdleMs - DECAY_GRACE_MS) / 1000.0;
+    double nextScore = Math.clamp(clamped - decaySec * DECAY_POINTS_PER_SEC, MIN_SCORE, MAX_SCORE);
+    return new StyleReport(
+        current.shannonEntropyBits(), nextScore, rankForScore(nextScore), current.distinctSkills());
+  }
+
+  public StyleReport applyDamagePenalty(StyleReport current, double penaltyPoints) {
+    if (current == null) {
+      return new StyleReport(0.0, MIN_SCORE, StyleRank.D, 0);
+    }
+    double base = Double.isFinite(current.score())
+        ? Math.clamp(current.score(), MIN_SCORE, MAX_SCORE)
+        : MIN_SCORE;
+    double deduction = Double.isFinite(penaltyPoints) ? Math.max(0.0, penaltyPoints) : 0.0;
+    double nextScore = Math.clamp(base - deduction, MIN_SCORE, MAX_SCORE);
+    return new StyleReport(
+        current.shannonEntropyBits(), nextScore, rankForScore(nextScore), current.distinctSkills());
   }
 
   public double evaluateSdfDistance(TelegraphHazard h, double px, double pz) {

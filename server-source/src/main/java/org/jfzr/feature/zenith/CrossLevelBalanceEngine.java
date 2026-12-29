@@ -57,6 +57,13 @@ public final class CrossLevelBalanceEngine {
     this.curves = Collections.unmodifiableMap(curves);
   }
 
+  static CrossLevelBalanceEngine fromCurves(Map<Integer, LevelCurve> curves) {
+    if (curves == null || curves.isEmpty()) {
+      throw new IllegalArgumentException("Curves map must not be empty");
+    }
+    return new CrossLevelBalanceEngine(new LinkedHashMap<>(curves));
+  }
+
   public static CrossLevelBalanceEngine loadFromResourceRoot(Path resourceRoot) throws Exception {
     Path xmlPath =
         resourceRoot.resolve("Common").resolve("Database").resolve("StageCorrectSettingInfo.xml");
@@ -138,10 +145,14 @@ public final class CrossLevelBalanceEngine {
 
   public LevelCurve curveFor(int level) {
     int clamped = Math.clamp(level, MIN_LEVEL, MAX_LEVEL);
-    return curves.get(clamped);
+    LevelCurve direct = curves.get(clamped);
+    if (direct != null) {
+      return direct;
+    }
+    return curves.values().iterator().next();
   }
 
-  /** Scales one party member from originalLevel to anchorLevel using exact XML curve ratios. */
+  /** Scales one party member from originalLevel to anchorLevel using bounded XML curve ratios. */
   public ScaledCombatStats scaleMember(
       long characterId,
       int originalLevel,
@@ -153,28 +164,50 @@ public final class CrossLevelBalanceEngine {
       double baseCrit,
       double baseAtkSpd,
       double baseMoveSpd) {
+    int clampedAnchor = Math.clamp(anchorLevel, MIN_LEVEL, MAX_LEVEL);
     LevelCurve src = curveFor(originalLevel);
-    LevelCurve dst = curveFor(anchorLevel);
-    double atkRatio = Math.clamp(dst.attackPower() / src.attackPower(), 0.05, 35.0);
-    double armRatio = Math.clamp(dst.armor() / src.armor(), 0.10, 10.0);
-    double hpRatio = Math.clamp(dst.maxHp() / src.maxHp(), 0.15, 10.0);
-    double mpRatio = Math.clamp(dst.maxMp() / src.maxMp(), 0.20, 8.0);
-    double critRatio = Math.clamp(dst.criticalRating() / src.criticalRating(), 0.50, 2.50);
+    LevelCurve dst = curveFor(clampedAnchor);
+    double atkRatio = safeRatio(dst.attackPower(), src.attackPower(), 0.05, 35.0);
+    double armRatio = safeRatio(dst.armor(), src.armor(), 0.10, 10.0);
+    double hpRatio = safeRatio(dst.maxHp(), src.maxHp(), 0.15, 10.0);
+    double mpRatio = safeRatio(dst.maxMp(), src.maxMp(), 0.20, 8.0);
+    double critRatio = safeRatio(dst.criticalRating(), src.criticalRating(), 0.50, 2.50);
+    double atkSpdRatio = safeRatio(dst.attackSpeed(), src.attackSpeed(), 0.50, 2.00);
+    double moveSpdRatio = safeRatio(dst.moveSpeed(), src.moveSpeed(), 0.50, 2.00);
     double weight = Math.clamp(1.0 / Math.sqrt(Math.max(0.25, atkRatio)), 0.35, 1.50);
-    boolean dropProtected = Math.abs(originalLevel - anchorLevel) >= 5;
+    long levelDiff = Math.abs((long) originalLevel - (long) anchorLevel);
+    boolean dropProtected = levelDiff >= 5L;
     return new ScaledCombatStats(
         characterId,
         originalLevel,
-        Math.clamp(anchorLevel, MIN_LEVEL, MAX_LEVEL),
-        baseAtk * atkRatio,
-        baseArmor * armRatio,
-        baseHp * hpRatio,
-        baseMp * mpRatio,
-        baseCrit * critRatio,
-        baseAtkSpd * (dst.attackSpeed() / src.attackSpeed()),
-        baseMoveSpd * (dst.moveSpeed() / src.moveSpeed()),
+        clampedAnchor,
+        sanitizeNonNegative(baseAtk) * atkRatio,
+        sanitizeNonNegative(baseArmor) * armRatio,
+        sanitizeNonNegative(baseHp) * hpRatio,
+        sanitizeNonNegative(baseMp) * mpRatio,
+        sanitizeNonNegative(baseCrit) * critRatio,
+        sanitizeNonNegative(baseAtkSpd) * atkSpdRatio,
+        sanitizeNonNegative(baseMoveSpd) * moveSpdRatio,
         weight,
         dropProtected);
+  }
+
+  public static double safeRatio(double dst, double src, double minRatio, double maxRatio) {
+    if (!Double.isFinite(dst) || !Double.isFinite(src) || src <= 1e-9 || dst <= 0.0) {
+      return Math.clamp(1.0, minRatio, maxRatio);
+    }
+    double ratio = dst / src;
+    if (!Double.isFinite(ratio) || ratio <= 0.0) {
+      return Math.clamp(1.0, minRatio, maxRatio);
+    }
+    return Math.clamp(ratio, minRatio, maxRatio);
+  }
+
+  private static double sanitizeNonNegative(double value) {
+    if (!Double.isFinite(value) || value < 0.0) {
+      return 0.0;
+    }
+    return value;
   }
 
   private static LevelCurve toCurve(int lv, Map<String, Double> f) {
