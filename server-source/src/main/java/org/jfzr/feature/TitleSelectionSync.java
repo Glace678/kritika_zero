@@ -36,10 +36,10 @@ final class TitleSelectionSync {
       TitleSelection.pruneExpiredAt(
           gameContext.database(), clientSession.characterId(), nowEpochSec);
       for (var title :
-          RoleSnapshotProjector.activeOwnedTitles(
+          RoleSnapshotProjector.activeOwnedTitleViews(
               gameContext.database(), clientSession.characterId(), nowEpochSec)) {
         gameContext.sendPacket(
-            clientSession, new Packet(0x23b5, QuestAuxiliaryCodec.activeTitle(title)));
+            clientSession, new Packet(0x23b5, RoleSnapshotProjector.activeTitlePayload(title)));
       }
     } else {
       var reader = new PacketReader(NativeRequestEnvelope.payload(packet, 8, 332));
