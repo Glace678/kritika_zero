@@ -10,9 +10,13 @@ import java.util.concurrent.*;
 import java.util.concurrent.atomic.*;
 import org.jfzr.data.Database;
 import org.jfzr.feature.WriteTxn;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /** One writer, bounded backlog, separate query-only WAL readers. No result before COMMIT. */
 public final class SqliteWriteBatchEngine implements AutoCloseable {
+  private static final Logger log = LoggerFactory.getLogger(SqliteWriteBatchEngine.class);
+  private static final long[] BUSY_RETRY_DELAYS_MS = {15L, 30L, 60L, 120L};
   @FunctionalInterface
   public interface Job<T> {
     T run(Connection connection) throws Exception;
@@ -57,9 +61,10 @@ public final class SqliteWriteBatchEngine implements AutoCloseable {
   private final Semaphore permits;
   private final List<Connection> leases = new ArrayList<>();
   private final Thread worker;
+  private final Database db;
   private final Object closeMonitor = new Object();
   private final ThreadLocal<Boolean> reading = new ThreadLocal<>();
-  private final Connection writer;
+  private volatile Connection writer;
   private final AtomicBoolean stopped = new AtomicBoolean();
   private final LongAdder commits = new LongAdder(), bad = new LongAdder();
   private final int window;
@@ -70,9 +75,10 @@ public final class SqliteWriteBatchEngine implements AutoCloseable {
       throw new IllegalArgumentException();
     }
 
+    this.db = Objects.requireNonNull(db, "db");
     permits = new Semaphore(readerCount);
     window = milliseconds;
-    writer = db.open();
+    writer = this.db.open();
     try {
       for (int i = 0; i < readerCount; i++) {
         Connection connection = db.open();
@@ -102,7 +108,11 @@ public final class SqliteWriteBatchEngine implements AutoCloseable {
 
   public synchronized <T> CompletableFuture<T> submit(boolean immediate, Job<T> fn) {
     var work = new Work<>(fn, immediate);
-    if (stopped.get() || !queue.offer(work)) {
+    if (stopped.get()) {
+      bad.increment();
+      work.future.completeExceptionally(new RejectedExecutionException("WAL batch engine closed"));
+    } else if (!queue.offer(work)) {
+      bad.increment();
       work.future.completeExceptionally(new RejectedExecutionException("WAL queue full"));
     }
 
@@ -197,6 +207,10 @@ public final class SqliteWriteBatchEngine implements AutoCloseable {
 
   private void collectBatch(List<Work<?>> batch, Work<?> first) throws InterruptedException {
     batch.add(first);
+    if (stopped.get()) {
+      drainQueuedBatch(batch);
+      return;
+    }
     Work<?> last = first;
     long until = System.nanoTime() + window * 1_000_000L;
     while (batch.size() < 128 && !last.urgent && !stopped.get()) {
@@ -210,6 +224,19 @@ public final class SqliteWriteBatchEngine implements AutoCloseable {
       }
       batch.add(last);
     }
+    if (stopped.get()) {
+      drainQueuedBatch(batch);
+    }
+  }
+
+  private void drainQueuedBatch(List<Work<?>> batch) {
+    while (batch.size() < 128) {
+      Work<?> next = queue.poll();
+      if (next == null || next == shutdown) {
+        return;
+      }
+      batch.add(next);
+    }
   }
 
   // Business rejections are not WAL errors. Count only failures reported by JDBC.
@@ -219,16 +246,78 @@ public final class SqliteWriteBatchEngine implements AutoCloseable {
     }
   }
 
+  private Connection ensureWriter() throws SQLException {
+    Connection current = writer;
+    if (current != null && !current.isClosed()) {
+      return current;
+    }
+    Connection reopened = db.open();
+    writer = reopened;
+    return reopened;
+  }
+
+  private WriteTxn beginBatchTxn() throws SQLException {
+    int attempt = 0;
+    while (true) {
+      try {
+        return new WriteTxn(ensureWriter());
+      } catch (SQLException failure) {
+        if (!shouldRetryBusy(failure, attempt)) {
+          throw failure;
+        }
+        sleepBeforeRetry(BUSY_RETRY_DELAYS_MS[attempt], failure);
+        attempt++;
+      }
+    }
+  }
+
+  private boolean shouldRetryBusy(SQLException failure, int attempt) {
+    if (attempt >= BUSY_RETRY_DELAYS_MS.length
+        || stopped.get()
+        || Thread.currentThread().isInterrupted()) {
+      return false;
+    }
+    return isBusyOrLocked(failure);
+  }
+
+  private static boolean isBusyOrLocked(SQLException failure) {
+    int primaryCode = failure.getErrorCode() & 0xFF;
+    if (primaryCode == 5 || primaryCode == 6) {
+      return true;
+    }
+    String message = failure.getMessage();
+    if (message == null) {
+      return false;
+    }
+    String lower = message.toLowerCase(Locale.ROOT);
+    return lower.contains("sqlite_busy")
+        || lower.contains("sqlite_locked")
+        || lower.contains("database is locked")
+        || lower.contains("database table is locked");
+  }
+
+  private static void sleepBeforeRetry(long delayMs, SQLException cause) throws SQLException {
+    try {
+      Thread.sleep(delayMs);
+    } catch (InterruptedException interrupted) {
+      Thread.currentThread().interrupt();
+      cause.addSuppressed(interrupted);
+      throw cause;
+    }
+  }
+
   private void apply(List<Work<?>> items) {
-    try (var tx = new WriteTxn(writer);
+    try (var tx = beginBatchTxn();
         var statement = writer.createStatement()) {
+      Connection connection = writer;
       for (var job : items) {
-        runSavepoint(statement, job);
+        runSavepoint(connection, statement, job);
       }
       tx.commit();
       commits.increment();
     } catch (Throwable problem) {
       bad.increment();
+      recoverWriterAfterFailure();
       for (var job : items) {
         job.abortBatch(problem);
       }
@@ -238,16 +327,65 @@ public final class SqliteWriteBatchEngine implements AutoCloseable {
     }
   }
 
-  private void runSavepoint(Statement transaction, Work<?> job) throws Exception {
+  private void recoverWriterAfterFailure() {
+    Connection current = writer;
+    if (current == null || isWriterHealthyAfterFailure(current)) {
+      return;
+    }
+    writer = null;
+    closeQuietly(current);
+  }
+
+  private static boolean isWriterHealthyAfterFailure(Connection current) {
+    try {
+      if (current.isClosed() || !current.getAutoCommit()) {
+        return false;
+      }
+      try (Statement probe = current.createStatement()) {
+        probe.execute("ROLLBACK");
+      }
+      log.debug("Rolled back dangling SQLite transaction; recreating writer connection");
+      return false;
+    } catch (SQLException probeFailure) {
+      String message = probeFailure.getMessage();
+      if (message != null && message.toLowerCase(Locale.ROOT).contains("no transaction is active")) {
+        return true;
+      }
+      log.debug("SQLite writer connection failed post-failure probe; recreating", probeFailure);
+      return false;
+    }
+  }
+
+  private static void closeQuietly(Connection lease) {
+    try {
+      lease.close();
+    } catch (SQLException failure) {
+      log.debug("Discarded unhealthy SQLite writer connection", failure);
+    }
+  }
+
+  private void runSavepoint(Connection connection, Statement transaction, Work<?> job)
+      throws Throwable {
     transaction.execute("SAVEPOINT p9_request");
     try {
-      job.run(writer);
+      job.run(connection);
     } catch (Exception rejected) {
       job.failure = rejected;
       rollbackRequest(transaction, rejected);
       recordSqlFailure(rejected);
+    } catch (Throwable fatal) {
+      rollbackFatal(transaction, fatal);
+      throw fatal;
     }
     transaction.execute("RELEASE p9_request");
+  }
+
+  private static void rollbackFatal(Statement transaction, Throwable fatal) {
+    try {
+      transaction.execute("ROLLBACK TO p9_request");
+    } catch (SQLException cleanup) {
+      fatal.addSuppressed(cleanup);
+    }
   }
 
   private static void rollbackRequest(Statement transaction, Exception rejected) throws Exception {
@@ -268,6 +406,9 @@ public final class SqliteWriteBatchEngine implements AutoCloseable {
   }
 
   private static SQLException closeLease(Connection lease, SQLException failure) {
+    if (lease == null) {
+      return failure;
+    }
     try {
       lease.close();
     } catch (SQLException closing) {
