@@ -205,6 +205,76 @@ public final class ZenithSocialRegression {
     expect(alice, 0x5CC9, wide("Bob"), false);
   }
 
+  private static byte[] friendResp(int response, String peerName, String actorName) {
+    return new PacketWriter().u32(response).bytes(wide(peerName)).bytes(wide(actorName)).toByteArray();
+  }
+
+  private static byte[] bestResp(int accept, long peerAccountId, String peerLogin) {
+    return new PacketWriter().u32(accept).u64(peerAccountId).bytes(wide(peerLogin)).toByteArray();
+  }
+
+  private void friendResponseGuards() throws Exception {
+    ack(casey, 0x72DA, new byte[] {1});
+    for (int mode : new int[] {1, 2}) {
+      expect(bob, 0xED55, friendResp(mode, "Rain", "Snow"), false);
+      expect(bob, 0xA682, bestResp(mode, 1030L, "Casey"), false);
+    }
+    check(dao.loadFriendRelations(102).isEmpty(), "forged response bypassed friend_apply_deny");
+    ack(casey, 0x72DA, new byte[] {0});
+
+    expect(bob, 0x0E4C, pair("Rain", "Snow"), true);
+    check("FRIEND".equals(dao.loadFriendRelations(102).get("Rain")), "pending friend row missing");
+    expect(casey, 0xED55, friendResp(0, "Snow", "Rain"), true);
+    check(dao.loadFriendRelations(102).get("Rain") == null, "declined friend row not deleted");
+    expect(casey, 0xED55, friendResp(0, "Snow", "Rain"), false);
+
+    expect(bob, 0xD2A3, target("Casey", 1030L), true);
+    check("BEST_FRIEND".equals(dao.loadFriendRelations(102).get("Casey")), "pending best row missing");
+    expect(casey, 0xA682, bestResp(0, SECOND, "Bob"), true);
+    check(dao.loadFriendRelations(102).get("Casey") == null, "declined best row not deleted");
+    expect(casey, 0xA682, bestResp(0, SECOND, "Bob"), false);
+
+    expect(bob, 0x0E4C, pair("Rain", "Snow"), true);
+    expect(casey, 0xED55, friendResp(1, "Snow", "Rain"), true);
+    expect(casey, 0xED55, friendResp(0, "Snow", "Rain"), false);
+    check("FRIEND".equals(dao.loadFriendRelations(102).get("Rain")), "established friend row deleted");
+
+    expect(bob, 0xD2A3, target("Casey", 1030L), true);
+    expect(casey, 0xA682, bestResp(1, SECOND, "Bob"), true);
+    expect(casey, 0xA682, bestResp(0, SECOND, "Bob"), false);
+    check("BEST_FRIEND".equals(dao.loadFriendRelations(102).get("Casey")), "established best row deleted");
+
+    expect(bob, P12FriendMentorService.OP_DELETE_FRIEND, pair("Rain", "Snow"), true);
+    expect(casey, P12FriendMentorService.OP_DELETE_FRIEND, pair("Snow", "Rain"), true);
+    expect(bob, 0x65EF, EMPTY, true);
+    expect(casey, 0x65EF, EMPTY, true);
+
+    expect(bob, 0x0E4C, pair("Rain", "Snow"), true);
+    expect(bob, P12FriendMentorService.OP_CANCEL_ADD_FRIEND, pair("Rain", "Snow"), true);
+    expect(casey, 0xED55, friendResp(1, "Snow", "Rain"), false);
+    expect(casey, 0xED55, friendResp(0, "Snow", "Rain"), false);
+    check(dao.loadFriendRelations(102).isEmpty() && dao.loadFriendRelations(103).isEmpty(),
+        "withdrawn invite left residual rows");
+    softDeletedSenderGuard();
+  }
+
+  private void softDeletedSenderGuard() throws Exception {
+    expect(bob, 0xD2A3, target("Casey", 1030L), true);
+    try (Connection connection = db.open(); Statement statement = connection.createStatement()) {
+      statement.execute("UPDATE game_character SET delete_at='2026-01-01T00:00:00Z' WHERE id=102");
+    }
+    try {
+      expect(casey, 0xA682, bestResp(1, SECOND, "Bob"), false);
+      expect(casey, 0xA682, bestResp(0, SECOND, "Bob"), false);
+      check(dao.loadFriendRelations(103).isEmpty(), "soft-deleted sender invite was accepted");
+    } finally {
+      try (Connection connection = db.open(); Statement statement = connection.createStatement()) {
+        statement.execute("UPDATE game_character SET delete_at=NULL WHERE id=102");
+        statement.execute("DELETE FROM p12_friend_relation WHERE character_id=102 AND target_name='Casey'");
+      }
+    }
+  }
+
   private List<Packet> embeddedTutorial(Session online, byte[] body) {
     List<Packet> frames = new ArrayList<>();
     check(P12WaveRouter.dispatch(db, P12WaveRouter.batchEngineFor(db), online,
@@ -542,6 +612,7 @@ public final class ZenithSocialRegression {
     selectedIdentity();
     missingFriends();
     friends();
+    friendResponseGuards();
     tutorial();
     events();
     pairedTutorialEvidence();

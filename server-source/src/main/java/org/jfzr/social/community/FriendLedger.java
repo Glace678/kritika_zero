@@ -82,6 +82,77 @@ final class FriendLedger {
     change(sql, actor.characterId(), name, kind);
   }
 
+  void requireIncomingInvite(String kind, long senderAccountId, int senderCharacterId)
+      throws SQLException {
+    String sql = """
+        SELECT 1 FROM p12_friend_relation peer
+        JOIN game_character ch ON ch.id=peer.character_id AND ch.delete_at IS NULL
+        WHERE peer.target_name=? AND peer.relation_type=?
+          AND ch.account_id=? AND (?=0 OR ch.id=?)
+        LIMIT 1
+        """;
+    try (PreparedStatement statement = connection.prepareStatement(sql)) {
+      statement.setString(1, BEST.equals(kind) ? actor.login() : actor.name());
+      statement.setString(2, kind);
+      statement.setLong(3, senderAccountId);
+      statement.setInt(4, senderCharacterId);
+      statement.setInt(5, senderCharacterId);
+      try (ResultSet rows = statement.executeQuery()) {
+        require(rows.next(), "no pending invitation");
+      }
+    }
+  }
+
+  void declineIncomingInvite(
+      String kind, String targetName, long senderAccountId, int senderCharacterId)
+      throws SQLException {
+    require(!hasOwnRelation(kind, targetName), "relationship already established");
+    String sql = """
+        DELETE FROM p12_friend_relation
+        WHERE target_name=? AND relation_type=?
+          AND character_id IN (
+            SELECT ch.id FROM game_character ch
+            WHERE ch.account_id=? AND ch.delete_at IS NULL AND (?=0 OR ch.id=?)
+          )
+        """;
+    try (PreparedStatement statement = connection.prepareStatement(sql)) {
+      statement.setString(1, BEST.equals(kind) ? actor.login() : actor.name());
+      statement.setString(2, kind);
+      statement.setLong(3, senderAccountId);
+      statement.setInt(4, senderCharacterId);
+      statement.setInt(5, senderCharacterId);
+      require(statement.executeUpdate() >= 1, "no pending invitation");
+    }
+  }
+
+  private boolean hasOwnRelation(String kind, String targetName) throws SQLException {
+    boolean best = BEST.equals(kind);
+    String sql = best
+        ? """
+            SELECT 1 FROM p12_friend_relation me
+            JOIN game_character ch ON ch.id=me.character_id AND ch.delete_at IS NULL
+            WHERE ch.account_id=? AND me.target_name=? AND me.relation_type=?
+            LIMIT 1
+            """
+        : """
+            SELECT 1 FROM p12_friend_relation
+            WHERE character_id=? AND target_name=? AND relation_type=?
+            LIMIT 1
+            """;
+    try (PreparedStatement statement = connection.prepareStatement(sql)) {
+      if (best) {
+        statement.setLong(1, actor.accountId());
+      } else {
+        statement.setInt(1, actor.characterId());
+      }
+      statement.setString(2, targetName);
+      statement.setString(3, kind);
+      try (ResultSet rows = statement.executeQuery()) {
+        return rows.next();
+      }
+    }
+  }
+
   long memo(String name, String kind, String value) throws SQLException {
     String sql = """
         UPDATE p12_friend_relation SET memo=?,updated_at=?
