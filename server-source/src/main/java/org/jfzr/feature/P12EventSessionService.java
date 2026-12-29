@@ -12,7 +12,6 @@ import java.security.NoSuchAlgorithmException;
 import java.util.Map;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.protocol.Packet;
-import org.jfzr.protocol.PacketReader;
 import org.jfzr.session.Session;
 import org.jfzr.progression.social.EventRequests;
 import org.jfzr.social.community.SocialBody;
@@ -329,13 +328,12 @@ public final class P12EventSessionService {
       overrides.put("BuildingFloorCount", Math.max(1, score / 10));
       return true;
     }
-    if (opcode == OP_EVENT_EVOLVE_KRIPET || opcode == OP_EVENT_KRIPET_EXP) {
-      int exp = stateDao.incrementEventProgress(characterId, "kripet_exp", 50);
-      int idx = packet.bodyLength() >= 4 ? (int) new PacketReader(packet.body()).u32() : 0;
-      overrides.put("Index", idx);
-      overrides.put("PetIndex", idx);
-      overrides.put("ResultExp", exp);
-      overrides.put("MaxExp", 1000);
+    if (opcode == OP_EVENT_KRIPET_EXP) {
+      P12KriPetEventService.handleUseExpCard(stateDao, characterId, packet, overrides);
+      return true;
+    }
+    if (opcode == OP_EVENT_EVOLVE_KRIPET) {
+      P12KriPetEventService.handleEvolve(stateDao, characterId, packet, overrides);
       return true;
     }
     if (opcode == OP_EVENT_LUCKY_DRAW || opcode == OP_EVENT_PRESENT_READY) {
