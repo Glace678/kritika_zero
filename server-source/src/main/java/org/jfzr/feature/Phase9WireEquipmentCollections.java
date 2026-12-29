@@ -145,7 +145,6 @@ public final class Phase9WireEquipmentCollections {
                 == 0);
       }
       ctx.add(connection, "crest:" + ctx.data.crest, 1);
-      CollectionPassiveService.invalidateForCharacter(connection, ctx.owner);
       return 1;
     }
     item = request.text(op == 0x2267 ? 1 : 0);
