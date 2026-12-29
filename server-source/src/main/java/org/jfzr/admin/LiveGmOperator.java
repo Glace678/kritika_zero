@@ -12,6 +12,7 @@ package org.jfzr.admin;
  */
 
 import static org.jfzr.admin.AdminSupport.*;
+import java.net.InetSocketAddress;
 import java.sql.*;
 import java.util.*;
 import java.util.function.BiConsumer;
@@ -38,6 +39,8 @@ public final class LiveGmOperator {
   private final ServerTuning tuning = new ServerTuning();
   private final java.util.concurrent.atomic.AtomicLong mailSeq =
       new java.util.concurrent.atomic.AtomicLong();
+  private final GmDataOperations.DeniedAuditThrottle deniedThrottle =
+      new GmDataOperations.DeniedAuditThrottle();
   private volatile BiConsumer<Session, Packet> noticeBroadcaster;
 
   // Player fields, normal rate configuration and catalog reads.
@@ -53,7 +56,7 @@ public final class LiveGmOperator {
 
   // Owned SQLite setup, read models, ordinary backup and stored result data.
   static void ensureSchema(Connection connection) throws SQLException { GmDataOperations.ensureSchema(connection); }
-  List<Map<String, Object>> recentAudit() throws Exception { return records.recentAudit(); }
+  public List<Map<String, Object>> recentAudit() throws Exception { return records.recentAudit(); }
   List<Map<String, Object>> bans(boolean activeOnly) throws Exception { return records.bans(activeOnly); }
   private static Map<String, Object> rollbackResponse(
       String act, Map<String, String> flat, long auditId) {
@@ -161,7 +164,7 @@ public final class LiveGmOperator {
     return scalar(connection, "SELECT last_insert_rowid()");
   }
 
-  static boolean verifyAuditChain(Connection connection) throws Exception {
+  public static boolean verifyAuditChain(Connection connection) throws Exception {
     ensureSchema(connection);
     String prev = "0".repeat(64);
     for (var lookup : rows(connection, AUDIT_SELECT + " ORDER BY id")) {
@@ -322,15 +325,23 @@ public final class LiveGmOperator {
 
   public Map<String, Object> executeInGameCommand(Session sender, String rawCommand)
       throws Exception {
-    if (rawCommand == null || !rawCommand.stripLeading().startsWith("/gm")) {
+    String trimmed = rawCommand == null ? "" : rawCommand.strip();
+    if (!isGmCommandPrefix(trimmed)) {
       return Map.of("ok", false, "error", "not_gm_command");
     }
     String account = (sender == null || sender.account() == null) ? "" : sender.account().trim();
-    String[] parts = rawCommand.trim().split("\\s+", 3);
+    long characterId = sender == null ? 0L : sender.characterId();
+    String[] parts = trimmed.split("\\s+", 3);
     String sub = parts.length >= 2 ? parts[1].toLowerCase(Locale.ROOT) : "status";
+    if (sender == null
+        || sender.isRevoked()
+        || FairPlayBanStore.isBanned(db, account, characterId, remoteIp(sender))) {
+      recordDeniedGmAttempt(account, characterId, sub, rawCommand);
+      return Map.of("ok", false, "error", "access_denied");
+    }
     AdminAuth.Role role = lookupGmRole(account);
     if (role == null || role == AdminAuth.Role.VIEWER) {
-      recordDeniedGmAttempt(account, sub, rawCommand);
+      recordDeniedGmAttempt(account, characterId, sub, rawCommand);
       return Map.of("ok", false, "error", "access_denied");
     }
     AdminAuth.Login login = new AdminAuth.Login(account, role, "", now() + 60, "in-game");
@@ -341,6 +352,25 @@ public final class LiveGmOperator {
       case "reload" -> community.handleGmReload(login);
       default -> Map.of("ok", false, "error", "unknown_gm_subcommand", "subcommand", sub);
     };
+  }
+
+  private static boolean isGmCommandPrefix(String trimmed) {
+    if (trimmed.equals("/gm")) {
+      return true;
+    }
+    return trimmed.length() > 3
+        && trimmed.startsWith("/gm")
+        && Character.isWhitespace(trimmed.charAt(3));
+  }
+
+  private static String remoteIp(Session sender) {
+    if (sender != null
+        && sender.channel() != null
+        && sender.channel().remoteAddress() instanceof InetSocketAddress isa
+        && isa.getAddress() != null) {
+      return isa.getAddress().getHostAddress();
+    }
+    return "";
   }
 
   private AdminAuth.Role lookupGmRole(String account) throws Exception {
@@ -363,17 +393,28 @@ public final class LiveGmOperator {
         });
   }
 
-  private void recordDeniedGmAttempt(String account, String sub, String raw) throws Exception {
+  private void recordDeniedGmAttempt(String account, long charId, String sub, String raw)
+      throws Exception {
+    String subjectKey =
+        account.isEmpty() ? "char:" + charId : "acct:" + account.toLowerCase(Locale.ROOT);
+    long suppressed = deniedThrottle.acquire(subjectKey, System.nanoTime());
+    if (suppressed < 0L) {
+      return;
+    }
     AdminAuth.Login anon =
         new AdminAuth.Login(
             account.isEmpty() ? "anonymous" : account, AdminAuth.Role.VIEWER, "", now(), "in-game");
     String clipped = raw.length() > 120 ? raw.substring(0, 120) : raw;
+    Map<String, Object> after = new LinkedHashMap<>();
+    after.put("command", clipped);
+    if (suppressed > 0L) {
+      after.put("suppressed", suppressed);
+    }
     sql.write(
-        true,
+        false,
         conn -> {
           ensureSchema(conn);
-          return appendAudit(
-              conn, anon, "gm_denied", sub, Map.of(), Map.of("command", clipped), null);
+          return appendAudit(conn, anon, "gm_denied", sub, Map.of(), after, null);
         });
   }
 

@@ -121,6 +121,7 @@ public final class LiveGmAndBanRegression {
         verifyEnforceDecisionRollbackAndSingleObservation(db, sessions);
         verifyBanDimensionsNormalizationAndFailClosed(dir);
         verifyCrossRoomRiskRegistryAndEpoch(db, sessions, dir);
+        verifyInGameGmAuthBoundaryAndAuditFlood(db, sessions, adminClient, base, aCookie, csrf);
         verifySaveBackup(adminClient, base, aCookie, csrf);
         verifyHealthAndAudit(db, adminClient, base, aCookie);
       }
@@ -760,6 +761,110 @@ public final class LiveGmAndBanRegression {
       ok(freshDec.grade() == FairPlayEnforcementEngine.Grade.OBSERVE,
           "isolated Database starts with clean score");
     }
+  }
+
+  private static void verifyInGameGmAuthBoundaryAndAuditFlood(
+      Database db,
+      SessionManager sessions,
+      HttpClient adminClient,
+      String base,
+      String aCookie,
+      String csrf)
+      throws Exception {
+    Session normalSession = new Session(sessions.nextId(), null, Stage.GAME);
+    normalSession.account("player1");
+    normalSession.characterId(10);
+
+    long auditBeforePrefix;
+    try (var conn = db.open()) {
+      auditBeforePrefix = AdminSupport.scalar(conn, "SELECT COUNT(*) FROM p9_admin_audit_log");
+    }
+    var gmFoo = LiveGmOperator.dispatchInGameGmCommand(normalSession, "/gmfoo");
+    var gmStatusMerged = LiveGmOperator.dispatchInGameGmCommand(normalSession, "/gmstatus");
+    ok(
+        Boolean.FALSE.equals(gmFoo.get("ok")) && "not_gm_command".equals(gmFoo.get("error")),
+        "/gmfoo returns not_gm_command");
+    ok(
+        Boolean.FALSE.equals(gmStatusMerged.get("ok"))
+            && "not_gm_command".equals(gmStatusMerged.get("error")),
+        "/gmstatus returns not_gm_command");
+    try (var conn = db.open()) {
+      ok(
+          AdminSupport.scalar(conn, "SELECT COUNT(*) FROM p9_admin_audit_log") == auditBeforePrefix,
+          "/gmfoo and /gmstatus write zero audit rows");
+    }
+
+    // Grant GM_OPERATOR, verify revoked session and banned account are denied, unban restores
+    LiveGmOperator.grantGmRole(db, "player1", "GM_OPERATOR", "admin");
+    Session revokedGm = new Session(sessions.nextId(), null, Stage.GAME);
+    revokedGm.account("player1");
+    revokedGm.characterId(10);
+    revokedGm.revoke();
+    var revokedRes = LiveGmOperator.dispatchInGameGmCommand(revokedGm, "/gm status");
+    ok(
+        Boolean.FALSE.equals(revokedRes.get("ok"))
+            && "access_denied".equals(revokedRes.get("error")),
+        "revoked GM session denied on /gm status");
+
+    Session activeGm = new Session(sessions.nextId(), null, Stage.GAME);
+    activeGm.account("player1");
+    activeGm.characterId(10);
+    long gmBanId;
+    try (var conn = db.open()) {
+      gmBanId = FairPlayBanStore.ban(conn, "ACCOUNT", "player1", 3600, "gm_account_ban", "admin");
+    }
+    var bannedRes = LiveGmOperator.dispatchInGameGmCommand(activeGm, "/gm status");
+    ok(
+        Boolean.FALSE.equals(bannedRes.get("ok"))
+            && "access_denied".equals(bannedRes.get("error")),
+        "banned GM account denied on /gm status");
+    try (var conn = db.open()) {
+      ok(FairPlayBanStore.unban(conn, gmBanId, "admin"), "unban GM account");
+    }
+    var unbannedRes = LiveGmOperator.dispatchInGameGmCommand(activeGm, "/gm status");
+    ok(Boolean.TRUE.equals(unbannedRes.get("ok")), "unbanned GM account restored on /gm status");
+
+    // Real rates mutation followed by 205 unauthorized /gm notice spam attempts
+    var rateRes =
+        post(
+            adminClient,
+            base + "/api/gm",
+            aCookie,
+            csrf,
+            form("action", "rates", "key", "gold", "value", "2.5"));
+    ok(rateRes.statusCode() == 200 && rateRes.body().contains("\"ok\":true"), "rates update ok");
+
+    long deniedBefore;
+    try (var conn = db.open()) {
+      deniedBefore =
+          AdminSupport.scalar(
+              conn, "SELECT COUNT(*) FROM p9_admin_audit_log WHERE action='gm_denied'");
+    }
+    Session attacker = new Session(sessions.nextId(), null, Stage.GAME);
+    attacker.account("spam_attacker");
+    attacker.characterId(777);
+    for (int i = 0; i < 205; i++) {
+      var res = LiveGmOperator.dispatchInGameGmCommand(attacker, "/gm notice spam");
+      ok(
+          Boolean.FALSE.equals(res.get("ok")) && "access_denied".equals(res.get("error")),
+          "unauthorized /gm notice spam denied at i=" + i);
+    }
+    long deniedAdded;
+    try (var conn = db.open()) {
+      deniedAdded =
+          AdminSupport.scalar(
+                  conn, "SELECT COUNT(*) FROM p9_admin_audit_log WHERE action='gm_denied'")
+              - deniedBefore;
+      ok(LiveGmOperator.verifyAuditChain(conn), "audit chain valid after flood");
+    }
+    ok(
+        deniedAdded >= 1 && deniedAdded <= 3,
+        "205 unauthorized attempts wrote <= 3 gm_denied rows, got=" + deniedAdded);
+
+    var auditView = get(adminClient, base + "/api/view?view=audit", aCookie);
+    ok(
+        auditView.statusCode() == 200 && auditView.body().contains("\"event\":\"rates\""),
+        "recentAudit still retains real rates record after flood");
   }
 
   private static void verifySaveBackup(
