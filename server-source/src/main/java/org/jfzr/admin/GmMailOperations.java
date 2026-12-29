@@ -134,6 +134,51 @@ final class GmMailOperations {
         });
   }
 
+  private static boolean tableExists(Connection connection, String table) throws SQLException {
+    return scalar(
+            connection,
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?",
+            table)
+        > 0;
+  }
+
+  private static void requireRecallableMail(Connection connection, long mailId)
+      throws SQLException {
+    check(tableExists(connection, "track2_mail"), "mail_not_recallable");
+    var found =
+        rows(
+            connection,
+            "SELECT owner FROM track2_mail WHERE id=? AND claimed=0 AND deleted=0 AND milestone<0",
+            mailId);
+    check(!found.isEmpty(), "mail_not_recallable");
+    long owner = ((Number) found.getFirst().get("owner")).longValue();
+    if (tableExists(connection, "mail_currency_meta")) {
+      long blockedMeta =
+          scalar(
+              connection,
+              "SELECT COUNT(*) FROM mail_currency_meta "
+                  + "WHERE mail_id=? AND (mail_kind NOT IN ('SYSTEM','GM') OR sender_id>0)",
+              mailId);
+      check(blockedMeta == 0, "mail_not_recallable");
+    }
+    if (tableExists(connection, "mail_attachments")) {
+      long heldAttachments =
+          scalar(
+              connection,
+              "SELECT COUNT(*) FROM mail_attachments WHERE mail_id=? AND state='HELD'",
+              mailId);
+      check(heldAttachments == 0, "mail_not_recallable");
+    }
+    if (tableExists(connection, "economy_ledger_tx")) {
+      long ledgerEntries =
+          scalar(
+              connection,
+              "SELECT COUNT(*) FROM economy_ledger_tx WHERE request_key=?",
+              "ordinary-mail:send:" + owner + ":" + mailId);
+      check(ledgerEntries == 0, "mail_not_recallable");
+    }
+  }
+
   Map<String, Object> recallMail(AdminAuth.Login user, Map<String, String> args)
       throws Exception {
     long mailId = number(args, "mail_id", 1, Integer.MAX_VALUE);
@@ -141,6 +186,7 @@ final class GmMailOperations {
         true,
         connection -> {
           GmDataOperations.ensureSchema(connection);
+          requireRecallableMail(connection, mailId);
           int n =
               update(
                   connection,

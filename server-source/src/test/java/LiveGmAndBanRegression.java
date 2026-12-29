@@ -7,6 +7,8 @@ import java.util.*;
 import java.util.concurrent.*;
 import org.jfzr.admin.*;
 import org.jfzr.data.Database;
+import org.jfzr.economy.MailService;
+import org.jfzr.economy.TradeModels;
 import org.jfzr.fairplay.*;
 import org.jfzr.session.Session;
 import org.jfzr.session.SessionManager;
@@ -113,7 +115,7 @@ public final class LiveGmAndBanRegression {
         String charRb = verifyCharacterEdit(db, adminClient, base, aCookie, csrf);
         verifyCharacterRollback(db, adminClient, base, aCookie, csrf, charRb);
 
-        verifyMailLifecycle(adminClient, base, aCookie, csrf);
+        verifyMailLifecycle(db, adminClient, base, aCookie, csrf);
         verifyMuteAndBroadcast(db, adminClient, base, aCookie, csrf);
         verifyTemporaryBanLifecycle(db, adminClient, base, aCookie, csrf);
         verifyAutomaticSuspension(db, sessions);
@@ -331,7 +333,8 @@ public final class LiveGmAndBanRegression {
   }
 
   private static void verifyMailLifecycle(
-      HttpClient adminClient, String base, String aCookie, String csrf) throws Exception {
+      Database db, HttpClient adminClient, String base, String aCookie, String csrf)
+      throws Exception {
     // 6. Live GM mail send (single & broadcast all) + recall
     var mailRes =
         post(
@@ -381,6 +384,135 @@ public final class LiveGmAndBanRegression {
     ok(
         allMailRes.statusCode() == 200 && allMailRes.body().contains("\"sentCount\":2"),
         "broadcast mail to all 2 chars");
+
+    verifyEscrowedMailRecallBlocked(db, adminClient, base, aCookie, csrf);
+  }
+
+  private static void seedEscrowedMailFixture(Database db, MailService mail) throws Exception {
+    try (var conn = db.open()) {
+      AdminSupport.update(
+          conn,
+          "CREATE TABLE IF NOT EXISTS ItemInfo ("
+              + "row_id INTEGER PRIMARY KEY, Id TEXT, BindType TEXT, InventoryTab TEXT,"
+              + "MarketCategory TEXT, ItemLevel INTEGER DEFAULT 10, Grade TEXT DEFAULT 'RARE',"
+              + "MaxStackCount INTEGER DEFAULT 1, MaxPossessionLimit INTEGER DEFAULT 0,"
+              + "EquipInfo_MaxDurability REAL DEFAULT 100)");
+      AdminSupport.update(
+          conn,
+          "CREATE TABLE IF NOT EXISTS p4_mail_delivery ("
+              + "owner INTEGER NOT NULL, source_key TEXT NOT NULL, mail_id INTEGER NOT NULL UNIQUE,"
+              + "PRIMARY KEY(owner,source_key))");
+      AdminSupport.update(
+          conn,
+          "INSERT OR IGNORE INTO ItemInfo(row_id,Id,BindType,InventoryTab,MarketCategory,ItemLevel,Grade,MaxStackCount)"
+              + " VALUES(10,'Equip_Blade_01','NONE','EQUIPMENT_TAB','010101',60,'RARE',1)");
+      AdminSupport.update(conn, "UPDATE game_character SET dia=1000 WHERE id=10");
+      AdminSupport.update(conn, "UPDATE game_character SET dia=200 WHERE id=20");
+      AdminSupport.update(
+          conn,
+          "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+              + "item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level,option_choice)"
+              + " VALUES(10,1,0,1001,0,'Equip_Blade_01',10,'RARE',95.0,1,0,0,7,'CRIT+5'),"
+              + "(10,2,1,1002,0,'Equip_Blade_01',10,'RARE',90.0,1,0,0,5,'ATK+8')");
+    }
+    mail.creditQuartz(10L, 500L);
+    mail.creditQuartz(20L, 100L);
+  }
+
+  private static long[] captureAssetTotals(Database db, MailService mail) throws Exception {
+    try (var conn = db.open()) {
+      long gold = AdminSupport.scalar(conn, "SELECT SUM(gold) FROM game_character WHERE id IN (10,20)");
+      long dia = AdminSupport.scalar(conn, "SELECT SUM(dia) FROM game_character WHERE id IN (10,20)");
+      long equip =
+          AdminSupport.scalar(
+              conn, "SELECT COUNT(*) FROM character_inventory WHERE character_id IN (10,20)");
+      return new long[] {gold, dia, mail.getQuartz(10L) + mail.getQuartz(20L), equip};
+    }
+  }
+
+  private static void verifyEscrowedMailRecallBlocked(
+      Database db, HttpClient adminClient, String base, String aCookie, String csrf)
+      throws Exception {
+    var mail = new MailService(db);
+    seedEscrowedMailFixture(db, mail);
+    long[] before = captureAssetTotals(db, mail);
+
+    var mixed =
+        mail.sendMail(
+            10L, "HeroB", "混合玩家邮件", "附带货币与装备", 250L, 120L, 80L,
+            List.of(new MailService.AttachmentSpec(0, 0, 1)));
+    var plainGold =
+        mail.sendMail(10L, "HeroB", "纯金币玩家邮件", "双录金币托管", 300L, 0L, 0L, List.of());
+    long auctionMailId =
+        TradeModels.runImmediate(
+            db,
+            conn -> {
+              var escrowed = TradeModels.extractItemForEscrow(conn, 10L, 0, 1, 1, 0L);
+              AdminSupport.update(conn, "UPDATE game_character SET gold=gold-250 WHERE id=10");
+              return MailService.deliverEscrowedItem(
+                  conn, 10L, "auction:return:recall-guard-1", "拍卖退回", "流拍退回",
+                  250, 0L, 0L, "拍卖行", "AUCTION", escrowed);
+            });
+
+    long auditBefore;
+    try (var conn = db.open()) {
+      auditBefore = AdminSupport.scalar(conn, "SELECT COUNT(*) FROM p9_admin_audit_log");
+    }
+    for (long blockedId : new long[] {mixed.mailId(), plainGold.mailId(), auctionMailId}) {
+      var res =
+          post(
+              adminClient, base + "/api/gm", aCookie, csrf,
+              form("action", "recall_mail", "mail_id", Long.toString(blockedId)));
+      ok(res.statusCode() == 400, "escrowed mail recall rejected 400 mailId=" + blockedId);
+      try (var conn = db.open()) {
+        ok(
+            AdminSupport.scalar(conn, "SELECT deleted FROM track2_mail WHERE id=?", blockedId) == 0,
+            "escrowed mail remains undeleted mailId=" + blockedId);
+      }
+    }
+    try (var conn = db.open()) {
+      ok(
+          AdminSupport.scalar(conn, "SELECT COUNT(*) FROM p9_admin_audit_log") == auditBefore,
+          "rejected escrowed mail recalls write no audit record");
+    }
+
+    mail.claimDetailed(20L, mixed.mailId());
+    mail.claimDetailed(20L, plainGold.mailId());
+    mail.claimDetailed(10L, auctionMailId);
+    verifyEscrowedMailConservation(db, mail, before, plainGold.mailId());
+
+    long sysMailId =
+        mail.deliver(10L, "sys:recallable:1", "系统补偿", "无托管系统邮件", 100, "", 0);
+    var sysRecall =
+        post(
+            adminClient, base + "/api/gm", aCookie, csrf,
+            form("action", "recall_mail", "mail_id", Long.toString(sysMailId)));
+    ok(sysRecall.statusCode() == 200, "non-escrowed system mail remains recallable");
+  }
+
+  private static void verifyEscrowedMailConservation(
+      Database db, MailService mail, long[] before, long plainGoldMailId) throws Exception {
+    long[] after = captureAssetTotals(db, mail);
+    ok(after[0] == before[0], "cross-character gold conserved");
+    ok(after[1] == before[1], "cross-character dia conserved");
+    ok(after[2] == before[2], "cross-character quartz conserved");
+    ok(after[3] == before[3], "cross-character equipment conserved");
+    String escrowAcct = "escrow:mail:20:" + plainGoldMailId;
+    try (var conn = db.open()) {
+      ok(
+          AdminSupport.scalar(conn, "SELECT COUNT(*) FROM mail_attachments WHERE state='HELD'")
+              == 0,
+          "no orphaned HELD mail attachments");
+      long openEscrow =
+          AdminSupport.scalar(
+              conn,
+              "SELECT COALESCE(SUM(CASE WHEN sink_account=? AND side=1 THEN delta_amount "
+                  + "WHEN source_account=? AND side=-1 THEN delta_amount ELSE 0 END), 0) "
+                  + "FROM economy_double_entry_journal",
+              escrowAcct,
+              escrowAcct);
+      ok(openEscrow == 0, "escrow:mail ledger position netted to zero");
+    }
   }
 
   private static void verifyMuteAndBroadcast(
