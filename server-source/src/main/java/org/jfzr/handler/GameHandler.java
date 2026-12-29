@@ -185,6 +185,7 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
     bindPhaseCEAndCombatRoutes(index);
     return index.freeze(
         P12BinaryWireCodec::supportsC2s,
+        OpcodeCatalog::isPreCharacterAllowed,
         new Target<>("binary", Preparation.SESSION, FeatureCommandRouter::binaryRequest),
         new Target<>("unregistered", Preparation.SESSION, (h, s, p) -> FeatureCommandRouter.noteUnroutedInput(h, p)));
   }
@@ -258,6 +259,15 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
             && Boolean.parseBoolean(System.getProperty("jfzr.p9.endgame", "true"));
     var target = UPLINKS.resolve(op, solo, expansion);
     if (target == null || target.preparation() == Preparation.ISOLATED) {
+      return;
+    }
+    if (target.requiresCharacter() && session.characterId() <= 0) {
+      log.warn(
+          "[Game] blocked pre-character packet route={} op={} session={} account={}",
+          target.name(),
+          packet.opcodeHex(),
+          session.id(),
+          session.account());
       return;
     }
     try {

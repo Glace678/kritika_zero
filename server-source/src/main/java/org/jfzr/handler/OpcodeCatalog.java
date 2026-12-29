@@ -108,4 +108,22 @@ final class OpcodeCatalog {
   static final int OP_INVENTORY_CHANGE_C89D = 0xC89D;
   static final int OP_INVENTORY_CHANGE_E4DA = 0xE4DA;
   static final int OP_ECONOMY_DYE = 0xE036;
+
+  static boolean isPreCharacterAllowed(int opcode) {
+    return switch (opcode) {
+      case OP_REQUEST_SWITCH_CHANNEL,
+          OP_GATEWAY_SELECTION_D102,
+          OP_GATEWAY_SELECTION_F707,
+          OP_SWITCH_CHANNEL,
+          OP_LIST_PLAYERS,
+          OP_CREATE_PLAYER,
+          OP_SELECT_PLAYER,
+          OP_RESTORE_PLAYER,
+          OP_DELETE_PLAYER,
+          OP_REQUEST_SERVER_TIME,
+          OP_SECOND_PASSWORD,
+          OP_GATEWAY_COMMAND -> true;
+      default -> false;
+    };
+  }
 }
