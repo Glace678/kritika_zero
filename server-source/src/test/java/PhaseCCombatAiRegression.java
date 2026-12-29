@@ -52,6 +52,7 @@ public final class PhaseCCombatAiRegression {
     verifyOrderedEvents(true);
     verifyUnavailableObserver();
     verifyBoundaryAndOutboxRecovery();
+    verifyAttackHitWindowSignals();
     if (args.length == 1 && "--ordinary-ai".equals(args[0])) {
       System.out.println("PASS ordinary tiered AI, lifecycle and event order: " + assertions);
       return;
@@ -339,6 +340,69 @@ public final class PhaseCCombatAiRegression {
       check(calls.get() == 2 && times.size() == 1 && Math.abs(times.get(0) - 0.1F) < 0.001F,
           "outbox recovers after Error and preserves ms precision");
     }
+  }
+
+  private static void verifyAttackHitWindowSignals() {
+    int playerSerial = 777;
+    AtomicReference<MonsterAiScheduler.TargetSnapshot> target =
+        new AtomicReference<>(new MonsterAiScheduler.TargetSnapshot(playerSerial, 100.0, 0.0, true));
+    try (MonsterAiScheduler scheduler = new MonsterAiScheduler(target::get, null, null)) {
+      MonsterAiBrain normal = new MonsterAiBrain(950, MonsterAiBrain.Tier.NORMAL, 0, 0, 500, 0);
+      scheduler.register(normal);
+      scheduler.tickOnce(100);  // AGGRO
+      scheduler.tickOnce(400);  // APPROACH
+      scheduler.tickOnce(500);  // TELEGRAPH
+      scheduler.tickOnce(1750); // ATTACK within attackRange (100 <= 150 * 1.15)
+      check(normal.state() == MonsterAiBrain.State.ATTACK && normal.isLastAttackInHitWindow(),
+          "close-range attack sets hit window flag");
+      var snap1 = scheduler.attackWindowSnapshot(playerSerial);
+      check(snap1.targetSerial() == playerSerial && snap1.hitWindowCount() == 1L
+          && snap1.firstWindowMs() == 1750L && snap1.lastWindowMs() == 1750L,
+          "scheduler increments close-range attack hit window");
+      check(MonsterAiScheduler.latestAttackWindowSnapshot(playerSerial).hitWindowCount() == 1L,
+          "global active scheduler lookup exposes close-range window");
+
+      scheduler.tickOnce(2000); // RECOVER
+      check(!normal.isLastAttackInHitWindow(), "leaving ATTACK clears hit window flag");
+      scheduler.tickOnce(3500); // APPROACH
+      scheduler.tickOnce(3600); // TELEGRAPH while in range
+      // Player dodges outside attackRange * 1.15 (172.5) before ATTACK fires
+      target.set(new MonsterAiScheduler.TargetSnapshot(playerSerial, 300.0, 0.0, true));
+      scheduler.tickOnce(4850); // ATTACK out of range
+      check(normal.state() == MonsterAiBrain.State.ATTACK && !normal.isLastAttackInHitWindow(),
+          "out-of-range attack does not set hit window flag");
+      check(scheduler.attackWindowSnapshot(playerSerial).hitWindowCount() == 1L,
+          "out-of-range attack does not increment hit window counter");
+
+      // Dead target cancels telegraph and must not increment hit window
+      scheduler.tickOnce(5100); // RECOVER
+      target.set(new MonsterAiScheduler.TargetSnapshot(playerSerial, 100.0, 0.0, true));
+      scheduler.tickOnce(6600); // APPROACH
+      scheduler.tickOnce(6700); // TELEGRAPH
+      target.set(new MonsterAiScheduler.TargetSnapshot(playerSerial, 100.0, 0.0, false));
+      scheduler.tickOnce(7950); // IDLE
+      check(scheduler.attackWindowSnapshot(playerSerial).hitWindowCount() == 1L,
+          "dead target does not increment hit window counter");
+
+      scheduler.clear();
+      check(scheduler.attackWindowSnapshot(playerSerial).hitWindowCount() == 0L,
+          "clear resets scheduler attack window counter");
+      check(MonsterAiScheduler.latestAttackWindowSnapshot(playerSerial).hitWindowCount() == 0L,
+          "clear detaches scheduler from global lookup");
+
+      // Re-populate and verify close()/stop() cleans up windows
+      target.set(new MonsterAiScheduler.TargetSnapshot(playerSerial, 100.0, 0.0, true));
+      MonsterAiBrain second = new MonsterAiBrain(951, MonsterAiBrain.Tier.NORMAL, 0, 0, 500, 0);
+      scheduler.register(second);
+      scheduler.tickOnce(100);
+      scheduler.tickOnce(400);
+      scheduler.tickOnce(500);
+      scheduler.tickOnce(1750);
+      check(MonsterAiScheduler.latestAttackWindowSnapshot(playerSerial).hitWindowCount() == 1L,
+          "repopulated scheduler records attack window before stop");
+    }
+    check(MonsterAiScheduler.latestAttackWindowSnapshot(playerSerial).hitWindowCount() == 0L,
+        "stop/close clears attack windows and detaches scheduler");
   }
 
   private static void await(java.util.concurrent.CountDownLatch gate) {

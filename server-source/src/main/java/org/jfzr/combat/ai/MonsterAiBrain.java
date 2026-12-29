@@ -82,6 +82,7 @@ public final class MonsterAiBrain {
   private static final long PATROL_WAIT_MS = 2000L;
   private static final long PATROL_STEP_MS = 1800L;
   private static final double PATROL_RADIUS = 120.0;
+  private static final double ATTACK_HIT_WINDOW_FACTOR = 1.15;
 
   private final int serial;
   private final TierProfile profile;
@@ -105,6 +106,7 @@ public final class MonsterAiBrain {
   private boolean aoeTelegraph;
   private boolean interruptWindow;
   private boolean counterWindow;
+  private boolean lastAttackInHitWindow;
   private String currentSkillId = "";
 
   public MonsterAiBrain(
@@ -295,6 +297,7 @@ public final class MonsterAiBrain {
     }
     interruptWindow = false;
     comboStep = Math.max(1, comboStep);
+    lastAttackInHitWindow = hasTarget && dist <= profile.attackRange() * ATTACK_HIT_WINDOW_FACTOR;
     return transition(State.ATTACK, nowMs);
   }
 
@@ -328,6 +331,7 @@ public final class MonsterAiBrain {
     if (elapsed < stepDuration) {
       return null;
     }
+    lastAttackInHitWindow = hasTarget && dist <= profile.attackRange() * ATTACK_HIT_WINDOW_FACTOR;
     return transition(State.ATTACK, nowMs);
   }
 
@@ -398,6 +402,9 @@ public final class MonsterAiBrain {
     State prev = this.state;
     this.state = next;
     this.stateEnteredMs = nowMs;
+    if (next != State.ATTACK) {
+      lastAttackInHitWindow = false;
+    }
     if (next == State.DEAD) {
       aoeTelegraph = false;
       interruptWindow = false;
@@ -444,6 +451,7 @@ public final class MonsterAiBrain {
   public boolean isAoeTelegraph() { return aoeTelegraph; }
   public boolean isInterruptWindow() { return interruptWindow; }
   public boolean isCounterWindow() { return counterWindow; }
+  public boolean isLastAttackInHitWindow() { return lastAttackInHitWindow; }
   public String currentSkillId() { return currentSkillId; }
   public double posX() { return posX; }
   public double posZ() { return posZ; }

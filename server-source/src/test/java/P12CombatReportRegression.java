@@ -7,6 +7,8 @@ import java.util.Map;
 import org.jfzr.combat.HitFeedbackValidator;
 import org.jfzr.combat.SkillCast;
 import org.jfzr.combat.ToughnessEngine;
+import org.jfzr.combat.ai.MonsterAiBrain;
+import org.jfzr.combat.ai.MonsterAiScheduler;
 import org.jfzr.data.Database;
 import org.jfzr.fairplay.FairPlayReportBridge;
 import org.jfzr.fairplay.SessionObservations;
@@ -390,6 +392,110 @@ public final class P12CombatReportRegression {
     check(validator.claimBasic(7, wrappedAt), "reset clears basic dedup window");
   }
 
+  private static byte[] projectileHitEntriesBody(int[][] targetAttackerPairs) {
+    byte[] body = projectileHitBody(targetAttackerPairs.length, targetAttackerPairs.length);
+    for (int i = 0; i < targetAttackerPairs.length; i++) {
+      int hitOffset = 8 + i * 109;
+      put32(body, hitOffset + 8, targetAttackerPairs[i][0]);
+      put32(body, hitOffset + 12, targetAttackerPairs[i][1]);
+    }
+    return body;
+  }
+
+  private static void verifyProjectileHitDropAudit() {
+    int playerSerial = 702;
+    int monsterSerial = 9101;
+    Session session = new Session("p12-hit-drop-audit", null, Stage.GAME);
+    session.characterId(303);
+    session.playerSerial(playerSerial);
+
+    byte[] badMagic = new byte[64];
+    put32(badMagic, 0, 0x12345678);
+    put32(badMagic, 4, 1);
+    check(CombatActionRouter.parseProjectileHitCounts(null, playerSerial).fromPlayer() == 0,
+        "null 0xA6B8 parses to zero");
+    check(CombatActionRouter.parseProjectileHitCounts(new byte[8], playerSerial).toPlayer() == 0,
+        "short 0xA6B8 parses to zero");
+    check(CombatActionRouter.parseProjectileHitCounts(badMagic, playerSerial).fromPlayer() == 0,
+        "bad magic 0xA6B8 parses to zero");
+
+    byte[] fromPlayerOnly = projectileHitEntriesBody(new int[][] {{monsterSerial, playerSerial}});
+    byte[] toPlayerOnly = projectileHitEntriesBody(new int[][] {{playerSerial, monsterSerial}});
+    byte[] selfHit = projectileHitEntriesBody(new int[][] {{playerSerial, playerSerial}});
+    var fromCounts = CombatActionRouter.parseProjectileHitCounts(fromPlayerOnly, playerSerial);
+    var toCounts = CombatActionRouter.parseProjectileHitCounts(toPlayerOnly, playerSerial);
+    var selfCounts = CombatActionRouter.parseProjectileHitCounts(selfHit, playerSerial);
+    check(fromCounts.fromPlayer() == 1 && fromCounts.toPlayer() == 0, "parses outgoing player hit");
+    check(toCounts.fromPlayer() == 0 && toCounts.toPlayer() == 1, "parses incoming monster hit");
+    check(selfCounts.fromPlayer() == 0 && selfCounts.toPlayer() == 0, "ignores self-hit entry");
+
+    try (MonsterAiScheduler scheduler = new MonsterAiScheduler(
+        () -> new MonsterAiScheduler.TargetSnapshot(playerSerial, 80.0, 0.0, true), null, null)) {
+      scheduler.register(new MonsterAiBrain(monsterSerial, MonsterAiBrain.Tier.ELITE, 0, 0, 5000, 0));
+
+      long nowMs = 0L;
+      while (scheduler.attackWindowSnapshot(playerSerial).hitWindowCount() < 3L && nowMs < 20_000L) {
+        nowMs += 100L;
+        scheduler.tickOnce(nowMs);
+      }
+      var belowThreshold = CombatActionRouter.auditProjectileHit(
+          session, fromPlayerOnly, MonsterAiScheduler.latestAttackWindowSnapshot(playerSerial));
+      check(belowThreshold.alertCount() == 0L, "below window threshold does not alert");
+
+      while (nowMs < 40_000L) {
+        nowMs += 100L;
+        scheduler.tickOnce(nowMs);
+        var snap = scheduler.attackWindowSnapshot(playerSerial);
+        if (snap.hitWindowCount() >= CombatActionRouter.HIT_DROP_MIN_ATTACK_WINDOWS
+            && snap.lastWindowMs() - snap.firstWindowMs()
+                >= CombatActionRouter.HIT_DROP_MIN_WINDOW_SPAN_MS) {
+          break;
+        }
+      }
+      var triggered = CombatActionRouter.auditProjectileHit(
+          session, fromPlayerOnly, MonsterAiScheduler.latestAttackWindowSnapshot(playerSerial));
+      check(triggered.alertCount() == 1L
+          && triggered.reportedToPlayer() == 0L
+          && triggered.unreportedAttackWindows() >= CombatActionRouter.HIT_DROP_MIN_ATTACK_WINDOWS,
+          "sustained zero-incoming-hit session triggers drop audit alert");
+
+      // Immediate second outgoing report is throttled by alert cooldown
+      var throttled = CombatActionRouter.auditProjectileHit(
+          session, fromPlayerOnly, MonsterAiScheduler.latestAttackWindowSnapshot(playerSerial));
+      check(throttled.alertCount() == 1L, "alert cooldown throttles immediate duplicate warning");
+
+      // Advance past alert cooldown with additional close-range attack windows -> second alert
+      long alertAtMs = MonsterAiScheduler.latestAttackWindowSnapshot(playerSerial).lastWindowMs();
+      while (nowMs < 80_000L) {
+        nowMs += 100L;
+        scheduler.tickOnce(nowMs);
+        var snap = scheduler.attackWindowSnapshot(playerSerial);
+        if (snap.lastWindowMs() - alertAtMs >= CombatActionRouter.HIT_DROP_ALERT_COOLDOWN_MS) {
+          break;
+        }
+      }
+      var afterCooldown = CombatActionRouter.auditProjectileHit(
+          session, fromPlayerOnly, MonsterAiScheduler.latestAttackWindowSnapshot(playerSerial));
+      check(afterCooldown.alertCount() == 2L, "alert fires again after cooldown elapses");
+
+      // Legitimate incoming hit resets unreported baseline and suppresses false positives
+      var afterIncoming = CombatActionRouter.auditProjectileHit(
+          session, toPlayerOnly, MonsterAiScheduler.latestAttackWindowSnapshot(playerSerial));
+      check(afterIncoming.reportedToPlayer() == 1L
+          && afterIncoming.unreportedAttackWindows() == 0L
+          && afterIncoming.alertCount() == 2L,
+          "incoming toPlayer hit resets unreported attack window baseline");
+
+      var postResetOutgoing = CombatActionRouter.auditProjectileHit(
+          session, fromPlayerOnly, MonsterAiScheduler.latestAttackWindowSnapshot(playerSerial));
+      check(postResetOutgoing.alertCount() == 2L
+          && postResetOutgoing.unreportedAttackWindows() == 0L,
+          "outgoing hit after incoming reset does not falsely alert");
+    } finally {
+      CombatActionRouter.clearHitDropAudit(session);
+    }
+  }
+
   public static void main(String[] arguments) throws Exception {
     check(P12CombatReports.supports(18750), "supports damage");
     check(P12CombatReports.supports(12148), "supports change hp results");
@@ -422,6 +528,7 @@ public final class P12CombatReportRegression {
     verifyCombatActionRouterLocksAuthoritativeHpMp();
     verifyProjectileHitCap();
     verifyBasicToughnessBurstDedup();
+    verifyProjectileHitDropAudit();
 
     System.out.println("{\"assertions\":" + checks + "}");
   }
