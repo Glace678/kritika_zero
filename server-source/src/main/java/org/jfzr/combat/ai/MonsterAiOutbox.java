@@ -6,6 +6,7 @@ package org.jfzr.combat.ai;
 
 import java.util.ArrayDeque;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import org.jfzr.protocol.P12ConditionalS2cCodec;
@@ -18,6 +19,8 @@ final class MonsterAiOutbox {
   private record Delivery(
       MonsterAiBrain.AiEvent event, P12ConditionalS2cCodec.ActionSyncData sync, BooleanSupplier current) {}
 
+  static final int MAX_PENDING = 4096;
+  private static final long DROP_WARN_INTERVAL_NS = TimeUnit.SECONDS.toNanos(5L);
   private static final long RELATIVE_TIMESTAMP_THRESHOLD_MS = 1_000_000_000L;
 
   private final ArrayDeque<Delivery> pending = new ArrayDeque<>();
@@ -26,6 +29,8 @@ final class MonsterAiOutbox {
   private boolean draining;
   private int sequence = 1;
   private long baseMs = Long.MIN_VALUE;
+  private long droppedCount;
+  private long lastDropWarnNanos = Long.MIN_VALUE;
 
   MonsterAiOutbox(Consumer<MonsterAiBrain.AiEvent> observer, Consumer<Packet> sender) {
     this.observer = observer;
@@ -37,6 +42,9 @@ final class MonsterAiOutbox {
     if (observer == null && sender == null) {
       return false;
     }
+    if (pending.size() >= MAX_PENDING) {
+      evictOne();
+    }
     var sync = sender == null ? null : brain.toActionSyncData(sequence++, toActionSyncSec(nowMs));
     pending.addLast(new Delivery(event, sync, current));
     if (draining) {
@@ -44,6 +52,34 @@ final class MonsterAiOutbox {
     }
     draining = true;
     return true;
+  }
+
+  private void evictOne() {
+    Delivery evicted = null;
+    var iterator = pending.iterator();
+    while (iterator.hasNext()) {
+      Delivery candidate = iterator.next();
+      if (candidate.event().toState() != MonsterAiBrain.State.DEAD) {
+        iterator.remove();
+        evicted = candidate;
+        break;
+      }
+    }
+    if (evicted == null) {
+      evicted = pending.pollFirst();
+    }
+    droppedCount++;
+    long nowNanos = System.nanoTime();
+    if (lastDropWarnNanos == Long.MIN_VALUE
+        || nowNanos - lastDropWarnNanos >= DROP_WARN_INTERVAL_NS) {
+      lastDropWarnNanos = nowNanos;
+      String evictedState = evicted == null ? "UNKNOWN" : evicted.event().toState().name();
+      log.warn(
+          "Monster AI outbox full (max={}), evicted oldest {} event; totalDropped={}",
+          MAX_PENDING,
+          evictedState,
+          droppedCount);
+    }
   }
 
   private float toActionSyncSec(long nowMs) {
