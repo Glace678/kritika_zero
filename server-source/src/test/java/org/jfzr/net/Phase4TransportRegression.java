@@ -1,6 +1,7 @@
 package org.jfzr.net;
 
 import io.netty.buffer.ByteBuf;
+import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.channel.ChannelOutboundHandlerAdapter;
@@ -16,7 +17,13 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import org.jfzr.crypto.SboxCryptor;
+import org.jfzr.handler.StageHandler;
 import org.jfzr.protocol.FrameCodec;
+import org.jfzr.protocol.OpcodeRegistry;
+import org.jfzr.protocol.Packet;
+import org.jfzr.session.Session;
+import org.jfzr.session.SessionManager;
+import org.jfzr.session.Stage;
 
 /** Local synthetic payloads only; does not create a socket. */
 public final class Phase4TransportRegression {
@@ -368,6 +375,234 @@ public final class Phase4TransportRegression {
     }
   }
 
+  private static ByteBuf coalescedFrames(int count, int bodyLen) {
+    var payload = new byte[bodyLen];
+    var buf = Unpooled.buffer(count * (6 + bodyLen));
+    for (int i = 0; i < count; i++) {
+      buf.writeBytes(FrameCodec.packetBuffer(FrameCodec.HASH_NETSTREAM, 0x6100 + (i & 0xFF), payload));
+    }
+    return buf;
+  }
+
+  private static void postCloseStopsPumpAndReleasesBuffer() {
+    var sessions = new SessionManager();
+    var codec = new FrameCodec(FrameCodec.Mode.FRAMED, 256);
+    var opcodes = OpcodeRegistry.load();
+    var now = new AtomicLong(TimeUnit.SECONDS.toNanos(10));
+    var dispatches = new AtomicInteger();
+    var disconnects = new AtomicInteger();
+    StageHandler.DisconnectObserver handler =
+        new StageHandler.DisconnectObserver() {
+          @Override
+          public Stage stage() {
+            return Stage.GATEWAY;
+          }
+
+          @Override
+          public void onConnect(Session session) {}
+
+          @Override
+          public void onPacket(Session session, Packet packet) {
+            if (dispatches.incrementAndGet() == 1) {
+              session.channel().close();
+            }
+          }
+
+          @Override
+          public void onDisconnect(Session session) {
+            disconnects.incrementAndGet();
+          }
+        };
+    var inbound = new ConnectionHandler(sessions, codec, opcodes, Stage.GATEWAY, handler, now::get);
+    var channel = new EmbeddedChannel(inbound);
+    try {
+      require(sessions.size() == 1, "session not registered on connect");
+      ByteBuf fiveFrames = coalescedFrames(5, 16);
+      channel.writeInbound(fiveFrames);
+      channel.runPendingTasks();
+      int postCloseDispatches = dispatches.get() - 1;
+      require(postCloseDispatches == 0, "expected 0 post-close dispatches, got " + postCloseDispatches);
+      require(!channel.isActive(), "channel should be inactive after first-frame close");
+      require(fiveFrames.refCnt() == 0, "inbound ByteBuf leaked refCnt=" + fiveFrames.refCnt());
+      require(sessions.size() == 0, "session leaked after close");
+      require(inbound.bufferedBytes() == 0, "undispatched buffer retained after close");
+      require(disconnects.get() == 1, "disconnect callback missing");
+      System.out.printf(
+          "probe3_post_close_dispatches=%d buf_refcnt=%d sessions=%d%n",
+          postCloseDispatches, fiveFrames.refCnt(), sessions.size());
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  private static void perConnectionPpsLimitAndWindowReset() {
+    var sessions = new SessionManager();
+    var codec = new FrameCodec(FrameCodec.Mode.FRAMED, 256);
+    var opcodes = OpcodeRegistry.load();
+    var now = new AtomicLong(TimeUnit.SECONDS.toNanos(20));
+    var dispatches = new AtomicInteger();
+    StageHandler handler =
+        new StageHandler() {
+          @Override
+          public Stage stage() {
+            return Stage.WORLD_STATUS;
+          }
+
+          @Override
+          public void onConnect(Session session) {}
+
+          @Override
+          public void onPacket(Session session, Packet packet) {
+            dispatches.incrementAndGet();
+          }
+        };
+    var inbound =
+        new ConnectionHandler(sessions, codec, opcodes, Stage.WORLD_STATUS, handler, now::get);
+    var channel = new EmbeddedChannel(inbound);
+    try {
+      ByteBuf firstBatch = coalescedFrames(16, 8);
+      channel.writeInbound(firstBatch);
+      require(firstBatch.refCnt() == 0, "first batch ByteBuf leaked");
+      require(dispatches.get() == 16 && channel.isActive(), "16 fps within WORLD_STATUS limit failed");
+
+      now.addAndGet(TimeUnit.SECONDS.toNanos(1));
+      ByteBuf secondBatch = coalescedFrames(16, 8);
+      channel.writeInbound(secondBatch);
+      require(secondBatch.refCnt() == 0, "second batch ByteBuf leaked");
+      require(dispatches.get() == 32 && channel.isActive(), "window reset after 1s failed");
+
+      now.addAndGet(TimeUnit.MILLISECONDS.toNanos(500));
+      ByteBuf overflow = coalescedFrames(1, 8);
+      channel.writeInbound(overflow);
+      channel.runPendingTasks();
+      require(overflow.refCnt() == 0, "overflow ByteBuf leaked");
+      require(dispatches.get() == 32, "17th frame in 1s window should not be dispatched");
+      require(!channel.isActive(), "PPS overflow did not close channel");
+      require(sessions.size() == 0 && inbound.bufferedBytes() == 0, "PPS overflow leaked state");
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  private static void perReadFrameBudgetDisconnectsBurst() {
+    var sessions = new SessionManager();
+    var codec = new FrameCodec(FrameCodec.Mode.FRAMED, 256);
+    var opcodes = OpcodeRegistry.load();
+    var now = new AtomicLong(TimeUnit.SECONDS.toNanos(30));
+    var dispatches = new AtomicInteger();
+    StageHandler handler =
+        new StageHandler() {
+          @Override
+          public Stage stage() {
+            return Stage.GAME;
+          }
+
+          @Override
+          public void onConnect(Session session) {}
+
+          @Override
+          public void onPacket(Session session, Packet packet) {
+            dispatches.incrementAndGet();
+          }
+        };
+    var inbound = new ConnectionHandler(sessions, codec, opcodes, Stage.GAME, handler, now::get);
+    var channel = new EmbeddedChannel(inbound);
+    try {
+      ByteBuf burst = coalescedFrames(65, 8);
+      channel.writeInbound(burst);
+      channel.runPendingTasks();
+      require(burst.refCnt() == 0, "burst ByteBuf leaked");
+      require(dispatches.get() == 64, "expected 64 frames before per-read cap, got " + dispatches.get());
+      require(!channel.isActive(), "per-read frame cap did not close channel");
+      require(sessions.size() == 0 && inbound.bufferedBytes() == 0, "per-read cap leaked state");
+      System.out.printf(
+          "per_read_budget_dispatched=%d active=%s sessions=%d%n",
+          dispatches.get(), channel.isActive(), sessions.size());
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  private static void inboundBpsAndAccumulatorLimits() {
+    var sessions = new SessionManager();
+    var codec = new FrameCodec(FrameCodec.Mode.FRAMED, 256);
+    var opcodes = OpcodeRegistry.load();
+    var now = new AtomicLong(TimeUnit.SECONDS.toNanos(40));
+    var dispatches = new AtomicInteger();
+    StageHandler handler =
+        new StageHandler() {
+          @Override
+          public Stage stage() {
+            return Stage.GAME;
+          }
+
+          @Override
+          public void onConnect(Session session) {}
+
+          @Override
+          public void onPacket(Session session, Packet packet) {
+            dispatches.incrementAndGet();
+          }
+        };
+
+    // 1) Accumulator cap: 131072 bytes > 2 * MAX_FRAME_U16 (131070) but < 256 KiB/s BPS cap.
+    var accInbound = new ConnectionHandler(sessions, codec, opcodes, Stage.GAME, handler, now::get);
+    var accChannel = new EmbeddedChannel(accInbound);
+    try {
+      ByteBuf oversized = Unpooled.buffer(131_072).writeZero(131_072);
+      accChannel.writeInbound(oversized);
+      accChannel.runPendingTasks();
+      require(oversized.refCnt() == 0, "oversized ByteBuf leaked");
+      require(!accChannel.isActive(), "accumulator ceiling did not close channel");
+      require(sessions.size() == 0 && accInbound.bufferedBytes() == 0, "accumulator cap leaked state");
+    } finally {
+      accChannel.finishAndReleaseAll();
+    }
+
+    // 2) BPS cap: 3 * 100 KiB > 256 KiB/s within one second.
+    var bpsInbound = new ConnectionHandler(sessions, codec, opcodes, Stage.GAME, handler, now::get);
+    var bpsChannel = new EmbeddedChannel(bpsInbound);
+    try {
+      for (int i = 0; i < 3; i++) {
+        ByteBuf chunk = coalescedFrames(2, 50_000);
+        bpsChannel.writeInbound(chunk);
+        require(chunk.refCnt() == 0, "BPS chunk ByteBuf leaked at " + i);
+      }
+      bpsChannel.runPendingTasks();
+      require(!bpsChannel.isActive(), "BPS cap did not close channel");
+      require(sessions.size() == 0 && bpsInbound.bufferedBytes() == 0, "BPS cap leaked state");
+    } finally {
+      bpsChannel.finishAndReleaseAll();
+    }
+
+    // 3) System property override for per-stage PPS.
+    String prev = System.getProperty(InboundRateLimiter.PROP_MAX_PPS_GATEWAY);
+    System.setProperty(InboundRateLimiter.PROP_MAX_PPS_GATEWAY, "4");
+    try {
+      dispatches.set(0);
+      var propInbound =
+          new ConnectionHandler(sessions, codec, opcodes, Stage.GATEWAY, handler, now::get);
+      var propChannel = new EmbeddedChannel(propInbound);
+      try {
+        ByteBuf five = coalescedFrames(5, 8);
+        propChannel.writeInbound(five);
+        propChannel.runPendingTasks();
+        require(five.refCnt() == 0, "override ByteBuf leaked");
+        require(dispatches.get() == 4, "expected 4 dispatched under override, got " + dispatches.get());
+        require(!propChannel.isActive(), "override PPS did not close channel");
+        require(sessions.size() == 0 && propInbound.bufferedBytes() == 0, "override leaked state");
+      } finally {
+        propChannel.finishAndReleaseAll();
+      }
+    } finally {
+      if (prev == null) {
+        System.clearProperty(InboundRateLimiter.PROP_MAX_PPS_GATEWAY);
+      } else {
+        System.setProperty(InboundRateLimiter.PROP_MAX_PPS_GATEWAY, prev);
+      }
+    }
+  }
+
   public static void main(String[] args) {
     compareCiphertext();
     frameLimitAndNesting();
@@ -377,5 +612,9 @@ public final class Phase4TransportRegression {
     slowConsumerHardLimitClosesChannel();
     unwritableGraceTimeoutClosesChannel();
     writabilityRecoveryResetsGraceTimerAndHandlerTracksState();
+    postCloseStopsPumpAndReleasesBuffer();
+    perConnectionPpsLimitAndWindowReset();
+    perReadFrameBudgetDisconnectsBurst();
+    inboundBpsAndAccumulatorLimits();
   }
 }
