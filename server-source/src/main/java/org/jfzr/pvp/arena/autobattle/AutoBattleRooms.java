@@ -35,6 +35,7 @@ public final class AutoBattleRooms {
   private static final int CHANGE_POSITION = 0x92C8;
   private static final int POSITIONED = 0x2EC2;
   private static final int ELO_K = 32;
+  private static final int BASE_RATING = 1000;
   private static final int MAX_ROUNDS = 10;
   private static final int MAX_ROOM_TITLE_LENGTH = 32;
   private static final String PENDING_PREFIX = "SETTLED_PENDING:";

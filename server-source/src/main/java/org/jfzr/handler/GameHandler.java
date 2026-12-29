@@ -129,6 +129,7 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
       if (packet.opcode() != OP_SWITCH_CHANNEL
           || !this.ctx.loginFrames().claimSwitch(clientSession, packet.body())) {
         log.warn("[Game] Invalid or expired channel transfer");
+        clientSession.revoke();
         closeChannelQuietly(clientSession);
         return;
       }
@@ -403,14 +404,6 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
           session.account());
       return;
     }
-    if (session.characterId() <= 0 && !allowsUnselectedCharacter(target)) {
-      log.warn(
-          "[Game] rejected unselected-character packet route={} op={} account={}",
-          target.name(),
-          packet.opcodeHex(),
-          session.account());
-      return;
-    }
     try {
       if (target.preparation() != Preparation.IMMEDIATE) {
         TownServiceRouter.notePosition(this, session, packet);
@@ -484,7 +477,7 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
     try {
       target.action().run(this, session, packet);
     } catch (Exception failure) {
-      logRouteFailure(packet, target, failure);
+      logRouteFailure(session, packet, target, failure);
     }
   }
 
@@ -533,7 +526,7 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
     if (owned) {
       cleanupOnlineModesOnDisconnect(session);
     }
-    SessionGatewayRouter.onDisconnect(this, session);
+    SessionGatewayRouter.onDisconnect(this, session, owned);
   }
 
   private void cleanupOnlineModesOnDisconnect(Session session) {

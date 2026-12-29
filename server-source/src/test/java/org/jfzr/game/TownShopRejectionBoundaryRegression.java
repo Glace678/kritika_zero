@@ -56,7 +56,7 @@ public final class TownShopRejectionBoundaryRegression {
           verifyBuyMultiplyOverflow(db, handler, session, channel);
           verifyPartialSellDuplicateUid(db, handler, session, channel);
           verifyDirectCallerContract(db);
-          verifyUnexpectedDbFailureRethrows(db, handler, session, channel);
+          verifyUnexpectedDbFailureRethrows(ctx, db, handler, session, channel);
         } finally {
           channel.finishAndReleaseAll();
         }
@@ -69,9 +69,9 @@ public final class TownShopRejectionBoundaryRegression {
 
   private static ServerConfig testConfig(Path dbPath, Path resourceRoot, SoloBalance solo) {
     return new ServerConfig(
-        "127.0.0.1", 0, 0, 0, dbPath.toString(), resourceRoot.toString(),
+        "127.0.0.1", 39138, 39136, 39135, dbPath.toString(), resourceRoot.toString(),
         ServerConfig.FrameMode.FRAMED, 4096, "test", "COMFORTABLE", "127.0.0.1", "WARN",
-        false, 65389, false, false, "13", false, 0, 1, 1, 60, false, "", solo);
+        false, 65389, false, false, "13", false, 1, 1, 1, 60, false, "", solo);
   }
 
   private static void seedDatabase(Database db) throws Exception {
@@ -206,7 +206,7 @@ public final class TownShopRejectionBoundaryRegression {
   }
 
   private static void verifyUnexpectedDbFailureRethrows(
-      Database db, GameHandler handler, Session session, EmbeddedChannel channel) throws Exception {
+      GameContext ctx, Database db, GameHandler handler, Session session, EmbeddedChannel channel) throws Exception {
     try (var connection = db.open(); var sql = connection.createStatement()) {
       sql.execute("CREATE TRIGGER abort_shop_sale BEFORE INSERT ON track2_merchant_sale "
           + "BEGIN SELECT RAISE(ABORT, 'simulated-storage-fault'); END");
@@ -215,7 +215,7 @@ public final class TownShopRejectionBoundaryRegression {
     try {
       Throwable cause = null;
       try {
-        handler.onPacket(session, sellPacket(3, 3, 1));
+        TownShopSync.handle(ctx, session, sellPacket(3, 3, 1));
       } catch (IllegalStateException expected) {
         cause = expected.getCause();
       }
@@ -223,6 +223,9 @@ public final class TownShopRejectionBoundaryRegression {
           "unexpected SQLException must still rethrow as IllegalStateException, got cause=" + cause);
       need(drain(channel).isEmpty(), "unexpected SQLException must not send 3695 rejection");
       need(before.equals(snapshot(db)), "unexpected SQLException must roll back inventory and wallet");
+      handler.onPacket(session, sellPacket(3, 3, 1));
+      need(drain(channel).isEmpty(), "GameHandler isolation must not send 3695 on unexpected SQLException");
+      need(before.equals(snapshot(db)), "GameHandler isolation must keep inventory and wallet rolled back");
     } finally {
       try (var connection = db.open(); var sql = connection.createStatement()) {
         sql.execute("DROP TRIGGER IF EXISTS abort_shop_sale");

@@ -302,7 +302,9 @@ public final class Session {
     String next = accountName == null ? "" : accountName;
     if (!this.account.equals(next)) {
       discardAccountMana();
-      this.accountId = -1L;
+      if (!this.account.isEmpty() || next.isEmpty()) {
+        this.accountId = -1L;
+      }
     }
     this.account = next;
   }

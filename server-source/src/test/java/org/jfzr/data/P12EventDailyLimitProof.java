@@ -223,25 +223,26 @@ final class P12EventDailyLimitProof {
     need(isSuccess(dispatchReply(db, heroA, P12EventSessionService.OP_EVENT_PUZZLE_INFO, EMPTY)),
         "puzzle info query should succeed");
     need(dao.loadEventProgress(601, "puzzle_pieces") == 0, "puzzle info query must not mutate progress");
-    assertOncePerDay(db, dao, heroA, P12EventSessionService.OP_EVENT_BINGO_USE, "bingo_opens", 1);
-    assertOncePerDay(db, dao, heroA, P12EventSessionService.OP_EVENT_GACHA_PICK, "gacha_board_ops", 1);
-    assertOncePerDay(db, dao, heroA, P12EventSessionService.OP_EVENT_PUZZLE_USE, "puzzle_pieces", 1);
-    assertOncePerDay(db, dao, heroA, P12EventSessionService.OP_EVENT_KEYPUSH_REWARD,
-        "event_minigame_score", 10);
-    assertOncePerDay(db, dao, heroA, P12EventSessionService.OP_EVENT_KRIPET_EXP, "kripet_exp", 50);
+    // Stateful G02 event services (Bingo/Puzzle/Keypush/KriPet) require valid tickets,
+    // board positions, or active sessions and must reject empty calls without free progress mutation.
+    assertEmptyEventRejected(db, dao, heroA, P12EventSessionService.OP_EVENT_BINGO_USE, "bingo_opens");
+    // GachaBoard (0x8001) uses its own persistent p12_gacha_board state machine (covered by P12GachaBoardRegression)
+    // and never mutates the legacy gacha_board_ops counter.
+    dispatchReply(db, heroA, P12EventSessionService.OP_EVENT_GACHA_PICK, EMPTY);
+    need(dao.loadEventProgress(601, "gacha_board_ops") == 0, "0x8001 must not mutate legacy gacha_board_ops");
+    assertEmptyEventRejected(db, dao, heroA, P12EventSessionService.OP_EVENT_PUZZLE_USE, "puzzle_pieces");
+    assertEmptyEventRejected(
+        db, dao, heroA, P12EventSessionService.OP_EVENT_KEYPUSH_REWARD, "event_minigame_score");
+    assertEmptyEventRejected(db, dao, heroA, P12EventSessionService.OP_EVENT_KRIPET_EXP, "kripet_exp");
   }
 
-  private static void assertOncePerDay(
-      Database db, P12WaveStateDao dao, Session actor, int opcode, String key, int expectedStep) {
+  private static void assertEmptyEventRejected(
+      Database db, P12WaveStateDao dao, Session actor, int opcode, String key) {
     int before = dao.loadEventProgress(actor.characterId(), key);
-    need(isSuccess(dispatchReply(db, actor, opcode, EMPTY)),
-        "first daily call should succeed for 0x" + Integer.toHexString(opcode));
-    need(dao.loadEventProgress(actor.characterId(), key) == before + expectedStep,
-        "unexpected step for 0x" + Integer.toHexString(opcode));
     need(!isSuccess(dispatchReply(db, actor, opcode, EMPTY)),
-        "second daily call must fail for 0x" + Integer.toHexString(opcode));
-    need(dao.loadEventProgress(actor.characterId(), key) == before + expectedStep,
-        "rejected repeat must not mutate progress for 0x" + Integer.toHexString(opcode));
+        "empty call without stateful ticket/session must fail for 0x" + Integer.toHexString(opcode));
+    need(dao.loadEventProgress(actor.characterId(), key) == before,
+        "rejected empty call must not mutate progress for 0x" + Integer.toHexString(opcode));
   }
 
   private static Session actor(int characterId, long accountId, String login) {

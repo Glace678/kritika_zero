@@ -257,6 +257,10 @@ final class GmMailOperations {
                     connection, rid, user.user(), batchMilestone, at, title, message, gold, item, qty));
           }
           Map<String, Object> after =
+              Map.of(
+                  "mailIds", mailIds, "gold", gold, "item", item, "qty", qty, "title", title,
+                  "batchId", batchId, "batchMilestone", batchMilestone,
+                  "totalGold", totalGold, "totalQty", totalQty);
           long auditId =
               services.audit().append(
                   connection,
@@ -305,7 +309,7 @@ final class GmMailOperations {
               "UPDATE p9_gm_mail_dispatches SET recalled_at=? "
                   + "WHERE batch_milestone=? AND recalled_at IS NULL "
                   + "AND mail_id IN (SELECT id FROM track2_mail WHERE milestone=? AND deleted=1)",
-              services.now().getAsLong(),
+              now(),
               milestone,
               milestone);
           long auditId =
@@ -386,9 +390,9 @@ final class GmMailOperations {
               update(
                   connection,
                   "UPDATE track2_mail SET deleted=1 "
-                      + "WHERE id=? AND claimed=0 AND deleted=0 "
-                      + "AND EXISTS (SELECT 1 FROM p9_gm_mail_dispatches "
-                      + "WHERE mail_id=track2_mail.id AND recalled_at IS NULL)",
+                      + "WHERE id=? AND claimed=0 AND deleted=0 AND milestone<0 "
+                      + "AND NOT EXISTS (SELECT 1 FROM p9_gm_mail_dispatches "
+                      + "WHERE mail_id=track2_mail.id AND recalled_at IS NOT NULL)",
                   mailId);
           check(n == 1, "mail_not_recallable");
           update(

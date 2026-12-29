@@ -25,9 +25,22 @@ public final class VipEffectsDao {
     this.db = inputDb;
   }
 
+  private static boolean hasTable(Connection connection, String table) throws Exception {
+    try (PreparedStatement ps = connection.prepareStatement(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1")) {
+      ps.setString(1, table);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
+  }
+
   public VipEffectsDao.Active activeForCharacter(long activeForCharacterId) {
-    try (Connection connection = this.db.open();
-        PreparedStatement findVipLevelRule =
+    try (Connection connection = this.db.open()) {
+      if (!hasTable(connection, "account_vip") || !hasTable(connection, "vip_level_rule")) {
+        return new VipEffectsDao.Active(1, "BRONZE", false, Map.of());
+      }
+      try (PreparedStatement findVipLevelRule =
             connection.prepareStatement(
                 "SELECT ch.account_id, a.membership_expire, COALESCE((SELECT r.level FROM vip_level_rule r WHERE r.min_point<=COALESCE(a.vip_point,0) ORDER BY r.min_point DESC LIMIT 1),1) FROM game_character ch LEFT JOIN account_vip a ON a.account_id=ch.account_id WHERE ch.id=?"); ) {
       VipEffectsDao.Active currentActive;
@@ -57,6 +70,7 @@ public final class VipEffectsDao {
       }
 
       return currentActive;
+      }
     } catch (Exception failure) {
       throw new IllegalStateException(
           "Read active VIP effects failed for character " + activeForCharacterId, failure);

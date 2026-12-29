@@ -194,6 +194,7 @@ public final class GameSessionUniquenessRegression {
   }
 
   private static Packet issueSwitchPacket(GameContext ctx, String account) {
+    ctx.accounts().findOrCreate(account, "");
     var gatewayChannel = new EmbeddedChannel();
     try {
       Session gatewaySession = new Session("gw-" + account, gatewayChannel, Stage.GATEWAY);

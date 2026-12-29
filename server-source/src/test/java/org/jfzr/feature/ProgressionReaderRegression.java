@@ -56,10 +56,11 @@ public final class ProgressionReaderRegression {
         var connection = db.open();
         var sql = connection.createStatement()) {
       seedImprint(connection, "equip");
-      sql.execute("INSERT INTO character_inventory VALUES"
-          + "(10,11,0,'CheapPotion',1,0,20,0,0),"
-          + "(11,11,0,'NotInCatalog',3,2,5,0,0),"
-          + "(12,11,0,'OwnedImp',1,1,4,0,0)");
+      sql.execute(
+          "INSERT INTO character_inventory(id,character_id,slot_key,item_serial,item_row_id,item_id,tab,slot_index,stack_count,equipped,enhance_level) VALUES"
+          + "(10,11,0,9010,0,'CheapPotion',1,0,20,0,0),"
+          + "(11,11,2,9011,0,'NotInCatalog',3,2,5,0,0),"
+          + "(12,11,1,9012,0,'OwnedImp',1,1,4,0,0)");
       long coinsBefore = number(connection, "SELECT coin_count FROM p8_imprinting_wallet WHERE character_id=11");
       long totalBefore = number(connection, "SELECT coalesce(sum(stack_count),0) FROM character_inventory WHERE character_id=11");
       expectIllegalArgument(() -> ImprintingStore.disassembleImprinting(db, 11, "CheapPotion", 0, 5),
@@ -426,10 +427,6 @@ public final class ProgressionReaderRegression {
     }
   }
 
-  @FunctionalInterface
-  private interface ThrowingAction {
-    void run() throws Exception;
-  }
 
   private static void expectIllegalArgument(ThrowingAction action, String message) throws Exception {
     try {

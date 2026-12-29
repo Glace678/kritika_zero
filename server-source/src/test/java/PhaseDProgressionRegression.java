@@ -232,20 +232,20 @@ public final class PhaseDProgressionRegression {
 
   private static void testEnhanceTabAndSlotSafety(Database db) throws Exception {
     exec(db, "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level) VALUES"
-        + "(18,1,7,7,5009,0,'Event_Bind_GoldRune',6,'LEGENDARY',0.0,3,0,3,0),"
-        + "(19,1,8,8,5010,0,'Event_Bind_EnhanceStone',5,'MIDDLE',0.0,5,0,3,0),"
-        + "(20,1,9,9,5011,0,'Cash_Enhance_DestroyShiled_Rune',7,'RARE',0.0,2,0,1,0),"
-        + "(21,1,9,9,5012,0,'Material_Ore',8,'LOW',0.0,4,0,3,0)");
+        + "(118,1,7,7,5009,0,'Event_Bind_GoldRune',6,'LEGENDARY',0.0,3,0,3,0),"
+        + "(119,1,8,8,5010,0,'Event_Bind_EnhanceStone',5,'MIDDLE',0.0,5,0,3,0),"
+        + "(120,1,9,9,5011,0,'Cash_Enhance_DestroyShiled_Rune',7,'RARE',0.0,2,0,1,0),"
+        + "(121,1,9,9,5012,0,'Material_Ore',8,'LOW',0.0,4,0,3,0)");
 
     long goldBefore = queryLong(db, "SELECT gold FROM game_character WHERE id=1");
     long stonesBefore = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=14");
     expectIllegalArg(() -> applyUnchecked(db, 4, "Event_Bind_EnhanceStone", Map.of(7, 1), false),
         "rune lookup must not match items in non-consume tab");
-    check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=18") == 3,
+    check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=118") == 3,
         "cross-tab rune decoy must remain untouched");
     expectIllegalArg(() -> applyUnchecked(db, 8, "Event_Bind_EnhanceStone", Map.of(), false),
         "stone lookup must not match items in non-consume tab");
-    check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=19") == 5,
+    check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=119") == 5,
         "cross-tab stone decoy must remain untouched");
     expectIllegalArg(() -> applyUnchecked(db, 4, "Event_Bind_EnhanceStone", Map.of(4, 1), false),
         "stone and rune pointing to same slot must throw IllegalArgumentException");
@@ -254,17 +254,17 @@ public final class PhaseDProgressionRegression {
         "stone/rune slot collision must roll back stone stack and gold");
     expectIllegalArg(() -> applyUnchecked(db, 9, "Cash_Enhance_DestroyShiled_Rune", Map.of(9, 1), true),
         "whitelisted rune used as both stone and rune must throw IllegalArgumentException");
-    check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=20") == 2
+    check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=120") == 2
         && queryLong(db, "SELECT gold FROM game_character WHERE id=1") == goldBefore,
         "same-row rune/stone collision must roll back stack and gold");
     var officialFuse = EnhanceSync.applyWithRunes(
         db, 1, 0, 0, 4, "Event_Bind_EnhanceStone", Map.of(9, 1), true, new FixedRng(9999), List.of());
     check(!officialFuse.attempt().improved() && officialFuse.protectedApplied()
         && !officialFuse.downgraded() && officialFuse.bonusBps() == 0
-        && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=20") == 1
-        && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=21") == 4,
+        && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=120") == 1
+        && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=121") == 4,
         "official Cash_Enhance_DestroyShiled_Rune in tab=1 protects without touching tab=3 same slot");
-    exec(db, "DELETE FROM character_inventory WHERE id IN (18,19,20,21)");
+    exec(db, "DELETE FROM character_inventory WHERE id IN (118,119,120,121)");
   }
 
   private static void applyUnchecked(

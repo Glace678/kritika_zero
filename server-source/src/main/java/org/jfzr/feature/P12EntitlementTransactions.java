@@ -367,6 +367,8 @@ final class P12EntitlementTransactions {
       try (ResultSet rows = stmt.executeQuery()) {
         return rows.next() ? rows.getLong(1) : 0L;
       }
+    }
+  }
 
   private static EntitlementPurchase executePurchaseInTx(
       Connection connection,
@@ -382,6 +384,9 @@ final class P12EntitlementTransactions {
       long now)
       throws SQLException {
     if (!TradeModels.tableExists(connection, "cash_product")
+        || !TradeModels.tableExists(connection, "game_character")
+        || !TradeModels.tableExists(connection, "account")) {
+      throw new BusinessRejectionException("Economy tables unavailable");
     }
     CatalogOffer offer =
         P12EntitlementCatalogGuard.lookupEntitlementOffer(connection, opcode, oidProduct);

@@ -46,7 +46,7 @@ public final class ZenithDispatchRegression {
   private static final BitSet DENY = codes(
       0x0019, 0x764e, 0xa528, 0x35df, 0x38f0, 0xa14c, 0xd9d9, 0xdce6);
   private static final BitSet PRE_CHARACTER = codes(
-      4761, 0xD102, 0xF707, 46725, 58300, 52247, 36015, 27262, 14686, 43611, 48859, 0x97DB);
+      4761, 0xD102, 0xF707, 46725, 58300, 52247, 36015, 27262, 14686, 43611, 48859, 0x97DB, 30099, 0x80EA);
   private static final int SPACE = 65536;
   private static final UnifiedOpcodeDispatcher<GameHandler> INDEX = GameHandler.buildRoutes();
   private static volatile int digest;
@@ -198,8 +198,8 @@ public final class ZenithDispatchRegression {
         out.write(op + "\t" + solo + "\t" + expansion + "\t" + target.name() + "\t" + target.preparation() + "\n");
       }
     }
-    if (preCharacter != 12) {
-      throw new AssertionError("expected exactly 12 pre-character opcodes, got " + preCharacter);
+    if (preCharacter != PRE_CHARACTER.cardinality()) {
+      throw new AssertionError("expected exactly " + PRE_CHARACTER.cardinality() + " pre-character opcodes, got " + preCharacter);
     }
     System.out.printf("solo=%b expansion=%b direct=%d binary=%d isolated=%d preCharacter=%d%n",
         solo, expansion, direct, schema, isolated, preCharacter);

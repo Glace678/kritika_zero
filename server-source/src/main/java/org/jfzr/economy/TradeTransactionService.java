@@ -24,6 +24,8 @@ import org.slf4j.LoggerFactory;
 
 public final class TradeTransactionService {
   private static final Logger log = LoggerFactory.getLogger(TradeTransactionService.class);
+  public static final String CONFIRM_COOLDOWN_MS_PROP = "jfzr.trade.confirmCooldownMs";
+  public static final long DEFAULT_CONFIRM_COOLDOWN_MS = 3000L;
   private static final int DIA_FEE_DIVISOR = 20;
   public static final long DEFAULT_PENDING_TTL_SEC = 60L;
   public static final long DEFAULT_OPEN_TTL_SEC = 300L;
@@ -142,12 +144,10 @@ public final class TradeTransactionService {
         connection -> {
           ensureSchema(connection);
           requireActiveCharacter(connection, initiatorId);
-          long now = Instant.now().getEpochSecond();
+          long now = nowMillis() / 1000L;
           expireStalePendingInTx(connection, now - pendingTtlSec());
           requireNoActiveTrade(connection, initiatorId);
           requireTargetAvailable(connection, safeTarget);
-          requireNoActiveTrade(connection, initiatorId);
-          long now = nowMillis() / 1000L;
           String tradeId = "tr-" + initiatorId + "-" + UUID.randomUUID();
           EconomyTransaction.change(
               connection,

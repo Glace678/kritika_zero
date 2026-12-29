@@ -231,8 +231,8 @@ public final class PhaseFLifeGmRegression {
       st.execute("INSERT OR IGNORE INTO account(id,login,password_hash) VALUES"
           + "(203,'m_203',''),(204,'m_204',''),(205,'p_205',''),(206,'p_206',''),(207,'p_207',''),(208,'p_208','')");
       st.execute("INSERT OR IGNORE INTO game_character(id,account_id,slot_index,name,class_id,level,gold) VALUES"
-          + "(201,1,1,'SameAcctAlt',1,20,1000),"
-          + "(202,2,1,'PupilAlt',2,20,1000),"
+          + "(201,1,2,'SameAcctAlt',1,20,1000),"
+          + "(202,2,2,'PupilAlt',2,20,1000),"
           + "(203,203,0,'Mentor203',1,70,5000),"
           + "(204,204,0,'Mentor204',1,70,5000),"
           + "(205,205,0,'Pupil205',2,20,1000),"
@@ -244,15 +244,17 @@ public final class PhaseFLifeGmRegression {
     rejects(() -> P12FriendMentorService.applyMentor(dao, r1, 1, 2), "graduated pair cannot re-apply");
     rejects(() -> P12FriendMentorService.applyMentor(dao, r2, 2, 1), "graduated pair cannot reverse re-apply");
 
-    long a1 = P12FriendMentorService.applyMentor(dao, r1, 203, 202);
-    long a2 = P12FriendMentorService.applyMentor(dao, r1, 204, 202);
+    long r203 = P12FriendMentorService.registerMentor(dao, 203, "Mentor203", 1, "M203", "Help");
+    long r204 = P12FriendMentorService.registerMentor(dao, 204, "Mentor204", 1, "M204", "Help");
+    long a1 = P12FriendMentorService.applyMentor(dao, r203, 203, 202);
+    long a2 = P12FriendMentorService.applyMentor(dao, r204, 204, 202);
     check(P12FriendMentorService.replyMentor(dao, 203, a1, true), "apprentice first active mentor accepted");
     check(!P12FriendMentorService.replyMentor(dao, 204, a2, true), "apprentice second active mentor rejected");
 
-    long mb1 = P12FriendMentorService.applyMentor(dao, r1, 204, 205);
-    long mb2 = P12FriendMentorService.applyMentor(dao, r1, 204, 206);
-    long mb3 = P12FriendMentorService.applyMentor(dao, r1, 204, 207);
-    long mb4 = P12FriendMentorService.applyMentor(dao, r1, 204, 208);
+    long mb1 = P12FriendMentorService.applyMentor(dao, r204, 204, 205);
+    long mb2 = P12FriendMentorService.applyMentor(dao, r204, 204, 206);
+    long mb3 = P12FriendMentorService.applyMentor(dao, r204, 204, 207);
+    long mb4 = P12FriendMentorService.applyMentor(dao, r204, 204, 208);
     check(P12FriendMentorService.replyMentor(dao, 204, mb1, true), "mentor active apprentice 1");
     check(P12FriendMentorService.replyMentor(dao, 204, mb2, true), "mentor active apprentice 2");
     check(P12FriendMentorService.replyMentor(dao, 204, mb3, true), "mentor active apprentice 3");

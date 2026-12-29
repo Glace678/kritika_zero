@@ -445,7 +445,7 @@ public final class ZenithLedgerRegression {
   private static void enhancement(LedgerFixture fx) throws Exception {
     long row = fx.value("SELECT id FROM character_inventory WHERE character_id=1 AND tab=0 AND slot_index=0");
     fx.exec("UPDATE character_inventory SET enhance_level=14 WHERE id=?", row);
-    fx.insert(1, 3, 20, 8005, 4, 19);
+    fx.insert(1, 1, 20, 8005, 4, 19);
     var alwaysMiss = new java.util.Random(0) {
       @Override
       public double nextDouble() {

@@ -19,7 +19,7 @@ import static org.jfzr.feature.P12FriendMentorService.ensureMentorSchema;
 import static org.jfzr.feature.P12FriendMentorService.scalar;
 
 final class MentorReadModel {
-  static final int MAX_ACTIVE_APPRENTICES_PER_MENTOR = 5;
+  static final int MAX_ACTIVE_APPRENTICES_PER_MENTOR = P12FriendMentorService.MAX_ACTIVE_APPRENTICES_PER_MENTOR;
   static final int MAX_ACTIVE_MENTORS_PER_APPRENTICE = 1;
 
   private MentorReadModel() {}

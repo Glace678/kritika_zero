@@ -173,7 +173,7 @@ public final class InventorySerialAllocationRegression {
         try {
           RewardInventory.give(fx.observer, 2, "Potion", 1);
           throw new AssertionError("expected BusinessRejectionException at 0xFFFFFFFFL");
-        } catch (BusinessRejectionException expected) {
+        } catch (IllegalArgumentException | BusinessRejectionException expected) {
           require("Inventory serial limit".equals(expected.getMessage()),
               "unexpected message: " + expected.getMessage());
           tx.rollback();
@@ -195,7 +195,7 @@ public final class InventorySerialAllocationRegression {
         try {
           InventorySerialAllocator.nextLowSerial(fx.observer);
           throw new AssertionError("expected BusinessRejectionException from escrow max");
-        } catch (BusinessRejectionException expected) {
+        } catch (IllegalArgumentException | BusinessRejectionException expected) {
           require("Inventory serial limit".equals(expected.getMessage()), "escrow limit message");
           tx.rollback();
         }

@@ -168,6 +168,15 @@ public final class BankWithdrawAndDmlRegression {
   private static void seedDmlFixtures(Database db) throws Exception {
     exec(
         db,
+        "CREATE TABLE IF NOT EXISTS ItemInfo("
+            + "row_id INTEGER PRIMARY KEY, Id TEXT, BindType TEXT DEFAULT 'NONE', "
+            + "InventoryTab TEXT DEFAULT 'MATERIAL_TAB', MaxStackCount INTEGER DEFAULT 999)");
+    exec(
+        db,
+        "INSERT OR IGNORE INTO ItemInfo(row_id,Id,BindType,InventoryTab,MaxStackCount) "
+            + "VALUES(99,'Event_Bind_EnhanceStone','NONE','MATERIAL_TAB',999)");
+    exec(
+        db,
         "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
             + "item_row_id,item_id,tab,stack_count,equipped,enhance_level,grade,durability,option_choice) "
             + "VALUES(101," + SlotKey.of(1) + ",1,100001,0,99,'Event_Bind_EnhanceStone',3,10,0,0,'RARE',100,'')");

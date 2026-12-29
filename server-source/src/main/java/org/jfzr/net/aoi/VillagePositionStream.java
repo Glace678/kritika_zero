@@ -55,6 +55,7 @@ public final class VillagePositionStream {
   private final Seat[] members = new Seat[CAPACITY];
   private final int[] selected = new int[CAPACITY];
   private int lastSyncedSessionCount = -1;
+  private boolean allGameSessionsIndexed;
   private int coldSyncCount;
 
   private static final class Seat {
@@ -126,8 +127,7 @@ public final class VillagePositionStream {
     this.clock = clock;
     unitsPerMetre = scale;
     this.spatial = new SpatialAoiGrid.Scenes(scale);
-    motionStates.remove(session);
-    spatial.forget(session);
+    limits = VillageMotionFields.MotionLimits.fromProperties(scale);
     origin = clock.getAsLong();
     maxFanoutPeers = readIntProp("jfzr.p14.aoi.fanout.maxPeers", DEFAULT_MAX_FANOUT_PEERS, 1);
     fanoutMinIntervalNanos =
@@ -177,6 +177,7 @@ public final class VillagePositionStream {
     fanoutTimestamps.remove(session);
     motionStates.remove(session);
     spatial.forget(session);
+    allGameSessionsIndexed = false;
     Seat seat = active.remove(session);
     if (seat != null) {
       grid.forget(seat.slot);
@@ -462,6 +463,7 @@ public final class VillagePositionStream {
     }
     if (!sameCtx) {
       state.resetContext(sender);
+      fanoutTimestamps.remove(sender);
     }
     state.lastAcceptedNanos = now;
     if (kind == StampKind.POSITION) {
@@ -512,15 +514,20 @@ public final class VillagePositionStream {
 
   private synchronized void ensureMovementGridSynced() {
     int currentCount = sessions.size();
-    if (movementGrid.size() > 0 && currentCount == lastSyncedSessionCount) {
+    if (allGameSessionsIndexed && movementGrid.size() > 0 && currentCount == lastSyncedSessionCount) {
       return;
     }
     coldSyncCount++;
+    boolean allIndexed = true;
     for (Session peer : sessions.byStage(Stage.GAME)) {
       if (!movementGrid.contains(peer)) {
         indexMovementPeer(peer);
+        if (!movementGrid.contains(peer)) {
+          allIndexed = false;
+        }
       }
     }
+    allGameSessionsIndexed = allIndexed;
     lastSyncedSessionCount = currentCount;
   }
 
@@ -528,7 +535,7 @@ public final class VillagePositionStream {
     return coldSyncCount;
   }
 
-  private synchronized boolean allowFanout(Session sender, int opcode) {
+  private synchronized boolean canFanout(Session sender, int opcode) {
     long minInterval = opcode == OP_ACTION_SYNC ? actionMinIntervalNanos : fanoutMinIntervalNanos;
     if (minInterval <= 0L) {
       return true;
@@ -536,15 +543,24 @@ public final class VillagePositionStream {
     int slot = opcodeSlot(opcode);
     long[] stamps = fanoutTimestamps.get(sender);
     if (stamps == null) {
+      return true;
+    }
+    long now = clock.getAsLong();
+    return stamps[slot] == Long.MIN_VALUE || now - stamps[slot] >= minInterval;
+  }
+
+  private synchronized void recordFanout(Session sender, int opcode) {
+    long minInterval = opcode == OP_ACTION_SYNC ? actionMinIntervalNanos : fanoutMinIntervalNanos;
+    if (minInterval <= 0L) {
+      return;
+    }
+    int slot = opcodeSlot(opcode);
+    long[] stamps = fanoutTimestamps.get(sender);
+    if (stamps == null) {
       stamps = new long[] {Long.MIN_VALUE, Long.MIN_VALUE, Long.MIN_VALUE};
       fanoutTimestamps.put(sender, stamps);
     }
-    long now = clock.getAsLong();
-    if (stamps[slot] != Long.MIN_VALUE && now - stamps[slot] < minInterval) {
-      return false;
-    }
-    stamps[slot] = now;
-    return true;
+    stamps[slot] = clock.getAsLong();
   }
 
   private static int opcodeSlot(int opcode) {
@@ -558,7 +574,7 @@ public final class VillagePositionStream {
   }
 
   private int fanoutMovement(Session sender, int opcode, float[] pos, Packet pkt) {
-    if (!allowFanout(sender, opcode)) {
+    if (!canFanout(sender, opcode)) {
       return 0;
     }
     ensureMovementGridSynced();
@@ -575,6 +591,9 @@ public final class VillagePositionStream {
         continue;
       }
       delivered = insertNearest(nearest, nearestDistSq, delivered, peer, distSq);
+    }
+    if (delivered > 0) {
+      recordFanout(sender, opcode);
     }
     for (int i = 0; i < delivered; i++) {
       send.accept(nearest[i], pkt);

@@ -155,7 +155,7 @@ final class SessionEncounterActors {
   }
 
   void resetQuestActors() {
-    stageRoom.combat().clearMonsterHp();
+    stageRoom.clearMonsterHpOnOwner();
     this.questNpcs.clear();
     this.trialMentors.clear();
     this.trialSummons.clear();

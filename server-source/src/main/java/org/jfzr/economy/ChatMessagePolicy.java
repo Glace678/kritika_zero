@@ -15,6 +15,7 @@ import java.util.LinkedHashSet;
 import java.util.EnumMap;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.WeakHashMap;
@@ -213,6 +214,7 @@ final class ChatMessagePolicy {
       map.put(accountKey, quota);
     }
     return quota.tryAcquire(channel, now);
+  }
 
   static synchronized boolean canAllow(Object ownerKey, String account, Channel channel, long now) {
     String accountKey = normalizeAccount(account);
@@ -248,7 +250,6 @@ final class ChatMessagePolicy {
 
   static synchronized void record(Object ownerKey, int role, Channel channel, long now) {
     record(ownerKey, "role:" + role, channel, now);
-  }
   }
 
   private ChatMessagePolicy() {}

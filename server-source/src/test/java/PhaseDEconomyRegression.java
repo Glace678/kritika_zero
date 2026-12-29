@@ -528,8 +528,12 @@ public final class PhaseDEconomyRegression {
     try (Connection conn = db.open()) {
       RewardInventory.give(conn, 3L, "Equip_Blade_01", 1);
     }
+    check(scalar(db, "SELECT item_serial FROM character_inventory WHERE character_id=3 AND item_id='Equip_Blade_01'") == 1002L,
+        "probe2 monotonic allocator assigns Carol fresh item_serial=1002");
+    // Simulate a legacy colliding UID=1001 row to verify escrow settle/cancel/recovery self-healing.
+    exec(db, "UPDATE character_inventory SET item_serial=1001 WHERE character_id=3 AND item_id='Equip_Blade_01'");
     check(scalar(db, "SELECT item_serial FROM character_inventory WHERE character_id=3 AND item_id='Equip_Blade_01'") == 1001L,
-        "probe2 Carol reward collides on item_serial=1001");
+        "probe2 Carol legacy row collides on item_serial=1001");
     assertProbe2Conservation(db, 15000L, 3000L, 0L, 3L, "after Carol collision");
     return tradeId;
   }
@@ -558,6 +562,7 @@ public final class PhaseDEconomyRegression {
     try (Database db = openProbe2Db(dir.resolve("settle.db"))) {
       var svc = new TradeTransactionService(db);
       String tradeId = setupProbe2Collision(db, svc);
+      exec(db, "UPDATE trade_sessions SET offer_updated_ms = 0 WHERE trade_id='" + tradeId + "'");
       svc.firstConfirm(1L, tradeId);
       var res = svc.secondConfirmAndSettle(2L, tradeId);
       check("COMMITTED".equals(res.status()) && res.itemsMovedToPartner() == 1, "probe2 collision settle committed");
@@ -770,6 +775,7 @@ public final class PhaseDEconomyRegression {
     trade.putCurrency(2L, settleSession.tradeId(), "GOLD", 100L);
     trade.putCurrency(1L, settleSession.tradeId(), "GOLD", 50L);
     assertSnapshotHeld(db, uid, "trade settle escrow");
+    exec(db, "UPDATE trade_sessions SET offer_updated_ms = 0 WHERE trade_id='" + settleSession.tradeId() + "'");
     trade.firstConfirm(2L, settleSession.tradeId());
     trade.secondConfirmAndSettle(1L, settleSession.tradeId());
     long aliceInvId = assertEquipmentPreserved(db, uid, 1L, bobReturnedId, "trade settle");
@@ -1605,15 +1611,15 @@ public final class PhaseDEconomyRegression {
 
   private static void testRecoveryIsolatesSingleCorruptSession(Database db) throws Exception {
     var svc = new TradeTransactionService(db);
-    exec(db, "INSERT INTO game_character(id,name,gold,dia,level) VALUES (4,'Dave',1000,100,60)");
+    exec(db, "INSERT OR REPLACE INTO game_character(id,name,gold,dia,level) VALUES (14,'Dave',1000,100,60)");
     long aliceGold0 = gold(db, 1L);
     long aliceDia0 = scalar(db, "SELECT dia FROM game_character WHERE id=1");
-    var bad = svc.beginOpenTrade(4L, 3L, "Carol");
-    svc.putCurrencyOffer(4L, bad.tradeId(), 100L, 10L);
+    var bad = svc.beginOpenTrade(14L, 3L, "Carol");
+    svc.putCurrencyOffer(14L, bad.tradeId(), 100L, 10L);
     var good = svc.beginOpenTrade(1L, 2L, "Bob");
     svc.putCurrencyOffer(1L, good.tradeId(), 250L, 40L);
     // Corrupt the bad session by removing Dave from game_character so refund throws non-full-bag error.
-    exec(db, "DELETE FROM game_character WHERE id=4");
+    exec(db, "DELETE FROM game_character WHERE id=14");
 
     var report = TradeTransactionService.recoverPendingEscrows(db);
     check(report.sessionsRolledBack() == 1 && report.goldReturned() == 250L && report.diaReturned() == 40L,

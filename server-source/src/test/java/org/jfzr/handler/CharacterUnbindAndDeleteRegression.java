@@ -115,11 +115,13 @@ public final class CharacterUnbindAndDeleteRegression {
 
       boolean threw = false;
       try {
-        game.onPacket(session, new Packet(OpcodeCatalog.OP_GATEWAY_SELECTION_D102, new byte[] {1, 2}));
+        org.jfzr.game.SessionSelectionSync.onPacket(
+            ctx, session, new Packet(OpcodeCatalog.OP_GATEWAY_SELECTION_D102, new byte[] {1, 2}));
       } catch (IllegalArgumentException expected) {
         threw = true;
       }
       check(threw, "malformed 53506 throws IllegalArgumentException");
+      game.onPacket(session, new Packet(OpcodeCatalog.OP_GATEWAY_SELECTION_D102, new byte[] {1, 2}));
       check(session.characterId() == charA.id(), "malformed 53506 does not unbind character");
       check(!game.partyService.memberIdsOf((int) charA.id()).isEmpty(), "malformed 53506 keeps party");
 
@@ -177,6 +179,7 @@ public final class CharacterUnbindAndDeleteRegression {
       GameContext ctx, GameHandler game, CharacterDao.Character charA, CharacterDao.Character charB) {
     EmbeddedChannel ch = new EmbeddedChannel();
     Session session = newBoundSession(ctx, "s-switch", ch);
+    ctx.sessions().claimAccountOwnership(session);
     try {
       session.selectCharacter(charA);
       session.combatPlayerMp(13.5);
@@ -257,6 +260,7 @@ public final class CharacterUnbindAndDeleteRegression {
       GameContext ctx, GameHandler game, CharacterDao.Character charB) {
     EmbeddedChannel ch = new EmbeddedChannel();
     Session session = newBoundSession(ctx, "s-dc", ch);
+    ctx.sessions().claimAccountOwnership(session);
     try {
       session.selectCharacter(charB);
       session.currentStage("Village_Disconnect");

@@ -263,6 +263,16 @@ public final class P12AttendanceRouletteService {
     int nextTotal = computeNextTotalDays(existing);
     int nextPosition = existing == null ? 1 : (existing.roulettePosition() + 1) % ROULETTE_SLOTS;
     upsertState(connection, characterId, eventId, todayKey, nextContinuous, nextTotal, nextPosition, nowMillis);
+    if (TradeModels.tableExists(connection, "p12_event_progress")) {
+      try (PreparedStatement sync = connection.prepareStatement(
+          "INSERT INTO p12_event_progress(character_id,event_key,progress_value,updated_at) VALUES(?,'continuous_attend',?,?) "
+              + "ON CONFLICT(character_id,event_key) DO UPDATE SET progress_value=excluded.progress_value,updated_at=excluded.updated_at")) {
+        sync.setInt(1, characterId);
+        sync.setInt(2, nextContinuous);
+        sync.setLong(3, nowMillis);
+        sync.executeUpdate();
+      }
+    }
     RouletteReward reward = rewardForPosition(nextPosition);
     GrantOutcome grant =
         rewardGrantor.grant(connection, characterId, eventId, todayKey, nextPosition, reward, nowMillis);
@@ -383,6 +393,7 @@ public final class P12AttendanceRouletteService {
   private static boolean hasStockCharacter(Connection connection, int characterId) throws SQLException {
     return P12StockSaveBridge.isEnabled()
         && TradeModels.tableExists(connection, "game_character")
+        && TradeModels.columnExists(connection, "game_character", "gold")
         && StockLedgerRows.hasStockCharacter(connection, characterId);
   }
 

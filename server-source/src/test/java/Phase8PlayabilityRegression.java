@@ -373,6 +373,7 @@ public final class Phase8PlayabilityRegression {
         st.execute(
             "CREATE TABLE IF NOT EXISTS ItemInfo("
                 + "row_id INTEGER PRIMARY KEY,Id TEXT,InventoryTab TEXT,"
+                + "BindType TEXT NOT NULL DEFAULT 'NONE',"
                 + "MaxStackCount INTEGER NOT NULL DEFAULT 99,"
                 + "MaxPossessionLimit INTEGER NOT NULL DEFAULT 0,"
                 + "Grade TEXT NOT NULL DEFAULT 'RARE',"
@@ -610,7 +611,10 @@ public final class Phase8PlayabilityRegression {
   private static void seedReidentifyDb(Database db) throws Exception {
     try (Connection conn = db.open();
         var st = conn.createStatement()) {
-      st.execute("ALTER TABLE character_inventory ADD COLUMN expire_time TEXT DEFAULT ''");
+      if (!org.jfzr.economy.TradeModels.columnExists(conn, "character_inventory", "expire_time")) {
+        st.execute("ALTER TABLE character_inventory ADD COLUMN expire_time TEXT DEFAULT ''");
+      }
+      st.execute("DROP TABLE IF EXISTS ItemInfo");
       st.execute(
           "CREATE TABLE IF NOT EXISTS ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT, "
               + "InventoryTab TEXT, EquipInfo_EquipPart TEXT, ItemLevel TEXT, "
@@ -636,9 +640,9 @@ public final class Phase8PlayabilityRegression {
               + "(101,'Weapon_Reid_01','EQUIPMENT_TAB','MAIN_WEAPON','60',100.0,'true',NULL,NULL,'','','','','','','','RARE',1,0,'',''),"
               + "(102,'Reidentify_AllGood_01','CONSUME_TAB','','1',0.0,'',NULL,NULL,'','REIDENTIFY_ALL_GOOD','TargetItemType','ALL','(0,0)','(0,0)','(0,0)','RARE',99,0,'','')");
       st.execute(
-          "INSERT INTO character_inventory(id,character_id,item_row_id,item_id,tab,slot_index,stack_count,equipped,enhance_level,grade,durability,option_choice) VALUES"
-              + "(5101,101,101,'Weapon_Reid_01',0,0,1,0,0,'RARE',100.0,'p3:SDB-identify'),"
-              + "(5102,101,102,'Reidentify_AllGood_01',1,0,3,0,0,'RARE',0,'')");
+          "INSERT INTO character_inventory(id,character_id,slot_key,item_serial,item_row_id,item_id,tab,slot_index,stack_count,equipped,enhance_level,grade,durability,option_choice) VALUES"
+              + "(5101,101,0,95101,101,'Weapon_Reid_01',0,0,1,0,0,'RARE',100.0,'p3:SDB-identify'),"
+              + "(5102,101,0,95102,102,'Reidentify_AllGood_01',1,0,3,0,0,'RARE',0,'')");
       st.execute(
           "INSERT INTO equipment_instance_status VALUES"
               + "(5101,'STATUS','AttackPower',123.5,'p3:SDB-identify'),"

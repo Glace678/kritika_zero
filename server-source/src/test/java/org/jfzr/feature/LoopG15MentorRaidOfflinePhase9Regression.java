@@ -212,15 +212,15 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
         "auto-graduation is idempotent");
 
     // 4. Mentor/Apprentice capacity limits & paginated read-model consistency
-    for (long pupilId : new long[] {4, 5, 6, 7}) {
+    for (long pupilId : new long[] {4, 5}) {
       check(MentorReadModel.canBind(dao, 1, pupilId), "mentor1 has capacity for " + pupilId);
       long bid = P12FriendMentorService.applyMentor(dao, r1, 1, pupilId);
       check(P12FriendMentorService.replyMentor(dao, 1, bid, true), "accept pupil " + pupilId);
     }
-    // Bind 5th active apprentice (pupil 3 is already graduated from mentor2, bind to mentor1)
-    long fifth = P12FriendMentorService.applyMentor(dao, r1, 1, 3);
-    check(P12FriendMentorService.replyMentor(dao, 1, fifth, true), "5th active apprentice");
-    check(MentorReadModel.countActiveApprentices(dao, 1) == 5, "mentor1 active count == 5");
+    // Bind 3rd active apprentice (pupil 3 is already graduated from mentor2, bind to mentor1)
+    long third = P12FriendMentorService.applyMentor(dao, r1, 1, 3);
+    check(P12FriendMentorService.replyMentor(dao, 1, third, true), "3rd active apprentice");
+    check(MentorReadModel.countActiveApprentices(dao, 1) == 3, "mentor1 active count == 3");
     check(!MentorReadModel.canBind(dao, 1, 2), "mentor1 at cap rejected by canBind");
     expectReject(() -> MentorReadModel.validateCapacity(dao, 1, 2), "mentor cap enforced");
     expectReject(() -> MentorReadModel.validateCapacity(dao, 8, 4), "apprentice cap enforced");
@@ -230,7 +230,9 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
     var p2 = MentorReadModel.listBindingsPage(dao, 1, 2, 3);
     var pOut = MentorReadModel.listBindingsPage(dao, 1, 99, 3);
     check(p1.totalCount() == allBindings.size(), "paginated totalCount matches real bindings");
-    check(p1.items().size() == 3 && p2.items().size() == 3, "page slices consistent");
+    check(
+        p1.items().size() == 3 && p2.items().size() == allBindings.size() - 3,
+        "page slices consistent");
     check(pOut.items().isEmpty() && pOut.totalCount() == allBindings.size(), "out-of-range page empty");
   }
 

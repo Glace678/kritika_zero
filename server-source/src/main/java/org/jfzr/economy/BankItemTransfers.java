@@ -60,8 +60,11 @@ final class BankItemTransfers {
 
   private static DepositSource readBagSlot(
       Connection connection, long characterId, int tab, int slot) throws SQLException {
-    boolean hasItemInfo = StockIdentity.table(connection, "ItemInfo");
-    boolean hasExpire = hasCharacterInventoryColumn(connection, "expire_time");
+    boolean hasItemInfo =
+        StockIdentity.table(connection, "ItemInfo")
+            && hasTableColumn(connection, "ItemInfo", "BindType")
+            && hasTableColumn(connection, "ItemInfo", "InventoryTab");
+    boolean hasExpire = hasTableColumn(connection, "character_inventory", "expire_time");
     String sql = hasItemInfo
         ? "SELECT v.id,v.slot_index,v.tab,v.item_row_id,v.item_id,v.stack_count,v.equipped,"
             + "COALESCE(v.option_choice,''),COALESCE(v.enhance_level,0),COALESCE(v.grade,''),"
@@ -349,26 +352,49 @@ final class BankItemTransfers {
   static FeatureDb.InvRow insertWithdrawnItem(
       Connection connection, long characterId, BankItem src, int toTab, int toSlot, int count)
       throws SQLException {
-    long serial = nextSerial(connection);
-    requireAffected(
-        EconomyTransaction.change(
-            connection,
-            "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,"
-                + "item_serial_hi,item_row_id,item_id,tab,stack_count,equipped,enhance_level,"
-                + "grade,durability,option_choice) VALUES(?,?,?,?,0,?,?,?,?,0,?,?,?,?)",
-            characterId,
-            SlotKey.of(toSlot),
-            toSlot,
-            serial,
-            src.itemRowId(),
-            src.itemId(),
-            toTab,
-            count,
-            src.enhanceLevel(),
-            src.grade(),
-            src.durability(),
-            src.optionChoice()),
-        1);
+    boolean hasSerialCols =
+        TradeModels.columnExists(connection, "character_inventory", "item_serial")
+            && TradeModels.columnExists(connection, "character_inventory", "slot_key");
+    if (hasSerialCols) {
+      long serial = nextSerial(connection);
+      requireAffected(
+          EconomyTransaction.change(
+              connection,
+              "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,"
+                  + "item_serial_hi,item_row_id,item_id,tab,stack_count,equipped,enhance_level,"
+                  + "grade,durability,option_choice) VALUES(?,?,?,?,0,?,?,?,?,0,?,?,?,?)",
+              characterId,
+              SlotKey.of(toSlot),
+              toSlot,
+              serial,
+              src.itemRowId(),
+              src.itemId(),
+              toTab,
+              count,
+              src.enhanceLevel(),
+              src.grade(),
+              src.durability(),
+              src.optionChoice()),
+          1);
+    } else {
+      requireAffected(
+          EconomyTransaction.change(
+              connection,
+              "INSERT INTO character_inventory(character_id,slot_index,item_row_id,item_id,tab,"
+                  + "stack_count,equipped,enhance_level,grade,durability,option_choice) "
+                  + "VALUES(?,?,?,?,?,?,0,?,?,?,?)",
+              characterId,
+              toSlot,
+              src.itemRowId(),
+              src.itemId(),
+              toTab,
+              count,
+              src.enhanceLevel(),
+              src.grade(),
+              src.durability(),
+              src.optionChoice()),
+          1);
+    }
     long insertedId = EconomyTransaction.lastId(connection);
     restoreBankStatusToEquipment(connection, src.id(), insertedId);
     return new FeatureDb.InvRow(
@@ -532,10 +558,10 @@ final class BankItemTransfers {
     }
   }
 
-  private static boolean hasCharacterInventoryColumn(Connection connection, String column)
+  private static boolean hasTableColumn(Connection connection, String table, String column)
       throws SQLException {
     try (var st = connection.createStatement();
-        var rs = st.executeQuery("PRAGMA table_info(character_inventory)")) {
+        var rs = st.executeQuery("PRAGMA table_info(" + table + ")")) {
       while (rs.next()) {
         if (column.equalsIgnoreCase(rs.getString(2))) {
           return true;

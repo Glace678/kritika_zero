@@ -445,7 +445,7 @@ public final class PvpMatchService {
     if ("PLAYING".equals(room.state())) {
       int opponentId = PvpMatchStore.findOpponentInRoom(conn, roomSerial, characterId);
       if (room.ranked() && opponentId > 0) {
-        recordResult(conn, roomSerial, opponentId, characterId, false, now);
+        recordResult(conn, roomSerial, room.ranked(), opponentId, characterId, false, now);
       } else {
         PvpMatchStore.markRoomSettled(conn, roomSerial, now);
       }

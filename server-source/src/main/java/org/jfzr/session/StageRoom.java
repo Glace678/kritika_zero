@@ -99,6 +99,14 @@ public final class StageRoom {
         && Objects.equals(owner.combatSector(), observedSector);
   }
 
+  void clearMonsterHpOnOwner() {
+    if (owner.channel() == null || onOwnerLane()) {
+      combat.clearMonsterHp();
+    } else {
+      runOnOwner(combat::clearMonsterHp);
+    }
+  }
+
   private boolean onOwnerLane() {
     var channel = owner.channel();
     return channel != null && channel.isRegistered() && channel.eventLoop().inEventLoop()

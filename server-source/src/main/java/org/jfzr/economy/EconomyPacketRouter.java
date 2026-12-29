@@ -36,7 +36,6 @@ public final class EconomyPacketRouter {
     throw new IllegalArgumentException("Unexpected trailer");
   }
 
-  private static final Logger log = LoggerFactory.getLogger(EconomyPacketRouter.class);
   private static final String REJECT = "本地交易未执行，请检查物品、条件及背包空间。";
   private static final String TRANSIENT_FAILURE = "本地交易暂时失败，请稍后重试。";
   private static final String REIDENTIFY_MODIFIER_REJECT =

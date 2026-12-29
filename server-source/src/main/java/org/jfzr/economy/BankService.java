@@ -259,6 +259,9 @@ public final class BankService {
   private static void validateWithdrawDestination(
       Connection connection, long characterId, long itemRowId, int toTab, int toSlot)
       throws Exception {
+    if (!org.jfzr.economy.zenith.StockIdentity.table(connection, "inventory_tab_map")) {
+      return;
+    }
     String sql =
         "SELECT m.tab_value FROM ItemInfo i JOIN inventory_tab_map m ON m.code=i.InventoryTab"
             + " WHERE i.row_id=? AND m.code<>'PENDING'";

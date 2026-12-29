@@ -178,6 +178,7 @@ public final class MovementValidationIsolationTest {
     Packet pos100 = VillagePositionStream.encodePositionSync(alice.playerSerial(), new float[] {2f, 0f, 2f}, 100);
     check(stream.onMovementUplink(alice, pos100) == 1, "positive 0xA8B2 timestamp accepted");
 
+    clock.addAndGet(100_000_000L);
     Packet posEq = VillagePositionStream.encodePositionSync(alice.playerSerial(), new float[] {3f, 0f, 3f}, 100);
     check(stream.onMovementUplink(alice, posEq) == 1, "equal 0xA8B2 timestamp accepted");
 
@@ -193,6 +194,7 @@ public final class MovementValidationIsolationTest {
         alice.playerSerial(), sampleAction(alice.playerSerial(), 4f, 0f, 4f, 50));
     check(stream.onMovementUplink(alice, act50) == 1, "valid 0x66DC clientTime accepted independently of 0xA8B2");
 
+    clock.addAndGet(100_000_000L);
     Packet actEq = VillagePositionStream.encodeActionSync(
         alice.playerSerial(), sampleAction(alice.playerSerial(), 5f, 0f, 5f, 50));
     check(stream.onMovementUplink(alice, actEq) == 1, "equal 0x66DC clientTime accepted");
@@ -251,35 +253,46 @@ public final class MovementValidationIsolationTest {
   }
 
   private static void testLegitimateMovementSprintAndServerTeleport() {
-    SessionManager sm = new SessionManager();
-    AtomicLong clock = new AtomicLong(1_000_000_000L);
-    var stream = new VillagePositionStream(sm, (p, pk) -> {}, clock::get, 10.0);
+    String prevInterval = System.setProperty("jfzr.p14.aoi.fanout.minIntervalMs", "0");
+    try {
+      SessionManager sm = new SessionManager();
+      AtomicLong clock = new AtomicLong(1_000_000_000L);
+      var stream = new VillagePositionStream(sm, (p, pk) -> {}, clock::get, 10.0);
 
-    Session alice = makeSession(sm, 1, true, "TownA", "S1", 0f, 0f);
-    Session bob = makeSession(sm, 2, true, "TownA", "S1", 20f, 0f);
+      Session alice = makeSession(sm, 1, true, "TownA", "S1", 0f, 0f);
+      Session bob = makeSession(sm, 2, true, "TownA", "S1", 20f, 0f);
 
-    for (int step = 1; step <= 5; step++) {
+      for (int step = 1; step <= 5; step++) {
+        clock.addAndGet(100_000_000L);
+        float x = step * 15f;
+        Packet pkt = VillagePositionStream.encodePositionSync(alice.playerSerial(), new float[] {x, 0f, 0f}, step * 100);
+        check(stream.onMovementUplink(alice, pkt) == 1, "normal running step " + step + " accepted");
+      }
+
       clock.addAndGet(100_000_000L);
-      float x = step * 15f;
-      Packet pkt = VillagePositionStream.encodePositionSync(alice.playerSerial(), new float[] {x, 0f, 0f}, step * 100);
-      check(stream.onMovementUplink(alice, pkt) == 1, "normal running step " + step + " accepted");
+      Packet sprint = VillagePositionStream.encodePositionSync(alice.playerSerial(), new float[] {220f, 0f, 0f}, 600);
+      check(stream.onMovementUplink(alice, sprint) == 1, "short dash/sprint within burst+speed accepted");
+
+      alice.scenePosition(new float[] {5000f, 0f, 5000f});
+      bob.scenePosition(new float[] {5010f, 0f, 5000f});
+      stream.changed(bob);
+      Packet postTeleport = VillagePositionStream.encodePositionSync(
+          alice.playerSerial(), new float[] {5005f, 0f, 5005f}, 700);
+      check(stream.onMovementUplink(alice, postTeleport) == 1, "post-server-teleport move accepted at 0ms");
+
+      alice.combatSector("S2");
+      bob.combatSector("S2");
+      stream.changed(bob);
+      Packet afterSectorSwitch = VillagePositionStream.encodePositionSync(
+          alice.playerSerial(), new float[] {5008f, 0f, 5008f}, 5);
+      check(stream.onMovementUplink(alice, afterSectorSwitch) == 1, "sector switch resets timestamp baseline");
+    } finally {
+      if (prevInterval == null) {
+        System.clearProperty("jfzr.p14.aoi.fanout.minIntervalMs");
+      } else {
+        System.setProperty("jfzr.p14.aoi.fanout.minIntervalMs", prevInterval);
+      }
     }
-
-    clock.addAndGet(100_000_000L);
-    Packet sprint = VillagePositionStream.encodePositionSync(alice.playerSerial(), new float[] {220f, 0f, 0f}, 600);
-    check(stream.onMovementUplink(alice, sprint) == 1, "short dash/sprint within burst+speed accepted");
-
-    alice.scenePosition(new float[] {5000f, 0f, 5000f});
-    bob.scenePosition(new float[] {5010f, 0f, 5000f});
-    Packet postTeleport = VillagePositionStream.encodePositionSync(
-        alice.playerSerial(), new float[] {5005f, 0f, 5005f}, 700);
-    check(stream.onMovementUplink(alice, postTeleport) == 1, "post-server-teleport move accepted at 0ms");
-
-    alice.combatSector("S2");
-    bob.combatSector("S2");
-    Packet afterSectorSwitch = VillagePositionStream.encodePositionSync(
-        alice.playerSerial(), new float[] {5008f, 0f, 5008f}, 5);
-    check(stream.onMovementUplink(alice, afterSectorSwitch) == 1, "sector switch resets timestamp baseline");
   }
 
   public static void main(String[] args) throws Exception {

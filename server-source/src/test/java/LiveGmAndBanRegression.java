@@ -191,7 +191,11 @@ public final class LiveGmAndBanRegression {
       AdminSupport.update(
           connection,
           "CREATE TABLE IF NOT EXISTS ItemInfo("
-              + "row_id INTEGER PRIMARY KEY AUTOINCREMENT, Id TEXT UNIQUE NOT NULL)");
+              + "row_id INTEGER PRIMARY KEY AUTOINCREMENT, Id TEXT UNIQUE NOT NULL,"
+              + " BindType TEXT DEFAULT 'NONE', InventoryTab TEXT DEFAULT 'MATERIAL_TAB',"
+              + " MarketCategory TEXT DEFAULT '', ItemLevel INTEGER DEFAULT 10,"
+              + " Grade TEXT DEFAULT 'RARE', MaxStackCount INTEGER DEFAULT 999,"
+              + " MaxPossessionLimit INTEGER DEFAULT 0, EquipInfo_MaxDurability REAL DEFAULT 100)");
       AdminSupport.update(
           connection, "INSERT OR IGNORE INTO ItemInfo(Id) VALUES('Event_Bind_EnhanceStone')");
     }

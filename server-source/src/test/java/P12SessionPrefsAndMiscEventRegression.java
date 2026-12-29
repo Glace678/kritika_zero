@@ -201,7 +201,7 @@ public final class P12SessionPrefsAndMiscEventRegression {
             + "slot_key INT, slot_index INT, item_serial INT, item_serial_hi INT, item_id TEXT, "
             + "item_row_id INT, grade TEXT, durability REAL, stack_count INT, equipped INT, tab INT, "
             + "option_choice TEXT, UNIQUE(character_id, tab, slot_index))");
-    exec(db, "INSERT INTO game_character VALUES(101, 40, 10000), (102, 35, 5000)");
+    exec(db, "INSERT INTO game_character VALUES(101, 40, 10000), (102, 35, 5000), (103, 30, 5000)");
     exec(db, "INSERT INTO InventoryExtendLevelInfo VALUES(1, 32, 0, 'GeneralInfo_CN.xml')");
     exec(db, "INSERT INTO inventory_tab_map VALUES('CONSUME_TAB', 1, 'ROLE')");
     // MaxPossessionLimit = 5 lets us deterministically trigger RewardInventory.Full to prove atomic rollback.
@@ -217,13 +217,13 @@ public final class P12SessionPrefsAndMiscEventRegression {
     Session alice = makeSession(101, "Alice");
     P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
 
-    // 0x6008 LuckyDraw: grant 3 items atomically.
-    byte[] draw3 = new PacketWriter().bytes(RoleListBuilder.wstr("spring")).u32(3).toByteArray();
+    // 0x6008 LuckyDraw: whitelisted eventId, server-fixed step=1 granted atomically.
+    byte[] drawReq = new PacketWriter().bytes(RoleListBuilder.wstr("record")).u32(3).toByteArray();
     Map<String, Object> drawReply =
-        dispatchAndDecode(db, alice, P12EventSessionService.OP_EVENT_LUCKY_DRAW, draw3);
+        dispatchAndDecode(db, alice, P12EventSessionService.OP_EVENT_LUCKY_DRAW, drawReq);
     check(((Number) drawReply.get("Result")).intValue() == 0, "0x6008 grant Result=0");
-    check("spring".equals(drawReply.get("EventId")), "0x6008 EventId preserved");
-    check(dao.loadEventProgress(101, "lucky_draw:spring") == 3, "0x6008 progress=3");
+    check("record".equals(drawReply.get("EventId")), "0x6008 EventId preserved");
+    check(dao.loadEventProgress(101, "lucky_draw:record") == 1, "0x6008 fixed progress=1");
     check(
         queryLong(
                 db,
@@ -231,45 +231,59 @@ public final class P12SessionPrefsAndMiscEventRegression {
                     + "WHERE character_id=101 AND item_id='"
                     + EventRewardLedger.DEFAULT_REWARD_ITEM
                     + "'")
-            == 3,
-        "0x6008 real inventory granted 3 items");
+            == 1,
+        "0x6008 real inventory granted 1 item");
     check(
         queryLong(
                 db,
                 "SELECT count(*) FROM p12_event_reward_ledger "
-                    + "WHERE character_id=101 AND grant_status='GRANTED' AND reward_qty=3")
+                    + "WHERE character_id=101 AND grant_status='GRANTED' AND reward_qty=1")
             == 1,
         "0x6008 GRANTED ledger row recorded");
 
-    // 0x6008 rollback when RewardInventory.Full (3 + 3 > MaxPossessionLimit 5).
+    // 0x6008 same-day duplicate rejected cleanly.
+    Map<String, Object> dupReply =
+        dispatchAndDecode(db, alice, P12EventSessionService.OP_EVENT_LUCKY_DRAW, drawReq);
+    check(((Number) dupReply.get("Result")).intValue() != 0, "0x6008 duplicate rejected");
+    check(dao.loadEventProgress(101, "lucky_draw:record") == 1, "0x6008 duplicate kept progress=1");
+
+    // 0x6008 rollback when RewardInventory.Full (char 103 already at MaxPossessionLimit 5).
+    Session fullChar = makeSession(103, "Charlie");
+    exec(
+        db,
+        "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,"
+            + "item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab,"
+            + "option_choice) VALUES(103,1,0,9001,0,'"
+            + EventRewardLedger.DEFAULT_REWARD_ITEM
+            + "',5,'MIDDLE',0.0,5,0,1,'')");
     Map<String, Object> fullReply =
-        dispatchAndDecode(db, alice, P12EventSessionService.OP_EVENT_LUCKY_DRAW, draw3);
+        dispatchAndDecode(db, fullChar, P12EventSessionService.OP_EVENT_LUCKY_DRAW, drawReq);
     check(((Number) fullReply.get("Result")).intValue() != 0, "0x6008 full inventory rejected");
     check(
-        dao.loadEventProgress(101, "lucky_draw:spring") == 3,
-        "0x6008 rollback kept progress at 3");
+        dao.loadEventProgress(103, "lucky_draw:record") == 0,
+        "0x6008 rollback kept progress at 0");
     check(
-        queryLong(db, "SELECT count(*) FROM p12_event_reward_ledger WHERE character_id=101") == 1,
+        queryLong(db, "SELECT count(*) FROM p12_event_reward_ledger WHERE character_id=103") == 0,
         "0x6008 rollback did not leave orphan ledger row");
     check(
         queryLong(
                 db,
-                "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE character_id=101")
-            == 3,
-        "0x6008 rollback kept inventory at 3");
+                "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE character_id=103")
+            == 5,
+        "0x6008 rollback kept inventory at 5");
 
     // 0x6008 integer overflow rejection keeps state unchanged.
     byte[] overflow =
         new PacketWriter()
-            .bytes(RoleListBuilder.wstr("spring"))
+            .bytes(RoleListBuilder.wstr("record"))
             .u32(Integer.MAX_VALUE)
             .toByteArray();
     Map<String, Object> overflowReply =
         dispatchAndDecode(db, alice, P12EventSessionService.OP_EVENT_LUCKY_DRAW, overflow);
     check(((Number) overflowReply.get("Result")).intValue() != 0, "0x6008 overflow rejected");
-    check(dao.loadEventProgress(101, "lucky_draw:spring") == 3, "0x6008 overflow kept progress=3");
+    check(dao.loadEventProgress(101, "lucky_draw:record") == 1, "0x6008 overflow kept progress=1");
 
-    // 0x1E9B PresentReady: grant 2 items to recipient 102.
+    // 0x1E9B PresentReady: grant server-fixed 1 item to recipient 102.
     byte[] present2 = new PacketWriter().u64(102L).u32(2).toByteArray();
     Map<String, Object> presentReply =
         dispatchAndDecode(db, alice, P12EventSessionService.OP_EVENT_PRESENT_READY, present2);
@@ -278,26 +292,27 @@ public final class P12SessionPrefsAndMiscEventRegression {
         ((Number) presentReply.get("TargetOidPlayer")).longValue() == 102L
             && ((Number) presentReply.get("ReceiveCount")).intValue() == 2,
         "0x1E9B TargetOidPlayer and ReceiveCount preserved");
-    check(dao.loadEventProgress(101, "event_present_ready") == 2, "0x1E9B progress=2");
+    check(dao.loadEventProgress(101, "event_present_ready") == 1, "0x1E9B fixed progress=1");
     check(
         queryLong(
                 db,
                 "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE character_id=102")
-            == 2,
-        "0x1E9B recipient 102 received 2 items");
+            == 1,
+        "0x1E9B recipient 102 received 1 item");
 
-    // 0x1E9B rollback when recipient exceeds MaxPossessionLimit (2 + 4 > 5).
-    byte[] present4 = new PacketWriter().u64(102L).u32(4).toByteArray();
+    // 0x1E9B rollback when recipient 103 exceeds MaxPossessionLimit (5 + 1 > 5).
+    Session bob = makeSession(102, "Bob");
+    byte[] presentToFull = new PacketWriter().u64(103L).u32(2).toByteArray();
     Map<String, Object> presentFullReply =
-        dispatchAndDecode(db, alice, P12EventSessionService.OP_EVENT_PRESENT_READY, present4);
+        dispatchAndDecode(db, bob, P12EventSessionService.OP_EVENT_PRESENT_READY, presentToFull);
     check(((Number) presentFullReply.get("Result")).intValue() != 0, "0x1E9B full rejected");
-    check(dao.loadEventProgress(101, "event_present_ready") == 2, "0x1E9B rollback kept progress=2");
+    check(dao.loadEventProgress(102, "event_present_ready") == 0, "0x1E9B rollback kept progress=0");
     check(
         queryLong(
                 db,
-                "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE character_id=102")
-            == 2,
-        "0x1E9B rollback kept recipient inventory=2");
+                "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE character_id=103")
+            == 5,
+        "0x1E9B rollback kept recipient inventory=5");
   }
 
   private static void testEventRewardsMinimalDbDegradation(Database db) throws Exception {
@@ -309,7 +324,7 @@ public final class P12SessionPrefsAndMiscEventRegression {
         dispatchAndDecode(db, actor, P12EventSessionService.OP_EVENT_LUCKY_DRAW, draw3);
     check(((Number) drawReply.get("Result")).intValue() == 0, "minimal 0x6008 Result=0");
     check("record".equals(drawReply.get("EventId")), "minimal 0x6008 EventId");
-    check(dao.loadEventProgress(301, "lucky_draw:record") == 3, "minimal 0x6008 progress=3");
+    check(dao.loadEventProgress(301, "lucky_draw:record") == 1, "minimal 0x6008 fixed progress=1");
     check(
         EventRewardLedger.STATUS_LEDGER_ONLY.equals(
             queryString(
@@ -326,7 +341,7 @@ public final class P12SessionPrefsAndMiscEventRegression {
         ((Number) presentReply.get("TargetOidPlayer")).longValue() == 556677L
             && ((Number) presentReply.get("ReceiveCount")).intValue() == 3,
         "minimal 0x1E9B TargetOidPlayer=556677 & ReceiveCount=3");
-    check(dao.loadEventProgress(301, "event_present_ready") == 3, "minimal 0x1E9B progress=3");
+    check(dao.loadEventProgress(301, "event_present_ready") == 1, "minimal 0x1E9B fixed progress=1");
     check(
         EventRewardLedger.STATUS_LEDGER_ONLY.equals(
             queryString(

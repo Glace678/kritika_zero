@@ -21,6 +21,7 @@ import org.jfzr.data.dao.SessionValuesDao;
 import org.jfzr.data.dao.StageInfoDao;
 import org.jfzr.data.dao.StageLicenseDao;
 import org.jfzr.data.dao.VipEffectsDao;
+import org.jfzr.economy.TradeModels;
 import org.jfzr.feature.SoloEndgamePolicy;
 import org.jfzr.feature.WriteTxn;
 
@@ -99,6 +100,7 @@ public final class StageEntryResourceTxn {
       throws SQLException {
     try (Connection conn = db.open(); WriteTxn tx = WriteTxn.withFiveSecondWait(conn)) {
       if (req.fatigueCost() > 0
+          && TradeModels.tableExists(conn, "character_fatigue")
           && !SessionValuesDao.consumeFatigue(
               conn, req.characterId(), req.vip(), req.day(), req.fatigueCost())) {
         return null;

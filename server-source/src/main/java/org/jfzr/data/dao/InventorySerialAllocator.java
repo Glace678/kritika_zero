@@ -13,7 +13,7 @@ import java.sql.SQLException;
 import org.jfzr.economy.zenith.StockIdentity;
 
 public final class InventorySerialAllocator {
-  private static final long BASE_FLOOR = 100_000L;
+  private static final long BASE_FLOOR = 0L;
   private static final long MAX_LOW_SERIAL = 0xFFFFFFFFL;
 
   private static final String CREATE_TABLE = """

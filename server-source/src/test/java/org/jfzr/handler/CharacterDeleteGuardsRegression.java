@@ -90,6 +90,8 @@ public final class CharacterDeleteGuardsRegression {
       Session session = new Session("guard-session", channel, Stage.GAME);
       session.account(login);
       session.accountId(accountId);
+      ctx.sessions().add(session);
+      ctx.sessions().claimAccountOwnership(session);
 
       // 1. SelectPlayer must reject DELETE_PENDING and DELETE_EXPIRED without selecting character
       RoleSelection.onSelectPlayer(game, session, new Packet(0, wstrPacket("PendingHero")));

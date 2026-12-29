@@ -13,6 +13,7 @@ import java.sql.SQLException;
 import java.util.Map;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
+import org.jfzr.economy.TradeModels;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.session.Session;
@@ -152,6 +153,14 @@ final class BattlePassRoyalAndReturnService {
       ps.setString(3, STATUS_SELECTED);
       ps.setLong(4, nowMillis);
       ps.executeUpdate();
+    }
+    if (TradeModels.tableExists(conn, "battle_pass_progress")) {
+      BattlePassRewardService.unlockGrade(
+          conn,
+          characterId,
+          BattlePassRewardService.DEFAULT_SEASON,
+          BattlePassRewardService.PAID_GRADE,
+          true);
     }
     return true;
   }

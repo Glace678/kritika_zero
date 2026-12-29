@@ -151,6 +151,8 @@ public final class PreCharacterGateRegression {
     EmbeddedChannel channel = new EmbeddedChannel();
     try {
       Session session = newPreCharacterSession(channel, "pre-allow", accountId);
+      ctx.sessions().add(session);
+      ctx.sessions().claimAccountOwnership(session);
       handler.onPacket(session, new Packet(OP_REQUEST_SERVER_TIME, new byte[0]));
       check(session.keepAliveStarted(), "whitelisted OP_REQUEST_SERVER_TIME must reach prepareSession");
       check(!drainOutbound(channel).isEmpty(),

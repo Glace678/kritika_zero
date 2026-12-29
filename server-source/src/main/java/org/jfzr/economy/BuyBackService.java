@@ -267,6 +267,7 @@ public final class BuyBackService {
         return rows.next() && rows.getInt(1) != 0;
       }
     }
+  }
 
   private static Serial allocateSerial(Connection connection) throws SQLException {
     return new Serial(0, InventorySerialAllocator.nextLowSerial(connection));

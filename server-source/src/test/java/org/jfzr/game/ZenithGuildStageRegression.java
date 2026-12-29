@@ -584,7 +584,7 @@ public final class ZenithGuildStageRegression {
 
   private static void verifyInvitationReplyBroadcast() throws Exception {
     var dir = java.nio.file.Files.createTempDirectory("guild-invite-reply-");
-    var cfg = new org.jfzr.config.ServerConfig("127.0.0.1", 0, 0, 0, dir.resolve("t.db").toString(),
+    var cfg = new org.jfzr.config.ServerConfig("127.0.0.1", 39138, 39136, 39135, dir.resolve("t.db").toString(),
         dir.toString(), org.jfzr.config.ServerConfig.FrameMode.FRAMED, 4096, "TestWorld", "OK",
         "127.0.0.1", "INFO", false, 0, false, false, "", false, 6, 8, 30, 15, false, "",
         org.jfzr.balance.SoloBalance.VANILLA);

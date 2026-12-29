@@ -99,6 +99,20 @@ final class GmDataOperations {
         "CREATE TABLE IF NOT EXISTS p9_gm_mail_dispatches("
             + "mail_id INTEGER PRIMARY KEY, owner INTEGER NOT NULL, actor TEXT NOT NULL, "
             + "batch_milestone INTEGER NOT NULL, sent_at INTEGER NOT NULL, recalled_at INTEGER)");
+    update(
+        connection,
+        "CREATE TABLE IF NOT EXISTS p9_character_mutes("
+            + "character_id INTEGER PRIMARY KEY, "
+            + "mute_until INTEGER NOT NULL, "
+            + "updated_at INTEGER NOT NULL, "
+            + "updated_by TEXT NOT NULL)");
+    update(
+        connection,
+        "CREATE TABLE IF NOT EXISTS p9_rollback_consumptions("
+            + "rollback_token TEXT PRIMARY KEY, "
+            + "source_audit_id INTEGER NOT NULL, "
+            + "rolled_back_at INTEGER NOT NULL, "
+            + "rolled_back_by TEXT NOT NULL)");
   }
 
   private static final String RECENT_AUDIT_COLUMNS =
@@ -152,20 +166,6 @@ final class GmDataOperations {
       }
     }
 
-    update(
-        connection,
-        "CREATE TABLE IF NOT EXISTS p9_character_mutes("
-            + "character_id INTEGER PRIMARY KEY, "
-            + "mute_until INTEGER NOT NULL, "
-            + "updated_at INTEGER NOT NULL, "
-            + "updated_by TEXT NOT NULL)");
-    update(
-        connection,
-        "CREATE TABLE IF NOT EXISTS p9_rollback_consumptions("
-            + "rollback_token TEXT PRIMARY KEY, "
-            + "source_audit_id INTEGER NOT NULL, "
-            + "rolled_back_at INTEGER NOT NULL, "
-            + "rolled_back_by TEXT NOT NULL)");
   }
 
   List<Map<String, Object>> recentAudit() throws Exception {

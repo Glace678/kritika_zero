@@ -898,13 +898,6 @@ public final class PhaseASecurityRegression {
     }
   }
 
-  private static String queryString(Database db, String sql) throws Exception {
-    try (Connection conn = db.open();
-        PreparedStatement stmt = conn.prepareStatement(sql);
-        ResultSet rows = stmt.executeQuery()) {
-      return rows.next() ? rows.getString(1) : "";
-    }
-  }
 
 
   private static void testUnselectedCharacterGate(Path dir) throws Exception {

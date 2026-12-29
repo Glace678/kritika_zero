@@ -199,7 +199,8 @@ final class RaidInstanceStore {
   }
 
   static int loadMemberLevel(Connection conn, int characterId) throws SQLException {
-    if (!PvpMatchService.hasTable(conn, "game_character")) {
+    if (!PvpMatchService.hasTable(conn, "game_character")
+        || !org.jfzr.economy.TradeModels.columnExists(conn, "game_character", "level")) {
       return 1;
     }
     try (PreparedStatement ps = conn.prepareStatement("SELECT level FROM game_character WHERE id=?")) {
@@ -407,6 +408,15 @@ final class RaidInstanceStore {
       ps.setInt(1, val ? 1 : 0);
       ps.setInt(2, raidSerial);
       ps.setInt(3, characterId);
+      ps.executeUpdate();
+    }
+  }
+
+  static void removeMember(Connection conn, int raidSerial, int characterId) throws SQLException {
+    try (PreparedStatement ps = conn.prepareStatement(
+        "DELETE FROM raid_member WHERE raid_serial=? AND character_id=?")) {
+      ps.setInt(1, raidSerial);
+      ps.setInt(2, characterId);
       ps.executeUpdate();
     }
   }

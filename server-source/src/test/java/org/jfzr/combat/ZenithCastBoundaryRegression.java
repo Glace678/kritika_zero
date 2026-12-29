@@ -224,19 +224,11 @@ public final class ZenithCastBoundaryRegression {
     }
   }
 
-  private static byte[] castBody(String skillId) {
-    return new PacketWriter()
-        .u32(ItemHash.of(skillId))
-        .fieldTag("Param")
-        .fieldTag("associative_array")
-        .u32(0)
-        .u16(0)
-        .f32(0.016f)
-        .toByteArray();
-  }
 
   private static Session actor() {
     Session session = new Session("cast-boundary", null, Stage.GAME);
+    session.accountId(1L);
+    session.account("caster");
     session.characterId(1);
     session.playerSerial(101);
     session.combatPlayerHp(1000);
@@ -264,6 +256,13 @@ public final class ZenithCastBoundaryRegression {
 
   private static void initDb(Database db) throws Exception {
     try (var conn = db.open(); var sql = conn.createStatement()) {
+      sql.execute(
+          "CREATE TABLE IF NOT EXISTS account (id INTEGER PRIMARY KEY, login TEXT UNIQUE NOT NULL)");
+      sql.execute("INSERT OR IGNORE INTO account VALUES (1, 'caster')");
+      sql.execute(
+          "CREATE TABLE IF NOT EXISTS game_character"
+              + " (id INTEGER PRIMARY KEY, account_id INTEGER, class_id INTEGER, level INTEGER, delete_at TEXT)");
+      sql.execute("INSERT OR IGNORE INTO game_character VALUES (1, 1, 1, 60, NULL)");
       sql.execute(
           "CREATE TABLE IF NOT EXISTS character_skill"
               + " (character_id INTEGER, skill_id TEXT, level INTEGER)");

@@ -103,7 +103,6 @@ final class CrossStageTransfer {
       }
       entryRecorded = consumption.entryRecorded();
     }
-    }
     if (!persistCrossStageTransition(
         game, session, fromStage, fromSector, fromGate, destination, toVillage, difficulty, entryRecorded)) {
       return;

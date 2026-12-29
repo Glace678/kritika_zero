@@ -167,6 +167,7 @@ public final class BattlePassRoyalAndReturnRegression {
 
   private void testBattlePassFreeAndPaidTierGating() throws Exception {
     Session unpaid = offlineSession(106, 1006);
+    BattlePassRewardService.advanceProgress(dao, 106, BattlePassRewardService.DEFAULT_SEASON, 5);
     long goldBefore = queryGold(106);
     byte[] freeReq = new PacketWriter().u32(1).u32(1).toByteArray();
     Map<String, Object> freeFirst = invokeDirect(unpaid, 106, OP_REWARD, freeReq);
@@ -184,30 +185,35 @@ public final class BattlePassRoyalAndReturnRegression {
 
     byte[] paidReq = new PacketWriter().u32(2).u32(5).toByteArray();
     Map<String, Object> unpaidPaidWire = decodeSingleReply(unpaid, OP_REWARD, paidReq);
-    check(intVal(unpaidPaidWire, "Result") == 1, "unpaid grade=2 wire Result=1");
+    check(
+        intVal(unpaidPaidWire, "Result") == BattlePassRewardService.RESULT_GRADE_LOCKED,
+        "unpaid grade=2 wire Result=RESULT_GRADE_LOCKED");
     Map<String, Object> unpaidPaidOv = invokeDirect(unpaid, 106, OP_REWARD, paidReq);
     check(
-        intVal(unpaidPaidOv, "Result") == 1
+        intVal(unpaidPaidOv, "Result") == BattlePassRewardService.RESULT_GRADE_LOCKED
             && Boolean.FALSE.equals(unpaidPaidOv.get("RewardGranted")),
         "unpaid grade=2 direct RewardGranted=false");
     check(queryGold(106) == goldAfterFree, "unpaid grade=2 leaves gold unchanged");
     check(
         countRows(
                 "SELECT count(*) FROM progression_reward_claim "
-                    + "WHERE character_id=106 AND reward_key='g2_s5'")
+                    + "WHERE character_id=106 AND reward_key='S1_g2_s5'")
             == 0,
         "unpaid grade=2 leaves no progression_reward_claim row");
 
     Session purchasedNoRoyal = offlineSession(107, 1007);
+    BattlePassRewardService.advanceProgress(dao, 107, BattlePassRewardService.DEFAULT_SEASON, 5);
     dao.grantEntitlement(107, "battle_pass:3001", 1, 0L);
     long gold107Before = queryGold(107);
     Map<String, Object> noRoyalWire = decodeSingleReply(purchasedNoRoyal, OP_REWARD, paidReq);
-    check(intVal(noRoyalWire, "Result") == 1, "purchased without royal grade=2 Result=1");
+    check(
+        intVal(noRoyalWire, "Result") == BattlePassRewardService.RESULT_GRADE_LOCKED,
+        "purchased without royal grade=2 Result=RESULT_GRADE_LOCKED");
     check(queryGold(107) == gold107Before, "purchased without royal leaves gold unchanged");
     check(
         countRows(
                 "SELECT count(*) FROM progression_reward_claim "
-                    + "WHERE character_id=107 AND reward_key='g2_s5'")
+                    + "WHERE character_id=107 AND reward_key='S1_g2_s5'")
             == 0,
         "purchased without royal leaves no progression_reward_claim row");
 
@@ -230,7 +236,7 @@ public final class BattlePassRoyalAndReturnRegression {
     check(
         countRows(
                 "SELECT count(*) FROM progression_reward_claim "
-                    + "WHERE character_id=107 AND reward_key='g2_s5'")
+                    + "WHERE character_id=107 AND reward_key='S1_g2_s5'")
             == 1,
         "paid claim records progression_reward_claim");
     Map<String, Object> paidDup = invokeDirect(purchasedNoRoyal, 107, OP_REWARD, paidReq);

@@ -93,7 +93,7 @@ public final class DungeonEntryResourceLimitsRegression {
         dbPath.toString(), resRoot.toString(),
         ServerConfig.FrameMode.DUMP, 4096,
         "TestWorld", "OK", "127.0.0.1", "WARN",
-        false, 0, false, false, "", false, 0, 0, 0, 30, false, "",
+        false, 0, false, false, "", false, 1, 1, 1, 30, false, "",
         new SoloBalance(true, 0, 0, 0, 1, 1, 0));
   }
 

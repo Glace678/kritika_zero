@@ -122,7 +122,9 @@ final class OpcodeCatalog {
           OP_DELETE_PLAYER,
           OP_REQUEST_SERVER_TIME,
           OP_SECOND_PASSWORD,
-          OP_GATEWAY_COMMAND -> true;
+          OP_GATEWAY_COMMAND,
+          OP_CASH_PRODUCT_LIST,
+          0x80EA -> true;
       default -> false;
     };
   }

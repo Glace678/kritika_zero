@@ -744,6 +744,7 @@ public final class PhaseEPvpRaidRegression {
 
     int rankedRoom = PvpMatchService.createRoom(dao, 804, "R804", "Ranked", "1V1", "Arena01", 2, 3, true);
     check(PvpMatchService.joinRoom(dao, rankedRoom, 805, "R805", 2), "805 joined ranked");
+    PvpMatchService.handlePacket(dao, 805, null, new Packet(PvpMatchService.OP_READY, new byte[] {1}), new LinkedHashMap<>());
     PvpMatchService.handlePacket(dao, 804, null, new Packet(PvpMatchService.OP_START_PVP, new byte[0]),
         new LinkedHashMap<>());
     PvpMatchService.onDisconnect(dao, 804);
@@ -760,6 +761,8 @@ public final class PhaseEPvpRaidRegression {
 
     int unrankedRoom = PvpMatchService.createRoom(dao, 806, "U806", "Practice", "1V1", "Arena01", 2, 3, false);
     check(PvpMatchService.joinRoom(dao, unrankedRoom, 807, "U807", 2), "807 joined unranked");
+    PvpMatchService.handlePacket(dao, 807, null, new Packet(PvpMatchService.OP_READY, new byte[] {1}),
+        new LinkedHashMap<>());
     PvpMatchService.handlePacket(dao, 806, null, new Packet(PvpMatchService.OP_START_PVP, new byte[0]),
         new LinkedHashMap<>());
     PvpMatchService.onDisconnect(dao, 806);
@@ -812,6 +815,9 @@ public final class PhaseEPvpRaidRegression {
     long play = PartyMiniGameService.autoMatch(dao, 822, "MG2", 10);
     PartyMiniGameService.autoMatch(dao, 823, "MG3", 10);
     PartyMiniGameService.autoMatch(dao, 824, "MG4", 10);
+    PartyMiniGameService.setReady(dao, play, 822, true);
+    PartyMiniGameService.setReady(dao, play, 823, true);
+    PartyMiniGameService.setReady(dao, play, 824, true);
     check(PartyMiniGameService.startMatch(dao, play, 822, 1000L), "minigame started");
     PartyMiniGameService.onDisconnect(dao, 822);
     check("PLAYING".equals(queryStr(dao, "SELECT state FROM minigame_match WHERE match_id=" + play)),

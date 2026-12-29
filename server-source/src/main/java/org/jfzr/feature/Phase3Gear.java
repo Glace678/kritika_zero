@@ -73,24 +73,35 @@ public final class Phase3Gear {
   public record Revision(long sequence, int vipPoints, String expiry, boolean active) {}
 
   public static Revision revision(Database database, long cid) throws SQLException {
-    try (var connection = database.open();
-        var findGameCharacter =
+    try (var connection = database.open()) {
+      boolean hasRev = org.jfzr.economy.TradeModels.tableExists(connection, "p3_status_revision");
+      boolean hasVip = org.jfzr.economy.TradeModels.tableExists(connection, "account_vip");
+      if (!hasRev || !hasVip) {
+        try (var find = connection.prepareStatement("SELECT 1 FROM game_character WHERE id=?")) {
+          find.setLong(1, cid);
+          try (var rs = find.executeQuery()) {
+            return rs.next() ? new Revision(0L, 0, null, false) : null;
+          }
+        }
+      }
+      try (var findGameCharacter =
             connection.prepareStatement(
                 "SELECT coalesce(r.revision,0),coalesce(v.vip_point,0),v.membership_expire FROM"
                     + " game_character ch LEFT JOIN p3_status_revision r ON r.character_id=ch.id"
                     + " LEFT JOIN account_vip v ON v.account_id=ch.account_id WHERE ch.id=?")) {
-      findGameCharacter.setLong(1, cid);
-      try (var rs = findGameCharacter.executeQuery()) {
-        if (!rs.next()) {
-          return null;
+        findGameCharacter.setLong(1, cid);
+        try (var rs = findGameCharacter.executeQuery()) {
+          if (!rs.next()) {
+            return null;
+          }
+          var expiry = rs.getString(3);
+          var ts = FeaturePackets.parseExpire(expiry);
+          return new Revision(
+              rs.getLong(1),
+              rs.getInt(2),
+              expiry,
+              ts != null && ts.isAfter(java.time.LocalDateTime.now()));
         }
-        var expiry = rs.getString(3);
-        var ts = FeaturePackets.parseExpire(expiry);
-        return new Revision(
-            rs.getLong(1),
-            rs.getInt(2),
-            expiry,
-            ts != null && ts.isAfter(java.time.LocalDateTime.now()));
       }
     }
   }

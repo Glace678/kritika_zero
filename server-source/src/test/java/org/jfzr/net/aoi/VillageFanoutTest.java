@@ -38,6 +38,7 @@ public final class VillageFanoutTest {
     Session session = new Session("s-" + id, channel, Stage.GAME);
     session.characterId(id);
     session.playerSerial(1000 + id);
+    session.identityFrameSent(true);
     session.villageEntry(village);
     session.currentStage(town);
     session.combatSector(sector);
