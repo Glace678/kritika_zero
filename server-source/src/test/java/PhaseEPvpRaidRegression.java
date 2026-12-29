@@ -46,6 +46,7 @@ public final class PhaseEPvpRaidRegression {
       testPopulatedLeaderboards(dao);
       testRankingBoundsSeasonAndSelfRank(dao);
       testGuildExpeditionDiamondConservation(dao);
+      testGuildExpeditionSettlementGuards(dir);
       testPartyMiniGameRealScoring(dao);
       testOpcodeCoverageCounts();
       org.jfzr.pvp.arena.RoomSeatRegression.run(dao);
@@ -413,6 +414,8 @@ public final class PhaseEPvpRaidRegression {
         "post-death damage blocked");
     check(readExpeditionTotalPoint(dao, 401) == pointsBeforeExtraHit,
         "post-death clear_points unchanged");
+    expectReject(() -> GuildExpeditionService.settleAndDistributeDiamonds(dao, run, 101L, 401),
+        "missing grade column rejected on 4-arg settle");
     var split = GuildExpeditionService.settleAndDistributeDiamonds(dao, run, 101L);
     long sum = split.shares().stream().mapToLong(GuildExpeditionService.MemberShare::diamonds).sum();
     check(sum == 101L && split.totalDamage() == 1000L, "diamond exact conservation 101");
@@ -422,6 +425,111 @@ public final class PhaseEPvpRaidRegression {
     check(wSum == 101L, "wallet conservation 101");
     expectReject(() -> GuildExpeditionService.settleAndDistributeDiamonds(dao, run, 101L), "double exped settle");
     testGuildExpeditionUnsupportedWriteOpcodes(dao);
+  }
+
+  private static void testGuildExpeditionSettlementGuards(Path dir) throws Exception {
+    Path dbPath = dir.resolve("guild_expedition_guards.db");
+    try (Database db = new Database(dbPath.toString())) {
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute("CREATE TABLE game_character("
+            + "id INTEGER PRIMARY KEY, gold INTEGER NOT NULL DEFAULT 0, dia INTEGER NOT NULL DEFAULT 0)");
+        st.execute("CREATE TABLE guild_member("
+            + "character_id INTEGER PRIMARY KEY, guild_id INTEGER NOT NULL, "
+            + "grade TEXT NOT NULL, joined_at INTEGER NOT NULL)");
+        st.execute("INSERT INTO game_character(id, gold, dia) VALUES"
+            + "(701,0,0),(702,0,0),(711,0,0),(712,0,0),(721,0,0),(731,0,0),(732,0,0),(733,0,0),(734,0,0)");
+        st.execute("INSERT INTO guild_member(character_id, guild_id, grade, joined_at) VALUES"
+            + "(701,10,'MEMBER',1),(702,10,'MASTER',1),"
+            + "(711,11,'MASTER',1),(712,12,'MASTER',1),"
+            + "(721,13,'MASTER',1),"
+            + "(731,14,'MASTER',1),(732,14,'MANAGER',1),(733,14,'MEMBER',1),(734,15,'MASTER',1)");
+      }
+      verifyExpeditionExMemberExcludedAtSettlement(dao);
+      verifyExpeditionCrossGuildWeeklyClaimLock(dao);
+      verifyExpeditionSingleActiveStagePerGuild(dao);
+      verifyExpeditionOfficerAuthorityOnSettlement(dao);
+    } finally {
+      Files.deleteIfExists(dbPath);
+    }
+  }
+
+  private static void verifyExpeditionExMemberExcludedAtSettlement(P12WaveStateDao dao) throws Exception {
+    long run = GuildExpeditionService.startExpedition(dao, 10, "GuardGuildA", 9001, 1000L);
+    check(run > 0L, "ex-member run started");
+    check(GuildExpeditionService.recordBossDamage(dao, run, 701, "ExMemberA", 600L) == 400L, "A dmg");
+    check(GuildExpeditionService.recordBossDamage(dao, run, 702, "MemberB", 400L) == 0L, "B kills boss");
+    try (Connection conn = dao.database().open(); Statement st = conn.createStatement()) {
+      st.execute("DELETE FROM guild_member WHERE character_id=701");
+    }
+    var split = GuildExpeditionService.settleAndDistributeDiamonds(dao, run, 250L, 702);
+    check(split.shares().size() == 1 && split.shares().get(0).characterId() == 702
+        && split.shares().get(0).diamonds() == 250L, "100% pool goes to remaining member B");
+    check(queryLong(dao, "SELECT diamonds_awarded FROM guild_expedition_contrib WHERE run_id=" + run
+        + " AND character_id=701") == 0L, "ex-member diamonds_awarded stays 0");
+    check(queryLong(dao, "SELECT damage_dealt FROM guild_expedition_contrib WHERE run_id=" + run
+        + " AND character_id=701") == 600L, "ex-member damage kept for audit");
+    check(queryLong(dao, "SELECT dia FROM game_character WHERE id=701") == 0L, "ex-member dia unchanged");
+    check(queryLong(dao, "SELECT dia FROM game_character WHERE id=702") == 250L, "member B dia credited");
+  }
+
+  private static void verifyExpeditionCrossGuildWeeklyClaimLock(P12WaveStateDao dao) throws Exception {
+    long run1 = GuildExpeditionService.startExpedition(dao, 11, "Guild11", 9002, 500L);
+    check(run1 > 0L, "guild 11 run started");
+    check(GuildExpeditionService.recordBossDamage(dao, run1, 711, "HopperA", 500L) == 0L, "A clears guild 11");
+    var split1 = GuildExpeditionService.settleAndDistributeDiamonds(dao, run1, 100L, 711);
+    check(split1.shares().size() == 1 && split1.shares().get(0).diamonds() == 100L, "A claims in guild 11");
+    check(queryLong(dao, "SELECT dia FROM game_character WHERE id=711") == 100L, "A dia is 100 after guild 11");
+    try (Connection conn = dao.database().open(); Statement st = conn.createStatement()) {
+      st.execute("UPDATE guild_member SET guild_id=12, grade='MEMBER' WHERE character_id=711");
+    }
+    long run2 = GuildExpeditionService.startExpedition(dao, 12, "Guild12", 9002, 1000L);
+    check(run2 > 0L, "guild 12 same-stage run started");
+    check(GuildExpeditionService.recordBossDamage(dao, run2, 711, "HopperA", 500L) == 500L, "A dmg in guild 12");
+    check(GuildExpeditionService.recordBossDamage(dao, run2, 712, "MateB", 500L) == 0L, "B kills in guild 12");
+    var split2 = GuildExpeditionService.settleAndDistributeDiamonds(dao, run2, 120L, 712);
+    check(split2.shares().size() == 1 && split2.shares().get(0).characterId() == 712
+        && split2.shares().get(0).diamonds() == 120L, "locked A excluded, B gets 100%");
+    check(queryLong(dao, "SELECT diamonds_awarded FROM guild_expedition_contrib WHERE run_id=" + run2
+        + " AND character_id=711") == 0L, "A guild 12 diamonds_awarded=0");
+    check(queryLong(dao, "SELECT dia FROM game_character WHERE id=711") == 100L, "A dia unchanged after guild 12");
+    check(queryLong(dao, "SELECT dia FROM game_character WHERE id=712") == 120L, "B dia credited 120");
+  }
+
+  private static void verifyExpeditionSingleActiveStagePerGuild(P12WaveStateDao dao) throws Exception {
+    long first = GuildExpeditionService.startExpedition(dao, 13, "Guild13", 9003, 400L);
+    check(first > 0L, "first active run started");
+    check(GuildExpeditionService.startExpedition(dao, 13, "Guild13", 9003, 400L) == 0L,
+        "duplicate active stage returns 0L");
+    long otherStage = GuildExpeditionService.startExpedition(dao, 13, "Guild13", 9004, 400L);
+    check(otherStage > 0L && otherStage != first, "different stage allowed concurrently");
+    check(GuildExpeditionService.recordBossDamage(dao, first, 721, "Lead721", 400L) == 0L, "defeat first");
+    check(GuildExpeditionService.startExpedition(dao, 13, "Guild13", 9003, 400L) == 0L,
+        "unsettled defeated run still blocks restart");
+    GuildExpeditionService.settleAndDistributeDiamonds(dao, first, 50L, 721);
+    long restarted = GuildExpeditionService.startExpedition(dao, 13, "Guild13", 9003, 400L);
+    check(restarted > first, "settled stage can be restarted");
+  }
+
+  private static void verifyExpeditionOfficerAuthorityOnSettlement(P12WaveStateDao dao) throws Exception {
+    long run1 = GuildExpeditionService.startExpedition(dao, 14, "Guild14", 9005, 500L);
+    check(GuildExpeditionService.recordBossDamage(dao, run1, 733, "Member733", 500L) == 0L, "defeat run1");
+    expectReject(() -> GuildExpeditionService.settleAndDistributeDiamonds(dao, run1, 80L, 0),
+        "non-positive actor rejected");
+    expectReject(() -> GuildExpeditionService.settleAndDistributeDiamonds(dao, run1, 80L, 733),
+        "regular MEMBER rejected");
+    expectReject(() -> GuildExpeditionService.settleAndDistributeDiamonds(dao, run1, 80L, 734),
+        "other-guild MASTER rejected");
+    var masterSplit = GuildExpeditionService.settleAndDistributeDiamonds(dao, run1, 80L, 731);
+    check(masterSplit.shares().size() == 1 && masterSplit.shares().get(0).diamonds() == 80L,
+        "MASTER settles run1");
+
+    long run2 = GuildExpeditionService.startExpedition(dao, 14, "Guild14", 9006, 500L);
+    check(GuildExpeditionService.recordBossDamage(dao, run2, 733, "Member733", 500L) == 0L, "defeat run2");
+    var managerSplit = GuildExpeditionService.settleAndDistributeDiamonds(dao, run2, 60L, 732);
+    check(managerSplit.shares().size() == 1 && managerSplit.shares().get(0).diamonds() == 60L,
+        "MANAGER settles run2");
+    check(queryLong(dao, "SELECT dia FROM game_character WHERE id=733") == 140L, "733 received both pools");
   }
 
   private static long readExpeditionTotalPoint(P12WaveStateDao dao, int characterId) {
