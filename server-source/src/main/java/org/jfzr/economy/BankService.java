@@ -194,13 +194,19 @@ public final class BankService {
             throw new IllegalArgumentException("Deposit count exceeds stack");
           }
 
-          if (db.solo().enabled() && UnifiedGameLedgerRepository.enabled()) {
-            requireBankablePity(connection, bagBefore.id());
-          }
+          requireBankablePity(connection, bagBefore.id());
           BankItem existing = findSlot(connection, owner, toCategory, toPage, toSlot);
           BankItem afterBank =
               depositIntoSlot(
-                  connection, owner, toCategory, toPage, toSlot, count, existing, deposit);
+                  connection,
+                  characterId,
+                  owner,
+                  toCategory,
+                  toPage,
+                  toSlot,
+                  count,
+                  existing,
+                  deposit);
           FeatureDb.InvRow bagAfter = debitBag(connection, characterId, count, bagBefore);
           return new DepositResult(bagBefore, bagAfter, existing, afterBank);
         });
