@@ -18,9 +18,14 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import org.jfzr.admin.SqliteWriteBatchEngine;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.InventoryDao;
+import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
@@ -32,9 +37,13 @@ import org.jfzr.util.SlotKey;
 
 public final class P12PuzzleEventRegression {
   private static final String EVENT_ID = "EVT_SPRING_PUZZLE";
+  private static final String FAKE_EVENT_ID = "FAKE_EVT";
   private static final String PUZZLE_ITEM_ID = "Event_Puzzle_Piece";
+  private static final String NON_PUZZLE_ITEM_ID = "Common_HP_Potion";
   private static final int ACTOR_ID = 9101;
   private static final int ROLLBACK_ACTOR_ID = 9102;
+  private static final int SECURITY_ACTOR_ID = 9103;
+  private static final int RACE_ACTOR_ID = 9104;
   private static int assertions;
 
   private record DecodedPuzzleInfo(
@@ -48,6 +57,9 @@ public final class P12PuzzleEventRegression {
     try {
       long savedMicros = runPrimaryLifecycle(dbPath);
       verifyReloginPersistence(dbPath, savedMicros);
+      verifySecurityAndBoundaryRejections(dbPath);
+      verifyConcurrencyIdempotency(dbPath);
+      verifyExpiredWindowRejection(dbPath);
       verifyAtomicRollbacks(dbPath);
       verifyMalformedRejection(dbPath);
       System.out.println("{\"p12PuzzleAssertions\":" + assertions + ",\"status\":\"PASS\"}");
@@ -63,6 +75,7 @@ public final class P12PuzzleEventRegression {
     try (Database database = new Database(dbPath.toString())) {
       try {
         seedInventorySchema(database);
+        configureEventWindow(database, EVENT_ID, true, -60_000L, 60_000L);
         Session session = makeSession(ACTOR_ID, 5101, "PuzzleHero");
         verifyReadOnlyQueryBeforeAnyWrite(database, session);
         seedItem(database, ACTOR_ID, 0, PUZZLE_ITEM_ID, 12);
@@ -194,11 +207,196 @@ public final class P12PuzzleEventRegression {
         check(
             itemCount(reopened, ACTOR_ID, P12PuzzleEventService.COMPLETE_REWARD_ITEM_ID) == 1,
             "relogin completion reward still 1");
+        verifyBoardTwoUnlockedAfterBoardOneComplete(reopened, reloginSession);
         verifyZeroBatchErrors(reopened);
       } finally {
         P12WaveRouter.shutdownBatchEngine(reopened);
       }
     }
+  }
+
+  private static void verifyBoardTwoUnlockedAfterBoardOneComplete(
+      Database database, Session session) throws Exception {
+    Map<String, Object> board2Use = usePuzzle(database, session, EVENT_ID, 2, PUZZLE_ITEM_ID);
+    check(asInt(board2Use.get("Result")) == 0, "board 2 unlocked after board 1 completed");
+    check(asInt(board2Use.get("BoardNumber")) == 2, "0xFC22 BoardNumber=2");
+    check(itemCount(database, ACTOR_ID, PUZZLE_ITEM_ID) == 2, "board 2 consumed 1 puzzle item");
+  }
+
+  private static void verifySecurityAndBoundaryRejections(Path dbPath) throws Exception {
+    try (Database database = new Database(dbPath.toString())) {
+      try {
+        Session attacker = makeSession(SECURITY_ACTOR_ID, 5303, "SecurityTester");
+        seedItem(database, SECURITY_ACTOR_ID, 0, NON_PUZZLE_ITEM_ID, 5);
+        seedItem(database, SECURITY_ACTOR_ID, 1, PUZZLE_ITEM_ID, 5);
+
+        // 1. Non-whitelisted consumable item rejected with zero inventory/board mutation.
+        Map<String, Object> badItem =
+            usePuzzle(database, attacker, EVENT_ID, 1, NON_PUZZLE_ITEM_ID);
+        check(asInt(badItem.get("Result")) == 1, "non-whitelisted itemId rejected");
+        check(
+            itemCount(database, SECURITY_ACTOR_ID, NON_PUZZLE_ITEM_ID) == 5,
+            "non-whitelisted item count unchanged");
+        check(
+            readBoardRowCount(database, SECURITY_ACTOR_ID) == 0,
+            "non-whitelisted item must not create board row");
+
+        // 2. Unregistered eventId rejected on both 0xF069 and 0xFC22 with zero board rows.
+        Packet fakeInfo =
+            dispatchSingle(
+                database,
+                attacker,
+                P12EventSessionService.OP_EVENT_PUZZLE_INFO,
+                RoleListBuilder.wstr(FAKE_EVENT_ID));
+        check(decodePuzzleEventInfo(fakeInfo.body()).result() == 1, "unregistered 0xF069 rejected");
+        Map<String, Object> fakeUse =
+            usePuzzle(database, attacker, FAKE_EVENT_ID, 1, PUZZLE_ITEM_ID);
+        check(asInt(fakeUse.get("Result")) == 1, "unregistered eventId 0xFC22 rejected");
+        check(
+            itemCount(database, SECURITY_ACTOR_ID, PUZZLE_ITEM_ID) == 5,
+            "unregistered eventId must not deduct puzzle item");
+        check(
+            readBoardRowCount(database, SECURITY_ACTOR_ID) == 0,
+            "unregistered eventId must not create board row");
+
+        // 3. Out-of-range boardNumber (0, MAX+1, 99999) and skipping incomplete board 1 rejected.
+        int[] invalidBoards = {0, P12PuzzleEventService.MAX_BOARD_NUMBER + 1, 99999, 2};
+        for (int boardNum : invalidBoards) {
+          Map<String, Object> badBoard =
+              usePuzzle(database, attacker, EVENT_ID, boardNum, PUZZLE_ITEM_ID);
+          check(
+              asInt(badBoard.get("Result")) == 1,
+              "invalid/skipped boardNumber=" + boardNum + " rejected");
+        }
+        check(
+            itemCount(database, SECURITY_ACTOR_ID, PUZZLE_ITEM_ID) == 5,
+            "invalid/skipped boardNumber must not deduct puzzle item");
+        check(
+            readBoardRowCount(database, SECURITY_ACTOR_ID) == 0,
+            "invalid/skipped boardNumber must not create board row");
+
+        // Partially progress board 1 (1/9) and verify board 2 is still rejected.
+        Map<String, Object> board1Step1 = usePuzzle(database, attacker, EVENT_ID, 1, PUZZLE_ITEM_ID);
+        check(asInt(board1Step1.get("Result")) == 0, "board 1 first piece succeeds");
+        Map<String, Object> skipIncomplete =
+            usePuzzle(database, attacker, EVENT_ID, 2, PUZZLE_ITEM_ID);
+        check(asInt(skipIncomplete.get("Result")) == 1, "board 2 rejected while board 1 incomplete");
+        check(
+            itemCount(database, SECURITY_ACTOR_ID, PUZZLE_ITEM_ID) == 4,
+            "rejected board 2 skip must not deduct puzzle item");
+        check(
+            readBoardRowCount(database, SECURITY_ACTOR_ID) == 1,
+            "rejected board 2 skip must not create board 2 row");
+        verifyZeroBatchErrors(database);
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(database);
+      }
+    }
+  }
+
+  private static void verifyConcurrencyIdempotency(Path dbPath) throws Exception {
+    try (Database database = new Database(dbPath.toString())) {
+      ExecutorService pool = Executors.newFixedThreadPool(6);
+      try {
+        // A. Concurrent submission with only 1 puzzle item left -> exactly 1 thread succeeds.
+        Session raceActor = makeSession(RACE_ACTOR_ID, 5404, "RaceTester");
+        seedItem(database, RACE_ACTOR_ID, 0, PUZZLE_ITEM_ID, 1);
+        int singleItemWins = runConcurrentUse(database, pool, raceActor, EVENT_ID, 1, 6);
+        check(singleItemWins == 1, "concurrent last-item submit succeeds once, got " + singleItemWins);
+        check(itemCount(database, RACE_ACTOR_ID, PUZZLE_ITEM_ID) == 0, "last puzzle item deducted once");
+        check(
+            itemCount(database, RACE_ACTOR_ID, P12PuzzleEventService.PIECE_REWARD_ITEM_ID) == 1,
+            "piece reward granted once under concurrency");
+
+        // B. Bring board 1 to 8/9 lit pieces, give 5 items, and submit 6 concurrent completion calls.
+        seedItem(database, RACE_ACTOR_ID, 0, PUZZLE_ITEM_ID, 12);
+        for (int i = 0; i < P12PuzzleEventService.PIECE_COUNT - 2; i++) {
+          Map<String, Object> reply = usePuzzle(database, raceActor, EVENT_ID, 1, PUZZLE_ITEM_ID);
+          check(asInt(reply.get("Result")) == 0, "setup piece " + (i + 2) + " succeeds");
+        }
+        int completionWins = runConcurrentUse(database, pool, raceActor, EVENT_ID, 1, 6);
+        check(
+            completionWins == 1,
+            "concurrent board completion succeeds once, got " + completionWins);
+        check(
+            itemCount(database, RACE_ACTOR_ID, P12PuzzleEventService.COMPLETE_REWARD_ITEM_ID) == 1,
+            "completion reward granted strictly once under concurrency");
+        check(
+            itemCount(database, RACE_ACTOR_ID, PUZZLE_ITEM_ID) == 4,
+            "concurrent completion consumes exactly 1 final item");
+        verifyZeroBatchErrors(database);
+      } finally {
+        pool.shutdownNow();
+        P12WaveRouter.shutdownBatchEngine(database);
+      }
+    }
+  }
+
+  private static int runConcurrentUse(
+      Database database,
+      ExecutorService pool,
+      Session actor,
+      String eventId,
+      int boardNumber,
+      int threads)
+      throws Exception {
+    CountDownLatch ready = new CountDownLatch(threads);
+    CountDownLatch start = new CountDownLatch(1);
+    List<Future<Boolean>> futures = new ArrayList<>(threads);
+    for (int i = 0; i < threads; i++) {
+      futures.add(
+          pool.submit(
+              () -> {
+                ready.countDown();
+                start.await();
+                Map<String, Object> reply =
+                    usePuzzle(database, actor, eventId, boardNumber, PUZZLE_ITEM_ID);
+                return asInt(reply.get("Result")) == 0;
+              }));
+    }
+    ready.await();
+    start.countDown();
+    int successes = 0;
+    for (Future<Boolean> future : futures) {
+      if (future.get()) {
+        successes++;
+      }
+    }
+    return successes;
+  }
+
+  private static void verifyExpiredWindowRejection(Path dbPath) throws Exception {
+    try (Database database = new Database(dbPath.toString())) {
+      try {
+        Session actor = makeSession(ACTOR_ID, 5101, "PuzzleHero");
+        int itemsBefore = itemCount(database, ACTOR_ID, PUZZLE_ITEM_ID);
+        configureEventWindow(database, EVENT_ID, true, -120_000L, -60_000L);
+        Packet expiredInfo =
+            dispatchSingle(
+                database,
+                actor,
+                P12EventSessionService.OP_EVENT_PUZZLE_INFO,
+                RoleListBuilder.wstr(EVENT_ID));
+        check(decodePuzzleEventInfo(expiredInfo.body()).result() == 1, "expired 0xF069 rejected");
+        Map<String, Object> expiredUse = usePuzzle(database, actor, EVENT_ID, 2, PUZZLE_ITEM_ID);
+        check(asInt(expiredUse.get("Result")) == 1, "expired 0xFC22 rejected");
+        check(
+            itemCount(database, ACTOR_ID, PUZZLE_ITEM_ID) == itemsBefore,
+            "expired window must not deduct puzzle item");
+        configureEventWindow(database, EVENT_ID, true, -60_000L, 60_000L);
+        verifyZeroBatchErrors(database);
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(database);
+      }
+    }
+  }
+
+  private static void configureEventWindow(
+      Database database, String eventKey, boolean enabled, long startOffsetMs, long endOffsetMs) {
+    long now = System.currentTimeMillis();
+    P12WaveStateDao dao = new P12WaveStateDao(database, P12WaveRouter.batchEngineFor(database));
+    P12EventConfigStore.configureWindow(
+        dao, eventKey, enabled, now + startOffsetMs, now + endOffsetMs);
   }
 
   private static void verifyAtomicRollbacks(Path dbPath) throws Exception {
