@@ -6,12 +6,16 @@
 
 package org.jfzr.feature.zenith;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
 public final class TimeTravelBlackboxService {
+  public static final int DEFAULT_MAX_SESSIONS = 256;
+
   public record TickFrame(
       long tick,
       double playerX,
@@ -22,6 +26,56 @@ public final class TimeTravelBlackboxService {
       long stateHash) {}
 
   public record GhostTape(String sessionId, long startTick, long endTick, List<TickFrame> frames) {}
+
+  public static final class ReadOnlyReplay {
+    private final String sessionId;
+    private final List<TickFrame> frames;
+    private final long digest;
+
+    ReadOnlyReplay(String sessionId, List<TickFrame> frames) {
+      this.sessionId = sessionId;
+      this.frames = List.copyOf(frames);
+      this.digest = computeDigest(this.frames);
+    }
+
+    public String sessionId() {
+      return sessionId;
+    }
+
+    public int size() {
+      return frames.size();
+    }
+
+    public long digest() {
+      return digest;
+    }
+
+    public List<TickFrame> frames() {
+      return frames;
+    }
+
+    public TickFrame frameAt(int index) {
+      return frames.get(index);
+    }
+
+    public TickFrame frameAtOrBefore(long targetTick) {
+      int lo = 0;
+      int hi = frames.size();
+      while (lo < hi) {
+        int mid = (lo + hi) >>> 1;
+        if (frames.get(mid).tick() <= targetTick) {
+          lo = mid + 1;
+        } else {
+          hi = mid;
+        }
+      }
+      int found = lo - 1;
+      if (found < 0) {
+        throw new IllegalArgumentException("No frame at or before tick " + targetTick);
+      }
+      return frames.get(found);
+    }
+  }
 
   private static final class RingLog {
     final TickFrame[] slots;
@@ -85,14 +139,45 @@ public final class TimeTravelBlackboxService {
   }
 
   private final int maxFramesPerSession;
+  private final int maxSessions;
   private final Map<String, RingLog> logs = new ConcurrentHashMap<>();
+  private final Deque<String> sessionOrder = new ArrayDeque<>();
+  private final Object capacityLock = new Object();
 
   public TimeTravelBlackboxService(int maxFramesPerSession) {
+    this(maxFramesPerSession, DEFAULT_MAX_SESSIONS);
+  }
+
+  public TimeTravelBlackboxService(int maxFramesPerSession, int maxSessions) {
     this.maxFramesPerSession = Math.max(16, Math.min(3600, maxFramesPerSession));
+    this.maxSessions = Math.max(1, Math.min(4096, maxSessions));
+  }
+
+  public int maxFramesPerSession() {
+    return maxFramesPerSession;
+  }
+
+  public int maxSessions() {
+    return maxSessions;
+  }
+
+  public int sessionCount() {
+    return logs.size();
+  }
+
+  public int frameCount(String sessionId) {
+    RingLog log = require(sessionId);
+    synchronized (log) {
+      return log.size;
+    }
   }
 
   public void record(String sessionId, TickFrame frame) {
-    RingLog log = logs.computeIfAbsent(sessionId, k -> new RingLog(maxFramesPerSession));
+    validateSessionId(sessionId);
+    if (frame == null) {
+      throw new IllegalArgumentException("TickFrame must not be null");
+    }
+    RingLog log = getOrCreateLog(sessionId);
     synchronized (log) {
       log.append(frame);
     }
@@ -107,6 +192,7 @@ public final class TimeTravelBlackboxService {
 
   public GhostTape forkCounterfactual(
       String sourceSessionId, String branchSessionId, long forkTick) {
+    validateSessionId(branchSessionId);
     RingLog src = require(sourceSessionId);
     List<TickFrame> prefix;
     synchronized (src) {
@@ -117,9 +203,7 @@ public final class TimeTravelBlackboxService {
     }
     RingLog branch = new RingLog(maxFramesPerSession);
     prefix.forEach(branch::append);
-    if (logs.putIfAbsent(branchSessionId, branch) != null) {
-      throw new IllegalArgumentException("Choose a fresh practice branch name");
-    }
+    registerBranch(branchSessionId, branch, sourceSessionId);
     return new GhostTape(
         branchSessionId, prefix.getFirst().tick(), prefix.getLast().tick(), List.copyOf(prefix));
   }
@@ -134,13 +218,104 @@ public final class TimeTravelBlackboxService {
     }
   }
 
+  public ReadOnlyReplay openReadOnlyReplay(String sessionId) {
+    GhostTape tape = exportGhostTape(sessionId);
+    return new ReadOnlyReplay(tape.sessionId(), tape.frames());
+  }
+
+  public static boolean verifyTapeConsistency(GhostTape tape) {
+    if (tape == null || tape.frames() == null) {
+      return false;
+    }
+    List<TickFrame> frames = tape.frames();
+    if (frames.isEmpty()) {
+      return tape.startTick() == 0L && tape.endTick() == 0L;
+    }
+    if (tape.startTick() != frames.getFirst().tick() || tape.endTick() != frames.getLast().tick()) {
+      return false;
+    }
+    for (int i = 1; i < frames.size(); i++) {
+      if (frames.get(i).tick() <= frames.get(i - 1).tick()) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  public static long computeDigest(List<TickFrame> frames) {
+    long h = 0x9E3779B97F4A7C15L;
+    for (TickFrame f : frames) {
+      h = Long.rotateLeft(h ^ f.tick(), 13) * 0xBF58476D1CE4E5B9L;
+      h ^= Double.doubleToLongBits(f.playerX()) ^ Double.doubleToLongBits(f.playerZ());
+      h = Long.rotateLeft(h ^ (((long) f.playerHp() << 32) | (f.bossHp() & 0xFFFFFFFFL)), 7);
+      h ^= ((long) f.inputWord() << 17) ^ f.stateHash();
+    }
+    return h;
+  }
+
   /** 固定匿名双席、独立离线所有者。没有接受正式房间、外部状态、账号或存档的构造路径。 */
   public org.jfzr.pvp.arena.PracticeTimebox openLocalPractice() {
     return new org.jfzr.pvp.arena.PracticeTimebox();
   }
 
   public boolean closePractice(String sessionId) {
-    return logs.remove(sessionId) != null;
+    synchronized (capacityLock) {
+      sessionOrder.remove(sessionId);
+      return logs.remove(sessionId) != null;
+    }
+  }
+
+  private RingLog getOrCreateLog(String sessionId) {
+    RingLog existing = logs.get(sessionId);
+    if (existing != null) {
+      return existing;
+    }
+    synchronized (capacityLock) {
+      RingLog again = logs.get(sessionId);
+      if (again != null) {
+        return again;
+      }
+      evictOldestIfFull(null);
+      RingLog created = new RingLog(maxFramesPerSession);
+      logs.put(sessionId, created);
+      sessionOrder.addLast(sessionId);
+      return created;
+    }
+  }
+
+  private void registerBranch(String branchSessionId, RingLog branch, String protectedSessionId) {
+    synchronized (capacityLock) {
+      if (logs.containsKey(branchSessionId)) {
+        throw new IllegalArgumentException("Choose a fresh practice branch name");
+      }
+      evictOldestIfFull(protectedSessionId);
+      logs.put(branchSessionId, branch);
+      sessionOrder.addLast(branchSessionId);
+    }
+  }
+
+  private void evictOldestIfFull(String protectedSessionId) {
+    while (logs.size() >= maxSessions && !sessionOrder.isEmpty()) {
+      String candidate = sessionOrder.pollFirst();
+      if (candidate == null) {
+        break;
+      }
+      if (candidate.equals(protectedSessionId)) {
+        if (sessionOrder.isEmpty()) {
+          sessionOrder.addLast(candidate);
+          throw new IllegalStateException("Blackbox session capacity reached");
+        }
+        sessionOrder.addLast(candidate);
+        continue;
+      }
+      logs.remove(candidate);
+    }
+  }
+
+  private static void validateSessionId(String sessionId) {
+    if (sessionId == null || sessionId.isBlank()) {
+      throw new IllegalArgumentException("Blackbox sessionId must not be blank");
+    }
   }
 
   private RingLog require(String sessionId) {
