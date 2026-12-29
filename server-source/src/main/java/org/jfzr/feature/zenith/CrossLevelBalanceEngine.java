@@ -175,7 +175,7 @@ public final class CrossLevelBalanceEngine {
     double atkSpdRatio = safeRatio(dst.attackSpeed(), src.attackSpeed(), 0.50, 2.00);
     double moveSpdRatio = safeRatio(dst.moveSpeed(), src.moveSpeed(), 0.50, 2.00);
     double weight = Math.clamp(1.0 / Math.sqrt(Math.max(0.25, atkRatio)), 0.35, 1.50);
-    long levelDiff = Math.abs((long) originalLevel - (long) anchorLevel);
+    long levelDiff = Math.abs((long) src.level() - (long) dst.level());
     boolean dropProtected = levelDiff >= 5L;
     return new ScaledCombatStats(
         characterId,

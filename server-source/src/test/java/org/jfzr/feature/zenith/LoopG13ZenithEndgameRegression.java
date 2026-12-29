@@ -25,6 +25,15 @@ public final class LoopG13ZenithEndgameRegression {
     }
   }
 
+  private static void checkThrowsIae(Runnable action, String msg) {
+    try {
+      action.run();
+    } catch (IllegalArgumentException expected) {
+      return;
+    }
+    throw new AssertionError("FAIL: " + msg);
+  }
+
   public static void main(String[] args) throws Exception {
     Path tmpDir = Files.createTempDirectory("loop-g13-reg-");
     try {
@@ -304,6 +313,13 @@ public final class LoopG13ZenithEndgameRegression {
     check(scaled.attackSpeed() <= 2.0 && scaled.attackSpeed() >= 0.5, "Attack speed ratio clamped");
     check(scaled.moveSpeed() <= 2.0 && scaled.moveSpeed() >= 0.5, "Move speed ratio clamped");
     check(scaled.contributionWeight() >= 0.35 && scaled.contributionWeight() <= 1.50, "Weight bounded");
+
+    // Both Lv1 and Lv10 clamp to MIN_LEVEL (15): 1.0x scaling must not enable drop protection
+    var clampedSame = engine.scaleMember(78L, 1, 10, 100.0, 50.0, 1000.0, 500.0, 50.0, 1.0, 1.0);
+    check(clampedSame.anchorLevel() == CrossLevelBalanceEngine.MIN_LEVEL,
+        "Lv10 anchor clamped to MIN_LEVEL");
+    check(!clampedSame.dropProtected(),
+        "Lv1->Lv10 double-clamped to Lv15 must not enable drop protection");
   }
 
   private static void testStyleDirectorDecayAndCaps() {
@@ -333,6 +349,26 @@ public final class LoopG13ZenithEndgameRegression {
     var hit = style.applyDamagePenalty(capped, 25.0);
     check(hit.score() == 75.0 && hit.rank() == StyleDirectorEngine.StyleRank.S,
         "Damage penalty deducts and re-ranks");
+
+    // Null elements inside recentSkillIds must not NPE
+    var withNulls = style.evaluateStyle(Arrays.asList(1, null, 2), 0, 0, 0);
+    check(Double.isFinite(withNulls.score()) && withNulls.distinctSkills() == 2,
+        "Skill list containing null skips null without NPE and yields finite score");
+    var allNulls = style.evaluateStyle(Arrays.asList(null, null), 5, 5, 5);
+    check(allNulls.score() == 0.0 && allNulls.rank() == StyleDirectorEngine.StyleRank.D
+        && allNulls.distinctSkills() == 0, "All-null skill list safely returns D/0");
+
+    // SDF distance rejects null hazard, NaN/Inf coordinates, and negative radii
+    var validCircle = new StyleDirectorEngine.TelegraphHazard(
+        StyleDirectorEngine.SdfShape.CIRCLE, 0.0, 0.0, 1.0, 0.0, 5.0, 0.0, 0.0);
+    checkThrowsIae(() -> style.evaluateSdfDistance(validCircle, Double.NaN, 0.0),
+        "evaluateSdfDistance must reject NaN coordinates");
+    checkThrowsIae(() -> style.evaluateSdfDistance(null, 0.0, 0.0),
+        "evaluateSdfDistance must reject null hazard");
+    var negRadius = new StyleDirectorEngine.TelegraphHazard(
+        StyleDirectorEngine.SdfShape.CIRCLE, 0.0, 0.0, 1.0, 0.0, -1.0, 0.0, 0.0);
+    checkThrowsIae(() -> style.evaluateSdfDistance(negRadius, 0.0, 0.0),
+        "evaluateSdfDistance must reject negative outerRadius");
   }
 
   private static void testBlackboxCapacityAndReadOnlyReplay() {
@@ -374,6 +410,28 @@ public final class LoopG13ZenithEndgameRegression {
         new TimeTravelBlackboxService.TickFrame(5L, 0, 0, 1, 1, 0, 0)));
     check(!TimeTravelBlackboxService.verifyTapeConsistency(badTape),
         "Non-monotonic tape rejected by verifyTapeConsistency");
+
+    // Tape containing null elements returns false instead of throwing NPE
+    var nullElemTape = new TimeTravelBlackboxService.GhostTape("null-elem", 1L, 3L, Arrays.asList(
+        new TimeTravelBlackboxService.TickFrame(1L, 0, 0, 1, 1, 0, 0),
+        null,
+        new TimeTravelBlackboxService.TickFrame(3L, 0, 0, 1, 1, 0, 0)));
+    check(!TimeTravelBlackboxService.verifyTapeConsistency(nullElemTape),
+        "Tape containing null frame must return false without NPE");
+
+    // record rejects NaN/Infinity coordinates and negative HP, while allowing 0 HP and negative finite coords
+    checkThrowsIae(() -> bb.record("s2",
+        new TimeTravelBlackboxService.TickFrame(2L, Double.NaN, 0.0, 100, 100, 0, 0L)),
+        "record must reject NaN coordinates");
+    checkThrowsIae(() -> bb.record("s2",
+        new TimeTravelBlackboxService.TickFrame(2L, 0.0, Double.POSITIVE_INFINITY, 100, 100, 0, 0L)),
+        "record must reject Infinity coordinates");
+    checkThrowsIae(() -> bb.record("s2",
+        new TimeTravelBlackboxService.TickFrame(2L, 0.0, 0.0, -1, 100, 0, 0L)),
+        "record must reject negative HP");
+
+    bb.record("s2", new TimeTravelBlackboxService.TickFrame(2L, -12.5, -3.25, 0, 0, 0, 0L));
+    check(bb.frameCount("s2") == 2, "record allows 0 HP and valid negative coordinates");
   }
 
   private static long queryLong(Database db, String sql) throws Exception {
