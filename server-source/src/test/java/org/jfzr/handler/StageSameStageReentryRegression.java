@@ -1,0 +1,535 @@
+// 【模块职责】无头验证普通副本同关重入与难度切换的运行态重置、扇区代次刷新及 Boss 门禁阻断。
+// 【上游入口与下游输出】通过 EmbeddedChannel 驱动真实 StageLifecycleRouter 与 StageSectorRouter；使用独立临时 SQLite 与最小 XML。
+// 【线程模型与不变量】主线程在 EmbeddedChannel 事件循环内顺序执行；不触碰正式数据库或外部私有资源目录。
+// 【安全修改指南（供人类与轻量 AI 阅读）】保持 4 组边界用例完整，覆盖低难切高难、踏门阻断、同难起始扇区重入与常规/主城路径。
+package org.jfzr.handler;
+
+import io.netty.buffer.ByteBuf;
+import io.netty.channel.embedded.EmbeddedChannel;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.Statement;
+import java.util.Comparator;
+import java.util.List;
+import org.jfzr.balance.SoloBalance;
+import org.jfzr.config.ServerConfig;
+import org.jfzr.data.Database;
+import org.jfzr.data.dao.StageInfoDao;
+import org.jfzr.game.GameContext;
+import org.jfzr.protocol.FrameCodec;
+import org.jfzr.protocol.ItemHash;
+import org.jfzr.protocol.NpcClassifier;
+import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketWriter;
+import org.jfzr.protocol.RoleListBuilder;
+import org.jfzr.protocol.StageCombatState;
+import org.jfzr.protocol.WaveSpawner;
+import org.jfzr.session.Session;
+import org.jfzr.session.Stage;
+import org.jfzr.world.stage.StageWaveRuntime;
+
+public final class StageSameStageReentryRegression {
+  private static final String VILLAGE = "Ep01Village01";
+  private static final String STAGE = "ReentryStage01";
+  private static final String START_SECTOR = "Sector01";
+  private static final String BOSS_SECTOR = "Sector02";
+  private static final String BOSS_GATE = "WarpGate01";
+  private static final int DIFF_NORMAL = 1;
+  private static final int DIFF_CHALLENGE = 2;
+
+  private StageSameStageReentryRegression() {}
+
+  public static void main(String[] args) throws Exception {
+    System.setProperty("jfzr.replay.legacyFallback", "false");
+    Path root = Files.createTempDirectory("same-stage-reentry-");
+    Path resources = root.resolve("res");
+    Path dbPath = root.resolve("test.db");
+    EmbeddedChannel channel = new EmbeddedChannel();
+    GameContext ctx = null;
+    Database db = null;
+    try {
+      writeMinimalResources(resources);
+      db = new Database(dbPath.toString(), SoloBalance.VANILLA);
+      seedMinimalDb(db);
+      ServerConfig config = buildConfig(dbPath, resources.toString());
+      NpcClassifier.bindSources(resources.toString(), db);
+      WaveSpawner.bindResourceRoot(resources.toString());
+      ctx = constructContext(config, db);
+      GameHandler handler = new GameHandler(ctx);
+      Session session = createSession(ctx, channel);
+
+      verifyLowToHighDifficultyReentryAndBossGateBlock(ctx, handler, session, channel, db);
+      verifySameDifficultyStartingSectorReentry(ctx, handler, session, channel);
+      verifyNormalRestartAndVillagePaths(ctx, handler, session, channel);
+      System.out.println("PASS StageSameStageReentryRegression all 4 scenarios verified");
+    } finally {
+      channel.finishAndReleaseAll();
+      if (ctx != null) {
+        ctx.close();
+      } else if (db != null) {
+        db.close();
+      }
+      deleteRecursively(root);
+    }
+  }
+
+  private static void verifyLowToHighDifficultyReentryAndBossGateBlock(
+      GameContext ctx, GameHandler handler, Session session, EmbeddedChannel channel, Database db)
+      throws Exception {
+    // Enter stage at low difficulty from village first.
+    session.villageEntry(true);
+    session.currentStage(VILLAGE);
+    dispatch(handler, session, channel, startStage(STAGE, DIFF_NORMAL, true, false));
+    String lowRunId = session.dungeonRunId();
+    require(lowRunId != null && !lowRunId.isBlank(), "initial dungeonRunId missing");
+    require(session.dungeonDifficulty() == DIFF_NORMAL, "initial difficulty should be NORMAL");
+
+    // Simulate clearing Sector01 at low difficulty and recording a confirmed transfer + wave binding.
+    StageCombatState combat = session.stageRoom().combat();
+    session.clearedSectors().add(STAGE + "/" + START_SECTOR);
+    session.clearedSectors().add(STAGE + "/" + BOSS_SECTOR);
+    session.stageRoom().waves().bind(session, ctx.stageInfos().catalog(), System.nanoTime());
+    session.pendingSectorName(START_SECTOR);
+    session.stageRoom().transfers().begin(
+        session, START_SECTOR, BOSS_GATE, new StageInfoDao.Destination(STAGE, START_SECTOR, BOSS_GATE));
+    session.pendingSectorTail(null);
+    session.pendingSectorName(null);
+    session.stageRoom().transfers().tailSent(session);
+    session.stageRoom().transfers().actorsLoaded(session);
+    require(session.stageRoom().transfers().confirmedTarget(session) != null, "transfer should be confirmed");
+
+    long genBefore = combat.sectorEntryGeneration();
+    long entriesBefore = countDungeonEntries(db, 1L, STAGE, "CHALLENGE");
+
+    // Scenario 1: In-dungeon same-stage high-difficulty 0xD20F (firstEntry=false, restart=false).
+    dispatch(handler, session, channel, startStage(STAGE, DIFF_CHALLENGE, false, false));
+
+    require(session.clearedSectors().isEmpty(), "clearedSectors must be empty after high-diff re-entry");
+    require(session.dungeonRunId() != null && !lowRunId.equals(session.dungeonRunId()),
+        "dungeonRunId must change after high-diff re-entry");
+    require(session.dungeonDifficulty() == DIFF_CHALLENGE, "dungeonDifficulty must update to CHALLENGE");
+    require(combat.sectorEntryGeneration() > genBefore, "entryGeneration must strictly increment");
+    require(session.stageRoom().transfers().confirmedTarget(session) == null,
+        "transfer history must be reset");
+    require(!session.stageRoom().waves().needsClearCheck(session), "wave runtime must be reset");
+    require(countDungeonEntries(db, 1L, STAGE, "CHALLENGE") == entriesBefore + 1,
+        "recordEntry must record high-difficulty re-entry");
+
+    // Scenario 2: Bind new run wave runtime with an active monster and try to warp to Boss sector.
+    session.stageRoom().waves().bind(session, ctx.stageInfos().catalog(), System.nanoTime());
+    markAliveActor(combat, 9001);
+    StageWaveRuntime.Passage passage =
+        session.stageRoom().waves().passage(session, combat, STAGE, START_SECTOR);
+    require(passage != StageWaveRuntime.Passage.READY,
+        "uncleared starting sector must block passage, got " + passage);
+
+    dispatch(handler, session, channel, changeSector(BOSS_GATE));
+    require(START_SECTOR.equals(session.combatSector()),
+        "player must remain in Sector01 when attempting to skip to Boss");
+    require(session.pendingSectorName() == null, "pendingSectorName must remain null when blocked");
+    require(session.pendingReopenGate() == null, "pendingReopenGate must not be set for uncleared Boss");
+  }
+
+  private static void verifySameDifficultyStartingSectorReentry(
+      GameContext ctx, GameHandler handler, Session session, EmbeddedChannel channel)
+      throws Exception {
+    // Scenario 3: Already in Sector01 with cleared=true and settlementDone=true; re-enter same stage & difficulty.
+    StageCombatState combat = session.stageRoom().combat();
+    require(START_SECTOR.equals(session.combatSector()), "precondition: must be in starting sector");
+    setSectorCleared(combat, true);
+    markSettlementDone(combat, channel);
+    session.clearedSectors().add(STAGE + "/" + START_SECTOR);
+    require(isSectorCleared(combat), "precondition: cleared should be true");
+    require(combat.settlementDone(), "precondition: settlementDone should be true");
+
+    String runBefore = session.dungeonRunId();
+    long genBefore = combat.sectorEntryGeneration();
+    int diffBefore = session.dungeonDifficulty();
+
+    dispatch(handler, session, channel, startStage(STAGE, diffBefore, false, false));
+
+    require(!isSectorCleared(combat), "cleared must be false after same-difficulty re-entry");
+    require(!combat.settlementDone(), "settlementDone must be false after same-difficulty re-entry");
+    require(combat.sectorEntryGeneration() > genBefore, "entryGeneration must strictly increment");
+    require(session.clearedSectors().isEmpty(), "clearedSectors must be empty");
+    require(session.dungeonRunId() != null && !runBefore.equals(session.dungeonRunId()),
+        "dungeonRunId must change on same-difficulty re-entry");
+
+    // Verify new run can bind waves and spawn the first wave cleanly via 0x59CB.
+    setField(combat, "playerSerial", session.playerSerial());
+    session.stageRoom().waves().bind(session, ctx.stageInfos().catalog(), System.nanoTime());
+    require(session.stageRoom().waves().needsClearCheck(session),
+        "new run wave runtime must bind cleanly for first wave");
+    int spawnedBefore = combat.waveSpawnedCount();
+    dispatch(handler, session, channel,
+        nativePacket(0x59CB, new PacketWriter().u32(0).u32(0).toByteArray()));
+    require(combat.waveSpawnedCount() > spawnedBefore,
+        "new run first wave must spawn cleanly after same-difficulty re-entry");
+  }
+
+  private static void verifyNormalRestartAndVillagePaths(
+      GameContext ctx, GameHandler handler, Session session, EmbeddedChannel channel) {
+    StageCombatState combat = session.stageRoom().combat();
+
+    // Scenario 4a: Standard restart=true inside dungeon.
+    session.clearedSectors().add(STAGE + "/" + START_SECTOR);
+    String runBeforeRestart = session.dungeonRunId();
+    long genBeforeRestart = combat.sectorEntryGeneration();
+    dispatch(handler, session, channel, startStage(STAGE, DIFF_NORMAL, false, true));
+    require(session.clearedSectors().isEmpty(), "restart=true must clear clearedSectors");
+    require(!runBeforeRestart.equals(session.dungeonRunId()), "restart=true must rotate dungeonRunId");
+    require(combat.sectorEntryGeneration() > genBeforeRestart, "restart=true must increment entryGeneration");
+
+    // Scenario 4b: Village -> Village 0xD20F preserves village behavior without dungeon run side effects.
+    session.villageEntry(true);
+    session.currentStage(VILLAGE);
+    session.sectorResetStage(VILLAGE);
+    session.dungeonRunId(null);
+    long genVillageBefore = combat.sectorEntryGeneration();
+    dispatch(handler, session, channel, startStage(VILLAGE, DIFF_NORMAL, false, false));
+    require(session.villageEntry(), "village entry must keep villageEntry=true");
+    require(session.dungeonRunId() == null, "village re-entry must not assign dungeonRunId");
+    require(combat.sectorEntryGeneration() == genVillageBefore,
+        "same-village re-entry must not force dungeon sector reset");
+
+    // Scenario 4c: Village -> Dungeon firstEntry=true positive path.
+    dispatch(handler, session, channel, startStage(STAGE, DIFF_NORMAL, true, false));
+    require(!session.villageEntry(), "village->dungeon must set villageEntry=false");
+    require(STAGE.equals(session.currentStage()), "village->dungeon must set currentStage");
+    require(START_SECTOR.equals(session.combatSector()), "village->dungeon must enter Sector01");
+    require(session.dungeonRunId() != null && !session.dungeonRunId().isBlank(),
+        "village->dungeon must assign dungeonRunId");
+    require(combat.sectorEntryGeneration() > genVillageBefore,
+        "village->dungeon must increment entryGeneration");
+  }
+
+  private static void dispatch(
+      GameHandler handler, Session session, EmbeddedChannel channel, Packet packet) {
+    channel.eventLoop().execute(() -> handler.onPacket(session, packet));
+    channel.runPendingTasks();
+    for (Object msg = channel.readOutbound(); msg != null; msg = channel.readOutbound()) {
+      if (msg instanceof ByteBuf buf) {
+        buf.release();
+      }
+    }
+  }
+
+  private static Packet startStage(
+      String stageId, int difficulty, boolean firstEntry, boolean restart) {
+    return new Packet(
+        0xD20F,
+        new PacketWriter()
+            .u32(ItemHash.of(stageId))
+            .u32(difficulty)
+            .u8(firstEntry ? 1 : 0)
+            .bytes(RoleListBuilder.wstr(""))
+            .u8(restart ? 1 : 0)
+            .u8(0)
+            .u8(0)
+            .u8(0)
+            .u32(0)
+            .u32(0)
+            .toByteArray());
+  }
+
+  private static Packet changeSector(String gateName) {
+    return new Packet(0xD753, RoleListBuilder.wstr(gateName));
+  }
+
+  private static Packet nativePacket(int opcode, byte[] payload) {
+    byte[] body = java.util.Arrays.copyOf(payload, payload.length + 3);
+    int total = FrameCodec.HEADER_LEN + body.length;
+    int stream = FrameCodec.HASH_NETSTREAM;
+    int crc = crcStep(crcStep(crcStep(crcStep(crcStep(crcStep(0, total), total >>> 8),
+        stream), stream >>> 8), opcode), opcode >>> 8);
+    for (int i = 0; i < body.length - 2; i++) {
+      crc = crcStep(crc, body[i]);
+    }
+    body[body.length - 2] = (byte) (crc >>> 8);
+    body[body.length - 1] = (byte) crc;
+    return new Packet(opcode, body);
+  }
+
+  private static int crcStep(int value, int input) {
+    int c = (value ^ ((input & 255) << 8)) & 0xFFFF;
+    for (int bit = 0; bit < 8; bit++) {
+      c = ((c << 1) ^ ((c & 0x8000) != 0 ? 0x8005 : 0)) & 0xFFFF;
+    }
+    return c;
+  }
+
+  private static Session createSession(GameContext ctx, EmbeddedChannel channel) {
+    Session session = new Session("reentry-test", channel, Stage.GAME);
+    session.account("reentryUser");
+    session.accountId(1L);
+    session.playerSerial(1001);
+    var role = ctx.characters().findById(1L);
+    require(role != null, "seeded test character missing");
+    session.selectCharacter(role);
+    return session;
+  }
+
+  private static void writeMinimalResources(Path resources) throws Exception {
+    Path dbDir = resources.resolve("Common/Database");
+    Files.createDirectories(dbDir.resolve("Stage"));
+    Files.createDirectories(dbDir.resolve("NpcList"));
+    Files.writeString(dbDir.resolve("Stage/ReentryStage01.xml"), stageXml());
+    Files.writeString(dbDir.resolve("Stage/StageDifficultySettings.xml"), difficultyXml());
+    Files.writeString(
+        dbDir.resolve("StageList.xml"),
+        "<allm><StageList><item type=\"resource\" value=\"/Database/Stage/ReentryStage01.xml\"/>"
+            + "</StageList></allm>");
+    Files.writeString(
+        dbDir.resolve("NpcList/TestMob.xml"),
+        "<allm><Npc><item><Id value=\"TestMob\"/><RaceId value=\"MONSTER\"/><Rank value=\"NORMAL\"/>"
+            + "</item></Npc></allm>");
+    Path formulaSrc = Path.of("resource-minimal/Common/Script/Formula");
+    if (Files.isDirectory(formulaSrc)) {
+      Path formulaDst = resources.resolve("Common/Script/Formula");
+      Files.createDirectories(formulaDst);
+      try (var files = Files.list(formulaSrc)) {
+        for (Path src : files.toList()) {
+          if (Files.isRegularFile(src)) {
+            Files.copy(src, formulaDst.resolve(src.getFileName()));
+          }
+        }
+      }
+    }
+  }
+
+  private static String difficultyXml() {
+    return """
+        <allm><StageDifficultySettings>
+          <item><Id value="NORMAL"/><StatusIncreaseRate>
+            <item><key value="MaxHp"/><value value="1.0"/></item>
+          </StatusIncreaseRate></item>
+          <item><Id value="CHALLENGE"/><StatusIncreaseRate>
+            <item><key value="MaxHp"/><value value="1.5"/></item>
+          </StatusIncreaseRate></item>
+        </StageDifficultySettings></allm>
+        """;
+  }
+
+  private static String stageXml() {
+    return """
+        <allm><Stage><item type="Apple::Sdb::StageInfo">
+        <Id value="ReentryStage01"/><StageType value="Normal"/><StartingSectorId value="Sector01"/>
+        <StartingPosition value="(0,0)"/><Level value="1"/>
+        <Sectors>
+          <item type="Apple::Sdb::Sector">
+            <Id value="Sector01"/><SectorPath value="/Test/S1"/><SectorCenterPosition value="(0,0,0)"/>
+            <WarpGates>
+              <item><Id value="WarpGate01"/><Position value="(5,0)"/><Direction value="(0,0,1)"/></item>
+            </WarpGates>
+            <PopInfos>
+              <item type="Apple::Sdb::SectorInfo::PopInfo">
+                <NpcId value="TestMob"/><Position value="(10,0)"/><Direction value="(0,0,1)"/>
+              </item>
+            </PopInfos>
+            <AdditionalNpcPopInfos>
+              <item type="Apple::Sdb::SectorInfo::AdditionalNpcPopInfo">
+                <Condition><MaxNpcCount value="0"/><ActivateDelay value="0"/><MinSectorTime value="0"/></Condition>
+                <PopGroupInfos><item><RateValue value="1"/><PopInfos>
+                  <item type="Apple::Sdb::SectorInfo::PopInfo">
+                    <NpcId value="TestMob"/><Position value="(12,0)"/><Direction value="(0,0,1)"/>
+                  </item>
+                </PopInfos></item></PopGroupInfos>
+              </item>
+            </AdditionalNpcPopInfos>
+          </item>
+          <item type="Apple::Sdb::Sector">
+            <Id value="Sector02"/><SectorPath value="/Test/S2"/><SectorCenterPosition value="(20,0,0)"/>
+            <IsBossSector value="true"/>
+            <WarpGates>
+              <item><Id value="WarpGate01"/><Position value="(18,0)"/><Direction value="(0,0,1)"/></item>
+            </WarpGates>
+            <PopInfos>
+              <item type="Apple::Sdb::SectorInfo::PopInfo">
+                <NpcId value="TestMob"/><Position value="(22,0)"/><Direction value="(0,0,1)"/>
+              </item>
+            </PopInfos>
+          </item>
+        </Sectors>
+        <WarpGateLinkInfos>
+          <item><Warpgates>
+            <item><StageId value="ReentryStage01"/><SectorId value="Sector01"/><WarpGateId value="WarpGate01"/></item>
+            <item><StageId value="ReentryStage01"/><SectorId value="Sector02"/><WarpGateId value="WarpGate01"/></item>
+          </Warpgates></item>
+        </WarpGateLinkInfos>
+        </item></Stage></allm>
+        """;
+  }
+
+  private static void seedMinimalDb(Database db) throws Exception {
+    db.applySchema();
+    try (Connection c = db.open(); Statement s = c.createStatement()) {
+      seedSchemaTables(s);
+      seedDataRows(s);
+    }
+  }
+
+  private static void seedSchemaTables(Statement s) throws Exception {
+    s.execute("ALTER TABLE account ADD COLUMN bound_cash_point INTEGER NOT NULL DEFAULT 0");
+    for (String col : List.of(
+        "revive_stone INTEGER NOT NULL DEFAULT 0",
+        "revive_stone_daily INTEGER NOT NULL DEFAULT 0",
+        "revive_daily_date TEXT",
+        "revive_stone_pccafe INTEGER NOT NULL DEFAULT 0",
+        "daily_time TEXT")) {
+      s.execute("ALTER TABLE game_character ADD COLUMN " + col);
+    }
+    s.execute("ALTER TABLE character_progress ADD COLUMN tutorial_end_at TEXT");
+    s.execute("CREATE TABLE IF NOT EXISTS StageInfo(row_id INTEGER PRIMARY KEY, Id TEXT, StageType TEXT, StartingSectorId TEXT, StartingPosition TEXT, StartingRectangle TEXT, ClearExp TEXT, ClearGold TEXT, Level TEXT, IsStageLevelByPlayer TEXT, RandomSector_Enable TEXT, MaxDailyPlayCount TEXT, MinimumLevelToGetLicense TEXT, OpenAllDifficultiesByLevelUp TEXT, EnterLevelRange TEXT, StageClearRewardRule_Id TEXT, LinkedStageId TEXT)");
+    s.execute("CREATE TABLE IF NOT EXISTS Sector(row_id INTEGER PRIMARY KEY, _parent_table TEXT, _parent_row_id TEXT, _ordinal TEXT, Id TEXT, SectorCenterPosition TEXT, SectorPath TEXT, IsBossSector TEXT)");
+    s.execute("CREATE TABLE IF NOT EXISTS PopInfo(row_id INTEGER PRIMARY KEY, _parent_table TEXT, _parent_row_id TEXT, _parent_type TEXT, _ordinal TEXT, NpcId TEXT, Position TEXT, Direction TEXT, LocationId TEXT, TeamId TEXT, DefaultActionId TEXT)");
+    s.execute("CREATE TABLE IF NOT EXISTS WarpGate(row_id INTEGER PRIMARY KEY, _parent_table TEXT, _parent_row_id TEXT, _ordinal TEXT, Id TEXT, Position TEXT, Direction TEXT, StageId TEXT, SectorId TEXT, WarpGateId TEXT)");
+    s.execute("CREATE TABLE IF NOT EXISTS WarpGateLinkInfo(row_id INTEGER PRIMARY KEY, _parent_table TEXT, _parent_row_id TEXT, _ordinal TEXT)");
+    s.execute("CREATE TABLE IF NOT EXISTS gameplay_setting(key TEXT PRIMARY KEY, value TEXT)");
+    s.execute("CREATE TABLE IF NOT EXISTS stage_difficulty_enum(name TEXT PRIMARY KEY, wire_value INTEGER, evidence TEXT)");
+    s.execute("CREATE TABLE IF NOT EXISTS stage_difficulty_rule(stage_id TEXT, difficulty TEXT, PRIMARY KEY(stage_id, difficulty))");
+    s.execute("CREATE TABLE IF NOT EXISTS character_stage_license(character_id INTEGER, stage_id TEXT, difficulty TEXT, oid INTEGER, license_type INTEGER, source TEXT, PRIMARY KEY(character_id, stage_id, difficulty))");
+    s.execute("CREATE TABLE IF NOT EXISTS character_dungeon_entry(id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL, stage_id TEXT NOT NULL, difficulty TEXT NOT NULL, origin_village TEXT, origin_sector TEXT, origin_x REAL, origin_y REAL, origin_z REAL, entered_at TEXT DEFAULT CURRENT_TIMESTAMP)");
+    s.execute("CREATE TABLE IF NOT EXISTS stage_frame_segment(stage_id TEXT, kind TEXT, lo INTEGER, hi INTEGER, PRIMARY KEY(stage_id, kind))");
+    s.execute("CREATE TABLE IF NOT EXISTS sector_frame_segment(stage_id TEXT, sector_id TEXT, kind TEXT, lo INTEGER, hi INTEGER, PRIMARY KEY(stage_id, sector_id, kind))");
+    s.execute("CREATE TABLE IF NOT EXISTS protocol_frame_sequence(name TEXT, ordinal INTEGER, frame_index INTEGER, PRIMARY KEY(name, ordinal))");
+    s.execute("CREATE TABLE IF NOT EXISTS character_equipment(character_id INTEGER, slot TEXT, item_id TEXT, enhance INTEGER DEFAULT 0, PRIMARY KEY(character_id, slot))");
+    s.execute("CREATE TABLE IF NOT EXISTS ClassInfo(row_id INTEGER PRIMARY KEY, Id TEXT, ClassType TEXT)");
+    s.execute("CREATE TABLE IF NOT EXISTS stage_default_license(class_code TEXT, stage_id TEXT, difficulty TEXT, source TEXT)");
+    s.execute("CREATE TABLE IF NOT EXISTS quest_stage_license_reward(stage_id TEXT, difficulty TEXT, quest_id TEXT, event TEXT)");
+    s.execute("CREATE TABLE IF NOT EXISTS character_quest_history(character_id INTEGER, quest_id TEXT)");
+    s.execute("CREATE TABLE IF NOT EXISTS character_quest(character_id INTEGER, quest_id TEXT, state TEXT, PRIMARY KEY(character_id, quest_id))");
+    s.execute("CREATE TABLE IF NOT EXISTS FixedNpc(row_id INTEGER PRIMARY KEY, _parent_table TEXT, _parent_row_id TEXT, _ordinal TEXT, NpcId TEXT, Position TEXT, Direction TEXT)");
+    s.execute("CREATE TABLE IF NOT EXISTS FixedNpcByQuest(row_id INTEGER PRIMARY KEY, _parent_table TEXT, _parent_row_id TEXT, _ordinal TEXT, QuestId TEXT, NpcId TEXT, Position TEXT, Direction TEXT)");
+    s.execute("CREATE TABLE IF NOT EXISTS Npc(row_id INTEGER PRIMARY KEY, _parent_type TEXT, Id TEXT, RaceId TEXT, ClassType TEXT, Rank TEXT, Ignorable TEXT, DeltaLevel TEXT, Level TEXT, AiScript TEXT, HpGaugeLine TEXT, src_file TEXT, Unhitable TEXT)");
+    s.execute("CREATE TABLE IF NOT EXISTS NamedNpc(Id TEXT, BaseNpcId TEXT, Rank TEXT)");
+    s.execute("CREATE TABLE IF NOT EXISTS RaceInfo(row_id INTEGER PRIMARY KEY, Id TEXT, src_file TEXT)");
+    s.execute("CREATE TABLE IF NOT EXISTS npc_vital_race(race_id TEXT PRIMARY KEY, hp_rate REAL)");
+    s.execute("CREATE TABLE IF NOT EXISTS npc_vital_default(npc_id TEXT PRIMARY KEY, hit_counter INTEGER, absolute_hp INTEGER, hp_rate REAL, little_hp REAL)");
+  }
+
+  private static void seedDataRows(Statement s) throws Exception {
+    s.execute("INSERT OR IGNORE INTO gameplay_setting VALUES('default_village','Ep01Village01'),('capture_stage','ReentryStage01'),('warp_spawn_margin','1.0'),('stage_license.level_unlock','false')");
+    s.execute("INSERT OR IGNORE INTO protocol_frame_sequence VALUES('village.data',0,345)");
+    s.execute("INSERT OR IGNORE INTO stage_difficulty_enum VALUES('NORMAL',1,'test'),('CHALLENGE',2,'test')");
+    s.execute("INSERT OR IGNORE INTO StageInfo VALUES(1,'Ep01Village01','VILLAGE','Sector01','(1,2)','(0,0,4,4)','0','0','1','false','false','0','1','false','','','')");
+    s.execute("INSERT OR IGNORE INTO StageInfo VALUES(2,'ReentryStage01','STAGE','Sector01','(0,0)','(0,0,4,4)','100','200','1','false','false','0','1','false','','','')");
+    s.execute("INSERT OR IGNORE INTO Sector VALUES(1,'StageInfo','1','0','Sector01','(1,0,2)','/Test/V1','false')");
+    s.execute("INSERT OR IGNORE INTO Sector VALUES(2,'StageInfo','2','0','Sector01','(0,0,0)','/Test/S1','false')");
+    s.execute("INSERT OR IGNORE INTO Sector VALUES(3,'StageInfo','2','1','Sector02','(20,0,0)','/Test/S2','true')");
+    s.execute("INSERT OR IGNORE INTO PopInfo VALUES(1,'Sector','2','Apple::Sdb::Sector','0','TestMob','(10,0)','(0,0,1)','','NPC','')");
+    s.execute("INSERT OR IGNORE INTO PopInfo VALUES(2,'Sector','3','Apple::Sdb::Sector','0','TestMob','(22,0)','(0,0,1)','','NPC','')");
+    s.execute("INSERT OR IGNORE INTO WarpGateLinkInfo VALUES(1,'StageInfo','2','0')");
+    s.execute("INSERT OR IGNORE INTO WarpGate VALUES(1,'WarpGateLinkInfo','1','0','WarpGate01','(5,0)','(0,0,1)','ReentryStage01','Sector01','WarpGate01')");
+    s.execute("INSERT OR IGNORE INTO WarpGate VALUES(2,'WarpGateLinkInfo','1','1','WarpGate01','(18,0)','(0,0,1)','ReentryStage01','Sector02','WarpGate01')");
+    s.execute("INSERT OR IGNORE INTO ClassInfo VALUES(1,'WARRIOR','1')");
+    s.execute("INSERT OR IGNORE INTO Npc VALUES(1,'','TestMob','MONSTER','WARRIOR','NORMAL','false','0','1','AI_Mob','','','false')");
+    s.execute("INSERT OR IGNORE INTO npc_vital_default VALUES('TestMob',0,100,1.0,0.0)");
+    s.execute("INSERT OR IGNORE INTO stage_difficulty_rule VALUES('ReentryStage01','NORMAL'),('ReentryStage01','CHALLENGE')");
+    s.execute("INSERT OR IGNORE INTO account(id,login,password_hash,cash_point,bound_cash_point) VALUES(1,'reentryUser','x',0,0)");
+    s.execute("INSERT OR IGNORE INTO game_character(id,account_id,slot_index,name,class_id,level,exp,gold) VALUES(1,1,0,'HeroReentry',1,10,0,100)");
+    s.execute("INSERT OR IGNORE INTO character_progress(character_id,tutorial_done,current_village) VALUES(1,1,'Ep01Village01')");
+    s.execute("INSERT OR IGNORE INTO character_stage_license VALUES(1,'ReentryStage01','NORMAL',1,0,'TEST'),(1,'ReentryStage01','CHALLENGE',2,0,'TEST')");
+  }
+
+  private static ServerConfig buildConfig(Path dbPath, String resourceRoot) {
+    return new ServerConfig(
+        "127.0.0.1", 23333, 23332, 23331,
+        dbPath.toString(), resourceRoot, ServerConfig.FrameMode.FRAMED, 4096,
+        "TestWorld", "COMFORTABLE", "127.0.0.1", "INFO",
+        false, 65389, false, false, "13", false, 6, 8, 30, 15, false, "",
+        SoloBalance.VANILLA);
+  }
+
+  private static GameContext constructContext(ServerConfig config, Database db) throws Exception {
+    Constructor<GameContext> ctor =
+        GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
+    ctor.setAccessible(true);
+    return ctor.newInstance(config, db);
+  }
+
+  private static long countDungeonEntries(
+      Database db, long charId, String stageId, String difficulty) throws Exception {
+    try (Connection c = db.open();
+        var ps = c.prepareStatement(
+            "SELECT count(*) FROM character_dungeon_entry WHERE character_id=? AND stage_id=? AND difficulty=?")) {
+      ps.setLong(1, charId);
+      ps.setString(2, stageId);
+      ps.setString(3, difficulty);
+      try (var rs = ps.executeQuery()) {
+        return rs.next() ? rs.getLong(1) : 0L;
+      }
+    }
+  }
+
+  @SuppressWarnings("unchecked")
+  private static void markAliveActor(StageCombatState combat, int serial) throws Exception {
+    Object sectors = readField(combat, "sectors");
+    var alive = (java.util.Map<Integer, Boolean>) readField(sectors, "alive");
+    alive.put(serial, Boolean.TRUE);
+  }
+
+  private static boolean isSectorCleared(StageCombatState combat) throws Exception {
+    Object sectors = readField(combat, "sectors");
+    return (boolean) readField(sectors, "cleared");
+  }
+
+  private static void setSectorCleared(StageCombatState combat, boolean value) throws Exception {
+    Object sectors = readField(combat, "sectors");
+    Field field = sectors.getClass().getDeclaredField("cleared");
+    field.setAccessible(true);
+    field.setBoolean(sectors, value);
+  }
+
+  private static void markSettlementDone(StageCombatState combat, EmbeddedChannel channel) {
+    channel.eventLoop().execute(() -> {
+      try {
+        combat.setBossSerial(9901);
+        Object settlement = readField(combat, "settlement");
+        var markDead = settlement.getClass().getDeclaredMethod("markDead", int.class);
+        markDead.setAccessible(true);
+        markDead.invoke(settlement, 9901);
+        var publish = settlement.getClass().getDeclaredMethod("publish");
+        publish.setAccessible(true);
+        publish.invoke(settlement);
+      } catch (Exception failure) {
+        throw new AssertionError("Unable to mark settlement done in fixture", failure);
+      }
+    });
+    channel.runPendingTasks();
+  }
+
+  private static void setField(Object target, String name, Object value) throws Exception {
+    Field field = target.getClass().getDeclaredField(name);
+    field.setAccessible(true);
+    field.set(target, value);
+  }
+
+  private static Object readField(Object target, String name) throws Exception {
+    Field field = target.getClass().getDeclaredField(name);
+    field.setAccessible(true);
+    return field.get(target);
+  }
+
+  private static void require(boolean condition, String message) {
+    if (!condition) {
+      throw new AssertionError("FAIL: " + message);
+    }
+  }
+
+  private static void deleteRecursively(Path root) {
+    try (var stream = Files.walk(root)) {
+      stream.sorted(Comparator.reverseOrder()).forEach(path -> {
+        try {
+          Files.deleteIfExists(path);
+        } catch (Exception ignored) {
+          // Best-effort temp cleanup in test teardown.
+        }
+      });
+    } catch (Exception ignored) {
+      // Best-effort temp cleanup in test teardown.
+    }
+  }
+}
