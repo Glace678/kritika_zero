@@ -122,8 +122,11 @@ public final class ChatSync {
         && org.jfzr.feature.zenith.guides.CharacterBuildGuides.matches(request.rawText())) {
       return privateGuide(ctx, sender, request.rawText(), out);
     }
-    if (request.channel() == Channel.VILLAGE && handleSlashMeta(ctx, sender, request.rawText(), out)) {
-      return new Result(Status.OK, 1, "SYSTEM", "");
+    if (request.channel() == Channel.VILLAGE) {
+      Result slashMeta = handleSlashMeta(ctx, sender, request.rawText(), out);
+      if (slashMeta != null) {
+        return slashMeta;
+      }
     }
     return route(ctx, ctx.database(), ctx.sessions(), sender, request, out);
   }
@@ -160,7 +163,7 @@ public final class ChatSync {
     if (character == null) {
       return new Result(Status.INVALID_SENDER, 0, "", "");
     }
-    if (!ChatMessagePolicy.allow(ctx.sessions(), owner, Channel.VILLAGE, System.nanoTime())) {
+    if (!ChatMessagePolicy.allow(ctx.sessions(), sender.account(), Channel.VILLAGE, System.nanoTime())) {
       return new Result(Status.RATE_LIMITED, 0, "", "");
     }
     boolean queued = ctx.characterGuides().submit(character, sender.equipmentSnapshot(), message,
@@ -177,34 +180,39 @@ public final class ChatSync {
     return new Result(Status.OK, 1, "GUIDE", "");
   }
 
-  private static boolean handleSlashMeta(
+  private static Result handleSlashMeta(
       GameContext ctx, Session sender, String raw, ChannelDelivery out) {
     if (raw == null || scope(sender) == null) {
-      return false;
+      return null;
     }
     String message = raw.strip();
-    if (message.equals("/perf") || message.equals("/perf report")) {
+    boolean isPerf = message.equals("/perf") || message.equals("/perf report");
+    boolean isRoom = message.equals("/room") || message.startsWith("/room ");
+    if (!isPerf && !isRoom) {
+      return null;
+    }
+    if (!ChatMessagePolicy.allow(ctx.sessions(), sender.account(), Channel.VILLAGE, System.nanoTime())) {
+      return new Result(Status.RATE_LIMITED, 0, "", "");
+    }
+    if (isPerf) {
       String text =
           "本会话：收帧 " + sender.receivedFrames()
               + "；收字节 " + sender.receivedBytes()
               + "；发字节 " + sender.sentBytes();
       runOnPeer(sender, () -> out.send(sender, Channel.VILLAGE, "PERF", text, ""));
-      return true;
+      return new Result(Status.OK, 1, "SYSTEM", "");
     }
-    if (message.equals("/room") || message.startsWith("/room ")) {
-      var view =
-          ctx.roomInvites()
-              .act(sender.characterId(), message, s -> !ctx.stageInfos().sectors(s).isEmpty(), System.nanoTime());
-      runOnPeer(
-          sender,
-          () -> {
-            for (String row : view.chatLines()) {
-              out.send(sender, Channel.VILLAGE, "ROOM", plain(row), "");
-            }
-          });
-      return true;
-    }
-    return false;
+    var view =
+        ctx.roomInvites()
+            .act(sender.characterId(), message, s -> !ctx.stageInfos().sectors(s).isEmpty(), System.nanoTime());
+    runOnPeer(
+        sender,
+        () -> {
+          for (String row : view.chatLines()) {
+            out.send(sender, Channel.VILLAGE, "ROOM", plain(row), "");
+          }
+        });
+    return new Result(Status.OK, 1, "SYSTEM", "");
   }
 
   public static Result dispatchSlashCommand(
@@ -264,13 +272,12 @@ public final class ChatSync {
       return new Result(Status.INVALID_TEXT, 0, "", "");
     }
     int owner = sender.characterId();
-    Object rateKey = sessions;
-    if (!ChatMessagePolicy.allow(rateKey, owner, req.channel(), System.nanoTime())) {
-      return new Result(Status.RATE_LIMITED, 0, "", message);
-    }
     String senderName = resolveSenderName(ctx, db, sender, owner);
     if (senderName == null) {
       return new Result(Status.INVALID_SENDER, 0, "", message);
+    }
+    if (!ChatMessagePolicy.allow(sessions, sender.account(), req.channel(), System.nanoTime())) {
+      return new Result(Status.RATE_LIMITED, 0, "", message);
     }
     return dispatchToAudience(db, sessions, sender, expected, owner, senderName, req, message, out);
   }
