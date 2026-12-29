@@ -775,6 +775,98 @@ public final class Phase4TransportRegression {
     }
   }
 
+  private static void negativeClockLowRateDoesNotDisconnect() {
+    var limiter = new InboundRateLimiter(Stage.GAME);
+    long t = -1_000_000_000_000L;
+    for (int i = 0; i < 250; i++) {
+      require(limiter.tryConsumeFrame(t), "negative-clock low-rate frame rejected at " + i);
+      require(
+          limiter.windowFrames() == 1,
+          "expected windowFrames=1 at " + i + ", got " + limiter.windowFrames());
+      t += TimeUnit.SECONDS.toNanos(2);
+    }
+
+    var sessions = new SessionManager();
+    var codec = new FrameCodec(FrameCodec.Mode.FRAMED, 256);
+    var opcodes = OpcodeRegistry.load();
+    var now = new AtomicLong(-1_000_000_000_000L);
+    var probe = new CountingStageHandler(Stage.GATEWAY);
+    var inbound = new ConnectionHandler(sessions, codec, opcodes, Stage.GATEWAY, probe, now::get);
+    var channel = new EmbeddedChannel(inbound);
+    try {
+      for (int i = 0; i < 40; i++) {
+        ByteBuf frame = coalescedFrames(1, 8);
+        channel.writeInbound(frame);
+        require(frame.refCnt() == 0, "negative-clock low-rate ByteBuf leaked at " + i);
+        require(channel.isActive(), "negative-clock low-rate connection closed at frame " + i);
+        now.addAndGet(TimeUnit.SECONDS.toNanos(5));
+      }
+      require(probe.packets.get() == 40, "expected 40 dispatched frames, got " + probe.packets.get());
+      require(channel.isActive() && sessions.size() == 1, "gateway connection should stay active");
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+    System.out.println("negative_clock_low_rate_ok=true");
+  }
+
+  private static void negativeClockZeroCrossingClearsWindow() {
+    var limiter = new InboundRateLimiter(Stage.WORLD_STATUS);
+    long negativeT = -50_000_000L;
+    for (int i = 0; i < InboundRateLimiter.DEFAULT_MAX_PPS_WORLD_STATUS; i++) {
+      require(limiter.tryConsumeFrame(negativeT), "WORLD_STATUS frame rejected at " + i);
+    }
+    require(limiter.tryConsumeBytes(negativeT, 1024), "WORLD_STATUS bytes rejected before zero crossing");
+    require(!limiter.tryConsumeFrame(negativeT), "17th frame at negative timestamp should be rejected");
+    require(limiter.windowFrames() == 16 && limiter.windowBytes() == 1024, "unexpected pre-crossing totals");
+
+    long positiveT = 10_000_000_000L;
+    require(limiter.tryConsumeFrame(positiveT), "frame after zero crossing + >1s silence rejected");
+    require(
+        limiter.windowFrames() == 1 && limiter.windowBytes() == 0,
+        "stale negative-clock buckets not cleared after zero crossing: frames="
+            + limiter.windowFrames()
+            + " bytes="
+            + limiter.windowBytes());
+
+    limiter.reset();
+    require(limiter.tryConsumeFrame(-250_000_000L), "frame after reset at negative clock rejected");
+    require(limiter.windowFrames() == 1, "unexpected windowFrames after reset");
+    System.out.println("negative_clock_zero_crossing_cleared=true");
+  }
+
+  private static void negativeClockSameSecondBurstRejected() {
+    var limiter = new InboundRateLimiter(Stage.WORLD_STATUS);
+    long baseT = -500_000_000_000L;
+    for (int i = 0; i < InboundRateLimiter.DEFAULT_MAX_PPS_WORLD_STATUS; i++) {
+      long ts = baseT + TimeUnit.MILLISECONDS.toNanos((i % 9) * 100L);
+      require(limiter.tryConsumeFrame(ts), "same-second burst frame rejected prematurely at " + i);
+    }
+    require(
+        !limiter.tryConsumeFrame(baseT + TimeUnit.MILLISECONDS.toNanos(900)),
+        "17th frame within 1s under negative clock must be rejected");
+
+    var sessions = new SessionManager();
+    var codec = new FrameCodec(FrameCodec.Mode.FRAMED, 256);
+    var opcodes = OpcodeRegistry.load();
+    var now = new AtomicLong(-500_000_000_000L);
+    var probe = new CountingStageHandler(Stage.WORLD_STATUS);
+    var inbound =
+        new ConnectionHandler(sessions, codec, opcodes, Stage.WORLD_STATUS, probe, now::get);
+    var channel = new EmbeddedChannel(inbound);
+    try {
+      ByteBuf burst = coalescedFrames(17, 8);
+      channel.writeInbound(burst);
+      channel.runPendingTasks();
+      require(burst.refCnt() == 0, "negative-clock burst ByteBuf leaked");
+      require(probe.packets.get() == 16, "expected 16 frames before burst reject, got " + probe.packets.get());
+      require(!channel.isActive(), "negative-clock same-second burst did not close channel");
+      require(sessions.size() == 0 && inbound.bufferedBytes() == 0, "negative-clock burst leaked state");
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+    System.out.println("negative_clock_burst_rejected=true");
+  }
+
   public static void main(String[] args) throws Exception {
     compareCiphertext();
     frameLimitAndNesting();
@@ -788,6 +880,9 @@ public final class Phase4TransportRegression {
     perConnectionPpsLimitAndWindowReset();
     perReadFrameBudgetDisconnectsBurst();
     inboundBpsAndAccumulatorLimits();
+    negativeClockLowRateDoesNotDisconnect();
+    negativeClockZeroCrossingClearsWindow();
+    negativeClockSameSecondBurstRejected();
     quietNanosNotMaskedByOutboundWrite();
     silentConnectionReadIdleDisconnect();
     halfPacketIdleAndBufferShrink();
