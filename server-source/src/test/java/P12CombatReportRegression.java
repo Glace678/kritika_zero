@@ -1,5 +1,7 @@
+import java.lang.reflect.Method;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import org.jfzr.data.Database;
@@ -7,8 +9,12 @@ import org.jfzr.fairplay.FairPlayReportBridge;
 import org.jfzr.fairplay.SessionObservations;
 import org.jfzr.fairplay.Signal;
 import org.jfzr.feature.P12CombatReports;
+import org.jfzr.gateway.UnifiedOpcodeDispatcher;
+import org.jfzr.handler.CombatActionRouter;
+import org.jfzr.handler.GameHandler;
 import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
+import org.jfzr.session.Stage;
 
 /** P12 Wave 1 regression: wire-exact decode of the four combat report uplinks and FairPlay gate. */
 public final class P12CombatReportRegression {
@@ -201,6 +207,90 @@ public final class P12CombatReportRegression {
     }
   }
 
+  @SuppressWarnings("unchecked")
+  private static void verifyCombatActionRouterLocksAuthoritativeHpMp() throws Exception {
+    String prevEnforce = System.getProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP);
+    Session session = new Session("p12-router-session", null, Stage.GAME);
+    session.characterId(202);
+    session.account("router_tester");
+    session.playerSerial(701);
+    session.actorStatusValues(Map.of("MaxHp", 1000.0, "MaxMp", 500.0));
+    session.combatPlayerHp(100.0);
+    session.combatPlayerMp(10.0);
+    List<Integer> forwardedOpcodes = new ArrayList<>();
+    try {
+      System.clearProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP);
+      check(!FairPlayReportBridge.enforceReportsEnabled(), "router test runs with observe-only FairPlay");
+
+      Method buildRoutes = GameHandler.class.getDeclaredMethod("buildRoutes");
+      buildRoutes.setAccessible(true);
+      UnifiedOpcodeDispatcher<GameHandler> routes =
+          (UnifiedOpcodeDispatcher<GameHandler>) buildRoutes.invoke(null);
+      var mpTarget = routes.resolve(P12CombatReports.OP_CHANGE_MP_RESULTS, false, false);
+      var healTarget = routes.resolve(P12CombatReports.OP_HEAL, false, false);
+      check(mpTarget != null && "combat.report".equals(mpTarget.name()), "0x04B1 routes to combat.report");
+      check(healTarget != null && "combat.report".equals(healTarget.name()), "0x8FBC routes to combat.report");
+
+      CombatActionRouter.setCombatReportListener((c, s, p) -> {
+        if (s == session) {
+          check(s.combatPlayerHp() == 100.0, "listener observes authoritative HP for " + p.opcodeHex());
+          check(s.combatPlayerMp() == 10.0, "listener observes authoritative MP for " + p.opcodeHex());
+          forwardedOpcodes.add(p.opcode());
+        }
+      });
+
+      // Positive, negative, and huge 0x04B1 MP reports must not overwrite authoritative MP/HP.
+      mpTarget.action().run(null, session, new Packet(P12CombatReports.OP_CHANGE_MP_RESULTS, mpBatchBody(701, 490)));
+      check(session.combatPlayerMp() == 10.0, "router blocks positive 0x04B1 MP overwrite");
+      check(session.combatPlayerHp() == 100.0, "router preserves HP on positive 0x04B1");
+      check(P12CombatReports.stateOf(session).mpBatchCount == 1, "0x04B1 observation count recorded");
+      check(
+          FairPlayReportBridge.lastSignal(session).kind() == Signal.Kind.RESOURCE,
+          "0x04B1 FairPlay RESOURCE signal recorded");
+
+      mpTarget.action().run(null, session, new Packet(P12CombatReports.OP_CHANGE_MP_RESULTS, mpBatchBody(701, -50)));
+      check(session.combatPlayerMp() == 10.0, "router blocks negative 0x04B1 MP overwrite");
+      mpTarget.action().run(
+          null, session, new Packet(P12CombatReports.OP_CHANGE_MP_RESULTS, mpBatchBody(701, Integer.MAX_VALUE)));
+      check(session.combatPlayerMp() == 10.0, "router blocks huge 0x04B1 MP overwrite");
+      check(P12CombatReports.stateOf(session).mpBatchCount == 3, "all 0x04B1 reports counted");
+
+      // Positive, negative, and huge 0x8FBC heal reports must not overwrite authoritative HP/MP.
+      healTarget.action().run(null, session, new Packet(P12CombatReports.OP_HEAL, healBody(701, 900L)));
+      check(session.combatPlayerHp() == 100.0, "router blocks positive 0x8FBC HP overwrite");
+      check(session.combatPlayerMp() == 10.0, "router preserves MP on positive 0x8FBC");
+      check(P12CombatReports.stateOf(session).healReportCount == 1, "0x8FBC observation count recorded");
+      check(
+          FairPlayReportBridge.lastSignal(session).kind() == Signal.Kind.HP,
+          "0x8FBC FairPlay HP signal recorded");
+
+      healTarget.action().run(null, session, new Packet(P12CombatReports.OP_HEAL, healBody(701, -100L)));
+      check(session.combatPlayerHp() == 100.0, "router blocks negative 0x8FBC HP overwrite");
+      healTarget.action().run(null, session, new Packet(P12CombatReports.OP_HEAL, healBody(701, Long.MAX_VALUE)));
+      check(session.combatPlayerHp() == 100.0, "router blocks huge 0x8FBC HP overwrite");
+      check(P12CombatReports.stateOf(session).healReportCount == 2, "positive 0x8FBC reports counted");
+
+      check(
+          forwardedOpcodes.equals(
+              List.of(
+                  P12CombatReports.OP_CHANGE_MP_RESULTS,
+                  P12CombatReports.OP_CHANGE_MP_RESULTS,
+                  P12CombatReports.OP_CHANGE_MP_RESULTS,
+                  P12CombatReports.OP_HEAL,
+                  P12CombatReports.OP_HEAL,
+                  P12CombatReports.OP_HEAL)),
+          "CombatReportListener forwarded all routed 0x04B1/0x8FBC reports");
+    } finally {
+      CombatActionRouter.clearCombatReportListener();
+      P12CombatReports.clearState(session);
+      if (prevEnforce == null) {
+        System.clearProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP);
+      } else {
+        System.setProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP, prevEnforce);
+      }
+    }
+  }
+
   public static void main(String[] arguments) throws Exception {
     check(P12CombatReports.supports(18750), "supports damage");
     check(P12CombatReports.supports(12148), "supports change hp results");
@@ -230,6 +320,7 @@ public final class P12CombatReportRegression {
     check(P12CombatReports.decodeHeal(new byte[12]) == null, "heal truncated");
 
     verifyFairPlayPositionAndResourceGates();
+    verifyCombatActionRouterLocksAuthoritativeHpMp();
 
     System.out.println("{\"assertions\":" + checks + "}");
   }
