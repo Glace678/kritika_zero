@@ -14,6 +14,11 @@ public final class SessionSelectionSync {
   private SessionSelectionSync() {}
 
   public static boolean onPacket(GameContext gameContext, Session clientSession, Packet packet) {
+    return onPacket(gameContext, clientSession, packet, null);
+  }
+
+  public static boolean onPacket(
+      GameContext gameContext, Session clientSession, Packet packet, Runnable beforeReset) {
     switch (packet.opcode()) {
       case 4761:
         if (!clientSession.identityFrameSent()) {
@@ -25,7 +30,9 @@ public final class SessionSelectionSync {
         return true;
       case 53506:
         requireEmpty(packet.body());
-        if (clientSession.characterId() > 0) {
+        if (beforeReset != null) {
+          beforeReset.run();
+        } else if (clientSession.characterId() > 0) {
           MonsterExperienceSync.drain(gameContext, clientSession);
         }
 

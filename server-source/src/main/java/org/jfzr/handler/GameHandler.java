@@ -167,7 +167,7 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
     return "";
   }
 
-  private static void closeChannelQuietly(Session clientSession) {
+  static void closeChannelQuietly(Session clientSession) {
     if (clientSession != null && clientSession.channel() != null) {
       clientSession.channel().close();
     }
@@ -287,8 +287,6 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
 
   @Override
   public void onDisconnect(Session session) {
-    StageWarpPresence.forget(session);
-    this.partyService.onDisconnect(session);
     SessionGatewayRouter.onDisconnect(this, session);
   }
 

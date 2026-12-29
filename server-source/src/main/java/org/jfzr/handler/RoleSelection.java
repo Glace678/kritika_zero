@@ -151,6 +151,9 @@ final class RoleSelection {
     if (rejectSuspendedCharacter(game, clientSession, currentCharacter)) {
       return;
     }
+    if (clientSession.characterId() > 0) {
+      SessionGatewayRouter.unbindActiveCharacter(game, clientSession);
+    }
 
     clientSession.selectCharacter(currentCharacter);
     long observedOwner = currentCharacter.accountId();

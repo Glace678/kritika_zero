@@ -14,6 +14,8 @@ import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.SessionValuesDao;
 import org.jfzr.feature.FeatureDb;
 import org.jfzr.feature.FeaturePackets;
+import org.jfzr.feature.P12CombatReports;
+import org.jfzr.game.MonsterExperienceSync;
 import org.jfzr.game.SessionSelectionSync;
 import org.jfzr.game.StageBusinessFrames;
 import org.jfzr.gateway.UnifiedOpcodeDispatcher;
@@ -37,7 +39,8 @@ final class SessionGatewayRouter {
 
   static void bindSessions(UnifiedOpcodeDispatcher.Builder<GameHandler> index) {
     index.positioned("gateway.switch", SessionGatewayRouter::requestChannel, OP_REQUEST_SWITCH_CHANNEL);
-    index.positioned("gateway.selection", (h, s, p) -> SessionSelectionSync.onPacket(h.ctx, s, p),
+    index.positioned("gateway.selection",
+        (h, s, p) -> SessionSelectionSync.onPacket(h.ctx, s, p, () -> detachCharacterRuntime(h, s)),
         OP_GATEWAY_SELECTION_D102, OP_GATEWAY_SELECTION_F707);
     index.game("gateway.enter", SessionGatewayRouter::onSwitchChannel, OP_SWITCH_CHANNEL);
     index.game("gateway.list", SessionGatewayRouter::onListPlayers, OP_LIST_PLAYERS);
@@ -123,12 +126,7 @@ final class SessionGatewayRouter {
   }
 
   static void onListPlayers(GameHandler game, Session clientSession, Packet packet) {
-    clientSession.characterId(-1);
-    clientSession.equipmentSnapshot(null);
-    clientSession.equipmentPublishedRevision(null);
-    clientSession.actorStatusPublishedRevision(null);
-    clientSession.actorStatusValues(Map.of());
-    clientSession.identityFrameSent(false);
+    unbindActiveCharacter(game, clientSession);
     String currentAccount = clientSession.account();
     log.info(
         "[Game] ★ListPlayers 收到 account='{}' body={} → 本地构造角色列表",
@@ -312,41 +310,59 @@ final class SessionGatewayRouter {
     game.ctx.sendPacket(clientSession, new StageBusinessFrames(game.ctx).clock());
   }
 
-  static void onDisconnect(GameHandler game, Session clientSession) {
-    if (clientSession == null) {
-      log.info("[Game] 断开 {}", (Object) null);
+  static void detachCharacterRuntime(GameHandler game, Session session) {
+    if (session == null) {
       return;
     }
+    if (session.characterId() > 0) {
+      MonsterExperienceSync.drain(game.ctx, session);
+      persistVillageOnExit(game, session);
+      game.partyService.onDisconnect(session);
+    }
+    StageWarpPresence.forget(session);
     if (game.villagePositions != null) {
-      game.villagePositions.forget(clientSession);
+      game.villagePositions.forget(session);
     }
     if (game.aoi != null) {
-      game.aoi.forget(clientSession);
+      game.aoi.forget(session);
     }
-    clientSession.leaveStageRoom();
-    log.info("[Game] \u65ad\u5f00 {}", clientSession);
-    if (clientSession.characterId() <= 0) {
+    session.leaveStageRoom();
+    P12CombatReports.clearState(session);
+  }
+
+  static void unbindActiveCharacter(GameHandler game, Session session) {
+    if (session == null) {
       return;
     }
+    detachCharacterRuntime(game, session);
+    SessionSelectionSync.reset(session);
+  }
+
+  private static void persistVillageOnExit(GameHandler game, Session session) {
     try {
       game.ctx
           .progress()
           .touchVillageOnExit(
-              (long) clientSession.characterId(),
-              clientSession.currentStage(),
-              clientSession.villageEntry());
+              (long) session.characterId(),
+              session.currentStage(),
+              session.villageEntry());
       log.info(
           "[Game]   \u9000\u51fa\u5df2\u56fa\u5316\u57ce\u9547\uff1achar={} \u5f53\u524d={}"
               + " inVillage={}",
           new Object[] {
-            clientSession.characterId(),
-            clientSession.currentStage(),
-            clientSession.villageEntry()
+            session.characterId(),
+            session.currentStage(),
+            session.villageEntry()
           });
     } catch (RuntimeException runtimeException) {
       log.warn(
           "[Game]   \u9000\u51fa\u5199\u57ce\u9547\u5931\u8d25: {}",
           runtimeException.getMessage());
     }
+  }
+
+  static void onDisconnect(GameHandler game, Session clientSession) {
+    log.info("[Game] \u65ad\u5f00 {}", clientSession);
+    detachCharacterRuntime(game, clientSession);
   }
 }
