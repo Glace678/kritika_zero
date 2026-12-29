@@ -205,6 +205,7 @@ final class RoleSelection {
         currentCharacter.id(),
         activeBan.get("id"),
         activeBan.get("reason"));
+    clientSession.revoke();
     if (clientSession.channel() != null) {
       clientSession.channel().close();
     }

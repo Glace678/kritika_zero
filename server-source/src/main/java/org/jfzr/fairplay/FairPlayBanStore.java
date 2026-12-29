@@ -151,10 +151,12 @@ public final class FairPlayBanStore {
     String type = targetType == null ? "" : targetType.trim().toUpperCase(Locale.ROOT);
     check(VALID_TYPES.contains(type), "ban_target_type");
     String val = targetValue == null ? "" : targetValue.trim();
-    check(!val.isEmpty() && val.length() <= 128, "ban_target_value");
     if ("ACCOUNT".equals(type)) {
       val = val.toLowerCase(Locale.ROOT);
+    } else if ("IP".equals(type)) {
+      val = normalizeIp(val);
     }
+    check(!val.isEmpty() && val.length() <= 128, "ban_target_value");
     check(durationSeconds >= 0 && durationSeconds <= 315_360_000L, "ban_duration");
     String why = (reason == null || reason.isBlank()) ? "gm_action" : reason.trim();
     if (why.length() > 200) {
@@ -242,20 +244,83 @@ public final class FairPlayBanStore {
         return hit.getFirst();
       }
     }
-    if (ip != null && !ip.isBlank()) {
+    String normalizedIp = normalizeIp(ip);
+    if (!normalizedIp.isEmpty()) {
+      String mappedIp = isIpv4Literal(normalizedIp) ? "::ffff:" + normalizedIp : normalizedIp;
       var hit =
           rows(
               connection,
               "SELECT id,target_type,target_value,reason,expires_at,actor FROM p9_fairplay_bans "
-                  + "WHERE active=1 AND target_type='IP' AND target_value=? "
+                  + "WHERE active=1 AND target_type='IP' "
+                  + "AND (LOWER(target_value)=? OR LOWER(target_value)=?) "
                   + "AND (expires_at=0 OR expires_at>?) ORDER BY id DESC LIMIT 1",
-              ip.trim(),
+              normalizedIp,
+              mappedIp,
               now);
       if (!hit.isEmpty()) {
         return hit.getFirst();
       }
     }
     return null;
+  }
+
+  static String normalizeIp(String raw) {
+    if (raw == null) {
+      return "";
+    }
+    String text = raw.trim();
+    if (text.startsWith("[") && text.endsWith("]") && text.length() >= 2) {
+      text = text.substring(1, text.length() - 1).trim();
+    }
+    int zoneIndex = text.indexOf('%');
+    if (zoneIndex >= 0) {
+      text = text.substring(0, zoneIndex).trim();
+    }
+    if (text.isEmpty()) {
+      return "";
+    }
+    String lower = text.toLowerCase(Locale.ROOT);
+    if (lower.startsWith("::ffff:")) {
+      String suffix = lower.substring(7);
+      if (isIpv4Literal(suffix)) {
+        return suffix;
+      }
+    }
+    return lower;
+  }
+
+  private static boolean isIpv4Literal(String text) {
+    if (text == null || text.isEmpty()) {
+      return false;
+    }
+    int parts = 0;
+    int start = 0;
+    for (int i = 0; i <= text.length(); i++) {
+      if (i == text.length() || text.charAt(i) == '.') {
+        if (!isValidIpv4Octet(text, start, i)) {
+          return false;
+        }
+        parts++;
+        start = i + 1;
+      }
+    }
+    return parts == 4;
+  }
+
+  private static boolean isValidIpv4Octet(String text, int start, int end) {
+    int len = end - start;
+    if (len < 1 || len > 3) {
+      return false;
+    }
+    int value = 0;
+    for (int i = start; i < end; i++) {
+      char ch = text.charAt(i);
+      if (ch < '0' || ch > '9') {
+        return false;
+      }
+      value = value * 10 + (ch - '0');
+    }
+    return value <= 255;
   }
 
   public static boolean isBanned(Database db, String account, long characterId, String ip) {
@@ -288,17 +353,17 @@ public final class FairPlayBanStore {
     }
 
     String type = targetType.trim().toUpperCase(Locale.ROOT);
-    String val = targetValue.trim();
+    String val = "IP".equals(type) ? normalizeIp(targetValue) : targetValue.trim();
+    if (val.isEmpty()) {
+      return 0;
+    }
     int kicked = 0;
     for (Session clientSession : sessions.all()) {
       boolean match =
           switch (type) {
             case "ACCOUNT" -> val.equalsIgnoreCase(Objects.toString(clientSession.account(), ""));
             case "CHARACTER" -> Long.toString(clientSession.characterId()).equals(val);
-            case "IP" ->
-                clientSession.channel() != null
-                    && clientSession.channel().remoteAddress() instanceof InetSocketAddress isa
-                    && val.equals(isa.getAddress().getHostAddress());
+            case "IP" -> matchesSessionIp(clientSession, val);
             default -> false;
           };
       if (match) {
@@ -310,6 +375,15 @@ public final class FairPlayBanStore {
       }
     }
     return kicked;
+  }
+
+  private static boolean matchesSessionIp(Session clientSession, String normalizedTargetIp) {
+    if (clientSession.channel() == null
+        || !(clientSession.channel().remoteAddress() instanceof InetSocketAddress isa)) {
+      return false;
+    }
+    String rawIp = isa.getAddress() != null ? isa.getAddress().getHostAddress() : isa.getHostString();
+    return normalizedTargetIp.equals(normalizeIp(rawIp));
   }
 
   /**
