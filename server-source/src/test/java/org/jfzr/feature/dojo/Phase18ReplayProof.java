@@ -4,10 +4,14 @@
 // 【修改指南】完整通道指纹与道场 HP/坐标投影由源头独立记录，供另一语言的读回器比较。
 package org.jfzr.feature.dojo;
 
+import java.io.*;
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.security.*;
 import java.util.*;
+import java.util.concurrent.*;
 import org.jfzr.feature.replay.MatchReplayArchiveService;
 
 public final class Phase18ReplayProof {
@@ -163,7 +167,193 @@ public final class Phase18ReplayProof {
         id, registration.size(), reference.size(), inputs.size());
   }
 
+  private static long countTempRecordDirs(Path dir) throws IOException {
+    try (var entries = Files.list(dir)) {
+      return entries
+          .filter(p -> p.getFileName().toString().startsWith(".p18-record-"))
+          .count();
+    }
+  }
+
+  private static void verifyArchiveBoundaries(Path root, Path fakeZstd) throws Exception {
+    Path fsRoot = root.toAbsolutePath().getRoot();
+    try (var ignored =
+        new MatchReplayArchiveService(
+            fsRoot, fakeZstd, MatchReplayArchiveService.Source.OBSERVED_DOJO, 20, 1)) {
+      throw new AssertionError("root path must be rejected");
+    } catch (IOException expected) {
+      // expected IOException rather than NullPointerException
+    }
+    Path archiveDir = Files.createDirectory(root.resolve("archive"));
+    try (var ignored =
+        new MatchReplayArchiveService(
+            archiveDir.resolve("bad.kd2"),
+            null,
+            MatchReplayArchiveService.Source.OBSERVED_DOJO,
+            20,
+            1)) {
+      throw new AssertionError("null compressor must fail");
+    } catch (NullPointerException expected) {
+      // expected RuntimeException, must clean up .p18-record-*
+    }
+    if (countTempRecordDirs(archiveDir) != 0) {
+      throw new AssertionError("leaked .p18-record-* directory after RuntimeException");
+    }
+  }
+
+  private static int readTrustedSchema(PracticeGhostStore store) throws Exception {
+    try (var s = store.db.createStatement();
+        var r = s.executeQuery("PRAGMA trusted_schema")) {
+      return r.next() ? r.getInt(1) : -1;
+    }
+  }
+
+  private static void verifyGhostStoreBoundaries(Path root) throws Exception {
+    Path trickyDir = Files.createDirectory(root.resolve("ghost?dir#1"));
+    try (var created = new PracticeGhostStore(trickyDir)) {
+      if (readTrustedSchema(created) != 0) {
+        throw new AssertionError("trusted_schema must be OFF on create");
+      }
+    }
+    if (!Files.isRegularFile(trickyDir.resolve("p18_practice_ghosts.sqlite"))) {
+      throw new AssertionError("ghost database was not created inside ? directory");
+    }
+    try (var reopened = new PracticeGhostStore(trickyDir)) {
+      if (readTrustedSchema(reopened) != 0) {
+        throw new AssertionError("trusted_schema must be OFF on reopen");
+      }
+    }
+  }
+
+  private static void verifyPracticeConsoleBoundaries(Path root) throws Exception {
+    Path consoleDir = Files.createDirectory(root.resolve("console?dir"));
+    try (var svc = new PracticeTimeConsole(consoleDir)) {
+      CountDownLatch entered = new CountDownLatch(1);
+      CountDownLatch release = new CountDownLatch(1);
+      svc.clock.submit(
+          () -> {
+            entered.countDown();
+            try {
+              release.await(5, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+              Thread.currentThread().interrupt();
+            }
+          });
+      if (!entered.await(2, TimeUnit.SECONDS)) {
+        throw new AssertionError("clock blocker did not start");
+      }
+      boolean timedOut = false;
+      try {
+        svc.call("view");
+      } catch (TimeoutException expected) {
+        timedOut = true;
+      } finally {
+        release.countDown();
+      }
+      if (!timedOut) {
+        throw new AssertionError("expected TimeoutException from PracticeTimeConsole.call");
+      }
+      if (svc.call("view") == null) {
+        throw new AssertionError("console did not recover after timeout");
+      }
+    }
+    verifyPracticeConsoleMainLoop(consoleDir);
+  }
+
+  private static void verifyPracticeConsoleMainLoop(Path consoleDir) throws Exception {
+    InputStream prevIn = System.in;
+    PrintStream prevOut = System.out;
+    ByteArrayOutputStream captured = new ByteArrayOutputStream();
+    String script = "unknown-cmd\nrewind 1\nview\n";
+    System.setIn(new ByteArrayInputStream(script.getBytes(StandardCharsets.UTF_8)));
+    System.setOut(new PrintStream(captured, true, StandardCharsets.UTF_8));
+    try {
+      PracticeTimeConsole.main(new String[] {consoleDir.toString()});
+    } finally {
+      System.setIn(prevIn);
+      System.setOut(prevOut);
+    }
+    String[] lines = captured.toString(StandardCharsets.UTF_8).trim().split("\\R");
+    if (lines.length != 3
+        || !lines[0].contains("\"ok\":false")
+        || !lines[1].contains("\"ok\":false")
+        || !lines[2].contains("\"ok\":true")) {
+      throw new AssertionError(
+          "unexpected PracticeTimeConsole.main output: " + Arrays.toString(lines));
+    }
+  }
+
+  private static boolean hasRawBlock(Path dir) throws IOException {
+    try (var entries = Files.list(dir)) {
+      return entries
+          .filter(p -> p.getFileName().toString().startsWith(".p18-record-"))
+          .anyMatch(p -> Files.exists(p.resolve("block.raw")));
+    }
+  }
+
+  private static void verifyDojoAbortCleanup(Path root, Path slowZstd) throws Exception {
+    Path replayDir = Files.createDirectory(root.resolve("replay-abort"));
+    var room = new SparringRoom(70, SparringRoom.Mode.AUTHORED_PRACTICE);
+    var capture = new DojoReplayCapture(room, replayDir.resolve("abort.kd2"), slowZstd);
+    for (int i = 0; i < 105; i++) {
+      room.advance();
+      capture.observe(room);
+    }
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+    while (System.nanoTime() < deadline && !hasRawBlock(replayDir)) {
+      Thread.sleep(10);
+    }
+    if (!hasRawBlock(replayDir)) {
+      throw new AssertionError("worker did not reach compression before abort()");
+    }
+    long startNanos = System.nanoTime();
+    capture.abort();
+    long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+    capture.abort();
+    if (capture.worker.isAlive()) {
+      throw new AssertionError("p18-replay-zstd worker still alive after abort()");
+    }
+    if (elapsedMs > 2_500) {
+      throw new AssertionError("abort() exceeded bounded wait: " + elapsedMs + "ms");
+    }
+    if (countTempRecordDirs(replayDir) != 0) {
+      throw new AssertionError("leaked .p18-record-* directory after DojoReplayCapture.abort()");
+    }
+  }
+
+  private static void deleteTree(Path root) throws IOException {
+    if (!Files.exists(root)) {
+      return;
+    }
+    try (var walk = Files.walk(root)) {
+      var paths = walk.sorted(Comparator.reverseOrder()).toList();
+      for (Path p : paths) {
+        Files.deleteIfExists(p);
+      }
+    }
+  }
+
+  private static void verifyDefensiveBoundaries() throws Exception {
+    Path root = Files.createTempDirectory("p18-defensive-boundaries-");
+    try {
+      Path slowZstd = root.resolve("fake-zstd.sh");
+      Files.writeString(slowZstd, "#!/bin/sh\nexec sleep 30\n", StandardCharsets.UTF_8);
+      Files.setPosixFilePermissions(slowZstd, PosixFilePermissions.fromString("rwxr-xr-x"));
+      verifyArchiveBoundaries(root, slowZstd);
+      verifyGhostStoreBoundaries(root);
+      verifyPracticeConsoleBoundaries(root);
+      verifyDojoAbortCleanup(root, slowZstd);
+      System.out.println("DEFENSIVE_BOUNDARIES_OK");
+    } finally {
+      deleteTree(root);
+    }
+  }
+
   public static void main(String[] args) throws Exception {
+    if (args.length == 1 && "--defensive-boundaries".equals(args[0])) {
+      verifyDefensiveBoundaries();
+      return;
+    }
     if (args.length == 3 && "--stagger-sight".equals(args[0])) {
       try (var book = new StockNpcDecisionBook(Path.of(args[1]), args[2])) {
         DojoStaggerSightRegression.verify(book);

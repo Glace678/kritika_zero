@@ -11,7 +11,7 @@ import org.jfzr.pvp.arena.PracticeDlrTape;
 // 此独立 SQLite 只接本机匿名双席练习；不使用服务端角色库或现存登录帐号。
 final class PracticeGhostStore implements AutoCloseable {
   private static final int APP = 0x50314748;
-  private final Connection db;
+  final Connection db;
 
   PracticeGhostStore(Path directory) throws Exception {
     Path dir = directory.toRealPath();
@@ -23,8 +23,10 @@ final class PracticeGhostStore implements AutoCloseable {
     if (existing && !Files.isRegularFile(file)) {
       throw new IllegalArgumentException("ordinary practice catalog required");
     }
-    db = DriverManager.getConnection("jdbc:sqlite:" + file);
+    String uri = file.toAbsolutePath().toUri().toASCIIString();
+    db = DriverManager.getConnection("jdbc:sqlite:" + uri);
     try (var s = db.createStatement()) {
+      s.execute("PRAGMA trusted_schema=OFF");
       if (existing
           && (number(s, "PRAGMA application_id") != APP || number(s, "PRAGMA user_version") != 1)) {
         throw new SQLException("not this offline ghost catalog");

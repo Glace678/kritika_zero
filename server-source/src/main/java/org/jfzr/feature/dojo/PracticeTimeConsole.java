@@ -13,7 +13,7 @@ import org.jfzr.pvp.arena.*;
 
 // 独立单机回环练习，真实 60 Hz 自有所有者。无人查看时暂停，不推进原版/PVP/联机记录。
 public final class PracticeTimeConsole implements AutoCloseable {
-  private final ScheduledThreadPoolExecutor clock = new ScheduledThreadPoolExecutor(1);
+  final ScheduledThreadPoolExecutor clock = new ScheduledThreadPoolExecutor(1);
   private final PracticeGhostStore gallery;
   private PracticeTimebox room;
   private PracticeDlrTape ghost;
@@ -146,10 +146,13 @@ public final class PracticeTimeConsole implements AutoCloseable {
     throw new IllegalArgumentException("choose ghost save or play");
   }
 
-  private Object call(String line) throws Exception {
+  Object call(String line) throws Exception {
     var f = clock.submit(() -> command(line.trim().split("\\s+")));
     try {
       return f.get(2, TimeUnit.SECONDS);
+    } catch (TimeoutException e) {
+      f.cancel(true);
+      throw e;
     } catch (ExecutionException e) {
       if (e.getCause() instanceof Exception cause) {
         throw cause;
@@ -168,8 +171,15 @@ public final class PracticeTimeConsole implements AutoCloseable {
       while ((line = in.readLine()) != null) {
         try {
           System.out.println(AdminSupport.json(Map.of("ok", true, "value", svc.call(line))));
-        } catch (IllegalArgumentException | SQLException e) {
-          System.out.println(AdminSupport.json(Map.of("ok", false, "error", e.getMessage())));
+        } catch (IllegalArgumentException
+            | IllegalStateException
+            | SQLException
+            | TimeoutException e) {
+          String message = e.getMessage();
+          if (message == null || message.isBlank()) {
+            message = e.getClass().getSimpleName();
+          }
+          System.out.println(AdminSupport.json(Map.of("ok", false, "error", message)));
         }
         System.out.flush();
       }

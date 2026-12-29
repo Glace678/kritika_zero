@@ -18,7 +18,7 @@ final class DojoReplayCapture {
   private final ArenaPacketPool framesPool;
   private final List<TieredMonsterBrain> tracks;
   private final int[] priorHp;
-  private final Thread worker;
+  final Thread worker;
   private volatile Exception failed;
   private volatile boolean cancel;
   private int frames;
@@ -121,8 +121,8 @@ final class DojoReplayCapture {
       }
       return frames;
     } catch (InterruptedException e) {
-      Thread.currentThread().interrupt();
       abort();
+      Thread.currentThread().interrupt();
       throw new IOException("interrupted replay finish", e);
     }
   }
@@ -131,5 +131,13 @@ final class DojoReplayCapture {
     cancel = true;
     queue.clear();
     queue.offer(END);
+    if (worker.isAlive()) {
+      worker.interrupt();
+      try {
+        worker.join(2_000);
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
+    }
   }
 }
