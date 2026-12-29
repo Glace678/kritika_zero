@@ -860,7 +860,127 @@ public class RecoveryRegression {
     }
   }
 
+  private static void combatPowerWriteFault(Path directory, String fault) throws Exception {
+    Path root = Files.createDirectories(directory.resolve("Common/Script/Formula"));
+    Files.writeString(root.resolve("RequiredValueTable.lua"),
+        "CriticalRating_BaseProbability=0.05;\nCriticalRating_DeltaPerValueDiff=1;\n"
+            + "CriticalRating_Min=0;\nCriticalRating_Max=1;\n"
+            + "RequiredCriticalRatingList[1]=100;\nRequiredCriticalRatingList[2]=200;\n");
+    try (var db = new org.jfzr.data.Database(directory.resolve("power.sqlite").toString())) {
+      org.jfzr.data.StageCombatPowerMigration.apply(db, directory.toString());
+      preparePowerFault(db, fault);
+      if (!fault.equals("repair")) {
+        expectPowerWriteFailure(db, directory, fault);
+      }
+      org.jfzr.data.StageCombatPowerMigration.apply(db, directory.toString());
+      org.jfzr.data.StageCombatPowerMigration.apply(db, directory.toString());
+      if (ledgerValue(db, "SELECT count(*) FROM stage_combat_power_critical_requirement") != 2
+          || ledgerValue(db, "SELECT count(*) FROM stage_combat_power_setting") != 9
+          || ledgerValue(db, "SELECT value FROM stage_combat_power_setting WHERE key='percent'") != 99
+          || ledgerValue(db, "SELECT count(*) FROM stage_combat_power_import_state") != 1) {
+        throw new AssertionError("Combat power recovery did not restore exact rule keys: " + fault);
+      }
+      System.out.println("PASS combat power ordinary recovery and preserved local values: " + fault);
+    }
+  }
+
+  private static void preparePowerFault(org.jfzr.data.Database db, String fault) throws Exception {
+    try (var connection = db.open(); var sql = connection.createStatement()) {
+      sql.execute("UPDATE stage_combat_power_setting SET value=99 WHERE key='percent'");
+      if (fault.equals("repair")) {
+        sql.execute("DROP TABLE stage_combat_power_critical_requirement");
+        return;
+      }
+      sql.execute("DELETE FROM stage_combat_power_import_state");
+      String table = switch (fault) {
+        case "setting" -> "stage_combat_power_setting";
+        case "level" -> "stage_combat_power_critical_requirement";
+        case "marker" -> "stage_combat_power_import_state";
+        default -> throw new IllegalArgumentException(fault);
+      };
+      if (fault.equals("setting")) {
+        sql.execute("DELETE FROM stage_combat_power_setting WHERE key='critical_Min'");
+      } else if (fault.equals("level")) {
+        sql.execute("DELETE FROM stage_combat_power_critical_requirement WHERE level=2");
+      }
+      sql.execute("CREATE TRIGGER fixture_power BEFORE INSERT ON " + table
+          + " BEGIN SELECT RAISE(IGNORE); END");
+    }
+  }
+
+  private static void expectPowerWriteFailure(org.jfzr.data.Database db, Path root, String fault)
+      throws Exception {
+    try {
+      org.jfzr.data.StageCombatPowerMigration.apply(db, root.toString());
+      throw new AssertionError("Incomplete combat power import reported success: " + fault);
+    } catch (IllegalStateException expected) {
+      if (!(expected.getCause() instanceof java.sql.SQLException)) {
+        throw expected;
+      }
+    }
+    if (ledgerValue(db, "SELECT count(*) FROM stage_combat_power_import_state") != 0) {
+      throw new AssertionError("Failed combat power import wrote its marker");
+    }
+    try (var connection = db.open(); var sql = connection.createStatement()) {
+      sql.execute("DROP TRIGGER fixture_power");
+    }
+  }
+
+  private static void capacityMappingFault(Path directory, String fault) throws Exception {
+    try (var db = new org.jfzr.data.Database(directory.resolve("capacity.sqlite").toString())) {
+      try (var connection = db.open(); var sql = connection.createStatement()) {
+        sql.execute("CREATE TABLE InventoryExpandInfo(OidProduct INTEGER,ExpandLevel TEXT,CashInventoryNumber TEXT,src_file TEXT)");
+        sql.execute("CREATE TABLE direct_purchase_product(oid_product INTEGER,discount_price INTEGER,price INTEGER,product_type INTEGER,is_cash_usable INTEGER,enabled INTEGER)");
+        sql.execute("INSERT INTO InventoryExpandInfo VALUES(700,'1','0','DirectPurchaseProductInfo.xml')");
+        sql.execute("INSERT INTO direct_purchase_product VALUES(700,8,12,4,1,1)");
+      }
+      org.jfzr.data.InventoryCapacityMigration.apply(db);
+      try (var connection = db.open(); var sql = connection.createStatement()) {
+        sql.execute("DELETE FROM inventory_expansion_product");
+        String trigger = switch (fault) {
+          case "ignored" -> "BEFORE INSERT ON inventory_expansion_product BEGIN SELECT RAISE(IGNORE); END";
+          case "rewritten" -> "AFTER INSERT ON inventory_expansion_product BEGIN UPDATE inventory_expansion_product SET price_point=1 WHERE expand_level=NEW.expand_level; END";
+          default -> throw new IllegalArgumentException(fault);
+        };
+        sql.execute("CREATE TRIGGER fixture_capacity " + trigger);
+      }
+      expectCapacityWriteFailure(db, fault);
+      if (ledgerValue(db, "SELECT count(*) FROM inventory_expansion_product") != 0) {
+        throw new AssertionError("Failed expansion mapping persisted a wrong product");
+      }
+      try (var connection = db.open(); var sql = connection.createStatement()) {
+        sql.execute("DROP TRIGGER fixture_capacity");
+      }
+      org.jfzr.data.InventoryCapacityMigration.apply(db);
+      org.jfzr.data.InventoryCapacityMigration.apply(db);
+      if (ledgerValue(db, "SELECT count(*) FROM inventory_expansion_product WHERE expand_level=1 AND oid_product=700 AND price_point=8 AND product_type=4") != 1) {
+        throw new AssertionError("Expansion mapping did not preserve the configured discounted product");
+      }
+      System.out.println("PASS ordinary capacity mapping rollback and retry: " + fault);
+    }
+  }
+
+  private static void expectCapacityWriteFailure(org.jfzr.data.Database db, String fault)
+      throws Exception {
+    try {
+      org.jfzr.data.InventoryCapacityMigration.apply(db);
+      throw new AssertionError("Incomplete expansion mapping reported success: " + fault);
+    } catch (IllegalStateException expected) {
+      if (!(expected.getCause() instanceof java.sql.SQLException)) {
+        throw expected;
+      }
+    }
+  }
+
   public static void main(String[] args) throws Exception {
+    if (args[0].equals("--combat-power-write-receipts")) {
+      combatPowerWriteFault(Path.of(args[1]), args[2]);
+      return;
+    }
+    if (args[0].equals("--capacity-mapping-write-receipts")) {
+      capacityMappingFault(Path.of(args[1]), args[2]);
+      return;
+    }
     if (args[0].equals("--checkout-write-receipts")) {
       verifyCheckoutWriteReceipts(Path.of(args[1]), args[2]);
       return;
