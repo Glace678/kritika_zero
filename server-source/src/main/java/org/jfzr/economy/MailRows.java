@@ -252,14 +252,15 @@ final class MailRows {
   }
 
   static int resolveTabId(Connection conn, String tabName) throws SQLException {
-    if (tabName != null && !tabName.isBlank() && TradeModels.tableExists(conn, "inventory_tab_map")) {
-      try (PreparedStatement stmt = conn.prepareStatement(
-          "SELECT tab_value FROM inventory_tab_map WHERE code=? AND code<>'PENDING' LIMIT 1")) {
-        stmt.setString(1, tabName.trim().toUpperCase(Locale.ROOT));
-        try (ResultSet rows = stmt.executeQuery()) {
-          if (rows.next()) {
-            return rows.getInt(1);
-          }
+    if (tabName == null || tabName.isBlank() || !TradeModels.tableExists(conn, "inventory_tab_map")) {
+      return InventoryTabIndex.of(tabName);
+    }
+    try (PreparedStatement stmt = conn.prepareStatement(
+        "SELECT tab_value FROM inventory_tab_map WHERE code=? AND code<>'PENDING' LIMIT 1")) {
+      stmt.setString(1, tabName.trim().toUpperCase(Locale.ROOT));
+      try (ResultSet rows = stmt.executeQuery()) {
+        if (rows.next()) {
+          return rows.getInt(1);
         }
       }
     }
