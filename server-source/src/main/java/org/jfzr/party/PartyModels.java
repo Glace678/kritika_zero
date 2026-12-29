@@ -16,6 +16,7 @@ import org.jfzr.protocol.PacketWriter;
 /** Verified PartySystem opcodes, immutable snapshots, and wire encoders/decoders. */
 public final class PartyModels {
   public static final int MAX_PARTY_SIZE = 4;
+  public static final int MAX_WARP_GATE_ID_LENGTH = 64;
   public static final int TAG_DATETIME_FIELD = 38047;
   public static final int TAG_DATETIME_TYPE = 30425;
   public static final int TAG_ARRAY_TYPE = 14652;
@@ -155,6 +156,25 @@ public final class PartyModels {
       long createdAtNs) {}
 
   public record ActionResult(Status status, int code, String message, PartySnapshot party) {}
+
+  public static boolean isValidWarpGateId(String warpGateId) {
+    if (warpGateId == null || warpGateId.isEmpty() || warpGateId.length() > MAX_WARP_GATE_ID_LENGTH) {
+      return false;
+    }
+    for (int i = 0; i < warpGateId.length(); i++) {
+      char c = warpGateId.charAt(i);
+      boolean allowed =
+          (c >= 'a' && c <= 'z')
+              || (c >= 'A' && c <= 'Z')
+              || (c >= '0' && c <= '9')
+              || c == '_' || c == '-' || c == '.' || c == ':' || c == '/';
+      if (!allowed) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   public static String readWString(PacketReader r) {
     int count = r.u16();
     if (count == 0 || r.remaining() < count * 2) {

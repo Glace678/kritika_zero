@@ -18,6 +18,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -895,7 +896,7 @@ public final class PhaseCMultiplayerRegression {
     check(svc.handle(s, new Packet(op, w.toByteArray())), "party op handled: 0x" + Integer.toHexString(op));
   }
 
-  private static void testParty17OpcodesAndDungeonSync() {
+  private static void testParty17OpcodesAndDungeonSync() throws Exception {
     SessionManager sessions = new SessionManager();
     RoomInviteLobbyService rooms = new RoomInviteLobbyService();
     List<Packet> out = new ArrayList<>();
@@ -940,6 +941,7 @@ public final class PhaseCMultiplayerRegression {
     check(seen.equals(PartyModels.PARTY_C2S_OPCODES), "expected all 17 party ops, got " + seen.size());
     testPartyCharacterUnbindAndSessionGuards();
     testEnterWaitingStateMachine();
+    testPartyWarpGateValidationAndConcurrency();
   }
 
   private static void testPartyCharacterUnbindAndSessionGuards() {
@@ -1382,6 +1384,197 @@ public final class PhaseCMultiplayerRegression {
     check(secondRun != null && !firstRunId.equals(secondRun.runId())
         && secondRun.waveIndex() == 1, "new runId created after completion");
     checkWaitingReset(f.parties(), f.partySerial(), "post-complete restart");
+  }
+
+  private static int warpGateNotices(Map<Integer, List<Integer>> rxOps, int charId) {
+    return java.util.Collections.frequency(
+        rxOps.getOrDefault(charId, List.of()), PartyModels.OP_S2C_STEP_IN_WARP_GATE);
+  }
+
+  private static PartyModels.MemberSnapshot findMemberSnap(
+      PartyModels.PartySnapshot snap, int charId) {
+    return snap.members().stream()
+        .filter(m -> m.characterId() == charId)
+        .findFirst()
+        .orElseThrow();
+  }
+
+  private static void testPartyWarpGateValidationAndConcurrency() throws Exception {
+    testPartyWarpGateStageAndPayloadGuards();
+    testPartyWarpGateStepOutIdempotency();
+    testPartyWarpGateEmptyStageFallbackAndHook();
+    testPartyWarpGateConcurrentLeaveAndKick();
+  }
+
+  private static void testPartyWarpGateStageAndPayloadGuards() {
+    SessionManager sessions = new SessionManager();
+    Map<Integer, List<Integer>> rxOps = new HashMap<>();
+    PartyRuntimeService parties =
+        new PartyRuntimeService(sessions, new RoomInviteLobbyService(), st -> true, (peer, pkt) ->
+            rxOps.computeIfAbsent(peer.characterId(), k -> new ArrayList<>()).add(pkt.opcode()));
+    Session alice = makeSession(sessions, 1, "Alice", "TownA", "S1", 0f, 0f);
+    Session bob = makeSession(sessions, 2, "Bob", "TownB", "S1", 5f, 0f);
+    var created = parties.createParty(alice, "WarpRun", "TownA", 101, "TownA", 1, 4, "", false);
+    int partySerial = created.party().partySerial();
+    parties.invite(alice, "Bob");
+    parties.respondInvite(bob, 0);
+    rxOps.values().forEach(List::clear);
+
+    var remoteRes = parties.stepInWarpGate(bob, true, "GATE_1");
+    check(remoteRes.status() == PartyModels.Status.INVALID_STATE && remoteRes.code() == 9
+        && "STAGE_MISMATCH".equals(remoteRes.message()),
+        "remote town member rejected with STAGE_MISMATCH, got " + remoteRes);
+    check(warpGateNotices(rxOps, 1) == 0 && !findMemberSnap(parties.getPartyInfo(partySerial), 2).inWarpGate(),
+        "remote step-in did not broadcast 0x7B67 or mutate state");
+
+    bob.currentStage("   ");
+    var blankStageRes = parties.stepInWarpGate(bob, true, "GATE_1");
+    check(blankStageRes.status() == PartyModels.Status.INVALID_STATE && blankStageRes.code() == 9,
+        "blank stage member rejected");
+    check(warpGateNotices(rxOps, 1) == 0, "blank stage did not broadcast 0x7B67");
+
+    bob.currentStage("TownA");
+    String forged2060 = "G".repeat(2060);
+    var oversizedRes = parties.stepInWarpGate(bob, true, forged2060);
+    check(oversizedRes.status() == PartyModels.Status.INVALID_STATE && oversizedRes.code() == 9,
+        "2060-char forged warpGateId rejected");
+    PacketWriter forgedWire = new PacketWriter().u8(1);
+    PartyModels.writeWString(forgedWire, forged2060);
+    check(parties.handle(bob, new Packet(PartyModels.OP_C2S_STEP_IN_WARP_GATE, forgedWire.toByteArray())),
+        "forged 0xEA01 wire packet handled safely");
+    for (String badGate : List.of("", "   ", "GATE_1\n", "GATE\t1", "GATE\u00001", "A".repeat(65))) {
+      var badRes = parties.stepInWarpGate(bob, true, badGate);
+      check(badRes.status() == PartyModels.Status.INVALID_STATE && badRes.code() == 9,
+          "malformed warpGateId rejected: " + badGate.length());
+    }
+    check(warpGateNotices(rxOps, 1) == 0, "malformed/oversized payloads never broadcast 0x7B67");
+  }
+
+  private static void testPartyWarpGateStepOutIdempotency() {
+    SessionManager sessions = new SessionManager();
+    Map<Integer, List<Integer>> rxOps = new HashMap<>();
+    PartyRuntimeService parties =
+        new PartyRuntimeService(sessions, new RoomInviteLobbyService(), st -> true, (peer, pkt) ->
+            rxOps.computeIfAbsent(peer.characterId(), k -> new ArrayList<>()).add(pkt.opcode()));
+    Session alice = makeSession(sessions, 1, "Alice", "TownA", "S1", 0f, 0f);
+    Session bob = makeSession(sessions, 2, "Bob", "TownA", "S1", 5f, 0f);
+    var created = parties.createParty(alice, "WarpOut", "TownA", 101, "TownA", 1, 4, "", false);
+    int partySerial = created.party().partySerial();
+    parties.invite(alice, "Bob");
+    parties.respondInvite(bob, 0);
+    rxOps.values().forEach(List::clear);
+
+    var validIn = parties.stepInWarpGate(bob, true, "StageStartWarpGate_01");
+    check(validIn.status() == PartyModels.Status.OK && warpGateNotices(rxOps, 1) == 1,
+        "same-stage valid step-in broadcasts 0x7B67");
+    var bobIn = findMemberSnap(parties.getPartyInfo(partySerial), 2);
+    check(bobIn.inWarpGate() && "StageStartWarpGate_01".equals(bobIn.warpGateId())
+        && "TownA".equals(bobIn.villageId()), "member warp state and villageId updated");
+
+    var wrongOut = parties.stepInWarpGate(bob, false, "OTHER_GATE");
+    check(wrongOut.status() == PartyModels.Status.INVALID_STATE && warpGateNotices(rxOps, 1) == 1,
+        "mismatched gate step-out rejected without broadcast");
+
+    var validOut = parties.stepInWarpGate(bob, false, "StageStartWarpGate_01");
+    check(validOut.status() == PartyModels.Status.OK && warpGateNotices(rxOps, 1) == 2,
+        "matching gate step-out broadcasts 0x7B67 once");
+    check(!findMemberSnap(parties.getPartyInfo(partySerial), 2).inWarpGate(), "member exited warp gate");
+
+    var dupOutEmpty = parties.stepInWarpGate(bob, false, "");
+    var dupOutSame = parties.stepInWarpGate(bob, false, "StageStartWarpGate_01");
+    check(dupOutEmpty.status() == PartyModels.Status.OK && dupOutSame.status() == PartyModels.Status.OK
+        && warpGateNotices(rxOps, 1) == 2,
+        "duplicate step-out is idempotent without extra 0x7B67 broadcast");
+
+    String maxLenGate = "W".repeat(PartyModels.MAX_WARP_GATE_ID_LENGTH);
+    check(parties.stepInWarpGate(bob, true, maxLenGate).status() == PartyModels.Status.OK
+        && warpGateNotices(rxOps, 1) == 3, "64-char boundary warpGateId accepted");
+    check(parties.stepInWarpGate(bob, false, "").status() == PartyModels.Status.OK
+        && warpGateNotices(rxOps, 1) == 4, "empty-string step-out accepted and broadcast");
+  }
+
+  private static void testPartyWarpGateEmptyStageFallbackAndHook() {
+    SessionManager sessions = new SessionManager();
+    Map<Integer, List<Integer>> rxOps = new HashMap<>();
+    PartyRuntimeService parties =
+        new PartyRuntimeService(
+            sessions,
+            new RoomInviteLobbyService(),
+            st -> true,
+            (peer, pkt) -> rxOps.computeIfAbsent(peer.characterId(), k -> new ArrayList<>()).add(pkt.opcode()),
+            (sess, gate) -> "ALLOWED_GATE".equals(gate));
+    Session alice = makeSession(sessions, 1, "Alice", "TownA", "S1", 0f, 0f);
+    Session bob = makeSession(sessions, 2, "Bob", "TownB", "S1", 5f, 0f);
+    parties.createParty(alice, "EmptyStage", "TownA", 101, "", 1, 4, "", false);
+    parties.invite(alice, "Bob");
+    parties.respondInvite(bob, 0);
+    rxOps.values().forEach(List::clear);
+
+    var mismatch = parties.stepInWarpGate(bob, true, "ALLOWED_GATE");
+    check(mismatch.status() == PartyModels.Status.INVALID_STATE
+        && "STAGE_MISMATCH".equals(mismatch.message()),
+        "empty party stageId still enforces online leader live stage");
+
+    bob.currentStage("TownA");
+    var hookBlocked = parties.stepInWarpGate(bob, true, "GATE_1");
+    check(hookBlocked.status() == PartyModels.Status.INVALID_STATE && warpGateNotices(rxOps, 1) == 0,
+        "custom warpGateValidator hook blocks disallowed gate");
+    var hookAllowed = parties.stepInWarpGate(bob, true, "ALLOWED_GATE");
+    check(hookAllowed.status() == PartyModels.Status.OK && warpGateNotices(rxOps, 1) == 1,
+        "custom warpGateValidator hook allows valid gate");
+  }
+
+  private static void testPartyWarpGateConcurrentLeaveAndKick() throws Exception {
+    for (int round = 0; round < 50; round++) {
+      SessionManager sessions = new SessionManager();
+      Map<Integer, List<Integer>> rxOps = new ConcurrentHashMap<>();
+      PartyRuntimeService parties =
+          new PartyRuntimeService(sessions, new RoomInviteLobbyService(), st -> true, (peer, pkt) ->
+              rxOps.computeIfAbsent(peer.characterId(),
+                  k -> java.util.Collections.synchronizedList(new ArrayList<>())).add(pkt.opcode()));
+      Session alice = makeSession(sessions, 1, "Alice", "TownA", "S1", 0f, 0f);
+      Session bob = makeSession(sessions, 2, "Bob", "TownA", "S1", 5f, 0f);
+      parties.createParty(alice, "ConcRun" + round, "TownA", 101, "TownA", 1, 4, "", false);
+      parties.invite(alice, "Bob");
+      parties.respondInvite(bob, 0);
+
+      CountDownLatch start = new CountDownLatch(1);
+      AtomicReference<Throwable> err = new AtomicReference<>();
+      boolean useLeave = (round % 2 == 0);
+      Thread tWarp = new Thread(() -> {
+        try {
+          start.await();
+          parties.stepInWarpGate(bob, true, "GATE_1");
+        } catch (Throwable ex) {
+          err.compareAndSet(null, ex);
+        }
+      });
+      Thread tExit = new Thread(() -> {
+        try {
+          start.await();
+          if (useLeave) {
+            parties.leave(bob);
+          } else {
+            parties.kick(alice, "Bob");
+          }
+        } catch (Throwable ex) {
+          err.compareAndSet(null, ex);
+        }
+      });
+      tWarp.start();
+      tExit.start();
+      start.countDown();
+      tWarp.join();
+      tExit.join();
+
+      check(err.get() == null, "concurrency round " + round + " threw: " + err.get());
+      check(parties.getMyPartyInfo(2) == null, "round " + round + " Bob removed from party");
+      rxOps.values().forEach(List::clear);
+      var afterExit = parties.stepInWarpGate(bob, true, "GATE_1");
+      check(afterExit.status() == PartyModels.Status.NOT_IN_PARTY
+          && warpGateNotices(rxOps, 1) == 0,
+          "round " + round + " departed Bob cannot broadcast 0x7B67 to original party");
+    }
   }
 
   private static void testAoiDefaultsAndMovementBroadcast() {
