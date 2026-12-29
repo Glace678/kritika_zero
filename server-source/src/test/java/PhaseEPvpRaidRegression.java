@@ -5,6 +5,8 @@
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.Statement;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -14,6 +16,7 @@ import java.util.Map;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
+import org.jfzr.feature.P12ProgressionMiscService;
 import org.jfzr.feature.P12RaidQueries;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
@@ -24,6 +27,7 @@ import org.jfzr.pvp.PvpMatchService;
 import org.jfzr.pvp.RaidInstanceService;
 import org.jfzr.pvp.RankingPersistenceService;
 import org.jfzr.session.Session;
+import org.jfzr.pvp.arena.autobattle.AutoBattleRooms;
 
 public final class PhaseEPvpRaidRegression {
   private PhaseEPvpRaidRegression() {}
@@ -34,6 +38,7 @@ public final class PhaseEPvpRaidRegression {
     try (Database db = new Database(dbPath.toString())) {
       P12WaveStateDao dao = new P12WaveStateDao(db);
       testEmptyLeaderboardsAndReadOnlyRaid(dao);
+      testDisconnectEmptyDbNoTables(dao);
       testPvpLifecycleAndElo(dao);
       testRaidLockoutAndLoot(dao);
       raidMemberReplayAndFinishOrder(dao);
@@ -45,11 +50,13 @@ public final class PhaseEPvpRaidRegression {
       testOpcodeCoverageCounts();
       org.jfzr.pvp.arena.RoomSeatRegression.run(dao);
       testPvpStateMachineAndRewardHardening(dir);
+
+      testDisconnectCleanupAndForfeit(dao);
     } finally {
       Files.deleteIfExists(dbPath);
       Files.deleteIfExists(dir);
     }
-    System.out.println("PASS: PhaseEPvpRaidRegression (all 7 suites passed)");
+    System.out.println("PASS: PhaseEPvpRaidRegression (all 9 suites passed)");
   }
 
   private static void testEmptyLeaderboardsAndReadOnlyRaid(P12WaveStateDao dao) {
@@ -695,6 +702,202 @@ public final class PhaseEPvpRaidRegression {
       try (var rs = ps.executeQuery()) {
         return !rs.next();
       }
+    }
+  }
+
+
+  private static void testDisconnectEmptyDbNoTables(P12WaveStateDao dao) throws Exception {
+    PvpMatchService.onDisconnect(dao, 999);
+    RaidInstanceService.onDisconnect(dao, 999);
+    PartyMiniGameService.onDisconnect(dao, 999);
+    AutoBattleRooms.onDisconnect(dao, 999);
+    P12ProgressionMiscService.clearAutoBattleState(999);
+    try (Connection conn = dao.database().open()) {
+      for (String table : List.of("pvp_match_queue", "pvp_room", "raid_instance",
+          "minigame_match", "p14_auto_room", "p14_auto_seat")) {
+        check(!PvpMatchService.hasTable(conn, table), "empty disconnect created table " + table);
+      }
+    }
+  }
+
+  private static void testDisconnectCleanupAndForfeit(P12WaveStateDao dao) throws Exception {
+    testPvpDisconnect(dao);
+    testRaidDisconnect(dao);
+    testMiniGameDisconnect(dao);
+    testAutoBattleDisconnect(dao);
+  }
+
+  private static void testPvpDisconnect(P12WaveStateDao dao) throws Exception {
+    PvpMatchService.enqueue(dao, 801, "Q801", "RANKED_1V1");
+    check(queryInt(dao, "SELECT count(*) FROM pvp_match_queue WHERE character_id=801") == 1, "queued 801");
+    PvpMatchService.onDisconnect(dao, 801);
+    PvpMatchService.onDisconnect(dao, 801);
+    check(queryInt(dao, "SELECT count(*) FROM pvp_match_queue WHERE character_id=801") == 0, "dequeued 801");
+
+    int waitRoom = PvpMatchService.createRoom(dao, 802, "H802", "Wait", "1V1", "Arena01", 2, 3, true);
+    check(PvpMatchService.joinRoom(dao, waitRoom, 803, "G803", 2), "803 joined wait room");
+    PvpMatchService.onDisconnect(dao, 802);
+    check(queryInt(dao, "SELECT host_id FROM pvp_room WHERE room_serial=" + waitRoom) == 803, "host transferred");
+    check("WAITING".equals(queryStr(dao, "SELECT state FROM pvp_room WHERE room_serial=" + waitRoom)), "still waiting");
+    PvpMatchService.onDisconnect(dao, 803);
+    check("SETTLED".equals(queryStr(dao, "SELECT state FROM pvp_room WHERE room_serial=" + waitRoom)), "empty settled");
+
+    int rankedRoom = PvpMatchService.createRoom(dao, 804, "R804", "Ranked", "1V1", "Arena01", 2, 3, true);
+    check(PvpMatchService.joinRoom(dao, rankedRoom, 805, "R805", 2), "805 joined ranked");
+    PvpMatchService.handlePacket(dao, 804, null, new Packet(PvpMatchService.OP_START_PVP, new byte[0]),
+        new LinkedHashMap<>());
+    PvpMatchService.onDisconnect(dao, 804);
+    check("SETTLED".equals(queryStr(dao, "SELECT state FROM pvp_room WHERE room_serial=" + rankedRoom)),
+        "ranked playing settled");
+    check(queryInt(dao, "SELECT winner_id FROM pvp_match_history WHERE room_serial=" + rankedRoom) == 805,
+        "opponent awarded win");
+    int r805 = queryInt(dao, "SELECT rating FROM pvp_player_rating WHERE character_id=805");
+    int r804 = queryInt(dao, "SELECT rating FROM pvp_player_rating WHERE character_id=804");
+    check(r805 > 1500 && r804 < 1500, "ranked disconnect updated Glicko-2");
+    PvpMatchService.onDisconnect(dao, 804);
+    check(queryInt(dao, "SELECT count(*) FROM pvp_match_history WHERE room_serial=" + rankedRoom) == 1,
+        "ranked disconnect idempotent");
+
+    int unrankedRoom = PvpMatchService.createRoom(dao, 806, "U806", "Practice", "1V1", "Arena01", 2, 3, false);
+    check(PvpMatchService.joinRoom(dao, unrankedRoom, 807, "U807", 2), "807 joined unranked");
+    PvpMatchService.handlePacket(dao, 806, null, new Packet(PvpMatchService.OP_START_PVP, new byte[0]),
+        new LinkedHashMap<>());
+    PvpMatchService.onDisconnect(dao, 806);
+    check("SETTLED".equals(queryStr(dao, "SELECT state FROM pvp_room WHERE room_serial=" + unrankedRoom)),
+        "unranked settled");
+    check(queryInt(dao, "SELECT count(*) FROM pvp_match_history WHERE room_serial=" + unrankedRoom) == 0,
+        "unranked disconnect no rating settlement");
+  }
+
+  private static void testRaidDisconnect(P12WaveStateDao dao) throws Exception {
+    String wk = RaidInstanceService.weekKey(Instant.parse("2026-12-22T12:00:00Z"));
+    int raid = RaidInstanceService.createRaid(dao, 811, 8110L, "RL1", "DiscRaid", "DISC_R1", 3);
+    check(RaidInstanceService.joinRaid(dao, raid, 812, 8120L, "RM2", 2, wk), "812 joined raid");
+    try (Connection conn = dao.database().open(); PreparedStatement ps = conn.prepareStatement(
+        "INSERT INTO raid_join_requester(raid_serial,character_id,account_id,player_name,region_id,"
+            + "level,class_type,requested_at) VALUES(?,813,8130,'Req','DISC_R1',50,1,1)")) {
+      ps.setInt(1, raid);
+      ps.executeUpdate();
+    }
+    RaidInstanceService.onDisconnect(dao, 813);
+    check(queryInt(dao, "SELECT count(*) FROM raid_join_requester WHERE character_id=813") == 0, "requester cleared");
+    RaidInstanceService.onDisconnect(dao, 811);
+    check(queryInt(dao, "SELECT leader_id FROM raid_instance WHERE raid_serial=" + raid) == 812, "leader transferred");
+    check(queryInt(dao, "SELECT leader_account_id FROM raid_instance WHERE raid_serial=" + raid) == 8120,
+        "leader account transferred");
+    RaidInstanceService.onDisconnect(dao, 812);
+    check("DISBANDED".equals(queryStr(dao, "SELECT state FROM raid_instance WHERE raid_serial=" + raid)),
+        "empty raid disbanded");
+    check(queryInt(dao, "SELECT is_recruit FROM raid_instance WHERE raid_serial=" + raid) == 0, "recruit closed");
+
+    int prog = RaidInstanceService.createRaid(dao, 814, 8140L, "RL3", "ProgRaid", "DISC_R2", 3);
+    check(RaidInstanceService.startRaid(dao, prog, 814, wk), "prog raid started");
+    RaidInstanceService.onDisconnect(dao, 814);
+    RaidInstanceService.onDisconnect(dao, 814);
+    check("FAILED".equals(queryStr(dao, "SELECT state FROM raid_instance WHERE raid_serial=" + prog)),
+        "empty in-progress raid failed");
+    check(queryInt(dao, "SELECT count(*) FROM raid_loot_log WHERE raid_serial=" + prog) == 0, "no raid loot");
+    check(queryInt(dao, "SELECT count(*) FROM raid_weekly_lockout WHERE last_raid_serial=" + prog) == 0,
+        "no weekly lockout");
+  }
+
+  private static void testMiniGameDisconnect(P12WaveStateDao dao) throws Exception {
+    long lobby = PartyMiniGameService.autoMatch(dao, 821, "MG1", 9);
+    PartyMiniGameService.onDisconnect(dao, 821);
+    check("ENDED".equals(queryStr(dao, "SELECT state FROM minigame_match WHERE match_id=" + lobby)),
+        "empty lobby ended");
+    check(queryInt(dao, "SELECT reward_granted FROM minigame_match WHERE match_id=" + lobby) == 1,
+        "empty lobby closed without reward");
+
+    long play = PartyMiniGameService.autoMatch(dao, 822, "MG2", 10);
+    PartyMiniGameService.autoMatch(dao, 823, "MG3", 10);
+    PartyMiniGameService.autoMatch(dao, 824, "MG4", 10);
+    check(PartyMiniGameService.startMatch(dao, play, 822, 1000L), "minigame started");
+    PartyMiniGameService.onDisconnect(dao, 822);
+    check("PLAYING".equals(queryStr(dao, "SELECT state FROM minigame_match WHERE match_id=" + play)),
+        "minigame continues with 2 players");
+    check(queryInt(dao, "SELECT active_actor_id FROM minigame_match WHERE match_id=" + play) == 823,
+        "turn advanced to next player");
+    PartyMiniGameService.onDisconnect(dao, 823);
+    PartyMiniGameService.onDisconnect(dao, 823);
+    check("ENDED".equals(queryStr(dao, "SELECT state FROM minigame_match WHERE match_id=" + play)),
+        "minigame ended when <2 players");
+    check(queryInt(dao, "SELECT reward_granted FROM minigame_match WHERE match_id=" + play) == 1,
+        "minigame marked reward_granted on abort");
+  }
+
+  private static void testAutoBattleDisconnect(P12WaveStateDao dao) throws Exception {
+    dao.runAtomic(true, conn -> {
+      try (Statement st = conn.createStatement()) {
+        st.execute("CREATE TABLE IF NOT EXISTS p14_auto_room("
+            + "id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, stage_id TEXT NOT NULL,"
+            + "owner_id INTEGER NOT NULL UNIQUE, cost INTEGER NOT NULL CHECK(cost=0))");
+        st.execute("CREATE TABLE IF NOT EXISTS p14_auto_seat("
+            + "character_id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL,"
+            + "room_id INTEGER NOT NULL REFERENCES p14_auto_room(id) ON DELETE CASCADE,"
+            + "seat INTEGER NOT NULL CHECK(seat IN(0,1)), state TEXT NOT NULL,"
+            + "UNIQUE(room_id,seat), UNIQUE(room_id,account_id))");
+        st.execute("CREATE TABLE IF NOT EXISTS p14_auto_card("
+            + "character_id INTEGER NOT NULL REFERENCES p14_auto_seat(character_id) ON DELETE CASCADE,"
+            + "card_id TEXT NOT NULL, pos_x INTEGER NOT NULL, pos_y INTEGER NOT NULL,"
+            + "PRIMARY KEY(character_id,card_id), UNIQUE(character_id,pos_x,pos_y))");
+        st.execute("INSERT INTO p14_auto_room(id,title,stage_id,owner_id,cost) VALUES(50,'Duel','RgCd01_St01',831,0)");
+        st.execute("INSERT INTO p14_auto_seat(character_id,account_id,room_id,seat,state) VALUES"
+            + "(831,8310,50,0,'LOCKED'),(832,8320,50,1,'POSITIONED')");
+        st.execute("INSERT INTO p14_auto_card(character_id,card_id,pos_x,pos_y) VALUES"
+            + "(831,'CardA',0,0),(832,'CardB',0,0)");
+      }
+      return null;
+    });
+    AutoBattleRooms.onDisconnect(dao, 832);
+    P12ProgressionMiscService.clearAutoBattleState(832);
+    check("IDLE".equals(P12ProgressionMiscService.currentAutoBattleState(832)), "autobattle cache cleared");
+    check(queryInt(dao, "SELECT count(*) FROM p14_auto_seat WHERE character_id=832") == 0, "guest seat freed");
+    check("WAITING".equals(queryStr(dao, "SELECT state FROM p14_auto_seat WHERE character_id=831")),
+        "owner reset to WAITING");
+    check(queryInt(dao, "SELECT count(*) FROM p14_auto_card") == 0, "all cards cleared");
+    check(queryInt(dao, "SELECT count(*) FROM p14_auto_battle_log WHERE room_id=50 AND winner_id=831"
+        + " AND loser_id=832 AND seed_hex='FORFEIT_DISCONNECT'") == 1, "forfeit battle log recorded");
+    check(queryInt(dao, "SELECT rating FROM p14_auto_rating WHERE character_id=831") > 1000, "owner elo up");
+    check(queryInt(dao, "SELECT rating FROM p14_auto_rating WHERE character_id=832") < 1000, "guest elo down");
+    check("LEFT".equals(queryStr(dao, "SELECT status FROM p12_autobattle_session WHERE character_id=832")),
+        "guest session LEFT");
+    check("ROOM_OPEN".equals(queryStr(dao, "SELECT status FROM p12_autobattle_session WHERE character_id=831")),
+        "owner session ROOM_OPEN");
+
+    dao.runAtomic(true, conn -> {
+      try (Statement st = conn.createStatement()) {
+        st.execute("INSERT INTO p14_auto_seat(character_id,account_id,room_id,seat,state) VALUES"
+            + "(832,8320,50,1,'WAITING')");
+      }
+      return null;
+    });
+    AutoBattleRooms.onDisconnect(dao, 831);
+    AutoBattleRooms.onDisconnect(dao, 831);
+    P12ProgressionMiscService.clearAutoBattleState(831);
+    check(queryInt(dao, "SELECT count(*) FROM p14_auto_room WHERE id=50") == 0, "owner disconnect disbanded room");
+    check(queryInt(dao, "SELECT count(*) FROM p14_auto_seat WHERE room_id=50") == 0, "all seats cascaded");
+    check("LEFT".equals(queryStr(dao, "SELECT status FROM p12_autobattle_session WHERE character_id=831")),
+        "owner session LEFT");
+    check("LEFT".equals(queryStr(dao, "SELECT status FROM p12_autobattle_session WHERE character_id=832")),
+        "disbanded guest session LEFT");
+  }
+
+  private static int queryInt(P12WaveStateDao dao, String sql) throws Exception {
+    try (Connection conn = dao.database().open();
+        Statement st = conn.createStatement();
+        ResultSet rs = st.executeQuery(sql)) {
+      check(rs.next(), "missing row for: " + sql);
+      return rs.getInt(1);
+    }
+  }
+
+  private static String queryStr(P12WaveStateDao dao, String sql) throws Exception {
+    try (Connection conn = dao.database().open();
+        Statement st = conn.createStatement();
+        ResultSet rs = st.executeQuery(sql)) {
+      check(rs.next(), "missing row for: " + sql);
+      return rs.getString(1);
     }
   }
 

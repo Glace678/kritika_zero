@@ -416,6 +416,52 @@ public final class PvpMatchService {
     });
   }
 
+  public static void onDisconnect(P12WaveStateDao dao, int characterId) {
+    if (dao == null || characterId <= 0) {
+      return;
+    }
+    dao.runAtomic(true, conn -> {
+      onDisconnectAtomic(conn, characterId);
+      return null;
+    });
+  }
+
+  private static void onDisconnectAtomic(Connection conn, int characterId) throws SQLException {
+    if (hasTable(conn, "pvp_match_queue")) {
+      PvpMatchStore.deleteQueueEntry(conn, characterId);
+    }
+    if (!hasTable(conn, "pvp_room") || !hasTable(conn, "pvp_room_member")) {
+      return;
+    }
+    int roomSerial = PvpMatchStore.findActiveRoom(conn, characterId);
+    if (roomSerial <= 0) {
+      return;
+    }
+    PvpMatchStore.ActiveRoomInfo room = PvpMatchStore.loadActiveRoomInfo(conn, roomSerial);
+    if (room == null) {
+      return;
+    }
+    long now = System.currentTimeMillis();
+    if ("PLAYING".equals(room.state())) {
+      int opponentId = PvpMatchStore.findOpponentInRoom(conn, roomSerial, characterId);
+      if (room.ranked() && opponentId > 0) {
+        recordResult(conn, roomSerial, opponentId, characterId, false, now);
+      } else {
+        PvpMatchStore.markRoomSettled(conn, roomSerial, now);
+      }
+      return;
+    }
+    if ("WAITING".equals(room.state())) {
+      PvpMatchStore.removeRoomMember(conn, roomSerial, characterId);
+      int nextHost = PvpMatchStore.findNextHostInRoom(conn, roomSerial);
+      if (nextHost <= 0) {
+        PvpMatchStore.markRoomSettled(conn, roomSerial, now);
+      } else if (room.hostId() == characterId) {
+        PvpMatchStore.updateRoomHost(conn, roomSerial, nextHost, now);
+      }
+    }
+  }
+
   public static List<MatchHistoryRow> history(P12WaveStateDao dao, int characterId, int limit) {
     return PvpMatchViews.history(dao, characterId, limit);
   }

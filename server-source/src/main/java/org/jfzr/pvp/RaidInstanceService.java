@@ -427,6 +427,54 @@ public final class RaidInstanceService {
     overrides.put("Result", ok ? 0 : 1);
   }
 
+  public static void onDisconnect(P12WaveStateDao dao, int characterId) {
+    if (dao == null || characterId <= 0) {
+      return;
+    }
+    dao.runAtomic(true, conn -> {
+      onDisconnectAtomic(conn, characterId);
+      return null;
+    });
+  }
+
+  private static void onDisconnectAtomic(Connection conn, int characterId) throws SQLException {
+    if (!hasRaidTable(conn)) {
+      return;
+    }
+    if (PvpMatchService.hasTable(conn, "raid_join_requester")) {
+      RaidInstanceStore.deleteJoinRequester(conn, characterId);
+    }
+    if (!PvpMatchService.hasTable(conn, "raid_member")) {
+      return;
+    }
+    int raidSerial = RaidInstanceStore.findActiveRaid(conn, characterId);
+    if (raidSerial <= 0) {
+      return;
+    }
+    RaidInstanceStore.RaidStateInfo info = RaidInstanceStore.loadRaidStateInfo(conn, raidSerial);
+    if (info == null) {
+      return;
+    }
+    long now = System.currentTimeMillis();
+    if ("RECRUITING".equals(info.state())) {
+      RaidInstanceStore.removeMember(conn, raidSerial, characterId);
+      RaidInstanceStore.NextLeader next = RaidInstanceStore.findNextMember(conn, raidSerial);
+      if (next == null) {
+        RaidInstanceStore.disbandRaid(conn, raidSerial, now);
+      } else if (info.leaderId() == characterId) {
+        RaidInstanceStore.transferLeader(conn, raidSerial, next, now);
+      }
+      return;
+    }
+    if ("IN_PROGRESS".equals(info.state())) {
+      RaidInstanceStore.removeMember(conn, raidSerial, characterId);
+      if (RaidInstanceStore.findNextMember(conn, raidSerial) == null) {
+        RaidInstanceStore.failRaidInTx(conn, raidSerial, now);
+      }
+    }
+  }
+
+
   private static void applyMemberEditAtomic(Connection conn, int active, int characterId, int op)
       throws SQLException {
     if (op == OP_LEAVE_RAID) {
