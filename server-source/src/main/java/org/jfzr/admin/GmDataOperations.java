@@ -163,6 +163,90 @@ final class GmDataOperations {
   private static final int RECENT_AUDIT_DENIED_QUOTA = 20;
   private static final int RECENT_AUDIT_LIMIT = 200;
 
+  private static final List<String> VIEW_QUERY_ALLOWLIST =
+      List.of("character_id", "account_id", "id", "owner", "q", "active", "limit", "manifest");
+
+  static String sanitizeActor(String raw) {
+    if (raw == null) {
+      return "anonymous";
+    }
+    String stripped = raw.strip();
+    if (stripped.isEmpty()) {
+      return "anonymous";
+    }
+    StringBuilder out = new StringBuilder(Math.min(stripped.length(), 24));
+    for (int i = 0; i < stripped.length() && out.length() < 24; i++) {
+      char c = stripped.charAt(i);
+      if (Character.isISOControl(c)) {
+        continue;
+      }
+      boolean safe =
+          (c >= 'a' && c <= 'z')
+              || (c >= 'A' && c <= 'Z')
+              || (c >= '0' && c <= '9')
+              || c == '_'
+              || c == '-'
+              || c == '.';
+      out.append(safe ? c : '_');
+    }
+    return out.isEmpty() ? "anonymous" : out.toString();
+  }
+
+  static String sanitizeLabel(String raw, int maxLen) {
+    if (raw == null) {
+      return "";
+    }
+    String stripped = raw.strip();
+    StringBuilder out = new StringBuilder(Math.min(stripped.length(), maxLen));
+    for (int i = 0; i < stripped.length() && out.length() < maxLen; i++) {
+      char c = stripped.charAt(i);
+      if (!Character.isISOControl(c)) {
+        out.append(c);
+      }
+    }
+    return out.toString();
+  }
+
+  static String summarizeViewTarget(String key, Map<String, String> query) {
+    String safeKey = sanitizeLabel(key, 32);
+    if (query == null || query.isEmpty()) {
+      return safeKey;
+    }
+    StringJoiner params = new StringJoiner("&");
+    for (String param : VIEW_QUERY_ALLOWLIST) {
+      String rawVal = query.get(param);
+      if (rawVal == null || rawVal.isBlank()) {
+        continue;
+      }
+      String safeVal = sanitizeLabel(rawVal, 48);
+      if (!safeVal.isEmpty()) {
+        params.add(param + "=" + safeVal);
+      }
+    }
+    return params.length() == 0 ? safeKey : safeKey + "?" + params;
+  }
+
+  static final class ViewAuditDeduplicator {
+    private static final long WINDOW_NS = 5_000_000_000L;
+    private static final int MAX_SESSIONS = 1024;
+    private final Map<String, Long> lastRecorded =
+        new LinkedHashMap<>(64, 0.75f, true) {
+          @Override
+          protected boolean removeEldestEntry(Map.Entry<String, Long> eldest) {
+            return size() > MAX_SESSIONS;
+          }
+        };
+
+    synchronized boolean shouldRecord(String sessionKey, long nowNs) {
+      Long prev = lastRecorded.get(sessionKey);
+      if (prev != null && nowNs - prev < WINDOW_NS) {
+        return false;
+      }
+      lastRecorded.put(sessionKey, nowNs);
+      return true;
+    }
+  }
+
   static final class DeniedAuditThrottle {
     private static final long WINDOW_NS = 60_000_000_000L;
     private static final int PER_KEY_LIMIT = 3;
@@ -221,12 +305,16 @@ final class GmDataOperations {
           List<Map<String, Object>> realOps =
               rows(
                   connection,
-                  RECENT_AUDIT_COLUMNS + "WHERE action <> 'gm_denied' ORDER BY id DESC LIMIT ?",
+                  RECENT_AUDIT_COLUMNS
+                      + "WHERE action NOT IN ('gm_denied','auth_denied','access_denied') "
+                      + "ORDER BY id DESC LIMIT ?",
                   RECENT_AUDIT_REAL_QUOTA);
           List<Map<String, Object>> deniedOps =
               rows(
                   connection,
-                  RECENT_AUDIT_COLUMNS + "WHERE action = 'gm_denied' ORDER BY id DESC LIMIT ?",
+                  RECENT_AUDIT_COLUMNS
+                      + "WHERE action IN ('gm_denied','auth_denied','access_denied') "
+                      + "ORDER BY id DESC LIMIT ?",
                   RECENT_AUDIT_DENIED_QUOTA);
           List<Map<String, Object>> merged = new ArrayList<>(realOps.size() + deniedOps.size());
           merged.addAll(realOps);

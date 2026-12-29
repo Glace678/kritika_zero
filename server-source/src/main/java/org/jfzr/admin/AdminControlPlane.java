@@ -24,6 +24,8 @@ public final class AdminControlPlane implements AutoCloseable {
   private static final int MAX_UNAUTH_PER_IP = 4;
   private static final int MAX_UNAUTH_TOTAL = 12;
   private static final long BODY_READ_TIMEOUT_MS = 2000L;
+  private static final org.slf4j.Logger log =
+      org.slf4j.LoggerFactory.getLogger(AdminControlPlane.class);
   private static final Map<String, String> CONTENT =
       Map.of(
           "/", "text/html; charset=utf-8",
@@ -68,6 +70,8 @@ public final class AdminControlPlane implements AutoCloseable {
   private final ExecutorService tasks = newWorkerPool();
   private final ScheduledExecutorService readWatchdog =
       Executors.newSingleThreadScheduledExecutor(r -> daemonThread("admin-read-timeout", r));
+  private final GmDataOperations.ViewAuditDeduplicator viewAuditDedup =
+      new GmDataOperations.ViewAuditDeduplicator();
   private volatile boolean closed;
 
   private static Thread daemonThread(String name, Runnable task) {
@@ -442,6 +446,7 @@ public final class AdminControlPlane implements AutoCloseable {
     if (!allowed.contains(addr)
         || !hostOk
         || (origin != null && !origin.equals("http://" + host))) {
+      recordDenial(addr, "anonymous", AdminAuth.Role.VIEWER, "origin_or_host", 403);
       throw new AdminAuth.Denied(403);
     }
 
@@ -460,7 +465,13 @@ public final class AdminControlPlane implements AutoCloseable {
       return;
     }
     var token = cookie(httpExchange);
-    var user = auth.validate(token, addr, headers.getFirst("X-P9-CSRF"), post);
+    AdminAuth.Login user;
+    try {
+      user = auth.validate(token, addr, headers.getFirst("X-P9-CSRF"), post);
+    } catch (AdminAuth.Denied ex) {
+      recordDenial(addr, "anonymous", AdminAuth.Role.VIEWER, path, ex.status);
+      throw ex;
+    }
     if (post && path.equals("/api/logout")) {
       auth.logout(token);
       data.record(user.user(), user.role(), "logout");
@@ -480,17 +491,35 @@ public final class AdminControlPlane implements AutoCloseable {
       return;
     }
     if (post) {
+      recordDenial(addr, user.user(), user.role(), path, 403);
       throw new AdminAuth.Denied(403);
     }
 
     renderAuthenticatedView(httpExchange, path, token, addr, user);
   }
 
+  private void recordDenial(
+      String addr, String actor, AdminAuth.Role role, String action, int status) {
+    if (status != 401 && status != 403 && status != 429) {
+      return;
+    }
+    try {
+      data.recordSecurityDenial(addr, actor, role, action, status);
+    } catch (Exception err) {
+      log.warn("Failed to record security denial status={} action={}", status, action, err);
+    }
+  }
+
   private void loginFromForm(HttpExchange httpExchange, String addr) throws Exception {
     var input = body(httpExchange);
-    var id =
-        auth.login(
-            addr, text(input, "user", 40), input.getOrDefault("password", "").toCharArray());
+    String rawUser = text(input, "user", 40);
+    AdminAuth.Issued id;
+    try {
+      id = auth.login(addr, rawUser, input.getOrDefault("password", "").toCharArray());
+    } catch (AdminAuth.Denied ex) {
+      recordDenial(addr, rawUser, AdminAuth.Role.VIEWER, "login", ex.status);
+      throw ex;
+    }
     httpExchange.getResponseHeaders().set("Set-Cookie", sessionCookie(id.token(), 1800));
     data.record(id.profile().user(), id.profile().role(), "login");
     profile(httpExchange, id.profile());
@@ -505,9 +534,21 @@ public final class AdminControlPlane implements AutoCloseable {
       case "/api/view" -> {
         var lookup = parse(httpExchange.getRequestURI().getRawQuery());
         var key = lookup.getOrDefault("view", "live");
-        var out = data.view(key, lookup, user.role());
-        if (!key.equals("live") && !key.equals("audit")) {
-          data.record(user.user(), user.role(), "view:" + key);
+        List<?> out;
+        try {
+          out = data.view(key, lookup, user.role());
+        } catch (AdminAuth.Denied ex) {
+          recordDenial(addr, user.user(), user.role(), "view:" + key, ex.status);
+          throw ex;
+        }
+        boolean shouldAudit =
+            !key.equals("live")
+                && (!key.equals("audit")
+                    || viewAuditDedup.shouldRecord(
+                        user.user() + "#" + System.identityHashCode(user), System.nanoTime()));
+        if (shouldAudit) {
+          String target = GmDataOperations.summarizeViewTarget(key, lookup);
+          data.record(user.user(), user.role(), "view:" + key, target);
         }
 
         reply(httpExchange, 200, Map.of("rows", out, "at", now(), "view", key));

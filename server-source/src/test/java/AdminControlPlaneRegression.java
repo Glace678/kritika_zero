@@ -112,15 +112,52 @@ public final class AdminControlPlaneRegression {
     var admin = login("admin", "SUPER_ADMIN");
     verifyViewPermissions(viewer, operator, admin);
     verifyReadOnlySearchAndInspection(viewer, operator, admin);
+    get(
+        "/api/view?view=characters&q=Jade&character_id=1&limit=10"
+            + "&password=SecretLeak99&token=TokLeak88&cookie=CkLeak77",
+        admin,
+        200);
     String readOnlyAudit = get("/api/view?view=audit", admin, 200).body();
     check(readOnlyAudit.contains("\"event\":\"login\""), "read-only audit records login");
     check(
         readOnlyAudit.contains("\"event\":\"view:characters\""),
         "read-only audit records view:characters");
     check(
+        readOnlyAudit.contains("\"event\":\"view:audit\""),
+        "read-only audit records view:audit");
+    check(
+        readOnlyAudit.contains("\"target\":\"characters?character_id=1\\u0026q=Jade\\u0026limit=10\""),
+        "read-only view audit retains allowlisted query summary");
+    check(
+        readOnlyAudit.contains("\"event\":\"auth_denied\"")
+            && readOnlyAudit.contains("\"event\":\"access_denied\""),
+        "read-only audit records 401/403 denials");
+    check(
+        !readOnlyAudit.contains("SecretLeak99")
+            && !readOnlyAudit.contains("TokLeak88")
+            && !readOnlyAudit.contains("CkLeak77")
+            && !readOnlyAudit.contains(TEST_PASSWORD),
+        "read-only audit excludes sensitive query parameters and passwords");
+    check(
         readOnlyAudit.contains("\"digest\":\"") && readOnlyAudit.contains("\"previous\":\""),
         "read-only audit preserves in-memory hash chain");
+    int auditViewsFirst = countOccurrences(readOnlyAudit, "\"event\":\"view:audit\"");
+    String readOnlyAuditRepeat = get("/api/view?view=audit", admin, 200).body();
+    int auditViewsSecond = countOccurrences(readOnlyAuditRepeat, "\"event\":\"view:audit\"");
+    check(
+        auditViewsSecond == auditViewsFirst,
+        "view=audit deduplicates rapid repeat reads within same session");
     verifyEventStream(viewer, admin);
+    post("/api/login", null, "user=viewer&password=WrongPassLeak123", 401);
+    post("/api/login", null, "user=viewer&password=WrongPassLeak123", 429);
+    String postLoginFailAudit = get("/api/view?view=audit", admin, 200).body();
+    check(
+        postLoginFailAudit.contains("\"target\":\"login:401\"")
+            && postLoginFailAudit.contains("\"target\":\"login:429\""),
+        "read-only audit records 401 and 429 login failures");
+    check(
+        !postLoginFailAudit.contains("WrongPassLeak123"),
+        "read-only audit never stores failed login password");
     for (var currentAccount : List.of(viewer, operator, admin)) {
       post("/api/action", currentAccount, "action=readonly", 403);
       post("/api/logout", new Account(currentAccount.cookie, ""), "", 403);
@@ -128,8 +165,16 @@ public final class AdminControlPlaneRegression {
       post("/api/logout", currentAccount, "", 200);
       get("/api/session", currentAccount, 401);
     }
-    post("/api/login", null, "user=viewer&password=incorrect", 401);
-    post("/api/login", null, "user=viewer&password=incorrect", 429);
+  }
+
+  private static int countOccurrences(String text, String needle) {
+    int count = 0;
+    int idx = 0;
+    while ((idx = text.indexOf(needle, idx)) >= 0) {
+      count++;
+      idx += needle.length();
+    }
+    return count;
   }
 
   private static String field(String json, String key) {

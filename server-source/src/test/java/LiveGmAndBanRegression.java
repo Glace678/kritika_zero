@@ -150,6 +150,8 @@ public final class LiveGmAndBanRegression {
       cleanFixture(dir);
     }
       verifyFairPlayThresholdSnapshotAndConcurrency(dir, sessions);
+        verifySecurityDenialAndViewAudit(db, base);
+      verifyAuditBeforeSideEffectsOnClosedEngine(db, sessions);
     System.out.println("LiveGmAndBanRegression PASS assertions=" + assertions);
   }
 
@@ -3174,5 +3176,208 @@ public final class LiveGmAndBanRegression {
       return;
     }
     throw new AssertionError("FAIL: expected IllegalArgumentException(" + expectedCode + "): " + label);
+  }
+
+  private static void verifySecurityDenialAndViewAudit(Database db, String base) throws Exception {
+    var opClient = HttpClient.newHttpClient();
+    var opLogin =
+        post(
+            opClient,
+            base + "/api/login",
+            null,
+            null,
+            form("user", "operator", "password", "Oper-Strong#2026!LiveGM"));
+    ok(opLogin.statusCode() == 200, "operator login 200");
+    String opCookie = extractCookie(opLogin);
+    String opCsrf = extractJsonString(opLogin.body(), "csrf");
+
+    long deniedRollbackBefore;
+    try (var conn = db.open()) {
+      deniedRollbackBefore =
+          AdminSupport.scalar(
+              conn,
+              "SELECT COUNT(*) FROM p9_admin_audit_log "
+                  + "WHERE action='access_denied' AND target='rollback:403'");
+    }
+    var opRollback =
+        post(
+            opClient,
+            base + "/api/gm",
+            opCookie,
+            opCsrf,
+            form("action", "rollback", "token", "SecretRbTok999"));
+    ok(opRollback.statusCode() == 403, "operator rollback denied 403");
+    try (var conn = db.open()) {
+      long deniedRollbackAfter =
+          AdminSupport.scalar(
+              conn,
+              "SELECT COUNT(*) FROM p9_admin_audit_log "
+                  + "WHERE action='access_denied' AND target='rollback:403'");
+      ok(
+          deniedRollbackAfter == deniedRollbackBefore + 1,
+          "403 rollback persisted in p9_admin_audit_log");
+      ok(
+          AdminSupport.scalar(
+                  conn,
+                  "SELECT COUNT(*) FROM p9_admin_audit_log "
+                      + "WHERE action='access_denied' AND target='rates:403' AND actor='viewer'")
+              >= 1,
+          "viewer 403 rates persisted in p9_admin_audit_log");
+    }
+
+    var viewRes =
+        get(
+            opClient,
+            base
+                + "/api/view?view=characters&character_id=10&account_id=1&limit=25"
+                + "&password=ViewPassLeak555&token=ViewTokLeak444",
+            opCookie);
+    ok(viewRes.statusCode() == 200, "characters view with query params 200");
+
+    long auditViewBefore;
+    try (var conn = db.open()) {
+      auditViewBefore =
+          AdminSupport.scalar(
+              conn, "SELECT COUNT(*) FROM p9_admin_audit_log WHERE action='view:audit'");
+    }
+    ok(get(opClient, base + "/api/view?view=audit", opCookie).statusCode() == 200, "audit view #1");
+    ok(get(opClient, base + "/api/view?view=audit", opCookie).statusCode() == 200, "audit view #2");
+    try (var conn = db.open()) {
+      long auditViewAfter =
+          AdminSupport.scalar(
+              conn, "SELECT COUNT(*) FROM p9_admin_audit_log WHERE action='view:audit'");
+      ok(
+          auditViewAfter == auditViewBefore + 1,
+          "view=audit persisted once and deduplicated within short session window");
+      ok(
+          AdminSupport.scalar(
+                  conn,
+                  "SELECT COUNT(*) FROM p9_admin_audit_log "
+                      + "WHERE action='view:characters' "
+                      + "AND target='characters?character_id=10&account_id=1&limit=25'")
+              >= 1,
+          "view:characters persisted allowlisted query summary");
+    }
+
+    var badClient = HttpClient.newHttpClient();
+    var fail401 =
+        post(
+            badClient,
+            base + "/api/login",
+            null,
+            null,
+            form("user", "viewer", "password", "BadLoginSecret777"));
+    ok(fail401.statusCode() == 401, "bad login returns 401");
+    var fail429 =
+        post(
+            badClient,
+            base + "/api/login",
+            null,
+            null,
+            form("user", "viewer", "password", "BadLoginSecret777"));
+    ok(fail429.statusCode() == 429, "rapid retry login returns 429");
+
+    try (var conn = db.open()) {
+      ok(
+          AdminSupport.scalar(
+                  conn,
+                  "SELECT COUNT(*) FROM p9_admin_audit_log "
+                      + "WHERE action='auth_denied' AND target='login:401' AND actor='viewer'")
+              >= 1,
+          "401 login failure persisted");
+      ok(
+          AdminSupport.scalar(
+                  conn,
+                  "SELECT COUNT(*) FROM p9_admin_audit_log "
+                      + "WHERE action='auth_denied' AND target='login:429' AND actor='viewer'")
+              >= 1,
+          "429 login throttle persisted");
+      for (String secret :
+          List.of(
+              "BadLoginSecret777",
+              "SecretRbTok999",
+              "ViewPassLeak555",
+              "ViewTokLeak444",
+              "Oper-Strong#2026!LiveGM",
+              "Adm1n-Strong#2026!LiveGM",
+              "P9=")) {
+        long leaked =
+            AdminSupport.scalar(
+                conn,
+                "SELECT COUNT(*) FROM p9_admin_audit_log "
+                    + "WHERE instr(actor,?)>0 OR instr(target,?)>0 "
+                    + "OR instr(before_json,?)>0 OR instr(after_json,?)>0",
+                secret,
+                secret,
+                secret,
+                secret);
+        ok(leaked == 0, "no sensitive plaintext leaked into audit log: " + secret);
+      }
+      ok(LiveGmOperator.verifyAuditChain(conn), "audit chain valid after security denial checks");
+    }
+  }
+
+  private static void verifyAuditBeforeSideEffectsOnClosedEngine(
+      Database db, SessionManager sessions) throws Exception {
+    var deliveredCount = new java.util.concurrent.atomic.AtomicInteger();
+    var victimChannel = new EmbeddedChannel();
+    var victimSession = new Session(sessions.nextId(), victimChannel, Stage.GAME);
+    victimSession.account("victim_closed_engine");
+    victimSession.characterId(10);
+    sessions.add(victimSession);
+    try {
+      var engine = new SqliteWriteBatchEngine(db, 8, 3);
+      var gm = new LiveGmOperator(db, sessions, engine);
+      try {
+        gm.setNoticeBroadcaster((sess, pkt) -> deliveredCount.incrementAndGet());
+        Class<?> roleClass = Class.forName("org.jfzr.admin.AdminAuth$Role");
+        Class<?> loginClass = Class.forName("org.jfzr.admin.AdminAuth$Login");
+        var valueOf = roleClass.getDeclaredMethod("valueOf", String.class);
+        valueOf.setAccessible(true);
+        Object superAdmin = valueOf.invoke(null, "SUPER_ADMIN");
+        var loginCtor =
+            loginClass.getDeclaredConstructor(
+                String.class, roleClass, String.class, long.class, String.class);
+        loginCtor.setAccessible(true);
+        Object adminLogin =
+            loginCtor.newInstance("admin", superAdmin, "", AdminSupport.now() + 60, "127.0.0.1");
+        var execMethod =
+            LiveGmOperator.class.getDeclaredMethod("execute", loginClass, Map.class);
+        execMethod.setAccessible(true);
+
+        // Close engine before broadcast and kick: both must fail BEFORE side effects
+        engine.close();
+
+        boolean broadcastFailed = false;
+        try {
+          execMethod.invoke(
+              gm, adminLogin, Map.of("action", "broadcast", "message", "must not broadcast"));
+        } catch (java.lang.reflect.InvocationTargetException ite) {
+          broadcastFailed = ite.getCause() instanceof RejectedExecutionException;
+        }
+        ok(broadcastFailed, "broadcast fails with RejectedExecutionException when engine closed");
+        ok(
+            deliveredCount.get() == 0,
+            "closed engine triggers zero broadcast side effects got=" + deliveredCount.get());
+
+        boolean kickFailed = false;
+        try {
+          execMethod.invoke(
+              gm,
+              adminLogin,
+              Map.of("action", "kick", "target_type", "ACCOUNT", "target_value", "victim_closed_engine"));
+        } catch (java.lang.reflect.InvocationTargetException ite) {
+          kickFailed = ite.getCause() instanceof RejectedExecutionException;
+        }
+        ok(kickFailed, "kick fails with RejectedExecutionException when engine closed");
+        ok(!victimSession.isRevoked(), "closed engine triggers zero kick side effects");
+      } finally {
+        gm.close();
+        engine.close();
+      }
+    } finally {
+      sessions.remove(victimSession);
+      victimChannel.finishAndReleaseAll();
+    }
   }
 }
