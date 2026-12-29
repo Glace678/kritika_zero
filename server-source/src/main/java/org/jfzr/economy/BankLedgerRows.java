@@ -45,6 +45,17 @@ final class BankLedgerRows {
                     UNIQUE (owner_id, category, page, slot)
                 )
                 """);
+      st.execute(
+          """
+                CREATE TABLE IF NOT EXISTS p8_bank_item_status (
+                    bank_item_id INTEGER NOT NULL REFERENCES p8_bank_item(id) ON DELETE CASCADE,
+                    kind TEXT NOT NULL CHECK(kind IN ('STATUS','BASE','ENHANCE')),
+                    status_key TEXT NOT NULL,
+                    value REAL NOT NULL,
+                    source TEXT NOT NULL,
+                    PRIMARY KEY (bank_item_id, kind, status_key)
+                )
+                """);
     }
   }
 

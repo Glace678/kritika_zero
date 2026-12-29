@@ -18,7 +18,9 @@ import static org.jfzr.economy.BankItemTransfers.depositIntoSlot;
 import static org.jfzr.economy.BankItemTransfers.moveToEmptySlot;
 import static org.jfzr.economy.BankItemTransfers.readDepositSource;
 import static org.jfzr.economy.BankItemTransfers.readDestinationBag;
+import static org.jfzr.economy.BankItemTransfers.requireBankableItem;
 import static org.jfzr.economy.BankItemTransfers.requireBankablePity;
+import static org.jfzr.economy.BankItemTransfers.requireSharedBankable;
 import static org.jfzr.economy.BankItemTransfers.swapBankSlots;
 import static org.jfzr.economy.BankLedgerRows.compactSlot;
 import static org.jfzr.economy.BankLedgerRows.ensureSchema;
@@ -183,6 +185,7 @@ public final class BankService {
           }
 
           DepositSource deposit = readDepositSource(connection, characterId, fromTab, fromSlot);
+          requireBankableItem(toCategory, deposit);
           FeatureDb.InvRow bagBefore = deposit.bag();
           if (count > bagBefore.count()) {
             throw new IllegalArgumentException("Deposit count exceeds stack");
@@ -276,6 +279,11 @@ public final class BankService {
       BankItem target = to.read(connection);
       if (from.equals(to)) {
         return new MoveResult(source, source, source, source);
+      }
+      if (fromCat == 0 && toCat >= 1) {
+        requireSharedBankable(connection, source);
+      } else if (fromCat >= 1 && toCat == 0 && target != null) {
+        requireSharedBankable(connection, target);
       }
       if (target == null) {
         return moveToEmptySlot(connection, from, to, source, count);

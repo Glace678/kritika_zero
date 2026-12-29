@@ -6,7 +6,9 @@ package org.jfzr.economy;
 
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import org.jfzr.economy.BankService.BankItem;
 import org.jfzr.economy.BankService.MoveResult;
 import org.jfzr.economy.zenith.StockIdentity;
@@ -35,16 +37,26 @@ final class BankItemTransfers {
   }
 
   record DepositSource(
-      FeatureDb.InvRow bag, int enhancement, String grade, double durability) {}
+      FeatureDb.InvRow bag,
+      int enhancement,
+      String grade,
+      double durability,
+      String expireTime,
+      String bindType,
+      String inventoryTab) {}
+
+  private record StatusRow(String kind, String key, double value, String source) {}
 
   static DepositSource readDepositSource(
       Connection connection, long characterId, int fromTab, int fromSlot) throws SQLException {
-    try (var findCharacterInventory =
-        connection.prepareStatement(
-            "SELECT id,slot_index,tab,item_row_id,item_id,stack_count,equipped,COALESCE(option_choice,''),"
-                + "COALESCE(enhance_level,0),COALESCE(grade,''),COALESCE(durability,0) "
-                + "FROM character_inventory WHERE character_id=? AND equipped=0 "
-                + "AND tab=? AND slot_index=?")) {
+    String sql =
+        "SELECT v.id,v.slot_index,v.tab,v.item_row_id,v.item_id,v.stack_count,v.equipped,"
+            + "COALESCE(v.option_choice,''),COALESCE(v.enhance_level,0),COALESCE(v.grade,''),"
+            + "COALESCE(v.durability,0),v.expire_time,i.BindType,i.InventoryTab "
+            + "FROM character_inventory v "
+            + "JOIN ItemInfo i ON i.row_id=v.item_row_id AND i.Id=v.item_id "
+            + "WHERE v.character_id=? AND v.equipped=0 AND v.tab=? AND v.slot_index=?";
+    try (var findCharacterInventory = connection.prepareStatement(sql)) {
       findCharacterInventory.setLong(1, characterId);
       findCharacterInventory.setInt(2, fromTab);
       findCharacterInventory.setInt(3, fromSlot);
@@ -52,7 +64,6 @@ final class BankItemTransfers {
         if (!rows.next()) {
           throw new IllegalArgumentException("Bag item not found");
         }
-
         FeatureDb.InvRow bagBefore =
             new FeatureDb.InvRow(
                 rows.getLong(1),
@@ -63,7 +74,42 @@ final class BankItemTransfers {
                 rows.getInt(6),
                 false,
                 rows.getString(8));
-        return new DepositSource(bagBefore, rows.getInt(9), rows.getString(10), rows.getDouble(11));
+        return new DepositSource(
+            bagBefore,
+            rows.getInt(9),
+            rows.getString(10),
+            rows.getDouble(11),
+            rows.getString(12),
+            rows.getString(13),
+            rows.getString(14));
+      }
+    }
+  }
+
+  static void requireBankableItem(int toCategory, DepositSource deposit) {
+    String expireTime = deposit.expireTime();
+    if (expireTime != null && !expireTime.isBlank()) {
+      throw new IllegalArgumentException("Timed items cannot be stored in bank");
+    }
+    String rawTab = deposit.inventoryTab();
+    String tab = rawTab == null ? "" : rawTab.trim().toUpperCase(Locale.ROOT);
+    if ("QUEST_TAB".equals(tab) || "PENDING".equals(tab)) {
+      throw new IllegalArgumentException("Quest or pending items cannot be stored in bank");
+    }
+    if (toCategory >= 1 && !TradeModels.isTradable(deposit.bindType(), rawTab)) {
+      throw new IllegalArgumentException("Bound or non-tradable item cannot enter shared bank");
+    }
+  }
+
+  static void requireSharedBankable(Connection connection, BankItem item) throws SQLException {
+    String sql = "SELECT BindType,InventoryTab FROM ItemInfo WHERE row_id=? AND Id=? LIMIT 1";
+    try (var query = connection.prepareStatement(sql)) {
+      query.setLong(1, item.itemRowId());
+      query.setString(2, item.itemId());
+      try (var rows = query.executeQuery()) {
+        if (!rows.next() || !TradeModels.isTradable(rows.getString(1), rows.getString(2))) {
+          throw new IllegalArgumentException("Bound or non-tradable item cannot enter shared bank");
+        }
       }
     }
   }
@@ -80,6 +126,7 @@ final class BankItemTransfers {
       throws SQLException {
     FeatureDb.InvRow bagBefore = deposit.bag();
     int enh = deposit.enhancement();
+    boolean hasStatus = hasEquipmentStatus(connection, bagBefore.id());
     if (existing == null) {
       EconomyTransaction.change(
           connection,
@@ -96,10 +143,16 @@ final class BankItemTransfers {
           deposit.grade(),
           deposit.durability(),
           bagBefore.optionChoice());
-      return findSlot(connection, owner, toCategory, toPage, toSlot);
+      BankItem stored = findSlot(connection, owner, toCategory, toPage, toSlot);
+      if (hasStatus) {
+        copyEquipmentStatusToBank(connection, bagBefore.id(), stored.id());
+      }
+      return stored;
     } else if (existing.itemId().equals(bagBefore.itemId())
         && existing.enhanceLevel() == 0
-        && enh == 0) {
+        && enh == 0
+        && !hasStatus
+        && !hasBankStatus(connection, existing.id())) {
       int merged = Math.addExact(existing.stackCount(), count);
       EconomyTransaction.change(
           connection, "UPDATE p8_bank_item SET stack_count=? WHERE id=?", merged, existing.id());
@@ -119,6 +172,12 @@ final class BankItemTransfers {
           "DELETE FROM character_inventory WHERE id=? AND character_id=?",
           bagBefore.id(),
           characterId);
+      if (TradeModels.tableExists(connection, "equipment_instance_status")) {
+        EconomyTransaction.change(
+            connection,
+            "DELETE FROM equipment_instance_status WHERE instance_id=?",
+            bagBefore.id());
+      }
     } else {
       int left = bagBefore.count() - count;
       EconomyTransaction.change(
@@ -182,7 +241,10 @@ final class BankItemTransfers {
       throws SQLException {
     if (destExisting == null) {
       return insertWithdrawnItem(connection, characterId, src, toTab, toSlot, count);
-    } else if (destExisting.itemId().equals(src.itemId()) && src.enhanceLevel() == 0) {
+    } else if (destExisting.itemId().equals(src.itemId())
+        && src.enhanceLevel() == 0
+        && !hasBankStatus(connection, src.id())
+        && !hasEquipmentStatus(connection, destExisting.id())) {
       int merged = Math.addExact(destExisting.count(), count);
       EconomyTransaction.change(
           connection,
@@ -229,8 +291,10 @@ final class BankItemTransfers {
       currentFindCharacterInventory.setInt(3, toSlot);
       try (var currentRows = currentFindCharacterInventory.executeQuery()) {
         currentRows.next();
+        long newInstanceId = currentRows.getLong(1);
+        restoreBankStatusToEquipment(connection, src.id(), newInstanceId);
         return new FeatureDb.InvRow(
-            currentRows.getLong(1),
+            newInstanceId,
             toSlot,
             toTab,
             src.itemRowId(),
@@ -279,13 +343,102 @@ final class BankItemTransfers {
     if (count != source.stackCount()) {
       throw new IllegalArgumentException("Partial swap unsupported");
     }
+    List<StatusRow> sourceStatus = readBankStatus(connection, source.id());
+    List<StatusRow> targetStatus = readBankStatus(connection, target.id());
     // Slots are unique and must stay in range, so swap both snapshots inside this transaction.
     int cleared = EconomyTransaction.change(connection,
         "DELETE FROM p8_bank_item WHERE id IN (?,?)", source.id(), target.id());
     requireAffected(cleared, 2);
     to.insert(connection, source, count);
     from.insert(connection, target, target.stackCount());
-    return new MoveResult(source, from.read(connection), target, to.read(connection));
+    BankItem fromAfter = from.read(connection);
+    BankItem toAfter = to.read(connection);
+    writeBankStatus(connection, toAfter.id(), sourceStatus);
+    writeBankStatus(connection, fromAfter.id(), targetStatus);
+    return new MoveResult(source, fromAfter, target, toAfter);
+  }
+
+  private static boolean hasEquipmentStatus(Connection connection, long instanceId)
+      throws SQLException {
+    if (!TradeModels.tableExists(connection, "equipment_instance_status")) {
+      return false;
+    }
+    try (var query = connection.prepareStatement(
+        "SELECT 1 FROM equipment_instance_status WHERE instance_id=? LIMIT 1")) {
+      query.setLong(1, instanceId);
+      try (var rows = query.executeQuery()) {
+        return rows.next();
+      }
+    }
+  }
+
+  private static boolean hasBankStatus(Connection connection, long bankItemId) throws SQLException {
+    try (var query = connection.prepareStatement(
+        "SELECT 1 FROM p8_bank_item_status WHERE bank_item_id=? LIMIT 1")) {
+      query.setLong(1, bankItemId);
+      try (var rows = query.executeQuery()) {
+        return rows.next();
+      }
+    }
+  }
+
+  private static void copyEquipmentStatusToBank(
+      Connection connection, long instanceId, long bankItemId) throws SQLException {
+    EconomyTransaction.change(
+        connection,
+        "INSERT INTO p8_bank_item_status(bank_item_id,kind,status_key,value,source) "
+            + "SELECT ?,kind,status_key,value,source FROM equipment_instance_status WHERE instance_id=?",
+        bankItemId,
+        instanceId);
+  }
+
+  private static void restoreBankStatusToEquipment(
+      Connection connection, long bankItemId, long instanceId) throws SQLException {
+    if (!TradeModels.tableExists(connection, "equipment_instance_status")) {
+      return;
+    }
+    EconomyTransaction.change(
+        connection,
+        "INSERT INTO equipment_instance_status(instance_id,kind,status_key,value,source) "
+            + "SELECT ?,kind,status_key,value,source FROM p8_bank_item_status WHERE bank_item_id=?",
+        instanceId,
+        bankItemId);
+  }
+
+  private static List<StatusRow> readBankStatus(Connection connection, long bankItemId)
+      throws SQLException {
+    var out = new ArrayList<StatusRow>();
+    try (var query = connection.prepareStatement(
+        "SELECT kind,status_key,value,source FROM p8_bank_item_status WHERE bank_item_id=?")) {
+      query.setLong(1, bankItemId);
+      try (var rows = query.executeQuery()) {
+        while (rows.next()) {
+          out.add(new StatusRow(
+              rows.getString(1), rows.getString(2), rows.getDouble(3), rows.getString(4)));
+        }
+      }
+    }
+    return out;
+  }
+
+  private static void writeBankStatus(
+      Connection connection, long bankItemId, List<StatusRow> rows) throws SQLException {
+    if (rows.isEmpty()) {
+      return;
+    }
+    String sql =
+        "INSERT INTO p8_bank_item_status(bank_item_id,kind,status_key,value,source) VALUES(?,?,?,?,?)";
+    try (var insert = connection.prepareStatement(sql)) {
+      for (StatusRow row : rows) {
+        insert.setLong(1, bankItemId);
+        insert.setString(2, row.kind());
+        insert.setString(3, row.key());
+        insert.setDouble(4, row.value());
+        insert.setString(5, row.source());
+        insert.addBatch();
+      }
+      insert.executeBatch();
+    }
   }
 
   private static void requireAffected(int actual, int expected) throws SQLException {
