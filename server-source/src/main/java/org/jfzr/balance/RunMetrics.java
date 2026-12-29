@@ -157,25 +157,20 @@ public final class RunMetrics {
     }
     // The dated native table tops out at SS. SSS is an economy tier only, not an unsupported wire
     // string.
-    String tier;
-    if (score >= 180) {
-      tier = "SSS";
-    } else {
-      if (score >= 110) {
-        tier = "SS";
-      } else {
-        if (score >= 80) {
-          tier = "S";
-        } else {
-          if (score >= 62) {
-            tier = "A";
-          } else {
-            tier = "B";
-          }
-        }
-      }
-    }
-
+    String tier = tierOf(score);
     return new Snapshot(kills, hits, deaths, score, tier, "SSS".equals(tier) ? "SS" : tier);
+  }
+
+  private static String tierOf(long score) {
+    if (score >= 180) {
+      return "SSS";
+    }
+    if (score >= 110) {
+      return "SS";
+    }
+    if (score >= 80) {
+      return "S";
+    }
+    return score >= 62 ? "A" : "B";
   }
 }
