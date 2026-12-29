@@ -821,6 +821,150 @@ public final class LiveGmAndBanRegression {
     ok(repeatRecallRes.statusCode() == 400, "repeat batch recall rejected 400");
 
     verifyMailMissingCatalogAndCaps(db, adminClient, base, aCookie, csrf);
+    verifyMailControlCharsAndOperatorQuota(db, adminClient, base, aCookie, csrf);
+  }
+
+  private static void verifyMailControlCharsAndOperatorQuota(
+      Database db, HttpClient adminClient, String base, String aCookie, String csrf)
+      throws Exception {
+    long mailBefore = countRowsIfTableExists(db, "track2_mail");
+    long auditBefore = countRowsIfTableExists(db, "p9_admin_audit_log");
+
+    for (String badTitle :
+        new String[] {"标题\r\n注入", "标题\n换行", "标题\u0000截断", "标题\u0007响铃", "\r\n"}) {
+      var res =
+          post(
+              adminClient,
+              base + "/api/gm",
+              aCookie,
+              csrf,
+              form("action", "send_mail", "owner", "10", "title", badTitle, "gold", "10"));
+      ok(res.statusCode() == 400, "control-char title rejected 400 got=" + res.statusCode());
+    }
+    for (String badMsg :
+        new String[] {"正文\r\n注入", "正文\r回车", "正文\u0000空字节", "正文\u0007响铃"}) {
+      var res =
+          post(
+              adminClient,
+              base + "/api/gm",
+              aCookie,
+              csrf,
+              form(
+                  "action",
+                  "send_mail",
+                  "owner",
+                  "10",
+                  "title",
+                  "正常标题",
+                  "message",
+                  badMsg,
+                  "gold",
+                  "10"));
+      ok(res.statusCode() == 400, "control-char message rejected 400 got=" + res.statusCode());
+    }
+    ok(
+        countRowsIfTableExists(db, "track2_mail") == mailBefore
+            && countRowsIfTableExists(db, "p9_admin_audit_log") == auditBefore,
+        "rejected control-char mails write zero mail and audit rows");
+
+    String multilineBody = "第一行通知\n第二行奖励说明";
+    var multilineRes =
+        post(
+            adminClient,
+            base + "/api/gm",
+            aCookie,
+            csrf,
+            form(
+                "action",
+                "send_mail",
+                "owner",
+                "10",
+                "title",
+                "多行正文测试",
+                "message",
+                multilineBody,
+                "gold",
+                "10"));
+    ok(multilineRes.statusCode() == 200, "multiline message with \\n accepted 200");
+    try (var conn = db.open()) {
+      var saved =
+          AdminSupport.rows(
+              conn, "SELECT message FROM track2_mail WHERE title=? ORDER BY id DESC LIMIT 1",
+              "多行正文测试");
+      ok(
+          !saved.isEmpty() && multilineBody.equals(saved.getFirst().get("message")),
+          "multiline message persisted with \\n intact");
+    }
+
+    var opClient = HttpClient.newHttpClient();
+    var opLogin =
+        post(
+            opClient,
+            base + "/api/login",
+            null,
+            null,
+            form("user", "operator", "password", "Oper-Strong#2026!LiveGM"));
+    ok(opLogin.statusCode() == 200, "operator login 200");
+    String opCookie = extractCookie(opLogin);
+    String opCsrf = extractJsonString(opLogin.body(), "csrf");
+
+    for (int i = 1; i <= 10; i++) {
+      var opSend =
+          post(
+              opClient,
+              base + "/api/gm",
+              opCookie,
+              opCsrf,
+              form("action", "send_mail", "owner", "10", "title", "配额测试" + i, "gold", "10"));
+      ok(opSend.statusCode() == 200, "operator send_mail within quota ok at i=" + i);
+    }
+
+    long mailBeforeQuota = countRowsIfTableExists(db, "track2_mail");
+    long deniedAuditBefore;
+    try (var conn = db.open()) {
+      deniedAuditBefore =
+          AdminSupport.scalar(
+              conn, "SELECT COUNT(*) FROM p9_admin_audit_log WHERE action='send_mail_denied'");
+    }
+    var overQuotaRes =
+        post(
+            opClient,
+            base + "/api/gm",
+            opCookie,
+            opCsrf,
+            form("action", "send_mail", "owner", "10", "title", "超配额邮件", "gold", "10"));
+    ok(overQuotaRes.statusCode() == 400, "11th operator send_mail rejected 400 by quota");
+    ok(
+        countRowsIfTableExists(db, "track2_mail") == mailBeforeQuota,
+        "quota-rejected send_mail writes zero track2_mail rows");
+    try (var conn = db.open()) {
+      var deniedRows =
+          AdminSupport.rows(
+              conn,
+              "SELECT actor,after_json FROM p9_admin_audit_log "
+                  + "WHERE action='send_mail_denied' ORDER BY id DESC LIMIT 1");
+      ok(
+          AdminSupport.scalar(
+                  conn, "SELECT COUNT(*) FROM p9_admin_audit_log WHERE action='send_mail_denied'")
+              == deniedAuditBefore + 1,
+          "quota rejection wrote send_mail_denied audit row");
+      ok(
+          !deniedRows.isEmpty()
+              && "operator".equals(deniedRows.getFirst().get("actor"))
+              && String.valueOf(deniedRows.getFirst().get("after_json"))
+                  .contains("mail_quota_exceeded"),
+          "send_mail_denied audit records actor and mail_quota_exceeded");
+      ok(LiveGmOperator.verifyAuditChain(conn), "audit chain valid after mail quota denial");
+    }
+
+    var adminStillAllowed =
+        post(
+            adminClient,
+            base + "/api/gm",
+            aCookie,
+            csrf,
+            form("action", "send_mail", "owner", "10", "title", "超管隔离验证", "gold", "10"));
+    ok(adminStillAllowed.statusCode() == 200, "super admin mail quota isolated from operator");
   }
 
   private static void verifyMailMissingCatalogAndCaps(
@@ -1921,6 +2065,44 @@ public final class LiveGmAndBanRegression {
     ok(
         auditView.statusCode() == 200 && auditView.body().contains("\"event\":\"rates\""),
         "recentAudit still retains real rates record after flood");
+
+    // Denied audit must strip ISO control chars from sub and truncate target to <= 32 chars
+    Session subAttacker = new Session(sessions.nextId(), null, Stage.GAME);
+    subAttacker.account("sub_ctrl_attacker");
+    subAttacker.characterId(778);
+    var longSubRes =
+        LiveGmOperator.dispatchInGameGmCommand(
+            subAttacker, "/gm " + "\u0007ab\u0000cd" + "x".repeat(60) + "\r\nignored");
+    ok(
+        Boolean.FALSE.equals(longSubRes.get("ok"))
+            && "access_denied".equals(longSubRes.get("error")),
+        "unauthorized long control-char sub denied");
+    var onlyCtrlSubRes =
+        LiveGmOperator.dispatchInGameGmCommand(subAttacker, "/gm \u0000\u0007\u001b");
+    ok(
+        Boolean.FALSE.equals(onlyCtrlSubRes.get("ok"))
+            && "access_denied".equals(onlyCtrlSubRes.get("error")),
+        "unauthorized all-control sub denied");
+    try (var conn = db.open()) {
+      var rows =
+          AdminSupport.rows(
+              conn,
+              "SELECT target,after_json FROM p9_admin_audit_log "
+                  + "WHERE action='gm_denied' AND actor='sub_ctrl_attacker' ORDER BY id");
+      ok(rows.size() == 2, "two sanitized gm_denied rows recorded for sub_ctrl_attacker");
+      String firstTarget = String.valueOf(rows.get(0).get("target"));
+      String secondTarget = String.valueOf(rows.get(1).get("target"));
+      ok(
+          firstTarget.length() == 32
+              && firstTarget.equals("abcd" + "x".repeat(28))
+              && firstTarget.codePoints().noneMatch(Character::isISOControl),
+          "denied audit sub stripped control chars and truncated to 32 got=" + firstTarget);
+      ok(
+          "unknown".equals(secondTarget)
+              && secondTarget.codePoints().noneMatch(Character::isISOControl),
+          "all-control sub falls back safely to unknown got=" + secondTarget);
+      ok(LiveGmOperator.verifyAuditChain(conn), "audit chain valid after sanitized gm_denied");
+    }
   }
 
   private static void verifySaveBackup(
