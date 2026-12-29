@@ -40,11 +40,24 @@ public final class FairPlayBanStore {
   private static final Set<Database> TABLE_PRESENT = Collections.newSetFromMap(new WeakHashMap<>());
   private static final Map<Database, Object> WRITE_LOCKS =
       Collections.synchronizedMap(new WeakHashMap<>());
+  private static final Map<Database, SessionManager> SESSIONS =
+      Collections.synchronizedMap(new WeakHashMap<>());
 
   private FairPlayBanStore() {}
 
   private static Object writeLock(Database db) {
     return WRITE_LOCKS.computeIfAbsent(db, unused -> new Object());
+  }
+
+  public static void bindSessions(Database db, SessionManager sessions) {
+    if (db == null) {
+      return;
+    }
+    if (sessions == null) {
+      SESSIONS.remove(db);
+    } else {
+      SESSIONS.put(db, sessions);
+    }
   }
 
   /**
@@ -288,8 +301,11 @@ public final class FairPlayBanStore {
                     && val.equals(isa.getAddress().getHostAddress());
             default -> false;
           };
-      if (match && clientSession.channel() != null) {
-        clientSession.channel().close();
+      if (match) {
+        clientSession.revoke();
+        if (clientSession.channel() != null) {
+          clientSession.channel().close();
+        }
         kicked++;
       }
     }
@@ -323,7 +339,6 @@ public final class FairPlayBanStore {
             ? account.trim()
             : Long.toString(decision.owner());
     long banId = 0;
-
     synchronized (writeLock(db)) {
       initOnce(db);
       try (var connection = db.open();
@@ -345,9 +360,10 @@ public final class FairPlayBanStore {
 
     SessionObservations.add(db, decision);
     if (shouldBan) {
-      kickMatching(sessions, targetType, targetVal);
+      SessionManager activeSessions = sessions != null ? sessions : SESSIONS.get(db);
+      kickMatching(activeSessions, targetType, targetVal);
       if (decision.owner() > 0 && "ACCOUNT".equals(targetType)) {
-        kickMatching(sessions, "CHARACTER", Long.toString(decision.owner()));
+        kickMatching(activeSessions, "CHARACTER", Long.toString(decision.owner()));
       }
     }
     return banId;

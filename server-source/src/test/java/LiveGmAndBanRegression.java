@@ -1,3 +1,4 @@
+import io.netty.channel.embedded.EmbeddedChannel;
 import java.net.*;
 import java.net.http.*;
 import java.nio.charset.StandardCharsets;
@@ -7,7 +8,9 @@ import java.util.concurrent.*;
 import org.jfzr.admin.*;
 import org.jfzr.data.Database;
 import org.jfzr.fairplay.*;
+import org.jfzr.session.Session;
 import org.jfzr.session.SessionManager;
+import org.jfzr.session.Stage;
 
 /**
  * End-to-end verification of live read-write GM operations (-AdminWrite), persistent SHA-256 audit
@@ -452,19 +455,55 @@ public final class LiveGmAndBanRegression {
 
   private static void verifyAutomaticSuspension(Database db, SessionManager sessions)
       throws Exception {
-    // Auto-suspend enforcement from FairPlayEnforcementEngine decision
-    var fp = new FairPlayEnforcementEngine(FairPlayEnforcementEngine.Policy.standard());
-    var hardSig = CombatConsistencyValidator.damage(50000, 1000); // hard 50x spike -> AUTO_SUSPEND
-    var dec = fp.assess(20, 5000, hardSig);
-    ok(
-        dec.grade() == FairPlayEnforcementEngine.Grade.AUTO_SUSPEND,
-        "hard damage triggers AUTO_SUSPEND");
-    long autoBanId =
-        FairPlayBanStore.enforceDecision(db, sessions, dec, "player2", "10.0.0.5", true);
-    ok(autoBanId > 0, "auto-suspend persisted ban");
-    ok(
-        FairPlayBanStore.isBanned(db, "player2", 20, "10.0.0.5"),
-        "auto-suspended player2 blocked at login");
+    FairPlayBanStore.bindSessions(db, sessions);
+
+    // Synchronous revocation visibility on kickMatching without waiting for async Netty close
+    var p1Channel = new EmbeddedChannel();
+    var p1Session = new Session(sessions.nextId(), p1Channel, Stage.GAME);
+    p1Session.account("player1");
+    sessions.add(p1Session);
+    try {
+      int kicked = FairPlayBanStore.kickMatching(sessions, "ACCOUNT", "player1");
+      ok(kicked == 1, "kickMatching matched player1 session");
+      ok(p1Session.isRevoked(), "kickMatching synchronously sets session revoked=true");
+    } finally {
+      sessions.remove(p1Session);
+      p1Channel.finishAndReleaseAll();
+    }
+
+    // Auto-suspend enforcement with sessions=null resolves bound SessionManager and revokes all sibling sessions
+    var p2ChannelA = new EmbeddedChannel();
+    var p2ChannelB = new EmbeddedChannel();
+    var p2SessionA = new Session(sessions.nextId(), p2ChannelA, Stage.GAME);
+    var p2SessionB = new Session(sessions.nextId(), p2ChannelB, Stage.GATEWAY);
+    p2SessionA.account("player2");
+    p2SessionB.account("player2");
+    sessions.add(p2SessionA);
+    sessions.add(p2SessionB);
+    try {
+      var fp = new FairPlayEnforcementEngine(FairPlayEnforcementEngine.Policy.standard());
+      var hardSig = CombatConsistencyValidator.damage(50000, 1000); // hard 50x spike -> AUTO_SUSPEND
+      var dec = fp.assess(20, 5000, hardSig);
+      ok(
+          dec.grade() == FairPlayEnforcementEngine.Grade.AUTO_SUSPEND,
+          "hard damage triggers AUTO_SUSPEND");
+      long autoBanId =
+          FairPlayBanStore.enforceDecision(db, null, dec, "player2", "10.0.0.5", true);
+      ok(autoBanId > 0, "auto-suspend persisted ban");
+      ok(p2SessionA.isRevoked(), "sibling game session revoked when enforceDecision receives sessions=null");
+      ok(p2SessionB.isRevoked(), "sibling gateway session revoked when enforceDecision receives sessions=null");
+      ok(
+          FairPlayBanStore.isBanned(db, "player2", 20, "10.0.0.5"),
+          "auto-suspended player2 blocked at login");
+      ok(
+          FairPlayBanStore.activeBan(db, "player2", 0L, "10.0.0.5") != null,
+          "auto-suspended player2 intercepted on switch-channel ban check");
+    } finally {
+      sessions.remove(p2SessionA);
+      sessions.remove(p2SessionB);
+      p2ChannelA.finishAndReleaseAll();
+      p2ChannelB.finishAndReleaseAll();
+    }
   }
 
   private static void verifyConcurrentEnforceDecision(Database db, SessionManager sessions)

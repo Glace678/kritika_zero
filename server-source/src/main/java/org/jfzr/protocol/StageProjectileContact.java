@@ -12,6 +12,9 @@ import org.jfzr.session.Session;
 import static org.jfzr.protocol.CombatHandler.log;
 
 final class StageProjectileContact {
+  private static final java.util.concurrent.atomic.AtomicBoolean ENFORCE_FLAG_WARNED =
+      new java.util.concurrent.atomic.AtomicBoolean();
+
   static int onHitReport(StageCombatState room,
       Session clientSession, byte[] payload, BiConsumer<Integer, byte[]> sendPacket) {
     if (!StageCombatState.OUTPUT.enabled()) {
@@ -45,6 +48,9 @@ final class StageProjectileContact {
     int appliedHits = 0;
 
     for (int hitIndex = 0; hitIndex < hitCount; hitIndex++) {
+      if (clientSession != null && clientSession.isRevoked()) {
+        break;
+      }
       if (applyProjectileContact(room, clientSession, payload, 8 + hitIndex * 109, sendPacket)) {
         appliedHits++;
       }
@@ -248,15 +254,17 @@ final class StageProjectileContact {
             owner, unused -> new org.jfzr.fairplay.FairPlayEnforcementEngine(policy));
     scorer.configure(policy);
     var decision = scorer.assess(owner, Math.max(0, System.nanoTime() / 1_000_000L), event);
-    boolean enforce =
-        Boolean.getBoolean("jfzr.p9.fairplayEnforce")
-            && org.jfzr.admin.ServerTuning.factor(room.combatDb, "enforce") >= 0.5;
+    boolean enforce = resolveEnforcement(room, decision, owner);
+    String remoteIp = extractRemoteIp(clientSession);
     try {
       long banId =
           org.jfzr.fairplay.FairPlayBanStore.enforceDecision(
-              room.combatDb, null, decision, clientSession.account(), "", enforce);
-      if (banId > 0 && clientSession.channel() != null) {
-        clientSession.channel().close();
+              room.combatDb, null, decision, clientSession.account(), remoteIp, enforce);
+      if (banId > 0) {
+        clientSession.revoke();
+        if (clientSession.channel() != null) {
+          clientSession.channel().close();
+        }
       }
     } catch (Exception failure) {
       // enforceDecision records SessionObservations only after WriteTxn commits, so this
@@ -264,6 +272,37 @@ final class StageProjectileContact {
       log.warn("[fairplay] Ban store failed, recording observation: {}", failure.getMessage());
       org.jfzr.fairplay.SessionObservations.add(room.combatDb, decision);
     }
+  }
+
+  private static boolean resolveEnforcement(
+      StageCombatState room, org.jfzr.fairplay.FairPlayEnforcementEngine.Decision decision, long owner) {
+    String enforceProp = System.getProperty("jfzr.p9.fairplayEnforce");
+    boolean tuningEnforce = org.jfzr.admin.ServerTuning.factor(room.combatDb, "enforce") >= 0.5;
+    if (enforceProp != null) {
+      return Boolean.parseBoolean(enforceProp) && tuningEnforce;
+    }
+    if (tuningEnforce
+        && (decision.grade() == org.jfzr.fairplay.FairPlayEnforcementEngine.Grade.QUARANTINE
+            || decision.grade() == org.jfzr.fairplay.FairPlayEnforcementEngine.Grade.AUTO_SUSPEND)
+        && ENFORCE_FLAG_WARNED.compareAndSet(false, true)) {
+      log.warn(
+          "[fairplay] ServerTuning enforce=1 but -Djfzr.p9.fairplayEnforce is unset; "
+              + "auto-ban/kick suppressed (grade={} owner={}). Pass -Djfzr.p9.fairplayEnforce=true to enable.",
+          decision.grade(),
+          owner);
+    }
+    return false;
+  }
+
+  private static String extractRemoteIp(Session clientSession) {
+    if (clientSession == null || clientSession.channel() == null) {
+      return "";
+    }
+    var addr = clientSession.channel().remoteAddress();
+    if (addr instanceof java.net.InetSocketAddress isa && isa.getAddress() != null) {
+      return isa.getAddress().getHostAddress();
+    }
+    return "";
   }
 
   static boolean finishProjectileContact(StageCombatState room,

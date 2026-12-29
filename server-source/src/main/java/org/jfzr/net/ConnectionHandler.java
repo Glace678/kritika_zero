@@ -87,6 +87,14 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
 
   private void pump() {
     while (this.accLen - this.accPos >= 6) {
+      if (this.session == null
+          || this.session.isRevoked()
+          || this.session.channel() == null
+          || !this.session.channel().isActive()) {
+        this.accPos = 0;
+        this.accLen = 0;
+        return;
+      }
       int avail = this.accLen - this.accPos;
       FrameCodec.Verdict verdict = FrameCodec.validate(this.acc, this.accPos, avail);
       if (verdict.reject() == FrameCodec.Reject.NEED_MORE
