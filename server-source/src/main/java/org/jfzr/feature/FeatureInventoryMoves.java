@@ -9,6 +9,7 @@ import java.io.ByteArrayOutputStream;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.TreeMap;
+import java.util.function.BiConsumer;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.InventoryCapacityDao;
 import org.jfzr.data.dao.InventoryDao;
@@ -24,10 +25,16 @@ final class FeatureInventoryMoves {
   private static final Logger log = LoggerFactory.getLogger(FeatureHandler.class);
   private final GameContext ctx;
   private final FeatureDb db;
+  private final BiConsumer<Session, Packet> packetSender;
 
   FeatureInventoryMoves(GameContext ctx, FeatureDb db) {
+    this(ctx, db, ctx::sendPacket);
+  }
+
+  FeatureInventoryMoves(GameContext ctx, FeatureDb db, BiConsumer<Session, Packet> packetSender) {
     this.ctx = ctx;
     this.db = db;
+    this.packetSender = packetSender;
   }
 
   private String inventoryCharacterName(Session clientSession) {
@@ -89,7 +96,7 @@ final class FeatureInventoryMoves {
       if (build == null) {
         log.warn("[inventory] \u9875 {} \u6784\u9020\u5931\u8d25", index);
       } else {
-        this.ctx.sendPacket(clientSession, new Packet(63012, build));
+        this.packetSender.accept(clientSession, new Packet(63012, build));
         currentNumber++;
         if (!entries.isEmpty()) {
           log.info(
@@ -131,7 +138,7 @@ final class FeatureInventoryMoves {
       }
 
       byte[] toByteArray = payloadStream.toByteArray();
-      this.ctx.sendPacket(clientSession, new Packet(1645, toByteArray));
+      this.packetSender.accept(clientSession, new Packet(1645, toByteArray));
       log.info("[move] 0x066D Result={} ({}B)", sendMoveResultIndex, toByteArray.length);
     } catch (RuntimeException runtimeException) {
       log.warn("[move] \u7ed3\u679c\u5e27\u5931\u8d25: {}", runtimeException.getMessage());
@@ -147,7 +154,7 @@ final class FeatureInventoryMoves {
       }
 
       byte[] toByteArray = payloadStream.toByteArray();
-      this.ctx.sendPacket(clientSession, new Packet(63630, toByteArray));
+      this.packetSender.accept(clientSession, new Packet(63630, toByteArray));
       log.info("[move] 0xF88E Result={} ({}B)", sendSwapResultIndex, toByteArray.length);
     } catch (RuntimeException runtimeException) {
       log.warn(
@@ -194,7 +201,7 @@ final class FeatureInventoryMoves {
       payloadStream.write(0);
       payloadStream.write(0);
       byte[] toByteArray = payloadStream.toByteArray();
-      this.ctx.sendPacket(clientSession, new Packet(17233, toByteArray));
+      this.packetSender.accept(clientSession, new Packet(17233, toByteArray));
       log.info(
           "[move] 0x4351 RearrangeItem tab={} pair=({},{}) Result={} flat={} ({}B)",
           new Object[] {
@@ -241,7 +248,7 @@ final class FeatureInventoryMoves {
         FeatureDb.InvRow invRow2 = number2 == number ? invRow : currentInvRow;
         byte[] payload = describeMoveSlot(localInvRow, invRow2, localNumber, number2);
         if (payload != null) {
-          this.ctx.sendPacket(clientSession, new Packet(60812, payload));
+          this.packetSender.accept(clientSession, new Packet(60812, payload));
           log.info(
               "[move] 0xED8C slot={} {}",
               number2,
@@ -288,21 +295,50 @@ final class FeatureInventoryMoves {
     }
   }
 
+  private void sendMoveFailure(Session clientSession, int tab, int src, int dst) {
+    if (FeatureConfig.REARRANGE_SEND) {
+      this.sendRearrange(clientSession, tab, src, dst, 1);
+    } else {
+      this.sendMoveResult(clientSession, 1);
+    }
+  }
+
   void onMoveItem(Session clientSession, Packet packet) {
+    if (clientSession == null) {
+      log.warn("[move] missing session");
+      return;
+    }
+
+    int localNumber = 0;
+    int number = 0;
+    int currentNumber = 0;
     try {
-      byte[] currentBody = packet.body();
-      if (currentBody == null || currentBody.length < 10) {
-        log.warn("[move] short frame");
+      if (clientSession.characterId() <= 0) {
+        log.warn("[move] unauthenticated character");
+        this.sendMoveFailure(clientSession, 0, 0, 0);
         return;
       }
 
-      int number = currentBody[4] & 255 | (currentBody[5] & 255) << 8;
-      int currentNumber = currentBody[8] & 255 | (currentBody[9] & 255) << 8;
-      int localNumber =
+      byte[] currentBody = packet == null ? null : packet.body();
+      if (currentBody == null || currentBody.length < 10) {
+        log.warn("[move] short frame");
+        this.sendMoveFailure(clientSession, 0, 0, 0);
+        return;
+      }
+
+      number = currentBody[4] & 255 | (currentBody[5] & 255) << 8;
+      currentNumber = currentBody[8] & 255 | (currentBody[9] & 255) << 8;
+      localNumber =
           currentBody[0] & 255
               | (currentBody[1] & 255) << 8
               | (currentBody[2] & 255) << 16
               | (currentBody[3] & 255) << 24;
+
+      if (number == currentNumber) {
+        log.warn("[move] same slot tab={} slot={}", localNumber, number);
+        this.sendMoveFailure(clientSession, localNumber, number, currentNumber);
+        return;
+      }
 
       FeatureDb.SlotMove slotMove =
           this.db.swapSlots((long) clientSession.characterId(), localNumber, number, currentNumber);
@@ -323,6 +359,7 @@ final class FeatureInventoryMoves {
           new Object[] {localNumber, number, currentNumber});
     } catch (RuntimeException localRuntimeException) {
       log.warn("[move] failed: {}", localRuntimeException.getMessage());
+      this.sendMoveFailure(clientSession, localNumber, number, currentNumber);
     }
   }
 }

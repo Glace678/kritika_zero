@@ -26,33 +26,56 @@ final class InventoryBagStore {
     }
   }
 
+  private static void requireTab(Connection connection, int tab) throws java.sql.SQLException {
+    String sql = "SELECT 1 FROM inventory_tab_map WHERE tab_value=? AND code<>'PENDING'";
+    try (var query = connection.prepareStatement(sql)) {
+      query.setInt(1, tab);
+      try (var rows = query.executeQuery()) {
+        if (!rows.next()) {
+          throw new IllegalArgumentException("Unknown inventory tab");
+        }
+      }
+    }
+  }
+
   private static FeatureDb.SlotMove swapSlotRows(Connection connection, long character, int tab,
       int sourceSlot, int targetSlot) throws Exception {
+    requireTab(connection, tab);
     int capacity = InventoryCapacityDao.capacity(connection, character, tab);
     if (sourceSlot < 0 || targetSlot < 0 || sourceSlot >= capacity || targetSlot >= capacity) {
       throw new IllegalArgumentException("Inventory slot outside capacity");
     }
     var source = inventoryAt(connection, character, tab, sourceSlot);
+    if (source == null) {
+      throw new IllegalArgumentException("Inventory source slot is empty");
+    }
     var target = inventoryAt(connection, character, tab, targetSlot);
-    if (source == null || sourceSlot == targetSlot) {
+    if (sourceSlot == targetSlot) {
       return new FeatureDb.SlotMove(source, target, source, target);
     }
-    try (var move = connection.prepareStatement(
-        "UPDATE character_inventory SET slot_index=?,slot_key=? WHERE id=?")) {
-      moveToSlot(move, targetSlot, source.id());
+    String updateSql = "UPDATE character_inventory SET slot_index=?,slot_key=?"
+        + " WHERE id=? AND character_id=? AND tab=? AND equipped=0";
+    try (var move = connection.prepareStatement(updateSql)) {
+      moveToSlot(move, targetSlot, source.id(), character, tab);
       if (target != null) {
-        moveToSlot(move, sourceSlot, target.id());
+        moveToSlot(move, sourceSlot, target.id(), character, tab);
       }
     }
     return new FeatureDb.SlotMove(source, target,
         inventoryAt(connection, character, tab, sourceSlot), inventoryAt(connection, character, tab, targetSlot));
   }
 
-  static void moveToSlot(PreparedStatement move, int slot, long id) throws java.sql.SQLException {
+  static void moveToSlot(
+      PreparedStatement move, int slot, long id, long character, int tab)
+      throws java.sql.SQLException {
     move.setInt(1, slot);
     move.setInt(2, SlotKey.of(slot));
     move.setLong(3, id);
-    move.executeUpdate();
+    move.setLong(4, character);
+    move.setInt(5, tab);
+    if (move.executeUpdate() != 1) {
+      throw new IllegalStateException("Inventory slot move did not affect expected row");
+    }
   }
 
   private static final String BAG_ROWS =
