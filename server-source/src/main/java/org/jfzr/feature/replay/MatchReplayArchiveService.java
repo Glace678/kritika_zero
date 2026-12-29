@@ -35,17 +35,24 @@ public final class MatchReplayArchiveService implements AutoCloseable {
     if (rate < 1 || rate > 120 || actors < 1 || actors > 16) {
       throw new IllegalArgumentException("bounded replay rate and tracks required");
     }
+    Objects.requireNonNull(target);
     Objects.requireNonNull(source);
-    destination = target.toAbsolutePath().normalize();
-    if (!Files.isDirectory(destination.getParent()) || Files.exists(destination)) {
+    Path normalized = target.toAbsolutePath().normalize();
+    Path parent = normalized.getParent();
+    if (parent == null || !Files.isDirectory(parent) || Files.exists(normalized)) {
       throw new IOException("new replay target required");
     }
-    scratch = Files.createTempDirectory(destination.getParent(), ".p18-record-");
+    Path realParent = parent.toRealPath();
+    destination = realParent.resolve(normalized.getFileName());
+    if (Files.exists(destination)) {
+      throw new IOException("new replay target required");
+    }
+    scratch = Files.createTempDirectory(realParent, ".p18-record-");
     stage = scratch.resolve("record.part");
     try {
       zstd = new ReplayCompression(compressor, scratch);
       file = new RandomAccessFile(stage.toFile(), "rw");
-    } catch (IOException e) {
+    } catch (IOException | RuntimeException e) {
       cleanup();
       throw e;
     }
@@ -62,7 +69,7 @@ public final class MatchReplayArchiveService implements AutoCloseable {
       file.writeInt(0);
       file.writeInt(0);
       file.writeLong(0);
-    } catch (IOException e) {
+    } catch (IOException | RuntimeException e) {
       close();
       throw e;
     }
