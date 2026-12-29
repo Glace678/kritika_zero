@@ -127,6 +127,35 @@ public final class AdminSupport {
     return currentText;
   }
 
+  static boolean hasControlChars(String value, boolean allowNewline) {
+    if (value == null) {
+      return false;
+    }
+    return value
+        .codePoints()
+        .anyMatch(cp -> Character.isISOControl(cp) && (!allowNewline || cp != '\n'));
+  }
+
+  static String sanitizeAuditField(String value, int maxLength) {
+    if (value == null || value.isEmpty() || maxLength <= 0) {
+      return "";
+    }
+    StringBuilder out = new StringBuilder(Math.min(value.length(), maxLength));
+    for (int i = 0; i < value.length() && out.length() < maxLength; ) {
+      int cp = value.codePointAt(i);
+      int charCount = Character.charCount(cp);
+      i += charCount;
+      if (Character.isISOControl(cp)) {
+        continue;
+      }
+      if (out.length() + charCount > maxLength) {
+        break;
+      }
+      out.appendCodePoint(cp);
+    }
+    return out.toString();
+  }
+
   public static long now() {
     return System.currentTimeMillis() / 1000;
   }

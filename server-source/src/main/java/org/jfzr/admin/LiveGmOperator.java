@@ -443,17 +443,22 @@ public final class LiveGmOperator {
     AdminAuth.Login anon =
         new AdminAuth.Login(
             account.isEmpty() ? "anonymous" : account, AdminAuth.Role.VIEWER, "", now(), "in-game");
-    String clipped = raw.length() > 120 ? raw.substring(0, 120) : raw;
+    String safeSub = sanitizeAuditField(sub, 32);
+    if (safeSub.isEmpty()) {
+      safeSub = "unknown";
+    }
+    String clipped = sanitizeAuditField(raw, 120);
     Map<String, Object> after = new LinkedHashMap<>();
     after.put("command", clipped);
     if (suppressed > 0L) {
       after.put("suppressed", suppressed);
     }
+    String finalSub = safeSub;
     sql.write(
         false,
         conn -> {
           ensureSchema(conn);
-          return appendAudit(conn, anon, "gm_denied", sub, Map.of(), after, null);
+          return appendAudit(conn, anon, "gm_denied", finalSub, Map.of(), after, null);
         });
   }
 

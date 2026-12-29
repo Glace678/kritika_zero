@@ -15,7 +15,10 @@ final class GmMailOperations {
   static final long MAX_BATCH_ITEM_QTY = 100_000L;
   private static final String BATCH_ID_PREFIX = "mail_batch_";
 
+  private record SendOutcome(Map<String, Object> response, String quotaError) {}
+
   private final GmOperationServices services;
+  private final GmMailQuota mailQuota = new GmMailQuota();
 
   GmMailOperations(GmOperationServices services) { this.services = services; }
 
@@ -220,58 +223,100 @@ final class GmMailOperations {
     return mailId;
   }
 
+  private static String mailField(
+      Map<String, String> args, String key, String fallback, int maxLen, boolean allowNewline) {
+    String raw = args.get(key);
+    check(!hasControlChars(raw, allowNewline), key);
+    String stripped = raw == null ? "" : raw.strip();
+    String value = stripped.isEmpty() ? fallback : stripped;
+    check(value.length() <= maxLen, key);
+    return value;
+  }
+
+  private SendOutcome commitSendMail(
+      Connection connection,
+      AdminAuth.Login user,
+      long owner,
+      String title,
+      String message,
+      long gold,
+      String item,
+      long qty)
+      throws Exception {
+    GmDataOperations.ensureSchema(connection);
+    requireKnownItem(connection, item);
+    ensureMailTable(connection);
+    List<Long> recipients = mailRecipients(connection, owner);
+    long totalGold =
+        aggregateCap(gold, recipients.size(), MAX_BATCH_GOLD, "batch_gold_cap_exceeded");
+    long totalQty =
+        aggregateCap(qty, recipients.size(), MAX_BATCH_ITEM_QTY, "batch_item_cap_exceeded");
+    String target = owner == 0 ? "all:" + recipients.size() : "char:" + owner;
+    long nowNs = System.nanoTime();
+    String quotaReason =
+        mailQuota.checkRejection(user, recipients.size(), totalGold, totalQty, nowNs);
+    if (quotaReason != null) {
+      services.audit().append(
+          connection,
+          user,
+          "send_mail_denied",
+          target,
+          Map.of("recipients", recipients.size()),
+          Map.of(
+              "error", "mail_quota_exceeded",
+              "reason", quotaReason,
+              "totalGold", totalGold,
+              "totalQty", totalQty),
+          null);
+      return new SendOutcome(null, "mail_quota_exceeded");
+    }
+    long at = now();
+    long batchToken = at * 1000L + services.mailSeq().incrementAndGet();
+    long batchMilestone = -batchToken;
+    String batchId = BATCH_ID_PREFIX + batchToken;
+    List<Long> mailIds = new ArrayList<>(recipients.size());
+    for (long rid : recipients) {
+      mailIds.add(
+          insertDispatchedMail(
+              connection, rid, user.user(), batchMilestone, at, title, message, gold, item, qty));
+    }
+    Map<String, Object> after =
+        Map.of(
+            "mailIds", mailIds, "gold", gold, "item", item, "qty", qty, "title", title,
+            "batchId", batchId, "batchMilestone", batchMilestone,
+            "totalGold", totalGold, "totalQty", totalQty);
+    long auditId =
+        services.audit().append(
+            connection,
+            user,
+            "send_mail",
+            target,
+            Map.of("recipients", recipients.size()),
+            after,
+            batchId);
+    mailQuota.record(user, recipients.size(), totalGold, totalQty, nowNs);
+    return new SendOutcome(mailResponse(mailIds, auditId, batchId), null);
+  }
+
   Map<String, Object> sendMail(AdminAuth.Login user, Map<String, String> args)
       throws Exception {
     long owner = number(args, "owner", 0, Integer.MAX_VALUE); // 0 = all active characters
-    String rawTitle = args.getOrDefault("title", "GM 发放奖励").strip();
-    final String title = rawTitle.isEmpty() ? "GM 发放奖励" : rawTitle;
-    check(title.length() <= 80, "title");
-    String rawMsg = args.getOrDefault("message", "来自自建服管理员发放").strip();
-    final String message = rawMsg.isEmpty() ? "来自自建服管理员发放" : rawMsg;
-    check(message.length() <= 300, "message");
+    final String title = mailField(args, "title", "GM 发放奖励", 80, false);
+    final String message = mailField(args, "message", "来自自建服管理员发放", 300, true);
     long gold = number(args, "gold", 0, 1_000_000_000L);
-    String item = args.getOrDefault("item", "").strip();
-    check(item.length() <= 80 && item.codePoints().noneMatch(Character::isISOControl), "item");
+    final String item = mailField(args, "item", "", 80, false);
     long qty = item.isEmpty() ? 0 : number(args, "qty", 1, 9999);
     check(gold > 0 || !item.isEmpty(), "empty_mail_attachment");
 
-    return services.sql().write(
-        true,
-        connection -> {
-          GmDataOperations.ensureSchema(connection);
-          requireKnownItem(connection, item);
-          ensureMailTable(connection);
-          List<Long> recipients = mailRecipients(connection, owner);
-          long totalGold =
-              aggregateCap(gold, recipients.size(), MAX_BATCH_GOLD, "batch_gold_cap_exceeded");
-          long totalQty =
-              aggregateCap(qty, recipients.size(), MAX_BATCH_ITEM_QTY, "batch_item_cap_exceeded");
-          long at = now();
-          long batchToken = at * 1000L + services.mailSeq().incrementAndGet();
-          long batchMilestone = -batchToken;
-          String batchId = BATCH_ID_PREFIX + batchToken;
-          List<Long> mailIds = new ArrayList<>(recipients.size());
-          for (long rid : recipients) {
-            mailIds.add(
-                insertDispatchedMail(
-                    connection, rid, user.user(), batchMilestone, at, title, message, gold, item, qty));
-          }
-          Map<String, Object> after =
-              Map.of(
-                  "mailIds", mailIds, "gold", gold, "item", item, "qty", qty, "title", title,
-                  "batchId", batchId, "batchMilestone", batchMilestone,
-                  "totalGold", totalGold, "totalQty", totalQty);
-          long auditId =
-              services.audit().append(
-                  connection,
-                  user,
-                  "send_mail",
-                  owner == 0 ? "all:" + recipients.size() : "char:" + owner,
-                  Map.of("recipients", recipients.size()),
-                  after,
-                  batchId);
-          return mailResponse(mailIds, auditId, batchId);
-        });
+    SendOutcome outcome =
+        services.sql().write(
+            true,
+            connection ->
+                commitSendMail(connection, user, owner, title, message, gold, item, qty));
+    if (outcome.quotaError() != null) {
+      throw new IllegalArgumentException(outcome.quotaError());
+    }
+    return outcome.response();
   }
 
   private static long parseBatchMilestone(String batchId) {
