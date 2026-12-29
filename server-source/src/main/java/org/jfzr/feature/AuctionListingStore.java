@@ -101,11 +101,13 @@ final class AuctionListingStore {
     }
   }
 
-  record Expiring(long listingId, long sellerId, long currentBidderId, long currentBid, int feeBps) {}
+  record Expiring(
+      long listingId, long sellerId, long itemUid, long currentBidderId, long currentBid, int feeBps) {}
 
-  // Close each cursor before settling its rows, keeping one transaction but at most 128 entries in memory.
+  // Close each cursor before settling rows in per-listing transactions, keeping at most 128 entries in memory.
   static List<Expiring> expiredAfter(Connection conn, long now, long afterId) throws SQLException {
-    String sql = "SELECT listing_id,seller_id,current_bidder_id,current_bid,fee_bps FROM auction_listings"
+    String sql = "SELECT listing_id,seller_id,item_uid,current_bidder_id,current_bid,fee_bps"
+        + " FROM auction_listings"
         + " WHERE status='ACTIVE' AND expires_at<=? AND listing_id>? ORDER BY listing_id LIMIT 128";
     var page = new ArrayList<Expiring>();
     try (var query = conn.prepareStatement(sql)) {
@@ -114,11 +116,40 @@ final class AuctionListingStore {
       try (var rows = query.executeQuery()) {
         while (rows.next()) {
           page.add(new Expiring(rows.getLong(1), rows.getLong(2), rows.getLong(3),
-              rows.getLong(4), rows.getInt(5)));
+              rows.getLong(4), rows.getLong(5), rows.getInt(6)));
         }
       }
     }
     return page;
+  }
+
+  static Expiring loadActiveExpiring(Connection conn, long listingId, long now) throws SQLException {
+    String sql = "SELECT listing_id,seller_id,item_uid,current_bidder_id,current_bid,fee_bps"
+        + " FROM auction_listings WHERE listing_id=? AND status='ACTIVE' AND expires_at<=?";
+    try (var query = conn.prepareStatement(sql)) {
+      query.setLong(1, listingId);
+      query.setLong(2, now);
+      try (var rows = query.executeQuery()) {
+        if (!rows.next()) {
+          return null;
+        }
+        return new Expiring(rows.getLong(1), rows.getLong(2), rows.getLong(3),
+            rows.getLong(4), rows.getLong(5), rows.getInt(6));
+      }
+    }
+  }
+
+  static boolean isCharacterActive(Connection conn, long characterId) throws SQLException {
+    if (characterId <= 0L) {
+      return false;
+    }
+    try (var query = conn.prepareStatement(
+        "SELECT 1 FROM game_character WHERE id=? AND delete_at IS NULL LIMIT 1")) {
+      query.setLong(1, characterId);
+      try (var rows = query.executeQuery()) {
+        return rows.next();
+      }
+    }
   }
 
   static List<Listing> queryListings(Connection conn, String sql, String prefix, int limit)

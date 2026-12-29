@@ -13,12 +13,15 @@ import org.jfzr.data.Database;
 import org.jfzr.economy.MailService;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.economy.TradeModels.EscrowedItemSpec;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Full-category player auction exchange with atomic SQLite escrow, fee accounting,
  * bidding/buyout settlement, cancellation, and expired-listing mail returns via MailService.
  */
 public final class Phase9Auction {
+  private static final Logger log = LoggerFactory.getLogger(Phase9Auction.class);
   public static final String AUCTION_ENABLED_PROP = "jfzr.p9.auction.enabled";
   public static final String AUCTION_FEE_BPS_PROP = "jfzr.p9.auction.feeBps";
   private static final int DEFAULT_FEE_BPS = 500;
@@ -306,53 +309,108 @@ public final class Phase9Auction {
     return loadListing(conn, listingId);
   }
 
-  public static ExpiryReport settleExpiredListings(Database db, long nowSec) throws Exception {
-    requireEnabled();
-    return TradeModels.runImmediate(db, conn -> executeExpiry(conn, nowSec));
+  private record SingleOutcome(int returned, int won, long fee) {
+    static final SingleOutcome NONE = new SingleOutcome(0, 0, 0L);
   }
 
-  private static ExpiryReport executeExpiry(Connection conn, long nowSec) throws SQLException {
-    ensureSchema(conn);
-    long cursor = 0;
+  public static ExpiryReport settleExpiredListings(Database db, long nowSec) throws Exception {
+    requireEnabled();
+    installSchema(db);
+    long cursor = 0L;
     int returned = 0;
     int won = 0;
     long fees = 0L;
     while (true) {
-      var page = expiredAfter(conn, nowSec, cursor);
+      List<Expiring> page;
+      try (Connection readConn = db.open()) {
+        page = expiredAfter(readConn, nowSec, cursor);
+      }
       if (page.isEmpty()) {
         return new ExpiryReport(returned, won, fees);
       }
-      for (var listing : page) {
-        cursor = listing.listingId();
-        if (listing.currentBidderId() == 0L) {
-          returned += returnExpired(conn, listing);
-          continue;
-        }
-        long fee = settleWonExpired(conn, listing, nowSec);
-        if (fee >= 0L) {
-          won++;
-          fees += fee;
-        }
+      for (Expiring candidate : page) {
+        cursor = candidate.listingId();
+        SingleOutcome outcome = settleCandidateSafely(db, candidate, nowSec);
+        returned += outcome.returned();
+        won += outcome.won();
+        fees += outcome.fee();
       }
     }
   }
 
-  private static int returnExpired(Connection conn, Expiring listing) throws SQLException {
-    String sql = "UPDATE auction_listings SET status='EXPIRED' WHERE listing_id=? AND status='ACTIVE'";
-    if (exec(conn, sql, listing.listingId()) != 1) {
-      return 0;
+  private static SingleOutcome settleCandidateSafely(Database db, Expiring candidate, long nowSec) {
+    try {
+      return TradeModels.runImmediate(db, conn -> settleSingleExpired(conn, candidate.listingId(), nowSec));
+    } catch (Exception failure) {
+      log.warn(
+          "Auction expiry settlement failed: listingId={} sellerId={} bidderId={} itemUid={} reason={}",
+          candidate.listingId(), candidate.sellerId(), candidate.currentBidderId(),
+          candidate.itemUid(), failure.getMessage(), failure);
+      return SingleOutcome.NONE;
+    }
+  }
+
+  private static SingleOutcome settleSingleExpired(Connection conn, long listingId, long nowSec)
+      throws SQLException {
+    Expiring listing = loadActiveExpiring(conn, listingId, nowSec);
+    if (listing == null) {
+      return SingleOutcome.NONE;
+    }
+    if (listing.currentBidderId() == 0L) {
+      return settleUnbidExpired(conn, listing);
+    }
+    return settleBidExpired(conn, listing, nowSec);
+  }
+
+  private static SingleOutcome settleUnbidExpired(Connection conn, Expiring listing) throws SQLException {
+    if (exec(conn, "UPDATE auction_listings SET status='EXPIRED' WHERE listing_id=? AND status='ACTIVE'",
+        listing.listingId()) != 1) {
+      return SingleOutcome.NONE;
+    }
+    if (!isCharacterActive(conn, listing.sellerId())) {
+      log.warn("Auction expired listing orphan seller: listingId={} sellerId={} itemUid={}",
+          listing.listingId(), listing.sellerId(), listing.itemUid());
+      return SingleOutcome.NONE;
     }
     EscrowedItemSpec spec = loadListingSpec(conn, listing.listingId());
     MailService.deliverEscrowedItem(
         conn, listing.sellerId(), "auction:expire:" + listing.listingId(), "拍卖到期退回",
         "您的拍卖物品已到期未售出，请及时领取。", 0, 0L, 0L, AUCTION_SENDER, "AUCTION", spec);
-    return 1;
+    return new SingleOutcome(1, 0, 0L);
   }
 
-  private static long settleWonExpired(Connection conn, Expiring listing, long nowSec) throws SQLException {
+  private static SingleOutcome settleBidExpired(Connection conn, Expiring listing, long nowSec)
+      throws SQLException {
+    boolean bidderActive = isCharacterActive(conn, listing.currentBidderId());
+    boolean sellerActive = isCharacterActive(conn, listing.sellerId());
+    if (bidderActive) {
+      return settleWonExpired(conn, listing, sellerActive, nowSec);
+    }
+    if (exec(conn, "UPDATE auction_listings SET status='EXPIRED' WHERE listing_id=? AND status='ACTIVE'",
+        listing.listingId()) != 1) {
+      return SingleOutcome.NONE;
+    }
+    if (sellerActive) {
+      EscrowedItemSpec spec = loadListingSpec(conn, listing.listingId());
+      MailService.deliverEscrowedItem(
+          conn, listing.sellerId(), "auction:expire:" + listing.listingId(), "拍卖到期退回",
+          "您的拍卖物品已到期未售出，请及时领取。", 0, 0L, 0L, AUCTION_SENDER, "AUCTION", spec);
+      log.warn("Auction expired orphan bidder reservation: listingId={} sellerId={} bidderId={} itemUid={} reservedBid={}",
+          listing.listingId(), listing.sellerId(), listing.currentBidderId(),
+          listing.itemUid(), listing.currentBid());
+      return new SingleOutcome(1, 0, 0L);
+    }
+    log.warn("Auction expired orphan seller and bidder: listingId={} sellerId={} bidderId={} itemUid={} reservedBid={}",
+        listing.listingId(), listing.sellerId(), listing.currentBidderId(),
+        listing.itemUid(), listing.currentBid());
+    return SingleOutcome.NONE;
+  }
+
+  private static SingleOutcome settleWonExpired(
+      Connection conn, Expiring listing, boolean sellerActive, long nowSec) throws SQLException {
     if (exec(conn, "UPDATE auction_listings SET status='SOLD' WHERE listing_id=? AND status='ACTIVE'",
         listing.listingId()) != 1) {
-      return -1L;
+      return SingleOutcome.NONE;
     }
     long fee = calculateFee(listing.currentBid(), listing.feeBps());
     long net = Math.subtractExact(listing.currentBid(), fee);
@@ -361,13 +419,19 @@ public final class Phase9Auction {
     MailService.deliverEscrowedItem(
         conn, listing.currentBidderId(), "auction:win:" + listing.listingId(), "竞拍成功",
         "恭喜您赢得竞拍，请查收附件物品。", 0, 0L, 0L, AUCTION_SENDER, "AUCTION", spec);
-    MailService.deliverCurrencyMail(
-        conn, listing.sellerId(), "auction:proceeds:" + listing.listingId(), "拍卖售出结算",
-        "您的物品已成交，扣除手续费后收益已随信寄出。", Math.toIntExact(net), 0L, 0L, AUCTION_SENDER, "AUCTION");
+    if (sellerActive) {
+      MailService.deliverCurrencyMail(
+          conn, listing.sellerId(), "auction:proceeds:" + listing.listingId(), "拍卖售出结算",
+          "您的物品已成交，扣除手续费后收益已随信寄出。", Math.toIntExact(net), 0L, 0L, AUCTION_SENDER, "AUCTION");
+    } else {
+      log.warn("Auction sold orphan seller proceeds undeliverable: listingId={} sellerId={} bidderId={} itemUid={} netProceeds={} fee={}",
+          listing.listingId(), listing.sellerId(), listing.currentBidderId(),
+          listing.itemUid(), net, fee);
+    }
     exec(conn,
         "INSERT INTO auction_fee_ledger(listing_id,gross_price,fee_amount,net_proceeds,settled_at) VALUES(?,?,?,?,?)",
         listing.listingId(), listing.currentBid(), fee, net, nowSec);
-    return fee;
+    return new SingleOutcome(0, 1, fee);
   }
 
   public static Listing getListing(Database db, long listingId) throws Exception {

@@ -223,6 +223,8 @@ public final class Bootstrap {
 
   private static void startListeners(ServerConfig config, GameContext context) throws Exception {
     ServerListenerRun.run(config, context, endgameEnabled(),
-        boolProp("jfzr.combat.buffScheduler", true), boolProp("jfzr.combat.aiScheduler", true));
+        boolProp("jfzr.combat.buffScheduler", true), boolProp("jfzr.combat.aiScheduler", true),
+        boolProp(ServerListenerRun.AUCTION_EXPIRY_SCHEDULER_PROP, true),
+        ServerListenerRun.auctionExpiryIntervalSec());
   }
 }
