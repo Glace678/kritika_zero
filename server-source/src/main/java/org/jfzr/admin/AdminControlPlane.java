@@ -11,6 +11,7 @@ import java.io.*;
 import java.net.*;
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.jfzr.data.Database;
 import org.jfzr.session.SessionManager;
 
@@ -19,23 +20,22 @@ import org.jfzr.session.SessionManager;
  * Origin constraints, expiring signed HttpOnly cookie, CSRF on logout.
  */
 public final class AdminControlPlane implements AutoCloseable {
+  private static final int MAX_UNAUTH_PER_IP = 4;
+  private static final int MAX_UNAUTH_TOTAL = 12;
+  private static final long BODY_READ_TIMEOUT_MS = 2000L;
   private static final Map<String, String> CONTENT =
       Map.of(
-          "/",
-          "text/html; charset=utf-8",
-          "/app.js",
-          "application/javascript",
+          "/", "text/html; charset=utf-8",
+          "/app.js", "application/javascript",
           "/app-views.js", "application/javascript",
           "/app-dashboard.js", "application/javascript",
           "/app-fixture-fields.js", "application/javascript",
-          "/app.css",
-          "text/css",
-          "/sw.js",
-          "application/javascript",
-          "/manifest.webmanifest",
-          "application/manifest+json",
-          "/mark.svg",
-          "image/svg+xml");
+          "/app.css", "text/css",
+          "/sw.js", "application/javascript",
+          "/manifest.webmanifest", "application/manifest+json",
+          "/mark.svg", "image/svg+xml");
+
+  private static final class ReadTimeoutException extends IOException {}
 
   // Only the test source set implements this extension, with its own new isolated SQLite store.
   interface Rehearsal {
@@ -57,9 +57,42 @@ public final class AdminControlPlane implements AutoCloseable {
   private final String bindHost;
   private final String adminHost;
   private final boolean secureCookie;
-  private final Semaphore inFlight = new Semaphore(48), streams = new Semaphore(12);
-  private final ExecutorService tasks = Executors.newVirtualThreadPerTaskExecutor();
+  private final Semaphore inFlight = new Semaphore(48);
+  private final Semaphore unauthInFlight = new Semaphore(MAX_UNAUTH_TOTAL);
+  private final Semaphore streams = new Semaphore(12);
+  private final ConcurrentHashMap<String, Integer> unauthByIp = new ConcurrentHashMap<>();
+  private final ExecutorService tasks = newWorkerPool();
+  private final ScheduledExecutorService readWatchdog =
+      Executors.newSingleThreadScheduledExecutor(r -> daemonThread("admin-read-timeout", r));
   private volatile boolean closed;
+
+  private static Thread daemonThread(String name, Runnable task) {
+    var thread = new Thread(task, name);
+    thread.setDaemon(true);
+    return thread;
+  }
+
+  private static ExecutorService newWorkerPool() {
+    var pool =
+        new ThreadPoolExecutor(
+            64,
+            64,
+            30,
+            TimeUnit.SECONDS,
+            new LinkedBlockingQueue<>(),
+            r -> daemonThread("admin-http", r));
+    pool.allowCoreThreadTimeOut(true);
+    return pool;
+  }
+
+  private static void configureHttpTimeouts() {
+    if (System.getProperty("sun.net.httpserver.maxReqTime") == null) {
+      System.setProperty("sun.net.httpserver.maxReqTime", "5");
+    }
+    if (System.getProperty("sun.net.httpserver.maxRspTime") == null) {
+      System.setProperty("sun.net.httpserver.maxRspTime", "600");
+    }
+  }
 
   public static AdminControlPlane configured(Database db, SessionManager sessions)
       throws Exception {
@@ -170,6 +203,7 @@ public final class AdminControlPlane implements AutoCloseable {
     gm = writes ? new LiveGmOperator(db, sessions, engine) : null;
     data = new ConsoleData(db, sessions, engine, observed, gm);
     try {
+      configureHttpTimeouts();
       server = HttpServer.create(new InetSocketAddress(bind, port), 24);
       server.setExecutor(tasks);
       server.createContext("/", this::handle);
@@ -179,6 +213,7 @@ public final class AdminControlPlane implements AutoCloseable {
         gm.close();
       }
       engine.close();
+      readWatchdog.shutdownNow();
       tasks.shutdownNow();
       throw err;
     }
@@ -203,15 +238,39 @@ public final class AdminControlPlane implements AutoCloseable {
     return result;
   }
 
-  private static Map<String, String> body(HttpExchange httpExchange) throws IOException {
+  private Map<String, String> body(HttpExchange httpExchange) throws IOException {
     String type = httpExchange.getRequestHeaders().getFirst("Content-Type");
     check(
         type != null
             && "application/x-www-form-urlencoded".equalsIgnoreCase(type.split(";")[0].strip()),
         "type");
-    var bytes = httpExchange.getRequestBody().readNBytes(8193);
-    check(bytes.length <= 8192, "length");
-    return parse(new String(bytes, UTF_8));
+    var timedOut = new AtomicBoolean(false);
+    Thread worker = Thread.currentThread();
+    ScheduledFuture<?> deadline =
+        readWatchdog.schedule(
+            () -> {
+              timedOut.set(true);
+              httpExchange.close();
+              worker.interrupt();
+            },
+            BODY_READ_TIMEOUT_MS,
+            TimeUnit.MILLISECONDS);
+    try {
+      var bytes = httpExchange.getRequestBody().readNBytes(8193);
+      if (timedOut.get()) {
+        throw new ReadTimeoutException();
+      }
+      check(bytes.length <= 8192, "length");
+      return parse(new String(bytes, UTF_8));
+    } catch (IOException ex) {
+      if (timedOut.get()) {
+        throw new ReadTimeoutException();
+      }
+      throw ex;
+    } finally {
+      deadline.cancel(false);
+      Thread.interrupted();
+    }
   }
 
   private static String cookie(HttpExchange httpExchange) {
@@ -237,6 +296,54 @@ public final class AdminControlPlane implements AutoCloseable {
     httpExchange.getResponseBody().write(bytes);
   }
 
+  private static void rejectBusy(HttpExchange httpExchange) throws IOException {
+    httpExchange.getResponseHeaders().set("Connection", "close");
+    reply(httpExchange, 429, Map.of("error", "busy"));
+  }
+
+  private boolean requiresUnauthQuota(HttpExchange httpExchange, String addr) throws Exception {
+    String path = httpExchange.getRequestURI().getRawPath();
+    if ("GET".equals(httpExchange.getRequestMethod()) && CONTENT.containsKey(path)) {
+      return false;
+    }
+    String token = cookie(httpExchange);
+    if (token == null) {
+      return true;
+    }
+    try {
+      auth.validate(token, addr, null, false);
+      return false;
+    } catch (AdminAuth.Denied ex) {
+      return true;
+    }
+  }
+
+  private boolean tryAcquireUnauth(String addr) {
+    if (!unauthInFlight.tryAcquire()) {
+      return false;
+    }
+    var acquired = new boolean[1];
+    unauthByIp.compute(
+        addr,
+        (key, count) -> {
+          int current = count == null ? 0 : count;
+          if (current >= MAX_UNAUTH_PER_IP) {
+            return count;
+          }
+          acquired[0] = true;
+          return current + 1;
+        });
+    if (!acquired[0]) {
+      unauthInFlight.release();
+    }
+    return acquired[0];
+  }
+
+  private void releaseUnauth(String addr) {
+    unauthByIp.computeIfPresent(addr, (key, count) -> count <= 1 ? null : count - 1);
+    unauthInFlight.release();
+  }
+
   private void handle(HttpExchange httpExchange) throws IOException {
     try (httpExchange) {
       var currentHeaders = httpExchange.getResponseHeaders();
@@ -248,12 +355,29 @@ public final class AdminControlPlane implements AutoCloseable {
           "Content-Security-Policy",
           "default-src 'self'; frame-ancestors 'none'; "
               + "base-uri 'none'; object-src 'none'; form-action 'self'");
+      String addr = httpExchange.getRemoteAddress().getAddress().getHostAddress();
+      boolean unauth = false;
+      try {
+        unauth = requiresUnauthQuota(httpExchange, addr);
+      } catch (Exception ex) {
+        reply(httpExchange, 500, Map.of("error", "unavailable"));
+        return;
+      }
+      if (unauth && !tryAcquireUnauth(addr)) {
+        rejectBusy(httpExchange);
+        return;
+      }
       if (!inFlight.tryAcquire()) {
-        reply(httpExchange, 429, Map.of("error", "busy"));
+        if (unauth) {
+          releaseUnauth(addr);
+        }
+        rejectBusy(httpExchange);
         return;
       }
       try {
         dispatch(httpExchange);
+      } catch (ReadTimeoutException ex) {
+        httpExchange.close();
       } catch (AdminAuth.Denied ex) {
         reply(httpExchange, ex.status, Map.of("error", "access_denied"));
       } catch (IllegalArgumentException ex) {
@@ -262,6 +386,9 @@ public final class AdminControlPlane implements AutoCloseable {
         reply(httpExchange, 500, Map.of("error", "unavailable"));
       } finally {
         inFlight.release();
+        if (unauth) {
+          releaseUnauth(addr);
+        }
       }
     }
   }
@@ -389,28 +516,20 @@ public final class AdminControlPlane implements AutoCloseable {
     String mode;
     if (fixture != null) {
       mode = "isolated-fixture";
+    } else if (gm != null) {
+      mode = "read-write";
     } else {
-      if (gm != null) {
-        mode = "read-write";
-      } else {
-        mode = "read-only";
-      }
+      mode = "read-only";
     }
-
     reply(
         httpExchange,
         200,
         Map.of(
-            "user",
-            login.user(),
-            "role",
-            login.role(),
-            "csrf",
-            login.csrf(),
-            "expires",
-            login.expires(),
-            "mode",
-            mode));
+            "user", login.user(),
+            "role", login.role(),
+            "csrf", login.csrf(),
+            "expires", login.expires(),
+            "mode", mode));
   }
 
   private void stream(HttpExchange httpExchange, String token, String addr) throws Exception {
@@ -438,6 +557,7 @@ public final class AdminControlPlane implements AutoCloseable {
   public void close() throws Exception {
     closed = true;
     server.stop(0);
+    readWatchdog.shutdownNow();
     tasks.shutdownNow();
     tasks.awaitTermination(4, TimeUnit.SECONDS);
     if (gm != null) {

@@ -244,6 +244,7 @@ public final class AdminControlPlaneRegression {
           verifyDefaultCookieWithoutSecure(secrets, db, sessions);
           verifyFailClosedConfig(db, sessions);
           verifyNonLoopbackChildProcess();
+          verifySlowPostAndUnauthIpLimits(db, sessions);
         }
         try (var currentConnection = db.open()) {
           check(
@@ -729,6 +730,76 @@ public final class AdminControlPlaneRegression {
           post("/api/logout", new Account(loginCookie.split(";")[0], csrf.group(1)), "", 200);
       String logoutCookie = logoutResp.headers().firstValue("Set-Cookie").orElseThrow();
       check(logoutCookie.contains("; Secure"), "secure cookie on logout");
+    }
+  }
+
+  private static void verifySlowPostAndUnauthIpLimits(Database db, SessionManager sessions)
+      throws Exception {
+    var secrets = new HashMap<String, char[]>();
+    secrets.put("admin", TEST_PASSWORD.toCharArray());
+    List<Socket> slowSockets = new ArrayList<>();
+    URI savedBase = base;
+    try (var plane = new AdminControlPlane(db, sessions, 0, secrets)) {
+      int port = plane.port();
+      base = URI.create("http://127.0.0.1:" + port);
+      var admin = login("admin", "SUPER_ADMIN");
+      byte[] slowPost =
+          ("POST /api/login HTTP/1.1\r\n"
+                  + "Host: 127.0.0.1:"
+                  + port
+                  + "\r\n"
+                  + "Content-Type: application/x-www-form-urlencoded\r\n"
+                  + "Content-Length: 100\r\n"
+                  + "\r\n")
+              .getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+      for (int i = 0; i < 48; i++) {
+        Socket sock = new Socket("127.0.0.1", port);
+        sock.getOutputStream().write(slowPost);
+        sock.getOutputStream().flush();
+        slowSockets.add(sock);
+      }
+      Thread.sleep(200);
+      long t0 = System.nanoTime();
+      String probeResp = rawHttpGet(port, "127.0.0.1:" + port, null);
+      long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
+      check(probeResp.startsWith("HTTP/1.1 200") && elapsedMs < 2000L, "49th GET / 200 under 2s");
+      get("/api/session", admin, 200);
+
+      int rejected429 = 0;
+      List<Socket> activeSlow = new ArrayList<>();
+      for (Socket sock : slowSockets) {
+        sock.setSoTimeout(300);
+        try {
+          var reader = new BufferedReader(new InputStreamReader(sock.getInputStream()));
+          String line = reader.readLine();
+          if (line != null && line.startsWith("HTTP/1.1 429")) {
+            rejected429++;
+          } else if (line != null) {
+            throw new AssertionError("unexpected slow-POST response: " + line);
+          }
+        } catch (SocketTimeoutException stillHeld) {
+          activeSlow.add(sock);
+        }
+      }
+      check(rejected429 >= 44, "per-IP unauth limit rejects excess with 429: " + rejected429);
+      check(activeSlow.size() <= 4, "at most 4 held slow-POSTs per IP: " + activeSlow.size());
+
+      for (Socket sock : activeSlow) {
+        sock.setSoTimeout(3500);
+        int eof = sock.getInputStream().read();
+        check(eof == -1, "slow-POST closed on read timeout");
+      }
+      Thread.sleep(150);
+      login("admin", "SUPER_ADMIN");
+    } finally {
+      base = savedBase;
+      for (Socket sock : slowSockets) {
+        try {
+          sock.close();
+        } catch (IOException ignored) {
+          // Best-effort cleanup of test sockets.
+        }
+      }
     }
   }
 }
