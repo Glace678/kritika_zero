@@ -328,7 +328,115 @@ public final class LoopG09TitleSnapshotCombatPowerRegression {
       dirty.put("DamagePlusRate", Double.NEGATIVE_INFINITY);
       check(calc.calculate("WARRIOR", 70, dirty) == 0.0F, "NaN/Inf/negative stats must not produce NaN");
     }
+    testCombatPowerFallbackKeySetAndCritCurve(tempDir);
     System.out.println("PASS combat power: native parity, missing tables, new class, level clamp, no-overflow");
+  }
+
+  private static void testCombatPowerFallbackKeySetAndCritCurve(Path tempDir) throws Exception {
+    // Missing attack_factor + 2 extra unrelated keys + dirty rows must still report usedFallback = true.
+    Path missingKeyDbPath = tempDir.resolve("cp-missing-key.db");
+    try (Database db = openSoloDb(missingKeyDbPath)) {
+      exec(db, "CREATE TABLE stage_combat_power_setting(key TEXT, value REAL)");
+      exec(
+          db,
+          "INSERT INTO stage_combat_power_setting VALUES"
+              + "('percent',100.0),('primary_step',20.0),('primary_linear',0.0005),"
+              + "('primary_step_bonus',0.03),"
+              + "('critical_BaseProbability',1.0),('critical_DeltaPerValueDiff',1.0),"
+              + "('critical_Min',0.0),('critical_Max',6.0),"
+              + "('extra_unused_1',42.0),('extra_unused_2',99.0),"
+              + "(NULL,1.0),('attack_factor',9e999)");
+      exec(db, "CREATE TABLE ClassInfo(row_id INT, Id TEXT, BaseStatusId TEXT)");
+      exec(db, "INSERT INTO ClassInfo VALUES(1, 'WARRIOR', 'Strength')");
+      exec(
+          db,
+          "CREATE TABLE stage_combat_power_critical_requirement(level INTEGER PRIMARY KEY, required_rating REAL NOT NULL)");
+      exec(db, "INSERT INTO stage_combat_power_critical_requirement VALUES(70, 2200.0)");
+
+      var calc = new StageCombatPowerCalculator(db);
+      var bd =
+          calc.calculateBreakdown(
+              "WARRIOR",
+              70,
+              Map.of(
+                  "AttackPower", 1000.0,
+                  "AttackSpeed", 1.0,
+                  "CriticalRating", 2200.0,
+                  "CriticalDamageRate", 2.0));
+      check(
+          bd.usedFallback(),
+          "missing attack_factor (or non-finite value) with extra keys must report usedFallback=true");
+      check(
+          Math.abs(bd.totalCombatPower() - 2000.0F) < 0.01F,
+          "missing attack_factor should fall back to default 1.0, got " + bd.totalCombatPower());
+    }
+
+    // Missing stage_combat_power_critical_requirement table must use positive level curve [1000, 3000],
+    // preventing 0-crit characters from inflating to 2x combat power.
+    Path missingCritDbPath = tempDir.resolve("cp-missing-crit-table.db");
+    try (Database db = openSoloDb(missingCritDbPath)) {
+      exec(
+          db,
+          "CREATE TABLE stage_combat_power_setting(key TEXT PRIMARY KEY, value REAL NOT NULL)");
+      exec(
+          db,
+          "INSERT INTO stage_combat_power_setting VALUES"
+              + "('percent',100.0),('primary_step',20.0),('primary_linear',0.0005),"
+              + "('primary_step_bonus',0.03),('attack_factor',1.0),"
+              + "('critical_BaseProbability',1.0),('critical_DeltaPerValueDiff',1.0),"
+              + "('critical_Min',0.0),('critical_Max',6.0)");
+      exec(db, "CREATE TABLE ClassInfo(row_id INT, Id TEXT, BaseStatusId TEXT)");
+      exec(db, "INSERT INTO ClassInfo VALUES(1, 'WARRIOR', 'Strength')");
+
+      var calc = new StageCombatPowerCalculator(db);
+      Map<String, Double> zeroCritStats =
+          Map.of(
+              "AttackPower", 1000.0,
+              "AttackSpeed", 1.0,
+              "CriticalRating", 0.0,
+              "CriticalDamageRate", 2.0,
+              "DamagePlusRate", 0.0);
+      var zeroCrit = calc.calculateBreakdown("WARRIOR", 70, zeroCritStats);
+      check(zeroCrit.usedFallback(), "missing critical requirement table must set usedFallback=true");
+      check(
+          Math.abs(zeroCrit.expectedCriticalFactor() - 100.0) < 0.001,
+          "0-crit expectedCriticalFactor must be 100.0, got " + zeroCrit.expectedCriticalFactor());
+      check(
+          Math.abs(zeroCrit.totalCombatPower() - 1000.0F) < 0.01F,
+          "0-crit totalCombatPower must be 1000.0 (not 2000.0), got " + zeroCrit.totalCombatPower());
+
+      // Edge levels (<= 0 and > 150) clamp to [1, 150] -> [1000.0, 3000.0].
+      Map<String, Double> rating1000Stats =
+          Map.of(
+              "AttackPower", 1000.0,
+              "AttackSpeed", 1.0,
+              "CriticalRating", 1000.0,
+              "CriticalDamageRate", 2.0,
+              "DamagePlusRate", 0.0);
+      var lowLvl = calc.calculateBreakdown("WARRIOR", 0, rating1000Stats);
+      var lvl1 = calc.calculateBreakdown("WARRIOR", 1, rating1000Stats);
+      var highLvl = calc.calculateBreakdown("WARRIOR", 999, rating1000Stats);
+      var lvl150 = calc.calculateBreakdown("WARRIOR", 150, rating1000Stats);
+      check(
+          Math.abs(lowLvl.expectedCriticalFactor() - 200.0) < 0.001
+              && Math.abs(lowLvl.totalCombatPower() - lvl1.totalCombatPower()) < 0.01F,
+          "level <= 0 must clamp to level 1 (required=1000.0)");
+      check(
+          Math.abs(highLvl.expectedCriticalFactor() - (100.0 + 100.0 / 3.0)) < 0.01
+              && Math.abs(highLvl.totalCombatPower() - lvl150.totalCombatPower()) < 0.01F,
+          "level > 150 must clamp to level 150 (required=3000.0)");
+
+      // Empty stage_combat_power_critical_requirement table also falls back to positive curve.
+      exec(
+          db,
+          "CREATE TABLE stage_combat_power_critical_requirement(level INTEGER PRIMARY KEY, required_rating REAL NOT NULL)");
+      var emptyCritTable = calc.calculateBreakdown("WARRIOR", 70, zeroCritStats);
+      check(
+          emptyCritTable.usedFallback()
+              && Math.abs(emptyCritTable.expectedCriticalFactor() - 100.0) < 0.001
+              && Math.abs(emptyCritTable.totalCombatPower() - 1000.0F) < 0.01F,
+          "empty critical requirement table must also fall back to positive curve");
+    }
   }
 
   private static void testSnapshotProjectionAndReloginParity(Path tempDir) throws Exception {

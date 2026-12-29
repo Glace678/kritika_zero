@@ -11,10 +11,17 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
 import org.jfzr.data.Database;
 
 public final class StageCombatPowerCalculator {
+  private static final int FALLBACK_CRIT_MIN_LEVEL = 1;
+  private static final int FALLBACK_CRIT_MAX_LEVEL = 150;
+  private static final double FALLBACK_CRIT_MIN_RATING = 1000.0;
+  private static final double FALLBACK_CRIT_MAX_RATING = 3000.0;
+
   private static final Map<String, Double> NATIVE_DEFAULTS =
       Map.of(
           "percent", 100.0,
@@ -83,19 +90,23 @@ public final class StageCombatPowerCalculator {
     if (!hasRelation(connection, "stage_combat_power_setting")) {
       return new LookupValue<>(settings, true);
     }
-    int loaded = 0;
+    Set<String> matchedRequiredKeys = new HashSet<>();
     try (Statement statement = connection.createStatement();
         ResultSet rows =
             statement.executeQuery("SELECT key,value FROM stage_combat_power_setting")) {
       while (rows.next()) {
+        String key = rows.getString(1);
         double value = rows.getDouble(2);
-        if (Double.isFinite(value)) {
-          settings.put(rows.getString(1), value);
-          loaded++;
+        if (key == null || rows.wasNull() || !Double.isFinite(value)) {
+          continue;
+        }
+        settings.put(key, value);
+        if (NATIVE_DEFAULTS.containsKey(key)) {
+          matchedRequiredKeys.add(key);
         }
       }
     }
-    return new LookupValue<>(settings, loaded < NATIVE_DEFAULTS.size());
+    return new LookupValue<>(settings, matchedRequiredKeys.size() < NATIVE_DEFAULTS.size());
   }
 
   private static LookupValue<String> loadPrimaryStatusId(Connection connection, String classId)
@@ -120,7 +131,7 @@ public final class StageCombatPowerCalculator {
   private static LookupValue<Double> loadRequiredCriticalRating(
       Connection connection, int characterLevel) throws SQLException {
     if (!hasRelation(connection, "stage_combat_power_critical_requirement")) {
-      return new LookupValue<>(0.0, true);
+      return new LookupValue<>(fallbackRequiredCriticalRating(characterLevel), true);
     }
     try (PreparedStatement exact =
         connection.prepareStatement(
@@ -129,7 +140,7 @@ public final class StageCombatPowerCalculator {
       try (ResultSet rows = exact.executeQuery()) {
         if (rows.next()) {
           double value = rows.getDouble(1);
-          if (Double.isFinite(value) && value > 0.0) {
+          if (!rows.wasNull() && Double.isFinite(value) && value > 0.0) {
             return new LookupValue<>(value, false);
           }
         }
@@ -143,13 +154,25 @@ public final class StageCombatPowerCalculator {
       try (ResultSet rows = nearest.executeQuery()) {
         if (rows.next()) {
           double value = rows.getDouble(1);
-          if (Double.isFinite(value) && value > 0.0) {
+          if (!rows.wasNull() && Double.isFinite(value) && value > 0.0) {
             return new LookupValue<>(value, true);
           }
         }
       }
     }
-    return new LookupValue<>(0.0, true);
+    return new LookupValue<>(fallbackRequiredCriticalRating(characterLevel), true);
+  }
+
+  private static double fallbackRequiredCriticalRating(int characterLevel) {
+    int clampedLevel =
+        Math.max(FALLBACK_CRIT_MIN_LEVEL, Math.min(FALLBACK_CRIT_MAX_LEVEL, characterLevel));
+    double progress =
+        (double) (clampedLevel - FALLBACK_CRIT_MIN_LEVEL)
+            / (FALLBACK_CRIT_MAX_LEVEL - FALLBACK_CRIT_MIN_LEVEL);
+    double rating =
+        FALLBACK_CRIT_MIN_RATING
+            + progress * (FALLBACK_CRIT_MAX_RATING - FALLBACK_CRIT_MIN_RATING);
+    return Math.max(FALLBACK_CRIT_MIN_RATING, Math.min(FALLBACK_CRIT_MAX_RATING, rating));
   }
 
   private static Breakdown combineCombatFactors(
