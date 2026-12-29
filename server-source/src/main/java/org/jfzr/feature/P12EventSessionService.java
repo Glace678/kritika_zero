@@ -47,6 +47,7 @@ public final class P12EventSessionService {
   public static final int OP_EVENT_ATTEND_COUNT = 0x175A;
   public static final int OP_EVENT_BINGO_USE = 0x1A4A;
   public static final int OP_EVENT_PRESENT_READY = 0x1E9B;
+  public static final int OP_EVENT_BINGO_STACK_REWARD = 0x20C3;
   public static final int OP_EVENT_KEYPUSH_START = 0x4B53;
   public static final int OP_EVENT_GACHA_RESET = 0x5F92;
   public static final int OP_EVENT_LUCKY_DRAW = 0x6008;
@@ -253,8 +254,12 @@ public final class P12EventSessionService {
       overrides.put("Count", 1);
       return true;
     }
-    if (opcode == OP_BINGO_DATA || opcode == OP_EVENT_BINGO_USE || opcode == OP_EVENT_RESET_BOARD) {
-      return handleEventBingo(stateDao, characterId, opcode, packet.body(), overrides);
+    if (opcode == OP_BINGO_DATA
+        || opcode == OP_EVENT_BINGO_USE
+        || opcode == OP_EVENT_RESET_BOARD
+        || opcode == OP_EVENT_BINGO_STACK_REWARD) {
+      P12BingoEventService.handle(stateDao, characterId, opcode, packet.body(), overrides);
+      return true;
     }
     if (opcode == OP_EVENT_FATIGUE) {
       overrides.put("IsActive", true);
@@ -262,37 +267,6 @@ public final class P12EventSessionService {
       return true;
     }
     return false;
-  }
-
-  private static boolean handleEventBingo(
-      P12WaveStateDao stateDao,
-      int characterId,
-      int opcode,
-      byte[] body,
-      Map<String, Object> overrides) {
-    int count = stateDao.incrementEventProgress(characterId, "bingo_opens", 1);
-    if (opcode == OP_BINGO_DATA) {
-      overrides.put("EventId", "P12_BINGO_DEFAULT");
-      overrides.put("StackBingoCount", count);
-      return true;
-    }
-    if (opcode == OP_EVENT_BINGO_USE) {
-      int selected = body != null && body.length >= 4 ? P12WireDecoders.readIntAt(body, 0) : 7;
-      int tabIndex = body != null && body.length >= 8 ? P12WireDecoders.readIntAt(body, 4) : 0;
-      int slotIndex = body != null && body.length >= 10 ? readI16At(body, 8) : 0;
-      overrides.put("TabIndex", tabIndex);
-      overrides.put("SlotIndex", slotIndex);
-      overrides.put("SelectedNumber", selected);
-      overrides.put("BingoStackCount", count);
-      return true;
-    }
-    int boardOff = P12WireDecoders.nextWideStringOffset(body, 0);
-    int boardNum =
-        boardOff > 0 && body != null && boardOff + 4 <= body.length
-            ? P12WireDecoders.readIntAt(body, boardOff)
-            : Math.max(1, count);
-    overrides.put("BoardNumber", boardNum);
-    return true;
   }
 
   private static boolean handleEventGachaAndMinigames(
@@ -369,9 +343,5 @@ public final class P12EventSessionService {
     } catch (NoSuchAlgorithmException failure) {
       throw new IllegalStateException("SHA-256 unavailable", failure);
     }
-  }
-
-  private static int readI16At(byte[] body, int offset) {
-    return (short) ((body[offset] & 0xFF) | ((body[offset + 1] & 0xFF) << 8));
   }
 }
