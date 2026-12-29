@@ -9,11 +9,13 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
+import org.jfzr.data.dao.InventoryCapacityDao;
 import org.jfzr.data.dao.InventoryDao;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.economy.zenith.StockIdentity;
@@ -21,15 +23,18 @@ import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 import org.jfzr.data.dao.P12ContentCatalogDao;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
+import org.jfzr.feature.P12StockSaveBridge.InventorySlotSync;
 import org.jfzr.feature.P12StockSaveBridge.Outcome;
 import org.jfzr.feature.P12StockSaveBridge.StockActionResult;
 import org.jfzr.feature.P12StockSaveBridge.SellItemRequest;
 
 final class StockInventoryTransactions {
+  private static final long SPLIT_UID_FLOOR = 0x6000000000000000L;
+  private static final AtomicLong UID_SEQUENCE = new AtomicLong(0L);
+
   private StockInventoryTransactions() {}
 
-  private static final AtomicLong UID_SEQUENCE =
-      new AtomicLong((System.currentTimeMillis() & 0x7FFFFFFFL) << 16);
+  record GrantedItem(long uid, int tab, int slot) {}
 
   static long resolveSlot(
       P12WaveStateDao stateDao, int characterId, int tabIndex, int slotIndex) {
@@ -109,7 +114,12 @@ final class StockInventoryTransactions {
   }
 
   static int nextUnusedSlot(Set<Integer> used) {
-    for (int slot = 0; slot < InventoryDao.SLOT_COUNT; slot++) {
+    return nextUnusedSlot(used, InventoryDao.SLOT_COUNT);
+  }
+
+  static int nextUnusedSlot(Set<Integer> used, int capacity) {
+    int limit = Math.max(0, capacity);
+    for (int slot = 0; slot < limit; slot++) {
       if (!used.contains(slot)) {
         return slot;
       }
@@ -123,9 +133,11 @@ final class StockInventoryTransactions {
     boolean hasTab = StockLedgerRows.hasColumn(connection, "character_inventory", "tab");
     var journal = new UnifiedGameLedgerRepository(connection, 0xFA1F, null);
     Set<Long> touched = new HashSet<>();
+    List<InventorySlotSync> syncedSlots = new ArrayList<>(items.size());
     long totalGold = 0L;
     for (SellItemRequest req : items) {
-      long pieceGold = executeSingleSlotSaleInTx(connection, characterId, req, hasTab, journal, touched);
+      long pieceGold =
+          executeSingleSlotSaleInTx(connection, characterId, req, hasTab, journal, touched, syncedSlots);
       try {
         totalGold = Math.addExact(totalGold, pieceGold);
       } catch (ArithmeticException overflow) {
@@ -138,27 +150,29 @@ final class StockInventoryTransactions {
     journal.grant(characterId, "shop", "GOLD", 0, totalGold, nextGold);
     StockLedgerRows.incrementProgressionInTx(
         connection, characterId, "shop_batch_sells", "SOLD", items.size(), nowMillis);
-    return new StockActionResult(Outcome.COMMITTED, totalGold, nextGold);
+    return new StockActionResult(Outcome.COMMITTED, totalGold, nextGold, List.copyOf(syncedSlots));
   }
 
   private static long executeSingleSlotSaleInTx(
       Connection connection, int characterId, SellItemRequest req, boolean hasTab,
-      UnifiedGameLedgerRepository journal, Set<Long> touched)
+      UnifiedGameLedgerRepository journal, Set<Long> touched, List<InventorySlotSync> syncedSlots)
       throws SQLException {
     if (req == null || req.slotIndex() < 0 || req.count() < 0 || req.tabCategory() < -1
         || req.tabCategory() >= 0 && (!hasTab || req.count() == 0)) {
       throw new BusinessRejectionException("Invalid sell slot request");
     }
     boolean filterTab = hasTab && req.tabCategory() >= 0;
+    String tabSelect = hasTab ? ", tab" : ", 0";
     String selectSql =
         filterTab
-            ? "SELECT id, item_id, stack_count FROM character_inventory "
+            ? "SELECT id, item_id, stack_count" + tabSelect + " FROM character_inventory "
                 + "WHERE character_id = ? AND tab = ? AND slot_index = ? AND equipped = 0 LIMIT 2"
-            : "SELECT id, item_id, stack_count FROM character_inventory "
+            : "SELECT id, item_id, stack_count" + tabSelect + " FROM character_inventory "
                 + "WHERE character_id = ? AND slot_index = ? AND equipped = 0 LIMIT 2";
     long rowId;
     String itemId;
     int stackCount;
+    int resolvedTab;
     try (PreparedStatement query = connection.prepareStatement(selectSql)) {
       query.setInt(1, characterId);
       if (filterTab) {
@@ -175,6 +189,7 @@ final class StockInventoryTransactions {
         rowId = rows.getLong(1);
         itemId = rows.getString(2);
         long quantity = rows.getLong(3);
+        resolvedTab = rows.getInt(4);
         if (quantity < 1 || quantity > Integer.MAX_VALUE || rows.next() || !touched.add(rowId)) {
           throw new BusinessRejectionException("Ambiguous sale or invalid stack count");
         }
@@ -197,6 +212,7 @@ final class StockInventoryTransactions {
     StockIdentity.assertStack(connection, characterId, uid, itemId, stackCount - sellCount);
     journal.consume(characterId, "shop", UnifiedGameLedgerRepository.item(itemId),
         uid, sellCount, stackCount - sellCount);
+    syncedSlots.add(new InventorySlotSync(resolvedTab, req.slotIndex(), 0));
     return slotGold;
   }
 
@@ -314,12 +330,27 @@ final class StockInventoryTransactions {
       String grade,
       int stackCount)
       throws SQLException {
+    return grantInventoryItemWithSlotInTx(
+            connection, characterId, itemId, itemRowId, grade, stackCount)
+        .uid();
+  }
+
+  static GrantedItem grantInventoryItemWithSlotInTx(
+      Connection connection,
+      int characterId,
+      String itemId,
+      long itemRowId,
+      String grade,
+      int stackCount)
+      throws SQLException {
     boolean hasTab = StockLedgerRows.hasColumn(connection, "character_inventory", "tab");
-    int freeSlot = nextUnusedSlot(loadUsedSlots(connection, characterId, 0, hasTab, Set.of()));
+    int capacity = resolveTabCapacityInTx(connection, characterId, 0);
+    int freeSlot =
+        nextUnusedSlot(loadUsedSlots(connection, characterId, 0, hasTab, Set.of()), capacity);
     if (freeSlot < 0) {
       throw new BusinessRejectionException("Inventory full for character " + characterId);
     }
-    long uid = UID_SEQUENCE.incrementAndGet();
+    long uid = allocateInventoryUidInTx(connection);
     long lo = uid & 0xFFFFFFFFL;
     long hi = (uid >>> 32) & 0xFFFFFFFFL;
     String tabColumn = hasTab ? ",tab" : "";
@@ -343,6 +374,64 @@ final class StockInventoryTransactions {
         throw new BusinessRejectionException("Inventory grant was not applied");
       }
     }
-    return uid;
+    return new GrantedItem(uid, 0, freeSlot);
+  }
+
+  private static int resolveTabCapacityInTx(Connection connection, int characterId, int tab)
+      throws SQLException {
+    if (!TradeModels.tableExists(connection, "inventory_tab_map")) {
+      return InventoryDao.SLOT_COUNT;
+    }
+    try {
+      int capacity = InventoryCapacityDao.capacity(connection, characterId, tab);
+      return capacity > 0 ? capacity : InventoryDao.SLOT_COUNT;
+    } catch (SQLException failure) {
+      throw failure;
+    } catch (Exception failure) {
+      throw new SQLException("Failed to resolve inventory capacity", failure);
+    }
+  }
+
+  private static long allocateInventoryUidInTx(Connection connection) throws SQLException {
+    long invMax = queryMaxInventoryUid(connection);
+    long escrowMax = queryMaxEscrowUid(connection);
+    long floor = Math.max(invMax, escrowMax);
+    long next = UID_SEQUENCE.accumulateAndGet(floor, (current, dbMax) -> Math.max(current, dbMax) + 1L);
+    if (next <= 0L || next >= SPLIT_UID_FLOOR) {
+      throw new BusinessRejectionException("Inventory UID space exhausted");
+    }
+    return next;
+  }
+
+  private static long queryMaxInventoryUid(Connection connection) throws SQLException {
+    boolean hasHi = StockLedgerRows.hasColumn(connection, "character_inventory", "item_serial_hi");
+    String serialExpr =
+        hasHi
+            ? "COALESCE(NULLIF(((COALESCE(item_serial_hi,0) << 32) | (item_serial & 4294967295)), 0), id)"
+            : "COALESCE(NULLIF((item_serial & 4294967295), 0), id)";
+    String sql =
+        "SELECT COALESCE(MAX(uid), 0) FROM (SELECT " + serialExpr + " AS uid FROM character_inventory) "
+            + "WHERE uid > 0 AND uid < ?";
+    try (PreparedStatement query = connection.prepareStatement(sql)) {
+      query.setLong(1, SPLIT_UID_FLOOR);
+      try (ResultSet rows = query.executeQuery()) {
+        return rows.next() ? rows.getLong(1) : 0L;
+      }
+    }
+  }
+
+  private static long queryMaxEscrowUid(Connection connection) throws SQLException {
+    if (!TradeModels.tableExists(connection, "economy_auction_escrow")) {
+      return 0L;
+    }
+    String sql =
+        "SELECT COALESCE(MAX(item_uid), 0) FROM economy_auction_escrow "
+            + "WHERE item_uid > 0 AND item_uid < ?";
+    try (PreparedStatement query = connection.prepareStatement(sql)) {
+      query.setLong(1, SPLIT_UID_FLOOR);
+      try (ResultSet rows = query.executeQuery()) {
+        return rows.next() ? rows.getLong(1) : 0L;
+      }
+    }
   }
 }

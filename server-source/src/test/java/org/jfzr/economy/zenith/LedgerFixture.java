@@ -116,7 +116,8 @@ final class LedgerFixture implements AutoCloseable {
         """);
     exec("""
         INSERT INTO p12_content_shop_item(shop_entry_id,shop_id,output_item_id,category,price,stack_count,source_xml)
-        VALUES ('local:1','fixture','Potion','ITEM',1000,1,'fixture.xml')
+        VALUES ('local:1','fixture','Potion','ITEM',1000,1,'fixture.xml'),
+               ('pet:47','fixture','P12_Pet_47','PET',500,1,'fixture.xml')
         """);
   }
 

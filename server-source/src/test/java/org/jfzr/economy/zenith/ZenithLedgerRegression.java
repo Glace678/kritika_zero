@@ -49,8 +49,9 @@ public final class ZenithLedgerRegression {
       enhancement(fx);
       immutable(fx);
       fx.audit();
+      int hardeningChecks = P12ShopHardeningRegression.verifyAll();
       System.out.printf("{\"assertions\":%d,\"journalRows\":%d,\"source\":\"isolated_p9_p12\"}%n",
-          fx.checks(), fx.value(JOURNAL));
+          fx.checks() + hardeningChecks, fx.value(JOURNAL));
     }
   }
 
@@ -63,6 +64,8 @@ public final class ZenithLedgerRegression {
       fx.wallet(1, 999_250, 10_000);
       fx.check(fx.value("SELECT count(*) FROM character_inventory WHERE character_id=1 AND equipped=0 AND tab=0 "
           + "AND item_id IN ('Jewel_Tier_1','P12_Pet_47')") == 2, "response did not match real inventory");
+      fx.check(fx.value(JOURNAL + " WHERE reason_opcode=0xAFE6") == 4, "adopt pet double-entry ledger missing");
+      fx.audit();
     } else if ("literal-separators".equals(scenario)) {
       long unrelated = fx.insert(1, 0, 9, 6041, 3, 1);
       fx.exec("UPDATE character_inventory SET item_id='JewelXTierYBadge' WHERE id=?", unrelated);

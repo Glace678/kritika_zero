@@ -1,0 +1,331 @@
+/* 【模块职责】针对 P12 商店入口守卫、60812 背包同步、宠物目录双录与 UID/容量锚定的专项回归。
+ * 【上游入口与下游输出】由 ZenithLedgerRegression 调用，使用独立 LedgerFixture 验证场景 A/B/C。
+ * 【线程模型与不变量】全部测试在临时库运行，使用 EmbeddedChannel 模拟在线会话并解码实际下发帧。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】修改 P12 商店守卫、同步包或 UID/容量分配时同步复跑本类。
+ */
+
+package org.jfzr.economy.zenith;
+
+import static org.jfzr.economy.zenith.LedgerFixture.ints;
+
+import io.netty.buffer.ByteBuf;
+import io.netty.channel.embedded.EmbeddedChannel;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Map;
+import org.jfzr.config.ServerConfig;
+import org.jfzr.data.Database;
+import org.jfzr.data.dao.InventoryDao;
+import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.feature.P12InventoryTransformService;
+import org.jfzr.feature.P12StockSaveBridge;
+import org.jfzr.feature.P12WaveRouter;
+import org.jfzr.feature.WriteTxn;
+import org.jfzr.game.GameContext;
+import org.jfzr.protocol.ActorInventoryNativeCodec;
+import org.jfzr.protocol.FrameCodec;
+import org.jfzr.protocol.ItemHash;
+import org.jfzr.protocol.OpcodeHash;
+import org.jfzr.protocol.P12BinaryWireCodec;
+import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketWriter;
+import org.jfzr.session.Session;
+import org.jfzr.session.Stage;
+
+public final class P12ShopHardeningRegression {
+  private static final String VENDOR = "Gilbert";
+  private static final String JOURNAL = "SELECT count(*) FROM economy_double_entry_journal";
+
+  private P12ShopHardeningRegression() {}
+
+  public static void main(String[] args) throws Exception {
+    int checks = verifyAll();
+    System.out.println("PASS P12ShopHardeningRegression checks=" + checks);
+  }
+
+  static int verifyAll() throws Exception {
+    int total = 0;
+    total += verifyScenarioAOnlineGuardsAndBackpackSync();
+    total += verifyScenarioBPetCatalogAndDoubleEntryLedger();
+    total += verifyScenarioCUidAnchorAndExpandedBagCapacity();
+    return total;
+  }
+
+  private static int verifyScenarioAOnlineGuardsAndBackpackSync() throws Exception {
+    try (var fx = new LedgerFixture()) {
+      fx.db.applySchema();
+      for (String col : List.of(
+          "class_id", "level", "exp", "slot_index",
+          "part_head", "part_upper", "part_lower", "part_hand", "part_foot", "part_face", "part_eye",
+          "color_head", "color_upper", "color_lower", "color_hand", "color_foot", "color_face", "color_eye")) {
+        fx.exec("ALTER TABLE game_character ADD COLUMN " + col + " INTEGER DEFAULT 0");
+      }
+      fx.exec("UPDATE game_character SET level=60, class_id=1 WHERE id=1");
+      fx.exec("ALTER TABLE ItemInfo ADD COLUMN EquipInfo_MaxDurability REAL DEFAULT 100.0");
+      fx.exec("ALTER TABLE ItemInfo ADD COLUMN src_file TEXT DEFAULT 'Item.xml'");
+      fx.exec("ALTER TABLE ItemInfo ADD COLUMN EquipInfo_Status_key TEXT");
+      fx.exec("ALTER TABLE ItemInfo ADD COLUMN EquipInfo_Status_value TEXT");
+      fx.exec("CREATE TABLE IF NOT EXISTS item_detail(equip_id INTEGER PRIMARY KEY, attack_power REAL DEFAULT 0)");
+      fx.exec("CREATE TABLE IF NOT EXISTS equipment_instance_status(instance_id INTEGER, kind TEXT, status_key TEXT, value REAL, source TEXT)");
+      fx.insert(1, 1, 0, 5001L, 2, 3);
+      fx.insert(1, 1, 1, 5002L, 2, 5);
+      int vendorHash = ItemHash.of(VENDOR);
+      byte[] sellTwoSlots = buildBatchSell(vendorHash, new int[][] {{1, 0, 3}, {1, 1, 2}});
+      byte[] forgedVendorSell = buildBatchSell(ItemHash.of("FakeNpc"), new int[][] {{1, 0, 1}});
+      byte[] adopt47 = ints(47);
+
+      var ch = new EmbeddedChannel();
+      try (var ctx = openGameContext(fx.directory, fx.db)) {
+        Session online = new Session("online-a", ch, Stage.GAME);
+        online.account("LedgerAlice");
+        online.accountId(101L);
+        online.characterId(1);
+        online.playerSerial(501);
+
+        // 1. Not in village -> reject 0xFA1F and 0xAFE6
+        online.villageEntry(false);
+        online.combatPlayerHp(100.0);
+        online.questNpc(10, VENDOR);
+        assertOnlineRejected(fx, ctx, ch, online, P12InventoryTransformService.OP_SHOP_SELL_ITEMS, sellTwoSlots);
+        assertOnlineRejected(fx, ctx, ch, online, P12InventoryTransformService.OP_SHOP_ADOPT_PET, adopt47);
+        fx.wallet(1, 1_000_000L, 10_000L);
+
+        // 2. Dead in village (HP = 0) -> reject 0xFA1F and 0xAFE6
+        online.villageEntry(true);
+        online.combatPlayerHp(0.0);
+        assertOnlineRejected(fx, ctx, ch, online, P12InventoryTransformService.OP_SHOP_SELL_ITEMS, sellTwoSlots);
+        assertOnlineRejected(fx, ctx, ch, online, P12InventoryTransformService.OP_SHOP_ADOPT_PET, adopt47);
+        fx.wallet(1, 1_000_000L, 10_000L);
+
+        // 3. Alive in village, invisible/forged FixedNpcHash -> reject 0xFA1F
+        online.combatPlayerHp(100.0);
+        assertOnlineRejected(fx, ctx, ch, online, P12InventoryTransformService.OP_SHOP_SELL_ITEMS, forgedVendorSell);
+        fx.wallet(1, 1_000_000L, 10_000L);
+        fx.check(fx.value("SELECT count(*) FROM character_inventory WHERE character_id=1") == 2,
+            "rejected online sales must not mutate inventory");
+
+        // 4. Alive in village with visible vendor -> batch sell 2 slots (1 full + 1 partial)
+        drainPackets(ch);
+        fx.check(
+            P12WaveRouter.tryHandle(
+                ctx,
+                online,
+                LedgerFixture.signed(P12InventoryTransformService.OP_SHOP_SELL_ITEMS, sellTwoSlots)),
+            "online batch sell handled");
+        List<Packet> frames = drainPackets(ch);
+        fx.wallet(1, 1_001_250L, 10_000L);
+        fx.check(fx.value("SELECT count(*) FROM character_inventory WHERE character_id=1 AND tab=1 AND slot_index=0") == 0,
+            "full-sold slot deleted");
+        fx.check(fx.value("SELECT stack_count FROM character_inventory WHERE character_id=1 AND tab=1 AND slot_index=1") == 3,
+            "partial-sold slot retains 3");
+        fx.check(fx.value(JOURNAL + " WHERE reason_opcode=0xFA1F") == 6,
+            "batch sell double-entry journal rows");
+
+        boolean sawGold = frames.stream().anyMatch(p -> p.opcode() == 9317);
+        List<Packet> invSync = frames.stream().filter(p -> p.opcode() == 60812).toList();
+        fx.check(sawGold, "online batch sell must send gold sync 9317");
+        fx.check(invSync.size() == 2, "online batch sell must send two 60812 slot updates");
+        assertSlotSync(fx, invSync.get(0), 1L, 0L, 0L);
+        assertSlotSync(fx, invSync.get(1), 1L, 1L, 3L);
+
+        // 5. Alive in village -> online 0xAFE6 pet adoption emits Result=0, 9317 gold sync, and 60812 acquired packet
+        drainPackets(ch);
+        fx.check(
+            P12WaveRouter.tryHandle(
+                ctx, online, new Packet(P12InventoryTransformService.OP_SHOP_ADOPT_PET, adopt47)),
+            "online adoptPet handled");
+        List<Packet> adoptFrames = drainPackets(ch);
+        fx.wallet(1, 1_000_750L, 10_000L);
+        fx.check(adoptFrames.stream().anyMatch(p -> p.opcode() == 9317), "online adoptPet sends gold sync 9317");
+        List<Packet> adoptInv = adoptFrames.stream().filter(p -> p.opcode() == 60812).toList();
+        fx.check(adoptInv.size() == 1, "online adoptPet sends 60812 acquired packet");
+        assertSlotSync(fx, adoptInv.getFirst(), 0L, 0L, 1L);
+        fx.audit();
+        P12WaveRouter.shutdownBatchEngine(fx.db);
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(fx.db);
+        ch.finishAndReleaseAll();
+      }
+      return fx.checks();
+    }
+  }
+
+  private static int verifyScenarioBPetCatalogAndDoubleEntryLedger() throws Exception {
+    try (var fx = new LedgerFixture()) {
+      fx.check(
+          fx.result(fx.alice, P12InventoryTransformService.OP_SHOP_ADOPT_PET, ints(999_999)) == 1,
+          "unregistered pet itemHash 999999 must be rejected");
+      fx.wallet(1, 1_000_000L, 10_000L);
+      fx.check(fx.value("SELECT count(*) FROM character_inventory WHERE character_id=1") == 0,
+          "rejected pet adoption must not grant inventory");
+
+      fx.check(
+          fx.result(fx.alice, P12InventoryTransformService.OP_SHOP_ADOPT_PET, ints(47)) == 0,
+          "registered pet itemHash 47 must succeed");
+      fx.wallet(1, 999_500L, 10_000L);
+      fx.check(
+          fx.value("SELECT count(*) FROM character_inventory WHERE character_id=1 AND item_id='P12_Pet_47' AND stack_count=1") == 1,
+          "registered pet granted");
+      fx.check(fx.value(JOURNAL + " WHERE reason_opcode=0xAFE6") == 4,
+          "0xAFE6 must write 4 balanced journal entries (gold + pet)");
+      fx.check(
+          fx.value(JOURNAL + " WHERE reason_opcode=0xAFE6 AND asset_type='GOLD'") == 2,
+          "0xAFE6 must debit/credit GOLD");
+      fx.check(
+          fx.value(JOURNAL + " WHERE reason_opcode=0xAFE6 AND asset_type='ITEM:P12_Pet_47'") == 2,
+          "0xAFE6 must debit/credit ITEM:P12_Pet_47");
+      fx.audit();
+      return fx.checks();
+    }
+  }
+
+  private static int verifyScenarioCUidAnchorAndExpandedBagCapacity() throws Exception {
+    try (var fx = new LedgerFixture()) {
+      var dao = new P12WaveStateDao(fx.db);
+      // Install ledger schema (creating economy_auction_escrow) and seed high-watermark UIDs
+      try (var tx = new WriteTxn(fx.observer)) {
+        LedgerSchema.install(fx.observer);
+        tx.commit();
+      }
+      long invHighUid = 5_000_000_123L;
+      long escrowHighUid = 7_000_000_456L;
+      fx.insert(1, 0, 0, invHighUid, 3, 1);
+      fx.exec("""
+          INSERT INTO economy_auction_escrow(oid,seller,item_uid,item_id,qty,price,expires,
+            item_row_id,grade,durability,origin_uid,tab,origin_slot)
+          VALUES (1, 2, ?, 'Blade', 1, 1000, 1900000000, 3, 'MIDDLE', 80.25, ?, 0, 0)
+          """, escrowHighUid, escrowHighUid);
+
+      var granted = P12StockSaveBridge.adoptPetFromShopAtomic(dao, 1, 47);
+      fx.check(granted.applied(), "adoptPet succeeds above high-watermark UID");
+      fx.check(granted.primaryId() > escrowHighUid,
+          "allocated UID must strictly exceed max(character_inventory, economy_auction_escrow)");
+
+      // Configure expanded 64-slot capacity on tab=0 and fill all 32 base slots
+      fx.exec("ALTER TABLE game_character ADD COLUMN level INTEGER DEFAULT 60");
+      fx.exec("CREATE TABLE inventory_tab_map(tab_value INTEGER PRIMARY KEY, code TEXT NOT NULL, scope TEXT NOT NULL)");
+      fx.exec("INSERT INTO inventory_tab_map(tab_value, code, scope) VALUES (0, 'EQUIPMENT_TAB', 'ROLE')");
+      fx.exec("CREATE TABLE character_inventory_expansion(character_id INTEGER PRIMARY KEY, paid_expand_level INTEGER NOT NULL DEFAULT 0)");
+      fx.exec("INSERT INTO character_inventory_expansion(character_id, paid_expand_level) VALUES (1, 1002)");
+      fx.exec("CREATE TABLE InventoryExtendLevelInfo(ExpandLevel INTEGER, SlotSize INTEGER, CashInventoryNumber INTEGER, src_file TEXT)");
+      fx.exec("""
+          INSERT INTO InventoryExtendLevelInfo(ExpandLevel, SlotSize, CashInventoryNumber, src_file) VALUES
+            (1, 32, 0, 'GeneralInfo_CN.xml'),
+            (1, 64, 2, 'GeneralInfo_CN.xml')
+          """);
+      for (int slot = 0; slot < InventoryDao.SLOT_COUNT; slot++) {
+        if (fx.value("SELECT count(*) FROM character_inventory WHERE character_id=1 AND tab=0 AND slot_index=?", slot) == 0) {
+          fx.insert(1, 0, slot, escrowHighUid + 100L + slot, 3, 1);
+        }
+      }
+      var expanded = P12StockSaveBridge.adoptPetFromShopAtomic(dao, 1, 47);
+      fx.check(expanded.applied(), "adoptPet must use expanded 64-slot capacity when base 32 slots are full");
+      fx.check(
+          fx.value("SELECT slot_index FROM character_inventory WHERE character_id=1 AND item_id='P12_Pet_47' ORDER BY id DESC LIMIT 1") == 32,
+          "expanded pet placed into slot 32");
+      fx.audit();
+      return fx.checks();
+    }
+  }
+
+  private static void assertOnlineRejected(
+      LedgerFixture fx,
+      GameContext ctx,
+      EmbeddedChannel ch,
+      Session online,
+      int opcode,
+      byte[] body) {
+    drainPackets(ch);
+    fx.check(
+        P12WaveRouter.tryHandle(ctx, online, LedgerFixture.signed(opcode, body)), "route handled");
+    List<Packet> frames = drainPackets(ch);
+    var route = P12BinaryWireCodec.route(opcode);
+    if (route.emitsReply()) {
+      fx.check(frames.size() == 1,
+          "rejected online shop request sends only reply packet (got=" + frames.size() + ")");
+      Map<String, Object> decoded =
+          P12BinaryWireCodec.decodeReply(route, frames.getFirst().body());
+      fx.check(((Number) decoded.get("Result")).intValue() == 1, "rejected online shop returns Result=1");
+    } else {
+      fx.check(frames.isEmpty(),
+          "rejected one-way online shop request emits no gold/inventory sync (got=" + frames.size() + ")");
+    }
+  }
+
+  private static void assertSlotSync(
+      LedgerFixture fx, Packet packet, long expectedTab, long expectedSlot, long expectedStack) {
+    Map<String, Object> decoded = ActorInventoryNativeCodec.decode(60812, packet.body()).values();
+    fx.check(((Number) decoded.get("TabIndex")).longValue() == expectedTab, "60812 TabIndex");
+    fx.check(((Number) decoded.get("SlotIndex")).longValue() == expectedSlot, "60812 SlotIndex");
+    @SuppressWarnings("unchecked")
+    Map<String, Object> itemInfo = (Map<String, Object>) decoded.get("ItemInfo");
+    if (expectedStack == 0L) {
+      fx.check(((Number) itemInfo.get("ItemHash")).longValue() == 0L, "60812 empty slot has ItemHash=0");
+    } else {
+      fx.check(((Number) itemInfo.get("StackCount")).longValue() == expectedStack, "60812 remaining StackCount");
+    }
+  }
+
+  private static byte[] buildBatchSell(int fixedNpcHash, int[][] entries) {
+    var writer =
+        new PacketWriter()
+            .u32(Integer.toUnsignedLong(fixedNpcHash))
+            .u16(OpcodeHash.hash16("Items"))
+            .u16(P12BinaryWireCodec.ARRAY_TYPE_TAG)
+            .u32(entries.length);
+    int element = OpcodeHash.hash16("Apple::Protocol::ToServer::ShopSystem::SellItems::Item");
+    for (int i = 0; i < entries.length; i++) {
+      writer
+          .u16(P12BinaryWireCodec.itemTag16(i))
+          .u16(element)
+          .u32(entries[i][0])
+          .u32(entries[i][1])
+          .u32(entries[i][2]);
+    }
+    return writer.toByteArray();
+  }
+
+  private static GameContext openGameContext(Path dir, Database db) throws Exception {
+    String prevDb = System.getProperty("jfzr.db.path");
+    System.setProperty("jfzr.db.path", dir.resolve("fixture.db").toString());
+    try {
+      ServerConfig config = ServerConfig.load();
+      var ctor = GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
+      ctor.setAccessible(true);
+      return ctor.newInstance(config, db);
+    } finally {
+      if (prevDb == null) {
+        System.clearProperty("jfzr.db.path");
+      } else {
+        System.setProperty("jfzr.db.path", prevDb);
+      }
+    }
+  }
+
+  private static List<Packet> drainPackets(EmbeddedChannel ch) {
+    ch.runPendingTasks();
+    List<Packet> out = new ArrayList<>();
+    Object msg;
+    while ((msg = ch.readOutbound()) != null) {
+      if (msg instanceof ByteBuf buf) {
+        try {
+          byte[] raw = new byte[buf.readableBytes()];
+          buf.readBytes(raw);
+          int pos = 0;
+          while (pos + FrameCodec.HEADER_LEN <= raw.length) {
+            int len = (raw[pos] & 0xFF) | ((raw[pos + 1] & 0xFF) << 8);
+            int op = (raw[pos + 4] & 0xFF) | ((raw[pos + 5] & 0xFF) << 8);
+            byte[] body = Arrays.copyOfRange(raw, pos + FrameCodec.HEADER_LEN, pos + len);
+            out.add(new Packet(op, body));
+            pos += len;
+          }
+        } finally {
+          buf.release();
+        }
+      }
+    }
+    return out;
+  }
+}
