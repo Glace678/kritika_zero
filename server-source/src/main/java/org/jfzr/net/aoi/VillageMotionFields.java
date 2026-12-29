@@ -34,6 +34,9 @@ final class VillageMotionFields {
     long lastAcceptedNanos;
     int lastPositionTimestamp = -1;
     int lastActionClientTime = -1;
+    double horizBudget;
+    double climbBudget;
+    double fallBudget;
     boolean initialized;
 
     boolean sameContext(Session session) {
@@ -45,7 +48,7 @@ final class VillageMotionFields {
           && stageRoom == session.stageRoom();
     }
 
-    void resetContext(Session session) {
+    void resetContext(Session session, MotionLimits limits) {
       characterId = session.characterId();
       villageEntry = session.villageEntry();
       stage = session.currentStage();
@@ -53,7 +56,16 @@ final class VillageMotionFields {
       stageRoom = session.stageRoom();
       lastPositionTimestamp = -1;
       lastActionClientTime = -1;
+      horizBudget = limits.burstMetres();
+      climbBudget = limits.climbBurstMetres();
+      fallBudget = limits.fallBurstMetres();
       initialized = true;
+    }
+
+    void setBudgets(double horiz, double climb, double fall) {
+      horizBudget = horiz;
+      climbBudget = climb;
+      fallBudget = fall;
     }
   }
 
@@ -65,21 +77,43 @@ final class VillageMotionFields {
   private static final double MAX_SAFE_COORD_METRES = 1e7;
   private static final double DEFAULT_BURST_METRES = 15.0;
   private static final double DEFAULT_MAX_SPEED_MPS = 35.0;
-  private static final double MAX_BURST_SECONDS = 2.0;
+  private static final double DEFAULT_CLIMB_BURST_METRES = 6.0;
+  private static final double DEFAULT_MAX_CLIMB_SPEED_MPS = 12.0;
+  private static final double DEFAULT_FALL_BURST_METRES = 15.0;
+  private static final double DEFAULT_MAX_FALL_SPEED_MPS = 45.0;
+  static final double MAX_BURST_SECONDS = 2.0;
 
-  record MotionLimits(double maxWorldCoord, double burstMetres, double maxSpeedMps) {
+  record MotionLimits(
+      double maxWorldCoord,
+      double burstMetres,
+      double maxSpeedMps,
+      double climbBurstMetres,
+      double maxClimbSpeedMps,
+      double fallBurstMetres,
+      double maxFallSpeedMps) {
     static MotionLimits fromProperties(double unitsPerMetre) {
       double maxCoordMetres = Math.min(
           positiveDoubleProperty("jfzr.p14.aoi.maxCoordMetres", DEFAULT_MAX_COORD_METRES),
           MAX_SAFE_COORD_METRES);
       double burst = positiveDoubleProperty("jfzr.p14.aoi.burstMetres", DEFAULT_BURST_METRES);
       double maxSpeed = positiveDoubleProperty("jfzr.p14.aoi.maxSpeedMps", DEFAULT_MAX_SPEED_MPS);
-      return new MotionLimits(maxCoordMetres * unitsPerMetre, burst, maxSpeed);
+      double climbBurst = positiveDoubleProperty(
+          "jfzr.p14.aoi.climbBurstMetres", DEFAULT_CLIMB_BURST_METRES);
+      double maxClimbSpeed = positiveDoubleProperty(
+          "jfzr.p14.aoi.maxClimbSpeedMps", DEFAULT_MAX_CLIMB_SPEED_MPS);
+      double fallBurst = positiveDoubleProperty(
+          "jfzr.p14.aoi.fallBurstMetres", DEFAULT_FALL_BURST_METRES);
+      double maxFallSpeed = positiveDoubleProperty(
+          "jfzr.p14.aoi.maxFallSpeedMps", DEFAULT_MAX_FALL_SPEED_MPS);
+      return new MotionLimits(
+          maxCoordMetres * unitsPerMetre,
+          burst, maxSpeed,
+          climbBurst, maxClimbSpeed,
+          fallBurst, maxFallSpeed);
     }
 
-    double allowedMetres(double elapsedSeconds) {
-      double clamped = Math.min(Math.max(0.0, elapsedSeconds), MAX_BURST_SECONDS);
-      return burstMetres + maxSpeedMps * clamped;
+    static double clampElapsed(double elapsedSeconds) {
+      return Math.min(Math.max(0.0, elapsedSeconds), MAX_BURST_SECONDS);
     }
   }
 

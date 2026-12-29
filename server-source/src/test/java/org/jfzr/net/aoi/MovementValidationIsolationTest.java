@@ -295,6 +295,141 @@ public final class MovementValidationIsolationTest {
     }
   }
 
+  private static void testHighFrequencySpeedAndFlyHackRejected() {
+    String prevInterval = System.setProperty("jfzr.p14.aoi.fanout.minIntervalMs", "0");
+    try {
+      SessionManager sm = new SessionManager();
+      AtomicLong clock = new AtomicLong(1_000_000_000L);
+      var stream = new VillagePositionStream(sm, (p, pk) -> {}, clock::get, 10.0);
+
+      Session alice = makeSession(sm, 1, true, "TownA", "S1", 0f, 0f);
+      makeSession(sm, 2, true, "TownA", "S1", 20f, 0f);
+
+      int acceptedCombined = 0;
+      for (int step = 1; step <= 200; step++) {
+        clock.addAndGet(5_000_000L);
+        float[] cur = alice.scenePosition();
+        float[] next = new float[] {cur[0] + 149f, cur[1] + 149f, cur[2]};
+        Packet pkt = VillagePositionStream.encodePositionSync(alice.playerSerial(), next, step * 5);
+        if (stream.onMovementUplink(alice, pkt) > 0) {
+          acceptedCombined++;
+        }
+      }
+      double combinedHoriz = alice.scenePosition()[0] / 10.0;
+      double combinedClimb = alice.scenePosition()[1] / 10.0;
+      check(acceptedCombined < 200, "INV-2 combined 200pps steps must be blocked: accepted=" + acceptedCombined);
+      check(combinedHoriz <= 50.0, "INV-2 1s horizontal displacement <= 50.0m, got " + combinedHoriz);
+      check(combinedClimb <= 18.0, "INV-2 1s vertical climb <= 18.0m, got " + combinedClimb);
+
+      Session runner = makeSession(sm, 3, true, "TownA", "S1", 0f, 0f);
+      int acceptedHoriz = 0;
+      for (int step = 1; step <= 200; step++) {
+        clock.addAndGet(5_000_000L);
+        float[] cur = runner.scenePosition();
+        float[] next = new float[] {cur[0] + 149f, 0f, 0f};
+        Packet pkt = VillagePositionStream.encodePositionSync(runner.playerSerial(), next, step * 5);
+        if (stream.onMovementUplink(runner, pkt) > 0) {
+          acceptedHoriz++;
+        }
+      }
+      double totalHoriz = runner.scenePosition()[0] / 10.0;
+      check(acceptedHoriz > 0 && acceptedHoriz <= 4,
+          "200pps 14.9m horizontal burst must allow initial burst + conserved refill only, got " + acceptedHoriz);
+      check(totalHoriz <= 50.0, "200pps 1s horizontal displacement <= 50.0m, got " + totalHoriz);
+    } finally {
+      restoreProperty("jfzr.p14.aoi.fanout.minIntervalMs", prevInterval);
+    }
+  }
+
+  private static void testPureVerticalFlyHackRejected() {
+    String prevInterval = System.setProperty("jfzr.p14.aoi.fanout.minIntervalMs", "0");
+    try {
+      SessionManager sm = new SessionManager();
+      AtomicLong clock = new AtomicLong(1_000_000_000L);
+      var stream = new VillagePositionStream(sm, (p, pk) -> {}, clock::get, 10.0);
+
+      Session alice = makeSession(sm, 1, true, "TownA", "S1", 0f, 0f);
+      makeSession(sm, 2, true, "TownA", "S1", 10f, 0f);
+
+      int accepted = 0;
+      for (int step = 1; step <= 20; step++) {
+        clock.addAndGet(50_000_000L);
+        float[] cur = alice.scenePosition();
+        float[] next = new float[] {cur[0], cur[1] + 50f, cur[2]};
+        Packet pkt = VillagePositionStream.encodePositionSync(alice.playerSerial(), next, step * 50);
+        if (stream.onMovementUplink(alice, pkt) > 0) {
+          accepted++;
+        }
+      }
+      double totalClimb = alice.scenePosition()[1] / 10.0;
+      check(accepted > 0 && accepted < 20, "pure vertical fly hack excess steps must be rejected, accepted=" + accepted);
+      check(totalClimb <= 18.0, "pure vertical 1s climb must be <= 18.0m, got " + totalClimb);
+    } finally {
+      restoreProperty("jfzr.p14.aoi.fanout.minIntervalMs", prevInterval);
+    }
+  }
+
+  private static void testLegitimateRunDashKnockbackAndCliffFall() {
+    String prevInterval = System.setProperty("jfzr.p14.aoi.fanout.minIntervalMs", "0");
+    try {
+      SessionManager sm = new SessionManager();
+      AtomicLong clock = new AtomicLong(1_000_000_000L);
+      var stream = new VillagePositionStream(sm, (p, pk) -> {}, clock::get, 10.0);
+
+      Session alice = makeSession(sm, 1, true, "TownA", "S1", 0f, 0f);
+      makeSession(sm, 2, true, "TownA", "S1", 150f, 0f);
+
+      int ts = 0;
+      for (int step = 1; step <= 10; step++) {
+        clock.addAndGet(100_000_000L);
+        ts += 100;
+        float[] cur = alice.scenePosition();
+        Packet runPkt = VillagePositionStream.encodePositionSync(
+            alice.playerSerial(), new float[] {cur[0] + 15f, cur[1], cur[2]}, ts);
+        check(stream.onMovementUplink(alice, runPkt) == 1, "15 m/s sustained run step " + step + " accepted");
+      }
+
+      float[] beforeBad = alice.scenePosition();
+      Packet badTeleport = VillagePositionStream.encodePositionSync(
+          alice.playerSerial(), new float[] {beforeBad[0] + 1000f, beforeBad[1], beforeBad[2]}, ts + 10);
+      check(stream.onMovementUplink(alice, badTeleport) == 0, "100m teleport rejected");
+      check(Arrays.equals(alice.scenePosition(), beforeBad), "rejected packet leaves position unchanged");
+
+      clock.addAndGet(100_000_000L);
+      ts += 100;
+      Packet dashPkt = VillagePositionStream.encodePositionSync(
+          alice.playerSerial(), new float[] {beforeBad[0] + 145f, beforeBad[1], beforeBad[2]}, ts);
+      check(stream.onMovementUplink(alice, dashPkt) == 1, "100ms 14.5m dash accepted after rejected teleport");
+
+      clock.addAndGet(100_000_000L);
+      ts += 100;
+      float[] preJump = alice.scenePosition();
+      Packet jumpPkt = VillagePositionStream.encodePositionSync(
+          alice.playerSerial(), new float[] {preJump[0], preJump[1] + 40f, preJump[2]}, ts);
+      check(stream.onMovementUplink(alice, jumpPkt) == 1, "single 4.0m jump/knockback lift accepted");
+
+      for (int step = 1; step <= 10; step++) {
+        clock.addAndGet(100_000_000L);
+        ts += 100;
+        float[] cur = alice.scenePosition();
+        Packet fallPkt = VillagePositionStream.encodePositionSync(
+            alice.playerSerial(), new float[] {cur[0], cur[1] - 30f, cur[2]}, ts);
+        check(stream.onMovementUplink(alice, fallPkt) == 1, "cliff fall step " + step + " (-3m/100ms) accepted");
+      }
+      check(Math.abs(alice.scenePosition()[1] - (40f - 300f)) < 1e-3f, "cliff fall net Y matches 4m up - 30m down");
+    } finally {
+      restoreProperty("jfzr.p14.aoi.fanout.minIntervalMs", prevInterval);
+    }
+  }
+
+  private static void restoreProperty(String key, String prev) {
+    if (prev == null) {
+      System.clearProperty(key);
+    } else {
+      System.setProperty(key, prev);
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     testDungeonRoomIsolationAndPartySharing();
     testIdentityFrameGuard();
@@ -302,6 +437,9 @@ public final class MovementValidationIsolationTest {
     testTimestampMonotonicity();
     testTruncatedActionSyncPayloads();
     testLegitimateMovementSprintAndServerTeleport();
+    testHighFrequencySpeedAndFlyHackRejected();
+    testPureVerticalFlyHackRejected();
+    testLegitimateRunDashKnockbackAndCliffFall();
     System.out.println("PASS: MovementValidationIsolationTest");
   }
 }
