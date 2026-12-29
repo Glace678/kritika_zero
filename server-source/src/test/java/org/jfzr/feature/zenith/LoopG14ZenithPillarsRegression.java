@@ -25,6 +25,8 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicReference;
 import org.jfzr.combat.FormulaTables;
 import org.jfzr.feature.zenith.guides.StockBuildCatalog;
 
@@ -281,7 +283,130 @@ public final class LoopG14ZenithPillarsRegression {
           && catalog.countUnlocked(reopened, 501L) == 1,
           "Exploration unlock progress must persist across reopen");
     }
+    verifyExplorationFallbackAndReadOnlySnapshot(dir, catalog);
+    verifyExplorationMonotonicUnlockAndExternalTx(dir, catalog);
+    verifyExplorationConcurrentWalWrites(dir, catalog);
     System.out.println("[PASS] ExplorationEffectCatalog unlock progress persistence");
+  }
+
+  private static void verifyExplorationFallbackAndReadOnlySnapshot(
+      Path dir, ExplorationEffectCatalogService catalog) throws Exception {
+    String fallback = "Effect/Common/Zenith_SafeFallback_Aura.effectInfo";
+    check(fallback.equals(catalog.resolveEffectOrFallback(null)),
+        "Null effect ref must safely return fallback effect");
+    check(fallback.equals(catalog.resolveEffectOrFallback("   ")),
+        "Blank effect ref must safely return fallback effect");
+    check(fallback.equals(catalog.resolveEffectOrFallback("")),
+        "Empty effect ref must safely return fallback effect");
+    check("Effect/Valid/Hero_Slash.effectInfo".equals(
+        catalog.resolveEffectOrFallback("Effect/Valid/Hero_Slash.effectInfo")),
+        "Valid non-missing effect ref must be returned unchanged");
+
+    Path roDb = dir.resolve("exploration_ro.db");
+    Files.createFile(roDb);
+    String roUri = "jdbc:sqlite:file:" + roDb.toAbsolutePath().toString().replace('\\', '/') + "?mode=ro";
+    try (Connection roConn = DriverManager.getConnection(roUri)) {
+      check(catalog.loadUnlockProgress(roConn, 501L).isEmpty(),
+          "Read-only snapshot without unlock table must return empty list");
+      check(catalog.countUnlocked(roConn, 501L) == 0,
+          "Read-only snapshot without unlock table must return count 0");
+    }
+    try (Connection rwConn = DriverManager.getConnection("jdbc:sqlite:" + roDb.toAbsolutePath())) {
+      var u = catalog.recordUnlockProgress(rwConn, 501L, "zone:citadel:beacon_01", 3, 3, 4000L);
+      check(u.unlocked() && u.progress() == 3 && u.target() == 3, "Writable unlock succeeded");
+    }
+    try (Connection roConn = DriverManager.getConnection(roUri)) {
+      var rows = catalog.loadUnlockProgress(roConn, 501L);
+      check(rows.size() == 1 && rows.get(0).unlocked() && rows.get(0).unlockedAtMs() == 4000L
+          && catalog.countUnlocked(roConn, 501L) == 1,
+          "Read-only snapshot after write must return unlocked row and count 1");
+    }
+  }
+
+  private static void verifyExplorationMonotonicUnlockAndExternalTx(
+      Path dir, ExplorationEffectCatalogService catalog) throws Exception {
+    Path dbFile = dir.resolve("exploration_monotonic.db");
+    String url = "jdbc:sqlite:" + dbFile.toAbsolutePath();
+    try (Connection conn = DriverManager.getConnection(url)) {
+      var first = catalog.recordUnlockProgress(conn, 502L, "zone:harbor:sigil_mono", 5, 5, 2000L);
+      check(first.progress() == 5 && first.target() == 5 && first.unlocked()
+          && first.unlockedAtMs() == 2000L && first.updatedAtMs() == 2000L,
+          "Initial unlock should lock progress == target and timestamps");
+      var reentryZero = catalog.recordUnlockProgress(conn, 502L, "zone:harbor:sigil_mono", 0, 10, 9000L);
+      check(reentryZero.progress() == 5 && reentryZero.target() == 5 && reentryZero.unlocked()
+          && reentryZero.unlockedAtMs() == 2000L && reentryZero.updatedAtMs() == 2000L,
+          "Unlocked entry re-entry with higher target and delta=0 must stay immutable");
+      var reentryPos = catalog.recordUnlockProgress(conn, 502L, "zone:harbor:sigil_mono", 3, 10, 9500L);
+      check(reentryPos.progress() == 5 && reentryPos.target() == 5 && reentryPos.unlocked()
+          && reentryPos.unlockedAtMs() == 2000L && reentryPos.updatedAtMs() == 2000L,
+          "Unlocked entry re-entry with higher target and positive delta must stay immutable");
+
+      // External transaction rollback and commit
+      conn.setAutoCommit(false);
+      catalog.recordUnlockProgress(conn, 502L, "zone:harbor:tx_rollback", 1, 1, 3000L);
+      conn.rollback();
+      catalog.recordUnlockProgress(conn, 502L, "zone:harbor:tx_commit", 1, 1, 3500L);
+      conn.commit();
+      conn.setAutoCommit(true);
+    }
+    try (Connection reopened = DriverManager.getConnection(url)) {
+      var rows = catalog.loadUnlockProgress(reopened, 502L);
+      check(rows.size() == 2 && catalog.countUnlocked(reopened, 502L) == 2,
+          "Committed external tx persists while rolled-back entry is absent");
+      var mono = rows.get(0);
+      check("zone:harbor:sigil_mono".equals(mono.entryKey())
+          && mono.progress() == 5 && mono.target() == 5 && mono.unlocked()
+          && mono.unlockedAtMs() == 2000L && mono.updatedAtMs() == 2000L,
+          "Persisted monotonic unlock row must preserve target and updatedAtMs");
+    }
+  }
+
+  private static void verifyExplorationConcurrentWalWrites(
+      Path dir, ExplorationEffectCatalogService catalog) throws Exception {
+    Path walDb = dir.resolve("exploration_wal.db");
+    String url = "jdbc:sqlite:" + walDb.toAbsolutePath();
+    try (Connection init = DriverManager.getConnection(url);
+        var st = init.createStatement()) {
+      st.execute("PRAGMA journal_mode=WAL");
+    }
+    CountDownLatch start = new CountDownLatch(1);
+    AtomicReference<Throwable> failure = new AtomicReference<>();
+    Runnable workerA = () -> runConcurrentExplorationBatch(url, catalog, start, failure, "t1", 10);
+    Runnable workerB = () -> runConcurrentExplorationBatch(url, catalog, start, failure, "t2", 10);
+    Thread t1 = new Thread(workerA, "exp-wal-1");
+    Thread t2 = new Thread(workerB, "exp-wal-2");
+    t1.start();
+    t2.start();
+    start.countDown();
+    t1.join(15_000L);
+    t2.join(15_000L);
+    check(!t1.isAlive() && !t2.isAlive(), "Concurrent WAL writers must not deadlock");
+    if (failure.get() != null) {
+      throw new AssertionError("Concurrent WAL writes failed", failure.get());
+    }
+    try (Connection verify = DriverManager.getConnection(url)) {
+      var rows = catalog.loadUnlockProgress(verify, 503L);
+      check(rows.size() == 21 && catalog.countUnlocked(verify, 503L) == 21,
+          "Expected 20 distinct + 1 shared unlocked entries under WAL concurrency, got " + rows.size());
+      for (var row : rows) {
+        check(row.unlocked() && row.progress() == row.target(),
+            "Every unlocked WAL row must preserve progress == target: " + row);
+      }
+    }
+  }
+
+  private static void runConcurrentExplorationBatch(
+      String url, ExplorationEffectCatalogService catalog, CountDownLatch start,
+      AtomicReference<Throwable> failure, String tag, int count) {
+    try (Connection conn = DriverManager.getConnection(url)) {
+      start.await();
+      for (int i = 0; i < count; i++) {
+        catalog.recordUnlockProgress(conn, 503L, "zone:wal:" + tag + ":" + i, 2, 2, 5000L + i);
+        catalog.recordUnlockProgress(conn, 503L, "zone:wal:shared", 1, 4, 6000L + i);
+      }
+    } catch (Throwable t) {
+      failure.compareAndSet(null, t);
+    }
   }
 
   private static void verifyReturneeWishlistIdempotency(Path dir) throws Exception {
