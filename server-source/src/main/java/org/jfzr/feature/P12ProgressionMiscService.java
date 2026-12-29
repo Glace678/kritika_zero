@@ -92,6 +92,10 @@ public final class P12ProgressionMiscService {
     return AUTOBATTLE_STATE.getOrDefault(characterId, "IDLE");
   }
 
+  public static void clearAutoBattleState(int characterId) {
+    AUTOBATTLE_STATE.remove(characterId);
+  }
+
   public static void handleWave1(
       P12WaveStateDao stateDao,
       int characterId,

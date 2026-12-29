@@ -271,6 +271,57 @@ final class PvpMatchStore {
     }
   }
 
+  record ActiveRoomInfo(int roomSerial, String state, int hostId, boolean ranked) {}
+
+  static ActiveRoomInfo loadActiveRoomInfo(Connection conn, int roomSerial) throws SQLException {
+    String sql = "SELECT state, host_id, is_ranked FROM pvp_room WHERE room_serial=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, roomSerial);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          return null;
+        }
+        return new ActiveRoomInfo(roomSerial, rs.getString(1), rs.getInt(2), rs.getInt(3) != 0);
+      }
+    }
+  }
+
+  static void deleteQueueEntry(Connection conn, int characterId) throws SQLException {
+    try (PreparedStatement ps = conn.prepareStatement("DELETE FROM pvp_match_queue WHERE character_id=?")) {
+      ps.setInt(1, characterId);
+      ps.executeUpdate();
+    }
+  }
+
+  static void removeRoomMember(Connection conn, int roomSerial, int characterId) throws SQLException {
+    try (PreparedStatement ps = conn.prepareStatement(
+        "DELETE FROM pvp_room_member WHERE room_serial=? AND character_id=?")) {
+      ps.setInt(1, roomSerial);
+      ps.setInt(2, characterId);
+      ps.executeUpdate();
+    }
+  }
+
+  static int findNextHostInRoom(Connection conn, int roomSerial) throws SQLException {
+    String sql = "SELECT character_id FROM pvp_room_member WHERE room_serial=? ORDER BY character_id ASC LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, roomSerial);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
+    }
+  }
+
+  static void updateRoomHost(Connection conn, int roomSerial, int newHostId, long now) throws SQLException {
+    try (PreparedStatement ps = conn.prepareStatement(
+        "UPDATE pvp_room SET host_id=?, updated_at=? WHERE room_serial=?")) {
+      ps.setInt(1, newHostId);
+      ps.setLong(2, now);
+      ps.setInt(3, roomSerial);
+      ps.executeUpdate();
+    }
+  }
+
   static int findOpponentInRoom(Connection conn, int roomSerial, int selfId) throws SQLException {
     String sql = "SELECT other.character_id FROM pvp_room_member me "
         + "JOIN pvp_room_member other ON other.room_serial=me.room_serial AND other.team<>me.team "

@@ -536,6 +536,37 @@ public final class ZenithSocialRegression {
     expect(alice, 0x8EFD, EMPTY, true);
     check("0".equals(scalar("SELECT count(*) FROM p14_auto_room")), "owner left ghost room");
     check("0".equals(scalar("SELECT count(*) FROM p14_auto_seat")), "owner left ghost seats");
+    autoBattleDisconnect();
+  }
+
+  private void autoBattleDisconnect() throws Exception {
+    var open = expect(alice, 0xCE20, create("RgCd01_St01", 0), true);
+    int room = (int) number(open, "RoomNumber");
+    expect(bob, 0xEB2A, join(room), true);
+    expect(alice, 0xA3D6, new byte[] {1}, true);
+    expect(bob, 0xA3D6, new byte[] {1}, true);
+    expect(alice, 0x034B, card("Card_Growth_Ep01_GoblinKuyan", true), true);
+    expect(bob, 0x034B, card("Card_Rg08Ed_Dragon_A", true), true);
+    verifyBoard(alice, 1, 0, true);
+    verifyBoard(bob, 1, 1, false);
+    check("LOCKED".equals(P12ProgressionMiscService.currentAutoBattleState(102)), "bob locked state");
+    org.jfzr.pvp.arena.autobattle.AutoBattleRooms.onDisconnect(dao, 102);
+    P12ProgressionMiscService.clearAutoBattleState(102);
+    check("IDLE".equals(P12ProgressionMiscService.currentAutoBattleState(102)), "bob state cleared");
+    check("1".equals(scalar("SELECT count(*) FROM p14_auto_battle_log WHERE seed_hex='FORFEIT_DISCONNECT'"
+        + " AND winner_id=101 AND loser_id=102")), "forfeit battle log recorded");
+    check("0".equals(scalar("SELECT count(*) FROM p14_auto_seat WHERE character_id=102")), "bob seat freed");
+    check("WAITING".equals(scalar("SELECT state FROM p14_auto_seat WHERE character_id=101")), "owner reset to WAITING");
+    check("0".equals(scalar("SELECT count(*) FROM p14_auto_card")), "all cards cleared on guest disconnect");
+    expect(bob, 0xEB2A, join(room), true);
+    org.jfzr.pvp.arena.autobattle.AutoBattleRooms.onDisconnect(dao, 101);
+    P12ProgressionMiscService.clearAutoBattleState(101);
+    check("IDLE".equals(P12ProgressionMiscService.currentAutoBattleState(101)), "owner state cleared");
+    check("IDLE".equals(P12ProgressionMiscService.currentAutoBattleState(102)), "disbanded guest state cleared");
+    check("0".equals(scalar("SELECT count(*) FROM p14_auto_room")), "owner disconnect disbanded room");
+    check("0".equals(scalar("SELECT count(*) FROM p14_auto_seat")), "owner disconnect cleared all seats");
+    expect(alice, 0xCE20, create("RgCd01_St01", 0), true);
+    expect(alice, 0x8EFD, EMPTY, true);
   }
 
   private void run() throws Exception {

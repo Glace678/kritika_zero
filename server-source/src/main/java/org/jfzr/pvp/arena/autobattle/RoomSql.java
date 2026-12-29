@@ -164,4 +164,71 @@ final class RoomSql {
     change(sql, character, stage, status, character, System.currentTimeMillis());
     projection.put(character, status);
   }
+
+  record SeatSnapshot(int characterId, int roomId, int seat, String state) {}
+
+  record RoomMeta(String stageId, int ownerId) {}
+
+  static SeatSnapshot findSeat(Connection conn, int characterId) throws SQLException {
+    String sql = "SELECT room_id, seat, state FROM p14_auto_seat WHERE character_id=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          return null;
+        }
+        return new SeatSnapshot(characterId, rs.getInt(1), rs.getInt(2), rs.getString(3));
+      }
+    }
+  }
+
+  static RoomMeta loadRoomMeta(Connection conn, int roomId) throws SQLException {
+    String sql = "SELECT stage_id, owner_id FROM p14_auto_room WHERE id=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, roomId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? new RoomMeta(rs.getString(1), rs.getInt(2)) : null;
+      }
+    }
+  }
+
+  static List<SeatSnapshot> loadRoomSeats(Connection conn, int roomId) throws SQLException {
+    List<SeatSnapshot> out = new ArrayList<>();
+    String sql = "SELECT character_id, seat, state FROM p14_auto_seat WHERE room_id=? ORDER BY seat ASC";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, roomId);
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          out.add(new SeatSnapshot(rs.getInt(1), roomId, rs.getInt(2), rs.getString(3)));
+        }
+      }
+    }
+    return out;
+  }
+
+  static void projectSession(Connection conn, int characterId, String stageId, String status, long now)
+      throws SQLException {
+    String sql = """
+        INSERT INTO p12_autobattle_session(character_id,stage_id,status,clear_count,updated_at)
+        VALUES(?,?,?,COALESCE((SELECT level_value FROM p12_progression_state
+          WHERE character_id=? AND state_key='autobattle_clears'),0),?)
+        ON CONFLICT(character_id) DO UPDATE SET stage_id=excluded.stage_id,
+          status=excluded.status,updated_at=excluded.updated_at
+        """;
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, characterId);
+      ps.setString(2, stageId);
+      ps.setString(3, status);
+      ps.setInt(4, characterId);
+      ps.setLong(5, now);
+      ps.executeUpdate();
+    }
+  }
+
+  static void execUpdate(Connection conn, String sql, Object... args) throws SQLException {
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      bind(ps, args);
+      ps.executeUpdate();
+    }
+  }
 }

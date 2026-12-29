@@ -182,6 +182,66 @@ final class RaidInstanceStore {
     }
   }
 
+  record RaidStateInfo(String state, int leaderId) {}
+
+  record NextLeader(int characterId, long accountId) {}
+
+  static void deleteJoinRequester(Connection conn, int characterId) throws SQLException {
+    try (PreparedStatement ps = conn.prepareStatement("DELETE FROM raid_join_requester WHERE character_id=?")) {
+      ps.setInt(1, characterId);
+      ps.executeUpdate();
+    }
+  }
+
+  static RaidStateInfo loadRaidStateInfo(Connection conn, int raidSerial) throws SQLException {
+    String sql = "SELECT state, leader_id FROM raid_instance WHERE raid_serial=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, raidSerial);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? new RaidStateInfo(rs.getString(1), rs.getInt(2)) : null;
+      }
+    }
+  }
+
+  static NextLeader findNextMember(Connection conn, int raidSerial) throws SQLException {
+    String sql = "SELECT character_id, account_id FROM raid_member WHERE raid_serial=? ORDER BY character_id ASC LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, raidSerial);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? new NextLeader(rs.getInt(1), rs.getLong(2)) : null;
+      }
+    }
+  }
+
+  static void transferLeader(Connection conn, int raidSerial, NextLeader next, long now) throws SQLException {
+    try (PreparedStatement ps = conn.prepareStatement(
+        "UPDATE raid_instance SET leader_id=?, leader_account_id=?, updated_at=? WHERE raid_serial=?")) {
+      ps.setInt(1, next.characterId());
+      ps.setLong(2, next.accountId());
+      ps.setLong(3, now);
+      ps.setInt(4, raidSerial);
+      ps.executeUpdate();
+    }
+  }
+
+  static void disbandRaid(Connection conn, int raidSerial, long now) throws SQLException {
+    try (PreparedStatement ps = conn.prepareStatement(
+        "UPDATE raid_instance SET state='DISBANDED', is_recruit=0, updated_at=? WHERE raid_serial=?")) {
+      ps.setLong(1, now);
+      ps.setInt(2, raidSerial);
+      ps.executeUpdate();
+    }
+  }
+
+  static void failRaidInTx(Connection conn, int raidSerial, long now) throws SQLException {
+    try (PreparedStatement ps = conn.prepareStatement(
+        "UPDATE raid_instance SET state='FAILED', updated_at=? WHERE raid_serial=?")) {
+      ps.setLong(1, now);
+      ps.setInt(2, raidSerial);
+      ps.executeUpdate();
+    }
+  }
+
   static void updateMemberFlag(Connection conn, String col, int raidSerial, int characterId, boolean val)
       throws SQLException {
     String sql = "is_ready".equals(col)

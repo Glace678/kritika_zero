@@ -4,10 +4,12 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】修改行为前用 ZenithDispatchRegression 与对应玩家场景核对。
 package org.jfzr.handler;
 
+import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.economy.EconomyPacketRouter;
 import org.jfzr.feature.EquipmentActions;
 import org.jfzr.feature.FeatureHandler;
 import org.jfzr.feature.InventoryActions;
+import org.jfzr.feature.P12ProgressionMiscService;
 import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.feature.SkillActions;
 import org.jfzr.game.GameContext;
@@ -23,6 +25,10 @@ import org.jfzr.protocol.GameBatch;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.Phase9Wire;
+import org.jfzr.pvp.PartyMiniGameService;
+import org.jfzr.pvp.PvpMatchService;
+import org.jfzr.pvp.RaidInstanceService;
+import org.jfzr.pvp.arena.autobattle.AutoBattleRooms;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
 import org.slf4j.Logger;
@@ -289,7 +295,33 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
   public void onDisconnect(Session session) {
     StageWarpPresence.forget(session);
     this.partyService.onDisconnect(session);
+    cleanupOnlineModesOnDisconnect(session);
     SessionGatewayRouter.onDisconnect(this, session);
+  }
+
+  private void cleanupOnlineModesOnDisconnect(Session session) {
+    if (session == null || session.characterId() <= 0 || this.ctx == null || this.ctx.database() == null) {
+      return;
+    }
+    int characterId = session.characterId();
+    var lane = this.endgameLane != null
+        ? this.endgameLane
+        : P12WaveRouter.batchEngineFor(this.ctx.database());
+    P12WaveStateDao dao = new P12WaveStateDao(this.ctx.database(), lane);
+    runDisconnectCleanup("pvp", characterId, () -> PvpMatchService.onDisconnect(dao, characterId));
+    runDisconnectCleanup("raid", characterId, () -> RaidInstanceService.onDisconnect(dao, characterId));
+    runDisconnectCleanup("minigame", characterId, () -> PartyMiniGameService.onDisconnect(dao, characterId));
+    runDisconnectCleanup("autobattle", characterId, () -> AutoBattleRooms.onDisconnect(dao, characterId));
+    P12ProgressionMiscService.clearAutoBattleState(characterId);
+  }
+
+  private static void runDisconnectCleanup(String module, int characterId, Runnable action) {
+    try {
+      action.run();
+    } catch (RuntimeException failure) {
+      log.warn("[Game] disconnect cleanup failed module={} characterId={} error={}",
+          module, characterId, failure.getMessage());
+    }
   }
 
   static record EntryRoute(String stage, String sector, boolean village) {}

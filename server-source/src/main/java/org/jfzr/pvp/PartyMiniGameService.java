@@ -380,6 +380,99 @@ public final class PartyMiniGameService {
     }
   }
 
+  public static void onDisconnect(P12WaveStateDao dao, int characterId) {
+    if (dao == null || characterId <= 0) {
+      return;
+    }
+    dao.runAtomic(true, conn -> {
+      onDisconnectAtomic(conn, characterId);
+      return null;
+    });
+  }
+
+  private static void onDisconnectAtomic(Connection conn, int characterId) throws SQLException {
+    if (!PvpMatchService.hasTable(conn, "minigame_match")
+        || !PvpMatchService.hasTable(conn, "minigame_player")) {
+      return;
+    }
+    long matchId = 0L;
+    String state = "";
+    int activeActorId = 0;
+    try (PreparedStatement ps = conn.prepareStatement(
+        "SELECT m.match_id, m.state, m.active_actor_id FROM minigame_match m "
+            + "JOIN minigame_player p ON p.match_id=m.match_id "
+            + "WHERE p.character_id=? AND m.state<>'ENDED' ORDER BY m.match_id DESC LIMIT 1")) {
+      ps.setInt(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          return;
+        }
+        matchId = rs.getLong(1);
+        state = rs.getString(2);
+        activeActorId = rs.getInt(3);
+      }
+    }
+    try (PreparedStatement del = conn.prepareStatement(
+        "DELETE FROM minigame_player WHERE match_id=? AND character_id=?")) {
+      del.setLong(1, matchId);
+      del.setInt(2, characterId);
+      del.executeUpdate();
+    }
+    List<Integer> remaining = loadRemainingPlayerIds(conn, matchId);
+    long now = System.currentTimeMillis();
+    if ("LOBBY".equals(state)) {
+      if (remaining.isEmpty()) {
+        closeMatchWithoutReward(conn, matchId, now);
+      }
+      return;
+    }
+    if ("PLAYING".equals(state)) {
+      if (remaining.size() < 2) {
+        closeMatchWithoutReward(conn, matchId, now);
+      } else if (activeActorId == characterId) {
+        int nextActor = selectNextActor(remaining, characterId);
+        try (PreparedStatement up = conn.prepareStatement(
+            "UPDATE minigame_match SET active_actor_id=? WHERE match_id=?")) {
+          up.setInt(1, nextActor);
+          up.setLong(2, matchId);
+          up.executeUpdate();
+        }
+      }
+    }
+  }
+
+  private static List<Integer> loadRemainingPlayerIds(Connection conn, long matchId) throws SQLException {
+    List<Integer> ids = new ArrayList<>();
+    try (PreparedStatement ps = conn.prepareStatement(
+        "SELECT character_id FROM minigame_player WHERE match_id=? ORDER BY character_id ASC")) {
+      ps.setLong(1, matchId);
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          ids.add(rs.getInt(1));
+        }
+      }
+    }
+    return ids;
+  }
+
+  private static void closeMatchWithoutReward(Connection conn, long matchId, long now) throws SQLException {
+    try (PreparedStatement up = conn.prepareStatement(
+        "UPDATE minigame_match SET state='ENDED', reward_granted=1, ended_at=? WHERE match_id=?")) {
+      up.setLong(1, now);
+      up.setLong(2, matchId);
+      up.executeUpdate();
+    }
+  }
+
+  private static int selectNextActor(List<Integer> remaining, int departedId) {
+    for (int id : remaining) {
+      if (id > departedId) {
+        return id;
+      }
+    }
+    return remaining.getFirst();
+  }
+
   private static long findOrCreateActive(
       P12WaveStateDao dao, int characterId, String name, int op) {
     if (op == OP_AUTO_MATCHING) {

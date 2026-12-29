@@ -17,6 +17,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.HexFormat;
@@ -26,6 +27,7 @@ import java.util.Set;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.protocol.Packet;
+import org.jfzr.pvp.PvpMatchService;
 import org.jfzr.session.Session;
 import org.jfzr.social.community.CommunityIdentity;
 import org.jfzr.social.community.SocialBody;
@@ -134,6 +136,105 @@ public final class AutoBattleRooms {
         ? out.ownerRatingDelta() : out.guestRatingDelta());
     fields.put("RewardGold", actorWon ? out.winnerRewardGold() : out.loserRewardGold());
     fields.put("BattleSeed", out.seedHex());
+  }
+
+  public static void onDisconnect(P12WaveStateDao dao, int characterId) {
+    if (dao == null || characterId <= 0) {
+      return;
+    }
+    List<Integer> cleared = dao.runAtomic(true, conn -> onDisconnectAtomic(conn, characterId));
+    for (int id : cleared) {
+      clearAutoBattleState(id);
+    }
+  }
+
+  private static List<Integer> onDisconnectAtomic(Connection conn, int characterId) throws SQLException {
+    if (!PvpMatchService.hasTable(conn, "p14_auto_seat")
+        || !PvpMatchService.hasTable(conn, "p14_auto_room")) {
+      return List.of();
+    }
+    RoomSql.SeatSnapshot self = RoomSql.findSeat(conn, characterId);
+    if (self == null) {
+      return List.of();
+    }
+    RoomSql.RoomMeta meta = RoomSql.loadRoomMeta(conn, self.roomId());
+    if (meta == null) {
+      RoomSql.execUpdate(conn, "DELETE FROM p14_auto_seat WHERE character_id=?", characterId);
+      return List.of(characterId);
+    }
+    List<RoomSql.SeatSnapshot> seats = RoomSql.loadRoomSeats(conn, self.roomId());
+    RoomSql.SeatSnapshot opponent = findOpponentSeat(seats, characterId);
+    long now = System.currentTimeMillis();
+    if (opponent != null && isBattleLocked(self.state()) && isBattleLocked(opponent.state())) {
+      recordDisconnectForfeit(conn, self.roomId(), meta, opponent.characterId(), characterId, now);
+    }
+    boolean isOwner = self.seat() == 0 || meta.ownerId() == characterId;
+    if (isOwner) {
+      List<Integer> cleared = new ArrayList<>();
+      for (RoomSql.SeatSnapshot seat : seats) {
+        RoomSql.projectSession(conn, seat.characterId(), meta.stageId(), "LEFT", now);
+        cleared.add(seat.characterId());
+      }
+      RoomSql.execUpdate(conn, "DELETE FROM p14_auto_room WHERE id=?", self.roomId());
+      return cleared;
+    }
+    RoomSql.execUpdate(conn, "DELETE FROM p14_auto_seat WHERE character_id=? AND room_id=?",
+        characterId, self.roomId());
+    RoomSql.projectSession(conn, characterId, meta.stageId(), "LEFT", now);
+    if (opponent != null) {
+      if (PvpMatchService.hasTable(conn, "p14_auto_card")) {
+        RoomSql.execUpdate(conn, "DELETE FROM p14_auto_card WHERE character_id=?", opponent.characterId());
+      }
+      RoomSql.execUpdate(conn, "UPDATE p14_auto_seat SET state='WAITING' WHERE character_id=?",
+          opponent.characterId());
+      RoomSql.projectSession(conn, opponent.characterId(), meta.stageId(), "ROOM_OPEN", now);
+    }
+    return List.of(characterId);
+  }
+
+  private static RoomSql.SeatSnapshot findOpponentSeat(List<RoomSql.SeatSnapshot> seats, int selfId) {
+    for (RoomSql.SeatSnapshot seat : seats) {
+      if (seat.characterId() != selfId) {
+        return seat;
+      }
+    }
+    return null;
+  }
+
+  private static boolean isBattleLocked(String state) {
+    return "LOCKED".equals(state) || "POSITIONED".equals(state);
+  }
+
+  private static void recordDisconnectForfeit(
+      Connection conn, int roomId, RoomSql.RoomMeta meta, int winnerId, int loserId, long now)
+      throws SQLException {
+    ensureBattleSchema(conn);
+    int ownerId = meta.ownerId();
+    int guestId = ownerId == winnerId ? loserId : winnerId;
+    int ownerRating = loadRating(conn, ownerId);
+    int guestRating = loadRating(conn, guestId);
+    boolean ownerWins = winnerId == ownerId;
+    double expectedOwner = 1.0 / (1.0 + Math.pow(10.0, (guestRating - ownerRating) / 400.0));
+    int ownerDelta = (int) Math.round(ELO_K * ((ownerWins ? 1.0 : 0.0) - expectedOwner));
+    int guestDelta = -ownerDelta;
+    String logSql =
+        "INSERT INTO p14_auto_battle_log(room_id,stage_id,owner_id,guest_id,winner_id,loser_id,"
+            + "seed_hex,rounds,owner_power,guest_power,owner_rating_delta,guest_rating_delta,"
+            + "winner_reward_gold,loser_reward_gold,settled_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)";
+    RoomSql.execUpdate(conn, logSql, roomId, meta.stageId(), ownerId, guestId, winnerId, loserId,
+        "FORFEIT_DISCONNECT", 0, 0, 0, ownerDelta, guestDelta, 0, 0, now);
+    upsertRatingDirect(conn, ownerId, ownerDelta, ownerWins, now);
+    upsertRatingDirect(conn, guestId, guestDelta, !ownerWins, now);
+  }
+
+  private static void upsertRatingDirect(
+      Connection conn, int characterId, int delta, boolean won, long now) throws SQLException {
+    String sql =
+        "INSERT INTO p14_auto_rating(character_id,rating,wins,losses,updated_at) VALUES(?,?,?,?,?)"
+            + " ON CONFLICT(character_id) DO UPDATE SET rating=max(0,rating+excluded.rating-?),"
+            + "wins=wins+excluded.wins,losses=losses+excluded.losses,updated_at=excluded.updated_at";
+    int next = Math.max(0, BASE_RATING + delta);
+    RoomSql.execUpdate(conn, sql, characterId, next, won ? 1 : 0, won ? 0 : 1, now, BASE_RATING);
   }
 
   public static void ensureBattleSchema(Connection conn) throws SQLException {
