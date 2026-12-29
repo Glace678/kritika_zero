@@ -30,6 +30,12 @@ final class PlantViewSession {
   }
 
   synchronized void show(int slot, String kind, long nowMs, long cooldownMs) {
+    Phase9Endgame.require(
+        slot >= 0
+            && slot < Phase9HomesteadActivities.MAX_GARDEN_SLOTS
+            && kind != null
+            && !kind.isBlank()
+            && cooldownMs >= 0);
     if (activeSlot == slot && activeKind.equals(kind)) {
       return;
     }
@@ -43,6 +49,9 @@ final class PlantViewSession {
   }
 
   synchronized void dismiss(int slot) {
+    if (slot < 0) {
+      return;
+    }
     if (activeSlot == slot) {
       activeSlot = -1;
       activeKind = "";

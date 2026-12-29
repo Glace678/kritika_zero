@@ -9,56 +9,130 @@ import static org.jfzr.feature.Phase9Endgame.*;
 import java.sql.*;
 import java.util.*;
 import org.jfzr.physics.ServerPhysicsWorld;
-import org.jfzr.util.InventoryTabIndex;
 
 final class Phase9HomesteadActivities {
   static final int MAX_GARDEN_SLOTS = 6;
+  static final long FISHING_MIN_SECONDS = 3L;
+  static final long FISHING_MAX_SECONDS = 20L;
 
   record FishLoot(String itemId, String tabCode, String grade, int weight, int minGold, int maxGold) {}
 
-  private static final List<FishLoot> FISH_LOOT_TABLE =
-      List.of(
-          new FishLoot("Material_Fishing_Fish02", "MATERIAL_TAB", "LOW", 35, 6, 11),
-          new FishLoot("Material_Fishing_Fish03", "MATERIAL_TAB", "HIGH", 15, 12, 20),
-          new FishLoot("CN_Event_1306x_Fishing_Reward_08_Bind", "MATERIAL_TAB", "LEGENDARY", 10, 20, 35),
-          new FishLoot("Box_Fishing_Random_Drop01", "CONSUME_TAB", "LEGENDARY", 8, 18, 30),
-          new FishLoot("material_Lapisium_Shard", "MATERIAL_TAB", "LOW", 25, 5, 9),
-          new FishLoot("CN_Event_1306x_Fishing_Reward_01_Bind", "CONSUME_TAB", "RARE", 7, 10, 16));
-  private static final int TOTAL_FISH_WEIGHT =
-      FISH_LOOT_TABLE.stream().mapToInt(FishLoot::weight).sum();
+  record PlantSlotStatus(
+      int slot,
+      String kind,
+      long readyEpochSeconds,
+      Phase9Plants.GrowthStage stage,
+      long elapsedSeconds,
+      long remainingSeconds,
+      boolean mature) {}
+
+  private static final Object[] OWNER_LOCKS = new Object[64];
+
+  static {
+    for (int i = 0; i < OWNER_LOCKS.length; i++) {
+      OWNER_LOCKS[i] = new Object();
+    }
+  }
 
   private Phase9HomesteadActivities() {}
 
+  private static Object ownerLock(long owner) {
+    return OWNER_LOCKS[Math.floorMod(owner, OWNER_LOCKS.length)];
+  }
+
   static FishLoot pickFishLoot(long seed) {
-    int roll = (int) Math.floorMod(seed, (long) TOTAL_FISH_WEIGHT);
-    int acc = 0;
-    for (FishLoot loot : FISH_LOOT_TABLE) {
-      acc += loot.weight();
-      if (roll < acc) {
-        return loot;
-      }
-    }
-    return FISH_LOOT_TABLE.getFirst();
+    return HomesteadFishingCatalog.pickDefaultLoot(seed);
+  }
+
+  static FishLoot pickFishLoot(String root, long seed) {
+    return HomesteadFishingCatalog.pickLoot(root, seed);
   }
 
   static void prepare(Phase9Endgame ctx, ServerPhysicsWorld world, int actor, long nanos)
       throws Exception {
     Phase9Endgame.require(world != null && world.canFish(actor, nanos));
-    ctx.write(
-        connection ->
+    synchronized (ownerLock(ctx.who)) {
+      ctx.write(
+          connection ->
+              exec(
+                  connection,
+                  "INSERT INTO p9_fishing VALUES(?,?,?) ON CONFLICT(owner) DO UPDATE SET"
+                      + " at=excluded.at,actor=excluded.actor",
+                  ctx.who,
+                  ctx.now(),
+                  actor));
+    }
+  }
+
+  static String prepareWithBait(
+      Phase9Endgame ctx, ServerPhysicsWorld world, int actor, long nanos, int baitSlot)
+      throws Exception {
+    Phase9Endgame.require(world != null && world.canFish(actor, nanos));
+    Phase9Endgame.require(baitSlot >= 0);
+    synchronized (ownerLock(ctx.who)) {
+      return ctx.write(
+          connection -> {
+            String baitId = HomesteadInventoryBridge.consumeBaitAtSlot(connection, ctx.who, baitSlot);
             exec(
                 connection,
                 "INSERT INTO p9_fishing VALUES(?,?,?) ON CONFLICT(owner) DO UPDATE SET"
                     + " at=excluded.at,actor=excluded.actor",
                 ctx.who,
                 ctx.now(),
-                actor));
+                actor);
+            return baitId;
+          });
+    }
+  }
+
+  static void prepareWithBaitItem(
+      Phase9Endgame ctx, ServerPhysicsWorld world, int actor, long nanos, String baitItemId)
+      throws Exception {
+    Phase9Endgame.require(world != null && world.canFish(actor, nanos));
+    Phase9Endgame.require(
+        baitItemId != null
+            && !baitItemId.isBlank()
+            && baitItemId.toLowerCase(Locale.ROOT).contains("bait"));
+    synchronized (ownerLock(ctx.who)) {
+      ctx.write(
+          connection -> {
+            Phase9Endgame.require(
+                HomesteadInventoryBridge.consumeItemById(connection, ctx.who, baitItemId, 1));
+            exec(
+                connection,
+                "INSERT INTO p9_fishing VALUES(?,?,?) ON CONFLICT(owner) DO UPDATE SET"
+                    + " at=excluded.at,actor=excluded.actor",
+                ctx.who,
+                ctx.now(),
+                actor);
+            return true;
+          });
+    }
   }
 
   static void cancel(Phase9Endgame ctx) throws Exception {
-    ctx.write(
+    synchronized (ownerLock(ctx.who)) {
+      ctx.write(
+          connection ->
+              Phase9Endgame.exec(connection, "DELETE FROM p9_fishing WHERE owner=?", ctx.who));
+    }
+  }
+
+  static boolean purgeExpiredCast(Phase9Endgame ctx) throws Exception {
+    synchronized (ownerLock(ctx.who)) {
+      long cutoff = ctx.now() - FISHING_MAX_SECONDS;
+      return ctx.write(
+          connection ->
+              exec(connection, "DELETE FROM p9_fishing WHERE owner=? AND at<?", ctx.who, cutoff)
+                  > 0);
+    }
+  }
+
+  static boolean hasActiveCast(Phase9Endgame ctx) throws Exception {
+    purgeExpiredCast(ctx);
+    return ctx.read(
         connection ->
-            Phase9Endgame.exec(connection, "DELETE FROM p9_fishing WHERE owner=?", ctx.who));
+            one(connection, "SELECT count(*) FROM p9_fishing WHERE owner=?", ctx.who) > 0);
   }
 
   static int catchFish(Phase9Endgame ctx, ServerPhysicsWorld world, int actor, long nanos)
@@ -69,31 +143,46 @@ final class Phase9HomesteadActivities {
   static FishCatch catchFishDetail(
       Phase9Endgame ctx, ServerPhysicsWorld world, int actor, long nanos) throws Exception {
     Phase9Endgame.require(world != null && world.canFish(actor, nanos));
-    FishCatch caught =
-        ctx.write(
-            connection -> {
-              long at =
-                  one(
-                      connection,
-                      "SELECT at FROM p9_fishing WHERE owner=? AND actor=?",
-                      ctx.who,
-                      actor);
-              Phase9Endgame.require(ctx.now() - at >= 3 && ctx.now() - at <= 20);
-              Phase9Endgame.require(
-                  exec(connection, "DELETE FROM p9_fishing WHERE owner=? AND at=?", ctx.who, at)
-                      == 1);
-              long seed = at * 31L + ctx.who * 17L + Math.abs(nanos % 997L);
-              FishLoot loot = pickFishLoot(seed);
-              int spread = Math.max(1, loot.maxGold() - loot.minGold() + 1);
-              int gold = loot.minGold() + (int) Math.floorMod(seed, (long) spread);
-              ctx.credit(connection, "P9_Essence", 1);
-              ctx.credit(connection, loot.itemId(), 1);
-              grantInventoryItem(connection, ctx.who, loot.itemId(), loot.tabCode(), loot.grade(), 1);
-              ctx.gold(connection, gold);
-              return new FishCatch(loot.itemId(), 1, gold);
-            });
+    FishCatch caught;
+    synchronized (ownerLock(ctx.who)) {
+      caught = ctx.write(connection -> settleCatch(ctx, connection, actor, nanos));
+    }
+    if (caught == null) {
+      throw new IllegalArgumentException("Fishing cast expired");
+    }
     ctx.setLastFishCatch(caught);
     return caught;
+  }
+
+  private static FishCatch settleCatch(
+      Phase9Endgame ctx, Connection connection, int actor, long nanos) throws Exception {
+    long at = one(connection, "SELECT at FROM p9_fishing WHERE owner=? AND actor=?", ctx.who, actor);
+    long now = ctx.now();
+    long elapsed = now - at;
+    if (elapsed > FISHING_MAX_SECONDS) {
+      exec(connection, "DELETE FROM p9_fishing WHERE owner=? AND at=?", ctx.who, at);
+      return null;
+    }
+    Phase9Endgame.require(elapsed >= FISHING_MIN_SECONDS);
+    Phase9Endgame.require(
+        exec(connection, "DELETE FROM p9_fishing WHERE owner=? AND at=?", ctx.who, at) == 1);
+    long seed = at * 31L + ctx.who * 17L + Math.abs(nanos % 997L);
+    FishLoot loot = pickFishLoot(ctx.root, seed);
+    int spread = Math.max(1, loot.maxGold() - loot.minGold() + 1);
+    int gold = loot.minGold() + (int) Math.floorMod(seed, (long) spread);
+    int sizeCm = HomesteadFishingCatalog.fishSizeCm(loot, seed);
+    ctx.credit(connection, "P9_Essence", 1);
+    ctx.credit(connection, loot.itemId(), 1);
+    HomesteadInventoryBridge.grantItem(
+        connection, ctx.who, loot.itemId(), loot.tabCode(), loot.grade(), 1);
+    HomesteadFishingCatalog.recordCatch(connection, ctx.who, loot, sizeCm, now);
+    ctx.gold(connection, gold);
+    return new FishCatch(loot.itemId(), 1, gold);
+  }
+
+  static List<HomesteadFishingCatalog.FishCodexEntry> fishingCodex(Phase9Endgame ctx)
+      throws Exception {
+    return HomesteadFishingCatalog.listCodex(ctx);
   }
 
   static void sow(Phase9Endgame ctx, String id) throws Exception {
@@ -104,20 +193,51 @@ final class Phase9HomesteadActivities {
     Phase9Endgame.require(slot >= 0 && slot < MAX_GARDEN_SLOTS);
     Phase9Plants.PlantSpec spec = Phase9Plants.spec(ctx.root, id);
     Phase9Endgame.require(spec != null);
-    ctx.write(
-        connection -> {
-          Phase9Endgame.require(
-              exec(
-                      connection,
-                      "INSERT OR IGNORE INTO p9_garden VALUES(?,?,?,?)",
-                      ctx.who,
-                      slot,
-                      id,
-                      Math.addExact(ctx.now(), spec.growthSeconds()))
-                  == 1);
-          ctx.gold(connection, -spec.seedCost());
-          return true;
-        });
+    synchronized (ownerLock(ctx.who)) {
+      ctx.write(
+          connection -> {
+            Phase9Endgame.require(
+                exec(
+                        connection,
+                        "INSERT OR IGNORE INTO p9_garden VALUES(?,?,?,?)",
+                        ctx.who,
+                        slot,
+                        spec.id(),
+                        Math.addExact(ctx.now(), spec.growthSeconds()))
+                    == 1);
+            HomesteadInventoryBridge.consumeAnySeed(connection, ctx.who, spec.id(), spec.seedItem());
+            ctx.gold(connection, -spec.seedCost());
+            return true;
+          });
+    }
+  }
+
+  static void sowWithSeed(Phase9Endgame ctx, String id, int slot, String seedItemId)
+      throws Exception {
+    Phase9Endgame.require(slot >= 0 && slot < MAX_GARDEN_SLOTS);
+    Phase9Plants.PlantSpec spec = Phase9Plants.spec(ctx.root, id);
+    Phase9Endgame.require(spec != null);
+    Phase9Endgame.require(
+        seedItemId != null
+            && (seedItemId.equals(spec.seedItem()) || seedItemId.equals(spec.id())));
+    synchronized (ownerLock(ctx.who)) {
+      ctx.write(
+          connection -> {
+            Phase9Endgame.require(
+                HomesteadInventoryBridge.consumeItemById(connection, ctx.who, seedItemId, 1));
+            Phase9Endgame.require(
+                exec(
+                        connection,
+                        "INSERT OR IGNORE INTO p9_garden VALUES(?,?,?,?)",
+                        ctx.who,
+                        slot,
+                        spec.id(),
+                        Math.addExact(ctx.now(), spec.growthSeconds()))
+                    == 1);
+            ctx.gold(connection, -spec.seedCost());
+            return true;
+          });
+    }
   }
 
   static List<GardenSlot> activeSlots(Phase9Endgame ctx) throws Exception {
@@ -137,34 +257,61 @@ final class Phase9HomesteadActivities {
         });
   }
 
+  static List<PlantSlotStatus> activeSlotStatuses(Phase9Endgame ctx) throws Exception {
+    long now = ctx.now();
+    List<GardenSlot> slots = activeSlots(ctx);
+    List<PlantSlotStatus> out = new ArrayList<>(slots.size());
+    for (GardenSlot slot : slots) {
+      Phase9Plants.PlantSpec spec = Phase9Plants.spec(ctx.root, slot.kind());
+      Phase9Plants.GrowthProgress progress =
+          Phase9Plants.progress(spec, slot.readyEpochSeconds(), now);
+      out.add(
+          new PlantSlotStatus(
+              slot.slot(),
+              slot.kind(),
+              slot.readyEpochSeconds(),
+              progress.stage(),
+              progress.elapsedSeconds(),
+              progress.remainingSeconds(),
+              progress.mature()));
+    }
+    return List.copyOf(out);
+  }
+
   static void harvest(Phase9Endgame ctx, int slot) throws Exception {
     Phase9Endgame.require(slot >= 0 && slot < MAX_GARDEN_SLOTS);
-    ctx.write(
-        connection -> {
-          String kind = queryReadyPlant(connection, ctx.who, slot, ctx.now());
-          Phase9Endgame.require(
-              exec(
-                      connection,
-                      "DELETE FROM p9_garden WHERE owner=? AND slot=? AND ready<=?",
-                      ctx.who,
-                      slot,
-                      ctx.now())
-                  == 1);
-          Phase9Plants.PlantSpec spec = Phase9Plants.spec(ctx.root, kind);
-          int essence = spec == null ? 2 : spec.harvestEssence();
-          int gold = spec == null ? 35 : spec.harvestGold();
-          String rewardItem = spec == null ? "Plant_Harvest_" + kind : spec.rewardItem();
-          ctx.credit(connection, "P9_Essence", essence);
-          ctx.credit(connection, rewardItem, 1);
-          grantInventoryItem(connection, ctx.who, rewardItem, "MATERIAL_TAB", "HIGH", 1);
-          exec(
-              connection,
-              "INSERT INTO p9_traits VALUES(?,'harvests',1) ON CONFLICT(owner,k) DO UPDATE SET"
-                  + " v=v+1",
-              ctx.who);
-          ctx.gold(connection, gold);
-          return true;
-        });
+    synchronized (ownerLock(ctx.who)) {
+      ctx.write(
+          connection -> {
+            long now = ctx.now();
+            String kind = queryReadyPlant(connection, ctx.who, slot, now);
+            Phase9Endgame.require(
+                exec(
+                        connection,
+                        "DELETE FROM p9_garden WHERE owner=? AND slot=? AND ready<=?",
+                        ctx.who,
+                        slot,
+                        now)
+                    == 1);
+            Phase9Plants.PlantSpec spec = Phase9Plants.spec(ctx.root, kind);
+            int essence = spec == null ? 2 : spec.harvestEssence();
+            int gold = spec == null ? 35 : spec.harvestGold();
+            String grade = spec == null ? "HIGH" : spec.grade();
+            String rewardItem = spec == null ? "Plant_Harvest_" + kind : spec.rewardItem();
+            ctx.credit(connection, "P9_Essence", essence);
+            ctx.credit(connection, rewardItem, 1);
+            HomesteadInventoryBridge.grantItem(
+                connection, ctx.who, rewardItem, "MATERIAL_TAB", grade, 1);
+            exec(
+                connection,
+                "INSERT INTO p9_traits VALUES(?,'harvests',1) ON CONFLICT(owner,k) DO UPDATE SET"
+                    + " v=v+1",
+                ctx.who);
+            ctx.gold(connection, gold);
+            return true;
+          });
+    }
+    ctx.plantView.dismiss(slot);
   }
 
   private static String queryReadyPlant(Connection connection, long owner, int slot, long now)
@@ -183,13 +330,16 @@ final class Phase9HomesteadActivities {
 
   static void uproot(Phase9Endgame ctx, int slot) throws Exception {
     Phase9Endgame.require(slot >= 0 && slot < MAX_GARDEN_SLOTS);
-    ctx.write(
-        connection -> {
-          Phase9Endgame.require(
-              exec(connection, "DELETE FROM p9_garden WHERE owner=? AND slot=?", ctx.who, slot)
-                  == 1);
-          return true;
-        });
+    synchronized (ownerLock(ctx.who)) {
+      ctx.write(
+          connection -> {
+            Phase9Endgame.require(
+                exec(connection, "DELETE FROM p9_garden WHERE owner=? AND slot=?", ctx.who, slot)
+                    == 1);
+            return true;
+          });
+    }
+    ctx.plantView.dismiss(slot);
   }
 
   static void explore(Phase9Endgame ctx, int tier, int slot) throws Exception {
@@ -239,73 +389,5 @@ final class Phase9HomesteadActivities {
           ctx.gold(connection, 25L * tier);
           return tier;
         });
-  }
-
-  private static void grantInventoryItem(
-      Connection connection, long owner, String itemId, String tabCode, String grade, int count)
-      throws SQLException {
-    Set<String> cols = inventoryColumns(connection);
-    if (cols.isEmpty() || !cols.contains("character_id") || !cols.contains("item_id")) {
-      return;
-    }
-    int tab = InventoryTabIndex.of(tabCode);
-    boolean full =
-        cols.contains("slot_key")
-            && cols.contains("slot_index")
-            && cols.contains("item_serial")
-            && cols.contains("tab");
-    if (!full) {
-      exec(
-          connection,
-          "INSERT INTO character_inventory(character_id,item_id,stack_count) VALUES(?,?,?)",
-          owner,
-          itemId,
-          count);
-      return;
-    }
-    int updated =
-        exec(
-            connection,
-            "UPDATE character_inventory SET stack_count=stack_count+? "
-                + "WHERE character_id=? AND item_id=? AND tab=? AND equipped=0",
-            count,
-            owner,
-            itemId,
-            tab);
-    if (updated > 0) {
-      return;
-    }
-    int nextSlot =
-        (int)
-            one(
-                connection,
-                "SELECT coalesce(max(slot_index),-1)+1 FROM character_inventory WHERE character_id=? AND tab=?",
-                owner,
-                tab);
-    long serial = Math.max(1L, one(connection, "SELECT coalesce(max(item_serial),0)+1 FROM character_inventory"));
-    int slotKey = 0x5362 + (tab * 64) + nextSlot;
-    exec(
-        connection,
-        "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_id,grade,stack_count,equipped,tab) "
-            + "VALUES(?,?,?,?,?,?,?,0,?)",
-        owner,
-        slotKey,
-        nextSlot,
-        serial,
-        itemId,
-        grade,
-        count,
-        tab);
-  }
-
-  private static Set<String> inventoryColumns(Connection connection) throws SQLException {
-    Set<String> cols = new HashSet<>();
-    try (Statement st = connection.createStatement();
-        ResultSet rs = st.executeQuery("PRAGMA table_info('character_inventory')")) {
-      while (rs.next()) {
-        cols.add(rs.getString("name").toLowerCase(Locale.ROOT));
-      }
-    }
-    return cols;
   }
 }

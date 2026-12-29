@@ -11,6 +11,7 @@ final class PlantPresentation {
   private PlantPresentation() {}
 
   static void summon(Phase9Endgame game, String id) throws Exception {
+    Phase9Endgame.require(id != null && !id.isBlank());
     var rules = StockGardenDisplayRules.selected(game.root);
     if (rules != null && !rules.ids().contains(id)) {
       throw new IllegalArgumentException("plant is not registered in original display catalog");
@@ -30,13 +31,15 @@ final class PlantPresentation {
       try (var rows = st.executeQuery()) {
         Phase9Endgame.require(rows.next());
         int slot = rows.getInt(1);
-        Phase9Endgame.require(slot >= 0 && !rows.next());
+        Phase9Endgame.require(
+            slot >= 0 && slot < Phase9HomesteadActivities.MAX_GARDEN_SLOTS && !rows.next());
         return slot;
       }
     }
   }
 
   static void dismiss(Phase9Endgame game, int slot) throws Exception {
+    Phase9Endgame.require(slot >= 0 && slot < Phase9HomesteadActivities.MAX_GARDEN_SLOTS);
     long count =
         game.read(
             c ->
