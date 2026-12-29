@@ -9,6 +9,7 @@ import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.List;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.InventoryCapacityDao;
 import org.jfzr.economy.BankItemTransfers.DepositSource;
 import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 import org.jfzr.feature.FeatureDb;
@@ -227,6 +228,7 @@ public final class BankService {
           if (src == null || count > src.stackCount()) {
             throw new IllegalArgumentException("Bank item unavailable");
           }
+          validateWithdrawDestination(connection, characterId, src.itemRowId(), toTab, toSlot);
 
           FeatureDb.InvRow destExisting =
               readDestinationBag(connection, characterId, toTab, toSlot);
@@ -243,6 +245,26 @@ public final class BankService {
           }
           return new WithdrawResult(src, bankAfter, bagAfter, toTab, toSlot);
         });
+  }
+
+  private static void validateWithdrawDestination(
+      Connection connection, long characterId, long itemRowId, int toTab, int toSlot)
+      throws Exception {
+    String sql =
+        "SELECT m.tab_value FROM ItemInfo i JOIN inventory_tab_map m ON m.code=i.InventoryTab"
+            + " WHERE i.row_id=? AND m.code<>'PENDING'";
+    try (var query = connection.prepareStatement(sql)) {
+      query.setLong(1, itemRowId);
+      try (var rows = query.executeQuery()) {
+        if (!rows.next() || rows.getInt(1) != toTab) {
+          throw new IllegalArgumentException("Invalid destination inventory tab");
+        }
+      }
+    }
+    int capacity = InventoryCapacityDao.capacity(connection, characterId, toTab);
+    if (toSlot >= capacity) {
+      throw new IllegalArgumentException("Destination inventory slot exceeds capacity");
+    }
   }
 
   public MoveResult moveItem(

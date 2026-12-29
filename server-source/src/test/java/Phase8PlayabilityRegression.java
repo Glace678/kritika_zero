@@ -288,6 +288,29 @@ public final class Phase8PlayabilityRegression {
                         option_choice TEXT NOT NULL DEFAULT ''
                     )
                     """);
+        st.execute(
+            "CREATE TABLE IF NOT EXISTS ItemInfo("
+                + "row_id INTEGER PRIMARY KEY,Id TEXT,InventoryTab TEXT,"
+                + "MaxStackCount INTEGER NOT NULL DEFAULT 99,"
+                + "MaxPossessionLimit INTEGER NOT NULL DEFAULT 0,"
+                + "Grade TEXT NOT NULL DEFAULT 'RARE',"
+                + "EquipInfo_MaxDurability TEXT NOT NULL DEFAULT '0')");
+        st.execute(
+            "CREATE TABLE IF NOT EXISTS inventory_tab_map("
+                + "tab_value INTEGER PRIMARY KEY,scope TEXT NOT NULL,code TEXT NOT NULL)");
+        st.execute(
+            "CREATE TABLE IF NOT EXISTS character_inventory_expansion("
+                + "character_id INTEGER PRIMARY KEY,paid_expand_level INTEGER NOT NULL DEFAULT 0)");
+        st.execute(
+            "CREATE TABLE IF NOT EXISTS InventoryExtendLevelInfo("
+                + "ExpandLevel INTEGER,SlotSize INTEGER,CashInventoryNumber INTEGER,src_file TEXT)");
+        st.execute(
+            "INSERT INTO ItemInfo(row_id,Id,InventoryTab) VALUES(99,'Event_Bind_EnhanceStone','MATERIAL_TAB')");
+        st.execute("INSERT INTO inventory_tab_map(tab_value,scope,code) VALUES(3,'ROLE','MATERIAL_TAB')");
+        st.execute(
+            "INSERT INTO InventoryExtendLevelInfo(ExpandLevel,SlotSize,CashInventoryNumber,src_file) "
+                + "VALUES(1,24,0,'GeneralInfo_CN.xml'),(1001,56,1,'GeneralInfo_CN.xml'),"
+                + "(1002,64,2,'GeneralInfo_CN.xml')");
         st.execute("INSERT INTO account(id,login,password_hash) VALUES(10,'p8_tester','')");
         st.execute(
             "INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,gold) VALUES(101,10,0,'TesterA',1,60,50000)");
