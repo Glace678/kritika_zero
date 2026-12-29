@@ -95,9 +95,13 @@ final class ChaosTowerPlanFiles {
             mods.getOrDefault("MaxHp", 1d),
             mods.getOrDefault("DamageMinusRate", 0d),
             CombatXml.val(element, "RewardId"));
-    if (!Double.isFinite(currentFloor.hp() + currentFloor.attack() + currentFloor.reduction())
+    if (!Double.isFinite(currentFloor.hp())
+        || !Double.isFinite(currentFloor.attack())
+        || !Double.isFinite(currentFloor.reduction())
         || currentFloor.hp() <= 0
         || currentFloor.attack() <= 0
+        || currentFloor.reduction() < 0.0
+        || currentFloor.reduction() > 1.0
         || currentFloor.reward().isBlank()) {
       throw new IllegalArgumentException("invalid tower floor");
     }

@@ -8,16 +8,21 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
 import org.jfzr.combat.BuffTickScheduler;
 import org.jfzr.combat.CombatModifiers;
+import org.jfzr.combat.ChaosTower;
+import org.jfzr.combat.ToughnessEngine;
 import org.jfzr.combat.ai.MonsterAiBrain;
 import org.jfzr.combat.ai.MonsterAiScheduler;
+import org.jfzr.data.Database;
 import org.jfzr.feature.P12CombatReports;
 import org.jfzr.physics.Vec;
+import org.jfzr.protocol.NpcClassifier;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.P12ConditionalS2cCodec;
 import org.jfzr.protocol.P12ItemWireHelper;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
+import org.jfzr.protocol.SdbSectorReader;
 import org.jfzr.protocol.StageCombatState;
 import org.jfzr.session.Session;
 
@@ -62,6 +67,7 @@ public final class PhaseCCombatAiRegression {
     verifyDefaultDamageCheckAndAntiTamper();
     verifyAll29StatusBuffActionUplinks();
     verifyLiveConditionalS2cEncoding();
+    verifyCombatEdgeAndTowerWeightGuards();
     System.out.println("{\"status\":\"PASS\",\"assertions\":" + assertions + "}");
   }
 
@@ -773,5 +779,46 @@ public final class PhaseCCombatAiRegression {
       check(!thread.isAlive(), "concurrency worker finished");
     }
     check(failure.get() == null, "concurrent put/apply/clear has no exception: " + failure.get());
+  }
+
+  private static void verifyCombatEdgeAndTowerWeightGuards() throws Exception {
+    var policy = new ToughnessEngine.Policy(true, 1.15, .45, .3, .2, 1500, 1000);
+    var toughness = ToughnessEngine.fixture(policy, 51, 500, true, Map.of("TG_ElementalDmgRate_FIRE", "0.0"));
+    check(!toughness.hit(51, new ToughnessEngine.Hit(1, 0, 1, 10, "FIRE", "NONE", ToughnessEngine.HitType.SKILL, false), 100),
+        "single FIRE immune hit rejected");
+    check(!toughness.hit(51, new ToughnessEngine.Hit(2, 0, 1, 10, "FIRE ICE", "NONE", ToughnessEngine.HitType.SKILL, false), 110),
+        "multi-element FIRE ICE immune hit rejected");
+    check(toughness.snapshot(51, 110).current() == 500.0, "immune hits cause zero toughness loss");
+    check(toughness.hit(51, new ToughnessEngine.Hit(3, 0, 1, 10, null, null, ToughnessEngine.HitType.BASIC, false), 120),
+        "null element/physical hit does not throw NPE");
+    check(toughness.snapshot(51, 120).current() == 400.0, "null element/physical hit depletes normally");
+    check(toughness.hit(51, new ToughnessEngine.Hit(4, 0, 1, 10, "   ", "", ToughnessEngine.HitType.BASIC, false), 130),
+        "blank element/physical hit accepted");
+    check(toughness.snapshot(51, 130).current() == 300.0, "blank element/physical hit depletes normally");
+
+    var tmpDir = java.nio.file.Files.createTempDirectory("phase-c-tower-weight-");
+    var dbPath = tmpDir.resolve("npc.sqlite");
+    try (var db = new Database(dbPath.toString())) {
+      try (var conn = db.open(); var stmt = conn.createStatement()) {
+        stmt.execute("CREATE TABLE Npc (row_id INTEGER, Id TEXT, RaceId TEXT, Ignorable TEXT, AiScript TEXT, HpGaugeLine TEXT)");
+        stmt.execute("INSERT INTO Npc VALUES (1, 'TestTowerMob', 'Monster', 'false', 'Ai_Mob', '1')");
+      }
+      NpcClassifier.bindDatabase(db);
+      var waveChoices = ChaosTower.class.getDeclaredMethod("waveChoices", List.class, java.util.function.Predicate.class);
+      waveChoices.setAccessible(true);
+      var entries = List.of(
+          new SdbSectorReader.WaveEntry(0, "TestTowerMob", Double.POSITIVE_INFINITY, "(0,0,0)"),
+          new SdbSectorReader.WaveEntry(1, "TestTowerMob", Double.NEGATIVE_INFINITY, "(0,0,0)"),
+          new SdbSectorReader.WaveEntry(2, "TestTowerMob", Double.NaN, "(0,0,0)"),
+          new SdbSectorReader.WaveEntry(3, "TestTowerMob", 0.0, "(0,0,0)"),
+          new SdbSectorReader.WaveEntry(4, "TestTowerMob", -1.0, "(0,0,0)"),
+          new SdbSectorReader.WaveEntry(5, "TestTowerMob", 2.5, "(0,0,0)"));
+      var filtered = (List<?>) waveChoices.invoke(null, entries, (java.util.function.Predicate<String>) id -> true);
+      check(filtered.size() == 1, "non-finite and non-positive ChaosTower wave rates filtered out");
+    } finally {
+      NpcClassifier.bindDatabase(null);
+      java.nio.file.Files.deleteIfExists(dbPath);
+      java.nio.file.Files.deleteIfExists(tmpDir);
+    }
   }
 }

@@ -364,6 +364,9 @@ public final class ChaosTower {
         continue;
       }
       double weight = choices.stream().mapToDouble(WeightedMob::weight).sum();
+      if (!Double.isFinite(weight) || weight <= 0) {
+        continue;
+      }
       int count = Math.clamp(group.repeatCount(), 1, 64);
       for (int wave = 0; wave < count; wave++) {
         waves.add(List.of(drawMob(choices, rng.nextDouble(weight))));
@@ -376,7 +379,7 @@ public final class ChaosTower {
       List<SdbSectorReader.WaveEntry> entries, java.util.function.Predicate<String> hittable) {
     var result = new ArrayList<WeightedMob>();
     for (var entry : entries) {
-      if (!(entry.rate() > 0)) {
+      if (!Double.isFinite(entry.rate()) || entry.rate() <= 0) {
         continue;
       }
       Mob mob = mob(entry.npcId(), entry.position(), null);
