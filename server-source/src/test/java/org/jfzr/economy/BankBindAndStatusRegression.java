@@ -37,6 +37,7 @@ public final class BankBindAndStatusRegression {
       verifyExpireAndTabRejection(db, bank);
       verifyEquipmentStatusLifecycle(db, bank);
       verifyPityRejection(db, bank);
+      verifyZeroRowIdFallbackLifecycle(db, bank);
     } finally {
       deleteTempDb(tmpDir, dbPath);
     }
@@ -141,6 +142,68 @@ public final class BankBindAndStatusRegression {
     require(countRows(db, "p8_bank_item") == 0, "pity rejection modified bank");
     require(countRows(db, "solo_enhance_blessing") == 1, "solo blessing row lost");
     require(countRows(db, "economy_enhance_pity") == 1, "economy pity row lost");
+  }
+
+  private static void verifyZeroRowIdFallbackLifecycle(Database db, BankService bank)
+      throws Exception {
+    try (Connection conn = db.open();
+        var st = conn.createStatement()) {
+      st.execute(
+          """
+          INSERT INTO character_inventory(id,character_id,item_row_id,item_id,tab,slot_index,
+              stack_count,equipped,enhance_level,grade,durability,option_choice,expire_time) VALUES
+            (2001,101,0,'Mat_Tradable',3,30,2,0,0,'COMMON',0,'',NULL),
+            (2002,101,0,'Eq_Bound_Sword',0,31,1,0,0,'RARE',80.0,'',NULL),
+            (2003,101,0,'Quest_Relic',2,32,1,0,0,'COMMON',0,'',NULL),
+            (2004,101,0,'Pending_Parcel',2,33,1,0,0,'COMMON',0,'',NULL),
+            (2005,101,0,'Unknown_Item_Zero',3,34,1,0,0,'COMMON',0,'',NULL)
+          """);
+    }
+
+    // QUEST_TAB, PENDING, and unknown item_id with item_row_id=0 must be rejected in both banks.
+    expectReject(() -> bank.putItem(CHAR_A, 2, 32, 1, 0, 0, 0), "zero-row-id quest entered personal");
+    expectReject(() -> bank.putItem(CHAR_A, 2, 32, 1, 1, 0, 0), "zero-row-id quest entered shared");
+    expectReject(() -> bank.putItem(CHAR_A, 2, 33, 1, 0, 0, 0), "zero-row-id pending entered personal");
+    expectReject(() -> bank.putItem(CHAR_A, 2, 33, 1, 1, 0, 0), "zero-row-id pending entered shared");
+    expectReject(() -> bank.putItem(CHAR_A, 3, 34, 1, 0, 0, 0), "zero-row-id unknown entered personal");
+    expectReject(() -> bank.putItem(CHAR_A, 3, 34, 1, 1, 0, 0), "zero-row-id unknown entered shared");
+    require(countRows(db, "p8_bank_item") == 0, "rejected zero-row-id deposits modified bank");
+
+    // Bound item with item_row_id=0: rejected in shared bank, allowed in personal, rejected on personal->shared move.
+    expectReject(() -> bank.putItem(CHAR_A, 0, 31, 1, 1, 0, 0), "zero-row-id bound entered shared");
+    var boundDep = bank.putItem(CHAR_A, 0, 31, 1, 0, 0, 0);
+    require(boundDep.bankAfter().itemRowId() == 2L, "bound zero-row-id normalized on deposit");
+    expectReject(() -> bank.moveItem(CHAR_A, 0, 0, 0, 1, 1, 0, 0), "bound zero-row-id moved to shared");
+    var boundWd = bank.takeItem(CHAR_A, 0, 0, 0, 1, 0, 31);
+    require(boundWd.bankAfter() == null && boundWd.bagAfter().itemRowId() == 2L, "bound withdraw failed");
+
+    // Tradable item with item_row_id=0: allowed in personal, shared, and withdraw.
+    var tradablePersonal = bank.putItem(CHAR_A, 3, 30, 1, 0, 0, 1);
+    require(tradablePersonal.bankAfter().itemRowId() == 1L, "tradable zero-row-id personal failed");
+    var tradableShared = bank.putItem(CHAR_A, 3, 30, 1, 1, 0, 1);
+    require(tradableShared.bankAfter().itemRowId() == 1L, "tradable zero-row-id shared failed");
+    var movedToShared = bank.moveItem(CHAR_A, 0, 0, 1, 1, 1, 0, 2);
+    require(movedToShared.toAfter() != null, "tradable zero-row-id personal->shared move failed");
+    bank.takeItem(CHAR_A, 1, 0, 1, 1, 3, 35);
+    bank.takeItem(CHAR_A, 1, 0, 2, 1, 3, 36);
+    require(countRows(db, "p8_bank_item") == 0, "cleanup after tradable zero-row-id failed");
+
+    // Historical p8_bank_item rows with item_row_id=0: tradable can move to shared, bound/unknown cannot.
+    try (Connection conn = db.open();
+        var st = conn.createStatement()) {
+      st.execute(
+          """
+          INSERT INTO p8_bank_item(owner_id,category,page,slot,item_row_id,item_id,
+              stack_count,enhance_level,grade,durability,option_choice) VALUES
+            (101,0,0,5,0,'Mat_Tradable',1,0,'COMMON',0,''),
+            (101,0,0,6,0,'Eq_Bound_Sword',1,0,'RARE',80.0,''),
+            (101,0,0,7,0,'Unknown_Item_Zero',1,0,'COMMON',0,'')
+          """);
+    }
+    var histMove = bank.moveItem(CHAR_A, 0, 0, 5, 1, 1, 0, 5);
+    require(histMove.toAfter() != null, "historical zero-row-id tradable move to shared failed");
+    expectReject(() -> bank.moveItem(CHAR_A, 0, 0, 6, 1, 1, 0, 6), "historical zero-row-id bound moved");
+    expectReject(() -> bank.moveItem(CHAR_A, 0, 0, 7, 1, 1, 0, 7), "historical zero-row-id unknown moved");
   }
 
   private static Database openSoloDb(Path dbPath) {

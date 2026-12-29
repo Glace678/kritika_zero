@@ -232,12 +232,14 @@ public final class BankService {
           if (src == null || count > src.stackCount()) {
             throw new IllegalArgumentException("Bank item unavailable");
           }
-          validateWithdrawDestination(connection, characterId, src.itemRowId(), toTab, toSlot);
+          long resolvedItemRowId =
+              validateWithdrawDestination(connection, characterId, src, toTab, toSlot);
 
           DepositSource destExisting =
               readDestinationBag(connection, characterId, toTab, toSlot);
           FeatureDb.InvRow bagAfter =
-              creditBag(connection, characterId, src, destExisting, toTab, toSlot, count);
+              creditBag(
+                  connection, characterId, src, resolvedItemRowId, destExisting, toTab, toSlot, count);
           BankItem bankAfter = null;
           if (count == src.stackCount()) {
             requireAffected(
@@ -256,12 +258,27 @@ public final class BankService {
         });
   }
 
-  private static void validateWithdrawDestination(
-      Connection connection, long characterId, long itemRowId, int toTab, int toSlot)
+  private static long validateWithdrawDestination(
+      Connection connection, long characterId, BankItem src, int toTab, int toSlot)
       throws Exception {
     if (!org.jfzr.economy.zenith.StockIdentity.table(connection, "inventory_tab_map")) {
-      return;
+      return src.itemRowId();
     }
+    long resolvedRowId = src.itemRowId();
+    if (src.itemRowId() > 0) {
+      verifyPositiveWithdrawTab(connection, src.itemRowId(), toTab);
+    } else {
+      resolvedRowId = resolveFallbackWithdrawRowId(connection, src.itemId(), toTab);
+    }
+    int capacity = InventoryCapacityDao.capacity(connection, characterId, toTab);
+    if (toSlot >= capacity) {
+      throw new IllegalArgumentException("Destination inventory slot exceeds capacity");
+    }
+    return resolvedRowId;
+  }
+
+  private static void verifyPositiveWithdrawTab(
+      Connection connection, long itemRowId, int toTab) throws SQLException {
     String sql =
         "SELECT m.tab_value FROM ItemInfo i JOIN inventory_tab_map m ON m.code=i.InventoryTab"
             + " WHERE i.row_id=? AND m.code<>'PENDING'";
@@ -273,9 +290,29 @@ public final class BankService {
         }
       }
     }
-    int capacity = InventoryCapacityDao.capacity(connection, characterId, toTab);
-    if (toSlot >= capacity) {
-      throw new IllegalArgumentException("Destination inventory slot exceeds capacity");
+  }
+
+  private static long resolveFallbackWithdrawRowId(
+      Connection connection, String itemId, int toTab) throws SQLException {
+    if (!BankItemTransfers.hasItemInfoIdColumn(connection)
+        || itemId == null
+        || itemId.isBlank()) {
+      throw new IllegalArgumentException("Invalid destination inventory tab");
+    }
+    String fallbackSql =
+        "SELECT i.row_id, m.tab_value FROM ItemInfo i"
+            + " JOIN inventory_tab_map m ON m.code=i.InventoryTab"
+            + " WHERE i.Id=? AND m.code NOT IN ('PENDING','QUEST_TAB')"
+            + " ORDER BY i.row_id LIMIT 1";
+    try (var query = connection.prepareStatement(fallbackSql)) {
+      query.setString(1, itemId);
+      try (var rows = query.executeQuery()) {
+        if (!rows.next() || rows.getInt(2) != toTab) {
+          throw new IllegalArgumentException("Invalid destination inventory tab");
+        }
+        long canonicalRowId = rows.getLong(1);
+        return canonicalRowId > 0 ? canonicalRowId : 0L;
+      }
     }
   }
 

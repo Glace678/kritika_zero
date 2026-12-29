@@ -65,6 +65,9 @@ public final class BankMergeValidationRegression {
 
       // 4. Stackable consumable (MaxStackCount=10) within cap succeeds; exceeding cap is rejected
       verifyConsumableStackCap(db, bank);
+
+      // 5. Stackable item with item_row_id=0 resolves MaxStackCount via ItemInfo.Id fallback
+      verifyZeroRowIdStackMerge(db, bank);
     }
   }
 
@@ -120,6 +123,37 @@ public final class BankMergeValidationRegression {
         db,
         "withdraw exceeding MaxStackCount",
         () -> bank.takeItem(PLAYER, CATEGORY, 0, 2, 1, TAB, 6));
+  }
+
+  private static void verifyZeroRowIdStackMerge(Database db, BankService bank) throws Exception {
+    executeSql(
+        db,
+        """
+        INSERT INTO character_inventory(id,character_id,item_row_id,item_id,tab,slot_index,stack_count,equipped,enhance_level,grade,durability,option_choice)
+        VALUES(20,71,0,'Potion',3,7,8,0,0,'COMMON',0.0,'');
+        INSERT INTO p8_bank_item(owner_id,category,page,slot,item_row_id,item_id,stack_count,enhance_level,grade,durability,option_choice)
+        VALUES(71,0,0,5,0,'Potion',4,0,'COMMON',0.0,'');
+        """);
+    // 4 + 3 = 7 <= 10 succeeds (proves MaxStackCount=10 resolved via Id fallback instead of 1)
+    var depOk = bank.putItem(PLAYER, TAB, 7, 3, CATEGORY, 0, 5);
+    require(
+        depOk.bankAfter().stackCount() == 7 && depOk.bagAfter().count() == 5,
+        "zero-row-id deposit merge within cap failed");
+    // 7 + 4 = 11 > 10 must be rejected
+    expectRejectedUnchanged(
+        db,
+        "zero-row-id deposit exceeding MaxStackCount",
+        () -> bank.putItem(PLAYER, TAB, 7, 4, CATEGORY, 0, 5));
+    // Withdraw 5 onto bag slot 7 (5 + 5 = 10 <= 10) succeeds
+    var wdOk = bank.takeItem(PLAYER, CATEGORY, 0, 5, 5, TAB, 7);
+    require(
+        wdOk.bagAfter().count() == 10 && wdOk.bankAfter().stackCount() == 2,
+        "zero-row-id withdraw merge within cap failed");
+    // Withdraw 1 more (10 + 1 = 11 > 10) must be rejected
+    expectRejectedUnchanged(
+        db,
+        "zero-row-id withdraw exceeding MaxStackCount",
+        () -> bank.takeItem(PLAYER, CATEGORY, 0, 5, 1, TAB, 7));
   }
 
   private static void verifyFailClosedWithoutItemInfo(Path dbPath) throws Exception {

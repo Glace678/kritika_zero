@@ -11,6 +11,10 @@ import java.sql.Connection;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Properties;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.InventoryCapacityDao;
@@ -30,8 +34,12 @@ public final class BankTakeItemBoundsRegression {
       verifyTabValidation(db, bank);
       verifyRoleCapacityAndExpansion(db, bank);
       verifyNonRoleScopeCapacity(db, bank);
+      verifyZeroRowIdRescueAndConcurrency(tmpDir);
       System.out.println("PASS BankService.takeItem tab ownership and capacity bounds regression");
     } finally {
+      Files.deleteIfExists(tmpDir.resolve("bank-zero-rowid.sqlite"));
+      Files.deleteIfExists(tmpDir.resolve("bank-zero-rowid.sqlite-wal"));
+      Files.deleteIfExists(tmpDir.resolve("bank-zero-rowid.sqlite-shm"));
       Files.deleteIfExists(dbFile);
       Files.deleteIfExists(tmpDir);
     }
@@ -197,6 +205,212 @@ public final class BankTakeItemBoundsRegression {
             && ok.bagAfter().count() == 1
             && ok.bankAfter().stackCount() == 4,
         "non-ROLE tab withdrawal into INVENTORY_CAP - 1 must succeed");
+  }
+
+  private static void verifyZeroRowIdRescueAndConcurrency(Path tmpDir) throws Exception {
+    Path dbFile = tmpDir.resolve("bank-zero-rowid.sqlite");
+    var props = new Properties();
+    props.setProperty("singleplayer.rebalance.enabled", "false");
+    try (Database db = new Database(dbFile.toString(), SoloBalance.from(props))) {
+      seedZeroRowIdDb(db);
+      var bank = new BankService(db);
+      verifyZeroRowIdRescueAndReplay(db, bank);
+      verifyZeroRowIdConcurrentTake(db, bank);
+    }
+  }
+
+  private static void seedZeroRowIdDb(Database db) throws Exception {
+    db.applySchema();
+    try (Connection conn = db.open();
+        var st = conn.createStatement()) {
+      st.execute(
+          """
+          CREATE TABLE IF NOT EXISTS character_inventory(
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              character_id INTEGER NOT NULL,
+              item_row_id INTEGER NOT NULL,
+              item_id TEXT NOT NULL,
+              tab INTEGER NOT NULL DEFAULT 0,
+              slot_index INTEGER NOT NULL DEFAULT 0,
+              stack_count INTEGER NOT NULL DEFAULT 1,
+              equipped INTEGER NOT NULL DEFAULT 0,
+              enhance_level INTEGER NOT NULL DEFAULT 0,
+              grade TEXT NOT NULL DEFAULT '',
+              durability REAL NOT NULL DEFAULT 0,
+              option_choice TEXT NOT NULL DEFAULT ''
+          )
+          """);
+      st.execute(
+          "CREATE TABLE ItemInfo("
+              + "row_id INTEGER PRIMARY KEY,Id TEXT NOT NULL,InventoryTab TEXT,BindType TEXT)");
+      st.execute(
+          "CREATE TABLE inventory_tab_map("
+              + "tab_value INTEGER PRIMARY KEY,scope TEXT NOT NULL,code TEXT NOT NULL)");
+      st.execute(
+          "CREATE TABLE character_inventory_expansion("
+              + "character_id INTEGER PRIMARY KEY,paid_expand_level INTEGER NOT NULL DEFAULT 0)");
+      st.execute(
+          "CREATE TABLE InventoryExtendLevelInfo("
+              + "ExpandLevel INTEGER,SlotSize INTEGER,CashInventoryNumber INTEGER,src_file TEXT)");
+      st.execute("INSERT INTO account(id,login,password_hash) VALUES(1,'zero_tester','')");
+      st.execute(
+          "INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,gold) "
+              + "VALUES(101,1,0,'Hero',1,5,10000)");
+      st.execute(
+          "INSERT INTO inventory_tab_map(tab_value,scope,code) VALUES"
+              + "(1,'ROLE','EQUIP_TAB'),"
+              + "(2,'ROLE','QUEST_TAB'),"
+              + "(3,'ROLE','MATERIAL_TAB'),"
+              + "(9,'ROLE','PENDING')");
+      st.execute(
+          "INSERT INTO ItemInfo(row_id,Id,InventoryTab,BindType) VALUES"
+              + "(5001,'Gem_Reward_01','MATERIAL_TAB','NONE'),"
+              + "(5002,'Quest_Reward_01','QUEST_TAB','NONE'),"
+              + "(5003,'Pending_Reward_01','PENDING','NONE')");
+      st.execute(
+          "INSERT INTO InventoryExtendLevelInfo(ExpandLevel,SlotSize,CashInventoryNumber,src_file) VALUES"
+              + "(1,24,0,'GeneralInfo_CN.xml')");
+    }
+    var bank = new BankService(db);
+    bank.initialize(101, 0);
+    try (Connection conn = db.open();
+        var st = conn.createStatement()) {
+      st.execute(
+          "INSERT INTO p8_bank_item(owner_id,category,page,slot,item_row_id,item_id,"
+              + "stack_count,enhance_level,grade,durability,option_choice) VALUES"
+              + "(101,0,0,0,0,'Gem_Reward_01',3,0,'EPIC',0,''),"
+              + "(101,0,0,1,0,'Quest_Reward_01',1,0,'NORMAL',0,''),"
+              + "(101,0,0,2,0,'Pending_Reward_01',1,0,'NORMAL',0,''),"
+              + "(101,0,0,3,0,'Unknown_Gem_999',1,0,'NORMAL',0,''),"
+              + "(101,0,0,4,0,'Gem_Reward_01',5,0,'EPIC',0,'')");
+    }
+  }
+
+  private static void verifyZeroRowIdRescueAndReplay(Database db, BankService bank)
+      throws Exception {
+    List<String> before = snapshot(db);
+    expectIllegalArgument(
+        () -> bank.takeItem(101, 0, 0, 0, 3, 1, 0),
+        "Invalid destination inventory tab",
+        "zero-row-id item withdrawn to wrong tab EQUIP_TAB(1) must be rejected");
+    expectIllegalArgument(
+        () -> bank.takeItem(101, 0, 0, 0, 3, 3, 24),
+        "Destination inventory slot exceeds capacity",
+        "zero-row-id item withdrawn to out-of-bounds slot must be rejected");
+    expectIllegalArgument(
+        () -> bank.takeItem(101, 0, 0, 1, 1, 2, 0),
+        "Invalid destination inventory tab",
+        "zero-row-id QUEST_TAB item must be rejected on withdraw");
+    expectIllegalArgument(
+        () -> bank.takeItem(101, 0, 0, 2, 1, 9, 0),
+        "Invalid destination inventory tab",
+        "zero-row-id PENDING item must be rejected on withdraw");
+    expectIllegalArgument(
+        () -> bank.takeItem(101, 0, 0, 3, 1, 3, 0),
+        "Invalid destination inventory tab",
+        "zero-row-id unknown item must be rejected on withdraw");
+    require(snapshot(db).equals(before), "rejected zero-row-id withdrawals must not mutate DB");
+
+    // Rescue historical locked item_row_id=0 into MATERIAL_TAB(3) slot 0.
+    var rescued = bank.takeItem(101, 0, 0, 0, 3, 3, 0);
+    require(
+        rescued.bankAfter() == null
+            && rescued.bagAfter().itemRowId() == 5001L
+            && rescued.bagAfter().count() == 3,
+        "rescued zero-row-id item must backfill canonical row_id=5001 and clear bank slot");
+
+    // Replay request on the same now-empty slot must be rejected with zero mutation.
+    List<String> afterRescue = snapshot(db);
+    expectIllegalArgument(
+        () -> bank.takeItem(101, 0, 0, 0, 3, 3, 1),
+        "Bank item unavailable",
+        "replayed withdraw on rescued slot must be rejected");
+    require(snapshot(db).equals(afterRescue), "replayed withdraw must not create duplicate bag row");
+  }
+
+  private static void verifyZeroRowIdConcurrentTake(Database db, BankService bank) throws Exception {
+    long goldBefore = readGold(db, 101);
+    int totalBefore = totalGemCount(db, "Gem_Reward_01");
+    var ready = new CountDownLatch(2);
+    var go = new CountDownLatch(1);
+    var successes = new AtomicInteger();
+    var failures = new AtomicInteger();
+    var pool = Executors.newFixedThreadPool(2);
+    try {
+      List<Future<?>> futures = new ArrayList<>();
+      for (int i = 0; i < 2; i++) {
+        int targetSlot = 5 + i;
+        futures.add(
+            pool.submit(
+                () -> {
+                  ready.countDown();
+                  try {
+                    go.await();
+                    bank.takeItem(101, 0, 0, 4, 5, 3, targetSlot);
+                    successes.incrementAndGet();
+                  } catch (Exception ex) {
+                    failures.incrementAndGet();
+                  }
+                }));
+      }
+      ready.await();
+      go.countDown();
+      for (Future<?> future : futures) {
+        future.get();
+      }
+    } finally {
+      pool.shutdownNow();
+    }
+    require(
+        successes.get() == 1 && failures.get() == 1,
+        "concurrent takeItem must have exactly 1 success and 1 failure, got "
+            + successes.get()
+            + "/"
+            + failures.get());
+    require(
+        totalGemCount(db, "Gem_Reward_01") == totalBefore,
+        "concurrent takeItem must conserve total item count");
+    require(
+        readGold(db, 101) == goldBefore,
+        "concurrent takeItem must conserve character gold balance");
+  }
+
+  private static long readGold(Database db, long characterId) throws Exception {
+    try (Connection conn = db.open();
+        var ps = conn.prepareStatement("SELECT gold FROM game_character WHERE id=?")) {
+      ps.setLong(1, characterId);
+      try (var rs = ps.executeQuery()) {
+        require(rs.next(), "character gold row missing");
+        return rs.getLong(1);
+      }
+    }
+  }
+
+  private static int totalGemCount(Database db, String itemId) throws Exception {
+    int total = 0;
+    try (Connection conn = db.open()) {
+      try (var ps =
+          conn.prepareStatement(
+              "SELECT COALESCE(SUM(stack_count),0) FROM p8_bank_item WHERE item_id=?")) {
+        ps.setString(1, itemId);
+        try (var rs = ps.executeQuery()) {
+          if (rs.next()) {
+            total += rs.getInt(1);
+          }
+        }
+      }
+      try (var ps =
+          conn.prepareStatement(
+              "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE item_id=?")) {
+        ps.setString(1, itemId);
+        try (var rs = ps.executeQuery()) {
+          if (rs.next()) {
+            total += rs.getInt(1);
+          }
+        }
+      }
+    }
+    return total;
   }
 
   @FunctionalInterface
