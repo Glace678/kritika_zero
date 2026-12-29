@@ -161,8 +161,7 @@ public final class P12EventSessionService {
       return;
     }
     if (opcode == OP_UPDATE_CUSTOM_HUD_OFFSET || opcode == OP_UPDATE_PLAYER_OPTION) {
-      stateDao.putPreference(
-          characterId, "session_pref_" + Integer.toHexString(opcode), "SAVED");
+      P12SessionPrefsService.saveRawPreference(stateDao, characterId, opcode, packet.body());
       return;
     }
     if (opcode == OP_LOGOFF || opcode == OP_REFRESH_LICENSE) {
@@ -257,8 +256,7 @@ public final class P12EventSessionService {
       return handleEventBingo(stateDao, characterId, opcode, packet.body(), overrides);
     }
     if (opcode == OP_EVENT_FATIGUE) {
-      overrides.put("IsActive", true);
-      stateDao.incrementEventProgress(characterId, "fatigue_event_checks", 1);
+      overrides.put("IsActive", P12SessionPrefsService.isFatigueEventActive(stateDao));
       return true;
     }
     return false;

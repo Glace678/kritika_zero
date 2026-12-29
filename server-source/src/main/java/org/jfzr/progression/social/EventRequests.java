@@ -109,35 +109,18 @@ public final class EventRequests {
       String eventId = body.id();
       int count = body.positive();
       body.done();
-      increment(dao, characterId, "lucky_draw:" + eventId, count);
+      EventRewardLedgerService.recordAndGrant(
+          dao, characterId, OP_EVENT_LUCKY_DRAW, "lucky_draw:" + eventId, 0L, count);
       reply.put("EventId", eventId);
       return;
     }
     long recipient = body.oid();
     int count = body.positive();
     body.done();
-    increment(dao, characterId, "event_present_ready", count);
+    EventRewardLedgerService.recordAndGrant(
+        dao, characterId, OP_EVENT_PRESENT_READY, "event_present_ready", recipient, count);
     reply.put("TargetOidPlayer", recipient);
     reply.put("ReceiveCount", count);
-  }
-
-  private static void increment(P12WaveStateDao dao, int characterId, String key, int count) {
-    String sql = """
-        INSERT INTO p12_event_progress(character_id,event_key,progress_value,updated_at) VALUES(?,?,?,?)
-        ON CONFLICT(character_id,event_key) DO UPDATE SET
-          progress_value=progress_value+excluded.progress_value,updated_at=excluded.updated_at
-        WHERE typeof(progress_value)='integer' AND progress_value BETWEEN 0 AND 2147483647-excluded.progress_value
-        """;
-    dao.runAtomic(true, connection -> {
-      try (PreparedStatement statement = connection.prepareStatement(sql)) {
-        statement.setInt(1, characterId);
-        statement.setString(2, key);
-        statement.setInt(3, count);
-        statement.setLong(4, System.currentTimeMillis());
-        require(statement.executeUpdate() == 1, "activity counter overflow");
-      }
-      return true;
-    });
   }
 
   public static void timeAttack(P12WaveStateDao dao, int characterId, Packet packet) {
