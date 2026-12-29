@@ -10,13 +10,16 @@ import java.sql.Connection;
 import java.sql.Statement;
 import java.util.List;
 import java.util.Map;
+import java.util.Properties;
 import java.util.Random;
+import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.QuestAuxiliaryDao;
 import org.jfzr.data.dao.QuestRulesDao;
 import org.jfzr.economy.CraftingService;
 import org.jfzr.economy.EnchantService;
+import org.jfzr.economy.RepairAndOptionService;
 import org.jfzr.feature.P12ProgressionMiscService;
 import org.jfzr.feature.ProgressionRewardGrantor;
 import org.jfzr.game.EnhanceSync;
@@ -625,6 +628,157 @@ public final class PhaseDProgressionRegression {
     return true;
   }
 
+  private static Path writeReforgeFixtureResources(Path tempDir) throws Exception {
+    Path res = tempDir.resolve("reforge-res");
+    Path formulaDir = res.resolve("Common/Script/Formula");
+    Path dbDir = res.resolve("Common/Database");
+    Path itemDir = dbDir.resolve("Item");
+    Files.createDirectories(formulaDir);
+    Files.createDirectories(itemDir);
+    Files.writeString(formulaDir.resolve("PriceTable.lua"), "-- empty\n");
+    Files.writeString(formulaDir.resolve("GetPrice.lua"), "function GetSellPrice(l, g) return 100 end\n");
+    Files.writeString(formulaDir.resolve("GetDisassembleFee.lua"), "function GetDisassembleFee(l, g) return 0 end\n");
+    Files.writeString(formulaDir.resolve("GetDisassembleOutputId.lua"), "function GetDisassembleOutputId(l, g) return '' end\n");
+    Files.writeString(dbDir.resolve("GeneralInfo_CN.xml"),
+        "<root><item><RepairFeeRateOfEquipmentPrice value=\"0.1\"/>"
+            + "<WeaponDurabilityDecreasePerHit value=\"0.1\"/>"
+            + "<ArmorDurabilityDecreasePerHit value=\"0.1\"/>"
+            + "<AccessoryDurabilityDecreasePerHit value=\"0.1\"/></item></root>");
+    Files.writeString(dbDir.resolve("IdentifyOptionList.xml"),
+        "<root><list><item value=\"/Database/IdentifyOptionTest.xml\"/></list></root>");
+    Files.writeString(dbDir.resolve("IdentifyOptionTest.xml"),
+        "<root><list><item><EquipPart value=\"MAIN_WEAPON\"/><Grade value=\"RARE\"/>"
+            + "<EquipCategory value=\"\"/><Id value=\"\"/>"
+            + "<OptionDetails type=\"array\"><item><LevelRange value=\"(1, 100)\"/>"
+            + "<StatusCountRange value=\"(1, 1)\"/><EventOptionCountRange value=\"(0, 0)\"/>"
+            + "<MasteryStatusCountRange value=\"(0, 0)\"/><Statuses type=\"array\">"
+            + "<item><Id value=\"AttackPower\"/><IncreaseType value=\"ADD\"/>"
+            + "<ValueRange value=\"(10, 50)\"/><Probability value=\"1.0\"/></item>"
+            + "</Statuses></item></OptionDetails>"
+            + "<GoodOptionDetails type=\"array\"><item><LevelRange value=\"(1, 100)\"/>"
+            + "<StatusCountRange value=\"(1, 1)\"/><EventOptionCountRange value=\"(0, 0)\"/>"
+            + "<MasteryStatusCountRange value=\"(0, 0)\"/><Statuses type=\"array\">"
+            + "<item><Id value=\"AttackPower\"/><IncreaseType value=\"ADD\"/>"
+            + "<ValueRange value=\"(20, 80)\"/><Probability value=\"1.0\"/></item>"
+            + "<item><Id value=\"Critical\"/><IncreaseType value=\"ADD\"/>"
+            + "<ValueRange value=\"(5, 25)\"/><Probability value=\"1.0\"/></item>"
+            + "</Statuses></item></GoodOptionDetails></item></list></root>");
+    Files.writeString(itemDir.resolve("IdentifyUnsealCostInfo.xml"),
+        "<root><item><IdentifyCost type=\"array\"><item><CostType value=\"IDENTIFY\"/>"
+            + "<Grade value=\"RARE\"/><LevelRange value=\"(1, 100)\"/><Gold value=\"100\"/>"
+            + "<Materials type=\"associative_array\"/></item></IdentifyCost></item></root>");
+    return res;
+  }
+
+  private static String queryEquipmentStatusSnapshot(Database db, long instanceId) throws Exception {
+    try (Connection connection = db.open();
+        Statement st = connection.createStatement();
+        var rs = st.executeQuery(
+            "SELECT COALESCE(group_concat(status_key || '=' || printf('%.6f', value), ','), '') "
+                + "FROM (SELECT status_key, value FROM equipment_instance_status "
+                + "WHERE instance_id=" + instanceId + " AND kind='STATUS' AND source='p3:SDB-identify' "
+                + "ORDER BY status_key)")) {
+      rs.next();
+      return rs.getString(1);
+    }
+  }
+
+  private static void assertReforgeRejected(
+      Database db,
+      RepairAndOptionService service,
+      long catalystId,
+      long seed,
+      long expectedStack,
+      long expectedTxCount,
+      String expectedStats,
+      String label)
+      throws Exception {
+    boolean rejected = false;
+    try {
+      service.identify(1L, 10L, catalystId, seed);
+    } catch (IllegalArgumentException expected) {
+      rejected = true;
+    }
+    check(rejected, label + " must throw IllegalArgumentException");
+    check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=" + catalystId) == expectedStack,
+        label + " must roll back catalyst stock");
+    check(queryLong(db, "SELECT count(*) FROM economy_ledger_tx") == expectedTxCount,
+        label + " must roll back ledger tx");
+    check(expectedStats.equals(queryEquipmentStatusSnapshot(db, 10L)),
+        label + " must preserve equipment options");
+  }
+
+  private static void testReforgeCatalystJournal(Path tempDir) throws Exception {
+    Path dbPath = tempDir.resolve("reforge-solo.db");
+    Path res = writeReforgeFixtureResources(tempDir);
+    SoloBalance solo = SoloBalance.from(new Properties());
+    check(solo.enabled(), "SoloBalance default must be enabled for reforge journal test");
+    try (Database db = new Database(dbPath.toString(), solo)) {
+      exec(db, "CREATE TABLE game_character(id INTEGER PRIMARY KEY, gold INT)");
+      exec(db, "CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT, InventoryTab TEXT, "
+          + "EquipInfo_EquipPart TEXT, ItemLevel TEXT, EquipInfo_MaxDurability REAL, "
+          + "EquipInfo_Identified TEXT, EquipInfo_Status_key TEXT, EquipInfo_Status_value TEXT, "
+          + "EquipInfo_SpecificIdentifyTableId TEXT, UsableInfo_UseEffect TEXT, "
+          + "UsableInfo_Params_key TEXT, UsableInfo_Params_value TEXT, "
+          + "UsableInfo_TargetLimitGrade TEXT, UsableInfo_TargetLimitItemLevel TEXT, UsableInfo_LimitLevel TEXT)");
+      exec(db, "CREATE TABLE character_inventory(id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INT, "
+          + "slot_key INT, slot_index INT, item_serial INT, item_serial_hi INT, item_id TEXT, "
+          + "item_row_id INT, grade TEXT, durability REAL, stack_count INT, equipped INT, tab INT, option_choice TEXT)");
+      exec(db, "CREATE TABLE character_equipment(character_id INT, slot TEXT, instance_id INT)");
+      exec(db, "CREATE TABLE item_detail(equip_id INT, attack_power REAL)");
+      exec(db, "CREATE TABLE equipment_instance_status(instance_id INT, kind TEXT, status_key TEXT, value REAL, source TEXT)");
+      exec(db, "CREATE TABLE equipment_level_status(level INT, status_key TEXT, factor REAL)");
+      exec(db, "INSERT INTO equipment_level_status VALUES(40,'AttackPower',1.0),(40,'Critical',1.0)");
+      exec(db, "INSERT INTO game_character VALUES(1, 50000)");
+      exec(db, "INSERT INTO ItemInfo VALUES"
+          + "(1,'Sword_Reforge','EQUIPMENT_TAB','MAIN_WEAPON','40',100.0,'true',NULL,NULL,'','','','','','',''),"
+          + "(2,'Catalyst_Reforge','CONSUME_TAB','','40',0.0,'',NULL,NULL,'','REIDENTIFY_ALL_GOOD','TargetItemType','ALL','(0,0)','(0,0)','(0,0)')");
+      exec(db, "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+          + "item_id,item_row_id,grade,durability,stack_count,equipped,tab,option_choice) VALUES"
+          + "(10,1,0,0,6001,1,'Sword_Reforge',1,'RARE',100.0,1,0,0,'p3:SDB-identify'),"
+          + "(20,1,1,0,7001,1,'Catalyst_Reforge',2,'RARE',0.0,3,0,1,NULL),"
+          + "(21,1,2,1,0,0,'Catalyst_Reforge',2,'RARE',0.0,2,0,1,NULL),"
+          + "(22,1,3,2,7002,1,'Catalyst_Reforge',2,'RARE',0.0,2,0,1,NULL),"
+          + "(23,1,4,3,7003,1,'Catalyst_Spoof',2,'RARE',0.0,2,0,1,NULL)");
+      exec(db, "INSERT INTO equipment_instance_status VALUES(10,'STATUS','AttackPower',15.0,'p3:SDB-identify')");
+
+      var service = new RepairAndOptionService(db, res);
+      long goodUid = (1L << 32) | 7001L;
+      service.identify(1L, 10L, 20L, 101L);
+      check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=20") == 2,
+          "0xDAFF reforge must decrement catalyst stack by 1");
+      check(queryLong(db, "SELECT count(*) FROM economy_ledger_tx WHERE reason_opcode=" + 0xDAFF) == 1,
+          "0xDAFF reforge must record reason_opcode=0xDAFF in economy_ledger_tx");
+      check(queryLong(db, "SELECT count(*) FROM economy_double_entry_journal WHERE reason_opcode=" + 0xDAFF
+          + " AND asset_type='ITEM:Catalyst_Reforge' AND item_uid=" + goodUid) == 2,
+          "0xDAFF reforge must write double-entry journal rows with reason_opcode=0xDAFF");
+      check(queryLong(db, "SELECT balance_after FROM economy_double_entry_journal WHERE reason_opcode=" + 0xDAFF
+          + " AND side=-1") == 2, "0xDAFF debit entry must record remaining stack=2");
+
+      service.reassignNative(1L, 10L, 20L, 202L);
+      check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=20") == 1,
+          "0xCA0C reassignNative must decrement catalyst stack by 1");
+      check(queryLong(db, "SELECT count(*) FROM economy_ledger_tx WHERE reason_opcode=" + 0xCA0C) == 1,
+          "0xCA0C reassignNative must record reason_opcode=0xCA0C in economy_ledger_tx");
+      check(queryLong(db, "SELECT count(*) FROM economy_double_entry_journal WHERE reason_opcode=" + 0xCA0C
+          + " AND asset_type='ITEM:Catalyst_Reforge' AND item_uid=" + goodUid) == 2,
+          "0xCA0C reassignNative must write double-entry journal rows with reason_opcode=0xCA0C");
+
+      long txCountBefore = queryLong(db, "SELECT count(*) FROM economy_ledger_tx");
+      String statsBefore = queryEquipmentStatusSnapshot(db, 10L);
+      assertReforgeRejected(db, service, 21L, 303L, 2, txCountBefore, statsBefore, "zero item_serial catalyst");
+
+      long escrowUid = (1L << 32) | 7002L;
+      exec(db, "INSERT INTO economy_auction_escrow VALUES(1,1," + escrowUid
+          + ",'Catalyst_Reforge',1,100,999999999,2,'RARE',0.0," + escrowUid + ",1,2)");
+      assertReforgeRejected(db, service, 22L, 404L, 2, txCountBefore, statsBefore, "auction escrow conflict catalyst");
+      assertReforgeRejected(db, service, 23L, 505L, 2, txCountBefore, statsBefore, "item_row_id/item_id mismatch catalyst");
+      System.out.println("PASS 0xDAFF/0xCA0C ReforgeCatalystJournal double-entry & invalid serial/escrow/mismatch rollback");
+    } finally {
+      Files.deleteIfExists(dbPath);
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path tempDir = Files.createTempDirectory("phase-d-reg-");
     if (runStorageCase(args, tempDir)) {
@@ -655,6 +809,7 @@ public final class PhaseDProgressionRegression {
       testQuestExtensions(db);
       testTitleGroupSnapshot(db);
       testRewardsAndBattlePass(db);
+      testReforgeCatalystJournal(tempDir);
       org.jfzr.feature.ProgressionReaderRegression.walletFailureAndRetry(db);
       System.out.println("ALL PHASE D1 REGRESSION CHECKS PASSED");
     } finally {

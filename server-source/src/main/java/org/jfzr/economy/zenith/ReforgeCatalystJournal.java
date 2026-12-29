@@ -1,5 +1,5 @@
 // 【模块职责】核对原生普通重铸实际消耗的一枚指定催化剂，并记入统一库存双录。
-// 【上游入口与下游输出】只接常规 0xCA0C 重铸的本地库存事务；取得分录及真实库存余量。
+// 【上游入口与下游输出】接常规 0xCA0C 与 0xDAFF 重铸的本地库存事务；按来源操作码取得分录及真实库存余量。
 // 【线程模型与不变量】真实非零物品序列、同一所属角色、数量精确减少一件；错误整笔回滚。
 // 【安全修改指南】不得用数据库行号充作序列；不记通用变体、锁词条或饰品选项。
 package org.jfzr.economy.zenith;
@@ -12,6 +12,7 @@ import org.jfzr.feature.FeatureDb.InvRow;
 
 public final class ReforgeCatalystJournal {
   private static final int REASSIGN = 0xCA0C;
+  private static final int REIDENTIFY = 0xDAFF;
   private static final String ASSIGNED = """
       SELECT (COALESCE(v.item_serial_hi,0)<<32)|(v.item_serial&4294967295)
         FROM character_inventory v JOIN ItemInfo i ON i.row_id=v.item_row_id AND i.Id=v.item_id
@@ -39,6 +40,14 @@ public final class ReforgeCatalystJournal {
   }
 
   public static ReforgeCatalystJournal begin(Connection db, long owner, InvRow row) throws SQLException {
+    return begin(db, owner, row, REASSIGN);
+  }
+
+  public static ReforgeCatalystJournal begin(Connection db, long owner, InvRow row, int opcode)
+      throws SQLException {
+    if (opcode != REASSIGN && opcode != REIDENTIFY) {
+      throw new IllegalArgumentException("Unsupported reforge catalyst opcode: " + opcode);
+    }
     if (!StockIdentity.hasIdentityColumns(db)) {
       throw new IllegalArgumentException("Missing assigned reforge catalyst identity");
     }
@@ -46,7 +55,7 @@ public final class ReforgeCatalystJournal {
     if (uid == 0) {
       throw new IllegalArgumentException("Missing assigned reforge catalyst serial");
     }
-    var ledger = new UnifiedGameLedgerRepository(db, REASSIGN, null);
+    var ledger = new UnifiedGameLedgerRepository(db, opcode, null);
     if (StockIdentity.owned(db, owner, row.id()) != uid) {
       throw new SQLException("Reforge catalyst identity diverged");
     }

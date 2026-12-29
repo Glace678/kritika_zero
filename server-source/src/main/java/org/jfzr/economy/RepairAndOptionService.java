@@ -12,6 +12,7 @@ import java.util.*;
 import org.jfzr.economy.zenith.ReforgeCatalystJournal;
 import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.RewardInventory;
 import org.w3c.dom.Element;
 import static org.jfzr.economy.SdbEconomyXml.*;
@@ -249,7 +250,7 @@ public final class RepairAndOptionService {
     return identify(owner, instance, null, null, catalyst, seed, false);
   }
 
-  Identification reassignNative(long owner, long instance, long catalyst, long seed) throws Exception {
+  public Identification reassignNative(long owner, long instance, long catalyst, long seed) throws Exception {
     return identify(owner, instance, null, null, catalyst, seed, true);
   }
 
@@ -275,8 +276,13 @@ public final class RepairAndOptionService {
           var consumed = new ArrayList<RewardInventory.Removed>();
           int fee = 0;
           if (good) {
-            boolean journal = reassign && db.solo().enabled() && UnifiedGameLedgerRepository.enabled();
-            consumed.add(useCatalyst(connection, owner, catalyst, journal));
+            boolean journal = db.solo().enabled() && UnifiedGameLedgerRepository.enabled();
+            int opcode = reassign ? 0xCA0C : 0xDAFF;
+            try {
+              consumed.add(useCatalyst(connection, owner, catalyst, journal, opcode));
+            } catch (P12WaveStateDao.BusinessRejectionException rejected) {
+              throw new IllegalArgumentException(rejected.getMessage(), rejected);
+            }
           } else {
             fee = chargeIdentifyMaterials(connection, owner, currentGear, consumed);
           }
@@ -341,14 +347,14 @@ public final class RepairAndOptionService {
   }
 
   private static RewardInventory.Removed useCatalyst(
-      Connection connection, long owner, long catalyst, boolean journal)
+      Connection connection, long owner, long catalyst, boolean journal, int opcode)
       throws SQLException {
     // Only the unrestricted single consumable family: no paid locks, choices, pet tables,
     // or level-restricted variants.
     try (var localFindCharacterInventory =
         connection.prepareStatement(
             """
-          SELECT v.id,v.stack_count,v.item_id,v.slot_index,v.tab,v.item_row_id,v.option_choice FROM character_inventory v JOIN ItemInfo i ON i.row_id=v.item_row_id
+          SELECT v.id,v.stack_count,v.item_id,v.slot_index,v.tab,v.item_row_id,v.option_choice FROM character_inventory v JOIN ItemInfo i ON i.row_id=v.item_row_id AND i.Id=v.item_id
           WHERE v.id=? AND v.character_id=? AND v.equipped=0 AND v.slot_index>=0 AND v.stack_count>0 AND i.UsableInfo_UseEffect='REIDENTIFY_ALL_GOOD'
             AND i.UsableInfo_Params_key='TargetItemType' AND i.UsableInfo_Params_value='ALL'
             AND replace(i.UsableInfo_TargetLimitGrade,' ','')='(0,0)' AND replace(i.UsableInfo_TargetLimitItemLevel,' ','')='(0,0)'
@@ -382,17 +388,17 @@ public final class RepairAndOptionService {
                     before.count() - 1,
                     false,
                     before.optionChoice());
-        return consumeCatalyst(connection, owner, before, after, journal);
+        return consumeCatalyst(connection, owner, before, after, journal, opcode);
       }
     }
   }
 
   private static RewardInventory.Removed consumeCatalyst(
       Connection db, long owner, org.jfzr.feature.FeatureDb.InvRow before,
-      org.jfzr.feature.FeatureDb.InvRow after, boolean journal) throws SQLException {
+      org.jfzr.feature.FeatureDb.InvRow after, boolean journal, int opcode) throws SQLException {
     ReforgeCatalystJournal proof = null;
     if (journal) {
-      proof = ReforgeCatalystJournal.begin(db, owner, before);
+      proof = ReforgeCatalystJournal.begin(db, owner, before, opcode);
     }
     String sql = after == null
         ? "DELETE FROM character_inventory WHERE id=? AND character_id=?"
