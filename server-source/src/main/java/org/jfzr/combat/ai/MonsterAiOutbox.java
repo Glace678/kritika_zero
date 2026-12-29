@@ -18,11 +18,14 @@ final class MonsterAiOutbox {
   private record Delivery(
       MonsterAiBrain.AiEvent event, P12ConditionalS2cCodec.ActionSyncData sync, BooleanSupplier current) {}
 
+  private static final long RELATIVE_TIMESTAMP_THRESHOLD_MS = 1_000_000_000L;
+
   private final ArrayDeque<Delivery> pending = new ArrayDeque<>();
   private final Consumer<MonsterAiBrain.AiEvent> observer;
   private final Consumer<Packet> sender;
   private boolean draining;
   private int sequence = 1;
+  private long baseMs = Long.MIN_VALUE;
 
   MonsterAiOutbox(Consumer<MonsterAiBrain.AiEvent> observer, Consumer<Packet> sender) {
     this.observer = observer;
@@ -34,7 +37,7 @@ final class MonsterAiOutbox {
     if (observer == null && sender == null) {
       return false;
     }
-    var sync = sender == null ? null : brain.toActionSyncData(sequence++, nowMs / 1000.0F);
+    var sync = sender == null ? null : brain.toActionSyncData(sequence++, toActionSyncSec(nowMs));
     pending.addLast(new Delivery(event, sync, current));
     if (draining) {
       return false;
@@ -43,15 +46,35 @@ final class MonsterAiOutbox {
     return true;
   }
 
+  private float toActionSyncSec(long nowMs) {
+    if (nowMs < RELATIVE_TIMESTAMP_THRESHOLD_MS) {
+      return nowMs / 1000.0F;
+    }
+    if (baseMs == Long.MIN_VALUE) {
+      baseMs = nowMs;
+    }
+    return (float) Math.max(0L, nowMs - baseMs) / 1000.0F;
+  }
+
   void drain() {
-    for (Delivery row = next(); row != null; row = next()) {
-      if (!row.current().getAsBoolean()) {
-        continue;
+    boolean completed = false;
+    try {
+      for (Delivery row = next(); row != null; row = next()) {
+        if (!row.current().getAsBoolean()) {
+          continue;
+        }
+        notifyObserver(row);
+        // The observer can synchronously remove or replace this registration.
+        if (row.sync() != null && row.current().getAsBoolean()) {
+          send(row);
+        }
       }
-      notifyObserver(row);
-      // The observer can synchronously remove or replace this registration.
-      if (row.sync() != null && row.current().getAsBoolean()) {
-        send(row);
+      completed = true;
+    } finally {
+      if (!completed) {
+        synchronized (this) {
+          draining = false;
+        }
       }
     }
   }

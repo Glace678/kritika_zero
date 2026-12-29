@@ -120,6 +120,9 @@ public final class MonsterAiBrain {
     if (!Double.isFinite(maxHp) || maxHp <= 0.0) {
       throw new IllegalArgumentException("maxHp must be finite and positive");
     }
+    if (!Double.isFinite(startX) || !Double.isFinite(startZ)) {
+      throw new IllegalArgumentException("startX and startZ must be finite");
+    }
     this.serial = serial;
     this.profile = profile;
     this.homeX = startX;
@@ -216,7 +219,7 @@ public final class MonsterAiBrain {
       case ATTACK -> tickAttack(nowMs, elapsed, dist, hasTarget);
       case COMBO -> tickCombo(nowMs, elapsed, dx, dz, dist, hasTarget);
       case RECOVER -> tickRecover(nowMs, elapsed, hasTarget);
-      case ENRAGE -> elapsed >= ENRAGE_HOLD_MS ? transition(State.APPROACH, nowMs) : null;
+      case ENRAGE -> tickEnrage(nowMs, elapsed);
       case DEAD -> null;
     };
   }
@@ -266,6 +269,7 @@ public final class MonsterAiBrain {
     face(dx, dz);
     if (profile.tier() != Tier.NORMAL && dist < profile.preferredRange() * 0.55) {
       moveToward(-dx, -dz, profile.moveSpeed() * 0.65, dtSec);
+      face(dx, dz);
       return reserveWindup.test(this) ? startTelegraph(nowMs) : null;
     }
     if (dist <= profile.attackRange()) {
@@ -280,6 +284,8 @@ public final class MonsterAiBrain {
     if (!hasTarget) {
       aoeTelegraph = false;
       interruptWindow = false;
+      currentSkillId = "";
+      comboStep = 0;
       return transition(State.IDLE, nowMs);
     }
     face(dx, dz);
@@ -337,6 +343,15 @@ public final class MonsterAiBrain {
     return transition(hasTarget ? State.APPROACH : State.IDLE, nowMs);
   }
 
+  private AiEvent tickEnrage(long nowMs, long elapsed) {
+    if (elapsed < ENRAGE_HOLD_MS) {
+      return null;
+    }
+    currentSkillId = "";
+    comboStep = 0;
+    return transition(State.APPROACH, nowMs);
+  }
+
   private AiEvent startTelegraph(long nowMs) {
     boolean skillReady =
         profile.skillCooldownMs() > 0L && nowMs - lastSkillMs >= profile.skillCooldownMs();
@@ -360,21 +375,23 @@ public final class MonsterAiBrain {
     double ratio = hp / maxHp;
     if (!enragePhase2Triggered && ratio <= profile.enrageHpThreshold()) {
       enragePhase2Triggered = true;
-      phase = 2;
-      aoeTelegraph = false;
-      interruptWindow = false;
-      currentSkillId = "boss_enrage_p2";
-      return transition(State.ENRAGE, nowMs);
+      return enterEnrage(2, "boss_enrage_p2", nowMs);
     }
     if (!enragePhase3Triggered && ratio <= 0.25) {
       enragePhase3Triggered = true;
-      phase = 3;
-      aoeTelegraph = false;
-      interruptWindow = false;
-      currentSkillId = "boss_enrage_p3";
-      return transition(State.ENRAGE, nowMs);
+      return enterEnrage(3, "boss_enrage_p3", nowMs);
     }
     return null;
+  }
+
+  private AiEvent enterEnrage(int nextPhase, String skillId, long nowMs) {
+    phase = nextPhase;
+    aoeTelegraph = false;
+    interruptWindow = false;
+    counterWindow = false;
+    comboStep = 0;
+    currentSkillId = skillId;
+    return transition(State.ENRAGE, nowMs);
   }
 
   private AiEvent transition(State next, long nowMs) {
