@@ -43,11 +43,12 @@ public final class EconomyPacketRouter {
   }
 
   public static void register(RequestGroup.Registrar target) {
-    target.bind("character.mail", Scope.SOLO, MailSync::handle, 0xf150, 0x9ccc, 0x59d4);
+    target.bind("character.mail", Scope.ALL, MailSync::handle, 0xf150, 0x9ccc, 0x59d4);
+    target.bind("character.mail", Scope.ALL, EconomyPacketRouter::transaction, CLAIM, DELETE);
     target.bind("character.bank", Scope.SOLO, BankSync::handle,
         0xe8df, 0xa1f5, 0xbd4d, 0x8d61, 0x6258, 0x61e5, 0xc9d5, 0xe2a8, 0xe060, 0x1996);
     target.bind("economy.order", Scope.SOLO, EconomyPacketRouter::transaction,
-        CRAFT, REPAIR, CLAIM, DELETE, 0xbf00, 0x6f6b, 0x2845, 0xca0c, 0xdaff, 0x39ca, 0x328c);
+        CRAFT, REPAIR, 0xbf00, 0x6f6b, 0x2845, 0xca0c, 0xdaff, 0x39ca, 0x328c);
   }
 
   public static void beforeStage(Session session) {
@@ -68,11 +69,12 @@ public final class EconomyPacketRouter {
       return true;
     }
 
+    boolean mailOp = op == CLAIM || op == DELETE;
     try {
-      int owner = EconomySession.owner(ctx, clientSession, op != CLAIM && op != DELETE);
+      int owner = EconomySession.owner(ctx, clientSession, !mailOp, !mailOp);
       var packetReader =
           new PacketReader(
-              op == CLAIM || op == DELETE
+              mailOp
                   ? NativeRequestEnvelope.payload(packet, 9, 9)
                   : packet.body());
       dispatch(ctx, clientSession, op, owner, packet, packetReader);
@@ -80,7 +82,7 @@ public final class EconomyPacketRouter {
         | IllegalArgumentException
         | ArithmeticException
         | RewardInventory.Full invalid) {
-      if (clientSession.characterId() > 0) {
+      if (clientSession != null && clientSession.characterId() > 0) {
         if (op == 0x6F6B) {
           ctx.sendPacket(
               clientSession,

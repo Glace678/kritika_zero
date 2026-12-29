@@ -3,6 +3,10 @@
 // 【线程模型与不变量】覆盖并发结算、伪造 UID、满包回滚、崩溃恢复与手续费精确守恒；不碰真实存档。
 // 【安全修改指南（供人类与轻量 AI 阅读）】新增经济规则时同步补充对应负例与守恒断言。
 
+import io.netty.buffer.ByteBuf;
+import io.netty.channel.embedded.EmbeddedChannel;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Method;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -13,16 +17,26 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.jfzr.balance.SoloBalance;
+import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.RewardInventory;
+import org.jfzr.economy.EconomyPacketRouter;
 import org.jfzr.economy.MailService;
 import org.jfzr.economy.MailService.AttachmentSpec;
 import org.jfzr.economy.TradeTransactionService;
 import org.jfzr.feature.Phase9Auction;
+import org.jfzr.game.GameContext;
 import org.jfzr.game.MailInboxSync;
+import org.jfzr.gateway.UnifiedOpcodeDispatcher;
+import org.jfzr.handler.GameHandler;
+import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
+import org.jfzr.protocol.PacketWriter;
+import org.jfzr.protocol.Phase8EconomyCodec;
+import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.session.Session;
+import org.jfzr.session.Stage;
 
 public final class PhaseDEconomyRegression {
   private static int checks;
@@ -58,6 +72,7 @@ public final class PhaseDEconomyRegression {
       testAuctionFullCategoriesAndAccounting(db);
       testAuctionExpiryViaMail(db);
     }
+    testVanillaMailProtocolLoop();
     System.out.println("PASS PhaseDEconomyRegression checks=" + checks);
   }
 
@@ -435,5 +450,265 @@ public final class PhaseDEconomyRegression {
     mail.claimDetailed(3L, carolMails.getFirst().message().id());
     check(scalar(db, "SELECT gold FROM game_character WHERE id=3") == c3 - 200L, "Carol paid winning bid");
     check(scalar(db, "SELECT stack_count FROM character_inventory WHERE character_id=3 AND item_id='Material_Ore_01'") == 2L, "Carol received won stack");
+  }
+
+  @SuppressWarnings("unchecked")
+  private static void testVanillaMailProtocolLoop() throws Exception {
+    Method buildRoutes = GameHandler.class.getDeclaredMethod("buildRoutes");
+    buildRoutes.setAccessible(true);
+    var routes = (UnifiedOpcodeDispatcher<GameHandler>) buildRoutes.invoke(null);
+    for (int op : new int[] {0xF150, 0x9CCC, 0x59D4, 0x3096, 0x28F6}) {
+      check("character.mail".equals(routes.resolve(op, false, false).name()),
+          "VANILLA route registered for 0x" + Integer.toHexString(op));
+    }
+    check("unregistered".equals(routes.resolve(0xE4E4, false, false).name()),
+        "VANILLA keeps CRAFT unregistered");
+    check("economy.order".equals(routes.resolve(0xE4E4, true, false).name()),
+        "SOLO keeps CRAFT registered");
+    Path dir = Files.createTempDirectory("jfzr-vanilla-mail-loop-");
+    Path dbPath = dir.resolve("vanilla-mail.db");
+    var chA = new EmbeddedChannel();
+    var chB = new EmbeddedChannel();
+    var chC = new EmbeddedChannel();
+    var chAnon = new EmbeddedChannel();
+    GameContext ctx = null;
+    try (Database mailDb = new Database(dbPath.toString(), SoloBalance.VANILLA)) {
+      check(!mailDb.solo().enabled(), "mail loop runs in VANILLA mode");
+      initRoutedMailSchema(mailDb);
+      ctx = constructContext(vanillaConfig(dbPath), mailDb);
+      var alice = gameSession(chA, "alice", 1L, 1);
+      var bob = gameSession(chB, "bob", 2L, 2);
+      var carol = gameSession(chC, "carol", 3L, 3);
+      var anon = new Session("anon", chAnon, Stage.GAME);
+      runVanillaMailLifecycle(ctx, mailDb, alice, bob, carol, anon, chA, chB, chC, chAnon);
+    } finally {
+      chA.finishAndReleaseAll();
+      chB.finishAndReleaseAll();
+      chC.finishAndReleaseAll();
+      chAnon.finishAndReleaseAll();
+      if (ctx != null) {
+        ctx.close();
+      }
+    }
+  }
+
+  private static void runVanillaMailLifecycle(
+      GameContext ctx, Database db, Session alice, Session bob, Session carol, Session anon,
+      EmbeddedChannel chA, EmbeddedChannel chB, EmbeddedChannel chC, EmbeddedChannel chAnon)
+      throws Exception {
+    var mail = new MailService(db);
+    mail.creditQuartz(1L, 500L);
+    long totalGold0 = gold(db, 1L) + gold(db, 2L);
+    long totalDia0 = scalar(db, "SELECT dia FROM game_character WHERE id=1")
+        + scalar(db, "SELECT dia FROM game_character WHERE id=2");
+    long totalQuartz0 = mail.getQuartz(1L) + mail.getQuartz(2L);
+
+    check(!EconomyPacketRouter.tryHandle(ctx, alice, new Packet(0xE4E4, new byte[0])),
+        "VANILLA router rejects non-mail CRAFT");
+    Packet sendPkt = nativeMailSendPacket("Bob", "VanillaGift", "Hello Bob", 300L, 150L, 90L, "EQUIPMENT_TAB", 0, 1);
+    check(EconomyPacketRouter.tryHandle(ctx, anon, sendPkt), "anon 0x59D4 handled");
+    var anonOut = drainPackets(chAnon);
+    check(anonOut.size() == 1 && anonOut.getFirst().opcode() == 0xE628
+        && new PacketReader(anonOut.getFirst().body()).u32() == 1L, "anon 0x59D4 rejected");
+    check(EconomyPacketRouter.tryHandle(ctx, anon, nativePacket(0xF150, new byte[0])), "anon 0xF150 handled");
+    check(drainPackets(chAnon).isEmpty(), "anon 0xF150 emits no inbox");
+
+    check(EconomyPacketRouter.tryHandle(ctx, alice, sendPkt), "Alice 0x59D4 routed");
+    var aliceOut = drainPackets(chA);
+    check(hasPacketWithU32Result(aliceOut, 0xE628, 0L), "Alice receives 0xE628 Result=0");
+    check(gold(db, 1L) == 4700L && mail.getQuartz(1L) == 410L, "Alice debited");
+
+    check(EconomyPacketRouter.tryHandle(ctx, bob, nativePacket(0xF150, new byte[0])), "Bob 0xF150 routed");
+    var listOut = drainPackets(chB);
+    check(hasPacketWithU32Result(listOut, 0x95D3, 0L), "Bob receives 0x95D3 inbox");
+    long mailId = mail.listDetailed(2L).getFirst().message().id();
+
+    check(EconomyPacketRouter.tryHandle(ctx, bob, nativePacket(0x9CCC, new PacketWriter().u64(mailId).toByteArray())),
+        "Bob 0x9CCC routed");
+    check(hasPacketWithU32Result(drainPackets(chB), 0xCB66, 0L), "Bob receives 0xCB66 contents");
+    check(scalar(db, "SELECT is_read FROM track2_mail WHERE id=" + mailId) == 1L, "mail marked read");
+
+    verifyMailSecurityGuards(ctx, db, bob, carol, anon, chB, chC, chAnon, mailId);
+
+    Packet claimPkt = nativePacket(0x3096, new PacketWriter().u64(mailId).u8(0).toByteArray());
+    check(EconomyPacketRouter.tryHandle(ctx, bob, claimPkt), "Bob 0x3096 routed");
+    var claimOut = drainPackets(chB);
+    check(hasPacketWithU32Result(claimOut, 0x074C, 0L), "Bob receives 0x074C claim ack");
+    check(claimOut.stream().anyMatch(p -> p.opcode() == 60812), "Bob receives acquired item packet");
+    check(gold(db, 1L) + gold(db, 2L) == totalGold0, "cross-character gold conserved");
+    check(scalar(db, "SELECT dia FROM game_character WHERE id=1")
+        + scalar(db, "SELECT dia FROM game_character WHERE id=2") == totalDia0, "cross-character dia conserved");
+    check(mail.getQuartz(1L) + mail.getQuartz(2L) == totalQuartz0, "cross-character quartz conserved");
+    check(scalar(db, "SELECT character_id FROM character_inventory WHERE item_serial=1001") == 2L,
+        "item 1001 delivered to Bob");
+    check(scalar(db, "SELECT enhance_level FROM character_inventory WHERE item_serial=1001") == 7L,
+        "item 1001 enhance preserved");
+
+    Packet deletePkt = nativePacket(0x28F6, new PacketWriter().u64(mailId).u8(0).toByteArray());
+    check(EconomyPacketRouter.tryHandle(ctx, bob, deletePkt), "Bob 0x28F6 routed");
+    check(hasPacketWithU32Result(drainPackets(chB), 0xE0D1, 0L), "Bob receives 0xE0D1 delete ack");
+    check(mail.list(2L).isEmpty(), "Bob inbox empty after delete");
+  }
+
+  private static void verifyMailSecurityGuards(
+      GameContext ctx, Database db, Session bob, Session carol, Session anon,
+      EmbeddedChannel chB, EmbeddedChannel chC, EmbeddedChannel chAnon, long mailId)
+      throws Exception {
+    byte[] idBody = new PacketWriter().u64(mailId).toByteArray();
+    byte[] selBody = new PacketWriter().u64(mailId).u8(0).toByteArray();
+    EconomyPacketRouter.tryHandle(ctx, anon, nativePacket(0x3096, selBody));
+    EconomyPacketRouter.tryHandle(ctx, anon, nativePacket(0x28F6, selBody));
+    check(drainPackets(chAnon).isEmpty(), "anon claim/delete rejected silently");
+
+    EconomyPacketRouter.tryHandle(ctx, carol, nativePacket(0x9CCC, idBody));
+    check(drainPackets(chC).isEmpty(), "Carol IDOR read rejected");
+    EconomyPacketRouter.tryHandle(ctx, carol, nativePacket(0x3096, selBody));
+    check(drainPackets(chC).stream().anyMatch(p -> p.opcode() == 3695), "Carol IDOR claim rejected");
+    EconomyPacketRouter.tryHandle(ctx, carol, nativePacket(0x28F6, selBody));
+    check(drainPackets(chC).stream().anyMatch(p -> p.opcode() == 3695), "Carol IDOR delete rejected");
+    check(scalar(db, "SELECT claimed FROM track2_mail WHERE id=" + mailId) == 0L, "mail still unclaimed");
+
+    EconomyPacketRouter.tryHandle(ctx, bob, nativePacket(0x28F6, selBody));
+    check(drainPackets(chB).stream().anyMatch(p -> p.opcode() == 3695), "unclaimed delete rejected");
+    check(scalar(db, "SELECT deleted FROM track2_mail WHERE id=" + mailId) == 0L, "unclaimed mail preserved");
+  }
+
+  private static void initRoutedMailSchema(Database db) throws Exception {
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("CREATE TABLE account (id INTEGER PRIMARY KEY, login TEXT UNIQUE)");
+      st.execute("INSERT INTO account(id,login) VALUES (1,'alice'),(2,'bob'),(3,'carol')");
+      st.execute("CREATE TABLE game_character ("
+          + "id INTEGER PRIMARY KEY, account_id INTEGER, slot_index INTEGER DEFAULT 0, name TEXT, "
+          + "class_id INTEGER DEFAULT 1, level INTEGER DEFAULT 60, exp INTEGER DEFAULT 0, "
+          + "gold INTEGER, dia INTEGER, "
+          + "part_head INTEGER DEFAULT 0, part_upper INTEGER DEFAULT 0, part_lower INTEGER DEFAULT 0, "
+          + "part_hand INTEGER DEFAULT 0, part_foot INTEGER DEFAULT 0, part_face INTEGER DEFAULT 0, "
+          + "part_eye INTEGER DEFAULT 0, color_head INTEGER DEFAULT 0, color_upper INTEGER DEFAULT 0, "
+          + "color_lower INTEGER DEFAULT 0, color_hand INTEGER DEFAULT 0, color_foot INTEGER DEFAULT 0, "
+          + "color_face INTEGER DEFAULT 0, color_eye INTEGER DEFAULT 0, delete_at TEXT)");
+      st.execute("INSERT INTO game_character(id,account_id,name,gold,dia) VALUES "
+          + "(1,1,'Alice',5000,1000),(2,2,'Bob',5000,1000),(3,3,'Carol',5000,1000)");
+      st.execute("CREATE TABLE inventory_tab_map (tab_value INTEGER PRIMARY KEY, code TEXT)");
+      st.execute("INSERT INTO inventory_tab_map VALUES (0,'EQUIPMENT_TAB'),(1,'CONSUME_TAB'),(2,'QUEST_TAB'),(3,'MATERIAL_TAB'),(4,'AVATAR_TAB')");
+      st.execute("CREATE TABLE character_inventory (id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER, slot_key INTEGER, slot_index INTEGER, item_serial INTEGER, item_serial_hi INTEGER DEFAULT 0, item_id TEXT, item_row_id INTEGER, grade TEXT, durability REAL, stack_count INTEGER, equipped INTEGER DEFAULT 0, tab INTEGER, enhance_level INTEGER DEFAULT 0, option_choice TEXT, expire_time TEXT)");
+      st.execute("CREATE TABLE ItemInfo (row_id INTEGER PRIMARY KEY, Id TEXT, BindType TEXT, InventoryTab TEXT, MarketCategory TEXT, ItemLevel INTEGER DEFAULT 10, Grade TEXT DEFAULT 'RARE', MaxStackCount INTEGER DEFAULT 1, MaxPossessionLimit INTEGER DEFAULT 0, EquipInfo_MaxDurability REAL DEFAULT 100, EquipInfo_EquipPart TEXT, src_file TEXT, EquipInfo_Status_key TEXT, EquipInfo_Status_value TEXT, EquipInfo_BaseStatusId TEXT)");
+      st.execute("CREATE TABLE item_detail (equip_id INTEGER PRIMARY KEY, attack_power REAL)");
+      st.execute("CREATE TABLE equipment_instance_status (instance_id INTEGER, kind TEXT, status_key TEXT, value REAL)");
+      st.execute("CREATE TABLE track2_mail (id INTEGER PRIMARY KEY AUTOINCREMENT, owner INTEGER NOT NULL REFERENCES game_character(id) ON DELETE CASCADE, milestone INTEGER NOT NULL, title TEXT NOT NULL, message TEXT NOT NULL, sent_at INTEGER NOT NULL, gold INTEGER NOT NULL CHECK(gold>=0), item TEXT NOT NULL, quantity INTEGER NOT NULL CHECK(quantity>=0), is_read INTEGER NOT NULL DEFAULT 0, claimed INTEGER NOT NULL DEFAULT 0, deleted INTEGER NOT NULL DEFAULT 0, UNIQUE(owner,milestone))");
+      st.execute("CREATE TABLE p4_mail_delivery (owner INTEGER NOT NULL, source_key TEXT NOT NULL, mail_id INTEGER NOT NULL UNIQUE, PRIMARY KEY(owner,source_key))");
+      st.execute("CREATE TABLE character_quest (id INTEGER PRIMARY KEY, on_notice INTEGER DEFAULT 0, notice_order INTEGER)");
+      st.execute("INSERT INTO ItemInfo(row_id,Id,BindType,InventoryTab,MarketCategory,ItemLevel,Grade,MaxStackCount) VALUES "
+          + "(10,'Equip_Blade_01','NONE','EQUIPMENT_TAB','010101',60,'RARE',1)");
+      st.execute("INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level,option_choice) VALUES "
+          + "(1,1,0,1001,0,'Equip_Blade_01',10,'RARE',95.0,1,0,0,7,'CRIT+5')");
+    }
+  }
+
+  private static ServerConfig vanillaConfig(Path dbPath) {
+    Path resourceRoot = Files.isDirectory(Path.of("resource-minimal"))
+        ? Path.of("resource-minimal").toAbsolutePath().normalize()
+        : Path.of("..", "resource-minimal").toAbsolutePath().normalize();
+    return new ServerConfig(
+        "127.0.0.1", 23333, 23332, 23331,
+        dbPath.toString(), resourceRoot.toString(), ServerConfig.FrameMode.FRAMED, 4096,
+        "TestWorld", "COMFORTABLE", "127.0.0.1", "INFO",
+        false, 65389, false, false, "13", false, 6, 8, 30, 15, false, "",
+        SoloBalance.VANILLA);
+  }
+
+  private static GameContext constructContext(ServerConfig config, Database db) throws Exception {
+    Constructor<GameContext> ctor = GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
+    ctor.setAccessible(true);
+    return ctor.newInstance(config, db);
+  }
+
+  private static Session gameSession(EmbeddedChannel ch, String login, long accountId, int charId) {
+    var session = new Session("mail-test-" + login, ch, Stage.GAME);
+    session.account(login);
+    session.accountId(accountId);
+    session.characterId(charId);
+    session.villageEntry(true);
+    session.combatPlayerHp(100.0);
+    return session;
+  }
+
+  private static Packet nativeMailSendPacket(
+      String receiver, String title, String message, long gold, long dia, long quartz,
+      String tab, int slot, int count) {
+    byte[] payload = new PacketWriter()
+        .u32(0).u32(0)
+        .bytes(RoleListBuilder.wstr(title))
+        .u64(0L)
+        .bytes(RoleListBuilder.wstr(receiver))
+        .bytes(RoleListBuilder.wstr(message))
+        .u64(gold).u64(dia).u64(quartz)
+        .bytes(RoleListBuilder.wstr(""))
+        .fieldTag("Items").u16(Phase8EconomyCodec.ARRAY_TAG).u32(1)
+        .fieldTag("item_0").fieldTag("Apple::SendingMailItem")
+        .bytes(RoleListBuilder.wstr(tab)).u32(slot).u32(count)
+        .fieldTag("ExpireDate").u16(Phase8EconomyCodec.DATETIME_TAG).u64(0L)
+        .toByteArray();
+    return nativePacket(0x59D4, payload);
+  }
+
+  private static Packet nativePacket(int opcode, byte[] payload) {
+    byte[] body = new byte[payload.length + 3];
+    System.arraycopy(payload, 0, body, 0, payload.length);
+    int total = FrameCodec.HEADER_LEN + body.length;
+    int stream = FrameCodec.HASH_NETSTREAM;
+    int crc = crcStep(crcStep(crcStep(crcStep(crcStep(crcStep(0, total), total >>> 8),
+        stream), stream >>> 8), opcode), opcode >>> 8);
+    for (int i = 0; i < body.length - 2; i++) {
+      crc = crcStep(crc, body[i]);
+    }
+    body[body.length - 2] = (byte) ((crc >>> 8) & 0xFF);
+    body[body.length - 1] = (byte) (crc & 0xFF);
+    return new Packet(opcode, body);
+  }
+
+  private static int crcStep(int crc, int b) {
+    int v = ((crc >>> 8) ^ (b & 0xFF)) << 8;
+    for (int bit = 0; bit < 8; bit++) {
+      v = ((v << 1) ^ ((v & 0x8000) != 0 ? 0x8005 : 0)) & 0xFFFF;
+    }
+    return ((crc << 8) & 0xFFFF) ^ v;
+  }
+
+  private static List<Packet> drainPackets(EmbeddedChannel ch) {
+    ch.runPendingTasks();
+    var out = new ArrayList<Packet>();
+    for (Object msg = ch.readOutbound(); msg != null; msg = ch.readOutbound()) {
+      if (!(msg instanceof ByteBuf buf)) {
+        continue;
+      }
+      try {
+        byte[] raw = new byte[buf.readableBytes()];
+        buf.readBytes(raw);
+        for (int off = 0; off + 6 <= raw.length; ) {
+          int len = (raw[off] & 0xFF) | ((raw[off + 1] & 0xFF) << 8);
+          if (len < 6 || len > raw.length - off) {
+            break;
+          }
+          int op = (raw[off + 4] & 0xFF) | ((raw[off + 5] & 0xFF) << 8);
+          byte[] body = new byte[len - 6];
+          System.arraycopy(raw, off + 6, body, 0, body.length);
+          out.add(new Packet(op, body));
+          off += len;
+        }
+      } finally {
+        buf.release();
+      }
+    }
+    return out;
+  }
+
+  private static boolean hasPacketWithU32Result(List<Packet> packets, int opcode, long expectedResult) {
+    for (var pkt : packets) {
+      if (pkt.opcode() == opcode && pkt.bodyLength() >= 4
+          && new PacketReader(pkt.body()).u32() == expectedResult) {
+        return true;
+      }
+    }
+    return false;
   }
 }

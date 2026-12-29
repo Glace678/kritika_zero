@@ -16,14 +16,23 @@ import org.jfzr.session.*;
  */
 final class EconomySession {
   static int owner(GameContext ctx, Session session, boolean town) {
-    if (!ctx.database().solo().enabled()
+    return owner(ctx, session, town, true);
+  }
+
+  static int owner(GameContext ctx, Session session, boolean town, boolean requireSolo) {
+    if ((requireSolo && !ctx.database().solo().enabled())
         || session == null
         || session.stage() != Stage.GAME
+        || session.channel() == null
         || !session.channel().isActive()
         || session.characterId() <= 0
+        || session.account() == null
         || session.account().isBlank()
         || (town && (!session.villageEntry() || session.combatPlayerHp() <= 0))) {
-      throw new IllegalArgumentException("An authenticated local character is required");
+      throw new IllegalArgumentException(
+          requireSolo
+              ? "An authenticated local character is required"
+              : "An authenticated character is required");
     }
 
     var selected = ctx.characters().findById(session.characterId());
