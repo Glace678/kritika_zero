@@ -124,8 +124,7 @@ public final class P12EventSessionService {
     return switch (opcode) {
       case OP_SCHOOL_ATTENDANCE_V1, OP_SCHOOL_ATTENDANCE_V2,
           OP_EVENT_CONTINUOUS_ATTEND, OP_EVENT_ATTEND_COUNT,
-          OP_EVENT_LUCKY_DRAW, OP_EVENT_PRESENT_READY,
-          OP_EVENT_EVOLVE_KRIPET, OP_EVENT_KRIPET_EXP -> true;
+          OP_EVENT_LUCKY_DRAW, OP_EVENT_PRESENT_READY, OP_EVENT_EVOLVE_KRIPET, OP_EVENT_KRIPET_EXP, OP_EVENT_PUZZLE_INFO, OP_EVENT_PUZZLE_USE -> true;
       default -> false;
     };
   }
@@ -297,11 +296,12 @@ public final class P12EventSessionService {
       P12GachaBoardService.handleResetBoard(stateDao, characterId, packet, overrides);
       return true;
     }
-    if (opcode == OP_EVENT_PUZZLE_INFO || opcode == OP_EVENT_PUZZLE_USE) {
-      int piece = stateDao.incrementEventProgress(characterId, "puzzle_pieces", 1);
-      overrides.put("BoardNumber", 1);
-      overrides.put("SelectedPieceNumber", piece % 9);
-      overrides.put("RewardItemCount", 1);
+    if (opcode == OP_EVENT_PUZZLE_INFO) {
+      P12PuzzleEventService.handlePuzzleInfo(stateDao, characterId, packet, overrides);
+      return true;
+    }
+    if (opcode == OP_EVENT_PUZZLE_USE) {
+      P12PuzzleEventService.handleUsePuzzleItem(stateDao, characterId, packet, overrides);
       return true;
     }
     if (opcode == OP_EVENT_PAPER_AIRPLANE) {
