@@ -122,6 +122,7 @@ public final class PhaseASecurityRegression {
       st.execute("CREATE TABLE login_protocol_config(key TEXT PRIMARY KEY, value TEXT NOT NULL)");
       st.execute("INSERT INTO login_protocol_config(key,value) VALUES('default.channel.id','CH_01')");
       st.execute("INSERT INTO login_protocol_config(key,value) VALUES('gateway.channel.id','GW_01')");
+      st.execute("CREATE TABLE ImprintingInfo(Id TEXT PRIMARY KEY, BigImprintingTag TEXT)");
     }
   }
 
@@ -362,6 +363,12 @@ public final class PhaseASecurityRegression {
     Phase8GameplayRouter.updateImprintingCoins(db, 101, 18);
     expectThrows(() -> Phase8GameplayRouter.composeImprinting(db, 101, "Imp_A", 0, 1),
         "grade=0 zero-material compose rejected even with coins");
+    expectThrows(() -> Phase8GameplayRouter.composeImprinting(db, 101, "Imp_A", 1, 1),
+        "compose rejected when equipped imprinting is not unequipped");
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement()) {
+      st.execute("DELETE FROM p8_imprinting_slot WHERE character_id=101 AND slot_type=0");
+    }
     int afterCompose = Phase8GameplayRouter.composeImprinting(db, 101, "Imp_A", 1, 1);
     check(afterCompose == 0, "compose deducted 20 coins and 2x grade-0 materials");
     check(queryInt(db, "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE character_id=101 AND item_id='Imp_A' AND enhance_level=1") == 1,
