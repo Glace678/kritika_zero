@@ -3,21 +3,27 @@
 // 【线程模型与不变量】所有测试在隔离临时目录执行，绝不读取或修改真实存档数据库。
 // 【安全修改指南（供人类与轻量 AI 阅读）】新增安全修复时补充正反两例并保持临时库清理完整。
 
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.MessageDigest;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
+import java.util.Base64;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.AccountDao;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.feature.AdminDbConsole;
 import org.jfzr.feature.P12CombatStageService;
 import org.jfzr.feature.P12EconomyService;
 import org.jfzr.feature.Phase8GameplayRouter;
 import org.jfzr.handler.GatewayHandler;
+import org.jfzr.launcher.LauncherAccounts;
 import org.jfzr.launcher.LauncherApi;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
@@ -132,7 +138,77 @@ public final class PhaseASecurityRegression {
     } finally {
       System.clearProperty("jfzr.launcher.enabled");
     }
+    verifyLauncherAndSeedAccountAuth(db, emptySha);
     verifyMod64MCollisionFixed(db);
+  }
+
+  private static void verifyLauncherAndSeedAccountAuth(Database db, String emptySha)
+      throws Exception {
+    LauncherAccounts launcher = new LauncherAccounts(db);
+    check(!launcher.authenticate("legacy_empty", ""),
+        "launcher rejects empty password on unsalted empty SHA-256 account");
+    check(!launcher.authenticate("legacy_empty", "anything"),
+        "launcher rejects non-empty password on unsalted empty SHA-256 account");
+    check(!launcher.authenticate("alice", ""), "launcher rejects empty password for alice");
+    check(!launcher.authenticate("alice", null), "launcher rejects null password for alice");
+    check(!launcher.authenticate("alice", "wrongpass"), "launcher rejects wrong password for alice");
+    check(launcher.authenticate("alice", "StrongPass1!"),
+        "launcher accepts valid PBKDF2 password for alice");
+
+    byte[] salt = "1234567890abcdef".getBytes(StandardCharsets.UTF_8);
+    MessageDigest sha = MessageDigest.getInstance("SHA-256");
+    sha.update(salt);
+    String saltedShaHash =
+        "sha256$"
+            + Base64.getEncoder().encodeToString(salt)
+            + "$"
+            + HexFormat.of().formatHex(sha.digest("SaltedPass1!".getBytes(StandardCharsets.UTF_8)));
+    String lowIterHash =
+        "pbkdf2$999$"
+            + Base64.getEncoder().encodeToString(salt)
+            + "$"
+            + Base64.getEncoder().encodeToString(new byte[32]);
+    try (Connection conn = db.open();
+        PreparedStatement insert =
+            conn.prepareStatement("INSERT INTO account(login,password_hash) VALUES(?,?)")) {
+      insert.setString(1, "salted_sha");
+      insert.setString(2, saltedShaHash);
+      insert.executeUpdate();
+      insert.setString(1, "pbkdf2_low_iter");
+      insert.setString(2, lowIterHash);
+      insert.executeUpdate();
+      insert.setString(1, "pbkdf2_malformed");
+      insert.setString(2, "pbkdf2$notanumber$!!!$@@@");
+      insert.executeUpdate();
+    }
+    check(launcher.authenticate("salted_sha", "SaltedPass1!"),
+        "launcher accepts valid sha256$<salt>$<hex> password");
+    check(!launcher.authenticate("salted_sha", "WrongPass1!"),
+        "launcher rejects wrong sha256$<salt>$<hex> password");
+    check(!launcher.authenticate("pbkdf2_low_iter", "StrongPass1!"),
+        "launcher rejects out-of-bounds PBKDF2 iteration count");
+    check(!launcher.authenticate("pbkdf2_malformed", "StrongPass1!"),
+        "launcher rejects malformed pbkdf2 record without throwing");
+    verifySeedAccountAuth(db, launcher, emptySha);
+  }
+
+  private static void verifySeedAccountAuth(
+      Database db, LauncherAccounts launcher, String emptySha) throws Exception {
+    AccountDao accountDao = new AccountDao(db);
+    AccountDao.Account seedEmpty = accountDao.findOrCreate("seed_empty", "");
+    check(seedEmpty.id() > 0L, "AccountDao.findOrCreate creates seed_empty account");
+    String seedHash = queryString(db, "SELECT password_hash FROM account WHERE login='seed_empty'");
+    check(!emptySha.equalsIgnoreCase(seedHash), "seed_empty does not persist unsalted SHA-256('')");
+    check(!launcher.authenticate("seed_empty", ""),
+        "launcher rejects empty password on seed_empty account");
+    check(!launcher.authenticate("seed_empty", "!locked"),
+        "launcher rejects locked sentinel on seed_empty account");
+    AccountDao.Account seedWithPass = accountDao.findOrCreate("seed_with_pass", "SeedPass1!");
+    check(seedWithPass.id() > 0L, "AccountDao.findOrCreate creates seed_with_pass account");
+    check(launcher.authenticate("seed_with_pass", "SeedPass1!"),
+        "launcher accepts salted password created via AccountDao.findOrCreate");
+    check(!launcher.authenticate("seed_with_pass", "wrong"),
+        "launcher rejects wrong password created via AccountDao.findOrCreate");
   }
 
   private static void verifyMod64MCollisionFixed(Database db) {
@@ -525,6 +601,14 @@ public final class PhaseASecurityRegression {
         PreparedStatement stmt = conn.prepareStatement(sql);
         ResultSet rows = stmt.executeQuery()) {
       return rows.next() ? rows.getInt(1) : 0;
+    }
+  }
+
+  private static String queryString(Database db, String sql) throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement stmt = conn.prepareStatement(sql);
+        ResultSet rows = stmt.executeQuery()) {
+      return rows.next() ? rows.getString(1) : "";
     }
   }
 }
