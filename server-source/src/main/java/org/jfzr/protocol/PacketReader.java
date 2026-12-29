@@ -22,6 +22,10 @@ public final class PacketReader {
 
   public PacketReader(byte[] payload, int startOffset) {
     this.data = payload == null ? new byte[0] : payload;
+    if (startOffset < 0 || startOffset > this.data.length) {
+      throw new IllegalArgumentException(
+          "startOffset out of bounds: " + startOffset + " (length=" + this.data.length + ")");
+    }
     this.pos = startOffset;
   }
 
@@ -65,6 +69,10 @@ public final class PacketReader {
   }
 
   public byte[] bytes(int byteCount) {
+    if (byteCount < 0 || byteCount > this.remaining()) {
+      throw new IllegalArgumentException(
+          "byteCount out of bounds: " + byteCount + " (remaining=" + this.remaining() + ")");
+    }
     byte[] buffer = new byte[byteCount];
     System.arraycopy(this.data, this.pos, buffer, 0, byteCount);
     this.pos += byteCount;
@@ -72,6 +80,10 @@ public final class PacketReader {
   }
 
   public String lenPrefixedUtf8() {
+    if (this.remaining() < 2) {
+      throw new IllegalArgumentException(
+          "lenPrefixedUtf8 requires 2-byte length prefix (remaining=" + this.remaining() + ")");
+    }
     int utf8Length = this.u16();
     return new String(this.bytes(utf8Length), StandardCharsets.UTF_8);
   }
