@@ -6,11 +6,13 @@ package org.jfzr.pvp;
 
 import java.sql.Connection;
 import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.regex.Pattern;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
@@ -69,6 +71,18 @@ public final class RankingPersistenceService {
         + "updated_at INTEGER NOT NULL)"
   };
 
+  private static final long MAX_DPS = 1_000_000_000_000L;
+  private static final long MAX_COMBAT_POWER = 1_000_000_000_000L;
+  private static final long MAX_CLEAR_TIME_MS = 86_400_000L;
+  private static final int MAX_LEVEL = 200;
+  private static final int MAX_CLASS_TYPE = 100;
+  private static final int MAX_STAGE_GROUP_LEN = 64;
+  private static final Pattern STAGE_GROUP_PATTERN = Pattern.compile("[A-Za-z0-9_.:-]+");
+  private static final String BETTER_DPS_RUN_SQL =
+      "(excluded.dps>rank_dps_record.dps OR (excluded.dps=rank_dps_record.dps "
+          + "AND excluded.clear_time_ms>0 AND (rank_dps_record.clear_time_ms<=0 "
+          + "OR excluded.clear_time_ms<rank_dps_record.clear_time_ms)))";
+
   private RankingPersistenceService() {}
 
   public record DpsRankEntry(
@@ -82,6 +96,8 @@ public final class RankingPersistenceService {
   public record GuildRankEntry(
       int rank, int guildId, String guildName, int guildLevel,
       String masterName, long totalScore, int memberCount) {}
+
+  private record DpsSelfRank(DpsRankEntry entry, long totalCount) {}
 
   public static boolean supports(int opcode) {
     return SUPPORTED_OPCODES.contains(opcode);
@@ -103,26 +119,32 @@ public final class RankingPersistenceService {
   public static void recordDps(
       P12WaveStateDao dao, int characterId, String playerName, int classType, int level,
       String stageGroupId, String guildName, long dps, long clearTimeMs, boolean overcome) {
-    if (dao == null || characterId <= 0 || dps < 0L || clearTimeMs < 0L) {
+    if (dao == null || characterId <= 0 || dps <= 0L || dps > MAX_DPS
+        || clearTimeMs < 0L || clearTimeMs > MAX_CLEAR_TIME_MS
+        || level < 1 || level > MAX_LEVEL || classType < 0 || classType > MAX_CLASS_TYPE) {
       return;
     }
     String stage = stageGroupId == null || stageGroupId.isBlank() ? "GLOBAL" : stageGroupId;
+    if (stage.length() > MAX_STAGE_GROUP_LEN || !STAGE_GROUP_PATTERN.matcher(stage).matches()) {
+      return;
+    }
     dao.runAtomic(true, conn -> {
       ensureSchema(conn);
       String sql = "INSERT INTO rank_dps_record(character_id,player_name,class_type,level,"
           + "stage_group_id,guild_name,dps,clear_time_ms,is_overcome,season_key,updated_at) "
           + "VALUES(?,?,?,?,?,?,?,?,?,'CURRENT',?) ON CONFLICT(character_id,stage_group_id,season_key) DO UPDATE SET "
           + "player_name=excluded.player_name, level=excluded.level, guild_name=excluded.guild_name, "
-          + "dps=MAX(rank_dps_record.dps, excluded.dps), "
-          + "clear_time_ms=CASE WHEN excluded.clear_time_ms>0 AND (rank_dps_record.clear_time_ms=0 "
-          + "OR excluded.clear_time_ms<rank_dps_record.clear_time_ms) THEN excluded.clear_time_ms "
-          + "ELSE rank_dps_record.clear_time_ms END, "
-          + "is_overcome=excluded.is_overcome, updated_at=excluded.updated_at";
+          + "dps=CASE WHEN " + BETTER_DPS_RUN_SQL + " THEN excluded.dps ELSE rank_dps_record.dps END, "
+          + "clear_time_ms=CASE WHEN " + BETTER_DPS_RUN_SQL
+          + " THEN excluded.clear_time_ms ELSE rank_dps_record.clear_time_ms END, "
+          + "is_overcome=CASE WHEN " + BETTER_DPS_RUN_SQL
+          + " THEN excluded.is_overcome ELSE rank_dps_record.is_overcome END, "
+          + "updated_at=excluded.updated_at";
       try (PreparedStatement ps = conn.prepareStatement(sql)) {
         ps.setInt(1, characterId);
         ps.setString(2, playerName == null ? "" : playerName);
         ps.setInt(3, classType);
-        ps.setInt(4, Math.max(1, level));
+        ps.setInt(4, level);
         ps.setString(5, stage);
         ps.setString(6, guildName == null ? "" : guildName);
         ps.setLong(7, dps);
@@ -138,7 +160,8 @@ public final class RankingPersistenceService {
   public static void recordCombatPower(
       P12WaveStateDao dao, int characterId, String playerName, int classType,
       int level, String guildName, long combatPower) {
-    if (dao == null || characterId <= 0 || combatPower < 0L) {
+    if (dao == null || characterId <= 0 || combatPower <= 0L || combatPower > MAX_COMBAT_POWER
+        || level < 1 || level > MAX_LEVEL || classType < 0 || classType > MAX_CLASS_TYPE) {
       return;
     }
     dao.runAtomic(true, conn -> {
@@ -152,7 +175,7 @@ public final class RankingPersistenceService {
         ps.setInt(1, characterId);
         ps.setString(2, playerName == null ? "" : playerName);
         ps.setInt(3, classType);
-        ps.setInt(4, Math.max(1, level));
+        ps.setInt(4, level);
         ps.setString(5, guildName == null ? "" : guildName);
         ps.setLong(6, combatPower);
         ps.setLong(7, System.currentTimeMillis());
@@ -173,7 +196,8 @@ public final class RankingPersistenceService {
         return List.of();
       }
       String sql = "SELECT character_id,player_name,class_type,level,stage_group_id,guild_name,"
-          + "dps,clear_time_ms,is_overcome FROM rank_dps_record WHERE stage_group_id=? "
+          + "dps,clear_time_ms,is_overcome FROM rank_dps_record "
+          + "WHERE stage_group_id=? AND season_key='CURRENT' "
           + "ORDER BY dps DESC, CASE WHEN clear_time_ms>0 THEN clear_time_ms ELSE 999999999 END ASC, "
           + "character_id ASC LIMIT ?";
       try (PreparedStatement ps = conn.prepareStatement(sql)) {
@@ -273,12 +297,13 @@ public final class RankingPersistenceService {
     if (dao == null || overrides == null) {
       return;
     }
-    List<DpsRankEntry> dps = dpsLeaderboard(dao, "GLOBAL", 100);
-    DpsRankEntry mine = findDps(dps, characterId);
-    overrides.put("TotalRankCount", (long) dps.size());
-    overrides.put("TotalCount", (long) dps.size());
-    overrides.put("PageIndex", dps.isEmpty() ? 0L : 1L);
-    overrides.put("PageCount", dps.isEmpty() ? 0L : 1L);
+    DpsSelfRank selfRank = findDpsRankAndTotal(dao, "GLOBAL", characterId);
+    DpsRankEntry mine = selfRank.entry();
+    long total = selfRank.totalCount();
+    overrides.put("TotalRankCount", total);
+    overrides.put("TotalCount", total);
+    overrides.put("PageIndex", total == 0L ? 0L : 1L);
+    overrides.put("PageCount", total == 0L ? 0L : 1L);
     overrides.put("RankNumber", mine == null ? 0L : (long) mine.rank());
     overrides.put("OidPlayer", mine == null ? 0L : (long) mine.characterId());
     overrides.put("PlayerId", mine == null ? "" : mine.playerName());
@@ -292,17 +317,18 @@ public final class RankingPersistenceService {
 
   private static void fillDpsOverrides(
       P12WaveStateDao dao, int characterId, Map<String, Object> overrides) {
-    List<DpsRankEntry> rows = dpsLeaderboard(dao, "GLOBAL", 100);
-    DpsRankEntry mine = findDps(rows, characterId);
+    DpsSelfRank selfRank = findDpsRankAndTotal(dao, "GLOBAL", characterId);
+    DpsRankEntry mine = selfRank.entry();
+    long total = selfRank.totalCount();
     overrides.put("Result", 0);
-    overrides.put("TotalCount", (long) rows.size());
-    overrides.put("TotalRankCount", (long) rows.size());
-    overrides.put("PageIndex", rows.isEmpty() ? 0L : 1L);
-    overrides.put("PageCount", rows.isEmpty() ? 0L : 1L);
-    overrides.put("MaxPage", rows.isEmpty() ? 0L : 1L);
+    overrides.put("TotalCount", total);
+    overrides.put("TotalRankCount", total);
+    overrides.put("PageIndex", total == 0L ? 0L : 1L);
+    overrides.put("PageCount", total == 0L ? 0L : 1L);
+    overrides.put("MaxPage", total == 0L ? 0L : 1L);
     overrides.put("RankNumber", mine == null ? 0L : (long) mine.rank());
     overrides.put("Rank", mine == null ? 0L : (long) mine.rank());
-    overrides.put("TotalRank", (long) rows.size());
+    overrides.put("TotalRank", total);
     overrides.put("OidPlayer", mine == null ? 0L : (long) mine.characterId());
     overrides.put("PlayerId", mine == null ? "" : mine.playerName());
     overrides.put("PlayerName", mine == null ? "" : mine.playerName());
@@ -348,12 +374,61 @@ public final class RankingPersistenceService {
     overrides.put("OidPlayer", 0L);
   }
 
-  private static DpsRankEntry findDps(List<DpsRankEntry> rows, int characterId) {
-    for (DpsRankEntry row : rows) {
-      if (row.characterId() == characterId) {
-        return row;
+  private static DpsSelfRank findDpsRankAndTotal(
+      P12WaveStateDao dao, String stageGroupId, int characterId) {
+    if (dao == null) {
+      return new DpsSelfRank(null, 0L);
+    }
+    String stage = stageGroupId == null || stageGroupId.isBlank() ? "GLOBAL" : stageGroupId;
+    try (Connection conn = dao.database().open()) {
+      if (!PvpMatchService.hasTable(conn, "rank_dps_record")) {
+        return new DpsSelfRank(null, 0L);
+      }
+      long total = queryDpsTotal(conn, stage);
+      if (total == 0L || characterId <= 0) {
+        return new DpsSelfRank(null, total);
+      }
+      return new DpsSelfRank(querySelfDpsRank(conn, stage, characterId), total);
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Failed to query DPS self rank", failure);
+    }
+  }
+
+  private static long queryDpsTotal(Connection conn, String stage) throws SQLException {
+    String sql = "SELECT COUNT(*) FROM rank_dps_record "
+        + "WHERE stage_group_id=? AND season_key='CURRENT'";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, stage);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getLong(1) : 0L;
       }
     }
-    return null;
+  }
+
+  private static DpsRankEntry querySelfDpsRank(
+      Connection conn, String stage, int characterId) throws SQLException {
+    String sql = "SELECT r.player_name,r.class_type,r.level,r.stage_group_id,r.guild_name,"
+        + "r.dps,r.clear_time_ms,r.is_overcome,"
+        + "1+(SELECT COUNT(*) FROM rank_dps_record o "
+        + "WHERE o.stage_group_id=r.stage_group_id AND o.season_key='CURRENT' "
+        + "AND (o.dps>r.dps "
+        + "OR (o.dps=r.dps AND (CASE WHEN o.clear_time_ms>0 THEN o.clear_time_ms ELSE 999999999 END)"
+        + "<(CASE WHEN r.clear_time_ms>0 THEN r.clear_time_ms ELSE 999999999 END)) "
+        + "OR (o.dps=r.dps AND (CASE WHEN o.clear_time_ms>0 THEN o.clear_time_ms ELSE 999999999 END)"
+        + "=(CASE WHEN r.clear_time_ms>0 THEN r.clear_time_ms ELSE 999999999 END) "
+        + "AND o.character_id<r.character_id))) "
+        + "FROM rank_dps_record r WHERE r.stage_group_id=? AND r.season_key='CURRENT' AND r.character_id=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, stage);
+      ps.setInt(2, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          return null;
+        }
+        return new DpsRankEntry(rs.getInt(9), characterId, rs.getString(1), rs.getInt(2),
+            rs.getInt(3), rs.getString(4), rs.getString(5), rs.getLong(6), rs.getLong(7),
+            rs.getInt(8) != 0);
+      }
+    }
   }
 }

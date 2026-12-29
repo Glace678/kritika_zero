@@ -39,6 +39,7 @@ public final class PhaseEPvpRaidRegression {
       raidMemberReplayAndFinishOrder(dao);
       testRaidAuthStageContributionAndLifecycle(dao);
       testPopulatedLeaderboards(dao);
+      testRankingBoundsSeasonAndSelfRank(dao);
       testGuildExpeditionDiamondConservation(dao);
       testPartyMiniGameRealScoring(dao);
       testOpcodeCoverageCounts();
@@ -318,6 +319,67 @@ public final class PhaseEPvpRaidRegression {
         RankingPersistenceService.OP_STAGE_REQUEST_ARENA_RANK, ov);
     check(Long.valueOf(2L).equals(ov.get("RankNumber"))
         && Long.valueOf(80000L).equals(ov.get("AttackPowerForSecond")), "stage rank real");
+  }
+
+  private static void testRankingBoundsSeasonAndSelfRank(P12WaveStateDao dao) throws Exception {
+    testRankingBoundsAndAtomicUpsert(dao);
+    testRankingSeasonAndSelfRank(dao);
+  }
+
+  private static void testRankingBoundsAndAtomicUpsert(P12WaveStateDao dao) {
+    RankingPersistenceService.recordDps(dao, 9001, "MaxDps", 1, 60, "BOUNDS_TEST", "G", Long.MAX_VALUE, 1000L, false);
+    RankingPersistenceService.recordDps(dao, 9002, "ZeroDps", 1, 60, "BOUNDS_TEST", "G", 0L, 1000L, false);
+    RankingPersistenceService.recordDps(dao, 9003, "Slow", 1, 60, "BOUNDS_TEST", "G", 1000L, 86_400_001L, false);
+    RankingPersistenceService.recordDps(dao, 9004, "BadLvl", 1, 201, "BOUNDS_TEST", "G", 1000L, 1000L, false);
+    RankingPersistenceService.recordDps(dao, 9005, "BadCls", 101, 60, "BOUNDS_TEST", "G", 1000L, 1000L, false);
+    RankingPersistenceService.recordDps(dao, 9006, "BadStage", 1, 60, "BAD STAGE!", "G", 1000L, 1000L, false);
+    check(RankingPersistenceService.dpsLeaderboard(dao, "BOUNDS_TEST", 20).isEmpty(), "dps bounds rejected");
+    check(RankingPersistenceService.dpsLeaderboard(dao, "BAD STAGE!", 20).isEmpty(), "bad stage rejected");
+    RankingPersistenceService.recordCombatPower(dao, 9001, "MaxCp", 1, 60, "G", Long.MAX_VALUE);
+    RankingPersistenceService.recordCombatPower(dao, 9002, "ZeroCp", 1, 60, "G", 0L);
+    RankingPersistenceService.recordCombatPower(dao, 9003, "BadLvlCp", 1, 0, "G", 5000L);
+    check(RankingPersistenceService.combatPowerLeaderboard(dao, 20).size() == 2, "cp bounds rejected");
+
+    RankingPersistenceService.recordDps(dao, 310, "Hero", 2, 70, "ATOMIC_TEST", "G1", 90000L, 45000L, true);
+    RankingPersistenceService.recordDps(dao, 310, "HeroNew", 2, 71, "ATOMIC_TEST", "G2", 50000L, 12000L, false);
+    var atomic = RankingPersistenceService.dpsLeaderboard(dao, "ATOMIC_TEST", 10);
+    check(atomic.size() == 1 && atomic.get(0).dps() == 90000L && atomic.get(0).clearTimeMs() == 45000L
+        && atomic.get(0).overcome() && "HeroNew".equals(atomic.get(0).playerName()), "no cross-run mix");
+    RankingPersistenceService.recordDps(dao, 310, "HeroNew", 2, 71, "ATOMIC_TEST", "G2", 90000L, 30000L, false);
+    var faster = RankingPersistenceService.dpsLeaderboard(dao, "ATOMIC_TEST", 10);
+    check(faster.size() == 1 && faster.get(0).clearTimeMs() == 30000L && !faster.get(0).overcome(),
+        "same dps faster replaces atomically");
+    RankingPersistenceService.recordDps(dao, 310, "HeroNew", 2, 71, "ATOMIC_TEST", "G2", 90000L, 0L, true);
+    var keepPositive = RankingPersistenceService.dpsLeaderboard(dao, "ATOMIC_TEST", 10);
+    check(keepPositive.get(0).clearTimeMs() == 30000L && !keepPositive.get(0).overcome(),
+        "zero clear time does not overwrite positive");
+  }
+
+  private static void testRankingSeasonAndSelfRank(P12WaveStateDao dao) throws Exception {
+    try (Connection conn = dao.database().open(); Statement stmt = conn.createStatement()) {
+      stmt.execute("INSERT INTO rank_dps_record VALUES(310,'OldSeason',2,70,'ATOMIC_TEST','G1',95000,20000,1,'S0',1)");
+    }
+    var seasonFiltered = RankingPersistenceService.dpsLeaderboard(dao, "ATOMIC_TEST", 10);
+    check(seasonFiltered.size() == 1 && seasonFiltered.get(0).dps() == 90000L, "season filter excludes S0");
+
+    for (int i = 0; i < 102; i++) {
+      RankingPersistenceService.recordDps(dao, 6001 + i, "Ranker" + i, 1, 60, "GLOBAL", "G",
+          40000L - (i * 100L), 30000L, false);
+    }
+    long expectedDps = 40000L - (101 * 100L);
+    Map<String, Object> stageOv = new LinkedHashMap<>();
+    RankingPersistenceService.handleStageRank(dao, 6102, null,
+        RankingPersistenceService.OP_STAGE_REQUEST_ARENA_RANK, stageOv);
+    check(Long.valueOf(105L).equals(stageOv.get("RankNumber"))
+        && Boolean.TRUE.equals(stageOv.get("IsMyRank"))
+        && Long.valueOf(expectedDps).equals(stageOv.get("AttackPowerForSecond"))
+        && Long.valueOf(105L).equals(stageOv.get("TotalRankCount")), "stage rank 105 exact");
+    Map<String, Object> myDpsOv = new LinkedHashMap<>();
+    RankingPersistenceService.handlePacket(dao, 6102, null,
+        new Packet(RankingPersistenceService.OP_MY_DPS, new byte[0]), myDpsOv);
+    check(Long.valueOf(105L).equals(myDpsOv.get("RankNumber"))
+        && Long.valueOf(expectedDps).equals(myDpsOv.get("Dps"))
+        && Long.valueOf(105L).equals(myDpsOv.get("TotalCount")), "OP_MY_DPS rank 105 exact");
   }
 
   private static void testGuildExpeditionDiamondConservation(P12WaveStateDao dao) throws Exception {
