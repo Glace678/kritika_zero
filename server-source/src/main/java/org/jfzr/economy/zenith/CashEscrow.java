@@ -52,6 +52,14 @@ public record CashEscrow(long order, int seller, long gold, long dia) {
     journal.transfer(escrow(), player(seller), "GOLD", 0, gold, 0, nextGold);
   }
 
+  public static CashEscrow forfeitOrphan(
+      Connection connection, long order, int seller, long expectedGold) throws SQLException {
+    var quote = withdraw(connection, order, seller, expectedGold);
+    var journal = new UnifiedGameLedgerRepository(connection, 0x057A, "forfeit:" + quote.escrow());
+    journal.forfeitToOrphanEscrow(quote.escrow(), "GOLD", quote.gold());
+    return quote;
+  }
+
   public void match(Connection connection, int buyer, long[] buyerWallet, long[] sellerWallet)
       throws SQLException {
     var journal = new UnifiedGameLedgerRepository(connection, 0xCB21, "settle:" + escrow());

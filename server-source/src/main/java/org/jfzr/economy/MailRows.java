@@ -83,15 +83,38 @@ final class MailRows {
       String item,
       int count)
       throws SQLException {
+    return insertMailRow(connection, owner, title, content, gold, item, count, false);
+  }
+
+  static long insertSystemEscrowMail(
+      Connection connection,
+      long owner,
+      String title,
+      String content,
+      int gold,
+      String item,
+      int count)
+      throws SQLException {
+    return insertMailRow(connection, owner, title, content, gold, item, count, true);
+  }
+
+  private static long insertMailRow(
+      Connection connection,
+      long owner,
+      String title,
+      String content,
+      int gold,
+      String item,
+      int count,
+      boolean allowSoftDeletedRecipient)
+      throws SQLException {
     // Ordinary and system deliveries share negative milestones; original milestones are positive.
-    try (var statement =
-        connection.prepareStatement(
-            """
-            INSERT INTO track2_mail(owner,milestone,title,message,sent_at,gold,item,quantity)
-            SELECT id,(SELECT min(0,coalesce(min(milestone),0))-1 FROM track2_mail WHERE owner=?),
-                ?,?,unixepoch(),?,?,? FROM game_character WHERE id=? AND delete_at IS NULL
-            RETURNING id
-            """)) {
+    String recipientFilter = allowSoftDeletedRecipient ? "id=?" : "id=? AND delete_at IS NULL";
+    String sql =
+        "INSERT INTO track2_mail(owner,milestone,title,message,sent_at,gold,item,quantity) "
+            + "SELECT id,(SELECT min(0,coalesce(min(milestone),0))-1 FROM track2_mail WHERE owner=?),"
+            + "?,?,unixepoch(),?,?,? FROM game_character WHERE " + recipientFilter + " RETURNING id";
+    try (var statement = connection.prepareStatement(sql)) {
       statement.setLong(1, owner);
       statement.setString(2, title);
       statement.setString(3, content);
@@ -101,12 +124,43 @@ final class MailRows {
       statement.setLong(7, owner);
       try (var result = statement.executeQuery()) {
         if (!result.next()) {
-          throw new IllegalArgumentException("System mail recipient is not active");
+          String reason = allowSoftDeletedRecipient
+              ? "System mail recipient does not exist"
+              : "System mail recipient is not active";
+          throw new IllegalArgumentException(reason);
         }
-
         return result.getLong(1);
       }
     }
+  }
+
+  static boolean characterExists(Connection connection, long characterId) throws SQLException {
+    if (characterId <= 0L) {
+      return false;
+    }
+    try (PreparedStatement stmt =
+        connection.prepareStatement("SELECT 1 FROM game_character WHERE id=? LIMIT 1")) {
+      stmt.setLong(1, characterId);
+      try (ResultSet rows = stmt.executeQuery()) {
+        return rows.next();
+      }
+    }
+  }
+
+  static List<Message> loadUnclaimedMails(Connection connection, long owner) throws SQLException {
+    var out = new ArrayList<Message>();
+    String sql =
+        "SELECT id,title,message,sent_at,gold,item,quantity,is_read,claimed "
+            + "FROM track2_mail WHERE owner=? AND claimed=0 AND deleted=0 ORDER BY id ASC";
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      stmt.setLong(1, owner);
+      try (ResultSet rows = stmt.executeQuery()) {
+        while (rows.next()) {
+          out.add(message(rows));
+        }
+      }
+    }
+    return List.copyOf(out);
   }
 
   static void require(long owner, long id) {
@@ -180,6 +234,18 @@ final class MailRows {
       stmt.setLong(1, mailId);
       try (ResultSet rows = stmt.executeQuery()) {
         return rows.next() ? new long[] {rows.getLong(1), rows.getLong(2)} : new long[] {0L, 0L};
+      }
+    }
+  }
+
+  static long[] readMetaSenderAndCurrencies(Connection conn, long mailId) throws SQLException {
+    try (PreparedStatement stmt = conn.prepareStatement(
+        "SELECT sender_id,dia,quartz FROM mail_currency_meta WHERE mail_id=?")) {
+      stmt.setLong(1, mailId);
+      try (ResultSet rows = stmt.executeQuery()) {
+        return rows.next()
+            ? new long[] {rows.getLong(1), rows.getLong(2), rows.getLong(3)}
+            : new long[] {0L, 0L, 0L};
       }
     }
   }

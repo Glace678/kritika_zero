@@ -16,11 +16,16 @@ import org.jfzr.economy.zenith.OrdinaryMailJournal;
 import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 import org.jfzr.feature.FeatureDb;
 import static org.jfzr.economy.MailRows.adjustQuartz;
+import static org.jfzr.economy.MailRows.characterExists;
 import static org.jfzr.economy.MailRows.findRestoredRowId;
 import static org.jfzr.economy.MailRows.findRestoredSlot;
 import static org.jfzr.economy.MailRows.insertAttachment;
 import static org.jfzr.economy.MailRows.insertMail;
 import static org.jfzr.economy.MailRows.insertMailMeta;
+import static org.jfzr.economy.MailRows.insertSystemEscrowMail;
+import static org.jfzr.economy.MailRows.loadHeldAttachments;
+import static org.jfzr.economy.MailRows.loadUnclaimedMails;
+import static org.jfzr.economy.MailRows.readMetaSenderAndCurrencies;
 import static org.jfzr.economy.MailRows.receipt;
 import static org.jfzr.economy.MailService.DEFAULT_SENDER;
 import static org.jfzr.economy.MailService.ensureSchema;
@@ -91,6 +96,109 @@ final class MailEscrow {
       OrdinaryMailJournal.sent(conn, sender, recipient, mailId, (int) gold, goldAfter);
     }
     return new SendResult(mailId, goldAfter, diaAfter, quartzAfter);
+  }
+
+  static int returnUnclaimedForCharacter(Connection conn, long recipientId) throws SQLException {
+    if (recipientId <= 0L) {
+      throw new IllegalArgumentException("Invalid mail recipient: " + recipientId);
+    }
+    ensureSchema(conn);
+    List<Message> unclaimed = loadUnclaimedMails(conn, recipientId);
+    int liquidated = 0;
+    for (Message mail : unclaimed) {
+      liquidateSingleMail(conn, recipientId, mail);
+      liquidated++;
+    }
+    return liquidated;
+  }
+
+  private static void liquidateSingleMail(Connection conn, long recipientId, Message mail)
+      throws SQLException {
+    long[] meta = readMetaSenderAndCurrencies(conn, mail.id());
+    long senderId = meta[0];
+    long dia = meta[1];
+    long quartz = meta[2];
+    List<EscrowedItemSpec> heldItems = loadHeldAttachments(conn, mail.id());
+    String bookedEscrow = OrdinaryMailJournal.bookedEscrow(conn, recipientId, mail);
+    boolean hasAssets =
+        mail.gold() > 0 || dia > 0L || quartz > 0L || !heldItems.isEmpty() || mail.count() > 0;
+    boolean returnToSender = hasAssets && senderId > 0L && characterExists(conn, senderId);
+    if (!heldItems.isEmpty()) {
+      EconomyTransaction.change(
+          conn, "UPDATE mail_attachments SET state='RETURNED' WHERE mail_id=? AND state='HELD'",
+          mail.id());
+    }
+    if (returnToSender) {
+      deliverReturnedPlayerMail(conn, recipientId, senderId, mail, dia, quartz, heldItems);
+    } else {
+      for (EscrowedItemSpec spec : heldItems) {
+        EscrowMetadataSnapshot.discard(conn, spec.itemUid());
+      }
+    }
+    settleLiquidationJournal(conn, recipientId, mail, dia, bookedEscrow, returnToSender);
+    EconomyTransaction.change(
+        conn, "UPDATE track2_mail SET deleted=1 WHERE id=? AND owner=? AND deleted=0",
+        mail.id(), recipientId);
+  }
+
+  private static void deliverReturnedPlayerMail(
+      Connection conn,
+      long recipientId,
+      long senderId,
+      Message orig,
+      long dia,
+      long quartz,
+      List<EscrowedItemSpec> heldItems)
+      throws SQLException {
+    String sourceKey = "mail:return:" + recipientId + ":" + orig.id();
+    if (receipt(conn, senderId, sourceKey) != null) {
+      return;
+    }
+    String firstItem = heldItems.isEmpty() ? orig.item() : heldItems.getFirst().itemId();
+    int firstCount = heldItems.isEmpty() ? orig.count() : heldItems.getFirst().stackCount();
+    long returnMailId = insertSystemEscrowMail(
+        conn, senderId, "邮件退回：" + orig.title(),
+        "收件角色已清理，未领取的附件与货币已退回您的邮箱。",
+        orig.gold(), firstItem, firstCount);
+    insertMailMeta(conn, returnMailId, 0L, DEFAULT_SENDER, dia, quartz, "MAIL_RETURN");
+    for (EscrowedItemSpec spec : heldItems) {
+      insertAttachment(conn, returnMailId, spec);
+    }
+    EconomyTransaction.change(
+        conn,
+        "INSERT INTO p4_mail_delivery(owner,source_key,mail_id) VALUES(?,?,?)",
+        senderId, sourceKey, returnMailId);
+  }
+
+  private static void settleLiquidationJournal(
+      Connection conn,
+      long recipientId,
+      Message mail,
+      long dia,
+      String bookedEscrow,
+      boolean returnedToSender)
+      throws SQLException {
+    if (bookedEscrow != null) {
+      OrdinaryMailJournal.refunded(
+          conn, recipientId, mail.id(), "GOLD", mail.gold(),
+          "ordinary-mail:refund:" + recipientId + ":" + mail.id());
+      return;
+    }
+    if (returnedToSender || !UnifiedGameLedgerRepository.enabled()) {
+      return;
+    }
+    if (mail.gold() <= 0 && dia <= 0L) {
+      return;
+    }
+    String source = "escrow:mail:orphan:" + recipientId + ":" + mail.id();
+    var ledger = new UnifiedGameLedgerRepository(
+        conn, 0x3097, "orphan-mail:" + recipientId + ":" + mail.id());
+    if (mail.gold() > 0) {
+      ledger.forfeitToOrphanEscrow(source, "GOLD", mail.gold());
+    }
+    if (dia > 0L) {
+      ledger.forfeitToOrphanEscrow(source, "DIA", dia);
+    }
   }
 
   static void validateSendArgs(

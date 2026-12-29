@@ -28,6 +28,7 @@ import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.economy.EnchantService;
 import org.jfzr.economy.EconomyPacketRouter;
+import org.jfzr.economy.EscrowGuard;
 import org.jfzr.economy.MailService;
 import org.jfzr.economy.MailService.AttachmentSpec;
 import org.jfzr.economy.TradeModels;
@@ -95,6 +96,9 @@ public final class PhaseDEconomyRegression {
       testFullBagPartialStackTradeRefund(db);
       testFullBagEquipmentRefundToMail(db);
       testRecoveryIsolatesSingleCorruptSession(db);
+      testSoftDeletedFullWalletBidderAntiDosAndExpiredBidOrphan(db);
+      testUnclaimedMailCascadeProtectionAndReturnLiquidation(db);
+      testEscrowGuardCoverage(db);
     }
     testVanillaMailProtocolLoop();
     System.out.println("PASS PhaseDEconomyRegression checks=" + checks);
@@ -1635,5 +1639,197 @@ public final class PhaseDEconomyRegression {
     // Clean up corrupt test fixture rows.
     exec(db, "DELETE FROM trade_escrow_currency WHERE trade_id='" + bad.tradeId() + "'");
     exec(db, "DELETE FROM trade_sessions WHERE trade_id='" + bad.tradeId() + "'");
+  }
+
+  private static void testSoftDeletedFullWalletBidderAntiDosAndExpiredBidOrphan(Database db)
+      throws Exception {
+    Phase9Auction.installSchema(db);
+    exec(db, "INSERT OR REPLACE INTO game_character(id,name,gold,dia,level) VALUES "
+        + "(21,'Seller21',1000,100,60),(22,'BidderA22',5000,100,60),"
+        + "(23,'BidderB23',50000,100,60),(24,'OrphanBid24',5000,100,60)");
+    exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+        + "item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level) VALUES "
+        + "(21,2101,0,21001,0,'Equip_Blade_01',10,'RARE',95.0,1,0,0,5),"
+        + "(21,2102,1,21002,0,'Equip_Blade_01',10,'RARE',95.0,1,0,0,5),"
+        + "(21,2103,2,21003,0,'Equip_Blade_01',10,'RARE',95.0,1,0,0,5)");
+
+    // 1. Outbid and buyout against a full-wallet soft-deleted bidder.
+    var l1 = Phase9Auction.listItem(db, 21L, 0, 0, 1, 10_000L, 100L, 1, 50_000L);
+    Phase9Auction.placeBid(db, 22L, l1.listingId(), 500L, 50_010L);
+    exec(db, "UPDATE game_character SET gold=" + Integer.MAX_VALUE + ", delete_at='2026-01-01' WHERE id=22");
+    long sellerBefore = gold(db, 21L);
+    long bidderBBefore = gold(db, 23L);
+    var outbid = Phase9Auction.placeBid(db, 23L, l1.listingId(), 1000L, 50_020L);
+    check(outbid.currentBid() == 1000L && outbid.currentBidderId() == 23L,
+        "outbid succeeded against soft-deleted full-wallet bidder");
+    check(scalar(db, "SELECT count(*) FROM track2_mail WHERE owner=22 AND gold=500 AND claimed=0") == 1L,
+        "soft-deleted bidder received 500 gold refund mail on outbid");
+
+    var l2 = Phase9Auction.listItem(db, 21L, 0, 1, 1, 8000L, 200L, 1, 50_030L);
+    exec(db, "UPDATE game_character SET gold=5000, delete_at=NULL WHERE id=22");
+    Phase9Auction.placeBid(db, 22L, l2.listingId(), 300L, 50_040L);
+    exec(db, "UPDATE game_character SET gold=" + Integer.MAX_VALUE + ", delete_at='2026-01-01' WHERE id=22");
+    var sold = Phase9Auction.buyout(db, 23L, l2.listingId(), 50_050L);
+    check("SOLD".equals(sold.status()) && sold.refundedBidderId() == 22L && sold.refundedAmount() == 300L,
+        "buyout succeeded against soft-deleted full-wallet bidder");
+    check(scalar(db, "SELECT character_id FROM character_inventory WHERE item_serial=21002") == 23L,
+        "bought-out item moved to BidderB");
+    long mailGoldA = scalar(db, "SELECT coalesce(sum(gold),0) FROM track2_mail WHERE owner=22 AND claimed=0 AND deleted=0");
+    check(mailGoldA == 800L, "BidderA refund mails sum to 500 + 300");
+    long sellerDelta = gold(db, 21L) - sellerBefore;
+    long bidderBDelta = gold(db, 23L) - bidderBBefore;
+    check(bidderBDelta == -9000L && sellerDelta == sold.netProceeds()
+        && sellerDelta + sold.fee() == 8000L,
+        "buyout + outbid gold strictly conserved");
+
+    // 2. settleBidExpired closes auction_bids to EXPIRED and forfeits physically deleted bidder funds.
+    var l3 = Phase9Auction.listItem(db, 21L, 0, 2, 1, 0L, 100L, 1, 50_060L);
+    Phase9Auction.placeBid(db, 24L, l3.listingId(), 400L, 50_070L);
+    exec(db, "DELETE FROM game_character WHERE id=24");
+    long orphanBefore = tableExists(db, "economy_system_account")
+        ? scalar(db, "SELECT coalesce(sum(balance),0) FROM economy_system_account WHERE account='system:orphan_escrow' AND asset='GOLD'")
+        : 0L;
+    Phase9Auction.settleExpiredListings(db, 200_000L);
+    check("EXPIRED".equals(Phase9Auction.getListing(db, l3.listingId()).status()),
+        "l3 settled EXPIRED");
+    check(scalar(db, "SELECT count(*) FROM auction_bids WHERE listing_id=" + l3.listingId()
+        + " AND status='EXPIRED'") == 1L, "orphan bid marked EXPIRED");
+    check(scalar(db, "SELECT count(*) FROM auction_bids WHERE listing_id=" + l3.listingId()
+        + " AND status='ACTIVE'") == 0L, "no ACTIVE bid left after expiry");
+    long orphanAfter = scalar(db,
+        "SELECT coalesce(sum(balance),0) FROM economy_system_account WHERE account='system:orphan_escrow' AND asset='GOLD'");
+    check(orphanAfter - orphanBefore == 400L, "physically deleted bidder funds transferred to system:orphan_escrow");
+  }
+
+  private static void testUnclaimedMailCascadeProtectionAndReturnLiquidation(Database db)
+      throws Exception {
+    exec(db, "INSERT OR REPLACE INTO game_character(id,name,gold,dia,level) VALUES "
+        + "(25,'Sender25',10000,500,60),(26,'Recip26',2000,100,60)");
+    var mail = new MailService(db);
+    mail.creditQuartz(25L, 80L);
+    long uid = 25001L;
+    exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+        + "item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level,option_choice) "
+        + "VALUES(25,2501,0," + uid + ",0,'Equip_Blade_01',10,'RARE',92.5,1,0,0,7,'ATK+9')");
+    long origInvId = scalar(db, "SELECT id FROM character_inventory WHERE item_serial=" + uid);
+    exec(db, "INSERT INTO character_item_enchants(character_id,inventory_id,slot_index,enchant_id,"
+        + "scroll_item_id,grade,stat_key,increase_type,stat_value,relative_rate,market_product_id,applied_at) "
+        + "VALUES(25," + origInvId + ",0,'ENCH_DEL_1','SCROLL_DEL_1','RARE','ATK','PLUS',55.0,0.15,88,1700000999)");
+
+    var sent = mail.sendMail(25L, "Recip26", "CascadeGuardMail", "gold + enchanted item",
+        1500L, 50L, 25L, List.of(new AttachmentSpec(0, 0, 1)));
+    // Direct hard delete of recipient must be blocked by tr_track2_mail_protect_unclaimed.
+    boolean blocked = false;
+    try {
+      exec(db, "DELETE FROM game_character WHERE id=26");
+    } catch (Exception expected) {
+      blocked = expected.getMessage() != null
+          && expected.getMessage().contains("UNCLAIMED_ESCROW_MAIL_DELETE_BLOCKED");
+    }
+    check(blocked, "hard delete blocked by UNCLAIMED_ESCROW_MAIL_DELETE_BLOCKED trigger");
+    check(scalar(db, "SELECT count(*) FROM game_character WHERE id=26") == 1L,
+        "recipient character rolled back intact");
+    check(scalar(db, "SELECT count(*) FROM economy_escrow_enchants WHERE item_uid=" + uid) == 1L,
+        "escrow enchant snapshot intact after blocked delete");
+
+    // Explicit liquidation returns assets to sender, zeroes escrow:mail ledger, and allows delete.
+    int liquidated = TradeModels.runImmediate(
+        db, conn -> MailService.returnUnclaimedPlayerMailForCharacter(conn, 26L));
+    check(liquidated == 1, "liquidated 1 unclaimed mail for Recip26");
+    String escrowAcct = "escrow:mail:26:" + sent.mailId();
+    long escrowNet = scalar(db,
+        "SELECT coalesce(sum(CASE WHEN sink_account='" + escrowAcct + "' AND side=1 THEN delta_amount "
+            + "WHEN source_account='" + escrowAcct + "' AND side=-1 THEN delta_amount ELSE 0 END),0) "
+            + "FROM economy_double_entry_journal");
+    check(escrowNet == 0L, "escrow:mail ledger balance netted to zero after liquidation");
+
+    exec(db, "DELETE FROM game_character WHERE id=26");
+    check(scalar(db, "SELECT count(*) FROM game_character WHERE id=26") == 0L,
+        "recipient physical delete succeeds after explicit liquidation");
+
+    var returned = mail.listDetailed(25L);
+    check(returned.size() == 1 && returned.getFirst().message().gold() == 1500
+        && returned.getFirst().dia() == 50L && returned.getFirst().quartz() == 25L
+        && returned.getFirst().attachments().size() == 1,
+        "sender received returned mail with gold, dia, quartz, and attachment");
+    mail.claimDetailed(25L, returned.getFirst().message().id());
+    check(gold(db, 25L) == 10000L && scalar(db, "SELECT dia FROM game_character WHERE id=25") == 500L
+        && mail.getQuartz(25L) == 80L, "sender recovered all currencies");
+    long restoredInvId = scalar(db, "SELECT id FROM character_inventory WHERE character_id=25 AND item_serial=" + uid);
+    check(scalar(db, "SELECT count(*) FROM character_item_enchants WHERE inventory_id=" + restoredInvId
+        + " AND enchant_id='ENCH_DEL_1'") == 1L, "sender recovered enchant metadata");
+    check(scalar(db, "SELECT count(*) FROM economy_escrow_enchants WHERE item_uid=" + uid) == 0L,
+        "escrow enchant snapshot cleaned up after sender claim");
+  }
+
+  private static void testEscrowGuardCoverage(Database db) throws Exception {
+    exec(db, "INSERT OR REPLACE INTO game_character(id,name,gold,dia,level) VALUES "
+        + "(27,'Guard27',10000,500,60),(28,'Guard28',10000,500,60)");
+    exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+        + "item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level) "
+        + "VALUES(27,2701,0,27001,0,'Equip_Blade_01',10,'RARE',95.0,1,0,0,5)");
+    try (Connection conn = db.open()) {
+      check(!EscrowGuard.hasActiveEscrow(conn, 27L), "clean character has no active escrow");
+    }
+
+    // 1. Auction listing
+    var listing = Phase9Auction.listItem(db, 27L, 0, 0, 1, 5000L, 100L, 1, 60_000L);
+    try (Connection conn = db.open()) {
+      check(EscrowGuard.hasActiveEscrow(conn, 27L)
+          && EscrowGuard.listActiveEscrowSources(conn, 27L).contains("auction_listings"),
+          "EscrowGuard detects active auction listing");
+    }
+    Phase9Auction.cancelListing(db, 27L, listing.listingId(), 60_010L);
+    try (Connection conn = db.open()) {
+      check(!EscrowGuard.hasActiveEscrow(conn, 27L), "EscrowGuard clears after auction cancel");
+    }
+
+    // 2. Cash exchange order & economy_cash_escrow
+    var waveDao = new P12WaveStateDao(db);
+    long orderId = waveDao.insertCashExchangeOrder(27, 500L, 10.0f, "LISTED");
+    exec(db, "INSERT INTO economy_cash_escrow(order_id,seller,gold,dia) VALUES(" + orderId + ",27,500,50)");
+    try (Connection conn = db.open()) {
+      var sources = EscrowGuard.listActiveEscrowSources(conn, 27L);
+      check(EscrowGuard.hasActiveEscrow(conn, 27L)
+          && sources.contains("p12_cash_exchange_order") && sources.contains("economy_cash_escrow"),
+          "EscrowGuard detects cash exchange order and cash escrow");
+    }
+    exec(db, "DELETE FROM economy_cash_escrow WHERE order_id=" + orderId);
+    exec(db, "UPDATE p12_cash_exchange_order SET status='CANCELLED' WHERE order_id=" + orderId);
+    try (Connection conn = db.open()) {
+      check(!EscrowGuard.hasActiveEscrow(conn, 27L), "EscrowGuard clears after cash exchange cleanup");
+    }
+
+    // 3. Trade session
+    var tradeSvc = new TradeTransactionService(db);
+    var session = tradeSvc.beginOpenTrade(27L, 28L, "Guard28");
+    try (Connection conn = db.open()) {
+      check(EscrowGuard.hasActiveEscrow(conn, 27L)
+          && EscrowGuard.listActiveEscrowSources(conn, 27L).contains("trade_sessions"),
+          "EscrowGuard detects active trade session");
+    }
+    tradeSvc.cancelTrade(27L, session.tradeId());
+    try (Connection conn = db.open()) {
+      check(!EscrowGuard.hasActiveEscrow(conn, 27L), "EscrowGuard clears after trade cancel");
+    }
+
+    // 4. Unclaimed asset mail
+    var mailSvc = new MailService(db);
+    mailSvc.sendMail(28L, "Guard27", "GuardMail", "gold", 100L, 0L, 0L, List.of());
+    try (Connection conn = db.open()) {
+      check(EscrowGuard.hasActiveEscrow(conn, 27L)
+          && EscrowGuard.listActiveEscrowSources(conn, 27L).contains("track2_mail"),
+          "EscrowGuard detects unclaimed asset mail");
+    }
+    TradeModels.runImmediate(db, conn -> MailService.returnUnclaimedPlayerMailForCharacter(conn, 27L));
+    try (Connection conn = db.open()) {
+      check(!EscrowGuard.hasActiveEscrow(conn, 27L), "EscrowGuard clears after mail liquidation");
+    }
+  }
+
+  private static boolean tableExists(Database db, String table) throws Exception {
+    try (Connection conn = db.open()) {
+      return TradeModels.tableExists(conn, table);
+    }
   }
 }

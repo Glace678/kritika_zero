@@ -96,6 +96,12 @@ public final class UnifiedGameLedgerRepository {
     transfer(escrow, account, "DIA", 0, units, 0, total);
   }
 
+  public void forfeitToOrphanEscrow(String escrow, String asset, long units) throws SQLException {
+    String account = "system:orphan_escrow";
+    long total = scalar(connection, SYSTEM_BALANCE, account, asset, units);
+    transfer(escrow, account, asset, 0, units, 0, total);
+  }
+
   long split(long parent, int units) throws SQLException {
     if (txId > 0x0000FFFFFFFFFFFFL) {
       throw new BusinessRejectionException("Split UID space exhausted");

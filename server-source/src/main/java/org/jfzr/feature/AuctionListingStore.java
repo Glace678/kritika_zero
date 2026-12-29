@@ -42,7 +42,8 @@ final class AuctionListingStore {
               + "listing_id INTEGER NOT NULL REFERENCES auction_listings(listing_id),"
               + "bidder_id INTEGER NOT NULL, bid_amount INTEGER NOT NULL CHECK(bid_amount>0),"
               + "created_at INTEGER NOT NULL,"
-              + "status TEXT NOT NULL CHECK(status IN ('ACTIVE','OUTBID','WON','REFUNDED')))");
+              + "status TEXT NOT NULL CHECK(status IN ('ACTIVE','OUTBID','WON','REFUNDED','EXPIRED')))");
+      ensureAuctionBidsAllowsExpired(conn, stmt);
       stmt.execute(
           "CREATE TABLE IF NOT EXISTS auction_fee_ledger ("
               + "listing_id INTEGER PRIMARY KEY REFERENCES auction_listings(listing_id),"
@@ -150,6 +151,44 @@ final class AuctionListingStore {
         return rows.next();
       }
     }
+  }
+
+  static boolean characterExists(Connection conn, long characterId) throws SQLException {
+    if (characterId <= 0L) {
+      return false;
+    }
+    try (var query = conn.prepareStatement("SELECT 1 FROM game_character WHERE id=? LIMIT 1")) {
+      query.setLong(1, characterId);
+      try (var rows = query.executeQuery()) {
+        return rows.next();
+      }
+    }
+  }
+
+  private static void ensureAuctionBidsAllowsExpired(Connection conn, Statement stmt)
+      throws SQLException {
+    String ddl = null;
+    try (ResultSet rows = stmt.executeQuery(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='auction_bids'")) {
+      if (rows.next()) {
+        ddl = rows.getString(1);
+      }
+    }
+    if (ddl == null || ddl.contains("'EXPIRED'")) {
+      return;
+    }
+    stmt.execute(
+        "CREATE TABLE auction_bids_v2 ("
+            + "bid_id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            + "listing_id INTEGER NOT NULL REFERENCES auction_listings(listing_id),"
+            + "bidder_id INTEGER NOT NULL, bid_amount INTEGER NOT NULL CHECK(bid_amount>0),"
+            + "created_at INTEGER NOT NULL,"
+            + "status TEXT NOT NULL CHECK(status IN ('ACTIVE','OUTBID','WON','REFUNDED','EXPIRED')))");
+    stmt.execute(
+        "INSERT INTO auction_bids_v2(bid_id,listing_id,bidder_id,bid_amount,created_at,status) "
+            + "SELECT bid_id,listing_id,bidder_id,bid_amount,created_at,status FROM auction_bids");
+    stmt.execute("DROP TABLE auction_bids");
+    stmt.execute("ALTER TABLE auction_bids_v2 RENAME TO auction_bids");
   }
 
   static List<Listing> queryListings(Connection conn, String sql, String prefix, int limit)

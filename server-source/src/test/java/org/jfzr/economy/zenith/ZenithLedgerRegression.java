@@ -53,6 +53,7 @@ public final class ZenithLedgerRegression {
       trade(fx);
       fallbackTradabilityAndDiaLedger(fx);
       cash(fx);
+      cashOrphanSellerExpiry(fx);
       concurrentBuy(fx);
       saleAndFood(fx);
       auctions(fx);
@@ -357,6 +358,38 @@ public final class ZenithLedgerRegression {
     fx.check(fx.result(fx.alice, 0xBB33, ints(-3, 5, 24)) == 1, "negative registration");
     fx.check(fx.result(fx.alice, 0xBB33, ints(3, 0, 24)) == 1, "invalid zero quote");
     fx.wallet(1, 999940, 9922);
+  }
+
+  private static void cashOrphanSellerExpiry(LedgerFixture fx) throws Exception {
+    fx.exec("INSERT INTO game_character(id,name,account_id,gold,dia) VALUES(4,'OrphanSeller',104,50000,1000)");
+    var seller = new org.jfzr.session.Session("ledger-4", null, null);
+    seller.account("OrphanSeller");
+    seller.characterId(4);
+    seller.playerSerial(504);
+    var reply = fx.dispatch(seller, 0xBB33, ints(1200, 12, 24));
+    long orderId = ((Number) reply.get("CashExchangeSerial")).longValue();
+    fx.check(orderId > 0L, "orphan seller order created");
+    fx.check(fx.value("SELECT count(*) FROM economy_cash_escrow WHERE order_id=? AND seller=4 AND gold=1200", orderId)
+        == 1L, "cash escrow row created");
+    long orphanBefore = fx.value(
+        "SELECT coalesce(sum(balance),0) FROM economy_system_account WHERE account='system:orphan_escrow' AND asset='GOLD'");
+    fx.exec("DELETE FROM game_character WHERE id=4");
+    fx.exec("UPDATE p12_cash_exchange_meta SET expires_at=1 WHERE order_id=?", orderId);
+    fx.dispatch(fx.alice, org.jfzr.feature.P12EconomyService.OP_CASH_EXCHANGE_GOLD_LIST, new byte[0]);
+    fx.check(fx.value("SELECT count(*) FROM p12_cash_exchange_order WHERE order_id=? AND status='EXPIRED'", orderId)
+        == 1L, "orphan cash exchange order marked EXPIRED");
+    fx.check(fx.value("SELECT count(*) FROM economy_cash_escrow WHERE order_id=?", orderId) == 0L,
+        "economy_cash_escrow orphan row removed");
+    String escrowAcct = "exchange:" + orderId;
+    long escrowNet = fx.value("""
+        SELECT coalesce(sum(CASE WHEN sink_account=? AND side=1 THEN delta_amount
+          WHEN source_account=? AND side=-1 THEN delta_amount ELSE 0 END),0)
+        FROM economy_double_entry_journal
+        """, escrowAcct, escrowAcct);
+    fx.check(escrowNet == 0L, "exchange:<orderId> ledger position netted to zero");
+    long orphanAfter = fx.value(
+        "SELECT coalesce(sum(balance),0) FROM economy_system_account WHERE account='system:orphan_escrow' AND asset='GOLD'");
+    fx.check(orphanAfter - orphanBefore == 1200L, "system:orphan_escrow credited with 1200 gold");
   }
 
   private static void concurrentBuy(LedgerFixture fx) throws Exception {

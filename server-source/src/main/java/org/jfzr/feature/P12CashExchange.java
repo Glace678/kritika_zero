@@ -432,15 +432,19 @@ final class P12CashExchange {
             }
             if (TradeModels.tableExists(connection, "game_character")
                 && TradeModels.tableExists(connection, "economy_cash_escrow")
-                && StockLedgerRows.hasStockCharacter(connection, candidate.sellerId())
                 && candidate.remainingGold() > 0L) {
-              var quote =
-                  CashEscrow.withdraw(
-                      connection, candidate.orderId(), candidate.sellerId(), candidate.remainingGold());
-              long nextGold =
-                  StockLedgerRows.adjustCharacterWallet(
-                      connection, candidate.sellerId(), candidate.remainingGold(), 0L)[0];
-              quote.cancel(connection, nextGold);
+              if (StockLedgerRows.hasStockCharacter(connection, candidate.sellerId())) {
+                var quote =
+                    CashEscrow.withdraw(
+                        connection, candidate.orderId(), candidate.sellerId(), candidate.remainingGold());
+                long nextGold =
+                    StockLedgerRows.adjustCharacterWallet(
+                        connection, candidate.sellerId(), candidate.remainingGold(), 0L)[0];
+                quote.cancel(connection, nextGold);
+              } else {
+                CashEscrow.forfeitOrphan(
+                    connection, candidate.orderId(), candidate.sellerId(), candidate.remainingGold());
+              }
             }
             markMetaTerminalInTx(connection, candidate.orderId(), "EXPIRED", nowMillis);
             return true;

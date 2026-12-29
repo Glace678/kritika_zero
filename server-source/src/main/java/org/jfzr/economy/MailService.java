@@ -17,6 +17,7 @@ import static org.jfzr.economy.MailEscrow.executeSend;
 import static org.jfzr.economy.MailEscrow.grantLegacyItem;
 import static org.jfzr.economy.MailEscrow.recordClaimJournals;
 import static org.jfzr.economy.MailEscrow.restoreEscrowedItems;
+import static org.jfzr.economy.MailEscrow.returnUnclaimedForCharacter;
 import static org.jfzr.economy.MailEscrow.validateSendArgs;
 import static org.jfzr.economy.MailMilestones.ensure;
 import static org.jfzr.economy.MailMilestones.matchesMilestone;
@@ -27,6 +28,7 @@ import static org.jfzr.economy.MailRows.getAny;
 import static org.jfzr.economy.MailRows.insertAttachment;
 import static org.jfzr.economy.MailRows.insertMail;
 import static org.jfzr.economy.MailRows.insertMailMeta;
+import static org.jfzr.economy.MailRows.insertSystemEscrowMail;
 import static org.jfzr.economy.MailRows.loadDetail;
 import static org.jfzr.economy.MailRows.loadHeldAttachments;
 import static org.jfzr.economy.MailRows.message;
@@ -114,6 +116,18 @@ public final class MailService {
           "CREATE TABLE IF NOT EXISTS character_currency_balance ("
               + "character_id INTEGER NOT NULL, asset TEXT NOT NULL,"
               + "balance INTEGER NOT NULL CHECK(balance>=0), PRIMARY KEY(character_id,asset))");
+      if (TradeModels.tableExists(conn, "track2_mail")) {
+        stmt.execute(
+            "CREATE TRIGGER IF NOT EXISTS tr_track2_mail_protect_unclaimed "
+                + "BEFORE DELETE ON track2_mail "
+                + "WHEN OLD.claimed = 0 AND OLD.deleted = 0 AND ("
+                + "OLD.gold > 0 "
+                + "OR EXISTS (SELECT 1 FROM mail_currency_meta m WHERE m.mail_id = OLD.id "
+                + "AND (m.dia > 0 OR m.quartz > 0)) "
+                + "OR EXISTS (SELECT 1 FROM mail_attachments a WHERE a.mail_id = OLD.id "
+                + "AND a.state = 'HELD')) "
+                + "BEGIN SELECT RAISE(ABORT, 'UNCLAIMED_ESCROW_MAIL_DELETE_BLOCKED'); END");
+      }
     }
   }
 
@@ -320,7 +334,10 @@ public final class MailService {
     String safeKind = mailKind == null || mailKind.isBlank() ? "SYSTEM" : mailKind;
     String itemId = item == null ? "" : item.itemId();
     int count = item == null ? 0 : item.stackCount();
-    long mailId = insertMail(connection, owner, title, content, gold, itemId, count);
+    boolean escrowRefund = "AUCTION".equals(safeKind) || "CASH_EXCHANGE".equals(safeKind);
+    long mailId = escrowRefund
+        ? insertSystemEscrowMail(connection, owner, title, content, gold, itemId, count)
+        : insertMail(connection, owner, title, content, gold, itemId, count);
     insertMailMeta(connection, mailId, 0L, safeSender, dia, quartz, safeKind);
     if (item != null) {
       insertAttachment(connection, mailId, item);
@@ -337,6 +354,11 @@ public final class MailService {
       int gold, long dia, long quartz, String senderName, String mailKind) throws SQLException {
     return deliverEscrowedItem(
         connection, owner, sourceKey, title, content, gold, dia, quartz, senderName, mailKind, null);
+  }
+
+  public static int returnUnclaimedPlayerMailForCharacter(
+      Connection connection, long recipientId) throws SQLException {
+    return returnUnclaimedForCharacter(connection, recipientId);
   }
 
   public void remove(long owner, long id) throws Exception {

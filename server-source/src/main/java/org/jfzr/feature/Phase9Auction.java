@@ -13,6 +13,7 @@ import org.jfzr.data.Database;
 import org.jfzr.economy.MailService;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.economy.TradeModels.EscrowedItemSpec;
+import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -422,6 +423,9 @@ public final class Phase9Auction {
         listing.listingId()) != 1) {
       return SingleOutcome.NONE;
     }
+    exec(conn, "UPDATE auction_bids SET status='EXPIRED' WHERE listing_id=? AND status='ACTIVE'",
+        listing.listingId());
+    settleExpiredBidReservation(conn, listing);
     if (sellerActive) {
       EscrowedItemSpec spec = loadListingSpec(conn, listing.listingId());
       MailService.deliverEscrowedItem(
@@ -436,6 +440,26 @@ public final class Phase9Auction {
         listing.listingId(), listing.sellerId(), listing.currentBidderId(),
         listing.itemUid(), listing.currentBid());
     return SingleOutcome.NONE;
+  }
+
+  private static void settleExpiredBidReservation(Connection conn, Expiring listing)
+      throws SQLException {
+    if (listing.currentBid() <= 0L) {
+      return;
+    }
+    if (characterExists(conn, listing.currentBidderId())) {
+      MailService.deliverCurrencyMail(
+          conn, listing.currentBidderId(), "auction:bid-expire-refund:" + listing.listingId(),
+          "拍卖流拍竞价退回", "拍卖因竞拍方状态异常流拍，已退回您的竞价金币。",
+          Math.toIntExact(listing.currentBid()), 0L, 0L, AUCTION_SENDER, "AUCTION");
+      return;
+    }
+    if (UnifiedGameLedgerRepository.enabled()) {
+      var ledger = new UnifiedGameLedgerRepository(
+          conn, 0x057B, "auction:orphan-bid:" + listing.listingId());
+      ledger.forfeitToOrphanEscrow(
+          "escrow:auction:bid:" + listing.listingId(), "GOLD", listing.currentBid());
+    }
   }
 
   private static SingleOutcome settleWonExpired(
