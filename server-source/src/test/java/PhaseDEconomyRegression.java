@@ -15,6 +15,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.RewardInventory;
+import org.jfzr.economy.EnchantService;
 import org.jfzr.economy.MailService;
 import org.jfzr.economy.MailService.AttachmentSpec;
 import org.jfzr.economy.TradeTransactionService;
@@ -57,6 +58,7 @@ public final class PhaseDEconomyRegression {
       testCrossPlayerMailAndFullBagRollback(db);
       testAuctionFullCategoriesAndAccounting(db);
       testAuctionExpiryViaMail(db);
+      testEscrowEnchantAndPityPreservation(db);
     }
     System.out.println("PASS PhaseDEconomyRegression checks=" + checks);
   }
@@ -435,5 +437,179 @@ public final class PhaseDEconomyRegression {
     mail.claimDetailed(3L, carolMails.getFirst().message().id());
     check(scalar(db, "SELECT gold FROM game_character WHERE id=3") == c3 - 200L, "Carol paid winning bid");
     check(scalar(db, "SELECT stack_count FROM character_inventory WHERE character_id=3 AND item_id='Material_Ore_01'") == 2L, "Carol received won stack");
+  }
+
+  private static void testEscrowEnchantAndPityPreservation(Database db) throws Exception {
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      EnchantService.ensureSchema(conn);
+      st.execute("CREATE TABLE IF NOT EXISTS solo_enhance_blessing("
+          + "instance_id INTEGER PRIMARY KEY REFERENCES character_inventory(id) ON DELETE CASCADE,"
+          + "character_id INTEGER NOT NULL, misses INTEGER NOT NULL CHECK(misses BETWEEN 0 AND 10))");
+      st.execute("CREATE TABLE IF NOT EXISTS economy_enhance_pity("
+          + "instance_id INTEGER PRIMARY KEY REFERENCES character_inventory(id) ON DELETE CASCADE,"
+          + "item_uid INTEGER NOT NULL UNIQUE, level INTEGER NOT NULL CHECK(level BETWEEN 0 AND 20),"
+          + "misses INTEGER NOT NULL CHECK(misses BETWEEN 0 AND 100)) STRICT");
+    }
+    long uid = 3001L;
+    int aliceSlot = freeEquipSlot(db, 1L);
+    exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+        + "item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level,option_choice) "
+        + "VALUES(1," + (300 + aliceSlot) + "," + aliceSlot + "," + uid
+        + ",0,'Equip_Blade_01',10,'RARE',92.5,1,0,0,7,'CRIT+5')");
+    long origInvId = scalar(db, "SELECT id FROM character_inventory WHERE item_serial=" + uid);
+    exec(db, "INSERT INTO character_item_enchants(character_id,inventory_id,slot_index,enchant_id,"
+        + "scroll_item_id,grade,stat_key,increase_type,stat_value,relative_rate,market_product_id,applied_at) "
+        + "VALUES(1," + origInvId + ",0,'ENCH_ATK_7','SCROLL_ATK_7','RARE','ATK','PLUS',42.5,0.125,77,1700000123)");
+    exec(db, "INSERT INTO solo_enhance_blessing(instance_id,character_id,misses) VALUES(" + origInvId + ",1,4)");
+    exec(db, "INSERT INTO economy_enhance_pity(instance_id,item_uid,level,misses) VALUES("
+        + origInvId + "," + uid + ",7,4)");
+
+    // 1. Mail channel: send -> snapshot check -> full-bag rollback -> claim -> assert restoration.
+    var mail = new MailService(db);
+    var sent = mail.sendMail(1L, "Bob", "EnchantedBlade", "With enchant & pity", 0L, 0L, 0L,
+        List.of(new AttachmentSpec(0, aliceSlot, 1)));
+    assertSnapshotHeld(db, uid, "mail escrow");
+    for (int slot = 0; slot < 32; slot++) {
+      if (scalar(db, "SELECT count(*) FROM character_inventory WHERE character_id=2 AND tab=0 AND equipped=0 AND slot_index=" + slot) == 0L) {
+        exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+            + "item_id,item_row_id,grade,durability,stack_count,equipped,tab) "
+            + "VALUES(2," + (950 + slot) + "," + slot + "," + (9500 + slot)
+            + ",0,'Equip_Blade_01',10,'RARE',100.0,1,0,0)");
+      }
+    }
+    expectFail(() -> mail.claimDetailed(2L, sent.mailId()), "full bag mail claim rolls back with snapshot intact");
+    assertSnapshotHeld(db, uid, "mail full-bag rollback");
+    exec(db, "DELETE FROM character_inventory WHERE character_id=2 AND item_serial>=9500 AND slot_index="
+        + scalar(db, "SELECT max(slot_index) FROM character_inventory WHERE character_id=2 AND item_serial>=9500"));
+    mail.claimDetailed(2L, sent.mailId());
+    long bobInvId = assertEquipmentPreserved(db, uid, 2L, origInvId, "mail claim");
+    exec(db, "DELETE FROM character_inventory WHERE character_id=2 AND item_serial>=9500");
+
+    // 2. Trade channel: cancel return + double-confirm settlement with conservation checks.
+    var trade = new TradeTransactionService(db);
+    long goldBeforeTrade = totalGold(db);
+    int bobSlot = (int) scalar(db, "SELECT slot_index FROM character_inventory WHERE id=" + bobInvId);
+    var cancelSession = trade.beginOpenTrade(2L, 1L, "Alice");
+    trade.putItem(2L, cancelSession.tradeId(), 0, bobSlot, 1, uid);
+    assertSnapshotHeld(db, uid, "trade cancel escrow");
+    trade.cancelTrade(2L, cancelSession.tradeId());
+    long bobReturnedId = assertEquipmentPreserved(db, uid, 2L, bobInvId, "trade cancel return");
+    check(totalGold(db) == goldBeforeTrade, "trade cancel gold conserved");
+
+    int bobSlot2 = (int) scalar(db, "SELECT slot_index FROM character_inventory WHERE id=" + bobReturnedId);
+    var settleSession = trade.beginOpenTrade(2L, 1L, "Alice");
+    trade.putItem(2L, settleSession.tradeId(), 0, bobSlot2, 1, uid);
+    trade.putCurrency(2L, settleSession.tradeId(), "GOLD", 100L);
+    trade.putCurrency(1L, settleSession.tradeId(), "GOLD", 50L);
+    assertSnapshotHeld(db, uid, "trade settle escrow");
+    trade.firstConfirm(2L, settleSession.tradeId());
+    trade.secondConfirmAndSettle(1L, settleSession.tradeId());
+    long aliceInvId = assertEquipmentPreserved(db, uid, 1L, bobReturnedId, "trade settle");
+    check(totalGold(db) == goldBeforeTrade, "trade settle gold conserved");
+
+    // 3. Auction channel: cancel return + buyout settlement with fee & conservation checks.
+    int aliceSlot2 = (int) scalar(db, "SELECT slot_index FROM character_inventory WHERE id=" + aliceInvId);
+    var cancelListing = Phase9Auction.listItem(db, 1L, 0, aliceSlot2, 1, 1000L, 0L, 1, 2000L);
+    assertSnapshotHeld(db, uid, "auction cancel escrow");
+    Phase9Auction.cancelListing(db, 1L, cancelListing.listingId(), 2010L);
+    long aliceReturnedId = assertEquipmentPreserved(db, uid, 1L, aliceInvId, "auction cancel return");
+
+    long goldBeforeAuction = totalGold(db);
+    int aliceSlot3 = (int) scalar(db, "SELECT slot_index FROM character_inventory WHERE id=" + aliceReturnedId);
+    var buyListing = Phase9Auction.listItem(db, 1L, 0, aliceSlot3, 1, 1000L, 0L, 1, 2020L);
+    assertSnapshotHeld(db, uid, "auction buyout escrow");
+    var sold = Phase9Auction.buyout(db, 3L, buyListing.listingId(), 2030L);
+    long carolInvId = assertEquipmentPreserved(db, uid, 3L, aliceReturnedId, "auction buyout");
+    check(totalGold(db) + sold.fee() == goldBeforeAuction, "auction buyout gold+fee conserved");
+
+    // 4. Guardrails: existing snapshot UID collision rejected; partial stack split creates no snapshot.
+    exec(db, "INSERT INTO economy_escrow_pity(item_uid,old_misses,ledger_level,ledger_misses) VALUES("
+        + uid + ",1,1,1)");
+    int carolSlot = (int) scalar(db, "SELECT slot_index FROM character_inventory WHERE id=" + carolInvId);
+    expectFail(() -> Phase9Auction.listItem(db, 3L, 0, carolSlot, 1, 1000L, 0L, 1, 2040L),
+        "duplicate escrow snapshot UID rejected");
+    exec(db, "DELETE FROM economy_escrow_pity WHERE item_uid=" + uid);
+    check(scalar(db, "SELECT id FROM character_inventory WHERE item_serial=" + uid) == carolInvId,
+        "collision rollback keeps original inventory row");
+    check(scalar(db, "SELECT count(*) FROM character_item_enchants WHERE inventory_id=" + carolInvId) == 1L,
+        "collision rollback keeps enchant");
+    check(scalar(db, "SELECT misses FROM solo_enhance_blessing WHERE instance_id=" + carolInvId) == 4L,
+        "collision rollback keeps solo pity");
+    check(scalar(db, "SELECT misses FROM economy_enhance_pity WHERE instance_id=" + carolInvId) == 4L,
+        "collision rollback keeps ledger pity");
+
+    // Partial stack split on Alice's remaining Material_Ore_01 stack (count < held) must not touch snapshots.
+    int matSlot = (int) scalar(db, "SELECT slot_index FROM character_inventory WHERE character_id=1 AND tab=3 AND item_id='Material_Ore_01'");
+    var splitList = Phase9Auction.listItem(db, 1L, 3, matSlot, 1, 200L, 0L, 1, 2050L);
+    check(scalar(db, "SELECT count(*) FROM economy_escrow_enchants") == 0L
+        && scalar(db, "SELECT count(*) FROM economy_escrow_pity") == 0L,
+        "partial stack split leaves escrow metadata snapshots empty");
+    Phase9Auction.cancelListing(db, 1L, splitList.listingId(), 2060L);
+  }
+
+  private static int freeEquipSlot(Database db, long characterId) throws Exception {
+    for (int slot = 0; slot < 32; slot++) {
+      if (scalar(db, "SELECT count(*) FROM character_inventory WHERE character_id=" + characterId
+          + " AND tab=0 AND equipped=0 AND slot_index=" + slot) == 0L) {
+        return slot;
+      }
+    }
+    throw new AssertionError("No free equipment slot for character " + characterId);
+  }
+
+  private static long totalGold(Database db) throws Exception {
+    return scalar(db, "SELECT SUM(gold) FROM game_character");
+  }
+
+  private static void assertSnapshotHeld(Database db, long uid, String phase) throws Exception {
+    check(scalar(db, "SELECT count(*) FROM character_inventory WHERE item_serial=" + uid) == 0L,
+        phase + ": item removed from inventory");
+    check(scalar(db, "SELECT count(*) FROM economy_escrow_enchants WHERE item_uid=" + uid) == 1L,
+        phase + ": enchant snapshot held");
+    check(scalar(db, "SELECT count(*) FROM economy_escrow_pity WHERE item_uid=" + uid
+        + " AND old_misses=4 AND ledger_level=7 AND ledger_misses=4") == 1L,
+        phase + ": pity snapshot held");
+    check(scalar(db, "SELECT count(*) FROM character_item_enchants") == 0L,
+        phase + ": no orphan enchants in main table");
+    check(scalar(db, "SELECT count(*) FROM solo_enhance_blessing") == 0L,
+        phase + ": solo pity cascaded on extract");
+    check(scalar(db, "SELECT count(*) FROM economy_enhance_pity") == 0L,
+        phase + ": ledger pity cascaded on extract");
+  }
+
+  private static long assertEquipmentPreserved(
+      Database db, long uid, long expectedOwner, long previousInvId, String phase) throws Exception {
+    long newInvId = scalar(db, "SELECT id FROM character_inventory WHERE item_serial=" + uid);
+    check(newInvId > 0L && newInvId != previousInvId, phase + ": new inventory row id assigned");
+    check(scalar(db, "SELECT count(*) FROM character_inventory WHERE item_serial=" + uid) == 1L,
+        phase + ": item UID unique");
+    check(scalar(db, "SELECT character_id FROM character_inventory WHERE id=" + newInvId) == expectedOwner,
+        phase + ": owner updated");
+    check(scalar(db, "SELECT count(*) FROM character_item_enchants WHERE inventory_id=" + newInvId
+        + " AND character_id=" + expectedOwner
+        + " AND slot_index=0 AND enchant_id='ENCH_ATK_7' AND scroll_item_id='SCROLL_ATK_7'"
+        + " AND grade='RARE' AND stat_key='ATK' AND increase_type='PLUS'"
+        + " AND stat_value=42.5 AND relative_rate=0.125 AND market_product_id=77 AND applied_at=1700000123") == 1L,
+        phase + ": enchant restored identically");
+    check(scalar(db, "SELECT count(*) FROM character_item_enchants e "
+        + "LEFT JOIN character_inventory i ON i.id=e.inventory_id WHERE i.id IS NULL") == 0L,
+        phase + ": zero orphaned enchants");
+    check(scalar(db, "SELECT count(*) FROM character_item_enchants") == 1L,
+        phase + ": total enchant count conserved");
+    check(scalar(db, "SELECT count(*) FROM solo_enhance_blessing WHERE instance_id=" + newInvId
+        + " AND character_id=" + expectedOwner + " AND misses=4") == 1L,
+        phase + ": solo_enhance_blessing restored");
+    check(scalar(db, "SELECT count(*) FROM solo_enhance_blessing") == 1L,
+        phase + ": total solo_enhance_blessing conserved");
+    check(scalar(db, "SELECT count(*) FROM economy_enhance_pity WHERE instance_id=" + newInvId
+        + " AND item_uid=" + uid + " AND level=7 AND misses=4") == 1L,
+        phase + ": economy_enhance_pity restored");
+    check(scalar(db, "SELECT count(*) FROM economy_enhance_pity") == 1L,
+        phase + ": total economy_enhance_pity conserved");
+    check(scalar(db, "SELECT count(*) FROM economy_escrow_enchants WHERE item_uid=" + uid) == 0L,
+        phase + ": enchant snapshot cleared");
+    check(scalar(db, "SELECT count(*) FROM economy_escrow_pity WHERE item_uid=" + uid) == 0L,
+        phase + ": pity snapshot cleared");
+    return newInvId;
   }
 }

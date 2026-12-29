@@ -215,7 +215,8 @@ public final class TradeModels {
         "INSERT INTO character_inventory("
             + "character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,"
             + "grade,durability,stack_count,equipped,tab,enhance_level,option_choice) "
-            + "VALUES(?,?,?,?,?,?,?,?,?,?,0,?,?,?)";
+            + "VALUES(?,?,?,?,?,?,?,?,?,?,0,?,?,?) RETURNING id";
+    long newRowId;
     try (PreparedStatement stmt = connection.prepareStatement(sql)) {
       stmt.setLong(1, ownerId);
       stmt.setInt(2, SlotKey.of(slot));
@@ -230,10 +231,14 @@ public final class TradeModels {
       stmt.setInt(11, item.tab());
       stmt.setInt(12, item.enhanceLevel());
       stmt.setString(13, item.optionChoice());
-      if (stmt.executeUpdate() != 1) {
-        throw new SQLException("Failed to restore escrowed item");
+      try (ResultSet rows = stmt.executeQuery()) {
+        if (!rows.next()) {
+          throw new SQLException("Failed to restore escrowed item");
+        }
+        newRowId = rows.getLong(1);
       }
     }
+    EscrowMetadataSnapshot.restore(connection, ownerId, newRowId, item.itemUid());
   }
 
   public static EscrowedItemSpec extractItemForEscrow(
@@ -262,6 +267,9 @@ public final class TradeModels {
       throw new IllegalArgumentException("Insufficient stack count");
     }
     long escrowUid = count == row.held() ? uid : allocateSplitUid(connection);
+    if (count == row.held()) {
+      EscrowMetadataSnapshot.capture(connection, ownerId, row.rowId(), escrowUid);
+    }
     deductInventoryRow(connection, ownerId, row.rowId(), row.held(), count);
     return new EscrowedItemSpec(
         escrowUid, uid, row.itemId(), row.itemRowId(), row.grade(),
