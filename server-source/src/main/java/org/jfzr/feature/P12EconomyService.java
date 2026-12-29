@@ -18,14 +18,19 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.WeakHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12ContentCatalogDao;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
+import org.jfzr.protocol.OpcodeHash;
+import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
+import org.jfzr.protocol.PacketWriter;
+import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.session.Session;
 
 public final class P12EconomyService {
@@ -67,6 +72,11 @@ public final class P12EconomyService {
 
   private static final int MAX_BET_TICKETS_PER_ROUND = 10;
   private static final long MAX_BET_STAKE = 10_000_000L;
+  public static final int LUCKY_RANK_ENTRY_TYPE16 = OpcodeHash.hash16("Apple::LuckyNumbersRankInfo");
+  public static final int LUCKY_LANTERN_RANK_ENTRY_TYPE16 = OpcodeHash.hash16("Apple::LuckyLanternRankInfo");
+
+  private static final String LUCKY_LEDGER_SINK = "sink:lucky";
+  private static final AtomicLong LUCKY_LEDGER_SEQ = new AtomicLong();
   private static final SecureRandom LUCKY_RNG = new SecureRandom();
   private static final Map<Database, Boolean> BETTING_SCHEMA_READY =
       Collections.synchronizedMap(new WeakHashMap<>());
@@ -612,6 +622,7 @@ public final class P12EconomyService {
       overrides.put("Result", cfg == null ? 1 : 0);
       overrides.put("_luckyRankCount", ranks.size());
       overrides.put("_luckyRankEntries", ranks);
+      overrides.put(lantern ? "LuckyLanternRanks" : "LuckyNumbersRanks", encodeLuckyRankPayload(ranks, lantern));
       return true;
     }
     return stateDao.runAtomic(true, connection -> {
@@ -715,12 +726,14 @@ public final class P12EconomyService {
       throw new BusinessRejectionException("Character table unavailable");
     }
     var fee = new P12EntitlementTransactions.EntitlementOffer("lucky_draw", cfg.drawCostGold(), false);
-    P12EntitlementTransactions.deductCurrency(connection, 0L, characterId, fee);
+    long goldAfter = P12EntitlementTransactions.deductCurrency(connection, 0L, characterId, fee);
     long span = cfg.maxNumber() - cfg.minNumber() + 1L;
     long drawn = cfg.minNumber() + Math.floorMod(LUCKY_RNG.nextLong(), span);
     String prefix = opcode == OP_LUCKY_DRAW ? "DRAW:" : "LANTERN:";
     insertLuckyRowInTx(connection, characterId, cfg.roundId(), prefix + drawn);
     int draws = P12EntitlementTransactions.incrementProgressionInTx(connection, characterId, "lucky_draw_count", 1);
+    recordLuckyGoldConsumeInTx(
+        connection, characterId, opcode, cfg.roundId(), "draw", draws, cfg.drawCostGold(), goldAfter);
     overrides.put("LuckyCount", (long) draws);
     overrides.put("Number", drawn);
     return true;
@@ -736,16 +749,24 @@ public final class P12EconomyService {
     int rerolls = 0;
     if (!fixed) {
       var fee = new P12EntitlementTransactions.EntitlementOffer("lucky_reroll", cfg.drawCostGold(), false);
-      P12EntitlementTransactions.deductCurrency(connection, 0L, characterId, fee);
+      long goldAfter = P12EntitlementTransactions.deductCurrency(connection, 0L, characterId, fee);
       rerolls = P12EntitlementTransactions.incrementProgressionInTx(connection, characterId, "lucky_reroll_count", 1);
+      recordLuckyGoldConsumeInTx(
+          connection, characterId, opcode, cfg.roundId(), "reroll", rerolls, cfg.drawCostGold(), goldAfter);
     } else {
+      if (isAffixBoardFixedInTx(connection, characterId)) {
+        throw new BusinessRejectionException("Affix board already fixed");
+      }
       boolean lanternLock = cfg.fixCostGold() > 0L || packet.bodyLength() >= 4
           || hasLuckyBoardRow(connection, characterId, cfg.roundId(), "LANTERN:%");
       if (lanternLock) {
         long lockCost = cfg.fixCostGold() > 0L ? cfg.fixCostGold() : cfg.drawCostGold();
         var fee = new P12EntitlementTransactions.EntitlementOffer("lucky_fix_affix", lockCost, false);
-        P12EntitlementTransactions.deductCurrency(connection, 0L, characterId, fee);
-        P12EntitlementTransactions.incrementProgressionInTx(connection, characterId, "lucky_affix_lock_count", 1);
+        long goldAfter = P12EntitlementTransactions.deductCurrency(connection, 0L, characterId, fee);
+        int locks = P12EntitlementTransactions.incrementProgressionInTx(
+            connection, characterId, "lucky_affix_lock_count", 1);
+        recordLuckyGoldConsumeInTx(
+            connection, characterId, opcode, cfg.roundId(), "fix", locks, lockCost, goldAfter);
       }
     }
     long now = System.currentTimeMillis();
@@ -763,6 +784,55 @@ public final class P12EconomyService {
     overrides.put("RerollCount", (long) rerolls);
     overrides.put("Type", 1L);
     return true;
+  }
+
+  private static boolean isAffixBoardFixedInTx(Connection connection, int characterId) throws SQLException {
+    if (!TradeModels.tableExists(connection, "p12_progression_state")) {
+      return false;
+    }
+    String sql = "SELECT level_value, state_value FROM p12_progression_state"
+        + " WHERE character_id = ? AND state_key = 'affix_board_fixed' LIMIT 1";
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      stmt.setInt(1, characterId);
+      try (ResultSet rows = stmt.executeQuery()) {
+        if (!rows.next()) {
+          return false;
+        }
+        return rows.getInt(1) != 0 || "true".equalsIgnoreCase(rows.getString(2));
+      }
+    }
+  }
+
+  private static void recordLuckyGoldConsumeInTx(
+      Connection connection, int characterId, int opcode, int roundId, String action,
+      int seqCount, long amount, long goldAfter) throws SQLException {
+    if (amount <= 0L || !UnifiedGameLedgerRepository.enabled()) {
+      return;
+    }
+    String requestKey = "lucky:" + action + ":" + characterId + ":" + roundId + ":"
+        + seqCount + ":" + LUCKY_LEDGER_SEQ.incrementAndGet();
+    var ledger = new UnifiedGameLedgerRepository(connection, opcode, requestKey);
+    ledger.consume(characterId, LUCKY_LEDGER_SINK, "GOLD", 0L, amount, goldAfter);
+  }
+
+  private static ContainerPayload encodeLuckyRankPayload(List<LuckyRankEntry> ranks, boolean lantern) {
+    if (ranks.isEmpty()) {
+      return ContainerPayload.arrayOf(List.of(), 0);
+    }
+    int elemType16 = lantern ? LUCKY_LANTERN_RANK_ENTRY_TYPE16 : LUCKY_RANK_ENTRY_TYPE16;
+    List<byte[]> items = new ArrayList<>(ranks.size());
+    for (LuckyRankEntry entry : ranks) {
+      String name = entry.characterName() == null ? "" : entry.characterName();
+      byte[] encoded = new PacketWriter()
+          .u32(entry.rank())
+          .u64(entry.characterId())
+          .bytes(RoleListBuilder.wstr(name))
+          .u32(entry.drawCount())
+          .u32(entry.bestNumber())
+          .toByteArray();
+      items.add(encoded);
+    }
+    return ContainerPayload.arrayOf(items, elemType16);
   }
 
   private static void insertLuckyRowInTx(

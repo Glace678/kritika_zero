@@ -1,0 +1,290 @@
+// 【模块职责】验证幸运数字/灯笼锁词条幂等防重扣、复式账本入账与线上榜单数组真实编解码闭环。
+// 【上游入口与下游输出】经 P12WaveRouter 分发 0x244C/0x42CB/0xC15E/0xCD42/0x59DC/0xCA27 并校验钱包、账本与 S2C 字节流。
+// 【线程模型与不变量】单测独占隔离临时 SQLite 库，校验重复锁零扣费、复式借贷平衡与协议榜单非空零残留字节。
+// 【安全修改指南】以 java -ea LoopG11LuckyClosureRegression 运行，不得修改正式玩家存档或原版经济费率。
+
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import org.jfzr.data.Database;
+import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.feature.P12EconomyService;
+import org.jfzr.feature.P12WaveRouter;
+import org.jfzr.protocol.P12BinaryWireCodec;
+import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketReader;
+import org.jfzr.protocol.PacketWriter;
+import org.jfzr.session.Session;
+
+public final class LoopG11LuckyClosureRegression {
+  private static final int TAG_LUCKY_NUMBERS_RANKS = 10855;
+  private static final int TAG_LUCKY_LANTERN_RANKS = 19627;
+  private static int assertions;
+
+  private LoopG11LuckyClosureRegression() {}
+
+  private record WireRankRow(int rank, long characterId, String name, int drawCount, long bestNumber) {}
+
+  private record WireRankReply(boolean syncUi, List<WireRankRow> rows) {}
+
+  private static void check(boolean cond, String label) {
+    assertions++;
+    if (!cond) {
+      throw new AssertionError("LoopG11LuckyClosureRegression failed: " + label);
+    }
+  }
+
+  private static Session makeSession(int charId, long accountId, String name) {
+    Session s = new Session("lucky-closure-" + charId, null, null);
+    s.characterId(charId);
+    s.accountId(accountId);
+    s.playerSerial(charId * 10);
+    s.account(name);
+    return s;
+  }
+
+  private static void exec(Database db, String sql) throws Exception {
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute(sql);
+    }
+  }
+
+  private static long queryLong(Database db, String sql, Object... args) throws Exception {
+    try (Connection conn = db.open(); PreparedStatement ps = conn.prepareStatement(sql)) {
+      for (int i = 0; i < args.length; i++) {
+        ps.setObject(i + 1, args[i]);
+      }
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getLong(1) : 0L;
+      }
+    }
+  }
+
+  private static Packet dispatchPacket(Database db, Session actor, int opcode, byte[] body) {
+    List<Packet> sink = new ArrayList<>();
+    boolean handled = P12WaveRouter.dispatch(db, actor, new Packet(opcode, body), sink::add);
+    check(handled, "route handled op=0x" + Integer.toHexString(opcode));
+    check(sink.size() == 1, "single reply emitted for op=0x" + Integer.toHexString(opcode));
+    P12BinaryWireCodec.RouteSchema schema = P12BinaryWireCodec.route(opcode);
+    check(sink.get(0).opcode() == schema.s2cOpcode(), "S2C opcode matches schema for op=0x" + Integer.toHexString(opcode));
+    return sink.get(0);
+  }
+
+  private static Map<String, Object> dispatchDecoded(Database db, Session actor, int opcode, byte[] body) {
+    Packet reply = dispatchPacket(db, actor, opcode, body);
+    return P12BinaryWireCodec.decodeReply(P12BinaryWireCodec.route(opcode), reply.body());
+  }
+
+  private static WireRankReply decodeRankWireReply(Packet reply, boolean lantern) {
+    PacketReader reader = new PacketReader(reply.body());
+    int syncRaw = reader.u8();
+    check(syncRaw == 0 || syncRaw == 1, "SyncUI valid bool byte");
+    boolean syncUi = syncRaw == 1;
+    int expectedFieldTag = lantern ? TAG_LUCKY_LANTERN_RANKS : TAG_LUCKY_NUMBERS_RANKS;
+    int expectedElemType = lantern
+        ? P12EconomyService.LUCKY_LANTERN_RANK_ENTRY_TYPE16
+        : P12EconomyService.LUCKY_RANK_ENTRY_TYPE16;
+    check(reader.u16() == expectedFieldTag, "rank array field tag matches schema");
+    check(reader.u16() == P12BinaryWireCodec.ARRAY_TYPE_TAG, "rank array container type tag");
+    int count = (int) reader.u32();
+    List<WireRankRow> rows = new ArrayList<>(count);
+    for (int i = 0; i < count; i++) {
+      check(reader.u16() == P12BinaryWireCodec.itemTag16(i), "rank item tag " + i);
+      check(reader.u16() == expectedElemType, "rank item type16 " + i);
+      int rank = (int) reader.u32();
+      long charId = reader.u64();
+      String name = readWstr(reader);
+      int drawCount = (int) reader.u32();
+      long bestNumber = reader.u32();
+      rows.add(new WireRankRow(rank, charId, name, drawCount, bestNumber));
+    }
+    check(reader.remaining() == 0, "rank reply has 0 unread wire bytes");
+    return new WireRankReply(syncUi, rows);
+  }
+
+  private static String readWstr(PacketReader reader) {
+    int codeUnits = reader.u16();
+    check(codeUnits >= 1 && codeUnits * 2 <= reader.remaining(), "valid wstr length");
+    byte[] raw = reader.bytes(codeUnits * 2);
+    check(raw[raw.length - 1] == 0 && raw[raw.length - 2] == 0, "null-terminated wstr");
+    return new String(raw, 0, raw.length - 2, StandardCharsets.UTF_16LE);
+  }
+
+  private static void seedSchema(Database db) throws Exception {
+    exec(db, "CREATE TABLE account(id INTEGER PRIMARY KEY, login TEXT UNIQUE,"
+        + " cash_point INTEGER NOT NULL DEFAULT 0, banned INTEGER NOT NULL DEFAULT 0)");
+    exec(db, "CREATE TABLE game_character(id INTEGER PRIMARY KEY, account_id INTEGER,"
+        + " name TEXT, gold INTEGER NOT NULL DEFAULT 0, dia INTEGER NOT NULL DEFAULT 0,"
+        + " delete_at TEXT, updated_at TEXT)");
+    exec(db, "CREATE TABLE p12_lucky_config(round_id INTEGER PRIMARY KEY,"
+        + " min_number INTEGER, max_number INTEGER, draw_cost_gold INTEGER,"
+        + " fix_cost_gold INTEGER, active INTEGER)");
+    exec(db, "INSERT INTO account VALUES(1,'Alice',1000,0),(2,'Bob',1000,0)");
+    exec(db, "INSERT INTO game_character VALUES"
+        + "(101,1,'Alice',48940,0,NULL,'now'),"
+        + "(102,2,'Bob',20000,0,NULL,'now')");
+  }
+
+  private static void verifyJournalBalanced(Database db, long expectedTxCount, long expectedGoldConsumed)
+      throws Exception {
+    check(queryLong(db, "SELECT COUNT(*) FROM economy_ledger_tx") == expectedTxCount,
+        "economy_ledger_tx count == " + expectedTxCount);
+    check(queryLong(db, "SELECT COUNT(DISTINCT request_key) FROM economy_ledger_tx WHERE request_key IS NOT NULL")
+        == expectedTxCount, "all ledger request_key values non-null and unique");
+    check(queryLong(db, "SELECT COUNT(*) FROM economy_double_entry_journal") == expectedTxCount * 2L,
+        "double-entry journal has 2 rows per tx");
+    check(queryLong(db, "SELECT COUNT(*) FROM (SELECT tx_id,pair_no FROM economy_double_entry_journal"
+        + " GROUP BY tx_id,pair_no HAVING count(*)<>2 OR sum(delta_amount)<>0)") == 0L,
+        "double-entry journal strictly balanced");
+    check(queryLong(db, "SELECT balance FROM economy_system_account"
+        + " WHERE account='system:sink:lucky' AND asset='GOLD'") == expectedGoldConsumed,
+        "system:sink:lucky GOLD balance == " + expectedGoldConsumed);
+  }
+
+  public static void main(String[] args) throws Exception {
+    Path tempDir = Files.createTempDirectory("loop-g11-lucky-closure-");
+    Path dbPath = tempDir.resolve("lucky.db");
+    try {
+      Database db = new Database(dbPath.toString());
+      seedSchema(db);
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      Session alice = makeSession(101, 1L, "Alice");
+      Session bob = makeSession(102, 2L, "Bob");
+
+      // 0. Unconfigured rank query still decodes cleanly with empty array via decodeReply
+      Map<String, Object> emptyNumRank = dispatchDecoded(db, alice, P12EconomyService.OP_LUCKY_RANK_INFO, new byte[0]);
+      check(Boolean.FALSE.equals(emptyNumRank.get("SyncUI"))
+          && Long.valueOf(0L).equals(emptyNumRank.get("LuckyNumbersRanks")),
+          "unconfigured 0x59DC decodes with SyncUI=false and empty array");
+      Map<String, Object> emptyLanRank = dispatchDecoded(db, alice, P12EconomyService.OP_LUCKY_LANTERN_RANK, new byte[0]);
+      check(Boolean.FALSE.equals(emptyLanRank.get("SyncUI"))
+          && Long.valueOf(0L).equals(emptyLanRank.get("LuckyLanternRanks")),
+          "unconfigured 0xCA27 decodes with SyncUI=false and empty array");
+
+      // Configure active round: draw=100 gold, fix=200 gold
+      exec(db, "INSERT INTO p12_lucky_config VALUES(30, 1, 100, 100, 200, 1)");
+
+      // 1. Normal draw (0x244C) + Lantern draw (0x42CB) deduct gold and record double-entry journal
+      Map<String, Object> draw1 = dispatchDecoded(db, alice, P12EconomyService.OP_LUCKY_DRAW, new byte[0]);
+      check(((Number) draw1.get("Result")).intValue() == 0, "0x244C normal draw succeeds");
+      check(queryLong(db, "SELECT gold FROM game_character WHERE id=101") == 48840L,
+          "0x244C deducted 100 gold");
+      verifyJournalBalanced(db, 1L, 100L);
+
+      Map<String, Object> lantern1 = dispatchDecoded(db, alice, P12EconomyService.OP_LUCKY_DRAW_LANTERN, new byte[0]);
+      check(((Number) lantern1.get("Result")).intValue() == 0, "0x42CB lantern draw succeeds");
+      check(queryLong(db, "SELECT gold FROM game_character WHERE id=101") == 48740L,
+          "0x42CB deducted 100 gold");
+      verifyJournalBalanced(db, 2L, 200L);
+
+      // 2. First affix lock (0xC15E) deducts 200 gold, sets affix_board_fixed=true, records ledger
+      Map<String, Object> fix1 = dispatchDecoded(db, alice, P12EconomyService.OP_LUCKY_FIX_AFFIX,
+          new PacketWriter().u32(1).toByteArray());
+      check(((Number) fix1.get("Result")).intValue() == 0, "1st 0xC15E lock succeeds");
+      check(Boolean.TRUE.equals(fix1.get("IsFixed")), "1st 0xC15E sets IsFixed=true");
+      check(queryLong(db, "SELECT gold FROM game_character WHERE id=101") == 48540L,
+          "1st 0xC15E deducted 200 gold");
+      check(queryLong(db, "SELECT level_value FROM p12_progression_state"
+          + " WHERE character_id=101 AND state_key='lucky_affix_lock_count'") == 1L,
+          "lucky_affix_lock_count == 1 after 1st lock");
+      verifyJournalBalanced(db, 3L, 400L);
+
+      // 3. Second consecutive affix lock (0xC15E) rejected with Result=1, 0 gold deducted, 0 ledger delta
+      Map<String, Object> fix2 = dispatchDecoded(db, alice, P12EconomyService.OP_LUCKY_FIX_AFFIX,
+          new PacketWriter().u32(1).toByteArray());
+      check(((Number) fix2.get("Result")).intValue() == 1, "duplicate 0xC15E rejected with Result=1");
+      check(queryLong(db, "SELECT gold FROM game_character WHERE id=101") == 48540L,
+          "duplicate 0xC15E deducts 0 gold");
+      check(queryLong(db, "SELECT level_value FROM p12_progression_state"
+          + " WHERE character_id=101 AND state_key='lucky_affix_lock_count'") == 1L,
+          "duplicate 0xC15E does not increment lock count");
+      verifyJournalBalanced(db, 3L, 400L);
+
+      // 4. Reroll (0xCD42) deducts 100 gold, records ledger, unlocks board -> subsequent lock succeeds
+      Map<String, Object> reroll = dispatchDecoded(db, alice, P12EconomyService.OP_LUCKY_REROLL_AFFIX, new byte[0]);
+      check(((Number) reroll.get("Result")).intValue() == 0, "0xCD42 reroll succeeds");
+      check(Boolean.FALSE.equals(reroll.get("IsFixed")), "0xCD42 unlocks affix board");
+      check(((Number) reroll.get("RerollCount")).longValue() == 1L, "0xCD42 increments RerollCount");
+      check(queryLong(db, "SELECT gold FROM game_character WHERE id=101") == 48440L,
+          "0xCD42 deducted 100 gold");
+      verifyJournalBalanced(db, 4L, 500L);
+
+      Map<String, Object> fixAfterReroll = dispatchDecoded(db, alice, P12EconomyService.OP_LUCKY_FIX_AFFIX,
+          new PacketWriter().u32(1).toByteArray());
+      check(((Number) fixAfterReroll.get("Result")).intValue() == 0, "0xC15E succeeds after reroll unlock");
+      check(queryLong(db, "SELECT gold FROM game_character WHERE id=101") == 48240L,
+          "0xC15E after reroll deducted 200 gold");
+      check(queryLong(db, "SELECT level_value FROM p12_progression_state"
+          + " WHERE character_id=101 AND state_key='lucky_affix_lock_count'") == 2L,
+          "lucky_affix_lock_count == 2 after second valid lock");
+      verifyJournalBalanced(db, 5L, 700L);
+
+      // Duplicate lock again still rejected
+      Map<String, Object> fixDupAgain = dispatchDecoded(db, alice, P12EconomyService.OP_LUCKY_FIX_AFFIX,
+          new PacketWriter().u32(1).toByteArray());
+      check(((Number) fixDupAgain.get("Result")).intValue() == 1, "re-locked duplicate 0xC15E rejected");
+      check(queryLong(db, "SELECT gold FROM game_character WHERE id=101") == 48240L,
+          "re-locked duplicate 0xC15E deducts 0 gold");
+      verifyJournalBalanced(db, 5L, 700L);
+
+      // 5. Bob also draws normal + lantern, then verify real wire rank arrays for 0x59DC and 0xCA27
+      dispatchDecoded(db, bob, P12EconomyService.OP_LUCKY_DRAW, new byte[0]);
+      dispatchDecoded(db, bob, P12EconomyService.OP_LUCKY_DRAW_LANTERN, new byte[0]);
+      verifyJournalBalanced(db, 7L, 900L);
+
+      List<P12EconomyService.LuckyRankEntry> dbNumRanks = P12EconomyService.loadLuckyLeaderboard(dao, false, 20);
+      List<P12EconomyService.LuckyRankEntry> dbLanRanks = P12EconomyService.loadLuckyLeaderboard(dao, true, 20);
+      check(dbNumRanks.size() == 2, "DB normal draw leaderboard has 2 players");
+      check(dbLanRanks.size() == 2, "DB lantern leaderboard has 2 players");
+
+      Packet numRankPacket = dispatchPacket(db, alice, P12EconomyService.OP_LUCKY_RANK_INFO, new byte[0]);
+      WireRankReply numWire = decodeRankWireReply(numRankPacket, false);
+      check(numWire.syncUi(), "0x59DC SyncUI is true");
+      check(numWire.rows().size() == dbNumRanks.size(), "0x59DC LuckyNumbersRanks wire count matches DB");
+      for (int i = 0; i < dbNumRanks.size(); i++) {
+        P12EconomyService.LuckyRankEntry expected = dbNumRanks.get(i);
+        WireRankRow actual = numWire.rows().get(i);
+        check(actual.rank() == expected.rank()
+            && actual.characterId() == expected.characterId()
+            && expected.characterName().equals(actual.name())
+            && actual.drawCount() == expected.drawCount()
+            && actual.bestNumber() == expected.bestNumber(),
+            "0x59DC wire row " + i + " matches DB entry");
+      }
+
+      Packet lanRankPacket = dispatchPacket(db, alice, P12EconomyService.OP_LUCKY_LANTERN_RANK, new byte[0]);
+      WireRankReply lanWire = decodeRankWireReply(lanRankPacket, true);
+      check(lanWire.syncUi(), "0xCA27 SyncUI is true");
+      check(lanWire.rows().size() == dbLanRanks.size(), "0xCA27 LuckyLanternRanks wire count matches DB");
+      for (int i = 0; i < dbLanRanks.size(); i++) {
+        P12EconomyService.LuckyRankEntry expected = dbLanRanks.get(i);
+        WireRankRow actual = lanWire.rows().get(i);
+        check(actual.rank() == expected.rank()
+            && actual.characterId() == expected.characterId()
+            && expected.characterName().equals(actual.name())
+            && actual.drawCount() == expected.drawCount()
+            && actual.bestNumber() == expected.bestNumber(),
+            "0xCA27 wire row " + i + " matches DB entry");
+      }
+
+      // Verify every single journal row has valid opcode and source/sink accounts
+      check(queryLong(db, "SELECT COUNT(*) FROM economy_double_entry_journal"
+          + " WHERE asset_type='GOLD' AND sink_account='system:sink:lucky'"
+          + " AND reason_opcode IN (9292,17099,49502,52546)") == 14L,
+          "all 14 journal sides recorded with expected lucky opcodes and system:sink:lucky");
+
+      System.out.println("{\"loopG11LuckyClosureAssertions\":" + assertions + ",\"status\":\"PASS\"}");
+    } finally {
+      try (var walk = Files.walk(tempDir)) {
+        walk.sorted((a, b) -> b.compareTo(a)).forEach(p -> p.toFile().delete());
+      }
+    }
+  }
+}
