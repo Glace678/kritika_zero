@@ -66,6 +66,16 @@ public final class P12EventSessionService {
 
   private P12EventSessionService() {}
 
+  public static byte[] loadCustomHudOffset(P12WaveStateDao stateDao, int characterId) {
+    return P12SessionPreferenceStore.loadRawPayload(
+        stateDao, characterId, OP_UPDATE_CUSTOM_HUD_OFFSET);
+  }
+
+  public static byte[] loadPlayerOption(P12WaveStateDao stateDao, int characterId) {
+    return P12SessionPreferenceStore.loadRawPayload(
+        stateDao, characterId, OP_UPDATE_PLAYER_OPTION);
+  }
+
   public static void handleWave5(
       P12WaveStateDao stateDao,
       int characterId,
@@ -161,8 +171,7 @@ public final class P12EventSessionService {
       return;
     }
     if (opcode == OP_UPDATE_CUSTOM_HUD_OFFSET || opcode == OP_UPDATE_PLAYER_OPTION) {
-      stateDao.putPreference(
-          characterId, "session_pref_" + Integer.toHexString(opcode), "SAVED");
+      P12SessionPreferenceStore.saveRawPayload(stateDao, characterId, opcode, packet.body());
       return;
     }
     if (opcode == OP_LOGOFF || opcode == OP_REFRESH_LICENSE) {
@@ -257,8 +266,9 @@ public final class P12EventSessionService {
       return handleEventBingo(stateDao, characterId, opcode, packet.body(), overrides);
     }
     if (opcode == OP_EVENT_FATIGUE) {
-      overrides.put("IsActive", true);
-      stateDao.incrementEventProgress(characterId, "fatigue_event_checks", 1);
+      boolean active =
+          P12EventConfigStore.isEventActive(stateDao, P12EventConfigStore.EVENT_KEY_FATIGUE);
+      overrides.put("IsActive", active);
       return true;
     }
     return false;

@@ -1,0 +1,59 @@
+/* 【模块职责】无损持久化并读回 0xDEDD(HUD偏移) 与 0x5C9F(玩家选项) 的原始二进制载荷。
+ * 【上游入口与下游输出】供 P12EventSessionService 读写 p12_player_preferences 中的 session_pref_* 键。
+ * 【线程模型与不变量】空载荷拒绝覆盖已有有效配置；Base64 前缀隔离历史 "SAVED" 占位符，解码异常不崩溃。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】变更编解码前缀或键名后运行 P12SessionPrefsAndMiscEventRegression。
+ */
+
+package org.jfzr.feature;
+
+import java.util.Base64;
+import org.jfzr.data.dao.P12WaveStateDao;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+/** Lossless raw-payload persistence helper for SessionSystem preference opcodes. */
+public final class P12SessionPreferenceStore {
+  private static final Logger log = LoggerFactory.getLogger(P12SessionPreferenceStore.class);
+  private static final String PREFIX_BASE64 = "b64:";
+
+  private P12SessionPreferenceStore() {}
+
+  public static String preferenceKey(int opcode) {
+    return "session_pref_" + Integer.toHexString(opcode);
+  }
+
+  /**
+   * Persists a non-empty raw payload as Base64. Empty or null payloads are rejected without
+   * overwriting previously saved preferences.
+   */
+  public static boolean saveRawPayload(
+      P12WaveStateDao stateDao, int characterId, int opcode, byte[] payload) {
+    if (stateDao == null || characterId <= 0 || payload == null || payload.length == 0) {
+      return false;
+    }
+    String encoded = PREFIX_BASE64 + Base64.getEncoder().encodeToString(payload);
+    stateDao.putPreference(characterId, preferenceKey(opcode), encoded);
+    return true;
+  }
+
+  /** Loads the previously persisted raw payload bytes, or an empty array if absent or invalid. */
+  public static byte[] loadRawPayload(P12WaveStateDao stateDao, int characterId, int opcode) {
+    if (stateDao == null || characterId <= 0) {
+      return new byte[0];
+    }
+    String stored = stateDao.getPreference(characterId, preferenceKey(opcode), "");
+    if (stored == null || !stored.startsWith(PREFIX_BASE64)) {
+      return new byte[0];
+    }
+    String base64 = stored.substring(PREFIX_BASE64.length());
+    if (base64.isEmpty()) {
+      return new byte[0];
+    }
+    try {
+      return Base64.getDecoder().decode(base64);
+    } catch (IllegalArgumentException malformed) {
+      log.warn("Ignoring malformed session preference payload for key={}", preferenceKey(opcode));
+      return new byte[0];
+    }
+  }
+}
