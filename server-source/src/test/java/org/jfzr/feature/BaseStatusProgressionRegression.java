@@ -40,6 +40,7 @@ public final class BaseStatusProgressionRegression {
         verifyOverrideClosedLoopAndConflictGuard(db, session, resourceRoot);
         verifyChangeCooldownAndWhitelist(db, session);
         verifyNonOwnerAndMalformedRejected(db, session);
+        verifyNonEquipmentEquippedAndExpiredRejected(db, session);
         verifyMissingXmlFailClosed(db, session, tempRoot.resolve("EmptyResource"));
         P12WaveRouter.shutdownBatchEngine(db);
       }
@@ -87,14 +88,9 @@ public final class BaseStatusProgressionRegression {
         "Must never write kind='BASE'");
     check(queryLong(db, "SELECT COUNT(*) FROM equipment_instance_status WHERE instance_id = 5001 AND kind = 'STATUS' AND source = 'P12_BASE_STATUS' AND status_key = 'STR'") == 1L,
         "Must persist resolved final value as kind='STATUS' source='P12_BASE_STATUS'");
-    check(queryRevision(db, CHAR_ID) > revBefore, "GearRevisionSchema trigger must bump p3_status_revision");
 
-    EquipmentDao equipmentDao = new EquipmentDao(db, resourceRoot.toString());
-    EquipmentSnapshot snapshot = equipmentDao.snapshot(CHAR_ID);
-    check(snapshot.items().size() == 1, "Snapshot must load 1 equipped weapon without IllegalStateException");
-    Float strVal = snapshot.items().get(0).status().get("STR");
-    check(strVal != null && Math.abs(strVal - 15.0f) < 0.001f,
-        "Snapshot must reflect updated STR=15.0, got " + strVal);
+    verifyEquippedSnapshot(db, resourceRoot, "STR", 15.0f, null);
+    check(queryRevision(db, CHAR_ID) > revBefore, "GearRevisionSchema trigger must bump p3_status_revision on equip");
 
     Map<String, Object> r2 =
         dispatchDecode(db, session, P12InventoryTransformService.OP_INCREASE_BASE_STATUS, increaseBody(0, 0));
@@ -128,13 +124,7 @@ public final class BaseStatusProgressionRegression {
     check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id = 5004") == 1L,
         "0x3161 must consume 1 override stone");
 
-    EquipmentDao equipmentDao = new EquipmentDao(db, resourceRoot.toString());
-    EquipmentSnapshot snapshot = equipmentDao.snapshot(CHAR_ID);
-    Float intVal = snapshot.items().get(0).status().get("INT");
-    check(intVal != null && Math.abs(intVal - 40.0f) < 0.001f,
-        "Snapshot must reflect overridden INT=40.0, got " + intVal);
-    check(snapshot.items().get(0).status().get("STR") == null,
-        "Old P12_BASE_STATUS STR entry must be cleaned on override");
+    verifyEquippedSnapshot(db, resourceRoot, "INT", 40.0f, "STR");
 
     exec(
         db,
@@ -200,6 +190,88 @@ public final class BaseStatusProgressionRegression {
     check(asInt(emptyInc.get("Result")) != 0, "Empty 0x3028 must reject safely");
     check(asInt(truncOvr.get("Result")) != 0, "Truncated 0x3161 must reject safely");
     check(asInt(emptyChg.get("Result")) != 0, "Empty 0xEF6B must reject safely");
+  }
+
+  private static void verifyNonEquipmentEquippedAndExpiredRejected(Database db, Session session)
+      throws Exception {
+    exec(db, "UPDATE game_character SET gold = 50000 WHERE id = " + CHAR_ID);
+    exec(db, "UPDATE character_inventory SET stack_count = 5 WHERE id = 5002");
+    exec(db, "UPDATE character_inventory SET stack_count = 3 WHERE id = 5003");
+    exec(db, "UPDATE character_inventory SET stack_count = 2 WHERE id = 5004");
+    exec(db, "UPDATE character_inventory SET equipped = 1, slot_index = 1 WHERE id = 5011");
+    exec(
+        db,
+        "INSERT OR REPLACE INTO character_equipment(character_id, slot, equip_id, instance_id) "
+            + "VALUES (1001, 'SUB_WEAPON', 3, 5011)");
+
+    assertTargetRejectedAllOps(db, session, 5010L, 1, 10, "Consumable stack HP_Potion");
+    assertTargetRejectedAllOps(db, session, 5011L, 0, 1, "Equipped weapon");
+    assertTargetRejectedAllOps(db, session, 5012L, 0, 2, "Expired weapon");
+    assertTargetRejectedAllOps(db, session, 5013L, 0, 3, "Stacked weapon");
+
+    Map<String, Object> futureOk =
+        dispatchDecode(db, session, P12InventoryTransformService.OP_INCREASE_BASE_STATUS, increaseBody(0, 4));
+    check(asInt(futureOk.get("Result")) == 0, "Unexpired timed equipment must still succeed for 0x3028");
+    check(queryLong(db, "SELECT COUNT(*) FROM p12_base_status_state WHERE instance_id = 5014") == 1L,
+        "Unexpired timed equipment must persist state");
+  }
+
+  private static void assertTargetRejectedAllOps(
+      Database db, Session session, long instanceId, int tab, int slot, String label)
+      throws Exception {
+    long goldBefore = queryLong(db, "SELECT gold FROM game_character WHERE id = " + CHAR_ID);
+    long upMatBefore = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id = 5002");
+    long chgMatBefore = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id = 5003");
+    long stoneBefore = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id = 5004");
+
+    Map<String, Object> rInc =
+        dispatchDecode(db, session, P12InventoryTransformService.OP_INCREASE_BASE_STATUS, increaseBody(tab, slot));
+    Map<String, Object> rOvr =
+        dispatchDecode(
+            db, session, P12InventoryTransformService.OP_OVERRIDE_BASE_STATUS, overrideSlotBody(tab, slot, 1, 2));
+    Map<String, Object> rChg =
+        dispatchDecode(db, session, P12InventoryTransformService.OP_CHANGE_BASE_STATUS, changeBody(tab, slot, "AGI"));
+
+    check(asInt(rInc.get("Result")) != 0, label + " must be rejected by 0x3028");
+    check(asInt(rOvr.get("Result")) != 0, label + " must be rejected by 0x3161");
+    check(asInt(rChg.get("Result")) != 0, label + " must be rejected by 0xEF6B");
+    check(queryLong(db, "SELECT gold FROM game_character WHERE id = " + CHAR_ID) == goldBefore,
+        label + " rejection must not deduct gold");
+    check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id = 5002") == upMatBefore,
+        label + " rejection must not consume increase material");
+    check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id = 5003") == chgMatBefore,
+        label + " rejection must not consume change material");
+    check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id = 5004") == stoneBefore,
+        label + " rejection must not consume override stone");
+    check(queryLong(db, "SELECT COUNT(*) FROM p12_base_status_state WHERE instance_id = " + instanceId) == 0L,
+        label + " must not write p12_base_status_state");
+    check(queryLong(db, "SELECT COUNT(*) FROM equipment_instance_status WHERE instance_id = " + instanceId) == 0L,
+        label + " must not write equipment_instance_status");
+  }
+
+  private static void verifyEquippedSnapshot(
+      Database db, Path resourceRoot, String expectedKey, float expectedVal, String absentKey)
+      throws Exception {
+    exec(db, "UPDATE character_inventory SET equipped = 1, slot_index = -1 WHERE id = " + WEAPON_INSTANCE_ID);
+    exec(
+        db,
+        "INSERT OR REPLACE INTO character_equipment(character_id, slot, equip_id, instance_id) "
+            + "VALUES (1001, 'MAIN_WEAPON', 1, " + WEAPON_INSTANCE_ID + ")");
+    try {
+      EquipmentDao equipmentDao = new EquipmentDao(db, resourceRoot.toString());
+      EquipmentSnapshot snapshot = equipmentDao.snapshot(CHAR_ID);
+      check(snapshot.items().size() == 1, "Snapshot must load 1 equipped weapon without IllegalStateException");
+      Float val = snapshot.items().get(0).status().get(expectedKey);
+      check(val != null && Math.abs(val - expectedVal) < 0.001f,
+          "Snapshot must reflect updated " + expectedKey + "=" + expectedVal + ", got " + val);
+      if (absentKey != null) {
+        check(snapshot.items().get(0).status().get(absentKey) == null,
+            "Old P12_BASE_STATUS " + absentKey + " entry must be cleaned");
+      }
+    } finally {
+      exec(db, "DELETE FROM character_equipment WHERE character_id = 1001 AND instance_id = " + WEAPON_INSTANCE_ID);
+      exec(db, "UPDATE character_inventory SET equipped = 0, slot_index = 0 WHERE id = " + WEAPON_INSTANCE_ID);
+    }
   }
 
   private static void verifyMissingXmlFailClosed(Database db, Session session, Path emptyDir)
@@ -307,7 +379,7 @@ public final class BaseStatusProgressionRegression {
               + "item_serial INTEGER NOT NULL DEFAULT 1, item_serial_hi INTEGER DEFAULT 0, "
               + "item_id TEXT NOT NULL, item_row_id INTEGER DEFAULT 1, grade TEXT DEFAULT 'RARE', "
               + "durability REAL DEFAULT 100, stack_count INTEGER DEFAULT 1, equipped INTEGER DEFAULT 0, "
-              + "enhance_level INTEGER NOT NULL DEFAULT 0, tab INTEGER NOT NULL DEFAULT 0)");
+              + "enhance_level INTEGER NOT NULL DEFAULT 0, expire_time TEXT, tab INTEGER NOT NULL DEFAULT 0)");
       st.execute(
           "CREATE TABLE character_equipment(character_id INTEGER NOT NULL, slot TEXT NOT NULL, "
               + "equip_id INTEGER NOT NULL, instance_id INTEGER, PRIMARY KEY(character_id, slot))");
@@ -316,6 +388,7 @@ public final class BaseStatusProgressionRegression {
               + "item_level INTEGER, grade TEXT, attack_power REAL, src_file TEXT)");
       st.execute(
           "CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT NOT NULL, src_file TEXT, "
+              + "InventoryTab TEXT, EquipInfo_EquipPart TEXT, "
               + "EquipInfo_Status_key TEXT, EquipInfo_Status_value TEXT, EquipInfo_BaseStatusId TEXT, "
               + "EquipInfo_MaxDurability TEXT)");
       st.execute(
@@ -344,14 +417,40 @@ public final class BaseStatusProgressionRegression {
 
       st.execute("INSERT INTO game_character(id, gold, dia) VALUES (1001, 50000, 100)");
       st.execute("INSERT INTO game_character(id, gold, dia) VALUES (2002, 50000, 100)");
-      st.execute("INSERT INTO ItemInfo(row_id, Id, EquipInfo_MaxDurability) VALUES (1, 'WEAPON_TEST_01', '100')");
+      st.execute(
+          "INSERT INTO ItemInfo(row_id, Id, InventoryTab, EquipInfo_EquipPart, EquipInfo_MaxDurability) "
+              + "VALUES (1, 'WEAPON_TEST_01', 'EQUIPMENT_TAB', 'MAIN_WEAPON', '100')");
+      st.execute(
+          "INSERT INTO ItemInfo(row_id, Id, InventoryTab, EquipInfo_EquipPart) "
+              + "VALUES (2, 'HP_Potion', 'CONSUME_TAB', '')");
+      st.execute(
+          "INSERT INTO ItemInfo(row_id, Id, InventoryTab, EquipInfo_EquipPart, EquipInfo_MaxDurability) "
+              + "VALUES (3, 'WEAPON_EQUIPPED_01', 'EQUIPMENT_TAB', 'MAIN_WEAPON', '100')");
+      st.execute(
+          "INSERT INTO ItemInfo(row_id, Id, InventoryTab, EquipInfo_EquipPart, EquipInfo_MaxDurability) "
+              + "VALUES (4, 'WEAPON_EXPIRED_01', 'EQUIPMENT_TAB', 'MAIN_WEAPON', '100')");
+      st.execute(
+          "INSERT INTO ItemInfo(row_id, Id, InventoryTab, EquipInfo_EquipPart, EquipInfo_MaxDurability) "
+              + "VALUES (5, 'WEAPON_FUTURE_01', 'EQUIPMENT_TAB', 'MAIN_WEAPON', '100')");
       st.execute("INSERT INTO item_detail(equip_id, item_def_id, item_level, grade) VALUES (1, 'WEAPON_TEST_01', 60, 'RARE')");
       st.execute(
           "INSERT INTO character_inventory(id, character_id, slot_index, item_serial, item_id, item_row_id, stack_count, equipped, tab) "
-              + "VALUES (5001, 1001, 0, 10001, 'WEAPON_TEST_01', 1, 1, 1, 0)");
+              + "VALUES (5001, 1001, 0, 10001, 'WEAPON_TEST_01', 1, 1, 0, 0)");
       st.execute(
-          "INSERT INTO character_equipment(character_id, slot, equip_id, instance_id) "
-              + "VALUES (1001, 'MAIN_WEAPON', 1, 5001)");
+          "INSERT INTO character_inventory(id, character_id, slot_index, item_serial, item_id, item_row_id, stack_count, equipped, tab) "
+              + "VALUES (5010, 1001, 10, 10010, 'HP_Potion', 2, 99, 0, 1)");
+      st.execute(
+          "INSERT INTO character_inventory(id, character_id, slot_index, item_serial, item_id, item_row_id, stack_count, equipped, tab) "
+              + "VALUES (5011, 1001, 1, 10011, 'WEAPON_EQUIPPED_01', 3, 1, 1, 0)");
+      st.execute(
+          "INSERT INTO character_inventory(id, character_id, slot_index, item_serial, item_id, item_row_id, stack_count, equipped, expire_time, tab) "
+              + "VALUES (5012, 1001, 2, 10012, 'WEAPON_EXPIRED_01', 4, 1, 0, '2000-01-01 00:00:00', 0)");
+      st.execute(
+          "INSERT INTO character_inventory(id, character_id, slot_index, item_serial, item_id, item_row_id, stack_count, equipped, tab) "
+              + "VALUES (5013, 1001, 3, 10013, 'WEAPON_TEST_01', 1, 2, 0, 0)");
+      st.execute(
+          "INSERT INTO character_inventory(id, character_id, slot_index, item_serial, item_id, item_row_id, stack_count, equipped, expire_time, tab) "
+              + "VALUES (5014, 1001, 4, 10014, 'WEAPON_FUTURE_01', 5, 1, 0, '2099-01-01 00:00:00', 0)");
       st.execute(
           "INSERT INTO character_inventory(id, character_id, slot_index, item_serial, item_id, stack_count, equipped, tab) "
               + "VALUES (5002, 1001, 0, 10002, 'MAT_BASE_UP', 5, 0, 1)");

@@ -32,7 +32,8 @@ final class BaseStatusPersistence {
     boolean ok =
         TradeModels.tableExists(conn, "game_character")
             && TradeModels.tableExists(conn, "character_inventory")
-            && TradeModels.tableExists(conn, "equipment_instance_status");
+            && TradeModels.tableExists(conn, "equipment_instance_status")
+            && TradeModels.tableExists(conn, "ItemInfo");
     if (!ok) {
       throw new BusinessRejectionException("Required stock equipment tables unavailable");
     }
@@ -41,11 +42,26 @@ final class BaseStatusPersistence {
   static long resolveOwnedEquipmentInstance(Connection conn, int characterId, int tab, int slot)
       throws SQLException {
     boolean hasTab = StockLedgerRows.hasColumn(conn, "character_inventory", "tab");
-    String sql =
-        hasTab
-            ? "SELECT id FROM character_inventory WHERE character_id = ? AND tab = ? AND slot_index = ? LIMIT 2"
-            : "SELECT id FROM character_inventory WHERE character_id = ? AND slot_index = ? LIMIT 2";
-    try (PreparedStatement query = conn.prepareStatement(sql)) {
+    boolean hasExpire = StockLedgerRows.hasColumn(conn, "character_inventory", "expire_time");
+    StringBuilder sql =
+        new StringBuilder(
+            "SELECT v.id FROM character_inventory v "
+                + "JOIN ItemInfo i ON i.row_id = v.item_row_id AND i.Id = v.item_id "
+                + "WHERE v.character_id = ? ");
+    if (hasTab) {
+      sql.append("AND v.tab = ? ");
+    }
+    sql.append(
+        "AND v.slot_index = ? AND v.slot_index >= 0 "
+            + "AND v.equipped = 0 AND v.stack_count = 1 "
+            + "AND i.InventoryTab = 'EQUIPMENT_TAB' "
+            + "AND COALESCE(i.EquipInfo_EquipPart, '') <> '' ");
+    if (hasExpire) {
+      sql.append(
+          "AND (COALESCE(v.expire_time, '') = '' OR julianday(v.expire_time) > julianday('now')) ");
+    }
+    sql.append("LIMIT 2");
+    try (PreparedStatement query = conn.prepareStatement(sql.toString())) {
       query.setInt(1, characterId);
       if (hasTab) {
         query.setInt(2, tab);
