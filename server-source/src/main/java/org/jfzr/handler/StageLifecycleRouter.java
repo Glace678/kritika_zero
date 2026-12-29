@@ -67,8 +67,7 @@ final class StageLifecycleRouter {
         request,
         accepted -> {
           StageLicenseDao.Stage currentStage = accepted.stage();
-          var combat = clientSession.stageRoom().combat();
-          if (combat.hasTower()
+          if (clientSession.stageRoom().combat().hasTower()
               && org.jfzr.combat.ChaosTower.ID.equals(currentStage.id())
               && !request.restart()) {
             return;
@@ -92,7 +91,7 @@ final class StageLifecycleRouter {
             MonsterLootSync.purgeRunIfChanged(
                 game.ctx, previousCharacterId, previousRunId, clientSession.dungeonRunId());
           }
-          configureStageSector(game, clientSession, combat, route, reset);
+          configureStageSector(game, clientSession, clientSession.stageRoom().combat(), route, reset);
           accepted.bindPractice(game.ctx, clientSession, request);
           if (clientSession.villageEntry()) {
             for (int number : game.ctx.stageInfos().sequence("village.data")) {
@@ -111,9 +110,13 @@ final class StageLifecycleRouter {
 
   private static void resetRunState(Session clientSession) {
     clientSession.stageRoom().transfers().resetRun(clientSession);
+    clientSession.leaveStageRoom();
     if (!clientSession.villageEntry()) {
       clientSession.dungeonRunId(UUID.randomUUID().toString());
       clientSession.dungeonRunStartedAtMillis(System.currentTimeMillis());
+    } else {
+      clientSession.dungeonRunId(null);
+      clientSession.dungeonRunStartedAtMillis(0L);
     }
     clientSession.sectorResetStage(clientSession.currentStage());
     clientSession.stageRoom().combat().resetSectorClear();

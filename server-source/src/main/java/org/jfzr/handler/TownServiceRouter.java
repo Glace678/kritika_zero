@@ -141,6 +141,9 @@ final class TownServiceRouter {
 
   static void resetDungeonStateOnReturnVillage(GameHandler game, Session clientSession) {
     String previousStage = clientSession.currentStage();
+    if (clientSession.gate() != null) {
+      clientSession.gate().discard("return village");
+    }
     clientSession.leaveStageRoom();
     clientSession.clearWaveAckCounts();
     clientSession.pendingSectorTail(null);
