@@ -9,6 +9,10 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
 
@@ -25,9 +29,11 @@ public final class BankMergeValidationRegression {
     verifyMergeAndCapRules(work.resolve("bank-merge-validation.sqlite"));
     verifyFailClosedWithoutItemInfo(work.resolve("bank-merge-no-catalog.sqlite"));
     verifyPartialDepositPityGuard(work.resolve("bank-merge-pity.sqlite"));
+    verifyWithdrawExpireTimeGuard(work.resolve("bank-merge-expire.sqlite"));
     System.out.println(
         "BANK_MERGE_VALIDATION PASS enhanced_merge=rejected non_stackable=rejected "
-            + "attr_mismatch=rejected stack_cap=enforced fail_closed=enforced partial_pity=rejected");
+            + "attr_mismatch=rejected stack_cap=enforced fail_closed=enforced partial_pity=rejected "
+            + "timed_withdraw_merge=rejected");
   }
 
   private static void verifyMergeAndCapRules(Path dbPath) throws Exception {
@@ -188,6 +194,155 @@ public final class BankMergeValidationRegression {
     }
   }
 
+  private static void verifyWithdrawExpireTimeGuard(Path dbPath) throws Exception {
+    require(Files.notExists(dbPath), "isolated expire-time database already exists");
+    try (var db = new Database(dbPath.toString())) {
+      seedBaseTables(db, true);
+      executeSql(db, "ALTER TABLE character_inventory ADD COLUMN expire_time TEXT");
+      var bank = new BankService(db);
+      bank.initialize(PLAYER, CATEGORY);
+      seedExpireMergeFixtures(db);
+
+      // Future and expired expire_time destination bag slots must reject merge and roll back
+      expectRejectedUnchanged(
+          db,
+          "withdraw merge onto future expire_time bag slot",
+          () -> bank.takeItem(PLAYER, CATEGORY, 0, 0, 2, TAB, 0));
+      expectRejectedUnchanged(
+          db,
+          "withdraw merge onto expired expire_time bag slot",
+          () -> bank.takeItem(PLAYER, CATEGORY, 0, 0, 2, TAB, 1));
+
+      // Permanent destination bag slots (NULL, "", "   ") merge normally within MaxStackCount
+      var mergeNull = bank.takeItem(PLAYER, CATEGORY, 0, 0, 2, TAB, 2);
+      require(mergeNull.bagAfter().count() == 4 && mergeNull.bankAfter().stackCount() == 4,
+          "withdraw merge onto NULL expire_time bag slot failed");
+      var mergeEmpty = bank.takeItem(PLAYER, CATEGORY, 0, 0, 2, TAB, 3);
+      require(mergeEmpty.bagAfter().count() == 4 && mergeEmpty.bankAfter().stackCount() == 2,
+          "withdraw merge onto empty expire_time bag slot failed");
+      var mergeBlank = bank.takeItem(PLAYER, CATEGORY, 0, 0, 1, TAB, 4);
+      require(mergeBlank.bagAfter().count() == 3 && mergeBlank.bankAfter().stackCount() == 1,
+          "withdraw merge onto blank expire_time bag slot failed");
+
+      verifyConcurrentWithdrawConservation(db, bank);
+    }
+  }
+
+  private static void seedExpireMergeFixtures(Database db) throws Exception {
+    executeSql(
+        db,
+        """
+        INSERT INTO character_inventory(id,character_id,item_row_id,item_id,tab,slot_index,stack_count,equipped,enhance_level,grade,durability,option_choice,expire_time)
+        VALUES
+          (20,71,2001,'Potion',3,0,2,0,0,'COMMON',0.0,'','2026-12-31 23:59:59'),
+          (21,71,2001,'Potion',3,1,2,0,0,'COMMON',0.0,'','2020-01-01 00:00:00'),
+          (22,71,2001,'Potion',3,2,2,0,0,'COMMON',0.0,'',NULL),
+          (23,71,2001,'Potion',3,3,2,0,0,'COMMON',0.0,'',''),
+          (24,71,2001,'Potion',3,4,2,0,0,'COMMON',0.0,'','   '),
+          (25,71,2001,'Potion',3,5,5,0,0,'COMMON',0.0,'',NULL);
+        INSERT INTO p8_bank_item(owner_id,category,page,slot,item_row_id,item_id,stack_count,enhance_level,grade,durability,option_choice)
+        VALUES
+          (71,0,0,0,2001,'Potion',6,0,'COMMON',0.0,''),
+          (71,0,0,1,2001,'Potion',4,0,'COMMON',0.0,'');
+        """);
+  }
+
+  private static void verifyConcurrentWithdrawConservation(Database db, BankService bank)
+      throws Exception {
+    // Concurrent double requests + replay onto timed bag slot 0: all rejected, zero state change
+    List<String> beforeTimed = snapshot(db);
+    int timedSuccess =
+        runConcurrentPair(
+            () -> bank.takeItem(PLAYER, CATEGORY, 0, 0, 1, TAB, 0),
+            () -> bank.takeItem(PLAYER, CATEGORY, 0, 0, 1, TAB, 0));
+    require(timedSuccess == 0, "concurrent withdraw onto timed slot unexpectedly succeeded");
+    expectRejectedUnchanged(
+        db,
+        "replayed withdraw onto timed bag slot",
+        () -> bank.takeItem(PLAYER, CATEGORY, 0, 0, 1, TAB, 0));
+    require(beforeTimed.equals(snapshot(db)), "timed concurrent/replay mutated database");
+
+    // Concurrent double requests onto permanent bag slot 5 (bank=4, bag=5, each requests 4)
+    long goldBefore = readGold(db, PLAYER);
+    int permSuccess =
+        runConcurrentPair(
+            () -> bank.takeItem(PLAYER, CATEGORY, 0, 1, 4, TAB, 5),
+            () -> bank.takeItem(PLAYER, CATEGORY, 0, 1, 4, TAB, 5));
+    require(permSuccess == 1, "expected exactly 1 concurrent permanent withdraw to succeed");
+    int bankLeft = readBankSlotStack(db, PLAYER, CATEGORY, 0, 1);
+    int bagAfter = readBagSlotStack(db, PLAYER, TAB, 5);
+    require(bankLeft == 0 && bagAfter == 9 && bankLeft + bagAfter == 9,
+        "concurrent permanent withdraw violated item conservation");
+    require(readGold(db, PLAYER) == goldBefore, "concurrent withdraw altered character gold");
+  }
+
+  private static int runConcurrentPair(BankAction first, BankAction second) throws Exception {
+    ExecutorService pool = Executors.newFixedThreadPool(2);
+    CountDownLatch ready = new CountDownLatch(2);
+    CountDownLatch start = new CountDownLatch(1);
+    try {
+      Future<Boolean> f1 = pool.submit(() -> runLatched(ready, start, first));
+      Future<Boolean> f2 = pool.submit(() -> runLatched(ready, start, second));
+      ready.await();
+      start.countDown();
+      return (f1.get() ? 1 : 0) + (f2.get() ? 1 : 0);
+    } finally {
+      pool.shutdownNow();
+    }
+  }
+
+  private static boolean runLatched(CountDownLatch ready, CountDownLatch start, BankAction action)
+      throws Exception {
+    ready.countDown();
+    start.await();
+    try {
+      action.run();
+      return true;
+    } catch (IllegalArgumentException expected) {
+      return false;
+    }
+  }
+
+  private static long readGold(Database db, long characterId) throws Exception {
+    try (var conn = db.open();
+        var ps = conn.prepareStatement("SELECT gold FROM game_character WHERE id=?")) {
+      ps.setLong(1, characterId);
+      try (var rs = ps.executeQuery()) {
+        require(rs.next(), "character row missing");
+        return rs.getLong(1);
+      }
+    }
+  }
+
+  private static int readBankSlotStack(
+      Database db, long owner, int category, int page, int slot) throws Exception {
+    try (var conn = db.open();
+        var ps = conn.prepareStatement(
+            "SELECT stack_count FROM p8_bank_item WHERE owner_id=? AND category=? AND page=? AND slot=?")) {
+      ps.setLong(1, owner);
+      ps.setInt(2, category);
+      ps.setInt(3, page);
+      ps.setInt(4, slot);
+      try (var rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
+    }
+  }
+
+  private static int readBagSlotStack(Database db, long characterId, int tab, int slot)
+      throws Exception {
+    try (var conn = db.open();
+        var ps = conn.prepareStatement(
+            "SELECT stack_count FROM character_inventory WHERE character_id=? AND tab=? AND slot_index=?")) {
+      ps.setLong(1, characterId);
+      ps.setInt(2, tab);
+      ps.setInt(3, slot);
+      try (var rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
+    }
+  }
+
   private static void seedBaseTables(Database db, boolean withItemInfo) throws Exception {
     executeSql(
         db,
@@ -264,7 +419,7 @@ public final class BankMergeValidationRegression {
     var rows = new ArrayList<String>();
     try (var connection = db.open();
         var statement = connection.createStatement()) {
-      for (String table : List.of("character_inventory", "p8_bank_item")) {
+      for (String table : List.of("character_inventory", "p8_bank_item", "game_character")) {
         rows.add("TABLE:" + table);
         try (var rs = statement.executeQuery("SELECT * FROM " + table + " ORDER BY id")) {
           int cols = rs.getMetaData().getColumnCount();
