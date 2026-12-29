@@ -168,6 +168,9 @@ public final class ZenithNativeLaunchContract {
       if (timed) {
         require(caster.take(at) == null);
         at += proof.pulse();
+      } else if (def.hits() > 1) {
+        require(caster.take(at) == null);
+        at += SkillCast.MIN_MULTI_HIT_PULSE_NANOS;
       }
     }
     require(caster.take(at) == null);

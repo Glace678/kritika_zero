@@ -13,6 +13,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -23,7 +24,9 @@ import org.w3c.dom.Element;
 final class RegisteredProjectileCatalog {
   private RegisteredProjectileCatalog() {}
 
-  private static final Map<Path, Map<String, List<Double>>> PROJECTILES = new ConcurrentHashMap<>();
+  private record Catalog(Map<String, List<Double>> rates, Set<String> untrusted, boolean malformed) {}
+
+  private static final Map<Path, Catalog> PROJECTILES = new ConcurrentHashMap<>();
 
   private static List<Path> projectileFiles(Path root) throws Exception {
     Path database = root.resolve("Common/Database");
@@ -77,42 +80,58 @@ final class RegisteredProjectileCatalog {
   }
 
   static Map<String, List<Double>> rates(Path root) {
+    return load(root).rates();
+  }
+
+  static boolean isUntrusted(Path root, String skillId) {
+    Catalog catalog = load(root);
+    return catalog.malformed() || catalog.untrusted().contains(skillId);
+  }
+
+  private static Catalog load(Path root) {
     return PROJECTILES.computeIfAbsent(root.toAbsolutePath().normalize(),
         RegisteredProjectileCatalog::readProjectileCatalog);
   }
 
-  private static Map<String, List<Double>> readProjectileCatalog(Path inputPath) {
+  private static Catalog readProjectileCatalog(Path inputPath) {
     Map<String, List<Double>> all = new HashMap<>();
+    Set<String> untrusted = new HashSet<>();
+    boolean malformed = false;
     try {
       for (Path path : projectileFiles(inputPath)) {
-        readProjectileFile(path, all);
+        if (!readProjectileFile(path, all, untrusted)) {
+          malformed = true;
+        }
       }
     } catch (Exception failure) {
       throw new IllegalStateException("Cannot read configured projectiles", failure);
     }
     all.replaceAll((skillId, entries) -> List.copyOf(entries));
-    return Map.copyOf(all);
+    return new Catalog(Map.copyOf(all), Set.copyOf(untrusted), malformed);
   }
 
-  private static void readProjectileFile(Path path, Map<String, List<Double>> all) {
+  private static boolean readProjectileFile(
+      Path path, Map<String, List<Double>> all, Set<String> untrusted) {
     Element doc;
     try {
       doc = CombatXml.load(path);
     } catch (Exception malformed) {
       org.slf4j.LoggerFactory.getLogger(SkillCast.class)
-          .debug(
-              "Skipping malformed projectile XML {}: {}",
+          .warn(
+              "Skipping malformed projectile XML {}; marking catalog untrusted: {}",
               path.getFileName(),
               malformed.getMessage());
-      return;
+      return false;
     }
     var items = doc.getElementsByTagName("item");
     for (int i = 0; i < items.getLength(); i++) {
-      addProjectile((Element) items.item(i), all);
+      addProjectile((Element) items.item(i), all, untrusted);
     }
+    return true;
   }
 
-  private static void addProjectile(Element currentElement, Map<String, List<Double>> all) {
+  private static void addProjectile(
+      Element currentElement, Map<String, List<Double>> all, Set<String> untrusted) {
     if (!currentElement.getAttribute("type").endsWith("::Projectile")
         || CombatXml.val(currentElement, "Id").isBlank()) {
       return;
@@ -138,9 +157,13 @@ final class RegisteredProjectileCatalog {
     } catch (NumberFormatException unknown) {
       rate = Double.NaN;
     }
+    boolean invalidRate = !Double.isFinite(rate) || rate <= 0;
     for (String id : matched) {
       if (!id.isBlank()) {
         all.computeIfAbsent(id, unused -> new ArrayList<>()).add(rate);
+        if (invalidRate) {
+          untrusted.add(id);
+        }
       }
     }
   }
