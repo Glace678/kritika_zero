@@ -19,9 +19,18 @@ public final class UnifiedOpcodeDispatcher<T> {
   }
 
   public record Target<T>(
-      String name, Preparation preparation, Action<T> action, boolean requiresCharacter) {
+      String name,
+      Preparation preparation,
+      Action<T> action,
+      boolean requiresCharacter,
+      boolean allowDuringLoading) {
     public Target(String name, Preparation preparation, Action<T> action) {
-      this(name, preparation, action, true);
+      this(name, preparation, action, true, false);
+    }
+
+    public Target(
+        String name, Preparation preparation, Action<T> action, boolean requiresCharacter) {
+      this(name, preparation, action, requiresCharacter, false);
     }
 
     public Target {
@@ -34,11 +43,11 @@ public final class UnifiedOpcodeDispatcher<T> {
       }
     }
 
-    Target<T> withRequiresCharacter(boolean required) {
-      if (this.requiresCharacter == required) {
+    Target<T> withGate(boolean required, boolean allowLoading) {
+      if (this.requiresCharacter == required && this.allowDuringLoading == allowLoading) {
         return this;
       }
-      return new Target<>(name, preparation, action, required);
+      return new Target<>(name, preparation, action, required, allowLoading);
     }
   }
 
@@ -122,19 +131,29 @@ public final class UnifiedOpcodeDispatcher<T> {
     }
 
     public UnifiedOpcodeDispatcher<T> freeze(IntPredicate binary, Target<T> wire, Target<T> unknown) {
-      return freeze(binary, op -> false, wire, unknown);
+      return freeze(binary, op -> false, op -> false, wire, unknown);
+    }
+
+    public UnifiedOpcodeDispatcher<T> freeze(
+        IntPredicate binary, IntPredicate preCharacterAllowed, Target<T> wire, Target<T> unknown) {
+      return freeze(binary, preCharacterAllowed, op -> false, wire, unknown);
     }
 
     @SuppressWarnings("unchecked")
     public UnifiedOpcodeDispatcher<T> freeze(
-        IntPredicate binary, IntPredicate preCharacterAllowed, Target<T> wire, Target<T> unknown) {
+        IntPredicate binary,
+        IntPredicate preCharacterAllowed,
+        IntPredicate loadingAllowed,
+        Target<T> wire,
+        Target<T> unknown) {
       Objects.requireNonNull(binary);
       Objects.requireNonNull(preCharacterAllowed);
+      Objects.requireNonNull(loadingAllowed);
       Objects.requireNonNull(wire);
       Objects.requireNonNull(unknown);
       var isolated = new Target<T>("isolated", Preparation.ISOLATED, null);
-      var wireGated = wire.withRequiresCharacter(true);
-      var unknownGated = unknown.withRequiresCharacter(true);
+      var wireGated = wire.withGate(true, false);
+      var unknownGated = unknown.withGate(true, false);
       Slot<T> quarantine = new Slot<>(isolated, isolated, isolated);
       Slot<T> vacant = new Slot<>(unknownGated, unknownGated, unknownGated);
       Slot<T> schema = new Slot<>(wireGated, wireGated, wireGated);
@@ -146,26 +165,42 @@ public final class UnifiedOpcodeDispatcher<T> {
         }
         Slot<T> fallback = binary.test(op) ? schema : vacant;
         boolean requiresCharacter = !preCharacterAllowed.test(op);
-        frozen[op] = finalizeSlot(op, fallback, requiresCharacter);
+        boolean allowDuringLoading = loadingAllowed.test(op);
+        frozen[op] = finalizeSlot(op, fallback, requiresCharacter, allowDuringLoading);
       }
       return new UnifiedOpcodeDispatcher<>(frozen);
     }
 
-    private Slot<T> finalizeSlot(int op, Slot<T> fallback, boolean requiresCharacter) {
-      if (vanilla[op] == null && solo[op] == null && endgame[op] == null && requiresCharacter) {
+    private Slot<T> finalizeSlot(
+        int op, Slot<T> fallback, boolean requiresCharacter, boolean allowDuringLoading) {
+      if (vanilla[op] == null
+          && solo[op] == null
+          && endgame[op] == null
+          && requiresCharacter
+          && !allowDuringLoading) {
         return fallback;
       }
       return new Slot<>(
-          applyGate(Objects.requireNonNullElse(vanilla[op], fallback.vanilla()), requiresCharacter),
-          applyGate(Objects.requireNonNullElse(solo[op], fallback.solo()), requiresCharacter),
-          applyGate(Objects.requireNonNullElse(endgame[op], fallback.endgame()), requiresCharacter));
+          applyGate(
+              Objects.requireNonNullElse(vanilla[op], fallback.vanilla()),
+              requiresCharacter,
+              allowDuringLoading),
+          applyGate(
+              Objects.requireNonNullElse(solo[op], fallback.solo()),
+              requiresCharacter,
+              allowDuringLoading),
+          applyGate(
+              Objects.requireNonNullElse(endgame[op], fallback.endgame()),
+              requiresCharacter,
+              allowDuringLoading));
     }
 
-    private Target<T> applyGate(Target<T> target, boolean requiresCharacter) {
+    private Target<T> applyGate(
+        Target<T> target, boolean requiresCharacter, boolean allowDuringLoading) {
       if (target.preparation() == Preparation.ISOLATED) {
-        return target.withRequiresCharacter(true);
+        return target.withGate(true, false);
       }
-      return target.withRequiresCharacter(requiresCharacter);
+      return target.withGate(requiresCharacter, allowDuringLoading);
     }
   }
 }

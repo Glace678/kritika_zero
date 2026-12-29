@@ -4,6 +4,9 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】变更分发或经济异常策略后须同步回归三类场景。
 package org.jfzr.handler;
 
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.embedded.EmbeddedChannel;
 import java.nio.file.Files;
@@ -28,6 +31,7 @@ import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
+import org.slf4j.LoggerFactory;
 
 public final class RouteExceptionIsolationRegression {
   private static final int OP_DISASSEMBLY = 0x6F6B;
@@ -64,6 +68,7 @@ public final class RouteExceptionIsolationRegression {
       verifyRouteRuntimeIsolation(handler, actor);
       verifyErrorPropagates(handler, actor);
       verifyPreCharacterUnregisteredAndDisabledProtocolGating(ctx, handler, actor);
+      verifyLoadingGateDefaultDeny(handler, actor);
       verifyEconomyTransientFailureReplies(ctx, handler, actor);
     }
     System.out.println("ROUTE_EXCEPTION_ISOLATION PASS scenarios=A,B,C,D");
@@ -293,6 +298,70 @@ public final class RouteExceptionIsolationRegression {
       System.clearProperty(key);
     } else {
       System.setProperty(key, previous);
+    }
+  }
+
+  private static void verifyLoadingGateDefaultDeny(
+      GameHandler handler, CharacterDao.Character actor) {
+    EmbeddedChannel channel = new EmbeddedChannel();
+    Logger logger = (Logger) LoggerFactory.getLogger(GameHandler.class);
+    var appender = new ListAppender<ILoggingEvent>();
+    appender.start();
+    logger.addAppender(appender);
+    try {
+      Session session = createSession(channel, actor);
+      require(session.gate().open("sector_transfer"), "loading gate must open");
+      require(session.gate().isOpen(), "loading gate must report open");
+
+      AtomicInteger spyCalls = new AtomicInteger();
+      var spyTarget =
+          new Target<GameHandler>(
+              "test.loadingBlocked",
+              Preparation.POSITION,
+              (h, s, p) -> spyCalls.incrementAndGet());
+      handler.dispatchTarget(session, new Packet(OP_REPAIR, new byte[] {2}), spyTarget, true);
+      require(spyCalls.get() == 0, "default-deny must not invoke handler during loading");
+
+      long beforeHits = handler.loadingGateBlockedHits();
+      for (int i = 0; i < 5; i++) {
+        handler.onPacket(session, new Packet(OP_REPAIR, new byte[] {2}));
+      }
+      require(
+          handler.loadingGateBlockedHits() == beforeHits + 5L,
+          "blocked hits must increment for every denied 0xD1E1 packet");
+      require(drain(channel).isEmpty(), "0xD1E1 must emit 0 outbound packets while LoadingGate open");
+      long warnCount =
+          appender.list.stream()
+              .map(ILoggingEvent::getFormattedMessage)
+              .filter(
+                  m ->
+                      m.contains("[Game] blocked packet during loading gate")
+                          && m.contains("op=0xD1E1"))
+              .count();
+      require(warnCount == 1L, "expected 1 rate-limited loading-gate warning, got " + warnCount);
+
+      handler.onPacket(session, new Packet(OpcodeCatalog.OP_REQUEST_SERVER_TIME, new byte[0]));
+      require(
+          handler.loadingGateBlockedHits() == beforeHits + 5L,
+          "whitelisted clock sync must not be blocked during loading");
+      require(
+          drain(channel).size() == 1,
+          "whitelisted clock sync must emit reply while LoadingGate open");
+
+      session.gate().close(session, null, "verify_close");
+      require(!session.gate().isOpen(), "loading gate must be closed");
+      handler.onPacket(session, new Packet(OP_REPAIR, new byte[] {2}));
+      List<Packet> replies = drain(channel);
+      require(
+          replies.size() == 1 && replies.get(0).opcode() == REPLY_NOTICE,
+          "0xD1E1 must execute normally after LoadingGate closes");
+      require(
+          Arrays.equals(replies.get(0).body(), RoleListBuilder.wstr(REJECT)),
+          "expected REJECT message payload after LoadingGate closes");
+    } finally {
+      logger.detachAppender(appender);
+      appender.stop();
+      channel.finishAndReleaseAll();
     }
   }
 
