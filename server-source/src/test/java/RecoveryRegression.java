@@ -1902,14 +1902,69 @@ public class RecoveryRegression {
       for (int i = 0; i < 3; i++) {
         assertControlReply(port, "PING badtoken\n", "DENIED", "invalid token attempt " + (i + 1));
       }
-      assertControlReply(port, "PING " + token + "\n", "DENIED", "cooldown rejects valid PING");
+      assertControlReply(port, "PING badtoken\n", "DENIED", "cooldown rejects invalid PING");
+      assertControlReply(port, "PING " + token + "\n", expectedOk, "valid PING bypasses cooldown");
 
-      Thread.sleep(320L);
-      assertControlReply(port, "PING " + token + "\n", expectedOk, "valid PING after cooldown");
+      verifySlowConnectionIsolated(port, token, expectedOk);
+
       assertControlReply(port, "STOP " + token + "\n", expectedOk, "valid STOP after recovery");
       if (!stopped.await(2, java.util.concurrent.TimeUnit.SECONDS)) {
         throw new AssertionError("STOP callback was not invoked");
       }
+    }
+  }
+
+  private static void verifySlowConnectionIsolated(int port, String token, String expectedOk)
+      throws Exception {
+    var slowConnected = new java.util.concurrent.CountDownLatch(1);
+    var slowDone = new java.util.concurrent.CountDownLatch(1);
+    var slowElapsedMs = new java.util.concurrent.atomic.AtomicLong(-1L);
+    Thread slowClient =
+        new Thread(
+            () -> {
+              long startNanos = System.nanoTime();
+              try (var socket = new java.net.Socket("127.0.0.1", port)) {
+                socket.setSoTimeout(2000);
+                var out = socket.getOutputStream();
+                out.write('P');
+                out.flush();
+                slowConnected.countDown();
+                for (int i = 0; i < 12; i++) {
+                  Thread.sleep(100L);
+                  out.write('X');
+                  out.flush();
+                  if (socket.getInputStream().available() > 0) {
+                    break;
+                  }
+                }
+                socket.getInputStream().read();
+              } catch (Exception expectedClose) {
+                // Server enforces total read deadline and closes the slow connection.
+              } finally {
+                slowElapsedMs.set(
+                    java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(
+                        System.nanoTime() - startNanos));
+                slowDone.countDown();
+              }
+            },
+            "local-control-slow-test");
+    slowClient.setDaemon(true);
+    slowClient.start();
+    if (!slowConnected.await(2, java.util.concurrent.TimeUnit.SECONDS)) {
+      throw new AssertionError("slow test client did not connect");
+    }
+    long pingStart = System.nanoTime();
+    assertControlReply(port, "PING " + token + "\n", expectedOk, "parallel PING during slow byte");
+    long pingMs = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - pingStart);
+    if (pingMs > 300L) {
+      throw new AssertionError("parallel PING was stalled by slow connection: " + pingMs + "ms");
+    }
+    if (!slowDone.await(2, java.util.concurrent.TimeUnit.SECONDS)) {
+      throw new AssertionError("slow connection was not closed within read deadline");
+    }
+    if (slowElapsedMs.get() > 1200L) {
+      throw new AssertionError(
+          "slow connection exceeded total read deadline: " + slowElapsedMs.get() + "ms");
     }
   }
 
