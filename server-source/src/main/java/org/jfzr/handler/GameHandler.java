@@ -237,10 +237,7 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
           oldSession.id());
       closeChannelQuietly(oldSession);
     }
-    if (oldSession.characterId() > 0) {
-      SessionGatewayRouter.unbindActiveCharacter(this, oldSession);
-    }
-    closeChannelQuietly(oldSession);
+    return true;
   }
 
   private Set<Session> collectDuplicateSessions(String account, Session clientSession) {
@@ -275,7 +272,7 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
       return;
     }
     cleanupOnlineModesOnDisconnect(oldSession);
-    SessionGatewayRouter.detachCharacterRuntime(this, oldSession, true);
+    SessionGatewayRouter.unbindActiveCharacter(this, oldSession);
   }
 
   static void closeChannelQuietly(Session clientSession) {

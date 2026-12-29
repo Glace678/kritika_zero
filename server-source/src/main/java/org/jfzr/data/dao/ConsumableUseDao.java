@@ -172,9 +172,14 @@ public final class ConsumableUseDao {
       throws Exception {
     String text;
     FeatureDb.InvRow invRow;
+    String expireClause =
+        org.jfzr.economy.TradeModels.columnExists(connection, "character_inventory", "expire_time")
+            ? " AND (coalesce(v.expire_time,'')='' OR julianday(v.expire_time)>julianday('now'))"
+            : "";
     try (PreparedStatement findCharacterInventory =
         connection.prepareStatement(
-            "SELECT v.id,v.item_row_id,v.item_id,v.stack_count,v.option_choice,d.definition_xml FROM character_inventory v JOIN ItemInfo i ON i.row_id=v.item_row_id AND i.Id=v.item_id JOIN inventory_tab_map m ON m.tab_value=v.tab AND m.code=i.InventoryTab JOIN consumable_item_definition d ON d.item_id=v.item_id WHERE v.character_id=? AND v.tab=? AND v.slot_index=? AND v.equipped=0 AND (coalesce(v.expire_time,'')='' OR julianday(v.expire_time)>julianday('now'))")) {
+            "SELECT v.id,v.item_row_id,v.item_id,v.stack_count,v.option_choice,d.definition_xml FROM character_inventory v JOIN ItemInfo i ON i.row_id=v.item_row_id AND i.Id=v.item_id JOIN inventory_tab_map m ON m.tab_value=v.tab AND m.code=i.InventoryTab JOIN consumable_item_definition d ON d.item_id=v.item_id WHERE v.character_id=? AND v.tab=? AND v.slot_index=? AND v.equipped=0"
+                + expireClause)) {
       findCharacterInventory.setLong(1, useId);
       findCharacterInventory.setInt(2, useIndex);
       findCharacterInventory.setInt(3, inputUseIndex);
@@ -322,6 +327,10 @@ public final class ConsumableUseDao {
       throws Exception {
     FeatureDb.InvRow invRow;
     String definitionXml;
+    String expireClause =
+        org.jfzr.economy.TradeModels.columnExists(connection, "character_inventory", "expire_time")
+            ? "AND (coalesce(v.expire_time,'')='' OR julianday(v.expire_time)>julianday('now'))"
+            : "";
     String sql =
         "SELECT v.id,v.item_row_id,v.item_id,v.stack_count,v.option_choice,d.definition_xml "
             + "FROM character_inventory v "
@@ -329,7 +338,7 @@ public final class ConsumableUseDao {
             + "JOIN inventory_tab_map m ON m.tab_value=v.tab AND m.code=i.InventoryTab "
             + "JOIN consumable_item_definition d ON d.item_id=v.item_id "
             + "WHERE v.character_id=? AND v.tab=? AND v.slot_index=? AND v.equipped=0 "
-            + "AND (coalesce(v.expire_time,'')='' OR julianday(v.expire_time)>julianday('now'))";
+            + expireClause;
     try (PreparedStatement query = connection.prepareStatement(sql)) {
       query.setLong(1, characterId);
       query.setInt(2, tab);

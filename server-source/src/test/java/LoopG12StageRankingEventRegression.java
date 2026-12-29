@@ -497,10 +497,12 @@ public final class LoopG12StageRankingEventRegression {
           "day2 2nd entry blocked by weekly limit 3/3");
 
       // Next business week resets both daily and weekly limits
+      dispatchAndDecode(db, altA, P12CombatStageService.OP_NPC_HUNTING_END, new PacketWriter().u32(2).toByteArray());
       StageEventLimitStore.useClock(Clock.fixed(Instant.parse("2027-01-04T10:00:00Z"), ZoneOffset.UTC));
       check(Boolean.TRUE.equals(
           dispatchAndDecode(db, altB, P12CombatStageService.OP_START_EVENT_STAGE, vaultBody).get("IsValidationPass")),
           "next week resets weekly quota");
+      dispatchAndDecode(db, altB, P12CombatStageService.OP_NPC_HUNTING_END, new PacketWriter().u32(2).toByteArray());
 
       // Asia/Shanghai 06:00 daily boundary (UTC 21:59:59 vs 22:00:00) & UTC midnight non-reset
       check("2026-12-28".equals(StageEventLimitStore.dayKey(Instant.parse("2026-12-28T21:59:59Z"))),
@@ -521,6 +523,7 @@ public final class LoopG12StageRankingEventRegression {
       check(Boolean.TRUE.equals(
           dispatchAndDecode(db, altA, P12CombatStageService.OP_START_EVENT_STAGE, cstBody).get("IsValidationPass")),
           "05:59:59 CST entry 1/1 passes");
+      dispatchAndDecode(db, altA, P12CombatStageService.OP_NPC_HUNTING_END, new PacketWriter().u32(2).toByteArray());
       check(Boolean.FALSE.equals(
           dispatchAndDecode(db, altB, P12CombatStageService.OP_START_EVENT_STAGE, cstBody).get("IsValidationPass")),
           "05:59:59 CST entry 2/1 blocked");
@@ -542,7 +545,7 @@ public final class LoopG12StageRankingEventRegression {
   private static void verifyStageEventLimitHardening(Database db, P12WaveStateDao dao)
       throws Exception {
     try (Connection conn = db.open(); Statement st = conn.createStatement()) {
-      st.execute("INSERT OR REPLACE INTO game_character VALUES (410, 9010, 50)");
+      st.execute("INSERT OR REPLACE INTO game_character(id, account_id, level) VALUES (410, 9010, 50)");
     }
     StageEventLimitStore.configureStageLimitRule(dao, "Event_Hardening", 2, 5, true, 1);
     StageEventLimitStore.configureStageLimitRule(dao, "Event_LevelGate", 3, 5, true, 20);
@@ -722,9 +725,6 @@ public final class LoopG12StageRankingEventRegression {
       Files.deleteIfExists(Path.of(brokenPath + "-shm"));
       Files.deleteIfExists(dir);
     }
-  }
-
-  private static void verifyLobbySpectateCombatChaosDiceAndDps(Database db, P12WaveStateDao dao) {
   }
 
   private static void verifyLobbySpectateCombatChaosDiceAndDps(Database db, P12WaveStateDao dao)

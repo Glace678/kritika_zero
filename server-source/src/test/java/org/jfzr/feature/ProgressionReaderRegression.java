@@ -135,7 +135,7 @@ public final class ProgressionReaderRegression {
           "expired imprinting rejections must not mutate wallet, inventory, or slots");
       sql.execute("INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,"
           + "item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,enhance_level,expire_time,tab) VALUES"
-          + "(3,11," + SlotKey.of(2) + ",2,3,0,'TimedImp',0,'LOW',100,3,0,0,'2099-01-01 00:00:00',3)");
+          + "(3,11," + SlotKey.of(2) + ",2,3,0,'TimedImp',0,'LOW',100,4,0,0,'2099-01-01 00:00:00',3)");
       require(ImprintingStore.equipImprinting(db, 11, 0, "TimedImp", 0) == 0,
           "unexpired timed imprinting must equip");
       sql.execute("DELETE FROM p8_imprinting_slot WHERE character_id=11");

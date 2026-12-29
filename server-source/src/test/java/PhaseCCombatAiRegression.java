@@ -719,8 +719,8 @@ public final class PhaseCCombatAiRegression {
       buffs.addFloor(new BuffTickScheduler.FloorEffect(
           621, 1, "F_Perm", 0, 0, 0, 0, 0, 1, Long.MAX_VALUE, true));
       List<BuffTickScheduler.FloorEffect> permFloors = buffs.activeFloors(100L);
-      check(permFloors.size() == 1 && permFloors.get(0).endTimeMs() < Long.MAX_VALUE,
-          "Long.MAX_VALUE floor endTimeMs is clamped to bounded duration");
+      check(permFloors.isEmpty(),
+          "Long.MAX_VALUE floor endTimeMs is strictly rejected");
     }
   }
 

@@ -186,6 +186,7 @@ public final class TownShopRejectionBoundaryRegression {
     var session = new Session("shop-rejection-test", channel, Stage.GAME);
     session.account("shop-boundary");
     session.accountId(role.accountId());
+    ctx.sessions().claimAccountOwnership(session);
     session.selectCharacter(role);
     session.playerSerial(1);
     session.villageEntry(true);

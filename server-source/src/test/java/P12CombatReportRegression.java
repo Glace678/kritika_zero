@@ -217,6 +217,7 @@ public final class P12CombatReportRegression {
       check(FairPlayReportBridge.enforceReportsEnabled(), "enforceReports enabled");
 
       // OP_REBIRTH_POS warp resets baseline -> no false positive on subsequent valid sync
+      P12CombatReports.authorizeRebirth(session);
       P12CombatReports.handle(
           db, session, new Packet(P12CombatReports.OP_REBIRTH_POS, rebirthPoseBody(500f, 0f, 500f)),
           null, null);

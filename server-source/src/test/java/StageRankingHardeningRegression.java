@@ -53,7 +53,66 @@ public final class StageRankingHardeningRegression {
     check(handled, "dispatched op=0x" + Integer.toHexString(opcode));
     P12BinaryWireCodec.RouteSchema schema = P12BinaryWireCodec.route(opcode);
     check(sink.size() == 1, "single reply for op=0x" + Integer.toHexString(opcode));
-    return P12BinaryWireCodec.decodeReply(schema, sink.get(0).body());
+    byte[] replyBody = sink.get(0).body();
+    if (!StageRankingStore.supportsStageRank(opcode)) {
+      return P12BinaryWireCodec.decodeReply(schema, replyBody);
+    }
+    var reader = new org.jfzr.protocol.PacketReader(replyBody);
+    var decoded = new java.util.LinkedHashMap<String, Object>();
+    boolean isWave =
+        opcode == P12CombatStageService.OP_MONSTER_WAVE_RANK
+            || opcode == P12CombatStageService.OP_SEARCH_MONSTER_WAVE_RANK;
+    for (P12BinaryWireCodec.FieldSpec field : schema.fields()) {
+      Object value =
+          switch (field.type()) {
+            case "bool" -> reader.u8() != 0;
+            case "u8", "i8" -> reader.u8();
+            case "u16", "i16" -> reader.u16();
+            case "u32", "i32" -> reader.u32();
+            case "u64", "i64" -> reader.u64();
+            case "date_time" -> {
+              reader.u16();
+              reader.u16();
+              yield reader.u64();
+            }
+            case "struct_hdr" -> {
+              reader.u16();
+              reader.u16();
+              yield 0;
+            }
+            case "wstring" -> {
+              int units = reader.u16();
+              byte[] raw = reader.bytes(units * 2);
+              yield new String(raw, 0, Math.max(0, raw.length - 2), java.nio.charset.StandardCharsets.UTF_16LE);
+            }
+            case "array" -> {
+              reader.u16();
+              reader.u16();
+              int count = (int) reader.u32();
+              for (int i = 0; i < count; i++) {
+                reader.u16();
+                reader.u16();
+                reader.u32();
+                reader.u64();
+                int units = reader.u16();
+                reader.bytes(units * 2);
+                reader.u32();
+                reader.u64();
+                reader.u32();
+                if (!isWave) {
+                  reader.u32();
+                  reader.u32();
+                }
+                reader.u8();
+              }
+              yield count;
+            }
+            default -> throw new IllegalArgumentException("Unsupported type: " + field.type());
+          };
+      decoded.put(field.name(), value);
+    }
+    check(reader.remaining() == 0, "no trailing bytes for op=0x" + Integer.toHexString(opcode));
+    return decoded;
   }
 
   private static long asLong(Map<String, Object> map, String key) {

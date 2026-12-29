@@ -391,6 +391,7 @@ public final class AdminControlPlane implements AutoCloseable {
       } catch (IllegalArgumentException ex) {
         reply(httpExchange, 400, Map.of("error", "invalid_request"));
       } catch (Exception ex) {
+        log.warn("[admin-http] internal request failure path={}", httpExchange.getRequestURI().getRawPath(), ex);
         reply(httpExchange, 500, Map.of("error", "unavailable"));
       } finally {
         inFlight.release();

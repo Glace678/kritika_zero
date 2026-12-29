@@ -174,7 +174,7 @@ public final class LoopG11CashShopClosureRegression {
         "0x0040 rejects VIP-only package for non-VIP");
 
     // 3. Grant VIP -> check class mismatch
-    exec(db, "INSERT INTO account_vip(account_id,vip_step,membership_expire) VALUES(1,2,'')");
+    exec(db, "INSERT INTO account_vip(account_id,vip_step,membership_expire) VALUES(1,2,'2099-12-31 23:59:59')");
     exec(db, "UPDATE cash_product SET usable_class=99 WHERE product_id='entitlement_40'");
     check(((Number) dispatch(db, alice, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE, new byte[0])
             .get("Result")).intValue() == 1,

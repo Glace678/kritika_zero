@@ -378,15 +378,6 @@ public final class DailyMissionService {
     return pending;
   }
 
-  private static boolean isEligible(
-      Connection connection, long owner, DailyMissionRules.Rule rule, int level, LocalDate day)
-      throws SQLException {
-    return level >= rule.minLevel()
-        && level <= rule.maxLevel()
-        && (rule.days().isEmpty() || rule.days().contains(day.getDayOfWeek()))
-        && (rule.prerequisite().isBlank() || completionExists(connection, owner, rule.prerequisite()));
-  }
-
   private static boolean isPointRule(DailyMissionRules.Rule rule) {
     return rule.event() == DailyMissionRules.Event.DAY_POINT
         || rule.event() == DailyMissionRules.Event.WEEK_POINT;

@@ -2626,15 +2626,6 @@ public final class PhaseCMultiplayerRegression {
     }
   }
 
-  private static void awaitLatch(CountDownLatch gate) {
-    try {
-      gate.await(5, TimeUnit.SECONDS);
-    } catch (InterruptedException ex) {
-      Thread.currentThread().interrupt();
-      throw new AssertionError("latch interrupted", ex);
-    }
-  }
-
   private static void waitFuture(Future<?> future, String label) {
     try {
       future.get(5, TimeUnit.SECONDS);

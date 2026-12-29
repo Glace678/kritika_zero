@@ -51,6 +51,7 @@ public final class PhaseBStageReplayRegression {
       Session session = new Session("phase-b2-test", channel, Stage.GAME);
       session.account("b2user");
       session.accountId(1L);
+      ctx.sessions().claimAccountOwnership(session);
       session.playerSerial(1001);
       var role = ctx.characters().findById(1L);
       check(role != null, "seeded character exists");
@@ -58,7 +59,8 @@ public final class PhaseBStageReplayRegression {
       if (args.length == 1 && runTargeted(args[0], ctx, handler, session, channel, db)) {
         return;
       }
-      testDynamicFrames(handler, session, channel);
+      testDynamicFrames(ctx, handler, session, channel);
+      ctx.sessions().claimAccountOwnership(session);
       session.selectCharacter(role);
       StageWarpPresenceCases.testStepInWarpGate(handler, session, channel, db);
       testCrossMapWarpGate(handler, session, channel, db);
@@ -236,6 +238,10 @@ public final class PhaseBStageReplayRegression {
         "equipment_slot_map", "p4_account_collection"), false);
     try (Connection c = db.open(); Statement s = c.createStatement()) {
       s.execute("CREATE TABLE IF NOT EXISTS ClassInfo(row_id INTEGER PRIMARY KEY, Id TEXT, ClassType TEXT, BaseClass TEXT)");
+      try {
+        s.execute("ALTER TABLE ClassInfo ADD COLUMN BaseClass TEXT");
+      } catch (java.sql.SQLException ignored) {
+      }
       s.execute("CREATE TABLE IF NOT EXISTS stage_default_license(class_code TEXT, stage_id TEXT, difficulty TEXT, source TEXT)");
       s.execute("CREATE TABLE IF NOT EXISTS quest_stage_license_reward(stage_id TEXT, difficulty TEXT, quest_id TEXT, event TEXT)");
       s.execute("CREATE TABLE IF NOT EXISTS character_quest(character_id INTEGER, quest_id TEXT, state TEXT, on_notice INTEGER DEFAULT 0, notice_order INTEGER, PRIMARY KEY(character_id, quest_id))");
@@ -315,6 +321,7 @@ public final class PhaseBStageReplayRegression {
     s.execute("INSERT OR IGNORE INTO SectorSpecificEventInfo VALUES(1,'Sector','1','0','Ep01Village01_Loc01','ENTER_LOCATION','0')");
     s.execute("INSERT OR IGNORE INTO stage_difficulty_rule VALUES('Ep01Stage01','NORMAL'),('Ep01Stage01','CHALLENGE')");
     s.execute("INSERT OR IGNORE INTO account(id,login,password_hash,cash_point,bound_cash_point) VALUES(1,'b2user','x',50,25)");
+    s.execute("INSERT OR IGNORE INTO account(id,login,password_hash,cash_point,bound_cash_point) VALUES(2,'b2user_sw','x',0,0)");
     s.execute("INSERT OR IGNORE INTO account_login_profile(account_id) VALUES(1)");
     s.execute("INSERT OR IGNORE INTO account_dye_point VALUES(1,12)");
     s.execute("INSERT OR IGNORE INTO game_character(id,account_id,slot_index,name,class_id,level,exp,gold) VALUES(1,1,0,'HeroB2',1,1,0,100)");
@@ -322,14 +329,42 @@ public final class PhaseBStageReplayRegression {
     s.execute("INSERT OR IGNORE INTO character_stage_license VALUES(1,'Ep01Stage01','NORMAL',1,0,'TEST')");
   }
 
-  private static void testDynamicFrames(GameHandler handler, Session session, EmbeddedChannel channel) throws Exception {
+  private static void testDynamicFrames(
+      GameContext ctx, GameHandler handler, Session session, EmbeddedChannel channel) throws Exception {
     check(!Boolean.parseBoolean(System.getProperty("jfzr.replay.legacyFallback", "false")), "legacy fallback defaults false");
+    EmbeddedChannel swCh = new EmbeddedChannel();
+    EmbeddedChannel gwCh = new EmbeddedChannel();
+    try {
+      Session gwSession = new Session("phase-b2-gw", gwCh, Stage.GATEWAY);
+      gwSession.account("b2user_sw");
+      Packet allow = ctx.loginFrames().allowSwitchChannel(gwSession);
+      var r = new org.jfzr.protocol.PacketReader(allow.body());
+      r.u32();
+      int chUnits = r.u16();
+      String chId = new String(r.bytes(chUnits * 2), 0, Math.max(0, chUnits * 2 - 2), java.nio.charset.StandardCharsets.UTF_16LE);
+      int acctUnits = r.u16();
+      String acctId = new String(r.bytes(acctUnits * 2), 0, Math.max(0, acctUnits * 2 - 2), java.nio.charset.StandardCharsets.UTF_16LE);
+      int tokUnits = r.u16();
+      String tok = new String(r.bytes(tokUnits * 2), 0, Math.max(0, tokUnits * 2 - 2), java.nio.charset.StandardCharsets.UTF_16LE);
+      Session swSession = new Session("phase-b2-sw", swCh, Stage.GAME);
+      ctx.sessions().add(swSession);
+      byte[] swBody = new org.jfzr.protocol.PacketWriter()
+          .bytes(RoleListBuilder.wstr(chId))
+          .bytes(RoleListBuilder.wstr(acctId))
+          .bytes(RoleListBuilder.wstr(tok))
+          .toByteArray();
+      dispatch(handler, swSession, 46725, swBody);
+      List<Integer> sw = drainOpcodes(swCh);
+      check(sw.contains(49034), "dynamic SwitchChannel 0xBF8A emitted");
+      ctx.sessions().remove(swSession);
+    } finally {
+      swCh.finishAndReleaseAll();
+      gwCh.finishAndReleaseAll();
+    }
+    ctx.sessions().claimAccountOwnership(session);
     session.currentStage("Ep01Village01");
     session.combatSector("Sector01");
     session.villageEntry(true);
-    dispatch(handler, session, 4761, RoleListBuilder.wstr("local-game"));
-    List<Integer> sw = drainOpcodes(channel);
-    check(sw.contains(49034), "dynamic SwitchChannel 0xBF8A emitted");
 
     dispatch(handler, session, 48859, new byte[0]);
     check(drainOpcodes(channel).contains(61336), "dynamic SecondPassword 0xEF98 emitted");

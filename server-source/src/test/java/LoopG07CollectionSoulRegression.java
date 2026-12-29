@@ -745,7 +745,10 @@ public final class LoopG07CollectionSoulRegression {
 
   private static void testSoulSlotBackfillEnhanceAndSynthesis(Database db, String root)
       throws Exception {
-    execSql(db, "INSERT INTO game_character VALUES (103,1,'HeroC',60,50000),(104,2,'HeroD',60,50000)");
+    execSql(db, "INSERT OR REPLACE INTO game_character VALUES (103,1,'HeroC',60,50000),(104,2,'HeroD',60,50000)");
+    execSql(db, "DELETE FROM character_inventory WHERE character_id IN (103,104)");
+    execSql(db, "DELETE FROM p9_goods WHERE owner IN (103,104)");
+    execSql(db, "DELETE FROM p9_souls WHERE owner IN (103,104)");
     execSql(
         db,
         "INSERT INTO character_inventory(character_id,item_id,stack_count,slot_index,tab)"

@@ -142,16 +142,16 @@ public final class LiveGmAndBanRegression {
         verifyGmRoleGrantAuditActive(db);
         verifyHealthAndAudit(db, adminClient, base, aCookie);
         verifyConsoleSessionAudit(db, adminClient, base, aCookie, csrf);
+        verifySecurityDenialAndViewAudit(db, base);
       }
       verifyMutePersistenceAcrossRestart(db, sessions);
       verifyGmRoleGrantAuditOfflineAndRestart(db, sessions);
       verifyAdminBindHostIpRejection(dir);
+      verifyFairPlayThresholdSnapshotAndConcurrency(dir, sessions);
+      verifyAuditBeforeSideEffectsOnClosedEngine(db, sessions);
     } finally {
       cleanFixture(dir);
     }
-      verifyFairPlayThresholdSnapshotAndConcurrency(dir, sessions);
-        verifySecurityDenialAndViewAudit(db, base);
-      verifyAuditBeforeSideEffectsOnClosedEngine(db, sessions);
     System.out.println("LiveGmAndBanRegression PASS assertions=" + assertions);
   }
 
@@ -1260,7 +1260,8 @@ public final class LiveGmAndBanRegression {
             aCookie,
             csrf,
             form("action", "send_mail", "owner", "10", "title", "GM单封撤回测试", "gold", "321"));
-    ok(gmSendRes.statusCode() == 200 && gmSendRes.body().contains("\"sentCount\":1"), "gm mail sent");
+    ok(gmSendRes.statusCode() == 200 && gmSendRes.body().contains("\"sentCount\":1"),
+        "gm mail sent status=" + gmSendRes.statusCode() + " body=" + gmSendRes.body());
     long gmMailId;
     try (var conn = db.open()) {
       gmMailId =

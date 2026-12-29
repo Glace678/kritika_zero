@@ -279,7 +279,7 @@ public final class AdminControlPlaneRegression {
                   org.jfzr.fairplay.FairPlayEnforcementEngine.Policy.standard());
           var event = org.jfzr.fairplay.CombatConsistencyValidator.damage(141, 100);
           org.jfzr.fairplay.SessionObservations.add(db, scorer.assess(1, 1000, event));
-          browser(db);
+          browser();
           System.out.println("LOCAL_QA " + base + " " + TEST_PASSWORD);
           System.out.flush();
           System.in.read();

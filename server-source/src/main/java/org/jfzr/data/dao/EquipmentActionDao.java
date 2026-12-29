@@ -184,10 +184,14 @@ public final class EquipmentActionDao {
     if (previous != null) {
       moveToBag(connection, role, previous, tab, bagSlot);
     }
+    String expireClause =
+        org.jfzr.economy.TradeModels.columnExists(connection, "character_inventory", "expire_time")
+            ? " AND (coalesce(expire_time,'')='' OR julianday(expire_time)>julianday('now'))"
+            : "";
     try (var update = connection.prepareStatement(
         "UPDATE character_inventory SET equipped=1,slot_index=-1,slot_key=0"
             + " WHERE id=? AND character_id=? AND equipped=0"
-            + " AND (coalesce(expire_time,'')='' OR julianday(expire_time)>julianday('now'))")) {
+            + expireClause)) {
       update.setLong(1, source.id());
       update.setLong(2, role);
       if (update.executeUpdate() != 1) {
@@ -229,9 +233,14 @@ public final class EquipmentActionDao {
   private static void validate(
       Connection connection, long validateId, FeatureDb.InvRow invRow, String validateKey)
       throws Exception {
+    String expireClause =
+        org.jfzr.economy.TradeModels.columnExists(connection, "character_inventory", "expire_time")
+            ? " AND (coalesce(v.expire_time,'')='' OR julianday(v.expire_time)>julianday('now'))"
+            : "";
     try (PreparedStatement findCharacterInventory =
         connection.prepareStatement(
-            "SELECT i.EquipInfo_EquipPart,i.EquipInfo_EquipCategory,i.EquipInfo_LimitLevel,i.StatusCondition_key,ch.level,ci.EquipCategories FROM character_inventory v JOIN ItemInfo i ON i.row_id=v.item_row_id AND i.Id=v.item_id JOIN game_character ch ON ch.id=v.character_id JOIN ClassInfo ci ON CAST(ci.ClassType AS INTEGER)=ch.class_id WHERE v.id=? AND v.character_id=? AND (coalesce(v.expire_time,'')='' OR julianday(v.expire_time)>julianday('now'))")) {
+            "SELECT i.EquipInfo_EquipPart,i.EquipInfo_EquipCategory,i.EquipInfo_LimitLevel,i.StatusCondition_key,ch.level,ci.EquipCategories FROM character_inventory v JOIN ItemInfo i ON i.row_id=v.item_row_id AND i.Id=v.item_id JOIN game_character ch ON ch.id=v.character_id JOIN ClassInfo ci ON CAST(ci.ClassType AS INTEGER)=ch.class_id WHERE v.id=? AND v.character_id=?"
+                + expireClause)) {
       findCharacterInventory.setLong(1, invRow.id());
       findCharacterInventory.setLong(2, validateId);
 

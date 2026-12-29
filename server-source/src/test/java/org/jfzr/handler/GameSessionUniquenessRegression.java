@@ -442,6 +442,10 @@ public final class GameSessionUniquenessRegression {
     int charId = Math.toIntExact(hero.id());
     try (Connection conn = ctx.database().open();
         Statement st = conn.createStatement()) {
+      st.execute("CREATE TABLE IF NOT EXISTS StageInfo(row_id INTEGER PRIMARY KEY, Id TEXT)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS Sector(row_id INTEGER PRIMARY KEY, Id TEXT,"
+              + " _parent_table TEXT, _parent_row_id TEXT, _ordinal INTEGER)");
       st.execute(
           "INSERT OR IGNORE INTO character_progress(character_id, current_village) VALUES("
               + charId

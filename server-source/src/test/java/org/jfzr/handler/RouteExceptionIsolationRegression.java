@@ -68,7 +68,7 @@ public final class RouteExceptionIsolationRegression {
       verifyRouteRuntimeIsolation(handler, actor);
       verifyErrorPropagates(handler, actor);
       verifyPreCharacterUnregisteredAndDisabledProtocolGating(ctx, handler, actor);
-      verifyLoadingGateDefaultDeny(handler, actor);
+      verifyLoadingGateDefaultDeny(ctx, handler, actor);
       verifyEconomyTransientFailureReplies(ctx, handler, actor);
     }
     System.out.println("ROUTE_EXCEPTION_ISOLATION PASS scenarios=A,B,C,D");
@@ -228,7 +228,7 @@ public final class RouteExceptionIsolationRegression {
       GameContext ctx, GameHandler handler, CharacterDao.Character actor) {
     EmbeddedChannel selectedChannel = new EmbeddedChannel();
     try {
-      Session selected = createSession(selectedChannel, actor);
+      Session selected = createSession(ctx, selectedChannel, actor);
       long hitsBefore = handler.unregisteredOpcodeHits();
       handler.onPacket(selected, new Packet(0xBEEF, new byte[0]));
       require(
@@ -305,14 +305,14 @@ public final class RouteExceptionIsolationRegression {
   }
 
   private static void verifyLoadingGateDefaultDeny(
-      GameHandler handler, CharacterDao.Character actor) {
+      GameContext ctx, GameHandler handler, CharacterDao.Character actor) {
     EmbeddedChannel channel = new EmbeddedChannel();
     Logger logger = (Logger) LoggerFactory.getLogger(GameHandler.class);
     var appender = new ListAppender<ILoggingEvent>();
     appender.start();
     logger.addAppender(appender);
     try {
-      Session session = createSession(channel, actor);
+      Session session = createSession(ctx, channel, actor);
       require(session.gate().open("sector_transfer"), "loading gate must open");
       require(session.gate().isOpen(), "loading gate must report open");
 

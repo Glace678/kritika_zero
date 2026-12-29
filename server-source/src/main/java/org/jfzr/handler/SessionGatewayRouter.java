@@ -344,6 +344,8 @@ final class SessionGatewayRouter {
         game.cleanupOnlineModesOnDisconnect(session);
         org.jfzr.game.MonsterLootSync.purgeRunIfChanged(
             game.ctx, session.characterId(), session.dungeonRunId(), null);
+      } else if (!persistSharedState && session.characterId() > 0) {
+        game.partyService.onDisconnect(session);
       }
       StageWarpPresence.forget(session);
       if (game.villagePositions != null) {

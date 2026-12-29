@@ -550,6 +550,7 @@ public final class VillagePositionStream {
     } else {
       state = ensureMotionState(sender, state, sameCtx);
     }
+    state.lastAcceptedPos = copyPoint(pos);
     recordAcceptedStamp(state, now, kind, stamp);
     return true;
   }
@@ -582,7 +583,6 @@ public final class VillagePositionStream {
 
   private static void recordAcceptedStamp(MotionState state, long now, StampKind kind, int stamp) {
     state.lastAcceptedNanos = now;
-    state.lastAcceptedPos = copyPoint(pos);
     if (kind == StampKind.POSITION) {
       state.lastPositionTimestamp = stamp;
       state.hasPositionTimestamp = true;

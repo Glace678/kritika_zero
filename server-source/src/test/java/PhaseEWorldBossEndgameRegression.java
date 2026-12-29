@@ -109,6 +109,21 @@ public final class PhaseEWorldBossEndgameRegression {
     check(Arrays.equals(emptyInfo.body(), Phase8EconomyCodec.worldBossInfoEmpty().body()),
         "empty info mismatch");
     WorldBossCatalog catalog = WorldBossCatalog.load(resRoot).orElse(null);
+    if (catalog != null) {
+      try (Connection conn = db.open();
+          var ps =
+              conn.prepareStatement(
+                  "INSERT OR IGNORE INTO ItemInfo(row_id,Id,InventoryTab,MaxStackCount,MaxPossessionLimit,Grade,EquipInfo_MaxDurability)"
+                      + " VALUES(?,?,'CONSUME_TAB',99,0,'HIGH',100.0)")) {
+        long rowId = 8000L;
+        for (WorldBossCatalog.Item item : catalog.items().values()) {
+          ps.setLong(1, rowId++);
+          ps.setString(2, item.id());
+          ps.addBatch();
+        }
+        ps.executeBatch();
+      }
+    }
     check(catalog == null || catalog.scheduledWindow(now, java.time.ZoneOffset.ofHours(8)).isPresent(),
         "catalog window");
     WorldBossService.BossInstance inst = WorldBossService.spawnInstance(
@@ -400,7 +415,7 @@ public final class PhaseEWorldBossEndgameRegression {
     check(col.bookmarks().contains("TestBookmark") && col.collectedIds().contains("TestPetSet"),
         "collection rows");
     check(col.cardTypes() == 1 && col.totalCards() == 3, "card totals aggregated");
-    var force = Phase9ForceActivities.querySnapshot(db, 101L);
+    var force = Phase9ForceActivities.querySnapshot(db, 101L, null);
     check(force.forces().size() == 1 && force.cubes().size() == 1, "force rows");
     check(Double.valueOf(25.0).equals(force.aggregatedStats().get("AttackPower")), "force stat agg");
     check(Double.valueOf(4.0).equals(force.aggregatedStats().get("tolerance.0")), "tolerance agg");

@@ -80,7 +80,6 @@ final class StageLifecycleRouter {
         beforeDebit,
         accepted -> {
           StageLicenseDao.Stage currentStage = accepted.stage();
-          var combat = clientSession.stageRoom().combat();
           org.jfzr.combat.ChaosTower route = preparedTower[0];
           RoleIdentityFrames.sendEnter151IfPending(game, clientSession);
           boolean reset = prepareStageEntry(
@@ -93,6 +92,7 @@ final class StageLifecycleRouter {
                 game.ctx, previousCharacterId, previousRunId, clientSession.dungeonRunId());
           }
           StageWarpPresence.clearCharacter(game.ctx.database(), clientSession);
+          var combat = clientSession.stageRoom().combat();
           configureStageSector(game, clientSession, combat, route, reset);
           accepted.bindPractice(game.ctx, clientSession, request);
           if (clientSession.villageEntry()) {

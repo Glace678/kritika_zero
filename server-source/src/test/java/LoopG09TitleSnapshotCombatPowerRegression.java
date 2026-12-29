@@ -583,14 +583,18 @@ public final class LoopG09TitleSnapshotCombatPowerRegression {
               + "owner INTEGER NOT NULL, mission TEXT NOT NULL, period TEXT NOT NULL,"
               + "accepted_at INTEGER NOT NULL, claimed_at INTEGER, points INTEGER NOT NULL DEFAULT 0,"
               + "PRIMARY KEY(owner, mission, period))");
+      java.time.LocalDate bizDay =
+          java.time.ZonedDateTime.now(ZoneId.of("Asia/Shanghai")).minusHours(6).toLocalDate();
       long claimedToday =
-          LocalDate.now(ZoneId.of("Asia/Shanghai"))
+          bizDay
               .atTime(8, 0)
               .atZone(ZoneId.of("Asia/Shanghai"))
               .toEpochSecond();
       exec(
           db,
-          "INSERT INTO p4_daily_mission VALUES(1,'M1','2026-12-28',"
+          "INSERT INTO p4_daily_mission VALUES(1,'M1','"
+              + bizDay
+              + "',"
               + claimedToday
               + ","
               + claimedToday
@@ -844,8 +848,8 @@ public final class LoopG09TitleSnapshotCombatPowerRegression {
       var views = RoleSnapshotProjector.activeOwnedTitleViews(db, 1L, now);
       var legacyTitles = RoleSnapshotProjector.activeOwnedTitles(db, 1L, now);
       check(
-          views.size() == 2 && legacyTitles.size() == 2,
-          "single-connection activeOwnedTitles must degrade gracefully when meta table is absent");
+          views.size() == 1 && legacyTitles.size() == 1,
+          "single-connection activeOwnedTitles must expire missing-meta timed titles while retaining permanent titles");
     }
     System.out.println("PASS expiry clamp, 0x23b5 wire decode, and missing meta table fallback");
   }

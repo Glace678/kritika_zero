@@ -271,7 +271,11 @@ final class GmMailOperations {
       return new SendOutcome(null, "mail_quota_exceeded");
     }
     long at = now();
-    long batchToken = at * 1000L + services.mailSeq().incrementAndGet();
+    long minExisting = scalar(connection, "SELECT COALESCE(MIN(milestone), 0) FROM track2_mail");
+    long batchToken = Math.max(at * 1000L + services.mailSeq().incrementAndGet(), 1L);
+    if (minExisting < 0L && -minExisting >= batchToken) {
+      batchToken = Math.addExact(-minExisting, 1L);
+    }
     long batchMilestone = -batchToken;
     String batchId = BATCH_ID_PREFIX + batchToken;
     List<Long> mailIds = new ArrayList<>(recipients.size());

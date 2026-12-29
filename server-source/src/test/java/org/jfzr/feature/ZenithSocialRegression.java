@@ -241,7 +241,7 @@ public final class ZenithSocialRegression {
         statement.execute("UPDATE game_character SET delete_at=NULL WHERE id=101");
       }
       expect(alice, 0x65EF, EMPTY, true);
-      expect(bob, 0x65EF, EMPTY, true);
+      expect(bob, 0x65EF, EMPTY, false);
     }
     check(dao.loadFriendRelations(102).isEmpty() && dao.loadFriendRelations(104).isEmpty(),
         "account quota test left residual rows");

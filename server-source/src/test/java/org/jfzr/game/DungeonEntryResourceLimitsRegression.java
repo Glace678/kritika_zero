@@ -474,6 +474,7 @@ public final class DungeonEntryResourceLimitsRegression {
     try {
       Session session = makeSession(5, 5, STAGE_VILLAGE, true, channel);
       session.account("u5");
+      ctx.sessions().claimAccountOwnership(session);
       Packet warpPkt = buildSectorChangePacket("WarpToNormal");
       handler.onPacket(session, warpPkt);
       check(drainReceived1293(channel), "cross-stage warp with 0 fatigue must emit 1293");
@@ -486,6 +487,7 @@ public final class DungeonEntryResourceLimitsRegression {
           "UPDATE character_fatigue SET business_day='" + today + "', base_spent=0 WHERE character_id=5");
       Session towerSession = makeSession(5, 5, ChaosTower.ID, false, channel);
       towerSession.account("u5");
+      ctx.sessions().claimAccountOwnership(towerSession);
       installDummyTower(towerSession);
       byte[] body = encodeStartStageBody(ChaosTower.ID, false);
       handler.onPacket(towerSession, new Packet(53775, body));
@@ -511,6 +513,7 @@ public final class DungeonEntryResourceLimitsRegression {
     try {
       Session session = makeSession(6, 6, STAGE_VILLAGE, true, channel);
       session.account("u6");
+      ctx.sessions().claimAccountOwnership(session);
       handler.onPacket(session, buildSectorChangePacket("WarpToCrossEndgame"));
       List<Integer> ops = drainOpcodes(channel);
       check(ops.contains(1293), "cross-stage persist failure must emit 1293: " + ops);
@@ -538,6 +541,7 @@ public final class DungeonEntryResourceLimitsRegression {
     try {
       Session session = makeSession(7, 7, STAGE_VILLAGE, true, channel);
       session.account("u7");
+      ctx.sessions().claimAccountOwnership(session);
       byte[] body = encodeStartStageBody(ChaosTower.ID, false);
       handler.onPacket(session, new Packet(53775, body));
       List<Integer> ops = drainOpcodes(channel);
@@ -578,11 +582,13 @@ public final class DungeonEntryResourceLimitsRegression {
     try (var pool = Executors.newFixedThreadPool(threads)) {
       List<Future<?>> futures = new ArrayList<>();
       for (int i = 0; i < threads; i++) {
+        final int workerIdx = i;
         futures.add(pool.submit(() -> {
           var channel = new EmbeddedChannel();
           try {
             Session session = makeSession(8, 8, STAGE_VILLAGE, true, channel);
-            session.account("u8");
+            session.account("u8-" + workerIdx);
+            ctx.sessions().claimAccountOwnership(session);
             ready.countDown();
             go.await(5, TimeUnit.SECONDS);
             handler.onPacket(session, buildSectorChangePacket("WarpToCrossEndgame"));

@@ -135,6 +135,8 @@ final class OpcodeCatalog {
           OP_STAGE_LOAD_REPORT,
           OP_ACTORS_LOADED,
           OP_SYNC_PROGRESS,
+          OP_STAGE_ENTER_MID,
+          OP_RETURN_VILLAGE,
           OP_REQUEST_SERVER_TIME,
           OP_REQUEST_SWITCH_CHANNEL,
           OP_GATEWAY_SELECTION_D102,

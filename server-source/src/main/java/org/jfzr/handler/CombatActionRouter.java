@@ -462,7 +462,6 @@ public final class CombatActionRouter {
       return;
     }
     org.jfzr.combat.CombatFeedbackSync.start(game.ctx, clientSession);
-    byte[] payload = capProjectileHitBody(packet.body());
     auditProjectileHit(
         clientSession,
         payload,

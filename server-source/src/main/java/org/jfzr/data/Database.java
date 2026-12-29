@@ -445,6 +445,12 @@ public final class Database implements AutoCloseable {
       // Fresh/minimal probe databases may not have imported SDB tables yet.
       ensureCatalogIndex(
           connection,
+          "game_character",
+          java.util.Set.of("name", "delete_at"),
+          "CREATE UNIQUE INDEX IF NOT EXISTS idx_character_active_name"
+              + " ON game_character(name) WHERE delete_at IS NULL");
+      ensureCatalogIndex(
+          connection,
           "ClassInfo",
           java.util.Set.of("classtype"),
           "CREATE INDEX IF NOT EXISTS idx_track4_class_type_numeric ON ClassInfo(CAST(ClassType AS"

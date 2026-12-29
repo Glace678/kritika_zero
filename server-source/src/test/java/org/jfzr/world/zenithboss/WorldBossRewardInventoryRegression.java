@@ -264,7 +264,7 @@ public final class WorldBossRewardInventoryRegression {
 
   private static long spawnAndKill(Database db, long characterId, Instant t0) throws SQLException {
     WorldBossService.ensureSchema(db);
-    var inst = WorldBossService.spawnInstance(db, 0, 1, "S", "N", 1000L, t0, t0.plusSeconds(300));
+    var inst = WorldBossService.spawnInstance(db, 0, 1, "S", "N", 1000L, t0, t0.plusSeconds(300), t0);
     var hit = WorldBossService.recordDamage(
         db, inst.instanceId(), characterId, "Hero", 0L, 1, 1000L, t0.plusSeconds(10));
     check(hit.applied() && hit.killedNow(), "boss killed in fixture");

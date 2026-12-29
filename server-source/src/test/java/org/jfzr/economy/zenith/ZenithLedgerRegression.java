@@ -53,9 +53,6 @@ public final class ZenithLedgerRegression {
     try (var fx = new LedgerFixture()) {
       if (args.length == 2 && "--ordinary-stock-grants".equals(args[0])) {
         inventoryGrant(fx, args[1]);
-      bettingAndJewelLedger(fx);
-      int exchangeChecks = cashExchangePartialExpiryAndAtomicity();
-          fx.checks() + exchangeChecks + hardeningChecks, fx.value(JOURNAL));
         System.out.println("PASS stock-grant " + args[1] + " checks=" + fx.checks());
         return;
       }
@@ -79,11 +76,13 @@ public final class ZenithLedgerRegression {
       batchQuestCompletionAndRollbacks(fx);
       tradeWireConfirmVersion(fx);
       immutable(fx);
+      bettingAndJewelLedger(fx);
       fx.audit();
       int metadataChecks = fallbackMetadataMigration();
+      int exchangeChecks = cashExchangePartialExpiryAndAtomicity();
       int hardeningChecks = P12ShopHardeningRegression.verifyAll();
       System.out.printf("{\"assertions\":%d,\"journalRows\":%d,\"source\":\"isolated_p9_p12\"}%n",
-          fx.checks() + metadataChecks + hardeningChecks, fx.value(JOURNAL));
+          fx.checks() + metadataChecks + exchangeChecks + hardeningChecks, fx.value(JOURNAL));
     }
   }
 

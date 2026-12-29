@@ -51,8 +51,10 @@ public final class CharacterDeleteGuardsRegression {
       verifySelectionAndLifecycleGuards(ctx, game);
       verifyLazyPurgeInCreationAndRoleList(ctx, game);
       verifyCreateClassValidation(ctx, game);
+      verifyCrossAccountActiveNameUniqueness(ctx, game);
+      verifyConcurrentCrossAccountCreationRace(ctx);
       System.out.println(
-          "CHARACTER_DELETE_GUARDS_OK: select-pending, select-expired, delete-expired, restore-expired, create-purge, rolelist-purge, create-class-validation");
+          "CHARACTER_DELETE_GUARDS_OK: select-pending, select-expired, delete-expired, restore-expired, create-purge, rolelist-purge, create-class-validation, cross-account-unique-name, concurrent-create-race");
     } finally {
       restoreProp("jfzr.db.path", prevDb);
       restoreProp("jfzr.resource.root", prevRes);
@@ -61,9 +63,6 @@ public final class CharacterDeleteGuardsRegression {
       Files.deleteIfExists(Path.of(dbPath + "-shm"));
       Files.deleteIfExists(workDir);
     }
-      verifyCrossAccountActiveNameUniqueness(ctx, game);
-      verifyConcurrentCrossAccountCreationRace(ctx);
-          "CHARACTER_DELETE_GUARDS_OK: select-pending, select-expired, delete-expired, restore-expired, create-purge, rolelist-purge, cross-account-unique-name, concurrent-create-race");
   }
 
   private static GameContext openMinimalContext(ServerConfig config) throws Exception {

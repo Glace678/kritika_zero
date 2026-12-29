@@ -276,11 +276,18 @@ public final class TcpEventLoopOwnershipRegression {
             }
           } catch (java.net.SocketTimeoutException ignored) {
             // Still open; continue dripping until server closes on READER_IDLE.
+          } catch (java.io.IOException closed) {
+            closedByServer = true;
+            break;
           }
         }
         if (!closedByServer) {
           drip.setSoTimeout(1000);
-          closedByServer = in.read() == -1;
+          try {
+            closedByServer = in.read() == -1;
+          } catch (java.io.IOException closed) {
+            closedByServer = true;
+          }
         }
       }
       require(closedByServer, "1B slow-drip loopback socket was not closed by server");

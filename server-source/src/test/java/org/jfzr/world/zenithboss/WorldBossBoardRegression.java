@@ -336,6 +336,7 @@ public final class WorldBossBoardRegression {
             long acctId = context.accounts().findOrCreate("wb_route_user", "").id();
             session.account("wb_route_user");
             session.accountId(acctId);
+            context.sessions().claimAccountOwnership(session);
             var role = context.characters().create(acctId, 0, "WbHero", 1);
             session.selectCharacter(role);
             session.playerSerial(Math.toIntExact(role.id()));

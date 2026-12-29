@@ -337,7 +337,9 @@ final class ImprintingInventory {
       Connection connection, long owner, String id, int grade, int capacity) throws SQLException {
     String sql = "SELECT id, stack_count FROM character_inventory"
         + " WHERE character_id=? AND item_id=? AND enhance_level=? AND tab=?"
-        + " AND equipped=0 AND slot_index>=0 AND slot_index<? ORDER BY slot_index ASC, id ASC";
+        + " AND equipped=0 AND slot_index>=0 AND slot_index<?"
+        + permanentFilter(connection)
+        + " ORDER BY slot_index ASC, id ASC";
     var stacks = new ArrayList<StackRow>();
     try (var query = connection.prepareStatement(sql)) {
       query.setLong(1, owner);
@@ -454,6 +456,13 @@ final class ImprintingInventory {
     insert.setInt(10, equipped);
     insert.setInt(11, IMPRINTING_TAB);
     insert.setInt(12, grade);
+  }
+
+  private static String permanentFilter(Connection connection) throws SQLException {
+    if (!TradeModels.columnExists(connection, "character_inventory", "expire_time")) {
+      return "";
+    }
+    return " AND COALESCE(expire_time,'')=''";
   }
 
   private static String expireFilter(Connection connection) throws SQLException {

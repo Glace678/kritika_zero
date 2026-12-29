@@ -46,7 +46,7 @@ final class P12CashShop {
   private static final P12EntitlementTransactions.QuotaRule PERIOD_PKG_QUOTA =
       new P12EntitlementTransactions.QuotaRule("period_package", 0, true);
   private static final P12EntitlementTransactions.QuotaRule VIP_BOOST_QUOTA =
-      new P12EntitlementTransactions.QuotaRule("vip_boost", 0, true);
+      new P12EntitlementTransactions.QuotaRule("vip_boost", 0, false);
 
   static P12EntitlementTransactions.QuotaRule quotaRuleForOpcode(int opcode) {
     return switch (opcode) {

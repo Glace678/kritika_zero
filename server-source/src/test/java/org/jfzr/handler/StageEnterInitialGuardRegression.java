@@ -299,6 +299,7 @@ public final class StageEnterInitialGuardRegression {
 
   private static void dispatch(
       GameHandler handler, Session session, EmbeddedChannel channel, Packet packet) {
+    handler.ctx.sessions().claimAccountOwnership(session);
     channel.eventLoop().execute(() -> handler.onPacket(session, packet));
     channel.runPendingTasks();
     drainFrames(channel);

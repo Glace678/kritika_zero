@@ -383,6 +383,7 @@ public final class CharacterUnbindAndDeleteRegression {
           .submit(
               () -> {
                 check(!targetCh.eventLoop().inEventLoop(), "delete runs on a different EventLoop");
+                ctx.sessions().claimAccountOwnership(deleter);
                 game.onPacket(
                     deleter,
                     new Packet(OpcodeCatalog.OP_DELETE_PLAYER, RoleListBuilder.wstr(charC.name())));

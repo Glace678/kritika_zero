@@ -96,7 +96,7 @@ public final class QuestClearAllSectorAndRepeatLimitRegression {
           + "option_choice TEXT,expire_time TEXT)");
       sql.execute("CREATE TABLE IF NOT EXISTS monster_ground_loot(character_id INTEGER,run_id TEXT,"
           + "sector_id TEXT,item_id TEXT,quantity INTEGER,state TEXT)");
-      sql.execute("CREATE TABLE character_inventory(id INTEGER PRIMARY KEY AUTOINCREMENT,"
+      sql.execute("CREATE TABLE IF NOT EXISTS character_inventory(id INTEGER PRIMARY KEY AUTOINCREMENT,"
           + "character_id INTEGER NOT NULL,slot_key INTEGER NOT NULL,slot_index INTEGER NOT NULL,"
           + "item_serial INTEGER NOT NULL,item_serial_hi INTEGER DEFAULT 0,item_id TEXT NOT NULL,"
           + "item_row_id INTEGER DEFAULT 0,grade TEXT DEFAULT 'LOW',durability REAL DEFAULT 100,"
@@ -419,6 +419,9 @@ public final class QuestClearAllSectorAndRepeatLimitRegression {
   }
 
   private static void verifyExclusiveCompletionSequential(Database db) throws Exception {
+    try (Connection conn = db.open(); var st = conn.createStatement()) {
+      st.execute("DELETE FROM character_inventory WHERE character_id=" + OWNER);
+    }
     var runtime = new QuestRuntimeDao(db, false);
     insertActive(db, "Q_EXCL_A", "支线");
     insertActive(db, "Q_EXCL_B", "支线");

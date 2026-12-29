@@ -450,6 +450,7 @@ public final class StageSameStageReentryRegression {
     Session session = new Session("reentry-test", channel, Stage.GAME);
     session.account("reentryUser");
     session.accountId(1L);
+    ctx.sessions().claimAccountOwnership(session);
     session.playerSerial(1001);
     var role = ctx.characters().findById(1L);
     require(role != null, "seeded test character missing");

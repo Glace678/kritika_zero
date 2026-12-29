@@ -233,13 +233,8 @@ final class P12CashExchange {
       overrides.put("Result", 1);
       return true;
     }
-    long orderId;
     if (stock.applied()) {
       overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
-      orderId = stock.primaryId();
-    } else {
-      orderId = stateDao.insertCashExchangeOrder(characterId, goldAmount, rate, "LISTED");
-      recordOrderMeta(stateDao, orderId, characterId, goldAmount, salePrice, expiresAtMillis);
     }
     long orderId = stock.primaryId();
     String seller = clientSession.account() == null ? "" : clientSession.account();
@@ -621,10 +616,8 @@ final class P12CashExchange {
           true, connection -> executeExpireSingleOrderInTx(connection, orderId, nowMillis));
     } catch (BusinessRejectionException rejected) {
       LOG.warn(
-          "Cash exchange order expiry rejected: orderId={}, sellerId={}, remainingGold={}, reason={}",
-          candidate.orderId(),
-          candidate.sellerId(),
-          candidate.remainingGold(),
+          "Cash exchange order expiry rejected: orderId={}, reason={}",
+          orderId,
           rejected.getMessage());
       return false;
     }
@@ -676,8 +669,7 @@ final class P12CashExchange {
       Connection connection, long orderId, int sellerId, long orderGold) throws SQLException {
     if (orderGold <= 0L
         || !TradeModels.tableExists(connection, "game_character")
-        || !TradeModels.tableExists(connection, "economy_cash_escrow")
-        || !StockLedgerRows.hasStockCharacter(connection, sellerId)) {
+        || !TradeModels.tableExists(connection, "economy_cash_escrow")) {
       return;
     }
     long[] escrow = readEscrowRow(connection, orderId);
@@ -685,32 +677,25 @@ final class P12CashExchange {
       return;
     }
     long refundGold = escrow[1];
+    if (!StockLedgerRows.hasStockCharacter(connection, sellerId)) {
+      CashEscrow.forfeitOrphan(connection, orderId, sellerId, refundGold);
+      return;
+    }
     var quote = CashEscrow.withdraw(connection, orderId, sellerId, refundGold);
-    long nextGold = StockLedgerRows.adjustCharacterWallet(connection, sellerId, refundGold, 0L)[0];
-    quote.cancel(connection, nextGold);
-  }
-
-  private static void refundExpiredEscrowInTx(Connection connection, ExpiredCandidate candidate)
-      throws SQLException {
-    var quote =
-        CashEscrow.withdraw(
-            connection, candidate.orderId(), candidate.sellerId(), candidate.remainingGold());
-    long currentGold = StockLedgerRows.readCharacterWallet(connection, candidate.sellerId())[0];
-    if (candidate.remainingGold() <= (long) Integer.MAX_VALUE - currentGold) {
-      long nextGold =
-          StockLedgerRows.adjustCharacterWallet(
-              connection, candidate.sellerId(), candidate.remainingGold(), 0L)[0];
+    long currentGold = StockLedgerRows.readCharacterWallet(connection, sellerId)[0];
+    if (refundGold <= (long) Integer.MAX_VALUE - currentGold) {
+      long nextGold = StockLedgerRows.adjustCharacterWallet(connection, sellerId, refundGold, 0L)[0];
       quote.cancel(connection, nextGold);
       return;
     }
     long mailId =
         MailService.deliverCurrencyMail(
             connection,
-            candidate.sellerId(),
-            "cash_exchange:expire:" + candidate.orderId(),
+            sellerId,
+            "cash_exchange:expire:" + orderId,
             "点券挂单到期退回",
             "您的点券交易所挂单已到期，因钱包余额接近上限，剩余托管金币已随信退回。",
-            Math.toIntExact(candidate.remainingGold()),
+            Math.toIntExact(refundGold),
             0L,
             0L,
             "点券交易所",
@@ -762,7 +747,7 @@ final class P12CashExchange {
         });
   }
 
-  private static void recordOrderMetaInTx(
+  static void recordOrderMetaInTx(
       Connection connection,
       long orderId,
       int sellerId,
@@ -774,32 +759,6 @@ final class P12CashExchange {
     if (orderId <= 0L) {
       return;
     }
-    String sql =
-        "INSERT OR REPLACE INTO p12_cash_exchange_meta"
-            + "(order_id, seller_id, initial_gold, remaining_gold, initial_dia, remaining_dia,"
-            + " expires_at, status, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, 'LISTED', ?)";
-    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
-      stmt.setLong(1, orderId);
-      stmt.setInt(2, sellerId);
-      stmt.setLong(3, gold);
-      stmt.setLong(4, gold);
-      stmt.setLong(5, dia);
-      stmt.setLong(6, dia);
-      stmt.setLong(7, expiresAt);
-      stmt.setLong(8, now);
-      stmt.executeUpdate();
-    }
-  }
-
-  static void recordOrderMetaInTx(
-      Connection connection,
-      long orderId,
-      int sellerId,
-      long gold,
-      long dia,
-      long expiresAt,
-      long now)
-      throws SQLException {
     String sql =
         "INSERT OR REPLACE INTO p12_cash_exchange_meta"
             + "(order_id, seller_id, initial_gold, remaining_gold, initial_dia, remaining_dia,"

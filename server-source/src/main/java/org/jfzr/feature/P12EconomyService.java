@@ -442,7 +442,6 @@ public final class P12EconomyService {
         long totalPool = pools[0];
         long distributable = computeDistributablePool(totalPool, round.feeBps());
         long winningPool = pools[1];
-        long distributable = totalPool - (totalPool * round.feeBps() / 10000L);
         long payout = settleCharacterTicketsInTx(
             conn, characterId, roundId, round.winningOption(), totalPool, distributable, winningPool, now);
         if (payout > 0L) {
@@ -546,7 +545,13 @@ public final class P12EconomyService {
     if (refundAll) {
       return ticket[2];
     }
-    return won ? Math.multiplyExact(ticket[2], distributable) / winPool : 0L;
+    if (!won) {
+      return 0L;
+    }
+    return BigInteger.valueOf(ticket[2])
+        .multiply(BigInteger.valueOf(distributable))
+        .divide(BigInteger.valueOf(winPool))
+        .longValueExact();
   }
 
   private static BettingRound loadLatestBettingRound(Connection conn) throws SQLException {

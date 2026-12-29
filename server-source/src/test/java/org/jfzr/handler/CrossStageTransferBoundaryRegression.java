@@ -259,6 +259,7 @@ public final class CrossStageTransferBoundaryRegression {
     Session session = new Session("boundary-" + charId, channel, Stage.GAME);
     session.account("boundaryUser");
     session.accountId(1L);
+    ctx.sessions().claimAccountOwnership(session);
     session.playerSerial(1001);
     var role = ctx.characters().findById(charId);
     check(role != null, "seeded character exists");

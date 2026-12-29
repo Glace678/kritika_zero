@@ -128,6 +128,7 @@ public final class WorldBossLifecycleRegression {
 
     Path tmpDir = Files.createTempDirectory("wb-lifecycle-pct-");
     try (Database db = openTempDb(tmpDir)) {
+      seedRewardInventoryCatalog(db);
       Instant t0 = Instant.parse("2026-12-22T10:00:00Z");
 
       // N=1, rank=1 -> percentile=1 -> hits (0,10)
@@ -216,6 +217,40 @@ public final class WorldBossLifecycleRegression {
 
   private static boolean hasItem(List<WorldBossCatalog.Item> items, String itemId) {
     return items.stream().anyMatch(item -> itemId.equals(item.id()));
+  }
+
+  private static void seedRewardInventoryCatalog(Database db) throws Exception {
+    try (Connection conn = db.open(); var st = conn.createStatement()) {
+      st.execute("CREATE TABLE IF NOT EXISTS game_character("
+          + "id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL DEFAULT 1,"
+          + " name TEXT NOT NULL DEFAULT 'Hero', level INTEGER NOT NULL DEFAULT 60)");
+      st.execute("INSERT OR IGNORE INTO game_character(id,account_id,name,level) VALUES"
+          + "(101,1,'Solo',60),(201,2,'P1',60),(202,3,'P2',60),(203,4,'P3',60),(204,5,'P4',60),(205,6,'P5',60),"
+          + "(301,7,'B1',60),(302,8,'B2',60)");
+      st.execute("CREATE TABLE IF NOT EXISTS character_inventory("
+          + "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL,"
+          + " slot_key INTEGER NOT NULL DEFAULT 0, slot_index INTEGER NOT NULL DEFAULT 0,"
+          + " item_serial INTEGER NOT NULL DEFAULT 0, item_serial_hi INTEGER NOT NULL DEFAULT 0,"
+          + " item_id TEXT NOT NULL, item_row_id INTEGER NOT NULL DEFAULT 0,"
+          + " grade TEXT DEFAULT 'LOW', durability REAL NOT NULL DEFAULT 100,"
+          + " stack_count INTEGER NOT NULL DEFAULT 1, equipped INTEGER NOT NULL DEFAULT 0,"
+          + " tab INTEGER NOT NULL DEFAULT 0, option_choice TEXT, expire_time TEXT)");
+      st.execute("CREATE TABLE IF NOT EXISTS character_inventory_expansion("
+          + "character_id INTEGER PRIMARY KEY, paid_expand_level INTEGER NOT NULL DEFAULT 0)");
+      st.execute("CREATE TABLE IF NOT EXISTS InventoryExtendLevelInfo("
+          + "ExpandLevel INTEGER, SlotSize INTEGER, CashInventoryNumber INTEGER, src_file TEXT)");
+      st.execute("INSERT INTO InventoryExtendLevelInfo VALUES(1, 32, 0, 'GeneralInfo_CN.xml')");
+      st.execute("CREATE TABLE IF NOT EXISTS inventory_tab_map(code TEXT, tab_value INTEGER, scope TEXT)");
+      st.execute("INSERT INTO inventory_tab_map VALUES('CONSUME_TAB', 1, 'ROLE')");
+      st.execute("CREATE TABLE IF NOT EXISTS ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT,"
+          + " InventoryTab TEXT, MaxStackCount INTEGER, MaxPossessionLimit INTEGER,"
+          + " Grade TEXT, EquipInfo_MaxDurability REAL)");
+      st.execute("INSERT INTO ItemInfo VALUES"
+          + "(1,'Item_Finish','CONSUME_TAB',99,0,'HIGH',100.0),"
+          + "(2,'Item_Pct10','CONSUME_TAB',99,0,'HIGH',100.0),"
+          + "(3,'Item_Pct50','CONSUME_TAB',99,0,'HIGH',100.0),"
+          + "(4,'Item_Pct100','CONSUME_TAB',99,0,'HIGH',100.0)");
+    }
   }
 
   private static Database openTempDb(Path tmpDir) throws Exception {

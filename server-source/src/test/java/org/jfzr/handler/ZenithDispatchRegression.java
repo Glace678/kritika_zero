@@ -48,7 +48,7 @@ public final class ZenithDispatchRegression {
   private static final BitSet PRE_CHARACTER = codes(
       4761, 0xD102, 0xF707, 46725, 58300, 52247, 36015, 27262, 14686, 43611, 48859, 0x97DB, 30099, 0x80EA);
   private static final BitSet LOADING_ALLOWED = codes(
-      65175, 36188, 36915, 2828, 43611, 4761, 0xD102, 0xF707, 46725, 58300, 0x97DB);
+      65175, 36188, 36915, 2828, 53775, 37951, 43611, 4761, 0xD102, 0xF707, 46725, 58300, 0x97DB);
   private static final int SPACE = 65536;
   private static final UnifiedOpcodeDispatcher<GameHandler> INDEX = GameHandler.buildRoutes();
   private static volatile int digest;

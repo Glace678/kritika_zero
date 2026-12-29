@@ -13,6 +13,7 @@ import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import org.jfzr.economy.TradeModels;
 import org.jfzr.feature.FeatureDb;
 import org.jfzr.util.SlotKey;
 
@@ -55,7 +56,7 @@ public final class RewardInventory {
     }
     var changes = new ArrayList<Removed>();
     int remaining = quantity;
-    for (var row : rows(connection, owner, item, expiryFilter(allowExpirable))) {
+    for (var row : rows(connection, owner, item, expiryFilter(connection, allowExpirable))) {
       if (remaining == 0) {
         break;
       }
@@ -106,7 +107,7 @@ public final class RewardInventory {
         connection.prepareStatement(
             "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE character_id=? AND"
                 + " item_id=? AND equipped=0 AND slot_index>=0 AND "
-                + expiryFilter(allowExpirable))) {
+                + expiryFilter(connection, allowExpirable))) {
       findCharacterInventory.setLong(1, countId);
       findCharacterInventory.setString(2, countKey);
 
@@ -167,7 +168,11 @@ public final class RewardInventory {
   }
 
 
-  private static String expiryFilter(boolean allowExpirable) {
+  private static String expiryFilter(Connection connection, boolean allowExpirable)
+      throws Exception {
+    if (!TradeModels.columnExists(connection, "character_inventory", "expire_time")) {
+      return "1=1";
+    }
     return allowExpirable ? NOT_EXPIRED : PERMANENT_ONLY;
   }
 
@@ -247,7 +252,7 @@ public final class RewardInventory {
 
   private static int fillRewardStacks(Connection connection, long owner, String item, int remaining,
       RewardDefinition reward, int capacity, List<FeatureDb.InventoryChange> changes) throws Exception {
-    for (var row : rows(connection, owner, item, PERMANENT_ONLY)) {
+    for (var row : rows(connection, owner, item, expiryFilter(connection, false))) {
       if (remaining == 0) {
         break;
       }
