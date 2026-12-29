@@ -13,10 +13,13 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.regex.Pattern;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
@@ -39,6 +42,12 @@ public final class P12KriPetEventService {
   public static final int MAX_CARDS_PER_USE = 1000;
   public static final String DEFAULT_EXP_CARD_ITEM_ID = "EV_KRIPET_EXP_CARD";
 
+  private static final Set<String> ALLOWED_EXP_CARD_ITEM_IDS = Set.of(DEFAULT_EXP_CARD_ITEM_ID);
+  private static final Pattern SAFE_ITEM_ID_PATTERN =
+      Pattern.compile("^[A-Z0-9](?:[A-Z0-9_-]*[A-Z0-9])?$");
+  private static final Pattern ALLOWED_EXP_CARD_PATTERN =
+      Pattern.compile("^[A-Z0-9_-]*KRIPET[A-Z0-9_-]*EXP[A-Z0-9_-]*CARD[A-Z0-9_-]*$");
+
   private static final String SCHEMA_DDL =
       "CREATE TABLE IF NOT EXISTS p12_kripet_growth ("
           + "character_id INTEGER NOT NULL,"
@@ -59,6 +68,22 @@ public final class P12KriPetEventService {
   private record StackRow(long rowId, int stackCount) {}
 
   private P12KriPetEventService() {}
+
+  public static boolean isAllowedExpCardItemId(String itemId) {
+    String normalized = normalizeItemId(itemId);
+    if (normalized.isEmpty()) {
+      return false;
+    }
+    if (ALLOWED_EXP_CARD_ITEM_IDS.contains(normalized)) {
+      return true;
+    }
+    return SAFE_ITEM_ID_PATTERN.matcher(normalized).matches()
+        && ALLOWED_EXP_CARD_PATTERN.matcher(normalized).matches();
+  }
+
+  private static String normalizeItemId(String itemId) {
+    return itemId == null ? "" : itemId.trim().toUpperCase(Locale.ROOT);
+  }
 
   public static int maxExpForStage(int stage) {
     if (stage < 0) {
@@ -277,26 +302,36 @@ public final class P12KriPetEventService {
 
   private static List<StackRow> queryExpCardStacks(
       Connection connection, int characterId, String itemId) throws SQLException {
+    String normalizedItemId = normalizeItemId(itemId);
+    boolean exactItem = !normalizedItemId.isEmpty();
+    if (exactItem && !isAllowedExpCardItemId(normalizedItemId)) {
+      throw new BusinessRejectionException("disallowed kripet exp card item_id");
+    }
     boolean hasEquipped = StockLedgerRows.hasColumn(connection, "character_inventory", "equipped");
-    boolean exactItem = itemId != null && !itemId.isEmpty();
     String itemClause =
         exactItem
-            ? "AND item_id = ? "
+            ? "AND UPPER(item_id) = ? "
             : "AND (item_id = ? OR UPPER(item_id) LIKE '%KRIPET%EXP%CARD%') ";
     String equippedClause = hasEquipped ? "AND equipped = 0 " : "";
     String sql =
-        "SELECT id, stack_count FROM character_inventory WHERE character_id = ? "
+        "SELECT id, stack_count, item_id FROM character_inventory WHERE character_id = ? "
             + itemClause
             + equippedClause
             + "AND stack_count > 0 ORDER BY id ASC";
-    List<StackRow> stacks = new ArrayList<>();
     try (PreparedStatement statement = connection.prepareStatement(sql)) {
       statement.setInt(1, characterId);
-      statement.setString(2, exactItem ? itemId : DEFAULT_EXP_CARD_ITEM_ID);
+      statement.setString(2, exactItem ? normalizedItemId : DEFAULT_EXP_CARD_ITEM_ID);
       try (ResultSet rows = statement.executeQuery()) {
-        while (rows.next()) {
-          stacks.add(new StackRow(rows.getLong(1), rows.getInt(2)));
-        }
+        return readAllowedStacks(rows);
+      }
+    }
+  }
+
+  private static List<StackRow> readAllowedStacks(ResultSet rows) throws SQLException {
+    List<StackRow> stacks = new ArrayList<>();
+    while (rows.next()) {
+      if (isAllowedExpCardItemId(rows.getString(3))) {
+        stacks.add(new StackRow(rows.getLong(1), rows.getInt(2)));
       }
     }
     return stacks;
@@ -352,8 +387,11 @@ public final class P12KriPetEventService {
     if (nextOff != body.length) {
       return null;
     }
-    String itemId = P12WireDecoders.tryReadWideStringAt(body, 8).trim();
+    String itemId = normalizeItemId(P12WireDecoders.tryReadWideStringAt(body, 8));
     if (itemId.isEmpty()) {
+      return new FeedRequest(petIndex, cardCount, "");
+    }
+    if (!isAllowedExpCardItemId(itemId)) {
       return null;
     }
     return new FeedRequest(petIndex, cardCount, itemId);
