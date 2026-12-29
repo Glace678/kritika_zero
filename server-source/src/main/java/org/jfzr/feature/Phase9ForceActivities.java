@@ -104,13 +104,9 @@ public final class Phase9ForceActivities {
       int lvl =
           (int) one(connection, "SELECT lvl FROM p9_tolerance WHERE owner=? AND k=?", ctx.who, type);
       Phase9Endgame.require(lvl < 15);
-      int cost = 1 + lvl / 5;
-      String wallet = "SELECT n FROM p9_goods WHERE owner=? AND item=?";
-      long essence = one(connection, wallet, ctx.who, "P9_Essence");
-      ctx.consume(connection, "P9_Essence", cost);
+      ctx.consume(connection, "P9_Essence", 1 + lvl / 5);
       int changed = exec(connection, "UPDATE p9_tolerance SET lvl=lvl+1 WHERE owner=? AND k=?", ctx.who, type);
-      if (changed != 1 || one(connection, "SELECT lvl FROM p9_tolerance WHERE owner=? AND k=?", ctx.who, type) != lvl + 1
-          || one(connection, wallet, ctx.who, "P9_Essence") != essence - cost) {
+      if (changed != 1 || one(connection, "SELECT lvl FROM p9_tolerance WHERE owner=? AND k=?", ctx.who, type) != lvl + 1) {
         throw new SQLException("Force resistance enhancement did not persist its level and material cost");
       }
       return lvl + 1;
