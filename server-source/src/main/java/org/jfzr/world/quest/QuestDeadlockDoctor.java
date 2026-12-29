@@ -207,11 +207,6 @@ public final class QuestDeadlockDoctor {
       findings.add(new Finding(Code.MISSING_ANY, id, String.join(",", new TreeSet<>(gate.any())), 0));
     }
     var accept = node.rule().accept();
-    for (String other : accept.child("InacceptableWhenCompleted").strings()) {
-      if (state.history().contains(other)) {
-        findings.add(new Finding(Code.EXCLUSIVE_HISTORY, id, other, 0));
-      }
-    }
     for (String other : accept.child("InacceptableQuests").strings()) {
       if (state.history().contains(other)) {
         findings.add(new Finding(Code.EXCLUSIVE_HISTORY, id, other, 0));
@@ -224,7 +219,11 @@ public final class QuestDeadlockDoctor {
 
   private static void inspectRole(UniversalQuestUniverse.Node node, State state, List<Finding> findings) {
     String id = node.rule().id();
-    if (!CYCLIC.contains(node.rule().category()) && state.history().contains(id)) {
+    String inacceptable = node.rule().accept().value("InacceptableWhenCompleted");
+    boolean singleCompletion = !CYCLIC.contains(node.rule().category())
+        || inacceptable.equalsIgnoreCase("true")
+        || inacceptable.equals("1");
+    if (singleCompletion && state.history().contains(id)) {
       findings.add(new Finding(Code.COMPLETED_ONCE, id, "", 0));
     }
     // Promotion or leveling after acceptance can be legitimate. These are observations, not revocation rules.

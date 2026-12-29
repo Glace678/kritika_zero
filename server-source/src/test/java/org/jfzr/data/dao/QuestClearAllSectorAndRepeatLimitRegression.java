@@ -9,7 +9,11 @@ import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.Statement;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import org.jfzr.data.Database;
+import org.jfzr.world.quest.QuestDeadlockDoctor;
 
 public final class QuestClearAllSectorAndRepeatLimitRegression {
   private static final long OWNER = 101L;
@@ -33,6 +37,9 @@ public final class QuestClearAllSectorAndRepeatLimitRegression {
       verifyLegacyClearCompatibility(db);
       verifyRepeatLimitEnforcement(db);
       verifyUnlimitedRepeatCompatibility(db);
+      verifyInacceptableWhenCompleted(db, file);
+      verifyExclusiveCompletionSequential(db);
+      verifyExclusiveCompletionConcurrent(db);
     }
     System.out.println("PASS QuestClearAllSectorAndRepeatLimitRegression");
   }
@@ -65,6 +72,13 @@ public final class QuestClearAllSectorAndRepeatLimitRegression {
           + "SkillDetailInfo_SpToLearn TEXT,SkillDetailInfo_MinLevelToLearn INTEGER,"
           + "SkillDetailInfo_LearnInterval INTEGER,SkillDetailInfo_MaxLevel INTEGER,"
           + "SkillDetailInfo_AutoLearnSkillLevel INTEGER,SkillDetailInfo_LimitedLevel INTEGER)");
+      sql.execute("CREATE TABLE character_inventory(id INTEGER PRIMARY KEY AUTOINCREMENT,"
+          + "character_id INTEGER NOT NULL,slot_key INTEGER NOT NULL,slot_index INTEGER NOT NULL,"
+          + "item_serial INTEGER NOT NULL,item_serial_hi INTEGER DEFAULT 0,item_id TEXT NOT NULL,"
+          + "item_row_id INTEGER DEFAULT 0,grade TEXT DEFAULT 'LOW',durability REAL DEFAULT 100,"
+          + "stack_count INTEGER DEFAULT 1,equipped INTEGER DEFAULT 0,enhance_level INTEGER NOT NULL DEFAULT 0,"
+          + "created_at TEXT DEFAULT CURRENT_TIMESTAMP,option_choice TEXT,expire_time TEXT,"
+          + "tab INTEGER NOT NULL DEFAULT 0)");
       sql.execute("INSERT OR IGNORE INTO character_exp_curve VALUES(20,1000,'test'),(21,2000,'test')");
       sql.execute("INSERT OR REPLACE INTO gameplay_setting VALUES('progression.max_level','75','test')");
       seedActorsAndRules(conn, sql);
@@ -77,7 +91,7 @@ public final class QuestClearAllSectorAndRepeatLimitRegression {
     sql.execute("INSERT INTO game_character(id,account_id,slot_index,name,level,class_id,gold)"
         + " VALUES(101,1,0,'Hero',20,1,0)");
     sql.execute("INSERT INTO character_progression(character_id,skill_points) VALUES(101,0)");
-    sql.execute("INSERT INTO quest_category_zh VALUES('MAIN','主线'),('SIDE','支线'),('REPEAT','重复')");
+    sql.execute("INSERT INTO quest_category_zh VALUES('MAIN','主线'),('SIDE','支线'),('REPEAT','重复'),('DAILY','日常')");
     sql.execute("INSERT OR REPLACE INTO gameplay_setting VALUES('quest.max_accepted','20','test'),"
         + "('quest.batch_main_level_gap','1','test')");
     sql.execute("INSERT OR IGNORE INTO stage_difficulty_enum VALUES('NORMAL',1,'test')");
@@ -90,14 +104,27 @@ public final class QuestClearAllSectorAndRepeatLimitRegression {
     insertRule(conn, "Q_REP_TWO", "REPEAT", repeatXml(2));
     insertRule(conn, "Q_REP_ZERO", "REPEAT", repeatXml(0));
     insertRule(conn, "Q_REP_OMIT", "REPEAT", "<Quest><AcceptCondition/><CompleteCondition/></Quest>");
+    insertRule(conn, "Q_REP_ONCE", "REPEAT",
+        "<Quest><AcceptCondition><RepeatCount value=\"5\"/>"
+            + "<InacceptableWhenCompleted type=\"bool\" value=\"true\"/></AcceptCondition>"
+            + "<CompleteCondition/></Quest>");
+    insertRule(conn, "Q_DAILY_ONCE", "DAILY",
+        "<Quest><AcceptCondition><InacceptableWhenCompleted type=\"bool\" value=\"true\"/></AcceptCondition>"
+            + "<CompleteCondition/></Quest>");
+    insertRule(conn, "Q_EXCL_A", "SIDE", exclusiveXml("Q_EXCL_B", 500));
+    insertRule(conn, "Q_EXCL_B", "SIDE", exclusiveXml("Q_EXCL_A", 500));
+    insertRule(conn, "Q_CONC_A", "SIDE", exclusiveXml("Q_CONC_B", 700));
+    insertRule(conn, "Q_CONC_B", "SIDE", exclusiveXml("Q_CONC_A", 700));
   }
 
   private static void insertRule(Connection conn, String id, String category, String xml) throws Exception {
+    String header = "<Quest><Id value=\"" + id + "\"/><Category value=\"" + category + "\"/><Level value=\"10\"/>";
+    String fullXml = xml.startsWith("<Quest>") ? header + xml.substring("<Quest>".length()) : xml;
     try (var rule = conn.prepareStatement("INSERT INTO quest_rule_definition VALUES(?,?,10,?,'test')");
         var listed = conn.prepareStatement("INSERT INTO Quest(Id) VALUES(?)")) {
       rule.setString(1, id);
       rule.setString(2, category);
-      rule.setString(3, xml);
+      rule.setString(3, fullXml);
       rule.executeUpdate();
       listed.setString(1, id);
       listed.executeUpdate();
@@ -115,6 +142,12 @@ public final class QuestClearAllSectorAndRepeatLimitRegression {
   private static String repeatXml(int repeatCount) {
     return "<Quest><AcceptCondition><RepeatCount value=\"" + repeatCount + "\"/></AcceptCondition>"
         + "<CompleteCondition/></Quest>";
+  }
+
+  private static String exclusiveXml(String other, int gold) {
+    return "<Quest><AcceptCondition><InacceptableQuests><item value=\"" + other
+        + "\"/></InacceptableQuests></AcceptCondition><CompleteCondition/>"
+        + "<CompleteReward><Gold value=\"" + gold + "\"/></CompleteReward></Quest>";
   }
 
   private static void verifyClearAllSectorZeroCount(Database db) throws Exception {
@@ -211,6 +244,125 @@ public final class QuestClearAllSectorAndRepeatLimitRegression {
         "unlimited repeat quests must stay available");
     check(plain.accept(OWNER, "Q_REP_ZERO").ok(), "4th accept of repeatCount=0 must succeed");
     check(plain.accept(OWNER, "Q_REP_OMIT").ok(), "4th accept of omitted repeatCount must succeed");
+  }
+
+  private static void verifyInacceptableWhenCompleted(Database db, Path dbFile) throws Exception {
+    deleteActive(db, "Q_REP_ONCE");
+    deleteActive(db, "Q_DAILY_ONCE");
+    var plain = new QuestRuntimeDao(db, false);
+    var indexed = new QuestRuntimeDao(db, true);
+    var rules = new QuestRulesDao(db);
+    check(indexed.registerStageAvailable(OWNER, List.of("Q_REP_ONCE", "Q_DAILY_ONCE"), false) == 2,
+        "initial registration for InacceptableWhenCompleted quests failed");
+    completeRepeatCycle(plain, "Q_REP_ONCE");
+    completeRepeatCycle(plain, "Q_DAILY_ONCE");
+    try (var conn = db.open()) {
+      check("QUEST_ALREADY_COMPLETED".equals(
+          QuestEligibilityRules.eligibilityFailure(conn, OWNER, rules.find("Q_REP_ONCE"), false)),
+          "eligibilityFailure must reject completed REPEAT quest with InacceptableWhenCompleted=true");
+      check("QUEST_ALREADY_COMPLETED".equals(
+          QuestEligibilityRules.eligibilityFailure(conn, OWNER, rules.find("Q_DAILY_ONCE"), false)),
+          "eligibilityFailure must reject completed DAILY quest with InacceptableWhenCompleted=true");
+    }
+    check(plain.registerAvailable(OWNER, List.of("Q_REP_ONCE", "Q_DAILY_ONCE")) == 0,
+        "plain registerAvailable must exclude InacceptableWhenCompleted quests");
+    check(indexed.registerStageAvailable(OWNER, List.of("Q_REP_ONCE", "Q_DAILY_ONCE"), false) == 0,
+        "indexed registerStageAvailable must exclude InacceptableWhenCompleted quests");
+    var repReaccept = plain.accept(OWNER, "Q_REP_ONCE");
+    check(!repReaccept.ok() && "QUEST_ALREADY_COMPLETED".equals(repReaccept.code()),
+        "expected QUEST_ALREADY_COMPLETED for Q_REP_ONCE, got " + repReaccept.code());
+    var dailyReaccept = plain.accept(OWNER, "Q_DAILY_ONCE");
+    check(!dailyReaccept.ok() && "QUEST_ALREADY_COMPLETED".equals(dailyReaccept.code()),
+        "expected QUEST_ALREADY_COMPLETED for Q_DAILY_ONCE, got " + dailyReaccept.code());
+    insertActive(db, "Q_REP_ONCE", "重复");
+    var report = QuestDeadlockDoctor.inspect(dbFile, 1L, OWNER);
+    var expectedFinding = new QuestDeadlockDoctor.Finding(
+        QuestDeadlockDoctor.Code.COMPLETED_ONCE, "Q_REP_ONCE", "", 0);
+    check(report.findings().contains(expectedFinding),
+        "QuestDeadlockDoctor must report COMPLETED_ONCE for InacceptableWhenCompleted=true");
+    var staleComplete = plain.complete(OWNER, "Q_REP_ONCE", "", false);
+    check(!staleComplete.ok() && "QUEST_ALREADY_COMPLETED".equals(staleComplete.code()),
+        "stale active InacceptableWhenCompleted quest must be rejected on complete, got " + staleComplete.code());
+    deleteActive(db, "Q_REP_ONCE");
+  }
+
+  private static void verifyExclusiveCompletionSequential(Database db) throws Exception {
+    var runtime = new QuestRuntimeDao(db, false);
+    insertActive(db, "Q_EXCL_A", "支线");
+    insertActive(db, "Q_EXCL_B", "支线");
+    long goldBefore = goldOf(db);
+    var first = runtime.complete(OWNER, "Q_EXCL_A", "", false);
+    check(first.ok(), "first exclusive quest Q_EXCL_A must complete");
+    var second = runtime.complete(OWNER, "Q_EXCL_B", "", false);
+    check(!second.ok() && "EXCLUSIVE_QUEST_ACTIVE|Q_EXCL_A".equals(second.code()),
+        "expected EXCLUSIVE_QUEST_ACTIVE|Q_EXCL_A, got " + second.code());
+    check(goldOf(db) == goldBefore + 500L, "second exclusive quest must not grant gold");
+    checkCount(db, "SELECT COUNT(*) FROM character_quest_history WHERE character_id=? AND quest_id='Q_EXCL_A'", 1);
+    checkCount(db, "SELECT COUNT(*) FROM character_quest_history WHERE character_id=? AND quest_id='Q_EXCL_B'", 0);
+    checkCount(db, "SELECT COUNT(*) FROM character_quest_reward_event WHERE character_id=? AND quest_id='Q_EXCL_B'", 0);
+    checkCount(db, "SELECT COUNT(*) FROM character_inventory WHERE character_id=?", 0);
+    deleteActive(db, "Q_EXCL_B");
+  }
+
+  private static void verifyExclusiveCompletionConcurrent(Database db) throws Exception {
+    var runtime = new QuestRuntimeDao(db, false);
+    insertActive(db, "Q_CONC_A", "支线");
+    insertActive(db, "Q_CONC_B", "支线");
+    long goldBefore = goldOf(db);
+    var ready = new CountDownLatch(2);
+    var start = new CountDownLatch(1);
+    try (var pool = Executors.newFixedThreadPool(2)) {
+      Future<QuestRuntimeDao.Outcome> futureA = pool.submit(() -> completeAtBarrier(runtime, "Q_CONC_A", ready, start));
+      Future<QuestRuntimeDao.Outcome> futureB = pool.submit(() -> completeAtBarrier(runtime, "Q_CONC_B", ready, start));
+      ready.await();
+      start.countDown();
+      var outA = futureA.get();
+      var outB = futureB.get();
+      check(outA.ok() ^ outB.ok(), "exactly one concurrent exclusive quest must succeed");
+      String winner = outA.ok() ? "Q_CONC_A" : "Q_CONC_B";
+      var loser = outA.ok() ? outB : outA;
+      check(("EXCLUSIVE_QUEST_ACTIVE|" + winner).equals(loser.code()),
+          "expected EXCLUSIVE_QUEST_ACTIVE|" + winner + ", got " + loser.code());
+    }
+    check(goldOf(db) == goldBefore + 700L, "concurrent exclusive quests must only grant one reward");
+    checkCount(db, "SELECT COUNT(*) FROM character_quest_history WHERE character_id=? AND quest_id IN ('Q_CONC_A','Q_CONC_B')", 1);
+    checkCount(db, "SELECT COUNT(*) FROM character_quest_reward_event WHERE character_id=? AND quest_id IN ('Q_CONC_A','Q_CONC_B')", 1);
+    deleteActive(db, "Q_CONC_A");
+    deleteActive(db, "Q_CONC_B");
+  }
+
+  private static QuestRuntimeDao.Outcome completeAtBarrier(
+      QuestRuntimeDao runtime, String questId, CountDownLatch ready, CountDownLatch start) throws Exception {
+    ready.countDown();
+    start.await();
+    return runtime.complete(OWNER, questId, "", false);
+  }
+
+  private static void insertActive(Database db, String questId, String questType) throws Exception {
+    try (var conn = db.open();
+        var ps = conn.prepareStatement("INSERT OR REPLACE INTO character_quest"
+            + "(character_id,quest_id,state,state_num,source,on_notice,quest_type)"
+            + " VALUES(?,?,'ACCEPTED',3,'test',0,?)")) {
+      ps.setLong(1, OWNER);
+      ps.setString(2, questId);
+      ps.setString(3, questType);
+      ps.executeUpdate();
+    }
+  }
+
+  private static void deleteActive(Database db, String questId) throws Exception {
+    try (var conn = db.open();
+        var ps = conn.prepareStatement("DELETE FROM character_quest WHERE character_id=? AND quest_id=?")) {
+      ps.setLong(1, OWNER);
+      ps.setString(2, questId);
+      ps.executeUpdate();
+    }
+  }
+
+  private static long goldOf(Database db) throws Exception {
+    try (var conn = db.open()) {
+      return QuestEligibilityRules.number(conn, "SELECT gold FROM game_character WHERE id=?", OWNER);
+    }
   }
 
   private static void completeRepeatCycle(QuestRuntimeDao runtime, String questId) {

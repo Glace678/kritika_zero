@@ -91,7 +91,33 @@ final class QuestEligibilityRules {
       }
     }
     String cycle = cycle(db, owner, rule);
-    if ("once".equals(cycle) && hasHistory(db, owner, rule.id())) {
+    String cycleFailure = cycleHistoryFailure(db, owner, rule, cycle);
+    if (!cycleFailure.isEmpty()) {
+      return cycleFailure;
+    }
+    String preceding = questHistoryFailure(db, owner, accept);
+    return preceding.isEmpty() ? questRequirementsFailure(db, owner, accept) : preceding;
+  }
+
+  static String completionHistoryFailure(
+      Connection db, long owner, QuestRulesDao.Rule rule, String cycle) throws Exception {
+    String cycleFailure = cycleHistoryFailure(db, owner, rule, cycle);
+    if (!cycleFailure.isEmpty()) {
+      return cycleFailure;
+    }
+    for (String other : rule.accept().child("InacceptableQuests").strings()) {
+      if (hasHistory(db, owner, other)) {
+        return "EXCLUSIVE_QUEST_ACTIVE|" + other;
+      }
+    }
+    return "";
+  }
+
+  private static String cycleHistoryFailure(
+      Connection db, long owner, QuestRulesDao.Rule rule, String cycle) throws Exception {
+    boolean blockAfterComplete =
+        "once".equals(cycle) || truth(rule.accept().value("InacceptableWhenCompleted"));
+    if (blockAfterComplete && hasHistory(db, owner, rule.id())) {
       return "QUEST_ALREADY_COMPLETED";
     }
     if ("REPEAT".equals(rule.category()) && repeatLimitReached(rule, cycle)) {
@@ -102,8 +128,7 @@ final class QuestEligibilityRules {
     if (number(db, completed, owner, rule.id(), cycle) > 0) {
       return "QUEST_CYCLE_COMPLETED";
     }
-    String preceding = questHistoryFailure(db, owner, accept);
-    return preceding.isEmpty() ? questRequirementsFailure(db, owner, accept) : preceding;
+    return "";
   }
 
   private static boolean repeatLimitReached(QuestRulesDao.Rule rule, String cycle) {
@@ -159,11 +184,6 @@ final class QuestEligibilityRules {
     var alternatives = accept.child("PrecedingQuestsTypeOr").strings();
     if (!alternatives.isEmpty() && !hasAnyHistory(db, owner, alternatives)) {
       return "PRECEDING_QUEST_OR_REQUIRED|" + String.join(",", alternatives);
-    }
-    for (String prior : accept.child("InacceptableWhenCompleted").strings()) {
-      if (hasHistory(db, owner, prior)) {
-        return "EXCLUSIVE_QUEST_COMPLETED|" + prior;
-      }
     }
     String active = "SELECT COUNT(*) FROM character_quest WHERE character_id=? AND quest_id=?"
         + " AND state IN ('ACCEPTED','COMPLETABLE')";

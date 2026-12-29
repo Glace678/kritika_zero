@@ -134,6 +134,14 @@ final class QuestAcceptanceRules {
       return QuestRuntimeDao.Outcome.fail("NOT_ACTIVE");
     }
 
+    String cycle = QuestEligibilityRules.cycle(currentConnection, mutateId, currentRule);
+    String historyFailure = QuestEligibilityRules.completionHistoryFailure(
+        currentConnection, mutateId, currentRule, cycle);
+    if (!historyFailure.isEmpty()) {
+      currentStatement.execute("ROLLBACK");
+      return QuestRuntimeDao.Outcome.fail(historyFailure);
+    }
+
     QuestAvailabilityRegistrar.initialize(currentConnection, mutateId, currentRule);
     if (!QuestCollectionProgress.ready(currentConnection, mutateId, currentRule)) {
       currentStatement.execute("ROLLBACK");

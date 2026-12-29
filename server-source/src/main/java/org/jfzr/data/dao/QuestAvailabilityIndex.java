@@ -237,7 +237,7 @@ final class QuestAvailabilityIndex {
 
   record AcceptRule(String id, String category, int repeatCount, Set<String> classes, double min,
       double max, List<String> all, List<String> any, List<String> exclusiveActive,
-      List<String> exclusiveCompleted, Map<String, String> items, Map<String, String> licenses,
+      boolean inacceptableWhenCompleted, Map<String, String> items, Map<String, String> licenses,
       boolean supported) {
     static AcceptRule from(String id, String category, QuestRulesDao.Value accept) {
       var bounds = QuestRuntimeDao.questLevelBounds(accept.value("Level"));
@@ -248,7 +248,7 @@ final class QuestAvailabilityIndex {
           bounds == null || !validLevel ? Double.POSITIVE_INFINITY : bounds[1],
           accept.child("PrecedingQuests").strings(), accept.child("PrecedingQuestsTypeOr").strings(),
           accept.child("InacceptableQuests").strings(),
-          accept.child("InacceptableWhenCompleted").strings(),
+          QuestEligibilityRules.truth(accept.value("InacceptableWhenCompleted")),
           java.util.Collections.unmodifiableMap(accept.child("Items").pairs()),
           java.util.Collections.unmodifiableMap(accept.child("Licenses").pairs()),
           validLevel
@@ -349,7 +349,7 @@ final class QuestAvailabilityIndex {
         return false;
       }
 
-      if (rule.exclusiveCompleted().stream().anyMatch(this.history::contains)) {
+      if (rule.inacceptableWhenCompleted() && this.history.contains(rule.id())) {
         return false;
       }
 
