@@ -231,6 +231,7 @@ public final class CashShopCatalogPolicyRegression {
 
     try (var c = db.open()) {
       insertProduct(c, "vip_only", 2001, "CONSUME", 1, 100, 0, 0, 1, 0, 0, "", "", "", "", 1, "");
+      insertProduct(c, "vip_tier2", 2009, "CONSUME", 1, 100, 0, 0, 1, 0, 0, "", "", "", "", 2, "");
       insertProduct(c, "class_99", 2002, "CONSUME", 1, 100, 0, 99, 1, 0, 0, "", "", "", "", 0, "");
       insertProduct(c, "expired_sale", 2003, "CONSUME", 1, 100, 0, 0, 1, 0, 0,
           "2020-01-01 00:00:00", "2020-01-02 00:00:00", "", "", 0, "");
@@ -249,6 +250,7 @@ public final class CashShopCatalogPolicyRegression {
     }
 
     require(!service.purchase(1, 7, "vip_only").ok(), mode + " vip_only rejected without VIP");
+    require(!service.purchase(1, 7, "vip_tier2").ok(), mode + " vip_tier2 rejected without VIP");
     require(!service.purchase(1, 7, "class_99").ok(), mode + " usable_class mismatch rejected");
     require(!service.purchase(1, 7, "expired_sale").ok(), mode + " expired sale_period rejected");
     require(!service.purchase(1, 7, "bad_sale").ok(), mode + " malformed sale_period fail-closed");
@@ -258,10 +260,75 @@ public final class CashShopCatalogPolicyRegression {
     require(service.purchase(1, 7, "active_window").ok(), mode + " active window accepted");
 
     try (var c = db.open(); var s = c.createStatement()) {
-      s.execute("INSERT INTO account_vip(account_id,vip_point,vip_step,membership_expire)"
-          + " VALUES(1,100,2,NULL)");
+      s.execute("INSERT INTO account_vip(account_id,vip_point,vip_step,membership_expire,noble_ticket_expire)"
+          + " VALUES(1,100,2,NULL,NULL)");
     }
-    require(service.purchase(1, 7, "vip_only").ok(), mode + " vip_only accepted with vip_step>1");
+    int cashBeforeFreeStep = queryInt(db, "SELECT cash_point FROM account WHERE id=1");
+    int storageBeforeFreeStep = queryInt(db, "SELECT COUNT(*) FROM character_cash_storage WHERE character_id=7");
+    var freeStep1 = service.purchase(1, 7, "vip_only");
+    var freeStep2 = service.purchase(1, 7, "vip_tier2");
+    require(!freeStep1.ok() && "UNAVAILABLE".equals(freeStep1.code()),
+        mode + " vip_only rejected with vip_step=2 and NULL expiries");
+    require(!freeStep2.ok() && "UNAVAILABLE".equals(freeStep2.code()),
+        mode + " vip_tier2 rejected with vip_step=2 and NULL expiries");
+    require(queryInt(db, "SELECT cash_point FROM account WHERE id=1") == cashBeforeFreeStep,
+        mode + " rejected free vip_step zero debit");
+    require(queryInt(db, "SELECT COUNT(*) FROM character_cash_storage WHERE character_id=7") == storageBeforeFreeStep,
+        mode + " rejected free vip_step zero delivery");
+    require(queryInt(db, "SELECT sold_count FROM cash_product WHERE product_id='vip_only'") == 0
+            && queryInt(db, "SELECT sold_count FROM cash_product WHERE product_id='vip_tier2'") == 0,
+        mode + " rejected free vip_step zero sold_count");
+
+    try (var c = db.open(); var st = c.prepareStatement(
+        "UPDATE account_vip SET vip_step=5, membership_expire=?, noble_ticket_expire=NULL WHERE account_id=1")) {
+      st.setString(1, DailyGrants.now().minusSeconds(1).format(TS));
+      st.executeUpdate();
+    }
+    var expiredMem = service.purchase(1, 7, "vip_only");
+    require(!expiredMem.ok() && "UNAVAILABLE".equals(expiredMem.code()),
+        mode + " vip_step=5 with expired membership_expire rejected");
+    require(queryInt(db, "SELECT cash_point FROM account WHERE id=1") == cashBeforeFreeStep,
+        mode + " expired membership zero debit");
+
+    try (var c = db.open(); var st = c.prepareStatement(
+        "UPDATE account_vip SET vip_step=1, membership_expire=?, noble_ticket_expire=NULL WHERE account_id=1")) {
+      st.setString(1, DailyGrants.now().plusMinutes(5).format(TS));
+      st.executeUpdate();
+    }
+    require(service.purchase(1, 7, "vip_only").ok(), mode + " vip_only accepted with active membership_expire");
+    require(service.purchase(1, 7, "vip_tier2").ok(), mode + " vip_tier2 accepted with active membership_expire");
+    require(queryInt(db, "SELECT cash_point FROM account WHERE id=1") == cashBeforeFreeStep - 200,
+        mode + " active membership debited 200");
+    require(queryInt(db, "SELECT COUNT(*) FROM character_cash_storage WHERE character_id=7")
+            == storageBeforeFreeStep + 2,
+        mode + " active membership delivered 2 items");
+
+    try (var c = db.open(); var st = c.prepareStatement(
+        "UPDATE account_vip SET vip_step=1, membership_expire=NULL, noble_ticket_expire=? WHERE account_id=1")) {
+      st.setString(1, DailyGrants.now().plusMinutes(5).format(TS));
+      st.executeUpdate();
+    }
+    require(service.purchase(1, 7, "vip_only").ok(), mode + " vip_only accepted with active noble_ticket_expire");
+    require(queryInt(db, "SELECT cash_point FROM account WHERE id=1") == cashBeforeFreeStep - 300,
+        mode + " active noble_ticket debited 100");
+
+    try (var c = db.open(); var st = c.prepareStatement(
+        "UPDATE account_vip SET noble_ticket_expire=? WHERE account_id=1")) {
+      st.setString(1, DailyGrants.now().minusSeconds(1).format(TS));
+      st.executeUpdate();
+    }
+    var expiredNoble = service.purchase(1, 7, "vip_only");
+    require(!expiredNoble.ok() && "UNAVAILABLE".equals(expiredNoble.code()),
+        mode + " expired noble_ticket_expire rejected");
+
+    try (var c = db.open(); var s = c.createStatement()) {
+      s.execute("UPDATE account_vip SET noble_ticket_expire='invalid-ts' WHERE account_id=1");
+    }
+    var malformedNoble = service.purchase(1, 7, "vip_only");
+    require(!malformedNoble.ok() && "UNAVAILABLE".equals(malformedNoble.code()),
+        mode + " malformed noble_ticket_expire fail-closed");
+    require(queryInt(db, "SELECT cash_point FROM account WHERE id=1") == cashBeforeFreeStep - 300,
+        mode + " rejected noble_ticket cases zero debit");
   }
 
   private static void verifyGlobalStock(Database db, FeatureService service, String mode)

@@ -42,6 +42,7 @@ final class P12EntitlementCatalogGuard {
       String limitTime,
       int purchaseLimit,
       int accountMaxQuantity,
+      int purchaseInterval,
       boolean hasSoldCount,
       boolean hasLimitProductCount) {}
 
@@ -97,7 +98,11 @@ final class P12EntitlementCatalogGuard {
         && (!buyer.hasClassColumn() || buyer.classId() != offer.usableClass())) {
       throw new BusinessRejectionException("Class restriction mismatch");
     }
-    if (offer.isBuyableVip() == 1 && !hasActiveVip(connection, buyer.accountId())) {
+    if (offer.purchaseInterval() != 0) {
+      throw new BusinessRejectionException("Purchase interval not supported");
+    }
+    if (offer.isBuyableVip() != 0
+        && !CashShopCatalogPolicy.hasActiveVip(connection, buyer.accountId(), DailyGrants.now())) {
       throw new BusinessRejectionException("VIP membership required");
     }
     if (!isWithinSaleWindow(
@@ -139,7 +144,8 @@ final class P12EntitlementCatalogGuard {
         + colOrDefault(cols, "limit_week", "''") + ", "
         + colOrDefault(cols, "limit_time", "''") + ", "
         + colOrDefault(cols, "purchase_limit", "0") + ", "
-        + colOrDefault(cols, "account_max_quantity", "0")
+        + colOrDefault(cols, "account_max_quantity", "0") + ", "
+        + colOrDefault(cols, "purchase_interval", "0")
         + " FROM cash_product WHERE " + where + " AND on_shelf = 1 LIMIT 1";
   }
 
@@ -174,6 +180,7 @@ final class P12EntitlementCatalogGuard {
         rows.getString(12),
         rows.getInt(13),
         rows.getInt(14),
+        rows.getInt(15),
         cols.contains("sold_count"),
         cols.contains("limit_product_count"));
   }
@@ -268,33 +275,9 @@ final class P12EntitlementCatalogGuard {
     }
   }
 
-  private static boolean hasActiveVip(Connection connection, long accountId) throws SQLException {
-    if (!TradeModels.tableExists(connection, "account_vip")) {
-      return false;
-    }
-    Set<String> cols = loadColumns(connection, "account_vip");
-    String sql =
-        "SELECT " + colOrDefault(cols, "vip_step", "0") + ", "
-            + colOrDefault(cols, "membership_expire", "''")
-            + " FROM account_vip WHERE account_id = ?";
-    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
-      stmt.setLong(1, accountId);
-      try (ResultSet rows = stmt.executeQuery()) {
-        if (!rows.next()) {
-          return false;
-        }
-        if (rows.getInt(1) > 1) {
-          return true;
-        }
-        LocalDateTime expire = parseDateTimeSafe(rows.getString(2));
-        return expire != null && expire.isAfter(LocalDateTime.now());
-      }
-    }
-  }
-
   private static boolean isWithinSaleWindow(
       String startText, String endText, String limitWeek, String limitTime) {
-    LocalDateTime now = LocalDateTime.now();
+    LocalDateTime now = DailyGrants.now();
     if (startText != null && !startText.isBlank()) {
       LocalDateTime start = parseDateTimeSafe(startText);
       if (start == null || now.isBefore(start)) {
