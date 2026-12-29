@@ -7,7 +7,10 @@ package org.jfzr.launcher;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.util.Locale;
 import org.jfzr.data.Database;
+import org.jfzr.fairplay.FairPlayBanStore;
 import org.jfzr.handler.GatewayHandler;
 
 public final class LauncherAccounts {
@@ -18,14 +21,23 @@ public final class LauncherAccounts {
   }
 
   public void register(String registerKey, String inputRegisterKey) throws Exception {
-    if (!registerKey.matches("[A-Za-z0-9_]{3,32}")) {
+    if (!GatewayHandler.isValidAccountName(registerKey)) {
       throw new IllegalArgumentException(
           "\u8d26\u53f7\u987b\u4e3a 3 \u81f3 32 \u4f4d\u5b57\u6bcd\u3001\u6570\u5b57\u6216\u4e0b\u5212\u7ebf");
-    } else if (inputRegisterKey.length() >= 6 && inputRegisterKey.length() <= 128) {
-      try (Connection connection = this.db.open();
-          PreparedStatement insertAccount =
-              connection.prepareStatement(
-                  "INSERT OR IGNORE INTO account(login,password_hash,publisher) VALUES(?,?,'tencent')"); ) {
+    }
+    if (inputRegisterKey == null
+        || inputRegisterKey.length() < 6
+        || inputRegisterKey.length() > 128) {
+      throw new IllegalArgumentException("\u5bc6\u7801\u987b\u4e3a 6 \u81f3 128 \u4f4d");
+    }
+    try (Connection connection = this.db.open()) {
+      if (existsByLowerLogin(connection, registerKey)) {
+        throw new IllegalArgumentException(
+            "\u8d26\u53f7\u5df2\u5b58\u5728\uff0c\u8bf7\u76f4\u63a5\u767b\u5f55");
+      }
+      try (PreparedStatement insertAccount =
+          connection.prepareStatement(
+              "INSERT OR IGNORE INTO account(login,password_hash,publisher) VALUES(?,?,'tencent')")) {
         insertAccount.setString(1, registerKey);
         insertAccount.setString(2, hash(inputRegisterKey));
         if (insertAccount.executeUpdate() != 1) {
@@ -33,31 +45,41 @@ public final class LauncherAccounts {
               "\u8d26\u53f7\u5df2\u5b58\u5728\uff0c\u8bf7\u76f4\u63a5\u767b\u5f55");
         }
       }
-    } else {
-      throw new IllegalArgumentException("\u5bc6\u7801\u987b\u4e3a 6 \u81f3 128 \u4f4d");
     }
   }
 
   public boolean authenticate(String authenticateKey, String inputAuthenticateKey)
       throws Exception {
-    if (authenticateKey == null
-        || authenticateKey.isEmpty()
-        || authenticateKey.length() > 64
+    if (!GatewayHandler.isValidAccountName(authenticateKey)
         || inputAuthenticateKey == null
         || inputAuthenticateKey.isEmpty()
         || inputAuthenticateKey.length() > 128) {
       return false;
     }
+    if (FairPlayBanStore.activeBan(this.db, authenticateKey, 0L, "") != null) {
+      return false;
+    }
     try (Connection connection = this.db.open();
         PreparedStatement findAccount =
             connection.prepareStatement(
-                "SELECT password_hash,banned FROM account WHERE login=?"); ) {
-      findAccount.setString(1, authenticateKey);
+                "SELECT password_hash,banned FROM account WHERE LOWER(login)=?")) {
+      findAccount.setString(1, authenticateKey.toLowerCase(Locale.ROOT));
 
       try (ResultSet rows = findAccount.executeQuery()) {
         return rows.next()
             && rows.getInt(2) == 0
             && GatewayHandler.verifySaltedPassword(inputAuthenticateKey, rows.getString(1));
+      }
+    }
+  }
+
+  private static boolean existsByLowerLogin(Connection connection, String login)
+      throws SQLException {
+    try (PreparedStatement select =
+        connection.prepareStatement("SELECT 1 FROM account WHERE LOWER(login)=?")) {
+      select.setString(1, login.toLowerCase(Locale.ROOT));
+      try (ResultSet rows = select.executeQuery()) {
+        return rows.next();
       }
     }
   }

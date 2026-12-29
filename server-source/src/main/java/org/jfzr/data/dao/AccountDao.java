@@ -9,6 +9,7 @@ package org.jfzr.data.dao;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.util.Locale;
 import org.jfzr.data.Database;
 import org.jfzr.handler.GatewayHandler;
 
@@ -21,8 +22,12 @@ public final class AccountDao {
   }
 
   public Account findOrCreate(String login, String password) {
+    if (login == null || login.isBlank()) {
+      throw new IllegalArgumentException("Account login must not be blank");
+    }
+    String normalized = login.trim();
     try (Connection connection = db.open()) {
-      Account existing = findByLogin(connection, login);
+      Account existing = findByLogin(connection, normalized);
       if (existing != null) {
         return existing;
       }
@@ -33,12 +38,12 @@ public final class AccountDao {
               : GatewayHandler.hashSaltedPassword(password);
       try (PreparedStatement insert =
           connection.prepareStatement(
-              "INSERT INTO account(login,password_hash,publisher) VALUES(?,?,'tencent') ON CONFLICT(login) DO NOTHING")) {
-        insert.setString(1, login);
+              "INSERT INTO account(login,password_hash,publisher) VALUES(?,?,'tencent') ON CONFLICT DO NOTHING")) {
+        insert.setString(1, normalized);
         insert.setString(2, storedHash);
         insert.executeUpdate();
       }
-      Account stored = findByLogin(connection, login);
+      Account stored = findByLogin(connection, normalized);
       if (stored == null) {
         throw new IllegalStateException("Account was not stored");
       }
@@ -64,8 +69,8 @@ public final class AccountDao {
       throws java.sql.SQLException {
     try (PreparedStatement select =
         connection.prepareStatement(
-            "SELECT id,login,publisher,banned,cash_point FROM account WHERE login=?")) {
-      select.setString(1, login);
+            "SELECT id,login,publisher,banned,cash_point FROM account WHERE LOWER(login)=?")) {
+      select.setString(1, login.trim().toLowerCase(Locale.ROOT));
       try (ResultSet rows = select.executeQuery()) {
         return rows.next()
             ? new Account(

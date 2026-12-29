@@ -15,6 +15,8 @@ CREATE TABLE IF NOT EXISTS account (
     last_login_at  TEXT
 );
 
+CREATE UNIQUE INDEX IF NOT EXISTS idx_account_login_nocase ON account(LOWER(login));
+
 CREATE TABLE IF NOT EXISTS game_character (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     account_id    INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE,

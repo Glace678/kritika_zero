@@ -43,7 +43,7 @@ public final class GatewayHandler implements StageHandler.RawObserver, StageHand
   private static final int SALT_BYTES = 16;
   private static final int MIN_PASSWORD_LEN = 6;
   private static final int MAX_PASSWORD_LEN = 128;
-  private static final Pattern ACCOUNT_PATTERN = Pattern.compile("^[A-Za-z0-9_.-]{3,64}$");
+  private static final Pattern ACCOUNT_PATTERN = Pattern.compile("^[A-Za-z0-9_]{3,32}$");
   private static final SecureRandom SECURE_RANDOM = new SecureRandom();
   private static final int OP_LOGON = 28971;
   private static final int OP_LOGON_RESULT = 22454;
@@ -243,7 +243,7 @@ public final class GatewayHandler implements StageHandler.RawObserver, StageHand
     return lookupExistingAccountId(this.ctx.database(), accountName);
   }
 
-  private static boolean isValidAccountName(String account) {
+  public static boolean isValidAccountName(String account) {
     return account != null && ACCOUNT_PATTERN.matcher(account).matches();
   }
 
@@ -278,8 +278,8 @@ public final class GatewayHandler implements StageHandler.RawObserver, StageHand
     }
     try (Connection connection = database.open();
         PreparedStatement select =
-            connection.prepareStatement("SELECT id, banned FROM account WHERE login = ?")) {
-      select.setString(1, account);
+            connection.prepareStatement("SELECT id, banned FROM account WHERE LOWER(login) = ?")) {
+      select.setString(1, account.toLowerCase(java.util.Locale.ROOT));
       try (ResultSet rows = select.executeQuery()) {
         if (!rows.next() || rows.getInt(2) != 0) {
           return -1L;
@@ -317,8 +317,8 @@ public final class GatewayHandler implements StageHandler.RawObserver, StageHand
   private static long verifyExistingAccount(Connection connection, String account, String password)
       throws SQLException, GeneralSecurityException {
     try (PreparedStatement select =
-        connection.prepareStatement("SELECT id, password_hash, banned FROM account WHERE login = ?")) {
-      select.setString(1, account);
+        connection.prepareStatement("SELECT id, password_hash, banned FROM account WHERE LOWER(login) = ?")) {
+      select.setString(1, account.toLowerCase(java.util.Locale.ROOT));
       try (ResultSet rows = select.executeQuery()) {
         if (!rows.next()) {
           return 0L;
@@ -337,7 +337,7 @@ public final class GatewayHandler implements StageHandler.RawObserver, StageHand
     try (PreparedStatement insert =
         connection.prepareStatement(
             "INSERT INTO account(login, password_hash, publisher) VALUES(?, ?, 'tencent')"
-                + " ON CONFLICT(login) DO NOTHING")) {
+                + " ON CONFLICT DO NOTHING")) {
       insert.setString(1, account);
       insert.setString(2, saltedHash);
       insert.executeUpdate();
