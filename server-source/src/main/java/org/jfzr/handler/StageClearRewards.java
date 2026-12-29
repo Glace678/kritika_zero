@@ -200,7 +200,7 @@ final class StageClearRewards {
     CharacterProgressionDao.Change prog =
         expAward > 0L
             ? CharacterProgressionDao.grant(
-                conn, charId, "stage_clear:" + runId, expAward, "stage_clear")
+                conn, charId, "stage:clear:" + runId, expAward, "STAGE_CLEAR")
             : null;
     long appliedExp = prog != null && prog.applied() ? prog.amount() : 0L;
     boolean licenseRecorded =

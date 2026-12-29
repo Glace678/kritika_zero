@@ -216,12 +216,16 @@ final class StageSettlementClaims {
     var walletBefore = StageLedger.wallet(db, role);
     var xpBefore = CharacterProgressionDao.state(db, role);
     var stage = StageLedger.read(db, board.stageId(), board.difficulty());
-    if (stage.netXp() > 0) {
-      CharacterProgressionDao.grant(db, role, "stage:clear:" + run, stage.netXp(), "STAGE_CLEAR");
+    var effectiveStage = alreadySettledByClearCommit(db, role, run)
+        ? new StageLedger.Native(0L, 0L, 0L, 0L)
+        : stage;
+    if (effectiveStage.netXp() > 0) {
+      CharacterProgressionDao.grant(
+          db, role, "stage:clear:" + run, effectiveStage.netXp(), "STAGE_CLEAR");
     }
     var solo = owner.db.solo().enabled()
         ? creditSolo(owner, db, role, run, board) : new SoloBalance.Bonus(0, 0, 0);
-    long credited = Math.addExact(cardGold, Math.addExact(stage.netGold(), solo.gold()));
+    long credited = Math.addExact(cardGold, Math.addExact(effectiveStage.netGold(), solo.gold()));
     long newGold = Math.addExact(oldGold, credited);
     if (newGold > Integer.MAX_VALUE) {
       throw new IllegalStateException("Settlement exceeds native gold range");
@@ -232,7 +236,7 @@ final class StageSettlementClaims {
     long savedGold = RewardInputs.gold(db, role, "Unknown settlement character");
     long bridge = StageSettlementPreparation.readSoloXpBridge(db, role, run);
     var walletAfter = StageLedger.wallet(db, role);
-    StageLedger.write(db, role, run, walletBefore, walletAfter, stage, cardGold,
+    StageLedger.write(db, role, run, walletBefore, walletAfter, effectiveStage, cardGold,
         solo.gold(), solo.cash(), solo.bound(), bridge);
     if (owner.db.solo().enabled() && UnifiedGameLedgerRepository.enabled() && credited > 0) {
       StageGoldJournal.record(db, role, run, walletBefore.gold(), walletAfter.gold(), credited);
@@ -242,6 +246,25 @@ final class StageSettlementClaims {
         true, xpBefore, xpAfter, walletAfter.xp() - walletBefore.xp());
     transaction.execute("COMMIT");
     return new StageSettlementDao.Claim("OK", false, savedBoard, List.copyOf(items), oldGold, savedGold, xp);
+  }
+
+  private static boolean alreadySettledByClearCommit(Connection db, long role, String run)
+      throws SQLException {
+    try (var check = db.prepareStatement(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='stage_clear_commit' LIMIT 1");
+        var tables = check.executeQuery()) {
+      if (!tables.next()) {
+        return false;
+      }
+    }
+    try (var query = db.prepareStatement(
+        "SELECT 1 FROM stage_clear_commit WHERE character_id=? AND run_id=? LIMIT 1")) {
+      query.setLong(1, role);
+      query.setString(2, run);
+      try (var rows = query.executeQuery()) {
+        return rows.next();
+      }
+    }
   }
 
   static void persistCardGoldAndSelection(
