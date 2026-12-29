@@ -24,6 +24,7 @@ import org.jfzr.economy.MailService;
 import org.jfzr.economy.MailService.AttachmentSpec;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.TradeModels;
+import org.jfzr.feature.P12EconomyService;
 import org.jfzr.feature.P12SocialService;
 import org.jfzr.feature.P12StockSaveBridge;
 import org.jfzr.feature.P12WaveRouter;
@@ -60,9 +61,10 @@ public final class ZenithLedgerRegression {
       ordinaryMail(fx);
       immutable(fx);
       fx.audit();
+      int exchangeChecks = cashExchangePartialExpiryAndAtomicity();
       int hardeningChecks = P12ShopHardeningRegression.verifyAll();
       System.out.printf("{\"assertions\":%d,\"journalRows\":%d,\"source\":\"isolated_p9_p12\"}%n",
-          fx.checks() + hardeningChecks, fx.value(JOURNAL));
+          fx.checks() + exchangeChecks + hardeningChecks, fx.value(JOURNAL));
     }
   }
 
@@ -615,5 +617,167 @@ public final class ZenithLedgerRegression {
     } catch (SQLException expected) {
       fx.check(expected.getMessage().contains("FOREIGN KEY"), "deferred credit/debit constraint");
     }
+  }
+
+  private static int cashExchangePartialExpiryAndAtomicity() throws Exception {
+    try (var iso = new LedgerFixture()) {
+      var dao = new P12WaveStateDao(iso.db);
+      verifySequentialPartialBuys(iso);
+      verifyFullWalletExpiryAndExpiredBuyGuard(iso, dao);
+      verifySingleTxRegisterAtomicity(iso, dao);
+      iso.audit();
+      return iso.checks();
+    }
+  }
+
+  private static void verifySequentialPartialBuys(LedgerFixture iso) throws Exception {
+    iso.exec("UPDATE game_character SET gold=5000, dia=1000 WHERE id=3");
+    iso.exec("INSERT INTO game_character(id,name,account_id,gold,dia) VALUES(4,'BuyerFour',104,5000,1000)");
+    var buyer2 = new org.jfzr.session.Session("ledger-3", null, null);
+    buyer2.account("Other");
+    buyer2.characterId(3);
+    buyer2.playerSerial(503);
+    var buyer3 = new org.jfzr.session.Session("ledger-4", null, null);
+    buyer3.account("BuyerFour");
+    buyer3.characterId(4);
+    buyer3.playerSerial(504);
+
+    long initGold = iso.value("SELECT sum(gold) FROM game_character");
+    long initDia = iso.value("SELECT sum(dia) FROM game_character");
+
+    long order = register(iso, 1000, 100);
+    iso.check(order > 0L, "partial sequence order registered");
+    assertExchangeConservation(iso, initGold, initDia, 1000L);
+
+    iso.check(iso.result(iso.bob, 0xCB21, bid(order, 200, 20)) == 0, "first partial buy committed");
+    assertExchangeConservation(iso, initGold, initDia, 800L);
+    iso.check(iso.value("SELECT dia FROM economy_cash_escrow WHERE order_id=?", order) == 80L,
+        "escrow dia after first partial");
+
+    iso.check(iso.result(buyer2, 0xCB21, bid(order, 300, 30)) == 0, "second partial buy committed");
+    assertExchangeConservation(iso, initGold, initDia, 500L);
+    iso.check(iso.value("SELECT dia FROM economy_cash_escrow WHERE order_id=?", order) == 50L,
+        "escrow dia after second partial");
+
+    iso.check(iso.result(buyer3, 0xCB21, bid(order, 500, 50)) == 0, "final buyout committed");
+    assertExchangeConservation(iso, initGold, initDia, 0L);
+    iso.check(iso.value("SELECT count(*) FROM economy_cash_escrow WHERE order_id=?", order) == 0L,
+        "escrow cleared after final buyout");
+    iso.check(iso.value("SELECT count(*) FROM p12_cash_exchange_order WHERE order_id=? AND status='MATCHED'", order) == 1L,
+        "order marked MATCHED");
+    iso.check(iso.value("SELECT count(*) FROM p12_cash_exchange_meta WHERE order_id=? AND status='MATCHED'", order) == 1L,
+        "meta marked MATCHED");
+    iso.check(iso.value("SELECT coalesce(sum(delta_amount), 0) FROM economy_double_entry_journal") == 0L,
+        "double-entry journal net zero");
+  }
+
+  private static void assertExchangeConservation(
+      LedgerFixture iso, long expectedGold, long expectedDia, long expectedEscrowGold) throws SQLException {
+    long walletGold = iso.value("SELECT sum(gold) FROM game_character");
+    long escrowGold = iso.value("SELECT coalesce(sum(gold), 0) FROM economy_cash_escrow");
+    long walletDia = iso.value("SELECT sum(dia) FROM game_character");
+    iso.check(escrowGold == expectedEscrowGold, "escrow gold expected=" + expectedEscrowGold + " got=" + escrowGold);
+    iso.check(walletGold + escrowGold == expectedGold, "global gold conservation");
+    iso.check(walletDia == expectedDia, "global dia conservation");
+  }
+
+  private static void verifyFullWalletExpiryAndExpiredBuyGuard(
+      LedgerFixture iso, P12WaveStateDao dao) throws Exception {
+    iso.exec("ALTER TABLE game_character ADD COLUMN delete_at TEXT");
+    iso.exec("""
+        CREATE TABLE IF NOT EXISTS track2_mail (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          owner INTEGER NOT NULL REFERENCES game_character(id) ON DELETE CASCADE,
+          milestone INTEGER NOT NULL, title TEXT NOT NULL, message TEXT NOT NULL,
+          sent_at INTEGER NOT NULL, gold INTEGER NOT NULL CHECK(gold>=0),
+          item TEXT NOT NULL, quantity INTEGER NOT NULL CHECK(quantity>=0),
+          is_read INTEGER NOT NULL DEFAULT 0, claimed INTEGER NOT NULL DEFAULT 0,
+          deleted INTEGER NOT NULL DEFAULT 0, UNIQUE(owner,milestone)
+        )
+        """);
+    iso.exec("""
+        CREATE TABLE IF NOT EXISTS p4_mail_delivery (
+          owner INTEGER NOT NULL, source_key TEXT NOT NULL,
+          mail_id INTEGER NOT NULL UNIQUE, PRIMARY KEY(owner,source_key)
+        )
+        """);
+    long nearCap = 2_147_483_147L;
+    iso.exec("UPDATE game_character SET gold=? WHERE id=1", nearCap);
+    long expiresAt = System.currentTimeMillis() + 60_000L;
+    var listed = P12StockSaveBridge.registerQuotedGoldAtomic(dao, 1, 1000L, 100L, expiresAt);
+    iso.check(listed.applied(), "near-cap seller registered order");
+    long orderId = listed.primaryId();
+    // Refill seller wallet to near-cap so 1000 Gold refund exceeds Integer.MAX_VALUE.
+    iso.exec("UPDATE game_character SET gold=? WHERE id=1", nearCap);
+
+    int expired = P12EconomyService.expireCashExchangeOrders(dao, expiresAt + 1L);
+    iso.check(expired == 1, "expireStaleOrders expired 1 full-wallet order");
+    iso.check(iso.value("SELECT count(*) FROM p12_cash_exchange_order WHERE order_id=? AND status='EXPIRED'", orderId) == 1L,
+        "full-wallet order marked EXPIRED");
+    iso.check(iso.value("SELECT count(*) FROM p12_cash_exchange_meta WHERE order_id=? AND status='EXPIRED'", orderId) == 1L,
+        "full-wallet meta marked EXPIRED");
+    iso.check(iso.value("SELECT count(*) FROM economy_cash_escrow WHERE order_id=?", orderId) == 0L,
+        "full-wallet escrow cleared");
+    iso.check(iso.value("SELECT gold FROM game_character WHERE id=1") == nearCap,
+        "seller wallet remained capped");
+    iso.check(iso.value("SELECT count(*) FROM track2_mail WHERE owner=1 AND gold=1000 AND claimed=0") == 1L,
+        "seller received unclaimed 1000 Gold system mail");
+    iso.check(iso.value("SELECT coalesce(sum(delta_amount), 0) FROM economy_double_entry_journal") == 0L,
+        "journal net zero after mail fallback");
+
+    // Unswept expired order must reject both full buyout and partial buy.
+    iso.exec("UPDATE game_character SET gold=100000 WHERE id=1");
+    long pastExpiry = System.currentTimeMillis() - 10_000L;
+    var stale = P12StockSaveBridge.registerQuotedGoldAtomic(dao, 1, 1000L, 100L, pastExpiry);
+    iso.check(stale.applied(), "stale order created for guard test");
+    long staleId = stale.primaryId();
+    long buyerGoldBefore = iso.value("SELECT gold FROM game_character WHERE id=2");
+    long buyerDiaBefore = iso.value("SELECT dia FROM game_character WHERE id=2");
+
+    var fullBuy = P12StockSaveBridge.buyCashExchangeGoldAtomic(dao, 2, staleId, "expired-full:" + staleId, 100L);
+    iso.check(fullBuy.rejected(), "full buyout rejected for expired unswept order");
+
+    var partialMethod = Class.forName("org.jfzr.feature.P12CashExchange")
+        .getDeclaredMethod("tryPartialBuyAtomic", P12WaveStateDao.class, int.class, long.class, long.class, long.class, long.class);
+    partialMethod.setAccessible(true);
+    var partialOutcome = partialMethod.invoke(null, dao, 2, staleId, 200L, 20L, System.currentTimeMillis());
+    iso.check(partialOutcome == P12StockSaveBridge.Outcome.REJECTED, "partial buy rejected for expired unswept order");
+
+    iso.check(iso.value("SELECT gold FROM game_character WHERE id=2") == buyerGoldBefore, "buyer gold unchanged");
+    iso.check(iso.value("SELECT dia FROM game_character WHERE id=2") == buyerDiaBefore, "buyer dia unchanged");
+    iso.check(iso.value("SELECT gold FROM economy_cash_escrow WHERE order_id=?", staleId) == 1000L,
+        "stale escrow untouched");
+    iso.check(P12EconomyService.expireCashExchangeOrders(dao, System.currentTimeMillis()) == 1,
+        "stale order cleaned up via expiry");
+  }
+
+  private static void verifySingleTxRegisterAtomicity(
+      LedgerFixture iso, P12WaveStateDao dao) throws Exception {
+    long goldBefore = iso.value("SELECT gold FROM game_character WHERE id=1");
+    long ordersBefore = iso.value("SELECT count(*) FROM p12_cash_exchange_order");
+    long escrowBefore = iso.value("SELECT count(*) FROM economy_cash_escrow");
+    long metaBefore = iso.value("SELECT count(*) FROM p12_cash_exchange_meta");
+
+    iso.exec("""
+        CREATE TRIGGER fail_cash_meta_insert BEFORE INSERT ON p12_cash_exchange_meta
+        BEGIN SELECT RAISE(ABORT, 'simulated meta insert failure'); END
+        """);
+    boolean failed = false;
+    try {
+      P12StockSaveBridge.registerQuotedGoldAtomic(dao, 1, 500L, 50L, System.currentTimeMillis() + 60_000L);
+    } catch (RuntimeException expected) {
+      failed = true;
+    } finally {
+      iso.exec("DROP TRIGGER IF EXISTS fail_cash_meta_insert");
+    }
+    iso.check(failed, "simulated meta failure aborted registration");
+    iso.check(iso.value("SELECT gold FROM game_character WHERE id=1") == goldBefore,
+        "seller gold rolled back on meta failure");
+    iso.check(iso.value("SELECT count(*) FROM p12_cash_exchange_order") == ordersBefore,
+        "exchange order rolled back on meta failure");
+    iso.check(iso.value("SELECT count(*) FROM economy_cash_escrow") == escrowBefore,
+        "cash escrow rolled back on meta failure");
+    iso.check(iso.value("SELECT count(*) FROM p12_cash_exchange_meta") == metaBefore,
+        "exchange meta rolled back on meta failure");
   }
 }
