@@ -11,6 +11,8 @@ import java.sql.PreparedStatement;
 import java.util.ArrayList;
 import java.util.List;
 import java.sql.SQLException;
+import org.jfzr.feature.DailyGrants;
+import org.jfzr.feature.ProgressionRewardGrantor;
 import org.jfzr.feature.WriteTxn;
 import org.jfzr.data.Database;
 import org.jfzr.launcher.ExperiencePolicy;
@@ -243,6 +245,11 @@ public final class CharacterProgressionDao {
       insertCharacterExpEvent.setLong(11, baseAmount);
       insertCharacterExpEvent.setInt(12, multiplier);
       insertCharacterExpEvent.executeUpdate();
+    }
+
+    if (after.level() > before.level()) {
+      ProgressionRewardGrantor.recordLevelUp(
+          connection, characterId, after.level() - before.level(), DailyGrants.businessDay());
     }
   }
 }

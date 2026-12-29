@@ -5,6 +5,7 @@
 
 package org.jfzr.feature;
 
+import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
@@ -27,6 +28,10 @@ public final class DailyGrants {
 
   public static LocalDate businessDay() {
     return businessDay(now());
+  }
+
+  public static LocalDate businessDay(Instant instant) {
+    return businessDay(instant.atZone(ZONE).toLocalDateTime());
   }
 
   static LocalDateTime now() {

@@ -8,9 +8,20 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
+import java.sql.SQLException;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import org.jfzr.data.dao.CharacterProgressionDao;
 import org.jfzr.data.dao.MonsterExperienceDao;
+import org.jfzr.feature.DailyGrants;
+import org.jfzr.feature.LevelRewardActions;
+import org.jfzr.feature.ProgressionRewardGrantor;
 import org.jfzr.protocol.NpcClassifier;
 
 public final class Phase19ProgressionProof {
@@ -309,6 +320,174 @@ public final class Phase19ProgressionProof {
     System.out.println("PASS original row priority, exact 75-level total, first gap and no level-one lookup");
   }
 
+  private static void verifyLevelRewardEndpoints() throws Exception {
+    Path dir = Files.createTempDirectory("p19-level-rewards-");
+    Path dbFile = dir.resolve("rewards.db");
+    try (var store = new Database(dbFile.toString())) {
+      seedLevelRewardFixture(store);
+      verifyDailyBusinessDayAndConcurrency(store);
+      verifyLevelPointValidation(store);
+      verifyLevelMilestoneAtomicity(store);
+    } finally {
+      Files.deleteIfExists(dbFile);
+      Files.deleteIfExists(dir);
+    }
+    System.out.println("PASS 0x1F72/0x60ED/0x31BA UTC+8 business day, concurrency, point check, and atomic rollback");
+  }
+
+  private static void seedLevelRewardFixture(Database store) throws Exception {
+    try (var conn = store.open(); var st = conn.createStatement()) {
+      schema(conn);
+      st.execute("ALTER TABLE game_character ADD COLUMN gold INTEGER NOT NULL DEFAULT 1000");
+      st.execute("CREATE TABLE inventory_tab_map(code TEXT, tab_value INT, scope TEXT)");
+      st.execute("CREATE TABLE character_inventory_expansion(character_id INT, paid_expand_level INT)");
+      st.execute("CREATE TABLE InventoryExtendLevelInfo(ExpandLevel INT, SlotSize INT, CashInventoryNumber INT, src_file TEXT)");
+      st.execute("CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT, InventoryTab TEXT, MaxStackCount INT, "
+          + "MaxPossessionLimit INT, Grade TEXT, EquipInfo_MaxDurability REAL, EquipInfo_EquipPart TEXT, ItemLevel TEXT, "
+          + "UsableInfo_UseEffect TEXT, EquipInfo_InitialEnhanceLevel TEXT, EnhanceInfo_InitialEnhanceLevel TEXT)");
+      st.execute("CREATE TABLE character_inventory(id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INT, slot_key INT, "
+          + "slot_index INT, item_serial INT, item_serial_hi INT, item_id TEXT, item_row_id INT, grade TEXT, durability REAL, "
+          + "stack_count INT, equipped INT, tab INT, enhance_level INT DEFAULT 0, option_choice TEXT, UNIQUE(character_id, tab, slot_index))");
+      st.execute("CREATE TABLE p8_levelup_reward(character_id INTEGER NOT NULL, reward_level INTEGER NOT NULL, "
+          + "claimed_at INTEGER NOT NULL, PRIMARY KEY(character_id, reward_level))");
+      st.execute("INSERT INTO InventoryExtendLevelInfo VALUES(1,32,0,'GeneralInfo_CN.xml')");
+      st.execute("INSERT INTO inventory_tab_map VALUES('CONSUME_TAB',1,'ROLE')");
+      st.execute("INSERT INTO ItemInfo VALUES(1,'Event_Bind_EnhanceStone','CONSUME_TAB',99,0,'MIDDLE',0.0,'','18','','0','0')");
+      st.execute("INSERT INTO game_character(id,class_id,level,exp,updated_at,gold) VALUES(8,1,40,0,NULL,1000)");
+    }
+  }
+
+  private static void verifyDailyBusinessDayAndConcurrency(Database store) throws Exception {
+    Instant beforeCut = Instant.parse("2026-12-28T21:59:59Z"); // UTC+8 2026-12-29 05:59:59 -> 2026-12-28
+    Instant atCut = Instant.parse("2026-12-28T22:00:00Z"); // UTC+8 2026-12-29 06:00:00 -> 2026-12-29
+    Instant utcMidnight = Instant.parse("2026-12-29T00:00:00Z"); // UTC+8 2026-12-29 08:00:00 -> 2026-12-29
+    need(DailyGrants.businessDay(beforeCut).equals(LocalDate.of(2026, 12, 28)), "before 06:00 UTC+8 day");
+    need(DailyGrants.businessDay(atCut).equals(LocalDate.of(2026, 12, 29)), "at 06:00 UTC+8 day");
+    need(DailyGrants.businessDay(utcMidnight).equals(LocalDate.of(2026, 12, 29)), "at 08:00 UTC+8 day");
+    expectIllegalArg(() -> LevelRewardActions.claimDailyLevelUp(store, 7, beforeCut), "un-leveled 0x1F72");
+    try (var conn = store.open()) {
+      ProgressionRewardGrantor.recordLevelUp(conn, 8, 1, DailyGrants.businessDay(atCut));
+    }
+    var boundaryClaim = LevelRewardActions.claimDailyLevelUp(store, 8, atCut);
+    need(boundaryClaim.resultCode() == 0 && boundaryClaim.grant().newlyClaimed()
+        && boundaryClaim.businessDay().equals("2026-12-29"), "0x1F72 boundary day key");
+    var sameDayAfterUtcMidnight = LevelRewardActions.claimDailyLevelUp(store, 8, utcMidnight);
+    need(sameDayAfterUtcMidnight.resultCode() != 0 && !sameDayAfterUtcMidnight.grant().newlyClaimed(),
+        "0x1F72 must not double-claim across UTC 00:00");
+    var progression = new CharacterProgressionDao(store);
+    need(progression.grant(7, "lv-daily-race", 15, "fixture").after().level() == 3, "character 7 reached lv3");
+    long goldBefore = count(store, "SELECT gold FROM game_character WHERE id=7");
+    int threads = 6;
+    var gate = new CountDownLatch(1);
+    var pool = Executors.newFixedThreadPool(threads);
+    try {
+      List<Future<LevelRewardActions.DailyClaim>> futures = new ArrayList<>();
+      Instant now = Instant.now();
+      for (int i = 0; i < threads; i++) {
+        futures.add(pool.submit(() -> {
+          gate.await();
+          return LevelRewardActions.claimDailyLevelUp(store, 7, now);
+        }));
+      }
+      gate.countDown();
+      int ok = 0;
+      int dup = 0;
+      for (var f : futures) {
+        var claim = f.get(30, TimeUnit.SECONDS);
+        if (claim.resultCode() == 0 && claim.grant().newlyClaimed()) {
+          ok++;
+        } else if (claim.resultCode() != 0 && !claim.grant().newlyClaimed()) {
+          dup++;
+        }
+      }
+      need(ok == 1 && dup == threads - 1, "concurrent 0x1F72 ok=" + ok + " dup=" + dup);
+    } finally {
+      pool.shutdownNow();
+      need(pool.awaitTermination(10, TimeUnit.SECONDS), "pool stopped");
+    }
+    need(count(store, "SELECT gold FROM game_character WHERE id=7") == goldBefore + 650L,
+        "concurrent 0x1F72 credited once");
+  }
+
+  private static void verifyLevelPointValidation(Database store) throws Exception {
+    try (var conn = store.open(); var st = conn.createStatement()) {
+      st.execute("INSERT INTO game_character(id,class_id,level,exp,updated_at,gold) VALUES(9,1,20,0,NULL,1000)");
+    }
+    expectIllegalArg(() -> LevelRewardActions.claimLevelUpPoint(store, 9), "0-point character 0x60ED");
+    var first = LevelRewardActions.claimLevelUpPoint(store, 7);
+    var second = LevelRewardActions.claimLevelUpPoint(store, 7);
+    var dup = LevelRewardActions.claimLevelUpPoint(store, 7);
+    need(first.resultCode() == 0 && first.grant().newlyClaimed() && "pt_10".equals(first.grant().rewardKey()),
+        "first 0x60ED milestone");
+    need(second.resultCode() == 0 && second.grant().newlyClaimed() && "pt_20".equals(second.grant().rewardKey()),
+        "second 0x60ED milestone");
+    need(dup.resultCode() != 0 && !dup.grant().newlyClaimed(), "duplicate 0x60ED non-zero error");
+    expectIllegalArg(() -> ProgressionRewardGrantor.grantLevelPointReward(store, 7, 30), "over-threshold 0x60ED");
+  }
+
+  private static void verifyLevelMilestoneAtomicity(Database store) throws Exception {
+    setSql(store, "UPDATE game_character SET gold=" + (Integer.MAX_VALUE - 100) + " WHERE id=7");
+    long stonesBefore = count(store, "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE character_id=7");
+    expectIllegalArg(() -> LevelRewardActions.claimLevelRewardAtomic(store, 7, 2), "gold overflow 0x31BA");
+    need(count(store, "SELECT COUNT(*) FROM progression_reward_claim WHERE character_id=7 AND reward_scope='LEVEL_UP'") == 0
+        && count(store, "SELECT COUNT(*) FROM p8_levelup_reward WHERE character_id=7") == 0
+        && count(store, "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE character_id=7") == stonesBefore,
+        "gold overflow rolled back 0x31BA completely");
+    setSql(store, "UPDATE game_character SET gold=5000 WHERE id=7");
+    setSql(store, "CREATE TRIGGER p8_abort BEFORE INSERT ON p8_levelup_reward BEGIN SELECT RAISE(ABORT,'p8-fail'); END");
+    try {
+      LevelRewardActions.claimLevelRewardAtomic(store, 7, 2);
+      throw new AssertionError("p8_levelup_reward failure unexpectedly committed");
+    } catch (SQLException expected) {
+      need(expected.getMessage().contains("p8-fail"), "unexpected SQL error");
+    } finally {
+      setSql(store, "DROP TRIGGER p8_abort");
+    }
+    need(count(store, "SELECT COUNT(*) FROM progression_reward_claim WHERE character_id=7 AND reward_scope='LEVEL_UP'") == 0
+        && count(store, "SELECT COUNT(*) FROM p8_levelup_reward WHERE character_id=7") == 0
+        && count(store, "SELECT gold FROM game_character WHERE id=7") == 5000
+        && count(store, "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE character_id=7") == stonesBefore,
+        "p8_levelup_reward ABORT rolled back progression_reward_claim, gold, and items");
+    setSql(store, "CREATE TRIGGER p8_ignore BEFORE INSERT ON p8_levelup_reward BEGIN SELECT RAISE(IGNORE); END");
+    try {
+      LevelRewardActions.claimLevelRewardAtomic(store, 7, 2);
+      throw new AssertionError("p8_levelup_reward IGNORE unexpectedly committed");
+    } catch (SQLException expected) {
+      need(expected.getMessage().contains("p8_levelup_reward"), "missing ignore detection");
+    } finally {
+      setSql(store, "DROP TRIGGER p8_ignore");
+    }
+    need(count(store, "SELECT COUNT(*) FROM progression_reward_claim WHERE character_id=7 AND reward_scope='LEVEL_UP'") == 0
+        && count(store, "SELECT gold FROM game_character WHERE id=7") == 5000, "p8_levelup_reward IGNORE rolled back");
+    var ok = LevelRewardActions.claimLevelRewardAtomic(store, 7, 2);
+    var dup = LevelRewardActions.claimLevelRewardAtomic(store, 7, 2);
+    need(ok.resultCode() == 0 && ok.grant().newlyClaimed() && ok.claimedLevels().equals(List.of(2)),
+        "0x31BA retry committed");
+    need(dup.resultCode() != 0 && !dup.grant().newlyClaimed() && dup.claimedLevels().equals(List.of(2)),
+        "0x31BA duplicate returns non-zero");
+    need(count(store, "SELECT COUNT(*) FROM p8_levelup_reward WHERE character_id=7 AND reward_level=2") == 1
+        && count(store, "SELECT gold FROM game_character WHERE id=7") == 7000, "0x31BA tables and gold consistent");
+    setSql(store, "INSERT INTO p8_levelup_reward(character_id,reward_level,claimed_at) VALUES(7,3,1)");
+    var legacyDup = LevelRewardActions.claimLevelRewardAtomic(store, 7, 3);
+    need(legacyDup.resultCode() != 0 && !legacyDup.grant().newlyClaimed()
+        && legacyDup.claimedLevels().equals(List.of(2, 3))
+        && count(store, "SELECT gold FROM game_character WHERE id=7") == 7000, "legacy p8_levelup_reward honored");
+  }
+
+  @FunctionalInterface
+  private interface ThrowingCall {
+    void run() throws Exception;
+  }
+
+  private static void expectIllegalArg(ThrowingCall call, String label) throws Exception {
+    try {
+      call.run();
+      throw new AssertionError("Expected IllegalArgumentException: " + label);
+    } catch (IllegalArgumentException expected) {
+      // expected rejection
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     if (args.length == 3 && args[0].equals("--solo-cursor")) {
       questCursorFailure(Path.of(args[1]), args[2]);
@@ -323,6 +502,7 @@ public final class Phase19ProgressionProof {
       run(db);
       growthRules(db);
     }
+    verifyLevelRewardEndpoints();
     if (args.length == 1) {
       Path file = Path.of(args[0]);
       need(!Files.exists(file), "refuse to use an existing player database");

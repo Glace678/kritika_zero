@@ -11,10 +11,13 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.TreeSet;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.economy.TradeModels;
@@ -55,6 +58,13 @@ public final class ProgressionRewardGrantor {
     try (Statement st = conn.createStatement()) {
       st.execute(SCHEMA_SQL);
     }
+    LevelUpProgressLedger.ensureSchema(conn);
+  }
+
+  public static void recordLevelUp(
+      Connection conn, long characterId, int levelsGained, LocalDate businessDay)
+      throws SQLException {
+    LevelUpProgressLedger.recordLevelUp(conn, characterId, levelsGained, businessDay);
   }
 
   public static GrantResult grantLevelReward(Database db, long characterId, int targetLevel)
@@ -62,16 +72,27 @@ public final class ProgressionRewardGrantor {
     if (characterId <= 0 || targetLevel < 1 || targetLevel > 100) {
       throw new IllegalArgumentException("Invalid level reward request");
     }
-    return inTransaction(
-        db,
-        conn -> {
-          int curLevel = readCharacterLevel(conn, characterId);
-          if (targetLevel > curLevel) {
-            throw new IllegalArgumentException("Character level too low: " + curLevel);
-          }
-          RewardBundle bundle = resolveLevelReward(conn, targetLevel);
-          return commitClaim(conn, characterId, SCOPE_LEVEL_UP, "lv_" + targetLevel, bundle);
-        });
+    return inTransaction(db, conn -> grantLevelReward(conn, characterId, targetLevel));
+  }
+
+  public static GrantResult grantLevelReward(Connection conn, long characterId, int targetLevel)
+      throws Exception {
+    if (characterId <= 0 || targetLevel < 1 || targetLevel > 100) {
+      throw new IllegalArgumentException("Invalid level reward request");
+    }
+    ensureSchema(conn);
+    int curLevel = readCharacterLevel(conn, characterId);
+    if (targetLevel > curLevel) {
+      throw new IllegalArgumentException("Character level too low: " + curLevel);
+    }
+    RewardBundle bundle = resolveLevelReward(conn, targetLevel);
+    return commitClaim(conn, characterId, SCOPE_LEVEL_UP, "lv_" + targetLevel, bundle);
+  }
+
+  static GrantResult alreadyClaimedLevelReward(Connection conn, long characterId, int targetLevel)
+      throws SQLException {
+    return new GrantResult(
+        false, 0L, readGold(conn, characterId), List.of(), SCOPE_LEVEL_UP, "lv_" + targetLevel);
   }
 
   public static GrantResult grantDailyLevelUpReward(Database db, long characterId, String dayKey)
@@ -79,33 +100,85 @@ public final class ProgressionRewardGrantor {
     if (characterId <= 0 || dayKey == null || dayKey.isBlank()) {
       throw new IllegalArgumentException("Invalid daily level reward request");
     }
+    String normalizedDay = dayKey.trim();
     return inTransaction(
         db,
         conn -> {
           int curLevel = readCharacterLevel(conn, characterId);
+          if (!LevelUpProgressLedger.hasLeveledUpOnDay(conn, characterId, normalizedDay)) {
+            throw new IllegalArgumentException(
+                "Character has not leveled up on business day: " + normalizedDay);
+          }
           RewardBundle bundle =
               new RewardBundle(
                   500L + curLevel * 50L, firstExistingItem(conn, "Event_Bind_EnhanceStone", 1));
-          return commitClaim(conn, characterId, SCOPE_LEVEL_DAILY, dayKey.trim(), bundle);
+          return commitClaim(conn, characterId, SCOPE_LEVEL_DAILY, normalizedDay, bundle);
+        });
+  }
+
+  public static GrantResult grantNextLevelPointReward(Database db, long characterId)
+      throws Exception {
+    if (characterId <= 0) {
+      throw new IllegalArgumentException("Invalid level point character");
+    }
+    return inTransaction(
+        db,
+        conn -> {
+          int curLevel = readCharacterLevel(conn, characterId);
+          int effectivePoints = effectiveLevelUpPoints(conn, characterId, curLevel);
+          if (curLevel < 2 || effectivePoints < LevelUpProgressLedger.POINTS_PER_LEVEL) {
+            throw new IllegalArgumentException(
+                "Insufficient level-up points: " + effectivePoints);
+          }
+          Set<Integer> claimed = LevelUpProgressLedger.claimedPointMilestones(conn, characterId);
+          int nextMilestone = LevelUpProgressLedger.POINTS_PER_LEVEL;
+          while (claimed.contains(nextMilestone)) {
+            nextMilestone += LevelUpProgressLedger.POINTS_PER_LEVEL;
+          }
+          if (nextMilestone > effectivePoints) {
+            int lastClaimed = nextMilestone - LevelUpProgressLedger.POINTS_PER_LEVEL;
+            return new GrantResult(
+                false, 0L, readGold(conn, characterId), List.of(), SCOPE_LEVEL_POINT,
+                "pt_" + lastClaimed);
+          }
+          return commitPointClaim(conn, characterId, nextMilestone);
         });
   }
 
   public static GrantResult grantLevelPointReward(
       Database db, long characterId, int milestonePoints) throws Exception {
-    if (characterId <= 0 || milestonePoints < 1) {
+    if (characterId <= 0
+        || milestonePoints < LevelUpProgressLedger.POINTS_PER_LEVEL
+        || milestonePoints % LevelUpProgressLedger.POINTS_PER_LEVEL != 0) {
       throw new IllegalArgumentException("Invalid level point milestone");
     }
     return inTransaction(
         db,
         conn -> {
-          readCharacterLevel(conn, characterId);
-          int stones = Math.max(1, Math.min(10, milestonePoints / 10));
-          RewardBundle bundle =
-              new RewardBundle(
-                  milestonePoints * 20L,
-                  firstExistingItem(conn, "Event_Bind_EnhanceStone", stones));
-          return commitClaim(conn, characterId, SCOPE_LEVEL_POINT, "pt_" + milestonePoints, bundle);
+          int curLevel = readCharacterLevel(conn, characterId);
+          int effectivePoints = effectiveLevelUpPoints(conn, characterId, curLevel);
+          if (curLevel < 2 || effectivePoints < milestonePoints) {
+            throw new IllegalArgumentException(
+                "Insufficient level-up points: " + effectivePoints + " < " + milestonePoints);
+          }
+          return commitPointClaim(conn, characterId, milestonePoints);
         });
+  }
+
+  private static int effectiveLevelUpPoints(Connection conn, long characterId, int curLevel)
+      throws SQLException {
+    int maxByLevel = Math.max(0, curLevel - 1) * LevelUpProgressLedger.POINTS_PER_LEVEL;
+    int realPoints = LevelUpProgressLedger.readLevelUpPoints(conn, characterId);
+    return Math.min(realPoints, maxByLevel);
+  }
+
+  private static GrantResult commitPointClaim(
+      Connection conn, long characterId, int milestonePoints) throws Exception {
+    int stones = Math.max(1, Math.min(10, milestonePoints / 10));
+    RewardBundle bundle =
+        new RewardBundle(
+            milestonePoints * 20L, firstExistingItem(conn, "Event_Bind_EnhanceStone", stones));
+    return commitClaim(conn, characterId, SCOPE_LEVEL_POINT, "pt_" + milestonePoints, bundle);
   }
 
   public static GrantResult grantBattlePassReward(
@@ -132,30 +205,45 @@ public final class ProgressionRewardGrantor {
   public static List<Integer> claimedLevelRewards(Database db, long characterId)
       throws SQLException {
     try (Connection conn = db.open()) {
-      if (!TradeModels.tableExists(conn, "progression_reward_claim")) {
-        return List.of();
-      }
-      String sql = "SELECT reward_key FROM progression_reward_claim WHERE character_id=? AND reward_scope=?";
-      try (PreparedStatement statement = conn.prepareStatement(sql)) {
-        statement.setLong(1, characterId);
-        statement.setString(2, SCOPE_LEVEL_UP);
-        return orderedLevels(statement);
-      }
+      return claimedLevelRewards(conn, characterId);
     }
   }
 
-  private static List<Integer> orderedLevels(PreparedStatement statement) throws SQLException {
-    List<Integer> levels = new ArrayList<>();
+  static List<Integer> claimedLevelRewards(Connection conn, long characterId) throws SQLException {
+    Set<Integer> levels = new TreeSet<>();
+    if (TradeModels.tableExists(conn, "progression_reward_claim")) {
+      String sql =
+          "SELECT reward_key FROM progression_reward_claim WHERE character_id=? AND reward_scope=?";
+      try (PreparedStatement statement = conn.prepareStatement(sql)) {
+        statement.setLong(1, characterId);
+        statement.setString(2, SCOPE_LEVEL_UP);
+        collectClaimLevels(statement, levels);
+      }
+    }
+    if (TradeModels.tableExists(conn, "p8_levelup_reward")) {
+      String sql = "SELECT reward_level FROM p8_levelup_reward WHERE character_id=?";
+      try (PreparedStatement statement = conn.prepareStatement(sql)) {
+        statement.setLong(1, characterId);
+        try (ResultSet rows = statement.executeQuery()) {
+          while (rows.next()) {
+            levels.add(rows.getInt(1));
+          }
+        }
+      }
+    }
+    return List.copyOf(levels);
+  }
+
+  private static void collectClaimLevels(PreparedStatement statement, Set<Integer> levels)
+      throws SQLException {
     try (ResultSet rows = statement.executeQuery()) {
       while (rows.next()) {
         String key = rows.getString(1);
-        if (key.startsWith("lv_")) {
+        if (key != null && key.startsWith("lv_")) {
           levels.add(Integer.parseInt(key.substring(3)));
         }
       }
     }
-    levels.sort(Integer::compareTo);
-    return List.copyOf(levels);
   }
 
   public static boolean hasClaimed(Database db, long characterId, String scope, String rewardKey)
@@ -183,7 +271,7 @@ public final class ProgressionRewardGrantor {
   }
 
   private static GrantResult inTransaction(Database db, TxWork work) throws Exception {
-    try (Connection conn = db.open(); WriteTxn tx = new WriteTxn(conn)) {
+    try (Connection conn = db.open(); WriteTxn tx = WriteTxn.withFiveSecondWait(conn)) {
       ensureSchema(conn);
       GrantResult result = work.run(conn);
       tx.commit();
