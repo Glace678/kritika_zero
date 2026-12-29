@@ -49,26 +49,19 @@ final class StageVisitRequests {
       int characterId,
       Session clientSession,
       int opcode,
+      Packet packet,
       Map<String, Object> overrides) {
-    String playerName = safeAccount(clientSession);
     if (opcode == OP_REQUEST_ARENA_INFO) {
-      int cleared = stateDao.loadProgressionLevel(characterId, "arena_clear_floor", 1);
-      overrides.put("LastSectorClearTime", 45L);
-      overrides.put("ClearFloorNumber", (long) cleared);
-      overrides.put("StartedFloorNumber", 1L);
-      overrides.put("OneTimeRewardSectorWhenStarted", 1L);
-      overrides.put("OneTimeRewardSector", (long) cleared);
-      overrides.put("NeedNewArenaInfo", false);
+      StageRankingStore.handleArenaInfo(stateDao, characterId, overrides);
       return true;
     }
     if (opcode == OP_REQUEST_ARENA_CLEAR_COUNT) {
-      int clears = stateDao.loadProgressionLevel(characterId, "arena_clear_count", 1);
-      overrides.put("ClearCount", (long) clears);
+      StageRankingStore.handleArenaClearCount(stateDao, characterId, overrides);
       return true;
     }
-    if (org.jfzr.pvp.RankingPersistenceService.supportsStageRank(opcode)) {
-      org.jfzr.pvp.RankingPersistenceService.handleStageRank(
-          stateDao, characterId, clientSession, opcode, overrides);
+    if (StageRankingStore.supportsStageRank(opcode)) {
+      StageRankingStore.handleStageRank(
+          stateDao, characterId, clientSession, opcode, packet, overrides);
       return true;
     }
     return false;
@@ -102,19 +95,11 @@ final class StageVisitRequests {
       return true;
     }
     if (opcode == OP_ROLE_COMBAT_SELECT) {
-      byte[] body = packet.body();
-      String stageId = tryReadWideStringAt(body, 0);
-      String safeStage = stageId.isEmpty() ? "Ep01Stage01" : stageId;
-      int diffOffset = nextWideStringOffset(body, 0);
-      int difficulty =
-          diffOffset > 0 && diffOffset + 4 <= body.length ? readIntAt(body, diffOffset) : 1;
-      overrides.put("StageId", safeStage);
-      overrides.put("DifficultyType", difficulty);
-      stateDao.upsertProgressionState(characterId, "role_combat_stage", safeStage, difficulty);
+      StageLobbyStateStore.handleRoleCombatSelect(stateDao, characterId, packet, overrides);
       return true;
     }
     if (opcode == OP_ROLE_COMBAT_CANCEL) {
-      stateDao.upsertProgressionState(characterId, "role_combat_stage", "", 0);
+      StageLobbyStateStore.handleRoleCombatCancel(stateDao, characterId, overrides);
       return true;
     }
     if (opcode == OP_REQUEST_ROLE_SELECT) {
@@ -134,24 +119,18 @@ final class StageVisitRequests {
       int opcode,
       Packet packet,
       Map<String, Object> overrides) {
-    if (opcode == OP_SELECT_CHAOS_DIFFICULTY && packet.bodyLength() >= 4) {
-      int difficulty = readIntAt(packet.body(), 0);
-      stateDao.putPreference(characterId, "chaos_tower_difficulty", Integer.toString(difficulty));
-      stateDao.upsertProgressionState(
-          characterId, "chaos_tower_difficulty", Integer.toString(difficulty), difficulty);
+    if (opcode == OP_SELECT_CHAOS_DIFFICULTY) {
+      StageLobbyStateStore.handleSelectChaosDifficulty(stateDao, characterId, packet);
       return;
     }
     if (opcode == OP_START_EVENT_STAGE) {
-      overrides.put("IsValidationPass", true);
-      stateDao.incrementProgressionLevel(characterId, "event_stage_runs", "STARTED", 1);
+      StageEventLimitStore.handleStartEventStage(
+          stateDao, characterId, clientSession, packet, overrides);
       return;
     }
     if (opcode == OP_REQUEST_GRADED_REWARD) {
-      int sectors = stateDao.incrementProgressionLevel(characterId, "arena_clear_floor", "CLEAR", 1);
-      stateDao.incrementProgressionLevel(characterId, "arena_clear_count", "CLEAR", 1);
-      overrides.put("MvpPlayerId", safeAccount(clientSession));
-      overrides.put("MvpPlayerClass", 1);
-      overrides.put("ClearedSectorCount", (long) sectors);
+      StageGradedRewardStore.handleGradedReward(
+          stateDao, characterId, clientSession, packet, overrides);
       return;
     }
     if (opcode == OP_ADD_ACTION_COMMAND) {
@@ -161,12 +140,7 @@ final class StageVisitRequests {
       return;
     }
     if (opcode == OP_WATCH_STAGE) {
-      overrides.put("StageHash", 1);
-      overrides.put("SectorId", "Sector01");
-      overrides.put("Difficulty", 1);
-      overrides.put("SelectedRouteIndex", 0);
-      overrides.put("IsPvp", false);
-      overrides.put("RoomNumber", 1L);
+      StageLobbyStateStore.handleWatchStage(stateDao, characterId, packet, overrides);
       return;
     }
     if (opcode == OP_TRANSFORM_MONSTER) {
@@ -175,12 +149,14 @@ final class StageVisitRequests {
       overrides.put("NpcId", "Monster_Default");
       return;
     }
-    handleStageNavigationAndCounters(stateDao, characterId, opcode, packet, overrides);
+    handleStageNavigationAndCounters(
+        stateDao, characterId, clientSession, opcode, packet, overrides);
   }
 
   static void handleStageNavigationAndCounters(
       P12WaveStateDao stateDao,
       int characterId,
+      Session clientSession,
       int opcode,
       Packet packet,
       Map<String, Object> overrides) {
@@ -205,12 +181,12 @@ final class StageVisitRequests {
       return;
     }
     if (opcode == OP_LIST_ACCOUNT_STAGE_LIMIT) {
-      overrides.put("Index", 1L);
+      StageEventLimitStore.handleListAccountStageLimit(
+          stateDao, characterId, clientSession, overrides);
       return;
     }
     if (opcode == OP_NPC_HUNTING_END) {
-      overrides.put("EndType", 0);
-      stateDao.incrementProgressionLevel(characterId, "npc_hunting_clears", "DONE", 1);
+      StageEventLimitStore.handleNpcHuntingEnd(stateDao, characterId, packet, overrides);
       return;
     }
     if (opcode == OP_INTRUSION_NPC_POP
