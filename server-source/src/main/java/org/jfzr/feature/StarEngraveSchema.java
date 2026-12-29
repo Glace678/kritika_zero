@@ -13,7 +13,7 @@ import java.util.WeakHashMap;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 
-final class P12TransformStateSchema {
+final class StarEngraveSchema {
   private static final WeakHashMap<Database, SchemaGuard> GUARDS = new WeakHashMap<>();
 
   private static final String[] STAR_ENGRAVE_DDL = {
@@ -33,7 +33,7 @@ final class P12TransformStateSchema {
         + "PRIMARY KEY (character_id, item_row_id, piece_slot))"
   };
 
-  private P12TransformStateSchema() {}
+  private StarEngraveSchema() {}
 
   private static final class SchemaGuard {
     private volatile boolean starEngraveCommitted;

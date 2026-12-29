@@ -76,7 +76,7 @@ public final class StarEngraveService {
       rejectMakePiece(overrides);
       return;
     }
-    P12TransformStateSchema.ensureStarEngraveSchema(stateDao);
+    StarEngraveSchema.ensureStarEngraveSchema(stateDao);
     MakePieceRequest request = decodeMakePieceRequest(clientSession, packet);
     if (request == null) {
       rejectMakePiece(overrides);
@@ -97,7 +97,7 @@ public final class StarEngraveService {
       overrides.put("Result", 1);
       return;
     }
-    P12TransformStateSchema.ensureStarEngraveSchema(stateDao);
+    StarEngraveSchema.ensureStarEngraveSchema(stateDao);
     LevelUpRequest request = decodeLevelUpRequest(clientSession, packet);
     if (request == null) {
       overrides.put("Result", 1);
