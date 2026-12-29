@@ -1,0 +1,233 @@
+/* 【模块职责】回归验证附魔线协议按 inventory_id/character_id 隔离、高位序列号穿戴查询与服务层校验加固。
+ * 【上游入口与下游输出】独立运行于临时 SQLite 库，覆盖 InventoryItemBusiness、EnchantService 与 NativeItemCodec。
+ * 【线程模型与不变量】仅读写临时库并清理；验证零跨角色串读、零自身附魔漏查、部位白名单与市场绑定归属隔离。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】变更附魔查询或物品编解码后独立运行本回归与 PhaseDProgressionRegression。
+ */
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.Statement;
+import java.util.List;
+import java.util.Map;
+import java.util.Random;
+import org.jfzr.data.Database;
+import org.jfzr.data.dao.EquipmentDao;
+import org.jfzr.data.dao.EquipmentSnapshot;
+import org.jfzr.economy.EnchantService;
+import org.jfzr.feature.FeatureDb;
+import org.jfzr.protocol.InventoryItemBusiness;
+import org.jfzr.protocol.ItemHash;
+import org.jfzr.protocol.NativeItemCodec;
+
+public final class EnchantIsolationRegression {
+  private static void check(boolean ok, String msg) {
+    if (!ok) {
+      throw new AssertionError("FAIL: " + msg);
+    }
+  }
+
+  private static void exec(Database db, String sql) throws Exception {
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute(sql);
+    }
+  }
+
+  private static long queryLong(Database db, String sql) throws Exception {
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement();
+        var rs = st.executeQuery(sql)) {
+      rs.next();
+      return rs.getLong(1);
+    }
+  }
+
+  private static void seedSchema(Database db) throws Exception {
+    exec(db, "CREATE TABLE inventory_tab_map(code TEXT, tab_value INT, scope TEXT)");
+    exec(db, "CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT, InventoryTab TEXT, "
+        + "MaxStackCount INT, Grade TEXT, EquipInfo_MaxDurability REAL, EquipInfo_EquipPart TEXT, "
+        + "ItemLevel TEXT, UsableInfo_UseEffect TEXT, src_file TEXT, "
+        + "EquipInfo_Status_key TEXT, EquipInfo_Status_value TEXT)");
+    exec(db, "CREATE TABLE item_detail(equip_id INT, attack_power REAL)");
+    exec(db, "CREATE TABLE equipment_level_status(level INT, status_key TEXT, factor REAL)");
+    exec(db, "INSERT INTO equipment_level_status VALUES(40,'AttackPower',1.0)");
+    exec(db, "CREATE TABLE character_inventory(id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        + "character_id INT, slot_key INT, slot_index INT, item_serial INT, item_serial_hi INT, "
+        + "item_id TEXT, item_row_id INT, grade TEXT, durability REAL, stack_count INT, "
+        + "equipped INT, tab INT, enhance_level INT DEFAULT 0, expire_time TEXT, "
+        + "option_choice TEXT)");
+    exec(db, "CREATE TABLE equipment_instance_status(instance_id INT, kind TEXT, "
+        + "status_key TEXT, value REAL)");
+    exec(db, "INSERT INTO inventory_tab_map VALUES"
+        + "('EQUIPMENT_TAB',0,'ROLE'),('CONSUME_TAB',1,'ROLE'),('MATERIAL_TAB',3,'ROLE')");
+    exec(db, "INSERT INTO ItemInfo(row_id,Id,InventoryTab,MaxStackCount,Grade,"
+        + "EquipInfo_MaxDurability,EquipInfo_EquipPart,ItemLevel,UsableInfo_UseEffect) VALUES"
+        + "(1,'Sword_A','EQUIPMENT_TAB',1,'RARE',100.0,'MAIN_WEAPON','40',''),"
+        + "(2,'Enchant_Attack_Rare','CONSUME_TAB',10,'RARE',0.0,'','40','ENCHANT'),"
+        + "(3,'Enchant_Crit_High','CONSUME_TAB',10,'HIGH',0.0,'','40','ENCHANT'),"
+        + "(4,'Earring_Test','EQUIPMENT_TAB',1,'RARE',100.0,'EARRING','40',''),"
+        + "(5,'Necklace_Test','EQUIPMENT_TAB',1,'RARE',100.0,'NECKLACE','40',''),"
+        + "(6,'Quest_Relic','QUEST_TAB',1,'RARE',100.0,'MAIN_WEAPON','40','')");
+    // Char A (id=1): inv 100 has serial=50,hi=0; inv 101 has serial=50,hi=1 (equipped).
+    // Char B (id=2): inv 50 has serial=999,hi=0 (id collides numerically with Char A's serial=50!).
+    exec(db, "INSERT INTO character_inventory("
+        + "id,character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,"
+        + "grade,durability,stack_count,equipped,tab,enhance_level,expire_time) VALUES"
+        + "(100,1,0,0,50,0,'Sword_A',1,'RARE',100.0,1,0,0,5,NULL),"
+        + "(101,1,0,-1,50,1,'Sword_A',1,'RARE',100.0,1,1,0,7,NULL),"
+        + "(50,2,0,0,999,0,'Sword_A',1,'RARE',100.0,1,0,0,0,NULL),"
+        + "(200,1,1,1,6001,0,'Enchant_Attack_Rare',2,'RARE',0.0,10,0,1,0,NULL),"
+        + "(201,1,2,2,6002,0,'Enchant_Crit_High',3,'HIGH',0.0,5,0,1,0,NULL),"
+        + "(300,1,3,3,7001,0,'Earring_Test',4,'RARE',100.0,1,0,0,0,NULL),"
+        + "(301,1,4,4,7002,0,'Necklace_Test',5,'RARE',100.0,1,0,0,0,'2099-12-31 23:59:59'),"
+        + "(302,1,5,5,7003,0,'Sword_A',1,'RARE',100.0,1,0,0,0,'2020-01-01 00:00:00'),"
+        + "(303,1,6,6,7004,0,'Enchant_Attack_Rare',2,'RARE',0.0,2,0,1,0,'2020-01-01 00:00:00'),"
+        + "(304,1,7,7,7005,0,'Sword_A',1,'RARE',100.0,1,0,-1,0,NULL),"
+        + "(305,1,8,8,7006,0,'Quest_Relic',6,'RARE',100.0,1,0,4,0,NULL),"
+        + "(306,1,9,9,7007,0,'Sword_A',1,'RARE',100.0,1,0,1,0,NULL)");
+  }
+
+  private static void testCrossCharAndHighSerialIsolation(Database db, EnchantService svc)
+      throws Exception {
+    svc.applyEnchant(1L, 100L, 200L, 0, new Random(11));
+    svc.applyEnchant(1L, 101L, 201L, 0, new Random(22));
+
+    // Char B's unenchanted backpack item (id=50, serial=999) must NOT receive Char A's enchant.
+    FeatureDb.InvRow charBItem = new FeatureDb.InvRow(50L, 0, 0, 1L, "Sword_A", 1, false, null);
+    Map<String, Object> charBWire = InventoryItemBusiness.inventory(charBItem, 1);
+    var charBDecoded = NativeItemCodec.decode(NativeItemCodec.encode(charBWire));
+    List<?> charBEnchants = (List<?>) charBDecoded.values().get("Enchants");
+    check(charBEnchants.isEmpty(),
+        "P6-ENCHANT-WIRE-CROSS-CHAR-LEAK: Char B item id=50 leaked enchants: " + charBEnchants);
+    check(Long.valueOf(50L).equals(charBDecoded.values().get("Serial")),
+        "Char B wire Serial must remain invRow.id()=50");
+
+    // Char A's enchanted backpack item (id=100, serial=50) must return exactly 1 enchant.
+    FeatureDb.InvRow charAItem = new FeatureDb.InvRow(100L, 0, 0, 1L, "Sword_A", 1, false, null);
+    Map<String, Object> charAWire = InventoryItemBusiness.inventory(charAItem, 1);
+    var charADecoded = NativeItemCodec.decode(NativeItemCodec.encode(charAWire));
+    List<?> charAEnchants = (List<?>) charADecoded.values().get("Enchants");
+    check(charAEnchants.size() == 1,
+        "Char A backpack item id=100 must return 1 enchant, got: " + charAEnchants.size());
+    check(Long.valueOf(100L).equals(charADecoded.values().get("Serial")),
+        "Char A wire Serial must remain invRow.id()=100");
+
+    // Direct EnchantService character isolation checks.
+    check(EnchantService.loadWireEnchants(2L, 100L).isEmpty(),
+        "loadWireEnchants(charB, charAInvId) must return 0");
+    check(EnchantService.loadWireEnchants(1L, 100L).size() == 1,
+        "loadWireEnchants(charA, charAInvId) must return 1");
+    check(EnchantService.loadWireEnchantsByInventoryId(50L).isEmpty(),
+        "loadWireEnchantsByInventoryId(50) must return 0");
+    check(EnchantService.loadWireEnchantsByInventoryId(100L).size() == 1,
+        "loadWireEnchantsByInventoryId(100) must return 1");
+
+    // High-32-bit equipped item (id=101, serial=(1L<<32)|50L) must return its own enchant.
+    long hiSerial = (1L << 32) | 50L;
+    EquipmentSnapshot.Item equippedHi = new EquipmentSnapshot.Item(
+        "MAIN_WEAPON", 1L, 101L, "Sword_A", 100.0, ItemHash.of("Sword_A"), hiSerial, 40,
+        "RARE", 100.0f, 1, Map.of("AttackPower", 50f), Map.of(), 100.0f, 7, Map.of());
+    Map<String, Object> equippedWire = InventoryItemBusiness.equipped(equippedHi);
+    var equippedDecoded = NativeItemCodec.decode(NativeItemCodec.encode(equippedWire));
+    List<?> equippedEnchants = (List<?>) equippedDecoded.values().get("Enchants");
+    check(equippedEnchants.size() == 1,
+        "High-serial equipped item id=101 must return 1 enchant, got: " + equippedEnchants.size());
+    check(Long.valueOf(hiSerial).equals(equippedDecoded.values().get("Serial")),
+        "Equipped wire Serial must preserve 64-bit composite serial");
+    @SuppressWarnings("unchecked")
+    Map<String, Object> hiEnchVal =
+        (Map<String, Object>) ((Map<String, Object>) equippedEnchants.get(0)).get("Value");
+    check("Enchant_Crit_High".equals(hiEnchVal.get("Id")),
+        "Equipped item id=101 must carry Enchant_Crit_High, got: " + hiEnchVal.get("Id"));
+
+    // Legacy 64-bit serial lookup with character isolation must separate hi=1 vs hi=0.
+    var byHiSerial = EnchantService.loadWireEnchantsBySerial(1L, hiSerial);
+    var byLoSerial = EnchantService.loadWireEnchantsBySerial(1L, 50L);
+    check(byHiSerial.size() == 1 && byLoSerial.size() == 1,
+        "64-bit serial lookup must distinguish hi=1 and hi=0");
+    check(EnchantService.loadWireEnchantsBySerial(2L, hiSerial).isEmpty(),
+        "64-bit serial lookup must enforce character isolation");
+    @SuppressWarnings("unchecked")
+    String hiId = (String) ((Map<String, Object>) byHiSerial.get(0).get("Value")).get("Id");
+    @SuppressWarnings("unchecked")
+    String loId = (String) ((Map<String, Object>) byLoSerial.get(0).get("Value")).get("Id");
+    check("Enchant_Crit_High".equals(hiId) && "Enchant_Attack_Rare".equals(loId),
+        "64-bit serial split mismatch: hi=" + hiId + " lo=" + loId);
+    System.out.println("PASS cross-char isolation + high-32-bit equipped + 64-bit serial split");
+  }
+
+  private static void assertApplyRejected(
+      Database db, EnchantService svc, long charId, long targetId, long scrollId, String reason)
+      throws Exception {
+    long before = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=" + scrollId);
+    boolean rejected = false;
+    try {
+      svc.applyEnchant(charId, targetId, scrollId, 0, new Random(33));
+    } catch (IllegalArgumentException expected) {
+      rejected = true;
+    }
+    long after = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=" + scrollId);
+    check(rejected && before == after, reason);
+  }
+
+  private static void testAccessoriesExpiryTabsAndMarketBind(Database db, EnchantService svc)
+      throws Exception {
+    // EARRING & NECKLACE (with future expire_time) must succeed.
+    var earRes = svc.applyEnchant(1L, 300L, 200L, 0, new Random(44));
+    check(earRes.entry().inventoryId() == 300L, "EARRING enchant must succeed");
+    var neckRes = svc.applyEnchant(1L, 301L, 200L, 0, new Random(55));
+    check(neckRes.entry().inventoryId() == 301L, "NECKLACE with future expiry must succeed");
+
+    // Expired target, expired scroll, negative tab, QUEST_TAB, and mismatched tab must be rejected.
+    assertApplyRejected(db, svc, 1L, 302L, 200L, "expired target must be rejected");
+    assertApplyRejected(db, svc, 1L, 300L, 303L, "expired scroll must be rejected");
+    assertApplyRejected(db, svc, 1L, 304L, 200L, "negative tab must be rejected");
+    assertApplyRejected(db, svc, 1L, 305L, 200L, "QUEST_TAB item must be rejected");
+    assertApplyRejected(db, svc, 1L, 306L, 200L, "tab mismatch vs inventory_tab_map must fail");
+
+    // bindMarketProductEnchants must enforce character_id isolation and affected row count.
+    try (Connection conn = db.open()) {
+      boolean wrongOwnerRejected = false;
+      try {
+        EnchantService.bindMarketProductEnchants(conn, 2L, -88L, 100L);
+      } catch (IllegalArgumentException expected) {
+        wrongOwnerRejected = true;
+      }
+      check(wrongOwnerRejected, "bindMarketProductEnchants must reject non-owner characterId");
+      check(EnchantService.loadMarketEnchantIds(-88L).isEmpty(),
+          "rejected bind must not attach market_product_id");
+
+      boolean emptyRowsRejected = false;
+      try {
+        EnchantService.bindMarketProductEnchants(conn, 2L, -89L, 50L);
+      } catch (IllegalArgumentException expected) {
+        emptyRowsRejected = true;
+      }
+      check(emptyRowsRejected, "bindMarketProductEnchants must reject 0 affected rows");
+
+      int bound = EnchantService.bindMarketProductEnchants(conn, 1L, -88L, 100L);
+      check(bound == 1, "owner bindMarketProductEnchants must return 1, got: " + bound);
+      check("Enchant_Attack_Rare".equals(EnchantService.loadMarketEnchantIds(-88L).get(0)),
+          "owner market enchant lookup must return bound enchant");
+    }
+    System.out.println("PASS EARRING/NECKLACE + expiry/tab validation + market bind isolation");
+  }
+
+  public static void main(String[] args) throws Exception {
+    Path dir = Files.createTempDirectory("enchant-isolation-reg-");
+    Path dbPath = dir.resolve("test.db");
+    try (Database db = new Database(dbPath.toString())) {
+      seedSchema(db);
+      EnchantService.installDefaultDatabase(db);
+      InventoryItemBusiness.bind(db, new EquipmentDao(db));
+      EnchantService svc = new EnchantService(db);
+      testCrossCharAndHighSerialIsolation(db, svc);
+      testAccessoriesExpiryTabsAndMarketBind(db, svc);
+      System.out.println("ALL ENCHANT ISOLATION REGRESSION CHECKS PASSED");
+    } finally {
+      EnchantService.clearDefaultDatabase();
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(dir);
+    }
+  }
+}

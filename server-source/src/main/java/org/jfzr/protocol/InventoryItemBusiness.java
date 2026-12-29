@@ -19,6 +19,7 @@ import java.util.TreeMap;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.EquipmentDao;
 import org.jfzr.data.dao.EquipmentSnapshot;
+import org.jfzr.economy.EnchantService;
 import org.jfzr.feature.FeatureDb;
 import org.jfzr.feature.FeaturePackets;
 
@@ -75,6 +76,8 @@ public final class InventoryItemBusiness {
     if (inputItem == null) {
       return empty();
     } else {
+      List<Map<String, Object>> liveEnchants =
+          EnchantService.loadWireEnchantsByInventoryId(inputItem.inventoryId());
       Map lookup =
           NativeItemCodec.basic(
               inputItem.itemHash(),
@@ -85,7 +88,8 @@ public final class InventoryItemBusiness {
               inputItem.maxDurability(),
               inputItem.status(),
               NO_LOCK,
-              NO_EXPIRATION);
+              NO_EXPIRATION,
+              liveEnchants);
       lookup.put("EnhanceLevel", (long) inputItem.enhanceLevel());
       lookup.put("EnhanceFactors", floatEntries(inputItem.enhanceFactors()));
       return lookup;
@@ -143,13 +147,16 @@ public final class InventoryItemBusiness {
     float equipInfoMaxDurability =
         maximum(rows.getString("EquipInfo_MaxDurability"), currentDurability);
     int number = ItemHash.of(invRow.itemId());
+    long characterId = rows.getLong("character_id");
     EquipmentDao.InventoryMetadata inventoryMetadata =
         this.equipment.inventoryMetadata(
-            connection, rows.getLong("character_id"), invRow.id(), invRow.tab(), number);
+            connection, characterId, invRow.id(), invRow.tab(), number);
     Map lookup =
         inventoryMetadata != null && inventoryMetadata.status() != null
             ? inventoryMetadata.status()
             : Map.of();
+    List<Map<String, Object>> liveEnchants =
+        EnchantService.loadWireEnchants(connection, characterId, invRow.id());
     Map currentLookup =
         NativeItemCodec.basic(
             number,
@@ -160,7 +167,8 @@ public final class InventoryItemBusiness {
             equipInfoMaxDurability,
             lookup,
             NO_LOCK,
-            expiration(rows.getString("expire_time")));
+            expiration(rows.getString("expire_time")),
+            liveEnchants);
     currentLookup.put("EnhanceLevel", (long) rows.getInt("enhance_level"));
     Map<String, Float> sortedLookup = readEnhanceFactors(connection, invRow.id());
     currentLookup.put("EnhanceFactors", floatEntries(sortedLookup));
@@ -218,7 +226,8 @@ public final class InventoryItemBusiness {
                 0.0F,
                 Map.of(),
                 NO_LOCK,
-                NO_EXPIRATION);
+                NO_EXPIRATION,
+                List.of());
       }
     }
 
