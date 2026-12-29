@@ -17,7 +17,7 @@ public final class SkillCast {
   public record Definition(
       String id, int max, int hits, double rate, double growth, double mp, double cooldown,
       String element, String physical, String ownerClassType, Set<String> usableClassTypes,
-      int minLevelToLearn, int learnInterval) {
+      int minLevelToLearn, int learnInterval, double consumeHp, double consumeExGauge) {
     public Definition {
       ownerClassType = ownerClassType == null ? "" : ownerClassType;
       usableClassTypes = usableClassTypes == null ? Set.of() : Set.copyOf(usableClassTypes);
@@ -25,8 +25,16 @@ public final class SkillCast {
 
     public Definition(
         String id, int max, int hits, double rate, double growth, double mp, double cooldown,
+        String element, String physical, String ownerClassType, Set<String> usableClassTypes,
+        int minLevelToLearn, int learnInterval) {
+      this(id, max, hits, rate, growth, mp, cooldown, element, physical,
+          ownerClassType, usableClassTypes, minLevelToLearn, learnInterval, 0.0, 0.0);
+    }
+
+    public Definition(
+        String id, int max, int hits, double rate, double growth, double mp, double cooldown,
         String element, String physical) {
-      this(id, max, hits, rate, growth, mp, cooldown, element, physical, "", Set.of(), 0, 0);
+      this(id, max, hits, rate, growth, mp, cooldown, element, physical, "", Set.of(), 0, 0, 0.0, 0.0);
     }
 
     /** 与正常施放提交共用的原定义冷却；不虚构角色 CDR 通道。 */
@@ -74,12 +82,20 @@ public final class SkillCast {
   static final long MIN_MULTI_HIT_PULSE_NANOS = 50_000_000L;
   static final long GLOBAL_COOLDOWN_NANOS = 150_000_000L;
   static final long MAX_GLOBAL_LOCK_NANOS = 500_000_000L;
+  public static final double DEFAULT_EX_GAUGE_COST = 100.0;
+  public static final double MAX_EX_GAUGE = 1000.0;
+  public static final double EX_GAUGE_PER_HIT = 10.0;
+  public static final double MIN_REMAINING_HP = 1.0;
 
   private long castSequence;
   private final Map<String, Long> ready = new HashMap<>();
   private long globalReadyUntil;
   private double lastMp = Double.NaN;
   private int manaOwner;
+  private double exGauge;
+  private int exGaugeOwner;
+  private boolean activeCastConsumedEx;
+  private long exContactsTaken;
   // No flag on a client packet supplies this binding: only a learned, paid cast sets the serial.
   private int castingSerial;
   private PracticeResetGate practice;
@@ -120,6 +136,7 @@ public final class SkillCast {
     practicePlan = null;
     practiceOwner = null;
     practiceRun = null;
+    activeCastConsumedEx = false;
     next = 0;
     until = 0;
     nextEligible = 0;
@@ -131,8 +148,42 @@ public final class SkillCast {
     castingSerial = 0;
     lastCooldownMs = 0L;
     globalReadyUntil = 0L;
+    exGauge = 0.0;
+    exGaugeOwner = 0;
+    exContactsTaken = 0L;
     ready.clear();
     clearWindow();
+  }
+
+  public double exGauge(int characterId) {
+    return characterId > 0 && exGaugeOwner == characterId ? exGauge : 0.0;
+  }
+
+  public double chargeExGauge(int characterId, double delta) {
+    if (characterId <= 0 || !Double.isFinite(delta) || delta <= 0.0) {
+      return exGauge(characterId);
+    }
+    syncExGaugeOwner(characterId);
+    exGauge = Math.min(MAX_EX_GAUGE, exGauge + delta);
+    return exGauge;
+  }
+
+  public double recordAuthoritativeHits(int characterId, int nonExHitCount) {
+    if (nonExHitCount <= 0) {
+      return exGauge(characterId);
+    }
+    return chargeExGauge(characterId, nonExHitCount * EX_GAUGE_PER_HIT);
+  }
+
+  public long exContactsTaken() {
+    return exContactsTaken;
+  }
+
+  private void syncExGaugeOwner(int characterId) {
+    if (exGaugeOwner != characterId) {
+      exGauge = 0.0;
+      exGaugeOwner = characterId;
+    }
   }
 
   public long lastCooldownMillis() {
@@ -171,7 +222,11 @@ public final class SkillCast {
     if (pulse > 0) {
       nextEligible = now + pulse;
     }
-    return contacts.get(next++);
+    Contact contact = contacts.get(next++);
+    if (activeCastConsumedEx) {
+      exContactsTaken++;
+    }
+    return contact;
   }
 
   private Contact takePractice(long now) {
@@ -185,7 +240,11 @@ public final class SkillCast {
       return null;
     }
     next = chosen + 1;
-    return contacts.get(chosen);
+    Contact contact = contacts.get(chosen);
+    if (activeCastConsumedEx) {
+      exContactsTaken++;
+    }
+    return contact;
   }
 
   static Map<Integer, Definition> load(Path root) {
@@ -478,6 +537,34 @@ public final class SkillCast {
     return 1d / definition.hits;
   }
 
+  private static double requiredExGauge(Definition definition) {
+    if (definition.consumeExGauge > 0.0) {
+      return definition.consumeExGauge;
+    }
+    if ("EX".equals(P6SkillTags.forSkill(definition.id))) {
+      return DEFAULT_EX_GAUGE_COST;
+    }
+    return 0.0;
+  }
+
+  private static double resolveHpCost(Session clientSession, Definition definition, double hpBefore) {
+    if (definition.consumeHp <= 0.0) {
+      return 0.0;
+    }
+    double maxHp = clientSession.actorStatusValues().getOrDefault("MaxHp", 0d);
+    if (definition.consumeHp <= 1.0 && (!Double.isFinite(maxHp) || maxHp <= 0.0)) {
+      reject("missing authoritative MaxHp");
+      return Double.NaN;
+    }
+    double hpCost = Math.ceil(
+        definition.consumeHp <= 1.0 ? definition.consumeHp * maxHp : definition.consumeHp);
+    if (!Double.isFinite(hpBefore) || hpBefore <= 0.0 || hpBefore - hpCost < MIN_REMAINING_HP) {
+      reject("insufficient HP " + hpBefore + " - " + hpCost);
+      return Double.NaN;
+    }
+    return hpCost;
+  }
+
   private boolean openCastWindow(
       Session clientSession, Definition definition, List<Double> projectile,
       Learned learned, boolean untrustedFallback, long now) {
@@ -505,6 +592,18 @@ public final class SkillCast {
       return reject("insufficient MP " + mp + " < " + cost);
     }
 
+    syncExGaugeOwner(clientSession.characterId());
+    double exCost = requiredExGauge(definition);
+    if (exCost > 0.0 && exGauge < exCost) {
+      return reject("insufficient EX gauge " + exGauge + " < " + exCost);
+    }
+
+    double hpBefore = clientSession.combatPlayerHp();
+    double hpCost = resolveHpCost(clientSession, definition, hpBefore);
+    if (Double.isNaN(hpCost)) {
+      return false;
+    }
+
     castingSerial = clientSession.playerSerial();
     long acceptedCast = ++castSequence;
     var parts = new ArrayList<Contact>();
@@ -529,6 +628,13 @@ public final class SkillCast {
 
     lastMp = mp - cost;
     clientSession.combatPlayerMp(lastMp);
+    if (exCost > 0.0) {
+      exGauge = Math.max(0.0, exGauge - exCost);
+    }
+    if (hpCost > 0.0) {
+      clientSession.combatPlayerHp(hpBefore - hpCost);
+    }
+    activeCastConsumedEx = exCost > 0.0;
     contacts = List.copyOf(parts);
     next = 0;
     long cd = definition.ordinaryCooldownNanos();

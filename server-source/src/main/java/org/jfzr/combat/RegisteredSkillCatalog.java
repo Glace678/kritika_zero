@@ -124,6 +124,21 @@ final class RegisteredSkillCatalog {
     return parsed;
   }
 
+  private static double optionalNonNegativeDouble(Element fields, String key) {
+    var values = CombatXml.children(fields, key);
+    if (values.isEmpty()) {
+      return 0.0;
+    }
+    if (values.size() != 1) {
+      throw new NumberFormatException("Duplicate skill number");
+    }
+    double parsed = Double.parseDouble(values.getFirst().getAttribute("value").trim());
+    if (!Double.isFinite(parsed) || parsed < 0.0) {
+      throw new NumberFormatException("Negative or non-finite skill cost");
+    }
+    return parsed;
+  }
+
   private static Set<String> readUsableClassTypes(Element item) {
     var lists = CombatXml.children(item, "UsableClassTypeList");
     if (lists.isEmpty()) {
@@ -168,8 +183,10 @@ final class RegisteredSkillCatalog {
       double cooldown = Double.parseDouble(number(fields, "Cooldown"));
       int minLevel = optionalNonNegativeInt(fields, "MinLevelToLearn");
       int learnInterval = optionalNonNegativeInt(fields, "LearnInterval");
+      double consumeHp = optionalNonNegativeDouble(fields, "ConsumeHp");
+      double consumeExGauge = optionalNonNegativeDouble(fields, "ConsumeDeadlyGauge");
       if (max < 1 || count < 1 || count > 256 || power <= 0 || growth < 0 || mp < 0 || cooldown < 0
-          || !Double.isFinite(power + growth + mp + cooldown)
+          || !Double.isFinite(power + growth + mp + cooldown + consumeHp + consumeExGauge)
           || !Double.isFinite(power + (max - 1) * growth)
           || cooldown * 1e9 >= Long.MAX_VALUE) {
         return null;
@@ -181,7 +198,9 @@ final class RegisteredSkillCatalog {
           CombatXml.val(item, "OwnerClassType").trim(),
           readUsableClassTypes(item),
           minLevel,
-          learnInterval);
+          learnInterval,
+          consumeHp,
+          consumeExGauge);
     } catch (NumberFormatException malformed) {
       org.slf4j.LoggerFactory.getLogger(SkillCast.class)
           .warn("Omitting nonnumeric or ambiguous active skill: {}",

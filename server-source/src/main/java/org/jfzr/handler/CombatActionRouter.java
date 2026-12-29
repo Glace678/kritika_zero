@@ -89,16 +89,25 @@ public final class CombatActionRouter {
     if (!castSignal.allowedEvent() && org.jfzr.fairplay.FairPlayReportBridge.enforceReportsEnabled()) {
       return;
     }
+    double hpBefore = clientSession.combatPlayerHp();
     if (clientSession.stageRoom().combat().useSkill(
         clientSession, payload, ctx.nativeLaunches(), ctx.skillBlessings(),
         change -> ctx.sendPacket(clientSession, change))) {
+      double mpAfter = clientSession.combatPlayerMp();
+      double hpAfter = clientSession.combatPlayerHp();
+      Map<String, Double> resourceSync;
+      if (hpBefore != hpAfter && Double.isFinite(hpAfter) && hpAfter >= 0.0) {
+        resourceSync = java.util.Map.of("Mp", mpAfter, "Hp", hpAfter);
+      } else {
+        resourceSync = java.util.Map.of("Mp", mpAfter);
+      }
       ctx.sendPacket(
           clientSession,
           new Packet(
               8730,
               org.jfzr.protocol.StatusBundleCodec.build(
                   clientSession.playerSerial(),
-                  java.util.Map.of("Mp", clientSession.combatPlayerMp()))));
+                  resourceSync)));
       if (ctx.authoredPractice() != null) {
         clientSession.stageRoom().scheduleAuthoredPractice(ctx.authoredPractice());
       }
@@ -352,14 +361,11 @@ public final class CombatActionRouter {
     }
     org.jfzr.combat.CombatFeedbackSync.start(game.ctx, clientSession);
     int onHitReport =
-        clientSession
-            .stageRoom()
-            .combat()
-            .onHitReport(
-                clientSession,
-                payload,
-                (number, out) ->
-                    game.ctx.sendPacket(clientSession, new Packet(number, out)));
+        CombatHandler.onHitReport(
+            clientSession,
+            payload,
+            (number, out) ->
+                game.ctx.sendPacket(clientSession, new Packet(number, out)));
     org.jfzr.combat.CombatFeedbackSync.flush(game.ctx, clientSession);
     game.questSync.drainDeaths(clientSession);
     MonsterLootSync.drain(game.ctx, clientSession);
