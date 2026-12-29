@@ -18,7 +18,9 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.ConsumableUseDao;
@@ -369,6 +371,109 @@ public final class PhaseCMultiplayerRegression {
         "/gp slash command must not broadcast megaphone");
     check(directMega.status() == Status.ITEM_REJECTED && directMega.delivered() == 0 && gpDelivered.isEmpty(),
         "sendChat(Channel.MEGAPHONE) must return ITEM_REJECTED");
+
+    testMegaphoneConcurrency(db);
+    testMegaphoneEmptySlotReplayAndExceptionRelease(db);
+  }
+
+  private static void testMegaphoneConcurrency(Database db) {
+    // 6. 4-thread concurrent handleUseMegaphone must enforce 2/10s limit atomically
+    SessionManager concSm = new SessionManager();
+    Session concAlice = makeSession(concSm, 1, "Alice", "TownA", "S1", 0f, 0f);
+    Packet concPkt = ChatSync.encodeUseMegaphone(1, 0, "concurrent burst", "standard");
+    CountDownLatch ready = new CountDownLatch(4);
+    CountDownLatch start = new CountDownLatch(1);
+    CountDownLatch done = new CountDownLatch(4);
+    AtomicInteger verifierCalls = new AtomicInteger();
+    AtomicInteger okCount = new AtomicInteger();
+    AtomicInteger rateLimitedCount = new AtomicInteger();
+    AtomicReference<Throwable> workerError = new AtomicReference<>();
+    ChatSync.MegaphoneItemVerifier slowVerifier = (s, t, sl) -> {
+      verifierCalls.incrementAndGet();
+      try {
+        Thread.sleep(40);
+      } catch (InterruptedException ie) {
+        Thread.currentThread().interrupt();
+      }
+      return true;
+    };
+    for (int i = 0; i < 4; i++) {
+      new Thread(() -> {
+        ready.countDown();
+        try {
+          start.await();
+          var res = ChatSync.handleUseMegaphone(db, concSm, concAlice, concPkt, slowVerifier, (p, pk) -> {});
+          if (res.status() == Status.OK) {
+            okCount.incrementAndGet();
+          } else if (res.status() == Status.RATE_LIMITED) {
+            rateLimitedCount.incrementAndGet();
+          }
+        } catch (Throwable t) {
+          workerError.compareAndSet(null, t);
+        } finally {
+          done.countDown();
+        }
+      }).start();
+    }
+    try {
+      ready.await();
+      start.countDown();
+      done.await();
+    } catch (InterruptedException ie) {
+      Thread.currentThread().interrupt();
+      throw new AssertionError("Interrupted waiting for concurrent megaphone test", ie);
+    }
+    drain(concAlice);
+    check(workerError.get() == null, "concurrent megaphone worker threw: " + workerError.get());
+    check(okCount.get() == 2 && rateLimitedCount.get() == 2 && verifierCalls.get() == 2,
+        "4-thread concurrent megaphone must allow <=2 OK and <=2 verifier calls, got ok="
+            + okCount.get() + " rl=" + rateLimitedCount.get() + " calls=" + verifierCalls.get());
+  }
+
+  private static void testMegaphoneEmptySlotReplayAndExceptionRelease(Database db) {
+    // 7. 10 consecutive empty-slot 0xFE79 replays must throttle after 3 verifier attempts
+    SessionManager replaySm = new SessionManager();
+    Session replayDave = makeSession(replaySm, 4, "Dave", "TownA", "S1", 10f, 0f);
+    Packet emptyPkt = ChatSync.encodeUseMegaphone(1, 5, "empty replay", "standard");
+    AtomicInteger emptyCalls = new AtomicInteger();
+    ChatSync.MegaphoneItemVerifier realDave = GameHandler.megaphoneVerifier(db, (p, pk) -> {});
+    ChatSync.MegaphoneItemVerifier trackedEmpty = (s, t, sl) -> {
+      emptyCalls.incrementAndGet();
+      return realDave.consume(s, t, sl);
+    };
+    int emptyRejected = 0;
+    int emptyRateLimited = 0;
+    for (int i = 0; i < 10; i++) {
+      var res = ChatSync.handleUseMegaphone(db, replaySm, replayDave, emptyPkt, trackedEmpty, (p, pk) -> {});
+      if (res.status() == Status.ITEM_REJECTED) {
+        emptyRejected++;
+      } else if (res.status() == Status.RATE_LIMITED) {
+        emptyRateLimited++;
+      }
+    }
+    drain(replayDave);
+    check(emptyCalls.get() == 3 && emptyRejected == 3 && emptyRateLimited == 7,
+        "10 empty-slot replays must cap verifier calls <=3 and rate-limit remaining 7, got calls="
+            + emptyCalls.get() + " rej=" + emptyRejected + " rl=" + emptyRateLimited);
+
+    // 8. RuntimeException in verifier.consume must release reserved quota and record 1 reject
+    SessionManager exSm = new SessionManager();
+    Session exAlice = makeSession(exSm, 1, "Alice", "TownA", "S1", 0f, 0f);
+    Packet validPkt = ChatSync.encodeUseMegaphone(1, 0, "after error", "standard");
+    boolean threw = false;
+    try {
+      ChatSync.handleUseMegaphone(db, exSm, exAlice, validPkt, (s, t, sl) -> {
+        throw new IllegalStateException("simulated db error");
+      }, (p, pk) -> {});
+    } catch (IllegalStateException expectedEx) {
+      threw = true;
+    }
+    check(threw, "verifier RuntimeException must propagate");
+    var after1 = ChatSync.handleUseMegaphone(db, exSm, exAlice, validPkt, (s, t, sl) -> true, (p, pk) -> {});
+    var after2 = ChatSync.handleUseMegaphone(db, exSm, exAlice, validPkt, (s, t, sl) -> true, (p, pk) -> {});
+    drain(exAlice);
+    check(after1.status() == Status.OK && after2.status() == Status.OK,
+        "exception in verifier must release reserved megaphone quota for subsequent 2/10s calls");
   }
 
   private static String readWString(PacketReader r) {

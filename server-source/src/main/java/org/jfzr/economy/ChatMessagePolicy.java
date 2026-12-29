@@ -26,12 +26,15 @@ final class ChatMessagePolicy {
   private static final int MAX_DESIGN_CODE_POINTS = 32;
   private static final long NORMAL_WINDOW = Duration.ofSeconds(5).toNanos();
   private static final long MEGAPHONE_WINDOW = Duration.ofSeconds(10).toNanos();
+  private static final long MEGAPHONE_REJECT_WINDOW = Duration.ofSeconds(5).toNanos();
+  private static final int MEGAPHONE_REJECT_LIMIT = 3;
   private static final long CROSS_CHANNEL_WINDOW = NORMAL_WINDOW;
   private static final int CROSS_CHANNEL_LIMIT = 8;
 
   private static final class AccountQuota {
     private final EnumMap<Channel, ArrayDeque<Long>> byChannel = new EnumMap<>(Channel.class);
     private final ArrayDeque<Long> allChannels = new ArrayDeque<>();
+    private final ArrayDeque<Long> megaphoneRejects = new ArrayDeque<>();
 
     boolean tryAcquire(Channel channel, long now) {
       prune(allChannels, now, CROSS_CHANNEL_WINDOW);
@@ -45,26 +48,38 @@ final class ChatMessagePolicy {
       return true;
     }
 
-    boolean canAcquire(Channel channel, long now) {
+    boolean tryReserveMegaphone(long now) {
       prune(allChannels, now, CROSS_CHANNEL_WINDOW);
-      var deque = byChannel.get(channel);
-      if (deque != null) {
-        prune(deque, now, windowFor(channel));
+      var deque = byChannel.computeIfAbsent(Channel.MEGAPHONE, k -> new ArrayDeque<>());
+      prune(deque, now, MEGAPHONE_WINDOW);
+      prune(megaphoneRejects, now, MEGAPHONE_REJECT_WINDOW);
+      if (allChannels.size() >= CROSS_CHANNEL_LIMIT
+          || deque.size() >= limitFor(Channel.MEGAPHONE)
+          || megaphoneRejects.size() >= MEGAPHONE_REJECT_LIMIT) {
+        return false;
       }
-      return allChannels.size() < CROSS_CHANNEL_LIMIT
-          && (deque == null || deque.size() < limitFor(channel));
-    }
-
-    void recordAcquire(Channel channel, long now) {
-      prune(allChannels, now, CROSS_CHANNEL_WINDOW);
-      var deque = byChannel.computeIfAbsent(channel, k -> new ArrayDeque<>());
-      prune(deque, now, windowFor(channel));
       allChannels.addLast(now);
       deque.addLast(now);
+      return true;
+    }
+
+    void releaseMegaphoneReject(long reservedStamp, long now) {
+      prune(allChannels, now, CROSS_CHANNEL_WINDOW);
+      allChannels.removeFirstOccurrence(reservedStamp);
+      var deque = byChannel.get(Channel.MEGAPHONE);
+      if (deque != null) {
+        prune(deque, now, MEGAPHONE_WINDOW);
+        deque.removeFirstOccurrence(reservedStamp);
+      }
+      prune(megaphoneRejects, now, MEGAPHONE_REJECT_WINDOW);
+      megaphoneRejects.addLast(now);
     }
 
     boolean isExpired(long now) {
       if (!allChannels.isEmpty() && now - allChannels.peekLast() < CROSS_CHANNEL_WINDOW) {
+        return false;
+      }
+      if (!megaphoneRejects.isEmpty() && now - megaphoneRejects.peekLast() < MEGAPHONE_REJECT_WINDOW) {
         return false;
       }
       for (var entry : byChannel.entrySet()) {
@@ -201,55 +216,40 @@ final class ChatMessagePolicy {
     }
   }
 
+  private static AccountQuota getOrCreateQuota(Object ownerKey, String accountKey, long now) {
+    var map = BUCKETS.computeIfAbsent(ownerKey, k -> new LinkedHashMap<>(64, 0.75f, true));
+    var quota = map.get(accountKey);
+    if (quota == null) {
+      evictIfFull(map, now);
+      quota = new AccountQuota();
+      map.put(accountKey, quota);
+    }
+    return quota;
+  }
+
   static synchronized boolean allow(Object ownerKey, String account, Channel channel, long now) {
     String accountKey = normalizeAccount(account);
     if (accountKey.isEmpty()) {
       return false;
     }
-    var map = BUCKETS.computeIfAbsent(ownerKey, k -> new LinkedHashMap<>(64, 0.75f, true));
-    var quota = map.get(accountKey);
-    if (quota == null) {
-      evictIfFull(map, now);
-      quota = new AccountQuota();
-      map.put(accountKey, quota);
-    }
-    return quota.tryAcquire(channel, now);
+    return getOrCreateQuota(ownerKey, accountKey, now).tryAcquire(channel, now);
   }
 
-  static synchronized boolean canAllow(Object ownerKey, String account, Channel channel, long now) {
+  static synchronized boolean tryReserveMegaphone(Object ownerKey, String account, long now) {
     String accountKey = normalizeAccount(account);
     if (accountKey.isEmpty()) {
       return false;
     }
-    var map = BUCKETS.get(ownerKey);
-    if (map == null) {
-      return true;
-    }
-    var quota = map.get(accountKey);
-    return quota == null || quota.canAcquire(channel, now);
+    return getOrCreateQuota(ownerKey, accountKey, now).tryReserveMegaphone(now);
   }
 
-  static synchronized void record(Object ownerKey, String account, Channel channel, long now) {
+  static synchronized void releaseMegaphoneReject(
+      Object ownerKey, String account, long reservedStamp, long now) {
     String accountKey = normalizeAccount(account);
     if (accountKey.isEmpty()) {
       return;
     }
-    var map = BUCKETS.computeIfAbsent(ownerKey, k -> new LinkedHashMap<>(64, 0.75f, true));
-    var quota = map.get(accountKey);
-    if (quota == null) {
-      evictIfFull(map, now);
-      quota = new AccountQuota();
-      map.put(accountKey, quota);
-    }
-    quota.recordAcquire(channel, now);
-  }
-
-  static synchronized boolean canAllow(Object ownerKey, int role, Channel channel, long now) {
-    return canAllow(ownerKey, "role:" + role, channel, now);
-  }
-
-  static synchronized void record(Object ownerKey, int role, Channel channel, long now) {
-    record(ownerKey, "role:" + role, channel, now);
+    getOrCreateQuota(ownerKey, accountKey, now).releaseMegaphoneReject(reservedStamp, now);
   }
 
   private ChatMessagePolicy() {}
