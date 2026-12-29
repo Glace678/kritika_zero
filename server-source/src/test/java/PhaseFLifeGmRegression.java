@@ -234,9 +234,12 @@ public final class PhaseFLifeGmRegression {
     check(!p1.completed() && !AchievementAndPetitionService.claimReward(db, 2, "ACH_ANGLER_10"), "incomplete achievement rejected");
     var p2 = AchievementAndPetitionService.recordProgress(db, 2, "ACH_ANGLER_10", 10);
     check(p2.completed() && p2.progress() == 10, "achievement clamped at target");
+    testAchievementGoldRollback(db, goldBefore);
     check(AchievementAndPetitionService.claimReward(db, 2, "ACH_ANGLER_10"), "claim completed achievement");
     check(!AchievementAndPetitionService.claimReward(db, 2, "ACH_ANGLER_10"), "cannot double-claim achievement");
     check(scalar(db, "SELECT gold FROM game_character WHERE id=2") == goldBefore + 3000L, "achievement gold granted");
+    check(scalar(db, "SELECT claimed FROM p12_achievement_progress WHERE character_id=2 AND achievement_id='ACH_ANGLER_10'") == 1,
+        "claimed flag persisted after retry");
 
     var t1 = AchievementAndPetitionService.submitPetition(db, 2, "Bug report", "Door stuck", 3);
     check(t1.id() > 0 && "OPEN".equals(t1.status()), "petition submit");
@@ -247,6 +250,28 @@ public final class PhaseFLifeGmRegression {
     var closed = AchievementAndPetitionService.closePetition(db, 1, t1.id(), "Fixed", true);
     check("CLOSED".equals(closed.status()) && "Fixed".equals(closed.resolution()), "petition closed");
     check(AchievementAndPetitionService.listPetitions(db, 2, false).isEmpty(), "closed hidden when includeClosed=false");
+  }
+
+  private static void testAchievementGoldRollback(Database db, long goldBefore) throws Exception {
+    long essenceBefore = mentorEssence(db, 2);
+    try (var conn = db.open(); var ps = conn.prepareStatement("UPDATE game_character SET gold=? WHERE id=2")) {
+      ps.setLong(1, Integer.MAX_VALUE);
+      check(ps.executeUpdate() == 1, "set character gold to cap");
+    }
+    check(!AchievementAndPetitionService.claimReward(db, 2, "ACH_ANGLER_10"), "gold-capped achievement claim rejected");
+    check(scalar(db, "SELECT claimed FROM p12_achievement_progress WHERE character_id=2 AND achievement_id='ACH_ANGLER_10'") == 0,
+        "gold-capped claim rolled back claimed flag");
+    check(scalar(db, "SELECT gold FROM game_character WHERE id=2") == Integer.MAX_VALUE, "gold-capped balance unchanged");
+    check(mentorEssence(db, 2) == essenceBefore, "gold-capped claim did not grant item reward");
+    try (var conn = db.open(); var ps = conn.prepareStatement("UPDATE game_character SET gold=? WHERE id=2")) {
+      ps.setLong(1, goldBefore);
+      check(ps.executeUpdate() == 1, "restore character gold below cap");
+    }
+    AchievementAndPetitionService.recordProgress(db, 999999L, "ACH_FIRST_FISH", 1);
+    check(!AchievementAndPetitionService.claimReward(db, 999999L, "ACH_FIRST_FISH"), "missing character claim rejected");
+    check(scalar(db, "SELECT claimed FROM p12_achievement_progress WHERE character_id=999999 AND achievement_id='ACH_FIRST_FISH'") == 0,
+        "missing character claim rolled back claimed flag");
+    check(scalar(db, "SELECT COUNT(*) FROM p9_goods WHERE owner=999999") == 0, "missing character got no item reward");
   }
 
   private static void testLiveGm(Database db) throws Exception {
@@ -375,6 +400,11 @@ public final class PhaseFLifeGmRegression {
       if (args.length == 1 && args[0].equals("--mentor")) {
         testMentor(db);
         System.out.println("Mentor graduation and wallet rollback PASS assertions=" + passed);
+        return;
+      }
+      if (args.length == 1 && args[0].equals("--achievement")) {
+        testAchievementsAndPetition(db);
+        System.out.println("Achievement gold rollback and petition PASS assertions=" + passed);
         return;
       }
       testPhase9Life(dir, db);

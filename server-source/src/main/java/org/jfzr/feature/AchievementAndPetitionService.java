@@ -14,12 +14,15 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import org.jfzr.data.Database;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Standalone SQLite-persisted Achievement progress/claim engine and PetitionSystem (submit, list,
  * status, close) service.
  */
 public final class AchievementAndPetitionService {
+  private static final Logger log = LoggerFactory.getLogger(AchievementAndPetitionService.class);
   public record AchievementDef(
       String id, String title, int targetProgress, long rewardGold, String rewardItem, int rewardQty) {}
 
@@ -187,12 +190,21 @@ public final class AchievementAndPetitionService {
         return false;
       }
       if (def.rewardGold() > 0) {
-        exec(
-            conn,
-            "UPDATE game_character SET gold=gold+? WHERE id=? AND gold+?<=2147483647",
-            def.rewardGold(),
-            characterId,
-            def.rewardGold());
+        int goldUpdated =
+            exec(
+                conn,
+                "UPDATE game_character SET gold=gold+? WHERE id=? AND gold+?<=2147483647",
+                def.rewardGold(),
+                characterId,
+                def.rewardGold());
+        if (goldUpdated != 1) {
+          log.warn(
+              "Achievement gold update affected {} rows; rolling back claim (characterId={}, achievementId={})",
+              goldUpdated,
+              characterId,
+              achievementId);
+          return false;
+        }
       }
       if (!def.rewardItem().isBlank() && def.rewardQty() > 0) {
         grantGoods(conn, characterId, def.rewardItem(), def.rewardQty());
