@@ -52,14 +52,17 @@ final class StageVisitRequests {
       Packet packet,
       Map<String, Object> overrides) {
     if (opcode == OP_REQUEST_ARENA_INFO) {
+      StageG12LifecycleBridge.syncPendingClearsForCharacter(stateDao, characterId, clientSession);
       StageRankingStore.handleArenaInfo(stateDao, characterId, overrides);
       return true;
     }
     if (opcode == OP_REQUEST_ARENA_CLEAR_COUNT) {
+      StageG12LifecycleBridge.syncPendingClearsForCharacter(stateDao, characterId, clientSession);
       StageRankingStore.handleArenaClearCount(stateDao, characterId, overrides);
       return true;
     }
     if (StageRankingStore.supportsStageRank(opcode)) {
+      StageG12LifecycleBridge.syncPendingClears(stateDao, clientSession);
       StageRankingStore.handleStageRank(
           stateDao, characterId, clientSession, opcode, packet, overrides);
       return true;
@@ -92,6 +95,7 @@ final class StageVisitRequests {
       overrides.put("ReadyPlayerSerial", serial);
       overrides.put("ReadyState", state);
       stateDao.upsertProgressionState(characterId, "stage_restart_ready", "READY", state);
+      StageG12LifecycleBridge.closeWatchableRoom(stateDao, clientSession, characterId);
       return true;
     }
     if (opcode == OP_ROLE_COMBAT_SELECT) {
@@ -124,11 +128,13 @@ final class StageVisitRequests {
       return;
     }
     if (opcode == OP_START_EVENT_STAGE) {
+      StageG12LifecycleBridge.ensureDefaultEventRules(stateDao);
       StageEventLimitStore.handleStartEventStage(
           stateDao, characterId, clientSession, packet, overrides);
       return;
     }
     if (opcode == OP_REQUEST_GRADED_REWARD) {
+      StageG12LifecycleBridge.syncPendingClearsForCharacter(stateDao, characterId, clientSession);
       StageGradedRewardStore.handleGradedReward(
           stateDao, characterId, clientSession, packet, overrides);
       return;
@@ -164,6 +170,7 @@ final class StageVisitRequests {
       String target = tryReadWideStringAt(packet.body(), 0);
       stateDao.upsertProgressionState(
           characterId, "last_test_village", target.isEmpty() ? "Village01" : target, 1);
+      StageG12LifecycleBridge.closeWatchableRoom(stateDao, clientSession, characterId);
       return;
     }
     if (opcode == OP_JOIN_TEST_STAGE) {
@@ -178,15 +185,20 @@ final class StageVisitRequests {
     }
     if (opcode == OP_REQUEST_RECHALLENGE || opcode == OP_TELEPORT_GUIDE_POPUP) {
       stateDao.incrementProgressionLevel(characterId, "stage_rechallenges", "OK", 1);
+      if (opcode == OP_REQUEST_RECHALLENGE) {
+        StageG12LifecycleBridge.closeWatchableRoom(stateDao, clientSession, characterId);
+      }
       return;
     }
     if (opcode == OP_LIST_ACCOUNT_STAGE_LIMIT) {
+      StageG12LifecycleBridge.ensureDefaultEventRules(stateDao);
       StageEventLimitStore.handleListAccountStageLimit(
           stateDao, characterId, clientSession, overrides);
       return;
     }
     if (opcode == OP_NPC_HUNTING_END) {
       StageEventLimitStore.handleNpcHuntingEnd(stateDao, characterId, packet, overrides);
+      StageG12LifecycleBridge.closeWatchableRoom(stateDao, clientSession, characterId);
       return;
     }
     if (opcode == OP_INTRUSION_NPC_POP
