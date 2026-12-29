@@ -1,6 +1,6 @@
-// 【模块职责】同一 SQLite 事务内扣款、权益入账与购买流水。
-// 【上游入口与下游输出】P12EconomyService 分派，保持原公开签名、货币类型、写入顺序和事务。
-// 【线程模型与不变量】不创建额外线程或连接；沿用进场状态、消费校验与回滚策略。
+// 【模块职责】同一 SQLite 事务内扣款、双录记账、权益入账、偏好落盘与购买流水。
+// 【上游入口与下游输出】P12CashShop 与 P12EconomyService 分派，保持公开签名、货币口径与单写事务。
+// 【线程模型与不变量】不创建额外线程或连接；所有扣款、限购、偏好与双录账本在同一事务提交或回滚。
 // 【安全修改指南】使用隔离虚拟角色的既有商店和守恒回归，不改经济数值或正式数据。
 
 package org.jfzr.feature;
@@ -12,6 +12,9 @@ import java.sql.SQLException;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.TradeModels;
+import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
+import org.jfzr.feature.P12EntitlementCatalogGuard.BuyerIdentity;
+import org.jfzr.feature.P12EntitlementCatalogGuard.CatalogOffer;
 
 final class P12EntitlementTransactions {
   private P12EntitlementTransactions() {}
@@ -19,6 +22,25 @@ final class P12EntitlementTransactions {
   record EntitlementOffer(String productId, long price, boolean cashCurrency) {}
 
   record EntitlementPurchase(int quantity, int progressedValue) {}
+
+  record PreferenceWrite(String key, String fixedValue, int baseValue, int minDelta) {
+    static PreferenceWrite fixed(String key, String value) {
+      return new PreferenceWrite(key, value, 0, 0);
+    }
+
+    static PreferenceWrite fromProgress(String key, int baseValue, int minDelta) {
+      return new PreferenceWrite(key, null, baseValue, minDelta);
+    }
+
+    String resolveValue(int progressedValue) {
+      if (fixedValue != null) {
+        return fixedValue;
+      }
+      int resolved =
+          baseValue > 0 ? baseValue + progressedValue : Math.max(minDelta, progressedValue);
+      return Integer.toString(resolved);
+    }
+  }
 
   static EntitlementPurchase purchaseEntitlementAtomic(
       P12WaveStateDao stateDao,
@@ -29,78 +51,100 @@ final class P12EntitlementTransactions {
       long expiresAt,
       String progKey,
       int progDelta) {
-    if (stateDao == null || characterId <= 0 || !P12MarketAudit.enforceRuntimeArbitrageGuard(stateDao)) {
+    return purchaseEntitlementAtomic(
+        stateDao, characterId, opcode, oidProduct, entitlementKey, expiresAt, progKey, progDelta, null);
+  }
+
+  static EntitlementPurchase purchaseEntitlementAtomic(
+      P12WaveStateDao stateDao,
+      int characterId,
+      int opcode,
+      long oidProduct,
+      String entitlementKey,
+      long expiresAt,
+      String progKey,
+      int progDelta,
+      PreferenceWrite preference) {
+    if (stateDao == null
+        || characterId <= 0
+        || !P12MarketAudit.enforceRuntimeArbitrageGuard(stateDao)) {
       return null;
     }
     try {
       return stateDao.runAtomic(
           true,
-          connection -> {
-            if (!TradeModels.tableExists(connection, "cash_product")
-                || !TradeModels.tableExists(connection, "game_character")
-                || !TradeModels.tableExists(connection, "account")) {
-              throw new BusinessRejectionException("Economy tables unavailable");
-            }
-            EntitlementOffer offer = lookupEntitlementOffer(connection, opcode, oidProduct);
-            if (offer == null || offer.price() <= 0L) {
-              throw new BusinessRejectionException("Unconfigured cash shop entitlement");
-            }
-            long accountId = resolveAccountId(connection, characterId);
-            long balanceAfter = deductCurrency(connection, accountId, characterId, offer);
-            int quantity = upsertEntitlementInTx(connection, characterId, entitlementKey, expiresAt);
-            int progressed =
-                progKey == null ? 0 : incrementProgressionInTx(connection, characterId, progKey, progDelta);
-            logCashPurchaseInTx(connection, accountId, characterId, offer.productId(), offer.price(), balanceAfter);
-            return new EntitlementPurchase(quantity, progressed);
-          });
+          connection ->
+              executePurchaseInTx(
+                  connection,
+                  characterId,
+                  opcode,
+                  oidProduct,
+                  entitlementKey,
+                  expiresAt,
+                  progKey,
+                  progDelta,
+                  preference));
     } catch (BusinessRejectionException rejected) {
       return null;
     }
   }
 
-  private static EntitlementOffer lookupEntitlementOffer(
-      Connection connection, int opcode, long oidProduct) throws SQLException {
-    boolean byOid = oidProduct > 0L;
-    String sql =
-        byOid
-            ? "SELECT product_id, price_point, COALESCE(discount_price, 0), is_cash_usable, is_gold_usable "
-                + "FROM cash_product WHERE oid_product = ? AND on_shelf = 1 LIMIT 1"
-            : "SELECT product_id, price_point, COALESCE(discount_price, 0), is_cash_usable, is_gold_usable "
-                + "FROM cash_product WHERE product_id = ? AND on_shelf = 1 LIMIT 1";
-    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
-      if (byOid) {
-        stmt.setLong(1, oidProduct);
-      } else {
-        stmt.setString(1, "entitlement_" + Integer.toHexString(opcode));
-      }
-      try (ResultSet rows = stmt.executeQuery()) {
-        if (!rows.next()) {
-          return null;
-        }
-        long basePrice = rows.getLong(2);
-        long discount = rows.getLong(3);
-        long effective = discount > 0L && discount <= basePrice ? discount : basePrice;
-        boolean cashUsable = rows.getInt(4) == 1;
-        boolean goldUsable = rows.getInt(5) == 1;
-        if (effective <= 0L || (!cashUsable && !goldUsable)) {
-          return null;
-        }
-        return new EntitlementOffer(rows.getString(1), effective, cashUsable);
-      }
+  private static EntitlementPurchase executePurchaseInTx(
+      Connection connection,
+      int characterId,
+      int opcode,
+      long oidProduct,
+      String entitlementKey,
+      long expiresAt,
+      String progKey,
+      int progDelta,
+      PreferenceWrite preference)
+      throws SQLException {
+    if (!TradeModels.tableExists(connection, "cash_product")
+        || !TradeModels.tableExists(connection, "game_character")
+        || !TradeModels.tableExists(connection, "account")) {
+      throw new BusinessRejectionException("Economy tables unavailable");
     }
+    CatalogOffer offer =
+        P12EntitlementCatalogGuard.lookupEntitlementOffer(connection, opcode, oidProduct);
+    if (offer == null || offer.base().price() <= 0L) {
+      throw new BusinessRejectionException("Unconfigured cash shop entitlement");
+    }
+    BuyerIdentity buyer = P12EntitlementCatalogGuard.resolveBuyer(connection, characterId);
+    P12EntitlementCatalogGuard.validateOfferConstraints(
+        connection, buyer, characterId, opcode, entitlementKey, offer);
+    P12EntitlementCatalogGuard.consumeGlobalStockInTx(connection, offer);
+    long balanceAfter = deductCurrency(connection, buyer.accountId(), characterId, offer.base());
+    recordGoldLedgerInTx(connection, characterId, opcode, offer.base(), balanceAfter);
+    int quantity = upsertEntitlementInTx(connection, characterId, entitlementKey, expiresAt);
+    int progressed =
+        progKey == null ? 0 : incrementProgressionInTx(connection, characterId, progKey, progDelta);
+    if (preference != null && preference.key() != null) {
+      upsertPreferenceInTx(
+          connection, characterId, preference.key(), preference.resolveValue(progressed));
+    }
+    long cashPointAfter =
+        offer.base().cashCurrency()
+            ? balanceAfter
+            : readAccountCashPoint(connection, buyer.accountId());
+    logCashPurchaseInTx(
+        connection,
+        buyer.accountId(),
+        characterId,
+        offer.base().productId(),
+        offer.base().price(),
+        cashPointAfter);
+    return new EntitlementPurchase(quantity, progressed);
   }
 
-  private static long resolveAccountId(Connection connection, int characterId) throws SQLException {
-    String sql = "SELECT account_id FROM game_character WHERE id = ? AND delete_at IS NULL";
-    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
-      stmt.setInt(1, characterId);
-      try (ResultSet rows = stmt.executeQuery()) {
-        if (!rows.next()) {
-          throw new BusinessRejectionException("Character not found");
-        }
-        return rows.getLong(1);
-      }
+  private static void recordGoldLedgerInTx(
+      Connection connection, int characterId, int opcode, EntitlementOffer offer, long balanceAfter)
+      throws SQLException {
+    if (offer.cashCurrency() || !UnifiedGameLedgerRepository.enabled()) {
+      return;
     }
+    UnifiedGameLedgerRepository ledger = new UnifiedGameLedgerRepository(connection, opcode, null);
+    ledger.consume(characterId, "p12_cashshop", "GOLD", 0L, offer.price(), balanceAfter);
   }
 
   static long deductCurrency(
@@ -125,6 +169,17 @@ final class P12EntitlementTransactions {
             : "SELECT gold FROM game_character WHERE id = ?";
     try (PreparedStatement stmt = connection.prepareStatement(readSql)) {
       stmt.setLong(1, ownerId);
+      try (ResultSet rows = stmt.executeQuery()) {
+        return rows.next() ? rows.getLong(1) : 0L;
+      }
+    }
+  }
+
+  private static long readAccountCashPoint(Connection connection, long accountId)
+      throws SQLException {
+    try (PreparedStatement stmt =
+        connection.prepareStatement("SELECT cash_point FROM account WHERE id = ?")) {
+      stmt.setLong(1, accountId);
       try (ResultSet rows = stmt.executeQuery()) {
         return rows.next() ? rows.getLong(1) : 0L;
       }
@@ -183,13 +238,29 @@ final class P12EntitlementTransactions {
     }
   }
 
+  private static void upsertPreferenceInTx(
+      Connection connection, int characterId, String prefKey, String prefValue) throws SQLException {
+    long now = System.currentTimeMillis();
+    String upsert =
+        "INSERT INTO p12_player_preferences(character_id, pref_key, pref_value, updated_at)"
+            + " VALUES(?, ?, ?, ?) ON CONFLICT(character_id, pref_key) DO UPDATE SET"
+            + " pref_value = excluded.pref_value, updated_at = excluded.updated_at";
+    try (PreparedStatement stmt = connection.prepareStatement(upsert)) {
+      stmt.setInt(1, characterId);
+      stmt.setString(2, prefKey);
+      stmt.setString(3, prefValue);
+      stmt.setLong(4, now);
+      stmt.executeUpdate();
+    }
+  }
+
   private static void logCashPurchaseInTx(
       Connection connection,
       long accountId,
       int characterId,
       String productId,
       long price,
-      long balanceAfter)
+      long cashPointAfter)
       throws SQLException {
     if (!TradeModels.tableExists(connection, "cash_purchase_log")) {
       return;
@@ -202,7 +273,7 @@ final class P12EntitlementTransactions {
       stmt.setInt(2, characterId);
       stmt.setString(3, productId);
       stmt.setLong(4, price);
-      stmt.setLong(5, balanceAfter);
+      stmt.setLong(5, cashPointAfter);
       stmt.executeUpdate();
     }
   }
