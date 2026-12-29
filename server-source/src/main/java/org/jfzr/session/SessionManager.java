@@ -71,11 +71,21 @@ public final class SessionManager {
   }
 
   public Session claimAccountOwnership(Session incoming) {
-    if (incoming == null || incoming.stage() != Stage.GAME || incoming.account().isBlank()) {
+    if (incoming == null
+        || incoming.isRevoked()
+        || incoming.stage() != Stage.GAME
+        || incoming.account().isBlank()) {
       return null;
     }
     Session previous = this.activeGameByAccount.put(incoming.account(), incoming);
     return previous != null && previous != incoming ? previous : null;
+  }
+
+  public Session activeAccountOwner(String account) {
+    if (account == null || account.isBlank()) {
+      return null;
+    }
+    return this.activeGameByAccount.get(account);
   }
 
   public boolean isActiveAccountOwner(Session session) {

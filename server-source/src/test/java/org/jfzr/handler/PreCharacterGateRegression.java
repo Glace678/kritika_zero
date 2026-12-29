@@ -101,6 +101,8 @@ public final class PreCharacterGateRegression {
     EmbeddedChannel channel = new EmbeddedChannel();
     try {
       Session session = newPreCharacterSession(channel, "pre-blocked", accountId);
+      ctx.sessions().add(session);
+      ctx.sessions().claimAccountOwnership(session);
       handler.onPacket(session, new Packet(OP_P12_BINARY, new byte[0]));
       handler.onPacket(session, new Packet(OP_STAGE_ENTER, new byte[0]));
       handler.onPacket(session, new Packet(OP_TOWN_SERVICE, new byte[0]));
@@ -179,6 +181,8 @@ public final class PreCharacterGateRegression {
     EmbeddedChannel channel = new EmbeddedChannel();
     try {
       Session session = newPreCharacterSession(channel, "post-char", accountId);
+      ctx.sessions().add(session);
+      ctx.sessions().claimAccountOwnership(session);
       session.selectCharacter(actor);
       int charId = Math.toIntExact(actor.id());
 

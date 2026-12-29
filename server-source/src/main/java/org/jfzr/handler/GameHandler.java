@@ -86,7 +86,7 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
       new org.jfzr.feature.zenith.EndlessRiftSessionService();
   final org.jfzr.party.PartyRuntimeService partyService;
   private final ConcurrentHashMap<String, Session> activeGameSessions = new ConcurrentHashMap<>();
-  private final Object switchEvictionLock = new Object();
+  private final Object[] accountLocks = createAccountLocks(64);
 
   public GameHandler(GameContext inputCtx) {
     this(inputCtx, null);
@@ -136,18 +136,8 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
       if (rejectSuspendedSwitch(clientSession)) {
         return;
       }
-      if (!evictDuplicateGameSessions(clientSession)) {
+      if (!claimAccountSession(clientSession)) {
         return;
-      }
-      Session previous = this.ctx.sessions().claimAccountOwnership(clientSession);
-      if (previous != null) {
-        previous.revoke();
-        closeChannelQuietly(previous);
-        log.info(
-            "[Game] 账号顶号踢旧 account={} newSession={} previousSession={}",
-            clientSession.account(),
-            clientSession.id(),
-            previous.id());
       }
       this.ctx.observeReturneeLogin(clientSession);
     } else if (packet.opcode() == OP_SWITCH_CHANNEL) {
@@ -192,39 +182,93 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
     return "";
   }
 
-  private boolean evictDuplicateGameSessions(Session clientSession) {
+  private static Object[] createAccountLocks(int stripes) {
+    Object[] locks = new Object[stripes];
+    for (int i = 0; i < stripes; i++) {
+      locks[i] = new Object();
+    }
+    return locks;
+  }
+
+  private Object accountLock(String account) {
+    return this.accountLocks[Math.floorMod(account.hashCode(), this.accountLocks.length)];
+  }
+
+  Session activeGameSession(String account) {
+    if (account == null || account.isEmpty()) {
+      return null;
+    }
+    return this.activeGameSessions.get(account);
+  }
+
+  private boolean claimAccountSession(Session clientSession) {
     String account = clientSession.account();
     if (account == null || account.isEmpty()) {
       return true;
     }
-    Set<Session> evicted = new LinkedHashSet<>();
-    synchronized (this.switchEvictionLock) {
+    Set<Session> evicted;
+    synchronized (accountLock(account)) {
       if (clientSession.isRevoked()) {
         closeChannelQuietly(clientSession);
         return false;
       }
-      Session previous = this.activeGameSessions.put(account, clientSession);
-      if (previous != null && previous != clientSession) {
-        evicted.add(previous);
+      evicted = collectDuplicateSessions(account, clientSession);
+      evictAndCleanSessions(account, evicted);
+      if (clientSession.isRevoked()) {
+        closeChannelQuietly(clientSession);
+        return false;
       }
-      for (Session other : this.ctx.sessions().byStage(Stage.GAME)) {
-        if (other != clientSession && account.equals(other.account())) {
-          evicted.add(other);
-        }
-      }
-      for (Session oldSession : evicted) {
-        oldSession.revoke();
+      this.activeGameSessions.put(account, clientSession);
+      Session displaced = this.ctx.sessions().claimAccountOwnership(clientSession);
+      if (displaced != null && displaced != clientSession && evicted.add(displaced)) {
+        displaced.revoke();
+        cleanEvictedSharedState(displaced);
       }
     }
     for (Session oldSession : evicted) {
-      log.warn(
-          "[Game] Evicting duplicate game session account={} oldSession={} newSession={}",
+      log.info(
+          "[Game] 账号顶号踢旧 account={} newSession={} previousSession={}",
           account,
-          oldSession.id(),
-          clientSession.id());
+          clientSession.id(),
+          oldSession.id());
       closeChannelQuietly(oldSession);
     }
     return true;
+  }
+
+  private Set<Session> collectDuplicateSessions(String account, Session clientSession) {
+    Set<Session> evicted = new LinkedHashSet<>();
+    Session tracked = this.activeGameSessions.get(account);
+    if (tracked != null && tracked != clientSession) {
+      evicted.add(tracked);
+    }
+    Session owned = this.ctx.sessions().activeAccountOwner(account);
+    if (owned != null && owned != clientSession) {
+      evicted.add(owned);
+    }
+    for (Session other : this.ctx.sessions().byStage(Stage.GAME)) {
+      if (other != clientSession && account.equals(other.account())) {
+        evicted.add(other);
+      }
+    }
+    return evicted;
+  }
+
+  private void evictAndCleanSessions(String account, Set<Session> evicted) {
+    for (Session oldSession : evicted) {
+      oldSession.revoke();
+      this.activeGameSessions.remove(account, oldSession);
+      this.ctx.sessions().releaseAccountOwnership(oldSession);
+      cleanEvictedSharedState(oldSession);
+    }
+  }
+
+  private void cleanEvictedSharedState(Session oldSession) {
+    if (!oldSession.tryMarkSharedStateCleaned()) {
+      return;
+    }
+    cleanupOnlineModesOnDisconnect(oldSession);
+    SessionGatewayRouter.detachCharacterRuntime(this, oldSession, true);
   }
 
   static void closeChannelQuietly(Session clientSession) {
@@ -232,22 +276,6 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
       clientSession.channel().close();
     }
   }
-  private static final Set<String> PRE_CHARACTER_ROUTES =
-      Set.of(
-          "gateway.enter",
-          "gateway.switch",
-          "gateway.selection",
-          "gateway.list",
-          "gateway.create",
-          "gateway.select",
-          "gateway.restore",
-          "gateway.delete",
-          "gateway.clock",
-          "gateway.confirm",
-          "gateway.command",
-          "gateway.settings",
-          "economy.catalog",
-          "unregistered");
   private static final UnifiedOpcodeDispatcher<GameHandler> UPLINKS = buildRoutes();
 
   static UnifiedOpcodeDispatcher<GameHandler> buildRoutes() {
@@ -395,6 +423,18 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
   void dispatchTarget(
       Session session, Packet packet, Target<GameHandler> target, boolean solo) {
     int op = packet.opcode();
+    if (session == null
+        || session.isRevoked()
+        || !this.ctx.sessions().isActiveAccountOwner(session)) {
+      log.warn(
+          "[Game] blocked non-owner packet route={} op={} session={} account={}",
+          target.name(),
+          packet.opcodeHex(),
+          sessionId(session),
+          sessionAccount(session));
+      closeChannelQuietly(session);
+      return;
+    }
     if (target.requiresCharacter() && session.characterId() <= 0) {
       log.warn(
           "[Game] blocked pre-character packet route={} op={} session={} account={}",
@@ -519,14 +559,25 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
 
   @Override
   public void onDisconnect(Session session) {
-    if (session != null && !session.account().isEmpty()) {
-      this.activeGameSessions.remove(session.account(), session);
+    if (session == null) {
+      SessionGatewayRouter.onDisconnect(this, null, false);
+      return;
     }
-    boolean owned = this.ctx.sessions().releaseAccountOwnership(session);
-    if (owned) {
-      cleanupOnlineModesOnDisconnect(session);
+    String account = session.account();
+    if (account == null || account.isEmpty()) {
+      boolean owned = this.ctx.sessions().releaseAccountOwnership(session);
+      SessionGatewayRouter.onDisconnect(this, session, owned);
+      return;
     }
-    SessionGatewayRouter.onDisconnect(this, session, owned);
+    synchronized (accountLock(account)) {
+      this.activeGameSessions.remove(account, session);
+      boolean owned = this.ctx.sessions().releaseAccountOwnership(session);
+      boolean shouldCleanSharedState = owned && session.tryMarkSharedStateCleaned();
+      if (shouldCleanSharedState) {
+        cleanupOnlineModesOnDisconnect(session);
+      }
+      SessionGatewayRouter.onDisconnect(this, session, shouldCleanSharedState);
+    }
   }
 
   private void cleanupOnlineModesOnDisconnect(Session session) {
