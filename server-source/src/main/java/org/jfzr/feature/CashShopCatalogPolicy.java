@@ -14,7 +14,9 @@ import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
 import java.util.EnumSet;
+import java.util.HashSet;
 import java.util.Locale;
+import java.util.Set;
 
 final class CashShopCatalogPolicy {
   private static final DateTimeFormatter DATE_TIME_SEC =
@@ -184,28 +186,43 @@ final class CashShopCatalogPolicy {
     }
   }
 
-  private static boolean hasActiveVip(
+  static boolean hasActiveVip(
       Connection connection, long accountId, LocalDateTime now) throws SQLException {
+    Set<String> cols = loadTableColumns(connection, "account_vip");
+    boolean hasMembership = cols.contains("membership_expire");
+    boolean hasNoble = cols.contains("noble_ticket_expire");
+    if (!hasMembership && !hasNoble) {
+      return false;
+    }
+    String membershipExpr = hasMembership ? "membership_expire" : "''";
+    String nobleExpr = hasNoble ? "noble_ticket_expire" : "''";
     String sql =
-        "SELECT vip_step, membership_expire, noble_ticket_expire"
-            + " FROM account_vip WHERE account_id = ?";
+        "SELECT " + membershipExpr + ", " + nobleExpr + " FROM account_vip WHERE account_id = ?";
     try (var statement = connection.prepareStatement(sql)) {
       statement.setLong(1, accountId);
       try (var rows = statement.executeQuery()) {
         if (!rows.next()) {
           return false;
         }
-        if (rows.getInt("vip_step") > 1) {
-          return true;
-        }
-        return isUnexpired(rows.getString("membership_expire"), now)
-            || isUnexpired(rows.getString("noble_ticket_expire"), now);
+        return isUnexpired(rows.getString(1), now) || isUnexpired(rows.getString(2), now);
       }
     }
   }
 
+  private static Set<String> loadTableColumns(Connection connection, String tableName)
+      throws SQLException {
+    Set<String> cols = new HashSet<>();
+    try (var statement = connection.prepareStatement("PRAGMA table_info(" + tableName + ")");
+        var rows = statement.executeQuery()) {
+      while (rows.next()) {
+        cols.add(rows.getString("name").toLowerCase(Locale.ROOT));
+      }
+    }
+    return cols;
+  }
+
   private static boolean isUnexpired(String raw, LocalDateTime now) {
-    if (raw == null || raw.isBlank()) {
+    if (raw == null || raw.isBlank() || now == null) {
       return false;
     }
     try {

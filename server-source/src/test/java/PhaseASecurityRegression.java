@@ -15,6 +15,10 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
+import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.time.ZonedDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.Base64;
 import java.util.HexFormat;
 import java.util.ArrayList;
@@ -23,6 +27,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
@@ -489,6 +495,9 @@ public final class PhaseASecurityRegression {
       verifyAtomicPreferenceRollback(db, dao, alice);
       verifyGoldLedgerAndLogAccuracy(db, dao, alice);
       verifyIntrusionRenewBillingAndCap(db, dao, alice);
+      verifyP12VipDriftAndMinimalSchema(db, dao, bob);
+      verifyP12IntervalAndTimezoneBoundary(db, dao, alice);
+      verifyP12ConcurrentBattlePassReplay(db, dao, alice);
     } finally {
       Files.deleteIfExists(dbPath);
       Files.deleteIfExists(Path.of(dbPath + "-wal"));
@@ -659,6 +668,192 @@ public final class PhaseASecurityRegression {
     check(Integer.valueOf(1).equals(r3.get("Result")), "0x2184 3rd renew rejected at purchase_limit=2");
     check(queryInt(db, "SELECT cash_point FROM account WHERE id=1") == 1300, "0x2184 deducted 200 total and held on 3rd reject");
     check(dao.loadProgressionLevel(201, "intrusion_shop_renew", 0) == 2, "intrusion_shop_renew capped at 2");
+  }
+
+  private static void verifyP12VipDriftAndMinimalSchema(
+      Database db, P12WaveStateDao dao, Session bob) throws Exception {
+    DateTimeFormatter ts = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement()) {
+      st.execute("INSERT INTO cash_product(product_id,oid_product,category,price_point,on_shelf,"
+          + "is_cash_usable,usable_class,is_buyable_vip,limit_product_count,sold_count)"
+          + " VALUES('battle_pass_vip1',9006,'BATTLE_PASS',200,1,1,0,1,5,0),"
+          + "('battle_pass_vip2',9007,'BATTLE_PASS',200,1,1,0,2,5,0)");
+      st.execute("INSERT INTO account_vip(account_id,vip_point,vip_step,membership_expire)"
+          + " VALUES(2,300,3,NULL)");
+    }
+    int bobCash0 = queryInt(db, "SELECT cash_point FROM account WHERE id=2");
+    Map<String, Object> v1Out = new LinkedHashMap<>();
+    P12EconomyService.handleWave2(dao, 202, bob, "CashShopSystem",
+        new Packet(P12EconomyService.OP_CASHSHOP_BUY_BATTLE_PASS, new PacketWriter().u32(9006).toByteArray()), v1Out);
+    check(Integer.valueOf(1).equals(v1Out.get("Result")),
+        "P12 0xE58D rejects vip_step=3 NULL membership for is_buyable_vip=1");
+    Map<String, Object> v2Out = new LinkedHashMap<>();
+    P12EconomyService.handleWave2(dao, 202, bob, "CashShopSystem",
+        new Packet(P12EconomyService.OP_CASHSHOP_BUY_BATTLE_PASS, new PacketWriter().u32(9007).toByteArray()), v2Out);
+    check(Integer.valueOf(1).equals(v2Out.get("Result")),
+        "P12 0xE58D rejects vip_step=3 NULL membership for is_buyable_vip=2");
+    check(queryInt(db, "SELECT cash_point FROM account WHERE id=2") == bobCash0,
+        "P12 rejected VIP drift zero debit");
+    check(queryInt(db, "SELECT sold_count FROM cash_product WHERE oid_product=9006") == 0
+            && queryInt(db, "SELECT sold_count FROM cash_product WHERE oid_product=9007") == 0,
+        "P12 rejected VIP drift zero sold_count");
+    check(dao.countTableRows("p12_cashshop_entitlement", 202) == 0,
+        "P12 rejected VIP drift zero entitlement");
+
+    LocalDateTime shanghaiNow = ZonedDateTime.now(ZoneId.of("Asia/Shanghai")).toLocalDateTime();
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement()) {
+      st.execute("ALTER TABLE account_vip ADD COLUMN noble_ticket_expire TEXT");
+      try (PreparedStatement upd = conn.prepareStatement(
+          "UPDATE account_vip SET vip_step=1, membership_expire=NULL, noble_ticket_expire=? WHERE account_id=2")) {
+        upd.setString(1, shanghaiNow.plusMinutes(5).format(ts));
+        upd.executeUpdate();
+      }
+    }
+    Map<String, Object> nobleOk = new LinkedHashMap<>();
+    P12EconomyService.handleWave2(dao, 202, bob, "CashShopSystem",
+        new Packet(P12EconomyService.OP_CASHSHOP_BUY_BATTLE_PASS, new PacketWriter().u32(9007).toByteArray()), nobleOk);
+    check(Integer.valueOf(9007).equals(nobleOk.get("OidProduct")),
+        "P12 0xE58D accepts active noble_ticket_expire for is_buyable_vip=2");
+    check(queryInt(db, "SELECT cash_point FROM account WHERE id=2") == bobCash0 - 200,
+        "P12 active noble_ticket debited 200");
+    check(queryInt(db, "SELECT sold_count FROM cash_product WHERE oid_product=9007") == 1,
+        "P12 active noble_ticket incremented sold_count");
+  }
+
+  private static void verifyP12IntervalAndTimezoneBoundary(
+      Database db, P12WaveStateDao dao, Session alice) throws Exception {
+    DateTimeFormatter ts = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+    LocalDateTime shanghaiNow = ZonedDateTime.now(ZoneId.of("Asia/Shanghai")).toLocalDateTime();
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement()) {
+      st.execute("DELETE FROM p12_cashshop_entitlement WHERE character_id=201 AND product_key='battle_pass'");
+      st.execute("ALTER TABLE cash_product ADD COLUMN purchase_interval INTEGER NOT NULL DEFAULT 0");
+      st.execute("INSERT INTO cash_product(product_id,oid_product,category,price_point,on_shelf,"
+          + "is_cash_usable,usable_class,is_buyable_vip,purchase_interval,limit_product_count,sold_count)"
+          + " VALUES('battle_pass_interval',9008,'BATTLE_PASS',200,1,1,0,0,60,5,0)");
+      try (PreparedStatement ins = conn.prepareStatement(
+          "INSERT INTO cash_product(product_id,oid_product,category,price_point,on_shelf,"
+              + "is_cash_usable,usable_class,is_buyable_vip,sale_period_start,sale_period_end,limit_product_count,sold_count)"
+              + " VALUES(?,?,?,?,1,1,0,1,?,?,5,0)")) {
+        ins.setString(1, "battle_pass_tz_expired");
+        ins.setLong(2, 9009L);
+        ins.setString(3, "BATTLE_PASS");
+        ins.setInt(4, 200);
+        ins.setString(5, shanghaiNow.minusHours(1).format(ts));
+        ins.setString(6, shanghaiNow.minusMinutes(1).format(ts));
+        ins.executeUpdate();
+        ins.setString(1, "battle_pass_tz_active");
+        ins.setLong(2, 9010L);
+        ins.setString(3, "BATTLE_PASS");
+        ins.setInt(4, 200);
+        ins.setString(5, shanghaiNow.minusMinutes(1).format(ts));
+        ins.setString(6, shanghaiNow.plusMinutes(1).format(ts));
+        ins.executeUpdate();
+      }
+    }
+    int aliceCash0 = queryInt(db, "SELECT cash_point FROM account WHERE id=1");
+    Map<String, Object> intervalOut = new LinkedHashMap<>();
+    P12EconomyService.handleWave2(dao, 201, alice, "CashShopSystem",
+        new Packet(P12EconomyService.OP_CASHSHOP_BUY_BATTLE_PASS, new PacketWriter().u32(9008).toByteArray()), intervalOut);
+    check(Integer.valueOf(1).equals(intervalOut.get("Result")),
+        "P12 0xE58D rejects purchase_interval=60");
+    check(queryInt(db, "SELECT cash_point FROM account WHERE id=1") == aliceCash0,
+        "P12 purchase_interval reject zero debit");
+
+    try (Connection conn = db.open();
+        PreparedStatement upd = conn.prepareStatement(
+            "UPDATE account_vip SET vip_step=1, membership_expire=?, noble_ticket_expire=NULL WHERE account_id=1")) {
+      upd.setString(1, shanghaiNow.minusMinutes(1).format(ts));
+      upd.executeUpdate();
+    }
+    Map<String, Object> tzExpVip = new LinkedHashMap<>();
+    P12EconomyService.handleWave2(dao, 201, alice, "CashShopSystem",
+        new Packet(P12EconomyService.OP_CASHSHOP_BUY_BATTLE_PASS, new PacketWriter().u32(9010).toByteArray()), tzExpVip);
+    check(Integer.valueOf(1).equals(tzExpVip.get("Result")),
+        "P12 rejects Asia/Shanghai membership_expire 1m ago");
+
+    try (Connection conn = db.open();
+        PreparedStatement upd = conn.prepareStatement(
+            "UPDATE account_vip SET vip_step=1, membership_expire=?, noble_ticket_expire=NULL WHERE account_id=1")) {
+      upd.setString(1, shanghaiNow.plusMinutes(1).format(ts));
+      upd.executeUpdate();
+    }
+    Map<String, Object> tzExpSale = new LinkedHashMap<>();
+    P12EconomyService.handleWave2(dao, 201, alice, "CashShopSystem",
+        new Packet(P12EconomyService.OP_CASHSHOP_BUY_BATTLE_PASS, new PacketWriter().u32(9009).toByteArray()), tzExpSale);
+    check(Integer.valueOf(1).equals(tzExpSale.get("Result")),
+        "P12 rejects Asia/Shanghai sale_period_end 1m ago");
+    check(queryInt(db, "SELECT cash_point FROM account WHERE id=1") == aliceCash0,
+        "P12 timezone boundary rejections zero debit");
+
+    Map<String, Object> tzActive = new LinkedHashMap<>();
+    P12EconomyService.handleWave2(dao, 201, alice, "CashShopSystem",
+        new Packet(P12EconomyService.OP_CASHSHOP_BUY_BATTLE_PASS, new PacketWriter().u32(9010).toByteArray()), tzActive);
+    check(Integer.valueOf(9010).equals(tzActive.get("OidProduct")),
+        "P12 accepts Asia/Shanghai active 1m boundary window and VIP");
+    check(queryInt(db, "SELECT cash_point FROM account WHERE id=1") == aliceCash0 - 200,
+        "P12 timezone active boundary debited 200");
+  }
+
+  private static void verifyP12ConcurrentBattlePassReplay(
+      Database db, P12WaveStateDao dao, Session alice) throws Exception {
+    DateTimeFormatter ts = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+    LocalDateTime shanghaiNow = ZonedDateTime.now(ZoneId.of("Asia/Shanghai")).toLocalDateTime();
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement()) {
+      st.execute("DELETE FROM p12_cashshop_entitlement WHERE character_id=201 AND product_key='battle_pass'");
+      st.execute("UPDATE account SET cash_point=1000 WHERE id=1");
+      st.execute("INSERT INTO cash_product(product_id,oid_product,category,price_point,on_shelf,"
+          + "is_cash_usable,usable_class,is_buyable_vip,limit_product_count,sold_count)"
+          + " VALUES('battle_pass_concurrent',9011,'BATTLE_PASS',400,1,1,0,1,5,0)");
+      try (PreparedStatement upd = conn.prepareStatement(
+          "UPDATE account_vip SET vip_step=1, membership_expire=?, noble_ticket_expire=NULL WHERE account_id=1")) {
+        upd.setString(1, shanghaiNow.plusMinutes(10).format(ts));
+        upd.executeUpdate();
+      }
+    }
+    byte[] oid9011 = new PacketWriter().u32(9011).toByteArray();
+    CountDownLatch ready = new CountDownLatch(2);
+    CountDownLatch start = new CountDownLatch(1);
+    AtomicInteger okCount = new AtomicInteger();
+    AtomicInteger rejectCount = new AtomicInteger();
+    List<Throwable> errors = new ArrayList<>();
+    Runnable task = () -> {
+      ready.countDown();
+      try {
+        start.await();
+        Map<String, Object> out = new LinkedHashMap<>();
+        P12EconomyService.handleWave2(dao, 201, alice, "CashShopSystem",
+            new Packet(P12EconomyService.OP_CASHSHOP_BUY_BATTLE_PASS, oid9011), out);
+        if (Integer.valueOf(9011).equals(out.get("OidProduct"))) {
+          okCount.incrementAndGet();
+        } else if (Integer.valueOf(1).equals(out.get("Result"))) {
+          rejectCount.incrementAndGet();
+        }
+      } catch (Throwable err) {
+        synchronized (errors) {
+          errors.add(err);
+        }
+      }
+    };
+    Thread t1 = new Thread(task, "p12-bp-race-1");
+    Thread t2 = new Thread(task, "p12-bp-race-2");
+    t1.start();
+    t2.start();
+    ready.await();
+    start.countDown();
+    t1.join(5000L);
+    t2.join(5000L);
+    check(errors.isEmpty(), "concurrent battle pass threw no unexpected errors: " + errors);
+    check(okCount.get() == 1 && rejectCount.get() == 1,
+        "concurrent battle pass yields exactly 1 success and 1 reject (ok="
+            + okCount.get() + ", reject=" + rejectCount.get() + ")");
+    check(queryInt(db, "SELECT cash_point FROM account WHERE id=1") == 600,
+        "concurrent battle pass conserved cash_point=600");
+    check(queryInt(db, "SELECT sold_count FROM cash_product WHERE oid_product=9011") == 1,
+        "concurrent battle pass conserved sold_count=1");
   }
 
   private static List<String> queryAccountPasswordHashes(Database db) throws Exception {
