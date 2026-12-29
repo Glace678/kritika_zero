@@ -528,6 +528,92 @@ public final class PhaseEPvpRaidRegression {
     check(PartyMiniGameService.autoMatch(dao, 514, "C4", 3) == capRoom, "cap player 4");
     long overflowRoom = PartyMiniGameService.autoMatch(dao, 515, "C5", 3);
     check(overflowRoom > 0L && overflowRoom != capRoom, "5th player routed to new lobby");
+
+    verifyMiniGameAfkAndAuthGuards(dao);
+  }
+
+  private static void verifyMiniGameAfkAndAuthGuards(P12WaveStateDao dao) throws Exception {
+    try (Connection conn = dao.database().open(); Statement stmt = conn.createStatement()) {
+      stmt.execute("INSERT OR IGNORE INTO game_character(id, gold, dia) VALUES"
+          + "(521, 0, 0),(522, 0, 0),(523, 0, 0),(524, 0, 0),(531, 0, 0),(532, 0, 0)");
+    }
+    // 1) Zero-action AFK timeout grants 0 gold and closes match
+    long afkMatch = PartyMiniGameService.autoMatch(dao, 521, "AFK1", 4);
+    check(PartyMiniGameService.autoMatch(dao, 522, "AFK2", 4) == afkMatch, "afk pair matched");
+    check(PartyMiniGameService.setReady(dao, afkMatch, 521, true), "afk 521 ready");
+    check(PartyMiniGameService.setReady(dao, afkMatch, 522, true), "afk 522 ready");
+    long afkStart = 100_000L;
+    check(PartyMiniGameService.startMatch(dao, afkMatch, 521, afkStart), "afk match started");
+    var afkEnd = PartyMiniGameService.endEventStage(dao, afkMatch, 521, afkStart + 181_000L);
+    check(afkEnd.newlySettled(), "afk timeout settles match");
+    check("ENDED".equals(queryStr(dao, "SELECT state FROM minigame_match WHERE match_id=" + afkMatch)),
+        "afk match ended");
+    check(queryLong(dao, "SELECT reward_granted FROM minigame_match WHERE match_id=" + afkMatch) == 1L,
+        "afk match marked reward_granted");
+    check(queryLong(dao, "SELECT gold FROM game_character WHERE id=521") == 0L, "afk 521 gold delta 0");
+    check(queryLong(dao, "SELECT gold FROM game_character WHERE id=522") == 0L, "afk 522 gold delta 0");
+    check(afkEnd.rankings().stream().allMatch(r -> r.rewardGold() == 0L), "afk rows zero reward");
+
+    // 2) Partial AFK in normal match: actor gets reward, 0-action player gets 0 gold
+    long partialMatch = PartyMiniGameService.autoMatch(dao, 523, "ACT1", 5);
+    check(PartyMiniGameService.autoMatch(dao, 524, "AFK3", 5) == partialMatch, "partial pair matched");
+    check(PartyMiniGameService.setReady(dao, partialMatch, 523, true), "partial 523 ready");
+    check(PartyMiniGameService.setReady(dao, partialMatch, 524, true), "partial 524 ready");
+    check(PartyMiniGameService.startMatch(dao, partialMatch, 523, afkStart), "partial match started");
+    PartyMiniGameService.performAction(dao, partialMatch, 523, 6, afkStart + 1_000L);
+    var partialEnd = PartyMiniGameService.endEventStage(dao, partialMatch, 523, afkStart + 181_000L);
+    check(partialEnd.newlySettled(), "partial afk timeout settles");
+    check(queryLong(dao, "SELECT gold FROM game_character WHERE id=523") > 0L, "active player rewarded");
+    check(queryLong(dao, "SELECT gold FROM game_character WHERE id=524") == 0L, "0-action player gets 0 gold");
+
+    // 3) Rejection suppression on OP_GOAL_EVENT_STAGE & OP_END_EVENT_STAGE + non-host single-goal guard
+    long goalMatch = PartyMiniGameService.autoMatch(dao, 531, "HOST", 6);
+    check(PartyMiniGameService.autoMatch(dao, 532, "GUEST", 6) == goalMatch, "goal pair matched");
+    check(PartyMiniGameService.setReady(dao, goalMatch, 531, true), "531 ready");
+    check(PartyMiniGameService.setReady(dao, goalMatch, 532, true), "532 ready");
+    long liveStart = System.currentTimeMillis();
+    check(PartyMiniGameService.startMatch(dao, goalMatch, 531, liveStart), "goal match started");
+
+    Map<String, Object> goalRej = new LinkedHashMap<>();
+    PartyMiniGameService.handlePacket(dao, 531, null,
+        new Packet(PartyMiniGameService.OP_GOAL_EVENT_STAGE, new byte[0]), goalRej);
+    check(Integer.valueOf(1).equals(goalRej.get("Result"))
+        && Boolean.TRUE.equals(goalRej.get("zenith.suppressUnresolvedReply")),
+        "goal before lap rejected and suppressed");
+
+    Map<String, Object> earlyEndRej = new LinkedHashMap<>();
+    PartyMiniGameService.handlePacket(dao, 531, null,
+        new Packet(PartyMiniGameService.OP_END_EVENT_STAGE, new byte[0]), earlyEndRej);
+    check(Integer.valueOf(1).equals(earlyEndRej.get("Result"))
+        && Boolean.TRUE.equals(earlyEndRej.get("zenith.suppressUnresolvedReply")),
+        "early end rejected and suppressed");
+
+    PartyMiniGameService.performAction(dao, goalMatch, 531, 6, liveStart + 100L);
+    PartyMiniGameService.performAction(dao, goalMatch, 532, 1, liveStart + 200L);
+    PartyMiniGameService.performAction(dao, goalMatch, 531, 6, liveStart + 300L);
+    PartyMiniGameService.performAction(dao, goalMatch, 532, 1, liveStart + 400L);
+    PartyMiniGameService.performAction(dao, goalMatch, 531, 6, liveStart + 500L);
+    PartyMiniGameService.performAction(dao, goalMatch, 532, 1, liveStart + 600L);
+    PartyMiniGameService.performAction(dao, goalMatch, 531, 6, liveStart + 700L);
+    PartyMiniGameService.goalEventStage(dao, goalMatch, 531, liveStart + 800L);
+
+    Map<String, Object> nonHostEnd = new LinkedHashMap<>();
+    PartyMiniGameService.handlePacket(dao, 532, null,
+        new Packet(PartyMiniGameService.OP_END_EVENT_STAGE, new byte[0]), nonHostEnd);
+    check(Integer.valueOf(1).equals(nonHostEnd.get("Result"))
+        && Boolean.TRUE.equals(nonHostEnd.get("zenith.suppressUnresolvedReply")),
+        "non-host cannot truncate match on single goal");
+    check("PLAYING".equals(queryStr(dao, "SELECT state FROM minigame_match WHERE match_id=" + goalMatch)),
+        "match remains PLAYING after non-host rejection");
+
+    Map<String, Object> hostEnd = new LinkedHashMap<>();
+    PartyMiniGameService.handlePacket(dao, 531, null,
+        new Packet(PartyMiniGameService.OP_END_EVENT_STAGE, new byte[0]), hostEnd);
+    check(Integer.valueOf(0).equals(hostEnd.get("Result"))
+        && !Boolean.TRUE.equals(hostEnd.get("zenith.suppressUnresolvedReply")),
+        "host can settle after goal");
+    check("ENDED".equals(queryStr(dao, "SELECT state FROM minigame_match WHERE match_id=" + goalMatch)),
+        "match ENDED after host settlement");
   }
 
   private static long queryLong(P12WaveStateDao dao, String sql) throws Exception {
@@ -818,18 +904,53 @@ public final class PhaseEPvpRaidRegression {
     PartyMiniGameService.setReady(dao, play, 822, true);
     PartyMiniGameService.setReady(dao, play, 823, true);
     PartyMiniGameService.setReady(dao, play, 824, true);
-    check(PartyMiniGameService.startMatch(dao, play, 822, 1000L), "minigame started");
+    check(PartyMiniGameService.startMatch(dao, play, 822, System.currentTimeMillis()), "minigame started");
     PartyMiniGameService.onDisconnect(dao, 822);
     check("PLAYING".equals(queryStr(dao, "SELECT state FROM minigame_match WHERE match_id=" + play)),
         "minigame continues with 2 players");
     check(queryInt(dao, "SELECT active_actor_id FROM minigame_match WHERE match_id=" + play) == 823,
         "turn advanced to next player");
+
+    // Disconnected player cannot settle original PLAYING match via packet or direct API
+    Map<String, Object> discEnd = new LinkedHashMap<>();
+    PartyMiniGameService.handlePacket(dao, 822, null,
+        new Packet(PartyMiniGameService.OP_END_EVENT_STAGE, new byte[0]), discEnd);
+    check(Integer.valueOf(1).equals(discEnd.get("Result"))
+        && Boolean.TRUE.equals(discEnd.get("zenith.suppressUnresolvedReply")),
+        "disconnected player end packet rejected and suppressed");
+    expectReject(() -> PartyMiniGameService.endEventStage(dao, play, 822, System.currentTimeMillis() + 200_000L),
+        "disconnected actor direct endEventStage rejected");
+    check("PLAYING".equals(queryStr(dao, "SELECT state FROM minigame_match WHERE match_id=" + play)),
+        "original match stays PLAYING after disconnected player end attempt");
+    check(queryInt(dao, "SELECT reward_granted FROM minigame_match WHERE match_id=" + play) == 0,
+        "original match reward_granted stays 0");
+
     PartyMiniGameService.onDisconnect(dao, 823);
     PartyMiniGameService.onDisconnect(dao, 823);
     check("ENDED".equals(queryStr(dao, "SELECT state FROM minigame_match WHERE match_id=" + play)),
         "minigame ended when <2 players");
     check(queryInt(dao, "SELECT reward_granted FROM minigame_match WHERE match_id=" + play) == 1,
         "minigame marked reward_granted on abort");
+
+    // Lobby host disconnect transfers host_id to remaining smallest character_id
+    long handover = PartyMiniGameService.autoMatch(dao, 825, "MG_A", 11);
+    check(PartyMiniGameService.autoMatch(dao, 826, "MG_B", 11) == handover, "B joined A lobby");
+    check(queryInt(dao, "SELECT host_id FROM minigame_match WHERE match_id=" + handover) == 825,
+        "initial host is A");
+    PartyMiniGameService.onDisconnect(dao, 825);
+    check("LOBBY".equals(queryStr(dao, "SELECT state FROM minigame_match WHERE match_id=" + handover)),
+        "lobby remains LOBBY after host disconnect");
+    check(queryInt(dao, "SELECT host_id FROM minigame_match WHERE match_id=" + handover) == 826,
+        "host transferred to B");
+    check(PartyMiniGameService.selectMode(dao, handover, 826, 12), "new host B can selectMode");
+    check(PartyMiniGameService.autoMatch(dao, 827, "MG_C", 12) == handover,
+        "new player C joins transferred lobby via autoMatch");
+    check(PartyMiniGameService.setReady(dao, handover, 826, true), "new host B ready");
+    check(PartyMiniGameService.setReady(dao, handover, 827, true), "player C ready");
+    check(PartyMiniGameService.startMatch(dao, handover, 826, System.currentTimeMillis()),
+        "new host B can startMatch");
+    check("PLAYING".equals(queryStr(dao, "SELECT state FROM minigame_match WHERE match_id=" + handover)),
+        "transferred lobby transitioned to PLAYING");
   }
 
   private static void testAutoBattleDisconnect(P12WaveStateDao dao) throws Exception {
