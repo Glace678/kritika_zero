@@ -263,7 +263,7 @@ public final class Phase9ForceActivities {
   }
 
   public static ForceSnapshot querySnapshot(Database db, long characterId) throws SQLException {
-    return querySnapshot(db, characterId, null);
+    return querySnapshot(db, characterId, System.getProperty("jfzr.resourceRoot"));
   }
 
   /** 按静态目录（resourceRoot 可空）查询角色力量方块完整快照与已激活聚合属性加成。 */
@@ -278,6 +278,12 @@ public final class Phase9ForceActivities {
       Map<String, Double> stats = aggregateStats(conn, characterId, forces, cubes, tol, catalog);
       return new ForceSnapshot(forces, cubes, tol, stats);
     }
+  }
+
+  /** 聚合查询角色所有已激活力量方块的总属性加成（回退默认 jfzr.resourceRoot）。 */
+  public static Map<String, Double> aggregateActiveStats(Database db, long characterId)
+      throws SQLException {
+    return querySnapshot(db, characterId).aggregatedStats();
   }
 
   /** 聚合查询角色所有已激活力量方块的总属性加成（严格基于静态目录、强化等级与当前已确认词条）。 */
@@ -414,6 +420,9 @@ public final class Phase9ForceActivities {
             continue;
           }
           Phase9ForceCatalog.Stat meta = catalog == null ? null : catalog.findStat(forceKey, name);
+          if (meta == null && catalog != null && catalog.isXmlBacked()) {
+            continue;
+          }
           int bounded = meta == null ? applied : Math.min(applied, meta.cap());
           double scaled = meta == null ? bounded : bounded * meta.scale();
           if (scaled != 0.0) {

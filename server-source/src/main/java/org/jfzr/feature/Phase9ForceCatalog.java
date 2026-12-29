@@ -69,6 +69,7 @@ final class Phase9ForceCatalog {
   private final Map<Integer, Force> forces = new HashMap<>();
   private final Map<Integer, Option> options = new HashMap<>();
   private final Map<Integer, List<Band>> cubes = new HashMap<>();
+  private final boolean xmlBacked;
   private static final Map<Path, Phase9ForceCatalog> CACHE = new ConcurrentHashMap<>();
 
   static Phase9ForceCatalog from(String root) {
@@ -151,6 +152,7 @@ final class Phase9ForceCatalog {
         && !Files.exists(dir.resolve("PowerOfChaosInfo.xml"))) {
       // CUSTOM：无原版三张 XML 的最小开发夹具回退，不伪造任何静态属性加成。
       loadMinimalFixture();
+      this.xmlBacked = false;
       return;
     }
     loadForces(dir);
@@ -164,6 +166,7 @@ final class Phase9ForceCatalog {
       addCube(group);
     }
     require(cubes.size() == MAX_CUBE_COUNT);
+    this.xmlBacked = true;
   }
 
   private void loadMinimalFixture() {
@@ -277,6 +280,10 @@ final class Phase9ForceCatalog {
 
   int maxCubeCount() {
     return MAX_CUBE_COUNT;
+  }
+
+  boolean isXmlBacked() {
+    return xmlBacked;
   }
 
   Force findByKey(int key) {
