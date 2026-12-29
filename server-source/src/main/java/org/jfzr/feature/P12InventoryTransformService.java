@@ -204,7 +204,8 @@ public final class P12InventoryTransformService {
       Packet packet,
       Map<String, Object> overrides) {
     int opcode = packet.opcode();
-    if (handleInventoryQuickSlotsAndStatus(stateDao, characterId, opcode, packet, overrides)) {
+    if (handleInventoryQuickSlotsAndStatus(
+        stateDao, characterId, clientSession, opcode, packet, overrides)) {
       return;
     }
     if (handleInventorySocialAndPet(
@@ -218,6 +219,7 @@ public final class P12InventoryTransformService {
   private static boolean handleInventoryQuickSlotsAndStatus(
       P12WaveStateDao stateDao,
       int characterId,
+      Session clientSession,
       int opcode,
       Packet packet,
       Map<String, Object> overrides) {
@@ -234,17 +236,19 @@ public final class P12InventoryTransformService {
       stateDao.upsertProgressionState(characterId, "avatar_quickslot_last", "REG", slotIdx);
       return true;
     }
-    if (opcode == OP_INCREASE_BASE_STATUS || opcode == OP_OVERRIDE_BASE_STATUS) {
-      int nextVal = stateDao.incrementProgressionLevel(characterId, "base_status_points", "INC", 1);
-      overrides.put("StatusId", "STR");
-      overrides.put("Value", (float) nextVal);
+    if (opcode == OP_INCREASE_BASE_STATUS) {
+      BaseStatusProgressionService.handleIncrease(
+          stateDao, characterId, clientSession, packet, overrides);
+      return true;
+    }
+    if (opcode == OP_OVERRIDE_BASE_STATUS) {
+      BaseStatusProgressionService.handleOverride(
+          stateDao, characterId, clientSession, packet, overrides);
       return true;
     }
     if (opcode == OP_CHANGE_BASE_STATUS) {
-      String statusId = P12WireDecoders.tryReadWideStringAt(packet.body(), 12);
-      String safeId = statusId.isEmpty() ? "STR" : statusId;
-      overrides.put("ChangedBaseStatusId", safeId);
-      stateDao.upsertProgressionState(characterId, "base_status_id", safeId, 1);
+      BaseStatusProgressionService.handleChange(
+          stateDao, characterId, clientSession, packet, overrides);
       return true;
     }
     if (opcode == OP_UNLOCK_EQUIP_SLOT) {

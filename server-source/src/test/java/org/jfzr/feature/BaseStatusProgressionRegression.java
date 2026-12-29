@@ -1,0 +1,439 @@
+package org.jfzr.feature;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import org.jfzr.data.Database;
+import org.jfzr.data.dao.EquipmentDao;
+import org.jfzr.data.dao.EquipmentSnapshot;
+import org.jfzr.protocol.P12BinaryWireCodec;
+import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketWriter;
+import org.jfzr.protocol.RoleListBuilder;
+import org.jfzr.session.Session;
+
+public final class BaseStatusProgressionRegression {
+  private static final int CHAR_ID = 1001;
+  private static final int OTHER_CHAR_ID = 2002;
+  private static final long WEAPON_INSTANCE_ID = 5001L;
+
+  public static void main(String[] args) throws Exception {
+    Path tempRoot = Files.createTempDirectory("base-status-progression-reg");
+    Path dbPath = tempRoot.resolve("stock.db");
+    Path resourceRoot = tempRoot.resolve("Resource");
+    String prevResourceRoot = System.getProperty("jfzr.resourceRoot");
+    try {
+      writeXmlFixtures(resourceRoot);
+      System.setProperty("jfzr.resourceRoot", resourceRoot.toString());
+      try (Database db = new Database(dbPath.toString())) {
+        seedStockSchema(db);
+        Session session = makeSession(CHAR_ID, "tester");
+
+        verifyIndependentDdlAndInsufficientRollback(db, session);
+        verifyIncreaseClosedLoopAndCap(db, session, resourceRoot);
+        verifyOverrideClosedLoopAndConflictGuard(db, session, resourceRoot);
+        verifyChangeCooldownAndWhitelist(db, session);
+        verifyNonOwnerAndMalformedRejected(db, session);
+        verifyMissingXmlFailClosed(db, session, tempRoot.resolve("EmptyResource"));
+        P12WaveRouter.shutdownBatchEngine(db);
+      }
+      System.out.println("BaseStatusProgressionRegression PASS");
+    } finally {
+      if (prevResourceRoot == null) {
+        System.clearProperty("jfzr.resourceRoot");
+      } else {
+        System.setProperty("jfzr.resourceRoot", prevResourceRoot);
+      }
+    }
+  }
+
+  private static void verifyIndependentDdlAndInsufficientRollback(Database db, Session session)
+      throws Exception {
+    exec(db, "UPDATE game_character SET gold = 100 WHERE id = " + CHAR_ID);
+    Map<String, Object> rejected =
+        dispatchDecode(db, session, P12InventoryTransformService.OP_INCREASE_BASE_STATUS, increaseBody(0, 0));
+    check(asInt(rejected.get("Result")) != 0, "Insufficient gold must fail-closed");
+    check(queryLong(db, "SELECT gold FROM game_character WHERE id = " + CHAR_ID) == 100L,
+        "Gold must roll back on rejection");
+    check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id = 5002") == 5L,
+        "Material must roll back on rejection");
+    check(queryLong(db, "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='p12_base_status_state'") == 1L,
+        "Independent DDL must survive business rollback");
+    check(queryLong(db, "SELECT COUNT(*) FROM p12_base_status_state") == 0L,
+        "No state rows after rolled-back attempt");
+
+    exec(db, "UPDATE game_character SET gold = 50000 WHERE id = " + CHAR_ID);
+  }
+
+  private static void verifyIncreaseClosedLoopAndCap(
+      Database db, Session session, Path resourceRoot) throws Exception {
+    long revBefore = queryRevision(db, CHAR_ID);
+    Map<String, Object> r1 =
+        dispatchDecode(db, session, P12InventoryTransformService.OP_INCREASE_BASE_STATUS, increaseBody(0, 0));
+    check(asInt(r1.get("Result")) == 0, "First 0x3028 must succeed");
+    check(Math.abs(((Number) r1.get("Value")).floatValue() - 15.0f) < 0.001f,
+        "First 0x3028 Value expected 15.0, got " + r1.get("Value"));
+    check(queryLong(db, "SELECT gold FROM game_character WHERE id = " + CHAR_ID) == 49000L,
+        "0x3028 must deduct 1000 gold");
+    check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id = 5002") == 4L,
+        "0x3028 must deduct 1 increase material");
+    check(queryLong(db, "SELECT COUNT(*) FROM equipment_instance_status WHERE instance_id = 5001 AND kind = 'BASE'") == 0L,
+        "Must never write kind='BASE'");
+    check(queryLong(db, "SELECT COUNT(*) FROM equipment_instance_status WHERE instance_id = 5001 AND kind = 'STATUS' AND source = 'P12_BASE_STATUS' AND status_key = 'STR'") == 1L,
+        "Must persist resolved final value as kind='STATUS' source='P12_BASE_STATUS'");
+    check(queryRevision(db, CHAR_ID) > revBefore, "GearRevisionSchema trigger must bump p3_status_revision");
+
+    EquipmentDao equipmentDao = new EquipmentDao(db, resourceRoot.toString());
+    EquipmentSnapshot snapshot = equipmentDao.snapshot(CHAR_ID);
+    check(snapshot.items().size() == 1, "Snapshot must load 1 equipped weapon without IllegalStateException");
+    Float strVal = snapshot.items().get(0).status().get("STR");
+    check(strVal != null && Math.abs(strVal - 15.0f) < 0.001f,
+        "Snapshot must reflect updated STR=15.0, got " + strVal);
+
+    Map<String, Object> r2 =
+        dispatchDecode(db, session, P12InventoryTransformService.OP_INCREASE_BASE_STATUS, increaseBody(0, 0));
+    check(asInt(r2.get("Result")) == 0, "Second 0x3028 must succeed");
+    check(Math.abs(((Number) r2.get("Value")).floatValue() - 20.0f) < 0.001f,
+        "Second 0x3028 Value expected 20.0, got " + r2.get("Value"));
+
+    long goldAtCap = queryLong(db, "SELECT gold FROM game_character WHERE id = " + CHAR_ID);
+    long matAtCap = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id = 5002");
+    Map<String, Object> r3 =
+        dispatchDecode(db, session, P12InventoryTransformService.OP_INCREASE_BASE_STATUS, increaseBody(0, 0));
+    check(asInt(r3.get("Result")) != 0, "Third 0x3028 exceeding maxSteps=2 must fail-closed");
+    check(queryLong(db, "SELECT gold FROM game_character WHERE id = " + CHAR_ID) == goldAtCap,
+        "Cap rejection must not deduct gold");
+    check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id = 5002") == matAtCap,
+        "Cap rejection must not deduct material");
+  }
+
+  private static void verifyOverrideClosedLoopAndConflictGuard(
+      Database db, Session session, Path resourceRoot) throws Exception {
+    long goldBefore = queryLong(db, "SELECT gold FROM game_character WHERE id = " + CHAR_ID);
+    Map<String, Object> res =
+        dispatchDecode(
+            db, session, P12InventoryTransformService.OP_OVERRIDE_BASE_STATUS, overrideSlotBody(0, 0, 1, 2));
+    check(asInt(res.get("Result")) == 0, "0x3161 override must succeed");
+    check("INT".equals(res.get("StatusId")), "0x3161 StatusId expected INT, got " + res.get("StatusId"));
+    check(Math.abs(((Number) res.get("Value")).floatValue() - 40.0f) < 0.001f,
+        "0x3161 Value expected 40.0, got " + res.get("Value"));
+    check(queryLong(db, "SELECT gold FROM game_character WHERE id = " + CHAR_ID) == goldBefore - 1500L,
+        "0x3161 must deduct 1500 gold");
+    check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id = 5004") == 1L,
+        "0x3161 must consume 1 override stone");
+
+    EquipmentDao equipmentDao = new EquipmentDao(db, resourceRoot.toString());
+    EquipmentSnapshot snapshot = equipmentDao.snapshot(CHAR_ID);
+    Float intVal = snapshot.items().get(0).status().get("INT");
+    check(intVal != null && Math.abs(intVal - 40.0f) < 0.001f,
+        "Snapshot must reflect overridden INT=40.0, got " + intVal);
+    check(snapshot.items().get(0).status().get("STR") == null,
+        "Old P12_BASE_STATUS STR entry must be cleaned on override");
+
+    exec(
+        db,
+        "INSERT INTO equipment_instance_status(instance_id, kind, status_key, value, source) "
+            + "VALUES (5001, 'STATUS', 'VIT', 99.0, 'IDENTIFICATION')");
+    long goldBeforeConflict = queryLong(db, "SELECT gold FROM game_character WHERE id = " + CHAR_ID);
+    Map<String, Object> conflict =
+        dispatchDecode(
+            db, session, P12InventoryTransformService.OP_OVERRIDE_BASE_STATUS, overrideSlotBody(0, 0, 1, 3));
+    check(asInt(conflict.get("Result")) != 0,
+        "Override colliding with foreign IDENTIFICATION status_key must fail-closed");
+    check(queryLong(db, "SELECT gold FROM game_character WHERE id = " + CHAR_ID) == goldBeforeConflict,
+        "Conflict rejection must roll back gold");
+    check(queryLong(db, "SELECT COUNT(*) FROM equipment_instance_status WHERE instance_id = 5001 AND status_key = 'VIT' AND source = 'IDENTIFICATION'") == 1L,
+        "Foreign IDENTIFICATION row must remain intact");
+  }
+
+  private static void verifyChangeCooldownAndWhitelist(Database db, Session session)
+      throws Exception {
+    long goldBefore = queryLong(db, "SELECT gold FROM game_character WHERE id = " + CHAR_ID);
+    Map<String, Object> bad =
+        dispatchDecode(db, session, P12InventoryTransformService.OP_CHANGE_BASE_STATUS, changeBody(0, 0, "HACK_STAT"));
+    check(asInt(bad.get("Result")) != 0, "Non-whitelist BaseStatusId must fail-closed");
+    check(queryLong(db, "SELECT gold FROM game_character WHERE id = " + CHAR_ID) == goldBefore,
+        "Non-whitelist rejection must not deduct gold");
+
+    Map<String, Object> ok =
+        dispatchDecode(db, session, P12InventoryTransformService.OP_CHANGE_BASE_STATUS, changeBody(0, 0, "AGI"));
+    check(asInt(ok.get("Result")) == 0, "Whitelisted 0xEF6B AGI must succeed");
+    check("AGI".equals(ok.get("ChangedBaseStatusId")),
+        "0xEF6B ChangedBaseStatusId expected AGI, got " + ok.get("ChangedBaseStatusId"));
+    long blockExp = ((Number) ok.get("BlockExpiration")).longValue();
+    check(blockExp > 0L, "0xEF6B BlockExpiration must be > 0, got " + blockExp);
+    check(queryLong(db, "SELECT gold FROM game_character WHERE id = " + CHAR_ID) == goldBefore - 2000L,
+        "0xEF6B must deduct 2000 gold");
+    check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id = 5003") == 2L,
+        "0xEF6B must deduct 1 change material");
+
+    long goldAfterChange = queryLong(db, "SELECT gold FROM game_character WHERE id = " + CHAR_ID);
+    Map<String, Object> onCooldown =
+        dispatchDecode(db, session, P12InventoryTransformService.OP_CHANGE_BASE_STATUS, changeBody(0, 0, "STR"));
+    check(asInt(onCooldown.get("Result")) != 0, "0xEF6B during cooldown must fail-closed");
+    check(queryLong(db, "SELECT gold FROM game_character WHERE id = " + CHAR_ID) == goldAfterChange,
+        "Cooldown rejection must not deduct gold");
+    check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id = 5003") == 2L,
+        "Cooldown rejection must not deduct material");
+  }
+
+  private static void verifyNonOwnerAndMalformedRejected(Database db, Session session)
+      throws Exception {
+    Session other = makeSession(OTHER_CHAR_ID, "intruder");
+
+    Map<String, Object> nonOwner =
+        dispatchDecode(db, other, P12InventoryTransformService.OP_INCREASE_BASE_STATUS, increaseBody(0, 0));
+    check(asInt(nonOwner.get("Result")) != 0, "Non-owner equipment access must fail-closed");
+
+    Map<String, Object> emptyInc =
+        dispatchDecode(db, session, P12InventoryTransformService.OP_INCREASE_BASE_STATUS, new byte[0]);
+    Map<String, Object> truncOvr =
+        dispatchDecode(db, session, P12InventoryTransformService.OP_OVERRIDE_BASE_STATUS, new byte[] {1, 2, 3});
+    Map<String, Object> emptyChg =
+        dispatchDecode(db, session, P12InventoryTransformService.OP_CHANGE_BASE_STATUS, new byte[0]);
+    check(asInt(emptyInc.get("Result")) != 0, "Empty 0x3028 must reject safely");
+    check(asInt(truncOvr.get("Result")) != 0, "Truncated 0x3161 must reject safely");
+    check(asInt(emptyChg.get("Result")) != 0, "Empty 0xEF6B must reject safely");
+  }
+
+  private static void verifyMissingXmlFailClosed(Database db, Session session, Path emptyDir)
+      throws Exception {
+    Files.createDirectories(emptyDir);
+    System.setProperty("jfzr.resourceRoot", emptyDir.toString());
+    exec(db, "UPDATE p12_base_status_state SET increase_steps = 0, block_expiration_ms = 0");
+    long goldBefore = queryLong(db, "SELECT gold FROM game_character WHERE id = " + CHAR_ID);
+
+    Map<String, Object> rInc =
+        dispatchDecode(db, session, P12InventoryTransformService.OP_INCREASE_BASE_STATUS, increaseBody(0, 0));
+    Map<String, Object> rOvr =
+        dispatchDecode(db, session, P12InventoryTransformService.OP_OVERRIDE_BASE_STATUS, overrideSlotBody(0, 0, 1, 2));
+    Map<String, Object> rChg =
+        dispatchDecode(db, session, P12InventoryTransformService.OP_CHANGE_BASE_STATUS, changeBody(0, 0, "STR"));
+
+    check(asInt(rInc.get("Result")) != 0, "Missing XML must fail-closed for 0x3028");
+    check(asInt(rOvr.get("Result")) != 0, "Missing XML must fail-closed for 0x3161");
+    check(asInt(rChg.get("Result")) != 0, "Missing XML must fail-closed for 0xEF6B");
+    check(queryLong(db, "SELECT gold FROM game_character WHERE id = " + CHAR_ID) == goldBefore,
+        "Missing XML must not deduct gold");
+  }
+
+  private static void writeXmlFixtures(Path resourceRoot) throws Exception {
+    Path itemUpper = resourceRoot.resolve("Common/Database/Item");
+    Path itemLower = resourceRoot.resolve("Common/Database/item");
+    Files.createDirectories(itemUpper);
+    Files.createDirectories(itemLower);
+
+    String baseXml =
+        """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <allm>
+          <item type="Apple::Sdb::BaseStatusOptionDetail">
+            <Id value="BASE_OPT_STR"/>
+            <Statuses>
+              <item><Id value="STR"/><ValueRange value="(10,50)"/></item>
+            </Statuses>
+            <IncreaseStep value="5"/>
+            <MaxValue value="50"/>
+            <MaxSteps value="2"/>
+            <IncreaseGoldCost value="1000"/>
+            <IncreaseMaterialItemId value="MAT_BASE_UP"/>
+            <IncreaseMaterialCount value="1"/>
+            <ChangeGoldCost value="2000"/>
+            <ChangeMaterialItemId value="MAT_BASE_CHG"/>
+            <ChangeMaterialCount value="1"/>
+            <CooldownSeconds value="3600"/>
+          </item>
+          <item type="Apple::Sdb::BaseStatusOptionDetail">
+            <Id value="BASE_OPT_AGI"/>
+            <Statuses>
+              <item><Id value="AGI"/><ValueRange value="(12,60)"/></item>
+              <item><Id value="INT"/><ValueRange value="(12,60)"/></item>
+              <item><Id value="VIT"/><ValueRange value="(12,60)"/></item>
+            </Statuses>
+            <IncreaseStep value="4"/>
+            <MaxValue value="60"/>
+            <MaxSteps value="3"/>
+            <IncreaseGoldCost value="1000"/>
+            <IncreaseMaterialItemId value="MAT_BASE_UP"/>
+            <IncreaseMaterialCount value="1"/>
+            <ChangeGoldCost value="2000"/>
+            <ChangeMaterialItemId value="MAT_BASE_CHG"/>
+            <ChangeMaterialCount value="1"/>
+            <CooldownSeconds value="3600"/>
+          </item>
+        </allm>
+        """;
+    Files.writeString(itemUpper.resolve("BaseStatusOptionInfo.xml"), baseXml);
+
+    String overrideXml =
+        """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <allm>
+          <item type="Apple::Sdb::OverrideItemBaseStatusInfo">
+            <ItemId value="STONE_INT_40"/>
+            <StatusId value="INT"/>
+            <ValueRange value="(30,50)"/>
+            <Value value="40"/>
+            <GoldCost value="1500"/>
+            <MaterialCount value="1"/>
+          </item>
+          <item type="Apple::Sdb::OverrideItemBaseStatusInfo">
+            <ItemId value="STONE_VIT_35"/>
+            <StatusId value="VIT"/>
+            <ValueRange value="(20,40)"/>
+            <Value value="35"/>
+            <GoldCost value="1500"/>
+            <MaterialCount value="1"/>
+          </item>
+        </allm>
+        """;
+    Files.writeString(itemLower.resolve("OverrideItemBaseStatusInfo.xml"), overrideXml);
+  }
+
+  private static void seedStockSchema(Database db) throws Exception {
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute(
+          "CREATE TABLE game_character(id INTEGER PRIMARY KEY, gold INTEGER NOT NULL DEFAULT 0, "
+              + "dia INTEGER NOT NULL DEFAULT 0, updated_at TEXT)");
+      st.execute(
+          "CREATE TABLE character_inventory(id INTEGER PRIMARY KEY, character_id INTEGER NOT NULL, "
+              + "slot_key INTEGER NOT NULL DEFAULT 0, slot_index INTEGER NOT NULL, "
+              + "item_serial INTEGER NOT NULL DEFAULT 1, item_serial_hi INTEGER DEFAULT 0, "
+              + "item_id TEXT NOT NULL, item_row_id INTEGER DEFAULT 1, grade TEXT DEFAULT 'RARE', "
+              + "durability REAL DEFAULT 100, stack_count INTEGER DEFAULT 1, equipped INTEGER DEFAULT 0, "
+              + "enhance_level INTEGER NOT NULL DEFAULT 0, tab INTEGER NOT NULL DEFAULT 0)");
+      st.execute(
+          "CREATE TABLE character_equipment(character_id INTEGER NOT NULL, slot TEXT NOT NULL, "
+              + "equip_id INTEGER NOT NULL, instance_id INTEGER, PRIMARY KEY(character_id, slot))");
+      st.execute(
+          "CREATE TABLE item_detail(equip_id INTEGER PRIMARY KEY, item_def_id TEXT NOT NULL, "
+              + "item_level INTEGER, grade TEXT, attack_power REAL, src_file TEXT)");
+      st.execute(
+          "CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT NOT NULL, src_file TEXT, "
+              + "EquipInfo_Status_key TEXT, EquipInfo_Status_value TEXT, EquipInfo_BaseStatusId TEXT, "
+              + "EquipInfo_MaxDurability TEXT)");
+      st.execute(
+          "CREATE TABLE weapon_display_config(equip_id INTEGER PRIMARY KEY, panel_attack_power REAL NOT NULL)");
+      st.execute(
+          "CREATE TABLE equipment_level_status(level INTEGER NOT NULL, status_key TEXT NOT NULL, "
+              + "factor REAL NOT NULL, PRIMARY KEY(level, status_key))");
+      st.execute(
+          "CREATE TABLE item_status_by_level(level INTEGER PRIMARY KEY, attack_power REAL)");
+      st.execute(
+          "CREATE TABLE equipment_instance_status(instance_id INTEGER NOT NULL, "
+              + "kind TEXT NOT NULL CHECK(kind IN ('STATUS','BASE','ENHANCE')), "
+              + "status_key TEXT NOT NULL, value REAL NOT NULL, source TEXT NOT NULL, "
+              + "PRIMARY KEY(instance_id, kind, status_key))");
+      st.execute(
+          "CREATE TABLE character_skill(character_id INTEGER NOT NULL)");
+      st.execute(
+          "CREATE TABLE character_quest_permanent_stat(character_id INTEGER NOT NULL)");
+      st.execute(
+          "CREATE TABLE guild_member(character_id INTEGER NOT NULL, guild_id INTEGER NOT NULL)");
+      st.execute(
+          "CREATE TABLE game_guild(id INTEGER PRIMARY KEY, level INTEGER NOT NULL DEFAULT 1)");
+
+      GearRevisionSchema.schema(conn);
+      GearRevisionSchema.revisions(conn);
+
+      st.execute("INSERT INTO game_character(id, gold, dia) VALUES (1001, 50000, 100)");
+      st.execute("INSERT INTO game_character(id, gold, dia) VALUES (2002, 50000, 100)");
+      st.execute("INSERT INTO ItemInfo(row_id, Id, EquipInfo_MaxDurability) VALUES (1, 'WEAPON_TEST_01', '100')");
+      st.execute("INSERT INTO item_detail(equip_id, item_def_id, item_level, grade) VALUES (1, 'WEAPON_TEST_01', 60, 'RARE')");
+      st.execute(
+          "INSERT INTO character_inventory(id, character_id, slot_index, item_serial, item_id, item_row_id, stack_count, equipped, tab) "
+              + "VALUES (5001, 1001, 0, 10001, 'WEAPON_TEST_01', 1, 1, 1, 0)");
+      st.execute(
+          "INSERT INTO character_equipment(character_id, slot, equip_id, instance_id) "
+              + "VALUES (1001, 'MAIN_WEAPON', 1, 5001)");
+      st.execute(
+          "INSERT INTO character_inventory(id, character_id, slot_index, item_serial, item_id, stack_count, equipped, tab) "
+              + "VALUES (5002, 1001, 0, 10002, 'MAT_BASE_UP', 5, 0, 1)");
+      st.execute(
+          "INSERT INTO character_inventory(id, character_id, slot_index, item_serial, item_id, stack_count, equipped, tab) "
+              + "VALUES (5003, 1001, 1, 10003, 'MAT_BASE_CHG', 3, 0, 1)");
+      st.execute(
+          "INSERT INTO character_inventory(id, character_id, slot_index, item_serial, item_id, stack_count, equipped, tab) "
+              + "VALUES (5004, 1001, 2, 10004, 'STONE_INT_40', 2, 0, 1)");
+      st.execute(
+          "INSERT INTO character_inventory(id, character_id, slot_index, item_serial, item_id, stack_count, equipped, tab) "
+              + "VALUES (5005, 1001, 3, 10005, 'STONE_VIT_35', 1, 0, 1)");
+    }
+  }
+
+  private static Session makeSession(int characterId, String account) {
+    Session session = new Session("base-status-test-" + characterId, null, null);
+    session.characterId(characterId);
+    session.playerSerial(characterId);
+    session.account(account);
+    return session;
+  }
+
+  private static byte[] increaseBody(int tab, int slot) {
+    return new PacketWriter().u32(0).u16(1).u32(tab).u16(slot).toByteArray();
+  }
+
+  private static byte[] overrideSlotBody(int targetTab, int targetSlot, int stoneTab, int stoneSlot) {
+    return new PacketWriter()
+        .u32(0)
+        .u16(1)
+        .u32(targetTab)
+        .u16(targetSlot)
+        .u32(stoneTab)
+        .u16(stoneSlot)
+        .toByteArray();
+  }
+
+  private static byte[] changeBody(int tab, int slot, String statusId) {
+    return new PacketWriter()
+        .u32(0)
+        .u16(1)
+        .u32(tab)
+        .u16(slot)
+        .bytes(RoleListBuilder.wstr(statusId))
+        .toByteArray();
+  }
+
+  private static Map<String, Object> dispatchDecode(
+      Database db, Session session, int opcode, byte[] body) {
+    List<Packet> sink = new ArrayList<>();
+    boolean handled = P12WaveRouter.dispatch(db, session, new Packet(opcode, body), sink::add);
+    check(handled && sink.size() == 1, "Expected 1 reply for opcode 0x" + Integer.toHexString(opcode));
+    return P12BinaryWireCodec.decodeReply(P12BinaryWireCodec.route(opcode), sink.get(0).body());
+  }
+
+  private static void exec(Database db, String sql) throws Exception {
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute(sql);
+    }
+  }
+
+  private static long queryLong(Database db, String sql) throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement(sql);
+        ResultSet rs = ps.executeQuery()) {
+      return rs.next() ? rs.getLong(1) : -1L;
+    }
+  }
+
+  private static long queryRevision(Database db, int characterId) throws Exception {
+    long rev = queryLong(db, "SELECT revision FROM p3_status_revision WHERE character_id = " + characterId);
+    return Math.max(0L, rev);
+  }
+
+  private static int asInt(Object value) {
+    return ((Number) value).intValue();
+  }
+
+  private static void check(boolean condition, String message) {
+    if (!condition) {
+      throw new AssertionError("FAILED: " + message);
+    }
+  }
+}
