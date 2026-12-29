@@ -43,12 +43,41 @@ final class DatabaseLease implements java.lang.reflect.InvocationHandler {
     }
   }
 
+  private static final String READ_ONLY_TXN_ERROR =
+      "Read-only snapshot does not allow write transactions";
+
   private static boolean readOnly(String sql) {
+    if (sql == null) {
+      return false;
+    }
     String stripLeading = sql.stripLeading();
     return stripLeading.length() > 6
         && stripLeading.regionMatches(true, 0, "SELECT", 0, 6)
         && Character.isWhitespace(stripLeading.charAt(6))
         && stripLeading.indexOf(';') < 0;
+  }
+
+  private static boolean isWriteTransactionSql(String sql) {
+    if (sql == null) {
+      return false;
+    }
+    String trimmed = sql.stripLeading();
+    return startsWithKeyword(trimmed, "BEGIN") || startsWithKeyword(trimmed, "SAVEPOINT");
+  }
+
+  private static boolean startsWithKeyword(String text, String keyword) {
+    int len = keyword.length();
+    if (text.length() < len || !text.regionMatches(true, 0, keyword, 0, len)) {
+      return false;
+    }
+    return text.length() == len
+        || Character.isWhitespace(text.charAt(len))
+        || text.charAt(len) == ';';
+  }
+
+  private SQLException rejectReadOnlyWriteTxn() {
+    reusable = false;
+    return new SQLException(READ_ONLY_TXN_ERROR);
   }
 
   private void live() throws SQLException {
@@ -63,6 +92,20 @@ final class DatabaseLease implements java.lang.reflect.InvocationHandler {
       case "hashCode" -> System.identityHashCode(handle);
       default -> "SQLite request lease";
     };
+  }
+
+  private void validatePreparedSql(Object[] args) throws SQLException {
+    String sql = args != null && args.length > 0 ? (String) args[0] : null;
+    if (sql == null) {
+      reusable = false;
+      throw new SQLException("SQL statement cannot be null");
+    }
+    if (owner.isReadOnlySnapshot() && isWriteTransactionSql(sql)) {
+      throw rejectReadOnlyWriteTxn();
+    }
+    if (!readOnly(sql)) {
+      reusable = false;
+    }
   }
 
   public Object invoke(Object handle, java.lang.reflect.Method method, Object[] args)
@@ -81,10 +124,17 @@ final class DatabaseLease implements java.lang.reflect.InvocationHandler {
       return null;
     }
     live();
+    if (owner.isReadOnlySnapshot()
+        && currentName.equals("setAutoCommit")
+        && args != null
+        && args.length == 1
+        && Boolean.FALSE.equals(args[0])) {
+      throw rejectReadOnlyWriteTxn();
+    }
     if (currentName.equals("prepareStatement") || currentName.equals("createStatement")) {
       boolean prep = currentName.equals("prepareStatement");
-      if (prep && !readOnly((String) args[0])) {
-        reusable = false;
+      if (prep) {
+        validatePreparedSql(args);
       }
 
       String key = prep && reusable && turn != null && args.length == 1 ? (String) args[0] : null;
@@ -244,7 +294,7 @@ final class DatabaseLease implements java.lang.reflect.InvocationHandler {
       return result;
     }
 
-    private void trackStatementUse(String currentName, Object[] arguments) {
+    private void trackStatementUse(String currentName, Object[] arguments) throws SQLException {
       // Statements that escape, change execution modes, or issue SQL supplied at execute time
       // are never cached.
       boolean bind =
@@ -266,17 +316,31 @@ final class DatabaseLease implements java.lang.reflect.InvocationHandler {
         reusable = false;
       }
 
-      if (currentName.startsWith("execute")
+      if ((currentName.startsWith("execute") || currentName.equals("addBatch"))
           && arguments != null
-          && arguments.length > 0
-          && arguments[0] instanceof String sql) {
-        clean = false;
-        if (!readOnly(sql)) {
-          reusable = false;
-        }
+          && arguments.length > 0) {
+        trackSqlArgument(arguments[0]);
       }
       if (currentName.startsWith("execute") || currentName.equals("getMoreResults")) {
         cursor++;
+      }
+    }
+
+    private void trackSqlArgument(Object firstArg) throws SQLException {
+      if (firstArg == null) {
+        clean = false;
+        reusable = false;
+        throw new SQLException("SQL statement cannot be null");
+      }
+      if (!(firstArg instanceof String sql)) {
+        return;
+      }
+      clean = false;
+      if (owner.isReadOnlySnapshot() && isWriteTransactionSql(sql)) {
+        throw rejectReadOnlyWriteTxn();
+      }
+      if (!readOnly(sql)) {
+        reusable = false;
       }
     }
 
