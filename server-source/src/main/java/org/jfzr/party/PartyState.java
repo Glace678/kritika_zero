@@ -184,7 +184,9 @@ final class PartyState {
       return null;
     }
     for (Session memberSession : sessions.byStage(Stage.GAME)) {
-      if (memberSession.channel().isActive() && name.equals(displayName(memberSession))) {
+      if (memberSession.characterId() > 0
+          && memberSession.channel().isActive()
+          && name.equals(displayName(memberSession))) {
         return memberSession;
       }
     }
@@ -192,12 +194,34 @@ final class PartyState {
   }
 
   Session findSessionByCharId(int charId) {
+    if (charId <= 0) {
+      return null;
+    }
     for (Session memberSession : sessions.byStage(Stage.GAME)) {
       if (memberSession.characterId() == charId && memberSession.channel().isActive()) {
         return memberSession;
       }
     }
     return null;
+  }
+
+  List<MemberSnapshot> pruneInactiveMembers(MutableParty p, int keepCharId) {
+    List<MemberSnapshot> pruned = List.of();
+    var it = p.members.values().iterator();
+    while (it.hasNext()) {
+      MutableMember m = it.next();
+      if (m.charId == keepCharId || findSessionByCharId(m.charId) != null) {
+        continue;
+      }
+      if (pruned.isEmpty()) {
+        pruned = new ArrayList<>();
+      }
+      pruned.add(m.snapshot());
+      it.remove();
+      byMember.remove(m.charId, p);
+      bridgeLeaveRoom(m.charId);
+    }
+    return pruned;
   }
 
   static MutableMember findMemberByName(MutableParty p, String name) {

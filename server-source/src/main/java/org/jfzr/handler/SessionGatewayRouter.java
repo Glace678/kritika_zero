@@ -37,7 +37,7 @@ final class SessionGatewayRouter {
 
   static void bindSessions(UnifiedOpcodeDispatcher.Builder<GameHandler> index) {
     index.positioned("gateway.switch", SessionGatewayRouter::requestChannel, OP_REQUEST_SWITCH_CHANNEL);
-    index.positioned("gateway.selection", (h, s, p) -> SessionSelectionSync.onPacket(h.ctx, s, p),
+    index.positioned("gateway.selection", SessionGatewayRouter::onGatewaySelection,
         OP_GATEWAY_SELECTION_D102, OP_GATEWAY_SELECTION_F707);
     index.game("gateway.enter", SessionGatewayRouter::onSwitchChannel, OP_SWITCH_CHANNEL);
     index.game("gateway.list", SessionGatewayRouter::onListPlayers, OP_LIST_PLAYERS);
@@ -48,6 +48,14 @@ final class SessionGatewayRouter {
     index.game("gateway.clock", SessionGatewayRouter::onRequestServerTime, OP_REQUEST_SERVER_TIME);
     index.game("gateway.confirm", SessionGatewayRouter::onSecondPassword, OP_SECOND_PASSWORD);
     index.game("gateway.command", (h, s, p) -> h.ctx.loginFrames().clearInputCommandReset(s, p), OP_GATEWAY_COMMAND);
+  }
+
+  static void onGatewaySelection(GameHandler game, Session clientSession, Packet packet) {
+    if (packet.opcode() == OP_GATEWAY_SELECTION_D102
+        && (packet.bodyLength() == 0 || packet.bodyLength() == 3)) {
+      game.partyService.onCharacterUnbind(clientSession);
+    }
+    SessionSelectionSync.onPacket(game.ctx, clientSession, packet);
   }
 
   static void requestChannel(GameHandler game, Session session, Packet packet) throws Exception {
@@ -123,6 +131,7 @@ final class SessionGatewayRouter {
   }
 
   static void onListPlayers(GameHandler game, Session clientSession, Packet packet) {
+    game.partyService.onCharacterUnbind(clientSession);
     clientSession.characterId(-1);
     clientSession.equipmentSnapshot(null);
     clientSession.equipmentPublishedRevision(null);
