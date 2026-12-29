@@ -5,6 +5,7 @@
 
 package org.jfzr.combat;
 
+import java.io.IOException;
 import java.nio.file.Path;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
@@ -44,11 +45,13 @@ final class NativeNpcModifiers {
           "Resist_Elec",
           "Resist_Dark",
           "Resist_Poison");
+  private final Path resourceRoot;
   private final Path databaseRoot;
   private final Map<Source, Map<String, Map<String, Double>>> cache = new ConcurrentHashMap<>();
 
   NativeNpcModifiers(Path resourceRoot) {
-    databaseRoot = resourceRoot.resolve("Common/Database").normalize();
+    this.resourceRoot = resourceRoot.toAbsolutePath().normalize();
+    databaseRoot = this.resourceRoot.resolve("Common/Database").normalize();
   }
 
   Map<String, Double> factors(String file, Kind kind, String id) {
@@ -56,14 +59,31 @@ final class NativeNpcModifiers {
       return Map.of();
     }
 
+    Path realPath = resolveSafePath(file);
+    return cache
+        .computeIfAbsent(new Source(realPath, kind), NativeNpcModifiers::read)
+        .getOrDefault(id, Map.of());
+  }
+
+  private Path resolveSafePath(String file) {
     Path path = databaseRoot.resolve(file).normalize();
     if (!path.startsWith(databaseRoot)) {
       throw new IllegalArgumentException("NPC source outside resource root");
     }
-
-    return cache
-        .computeIfAbsent(new Source(path, kind), NativeNpcModifiers::read)
-        .getOrDefault(id, Map.of());
+    try {
+      Path realBase = resourceRoot.toRealPath();
+      Path realDatabase = realBase.resolve("Common/Database").toRealPath();
+      if (!realDatabase.startsWith(realBase)) {
+        throw new IllegalArgumentException("NPC database outside resource root");
+      }
+      Path realPath = path.toRealPath();
+      if (!realPath.startsWith(realDatabase)) {
+        throw new IllegalArgumentException("NPC source outside resource root");
+      }
+      return realPath;
+    } catch (IOException failure) {
+      throw new IllegalArgumentException("Cannot resolve NPC source path", failure);
+    }
   }
 
   private static Map<String, Map<String, Double>> read(Source source) {

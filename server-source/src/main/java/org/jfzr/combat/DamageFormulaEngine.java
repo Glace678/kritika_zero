@@ -156,7 +156,8 @@ public final class DamageFormulaEngine {
       }
 
       long enchantLevel = !elemental && inputActor.player ? 0 : (long) actor.get(key, 0);
-      double rate = elemental ? Math.min(.1, actor.get("ElementalEnchantDamageBonus", .003)) : .003;
+      double rate =
+          elemental ? Math.clamp(actor.get("ElementalEnchantDamageBonus", .003), 0.0, .1) : .003;
       damage +=
           Math.max(0, damage * (enchantLevel - (long) inputActor.get("Resist_" + attr, 0)) * rate);
     }
@@ -288,7 +289,7 @@ public final class DamageFormulaEngine {
   private Damage finishDamage(Actor actor, Actor inputActor, Attack attack, double amount,
       double criticalRate, double criticalDraw) {
     double chance = ordinaryCriticalChance(actor, inputActor);
-    boolean critical = draw(criticalDraw) <= chance;
+    boolean critical = draw(criticalDraw) < chance;
     // Native GetDamage adds the extra portions, not the product of the full bonuses.
     double effCrit = profile.effectiveCriticalRate(criticalRate);
     double effBack = profile.effectiveBackAttackRate(actor.get("BackAtkDmgRate", 1.5));
@@ -303,6 +304,6 @@ public final class DamageFormulaEngine {
       throw new ArithmeticException("Damage out of range");
     }
 
-    return new Damage((long) Math.floor(result), critical, attack.backAttack);
+    return new Damage(Math.max(1L, (long) Math.floor(result)), critical, attack.backAttack);
   }
 }

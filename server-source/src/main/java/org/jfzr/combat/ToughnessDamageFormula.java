@@ -23,14 +23,24 @@ final class ToughnessDamageFormula {
     };
   }
 
+  private static double attributeRate(Map<String, String> values, String prefix, String names) {
+    if (names == null || names.isBlank()) {
+      return 1;
+    }
+    double rate = 1;
+    for (String token : names.trim().split("\\s+")) {
+      if (token.isEmpty() || token.equalsIgnoreCase("NONE")) {
+        continue;
+      }
+      rate *= ToughnessCatalog.number(values, prefix + token.toUpperCase(Locale.ROOT), 1);
+    }
+    return rate;
+  }
+
   static double nativeLoss(Map<String, String> values, Hit hit) {
     double amount = hit.skillRate() * 100;
-    amount *=
-        ToughnessCatalog.number(
-            values, "TG_ElementalDmgRate_" + hit.element().toUpperCase(Locale.ROOT), 1);
-    amount *=
-        ToughnessCatalog.number(
-            values, "TG_PhysicalDmgRate_" + hit.physical().toUpperCase(Locale.ROOT), 1);
+    amount *= attributeRate(values, "TG_ElementalDmgRate_", hit.element());
+    amount *= attributeRate(values, "TG_PhysicalDmgRate_", hit.physical());
     double armor = ToughnessCatalog.number(values, "TG_SetArmor", 0);
     if (armor > 0) {
       amount = Math.max(.1, amount - armor);

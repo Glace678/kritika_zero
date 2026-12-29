@@ -68,6 +68,33 @@ public final class ToughnessRegression {
     check(toughnessEngine.drain(4000).isEmpty(), "room/tower reset releases feedback");
   }
 
+  private static void nativeElementalAndNullSafety() {
+    var nullHit = new ToughnessEngine.Hit(1, 0, 1, 5, null, null, ToughnessEngine.HitType.BASIC, false);
+    var blankHit = new ToughnessEngine.Hit(2, 0, 1, 5, "   ", "", ToughnessEngine.HitType.BASIC, false);
+    check(ToughnessDamageFormula.nativeLoss(Map.of(), nullHit) == 100.0, "null attributes do not throw NPE");
+    check(ToughnessDamageFormula.nativeLoss(Map.of(), blankHit) == 100.0, "blank attributes use factor 1");
+
+    var fireImmune = Map.of("TG_ElementalDmgRate_FIRE", "0.0");
+    var singleFire = new ToughnessEngine.Hit(3, 0, 1, 5, "FIRE", "NONE", ToughnessEngine.HitType.SKILL, false);
+    var multiFireIce = new ToughnessEngine.Hit(4, 0, 1, 5, "FIRE ICE", "NONE", ToughnessEngine.HitType.SKILL, false);
+    var multiIceFire = new ToughnessEngine.Hit(5, 0, 1, 5, "ICE FIRE", "NONE", ToughnessEngine.HitType.SKILL, false);
+    check(ToughnessDamageFormula.nativeLoss(fireImmune, singleFire) == 0.0, "single FIRE immunity");
+    check(ToughnessDamageFormula.nativeLoss(fireImmune, multiFireIce) == 0.0, "multi FIRE ICE immunity");
+    check(ToughnessDamageFormula.nativeLoss(fireImmune, multiIceFire) == 0.0, "multi ICE FIRE immunity");
+
+    var rates = Map.of("TG_ElementalDmgRate_FIRE", "0.5", "TG_PhysicalDmgRate_SMASH", "1.2");
+    var singleNormal = new ToughnessEngine.Hit(6, 0, 1, 5, "Fire", "Smash", ToughnessEngine.HitType.BASIC, false);
+    check(Math.abs(ToughnessDamageFormula.nativeLoss(rates, singleNormal) - 60.0) < 1e-9,
+        "single element and physical rates unchanged");
+    var comboEngine = ToughnessEngine.fixture(POLICY, 31, 300, true, rates);
+    check(comboEngine.hit(31, new ToughnessEngine.Hit(7, 0, 1, 5, "Fire", "Smash", ToughnessEngine.HitType.BASIC, false), 100),
+        "combo hit 1 accepted");
+    check(comboEngine.hit(31, new ToughnessEngine.Hit(7, 1, 1, 5, "Fire", "Smash", ToughnessEngine.HitType.BASIC, false), 110),
+        "combo hit 2 accepted");
+    check(Math.abs(comboEngine.snapshot(31, 110).current() - 180.0) < 1e-9,
+        "multi-hit single-element toughness depletion unchanged");
+  }
+
   private static void batch() {
     var toughnessEngine = ToughnessEngine.fixture(POLICY, 1, 1e9, false, Map.of());
     for (int i = 2; i <= 128; i++) {
@@ -403,6 +430,7 @@ public final class ToughnessRegression {
 
   public static void main(String[] args) throws Exception {
     lifecycle();
+    nativeElementalAndNullSafety();
     wraparound();
     batch();
     tuning();

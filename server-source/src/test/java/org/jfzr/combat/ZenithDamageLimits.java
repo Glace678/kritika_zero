@@ -38,6 +38,32 @@ public final class ZenithDamageLimits {
     Actor overflow = new Actor(1, true, "PLAYER", Map.of(
         "ReduceDefenderEvadeRatingProbability", Double.MAX_VALUE, "MinusGrazeRate", Double.MAX_VALUE));
     reject(() -> engine.hitChance(overflow, target));
+
+    Actor zeroCrit = new Actor(1, true, "PLAYER", Map.of(
+        "AttackPower", 100.0, "CriticalRating", 0.0, "CriticalBonusRate", -1.0));
+    if (engine.ordinaryCriticalChance(zeroCrit, target) != 0.0
+        || engine.roll(zeroCrit, target, Attack.ORDINARY, 1, 0).critical()) {
+      throw new AssertionError("0% crit chance must not trigger critical at criticalDraw=0.0");
+    }
+
+    var guarded = engine.roll(player(50), target, new Attack(1, false, true), 0, 1);
+    if (guarded.amount() < 1L) {
+      throw new AssertionError("guarded low damage must be at least 1L: " + guarded);
+    }
+
+    Actor highResist = new Actor(1, false, "NORMAL", Map.of("Resist_Fire", 100.0));
+    Attack fireAttack = new Attack(1, false, false, "Fire", "", false, false, false);
+    Actor baseBonus = new Actor(1, true, "PLAYER", Map.of(
+        "AttackPower", 100.0, "ElementalEnchantDamageBonus", 0.0));
+    Actor negBonus = new Actor(1, true, "PLAYER", Map.of(
+        "AttackPower", 100.0, "ElementalEnchantDamageBonus", -0.5));
+    var expectedFire = engine.roll(baseBonus, highResist, fireAttack, 1, 1);
+    var actualFire = engine.roll(negBonus, highResist, fireAttack, 1, 1);
+    if (actualFire.amount() != expectedFire.amount()) {
+      throw new AssertionError("negative elemental bonus inflated damage: " + actualFire + " vs " + expectedFire);
+    }
+
     System.out.println("finite boundaries: 4/4");
+    System.out.println("formula edges: 3/3");
   }
 }
