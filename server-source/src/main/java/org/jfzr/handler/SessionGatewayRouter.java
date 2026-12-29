@@ -335,31 +335,36 @@ final class SessionGatewayRouter {
     if (session == null) {
       return;
     }
-    if (persistSharedState && session.characterId() > 0) {
-      MonsterExperienceSync.drain(game.ctx, session);
-      persistVillageOnExit(game, session);
-      game.partyService.onDisconnect(session);
-      P12SocialService.onCharacterDisconnect(game.ctx.database(), session.characterId());
-      org.jfzr.game.MonsterLootSync.purgeRunIfChanged(
-          game.ctx, session.characterId(), session.dungeonRunId(), null);
+    synchronized (session.detachLock()) {
+      if (persistSharedState && session.tryClaimCharacterDetach()) {
+        MonsterExperienceSync.drain(game.ctx, session);
+        persistVillageOnExit(game, session);
+        game.partyService.onDisconnect(session);
+        P12SocialService.onCharacterDisconnect(game.ctx.database(), session.characterId());
+        game.cleanupOnlineModesOnDisconnect(session);
+        org.jfzr.game.MonsterLootSync.purgeRunIfChanged(
+            game.ctx, session.characterId(), session.dungeonRunId(), null);
+      }
+      StageWarpPresence.forget(session);
+      if (game.villagePositions != null) {
+        game.villagePositions.forget(session);
+      }
+      if (game.aoi != null) {
+        game.aoi.forget(session);
+      }
+      session.leaveStageRoom();
+      P12CombatReports.clearState(session);
     }
-    StageWarpPresence.forget(session);
-    if (game.villagePositions != null) {
-      game.villagePositions.forget(session);
-    }
-    if (game.aoi != null) {
-      game.aoi.forget(session);
-    }
-    session.leaveStageRoom();
-    P12CombatReports.clearState(session);
   }
 
   static void unbindActiveCharacter(GameHandler game, Session session) {
     if (session == null) {
       return;
     }
-    detachCharacterRuntime(game, session, true);
-    SessionSelectionSync.reset(session);
+    synchronized (session.detachLock()) {
+      detachCharacterRuntime(game, session, true);
+      SessionSelectionSync.reset(session);
+    }
   }
 
   private static void persistVillageOnExit(GameHandler game, Session session) {

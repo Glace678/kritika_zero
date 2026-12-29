@@ -139,16 +139,6 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
       if (!evictDuplicateGameSessions(clientSession)) {
         return;
       }
-      Session previous = this.ctx.sessions().claimAccountOwnership(clientSession);
-      if (previous != null) {
-        previous.revoke();
-        closeChannelQuietly(previous);
-        log.info(
-            "[Game] 账号顶号踢旧 account={} newSession={} previousSession={}",
-            clientSession.account(),
-            clientSession.id(),
-            previous.id());
-      }
       this.ctx.observeReturneeLogin(clientSession);
     } else if (packet.opcode() == OP_SWITCH_CHANNEL) {
       closeChannelQuietly(clientSession);
@@ -198,6 +188,7 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
       return true;
     }
     Set<Session> evicted = new LinkedHashSet<>();
+    Session previousOwner;
     synchronized (this.switchEvictionLock) {
       if (clientSession.isRevoked()) {
         closeChannelQuietly(clientSession);
@@ -212,19 +203,39 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
           evicted.add(other);
         }
       }
+      previousOwner = this.ctx.sessions().claimAccountOwnership(clientSession);
+      if (previousOwner != null && previousOwner != clientSession) {
+        evicted.add(previousOwner);
+      }
       for (Session oldSession : evicted) {
         oldSession.revoke();
       }
     }
     for (Session oldSession : evicted) {
+      evictOldSession(account, clientSession, oldSession, oldSession == previousOwner);
+    }
+    return true;
+  }
+
+  private void evictOldSession(
+      String account, Session newSession, Session oldSession, boolean wasAccountOwner) {
+    if (wasAccountOwner) {
+      log.info(
+          "[Game] 账号顶号踢旧 account={} newSession={} previousSession={}",
+          account,
+          newSession.id(),
+          oldSession.id());
+    } else {
       log.warn(
           "[Game] Evicting duplicate game session account={} oldSession={} newSession={}",
           account,
           oldSession.id(),
-          clientSession.id());
-      closeChannelQuietly(oldSession);
+          newSession.id());
     }
-    return true;
+    if (oldSession.characterId() > 0) {
+      SessionGatewayRouter.unbindActiveCharacter(this, oldSession);
+    }
+    closeChannelQuietly(oldSession);
   }
 
   static void closeChannelQuietly(Session clientSession) {
@@ -523,13 +534,10 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
       this.activeGameSessions.remove(session.account(), session);
     }
     boolean owned = this.ctx.sessions().releaseAccountOwnership(session);
-    if (owned) {
-      cleanupOnlineModesOnDisconnect(session);
-    }
     SessionGatewayRouter.onDisconnect(this, session, owned);
   }
 
-  private void cleanupOnlineModesOnDisconnect(Session session) {
+  void cleanupOnlineModesOnDisconnect(Session session) {
     if (session == null || session.characterId() <= 0 || this.ctx == null || this.ctx.database() == null) {
       return;
     }
