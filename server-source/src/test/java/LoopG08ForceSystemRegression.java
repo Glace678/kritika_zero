@@ -63,6 +63,7 @@ public final class LoopG08ForceSystemRegression {
         testWireCodecAndBoundaryValidation(db, game);
         testActiveCubeBindingAndLockedSlotGuard(db, tmp.toString());
       }
+      testEnhanceWhenP9TraitsMissing(tmp);
       System.out.println("PASS LoopG08ForceSystemRegression assertions=" + assertions);
     } finally {
       try (var stream = Files.walk(tmp)) {
@@ -281,6 +282,42 @@ public final class LoopG08ForceSystemRegression {
     execSql(db, "UPDATE p9_tolerance SET lvl=15 WHERE owner=1 AND k=0");
     rejects(() -> Phase9ForceActivities.enhance(game, 0, () -> 0), "满级 15 级禁止继续强化");
     check(game.count("P9_Essence") == essenceBefore, "满级拒绝不扣材料");
+  }
+
+  private static void testEnhanceWhenP9TraitsMissing(Path tmp) throws Exception {
+    try (Database db = new Database(tmp.resolve("force-missing-traits.db").toString(),
+        new SoloBalance(true, 0, 0, 0, 1, 150, 0))) {
+      seedDatabase(db);
+      execSql(db, "DROP TABLE p9_traits");
+      execSql(db, "UPDATE game_character SET level=60, gold=50000 WHERE id=1");
+      execSql(db, "INSERT INTO p9_goods(owner,item,n) VALUES (1,'P9_Essence',50)");
+      var game = new Phase9Endgame(db, 1L, tmp.toString(), Clock.systemUTC());
+      int f1 = (int) OpcodeHash.hash("Force01");
+      Phase9ForceActivities.unlock(game, f1);
+      Phase9ForceActivities.activate(game, f1, 0);
+
+      String hasTraits = "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='p9_traits'";
+      check(scalar(db, hasTraits) == 0, "初始构造缺失 p9_traits 表");
+
+      // 低阶 0->5 必成升级：pity==0 跳过 writePity，不崩溃且不建冗余表。
+      for (int expected = 1; expected <= 5; expected++) {
+        check(Phase9ForceActivities.enhance(game, 0, () -> 9999) == expected,
+            "缺表低阶必成升至 " + expected);
+      }
+      check(scalar(db, hasTraits) == 0, "pity==0 升级跳过写入，不触发建表");
+      check(Phase9ForceActivities.queryPityLevels(db, 1L).isEmpty(), "缺表查询保底为空");
+
+      // 中阶失败累计保底：自动惰性建表并持久化 pity=1/2，第 3 次触发保底升级并清零。
+      check(Phase9ForceActivities.enhance(game, 0, () -> 9000) == 5, "缺表中阶第 1 次失败等级不变");
+      check(scalar(db, hasTraits) == 1, "首次写保底自动惰性建表 p9_traits");
+      check(Integer.valueOf(1).equals(Phase9ForceActivities.queryPityLevels(db, 1L).get(0)),
+          "惰性建表后持久化 pity=1");
+      check(Phase9ForceActivities.enhance(game, 0, () -> 9000) == 5, "中阶第 2 次失败等级不变");
+      check(Integer.valueOf(2).equals(Phase9ForceActivities.queryPityLevels(db, 1L).get(0)),
+          "保底累计=2");
+      check(Phase9ForceActivities.enhance(game, 0, () -> 9999) == 6, "第 3 次触发保底升级至 6");
+      check(Phase9ForceActivities.queryPityLevels(db, 1L).isEmpty(), "保底触发后清零");
+    }
   }
 
   private static void testActivationSwitchAndAggregation(
