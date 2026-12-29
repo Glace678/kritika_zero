@@ -78,41 +78,68 @@ final class GroundLootCatalog {
   }
 
   static MonsterLootDao.Ground load(Connection connection, long loadId) throws Exception {
-    MonsterLootDao.Ground currentGround;
     try (PreparedStatement findMonsterGroundLoot =
         connection.prepareStatement("SELECT * FROM monster_ground_loot WHERE id=?")) {
       findMonsterGroundLoot.setLong(1, loadId);
-
       try (ResultSet rows = findMonsterGroundLoot.executeQuery()) {
-        if (!rows.next()) {
-          return null;
-        }
-
-        TreeMap sortedLookup = readGroundLootStatus(connection, loadId);
-
-        currentGround =
-            new MonsterLootDao.Ground(
-                loadId,
-                rows.getLong("character_id"),
-                rows.getString("run_id"),
-                rows.getString("sector_id"),
-                rows.getInt("npc_serial"),
-                new MonsterLootDao.Item(
-                    rows.getString("item_id"),
-                    rows.getInt("quantity"),
-                    rows.getLong("gold"),
-                    rows.getString("grade"),
-                    Map.copyOf(sortedLookup),
-                    rows.getInt("enhance_level")),
-                rows.getFloat("x"),
-                rows.getFloat("y"),
-                rows.getFloat("z"),
-                rows.getInt("npc_rank"),
-                rows.getString("state"));
+        return rows.next() ? readGroundRow(connection, rows) : null;
       }
     }
+  }
 
-    return currentGround;
+  static MonsterLootDao.Ground loadByRunSerial(
+      Connection connection, long characterId, String runId, int runSerial) throws Exception {
+    String sql =
+        "SELECT * FROM monster_ground_loot WHERE character_id=? AND run_id=? AND run_serial=?";
+    try (PreparedStatement findMonsterGroundLoot = connection.prepareStatement(sql)) {
+      findMonsterGroundLoot.setLong(1, characterId);
+      findMonsterGroundLoot.setString(2, runId);
+      findMonsterGroundLoot.setInt(3, runSerial);
+      try (ResultSet rows = findMonsterGroundLoot.executeQuery()) {
+        return rows.next() ? readGroundRow(connection, rows) : null;
+      }
+    }
+  }
+
+  private static MonsterLootDao.Ground readGroundRow(Connection connection, ResultSet rows)
+      throws Exception {
+    long loadId = rows.getLong("id");
+    TreeMap sortedLookup = readGroundLootStatus(connection, loadId);
+    int runSerial = readRunSerial(rows, loadId);
+    return new MonsterLootDao.Ground(
+        loadId,
+        rows.getLong("character_id"),
+        rows.getString("run_id"),
+        rows.getString("sector_id"),
+        rows.getInt("npc_serial"),
+        new MonsterLootDao.Item(
+            rows.getString("item_id"),
+            rows.getInt("quantity"),
+            rows.getLong("gold"),
+            rows.getString("grade"),
+            Map.copyOf(sortedLookup),
+            rows.getInt("enhance_level")),
+        rows.getFloat("x"),
+        rows.getFloat("y"),
+        rows.getFloat("z"),
+        rows.getInt("npc_rank"),
+        rows.getString("state"),
+        runSerial);
+  }
+
+  private static int readRunSerial(ResultSet rows, long fallbackId) throws java.sql.SQLException {
+    var meta = rows.getMetaData();
+    int count = meta.getColumnCount();
+    for (int i = 1; i <= count; i++) {
+      if ("run_serial".equalsIgnoreCase(meta.getColumnLabel(i))) {
+        int value = rows.getInt(i);
+        if (!rows.wasNull() && value > 0) {
+          return value;
+        }
+        break;
+      }
+    }
+    return fallbackId > 0L && fallbackId <= MonsterLootDao.MAX_RUN_SERIAL ? (int) fallbackId : 0;
   }
 
   static TreeMap readGroundLootStatus(Connection connection, long loadId) throws Exception {

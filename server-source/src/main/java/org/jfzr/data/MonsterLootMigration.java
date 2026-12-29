@@ -49,6 +49,7 @@ public final class MonsterLootMigration {
       throws Exception {
     var state = NpcImportSchema.LOOT.inspect(statement);
     if (state == NpcImportSchema.State.READY) {
+      ensureRuntimeLootSchema(statement);
       return;
     }
     if (state == NpcImportSchema.State.NEEDS_RUNTIME_TABLES) {
@@ -96,15 +97,87 @@ public final class MonsterLootMigration {
     statement.execute(
         "CREATE TABLE IF NOT EXISTS monster_ground_loot(id INTEGER PRIMARY KEY"
             + " AUTOINCREMENT,character_id INTEGER NOT NULL,run_id TEXT NOT NULL,sector_id TEXT"
-            + " NOT NULL,npc_serial INTEGER NOT NULL,ordinal INTEGER NOT NULL,item_id TEXT NOT"
-            + " NULL,quantity INTEGER NOT NULL,gold INTEGER NOT NULL,grade TEXT NOT"
-            + " NULL,status_xml TEXT NOT NULL,x REAL NOT NULL,y REAL NOT NULL,z REAL NOT"
-            + " NULL,npc_rank INTEGER NOT NULL,state TEXT NOT NULL DEFAULT"
+            + " NOT NULL,npc_serial INTEGER NOT NULL,ordinal INTEGER NOT NULL,run_serial"
+            + " INTEGER,item_id TEXT NOT NULL,quantity INTEGER NOT NULL,gold INTEGER NOT"
+            + " NULL,grade TEXT NOT NULL,status_xml TEXT NOT NULL,x REAL NOT NULL,y REAL NOT"
+            + " NULL,z REAL NOT NULL,npc_rank INTEGER NOT NULL,state TEXT NOT NULL DEFAULT"
             + " 'GROUND',inventory_id INTEGER,created_at TEXT NOT NULL DEFAULT"
-            + " CURRENT_TIMESTAMP,UNIQUE(character_id,run_id,sector_id,npc_serial,ordinal))");
+            + " CURRENT_TIMESTAMP,UNIQUE(character_id,run_id,sector_id,npc_serial,ordinal),"
+            + "UNIQUE(character_id,run_id,run_serial))");
     statement.execute(
-        "CREATE TABLE IF NOT EXISTS monster_ground_status(loot_id INTEGER NOT NULL,status_key"
-            + " TEXT NOT NULL,value REAL NOT NULL,PRIMARY KEY(loot_id,status_key))");
+        "CREATE TABLE IF NOT EXISTS monster_ground_status(loot_id INTEGER NOT NULL REFERENCES"
+            + " monster_ground_loot(id) ON DELETE CASCADE,status_key TEXT NOT NULL,value REAL NOT"
+            + " NULL,PRIMARY KEY(loot_id,status_key))");
+    ensureRuntimeLootSchema(statement);
+  }
+
+  static void ensureRuntimeLootSchema(Statement statement) throws SQLException {
+    var groundCols = tableColumns(statement, "monster_ground_loot");
+    if (groundCols.isEmpty()) {
+      return;
+    }
+    if (!groundCols.contains("run_serial")) {
+      statement.execute("ALTER TABLE monster_ground_loot ADD COLUMN run_serial INTEGER");
+    }
+    if (groundCols.contains("character_id") && groundCols.contains("run_id")) {
+      backfillRunSerials(statement);
+      statement.execute(
+          "CREATE UNIQUE INDEX IF NOT EXISTS idx_monster_ground_loot_run_serial"
+              + " ON monster_ground_loot(character_id,run_id,run_serial)");
+      statement.execute(
+          "CREATE INDEX IF NOT EXISTS idx_monster_ground_loot_char_run"
+              + " ON monster_ground_loot(character_id,run_id)");
+    }
+    var deathCols = tableColumns(statement, "monster_loot_death");
+    if (deathCols.contains("character_id") && deathCols.contains("run_id")) {
+      statement.execute(
+          "CREATE INDEX IF NOT EXISTS idx_monster_loot_death_char_run"
+              + " ON monster_loot_death(character_id,run_id)");
+    }
+  }
+
+  private static Set<String> tableColumns(Statement statement, String table) throws SQLException {
+    var cols = new HashSet<String>();
+    try (var rows = statement.executeQuery("PRAGMA table_info(" + table + ")")) {
+      while (rows.next()) {
+        cols.add(rows.getString("name"));
+      }
+    }
+    return cols;
+  }
+
+  private static void backfillRunSerials(Statement statement) throws SQLException {
+    var maxByRun = new java.util.HashMap<String, Integer>();
+    try (var rows = statement.executeQuery(
+        "SELECT character_id,run_id,COALESCE(MAX(run_serial),0)"
+            + " FROM monster_ground_loot GROUP BY character_id,run_id")) {
+      while (rows.next()) {
+        maxByRun.put(rows.getLong(1) + "\0" + rows.getString(2), rows.getInt(3));
+      }
+    }
+    var pending = new java.util.ArrayList<long[]>();
+    var keys = new java.util.ArrayList<String>();
+    try (var rows = statement.executeQuery(
+        "SELECT id,character_id,run_id FROM monster_ground_loot"
+            + " WHERE run_serial IS NULL ORDER BY character_id,run_id,id")) {
+      while (rows.next()) {
+        pending.add(new long[] {rows.getLong(1)});
+        keys.add(rows.getLong(2) + "\0" + rows.getString(3));
+      }
+    }
+    if (pending.isEmpty()) {
+      return;
+    }
+    try (var update = statement.getConnection().prepareStatement(
+        "UPDATE monster_ground_loot SET run_serial=? WHERE id=?")) {
+      for (int i = 0; i < pending.size(); i++) {
+        int next = maxByRun.merge(keys.get(i), 1, Integer::sum);
+        update.setInt(1, next);
+        update.setLong(2, pending.get(i)[0]);
+        update.addBatch();
+      }
+      update.executeBatch();
+    }
   }
 
   private static void importCnDropRules(Connection connection, Path localPath) throws Exception {

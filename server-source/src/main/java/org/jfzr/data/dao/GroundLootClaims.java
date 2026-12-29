@@ -27,7 +27,10 @@ final class GroundLootClaims {
 
   private static MonsterLootDao.Claim settleGroundClaim(Connection connection, WriteTxn tx,
       long owner, String run, String sector, int serial) throws Exception {
-    var ground = GroundLootCatalog.load(connection, (long) (serial - MonsterLootDao.SERIAL_BASE));
+    int runSerial = serial - MonsterLootDao.SERIAL_BASE;
+    var ground = GroundLootPersistence.hasRunSerialColumn(connection)
+        ? GroundLootCatalog.loadByRunSerial(connection, owner, run, runSerial)
+        : GroundLootCatalog.load(connection, (long) runSerial);
     long gold = RewardInputs.gold(connection, owner, "Missing loot owner");
     if (ground == null || ground.character() != owner || !ground.run().equals(run)
         || !ground.sector().equals(sector)) {
