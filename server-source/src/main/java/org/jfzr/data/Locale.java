@@ -116,20 +116,24 @@ public final class Locale {
   private static Map<String, String> readDictionary(Path file) throws IOException {
     // The full original dictionaries retain their normal capacity; a tiny authored pack does not reserve it.
     long bytes = Files.size(file);
-    int capacity = (int) Math.min(400_000, Math.max(16, bytes / 32));
+    int capacity = (int) Math.min(400_000, Math.max(16, bytes / 64));
     int buffer = (int) Math.min(1048576, Math.max(8192, bytes));
     var parsed = new HashMap<String, String>(capacity);
+    // Intern equal text within this dictionary only. The temporary value index dies after parsing;
+    // no global String pool, and neither keys nor translated characters change.
+    var sharedText = new HashMap<String, String>(Math.max(16, capacity / 2));
     try (var reader = new BufferedReader(
         new InputStreamReader(Files.newInputStream(file), StandardCharsets.UTF_8), buffer)) {
       String line;
       while ((line = reader.readLine()) != null) {
-        appendTranslation(line, parsed);
+        appendTranslation(line, parsed, sharedText);
       }
     }
     return Collections.unmodifiableMap(parsed);
   }
 
-  private static boolean appendTranslation(String line, Map<String, String> parsed) {
+  private static boolean appendTranslation(String line, Map<String, String> parsed,
+      Map<String, String> sharedText) {
     if (!(line.length() >= 8 && line.startsWith("tr "))) {
       return false;
     }
@@ -159,7 +163,8 @@ public final class Locale {
     if (key.isEmpty()) {
       return false;
     }
-    parsed.put(key, translation);
+    String existing = sharedText.putIfAbsent(translation, translation);
+    parsed.put(key, existing == null ? translation : existing);
     return true;
   }
 

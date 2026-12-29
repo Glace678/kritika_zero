@@ -20,6 +20,10 @@ public final class LocaleImportRegression {
       verifyMultiLocaleRoot(Files.createTempDirectory("owned-locale-roots-"));
       return;
     }
+    if (args.length == 1 && args[0].equals("--shared-dictionary-values")) {
+      verifySharedValues(Files.createTempDirectory("owned-shared-dictionary-"));
+      return;
+    }
     if (args.length == 1 && args[0].equals("--small-dictionary")) {
       verifySmallDictionary(Files.createTempDirectory("owned-small-locale-"), false);
       return;
@@ -32,6 +36,10 @@ public final class LocaleImportRegression {
       verifyDictionaryDigest(args[1]);
       return;
     }
+    verifyImport(args);
+  }
+
+  private static void verifyImport(String[] args) throws Exception {
     if (args.length != 3 || !List.of("full", "cold", "absent", "source-switch", "cold-race").contains(args[0])) {
       throw new IllegalArgumentException(
           "full|cold|absent|source-switch|cold-race <original Resource> <new temporary database>");
@@ -107,6 +115,24 @@ public final class LocaleImportRegression {
     Locale.loadEntries(second.toString());
     require("second-zh".equals(Locale.text("en-EN", OWNED_TRANSLATION)), "explicit Chinese source mixed language");
     System.out.println("PASS ordinary multi-language resource-root ownership");
+  }
+
+  private static void verifySharedValues(Path root) throws Exception {
+    Path directory = Files.createDirectories(root.resolve("Common/Database"));
+    Files.writeString(directory.resolve("FontConfig_zh-Hans.txt"), """
+        tr "same-first" = "ordinary repeated translation"
+        tr "same-second" = "ordinary repeated translation"
+        tr "changed" = "old text"
+        tr "changed" = "last text"
+        unrecognized comment
+        tr "empty" = ""
+        """);
+    var entries = Locale.loadEntries(root.toString());
+    require(entries.size() == 4 && entries.get("same-first").equals(entries.get("same-second"))
+        && "last text".equals(entries.get("changed")) && "".equals(entries.get("empty")), "changed text");
+    require(entries.get("same-first") == entries.get("same-second"),
+        "equal dictionary text occupies separate retained value objects");
+    System.out.println("PASS shared exact dictionary values, last-key wins and empty text");
   }
 
   private static void verifySmallDictionary(Path root, boolean warmed) throws Exception {
