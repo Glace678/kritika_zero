@@ -396,6 +396,61 @@ final class BankItemTransfers {
     return bagAfter;
   }
 
+  static void requireWithdrawWithinPossessionLimit(
+      Connection connection, long characterId, BankItem src, int count) throws SQLException {
+    int maxPossession = maxPossessionLimit(connection, src);
+    if (maxPossession <= 0) {
+      return;
+    }
+    long currentBagTotal = characterBagTotal(connection, characterId, src.itemId());
+    if (Math.addExact(currentBagTotal, count) > maxPossession) {
+      throw new IllegalArgumentException("Withdrawal exceeds max possession limit");
+    }
+  }
+
+  private static int maxPossessionLimit(Connection connection, BankItem src) throws SQLException {
+    if (!StockIdentity.table(connection, "ItemInfo")
+        || !hasTableColumn(connection, "ItemInfo", "MaxPossessionLimit")) {
+      return 0;
+    }
+    if (src.itemRowId() > 0) {
+      try (var query =
+          connection.prepareStatement(
+              "SELECT MaxPossessionLimit FROM ItemInfo WHERE row_id=? LIMIT 1")) {
+        query.setLong(1, src.itemRowId());
+        try (var rows = query.executeQuery()) {
+          return rows.next() ? rows.getInt(1) : 0;
+        }
+      }
+    }
+    if (!hasTableColumn(connection, "ItemInfo", "Id")) {
+      return 0;
+    }
+    try (var query =
+        connection.prepareStatement(
+            "SELECT MaxPossessionLimit FROM ItemInfo WHERE Id=? ORDER BY row_id LIMIT 1")) {
+      query.setString(1, src.itemId());
+      try (var rows = query.executeQuery()) {
+        return rows.next() ? rows.getInt(1) : 0;
+      }
+    }
+  }
+
+  private static long characterBagTotal(Connection connection, long characterId, String itemId)
+      throws SQLException {
+    try (var query =
+        connection.prepareStatement(
+            "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory"
+                + " WHERE character_id=? AND item_id=?")) {
+      query.setLong(1, characterId);
+      query.setString(2, itemId);
+      try (var rows = query.executeQuery()) {
+        rows.next();
+        return rows.getLong(1);
+      }
+    }
+  }
+
   static DepositSource readDestinationBag(
       Connection connection, long characterId, int toTab, int toSlot) throws SQLException {
     return readBagSlot(connection, characterId, toTab, toSlot);
