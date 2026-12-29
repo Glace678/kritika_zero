@@ -22,6 +22,27 @@ public final class StageRankingStore {
   public static final String BOARD_MONSTER_WAVE = "MONSTER_WAVE";
   public static final int DEFAULT_PAGE_SIZE = 10;
   public static final int MAX_PAGE_SIZE = 100;
+  public static final int MAX_CLEAR_SECTORS = 10_000;
+  public static final int MAX_SCORE_POINT = 1_000_000_000;
+  public static final long MAX_CLEAR_TIME_MS = 86_400_000L;
+  public static final long MAX_DPS = 1_000_000_000_000L;
+  public static final int MAX_LEVEL = 200;
+  public static final int MAX_CLASS_TYPE = 100;
+  public static final int MAX_PLAYER_NAME_LEN = 64;
+
+  private static final String PERFORMANCE_ORDER_SQL =
+      "clear_sector_count DESC, score_point DESC, "
+          + "CASE WHEN clear_time_ms > 0 THEN 0 ELSE 1 END ASC, "
+          + "CASE WHEN clear_time_ms > 0 THEN clear_time_ms ELSE 0 END ASC, dps DESC";
+
+  private static final String PAGE_QUERY_SQL =
+      "SELECT rank_num, character_id, player_name, class_type, level, clear_sector_count, "
+          + "score_point, clear_time_ms, dps, is_overcome, updated_at FROM ("
+          + "SELECT RANK() OVER (ORDER BY " + PERFORMANCE_ORDER_SQL + ") AS rank_num, "
+          + "character_id, player_name, class_type, level, clear_sector_count, "
+          + "score_point, clear_time_ms, dps, is_overcome, updated_at "
+          + "FROM g12_stage_wave_rank WHERE board_type = ?) "
+          + "ORDER BY " + PERFORMANCE_ORDER_SQL + ", character_id ASC LIMIT ? OFFSET ?";
 
   private static final String CREATE_TABLE_SQL =
       "CREATE TABLE IF NOT EXISTS g12_stage_wave_rank ("
@@ -43,7 +64,13 @@ public final class StageRankingStore {
           + "ON g12_stage_wave_rank (board_type, clear_sector_count DESC, score_point DESC, "
           + "clear_time_ms ASC, dps DESC, character_id ASC)";
 
+  private static final String CREATE_NAME_INDEX_SQL =
+      "CREATE INDEX IF NOT EXISTS idx_g12_stage_wave_rank_name "
+          + "ON g12_stage_wave_rank (board_type, player_name COLLATE NOCASE)";
+
   private StageRankingStore() {}
+
+  private record RankPosition(int rank, int matchIndex) {}
 
   public record StageRankEntry(
       int rank,
@@ -78,6 +105,7 @@ public final class StageRankingStore {
     try (Statement stmt = conn.createStatement()) {
       stmt.execute(CREATE_TABLE_SQL);
       stmt.execute(CREATE_INDEX_SQL);
+      stmt.execute(CREATE_NAME_INDEX_SQL);
     }
   }
 
@@ -100,27 +128,33 @@ public final class StageRankingStore {
   private static boolean recordClear(
       P12WaveStateDao dao, String boardType, int characterId, String playerName, int classType,
       int level, int clearSectorCount, int scorePoint, long clearTimeMs, long dps, boolean overcome) {
-    if (dao == null || characterId <= 0 || clearTimeMs < 0L || dps < 0L) {
+    if (dao == null || characterId <= 0
+        || clearSectorCount < 0 || clearSectorCount > MAX_CLEAR_SECTORS
+        || scorePoint < 0 || scorePoint > MAX_SCORE_POINT
+        || clearTimeMs < 0L || clearTimeMs > MAX_CLEAR_TIME_MS
+        || dps < 0L || dps > MAX_DPS
+        || level < 1 || level > MAX_LEVEL
+        || classType < 0 || classType > MAX_CLASS_TYPE) {
       return false;
     }
-    if (clearSectorCount <= 0 && scorePoint <= 0) {
+    if (clearSectorCount == 0 && scorePoint == 0) {
       return false;
     }
     String safeName = playerName == null ? "" : playerName.trim();
-    int safeLevel = Math.max(1, level);
-    int safeClass = Math.max(0, classType);
-    int safeSectors = Math.max(0, clearSectorCount);
-    int safePoint = Math.max(0, scorePoint);
+    if (safeName.length() > MAX_PLAYER_NAME_LEN) {
+      return false;
+    }
     long now = System.currentTimeMillis();
     return dao.runAtomic(true, conn -> {
       ensureSchema(conn);
       StageRankEntry current = loadSingleRow(conn, boardType, characterId);
-      if (current != null && !isBetterRecord(safeSectors, safePoint, clearTimeMs, dps, current)) {
+      if (current != null
+          && !isBetterRecord(clearSectorCount, scorePoint, clearTimeMs, dps, current)) {
         return false;
       }
       upsertRow(
-          conn, boardType, characterId, safeName, safeClass, safeLevel,
-          safeSectors, safePoint, clearTimeMs, dps, overcome, now);
+          conn, boardType, characterId, safeName, classType, level,
+          clearSectorCount, scorePoint, clearTimeMs, dps, overcome, now);
       return true;
     });
   }
@@ -133,10 +167,9 @@ public final class StageRankingStore {
     if (point != current.scorePoint()) {
       return point > current.scorePoint();
     }
-    long newTime = effectiveTime(clearTimeMs);
-    long oldTime = effectiveTime(current.clearTimeMs());
-    if (newTime != oldTime) {
-      return newTime < oldTime;
+    int timeCmp = compareClearTime(clearTimeMs, current.clearTimeMs());
+    if (timeCmp != 0) {
+      return timeCmp < 0;
     }
     return dps > current.dps();
   }
@@ -186,39 +219,58 @@ public final class StageRankingStore {
 
   public static StageRankPage queryPage(
       P12WaveStateDao dao, String boardType, int characterId, int requestedPage, int requestedSize) {
-    List<StageRankEntry> all = loadRankedBoard(dao, boardType);
-    int total = all.size();
-    int pageSize = Math.clamp(requestedSize <= 0 ? DEFAULT_PAGE_SIZE : requestedSize, 1, MAX_PAGE_SIZE);
-    if (total == 0) {
+    int pageSize = clampPageSize(requestedSize);
+    if (dao == null || boardType == null || boardType.isBlank()) {
       return new StageRankPage(0, 0, 0, List.of(), null, false);
     }
-    int pageCount = (total + pageSize - 1) / pageSize;
-    int pageIndex = Math.clamp(requestedPage <= 0 ? 1 : requestedPage, 1, pageCount);
-    int from = (pageIndex - 1) * pageSize;
-    int to = Math.min(total, from + pageSize);
-    StageRankEntry mine = findByCharacterId(all, characterId);
-    return new StageRankPage(total, pageIndex, pageCount, List.copyOf(all.subList(from, to)), mine, mine != null);
+    try (Connection conn = dao.database().open()) {
+      if (!hasRankTable(conn)) {
+        return new StageRankPage(0, 0, 0, List.of(), null, false);
+      }
+      int total = countBoardRows(conn, boardType);
+      if (total == 0) {
+        return new StageRankPage(0, 0, 0, List.of(), null, false);
+      }
+      int pageCount = (total + pageSize - 1) / pageSize;
+      int pageIndex = Math.clamp(requestedPage <= 0 ? 1 : requestedPage, 1, pageCount);
+      int offset = (pageIndex - 1) * pageSize;
+      List<StageRankEntry> entries = readRankedPage(conn, boardType, pageSize, offset);
+      StageRankEntry mine = loadRankedSelf(conn, boardType, characterId);
+      return new StageRankPage(total, pageIndex, pageCount, entries, mine, mine != null);
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Failed to query stage rank page " + boardType, failure);
+    }
   }
 
   public static StageRankPage searchPlayer(
       P12WaveStateDao dao, String boardType, int characterId, String targetPlayerName, int requestedSize) {
-    List<StageRankEntry> all = loadRankedBoard(dao, boardType);
-    int total = all.size();
-    int pageSize = Math.clamp(requestedSize <= 0 ? DEFAULT_PAGE_SIZE : requestedSize, 1, MAX_PAGE_SIZE);
-    if (total == 0) {
+    int pageSize = clampPageSize(requestedSize);
+    if (dao == null || boardType == null || boardType.isBlank()) {
       return new StageRankPage(0, 0, 0, List.of(), null, false);
     }
-    int pageCount = (total + pageSize - 1) / pageSize;
-    int matchIdx = findTargetIndex(all, characterId, targetPlayerName);
-    if (matchIdx < 0) {
-      return new StageRankPage(total, 0, pageCount, List.of(), null, false);
+    try (Connection conn = dao.database().open()) {
+      if (!hasRankTable(conn)) {
+        return new StageRankPage(0, 0, 0, List.of(), null, false);
+      }
+      int total = countBoardRows(conn, boardType);
+      if (total == 0) {
+        return new StageRankPage(0, 0, 0, List.of(), null, false);
+      }
+      int pageCount = (total + pageSize - 1) / pageSize;
+      StageRankEntry target = loadSearchTarget(conn, boardType, characterId, targetPlayerName);
+      if (target == null) {
+        return new StageRankPage(total, 0, pageCount, List.of(), null, false);
+      }
+      RankPosition position = queryRankPosition(conn, boardType, target);
+      int pageIndex = (position.matchIndex() / pageSize) + 1;
+      int offset = (pageIndex - 1) * pageSize;
+      List<StageRankEntry> entries = readRankedPage(conn, boardType, pageSize, offset);
+      StageRankEntry matched = withRank(target, position.rank());
+      boolean isSelf = matched.characterId() == characterId;
+      return new StageRankPage(total, pageIndex, pageCount, entries, matched, isSelf);
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Failed to search stage rank " + boardType, failure);
     }
-    int pageIndex = (matchIdx / pageSize) + 1;
-    int from = (pageIndex - 1) * pageSize;
-    int to = Math.min(total, from + pageSize);
-    StageRankEntry matched = all.get(matchIdx);
-    boolean isSelf = matched.characterId() == characterId;
-    return new StageRankPage(total, pageIndex, pageCount, List.copyOf(all.subList(from, to)), matched, isSelf);
   }
 
   static void handleStageRank(
@@ -326,15 +378,116 @@ public final class StageRankingStore {
     overrides.put("UpdateDateTime", target == null ? 0L : target.updatedAt());
   }
 
+  private static int clampPageSize(int requestedSize) {
+    int normalized = requestedSize <= 0 ? DEFAULT_PAGE_SIZE : requestedSize;
+    return Math.clamp(normalized, 1, MAX_PAGE_SIZE);
+  }
+
+  private static int countBoardRows(Connection conn, String boardType) throws SQLException {
+    String sql = "SELECT COUNT(*) FROM g12_stage_wave_rank WHERE board_type = ?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, boardType);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
+    }
+  }
+
+  private static List<StageRankEntry> readRankedPage(
+      Connection conn, String boardType, int limit, int offset) throws SQLException {
+    List<StageRankEntry> page = new ArrayList<>(limit);
+    try (PreparedStatement ps = conn.prepareStatement(PAGE_QUERY_SQL)) {
+      ps.setString(1, boardType);
+      ps.setInt(2, limit);
+      ps.setInt(3, offset);
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          page.add(new StageRankEntry(
+              rs.getInt(1), boardType, rs.getInt(2), rs.getString(3), rs.getInt(4), rs.getInt(5),
+              rs.getInt(6), rs.getInt(7), rs.getLong(8), rs.getLong(9), rs.getInt(10) != 0,
+              rs.getLong(11)));
+        }
+      }
+    }
+    return page;
+  }
+
+  private static StageRankEntry loadRankedSelf(
+      Connection conn, String boardType, int characterId) throws SQLException {
+    if (characterId <= 0) {
+      return null;
+    }
+    StageRankEntry row = loadSingleRow(conn, boardType, characterId);
+    if (row == null) {
+      return null;
+    }
+    RankPosition position = queryRankPosition(conn, boardType, row);
+    return withRank(row, position.rank());
+  }
+
+  private static StageRankEntry loadSearchTarget(
+      Connection conn, String boardType, int characterId, String targetPlayerName)
+      throws SQLException {
+    if (targetPlayerName != null && !targetPlayerName.isBlank()) {
+      String sql =
+          "SELECT character_id, player_name, class_type, level, clear_sector_count, score_point, "
+              + "clear_time_ms, dps, is_overcome, updated_at FROM g12_stage_wave_rank "
+              + "WHERE board_type = ? AND player_name = ? COLLATE NOCASE "
+              + "ORDER BY " + PERFORMANCE_ORDER_SQL + ", character_id ASC LIMIT 1";
+      try (PreparedStatement ps = conn.prepareStatement(sql)) {
+        ps.setString(1, boardType);
+        ps.setString(2, targetPlayerName.trim());
+        try (ResultSet rs = ps.executeQuery()) {
+          return rs.next() ? mapRow(boardType, 0, rs) : null;
+        }
+      }
+    }
+    return characterId > 0 ? loadSingleRow(conn, boardType, characterId) : null;
+  }
+
+  private static RankPosition queryRankPosition(
+      Connection conn, String boardType, StageRankEntry target) throws SQLException {
+    int noTime = target.clearTimeMs() > 0L ? 0 : 1;
+    long effTime = target.clearTimeMs() > 0L ? target.clearTimeMs() : 0L;
+    String sql =
+        "WITH target AS (SELECT ? AS s, ? AS p, ? AS nt, ? AS et, ? AS d, ? AS cid), "
+            + "ranked AS ("
+            + "SELECT character_id, clear_sector_count AS s, score_point AS p, "
+            + "CASE WHEN clear_time_ms > 0 THEN 0 ELSE 1 END AS nt, "
+            + "CASE WHEN clear_time_ms > 0 THEN clear_time_ms ELSE 0 END AS et, dps AS d "
+            + "FROM g12_stage_wave_rank WHERE board_type = ?) "
+            + "SELECT COALESCE(SUM(CASE WHEN NOT (r.s = t.s AND r.p = t.p AND r.nt = t.nt "
+            + "AND r.et = t.et AND r.d = t.d) THEN 1 ELSE 0 END), 0), COUNT(*) "
+            + "FROM ranked r, target t WHERE r.s > t.s "
+            + "OR (r.s = t.s AND r.p > t.p) "
+            + "OR (r.s = t.s AND r.p = t.p AND r.nt < t.nt) "
+            + "OR (r.s = t.s AND r.p = t.p AND r.nt = t.nt AND r.et < t.et) "
+            + "OR (r.s = t.s AND r.p = t.p AND r.nt = t.nt AND r.et = t.et AND r.d > t.d) "
+            + "OR (r.s = t.s AND r.p = t.p AND r.nt = t.nt AND r.et = t.et AND r.d = t.d "
+            + "AND r.character_id < t.cid)";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, target.clearSectorCount());
+      ps.setInt(2, target.scorePoint());
+      ps.setInt(3, noTime);
+      ps.setLong(4, effTime);
+      ps.setLong(5, target.dps());
+      ps.setInt(6, target.characterId());
+      ps.setString(7, boardType);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          return new RankPosition(1, 0);
+        }
+        return new RankPosition(1 + rs.getInt(1), rs.getInt(2));
+      }
+    }
+  }
+
   private static List<StageRankEntry> readSortedRankedRows(Connection conn, String boardType)
       throws SQLException {
     String sql =
         "SELECT character_id, player_name, class_type, level, clear_sector_count, score_point, "
             + "clear_time_ms, dps, is_overcome, updated_at FROM g12_stage_wave_rank "
-            + "WHERE board_type = ? "
-            + "ORDER BY clear_sector_count DESC, score_point DESC, "
-            + "CASE WHEN clear_time_ms > 0 THEN clear_time_ms ELSE 9223372036854775807 END ASC, "
-            + "dps DESC, character_id ASC";
+            + "WHERE board_type = ? ORDER BY " + PERFORMANCE_ORDER_SQL + ", character_id ASC";
     List<StageRankEntry> ranked = new ArrayList<>();
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setString(1, boardType);
@@ -353,7 +506,7 @@ public final class StageRankingStore {
         }
       }
     }
-    return List.copyOf(ranked);
+    return ranked;
   }
 
   private static StageRankEntry loadSingleRow(Connection conn, String boardType, int characterId)
@@ -387,39 +540,20 @@ public final class StageRankingStore {
   private static boolean isPerformanceTie(StageRankEntry a, StageRankEntry b) {
     return a.clearSectorCount() == b.clearSectorCount()
         && a.scorePoint() == b.scorePoint()
-        && effectiveTime(a.clearTimeMs()) == effectiveTime(b.clearTimeMs())
+        && compareClearTime(a.clearTimeMs(), b.clearTimeMs()) == 0
         && a.dps() == b.dps();
   }
 
-  private static long effectiveTime(long clearTimeMs) {
-    return clearTimeMs > 0L ? clearTimeMs : Long.MAX_VALUE;
-  }
-
-  private static StageRankEntry findByCharacterId(List<StageRankEntry> all, int characterId) {
-    if (characterId <= 0) {
-      return null;
+  private static int compareClearTime(long leftMs, long rightMs) {
+    boolean leftValid = leftMs > 0L;
+    boolean rightValid = rightMs > 0L;
+    if (leftValid != rightValid) {
+      return leftValid ? -1 : 1;
     }
-    for (StageRankEntry entry : all) {
-      if (entry.characterId() == characterId) {
-        return entry;
-      }
+    if (!leftValid) {
+      return 0;
     }
-    return null;
-  }
-
-  private static int findTargetIndex(
-      List<StageRankEntry> all, int characterId, String targetPlayerName) {
-    boolean hasName = targetPlayerName != null && !targetPlayerName.isBlank();
-    for (int i = 0; i < all.size(); i++) {
-      StageRankEntry entry = all.get(i);
-      if (hasName && entry.playerName().equalsIgnoreCase(targetPlayerName)) {
-        return i;
-      }
-      if (!hasName && characterId > 0 && entry.characterId() == characterId) {
-        return i;
-      }
-    }
-    return -1;
+    return Long.compare(leftMs, rightMs);
   }
 
   private static boolean hasRankTable(Connection conn) throws SQLException {

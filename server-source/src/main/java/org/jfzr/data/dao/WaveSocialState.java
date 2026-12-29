@@ -62,11 +62,15 @@ final class WaveSocialState {
   static void upsertGuildCompetition(
       P12WaveStateDao storage,
       int characterId, String mode, int score, int stageCleared) {
+    if (characterId <= 0 || mode == null || mode.isBlank() || score < 0 || stageCleared < 0) {
+      return;
+    }
     long nowMillis = System.currentTimeMillis();
     String upsertSql =
-        "INSERT INTO p12_guild_competition (character_id, mode, score, stage_cleared, updated_at) "
-            + "VALUES (?, ?, ?, ?, ?) "
-            + "ON CONFLICT(character_id, mode) DO UPDATE SET "
+        "INSERT INTO p12_guild_competition "
+            + "(character_id, mode, score, stage_cleared, season_key, updated_at) "
+            + "VALUES (?, ?, ?, ?, 'CURRENT', ?) "
+            + "ON CONFLICT(character_id, mode, season_key) DO UPDATE SET "
             + "score = excluded.score, stage_cleared = excluded.stage_cleared, "
             + "updated_at = excluded.updated_at";
     storage.runWrite(
