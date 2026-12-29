@@ -49,8 +49,11 @@ public final class SessionSelectionSync {
   }
 
   public static void reset(Session clientSession) {
-    clientSession.gate().discard("deselect previous role");
+    int previousCharacterId = clientSession.characterId();
     clientSession.characterId(-1);
+    if (previousCharacterId == -1) {
+      clientSession.resetCharacterRuntimeState();
+    }
     clientSession.playerSelected(false);
     clientSession.playerSerial(0);
     clientSession.identityFrameSent(false);
@@ -62,31 +65,5 @@ public final class SessionSelectionSync {
     clientSession.actorStatusPublishedRevision(null);
     clientSession.actorStatusValues(Map.of());
     clientSession.equipmentListRevisions().clear();
-    clientSession.currentStage(null);
-    clientSession.combatSector(null);
-    clientSession.entrySector(null);
-    clientSession.villageEntry(false);
-    clientSession.villageASent(false);
-    clientSession.villageCSent(false);
-    clientSession.tutorialASent(false);
-    clientSession.nextStageEntry(false);
-    clientSession.enter151Pending(false);
-    clientSession.postEnterSent(false);
-    clientSession.round1TailSent(false);
-    clientSession.loadRound(0);
-    clientSession.availableAllScanned(false);
-    clientSession.sectorResetStage(null);
-    clientSession.clearedSectors().clear();
-    clientSession.pendingReopenGate(null);
-    clientSession.pendingSectorTail(null);
-    clientSession.pendingSectorName(null);
-    clientSession.pendingSpawnBodies(null);
-    clientSession.pendingLoadEndBody(null);
-    clientSession.changeSectorLoadEndSent(false);
-    clientSession.clearWaveAckCounts();
-    clientSession.resetQuestActors();
-    clientSession.combatPlayerHp(-1.0);
-    clientSession.stageLicenseWires(-1L, Map.of());
-    clientSession.dungeonDifficulty(1);
   }
 }

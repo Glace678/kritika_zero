@@ -371,14 +371,23 @@ public final class Session {
     if (this.characterId != inputCharacterId) {
       rememberSelectedMana();
       leaveStageRoom();
-      dungeon.dungeonRunId(null);
-      dungeon.dungeonRunStartedAtMillis(0L);
-      equipment.pendingInventoryRestore(0);
-      village.pendingVillageReturn(null);
-      this.clearVillagePositionReports();
+      resetCharacterRuntimeState();
     }
 
     this.characterId = inputCharacterId;
+  }
+
+  public void resetCharacterRuntimeState() {
+    dungeon.resetForCharacterSwitch();
+    actors.resetQuestActors();
+    actors.combatPlayerHp(-1.0);
+    equipment.pendingInventoryRestore(0);
+    village.pendingVillageReturn(null);
+    village.villageEntry(false);
+    village.villageASent(false);
+    village.villageCSent(false);
+    village.enter151Pending(false);
+    this.clearVillagePositionReports();
   }
 
   public boolean handshakeDone() {
