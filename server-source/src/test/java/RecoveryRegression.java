@@ -81,6 +81,9 @@ public class RecoveryRegression {
         if (!(expected.getCause() instanceof NoSuchFileException)) {
           throw expected;
         }
+        if (expected.getMessage() != null && expected.getMessage().contains(config.toString())) {
+          throw new AssertionError("load error message leaked absolute path: " + expected.getMessage());
+        }
       }
       Files.writeString(config, "resource.root=unused");
       System.setProperty("jfzr.resourceRoot", dir.toString());
@@ -92,6 +95,7 @@ public class RecoveryRegression {
       if (org.jfzr.config.ServerConfig.load().autoAdvanceEnabled()) {
         throw new AssertionError("incomplete configuration enabled automatic advancement");
       }
+      auditConfigValidationAndMasking(config);
     } finally {
       if (priorRoot == null) {
         System.clearProperty("jfzr.resourceRoot");
@@ -110,6 +114,57 @@ public class RecoveryRegression {
       } else {
         System.setProperty("jfzr.gateway.auto.advance", priorAdvance);
       }
+    }
+  }
+
+  private static void auditConfigValidationAndMasking(Path config) throws Exception {
+    assertInvalidConfig(config, "port.gateway=99999\n", "out-of-range gateway port");
+    assertInvalidConfig(config, "port.worldstatus=0\n", "zero worldstatus port");
+    assertInvalidConfig(config, "port.gateway=7100\nport.game=7100\n", "duplicate ports");
+    assertInvalidConfig(config, "keepalive.enabled=ture\n", "misspelled boolean");
+    assertInvalidConfig(config, "keepalive.sec=-5\n", "negative keepAliveSec");
+    assertInvalidConfig(config, "frame.dump.limit=-10\n", "negative frameDumpLimit");
+    assertInvalidConfig(config, "game.rolelist.from=31\ngame.rolelist.to=30\n", "inverted roleList");
+    assertInvalidConfig(config, "worldstatus.push.hex=abc\n", "odd-length push hex");
+    assertInvalidConfig(config, "worldstatus.push.hex=zzzz\n", "non-hex push payload");
+    assertInvalidConfig(config, "bind.address=127.0.0.1 extra\n", "whitespace in bindAddress");
+
+    Files.writeString(
+        config,
+        "db.path=/secret/dir/prod.db\n"
+            + "resource.root=/secret/res\n"
+            + "worldstatus.push.hex=deadbeef\n");
+    var masked = org.jfzr.config.ServerConfig.load();
+    String summary = masked.maskedSummary();
+    if (!summary.equals(masked.toString())) {
+      throw new AssertionError("toString must delegate to maskedSummary");
+    }
+    if (summary.contains("/secret/dir/prod.db")
+        || summary.contains("/secret/res")
+        || summary.contains("deadbeef")) {
+      throw new AssertionError("maskedSummary exposed protected fields: " + summary);
+    }
+    if (!summary.contains("databasePath=<redacted>")
+        || !summary.contains("resourceRoot=<redacted>")
+        || !summary.contains("worldStatusPushHex=<redacted:4 bytes>")) {
+      throw new AssertionError("maskedSummary missing redaction markers: " + summary);
+    }
+
+    Files.writeString(config, "db.path=/secret/dir/prod.db\nresource.root=/secret/res\n");
+    String emptyHexSummary = org.jfzr.config.ServerConfig.load().maskedSummary();
+    if (!emptyHexSummary.contains("worldStatusPushHex=<empty>")) {
+      throw new AssertionError("maskedSummary missing empty push hex marker: " + emptyHexSummary);
+    }
+  }
+
+  private static void assertInvalidConfig(Path config, String content, String label)
+      throws Exception {
+    Files.writeString(config, content);
+    try {
+      org.jfzr.config.ServerConfig.load();
+      throw new AssertionError("Expected IllegalArgumentException for " + label);
+    } catch (IllegalArgumentException expected) {
+      // Expected fail-fast validation failure.
     }
   }
 

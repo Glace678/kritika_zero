@@ -39,6 +39,18 @@ public record ServerConfig(
     boolean keepAliveEnabled,
     String worldStatusPushHex,
     org.jfzr.balance.SoloBalance soloBalance) {
+  public ServerConfig {
+    validatePorts(worldStatusPort, gatewayPort, gamePort);
+    requireRange("frame.dump.limit", frameDumpLimit, 0, 16_777_216);
+    requireRange("gateway.auto.advance.sec", autoAdvanceSec, 1, 3600);
+    requireRange("keepalive.sec", keepAliveSec, 1, 3600);
+    validateRoleListRange(roleListFrom, roleListTo);
+    requireRange("worldstatus.reply.op", worldStatusReplyOp, 0, 0xFFFF);
+    validateHostToken("bind.address", bindAddress);
+    validateHostToken("gateway.advertise.host", advertiseHost);
+    validateHexPayload("worldstatus.push.hex", worldStatusPushHex);
+  }
+
   // Both legacy and newer call sites must resolve one runtime tree.
   public String resourceRoot() {
     String legacy = System.getProperty("jfzr.resourceRoot");
@@ -75,7 +87,7 @@ public record ServerConfig(
       }
     } catch (Exception failure) {
       throw new IllegalStateException(
-          "\u52a0\u8f7d\u914d\u7f6e\u5931\u8d25: " + failure.getMessage(), failure);
+          "\u52a0\u8f7d\u914d\u7f6e\u5931\u8d25: " + failure.getClass().getSimpleName(), failure);
     }
 
     return new ServerConfig(
@@ -175,7 +187,14 @@ public record ServerConfig(
 
   private static boolean bool(
       Properties properties, String boolKey, String inputBoolKey, boolean enabled) {
-    return Boolean.parseBoolean(str(properties, boolKey, inputBoolKey, String.valueOf(enabled)));
+    String value = str(properties, boolKey, inputBoolKey, String.valueOf(enabled));
+    if ("true".equalsIgnoreCase(value)) {
+      return true;
+    }
+    if ("false".equalsIgnoreCase(value)) {
+      return false;
+    }
+    throw new IllegalArgumentException("Invalid boolean for " + boolKey);
   }
 
   private static int hexOrInt(
@@ -194,6 +213,105 @@ public record ServerConfig(
     private FrameMode() {}
   }
 
+  public String maskedSummary() {
+    String pushSummary = "<empty>";
+    if (worldStatusPushHex != null && !worldStatusPushHex.isEmpty()) {
+      pushSummary = "<redacted:" + (worldStatusPushHex.length() / 2) + " bytes>";
+    }
+    return "ServerConfig["
+        + "bindAddress=" + bindAddress
+        + ", worldStatusPort=" + worldStatusPort
+        + ", gatewayPort=" + gatewayPort
+        + ", gamePort=" + gamePort
+        + ", databasePath=<redacted>"
+        + ", resourceRoot=<redacted>"
+        + ", frameMode=" + frameMode
+        + ", frameDumpLimit=" + frameDumpLimit
+        + ", logLevel=" + logLevel
+        + ", keepAliveEnabled=" + keepAliveEnabled
+        + ", keepAliveSec=" + keepAliveSec
+        + ", autoAdvanceEnabled=" + autoAdvanceEnabled
+        + ", autoAdvanceSec=" + autoAdvanceSec
+        + ", roleList=" + roleListFrom + ".." + roleListTo
+        + ", worldStatusPushHex=" + pushSummary
+        + "]";
+  }
+
+  @Override
+  public String toString() {
+    return maskedSummary();
+  }
+
+  private int[] servicePorts() {
+    return new int[] {worldStatusPort, gatewayPort, gamePort};
+  }
+
+  private static void validatePorts(int worldStatusPort, int gatewayPort, int gamePort) {
+    requireRange("port.worldstatus", worldStatusPort, 1, 65535);
+    requireRange("port.gateway", gatewayPort, 1, 65535);
+    requireRange("port.game", gamePort, 1, 65535);
+    if (worldStatusPort == gatewayPort
+        || worldStatusPort == gamePort
+        || gatewayPort == gamePort) {
+      throw new IllegalArgumentException(
+          "Ports must be distinct: worldStatusPort="
+              + worldStatusPort
+              + ", gatewayPort="
+              + gatewayPort
+              + ", gamePort="
+              + gamePort);
+    }
+  }
+
+  private static void requireRange(String name, int value, int min, int max) {
+    if (value < min || value > max) {
+      throw new IllegalArgumentException(
+          name + " must be between " + min + " and " + max + ", got " + value);
+    }
+  }
+
+  private static void validateRoleListRange(int from, int to) {
+    requireRange("game.rolelist.from", from, 1, 64);
+    requireRange("game.rolelist.to", to, 1, 64);
+    if (from > to) {
+      throw new IllegalArgumentException(
+          "game.rolelist.from (" + from + ") must be <= game.rolelist.to (" + to + ")");
+    }
+  }
+
+  private static void validateHostToken(String name, String value) {
+    if (value == null || value.isEmpty()) {
+      throw new IllegalArgumentException(name + " must not be blank");
+    }
+    for (int i = 0; i < value.length(); i++) {
+      char ch = value.charAt(i);
+      if (Character.isWhitespace(ch) || Character.isISOControl(ch)) {
+        throw new IllegalArgumentException(
+            name + " must not contain whitespace or control characters");
+      }
+    }
+  }
+
+  private static void validateHexPayload(String name, String hex) {
+    if (hex == null || hex.isEmpty()) {
+      return;
+    }
+    if ((hex.length() % 2) != 0) {
+      throw new IllegalArgumentException(name + " must have even length");
+    }
+    for (int i = 0; i < hex.length(); i++) {
+      if (!isHexDigit(hex.charAt(i))) {
+        throw new IllegalArgumentException(name + " must contain only hexadecimal characters");
+      }
+    }
+  }
+
+  private static boolean isHexDigit(char ch) {
+    return (ch >= '0' && ch <= '9')
+        || (ch >= 'a' && ch <= 'f')
+        || (ch >= 'A' && ch <= 'F');
+  }
+
   /** Check the configured resource root and temporarily reserve each local port before boot. */
   public void checkLocalEnvironment() throws java.io.IOException {
     if (!java.nio.file.Files.isRegularFile(
@@ -201,12 +319,7 @@ public record ServerConfig(
       throw new IllegalArgumentException(
           "Resource root does not contain Common/Database/DBList.xml: " + resourceRoot());
     }
-    java.util.Set<Integer> checkedPorts = new java.util.HashSet<>();
-    for (int port : new int[] {worldStatusPort(), gatewayPort(), gamePort()}) {
-      if (port < 1 || port > 65535 || !checkedPorts.add(port)) {
-        throw new IllegalArgumentException(
-            "Ports must be distinct and between 1 and 65535: " + port);
-      }
+    for (int port : servicePorts()) {
       try (java.net.ServerSocket socket = new java.net.ServerSocket()) {
         socket.setReuseAddress(false);
         socket.bind(new java.net.InetSocketAddress(bindAddress(), port));
