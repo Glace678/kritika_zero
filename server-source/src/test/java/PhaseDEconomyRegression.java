@@ -88,6 +88,7 @@ public final class PhaseDEconomyRegression {
       testMixedMailDoubleEntryConservation(db);
       testEscrowEnchantAndPityPreservation(db);
       testFallbackTradeTradabilityAndEscrowDia();
+      testFallbackAuthCooldownLockAndDisconnect();
       AuctionExpiryAndPriceRegression.wireStackAndUnifiedLimit();
       testTradeDisconnectAutoCancel(db);
       testTradeConcurrentInviteAntiOverwrite(db);
@@ -941,7 +942,12 @@ public final class PhaseDEconomyRegression {
             && P12SocialService.currentTrade(1).itemsB().contains(2001L), "legal items escrowed");
         dispatchFallback(db, alice, P12SocialService.OP_TRADE_PUT_GOLD, u32s(300, 200));
         dispatchFallback(db, bob, P12SocialService.OP_TRADE_PUT_GOLD, u32s(100, 40));
-        dispatchFallback(db, alice, P12SocialService.OP_TRADE_FIRST_CONFIRM, new byte[0]);
+        System.setProperty(TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP, "0");
+        try {
+          dispatchFallback(db, alice, P12SocialService.OP_TRADE_FIRST_CONFIRM, new byte[0]);
+        } finally {
+          System.clearProperty(TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP);
+        }
         String tradeId = P12SocialService.currentTrade(1).tradeId();
         check(scalar(db, "SELECT count(*) FROM p12_trade_escrow WHERE trade_id='" + tradeId
             + "' AND state='LOCKED' AND dia_a=200 AND dia_b=40") == 1L, "locked dia persisted");
@@ -976,6 +982,94 @@ public final class PhaseDEconomyRegression {
       }
     }
     testLegacyEscrowSchemaMigration(dir);
+  }
+
+  private static void testFallbackAuthCooldownLockAndDisconnect() throws Exception {
+    Path dir = Files.createTempDirectory("jfzr-phase-d-fallback-guard-");
+    try (Database db = new Database(dir.resolve("guard.db").toString(), SoloBalance.VANILLA)) {
+      try {
+        initSchema(db);
+        exec(db, "ALTER TABLE game_character ADD COLUMN updated_at TEXT");
+        Session alice = fallbackSession(1, "Alice");
+        Session bob = fallbackSession(2, "Bob");
+        var dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+        long goldA0 = gold(db, 1L);
+        long goldB0 = gold(db, 2L);
+
+        // 1. Non-participant OP_TRADE_FIRST_CONFIRM and OP_TRADE_CANCEL must be rejected without mutation.
+        dispatchFallback(db, alice, P12SocialService.OP_TRADE_BEGIN, RoleListBuilder.wstr("Bob"));
+        dispatchFallback(db, bob, P12SocialService.OP_TRADE_ANSWER, u32s(0));
+        dispatchFallback(db, alice, P12SocialService.OP_TRADE_PUT_GOLD, u32s(100, 0));
+        dispatchFallback(db, bob, P12SocialService.OP_TRADE_PUT_GOLD, u32s(50, 0));
+        String tradeId = P12SocialService.currentTrade(1).tradeId();
+
+        Class<?> settlementsClass = Class.forName("org.jfzr.feature.TradeSettlements");
+        Method confirmOrCancel = settlementsClass.getDeclaredMethod("handleTradeConfirmOrCancel",
+            P12WaveStateDao.class, String.class, String.class, int.class, int.class, boolean.class, Map.class);
+        confirmOrCancel.setAccessible(true);
+
+        Map<String, Object> evilConfirm = new HashMap<>();
+        confirmOrCancel.invoke(null, dao, "Carol", tradeId,
+            P12SocialService.OP_TRADE_FIRST_CONFIRM, 3, true, evilConfirm);
+        check(Integer.valueOf(1).equals(evilConfirm.get("Result")),
+            "third-party OP_TRADE_FIRST_CONFIRM rejected");
+        check("ESCROW".equals(P12SocialService.currentTrade(1).status()),
+            "third-party confirm did not lock trade");
+
+        Map<String, Object> evilCancel = new HashMap<>();
+        confirmOrCancel.invoke(null, dao, "Carol", tradeId,
+            P12SocialService.OP_TRADE_CANCEL, 3, true, evilCancel);
+        check(Integer.valueOf(1).equals(evilCancel.get("Result")),
+            "third-party OP_TRADE_CANCEL rejected");
+        check(P12SocialService.currentTrade(1) != null
+            && "ESCROW".equals(P12SocialService.currentTrade(1).status()),
+            "third-party cancel did not roll back trade");
+
+        // 2. Offer modification cooldown blocks immediate confirm, then allows confirm after cooldown.
+        System.setProperty(TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP, "150");
+        try {
+          dispatchFallback(db, alice, P12SocialService.OP_TRADE_PUT_GOLD, u32s(120, 0));
+          int earlyConfirm = dispatchResult(db, alice, P12SocialService.OP_TRADE_FIRST_CONFIRM, new byte[0]);
+          check(earlyConfirm == 1 && "ESCROW".equals(P12SocialService.currentTrade(1).status()),
+              "first confirm blocked during offer cooldown");
+          Thread.sleep(200L);
+          dispatchFallback(db, alice, P12SocialService.OP_TRADE_FIRST_CONFIRM, new byte[0]);
+          check("LOCKED".equals(P12SocialService.currentTrade(1).status()),
+              "first confirm succeeds after cooldown");
+        } finally {
+          System.clearProperty(TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP);
+        }
+
+        // 3. registerPartnerEscrow must reject LOCKED state and preserve LOCKED invariant.
+        check(!P12SocialService.registerPartnerEscrow(dao, 1, 2, 999L, Set.of(2001L)),
+            "registerPartnerEscrow rejected on LOCKED trade");
+        check("LOCKED".equals(P12SocialService.currentTrade(1).status())
+            && P12SocialService.currentTrade(1).partnerGold() == 50L,
+            "LOCKED trade state and partnerGold unchanged");
+        check(dispatchResult(db, bob, P12SocialService.OP_TRADE_SECOND_CONFIRM, new byte[0]) == 0,
+            "trade commits after cooldown and lock check");
+        check(gold(db, 1L) == goldA0 - 70L && gold(db, 2L) == goldB0 + 70L,
+            "fallback trade gold conserved");
+
+        // 4. onCharacterDisconnect releases TradeEscrowBook in-memory locks for both parties.
+        dispatchFallback(db, alice, P12SocialService.OP_TRADE_BEGIN, RoleListBuilder.wstr("Bob"));
+        dispatchFallback(db, bob, P12SocialService.OP_TRADE_ANSWER, u32s(0));
+        dispatchFallback(db, alice, P12SocialService.OP_TRADE_PUT_GOLD, u32s(80, 0));
+        check(P12SocialService.currentTrade(1) != null && P12SocialService.currentTrade(2) != null,
+            "both parties locked in fallback escrow before disconnect");
+        P12SocialService.onCharacterDisconnect(db, 1L);
+        check(P12SocialService.currentTrade(1) == null && P12SocialService.currentTrade(2) == null,
+            "disconnect released TradeEscrowBook lock for both parties");
+        dispatchFallback(db, alice, P12SocialService.OP_TRADE_BEGIN, RoleListBuilder.wstr("Carol"));
+        check(P12SocialService.currentTrade(1) != null
+            && "Carol".equals(P12SocialService.currentTrade(1).targetName()),
+            "reconnected player can immediately start a new fallback trade");
+        dispatchFallback(db, alice, P12SocialService.OP_TRADE_CANCEL, new byte[0]);
+        check(P12SocialService.currentTrade(1) == null, "cleanup fallback trade cancelled");
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(db);
+      }
+    }
   }
 
   private static void testLegacyEscrowSchemaMigration(Path dir) throws Exception {

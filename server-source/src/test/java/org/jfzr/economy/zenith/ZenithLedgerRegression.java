@@ -60,9 +60,10 @@ public final class ZenithLedgerRegression {
       ordinaryMail(fx);
       immutable(fx);
       fx.audit();
+      int metadataChecks = fallbackMetadataMigration();
       int hardeningChecks = P12ShopHardeningRegression.verifyAll();
       System.out.printf("{\"assertions\":%d,\"journalRows\":%d,\"source\":\"isolated_p9_p12\"}%n",
-          fx.checks() + hardeningChecks, fx.value(JOURNAL));
+          fx.checks() + metadataChecks + hardeningChecks, fx.value(JOURNAL));
     }
   }
 
@@ -196,7 +197,12 @@ public final class ZenithLedgerRegression {
     fx.dispatch(fx.bob, 0x7FAB, ints(1, 1, 0, 2));
     fx.dispatch(fx.alice, 0x410E, ints(90, 100));
     fx.dispatch(fx.bob, 0x410E, ints(40, 20));
-    fx.dispatch(fx.alice, 0xD57C, ints());
+    System.setProperty(org.jfzr.economy.TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP, "0");
+    try {
+      fx.dispatch(fx.alice, 0xD57C, ints());
+    } finally {
+      System.clearProperty(org.jfzr.economy.TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP);
+    }
     var before = P12SocialService.currentTrade(1);
     fx.check(fx.value("SELECT count(*) FROM p12_trade_escrow WHERE trade_id=? AND state='LOCKED' "
         + "AND dia_a=100 AND dia_b=20", before.tradeId()) == 1, "locked dia persisted");
@@ -230,6 +236,96 @@ public final class ZenithLedgerRegression {
     fx.wallet(1, 999950, 9919);
     fx.wallet(2, 1000050, 10075);
     fx.check(fx.value(JOURNAL) == 26, "no ledger drift");
+  }
+
+  private static int fallbackMetadataMigration() throws Exception {
+    try (var fx = new LedgerFixture()) {
+      fx.exec("""
+          CREATE TABLE IF NOT EXISTS character_item_enchants (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL,
+            inventory_id INTEGER NOT NULL, slot_index INTEGER NOT NULL,
+            enchant_id TEXT NOT NULL, scroll_item_id TEXT NOT NULL,
+            applied_at INTEGER NOT NULL, UNIQUE(inventory_id, slot_index))
+          """);
+      fx.exec("""
+          CREATE TABLE IF NOT EXISTS p12_item_jewel_sockets (
+            character_id INTEGER NOT NULL, item_row_id INTEGER NOT NULL,
+            socket_count INTEGER NOT NULL DEFAULT 0, primary_socket_shape_id TEXT NOT NULL DEFAULT '',
+            secondary_socket_shape_id TEXT NOT NULL DEFAULT '', primary_jewel_id TEXT NOT NULL DEFAULT '',
+            secondary_jewel_id TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL,
+            PRIMARY KEY (character_id, item_row_id))
+          """);
+      fx.exec("""
+          CREATE TABLE IF NOT EXISTS p12_item_star_engrave (
+            character_id INTEGER NOT NULL, item_row_id INTEGER NOT NULL,
+            star_level INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL,
+            PRIMARY KEY (character_id, item_row_id))
+          """);
+      fx.exec("""
+          CREATE TABLE IF NOT EXISTS p12_item_star_engrave_pieces (
+            character_id INTEGER NOT NULL, item_row_id INTEGER NOT NULL,
+            piece_slot INTEGER NOT NULL, active INTEGER NOT NULL DEFAULT 0,
+            attempt_count INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL,
+            PRIMARY KEY (character_id, item_row_id, piece_slot))
+          """);
+      fx.exec("""
+          CREATE TABLE IF NOT EXISTS p12_base_status_state (
+            character_id INTEGER NOT NULL, instance_id INTEGER NOT NULL,
+            base_status_id TEXT NOT NULL, current_value REAL NOT NULL DEFAULT 0,
+            increase_steps INTEGER NOT NULL DEFAULT 0, override_count INTEGER NOT NULL DEFAULT 0,
+            block_expiration_ms INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL,
+            PRIMARY KEY (character_id, instance_id))
+          """);
+      long gearRow = fx.insert(1, 5, 2, 9201L, 3, 1);
+      fx.exec("INSERT INTO solo_enhance_blessing(instance_id,character_id,misses) VALUES (?,1,4)", gearRow);
+      fx.exec("INSERT INTO character_item_enchants(character_id,inventory_id,slot_index,enchant_id,scroll_item_id,applied_at) "
+          + "VALUES (1,?,0,'ENCH_ATK_1','SCROLL_1',1000)", gearRow);
+      fx.exec("INSERT INTO p12_item_jewel_sockets(character_id,item_row_id,socket_count,primary_socket_shape_id,"
+          + "secondary_socket_shape_id,primary_jewel_id,secondary_jewel_id,updated_at) "
+          + "VALUES (1,?,2,'CIRCLE','STAR','J_RED','J_BLUE',1000)", gearRow);
+      fx.exec("INSERT INTO p12_item_star_engrave(character_id,item_row_id,star_level,updated_at) VALUES (1,?,5,1000)",
+          gearRow);
+      fx.exec("INSERT INTO p12_item_star_engrave_pieces(character_id,item_row_id,piece_slot,active,attempt_count,updated_at) "
+          + "VALUES (1,?,0,1,3,1000),(1,?,1,1,2,1000)", gearRow, gearRow);
+      fx.exec("INSERT INTO p12_base_status_state(character_id,instance_id,base_status_id,current_value,"
+          + "increase_steps,override_count,block_expiration_ms,updated_at) VALUES (1,?,'ATK_BASE',125.5,3,1,0,1000)",
+          gearRow);
+      long goldA0 = fx.value("SELECT gold FROM game_character WHERE id=1");
+      long goldB0 = fx.value("SELECT gold FROM game_character WHERE id=2");
+      long invCount0 = fx.value("SELECT count(*) FROM character_inventory");
+      fx.dispatch(fx.alice, 0xFDC8, RoleListBuilder.wstr("LedgerBob"));
+      fx.dispatch(fx.bob, 0xA631, ints(0));
+      fx.dispatch(fx.alice, 0x7FAB, ints(0, 5, 2, 1));
+      fx.dispatch(fx.bob, 0x410E, ints(250, 0));
+      System.setProperty(org.jfzr.economy.TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP, "0");
+      try {
+        fx.dispatch(fx.alice, 0xD57C, ints());
+      } finally {
+        System.clearProperty(org.jfzr.economy.TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP);
+      }
+      fx.check(fx.result(fx.bob, 0x5005, ints()) == 0, "fallback metadata trade committed");
+      fx.check(fx.value("SELECT character_id FROM character_inventory WHERE id=?", gearRow) == 2L,
+          "gear row moved to buyer");
+      fx.check(fx.value("SELECT count(*) FROM character_inventory") == invCount0, "inventory count conserved");
+      fx.check(fx.value("SELECT gold FROM game_character WHERE id=1") == goldA0 + 250L
+          && fx.value("SELECT gold FROM game_character WHERE id=2") == goldB0 - 250L, "gold conserved");
+      String[][] checks = {
+          {"solo_enhance_blessing", "instance_id", "1"},
+          {"character_item_enchants", "inventory_id", "1"},
+          {"p12_item_jewel_sockets", "item_row_id", "1"},
+          {"p12_item_star_engrave", "item_row_id", "1"},
+          {"p12_item_star_engrave_pieces", "item_row_id", "2"},
+          {"p12_base_status_state", "instance_id", "1"},
+      };
+      for (String[] c : checks) {
+        long buyerRows = fx.value("SELECT count(*) FROM " + c[0] + " WHERE " + c[1] + "=? AND character_id=2", gearRow);
+        long sellerRows = fx.value("SELECT count(*) FROM " + c[0] + " WHERE " + c[1] + "=? AND character_id=1", gearRow);
+        fx.check(buyerRows == Long.parseLong(c[2]) && sellerRows == 0L,
+            "metadata migrated for " + c[0] + " buyer=" + buyerRows + " seller=" + sellerRows);
+      }
+      fx.audit();
+      return fx.checks();
+    }
   }
 
   private static void fallbackTradabilityAndDiaLedger(LedgerFixture fx) throws Exception {

@@ -535,8 +535,13 @@ public final class P12DeepeningRegression {
         database, alice, new Packet(P12SocialService.OP_TRADE_PUT_GOLD, aliceGold), sink::add);
     P12WaveRouter.dispatch(
         database, bob, new Packet(P12SocialService.OP_TRADE_PUT_GOLD, bobGold), sink::add);
-    P12WaveRouter.dispatch(
-        database, alice, new Packet(P12SocialService.OP_TRADE_FIRST_CONFIRM, new byte[0]), sink::add);
+    System.setProperty(org.jfzr.economy.TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP, "0");
+    try {
+      P12WaveRouter.dispatch(
+          database, alice, new Packet(P12SocialService.OP_TRADE_FIRST_CONFIRM, new byte[0]), sink::add);
+    } finally {
+      System.clearProperty(org.jfzr.economy.TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP);
+    }
     sink.clear();
     P12WaveRouter.dispatch(
         database, bob, new Packet(P12SocialService.OP_TRADE_SECOND_CONFIRM, new byte[0]), sink::add);
@@ -567,8 +572,13 @@ public final class P12DeepeningRegression {
     byte[] tooMuchGold = new PacketWriter().u32(999999).u32(0).toByteArray();
     P12WaveRouter.dispatch(
         database, alice, new Packet(P12SocialService.OP_TRADE_PUT_GOLD, tooMuchGold), sink::add);
-    P12WaveRouter.dispatch(
-        database, alice, new Packet(P12SocialService.OP_TRADE_FIRST_CONFIRM, new byte[0]), sink::add);
+    System.setProperty(org.jfzr.economy.TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP, "0");
+    try {
+      P12WaveRouter.dispatch(
+          database, alice, new Packet(P12SocialService.OP_TRADE_FIRST_CONFIRM, new byte[0]), sink::add);
+    } finally {
+      System.clearProperty(org.jfzr.economy.TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP);
+    }
     sink.clear();
     P12WaveRouter.dispatch(
         database, bob, new Packet(P12SocialService.OP_TRADE_SECOND_CONFIRM, new byte[0]), sink::add);
@@ -812,8 +822,13 @@ public final class P12DeepeningRegression {
           fullDb, fullA, new Packet(P12SocialService.OP_TRADE_PUT_ITEM, tab0Slot0), p -> {});
       P12WaveRouter.dispatch(
           fullDb, fullB, new Packet(P12SocialService.OP_TRADE_PUT_ITEM, tab0Slot0), p -> {});
-      P12WaveRouter.dispatch(
-          fullDb, fullA, new Packet(P12SocialService.OP_TRADE_FIRST_CONFIRM, new byte[0]), p -> {});
+      System.setProperty(org.jfzr.economy.TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP, "0");
+      try {
+        P12WaveRouter.dispatch(
+            fullDb, fullA, new Packet(P12SocialService.OP_TRADE_FIRST_CONFIRM, new byte[0]), p -> {});
+      } finally {
+        System.clearProperty(org.jfzr.economy.TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP);
+      }
       P12WaveRouter.dispatch(
           fullDb, fullB, new Packet(P12SocialService.OP_TRADE_SECOND_CONFIRM, new byte[0]), sink::add);
       int commitRes =

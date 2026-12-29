@@ -19,6 +19,7 @@ final class TradeEscrowBook {
   static final ConcurrentHashMap<String, String> PENDING_BY_TARGET =
       new ConcurrentHashMap<>();
   static final ConcurrentHashMap<String, Integer> FIRST_APPROVER = new ConcurrentHashMap<>();
+  static final ConcurrentHashMap<String, Long> OFFER_UPDATED_MS = new ConcurrentHashMap<>();
   static final ConcurrentHashMap<String, ConcurrentHashMap<Long, Integer>> QUANTITIES =
       new ConcurrentHashMap<>();
 
@@ -38,11 +39,16 @@ final class TradeEscrowBook {
     Set<Long> copyB = Set.copyOf(partnerItems);
     TradeEscrowState[] accepted = new TradeEscrowState[1];
     TRADES_BY_ID.computeIfPresent(tradeId, (id, existing) -> {
+      if ("LOCKED".equals(existing.status()) || "COMMITTED".equals(existing.status())) {
+        return existing;
+      }
       for (Long uid : copyB) {
         if (existing.itemsA().contains(uid)) {
           return existing;
         }
       }
+      FIRST_APPROVER.remove(id);
+      OFFER_UPDATED_MS.put(id, System.currentTimeMillis());
       TradeEscrowState updated = new TradeEscrowState(existing.tradeId(), existing.initiatorId(),
           partnerId, existing.targetName(), existing.gold(), existing.dia(), partnerGold,
           existing.partnerDia(), existing.itemsA(), copyB, "ESCROW");
@@ -71,6 +77,7 @@ final class TradeEscrowBook {
 
   static void removeTradeIndex(TradeEscrowState escrow) {
     FIRST_APPROVER.remove(escrow.tradeId());
+    OFFER_UPDATED_MS.remove(escrow.tradeId());
     QUANTITIES.remove(escrow.tradeId());
     if (escrow.initiatorId() > 0) {
       CHAR_TO_TRADE.remove(escrow.initiatorId(), escrow.tradeId());
@@ -86,6 +93,37 @@ final class TradeEscrowBook {
   static void removeTrade(TradeEscrowState escrow) {
     TRADES_BY_ID.remove(escrow.tradeId(), escrow);
     removeTradeIndex(escrow);
+  }
+
+  static boolean cancelInMemoryForCharacter(long characterId) {
+    if (characterId <= 0L || characterId > Integer.MAX_VALUE) {
+      return false;
+    }
+    int charId = (int) characterId;
+    boolean[] cancelled = new boolean[1];
+    String directId = CHAR_TO_TRADE.get(charId);
+    if (directId != null) {
+      cancelInMemoryTrade(directId, charId, cancelled);
+    }
+    for (String tradeId : TRADES_BY_ID.keySet()) {
+      cancelInMemoryTrade(tradeId, charId, cancelled);
+    }
+    CHAR_TO_TRADE.remove(charId);
+    return cancelled[0];
+  }
+
+  private static void cancelInMemoryTrade(String tradeId, int charId, boolean[] cancelled) {
+    TRADES_BY_ID.computeIfPresent(tradeId, (id, existing) -> {
+      if (existing.initiatorId() != charId && existing.partnerId() != charId) {
+        return existing;
+      }
+      if ("COMMITTED".equals(existing.status()) || "ROLLED_BACK".equals(existing.status())) {
+        return existing;
+      }
+      removeTradeIndex(existing);
+      cancelled[0] = true;
+      return null;
+    });
   }
 
   static int resolvePartyId(int characterId, String actorName) {
@@ -148,6 +186,9 @@ final class TradeEscrowBook {
   }
 
   static void persistEscrow(P12WaveStateDao stateDao, TradeEscrowState escrow) {
+    if ("ESCROW".equals(escrow.status())) {
+      OFFER_UPDATED_MS.put(escrow.tradeId(), System.currentTimeMillis());
+    }
     stateDao.upsertTradeEscrow(escrow.tradeId(), escrow.initiatorId(), escrow.partnerId(),
         escrow.gold(), escrow.partnerGold(), escrow.dia(), escrow.partnerDia(),
         joinUids(escrow.itemsA()), joinUids(escrow.itemsB()), escrow.status());
