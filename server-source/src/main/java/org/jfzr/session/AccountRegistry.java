@@ -37,7 +37,7 @@ public final class AccountRegistry {
         Math.max(
             1,
             Math.min(
-                Math.max(1, bound - 1), Integer.getInteger("jfzr.gateway.pendingPerAccount", 8)));
+                Math.max(1, bound - 1), Integer.getInteger("jfzr.gateway.pendingPerAccount", 1)));
   }
 
   private void expire(long now) {
@@ -57,6 +57,19 @@ public final class AccountRegistry {
     outstanding.computeIfPresent(account, (key, n) -> n <= 1 ? null : n - 1);
   }
 
+  private boolean evictOldest(String account) {
+    var it = awaiting.entrySet().iterator();
+    while (it.hasNext()) {
+      var entry = it.next();
+      if (entry.getValue().account().equals(account)) {
+        it.remove();
+        release(account);
+        return true;
+      }
+    }
+    return false;
+  }
+
   public synchronized String issue(String channel, String account) {
     if (channel == null || channel.isBlank() || account == null || account.isBlank()) {
       throw new IllegalStateException("Cannot transfer an unauthenticated session");
@@ -64,12 +77,14 @@ public final class AccountRegistry {
 
     long now = clock.getAsLong();
     expire(now);
-    if (awaiting.size() >= maxPending) {
-      throw new IllegalStateException("Too many pending channel transfers");
+    while (outstanding.getOrDefault(account, 0) >= perAccount) {
+      if (!evictOldest(account)) {
+        break;
+      }
     }
 
-    if (outstanding.getOrDefault(account, 0) >= perAccount) {
-      throw new IllegalStateException("Account already has pending channel transfers");
+    if (awaiting.size() >= maxPending) {
+      throw new IllegalStateException("Too many pending channel transfers");
     }
 
     String token = UUID.randomUUID().toString();

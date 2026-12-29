@@ -124,6 +124,16 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
       if (rejectSuspendedSwitch(clientSession)) {
         return;
       }
+      Session previous = this.ctx.sessions().claimAccountOwnership(clientSession);
+      if (previous != null) {
+        previous.revoke();
+        closeChannelQuietly(previous);
+        log.info(
+            "[Game] 账号顶号踢旧 account={} newSession={} previousSession={}",
+            clientSession.account(),
+            clientSession.id(),
+            previous.id());
+      }
       this.ctx.observeReturneeLogin(clientSession);
     } else if (packet.opcode() == OP_SWITCH_CHANNEL) {
       closeChannelQuietly(clientSession);
@@ -287,9 +297,12 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
 
   @Override
   public void onDisconnect(Session session) {
+    boolean owned = this.ctx.sessions().releaseAccountOwnership(session);
     StageWarpPresence.forget(session);
-    this.partyService.onDisconnect(session);
-    SessionGatewayRouter.onDisconnect(this, session);
+    if (owned) {
+      this.partyService.onDisconnect(session);
+    }
+    SessionGatewayRouter.onDisconnect(this, session, owned);
   }
 
   static record EntryRoute(String stage, String sector, boolean village) {}

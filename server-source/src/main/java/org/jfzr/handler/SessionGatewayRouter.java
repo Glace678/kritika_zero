@@ -312,7 +312,7 @@ final class SessionGatewayRouter {
     game.ctx.sendPacket(clientSession, new StageBusinessFrames(game.ctx).clock());
   }
 
-  static void onDisconnect(GameHandler game, Session clientSession) {
+  static void onDisconnect(GameHandler game, Session clientSession, boolean persistSharedState) {
     if (clientSession == null) {
       log.info("[Game] 断开 {}", (Object) null);
       return;
@@ -325,7 +325,7 @@ final class SessionGatewayRouter {
     }
     clientSession.leaveStageRoom();
     log.info("[Game] \u65ad\u5f00 {}", clientSession);
-    if (clientSession.characterId() <= 0) {
+    if (!persistSharedState || clientSession.characterId() <= 0) {
       return;
     }
     try {

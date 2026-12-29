@@ -151,6 +151,9 @@ final class RoleSelection {
     if (rejectSuspendedCharacter(game, clientSession, currentCharacter)) {
       return;
     }
+    if (rejectStaleOwner(game, clientSession)) {
+      return;
+    }
 
     clientSession.selectCharacter(currentCharacter);
     long observedOwner = currentCharacter.accountId();
@@ -190,6 +193,21 @@ final class RoleSelection {
         currentCharacter.id(),
         activeBan.get("id"),
         activeBan.get("reason"));
+    if (clientSession.channel() != null) {
+      clientSession.channel().close();
+    }
+    return true;
+  }
+
+  private static boolean rejectStaleOwner(GameHandler game, Session clientSession) {
+    if (!clientSession.isRevoked() && game.ctx.sessions().isActiveAccountOwner(clientSession)) {
+      return false;
+    }
+    log.warn(
+        "[Game] 忽略非活跃所有权会话选角 account={} session={} revoked={}",
+        clientSession.account(),
+        clientSession.id(),
+        clientSession.isRevoked());
     if (clientSession.channel() != null) {
       clientSession.channel().close();
     }

@@ -15,6 +15,7 @@ import org.slf4j.LoggerFactory;
 public final class SessionManager {
   private static final Logger log = LoggerFactory.getLogger(SessionManager.class);
   private final Map<String, Session> sessions = new ConcurrentHashMap<>();
+  private final ConcurrentHashMap<String, Session> activeGameByAccount = new ConcurrentHashMap<>();
   private final AtomicLong sequence = new AtomicLong();
 
   private final int maxSceneSerial;
@@ -69,8 +70,33 @@ public final class SessionManager {
         this.sessions.size());
   }
 
+  public Session claimAccountOwnership(Session incoming) {
+    if (incoming == null || incoming.stage() != Stage.GAME || incoming.account().isBlank()) {
+      return null;
+    }
+    Session previous = this.activeGameByAccount.put(incoming.account(), incoming);
+    return previous != null && previous != incoming ? previous : null;
+  }
+
+  public boolean isActiveAccountOwner(Session session) {
+    if (session == null || session.account().isBlank()) {
+      return false;
+    }
+    return this.activeGameByAccount.get(session.account()) == session;
+  }
+
+  public boolean releaseAccountOwnership(Session closing) {
+    if (closing == null || closing.account().isBlank()) {
+      return false;
+    }
+    return this.activeGameByAccount.remove(closing.account(), closing);
+  }
+
   public void remove(Session clientSession) {
     this.sessions.remove(clientSession.id());
+    if (!clientSession.account().isBlank()) {
+      this.activeGameByAccount.remove(clientSession.account(), clientSession);
+    }
     log.info(
         "\u8fde\u63a5\u5173\u95ed {} {} (\u5269\u4f59 {} \u6761)",
         new Object[] {clientSession, clientSession.stats(), this.sessions.size()});
