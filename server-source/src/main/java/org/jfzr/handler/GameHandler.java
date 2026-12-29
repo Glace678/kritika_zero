@@ -287,6 +287,12 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
     if (target == null || target.preparation() == Preparation.ISOLATED) {
       return;
     }
+    dispatchTarget(session, packet, target, solo);
+  }
+
+  void dispatchTarget(
+      Session session, Packet packet, Target<GameHandler> target, boolean solo) {
+    int op = packet.opcode();
     try {
       if (target.preparation() != Preparation.IMMEDIATE) {
         TownServiceRouter.notePosition(this, session, packet);
@@ -298,18 +304,25 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
         SessionPreparation.prepareSession(this, session, packet);
       }
       target.action().run(this, session, packet);
-    } catch (RuntimeException failure) {
-      if (target.preparation() != Preparation.SESSION) {
-        throw failure;
-      }
-      logRouteFailure(packet, target, failure);
     } catch (Exception failure) {
-      logRouteFailure(packet, target, failure);
+      logRouteFailure(session, packet, target, failure);
+      if (session.isRevoked()) {
+        closeChannelQuietly(session);
+      }
     }
   }
 
-  private void logRouteFailure(Packet packet, Target<GameHandler> target, Exception failure) {
-    log.error("[Game] route={} op={} size={}", target.name(), packet.opcodeHex(), packet.bodyLength(), failure);
+  private void logRouteFailure(
+      Session session, Packet packet, Target<GameHandler> target, Exception failure) {
+    log.error(
+        "[Game] route={} prep={} op={} session={} account={} size={}",
+        target.name(),
+        target.preparation(),
+        packet.opcodeHex(),
+        session.id(),
+        session.account(),
+        packet.bodyLength(),
+        failure);
   }
 
   @Override

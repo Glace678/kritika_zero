@@ -10,6 +10,8 @@ import org.jfzr.gateway.RequestGroup;
 import org.jfzr.gateway.UnifiedOpcodeDispatcher.Scope;
 import org.jfzr.protocol.*;
 import org.jfzr.session.Session;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Routes binary-verified native local economy, disassembly, reidentify, repair, mail and bank
@@ -32,7 +34,9 @@ public final class EconomyPacketRouter {
     throw new IllegalArgumentException("Unexpected trailer");
   }
 
+  private static final Logger log = LoggerFactory.getLogger(EconomyPacketRouter.class);
   private static final String REJECT = "本地交易未执行，请检查物品、条件及背包空间。";
+  private static final String TRANSIENT_FAILURE = "本地交易暂时失败，请稍后重试。";
 
   private static final class Local {
     private static final RequestGroup.Compatibility INDEX = new RequestGroup.Compatibility();
@@ -81,23 +85,36 @@ public final class EconomyPacketRouter {
         | ArithmeticException
         | RewardInventory.Full invalid) {
       if (clientSession.characterId() > 0) {
-        if (op == 0x6F6B) {
-          ctx.sendPacket(
-              clientSession,
-              Phase8EconomyCodec.disassemblyResult(
-                  1, java.util.List.of(), java.util.List.of(), 0, java.util.List.of()));
-        } else if (op == 0xCA0C) {
-          ctx.sendPacket(clientSession, Phase8EconomyCodec.reassignOptionResult(1));
-        } else if (op == 0xDAFF) {
-          ctx.sendPacket(clientSession, Phase8EconomyCodec.reidentifyResult(1, 0, null, 0));
-        } else {
-          ctx.sendPacket(clientSession, new Packet(3695, RoleListBuilder.wstr(REJECT)));
-        }
+        sendFailureReply(ctx, clientSession, op, REJECT);
       }
     } catch (Exception failure) {
-      throw new IllegalStateException("Local town transaction failed", failure);
+      log.error(
+          "[Economy] local town transaction failed op=0x{} session={} char={}",
+          Integer.toHexString(op).toUpperCase(),
+          clientSession.id(),
+          clientSession.characterId(),
+          failure);
+      if (clientSession.characterId() > 0) {
+        sendFailureReply(ctx, clientSession, op, TRANSIENT_FAILURE);
+      }
     }
     return true;
+  }
+
+  private static void sendFailureReply(
+      GameContext ctx, Session clientSession, int op, String fallbackMessage) {
+    if (op == 0x6F6B) {
+      ctx.sendPacket(
+          clientSession,
+          Phase8EconomyCodec.disassemblyResult(
+              1, java.util.List.of(), java.util.List.of(), 0, java.util.List.of()));
+    } else if (op == 0xCA0C) {
+      ctx.sendPacket(clientSession, Phase8EconomyCodec.reassignOptionResult(1));
+    } else if (op == 0xDAFF) {
+      ctx.sendPacket(clientSession, Phase8EconomyCodec.reidentifyResult(1, 0, null, 0));
+    } else {
+      ctx.sendPacket(clientSession, new Packet(3695, RoleListBuilder.wstr(fallbackMessage)));
+    }
   }
 
   private static void dispatch(
