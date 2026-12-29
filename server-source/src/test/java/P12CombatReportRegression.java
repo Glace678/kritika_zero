@@ -17,14 +17,20 @@ import org.jfzr.combat.ToughnessEngine;
 import org.jfzr.data.Database;
 import org.jfzr.fairplay.FairPlayBanStore;
 import org.jfzr.fairplay.CombatConsistencyValidator;
+import org.jfzr.fairplay.EconomyAndProtocolValidator;
 import org.jfzr.fairplay.FairPlayReportBridge;
 import org.jfzr.fairplay.FairPlayRiskRegistry;
 import org.jfzr.fairplay.SessionObservations;
 import org.jfzr.fairplay.Signal;
+import org.jfzr.fairplay.telemetry.MotionFilter;
+import org.jfzr.fairplay.telemetry.ObservationStream;
+import org.jfzr.fairplay.telemetry.ReviewFamily;
+import org.jfzr.fairplay.telemetry.SplitCalibration;
 import org.jfzr.feature.P12CombatReports;
 import org.jfzr.gateway.UnifiedOpcodeDispatcher;
 import org.jfzr.handler.CombatActionRouter;
 import org.jfzr.handler.GameHandler;
+import org.jfzr.physics.Vec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.StageCombatState;
 import org.jfzr.session.Session;
@@ -771,6 +777,145 @@ public final class P12CombatReportRegression {
         "latestAcceptedPosition rejects negative age");
   }
 
+  private static void verifyTelemetryBudgetAndEconomyProtocolHooks() throws Exception {
+    // 1. ObservationStream duplicate/zero-delta/reversed frames must not consume HORIZON budget
+    SplitCalibration.Trainer trainer = new SplitCalibration.Trainer("warrior");
+    for (int i = 0; i < SplitCalibration.SIZE; i++) {
+      double u = (i + 1.0) / (SplitCalibration.SIZE + 1.0);
+      trainer.add(new SplitCalibration.Reading(u * 10.0, 0.05 + u, u * 500.0, u * 100.0));
+    }
+    SplitCalibration calibration = trainer.freeze();
+    MotionFilter.Dynamics dynamics = new MotionFilter.Dynamics(32.0, 0.002, 1.0);
+    ObservationStream stream =
+        new ObservationStream(calibration, dynamics, Vec.ZERO, Vec.ZERO, 0L);
+
+    MotionFilter.Frame first =
+        new MotionFilter.Frame(1L, 16_666_667L, 176_666_667L, 20.0, Vec.ZERO, Vec.ZERO);
+    ObservationStream.Window window = new ObservationStream.Window(0.05, 100.0, 10.0);
+    check(stream.add(first, window).isPresent(), "first valid telemetry frame accepted");
+    check(stream.monitor().observations() == 1, "first frame sets observations=1");
+
+    for (int i = 0; i < 100; i++) {
+      check(stream.add(first, window).isEmpty(), "duplicate frame rejected by filter");
+    }
+    check(
+        stream.monitor().observations() == 1,
+        "100 duplicate sequence frames must not increment observations");
+    check(stream.droppedFrames() == 100L, "100 duplicate frames counted in droppedFrames");
+
+    // Zero interval & reversed timestamp frames must also not increment observations
+    MotionFilter.Frame zeroDelta =
+        new MotionFilter.Frame(2L, 16_666_667L, 180_000_000L, 20.0, Vec.ZERO, Vec.ZERO);
+    MotionFilter.Frame reversedTime =
+        new MotionFilter.Frame(3L, 10_000_000L, 185_000_000L, 20.0, Vec.ZERO, Vec.ZERO);
+    check(stream.add(zeroDelta, window).isEmpty(), "zero-delta frame ignored");
+    check(stream.add(reversedTime, window).isEmpty(), "reversed-time frame ignored");
+    check(stream.monitor().observations() == 1, "observations stays 1 after invalid frames");
+    check(stream.droppedFrames() == 102L, "droppedFrames tracks all ignored frames");
+
+    // 2. MotionFilter constructor rejects null, NaN, Infinity, and extreme initial velocity
+    boolean nullOriginRejected = false;
+    try {
+      new MotionFilter(dynamics, null, Vec.ZERO, 0L);
+    } catch (IllegalArgumentException expected) {
+      nullOriginRejected = true;
+    }
+    check(nullOriginRejected, "MotionFilter null origin throws IllegalArgumentException");
+
+    boolean nullVelRejected = false;
+    try {
+      new MotionFilter(dynamics, Vec.ZERO, null, 0L);
+    } catch (IllegalArgumentException expected) {
+      nullVelRejected = true;
+    }
+    check(nullVelRejected, "MotionFilter null velocity throws IllegalArgumentException");
+
+    boolean nanRejected = false;
+    try {
+      new MotionFilter(dynamics, new Vec(Double.NaN, 0, 0), Vec.ZERO, 0L);
+    } catch (IllegalArgumentException expected) {
+      nanRejected = true;
+    }
+    check(nanRejected, "MotionFilter NaN origin throws IllegalArgumentException");
+
+    boolean overspeedRejected = false;
+    try {
+      new MotionFilter(dynamics, Vec.ZERO, new Vec(1e7, 0, 0), 0L);
+    } catch (IllegalArgumentException expected) {
+      overspeedRejected = true;
+    }
+    check(overspeedRejected, "MotionFilter extreme initial velocity throws IllegalArgumentException");
+
+    // 3. FairPlayReportBridge economy/protocol/telemetry read-only hooks
+    Path dir = Files.createTempDirectory("p12-fairplay-econ-");
+    Path dbPath = dir.resolve("econ-hooks.sqlite");
+    Session session = new Session("p12-econ-session", null, null);
+    session.characterId(303);
+    session.account("econ_tester");
+    try (Database db = new Database(dbPath.toString())) {
+      FairPlayReportBridge.clear(session);
+      try (var conn = db.open();
+          var st = conn.createStatement()) {
+        st.execute(
+            "CREATE TABLE IF NOT EXISTS character_inventory ("
+                + "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                + "character_id INTEGER NOT NULL, "
+                + "item_serial INTEGER NOT NULL, "
+                + "item_serial_hi INTEGER NOT NULL)");
+        st.execute(
+            "INSERT INTO character_inventory(character_id, item_serial, item_serial_hi) "
+                + "VALUES (303, 424242, 7), (303, 424242, 7)");
+      }
+
+      // Protocol spam -> RATE signal in FairPlayRiskRegistry + SessionObservations
+      Signal spamSignal = Signal.OK;
+      for (int i = 1; i <= 85; i++) {
+        spamSignal =
+            FairPlayReportBridge.checkProtocolMessage(
+                db,
+                session,
+                1000L,
+                i,
+                EconomyAndProtocolValidator.Scene.TOWN,
+                EconomyAndProtocolValidator.Scene.ANY,
+                12L,
+                480L);
+      }
+      check(spamSignal.kind() == Signal.Kind.RATE, "protocol flood triggers RATE signal");
+      check(hasCategory(db, Signal.Kind.RATE), "RATE signal recorded in SessionObservations");
+      check(FairPlayRiskRegistry.size(db) >= 1, "RATE signal routed into FairPlayRiskRegistry");
+
+      // Inventory duplicate OID -> DUPLICATE_OID signal, read-only (2 rows preserved)
+      var collisions = FairPlayReportBridge.auditInventorySnapshot(db, session);
+      check(collisions.size() == 1, "auditInventorySnapshot detects 1 duplicate OID collision");
+      check(
+          collisions.getFirst().signal().kind() == Signal.Kind.DUPLICATE_OID,
+          "duplicate OID produces DUPLICATE_OID signal");
+      check(
+          hasCategory(db, Signal.Kind.DUPLICATE_OID),
+          "DUPLICATE_OID recorded in SessionObservations");
+      try (var conn = db.open();
+          var st = conn.createStatement();
+          var rs = st.executeQuery("SELECT COUNT(*) FROM character_inventory")) {
+        check(rs.next() && rs.getInt(1) == 2, "inventory audit is strictly read-only");
+      }
+
+      // Currency mismatch -> CURRENCY signal
+      Signal badCurrency =
+          FairPlayReportBridge.auditCurrencyDelta(
+              db, session, 2000L, EconomyAndProtocolValidator.Source.SHOP, 100L, 50L, 999L);
+      check(badCurrency.kind() == Signal.Kind.CURRENCY, "currency mismatch triggers CURRENCY");
+
+      // Telemetry sampling + reviewActiveTelemetry bridge
+      var sample = FairPlayReportBridge.recordTelemetrySample(session, first, window);
+      check(sample.isPresent(), "bridge telemetry sample accepted");
+      ReviewFamily.Report report = FairPlayReportBridge.reviewActiveTelemetry();
+      check(report.streams() >= 1, "reviewActiveTelemetry covers active sampled stream");
+    } finally {
+      FairPlayReportBridge.clear(session);
+    }
+  }
+
   public static void main(String[] arguments) throws Exception {
     check(P12CombatReports.supports(18750), "supports damage");
     check(P12CombatReports.supports(12148), "supports change hp results");
@@ -811,6 +956,7 @@ public final class P12CombatReportRegression {
     verifyEncounterGeometryRejectsInvalidAndRebirth();
     verifyEncounterGeometryLegitMovementAndTeleport();
     verifyRebirthGateFlightPhysicsAndClockJitter();
+    verifyTelemetryBudgetAndEconomyProtocolHooks();
 
     System.out.println("{\"assertions\":" + checks + "}");
   }

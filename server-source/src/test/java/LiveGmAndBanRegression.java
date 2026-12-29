@@ -2028,6 +2028,10 @@ public final class LiveGmAndBanRegression {
     }
     var unbannedRes = LiveGmOperator.dispatchInGameGmCommand(activeGm, "/gm status");
     ok(Boolean.TRUE.equals(unbannedRes.get("ok")), "unbanned GM account restored on /gm status");
+    var auditRes = LiveGmOperator.dispatchInGameGmCommand(activeGm, "/gm audit");
+    ok(
+        Boolean.TRUE.equals(auditRes.get("ok")) && "audit".equals(auditRes.get("action")),
+        "authorized GM can invoke read-only /gm audit");
 
     // Real rates mutation followed by 205 unauthorized /gm notice spam attempts
     var rateRes =

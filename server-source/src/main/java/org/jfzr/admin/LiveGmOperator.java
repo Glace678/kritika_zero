@@ -545,8 +545,25 @@ public final class LiveGmOperator {
       case "kick" -> community.handleGmKick(login, parts);
       case "status" -> community.handleGmStatus(login);
       case "reload" -> community.handleGmReload(login);
+      case "audit" -> handleGmAudit();
       default -> Map.of("ok", false, "error", "unknown_gm_subcommand", "subcommand", sub);
     };
+  }
+
+  private Map<String, Object> handleGmAudit() {
+    var collisions = org.jfzr.fairplay.FairPlayReportBridge.auditInventorySnapshot(db);
+    var telemetry = org.jfzr.fairplay.FairPlayReportBridge.reviewActiveTelemetry();
+    return Map.of(
+        "ok",
+        true,
+        "action",
+        "audit",
+        "duplicateOids",
+        collisions.size(),
+        "telemetryStreams",
+        telemetry.streams(),
+        "telemetryReviewStreams",
+        telemetry.reviewStreams());
   }
 
   private static boolean isGmCommandPrefix(String trimmed) {

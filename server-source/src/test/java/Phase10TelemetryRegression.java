@@ -349,7 +349,8 @@ public final class Phase10TelemetryRegression {
       var extreme = new ObservationStream.Window(1, 1e9, 1e6);
       require(stream.add(stale, extreme).isEmpty(), "Stale motion frame unexpectedly accepted");
     }
-    require(stream.monitor().observations() == 21, "Stale windows not counted");
-    require(stream.monitor().review(), "Extreme windows with stale motion frames missed review");
+    require(stream.monitor().observations() == 1, "Stale frames must not consume observation budget");
+    require(stream.droppedFrames() == 20L, "Stale frames not tracked in droppedFrames");
+    require(!stream.monitor().review(), "Stale frames must not advance review state");
   }
 }
