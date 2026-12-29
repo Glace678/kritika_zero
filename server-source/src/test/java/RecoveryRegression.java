@@ -1823,6 +1823,68 @@ public class RecoveryRegression {
         throw new AssertionError("control lock not reusable");
       }
     }
+    verifyLocalControlAuthAndBackoff(root, local);
+  }
+
+  private static void verifyLocalControlAuthAndBackoff(
+      Path root, java.lang.reflect.Constructor<?> local) throws Exception {
+    var state = root.resolve("auth-state.json");
+    var stopped = new java.util.concurrent.CountDownLatch(1);
+    try (var control =
+        (AutoCloseable) local.newInstance(state.toString(), (Runnable) stopped::countDown)) {
+      String json = Files.readString(state, StandardCharsets.UTF_8);
+      int port = Integer.parseInt(extractJsonField(json, "\"port\":(\\d+)"));
+      String pid = extractJsonField(json, "\"pid\":(\\d+)");
+      String token = extractJsonField(json, "\"token\":\"([0-9a-f]+)\"");
+      String expectedOk = "OK " + pid;
+
+      assertControlReply(port, "PING " + token + "\n", expectedOk, "valid PING LF");
+      assertControlReply(port, "PING " + token + "\r\n", expectedOk, "valid PING CRLF");
+      assertControlReply(port, "PING " + token + " \n", "DENIED", "trailing space rejected");
+      assertControlReply(port, "A".repeat(300) + "\n", "DENIED", "oversized line rejected");
+      assertControlReply(port, "PING " + token + "\n", expectedOk, "recovery before threshold");
+
+      for (int i = 0; i < 3; i++) {
+        assertControlReply(port, "PING badtoken\n", "DENIED", "invalid token attempt " + (i + 1));
+      }
+      assertControlReply(port, "PING " + token + "\n", "DENIED", "cooldown rejects valid PING");
+
+      Thread.sleep(320L);
+      assertControlReply(port, "PING " + token + "\n", expectedOk, "valid PING after cooldown");
+      assertControlReply(port, "STOP " + token + "\n", expectedOk, "valid STOP after recovery");
+      if (!stopped.await(2, java.util.concurrent.TimeUnit.SECONDS)) {
+        throw new AssertionError("STOP callback was not invoked");
+      }
+    }
+  }
+
+  private static String extractJsonField(String json, String pattern) {
+    var matcher = java.util.regex.Pattern.compile(pattern).matcher(json);
+    if (!matcher.find()) {
+      throw new AssertionError("missing control state field: " + pattern);
+    }
+    return matcher.group(1);
+  }
+
+  private static void assertControlReply(int port, String payload, String expected, String label)
+      throws Exception {
+    String reply = sendLocalControl(port, payload);
+    if (!expected.equals(reply)) {
+      throw new AssertionError(label + ": expected=" + expected + ", actual=" + reply);
+    }
+  }
+
+  private static String sendLocalControl(int port, String payload) throws Exception {
+    try (var socket = new java.net.Socket("127.0.0.1", port)) {
+      socket.setSoTimeout(2000);
+      var out = socket.getOutputStream();
+      out.write(payload.getBytes(StandardCharsets.US_ASCII));
+      out.flush();
+      var reader =
+          new java.io.BufferedReader(
+              new java.io.InputStreamReader(socket.getInputStream(), StandardCharsets.US_ASCII));
+      return reader.readLine();
+    }
   }
 
   private static void verifyWardrobePalettesAndSqlScript(
