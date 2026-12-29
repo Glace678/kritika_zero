@@ -57,6 +57,7 @@ public final class PhaseDEconomyRegression {
       testCrossPlayerMailAndFullBagRollback(db);
       testAuctionFullCategoriesAndAccounting(db);
       testAuctionExpiryViaMail(db);
+      AuctionExpiryAndPriceRegression.wireStackAndUnifiedLimit();
     }
     System.out.println("PASS PhaseDEconomyRegression checks=" + checks);
   }

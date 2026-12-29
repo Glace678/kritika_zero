@@ -82,11 +82,10 @@ final class AuctionMarket {
       executeCancel(connection, owner, id);
       return listing.stackCount();
     }
-    // Single stock has the same displayed unit price and full-listing price.
-    // Do not silently sell an entire bundle when the player clicked one unit.
-    require(listing.stackCount() == 1 && request.i(1) == 1);
+    // Require an exact full-stack match so a single-unit click is never silently expanded.
+    require(request.i(1) == listing.stackCount());
     executeBuyout(connection, owner, id, now);
-    return 1;
+    return listing.stackCount();
   }
 
   int stockTrade(Connection connection, Request request) throws Exception {
@@ -113,8 +112,7 @@ final class AuctionMarket {
     var currentEntry = entry(connection, request.i(1), request.i(2));
     require(
         currentEntry.qty() >= n
-            && one(connection, "SELECT count(*) FROM p9_trades WHERE owner=? AND qty>0", owner)
-                < MAX_ACTIVE_LISTINGS);
+            && countActiveListingsAcrossTables(connection, owner) < MAX_ACTIVE_LISTINGS);
     long duration = new long[] {86400, 172800, 259200}[period];
     boolean legacyMaterial = currentEntry.tab() == InventoryTabIndex.of("MATERIAL_TAB")
         && currentEntry.item().startsWith("Material_")
