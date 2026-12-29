@@ -171,7 +171,9 @@ public final class Phase9GameplayRouter {
           try {
             game.bookmark(name, enabled != 0);
             return bookmark(0, enabled, name);
-          } catch (IllegalArgumentException rejected) {
+          } catch (IllegalArgumentException
+              | ArithmeticException
+              | P12WaveStateDao.BusinessRejectionException rejected) {
             return bookmark(1, enabled, name);
           }
         }
@@ -182,13 +184,16 @@ public final class Phase9GameplayRouter {
           QuestCodec.readString(packetReader);
           QuestCodec.readString(packetReader);
           int tab = (int) packetReader.u32(), slot = (int) packetReader.u32();
-          Phase9Endgame.require(packetReader.remaining() == 0 && tab >= 0 && slot >= 0);
+          Phase9Endgame.require(packetReader.remaining() == 0);
           // Server checks the complete collection independently of the proposed replacement and
           // slot.
           try {
+            Phase9Endgame.require(tab >= 0 && slot >= 0);
             game.collect(name);
             return result(0x39E2, 0, 0, OpcodeHash.hash(name));
-          } catch (IllegalArgumentException rejected) {
+          } catch (IllegalArgumentException
+              | ArithmeticException
+              | P12WaveStateDao.BusinessRejectionException rejected) {
             return result(0x39E2, 1, 0, OpcodeHash.hash(name));
           }
         }
@@ -209,7 +214,9 @@ public final class Phase9GameplayRouter {
           try {
             PlantPresentation.summon(game, name);
             return result(0x9EDB, 0, 0);
-          } catch (IllegalArgumentException rejected) {
+          } catch (IllegalArgumentException
+              | ArithmeticException
+              | P12WaveStateDao.BusinessRejectionException rejected) {
             return result(0x9EDB, 1, 0);
           }
         }
@@ -246,7 +253,9 @@ public final class Phase9GameplayRouter {
         default:
           throw new IllegalArgumentException();
       }
-    } catch (IllegalArgumentException rejected) {
+    } catch (IllegalArgumentException
+        | ArithmeticException
+        | P12WaveStateDao.BusinessRejectionException rejected) {
       return switch (opcode) {
         case 0x1259 -> result(0xA342, 1, v);
         case 0x389B -> result(0xAE3A, 1, v, 0);
@@ -269,7 +278,9 @@ public final class Phase9GameplayRouter {
       try {
         game.cancel();
         return result(replyOp, 0);
-      } catch (IllegalArgumentException invalid) {
+      } catch (IllegalArgumentException
+          | ArithmeticException
+          | P12WaveStateDao.BusinessRejectionException invalid) {
         return result(replyOp, 1);
       }
     }
@@ -277,7 +288,9 @@ public final class Phase9GameplayRouter {
       try {
         game.prepare(world, actor, nanos);
         return result(0x99D6, 0, 3);
-      } catch (IllegalArgumentException invalid) {
+      } catch (IllegalArgumentException
+          | ArithmeticException
+          | P12WaveStateDao.BusinessRejectionException invalid) {
         return result(0x99D6, 1, 0);
       }
     }
@@ -289,9 +302,10 @@ public final class Phase9GameplayRouter {
       gold = caught.gold();
       quantity = caught.quantity();
       fishHash = (int) OpcodeHash.hash(caught.itemId());
-    } catch (IllegalArgumentException invalid) {
-      org.slf4j.LoggerFactory.getLogger(Phase9GameplayRouter.class)
-          .debug("Fishing catch rejected: {}", invalid.getMessage());
+    } catch (IllegalArgumentException
+        | ArithmeticException
+        | P12WaveStateDao.BusinessRejectionException invalid) {
+      LOG.debug("Fishing catch rejected: {}", invalid.getMessage());
     }
     return new Packet(
         0x92AD,

@@ -396,6 +396,49 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
             && scalar(db, "SELECT denied FROM p9_wire_statistics WHERE owner=1 AND op=?", 0xC50F) == 2,
         "router statistics match accepted/denied counts");
 
+    // RegisterItemCollection (0xE990) wire-valid negative tab/slot returns 0x39E2 status=1
+    Packet negTabCollect = wirePacket(0xE990, "Pet1", "Pup", "", "Pup", -1, 0);
+    Packet negTabReply = Phase9GameplayRouter.dispatch(game, negTabCollect, null, 1, 105L);
+    check(
+        negTabReply != null
+            && negTabReply.opcode() == 0x39E2
+            && negTabReply.bodyLength() == 12
+            && negTabReply.body()[0] == 1,
+        "0xE990 negative tab returns typed 0x39E2 status=1");
+    check(
+        scalar(db, "SELECT denied FROM p9_wire_statistics WHERE owner=1 AND op=?", 0xE990) == 1,
+        "0xE990 negative tab increments denied");
+
+    Packet negSlotCollect = wirePacket(0xE990, "Pet1", "Pup", "", "Pup", 0, -1);
+    Packet negSlotReply = Phase9GameplayRouter.dispatch(game, negSlotCollect, null, 1, 106L);
+    check(
+        negSlotReply != null
+            && negSlotReply.opcode() == 0x39E2
+            && negSlotReply.bodyLength() == 12
+            && negSlotReply.body()[0] == 1,
+        "0xE990 negative slot returns typed 0x39E2 status=1");
+    check(
+        scalar(db, "SELECT denied FROM p9_wire_statistics WHERE owner=1 AND op=?", 0xE990) == 2,
+        "0xE990 negative slot increments denied");
+
+    // Malformed 0xE990 with trailing byte is still rejected at wire decode
+    var collectShape =
+        Phase9Wire.shapes().stream().filter(s -> s.opcode() == 0xE990).findFirst().orElseThrow();
+    byte[] validCollectPayload =
+        Phase9Wire.encode(
+            new Phase9Wire.Request(collectShape, List.of("Pet1", "Pup", "", "Pup", 0, 0)));
+    Packet malformedCollect =
+        signed(0xE990, Arrays.copyOf(validCollectPayload, validCollectPayload.length + 1));
+    expectReject(() -> {
+      try {
+        Phase9GameplayRouter.dispatch(game, malformedCollect, null, 1, 107L);
+      } catch (IllegalArgumentException e) {
+        throw e;
+      } catch (Exception e) {
+        throw new RuntimeException(e);
+      }
+    }, "0xE990 trailing byte rejected by Phase9Wire");
+
     // One-way SaveForce rejection stays silent and increments denied
     Packet badSave = wirePacket(0xE6AA, 999999);
     check(Phase9GameplayRouter.dispatch(game, badSave, null, 1, 103L) == null, "invalid 0xE6AA silent");
