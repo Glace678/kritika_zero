@@ -300,13 +300,95 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
         org.jfzr.economy.ChatSync.OP_USE_MEGAPHONE);
     index.game(
         "aoi.movement",
-        (h, s, p) -> {
-          h.villagePositions.onMovementUplink(s, p);
-          if (p.opcode() == 0xA8B2) {
-            org.jfzr.feature.P12CombatReports.handle(h.ctx, s, p);
-          }
-        },
+        GameHandler::handleAoiMovement,
         0x66DC, 0xA8B2, 0x1379);
+  }
+
+  private void handleAoiMovement(Session session, Packet packet) {
+    org.jfzr.data.Database db = ctx == null ? null : ctx.database();
+    java.util.function.BiConsumer<Session, Packet> pullback =
+        ctx == null
+            ? null
+            : (s, pkt) -> {
+              if (s.channel() != null) {
+                ctx.sendPacket(s, pkt);
+              }
+            };
+    checkAndDispatchAoiMovement(db, session, packet, villagePositions, pullback);
+  }
+
+  public static boolean checkAndDispatchAoiMovement(
+      org.jfzr.data.Database db,
+      Session session,
+      Packet packet,
+      VillagePositionStream villagePositions,
+      java.util.function.BiConsumer<Session, Packet> pullbackSender) {
+    if (session == null || packet == null) {
+      return false;
+    }
+    float[] pos = null;
+    long clientTs = -1L;
+    boolean validDecode = false;
+    int opcode = packet.opcode();
+    try {
+      byte[] body = packet.body() == null ? new byte[0] : packet.body();
+      if (opcode == org.jfzr.net.aoi.VillagePositionStream.OP_POSITION_SYNC) {
+        var decoded = org.jfzr.net.aoi.VillagePositionStream.decodePositionSync(body);
+        if (session.playerSerial() > 0 && decoded.serial() != session.playerSerial()) {
+          return false;
+        }
+        pos = new float[] {decoded.x(), decoded.y(), decoded.z()};
+        clientTs = Integer.toUnsignedLong(decoded.timeStamp());
+        validDecode = true;
+      } else if (opcode == org.jfzr.net.aoi.VillagePositionStream.OP_ACTION_SYNC) {
+        var decoded = org.jfzr.net.aoi.VillagePositionStream.decodeActionSync(body);
+        if (session.playerSerial() > 0 && decoded.serial() != session.playerSerial()) {
+          return false;
+        }
+        pos = new float[] {decoded.x(), decoded.y(), decoded.z()};
+        clientTs = Integer.toUnsignedLong(decoded.clientTime());
+        validDecode = true;
+      } else if (opcode == org.jfzr.net.aoi.VillagePositionStream.OP_DIRECTION_SYNC) {
+        var decoded = org.jfzr.net.aoi.VillagePositionStream.decodeDirectionSync(body);
+        if (session.playerSerial() > 0 && decoded.serial() != session.playerSerial()) {
+          return false;
+        }
+        pos = new float[] {decoded.x(), decoded.y(), decoded.z()};
+        validDecode = true;
+      }
+    } catch (IllegalArgumentException badWire) {
+      if (badWire.getMessage() != null && badWire.getMessage().contains("Nonfinite")) {
+        org.jfzr.fairplay.FairPlayReportBridge.checkPosition(
+            db, session, new float[] {Float.NaN, Float.NaN, Float.NaN}, -1L);
+      }
+      return false;
+    }
+
+    if (validDecode) {
+      org.jfzr.fairplay.Signal signal =
+          org.jfzr.fairplay.FairPlayReportBridge.checkPosition(db, session, pos, clientTs);
+      if (!signal.allowedEvent() && org.jfzr.fairplay.FairPlayReportBridge.enforceReportsEnabled()) {
+        float[] lastValid = session.scenePosition();
+        if (pullbackSender != null
+            && lastValid != null
+            && lastValid.length >= 3
+            && session.playerSerial() > 0) {
+          pullbackSender.accept(
+              session,
+              org.jfzr.net.aoi.VillagePositionStream.encodePositionSync(
+                  session.playerSerial(), lastValid, (int) Math.max(0L, clientTs)));
+        }
+        return false;
+      }
+    }
+
+    if (villagePositions != null) {
+      villagePositions.onMovementUplink(session, packet);
+    }
+    if (opcode == org.jfzr.net.aoi.VillagePositionStream.OP_POSITION_SYNC && validDecode) {
+      org.jfzr.feature.P12CombatReports.recordVerifiedPositionSync(session, pos, clientTs);
+    }
+    return true;
   }
 
   public static org.jfzr.economy.ChatSync.MegaphoneItemVerifier megaphoneVerifier(

@@ -129,6 +129,27 @@ public final class FairPlayValidatorRegression {
         movementConsistencyValidator.observe(14000, 16100, Vec.ZERO, 0, SPEEDS, Transition.NONE),
         CLOCK,
         Grade.AUTO_SUSPEND);
+    movementConsistencyValidator = motion(false);
+    check(
+        movementConsistencyValidator
+            .observe(1000, 5000, Vec.ZERO, 0, SPEEDS, Transition.NONE)
+            .allowedEvent(),
+        "clock reorder anchor");
+    check(
+        movementConsistencyValidator
+            .observe(1050, 4990, Vec.ZERO, 0, SPEEDS, Transition.NONE)
+            .allowedEvent(),
+        "10ms client reorder tolerated");
+    check(
+        movementConsistencyValidator
+            .observe(1100, 4900, Vec.ZERO, 0, SPEEDS, Transition.NONE)
+            .allowedEvent(),
+        "100ms client reorder tolerated");
+    Signal bigRollback =
+        movementConsistencyValidator.observe(1150, 2000, Vec.ZERO, 0, SPEEDS, Transition.NONE);
+    check(
+        bigRollback.kind() == CLOCK && bigRollback.weight() == 65,
+        "3000ms client rollback triggers CLOCK(65)");
   }
 
   private static void combat(Connection connection, double maximum) throws Exception {

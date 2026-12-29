@@ -34,14 +34,19 @@ public final class FairPlayReportBridge {
       new ServerPhysicsWorld(false, List.of(), List.of(), false, ignored -> {});
   private static final ConcurrentHashMap<String, SessionState> STATES = new ConcurrentHashMap<>();
 
+  private static final double GROUND_CONTACT_EPSILON = 0.3;
+  private static final double MAX_SLOPE_STEP_Y = 2.0;
+
   private static final class SessionState {
     MovementConsistencyValidator movement;
+    ServerPhysicsWorld physicsWorld;
     CombatConsistencyValidator combat = new CombatConsistencyValidator(INITIAL_CAST_ENERGY);
     final FairPlayEnforcementEngine scorer =
         new FairPlayEnforcementEngine(FairPlayEnforcementEngine.Policy.standard());
     long lastServerMs;
     long lastClientMs;
     long lastDecisionMs;
+    double lastGroundedY = Double.NaN;
     volatile Signal lastSignal = Signal.OK;
   }
 
@@ -60,6 +65,53 @@ public final class FairPlayReportBridge {
     return state == null ? Signal.OK : state.lastSignal;
   }
 
+  public static boolean isWithinBounds(float[] pos) {
+    if (!validPosition(pos)) {
+      return false;
+    }
+    return SAFE_BOUNDS.includes(new Vec(pos[0], pos[1], pos[2]));
+  }
+
+  public static Signal recordUnauthorizedRebirth(Database db, Session session, float[] pos) {
+    if (session == null) {
+      return Signal.OK;
+    }
+    try {
+      double distance = 1.0;
+      float[] current = session.scenePosition();
+      if (validPosition(current) && validPosition(pos)) {
+        distance =
+            Math.hypot(
+                (double) pos[0] - current[0],
+                Math.hypot((double) pos[1] - current[1], (double) pos[2] - current[2]));
+      }
+      Signal bad = Signal.issue(Signal.Kind.DISCONTINUITY, 85, Math.max(1.0, distance), 0);
+      SessionState state = stateOf(session);
+      state.lastSignal = bad;
+      recordSignal(db, session, state, bad);
+      return bad;
+    } catch (Exception ex) {
+      log.warn("[fairplay] unauthorized rebirth record failed: {}", ex.getMessage());
+      return Signal.OK;
+    }
+  }
+
+  public static Signal recordGeometryViolation(Database db, Session session) {
+    if (session == null) {
+      return Signal.OK;
+    }
+    try {
+      Signal bad = Signal.issue(Signal.Kind.GEOMETRY, 85, 1, 0);
+      SessionState state = stateOf(session);
+      state.lastSignal = bad;
+      recordSignal(db, session, state, bad);
+      return bad;
+    } catch (Exception ex) {
+      log.warn("[fairplay] geometry violation record failed: {}", ex.getMessage());
+      return Signal.OK;
+    }
+  }
+
   public static void recordWarp(Session session, float[] pos) {
     if (session == null || !validPosition(pos)) {
       return;
@@ -70,6 +122,7 @@ public final class FairPlayReportBridge {
         MovementConsistencyValidator validator = movementOf(state, session);
         long nowMs = nextServerMs(state);
         Vec vec = new Vec(pos[0], pos[1], pos[2]);
+        state.lastGroundedY = vec.y();
         validator.observe(
             nowMs,
             state.lastClientMs,
@@ -89,9 +142,7 @@ public final class FairPlayReportBridge {
     }
     try {
       if (!validPosition(pos)) {
-        Signal bad = Signal.issue(Signal.Kind.GEOMETRY, 85, 1, 0);
-        recordSignal(db, session, stateOf(session), bad);
-        return bad;
+        return recordGeometryViolation(db, session);
       }
       SessionState state = stateOf(session);
       Signal signal;
@@ -100,16 +151,22 @@ public final class FairPlayReportBridge {
         long nowMs = nextServerMs(state);
         long clientMs = clientTsMs < 0L ? state.lastClientMs : clientTsMs;
         Vec vec = new Vec(pos[0], pos[1], pos[2]);
+        Vec prevAccepted = validator.lastAccepted();
+        double ground = Double.isNaN(state.lastGroundedY) ? vec.y() : state.lastGroundedY;
         signal =
             validator.observe(
                 nowMs,
                 clientMs,
                 vec,
-                vec.y(),
+                ground,
                 DEFAULT_AUTHORITY,
                 MovementConsistencyValidator.Transition.NONE);
         if (signal.allowedEvent()) {
-          state.lastClientMs = clientMs;
+          if (clientMs >= state.lastClientMs
+              || MovementConsistencyValidator.isU32Wrap(state.lastClientMs, clientMs)) {
+            state.lastClientMs = clientMs;
+          }
+          updateGroundedY(state, prevAccepted, vec, ground);
         }
         state.lastSignal = signal;
       }
@@ -274,13 +331,54 @@ public final class FairPlayReportBridge {
         30000);
   }
 
-  private static MovementConsistencyValidator movementOf(SessionState state, Session session) {
-    if (state.movement == null) {
-      ServerPhysicsWorld world = FALLBACK_WORLD;
-      if (session.stageRoom() != null && session.stageRoom().combat() != null) {
-        world = session.stageRoom().combat().physics();
+  private static ServerPhysicsWorld resolvePhysicsWorld(Session session) {
+    if (session != null && session.stageRoom() != null && session.stageRoom().combat() != null) {
+      ServerPhysicsWorld world = session.stageRoom().combat().physics();
+      if (world != null) {
+        return world;
       }
+    }
+    return FALLBACK_WORLD;
+  }
+
+  private static void updateGroundedY(
+      SessionState state, Vec prevAccepted, Vec current, double ground) {
+    if (Double.isNaN(state.lastGroundedY) || current.y() <= ground + GROUND_CONTACT_EPSILON) {
+      state.lastGroundedY = current.y();
+      return;
+    }
+    if (prevAccepted != null) {
+      double dy = current.y() - ground;
+      double planar = current.minus(prevAccepted).planar();
+      if (dy > 0.0 && dy <= MAX_SLOPE_STEP_Y && planar >= dy * 2.0) {
+        state.lastGroundedY = current.y();
+      }
+    }
+  }
+
+  private static MovementConsistencyValidator movementOf(SessionState state, Session session) {
+    ServerPhysicsWorld world = resolvePhysicsWorld(session);
+    if (state.movement == null || state.physicsWorld != world) {
+      boolean worldChanged = state.movement != null && state.physicsWorld != world;
+      state.physicsWorld = world;
       state.movement = new MovementConsistencyValidator(world, SAFE_BOUNDS);
+      if (worldChanged) {
+        float[] authPos = session == null ? null : session.scenePosition();
+        if (validPosition(authPos)) {
+          Vec baseline = new Vec(authPos[0], authPos[1], authPos[2]);
+          state.lastGroundedY = baseline.y();
+          long nowMs = nextServerMs(state);
+          state.movement.observe(
+              nowMs,
+              state.lastClientMs,
+              baseline,
+              baseline.y(),
+              DEFAULT_AUTHORITY,
+              MovementConsistencyValidator.Transition.STAGE_ENTRY);
+        } else {
+          state.lastGroundedY = Double.NaN;
+        }
+      }
     }
     return state.movement;
   }
