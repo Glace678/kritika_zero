@@ -12,6 +12,8 @@ import org.w3c.dom.*;
 
 /** Read only the shipped offline catalogs. External entity/network access is never needed. */
 public final class AppearanceCatalog {
+  private static final org.slf4j.Logger LOG =
+      org.slf4j.LoggerFactory.getLogger(AppearanceCatalog.class);
   public static final int MAX_DYE_CHANNELS = 4;
   public static final int AVATAR_SLOT_COUNT = 15;
   public static final List<Float> DEFAULT_RGBA = List.of(1.0f, 1.0f, 1.0f, 1.0f);
@@ -33,6 +35,22 @@ public final class AppearanceCatalog {
           "EVENT_WEAPON",
           "FOOTPRINT");
   private static final Set<String> KNOWN_EQUIP_PARTS = initKnownParts();
+  private static final DyeData DEFAULT_DYE =
+      new DyeData(Map.of(0, DEFAULT_RGBA), Set.of(), Set.of(), Set.of());
+  private static final GuildData DEFAULT_GUILD = new GuildData(List.of(0), 0, 0, 0, "");
+
+  private record DyeData(
+      Map<Integer, List<Float>> colors,
+      Set<String> parts,
+      Set<String> grades,
+      Set<String> items) {}
+
+  private record GuildData(
+      List<Integer> thresholds,
+      int loginXp,
+      int fatigueXp,
+      int spPerLevel,
+      String soloPassive) {}
 
   public final Map<Integer, List<Float>> colors;
   public final Set<String> parts, grades, items;
@@ -41,19 +59,20 @@ public final class AppearanceCatalog {
   public final String soloPassive;
 
   private AppearanceCatalog(Element dye, Element guild) {
-    colors = Map.copyOf(parseColors(dye));
-    parts = optionalLimited(dye, "LimitedEquipPartList");
-    grades = optionalLimited(dye, "LimitedGradeList");
-    items = optionalLimited(dye, "LimitedItemList");
-    thresholds = parseThresholds(guild);
-    loginXp = Integer.parseInt(value(guild, "ConnectionGainGuildXp"));
-    fatigueXp = Integer.parseInt(value(guild, "SpentFatigueGainGuildXp"));
-    spPerLevel = Integer.parseInt(value(guild, "SpGainPerLevelUp"));
-    List<Element> skills = children(element(guild, "Skills"), "item");
-    if (skills.isEmpty()) {
-      throw new IllegalArgumentException("Missing guild skills");
-    }
-    soloPassive = value(skills.get(0), "Id");
+    this(parseDye(dye), parseGuild(guild));
+  }
+
+  private AppearanceCatalog(DyeData dye, GuildData guild) {
+    this(
+        dye.colors(),
+        dye.parts(),
+        dye.grades(),
+        dye.items(),
+        guild.thresholds(),
+        guild.loginXp(),
+        guild.fatigueXp(),
+        guild.spPerLevel(),
+        guild.soloPassive());
   }
 
   private AppearanceCatalog(
@@ -192,28 +211,75 @@ public final class AppearanceCatalog {
     if (!dyeableFlag || itemId == null || itemId.isBlank()) {
       return false;
     }
-    return !items.contains(itemId) && !grades.contains(grade) && !parts.contains(equipPart);
+    return (grade == null || !grades.contains(grade))
+        && (equipPart == null || !parts.contains(equipPart))
+        && !items.contains(itemId);
   }
 
   public static AppearanceCatalog fallback() {
-    return new AppearanceCatalog(
-        Map.of(0, DEFAULT_RGBA), Set.of(), Set.of(), Set.of(), List.of(0), 0, 0, 0, "");
+    return new AppearanceCatalog(DEFAULT_DYE, DEFAULT_GUILD);
   }
 
   public static AppearanceCatalog loadOrFallback(Path root) {
     if (root == null) {
+      LOG.warn("Appearance catalog root is null; falling back to default catalog");
       return fallback();
     }
     Path dbDir = root.resolve("Common/Database");
-    Path dyeFile = dbDir.resolve("Item/AvatarDyeColorInfo.xml");
-    Path guildFile = dbDir.resolve("GuildInfo.xml");
-    if (!Files.isRegularFile(dyeFile) || !Files.isRegularFile(guildFile)) {
-      return fallback();
+    DyeData dye = loadDyeOrFallback(dbDir.resolve("Item/AvatarDyeColorInfo.xml"));
+    GuildData guild = loadGuildOrFallback(dbDir.resolve("GuildInfo.xml"));
+    return new AppearanceCatalog(dye, guild);
+  }
+
+  private static DyeData parseDye(Element dye) {
+    return new DyeData(
+        Map.copyOf(parseColors(dye)),
+        optionalLimited(dye, "LimitedEquipPartList"),
+        optionalLimited(dye, "LimitedGradeList"),
+        optionalLimited(dye, "LimitedItemList"));
+  }
+
+  private static GuildData parseGuild(Element guild) {
+    List<Integer> thresholds = parseThresholds(guild);
+    int loginXp = Integer.parseInt(value(guild, "ConnectionGainGuildXp"));
+    int fatigueXp = Integer.parseInt(value(guild, "SpentFatigueGainGuildXp"));
+    int spPerLevel = Integer.parseInt(value(guild, "SpGainPerLevelUp"));
+    List<Element> skills = children(element(guild, "Skills"), "item");
+    if (skills.isEmpty()) {
+      throw new IllegalArgumentException("Missing guild skills");
+    }
+    return new GuildData(thresholds, loginXp, fatigueXp, spPerLevel, value(skills.get(0), "Id"));
+  }
+
+  private static DyeData loadDyeOrFallback(Path dyeFile) {
+    if (!Files.isRegularFile(dyeFile)) {
+      LOG.warn("Missing dye catalog {}; falling back to default dye config", dyeFile);
+      return DEFAULT_DYE;
     }
     try {
-      return load(root);
-    } catch (Exception ignored) {
-      return fallback();
+      DyeData parsed = parseDye(read(dyeFile, "AvatarDyeColorInfo"));
+      if (parsed.colors().isEmpty()) {
+        return new DyeData(
+            Map.of(0, DEFAULT_RGBA), parsed.parts(), parsed.grades(), parsed.items());
+      }
+      return parsed;
+    } catch (Exception ex) {
+      LOG.warn("Failed to load dye catalog {}; falling back to default dye config", dyeFile, ex);
+      return DEFAULT_DYE;
+    }
+  }
+
+  private static GuildData loadGuildOrFallback(Path guildFile) {
+    if (!Files.isRegularFile(guildFile)) {
+      LOG.warn("Missing guild catalog {}; falling back to default guild config", guildFile);
+      return DEFAULT_GUILD;
+    }
+    try {
+      return parseGuild(read(guildFile, "GuildInfo"));
+    } catch (Exception ex) {
+      LOG.warn(
+          "Failed to load guild catalog {}; falling back to default guild config", guildFile, ex);
+      return DEFAULT_GUILD;
     }
   }
 
