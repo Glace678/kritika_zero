@@ -19,20 +19,46 @@ import org.w3c.dom.Element;
 import static org.jfzr.feature.Phase9Endgame.*;
 
 /**
- * Resolve both SDB IDs and the earlier local console's numeric IDs to ONE persisted R1 key. XML is
- * read from the installed resource directory only, before starting the SQL transaction. Compact SQL
- * projections alone lose 4 of 5 nested status vectors.
+ * 力量方块静态目录（严格区分原版 XML 与本地兜底规则）。
+ * - CLEAN_ROOM_XML：来自 ForceInfo.xml、ForceOptionInfo.xml、PowerOfChaosInfo.xml 的方块链、
+ *   解锁金币、词条上限、小数缩放（POINT2）、洗练概率分布与最大魔方槽位数（MaxCubeCount=5）。
+ * - CUSTOM：无三张 XML 的最小开发夹具回退（7 个空属性方块 + 21 个空选项）以及未配置解锁等级时的
+ *   stage*5 阶梯等级兜底。
  */
 final class Phase9ForceCatalog {
+  /** CLEAN_ROOM_XML：PowerOfChaosInfo.xml 固定最大魔方槽位数。 */
+  static final int MAX_CUBE_COUNT = 5;
+
   record Stat(String name, int cap, double scale) {}
 
   record Step(double weight, int lo, int hi) {}
 
   record Pick(Stat stat, double weight, List<Step> branches) {}
 
-  record Option(String id, int count, List<Pick> choices) {}
+  record Option(
+      String id,
+      int count,
+      List<Pick> choices,
+      long goldCost,
+      String materialItem,
+      int materialCount) {
+    Option(String id, int count, List<Pick> choices) {
+      this(id, count, choices, 0L, "", 0);
+    }
+  }
 
-  record Force(String id, int stage, long cost, Map<String, Stat> stats) {
+  record Force(
+      String id,
+      int stage,
+      long cost,
+      int requiredLevel,
+      String unlockMaterial,
+      int unlockMaterialCount,
+      Map<String, Stat> stats) {
+    Force(String id, int stage, long cost, Map<String, Stat> stats) {
+      this(id, stage, cost, stage * 5, "", 0, stats);
+    }
+
     int key() {
       return (int) OpcodeHash.hash(id);
     }
@@ -83,8 +109,22 @@ final class Phase9ForceCatalog {
     return child(element, key).getAttribute("value");
   }
 
+  private static String optionalField(Element element, String key, String fallback) {
+    var rows = children(element, key);
+    if (rows.isEmpty()) {
+      return fallback;
+    }
+    require(rows.size() == 1);
+    return rows.getFirst().getAttribute("value");
+  }
+
   private static int number(Element element, String key) {
     return Integer.parseInt(field(element, key));
+  }
+
+  private static int optionalNumber(Element element, String key, int fallback) {
+    String raw = optionalField(element, key, "");
+    return raw.isEmpty() ? fallback : Integer.parseInt(raw);
   }
 
   private static Element file(Path dir, String name) throws Exception {
@@ -109,59 +149,74 @@ final class Phase9ForceCatalog {
     if (!Files.exists(dir.resolve("ForceInfo.xml"))
         && !Files.exists(dir.resolve("ForceOptionInfo.xml"))
         && !Files.exists(dir.resolve("PowerOfChaosInfo.xml"))) {
-      // Existing minimal developer fixtures predate these three tables. No synthetic stat claims.
-      for (int i = 1; i <= 7; i++) {
-        String id = "Force0" + i;
-        add(forces, id, new Force(id, i, 0, Map.of()));
-        for (String suffix : List.of("_LOW", "_MIDDLE", "_HIGH")) {
-          add(options, id + suffix, new Option(id + suffix, 0, List.of()));
-        }
-      }
+      // CUSTOM：无原版三张 XML 的最小开发夹具回退，不伪造任何静态属性加成。
+      loadMinimalFixture();
       return;
     }
+    loadForces(dir);
+    for (var row : children(file(dir, "ForceOptionInfo"), "item")) {
+      addOption(row);
+    }
+    require(options.size() == 42);
+    var table = file(dir, "PowerOfChaosInfo");
+    require(number(table, "MaxCubeCount") == MAX_CUBE_COUNT);
+    for (var group : items(table, "RandomCubeStatus")) {
+      addCube(group);
+    }
+    require(cubes.size() == MAX_CUBE_COUNT);
+  }
+
+  private void loadMinimalFixture() {
+    for (int i = 1; i <= 7; i++) {
+      String id = "Force0" + i;
+      add(forces, id, new Force(id, i, 0L, Map.of()));
+      for (String suffix : List.of("_LOW", "_MIDDLE", "_HIGH")) {
+        add(options, id + suffix, new Option(id + suffix, 0, List.of()));
+      }
+    }
+  }
+
+  private void loadForces(Path dir) throws Exception {
     int stage = 0;
     String expected = "Force01";
     for (var row : children(file(dir, "ForceInfo"), "item")) {
       String id = field(row, "Id");
       require(id.equals(expected) && id.equals("Force0" + (++stage)));
       expected = field(row, "NextForceId");
-      var stats = new HashMap<String, Stat>();
-      for (var item : items(row, "ForceStatuses")) {
-        String key = field(item, "key");
-        var meta = child(item, "value");
-        int cap = number(meta, "MaxValue");
-        var decimals = children(meta, "NumberPointType");
-        String point = decimals.isEmpty() ? "" : field(meta, "NumberPointType");
-        double scale =
-            switch (point) {
-              case "" -> 1;
-              case "POINT2" -> .01;
-              default -> throw new IllegalArgumentException(point);
-            };
-        require(cap > 0 && cap < 1_000_000 && stats.put(key, new Stat(key, cap, scale)) == null);
-      }
+      Map<String, Stat> stats = parseForceStats(row);
       int cost = number(row, "UnlockGold");
-      require(cost >= 0 && !stats.isEmpty());
-      add(forces, id, new Force(id, stage, cost, Map.copyOf(stats)));
+      // CLEAN_ROOM_XML 优先读取 UnlockLevel，缺失时按 CUSTOM 约定回退至 stage * 5。
+      int reqLevel = optionalNumber(row, "UnlockLevel", stage * 5);
+      String matItem = optionalField(row, "UnlockItemId", "");
+      int matCount = optionalNumber(row, "UnlockItemCount", 0);
+      require(cost >= 0 && reqLevel >= 1 && matCount >= 0 && !stats.isEmpty());
+      require(matCount == 0 || !matItem.isBlank());
+      add(forces, id, new Force(id, stage, cost, reqLevel, matItem, matCount, stats));
     }
     require(stage == 7 && expected.isEmpty());
-    for (var row : children(file(dir, "ForceOptionInfo"), "item")) {
-      addOption(row);
-    }
+  }
 
-    require(options.size() == 42);
-    var table = file(dir, "PowerOfChaosInfo");
-    require(number(table, "MaxCubeCount") == 5);
-    for (var group : items(table, "RandomCubeStatus")) {
-      addCube(group);
+  private static Map<String, Stat> parseForceStats(Element row) {
+    var stats = new HashMap<String, Stat>();
+    for (var item : items(row, "ForceStatuses")) {
+      String key = field(item, "key");
+      var meta = child(item, "value");
+      int cap = number(meta, "MaxValue");
+      String point = optionalField(meta, "NumberPointType", "");
+      double scale =
+          switch (point) {
+            case "" -> 1.0;
+            case "POINT2" -> 0.01;
+            default -> throw new IllegalArgumentException(point);
+          };
+      require(cap > 0 && cap < 1_000_000 && stats.put(key, new Stat(key, cap, scale)) == null);
     }
-
-    require(cubes.size() == 5);
+    return Map.copyOf(stats);
   }
 
   private void addCube(Element group) {
     int index = number(group, "key") - 1;
-    require(index >= 0 && index < 5);
+    require(index >= 0 && index < MAX_CUBE_COUNT);
     var bands = new ArrayList<Band>();
     for (var row : items(group, "value")) {
       var first =
@@ -185,31 +240,52 @@ final class Phase9ForceCatalog {
     require(force.id.equals(parent));
     var choices = new ArrayList<Pick>();
     for (var entry : items(row, "StatusInfos")) {
-      var stat = force.stats.get(field(entry, "StatusId"));
-      require(stat != null);
-      double weight = Double.parseDouble(field(entry, "Probability"));
-      require(weight > 0 && weight <= 1);
-      var details = items(entry, "DetailStatusInfos");
-      require(details.size() == 1);
-      var bounds = range(field(details.getFirst(), "Range"));
-      require(bounds[0].equals("0") && bounds[1].equals("100"));
-      var steps = new ArrayList<Step>();
-      for (var chance : items(details.getFirst(), "FluctuationProbabilities")) {
-        var values = range(field(chance, "Value"));
-        int lo = Integer.parseInt(values[0]), hi = Integer.parseInt(values[1]);
-        double probability = Double.parseDouble(field(chance, "Probability"));
-        require(
-            lo <= hi && lo >= -1_000_000 && hi < 1_000_000 && probability > 0 && probability <= 1);
-        steps.add(new Step(probability, lo, hi));
-      }
-      require(Math.abs(steps.stream().mapToDouble(Step::weight).sum() - 1) < 1e-5);
-      choices.add(new Pick(stat, weight, List.copyOf(steps)));
+      choices.add(parsePick(force, entry));
     }
+    long goldCost = optionalNumber(row, "ChangeGold", 0);
+    String matItem = optionalField(row, "ChangeItemId", "");
+    int matCount = optionalNumber(row, "ChangeItemCount", 0);
+    require(goldCost >= 0 && matCount >= 0 && (matCount == 0 || !matItem.isBlank()));
     require(
         count > 0
             && count <= choices.size()
             && Math.abs(choices.stream().mapToDouble(Pick::weight).sum() - 1) < 1e-5);
-    add(options, id, new Option(id, count, List.copyOf(choices)));
+    add(options, id, new Option(id, count, List.copyOf(choices), goldCost, matItem, matCount));
+  }
+
+  private static Pick parsePick(Force force, Element entry) {
+    var stat = force.stats.get(field(entry, "StatusId"));
+    require(stat != null);
+    double weight = Double.parseDouble(field(entry, "Probability"));
+    require(weight > 0 && weight <= 1);
+    var details = items(entry, "DetailStatusInfos");
+    require(details.size() == 1);
+    var bounds = range(field(details.getFirst(), "Range"));
+    require(bounds[0].equals("0") && bounds[1].equals("100"));
+    var steps = new ArrayList<Step>();
+    for (var chance : items(details.getFirst(), "FluctuationProbabilities")) {
+      var values = range(field(chance, "Value"));
+      int lo = Integer.parseInt(values[0]), hi = Integer.parseInt(values[1]);
+      double probability = Double.parseDouble(field(chance, "Probability"));
+      require(
+          lo <= hi && lo >= -1_000_000 && hi < 1_000_000 && probability > 0 && probability <= 1);
+      steps.add(new Step(probability, lo, hi));
+    }
+    require(Math.abs(steps.stream().mapToDouble(Step::weight).sum() - 1) < 1e-5);
+    return new Pick(stat, weight, List.copyOf(steps));
+  }
+
+  int maxCubeCount() {
+    return MAX_CUBE_COUNT;
+  }
+
+  Force findByKey(int key) {
+    return forces.get(key);
+  }
+
+  Stat findStat(int forceKey, String statName) {
+    Force force = forces.get(forceKey);
+    return force == null ? null : force.stats().get(statName);
   }
 
   Force resolve(int hash) {

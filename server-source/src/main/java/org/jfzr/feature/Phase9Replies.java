@@ -93,6 +93,7 @@ final class Phase9Replies {
       int value,
       Phase9ResponseData data)
       throws Exception {
+    Phase9Endgame.require(request != null && request.shape() != null && data != null && status >= 0);
     int op = request.shape().opcode();
     PacketWriter packetWriter = new PacketWriter();
     if (op != 0x70F6 && op != 0x38E8 && op != 0xCCEF && op != 0x54C1 && op != 0xB1CA) {
@@ -129,8 +130,24 @@ final class Phase9Replies {
       }
       case 0x5B01, 0xB7E4 -> wide(packetWriter, data.crest);
       case 0x24FC, 0x3913, 0x4496, 0x632F, 0x0BA8, 0x4C4B, 0x9D6A -> souls(packetWriter, op, data);
-      case 0xD652 -> cubes(packetWriter, request.i(0), data);
-      case 0x1192 -> change(packetWriter, request.i(0), data);
+      case 0xD652 -> {
+        // CLEAN_ROOM_XML：成功回包必须携带已校验槽位与非空 Infos；失败回包归零选中槽位，不回显越界入参。
+        if (status == 0) {
+          Phase9Endgame.require(
+              value >= 0 && value < Phase9ForceCatalog.MAX_CUBE_COUNT && !data.cubes.isEmpty());
+          cubes(packetWriter, value, data);
+        } else {
+          cubes(packetWriter, 0, data);
+        }
+      }
+      case 0x1192 -> {
+        Phase9Endgame.require(request.fields().size() == 2);
+        int forceId = request.i(0);
+        if (status == 0) {
+          Phase9Endgame.require(forceId != 0);
+        }
+        change(packetWriter, status == 0 ? forceId : 0, data);
+      }
       case 0xCCEF, 0x54C1 -> explore(packetWriter, op, status, data);
       case 0x3356, 0x7373, 0xB1CA, 0x5D37, 0x3894, 0x4498 ->
           Phase9MarketPayloads.write(

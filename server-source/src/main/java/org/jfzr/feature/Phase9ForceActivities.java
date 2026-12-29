@@ -8,12 +8,26 @@ import static org.jfzr.feature.Phase9Endgame.*;
 
 import java.sql.*;
 import java.util.*;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.function.IntSupplier;
 import org.jfzr.data.Database;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.protocol.OpcodeHash;
 
+/**
+ * 力量方块核心玩法服务。
+ * - CLEAN_ROOM_XML：方块目录链（Force01~Force07）、解锁金币、词条上限与缩放、最大魔方槽位数（5）均取自
+ *   Phase9ForceCatalog；协议操作码固定为 0x1259/0xD652/0x1192/0xE6AA/0x389B。
+ * - CUSTOM：无 XML 配置时的阶梯等级门槛（stage*5）、暂存槽清空双槽状态机、耐受强化金币/材料/保底曲线
+ *   （保底计数复用 p9_traits，键前缀 force_pity:，不改动数据库迁移文件）。
+ */
 public final class Phase9ForceActivities {
   public static final Set<Integer> SUPPORTED_OPCODES = Set.of(0xD652, 0x1192, 0x389B, 0xE6AA, 0x1259);
+  /** CUSTOM：耐受强化类型数量（0..3）与满级上限（15）。 */
+  public static final int TOLERANCE_TYPE_COUNT = 4;
+  public static final int MAX_TOLERANCE_LEVEL = 15;
+  private static final int BPS_SCALE = 10_000;
+  private static final String PITY_KEY_PREFIX = "force_pity:";
 
   public record ForceEntryState(int key, int opt, int saved, int cube) {}
 
@@ -28,42 +42,81 @@ public final class Phase9ForceActivities {
     return SUPPORTED_OPCODES.contains(opcode);
   }
 
-  static void unlock(Phase9Endgame ctx, int hash) throws Exception {
+  /** CUSTOM：按当前强化等级计算所需 P9_Essence 数量。 */
+  public static int enhanceEssenceCost(int level) {
+    Phase9Endgame.require(level >= 0 && level < MAX_TOLERANCE_LEVEL);
+    return 1 + level / 5;
+  }
+
+  /** CUSTOM：按当前强化等级计算所需金币数量。 */
+  public static long enhanceGoldCost(int level) {
+    Phase9Endgame.require(level >= 0 && level < MAX_TOLERANCE_LEVEL);
+    return (level + 1L) * 100L;
+  }
+
+  /** CUSTOM：按当前强化等级返回基础成功率（万分比）。lvl<5 为 100% 必成。 */
+  public static int enhanceSuccessRateBps(int level) {
+    Phase9Endgame.require(level >= 0 && level < MAX_TOLERANCE_LEVEL);
+    if (level < 5) {
+      return BPS_SCALE;
+    }
+    return level < 10 ? 6_000 : 3_500;
+  }
+
+  /** CUSTOM：按当前强化等级返回保底必成次数阈值。 */
+  public static int enhancePityThreshold(int level) {
+    Phase9Endgame.require(level >= 0 && level < MAX_TOLERANCE_LEVEL);
+    if (level < 5) {
+      return 1;
+    }
+    return level < 10 ? 3 : 5;
+  }
+
+  public static void unlock(Phase9Endgame ctx, int hash) throws Exception {
     var entry = ctx.forces().resolve(hash);
     ctx.write(connection -> {
       int step = entry.stage();
       Phase9Endgame.require(
           Phase9Endgame.one(connection, "SELECT level FROM game_character WHERE id=?", ctx.who)
-          >= step * 5);
+              >= entry.requiredLevel());
       if (step > 1) {
-        Phase9Endgame.require(one(connection, "SELECT count(*) FROM p9_force WHERE owner=? AND k=?",
-                                  ctx.who, OpcodeHash.hash("Force0" + (step - 1)))
-            == 1);
+        Phase9Endgame.require(
+            one(connection, "SELECT count(*) FROM p9_force WHERE owner=? AND k=?",
+                ctx.who, OpcodeHash.hash("Force0" + (step - 1)))
+                == 1);
       }
 
       int inserted = exec(
           connection, "INSERT OR IGNORE INTO p9_force(owner,k) VALUES(?,?)", ctx.who, entry.key());
-      if (inserted == 1 && entry.cost() > 0) {
-        ctx.gold(connection, -entry.cost());
+      if (inserted == 1) {
+        if (entry.cost() > 0) {
+          ctx.gold(connection, -entry.cost());
+        }
+        if (entry.unlockMaterialCount() > 0) {
+          ctx.consume(connection, entry.unlockMaterial(), entry.unlockMaterialCount());
+        }
       }
-
       return inserted;
     });
   }
 
-  static void activate(Phase9Endgame ctx, int hash, int cube) throws Exception {
-    Phase9Endgame.require(cube >= 0 && cube < 5);
-    int key = ctx.forces().resolve(hash).key();
+  public static void activate(Phase9Endgame ctx, int hash, int cube) throws Exception {
+    var catalog = ctx.forces();
+    Phase9Endgame.require(cube >= 0 && cube < catalog.maxCubeCount());
+    int key = catalog.resolve(hash).key();
     ctx.write(connection -> {
+      Phase9Endgame.require(
+          one(connection, "SELECT count(*) FROM p9_force WHERE owner=? AND k=?", ctx.who, key)
+              == 1);
       exec(connection, "UPDATE p9_force SET cube=-1 WHERE owner=? AND cube=?", ctx.who, cube);
       Phase9Endgame.require(
           exec(connection, "UPDATE p9_force SET cube=? WHERE owner=? AND k=?", cube, ctx.who, key)
-          == 1);
+              == 1);
       return true;
     });
   }
 
-  static void change(Phase9Endgame ctx, int hash, int opt) throws Exception {
+  public static void change(Phase9Endgame ctx, int hash, int opt) throws Exception {
     change(ctx, hash, opt, new Phase9ResponseData());
   }
 
@@ -72,43 +125,105 @@ public final class Phase9ForceActivities {
     var entry = catalog.resolve(hash);
     var option = catalog.resolve(entry, opt);
     ctx.write(connection -> {
+      // 洗练双槽状态机：先校验方块已激活并同事务扣减消耗，再写入暂存槽 opt 与 pending，不改 saved/applied。
       Phase9Endgame.require(
           exec(connection, "UPDATE p9_force SET opt=? WHERE owner=? AND k=? AND cube>=0",
               OpcodeHash.hash(option.id()), ctx.who, entry.key())
-          == 1);
+              == 1);
+      if (option.goldCost() > 0) {
+        ctx.gold(connection, -option.goldCost());
+      }
+      if (option.materialCount() > 0) {
+        ctx.consume(connection, option.materialItem(), option.materialCount());
+      }
       catalog.roll(connection, ctx.who, entry, option, out);
       return true;
     });
   }
 
-  static void save(Phase9Endgame ctx, int hash) throws Exception {
+  public static void save(Phase9Endgame ctx, int hash) throws Exception {
     int key = ctx.forces().resolve(hash).key();
     ctx.write(connection -> {
+      // CUSTOM：确认保留时禁止在无暂存词条（opt==0）下直接覆盖，确认后必须清空暂存槽 opt=0。
       Phase9Endgame.require(
           exec(connection,
-              "UPDATE p9_force SET saved=opt WHERE owner=? AND k=? AND cube>=0 AND opt<>0", ctx.who,
-              key)
-          == 1);
+              "UPDATE p9_force SET saved=opt,opt=0 WHERE owner=? AND k=? AND cube>=0 AND opt<>0",
+              ctx.who, key)
+              == 1);
       exec(connection, "UPDATE p9_force_stats SET applied=pending WHERE owner=? AND k=?", ctx.who,
           key);
       return true;
     });
   }
 
-  static int enhance(Phase9Endgame ctx, int type) throws Exception {
-    Phase9Endgame.require(type >= 0 && type < 4);
+  /** CUSTOM：放弃本次洗练暂存词条，清空暂存槽 opt=0 与 pending 候选值，保留原有已确认词条。 */
+  public static void discard(Phase9Endgame ctx, int hash) throws Exception {
+    int key = ctx.forces().resolve(hash).key();
+    ctx.write(connection -> {
+      Phase9Endgame.require(
+          exec(connection,
+              "UPDATE p9_force SET opt=0 WHERE owner=? AND k=? AND cube>=0 AND opt<>0",
+              ctx.who, key)
+              == 1);
+      exec(connection, "DELETE FROM p9_force_stats WHERE owner=? AND k=? AND applied=0", ctx.who,
+          key);
+      exec(connection, "UPDATE p9_force_stats SET pending=applied WHERE owner=? AND k=?", ctx.who,
+          key);
+      return true;
+    });
+  }
+
+  public static int enhance(Phase9Endgame ctx, int type) throws Exception {
+    return enhance(ctx, type, () -> ThreadLocalRandom.current().nextInt(BPS_SCALE));
+  }
+
+  /** 支持确定性随机数注入的强化入口，便于回归测试覆盖成功、失败保底累计与保底触发路径。 */
+  public static int enhance(Phase9Endgame ctx, int type, IntSupplier rollBps) throws Exception {
+    Phase9Endgame.require(type >= 0 && type < TOLERANCE_TYPE_COUNT && rollBps != null);
     return ctx.write(connection -> {
       Phase9Endgame.require(Phase9Endgame.one(connection,
-                                "SELECT count(*) FROM p9_force WHERE owner=? AND cube>=0", ctx.who)
-          > 0);
+          "SELECT count(*) FROM p9_force WHERE owner=? AND cube>=0", ctx.who) > 0);
       exec(connection, "INSERT OR IGNORE INTO p9_tolerance VALUES(?,?,0)", ctx.who, type);
       int lvl =
           (int) one(connection, "SELECT lvl FROM p9_tolerance WHERE owner=? AND k=?", ctx.who, type);
-      Phase9Endgame.require(lvl < 15);
-      ctx.consume(connection, "P9_Essence", 1 + lvl / 5);
-      exec(connection, "UPDATE p9_tolerance SET lvl=lvl+1 WHERE owner=? AND k=?", ctx.who, type);
-      return lvl + 1;
+      Phase9Endgame.require(lvl >= 0 && lvl < MAX_TOLERANCE_LEVEL);
+      ctx.gold(connection, -enhanceGoldCost(lvl));
+      ctx.consume(connection, "P9_Essence", enhanceEssenceCost(lvl));
+      return applyEnhanceOutcome(connection, ctx.who, type, lvl, rollBps);
     });
+  }
+
+  private static int applyEnhanceOutcome(
+      Connection connection, long owner, int type, int lvl, IntSupplier rollBps) throws SQLException {
+    String pityKey = PITY_KEY_PREFIX + type;
+    int pity = readPity(connection, owner, pityKey);
+    int threshold = enhancePityThreshold(lvl);
+    int roll = rollBps.getAsInt();
+    Phase9Endgame.require(roll >= 0 && roll < BPS_SCALE);
+    boolean upgraded = (pity + 1 >= threshold) || (roll < enhanceSuccessRateBps(lvl));
+    if (upgraded) {
+      exec(connection, "UPDATE p9_tolerance SET lvl=lvl+1 WHERE owner=? AND k=?", owner, type);
+      writePity(connection, owner, pityKey, 0);
+      return lvl + 1;
+    }
+    writePity(connection, owner, pityKey, pity + 1);
+    return lvl;
+  }
+
+  private static int readPity(Connection connection, long owner, String pityKey) throws SQLException {
+    if (!TradeModels.tableExists(connection, "p9_traits")) {
+      return 0;
+    }
+    return (int) one(connection,
+        "SELECT coalesce(sum(v),0) FROM p9_traits WHERE owner=? AND k=?", owner, pityKey);
+  }
+
+  private static void writePity(Connection connection, long owner, String pityKey, int value)
+      throws SQLException {
+    exec(connection,
+        "INSERT INTO p9_traits(owner,k,v) VALUES(?,?,?) ON CONFLICT(owner,k) DO UPDATE SET"
+            + " v=excluded.v",
+        owner, pityKey, value);
   }
 
   public static int dispatchOp(Phase9Endgame ctx, int opcode, int arg0, int arg1) throws Exception {
@@ -139,12 +254,44 @@ public final class Phase9ForceActivities {
   }
 
   public static ForceSnapshot querySnapshot(Database db, long characterId) throws SQLException {
+    return querySnapshot(db, characterId, null);
+  }
+
+  /** 按静态目录（resourceRoot 可空）查询角色力量方块完整快照与已激活聚合属性加成。 */
+  public static ForceSnapshot querySnapshot(Database db, long characterId, String resourceRoot)
+      throws SQLException {
+    Phase9ForceCatalog catalog =
+        (resourceRoot == null || resourceRoot.isBlank()) ? null : Phase9ForceCatalog.from(resourceRoot);
     try (Connection conn = db.open()) {
       List<ForceEntryState> forces = readForces(conn, characterId);
       List<CubeState> cubes = readCubes(conn, characterId);
       Map<Integer, Integer> tol = readTolerance(conn, characterId);
-      Map<String, Double> stats = aggregateStats(conn, characterId, cubes, tol);
+      Map<String, Double> stats = aggregateStats(conn, characterId, forces, cubes, tol, catalog);
       return new ForceSnapshot(forces, cubes, tol, stats);
+    }
+  }
+
+  /** 聚合查询角色所有已激活力量方块的总属性加成（严格基于静态目录、强化等级与当前已确认词条）。 */
+  public static Map<String, Double> aggregateActiveStats(
+      Database db, long characterId, String resourceRoot) throws SQLException {
+    return querySnapshot(db, characterId, resourceRoot).aggregatedStats();
+  }
+
+  /** 查询角色各耐受强化类型的当前保底累计次数。 */
+  public static Map<Integer, Integer> queryPityLevels(Database db, long characterId)
+      throws SQLException {
+    try (Connection conn = db.open()) {
+      if (!TradeModels.tableExists(conn, "p9_traits")) {
+        return Map.of();
+      }
+      Map<Integer, Integer> out = new TreeMap<>();
+      for (int type = 0; type < TOLERANCE_TYPE_COUNT; type++) {
+        int pity = readPity(conn, characterId, PITY_KEY_PREFIX + type);
+        if (pity > 0) {
+          out.put(type, pity);
+        }
+      }
+      return Map.copyOf(out);
     }
   }
 
@@ -203,26 +350,29 @@ public final class Phase9ForceActivities {
     return Map.copyOf(out);
   }
 
-  private static Map<String, Double> aggregateStats(Connection conn, long owner,
-      List<CubeState> cubes, Map<Integer, Integer> tol) throws SQLException {
+  private static Map<String, Double> aggregateStats(
+      Connection conn,
+      long owner,
+      List<ForceEntryState> forces,
+      List<CubeState> cubes,
+      Map<Integer, Integer> tol,
+      Phase9ForceCatalog catalog)
+      throws SQLException {
     Map<String, Double> totals = new TreeMap<>();
-    if (TradeModels.tableExists(conn, "p9_force_stats")) {
-      String sql =
-          "SELECT name,coalesce(sum(applied),0) FROM p9_force_stats WHERE owner=? GROUP BY name";
-      try (PreparedStatement ps = conn.prepareStatement(sql)) {
-        ps.setLong(1, owner);
-        try (ResultSet rs = ps.executeQuery()) {
-          while (rs.next()) {
-            double v = rs.getDouble(2);
-            if (v != 0.0) {
-              totals.merge(rs.getString(1), v, Double::sum);
-            }
-          }
-        }
+    Set<Integer> activeCubes = new HashSet<>();
+    for (ForceEntryState force : forces) {
+      if (force.cube() >= 0) {
+        activeCubes.add(force.cube());
       }
     }
+    if (activeCubes.isEmpty()) {
+      return Map.of();
+    }
+    addActiveForceStats(conn, owner, catalog, totals);
     for (CubeState cube : cubes) {
-      if (!cube.statName().isBlank() && cube.statValue() != 0.0f) {
+      if (activeCubes.contains(cube.slot())
+          && !cube.statName().isBlank()
+          && cube.statValue() != 0.0f) {
         totals.merge("cube." + cube.statName(), (double) cube.statValue(), Double::sum);
       }
     }
@@ -232,5 +382,36 @@ public final class Phase9ForceActivities {
       }
     });
     return Map.copyOf(totals);
+  }
+
+  private static void addActiveForceStats(
+      Connection conn, long owner, Phase9ForceCatalog catalog, Map<String, Double> totals)
+      throws SQLException {
+    if (!TradeModels.tableExists(conn, "p9_force_stats")) {
+      return;
+    }
+    String sql =
+        "SELECT s.k,s.name,s.applied FROM p9_force_stats s"
+            + " INNER JOIN p9_force f ON f.owner=s.owner AND f.k=s.k"
+            + " WHERE s.owner=? AND f.cube>=0";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, owner);
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          int forceKey = rs.getInt(1);
+          String name = rs.getString(2);
+          int applied = rs.getInt(3);
+          if (applied <= 0) {
+            continue;
+          }
+          Phase9ForceCatalog.Stat meta = catalog == null ? null : catalog.findStat(forceKey, name);
+          int bounded = meta == null ? applied : Math.min(applied, meta.cap());
+          double scaled = meta == null ? bounded : bounded * meta.scale();
+          if (scaled != 0.0) {
+            totals.merge(name, scaled, Double::sum);
+          }
+        }
+      }
+    }
   }
 }
