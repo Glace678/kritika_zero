@@ -203,7 +203,9 @@ public final class Phase9ForceActivities {
     boolean upgraded = (pity + 1 >= threshold) || (roll < enhanceSuccessRateBps(lvl));
     if (upgraded) {
       exec(connection, "UPDATE p9_tolerance SET lvl=lvl+1 WHERE owner=? AND k=?", owner, type);
-      writePity(connection, owner, pityKey, 0);
+      if (pity > 0) {
+        writePity(connection, owner, pityKey, 0);
+      }
       return lvl + 1;
     }
     writePity(connection, owner, pityKey, pity + 1);
@@ -220,6 +222,13 @@ public final class Phase9ForceActivities {
 
   private static void writePity(Connection connection, long owner, String pityKey, int value)
       throws SQLException {
+    if (!TradeModels.tableExists(connection, "p9_traits")) {
+      try (Statement st = connection.createStatement()) {
+        st.execute(
+            "CREATE TABLE IF NOT EXISTS p9_traits("
+                + "owner INTEGER,k TEXT,v INTEGER NOT NULL CHECK(v>=0),PRIMARY KEY(owner,k))");
+      }
+    }
     exec(connection,
         "INSERT INTO p9_traits(owner,k,v) VALUES(?,?,?) ON CONFLICT(owner,k) DO UPDATE SET"
             + " v=excluded.v",
