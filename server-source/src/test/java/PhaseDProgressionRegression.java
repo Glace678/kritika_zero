@@ -158,7 +158,80 @@ public final class PhaseDProgressionRegression {
     check(savedLevel == 11 && unprotFail.consumedRunes().size() == 1
         && notice.contains("降至 +" + savedLevel) && !notice.contains("原等级保留"),
         "failed golden-rune attempt must show the level actually saved");
+    testEnhanceWhitelistClassification();
+    testEnhanceTabAndSlotSafety(db);
     System.out.println("PASS enhance protection scroll, gold rune bonus, downgrade prevention, atomic reject");
+  }
+
+  private static void testEnhanceWhitelistClassification() {
+    check(EnhanceSync.isProtectionItem("Cash_Enhance_DestroyShiled_Rune"),
+        "official destroy-shield fuse with original spelling must be recognized");
+    check(EnhanceSync.runeBonusBps("Cash_Enhance_DestroyShiled_Rune") == 0,
+        "official destroy-shield fuse must not grant rune probability bonus");
+    check(!EnhanceSync.isProtectionItem("Item_Avatar_Shield"),
+        "avatar shield must not be classified as protection item");
+    check(!EnhanceSync.isProtectionItem("Reidentify_Lock_Protect_Stone"),
+        "reidentify lock stone must not be classified as protection item");
+    check(EnhanceSync.runeBonusBps("Event_WhiteRune_GiftBox") == 0,
+        "gift box containing rune substring must not grant rune bonus");
+    check(EnhanceSync.runeBonusBps(null) == 0 && !EnhanceSync.isProtectionItem(null),
+        "null item id must safely return no bonus and no protection");
+  }
+
+  private static void expectIllegalArg(Runnable action, String message) {
+    boolean rejected = false;
+    try {
+      action.run();
+    } catch (IllegalArgumentException expected) {
+      rejected = true;
+    }
+    check(rejected, message);
+  }
+
+  private static void testEnhanceTabAndSlotSafety(Database db) throws Exception {
+    exec(db, "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level) VALUES"
+        + "(18,1,7,7,5009,0,'Event_Bind_GoldRune',6,'LEGENDARY',0.0,3,0,3,0),"
+        + "(19,1,8,8,5010,0,'Event_Bind_EnhanceStone',5,'MIDDLE',0.0,5,0,3,0),"
+        + "(20,1,9,9,5011,0,'Cash_Enhance_DestroyShiled_Rune',7,'RARE',0.0,2,0,1,0),"
+        + "(21,1,9,9,5012,0,'Material_Ore',8,'LOW',0.0,4,0,3,0)");
+
+    long goldBefore = queryLong(db, "SELECT gold FROM game_character WHERE id=1");
+    long stonesBefore = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=14");
+    expectIllegalArg(() -> applyUnchecked(db, 4, "Event_Bind_EnhanceStone", Map.of(7, 1), false),
+        "rune lookup must not match items in non-consume tab");
+    check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=18") == 3,
+        "cross-tab rune decoy must remain untouched");
+    expectIllegalArg(() -> applyUnchecked(db, 8, "Event_Bind_EnhanceStone", Map.of(), false),
+        "stone lookup must not match items in non-consume tab");
+    check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=19") == 5,
+        "cross-tab stone decoy must remain untouched");
+    expectIllegalArg(() -> applyUnchecked(db, 4, "Event_Bind_EnhanceStone", Map.of(4, 1), false),
+        "stone and rune pointing to same slot must throw IllegalArgumentException");
+    check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=14") == stonesBefore
+        && queryLong(db, "SELECT gold FROM game_character WHERE id=1") == goldBefore,
+        "stone/rune slot collision must roll back stone stack and gold");
+    expectIllegalArg(() -> applyUnchecked(db, 9, "Cash_Enhance_DestroyShiled_Rune", Map.of(9, 1), true),
+        "whitelisted rune used as both stone and rune must throw IllegalArgumentException");
+    check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=20") == 2
+        && queryLong(db, "SELECT gold FROM game_character WHERE id=1") == goldBefore,
+        "same-row rune/stone collision must roll back stack and gold");
+    var officialFuse = EnhanceSync.applyWithRunes(
+        db, 1, 0, 0, 4, "Event_Bind_EnhanceStone", Map.of(9, 1), true, new FixedRng(9999), List.of());
+    check(!officialFuse.attempt().improved() && officialFuse.protectedApplied()
+        && !officialFuse.downgraded() && officialFuse.bonusBps() == 0
+        && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=20") == 1
+        && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=21") == 4,
+        "official Cash_Enhance_DestroyShiled_Rune in tab=1 protects without touching tab=3 same slot");
+    exec(db, "DELETE FROM character_inventory WHERE id IN (18,19,20,21)");
+  }
+
+  private static void applyUnchecked(
+      Database db, int stoneSlot, String stoneId, Map<Integer, Integer> runes, boolean protect) {
+    try {
+      EnhanceSync.applyWithRunes(db, 1, 0, 0, stoneSlot, stoneId, runes, protect, new FixedRng(0), List.of());
+    } catch (java.sql.SQLException ex) {
+      throw new AssertionError("Unexpected SQLException: " + ex.getMessage(), ex);
+    }
   }
 
   private static final class FixedRng implements java.util.random.RandomGenerator {
