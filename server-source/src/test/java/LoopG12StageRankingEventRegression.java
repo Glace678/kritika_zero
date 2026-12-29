@@ -256,11 +256,44 @@ public final class LoopG12StageRankingEventRegression {
           dispatchAndDecode(db, altB, P12CombatStageService.OP_START_EVENT_STAGE, vaultBody).get("IsValidationPass")),
           "day2 2nd entry blocked by weekly limit 3/3");
 
-      // Next ISO week resets both daily and weekly limits
+      // Next business week resets both daily and weekly limits
       StageEventLimitStore.useClock(Clock.fixed(Instant.parse("2027-01-04T10:00:00Z"), ZoneOffset.UTC));
       check(Boolean.TRUE.equals(
           dispatchAndDecode(db, altB, P12CombatStageService.OP_START_EVENT_STAGE, vaultBody).get("IsValidationPass")),
           "next week resets weekly quota");
+
+      // Asia/Shanghai 06:00 daily boundary (UTC 21:59:59 vs 22:00:00) & UTC midnight non-reset
+      check("2026-12-28".equals(StageEventLimitStore.dayKey(Instant.parse("2026-12-28T21:59:59Z"))),
+          "05:59:59 CST belongs to previous business day");
+      check("2026-12-29".equals(StageEventLimitStore.dayKey(Instant.parse("2026-12-28T22:00:00Z"))),
+          "06:00:00 CST switches to new business day");
+      check("2026-12-29".equals(StageEventLimitStore.dayKey(Instant.parse("2026-12-29T00:00:01Z"))),
+          "UTC midnight stays in same Asia/Shanghai business day");
+      // Thursday 06:00 CST weekly boundary: 2026-12-31 is Thursday
+      check("2026-12-24".equals(StageEventLimitStore.weekKey(Instant.parse("2026-12-30T21:59:59Z"))),
+          "Thursday 05:59:59 CST stays in previous business week");
+      check("2026-12-31".equals(StageEventLimitStore.weekKey(Instant.parse("2026-12-30T22:00:00Z"))),
+          "Thursday 06:00:00 CST switches to new business week");
+
+      StageEventLimitStore.configureStageLimitRule(dao, "Event_CstBoundary", 1, 5, true, 10);
+      byte[] cstBody = RoleListBuilder.wstr("Event_CstBoundary");
+      StageEventLimitStore.useClock(Clock.fixed(Instant.parse("2026-12-28T21:59:59Z"), ZoneOffset.UTC));
+      check(Boolean.TRUE.equals(
+          dispatchAndDecode(db, altA, P12CombatStageService.OP_START_EVENT_STAGE, cstBody).get("IsValidationPass")),
+          "05:59:59 CST entry 1/1 passes");
+      check(Boolean.FALSE.equals(
+          dispatchAndDecode(db, altB, P12CombatStageService.OP_START_EVENT_STAGE, cstBody).get("IsValidationPass")),
+          "05:59:59 CST entry 2/1 blocked");
+
+      StageEventLimitStore.useClock(Clock.fixed(Instant.parse("2026-12-28T22:00:00Z"), ZoneOffset.UTC));
+      check(Boolean.TRUE.equals(
+          dispatchAndDecode(db, altA, P12CombatStageService.OP_START_EVENT_STAGE, cstBody).get("IsValidationPass")),
+          "06:00:00 CST resets daily limit");
+
+      StageEventLimitStore.useClock(Clock.fixed(Instant.parse("2026-12-29T00:00:01Z"), ZoneOffset.UTC));
+      check(Boolean.FALSE.equals(
+          dispatchAndDecode(db, altB, P12CombatStageService.OP_START_EVENT_STAGE, cstBody).get("IsValidationPass")),
+          "UTC midnight 00:00:01Z does not reset daily limit early");
     } finally {
       StageEventLimitStore.resetClock();
     }

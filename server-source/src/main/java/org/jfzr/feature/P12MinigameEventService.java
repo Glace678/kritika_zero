@@ -11,7 +11,6 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
-import java.time.LocalDate;
 import java.util.Map;
 import java.util.WeakHashMap;
 import org.jfzr.data.Database;
@@ -123,7 +122,7 @@ public final class P12MinigameEventService {
     SocialBody.require(characterId > 0 && packet != null, "invalid paper airplane actor");
     int throwPower = parseOptionalInt(packet.body(), 0, PAPER_AIRPLANE_MAX_DISTANCE, "paper airplane");
     ensureSchemaCommitted(stateDao);
-    String today = LocalDate.now().toString();
+    String today = DailyGrants.businessDay().toString();
     long nowMillis = System.currentTimeMillis();
     PaperAirplaneOutcome outcome =
         stateDao.runAtomic(
@@ -143,7 +142,7 @@ public final class P12MinigameEventService {
     SocialBody.require(characterId > 0 && packet != null, "invalid keypush start actor");
     parseOptionalInt(packet.body(), 0, Integer.MAX_VALUE, "keypush start");
     ensureSchemaCommitted(stateDao);
-    String today = LocalDate.now().toString();
+    String today = DailyGrants.businessDay().toString();
     long nowMillis = System.currentTimeMillis();
     int playCount =
         stateDao.runAtomic(
@@ -177,7 +176,7 @@ public final class P12MinigameEventService {
     int rawStep = parseOptionalInt(packet.body(), 0, BUILDING_MAX_STEP, "building step");
     int step = rawStep == 0 ? 1 : rawStep;
     ensureSchemaCommitted(stateDao);
-    String today = LocalDate.now().toString();
+    String today = DailyGrants.businessDay().toString();
     long nowMillis = System.currentTimeMillis();
     int floorCount =
         stateDao.runAtomic(

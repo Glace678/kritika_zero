@@ -12,9 +12,6 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Clock;
 import java.time.Instant;
-import java.time.LocalDate;
-import java.time.ZoneOffset;
-import java.time.temporal.WeekFields;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -77,15 +74,11 @@ public final class StageEventLimitStore {
   }
 
   public static String dayKey(Instant instant) {
-    return instant.atZone(ZoneOffset.UTC).toLocalDate().toString();
+    return DailyGrants.businessDay(instant).toString();
   }
 
   public static String weekKey(Instant instant) {
-    LocalDate date = instant.atZone(ZoneOffset.UTC).toLocalDate();
-    WeekFields iso = WeekFields.ISO;
-    int year = date.get(iso.weekBasedYear());
-    int week = date.get(iso.weekOfWeekBasedYear());
-    return String.format("%04d-W%02d", year, week);
+    return DailyGrants.businessWeek(instant).toString();
   }
 
   public static void ensureSchema(Connection conn) throws SQLException {
