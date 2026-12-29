@@ -156,6 +156,7 @@ public final class TradeCurrencyOfferRegression {
     verifyProbe3CooldownBlocksBaitAndSwitch(db);
     verifyVersionedOptimisticLock(db);
     verifySocialServiceRoutingAndCooldown(db);
+    verifyAnswerTradeTargetAuthorization(db);
     verifyLegacySchemaMigration();
   }
 
@@ -245,6 +246,37 @@ public final class TradeCurrencyOfferRegression {
     check("COMMITTED".equals(svc.getSession(tradeId).status()), "live trade committed");
     check(scalar(db, "SELECT gold FROM game_character WHERE id=1") == 5000L, "Alice gold conserved");
     check(scalar(db, "SELECT gold FROM game_character WHERE id=2") == 5000L, "Bob gold conserved");
+  }
+
+  private static void verifyAnswerTradeTargetAuthorization(Database db) throws Exception {
+    var svc = new TradeTransactionService(db, Clock.systemUTC(), 0L);
+    long g1 = scalar(db, "SELECT gold FROM game_character WHERE id=1");
+    long g2 = scalar(db, "SELECT gold FROM game_character WHERE id=2");
+    long g3 = scalar(db, "SELECT gold FROM game_character WHERE id=3");
+    long d1 = scalar(db, "SELECT dia FROM game_character WHERE id=1");
+    long d2 = scalar(db, "SELECT dia FROM game_character WHERE id=2");
+    long d3 = scalar(db, "SELECT dia FROM game_character WHERE id=3");
+    var pending = svc.beginTrade(1L, " Bob ");
+    String tradeId = pending.tradeId();
+    check("Bob".equals(pending.targetName()), "beginTrade trims targetName");
+    expectThrows(IllegalArgumentException.class, () -> svc.answerTrade(3L, tradeId, true),
+        "third-party Carol cannot accept Bob's trade");
+    expectThrows(IllegalArgumentException.class, () -> svc.answerTrade(3L, tradeId, false),
+        "third-party Carol cannot reject Bob's trade");
+    check("PENDING".equals(svc.getSession(tradeId).status()), "invite stays PENDING after Carol IDOR");
+    var opened = svc.answerTrade(2L, tradeId, true);
+    check("OPEN".equals(opened.status()) && opened.partnerId() == 2L, "Bob accepts trimmed target invite");
+    svc.putCurrencyOffer(1L, tradeId, 100L, 0L);
+    svc.putCurrencyOffer(2L, tradeId, 100L, 0L);
+    svc.firstConfirm(1L, tradeId);
+    var settled = svc.secondConfirmAndSettle(2L, tradeId);
+    check("COMMITTED".equals(settled.status()), "Bob trade commits cleanly");
+    check(scalar(db, "SELECT gold FROM game_character WHERE id=1") == g1
+        && scalar(db, "SELECT gold FROM game_character WHERE id=2") == g2
+        && scalar(db, "SELECT gold FROM game_character WHERE id=3") == g3, "gold conserved");
+    check(scalar(db, "SELECT dia FROM game_character WHERE id=1") == d1
+        && scalar(db, "SELECT dia FROM game_character WHERE id=2") == d2
+        && scalar(db, "SELECT dia FROM game_character WHERE id=3") == d3, "dia conserved");
   }
 
   private static void verifyLegacySchemaMigration() throws Exception {

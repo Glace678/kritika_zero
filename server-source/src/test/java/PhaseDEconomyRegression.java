@@ -80,6 +80,7 @@ public final class PhaseDEconomyRegression {
       }
       org.jfzr.feature.TradeCurrencyOfferRegression.run(db);
       testTradeLifecycleAndSecurity(db);
+      testTradeAnswerTargetAuthorization();
       testTradeConcurrentAndCrashRecovery(db);
       testCrossPlayerMailAndFullBagRollback(db);
       testAuctionFullCategoriesAndAccounting(db);
@@ -310,6 +311,77 @@ public final class PhaseDEconomyRegression {
     check(scalar(db, "SELECT enhance_level FROM character_inventory WHERE item_serial=1001") == 7L, "enhance preserved");
     check(scalar(db, "SELECT character_id FROM character_inventory WHERE item_serial=2001") == 1L, "2001 moved to Alice");
     check(scalar(db, "SELECT count(*) FROM character_inventory WHERE item_serial=1001") == 1L, "1001 unique");
+  }
+
+  private static void testTradeAnswerTargetAuthorization() throws Exception {
+    Path dir = Files.createTempDirectory("jfzr-trade-target-auth-");
+    try (Database db = new Database(dir.resolve("auth.db").toString(), SoloBalance.VANILLA)) {
+      initSchema(db);
+      var svc = new TradeTransactionService(db, java.time.Clock.systemUTC(), 0L);
+      long totalGold0 = scalar(db, "SELECT COALESCE(SUM(gold),0) FROM game_character");
+      long totalDia0 = scalar(db, "SELECT COALESCE(SUM(dia),0) FROM game_character");
+      long totalItems0 = scalar(db, "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory");
+      long aliceGold0 = gold(db, 1L);
+      long bobGold0 = gold(db, 2L);
+      long carolGold0 = gold(db, 3L);
+      long aliceDia0 = scalar(db, "SELECT dia FROM game_character WHERE id=1");
+      long bobDia0 = scalar(db, "SELECT dia FROM game_character WHERE id=2");
+      long carolDia0 = scalar(db, "SELECT dia FROM game_character WHERE id=3");
+
+      var pending = svc.beginTrade(1L, "Bob");
+      String tid = pending.tradeId();
+      check("PENDING".equals(pending.status()), "target auth invite pending");
+
+      // Third-party Carol (id=3) cannot accept or reject Alice's invite to Bob.
+      expectFail(() -> svc.answerTrade(3L, tid, true), "third-party accept rejected");
+      expectFail(() -> svc.answerTrade(3L, tid, false), "third-party reject rejected");
+      var stillPending = svc.getSession(tid);
+      check("PENDING".equals(stillPending.status()) && stillPending.partnerId() == 0L,
+          "session stays PENDING after third-party IDOR attempts");
+      check(gold(db, 1L) == aliceGold0 && gold(db, 2L) == bobGold0 && gold(db, 3L) == carolGold0,
+          "gold unchanged after IDOR attempts");
+      check(scalar(db, "SELECT dia FROM game_character WHERE id=1") == aliceDia0
+          && scalar(db, "SELECT dia FROM game_character WHERE id=2") == bobDia0
+          && scalar(db, "SELECT dia FROM game_character WHERE id=3") == carolDia0,
+          "dia unchanged after IDOR attempts");
+      check(scalar(db, "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory") == totalItems0,
+          "inventory unchanged after IDOR attempts");
+
+      // Blank target_name in legacy dirty row must also be rejected for any responder.
+      exec(db, "UPDATE trade_sessions SET target_name='   ' WHERE trade_id='" + tid + "'");
+      expectFail(() -> svc.answerTrade(2L, tid, true), "blank target_name accept rejected");
+      expectFail(() -> svc.answerTrade(2L, tid, false), "blank target_name reject rejected");
+      exec(db, "UPDATE trade_sessions SET target_name='Bob' WHERE trade_id='" + tid + "'");
+
+      // Intended target Bob accepts, trades gold/dia + items, and settles with full conservation.
+      var opened = svc.answerTrade(2L, tid, true);
+      check("OPEN".equals(opened.status()) && opened.partnerId() == 2L, "intended target Bob accepted");
+      svc.putItem(1L, tid, 0, 0, 1, 1001L);
+      svc.putItem(2L, tid, 0, 0, 1, 2001L);
+      svc.putCurrencyOffer(1L, tid, 200L, 40L);
+      svc.putCurrencyOffer(2L, tid, 50L, 20L);
+      svc.firstConfirm(1L, tid);
+      var res = svc.secondConfirmAndSettle(2L, tid);
+      check("COMMITTED".equals(res.status()) && res.itemsMovedToInitiator() == 1
+          && res.itemsMovedToPartner() == 1, "authorized trade settled");
+      check(res.diaFee() == 3L, "authorized trade dia fee=3");
+      check(res.initiatorGoldAfter() == aliceGold0 - 150L && res.partnerGoldAfter() == bobGold0 + 150L,
+          "authorized trade gold conserved");
+      check(res.initiatorDiaAfter() == aliceDia0 - 21L && res.partnerDiaAfter() == bobDia0 + 18L,
+          "authorized trade dia conserved after fee");
+      check(scalar(db, "SELECT COALESCE(SUM(gold),0) FROM game_character") == totalGold0,
+          "global gold conserved after authorized trade");
+      check(scalar(db, "SELECT COALESCE(SUM(dia),0) FROM game_character") + res.diaFee() == totalDia0,
+          "global dia + fee conserved after authorized trade");
+      check(scalar(db, "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory") == totalItems0,
+          "global items conserved after authorized trade");
+      check(gold(db, 3L) == carolGold0 && scalar(db, "SELECT dia FROM game_character WHERE id=3") == carolDia0,
+          "third-party Carol untouched");
+      check(scalar(db, "SELECT character_id FROM character_inventory WHERE item_serial=1001") == 2L,
+          "1001 moved to Bob");
+      check(scalar(db, "SELECT character_id FROM character_inventory WHERE item_serial=2001") == 1L,
+          "2001 moved to Alice");
+    }
   }
 
   private static void testTradeConcurrentAndCrashRecovery(Database db) throws Exception {

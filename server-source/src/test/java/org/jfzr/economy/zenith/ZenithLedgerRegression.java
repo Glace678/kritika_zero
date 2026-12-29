@@ -9,10 +9,12 @@ package org.jfzr.economy.zenith;
 import static org.jfzr.economy.zenith.LedgerFixture.ints;
 import static org.jfzr.economy.zenith.LedgerFixture.sale;
 
+import io.netty.channel.embedded.EmbeddedChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.SQLException;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Properties;
 import java.util.Set;
@@ -27,12 +29,15 @@ import org.jfzr.economy.MailService;
 import org.jfzr.economy.MailService.AttachmentSpec;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.TradeModels;
+import org.jfzr.economy.TradeTransactionService;
 import org.jfzr.feature.P12SocialService;
 import org.jfzr.feature.P12StockSaveBridge;
 import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.feature.WriteTxn;
+import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
+import org.jfzr.session.Session;
 
 public final class ZenithLedgerRegression {
   private static final String JOURNAL = "SELECT count(*) FROM economy_double_entry_journal";
@@ -63,6 +68,7 @@ public final class ZenithLedgerRegression {
       ordinaryMail(fx);
       stageClear(fx);
       batchQuestCompletionAndRollbacks(fx);
+      tradeWireConfirmVersion(fx);
       immutable(fx);
       fx.audit();
       int metadataChecks = fallbackMetadataMigration();
@@ -924,6 +930,99 @@ public final class ZenithLedgerRegression {
           insertQuest.executeUpdate();
         }
       }
+    }
+  }
+
+  private static void tradeWireConfirmVersion(LedgerFixture fx) throws Exception {
+    var chA = new EmbeddedChannel();
+    var chB = new EmbeddedChannel();
+    try {
+      Session onlineAlice = new Session("wire-a", chA, null);
+      onlineAlice.account("LedgerAlice");
+      onlineAlice.characterId(1);
+      Session onlineBob = new Session("wire-b", chB, null);
+      onlineBob.account("LedgerBob");
+      onlineBob.characterId(2);
+      for (int op : new int[] {0xD57C, 0x5005}) {
+        Packet emptyLocal = TradeWire.decode(fx.alice, new Packet(op, new byte[0]));
+        fx.check(emptyLocal != null && emptyLocal.bodyLength() == 0, "local 0-byte confirm allowed");
+        Packet emptyOnline = TradeWire.decode(onlineAlice, LedgerFixture.signed(op, new byte[0]));
+        fx.check(emptyOnline != null && emptyOnline.bodyLength() == 0, "online 0-byte confirm allowed");
+        for (int ver : new int[] {0, 1, Integer.MAX_VALUE}) {
+          byte[] payload = new PacketWriter().u32(ver).toByteArray();
+          Packet okLocal = TradeWire.decode(fx.alice, new Packet(op, payload));
+          fx.check(okLocal != null && okLocal.bodyLength() == 4, "local 4-byte confirm allowed ver=" + ver);
+          Packet okOnline = TradeWire.decode(onlineAlice, LedgerFixture.signed(op, payload));
+          fx.check(okOnline != null && okOnline.bodyLength() == 4, "online 4-byte confirm allowed ver=" + ver);
+        }
+        for (int badLen : new int[] {1, 2, 3, 5}) {
+          fx.check(TradeWire.decode(fx.alice, new Packet(op, new byte[badLen])) == null,
+              "local malformed confirm len=" + badLen + " rejected");
+          fx.check(TradeWire.decode(onlineAlice, LedgerFixture.signed(op, new byte[badLen])) == null,
+              "online malformed confirm len=" + badLen + " rejected");
+        }
+        for (long badVer : new long[] {0x8000_0000L, 0xFFFF_FFFFL}) {
+          byte[] overflow = new PacketWriter().u32(badVer).toByteArray();
+          fx.check(TradeWire.decode(fx.alice, new Packet(op, overflow)) == null,
+              "local overflow version rejected");
+          fx.check(TradeWire.decode(onlineAlice, LedgerFixture.signed(op, overflow)) == null,
+              "online overflow version rejected");
+        }
+      }
+      fx.check(TradeWire.decode(onlineAlice, LedgerFixture.signed(0x91E0, new byte[0])) != null,
+          "0-byte cancel allowed");
+      fx.check(TradeWire.decode(onlineAlice, LedgerFixture.signed(0x91E0, new byte[1])) == null,
+          "1-byte cancel rejected");
+      fx.check(TradeWire.decode(onlineAlice, LedgerFixture.signed(0x91E0, ints(1))) == null,
+          "4-byte cancel rejected");
+
+      var dao = new P12WaveStateDao(fx.db);
+      var svc = new TradeTransactionService(fx.db);
+      long goldA0 = fx.value("SELECT gold FROM game_character WHERE id=1");
+      long goldB0 = fx.value("SELECT gold FROM game_character WHERE id=2");
+      System.setProperty(TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP, "0");
+      try {
+        var openRes = new HashMap<String, Object>();
+        P12SocialService.handleWave3(dao, 1, onlineAlice, "TradeSystem",
+            LedgerFixture.signed(0xFDC8, RoleListBuilder.wstr("LedgerBob")), openRes);
+        fx.check("LedgerBob".equals(openRes.get("Target")), "online beginTrade opened");
+        var ansRes = new HashMap<String, Object>();
+        P12SocialService.handleWave3(dao, 2, onlineBob, "TradeSystem",
+            LedgerFixture.signed(0xA631, ints(0)), ansRes);
+        fx.check(!Integer.valueOf(1).equals(ansRes.get("Result")), "online answerTrade accepted");
+        var putRes = new HashMap<String, Object>();
+        P12SocialService.handleWave3(dao, 1, onlineAlice, "TradeSystem",
+            LedgerFixture.signed(0x410E, ints(100, 0)), putRes);
+        fx.check(Integer.valueOf(100).equals(putRes.get("Gold")), "online putGold escrowed");
+        var active = svc.getActiveTradeForCharacter(1L);
+        int ver = active.version();
+        var staleFirst = new HashMap<String, Object>();
+        P12SocialService.handleWave3(dao, 1, onlineAlice, "TradeSystem",
+            LedgerFixture.signed(0xD57C, ints(ver - 1)), staleFirst);
+        fx.check(Integer.valueOf(1).equals(staleFirst.get("Result")), "online 4-byte stale firstConfirm rejected");
+        fx.check("OPEN".equals(svc.getSession(active.tradeId()).status()), "session stays OPEN on stale version");
+        var okFirst = new HashMap<String, Object>();
+        P12SocialService.handleWave3(dao, 1, onlineAlice, "TradeSystem",
+            LedgerFixture.signed(0xD57C, ints(ver)), okFirst);
+        fx.check("LedgerAlice".equals(okFirst.get("Confirmer")), "online 4-byte matching firstConfirm accepted");
+        var staleSecond = new HashMap<String, Object>();
+        P12SocialService.handleWave3(dao, 2, onlineBob, "TradeSystem",
+            LedgerFixture.signed(0x5005, ints(ver)), staleSecond);
+        fx.check(Integer.valueOf(1).equals(staleSecond.get("Result")), "online 4-byte stale secondConfirm rejected");
+        var okSecond = new HashMap<String, Object>();
+        P12SocialService.handleWave3(dao, 2, onlineBob, "TradeSystem",
+            LedgerFixture.signed(0x5005, ints(ver + 1)), okSecond);
+        fx.check(Integer.valueOf(0).equals(okSecond.get("Result")), "online 4-byte matching secondConfirm settled");
+        fx.check("COMMITTED".equals(svc.getSession(active.tradeId()).status()), "online versioned trade committed");
+        fx.check(fx.value("SELECT gold FROM game_character WHERE id=1") == goldA0 - 100L
+            && fx.value("SELECT gold FROM game_character WHERE id=2") == goldB0 + 100L,
+            "online versioned trade gold conserved");
+      } finally {
+        System.clearProperty(TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP);
+      }
+    } finally {
+      chA.finishAndReleaseAll();
+      chB.finishAndReleaseAll();
     }
   }
 
