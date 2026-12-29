@@ -15,6 +15,7 @@ final class AiRoomDrainRegression {
     removedMembershipCannotDeliver(false);
     removedMembershipCannotDeliver(true);
     preservesLatestObservation();
+    wallClockEventsDoNotFreezeMonotonicTicks();
     terminalActorsDoNotPoll();
     var observed = new AtomicReference<CountDownLatch>();
     var existing = workers();
@@ -107,6 +108,43 @@ final class AiRoomDrainRegression {
       }
     }
     System.out.println("AI_CLOCK distinct normal/elite/boss paths matched monotone control");
+  }
+
+  static void wallClockEventsDoNotFreezeMonotonicTicks() {
+    try (var room = new MonsterAiScheduler(
+        () -> new MonsterAiScheduler.TargetSnapshot(7, 180, 0, true), null, null)) {
+      var boss = new MonsterAiBrain(761, MonsterAiBrain.Tier.BOSS, 0, 0, 1000, 0);
+      room.register(boss);
+      var enrage = room.applyDamage(761, 600, System.currentTimeMillis());
+      require(enrage != null && enrage.toState() == MonsterAiBrain.State.ENRAGE,
+          "non-lethal wall-clock hit did not trigger boss enrage");
+      room.tickOnce(500);
+      var exitEnrage = room.tickOnce(2000);
+      require(!exitEnrage.isEmpty() && boss.state() == MonsterAiBrain.State.APPROACH,
+          "boss remained frozen in ENRAGE after wall-clock damage: " + boss.state());
+      var telegraph = room.tickOnce(2200);
+      require(!telegraph.isEmpty() && boss.state() == MonsterAiBrain.State.TELEGRAPH,
+          "boss failed to resume telegraph after enrage exit: " + boss.state());
+      var attack = room.tickOnce(5000);
+      require(!attack.isEmpty() && boss.state() == MonsterAiBrain.State.ATTACK,
+          "boss failed to reach ATTACK after wall-clock damage: " + boss.state());
+    }
+    try (var room = new MonsterAiScheduler(
+        () -> new MonsterAiScheduler.TargetSnapshot(7, 180, 0, true), null, null)) {
+      var boss = new MonsterAiBrain(762, MonsterAiBrain.Tier.BOSS, 0, 0, 2000, 0);
+      room.register(boss);
+      room.tickOnce(100);
+      room.tickOnce(400);
+      room.tickOnce(500);
+      require(boss.isInterruptWindow(), "boss did not open interrupt window");
+      var interrupted = room.tryInterrupt(762, System.currentTimeMillis());
+      require(interrupted != null && interrupted.toState() == MonsterAiBrain.State.RECOVER
+          && boss.isCounterWindow(), "wall-clock tryInterrupt did not enter RECOVER");
+      var recovered = room.tickOnce(2000);
+      require(!recovered.isEmpty() && boss.state() == MonsterAiBrain.State.APPROACH,
+          "boss remained frozen in RECOVER after wall-clock interrupt: " + boss.state());
+    }
+    System.out.println("AI_CLOCK_DOMAIN wall-clock damage and interrupt do not freeze monotonic ticks");
   }
 
   static void terminalActorsDoNotPoll() throws InterruptedException {

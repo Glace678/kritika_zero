@@ -434,6 +434,13 @@ public final class MonsterAiBrain {
     return MonsterAiOutbox.snapshot(this, actionSerial, nowSec);
   }
 
+  long stateEnteredMs() { return stateEnteredMs; }
+
+  void rebaseClock(long normalizedNowMs) {
+    this.stateEnteredMs = normalizedNowMs;
+    this.lastTickMs = normalizedNowMs;
+  }
+
   public int serial() { return serial; }
   public Tier tier() { return profile.tier(); }
   public TierProfile profile() { return profile; }

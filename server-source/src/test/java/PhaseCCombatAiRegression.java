@@ -339,6 +339,52 @@ public final class PhaseCCombatAiRegression {
       check(calls.get() == 2 && times.size() == 1 && Math.abs(times.get(0) - 0.1F) < 0.001F,
           "outbox recovers after Error and preserves ms precision");
     }
+    verifyOutboxBackpressure();
+  }
+
+  private static void verifyOutboxBackpressure() {
+    var aliveTarget = new MonsterAiScheduler.TargetSnapshot(20, 80, 0, true);
+    var target = new AtomicReference<>(aliveTarget);
+    var roomRef = new AtomicReference<MonsterAiScheduler>();
+    var delivered = new java.util.concurrent.atomic.AtomicInteger();
+    var packets = new java.util.concurrent.atomic.AtomicInteger();
+    var victimDeadDelivered = new java.util.concurrent.atomic.AtomicBoolean();
+    var recoveryDeadDelivered = new java.util.concurrent.atomic.AtomicBoolean();
+    try (var room = new MonsterAiScheduler(
+        target::get,
+        event -> {
+          int count = delivered.incrementAndGet();
+          if (event.serial() == 421 && event.toState() == MonsterAiBrain.State.DEAD) {
+            victimDeadDelivered.set(true);
+          }
+          if (event.serial() == 450 && event.toState() == MonsterAiBrain.State.DEAD) {
+            recoveryDeadDelivered.set(true);
+          }
+          if (count == 1) {
+            var scheduler = roomRef.get();
+            scheduler.applyDamage(421, 500, 1001);
+            for (int step = 0; step < 460; step++) {
+              target.set((step & 1) == 0 ? MonsterAiScheduler.TargetSnapshot.NONE : aliveTarget);
+              scheduler.tickOnce(1010L + step * 10L);
+            }
+          }
+        },
+        packet -> packets.incrementAndGet())) {
+      roomRef.set(room);
+      room.register(new MonsterAiBrain(421, MonsterAiBrain.Tier.NORMAL, 0, 0, 300, 0));
+      for (int i = 0; i < 10; i++) {
+        room.register(new MonsterAiBrain(430 + i, MonsterAiBrain.Tier.NORMAL, 0, 0, 1000, 0));
+      }
+      room.tickOnce(1000);
+      int afterBurst = delivered.get();
+      check(afterBurst <= 4097 && afterBurst == 4097,
+          "outbox capped pending burst at 4096 (delivered=" + afterBurst + ")");
+      check(victimDeadDelivered.get(), "outbox preserved terminal DEAD event under backpressure");
+      check(packets.get() == afterBurst, "outbox delivered matching packet count under backpressure");
+      room.register(new MonsterAiBrain(450, MonsterAiBrain.Tier.NORMAL, 0, 0, 300, 0));
+      room.applyDamage(450, 500, 9999);
+      check(recoveryDeadDelivered.get(), "outbox resumed normal draining after backpressure burst");
+    }
   }
 
   private static void await(java.util.concurrent.CountDownLatch gate) {

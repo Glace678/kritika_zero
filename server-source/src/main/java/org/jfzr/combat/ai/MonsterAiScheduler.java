@@ -31,6 +31,7 @@ public final class MonsterAiScheduler implements AutoCloseable {
   private static final Logger log = LoggerFactory.getLogger(MonsterAiScheduler.class);
   private static final long DEFAULT_TICK_MS = 100L;
   private static final int MAX_THREADS = 4;
+  private static final long WALL_CLOCK_THRESHOLD_MS = 1_000_000_000_000L;
 
   public record TargetSnapshot(int serial, double x, double z, boolean alive) {
     public static final TargetSnapshot NONE = new TargetSnapshot(0, 0.0, 0.0, false);
@@ -41,6 +42,10 @@ public final class MonsterAiScheduler implements AutoCloseable {
   private final Supplier<TargetSnapshot> targetSupplier;
   private final MonsterAiOutbox outbox;
   private final long originNanos = System.nanoTime();
+  private final Object clockLock = new Object();
+  private long wallClockOriginMs = Long.MIN_VALUE;
+  private long wallClockAnchorMs;
+  private long lastMonotonicMs = Long.MIN_VALUE;
   private static final class Registration {
     final MonsterAiBrain brain;
 
@@ -161,6 +166,12 @@ public final class MonsterAiScheduler implements AutoCloseable {
     if (brain == null) {
       return;
     }
+    synchronized (brain) {
+      long enteredMs = brain.stateEnteredMs();
+      if (enteredMs >= WALL_CLOCK_THRESHOLD_MS) {
+        brain.rebaseClock(normalizeNowMs(enteredMs));
+      }
+    }
     synchronized (attackers) {
       var previous = brains.get(brain.serial());
       if (previous == null || previous.brain != brain) {
@@ -201,10 +212,11 @@ public final class MonsterAiScheduler implements AutoCloseable {
     if (!hasLivingActor()) {
       return List.of();
     }
-    return tickLivingRoom(nowMs);
+    return tickLivingRoom(normalizeNowMs(nowMs));
   }
 
   private List<MonsterAiBrain.AiEvent> tickLivingRoom(long nowMs) {
+    recordMonotonicNowMs(nowMs);
     TargetSnapshot provided = targetSupplier.get();
     TargetSnapshot target = provided == null ? TargetSnapshot.NONE : provided;
     List<MonsterAiBrain.AiEvent> events = new ArrayList<>();
@@ -253,12 +265,22 @@ public final class MonsterAiScheduler implements AutoCloseable {
 
   public MonsterAiBrain.AiEvent applyDamage(int serial, double amount, long nowMs) {
     var registration = brains.get(serial);
-    return registration == null ? null : change(registration, nowMs, brain -> brain.applyDamage(amount, nowMs));
+    if (registration == null) {
+      return null;
+    }
+    long normalizedNowMs = normalizeNowMs(nowMs);
+    recordMonotonicNowMs(normalizedNowMs);
+    return change(registration, normalizedNowMs, brain -> brain.applyDamage(amount, normalizedNowMs));
   }
 
   public MonsterAiBrain.AiEvent tryInterrupt(int serial, long nowMs) {
     var registration = brains.get(serial);
-    return registration == null ? null : change(registration, nowMs, brain -> brain.tryInterrupt(nowMs));
+    if (registration == null) {
+      return null;
+    }
+    long normalizedNowMs = normalizeNowMs(nowMs);
+    recordMonotonicNowMs(normalizedNowMs);
+    return change(registration, normalizedNowMs, brain -> brain.tryInterrupt(normalizedNowMs));
   }
 
   private MonsterAiBrain.AiEvent change(Registration registration, long nowMs,
@@ -283,6 +305,32 @@ public final class MonsterAiScheduler implements AutoCloseable {
       outbox.drain();
     }
     return event;
+  }
+
+  private long normalizeNowMs(long rawNowMs) {
+    if (rawNowMs < WALL_CLOCK_THRESHOLD_MS) {
+      return rawNowMs;
+    }
+    synchronized (clockLock) {
+      long floor = lastMonotonicMs == Long.MIN_VALUE ? 0L : lastMonotonicMs;
+      if (running.get()) {
+        return Math.max(monotonicNowMs(), floor);
+      }
+      if (wallClockOriginMs == Long.MIN_VALUE) {
+        wallClockOriginMs = rawNowMs;
+        wallClockAnchorMs = floor;
+      }
+      long mapped = wallClockAnchorMs + Math.max(0L, rawNowMs - wallClockOriginMs);
+      return Math.max(floor, mapped);
+    }
+  }
+
+  private void recordMonotonicNowMs(long nowMs) {
+    synchronized (clockLock) {
+      if (nowMs > lastMonotonicMs) {
+        lastMonotonicMs = nowMs;
+      }
+    }
   }
 
   private long monotonicNowMs() {
