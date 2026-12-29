@@ -42,8 +42,6 @@ final class P12CashExchange {
 
   private P12CashExchange() {}
 
-  private record ExpiredCandidate(long orderId, int sellerId, long remainingGold) {}
-
   static void ensureMetaSchema(P12WaveStateDao stateDao) {
     if (stateDao == null || stateDao.database() == null) {
       return;
@@ -144,20 +142,60 @@ final class P12CashExchange {
       overrides.put("Result", 1);
       return true;
     }
-    P12StockSaveBridge.StockActionResult stock =
-        P12StockSaveBridge.unregisterCashExchangeGoldAtomic(stateDao, characterId, orderId);
-    if (stock.rejected()) {
+    P12StockSaveBridge.Outcome outcome =
+        unregisterOrderAtomic(stateDao, characterId, orderId, System.currentTimeMillis());
+    if (outcome == P12StockSaveBridge.Outcome.REJECTED) {
       overrides.put("Result", 1);
-    } else if (stock.applied()) {
-      markMetaTerminal(stateDao, orderId, "CANCELLED");
+    } else if (outcome == P12StockSaveBridge.Outcome.COMMITTED) {
       overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
-    } else {
-      if (stateDao.updateCashExchangeStatus(orderId, characterId, "CANCELLED")) {
-        markMetaTerminal(stateDao, orderId, "CANCELLED");
-      }
     }
     overrides.put("OidCashExchange", orderId);
     return true;
+  }
+
+  private static P12StockSaveBridge.Outcome unregisterOrderAtomic(
+      P12WaveStateDao stateDao, int characterId, long orderId, long nowMillis) {
+    if (stateDao == null || characterId <= 0 || orderId <= 0L) {
+      return P12StockSaveBridge.Outcome.REJECTED;
+    }
+    ensureMetaSchema(stateDao);
+    try {
+      return stateDao.runAtomic(
+          true, connection -> executeUnregisterInTx(connection, characterId, orderId, nowMillis));
+    } catch (BusinessRejectionException rejected) {
+      return P12StockSaveBridge.Outcome.REJECTED;
+    }
+  }
+
+  private static P12StockSaveBridge.Outcome executeUnregisterInTx(
+      Connection connection, int characterId, long orderId, long nowMillis) throws SQLException {
+    if (P12StockSaveBridge.isEnabled() && TradeModels.tableExists(connection, "game_character")) {
+      if (!StockLedgerRows.hasStockCharacter(connection, characterId)) {
+        throw new BusinessRejectionException("Unknown stock owner");
+      }
+      long refundGold = StockLedgerRows.cancelListedOrderInTx(connection, orderId, characterId, nowMillis);
+      if (refundGold <= 0L) {
+        throw new BusinessRejectionException("Order not LISTED for seller");
+      }
+      var quote = CashEscrow.withdraw(connection, orderId, characterId, refundGold);
+      long nextGold = StockLedgerRows.adjustCharacterWallet(connection, characterId, refundGold, 0L)[0];
+      quote.cancel(connection, nextGold);
+      markMetaTerminalInTx(connection, orderId, "CANCELLED", nowMillis);
+      return P12StockSaveBridge.Outcome.COMMITTED;
+    }
+    String updateSql =
+        "UPDATE p12_cash_exchange_order SET status = 'CANCELLED', updated_at = ?"
+            + " WHERE order_id = ? AND character_id = ? AND status = 'LISTED'";
+    try (PreparedStatement stmt = connection.prepareStatement(updateSql)) {
+      stmt.setLong(1, nowMillis);
+      stmt.setLong(2, orderId);
+      stmt.setInt(3, characterId);
+      if (stmt.executeUpdate() != 1) {
+        return P12StockSaveBridge.Outcome.REJECTED;
+      }
+    }
+    markMetaTerminalInTx(connection, orderId, "CANCELLED", nowMillis);
+    return P12StockSaveBridge.Outcome.NOT_APPLICABLE;
   }
 
   private static boolean handleCashExchangeRegister(
@@ -181,8 +219,11 @@ final class P12CashExchange {
       return true;
     }
     float rate = (float) ((double) goldAmount / salePrice);
+    long now = System.currentTimeMillis();
+    long hours = rawHours == 0 ? DEFAULT_ORDER_HOURS : rawHours;
+    long expiresAt = now + hours * HOUR_MS;
     P12StockSaveBridge.StockActionResult stock =
-        P12StockSaveBridge.registerQuotedGoldAtomic(stateDao, characterId, goldAmount, salePrice);
+        registerOrderAtomic(stateDao, characterId, goldAmount, salePrice, rate, expiresAt, now);
     if (stock.rejected()) {
       overrides.put("Result", 1);
       return true;
@@ -190,12 +231,7 @@ final class P12CashExchange {
     if (stock.applied()) {
       overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
     }
-    long orderId =
-        stock.applied()
-            ? stock.primaryId()
-            : stateDao.insertCashExchangeOrder(characterId, goldAmount, rate, "LISTED");
-    long hours = rawHours == 0 ? DEFAULT_ORDER_HOURS : rawHours;
-    recordOrderMeta(stateDao, orderId, characterId, goldAmount, salePrice, System.currentTimeMillis() + hours * HOUR_MS);
+    long orderId = stock.primaryId();
     String seller = clientSession.account() == null ? "" : clientSession.account();
     overrides.put("CashExchangeSerial", orderId);
     overrides.put("SellerId", seller);
@@ -203,6 +239,58 @@ final class P12CashExchange {
     overrides.put("Cash", salePrice);
     overrides.put("ExchangeRate", rate);
     return true;
+  }
+
+  private static P12StockSaveBridge.StockActionResult registerOrderAtomic(
+      P12WaveStateDao stateDao,
+      int characterId,
+      long goldAmount,
+      long salePrice,
+      float rate,
+      long expiresAt,
+      long nowMillis) {
+    if (stateDao == null || characterId <= 0 || !Float.isFinite(rate) || rate <= 0.0F) {
+      return new P12StockSaveBridge.StockActionResult(P12StockSaveBridge.Outcome.REJECTED, 0L, 0L);
+    }
+    boolean stockEnabled = P12StockSaveBridge.isEnabled();
+    if (stockEnabled && !P12MarketAudit.enforceRuntimeArbitrageGuard(stateDao)) {
+      return new P12StockSaveBridge.StockActionResult(P12StockSaveBridge.Outcome.REJECTED, 0L, 0L);
+    }
+    ensureMetaSchema(stateDao);
+    try {
+      return stateDao.runAtomic(
+          true,
+          connection ->
+              executeRegisterInTx(
+                  connection, stockEnabled, characterId, goldAmount, salePrice, rate, expiresAt, nowMillis));
+    } catch (BusinessRejectionException rejected) {
+      return new P12StockSaveBridge.StockActionResult(P12StockSaveBridge.Outcome.REJECTED, 0L, 0L);
+    }
+  }
+
+  private static P12StockSaveBridge.StockActionResult executeRegisterInTx(
+      Connection connection,
+      boolean stockEnabled,
+      int characterId,
+      long goldAmount,
+      long salePrice,
+      float rate,
+      long expiresAt,
+      long nowMillis)
+      throws SQLException {
+    if (stockEnabled && TradeModels.tableExists(connection, "game_character")) {
+      if (!StockLedgerRows.hasStockCharacter(connection, characterId)) {
+        throw new BusinessRejectionException("Unknown stock owner");
+      }
+      long nextGold = StockLedgerRows.adjustCharacterWallet(connection, characterId, -goldAmount, 0L)[0];
+      long orderId = StockLedgerRows.insertExchangeOrder(connection, characterId, goldAmount, rate, nowMillis);
+      new CashEscrow(orderId, characterId, goldAmount, salePrice).register(connection, nextGold);
+      recordOrderMetaInTx(connection, orderId, characterId, goldAmount, salePrice, expiresAt, nowMillis);
+      return new P12StockSaveBridge.StockActionResult(P12StockSaveBridge.Outcome.COMMITTED, orderId, nextGold);
+    }
+    long orderId = StockLedgerRows.insertExchangeOrder(connection, characterId, goldAmount, rate, nowMillis);
+    recordOrderMetaInTx(connection, orderId, characterId, goldAmount, salePrice, expiresAt, nowMillis);
+    return new P12StockSaveBridge.StockActionResult(P12StockSaveBridge.Outcome.NOT_APPLICABLE, orderId, 0L);
   }
 
   private static boolean handleCashExchangeBuyGold(
@@ -242,28 +330,107 @@ final class P12CashExchange {
       return true;
     }
     String idemKey = "buy_gold:" + orderSerial;
-    var stock = P12StockSaveBridge.buyQuotedGoldAtomic(
-        stateDao, characterId, orderSerial, idemKey, goldAmount, cashAmount);
-    if (stock.applied()) {
-      markMetaTerminal(stateDao, orderSerial, "MATCHED");
+    P12StockSaveBridge.Outcome full =
+        buyFullOrderAtomic(stateDao, characterId, orderSerial, idemKey, goldAmount, cashAmount, now);
+    if (full == P12StockSaveBridge.Outcome.COMMITTED) {
       overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
       overrides.put("Result", 0);
       return true;
     }
-    if (stock.rejected()) {
-      overrides.put("Result", 1);
-      return true;
-    }
-    if (orderSerial > 0L && stateDao.tryMatchExistingCashExchangeOrder(orderSerial) < 0) {
-      overrides.put("Result", 1);
-      return true;
-    }
-    boolean claimed = stateDao.claimIdempotencyKey(characterId, idemKey, "CashExchange.BuyGold");
-    if (claimed) {
-      markMetaTerminal(stateDao, orderSerial, "MATCHED");
-    }
-    overrides.put("Result", claimed ? 0 : 1);
+    overrides.put("Result", full == P12StockSaveBridge.Outcome.NOT_APPLICABLE ? 0 : 1);
     return true;
+  }
+
+  private static P12StockSaveBridge.Outcome buyFullOrderAtomic(
+      P12WaveStateDao stateDao,
+      int buyerId,
+      long orderId,
+      String idemKey,
+      long declaredGold,
+      long declaredDiaCost,
+      long nowMillis) {
+    if (stateDao == null || buyerId <= 0 || orderId <= 0L) {
+      return P12StockSaveBridge.Outcome.REJECTED;
+    }
+    ensureMetaSchema(stateDao);
+    try {
+      return stateDao.runAtomic(
+          true,
+          connection ->
+              executeFullBuyInTx(
+                  connection, buyerId, orderId, idemKey, declaredGold, declaredDiaCost, nowMillis));
+    } catch (BusinessRejectionException rejected) {
+      return P12StockSaveBridge.Outcome.REJECTED;
+    }
+  }
+
+  private static P12StockSaveBridge.Outcome executeFullBuyInTx(
+      Connection connection,
+      int buyerId,
+      long orderId,
+      String idemKey,
+      long declaredGold,
+      long declaredDiaCost,
+      long nowMillis)
+      throws SQLException {
+    if (P12StockSaveBridge.isEnabled() && TradeModels.tableExists(connection, "game_character")) {
+      if (!StockLedgerRows.hasStockCharacter(connection, buyerId)) {
+        throw new BusinessRejectionException("Unknown stock owner");
+      }
+      if (!StockLedgerRows.claimIdemInTx(connection, buyerId, idemKey, "CashExchange.BuyGold", nowMillis)) {
+        throw new BusinessRejectionException("Duplicate BuyGold idempotency key");
+      }
+      P12WaveStateDao.CashExchangeOrderRow order =
+          StockLedgerRows.matchListedOrderInTx(connection, orderId, nowMillis);
+      if (order == null) {
+        throw new BusinessRejectionException("Exchange order unavailable");
+      }
+      var quote = CashEscrow.withdraw(connection, orderId, order.sellerCharacterId(), order.goldAmount());
+      if (buyerId == quote.seller() || declaredDiaCost != quote.dia() || declaredGold != quote.gold()) {
+        throw new BusinessRejectionException("Order terms do not match the seller quote");
+      }
+      long[] buyer = StockLedgerRows.adjustCharacterWallet(connection, buyerId, quote.gold(), -quote.dia());
+      long[] seller = StockLedgerRows.adjustCharacterWallet(connection, quote.seller(), 0L, quote.dia());
+      quote.match(connection, buyerId, buyer, seller);
+      markMetaTerminalInTx(connection, orderId, "MATCHED", nowMillis);
+      return P12StockSaveBridge.Outcome.COMMITTED;
+    }
+    if (!tryMatchFallbackOrderInTx(connection, orderId, nowMillis)) {
+      throw new BusinessRejectionException("Order already matched or unavailable");
+    }
+    if (!StockLedgerRows.claimIdemInTx(connection, buyerId, idemKey, "CashExchange.BuyGold", nowMillis)) {
+      throw new BusinessRejectionException("Duplicate BuyGold idempotency key");
+    }
+    markMetaTerminalInTx(connection, orderId, "MATCHED", nowMillis);
+    return P12StockSaveBridge.Outcome.NOT_APPLICABLE;
+  }
+
+  private static boolean tryMatchFallbackOrderInTx(
+      Connection connection, long orderId, long nowMillis) throws SQLException {
+    String status = null;
+    try (PreparedStatement query =
+        connection.prepareStatement("SELECT status FROM p12_cash_exchange_order WHERE order_id = ?")) {
+      query.setLong(1, orderId);
+      try (ResultSet rows = query.executeQuery()) {
+        if (rows.next()) {
+          status = rows.getString(1);
+        }
+      }
+    }
+    if (status == null) {
+      return true;
+    }
+    if (!"LISTED".equals(status)) {
+      return false;
+    }
+    String updateSql =
+        "UPDATE p12_cash_exchange_order SET status = 'MATCHED', updated_at = ?"
+            + " WHERE order_id = ? AND status = 'LISTED'";
+    try (PreparedStatement update = connection.prepareStatement(updateSql)) {
+      update.setLong(1, nowMillis);
+      update.setLong(2, orderId);
+      return update.executeUpdate() == 1;
+    }
   }
 
   private static P12StockSaveBridge.Outcome tryPartialBuyAtomic(
@@ -313,11 +480,13 @@ final class P12CashExchange {
     long[] buyer = StockLedgerRows.adjustCharacterWallet(connection, buyerId, buyGold, -buyDia);
     long[] seller = StockLedgerRows.adjustCharacterWallet(connection, sellerId, 0L, buyDia);
     String escrowAcct = "exchange:" + orderId;
-    var journal = new UnifiedGameLedgerRepository(connection, OP_CASH_EXCHANGE_BUY_GOLD, "partial:" + escrowAcct);
-    journal.transfer(escrowAcct, UnifiedGameLedgerRepository.player(buyerId), "GOLD", 0, buyGold, remGold - buyGold, buyer[0]);
+    long nextRemGold = remGold - buyGold;
+    String partialKey = "partial:" + escrowAcct + ":" + buyerId + ":" + remGold + ":" + nextRemGold;
+    var journal = new UnifiedGameLedgerRepository(connection, OP_CASH_EXCHANGE_BUY_GOLD, partialKey);
+    journal.transfer(escrowAcct, UnifiedGameLedgerRepository.player(buyerId), "GOLD", 0, buyGold, nextRemGold, buyer[0]);
     journal.transfer(UnifiedGameLedgerRepository.player(buyerId), UnifiedGameLedgerRepository.player(sellerId),
         "DIA", 0, buyDia, buyer[1], seller[1]);
-    updatePartialMeta(connection, orderId, remGold - buyGold, remDia - buyDia, nowMillis);
+    updatePartialMeta(connection, orderId, nextRemGold, remDia - buyDia, nowMillis);
     return P12StockSaveBridge.Outcome.COMMITTED;
   }
 
@@ -385,27 +554,27 @@ final class P12CashExchange {
       return 0;
     }
     ensureMetaSchema(stateDao);
-    List<ExpiredCandidate> candidates =
+    List<Long> candidateOrderIds =
         stateDao.runAtomic(
             false,
             connection -> {
-              List<ExpiredCandidate> list = new ArrayList<>();
+              List<Long> list = new ArrayList<>();
               String sql =
-                  "SELECT order_id, seller_id, remaining_gold FROM p12_cash_exchange_meta"
+                  "SELECT order_id FROM p12_cash_exchange_meta"
                       + " WHERE status IN ('LISTED','PARTIAL') AND expires_at > 0 AND expires_at <= ?";
               try (PreparedStatement stmt = connection.prepareStatement(sql)) {
                 stmt.setLong(1, nowMillis);
                 try (ResultSet rows = stmt.executeQuery()) {
                   while (rows.next()) {
-                    list.add(new ExpiredCandidate(rows.getLong(1), rows.getInt(2), rows.getLong(3)));
+                    list.add(rows.getLong(1));
                   }
                 }
               }
               return list;
             });
     int expired = 0;
-    for (ExpiredCandidate candidate : candidates) {
-      if (expireSingleOrderAtomic(stateDao, candidate, nowMillis)) {
+    for (long orderId : candidateOrderIds) {
+      if (expireSingleOrderAtomic(stateDao, orderId, nowMillis)) {
         expired++;
       }
     }
@@ -413,41 +582,73 @@ final class P12CashExchange {
   }
 
   private static boolean expireSingleOrderAtomic(
-      P12WaveStateDao stateDao, ExpiredCandidate candidate, long nowMillis) {
+      P12WaveStateDao stateDao, long orderId, long nowMillis) {
     try {
       return stateDao.runAtomic(
-          true,
-          connection -> {
-            String orderSql =
-                "UPDATE p12_cash_exchange_order SET status = 'EXPIRED', updated_at = ?"
-                    + " WHERE order_id = ? AND character_id = ? AND status = 'LISTED'";
-            try (PreparedStatement stmt = connection.prepareStatement(orderSql)) {
-              stmt.setLong(1, nowMillis);
-              stmt.setLong(2, candidate.orderId());
-              stmt.setInt(3, candidate.sellerId());
-              if (stmt.executeUpdate() != 1) {
-                markMetaTerminalInTx(connection, candidate.orderId(), "EXPIRED", nowMillis);
-                return false;
-              }
-            }
-            if (TradeModels.tableExists(connection, "game_character")
-                && TradeModels.tableExists(connection, "economy_cash_escrow")
-                && StockLedgerRows.hasStockCharacter(connection, candidate.sellerId())
-                && candidate.remainingGold() > 0L) {
-              var quote =
-                  CashEscrow.withdraw(
-                      connection, candidate.orderId(), candidate.sellerId(), candidate.remainingGold());
-              long nextGold =
-                  StockLedgerRows.adjustCharacterWallet(
-                      connection, candidate.sellerId(), candidate.remainingGold(), 0L)[0];
-              quote.cancel(connection, nextGold);
-            }
-            markMetaTerminalInTx(connection, candidate.orderId(), "EXPIRED", nowMillis);
-            return true;
-          });
+          true, connection -> executeExpireSingleOrderInTx(connection, orderId, nowMillis));
     } catch (BusinessRejectionException rejected) {
       return false;
     }
+  }
+
+  private static boolean executeExpireSingleOrderInTx(
+      Connection connection, long orderId, long nowMillis) throws SQLException {
+    String selectSql =
+        "SELECT o.character_id, o.gold_amount, o.status, m.status, m.expires_at"
+            + " FROM p12_cash_exchange_order o"
+            + " JOIN p12_cash_exchange_meta m ON m.order_id = o.order_id"
+            + " WHERE o.order_id = ?";
+    int sellerId;
+    long orderGold;
+    try (PreparedStatement stmt = connection.prepareStatement(selectSql)) {
+      stmt.setLong(1, orderId);
+      try (ResultSet rows = stmt.executeQuery()) {
+        if (!rows.next()) {
+          return false;
+        }
+        sellerId = rows.getInt(1);
+        orderGold = rows.getLong(2);
+        String orderStatus = rows.getString(3);
+        String metaStatus = rows.getString(4);
+        long expiresAt = rows.getLong(5);
+        boolean activeMeta = "LISTED".equals(metaStatus) || "PARTIAL".equals(metaStatus);
+        if (!"LISTED".equals(orderStatus) || !activeMeta || expiresAt <= 0L || expiresAt > nowMillis) {
+          return false;
+        }
+      }
+    }
+    String orderSql =
+        "UPDATE p12_cash_exchange_order SET status = 'EXPIRED', updated_at = ?"
+            + " WHERE order_id = ? AND character_id = ? AND status = 'LISTED'";
+    try (PreparedStatement stmt = connection.prepareStatement(orderSql)) {
+      stmt.setLong(1, nowMillis);
+      stmt.setLong(2, orderId);
+      stmt.setInt(3, sellerId);
+      if (stmt.executeUpdate() != 1) {
+        return false;
+      }
+    }
+    refundExpiredEscrowInTx(connection, orderId, sellerId, orderGold);
+    markMetaTerminalInTx(connection, orderId, "EXPIRED", nowMillis);
+    return true;
+  }
+
+  private static void refundExpiredEscrowInTx(
+      Connection connection, long orderId, int sellerId, long orderGold) throws SQLException {
+    if (orderGold <= 0L
+        || !TradeModels.tableExists(connection, "game_character")
+        || !TradeModels.tableExists(connection, "economy_cash_escrow")
+        || !StockLedgerRows.hasStockCharacter(connection, sellerId)) {
+      return;
+    }
+    long[] escrow = readEscrowRow(connection, orderId);
+    if (escrow == null || escrow[1] <= 0L) {
+      return;
+    }
+    long refundGold = escrow[1];
+    var quote = CashEscrow.withdraw(connection, orderId, sellerId, refundGold);
+    long nextGold = StockLedgerRows.adjustCharacterWallet(connection, sellerId, refundGold, 0L)[0];
+    quote.cancel(connection, nextGold);
   }
 
   static List<CashExchangeOrderView> listActiveOrders(
@@ -494,33 +695,33 @@ final class P12CashExchange {
         });
   }
 
-  private static void recordOrderMeta(
-      P12WaveStateDao stateDao, long orderId, int sellerId, long gold, long dia, long expiresAt) {
+  private static void recordOrderMetaInTx(
+      Connection connection,
+      long orderId,
+      int sellerId,
+      long gold,
+      long dia,
+      long expiresAt,
+      long now)
+      throws SQLException {
     if (orderId <= 0L) {
       return;
     }
-    ensureMetaSchema(stateDao);
-    long now = System.currentTimeMillis();
-    stateDao.runAtomic(
-        true,
-        connection -> {
-          String sql =
-              "INSERT OR REPLACE INTO p12_cash_exchange_meta"
-                  + "(order_id, seller_id, initial_gold, remaining_gold, initial_dia, remaining_dia,"
-                  + " expires_at, status, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, 'LISTED', ?)";
-          try (PreparedStatement stmt = connection.prepareStatement(sql)) {
-            stmt.setLong(1, orderId);
-            stmt.setInt(2, sellerId);
-            stmt.setLong(3, gold);
-            stmt.setLong(4, gold);
-            stmt.setLong(5, dia);
-            stmt.setLong(6, dia);
-            stmt.setLong(7, expiresAt);
-            stmt.setLong(8, now);
-            stmt.executeUpdate();
-          }
-          return null;
-        });
+    String sql =
+        "INSERT OR REPLACE INTO p12_cash_exchange_meta"
+            + "(order_id, seller_id, initial_gold, remaining_gold, initial_dia, remaining_dia,"
+            + " expires_at, status, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, 'LISTED', ?)";
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      stmt.setLong(1, orderId);
+      stmt.setInt(2, sellerId);
+      stmt.setLong(3, gold);
+      stmt.setLong(4, gold);
+      stmt.setLong(5, dia);
+      stmt.setLong(6, dia);
+      stmt.setLong(7, expiresAt);
+      stmt.setLong(8, now);
+      stmt.executeUpdate();
+    }
   }
 
   private static void updatePartialMeta(
@@ -535,17 +736,6 @@ final class P12CashExchange {
       stmt.setLong(4, orderId);
       stmt.executeUpdate();
     }
-  }
-
-  private static void markMetaTerminal(P12WaveStateDao stateDao, long orderId, String status) {
-    ensureMetaSchema(stateDao);
-    long now = System.currentTimeMillis();
-    stateDao.runAtomic(
-        true,
-        connection -> {
-          markMetaTerminalInTx(connection, orderId, status, now);
-          return null;
-        });
   }
 
   private static void markMetaTerminalInTx(
