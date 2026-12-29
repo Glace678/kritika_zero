@@ -7,6 +7,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
 import org.jfzr.combat.BuffTickScheduler;
+import org.jfzr.combat.CombatModifiers;
 import org.jfzr.combat.ai.MonsterAiBrain;
 import org.jfzr.combat.ai.MonsterAiScheduler;
 import org.jfzr.feature.P12CombatReports;
@@ -57,6 +58,7 @@ public final class PhaseCCombatAiRegression {
       return;
     }
     verifyBuffTickScheduler();
+    verifyCombatModifiersHardening();
     verifyDefaultDamageCheckAndAntiTamper();
     verifyAll29StatusBuffActionUplinks();
     verifyLiveConditionalS2cEncoding();
@@ -564,5 +566,104 @@ public final class PhaseCCombatAiRegression {
     Packet actionPkt = P12CombatReports.encodeActionSyncPacket(
         P12ConditionalS2cCodec.ActionSyncData.passive(700, 1, 2, Map.of("K", "V")));
     check(actionPkt.opcode() == P12ConditionalS2cCodec.OP_ACTION_SYNC, "0x66DC live caller");
+  }
+
+  private static void verifyCombatModifiersHardening() throws Exception {
+    verifyCombatModifiersOverflowAndBaseline();
+    verifyCombatModifiersValidationAndCapacity();
+    verifyCombatModifiersConcurrency();
+  }
+
+  private static void verifyCombatModifiersOverflowAndBaseline() {
+    var base = Map.of("AttackPower", 100.0, "DamagePlusRate", 0.25);
+    var mods = new CombatModifiers();
+    mods.put("buff_a", Map.of("AttackPower", 25.0), 1000L);
+    mods.put("buff_a", Map.of("AttackPower", 40.0), 1000L);
+    mods.putPermanent("perm_b", Map.of("AttackPower", 10.0, "DamagePlusRate", 0.5));
+    var applied = mods.apply(base, 500L);
+    check(applied.get("AttackPower") == 150.0 && applied.get("DamagePlusRate") == 0.75,
+        "same-source replaces and finite deltas stack identically");
+    var expired = mods.apply(base, 1000L);
+    check(expired.get("AttackPower") == 110.0 && expired.get("DamagePlusRate") == 0.75,
+        "expired timed modifier dropped while permanent remains");
+    mods.clear();
+    check(mods.apply(base, 500L).equals(base), "clear resets all modifiers");
+
+    mods.putPermanent("big_1", Map.of("AttackPower", 20.0, "DamagePlusRate", Double.MAX_VALUE * 0.75));
+    mods.putPermanent("big_2", Map.of("DamagePlusRate", Double.MAX_VALUE * 0.75));
+    var posOverflow = mods.apply(base, 500L);
+    check(posOverflow.equals(base) && posOverflow.values().stream().allMatch(Double::isFinite),
+        "positive infinity overflow falls back cleanly to finite base");
+
+    mods.clear();
+    mods.putPermanent("neg_1", Map.of("DamagePlusRate", -Double.MAX_VALUE * 0.75));
+    mods.putPermanent("neg_2", Map.of("DamagePlusRate", -Double.MAX_VALUE * 0.75));
+    var negOverflow = mods.apply(base, 500L);
+    check(negOverflow.equals(base) && negOverflow.values().stream().allMatch(Double::isFinite),
+        "negative infinity overflow falls back cleanly to finite base");
+  }
+
+  private static void verifyCombatModifiersValidationAndCapacity() {
+    var mods = new CombatModifiers();
+    var nullKeyDelta = new java.util.HashMap<String, Double>();
+    nullKeyDelta.put(null, 10.0);
+    var nullValueDelta = new java.util.HashMap<String, Double>();
+    nullValueDelta.put("AttackPower", null);
+    checkThrowsIae(() -> mods.put("s1", nullKeyDelta, 100L), "put rejects null delta key with IAE");
+    checkThrowsIae(() -> mods.putPermanent("s1", nullKeyDelta), "putPermanent rejects null delta key with IAE");
+    checkThrowsIae(() -> mods.put("s1", Map.of("   ", 10.0), 100L), "put rejects blank delta key with IAE");
+    checkThrowsIae(() -> mods.putPermanent("s1", Map.of("", 10.0)), "putPermanent rejects empty delta key with IAE");
+    checkThrowsIae(() -> mods.put("s1", nullValueDelta, 100L), "put rejects null delta value with IAE");
+    checkThrowsIae(() -> mods.put("s1", Map.of("AttackPower", Double.NaN), 100L), "put rejects NaN value");
+
+    for (int i = 0; i < 128; i++) {
+      mods.put("src_" + i, Map.of("AttackPower", 1.0), i == 0 ? 500L : 5000L);
+    }
+    checkThrowsIae(() -> mods.put("src_overflow", Map.of("AttackPower", 1.0), 5000L),
+        "capacity limit rejects new source beyond 128");
+    mods.put("src_0", Map.of("AttackPower", 2.0), 500L);
+    check(mods.apply(Map.of("AttackPower", 0.0), 499L).get("AttackPower") == 129.0,
+        "same-source overwrite permitted at capacity");
+    check(mods.apply(Map.of("AttackPower", 0.0), 500L).get("AttackPower") == 127.0,
+        "expired entry evicted on apply");
+    mods.put("src_after_expiry", Map.of("AttackPower", 3.0), 5000L);
+    check(mods.apply(Map.of("AttackPower", 0.0), 501L).get("AttackPower") == 130.0,
+        "new source accepted after expired entry eviction");
+  }
+
+  private static void verifyCombatModifiersConcurrency() throws Exception {
+    var mods = new CombatModifiers();
+    var base = Map.of("AttackPower", 100.0);
+    var failure = new AtomicReference<Throwable>();
+    var start = new java.util.concurrent.CountDownLatch(1);
+    var workers = new ArrayList<Thread>();
+    for (int t = 0; t < 4; t++) {
+      int id = t;
+      var thread = new Thread(() -> {
+        try {
+          start.await();
+          for (int i = 0; i < 400; i++) {
+            mods.put("w" + id + "_" + (i % 16), Map.of("AttackPower", (double) (i % 10)), i + 50L);
+            var stats = mods.apply(base, i);
+            if (!Double.isFinite(stats.get("AttackPower"))) {
+              throw new AssertionError("concurrent apply non-finite");
+            }
+            if (i % 25 == 0) {
+              mods.clear();
+            }
+          }
+        } catch (Throwable err) {
+          failure.compareAndSet(null, err);
+        }
+      }, "combat-modifiers-test-" + t);
+      workers.add(thread);
+      thread.start();
+    }
+    start.countDown();
+    for (var thread : workers) {
+      thread.join(5000L);
+      check(!thread.isAlive(), "concurrency worker finished");
+    }
+    check(failure.get() == null, "concurrent put/apply/clear has no exception: " + failure.get());
   }
 }
