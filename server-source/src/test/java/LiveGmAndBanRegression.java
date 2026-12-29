@@ -850,11 +850,94 @@ public final class LiveGmAndBanRegression {
 
     long sysMailId =
         mail.deliver(10L, "sys:recallable:1", "系统补偿", "无托管系统邮件", 100, "", 0);
+    long sysAuditBefore;
+    try (var conn = db.open()) {
+      sysAuditBefore = AdminSupport.scalar(conn, "SELECT COUNT(*) FROM p9_admin_audit_log");
+    }
     var sysRecall =
         post(
             adminClient, base + "/api/gm", aCookie, csrf,
             form("action", "recall_mail", "mail_id", Long.toString(sysMailId)));
-    ok(sysRecall.statusCode() == 200, "non-escrowed system mail remains recallable");
+    ok(
+        sysRecall.statusCode() == 400 && sysRecall.body().contains("invalid_request"),
+        "system reward mail recall rejected 400 got=" + sysRecall.statusCode());
+    try (var conn = db.open()) {
+      ok(
+          AdminSupport.scalar(conn, "SELECT deleted FROM track2_mail WHERE id=?", sysMailId) == 0,
+          "system reward mail remains undeleted");
+      ok(
+          AdminSupport.scalar(conn, "SELECT COUNT(*) FROM p9_admin_audit_log") == sysAuditBefore,
+          "rejected system reward mail recall writes no audit record");
+    }
+    ok(
+        mail.deliver(10L, "sys:recallable:1", "系统补偿", "无托管系统邮件", 100, "", 0) == sysMailId,
+        "system reward mail idempotent delivery stays intact");
+    var sysClaim = mail.claim(10L, sysMailId);
+    ok(sysClaim.wallet() >= 100L, "player can still claim protected system reward mail");
+
+    // Defense-in-depth: p4_mail_delivery binding blocks recall even if a dispatch row exists
+    long forgedSysMailId =
+        mail.deliver(10L, "sys:recallable:forged", "系统奖励", "幂等投递保护", 50, "", 0);
+    try (var conn = db.open()) {
+      AdminSupport.update(
+          conn,
+          "INSERT INTO p9_gm_mail_dispatches(mail_id, owner, actor, batch_milestone, sent_at)"
+              + " VALUES(?, 10, 'admin', -999999, 1)",
+          forgedSysMailId);
+    }
+    var forgedRecall =
+        post(
+            adminClient, base + "/api/gm", aCookie, csrf,
+            form("action", "recall_mail", "mail_id", Long.toString(forgedSysMailId)));
+    ok(
+        forgedRecall.statusCode() == 400 && forgedRecall.body().contains("invalid_request"),
+        "p4_mail_delivery bound mail rejected even with dispatch row");
+    try (var conn = db.open()) {
+      ok(
+          AdminSupport.scalar(conn, "SELECT deleted FROM track2_mail WHERE id=?", forgedSysMailId)
+              == 0,
+          "p4_mail_delivery bound mail remains undeleted");
+      AdminSupport.update(
+          conn, "DELETE FROM p9_gm_mail_dispatches WHERE mail_id=?", forgedSysMailId);
+    }
+
+    // Legitimate GM-dispatched unclaimed mail remains recallable via single recall_mail
+    var gmSendRes =
+        post(
+            adminClient,
+            base + "/api/gm",
+            aCookie,
+            csrf,
+            form("action", "send_mail", "owner", "10", "title", "GM单封撤回测试", "gold", "321"));
+    ok(gmSendRes.statusCode() == 200 && gmSendRes.body().contains("\"sentCount\":1"), "gm mail sent");
+    long gmMailId;
+    try (var conn = db.open()) {
+      gmMailId =
+          AdminSupport.scalar(
+              conn, "SELECT MAX(mail_id) FROM p9_gm_mail_dispatches WHERE owner=10 AND recalled_at IS NULL");
+    }
+    var gmRecallRes =
+        post(
+            adminClient,
+            base + "/api/gm",
+            aCookie,
+            csrf,
+            form("action", "recall_mail", "mail_id", Long.toString(gmMailId)));
+    ok(
+        gmRecallRes.statusCode() == 200 && gmRecallRes.body().contains("\"ok\":true"),
+        "gm-dispatched mail remains recallable got=" + gmRecallRes.body());
+    try (var conn = db.open()) {
+      ok(
+          AdminSupport.scalar(conn, "SELECT deleted FROM track2_mail WHERE id=?", gmMailId) == 1,
+          "recalled gm mail marked deleted=1");
+      ok(
+          AdminSupport.scalar(
+                  conn,
+                  "SELECT COUNT(*) FROM p9_gm_mail_dispatches WHERE mail_id=? AND recalled_at IS NOT NULL",
+                  gmMailId)
+              == 1,
+          "recalled gm mail stamps recalled_at");
+    }
   }
 
   private static void verifyEscrowedMailConservation(
