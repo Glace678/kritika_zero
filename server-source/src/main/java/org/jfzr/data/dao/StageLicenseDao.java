@@ -168,6 +168,24 @@ public final class StageLicenseDao {
     }
   }
 
+  public boolean hasStageClear(long characterId, String stageId) {
+    if (characterId <= 0L || stageId == null || stageId.isBlank()) {
+      return false;
+    }
+    try (Connection connection = database.open();
+        PreparedStatement query =
+            connection.prepareStatement(
+                "SELECT 1 FROM character_stage_clear WHERE character_id=? AND stage_id=? LIMIT 1")) {
+      query.setLong(1, characterId);
+      query.setString(2, stageId);
+      try (ResultSet rows = query.executeQuery()) {
+        return rows.next();
+      }
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Read stage clear failed", failure);
+    }
+  }
+
   public boolean allowed(long allowedId, String allowedKey, String inputAllowedKey) {
     List<StageLicenseDao.License> licenseList = this.refresh(allowedId);
 

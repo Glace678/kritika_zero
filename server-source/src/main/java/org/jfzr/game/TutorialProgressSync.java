@@ -6,6 +6,7 @@
 package org.jfzr.game;
 
 import org.jfzr.data.dao.CharacterDao;
+import org.jfzr.data.dao.CharacterProgressDao;
 import org.jfzr.data.dao.CharacterTutorialDao;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
@@ -112,5 +113,74 @@ public final class TutorialProgressSync {
     return text;
   }
 
+  public static ReturnGate evaluateReturnVillage(
+      GameContext ctx, Session session, CharacterDao.Character character) {
+    if (character == null) {
+      return new ReturnGate(true, false, "no-character");
+    }
+    CharacterProgressDao.Progress progress = ctx.progress().find(character.id());
+    if (progress != null && progress.tutorialDone()) {
+      return new ReturnGate(true, false, "already-done");
+    }
+    if ("village".equalsIgnoreCase(System.getProperty("jfzr.entryRoute", "tutorial"))) {
+      return new ReturnGate(true, true, "village-override");
+    }
+    String tutorialStage = resolveTutorialStage(ctx, character, progress);
+    boolean inTutorialStage = isInTutorialStage(session, character, tutorialStage);
+    boolean settledInSession =
+        inTutorialStage && !session.villageEntry() && session.stageRoom().combat().settlementDone();
+    boolean clearedInDb = hasTutorialClear(ctx, character.id(), tutorialStage);
+    if (settledInSession || clearedInDb) {
+      return new ReturnGate(true, true, "tutorial-cleared");
+    }
+    if (session.villageEntry()) {
+      return new ReturnGate(true, false, "already-in-village");
+    }
+    if (!inTutorialStage && character.level() > 1) {
+      return new ReturnGate(true, false, "legacy-non-tutorial");
+    }
+    return new ReturnGate(false, false, "tutorial-incomplete");
+  }
+
+  private static String resolveTutorialStage(
+      GameContext ctx, CharacterDao.Character character, CharacterProgressDao.Progress progress) {
+    if (progress != null
+        && progress.tutorialStage() != null
+        && !progress.tutorialStage().isBlank()) {
+      return progress.tutorialStage();
+    }
+    return ctx.defaultStageOf(character.classId());
+  }
+
+  private static boolean isInTutorialStage(
+      Session session, CharacterDao.Character character, String tutorialStage) {
+    if (session.villageEntry()) {
+      return false;
+    }
+    String currentStage = session.currentStage();
+    if (currentStage == null || currentStage.isBlank()) {
+      return character.level() <= 1;
+    }
+    return tutorialStage != null && tutorialStage.equalsIgnoreCase(currentStage);
+  }
+
+  private static boolean hasTutorialClear(GameContext ctx, long characterId, String tutorialStage) {
+    if (tutorialStage == null || tutorialStage.isBlank()) {
+      return false;
+    }
+    try {
+      return ctx.stageLicenses().hasStageClear(characterId, tutorialStage);
+    } catch (RuntimeException failure) {
+      log.warn(
+          "[tutorial-state] char={} stage={} clear check failed: {}",
+          characterId,
+          tutorialStage,
+          failure.getMessage());
+      return false;
+    }
+  }
+
   public static record Report(String playerId, String tutorialId) {}
+
+  public static record ReturnGate(boolean allowed, boolean completeTutorial, String reason) {}
 }
