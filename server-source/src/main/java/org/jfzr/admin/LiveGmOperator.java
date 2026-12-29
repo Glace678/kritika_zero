@@ -42,6 +42,7 @@ public final class LiveGmOperator {
       new java.util.concurrent.atomic.AtomicLong();
   private final GmDataOperations.DeniedAuditThrottle deniedThrottle =
       new GmDataOperations.DeniedAuditThrottle();
+  private volatile Set<String> protectedBindHosts = defaultProtectedBindHosts();
   private volatile BiConsumer<Session, Packet> noticeBroadcaster;
 
   // Player fields, normal rate configuration and catalog reads.
@@ -73,9 +74,20 @@ public final class LiveGmOperator {
 
   public LiveGmOperator(Database db, SessionManager sessions, SqliteWriteBatchEngine sql)
       throws Exception {
+    this(db, sessions, sql, null, null);
+  }
+
+  LiveGmOperator(
+      Database db,
+      SessionManager sessions,
+      SqliteWriteBatchEngine sql,
+      String bindHost,
+      String adminHost)
+      throws Exception {
     this.db = db;
     this.sessions = sessions;
     this.sql = sql;
+    setProtectedBindHosts(bindHost, adminHost);
     var services = new GmOperationServices(db, sessions, sql, tuning, mailSeq,
         () -> noticeBroadcaster, () -> globalNoticeBroadcaster, AUDIT_SELECT, LiveGmOperator::appendAudit);
     this.characters = new GmCharacterOperations(services);
@@ -104,6 +116,29 @@ public final class LiveGmOperator {
 
   public static LiveGmOperator activeInstance() {
     return activeInstance;
+  }
+
+  void setProtectedBindHosts(String... hosts) {
+    Set<String> merged = new LinkedHashSet<>(defaultProtectedBindHosts());
+    if (hosts != null) {
+      for (String host : hosts) {
+        if (host != null && !host.isBlank()) {
+          merged.add(host.strip());
+        }
+      }
+    }
+    this.protectedBindHosts = Set.copyOf(merged);
+  }
+
+  private static Set<String> defaultProtectedBindHosts() {
+    Set<String> hosts = new LinkedHashSet<>();
+    for (String prop : List.of("jfzr.p9.adminBind", "jfzr.p9.adminHost")) {
+      String val = System.getProperty(prop);
+      if (val != null && !val.isBlank()) {
+        hosts.add(val.strip());
+      }
+    }
+    return Set.copyOf(hosts);
   }
 
   private static String auditDigest(
@@ -238,63 +273,139 @@ public final class LiveGmOperator {
     if (reason.isEmpty()) {
       reason = "GM 停权处理";
     }
-
     check(reason.length() <= 200, "reason");
+    if ("IP".equals(targetType)) {
+      String ipRejection = GmEnforcementGuards.validateBanIp(targetValue, protectedBindHosts);
+      if (ipRejection != null) {
+        recordDeniedEnforcement(user, "ban_denied", "IP:" + targetValue, ipRejection);
+        throw new IllegalArgumentException(ipRejection);
+      }
+    }
     String finalReason = reason;
     long banId =
         sql.write(
             true,
-            connection -> {
-              ensureSchema(connection);
-              long id =
-                  FairPlayBanStore.ban(
-                      connection, targetType, targetValue, duration, finalReason, user.user());
-              appendAudit(
-                  connection,
-                  user,
-                  "ban",
-                  targetType + ":" + targetValue,
-                  Map.of("active", 0),
-                  Map.of("banId", id, "duration", duration, "reason", finalReason),
-                  null);
-              return id;
-            });
+            connection ->
+                persistBanOrDeny(connection, user, targetType, targetValue, duration, finalReason));
+    if (banId < 0) {
+      throw new AdminAuth.Denied(403);
+    }
     int kicked = FairPlayBanStore.kickMatching(sessions, targetType, targetValue);
     return Map.of(
-        "ok",
-        true,
-        "action",
+        "ok", true,
+        "action", "ban",
+        "banId", banId,
+        "kicked", kicked,
+        "targetType", targetType,
+        "targetValue", targetValue);
+  }
+
+  private long persistBanOrDeny(
+      Connection connection,
+      AdminAuth.Login user,
+      String targetType,
+      String targetValue,
+      long duration,
+      String reason)
+      throws Exception {
+    ensureSchema(connection);
+    if (user.role() != AdminAuth.Role.SUPER_ADMIN
+        && GmEnforcementGuards.isProtectedTarget(connection, sessions, targetType, targetValue)) {
+      appendAudit(
+          connection,
+          user,
+          "ban_denied",
+          targetType + ":" + targetValue,
+          Map.of("active", 0),
+          Map.of("denied", true, "reason", "protected_super_admin_target"),
+          null);
+      return -1L;
+    }
+    long id = FairPlayBanStore.ban(connection, targetType, targetValue, duration, reason, user.user());
+    appendAudit(
+        connection,
+        user,
         "ban",
-        "banId",
-        banId,
-        "kicked",
-        kicked,
-        "targetType",
-        targetType,
-        "targetValue",
-        targetValue);
+        targetType + ":" + targetValue,
+        Map.of("active", 0),
+        Map.of("banId", id, "duration", duration, "reason", reason),
+        null);
+    return id;
+  }
+
+  private void recordDeniedEnforcement(
+      AdminAuth.Login user, String action, String target, String reasonCode) throws Exception {
+    sql.write(
+        true,
+        connection -> {
+          ensureSchema(connection);
+          return appendAudit(
+              connection,
+              user,
+              action,
+              target,
+              Map.of(),
+              Map.of("denied", true, "reason", reasonCode),
+              null);
+        });
   }
 
   private Map<String, Object> unbanTarget(AdminAuth.Login user, Map<String, String> args)
       throws Exception {
     long banId = number(args, "ban_id", 1, Integer.MAX_VALUE);
-    return sql.write(
-        true,
-        connection -> {
-          ensureSchema(connection);
-          boolean ok = FairPlayBanStore.unban(connection, banId, user.user());
-          check(ok, "ban_not_active");
-          long auditId =
-              appendAudit(
-                  connection,
-                  user,
-                  "unban",
-                  "ban:" + banId,
-                  Map.of("active", 1),
-                  Map.of("active", 0),
-                  null);
-          return Map.of("ok", true, "action", "unban", "banId", banId, "auditId", auditId);
-        });
+    Map<String, Object> result =
+        sql.write(
+            true,
+            connection -> {
+              ensureSchema(connection);
+              FairPlayBanStore.ensureSchema(connection);
+              if (user.role() != AdminAuth.Role.SUPER_ADMIN
+                  && denyUnbanIfProtectedIssuer(connection, user, banId)) {
+                return null;
+              }
+              boolean ok = FairPlayBanStore.unban(connection, banId, user.user());
+              check(ok, "ban_not_active");
+              long auditId =
+                  appendAudit(
+                      connection,
+                      user,
+                      "unban",
+                      "ban:" + banId,
+                      Map.of("active", 1),
+                      Map.of("active", 0),
+                      null);
+              return Map.of("ok", true, "action", "unban", "banId", banId, "auditId", auditId);
+            });
+    if (result == null) {
+      throw new AdminAuth.Denied(403);
+    }
+    return result;
+  }
+
+  private static boolean denyUnbanIfProtectedIssuer(
+      Connection connection, AdminAuth.Login user, long banId) throws Exception {
+    var existing =
+        rows(connection, "SELECT actor, active FROM p9_fairplay_bans WHERE id=?", banId);
+    if (existing.isEmpty()) {
+      return false;
+    }
+    var row = existing.getFirst();
+    if (((Number) row.get("active")).intValue() != 1) {
+      return false;
+    }
+    String issuer = row.get("actor") == null ? "" : String.valueOf(row.get("actor")).trim();
+    if (GmEnforcementGuards.canOperatorUnban(connection, user, issuer)) {
+      return false;
+    }
+    appendAudit(
+        connection,
+        user,
+        "unban_denied",
+        "ban:" + banId,
+        Map.of("active", 1),
+        Map.of("denied", true, "reason", "protected_ban_issuer", "issuer", issuer),
+        null);
+    return true;
   }
 
   public static void grantGmRole(Database db, String account, String role, String grantedBy)

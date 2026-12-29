@@ -167,7 +167,7 @@ public final class AdminControlPlane implements AutoCloseable {
     allowed = Cidr.parse(allowCidr);
     auth = new AdminAuth(secrets);
     engine = new SqliteWriteBatchEngine(db, 8, 3);
-    gm = writes ? new LiveGmOperator(db, sessions, engine) : null;
+    gm = writes ? new LiveGmOperator(db, sessions, engine, bindHost, adminHost) : null;
     data = new ConsoleData(db, sessions, engine, observed, gm);
     try {
       server = HttpServer.create(new InetSocketAddress(bind, port), 24);
