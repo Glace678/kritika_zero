@@ -231,17 +231,21 @@ final class WaveMarketOrders {
       int partnerId,
       long goldA,
       long goldB,
+      long diaA,
+      long diaB,
       String itemsA,
       String itemsB,
       String state) {
     long nowMillis = System.currentTimeMillis();
     String upsertSql =
         "INSERT INTO p12_trade_escrow "
-            + "(trade_id, initiator_id, partner_id, gold_a, gold_b, items_a, items_b, state, updated_at) "
-            + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            + "(trade_id, initiator_id, partner_id, gold_a, gold_b, dia_a, dia_b,"
+            + " items_a, items_b, state, updated_at) "
+            + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
             + "ON CONFLICT(trade_id) DO UPDATE SET "
             + "partner_id = excluded.partner_id, "
             + "gold_a = excluded.gold_a, gold_b = excluded.gold_b, "
+            + "dia_a = excluded.dia_a, dia_b = excluded.dia_b, "
             + "items_a = excluded.items_a, items_b = excluded.items_b, "
             + "state = excluded.state, updated_at = excluded.updated_at";
     storage.runWrite(
@@ -253,10 +257,12 @@ final class WaveMarketOrders {
             statement.setInt(3, partnerId);
             statement.setLong(4, Math.max(0L, goldA));
             statement.setLong(5, Math.max(0L, goldB));
-            statement.setString(6, itemsA);
-            statement.setString(7, itemsB);
-            statement.setString(8, state);
-            statement.setLong(9, nowMillis);
+            statement.setLong(6, Math.max(0L, diaA));
+            statement.setLong(7, Math.max(0L, diaB));
+            statement.setString(8, itemsA);
+            statement.setString(9, itemsB);
+            statement.setString(10, state);
+            statement.setLong(11, nowMillis);
             statement.executeUpdate();
           }
           return null;

@@ -10,6 +10,7 @@ import java.sql.Statement;
 import java.util.WeakHashMap;
 import org.jfzr.admin.SqliteWriteBatchEngine;
 import org.jfzr.data.Database;
+import org.jfzr.economy.TradeModels;
 import org.jfzr.feature.WriteTxn;
 
 final class WaveStateSchema {
@@ -56,6 +57,19 @@ final class WaveStateSchema {
       for (String ddl : SCHEMA_DDL) {
         statement.execute(ddl);
       }
+      ensureEscrowDiaColumns(connection, statement);
+    }
+  }
+
+  private static void ensureEscrowDiaColumns(Connection connection, Statement statement)
+      throws SQLException {
+    if (!TradeModels.columnExists(connection, "p12_trade_escrow", "dia_a")) {
+      statement.execute(
+          "ALTER TABLE p12_trade_escrow ADD COLUMN dia_a INTEGER NOT NULL DEFAULT 0 CHECK(dia_a >= 0)");
+    }
+    if (!TradeModels.columnExists(connection, "p12_trade_escrow", "dia_b")) {
+      statement.execute(
+          "ALTER TABLE p12_trade_escrow ADD COLUMN dia_b INTEGER NOT NULL DEFAULT 0 CHECK(dia_b >= 0)");
     }
   }
 
@@ -118,6 +132,8 @@ final class WaveStateSchema {
         + "partner_id INTEGER NOT NULL,"
         + "gold_a INTEGER NOT NULL CHECK(gold_a >= 0),"
         + "gold_b INTEGER NOT NULL CHECK(gold_b >= 0),"
+        + "dia_a INTEGER NOT NULL DEFAULT 0 CHECK(dia_a >= 0),"
+        + "dia_b INTEGER NOT NULL DEFAULT 0 CHECK(dia_b >= 0),"
         + "items_a TEXT NOT NULL DEFAULT '',"
         + "items_b TEXT NOT NULL DEFAULT '',"
         + "state TEXT NOT NULL,"

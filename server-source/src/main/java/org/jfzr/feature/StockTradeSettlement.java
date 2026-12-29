@@ -145,19 +145,30 @@ final class StockTradeSettlement {
 
   private static InventorySnapshot inventorySnapshot(
       Connection connection, int owner, Set<Long> requested, boolean hasTab) throws SQLException {
-    String tab = hasTab ? "COALESCE(tab, 0)" : "0";
+    boolean hasItemInfo = TradeModels.tableExists(connection, "ItemInfo");
+    boolean hasExpireTime = TradeModels.columnExists(connection, "character_inventory", "expire_time");
+    String tab = hasTab ? "COALESCE(v.tab, 0)" : "0";
+    String expireCol = hasExpireTime ? "v.expire_time" : "NULL";
+    String itemCols = hasItemInfo ? "i.BindType, i.InventoryTab" : "NULL, NULL";
+    String joinItemInfo =
+        hasItemInfo ? "LEFT JOIN ItemInfo i ON i.row_id = v.item_row_id AND i.Id = v.item_id " : "";
     String sql =
-        "SELECT id, item_serial, COALESCE(item_serial_hi, 0), "
+        "SELECT v.id, v.item_serial, COALESCE(v.item_serial_hi, 0), "
             + tab
-            + ", slot_index, CASE WHEN equipped = 0 THEN 1 ELSE 0 END "
-            + "FROM character_inventory WHERE character_id = ?";
+            + ", v.slot_index, CASE WHEN v.equipped = 0 THEN 1 ELSE 0 END, "
+            + expireCol
+            + ", "
+            + itemCols
+            + " FROM character_inventory v "
+            + joinItemInfo
+            + "WHERE v.character_id = ?";
     Set<Long> uids = new HashSet<>();
     Map<Long, OwnedRow> eligible = new HashMap<>();
     try (PreparedStatement statement = connection.prepareStatement(sql)) {
       statement.setInt(1, owner);
       try (ResultSet rows = statement.executeQuery()) {
         while (rows.next()) {
-          collectOfferedRow(rows, uids, requested, eligible);
+          collectOfferedRow(rows, uids, requested, eligible, hasItemInfo, hasExpireTime);
         }
       }
     }
@@ -173,11 +184,28 @@ final class StockTradeSettlement {
   }
 
   private static void collectOfferedRow(
-      ResultSet rows, Set<Long> uids, Set<Long> requested, Map<Long, OwnedRow> eligible) throws SQLException {
+      ResultSet rows,
+      Set<Long> uids,
+      Set<Long> requested,
+      Map<Long, OwnedRow> eligible,
+      boolean hasItemInfo,
+      boolean hasExpireTime)
+      throws SQLException {
     long uid = readUniqueUid(rows, uids);
-    if (rows.getBoolean(6) && requested.contains(uid)) {
-      eligible.put(uid, new OwnedRow(rows.getLong(1), rows.getInt(4), rows.getInt(5), uid));
+    if (!rows.getBoolean(6) || !requested.contains(uid)) {
+      return;
     }
+    if (hasExpireTime && isNonBlank(rows.getString(7))) {
+      throw new BusinessRejectionException("Item is not tradable: " + uid);
+    }
+    if (hasItemInfo && !TradeModels.isTradable(rows.getString(8), rows.getString(9))) {
+      throw new BusinessRejectionException("Item is not tradable: " + uid);
+    }
+    eligible.put(uid, new OwnedRow(rows.getLong(1), rows.getInt(4), rows.getInt(5), uid));
+  }
+
+  private static boolean isNonBlank(String value) {
+    return value != null && !value.isBlank();
   }
 
   private static long readUniqueUid(ResultSet rows, Set<Long> uids) throws SQLException {
@@ -301,10 +329,12 @@ final class StockTradeSettlement {
     long nowMillis = System.currentTimeMillis();
     String upsertSql =
         "INSERT INTO p12_trade_escrow "
-            + "(trade_id, initiator_id, partner_id, gold_a, gold_b, items_a, items_b, state, updated_at) "
-            + "VALUES (?, ?, ?, ?, ?, ?, ?, 'COMMITTED', ?) "
+            + "(trade_id, initiator_id, partner_id, gold_a, gold_b, dia_a, dia_b,"
+            + " items_a, items_b, state, updated_at) "
+            + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'COMMITTED', ?) "
             + "ON CONFLICT(trade_id) DO UPDATE SET "
             + "partner_id = excluded.partner_id, gold_a = excluded.gold_a, gold_b = excluded.gold_b, "
+            + "dia_a = excluded.dia_a, dia_b = excluded.dia_b, "
             + "items_a = excluded.items_a, items_b = excluded.items_b, state = 'COMMITTED', "
             + "updated_at = excluded.updated_at";
     try (PreparedStatement statement = connection.prepareStatement(upsertSql)) {
@@ -313,9 +343,11 @@ final class StockTradeSettlement {
       statement.setInt(3, afterCommit.partnerId());
       statement.setLong(4, Math.max(0L, afterCommit.gold()));
       statement.setLong(5, Math.max(0L, afterCommit.partnerGold()));
-      statement.setString(6, itemsACsv);
-      statement.setString(7, itemsBCsv);
-      statement.setLong(8, nowMillis);
+      statement.setLong(6, Math.max(0L, afterCommit.dia()));
+      statement.setLong(7, Math.max(0L, afterCommit.partnerDia()));
+      statement.setString(8, itemsACsv);
+      statement.setString(9, itemsBCsv);
+      statement.setLong(10, nowMillis);
       statement.executeUpdate();
     }
   }

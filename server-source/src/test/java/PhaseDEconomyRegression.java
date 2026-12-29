@@ -9,20 +9,31 @@ import java.sql.Connection;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.economy.EnchantService;
 import org.jfzr.economy.MailService;
 import org.jfzr.economy.MailService.AttachmentSpec;
+import org.jfzr.economy.TradeModels;
 import org.jfzr.economy.TradeTransactionService;
+import org.jfzr.economy.zenith.TradeJournal;
+import org.jfzr.feature.P12SocialService;
+import org.jfzr.feature.P12StockSaveBridge;
+import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.feature.Phase9Auction;
 import org.jfzr.game.MailInboxSync;
+import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
+import org.jfzr.protocol.PacketWriter;
+import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.session.Session;
 
 public final class PhaseDEconomyRegression {
@@ -61,6 +72,7 @@ public final class PhaseDEconomyRegression {
       testTradeUidCollisionSelfHealingAndRecoveryIsolation();
       testMixedMailDoubleEntryConservation(db);
       testEscrowEnchantAndPityPreservation(db);
+      testFallbackTradeTradabilityAndEscrowDia();
     }
     System.out.println("PASS PhaseDEconomyRegression checks=" + checks);
   }
@@ -844,5 +856,144 @@ public final class PhaseDEconomyRegression {
     check(scalar(db, "SELECT count(*) FROM economy_escrow_pity WHERE item_uid=" + uid) == 0L,
         phase + ": pity snapshot cleared");
     return newInvId;
+  }
+
+  private static void testFallbackTradeTradabilityAndEscrowDia() throws Exception {
+    Path dir = Files.createTempDirectory("jfzr-phase-d-fallback-");
+    try (Database db = new Database(dir.resolve("fallback.db").toString(), SoloBalance.VANILLA)) {
+      try {
+        initSchema(db);
+        exec(db, "ALTER TABLE game_character ADD COLUMN updated_at TEXT");
+        exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+            + "item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level,expire_time) "
+            + "VALUES (1,20,5,1099,0,'Equip_Blade_01',10,'RARE',100.0,1,0,0,0,'2027-01-01 00:00:00')");
+        Session alice = fallbackSession(1, "Alice");
+        Session bob = fallbackSession(2, "Bob");
+        var dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+        long gA0 = gold(db, 1L);
+        long gB0 = gold(db, 2L);
+        long dA0 = scalar(db, "SELECT dia FROM game_character WHERE id=1");
+        long dB0 = scalar(db, "SELECT dia FROM game_character WHERE id=2");
+        int[][] prohibited = {{0, 1, 1002}, {2, 0, 1007}, {0, 5, 1099}};
+        for (int[] item : prohibited) {
+          check(P12StockSaveBridge.resolveStockItemUidBySlot(dao, 1, item[0], item[1]) == -1L,
+              "findSlotUid rejects prohibited uid=" + item[2]);
+          dispatchFallback(db, alice, P12SocialService.OP_TRADE_BEGIN, RoleListBuilder.wstr("Bob"));
+          dispatchFallback(db, bob, P12SocialService.OP_TRADE_ANSWER, u32s(0));
+          dispatchFallback(db, alice, P12SocialService.OP_TRADE_PUT_ITEM, u32s(0, item[0], item[1], 1));
+          check(P12SocialService.currentTrade(1).itemsA().isEmpty(),
+              "fallback router rejects prohibited uid=" + item[2]);
+          dispatchFallback(db, alice, P12SocialService.OP_TRADE_FIRST_CONFIRM, new byte[0]);
+          check(dispatchResult(db, bob, P12SocialService.OP_TRADE_SECOND_CONFIRM, new byte[0]) != 0,
+              "fallback commit rejected after blocked uid=" + item[2]);
+          String tid = "phase-d-blocked-" + item[2];
+          var before = new P12SocialService.TradeEscrowState(
+              tid, 1, 2, "Bob", 100, 40, 50, 20, Set.of((long) item[2]), Set.of(), "LOCKED");
+          var after = new P12SocialService.TradeEscrowState(
+              tid, 1, 2, "Bob", 50, 20, 100, 40, Set.of(), Set.of((long) item[2]), "COMMITTED");
+          dao.upsertTradeEscrow(tid, 1, 2, 100, 50, 40, 20, "" + item[2], "", "LOCKED");
+          check(P12StockSaveBridge.commitBilateralTradeAtomic(dao, before, after, "", "" + item[2])
+              == P12StockSaveBridge.Outcome.REJECTED, "direct fallback commit rejects uid=" + item[2]);
+        }
+        check(scalar(db, "SELECT character_id FROM character_inventory WHERE item_serial=1002") == 1L, "Bound_Sword_01 owner=1");
+        check(scalar(db, "SELECT character_id FROM character_inventory WHERE item_serial=1007") == 1L, "Quest_Key_01 owner=1");
+        check(scalar(db, "SELECT character_id FROM character_inventory WHERE item_serial=1099") == 1L, "timed Equip_Blade_01 owner=1");
+        check(gold(db, 1L) == gA0 && gold(db, 2L) == gB0 && gold(db, 1L) + gold(db, 2L) == gA0 + gB0, "gold conserved");
+        long dA1 = scalar(db, "SELECT dia FROM game_character WHERE id=1");
+        long dB1 = scalar(db, "SELECT dia FROM game_character WHERE id=2");
+        check(dA1 == dA0 && dB1 == dB0 && dA1 + dB1 == dA0 + dB0, "dia conserved");
+
+        // Legal fallback trade with both gold and dia + escrow ledger check
+        dispatchFallback(db, alice, P12SocialService.OP_TRADE_BEGIN, RoleListBuilder.wstr("Bob"));
+        dispatchFallback(db, bob, P12SocialService.OP_TRADE_ANSWER, u32s(0));
+        dispatchFallback(db, alice, P12SocialService.OP_TRADE_PUT_ITEM, u32s(0, 0, 0, 1));
+        dispatchFallback(db, bob, P12SocialService.OP_TRADE_PUT_ITEM, u32s(0, 0, 0, 1));
+        check(P12SocialService.currentTrade(1).itemsA().contains(1001L)
+            && P12SocialService.currentTrade(1).itemsB().contains(2001L), "legal items escrowed");
+        dispatchFallback(db, alice, P12SocialService.OP_TRADE_PUT_GOLD, u32s(300, 200));
+        dispatchFallback(db, bob, P12SocialService.OP_TRADE_PUT_GOLD, u32s(100, 40));
+        dispatchFallback(db, alice, P12SocialService.OP_TRADE_FIRST_CONFIRM, new byte[0]);
+        String tradeId = P12SocialService.currentTrade(1).tradeId();
+        check(scalar(db, "SELECT count(*) FROM p12_trade_escrow WHERE trade_id='" + tradeId
+            + "' AND state='LOCKED' AND dia_a=200 AND dia_b=40") == 1L, "locked dia persisted");
+        check(dispatchResult(db, bob, P12SocialService.OP_TRADE_SECOND_CONFIRM, new byte[0]) == 0, "legal fallback commit");
+        check(scalar(db, "SELECT count(*) FROM p12_trade_escrow WHERE trade_id='" + tradeId
+            + "' AND state='COMMITTED' AND dia_a=40 AND dia_b=200") == 1L, "committed dia persisted");
+        long gA2 = gold(db, 1L);
+        long gB2 = gold(db, 2L);
+        long dA2 = scalar(db, "SELECT dia FROM game_character WHERE id=1");
+        long dB2 = scalar(db, "SELECT dia FROM game_character WHERE id=2");
+        long diaFee = (200L / 20L) + (40L / 20L);
+        check(gA2 + gB2 == gA0 + gB0 && gA2 == gA0 - 200L && gB2 == gB0 + 200L, "legal gold conserved");
+        check(dA2 + dB2 + diaFee == dA0 + dB0 && dA2 == dA0 - 200L + 38L && dB2 == dB0 - 40L + 190L, "legal dia conserved");
+        check(scalar(db, "SELECT character_id FROM character_inventory WHERE item_serial=1001") == 2L, "1001 swapped to Bob");
+        check(scalar(db, "SELECT character_id FROM character_inventory WHERE item_serial=2001") == 1L, "2001 swapped to Alice");
+
+        // Tampered dia_a rejection
+        String tamperTid = "phase-d-tamper-dia";
+        var tBefore = new P12SocialService.TradeEscrowState(tamperTid, 1, 2, "Bob", 50, 60, 20, 40, Set.of(), Set.of(), "LOCKED");
+        var tAfter = new P12SocialService.TradeEscrowState(tamperTid, 1, 2, "Bob", 20, 40, 50, 60, Set.of(), Set.of(), "COMMITTED");
+        dao.upsertTradeEscrow(tamperTid, 1, 2, 50, 20, 60, 40, "", "", "LOCKED");
+        exec(db, "UPDATE p12_trade_escrow SET dia_a=61 WHERE trade_id='" + tamperTid + "'");
+        try (Connection conn = db.open()) {
+          expectFail(() -> new TradeJournal(conn, tBefore, tAfter, null), "TradeJournal rejects tampered dia_a");
+        }
+        check(P12StockSaveBridge.commitBilateralTradeAtomic(dao, tBefore, tAfter, "", "")
+            == P12StockSaveBridge.Outcome.REJECTED, "tampered dia_a rejected");
+        check(scalar(db, "SELECT dia FROM game_character WHERE id=1") == dA2
+            && scalar(db, "SELECT dia FROM game_character WHERE id=2") == dB2, "tamper rollback preserves dia");
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(db);
+      }
+    }
+    testLegacyEscrowSchemaMigration(dir);
+  }
+
+  private static void testLegacyEscrowSchemaMigration(Path dir) throws Exception {
+    try (Database legacy = new Database(dir.resolve("legacy-escrow.db").toString(), SoloBalance.VANILLA)) {
+      exec(legacy, "CREATE TABLE p12_trade_escrow (trade_id TEXT PRIMARY KEY, initiator_id INTEGER NOT NULL,"
+          + " partner_id INTEGER NOT NULL, gold_a INTEGER NOT NULL CHECK(gold_a >= 0),"
+          + " gold_b INTEGER NOT NULL CHECK(gold_b >= 0), items_a TEXT NOT NULL DEFAULT '',"
+          + " items_b TEXT NOT NULL DEFAULT '', state TEXT NOT NULL, updated_at INTEGER NOT NULL)");
+      exec(legacy, "INSERT INTO p12_trade_escrow VALUES ('legacy-1',1,2,15,25,'','','LOCKED',1)");
+      var dao = new P12WaveStateDao(legacy);
+      check("LOCKED".equals(dao.loadTradeEscrowState("legacy-1")), "legacy table migrated on first access");
+      try (Connection conn = legacy.open()) {
+        check(TradeModels.columnExists(conn, "p12_trade_escrow", "dia_a")
+            && TradeModels.columnExists(conn, "p12_trade_escrow", "dia_b"), "dia columns added");
+      }
+      check(scalar(legacy, "SELECT count(*) FROM p12_trade_escrow WHERE trade_id='legacy-1' AND dia_a=0 AND dia_b=0") == 1L,
+          "legacy defaults to 0");
+    }
+  }
+
+  private static Session fallbackSession(int id, String name) {
+    Session s = new Session("phase-d-" + id, null, null);
+    s.account(name);
+    s.characterId(id);
+    s.playerSerial(id + 100);
+    return s;
+  }
+
+  private static byte[] u32s(int... values) {
+    var writer = new PacketWriter();
+    for (int value : values) {
+      writer.u32(value);
+    }
+    return writer.toByteArray();
+  }
+
+  private static Map<String, Object> dispatchFallback(Database db, Session session, int opcode, byte[] body) {
+    List<Packet> responses = new ArrayList<>();
+    check(P12WaveRouter.dispatch(db, session, new Packet(opcode, body), responses::add), "fallback route active");
+    if (responses.isEmpty()) {
+      return Map.of();
+    }
+    return P12BinaryWireCodec.decodeReply(P12BinaryWireCodec.route(opcode), responses.getFirst().body());
+  }
+
+  private static int dispatchResult(Database db, Session session, int opcode, byte[] body) {
+    Object res = dispatchFallback(db, session, opcode, body).get("Result");
+    return res instanceof Number n ? n.intValue() : 0;
   }
 }

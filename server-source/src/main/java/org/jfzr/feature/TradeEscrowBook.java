@@ -149,8 +149,8 @@ final class TradeEscrowBook {
 
   static void persistEscrow(P12WaveStateDao stateDao, TradeEscrowState escrow) {
     stateDao.upsertTradeEscrow(escrow.tradeId(), escrow.initiatorId(), escrow.partnerId(),
-        escrow.gold(), escrow.partnerGold(), joinUids(escrow.itemsA()), joinUids(escrow.itemsB()),
-        escrow.status());
+        escrow.gold(), escrow.partnerGold(), escrow.dia(), escrow.partnerDia(),
+        joinUids(escrow.itemsA()), joinUids(escrow.itemsB()), escrow.status());
   }
 
   static String joinUids(Set<Long> uids) {
