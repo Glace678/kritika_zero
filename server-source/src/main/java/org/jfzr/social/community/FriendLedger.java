@@ -12,8 +12,9 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.time.Instant;
 
-final class FriendLedger {
+public final class FriendLedger {
   static final String BEST = "BEST_FRIEND";
   static final String FRIEND = "FRIEND";
   static final String BLOCKED = "BLOCKED";
@@ -69,8 +70,30 @@ final class FriendLedger {
         "recipient is blocked");
   }
 
+  public static boolean isAccountBlockedBy(
+      Connection connection, long blockerAccountId, long blockedAccountId) throws SQLException {
+    return isBlocked(connection, blockerAccountId, 0, blockedAccountId, 0);
+  }
+
+  public static boolean isBlockedBetweenAccounts(
+      Connection connection, long accountA, long accountB) throws SQLException {
+    return isAccountBlockedBy(connection, accountA, accountB)
+        || isAccountBlockedBy(connection, accountB, accountA);
+  }
+
   private boolean isBlocked(
       long blockerAccountId, int blockerCharacterId, long blockedAccountId, int blockedCharacterId)
+      throws SQLException {
+    return isBlocked(
+        connection, blockerAccountId, blockerCharacterId, blockedAccountId, blockedCharacterId);
+  }
+
+  private static boolean isBlocked(
+      Connection connection,
+      long blockerAccountId,
+      int blockerCharacterId,
+      long blockedAccountId,
+      int blockedCharacterId)
       throws SQLException {
     String sql = """
         SELECT 1 FROM game_character blocker
@@ -306,6 +329,37 @@ final class FriendLedger {
       statement.setString(1, targetName);
       statement.setString(2, kind);
       statement.setLong(3, accountId);
+      statement.executeUpdate();
+    }
+  }
+
+  void breakPendingMentorApplications(long targetAccountId) throws SQLException {
+    try (PreparedStatement check =
+            connection.prepareStatement(
+                "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='p12_mentor_binding' LIMIT 1");
+        ResultSet rows = check.executeQuery()) {
+      if (!rows.next()) {
+        return;
+      }
+    }
+    String sql = """
+        UPDATE p12_mentor_binding
+        SET status='BROKEN', updated_at=?
+        WHERE status='PENDING'
+          AND (
+            (mentor_id IN (SELECT id FROM game_character WHERE account_id=?)
+              AND apprentice_id IN (SELECT id FROM game_character WHERE account_id=?))
+            OR
+            (mentor_id IN (SELECT id FROM game_character WHERE account_id=?)
+              AND apprentice_id IN (SELECT id FROM game_character WHERE account_id=?))
+          )
+        """;
+    try (PreparedStatement statement = connection.prepareStatement(sql)) {
+      statement.setLong(1, Instant.now().getEpochSecond());
+      statement.setLong(2, actor.accountId());
+      statement.setLong(3, targetAccountId);
+      statement.setLong(4, targetAccountId);
+      statement.setLong(5, actor.accountId());
       statement.executeUpdate();
     }
   }

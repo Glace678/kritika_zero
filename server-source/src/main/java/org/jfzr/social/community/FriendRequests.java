@@ -195,6 +195,7 @@ public final class FriendRequests {
       case OP_ADD_BLOCKING -> {
         fields.put("OidFriend_Block", ledger.save(name, BLOCKED));
         ledger.clearFriendlyRelationsOnBlock(target);
+        ledger.breakPendingMentorApplications(target.accountId());
       }
       case OP_DELETE_FRIEND -> ledger.removeFriend(target);
       case OP_CANCEL_ADD_FRIEND -> ledger.cancelPendingFriend(target);

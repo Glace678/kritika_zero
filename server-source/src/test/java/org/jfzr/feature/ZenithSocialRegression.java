@@ -504,6 +504,70 @@ public final class ZenithSocialRegression {
     expect(casey, 0xD2A3, target("Bob", SECOND), true);
   }
 
+  private void mentorAccountBlocklistFlow() throws Exception {
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("INSERT INTO game_character(id,account_id,slot_index,name,level) VALUES"
+          + "(105,4294967371,1,'Frost',31)");
+    }
+    Session aliceAlt = actor(104, FIRST, "Alice");
+    Session bobAlt = actor(105, SECOND, "Bob");
+    long aliceReg = number(expect(alice, P12FriendMentorService.OP_REGIST_MENTOR, EMPTY, true), "OidRegist");
+    long aliceAltReg = number(expect(aliceAlt, P12FriendMentorService.OP_REGIST_MENTOR, EMPTY, true), "OidRegist");
+
+    // 1. Alice(101) blocks Bob(102) -> Bob(102) and BobAlt(105) blocked from applying to AliceAlt(104)
+    expect(alice, P12FriendMentorService.OP_ADD_BLOCKING, wide("Snow"), true);
+    long beforeCount = Long.parseLong(scalar("SELECT count(*) FROM p12_mentor_binding"));
+    byte[] applyAliceAlt = new PacketWriter().u64(aliceAltReg).u64(104L).toByteArray();
+    expect(bob, P12FriendMentorService.OP_APPLY_MENTOR, applyAliceAlt, false);
+    expect(bobAlt, P12FriendMentorService.OP_APPLY_MENTOR, applyAliceAlt, false);
+    for (long apprenticeId : new long[] {102L, 105L}) {
+      try {
+        P12FriendMentorService.applyMentor(dao, aliceAltReg, 104L, apprenticeId);
+        throw new AssertionError("Expected blocked_by_mentor for apprentice=" + apprenticeId);
+      } catch (P12WaveStateDao.BusinessRejectionException ex) {
+        check("blocked_by_mentor".equals(ex.getMessage()), "blocked_by_mentor reason for " + apprenticeId);
+      }
+    }
+    check(Long.parseLong(scalar("SELECT count(*) FROM p12_mentor_binding")) == beforeCount,
+        "blocked mentor apply wrote no row");
+    expect(alice, P12FriendMentorService.OP_DELETE_BLOCKING, wide("Snow"), true);
+
+    // 2. Bob(102) applies to Alice(101), then blocks Alice(101) -> PENDING becomes BROKEN & reply rejected
+    byte[] applyAlice = new PacketWriter().u64(aliceReg).u64(101L).toByteArray();
+    long pendingId = number(expect(bob, P12FriendMentorService.OP_APPLY_MENTOR, applyAlice, true), "OidApply");
+    expect(bob, P12FriendMentorService.OP_ADD_BLOCKING, wide("Wind"), true);
+    check("BROKEN".equals(scalar("SELECT status FROM p12_mentor_binding WHERE id=" + pendingId)),
+        "blocking updated pending mentor application to BROKEN");
+    check(!P12FriendMentorService.replyMentor(dao, 101L, pendingId, true),
+        "replyMentor denied after pending broken by block");
+    expect(alice, P12FriendMentorService.OP_REPLY_MENTOR, new PacketWriter().u64(pendingId).toByteArray(), false);
+
+    // 3. Legacy pre-existing PENDING row while blocked -> replyMentor returns false
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.executeUpdate(
+          "INSERT INTO p12_mentor_binding(regist_id,mentor_id,apprentice_id,status,milestone_points,graduation_claimed,updated_at) "
+              + "VALUES(" + aliceReg + ",101,102,'PENDING',0,0,1)");
+    }
+    long legacyId = Long.parseLong(scalar(
+        "SELECT id FROM p12_mentor_binding WHERE mentor_id=101 AND apprentice_id=102 AND status='PENDING'"));
+    check(!P12FriendMentorService.replyMentor(dao, 101L, legacyId, true),
+        "legacy pending mentor binding rejected while blocked");
+    check("PENDING".equals(scalar("SELECT status FROM p12_mentor_binding WHERE id=" + legacyId)),
+        "legacy pending mentor binding stayed PENDING");
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.executeUpdate("UPDATE p12_mentor_binding SET status='BROKEN' WHERE id=" + legacyId);
+    }
+
+    // 4. Positive control: unblock restores mentor apply + reply
+    expect(bob, P12FriendMentorService.OP_DELETE_BLOCKING, wide("Wind"), true);
+    long restoredId = number(expect(bob, P12FriendMentorService.OP_APPLY_MENTOR, applyAlice, true), "OidApply");
+    expect(alice, P12FriendMentorService.OP_REPLY_MENTOR, new PacketWriter().u64(restoredId).toByteArray(), true);
+    check("ACTIVE".equals(scalar("SELECT status FROM p12_mentor_binding WHERE id=" + restoredId)),
+        "unblocking restored mentor apply and reply");
+    expect(alice, P12FriendMentorService.OP_DELETE_MENTOR, EMPTY, true);
+    expect(aliceAlt, P12FriendMentorService.OP_DELETE_MENTOR, EMPTY, true);
+  }
+
   private List<Packet> embeddedTutorial(Session online, byte[] body) {
     List<Packet> frames = new ArrayList<>();
     check(P12WaveRouter.dispatch(db, P12WaveRouter.batchEngineFor(db), online,
@@ -941,6 +1005,7 @@ public final class ZenithSocialRegression {
     mentors();
 
     blockedSocialAndBestCleanup();
+    mentorAccountBlocklistFlow();
     tutorial();
     events();
     pairedTutorialEvidence();
