@@ -41,6 +41,7 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
   private int accLen;
   private long lastRxAtNanos;
   private boolean idleWarned;
+  private boolean additionalHeaderWarned;
   private boolean unwritableLogged;
   private boolean closed;
   private boolean disconnectDelivered;
@@ -97,6 +98,8 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
     this.closed = false;
     this.disconnectDelivered = false;
     this.unwritableLogged = false;
+    this.idleWarned = false;
+    this.additionalHeaderWarned = false;
     this.rateLimiter.reset();
     this.session = new Session(this.sessions.nextId(), channelContext.channel(), this.stage);
     this.sessions.add(this.session);
@@ -151,6 +154,7 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
         return;
       }
 
+      ReadIdleHandler.recordReadProgress(this.session.channel());
       log.info("[{}] 原始 {} 字节: [omitted]", this.session, readableBytes);
       if (this.handler instanceof StageHandler.RawObserver observer) {
         byte[] rawBytes = new byte[readableBytes];
@@ -208,9 +212,11 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
         this.session.dec().decodeInPlace(frameBytes, 4, frameLength - 4);
       }
 
-      this.updateIdleWatch(now);
       dispatchedInPump++;
-      deliverFrame(frameBytes, frameLength);
+      if (this.deliverFrame(frameBytes, frameLength)) {
+        this.updateIdleWatch(now);
+        ReadIdleHandler.recordReadProgress(this.session.channel());
+      }
     }
     if (!this.isDispatchOpen()) {
       this.discardBuffered();
@@ -253,69 +259,90 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
     this.lastRxAtNanos = now;
   }
 
-  private void deliverFrame(byte[] frameBytes, int frameLength) {
+  private boolean deliverFrame(byte[] frameBytes, int frameLength) {
     FrameCodec.Decoded decoded = this.frameCodec.tryDecode(frameBytes, frameLength);
-    if (decoded.frame() != null) {
-      this.session.countRxFrame();
-      Packet outerPacket = decoded.frame();
-      if (outerPacket.opcode() == 567 || FrameCodec.isHeartbeat(frameBytes)) {
-        if (WireDiagnostics.frames()) {
-          log.info("[{}] 心跳（0x73DE/op=0x0237，{}B）—— 保活，不回执", this.session, frameLength);
-        }
-        return;
-      }
-
-      if (FrameCodec.isAdditionalHeader(frameBytes)) {
-        log.warn(
-            "[{}] 收到 0xFCAA AdditionalHeaderNetStream（内层未解）len={} body={}",
-            new Object[] {this.session, frameLength, "[omitted]"});
-        return;
-      }
-
-      Packet innerPacket = FrameCodec.unwrapContainer(frameBytes);
-      if (innerPacket != null && this.opcodes != null && this.opcodes.contains(innerPacket.opcode())) {
-        if (WireDiagnostics.frames()) {
-          log.info(
-              "[{}] 容器帧 0x73DE 外层op=0x{} → 内层 op=0x{} len={} body={}",
-              new Object[] {
-                this.session,
-                Integer.toHexString(outerPacket.opcode()).toUpperCase(),
-                Integer.toHexString(innerPacket.opcode()).toUpperCase(),
-                innerPacket.bodyLength(),
-                org.jfzr.protocol.FramePrivacy.preview(innerPacket.opcode(), innerPacket.body())
-              });
-        }
-        this.dispatch(innerPacket);
-      } else if (innerPacket != null) {
-        log.warn(
-            "[{}] 容器解包得到未知 op=0x{} —— 判为误匹配，按外层派发",
-            this.session,
-            Integer.toHexString(innerPacket.opcode()).toUpperCase());
-        if (WireDiagnostics.frames()) {
-          log.info(
-              "[{}] 收帧 op=0x{} len={} body={}",
-              new Object[] {
-                this.session,
-                Integer.toHexString(outerPacket.opcode()).toUpperCase(),
-                outerPacket.bodyLength(),
-                org.jfzr.protocol.FramePrivacy.preview(outerPacket.opcode(), outerPacket.body())
-              });
-        }
-        this.dispatch(outerPacket);
-      } else {
-        if (WireDiagnostics.frames()) {
-          log.info(
-              "[{}] 收帧 op=0x{} len={} body={}",
-              new Object[] {
-                this.session,
-                Integer.toHexString(outerPacket.opcode()).toUpperCase(),
-                outerPacket.bodyLength(),
-                org.jfzr.protocol.FramePrivacy.preview(outerPacket.opcode(), outerPacket.body())
-              });
-        }
-        this.dispatch(outerPacket);
-      }
+    Packet outerPacket = decoded.frame();
+    if (outerPacket == null) {
+      return false;
     }
+    this.session.countRxFrame();
+    if (FrameCodec.isAdditionalHeader(frameBytes)) {
+      return this.handleAdditionalHeader(frameLength);
+    }
+    if (outerPacket.opcode() == FrameCodec.OP_HEARTBEAT || FrameCodec.isHeartbeat(frameBytes)) {
+      return this.handleHeartbeat(frameLength);
+    }
+    this.dispatchDecoded(frameBytes, outerPacket);
+    return this.isDispatchOpen();
+  }
+
+  private boolean isUnauthenticatedAccountStage() {
+    return (this.stage == Stage.GAME || this.stage == Stage.GATEWAY)
+        && this.session.account().isEmpty();
+  }
+
+  private boolean handleHeartbeat(int frameLength) {
+    if (this.isUnauthenticatedAccountStage()) {
+      return false;
+    }
+    if (WireDiagnostics.frames()) {
+      log.info("[{}] 心跳（0x73DE/op=0x0237，{}B）—— 保活，不回执", this.session, frameLength);
+    }
+    return true;
+  }
+
+  private boolean handleAdditionalHeader(int frameLength) {
+    if (this.isUnauthenticatedAccountStage()) {
+      log.warn(
+          "[{}] 未认证会话收到 0xFCAA AdditionalHeaderNetStream len={} —— 断开连接",
+          this.session,
+          frameLength);
+      this.c_close("未认证额外头帧");
+      return false;
+    }
+    if (!this.additionalHeaderWarned) {
+      this.additionalHeaderWarned = true;
+      log.warn(
+          "[{}] 收到 0xFCAA AdditionalHeaderNetStream（内层未解，后续同类帧将抑制日志）len={} body={}",
+          new Object[] {this.session, frameLength, "[omitted]"});
+    }
+    return false;
+  }
+
+  private void dispatchDecoded(byte[] frameBytes, Packet outerPacket) {
+    Packet innerPacket = FrameCodec.unwrapContainer(frameBytes);
+    if (innerPacket != null && this.opcodes != null && this.opcodes.contains(innerPacket.opcode())) {
+      if (WireDiagnostics.frames()) {
+        log.info(
+            "[{}] 容器帧 0x73DE 外层op=0x{} → 内层 op=0x{} len={} body={}",
+            new Object[] {
+              this.session,
+              Integer.toHexString(outerPacket.opcode()).toUpperCase(),
+              Integer.toHexString(innerPacket.opcode()).toUpperCase(),
+              innerPacket.bodyLength(),
+              org.jfzr.protocol.FramePrivacy.preview(innerPacket.opcode(), innerPacket.body())
+            });
+      }
+      this.dispatch(innerPacket);
+      return;
+    }
+    if (innerPacket != null) {
+      log.warn(
+          "[{}] 容器解包得到未知 op=0x{} —— 判为误匹配，按外层派发",
+          this.session,
+          Integer.toHexString(innerPacket.opcode()).toUpperCase());
+    }
+    if (WireDiagnostics.frames()) {
+      log.info(
+          "[{}] 收帧 op=0x{} len={} body={}",
+          new Object[] {
+            this.session,
+            Integer.toHexString(outerPacket.opcode()).toUpperCase(),
+            outerPacket.bodyLength(),
+            org.jfzr.protocol.FramePrivacy.preview(outerPacket.opcode(), outerPacket.body())
+          });
+    }
+    this.dispatch(outerPacket);
   }
 
   private void dispatch(Packet packet) {
