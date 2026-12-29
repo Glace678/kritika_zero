@@ -76,22 +76,15 @@ final class StageVisitRequests {
       Map<String, Object> overrides) {
     int serial = clientSession.playerSerial();
     if (opcode == OP_AVAILABLE_START_STAGE) {
-      overrides.put("PlayerId", safeAccount(clientSession));
+      handleAvailableStartStage(stateDao, characterId, clientSession, overrides);
       return true;
     }
     if (opcode == OP_ROLE_CHANGE_READY) {
-      boolean ready = packet.bodyLength() < 1 || (packet.body()[0] & 0xFF) != 0;
-      overrides.put("ActorSerial", serial);
-      overrides.put("IsReady", ready);
-      stateDao.upsertProgressionState(
-          characterId, "role_change_ready", Boolean.toString(ready), ready ? 1 : 0);
+      handleRoleChangeReady(stateDao, characterId, serial, packet, overrides);
       return true;
     }
     if (opcode == OP_STAGE_RESTART_READY) {
-      int state = packet.bodyLength() >= 4 ? readIntAt(packet.body(), 0) : 1;
-      overrides.put("ReadyPlayerSerial", serial);
-      overrides.put("ReadyState", state);
-      stateDao.upsertProgressionState(characterId, "stage_restart_ready", "READY", state);
+      handleStageRestartReady(stateDao, characterId, clientSession, serial, packet, overrides);
       return true;
     }
     if (opcode == OP_ROLE_COMBAT_SELECT) {
@@ -103,13 +96,93 @@ final class StageVisitRequests {
       return true;
     }
     if (opcode == OP_REQUEST_ROLE_SELECT) {
-      int roleType = packet.bodyLength() >= 4 ? readIntAt(packet.body(), 0) : 1;
-      overrides.put("RoleType", roleType);
-      overrides.put("ActorSerial", serial);
-      stateDao.upsertProgressionState(characterId, "selected_role_type", "SELECTED", roleType);
+      handleRequestRoleSelect(stateDao, characterId, serial, packet, overrides);
       return true;
     }
     return false;
+  }
+
+  private static void handleAvailableStartStage(
+      P12WaveStateDao stateDao,
+      int characterId,
+      Session clientSession,
+      Map<String, Object> overrides) {
+    String stageContext = StageLobbyStateStore.resolveStageContext(stateDao, characterId, clientSession);
+    overrides.put("PlayerId", safeAccount(clientSession));
+    overrides.put("Result", stageContext.isEmpty() ? 1 : 0);
+  }
+
+  private static void handleRoleChangeReady(
+      P12WaveStateDao stateDao,
+      int characterId,
+      int serial,
+      Packet packet,
+      Map<String, Object> overrides) {
+    byte[] body = packet == null || packet.body() == null ? new byte[0] : packet.body();
+    boolean ready = body.length < 1 || (body[0] & 0xFF) != 0;
+    overrides.put("ActorSerial", serial);
+    if (!ready) {
+      stateDao.upsertProgressionState(characterId, "role_change_ready", "false", 0);
+      overrides.put("Result", 0);
+      overrides.put("IsReady", false);
+      return;
+    }
+    if (!StageLobbyStateStore.hasSelectedCombatStage(stateDao, characterId)) {
+      overrides.put("Result", 1);
+      overrides.put("IsReady", false);
+      return;
+    }
+    stateDao.upsertProgressionState(characterId, "role_change_ready", "true", 1);
+    overrides.put("Result", 0);
+    overrides.put("IsReady", true);
+  }
+
+  private static void handleStageRestartReady(
+      P12WaveStateDao stateDao,
+      int characterId,
+      Session clientSession,
+      int serial,
+      Packet packet,
+      Map<String, Object> overrides) {
+    byte[] body = packet == null || packet.body() == null ? new byte[0] : packet.body();
+    overrides.put("ReadyPlayerSerial", serial);
+    String stageContext = StageLobbyStateStore.resolveStageContext(stateDao, characterId, clientSession);
+    if (body.length < 4 || stageContext.isEmpty()) {
+      overrides.put("Result", 1);
+      overrides.put("ReadyState", 0);
+      return;
+    }
+    int state = readIntAt(body, 0);
+    if (state < 0 || state > 2) {
+      overrides.put("Result", 1);
+      overrides.put("ReadyState", 0);
+      return;
+    }
+    String label = state == 0 ? "CANCEL" : "READY";
+    stateDao.upsertProgressionState(characterId, "stage_restart_ready", label, state);
+    overrides.put("Result", 0);
+    overrides.put("ReadyState", state);
+  }
+
+  private static void handleRequestRoleSelect(
+      P12WaveStateDao stateDao,
+      int characterId,
+      int serial,
+      Packet packet,
+      Map<String, Object> overrides) {
+    byte[] body = packet == null || packet.body() == null ? new byte[0] : packet.body();
+    int roleType = body.length >= 4 ? readIntAt(body, 0) : 0;
+    boolean readyLocked = stateDao.loadProgressionLevel(characterId, "role_change_ready", 0) != 0;
+    overrides.put("ActorSerial", serial);
+    if (roleType <= 0 || readyLocked) {
+      int currentRole = stateDao.loadProgressionLevel(characterId, "selected_role_type", 0);
+      overrides.put("Result", 1);
+      overrides.put("RoleType", currentRole);
+      return;
+    }
+    stateDao.upsertProgressionState(characterId, "selected_role_type", "SELECTED", roleType);
+    overrides.put("Result", 0);
+    overrides.put("RoleType", roleType);
   }
 
   static void handleStageMisc(
@@ -144,9 +217,8 @@ final class StageVisitRequests {
       return;
     }
     if (opcode == OP_TRANSFORM_MONSTER) {
-      overrides.put("IsValiationPass", true);
-      overrides.put("IsMovePosition", false);
-      overrides.put("NpcId", "Monster_Default");
+      StageLobbyStateStore.handleTransformMonster(
+          stateDao, characterId, clientSession, packet, overrides);
       return;
     }
     handleStageNavigationAndCounters(
@@ -176,8 +248,14 @@ final class StageVisitRequests {
       stateDao.upsertProgressionState(characterId, "last_test_stage", label, difficulty);
       return;
     }
-    if (opcode == OP_REQUEST_RECHALLENGE || opcode == OP_TELEPORT_GUIDE_POPUP) {
-      stateDao.incrementProgressionLevel(characterId, "stage_rechallenges", "OK", 1);
+    if (opcode == OP_TELEPORT_GUIDE_POPUP) {
+      stateDao.incrementProgressionLevel(characterId, "teleport_guide_popups", "OK", 1);
+      overrides.put("Result", 0);
+      return;
+    }
+    if (opcode == OP_REQUEST_RECHALLENGE) {
+      StageLobbyStateStore.handleRequestRechallenge(
+          stateDao, characterId, clientSession, overrides);
       return;
     }
     if (opcode == OP_LIST_ACCOUNT_STAGE_LIMIT) {

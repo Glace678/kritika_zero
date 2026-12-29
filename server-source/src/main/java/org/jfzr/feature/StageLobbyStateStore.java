@@ -164,6 +164,62 @@ public final class StageLobbyStateStore {
     overrides.put("DifficultyType", difficulty);
   }
 
+  static void handleTransformMonster(
+      P12WaveStateDao dao,
+      int characterId,
+      Session clientSession,
+      Packet packet,
+      Map<String, Object> overrides) {
+    byte[] body = packet == null || packet.body() == null ? new byte[0] : packet.body();
+    String npcId = P12WireDecoders.tryReadWideStringAt(body, 0).trim();
+    int moveOffset = P12WireDecoders.nextWideStringOffset(body, 0);
+    boolean movePos = moveOffset > 0 && moveOffset < body.length && (body[moveOffset] & 0xFF) != 0;
+    if (dao == null || characterId <= 0 || !isInCombatDungeon(clientSession) || !isValidStageId(npcId)) {
+      overrides.put("IsValiationPass", false);
+      overrides.put("IsMovePosition", false);
+      overrides.put("NpcId", "");
+      return;
+    }
+    dao.upsertProgressionState(characterId, "active_transform_monster", npcId, movePos ? 1 : 0);
+    overrides.put("IsValiationPass", true);
+    overrides.put("IsMovePosition", movePos);
+    overrides.put("NpcId", npcId);
+  }
+
+  static void handleRequestRechallenge(
+      P12WaveStateDao dao, int characterId, Session clientSession, Map<String, Object> overrides) {
+    String stageContext = resolveStageContext(dao, characterId, clientSession);
+    if (dao == null || characterId <= 0 || stageContext.isEmpty()) {
+      overrides.put("Result", 1);
+      return;
+    }
+    if (dao.loadProgressionLevel(characterId, "role_change_ready", 0) != 0) {
+      overrides.put("Result", 1);
+      return;
+    }
+    dao.incrementProgressionLevel(characterId, "stage_rechallenges", stageContext, 1);
+    overrides.put("Result", 0);
+  }
+
+  static String resolveStageContext(
+      P12WaveStateDao dao, int characterId, Session clientSession) {
+    if (isInCombatDungeon(clientSession)) {
+      return clientSession.currentStage().trim();
+    }
+    if (dao == null || characterId <= 0) {
+      return "";
+    }
+    String selected = dao.loadProgressionValue(characterId, "role_combat_stage", "").trim();
+    return isValidStageId(selected) ? selected : "";
+  }
+
+  static boolean hasSelectedCombatStage(P12WaveStateDao dao, int characterId) {
+    if (dao == null || characterId <= 0) {
+      return false;
+    }
+    return isValidStageId(dao.loadProgressionValue(characterId, "role_combat_stage", "").trim());
+  }
+
   static void handleRoleCombatCancel(
       P12WaveStateDao dao, int characterId, Map<String, Object> overrides) {
     if (dao == null || characterId <= 0) {

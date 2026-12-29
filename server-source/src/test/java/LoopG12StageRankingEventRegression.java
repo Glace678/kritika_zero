@@ -352,6 +352,173 @@ public final class LoopG12StageRankingEventRegression {
     check(P12CombatStageService.peakVillageDps(dao, 501) == 95000L, "higher village DPS updates peak");
   }
 
+  private static void verifyTransformRechallengeAndLobbyReady(Database db, P12WaveStateDao dao) {
+    Session hero = makeSession(601, 601L, 6010, "LobbyHero");
+
+    // 0xD509: empty, village, and invalid NpcId rejected; active dungeon + valid NpcId persisted
+    Map<String, Object> emptyTransform =
+        dispatchAndDecode(db, hero, P12CombatStageService.OP_TRANSFORM_MONSTER, new byte[0]);
+    check(Boolean.FALSE.equals(emptyTransform.get("IsValiationPass"))
+        && "".equals(emptyTransform.get("NpcId")), "empty 0xD509 rejected");
+    hero.currentStage("Ep01Village01");
+    byte[] goblinMoveBody =
+        new PacketWriter().bytes(RoleListBuilder.wstr("Boss_Goblin01")).u8(1).toByteArray();
+    Map<String, Object> villageTransform =
+        dispatchAndDecode(db, hero, P12CombatStageService.OP_TRANSFORM_MONSTER, goblinMoveBody);
+    check(Boolean.FALSE.equals(villageTransform.get("IsValiationPass"))
+        && "".equals(dao.loadProgressionValue(601, "active_transform_monster", "")),
+        "0xD509 rejected in village");
+
+    hero.currentStage("Ep01Stage01");
+    Map<String, Object> badIdTransform = dispatchAndDecode(
+        db, hero, P12CombatStageService.OP_TRANSFORM_MONSTER, RoleListBuilder.wstr("Bad Npc;drop"));
+    check(Boolean.FALSE.equals(badIdTransform.get("IsValiationPass"))
+        && "".equals(dao.loadProgressionValue(601, "active_transform_monster", "")),
+        "0xD509 rejects unsafe NpcId");
+
+    Map<String, Object> okTransform =
+        dispatchAndDecode(db, hero, P12CombatStageService.OP_TRANSFORM_MONSTER, goblinMoveBody);
+    check(Boolean.TRUE.equals(okTransform.get("IsValiationPass"))
+        && Boolean.TRUE.equals(okTransform.get("IsMovePosition"))
+        && "Boss_Goblin01".equals(okTransform.get("NpcId"))
+        && "Boss_Goblin01".equals(dao.loadProgressionValue(601, "active_transform_monster", ""))
+        && dao.loadProgressionLevel(601, "active_transform_monster", 0) == 1,
+        "valid 0xD509 persists active_transform_monster with move flag");
+
+    Map<String, Object> noMoveTransform = dispatchAndDecode(
+        db, hero, P12CombatStageService.OP_TRANSFORM_MONSTER, RoleListBuilder.wstr("Mob_Wolf02"));
+    check(Boolean.TRUE.equals(noMoveTransform.get("IsValiationPass"))
+        && Boolean.FALSE.equals(noMoveTransform.get("IsMovePosition"))
+        && "Mob_Wolf02".equals(noMoveTransform.get("NpcId"))
+        && "Mob_Wolf02".equals(dao.loadProgressionValue(601, "active_transform_monster", "")),
+        "valid 0xD509 without move flag updates state");
+
+    Map<String, Object> emptyAfterValid =
+        dispatchAndDecode(db, hero, P12CombatStageService.OP_TRANSFORM_MONSTER, new byte[0]);
+    check(Boolean.FALSE.equals(emptyAfterValid.get("IsValiationPass"))
+        && "Mob_Wolf02".equals(dao.loadProgressionValue(601, "active_transform_monster", "")),
+        "invalid 0xD509 does not overwrite persisted transform");
+
+    // 0x1825, 0x1B9D, 0x2A96, 0x749E and 0xBDD4 vs 0x23BE
+    hero.currentStage("");
+    Map<String, Object> noStageStart =
+        dispatchAndDecode(db, hero, P12CombatStageService.OP_AVAILABLE_START_STAGE, new byte[0]);
+    check(asInt(noStageStart, "Result") == 1 && "LobbyHero".equals(noStageStart.get("PlayerId")),
+        "0x1825 rejected without selected or active stage");
+
+    Map<String, Object> noStageReady =
+        dispatchAndDecode(db, hero, P12CombatStageService.OP_ROLE_CHANGE_READY, new byte[] {1});
+    check(asInt(noStageReady, "Result") == 1 && Boolean.FALSE.equals(noStageReady.get("IsReady"))
+        && dao.loadProgressionLevel(601, "role_change_ready", 0) == 0,
+        "0x1B9D(true) rejected without selected stage");
+
+    Map<String, Object> noStageRestart = dispatchAndDecode(
+        db, hero, P12CombatStageService.OP_STAGE_RESTART_READY, new PacketWriter().u32(1).toByteArray());
+    check(asInt(noStageRestart, "Result") == 1 && asInt(noStageRestart, "ReadyState") == 0,
+        "0x2A96 rejected without stage context");
+
+    Map<String, Object> badRole0 = dispatchAndDecode(
+        db, hero, P12CombatStageService.OP_REQUEST_ROLE_SELECT, new PacketWriter().u32(0).toByteArray());
+    Map<String, Object> badRoleNeg = dispatchAndDecode(
+        db, hero, P12CombatStageService.OP_REQUEST_ROLE_SELECT, new PacketWriter().u32(-5).toByteArray());
+    Map<String, Object> badRoleEmpty =
+        dispatchAndDecode(db, hero, P12CombatStageService.OP_REQUEST_ROLE_SELECT, new byte[0]);
+    check(asInt(badRole0, "Result") == 1 && asInt(badRoleNeg, "Result") == 1
+        && asInt(badRoleEmpty, "Result") == 1
+        && dao.loadProgressionLevel(601, "selected_role_type", 0) == 0,
+        "0x749E rejects empty and roleType <= 0");
+
+    Map<String, Object> okRole2 = dispatchAndDecode(
+        db, hero, P12CombatStageService.OP_REQUEST_ROLE_SELECT, new PacketWriter().u32(2).toByteArray());
+    check(asInt(okRole2, "Result") == 0 && asInt(okRole2, "RoleType") == 2
+        && dao.loadProgressionLevel(601, "selected_role_type", 0) == 2,
+        "0x749E accepts valid roleType=2");
+
+    // 0x23BE uses independent teleport_guide_popups; 0xBDD4 rejected without stage context
+    Map<String, Object> guidePopup =
+        dispatchAndDecode(db, hero, P12CombatStageService.OP_TELEPORT_GUIDE_POPUP, new byte[0]);
+    check(asInt(guidePopup, "Result") == 0
+        && dao.loadProgressionLevel(601, "teleport_guide_popups", 0) == 1
+        && dao.loadProgressionLevel(601, "stage_rechallenges", 0) == 0,
+        "0x23BE increments teleport_guide_popups without touching stage_rechallenges");
+
+    Map<String, Object> noCtxRechallenge =
+        dispatchAndDecode(db, hero, P12CombatStageService.OP_REQUEST_RECHALLENGE, new byte[0]);
+    check(asInt(noCtxRechallenge, "Result") == 1
+        && dao.loadProgressionLevel(601, "stage_rechallenges", 0) == 0,
+        "0xBDD4 rejected without stage context");
+
+    // Select stage -> 0x1825, 0x2A96, 0x1B9D lock/unlock, 0x749E lock guard, 0xBDD4
+    byte[] stageSel = new PacketWriter().bytes(RoleListBuilder.wstr("Ep03Stage02")).u32(4).toByteArray();
+    check(asInt(dispatchAndDecode(db, hero, P12CombatStageService.OP_ROLE_COMBAT_SELECT, stageSel), "Result") == 0,
+        "select Ep03Stage02");
+
+    Map<String, Object> okStart =
+        dispatchAndDecode(db, hero, P12CombatStageService.OP_AVAILABLE_START_STAGE, new byte[0]);
+    check(asInt(okStart, "Result") == 0, "0x1825 accepted after stage select");
+
+    Map<String, Object> badRestartRange = dispatchAndDecode(
+        db, hero, P12CombatStageService.OP_STAGE_RESTART_READY, new PacketWriter().u32(3).toByteArray());
+    Map<String, Object> emptyRestart =
+        dispatchAndDecode(db, hero, P12CombatStageService.OP_STAGE_RESTART_READY, new byte[0]);
+    check(asInt(badRestartRange, "Result") == 1 && asInt(emptyRestart, "Result") == 1,
+        "0x2A96 rejects out-of-range and empty body");
+    Map<String, Object> okRestart1 = dispatchAndDecode(
+        db, hero, P12CombatStageService.OP_STAGE_RESTART_READY, new PacketWriter().u32(1).toByteArray());
+    check(asInt(okRestart1, "Result") == 0 && asInt(okRestart1, "ReadyState") == 1
+        && dao.loadProgressionLevel(601, "stage_restart_ready", 0) == 1,
+        "0x2A96 accepts state=1 with stage context");
+
+    Map<String, Object> lockReady =
+        dispatchAndDecode(db, hero, P12CombatStageService.OP_ROLE_CHANGE_READY, new byte[] {1});
+    check(asInt(lockReady, "Result") == 0 && Boolean.TRUE.equals(lockReady.get("IsReady"))
+        && dao.loadProgressionLevel(601, "role_change_ready", 0) == 1,
+        "0x1B9D(true) locks ready after stage select");
+
+    Map<String, Object> lockedRole = dispatchAndDecode(
+        db, hero, P12CombatStageService.OP_REQUEST_ROLE_SELECT, new PacketWriter().u32(3).toByteArray());
+    check(asInt(lockedRole, "Result") == 1 && asInt(lockedRole, "RoleType") == 2
+        && dao.loadProgressionLevel(601, "selected_role_type", 0) == 2,
+        "0x749E rejected while ready-locked");
+
+    Map<String, Object> lockedRechallenge =
+        dispatchAndDecode(db, hero, P12CombatStageService.OP_REQUEST_RECHALLENGE, new byte[0]);
+    check(asInt(lockedRechallenge, "Result") == 1
+        && dao.loadProgressionLevel(601, "stage_rechallenges", 0) == 0,
+        "0xBDD4 rejected while ready-locked");
+
+    // Unlock via 0x1B9D(false) -> allows 0x749E, 0x4D2F, and 0xBDD4
+    Map<String, Object> unlockReady =
+        dispatchAndDecode(db, hero, P12CombatStageService.OP_ROLE_CHANGE_READY, new byte[] {0});
+    check(asInt(unlockReady, "Result") == 0 && Boolean.FALSE.equals(unlockReady.get("IsReady"))
+        && dao.loadProgressionLevel(601, "role_change_ready", 1) == 0,
+        "0x1B9D(false) unlocks ready state");
+
+    Map<String, Object> okRole3 = dispatchAndDecode(
+        db, hero, P12CombatStageService.OP_REQUEST_ROLE_SELECT, new PacketWriter().u32(3).toByteArray());
+    check(asInt(okRole3, "Result") == 0 && asInt(okRole3, "RoleType") == 3
+        && dao.loadProgressionLevel(601, "selected_role_type", 0) == 3,
+        "0x749E succeeds after 0x1B9D(false) unlock");
+
+    byte[] stageSel2 = new PacketWriter().bytes(RoleListBuilder.wstr("Ep03Stage03")).u32(2).toByteArray();
+    check(asInt(dispatchAndDecode(db, hero, P12CombatStageService.OP_ROLE_COMBAT_SELECT, stageSel2), "Result") == 0,
+        "0x4D2F re-select succeeds after 0x1B9D(false) unlock");
+
+    Map<String, Object> okRechallenge1 =
+        dispatchAndDecode(db, hero, P12CombatStageService.OP_REQUEST_RECHALLENGE, new byte[0]);
+    check(asInt(okRechallenge1, "Result") == 0
+        && dao.loadProgressionLevel(601, "stage_rechallenges", 0) == 1
+        && dao.loadProgressionLevel(601, "teleport_guide_popups", 0) == 1,
+        "0xBDD4 succeeds with selected stage and does not touch teleport_guide_popups");
+
+    hero.currentStage("Ep03Stage03");
+    Map<String, Object> okRechallenge2 =
+        dispatchAndDecode(db, hero, P12CombatStageService.OP_REQUEST_RECHALLENGE, new byte[0]);
+    check(asInt(okRechallenge2, "Result") == 0
+        && dao.loadProgressionLevel(601, "stage_rechallenges", 0) == 2,
+        "0xBDD4 increments stage_rechallenges in active dungeon");
+  }
+
   public static void main(String[] args) throws Exception {
     Path dir = Files.createTempDirectory("jfzr-loop-g12-");
     Path dbPath = dir.resolve("g12.db");
@@ -362,6 +529,7 @@ public final class LoopG12StageRankingEventRegression {
       verifyGradedRewardPrerequisiteAndIdempotency(db, dao);
       verifyAccountLimitsEventAdmissionAndHuntingEnd(db, dao);
       verifyLobbySpectateCombatChaosDiceAndDps(db, dao);
+      verifyTransformRechallengeAndLobbyReady(db, dao);
       System.out.println("{\"loopG12Assertions\":" + assertions + ",\"status\":\"PASS\"}");
     } finally {
       P12WaveRouter.shutdownBatchEngine(db);
