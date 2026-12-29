@@ -68,7 +68,7 @@ public final class Phase9Offline {
 
   public static SettlementResult settleOffline(Phase9Endgame game, long lastLogoutEpochSec)
       throws Exception {
-    if (game == null || lastLogoutEpochSec < 0) {
+    if (game == null || lastLogoutEpochSec <= 0) {
       throw new IllegalArgumentException("Invalid offline settlement request");
     }
     return game.write(
@@ -76,21 +76,32 @@ public final class Phase9Offline {
           ensureOfflineSchema(conn);
           long now = game.now();
           long[] marks = loadWatermarks(conn, game.who);
-          long effectiveBase = Math.max(lastLogoutEpochSec, Math.max(marks[0], marks[1]));
-          if (now < effectiveBase) {
-            return new SettlementResult(0L, 0L, 0L, effectiveBase, true);
+          long lastSettleAt = marks[0];
+          long highWater = marks[1];
+          long rewardBase = Math.max(lastLogoutEpochSec, lastSettleAt);
+          if (now < highWater || now < rewardBase) {
+            return new SettlementResult(0L, 0L, 0L, Math.max(highWater, rewardBase), true);
           }
-          long rawElapsed = now - effectiveBase;
+          long rawElapsed = now - rewardBase;
           long effectiveSeconds =
-              effectiveOfflineSeconds(lastLogoutEpochSec, Math.max(marks[0], marks[1]), now, MAX_OFFLINE_SECONDS);
+              effectiveOfflineSeconds(lastLogoutEpochSec, lastSettleAt, now, MAX_OFFLINE_SECONDS);
           long rewardUnits = effectiveSeconds / SECONDS_PER_REWARD_UNIT;
           long gold = Math.multiplyExact(rewardUnits, GOLD_PER_MINUTE);
-          long nextHighWater = Math.max(marks[1], now);
-          upsertSettlement(conn, game.who, now, nextHighWater, effectiveSeconds);
-          if (gold > 0) {
-            game.gold(conn, gold);
+          long nextHighWater = Math.max(highWater, now);
+          if (rewardUnits == 0L) {
+            upsertSettlement(conn, game.who, lastSettleAt, nextHighWater, 0L);
+            return new SettlementResult(rawElapsed, 0L, 0L, rewardBase, false);
           }
-          return new SettlementResult(rawElapsed, effectiveSeconds, gold, now, false);
+          long claimedSeconds = Math.multiplyExact(rewardUnits, SECONDS_PER_REWARD_UNIT);
+          long nextSettleAt;
+          if (rawElapsed >= MAX_OFFLINE_SECONDS) {
+            nextSettleAt = now;
+          } else {
+            nextSettleAt = rewardBase + claimedSeconds;
+          }
+          upsertSettlement(conn, game.who, nextSettleAt, nextHighWater, claimedSeconds);
+          game.gold(conn, gold);
+          return new SettlementResult(rawElapsed, claimedSeconds, gold, nextSettleAt, false);
         });
   }
 

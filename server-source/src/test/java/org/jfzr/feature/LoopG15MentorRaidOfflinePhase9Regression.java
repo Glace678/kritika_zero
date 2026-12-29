@@ -409,6 +409,8 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
     var resumed = Phase9Offline.settleOffline(game, logout72hAgo);
     check(!resumed.clockRollbackDetected() && resumed.goldGranted() == 100L, "resumed cleanly past high-water");
 
+    testOfflineZeroTimestampAndWatermarks(dir, db);
+
     // CLI bounds validation
     expectReject(() -> {
       try {
@@ -538,6 +540,165 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
     PacketWriter pw = new PacketWriter();
     Phase9MarketPayloads.write(pw, new Phase9Wire.Request(listShape, List.of()), 1, null, -5L);
     check(pw.size() > 0, "null market view and negative timestamp serialize safely");
+  }
+
+  private static void testOfflineZeroTimestampAndWatermarks(Path dir, Database db) throws Exception {
+    MutableClock clock = new MutableClock();
+    long t0 = clock.epochSec;
+
+    // 1. Zero and negative timestamps rejected without gold change or settlement row
+    Phase9Endgame zeroGame = new Phase9Endgame(db, 2, dir.toString(), clock);
+    long char2GoldBefore = scalar(db, "SELECT gold FROM game_character WHERE id=2");
+    expectReject(
+        () -> {
+          try {
+            Phase9Offline.settleOffline(zeroGame, 0L);
+          } catch (IllegalArgumentException e) {
+            throw e;
+          } catch (Exception e) {
+            throw new RuntimeException(e);
+          }
+        },
+        "zero lastLogoutEpochSec rejected");
+    expectReject(
+        () -> {
+          try {
+            Phase9Offline.settleOffline(zeroGame, -10L);
+          } catch (IllegalArgumentException e) {
+            throw e;
+          } catch (Exception e) {
+            throw new RuntimeException(e);
+          }
+        },
+        "negative lastLogoutEpochSec rejected");
+    check(
+        scalar(db, "SELECT gold FROM game_character WHERE id=2") == char2GoldBefore,
+        "rejected zero/negative timestamp does not change gold");
+    check(
+        scalar(db, "SELECT COUNT(*) FROM p9_offline_settlement WHERE owner=2") == 0L,
+        "rejected zero/negative timestamp writes no settlement row");
+
+    // Future logout timestamp triggers rollback and writes no row
+    var futureRes = Phase9Offline.settleOffline(zeroGame, t0 + 300L);
+    check(
+        futureRes.clockRollbackDetected()
+            && futureRes.goldGranted() == 0L
+            && futureRes.settledAtEpochSec() == t0 + 300L,
+        "future logout timestamp treated as rollback");
+    check(
+        scalar(db, "SELECT COUNT(*) FROM p9_offline_settlement WHERE owner=2") == 0L,
+        "future logout timestamp writes no settlement row");
+
+    // 2. 4x45s (180s) sub-minute settlements + rollback after first sub-minute settle
+    Phase9Endgame subMinuteGame = new Phase9Endgame(db, 3, dir.toString(), clock);
+    long char3GoldBefore = scalar(db, "SELECT gold FROM game_character WHERE id=3");
+    long totalGold = 0L;
+
+    clock.epochSec = t0 + 45L;
+    var step1 = Phase9Offline.settleOffline(subMinuteGame, t0);
+    check(
+        !step1.clockRollbackDetected()
+            && step1.goldGranted() == 0L
+            && step1.effectiveSeconds() == 0L
+            && step1.settledAtEpochSec() == t0,
+        "first 45s settle grants 0 without advancing reward watermark");
+    check(
+        scalar(db, "SELECT last_settle_at FROM p9_offline_settlement WHERE owner=3") == 0L
+            && scalar(db, "SELECT high_water_at FROM p9_offline_settlement WHERE owner=3")
+                == t0 + 45L
+            && scalar(db, "SELECT total_claimed_seconds FROM p9_offline_settlement WHERE owner=3")
+                == 0L,
+        "sub-minute settle records high_water_at without claiming seconds");
+
+    // Clock rollback after sub-minute settle is still detected
+    clock.epochSec = t0 + 30L;
+    var subRollback = Phase9Offline.settleOffline(subMinuteGame, t0);
+    check(
+        subRollback.clockRollbackDetected()
+            && subRollback.goldGranted() == 0L
+            && subRollback.settledAtEpochSec() == t0 + 45L,
+        "rollback after sub-minute settle detected against high_water_at");
+
+    clock.epochSec = t0 + 90L;
+    var step2 = Phase9Offline.settleOffline(subMinuteGame, t0);
+    totalGold += step2.goldGranted();
+    check(
+        !step2.clockRollbackDetected()
+            && step2.goldGranted() == 10L
+            && step2.effectiveSeconds() == 60L
+            && step2.settledAtEpochSec() == t0 + 60L,
+        "second 45s step (90s total) grants 10 gold and keeps 30s remainder");
+
+    clock.epochSec = t0 + 135L;
+    var step3 = Phase9Offline.settleOffline(subMinuteGame, t0);
+    totalGold += step3.goldGranted();
+    check(
+        !step3.clockRollbackDetected()
+            && step3.goldGranted() == 10L
+            && step3.settledAtEpochSec() == t0 + 120L,
+        "third 45s step (135s total) grants 10 gold and keeps 15s remainder");
+
+    clock.epochSec = t0 + 180L;
+    var step4 = Phase9Offline.settleOffline(subMinuteGame, t0);
+    totalGold += step4.goldGranted();
+    check(
+        !step4.clockRollbackDetected()
+            && step4.goldGranted() == 10L
+            && step4.settledAtEpochSec() == t0 + 180L,
+        "fourth 45s step (180s total) grants 10 gold and aligns watermark");
+
+    check(totalGold == 30L, "4x45s total gold granted equals 30");
+    check(
+        scalar(db, "SELECT gold FROM game_character WHERE id=3") == char3GoldBefore + 30L,
+        "4x45s DB gold delta equals 30");
+    check(
+        scalar(db, "SELECT total_claimed_seconds FROM p9_offline_settlement WHERE owner=3") == 180L
+            && scalar(db, "SELECT last_settle_at FROM p9_offline_settlement WHERE owner=3")
+                == t0 + 180L,
+        "4x45s claimed seconds and last_settle_at equal 180s");
+
+    // 3. 90s settlement keeps 30s remainder; +30s grants another 10 gold
+    MutableClock remClock = new MutableClock();
+    long remBase = remClock.epochSec;
+    Phase9Endgame remGame = new Phase9Endgame(db, 4, dir.toString(), remClock);
+    remClock.epochSec = remBase + 90L;
+    var remFirst = Phase9Offline.settleOffline(remGame, remBase);
+    check(
+        !remFirst.clockRollbackDetected()
+            && remFirst.goldGranted() == 10L
+            && remFirst.effectiveSeconds() == 60L
+            && remFirst.settledAtEpochSec() == remBase + 60L,
+        "90s settle grants 10 gold and preserves 30s remainder");
+    remClock.epochSec = remBase + 120L;
+    var remSecond = Phase9Offline.settleOffline(remGame, remBase);
+    check(
+        !remSecond.clockRollbackDetected()
+            && remSecond.goldGranted() == 10L
+            && remSecond.effectiveSeconds() == 60L
+            && remSecond.settledAtEpochSec() == remBase + 120L,
+        "subsequent 30s completes second minute for 10 gold");
+
+    // 4. Gold cap overflow rolls back entire SQLite transaction
+    exec(db, "UPDATE game_character SET gold=2147483647 WHERE id=5");
+    MutableClock capClock = new MutableClock();
+    long capBase = capClock.epochSec;
+    Phase9Endgame capGame = new Phase9Endgame(db, 5, dir.toString(), capClock);
+    capClock.epochSec = capBase + 120L;
+    expectReject(
+        () -> {
+          try {
+            Phase9Offline.settleOffline(capGame, capBase);
+          } catch (IllegalArgumentException e) {
+            throw e;
+          } catch (Exception e) {
+            throw new RuntimeException(e);
+          }
+        },
+        "gold cap overflow aborts offline settlement");
+    check(
+        scalar(db, "SELECT gold FROM game_character WHERE id=5") == 2147483647L
+            && scalar(db, "SELECT COUNT(*) FROM p9_offline_settlement WHERE owner=5") == 0L,
+        "gold cap overflow rolls back settlement watermark write");
   }
 
   public static void main(String[] args) throws Exception {
