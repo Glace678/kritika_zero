@@ -221,6 +221,23 @@ public final class Phase9Auction {
     return loadListing(conn, listingId);
   }
 
+  /** Credits gold to wallet when within the 32-bit cap, otherwise delivers currency mail in-txn. */
+  private static void creditGoldOrMail(
+      Connection conn, long recipientId, long amount, String sourceKey, String title, String content)
+      throws SQLException {
+    if (amount <= 0L) {
+      return;
+    }
+    long current = TradeModels.readCharacterCurrency(conn, recipientId, "gold");
+    if (amount <= (long) Integer.MAX_VALUE - current) {
+      TradeModels.adjustCharacterCurrency(conn, recipientId, "gold", amount);
+      return;
+    }
+    MailService.deliverCurrencyMail(
+        conn, recipientId, sourceKey, title, content, Math.toIntExact(amount), 0L, 0L,
+        AUCTION_SENDER, "AUCTION");
+  }
+
   /** The current high bidder already paid their reservation; another buyer pays the full price. */
   private static void collectPrice(Connection conn, Listing listing, long buyer, long price)
       throws SQLException {
@@ -232,7 +249,9 @@ public final class Phase9Auction {
     }
     TradeModels.adjustCharacterCurrency(conn, buyer, "gold", -price);
     if (holder > 0 && previous > 0) {
-      TradeModels.adjustCharacterCurrency(conn, holder, "gold", previous);
+      creditGoldOrMail(
+          conn, holder, previous, "auction:refund:" + listing.listingId() + ":" + previous,
+          "拍卖竞价退回", "您的竞价已被超越，因钱包余额已达上限，退回金币已随信寄出。");
     }
   }
 
@@ -259,7 +278,9 @@ public final class Phase9Auction {
     long fee = calculateFee(listing.buyoutPrice(), listing.feeBps());
     long net = Math.subtractExact(listing.buyoutPrice(), fee);
     collectPrice(conn, listing, buyerId, listing.buyoutPrice());
-    TradeModels.adjustCharacterCurrency(conn, listing.sellerId(), "gold", net);
+    creditGoldOrMail(
+        conn, listing.sellerId(), net, "auction:buyout-proceeds:" + listingId,
+        "拍卖售出结算", "您的物品已被一口价买断，因钱包余额已达上限，扣除手续费后收益已随信寄出。");
     boolean otherBidder = listing.currentBidderId() > 0L && listing.currentBidderId() != buyerId;
     if (listing.currentBid() > 0L) {
       String bidStatus = otherBidder ? "REFUNDED" : "WON";

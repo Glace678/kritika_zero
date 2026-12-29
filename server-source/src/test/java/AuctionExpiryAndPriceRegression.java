@@ -1,10 +1,11 @@
 // 【职责】用全新 SQLite 核对拍卖可成交报价边界与跨页到期结算。
 // 【输入输出】PhaseDEconomyRegression 创建隔离库，本类通过真实挂牌/竞买/到期入口处理。
 // 【不变量】不改游戏报价与手续费；区分未售退件、得标寄件、卖方款项与未到期挂牌。
-// 【验证】分别运行 --listing-buyout-limit、--listing-bid-limit 和 --listing-expiry-pages。
+// 【验证】分别运行 --listing-buyout-limit、--listing-bid-limit、--listing-expiry-pages 和 --listing-wallet-cap。
 import java.sql.Connection;
 import java.sql.SQLException;
 import org.jfzr.data.Database;
+import org.jfzr.economy.MailService;
 import org.jfzr.feature.Phase9Auction;
 
 final class AuctionExpiryAndPriceRegression {
@@ -14,6 +15,7 @@ final class AuctionExpiryAndPriceRegression {
       case "--listing-buyout-limit" -> priceRange(db, true);
       case "--listing-bid-limit" -> priceRange(db, false);
       case "--listing-expiry-pages" -> expiryPages(db);
+      case "--listing-wallet-cap" -> walletCapFallback(db);
       default -> throw new IllegalArgumentException("Unknown listing regression");
     }
     System.out.println("PASS " + operation);
@@ -61,6 +63,96 @@ final class AuctionExpiryAndPriceRegression {
     var repeated = Phase9Auction.settleExpiredListings(db, 87400);
     require(repeated.equals(new Phase9Auction.ExpiryReport(0, 0, 0)), "replayed expiry paid again");
     System.out.println("ordinary SQLite listings=258 due=257 winners=" + winners + " fees=" + first.totalFees());
+  }
+
+  private static void walletCapFallback(Database db) throws Exception {
+    bidRefundWalletCap(db);
+    buyoutSellerWalletCap(db);
+  }
+
+  private static void bidRefundWalletCap(Database db) throws Exception {
+    setGold(db, 3, 20_000L);
+    long aliceBefore = count(db, "SELECT gold FROM game_character WHERE id=1");
+    long carolBefore = count(db, "SELECT gold FROM game_character WHERE id=3");
+    var listed = Phase9Auction.listItem(db, 1, 0, 0, 1, 10_000L, 100L, 1, 1000L);
+    long id = listed.listingId();
+    Phase9Auction.placeBid(db, 2, id, 100L, 1010L);
+    setGold(db, 2, Integer.MAX_VALUE);
+    var outbid1 = Phase9Auction.placeBid(db, 3, id, 500L, 1020L);
+    require(outbid1.currentBid() == 500L && outbid1.currentBidderId() == 3L,
+        "Carol bid should succeed when Bob wallet is at cap");
+    require(count(db, "SELECT gold FROM game_character WHERE id=2") == Integer.MAX_VALUE,
+        "Bob wallet stays at cap after mail refund");
+    require(count(db, "SELECT count(*) FROM auction_bids WHERE listing_id=" + id
+        + " AND bidder_id=2 AND bid_amount=100 AND status='OUTBID'") == 1,
+        "Bob first bid should be marked OUTBID");
+    Phase9Auction.placeBid(db, 2, id, 600L, 1030L);
+    setGold(db, 2, Integer.MAX_VALUE);
+    var outbid2 = Phase9Auction.placeBid(db, 3, id, 800L, 1040L);
+    require(outbid2.currentBid() == 800L && outbid2.currentBidderId() == 3L,
+        "Carol second bid should succeed when Bob wallet is at cap again");
+    Phase9Auction.placeBid(db, 2, id, 900L, 1050L);
+    setGold(db, 2, Integer.MAX_VALUE);
+    var sold = Phase9Auction.buyout(db, 3, id, 1060L);
+    require("SOLD".equals(sold.status()) && sold.fee() == 500L && sold.netProceeds() == 9500L
+        && sold.refundedBidderId() == 2L && sold.refundedAmount() == 900L,
+        "Carol buyout should settle with Bob refund fallback");
+    long buyerDelta = count(db, "SELECT gold FROM game_character WHERE id=3") - carolBefore;
+    long sellerDelta = count(db, "SELECT gold FROM game_character WHERE id=1") - aliceBefore;
+    require(buyerDelta == -10_000L && sellerDelta == 9500L && buyerDelta + sellerDelta + sold.fee() == 0L,
+        "buyer_delta + seller_delta + fee must conserve gold");
+    var bobMails = new MailService(db).listDetailed(2L);
+    require(bobMails.size() == 3, "Bob should receive 3 distinct refund mails");
+    require(bobMails.stream().allMatch(m -> "拍卖行".equals(m.senderName())), "refund mail sender");
+    require(bobMails.stream().mapToLong(m -> m.message().gold()).sum() == 1600L,
+        "Bob refund mails must sum to 100 + 600 + 900");
+    require(count(db, "SELECT count(*) FROM auction_bids WHERE listing_id=" + id
+        + " AND bidder_id=2 AND bid_amount=900 AND status='REFUNDED'") == 1,
+        "Bob final bid should be marked REFUNDED");
+    require(count(db, "SELECT character_id FROM character_inventory WHERE item_serial=1001") == 3L
+        && count(db, "SELECT count(*) FROM character_inventory WHERE item_serial=1001") == 1L,
+        "Equip_Blade_01 should move uniquely to Carol");
+  }
+
+  private static void buyoutSellerWalletCap(Database db) throws Exception {
+    setGold(db, 1, Integer.MAX_VALUE);
+    setGold(db, 3, 20_000L);
+    var listed = Phase9Auction.listItem(db, 1, 4, 0, 1, 10_000L, 100L, 1, 2000L);
+    long id = listed.listingId();
+    long totalBefore = totalAssets(db);
+    var sold = Phase9Auction.buyout(db, 3, id, 2010L);
+    require("SOLD".equals(sold.status()) && sold.fee() == 500L && sold.netProceeds() == 9500L,
+        "buyout should succeed when seller wallet is at cap");
+    require(count(db, "SELECT gold FROM game_character WHERE id=1") == Integer.MAX_VALUE,
+        "Alice wallet remains at Integer.MAX_VALUE");
+    var aliceMails = new MailService(db).listDetailed(1L);
+    require(aliceMails.size() == 1 && aliceMails.getFirst().message().gold() == 9500
+        && "拍卖行".equals(aliceMails.getFirst().senderName()),
+        "Alice should receive 9500 gold buyout proceeds via auction mail");
+    require(count(db, "SELECT count(*) FROM p4_mail_delivery WHERE owner=1 AND source_key='auction:buyout-proceeds:"
+        + id + "'") == 1L, "buyout proceeds mail source key recorded");
+    require(count(db, "SELECT fee_amount FROM auction_fee_ledger WHERE listing_id=" + id) == 500L,
+        "fee ledger recorded 500 fee");
+    require(count(db, "SELECT character_id FROM character_inventory WHERE item_serial=1004") == 3L
+        && count(db, "SELECT count(*) FROM character_inventory WHERE item_serial=1004") == 1L,
+        "Avatar_Coat_01 should move uniquely to Carol");
+    require(totalAssets(db) == totalBefore, "total assets across wallets, unclaimed mail and fees conserved");
+  }
+
+  private static long totalAssets(Database db) throws SQLException {
+    long wallets = count(db, "SELECT coalesce(sum(gold),0) FROM game_character");
+    long mailGold = count(db, "SELECT coalesce(sum(gold),0) FROM track2_mail WHERE claimed=0 AND deleted=0");
+    long fees = count(db, "SELECT coalesce(sum(fee_amount),0) FROM auction_fee_ledger");
+    return wallets + mailGold + fees;
+  }
+
+  private static void setGold(Database db, long characterId, long gold) throws SQLException {
+    try (Connection conn = db.open();
+        var stmt = conn.prepareStatement("UPDATE game_character SET gold=? WHERE id=?")) {
+      stmt.setLong(1, gold);
+      stmt.setLong(2, characterId);
+      stmt.executeUpdate();
+    }
   }
 
   private static void seedOwners(Database db) throws SQLException {
