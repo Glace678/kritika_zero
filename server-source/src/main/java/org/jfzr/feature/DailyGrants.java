@@ -140,7 +140,15 @@ public final class DailyGrants {
       return 0;
     }
 
-    return db.dailyRevival(role, stamp);
+    long revived = db.dailyRevival(role, stamp);
+    if (ctx != null && session != null) {
+      try {
+        DailyMissionSync.pushAchievement(ctx, session, role);
+      } catch (Exception ex) {
+        log.warn("[daily] login achievement push failed role={}", role, ex);
+      }
+    }
+    return revived;
   }
 
   static DailyMissionService.Claimed grantReward(

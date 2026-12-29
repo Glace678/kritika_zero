@@ -5,7 +5,9 @@
 
 package org.jfzr.feature;
 
+import java.time.Clock;
 import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -57,33 +59,71 @@ public final class DailyTimer {
 
   private static void fire(GameContext gameContext, FeatureHandler featureHandler) {
     try {
-      int number = 0;
-
-      for (Session clientSession : gameContext.sessions().all()) {
-        if (clientSession != null && clientSession.channel().isActive()) {
-          long characterId = (long) clientSession.characterId();
-          if (characterId > 0L) {
-            DailyGrants.onLogin(
-                gameContext,
-                clientSession,
-                featureHandler.service(),
-                featureHandler.db(),
-                clientSession.accountId(),
-                characterId);
-            GoldSender.sendField(
-                gameContext, clientSession, 7, featureHandler.db().reviveStone(characterId));
-            GoldSender.sendField(
-                gameContext, clientSession, 6, featureHandler.db().reviveDaily(characterId));
-            number++;
-          }
-        }
-      }
-
-      log.info(
-          "[daily] \u26056 \u70b9\u5b9a\u65f6\u8865\u53d1\u5b8c\u6210\uff1a\u5728\u7ebf\u4f1a\u8bdd {} \u4e2a",
-          number);
+      fire(gameContext, featureHandler, Instant.now());
     } catch (Throwable failure) {
       log.warn("[daily] \u5b9a\u65f6\u8865\u53d1\u5931\u8d25: {}", failure.toString());
     }
+  }
+
+  static int fire(GameContext gameContext, FeatureHandler featureHandler, Instant now) {
+    boolean weeklyReset =
+        DailyGrants.businessDay(now).getDayOfWeek() == DailyGrants.WEEKLY_RESET_DAY;
+    Clock clock = Clock.fixed(now, ZoneOffset.UTC);
+    int succeeded = 0;
+    int failed = 0;
+
+    for (Session clientSession : gameContext.sessions().all()) {
+      if (clientSession == null) {
+        continue;
+      }
+      try {
+        if (!clientSession.channel().isActive()) {
+          continue;
+        }
+        long characterId = (long) clientSession.characterId();
+        if (characterId <= 0L) {
+          continue;
+        }
+        refreshSession(gameContext, featureHandler, clientSession, characterId, weeklyReset, clock);
+        succeeded++;
+      } catch (Throwable failure) {
+        failed++;
+        log.warn(
+            "[daily] \u5355\u4f1a\u8bdd\u5b9a\u65f6\u5237\u65b0\u5931\u8d25 session={} character={}: {}",
+            clientSession.id(),
+            clientSession.characterId(),
+            failure.toString());
+      }
+    }
+
+    log.info(
+        "[daily] \u26056 \u70b9\u5b9a\u65f6\u8865\u53d1\u5b8c\u6210\uff1a\u6210\u529f {} \u4e2a\uff0c\u5931\u8d25 {} \u4e2a\uff0c\u5468\u5207={}",
+        succeeded,
+        failed,
+        weeklyReset);
+    return succeeded;
+  }
+
+  private static void refreshSession(
+      GameContext gameContext,
+      FeatureHandler featureHandler,
+      Session clientSession,
+      long characterId,
+      boolean weeklyReset,
+      Clock clock)
+      throws Exception {
+    DailyGrants.onLogin(
+        gameContext,
+        clientSession,
+        featureHandler.service(),
+        featureHandler.db(),
+        clientSession.accountId(),
+        characterId);
+    GoldSender.sendField(
+        gameContext, clientSession, 7, featureHandler.db().reviveStone(characterId));
+    GoldSender.sendField(
+        gameContext, clientSession, 6, featureHandler.db().reviveDaily(characterId));
+    DailyMissionSync.pushBoundaryReset(
+        gameContext, clientSession, characterId, weeklyReset, clock);
   }
 }

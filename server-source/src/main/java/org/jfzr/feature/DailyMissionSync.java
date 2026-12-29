@@ -7,6 +7,7 @@ package org.jfzr.feature;
 
 import java.io.IOException;
 import java.nio.file.Path;
+import java.sql.SQLException;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -15,6 +16,7 @@ import java.util.Map;
 import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.DailyMissionWire;
+import org.jfzr.protocol.NativeScalarCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.ProgressionSync;
 import org.jfzr.session.Session;
@@ -44,10 +46,15 @@ public final class DailyMissionSync {
   }
 
   private static DailyMissionService service(GameContext gameContext) throws IOException {
+    return service(gameContext, Clock.systemUTC());
+  }
+
+  private static DailyMissionService service(GameContext gameContext, Clock clock)
+      throws IOException {
     return new DailyMissionService(
         gameContext.database(),
         rules(Path.of(gameContext.config().effectiveResourceRoot()).toAbsolutePath().normalize()),
-        Clock.systemUTC());
+        clock);
   }
 
   /** No optional catalog means no known daily rule. A later SQL write failure must not be hidden. */
@@ -117,6 +124,46 @@ public final class DailyMissionSync {
             .u32(achievement.userResetCount())
             .u8(achievement.weeklyRewardReceived() ? 1 : 0)
             .toByteArray());
+  }
+
+  static Packet resetPacket(boolean weeklyReset) {
+    return NativeScalarCodec.encode(
+        0xBB7E,
+        Map.of(
+            "ResetAccountMissionList", weeklyReset,
+            "AccountResetType", weeklyReset ? 2L : 1L));
+  }
+
+  static void pushAchievement(GameContext gameContext, Session clientSession, long owner)
+      throws IOException, SQLException {
+    pushAchievement(gameContext, clientSession, owner, Clock.systemUTC());
+  }
+
+  static void pushAchievement(
+      GameContext gameContext, Session clientSession, long owner, Clock clock)
+      throws IOException, SQLException {
+    if (!gameContext.database().solo().enabled()) {
+      return;
+    }
+    var achievement = service(gameContext, clock).achievement(owner);
+    gameContext.sendPacket(clientSession, achievementPacket(achievement));
+  }
+
+  static void pushBoundaryReset(
+      GameContext gameContext, Session clientSession, long owner, boolean weeklyReset)
+      throws IOException, SQLException {
+    pushBoundaryReset(gameContext, clientSession, owner, weeklyReset, Clock.systemUTC());
+  }
+
+  static void pushBoundaryReset(
+      GameContext gameContext,
+      Session clientSession,
+      long owner,
+      boolean weeklyReset,
+      Clock clock)
+      throws IOException, SQLException {
+    gameContext.sendPacket(clientSession, resetPacket(weeklyReset));
+    pushAchievement(gameContext, clientSession, owner, clock);
   }
 
   private static void handleWeeklyReward(
