@@ -158,12 +158,24 @@ final class TownServiceRouter {
     log.info(
         "[Game] \u2605ReturnVillage(0x943F) \u6536\u5230 body={}",
         Hex.toHex(packet.body(), 0, Math.min(packet.bodyLength(), 40)));
-    MonsterExperienceSync.drain(game.ctx, clientSession);
-    resetDungeonStateOnReturnVillage(game, clientSession);
     CharacterDao.Character currentCharacter =
         clientSession.characterId() > 0
             ? game.ctx.characters().findById((long) clientSession.characterId())
             : null;
+    TutorialProgressSync.ReturnGate gate =
+        TutorialProgressSync.evaluateReturnVillage(game.ctx, clientSession, currentCharacter);
+    if (!gate.allowed()) {
+      log.warn(
+          "[dungeon-return] rejected 0x943F ReturnVillage char={} stage={} reason={}",
+          currentCharacter.id(),
+          clientSession.currentStage(),
+          gate.reason());
+      game.ctx.sendPacket(
+          clientSession, new Packet(3695, RoleListBuilder.wstr("请先完成新手教程关卡后再返回城镇")));
+      return;
+    }
+    MonsterExperienceSync.drain(game.ctx, clientSession);
+    resetDungeonStateOnReturnVillage(game, clientSession);
     String text = returnVillageFor(game, currentCharacter);
 
     StageLicenseDao.ReturnPoint returnPoint =
@@ -179,19 +191,7 @@ final class TownServiceRouter {
         currentCharacter == null
             ? "\u914d\u7f6e\u9ed8\u8ba4"
             : "origin_village/current_village \u94fe");
-    if (currentCharacter != null) {
-      try {
-        boolean currentState = game.ctx.tutorials().state(currentCharacter.id()).tutorialDone();
-        game.ctx.progress().recordVillageEnter(currentCharacter.id(), text);
-        if (!currentState) {
-          TutorialProgressSync.publishCompletion(game.ctx, clientSession, currentCharacter.name());
-        }
-      } catch (RuntimeException localRuntimeException) {
-        log.warn(
-            "[Game]   \u8bb0\u5f55\u56de\u6751\u5931\u8d25: {}",
-            localRuntimeException.getMessage());
-      }
-    }
+    recordReturnVillageProgress(game, clientSession, currentCharacter, text, gate.completeTutorial());
 
     clientSession.dungeonRunId(null);
     clientSession.dungeonRunStartedAtMillis(0L);
@@ -207,6 +207,28 @@ final class TownServiceRouter {
     log.info(
         "[dungeon-return] 0x2B67 ReturnVillage village={} sector={} bytes={} acknowledges=0x943F",
         new Object[] {text, currentText, success.length});
+  }
+
+  private static void recordReturnVillageProgress(
+      GameHandler game,
+      Session clientSession,
+      CharacterDao.Character currentCharacter,
+      String village,
+      boolean completeTutorial) {
+    if (currentCharacter == null) {
+      return;
+    }
+    try {
+      boolean currentState = game.ctx.tutorials().state(currentCharacter.id()).tutorialDone();
+      game.ctx.progress().recordVillageEnter(currentCharacter.id(), village, completeTutorial);
+      if (!currentState && completeTutorial) {
+        TutorialProgressSync.publishCompletion(game.ctx, clientSession, currentCharacter.name());
+      }
+    } catch (RuntimeException localRuntimeException) {
+      log.warn(
+          "[Game]   \u8bb0\u5f55\u56de\u6751\u5931\u8d25: {}",
+          localRuntimeException.getMessage());
+    }
   }
 
   static String returnVillageFor(GameHandler game, CharacterDao.Character currentCharacter) {

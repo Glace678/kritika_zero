@@ -171,7 +171,7 @@ final class CrossStageTransfer {
         ps.executeUpdate();
       }
       if (toVillage) {
-        game.ctx.progress().recordVillageEnter(charId, dest.stageId());
+        game.ctx.progress().recordVillageEnter(charId, dest.stageId(), false);
       } else {
         StageLicenseDao.ReturnPoint returnPoint = session.villageEntry() ? VillageReturnSync.departure(session) : null;
         String originVillage = session.villageEntry() ? fromStage : null;

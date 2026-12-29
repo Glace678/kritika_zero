@@ -85,20 +85,35 @@ public final class CharacterProgressDao {
   }
 
   public void recordVillageEnter(long characterId, String village) {
-    // 一次入村同时推进教程和次数；任一写入失败时不能留下半次行程。
-    String visit = """
-        INSERT INTO character_progress
-          (character_id, enter_count, current_village, last_enter_at, tutorial_done, tutorial_end_at)
-        VALUES (?, 1, ?, datetime('now'), 1, datetime('now'))
-        ON CONFLICT(character_id) DO UPDATE SET
-          enter_count = character_progress.enter_count + 1,
-          current_village = excluded.current_village,
-          last_enter_at = excluded.last_enter_at,
-          tutorial_done = CASE WHEN tutorial_done=0 AND tutorial_end_at IS NULL
-                               THEN 1 ELSE tutorial_done END,
-          tutorial_end_at = CASE WHEN tutorial_done=0 AND tutorial_end_at IS NULL
-                                 THEN excluded.tutorial_end_at ELSE tutorial_end_at END
-        """;
+    recordVillageEnter(characterId, village, true);
+  }
+
+  public void recordVillageEnter(long characterId, String village, boolean completeTutorial) {
+    // 一次入村同时推进次数与可选教程完成态；仅在合法结算或跳过流程时允许置位 tutorial_done=1。
+    String visit =
+        completeTutorial
+            ? """
+              INSERT INTO character_progress
+                (character_id, enter_count, current_village, last_enter_at, tutorial_done, tutorial_end_at)
+              VALUES (?, 1, ?, datetime('now'), 1, datetime('now'))
+              ON CONFLICT(character_id) DO UPDATE SET
+                enter_count = character_progress.enter_count + 1,
+                current_village = excluded.current_village,
+                last_enter_at = excluded.last_enter_at,
+                tutorial_done = CASE WHEN tutorial_done=0 AND tutorial_end_at IS NULL
+                                     THEN 1 ELSE tutorial_done END,
+                tutorial_end_at = CASE WHEN tutorial_done=0 AND tutorial_end_at IS NULL
+                                       THEN excluded.tutorial_end_at ELSE tutorial_end_at END
+              """
+            : """
+              INSERT INTO character_progress
+                (character_id, enter_count, current_village, last_enter_at, tutorial_done, tutorial_end_at)
+              VALUES (?, 1, ?, datetime('now'), 0, NULL)
+              ON CONFLICT(character_id) DO UPDATE SET
+                enter_count = character_progress.enter_count + 1,
+                current_village = excluded.current_village,
+                last_enter_at = excluded.last_enter_at
+              """;
     try (var connection = db.open(); var update = connection.prepareStatement(visit)) {
       update.setLong(1, characterId);
       update.setString(2, village == null || village.isBlank() ? "Ep01Village01" : village);

@@ -306,8 +306,10 @@ final class StageLifecycleRouter {
     if (entryRoute.village() && currentCharacter != null) {
       try {
         boolean currentState = game.ctx.tutorials().state(currentCharacter.id()).tutorialDone();
-        game.ctx.progress().recordVillageEnter(currentCharacter.id(), currentStage);
-        if (!currentState) {
+        boolean completeTutorial =
+            currentState || "village".equalsIgnoreCase(System.getProperty("jfzr.entryRoute", "tutorial"));
+        game.ctx.progress().recordVillageEnter(currentCharacter.id(), currentStage, completeTutorial);
+        if (!currentState && completeTutorial) {
           TutorialProgressSync.publishCompletion(game.ctx, clientSession, currentCharacter.name());
         }
       } catch (RuntimeException runtimeException) {

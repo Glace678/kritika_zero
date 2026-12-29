@@ -30,7 +30,7 @@ final class RoleIdentityFrames {
           && currentStage != null
           && !currentStage.isBlank()) {
         try {
-          game.ctx.progress().recordVillageEnter(currentCharacter.id(), currentStage);
+          game.ctx.progress().recordVillageEnter(currentCharacter.id(), currentStage, false);
           log.info(
               "[Game]   \u767b\u5f55\u5df2\u786e\u8ba4\u6240\u5728\u57ce\u9547\uff1achar={}"
                   + " village={}",
