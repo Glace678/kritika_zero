@@ -27,6 +27,7 @@ public final class SdbTransactionAtomicityRegression {
     verifyStatusDefsBatchRollbackAndRecovery(workspace.resolve("status-defs.db"));
     verifyMissingStatusDefsTable(workspace.resolve("missing-status-defs.db"));
     verifyRelationBuilderRollbackAndRecovery(workspace.resolve("relation-builder.db"));
+    verifyIndexIdsRollbackAndPointerDecoupling(workspace.resolve("index-ids-rollback.db"));
 
     System.out.println("PASS SdbTransactionAtomicityRegression");
   }
@@ -197,8 +198,10 @@ public final class SdbTransactionAtomicityRegression {
               + "SELECT RAISE(ABORT, 'fail_derived'); END");
     }
 
-    new RelationBuilder(db).build();
+    var failed = new RelationBuilder(db).build();
     requireZeroLeases(db, "buildDerived failure");
+    require(failed.failedStages() >= 1 && failed.hasFailures(),
+        "expected buildDerived failure to be recorded in report: " + failed);
     require(
         !hasColumn(db, "ShopInfo", "Region") && !hasColumn(db, "ShopInfo", "IsCanonical"),
         "ShopInfo derived columns leaked after buildDerived rollback");
@@ -221,8 +224,10 @@ public final class SdbTransactionAtomicityRegression {
               + "BEGIN SELECT RAISE(ABORT, 'fail_contextual'); END");
     }
 
-    new RelationBuilder(db).build();
+    var failed = new RelationBuilder(db).build();
     requireZeroLeases(db, "buildContextualSellItem failure");
+    require(failed.failedStages() == 1 && failed.hasFailures(),
+        "expected buildContextualSellItem failure to be recorded in report: " + failed);
     require(
         scalar(db, "SELECT COUNT(*) FROM ShopInfo WHERE IsCanonical = 1 AND Region = 'CN'") == 1,
         "buildDerived should commit independently before buildContextualSellItem fails");
@@ -260,6 +265,85 @@ public final class SdbTransactionAtomicityRegression {
             == 1,
         "LIMIT SellItem contextual pointer mismatch");
     require(report.pointerRows() >= 1, "expected resolved contextual SellItem count >= 1: " + report);
+    require(report.failedStages() == 0 && !report.hasFailures(),
+        "expected zero failedStages on clean build: " + report);
+  }
+
+  private static void verifyIndexIdsRollbackAndPointerDecoupling(Path dbPath) throws Exception {
+    try (var db = new Database(dbPath.toString())) {
+      seedIndexIdsConflictDb(db);
+
+      var failed = new RelationBuilder(db).build();
+      requireZeroLeases(db, "indexIds conflict");
+      require(
+          !hasIndex(db, "idx_Alpha_Id") && !hasIndex(db, "idx_ItemInfo_Id"),
+          "preceding Id indexes leaked as half-committed DDL after idx_Beta_Id conflict");
+      require(
+          scalar(db, "SELECT marker FROM idx_Beta_Id") == 77,
+          "conflicting idx_Beta_Id table was corrupted");
+      require(failed.idIndexes() == 0, "failed indexIds should report 0 indexes: " + failed);
+      require(
+          failed.pointerColumns() == SdbRelationLayout.POINTERS.size(),
+          "POINTERS stage was skipped after indexIds failure: " + failed);
+      require(
+          failed.pointerRows() >= 1
+              && scalar(db, "SELECT Item_row_id FROM ExchangeItem WHERE row_id = 1") == 10,
+          "valid pointer ExchangeItem.Item_row_id was not populated after indexIds failure");
+      require(
+          failed.failedStages() == 1 && failed.hasFailures(),
+          "expected failedStages == 1 after indexIds conflict: " + failed);
+
+      requireBuildStrictThrows(db);
+
+      try (Connection conn = db.open(); var stmt = conn.createStatement()) {
+        stmt.execute("DROP TABLE idx_Beta_Id");
+      }
+      var recovered = new RelationBuilder(db).buildStrict();
+      requireZeroLeases(db, "indexIds recovery");
+      require(
+          hasIndex(db, "idx_Alpha_Id")
+              && hasIndex(db, "idx_Beta_Id")
+              && hasIndex(db, "idx_ItemInfo_Id"),
+          "expected all Id indexes present after recovery");
+      require(
+          recovered.failedStages() == 0 && !recovered.hasFailures(),
+          "expected zero failedStages after recovery: " + recovered);
+    }
+  }
+
+  private static void seedIndexIdsConflictDb(Database db) throws SQLException {
+    try (Connection conn = db.open(); var stmt = conn.createStatement()) {
+      stmt.execute("CREATE TABLE Alpha (row_id INTEGER PRIMARY KEY, Id TEXT)");
+      stmt.execute("INSERT INTO Alpha VALUES (1, 'A_1')");
+      stmt.execute("CREATE TABLE Beta (row_id INTEGER PRIMARY KEY, Id TEXT)");
+      stmt.execute("INSERT INTO Beta VALUES (1, 'B_1')");
+      // Inject B1 naming collision: an existing table occupies idx_Beta_Id.
+      stmt.execute("CREATE TABLE idx_Beta_Id (marker INTEGER)");
+      stmt.execute("INSERT INTO idx_Beta_Id VALUES (77)");
+      // Seed a valid POINTERS pair (ExchangeItem.ItemId -> ItemInfo.Id) to verify decoupling.
+      stmt.execute("CREATE TABLE ItemInfo (row_id INTEGER PRIMARY KEY, Id TEXT)");
+      stmt.execute("INSERT INTO ItemInfo VALUES (10, 'ITEM_OK')");
+      stmt.execute("CREATE TABLE ExchangeItem (row_id INTEGER PRIMARY KEY, ItemId TEXT)");
+      stmt.execute("INSERT INTO ExchangeItem VALUES (1, 'ITEM_OK')");
+    }
+  }
+
+  private static void requireBuildStrictThrows(Database db) {
+    IllegalStateException strictFailure = null;
+    try {
+      new RelationBuilder(db).buildStrict();
+    } catch (IllegalStateException expected) {
+      strictFailure = expected;
+    }
+    require(strictFailure != null, "buildStrict did not throw when failedStages > 0");
+    requireZeroLeases(db, "buildStrict failure");
+  }
+
+  private static boolean hasIndex(Database db, String indexName) throws SQLException {
+    return scalar(
+            db,
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='" + indexName + "'")
+        > 0;
   }
 
   private static boolean hasColumn(Database db, String table, String column) throws SQLException {

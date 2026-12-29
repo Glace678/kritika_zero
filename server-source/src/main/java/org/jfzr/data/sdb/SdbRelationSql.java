@@ -14,30 +14,39 @@ import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
+import org.jfzr.feature.WriteTxn;
 
 final class SdbRelationSql {
   private SdbRelationSql() {}
 
   static int indexIds(Connection connection) throws SQLException {
-    var candidates = new LinkedHashSet<>(CORE_TARGETS);
-    candidates.addAll(tables(connection));
     int indexed = 0;
-    try (Statement statement = connection.createStatement()) {
+    try (var tx = new WriteTxn(connection); Statement statement = connection.createStatement()) {
+      var candidates = new LinkedHashSet<>(CORE_TARGETS);
+      candidates.addAll(tables(connection));
       for (String name : candidates) {
-        if (!columnsOf(connection, name).contains("Id")) {
-          continue;
+        if (indexTableId(connection, statement, name)) {
+          indexed++;
         }
-        String table = quote(name);
-        if (scalar(connection, "SELECT EXISTS(SELECT 1 FROM " + table
-            + " WHERE Id IS NOT NULL AND Id <> '')") == 0) {
-          continue;
-        }
-        statement.executeUpdate("CREATE INDEX IF NOT EXISTS " + quote("idx_" + name + "_Id")
-            + " ON " + table + " (Id)");
-        indexed++;
       }
+      tx.commit();
     }
     return indexed;
+  }
+
+  private static boolean indexTableId(Connection connection, Statement statement, String name)
+      throws SQLException {
+    if (!columnsOf(connection, name).contains("Id")) {
+      return false;
+    }
+    String table = quote(name);
+    if (scalar(connection, "SELECT EXISTS(SELECT 1 FROM " + table
+        + " WHERE Id IS NOT NULL AND Id <> '')") == 0) {
+      return false;
+    }
+    statement.executeUpdate("CREATE INDEX IF NOT EXISTS " + quote("idx_" + name + "_Id")
+        + " ON " + table + " (Id)");
+    return true;
   }
 
   static List<String> tablesWithColumns(Connection connection, String... required) throws SQLException {
