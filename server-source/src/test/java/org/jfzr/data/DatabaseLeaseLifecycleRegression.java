@@ -7,6 +7,7 @@ package org.jfzr.data;
 
 import io.netty.util.concurrent.DefaultEventExecutor;
 import io.netty.util.concurrent.EventExecutor;
+import java.lang.ref.WeakReference;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
 import java.nio.file.Files;
@@ -16,7 +17,9 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
@@ -38,6 +41,8 @@ public final class DatabaseLeaseLifecycleRegression {
       verifyGuardCloseRetiresOnRuntimeException(root.resolve("guard-rt.db"));
       verifyGuardCloseRetiresOnError(root.resolve("guard-err.db"));
       verifyCloseLeaseRetiresAndClosesAllChildren(root.resolve("lease-rt.db"));
+      verifyReleaseClosesPhysicalAndCacheOnIsClosedFailure(root.resolve("release-isclosed.db"));
+      verifyClosedDatabaseCollectibleOnLiveEventLoop(root);
       System.out.println("DatabaseLeaseLifecycleRegression passed");
     } finally {
       deleteTree(root);
@@ -197,6 +202,80 @@ public final class DatabaseLeaseLifecycleRegression {
     }
   }
 
+  private static void verifyReleaseClosesPhysicalAndCacheOnIsClosedFailure(Path dbFile)
+      throws Exception {
+    try (Database db = new Database(dbFile.toString())) {
+      ReadTurn turn = new ReadTurn();
+      SQLException isClosedFailure = new SQLException("isClosed boom");
+      AtomicBoolean throwOnIsClosed = new AtomicBoolean(false);
+      AtomicBoolean psClosed = new AtomicBoolean(false);
+      AtomicBoolean physicalClosed = new AtomicBoolean(false);
+      PreparedStatement cachedPs = proxyPreparedStatement(null, null, psClosed);
+      Connection physical =
+          proxyConnection(cachedPs, physicalClosed, throwOnIsClosed, isClosedFailure);
+      DatabaseLease lease = new DatabaseLease(db, turn, physical);
+
+      PreparedStatement guarded = lease.connection.prepareStatement(SELECT_ONE);
+      guarded.close();
+      expectCounts(db, 0, 0, 1, "prepared statement must be cached before release()");
+      expect(!psClosed.get(), "cached statement must stay open before release()");
+
+      throwOnIsClosed.set(true);
+      SQLException caught = expectThrows(SQLException.class, lease.connection::close);
+      expect(caught == isClosedFailure, "isClosed() SQLException must propagate from release()");
+      expect(turn.idle == null, "broken physical connection must not return to turn.idle");
+      expect(physicalClosed.get(), "physical connection must be closed when isClosed() throws");
+      expect(psClosed.get(), "cached statement must be closed when isClosed() throws");
+      expectCounts(db, 0, 0, 0, "database counts must be zero after release() isClosed() failure");
+
+      AtomicBoolean orphanPsClosed = new AtomicBoolean(false);
+      AtomicBoolean orphanPhysicalClosed = new AtomicBoolean(false);
+      PreparedStatement orphanPs = proxyPreparedStatement(null, null, orphanPsClosed);
+      Connection orphanPhysical = proxyConnection(orphanPs, orphanPhysicalClosed);
+      expect(
+          db.give(turn, orphanPhysical, SELECT_ONE, orphanPs),
+          "orphan prepared statement should be accepted into cache");
+      expectCounts(db, 0, 0, 1, "orphan prepared statement should be visible before close()");
+
+      db.close();
+      expect(orphanPsClosed.get(), "db.close() must close orphan cached statement");
+      expect(orphanPhysicalClosed.get(), "db.close() must close orphan physical connection");
+      expectCounts(db, 0, 0, 0, "closed database counts must remain zero");
+    }
+  }
+
+  private static void verifyClosedDatabaseCollectibleOnLiveEventLoop(Path root) throws Exception {
+    EventExecutor loop = new DefaultEventExecutor();
+    try {
+      List<WeakReference<Database>> refs = new ArrayList<>();
+      for (int i = 0; i < 10; i++) {
+        refs.add(openUseAndClose(loop, root.resolve("gc-" + i + ".db")));
+      }
+      long remaining = refs.size();
+      for (int attempt = 0; attempt < 25 && remaining > 0; attempt++) {
+        System.gc();
+        Thread.sleep(25);
+        remaining = refs.stream().filter(ref -> ref.get() != null).count();
+      }
+      expect(
+          remaining == 0,
+          "closed Database instances retained on live EventLoop: remaining=" + remaining);
+    } finally {
+      loop.shutdownGracefully(0, 1, TimeUnit.SECONDS).sync();
+    }
+  }
+
+  private static WeakReference<Database> openUseAndClose(EventExecutor loop, Path dbFile)
+      throws Exception {
+    Database db = new Database(dbFile.toString());
+    runOnLoop(loop, () -> runSelectQuery(db));
+    expectCounts(db, 0, 1, 1, "event-loop read should cache idle connection before close()");
+    WeakReference<Database> ref = new WeakReference<>(db);
+    db.close();
+    expectCounts(db, 0, 0, 0, "closed database must release all leases");
+    return ref;
+  }
+
   private static PreparedStatement proxyPreparedStatement(
       Throwable clearFailure, Throwable closeFailure, AtomicBoolean closedFlag) {
     return (PreparedStatement)
@@ -245,6 +324,14 @@ public final class DatabaseLeaseLifecycleRegression {
 
   private static Connection proxyConnection(
       PreparedStatement prepared, AtomicBoolean closedFlag) {
+    return proxyConnection(prepared, closedFlag, null, null);
+  }
+
+  private static Connection proxyConnection(
+      PreparedStatement prepared,
+      AtomicBoolean closedFlag,
+      AtomicBoolean throwOnIsClosed,
+      Throwable isClosedFailure) {
     return (Connection)
         Proxy.newProxyInstance(
             DatabaseLeaseLifecycleRegression.class.getClassLoader(),
@@ -259,6 +346,9 @@ public final class DatabaseLeaseLifecycleRegression {
                 return null;
               }
               if ("isClosed".equals(name)) {
+                if (throwOnIsClosed != null && throwOnIsClosed.get() && isClosedFailure != null) {
+                  throw isClosedFailure;
+                }
                 return closedFlag.get();
               }
               return defaultReturn(method.getReturnType());
