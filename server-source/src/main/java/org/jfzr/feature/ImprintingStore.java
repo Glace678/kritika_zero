@@ -9,14 +9,35 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.InventoryCapacityDao;
 import org.jfzr.economy.TradeModels;
+import org.jfzr.util.SlotKey;
 import static org.jfzr.feature.Phase8GameplayRouter.COMPOSE_COIN_COST_PER_UNIT;
 import static org.jfzr.feature.Phase8GameplayRouter.DISASM_COIN_YIELD_PER_UNIT;
 import static org.jfzr.feature.Phase8GameplayRouter.MAX_IMPRINTING_GRADE;
 import static org.jfzr.feature.Phase8GameplayRouter.MAX_IMPRINTING_SLOT;
 
 final class ImprintingStore {
+  private static final int IMPRINTING_TAB = 3;
+  private static final int DEFAULT_MAX_STACK = 999;
+  private static final String DEFAULT_GRADE = "LOW";
+  private static final double DEFAULT_DURABILITY = 100.0;
+  private static final String INSERT_IMPRINTING_STACK = """
+      INSERT INTO character_inventory(
+          character_id,slot_key,slot_index,item_serial,item_serial_hi,
+          item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level)
+      VALUES(?,?,?,(SELECT COALESCE(MAX(item_serial),0)+1 FROM character_inventory),0,?,?,?,?,?,0,?,?)
+      """;
+
+  private record ItemMeta(long rowId, int maxStack, String grade, double durability) {}
+
+  private record StackRow(long id, int stackCount) {}
+
   private ImprintingStore() {}
 
   static int equipImprinting(
@@ -261,54 +282,156 @@ final class ImprintingStore {
     }
   }
 
-  private static Long existingStack(Connection connection, long owner, String id, int grade)
-      throws SQLException {
-    String sql = "SELECT id FROM character_inventory WHERE character_id=? AND item_id=?"
-        + " AND tab=3 AND enhance_level=? AND equipped=0 ORDER BY id ASC LIMIT 1";
+  private static ItemMeta readItemMeta(Connection connection, String id) throws SQLException {
+    if (!TradeModels.tableExists(connection, "ItemInfo")) {
+      return new ItemMeta(0L, DEFAULT_MAX_STACK, DEFAULT_GRADE, DEFAULT_DURABILITY);
+    }
+    String sql = "SELECT row_id, MaxStackCount, Grade, EquipInfo_MaxDurability"
+        + " FROM ItemInfo WHERE Id=? ORDER BY row_id LIMIT 1";
     try (var query = connection.prepareStatement(sql)) {
-      query.setLong(1, owner);
-      query.setString(2, id);
-      query.setInt(3, grade);
+      query.setString(1, id);
       try (var rows = query.executeQuery()) {
-        return rows.next() ? rows.getLong(1) : null;
+        if (!rows.next()) {
+          throw new IllegalArgumentException("Unknown imprinting item: " + id);
+        }
+        String rawGrade = rows.getString(3);
+        String itemGrade = (rawGrade == null || rawGrade.isBlank()) ? DEFAULT_GRADE : rawGrade;
+        return new ItemMeta(
+            rows.getLong(1), Math.max(1, rows.getInt(2)), itemGrade, rows.getDouble(4));
       }
     }
   }
 
-  private static void grantComposedImprintingInTx(
-      Connection connection, long owner, String id, int grade, int count) throws SQLException {
-    Long existing = existingStack(connection, owner, id, grade);
-    if (existing != null) {
-      int changed = ProgressionSchema.exec(connection,
-          "UPDATE character_inventory SET stack_count=stack_count+? WHERE id=? AND character_id=?",
-          count, existing, owner);
-      if (changed != 1) {
-        throw new SQLException("Imprinting result was not added");
-      }
-      return;
+  private static int resolveTabCapacity(Connection connection, long owner) throws Exception {
+    if (!TradeModels.tableExists(connection, "inventory_tab_map")) {
+      return FeatureConfig.INVENTORY_CAP;
     }
-    int nextSlot = 0;
-    try (PreparedStatement stmt =
-        connection.prepareStatement(
-            "SELECT COALESCE(MAX(slot_index), -1) + 1 FROM character_inventory WHERE character_id=? AND tab=3")) {
-      stmt.setLong(1, owner);
-      try (ResultSet rows = stmt.executeQuery()) {
-        if (rows.next()) {
-          nextSlot = rows.getInt(1);
+    return InventoryCapacityDao.capacity(connection, owner, IMPRINTING_TAB);
+  }
+
+  private static List<StackRow> existingStacks(
+      Connection connection, long owner, String id, int grade, int capacity) throws SQLException {
+    String sql = "SELECT id, stack_count FROM character_inventory"
+        + " WHERE character_id=? AND item_id=? AND enhance_level=? AND tab=?"
+        + " AND equipped=0 AND slot_index>=0 AND slot_index<? ORDER BY slot_index ASC, id ASC";
+    var stacks = new ArrayList<StackRow>();
+    try (var query = connection.prepareStatement(sql)) {
+      query.setLong(1, owner);
+      query.setString(2, id);
+      query.setInt(3, grade);
+      query.setInt(4, IMPRINTING_TAB);
+      query.setInt(5, capacity);
+      try (var rows = query.executeQuery()) {
+        while (rows.next()) {
+          stacks.add(new StackRow(rows.getLong(1), rows.getInt(2)));
         }
       }
     }
-    int changed = ProgressionSchema.exec(
-        connection,
-        "INSERT INTO character_inventory(character_id,item_row_id,item_id,tab,slot_index,stack_count,equipped,enhance_level)"
-            + " VALUES(?,0,?,3,?,?,0,?)",
-        owner,
-        id,
-        nextSlot,
-        count,
-        grade);
-    if (changed != 1) {
+    return stacks;
+  }
+
+  private static int fillExistingStacks(
+      Connection connection, long owner, String id, int grade, int count, int maxStack, int capacity)
+      throws SQLException {
+    int remaining = count;
+    for (StackRow row : existingStacks(connection, owner, id, grade, capacity)) {
+      if (remaining <= 0) {
+        break;
+      }
+      int space = maxStack - row.stackCount();
+      if (space <= 0) {
+        continue;
+      }
+      int add = Math.min(remaining, space);
+      int changed = ProgressionSchema.exec(
+          connection,
+          "UPDATE character_inventory SET stack_count=stack_count+? WHERE id=? AND character_id=?",
+          add,
+          row.id(),
+          owner);
+      if (changed != 1) {
+        throw new SQLException("Imprinting result was not added");
+      }
+      remaining -= add;
+    }
+    return remaining;
+  }
+
+  private static Set<Integer> occupiedSlots(Connection connection, long owner) throws SQLException {
+    var occupied = new HashSet<Integer>();
+    String sql =
+        "SELECT slot_index FROM character_inventory WHERE character_id=? AND tab=? AND equipped=0";
+    try (var query = connection.prepareStatement(sql)) {
+      query.setLong(1, owner);
+      query.setInt(2, IMPRINTING_TAB);
+      try (var rows = query.executeQuery()) {
+        while (rows.next()) {
+          occupied.add(rows.getInt(1));
+        }
+      }
+    }
+    return occupied;
+  }
+
+  private static void allocateNewStacks(
+      Connection connection,
+      long owner,
+      String id,
+      int grade,
+      int remaining,
+      ItemMeta meta,
+      int capacity)
+      throws SQLException {
+    var occupied = occupiedSlots(connection, owner);
+    int slot = 0;
+    try (var insert = connection.prepareStatement(INSERT_IMPRINTING_STACK)) {
+      while (remaining > 0) {
+        while (slot < capacity && occupied.contains(slot)) {
+          slot++;
+        }
+        if (slot >= capacity) {
+          throw new IllegalArgumentException("Inventory capacity exceeded");
+        }
+        int stack = Math.min(remaining, meta.maxStack());
+        insertImprintingStack(insert, owner, id, grade, meta, slot, stack);
+        remaining -= stack;
+        slot++;
+      }
+    }
+  }
+
+  private static void insertImprintingStack(
+      PreparedStatement insert,
+      long owner,
+      String id,
+      int grade,
+      ItemMeta meta,
+      int slot,
+      int stack)
+      throws SQLException {
+    insert.setLong(1, owner);
+    insert.setInt(2, SlotKey.of(slot));
+    insert.setInt(3, slot);
+    insert.setString(4, id);
+    insert.setLong(5, meta.rowId());
+    insert.setString(6, meta.grade());
+    insert.setDouble(7, meta.durability());
+    insert.setInt(8, stack);
+    insert.setInt(9, IMPRINTING_TAB);
+    insert.setInt(10, grade);
+    if (insert.executeUpdate() != 1) {
       throw new SQLException("Imprinting result was not inserted");
+    }
+  }
+
+  private static void grantComposedImprintingInTx(
+      Connection connection, long owner, String id, int grade, int count) throws Exception {
+    ItemMeta meta = readItemMeta(connection, id);
+    int capacity = resolveTabCapacity(connection, owner);
+    int remaining =
+        fillExistingStacks(connection, owner, id, grade, count, meta.maxStack(), capacity);
+    if (remaining > 0) {
+      allocateNewStacks(connection, owner, id, grade, remaining, meta, capacity);
     }
   }
 }

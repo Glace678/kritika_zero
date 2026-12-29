@@ -103,9 +103,11 @@ public final class PhaseASecurityRegression {
               + " delete_at TEXT)");
       st.execute(
           "CREATE TABLE character_inventory(id INTEGER PRIMARY KEY AUTOINCREMENT,"
-              + " character_id INTEGER NOT NULL, item_row_id INTEGER NOT NULL DEFAULT 0,"
-              + " item_id TEXT NOT NULL, tab INTEGER NOT NULL DEFAULT 3,"
-              + " slot_index INTEGER NOT NULL DEFAULT 0, stack_count INTEGER NOT NULL DEFAULT 1,"
+              + " character_id INTEGER NOT NULL, slot_key INTEGER NOT NULL,"
+              + " slot_index INTEGER NOT NULL DEFAULT 0, item_serial INTEGER NOT NULL,"
+              + " item_serial_hi INTEGER DEFAULT 0, item_row_id INTEGER NOT NULL DEFAULT 0,"
+              + " item_id TEXT NOT NULL, grade TEXT DEFAULT 'LOW', durability REAL DEFAULT 100,"
+              + " tab INTEGER NOT NULL DEFAULT 3, stack_count INTEGER NOT NULL DEFAULT 1,"
               + " equipped INTEGER NOT NULL DEFAULT 0, enhance_level INTEGER NOT NULL DEFAULT 0)");
       st.execute(
           "CREATE TABLE cash_product(product_id TEXT PRIMARY KEY, oid_product INTEGER,"
@@ -345,8 +347,8 @@ public final class PhaseASecurityRegression {
         "grade=0 compose rejected");
     try (Connection conn = db.open();
         Statement st = conn.createStatement()) {
-      st.execute("INSERT INTO character_inventory(character_id,item_id,tab,slot_index,stack_count,equipped,enhance_level)"
-          + " VALUES(101,'Imp_A',3,0,4,0,0),(101,'Cheap_Potion',1,0,10,0,0)");
+      st.execute("INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_id,tab,stack_count,equipped,enhance_level)"
+          + " VALUES(101,0,0,1,'Imp_A',3,4,0,0),(101,0,0,2,'Cheap_Potion',1,10,0,0)");
     }
     expectThrows(() -> Phase8GameplayRouter.disassembleImprinting(db, 101, "Cheap_Potion", 0, 5),
         "non-catalog tab=1 item disassembly rejected");

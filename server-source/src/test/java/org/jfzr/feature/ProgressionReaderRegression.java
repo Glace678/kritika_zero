@@ -4,10 +4,13 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】保留第一次读取前后的 schema_version 和失败后重试。
 package org.jfzr.feature;
 
+import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.List;
 import org.jfzr.data.Database;
+import org.jfzr.data.EquipmentMigration;
+import org.jfzr.util.SlotKey;
 
 public final class ProgressionReaderRegression {
   private static final String CLAIMS = "SELECT count(*) FROM sqlite_master WHERE name='progression_reward_claim'";
@@ -42,7 +45,10 @@ public final class ProgressionReaderRegression {
     verifyImprintingGuardrails(folder);
     if (args[1].equals("equip")) {
       verifyImprintingSlotAndStockGuards(folder);
+      if (args[1].equals("insert")) {
+      verifyProductionCompose(folder);
     }
+  }
   }
 
   private static void verifyImprintingGuardrails(java.nio.file.Path folder) throws Exception {
@@ -98,16 +104,120 @@ public final class ProgressionReaderRegression {
     ProgressionSchema.ensureSchema(db);
     try (var sql = db.createStatement()) {
       sql.execute("CREATE TABLE game_character(id INTEGER PRIMARY KEY,delete_at INTEGER)");
-      sql.execute("CREATE TABLE character_inventory(id INTEGER PRIMARY KEY,character_id,item_row_id,item_id,"
-          + "tab,slot_index,stack_count,equipped,enhance_level)");
+      sql.execute("CREATE TABLE character_inventory("
+          + "id INTEGER PRIMARY KEY AUTOINCREMENT,character_id INTEGER NOT NULL,"
+          + "slot_key INTEGER NOT NULL,slot_index INTEGER NOT NULL,item_serial INTEGER NOT NULL,"
+          + "item_serial_hi INTEGER DEFAULT 0,item_id TEXT NOT NULL,item_row_id INTEGER DEFAULT 0,"
+          + "grade TEXT DEFAULT 'LOW',durability REAL DEFAULT 100,stack_count INTEGER DEFAULT 1,"
+          + "equipped INTEGER DEFAULT 0,enhance_level INTEGER NOT NULL DEFAULT 0,"
+          + "tab INTEGER NOT NULL DEFAULT 0)");
       sql.execute("CREATE TABLE ImprintingInfo(Id TEXT PRIMARY KEY,BigImprintingTag TEXT)");
       sql.execute("INSERT INTO ImprintingInfo VALUES('OwnedImp',''),('BigImp','BIG')");
       sql.execute("INSERT INTO game_character VALUES(11,NULL),(22,NULL)");
       sql.execute("INSERT INTO p8_imprinting_wallet VALUES(11,100)");
-      sql.execute("INSERT INTO character_inventory VALUES(1,11,0,'OwnedImp',3,0,2,0,0),"
-          + "(2,22,0,'OwnedImp',3,0,9,0,0)");
+      sql.execute("INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,"
+          + "item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,enhance_level,tab)"
+          + " VALUES(1,11," + SlotKey.of(0) + ",0,1,0,'OwnedImp',0,'LOW',100,2,0,0,3),"
+          + "(2,22," + SlotKey.of(0) + ",0,2,0,'OwnedImp',0,'LOW',100,9,0,0,3)");
       if (mode.equals("topup")) {
-        sql.execute("INSERT INTO character_inventory VALUES(3,11,0,'OwnedImp',3,1,3,0,1)");
+        sql.execute("INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,"
+            + "item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,enhance_level,tab)"
+            + " VALUES(3,11," + SlotKey.of(1) + ",1,3,0,'OwnedImp',0,'LOW',100,3,0,1,3)");
+      }
+    }
+  }
+
+  private static void verifyProductionCompose(Path folder) throws Exception {
+    try (var db = new Database(folder.resolve("prod-imprint.db").toString())) {
+      EquipmentMigration.apply(db);
+      try (var connection = db.open(); var sql = connection.createStatement()) {
+        seedProductionImprintSchema(connection, sql);
+        // 1. First compose writes non-null slot_key, incrementing item_serial, and real item_row_id.
+        ImprintingStore.composeImprinting(db, 11, "ProdImp", 0, 1);
+        assertInventoryRow(connection, 0, 1, 0, 42L, "RARE", 55.5, 1L);
+        // 2. Compose 3 more with MaxStackCount=2: tops up slot 0 to 2 and splits 2 into slot 1.
+        ImprintingStore.composeImprinting(db, 11, "ProdImp", 0, 3);
+        assertInventoryRow(connection, 0, 2, 0, 42L, "RARE", 55.5, 1L);
+        assertInventoryRow(connection, 1, 2, 0, 42L, "RARE", 55.5, 2L);
+        // 3. Grade-1 compose consumes 2x grade-0 from slot 0 and reuses the freed slot 0.
+        ImprintingStore.composeImprinting(db, 11, "ProdImp", 1, 1);
+        assertInventoryRow(connection, 0, 1, 1, 42L, "RARE", 55.5, 3L);
+        require(number(connection, "SELECT stack_count FROM character_inventory WHERE character_id=11 AND slot_index=1") == 2,
+            "slot 1 grade-0 stack should remain untouched");
+        // 4. Fill remaining slot 2 so all 3 slots are occupied, then verify full-bag rollback.
+        ImprintingStore.composeImprinting(db, 11, "ProdImp", 0, 2);
+        assertInventoryRow(connection, 2, 2, 0, 42L, "RARE", 55.5, 4L);
+        assertFullBagComposeRollsBack(db, connection, 0, 1);
+        // 5. Full-bag upgrade compose must also roll back consumed grade-0 materials and coins.
+        sql.execute("UPDATE character_inventory SET stack_count=2 WHERE character_id=11 AND slot_index=0");
+        sql.execute("UPDATE character_inventory SET stack_count=3 WHERE character_id=11 AND slot_index IN (1,2)");
+        assertFullBagComposeRollsBack(db, connection, 1, 1);
+      }
+    }
+    System.out.println("PASS production-schema imprint compose slot_key/serial/maxStack/reuse/capacity rollback");
+  }
+
+  private static void assertFullBagComposeRollsBack(
+      Database db, Connection connection, int grade, int count) throws Exception {
+    long coinsBefore = number(connection, "SELECT coin_count FROM p8_imprinting_wallet WHERE character_id=11");
+    long g0Before = number(connection, "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE character_id=11 AND enhance_level=0");
+    long g1Before = number(connection, "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE character_id=11 AND enhance_level=1");
+    boolean rejected = false;
+    try {
+      ImprintingStore.composeImprinting(db, 11, "ProdImp", grade, count);
+    } catch (IllegalArgumentException expected) {
+      rejected = expected.getMessage().contains("capacity");
+    }
+    require(rejected, "full-bag compose must throw IllegalArgumentException");
+    require(number(connection, "SELECT coin_count FROM p8_imprinting_wallet WHERE character_id=11") == coinsBefore,
+        "full-bag compose leaked coins");
+    require(number(connection, "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE character_id=11 AND enhance_level=0") == g0Before,
+        "full-bag compose changed grade-0 stacks");
+    require(number(connection, "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE character_id=11 AND enhance_level=1") == g1Before,
+        "full-bag compose changed grade-1 stacks");
+  }
+
+  private static void seedProductionImprintSchema(Connection connection, java.sql.Statement sql)
+      throws SQLException {
+    ProgressionSchema.ensureSchema(connection);
+    sql.execute("CREATE TABLE game_character(id INTEGER PRIMARY KEY, level INTEGER NOT NULL DEFAULT 1, delete_at INTEGER)");
+    sql.execute("CREATE TABLE character_inventory_expansion(character_id INTEGER PRIMARY KEY, paid_expand_level INTEGER DEFAULT 0)");
+    sql.execute("CREATE TABLE InventoryExtendLevelInfo(ExpandLevel INTEGER, SlotSize INTEGER, CashInventoryNumber INTEGER, src_file TEXT)");
+    sql.execute("CREATE TABLE inventory_tab_map(code TEXT, tab_value INTEGER, scope TEXT)");
+    sql.execute("CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT, InventoryTab TEXT, MaxStackCount INTEGER, Grade TEXT, EquipInfo_MaxDurability REAL)");
+    sql.execute("INSERT INTO game_character VALUES(11, 1, NULL)");
+    sql.execute("INSERT INTO InventoryExtendLevelInfo VALUES(1, 3, 0, 'GeneralInfo_CN.xml')");
+    sql.execute("INSERT INTO inventory_tab_map VALUES('MATERIAL_TAB', 3, 'ROLE')");
+    sql.execute("INSERT INTO ItemInfo VALUES(42, 'ProdImp', 'MATERIAL_TAB', 2, 'RARE', 55.5)");
+    sql.execute("INSERT INTO p8_imprinting_wallet VALUES(11, 500)");
+  }
+
+  private static void assertInventoryRow(
+      Connection connection,
+      int slotIndex,
+      int expectedStack,
+      int expectedEnhance,
+      long expectedRowId,
+      String expectedGrade,
+      double expectedDurability,
+      long expectedSerial)
+      throws SQLException {
+    String sql = "SELECT slot_key, item_serial, item_serial_hi, item_row_id, grade, durability,"
+        + " stack_count, enhance_level FROM character_inventory"
+        + " WHERE character_id=11 AND tab=3 AND equipped=0 AND slot_index=?";
+    try (var query = connection.prepareStatement(sql)) {
+      query.setInt(1, slotIndex);
+      try (var rows = query.executeQuery()) {
+        require(rows.next(), "missing inventory row at slot " + slotIndex);
+        require(rows.getInt(1) == SlotKey.of(slotIndex), "slot_key mismatch at slot " + slotIndex);
+        require(rows.getLong(2) == expectedSerial, "item_serial mismatch at slot " + slotIndex);
+        require(rows.getLong(3) == 0L, "item_serial_hi must be 0");
+        require(rows.getLong(4) == expectedRowId, "item_row_id mismatch at slot " + slotIndex);
+        require(expectedGrade.equals(rows.getString(5)), "grade mismatch at slot " + slotIndex);
+        require(Double.compare(rows.getDouble(6), expectedDurability) == 0,
+            "durability mismatch at slot " + slotIndex);
+        require(rows.getInt(7) == expectedStack, "stack_count mismatch at slot " + slotIndex);
+        require(rows.getInt(8) == expectedEnhance, "enhance_level mismatch at slot " + slotIndex);
       }
     }
   }
