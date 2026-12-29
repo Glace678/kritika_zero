@@ -1,14 +1,23 @@
+import io.netty.buffer.ByteBuf;
+import io.netty.channel.embedded.EmbeddedChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Properties;
 import org.jfzr.balance.SoloBalance;
+import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 import org.jfzr.economy.BankService;
 import org.jfzr.economy.BankSync;
+import org.jfzr.economy.EconomyPacketRouter;
 import org.jfzr.feature.Phase8GameplayRouter;
+import org.jfzr.game.GameContext;
 import org.jfzr.protocol.*;
+import org.jfzr.session.Session;
+import org.jfzr.session.Stage;
 
 /**
  * Isolated end-to-end verification suite for ALL Phase 8 binary-verified playability upgrades: 1.
@@ -127,6 +136,38 @@ public final class Phase8PlayabilityRegression {
         "PASS [1/9]: 0x6F6B -> 0x4BD5 + 0xBDF0 Disassembly native codec (CRC-16 verified)");
   }
 
+  private static void expectIllegalArg(Runnable task, String msg) {
+    try {
+      task.run();
+    } catch (IllegalArgumentException expected) {
+      return;
+    }
+    throw new AssertionError("Expected IllegalArgumentException: " + msg);
+  }
+
+  private static byte[] buildReidentifyPayload(
+      String itemId,
+      String protectorId,
+      long tab,
+      int slot,
+      String evalId,
+      List<Map.Entry<Long, String>> changeOptions) {
+    var pw =
+        new PacketWriter()
+            .bytes(RoleListBuilder.wstr(itemId))
+            .bytes(RoleListBuilder.wstr(protectorId))
+            .u32(tab)
+            .u16(slot)
+            .bytes(RoleListBuilder.wstr(evalId))
+            .fieldTag("ChangeOptions")
+            .u16(Phase8EconomyCodec.MAP_TAG)
+            .u32(changeOptions.size());
+    for (var entry : changeOptions) {
+      pw.u32(entry.getKey()).bytes(RoleListBuilder.wstr(entry.getValue()));
+    }
+    return pw.toByteArray();
+  }
+
   private static void reassignAndReidentify() {
     // 2. ReassignItemOption 0xCA0C -> 0x6A3B & Reidentify 0xDAFF -> 0x3234 & Confirm 0x39CA
     var reassign =
@@ -136,24 +177,60 @@ public final class Phase8PlayabilityRegression {
     req(Phase8EconomyCodec.reassignOptionResult(0).opcode() == 0x6A3B, "0x6A3B opcode");
 
     byte[] reidPayload =
-        new PacketWriter()
-            .bytes(RoleListBuilder.wstr("Reidentify_Scroll_01"))
-            .bytes(RoleListBuilder.wstr(""))
-            .u32(0)
-            .u16(4)
-            .bytes(RoleListBuilder.wstr(""))
-            .fieldTag("ChangeOptions")
-            .u16(Phase8EconomyCodec.MAP_TAG)
-            .u32(1)
-            .u32(0)
-            .bytes(RoleListBuilder.wstr("CriticalRating"))
-            .toByteArray();
+        buildReidentifyPayload(
+            "Reidentify_Scroll_01", "", 0L, 4, "", List.of(Map.entry(0L, "CriticalRating")));
     var reid = Phase8EconomyCodec.readReidentify(nativePacket(0xDAFF, reidPayload));
     req(
         "Reidentify_Scroll_01".equals(reid.reidentifyItemId())
             && reid.inventorySlotIndex() == 4
             && "CriticalRating".equals(reid.changeOptions().get(0)),
         "0xDAFF parsed");
+    expectIllegalArg(
+        () ->
+            Phase8EconomyCodec.readReidentify(
+                nativePacket(0xDAFF, buildReidentifyPayload(" ", "", 0L, 0, "", List.of()))),
+        "blank reidentifyItemId");
+    expectIllegalArg(
+        () ->
+            Phase8EconomyCodec.readReidentify(
+                nativePacket(
+                    0xDAFF,
+                    buildReidentifyPayload("Reidentify_Scroll_01", "", 0xFFFFFFFFL, 0, "", List.of()))),
+        "negative tab");
+    expectIllegalArg(
+        () ->
+            Phase8EconomyCodec.readReidentify(
+                nativePacket(
+                    0xDAFF,
+                    buildReidentifyPayload(
+                        "Reidentify_Scroll_01",
+                        "",
+                        0L,
+                        0,
+                        "",
+                        List.of(Map.entry(0xFFFFFFFFL, "CriticalRating"))))),
+        "negative ChangeOptions key");
+    expectIllegalArg(
+        () ->
+            Phase8EconomyCodec.readReidentify(
+                nativePacket(
+                    0xDAFF,
+                    buildReidentifyPayload(
+                        "Reidentify_Scroll_01", "", 0L, 0, "", List.of(Map.entry(0L, "  "))))),
+        "blank ChangeOptions value");
+    expectIllegalArg(
+        () ->
+            Phase8EconomyCodec.readReidentify(
+                nativePacket(
+                    0xDAFF,
+                    buildReidentifyPayload(
+                        "Reidentify_Scroll_01",
+                        "",
+                        0L,
+                        0,
+                        "",
+                        List.of(Map.entry(0L, "A"), Map.entry(0L, "B"))))),
+        "duplicate ChangeOptions key");
     Packet reidRes = Phase8EconomyCodec.reidentifyResult(0, 0, InventoryItemBusiness.empty(), 0);
     req(reidRes.opcode() == 0x3234 && reidRes.bodyLength() >= 28, "0x3234 encoded");
     req(Phase8EconomyCodec.readConfirmFlag(nativePacket(0x39CA, new byte[] {1})), "0x39CA confirm");
@@ -299,9 +376,12 @@ public final class Phase8PlayabilityRegression {
       }
       bankLifecycle(db);
       routerPersistence(db);
+      reidentifyRouterFailClosed(db, tmpDir);
     } finally {
-      Files.deleteIfExists(dbFile);
-      Files.deleteIfExists(tmpDir);
+      try (var walk = Files.walk(tmpDir)) {
+        walk.sorted(java.util.Comparator.reverseOrder())
+            .forEach(p -> p.toFile().delete());
+      }
     }
   }
 
@@ -361,5 +441,216 @@ public final class Phase8PlayabilityRegression {
     req(Phase8GameplayRouter.imprintingUnequipReply(1001, 0, 0).opcode() == 0xC0C1, "0xC0C1");
     System.out.println(
         "PASS [9/9]: Phase8GameplayRouter (Mount, DeadlySkill, LevelUpReward, Imprinting)");
+  }
+
+  private static void reidentifyRouterFailClosed(Database db, Path tmpDir) throws Exception {
+    Path res = seedReidentifyResources(tmpDir.resolve("res"));
+    seedReidentifyDb(db);
+    String prevRoot = System.getProperty("jfzr.resourceRoot");
+    System.setProperty("jfzr.resourceRoot", res.toString());
+    try {
+      var ctor = GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
+      ctor.setAccessible(true);
+      try (GameContext ctx = ctor.newInstance(ServerConfig.load(), db)) {
+        var channel = new EmbeddedChannel();
+        try {
+          var session = new Session("p8-reid", channel, Stage.GAME);
+          session.account("p8_tester");
+          session.accountId(10L);
+          session.selectCharacter(ctx.characters().findById(101));
+          session.playerSerial(101);
+          session.villageEntry(true);
+          session.combatPlayerHp(1000);
+
+          String baselineStats = queryStats(db, 5101L);
+          for (Packet rejected :
+              List.of(
+                  nativePacket(
+                      0xDAFF,
+                      buildReidentifyPayload(
+                          "Reidentify_AllGood_01", "Protector_01", 0L, 0, "", List.of())),
+                  nativePacket(
+                      0xDAFF,
+                      buildReidentifyPayload(
+                          "Reidentify_AllGood_01", "", 0L, 0, "Eval_Scroll_01", List.of())),
+                  nativePacket(
+                      0xDAFF,
+                      buildReidentifyPayload(
+                          "Reidentify_AllGood_01",
+                          "",
+                          0L,
+                          0,
+                          "",
+                          List.of(Map.entry(0L, "CriticalRating")))))) {
+            var replies = dispatchAndDrain(ctx, session, channel, rejected);
+            req(findReidentifyResult(replies) == 1, "0xDAFF modifier must return 0x3234 result=1");
+            req(replies.stream().anyMatch(p -> p.opcode() == 3695), "0xDAFF reject sends notice");
+            req(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=5102") == 3,
+                "catalyst count unchanged on reject");
+            req(baselineStats.equals(queryStats(db, 5101L)), "equipment stats unchanged on reject");
+          }
+
+          for (int op : List.of(0x39CA, 0x328C)) {
+            var cancelReplies =
+                dispatchAndDrain(ctx, session, channel, nativePacket(op, new byte[] {0}));
+            req(cancelReplies.stream().anyMatch(p -> p.opcode() == 3695),
+                "confirm=false must not be silently swallowed");
+          }
+
+          var okReplies =
+              dispatchAndDrain(
+                  ctx,
+                  session,
+                  channel,
+                  nativePacket(
+                      0xDAFF,
+                      buildReidentifyPayload("Reidentify_AllGood_01", "", 0L, 0, "", List.of())));
+          req(findReidentifyResult(okReplies) == 0, "plain 0xDAFF must succeed with result=0");
+          req(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=5102") == 2,
+              "plain 0xDAFF consumes 1 catalyst");
+          req(queryStats(db, 5101L).contains("CriticalRating=25.0"),
+              "plain 0xDAFF replaces p3:SDB-identify stats");
+        } finally {
+          channel.finishAndReleaseAll();
+        }
+      }
+    } finally {
+      if (prevRoot == null) {
+        System.clearProperty("jfzr.resourceRoot");
+      } else {
+        System.setProperty("jfzr.resourceRoot", prevRoot);
+      }
+    }
+  }
+
+  private static List<Packet> dispatchAndDrain(
+      GameContext ctx, Session session, EmbeddedChannel channel, Packet uplink) {
+    req(EconomyPacketRouter.tryHandle(ctx, session, uplink), "EconomyPacketRouter handled packet");
+    var out = new ArrayList<Packet>();
+    for (ByteBuf data = channel.readOutbound(); data != null; data = channel.readOutbound()) {
+      try {
+        int len = data.readUnsignedShortLE();
+        data.readUnsignedShortLE();
+        int op = data.readUnsignedShortLE();
+        byte[] body = new byte[len - FrameCodec.HEADER_LEN];
+        data.readBytes(body);
+        out.add(new Packet(op, body));
+      } finally {
+        data.release();
+      }
+    }
+    return out;
+  }
+
+  private static int findReidentifyResult(List<Packet> packets) {
+    for (Packet p : packets) {
+      if (p.opcode() == 0x3234) {
+        return (int) new PacketReader(p.body()).u32();
+      }
+    }
+    return -1;
+  }
+
+  private static long queryLong(Database db, String sql) throws Exception {
+    try (Connection conn = db.open();
+        var st = conn.createStatement();
+        var rs = st.executeQuery(sql)) {
+      return rs.next() ? rs.getLong(1) : -1L;
+    }
+  }
+
+  private static String queryStats(Database db, long instanceId) throws Exception {
+    var sb = new StringBuilder();
+    try (Connection conn = db.open();
+        var ps =
+            conn.prepareStatement(
+                "SELECT status_key, value FROM equipment_instance_status "
+                    + "WHERE instance_id=? AND kind='STATUS' AND source='p3:SDB-identify' "
+                    + "ORDER BY status_key")) {
+      ps.setLong(1, instanceId);
+      try (var rs = ps.executeQuery()) {
+        while (rs.next()) {
+          sb.append(rs.getString(1)).append('=').append(rs.getDouble(2)).append(';');
+        }
+      }
+    }
+    return sb.toString();
+  }
+
+  private static void seedReidentifyDb(Database db) throws Exception {
+    try (Connection conn = db.open();
+        var st = conn.createStatement()) {
+      st.execute("ALTER TABLE character_inventory ADD COLUMN expire_time TEXT DEFAULT ''");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT, "
+              + "InventoryTab TEXT, EquipInfo_EquipPart TEXT, ItemLevel TEXT, "
+              + "EquipInfo_MaxDurability REAL, EquipInfo_Identified TEXT, "
+              + "EquipInfo_Status_key TEXT, EquipInfo_Status_value TEXT, "
+              + "EquipInfo_SpecificIdentifyTableId TEXT, UsableInfo_UseEffect TEXT, "
+              + "UsableInfo_Params_key TEXT, UsableInfo_Params_value TEXT, "
+              + "UsableInfo_TargetLimitGrade TEXT, UsableInfo_TargetLimitItemLevel TEXT, "
+              + "UsableInfo_LimitLevel TEXT, Grade TEXT, MaxStackCount INTEGER DEFAULT 1, "
+              + "MaxPossessionLimit INTEGER DEFAULT 0, src_file TEXT DEFAULT '', "
+              + "EquipInfo_BaseStatusId TEXT DEFAULT '')");
+      st.execute("CREATE TABLE IF NOT EXISTS item_detail(equip_id INTEGER PRIMARY KEY, attack_power REAL)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS character_equipment(character_id INTEGER, instance_id INTEGER, slot TEXT)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS equipment_instance_status("
+              + "instance_id INTEGER, kind TEXT, status_key TEXT, value REAL, source TEXT)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS equipment_level_status(level INTEGER, status_key TEXT, factor REAL)");
+      st.execute("CREATE TABLE IF NOT EXISTS item_status_by_level(level INTEGER, attack_power REAL)");
+      st.execute(
+          "INSERT INTO ItemInfo VALUES"
+              + "(101,'Weapon_Reid_01','EQUIPMENT_TAB','MAIN_WEAPON','60',100.0,'true',NULL,NULL,'','','','','','','','RARE',1,0,'',''),"
+              + "(102,'Reidentify_AllGood_01','CONSUME_TAB','','1',0.0,'',NULL,NULL,'','REIDENTIFY_ALL_GOOD','TargetItemType','ALL','(0,0)','(0,0)','(0,0)','RARE',99,0,'','')");
+      st.execute(
+          "INSERT INTO character_inventory(id,character_id,item_row_id,item_id,tab,slot_index,stack_count,equipped,enhance_level,grade,durability,option_choice) VALUES"
+              + "(5101,101,101,'Weapon_Reid_01',0,0,1,0,0,'RARE',100.0,'p3:SDB-identify'),"
+              + "(5102,101,102,'Reidentify_AllGood_01',1,0,3,0,0,'RARE',0,'')");
+      st.execute(
+          "INSERT INTO equipment_instance_status VALUES"
+              + "(5101,'STATUS','AttackPower',123.5,'p3:SDB-identify'),"
+              + "(5101,'STATUS','CriticalRating',45.0,'p3:SDB-identify')");
+    }
+  }
+
+  private static Path seedReidentifyResources(Path res) throws Exception {
+    Path dbDir = res.resolve("Common/Database");
+    Path itemDir = dbDir.resolve("Item");
+    Path luaDir = res.resolve("Common/Script/Formula");
+    Files.createDirectories(itemDir);
+    Files.createDirectories(luaDir);
+    Files.writeString(
+        dbDir.resolve("GeneralInfo_CN.xml"),
+        "<root><item><RepairFeeRateOfEquipmentPrice value=\"0.1\"/>"
+            + "<WeaponDurabilityDecreasePerHit value=\"0.1\"/>"
+            + "<ArmorDurabilityDecreasePerHit value=\"0.1\"/>"
+            + "<AccessoryDurabilityDecreasePerHit value=\"0.1\"/></item></root>");
+    Files.writeString(
+        dbDir.resolve("IdentifyOptionList.xml"),
+        "<root><item><item value=\"/Database/IdentifyTest.xml\"/></item></root>");
+    Files.writeString(
+        dbDir.resolve("IdentifyTest.xml"),
+        "<root><item><item><EquipPart value=\"MAIN_WEAPON\"/><Grade value=\"RARE\"/>"
+            + "<EquipCategory value=\"\"/><Id value=\"\"/>"
+            + "<OptionDetails/><GoodOptionDetails><item>"
+            + "<LevelRange value=\"(1, 100)\"/><StatusCountRange value=\"(1, 1)\"/>"
+            + "<EventOptionCountRange value=\"(0, 0)\"/><MasteryStatusCountRange value=\"(0, 0)\"/>"
+            + "<Statuses><item><IncreaseType value=\"ADD\"/><Id value=\"CriticalRating\"/>"
+            + "<ValueRange value=\"(25, 25)\"/><Probability value=\"1.0\"/></item></Statuses>"
+            + "</item></GoodOptionDetails></item></item></root>");
+    Files.writeString(
+        itemDir.resolve("IdentifyUnsealCostInfo.xml"),
+        "<root><item><IdentifyCost/></item></root>");
+    Files.writeString(luaDir.resolve("PriceTable.lua"), "PriceTable = {}\n");
+    Files.writeString(luaDir.resolve("GetPrice.lua"), "function GetSellPrice(l,g) return 100 end\n");
+    Files.writeString(
+        luaDir.resolve("GetDisassembleFee.lua"), "function GetDisassembleFee(l,g) return 10 end\n");
+    Files.writeString(
+        luaDir.resolve("GetDisassembleOutputId.lua"),
+        "function GetDisassembleOutputId(l,g) return 'Mat' end\n");
+    return res;
   }
 }

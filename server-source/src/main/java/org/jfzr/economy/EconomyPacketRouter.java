@@ -33,6 +33,10 @@ public final class EconomyPacketRouter {
   }
 
   private static final String REJECT = "本地交易未执行，请检查物品、条件及背包空间。";
+  private static final String REIDENTIFY_MODIFIER_REJECT =
+      "当前版本暂不支持锁定词条、保护石或鉴定卷重鉴定，请仅使用普通重鉴定道具。";
+  private static final String REIDENTIFY_CANCEL_REJECT =
+      "当前版本无待确认的重鉴定暂存记录，无法取消或回滚原属性。";
 
   private static final class Local {
     private static final RequestGroup.Compatibility INDEX = new RequestGroup.Compatibility();
@@ -118,9 +122,7 @@ public final class EconomyPacketRouter {
       }
       case 0xCA0C -> handleReassign(ctx, clientSession, owner, packet);
       case 0xDAFF -> handleReidentify(ctx, clientSession, owner, packet);
-      case 0x39CA, 0x328C -> {
-        Phase8EconomyCodec.readConfirmFlag(packet);
-      }
+      case 0x39CA, 0x328C -> handleReidentifyConfirm(ctx, clientSession, owner, packet);
       case 0xBF00 -> {
         long index = packetReader.u32(), result = packetReader.u32();
         end(packetReader);
@@ -211,6 +213,15 @@ public final class EconomyPacketRouter {
   private static void handleReidentify(
       GameContext ctx, Session clientSession, int owner, Packet packet) throws Exception {
     var req = Phase8EconomyCodec.readReidentify(packet);
+    if (!req.protectorItemId().isBlank()
+        || !req.evaluationItemId().isBlank()
+        || !req.changeOptions().isEmpty()) {
+      if (EconomySession.same(clientSession, owner)) {
+        ctx.sendPacket(
+            clientSession, new Packet(3695, RoleListBuilder.wstr(REIDENTIFY_MODIFIER_REJECT)));
+      }
+      throw new IllegalArgumentException("Unsupported reidentify lock/protector/evaluation options");
+    }
     var updated =
         CraftingSync.reidentifyBag(
             ctx,
@@ -222,6 +233,14 @@ public final class EconomyPacketRouter {
     if (EconomySession.same(clientSession, owner)) {
       var itemMap = InventoryItemBusiness.inventory(updated, updated.count());
       ctx.sendPacket(clientSession, Phase8EconomyCodec.reidentifyResult(0, 0, itemMap, 0));
+    }
+  }
+
+  private static void handleReidentifyConfirm(
+      GameContext ctx, Session clientSession, int owner, Packet packet) {
+    if (!Phase8EconomyCodec.readConfirmFlag(packet) && EconomySession.same(clientSession, owner)) {
+      ctx.sendPacket(
+          clientSession, new Packet(3695, RoleListBuilder.wstr(REIDENTIFY_CANCEL_REJECT)));
     }
   }
 
