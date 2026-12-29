@@ -25,7 +25,8 @@ public final class RewardInventory {
       throw new IllegalArgumentException("Nonpositive item reward");
     }
     var reward = readRewardDefinition(connection, item);
-    if (reward.maxPossession() > 0 && count(connection, owner, item) + quantity > reward.maxPossession()) {
+    if (reward.maxPossession() > 0
+        && Math.addExact(totalCount(connection, owner, item), quantity) > reward.maxPossession()) {
       throw new Full();
     }
     int capacity = InventoryCapacityDao.capacity(connection, owner, reward.tab());
@@ -98,6 +99,19 @@ public final class RewardInventory {
     }
 
     return identifier;
+  }
+
+  public static long totalCount(Connection connection, long owner, String item) throws Exception {
+    try (PreparedStatement findCharacterInventory =
+        connection.prepareStatement(
+            "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE character_id=? AND item_id=?")) {
+      findCharacterInventory.setLong(1, owner);
+      findCharacterInventory.setString(2, item);
+      try (ResultSet currentRows = findCharacterInventory.executeQuery()) {
+        currentRows.next();
+        return currentRows.getLong(1);
+      }
+    }
   }
 
   private static List<FeatureDb.InvRow> rows(Connection connection, long rowsId, String rowsKey)

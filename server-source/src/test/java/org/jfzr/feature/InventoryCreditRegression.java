@@ -35,6 +35,10 @@ public final class InventoryCreditRegression {
         rewardRemoval(db, args[1].endsWith("delete"));
         return;
       }
+      if (args.length == 2 && args[1].equals("reward-max-possession")) {
+        checkRewardMaxPossession(db);
+        return;
+      }
       FeatureDb inventory = new FeatureDb(db);
       if (args.length > 1 && args[1].startsWith("consume-")) {
         checkConsumptionWrite(db, inventory, args[1].endsWith("delete"));
@@ -76,6 +80,72 @@ public final class InventoryCreditRegression {
         tx.commit();
       }
       require(org.jfzr.data.dao.RewardInventory.count(connection, 1, "Ore") == (all ? 0 : 2), "retry removal");
+    }
+  }
+
+  private static void checkRewardMaxPossession(Database db) throws Exception {
+    try (var connection = db.open(); var sql = connection.createStatement()) {
+      sql.execute("ALTER TABLE ItemInfo ADD COLUMN MaxPossessionLimit INT DEFAULT 0");
+      sql.execute("INSERT INTO ItemInfo VALUES(2,'UniqueHelm',1,'BAG','RARE','100',1)");
+      sql.execute("INSERT INTO ItemInfo VALUES(3,'TwinRing',1,'BAG','RARE','100',2)");
+      sql.execute("INSERT INTO character_inventory VALUES(10,1,0,-1,10,0,'UniqueHelm',2,'RARE',100,1,1,1,NULL)");
+      sql.execute("INSERT INTO character_inventory VALUES(11,2,0,-1,11,0,'TwinRing',3,'RARE',100,1,1,1,NULL)");
+      sql.execute("INSERT INTO character_inventory VALUES(12,3,0,-1,12,0,'Ore',1,'LOW',100,1,1,1,NULL)");
+
+      require(org.jfzr.data.dao.RewardInventory.count(connection, 1, "UniqueHelm") == 0, "equipped unique counted as bag");
+      require(org.jfzr.data.dao.RewardInventory.totalCount(connection, 1, "UniqueHelm") == 1, "equipped unique total missing");
+      expectRewardFull(connection, 1, "UniqueHelm", 1);
+      require(org.jfzr.data.dao.RewardInventory.totalCount(connection, 1, "UniqueHelm") == 1, "rejected unique added row");
+      require(org.jfzr.data.dao.RewardInventory.count(connection, 1, "UniqueHelm") == 0, "rejected unique added bag row");
+
+      require(org.jfzr.data.dao.RewardInventory.count(connection, 2, "TwinRing") == 0, "equipped twin counted as bag");
+      require(org.jfzr.data.dao.RewardInventory.totalCount(connection, 2, "TwinRing") == 1, "equipped twin total missing");
+      try (var tx = new WriteTxn(connection)) {
+        require(org.jfzr.data.dao.RewardInventory.give(connection, 2, "TwinRing", 1).size() == 1, "second twin rejected");
+        tx.commit();
+      }
+      require(org.jfzr.data.dao.RewardInventory.count(connection, 2, "TwinRing") == 1, "second twin bag count");
+      require(org.jfzr.data.dao.RewardInventory.totalCount(connection, 2, "TwinRing") == 2, "second twin total count");
+      expectRewardFull(connection, 2, "TwinRing", 1);
+      require(org.jfzr.data.dao.RewardInventory.totalCount(connection, 2, "TwinRing") == 2, "third twin added row");
+
+      try (var tx = new WriteTxn(connection)) {
+        require(org.jfzr.data.dao.RewardInventory.remove(connection, 2, "TwinRing", 1).size() == 1, "remove unequipped twin");
+        tx.commit();
+      }
+      require(org.jfzr.data.dao.RewardInventory.count(connection, 2, "TwinRing") == 0, "removed bag twin remains");
+      require(org.jfzr.data.dao.RewardInventory.totalCount(connection, 2, "TwinRing") == 1, "remove touched equipped twin");
+      expectRewardRemoveMissing(connection, 2, "TwinRing", 1);
+      require(org.jfzr.data.dao.RewardInventory.totalCount(connection, 2, "TwinRing") == 1, "missing remove touched equipped twin");
+
+      try (var tx = new WriteTxn(connection)) {
+        require(org.jfzr.data.dao.RewardInventory.give(connection, 3, "Ore", 2).size() == 1, "unlimited item rejected");
+        tx.commit();
+      }
+      require(org.jfzr.data.dao.RewardInventory.count(connection, 3, "Ore") == 2, "unlimited bag count");
+      require(org.jfzr.data.dao.RewardInventory.totalCount(connection, 3, "Ore") == 3, "unlimited total count");
+    }
+    System.out.println("PASS reward max possession counts equipped rows while remove stays unequipped-only");
+  }
+
+  private static void expectRewardFull(Connection connection, long owner, String item, int quantity) throws Exception {
+    try (var tx = new WriteTxn(connection)) {
+      org.jfzr.data.dao.RewardInventory.give(connection, owner, item, quantity);
+      tx.commit();
+      throw new AssertionError("expected RewardInventory.Full for " + item);
+    } catch (org.jfzr.data.dao.RewardInventory.Full expected) {
+      // Expected rejection; WriteTxn rolls back automatically on close.
+    }
+  }
+
+  private static void expectRewardRemoveMissing(Connection connection, long owner, String item, int quantity)
+      throws Exception {
+    try (var tx = new WriteTxn(connection)) {
+      org.jfzr.data.dao.RewardInventory.remove(connection, owner, item, quantity);
+      tx.commit();
+      throw new AssertionError("expected missing unequipped item for " + item);
+    } catch (IllegalArgumentException expected) {
+      require(expected.getMessage().contains("missing"), "unexpected remove error: " + expected.getMessage());
     }
   }
 
