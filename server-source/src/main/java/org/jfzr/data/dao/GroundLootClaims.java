@@ -43,7 +43,10 @@ final class GroundLootClaims {
     long afterGold = gold;
     List<FeatureDb.InventoryChange> entries = List.of();
     if (ground.item().id().equals("Gold")) {
-      afterGold = Math.addExact(gold, ground.item().gold());
+      afterGold = computeAfterGold(gold, ground.item().gold());
+      if (afterGold > Integer.MAX_VALUE) {
+        return new MonsterLootDao.Claim(3, false, ground, List.of(), gold, gold);
+      }
       grantGold(connection, owner, afterGold);
     } else {
       try {
@@ -61,12 +64,26 @@ final class GroundLootClaims {
     return new MonsterLootDao.Claim(0, false, ground, List.copyOf(entries), gold, afterGold, quests);
   }
 
+  private static long computeAfterGold(long gold, long drop) {
+    if (gold < 0 || drop < 0) {
+      throw new IllegalStateException("Negative pickup gold");
+    }
+    try {
+      return Math.addExact(gold, drop);
+    } catch (ArithmeticException overflow) {
+      return (long) Integer.MAX_VALUE + 1L;
+    }
+  }
+
   private static void grantGold(Connection connection, long owner, long amount) throws SQLException {
-    try (var update = connection.prepareStatement("UPDATE game_character SET gold=? WHERE id=?")) {
+    try (var update = connection.prepareStatement(
+        "UPDATE game_character SET gold=? WHERE id=? AND typeof(gold)='integer'"
+            + " AND gold BETWEEN 0 AND 2147483647 AND ? BETWEEN 0 AND 2147483647")) {
       update.setLong(1, amount);
       update.setLong(2, owner);
+      update.setLong(3, amount);
       if (update.executeUpdate() != 1) {
-        throw new IllegalArgumentException("Missing pickup owner");
+        throw new IllegalStateException("Pickup gold exceeds native cap or owner missing");
       }
     }
   }

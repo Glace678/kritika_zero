@@ -475,6 +475,147 @@ public final class Phase18RewardTransfersParity {
     }
   }
 
+  private static void groundGoldCap(Path folder) throws Exception {
+    try (var db = new Database(folder.resolve("gold-cap.db").toString())) {
+      sql(db, "CREATE TABLE game_character(id INTEGER PRIMARY KEY,gold INTEGER)",
+          "CREATE TABLE monster_ground_loot(id INTEGER PRIMARY KEY,character_id INTEGER,run_id,sector_id,"
+              + "npc_serial,item_id,quantity,gold,grade,enhance_level,x,y,z,npc_rank,state,inventory_id)",
+          "CREATE TABLE monster_ground_status(loot_id INTEGER,status_key,value)",
+          "INSERT INTO game_character VALUES(11,2147483640)",
+          "INSERT INTO monster_ground_loot VALUES"
+              + "(10,11,'run','sector',43,'Gold',1,10,'LOW',0,1,2,3,0,'GROUND',NULL),"
+              + "(11,11,'run','sector',43,'Gold',1,7,'LOW',0,1,2,3,0,'GROUND',NULL),"
+              + "(12,11,'run','sector',43,'Gold',1," + Long.MAX_VALUE + ",'LOW',0,1,2,3,0,'GROUND',NULL),"
+              + "(13,11,'run','sector',43,'Gold',1,-5,'LOW',0,1,2,3,0,'GROUND',NULL)");
+      var loot = new MonsterLootDao(db, new java.util.Random(42));
+      int overSerial = MonsterLootDao.SERIAL_BASE + 10;
+      var over = loot.claim(11, "run", "sector", overSerial);
+      check(over.result() == 3 && !over.replay()
+          && over.beforeGold() == 2147483640L && over.afterGold() == 2147483640L,
+          "over-cap gold pickup must return result 3 without changing gold");
+      check(scalar(db, "SELECT gold FROM game_character WHERE id=11") == 2147483640L,
+          "over-cap gold pickup mutated db balance");
+      check(scalar(db, "SELECT COUNT(*) FROM monster_ground_loot WHERE id=10 AND state='GROUND'") == 1,
+          "over-cap gold pickup did not preserve GROUND state");
+
+      sql(db, "UPDATE game_character SET gold=2147483630 WHERE id=11");
+      var retried = loot.claim(11, "run", "sector", overSerial);
+      check(retried.result() == 0 && !retried.replay()
+          && retried.beforeGold() == 2147483630L && retried.afterGold() == 2147483640L,
+          "retry after spending gold must succeed");
+      check(scalar(db, "SELECT gold FROM game_character WHERE id=11") == 2147483640L,
+          "retry db balance mismatch");
+      check(scalar(db, "SELECT COUNT(*) FROM monster_ground_loot WHERE id=10 AND state='PICKED'") == 1,
+          "retry did not mark drop PICKED");
+
+      var boundary = loot.claim(11, "run", "sector", MonsterLootDao.SERIAL_BASE + 11);
+      check(boundary.result() == 0 && !boundary.replay()
+          && boundary.beforeGold() == 2147483640L && boundary.afterGold() == Integer.MAX_VALUE,
+          "exact Integer.MAX_VALUE boundary pickup must succeed");
+      check(scalar(db, "SELECT gold FROM game_character WHERE id=11") == Integer.MAX_VALUE,
+          "boundary db balance mismatch");
+      check(scalar(db, "SELECT COUNT(*) FROM monster_ground_loot WHERE id=11 AND state='PICKED'") == 1,
+          "boundary drop not marked PICKED");
+
+      var overflow = loot.claim(11, "run", "sector", MonsterLootDao.SERIAL_BASE + 12);
+      check(overflow.result() == 3 && !overflow.replay()
+          && overflow.beforeGold() == Integer.MAX_VALUE && overflow.afterGold() == Integer.MAX_VALUE,
+          "64-bit overflow drop must return result 3");
+      check(scalar(db, "SELECT COUNT(*) FROM monster_ground_loot WHERE id=12 AND state='GROUND'") == 1,
+          "64-bit overflow drop did not remain GROUND");
+
+      boolean negativeRejected = false;
+      try {
+        loot.claim(11, "run", "sector", MonsterLootDao.SERIAL_BASE + 13);
+      } catch (IllegalStateException expected) {
+        negativeRejected = true;
+      }
+      check(negativeRejected, "negative drop gold must throw IllegalStateException");
+      check(scalar(db, "SELECT COUNT(*) FROM monster_ground_loot WHERE id=13 AND state='GROUND'") == 1,
+          "negative drop did not remain GROUND");
+    }
+  }
+
+  private static void groundPickupFailureFallback(Path folder) throws Exception {
+    Path dbPath = folder.resolve("pickup-fallback.db");
+    Path resDir = Files.createDirectory(folder.resolve("pickup-res"));
+    var config = new org.jfzr.config.ServerConfig(
+        "127.0.0.1", 23333, 23332, 23331,
+        dbPath.toString(), resDir.toString(), org.jfzr.config.ServerConfig.FrameMode.FRAMED, 4096,
+        "TestWorld", "COMFORTABLE", "127.0.0.1", "INFO",
+        false, 65389, false, false, "13", false, 6, 8, 30, 15, false, "",
+        org.jfzr.balance.SoloBalance.VANILLA);
+    var db = new Database(dbPath.toString(), org.jfzr.balance.SoloBalance.VANILLA);
+    var channel = new io.netty.channel.embedded.EmbeddedChannel();
+    org.jfzr.game.GameContext ctx = null;
+    try {
+      db.applySchema();
+      sql(db, "INSERT INTO account(id,login,password_hash) VALUES(1,'fallback','x')",
+          "INSERT INTO game_character(id,account_id,slot_index,name,gold) VALUES(11,1,0,'fallback',100)",
+          "CREATE TABLE IF NOT EXISTS monster_ground_loot(id INTEGER PRIMARY KEY,character_id INTEGER,run_id,sector_id,"
+              + "npc_serial,item_id,quantity,gold,grade,enhance_level,x,y,z,npc_rank,state,inventory_id)",
+          "CREATE TABLE IF NOT EXISTS monster_ground_status(loot_id INTEGER,status_key,value)",
+          "INSERT INTO monster_ground_loot VALUES(1,11,'run','sector',43,'Gold',1,50,'LOW',0,1,2,3,0,'GROUND',NULL)",
+          "CREATE TRIGGER fail_pickup BEFORE UPDATE OF state ON monster_ground_loot "
+              + "BEGIN SELECT RAISE(ABORT,'fixture pickup sqlite failure'); END");
+      var ctor = org.jfzr.game.GameContext.class.getDeclaredConstructor(
+          org.jfzr.config.ServerConfig.class, Database.class);
+      ctor.setAccessible(true);
+      ctx = ctor.newInstance(config, db);
+      var session = new org.jfzr.session.Session("pickup-fallback", channel, org.jfzr.session.Stage.GAME);
+      session.characterId(11);
+      session.villageEntry(false);
+      session.dungeonRunId("run");
+      session.combatSector("sector");
+      session.combatPlayerHp(100.0);
+
+      int serial = MonsterLootDao.SERIAL_BASE + 1;
+      byte[] request = new org.jfzr.protocol.PacketWriter().u32(serial).toByteArray();
+      org.jfzr.game.MonsterLootSync.pickup(ctx, null, session, request);
+
+      channel.runPendingTasks();
+      var opcodes = new java.util.ArrayList<Integer>();
+      byte[] pickupBody = null;
+      for (Object msg = channel.readOutbound(); msg != null; msg = channel.readOutbound()) {
+        if (!(msg instanceof io.netty.buffer.ByteBuf buf)) {
+          continue;
+        }
+        try {
+          byte[] bytes = new byte[buf.readableBytes()];
+          buf.readBytes(bytes);
+          for (int off = 0; off + 6 <= bytes.length; ) {
+            int len = (bytes[off] & 255) | ((bytes[off + 1] & 255) << 8);
+            if (len < 6 || len > bytes.length - off) {
+              break;
+            }
+            int op = (bytes[off + 4] & 255) | ((bytes[off + 5] & 255) << 8);
+            opcodes.add(op);
+            if (op == 51373) {
+              pickupBody = Arrays.copyOfRange(bytes, off + 6, off + len);
+            }
+            off += len;
+          }
+        } finally {
+          buf.release();
+        }
+      }
+      check(opcodes.equals(List.of(51373)), "expected only 51373 fallback packet, got: " + opcodes);
+      check(Arrays.equals(pickupBody, org.jfzr.protocol.GroundLootCodec.result(serial, 2)),
+          "fallback 51373 payload must report result 2");
+      check(scalar(db, "SELECT gold FROM game_character WHERE id=11") == 100L,
+          "failed pickup mutated gold");
+      check(scalar(db, "SELECT COUNT(*) FROM monster_ground_loot WHERE id=1 AND state='GROUND'") == 1,
+          "failed pickup removed ground state");
+    } finally {
+      channel.finishAndReleaseAll();
+      if (ctx != null) {
+        ctx.close();
+      } else {
+        db.close();
+      }
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     var folder = Files.createDirectory(Path.of(args[0]));
     try (var db = new Database(folder.resolve("only.db").toString())) {
@@ -495,6 +636,8 @@ public final class Phase18RewardTransfersParity {
       fatigueDays(db);
       dyeWallet(db);
     }
+    groundGoldCap(folder);
+    groundPickupFailureFallback(folder);
     System.out.println("ground: owner/run/sector scoped; late failure rolled back; 10->17 exactly once; other=20");
     System.out.println("cards: first receipt retained; replay same; other card/owner rejected; "
         + "weight and bounds intact");
