@@ -61,27 +61,27 @@ final class StageLifecycleRouter {
         && request.handle() == org.jfzr.protocol.ItemHash.of(org.jfzr.combat.ChaosTower.ID)) {
       return;
     }
+    org.jfzr.combat.ChaosTower[] preparedTower = new org.jfzr.combat.ChaosTower[1];
+    Runnable beforeDebit =
+        request != null
+                && request.handle() == org.jfzr.protocol.ItemHash.of(org.jfzr.combat.ChaosTower.ID)
+            ? () ->
+                preparedTower[0] =
+                    org.jfzr.combat.ChaosTower.create(
+                        game.ctx.database(),
+                        Path.of(game.ctx.config().effectiveResourceRoot()),
+                        request.difficulty(),
+                        ThreadLocalRandom.current())
+            : null;
     DungeonEntry.authorize(
         game.ctx,
         clientSession,
         request,
+        beforeDebit,
         accepted -> {
           StageLicenseDao.Stage currentStage = accepted.stage();
           var combat = clientSession.stageRoom().combat();
-          if (combat.hasTower()
-              && org.jfzr.combat.ChaosTower.ID.equals(currentStage.id())
-              && !request.restart()) {
-            return;
-          }
-
-          org.jfzr.combat.ChaosTower route =
-              org.jfzr.combat.ChaosTower.ID.equals(currentStage.id())
-                  ? org.jfzr.combat.ChaosTower.create(
-                      game.ctx.database(),
-                      java.nio.file.Path.of(game.ctx.config().effectiveResourceRoot()),
-                      request.difficulty(),
-                      java.util.concurrent.ThreadLocalRandom.current())
-                  : null;
+          org.jfzr.combat.ChaosTower route = preparedTower[0];
           RoleIdentityFrames.sendEnter151IfPending(game, clientSession);
           boolean reset = prepareStageEntry(
               game, clientSession, currentStage, request, route, accepted.entryRecorded());
