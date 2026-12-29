@@ -95,7 +95,7 @@ public final class WorldBossBoardRegression {
     }
   }
 
-  private static void verifyRankClaims(Connection connection) throws SQLException {
+  private static void verifyRankClaims(Connection connection) throws Exception {
     var board = WorldBossService.leaderboard(connection, 1, 10003);
     Instant now = Instant.ofEpochSecond(2);
     if (board.size() != 10003) {
@@ -258,11 +258,33 @@ public final class WorldBossBoardRegression {
       WorldBossService.recordDamage(db, inst.instanceId(), 101L, "A", 0, 1, 400L, t0.plusSeconds(10));
       WorldBossService.recordDamage(db, inst.instanceId(), 102L, "B", 0, 1, 600L, t0.plusSeconds(20));
       try (Connection conn = db.open(); var st = conn.createStatement()) {
+        st.execute("CREATE TABLE game_character(id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL,"
+            + " name TEXT NOT NULL, level INTEGER NOT NULL DEFAULT 60)");
+        st.execute("INSERT INTO game_character(id,account_id,name,level) VALUES(102,1,'B',60)");
+        st.execute("CREATE TABLE character_inventory_expansion("
+            + "character_id INTEGER PRIMARY KEY, paid_expand_level INTEGER NOT NULL DEFAULT 0)");
+        st.execute("CREATE TABLE InventoryExtendLevelInfo("
+            + "ExpandLevel INTEGER, SlotSize INTEGER, CashInventoryNumber INTEGER, src_file TEXT)");
+        st.execute("INSERT INTO InventoryExtendLevelInfo VALUES(1, 32, 0, 'GeneralInfo_CN.xml')");
+        st.execute("CREATE TABLE inventory_tab_map(code TEXT, tab_value INTEGER, scope TEXT)");
+        st.execute("INSERT INTO inventory_tab_map VALUES('CONSUME_TAB', 1, 'ROLE')");
+        st.execute("CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT, InventoryTab TEXT,"
+            + " MaxStackCount INTEGER, MaxPossessionLimit INTEGER, Grade TEXT,"
+            + " EquipInfo_MaxDurability REAL)");
+        st.execute("INSERT INTO ItemInfo VALUES"
+            + "(101,'Item_Finish','CONSUME_TAB',99,0,'HIGH',0),"
+            + "(102,'Item_DmgLow','CONSUME_TAB',99,0,'HIGH',0),"
+            + "(103,'Item_DmgHigh','CONSUME_TAB',99,0,'HIGH',0),"
+            + "(104,'Item_Rank','CONSUME_TAB',99,0,'HIGH',0),"
+            + "(105,'Item_PctTop','CONSUME_TAB',99,0,'HIGH',0),"
+            + "(106,'Item_PctRest','CONSUME_TAB',99,0,'HIGH',0)");
         st.execute("CREATE TABLE character_inventory("
             + "id INTEGER PRIMARY KEY AUTOINCREMENT,character_id INTEGER NOT NULL,"
             + "slot_key INTEGER NOT NULL,slot_index INTEGER NOT NULL,item_serial INTEGER NOT NULL,"
-            + "item_id TEXT NOT NULL,grade TEXT DEFAULT 'LOW',stack_count INTEGER DEFAULT 1,"
-            + "equipped INTEGER DEFAULT 0,tab INTEGER NOT NULL DEFAULT 0)");
+            + "item_serial_hi INTEGER NOT NULL DEFAULT 0,item_id TEXT NOT NULL,"
+            + "item_row_id INTEGER NOT NULL DEFAULT 0,grade TEXT DEFAULT 'LOW',"
+            + "durability REAL NOT NULL DEFAULT 0,stack_count INTEGER DEFAULT 1,"
+            + "equipped INTEGER DEFAULT 0,tab INTEGER NOT NULL DEFAULT 0,option_choice TEXT)");
         st.execute("CREATE TRIGGER abort_inv BEFORE INSERT ON character_inventory"
             + " BEGIN SELECT RAISE(ABORT,'inv offline'); END");
       }
@@ -431,7 +453,7 @@ public final class WorldBossBoardRegression {
     }
   }
 
-  private static void ignoredReceipt(Connection connection) throws SQLException {
+  private static void ignoredReceipt(Connection connection) throws Exception {
     Instant now = Instant.ofEpochSecond(2);
     try (var statement = connection.createStatement()) {
       statement.executeUpdate("CREATE TRIGGER deny_practice_claim BEFORE INSERT ON wb_reward_claims"
@@ -450,7 +472,7 @@ public final class WorldBossBoardRegression {
     System.out.println("World boss ignored receipt rejected, real retry and repeat: PASS");
   }
 
-  private static void expectIgnoredClaim(Connection connection, Instant now) throws SQLException {
+  private static void expectIgnoredClaim(Connection connection, Instant now) throws Exception {
     try {
       WorldBossRewards.claimTx(connection, 1, 7, null, now);
       throw new AssertionError("unwritten reward was reported as an existing receipt");
