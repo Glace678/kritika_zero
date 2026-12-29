@@ -160,3 +160,11 @@ python3 -B "$CHECK" audit --server "$SERVER" --client "$CLIENT" --work "${EVIDEN
 - 附魔：`EnchantService` 的使用/移除动作都在 `WriteTxn` 中完成。事务必须先于可变库存读取，不要在成功提交之前发包。
 - 裂隙：`EndlessRiftSessionService` 将金币和该层的既有碎片权益回执一起提交。重复领取应回“已经领取”，不存在的回执不能充当重复。不要将权益行冒写成背包实体物品。
 - 改动前后先在新建 SQLite 上跑既有 `PhaseDProgressionRegression`、`PhaseEWorldBossEndgameRegression`；检查普通成功、写入失败后重试和重复确认。它们不是原版客户端登录或全系统 TCP 验收。
+
+### 静态游戏目录：确认实际写入再确认来源
+
+- 战力、经验、NPC 和职业默认值都是静态游戏资料，不是玩家存档。导入器应在自己的事务内写入完整规则，再保存来源标记；标记存在却缺少整个规则表时必须从已核实原始资料恢复，不能以标记替代内容。
+- `ClassActorStatusMigration` 将同一份原始 XML 字节用于解析和 SHA-256。热启动从已有来源标记一次查询尚未导入的职业文件；标记只在默认值确实可读后提交。已有同键的本地调整不覆盖。
+- `StageLicenseRulesImporter` 先核对关卡、任务和通用 XML 的原始摘要，变更才调用 `StageLicenseDocument`。后者保持原难度、任务、默认规则三个批次的顺序：零更新只有在同键实际存在时才合法，新插入的字段必须与写入相同。整份来源失败则回滚，不能先写完成标记。
+- `QuestCatalogMigration` 只补缺失的启用任务定义；新记录的目录、等级、树和来源应与原作者数据一致，已有自定义条目不重写。完成标记也必须在同一连接中读回验证。
+- 回归用 `StageRuleSourceRace`、`RecoveryRegression` 的职业默认值入口及 `QuestCorpusRegression`。在新隔离库模拟 SQLite 忽略写、改写或规则表丢失，检查完整回滚及一次干净重试，再核原始静态源的字段值与摘要。不要在实际玩家库注入这些故障。以上属于普通自有生产模块验证，不代表原版游戏 TCP 全系统或热启动 <2.5 秒。
