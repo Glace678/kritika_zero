@@ -13,6 +13,7 @@ import org.jfzr.admin.SqliteWriteBatchEngine;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.fairplay.FairPlayBanStore;
 import org.jfzr.feature.*;
 import org.jfzr.physics.ServerPhysicsWorld;
 import org.jfzr.physics.Vec;
@@ -184,14 +185,17 @@ public final class PhaseFLifeGmRegression {
     check(P12FriendMentorService.replyMentor(dao, 1, applyId, true), "mentor accept binding");
     long mentorGoldBefore = scalar(db, "SELECT gold FROM game_character WHERE id=1");
     long pupilGoldBefore = scalar(db, "SELECT gold FROM game_character WHERE id=2");
+    long mentorEssenceBefore = mentorEssence(db, 1);
+    long pupilEssenceBefore = mentorEssence(db, 2);
     var m1 = P12FriendMentorService.recordMilestone(dao, applyId, 60);
     check(m1.milestonePoints() == 60 && !P12FriendMentorService.claimGraduation(dao, applyId), "cannot graduate early");
     P12FriendMentorService.recordMilestone(dao, applyId, 40);
     requireMentorGoldRoom(db, dao, applyId, mentorGoldBefore, pupilGoldBefore);
     check(P12FriendMentorService.claimGraduation(dao, applyId), "graduate once milestone reached");
     check(!P12FriendMentorService.claimGraduation(dao, applyId), "cannot double-claim graduation");
-    check(mentorEssence(db, 1) == P12FriendMentorService.GRADUATION_ESSENCE
-        && mentorEssence(db, 2) == P12FriendMentorService.GRADUATION_ESSENCE, "essence exactly once for both players");
+    check(mentorEssence(db, 1) == mentorEssenceBefore + P12FriendMentorService.GRADUATION_ESSENCE
+        && mentorEssence(db, 2) == pupilEssenceBefore + P12FriendMentorService.GRADUATION_ESSENCE,
+        "essence exactly once for both players");
     check(scalar(db, "SELECT gold FROM game_character WHERE id=1") == mentorGoldBefore + P12FriendMentorService.GRADUATION_GOLD, "mentor reward gold");
     check(scalar(db, "SELECT gold FROM game_character WHERE id=2") == pupilGoldBefore + P12FriendMentorService.GRADUATION_GOLD, "apprentice reward gold");
   }
@@ -315,6 +319,67 @@ public final class PhaseFLifeGmRegression {
             "denied /gm audited");
         check(scalar(db, "SELECT count(*) FROM p9_admin_audit_log WHERE action='broadcast'") == 1,
             "broadcast audited");
+
+        // Word-boundary check: /gmfoo and /gmstatus are not GM commands and write zero audit rows
+        long auditBeforePrefix = scalar(db, "SELECT count(*) FROM p9_admin_audit_log");
+        var gmFoo = gm.executeInGameCommand(normalSession, "/gmfoo");
+        var gmStatusMerged = gm.executeInGameCommand(normalSession, "/gmstatus");
+        check(Boolean.FALSE.equals(gmFoo.get("ok")) && "not_gm_command".equals(gmFoo.get("error")),
+            "/gmfoo rejected as not_gm_command");
+        check(Boolean.FALSE.equals(gmStatusMerged.get("ok"))
+                && "not_gm_command".equals(gmStatusMerged.get("error")),
+            "/gmstatus rejected as not_gm_command");
+        check(scalar(db, "SELECT count(*) FROM p9_admin_audit_log") == auditBeforePrefix,
+            "/gmfoo and /gmstatus write zero audit rows");
+
+        // Revoked GM session must be denied even with GM_OPERATOR role
+        gmSession.revoke();
+        var revokedRes = gm.executeInGameCommand(gmSession, "/gm status");
+        check(Boolean.FALSE.equals(revokedRes.get("ok"))
+                && "access_denied".equals(revokedRes.get("error")),
+            "revoked GM session denied");
+
+        // Banned GM account with a fresh unrevoked session must be denied; unban restores access
+        Session freshGmSession = new Session("s-gm-fresh", null, Stage.GAME);
+        freshGmSession.account("gm_user");
+        freshGmSession.characterId(1);
+        long banId;
+        try (Connection conn = db.open()) {
+          banId = FairPlayBanStore.ban(conn, "ACCOUNT", "gm_user", 3600, "test_gm_ban", "admin");
+        }
+        var bannedGmRes = gm.executeInGameCommand(freshGmSession, "/gm status");
+        check(Boolean.FALSE.equals(bannedGmRes.get("ok"))
+                && "access_denied".equals(bannedGmRes.get("error")),
+            "banned GM account denied even with fresh session");
+        try (Connection conn = db.open()) {
+          check(FairPlayBanStore.unban(conn, banId, "admin"), "unban GM account");
+        }
+        var restoredGmRes = gm.executeInGameCommand(freshGmSession, "/gm status");
+        check(Boolean.TRUE.equals(restoredGmRes.get("ok")), "unbanned GM account restored");
+
+        // Flood throttle check: 205 consecutive denied attempts add <= 3 gm_denied rows
+        long deniedBeforeFlood =
+            scalar(db, "SELECT count(*) FROM p9_admin_audit_log WHERE action='gm_denied'");
+        Session floodSession = new Session("s-flood", null, Stage.GAME);
+        floodSession.account("flood_attacker");
+        floodSession.characterId(999);
+        for (int i = 0; i < 205; i++) {
+          var floodRes = gm.executeInGameCommand(floodSession, "/gm notice spam");
+          check(Boolean.FALSE.equals(floodRes.get("ok"))
+                  && "access_denied".equals(floodRes.get("error")),
+              "flood attempt " + i + " denied");
+        }
+        long deniedAdded =
+            scalar(db, "SELECT count(*) FROM p9_admin_audit_log WHERE action='gm_denied'")
+                - deniedBeforeFlood;
+        check(deniedAdded >= 1 && deniedAdded <= 3,
+            "205 flood attempts throttled to <= 3 audit rows, got=" + deniedAdded);
+        boolean broadcastStillVisible =
+            gm.recentAudit().stream().anyMatch(row -> "broadcast".equals(row.get("event")));
+        check(broadcastStillVisible, "real broadcast audit remains visible in recentAudit()");
+        try (Connection conn = db.open()) {
+          check(LiveGmOperator.verifyAuditChain(conn), "audit SHA-256 chain intact");
+        }
       } finally {
         gm.close();
       }

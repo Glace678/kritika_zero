@@ -88,6 +88,58 @@ final class GmDataOperations {
             + "batch_milestone INTEGER NOT NULL, sent_at INTEGER NOT NULL, recalled_at INTEGER)");
   }
 
+  private static final String RECENT_AUDIT_COLUMNS =
+      "SELECT id,at AS time,actor,role,action AS event,target,rollback_token,digest,previous "
+          + "FROM p9_admin_audit_log ";
+  private static final int RECENT_AUDIT_REAL_QUOTA = 180;
+  private static final int RECENT_AUDIT_DENIED_QUOTA = 20;
+  private static final int RECENT_AUDIT_LIMIT = 200;
+
+  static final class DeniedAuditThrottle {
+    private static final long WINDOW_NS = 60_000_000_000L;
+    private static final int PER_KEY_LIMIT = 3;
+    private static final int GLOBAL_LIMIT = 30;
+    private static final int MAX_KEYS = 4096;
+
+    private static final class SubjectWindow {
+      final ArrayDeque<Long> times = new ArrayDeque<>(PER_KEY_LIMIT);
+      long suppressed;
+    }
+
+    private final Object lock = new Object();
+    private final ArrayDeque<Long> globalTimes = new ArrayDeque<>(GLOBAL_LIMIT);
+    private final Map<String, SubjectWindow> bySubject =
+        new LinkedHashMap<>(64, 0.75f, true) {
+          @Override
+          protected boolean removeEldestEntry(Map.Entry<String, SubjectWindow> eldest) {
+            return size() > MAX_KEYS;
+          }
+        };
+
+    long acquire(String subjectKey, long nowNs) {
+      synchronized (lock) {
+        pruneExpired(globalTimes, nowNs);
+        SubjectWindow window = bySubject.computeIfAbsent(subjectKey, ignored -> new SubjectWindow());
+        pruneExpired(window.times, nowNs);
+        if (window.times.size() >= PER_KEY_LIMIT || globalTimes.size() >= GLOBAL_LIMIT) {
+          window.suppressed++;
+          return -1L;
+        }
+        window.times.addLast(nowNs);
+        globalTimes.addLast(nowNs);
+        long suppressed = window.suppressed;
+        window.suppressed = 0L;
+        return suppressed;
+      }
+    }
+
+    private static void pruneExpired(ArrayDeque<Long> timestamps, long nowNs) {
+      while (!timestamps.isEmpty() && nowNs - timestamps.peekFirst() >= WINDOW_NS) {
+        timestamps.removeFirst();
+      }
+    }
+  }
+
   List<Map<String, Object>> recentAudit() throws Exception {
     return services.sql().read(
         connection -> {
@@ -97,10 +149,27 @@ final class GmDataOperations {
               == 0) {
             return List.of();
           }
-          return rows(
-              connection,
-              "SELECT id,at AS time,actor,role,action AS event,target,rollback_token,digest,previous "
-                  + "FROM p9_admin_audit_log ORDER BY id DESC LIMIT 200");
+          List<Map<String, Object>> realOps =
+              rows(
+                  connection,
+                  RECENT_AUDIT_COLUMNS + "WHERE action <> 'gm_denied' ORDER BY id DESC LIMIT ?",
+                  RECENT_AUDIT_REAL_QUOTA);
+          List<Map<String, Object>> deniedOps =
+              rows(
+                  connection,
+                  RECENT_AUDIT_COLUMNS + "WHERE action = 'gm_denied' ORDER BY id DESC LIMIT ?",
+                  RECENT_AUDIT_DENIED_QUOTA);
+          List<Map<String, Object>> merged = new ArrayList<>(realOps.size() + deniedOps.size());
+          merged.addAll(realOps);
+          merged.addAll(deniedOps);
+          merged.sort(
+              Comparator.comparingLong(
+                      (Map<String, Object> row) -> ((Number) row.get("id")).longValue())
+                  .reversed());
+          if (merged.size() > RECENT_AUDIT_LIMIT) {
+            return new ArrayList<>(merged.subList(0, RECENT_AUDIT_LIMIT));
+          }
+          return merged;
         });
   }
 
