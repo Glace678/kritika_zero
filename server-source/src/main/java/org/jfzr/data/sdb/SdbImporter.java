@@ -114,6 +114,7 @@ public final class SdbImporter {
     String sourceName = realRoot.relativize(files.getFirst()).toString().replace('\\', '/');
     try (var connection = db.open()) {
       connection.setAutoCommit(false);
+      SdbImportRows committedRows = rows.snapshot();
       try {
         createImportMetadataTables(connection);
         var factory = sourceFactory();
@@ -121,8 +122,10 @@ public final class SdbImporter {
           sourceName = realRoot.relativize(file).toString().replace('\\', '/');
           importFile(connection, realRoot, file, sourceName, factory);
           connection.commit();
+          committedRows = rows.snapshot();
         }
       } catch (Exception failure) {
+        rows = committedRows;
         rollbackImport(connection, failure);
         throw failure;
       }
@@ -144,11 +147,17 @@ public final class SdbImporter {
     return factory;
   }
 
+  static byte[] readRegularFileBytes(Path safeFile) throws IOException {
+    try (var input = Files.newInputStream(safeFile, LinkOption.NOFOLLOW_LINKS)) {
+      return input.readAllBytes();
+    }
+  }
+
   private void importFile(
       Connection connection, Path realRoot, Path file, String sourceFile, XMLInputFactory factory)
       throws Exception {
     Path safeFile = verifySafeFile(realRoot, file);
-    byte[] bytes = Files.readAllBytes(safeFile);
+    byte[] bytes = readRegularFileBytes(safeFile);
     String digest = java.util.HexFormat.of()
         .formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(bytes));
     if (sourceAlreadyImported(connection, sourceFile, digest)) {
