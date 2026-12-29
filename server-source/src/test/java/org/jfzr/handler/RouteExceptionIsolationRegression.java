@@ -17,10 +17,12 @@ import org.jfzr.data.Database;
 import org.jfzr.data.dao.AccountDao;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.economy.EconomyPacketRouter;
+import org.jfzr.feature.Phase9GameplayRouter;
 import org.jfzr.game.GameContext;
 import org.jfzr.gateway.UnifiedOpcodeDispatcher.Preparation;
 import org.jfzr.gateway.UnifiedOpcodeDispatcher.Target;
 import org.jfzr.protocol.FrameCodec;
+import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.RoleListBuilder;
@@ -61,9 +63,10 @@ public final class RouteExceptionIsolationRegression {
       GameHandler handler = new GameHandler(ctx);
       verifyRouteRuntimeIsolation(handler, actor);
       verifyErrorPropagates(handler, actor);
+      verifyPreCharacterUnregisteredAndDisabledProtocolGating(ctx, handler, actor);
       verifyEconomyTransientFailureReplies(ctx, handler, actor);
     }
-    System.out.println("ROUTE_EXCEPTION_ISOLATION PASS scenarios=A,B,C");
+    System.out.println("ROUTE_EXCEPTION_ISOLATION PASS scenarios=A,B,C,D");
   }
 
   private static Path prepareMinimalResources(Path work) throws Exception {
@@ -184,6 +187,112 @@ public final class RouteExceptionIsolationRegression {
       require(caughtError, "java.lang.Error was swallowed by GameHandler");
     } finally {
       channel.finishAndReleaseAll();
+    }
+  }
+
+  private static void verifyPreCharacterUnregisteredAndDisabledProtocolGating(
+      GameContext ctx, GameHandler handler, CharacterDao.Character actor) {
+    verifyPreCharacterUnregisteredOpcode(ctx, handler);
+    verifySelectedUnregisteredAndDisabledFlags(ctx, handler, actor);
+  }
+
+  private static void verifyPreCharacterUnregisteredOpcode(GameContext ctx, GameHandler handler) {
+    EmbeddedChannel preCharChannel = new EmbeddedChannel();
+    try {
+      Session preCharSession = new Session("route-iso-prechar", preCharChannel, Stage.GAME);
+      preCharSession.account("route_iso_fixture");
+      long hitsBefore = handler.unregisteredOpcodeHits();
+      ctx.unhandledOpcodes().clear();
+
+      handler.onPacket(preCharSession, new Packet(0xBEEF, new byte[0]));
+      require(
+          ctx.unhandledOpcodes().isEmpty(),
+          "pre-character unregistered opcode must not pollute unhandledOpcodes");
+      require(
+          handler.unregisteredOpcodeHits() == hitsBefore + 1,
+          "pre-character unregistered opcode must increment unregisteredOpcodeHits");
+    } finally {
+      preCharChannel.finishAndReleaseAll();
+    }
+  }
+
+  private static void verifySelectedUnregisteredAndDisabledFlags(
+      GameContext ctx, GameHandler handler, CharacterDao.Character actor) {
+    EmbeddedChannel selectedChannel = new EmbeddedChannel();
+    try {
+      Session selected = createSession(selectedChannel, actor);
+      long hitsBefore = handler.unregisteredOpcodeHits();
+      handler.onPacket(selected, new Packet(0xBEEF, new byte[0]));
+      require(
+          ctx.unhandledOpcodes().contains(0xBEEF),
+          "selected-character unregistered opcode should still be audited in unhandledOpcodes");
+      require(
+          handler.unregisteredOpcodeHits() == hitsBefore + 1,
+          "selected-character unregistered opcode must increment unregisteredOpcodeHits");
+      ctx.unhandledOpcodes().remove(0xBEEF);
+
+      verifyDisabledP12SkipsSessionPrep(ctx, handler, selected);
+      verifyP9EndgameFlagDefaults();
+    } finally {
+      selectedChannel.finishAndReleaseAll();
+    }
+  }
+
+  private static void verifyDisabledP12SkipsSessionPrep(
+      GameContext ctx, GameHandler handler, Session selected) {
+    int binaryOp = findBinaryOnlyOpcode();
+    String prevP12 = System.getProperty("jfzr.p12.waves");
+    try {
+      System.setProperty("jfzr.p12.waves", "false");
+      long isolatedBefore = handler.isolatedOpcodeHits();
+      require(!selected.keepAliveStarted(), "fresh session must not have keepAlive started");
+      handler.onPacket(selected, new Packet(binaryOp, new byte[0]));
+      require(
+          !selected.keepAliveStarted(),
+          "disabled jfzr.p12.waves=false must reject before Preparation.SESSION");
+      require(
+          handler.isolatedOpcodeHits() == isolatedBefore + 1,
+          "disabled jfzr.p12.waves=false must increment isolatedOpcodeHits");
+      require(
+          !ctx.unhandledOpcodes().contains(binaryOp),
+          "disabled jfzr.p12.waves=false must not record unhandledOpcodes");
+    } finally {
+      restoreProperty("jfzr.p12.waves", prevP12);
+    }
+  }
+
+  private static void verifyP9EndgameFlagDefaults() {
+    String prevP9 = System.getProperty("jfzr.p9.endgame");
+    try {
+      System.clearProperty("jfzr.p9.endgame");
+      require(Phase9GameplayRouter.isEnabled(), "unset jfzr.p9.endgame must default to true");
+      System.setProperty("jfzr.p9.endgame", "   ");
+      require(Phase9GameplayRouter.isEnabled(), "blank jfzr.p9.endgame must default to true");
+      System.setProperty("jfzr.p9.endgame", "false");
+      require(!Phase9GameplayRouter.isEnabled(), "explicit false jfzr.p9.endgame must disable");
+    } finally {
+      restoreProperty("jfzr.p9.endgame", prevP9);
+    }
+  }
+
+  private static int findBinaryOnlyOpcode() {
+    var routes = GameHandler.buildRoutes();
+    for (int op = 0; op < 65536; op++) {
+      if (P12BinaryWireCodec.supportsC2s(op)) {
+        var target = routes.resolve(op, true, true);
+        if (target != null && "binary".equals(target.name())) {
+          return op;
+        }
+      }
+    }
+    throw new AssertionError("no binary-only P12 opcode found");
+  }
+
+  private static void restoreProperty(String key, String previous) {
+    if (previous == null) {
+      System.clearProperty(key);
+    } else {
+      System.setProperty(key, previous);
     }
   }
 
