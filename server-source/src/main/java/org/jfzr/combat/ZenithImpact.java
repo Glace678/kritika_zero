@@ -126,6 +126,10 @@ final class ZenithImpact {
     double element = elementScale(source, target, attack.elemental());
     double tactical = tactics(target, attack);
     double value = finite(power * skill * defense * criticalFactor * element * tactical);
+    double minusRate = finite(target.get("DamageMinusRate", 0));
+    if (minusRate > 1e-10) {
+      value = finite(value * Math.max(0.0, 1.0 - minusRate));
+    }
     if (attack.reduce()) {
       value *= 0.1;
     }
@@ -135,7 +139,8 @@ final class ZenithImpact {
     if (value < 0 || value >= 0x1p53) {
       throw new ArithmeticException("Zenith damage outside exact integer domain");
     }
+    long amount = Math.max(1L, (long) Math.floor(value));
     return new Result(power, skill, defense, criticalFactor, element, tactical, chance, criticalLimit,
-        critical, (long) Math.floor(value));
+        critical, amount);
   }
 }
