@@ -1,6 +1,6 @@
 /* 【模块职责】管理归属账号的角色槽、角色资料及延迟删除状态。
  * 【上游入口与下游输出】GameContext 等按账号加载角色；创建写 game_character，删除与恢复更新 delete_at。
- * 【线程模型与不变量】每次入口使用自己的连接，创建 SQL 排斥同账号槽位或名字已存在。
+ * 【线程模型与不变量】每次入口使用自己的连接，创建 SQL 排斥同账号槽位或全服活跃重名。
  * 【安全修改指南（供人类与轻量 AI 阅读）】用虚拟角色测重复槽、删除期与恢复；不得连接真实档。
  */
 
@@ -143,7 +143,7 @@ public final class CharacterDao {
         "INSERT INTO game_character(account_id,slot_index,name,class_id,level,exp,gold,dia,created_at,updated_at,"
             + columns
             + ") SELECT ?,?,?,?,?,0,0,0,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,? "
-            + "WHERE NOT EXISTS(SELECT 1 FROM game_character WHERE account_id=? AND (slot_index=? OR name=?)) "
+            + "WHERE NOT EXISTS(SELECT 1 FROM game_character WHERE (account_id=? AND slot_index=?) OR (name=? AND delete_at IS NULL)) "
             + "RETURNING id,account_id,slot_index,name,class_id,level,exp,gold,dia,"
             + columns;
     try (PreparedStatement insert = inputConnection.prepareStatement(sql)) {
@@ -165,6 +165,12 @@ public final class CharacterDao {
       try (ResultSet rows = insert.executeQuery()) {
         return rows.next() ? read(rows) : null;
       }
+    } catch (java.sql.SQLException failure) {
+      if (isUniqueConstraintViolation(failure)) {
+        log.warn("Character creation unique conflict for account={} slot={} name='{}'", owner, slot, name);
+        return null;
+      }
+      throw failure;
     }
   }
 
@@ -284,11 +290,21 @@ public final class CharacterDao {
                 "UPDATE game_character SET delete_at = NULL, updated_at = ? WHERE id IN ("
                     + "SELECT ch.id FROM game_character ch JOIN account a ON a.id = ch.account_id "
                     + "WHERE a.login = ? AND ch.name = ? "
-                    + "AND ch.delete_at IS NOT NULL AND trim(ch.delete_at) != '')"); ) {
+                    + "AND ch.delete_at IS NOT NULL AND trim(ch.delete_at) != '') "
+                    + "AND NOT EXISTS (SELECT 1 FROM game_character active "
+                    + "WHERE active.name = ? AND active.delete_at IS NULL)"); ) {
       updateGameCharacter.setString(1, LocalDateTime.now().toString());
       updateGameCharacter.setString(2, restoreKey);
       updateGameCharacter.setString(3, inputRestoreKey);
+      updateGameCharacter.setString(4, inputRestoreKey);
       return updateGameCharacter.executeUpdate() > 0;
+    } catch (java.sql.SQLException currentFailure) {
+      if (isUniqueConstraintViolation(currentFailure)) {
+        log.warn("撤销删除冲突：角色名 '{}' 已被其他活跃角色占用", inputRestoreKey);
+        return false;
+      }
+      throw new IllegalStateException(
+          "\u64a4\u9500\u5220\u9664\u5931\u8d25: " + inputRestoreKey, currentFailure);
     } catch (Exception currentFailure) {
       throw new IllegalStateException(
           "\u64a4\u9500\u5220\u9664\u5931\u8d25: " + inputRestoreKey, currentFailure);
@@ -392,8 +408,36 @@ public final class CharacterDao {
     }
   }
 
+  public boolean nameExists(String name) {
+    if (name == null || name.isBlank()) {
+      return false;
+    }
+    try (Connection currentConnection = this.db.open();
+        PreparedStatement currentStatement =
+            currentConnection.prepareStatement(
+                "SELECT 1 FROM game_character WHERE name = ? AND delete_at IS NULL LIMIT 1")) {
+      currentStatement.setString(1, name);
+      try (ResultSet currentRows = currentStatement.executeQuery()) {
+        return currentRows.next();
+      }
+    } catch (Exception currentFailure) {
+      throw new IllegalStateException("按名查重角色失败: " + name, currentFailure);
+    }
+  }
+
   public boolean nameExists(String nameExistsKey, String inputNameExistsKey) {
-    return this.findByName(nameExistsKey, inputNameExistsKey) != null;
+    return nameExists(inputNameExistsKey);
+  }
+
+  private static boolean isUniqueConstraintViolation(java.sql.SQLException failure) {
+    int code = failure.getErrorCode();
+    if (code == org.sqlite.SQLiteErrorCode.SQLITE_CONSTRAINT_UNIQUE.code) {
+      return true;
+    }
+    String message = failure.getMessage();
+    return (code & 0xFF) == org.sqlite.SQLiteErrorCode.SQLITE_CONSTRAINT.code
+        && message != null
+        && message.contains("UNIQUE constraint failed");
   }
 
   public Character create(

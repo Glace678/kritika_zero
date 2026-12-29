@@ -155,7 +155,7 @@ final class CharacterLifecycle {
       return -1;
     }
     game.ctx.characters().purgeExpiredByLogin(loginName);
-    if (game.ctx.characters().nameExists(loginName, requestedName)) {
+    if (game.ctx.characters().nameExists(requestedName)) {
       log.warn(
           "[Game]   \u521b\u5efa\u88ab\u62d2\uff1a\u89d2\u8272\u540d '{}' \u5df2\u5b58\u5728",
           requestedName);
@@ -303,7 +303,7 @@ final class CharacterLifecycle {
     boolean restored = game.ctx.characters().restore(currentAccount, leadingWString);
     if (!restored) {
       log.warn(
-          "[Game]   撤销失败：角色 '{}'（账号={}）已超过删除冷静期",
+          "[Game]   撤销失败：角色 '{}'（账号={}）已超过删除冷静期或角色名已被占用",
           leadingWString,
           currentAccount);
       replyRestore(game, clientSession, false, leadingWString);
