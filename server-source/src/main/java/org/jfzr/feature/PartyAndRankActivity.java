@@ -65,17 +65,16 @@ final class PartyAndRankActivity {
           long nextScore = existing + scoreDelta;
           long now = Instant.now().toEpochMilli();
           upsertActivityScore(conn, normalizedActivity, characterId, safeName, nextScore, now);
-          syncPartyRosterScore(characterId, nextScore);
           return loadMyActivityRank(conn, normalizedActivity, characterId);
         });
   }
 
   static List<ActivityRankEntry> topActivityRanks(
       P12WaveStateDao stateDao, String activityId, int limit) {
-    if (stateDao == null || activityId == null || activityId.isBlank()) {
+    if (stateDao == null || activityId == null || activityId.isBlank() || limit <= 0) {
       return List.of();
     }
-    int safeLimit = Math.max(1, Math.min(200, limit));
+    int safeLimit = Math.min(200, limit);
     String normalizedActivity = activityId.trim();
     return stateDao.runAtomic(
         false,
@@ -222,18 +221,6 @@ final class PartyAndRankActivity {
     }
   }
 
-  private static void syncPartyRosterScore(int characterId, long nextScore) {
-    PARTY_ROSTERS.computeIfPresent(
-        characterId,
-        (id, prev) ->
-            new PartyRosterState(
-                prev.partyId(),
-                prev.leaderId(),
-                prev.mode(),
-                (int) Math.min(Integer.MAX_VALUE, nextScore),
-                prev.status()));
-  }
-
   static void handlePartyAndRaid(P12WaveStateDao stateDao, int characterId,
       Session clientSession, String systemName, Packet packet, Map<String, Object> overrides) {
     int opcode = packet.opcode();
@@ -254,6 +241,10 @@ final class PartyAndRankActivity {
       }
       return;
     }
+    if (characterId <= 0) {
+      overrides.put("Result", 1);
+      return;
+    }
     String account = clientSession.account() == null ? "Player" : clientSession.account();
     PartyRosterState prev = PARTY_ROSTERS.get(characterId);
     int prevScore = prev == null ? 0 : prev.minigameScore();
@@ -261,11 +252,11 @@ final class PartyAndRankActivity {
     String state = systemName + ":" + Integer.toHexString(opcode).toUpperCase();
     PartyRosterState roster =
         new PartyRosterState(partyId, characterId, systemName, prevScore, state);
-    PARTY_ROSTERS.put(characterId, roster);
     stateDao.upsertPartyRoster(partyId, characterId, account, systemName, prevScore, state);
     if (opcode == OP_PARTY_CREATE || opcode == OP_PARTY_MINIGAME_START) {
       stateDao.putPreference(characterId, "party_state", state);
     }
+    PARTY_ROSTERS.put(characterId, roster);
   }
 
   static void handleRank(P12WaveStateDao stateDao, int characterId, Session clientSession,

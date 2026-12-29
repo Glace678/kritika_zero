@@ -5,6 +5,7 @@
 
 package org.jfzr.feature;
 
+import io.netty.channel.embedded.EmbeddedChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -16,7 +17,9 @@ import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Properties;
 import java.util.UUID;
 import org.jfzr.balance.SoloBalance;
@@ -27,6 +30,8 @@ import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.Phase9Wire;
+import org.jfzr.session.Session;
+import org.jfzr.session.Stage;
 
 public final class LoopG15MentorRaidOfflinePhase9Regression {
   private static int assertions;
@@ -368,6 +373,63 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
       check(
           mine != null && mine.rank() == entry.rank() && mine.score() == entry.score(),
           "leaderboard and my-rank consistent for char " + entry.characterId());
+    }
+
+    testActivityRankCacheDecouplingAndGuards(db, dao);
+  }
+
+  private static void testActivityRankCacheDecouplingAndGuards(Database db, P12WaveStateDao dao)
+      throws Exception {
+    // 1. topActivityRanks rejects non-positive limits and caps > 200
+    check(PartyAndRankActivity.topActivityRanks(dao, "EVENT_WINTER", 0).isEmpty(), "limit=0 returns empty");
+    check(PartyAndRankActivity.topActivityRanks(dao, "EVENT_WINTER", -5).isEmpty(), "limit=-5 returns empty");
+    check(PartyAndRankActivity.topActivityRanks(dao, "EVENT_WINTER", 1).size() == 1, "limit=1 returns top 1");
+    for (int i = 1; i <= 205; i++) {
+      PartyAndRankActivity.addActivityScore(dao, "EVENT_CAP", i, "CapPlayer" + i, i);
+    }
+    check(
+        PartyAndRankActivity.topActivityRanks(dao, "EVENT_CAP", 250).size() == 200,
+        "limit>200 capped at 200");
+
+    // 2. handlePartyAndRaid rejects characterId <= 0 without mutating cache or SQLite
+    EmbeddedChannel channel = new EmbeddedChannel();
+    try {
+      Session session = new Session("g15-party-test", channel, Stage.GAME);
+      session.account("pre_char_acc");
+      Packet createPkt = new Packet(P12SocialService.OP_PARTY_CREATE, new byte[0]);
+      Map<String, Object> zeroOverrides = new HashMap<>();
+      PartyAndRankActivity.handlePartyAndRaid(dao, 0, session, "PartySystem", createPkt, zeroOverrides);
+      check(Integer.valueOf(1).equals(zeroOverrides.get("Result")), "characterId=0 sets Result=1");
+      check(PartyAndRankActivity.currentPartyRoster(0) == null, "characterId=0 not cached in PARTY_ROSTERS");
+
+      Map<String, Object> negOverrides = new HashMap<>();
+      PartyAndRankActivity.handlePartyAndRaid(dao, -3, session, "PartySystem", createPkt, negOverrides);
+      check(Integer.valueOf(1).equals(negOverrides.get("Result")), "characterId=-3 sets Result=1");
+      check(PartyAndRankActivity.currentPartyRoster(-3) == null, "characterId=-3 not cached in PARTY_ROSTERS");
+      check(
+          scalar(db, "SELECT COUNT(*) FROM p12_party_roster WHERE leader_id <= 0") == 0L,
+          "characterId <= 0 writes zero rows to p12_party_roster");
+      check(
+          scalar(db, "SELECT COUNT(*) FROM p12_player_preferences WHERE character_id <= 0") == 0L,
+          "characterId <= 0 writes zero rows to p12_player_preferences");
+
+      // 3. Multi-activity score accumulation does not overwrite PARTY_ROSTERS minigameScore
+      Map<String, Object> okOverrides = new HashMap<>();
+      PartyAndRankActivity.handlePartyAndRaid(dao, 1, session, "PartySystem", createPkt, okOverrides);
+      var rosterBefore = PartyAndRankActivity.currentPartyRoster(1);
+      check(rosterBefore != null && rosterBefore.minigameScore() == 0, "char 1 roster initialized with score 0");
+      PartyAndRankActivity.addActivityScore(dao, "EVENT_A", 1, "MentorOne", 500);
+      PartyAndRankActivity.addActivityScore(dao, "EVENT_B", 1, "MentorOne", 75);
+      var rosterAfter = PartyAndRankActivity.currentPartyRoster(1);
+      check(
+          rosterAfter != null && rosterAfter.minigameScore() == 0,
+          "multi-activity addActivityScore does not overwrite PARTY_ROSTERS minigameScore");
+      var rankA = PartyAndRankActivity.queryMyActivityRank(dao, "EVENT_A", 1);
+      var rankB = PartyAndRankActivity.queryMyActivityRank(dao, "EVENT_B", 1);
+      check(rankA != null && rankA.score() == 500, "EVENT_A score preserved independently");
+      check(rankB != null && rankB.score() == 75, "EVENT_B score preserved independently");
+    } finally {
+      channel.finishAndReleaseAll();
     }
   }
 
