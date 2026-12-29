@@ -26,7 +26,6 @@ public final class Phase9WireCardCollection {
       CardDeckSupport.refreshSummaryIfPresent(connection, acct, resourceRoot);
       tx.commit();
     }
-    CollectionPassiveService.invalidateAccount(acct);
   }
 
   public static void upgradeCardStar(
@@ -38,7 +37,6 @@ public final class Phase9WireCardCollection {
       CardDeckSupport.upgradeStarInTxn(connection, acct, cardId, consumeCount, resourceRoot);
       tx.commit();
     }
-    CollectionPassiveService.invalidateAccount(acct);
   }
 
   public static void equipDeckSlot(
@@ -115,7 +113,6 @@ public final class Phase9WireCardCollection {
       ctx.add(connection, "points", n);
       CardDeckSupport.refreshSummaryIfPresent(connection, acct, ctx.game.root);
     }
-    CollectionPassiveService.invalidateAccount(acct);
     return n;
   }
 
@@ -150,7 +147,6 @@ public final class Phase9WireCardCollection {
         acct,
         grade);
     ctx.add(connection, "points", total);
-    CollectionPassiveService.invalidateAccount(acct);
     return total;
   }
 
@@ -164,7 +160,6 @@ public final class Phase9WireCardCollection {
     if (op == 0x4FBB) {
       String card = ctx.take(connection, request.i(0), 1, request.i(1), "Card_*");
       mint(connection, acct, card, request.i(1));
-      CollectionPassiveService.invalidateAccount(acct);
       return request.i(1);
     }
     if (op == 0x7151 || op == 0x135B) {
@@ -219,7 +214,6 @@ public final class Phase9WireCardCollection {
     }
     ctx.add(connection, "points", -n * 3);
     mint(connection, acct, id, n);
-    CollectionPassiveService.invalidateAccount(acct);
     return n;
   }
 
@@ -271,7 +265,6 @@ public final class Phase9WireCardCollection {
               == 1);
       mint(connection, acct, entry.getValue(), 1);
     }
-    CollectionPassiveService.invalidateAccount(acct);
     return ids.size();
   }
 }

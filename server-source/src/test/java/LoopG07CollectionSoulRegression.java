@@ -391,6 +391,116 @@ public final class LoopG07CollectionSoulRegression {
     check(Double.valueOf(30.0).equals(b6.get("Defense")),
         "direct DB mutation auto-detected without stale cache");
     check(CollectionPassiveService.bonuses(db, root, 102L).isEmpty(), "cross-account cache isolation");
+
+    testMultiCharacterAccountCacheSharing(db, root);
+    testDeckSummaryEqualSumSubstitution(db, root);
+    testCacheSqlExceptionContract(root);
+  }
+
+  private static void testMultiCharacterAccountCacheSharing(Database db, String root)
+      throws Exception {
+    execSql(
+        db,
+        "CREATE TABLE IF NOT EXISTS p3_status_revision"
+            + " (character_id INTEGER PRIMARY KEY, revision INTEGER NOT NULL DEFAULT 0)");
+    execSql(db, "INSERT INTO game_character VALUES (103,1,'HeroA2',60,50000)");
+    execSql(db, "INSERT OR REPLACE INTO p3_status_revision VALUES (101, 1), (103, 99)");
+    CollectionPassiveService.invalidateAccount(1L);
+
+    Map<String, Double> baseline = CollectionPassiveService.bonuses(db, root, 101L);
+    long hitsBefore = CollectionPassiveService.cacheHits();
+    long missesBefore = CollectionPassiveService.cacheMisses();
+    for (int i = 0; i < 20; i++) {
+      long charId = (i % 2 == 0) ? 103L : 101L;
+      Map<String, Double> current = CollectionPassiveService.bonuses(db, root, charId);
+      check(current.equals(baseline), "same-account character shares identical bonuses");
+    }
+    check(
+        CollectionPassiveService.cacheHits() == hitsBefore + 20
+            && CollectionPassiveService.cacheMisses() == missesBefore,
+        "20 alternating multi-character queries achieve 100% cache hit rate");
+  }
+
+  private static void testDeckSummaryEqualSumSubstitution(Database db, String root)
+      throws Exception {
+    execSql(db, "DELETE FROM p9_card_deck_summary WHERE account_id=1 AND is_static_stat=1");
+    execSql(
+        db,
+        "INSERT INTO p9_card_deck_summary(account_id,stat_key,stat_value,is_static_stat)"
+            + " VALUES (1,'AttackPower',20.0,1)");
+    Map<String, Double> before = CollectionPassiveService.bonuses(db, root, 101L);
+    check(Double.valueOf(45.0).equals(before.get("AttackPower"))
+            && !before.containsKey("MagicPower"),
+        "initial deck summary AttackPower=20 merged with pet AttackPower=25");
+
+    // Equal count (1) and equal sum (20.0) key substitution without explicit invalidation
+    execSql(db, "DELETE FROM p9_card_deck_summary WHERE account_id=1 AND is_static_stat=1");
+    execSql(
+        db,
+        "INSERT INTO p9_card_deck_summary(account_id,stat_key,stat_value,is_static_stat)"
+            + " VALUES (1,'MagicPower',20.0,1)");
+    Map<String, Double> afterSwap = CollectionPassiveService.bonuses(db, root, 101L);
+    check(Double.valueOf(25.0).equals(afterSwap.get("AttackPower"))
+            && Double.valueOf(20.0).equals(afterSwap.get("MagicPower")),
+        "equal-sum deck stat key swap detected without stale read");
+
+    // Equal count (2) and equal sum (20.0) value redistribution without explicit invalidation
+    execSql(db, "DELETE FROM p9_card_deck_summary WHERE account_id=1 AND is_static_stat=1");
+    execSql(
+        db,
+        "INSERT INTO p9_card_deck_summary(account_id,stat_key,stat_value,is_static_stat)"
+            + " VALUES (1,'AttackPower',10.0,1),(1,'MagicPower',10.0,1)");
+    Map<String, Double> split1 = CollectionPassiveService.bonuses(db, root, 101L);
+    check(Double.valueOf(35.0).equals(split1.get("AttackPower"))
+            && Double.valueOf(10.0).equals(split1.get("MagicPower")),
+        "two-stat deck summary applied");
+    execSql(db, "DELETE FROM p9_card_deck_summary WHERE account_id=1 AND is_static_stat=1");
+    execSql(
+        db,
+        "INSERT INTO p9_card_deck_summary(account_id,stat_key,stat_value,is_static_stat)"
+            + " VALUES (1,'AttackPower',15.0,1),(1,'MagicPower',5.0,1)");
+    Map<String, Double> split2 = CollectionPassiveService.bonuses(db, root, 101L);
+    check(Double.valueOf(40.0).equals(split2.get("AttackPower"))
+            && Double.valueOf(5.0).equals(split2.get("MagicPower")),
+        "equal-sum value redistribution detected without stale read");
+
+    // Clean up synthetic deck summary rows so downstream tests see clean state
+    execSql(db, "DELETE FROM p9_card_deck_summary WHERE account_id=1 AND is_static_stat=1");
+  }
+
+  private static void testCacheSqlExceptionContract(String root) throws Exception {
+    Path errDir = Files.createTempDirectory("loop-g07-err-");
+    try (Database errDb =
+        new Database(
+            errDir.resolve("err.db").toString(), new SoloBalance(true, 0, 0, 0, 1, 150, 0))) {
+      execSql(errDb, "CREATE TABLE game_character (id INTEGER PRIMARY KEY, account_id INTEGER)");
+      execSql(errDb, "INSERT INTO game_character VALUES (201, 10)");
+      execSql(errDb, "CREATE TABLE p9_card_deck_summary (broken_col INTEGER)");
+
+      boolean threw = false;
+      try {
+        CollectionPassiveService.bonuses(errDb, root, 201L);
+      } catch (IllegalStateException expected) {
+        threw = expected.getCause() instanceof java.sql.SQLException;
+      }
+      check(threw, "SQLException throws IllegalStateException instead of returning empty map");
+
+      // Repair schema -> cache must not have been polluted with an empty result
+      execSql(errDb, "DROP TABLE p9_card_deck_summary");
+      execSql(
+          errDb,
+          "CREATE TABLE p9_card_deck_summary (account_id INTEGER NOT NULL,"
+              + " stat_key TEXT NOT NULL, stat_value REAL NOT NULL,"
+              + " is_static_stat INTEGER NOT NULL DEFAULT 1)");
+      execSql(errDb, "INSERT INTO p9_card_deck_summary VALUES (10, 'AttackPower', 7.0, 1)");
+      Map<String, Double> recovered = CollectionPassiveService.bonuses(errDb, root, 201L);
+      check(Double.valueOf(7.0).equals(recovered.get("AttackPower")),
+          "failed query did not pollute cache and recovered cleanly after DB fix");
+    } finally {
+      try (var stream = Files.walk(errDir)) {
+        stream.sorted((a, b) -> b.compareTo(a)).forEach(p -> p.toFile().delete());
+      }
+    }
   }
 
   private static void testSoulInventoryCapacitySlotsAndRollback(Database db, String root)
