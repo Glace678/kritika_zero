@@ -5,13 +5,18 @@
 package org.jfzr;
 
 import io.netty.channel.EventLoopGroup;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.jfzr.admin.SqliteWriteBatchEngine;
 import org.jfzr.combat.BuffTickScheduler;
 import org.jfzr.combat.ai.MonsterAiScheduler;
 import org.jfzr.config.ServerConfig;
+import org.jfzr.economy.TradeTransactionService;
 import org.jfzr.game.GameContext;
 import org.jfzr.handler.GameHandler;
 import org.jfzr.handler.GatewayHandler;
@@ -34,6 +39,7 @@ final class ServerListenerRun implements AutoCloseable {
   private SqliteWriteBatchEngine lane;
   private BuffTickScheduler buffScheduler;
   private MonsterAiScheduler aiScheduler;
+  private ScheduledExecutorService tradeExpiryScheduler;
   private LauncherApi launcher;
 
   private ServerListenerRun(ServerConfig config, GameContext context) {
@@ -81,6 +87,29 @@ final class ServerListenerRun implements AutoCloseable {
       aiScheduler = new MonsterAiScheduler(() -> MonsterAiScheduler.TargetSnapshot.NONE,
           null, this::broadcast);
       aiScheduler.start();
+    }
+    long pendingTtl = TradeTransactionService.pendingTtlSec();
+    long openTtl = TradeTransactionService.openTtlSec();
+    tradeExpiryScheduler = Executors.newSingleThreadScheduledExecutor(runnable -> {
+      Thread thread = new Thread(runnable, "trade-expiry-sweep");
+      thread.setDaemon(true);
+      return thread;
+    });
+    tradeExpiryScheduler.scheduleWithFixedDelay(
+        () -> sweepStaleTrades(pendingTtl, openTtl), 30L, 30L, TimeUnit.SECONDS);
+  }
+
+  private void sweepStaleTrades(long pendingTtl, long openTtl) {
+    try {
+      var report = TradeTransactionService.expireStaleSessions(
+          context.database(), Instant.now().getEpochSecond(), pendingTtl, openTtl);
+      if (report.sessionsRolledBack() > 0) {
+        log.info("[trade] expired stale sessions={} items={} gold={} dia={}",
+            report.sessionsRolledBack(), report.itemsReturned(),
+            report.goldReturned(), report.diaReturned());
+      }
+    } catch (Exception failure) {
+      log.warn("[trade] stale session sweep failed: {}", failure.getMessage());
     }
   }
 
@@ -153,6 +182,10 @@ final class ServerListenerRun implements AutoCloseable {
     if (buffScheduler != null) {
       buffScheduler.close();
       org.jfzr.feature.P12CombatReports.bindDefaultBuffScheduler(null);
+    }
+    if (tradeExpiryScheduler != null) {
+      tradeExpiryScheduler.shutdownNow();
+      tradeExpiryScheduler = null;
     }
   }
 

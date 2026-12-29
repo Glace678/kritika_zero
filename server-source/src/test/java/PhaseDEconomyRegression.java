@@ -3,25 +3,31 @@
 // 【线程模型与不变量】覆盖并发结算、伪造 UID、满包回滚、崩溃恢复与手续费精确守恒；不碰真实存档。
 // 【安全修改指南（供人类与轻量 AI 阅读）】新增经济规则时同步补充对应负例与守恒断言。
 
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.Statement;
+import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.economy.MailService;
 import org.jfzr.economy.MailService.AttachmentSpec;
 import org.jfzr.economy.TradeTransactionService;
+import org.jfzr.feature.P12SocialService;
 import org.jfzr.feature.Phase9Auction;
 import org.jfzr.game.MailInboxSync;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
+import org.jfzr.protocol.PacketWriter;
 import org.jfzr.session.Session;
 
 public final class PhaseDEconomyRegression {
@@ -57,6 +63,9 @@ public final class PhaseDEconomyRegression {
       testCrossPlayerMailAndFullBagRollback(db);
       testAuctionFullCategoriesAndAccounting(db);
       testAuctionExpiryViaMail(db);
+      testTradeDisconnectAutoCancel(db);
+      testTradeConcurrentInviteAntiOverwrite(db);
+      testTradeTimeoutAutoSweep(db);
     }
     System.out.println("PASS PhaseDEconomyRegression checks=" + checks);
   }
@@ -435,5 +444,145 @@ public final class PhaseDEconomyRegression {
     mail.claimDetailed(3L, carolMails.getFirst().message().id());
     check(scalar(db, "SELECT gold FROM game_character WHERE id=3") == c3 - 200L, "Carol paid winning bid");
     check(scalar(db, "SELECT stack_count FROM character_inventory WHERE character_id=3 AND item_id='Material_Ore_01'") == 2L, "Carol received won stack");
+  }
+
+  private record AssetTotals(long gold, long dia, long items) {}
+
+  private static AssetTotals snapshotAssets(Database db) throws Exception {
+    long totalGold = scalar(db, "SELECT COALESCE(SUM(gold),0) FROM game_character")
+        + scalar(db, "SELECT COALESCE(SUM(amount),0) FROM trade_escrow_currency WHERE asset='GOLD' AND state='HELD'");
+    long totalDia = scalar(db, "SELECT COALESCE(SUM(dia),0) FROM game_character")
+        + scalar(db, "SELECT COALESCE(SUM(amount),0) FROM trade_escrow_currency WHERE asset='DIA' AND state='HELD'");
+    long totalItems = scalar(db, "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory")
+        + scalar(db, "SELECT COALESCE(SUM(stack_count),0) FROM trade_escrow_items WHERE state='HELD'");
+    return new AssetTotals(totalGold, totalDia, totalItems);
+  }
+
+  private static void assertHeldEscrowEmpty(Database db, String label) throws Exception {
+    long heldGold = scalar(db, "SELECT COALESCE(SUM(amount),0) FROM trade_escrow_currency WHERE asset='GOLD' AND state='HELD'");
+    long heldDia = scalar(db, "SELECT COALESCE(SUM(amount),0) FROM trade_escrow_currency WHERE asset='DIA' AND state='HELD'");
+    long heldItems = scalar(db, "SELECT COALESCE(SUM(stack_count),0) FROM trade_escrow_items WHERE state='HELD'");
+    check(heldGold == 0L && heldDia == 0L && heldItems == 0L, label + " held escrow empty");
+  }
+
+  private static byte[] encodeWideString(String text) {
+    return new PacketWriter()
+        .u16(text.length() + 1)
+        .bytes(text.getBytes(StandardCharsets.UTF_16LE))
+        .u16(0)
+        .toByteArray();
+  }
+
+  private static void testTradeDisconnectAutoCancel(Database db) throws Exception {
+    var svc = new TradeTransactionService(db);
+    AssetTotals initial = snapshotAssets(db);
+    long aliceGold0 = gold(db, 1L);
+    long aliceDia0 = scalar(db, "SELECT dia FROM game_character WHERE id=1");
+    long bobGold0 = gold(db, 2L);
+    long bobDia0 = scalar(db, "SELECT dia FROM game_character WHERE id=2");
+    int aliceTab = (int) scalar(db, "SELECT tab FROM character_inventory WHERE character_id=1 AND item_serial=1001");
+    int aliceSlot = (int) scalar(db, "SELECT slot_index FROM character_inventory WHERE character_id=1 AND item_serial=1001");
+    int bobTab = (int) scalar(db, "SELECT tab FROM character_inventory WHERE character_id=2 AND item_serial=2001");
+    int bobSlot = (int) scalar(db, "SELECT slot_index FROM character_inventory WHERE character_id=2 AND item_serial=2001");
+
+    var open = svc.beginOpenTrade(1L, 2L, "Bob");
+    String tid = open.tradeId();
+    svc.putCurrency(1L, tid, "GOLD", 200L);
+    svc.putCurrency(1L, tid, "DIA", 50L);
+    svc.putItem(1L, tid, aliceTab, aliceSlot, 1, 1001L);
+    svc.putCurrency(2L, tid, "GOLD", 150L);
+    svc.putCurrency(2L, tid, "DIA", 40L);
+    svc.putItem(2L, tid, bobTab, bobSlot, 1, 2001L);
+    check(initial.equals(snapshotAssets(db)), "disconnect scenario conserved while held");
+
+    P12SocialService.onCharacterDisconnect(db, 1L);
+    check("ROLLED_BACK".equals(svc.getSession(tid).status()), "disconnect rolled back trade");
+    assertHeldEscrowEmpty(db, "disconnect");
+    check(initial.equals(snapshotAssets(db)), "disconnect scenario conserved after rollback");
+    check(gold(db, 1L) == aliceGold0 && scalar(db, "SELECT dia FROM game_character WHERE id=1") == aliceDia0,
+        "Alice currency restored on disconnect");
+    check(gold(db, 2L) == bobGold0 && scalar(db, "SELECT dia FROM game_character WHERE id=2") == bobDia0,
+        "Bob currency restored on disconnect");
+    check(scalar(db, "SELECT character_id FROM character_inventory WHERE item_serial=1001") == 1L,
+        "Alice item 1001 restored on disconnect");
+    check(scalar(db, "SELECT character_id FROM character_inventory WHERE item_serial=2001") == 2L,
+        "Bob item 2001 restored on disconnect");
+
+    P12SocialService.onCharacterDisconnect(db, 1L);
+    check(initial.equals(snapshotAssets(db)), "repeated disconnect idempotent");
+
+    var aliceRetry = svc.beginTrade(1L, "Carol");
+    svc.cancelTrade(1L, aliceRetry.tradeId());
+    var bobRetry = svc.beginTrade(2L, "Carol");
+    svc.cancelTrade(2L, bobRetry.tradeId());
+    check(svc.getActiveTradeForCharacter(1L) == null && svc.getActiveTradeForCharacter(2L) == null,
+        "both parties unblocked for new trade after disconnect");
+  }
+
+  private static void testTradeConcurrentInviteAntiOverwrite(Database db) throws Exception {
+    var dao = new P12WaveStateDao(db);
+    var svc = new TradeTransactionService(db);
+    byte[] targetBob = encodeWideString("Bob");
+
+    var aliceRes = new HashMap<String, Object>();
+    P12SocialService.delegateLiveTrade(dao, 1, "Alice", P12SocialService.OP_TRADE_BEGIN, targetBob, aliceRes);
+    check(!Integer.valueOf(1).equals(aliceRes.get("Result")) && "Bob".equals(aliceRes.get("Target")),
+        "Alice invite to Bob accepted");
+    var aliceInvite = svc.findPendingInviteForTarget("Bob");
+    check(aliceInvite != null && aliceInvite.initiatorId() == 1L && "PENDING".equals(aliceInvite.status()),
+        "Alice pending invite stored in DB");
+
+    var carolRes = new HashMap<String, Object>();
+    P12SocialService.delegateLiveTrade(dao, 3, "Carol", P12SocialService.OP_TRADE_BEGIN, targetBob, carolRes);
+    check(Integer.valueOf(1).equals(carolRes.get("Result")), "Carol concurrent invite to Bob rejected");
+    check(scalar(db, "SELECT count(*) FROM trade_sessions WHERE target_name='Bob' AND status='PENDING'") == 1L,
+        "no orphaned or duplicate pending invite for Bob");
+    check(svc.getActiveTradeForCharacter(3L) == null, "Carol has no orphaned pending session");
+
+    var bobRes = new HashMap<String, Object>();
+    byte[] acceptBody = new PacketWriter().u32(0).toByteArray();
+    P12SocialService.delegateLiveTrade(dao, 2, "Bob", P12SocialService.OP_TRADE_ANSWER, acceptBody, bobRes);
+    check(!Integer.valueOf(1).equals(bobRes.get("Result")), "Bob accepted Alice invite");
+    var opened = svc.getSession(aliceInvite.tradeId());
+    check("OPEN".equals(opened.status()) && opened.initiatorId() == 1L && opened.partnerId() == 2L,
+        "Bob opened exact trade with Alice");
+    svc.cancelTrade(2L, opened.tradeId());
+  }
+
+  private static void testTradeTimeoutAutoSweep(Database db) throws Exception {
+    exec(db, "INSERT INTO game_character(id,name,gold,dia,level) VALUES (4,'Dave',5000,1000,60)");
+    var svc = new TradeTransactionService(db);
+    AssetTotals initial = snapshotAssets(db);
+    long now = Instant.now().getEpochSecond();
+
+    var stalePending = svc.beginTrade(3L, "Dave");
+    var staleOpen = svc.beginOpenTrade(1L, 2L, "Bob");
+    int aliceTab = (int) scalar(db, "SELECT tab FROM character_inventory WHERE character_id=1 AND item_serial=1001");
+    int aliceSlot = (int) scalar(db, "SELECT slot_index FROM character_inventory WHERE character_id=1 AND item_serial=1001");
+    svc.putCurrency(1L, staleOpen.tradeId(), "GOLD", 300L);
+    svc.putCurrency(1L, staleOpen.tradeId(), "DIA", 60L);
+    svc.putItem(1L, staleOpen.tradeId(), aliceTab, aliceSlot, 1, 1001L);
+    var freshPending = svc.beginTrade(4L, "Eve");
+
+    exec(db, "UPDATE trade_sessions SET updated_at=" + (now - 120L)
+        + " WHERE trade_id='" + stalePending.tradeId() + "'");
+    exec(db, "UPDATE trade_sessions SET updated_at=" + (now - 400L)
+        + " WHERE trade_id='" + staleOpen.tradeId() + "'");
+    check(initial.equals(snapshotAssets(db)), "timeout scenario conserved while held");
+
+    var report = TradeTransactionService.expireStaleSessions(db, now, 60L, 300L);
+    check(report.sessionsRolledBack() == 2 && report.itemsReturned() == 1
+        && report.goldReturned() == 300L && report.diaReturned() == 60L, "expired 2 stale sessions");
+    check("ROLLED_BACK".equals(svc.getSession(stalePending.tradeId()).status()), "stale PENDING rolled back");
+    check("ROLLED_BACK".equals(svc.getSession(staleOpen.tradeId()).status()), "stale OPEN rolled back");
+    check("PENDING".equals(svc.getSession(freshPending.tradeId()).status()), "unexpired session untouched");
+    assertHeldEscrowEmpty(db, "timeout sweep");
+    check(initial.equals(snapshotAssets(db)), "timeout scenario conserved after sweep");
+    check(scalar(db, "SELECT character_id FROM character_inventory WHERE item_serial=1001") == 1L,
+        "item 1001 restored on timeout sweep");
+
+    var second = TradeTransactionService.expireStaleSessions(db, now, 60L, 300L);
+    check(second.sessionsRolledBack() == 0, "timeout sweep idempotent");
+    svc.cancelTrade(4L, freshPending.tradeId());
   }
 }
