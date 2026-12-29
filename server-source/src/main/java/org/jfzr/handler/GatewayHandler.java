@@ -78,6 +78,10 @@ public final class GatewayHandler implements StageHandler.RawObserver, StageHand
 
   @Override
   public void onPacket(Session clientSession, Packet packet) {
+    if (clientSession.isRevoked()) {
+      closeChannelQuietly(clientSession);
+      return;
+    }
     try (GameBatch.Scope scope = GameBatch.forSession(this.ctx, clientSession)) {
       this.handlePacket(clientSession, packet);
     }
@@ -129,6 +133,7 @@ public final class GatewayHandler implements StageHandler.RawObserver, StageHand
             remoteIp,
             activeBan.get("id"),
             activeBan.get("reason"));
+        clientSession.revoke();
         closeChannelQuietly(clientSession);
         return;
       }
@@ -266,7 +271,8 @@ public final class GatewayHandler implements StageHandler.RawObserver, StageHand
     if (clientSession == null || clientSession.channel() == null) {
       return "";
     }
-    if (clientSession.channel().remoteAddress() instanceof InetSocketAddress isa) {
+    if (clientSession.channel().remoteAddress() instanceof InetSocketAddress isa
+        && isa.getAddress() != null) {
       return isa.getAddress().getHostAddress();
     }
     return "";

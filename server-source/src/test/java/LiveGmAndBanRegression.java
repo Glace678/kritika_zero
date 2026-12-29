@@ -1,4 +1,6 @@
+import io.netty.buffer.ByteBuf;
 import io.netty.channel.embedded.EmbeddedChannel;
+import java.lang.reflect.Constructor;
 import java.net.*;
 import java.net.http.*;
 import java.nio.charset.StandardCharsets;
@@ -6,10 +8,18 @@ import java.nio.file.*;
 import java.util.*;
 import java.util.concurrent.*;
 import org.jfzr.admin.*;
+import org.jfzr.balance.SoloBalance;
+import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 import org.jfzr.economy.MailService;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.fairplay.*;
+import org.jfzr.game.GameContext;
+import org.jfzr.handler.GameHandler;
+import org.jfzr.handler.GatewayHandler;
+import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketReader;
+import org.jfzr.protocol.PacketWriter;
 import org.jfzr.session.Session;
 import org.jfzr.session.SessionManager;
 import org.jfzr.session.Stage;
@@ -122,6 +132,7 @@ public final class LiveGmAndBanRegression {
         verifyConcurrentEnforceDecision(db, sessions);
         verifyEnforceDecisionRollbackAndSingleObservation(db, sessions);
         verifyBanDimensionsNormalizationAndFailClosed(dir);
+        verifyGatewayAndRoleSelectionBanRevocation(dir);
         verifyCrossRoomRiskRegistryAndEpoch(db, sessions, dir);
         verifyInGameGmAuthBoundaryAndAuditFlood(db, sessions, adminClient, base, aCookie, csrf);
         verifySaveBackup(adminClient, base, aCookie, csrf);
@@ -1182,6 +1193,80 @@ public final class LiveGmAndBanRegression {
               && FairPlayBanStore.isBanned(isolatedDb, "LEGACYHERO02", 0L, "")
               && FairPlayBanStore.isBanned(isolatedDb, "LegacyHero02", 0L, ""),
           "legacy mixed-case account row matched case-insensitively");
+
+      // Case 2b: IP dual-stack normalization (IPv4 <-> IPv4-mapped IPv6, brackets, zone ID, kickMatching)
+      long ipv4BanId;
+      long mappedBanId;
+      long ipv6BanId;
+      try (var conn = isolatedDb.open()) {
+        ipv4BanId = FairPlayBanStore.ban(conn, "IP", "192.168.1.50", 3600, "ipv4_ban", "gm");
+        ok(ipv4BanId > 0, "IPv4 ban persisted");
+        mappedBanId =
+            FairPlayBanStore.ban(conn, "IP", "::ffff:192.168.1.51", 3600, "mapped_ban", "gm");
+        ok(mappedBanId > 0, "IPv4-mapped IPv6 ban persisted");
+        var storedMapped =
+            AdminSupport.rows(
+                conn, "SELECT target_value FROM p9_fairplay_bans WHERE id=?", mappedBanId);
+        ok(
+            !storedMapped.isEmpty() && "192.168.1.51".equals(storedMapped.getFirst().get("target_value")),
+            "IPv4-mapped IPv6 ban normalized to plain IPv4 on write");
+        ipv6BanId =
+            FairPlayBanStore.ban(conn, "IP", "[2001:DB8::1%eth0]", 3600, "ipv6_ban", "gm");
+        var storedIpv6 =
+            AdminSupport.rows(
+                conn, "SELECT target_value FROM p9_fairplay_bans WHERE id=?", ipv6BanId);
+        ok(
+            !storedIpv6.isEmpty() && "2001:db8::1".equals(storedIpv6.getFirst().get("target_value")),
+            "native IPv6 normalized to lowercase without brackets/zone");
+        // Direct-insert legacy ::FFFF: row
+        AdminSupport.update(
+            conn,
+            "INSERT INTO p9_fairplay_bans(created_at,expires_at,target_type,target_value,reason,actor,active)"
+                + " VALUES(?,0,'IP','::FFFF:192.168.1.52','legacy_mapped_ban','gm',1)",
+            AdminSupport.now());
+      }
+      Map<String, Object> hitIpv4 = FairPlayBanStore.activeBan(isolatedDb, "", 0L, "192.168.1.50");
+      Map<String, Object> hitMappedLower =
+          FairPlayBanStore.activeBan(isolatedDb, "", 0L, "::ffff:192.168.1.50");
+      Map<String, Object> hitMappedUpper =
+          FairPlayBanStore.activeBan(isolatedDb, "", 0L, "::FFFF:192.168.1.50");
+      Map<String, Object> hitMappedBracketZone =
+          FairPlayBanStore.activeBan(isolatedDb, "", 0L, "[::ffff:192.168.1.50%0]");
+      ok(
+          hitIpv4 != null
+              && hitMappedLower != null
+              && hitMappedUpper != null
+              && hitMappedBracketZone != null
+              && ((Number) hitIpv4.get("id")).longValue() == ipv4BanId
+              && ((Number) hitMappedLower.get("id")).longValue() == ipv4BanId
+              && ((Number) hitMappedUpper.get("id")).longValue() == ipv4BanId
+              && ((Number) hitMappedBracketZone.get("id")).longValue() == ipv4BanId,
+          "IPv4 ban hits identically for 192.168.1.50, ::ffff:, ::FFFF:, and bracket+zone forms");
+
+      Map<String, Object> hitReverse =
+          FairPlayBanStore.activeBan(isolatedDb, "", 0L, "192.168.1.51");
+      ok(
+          hitReverse != null && ((Number) hitReverse.get("id")).longValue() == mappedBanId,
+          "banning ::ffff:192.168.1.51 matches query for 192.168.1.51");
+
+      ok(
+          FairPlayBanStore.activeBan(isolatedDb, "", 0L, "192.168.1.52") != null
+              && FairPlayBanStore.activeBan(isolatedDb, "", 0L, "::ffff:192.168.1.52") != null,
+          "legacy ::FFFF: IP row matched by both IPv4 and mapped IPv6 queries");
+
+      Map<String, Object> hitIpv6 =
+          FairPlayBanStore.activeBan(isolatedDb, "", 0L, "[2001:DB8::1]");
+      ok(
+          hitIpv6 != null && ((Number) hitIpv6.get("id")).longValue() == ipv6BanId,
+          "native IPv6 ban matched without stripping valid prefix");
+
+      ok(
+          FairPlayBanStore.activeBan(isolatedDb, "", 0L, "   ") == null
+              && FairPlayBanStore.activeBan(isolatedDb, "", 0L, "[]") == null
+              && FairPlayBanStore.activeBan(isolatedDb, "", 0L, "%eth0") == null,
+          "blank/empty normalized IP does not match any ban");
+
+      verifyIpKickMatchingDualStack();
     } finally {
       isolatedDb.close();
     }
@@ -1211,6 +1296,205 @@ public final class LiveGmAndBanRegression {
         System.setProperty("jfzr.p9.banCheckFailClosed", prevProp);
       }
     }
+  }
+
+  private static EmbeddedChannel channelWithRemote(SocketAddress remote) {
+    return new EmbeddedChannel() {
+      @Override
+      protected SocketAddress remoteAddress0() {
+        return remote;
+      }
+    };
+  }
+
+  private static void verifyIpKickMatchingDualStack() throws Exception {
+    SessionManager sm = new SessionManager();
+    EmbeddedChannel chIpv4 =
+        channelWithRemote(
+            new InetSocketAddress(InetAddress.getByAddress(new byte[] {(byte) 192, (byte) 168, 1, 50}), 40001));
+    EmbeddedChannel chMapped =
+        channelWithRemote(InetSocketAddress.createUnresolved("::FFFF:192.168.1.60", 40002));
+    try {
+      Session sIpv4 = new Session("ip-kick-1", chIpv4, Stage.GAME);
+      Session sMapped = new Session("ip-kick-2", chMapped, Stage.GAME);
+      sm.add(sIpv4);
+      sm.add(sMapped);
+
+      int kicked1 = FairPlayBanStore.kickMatching(sm, "IP", "::ffff:192.168.1.50");
+      ok(kicked1 == 1 && sIpv4.isRevoked() && !chIpv4.isOpen(),
+          "kickMatching(::ffff:192.168.1.50) kicks IPv4 session");
+      ok(!sMapped.isRevoked() && chMapped.isOpen(), "other IP session unaffected");
+
+      int kicked2 = FairPlayBanStore.kickMatching(sm, "IP", "192.168.1.60");
+      ok(kicked2 == 1 && sMapped.isRevoked() && !chMapped.isOpen(),
+          "kickMatching(192.168.1.60) kicks IPv4-mapped IPv6 session");
+    } finally {
+      chIpv4.finishAndReleaseAll();
+      chMapped.finishAndReleaseAll();
+    }
+  }
+
+  private static void verifyGatewayAndRoleSelectionBanRevocation(Path dir) throws Exception {
+    Path dbPath = dir.resolve("ban-revoke-handler.db");
+    ServerConfig config =
+        new ServerConfig(
+            "127.0.0.1", 23333, 23332, 23331,
+            dbPath.toString(), dir.toString(), ServerConfig.FrameMode.FRAMED, 4096,
+            "TestWorld", "COMFORTABLE", "127.0.0.1", "INFO",
+            false, 65389, false, false, "13", false, 6, 8, 30, 15, false, "",
+            SoloBalance.VANILLA);
+    Database handlerDb = new Database(dbPath.toString(), SoloBalance.VANILLA);
+    GameContext ctx = null;
+    try {
+      handlerDb.applySchema();
+      String pwHash = GatewayHandler.hashSaltedPassword("TestPass#2026");
+      try (var conn = handlerDb.open(); var stmt = conn.createStatement()) {
+        stmt.execute("CREATE TABLE IF NOT EXISTS login_channel(number INTEGER, id TEXT PRIMARY KEY, title TEXT, enabled INTEGER, capacity INTEGER, min_pvp_point INTEGER, max_pvp_point INTEGER, property_id TEXT, crowded_low INTEGER, crowded_high INTEGER)");
+        stmt.execute("CREATE TABLE IF NOT EXISTS login_protocol_config(key TEXT PRIMARY KEY, value TEXT NOT NULL, evidence TEXT NOT NULL)");
+        stmt.execute("CREATE TABLE IF NOT EXISTS account_login_profile(account_id INTEGER PRIMARY KEY, premium_slots INTEGER NOT NULL DEFAULT 0, kirenos_spent_fatigue INTEGER NOT NULL DEFAULT 0, is_returnee INTEGER NOT NULL DEFAULT 0, return_expiration TEXT, returnee_grade INTEGER NOT NULL DEFAULT 0, yesterday_fatigue_used INTEGER NOT NULL DEFAULT 0, return_attend_count INTEGER NOT NULL DEFAULT 0, returnee_fatigue_seed_grade INTEGER NOT NULL DEFAULT 0, leave_days INTEGER NOT NULL DEFAULT 0)");
+        stmt.execute("CREATE TABLE IF NOT EXISTS account_item_package_fever(account_id INTEGER NOT NULL, package_id INTEGER NOT NULL, point INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(account_id,package_id))");
+        stmt.execute("INSERT OR IGNORE INTO login_channel VALUES(1,'local-game','LocalGame',1,1000,0,0,'prop',100,800)");
+        stmt.execute("INSERT OR IGNORE INTO login_protocol_config VALUES('default.channel.id','local-game','test'),('world.id','local-world','test'),('payments.url','','test'),('portal.id','','test'),('gateway.channel.id','local-login','test'),('period.event.elapsed.day','0','test')");
+        AdminSupport.update(
+            conn,
+            "INSERT INTO account(id,login,password_hash,publisher) VALUES(101,'banned_gw',?,'tencent')",
+            pwHash);
+        AdminSupport.update(
+            conn,
+            "INSERT INTO account(id,login,password_hash,publisher) VALUES(102,'char_ban_acct',?,'tencent')",
+            pwHash);
+        AdminSupport.update(
+            conn,
+            "INSERT INTO game_character(id,account_id,slot_index,name,level,class_id,exp,gold) "
+                + "VALUES(501,102,0,'BannedHero',20,1,0,100)");
+        FairPlayBanStore.ban(conn, "ACCOUNT", "banned_gw", 3600, "gw_ban", "gm");
+        FairPlayBanStore.ban(conn, "CHARACTER", "501", 3600, "char_ban", "gm");
+      }
+
+      Constructor<GameContext> ctor =
+          GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
+      ctor.setAccessible(true);
+      ctx = ctor.newInstance(config, handlerDb);
+
+      // 1) GatewayHandler: banned account logon revokes session immediately and blocks follow-up packets
+      GatewayHandler gatewayHandler = new GatewayHandler(ctx);
+      EmbeddedChannel gwCh = new EmbeddedChannel();
+      try {
+        Session gwSession = new Session("gw-ban-1", gwCh, Stage.GATEWAY);
+        gatewayHandler.onPacket(gwSession, buildLogonPacket("banned_gw", "TestPass#2026"));
+        ok(gwSession.isRevoked(), "GatewayHandler sets session revoked immediately on activeBan");
+        ok(!gwCh.isOpen(), "GatewayHandler closes channel on activeBan");
+        drainOutbound(gwCh);
+
+        // Follow-up pipelined business packet on same revoked session must not enter business routing
+        gatewayHandler.onPacket(gwSession, new Packet(63239, new byte[0]));
+        ok(
+            drainOutbound(gwCh) == 0 && !gwSession.accountOptionSent(),
+            "GatewayHandler drops follow-up packet on revoked session");
+      } finally {
+        gwCh.finishAndReleaseAll();
+      }
+
+      // 2) RoleSelection (via GameHandler): banned character selection revokes session and blocks follow-up
+      GameHandler gameHandler = new GameHandler(ctx);
+      EmbeddedChannel gameCh = new EmbeddedChannel();
+      try {
+        Session gameSession = new Session("game-ban-1", gameCh, Stage.GAME);
+        ctx.sessions().add(gameSession);
+        gameHandler.onPacket(gameSession, issueSwitchPacket(ctx, "char_ban_acct"));
+        ok(!gameSession.isRevoked() && gameCh.isOpen(), "unbanned account enters game stage");
+        drainOutbound(gameCh);
+
+        gameHandler.onPacket(gameSession, buildSelectPlayerPacket("BannedHero"));
+        ok(gameSession.isRevoked(), "RoleSelection sets session revoked immediately on character ban");
+        ok(gameSession.characterId() <= 0, "banned character was not selected");
+        ok(!gameCh.isOpen(), "RoleSelection closes channel on character ban");
+        drainOutbound(gameCh);
+
+        // Follow-up pipelined packet on same revoked session must not enter business routing
+        gameHandler.onPacket(gameSession, new Packet(43611, new byte[0]));
+        ok(drainOutbound(gameCh) == 0, "GameHandler drops follow-up packet on revoked session");
+        ctx.sessions().remove(gameSession);
+      } finally {
+        gameCh.finishAndReleaseAll();
+      }
+    } finally {
+      if (ctx != null) {
+        ctx.close();
+      } else {
+        handlerDb.close();
+      }
+    }
+  }
+
+  private static Packet buildLogonPacket(String account, String password) {
+    PacketWriter w = new PacketWriter();
+    writeWide(w, account);
+    writeWide(w, "");
+    writeNarrow(w, password);
+    w.u8(0);
+    w.u8(0);
+    writeNarrow(w, "");
+    return new Packet(28971, w.toByteArray());
+  }
+
+  private static Packet buildSelectPlayerPacket(String characterName) {
+    PacketWriter w = new PacketWriter();
+    writeWide(w, characterName);
+    return new Packet(36015, w.toByteArray());
+  }
+
+  private static Packet issueSwitchPacket(GameContext ctx, String account) {
+    EmbeddedChannel gwCh = new EmbeddedChannel();
+    try {
+      Session gwSession = new Session("gw-switch-" + account, gwCh, Stage.GATEWAY);
+      gwSession.account(account);
+      Packet allow = ctx.loginFrames().allowSwitchChannel(gwSession);
+      PacketReader reader = new PacketReader(allow.body());
+      reader.u32();
+      String channelId = readWide(reader);
+      String accountId = readWide(reader);
+      String sessionKey = readWide(reader);
+      PacketWriter writer = new PacketWriter();
+      writeWide(writer, channelId);
+      writeWide(writer, accountId);
+      writeWide(writer, sessionKey);
+      return new Packet(46725, writer.toByteArray());
+    } finally {
+      gwCh.finishAndReleaseAll();
+    }
+  }
+
+  private static String readWide(PacketReader reader) {
+    int count = reader.u16();
+    byte[] raw = reader.bytes(count * 2);
+    return new String(raw, 0, raw.length - 2, StandardCharsets.UTF_16LE);
+  }
+
+  private static void writeWide(PacketWriter writer, String text) {
+    byte[] utf16 = text.getBytes(StandardCharsets.UTF_16LE);
+    writer.u16(text.length() + 1);
+    writer.bytes(utf16);
+    writer.u16(0);
+  }
+
+  private static void writeNarrow(PacketWriter writer, String text) {
+    byte[] bytes = text.getBytes(StandardCharsets.ISO_8859_1);
+    writer.u16(bytes.length + 1);
+    writer.bytes(bytes);
+    writer.u8(0);
+  }
+
+  private static int drainOutbound(EmbeddedChannel channel) {
+    channel.runPendingTasks();
+    int count = 0;
+    for (Object msg = channel.readOutbound(); msg != null; msg = channel.readOutbound()) {
+      if (msg instanceof ByteBuf buf) {
+        buf.release();
+      }
+      count++;
+    }
+    return count;
   }
 
   private static void verifyCrossRoomRiskRegistryAndEpoch(
