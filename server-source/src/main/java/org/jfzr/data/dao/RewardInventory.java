@@ -102,6 +102,15 @@ public final class RewardInventory {
   }
 
   public static long totalCount(Connection connection, long owner, String item) throws Exception {
+    long bagTotal = bagTotalCount(connection, owner, item);
+    if (!tableExists(connection, "p8_bank_item")) {
+      return bagTotal;
+    }
+    return Math.addExact(bagTotal, personalBankCount(connection, owner, item));
+  }
+
+  private static long bagTotalCount(Connection connection, long owner, String item)
+      throws Exception {
     try (PreparedStatement findCharacterInventory =
         connection.prepareStatement(
             "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE character_id=? AND item_id=?")) {
@@ -110,6 +119,31 @@ public final class RewardInventory {
       try (ResultSet currentRows = findCharacterInventory.executeQuery()) {
         currentRows.next();
         return currentRows.getLong(1);
+      }
+    }
+  }
+
+  private static long personalBankCount(Connection connection, long owner, String item)
+      throws Exception {
+    try (PreparedStatement findPersonalBank =
+        connection.prepareStatement(
+            "SELECT COALESCE(SUM(stack_count),0) FROM p8_bank_item WHERE owner_id=? AND category=0 AND item_id=?")) {
+      findPersonalBank.setLong(1, owner);
+      findPersonalBank.setString(2, item);
+      try (ResultSet currentRows = findPersonalBank.executeQuery()) {
+        currentRows.next();
+        return currentRows.getLong(1);
+      }
+    }
+  }
+
+  private static boolean tableExists(Connection connection, String tableName) throws Exception {
+    try (PreparedStatement findTable =
+        connection.prepareStatement(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1")) {
+      findTable.setString(1, tableName);
+      try (ResultSet currentRows = findTable.executeQuery()) {
+        return currentRows.next();
       }
     }
   }

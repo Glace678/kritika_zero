@@ -23,6 +23,7 @@ import static org.jfzr.economy.BankItemTransfers.requireAffected;
 import static org.jfzr.economy.BankItemTransfers.requireBankableItem;
 import static org.jfzr.economy.BankItemTransfers.requireBankablePity;
 import static org.jfzr.economy.BankItemTransfers.requireSharedBankable;
+import static org.jfzr.economy.BankItemTransfers.requireWithdrawWithinPossessionLimit;
 import static org.jfzr.economy.BankItemTransfers.swapBankSlots;
 import static org.jfzr.economy.BankLedgerRows.compactSlot;
 import static org.jfzr.economy.BankLedgerRows.ensureSchema;
@@ -233,6 +234,7 @@ public final class BankService {
             throw new IllegalArgumentException("Bank item unavailable");
           }
           validateWithdrawDestination(connection, characterId, src.itemRowId(), toTab, toSlot);
+          requireWithdrawWithinPossessionLimit(connection, characterId, src, count);
 
           DepositSource destExisting =
               readDestinationBag(connection, characterId, toTab, toSlot);

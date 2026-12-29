@@ -26,6 +26,7 @@ public final class MonsterLootLifecycleRegression {
       verifyPurgeRunIsolation(tempDir.resolve("case2_purge_run.db"));
       verifyPurgeCharacterIsolation(tempDir.resolve("case3_purge_char.db"));
       verifyLegacyMigrationAndStalePurge(tempDir.resolve("case4_migration_stale.db"));
+      verifyPersonalBankPossessionLimitBlocksGroundClaim(tempDir.resolve("case5_bank_limit.db"));
       System.out.println("PASS: MonsterLootLifecycleRegression all checks passed");
     } finally {
       NpcClassifier.bindDatabase(null);
@@ -171,6 +172,37 @@ public final class MonsterLootLifecycleRegression {
       check(scalar(db, "SELECT count(*) FROM monster_ground_status") == 0,
           "expired & orphaned statuses must be purged");
       System.out.println("  [OK] Case 4: legacy migration backfill & stale character purge");
+    }
+  }
+
+  private static void verifyPersonalBankPossessionLimitBlocksGroundClaim(Path dbPath)
+      throws Exception {
+    try (var db = new Database(dbPath.toString())) {
+      seedRuntimeSchema(db);
+      exec(db,
+          "INSERT INTO game_character VALUES(11, 100)",
+          "INSERT INTO ItemInfo VALUES(2,'UniqueRelic',1,1,'EPIC','BAG',100)",
+          "CREATE TABLE p8_bank_item(id INTEGER PRIMARY KEY AUTOINCREMENT,owner_id INTEGER NOT NULL,"
+              + "category INTEGER NOT NULL,page INTEGER NOT NULL,slot INTEGER NOT NULL,"
+              + "item_row_id INTEGER NOT NULL,item_id TEXT NOT NULL,stack_count INTEGER NOT NULL)",
+          "INSERT INTO p8_bank_item(owner_id,category,page,slot,item_row_id,item_id,stack_count)"
+              + " VALUES(11,0,0,0,2,'UniqueRelic',1)");
+
+      var dropItem = new MonsterLootDao.Item("UniqueRelic", 1, 0L, "EPIC", Map.of(), 0);
+      var drops = persistSampleRun(db, 11L, "run-limit", "sec1", 105, dropItem);
+      var dao = new MonsterLootDao(db, new Random(7));
+      var claim = dao.claim(11L, "run-limit", "sec1", drops.get(0).serial());
+      check(claim.result() == 3 && !claim.replay() && claim.changes().isEmpty(),
+          "ground claim exceeding MaxPossessionLimit via personal bank must return result=3, got "
+              + claim.result());
+      check(scalar(db, "SELECT count(*) FROM monster_ground_loot WHERE id=" + drops.get(0).id()
+          + " AND state='GROUND'") == 1, "rejected ground drop must remain in GROUND state");
+      check(scalar(db, "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory"
+          + " WHERE character_id=11 AND item_id='UniqueRelic'") == 0,
+          "rejected ground claim must not insert into character_inventory");
+      check(scalar(db, "SELECT gold FROM game_character WHERE id=11") == 100L,
+          "rejected ground claim must not mutate gold");
+      System.out.println("  [OK] Case 5: personal bank stock blocks ground loot claim via MaxPossessionLimit");
     }
   }
 
