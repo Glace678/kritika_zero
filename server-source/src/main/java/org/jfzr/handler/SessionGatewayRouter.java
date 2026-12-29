@@ -340,6 +340,7 @@ final class SessionGatewayRouter {
       persistVillageOnExit(game, session);
       game.partyService.onDisconnect(session);
       P12SocialService.onCharacterDisconnect(game.ctx.database(), session.characterId());
+      game.cleanupOnlineModesOnDisconnect(session);
       org.jfzr.game.MonsterLootSync.purgeRunIfChanged(
           game.ctx, session.characterId(), session.dungeonRunId(), null);
     }
