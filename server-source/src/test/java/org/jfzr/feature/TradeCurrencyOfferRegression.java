@@ -5,11 +5,20 @@
  */
 package org.jfzr.feature;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.Statement;
+import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.util.HashMap;
+import java.util.Map;
+import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.economy.TradeModels;
 import org.jfzr.economy.TradeTransactionService;
 import org.jfzr.protocol.PacketWriter;
 
@@ -17,6 +26,38 @@ public final class TradeCurrencyOfferRegression {
   private TradeCurrencyOfferRegression() {}
 
   private record Balance(long gold, long dia, long heldGold, long heldDia, long version) {}
+
+  private static final class MutableClock extends Clock {
+    private long millis;
+
+    MutableClock(long startMillis) {
+      this.millis = startMillis;
+    }
+
+    void advanceMillis(long delta) {
+      this.millis += delta;
+    }
+
+    @Override
+    public ZoneId getZone() {
+      return ZoneOffset.UTC;
+    }
+
+    @Override
+    public Clock withZone(ZoneId zone) {
+      return this;
+    }
+
+    @Override
+    public Instant instant() {
+      return Instant.ofEpochMilli(millis);
+    }
+
+    @Override
+    public long millis() {
+      return millis;
+    }
+  }
 
   private static Balance read(Database db, String tradeId) throws Exception {
     String sql = "SELECT c.gold, c.dia, t.version,"
@@ -36,13 +77,27 @@ public final class TradeCurrencyOfferRegression {
     }
   }
 
-  private static boolean offer(P12WaveStateDao dao, int gold, int dia) throws Exception {
+  private static long scalar(Database db, String sql) throws Exception {
+    try (Connection conn = db.open(); Statement st = conn.createStatement();
+        var rs = st.executeQuery(sql)) {
+      return rs.next() ? rs.getLong(1) : -1L;
+    }
+  }
+
+  private static boolean offer(P12WaveStateDao dao, int charId, String name, int gold, int dia) {
     int op = P12SocialService.OP_TRADE_PUT_GOLD;
     byte[] fields = new PacketWriter().u32(gold).u32(dia).toByteArray();
     var result = new HashMap<String, Object>();
-    P12SocialService.delegateLiveTrade(dao, 1, "Alice", op, fields, result);
+    P12SocialService.delegateLiveTrade(dao, charId, name, op, fields, result);
     return result.get("Gold") instanceof Number value && value.intValue() == gold
         && result.get("Dia") instanceof Number gems && gems.intValue() == dia;
+  }
+
+  private static Map<String, Object> sendLive(
+      P12WaveStateDao dao, int charId, String name, int opcode, byte[] body) {
+    var result = new HashMap<String, Object>();
+    P12SocialService.delegateLiveTrade(dao, charId, name, opcode, body, result);
+    return result;
   }
 
   private static void execute(Database db, String sql) throws Exception {
@@ -57,21 +112,39 @@ public final class TradeCurrencyOfferRegression {
     }
   }
 
+  @FunctionalInterface
+  private interface ThrowingRunnable {
+    void run() throws Exception;
+  }
+
+  private static <T extends Throwable> void expectThrows(
+      Class<T> type, ThrowingRunnable action, String reason) {
+    try {
+      action.run();
+    } catch (Throwable caught) {
+      if (type.isInstance(caught)) {
+        return;
+      }
+      throw new AssertionError(reason + " (unexpected " + caught + ")", caught);
+    }
+    throw new AssertionError("expected " + type.getSimpleName() + ": " + reason);
+  }
+
   public static void run(Database db) throws Exception {
     var service = new TradeTransactionService(db);
     String id = service.beginOpenTrade(1, 2, "Bob").tradeId();
     var dao = new P12WaveStateDao(db);
-    check(offer(dao, 120, 80), "initial own two-currency edit");
+    check(offer(dao, 1, "Alice", 120, 80), "initial own two-currency edit");
     Balance before = read(db, id);
     check(before.gold == 4880 && before.dia == 920 && before.heldGold == 120 && before.heldDia == 80,
         "initial offer balances: " + before);
     execute(db, "CREATE TRIGGER cp_test_dia BEFORE UPDATE ON trade_escrow_currency WHEN NEW.asset='DIA'"
         + " BEGIN SELECT RAISE(ABORT, 'temporary fixture write failure'); END");
-    check(!offer(dao, 150, 90), "failed second write reported as success");
+    check(!offer(dao, 1, "Alice", 150, 90), "failed second write reported as success");
     Balance after = read(db, id);
     check(before.equals(after), "half-published offer: before=" + before + " after=" + after);
     execute(db, "DROP TRIGGER cp_test_dia");
-    check(offer(dao, 150, 90), "retry failed");
+    check(offer(dao, 1, "Alice", 150, 90), "retry failed");
     Balance retry = read(db, id);
     check(retry.gold == 4850 && retry.dia == 910 && retry.heldGold == 150 && retry.heldDia == 90,
         "retry reserved more than the offer: " + retry);
@@ -79,5 +152,128 @@ public final class TradeCurrencyOfferRegression {
     Balance end = read(db, id);
     check(end.gold == 5000 && end.dia == 1000, "cancel did not restore both assets: " + end);
     System.out.println("two-currency offer rollback/retry/cancel: " + before + " -> " + after + " -> " + retry);
+
+    verifyProbe3CooldownBlocksBaitAndSwitch(db);
+    verifyVersionedOptimisticLock(db);
+    verifySocialServiceRoutingAndCooldown(db);
+    verifyLegacySchemaMigration();
+  }
+
+  private static void verifyProbe3CooldownBlocksBaitAndSwitch(Database db) throws Exception {
+    var clock = new MutableClock(1_700_000_000_000L);
+    var svc = new TradeTransactionService(db, clock, TradeTransactionService.DEFAULT_CONFIRM_COOLDOWN_MS);
+    String tradeId = svc.beginOpenTrade(1L, 2L, "Bob").tradeId();
+    svc.putCurrency(1L, tradeId, "GOLD", 4000L);
+    svc.putItem(2L, tradeId, 0, 0, 1, 2001L);
+    clock.advanceMillis(100L);
+    svc.putCurrency(1L, tradeId, "GOLD", 0L);
+    check(svc.getSession(tradeId).offerUpdatedMs() == 1_700_000_000_100L, "offer_updated_ms updated");
+    clock.advanceMillis(200L);
+    expectThrows(IllegalStateException.class, () -> svc.firstConfirm(2L, tradeId),
+        "PROBE 3: firstConfirm during cooldown must reject");
+    check("OPEN".equals(svc.getSession(tradeId).status()), "session remains OPEN after cooldown reject");
+    expectThrows(IllegalArgumentException.class, () -> svc.secondConfirmAndSettle(1L, tradeId),
+        "PROBE 3: secondConfirmAndSettle rejected while OPEN");
+    assertGoldDiaConserved(db, tradeId, 10000L, 2000L);
+    check(scalar(db, "SELECT count(*) FROM trade_escrow_items WHERE item_uid=2001 AND owner_id=2 AND state='HELD'") == 1L,
+        "Equip_Blade_01 remains HELD for Bob");
+    check(scalar(db, "SELECT count(*) FROM character_inventory WHERE item_serial=2001") == 0L,
+        "Equip_Blade_01 not transferred to Alice");
+    svc.cancelTrade(2L, tradeId);
+    check(scalar(db, "SELECT gold FROM game_character WHERE id=1") == 5000L, "Alice gold restored");
+    check(scalar(db, "SELECT gold FROM game_character WHERE id=2") == 5000L, "Bob gold restored");
+    check(scalar(db, "SELECT dia FROM game_character WHERE id=1") == 1000L, "Alice dia conserved");
+    check(scalar(db, "SELECT dia FROM game_character WHERE id=2") == 1000L, "Bob dia conserved");
+    check(scalar(db, "SELECT character_id FROM character_inventory WHERE item_serial=2001") == 2L,
+        "Equip_Blade_01 returned to Bob");
+  }
+
+  private static void verifyVersionedOptimisticLock(Database db) throws Exception {
+    var clock = new MutableClock(1_700_000_010_000L);
+    var svc = new TradeTransactionService(db, clock, TradeTransactionService.DEFAULT_CONFIRM_COOLDOWN_MS);
+    String tradeId = svc.beginOpenTrade(1L, 2L, "Bob").tradeId();
+    svc.putCurrency(1L, tradeId, "GOLD", 500L);
+    svc.putItem(2L, tradeId, 0, 0, 1, 2001L);
+    int staleVersion = svc.getSession(tradeId).version();
+    svc.putCurrency(1L, tradeId, "GOLD", 0L);
+    int currentVersion = svc.getSession(tradeId).version();
+    check(currentVersion == staleVersion + 1, "offer edit bumped version");
+    clock.advanceMillis(5000L);
+    expectThrows(IllegalStateException.class, () -> svc.firstConfirm(2L, tradeId, staleVersion),
+        "stale expectedVersion rejected even after cooldown");
+    check("OPEN".equals(svc.getSession(tradeId).status()), "status stays OPEN on version mismatch");
+    var locked = svc.firstConfirm(2L, tradeId, currentVersion);
+    check("FIRST_CONFIRMED".equals(locked.status()), "matching expectedVersion succeeds");
+    expectThrows(IllegalArgumentException.class, () -> svc.putCurrency(1L, tradeId, "GOLD", 10L),
+        "offer edit forbidden in FIRST_CONFIRMED");
+    expectThrows(IllegalStateException.class,
+        () -> svc.secondConfirmAndSettle(1L, tradeId, currentVersion),
+        "secondConfirm rejects stale version before firstConfirm");
+    check("FIRST_CONFIRMED".equals(svc.getSession(tradeId).status()), "status stays FIRST_CONFIRMED");
+    svc.cancelTrade(2L, tradeId);
+    check(scalar(db, "SELECT character_id FROM character_inventory WHERE item_serial=2001") == 2L,
+        "item returned to Bob after version lock test");
+  }
+
+  private static void verifySocialServiceRoutingAndCooldown(Database db) throws Exception {
+    var svc = new TradeTransactionService(db);
+    var dao = new P12WaveStateDao(db);
+    String tradeId = svc.beginOpenTrade(1L, 2L, "Bob").tradeId();
+    check(offer(dao, 1, "Alice", 100, 0), "Alice live gold offer");
+    check(offer(dao, 2, "Bob", 100, 0), "Bob live gold offer");
+    var cooled = sendLive(dao, 2, "Bob", P12SocialService.OP_TRADE_FIRST_CONFIRM, new byte[0]);
+    check(Integer.valueOf(1).equals(cooled.get("Result")), "0-byte firstConfirm blocked by default 3000ms cooldown");
+    check("OPEN".equals(svc.getSession(tradeId).status()), "live session stays OPEN during cooldown");
+    var badLen = sendLive(dao, 2, "Bob", P12SocialService.OP_TRADE_FIRST_CONFIRM, new byte[2]);
+    check(Integer.valueOf(1).equals(badLen.get("Result")), "malformed confirm payload length rejected");
+    System.setProperty(TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP, "0");
+    try {
+      int ver = svc.getSession(tradeId).version();
+      byte[] stale = new PacketWriter().u32(ver - 1).toByteArray();
+      var staleRes = sendLive(dao, 2, "Bob", P12SocialService.OP_TRADE_FIRST_CONFIRM, stale);
+      check(Integer.valueOf(1).equals(staleRes.get("Result")), "4-byte stale version rejected");
+      byte[] okVer = new PacketWriter().u32(ver).toByteArray();
+      var okRes = sendLive(dao, 2, "Bob", P12SocialService.OP_TRADE_FIRST_CONFIRM, okVer);
+      check("Bob".equals(okRes.get("Confirmer")), "4-byte matching version accepted");
+      var staleSecond = sendLive(dao, 1, "Alice", P12SocialService.OP_TRADE_SECOND_CONFIRM, okVer);
+      check(Integer.valueOf(1).equals(staleSecond.get("Result")), "4-byte stale secondConfirm rejected");
+      var settled = sendLive(dao, 1, "Alice", P12SocialService.OP_TRADE_SECOND_CONFIRM, new byte[0]);
+      check(Integer.valueOf(0).equals(settled.get("Result")), "0-byte secondConfirm settles after cooldown");
+    } finally {
+      System.clearProperty(TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP);
+    }
+    check("COMMITTED".equals(svc.getSession(tradeId).status()), "live trade committed");
+    check(scalar(db, "SELECT gold FROM game_character WHERE id=1") == 5000L, "Alice gold conserved");
+    check(scalar(db, "SELECT gold FROM game_character WHERE id=2") == 5000L, "Bob gold conserved");
+  }
+
+  private static void verifyLegacySchemaMigration() throws Exception {
+    Path dir = Files.createTempDirectory("jfzr-trade-migrate-");
+    try (Database legacyDb = new Database(dir.resolve("legacy.db").toString(), SoloBalance.VANILLA)) {
+      execute(legacyDb, "CREATE TABLE trade_sessions ("
+          + "trade_id TEXT PRIMARY KEY, initiator_id INTEGER NOT NULL,"
+          + "partner_id INTEGER NOT NULL DEFAULT 0, target_name TEXT NOT NULL,"
+          + "status TEXT NOT NULL, first_confirmer_id INTEGER NOT NULL DEFAULT 0,"
+          + "version INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)");
+      TradeTransactionService.installSchema(legacyDb);
+      try (Connection conn = legacyDb.open()) {
+        check(TradeModels.columnExists(conn, "trade_sessions", "offer_updated_ms"),
+            "legacy trade_sessions migrated with offer_updated_ms");
+      }
+    }
+  }
+
+  private static void assertGoldDiaConserved(
+      Database db, String tradeId, long totalGold, long totalDia) throws Exception {
+    long g1 = scalar(db, "SELECT gold FROM game_character WHERE id=1");
+    long g2 = scalar(db, "SELECT gold FROM game_character WHERE id=2");
+    long heldG = scalar(db, "SELECT COALESCE(SUM(amount),0) FROM trade_escrow_currency "
+        + "WHERE trade_id='" + tradeId + "' AND asset='GOLD' AND state='HELD'");
+    check(g1 + g2 + heldG == totalGold, "gold conservation equation failed");
+    long d1 = scalar(db, "SELECT dia FROM game_character WHERE id=1");
+    long d2 = scalar(db, "SELECT dia FROM game_character WHERE id=2");
+    long heldD = scalar(db, "SELECT COALESCE(SUM(amount),0) FROM trade_escrow_currency "
+        + "WHERE trade_id='" + tradeId + "' AND asset='DIA' AND state='HELD'");
+    check(d1 + d2 + heldD == totalDia, "dia conservation equation failed");
   }
 }

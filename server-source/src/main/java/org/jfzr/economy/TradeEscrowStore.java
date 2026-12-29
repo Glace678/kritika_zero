@@ -9,7 +9,6 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import org.jfzr.economy.TradeModels.EscrowedItem;
@@ -76,11 +75,46 @@ final class TradeEscrowStore {
     }
   }
 
-  static void bumpVersion(Connection conn, String tradeId) throws SQLException {
+  static void bumpOfferVersion(Connection conn, String tradeId, long nowMillis) throws SQLException {
     EconomyTransaction.change(
         conn,
-        "UPDATE trade_sessions SET version=version+1,updated_at=? WHERE trade_id=?",
-        Instant.now().getEpochSecond(), tradeId);
+        "UPDATE trade_sessions SET version=version+1,updated_at=?,offer_updated_ms=? WHERE trade_id=?",
+        nowMillis / 1000L, nowMillis, tradeId);
+  }
+
+  static int updateFirstConfirm(
+      Connection conn, long actorId, String tradeId, long nowSec, Integer expectedVersion)
+      throws SQLException {
+    if (expectedVersion != null) {
+      return EconomyTransaction.change(
+          conn,
+          "UPDATE trade_sessions SET status='FIRST_CONFIRMED',first_confirmer_id=?,"
+              + "version=version+1,updated_at=? "
+              + "WHERE trade_id=? AND status='OPEN' AND partner_id>0 AND version=?",
+          actorId, nowSec, tradeId, expectedVersion);
+    }
+    return EconomyTransaction.change(
+        conn,
+        "UPDATE trade_sessions SET status='FIRST_CONFIRMED',first_confirmer_id=?,"
+            + "version=version+1,updated_at=? WHERE trade_id=? AND status='OPEN' AND partner_id>0",
+        actorId, nowSec, tradeId);
+  }
+
+  static int updateSecondConfirm(
+      Connection conn, long actorId, String tradeId, long nowSec, Integer expectedVersion)
+      throws SQLException {
+    if (expectedVersion != null) {
+      return EconomyTransaction.change(
+          conn,
+          "UPDATE trade_sessions SET status='COMMITTED',version=version+1,updated_at=? "
+              + "WHERE trade_id=? AND status='FIRST_CONFIRMED' AND first_confirmer_id<>? AND version=?",
+          nowSec, tradeId, actorId, expectedVersion);
+    }
+    return EconomyTransaction.change(
+        conn,
+        "UPDATE trade_sessions SET status='COMMITTED',version=version+1,updated_at=? "
+            + "WHERE trade_id=? AND status='FIRST_CONFIRMED' AND first_confirmer_id<>?",
+        nowSec, tradeId, actorId);
   }
 
   static List<TradeCurrency> loadCurrencies(Connection conn, String tradeId, boolean heldOnly)
@@ -118,7 +152,8 @@ final class TradeEscrowStore {
 
   static TradeSession loadSession(Connection conn, String tradeId) throws SQLException {
     String sql = "SELECT trade_id,initiator_id,partner_id,target_name,status,"
-        + "first_confirmer_id,version,created_at,updated_at FROM trade_sessions WHERE trade_id=?";
+        + "first_confirmer_id,version,created_at,updated_at,offer_updated_ms "
+        + "FROM trade_sessions WHERE trade_id=?";
     try (PreparedStatement stmt = conn.prepareStatement(sql)) {
       stmt.setString(1, tradeId);
       try (ResultSet rows = stmt.executeQuery()) {
@@ -133,7 +168,7 @@ final class TradeEscrowStore {
   static List<TradeSession> listPendingSessions(Connection conn) throws SQLException {
     var out = new ArrayList<TradeSession>();
     String sql = "SELECT trade_id,initiator_id,partner_id,target_name,status,"
-        + "first_confirmer_id,version,created_at,updated_at FROM trade_sessions "
+        + "first_confirmer_id,version,created_at,updated_at,offer_updated_ms FROM trade_sessions "
         + "WHERE status IN ('PENDING','OPEN','FIRST_CONFIRMED') ORDER BY created_at";
     try (PreparedStatement stmt = conn.prepareStatement(sql);
         ResultSet rows = stmt.executeQuery()) {
@@ -147,7 +182,8 @@ final class TradeEscrowStore {
   private static TradeSession mapSession(ResultSet rows) throws SQLException {
     return new TradeSession(
         rows.getString(1), rows.getLong(2), rows.getLong(3), rows.getString(4),
-        rows.getString(5), rows.getLong(6), rows.getInt(7), rows.getLong(8), rows.getLong(9));
+        rows.getString(5), rows.getLong(6), rows.getInt(7), rows.getLong(8), rows.getLong(9),
+        rows.getLong(10));
   }
 
   static long insertEscrowItem(

@@ -37,7 +37,31 @@ public final class TradeModels {
       long firstConfirmerId,
       int version,
       long createdAt,
-      long updatedAt) {}
+      long updatedAt,
+      long offerUpdatedMs) {
+    public TradeSession(
+        String tradeId,
+        long initiatorId,
+        long partnerId,
+        String targetName,
+        String status,
+        long firstConfirmerId,
+        int version,
+        long createdAt,
+        long updatedAt) {
+      this(
+          tradeId,
+          initiatorId,
+          partnerId,
+          targetName,
+          status,
+          firstConfirmerId,
+          version,
+          createdAt,
+          updatedAt,
+          0L);
+    }
+  }
 
   public record EscrowedItem(
       long escrowId,

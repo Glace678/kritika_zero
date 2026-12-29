@@ -86,7 +86,7 @@ public final class PhaseDEconomyRegression {
 
   private static void standaloneTrade(Database db) throws Exception {
     org.jfzr.feature.TradeCurrencyOfferRegression.run(db);
-    var service = new TradeTransactionService(db);
+    var service = new TradeTransactionService(db, java.time.Clock.systemUTC(), 0L);
     var open = service.beginTrade(1L, "Bob");
     String tradeId = open.tradeId();
     check("OPEN".equals(service.answerTrade(2L, tradeId, true).status()), "ordinary invite accepted");
@@ -261,7 +261,7 @@ public final class PhaseDEconomyRegression {
   }
 
   private static void testTradeLifecycleAndSecurity(Database db) throws Exception {
-    var svc = new TradeTransactionService(db);
+    var svc = new TradeTransactionService(db, java.time.Clock.systemUTC(), 0L);
     var s = svc.beginTrade(1L, "Bob");
     s = svc.answerTrade(2L, s.tradeId(), true);
     String tid = s.tradeId();
@@ -294,7 +294,7 @@ public final class PhaseDEconomyRegression {
   }
 
   private static void testTradeConcurrentAndCrashRecovery(Database db) throws Exception {
-    var svc = new TradeTransactionService(db);
+    var svc = new TradeTransactionService(db, java.time.Clock.systemUTC(), 0L);
     var s = svc.beginOpenTrade(1L, 2L, "Bob");
     svc.putItem(1L, s.tradeId(), 3, 0, 3, 0L);
     svc.putCurrency(1L, s.tradeId(), "GOLD", 200L);
