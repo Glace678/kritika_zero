@@ -7,7 +7,7 @@
 package org.jfzr.feature.zenith;
 
 import java.util.ArrayList;
-import java.util.EnumMap;
+import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -55,7 +55,24 @@ public final class BuildcraftSynergyService {
       int minRequiredItems,
       Set<String> requiredSkills,
       int minRequiredSkills,
-      StatDelta activationBonus) {}
+      StatDelta activationBonus) {
+    public ArchetypeRule {
+      if (archetypeId == null || archetypeId.isBlank()) {
+        throw new IllegalArgumentException("ArchetypeRule archetypeId must be non-blank");
+      }
+      if (minRequiredItems < 0 || minRequiredSkills < 0) {
+        throw new IllegalArgumentException("ArchetypeRule minRequiredItems and minRequiredSkills must be >= 0");
+      }
+      requiredItems = normalizeIds(requiredItems);
+      requiredSkills = normalizeIds(requiredSkills);
+      if (minRequiredItems > requiredItems.size()) {
+        throw new IllegalArgumentException("minRequiredItems exceeds deduplicated requiredItems size");
+      }
+      if (minRequiredSkills > requiredSkills.size()) {
+        throw new IllegalArgumentException("minRequiredSkills exceeds deduplicated requiredSkills size");
+      }
+    }
+  }
 
   public record ArchetypeActivation(
       String archetypeId,
@@ -89,11 +106,11 @@ public final class BuildcraftSynergyService {
     Set<String> skills = normalizeIds(equippedSkillIds);
     List<ArchetypeActivation> out = new ArrayList<>(rules.size());
     for (ArchetypeRule rule : rules) {
-      if (rule == null || rule.archetypeId() == null || rule.archetypeId().isBlank()) {
-        throw new IllegalArgumentException("ArchetypeRule and archetypeId must be non-blank");
+      if (rule == null) {
+        throw new IllegalArgumentException("ArchetypeRule must not be null");
       }
-      int reqItems = Math.max(0, rule.minRequiredItems());
-      int reqSkills = Math.max(0, rule.minRequiredSkills());
+      int reqItems = rule.minRequiredItems();
+      int reqSkills = rule.minRequiredSkills();
       int matchedItems = countOverlap(items, rule.requiredItems());
       int matchedSkills = countOverlap(skills, rule.requiredSkills());
       boolean hasCondition = reqItems > 0 || reqSkills > 0;
@@ -116,14 +133,18 @@ public final class BuildcraftSynergyService {
     double hp = 0.0;
     int activeDims = 0;
     if (inputs != null && !inputs.isEmpty()) {
-      EnumMap<Dimension, StatDelta> map = new EnumMap<>(Dimension.class);
-      map.putAll(inputs);
-      for (Map.Entry<Dimension, StatDelta> e : map.entrySet()) {
+      for (Map.Entry<Dimension, StatDelta> e : inputs.entrySet()) {
+        if (e.getKey() == null) {
+          throw new IllegalArgumentException("Dimension key must not be null");
+        }
         // Strictly ignore TRANSMOG_OKLAB_DYE even if caller mistakenly supplies non-zero StatDelta.
         if (!e.getKey().affectsCombatStats || e.getValue() == null) {
           continue;
         }
         StatDelta d = sanitizeDelta(e.getValue());
+        if (!hasPositiveCombatStat(d)) {
+          continue;
+        }
         atk += d.attackPower();
         crit += d.critRate();
         critDmg += d.critDamage();
@@ -132,15 +153,11 @@ public final class BuildcraftSynergyService {
       }
     }
     if (activations != null) {
-      for (ArchetypeActivation act : activations) {
-        if (act != null && act.activated() && act.appliedBonus() != null) {
-          StatDelta b = sanitizeDelta(act.appliedBonus());
-          atk += b.attackPower();
-          crit += b.critRate();
-          critDmg += b.critDamage();
-          hp += b.hp();
-        }
-      }
+      StatDelta b = sumActivatedBonuses(activations);
+      atk += b.attackPower();
+      crit += b.critRate();
+      critDmg += b.critDamage();
+      hp += b.hp();
     }
     double cappedCrit = Math.min(1.0, crit);
     boolean dyeValid = appearance == null
@@ -149,7 +166,32 @@ public final class BuildcraftSynergyService {
     return new BuildSnapshot(atk, cappedCrit, critDmg, hp, activeDims, true, dyeValid);
   }
 
-  private static Set<String> normalizeIds(Set<String> raw) {
+  private static StatDelta sumActivatedBonuses(List<ArchetypeActivation> activations) {
+    double atk = 0.0;
+    double crit = 0.0;
+    double critDmg = 0.0;
+    double hp = 0.0;
+    Set<String> appliedArchetypeIds = new LinkedHashSet<>();
+    for (ArchetypeActivation act : activations) {
+      if (act == null || !act.activated() || act.appliedBonus() == null) {
+        continue;
+      }
+      if (act.archetypeId() == null || act.archetypeId().isBlank()) {
+        throw new IllegalArgumentException("ArchetypeActivation archetypeId must be non-blank");
+      }
+      if (!appliedArchetypeIds.add(act.archetypeId().strip())) {
+        continue;
+      }
+      StatDelta b = sanitizeDelta(act.appliedBonus());
+      atk += b.attackPower();
+      crit += b.critRate();
+      critDmg += b.critDamage();
+      hp += b.hp();
+    }
+    return new StatDelta(atk, crit, critDmg, hp);
+  }
+
+  static Set<String> normalizeIds(Set<String> raw) {
     if (raw == null || raw.isEmpty()) {
       return Set.of();
     }
@@ -159,20 +201,28 @@ public final class BuildcraftSynergyService {
         out.add(id.strip());
       }
     }
-    return out;
+    return out.isEmpty() ? Set.of() : Collections.unmodifiableSet(out);
   }
 
   private static int countOverlap(Set<String> equipped, Set<String> required) {
-    if (required == null || required.isEmpty() || equipped.isEmpty()) {
+    if (equipped == null || equipped.isEmpty()) {
+      return 0;
+    }
+    Set<String> normalizedRequired = normalizeIds(required);
+    if (normalizedRequired.isEmpty()) {
       return 0;
     }
     int count = 0;
-    for (String id : required) {
-      if (id != null && equipped.contains(id.strip())) {
+    for (String id : normalizedRequired) {
+      if (equipped.contains(id)) {
         count++;
       }
     }
     return count;
+  }
+
+  private static boolean hasPositiveCombatStat(StatDelta d) {
+    return d.attackPower() > 0.0 || d.critRate() > 0.0 || d.critDamage() > 0.0 || d.hp() > 0.0;
   }
 
   private static StatDelta sanitizeDelta(StatDelta d) {

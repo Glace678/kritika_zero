@@ -22,6 +22,7 @@ import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
@@ -479,8 +480,113 @@ public final class LoopG14ZenithPillarsRegression {
           Set.of("Equip_Sword_Myth", "Equip_Ring_Tempest"), Set.of("DoubleSlash", "Whirlwind"), rule);
       check(fullDiag.activated() && fullDiag.missingItems().isEmpty() && fullDiag.missingSkills().isEmpty(),
           "Coach archetype diagnosis must report activated when complete");
+
+      verifyBuildcraftCoachDedupAndValidation(synergy, coach);
     }
     System.out.println("[PASS] Buildcraft & Coach archetype activation and diagnosis");
+  }
+
+  private static void verifyBuildcraftCoachDedupAndValidation(
+      BuildcraftSynergyService synergy, BuildCoachService coach) {
+    var bonus = new BuildcraftSynergyService.StatDelta(1000.0, 0.05, 0.10, 500.0);
+
+    // Rule validation: whitespace variant dedup makes 2-piece threshold unreachable
+    checkThrows(IllegalArgumentException.class,
+        () -> new BuildcraftSynergyService.ArchetypeRule(
+            "DUP_VARIANT", "Dup Variant",
+            Set.of("Equip_Sword_Myth", " Equip_Sword_Myth "), 2,
+            Set.of(), 0, bonus),
+        "Whitespace-variant 2-piece rule with 1 unique item must be rejected");
+    checkThrows(IllegalArgumentException.class,
+        () -> new BuildcraftSynergyService.ArchetypeRule(
+            "NEG_ITEM", "Neg Item", Set.of("Equip_Sword_Myth"), -1, Set.of(), 0, bonus),
+        "Negative minRequiredItems must be rejected");
+    checkThrows(IllegalArgumentException.class,
+        () -> new BuildcraftSynergyService.ArchetypeRule(
+            "NEG_SKILL", "Neg Skill", Set.of(), 0, Set.of("DoubleSlash"), -1, bonus),
+        "Negative minRequiredSkills must be rejected");
+    checkThrows(IllegalArgumentException.class,
+        () -> new BuildcraftSynergyService.ArchetypeRule(
+            "OVER_ITEM", "Over Item", Set.of("Equip_Sword_Myth"), 2, Set.of(), 0, bonus),
+        "Unreachable minRequiredItems must be rejected");
+    checkThrows(IllegalArgumentException.class,
+        () -> new BuildcraftSynergyService.ArchetypeRule(
+            "OVER_SKILL", "Over Skill", Set.of(), 0, Set.of("DoubleSlash"), 2, bonus),
+        "Unreachable minRequiredSkills must be rejected");
+    checkThrows(IllegalArgumentException.class,
+        () -> new BuildcraftSynergyService.ArchetypeRule(
+            "   ", "Blank Id", Set.of("Equip_Sword_Myth"), 1, Set.of(), 0, bonus),
+        "Blank archetypeId must be rejected");
+
+    // Two distinct required items + single equipped item: neither service activates, matched count == 1
+    var twoPiece = new BuildcraftSynergyService.ArchetypeRule(
+        "TWO_PIECE", "Two Piece",
+        Set.of("Equip_Sword_Myth", "Equip_Ring_Tempest"), 2,
+        Set.of(), 0, bonus);
+    var twoAct = synergy.evaluateArchetypes(Set.of("Equip_Sword_Myth"), Set.of(), List.of(twoPiece));
+    var twoDiag = coach.diagnoseArchetype(Set.of("Equip_Sword_Myth"), Set.of(), twoPiece);
+    check(!twoAct.get(0).activated() && twoAct.get(0).matchedItems() == 1
+        && !twoDiag.activated() && twoDiag.matchedItems().equals(List.of("Equip_Sword_Myth")),
+        "Single item against 2-piece rule must report matched=1 and activated=false in both services");
+
+    // Whitespace-padded equipped input must match consistently in both services
+    var onePiece = new BuildcraftSynergyService.ArchetypeRule(
+        "ONE_PIECE", "One Piece",
+        Set.of("Equip_Sword_Myth", " Equip_Sword_Myth "), 1,
+        Set.of("DoubleSlash", " DoubleSlash "), 1, bonus);
+    var padAct = synergy.evaluateArchetypes(
+        Set.of(" Equip_Sword_Myth "), Set.of(" DoubleSlash "), List.of(onePiece));
+    var padDiag = coach.diagnoseArchetype(
+        Set.of(" Equip_Sword_Myth "), Set.of(" DoubleSlash "), onePiece);
+    check(padAct.get(0).activated() && padAct.get(0).matchedItems() == 1 && padAct.get(0).matchedSkills() == 1
+        && padDiag.activated()
+        && padDiag.matchedItems().equals(List.of("Equip_Sword_Myth"))
+        && padDiag.matchedSkills().equals(List.of("DoubleSlash")),
+        "Whitespace-padded equipped item/skill must activate consistently without duplicates in both services");
+
+    // Duplicate active ArchetypeActivation must apply bonus only once; inactive entry does not block active one
+    var actInactive = new BuildcraftSynergyService.ArchetypeActivation(
+        "DUP_ARCH", "Dup Arch", false, 0, 1, 0, 0, bonus);
+    var act1 = new BuildcraftSynergyService.ArchetypeActivation(
+        "DUP_ARCH", "Dup Arch", true, 1, 1, 0, 0, bonus);
+    var act2 = new BuildcraftSynergyService.ArchetypeActivation(
+        " DUP_ARCH ", "Dup Arch", true, 1, 1, 0, 0, bonus);
+    var dupSnap = synergy.evaluateWithArchetypes(Map.of(), null, List.of(actInactive, act1, act2));
+    check(dupSnap.totalAttackPower() == 1000.0 && dupSnap.activeCombatDimensions() == 0,
+        "Duplicate archetypeId activations must apply bonus only once");
+
+    // StatDelta.ZERO and negative/NaN deltas must not increment activeCombatDimensions
+    var zeroSnap = synergy.evaluateWithArchetypes(
+        Map.of(
+            BuildcraftSynergyService.Dimension.EQUIPMENT, BuildcraftSynergyService.StatDelta.ZERO,
+            BuildcraftSynergyService.Dimension.ENHANCE,
+            new BuildcraftSynergyService.StatDelta(-50.0, Double.NaN, Double.POSITIVE_INFINITY, 0.0)),
+        null, List.of());
+    check(zeroSnap.activeCombatDimensions() == 0 && zeroSnap.totalAttackPower() == 0.0,
+        "Zero and sanitized-to-zero deltas must not count as active combat dimensions");
+
+    // Non-zero EQUIPMENT + non-zero TRANSMOG_OKLAB_DYE => activeCombatDimensions == 1, transmog decoupled
+    var decoupledSnap = synergy.evaluateWithArchetypes(
+        Map.of(
+            BuildcraftSynergyService.Dimension.EQUIPMENT, bonus,
+            BuildcraftSynergyService.Dimension.TRANSMOG_OKLAB_DYE,
+            new BuildcraftSynergyService.StatDelta(99999.0, 0.9, 5.0, 99999.0)),
+        null, List.of());
+    check(decoupledSnap.activeCombatDimensions() == 1
+        && decoupledSnap.totalAttackPower() == 1000.0
+        && decoupledSnap.appearanceDecoupled(),
+        "Only active combat dimensions count and TRANSMOG_OKLAB_DYE stays decoupled");
+
+    // Null dimension key must throw IllegalArgumentException rather than NullPointerException
+    Map<BuildcraftSynergyService.Dimension, BuildcraftSynergyService.StatDelta> nullKeyInputs = new HashMap<>();
+    nullKeyInputs.put(null, bonus);
+    checkThrows(IllegalArgumentException.class,
+        () -> synergy.evaluateWithArchetypes(nullKeyInputs, null, List.of()),
+        "Null dimension key must throw IllegalArgumentException");
+    checkThrows(IllegalArgumentException.class,
+        () -> coach.diagnoseArchetype(Set.of(), Set.of(), null),
+        "Null rule in diagnoseArchetype must throw IllegalArgumentException");
+    System.out.println("[PASS] Buildcraft & Coach dedup, normalization, aggregation & rule validation");
   }
 
   private static void verifyCommunityGuideDedupAndPagination(Path dir) throws Exception {
