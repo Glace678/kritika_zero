@@ -108,7 +108,12 @@ public final class Phase9ForceActivities {
       Phase9Endgame.require(
           one(connection, "SELECT count(*) FROM p9_force WHERE owner=? AND k=?", ctx.who, key)
               == 1);
-      exec(connection, "UPDATE p9_force SET cube=-1 WHERE owner=? AND cube=?", ctx.who, cube);
+      Integer displacedKey = findDisplacedForce(connection, ctx.who, cube, key);
+      if (displacedKey != null) {
+        exec(connection, "UPDATE p9_force SET cube=-1,opt=0 WHERE owner=? AND k=?", ctx.who,
+            displacedKey);
+        clearPendingStats(connection, ctx.who, displacedKey);
+      }
       Phase9Endgame.require(
           exec(connection, "UPDATE p9_force SET cube=? WHERE owner=? AND k=?", cube, ctx.who, key)
               == 1);
@@ -152,6 +157,8 @@ public final class Phase9ForceActivities {
               == 1);
       exec(connection, "UPDATE p9_force_stats SET applied=pending WHERE owner=? AND k=?", ctx.who,
           key);
+      exec(connection, "DELETE FROM p9_force_stats WHERE owner=? AND k=? AND applied<=0", ctx.who,
+          key);
       return true;
     });
   }
@@ -165,12 +172,30 @@ public final class Phase9ForceActivities {
               "UPDATE p9_force SET opt=0 WHERE owner=? AND k=? AND cube>=0 AND opt<>0",
               ctx.who, key)
               == 1);
-      exec(connection, "DELETE FROM p9_force_stats WHERE owner=? AND k=? AND applied=0", ctx.who,
-          key);
-      exec(connection, "UPDATE p9_force_stats SET pending=applied WHERE owner=? AND k=?", ctx.who,
-          key);
+      clearPendingStats(connection, ctx.who, key);
       return true;
     });
+  }
+
+  private static Integer findDisplacedForce(Connection connection, long owner, int cube, int key)
+      throws SQLException {
+    String sql = "SELECT k FROM p9_force WHERE owner=? AND cube=? AND k<>?";
+    try (PreparedStatement ps = connection.prepareStatement(sql)) {
+      ps.setLong(1, owner);
+      ps.setInt(2, cube);
+      ps.setInt(3, key);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : null;
+      }
+    }
+  }
+
+  private static void clearPendingStats(Connection connection, long owner, int forceKey)
+      throws SQLException {
+    exec(connection, "DELETE FROM p9_force_stats WHERE owner=? AND k=? AND applied=0", owner,
+        forceKey);
+    exec(connection, "UPDATE p9_force_stats SET pending=applied WHERE owner=? AND k=?", owner,
+        forceKey);
   }
 
   public static int enhance(Phase9Endgame ctx, int type) throws Exception {

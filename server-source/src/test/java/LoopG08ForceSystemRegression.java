@@ -62,6 +62,8 @@ public final class LoopG08ForceSystemRegression {
         testActivationSwitchAndAggregation(db, game, tmp.toString());
         testWireCodecAndBoundaryValidation(db, game);
       }
+      testDisplacedDeactivateClearsPendingState(tmp);
+      testSaveDeletesZeroAppliedZombieRows(tmp);
       System.out.println("PASS LoopG08ForceSystemRegression assertions=" + assertions);
     } finally {
       try (var stream = Files.walk(tmp)) {
@@ -359,6 +361,122 @@ public final class LoopG08ForceSystemRegression {
     byte[] badBool = Arrays.copyOf(validActive, validActive.length);
     badBool[badBool.length - 1] = 2;
     rejects(() -> Phase9Wire.parse(0xD652, badBool), "0xD652 非法布尔值 2 应 fail-closed");
+  }
+
+  private static void testDisplacedDeactivateClearsPendingState(Path tmp) throws Exception {
+    int f1 = (int) OpcodeHash.hash("Force01");
+    int f2 = (int) OpcodeHash.hash("Force02");
+    int f1Low = (int) OpcodeHash.hash("Force01_LOW");
+    int f1Mid = (int) OpcodeHash.hash("Force01_MIDDLE");
+    int f2Low = (int) OpcodeHash.hash("Force02_LOW");
+
+    try (Database db = new Database(tmp.resolve("force-displace.db").toString(),
+        new SoloBalance(true, 0, 0, 0, 1, 150, 0))) {
+      seedDatabase(db);
+      execSql(db, "UPDATE game_character SET level=60,gold=50000 WHERE id=1");
+      execSql(db, "INSERT INTO p9_goods(owner,item,n) VALUES (1,'Force_Core',2)");
+      var game = new Phase9Endgame(db, 1L, tmp.toString(), Clock.systemUTC());
+      Phase9ForceActivities.unlock(game, f1);
+      Phase9ForceActivities.unlock(game, f2);
+
+      // 场景 A1：Force01 首次洗练未确认 -> Force02 顶替槽位 0 -> 清理 opt=0 与 applied=0 暂存行。
+      Phase9ForceActivities.activate(game, f1, 0);
+      Phase9ForceActivities.change(game, f1, f1Low);
+      check(scalar(db, "SELECT opt FROM p9_force WHERE owner=1 AND k=" + f1) == f1Low,
+          "顶替前 Force01 存在暂存 opt");
+      check(scalar(db, "SELECT count(*) FROM p9_force_stats WHERE owner=1 AND k=" + f1
+          + " AND applied=0") > 0, "顶替前 Force01 存在 applied=0 候选行");
+
+      Phase9ForceActivities.activate(game, f2, 0);
+      check(scalar(db, "SELECT cube FROM p9_force WHERE owner=1 AND k=" + f1) == -1,
+          "被顶替 Force01 cube=-1");
+      check(scalar(db, "SELECT opt FROM p9_force WHERE owner=1 AND k=" + f1) == 0,
+          "被顶替 Force01 opt=0");
+      check(scalar(db, "SELECT count(*) FROM p9_force_stats WHERE owner=1 AND k=" + f1
+          + " AND applied=0") == 0, "被顶替 Force01 无 applied=0 暂存行");
+
+      Phase9ForceActivities.activate(game, f1, 1);
+      rejects(() -> Phase9ForceActivities.save(game, f1), "被顶替清理后重新激活直接 save 必须被拒绝");
+
+      // 场景 A2：Force01 已有已确认词条 + 新洗练未确认 -> 被 Force02 顶替 -> pending 复位为 applied。
+      Phase9ForceActivities.change(game, f1, f1Low);
+      Phase9ForceActivities.save(game, f1);
+      Phase9ForceActivities.change(game, f1, f1Mid);
+      check(scalar(db, "SELECT count(*) FROM p9_force_stats WHERE owner=1 AND k=" + f1
+          + " AND pending<>applied") > 0, "二次洗练后存在 pending<>applied");
+
+      Phase9ForceActivities.activate(game, f2, 1);
+      check(scalar(db, "SELECT cube FROM p9_force WHERE owner=1 AND k=" + f1) == -1,
+          "二次顶替 Force01 cube=-1");
+      check(scalar(db, "SELECT opt FROM p9_force WHERE owner=1 AND k=" + f1) == 0,
+          "二次顶替 Force01 opt=0");
+      check(scalar(db, "SELECT count(*) FROM p9_force_stats WHERE owner=1 AND k=" + f1
+          + " AND pending<>applied") == 0, "二次顶替后 pending 复位为 applied");
+      Phase9ForceActivities.activate(game, f1, 2);
+      rejects(() -> Phase9ForceActivities.save(game, f1), "二次顶替后重激活直接 save 必须被拒绝");
+
+      // 场景 A3：同方块重复激活当前槽位不得破坏在途洗练态。
+      Phase9ForceActivities.change(game, f2, f2Low);
+      Phase9ForceActivities.activate(game, f2, 1);
+      check(scalar(db, "SELECT opt FROM p9_force WHERE owner=1 AND k=" + f2) == f2Low,
+          "同方块重复激活保留暂存 opt");
+      Phase9ForceActivities.save(game, f2);
+      check(scalar(db, "SELECT saved FROM p9_force WHERE owner=1 AND k=" + f2) == f2Low,
+          "同方块重复激活后可正常 save");
+    }
+  }
+
+  private static void testSaveDeletesZeroAppliedZombieRows(Path tmp) throws Exception {
+    Path negRoot = Files.createDirectories(tmp.resolve("neg-fixture"));
+    writeForceXmlFixture(negRoot);
+    Path optionPath = negRoot.resolve("Common/Database/ForceOptionInfo.xml");
+    String optionXml = Files.readString(optionPath);
+    String target = "<Id value=\"Force01_MIDDLE\"/><MaxSelectStatusCount value=\"2\"/><StatusInfos>"
+        + "<item><StatusId value=\"AttackPower\"/><Probability value=\"0.5\"/>"
+        + "<DetailStatusInfos><item><Range value=\"(0,100)\"/><FluctuationProbabilities>"
+        + "<item><Value value=\"(20,20)\"/><Probability value=\"1.0\"/></item>"
+        + "</FluctuationProbabilities></item></DetailStatusInfos></item>";
+    String replacement = "<Id value=\"Force01_MIDDLE\"/><MaxSelectStatusCount value=\"2\"/><StatusInfos>"
+        + "<item><StatusId value=\"AttackPower\"/><Probability value=\"0.5\"/>"
+        + "<DetailStatusInfos><item><Range value=\"(0,100)\"/><FluctuationProbabilities>"
+        + "<item><Value value=\"(-50,-50)\"/><Probability value=\"1.0\"/></item>"
+        + "</FluctuationProbabilities></item></DetailStatusInfos></item>";
+    check(optionXml.contains(target), "Force01_MIDDLE fixture segment matched");
+    Files.writeString(optionPath, optionXml.replace(target, replacement));
+
+    int f1 = (int) OpcodeHash.hash("Force01");
+    int f1Low = (int) OpcodeHash.hash("Force01_LOW");
+    int f1Mid = (int) OpcodeHash.hash("Force01_MIDDLE");
+    try (Database db = new Database(tmp.resolve("force-zero.db").toString(),
+        new SoloBalance(true, 0, 0, 0, 1, 150, 0))) {
+      seedDatabase(db);
+      execSql(db, "UPDATE game_character SET level=60,gold=50000 WHERE id=1");
+      var game = new Phase9Endgame(db, 1L, negRoot.toString(), Clock.systemUTC());
+      Phase9ForceActivities.unlock(game, f1);
+      Phase9ForceActivities.activate(game, f1, 0);
+
+      // 先确认 AttackPower=10、CritRate=50。
+      Phase9ForceActivities.change(game, f1, f1Low);
+      Phase9ForceActivities.save(game, f1);
+      check(scalar(db, "SELECT applied FROM p9_force_stats WHERE owner=1 AND k=" + f1
+          + " AND name='AttackPower'") == 10, "初始确认 AttackPower=10");
+
+      // 负向波动 -50 将 AttackPower 裁剪归零，save 后必须删除 applied<=0 僵尸行。
+      Phase9ForceActivities.change(game, f1, f1Mid);
+      Phase9ForceActivities.save(game, f1);
+      check(scalar(db, "SELECT count(*) FROM p9_force_stats WHERE owner=1 AND k=" + f1
+          + " AND applied<=0") == 0, "save 后无 applied<=0 僵尸行");
+      check(scalar(db, "SELECT count(*) FROM p9_force_stats WHERE owner=1 AND k=" + f1
+          + " AND name='AttackPower'") == 0, "归零词条 AttackPower 行已删除");
+      check(scalar(db, "SELECT applied FROM p9_force_stats WHERE owner=1 AND k=" + f1
+          + " AND name='CritRate'") == 150, "正值词条 CritRate 保留为 150");
+
+      Map<String, Double> stats = Phase9ForceActivities.aggregateActiveStats(
+          db, 1L, negRoot.toString());
+      check(!stats.containsKey("AttackPower"), "aggregateActiveStats 不返回零值键 AttackPower");
+      check(Math.abs(stats.getOrDefault("CritRate", 0.0) - 1.50) < 1e-6,
+          "aggregateActiveStats 正确保留正值 CritRate=1.50");
+    }
   }
 
   private static byte[] encodeWire(int op, Object... fields) {
