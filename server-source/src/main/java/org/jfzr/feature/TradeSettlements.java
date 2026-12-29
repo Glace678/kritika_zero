@@ -5,15 +5,15 @@
 
 package org.jfzr.feature;
 
-import static org.jfzr.feature.TradeEscrowBook.QUANTITIES;
-
 import static org.jfzr.feature.TradeEscrowBook.FIRST_APPROVER;
-
+import static org.jfzr.feature.TradeEscrowBook.OFFER_UPDATED_MS;
+import static org.jfzr.feature.TradeEscrowBook.QUANTITIES;
 import static org.jfzr.feature.TradeEscrowBook.TRADES_BY_ID;
 
 import java.util.Map;
 import java.util.Set;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.economy.TradeTransactionService;
 import static org.jfzr.feature.P12SocialService.OP_TRADE_CANCEL;
 import static org.jfzr.feature.P12SocialService.OP_TRADE_FIRST_CONFIRM;
 import static org.jfzr.feature.P12SocialService.OP_TRADE_SECOND_CONFIRM;
@@ -25,20 +25,7 @@ final class TradeSettlements {
   static void handleTradeConfirmOrCancel(P12WaveStateDao stateDao, String actorName,
       String tradeId, int opcode, int partyId, boolean strict, Map<String, Object> overrides) {
     if (opcode == OP_TRADE_FIRST_CONFIRM) {
-      TradeEscrowState[] locked = new TradeEscrowState[1];
-      TRADES_BY_ID.computeIfPresent(tradeId, (id, existing) -> {
-        if (strict && (existing.partnerId() < 1 || "LOCKED".equals(existing.status()))) {
-          overrides.put("Result", 1);
-          return existing;
-        }
-        FIRST_APPROVER.put(id, partyId);
-        locked[0] = TradeEscrowBook.withStatus(existing, "LOCKED");
-        return locked[0];
-      });
-      if (locked[0] != null) {
-        TradeEscrowBook.persistEscrow(stateDao, locked[0]);
-      }
-      overrides.put("Confirmer", actorName);
+      handleFirstConfirm(stateDao, actorName, tradeId, partyId, strict, overrides);
       return;
     }
     if (opcode == OP_TRADE_SECOND_CONFIRM) {
@@ -46,19 +33,87 @@ final class TradeSettlements {
       return;
     }
     if (opcode == OP_TRADE_CANCEL) {
-      TradeEscrowState[] cancelled = new TradeEscrowState[1];
-      TRADES_BY_ID.computeIfPresent(tradeId, (id, existing) -> {
-        boolean conserved = P12EconomyService.verifyUidConservation(
-            existing.itemsA(), existing.itemsB(), existing.itemsA(), existing.itemsB());
-        TradeEscrowBook.removeTradeIndex(existing);
-        cancelled[0] = new TradeEscrowState(existing.tradeId(), existing.initiatorId(),
-            existing.partnerId(), existing.targetName(), 0L, 0L, 0L, Set.of(), Set.of(),
-            conserved ? "ROLLED_BACK" : "CONSERVATION_ERROR");
-        return null;
-      });
-      if (cancelled[0] != null) {
-        TradeEscrowBook.persistEscrow(stateDao, cancelled[0]);
+      handleCancel(stateDao, tradeId, partyId, overrides);
+    }
+  }
+
+  private static void handleFirstConfirm(P12WaveStateDao stateDao, String actorName,
+      String tradeId, int partyId, boolean strict, Map<String, Object> overrides) {
+    TradeEscrowState[] locked = new TradeEscrowState[1];
+    TRADES_BY_ID.computeIfPresent(tradeId, (id, existing) -> {
+      if (!isParticipant(existing, partyId)) {
+        overrides.put("Result", 1);
+        return existing;
       }
+      if ("LOCKED".equals(existing.status()) || "COMMITTED".equals(existing.status())
+          || (strict && existing.partnerId() < 1)) {
+        overrides.put("Result", 1);
+        return existing;
+      }
+      long remainingMs = remainingCooldownMs(id);
+      if (remainingMs > 0L) {
+        overrides.put("Result", 1);
+        overrides.put("CooldownMs", remainingMs);
+        return existing;
+      }
+      FIRST_APPROVER.put(id, partyId);
+      locked[0] = TradeEscrowBook.withStatus(existing, "LOCKED");
+      return locked[0];
+    });
+    if (locked[0] != null) {
+      TradeEscrowBook.persistEscrow(stateDao, locked[0]);
+      overrides.put("Confirmer", actorName);
+    }
+  }
+
+  private static void handleCancel(P12WaveStateDao stateDao, String tradeId,
+      int partyId, Map<String, Object> overrides) {
+    TradeEscrowState[] cancelled = new TradeEscrowState[1];
+    TRADES_BY_ID.computeIfPresent(tradeId, (id, existing) -> {
+      if (!isParticipant(existing, partyId)) {
+        overrides.put("Result", 1);
+        return existing;
+      }
+      boolean conserved = P12EconomyService.verifyUidConservation(
+          existing.itemsA(), existing.itemsB(), existing.itemsA(), existing.itemsB());
+      TradeEscrowBook.removeTradeIndex(existing);
+      cancelled[0] = new TradeEscrowState(existing.tradeId(), existing.initiatorId(),
+          existing.partnerId(), existing.targetName(), 0L, 0L, 0L, Set.of(), Set.of(),
+          conserved ? "ROLLED_BACK" : "CONSERVATION_ERROR");
+      return null;
+    });
+    if (cancelled[0] != null) {
+      TradeEscrowBook.persistEscrow(stateDao, cancelled[0]);
+    }
+  }
+
+  private static boolean isParticipant(TradeEscrowState existing, int partyId) {
+    return partyId == existing.initiatorId()
+        || (existing.partnerId() > 0 && partyId == existing.partnerId());
+  }
+
+  private static long remainingCooldownMs(String tradeId) {
+    long cooldownMs = resolveConfirmCooldownMs();
+    if (cooldownMs <= 0L) {
+      return 0L;
+    }
+    Long updatedMs = OFFER_UPDATED_MS.get(tradeId);
+    if (updatedMs == null || updatedMs <= 0L) {
+      return 0L;
+    }
+    long elapsedMs = System.currentTimeMillis() - updatedMs;
+    return elapsedMs < cooldownMs ? cooldownMs - elapsedMs : 0L;
+  }
+
+  private static long resolveConfirmCooldownMs() {
+    String raw = System.getProperty(TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP);
+    if (raw == null || raw.isBlank()) {
+      return TradeTransactionService.DEFAULT_CONFIRM_COOLDOWN_MS;
+    }
+    try {
+      return Math.max(0L, Long.parseLong(raw.trim()));
+    } catch (NumberFormatException ignored) {
+      return TradeTransactionService.DEFAULT_CONFIRM_COOLDOWN_MS;
     }
   }
 

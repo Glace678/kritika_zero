@@ -1188,11 +1188,16 @@ public final class P12AllWavesRegression {
             P12BinaryWireCodec.route(P12SocialService.OP_TRADE_SECOND_CONFIRM), sink.get(0).body());
     check(((Number) earlyConfirm.get("Result")).intValue() == 1, "Unlocked SecondConfirm blocked");
 
-    P12WaveRouter.dispatch(
-        database,
-        clientSession,
-        new Packet(P12SocialService.OP_TRADE_FIRST_CONFIRM, new byte[0]),
-        sink::add);
+    System.setProperty(org.jfzr.economy.TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP, "0");
+    try {
+      P12WaveRouter.dispatch(
+          database,
+          clientSession,
+          new Packet(P12SocialService.OP_TRADE_FIRST_CONFIRM, new byte[0]),
+          sink::add);
+    } finally {
+      System.clearProperty(org.jfzr.economy.TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP);
+    }
     sink.clear();
     P12WaveRouter.dispatch(
         database,
@@ -1249,8 +1254,13 @@ public final class P12AllWavesRegression {
         "Bilateral 16B PutItem non-colliding UIDs");
     check(sharedA.gold() == 5000L && sharedA.partnerGold() == 2500L, "Bilateral gold escrow tracked");
     String sharedId = sharedA.tradeId();
-    P12WaveRouter.dispatch(
-        database, peerA, new Packet(P12SocialService.OP_TRADE_FIRST_CONFIRM, new byte[0]), sink::add);
+    System.setProperty(org.jfzr.economy.TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP, "0");
+    try {
+      P12WaveRouter.dispatch(
+          database, peerA, new Packet(P12SocialService.OP_TRADE_FIRST_CONFIRM, new byte[0]), sink::add);
+    } finally {
+      System.clearProperty(org.jfzr.economy.TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP);
+    }
     sink.clear();
     P12WaveRouter.dispatch(
         database, peerB, new Packet(P12SocialService.OP_TRADE_SECOND_CONFIRM, new byte[0]), sink::add);

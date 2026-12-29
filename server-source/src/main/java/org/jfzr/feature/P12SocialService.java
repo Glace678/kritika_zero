@@ -175,7 +175,13 @@ public final class P12SocialService {
   }
 
   public static void onCharacterDisconnect(org.jfzr.data.Database db, long characterId) {
-    if (db == null || characterId <= 0L) {
+    if (characterId <= 0L) {
+      return;
+    }
+    if (TradeEscrowBook.cancelInMemoryForCharacter(characterId)) {
+      log.info("[trade] disconnect cleared in-memory escrow char={}", characterId);
+    }
+    if (db == null) {
       return;
     }
     try {

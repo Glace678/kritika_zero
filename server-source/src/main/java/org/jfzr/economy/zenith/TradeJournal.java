@@ -97,6 +97,15 @@ public final class TradeJournal {
     }
   }
 
+  private static final String[][] ITEM_METADATA_TABLES = {
+      {"solo_enhance_blessing", "instance_id"},
+      {"character_item_enchants", "inventory_id"},
+      {"p12_item_jewel_sockets", "item_row_id"},
+      {"p12_item_star_engrave", "item_row_id"},
+      {"p12_item_star_engrave_pieces", "item_row_id"},
+      {"p12_base_status_state", "instance_id"},
+  };
+
   public void move(Connection connection, long from, long to, long row, long uid) throws SQLException {
     String sql = "SELECT item_id,stack_count FROM character_inventory WHERE id=? AND character_id=?";
     try (var statement = connection.prepareStatement(sql)) {
@@ -115,9 +124,17 @@ public final class TradeJournal {
         ledger.transfer(player(from), player(to), UnifiedGameLedgerRepository.item(definition), uid, qty, 0, qty);
       }
     }
-    if (StockIdentity.table(connection, "solo_enhance_blessing")) {
-      UnifiedGameLedgerRepository.update(connection,
-          "UPDATE solo_enhance_blessing SET character_id=? WHERE instance_id=? AND character_id=?", to, row, from);
+    migrateItemMetadata(connection, from, to, row);
+  }
+
+  private static void migrateItemMetadata(Connection connection, long from, long to, long row)
+      throws SQLException {
+    for (String[] entry : ITEM_METADATA_TABLES) {
+      if (StockIdentity.table(connection, entry[0])) {
+        String sql = "UPDATE " + entry[0] + " SET character_id=? WHERE " + entry[1]
+            + "=? AND character_id=?";
+        UnifiedGameLedgerRepository.update(connection, sql, to, row, from);
+      }
     }
   }
 }
