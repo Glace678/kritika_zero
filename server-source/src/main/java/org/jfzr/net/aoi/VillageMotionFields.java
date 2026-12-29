@@ -32,6 +32,7 @@ final class VillageMotionFields {
     String sector;
     Object stageRoom;
     long lastAcceptedNanos;
+    float[] lastAcceptedPos;
     int lastPositionTimestamp = -1;
     int lastActionClientTime = -1;
     boolean initialized;
@@ -51,6 +52,7 @@ final class VillageMotionFields {
       stage = session.currentStage();
       sector = session.combatSector();
       stageRoom = session.stageRoom();
+      lastAcceptedPos = null;
       lastPositionTimestamp = -1;
       lastActionClientTime = -1;
       initialized = true;

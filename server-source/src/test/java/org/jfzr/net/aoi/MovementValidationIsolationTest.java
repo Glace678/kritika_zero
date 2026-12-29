@@ -12,6 +12,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
+import org.jfzr.game.VillageReturnSync;
 import org.jfzr.net.aoi.VillagePositionStream.ActionSync;
 import org.jfzr.protocol.OpcodeHash;
 import org.jfzr.protocol.Packet;
@@ -274,6 +275,7 @@ public final class MovementValidationIsolationTest {
       check(stream.onMovementUplink(alice, sprint) == 1, "short dash/sprint within burst+speed accepted");
 
       alice.scenePosition(new float[] {5000f, 0f, 5000f});
+      stream.syncAuthoritativePosition(alice, new float[] {5000f, 0f, 5000f});
       bob.scenePosition(new float[] {5010f, 0f, 5000f});
       stream.changed(bob);
       Packet postTeleport = VillagePositionStream.encodePositionSync(
@@ -295,6 +297,92 @@ public final class MovementValidationIsolationTest {
     }
   }
 
+  private static void testPreHookOverwriteTeleportRejectionAndRollback() {
+    String prevInterval = System.setProperty("jfzr.p14.aoi.fanout.minIntervalMs", "0");
+    try {
+      SessionManager sm = new SessionManager();
+      Map<Integer, List<Packet>> rx = new HashMap<>();
+      AtomicLong clock = new AtomicLong(1_000_000_000L);
+      var stream = new VillagePositionStream(
+          sm, (p, pk) -> rx.computeIfAbsent(p.characterId(), k -> new ArrayList<>()).add(pk), clock::get, 10.0);
+
+      Session alice = makeSession(sm, 1, true, "TownA", "S1", 0f, 0f);
+      Session bob = makeSession(sm, 2, true, "TownA", "S1", 10f, 0f);
+      float[] origin = new float[] {0f, 0f, 0f};
+
+      // Establish baseline at (0, 0, 0) via legitimate packet
+      Packet basePos = VillagePositionStream.encodePositionSync(alice.playerSerial(), origin, 10);
+      VillageReturnSync.notePosition(alice, basePos);
+      stream.changed(alice);
+      check(stream.onMovementUplink(alice, basePos) == 1, "baseline 0xA8B2 at origin accepted");
+      rx.clear();
+
+      // 10ms later, spoof 5000m teleport (50000, 50000, 50000) following GameHandler.dispatchTarget order
+      float[] spoof = new float[] {50_000f, 50_000f, 50_000f};
+      clock.addAndGet(10_000_000L);
+      Packet spoofPos = VillagePositionStream.encodePositionSync(alice.playerSerial(), spoof, 20);
+      VillageReturnSync.notePosition(alice, spoofPos);
+      stream.changed(alice);
+      check(stream.onMovementUplink(alice, spoofPos) == 0, "pre-hook spoofed 0xA8B2 teleport rejected");
+      check(Arrays.equals(alice.scenePosition(), origin), "scenePosition rolled back after spoofed 0xA8B2");
+      check(rx.isEmpty(), "observer received zero packets for spoofed 0xA8B2");
+
+      clock.addAndGet(10_000_000L);
+      Packet spoofDir = VillagePositionStream.encodeDirectionSync(
+          alice.playerSerial(), spoof, (short) 1, (short) 0, (short) 1, (short) 0);
+      VillageReturnSync.notePosition(alice, spoofDir);
+      stream.changed(alice);
+      check(stream.onMovementUplink(alice, spoofDir) == 0, "pre-hook spoofed 0x1379 teleport rejected");
+      check(Arrays.equals(alice.scenePosition(), origin), "scenePosition rolled back after spoofed 0x1379");
+      check(rx.isEmpty(), "observer received zero packets for spoofed 0x1379");
+
+      clock.addAndGet(10_000_000L);
+      Packet spoofAct = VillagePositionStream.encodeActionSync(
+          alice.playerSerial(), sampleAction(alice.playerSerial(), spoof[0], spoof[1], spoof[2], 30));
+      VillageReturnSync.notePosition(alice, spoofAct);
+      stream.changed(alice);
+      check(stream.onMovementUplink(alice, spoofAct) == 0, "pre-hook spoofed 0x66DC teleport rejected");
+      check(Arrays.equals(alice.scenePosition(), origin), "scenePosition rolled back after spoofed 0x66DC");
+      check(rx.isEmpty(), "observer received zero packets for spoofed 0x66DC");
+
+      // Legitimate move to (2, 0, 2) still succeeds after rollback
+      clock.addAndGet(50_000_000L);
+      float[] nextLegit = new float[] {2f, 0f, 2f};
+      Packet legitPos = VillagePositionStream.encodePositionSync(alice.playerSerial(), nextLegit, 40);
+      VillageReturnSync.notePosition(alice, legitPos);
+      stream.changed(alice);
+      check(stream.onMovementUplink(alice, legitPos) == 1, "legitimate move after rollback accepted");
+      check(Arrays.equals(alice.scenePosition(), nextLegit), "scenePosition updated to legitimate next pos");
+      check(rx.get(2).size() == 1, "observer received legitimate post-rollback move");
+    } finally {
+      if (prevInterval == null) {
+        System.clearProperty("jfzr.p14.aoi.fanout.minIntervalMs");
+      } else {
+        System.setProperty("jfzr.p14.aoi.fanout.minIntervalMs", prevInterval);
+      }
+    }
+  }
+
+  private static void testIntroducedAnchorRejectsFirstPacketSpoof() {
+    SessionManager sm = new SessionManager();
+    AtomicLong clock = new AtomicLong(1_000_000_000L);
+    var stream = new VillagePositionStream(sm, (p, pk) -> {}, clock::get, 10.0);
+
+    Session alice = makeSession(sm, 1, true, "TownA", "S1", 0f, 0f);
+    Session bob = makeSession(sm, 2, true, "TownA", "S1", 10f, 0f);
+    float[] origin = new float[] {0f, 0f, 0f};
+
+    stream.introduced(bob, alice, alice.sceneIdentity(), alice.scenePosition(), alice.sceneDirection());
+
+    clock.addAndGet(10_000_000L);
+    float[] spoof = new float[] {50_000f, 50_000f, 50_000f};
+    Packet spoofPos = VillagePositionStream.encodePositionSync(alice.playerSerial(), spoof, 10);
+    VillageReturnSync.notePosition(alice, spoofPos);
+    stream.changed(alice);
+    check(stream.onMovementUplink(alice, spoofPos) == 0, "introduced anchor blocks first-packet spoof");
+    check(Arrays.equals(alice.scenePosition(), origin), "introduced anchor rolls back scenePosition");
+  }
+
   public static void main(String[] args) throws Exception {
     testDungeonRoomIsolationAndPartySharing();
     testIdentityFrameGuard();
@@ -302,6 +390,8 @@ public final class MovementValidationIsolationTest {
     testTimestampMonotonicity();
     testTruncatedActionSyncPayloads();
     testLegitimateMovementSprintAndServerTeleport();
+    testPreHookOverwriteTeleportRejectionAndRollback();
+    testIntroducedAnchorRejectsFirstPacketSpoof();
     System.out.println("PASS: MovementValidationIsolationTest");
   }
 }
