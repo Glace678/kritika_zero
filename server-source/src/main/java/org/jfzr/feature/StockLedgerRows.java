@@ -12,8 +12,11 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
+import org.jfzr.economy.TradeModels;
 
 final class StockLedgerRows {
+  static final int MAX_BETTING_TICKETS_PER_ROUND = 10;
+
   private StockLedgerRows() {}
 
   static long[] readCharacterWallet(Connection connection, int characterId)
@@ -154,6 +157,46 @@ final class StockLedgerRows {
     }
   }
 
+  static int resolveOpenBettingRoundInTx(
+      Connection connection, int fallbackRoundId, long nowMillis) throws SQLException {
+    int fallback = fallbackRoundId > 0 ? fallbackRoundId : 1;
+    if (!TradeModels.tableExists(connection, "p12_betting_round")) {
+      return fallback;
+    }
+    String sql =
+        "SELECT round_id, state, close_at FROM p12_betting_round ORDER BY round_id DESC LIMIT 1";
+    try (PreparedStatement query = connection.prepareStatement(sql);
+        ResultSet rows = query.executeQuery()) {
+      if (!rows.next()) {
+        return fallback;
+      }
+      int roundId = rows.getInt(1);
+      String state = rows.getString(2);
+      long closeAt = rows.getLong(3);
+      if (!"OPEN".equals(state) || (closeAt > 0L && nowMillis >= closeAt)) {
+        throw new BusinessRejectionException("Betting round is not open: " + roundId);
+      }
+      return roundId;
+    }
+  }
+
+  static void assertBettingTicketQuotaInTx(
+      Connection connection, int characterId, int roundId) throws SQLException {
+    String sql =
+        "SELECT COUNT(*) FROM p12_betting_ticket WHERE round_id = ? AND character_id = ?";
+    try (PreparedStatement query = connection.prepareStatement(sql)) {
+      query.setInt(1, roundId);
+      query.setInt(2, characterId);
+      try (ResultSet rows = query.executeQuery()) {
+        int count = rows.next() ? rows.getInt(1) : 0;
+        if (count >= MAX_BETTING_TICKETS_PER_ROUND) {
+          throw new BusinessRejectionException(
+              "Betting ticket quota exceeded for round " + roundId);
+        }
+      }
+    }
+  }
+
   static long insertBettingTicketInTx(
       Connection connection,
       int characterId,
@@ -173,7 +216,9 @@ final class StockLedgerRows {
       statement.setInt(3, optionId);
       statement.setLong(4, stake);
       statement.setLong(5, nowMillis);
-      statement.executeUpdate();
+      if (statement.executeUpdate() != 1) {
+        throw new BusinessRejectionException("Betting ticket insert was not applied");
+      }
       try (ResultSet keys = statement.getGeneratedKeys()) {
         return keys.next() ? keys.getLong(1) : 0L;
       }

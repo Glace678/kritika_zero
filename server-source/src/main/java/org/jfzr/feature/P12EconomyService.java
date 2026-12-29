@@ -6,6 +6,7 @@
 
 package org.jfzr.feature;
 
+import java.math.BigInteger;
 import java.security.SecureRandom;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -27,6 +28,8 @@ import org.jfzr.economy.TradeModels;
 import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 import org.jfzr.protocol.OpcodeHash;
 import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
+import org.jfzr.economy.zenith.StockIdentity;
+import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
@@ -78,6 +81,8 @@ public final class P12EconomyService {
   private static final String LUCKY_LEDGER_SINK = "sink:lucky";
   private static final AtomicLong LUCKY_LEDGER_SEQ = new AtomicLong();
   private static final SecureRandom LUCKY_RNG = new SecureRandom();
+  private static final BigInteger FEE_BPS_DENOMINATOR = BigInteger.valueOf(10000L);
+  private static final BigInteger MAX_WALLET_GOLD = BigInteger.valueOf(Integer.MAX_VALUE);
   private static final Map<Database, Boolean> BETTING_SCHEMA_READY =
       Collections.synchronizedMap(new WeakHashMap<>());
 
@@ -435,24 +440,52 @@ public final class P12EconomyService {
         }
         long[] pools = readRoundPools(conn, roundId, round.winningOption());
         long totalPool = pools[0];
+        long distributable = computeDistributablePool(totalPool, round.feeBps());
         long winningPool = pools[1];
         long distributable = totalPool - (totalPool * round.feeBps() / 10000L);
         long payout = settleCharacterTicketsInTx(
             conn, characterId, roundId, round.winningOption(), totalPool, distributable, winningPool, now);
         if (payout > 0L) {
-          long nextGold = StockLedgerRows.adjustCharacterWallet(conn, characterId, payout, 0L)[0];
+          long[] after = StockLedgerRows.adjustCharacterWallet(conn, characterId, payout, 0L);
+          if (UnifiedGameLedgerRepository.enabled() && StockIdentity.hasIdentityColumns(conn)) {
+            StockIdentity.assertWallet(conn, characterId, after[0], after[1]);
+          }
           String poolAccount = bettingPoolAccount(roundId);
           var ledger = new UnifiedGameLedgerRepository(
               conn, OP_BETTING_REWARD, "bet:payout:" + roundId + ":" + characterId);
           long poolAfter = Math.max(0L, queryBettingPoolBalance(conn, poolAccount) - payout);
           ledger.transfer(
-              poolAccount, UnifiedGameLedgerRepository.player(characterId), "GOLD", 0L, payout, poolAfter, nextGold);
+              poolAccount, UnifiedGameLedgerRepository.player(characterId), "GOLD", 0L, payout, poolAfter, after[0]);
         }
         return payout;
       });
     } catch (BusinessRejectionException rejected) {
       return 0L;
     }
+  }
+
+  public static long computeDistributablePool(long totalPool, int feeBps) {
+    if (totalPool <= 0L) {
+      return 0L;
+    }
+    int safeFeeBps = Math.max(0, Math.min(10000, feeBps));
+    BigInteger total = BigInteger.valueOf(totalPool);
+    BigInteger fee = total.multiply(BigInteger.valueOf(safeFeeBps)).divide(FEE_BPS_DENOMINATOR);
+    return total.subtract(fee).longValueExact();
+  }
+
+  public static long computeTicketPayout(long stake, long distributable, long winPool) {
+    if (stake <= 0L || distributable <= 0L || winPool <= 0L) {
+      return 0L;
+    }
+    BigInteger exact =
+        BigInteger.valueOf(stake)
+            .multiply(BigInteger.valueOf(distributable))
+            .divide(BigInteger.valueOf(winPool));
+    if (exact.signum() < 0 || exact.compareTo(MAX_WALLET_GOLD) > 0) {
+      throw new BusinessRejectionException("Betting ticket payout exceeds wallet ceiling");
+    }
+    return exact.longValueExact();
   }
 
   private static int findClaimableSettledRound(Connection conn, int characterId) throws SQLException {
@@ -583,7 +616,7 @@ public final class P12EconomyService {
     double rate = 0.0;
     if (round != null && round.winningOption() >= 0) {
       long[] pools = readRoundPools(conn, roundId, round.winningOption());
-      long dist = pools[0] - (pools[0] * round.feeBps() / 10000L);
+      long dist = computeDistributablePool(pools[0], round.feeBps());
       rate = pools[1] > 0L ? (double) dist / (double) pools[1] : 0.0;
     }
     return new BettingPoolSummary(roundId, round == null ? "" : round.state(), totalStake, totalCount,

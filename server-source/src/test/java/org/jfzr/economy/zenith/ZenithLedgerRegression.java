@@ -38,6 +38,11 @@ import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.session.Session;
+import java.math.BigInteger;
+import java.util.ArrayList;
+import java.util.concurrent.Future;
+import org.jfzr.feature.P12EconomyService;
+import org.jfzr.feature.P12InventoryTransformService;
 
 public final class ZenithLedgerRegression {
   private static final String JOURNAL = "SELECT count(*) FROM economy_double_entry_journal";
@@ -48,6 +53,7 @@ public final class ZenithLedgerRegression {
     try (var fx = new LedgerFixture()) {
       if (args.length == 2 && "--ordinary-stock-grants".equals(args[0])) {
         inventoryGrant(fx, args[1]);
+      bettingAndJewelLedger(fx);
         System.out.println("PASS stock-grant " + args[1] + " checks=" + fx.checks());
         return;
       }
@@ -1058,6 +1064,269 @@ public final class ZenithLedgerRegression {
       throw new AssertionError("orphan entry committed");
     } catch (SQLException expected) {
       fx.check(expected.getMessage().contains("FOREIGN KEY"), "deferred credit/debit constraint");
+    }
+  }
+
+  private static void bettingAndJewelLedger(LedgerFixture fx) throws Exception {
+    String prevStockSync = System.getProperty(P12StockSaveBridge.STOCK_SYNC_FLAG);
+    System.setProperty(P12StockSaveBridge.STOCK_SYNC_FLAG, "true");
+    try {
+      bettingLedgerAndJewelAudit(fx);
+      bettingLegacyNoRoundLedger(fx);
+      bettingQuotaSerialAndConcurrent(fx);
+      bettingCloseAndSettleRace(fx);
+      bettingBigIntegerPayoutBoundaries(fx);
+      bettingPartialFailureRollback(fx);
+    } finally {
+      if (prevStockSync == null) {
+        System.clearProperty(P12StockSaveBridge.STOCK_SYNC_FLAG);
+      } else {
+        System.setProperty(P12StockSaveBridge.STOCK_SYNC_FLAG, prevStockSync);
+      }
+    }
+  }
+
+  private static void bettingLedgerAndJewelAudit(LedgerFixture parent) throws Exception {
+    try (var fx = new LedgerFixture()) {
+      var dao = new P12WaveStateDao(fx.db, P12WaveRouter.batchEngineFor(fx.db));
+      long aliceGold0 = fx.value("SELECT gold FROM game_character WHERE id=1");
+      long bobGold0 = fx.value("SELECT gold FROM game_character WHERE id=2");
+
+      P12EconomyService.openBettingRound(dao, 301, System.currentTimeMillis() + 60_000L, 500);
+      parent.check(fx.result(fx.alice, P12EconomyService.OP_BETTING_REQUEST, ints(1, 1000)) == 0, "alice bet");
+      parent.check(fx.result(fx.bob, P12EconomyService.OP_BETTING_REQUEST, ints(2, 3000)) == 0, "bob bet");
+      P12EconomyService.settleBettingRound(dao, 301, 1, "LedgerAlice");
+      var rewardReply = fx.dispatch(fx.alice, P12EconomyService.OP_BETTING_REWARD, new byte[0]);
+      parent.check(Boolean.TRUE.equals(rewardReply.get("IsSucceeded")), "alice settled reward succeeded");
+      parent.check(fx.value("SELECT gold FROM game_character WHERE id=1") == aliceGold0 - 1000L + 3800L,
+          "alice betting payout exact");
+      parent.check(fx.value("SELECT gold FROM game_character WHERE id=2") == bobGold0 - 3000L,
+          "bob losing bet deducted");
+      var jewel = P12StockSaveBridge.upgradeJewelItemAtomic(dao, 1);
+      parent.check(jewel.applied(), "jewel upgrade committed");
+      parent.check(fx.value("SELECT gold FROM game_character WHERE id=1") == aliceGold0 - 1000L + 3800L - 250L,
+          "jewel upgrade deducted 250G");
+
+      parent.check(fx.value(JOURNAL + " WHERE reason_opcode=?", P12EconomyService.OP_BETTING_REQUEST) == 4,
+          "0x30A2 betting request double-entry pairs");
+      parent.check(fx.value(JOURNAL + " WHERE reason_opcode=?", P12EconomyService.OP_BETTING_REWARD) == 2,
+          "0xAB57 betting reward double-entry pair");
+      parent.check(fx.value(JOURNAL + " WHERE reason_opcode=?", P12InventoryTransformService.OP_UPGRADE_JEWEL_ITEM)
+          == 2, "0xCC18 jewel upgrade double-entry pair");
+      fx.audit();
+    }
+  }
+
+  private static void bettingLegacyNoRoundLedger(LedgerFixture parent) throws Exception {
+    try (var fx = new LedgerFixture()) {
+      var dao = new P12WaveStateDao(fx.db);
+      var placed = P12StockSaveBridge.placeBettingStakeAtomic(dao, 1, 1, 1, 500L);
+      parent.check(placed.applied(), "legacy no-round bet applied");
+      var claimed = P12StockSaveBridge.claimBettingRewardAtomic(dao, 1);
+      parent.check(claimed.applied(), "legacy no-round claim applied");
+      fx.wallet(1, 1_000_000L, 10_000L);
+      parent.check(fx.value(JOURNAL + " WHERE reason_opcode=?", P12EconomyService.OP_BETTING_REQUEST) == 2,
+          "legacy bet ledger pair");
+      parent.check(fx.value(JOURNAL + " WHERE reason_opcode=?", P12EconomyService.OP_BETTING_REWARD) == 2,
+          "legacy claim ledger pair");
+      fx.audit();
+    }
+  }
+
+  private static void bettingQuotaSerialAndConcurrent(LedgerFixture parent) throws Exception {
+    try (var fx = new LedgerFixture()) {
+      var dao = new P12WaveStateDao(fx.db);
+      P12EconomyService.openBettingRound(dao, 401, System.currentTimeMillis() + 60_000L, 500);
+      long aliceGold0 = fx.value("SELECT gold FROM game_character WHERE id=1");
+      int serialSuccess = 0;
+      for (int i = 0; i < 11; i++) {
+        if (fx.result(fx.alice, P12EconomyService.OP_BETTING_REQUEST, ints(1, 100)) == 0) {
+          serialSuccess++;
+        }
+      }
+      parent.check(serialSuccess == 10, "serial betting capped strictly at 10 tickets");
+      parent.check(fx.value("SELECT count(*) FROM p12_betting_ticket WHERE round_id=401 AND character_id=1") == 10,
+          "serial ticket rows strictly 10");
+      parent.check(fx.value("SELECT gold FROM game_character WHERE id=1") == aliceGold0 - 1000L,
+          "serial 11th bet left wallet unchanged");
+
+      long bobGold0 = fx.value("SELECT gold FROM game_character WHERE id=2");
+      var start = new CountDownLatch(1);
+      int threads = 16;
+      try (var pool = Executors.newFixedThreadPool(threads)) {
+        List<Future<Integer>> futures = new ArrayList<>();
+        for (int i = 0; i < threads; i++) {
+          futures.add(pool.submit(() -> {
+            start.await();
+            return fx.result(fx.bob, P12EconomyService.OP_BETTING_REQUEST, ints(2, 200));
+          }));
+        }
+        start.countDown();
+        int ok = 0;
+        int rejected = 0;
+        for (var f : futures) {
+          if (f.get() == 0) {
+            ok++;
+          } else {
+            rejected++;
+          }
+        }
+        parent.check(ok == 10 && rejected == 6, "concurrent 16-thread bets capped strictly at 10");
+      }
+      parent.check(fx.value("SELECT count(*) FROM p12_betting_ticket WHERE round_id=401 AND character_id=2") == 10,
+          "concurrent ticket rows strictly 10");
+      long bobTotalStake = fx.value("SELECT coalesce(sum(stake),0) FROM p12_betting_ticket WHERE round_id=401 AND character_id=2");
+      parent.check(bobTotalStake == 2000L && fx.value("SELECT gold FROM game_character WHERE id=2") == bobGold0 - bobTotalStake,
+          "concurrent wallet deduction equals ticket stake sum");
+      parent.check(P12StockSaveBridge.placeBettingStakeAtomic(dao, 1, 401, 1, (long) Integer.MAX_VALUE + 1L).rejected(),
+          "stake above Integer.MAX_VALUE rejected");
+      fx.audit();
+    }
+  }
+
+  private static void bettingCloseAndSettleRace(LedgerFixture parent) throws Exception {
+    try (var fx = new LedgerFixture()) {
+      var dao = new P12WaveStateDao(fx.db);
+      // Expired close_at rejected inside write tx
+      P12EconomyService.openBettingRound(dao, 500, System.currentTimeMillis() - 1L, 500);
+      parent.check(fx.result(fx.alice, P12EconomyService.OP_BETTING_REQUEST, ints(1, 100)) == 1,
+          "expired close_at rejected");
+      parent.check(fx.value("SELECT count(*) FROM p12_betting_ticket WHERE round_id=500") == 0,
+          "no ticket inserted after close_at");
+
+      // Race OP_BETTING_REQUEST against closeBettingRound and settleBettingRound
+      for (int round : new int[] {501, 502}) {
+        P12EconomyService.openBettingRound(dao, round, System.currentTimeMillis() + 60_000L, 500);
+        long aliceGold0 = fx.value("SELECT gold FROM game_character WHERE id=1");
+        long bobGold0 = fx.value("SELECT gold FROM game_character WHERE id=2");
+        var start = new CountDownLatch(1);
+        try (var pool = Executors.newFixedThreadPool(9)) {
+          List<Future<Integer>> betFutures = new ArrayList<>();
+          for (int i = 0; i < 4; i++) {
+            betFutures.add(pool.submit(() -> {
+              start.await();
+              return fx.result(fx.alice, P12EconomyService.OP_BETTING_REQUEST, ints(1, 100));
+            }));
+            betFutures.add(pool.submit(() -> {
+              start.await();
+              return fx.result(fx.bob, P12EconomyService.OP_BETTING_REQUEST, ints(2, 100));
+            }));
+          }
+          Future<?> closer = pool.submit(() -> {
+            start.await();
+            if (round == 501) {
+              P12EconomyService.closeBettingRound(dao, round);
+            } else {
+              P12EconomyService.settleBettingRound(dao, round, 1, "Winner");
+            }
+            return null;
+          });
+          start.countDown();
+          closer.get();
+          int okCount = 0;
+          for (var f : betFutures) {
+            if (f.get() == 0) {
+              okCount++;
+            }
+          }
+          long tickets = fx.value("SELECT count(*) FROM p12_betting_ticket WHERE round_id=?", round);
+          long spent = (aliceGold0 - fx.value("SELECT gold FROM game_character WHERE id=1"))
+              + (bobGold0 - fx.value("SELECT gold FROM game_character WHERE id=2"));
+          parent.check(tickets == okCount && spent == tickets * 100L,
+              "race round " + round + " committed tickets match deductions");
+        }
+        // After close/settle, any further bet must be rejected
+        parent.check(fx.result(fx.alice, P12EconomyService.OP_BETTING_REQUEST, ints(1, 100)) == 1,
+            "post-close/settle bet rejected for round " + round);
+      }
+      fx.audit();
+    }
+  }
+
+  private static void bettingBigIntegerPayoutBoundaries(LedgerFixture parent) throws Exception {
+    long hugePool = Long.MAX_VALUE / 100L;
+    BigInteger expectedDist = BigInteger.valueOf(hugePool)
+        .subtract(BigInteger.valueOf(hugePool).multiply(BigInteger.valueOf(500)).divide(BigInteger.valueOf(10000L)));
+    parent.check(P12EconomyService.computeDistributablePool(hugePool, 500) == expectedDist.longValueExact(),
+        "BigInteger computeDistributablePool matches exact math without 64-bit wrap");
+
+    try (var fx = new LedgerFixture()) {
+      var dao = new P12WaveStateDao(fx.db);
+      // Case A: totalPool near Long.MAX_VALUE/100, stake * distributable >> Long.MAX_VALUE, payout fits in int
+      P12EconomyService.openBettingRound(dao, 601, System.currentTimeMillis() + 60_000L, 500);
+      long chunk = Long.MAX_VALUE / 1000L; // ~9.22e15, 10 chunks ~= Long.MAX_VALUE / 100
+      for (int i = 0; i < 10; i++) {
+        fx.exec("INSERT INTO p12_betting_ticket(character_id,round_id,option_id,stake,status,updated_at)"
+            + " VALUES(3, 601, 1, ?, 'PLACED', 1)", chunk);
+      }
+      long aliceStake = 1_000_000_000L;
+      fx.exec("INSERT INTO p12_betting_ticket(character_id,round_id,option_id,stake,status,updated_at)"
+          + " VALUES(1, 601, 1, ?, 'PLACED', 1)", aliceStake);
+      P12EconomyService.settleBettingRound(dao, 601, 1, "BigPoolWinner");
+      long totalPool = chunk * 10L + aliceStake;
+      long expectedPayout = BigInteger.valueOf(aliceStake)
+          .multiply(BigInteger.valueOf(P12EconomyService.computeDistributablePool(totalPool, 500)))
+          .divide(BigInteger.valueOf(totalPool))
+          .longValueExact();
+      long aliceGold0 = fx.value("SELECT gold FROM game_character WHERE id=1");
+      var rewardA = fx.dispatch(fx.alice, P12EconomyService.OP_BETTING_REWARD, new byte[0]);
+      parent.check(Boolean.TRUE.equals(rewardA.get("IsSucceeded")), "huge pool BigInteger payout succeeded");
+      parent.check(fx.value("SELECT gold FROM game_character WHERE id=1") == aliceGold0 + expectedPayout,
+          "huge pool payout equals exact BigInteger floor");
+      parent.check(fx.value("SELECT count(*) FROM p12_betting_ticket WHERE round_id=601 AND character_id=1 AND status='CLAIMED'") == 1,
+          "alice ticket marked CLAIMED");
+
+      // Case B: single payout > Integer.MAX_VALUE must cleanly reject and roll back ticket to PLACED
+      P12EconomyService.openBettingRound(dao, 602, System.currentTimeMillis() + 60_000L, 500);
+      fx.exec("INSERT INTO p12_betting_ticket(character_id,round_id,option_id,stake,status,updated_at)"
+          + " VALUES(3, 602, 2, ?, 'PLACED', 1)", 3_000_000_000L);
+      fx.exec("INSERT INTO p12_betting_ticket(character_id,round_id,option_id,stake,status,updated_at)"
+          + " VALUES(2, 602, 1, ?, 'PLACED', 1)", 1000L);
+      P12EconomyService.settleBettingRound(dao, 602, 1, "OverflowReject");
+      long bobGold0 = fx.value("SELECT gold FROM game_character WHERE id=2");
+      var rewardB = fx.dispatch(fx.bob, P12EconomyService.OP_BETTING_REWARD, new byte[0]);
+      parent.check(Boolean.FALSE.equals(rewardB.get("IsSucceeded")),
+          "payout exceeding Integer.MAX_VALUE cleanly rejected");
+      parent.check(fx.value("SELECT gold FROM game_character WHERE id=2") == bobGold0,
+          "rejected overflow payout left wallet untouched");
+      parent.check(fx.value("SELECT count(*) FROM p12_betting_ticket WHERE round_id=602 AND character_id=2 AND status='PLACED'") == 1,
+          "rejected overflow payout rolled back ticket status to PLACED");
+      fx.audit();
+    }
+  }
+
+  private static void bettingPartialFailureRollback(LedgerFixture parent) throws Exception {
+    try (var fx = new LedgerFixture()) {
+      var dao = new P12WaveStateDao(fx.db);
+      P12EconomyService.openBettingRound(dao, 701, System.currentTimeMillis() + 60_000L, 500);
+      long aliceGold0 = fx.value("SELECT gold FROM game_character WHERE id=1");
+      fx.exec("CREATE TRIGGER hold_bet_insert BEFORE INSERT ON p12_betting_ticket BEGIN SELECT RAISE(IGNORE); END");
+      parent.check(fx.result(fx.alice, P12EconomyService.OP_BETTING_REQUEST, ints(1, 500)) == 1,
+          "RAISE(IGNORE) on bet insert rejected");
+      fx.exec("DROP TRIGGER hold_bet_insert");
+      parent.check(fx.value("SELECT gold FROM game_character WHERE id=1") == aliceGold0,
+          "ignored bet insert rolled back wallet");
+      parent.check(fx.value("SELECT count(*) FROM p12_betting_ticket WHERE round_id=701") == 0,
+          "ignored bet insert left zero tickets");
+
+      // Place valid bet and settle, then inject RAISE(IGNORE) on ticket status update
+      parent.check(fx.result(fx.alice, P12EconomyService.OP_BETTING_REQUEST, ints(1, 500)) == 0,
+          "valid bet after trigger drop");
+      long aliceAfterBet = fx.value("SELECT gold FROM game_character WHERE id=1");
+      long journalAfterBet = fx.value(JOURNAL);
+      P12EconomyService.settleBettingRound(dao, 701, 1, "LedgerAlice");
+      fx.exec("CREATE TRIGGER hold_bet_update BEFORE UPDATE ON p12_betting_ticket BEGIN SELECT RAISE(IGNORE); END");
+      var blockedReward = fx.dispatch(fx.alice, P12EconomyService.OP_BETTING_REWARD, new byte[0]);
+      fx.exec("DROP TRIGGER hold_bet_update");
+      parent.check(Boolean.FALSE.equals(blockedReward.get("IsSucceeded")),
+          "RAISE(IGNORE) on bet update rejected");
+      parent.check(fx.value("SELECT gold FROM game_character WHERE id=1") == aliceAfterBet,
+          "ignored bet update rolled back wallet");
+      parent.check(fx.value(JOURNAL) == journalAfterBet,
+          "ignored bet update rolled back ledger");
+      parent.check(fx.value("SELECT count(*) FROM p12_betting_ticket WHERE round_id=701 AND status='PLACED'") == 1,
+          "ignored bet update preserved PLACED status");
+      fx.audit();
     }
   }
 }
