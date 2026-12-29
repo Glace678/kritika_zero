@@ -11,7 +11,7 @@ import org.jfzr.session.Session;
 
 public final class UnifiedOpcodeDispatcher<T> {
   public enum Scope { ALL, VANILLA, SOLO, ENDGAME }
-  public enum Preparation { IMMEDIATE, POSITION, SESSION, ISOLATED }
+  public enum Preparation { IMMEDIATE, POSITION, SESSION, ISOLATED, UNREGISTERED }
 
   @FunctionalInterface
   public interface Action<T> {

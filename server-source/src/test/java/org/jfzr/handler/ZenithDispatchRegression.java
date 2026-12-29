@@ -153,6 +153,12 @@ public final class ZenithDispatchRegression {
       if (!expected(op, solo, expansion).equals(kind)) {
         throw new AssertionError("different route: " + op + " " + target.name());
       }
+      if ("unregistered".equals(kind) && target.preparation() != Preparation.UNREGISTERED) {
+        throw new AssertionError("unregistered slot must use UNREGISTERED: " + op + " " + target.preparation());
+      }
+      if (!"unregistered".equals(kind) && target.preparation() == Preparation.UNREGISTERED) {
+        throw new AssertionError("registered slot must not use UNREGISTERED: " + op + " " + target.name());
+      }
       if ("direct".equals(kind)) {
         direct++;
       } else if ("binary".equals(kind)) {

@@ -4,6 +4,8 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】修改行为前用 ZenithDispatchRegression 与对应玩家场景核对。
 package org.jfzr.handler;
 
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 import org.jfzr.economy.EconomyPacketRouter;
 import org.jfzr.feature.EquipmentActions;
 import org.jfzr.feature.FeatureHandler;
@@ -63,6 +65,17 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
       Boolean.parseBoolean(System.getProperty("jfzr.fcaaProbe", "false"));
   static final long FCAA_PROBE_INTERVAL_MS =
       Long.getLong("jfzr.fcaaProbeIntervalMs", 5000L);
+  static final long AUDIT_LOG_WINDOW_MS =
+      Math.max(0L, Long.getLong("jfzr.audit.logWindowMs", 5000L));
+  private static final int MAX_TRACKED_AUDIT_OPCODES = 256;
+  private final AtomicLong isolatedOpcodeHits = new AtomicLong();
+  private final AtomicLong unregisteredOpcodeHits = new AtomicLong();
+  private final OpcodeRateLimiter isolatedLogLimiter =
+      new OpcodeRateLimiter(MAX_TRACKED_AUDIT_OPCODES);
+  private final OpcodeRateLimiter unregisteredLogLimiter =
+      new OpcodeRateLimiter(MAX_TRACKED_AUDIT_OPCODES);
+  private final OpcodeRateLimiter unroutedDetailLimiter =
+      new OpcodeRateLimiter(MAX_TRACKED_AUDIT_OPCODES);
   static final int NOTICE_LIST_TAG = 960289610;
   static final int QUEST_STATE_FIELD_TAG = 57287;
   static final int QUEST_STATE_CONTAINER_TAG = 52878;
@@ -186,7 +199,7 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
     return index.freeze(
         P12BinaryWireCodec::supportsC2s,
         new Target<>("binary", Preparation.SESSION, FeatureCommandRouter::binaryRequest),
-        new Target<>("unregistered", Preparation.SESSION, (h, s, p) -> FeatureCommandRouter.noteUnroutedInput(h, p)));
+        new Target<>("unregistered", Preparation.UNREGISTERED, FeatureCommandRouter::noteUnroutedInput));
   }
 
   private static void bindPhaseCEAndCombatRoutes(UnifiedOpcodeDispatcher.Builder<GameHandler> index) {
@@ -257,7 +270,15 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
             && Phase9Wire.supports(op)
             && Boolean.parseBoolean(System.getProperty("jfzr.p9.endgame", "true"));
     var target = UPLINKS.resolve(op, solo, expansion);
-    if (target == null || target.preparation() == Preparation.ISOLATED) {
+    if (target == null) {
+      return;
+    }
+    if (target.preparation() == Preparation.ISOLATED) {
+      recordIsolatedOpcode(session, packet);
+      return;
+    }
+    if (target.preparation() == Preparation.UNREGISTERED) {
+      recordUnregisteredOpcode(session, packet, target);
       return;
     }
     try {
@@ -283,6 +304,87 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
 
   private void logRouteFailure(Packet packet, Target<GameHandler> target, Exception failure) {
     log.error("[Game] route={} op={} size={}", target.name(), packet.opcodeHex(), packet.bodyLength(), failure);
+  }
+
+  long isolatedOpcodeHits() {
+    return this.isolatedOpcodeHits.get();
+  }
+
+  long unregisteredOpcodeHits() {
+    return this.unregisteredOpcodeHits.get();
+  }
+
+  boolean shouldLogUnroutedDetail(int opcode) {
+    return this.unroutedDetailLimiter.tryAcquire(
+        opcode, System.currentTimeMillis(), AUDIT_LOG_WINDOW_MS);
+  }
+
+  private void recordIsolatedOpcode(Session session, Packet packet) {
+    long hits = this.isolatedOpcodeHits.incrementAndGet();
+    if (this.isolatedLogLimiter.tryAcquire(
+        packet.opcode(), System.currentTimeMillis(), AUDIT_LOG_WINDOW_MS)) {
+      log.warn(
+          "[Game] rejected isolated opcode op={} session={} account={} hits={}",
+          packet.opcodeHex(),
+          sessionId(session),
+          sessionAccount(session),
+          hits);
+    }
+  }
+
+  private void recordUnregisteredOpcode(
+      Session session, Packet packet, Target<GameHandler> target) {
+    long hits = this.unregisteredOpcodeHits.incrementAndGet();
+    if (this.unregisteredLogLimiter.tryAcquire(
+        packet.opcode(), System.currentTimeMillis(), AUDIT_LOG_WINDOW_MS)) {
+      log.warn(
+          "[Game] rejected unregistered opcode op={} session={} account={} hits={}",
+          packet.opcodeHex(),
+          sessionId(session),
+          sessionAccount(session),
+          hits);
+    }
+    try {
+      target.action().run(this, session, packet);
+    } catch (Exception failure) {
+      logRouteFailure(packet, target, failure);
+    }
+  }
+
+  private static String sessionId(Session session) {
+    return session == null ? "?" : session.id();
+  }
+
+  private static String sessionAccount(Session session) {
+    return session == null ? "" : session.account();
+  }
+
+  private static final class OpcodeRateLimiter {
+    private final int maxTracked;
+    private final ConcurrentHashMap<Integer, AtomicLong> lastLogMsByOpcode =
+        new ConcurrentHashMap<>();
+    private final AtomicLong overflowLastLogMs = new AtomicLong(0L);
+
+    private OpcodeRateLimiter(int maxTracked) {
+      this.maxTracked = maxTracked;
+    }
+
+    boolean tryAcquire(int opcode, long nowMs, long windowMs) {
+      AtomicLong slot = this.lastLogMsByOpcode.get(opcode);
+      if (slot == null && this.lastLogMsByOpcode.size() < this.maxTracked) {
+        slot = this.lastLogMsByOpcode.computeIfAbsent(opcode, ignored -> new AtomicLong(0L));
+      }
+      AtomicLong target = slot != null ? slot : this.overflowLastLogMs;
+      while (true) {
+        long prev = target.get();
+        if (prev > 0L && nowMs - prev < windowMs) {
+          return false;
+        }
+        if (target.compareAndSet(prev, nowMs)) {
+          return true;
+        }
+      }
+    }
   }
 
   @Override
