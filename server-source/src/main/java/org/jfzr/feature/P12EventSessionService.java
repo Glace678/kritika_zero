@@ -47,6 +47,7 @@ public final class P12EventSessionService {
   public static final int OP_EVENT_BINGO_USE = 0x1A4A;
   public static final int OP_EVENT_PRESENT_READY = 0x1E9B;
   public static final int OP_EVENT_KEYPUSH_START = 0x4B53;
+  public static final int OP_EVENT_GACHA_GET = 0xE93B;
   public static final int OP_EVENT_GACHA_RESET = 0x5F92;
   public static final int OP_EVENT_LUCKY_DRAW = 0x6008;
   public static final int OP_EVENT_GACHA_PICK = 0x8001;
@@ -311,12 +312,16 @@ public final class P12EventSessionService {
       int opcode,
       Packet packet,
       Map<String, Object> overrides) {
-    if (opcode == OP_EVENT_GACHA_PICK || opcode == OP_EVENT_GACHA_RESET) {
-      int opens = stateDao.incrementEventProgress(characterId, "gacha_board_ops", 1);
-      overrides.put("Index", opens % 16);
-      overrides.put("RewardLevel", 1);
-      overrides.put("IsOpened", true);
-      overrides.put("GachaBoardResetCount", opens);
+    if (opcode == OP_EVENT_GACHA_GET) {
+      P12GachaBoardService.handleGetBoard(stateDao, characterId, packet, overrides);
+      return true;
+    }
+    if (opcode == OP_EVENT_GACHA_PICK) {
+      P12GachaBoardService.handlePickCell(stateDao, characterId, packet, overrides);
+      return true;
+    }
+    if (opcode == OP_EVENT_GACHA_RESET) {
+      P12GachaBoardService.handleResetBoard(stateDao, characterId, packet, overrides);
       return true;
     }
     if (opcode == OP_EVENT_PUZZLE_INFO || opcode == OP_EVENT_PUZZLE_USE) {
