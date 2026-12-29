@@ -7,6 +7,7 @@ package org.jfzr.economy;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.List;
+import java.util.Objects;
 import org.jfzr.economy.BankService.BankItem;
 import org.jfzr.economy.BankService.MoveResult;
 import org.jfzr.economy.zenith.StockIdentity;
@@ -39,6 +40,15 @@ final class BankItemTransfers {
 
   static DepositSource readDepositSource(
       Connection connection, long characterId, int fromTab, int fromSlot) throws SQLException {
+    DepositSource source = readBagSlot(connection, characterId, fromTab, fromSlot);
+    if (source == null) {
+      throw new IllegalArgumentException("Bag item not found");
+    }
+    return source;
+  }
+
+  private static DepositSource readBagSlot(
+      Connection connection, long characterId, int tab, int slot) throws SQLException {
     try (var findCharacterInventory =
         connection.prepareStatement(
             "SELECT id,slot_index,tab,item_row_id,item_id,stack_count,equipped,COALESCE(option_choice,''),"
@@ -46,14 +56,13 @@ final class BankItemTransfers {
                 + "FROM character_inventory WHERE character_id=? AND equipped=0 "
                 + "AND tab=? AND slot_index=?")) {
       findCharacterInventory.setLong(1, characterId);
-      findCharacterInventory.setInt(2, fromTab);
-      findCharacterInventory.setInt(3, fromSlot);
+      findCharacterInventory.setInt(2, tab);
+      findCharacterInventory.setInt(3, slot);
       try (var rows = findCharacterInventory.executeQuery()) {
         if (!rows.next()) {
-          throw new IllegalArgumentException("Bag item not found");
+          return null;
         }
-
-        FeatureDb.InvRow bagBefore =
+        FeatureDb.InvRow bag =
             new FeatureDb.InvRow(
                 rows.getLong(1),
                 rows.getInt(2),
@@ -63,9 +72,81 @@ final class BankItemTransfers {
                 rows.getInt(6),
                 false,
                 rows.getString(8));
-        return new DepositSource(bagBefore, rows.getInt(9), rows.getString(10), rows.getDouble(11));
+        return new DepositSource(bag, rows.getInt(9), rows.getString(10), rows.getDouble(11));
       }
     }
+  }
+
+  private static int maxStackCount(Connection connection, long itemRowId) throws SQLException {
+    if (!StockIdentity.table(connection, "ItemInfo")) {
+      return 1;
+    }
+    try (var query = connection.prepareStatement("SELECT MaxStackCount FROM ItemInfo WHERE row_id=?")) {
+      query.setLong(1, itemRowId);
+      try (var rows = query.executeQuery()) {
+        return rows.next() ? Math.max(1, rows.getInt(1)) : 1;
+      }
+    }
+  }
+
+  private record MergeItem(
+      long itemRowId,
+      String itemId,
+      int stackCount,
+      int enhanceLevel,
+      String grade,
+      double durability,
+      String optionChoice) {
+    static MergeItem from(BankItem item) {
+      return new MergeItem(
+          item.itemRowId(),
+          item.itemId(),
+          item.stackCount(),
+          item.enhanceLevel(),
+          item.grade(),
+          item.durability(),
+          item.optionChoice());
+    }
+
+    static MergeItem from(DepositSource source) {
+      FeatureDb.InvRow bag = source.bag();
+      return new MergeItem(
+          bag.itemRowId(),
+          bag.itemId(),
+          bag.count(),
+          source.enhancement(),
+          source.grade(),
+          source.durability(),
+          bag.optionChoice());
+    }
+  }
+
+  private static int validateMergeStack(
+      Connection connection,
+      MergeItem existing,
+      MergeItem incoming,
+      int count,
+      String occupiedMessage)
+      throws SQLException {
+    boolean sameAttributes =
+        existing.itemRowId() == incoming.itemRowId()
+            && Objects.equals(existing.itemId(), incoming.itemId())
+            && existing.enhanceLevel() == 0
+            && incoming.enhanceLevel() == 0
+            && Objects.equals(existing.grade(), incoming.grade())
+            && Double.compare(existing.durability(), incoming.durability()) == 0
+            && Objects.equals(existing.optionChoice(), incoming.optionChoice());
+    if (!sameAttributes) {
+      throw new IllegalArgumentException(occupiedMessage);
+    }
+    int maxStack = maxStackCount(connection, existing.itemRowId());
+    if (maxStack <= 1) {
+      throw new IllegalArgumentException(occupiedMessage);
+    }
+    if (existing.stackCount() > maxStack - count) {
+      throw new IllegalArgumentException("Destination stack exceeds max stack count");
+    }
+    return Math.addExact(existing.stackCount(), count);
   }
 
   static BankItem depositIntoSlot(
@@ -79,7 +160,6 @@ final class BankItemTransfers {
       DepositSource deposit)
       throws SQLException {
     FeatureDb.InvRow bagBefore = deposit.bag();
-    int enh = deposit.enhancement();
     if (existing == null) {
       EconomyTransaction.change(
           connection,
@@ -92,21 +172,22 @@ final class BankItemTransfers {
           bagBefore.itemRowId(),
           bagBefore.itemId(),
           count,
-          enh,
+          deposit.enhancement(),
           deposit.grade(),
           deposit.durability(),
           bagBefore.optionChoice());
       return findSlot(connection, owner, toCategory, toPage, toSlot);
-    } else if (existing.itemId().equals(bagBefore.itemId())
-        && existing.enhanceLevel() == 0
-        && enh == 0) {
-      int merged = Math.addExact(existing.stackCount(), count);
-      EconomyTransaction.change(
-          connection, "UPDATE p8_bank_item SET stack_count=? WHERE id=?", merged, existing.id());
-      return findSlot(connection, owner, toCategory, toPage, toSlot);
-    } else {
-      throw new IllegalArgumentException("Destination bank slot occupied");
     }
+    int merged =
+        validateMergeStack(
+            connection,
+            MergeItem.from(existing),
+            MergeItem.from(deposit),
+            count,
+            "Destination bank slot occupied");
+    EconomyTransaction.change(
+        connection, "UPDATE p8_bank_item SET stack_count=? WHERE id=?", merged, existing.id());
+    return findSlot(connection, owner, toCategory, toPage, toSlot);
   }
 
   static FeatureDb.InvRow debitBag(
@@ -141,67 +222,46 @@ final class BankItemTransfers {
     return bagAfter;
   }
 
-  static FeatureDb.InvRow readDestinationBag(
+  static DepositSource readDestinationBag(
       Connection connection, long characterId, int toTab, int toSlot) throws SQLException {
-    // Check destination bag slot
-    FeatureDb.InvRow destExisting = null;
-    try (var findCharacterInventory =
-        connection.prepareStatement(
-            "SELECT id,slot_index,tab,item_row_id,item_id,stack_count,equipped,COALESCE(option_choice,'') "
-                + "FROM character_inventory WHERE character_id=? AND equipped=0 "
-                + "AND tab=? AND slot_index=?")) {
-      findCharacterInventory.setLong(1, characterId);
-      findCharacterInventory.setInt(2, toTab);
-      findCharacterInventory.setInt(3, toSlot);
-      try (var rows = findCharacterInventory.executeQuery()) {
-        if (rows.next()) {
-          destExisting =
-              new FeatureDb.InvRow(
-                  rows.getLong(1),
-                  rows.getInt(2),
-                  rows.getInt(3),
-                  rows.getLong(4),
-                  rows.getString(5),
-                  rows.getInt(6),
-                  false,
-                  rows.getString(8));
-        }
-      }
-    }
-    return destExisting;
+    return readBagSlot(connection, characterId, toTab, toSlot);
   }
 
   static FeatureDb.InvRow creditBag(
       Connection connection,
       long characterId,
       BankItem src,
-      FeatureDb.InvRow destExisting,
+      DepositSource destExisting,
       int toTab,
       int toSlot,
       int count)
       throws SQLException {
     if (destExisting == null) {
       return insertWithdrawnItem(connection, characterId, src, toTab, toSlot, count);
-    } else if (destExisting.itemId().equals(src.itemId()) && src.enhanceLevel() == 0) {
-      int merged = Math.addExact(destExisting.count(), count);
-      EconomyTransaction.change(
-          connection,
-          "UPDATE character_inventory SET stack_count=? WHERE id=? AND character_id=?",
-          merged,
-          destExisting.id(),
-          characterId);
-      return new FeatureDb.InvRow(
-          destExisting.id(),
-          toSlot,
-          toTab,
-          destExisting.itemRowId(),
-          destExisting.itemId(),
-          merged,
-          false,
-          destExisting.optionChoice());
-    } else {
-      throw new IllegalArgumentException("Destination bag slot occupied");
     }
+    FeatureDb.InvRow destBag = destExisting.bag();
+    int merged =
+        validateMergeStack(
+            connection,
+            MergeItem.from(destExisting),
+            MergeItem.from(src),
+            count,
+            "Destination bag slot occupied");
+    EconomyTransaction.change(
+        connection,
+        "UPDATE character_inventory SET stack_count=? WHERE id=? AND character_id=?",
+        merged,
+        destBag.id(),
+        characterId);
+    return new FeatureDb.InvRow(
+        destBag.id(),
+        toSlot,
+        toTab,
+        destBag.itemRowId(),
+        destBag.itemId(),
+        merged,
+        false,
+        destBag.optionChoice());
   }
 
   static FeatureDb.InvRow insertWithdrawnItem(
