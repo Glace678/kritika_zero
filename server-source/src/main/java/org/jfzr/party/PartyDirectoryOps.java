@@ -12,6 +12,7 @@ import org.jfzr.party.PartyModels.JoinRequestRecord;
 import org.jfzr.party.PartyModels.MemberSnapshot;
 import org.jfzr.party.PartyModels.PartySnapshot;
 import org.jfzr.party.PartyModels.Status;
+import org.jfzr.party.PartyState.LeaderReconcile;
 import org.jfzr.party.PartyState.MutableMember;
 import org.jfzr.party.PartyState.MutableParty;
 import org.jfzr.session.Session;
@@ -26,40 +27,46 @@ final class PartyDirectoryOps {
     if (target == null) {
       return rejectJoin(state, requester, Status.TARGET_OFFLINE, 2, "TARGET_OFFLINE");
     }
-    PartySnapshot snap;
-    Session leader;
-    MemberSnapshot joinerSnap;
+    PartySnapshot snap = null;
+    Session leader = null;
+    MemberSnapshot joinerSnap = null;
     boolean autoJoined = false;
+    LeaderReconcile reconcile = LeaderReconcile.NONE;
+    ActionResult rejected = null;
     synchronized (state) {
       MutableParty p = state.byMember.get(target.characterId());
       if (p == null || state.byMember.containsKey(requester.characterId())) {
         int code = p == null ? 1 : 5;
         var reason = p == null ? Status.PARTY_NOT_FOUND : Status.ALREADY_IN_PARTY;
-        return rejectJoin(state, requester, reason, code, "REJECTED");
-      }
-      if (!p.password.isEmpty() && !p.password.equals(password == null ? "" : password)) {
-        return rejectJoin(state, requester, Status.WRONG_PASSWORD, 8, "WRONG_PASSWORD");
-      }
-      if (p.members.size() >= p.maxMemberCount) {
-        return rejectJoin(state, requester, Status.PARTY_FULL, 4, "PARTY_FULL");
-      }
-      // A visible member can outlast a leader change. Only the current leader receives a join request.
-      leader = state.findSessionByCharId(p.leaderCharId);
-      if (leader == null) {
-        return rejectJoin(state, requester, Status.TARGET_OFFLINE, 2, "TARGET_OFFLINE");
-      }
-      MutableMember m = state.memberFromSession(requester);
-      joinerSnap = m.snapshot();
-      if (p.autoAccept) {
-        p.members.put(m.charId, m);
-        state.byMember.put(m.charId, p);
-        state.bridgeJoinRoom(p, m.charId);
-        autoJoined = true;
+        rejected = new ActionResult(reason, code, "REJECTED", null);
       } else {
-        var request = new JoinRequestRecord(p.serial, m.charId, m.name, System.nanoTime());
-        state.pendingJoins.put(p.serial + "#" + m.name, request);
+        reconcile = PartyRuntimeService.reconcileLeaderIfOfflineLocked(state, p);
+        leader = p.members.isEmpty() ? null : state.findSessionByCharId(p.leaderCharId);
+        if (leader == null) {
+          rejected = new ActionResult(Status.TARGET_OFFLINE, 2, "TARGET_OFFLINE", null);
+        } else if (!p.password.isEmpty() && !p.password.equals(password == null ? "" : password)) {
+          rejected = new ActionResult(Status.WRONG_PASSWORD, 8, "WRONG_PASSWORD", null);
+        } else if (p.members.size() >= p.maxMemberCount) {
+          rejected = new ActionResult(Status.PARTY_FULL, 4, "PARTY_FULL", null);
+        } else {
+          MutableMember m = state.memberFromSession(requester);
+          joinerSnap = m.snapshot();
+          if (p.autoAccept) {
+            p.members.put(m.charId, m);
+            state.byMember.put(m.charId, p);
+            state.bridgeJoinRoom(p, m.charId);
+            autoJoined = true;
+          } else {
+            var request = new JoinRequestRecord(p.serial, m.charId, m.name, System.nanoTime());
+            state.pendingJoins.put(p.serial + "#" + m.name, request);
+          }
+          snap = p.snapshot();
+        }
       }
-      snap = p.snapshot();
+    }
+    state.broadcastLeaderReconcile(reconcile);
+    if (rejected != null) {
+      return rejectJoin(state, requester, rejected.status(), rejected.code(), rejected.message());
     }
     state.sink.accept(requester, PartyModels.encodeIntResult(PartyModels.OP_S2C_JOIN_PARTY_RESULT, 0));
     state.sink.accept(leader, PartyModels.encodeOnJoinParty(joinerSnap));
@@ -174,8 +181,7 @@ final class PartyDirectoryOps {
     List<MemberSnapshot> out = new ArrayList<>();
     synchronized (state) {
       for (Session candidate : state.sessions.byStage(Stage.GAME)) {
-        if (candidate.characterId() <= 0 || candidate.characterId() == requesterCharId
-            || !candidate.channel().isActive()) {
+        if (!PartyState.isActiveGameSession(candidate) || candidate.characterId() == requesterCharId) {
           continue;
         }
         if (!state.byMember.containsKey(candidate.characterId())) {
