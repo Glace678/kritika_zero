@@ -41,10 +41,12 @@ final class P12CashShop {
       new P12EntitlementTransactions.QuotaRule("multi_pet_unlock", 1, false);
   private static final P12EntitlementTransactions.QuotaRule AVATAR_QS_QUOTA =
       new P12EntitlementTransactions.QuotaRule("avatar_quickslot_expand", 4, false);
+  private static final P12EntitlementTransactions.QuotaRule SOUL_EXPAND_QUOTA =
+      new P12EntitlementTransactions.QuotaRule("soul_capacity_expand", 8, false);
   private static final P12EntitlementTransactions.QuotaRule PERIOD_PKG_QUOTA =
       new P12EntitlementTransactions.QuotaRule("period_package", 0, true);
   private static final P12EntitlementTransactions.QuotaRule VIP_BOOST_QUOTA =
-      new P12EntitlementTransactions.QuotaRule("vip_boost", 0, false);
+      new P12EntitlementTransactions.QuotaRule("vip_boost", 0, true);
 
   static void handleCashShop(
       P12WaveStateDao stateDao,
@@ -125,6 +127,7 @@ final class P12CashShop {
           "SoulCapacity",
           16,
           "soul_capacity",
+          SOUL_EXPAND_QUOTA,
           overrides);
     }
     if (opcode == OP_CASHSHOP_BUY_BATTLE_PASS) {
@@ -246,35 +249,24 @@ final class P12CashShop {
             0L,
             null,
             0,
-            P12EntitlementTransactions.PreferenceWrite.fixed("battle_pass_purchased", "true"));
+            P12EntitlementTransactions.PreferenceWrite.fixed("battle_pass_purchased", "true"),
+            null,
+            connection -> {
+              BattlePassRewardService.unlockGrade(
+                  connection,
+                  characterId,
+                  BattlePassRewardService.DEFAULT_SEASON,
+                  BattlePassRewardService.PAID_GRADE,
+                  true);
+              return null;
+            });
     if (purchased == null) {
       overrides.put("Result", 1);
       overrides.put("OidProduct", 0);
       return true;
     }
-    BattlePassRewardService.unlockGrade(
-        stateDao,
-        characterId,
-        BattlePassRewardService.DEFAULT_SEASON,
-        BattlePassRewardService.PAID_GRADE,
-        true);
     overrides.put("OidProduct", (int) productId);
     return true;
-  }
-
-  private static boolean purchaseProgressionEntitlement(
-      P12WaveStateDao stateDao,
-      int characterId,
-      int opcode,
-      String entitlementKey,
-      String progKey,
-      int delta,
-      String replyField,
-      int baseValue,
-      String prefKey,
-      Map<String, Object> overrides) {
-    return purchaseProgressionEntitlement(
-        stateDao, characterId, opcode, entitlementKey, progKey, delta, replyField, baseValue, prefKey, null, overrides);
   }
 
   private static boolean purchaseProgressionEntitlement(

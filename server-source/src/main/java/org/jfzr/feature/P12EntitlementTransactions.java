@@ -143,6 +143,32 @@ final class P12EntitlementTransactions {
       int progDelta,
       PreferenceWrite preference,
       QuotaRule quotaRule) {
+    return purchaseEntitlementAtomic(
+        stateDao,
+        characterId,
+        opcode,
+        oidProduct,
+        entitlementKey,
+        expiresAt,
+        progKey,
+        progDelta,
+        preference,
+        quotaRule,
+        null);
+  }
+
+  static EntitlementPurchase purchaseEntitlementAtomic(
+      P12WaveStateDao stateDao,
+      int characterId,
+      int opcode,
+      long oidProduct,
+      String entitlementKey,
+      long expiresAt,
+      String progKey,
+      int progDelta,
+      PreferenceWrite preference,
+      QuotaRule quotaRule,
+      P12WaveStateDao.SqlWriteWork<Void> postHook) {
     if (stateDao == null
         || characterId <= 0
         || !P12MarketAudit.enforceRuntimeArbitrageGuard(stateDao)) {
@@ -165,7 +191,8 @@ final class P12EntitlementTransactions {
                   progDelta,
                   preference,
                   quotaRule,
-                  now));
+                  now,
+                  postHook));
     } catch (BusinessRejectionException rejected) {
       return null;
     }
@@ -370,7 +397,7 @@ final class P12EntitlementTransactions {
     }
   }
 
-  private static EntitlementPurchase executePurchaseInTx(
+  static EntitlementPurchase executePurchaseInTx(
       Connection connection,
       int characterId,
       int opcode,
@@ -382,6 +409,35 @@ final class P12EntitlementTransactions {
       PreferenceWrite preference,
       QuotaRule quotaRule,
       long now)
+      throws SQLException {
+    return executePurchaseInTx(
+        connection,
+        characterId,
+        opcode,
+        oidProduct,
+        entitlementKey,
+        expiresAt,
+        progKey,
+        progDelta,
+        preference,
+        quotaRule,
+        now,
+        null);
+  }
+
+  static EntitlementPurchase executePurchaseInTx(
+      Connection connection,
+      int characterId,
+      int opcode,
+      long oidProduct,
+      String entitlementKey,
+      long expiresAt,
+      String progKey,
+      int progDelta,
+      PreferenceWrite preference,
+      QuotaRule quotaRule,
+      long now,
+      P12WaveStateDao.SqlWriteWork<Void> postHook)
       throws SQLException {
     if (!TradeModels.tableExists(connection, "cash_product")
         || !TradeModels.tableExists(connection, "game_character")
@@ -414,6 +470,9 @@ final class P12EntitlementTransactions {
     if (preference != null && preference.key() != null) {
       upsertPreferenceInTx(
           connection, characterId, preference.key(), preference.resolveValue(progressed));
+    }
+    if (postHook != null) {
+      postHook.execute(connection);
     }
     long cashPointAfter =
         offer.base().cashCurrency()
