@@ -8,16 +8,19 @@ package org.jfzr.economy;
 import static org.jfzr.economy.ChatSync.*;
 import java.time.Duration;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.WeakHashMap;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.regex.Pattern;
 
 final class ChatMessagePolicy {
   private static final int MAX_BUCKETS = 512;
+  private static final int MAX_DESIGN_CODE_POINTS = 32;
   private static final long NORMAL_WINDOW = Duration.ofSeconds(5).toNanos();
   private static final long MEGAPHONE_WINDOW = Duration.ofSeconds(10).toNanos();
 
@@ -25,21 +28,27 @@ final class ChatMessagePolicy {
 
   private static final Map<Object, Map<BucketKey, ArrayDeque<Long>>> BUCKETS =
       new WeakHashMap<>();
-  private static final Set<String> PROFANITY = ConcurrentHashMap.newKeySet();
-  static {
-    PROFANITY.addAll(List.of("spamword", "cheatgold", "hacktool"));
-  }
+  private static volatile List<Pattern> profanityPatterns =
+      compileProfanity(List.of("spamword", "cheatgold", "hacktool"));
 
   static void setProfanityTerms(Set<String> terms) {
-    PROFANITY.clear();
-    if (terms == null) {
-      return;
-    }
+    profanityPatterns = terms == null ? List.of() : compileProfanity(terms);
+  }
+
+  private static List<Pattern> compileProfanity(Collection<String> terms) {
+    Set<String> unique = new LinkedHashSet<>();
     for (String term : terms) {
       if (term != null && !term.isBlank()) {
-        PROFANITY.add(term.strip().toLowerCase(Locale.ROOT));
+        unique.add(term.strip());
       }
     }
+    List<Pattern> compiled = new ArrayList<>(unique.size());
+    for (String cleaned : unique) {
+      compiled.add(
+          Pattern.compile(
+              Pattern.quote(cleaned), Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE));
+    }
+    return List.copyOf(compiled);
   }
 
   static String plain(String text) {
@@ -51,8 +60,32 @@ final class ChatMessagePolicy {
     if (n == 0 || n > MAX_CODE_POINTS || hasControlOrFormat(value)) {
       throw new IllegalArgumentException("Invalid chat text");
     }
-    String filtered = maskProfanity(value);
-    return filtered.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
+    return escapeMarkup(maskProfanity(value));
+  }
+
+  static String plainDesignType(String designType) {
+    if (designType == null) {
+      return "";
+    }
+    if (designType.length() > MAX_RAW_LENGTH) {
+      throw new IllegalArgumentException("Design type is too long");
+    }
+    if (hasControlOrFormat(designType)) {
+      throw new IllegalArgumentException("Invalid design type");
+    }
+    String value = designType.strip();
+    if (value.isEmpty()) {
+      return "";
+    }
+    if (value.codePointCount(0, value.length()) > MAX_DESIGN_CODE_POINTS) {
+      int endIndex = value.offsetByCodePoints(0, MAX_DESIGN_CODE_POINTS);
+      value = value.substring(0, endIndex);
+    }
+    return escapeMarkup(value);
+  }
+
+  static String escapeMarkup(String value) {
+    return value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
   }
 
   private static boolean hasControlOrFormat(String value) {
@@ -69,15 +102,8 @@ final class ChatMessagePolicy {
 
   private static String maskProfanity(String value) {
     String result = value;
-    for (String term : PROFANITY) {
-      if (term.isEmpty()) {
-        continue;
-      }
-      int idx = result.toLowerCase(Locale.ROOT).indexOf(term);
-      while (idx >= 0) {
-        result = result.substring(0, idx) + "***" + result.substring(idx + term.length());
-        idx = result.toLowerCase(Locale.ROOT).indexOf(term, idx + 3);
-      }
+    for (Pattern pattern : profanityPatterns) {
+      result = pattern.matcher(result).replaceAll("***");
     }
     return result;
   }
