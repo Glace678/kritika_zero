@@ -9,6 +9,7 @@ import java.sql.*;
 import java.util.*;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.InventoryCapacityDao;
+import org.jfzr.data.dao.InventorySerialAllocator;
 import org.jfzr.economy.zenith.TownStackSaleJournal;
 import org.jfzr.util.SlotKey;
 
@@ -248,38 +249,27 @@ public final class BuyBackService {
     // preserve its ID.
     // Other inventory producers allocate MAX(serial)+1: if they recycled a sold serial,
     // allocate a new display serial.
-    try (var localFindCharacterInventory =
-        connection.prepareStatement(
-            "SELECT EXISTS(SELECT 1 FROM character_inventory WHERE id=?),EXISTS(SELECT 1 FROM character_inventory WHERE COALESCE(item_serial_hi,0)=? AND item_serial=?)")) {
-      localFindCharacterInventory.setLong(1, original);
-      localFindCharacterInventory.setLong(2, serialHi);
-      localFindCharacterInventory.setLong(3, serialLo);
-      try (var rows2 = localFindCharacterInventory.executeQuery()) {
-        rows2.next();
-        if (full && rows2.getInt(1) != 0) {
-          throw new IllegalArgumentException("Instance identity conflict");
-        }
-
-        if (!full || rows2.getInt(2) != 0) {
-          return allocateSerial(connection);
-        }
-      }
+    if (full && instanceExists(connection, original)) {
+      throw new IllegalArgumentException("Instance identity conflict");
+    }
+    if (!full || InventorySerialAllocator.isUidOccupied(connection, serialHi, serialLo)) {
+      return allocateSerial(connection);
     }
     return new Serial(serialHi, serialLo);
   }
 
-  private static Serial allocateSerial(Connection connection) throws SQLException {
-    try (var statement = connection.createStatement();
-        var rows3 =
-            statement.executeQuery(
-                "SELECT COALESCE(MAX(item_serial),0)+1 FROM character_inventory WHERE COALESCE(item_serial_hi,0)=0")) {
-      rows3.next();
-      long serialLo = rows3.getLong(1);
-      if (serialLo > 0xffffffffL) {
-        throw new IllegalArgumentException("Inventory serial limit");
+  private static boolean instanceExists(Connection connection, long original) throws SQLException {
+    try (var findInstance =
+        connection.prepareStatement("SELECT EXISTS(SELECT 1 FROM character_inventory WHERE id=?)")) {
+      findInstance.setLong(1, original);
+      try (var rows = findInstance.executeQuery()) {
+        return rows.next() && rows.getInt(1) != 0;
       }
-      return new Serial(0, serialLo);
     }
+  }
+
+  private static Serial allocateSerial(Connection connection) throws SQLException {
+    return new Serial(0, InventorySerialAllocator.nextLowSerial(connection));
   }
 
   private static void restoreInventory(
