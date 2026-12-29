@@ -8,8 +8,6 @@ package org.jfzr.feature;
 
 import static org.jfzr.feature.TradeEscrowBook.QUANTITIES;
 
-import static org.jfzr.feature.TradeEscrowBook.PENDING_BY_TARGET;
-
 import static org.jfzr.feature.TradeEscrowBook.TRADES_BY_ID;
 
 import java.util.Map;
@@ -176,8 +174,23 @@ public final class P12SocialService {
     return new org.jfzr.economy.TradeTransactionService(db);
   }
 
+  public static void onCharacterDisconnect(org.jfzr.data.Database db, long characterId) {
+    if (db == null || characterId <= 0L) {
+      return;
+    }
+    try {
+      var cancelled = tradeService(db).cancelActiveTradeForCharacter(characterId);
+      if (cancelled != null) {
+        log.info("[trade] disconnect rolled back trade={} char={} status={}",
+            cancelled.tradeId(), characterId, cancelled.status());
+      }
+    } catch (Exception failure) {
+      log.warn("[trade] disconnect cancel failed char={}: {}", characterId, failure.getMessage());
+    }
+  }
+
   // Normal currency/item business starts after the transport decoded its request.
-  static void delegateLiveTrade(P12WaveStateDao stateDao, int characterId, String actorName,
+  public static void delegateLiveTrade(P12WaveStateDao stateDao, int characterId, String actorName,
       int opcode, byte[] body, Map<String, Object> overrides) {
     var service = tradeService(stateDao.database());
     try {
@@ -195,7 +208,6 @@ public final class P12SocialService {
     if (opcode == OP_TRADE_BEGIN) {
       String target = P12WireDecoders.tryReadWideStringAt(body, 0);
       var session = service.beginTrade(characterId, target.isEmpty() ? "Partner" : target);
-      PENDING_BY_TARGET.put(session.targetName(), session.tradeId());
       overrides.put("Requester", actorName);
       overrides.put("Target", session.targetName());
       return;
@@ -207,8 +219,7 @@ public final class P12SocialService {
     }
     if (opcode == OP_TRADE_ANSWER) {
       int answer = body != null && body.length >= 4 ? P12WireDecoders.readIntAt(body, 0) : 0;
-      var updated = service.answerTrade(characterId, tradeId, answer == 0);
-      PENDING_BY_TARGET.remove(updated.targetName(), tradeId);
+      service.answerTrade(characterId, tradeId, answer == 0);
       return;
     }
     if (opcode == OP_TRADE_PUT_ITEM && body != null && body.length == 16) {
@@ -246,8 +257,7 @@ public final class P12SocialService {
       return;
     }
     if (opcode == OP_TRADE_CANCEL) {
-      var cancelled = service.cancelTrade(characterId, tradeId);
-      PENDING_BY_TARGET.remove(cancelled.targetName(), tradeId);
+      service.cancelTrade(characterId, tradeId);
       return;
     }
     overrides.put("Result", 1);
@@ -259,7 +269,8 @@ public final class P12SocialService {
     if (active != null) {
       return active.tradeId();
     }
-    return PENDING_BY_TARGET.get(actorName);
+    var pending = service.findPendingInviteForTarget(actorName);
+    return pending == null ? null : pending.tradeId();
   }
 
   private static long readSecondU32(byte[] body) {

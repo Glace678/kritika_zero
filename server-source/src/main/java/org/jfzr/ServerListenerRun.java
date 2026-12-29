@@ -20,6 +20,7 @@ import org.jfzr.combat.ai.MonsterAiScheduler;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 import org.jfzr.feature.Phase9Auction;
+import org.jfzr.economy.TradeTransactionService;
 import org.jfzr.game.GameContext;
 import org.jfzr.handler.GameHandler;
 import org.jfzr.handler.GatewayHandler;
@@ -47,6 +48,7 @@ public final class ServerListenerRun implements AutoCloseable {
   private BuffTickScheduler buffScheduler;
   private MonsterAiScheduler aiScheduler;
   private AuctionExpiryScheduler auctionExpiryScheduler;
+  private ScheduledExecutorService tradeExpiryScheduler;
   private LauncherApi launcher;
 
   private ServerListenerRun(ServerConfig config, GameContext context) {
@@ -119,6 +121,29 @@ public final class ServerListenerRun implements AutoCloseable {
       auctionExpiryScheduler =
           new AuctionExpiryScheduler(context.database(), auctionExpiryIntervalSec);
       auctionExpiryScheduler.start();
+    }
+    long pendingTtl = TradeTransactionService.pendingTtlSec();
+    long openTtl = TradeTransactionService.openTtlSec();
+    tradeExpiryScheduler = Executors.newSingleThreadScheduledExecutor(runnable -> {
+      Thread thread = new Thread(runnable, "trade-expiry-sweep");
+      thread.setDaemon(true);
+      return thread;
+    });
+    tradeExpiryScheduler.scheduleWithFixedDelay(
+        () -> sweepStaleTrades(pendingTtl, openTtl), 30L, 30L, TimeUnit.SECONDS);
+  }
+
+  private void sweepStaleTrades(long pendingTtl, long openTtl) {
+    try {
+      var report = TradeTransactionService.expireStaleSessions(
+          context.database(), Instant.now().getEpochSecond(), pendingTtl, openTtl);
+      if (report.sessionsRolledBack() > 0) {
+        log.info("[trade] expired stale sessions={} items={} gold={} dia={}",
+            report.sessionsRolledBack(), report.itemsReturned(),
+            report.goldReturned(), report.diaReturned());
+      }
+    } catch (Exception failure) {
+      log.warn("[trade] stale session sweep failed: {}", failure.getMessage());
     }
   }
 
@@ -194,6 +219,10 @@ public final class ServerListenerRun implements AutoCloseable {
     if (buffScheduler != null) {
       buffScheduler.close();
       org.jfzr.feature.P12CombatReports.bindDefaultBuffScheduler(null);
+    }
+    if (tradeExpiryScheduler != null) {
+      tradeExpiryScheduler.shutdownNow();
+      tradeExpiryScheduler = null;
     }
   }
 

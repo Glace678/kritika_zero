@@ -13,6 +13,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 import org.jfzr.data.Database;
@@ -23,10 +24,25 @@ import org.slf4j.LoggerFactory;
 public final class TradeTransactionService {
   private static final Logger log = LoggerFactory.getLogger(TradeTransactionService.class);
   private static final int DIA_FEE_DIVISOR = 20;
+  public static final long DEFAULT_PENDING_TTL_SEC = 60L;
+  public static final long DEFAULT_OPEN_TTL_SEC = 300L;
   private final Database db;
 
   public TradeTransactionService(Database db) {
     this.db = db;
+  }
+
+  public static long pendingTtlSec() {
+    return readPositiveLong("jfzr.trade.pendingTtlSec", DEFAULT_PENDING_TTL_SEC);
+  }
+
+  public static long openTtlSec() {
+    return readPositiveLong("jfzr.trade.openTtlSec", DEFAULT_OPEN_TTL_SEC);
+  }
+
+  private static long readPositiveLong(String key, long fallback) {
+    long configured = Long.getLong(key, fallback);
+    return configured > 0L ? configured : fallback;
   }
 
   public static long calculateDiaFee(long diaAmount) {
@@ -86,8 +102,10 @@ public final class TradeTransactionService {
         connection -> {
           ensureSchema(connection);
           requireActiveCharacter(connection, initiatorId);
-          requireNoActiveTrade(connection, initiatorId);
           long now = Instant.now().getEpochSecond();
+          expireStalePendingInTx(connection, now - pendingTtlSec());
+          requireNoActiveTrade(connection, initiatorId);
+          requireTargetAvailable(connection, safeTarget);
           String tradeId = "tr-" + initiatorId + "-" + UUID.randomUUID();
           EconomyTransaction.change(
               connection,
@@ -96,6 +114,47 @@ public final class TradeTransactionService {
               tradeId, initiatorId, safeTarget, now, now);
           return loadSession(connection, tradeId);
         });
+  }
+
+  private static void expireStalePendingInTx(Connection conn, long pendingCutoff) throws Exception {
+    String sql = "SELECT trade_id FROM trade_sessions WHERE status='PENDING' AND updated_at<=?";
+    for (String staleId : queryStringColumn(conn, sql, pendingCutoff)) {
+      TradeSettlement.refund(conn, loadSession(conn, staleId));
+    }
+  }
+
+  private static void requireTargetAvailable(Connection conn, String safeTarget)
+      throws SQLException {
+    String pendingSql =
+        "SELECT trade_id FROM trade_sessions WHERE target_name=? AND status='PENDING' LIMIT 1";
+    if (!queryStringColumn(conn, pendingSql, safeTarget).isEmpty()) {
+      throw new IllegalArgumentException("Target already has pending trade invite: " + safeTarget);
+    }
+    String targetSql = "SELECT id FROM game_character WHERE name=? AND delete_at IS NULL LIMIT 1";
+    try (PreparedStatement stmt = conn.prepareStatement(targetSql)) {
+      stmt.setString(1, safeTarget);
+      try (ResultSet rows = stmt.executeQuery()) {
+        if (rows.next()) {
+          requireNoActiveTrade(conn, rows.getLong(1));
+        }
+      }
+    }
+  }
+
+  private static List<String> queryStringColumn(Connection conn, String sql, Object... params)
+      throws SQLException {
+    var out = new ArrayList<String>();
+    try (PreparedStatement stmt = conn.prepareStatement(sql)) {
+      for (int i = 0; i < params.length; i++) {
+        stmt.setObject(i + 1, params[i]);
+      }
+      try (ResultSet rows = stmt.executeQuery()) {
+        while (rows.next()) {
+          out.add(rows.getString(1));
+        }
+      }
+    }
+    return out;
   }
 
   public TradeSession beginOpenTrade(long initiatorId, long partnerId, String targetName)
@@ -294,6 +353,86 @@ public final class TradeTransactionService {
         });
   }
 
+  public TradeSession cancelActiveTradeForCharacter(long characterId) throws Exception {
+    if (characterId <= 0L) {
+      return null;
+    }
+    return TradeModels.runImmediate(db, connection -> {
+      ensureSchema(connection);
+      String tradeId = findActiveTradeId(connection, characterId);
+      if (tradeId == null) {
+        return null;
+      }
+      return TradeSettlement.returnSession(connection, loadSession(connection, tradeId));
+    });
+  }
+
+  public TradeSession findPendingInviteForTarget(String targetName) throws Exception {
+    if (targetName == null || targetName.isBlank()) {
+      return null;
+    }
+    try (Connection conn = db.open()) {
+      ensureSchema(conn);
+      String sql = "SELECT trade_id FROM trade_sessions WHERE target_name=? AND status='PENDING' "
+          + "ORDER BY created_at DESC LIMIT 1";
+      List<String> ids = queryStringColumn(conn, sql, targetName.trim());
+      return ids.isEmpty() ? null : loadSession(conn, ids.getFirst());
+    }
+  }
+
+  public static RecoveryReport expireStaleSessions(
+      Database db, long nowSec, long pendingTtlSec, long openTtlSec) throws Exception {
+    if (db == null) {
+      return new RecoveryReport(0, 0, 0L, 0L);
+    }
+    long pendingCutoff = nowSec - Math.max(0L, pendingTtlSec);
+    long openCutoff = nowSec - Math.max(0L, openTtlSec);
+    int sessions = 0;
+    int items = 0;
+    long gold = 0L;
+    long dia = 0L;
+    for (String tradeId : listStaleTradeIds(db, pendingCutoff, openCutoff)) {
+      try {
+        var refund = expireSingleSession(db, tradeId, pendingCutoff, openCutoff);
+        if (refund != null) {
+          sessions++;
+          items += refund.items();
+          gold += refund.gold();
+          dia += refund.diamonds();
+        }
+      } catch (Exception failure) {
+        log.warn("[trade] expire stale trade={} failed: {}", tradeId, failure.getMessage());
+      }
+    }
+    return new RecoveryReport(sessions, items, gold, dia);
+  }
+
+  private static List<String> listStaleTradeIds(
+      Database db, long pendingCutoff, long openCutoff) throws SQLException {
+    try (Connection conn = db.open()) {
+      if (!TradeModels.tableExists(conn, "trade_sessions")) {
+        return List.of();
+      }
+      String sql = "SELECT trade_id FROM trade_sessions "
+          + "WHERE (status='PENDING' AND updated_at<=?) "
+          + "OR (status IN ('OPEN','FIRST_CONFIRMED') AND updated_at<=?) ORDER BY updated_at ASC";
+      return queryStringColumn(conn, sql, pendingCutoff, openCutoff);
+    }
+  }
+
+  private static TradeSettlement.Refund expireSingleSession(
+      Database db, String tradeId, long pendingCutoff, long openCutoff) throws Exception {
+    return TradeModels.runImmediate(db, connection -> {
+      ensureSchema(connection);
+      TradeSession session = loadSession(connection, tradeId);
+      boolean pendingExpired =
+          "PENDING".equals(session.status()) && session.updatedAt() <= pendingCutoff;
+      boolean openExpired = ("OPEN".equals(session.status())
+          || "FIRST_CONFIRMED".equals(session.status())) && session.updatedAt() <= openCutoff;
+      return pendingExpired || openExpired ? TradeSettlement.refund(connection, session) : null;
+    });
+  }
+
   public static RecoveryReport recoverPendingEscrows(Database db) throws Exception {
     List<TradeSession> pending =
         TradeModels.runImmediate(
@@ -346,16 +485,16 @@ public final class TradeTransactionService {
   public TradeSession getActiveTradeForCharacter(long characterId) throws Exception {
     try (Connection conn = db.open()) {
       ensureSchema(conn);
-      String sql = "SELECT trade_id FROM trade_sessions WHERE (initiator_id=? OR partner_id=?) "
-          + "AND status IN ('PENDING','OPEN','FIRST_CONFIRMED') LIMIT 1";
-      try (PreparedStatement stmt = conn.prepareStatement(sql)) {
-        stmt.setLong(1, characterId);
-        stmt.setLong(2, characterId);
-        try (ResultSet rows = stmt.executeQuery()) {
-          return rows.next() ? loadSession(conn, rows.getString(1)) : null;
-        }
-      }
+      String tradeId = findActiveTradeId(conn, characterId);
+      return tradeId == null ? null : loadSession(conn, tradeId);
     }
+  }
+
+  private static String findActiveTradeId(Connection conn, long characterId) throws SQLException {
+    String sql = "SELECT trade_id FROM trade_sessions WHERE (initiator_id=? OR partner_id=?) "
+        + "AND status IN ('PENDING','OPEN','FIRST_CONFIRMED') LIMIT 1";
+    List<String> ids = queryStringColumn(conn, sql, characterId, characterId);
+    return ids.isEmpty() ? null : ids.getFirst();
   }
 
   public List<EscrowedItem> listEscrowedItems(String tradeId) throws Exception {

@@ -14,6 +14,7 @@ import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.SessionValuesDao;
 import org.jfzr.feature.FeatureDb;
 import org.jfzr.feature.FeaturePackets;
+import org.jfzr.feature.P12SocialService;
 import org.jfzr.game.SessionSelectionSync;
 import org.jfzr.game.StageBusinessFrames;
 import org.jfzr.gateway.UnifiedOpcodeDispatcher;
@@ -342,6 +343,7 @@ final class SessionGatewayRouter {
     if (clientSession.characterId() <= 0) {
       return;
     }
+    P12SocialService.onCharacterDisconnect(game.ctx.database(), clientSession.characterId());
     try {
       game.ctx
           .progress()
