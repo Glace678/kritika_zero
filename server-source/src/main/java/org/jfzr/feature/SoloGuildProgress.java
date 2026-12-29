@@ -6,6 +6,7 @@
 package org.jfzr.feature;
 
 import java.sql.*;
+import java.time.LocalDate;
 import java.util.*;
 import org.jfzr.data.Database;
 
@@ -119,6 +120,11 @@ public final class SoloGuildProgress {
   }
 
   public static void attend(Database database, long cid) {
+    attend(database, cid, DailyGrants.businessDay());
+  }
+
+  public static void attend(Database database, long cid, LocalDate businessDay) {
+    String dayKey = Objects.requireNonNull(businessDay, "businessDay").toString();
     var rules = catalog(database);
     if (rules == null || !database.solo().enabled()) {
       return;
@@ -129,8 +135,9 @@ public final class SoloGuildProgress {
             connection.prepareStatement(
                 "SELECT 1 FROM guild_member m JOIN game_guild g ON g.id=m.guild_id AND g.novice=0"
                     + " WHERE m.character_id=? AND NOT EXISTS(SELECT 1 FROM p3_guild_attendance"
-                    + " WHERE cid=m.character_id AND day=date('now'))")) {
+                    + " WHERE cid=m.character_id AND day=?)")) {
       findGuildMember.setLong(1, cid);
+      findGuildMember.setString(2, dayKey);
       try (var rs = findGuildMember.executeQuery()) {
         if (!rs.next()) {
           return;
@@ -143,11 +150,12 @@ public final class SoloGuildProgress {
         var tx = new WriteTxn(currentConnection);
         var insertP =
             currentConnection.prepareStatement(
-                "INSERT OR IGNORE INTO p3_guild_attendance(cid,day) SELECT ?,date('now') WHERE"
+                "INSERT OR IGNORE INTO p3_guild_attendance(cid,day) SELECT ?,? WHERE"
                     + " EXISTS(SELECT 1 FROM guild_member m JOIN game_guild g ON g.id=m.guild_id"
                     + " WHERE m.character_id=? AND g.novice=0)")) {
       insertP.setLong(1, cid);
-      insertP.setLong(2, cid);
+      insertP.setString(2, dayKey);
+      insertP.setLong(3, cid);
       if (insertP.executeUpdate() == 1) {
         addAttendanceXp(currentConnection, cid, rules.loginXp);
       }
