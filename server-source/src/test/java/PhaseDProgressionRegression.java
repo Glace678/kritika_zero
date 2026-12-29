@@ -410,6 +410,13 @@ public final class PhaseDProgressionRegression {
     Path dbPath = tempDir.resolve("test.db");
     Database db = new Database(dbPath.toString());
     try {
+      if (args.length == 1 && args[0].equals("--crafting-ordinary")) {
+        seedBaseSchema(db);
+        seedItemsAndInventory(db);
+        testCrafting(db, tempDir);
+        CraftingEquipmentWritingRegression.check(tempDir);
+        return;
+      }
       if (args.length == 1 && args[0].equals("--enchant-ordinary")) {
         seedBaseSchema(db);
         seedItemsAndInventory(db);
@@ -427,6 +434,7 @@ public final class PhaseDProgressionRegression {
       testEnchantAndCodec(db);
       testEnhanceRunes(db);
       testCrafting(db, tempDir);
+      CraftingEquipmentWritingRegression.check(tempDir);
       ProgressionGiftBoxesRegression.verify(db);
       testQuestExtensions(db);
       testTitleGroupSnapshot(db);

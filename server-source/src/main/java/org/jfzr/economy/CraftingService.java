@@ -264,69 +264,75 @@ public final class CraftingService {
 
     return EconomyTransaction.write(
         db,
-        connection -> {
-          Recipe recipe;
-          int level;
-          try (var findGameCharacter =
-              connection.prepareStatement(
-                  """
-                    SELECT ch.level,s.Id FROM game_character ch JOIN FixedNpcInfo f ON f.Id=? AND f.Shop_table='ShopInfo'
-                    JOIN ShopInfo s ON s.row_id=f.Shop_row_id AND s.IsCanonical=1 WHERE ch.id=?
-                    GROUP BY ch.level,s.Id""")) {
-            findGameCharacter.setString(1, fixedNpc);
-            findGameCharacter.setLong(2, owner);
-            try (var rows = findGameCharacter.executeQuery()) {
-              if (!rows.next()) {
-                throw new IllegalArgumentException("Not a configured crafting NPC");
-              }
+        connection -> craftLocked(connection, owner, fixedNpc, recipeId, count, tier));
+  }
 
-              level = rows.getInt(1);
-              recipe = book.get(new Key(rows.getString(2), recipeId));
-              if (rows.next()) {
-                throw new IllegalArgumentException("Ambiguous crafting NPC");
-              }
-            }
-          }
-          if (recipe == null || !recipe.level.has(level) || !recipe.tier.has(tier)) {
-            throw new IllegalArgumentException("Not eligible for this recipe");
-          }
+  private Result craftLocked(
+      Connection connection, long owner, String fixedNpc, int recipeId, int count, double tier)
+      throws Exception {
+    Recipe recipe = eligibleRecipe(connection, owner, fixedNpc, recipeId, tier);
+    boolean equipment = verifySelectedRecipe(connection, recipe);
+    int output = Math.multiplyExact(recipe.count, count);
+    int fee = Math.multiplyExact(recipe.gold, count);
+    long wallet = EconomyTransaction.gold(connection, owner, -(long) fee);
+    var spent = consumeMaterials(connection, owner, recipe, count);
+    // Check slots AFTER consumed stacks free their slots, still within the same reservation.
+    var grants = RewardInventory.give(connection, owner, recipe.output, output);
+    if (equipment) {
+      initializeEquipment(connection, owner, grants);
+    }
+    recordGold(connection, owner, fee, wallet);
+    return new Result(wallet, fee, List.copyOf(spent), List.copyOf(grants));
+  }
 
-          boolean equipment = verifySelectedRecipe(connection, recipe);
-          int output = Math.multiplyExact(recipe.count, count),
-              fee = Math.multiplyExact(recipe.gold, count);
-          long wallet = EconomyTransaction.gold(connection, owner, -(long) fee);
-          var spent = new ArrayList<RewardInventory.Removed>();
-          for (var currentEntry : recipe.materials.entrySet()) {
-            var used =
-                RewardInventory.remove(
-                    connection,
-                    owner,
-                    currentEntry.getKey(),
-                    Math.multiplyExact(currentEntry.getValue(), count));
-            for (var removed : used) {
-              if (removed.after() == null) {
-                EconomyTransaction.change(
-                    connection,
-                    "DELETE FROM equipment_instance_status WHERE instance_id=?",
-                    removed.before().id());
-                EconomyTransaction.change(
-                    connection,
-                    "DELETE FROM solo_enhance_blessing WHERE instance_id=? AND character_id=?",
-                    removed.before().id(),
-                    owner);
-              }
-            }
+  private Recipe eligibleRecipe(
+      Connection connection, long owner, String fixedNpc, int recipeId, double tier)
+      throws SQLException {
+    try (var findGameCharacter =
+        connection.prepareStatement(
+            """
+            SELECT ch.level,s.Id FROM game_character ch JOIN FixedNpcInfo f ON f.Id=? AND f.Shop_table='ShopInfo'
+            JOIN ShopInfo s ON s.row_id=f.Shop_row_id AND s.IsCanonical=1 WHERE ch.id=?
+            GROUP BY ch.level,s.Id""")) {
+      findGameCharacter.setString(1, fixedNpc);
+      findGameCharacter.setLong(2, owner);
+      try (var rows = findGameCharacter.executeQuery()) {
+        if (!rows.next()) {
+          throw new IllegalArgumentException("Not a configured crafting NPC");
+        }
+        int level = rows.getInt(1);
+        Recipe recipe = book.get(new Key(rows.getString(2), recipeId));
+        if (rows.next()) {
+          throw new IllegalArgumentException("Ambiguous crafting NPC");
+        }
+        if (recipe == null || !recipe.level.has(level) || !recipe.tier.has(tier)) {
+          throw new IllegalArgumentException("Not eligible for this recipe");
+        }
+        return recipe;
+      }
+    }
+  }
 
-            spent.addAll(used);
-          }
-          // Check slots AFTER consumed stacks free their slots, still within the same reservation.
-          var grants = RewardInventory.give(connection, owner, recipe.output, output);
-          if (equipment) {
-            initializeEquipment(connection, owner, grants);
-          }
-          recordGold(connection, owner, fee, wallet);
-          return new Result(wallet, fee, List.copyOf(spent), List.copyOf(grants));
-        });
+  private static List<RewardInventory.Removed> consumeMaterials(
+      Connection connection, long owner, Recipe recipe, int count) throws Exception {
+    var spent = new ArrayList<RewardInventory.Removed>();
+    for (var ingredient : recipe.materials.entrySet()) {
+      var used = RewardInventory.remove(
+          connection, owner, ingredient.getKey(), Math.multiplyExact(ingredient.getValue(), count));
+      for (var removed : used) {
+        if (removed.after() != null) {
+          continue;
+        }
+        EconomyTransaction.change(
+            connection, "DELETE FROM equipment_instance_status WHERE instance_id=?",
+            removed.before().id());
+        EconomyTransaction.change(
+            connection, "DELETE FROM solo_enhance_blessing WHERE instance_id=? AND character_id=?",
+            removed.before().id(), owner);
+      }
+      spent.addAll(used);
+    }
+    return spent;
   }
 
   private static void initializeEquipment(
@@ -339,13 +345,38 @@ public final class CraftingService {
       // unidentified loot.
       var row = grant.item();
       if (grant.added() == 1 && row.count() == 1) {
-        EconomyTransaction.change(
-            connection,
-            "UPDATE character_inventory SET enhance_level=(SELECT CAST(COALESCE(NULLIF(EquipInfo_InitialEnhanceLevel,''),NULLIF(EnhanceInfo_InitialEnhanceLevel,''),'0') AS INTEGER) FROM ItemInfo WHERE row_id=?) WHERE id=? AND character_id=? AND EXISTS(SELECT 1 FROM ItemInfo WHERE row_id=? AND InventoryTab='EQUIPMENT_TAB')",
-            row.itemRowId(),
-            row.id(),
-            owner,
-            row.itemRowId());
+        initializeNewEquipment(connection, owner, row.id(), row.itemRowId());
+      }
+    }
+  }
+
+  private static void initializeNewEquipment(
+      Connection connection, long owner, long instance, long item) throws SQLException {
+    String initial = """
+        SELECT CAST(COALESCE(NULLIF(EquipInfo_InitialEnhanceLevel,''),
+          NULLIF(EnhanceInfo_InitialEnhanceLevel,''),'0') AS INTEGER)
+        FROM ItemInfo WHERE row_id=? AND InventoryTab='EQUIPMENT_TAB'
+        """;
+    int written = EconomyTransaction.change(
+        connection,
+        "UPDATE character_inventory SET enhance_level=(" + initial
+            + ") WHERE id=? AND character_id=? AND EXISTS(SELECT 1 FROM ItemInfo"
+            + " WHERE row_id=? AND InventoryTab='EQUIPMENT_TAB')",
+        item, instance, owner, item);
+    if (written != 1) {
+      throw new SQLException("Crafted equipment initial level was not written");
+    }
+    // AFTER triggers or a failed write must not commit the ingredients and a wrong initial level.
+    try (var readback = connection.prepareStatement(
+        "SELECT 1 FROM character_inventory WHERE id=? AND character_id=?"
+            + " AND enhance_level=(" + initial + ")")) {
+      readback.setLong(1, instance);
+      readback.setLong(2, owner);
+      readback.setLong(3, item);
+      try (var rows = readback.executeQuery()) {
+        if (!rows.next()) {
+          throw new SQLException("Crafted equipment initial level did not persist");
+        }
       }
     }
   }
