@@ -224,10 +224,15 @@ final class GuildGovernance {
   }
 
   private static boolean sameCharacterName(Connection connection, long role, String name) throws SQLException {
+    String actual = characterName(connection, role);
+    return actual != null && actual.equals(name);
+  }
+
+  private static String characterName(Connection connection, long role) throws SQLException {
     try (var query = connection.prepareStatement("SELECT name FROM game_character WHERE id=?")) {
       query.setLong(1, role);
       try (var row = query.executeQuery()) {
-        return row.next() && row.getString(1).equals(name);
+        return row.next() ? row.getString(1) : null;
       }
     }
   }
@@ -260,123 +265,119 @@ final class GuildGovernance {
     }
   }
 
-  static GuildDao.Change editGuildNotice(
-      Connection connection,
-      long editId,
-      GuildDao.Guild currentGuild,
-      boolean currentEnabled,
-      String localEditKey,
-      String editKey2)
-      throws Exception {
-    if (currentEnabled
-        && localEditKey.length() <= GuildDirectory.number(connection, "MaxNoticeTitle")
-        && editKey2.length() <= GuildDirectory.number(connection, "MaxNoticeContent")) {
-      try (PreparedStatement updateGameGuild =
-          connection.prepareStatement(
-              "UPDATE game_guild SET notice_title=?,notice_content=?,notice_time=?,notice_writer=(SELECT name FROM game_character WHERE id=?) WHERE id=?")) {
-        updateGameGuild.setString(1, localEditKey);
-        updateGameGuild.setString(2, editKey2);
-        updateGameGuild.setLong(3, GuildMembership.now());
-        updateGameGuild.setLong(4, editId);
-        updateGameGuild.setLong(5, currentGuild.oid());
-        updateGameGuild.executeUpdate();
+  static GuildDao.Change editGuildNotice(Connection connection, long role, GuildDao.Guild guild,
+      boolean allowed, String title, String content) throws Exception {
+    if (!allowed || title.length() > GuildDirectory.number(connection, "MaxNoticeTitle")
+        || content.length() > GuildDirectory.number(connection, "MaxNoticeContent")) {
+      return new GuildDao.Change(3, guild, 0L, false);
+    }
+    String writer = characterName(connection, role);
+    if (writer == null) {
+      throw new SQLException("Missing guild notice writer");
+    }
+    long timestamp = GuildMembership.now();
+    String sql = "UPDATE game_guild SET notice_title=?,notice_content=?,notice_time=?,notice_writer=? WHERE id=?";
+    try (var update = connection.prepareStatement(sql)) {
+      update.setString(1, title);
+      update.setString(2, content);
+      update.setLong(3, timestamp);
+      update.setString(4, writer);
+      update.setLong(5, guild.oid());
+      if (update.executeUpdate() != 1) {
+        throw new SQLException("Guild notice was not saved");
       }
+    }
+    GuildDao.Guild refreshed = GuildDirectory.find(connection, guild.oid(), "");
+    if (refreshed == null || !title.equals(refreshed.noticeTitle()) || !content.equals(refreshed.noticeContent())
+        || timestamp != refreshed.noticeTime() || !writer.equals(refreshed.noticeWriter())) {
+      throw new SQLException("Guild notice differs from the saved request");
+    }
+    return new GuildDao.Change(0, refreshed, role, true);
+  }
 
-      return new GuildDao.Change(
-          0, GuildDirectory.find(connection, currentGuild.oid(), ""), editId, true);
-    } else {
-      return new GuildDao.Change(3, currentGuild, 0L, false);
+  static GuildDao.Change editGuildPromotion(Connection connection, long role, GuildDao.Guild guild,
+      boolean allowed, String promotion) throws Exception {
+    if (!allowed || promotion.length() > GuildDirectory.number(connection, "MaxPromotion")) {
+      return new GuildDao.Change(3, guild, 0L, false);
+    }
+    try (var update = connection.prepareStatement("UPDATE game_guild SET promotion=? WHERE id=?")) {
+      update.setString(1, promotion);
+      update.setLong(2, guild.oid());
+      if (update.executeUpdate() != 1) {
+        throw new SQLException("Guild promotion was not saved");
+      }
+    }
+    GuildDao.Guild refreshed = GuildDirectory.find(connection, guild.oid(), "");
+    if (refreshed == null || !promotion.equals(refreshed.promotion())) {
+      throw new SQLException("Guild promotion differs from the saved request");
+    }
+    return new GuildDao.Change(0, refreshed, role, true);
+  }
+
+  static GuildDao.Change editGuildMember(Connection connection, long role, String name, String action,
+      String value, String title, GuildDao.Guild guild, boolean master, boolean manager)
+      throws Exception {
+    NamedMember target = memberByName(connection, guild.oid(), name);
+    if (target == null || target.role() == 0) {
+      return new GuildDao.Change(2, guild, 0L, false);
+    }
+    long member = target.role();
+    if (action.equals("memo")) {
+      if (member != role && !manager) {
+        return new GuildDao.Change(3, guild, member, false);
+      }
+      writeMemo(connection, guild.oid(), member, value);
+      return new GuildDao.Change(0, guild, member, true);
+    }
+    if (!action.equals("grade")) {
+      throw new IllegalArgumentException("Unknown guild edit");
+    }
+    if (!master || member == role || target.grade().equals("MASTER")
+        || !List.of("NORMAL", "MANAGER").contains(value)) {
+      return new GuildDao.Change(3, guild, member, false);
+    }
+    writeGrade(connection, guild.oid(), member, value, title);
+    return new GuildDao.Change(0, guild, member, true);
+  }
+
+  private static void writeMemo(Connection connection, long guild, long role, String memo) throws SQLException {
+    try (var update = connection.prepareStatement("UPDATE guild_member SET memo=? WHERE character_id=?")) {
+      update.setString(1, memo);
+      update.setLong(2, role);
+      if (update.executeUpdate() != 1) {
+        throw new SQLException("Guild member memo was not saved");
+      }
+    }
+    try (var query = connection.prepareStatement("SELECT memo FROM guild_member WHERE character_id=? AND guild_id=?")) {
+      query.setLong(1, role);
+      query.setLong(2, guild);
+      try (var row = query.executeQuery()) {
+        if (!row.next() || !java.util.Objects.equals(memo, row.getString(1))) {
+          throw new SQLException("Guild member memo differs from the saved request");
+        }
+      }
     }
   }
 
-  static GuildDao.Change editGuildPromotion(
-      Connection connection,
-      long editId,
-      GuildDao.Guild currentGuild,
-      boolean currentEnabled,
-      String localEditKey)
-      throws Exception {
-    if (currentEnabled
-        && localEditKey.length() <= GuildDirectory.number(connection, "MaxPromotion")) {
-      try (PreparedStatement currentUpdateGameGuild =
-          connection.prepareStatement("UPDATE game_guild SET promotion=? WHERE id=?")) {
-        currentUpdateGameGuild.setString(1, localEditKey);
-        currentUpdateGameGuild.setLong(2, currentGuild.oid());
-        currentUpdateGameGuild.executeUpdate();
-      }
-
-      return new GuildDao.Change(
-          0, GuildDirectory.find(connection, currentGuild.oid(), ""), editId, true);
-    } else {
-      return new GuildDao.Change(3, currentGuild, 0L, false);
-    }
-  }
-
-  static GuildDao.Change editGuildMember(
-      Connection connection,
-      long editId,
-      String inputEditKey,
-      String inputKey,
-      String localEditKey,
-      String editKey2,
-      GuildDao.Guild currentGuild,
-      boolean enabled,
-      boolean currentEnabled)
-      throws Exception {
-    long identifier = 0L;
-    String currentKey = "";
-
-    try (PreparedStatement findGuildMember =
-        connection.prepareStatement(
-            "SELECT ch.id,m.grade FROM guild_member m JOIN game_character ch ON ch.id=m.character_id WHERE m.guild_id=? AND ch.name=?")) {
-      findGuildMember.setLong(1, currentGuild.oid());
-      findGuildMember.setString(2, inputEditKey);
-
-      try (ResultSet rows = findGuildMember.executeQuery()) {
-        if (rows.next()) {
-          identifier = rows.getLong(1);
-          currentKey = rows.getString(2);
-        }
+  private static void writeGrade(Connection connection, long guild, long role, String grade, String title)
+      throws SQLException {
+    try (var update = connection.prepareStatement("UPDATE guild_member SET grade=?,title=? WHERE character_id=?")) {
+      update.setString(1, grade);
+      update.setString(2, title);
+      update.setLong(3, role);
+      if (update.executeUpdate() != 1) {
+        throw new SQLException("Guild member grade was not saved");
       }
     }
-
-    if (identifier == 0L) {
-      return new GuildDao.Change(2, currentGuild, 0L, false);
-    } else {
-      if (inputKey.equals("memo")) {
-        if (identifier != editId && !currentEnabled) {
-          return new GuildDao.Change(3, currentGuild, identifier, false);
-        }
-
-        try (PreparedStatement updateGuildMember =
-            connection.prepareStatement("UPDATE guild_member SET memo=? WHERE character_id=?")) {
-          updateGuildMember.setString(1, localEditKey);
-          updateGuildMember.setLong(2, identifier);
-          updateGuildMember.executeUpdate();
-        }
-      } else {
-        if (!inputKey.equals("grade")) {
-          throw new IllegalArgumentException("Unknown guild edit");
-        }
-
-        if (!enabled
-            || identifier == editId
-            || currentKey.equals("MASTER")
-            || !List.of("NORMAL", "MANAGER").contains(localEditKey)) {
-          return new GuildDao.Change(3, currentGuild, identifier, false);
-        }
-
-        try (PreparedStatement currentUpdateGuildMember =
-            connection.prepareStatement(
-                "UPDATE guild_member SET grade=?,title=? WHERE character_id=?")) {
-          currentUpdateGuildMember.setString(1, localEditKey);
-          currentUpdateGuildMember.setString(2, editKey2);
-          currentUpdateGuildMember.setLong(3, identifier);
-          currentUpdateGuildMember.executeUpdate();
+    try (var query = connection.prepareStatement(
+        "SELECT grade,title FROM guild_member WHERE character_id=? AND guild_id=?")) {
+      query.setLong(1, role);
+      query.setLong(2, guild);
+      try (var row = query.executeQuery()) {
+        if (!row.next() || !grade.equals(row.getString(1)) || !java.util.Objects.equals(title, row.getString(2))) {
+          throw new SQLException("Guild member grade differs from the saved request");
         }
       }
-
-      return new GuildDao.Change(0, currentGuild, identifier, true);
     }
   }
 }

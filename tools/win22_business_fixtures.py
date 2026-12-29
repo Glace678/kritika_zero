@@ -45,6 +45,8 @@ def verify(jar, work):
     files = [source / (name.replace(".", "/") + ".java") for name in CASES]
     # The reward transfer fixture uses this support class; it is not a thirteenth runnable case.
     files.append(source / "org/jfzr/data/dao/StageSettlementHistoryRegression.java")
+    # Scene and governance fixtures share one runnable entry; compile the ordinary support class.
+    files.append(source / "org/jfzr/game/GuildGovernanceRegression.java")
     cmd = ["javac", "--release", "21", "-encoding", "UTF-8", "-cp", cp, "-d", classes, *files]
     if invoke(cmd, work, "compile.log"):
         raise RuntimeError("Fixture compilation failed; inspect the private compile log")
