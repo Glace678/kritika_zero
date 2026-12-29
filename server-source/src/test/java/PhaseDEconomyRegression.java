@@ -57,6 +57,9 @@ public final class PhaseDEconomyRegression {
       testCrossPlayerMailAndFullBagRollback(db);
       testAuctionFullCategoriesAndAccounting(db);
       testAuctionExpiryViaMail(db);
+      testFullBagPartialStackTradeRefund(db);
+      testFullBagEquipmentRefundToMail(db);
+      testRecoveryIsolatesSingleCorruptSession(db);
     }
     System.out.println("PASS PhaseDEconomyRegression checks=" + checks);
   }
@@ -435,5 +438,216 @@ public final class PhaseDEconomyRegression {
     mail.claimDetailed(3L, carolMails.getFirst().message().id());
     check(scalar(db, "SELECT gold FROM game_character WHERE id=3") == c3 - 200L, "Carol paid winning bid");
     check(scalar(db, "SELECT stack_count FROM character_inventory WHERE character_id=3 AND item_id='Material_Ore_01'") == 2L, "Carol received won stack");
+  }
+
+  private record LedgerTotals(long gold, long dia, long items) {}
+
+  private static LedgerTotals snapshotTotals(Database db) throws Exception {
+    long totalGold =
+        scalar(db, "SELECT COALESCE(SUM(gold),0) FROM game_character")
+            + scalar(db, "SELECT COALESCE(SUM(amount),0) FROM trade_escrow_currency WHERE asset='GOLD' AND state='HELD'")
+            + scalar(db, "SELECT COALESCE(SUM(gold),0) FROM track2_mail WHERE claimed=0");
+    long totalDia =
+        scalar(db, "SELECT COALESCE(SUM(dia),0) FROM game_character")
+            + scalar(db, "SELECT COALESCE(SUM(amount),0) FROM trade_escrow_currency WHERE asset='DIA' AND state='HELD'")
+            + scalar(db, "SELECT COALESCE(SUM(m.dia),0) FROM mail_currency_meta m JOIN track2_mail t ON t.id=m.mail_id WHERE t.claimed=0");
+    long totalItems =
+        scalar(db, "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory")
+            + scalar(db, "SELECT COALESCE(SUM(stack_count),0) FROM trade_escrow_items WHERE state='HELD'")
+            + scalar(db, "SELECT COALESCE(SUM(stack_count),0) FROM mail_attachments WHERE state='HELD'");
+    return new LedgerTotals(totalGold, totalDia, totalItems);
+  }
+
+  private static void checkConserved(Database db, LedgerTotals expected, String label) throws Exception {
+    LedgerTotals now = snapshotTotals(db);
+    check(now.gold() == expected.gold(), label + " gold conserved");
+    check(now.dia() == expected.dia(), label + " dia conserved");
+    check(now.items() == expected.items(), label + " items conserved");
+  }
+
+  private static void checkNoHeldEscrow(Database db, String tradeId, String label) throws Exception {
+    check(scalar(db, "SELECT COALESCE(SUM(amount),0) FROM trade_escrow_currency WHERE trade_id='" + tradeId + "' AND state='HELD'") == 0L,
+        label + " held currency cleared");
+    check(scalar(db, "SELECT COALESCE(SUM(stack_count),0) FROM trade_escrow_items WHERE trade_id='" + tradeId + "' AND state='HELD'") == 0L,
+        label + " held items cleared");
+  }
+
+  private static void testFullBagPartialStackTradeRefund(Database db) throws Exception {
+    var svc = new TradeTransactionService(db);
+    var mail = new MailService(db);
+    for (var m : mail.listDetailed(1L)) {
+      mail.remove(1L, m.message().id());
+    }
+    // Prepare Alice's CONSUME_TAB (tab=1) as 32/32 full: slot 0 has 10 potions, slots 1..31 have full 99 stacks.
+    exec(db, "DELETE FROM character_inventory WHERE character_id=1 AND tab=1");
+    exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level,option_choice) "
+        + "VALUES(1,100,0,5000,0,'Consume_Potion_01',12,'MIDDLE',0.0,10,0,1,0,NULL)");
+    for (int slot = 1; slot < 32; slot++) {
+      exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level,option_choice) "
+          + "VALUES(1," + (100 + slot) + "," + slot + "," + (5000 + slot)
+          + ",0,'Consume_Potion_01',12,'MIDDLE',0.0,99,0,1,0,NULL)");
+    }
+    long aliceGold0 = gold(db, 1L);
+    long aliceDia0 = scalar(db, "SELECT dia FROM game_character WHERE id=1");
+    LedgerTotals baseline = snapshotTotals(db);
+
+    // 1a. Full-bag partial stack escrow + cancelTrade merges back into slot 0 without RewardInventory.Full.
+    var s1 = svc.beginOpenTrade(1L, 2L, "Bob");
+    svc.putItem(1L, s1.tradeId(), 1, 0, 3, 5000L);
+    svc.putCurrencyOffer(1L, s1.tradeId(), 300L, 100L);
+    check(scalar(db, "SELECT stack_count FROM character_inventory WHERE character_id=1 AND tab=1 AND slot_index=0") == 7L,
+        "partial stack deducted in slot 0");
+    checkConserved(db, baseline, "full-bag partial stack after escrow");
+    var cancelled = svc.cancelTrade(1L, s1.tradeId());
+    check("ROLLED_BACK".equals(cancelled.status()), "full-bag partial stack cancel ROLLED_BACK");
+    check(scalar(db, "SELECT stack_count FROM character_inventory WHERE character_id=1 AND tab=1 AND slot_index=0") == 10L,
+        "partial stack merged back into original slot");
+    check(scalar(db, "SELECT count(*) FROM character_inventory WHERE character_id=1 AND tab=1") == 32L,
+        "no extra slot created on stack merge");
+    check(gold(db, 1L) == aliceGold0 && scalar(db, "SELECT dia FROM game_character WHERE id=1") == aliceDia0,
+        "currencies returned after full-bag stack cancel");
+    checkNoHeldEscrow(db, s1.tradeId(), "full-bag partial stack cancel");
+    checkConserved(db, baseline, "full-bag partial stack after cancel");
+
+    // 1b. Same scenario via recoverPendingEscrows (crash recovery path).
+    var s2 = svc.beginOpenTrade(1L, 2L, "Bob");
+    svc.putItem(1L, s2.tradeId(), 1, 0, 3, 5000L);
+    svc.putCurrencyOffer(1L, s2.tradeId(), 300L, 100L);
+    checkConserved(db, baseline, "full-bag partial stack before recovery");
+    var rec = TradeTransactionService.recoverPendingEscrows(db);
+    check(rec.sessionsRolledBack() == 1 && rec.itemsReturned() == 1
+        && rec.goldReturned() == 300L && rec.diaReturned() == 100L,
+        "full-bag partial stack recovery report");
+    check("ROLLED_BACK".equals(svc.getSession(s2.tradeId()).status()), "recovered session ROLLED_BACK");
+    check(scalar(db, "SELECT stack_count FROM character_inventory WHERE character_id=1 AND tab=1 AND slot_index=0") == 10L,
+        "partial stack merged back on recovery");
+    check(gold(db, 1L) == aliceGold0 && scalar(db, "SELECT dia FROM game_character WHERE id=1") == aliceDia0,
+        "currencies returned on recovery");
+    checkNoHeldEscrow(db, s2.tradeId(), "full-bag partial stack recovery");
+    checkConserved(db, baseline, "full-bag partial stack after recovery");
+
+    // 1c. Partial merge hitting MaxStackCount=99 overflows remainder to system mail.
+    exec(db, "UPDATE character_inventory SET stack_count=99 WHERE character_id=1 AND tab=1 AND slot_index=0");
+    LedgerTotals overflowBase = snapshotTotals(db);
+    var s3 = svc.beginOpenTrade(1L, 2L, "Bob");
+    svc.putItem(1L, s3.tradeId(), 1, 0, 3, 5000L);
+    // Simulate stack growing to 98 while 3 are escrowed (only 1 space remains in slot 0).
+    exec(db, "UPDATE character_inventory SET stack_count=98 WHERE character_id=1 AND tab=1 AND slot_index=0");
+    LedgerTotals afterGrow = new LedgerTotals(overflowBase.gold(), overflowBase.dia(), overflowBase.items() + 2);
+    svc.cancelTrade(1L, s3.tradeId());
+    check(scalar(db, "SELECT stack_count FROM character_inventory WHERE character_id=1 AND tab=1 AND slot_index=0") == 99L,
+        "slot 0 capped at MaxStackCount=99");
+    checkConserved(db, afterGrow, "partial merge + mail overflow conserved");
+    var overflowInbox = mail.listDetailed(1L);
+    check(overflowInbox.size() == 1 && overflowInbox.getFirst().attachments().size() == 1
+        && overflowInbox.getFirst().attachments().getFirst().stackCount() == 2,
+        "overflow remainder 2 delivered via system mail");
+    exec(db, "DELETE FROM character_inventory WHERE character_id=1 AND tab=1 AND slot_index=31");
+    mail.claimDetailed(1L, overflowInbox.getFirst().message().id());
+    mail.remove(1L, overflowInbox.getFirst().message().id());
+    exec(db, "DELETE FROM character_inventory WHERE character_id=1 AND tab=1 AND slot_index>=1");
+  }
+
+  private static void testFullBagEquipmentRefundToMail(Database db) throws Exception {
+    var svc = new TradeTransactionService(db);
+    var mail = new MailService(db);
+    // Clear any leftover Alice mails from earlier tests.
+    for (var m : mail.listDetailed(1L)) {
+      mail.remove(1L, m.message().id());
+    }
+    int equipSlot = (int) scalar(db, "SELECT slot_index FROM character_inventory WHERE character_id=1 AND item_serial=1001 AND equipped=0");
+    long aliceGold0 = gold(db, 1L);
+    long aliceDia0 = scalar(db, "SELECT dia FROM game_character WHERE id=1");
+    LedgerTotals beforeFill = snapshotTotals(db);
+
+    // 2a. Escrow non-stackable enhanced equipment, then fill all 32 slots in EQUIPMENT_TAB (tab=0).
+    var s1 = svc.beginOpenTrade(1L, 2L, "Bob");
+    svc.putItem(1L, s1.tradeId(), 0, equipSlot, 1, 1001L);
+    svc.putCurrencyOffer(1L, s1.tradeId(), 200L, 50L);
+    checkConserved(db, beforeFill, "equip escrow before bag fill");
+    int filled = 0;
+    for (int slot = 0; slot < 32; slot++) {
+      if (scalar(db, "SELECT count(*) FROM character_inventory WHERE character_id=1 AND tab=0 AND equipped=0 AND slot_index=" + slot) == 0L) {
+        exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab) "
+            + "VALUES(1," + (700 + slot) + "," + slot + "," + (7000 + slot)
+            + ",0,'Equip_Blade_01',10,'RARE',100.0,1,0,0)");
+        filled++;
+      }
+    }
+    LedgerTotals baseline = new LedgerTotals(beforeFill.gold(), beforeFill.dia(), beforeFill.items() + filled);
+    var cancelled = svc.cancelTrade(1L, s1.tradeId());
+    check("ROLLED_BACK".equals(cancelled.status()), "full-bag equip cancel ROLLED_BACK");
+    check(gold(db, 1L) == aliceGold0 && scalar(db, "SELECT dia FROM game_character WHERE id=1") == aliceDia0,
+        "currencies returned on full-bag equip cancel");
+    checkNoHeldEscrow(db, s1.tradeId(), "full-bag equip cancel");
+    checkConserved(db, baseline, "full-bag equip cancel conserved");
+    var inbox1 = mail.listDetailed(1L);
+    check(inbox1.size() == 1 && inbox1.getFirst().attachments().size() == 1
+        && inbox1.getFirst().attachments().getFirst().itemUid() == 1001L,
+        "equipment refunded to system mail attachment");
+    // Both parties can immediately start a new trade.
+    var probe = svc.beginOpenTrade(1L, 2L, "Bob");
+    svc.cancelTrade(2L, probe.tradeId());
+    // Free 1 slot and claim refunded equipment from mail.
+    exec(db, "DELETE FROM character_inventory WHERE character_id=1 AND tab=0 AND item_serial>=7000 AND slot_index=31");
+    LedgerTotals afterFree = new LedgerTotals(baseline.gold(), baseline.dia(), baseline.items() - 1);
+    mail.claimDetailed(1L, inbox1.getFirst().message().id());
+    mail.remove(1L, inbox1.getFirst().message().id());
+    check(scalar(db, "SELECT character_id FROM character_inventory WHERE item_serial=1001") == 1L,
+        "claimed refunded equipment back to Alice");
+    check(scalar(db, "SELECT enhance_level FROM character_inventory WHERE item_serial=1001") == 7L,
+        "claimed refunded equipment preserved enhance_level");
+    checkConserved(db, afterFree, "after claiming refunded equipment");
+
+    // 2b. Same full-bag equipment refund via recoverPendingEscrows + idempotency check.
+    int newEquipSlot = (int) scalar(db, "SELECT slot_index FROM character_inventory WHERE character_id=1 AND item_serial=1001 AND equipped=0");
+    var s2 = svc.beginOpenTrade(1L, 2L, "Bob");
+    svc.putItem(1L, s2.tradeId(), 0, newEquipSlot, 1, 1001L);
+    svc.putCurrencyOffer(1L, s2.tradeId(), 150L, 25L);
+    exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab) "
+        + "VALUES(1,799," + newEquipSlot + ",7999,0,'Equip_Blade_01',10,'RARE',100.0,1,0,0)");
+    LedgerTotals recBase = new LedgerTotals(afterFree.gold(), afterFree.dia(), afterFree.items() + 1);
+    var rec1 = TradeTransactionService.recoverPendingEscrows(db);
+    check(rec1.sessionsRolledBack() == 1 && rec1.itemsReturned() == 1
+        && rec1.goldReturned() == 150L && rec1.diaReturned() == 25L,
+        "full-bag equip recovery report");
+    var rec2 = TradeTransactionService.recoverPendingEscrows(db);
+    check(rec2.sessionsRolledBack() == 0 && rec2.itemsReturned() == 0,
+        "full-bag equip recovery idempotent");
+    var inbox2 = mail.listDetailed(1L);
+    check(inbox2.size() == 1 && inbox2.getFirst().attachments().size() == 1,
+        "recovery created exactly one mail without duplicates");
+    checkConserved(db, recBase, "full-bag equip recovery conserved");
+    exec(db, "DELETE FROM character_inventory WHERE character_id=1 AND tab=0 AND item_serial>=7000");
+    mail.claimDetailed(1L, inbox2.getFirst().message().id());
+    mail.remove(1L, inbox2.getFirst().message().id());
+  }
+
+  private static void testRecoveryIsolatesSingleCorruptSession(Database db) throws Exception {
+    var svc = new TradeTransactionService(db);
+    exec(db, "INSERT INTO game_character(id,name,gold,dia,level) VALUES (4,'Dave',1000,100,60)");
+    long aliceGold0 = gold(db, 1L);
+    long aliceDia0 = scalar(db, "SELECT dia FROM game_character WHERE id=1");
+    var bad = svc.beginOpenTrade(4L, 3L, "Carol");
+    svc.putCurrencyOffer(4L, bad.tradeId(), 100L, 10L);
+    var good = svc.beginOpenTrade(1L, 2L, "Bob");
+    svc.putCurrencyOffer(1L, good.tradeId(), 250L, 40L);
+    // Corrupt the bad session by removing Dave from game_character so refund throws non-full-bag error.
+    exec(db, "DELETE FROM game_character WHERE id=4");
+
+    var report = TradeTransactionService.recoverPendingEscrows(db);
+    check(report.sessionsRolledBack() == 1 && report.goldReturned() == 250L && report.diaReturned() == 40L,
+        "isolated recovery succeeded for healthy session despite corrupt sibling");
+    check("ROLLED_BACK".equals(svc.getSession(good.tradeId()).status()), "healthy session rolled back");
+    check("OPEN".equals(svc.getSession(bad.tradeId()).status()), "corrupt session left untouched");
+    check(gold(db, 1L) == aliceGold0 && scalar(db, "SELECT dia FROM game_character WHERE id=1") == aliceDia0,
+        "healthy session currencies restored");
+    checkNoHeldEscrow(db, good.tradeId(), "healthy recovered session");
+    // Healthy participants can immediately open a new trade.
+    var next = svc.beginOpenTrade(1L, 2L, "Bob");
+    svc.cancelTrade(1L, next.tradeId());
+    // Clean up corrupt test fixture rows.
+    exec(db, "DELETE FROM trade_escrow_currency WHERE trade_id='" + bad.tradeId() + "'");
+    exec(db, "DELETE FROM trade_sessions WHERE trade_id='" + bad.tradeId() + "'");
   }
 }

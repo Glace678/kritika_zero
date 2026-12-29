@@ -10,7 +10,9 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.ArrayList;
 import java.util.BitSet;
+import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import org.jfzr.data.Database;
@@ -200,6 +202,87 @@ public final class TradeModels {
         return rows.next();
       }
     }
+  }
+
+  public static int tryMergeRestoredStack(
+      Connection connection, long ownerId, EscrowedItemSpec item) throws SQLException {
+    if (item.stackCount() <= 0) {
+      throw new IllegalArgumentException("Invalid escrowed item payload");
+    }
+    if (item.enhanceLevel() != 0) {
+      return item.stackCount();
+    }
+    int maxStack = queryMaxStackCount(connection, item.itemRowId(), item.itemId());
+    if (maxStack <= 1) {
+      return item.stackCount();
+    }
+    int remaining = item.stackCount();
+    for (long[] target : findMergeTargets(connection, ownerId, item, maxStack)) {
+      if (remaining <= 0) {
+        break;
+      }
+      int add = Math.min(remaining, maxStack - (int) target[1]);
+      if (add <= 0) {
+        continue;
+      }
+      int updated =
+          EconomyTransaction.change(
+              connection,
+              "UPDATE character_inventory SET stack_count=stack_count+? "
+                  + "WHERE id=? AND character_id=? AND stack_count=? AND equipped=0",
+              add, target[0], ownerId, (int) target[1]);
+      if (updated != 1) {
+        throw new IllegalStateException("Inventory stack changed concurrently");
+      }
+      remaining -= add;
+    }
+    return remaining;
+  }
+
+  private static int queryMaxStackCount(Connection connection, long itemRowId, String itemId)
+      throws SQLException {
+    if (itemId == null || itemId.isBlank() || !tableExists(connection, "ItemInfo")) {
+      return 1;
+    }
+    String sql = "SELECT COALESCE(MaxStackCount,1) FROM ItemInfo WHERE row_id=? AND Id=? LIMIT 1";
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      stmt.setLong(1, itemRowId);
+      stmt.setString(2, itemId);
+      try (ResultSet rows = stmt.executeQuery()) {
+        return rows.next() ? rows.getInt(1) : 1;
+      }
+    }
+  }
+
+  private static List<long[]> findMergeTargets(
+      Connection connection, long ownerId, EscrowedItemSpec item, int maxStack) throws SQLException {
+    String sql =
+        "SELECT id,stack_count FROM character_inventory "
+            + "WHERE character_id=? AND tab=? AND equipped=0 AND slot_index>=0 "
+            + "AND item_id=? AND item_row_id=? AND COALESCE(grade,'LOW')=? "
+            + "AND COALESCE(enhance_level,0)=0 AND COALESCE(option_choice,'')=? "
+            + "AND expire_time IS NULL AND stack_count<? "
+            + "ORDER BY CASE "
+            + "WHEN COALESCE(NULLIF(((COALESCE(item_serial_hi,0)<<32)|(item_serial&4294967295)),0),id)=? THEN 0 "
+            + "WHEN slot_index=? THEN 1 ELSE 2 END, slot_index ASC, id ASC";
+    var targets = new ArrayList<long[]>();
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      stmt.setLong(1, ownerId);
+      stmt.setInt(2, item.tab());
+      stmt.setString(3, item.itemId());
+      stmt.setLong(4, item.itemRowId());
+      stmt.setString(5, item.grade() == null ? "LOW" : item.grade());
+      stmt.setString(6, item.optionChoice() == null ? "" : item.optionChoice());
+      stmt.setInt(7, maxStack);
+      stmt.setLong(8, item.originUid());
+      stmt.setInt(9, item.originSlot());
+      try (ResultSet rows = stmt.executeQuery()) {
+        while (rows.next()) {
+          targets.add(new long[] {rows.getLong(1), rows.getInt(2)});
+        }
+      }
+    }
+    return targets;
   }
 
   public static void insertRestoredItem(

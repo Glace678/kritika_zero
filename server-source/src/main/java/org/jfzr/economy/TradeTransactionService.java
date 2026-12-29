@@ -17,8 +17,11 @@ import java.util.List;
 import java.util.UUID;
 import org.jfzr.data.Database;
 import org.jfzr.economy.TradeModels.*;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 public final class TradeTransactionService {
+  private static final Logger log = LoggerFactory.getLogger(TradeTransactionService.class);
   private static final int DIA_FEE_DIVISOR = 20;
   private final Database db;
 
@@ -292,21 +295,46 @@ public final class TradeTransactionService {
   }
 
   public static RecoveryReport recoverPendingEscrows(Database db) throws Exception {
+    List<String> pendingIds =
+        TradeModels.runImmediate(
+            db,
+            connection -> {
+              ensureSchema(connection);
+              return listPendingSessions(connection).stream()
+                  .map(TradeSession::tradeId)
+                  .toList();
+            });
+    int sessions = 0;
+    int items = 0;
+    long gold = 0L;
+    long dia = 0L;
+    for (String tradeId : pendingIds) {
+      try {
+        var refund = recoverSingleSession(db, tradeId);
+        if (refund == null) {
+          continue;
+        }
+        sessions++;
+        items += refund.items();
+        gold += refund.gold();
+        dia += refund.diamonds();
+      } catch (Exception ex) {
+        log.warn("Failed to recover pending trade session {}: {}", tradeId, ex.getMessage(), ex);
+      }
+    }
+    return new RecoveryReport(sessions, items, gold, dia);
+  }
+
+  private static TradeSettlement.Refund recoverSingleSession(Database db, String tradeId)
+      throws Exception {
     return TradeModels.runImmediate(
         db,
         connection -> {
-          ensureSchema(connection);
-          List<TradeSession> pending = listPendingSessions(connection);
-          int items = 0;
-          long gold = 0L;
-          long dia = 0L;
-          for (TradeSession session : pending) {
-            var refund = TradeSettlement.refund(connection, session);
-            items += refund.items();
-            gold += refund.gold();
-            dia += refund.diamonds();
+          TradeSession session = loadSession(connection, tradeId);
+          if ("COMMITTED".equals(session.status()) || "ROLLED_BACK".equals(session.status())) {
+            return null;
           }
-          return new RecoveryReport(pending.size(), items, gold, dia);
+          return TradeSettlement.refund(connection, session);
         });
   }
 

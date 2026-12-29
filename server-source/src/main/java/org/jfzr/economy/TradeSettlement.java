@@ -13,6 +13,7 @@ import java.time.Instant;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.economy.TradeModels.EscrowedItem;
 import org.jfzr.economy.TradeModels.EscrowedItemSpec;
 import org.jfzr.economy.TradeModels.SettlementResult;
@@ -134,7 +135,7 @@ final class TradeSettlement {
     String tradeId = session.tradeId();
     var items = loadEscrowedItems(conn, tradeId, "HELD");
     for (var item : items) {
-      TradeModels.insertRestoredItem(conn, item.ownerId(), toSpec(item));
+      restoreEscrowedItem(conn, tradeId, item);
     }
     EconomyTransaction.change(conn,
         "UPDATE trade_escrow_items SET state='RETURNED' WHERE trade_id=? AND state='HELD'", tradeId);
@@ -158,6 +159,32 @@ final class TradeSettlement {
         "UPDATE trade_sessions SET status='ROLLED_BACK',version=version+1,updated_at=? WHERE trade_id=?",
         Instant.now().getEpochSecond(), tradeId);
     return new Refund(items.size(), gold, diamonds);
+  }
+
+  private static void restoreEscrowedItem(Connection conn, String tradeId, EscrowedItem item)
+      throws Exception {
+    EscrowedItemSpec spec = toSpec(item);
+    int remaining = TradeModels.tryMergeRestoredStack(conn, item.ownerId(), spec);
+    if (remaining <= 0) {
+      return;
+    }
+    EscrowedItemSpec leftover =
+        remaining == spec.stackCount() ? spec : withStackCount(spec, remaining);
+    try {
+      TradeModels.insertRestoredItem(conn, item.ownerId(), leftover);
+    } catch (RewardInventory.Full bagFull) {
+      String sourceKey = "trade-refund:" + tradeId + ":" + item.escrowId();
+      MailService.deliverEscrowedItem(
+          conn, item.ownerId(), sourceKey, "交易取消退回",
+          "背包已满，已将交易托管物品退回至系统邮件。", 0, 0L, 0L,
+          MailService.DEFAULT_SENDER, "SYSTEM", leftover);
+    }
+  }
+
+  private static EscrowedItemSpec withStackCount(EscrowedItemSpec spec, int stackCount) {
+    return new EscrowedItemSpec(spec.itemUid(), spec.originUid(), spec.itemId(), spec.itemRowId(),
+        spec.grade(), spec.durability(), stackCount, spec.enhanceLevel(), spec.optionChoice(),
+        spec.tab(), spec.originSlot());
   }
 
   private static EscrowedItemSpec toSpec(EscrowedItem item) {
