@@ -113,17 +113,24 @@ public final class P12WaveStateDao {
     }
   }
 
-  <T> T runRead(SqlWriteWork<T> work) {
+  public <T> T runRead(SqlWriteWork<T> work) {
     ensureSchemaCommitted();
     if (this.batchEngine != null) {
       try {
         return this.batchEngine.read(work::execute);
+      } catch (BusinessRejectionException rejected) {
+        throw rejected;
       } catch (Exception failure) {
+        if (failure.getCause() instanceof BusinessRejectionException rejected) {
+          throw rejected;
+        }
         throw new IllegalStateException("P12 WAL batch read failed", failure);
       }
     }
     try (Connection connection = this.database.open()) {
       return work.execute(connection);
+    } catch (BusinessRejectionException rejected) {
+      throw rejected;
     } catch (SQLException failure) {
       throw new IllegalStateException("P12 SQLite read failed", failure);
     }
