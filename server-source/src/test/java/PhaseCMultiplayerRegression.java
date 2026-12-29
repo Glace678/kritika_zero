@@ -459,6 +459,7 @@ public final class PhaseCMultiplayerRegression {
         created.partySerial());
     check(seen.equals(PartyModels.PARTY_C2S_OPCODES), "expected all 17 party ops, got " + seen.size());
     testPartyCharacterUnbindAndSessionGuards();
+    testEnterWaitingStateMachine();
   }
 
   private static void testPartyCharacterUnbindAndSessionGuards() {
@@ -644,6 +645,10 @@ public final class PhaseCMultiplayerRegression {
         .u8(1));
     sendParty(parties, seen, leader, PartyModels.OP_C2S_START_ENTER_WAITING, new PacketWriter().u32(1));
     check(rxOps.get(3).contains(PartyModels.OP_S2C_COMPLETE_ENTER_WAITING), "0xD68F sent");
+    var postStart = parties.getPartyInfo(partySerial);
+    check(postStart != null && !postStart.enterWaiting()
+        && postStart.members().stream().noneMatch(PartyModels.MemberSnapshot::ready),
+        "sync fast path resets enterWaiting and member ready");
     check(guest.characterId() == 4, "Dave present");
   }
 
@@ -752,6 +757,151 @@ public final class PhaseCMultiplayerRegression {
     check(parties.disbandParty(member).status() == PartyModels.Status.OK
         && parties.getPartyInfo(partySerial) == null, "Bob disbanded");
     check(guest.characterId() == 4, "unused peer ok");
+  }
+
+  private record WaitingFixture(
+      PartyRuntimeService parties,
+      Map<Integer, List<Integer>> rxOps,
+      Session alice,
+      Session bob,
+      Session carol,
+      int partySerial) {}
+
+  private static WaitingFixture makeThreeMemberParty() {
+    SessionManager sessions = new SessionManager();
+    Map<Integer, List<Integer>> rxOps = new HashMap<>();
+    PartyRuntimeService parties =
+        new PartyRuntimeService(sessions, new RoomInviteLobbyService(), st -> true, (peer, pkt) ->
+            rxOps.computeIfAbsent(peer.characterId(), k -> new ArrayList<>()).add(pkt.opcode()));
+    Session alice = makeSession(sessions, 1, "Alice", "TownA", "S1", 0f, 0f);
+    Session bob = makeSession(sessions, 2, "Bob", "TownA", "S1", 5f, 0f);
+    Session carol = makeSession(sessions, 3, "Carol", "TownA", "S1", 8f, 0f);
+    var created = parties.createParty(alice, "WaitRun", "TownA", 101, "TownA", 2, 4, "", true);
+    parties.invite(alice, "Bob");
+    parties.respondInvite(bob, 0);
+    parties.invite(alice, "Carol");
+    parties.respondInvite(carol, 0);
+    rxOps.values().forEach(List::clear);
+    return new WaitingFixture(parties, rxOps, alice, bob, carol, created.party().partySerial());
+  }
+
+  private static void checkWaitingReset(PartyRuntimeService parties, int partySerial, String label) {
+    var snap = parties.getPartyInfo(partySerial);
+    check(snap != null && !snap.enterWaiting(), label + ": enterWaiting reset to false");
+    check(snap.members().stream().noneMatch(PartyModels.MemberSnapshot::ready),
+        label + ": all member ready flags reset to false");
+  }
+
+  private static void testEnterWaitingStateMachine() {
+    testAsyncReadyCompletesEnterWaiting();
+    testKickUnreadyCompletesEnterWaiting();
+    testLeaveUnreadyCompletesEnterWaiting();
+    testActiveRunGuardsRestartUntilCompleted();
+  }
+
+  private static void testAsyncReadyCompletesEnterWaiting() {
+    var f = makeThreeMemberParty();
+    f.parties().setReady(f.alice(), true);
+    f.parties().setReady(f.bob(), true);
+    var waitRes = f.parties().startEnterWaiting(f.alice(), 2);
+    check(waitRes.status() == PartyModels.Status.NOT_READY, "async start returns NOT_READY");
+    check(f.parties().getPartyInfo(f.partySerial()).enterWaiting(), "enterWaiting stays true");
+    check(f.parties().dungeonSync().snapshot(f.partySerial()) == null, "no run before all ready");
+    check(!f.rxOps().get(1).contains(PartyModels.OP_S2C_COMPLETE_ENTER_WAITING),
+        "no 0xD68F before Carol ready");
+
+    check(f.parties().handle(f.carol(),
+        new Packet(PartyModels.OP_C2S_CHANGE_ENTER_WAITING_STATE, new PacketWriter().u8(1).toByteArray())),
+        "Carol 0x22E3 handled");
+    for (int id : List.of(1, 2, 3)) {
+      List<Integer> ops = f.rxOps().get(id);
+      int readyIdx = ops.lastIndexOf(PartyModels.OP_S2C_CHANGE_ENTER_WAITING_STATE);
+      int completeIdx = ops.lastIndexOf(PartyModels.OP_S2C_COMPLETE_ENTER_WAITING);
+      check(readyIdx >= 0 && completeIdx > readyIdx, "member " + id + " got 0x6C94 then 0xD68F");
+    }
+    var run = f.parties().dungeonSync().snapshot(f.partySerial());
+    check(run != null && run.parallelMazeStep() == 2, "dungeon run created with step=2");
+    checkWaitingReset(f.parties(), f.partySerial(), "async ready");
+  }
+
+  private static void testKickUnreadyCompletesEnterWaiting() {
+    var f = makeThreeMemberParty();
+    f.parties().setReady(f.alice(), true);
+    f.parties().setReady(f.bob(), true);
+    check(f.parties().startEnterWaiting(f.alice(), 3).status() == PartyModels.Status.NOT_READY,
+        "kick case waiting");
+    f.rxOps().values().forEach(List::clear);
+
+    PacketWriter kickW = new PacketWriter();
+    PartyModels.writeWString(kickW, "Carol");
+    check(f.parties().handle(f.alice(), new Packet(PartyModels.OP_C2S_KICK, kickW.toByteArray())),
+        "kick 0x8674 handled");
+    for (int id : List.of(1, 2)) {
+      List<Integer> ops = f.rxOps().get(id);
+      int leaveIdx = ops.indexOf(PartyModels.OP_S2C_LEAVE);
+      int completeIdx = ops.indexOf(PartyModels.OP_S2C_COMPLETE_ENTER_WAITING);
+      check(leaveIdx >= 0 && completeIdx > leaveIdx, "kick: member " + id + " got 0xA060 then 0xD68F");
+    }
+    check(!f.rxOps().get(3).contains(PartyModels.OP_S2C_COMPLETE_ENTER_WAITING),
+        "kicked Carol did not receive 0xD68F");
+    check(f.parties().dungeonSync().snapshot(f.partySerial()) != null, "kick launched dungeon run");
+    checkWaitingReset(f.parties(), f.partySerial(), "kick");
+  }
+
+  private static void testLeaveUnreadyCompletesEnterWaiting() {
+    var f = makeThreeMemberParty();
+    f.parties().setReady(f.alice(), true);
+    f.parties().setReady(f.bob(), true);
+    check(f.parties().startEnterWaiting(f.alice(), 4).status() == PartyModels.Status.NOT_READY,
+        "leave case waiting");
+    f.rxOps().values().forEach(List::clear);
+
+    check(f.parties().handle(f.carol(), new Packet(PartyModels.OP_C2S_LEAVE, new byte[0])),
+        "leave 0xF0B6 handled");
+    for (int id : List.of(1, 2)) {
+      List<Integer> ops = f.rxOps().get(id);
+      int leaveIdx = ops.indexOf(PartyModels.OP_S2C_LEAVE);
+      int completeIdx = ops.indexOf(PartyModels.OP_S2C_COMPLETE_ENTER_WAITING);
+      check(leaveIdx >= 0 && completeIdx > leaveIdx, "leave: member " + id + " got 0xA060 then 0xD68F");
+    }
+    check(!f.rxOps().get(3).contains(PartyModels.OP_S2C_COMPLETE_ENTER_WAITING),
+        "departed Carol did not receive 0xD68F");
+    check(f.parties().dungeonSync().snapshot(f.partySerial()) != null, "leave launched dungeon run");
+    checkWaitingReset(f.parties(), f.partySerial(), "leave");
+  }
+
+  private static void testActiveRunGuardsRestartUntilCompleted() {
+    var f = makeThreeMemberParty();
+    f.parties().setReady(f.alice(), true);
+    f.parties().setReady(f.bob(), true);
+    f.parties().setReady(f.carol(), true);
+    check(f.parties().startEnterWaiting(f.alice(), 1).status() == PartyModels.Status.OK,
+        "initial sync launch ok");
+    PartyDungeonSync ds = f.parties().dungeonSync();
+    var wave2 = ds.advanceWave(f.partySerial(), 2, Map.of(9001, 500L));
+    check(wave2 != null && wave2.waveIndex() == 2, "wave 2 active");
+    String firstRunId = wave2.runId();
+
+    f.parties().setReady(f.alice(), true);
+    f.parties().setReady(f.bob(), true);
+    f.parties().setReady(f.carol(), true);
+    f.rxOps().values().forEach(List::clear);
+    var dup = f.parties().startEnterWaiting(f.alice(), 1);
+    check(dup.status() == PartyModels.Status.INVALID_STATE && dup.code() == 9,
+        "active run rejects duplicate startEnterWaiting with INVALID_STATE");
+    check(f.rxOps().values().stream().allMatch(List::isEmpty),
+        "rejected startEnterWaiting broadcasts nothing");
+    var stillActive = ds.snapshot(f.partySerial());
+    check(stillActive != null && firstRunId.equals(stillActive.runId())
+        && stillActive.waveIndex() == 2, "active runId and waveIndex preserved");
+
+    check(ds.completeRun(f.partySerial()).completed(), "completeRun marks completed");
+    var restart = f.parties().startEnterWaiting(f.alice(), 2);
+    check(restart.status() == PartyModels.Status.OK, "restart allowed after completeRun");
+    var secondRun = ds.snapshot(f.partySerial());
+    check(secondRun != null && !firstRunId.equals(secondRun.runId())
+        && secondRun.waveIndex() == 1, "new runId created after completion");
+    checkWaitingReset(f.parties(), f.partySerial(), "post-complete restart");
   }
 
   private static void testAoiDefaultsAndMovementBroadcast() {
