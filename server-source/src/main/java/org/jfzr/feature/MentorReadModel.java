@@ -29,6 +29,12 @@ final class MentorReadModel {
     if (stateDao == null || selectSql == null || selectSql.isBlank()) {
       throw new BusinessRejectionException("invalid_mentor_query");
     }
+    final Object[] boundArgs;
+    if (args == null) {
+      boundArgs = new Object[0];
+    } else {
+      boundArgs = args;
+    }
     int safePage = Math.max(1, page);
     int safeSize = Math.max(1, Math.min(50, pageSize));
     return stateDao.runAtomic(
@@ -36,13 +42,13 @@ final class MentorReadModel {
         conn -> {
           ensureMentorSchema(conn);
           String countSql = "SELECT COUNT(*) FROM (" + selectSql + ")";
-          int total = (int) scalar(conn, countSql, args);
+          int total = (int) scalar(conn, countSql, boundArgs);
           int totalPages = Math.max(1, (total + safeSize - 1) / safeSize);
           int effectivePage = Math.min(safePage, totalPages);
           List<Long> items =
               safePage > totalPages
                   ? List.of()
-                  : readPage(conn, selectSql, args, safeSize, (effectivePage - 1) * safeSize);
+                  : readPage(conn, selectSql, boundArgs, safeSize, (effectivePage - 1) * safeSize);
           return new PageResult<>(List.copyOf(items), safePage, safeSize, total, totalPages);
         });
   }
@@ -115,6 +121,9 @@ final class MentorReadModel {
         false,
         conn -> {
           ensureMentorSchema(conn);
+          if (hasExistingPairBinding(conn, mentorId, apprenticeId)) {
+            throw new BusinessRejectionException("mentor_pair_already_bound");
+          }
           if (countActiveApprentices(conn, mentorId) >= MAX_ACTIVE_APPRENTICES_PER_MENTOR) {
             throw new BusinessRejectionException("mentor_apprentice_limit_reached");
           }
@@ -141,9 +150,24 @@ final class MentorReadModel {
             apprenticeId);
   }
 
+  private static boolean hasExistingPairBinding(
+      Connection conn, long mentorId, long apprenticeId) throws SQLException {
+    long existingPair =
+        scalar(
+            conn,
+            "SELECT COUNT(*) FROM p12_mentor_binding WHERE status IN ('PENDING','ACTIVE','GRADUATED') "
+                + "AND ((mentor_id=? AND apprentice_id=?) OR (mentor_id=? AND apprentice_id=?))",
+            mentorId,
+            apprenticeId,
+            apprenticeId,
+            mentorId);
+    return existingPair > 0;
+  }
+
   private static boolean hasBindingCapacity(
       Connection conn, long mentorId, long apprenticeId) throws SQLException {
-    return countActiveApprentices(conn, mentorId) < MAX_ACTIVE_APPRENTICES_PER_MENTOR
+    return !hasExistingPairBinding(conn, mentorId, apprenticeId)
+        && countActiveApprentices(conn, mentorId) < MAX_ACTIVE_APPRENTICES_PER_MENTOR
         && countActiveMentors(conn, apprenticeId) < MAX_ACTIVE_MENTORS_PER_APPRENTICE;
   }
 
@@ -188,6 +212,9 @@ final class MentorReadModel {
   }
 
   static List<MentorBinding> listBindings(P12WaveStateDao stateDao, long actorId) {
+    if (stateDao == null || actorId <= 0) {
+      throw new BusinessRejectionException("invalid_mentor_actor");
+    }
     return stateDao.runAtomic(
         false,
         conn -> {
