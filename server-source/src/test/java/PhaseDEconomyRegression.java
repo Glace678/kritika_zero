@@ -97,6 +97,7 @@ public final class PhaseDEconomyRegression {
       testFullBagEquipmentRefundToMail(db);
       testRecoveryIsolatesSingleCorruptSession(db);
       testCrossChannelUidCollisionSnapshotRekey();
+      testWalletCapCurrencyRefundFallback();
     }
     testVanillaMailProtocolLoop();
     System.out.println("PASS PhaseDEconomyRegression checks=" + checks);
@@ -1926,5 +1927,162 @@ public final class PhaseDEconomyRegression {
         + " AND option_choice='" + thirdPartyMarker + "'") == 1L,
         phase + ": third-party colliding item untouched");
     return newUid;
+  }
+
+  private static void testWalletCapCurrencyRefundFallback() throws Exception {
+    String[] paths = {"cancel", "disconnect", "expire", "recover"};
+    for (String path : paths) {
+      runWalletCapRefundScenario(path, true);
+      runWalletCapRefundScenario(path, false);
+    }
+    runWalletCapMixedCurrencyAndBoundsScenario();
+  }
+
+  private static void runWalletCapRefundScenario(String path, boolean isGold) throws Exception {
+    String label = path + "-" + (isGold ? "gold" : "dia");
+    Path dir = Files.createTempDirectory("jfzr-wallet-cap-" + label + "-");
+    try (Database db = new Database(dir.resolve("cap.db").toString(), SoloBalance.VANILLA)) {
+      initSchema(db);
+      exec(db, "UPDATE game_character SET name='Charlie' WHERE id=3");
+      exec(db, "UPDATE game_character SET gold=50000, dia=50000 WHERE id=1");
+      var svc = new TradeTransactionService(db);
+      var mail = new MailService(db);
+      mail.listDetailed(1L);
+      long escrowAmount = 10_000L;
+      long nearCap = (long) Integer.MAX_VALUE - 100L;
+
+      var session = svc.beginOpenTrade(1L, 2L, "Bob");
+      String tradeId = session.tradeId();
+      svc.putCurrency(1L, tradeId, isGold ? "GOLD" : "DIA", escrowAmount);
+      svc.putItem(2L, tradeId, 0, 0, 1, 2001L);
+
+      // Simulate external credit while trade is OPEN pushing Alice's wallet to Integer.MAX_VALUE - 100.
+      if (isGold) {
+        exec(db, "UPDATE game_character SET gold=" + nearCap + " WHERE id=1");
+      } else {
+        exec(db, "UPDATE game_character SET dia=" + nearCap + " WHERE id=1");
+      }
+      LedgerTotals expectedTotals = snapshotTotals(db);
+
+      if ("cancel".equals(path)) {
+        var cancelled = svc.cancelTrade(1L, tradeId);
+        check("ROLLED_BACK".equals(cancelled.status()), label + " cancelTrade status ROLLED_BACK");
+      } else if ("disconnect".equals(path)) {
+        P12SocialService.onCharacterDisconnect(db, 1L);
+      } else if ("expire".equals(path)) {
+        exec(db, "UPDATE trade_sessions SET updated_at=100 WHERE trade_id='" + tradeId + "'");
+        var report = TradeTransactionService.expireStaleSessions(db, 1000L, 60L, 60L);
+        check(report.sessionsRolledBack() == 1 && report.itemsReturned() == 1
+            && report.goldReturned() == (isGold ? escrowAmount : 0L)
+            && report.diaReturned() == (isGold ? 0L : escrowAmount),
+            label + " expireStaleSessions report");
+      } else {
+        var report = TradeTransactionService.recoverPendingEscrows(db);
+        check(report.sessionsRolledBack() == 1 && report.itemsReturned() == 1
+            && report.goldReturned() == (isGold ? escrowAmount : 0L)
+            && report.diaReturned() == (isGold ? 0L : escrowAmount),
+            label + " recoverPendingEscrows report");
+      }
+
+      check("ROLLED_BACK".equals(svc.getSession(tradeId).status()), label + " session ROLLED_BACK");
+      checkNoHeldEscrow(db, tradeId, label);
+      check(scalar(db, "SELECT character_id FROM character_inventory WHERE item_serial=2001") == 2L,
+          label + " Bob equipment uid=2001 restored to inventory");
+      check(scalar(db, "SELECT enhance_level FROM character_inventory WHERE item_serial=2001") == 3L,
+          label + " Bob equipment enhance_level preserved");
+
+      // Alice received exactly one system mail carrying the refunded currency; wallet unchanged at nearCap.
+      check(gold(db, 1L) == (isGold ? nearCap : 50_000L), label + " Alice gold wallet preserved");
+      check(scalar(db, "SELECT dia FROM game_character WHERE id=1") == (isGold ? 50_000L : nearCap),
+          label + " Alice dia wallet preserved");
+      var inbox = mail.listDetailed(1L);
+      check(inbox.size() == 1, label + " exactly one refund mail delivered");
+      var detail = inbox.getFirst();
+      check("SYSTEM".equals(detail.mailKind())
+          && "冒险者协会".equals(detail.senderName()),
+          label + " refund mail sender and kind");
+      check(detail.message().gold() == (isGold ? escrowAmount : 0L)
+          && detail.dia() == (isGold ? 0L : escrowAmount),
+          label + " refund mail currency exact");
+      checkConserved(db, expectedTotals, label + " after refund");
+
+      // Repeated crash recovery must be idempotent and never create duplicate mail.
+      var repeat = TradeTransactionService.recoverPendingEscrows(db);
+      check(repeat.sessionsRolledBack() == 0 && repeat.itemsReturned() == 0
+          && repeat.goldReturned() == 0L && repeat.diaReturned() == 0L,
+          label + " repeated recovery idempotent");
+      check(mail.listDetailed(1L).size() == 1, label + " no duplicate mail after repeated recovery");
+      checkConserved(db, expectedTotals, label + " after repeated recovery");
+
+      // Bob can immediately open a new trade with Charlie (no permanent OPEN deadlock).
+      var next = svc.beginOpenTrade(2L, 3L, "Charlie");
+      check("OPEN".equals(next.status()), label + " Bob immediately opened new trade with Charlie");
+      svc.cancelTrade(2L, next.tradeId());
+    }
+  }
+
+  private static void runWalletCapMixedCurrencyAndBoundsScenario() throws Exception {
+    Path dir = Files.createTempDirectory("jfzr-wallet-cap-mixed-");
+    try (Database db = new Database(dir.resolve("mixed.db").toString(), SoloBalance.VANILLA)) {
+      initSchema(db);
+      exec(db, "UPDATE game_character SET gold=50000, dia=50000 WHERE id=1");
+      var svc = new TradeTransactionService(db);
+      var mail = new MailService(db);
+      mail.listDetailed(1L);
+      var session = svc.beginOpenTrade(1L, 2L, "Bob");
+      String tradeId = session.tradeId();
+
+      // 1. Entry upper-bound validation rejects amounts > Integer.MAX_VALUE.
+      long overCap = (long) Integer.MAX_VALUE + 1L;
+      boolean rejectedGold = false;
+      try {
+        svc.putCurrency(1L, tradeId, "GOLD", overCap);
+      } catch (IllegalArgumentException expected) {
+        rejectedGold = true;
+      }
+      check(rejectedGold, "putCurrency rejects GOLD > Integer.MAX_VALUE");
+
+      boolean rejectedDia = false;
+      try {
+        svc.putCurrency(1L, tradeId, "DIA", overCap);
+      } catch (IllegalArgumentException expected) {
+        rejectedDia = true;
+      }
+      check(rejectedDia, "putCurrency rejects DIA > Integer.MAX_VALUE");
+
+      boolean rejectedOffer = false;
+      try {
+        svc.putCurrencyOffer(1L, tradeId, overCap, 10L);
+      } catch (IllegalArgumentException expected) {
+        rejectedOffer = true;
+      }
+      check(rejectedOffer, "putCurrencyOffer rejects gold > Integer.MAX_VALUE");
+
+      boolean rejectedOfferDia = false;
+      try {
+        svc.putCurrencyOffer(1L, tradeId, 10L, overCap);
+      } catch (IllegalArgumentException expected) {
+        rejectedOfferDia = true;
+      }
+      check(rejectedOfferDia, "putCurrencyOffer rejects dia > Integer.MAX_VALUE");
+
+      // 2. Simultaneous GOLD + DIA escrow where only GOLD overflows: GOLD -> mail, DIA -> wallet.
+      long nearCap = (long) Integer.MAX_VALUE - 100L;
+      svc.putCurrencyOffer(1L, tradeId, 10_000L, 500L);
+      exec(db, "UPDATE game_character SET gold=" + nearCap + " WHERE id=1");
+      LedgerTotals expectedTotals = snapshotTotals(db);
+
+      var cancelled = svc.cancelTrade(1L, tradeId);
+      check("ROLLED_BACK".equals(cancelled.status()), "mixed overflow cancel ROLLED_BACK");
+      checkNoHeldEscrow(db, tradeId, "mixed overflow");
+      check(gold(db, 1L) == nearCap, "mixed overflow Alice gold stayed at nearCap");
+      check(scalar(db, "SELECT dia FROM game_character WHERE id=1") == 50_000L,
+          "mixed overflow Alice non-overflowing dia credited directly to wallet");
+      var inbox = mail.listDetailed(1L);
+      check(inbox.size() == 1 && inbox.getFirst().message().gold() == 10_000
+          && inbox.getFirst().dia() == 0L,
+          "mixed overflow delivered only overflowing gold via system mail");
+      checkConserved(db, expectedTotals, "mixed overflow conserved");
+    }
   }
 }

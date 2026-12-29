@@ -279,7 +279,8 @@ public final class TradeTransactionService {
 
   public TradeCurrency putCurrency(long ownerId, String tradeId, String asset, long amount)
       throws Exception {
-    if (ownerId <= 0L || tradeId == null || tradeId.isBlank() || amount < 0L) {
+    if (ownerId <= 0L || tradeId == null || tradeId.isBlank()
+        || amount < 0L || amount > Integer.MAX_VALUE) {
       throw new IllegalArgumentException("Invalid trade currency request");
     }
     String normalized = asset == null ? "" : asset.trim().toUpperCase(java.util.Locale.ROOT);
@@ -299,7 +300,8 @@ public final class TradeTransactionService {
 
   /** One player offer edits both boxes. Neither wallet nor escrow may publish half of it. */
   public void putCurrencyOffer(long ownerId, String tradeId, long gold, long dia) throws Exception {
-    if (ownerId <= 0L || tradeId == null || tradeId.isBlank() || gold < 0L || dia < 0L) {
+    if (ownerId <= 0L || tradeId == null || tradeId.isBlank()
+        || gold < 0L || dia < 0L || gold > Integer.MAX_VALUE || dia > Integer.MAX_VALUE) {
       throw new IllegalArgumentException("Invalid trade offer");
     }
     TradeModels.runImmediate(db, connection -> {
