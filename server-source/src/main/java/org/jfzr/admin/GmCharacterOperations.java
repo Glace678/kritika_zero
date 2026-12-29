@@ -10,6 +10,8 @@ import java.sql.*;
 import java.util.*;
 
 final class GmCharacterOperations {
+  private static final org.slf4j.Logger log =
+      org.slf4j.LoggerFactory.getLogger(GmCharacterOperations.class);
   private final GmOperationServices services;
 
   GmCharacterOperations(GmOperationServices services) { this.services = services; }
@@ -56,6 +58,32 @@ final class GmCharacterOperations {
   Map<String, Object> updateRate(AdminAuth.Login user, Map<String, String> args)
       throws Exception {
     String key = text(args, "key", 32);
+    if (ServerTuning.isSecurityPolicyKey(key)
+        && (user == null || user.role() != AdminAuth.Role.SUPER_ADMIN)) {
+      String actor = user == null ? "unknown" : user.user();
+      AdminAuth.Role role = user == null ? AdminAuth.Role.VIEWER : user.role();
+      log.warn(
+          "Denied FairPlay security policy rate update: actor={} role={} key={} reason=super_admin_required",
+          actor,
+          role,
+          key);
+      AdminAuth.Login auditActor =
+          user != null ? user : new AdminAuth.Login(actor, role, "", now(), "unknown");
+      services.sql().write(
+          true,
+          connection -> {
+            GmDataOperations.ensureSchema(connection);
+            return services.audit().append(
+                connection,
+                auditActor,
+                "gm_denied",
+                key,
+                Map.of("key", key, "role", role.name()),
+                Map.of("action", "rates", "key", key, "reason", "super_admin_required"),
+                null);
+          });
+      throw new AdminAuth.Denied(403);
+    }
     double value = Double.parseDouble(args.getOrDefault("value", "NaN"));
     services.tuning().validate(key, value);
     double before = services.tuning().values.getOrDefault(key, ServerTuning.DEFAULT.get(key));

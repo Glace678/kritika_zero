@@ -112,6 +112,7 @@ public final class LiveGmAndBanRegression {
         verifyViewerWriteDenied(viewerClient, base);
         verifyMissingCsrf(adminClient, base, aCookie);
         verifyRates(db, adminClient, base, aCookie, csrf);
+        verifyFairPlayPolicyRateRbac(db, adminClient, base, aCookie, csrf);
         String charRb = verifyCharacterEdit(db, adminClient, base, aCookie, csrf);
         verifyCharacterRollback(db, adminClient, base, aCookie, csrf, charRb);
 
@@ -268,6 +269,196 @@ public final class LiveGmAndBanRegression {
     ok(
         Math.abs(ServerTuning.factor(db, "experience") - 1.0) < 1e-6,
         "ServerTuning restored to 1.0");
+  }
+
+  private static void verifyFairPlayPolicyRateRbac(
+      Database db, HttpClient adminClient, String base, String aCookie, String csrf)
+      throws Exception {
+    // Verify immutable SECURITY_POLICY_KEYS classification
+    ok(
+        ServerTuning.SECURITY_POLICY_KEYS.equals(
+            Set.of("enforce", "observe", "correct", "quarantine", "suspend")),
+        "SECURITY_POLICY_KEYS contains all 5 FairPlay keys");
+    boolean immutable = false;
+    try {
+      ServerTuning.SECURITY_POLICY_KEYS.add("experience");
+    } catch (UnsupportedOperationException expected) {
+      immutable = true;
+    }
+    ok(immutable, "SECURITY_POLICY_KEYS is immutable");
+    for (String policyKey : ServerTuning.SECURITY_POLICY_KEYS) {
+      ok(ServerTuning.isSecurityPolicyKey(policyKey), "isSecurityPolicyKey true for " + policyKey);
+    }
+    ok(!ServerTuning.isSecurityPolicyKey(null), "isSecurityPolicyKey false for null");
+    for (String econKey : List.of("experience", "gold", "drop", "enhance", "raid", "water", "fishing", "fatigue")) {
+      ok(!ServerTuning.isSecurityPolicyKey(econKey), "isSecurityPolicyKey false for " + econKey);
+    }
+
+    // Login as GM_OPERATOR
+    var opClient = HttpClient.newHttpClient();
+    var opLogin =
+        post(
+            opClient,
+            base + "/api/login",
+            null,
+            null,
+            form("user", "operator", "password", "Oper-Strong#2026!LiveGM"));
+    ok(opLogin.statusCode() == 200, "operator login 200");
+    String opCookie = extractCookie(opLogin);
+    String opCsrf = extractJsonString(opLogin.body(), "csrf");
+    ok(opCookie != null && opCsrf != null && opCsrf.length() >= 16, "operator cookie & csrf issued");
+
+    // GM_OPERATOR must be rejected (403) on all 5 FairPlay policy keys with DB, memory unchanged and audit logged
+    var policyAttempts =
+        new String[][] {
+          {"enforce", "0", "1.0"},
+          {"observe", "10", "30.0"},
+          {"correct", "50", "60.0"},
+          {"quarantine", "75", "85.0"},
+          {"suspend", "90", "100.0"},
+        };
+    for (String[] attempt : policyAttempts) {
+      String key = attempt[0];
+      String attemptedVal = attempt[1];
+      double expectedVal = Double.parseDouble(attempt[2]);
+      long deniedBefore;
+      try (var conn = db.open()) {
+        deniedBefore =
+            AdminSupport.scalar(
+                conn,
+                "SELECT COUNT(*) FROM p9_admin_audit_log WHERE action='gm_denied' AND actor='operator' AND target=?",
+                key);
+      }
+      var res =
+          post(
+              opClient,
+              base + "/api/gm",
+              opCookie,
+              opCsrf,
+              form("action", "rates", "key", key, "value", attemptedVal));
+      ok(
+          res.statusCode() == 403 && res.body().contains("access_denied"),
+          "GM_OPERATOR denied 403 on FairPlay key=" + key + " got=" + res.statusCode());
+      ok(
+          Math.abs(ServerTuning.factor(db, key) - expectedVal) < 1e-6,
+          "memory value unchanged for key=" + key + " got=" + ServerTuning.factor(db, key));
+      try (var conn = db.open()) {
+        var cfgRows =
+            AdminSupport.rows(conn, "SELECT value FROM p9_server_live_config WHERE key=?", key);
+        ok(
+            cfgRows.isEmpty()
+                || Math.abs(((Number) cfgRows.getFirst().get("value")).doubleValue() - expectedVal)
+                    < 1e-6,
+            "DB p9_server_live_config unchanged for key=" + key);
+        long deniedAfter =
+            AdminSupport.scalar(
+                conn,
+                "SELECT COUNT(*) FROM p9_admin_audit_log WHERE action='gm_denied' AND actor='operator' AND target=?",
+                key);
+        ok(deniedAfter == deniedBefore + 1, "denied attempt audited for key=" + key);
+        var lastDenied =
+            AdminSupport.rows(
+                conn,
+                "SELECT actor,role,target,after_json FROM p9_admin_audit_log "
+                    + "WHERE action='gm_denied' AND actor='operator' AND target=? ORDER BY id DESC LIMIT 1",
+                key);
+        ok(
+            !lastDenied.isEmpty()
+                && "GM_OPERATOR".equals(lastDenied.getFirst().get("role"))
+                && String.valueOf(lastDenied.getFirst().get("after_json"))
+                    .contains("super_admin_required"),
+            "denied audit captures role and reason for key=" + key);
+        ok(LiveGmOperator.verifyAuditChain(conn), "audit chain valid after denied key=" + key);
+      }
+    }
+
+    // GM_OPERATOR can still update economic multiplier keys
+    for (String[] econ :
+        new String[][] {
+          {"experience", "2.5"},
+          {"gold", "2.0"},
+          {"drop", "1.5"},
+        }) {
+      String key = econ[0];
+      double val = Double.parseDouble(econ[1]);
+      var opOk =
+          post(
+              opClient,
+              base + "/api/gm",
+              opCookie,
+              opCsrf,
+              form("action", "rates", "key", key, "value", econ[1]));
+      ok(
+          opOk.statusCode() == 200 && opOk.body().contains("\"ok\":true"),
+          "GM_OPERATOR allowed on economic key=" + key);
+      ok(
+          Math.abs(ServerTuning.factor(db, key) - val) < 1e-6,
+          "GM_OPERATOR updated memory for economic key=" + key);
+      // Restore economic rate to 1.0
+      var restore =
+          post(
+              opClient,
+              base + "/api/gm",
+              opCookie,
+              opCsrf,
+              form("action", "rates", "key", key, "value", "1.0"));
+      ok(restore.statusCode() == 200, "GM_OPERATOR restored economic key=" + key);
+    }
+
+    // SUPER_ADMIN can update all 5 FairPlay policy keys and restore them to defaults
+    var adminUpdates =
+        new String[][] {
+          {"enforce", "0", "0.0"},
+          {"observe", "25", "25.0"},
+          {"correct", "55", "55.0"},
+          {"quarantine", "80", "80.0"},
+          {"suspend", "95", "95.0"},
+        };
+    for (String[] upd : adminUpdates) {
+      String key = upd[0];
+      double expected = Double.parseDouble(upd[2]);
+      var admRes =
+          post(
+              adminClient,
+              base + "/api/gm",
+              aCookie,
+              csrf,
+              form("action", "rates", "key", key, "value", upd[1]));
+      ok(
+          admRes.statusCode() == 200 && admRes.body().contains("\"ok\":true"),
+          "SUPER_ADMIN allowed on FairPlay key=" + key + " got=" + admRes.statusCode());
+      ok(
+          Math.abs(ServerTuning.factor(db, key) - expected) < 1e-6,
+          "SUPER_ADMIN updated memory for key=" + key);
+      try (var conn = db.open()) {
+        var cfgRows =
+            AdminSupport.rows(conn, "SELECT value FROM p9_server_live_config WHERE key=?", key);
+        ok(
+            !cfgRows.isEmpty()
+                && Math.abs(((Number) cfgRows.getFirst().get("value")).doubleValue() - expected)
+                    < 1e-6,
+            "SUPER_ADMIN persisted key=" + key + " to p9_server_live_config");
+      }
+    }
+
+    // Restore FairPlay policy keys in strict threshold order so downstream tests see defaults
+    for (String[] restore :
+        new String[][] {
+          {"suspend", "100"},
+          {"quarantine", "85"},
+          {"correct", "60"},
+          {"observe", "30"},
+          {"enforce", "1"},
+        }) {
+      var res =
+          post(
+              adminClient,
+              base + "/api/gm",
+              aCookie,
+              csrf,
+              form("action", "rates", "key", restore[0], "value", restore[1]));
+      ok(res.statusCode() == 200, "SUPER_ADMIN restored FairPlay key=" + restore[0]);
+    }
   }
 
   private static String verifyCharacterEdit(
