@@ -8,6 +8,11 @@ package org.jfzr.feature.zenith;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -15,6 +20,8 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import javax.xml.XMLConstants;
 import javax.xml.parsers.DocumentBuilderFactory;
+import org.jfzr.data.Database;
+import org.jfzr.feature.WriteTxn;
 import org.w3c.dom.Element;
 import org.w3c.dom.Node;
 
@@ -71,7 +78,20 @@ public final class BossAvatarEncounterService {
 
   private final Map<String, RoleCombatDefinition> definitions;
   private final Map<String, Integer> attemptCounts = new ConcurrentHashMap<>();
-  private final Set<String> claimedRewards = ConcurrentHashMap.newKeySet();
+  private final Map<String, Set<Long>> sessionRewardClaims = new ConcurrentHashMap<>();
+
+  public static void ensureSchema(Connection conn) throws SQLException {
+    try (Statement st = conn.createStatement()) {
+      st.execute("CREATE TABLE IF NOT EXISTS boss_avatar_attempts ("
+          + "player_id INTEGER NOT NULL, encounter_id TEXT NOT NULL, cycle_key TEXT NOT NULL,"
+          + "used_count INTEGER NOT NULL, updated_at INTEGER NOT NULL,"
+          + "PRIMARY KEY(player_id, encounter_id, cycle_key))");
+      st.execute("CREATE TABLE IF NOT EXISTS boss_avatar_reward_claims ("
+          + "session_id TEXT NOT NULL, player_id INTEGER NOT NULL, gold INTEGER NOT NULL,"
+          + "tokens INTEGER NOT NULL, claimed_at INTEGER NOT NULL,"
+          + "PRIMARY KEY(session_id, player_id))");
+    }
+  }
 
   private BossAvatarEncounterService(Map<String, RoleCombatDefinition> definitions) {
     this.definitions = Collections.unmodifiableMap(definitions);
@@ -152,28 +172,59 @@ public final class BossAvatarEncounterService {
   }
 
   public AvatarSession startTrackedEncounter(
-      String sessionId,
-      String encounterId,
-      long avatarPlayerId,
-      int challengerCount,
-      double baseBossHp,
-      String cycleKey) {
+      String sessionId, String encounterId, long avatarPlayerId,
+      int challengerCount, double baseBossHp, String cycleKey) {
+    return startTrackedEncounter(
+        null, sessionId, encounterId, avatarPlayerId, challengerCount, baseBossHp, cycleKey);
+  }
+
+  public AvatarSession startTrackedEncounter(
+      Database db, String sessionId, String encounterId, long avatarPlayerId,
+      int challengerCount, double baseBossHp, String cycleKey) {
     if (cycleKey == null || cycleKey.isBlank()) {
       throw new IllegalArgumentException("Cycle key must not be blank");
     }
-    definition(encounterId);
+    AvatarSession session =
+        startEncounter(sessionId, encounterId, avatarPlayerId, challengerCount, baseBossHp);
     String quotaKey = quotaKey(avatarPlayerId, encounterId, cycleKey);
-    int used = attemptCounts.merge(quotaKey, 1, (cur, one) -> cur >= MAX_DAILY_ATTEMPTS ? cur + 1 : cur + one);
-    if (used > MAX_DAILY_ATTEMPTS) {
-      attemptCounts.computeIfPresent(quotaKey, (k, v) -> Math.min(v, MAX_DAILY_ATTEMPTS));
-      throw new IllegalStateException("Daily boss avatar challenge limit reached");
+    if (db != null) {
+      int used = consumeAttemptDb(db, avatarPlayerId, encounterId, cycleKey);
+      attemptCounts.put(quotaKey, used);
+      return session;
     }
-    return startEncounter(sessionId, encounterId, avatarPlayerId, challengerCount, baseBossHp);
+    consumeAttemptInMemory(quotaKey);
+    return session;
   }
 
   public int remainingAttempts(long playerId, String encounterId, String cycleKey) {
-    int used = attemptCounts.getOrDefault(quotaKey(playerId, encounterId, cycleKey), 0);
-    return Math.max(0, MAX_DAILY_ATTEMPTS - used);
+    return remainingAttempts(null, playerId, encounterId, cycleKey);
+  }
+
+  public int remainingAttempts(Database db, long playerId, String encounterId, String cycleKey) {
+    if (db == null) {
+      int used = attemptCounts.getOrDefault(quotaKey(playerId, encounterId, cycleKey), 0);
+      return Math.max(0, MAX_DAILY_ATTEMPTS - used);
+    }
+    if (encounterId == null || cycleKey == null) {
+      return MAX_DAILY_ATTEMPTS;
+    }
+    String sql = "SELECT used_count FROM boss_avatar_attempts"
+        + " WHERE player_id=? AND encounter_id=? AND cycle_key=?";
+    try (Connection conn = db.open()) {
+      ensureSchema(conn);
+      try (PreparedStatement ps = conn.prepareStatement(sql)) {
+        ps.setLong(1, playerId);
+        ps.setString(2, encounterId);
+        ps.setString(3, cycleKey);
+        try (ResultSet rs = ps.executeQuery()) {
+          int used = rs.next() ? rs.getInt(1) : 0;
+          attemptCounts.put(quotaKey(playerId, encounterId, cycleKey), used);
+          return Math.max(0, MAX_DAILY_ATTEMPTS - used);
+        }
+      }
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Boss avatar attempts query failed", failure);
+    }
   }
 
   public AvatarSession castAvatarSkill(
@@ -212,7 +263,7 @@ public final class BossAvatarEncounterService {
     BossPhase nextPhase = resolvePhase(session.phase(), nextHp, session.maxHp());
     boolean enraged = session.enraged() || nextPhase == BossPhase.PHASE_3_ENRAGED;
     boolean active = nextHp > 0.0;
-    PhaseMechanic nextMechanic = mechanicForPhase(nextPhase, session.mechanic());
+    PhaseMechanic nextMechanic = mechanicForPhase(session.phase(), nextPhase, session.mechanic());
     return new AvatarSession(
         session.sessionId(), session.encounterId(), session.avatarPlayerId(),
         session.challengerCount(), session.maxHp(), nextHp, nextArmor,
@@ -247,19 +298,18 @@ public final class BossAvatarEncounterService {
   }
 
   public EncounterReward claimEncounterReward(AvatarSession session, long playerId) {
+    return claimEncounterReward(null, session, playerId);
+  }
+
+  public EncounterReward claimEncounterReward(Database db, AvatarSession session, long playerId) {
     if (session == null || playerId <= 0L || session.active()
         || session.phase() != BossPhase.DEFEATED) {
-      return new EncounterReward(false, false,
-          session == null ? "" : session.sessionId(), playerId, 0, 0);
+      String sid = session == null ? "" : session.sessionId();
+      return new EncounterReward(false, false, sid, playerId, 0, 0);
     }
-    String claimKey = playerId + ":" + session.sessionId();
-    if (!claimedRewards.add(claimKey)) {
-      return new EncounterReward(false, true, session.sessionId(), playerId, 0, 0);
-    }
-    ScalingProfile scale = scalingFor(session.challengerCount());
-    int gold = (int) Math.round(500.0 * scale.damageMultiplier());
-    int tokens = scale.soloMode() ? 2 : 2 + session.challengerCount();
-    return new EncounterReward(true, false, session.sessionId(), playerId, gold, tokens);
+    return db == null
+        ? claimRewardInMemory(session, playerId)
+        : claimRewardDb(db, session, playerId);
   }
 
   private static BossPhase resolvePhase(BossPhase current, double nextHp, double maxHp) {
@@ -276,10 +326,13 @@ public final class BossAvatarEncounterService {
     return computed.ordinal() > current.ordinal() ? computed : current;
   }
 
-  private static PhaseMechanic mechanicForPhase(BossPhase phase, PhaseMechanic current) {
-    return switch (phase) {
-      case PHASE_1_NORMAL -> current == PhaseMechanic.STANDARD_ASSAULT
-          ? current : PhaseMechanic.STANDARD_ASSAULT;
+  private static PhaseMechanic mechanicForPhase(
+      BossPhase currentPhase, BossPhase nextPhase, PhaseMechanic currentMechanic) {
+    if (nextPhase == currentPhase && isMechanicAllowed(nextPhase, currentMechanic)) {
+      return currentMechanic;
+    }
+    return switch (nextPhase) {
+      case PHASE_1_NORMAL -> PhaseMechanic.STANDARD_ASSAULT;
       case PHASE_2_PRESSURE -> PhaseMechanic.SHIELD_SURGE;
       case PHASE_3_ENRAGED -> PhaseMechanic.BERSERK_BARRAGE;
       case DEFEATED, ABANDONED -> PhaseMechanic.TERMINATED;
@@ -309,6 +362,125 @@ public final class BossAvatarEncounterService {
 
   private static String quotaKey(long playerId, String encounterId, String cycleKey) {
     return playerId + ":" + encounterId + ":" + cycleKey;
+  }
+
+  private void consumeAttemptInMemory(String quotaKey) {
+    boolean[] consumed = new boolean[1];
+    attemptCounts.compute(quotaKey, (k, cur) -> {
+      int count = cur == null ? 0 : cur;
+      if (count >= MAX_DAILY_ATTEMPTS) {
+        return count;
+      }
+      consumed[0] = true;
+      return count + 1;
+    });
+    if (!consumed[0]) {
+      throw new IllegalStateException("Daily boss avatar challenge limit reached");
+    }
+  }
+
+  private EncounterReward claimRewardInMemory(AvatarSession session, long playerId) {
+    Set<Long> claimants =
+        sessionRewardClaims.computeIfAbsent(session.sessionId(), k -> ConcurrentHashMap.newKeySet());
+    synchronized (claimants) {
+      if (claimants.contains(playerId)) {
+        return new EncounterReward(false, true, session.sessionId(), playerId, 0, 0);
+      }
+      if (claimants.size() >= session.challengerCount()) {
+        return new EncounterReward(false, false, session.sessionId(), playerId, 0, 0);
+      }
+      claimants.add(playerId);
+    }
+    return computeReward(session, playerId);
+  }
+
+  private EncounterReward claimRewardDb(Database db, AvatarSession session, long playerId) {
+    EncounterReward reward = computeReward(session, playerId);
+    try (Connection conn = db.open(); WriteTxn tx = WriteTxn.withFiveSecondWait(conn)) {
+      ensureSchema(conn);
+      int[] stats = querySessionClaims(conn, session.sessionId(), playerId);
+      if (stats[1] > 0) {
+        rememberClaim(session.sessionId(), playerId);
+        return new EncounterReward(false, true, session.sessionId(), playerId, 0, 0);
+      }
+      if (stats[0] >= session.challengerCount()) {
+        return new EncounterReward(false, false, session.sessionId(), playerId, 0, 0);
+      }
+      insertRewardClaim(conn, reward, System.currentTimeMillis());
+      tx.commit();
+      rememberClaim(session.sessionId(), playerId);
+      return reward;
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Boss avatar reward claim failed", failure);
+    }
+  }
+
+  private void rememberClaim(String sessionId, long playerId) {
+    sessionRewardClaims.computeIfAbsent(sessionId, k -> ConcurrentHashMap.newKeySet()).add(playerId);
+  }
+
+  private static int[] querySessionClaims(Connection conn, String sessionId, long playerId)
+      throws SQLException {
+    String sql = "SELECT COUNT(*), COALESCE(SUM(CASE WHEN player_id=? THEN 1 ELSE 0 END), 0)"
+        + " FROM boss_avatar_reward_claims WHERE session_id=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, playerId);
+      ps.setString(2, sessionId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? new int[] {rs.getInt(1), rs.getInt(2)} : new int[] {0, 0};
+      }
+    }
+  }
+
+  private static EncounterReward computeReward(AvatarSession session, long playerId) {
+    ScalingProfile scale = scalingFor(session.challengerCount());
+    int gold = (int) Math.round(500.0 * scale.damageMultiplier());
+    int tokens = scale.soloMode() ? 2 : 2 + session.challengerCount();
+    return new EncounterReward(true, false, session.sessionId(), playerId, gold, tokens);
+  }
+
+  private int consumeAttemptDb(Database db, long playerId, String encounterId, String cycleKey) {
+    String sql = "INSERT INTO boss_avatar_attempts"
+        + "(player_id, encounter_id, cycle_key, used_count, updated_at) VALUES(?,?,?,1,?)"
+        + " ON CONFLICT(player_id, encounter_id, cycle_key) DO UPDATE SET"
+        + " used_count = used_count + 1, updated_at = excluded.updated_at"
+        + " WHERE boss_avatar_attempts.used_count < ? RETURNING used_count";
+    try (Connection conn = db.open(); WriteTxn tx = WriteTxn.withFiveSecondWait(conn)) {
+      ensureSchema(conn);
+      int used = 0;
+      try (PreparedStatement ps = conn.prepareStatement(sql)) {
+        ps.setLong(1, playerId);
+        ps.setString(2, encounterId);
+        ps.setString(3, cycleKey);
+        ps.setLong(4, System.currentTimeMillis());
+        ps.setInt(5, MAX_DAILY_ATTEMPTS);
+        try (ResultSet rs = ps.executeQuery()) {
+          used = rs.next() ? rs.getInt(1) : 0;
+        }
+      }
+      if (used <= 0) {
+        attemptCounts.put(quotaKey(playerId, encounterId, cycleKey), MAX_DAILY_ATTEMPTS);
+        throw new IllegalStateException("Daily boss avatar challenge limit reached");
+      }
+      tx.commit();
+      return used;
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Boss avatar attempt update failed", failure);
+    }
+  }
+
+  private static void insertRewardClaim(Connection conn, EncounterReward reward, long nowMs)
+      throws SQLException {
+    String sql = "INSERT INTO boss_avatar_reward_claims"
+        + "(session_id, player_id, gold, tokens, claimed_at) VALUES(?,?,?,?,?)";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, reward.sessionId());
+      ps.setLong(2, reward.playerId());
+      ps.setInt(3, reward.gold());
+      ps.setInt(4, reward.tokens());
+      ps.setLong(5, nowMs);
+      ps.executeUpdate();
+    }
   }
 
   private static Element childElem(Element parent, String tag) {
