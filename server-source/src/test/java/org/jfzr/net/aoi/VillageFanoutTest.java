@@ -1,0 +1,296 @@
+// 【模块职责】验证米制空间网格邻域查询、200 人聚集距离优先上限及同类包节流契约。
+// 【上游入口与下游输出】直接驱动 SpatialAoiGrid 与 VillagePositionStream，以可控时钟与内嵌通道校验投递结果。
+// 【线程模型与不变量】单线程确定性推进时钟，验证稳态零全服扫描、近身公平性与节流恢复。
+// 【安全修改指南（供人类与轻量 AI 阅读）】调整默认上限或节流间隔时同步核对四项量化验收判据。
+package org.jfzr.net.aoi;
+
+import io.netty.channel.embedded.EmbeddedChannel;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicLong;
+import org.jfzr.protocol.Packet;
+import org.jfzr.session.Session;
+import org.jfzr.session.SessionManager;
+import org.jfzr.session.Stage;
+
+public final class VillageFanoutTest {
+  private static final long MS = 1_000_000L;
+
+  private static void require(boolean condition, String message) {
+    if (!condition) {
+      throw new AssertionError(message);
+    }
+  }
+
+  private static Session makeSession(
+      SessionManager manager,
+      int id,
+      String town,
+      String sector,
+      float x,
+      float z,
+      boolean village) {
+    EmbeddedChannel channel = new EmbeddedChannel();
+    Session session = new Session("s-" + id, channel, Stage.GAME);
+    session.characterId(id);
+    session.playerSerial(1000 + id);
+    session.villageEntry(village);
+    session.currentStage(town);
+    session.combatSector(sector);
+    session.scenePosition(new float[] {x, 0f, z});
+    session.sceneDirection(new float[] {0f, 0f, 1f});
+    manager.add(session);
+    return session;
+  }
+
+  private static void closeAll(List<Session> sessions) {
+    for (Session session : sessions) {
+      ((EmbeddedChannel) session.channel()).finishAndReleaseAll();
+    }
+  }
+
+  private static void testSpatialGridRadiusAndContains() {
+    SpatialAoiGrid<Integer> grid = new SpatialAoiGrid<>(30.0);
+    grid.put(1, "TownA", "V:Square", 0.0, 0.0);
+    grid.put(2, "TownA", "V:Square", 85.0, 0.0);
+    grid.put(3, "TownA", "V:Square", 150.0, 0.0);
+    grid.put(4, "TownA", "D:Square", 5.0, 0.0);
+
+    require(grid.contains(1) && grid.contains(2), "contains must report indexed peers");
+    require(!grid.contains(999), "contains must be false for unknown peer");
+    require(grid.nearby(1).isEmpty(), "default 3x3 nearby should not reach 85m at 30m cell width");
+    List<Integer> span3 = grid.nearby(1, 3);
+    require(span3.contains(2) && !span3.contains(3) && !span3.contains(4),
+        "nearby(id, 3) must include 85m peer and isolate other rooms/far cells");
+
+    grid.remove(2);
+    require(!grid.contains(2), "contains must be false after remove");
+  }
+
+  private static void test200CrowdFanoutCap() {
+    SessionManager sm = new SessionManager();
+    AtomicLong clock = new AtomicLong(0L);
+    List<Session> crowd = new ArrayList<>(200);
+    int[] totalSent = new int[1];
+    VillagePositionStream stream =
+        new VillagePositionStream(sm, (peer, pkt) -> totalSent[0]++, clock::get, 10.0);
+    try {
+      for (int i = 0; i < 200; i++) {
+        float x = (i % 20) * 30f;
+        float z = (i / 20) * 30f;
+        crowd.add(makeSession(sm, i + 1, "TownA", "Square", x, z, true));
+      }
+      int maxSingle = 0;
+      for (int i = 0; i < crowd.size(); i++) {
+        Session sender = crowd.get(i);
+        float[] p = sender.scenePosition();
+        Packet pkt = VillagePositionStream.encodePositionSync(
+            sender.playerSerial(), new float[] {p[0] + 1f, 0f, p[2]}, i + 1);
+        int sent = stream.onMovementUplink(sender, pkt);
+        if (sent > maxSingle) {
+          maxSingle = sent;
+        }
+      }
+      require(totalSent[0] <= 4000, "200-crowd totalSent exceeded 4000: " + totalSent[0]);
+      require(maxSingle <= 20, "single uplink delivered > 20 peers: " + maxSingle);
+      require(totalSent[0] == 4000, "expected 200 * 20 = 4000 deliveries, got " + totalSent[0]);
+      System.out.println("PASS: 200-crowd cap totalSent=" + totalSent[0] + " maxSingle=" + maxSingle);
+    } finally {
+      closeAll(crowd);
+    }
+  }
+
+  private static void testDistancePriorityFairness() {
+    SessionManager sm = new SessionManager();
+    AtomicLong clock = new AtomicLong(0L);
+    List<Session> all = new ArrayList<>();
+    Set<Integer> received = new HashSet<>();
+    VillagePositionStream stream =
+        new VillagePositionStream(sm, (peer, pkt) -> received.add(peer.characterId()), clock::get, 10.0);
+    try {
+      Set<Integer> farIds = new HashSet<>();
+      for (int i = 0; i < 30; i++) {
+        int id = 100 + i;
+        farIds.add(id);
+        all.add(makeSession(sm, id, "TownA", "Square", 600f + i * 6f, 0f, true));
+      }
+      Set<Integer> nearIds = new HashSet<>();
+      for (int i = 0; i < 20; i++) {
+        int id = 10 + i;
+        nearIds.add(id);
+        all.add(makeSession(sm, id, "TownA", "Square", 5f + i * 2f, 0f, true));
+      }
+      Session sender = makeSession(sm, 1, "TownA", "Square", 0f, 0f, true);
+      all.add(sender);
+
+      Packet pkt = VillagePositionStream.encodePositionSync(
+          sender.playerSerial(), new float[] {0f, 0f, 0f}, 1);
+      int delivered = stream.onMovementUplink(sender, pkt);
+      require(delivered == 20, "expected 20 nearest peers delivered, got " + delivered);
+      require(received.equals(nearIds), "received set must equal exact 20 near peers");
+      for (int farId : farIds) {
+        require(!received.contains(farId), "far peer should not displace near peer: " + farId);
+      }
+      System.out.println("PASS: distance-priority fairness exact 20 near peers");
+    } finally {
+      closeAll(all);
+    }
+  }
+
+  private static void testSteadyStateZeroFullScanAndMetricHit() {
+    SessionManager sm = new SessionManager();
+    AtomicLong clock = new AtomicLong(0L);
+    List<Session> all = new ArrayList<>();
+    Map<Integer, Integer> rxCounts = new HashMap<>();
+    VillagePositionStream stream =
+        new VillagePositionStream(
+            sm,
+            (peer, pkt) -> rxCounts.merge(peer.characterId(), 1, Integer::sum),
+            clock::get,
+            10.0);
+    try {
+      Session sender = makeSession(sm, 1, "TownA", "Square", 0f, 0f, true);
+      all.add(sender);
+      Session near10m = makeSession(sm, 2, "TownA", "Square", 100f, 0f, true);
+      all.add(near10m);
+      for (int i = 3; i <= 200; i++) {
+        all.add(makeSession(sm, i, "TownA", "Square", 200f + (i % 50) * 10f, 100f, true));
+      }
+      Set<Integer> isolatedIds = new HashSet<>();
+      for (int i = 201; i <= 600; i++) {
+        isolatedIds.add(i);
+        all.add(makeSession(sm, i, "TownB", "Square", 10f, 0f, true));
+      }
+      for (int i = 601; i <= 1000; i++) {
+        isolatedIds.add(i);
+        all.add(makeSession(sm, i, "TownA", "Square", 1200f + (i - 600), 0f, true));
+      }
+
+      Packet warmup = VillagePositionStream.encodePositionSync(
+          sender.playerSerial(), new float[] {0f, 0f, 0f}, 1);
+      int warmSent = stream.onMovementUplink(sender, warmup);
+      require(warmSent > 0 && warmSent <= 20, "warmup uplink must deliver within cap");
+      require(rxCounts.getOrDefault(2, 0) == 1, "10m (100 world units) peer must be hit");
+
+      int syncBeforeSteady = stream.coldSyncCount();
+      for (int step = 1; step <= 1000; step++) {
+        clock.addAndGet(60L * MS);
+        Packet pkt = VillagePositionStream.encodePositionSync(
+            sender.playerSerial(), new float[] {step % 5, 0f, 0f}, step + 1);
+        int sent = stream.onMovementUplink(sender, pkt);
+        require(sent > 0 && sent <= 20, "steady uplink must deliver within cap at step " + step);
+      }
+      int syncDelta = stream.coldSyncCount() - syncBeforeSteady;
+      require(syncDelta == 0, "steady-state uplinks must trigger 0 byStage scans, got " + syncDelta);
+      require(rxCounts.getOrDefault(2, 0) == 1001, "10m peer must receive all 1001 uplinks");
+      for (int isolatedId : isolatedIds) {
+        require(rxCounts.getOrDefault(isolatedId, 0) == 0,
+            "other-town or >90m peer must receive 0 packets: " + isolatedId);
+      }
+      System.out.println("PASS: 1000-session steady state coldSyncDelta=" + syncDelta + " near10mRx=1001");
+    } finally {
+      closeAll(all);
+    }
+  }
+
+  private static void testSameOpcodeThrottleAndCrossOpcodeIsolation() {
+    SessionManager sm = new SessionManager();
+    AtomicLong clock = new AtomicLong(0L);
+    List<Session> all = new ArrayList<>();
+    List<Integer> rxOpcodes = new ArrayList<>();
+    VillagePositionStream stream =
+        new VillagePositionStream(sm, (peer, pkt) -> rxOpcodes.add(pkt.opcode()), clock::get, 10.0);
+    try {
+      Session alice = makeSession(sm, 1, "TownA", "Square", 0f, 0f, true);
+      Session bob = makeSession(sm, 2, "TownA", "Square", 20f, 0f, true);
+      all.add(alice);
+      all.add(bob);
+
+      Packet pos0 = VillagePositionStream.encodePositionSync(
+          alice.playerSerial(), new float[] {5f, 1f, 6f}, 1);
+      Packet dir0 = VillagePositionStream.encodeDirectionSync(
+          alice.playerSerial(), new float[] {6f, 1f, 7f}, (short) 1, (short) 0, (short) 1, (short) 0);
+      Packet act0 = VillagePositionStream.encodeActionSync(
+          alice.playerSerial(),
+          new VillagePositionStream.ActionSync(
+              alice.playerSerial(), 9, 777, Map.of("k", "v"), 7f, 1f, 8f,
+              (short) 1, (short) 0, (short) 0, (short) 1, 100, 123, 8, 50, false));
+
+      require(stream.onMovementUplink(alice, pos0) == 1, "t=0ms 0xA8B2 must fanout");
+      require(stream.onMovementUplink(alice, dir0) == 1, "t=0ms 0x1379 must not be blocked by 0xA8B2");
+      require(stream.onMovementUplink(alice, act0) == 1, "t=0ms 0x66DC must not be blocked");
+
+      clock.set(10L * MS);
+      Packet pos10 = VillagePositionStream.encodePositionSync(
+          alice.playerSerial(), new float[] {15f, 2f, 16f}, 2);
+      require(stream.onMovementUplink(alice, pos10) == 0, "t=10ms duplicate 0xA8B2 must be throttled");
+      require(alice.scenePosition()[0] == 15f && alice.scenePosition()[2] == 16f,
+          "throttled 0xA8B2 must still update sender.scenePosition");
+
+      clock.set(60L * MS);
+      Packet pos60 = VillagePositionStream.encodePositionSync(
+          alice.playerSerial(), new float[] {25f, 3f, 26f}, 3);
+      require(stream.onMovementUplink(alice, pos60) == 1, "t=60ms 0xA8B2 must resume fanout");
+      require(rxOpcodes.size() == 4, "expected 4 total received packets, got " + rxOpcodes.size());
+
+      stream.forget(alice);
+      clock.set(65L * MS);
+      Packet pos65 = VillagePositionStream.encodePositionSync(
+          alice.playerSerial(), new float[] {26f, 3f, 26f}, 4);
+      require(stream.onMovementUplink(alice, pos65) == 1, "forget must clear throttle timestamp");
+      System.out.println("PASS: same-opcode throttle & cross-opcode isolation verified");
+    } finally {
+      closeAll(all);
+    }
+  }
+
+  private static void testPropertyOverrides() {
+    String prevMax = System.getProperty("jfzr.p14.aoi.fanout.maxPeers");
+    String prevInterval = System.getProperty("jfzr.p14.aoi.fanout.minIntervalMs");
+    SessionManager sm = new SessionManager();
+    AtomicLong clock = new AtomicLong(0L);
+    List<Session> all = new ArrayList<>();
+    try {
+      System.setProperty("jfzr.p14.aoi.fanout.maxPeers", "5");
+      System.setProperty("jfzr.p14.aoi.fanout.minIntervalMs", "0");
+      VillagePositionStream stream =
+          new VillagePositionStream(sm, (peer, pkt) -> {}, clock::get, 10.0);
+      Session sender = makeSession(sm, 1, "TownA", "Square", 0f, 0f, true);
+      all.add(sender);
+      for (int i = 2; i <= 15; i++) {
+        all.add(makeSession(sm, i, "TownA", "Square", i * 5f, 0f, true));
+      }
+      Packet pkt = VillagePositionStream.encodePositionSync(
+          sender.playerSerial(), new float[] {1f, 0f, 1f}, 1);
+      require(stream.onMovementUplink(sender, pkt) == 5, "maxPeers=5 override must cap at 5");
+      require(stream.onMovementUplink(sender, pkt) == 5, "minIntervalMs=0 override must disable throttle");
+      System.out.println("PASS: property overrides verified");
+    } finally {
+      closeAll(all);
+      if (prevMax == null) {
+        System.clearProperty("jfzr.p14.aoi.fanout.maxPeers");
+      } else {
+        System.setProperty("jfzr.p14.aoi.fanout.maxPeers", prevMax);
+      }
+      if (prevInterval == null) {
+        System.clearProperty("jfzr.p14.aoi.fanout.minIntervalMs");
+      } else {
+        System.setProperty("jfzr.p14.aoi.fanout.minIntervalMs", prevInterval);
+      }
+    }
+  }
+
+  public static void main(String[] args) {
+    testSpatialGridRadiusAndContains();
+    test200CrowdFanoutCap();
+    testDistancePriorityFairness();
+    testSteadyStateZeroFullScanAndMetricHit();
+    testSameOpcodeThrottleAndCrossOpcodeIsolation();
+    testPropertyOverrides();
+    System.out.println("PASS: VillageFanoutTest all assertions verified");
+  }
+}

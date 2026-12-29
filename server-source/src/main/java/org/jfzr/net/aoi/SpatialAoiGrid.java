@@ -81,7 +81,18 @@ public final class SpatialAoiGrid<T> {
     }
   }
 
+  public synchronized boolean contains(T id) {
+    return location.containsKey(id);
+  }
+
   public synchronized List<T> nearby(T id) {
+    return nearby(id, 1);
+  }
+
+  public synchronized List<T> nearby(T id, int cellRadius) {
+    if (cellRadius < 1) {
+      throw new IllegalArgumentException("cell radius");
+    }
     Loc loc = location.get(id);
     if (loc == null) {
       return List.of();
@@ -94,8 +105,8 @@ public final class SpatialAoiGrid<T> {
 
     ArrayList<T> neighbours = new ArrayList<>(8);
     // Visit cells and peers in insertion order; observers depend on stable snapshots.
-    for (int x = loc.x - 1; x <= loc.x + 1; x++) {
-      for (int z = loc.z - 1; z <= loc.z + 1; z++) {
+    for (int x = loc.x - cellRadius; x <= loc.x + cellRadius; x++) {
+      for (int z = loc.z - cellRadius; z <= loc.z + cellRadius; z++) {
         var cell = grid.get(pack(x, z));
         if (cell == null) {
           continue;
