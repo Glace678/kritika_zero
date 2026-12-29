@@ -352,6 +352,23 @@ public final class ZenithLedgerRegression {
       fx.check(result.gold() == prior, "fee applied");
     }
     fx.check(fx.value("SELECT misses FROM economy_enhance_pity WHERE instance_id=?", row) == 0, "reset pity");
+    fx.exec("INSERT INTO ItemInfo(row_id,Id,InventoryTab) VALUES (6,'Event_Bind_ProtectScroll','CONSUME_TAB')");
+    fx.exec("UPDATE character_inventory SET enhance_level=11 WHERE id=?", row);
+    fx.exec("UPDATE solo_enhance_blessing SET misses=0 WHERE instance_id=?", row);
+    fx.exec("UPDATE economy_enhance_pity SET level=11, misses=0 WHERE instance_id=?", row);
+    fx.insert(1, 1, 40, 8006, 6, 2);
+    fx.exec("UPDATE character_inventory SET stack_count=4 WHERE id=(SELECT id FROM character_inventory WHERE item_serial=8005)");
+    var normalMiss = service.apply(1, 0, 0, 20, EnhanceService.MATERIAL);
+    prior -= normalMiss.fee();
+    var runeMiss = org.jfzr.game.EnhanceSync.applyWithRunes(
+        fx.db, 1, 0, 0, 20, EnhanceService.MATERIAL, java.util.Map.of(40, 1), true, alwaysMiss, java.util.List.of());
+    prior -= runeMiss.attempt().fee();
+    fx.check(!runeMiss.attempt().improved() && runeMiss.attempt().losses() == 2
+        && runeMiss.attempt().forecast() != null, "alternating rune protected fail keeps pity in sync");
+    var followNormal = service.apply(1, 0, 0, 20, EnhanceService.MATERIAL);
+    prior -= followNormal.fee();
+    fx.check(!followNormal.improved() && followNormal.losses() == 3, "normal enhance continues without lock");
+    StockIdentity.assertStack(fx.observer, 1, 8006, "Event_Bind_ProtectScroll", 1);
     fx.exec("""
         CREATE TRIGGER late_failure BEFORE INSERT ON economy_double_entry_journal
         WHEN NEW.reason_opcode=0xE61E AND NEW.pair_no=2 AND NEW.side=1

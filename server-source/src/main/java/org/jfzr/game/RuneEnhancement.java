@@ -16,6 +16,10 @@ import java.util.Map;
 import java.util.random.RandomGenerator;
 import org.jfzr.balance.EnhanceService;
 import org.jfzr.balance.SoloEconomy;
+import org.jfzr.economy.zenith.EnhancementJournal;
+import org.jfzr.economy.zenith.EnhancementPrd;
+import org.jfzr.economy.zenith.StockIdentity;
+import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 import org.jfzr.game.EnhanceSync.ConsumedRune;
 import org.jfzr.game.EnhanceSync.RuneEnhanceResult;
 
@@ -27,60 +31,110 @@ final class RuneEnhancement {
       Map<Integer, Integer> runeIndexes, boolean protectFlag, RandomGenerator rng, List<String> grades)
       throws SQLException {
     Target target = readEnhanceTarget(conn, owner, tab, slot);
-    long targetId = target.id(), gold = target.gold();
-    int curEnh = target.level(), itemLevel = target.itemLevel();
+    int curEnh = target.level();
     if (curEnh < 0 || curEnh >= 20) {
       throw new IllegalArgumentException("Enhancement at cap");
     }
-    int fee = SoloEconomy.enhanceFee(itemLevel, curEnh);
-    if (gold < fee) {
+    int fee = SoloEconomy.enhanceFee(target.itemLevel(), curEnh);
+    if (target.gold() < fee) {
       throw new IllegalArgumentException("Insufficient gold");
     }
     Stone stone = readSlotItem(conn, owner, stoneSlot, stoneId);
-    if (stone.id() == targetId || stone.count() < 1) {
+    if (stone.id() == target.id() || stone.count() < 1) {
       throw new IllegalArgumentException("Invalid enhance stone");
     }
-    List<ConsumedRune> runes = consumeRunes(conn, owner, targetId, runeIndexes);
-    int bonusBps = 0;
-    boolean hasProtection = false;
-    for (ConsumedRune rune : runes) {
-      bonusBps += runeBonusBps(rune.itemId()) * rune.usedCount();
-      hasProtection = hasProtection || isProtectionItem(rune.itemId());
-    }
-    if (protectFlag && !hasProtection) {
+    RuneSelection selection = readRunes(conn, owner, target.id(), stone.id(), runeIndexes);
+    if (protectFlag && !selection.hasProtection()) {
       throw new IllegalArgumentException("Protection flag set without a valid protection scroll");
     }
-    int misses = EnhanceInventoryWrites.readMisses(conn, targetId, owner);
-    int chanceBps = Math.min(10000, SoloEconomy.enhanceChance(curEnh, misses) + bonusBps);
-    boolean improved = rng.nextInt(10000) < chanceBps;
-    boolean downgraded = !improved && !hasProtection && curEnh >= 10;
-    int next = curEnh;
-    if (improved) {
-      next = curEnh + 1;
-    } else if (downgraded) {
-      next = curEnh - 1;
+    int misses = EnhanceInventoryWrites.readMisses(conn, target.id(), owner);
+    EnhancementJournal journal = openJournal(conn, owner, target.id(), stone, stoneId, selection.runes());
+    if (journal != null) {
+      misses = journal.prior(curEnh, misses);
     }
-    int blessing = improved ? 0 : Math.min(10, misses + 1);
-    EnhanceInventoryWrites.updateOne(
-        conn, "UPDATE game_character SET gold=gold-? WHERE id=? AND gold>=?", fee, owner, fee);
-    EnhanceInventoryWrites.decrementStack(conn, owner, stone.id(), stone.count(), 1);
-    EnhanceInventoryWrites.updateOne(
-        conn, "UPDATE character_inventory SET enhance_level=? WHERE id=? AND character_id=?",
-        next, targetId, owner);
-    EnhanceInventoryWrites.updateOne(conn,
-        "INSERT INTO solo_enhance_blessing(instance_id,character_id,misses) VALUES(?,?,?) "
-            + "ON CONFLICT(instance_id) DO UPDATE SET misses=excluded.misses,character_id=excluded.character_id",
-        targetId, owner, blessing);
+    Roll roll = rollOutcome(journal != null, curEnh, misses, selection.bonusBps(), rng);
+    boolean downgraded = !roll.improved() && !selection.hasProtection() && curEnh >= 10;
+    int next = nextLevel(curEnh, roll.improved(), downgraded);
+    int blessing = next != curEnh ? 0 : misses + 1;
+    int legacyBlessing = Math.min(10, blessing);
+    commitWrites(conn, owner, target, stone, selection.runes(), fee, next, blessing, legacyBlessing, journal);
+    EnhancementPrd.Forecast forecast =
+        journal != null && !roll.improved() && !downgraded && next < 15
+            ? EnhancementPrd.profile(next).forecast(blessing)
+            : null;
     var changed = org.jfzr.data.dao.QuestRuntimeDao.recordSuccessfulEnhancement(
-        conn, owner, targetId, curEnh, next, grades == null ? List.of() : grades);
+        conn, owner, target.id(), curEnh, next, grades == null ? List.of() : grades);
+    int reportedLosses = journal != null ? blessing : legacyBlessing;
     var attempt = new EnhanceService.Attempt(
-        targetId, next, blessing, improved, fee, gold - fee, stone.tab(), stoneSlot, null, null, changed);
-    return new RuneEnhanceResult(attempt, curEnh, chanceBps, bonusBps,
-        hasProtection && !improved, downgraded, List.copyOf(runes));
+        target.id(), next, reportedLosses, roll.improved(), fee, target.gold() - fee,
+        stone.tab(), stoneSlot, null, forecast, changed);
+    return new RuneEnhanceResult(attempt, curEnh, roll.chanceBps(), selection.bonusBps(),
+        selection.hasProtection() && !roll.improved(), downgraded, List.copyOf(selection.runes()));
   }
 
   private record Target(long id, int level, int itemLevel, long gold) {}
   private record Stone(long id, int count, int tab) {}
+  private record Roll(boolean improved, int chanceBps) {}
+  private record RuneSelection(List<ConsumedRune> runes, int bonusBps, boolean hasProtection) {}
+
+  private static EnhancementJournal openJournal(
+      Connection conn, long owner, long targetId, Stone stone, String stoneId, List<ConsumedRune> runes)
+      throws SQLException {
+    if (!UnifiedGameLedgerRepository.enabled() || !StockIdentity.hasIdentityColumns(conn)) {
+      return null;
+    }
+    List<EnhancementJournal.ConsumedItem> items = new ArrayList<>(runes.size());
+    for (ConsumedRune rune : runes) {
+      items.add(new EnhancementJournal.ConsumedItem(
+          rune.inventoryId(), rune.itemId(), rune.usedCount(), rune.remaining()));
+    }
+    return new EnhancementJournal(conn, owner, targetId, stone.id(), stoneId, stone.count(), items);
+  }
+
+  private static Roll rollOutcome(
+      boolean usePrd, int curEnh, int misses, int bonusBps, RandomGenerator rng) {
+    if (usePrd && curEnh < 15) {
+      double baseChance = EnhancementPrd.profile(curEnh).chance(misses);
+      double chance = Math.min(1.0, baseChance + bonusBps / 10000.0);
+      int chanceBps = (int) Math.min(10000L, Math.round(chance * 10000.0));
+      return new Roll(rng.nextDouble() < chance, chanceBps);
+    }
+    int chanceBps = Math.min(10000, SoloEconomy.enhanceChance(curEnh, misses) + bonusBps);
+    return new Roll(rng.nextInt(10000) < chanceBps, chanceBps);
+  }
+
+  private static int nextLevel(int curEnh, boolean improved, boolean downgraded) {
+    if (improved) {
+      return curEnh + 1;
+    }
+    if (downgraded) {
+      return curEnh - 1;
+    }
+    return curEnh;
+  }
+
+  private static void commitWrites(
+      Connection conn, long owner, Target target, Stone stone, List<ConsumedRune> runes,
+      int fee, int next, int blessing, int legacyBlessing, EnhancementJournal journal)
+      throws SQLException {
+    EnhanceInventoryWrites.updateOne(
+        conn, "UPDATE game_character SET gold=gold-? WHERE id=? AND gold>=?", fee, owner, fee);
+    EnhanceInventoryWrites.decrementStack(conn, owner, stone.id(), stone.count(), 1);
+    for (ConsumedRune rune : runes) {
+      EnhanceInventoryWrites.decrementStack(
+          conn, owner, rune.inventoryId(), rune.remaining() + rune.usedCount(), rune.usedCount());
+    }
+    EnhanceInventoryWrites.updateOne(
+        conn, "UPDATE character_inventory SET enhance_level=? WHERE id=? AND character_id=?",
+        next, target.id(), owner);
+    EnhanceInventoryWrites.updateOne(conn,
+        "INSERT INTO solo_enhance_blessing(instance_id,character_id,misses) VALUES(?,?,?) "
+            + "ON CONFLICT(instance_id) DO UPDATE SET misses=excluded.misses,character_id=excluded.character_id",
+        target.id(), owner, legacyBlessing);
+    if (journal != null) {
+      journal.apply(next, blessing, fee, target.gold() - fee);
+    }
+  }
 
   private static Target readEnhanceTarget(Connection conn, long owner, int tab, int slot) throws SQLException {
     String sql =
@@ -116,25 +170,32 @@ final class RuneEnhancement {
     }
   }
 
-  private static List<ConsumedRune> consumeRunes(
-      Connection conn, long owner, long targetId, Map<Integer, Integer> runeIndexes) throws SQLException {
+  private static RuneSelection readRunes(
+      Connection conn, long owner, long targetId, long stoneId, Map<Integer, Integer> runeIndexes)
+      throws SQLException {
     if (runeIndexes == null || runeIndexes.isEmpty()) {
-      return List.of();
+      return new RuneSelection(List.of(), 0, false);
     }
     List<ConsumedRune> out = new ArrayList<>();
+    int bonusBps = 0;
+    boolean hasProtection = false;
     String sql = "SELECT id,item_id,stack_count,tab FROM character_inventory WHERE character_id=? AND slot_index=? AND equipped=0";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       for (Map.Entry<Integer, Integer> entry : runeIndexes.entrySet()) {
         ps.setLong(1, owner);
         ps.setInt(2, entry.getKey());
-        out.add(consumeRune(conn, owner, targetId, entry, ps));
+        ConsumedRune rune = readRune(targetId, stoneId, entry, ps);
+        out.add(rune);
+        bonusBps += runeBonusBps(rune.itemId()) * rune.usedCount();
+        hasProtection = hasProtection || isProtectionItem(rune.itemId());
       }
     }
-    return out;
+    return new RuneSelection(out, bonusBps, hasProtection);
   }
 
-  private static ConsumedRune consumeRune(Connection conn, long owner, long targetId,
-      Map.Entry<Integer, Integer> entry, PreparedStatement ps) throws SQLException {
+  private static ConsumedRune readRune(
+      long targetId, long stoneId, Map.Entry<Integer, Integer> entry, PreparedStatement ps)
+      throws SQLException {
     try (ResultSet rs = ps.executeQuery()) {
       if (!rs.next()) {
         throw new IllegalArgumentException("Missing enhance rune at slot " + entry.getKey());
@@ -145,10 +206,9 @@ final class RuneEnhancement {
       int tab = rs.getInt(4);
       int used = entry.getValue();
       boolean isRune = runeBonusBps(itemId) != 0 || isProtectionItem(itemId);
-      if (id == targetId || used < 1 || stack < used || !isRune) {
+      if (id == targetId || id == stoneId || used < 1 || stack < used || !isRune) {
         throw new IllegalArgumentException("Invalid enhance rune item: " + itemId);
       }
-      EnhanceInventoryWrites.decrementStack(conn, owner, id, stack, used);
       return new ConsumedRune(id, tab, entry.getKey(), itemId, used, stack - used);
     }
   }
