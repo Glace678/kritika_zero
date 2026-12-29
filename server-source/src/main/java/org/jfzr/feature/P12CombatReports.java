@@ -103,6 +103,8 @@ public final class P12CombatReports {
   /** Mutable server-side state updated by the 29 Action/Stage/Buff/Deadly/Status uplinks. */
   public static final class ActorReportState {
     public volatile boolean dead;
+    public volatile boolean rebirthAuthorized;
+    public volatile float[] deathPosition;
     public volatile boolean airActive;
     public volatile boolean airReserved;
     public volatile boolean stageFailed;
@@ -135,6 +137,22 @@ public final class P12CombatReports {
   public static ActorReportState stateOf(Session session) {
     String key = sessionKey(session);
     return STATES.computeIfAbsent(key, ignored -> new ActorReportState());
+  }
+
+  public static void authorizeRebirth(Session session) {
+    stateOf(session).rebirthAuthorized = true;
+  }
+
+  public static void recordVerifiedPositionSync(Session session, float[] pos, long clientTs) {
+    if (!ENABLED || pos == null || pos.length < 3) {
+      return;
+    }
+    ActorReportState state = stateOf(session);
+    state.lastPosition = pos;
+    state.lastPositionTimestamp = (int) clientTs;
+    if (session != null) {
+      session.scenePosition(pos);
+    }
   }
 
   public static void clearState(Session session) {
@@ -247,7 +265,7 @@ public final class P12CombatReports {
   private static boolean handleActionUplink(
       Database db, int opcode, byte[] body, Session session, ActorReportState state) {
     switch (opcode) {
-      case OP_REBIRTH_POS -> applyRebirthPose(body, session, state);
+      case OP_REBIRTH_POS -> applyRebirthPose(db, body, session, state);
       case OP_START_AIR -> state.airActive = true;
       case OP_RESERVE_AIR -> state.airReserved = true;
       case OP_CANCEL_AIR -> {
@@ -278,6 +296,12 @@ public final class P12CombatReports {
     switch (opcode) {
       case OP_LOCAL_DEAD -> {
         state.dead = true;
+        float[] currentPos = session != null ? session.scenePosition() : null;
+        if (currentPos != null && currentPos.length >= 3) {
+          state.deathPosition = currentPos.clone();
+        } else if (state.lastPosition != null && state.lastPosition.length >= 3) {
+          state.deathPosition = state.lastPosition.clone();
+        }
         if (session != null && session.playerSerial() > 0) {
           buffs.detachAll(session.playerSerial(), false, nowMs);
         }
@@ -404,7 +428,8 @@ public final class P12CombatReports {
     }
   }
 
-  private static void applyRebirthPose(byte[] body, Session session, ActorReportState state) {
+  private static void applyRebirthPose(
+      Database db, byte[] body, Session session, ActorReportState state) {
     if (body.length < 28) {
       return;
     }
@@ -414,9 +439,24 @@ public final class P12CombatReports {
         CombatReportValues.readF32(r), CombatReportValues.readF32(r), CombatReportValues.readF32(r)};
     float[] dir = new float[] {
         CombatReportValues.readF32(r), CombatReportValues.readF32(r), CombatReportValues.readF32(r)};
+    if (!Float.isFinite(pos[0]) || !Float.isFinite(pos[1]) || !Float.isFinite(pos[2])
+        || !Float.isFinite(dir[0]) || !Float.isFinite(dir[1]) || !Float.isFinite(dir[2])) {
+      FairPlayReportBridge.recordGeometryViolation(db, session);
+      return;
+    }
+    if (!state.dead && !state.rebirthAuthorized) {
+      FairPlayReportBridge.recordUnauthorizedRebirth(db, session, pos);
+      return;
+    }
+    if (!FairPlayReportBridge.isWithinBounds(pos)) {
+      FairPlayReportBridge.recordGeometryViolation(db, session);
+      return;
+    }
     state.lastPosition = pos;
     state.lastDirection = dir;
     state.dead = false;
+    state.rebirthAuthorized = false;
+    state.deathPosition = null;
     if (session != null) {
       session.scenePosition(pos);
       session.sceneDirection(dir);

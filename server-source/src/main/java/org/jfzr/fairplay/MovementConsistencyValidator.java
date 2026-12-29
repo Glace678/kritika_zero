@@ -61,6 +61,11 @@ public final class MovementConsistencyValidator {
     }
   }
 
+  private static final long MAX_CLIENT_REORDER_MS = 150L;
+  private static final long MAX_CLOCK_ROLLBACK_MS = 1000L;
+  private static final long U32_WRAP_MOD = 1L << 32;
+  private static final long U32_WRAP_MARGIN_MS = 60_000L;
+
   private final ServerPhysicsWorld world;
   private final Bounds bounds;
   private Vec accepted;
@@ -77,14 +82,43 @@ public final class MovementConsistencyValidator {
     return accepted;
   }
 
+  static boolean isU32Wrap(long previous, long current) {
+    if (previous < U32_WRAP_MOD - U32_WRAP_MARGIN_MS || previous >= U32_WRAP_MOD) {
+      return false;
+    }
+    if (current < 0L || current > U32_WRAP_MARGIN_MS) {
+      return false;
+    }
+    long wrappedDelta = (current + U32_WRAP_MOD) - previous;
+    return wrappedDelta >= 0L && wrappedDelta <= U32_WRAP_MARGIN_MS;
+  }
+
   private Signal clock(long at, long client) {
-    if (at < last || client < lastClient) {
-      return issue(CLOCK, 65, client - lastClient, 0);
+    if (at < last) {
+      return issue(CLOCK, 65, at - last, 0);
+    }
+
+    boolean wrapped = false;
+    if (client < lastClient) {
+      if (isU32Wrap(lastClient, client)) {
+        wrapped = true;
+      } else {
+        long rollback = lastClient - client;
+        if (rollback <= MAX_CLIENT_REORDER_MS || rollback <= MAX_CLOCK_ROLLBACK_MS) {
+          return Signal.OK;
+        }
+        return issue(CLOCK, 65, client - lastClient, 0);
+      }
     }
 
     long dt = at - start;
     if (dt >= 6000) {
-      long advanced = client - clientStart;
+      long advanced =
+          client >= clientStart
+              ? client - clientStart
+              : ((wrapped || (clientStart < U32_WRAP_MOD && client < U32_WRAP_MOD))
+                  ? (client + U32_WRAP_MOD) - clientStart
+                  : client - clientStart);
       start = at;
       clientStart = client;
       drift = advanced > 1.06 * dt + 300 ? drift + 1 : Math.max(0, drift - 1);
@@ -173,7 +207,9 @@ public final class MovementConsistencyValidator {
     budget = Math.min(bucket, Math.max(0, allowance - d));
     accepted = p;
     last = at;
-    lastClient = client;
+    if (client >= lastClient || isU32Wrap(lastClient, client)) {
+      lastClient = client;
+    }
     return Signal.OK;
   }
 }

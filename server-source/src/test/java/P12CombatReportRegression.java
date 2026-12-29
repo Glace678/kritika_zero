@@ -29,6 +29,10 @@ import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.StageCombatState;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
+import org.jfzr.fairplay.MovementConsistencyValidator;
+import org.jfzr.physics.ServerPhysicsWorld;
+import org.jfzr.physics.SweptColliderCCD;
+import org.jfzr.physics.Vec;
 
 /** P12 Wave 1 regression: wire-exact decode of the four combat report uplinks and FairPlay gate. */
 public final class P12CombatReportRegression {
@@ -806,6 +810,7 @@ public final class P12CombatReportRegression {
     verifyBasicToughnessBurstDedup();
     verifyEncounterGeometryRejectsInvalidAndRebirth();
     verifyEncounterGeometryLegitMovementAndTeleport();
+    verifyRebirthGateFlightPhysicsAndClockJitter();
 
     System.out.println("{\"assertions\":" + checks + "}");
   }
@@ -965,6 +970,187 @@ public final class P12CombatReportRegression {
       } else {
         System.setProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP, prevEnforce);
       }
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(dir);
+    }
+  }
+
+  private static void verifyRebirthGateFlightPhysicsAndClockJitter() throws Exception {
+    Path dir = Files.createTempDirectory("p12-fairplay-sec01-");
+    Path dbPath = dir.resolve("sec01.sqlite");
+    Session session = new Session("p12-sec01-session", null, Stage.GAME);
+    session.characterId(303);
+    session.account("sec01_tester");
+    session.playerSerial(900);
+    session.scenePosition(new float[] {10f, 0f, 10f});
+    try (Database db = new Database(dbPath.toString())) {
+      // INV-2: Alive actor sending forged OP_REBIRTH_POS is rejected even with enforceReports=false
+      P12CombatReports.handle(
+          db, session, new Packet(P12CombatReports.OP_REBIRTH_POS, rebirthPoseBody(9000f, 0f, 9000f)),
+          null, null);
+      check(session.scenePosition()[0] == 10f, "INV-2 alive forged rebirth leaves x unchanged");
+      check(
+          FairPlayReportBridge.lastSignal(session).kind() == Signal.Kind.DISCONTINUITY,
+          "INV-2 alive forged rebirth records DISCONTINUITY");
+
+      // Server-authorized rebirth with out-of-bounds or NaN coords is rejected
+      P12CombatReports.authorizeRebirth(session);
+      P12CombatReports.handle(
+          db, session, new Packet(P12CombatReports.OP_REBIRTH_POS, rebirthPoseBody(Float.NaN, 0f, 0f)),
+          null, null);
+      check(session.scenePosition()[0] == 10f, "NaN rebirth rejected");
+      check(FairPlayReportBridge.lastSignal(session).kind() == Signal.Kind.GEOMETRY, "NaN rebirth records GEOMETRY");
+
+      P12CombatReports.handle(
+          db, session, new Packet(P12CombatReports.OP_REBIRTH_POS, rebirthPoseBody(250_000f, 0f, 0f)),
+          null, null);
+      check(session.scenePosition()[0] == 10f, "out-of-bounds rebirth rejected");
+      check(
+          FairPlayReportBridge.lastSignal(session).kind() == Signal.Kind.GEOMETRY,
+          "out-of-bounds rebirth records GEOMETRY");
+
+      // Valid authorized rebirth succeeds and consumes token
+      P12CombatReports.handle(
+          db, session, new Packet(P12CombatReports.OP_REBIRTH_POS, rebirthPoseBody(20f, 0f, 20f)),
+          null, null);
+      check(session.scenePosition()[0] == 20f, "authorized rebirth updates position");
+      check(!P12CombatReports.stateOf(session).rebirthAuthorized, "rebirth authorization consumed");
+
+      // INV-3: Flight detection live via FairPlayReportBridge.checkPosition
+      Signal base = FairPlayReportBridge.checkPosition(db, session, new float[] {20f, 0f, 20f}, 1000L);
+      check(base == Signal.OK, "INV-3 grounded baseline OK");
+      // Normal jump / stairs tolerance
+      Signal smallJump = FairPlayReportBridge.checkPosition(db, session, new float[] {25f, 30f, 20f}, 1100L);
+      check(smallJump == Signal.OK, "normal vertical jump tolerated");
+      // Extreme flight height y=5000 triggers FLIGHT
+      Signal flight = FairPlayReportBridge.checkPosition(db, session, new float[] {25f, 5000f, 20f}, 1200L);
+      check(flight.kind() == Signal.Kind.FLIGHT, "INV-3 y=5000 triggers FLIGHT");
+      // NaN / Infinity blocked with GEOMETRY
+      Signal nanSig = FairPlayReportBridge.checkPosition(db, session, new float[] {Float.NaN, 0f, 0f}, 1300L);
+      check(nanSig.kind() == Signal.Kind.GEOMETRY, "NaN position triggers GEOMETRY");
+      Signal infSig =
+          FairPlayReportBridge.checkPosition(db, session, new float[] {Float.POSITIVE_INFINITY, 0f, 0f}, 1350L);
+      check(infSig.kind() == Signal.Kind.GEOMETRY, "Infinity position triggers GEOMETRY");
+
+      // Stage physics world refresh: swap combat physics to a world with a wall at x=21
+      ServerPhysicsWorld walledWorld =
+          new ServerPhysicsWorld(
+              true,
+              List.of(new SweptColliderCCD.Box(1, new Vec(21.0, -5.0, 15.0), new Vec(22.0, 10.0, 25.0))),
+              List.of(),
+              false,
+              ignored -> {});
+      var physicsField = StageCombatState.class.getDeclaredField("physics");
+      physicsField.setAccessible(true);
+      session.scenePosition(new float[] {20f, 0f, 20f});
+      physicsField.set(session.stageRoom().combat(), walledWorld);
+      Signal wallHit = FairPlayReportBridge.checkPosition(db, session, new float[] {23f, 0f, 20f}, 1400L);
+      check(wallHit.kind() == Signal.Kind.GEOMETRY, "refreshed ServerPhysicsWorld catches wall GEOMETRY");
+
+      // INV-7: Clock jitter tolerance (10ms, 100ms, 150ms out-of-order) + 32-bit wrap + 3000ms rollback
+      var validator =
+          new MovementConsistencyValidator(
+              new ServerPhysicsWorld(false, List.of(), List.of(), false, ignored -> {}),
+              new MovementConsistencyValidator.Bounds(
+                  new Vec(-1000, -100, -1000), new Vec(1000, 1000, 1000)));
+      var auth = new MovementConsistencyValidator.Authority(600.0, 1.5, 1.2, 200.0, 600.0, 1000L);
+      check(
+          validator.observe(1000L, 5000L, Vec.ZERO, 0.0, auth, MovementConsistencyValidator.Transition.STAGE_ENTRY)
+              == Signal.OK,
+          "clock baseline");
+      check(
+          validator.observe(1050L, 4990L, Vec.ZERO, 0.0, auth, MovementConsistencyValidator.Transition.NONE)
+              == Signal.OK,
+          "INV-7 10ms reorder tolerated");
+      check(
+          validator.observe(1100L, 4900L, Vec.ZERO, 0.0, auth, MovementConsistencyValidator.Transition.NONE)
+              == Signal.OK,
+          "INV-7 100ms reorder tolerated");
+      check(
+          validator.observe(1150L, 4850L, Vec.ZERO, 0.0, auth, MovementConsistencyValidator.Transition.NONE)
+              == Signal.OK,
+          "INV-7 150ms reorder tolerated");
+      Signal rollback =
+          validator.observe(1200L, 2000L, Vec.ZERO, 0.0, auth, MovementConsistencyValidator.Transition.NONE);
+      check(
+          rollback.kind() == Signal.Kind.CLOCK && rollback.weight() == 65,
+          "malicious 3000ms rollback triggers CLOCK(65)");
+
+      // Unsigned 32-bit wrap-around tolerated
+      var wrapValidator =
+          new MovementConsistencyValidator(
+              new ServerPhysicsWorld(false, List.of(), List.of(), false, ignored -> {}),
+              new MovementConsistencyValidator.Bounds(
+                  new Vec(-1000, -100, -1000), new Vec(1000, 1000, 1000)));
+      check(
+          wrapValidator.observe(
+                  1000L, 0xFFFFFFF0L, Vec.ZERO, 0.0, auth, MovementConsistencyValidator.Transition.STAGE_ENTRY)
+              == Signal.OK,
+          "u32 wrap baseline");
+      check(
+          wrapValidator.observe(
+                  1060L, 44L, Vec.ZERO, 0.0, auth, MovementConsistencyValidator.Transition.NONE)
+              == Signal.OK,
+          "u32 wrap-around tolerated");
+
+      // Village movement pre-broadcast gate in GameHandler (0xA8B2, 0x66DC, 0x1379)
+      String prevEnforce = System.getProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP);
+      Session townSender = new Session("p12-town-sender", null, Stage.GAME);
+      townSender.characterId(401);
+      townSender.account("town_sender");
+      townSender.playerSerial(910);
+      townSender.villageEntry(true);
+      townSender.currentStage("TOWN_01");
+      townSender.scenePosition(new float[] {0f, 0f, 0f});
+      List<Packet> pullbacks = new ArrayList<>();
+      try {
+        System.setProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP, "true");
+        Packet initPos =
+            org.jfzr.net.aoi.VillagePositionStream.encodePositionSync(
+                910, new float[] {0f, 0f, 0f}, 1000);
+        check(
+            GameHandler.checkAndDispatchAoiMovement(db, townSender, initPos, null, (s, pkt) -> pullbacks.add(pkt)),
+            "valid 0xA8B2 passes pre-broadcast gate");
+        check(pullbacks.isEmpty(), "valid 0xA8B2 emits no pullback");
+
+        // Illegal 0x66DC teleport blocked before broadcast + pullback emitted
+        var badAction =
+            new org.jfzr.net.aoi.VillagePositionStream.ActionSync(
+                910, 1, 0x1234, Map.of(), 9000f, 0f, 0f, (short) 0, (short) 0, (short) 0, (short) 0,
+                1050, 0, 0, 0, false);
+        Packet badActionPkt =
+            org.jfzr.net.aoi.VillagePositionStream.encodeActionSync(910, badAction);
+        check(
+            !GameHandler.checkAndDispatchAoiMovement(
+                db, townSender, badActionPkt, null, (s, pkt) -> pullbacks.add(pkt)),
+            "illegal 0x66DC blocked before AOI broadcast");
+        check(
+            FairPlayReportBridge.lastSignal(townSender).kind() == Signal.Kind.DISCONTINUITY,
+            "illegal 0x66DC records DISCONTINUITY");
+        check(pullbacks.size() == 1, "illegal 0x66DC emits pullback");
+
+        // Illegal 0x1379 flight blocked before broadcast + pullback emitted
+        Packet badDirPkt =
+            org.jfzr.net.aoi.VillagePositionStream.encodeDirectionSync(
+                910, new float[] {0f, 5000f, 0f}, (short) 0, (short) 0, (short) 0, (short) 0);
+        check(
+            !GameHandler.checkAndDispatchAoiMovement(
+                db, townSender, badDirPkt, null, (s, pkt) -> pullbacks.add(pkt)),
+            "illegal 0x1379 flight blocked before AOI broadcast");
+        check(
+            FairPlayReportBridge.lastSignal(townSender).kind() == Signal.Kind.FLIGHT,
+            "illegal 0x1379 flight records FLIGHT");
+        check(pullbacks.size() == 2, "illegal 0x1379 emits pullback");
+      } finally {
+        P12CombatReports.clearState(townSender);
+        if (prevEnforce == null) {
+          System.clearProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP);
+        } else {
+          System.setProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP, prevEnforce);
+        }
+      }
+    } finally {
+      P12CombatReports.clearState(session);
       Files.deleteIfExists(dbPath);
       Files.deleteIfExists(dir);
     }
