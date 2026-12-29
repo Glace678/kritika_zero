@@ -158,6 +158,10 @@ public final class P12InventoryTransformService {
   private static void handleItemTransform(P12WaveStateDao stateDao, int characterId, Session clientSession,
       Packet packet, Map<String, Object> overrides) {
     int opcode = packet.opcode();
+    if (opcode == OP_REFORGE_DICE) {
+      ReforgeDiceService.handleReforgeDice(stateDao, characterId, clientSession, packet, overrides);
+      return;
+    }
     if (opcode == OP_STAR_ENGRAVE_PIECE) {
       int pieces = stateDao.incrementProgressionLevel(characterId, "star_engrave_pieces", "OK", 1);
       overrides.put("IsMakeSuccess", pieces > 0);
