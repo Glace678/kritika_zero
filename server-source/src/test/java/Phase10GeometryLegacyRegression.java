@@ -30,7 +30,7 @@ public final class Phase10GeometryLegacyRegression {
                 check(boxes, index, workspace, point, move, new Vec(.2, .35, .2));
             }
         }
-        System.out.println("Phase10GeometryLegacyRegression passed (10,000 seeded + 8 boundary queries)");
+        System.out.println("Phase10GeometryLegacyRegression passed (10,000 seeded + 13 boundary queries)");
     }
 
     private static List<Box> boxes(Random random) {
@@ -64,6 +64,17 @@ public final class Phase10GeometryLegacyRegression {
         check(boxes, index, workspace, new Vec(-1e-13, 0, 0), new Vec(1e-13, -0.0, 0), Vec.ZERO);
         check(boxes, index, workspace, new Vec(-1e-12, 0, 0), new Vec(1e-12, 0, 0), Vec.ZERO);
         check(boxes, index, workspace, new Vec(1.5, .5, .5), new Vec(-1, 1, 0), new Vec(.5, .5, .5));
+        check(boxes, index, workspace, new Vec(-1e-13, .5, .5), new Vec(2e-13, 0, 0), Vec.ZERO);
+        check(boxes, index, workspace, new Vec(-1e308, .5, .5), new Vec(1.5e308, 0, 0), Vec.ZERO);
+
+        List<Box> extended = List.of(
+                new Box(11, new Vec(1, 0, 0), new Vec(1, 2, 2)),
+                new Box(12, new Vec(0, 0, 0), new Vec(1e308, 2, 2)));
+        LegacySweptScene extIndex = new LegacySweptScene(extended);
+        SahBvh.Workspace extWorkspace = extIndex.workspace();
+        check(extended, extIndex, extWorkspace, new Vec(1 - 1e-13, 1, 1), new Vec(2e-13, 0, 0), Vec.ZERO);
+        check(extended, extIndex, extWorkspace, new Vec(1, 1, 1), new Vec(1, 0, 0), Vec.ZERO);
+        check(extended, extIndex, extWorkspace, new Vec(-1e308, 1, 1), new Vec(1.5e308, 0, 0), Vec.ZERO);
     }
 
     private static void check(List<Box> boxes, LegacySweptScene index, SahBvh.Workspace workspace,

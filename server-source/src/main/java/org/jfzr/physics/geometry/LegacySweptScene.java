@@ -20,20 +20,26 @@ import org.jfzr.physics.geometry.Bounds3.Sweep;
  * ID ties retain original snapshot list order, independent of BVH traversal.
  */
 public final class LegacySweptScene {
-    private static final double STATIONARY_THRESHOLD = 1e-12;
+    private static final double EXTREME_COORDINATE = 1e150;
 
     private final SahBvh tree;
     private final List<List<Box>> singletons;
+    private final boolean extremeBounds;
 
     public LegacySweptScene(List<Box> obstacles) {
         List<Bounds3> bounds = new ArrayList<>(obstacles.size());
         List<List<Box>> entries = new ArrayList<>(obstacles.size());
+        boolean hasExtreme = false;
         for (Box box : obstacles) {
+            if (isExtreme(box.min()) || isExtreme(box.max())) {
+                hasExtreme = true;
+            }
             bounds.add(new Bounds3(convert(box.min()), convert(box.max())));
             entries.add(List.of(box));
         }
         tree = new SahBvh(bounds);
         singletons = List.copyOf(entries);
+        extremeBounds = hasExtreme;
     }
 
     public Hit first(Vec origin, Vec delta, Vec half) {
@@ -48,19 +54,22 @@ public final class LegacySweptScene {
         if (half.x() < 0 || half.y() < 0 || half.z() < 0) {
             throw new IllegalArgumentException("extent");
         }
-        Vec3 motion = new Vec3(stationaryAware(delta.x()), stationaryAware(delta.y()),
-                stationaryAware(delta.z()));
-        Sweep sweep = new Sweep(convert(origin), motion, convert(half), 1);
         LegacySearch search = new LegacySearch(origin, delta, half);
+        if (extremeBounds || isExtreme(origin) || isExtreme(delta) || isExtreme(half)) {
+            for (int index = 0; index < singletons.size(); index++) {
+                search.test(index);
+            }
+            return search.best;
+        }
+        Sweep sweep = new Sweep(convert(origin), convert(delta), convert(half), 1);
         tree.visitCandidates(sweep, workspace, search::test);
         return search.best;
     }
 
-    private static double stationaryAware(double speed) {
-        if (Math.abs(speed) < STATIONARY_THRESHOLD) {
-            return 0;
-        }
-        return speed;
+    private static boolean isExtreme(Vec vector) {
+        return Math.abs(vector.x()) > EXTREME_COORDINATE
+                || Math.abs(vector.y()) > EXTREME_COORDINATE
+                || Math.abs(vector.z()) > EXTREME_COORDINATE;
     }
 
     private static Vec3 convert(Vec vector) {
