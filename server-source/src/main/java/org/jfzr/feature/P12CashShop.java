@@ -46,7 +46,7 @@ final class P12CashShop {
   private static final P12EntitlementTransactions.QuotaRule PERIOD_PKG_QUOTA =
       new P12EntitlementTransactions.QuotaRule("period_package", 0, true);
   private static final P12EntitlementTransactions.QuotaRule VIP_BOOST_QUOTA =
-      new P12EntitlementTransactions.QuotaRule("vip_boost", 0, false);
+      new P12EntitlementTransactions.QuotaRule("vip_boost", 0, true);
 
   static P12EntitlementTransactions.QuotaRule quotaRuleForOpcode(int opcode) {
     return switch (opcode) {
@@ -300,18 +300,22 @@ final class P12CashShop {
             0L,
             null,
             0,
-            P12EntitlementTransactions.PreferenceWrite.fixed("battle_pass_purchased", "true"));
+            P12EntitlementTransactions.PreferenceWrite.fixed("battle_pass_purchased", "true"),
+            null,
+            connection -> {
+              BattlePassRewardService.unlockGrade(
+                  connection,
+                  characterId,
+                  BattlePassRewardService.DEFAULT_SEASON,
+                  BattlePassRewardService.PAID_GRADE,
+                  true);
+              return null;
+            });
     if (purchased == null) {
       overrides.put("Result", 1);
       overrides.put("OidProduct", 0);
       return true;
     }
-    BattlePassRewardService.unlockGrade(
-        stateDao,
-        characterId,
-        BattlePassRewardService.DEFAULT_SEASON,
-        BattlePassRewardService.PAID_GRADE,
-        true);
     overrides.put("OidProduct", (int) productId);
     return true;
   }

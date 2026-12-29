@@ -60,6 +60,9 @@ import org.jfzr.session.AccountRegistry;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
 import org.jfzr.session.SessionManager;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 
 public final class PhaseASecurityRegression {
   private static int assertions;
@@ -1593,5 +1596,131 @@ public final class PhaseASecurityRegression {
     }
     check(launcher.authenticate("AliceUser", "StrongPass1!"),
         "launcher accepts AliceUser again after FairPlay unban");
+  }
+
+  private static void verifyConcurrentBattlePassReplay(Database db, P12WaveStateDao dao, Session bob)
+      throws Exception {
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement()) {
+      st.execute("INSERT INTO cash_product(product_id,oid_product,category,price_point,on_shelf,"
+          + "is_cash_usable,limit_product_count,sold_count)"
+          + " VALUES('battle_pass_s2',9006,'BATTLE_PASS',500,1,1,10,0)");
+    }
+    byte[] oid9006 = new PacketWriter().u32(9006).toByteArray();
+    CountDownLatch start = new CountDownLatch(1);
+    ExecutorService pool = Executors.newFixedThreadPool(2);
+    try {
+      Future<Map<String, Object>> f1 = pool.submit(() -> {
+        start.await();
+        Map<String, Object> out = new LinkedHashMap<>();
+        P12EconomyService.handleWave2(
+            dao, 202, bob, "CashShopSystem", new Packet(P12EconomyService.OP_CASHSHOP_BUY_BATTLE_PASS, oid9006), out);
+        return out;
+      });
+      Future<Map<String, Object>> f2 = pool.submit(() -> {
+        start.await();
+        Map<String, Object> out = new LinkedHashMap<>();
+        P12EconomyService.handleWave2(
+            dao, 202, bob, "CashShopSystem", new Packet(P12EconomyService.OP_CASHSHOP_BUY_BATTLE_PASS, oid9006), out);
+        return out;
+      });
+      start.countDown();
+      Map<String, Object> r1 = f1.get();
+      Map<String, Object> r2 = f2.get();
+      int okCount = (Integer.valueOf(9006).equals(r1.get("OidProduct")) ? 1 : 0)
+          + (Integer.valueOf(9006).equals(r2.get("OidProduct")) ? 1 : 0);
+      int rejCount = (Integer.valueOf(1).equals(r1.get("Result")) ? 1 : 0)
+          + (Integer.valueOf(1).equals(r2.get("Result")) ? 1 : 0);
+      check(okCount == 1 && rejCount == 1, "concurrent 0xE58D replay yields 1 success and 1 reject");
+    } finally {
+      pool.shutdownNow();
+    }
+    check(queryInt(db, "SELECT cash_point FROM account WHERE id=2") == 1500, "concurrent 0xE58D deducts once");
+    check(queryInt(db, "SELECT sold_count FROM cash_product WHERE oid_product=9006") == 1, "concurrent 0xE58D increments sold_count once");
+    check(queryInt(db, "SELECT COUNT(*) FROM cash_purchase_log WHERE character_id=202 AND product_id='battle_pass_s2'") == 1,
+        "concurrent 0xE58D writes 1 purchase log");
+    check(queryInt(db, "SELECT max_unlocked_grade FROM battle_pass_progress WHERE character_id=202 AND season_id='S1'") == 2,
+        "concurrent 0xE58D unlocks battle_pass_progress");
+  }
+
+  private static void verifySoulExpandQuotaBoundary(Database db, P12WaveStateDao dao, Session alice)
+      throws Exception {
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement()) {
+      st.execute("INSERT INTO cash_product(product_id,oid_product,category,price_point,on_shelf,is_cash_usable,purchase_limit)"
+          + " VALUES('entitlement_5d2',9007,'ENTITLEMENT',50,1,1,0)");
+    }
+    int cashBefore = queryInt(db, "SELECT cash_point FROM account WHERE id=1");
+    for (int i = 1; i <= 8; i++) {
+      Map<String, Object> out = new LinkedHashMap<>();
+      P12EconomyService.handleWave2(dao, 201, alice, "CashShopSystem",
+          new Packet(P12EconomyService.OP_CASHSHOP_EXPAND_SOUL, new byte[0]), out);
+      long expectedCapacity = 16L + i * 8L;
+      check(Long.valueOf(expectedCapacity).equals(out.get("SoulCapacity")),
+          "0x05D2 expand #" + i + " reaches SoulCapacity=" + expectedCapacity);
+    }
+    int cashAfter8 = queryInt(db, "SELECT cash_point FROM account WHERE id=1");
+    check(cashAfter8 == cashBefore - 400, "0x05D2 deducted 400 cash across 8 expands");
+    Map<String, Object> ninth = new LinkedHashMap<>();
+    P12EconomyService.handleWave2(dao, 201, alice, "CashShopSystem",
+        new Packet(P12EconomyService.OP_CASHSHOP_EXPAND_SOUL, new byte[0]), ninth);
+    check(Integer.valueOf(1).equals(ninth.get("Result")), "0x05D2 9th expand rejected by default quota cap 8");
+    check(queryInt(db, "SELECT cash_point FROM account WHERE id=1") == cashAfter8, "0x05D2 9th reject leaves cash unchanged");
+    check(queryInt(db, "SELECT used_count FROM p12_cashshop_quota WHERE character_id=201 AND quota_key='soul_capacity_expand'") == 8,
+        "0x05D2 quota used_count capped at 8");
+    check(dao.loadProgressionLevel(201, "soul_capacity_delta", 0) == 64, "0x05D2 soul_capacity_delta capped at 64");
+  }
+
+  private static void verifyVipBoostActiveDedupAndExpiry(Database db, P12WaveStateDao dao, Session alice)
+      throws Exception {
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement()) {
+      st.execute("INSERT INTO cash_product(product_id,oid_product,category,price_point,on_shelf,is_cash_usable,purchase_limit)"
+          + " VALUES('entitlement_4977',9008,'ENTITLEMENT',100,1,1,0)");
+    }
+    int cashBefore = queryInt(db, "SELECT cash_point FROM account WHERE id=1");
+    long beforePurchase = System.currentTimeMillis();
+    Map<String, Object> first = new LinkedHashMap<>();
+    P12EconomyService.handleWave2(dao, 201, alice, "CashShopSystem",
+        new Packet(P12EconomyService.OP_CASHSHOP_VIP_BOOST, new byte[0]), first);
+    check(Integer.valueOf(0).equals(first.get("Result")), "0x4977 first VIP boost succeeds");
+    check(queryInt(db, "SELECT cash_point FROM account WHERE id=1") == cashBefore - 100, "0x4977 first purchase deducts 100");
+    long firstExpiresAt = queryLong(db, "SELECT expires_at FROM p12_cashshop_quota WHERE character_id=201 AND quota_key='vip_boost'");
+    check(firstExpiresAt >= beforePurchase + 30L * 86400_000L - 5_000L, "0x4977 sets ~30d expires_at");
+
+    Map<String, Object> activeDup = new LinkedHashMap<>();
+    P12EconomyService.handleWave2(dao, 201, alice, "CashShopSystem",
+        new Packet(P12EconomyService.OP_CASHSHOP_VIP_BOOST, new byte[0]), activeDup);
+    check(Integer.valueOf(1).equals(activeDup.get("Result")), "0x4977 repeat purchase while active rejected");
+    check(queryInt(db, "SELECT cash_point FROM account WHERE id=1") == cashBefore - 100, "0x4977 active reject deducts zero");
+    check(queryInt(db, "SELECT used_count FROM p12_cashshop_quota WHERE character_id=201 AND quota_key='vip_boost'") == 1,
+        "0x4977 active reject keeps used_count=1");
+
+    long expiredBoundary = System.currentTimeMillis() - 1L;
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement(
+            "UPDATE p12_cashshop_quota SET expires_at=? WHERE character_id=201 AND quota_key='vip_boost'")) {
+      ps.setLong(1, expiredBoundary);
+      ps.executeUpdate();
+    }
+    long beforeRenew = System.currentTimeMillis();
+    Map<String, Object> renew = new LinkedHashMap<>();
+    P12EconomyService.handleWave2(dao, 201, alice, "CashShopSystem",
+        new Packet(P12EconomyService.OP_CASHSHOP_VIP_BOOST, new byte[0]), renew);
+    check(Integer.valueOf(0).equals(renew.get("Result")), "0x4977 renewal succeeds after 1ms past expiry");
+    check(queryInt(db, "SELECT cash_point FROM account WHERE id=1") == cashBefore - 200, "0x4977 renewal deducts 100");
+    check(queryInt(db, "SELECT used_count FROM p12_cashshop_quota WHERE character_id=201 AND quota_key='vip_boost'") == 2,
+        "0x4977 renewal increments used_count to 2");
+    long renewedExpiresAt = queryLong(db, "SELECT expires_at FROM p12_cashshop_quota WHERE character_id=201 AND quota_key='vip_boost'");
+    check(renewedExpiresAt >= beforeRenew + 30L * 86400_000L - 5_000L, "0x4977 renewal refreshes expires_at");
+  }
+
+  private static long queryLong(Database db, String sql) throws Exception {
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement();
+        ResultSet rs = st.executeQuery(sql)) {
+      check(rs.next(), "queryLong returned empty: " + sql);
+      return rs.getLong(1);
+    }
   }
 }

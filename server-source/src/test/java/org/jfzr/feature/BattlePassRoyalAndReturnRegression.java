@@ -66,9 +66,9 @@ public final class BattlePassRoyalAndReturnRegression {
       st.execute(
           "INSERT OR IGNORE INTO ItemInfo VALUES("
               + "1,'Event_Bind_EnhanceStone','MATERIAL_TAB',999,999,'NORMAL',0,'','1','','','')");
-      for (int id = 101; id <= 108; id++) {
+      for (int id = 101; id <= 109; id++) {
         st.execute(
-            "INSERT INTO account(id,login) VALUES(" + id + ",'bp_user_" + id + "')");
+            "INSERT INTO account(id,login,cash_point) VALUES(" + id + ",'bp_user_" + id + "',2000)");
         st.execute(
             "INSERT INTO game_character(id,account_id,slot_index,name,level,gold) VALUES("
                 + id
@@ -102,6 +102,7 @@ public final class BattlePassRoyalAndReturnRegression {
     testActiveEntitlementRoyalAccepted();
     testExpiredEntitlementRoyalRejected();
     testPreferenceFallbackRoyalAccepted();
+    testBattlePassPurchaseUnlocksPaidAndRoyalInSingleTx();
     testBattlePassFreeAndPaidTierGating();
     testExpireReturnAbsentAndNotDueRejected();
     testExpireReturnDueTransitionAndIdempotency();
@@ -163,6 +164,63 @@ public final class BattlePassRoyalAndReturnRegression {
     check(
         "SELECTED".equals(dao.loadProgressionValue(105, "battle_pass_royal", "")),
         "preference fallback writes battle_pass_royal=SELECTED");
+  }
+
+  private void testBattlePassPurchaseUnlocksPaidAndRoyalInSingleTx() throws Exception {
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement()) {
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS cash_product("
+              + "product_id TEXT PRIMARY KEY, oid_product INTEGER NOT NULL DEFAULT 0,"
+              + " category TEXT NOT NULL DEFAULT '', price_point INTEGER NOT NULL DEFAULT 0,"
+              + " discount_price INTEGER NOT NULL DEFAULT 0, on_shelf INTEGER NOT NULL DEFAULT 1,"
+              + " is_cash_usable INTEGER NOT NULL DEFAULT 1, is_gold_usable INTEGER NOT NULL DEFAULT 0,"
+              + " purchase_limit INTEGER NOT NULL DEFAULT 0, account_max_quantity INTEGER NOT NULL DEFAULT 0,"
+              + " limit_product_count INTEGER NOT NULL DEFAULT 0, sold_count INTEGER NOT NULL DEFAULT 0)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS cash_purchase_log("
+              + "id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER,"
+              + " character_id INTEGER, product_id TEXT, price_point INTEGER,"
+              + " cash_point_after INTEGER, result TEXT)");
+      st.execute(
+          "INSERT INTO cash_product(product_id,oid_product,category,price_point,on_shelf,is_cash_usable)"
+              + " VALUES('bp_single_tx_9099',9099,'BATTLE_PASS',500,1,1)");
+    }
+    Session buyer = offlineSession(109, 1009);
+    byte[] buyBody = new PacketWriter().u32(9099).toByteArray();
+    Map<String, Object> buyOut = new LinkedHashMap<>();
+    P12EconomyService.handleWave2(
+        dao,
+        109,
+        buyer,
+        "CashShopSystem",
+        new Packet(P12EconomyService.OP_CASHSHOP_BUY_BATTLE_PASS, buyBody),
+        buyOut);
+    check(Integer.valueOf(9099).equals(buyOut.get("OidProduct")), "0xE58D purchase returns OidProduct=9099");
+    check(
+        countRows("SELECT cash_point FROM account WHERE id=109") == 1500,
+        "0xE58D purchase deducts 500 cash_point");
+    check(
+        countRows(
+                "SELECT max_unlocked_grade FROM battle_pass_progress "
+                    + "WHERE character_id=109 AND season_id='S1'")
+            == BattlePassRewardService.PAID_GRADE,
+        "0xE58D unlocks PAID_GRADE in same tx");
+    check(
+        countRows(
+                "SELECT royal_unlocked FROM battle_pass_progress "
+                    + "WHERE character_id=109 AND season_id='S1'")
+            == 1,
+        "0xE58D sets royal_unlocked=1 in same tx");
+
+    BattlePassRewardService.advanceProgress(dao, 109, BattlePassRewardService.DEFAULT_SEASON, 5);
+    Map<String, Object> royalReply = decodeSingleReply(buyer, OP_ROYAL, EMPTY);
+    check(intVal(royalReply, "Result") == 0, "0xF250 succeeds after 0xE58D purchase");
+    byte[] paidReq = new PacketWriter().u32(2).u32(5).toByteArray();
+    Map<String, Object> paidClaim = invokeDirect(buyer, 109, OP_REWARD, paidReq);
+    check(
+        intVal(paidClaim, "Result") == 0 && Boolean.TRUE.equals(paidClaim.get("RewardGranted")),
+        "0x9ECF paid tier claim succeeds after 0xE58D purchase");
   }
 
   private void testBattlePassFreeAndPaidTierGating() throws Exception {
