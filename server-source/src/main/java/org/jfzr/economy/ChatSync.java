@@ -47,7 +47,8 @@ public final class ChatSync {
     TARGET_OFFLINE,
     NO_PARTY,
     NO_GUILD,
-    ITEM_REJECTED
+    ITEM_REJECTED,
+    BLOCKED
   }
 
   public interface Delivery {

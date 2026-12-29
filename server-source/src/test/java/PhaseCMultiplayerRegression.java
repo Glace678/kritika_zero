@@ -91,6 +91,7 @@ public final class PhaseCMultiplayerRegression {
     try (Database db = new Database(dbPath.toString())) {
       initDb(db);
       testChatChannelsAndGuards(db);
+      testWhisperBlocklist(db);
       testParty17OpcodesAndDungeonSync();
       testAoiDefaultsAndMovementBroadcast();
       System.out.println("PASS: PhaseCMultiplayerRegression (chat + megaphone + rate-limit + audit + party 17-op + dungeon sync + AOI 0x66DC/0xA8B2/0x1379)");
@@ -148,6 +149,44 @@ public final class PhaseCMultiplayerRegression {
     testChatRateLimitAndMegaphone(db, sm, alice, bob, carol, dave, sink);
     var history = ChatSync.recentHistory(db, null, 20);
     check(history.size() >= 6, "chat_audit_log persisted >= 6 rows, got " + history.size());
+  }
+
+  private static void testWhisperBlocklist(Database db) throws Exception {
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS p12_friend_relation ("
+              + "character_id INTEGER NOT NULL,"
+              + "target_name TEXT NOT NULL,"
+              + "relation_type TEXT NOT NULL,"
+              + "memo TEXT NOT NULL DEFAULT '',"
+              + "updated_at INTEGER NOT NULL,"
+              + "PRIMARY KEY (character_id, target_name))");
+      st.executeUpdate(
+          "INSERT INTO p12_friend_relation(character_id,target_name,relation_type,memo,updated_at) "
+              + "VALUES(2,'Alice','BLOCKED','',1)");
+    }
+    SessionManager sm = new SessionManager();
+    Session alice = makeSession(sm, 1, "Alice", "TownA", "S1", 0f, 0f);
+    Session bob = makeSession(sm, 2, "Bob", "TownA", "S1", 10f, 0f);
+    Map<Integer, List<String>> inbox = new HashMap<>();
+    ChatSync.ChannelDelivery sink = (p, ch, sender, txt, d) ->
+        inbox.computeIfAbsent(p.characterId(), k -> new ArrayList<>()).add(ch + ":" + sender + ":" + txt);
+
+    var blocked = ChatSync.sendChat(
+        db, sm, alice, new ChatRequest(Channel.WHISPER, "Bob", "you blocked me", ""), sink);
+    drain(alice, bob);
+    check(blocked.status() == Status.BLOCKED && blocked.delivered() == 0, "blocked whisper rejected");
+    check(!inbox.containsKey(1) && !inbox.containsKey(2), "blocked whisper not delivered or echoed");
+
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.executeUpdate(
+          "DELETE FROM p12_friend_relation WHERE character_id=2 AND target_name='Alice' AND relation_type='BLOCKED'");
+    }
+    var resumed = ChatSync.sendChat(
+        db, sm, alice, new ChatRequest(Channel.WHISPER, "Bob", "unblocked hi", ""), sink);
+    drain(alice, bob);
+    check(resumed.status() == Status.OK && resumed.delivered() == 2, "unblocked whisper resumed");
+    check(inbox.containsKey(1) && inbox.containsKey(2), "unblocked whisper delivered to recipient and sender");
   }
 
   private static void testChatRateLimitAndMegaphone(
