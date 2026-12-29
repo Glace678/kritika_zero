@@ -118,7 +118,13 @@ public final class ProgressionRewardGrantor {
 
   public static GrantResult grantBattlePassReward(
       Connection conn, long characterId, int grade, int step) throws Exception {
-    if (characterId <= 0 || grade < 1 || step < 1) {
+    return grantBattlePassReward(
+        conn, characterId, BattlePassRewardService.DEFAULT_SEASON, grade, step);
+  }
+
+  public static GrantResult grantBattlePassReward(
+      Connection conn, long characterId, String seasonId, int grade, int step) throws Exception {
+    if (characterId <= 0 || seasonId == null || seasonId.isBlank() || grade < 1 || step < 1) {
       throw new IllegalArgumentException("Invalid battle-pass reward request");
     }
     ensureSchema(conn);
@@ -126,7 +132,8 @@ public final class ProgressionRewardGrantor {
     int stones = Math.max(1, Math.min(5, grade + (step / 5)));
     RewardBundle bundle =
         new RewardBundle(gold, firstExistingItem(conn, "Event_Bind_EnhanceStone", stones));
-    return commitClaim(conn, characterId, SCOPE_BATTLE_PASS, "g" + grade + "_s" + step, bundle);
+    String rewardKey = seasonId.trim() + "_g" + grade + "_s" + step;
+    return commitClaim(conn, characterId, SCOPE_BATTLE_PASS, rewardKey, bundle);
   }
 
   public static List<Integer> claimedLevelRewards(Database db, long characterId)

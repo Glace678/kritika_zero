@@ -115,6 +115,37 @@ public final class P12WaveHandlers {
     }
   }
 
+  static void collectStockSync(
+      Map<String, Object> overrides,
+      java.util.concurrent.atomic.AtomicBoolean stockWalletDirty,
+      java.util.List<FeatureDb.InventoryChange> acquiredItems) {
+    if (stockWalletDirty != null
+        && Boolean.TRUE.equals(overrides.get(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY))) {
+      stockWalletDirty.set(true);
+    }
+    if (acquiredItems != null
+        && overrides.get(P12StockSaveBridge.STOCK_ITEMS_SYNC_KEY) instanceof java.util.List<?> items) {
+      for (Object item : items) {
+        if (item instanceof FeatureDb.InventoryChange change) {
+          acquiredItems.add(change);
+        }
+      }
+    }
+  }
+
+  static void syncStockAssets(
+      org.jfzr.game.GameContext context,
+      Session clientSession,
+      boolean goldDirty,
+      java.util.List<FeatureDb.InventoryChange> acquiredItems) {
+    for (FeatureDb.InventoryChange change : acquiredItems) {
+      context.sendPacket(clientSession, new Packet(60812, BackpackSender.buildAcquired(change)));
+    }
+    if (goldDirty) {
+      GoldSender.sendVerbatim(context, clientSession);
+    }
+  }
+
   private static void populateCommonIdentity(
       Map<String, Object> overrides, Session clientSession) {
     String accountName = clientSession.account();

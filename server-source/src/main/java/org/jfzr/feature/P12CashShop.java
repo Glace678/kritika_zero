@@ -190,6 +190,12 @@ final class P12CashShop {
       return true;
     }
     stateDao.putPreference(characterId, "battle_pass_purchased", "true");
+    BattlePassRewardService.unlockGrade(
+        stateDao,
+        characterId,
+        BattlePassRewardService.DEFAULT_SEASON,
+        BattlePassRewardService.PAID_GRADE,
+        true);
     overrides.put("OidProduct", (int) productId);
     return true;
   }

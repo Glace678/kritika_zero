@@ -170,6 +170,28 @@ final class WaveStateSchema {
         + "state_value TEXT NOT NULL DEFAULT '',"
         + "level_value INTEGER NOT NULL DEFAULT 0,"
         + "updated_at INTEGER NOT NULL,"
-        + "PRIMARY KEY (character_id, state_key))"
+        + "PRIMARY KEY (character_id, state_key))",
+    "CREATE TABLE IF NOT EXISTS battle_pass_season ("
+        + "season_id TEXT PRIMARY KEY,"
+        + "active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0, 1)),"
+        + "max_step INTEGER NOT NULL DEFAULT 1000 CHECK(max_step >= 1),"
+        + "max_grade INTEGER NOT NULL DEFAULT 10 CHECK(max_grade >= 1),"
+        + "updated_at INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS battle_pass_progress ("
+        + "character_id INTEGER NOT NULL,"
+        + "season_id TEXT NOT NULL,"
+        + "unlocked_step INTEGER NOT NULL DEFAULT 0 CHECK(unlocked_step >= 0),"
+        + "max_unlocked_grade INTEGER NOT NULL DEFAULT 1 CHECK(max_unlocked_grade >= 1),"
+        + "royal_unlocked INTEGER NOT NULL DEFAULT 0 CHECK(royal_unlocked IN (0, 1)),"
+        + "updated_at INTEGER NOT NULL,"
+        + "PRIMARY KEY (character_id, season_id))",
+    "CREATE TABLE IF NOT EXISTS progression_reward_claim ("
+        + "character_id INTEGER NOT NULL,"
+        + "reward_scope TEXT NOT NULL,"
+        + "reward_key TEXT NOT NULL,"
+        + "items_summary TEXT NOT NULL DEFAULT '',"
+        + "gold_granted INTEGER NOT NULL DEFAULT 0,"
+        + "claimed_at INTEGER NOT NULL,"
+        + "PRIMARY KEY (character_id, reward_scope, reward_key))"
   };
 }
