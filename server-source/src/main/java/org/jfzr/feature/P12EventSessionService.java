@@ -113,7 +113,9 @@ public final class P12EventSessionService {
     return switch (opcode) {
       case OP_SCHOOL_ATTENDANCE_V1, OP_SCHOOL_ATTENDANCE_V2,
           OP_EVENT_CONTINUOUS_ATTEND, OP_EVENT_ATTEND_COUNT,
-          OP_EVENT_LUCKY_DRAW, OP_EVENT_PRESENT_READY -> true;
+          OP_EVENT_LUCKY_DRAW, OP_EVENT_PRESENT_READY,
+          OP_EVENT_PAPER_AIRPLANE, OP_EVENT_KEYPUSH_START,
+          OP_EVENT_KEYPUSH_REWARD, OP_EVENT_BUILDING -> true;
       default -> false;
     };
   }
@@ -316,17 +318,20 @@ public final class P12EventSessionService {
       overrides.put("RewardItemCount", 1);
       return true;
     }
-    if (opcode == OP_EVENT_PAPER_AIRPLANE
-        || opcode == OP_EVENT_KEYPUSH_START
-        || opcode == OP_EVENT_KEYPUSH_REWARD
-        || opcode == OP_EVENT_BUILDING) {
-      int score = stateDao.incrementEventProgress(characterId, "event_minigame_score", 10);
-      overrides.put("CurrentDistance", score);
-      overrides.put("MaxDistance", Math.max(100, score));
-      overrides.put("IsJackpot", score % 50 == 0);
-      overrides.put("PlayCount", score / 10);
-      overrides.put("HighestScore", score * 10);
-      overrides.put("BuildingFloorCount", Math.max(1, score / 10));
+    if (opcode == OP_EVENT_PAPER_AIRPLANE) {
+      P12MinigameEventService.handlePaperAirplane(stateDao, characterId, packet, overrides);
+      return true;
+    }
+    if (opcode == OP_EVENT_KEYPUSH_START) {
+      P12MinigameEventService.handleKeypushStart(stateDao, characterId, packet, overrides);
+      return true;
+    }
+    if (opcode == OP_EVENT_KEYPUSH_REWARD) {
+      P12MinigameEventService.handleKeypushReward(stateDao, characterId, packet, overrides);
+      return true;
+    }
+    if (opcode == OP_EVENT_BUILDING) {
+      P12MinigameEventService.handleBuilding(stateDao, characterId, packet, overrides);
       return true;
     }
     if (opcode == OP_EVENT_EVOLVE_KRIPET || opcode == OP_EVENT_KRIPET_EXP) {
