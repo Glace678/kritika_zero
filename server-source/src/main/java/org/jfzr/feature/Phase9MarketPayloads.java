@@ -29,6 +29,8 @@ final class Phase9MarketPayloads {
       int status,
       Phase9Auction.View view,
       long now) {
+    Phase9Auction.View safeView = view == null ? Phase9Auction.View.none() : view;
+    long safeNow = Math.max(0L, now);
     int op = request.shape().opcode();
     switch (op) {
       case 0x3356, 0x7373 -> {
@@ -39,28 +41,29 @@ final class Phase9MarketPayloads {
       }
       case 0xB1CA ->
           object(packetWriter.u64(request.i(0)).u32(status), "Product", "BuyProductStatistics")
-              .u64(view.price())
-              .u32(view.quantity())
-              .f64(view.mean())
-              .u32(view.contracts())
+              .u64(Math.max(0L, safeView.price()))
+              .u32(Math.max(0, safeView.quantity()))
+              .f64(Double.isFinite(safeView.mean()) ? safeView.mean() : 0.0)
+              .u32(Math.max(0, safeView.contracts()))
               .f64(0)
               .u64(0);
       case 0x5D37 ->
           object(packetWriter, "Product", "ProductStatistics")
-              .f64(view.mean())
-              .u32(view.contracts())
-              .u64(view.minimum())
+              .f64(Double.isFinite(safeView.mean()) ? safeView.mean() : 0.0)
+              .u32(Math.max(0, safeView.contracts()))
+              .u64(Math.max(0L, safeView.minimum()))
               .f64(0)
               .u64(0);
       case 0x3894, 0x4498 -> {
+        var rows = safeView.rows() == null ? java.util.List.<Phase9Auction.Product>of() : safeView.rows();
         if (op == 0x4498) {
-          packetWriter.u32(view.pages());
+          packetWriter.u32(Math.max(0, safeView.pages()));
         }
 
-        time(packetWriter, "CurrentServerDate", micros(now));
-        group(packetWriter, "Products", false, view.rows().size());
+        time(packetWriter, "CurrentServerDate", micros(safeNow));
+        group(packetWriter, "Products", false, rows.size());
         int index = 0;
-        for (var row : view.rows()) {
+        for (var row : rows) {
           product(packetWriter, index++, row);
         }
       }
@@ -68,15 +71,20 @@ final class Phase9MarketPayloads {
     }
   }
 
+  private static String safeText(String value) {
+    return value == null ? "" : value;
+  }
+
   private static void product(
       PacketWriter packetWriter, int i, Phase9Auction.Product inputProduct) {
     // One binary serializer pass, not the joined 67-row writer + reader + request dump.
+    String item = safeText(inputProduct.item());
     object(packetWriter, "item_" + i, "MarketProductInfo").u64(inputProduct.id());
-    wide(packetWriter, inputProduct.seller());
-    wide(packetWriter, inputProduct.category());
-    wide(packetWriter, inputProduct.item());
-    wide(packetWriter.u32(inputProduct.level()).u32(inputProduct.level()), inputProduct.item())
-        .u32(inputProduct.stock())
+    wide(packetWriter, safeText(inputProduct.seller()));
+    wide(packetWriter, safeText(inputProduct.category()));
+    wide(packetWriter, item);
+    wide(packetWriter.u32(inputProduct.level()).u32(inputProduct.level()), item)
+        .u32(Math.max(0, inputProduct.stock()))
         .f32(0)
         .u32(inputProduct.grade())
         .u32(0);
@@ -90,12 +98,12 @@ final class Phase9MarketPayloads {
       group(packetWriter, "EnchantIds", true, enchants.size());
       for (Map.Entry<Integer, String> entry : enchants.entrySet()) {
         packetWriter.u32(Integer.toUnsignedLong(entry.getKey()));
-        wide(packetWriter, entry.getValue());
+        wide(packetWriter, safeText(entry.getValue()));
       }
     }
     wide(packetWriter, "").u8(0).u8(0).u8(0).u8(1).u8(0);
-    time(packetWriter, "ExpirationTime", 0).u64(inputProduct.price());
-    time(packetWriter, "ExpireDate", micros(inputProduct.expires()));
+    time(packetWriter, "ExpirationTime", 0).u64(Math.max(0L, inputProduct.price()));
+    time(packetWriter, "ExpireDate", micros(Math.max(0L, inputProduct.expires())));
     wide(packetWriter, "");
     wide(packetWriter, "");
     wide(packetWriter, "");

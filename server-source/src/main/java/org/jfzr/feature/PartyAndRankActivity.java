@@ -7,16 +7,27 @@ package org.jfzr.feature;
 
 import static org.jfzr.feature.P12SocialService.PartyRosterState;
 
-import java.util.concurrent.ConcurrentHashMap;
-
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
 import static org.jfzr.feature.P12SocialService.OP_PARTY_CREATE;
 import static org.jfzr.feature.P12SocialService.OP_PARTY_MINIGAME_START;
 
 final class PartyAndRankActivity {
+  record ActivityRankEntry(
+      int rank, int characterId, String actorName, long score, long updatedAt) {}
+
   private static final ConcurrentHashMap<Integer, PartyRosterState> PARTY_ROSTERS =
       new ConcurrentHashMap<>();
 
@@ -26,6 +37,201 @@ final class PartyAndRankActivity {
 
   static PartyRosterState currentPartyRoster(int characterId) {
     return PARTY_ROSTERS.get(characterId);
+  }
+
+  static ActivityRankEntry addActivityScore(
+      P12WaveStateDao stateDao,
+      String activityId,
+      int characterId,
+      String actorName,
+      long scoreDelta) {
+    if (stateDao == null
+        || activityId == null
+        || activityId.isBlank()
+        || characterId <= 0
+        || scoreDelta <= 0) {
+      throw new BusinessRejectionException("invalid_activity_score");
+    }
+    String normalizedActivity = activityId.trim();
+    String safeName = actorName == null ? "" : actorName.trim();
+    return stateDao.runAtomic(
+        true,
+        conn -> {
+          ensureActivityRankSchema(conn);
+          long existing = loadActivityScore(conn, normalizedActivity, characterId);
+          if (Long.MAX_VALUE - existing < scoreDelta) {
+            throw new BusinessRejectionException("activity_score_overflow");
+          }
+          long nextScore = existing + scoreDelta;
+          long now = Instant.now().toEpochMilli();
+          upsertActivityScore(conn, normalizedActivity, characterId, safeName, nextScore, now);
+          syncPartyRosterScore(characterId, nextScore);
+          return loadMyActivityRank(conn, normalizedActivity, characterId);
+        });
+  }
+
+  static List<ActivityRankEntry> topActivityRanks(
+      P12WaveStateDao stateDao, String activityId, int limit) {
+    if (stateDao == null || activityId == null || activityId.isBlank()) {
+      return List.of();
+    }
+    int safeLimit = Math.max(1, Math.min(200, limit));
+    String normalizedActivity = activityId.trim();
+    return stateDao.runAtomic(
+        false,
+        conn -> {
+          if (!tableExists(conn, "p12_activity_rank")) {
+            return List.of();
+          }
+          List<ActivityRankEntry> out = new ArrayList<>();
+          String sql =
+              "SELECT character_id,actor_name,score,updated_at FROM p12_activity_rank "
+                  + "WHERE activity_id=? ORDER BY score DESC, updated_at ASC, character_id ASC LIMIT ?";
+          try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, normalizedActivity);
+            ps.setInt(2, safeLimit);
+            try (ResultSet rs = ps.executeQuery()) {
+              int rank = 1;
+              while (rs.next()) {
+                out.add(
+                    new ActivityRankEntry(
+                        rank++,
+                        rs.getInt(1),
+                        rs.getString(2),
+                        rs.getLong(3),
+                        rs.getLong(4)));
+              }
+            }
+          }
+          return List.copyOf(out);
+        });
+  }
+
+  static ActivityRankEntry queryMyActivityRank(
+      P12WaveStateDao stateDao, String activityId, int characterId) {
+    if (stateDao == null || activityId == null || activityId.isBlank() || characterId <= 0) {
+      return null;
+    }
+    String normalizedActivity = activityId.trim();
+    return stateDao.runAtomic(
+        false,
+        conn -> {
+          if (!tableExists(conn, "p12_activity_rank")) {
+            return null;
+          }
+          return loadMyActivityRank(conn, normalizedActivity, characterId);
+        });
+  }
+
+  private static void ensureActivityRankSchema(Connection conn) throws SQLException {
+    try (Statement st = conn.createStatement()) {
+      st.execute(
+          """
+          CREATE TABLE IF NOT EXISTS p12_activity_rank (
+            activity_id TEXT NOT NULL,
+            character_id INTEGER NOT NULL,
+            actor_name TEXT NOT NULL DEFAULT '',
+            score INTEGER NOT NULL DEFAULT 0 CHECK(score >= 0),
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (activity_id, character_id)
+          )
+          """);
+    }
+  }
+
+  private static boolean tableExists(Connection conn, String tableName) throws SQLException {
+    try (PreparedStatement ps =
+        conn.prepareStatement(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?")) {
+      ps.setString(1, tableName);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() && rs.getInt(1) > 0;
+      }
+    }
+  }
+
+  private static long loadActivityScore(
+      Connection conn, String activityId, int characterId) throws SQLException {
+    String sql = "SELECT score FROM p12_activity_rank WHERE activity_id=? AND character_id=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, activityId);
+      ps.setInt(2, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getLong(1) : 0L;
+      }
+    }
+  }
+
+  private static void upsertActivityScore(
+      Connection conn,
+      String activityId,
+      int characterId,
+      String actorName,
+      long score,
+      long updatedAt)
+      throws SQLException {
+    String sql =
+        "INSERT INTO p12_activity_rank(activity_id,character_id,actor_name,score,updated_at) "
+            + "VALUES(?,?,?,?,?) ON CONFLICT(activity_id,character_id) DO UPDATE SET "
+            + "actor_name=CASE WHEN excluded.actor_name<>'' THEN excluded.actor_name ELSE p12_activity_rank.actor_name END,"
+            + "score=excluded.score, updated_at=excluded.updated_at";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, activityId);
+      ps.setInt(2, characterId);
+      ps.setString(3, actorName);
+      ps.setLong(4, score);
+      ps.setLong(5, updatedAt);
+      ps.executeUpdate();
+    }
+  }
+
+  private static ActivityRankEntry loadMyActivityRank(
+      Connection conn, String activityId, int characterId) throws SQLException {
+    String selfSql =
+        "SELECT actor_name,score,updated_at FROM p12_activity_rank "
+            + "WHERE activity_id=? AND character_id=?";
+    String name;
+    long score;
+    long updatedAt;
+    try (PreparedStatement ps = conn.prepareStatement(selfSql)) {
+      ps.setString(1, activityId);
+      ps.setInt(2, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          return null;
+        }
+        name = rs.getString(1);
+        score = rs.getLong(2);
+        updatedAt = rs.getLong(3);
+      }
+    }
+    String rankSql =
+        "SELECT COUNT(*) + 1 FROM p12_activity_rank WHERE activity_id=? AND ("
+            + "score > ? OR (score = ? AND (updated_at < ? OR (updated_at = ? AND character_id < ?))))";
+    try (PreparedStatement ps = conn.prepareStatement(rankSql)) {
+      ps.setString(1, activityId);
+      ps.setLong(2, score);
+      ps.setLong(3, score);
+      ps.setLong(4, updatedAt);
+      ps.setLong(5, updatedAt);
+      ps.setInt(6, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        int rank = rs.next() ? rs.getInt(1) : 1;
+        return new ActivityRankEntry(rank, characterId, name, score, updatedAt);
+      }
+    }
+  }
+
+  private static void syncPartyRosterScore(int characterId, long nextScore) {
+    PARTY_ROSTERS.computeIfPresent(
+        characterId,
+        (id, prev) ->
+            new PartyRosterState(
+                prev.partyId(),
+                prev.leaderId(),
+                prev.mode(),
+                (int) Math.min(Integer.MAX_VALUE, nextScore),
+                prev.status()));
   }
 
   static void handlePartyAndRaid(P12WaveStateDao stateDao, int characterId,

@@ -7,6 +7,11 @@ package org.jfzr.feature;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
 import java.time.Clock;
 import java.util.UUID;
 import org.jfzr.config.ServerConfig;
@@ -17,6 +22,17 @@ import org.jfzr.data.Database;
  * first.
  */
 public final class Phase9Offline {
+  public static final long MAX_OFFLINE_SECONDS = 24L * 3600L;
+  public static final long SECONDS_PER_REWARD_UNIT = 60L;
+  public static final long GOLD_PER_MINUTE = 10L;
+
+  public record SettlementResult(
+      long rawElapsedSeconds,
+      long effectiveSeconds,
+      long goldGranted,
+      long settledAtEpochSec,
+      boolean clockRollbackDetected) {}
+
   private Phase9Offline() {}
 
   public static void main(String[] args) throws Exception {
@@ -37,29 +53,164 @@ public final class Phase9Offline {
     }
   }
 
+  public static long effectiveOfflineSeconds(
+      long baselineEpochSec, long highWaterEpochSec, long nowEpochSec, long maxCapSeconds) {
+    if (maxCapSeconds < 0) {
+      throw new IllegalArgumentException("Negative offline cap");
+    }
+    long effectiveBase = Math.max(0L, Math.max(baselineEpochSec, highWaterEpochSec));
+    if (nowEpochSec <= effectiveBase) {
+      return 0L;
+    }
+    long elapsed = nowEpochSec - effectiveBase;
+    return Math.min(elapsed, maxCapSeconds);
+  }
+
+  public static SettlementResult settleOffline(Phase9Endgame game, long lastLogoutEpochSec)
+      throws Exception {
+    if (game == null || lastLogoutEpochSec < 0) {
+      throw new IllegalArgumentException("Invalid offline settlement request");
+    }
+    return game.write(
+        conn -> {
+          ensureOfflineSchema(conn);
+          long now = game.now();
+          long[] marks = loadWatermarks(conn, game.who);
+          long effectiveBase = Math.max(lastLogoutEpochSec, Math.max(marks[0], marks[1]));
+          if (now < effectiveBase) {
+            return new SettlementResult(0L, 0L, 0L, effectiveBase, true);
+          }
+          long rawElapsed = now - effectiveBase;
+          long effectiveSeconds =
+              effectiveOfflineSeconds(lastLogoutEpochSec, Math.max(marks[0], marks[1]), now, MAX_OFFLINE_SECONDS);
+          long rewardUnits = effectiveSeconds / SECONDS_PER_REWARD_UNIT;
+          long gold = Math.multiplyExact(rewardUnits, GOLD_PER_MINUTE);
+          long nextHighWater = Math.max(marks[1], now);
+          upsertSettlement(conn, game.who, now, nextHighWater, effectiveSeconds);
+          if (gold > 0) {
+            game.gold(conn, gold);
+          }
+          return new SettlementResult(rawElapsed, effectiveSeconds, gold, now, false);
+        });
+  }
+
+  private static void ensureOfflineSchema(Connection conn) throws SQLException {
+    try (Statement st = conn.createStatement()) {
+      st.execute(
+          """
+          CREATE TABLE IF NOT EXISTS p9_offline_settlement (
+            owner INTEGER PRIMARY KEY,
+            last_settle_at INTEGER NOT NULL,
+            high_water_at INTEGER NOT NULL,
+            total_claimed_seconds INTEGER NOT NULL DEFAULT 0 CHECK(total_claimed_seconds >= 0),
+            updated_at INTEGER NOT NULL
+          )
+          """);
+    }
+  }
+
+  private static long[] loadWatermarks(Connection conn, long owner) throws SQLException {
+    String sql = "SELECT last_settle_at, high_water_at FROM p9_offline_settlement WHERE owner=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, owner);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          return new long[] {0L, 0L};
+        }
+        return new long[] {rs.getLong(1), rs.getLong(2)};
+      }
+    }
+  }
+
+  private static void upsertSettlement(
+      Connection conn, long owner, long settledAt, long highWaterAt, long claimedSeconds)
+      throws SQLException {
+    String sql =
+        "INSERT INTO p9_offline_settlement(owner,last_settle_at,high_water_at,total_claimed_seconds,updated_at) "
+            + "VALUES(?,?,?,?,?) ON CONFLICT(owner) DO UPDATE SET "
+            + "last_settle_at=MAX(p9_offline_settlement.last_settle_at, excluded.last_settle_at), "
+            + "high_water_at=MAX(p9_offline_settlement.high_water_at, excluded.high_water_at), "
+            + "total_claimed_seconds=p9_offline_settlement.total_claimed_seconds + excluded.total_claimed_seconds, "
+            + "updated_at=excluded.updated_at";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, owner);
+      ps.setLong(2, settledAt);
+      ps.setLong(3, highWaterAt);
+      ps.setLong(4, claimedSeconds);
+      ps.setLong(5, settledAt);
+      ps.executeUpdate();
+    }
+  }
+
+  private static void requireArgs(String[] args, int minArgs) {
+    if (args == null || args.length < minArgs) {
+      throw new IllegalArgumentException("Missing command arguments");
+    }
+  }
+
   static void dispatch(Phase9Endgame game, String[] inputCount) throws Exception {
+    requireArgs(inputCount, 2);
     switch (inputCount[1]) {
       case "list" -> game.market().forEach(System.out::println);
-      case "count" -> System.out.println(game.count(inputCount[2]));
-      case "buy" ->
-          game.buy(
-              Long.parseLong(inputCount[2]),
-              Integer.parseInt(inputCount[3]),
-              UUID.fromString(inputCount[4]));
-      case "redeem" -> game.redeem(inputCount[2], Integer.parseInt(inputCount[3]));
-      case "explore" ->
-          game.explore(Integer.parseInt(inputCount[2]), Integer.parseInt(inputCount[3]));
-      case "return" -> System.out.println(game.returnPet(Integer.parseInt(inputCount[2])));
-      case "sow" -> game.sow(inputCount[2]);
-      case "harvest" -> game.harvest(Integer.parseInt(inputCount[2]));
-      case "collect" -> System.out.println(game.collect(inputCount[2]));
-      case "unlock" -> game.unlock(Integer.parseInt(inputCount[2]));
-      case "activate" ->
-          game.activate(Integer.parseInt(inputCount[2]), Integer.parseInt(inputCount[3]));
-      case "change" ->
-          game.change(Integer.parseInt(inputCount[2]), Integer.parseInt(inputCount[3]));
-      case "save" -> game.save(Integer.parseInt(inputCount[2]));
-      case "enhance" -> System.out.println(game.enhance(Integer.parseInt(inputCount[2])));
+      case "count" -> {
+        requireArgs(inputCount, 3);
+        System.out.println(game.count(inputCount[2]));
+      }
+      case "buy" -> {
+        requireArgs(inputCount, 5);
+        game.buy(
+            Long.parseLong(inputCount[2]),
+            Integer.parseInt(inputCount[3]),
+            UUID.fromString(inputCount[4]));
+      }
+      case "redeem" -> {
+        requireArgs(inputCount, 4);
+        game.redeem(inputCount[2], Integer.parseInt(inputCount[3]));
+      }
+      case "explore" -> {
+        requireArgs(inputCount, 4);
+        game.explore(Integer.parseInt(inputCount[2]), Integer.parseInt(inputCount[3]));
+      }
+      case "return" -> {
+        requireArgs(inputCount, 3);
+        System.out.println(game.returnPet(Integer.parseInt(inputCount[2])));
+      }
+      case "sow" -> {
+        requireArgs(inputCount, 3);
+        game.sow(inputCount[2]);
+      }
+      case "harvest" -> {
+        requireArgs(inputCount, 3);
+        game.harvest(Integer.parseInt(inputCount[2]));
+      }
+      case "collect" -> {
+        requireArgs(inputCount, 3);
+        System.out.println(game.collect(inputCount[2]));
+      }
+      case "unlock" -> {
+        requireArgs(inputCount, 3);
+        game.unlock(Integer.parseInt(inputCount[2]));
+      }
+      case "activate" -> {
+        requireArgs(inputCount, 4);
+        game.activate(Integer.parseInt(inputCount[2]), Integer.parseInt(inputCount[3]));
+      }
+      case "change" -> {
+        requireArgs(inputCount, 4);
+        game.change(Integer.parseInt(inputCount[2]), Integer.parseInt(inputCount[3]));
+      }
+      case "save" -> {
+        requireArgs(inputCount, 3);
+        game.save(Integer.parseInt(inputCount[2]));
+      }
+      case "enhance" -> {
+        requireArgs(inputCount, 3);
+        System.out.println(game.enhance(Integer.parseInt(inputCount[2])));
+      }
+      case "offline" -> {
+        requireArgs(inputCount, 3);
+        System.out.println(settleOffline(game, Long.parseLong(inputCount[2])));
+      }
       default -> throw new IllegalArgumentException("Unknown local command");
     }
   }
