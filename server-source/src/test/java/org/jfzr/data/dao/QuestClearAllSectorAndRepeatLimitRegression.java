@@ -8,7 +8,11 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.Statement;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import org.jfzr.data.Database;
 
 public final class QuestClearAllSectorAndRepeatLimitRegression {
@@ -33,6 +37,9 @@ public final class QuestClearAllSectorAndRepeatLimitRegression {
       verifyLegacyClearCompatibility(db);
       verifyRepeatLimitEnforcement(db);
       verifyUnlimitedRepeatCompatibility(db);
+      verifyExpiryAndTimedItemFiltering(db);
+      verifyPermanentStackIsolationAndFullBagRollback(db);
+      verifyConcurrentQuestSubmission(db);
     }
     System.out.println("PASS QuestClearAllSectorAndRepeatLimitRegression");
   }
@@ -65,6 +72,21 @@ public final class QuestClearAllSectorAndRepeatLimitRegression {
           + "SkillDetailInfo_SpToLearn TEXT,SkillDetailInfo_MinLevelToLearn INTEGER,"
           + "SkillDetailInfo_LearnInterval INTEGER,SkillDetailInfo_MaxLevel INTEGER,"
           + "SkillDetailInfo_AutoLearnSkillLevel INTEGER,SkillDetailInfo_LimitedLevel INTEGER)");
+      sql.execute("CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY,Id TEXT,InventoryTab TEXT,"
+          + "MaxStackCount INTEGER,MaxPossessionLimit INTEGER,Grade TEXT,"
+          + "EquipInfo_MaxDurability REAL,EquipInfo_EquipCategory TEXT)");
+      sql.execute("CREATE TABLE inventory_tab_map(code TEXT PRIMARY KEY,tab_value INTEGER,scope TEXT)");
+      sql.execute("CREATE TABLE InventoryExtendLevelInfo(ExpandLevel INTEGER,SlotSize INTEGER,"
+          + "CashInventoryNumber INTEGER,src_file TEXT)");
+      sql.execute("CREATE TABLE IF NOT EXISTS character_inventory_expansion("
+          + "character_id INTEGER PRIMARY KEY,paid_expand_level INTEGER)");
+      sql.execute("CREATE TABLE IF NOT EXISTS character_inventory(id INTEGER PRIMARY KEY AUTOINCREMENT,"
+          + "character_id INTEGER,slot_key INTEGER,slot_index INTEGER,item_serial INTEGER,"
+          + "item_serial_hi INTEGER DEFAULT 0,item_id TEXT,item_row_id INTEGER,grade TEXT,"
+          + "durability REAL,stack_count INTEGER,equipped INTEGER DEFAULT 0,tab INTEGER,"
+          + "option_choice TEXT,expire_time TEXT)");
+      sql.execute("CREATE TABLE IF NOT EXISTS monster_ground_loot(character_id INTEGER,run_id TEXT,"
+          + "sector_id TEXT,item_id TEXT,quantity INTEGER,state TEXT)");
       sql.execute("INSERT OR IGNORE INTO character_exp_curve VALUES(20,1000,'test'),(21,2000,'test')");
       sql.execute("INSERT OR REPLACE INTO gameplay_setting VALUES('progression.max_level','75','test')");
       seedActorsAndRules(conn, sql);
@@ -82,6 +104,11 @@ public final class QuestClearAllSectorAndRepeatLimitRegression {
         + "('quest.batch_main_level_gap','1','test')");
     sql.execute("INSERT OR IGNORE INTO stage_difficulty_enum VALUES('NORMAL',1,'test')");
     sql.execute("INSERT OR REPLACE INTO quest_reward_by_level VALUES(10,0,0,'test')");
+    sql.execute("INSERT INTO inventory_tab_map VALUES('MATERIAL_TAB',2,'ROLE')");
+    sql.execute("INSERT INTO InventoryExtendLevelInfo VALUES(1,4,0,'GeneralInfo_CN.xml')");
+    sql.execute("INSERT INTO ItemInfo VALUES(1,'ITEM_COLLECT','MATERIAL_TAB',99,0,'NORMAL',0,''),"
+        + "(2,'ITEM_REWARD','MATERIAL_TAB',99,0,'NORMAL',0,''),"
+        + "(3,'ITEM_FILLER','MATERIAL_TAB',1,0,'NORMAL',0,'')");
     insertRule(conn, "Q_ALL_ZERO", "SIDE", stageXml(STAGE, 0, true));
     insertRule(conn, "Q_ALL_TWO", "SIDE", stageXml(STAGE, 2, true));
     insertRule(conn, "Q_ORD_ONE", "SIDE", stageXml(STAGE, 1, false));
@@ -90,6 +117,11 @@ public final class QuestClearAllSectorAndRepeatLimitRegression {
     insertRule(conn, "Q_REP_TWO", "REPEAT", repeatXml(2));
     insertRule(conn, "Q_REP_ZERO", "REPEAT", repeatXml(0));
     insertRule(conn, "Q_REP_OMIT", "REPEAT", "<Quest><AcceptCondition/><CompleteCondition/></Quest>");
+    insertRule(conn, "Q_EXP_DISALLOW", "SIDE", collectXml("ITEM_COLLECT", 2, "false", "ITEM_REWARD", 5));
+    insertRule(conn, "Q_EXP_ALLOW", "SIDE", collectXml("ITEM_COLLECT", 2, null, null, 0));
+    insertRule(conn, "Q_ACCEPT_ITEM", "SIDE", acceptItemXml("ITEM_COLLECT", 1));
+    insertRule(conn, "Q_EXP_FULL", "SIDE", collectXml("ITEM_COLLECT", 2, "false", "ITEM_REWARD", 5));
+    insertRule(conn, "Q_CONCURRENT", "SIDE", collectXml("ITEM_COLLECT", 2, "false", "ITEM_REWARD", 3));
   }
 
   private static void insertRule(Connection conn, String id, String category, String xml) throws Exception {
@@ -115,6 +147,27 @@ public final class QuestClearAllSectorAndRepeatLimitRegression {
   private static String repeatXml(int repeatCount) {
     return "<Quest><AcceptCondition><RepeatCount value=\"" + repeatCount + "\"/></AcceptCondition>"
         + "<CompleteCondition/></Quest>";
+  }
+
+  private static String collectXml(
+      String item, int need, String allowExpirable, String rewardItem, int rewardQty) {
+    String expTag = allowExpirable == null
+        ? "" : "<IsAllowExpirableItems type=\"bool\" value=\"" + allowExpirable + "\"/>";
+    String giveTag = rewardItem == null ? "" : "<ItemsToGive><item type=\"pair\"><key value=\""
+        + rewardItem + "\"/><value value=\"" + rewardQty + "\"/></item></ItemsToGive>";
+    return "<Quest><AcceptCondition/><CompleteCondition>" + expTag
+        + "<Items type=\"map\"><item type=\"pair\"><key value=\"" + item
+        + "\"/><value value=\"" + need + "\"/></item></Items></CompleteCondition>"
+        + "<QuestItemDropInfos><item><ItemId value=\"" + item + "\"/><Type value=\"ID\"/>"
+        + "<Key value=\"NPC_DROP\"/><Probability value=\"1.0\"/></item></QuestItemDropInfos>"
+        + "<CompleteReward><ItemsToRemove><item type=\"pair\"><key value=\"" + item
+        + "\"/><value value=\"" + need + "\"/></item></ItemsToRemove>"
+        + giveTag + "</CompleteReward></Quest>";
+  }
+
+  private static String acceptItemXml(String item, int need) {
+    return "<Quest><AcceptCondition><Items type=\"map\"><item type=\"pair\"><key value=\"" + item
+        + "\"/><value value=\"" + need + "\"/></item></Items></AcceptCondition><CompleteCondition/></Quest>";
   }
 
   private static void verifyClearAllSectorZeroCount(Database db) throws Exception {
@@ -217,6 +270,134 @@ public final class QuestClearAllSectorAndRepeatLimitRegression {
     check(runtime.accept(OWNER, questId).ok(), "accept failed for " + questId);
     runtime.refresh(OWNER);
     check(runtime.complete(OWNER, questId, "", false).ok(), "complete failed for " + questId);
+  }
+
+  private static void verifyExpiryAndTimedItemFiltering(Database db) throws Exception {
+    clearInventory(db);
+    insertInv(db, 0, "ITEM_COLLECT", 1L, 3, "2020-01-01 00:00:00");
+    insertInv(db, 1, "ITEM_COLLECT", 1L, 2, "2099-01-01 00:00:00");
+    insertInv(db, 2, "ITEM_COLLECT", 1L, 1, null);
+    var runtime = new QuestRuntimeDao(db, false);
+    var rules = new QuestRulesDao(db);
+    try (var conn = db.open()) {
+      check(RewardInventory.count(conn, OWNER, "ITEM_COLLECT", true) == 3L, "allowExpirable=true must be 3");
+      check(RewardInventory.count(conn, OWNER, "ITEM_COLLECT", false) == 1L, "allowExpirable=false must be 1");
+      check(runtime.accept(OWNER, "Q_EXP_DISALLOW").ok(), "accept Q_EXP_DISALLOW failed");
+      check(!QuestCollectionProgress.ready(conn, OWNER, rules.find("Q_EXP_DISALLOW")),
+          "timed/expired items must not satisfy IsAllowExpirableItems=false");
+      var drops = new ArrayList<MonsterLootDao.Item>();
+      QuestCollectionProgress.appendCollectibles(
+          conn, OWNER, "run-exp", "sec-1", STAGE, "NORMAL", "NPC_DROP", "NORMAL", drops,
+          new java.util.Random(1L));
+      check(drops.size() == 1 && "ITEM_COLLECT".equals(drops.get(0).id()),
+          "drop deficit must ignore expirable items when IsAllowExpirableItems=false");
+    }
+    var denied = runtime.complete(OWNER, "Q_EXP_DISALLOW", "", false);
+    check(!denied.ok() && "NOT_COMPLETABLE".equals(denied.code()),
+        "expected NOT_COMPLETABLE, got " + denied.code());
+    checkCount(db, "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE character_id=?"
+        + " AND item_id='ITEM_COLLECT'", 6);
+    insertInv(db, 3, "ITEM_COLLECT", 1L, 1, null);
+    check(runtime.complete(OWNER, "Q_EXP_DISALLOW", "", false).ok(), "2 permanent items must complete");
+    checkCount(db, "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE character_id=?"
+        + " AND item_id='ITEM_COLLECT' AND coalesce(expire_time,'')=''", 0);
+    checkCount(db, "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE character_id=?"
+        + " AND item_id='ITEM_COLLECT' AND expire_time='2099-01-01 00:00:00'", 2);
+    checkCount(db, "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE character_id=?"
+        + " AND item_id='ITEM_COLLECT' AND expire_time='2020-01-01 00:00:00'", 3);
+    check(runtime.accept(OWNER, "Q_EXP_ALLOW").ok(), "accept Q_EXP_ALLOW failed");
+    check(runtime.complete(OWNER, "Q_EXP_ALLOW", "", false).ok(), "default quest must accept non-expired timed");
+    checkCount(db, "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE character_id=?"
+        + " AND item_id='ITEM_COLLECT' AND expire_time='2099-01-01 00:00:00'", 0);
+    checkCount(db, "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE character_id=?"
+        + " AND item_id='ITEM_COLLECT' AND expire_time='2020-01-01 00:00:00'", 3);
+    var acceptDenied = runtime.accept(OWNER, "Q_ACCEPT_ITEM");
+    check(!acceptDenied.ok() && "ACCEPT_ITEM_REQUIRED|ITEM_COLLECT|1".equals(acceptDenied.code()),
+        "expired item must not satisfy accept requirement, got " + acceptDenied.code());
+  }
+
+  private static void verifyPermanentStackIsolationAndFullBagRollback(Database db) throws Exception {
+    clearInventory(db);
+    insertInv(db, 0, "ITEM_REWARD", 2L, 1, "2099-01-01 00:00:00");
+    try (var conn = db.open(); var tx = new org.jfzr.feature.WriteTxn(conn)) {
+      RewardInventory.give(conn, OWNER, "ITEM_REWARD", 5);
+      tx.commit();
+    }
+    checkCount(db, "SELECT stack_count FROM character_inventory WHERE character_id=? AND slot_index=0"
+        + " AND expire_time='2099-01-01 00:00:00'", 1);
+    checkCount(db, "SELECT stack_count FROM character_inventory WHERE character_id=?"
+        + " AND item_id='ITEM_REWARD' AND expire_time IS NULL", 5);
+    clearInventory(db);
+    insertInv(db, 0, "ITEM_REWARD", 2L, 1, "2099-01-01 00:00:00");
+    insertInv(db, 1, "ITEM_COLLECT", 1L, 3, null);
+    insertInv(db, 2, "ITEM_FILLER", 3L, 1, null);
+    insertInv(db, 3, "ITEM_FILLER", 3L, 1, null);
+    var runtime = new QuestRuntimeDao(db, false);
+    check(runtime.accept(OWNER, "Q_EXP_FULL").ok(), "accept Q_EXP_FULL failed");
+    runtime.refresh(OWNER);
+    var full = runtime.complete(OWNER, "Q_EXP_FULL", "", false);
+    check(!full.ok() && "INVENTORY_FULL".equals(full.code()), "expected INVENTORY_FULL, got " + full.code());
+    checkState(db, "Q_EXP_FULL", "COMPLETABLE");
+    checkCount(db, "SELECT COUNT(*) FROM character_quest_history WHERE character_id=? AND quest_id='Q_EXP_FULL'", 0);
+    checkCount(db, "SELECT stack_count FROM character_inventory WHERE character_id=? AND item_id='ITEM_COLLECT'", 3);
+    checkCount(db, "SELECT stack_count FROM character_inventory WHERE character_id=? AND slot_index=0"
+        + " AND expire_time='2099-01-01 00:00:00'", 1);
+  }
+
+  private static void verifyConcurrentQuestSubmission(Database db) throws Exception {
+    clearInventory(db);
+    insertInv(db, 0, "ITEM_COLLECT", 1L, 4, null);
+    var runtime = new QuestRuntimeDao(db, false);
+    check(runtime.accept(OWNER, "Q_CONCURRENT").ok(), "accept Q_CONCURRENT failed");
+    runtime.refresh(OWNER);
+    var barrier = new CyclicBarrier(2);
+    var pool = Executors.newFixedThreadPool(2);
+    try {
+      Future<QuestRuntimeDao.Outcome> first = pool.submit(() -> {
+        barrier.await();
+        return runtime.complete(OWNER, "Q_CONCURRENT", "", false);
+      });
+      Future<QuestRuntimeDao.Outcome> second = pool.submit(() -> {
+        barrier.await();
+        return runtime.complete(OWNER, "Q_CONCURRENT", "", false);
+      });
+      var outcomes = List.of(first.get(), second.get());
+      long okCount = outcomes.stream().filter(QuestRuntimeDao.Outcome::ok).count();
+      long rejected = outcomes.stream()
+          .filter(o -> !o.ok() && ("NOT_ACTIVE".equals(o.code()) || "QUEST_ALREADY_COMPLETED".equals(o.code())))
+          .count();
+      check(okCount == 1 && rejected == 1, "expected 1 OK + 1 rejected, got " + outcomes);
+    } finally {
+      pool.shutdownNow();
+    }
+    checkCount(db, "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE character_id=?"
+        + " AND item_id='ITEM_COLLECT'", 2);
+    checkCount(db, "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE character_id=?"
+        + " AND item_id='ITEM_REWARD' AND expire_time IS NULL", 3);
+  }
+
+  private static void clearInventory(Database db) throws Exception {
+    try (var conn = db.open(); var sql = conn.createStatement()) {
+      sql.execute("DELETE FROM character_inventory WHERE character_id=" + OWNER);
+    }
+  }
+
+  private static void insertInv(
+      Database db, int slot, String itemId, long rowId, int count, String expireTime) throws Exception {
+    try (var conn = db.open();
+        var ps = conn.prepareStatement("INSERT INTO character_inventory(character_id,slot_key,slot_index,"
+            + "item_serial,item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab,"
+            + "expire_time) VALUES(?,?,?,?,0,?,?,'NORMAL',0,?,0,2,?)")) {
+      ps.setLong(1, OWNER);
+      ps.setInt(2, org.jfzr.util.SlotKey.of(slot));
+      ps.setInt(3, slot);
+      ps.setLong(4, 1000L + slot);
+      ps.setString(5, itemId);
+      ps.setLong(6, rowId);
+      ps.setInt(7, count);
+      ps.setString(8, expireTime);
+      ps.executeUpdate();
+    }
   }
 
   private static void checkCounter(Database db, String quest, String kind, String target,
