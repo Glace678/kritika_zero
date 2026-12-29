@@ -295,12 +295,103 @@ public final class MovementValidationIsolationTest {
     }
   }
 
+  private static ActionSync actionWithParams(
+      int serial, Map<String, String> params, float x, float z, int clientTime) {
+    return new ActionSync(
+        serial, 12, 888, params, x, 0f, z,
+        (short) 1, (short) 0, (short) 0, (short) 1, clientTime, 321, 11, 50, false);
+  }
+
+  private static void assertActionRejected(
+      VillagePositionStream stream, Session alice, ActionSync action, int[] rxCount, String label) {
+    Packet wire = VillagePositionStream.encodeActionSync(alice.playerSerial(), action);
+    boolean threw = false;
+    try {
+      VillagePositionStream.decodeActionSync(wire.body());
+    } catch (IllegalArgumentException expected) {
+      threw = true;
+    }
+    check(threw, "decodeActionSync must throw IllegalArgumentException for " + label);
+    float[] beforePos = alice.scenePosition();
+    check(stream.onMovementUplink(alice, wire) == 0, "onMovementUplink must return 0 for " + label);
+    check(stream.broadcastActionSync(alice, action) == 0, "broadcastActionSync must return 0 for " + label);
+    check(rxCount[0] == 0, "observers must receive 0 frames for " + label);
+    check(Arrays.equals(alice.scenePosition(), beforePos), "sender pos unchanged for " + label);
+  }
+
+  private static void testOversizedActionParamsRejected() {
+    SessionManager sm = new SessionManager();
+    AtomicLong clock = new AtomicLong(1_000_000_000L);
+    int[] rxCount = new int[1];
+    var stream = new VillagePositionStream(sm, (p, pk) -> rxCount[0]++, clock::get, 10.0);
+
+    Session alice = makeSession(sm, 1, true, "TownA", "S1", 0f, 0f);
+    for (int i = 2; i <= 21; i++) {
+      makeSession(sm, i, true, "TownA", "S1", i * 2f, 0f);
+    }
+
+    String huge = "A".repeat(4000);
+    ActionSync hugeAction = actionWithParams(
+        alice.playerSerial(), Map.of("p1", huge, "p2", huge), 2f, 2f, 10);
+    assertActionRejected(stream, alice, hugeAction, rxCount, "4000-char params");
+
+    Map<String, String> overTotal = new java.util.LinkedHashMap<>();
+    String chunk = "B".repeat(256);
+    for (int i = 0; i < 4; i++) {
+      overTotal.put("k" + i + "_" + "C".repeat(253), chunk);
+    }
+    ActionSync overTotalAction = actionWithParams(alice.playerSerial(), overTotal, 3f, 3f, 20);
+    assertActionRejected(stream, alice, overTotalAction, rxCount, ">4096 total bytes params");
+
+    Map<String, String> tooMany = new java.util.LinkedHashMap<>();
+    for (int i = 0; i < 129; i++) {
+      tooMany.put("k" + i, "v");
+    }
+    ActionSync tooManyAction = actionWithParams(alice.playerSerial(), tooMany, 4f, 4f, 30);
+    assertActionRejected(stream, alice, tooManyAction, rxCount, ">128 param entries");
+  }
+
+  private static void testLegitimateUnicodeActionParamsRoundTrip() {
+    SessionManager sm = new SessionManager();
+    AtomicLong clock = new AtomicLong(1_000_000_000L);
+    List<Packet> received = new ArrayList<>();
+    var stream = new VillagePositionStream(sm, (p, pk) -> received.add(pk), clock::get, 10.0);
+
+    Session alice = makeSession(sm, 1, true, "TownA", "S1", 0f, 0f);
+    makeSession(sm, 2, true, "TownA", "S1", 10f, 0f);
+
+    Map<String, String> unicodeParams = new java.util.LinkedHashMap<>();
+    unicodeParams.put("技能", "疾风斩_テスト");
+    unicodeParams.put("emoji", "⚔️🔥");
+    unicodeParams.put("max256", "X".repeat(256));
+
+    ActionSync first = actionWithParams(alice.playerSerial(), unicodeParams, 2f, 3f, 100);
+    Packet wire1 = VillagePositionStream.encodeActionSync(alice.playerSerial(), first);
+    ActionSync decoded = VillagePositionStream.decodeActionSync(wire1.body());
+    check(unicodeParams.equals(decoded.params()), "Unicode ActionSync params must round-trip intact");
+    check(stream.onMovementUplink(alice, wire1) == 1, "valid Unicode ActionSync must deliver");
+
+    clock.addAndGet(50_000_000L);
+    Map<String, String> exact4096 = new java.util.LinkedHashMap<>();
+    for (int i = 0; i < 4; i++) {
+      exact4096.put(i + "K".repeat(254), "V".repeat(255));
+    }
+    ActionSync second = actionWithParams(alice.playerSerial(), exact4096, 4f, 5f, 150);
+    Packet wire2 = VillagePositionStream.encodeActionSync(alice.playerSerial(), second);
+    check(exact4096.equals(VillagePositionStream.decodeActionSync(wire2.body()).params()),
+        "exact 4096-byte Params must decode");
+    check(stream.onMovementUplink(alice, wire2) == 1, "action after 50ms must deliver");
+    check(received.size() == 2, "observer must receive both legitimate ActionSync packets");
+  }
+
   public static void main(String[] args) throws Exception {
     testDungeonRoomIsolationAndPartySharing();
     testIdentityFrameGuard();
     testCoordinateBoundsAndTeleportRejection();
     testTimestampMonotonicity();
     testTruncatedActionSyncPayloads();
+    testOversizedActionParamsRejected();
+    testLegitimateUnicodeActionParamsRoundTrip();
     testLegitimateMovementSprintAndServerTeleport();
     System.out.println("PASS: MovementValidationIsolationTest");
   }

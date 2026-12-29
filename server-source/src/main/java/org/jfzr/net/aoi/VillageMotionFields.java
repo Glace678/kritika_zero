@@ -57,6 +57,9 @@ final class VillageMotionFields {
     }
   }
 
+  static final int MAX_ACTION_PARAM_COUNT = 128;
+  static final int MAX_ACTION_WSTRING_CHARS = 256;
+  static final int MAX_ACTION_PARAMS_TOTAL_BYTES = 4096;
   private static final int MAP_TYPE_TAG = 52878;
   private static final int ACTION_HEADER_BYTES = 13;
   private static final int ACTION_PARAMS_HEADER_BYTES = 8;
@@ -108,6 +111,28 @@ final class VillageMotionFields {
         && Math.abs(pos[0]) <= maxWorldCoord
         && Math.abs(pos[1]) <= maxWorldCoord
         && Math.abs(pos[2]) <= maxWorldCoord;
+  }
+
+  static boolean validActionParams(Map<String, String> params) {
+    if (params == null || params.isEmpty()) {
+      return true;
+    }
+    if (params.size() > MAX_ACTION_PARAM_COUNT) {
+      return false;
+    }
+    int totalBytes = 0;
+    for (var entry : params.entrySet()) {
+      String key = entry.getKey() == null ? "" : entry.getKey();
+      String value = entry.getValue() == null ? "" : entry.getValue();
+      if (key.length() > MAX_ACTION_WSTRING_CHARS || value.length() > MAX_ACTION_WSTRING_CHARS) {
+        return false;
+      }
+      totalBytes += (key.length() + 1) * 2 + (value.length() + 1) * 2;
+      if (totalBytes > MAX_ACTION_PARAMS_TOTAL_BYTES) {
+        return false;
+      }
+    }
+    return true;
   }
 
   static Packet encodePositionSync(int serial, float[] pos, int timeStamp) {
@@ -188,11 +213,13 @@ final class VillageMotionFields {
         throw new IllegalArgumentException("Invalid ActionSync Params header");
       }
       int count = (int) reader.u32();
-      if (count < 0 || count > 128) {
+      if (count < 0 || count > MAX_ACTION_PARAM_COUNT) {
         throw new IllegalArgumentException("ActionSync Params count out of bounds");
       }
+      int[] totalParamBytes = new int[1];
       for (int i = 0; i < count; i++) {
-        params.put(readWString(reader), readWString(reader));
+        params.put(
+            readWString(reader, totalParamBytes), readWString(reader, totalParamBytes));
       }
     }
     if (reader.remaining() < ACTION_TAIL_BYTES) {
@@ -218,15 +245,23 @@ final class VillageMotionFields {
     return value;
   }
 
-  private static String readWString(PacketReader reader) {
+  private static String readWString(PacketReader reader, int[] totalBytes) {
     if (reader.remaining() < 2) {
       throw new IllegalArgumentException("Truncated UTF-16LE wstring");
     }
     int count = reader.u16();
-    if (count == 0 || reader.remaining() < count * 2) {
+    if (count == 0 || count > MAX_ACTION_WSTRING_CHARS + 1) {
       throw new IllegalArgumentException("Invalid UTF-16LE wstring");
     }
-    byte[] raw = reader.bytes(count * 2);
+    int byteLen = count * 2;
+    if (totalBytes[0] + byteLen > MAX_ACTION_PARAMS_TOTAL_BYTES) {
+      throw new IllegalArgumentException("ActionSync Params total bytes out of bounds");
+    }
+    if (reader.remaining() < byteLen) {
+      throw new IllegalArgumentException("Invalid UTF-16LE wstring");
+    }
+    totalBytes[0] += byteLen;
+    byte[] raw = reader.bytes(byteLen);
     return new String(raw, 0, raw.length - 2, StandardCharsets.UTF_16LE);
   }
 
