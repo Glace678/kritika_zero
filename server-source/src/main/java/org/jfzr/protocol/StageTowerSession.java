@@ -42,7 +42,8 @@ final class StageTowerSession {
   }
 
   boolean towerMayAdvance() {
-    return current != null && room.sectors.cleared && room.sectors.alive.isEmpty() && !room.settlement.read().done();
+    return current != null && room.sectors.cleared
+        && room.sectors.alive.isEmpty() && !room.settlement.read().done();
   }
 
   boolean towerWaveDue() {

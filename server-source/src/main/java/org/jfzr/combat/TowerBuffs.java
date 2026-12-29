@@ -28,73 +28,84 @@ final class TowerBuffs {
   }
 
   TowerBuffs(Path root, Element cfg) throws Exception {
+    readPools(cfg);
+    var db = root.resolve("Common/Database");
+    var definitions = byId(CombatXml.load(db.resolve("Buff/StageBuff.xml")));
+    var deltas = byId(CombatXml.load(db.resolve("StatusDeltaInfo.xml")));
+    for (var element : CombatXml.children(CombatXml.child(cfg, "BuffTable"), "item")) {
+      readEffect(element, definitions, deltas);
+    }
+  }
+
+  private void readPools(Element cfg) {
     for (var element : CombatXml.children(CombatXml.child(cfg, "SelectBuffListOnFloor"), "item")) {
       List<String> ids =
           CombatXml.children(CombatXml.child(element, "value"), "item").stream()
-              .map(inputElement -> inputElement.getAttribute("value"))
+              .map(item -> item.getAttribute("value"))
               .toList();
       if (!ids.isEmpty()) {
         pools.put(Integer.parseInt(CombatXml.val(element, "key")), ids);
       }
     }
-    Map<String, Element> defs = new HashMap<>();
-    var db = root.resolve("Common/Database");
-    for (var currentElement : items(CombatXml.load(db.resolve("Buff/StageBuff.xml")))) {
-      defs.put(CombatXml.val(currentElement, "Id"), currentElement);
+  }
+
+  private static Map<String, Element> byId(Element root) {
+    Map<String, Element> definitions = new HashMap<>();
+    for (var element : items(root)) {
+      definitions.put(CombatXml.val(element, "Id"), element);
     }
+    return definitions;
+  }
 
-    Map<String, Element> deltas = new HashMap<>();
-    for (var localElement : items(CombatXml.load(db.resolve("StatusDeltaInfo.xml")))) {
-      deltas.put(CombatXml.val(localElement, "Id"), localElement);
+  private void readEffect(Element element, Map<String, Element> definitions,
+      Map<String, Element> deltas) {
+    if (!CombatXml.val(element, "ConditionFunc").isBlank()
+        || Double.parseDouble(CombatXml.val(element, "StartTime")) != 0) {
+      return;
     }
+    String id = CombatXml.val(element, "BuffId");
+    String level = CombatXml.val(element, "Level");
+    var definition = definitions.get(id);
+    if (definition == null) {
+      return;
+    }
+    var info = CombatXml.children(CombatXml.child(definition, "Levels"), "item").stream()
+        .filter(item -> level.equals(CombatXml.val(item, "Level"))).findFirst();
+    if (info.isEmpty()) {
+      return;
+    }
+    var source = deltas.get(CombatXml.val(definition, "StatusDeltaInfoId"));
+    var values = effectValues(definition, info.get(), source, level);
+    double seconds = Double.parseDouble(CombatXml.val(element, "Duration"));
+    if ((seconds == -1 || seconds > 0) && !values.isEmpty()
+        && values.values().stream().allMatch(Double::isFinite)) {
+      effects.put(id, new Effect(Map.copyOf(values), seconds));
+    }
+  }
 
-    for (var element2 : CombatXml.children(CombatXml.child(cfg, "BuffTable"), "item")) {
-      if (!CombatXml.val(element2, "ConditionFunc").isBlank()
-          || Double.parseDouble(CombatXml.val(element2, "StartTime")) != 0) {
-        continue;
+  private static Map<String, Double> effectValues(
+      Element definition, Element info, Element source, String level) {
+    var values = new TreeMap<String, Double>();
+    if (source != null && "BUFF_LEVEL_ADD".equals(CombatXml.val(source, "StatusDeltaType"))) {
+      String prefix = pairs(CombatXml.child(source, "StringParams")).get(level);
+      if (prefix == null || prefix.isBlank()) {
+        return values;
       }
-
-      String id = CombatXml.val(element2, "BuffId"), lv = CombatXml.val(element2, "Level");
-      var def = defs.get(id);
-      if (def == null) {
-        continue;
-      }
-
-      var info =
-          CombatXml.children(CombatXml.child(def, "Levels"), "item").stream()
-              .filter(element3 -> lv.equals(CombatXml.val(element3, "Level")))
-              .findFirst();
-      if (info.isEmpty()) {
-        continue;
-      }
-
-      var source = deltas.get(CombatXml.val(def, "StatusDeltaInfoId"));
-      Map<String, Double> add = new TreeMap<>();
-      if (source != null && "BUFF_LEVEL_ADD".equals(CombatXml.val(source, "StatusDeltaType"))) {
-        String prefix = pairs(CombatXml.child(source, "StringParams")).get(lv);
-        if (prefix != null && !prefix.isBlank()) {
-          pairs(CombatXml.child(source, "NumberParams"))
-              .forEach(
-                  (text, inputText) -> {
-                    if (text.startsWith(prefix) && text.length() > prefix.length()) {
-                      add.put(text.substring(prefix.length()), Double.parseDouble(inputText));
-                    }
-                  });
+      pairs(CombatXml.child(source, "NumberParams")).forEach((key, text) -> {
+        if (key.startsWith(prefix) && key.length() > prefix.length()) {
+          values.put(key.substring(prefix.length()), Double.parseDouble(text));
         }
-
-      } else if ("Buff_SetStatusDelta".equals(CombatXml.val(def, "StateId"))) {
-        var lookup = pairs(CombatXml.child(info.get(), "Params"));
-        if (lookup.containsKey("StatusId") && lookup.containsKey("StatusDeltaValue")) {
-          add.put(lookup.get("StatusId"), Double.parseDouble(lookup.get("StatusDeltaValue")));
-        }
-      }
-      double sec = Double.parseDouble(CombatXml.val(element2, "Duration"));
-      if ((sec == -1 || sec > 0)
-          && !add.isEmpty()
-          && add.values().stream().allMatch(Double::isFinite)) {
-        effects.put(id, new Effect(Map.copyOf(add), sec));
-      }
+      });
+      return values;
     }
+    if (!"Buff_SetStatusDelta".equals(CombatXml.val(definition, "StateId"))) {
+      return values;
+    }
+    var lookup = pairs(CombatXml.child(info, "Params"));
+    if (lookup.containsKey("StatusId") && lookup.containsKey("StatusDeltaValue")) {
+      values.put(lookup.get("StatusId"), Double.parseDouble(lookup.get("StatusDeltaValue")));
+    }
+    return values;
   }
 
   private static List<Element> items(Element root) {

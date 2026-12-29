@@ -214,3 +214,7 @@ MonsterLootSync 先以清晰无效高度条件落回原地面值；SkillResetSyn
 ### 七个普通静态/业务投影的批量简化（CP234）
 
 StageSpawnQueries 按原 SQL 和锁发布不可变首领名称集合，拆出首次加载；原生分类查询仍可重试，NamedNpc 可选，大小写、去重、未知值和已发布快照语义不变。SkillInstanceDao、SkillGrowthDao、QuestCollectionProgress、SoloSetLootCatalog 分离实际行遍历与 SQL 绑定，既有顺序、事务、选择公式不变；RoleLifecycleValues 消除无意义嵌套/raw类型而保持原13空页及VIP查询条件，CombatFloorEffects逐次读取位置和方向，未改字段顺序或效果。固定同口径这七类AST 9→0（深度7/长行2），JDK21 -Xlint:all -Werror原生产字节码精确覆盖，普通W03 12/12；另四既有私有用例每次旧/新各运行共8/8，首领快照已有回归增加明确源表缺失修复后重试、可选NamedNpc、大小写及快照不变五个控制。并非原版游戏或18系统TCP。
+
+### 五个普通原始战斗/外观投影逻辑的批量清理（CP235）
+
+StageCombatLoadout 在原有房间拥有者串行/离线原监视器里，分离原始公式加载、塔属性和独立团本属性调整；既有减伤、生命、韧性和初始化顺序不变。TowerBuffs 按楼层候选、原源表定义和效果解析分开；ToughnessCatalog 独立抽取原生默认状态, StageTowerSession 拆开长表达式，RoleWardrobeView 从原角色衣橱快照生成既有穿戴展示的分离方法。固定同口径五类AST6→0（长函数2、深度2、长行2），JDK21 -Xlint:all -Werror精确编译；W03 12/12；两个普通装备状态、既有真实原静态NPC/房间韧性3000与240向量，每组旧新各运行共6/6，向量逐字节一致，首次私有种子Npc实际0行导致旧既有测试夹具失败，保留原失败证明；另从母本只读明确投影3个实际所需Npc且90列源目标SHA相等的新零玩家私有种子，旧新均实际运行；所用阳性私有静态库无真实玩家、原私有静态母样本SHA不变。不是原版客户端实机或全18系统。

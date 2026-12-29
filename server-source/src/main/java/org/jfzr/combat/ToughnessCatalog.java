@@ -287,19 +287,24 @@ final class ToughnessCatalog {
           continue;
         }
 
-        Map<String, String> values = new LinkedHashMap<>();
-        for (Element pair : CombatXml.children(CombatXml.child(element, "DefaultStatus"), "item")) {
-          String val = CombatXml.val(pair, "key"), currentVal = CombatXml.val(pair, "value");
-          if (!val.isBlank()) {
-            values.put(val, currentVal);
-          }
-        }
-        definitions.put(id, Map.copyOf(values));
+        definitions.put(id, defaultStatuses(element));
       }
       return Map.copyOf(definitions);
     } catch (Exception ex) {
       throw new IllegalStateException("Cannot read NPC default statuses", ex);
     }
+  }
+
+  private static Map<String, String> defaultStatuses(Element element) {
+    Map<String, String> values = new LinkedHashMap<>();
+    for (Element pair : CombatXml.children(CombatXml.child(element, "DefaultStatus"), "item")) {
+      String key = CombatXml.val(pair, "key");
+      String value = CombatXml.val(pair, "value");
+      if (!key.isBlank()) {
+        values.put(key, value);
+      }
+    }
+    return Map.copyOf(values);
   }
 
   static double number(Map<String, String> values, String key, double fallback) {
