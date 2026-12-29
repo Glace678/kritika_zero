@@ -40,6 +40,40 @@ public final class StockPetExpeditions {
       }
       return area;
     }
+
+    public boolean hasArea(int id) {
+      return areas.containsKey(id);
+    }
+
+    public boolean meetsCharm(int areaId, int petCharm) {
+      return petCharm >= area(areaId).needCharm();
+    }
+
+    public void requireCharm(int areaId, int petCharm) {
+      if (!meetsCharm(areaId, petCharm)) {
+        throw new IllegalArgumentException("pet charm below area requirement");
+      }
+    }
+
+    public List<Reward> rewardsForArea(int areaId) {
+      List<Reward> table = rewards.get(area(areaId).rewardTable());
+      if (table == null) {
+        throw new IllegalArgumentException("unknown expedition reward table");
+      }
+      return table;
+    }
+
+    public int specialClaimCost(String grade) {
+      Integer cost = claimCosts.get(grade);
+      if (cost == null) {
+        throw new IllegalArgumentException("unknown special claim grade");
+      }
+      return cost;
+    }
+
+    public boolean canRepeat(int completedRepeats) {
+      return completedRepeats >= 0 && completedRepeats < repeatFactor;
+    }
   }
 
   private record Cache(Path root, String hashes, Catalog value) {}
@@ -85,12 +119,16 @@ public final class StockPetExpeditions {
     }
     Map<String, List<Reward>> rewards = rewardTables(child(rules, "RewardTable"));
     Map<Integer, Area> areas = areas(child(rules, "Areas"), rewards);
+    int repeatFactor = integer(rules, "RepeatFactor");
+    if (repeatFactor < 0) {
+      throw new IllegalArgumentException("invalid repeat factor");
+    }
     return new Catalog(
         Map.copyOf(areas),
         Map.copyOf(rewards),
         field(rules, "ReceiveSpecialRewardNeedItem"),
         costs(child(rules, "ReceiveSpecialRewardNeedItemCount")),
-        integer(rules, "RepeatFactor"));
+        repeatFactor);
   }
 
   private static int integer(Element e, String name) {
