@@ -215,7 +215,7 @@ public final class AutoBattleRooms {
     List<RoomSql.SeatSnapshot> seats = RoomSql.loadRoomSeats(conn, self.roomId());
     RoomSql.SeatSnapshot opponent = findOpponentSeat(seats, characterId);
     long now = System.currentTimeMillis();
-    if (opponent != null && isBattleLocked(self.state()) && isBattleLocked(opponent.state())) {
+    if (opponent != null && (isCombatLocked(self.state()) || isCombatLocked(opponent.state()))) {
       recordDisconnectForfeit(conn, self.roomId(), meta, opponent.characterId(), characterId, now);
     }
     boolean isOwner = self.seat() == 0 || meta.ownerId() == characterId;
@@ -231,7 +231,7 @@ public final class AutoBattleRooms {
     RoomSql.execUpdate(conn, "DELETE FROM p14_auto_seat WHERE character_id=? AND room_id=?",
         characterId, self.roomId());
     RoomSql.projectSession(conn, characterId, meta.stageId(), "LEFT", now);
-    if (opponent != null) {
+    if (opponent != null && !isPendingState(opponent.state())) {
       if (PvpMatchService.hasTable(conn, "p14_auto_card")) {
         RoomSql.execUpdate(conn, "DELETE FROM p14_auto_card WHERE character_id=?", opponent.characterId());
       }
@@ -249,10 +249,6 @@ public final class AutoBattleRooms {
       }
     }
     return null;
-  }
-
-  private static boolean isBattleLocked(String state) {
-    return "LOCKED".equals(state) || "POSITIONED".equals(state);
   }
 
   private static void recordDisconnectForfeit(
@@ -375,7 +371,10 @@ public final class AutoBattleRooms {
     int guest = room.guest().character();
     store.change("DELETE FROM p14_auto_seat WHERE character_id=? AND room_id=?", guest, room.number());
     store.project(guest, room.stage(), "LEFT");
-    reset(room, room.seats().getFirst());
+    RoomSql.Seat owner = room.seats().getFirst();
+    if (!isPendingState(owner.state())) {
+      reset(room, owner);
+    }
   }
 
   private void settleForfeit(RoomSql.Room room, RoomSql.Seat leaver) throws SQLException {
