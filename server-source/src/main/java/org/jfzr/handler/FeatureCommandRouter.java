@@ -33,10 +33,10 @@ final class FeatureCommandRouter {
   static void bindFeatures(UnifiedOpcodeDispatcher.Builder<GameHandler> index) {
     P4FeatureRouter.register((name, scope, request, codes) ->
         index.register(scope, name, Preparation.IMMEDIATE,
-            (h, s, p) -> requireDispatch(h, request.handle(h.ctx, s, p), p), codes));
+            (h, s, p) -> requireDispatch(h, s, request.handle(h.ctx, s, p), p), codes));
     EconomyPacketRouter.register((name, scope, request, codes) ->
         index.register(scope, name, Preparation.POSITION,
-            (h, s, p) -> requireDispatch(h, request.handle(h.ctx, s, p), p), codes));
+            (h, s, p) -> requireDispatch(h, s, request.handle(h.ctx, s, p), p), codes));
     for (var shape : Phase9Wire.shapes()) {
       index.register(Scope.ENDGAME, "endgame." + shape.system(), Preparation.IMMEDIATE,
           FeatureCommandRouter::endgameRequest, shape.opcode());
@@ -85,19 +85,20 @@ final class FeatureCommandRouter {
   }
 
   static void endgameRequest(GameHandler game, Session session, Packet packet) throws Exception {
-    requireDispatch(game, Phase9GameplayRouter.handle(game.ctx, session, packet, game.endgameLane), packet);
+    requireDispatch(game, session, Phase9GameplayRouter.handle(game.ctx, session, packet, game.endgameLane), packet);
   }
 
   static void binaryRequest(GameHandler game, Session session, Packet packet) throws Exception {
     if (session.characterId() <= 0) {
       return;
     }
-    requireDispatch(game, P12WaveRouter.tryHandle(game.ctx, session, packet), packet);
+    requireDispatch(game, session, P12WaveRouter.tryHandle(game.ctx, session, packet), packet);
   }
 
-  static void requireDispatch(GameHandler game, boolean handled, Packet packet) throws Exception {
+  static void requireDispatch(GameHandler game, Session session, boolean handled, Packet packet)
+      throws Exception {
     if (!handled) {
-      noteUnroutedInput(game, packet);
+      noteUnroutedInput(game, session, packet);
     }
   }
 
@@ -122,6 +123,9 @@ final class FeatureCommandRouter {
   }
 
   static void noteUnroutedInput(GameHandler game, Session session, Packet packet) throws Exception {
+    if (session != null && session.characterId() <= 0) {
+      return;
+    }
     int opcode = packet.opcode();
     if (ClientUplinkTable.known(opcode)) {
       if (!game.shouldLogUnroutedDetail(opcode)) {

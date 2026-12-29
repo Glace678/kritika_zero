@@ -179,7 +179,7 @@ public final class EconomyPacketRouter {
         end(packetReader);
         RebuyWire.restore(ctx, clientSession, index, result);
       }
-      case REPAIR -> handleRepair(ctx, clientSession, packetReader);
+      case REPAIR -> handleRepair(ctx, clientSession, owner, packetReader);
       default -> throw new IllegalArgumentException("Unverified transaction variant");
     }
   }
@@ -296,11 +296,15 @@ public final class EconomyPacketRouter {
   }
 
   private static void handleRepair(
-      GameContext ctx, Session clientSession, PacketReader packetReader) throws Exception {
+      GameContext ctx, Session clientSession, int owner, PacketReader packetReader) throws Exception {
     int worn = packetReader.u8();
     end(packetReader);
     if (worn > 1) {
       throw new IllegalArgumentException("Invalid IsEquipmentRepair boolean");
+    }
+    int activeOwner = EconomySession.owner(ctx, clientSession, true);
+    if (activeOwner != owner || !EconomySession.same(clientSession, owner)) {
+      throw new IllegalArgumentException("Session character ownership mismatch");
     }
 
     if (worn == 1) {
@@ -309,7 +313,9 @@ public final class EconomyPacketRouter {
       CraftingSync.repairAll(ctx, clientSession);
     }
 
-    ctx.sendPacket(clientSession, new Packet(0x176E, new PacketWriter().u32(0).toByteArray()));
+    if (EconomySession.same(clientSession, owner)) {
+      ctx.sendPacket(clientSession, new Packet(0x176E, new PacketWriter().u32(0).toByteArray()));
+    }
   }
 
   private EconomyPacketRouter() {}

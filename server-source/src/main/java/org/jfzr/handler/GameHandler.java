@@ -15,6 +15,7 @@ import org.jfzr.feature.FeatureHandler;
 import org.jfzr.feature.InventoryActions;
 import org.jfzr.feature.P12ProgressionMiscService;
 import org.jfzr.feature.P12WaveRouter;
+import org.jfzr.feature.Phase9GameplayRouter;
 import org.jfzr.feature.SkillActions;
 import org.jfzr.game.GameContext;
 import org.jfzr.game.GuildHandler;
@@ -236,22 +237,6 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
       clientSession.channel().close();
     }
   }
-  private static final Set<String> PRE_CHARACTER_ROUTES =
-      Set.of(
-          "gateway.enter",
-          "gateway.switch",
-          "gateway.selection",
-          "gateway.list",
-          "gateway.create",
-          "gateway.select",
-          "gateway.restore",
-          "gateway.delete",
-          "gateway.clock",
-          "gateway.confirm",
-          "gateway.command",
-          "gateway.settings",
-          "economy.catalog",
-          "unregistered");
   private static final UnifiedOpcodeDispatcher<GameHandler> UPLINKS = buildRoutes();
 
   static UnifiedOpcodeDispatcher<GameHandler> buildRoutes() {
@@ -380,12 +365,16 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
     boolean expansion =
         solo
             && Phase9Wire.supports(op)
-            && Boolean.parseBoolean(System.getProperty("jfzr.p9.endgame", "true"));
+            && Phase9GameplayRouter.isEnabled();
     var target = UPLINKS.resolve(op, solo, expansion);
     if (target == null) {
       return;
     }
     if (target.preparation() == Preparation.ISOLATED) {
+      recordIsolatedOpcode(session, packet);
+      return;
+    }
+    if ("binary".equals(target.name()) && !P12WaveRouter.isEnabled()) {
       recordIsolatedOpcode(session, packet);
       return;
     }
@@ -477,6 +466,9 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
           sessionId(session),
           sessionAccount(session),
           hits);
+    }
+    if (session == null || session.characterId() <= 0) {
+      return;
     }
     try {
       target.action().run(this, session, packet);
