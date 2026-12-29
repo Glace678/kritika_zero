@@ -47,7 +47,11 @@ final class PvpPacketHandler {
       overrides.put("RoomName", finalName);
       overrides.put("RoomSerial", room);
       overrides.put("RoomNumber", (long) room);
-      overrides.put("Result", op == PvpMatchService.OP_TRIAL ? 0 : "SUCCESS");
+      if (op == PvpMatchService.OP_TRIAL) {
+        overrides.put("Result", room > 0 ? 0 : 1);
+      } else {
+        overrides.put("Result", room > 0 ? "SUCCESS" : "FAIL");
+      }
       return true;
     }
     if (op == PvpMatchService.OP_JOIN_ROOM) {
@@ -90,18 +94,17 @@ final class PvpPacketHandler {
     }
     if (op == PvpMatchService.OP_START_PVP || op == PvpMatchService.OP_TEAM_ROUND_START
         || op == PvpMatchService.OP_COUNTDOWN_END) {
-      updateRoomPlaying(dao, characterId, true, "PLAYING");
-      overrides.put("Result", 0);
+      boolean started = updateRoomPlaying(dao, characterId);
+      overrides.put("Result", started ? 0 : 1);
       return true;
     }
     if (op == PvpMatchService.OP_ADD_SCORE || op == PvpMatchService.OP_WIN_SUBSTAGE) {
-      incrementMemberScore(dao, characterId, 1);
-      overrides.put("Result", 0);
+      overrides.put("Result", 1);
       return true;
     }
     if (op == PvpMatchService.OP_GIVE_UP) {
-      settleForfeit(dao, characterId);
-      overrides.put("Result", 0);
+      boolean settled = settleForfeit(dao, characterId);
+      overrides.put("Result", settled ? 0 : 1);
       return true;
     }
     if (op == PvpMatchService.OP_MVP || op == PvpMatchService.OP_SCORE_BOARD
@@ -127,8 +130,8 @@ final class PvpPacketHandler {
       return true;
     }
     if (op == PvpMatchService.OP_TOURN_PART_REWARD) {
-      var reward = PvpMatchService.claimSeasonReward(dao, characterId, PvpMatchService.DEFAULT_SEASON_ID);
-      overrides.put("Result", reward.claimed() ? 0 : 1);
+      boolean claimed = claimTournamentPartReward(dao, characterId);
+      overrides.put("Result", claimed ? 0 : 1);
       return true;
     }
     if (op == PvpMatchService.OP_TOURN_PART_INFO || op == PvpMatchService.OP_TOURN_RANK_INFO
@@ -200,12 +203,13 @@ final class PvpPacketHandler {
         return false;
       }
       try (PreparedStatement ps = conn.prepareStatement(
-          "DELETE FROM pvp_room_member WHERE room_serial=? AND player_name=? "
-              + "AND EXISTS (SELECT 1 FROM pvp_room WHERE room_serial=? AND host_id=?)")) {
+          "DELETE FROM pvp_room_member WHERE room_serial=? AND player_name=? AND character_id<>? "
+              + "AND EXISTS (SELECT 1 FROM pvp_room WHERE room_serial=? AND host_id=? AND state='WAITING')")) {
         ps.setInt(1, room);
         ps.setString(2, targetName);
-        ps.setInt(3, room);
-        ps.setInt(4, actorId);
+        ps.setInt(3, actorId);
+        ps.setInt(4, room);
+        ps.setInt(5, actorId);
         return ps.executeUpdate() > 0;
       }
     });
@@ -229,56 +233,62 @@ final class PvpPacketHandler {
     });
   }
 
-  private static void updateRoomPlaying(P12WaveStateDao dao, int characterId, boolean playing, String state) {
-    dao.runAtomic(true, conn -> {
+  private static boolean updateRoomPlaying(P12WaveStateDao dao, int characterId) {
+    return dao.runAtomic(true, conn -> {
       PvpMatchService.ensureSchema(conn);
       int room = PvpMatchStore.findActiveRoom(conn, characterId);
       if (room <= 0) {
-        return null;
+        return false;
+      }
+      PvpMatchStore.RoomMeta meta = PvpMatchStore.loadRoomMeta(conn, room);
+      if (meta == null || !"WAITING".equals(meta.state()) || meta.hostId() != characterId) {
+        return false;
+      }
+      if (!PvpMatchStore.canStartRoom(conn, room, characterId)) {
+        return false;
       }
       try (PreparedStatement ps = conn.prepareStatement(
-          "UPDATE pvp_room SET is_playing=?, state=?, updated_at=? WHERE room_serial=?")) {
-        ps.setInt(1, playing ? 1 : 0);
-        ps.setString(2, state);
-        ps.setLong(3, System.currentTimeMillis());
-        ps.setInt(4, room);
-        ps.executeUpdate();
-      }
-      return null;
-    });
-  }
-
-  private static void incrementMemberScore(P12WaveStateDao dao, int characterId, int delta) {
-    dao.runAtomic(true, conn -> {
-      PvpMatchService.ensureSchema(conn);
-      int room = PvpMatchStore.findActiveRoom(conn, characterId);
-      if (room <= 0) {
-        return null;
-      }
-      try (PreparedStatement ps = conn.prepareStatement(
-          "UPDATE pvp_room_member SET score=score+? WHERE room_serial=? AND character_id=?")) {
-        ps.setInt(1, delta);
+          "UPDATE pvp_room SET is_playing=1, state='PLAYING', updated_at=? "
+              + "WHERE room_serial=? AND state='WAITING'")) {
+        ps.setLong(1, System.currentTimeMillis());
         ps.setInt(2, room);
-        ps.setInt(3, characterId);
-        ps.executeUpdate();
+        return ps.executeUpdate() > 0;
       }
-      return null;
     });
   }
 
-  private static void settleForfeit(P12WaveStateDao dao, int loserId) {
-    dao.runAtomic(true, conn -> {
+  private static boolean settleForfeit(P12WaveStateDao dao, int loserId) {
+    return dao.runAtomic(true, conn -> {
       PvpMatchService.ensureSchema(conn);
       int room = PvpMatchStore.findActiveRoom(conn, loserId);
       if (room <= 0) {
-        return null;
+        return false;
+      }
+      PvpMatchStore.RoomMeta meta = PvpMatchStore.loadRoomMeta(conn, room);
+      if (meta == null || !"PLAYING".equals(meta.state())) {
+        return false;
       }
       int winner = PvpMatchStore.findOpponentInRoom(conn, room, loserId);
-      if (winner > 0) {
-        PvpMatchService.recordResult(conn, room, winner, loserId, false, System.currentTimeMillis());
+      if (winner <= 0) {
+        return false;
       }
-      return null;
+      PvpMatchService.recordResult(
+          conn, room, meta.ranked(), winner, loserId, false, System.currentTimeMillis());
+      return true;
     });
+  }
+
+  private static boolean claimTournamentPartReward(P12WaveStateDao dao, int characterId) {
+    boolean eligible = dao.runAtomic(true, conn -> {
+      PvpMatchService.ensureSchema(conn);
+      return PvpMatchStore.hasTournamentOrRankedEntry(
+          conn, characterId, PvpMatchService.DEFAULT_SEASON_ID);
+    });
+    if (!eligible) {
+      return false;
+    }
+    return PvpMatchService.claimSeasonReward(
+        dao, characterId, PvpMatchService.DEFAULT_SEASON_ID).claimed();
   }
 
   private static void upsertTournamentState(

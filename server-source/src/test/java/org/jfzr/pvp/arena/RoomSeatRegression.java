@@ -75,9 +75,17 @@ public final class RoomSeatRegression {
     if (!sameSide || !otherSide) {
       throw new AssertionError("failed to form both teams");
     }
-    send(dao, host, PvpMatchService.OP_START_PVP, new byte[0]);
-    send(dao, host, PvpMatchService.OP_GIVE_UP, new byte[0]);
-    send(dao, host, PvpMatchService.OP_GIVE_UP, new byte[0]);
+    send(dao, teammate, PvpMatchService.OP_READY, new byte[0]);
+    send(dao, opponent, PvpMatchService.OP_READY, new byte[0]);
+    if (!Integer.valueOf(0).equals(send(dao, host, PvpMatchService.OP_START_PVP, new byte[0]))) {
+      throw new AssertionError("host failed to start ready team room");
+    }
+    if (!Integer.valueOf(0).equals(send(dao, host, PvpMatchService.OP_GIVE_UP, new byte[0]))) {
+      throw new AssertionError("first forfeit in PLAYING room failed");
+    }
+    if (!Integer.valueOf(1).equals(send(dao, host, PvpMatchService.OP_GIVE_UP, new byte[0]))) {
+      throw new AssertionError("repeat forfeit after SETTLED did not fail");
+    }
     if (awardedWinner(dao, room) != opponent) {
       throw new AssertionError("team forfeit awarded the same side instead of its opponent");
     }
@@ -103,6 +111,11 @@ public final class RoomSeatRegression {
     expect(problems, replacement.slot() == 2 && replacement.slot() != seat(dao, room, third).slot(),
         "replacement collided instead of reusing the middle chair");
     send(dao, last, PvpMatchService.OP_LEAVE_ROOM, new byte[0]);
+    send(dao, third, PvpMatchService.OP_READY, new byte[0]);
+    expect(problems, Integer.valueOf(0).equals(send(dao, host, PvpMatchService.OP_START_PVP, new byte[0])),
+        "host failed to start ready four-seat room");
+    expect(problems, !join(dao, room, last) && seat(dao, room, last) == null,
+        "a PLAYING room accepted a new member");
     PvpMatchService.settleMatch(dao, room, host, first, true);
     expect(problems, !join(dao, room, last) && seat(dao, room, last) == null,
         "a settled room accepted a new member");

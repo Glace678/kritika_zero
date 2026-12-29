@@ -17,11 +17,13 @@ import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.feature.P12RaidQueries;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.pvp.GuildExpeditionService;
 import org.jfzr.pvp.PartyMiniGameService;
 import org.jfzr.pvp.PvpMatchService;
 import org.jfzr.pvp.RaidInstanceService;
 import org.jfzr.pvp.RankingPersistenceService;
+import org.jfzr.session.Session;
 
 public final class PhaseEPvpRaidRegression {
   private PhaseEPvpRaidRegression() {}
@@ -41,6 +43,7 @@ public final class PhaseEPvpRaidRegression {
       testPartyMiniGameRealScoring(dao);
       testOpcodeCoverageCounts();
       org.jfzr.pvp.arena.RoomSeatRegression.run(dao);
+      testPvpStateMachineAndRewardHardening(dir);
     } finally {
       Files.deleteIfExists(dbPath);
       Files.deleteIfExists(dir);
@@ -82,6 +85,10 @@ public final class PhaseEPvpRaidRegression {
     check(hist.size() == 1 && hist.get(0).winnerId() == 101, "history persisted");
     var lb = PvpMatchService.leaderboard(dao, 10);
     check(lb.size() == 2 && lb.get(0).characterId() == 101 && lb.get(0).rank() == 1, "pvp lb order");
+    var beforeClose = PvpMatchService.claimSeasonReward(dao, 101, PvpMatchService.DEFAULT_SEASON_ID);
+    check(!beforeClose.claimed() && beforeClose.goldReward() == 0L && beforeClose.diaReward() == 0L,
+        "season reward blocked before season close");
+    check(PvpMatchService.closeSeason(dao, PvpMatchService.DEFAULT_SEASON_ID), "season closed");
     var r1 = PvpMatchService.claimSeasonReward(dao, 101, PvpMatchService.DEFAULT_SEASON_ID);
     var r2 = PvpMatchService.claimSeasonReward(dao, 101, PvpMatchService.DEFAULT_SEASON_ID);
     check(r1.claimed() && r1.goldReward() > 0 && !r2.claimed(), "season reward idempotent");
@@ -468,6 +475,165 @@ public final class PhaseEPvpRaidRegression {
     check(RankingPersistenceService.SUPPORTED_OPCODES.size() == 25, "25 RankSystem ops");
     check(GuildExpeditionService.SUPPORTED_OPCODES.size() == 6, "6 GuildExpeditionSystem ops");
     check(PartyMiniGameService.SUPPORTED_OPCODES.size() == 7, "7 PartyMiniGameSystem ops");
+  }
+
+  private static void testPvpStateMachineAndRewardHardening(Path dir) throws Exception {
+    Path dbPath = dir.resolve("pvp_hardening.db");
+    try (Database db = new Database(dbPath.toString())) {
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute("CREATE TABLE game_character(id INTEGER PRIMARY KEY, gold INTEGER NOT NULL, dia INTEGER NOT NULL)");
+        st.execute("INSERT INTO game_character VALUES(801,0,0),(802,0,0),(803,0,0),(804,0,0),(805,0,0),(806,0,0)");
+      }
+      verifyZeroMatchAndSeasonRewardGates(dao);
+      verifyWaitingUnrankedAndScoreGuards(dao);
+      verifyRoomExclusivityAndKickGuards(dao);
+    } finally {
+      Files.deleteIfExists(dbPath);
+    }
+  }
+
+  private static void verifyZeroMatchAndSeasonRewardGates(P12WaveStateDao dao) throws Exception {
+    int zeroMatchRoom = PvpMatchService.createRoom(dao, 801, "ZeroMatch", "Practice", "1V1", "Arena01", 2, 3, false);
+    check(zeroMatchRoom > 0, "zero-match room created");
+    var beforeEnd = PvpMatchService.claimSeasonReward(dao, 801, PvpMatchService.DEFAULT_SEASON_ID);
+    check(!beforeEnd.claimed() && beforeEnd.goldReward() == 0L && beforeEnd.diaReward() == 0L, "zero-match claim blocked");
+    check(Integer.valueOf(1).equals(sendPvp(dao, 801, "ZeroMatch", PvpMatchService.OP_TOURN_PART_REWARD, new byte[0])),
+        "zero-match tourn reward blocked");
+    check(walletTotal(dao, 801) == 0L, "zero-match wallet unchanged before close");
+    var q1 = PvpMatchService.enqueue(dao, 802, "RankedA", "RANKED_1V1");
+    var q2 = PvpMatchService.enqueue(dao, 803, "RankedB", "RANKED_1V1");
+    check(!q1.matched() && q2.matched(), "ranked pair matched");
+    PvpMatchService.settleMatch(dao, q2.roomSerial(), 802, 803, false);
+    var activeSeasonClaim = PvpMatchService.claimSeasonReward(dao, 802, PvpMatchService.DEFAULT_SEASON_ID);
+    check(!activeSeasonClaim.claimed() && walletTotal(dao, 802) == 0L, "active season claim blocked");
+    check(PvpMatchService.closeSeason(dao, PvpMatchService.DEFAULT_SEASON_ID), "close season 1");
+    var zeroAfterClose = PvpMatchService.claimSeasonReward(dao, 801, PvpMatchService.DEFAULT_SEASON_ID);
+    check(!zeroAfterClose.claimed() && walletTotal(dao, 801) == 0L, "zero-match still blocked after close");
+    var validClaim = PvpMatchService.claimSeasonReward(dao, 802, PvpMatchService.DEFAULT_SEASON_ID);
+    var repeatClaim = PvpMatchService.claimSeasonReward(dao, 802, PvpMatchService.DEFAULT_SEASON_ID);
+    check(validClaim.claimed() && !repeatClaim.claimed() && walletTotal(dao, 802) > 0L, "valid claim idempotent");
+  }
+
+  private static void verifyWaitingUnrankedAndScoreGuards(P12WaveStateDao dao) throws Exception {
+    int room = PvpMatchService.createRoom(dao, 804, "Host804", "Casual", "PARTY", "Arena01", 4, 3, false);
+    check(room > 0, "casual room created");
+    check(PvpMatchService.joinRoom(dao, room, 805, "Mate805", 1), "same team joined");
+    check(Integer.valueOf(1).equals(sendPvp(dao, 804, "Host804", PvpMatchService.OP_START_PVP, new byte[0])),
+        "start blocked without opposing team");
+    check(PvpMatchService.joinRoom(dao, room, 806, "Opp806", 2), "opposing team joined");
+    check(Integer.valueOf(1).equals(sendPvp(dao, 806, "Opp806", PvpMatchService.OP_START_PVP, new byte[0])),
+        "non-host start blocked");
+    check(Integer.valueOf(1).equals(sendPvp(dao, 804, "Host804", PvpMatchService.OP_START_PVP, new byte[0])),
+        "unready start blocked");
+    expectReject(() -> PvpMatchService.settleMatch(dao, room, 804, 806, false), "settle WAITING room");
+    check(Integer.valueOf(1).equals(sendPvp(dao, 804, "Host804", PvpMatchService.OP_GIVE_UP, new byte[0])),
+        "forfeit WAITING room rejected");
+    check(matchHistoryCount(dao, room) == 0, "no history written for WAITING room");
+    sendPvp(dao, 805, "Mate805", PvpMatchService.OP_READY, new byte[0]);
+    sendPvp(dao, 806, "Opp806", PvpMatchService.OP_READY, new byte[0]);
+    check(Integer.valueOf(0).equals(sendPvp(dao, 804, "Host804", PvpMatchService.OP_START_PVP, new byte[0])),
+        "host starts ready room");
+    check(Integer.valueOf(1).equals(sendPvp(dao, 804, "Host804", PvpMatchService.OP_ADD_SCORE, new byte[0])),
+        "OP_ADD_SCORE rejected");
+    check(Integer.valueOf(1).equals(sendPvp(dao, 804, "Host804", PvpMatchService.OP_WIN_SUBSTAGE, new byte[0])),
+        "OP_WIN_SUBSTAGE rejected");
+    check(memberScore(dao, room, 804) == 0, "client score forgery kept score at 0");
+    expectReject(() -> PvpMatchService.settleMatch(dao, room, 804, 805, false), "same-team settle rejected");
+    expectReject(() -> PvpMatchService.settleMatch(dao, room, 804, 801, false), "cross-room settle rejected");
+    var unranked = PvpMatchService.settleMatch(dao, room, 804, 806, false);
+    check(unranked.winnerAfter() == unranked.winnerBefore() && unranked.loserAfter() == unranked.loserBefore(),
+        "unranked settle preserves rating");
+    check(ratingStatsUnchanged(dao, 804) && ratingRowAbsent(dao, 806), "unranked settle does not touch ratings");
+    check(matchHistoryCount(dao, room) == 1, "unranked settle records history");
+  }
+
+  private static void verifyRoomExclusivityAndKickGuards(P12WaveStateDao dao) {
+    int roomA = PvpMatchService.createRoom(dao, 810, "Host810", "RoomA", "1V1", "Arena01", 2, 3, false);
+    check(roomA > 0, "roomA created");
+    check(PvpMatchService.createRoom(dao, 810, "Host810", "RoomB", "1V1", "Arena01", 2, 3, false) == 0,
+        "active member cannot create second room");
+    check("IN_ACTIVE_ROOM".equals(PvpMatchService.enqueue(dao, 810, "Host810", "RANKED_1V1").status()),
+        "active member cannot enqueue");
+    byte[] kickSelf = RoleListBuilder.wstr("Host810");
+    check("FAIL".equals(sendPvp(dao, 810, "Host810", PvpMatchService.OP_KICK, kickSelf)),
+        "host cannot kick self");
+    check(PvpMatchService.joinRoom(dao, roomA, 811, "Guest811", 2), "guest joined roomA");
+    int roomC = PvpMatchService.createRoom(dao, 812, "Host812", "RoomC", "1V1", "Arena01", 2, 3, false);
+    check(roomC > 0 && !PvpMatchService.joinRoom(dao, roomC, 811, "Guest811", 2),
+        "active member cannot join second room");
+    sendPvp(dao, 811, "Guest811", PvpMatchService.OP_READY, new byte[0]);
+    check(Integer.valueOf(0).equals(sendPvp(dao, 810, "Host810", PvpMatchService.OP_START_PVP, new byte[0])),
+        "roomA started");
+    byte[] kickGuest = RoleListBuilder.wstr("Guest811");
+    check("FAIL".equals(sendPvp(dao, 810, "Host810", PvpMatchService.OP_KICK, kickGuest)),
+        "cannot kick in PLAYING room");
+    check(!PvpMatchService.joinRoom(dao, roomA, 813, "Late813", 2), "cannot join PLAYING room");
+    var queued = PvpMatchService.enqueue(dao, 814, "Queued814", "RANKED_1V1");
+    check(!queued.matched() && "QUEUED".equals(queued.status()), "814 queued");
+    check(PvpMatchService.createRoom(dao, 814, "Queued814", "QueuedRoom", "1V1", "Arena01", 2, 3, false) == 0,
+        "queued player cannot create room");
+    check(!PvpMatchService.joinRoom(dao, roomC, 814, "Queued814", 2), "queued player cannot join room");
+  }
+
+  private static Object sendPvp(P12WaveStateDao dao, int id, String account, int op, byte[] body) {
+    Session session = new Session("pvp-" + id, null, null);
+    session.characterId(id);
+    session.account(account);
+    Map<String, Object> out = new LinkedHashMap<>();
+    PvpMatchService.handlePacket(dao, id, session, new Packet(op, body), out);
+    return out.get("Result");
+  }
+
+  private static long walletTotal(P12WaveStateDao dao, int id) throws Exception {
+    try (var conn = dao.database().open();
+        var ps = conn.prepareStatement("SELECT gold + dia FROM game_character WHERE id=?")) {
+      ps.setInt(1, id);
+      try (var rs = ps.executeQuery()) {
+        return rs.next() ? rs.getLong(1) : -1L;
+      }
+    }
+  }
+
+  private static int matchHistoryCount(P12WaveStateDao dao, int room) throws Exception {
+    try (var conn = dao.database().open();
+        var ps = conn.prepareStatement("SELECT COUNT(*) FROM pvp_match_history WHERE room_serial=?")) {
+      ps.setInt(1, room);
+      try (var rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : -1;
+      }
+    }
+  }
+
+  private static int memberScore(P12WaveStateDao dao, int room, int id) throws Exception {
+    try (var conn = dao.database().open();
+        var ps = conn.prepareStatement("SELECT score FROM pvp_room_member WHERE room_serial=? AND character_id=?")) {
+      ps.setInt(1, room);
+      ps.setInt(2, id);
+      try (var rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : -1;
+      }
+    }
+  }
+
+  private static boolean ratingStatsUnchanged(P12WaveStateDao dao, int id) throws Exception {
+    try (var conn = dao.database().open();
+        var ps = conn.prepareStatement("SELECT rating, wins, losses, draws FROM pvp_player_rating WHERE character_id=?")) {
+      ps.setInt(1, id);
+      try (var rs = ps.executeQuery()) {
+        return rs.next() && rs.getInt(1) == 1500 && rs.getInt(2) == 0 && rs.getInt(3) == 0 && rs.getInt(4) == 0;
+      }
+    }
+  }
+
+  private static boolean ratingRowAbsent(P12WaveStateDao dao, int id) throws Exception {
+    try (var conn = dao.database().open();
+        var ps = conn.prepareStatement("SELECT 1 FROM pvp_player_rating WHERE character_id=?")) {
+      ps.setInt(1, id);
+      try (var rs = ps.executeQuery()) {
+        return !rs.next();
+      }
+    }
   }
 
   private static void check(boolean ok, String msg) {
