@@ -141,18 +141,18 @@ public final class LiveWaterPatches {
         if (zone == null || point == null || velocity == null || action == null || !zone.wade(point)) {
             return Optional.empty();
         }
-        NavTerrain.LayerKey key = key(zone);
-        if (!terrain.hasLayer(key)) {
+        Optional<NavTerrain.LocatedCell> located = terrain.locateZone(zone, WINDOW_SIZE, WINDOW_SIZE);
+        if (located.isEmpty()) {
             return Optional.empty();
         }
-        NavTerrain.Window window = terrain.locate(key, point.x(), point.z(), WINDOW_SIZE, WINDOW_SIZE);
+        NavTerrain.Window window = located.get().window();
         Resident resident = residents.get(window);
         if (resident == null) {
             resident = new Resident(terrain.open(window), zone.drag(), nowNanos);
             admit(window, resident);
         }
         resident.lastContact = nowNanos;
-        CellAddress address = address(resident.patch, point);
+        CellAddress address = new CellAddress(located.get().localX(), located.get().localY());
         double speed = Math.hypot(velocity.x(), velocity.z());
         if (speed == 0.0 || !wet(resident.patch.water(), address)) {
             return Optional.empty();
@@ -194,16 +194,15 @@ public final class LiveWaterPatches {
         if (zone == null || point == null || !zone.contains(point)) {
             return Optional.empty();
         }
-        NavTerrain.LayerKey key = key(zone);
-        if (!terrain.hasLayer(key)) {
+        Optional<NavTerrain.LocatedCell> located = terrain.locateZone(zone, WINDOW_SIZE, WINDOW_SIZE);
+        if (located.isEmpty()) {
             return Optional.empty();
         }
-        NavTerrain.Window window = terrain.locate(key, point.x(), point.z(), WINDOW_SIZE, WINDOW_SIZE);
-        Resident resident = residents.get(window);
+        Resident resident = residents.get(located.get().window());
         if (resident == null) {
             return Optional.empty();
         }
-        CellAddress address = address(resident.patch, point);
+        CellAddress address = new CellAddress(located.get().localX(), located.get().localY());
         if (!wet(resident.patch.water(), address)) {
             return Optional.empty();
         }
@@ -249,12 +248,6 @@ public final class LiveWaterPatches {
         discardedSeconds = 0.0;
     }
 
-    private static CellAddress address(NavTerrain.Patch patch, Vec point) {
-        int x = (int) Math.floor((point.x() - patch.x()) / patch.water().cellWidth());
-        int y = (int) Math.floor((point.z() - patch.z()) / patch.water().cellHeight());
-        return new CellAddress(x, y);
-    }
-
     private static boolean wet(ShallowWater water, CellAddress address) {
         return address.x() >= 0 && address.x() < water.width() && address.y() >= 0 && address.y() < water.height()
                 && water.active(address.x(), address.y())
@@ -268,9 +261,5 @@ public final class LiveWaterPatches {
                 patch.z() + (address.y() + 0.5) * water.cellHeight(),
                 cell.elevation() + cell.depth(), cell.depth(),
                 WaterInteraction.normal(water, address.x(), address.y()));
-    }
-
-    private static NavTerrain.LayerKey key(Zone zone) {
-        return new NavTerrain.LayerKey(zone.map(), zone.y());
     }
 }
