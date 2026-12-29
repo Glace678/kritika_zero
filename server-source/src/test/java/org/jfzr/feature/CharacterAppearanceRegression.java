@@ -141,6 +141,9 @@ public final class CharacterAppearanceRegression {
       expectThrows(IllegalArgumentException.class, () -> DyePointService.balance(db, 0L), "invalid accountId");
       expectThrows(IllegalArgumentException.class,
           () -> DyePointService.balanceForCharacter(db, 999L), "unknown character balance");
+      sql(db, "INSERT INTO game_character VALUES(2,1,'DeletedHero','2026-01-01T00:00:00Z')");
+      expectThrows(IllegalArgumentException.class,
+          () -> DyePointService.balanceForCharacter(db, 2L), "soft-deleted character balance");
 
       // Multi-channel atomic dye: ch0 -> color 1 (cost 7), ch1 -> color 2 (cost 11) => total 18, balance 25 -> 7
       var change = new AvatarDyes.Change(1, 1, Map.of(0, 1, 1, 2));
@@ -246,12 +249,54 @@ public final class CharacterAppearanceRegression {
       expectThrows(AssertionError.class, () -> AppearanceWireCheck.verifyOtherPlayerPacket(dupWire),
           "duplicate render slot rejected");
 
+      // Valid HiddenEquipments entries pass verifyOtherPlayerPacket
+      var validHiddenMap = minimalOtherPlayerMap(observer);
+      validHiddenMap.put("HiddenEquipments", List.of(Map.of("Key", 0, "Value", 1), Map.of("Key", 31, "Value", 0)));
+      byte[] validHiddenWire = RoleOtherPlayerNativeCodec.encode(validHiddenMap);
+      AppearanceWireCheck.verifyOtherPlayerPacket(validHiddenWire);
+
+      // Out-of-bounds selector, invalid flag, or duplicate selector in HiddenEquipments must fail
+      var negHiddenMap = minimalOtherPlayerMap(observer);
+      negHiddenMap.put("HiddenEquipments", List.of(Map.of("Key", -1, "Value", 1)));
+      byte[] negHiddenWire = RoleOtherPlayerNativeCodec.encode(negHiddenMap);
+      expectThrows(AssertionError.class, () -> AppearanceWireCheck.verifyOtherPlayerPacket(negHiddenWire),
+          "negative HiddenEquipments selector rejected");
+
+      var highHiddenMap = minimalOtherPlayerMap(observer);
+      highHiddenMap.put("HiddenEquipments", List.of(Map.of("Key", 32, "Value", 1)));
+      byte[] highHiddenWire = RoleOtherPlayerNativeCodec.encode(highHiddenMap);
+      expectThrows(AssertionError.class, () -> AppearanceWireCheck.verifyOtherPlayerPacket(highHiddenWire),
+          "selector > 31 HiddenEquipments rejected");
+
+      var badFlagHiddenMap = minimalOtherPlayerMap(observer);
+      badFlagHiddenMap.put("HiddenEquipments", List.of(Map.of("Key", 0, "Value", 2)));
+      byte[] badFlagHiddenWire = RoleOtherPlayerNativeCodec.encode(badFlagHiddenMap);
+      expectThrows(AssertionError.class, () -> AppearanceWireCheck.verifyOtherPlayerPacket(badFlagHiddenWire),
+          "non-boolean HiddenEquipments flag rejected");
+
+      var dupHiddenMap = minimalOtherPlayerMap(observer);
+      dupHiddenMap.put("HiddenEquipments", List.of(Map.of("Key", 3, "Value", 1), Map.of("Key", 3, "Value", 0)));
+      byte[] dupHiddenWire = RoleOtherPlayerNativeCodec.encode(dupHiddenMap);
+      expectThrows(AssertionError.class, () -> AppearanceWireCheck.verifyOtherPlayerPacket(dupHiddenWire),
+          "duplicate HiddenEquipments selector rejected");
+
       // VisibleAvatar packet check (16326)
       byte[] visWire = RolePartialNativeCodec.encode(16326, minimalVisibleAvatarMap(db, 1L));
       AppearanceWireCheck.verifyVisibleAvatarPacket(visWire);
       byte[] visTrailing = Arrays.copyOf(visWire, visWire.length + 2);
       expectThrows(RuntimeException.class, () -> AppearanceWireCheck.verifyVisibleAvatarPacket(visTrailing),
           "visible avatar trailing bytes rejected");
+
+      // Duplicate tab in VisibleAvatar must fail AppearanceWireCheck
+      var dupTabMap = minimalVisibleAvatarMap(db, 1L);
+      dupTabMap.put(
+          "VisibleAvatar",
+          List.of(
+              Map.of("Key", 1, "Value", List.of(Map.of("Key", 1, "Value", 1))),
+              Map.of("Key", 1, "Value", List.of(Map.of("Key", 4, "Value", 0)))));
+      byte[] dupTabWire = RolePartialNativeCodec.encode(16326, dupTabMap);
+      expectThrows(AssertionError.class, () -> AppearanceWireCheck.verifyVisibleAvatarPacket(dupTabWire),
+          "duplicate VisibleAvatar tab rejected");
     }
   }
 

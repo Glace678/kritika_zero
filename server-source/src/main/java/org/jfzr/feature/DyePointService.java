@@ -47,7 +47,7 @@ public final class DyePointService {
     }
     String query =
         "SELECT coalesce(a.points,0) FROM game_character ch LEFT JOIN account_dye_point a ON"
-            + " a.account_id=ch.account_id WHERE ch.id=?";
+            + " a.account_id=ch.account_id WHERE ch.id=? AND ch.delete_at IS NULL";
     try (var connection = db.open();
         var statement = connection.prepareStatement(query)) {
       statement.setLong(1, characterId);
@@ -174,6 +174,10 @@ public final class DyePointService {
       accountId = gameContext.features().resolveAccountId(clientSession);
       dyePurchase = new SessionValuesDao(gameContext.database()).buyDye(accountId, product);
     } catch (IllegalArgumentException rejected) {
+      gameContext.sendRaw(clientSession, DyePointCodec.result(false));
+      return;
+    } catch (IllegalStateException failure) {
+      LOG.error("Could not purchase dye points for account {}", clientSession.account(), failure);
       gameContext.sendRaw(clientSession, DyePointCodec.result(false));
       return;
     }

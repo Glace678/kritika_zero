@@ -79,6 +79,7 @@ public final class AppearanceWireCheck {
     check(payload != null && payload.length > 0, "empty other-player packet");
     var decoded = RoleOtherPlayerNativeCodec.decode(payload).values();
     verifyRenderEntries(list(decoded, "MinimumEquipRenderInfos"));
+    verifyHiddenEquipments(list(decoded, "HiddenEquipments"));
     byte[] reencoded = RoleOtherPlayerNativeCodec.encode(decoded);
     check(Arrays.equals(payload, reencoded), "other-player packet byte boundary mismatch");
     return decoded;
@@ -101,13 +102,29 @@ public final class AppearanceWireCheck {
     check(payload != null && payload.length > 0, "empty visible-avatar packet");
     var decoded = RolePartialNativeCodec.decode(16326, payload).values();
     var visible = list(decoded, "VisibleAvatar");
-    check(visible != null, "missing VisibleAvatar list");
+    check(visible != null && visible.size() <= 2, "invalid VisibleAvatar list");
+    var seenTabs = new HashSet<Integer>();
     for (Object tabEntry : visible) {
-      verifyVisibleTab(m(tabEntry));
+      int tab = verifyVisibleTab(m(tabEntry));
+      check(seenTabs.add(tab), "duplicate VisibleAvatar tab " + tab);
     }
     byte[] reencoded = RolePartialNativeCodec.encode(16326, decoded);
     check(Arrays.equals(payload, reencoded), "visible-avatar packet byte boundary mismatch");
     return decoded;
+  }
+
+  private static void verifyHiddenEquipments(List<?> entries) {
+    check(entries != null, "missing HiddenEquipments");
+    check(entries.size() <= 32, "excess HiddenEquipments");
+    var seenSelectors = new HashSet<Integer>();
+    for (Object entryObj : entries) {
+      var entry = m(entryObj);
+      long selector = integer(entry.get("Key"));
+      long hidden = integer(entry.get("Value"));
+      check(selector >= 0 && selector <= 31, "invalid HiddenEquipments selector " + selector);
+      check(hidden == 0 || hidden == 1, "invalid HiddenEquipments flag " + hidden);
+      check(seenSelectors.add((int) selector), "duplicate HiddenEquipments selector " + selector);
+    }
   }
 
   private static void verifyRenderEntries(List<?> entries) {
@@ -183,7 +200,7 @@ public final class AppearanceWireCheck {
     }
   }
 
-  private static void verifyVisibleTab(Map<String, Object> tabEntry) {
+  private static int verifyVisibleTab(Map<String, Object> tabEntry) {
     int tab = (int) integer(tabEntry.get("Key"));
     check(tab == 1 || tab == 2, "invalid VisibleAvatar tab " + tab);
     var slots = list(tabEntry, "Value");
@@ -197,6 +214,7 @@ public final class AppearanceWireCheck {
       check(flag == 0 || flag == 1, "invalid VisibleAvatar flag " + flag);
       check(seenSlots.add(slot), "duplicate VisibleAvatar slot " + slot);
     }
+    return tab;
   }
 
   public static void main(String[] args) throws Exception {
