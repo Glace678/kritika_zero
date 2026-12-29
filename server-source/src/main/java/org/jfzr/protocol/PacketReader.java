@@ -37,17 +37,27 @@ public final class PacketReader {
     return this.data.length - this.pos;
   }
 
+  private void requireRemaining(int needed) {
+    if (this.remaining() < needed) {
+      throw new IllegalArgumentException(
+          "Not enough bytes remaining: need " + needed + " (remaining=" + this.remaining() + ")");
+    }
+  }
+
   public int u8() {
+    this.requireRemaining(1);
     return this.data[this.pos++] & 0xFF;
   }
 
   public int u16() {
+    this.requireRemaining(2);
     int number = this.data[this.pos] & 255 | (this.data[this.pos + 1] & 255) << 8;
     this.pos += 2;
     return number;
   }
 
   public long u32() {
+    this.requireRemaining(4);
     long unsignedValue =
         (long) this.data[this.pos] & 255L
             | ((long) this.data[this.pos + 1] & 255L) << 8
@@ -58,6 +68,7 @@ public final class PacketReader {
   }
 
   public long u64() {
+    this.requireRemaining(8);
     long unsignedValue = 0L;
 
     for (int index = 0; index < 8; index++) {
