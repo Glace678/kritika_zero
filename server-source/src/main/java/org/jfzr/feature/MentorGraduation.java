@@ -11,6 +11,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Instant;
+import java.util.Locale;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.feature.P12FriendMentorService.MentorBinding;
@@ -119,7 +120,10 @@ final class MentorGraduation {
         || (goldReward == 0 && essenceReward == 0)) {
       throw new BusinessRejectionException("invalid_milestone_claim");
     }
-    String normalizedId = milestoneId.trim();
+    String normalizedId = milestoneId.trim().toUpperCase(Locale.ROOT);
+    if (GRADUATION_MILESTONE_ID.equals(normalizedId)) {
+      throw new BusinessRejectionException("reserved_milestone_id");
+    }
     return stateDao.runAtomic(
         true,
         conn -> {
@@ -165,6 +169,18 @@ final class MentorGraduation {
 
   private static boolean recordUniqueClaim(
       Connection conn, MentorBinding b, String milestoneId) throws SQLException {
+    String checkSql =
+        "SELECT 1 FROM p12_mentor_reward_claim "
+            + "WHERE apprentice_id=? AND UPPER(milestone_id)=? LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(checkSql)) {
+      ps.setLong(1, b.apprenticeId());
+      ps.setString(2, milestoneId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (rs.next()) {
+          return false;
+        }
+      }
+    }
     int inserted =
         exec(
             conn,
