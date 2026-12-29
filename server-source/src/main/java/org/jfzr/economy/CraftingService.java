@@ -298,22 +298,14 @@ public final class CraftingService {
           var spent = new ArrayList<RewardInventory.Removed>();
           for (var currentEntry : recipe.materials.entrySet()) {
             var used =
-                RewardInventory.remove(
+                removeUnexpiredMaterials(
                     connection,
                     owner,
                     currentEntry.getKey(),
                     Math.multiplyExact(currentEntry.getValue(), count));
             for (var removed : used) {
               if (removed.after() == null) {
-                EconomyTransaction.change(
-                    connection,
-                    "DELETE FROM equipment_instance_status WHERE instance_id=?",
-                    removed.before().id());
-                EconomyTransaction.change(
-                    connection,
-                    "DELETE FROM solo_enhance_blessing WHERE instance_id=? AND character_id=?",
-                    removed.before().id(),
-                    owner);
+                cleanupDeletedEquipment(connection, owner, removed.before().id());
               }
             }
 
@@ -356,5 +348,84 @@ public final class CraftingService {
       var ledger = new UnifiedGameLedgerRepository(connection, 0xE4E4, null);
       ledger.consume(owner, "craft", "GOLD", 0, fee, wallet);
     }
+  }
+
+  private static void cleanupDeletedEquipment(Connection connection, long owner, long instanceId)
+      throws SQLException {
+    EconomyTransaction.change(connection, "DELETE FROM equipment_instance_status WHERE instance_id=?", instanceId);
+    EconomyTransaction.change(connection, "DELETE FROM solo_enhance_blessing WHERE instance_id=? AND character_id=?", instanceId, owner);
+    if (TradeModels.tableExists(connection, "character_item_enchants")) {
+      EconomyTransaction.change(connection, "DELETE FROM character_item_enchants WHERE inventory_id=?", instanceId);
+    }
+    if (TradeModels.tableExists(connection, "p12_item_jewel_sockets")) {
+      EconomyTransaction.change(connection, "DELETE FROM p12_item_jewel_sockets WHERE character_id=? AND item_row_id=?", owner, instanceId);
+    }
+  }
+
+  static List<RewardInventory.Removed> removeUnexpiredMaterials(
+      Connection connection, long owner, String item, int quantity) throws SQLException {
+    if (quantity < 0) {
+      throw new IllegalArgumentException("Required reward item missing: " + item);
+    }
+    var candidates = readUnexpiredMaterialRows(connection, owner, item);
+    long total = 0L;
+    for (var row : candidates) {
+      total += row.count();
+    }
+    if (total < quantity) {
+      throw new IllegalArgumentException("Required reward item missing: " + item);
+    }
+    var changes = new ArrayList<RewardInventory.Removed>();
+    int remaining = quantity;
+    for (var row : candidates) {
+      if (remaining == 0) {
+        break;
+      }
+      int taken = Math.min(remaining, row.count());
+      changes.add(new RewardInventory.Removed(row, removeMaterialStack(connection, owner, row, taken)));
+      remaining -= taken;
+    }
+    if (remaining != 0) {
+      throw new IllegalArgumentException("Required unequipped items missing: " + item);
+    }
+    return changes;
+  }
+
+  private static List<FeatureDb.InvRow> readUnexpiredMaterialRows(
+      Connection connection, long owner, String item) throws SQLException {
+    String expireFilter = TradeModels.columnExists(connection, "character_inventory", "expire_time")
+        ? " AND (COALESCE(expire_time,'')='' OR julianday(expire_time)>julianday('now'))" : "";
+    String sql = "SELECT id,slot_index,tab,item_row_id,item_id,stack_count,equipped,option_choice"
+        + " FROM character_inventory WHERE character_id=? AND item_id=? AND equipped=0 AND slot_index>=0"
+        + expireFilter + " ORDER BY tab,slot_index,id";
+    var entries = new ArrayList<FeatureDb.InvRow>();
+    try (var query = connection.prepareStatement(sql)) {
+      query.setLong(1, owner);
+      query.setString(2, item);
+      try (var rows = query.executeQuery()) {
+        while (rows.next()) {
+          entries.add(new FeatureDb.InvRow(
+              rows.getLong(1), rows.getInt(2), rows.getInt(3), rows.getLong(4),
+              rows.getString(5), rows.getInt(6), rows.getInt(7) != 0, rows.getString(8)));
+        }
+      }
+    }
+    return entries;
+  }
+
+  private static FeatureDb.InvRow removeMaterialStack(
+      Connection connection, long owner, FeatureDb.InvRow row, int taken) throws SQLException {
+    if (taken == row.count()) {
+      if (EconomyTransaction.change(connection, "DELETE FROM character_inventory WHERE id=? AND character_id=?", row.id(), owner) != 1) {
+        throw new SQLException("Material inventory removal was not persisted");
+      }
+      return null;
+    }
+    if (EconomyTransaction.change(connection, "UPDATE character_inventory SET stack_count=stack_count-? WHERE id=? AND character_id=?", taken, row.id(), owner) != 1) {
+      throw new SQLException("Material inventory removal was not persisted");
+    }
+    return new FeatureDb.InvRow(
+        row.id(), row.slot(), row.tab(), row.itemRowId(), row.itemId(),
+        row.count() - taken, false, row.optionChoice());
   }
 }

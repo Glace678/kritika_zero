@@ -18,6 +18,7 @@ import java.util.Set;
 import java.util.random.RandomGenerator;
 import org.jfzr.balance.EnhanceService;
 import org.jfzr.balance.SoloEconomy;
+import org.jfzr.economy.TradeModels;
 import org.jfzr.economy.zenith.EnhancementJournal;
 import org.jfzr.economy.zenith.EnhancementPrd;
 import org.jfzr.economy.zenith.StockIdentity;
@@ -146,7 +147,8 @@ final class RuneEnhancement {
             + "i.EquipInfo_EquipPart,i.EnhanceInfo_Enable,ch.gold "
             + "FROM character_inventory v JOIN game_character ch ON ch.id=v.character_id "
             + "JOIN ItemInfo i ON i.row_id=v.item_row_id "
-            + "WHERE v.character_id=? AND v.tab=? AND v.slot_index=? AND v.equipped=0 AND v.stack_count=1";
+            + "WHERE v.character_id=? AND v.tab=? AND v.slot_index=? AND v.equipped=0 AND v.stack_count=1"
+            + expireFilter(conn, "v.");
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, owner);
       ps.setInt(2, tab);
@@ -176,7 +178,8 @@ final class RuneEnhancement {
     }
     String sql =
         "SELECT id,stack_count,tab FROM character_inventory "
-            + "WHERE character_id=? AND tab=? AND item_id=? AND slot_index=? AND equipped=0";
+            + "WHERE character_id=? AND tab=? AND item_id=? AND slot_index=? AND equipped=0"
+            + expireFilter(conn, "");
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, owner);
       ps.setInt(2, CONSUME_TAB);
@@ -207,7 +210,8 @@ final class RuneEnhancement {
     Set<Long> consumedIds = new HashSet<>();
     String sql =
         "SELECT id,item_id,stack_count,tab FROM character_inventory "
-            + "WHERE character_id=? AND tab=? AND slot_index=? AND equipped=0";
+            + "WHERE character_id=? AND tab=? AND slot_index=? AND equipped=0"
+            + expireFilter(conn, "");
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       for (Map.Entry<Integer, Integer> entry : runeIndexes.entrySet()) {
         ps.setLong(1, owner);
@@ -246,5 +250,13 @@ final class RuneEnhancement {
       }
       return new ConsumedRune(id, tab, entry.getKey(), itemId, used, stack - used);
     }
+  }
+
+  private static String expireFilter(Connection conn, String prefix) throws SQLException {
+    if (!TradeModels.columnExists(conn, "character_inventory", "expire_time")) {
+      return "";
+    }
+    return " AND (COALESCE(" + prefix + "expire_time,'')='' OR julianday(" + prefix
+        + "expire_time)>julianday('now'))";
   }
 }

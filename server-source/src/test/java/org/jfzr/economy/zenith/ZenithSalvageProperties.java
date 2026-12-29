@@ -55,7 +55,7 @@ final class ZenithSalvageProperties {
           ExpandLevel INTEGER, SlotSize INTEGER,CashInventoryNumber INTEGER,src_file TEXT)
         """);
     fx.exec("INSERT INTO InventoryExtendLevelInfo VALUES(1,32,0,'GeneralInfo_CN.xml')");
-    fx.exec("INSERT INTO inventory_tab_map VALUES('MATERIAL_TAB',3,'ROLE'),('CONSUME_TAB',1,'ROLE')");
+    fx.exec("INSERT INTO inventory_tab_map VALUES('EQUIPMENT_TAB',0,'ROLE'),('MATERIAL_TAB',3,'ROLE'),('CONSUME_TAB',1,'ROLE')");
     fx.exec("UPDATE ItemInfo SET InventoryTab='CONSUME_TAB' WHERE Id=?", STONE);
     fx.exec("""
         INSERT INTO ItemInfo(row_id,Id,InventoryTab,ItemLevel,Disassemblable,EquipInfo_EquipPart)

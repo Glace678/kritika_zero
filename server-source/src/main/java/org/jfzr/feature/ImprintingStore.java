@@ -194,7 +194,8 @@ final class ImprintingStore {
       Connection connection, long owner, String id, int grade) throws SQLException {
     String sql =
         "SELECT COALESCE(SUM(stack_count), 0) FROM character_inventory"
-            + " WHERE character_id=? AND item_id=? AND enhance_level=? AND tab=3 AND equipped=0";
+            + " WHERE character_id=? AND item_id=? AND enhance_level=? AND tab=3 AND equipped=0"
+            + expireFilter(connection);
     try (PreparedStatement stmt = connection.prepareStatement(sql)) {
       stmt.setLong(1, owner);
       stmt.setString(2, id);
@@ -249,7 +250,9 @@ final class ImprintingStore {
     int remaining = count;
     String selectSql =
         "SELECT id, stack_count FROM character_inventory"
-            + " WHERE character_id=? AND item_id=? AND tab=3 AND enhance_level=? AND equipped=0 ORDER BY id ASC";
+            + " WHERE character_id=? AND item_id=? AND tab=3 AND enhance_level=? AND equipped=0"
+            + expireFilter(connection)
+            + " ORDER BY id ASC";
     try (PreparedStatement stmt = connection.prepareStatement(selectSql)) {
       stmt.setLong(1, owner);
       stmt.setString(2, id);
@@ -311,9 +314,12 @@ final class ImprintingStore {
 
   private static List<StackRow> existingStacks(
       Connection connection, long owner, String id, int grade, int capacity) throws SQLException {
+    String permanentOnly = TradeModels.columnExists(connection, "character_inventory", "expire_time")
+        ? " AND COALESCE(expire_time,'')=''" : "";
     String sql = "SELECT id, stack_count FROM character_inventory"
         + " WHERE character_id=? AND item_id=? AND enhance_level=? AND tab=?"
-        + " AND equipped=0 AND slot_index>=0 AND slot_index<? ORDER BY slot_index ASC, id ASC";
+        + " AND equipped=0 AND slot_index>=0 AND slot_index<?" + permanentOnly
+        + " ORDER BY slot_index ASC, id ASC";
     var stacks = new ArrayList<StackRow>();
     try (var query = connection.prepareStatement(sql)) {
       query.setLong(1, owner);
@@ -433,5 +439,10 @@ final class ImprintingStore {
     if (remaining > 0) {
       allocateNewStacks(connection, owner, id, grade, remaining, meta, capacity);
     }
+  }
+
+  private static String expireFilter(Connection connection) throws SQLException {
+    return TradeModels.columnExists(connection, "character_inventory", "expire_time")
+        ? " AND (COALESCE(expire_time,'')='' OR julianday(expire_time)>julianday('now'))" : "";
   }
 }
