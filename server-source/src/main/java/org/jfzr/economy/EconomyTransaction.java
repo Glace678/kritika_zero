@@ -29,12 +29,16 @@ final class EconomyTransaction {
       tx.execute("COMMIT");
       return result;
     } catch (Exception | Error original) {
-      try {
-        tx.execute("ROLLBACK");
-      } catch (SQLException rollback) {
-        original.addSuppressed(rollback);
-      }
+      rollback(tx, original);
       throw original;
+    }
+  }
+
+  private static void rollback(Statement tx, Throwable original) {
+    try {
+      tx.execute("ROLLBACK");
+    } catch (SQLException failure) {
+      original.addSuppressed(failure);
     }
   }
 
