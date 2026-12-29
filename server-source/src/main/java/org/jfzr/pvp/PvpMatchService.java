@@ -416,6 +416,17 @@ public final class PvpMatchService {
     });
   }
 
+  public static void leaveRoom(P12WaveStateDao dao, int characterId) {
+    if (dao == null || characterId <= 0) {
+      return;
+    }
+    dao.runAtomic(true, conn -> {
+      ensureSchema(conn);
+      leaveActiveRoomAtomic(conn, characterId);
+      return null;
+    });
+  }
+
   public static void onDisconnect(P12WaveStateDao dao, int characterId) {
     if (dao == null || characterId <= 0) {
       return;
@@ -433,6 +444,10 @@ public final class PvpMatchService {
     if (!hasTable(conn, "pvp_room") || !hasTable(conn, "pvp_room_member")) {
       return;
     }
+    leaveActiveRoomAtomic(conn, characterId);
+  }
+
+  static void leaveActiveRoomAtomic(Connection conn, int characterId) throws SQLException {
     int roomSerial = PvpMatchStore.findActiveRoom(conn, characterId);
     if (roomSerial <= 0) {
       return;
@@ -445,7 +460,7 @@ public final class PvpMatchService {
     if ("PLAYING".equals(room.state())) {
       int opponentId = PvpMatchStore.findOpponentInRoom(conn, roomSerial, characterId);
       if (room.ranked() && opponentId > 0) {
-        recordResult(conn, roomSerial, room.ranked(), opponentId, characterId, false, now);
+        recordResult(conn, roomSerial, true, opponentId, characterId, false, now);
       } else {
         PvpMatchStore.markRoomSettled(conn, roomSerial, now);
       }

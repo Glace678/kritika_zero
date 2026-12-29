@@ -1,0 +1,219 @@
+// 【模块职责】独立回归测试：验证 OP_LEAVE_ROOM 与断线共享原子退房状态机。
+// 【上游入口与下游输出】使用 java.io.tmpdir 隔离 SQLite 验证排位判负、非排位关闭、房主移交与空房结算。
+// 【线程模型与不变量】单 JVM 串行断言状态转移、幂等性、非阻塞重排与队列隔离。
+// 【安全修改指南（供人类与轻量 AI 阅读）】变更 PvpMatchService.leaveRoom 或 OP_LEAVE_ROOM 后必须运行本测试。
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import org.jfzr.data.Database;
+import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketWriter;
+import org.jfzr.pvp.PvpMatchService;
+import org.jfzr.session.Session;
+
+public final class PvpLeaveRoomRegression {
+  private PvpLeaveRoomRegression() {}
+
+  public static void main(String[] args) throws Exception {
+    Path dir = Files.createTempDirectory("pvp-leave-room-test-");
+    Path dbPath = dir.resolve("pvp_leave_room.db");
+    try (Database db = new Database(dbPath.toString())) {
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      testRankedPlayingLeaveForfeitsAndUnblocks(dao);
+      testUnrankedPlayingLeaveSettlesWithoutRatingChange(dao);
+      testWaitingHostLeaveTransfersHost(dao);
+      testWaitingLastMemberLeaveSettlesRoom(dao);
+      testLeaveRoomDoesNotDeleteMatchQueue(dao);
+    } finally {
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(dir);
+    }
+    System.out.println("PASS: PvpLeaveRoomRegression (all 5 suites passed)");
+  }
+
+  private static void testRankedPlayingLeaveForfeitsAndUnblocks(P12WaveStateDao dao) throws Exception {
+    int leaver = 9101;
+    int opponent = 9102;
+    int room = PvpMatchService.createRoom(dao, leaver, "Leaver", "RankedArena", "1V1", "Arena01", 2, 3, true);
+    check(room > 0, "ranked room created");
+    check(PvpMatchService.joinRoom(dao, room, opponent, "Opponent", 2), "opponent joined ranked room");
+    check(Integer.valueOf(0).equals(send(dao, opponent, "Opponent", PvpMatchService.OP_READY, new byte[0])),
+        "opponent ready");
+    check(Integer.valueOf(0).equals(send(dao, leaver, "Leaver", PvpMatchService.OP_START_PVP, new byte[0])),
+        "ranked room started");
+    check("PLAYING".equals(queryStr(dao, "SELECT state FROM pvp_room WHERE room_serial=" + room)),
+        "ranked room is PLAYING");
+
+    Object res = send(dao, leaver, "Leaver", PvpMatchService.OP_LEAVE_ROOM, new byte[0]);
+    check(Integer.valueOf(0).equals(res), "leave room returns Result=0");
+    check("SETTLED".equals(queryStr(dao, "SELECT state FROM pvp_room WHERE room_serial=" + room)),
+        "ranked room settled on leave");
+    check(queryInt(dao, "SELECT COUNT(*) FROM pvp_match_history WHERE room_serial=" + room) == 1,
+        "exactly 1 match history row written");
+    check(queryInt(dao, "SELECT winner_id FROM pvp_match_history WHERE room_serial=" + room) == opponent,
+        "opponent awarded win");
+    check(queryInt(dao, "SELECT loser_id FROM pvp_match_history WHERE room_serial=" + room) == leaver,
+        "leaver recorded as loser");
+
+    int opponentRating = queryInt(dao, "SELECT rating FROM pvp_player_rating WHERE character_id=" + opponent);
+    int leaverRating = queryInt(dao, "SELECT rating FROM pvp_player_rating WHERE character_id=" + leaver);
+    check(opponentRating > 1500, "opponent rating increased: " + opponentRating);
+    check(leaverRating < 1500, "leaver rating decreased: " + leaverRating);
+
+    // Duplicate OP_LEAVE_ROOM must be idempotent without double deduction.
+    Object dupRes = send(dao, leaver, "Leaver", PvpMatchService.OP_LEAVE_ROOM, new byte[0]);
+    check(Integer.valueOf(0).equals(dupRes), "duplicate leave returns Result=0");
+    check(queryInt(dao, "SELECT COUNT(*) FROM pvp_match_history WHERE room_serial=" + room) == 1,
+        "duplicate leave did not add history row");
+    check(queryInt(dao, "SELECT rating FROM pvp_player_rating WHERE character_id=" + opponent) == opponentRating,
+        "duplicate leave did not change opponent rating");
+    check(queryInt(dao, "SELECT rating FROM pvp_player_rating WHERE character_id=" + leaver) == leaverRating,
+        "duplicate leave did not change leaver rating");
+
+    // Neither player is blocked by hasActiveRoomOtherThan.
+    var qOpp = PvpMatchService.enqueue(dao, opponent, "Opponent", "RANKED_1V1");
+    check("QUEUED".equals(qOpp.status()), "opponent not blocked from enqueueing: " + qOpp.status());
+    PvpMatchService.dequeue(dao, opponent);
+    var qLeaver = PvpMatchService.enqueue(dao, leaver, "Leaver", "RANKED_1V1");
+    check("QUEUED".equals(qLeaver.status()), "leaver not blocked from enqueueing: " + qLeaver.status());
+    PvpMatchService.dequeue(dao, leaver);
+  }
+
+  private static void testUnrankedPlayingLeaveSettlesWithoutRatingChange(P12WaveStateDao dao) throws Exception {
+    int host = 9201;
+    int guest = 9202;
+    int room = PvpMatchService.createRoom(dao, host, "UHost", "PracticeArena", "1V1", "Arena01", 2, 3, false);
+    check(room > 0, "unranked room created");
+    check(PvpMatchService.joinRoom(dao, room, guest, "UGuest", 2), "guest joined unranked room");
+    check(Integer.valueOf(0).equals(send(dao, guest, "UGuest", PvpMatchService.OP_READY, new byte[0])),
+        "guest ready");
+    check(Integer.valueOf(0).equals(send(dao, host, "UHost", PvpMatchService.OP_START_PVP, new byte[0])),
+        "unranked room started");
+
+    int hostBefore = queryInt(dao, "SELECT rating FROM pvp_player_rating WHERE character_id=" + host);
+    check(hostBefore == 1500, "host starts at 1500");
+
+    Object res = send(dao, guest, "UGuest", PvpMatchService.OP_LEAVE_ROOM, new byte[0]);
+    check(Integer.valueOf(0).equals(res), "unranked leave returns Result=0");
+    check("SETTLED".equals(queryStr(dao, "SELECT state FROM pvp_room WHERE room_serial=" + room)),
+        "unranked room settled");
+    check(queryInt(dao, "SELECT COUNT(*) FROM pvp_match_history WHERE room_serial=" + room) == 0,
+        "unranked leave wrote no match history");
+    check(queryInt(dao, "SELECT rating FROM pvp_player_rating WHERE character_id=" + host) == 1500,
+        "host rating unchanged");
+    check(queryInt(dao, "SELECT wins + losses + draws FROM pvp_player_rating WHERE character_id=" + host) == 0,
+        "host match count unchanged");
+    check(queryInt(dao, "SELECT COUNT(*) FROM pvp_player_rating WHERE character_id=" + guest) == 0,
+        "guest rating row not created or altered");
+  }
+
+  private static void testWaitingHostLeaveTransfersHost(P12WaveStateDao dao) throws Exception {
+    int host = 9301;
+    int memberA = 9302;
+    int memberB = 9303;
+    int memberC = 9304;
+    int room = PvpMatchService.createRoom(dao, host, "Host9301", "WaitTransfer", "PARTY", "Arena01", 4, 3, false);
+    check(room > 0, "waiting room created");
+    check(PvpMatchService.joinRoom(dao, room, memberA, "MemberA", 1), "memberA joined");
+    check(PvpMatchService.joinRoom(dao, room, memberB, "MemberB", 2), "memberB joined");
+    check(PvpMatchService.joinRoom(dao, room, memberC, "MemberC", 2), "memberC joined");
+
+    Object res = send(dao, host, "Host9301", PvpMatchService.OP_LEAVE_ROOM, new byte[0]);
+    check(Integer.valueOf(0).equals(res), "host leave returns Result=0");
+    check(queryInt(dao, "SELECT COUNT(*) FROM pvp_room_member WHERE room_serial=" + room
+        + " AND character_id=" + host) == 0, "old host removed from pvp_room_member");
+    check(queryInt(dao, "SELECT host_id FROM pvp_room WHERE room_serial=" + room) == memberA,
+        "host transferred to memberA");
+    check("WAITING".equals(queryStr(dao, "SELECT state FROM pvp_room WHERE room_serial=" + room)),
+        "room stays WAITING after host transfer");
+
+    // New host can kick memberB.
+    byte[] kickBody = writeWstr("MemberB");
+    Object kickRes = send(dao, memberA, "MemberA", PvpMatchService.OP_KICK, kickBody);
+    check("SUCCESS".equals(kickRes), "new host successfully kicked memberB: " + kickRes);
+    check(queryInt(dao, "SELECT COUNT(*) FROM pvp_room_member WHERE room_serial=" + room
+        + " AND character_id=" + memberB) == 0, "memberB removed by new host");
+
+    // New host can start match once remaining opposing member is ready.
+    check(Integer.valueOf(0).equals(send(dao, memberC, "MemberC", PvpMatchService.OP_READY, new byte[0])),
+        "memberC ready");
+    check(Integer.valueOf(0).equals(send(dao, memberA, "MemberA", PvpMatchService.OP_START_PVP, new byte[0])),
+        "new host started pvp");
+    check("PLAYING".equals(queryStr(dao, "SELECT state FROM pvp_room WHERE room_serial=" + room)),
+        "room transitioned to PLAYING by new host");
+  }
+
+  private static void testWaitingLastMemberLeaveSettlesRoom(P12WaveStateDao dao) throws Exception {
+    int solo = 9401;
+    int lateJoiner = 9402;
+    int room = PvpMatchService.createRoom(dao, solo, "Solo9401", "SoloWait", "1V1", "Arena01", 2, 3, false);
+    check(room > 0, "solo waiting room created");
+
+    Object res = send(dao, solo, "Solo9401", PvpMatchService.OP_LEAVE_ROOM, new byte[0]);
+    check(Integer.valueOf(0).equals(res), "solo leave returns Result=0");
+    check(queryInt(dao, "SELECT COUNT(*) FROM pvp_room_member WHERE room_serial=" + room
+        + " AND character_id=" + solo) == 0, "solo member removed");
+    check("SETTLED".equals(queryStr(dao, "SELECT state FROM pvp_room WHERE room_serial=" + room)),
+        "empty waiting room settled");
+
+    byte[] joinBody = new PacketWriter().u32(room).toByteArray();
+    Object joinRes = send(dao, lateJoiner, "Late9402", PvpMatchService.OP_JOIN_ROOM, joinBody);
+    check("FAIL".equals(joinRes), "joining settled room rejected: " + joinRes);
+  }
+
+  private static void testLeaveRoomDoesNotDeleteMatchQueue(P12WaveStateDao dao) throws Exception {
+    int queued = 9501;
+    var q = PvpMatchService.enqueue(dao, queued, "Q9501", "RANKED_1V1");
+    check("QUEUED".equals(q.status()), "9501 queued");
+    Object res = send(dao, queued, "Q9501", PvpMatchService.OP_LEAVE_ROOM, new byte[0]);
+    check(Integer.valueOf(0).equals(res), "leave room while queued returns Result=0");
+    check(queryInt(dao, "SELECT COUNT(*) FROM pvp_match_queue WHERE character_id=" + queued) == 1,
+        "leaveRoom did not remove queue entry");
+    PvpMatchService.dequeue(dao, queued);
+  }
+
+  private static Object send(P12WaveStateDao dao, int id, String account, int op, byte[] body) {
+    Session session = new Session("leave-test-" + id, null, null);
+    session.characterId(id);
+    session.account(account);
+    Map<String, Object> out = new LinkedHashMap<>();
+    PvpMatchService.handlePacket(dao, id, session, new Packet(op, body), out);
+    return out.get("Result");
+  }
+
+  private static byte[] writeWstr(String text) {
+    var w = new PacketWriter();
+    w.u16(text.length());
+    for (int i = 0; i < text.length(); i++) {
+      w.u16(text.charAt(i));
+    }
+    return w.toByteArray();
+  }
+
+  private static int queryInt(P12WaveStateDao dao, String sql) throws Exception {
+    try (Connection conn = dao.database().open();
+        PreparedStatement ps = conn.prepareStatement(sql);
+        ResultSet rs = ps.executeQuery()) {
+      return rs.next() ? rs.getInt(1) : -1;
+    }
+  }
+
+  private static String queryStr(P12WaveStateDao dao, String sql) throws Exception {
+    try (Connection conn = dao.database().open();
+        PreparedStatement ps = conn.prepareStatement(sql);
+        ResultSet rs = ps.executeQuery()) {
+      return rs.next() ? rs.getString(1) : "";
+    }
+  }
+
+  private static void check(boolean condition, String message) {
+    if (!condition) {
+      throw new AssertionError("FAIL: " + message);
+    }
+  }
+}

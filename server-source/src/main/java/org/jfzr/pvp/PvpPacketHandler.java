@@ -62,7 +62,7 @@ final class PvpPacketHandler {
       return true;
     }
     if (op == PvpMatchService.OP_LEAVE_ROOM) {
-      removeActiveRoomMember(dao, characterId);
+      PvpMatchService.leaveRoom(dao, characterId);
       overrides.put("Result", 0);
       return true;
     }
@@ -173,23 +173,6 @@ final class PvpPacketHandler {
       return;
     }
     overrides.put("Result", 0);
-  }
-
-  private static void removeActiveRoomMember(P12WaveStateDao dao, int characterId) {
-    dao.runAtomic(true, conn -> {
-      PvpMatchService.ensureSchema(conn);
-      int room = PvpMatchStore.findActiveRoom(conn, characterId);
-      if (room <= 0) {
-        return null;
-      }
-      try (PreparedStatement ps = conn.prepareStatement(
-          "DELETE FROM pvp_room_member WHERE room_serial=? AND character_id=?")) {
-        ps.setInt(1, room);
-        ps.setInt(2, characterId);
-        ps.executeUpdate();
-      }
-      return null;
-    });
   }
 
   private static boolean kickFromActiveRoom(P12WaveStateDao dao, int actorId, String targetName) {
