@@ -70,7 +70,15 @@ public final class CombatHandler {
 
   public static int onHitReport(
       Session clientSession, byte[] payload, BiConsumer<Integer, byte[]> emit) {
-    return state(clientSession).onHitReport(clientSession, payload, emit);
+    StageCombatState combat = state(clientSession);
+    long exBefore = combat.casts.exContactsTaken();
+    int appliedHits = combat.onHitReport(clientSession, payload, emit);
+    if (appliedHits > 0 && clientSession != null && clientSession.characterId() > 0) {
+      long exHits = Math.max(0L, combat.casts.exContactsTaken() - exBefore);
+      int nonExHits = (int) Math.max(0L, appliedHits - exHits);
+      combat.casts.recordAuthoritativeHits(clientSession.characterId(), nonExHits);
+    }
+    return appliedHits;
   }
 
   public static int onPlayerStatusDelta(

@@ -78,23 +78,31 @@ public final class CombatActionRouter {
       return;
     }
     double mpBefore = clientSession.combatPlayerMp();
+    double hpBefore = clientSession.combatPlayerHp();
     if (clientSession.stageRoom().combat().useSkill(
         clientSession, payload, game.ctx.nativeLaunches(), game.ctx.skillBlessings(),
         change -> game.ctx.sendPacket(clientSession, change))) {
       int skillHash = StageCombatState.readU32Static(payload, 0);
       double mpAfter = clientSession.combatPlayerMp();
+      double hpAfter = clientSession.combatPlayerHp();
       long spentMp = mpBefore > 0.0 && mpAfter >= 0.0 && mpBefore >= mpAfter
           ? Math.round(mpBefore - mpAfter) : 0L;
       long cooldownMs = resolveSkillCooldownMs(game.ctx, skillHash);
       org.jfzr.fairplay.FairPlayReportBridge.checkSkillCast(
           game.ctx.database(), clientSession, skillHash, cooldownMs, spentMp);
+      Map<String, Double> resourceSync;
+      if (hpBefore != hpAfter && Double.isFinite(hpAfter) && hpAfter >= 0.0) {
+        resourceSync = java.util.Map.of("Mp", mpAfter, "Hp", hpAfter);
+      } else {
+        resourceSync = java.util.Map.of("Mp", mpAfter);
+      }
       game.ctx.sendPacket(
           clientSession,
           new Packet(
               8730,
               org.jfzr.protocol.StatusBundleCodec.build(
                   clientSession.playerSerial(),
-                  java.util.Map.of("Mp", clientSession.combatPlayerMp()))));
+                  resourceSync)));
       if (game.ctx.authoredPractice() != null) {
         clientSession.stageRoom().scheduleAuthoredPractice(game.ctx.authoredPractice());
       }
@@ -243,14 +251,11 @@ public final class CombatActionRouter {
     org.jfzr.combat.CombatFeedbackSync.start(game.ctx, clientSession);
     byte[] payload = capProjectileHitBody(packet.body());
     int onHitReport =
-        clientSession
-            .stageRoom()
-            .combat()
-            .onHitReport(
-                clientSession,
-                payload,
-                (number, out) ->
-                    game.ctx.sendPacket(clientSession, new Packet(number, out)));
+        CombatHandler.onHitReport(
+            clientSession,
+            payload,
+            (number, out) ->
+                game.ctx.sendPacket(clientSession, new Packet(number, out)));
     org.jfzr.combat.CombatFeedbackSync.flush(game.ctx, clientSession);
     game.questSync.drainDeaths(clientSession);
     MonsterLootSync.drain(game.ctx, clientSession);

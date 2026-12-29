@@ -35,6 +35,9 @@ public final class ZenithCastBoundaryRegression {
   private static final String NORMAL = "2958005cefc78ece00000000000000000000286836";
   private static final String WARRIOR_SKILL = "WarriorSlash";
   private static final String GENERIC_SKILL = "GenericStrike";
+  private static final String EX_SKILL = "DoomDownSlash_EX";
+  private static final String BLOOD_SKILL = "BloodSacrifice";
+  private static final String BAD_HP_COST_SKILL = "InvalidNegativeHpCost";
   private static final String SKILL_LIST =
       "<allm><SkillList type='array'><item type='resource' value='/Database/Skill/Use.xml'/>"
           + "</SkillList></allm>";
@@ -47,6 +50,10 @@ public final class ZenithCastBoundaryRegression {
           <SkillIds value='WarriorSlash'/><AttackPowerRate value='100'/></item>
         <item type='Example::Projectile'><Id value='GenericStrikeHit'/>
           <SkillIds value='GenericStrike'/><AttackPowerRate value='100'/></item>
+        <item type='Example::Projectile'><Id value='DoomDownSlashExHit'/>
+          <SkillIds value='DoomDownSlash_EX'/><AttackPowerRate value='100'/></item>
+        <item type='Example::Projectile'><Id value='BloodSacrificeHit'/>
+          <SkillIds value='BloodSacrifice'/><AttackPowerRate value='100'/></item>
       </allm>
       """;
   private static final String SKILL_XML = """
@@ -68,6 +75,30 @@ public final class ZenithCastBoundaryRegression {
             <AttackNum value='1'/><MaxLevel value='3'/>
             <AttackPowerRate value='100'/><AttackPowerRatePerLevel value='10'/>
             <ConsumeMp value='10'/><Cooldown value='1.5'/>
+          </SkillDetailInfo>
+        </item>
+        <item>
+          <Id value='DoomDownSlash_EX'/><SkillType value='ACTIVE'/>
+          <SkillDetailInfo>
+            <AttackNum value='1'/><MaxLevel value='3'/>
+            <AttackPowerRate value='500'/><AttackPowerRatePerLevel value='50'/>
+            <ConsumeMp value='30'/><Cooldown value='5.0'/>
+          </SkillDetailInfo>
+        </item>
+        <item>
+          <Id value='BloodSacrifice'/><SkillType value='ACTIVE'/>
+          <SkillDetailInfo>
+            <AttackNum value='1'/><MaxLevel value='3'/>
+            <AttackPowerRate value='250'/><AttackPowerRatePerLevel value='25'/>
+            <ConsumeMp value='15'/><ConsumeHp value='100'/><Cooldown value='2.0'/>
+          </SkillDetailInfo>
+        </item>
+        <item>
+          <Id value='InvalidNegativeHpCost'/><SkillType value='ACTIVE'/>
+          <SkillDetailInfo>
+            <AttackNum value='1'/><MaxLevel value='3'/>
+            <AttackPowerRate value='100'/><AttackPowerRatePerLevel value='10'/>
+            <ConsumeMp value='10'/><ConsumeHp value='-5'/><Cooldown value='1.0'/>
           </SkillDetailInfo>
         </item>
       </Skills></allm>
@@ -373,9 +404,10 @@ public final class ZenithCastBoundaryRegression {
           + "(5, 1, 1, 30, '2026-01-01T00:00:00Z')");
       st.execute("INSERT INTO character_skill(character_id, skill_id, level) VALUES "
           + "(1, 'WarriorSlash', 2), (1, 'GenericStrike', 1),"
+          + "(1, 'DoomDownSlash_EX', 1), (1, 'BloodSacrifice', 1),"
           + "(2, 'WarriorSlash', 1), (2, 'GenericStrike', 1),"
           + "(3, 'WarriorSlash', 2),"
-          + "(4, 'WarriorSlash', 2),"
+          + "(4, 'WarriorSlash', 2), (4, 'DoomDownSlash_EX', 1),"
           + "(5, 'WarriorSlash', 1)");
     }
     return db;
@@ -454,6 +486,61 @@ public final class ZenithCastBoundaryRegression {
     FairPlayReportBridge.clear(promoted);
   }
 
+  private static void checkExGaugeAndNonMpCostGuards(
+      Database db, Path root, EmbeddedChannel channel) {
+    require("EX".equals(P6SkillTags.forSkill(EX_SKILL)), "DoomDownSlash_EX must have EX tag");
+    require(!SkillCast.load(root).containsKey(ItemHash.of(BAD_HP_COST_SKILL)),
+        "negative ConsumeHp skill must be omitted from catalog");
+
+    byte[] exBody = castBody(EX_SKILL);
+    byte[] bloodBody = castBody(BLOOD_SKILL);
+    long now = 3_000_000_000L;
+
+    Session exActor = makeSession(channel, 1, 500.0);
+    SkillCast exCast = new SkillCast();
+    require(!exCast.start(db, root, exActor, exBody, now), "EX skill at zero gauge must be rejected");
+    require(exActor.combatPlayerMp() == 500.0, "rejected EX cast must not debit MP");
+    require(exCast.take(now) == null, "rejected EX cast must not open contact window");
+
+    exCast.recordAuthoritativeHits(exActor.characterId(), 9);
+    require(exCast.exGauge(exActor.characterId()) == 90.0, "9 hits should charge 90 EX gauge");
+    require(!exCast.start(db, root, exActor, exBody, now), "EX skill below threshold must be rejected");
+    require(exActor.combatPlayerMp() == 500.0, "insufficient EX cast must not debit MP");
+
+    exCast.recordAuthoritativeHits(exActor.characterId(), 1);
+    require(exCast.exGauge(exActor.characterId()) == 100.0, "10 hits should reach EX threshold");
+    require(exCast.start(db, root, exActor, exBody, now), "EX skill at full gauge must succeed");
+    require(exActor.combatPlayerMp() == 470.0, "accepted EX cast must debit MP");
+    require(exCast.exGauge(exActor.characterId()) == 0.0, "accepted EX cast must debit EX gauge");
+    require(exCast.take(now) != null, "accepted EX cast must open contact window");
+    require(exCast.exContactsTaken() == 1L, "taking EX contact must increment exContactsTaken");
+
+    long afterCooldown = now + 6_000_000_000L;
+    require(!exCast.start(db, root, exActor, exBody, afterCooldown),
+        "second EX cast after cooldown without recharged gauge must be rejected");
+    require(exActor.combatPlayerMp() == 470.0, "rejected second EX cast must not debit MP");
+
+    exCast.chargeExGauge(exActor.characterId(), SkillCast.DEFAULT_EX_GAUGE_COST);
+    Session otherCharacter = makeSession(channel, 4, 500.0);
+    require(!exCast.start(db, root, otherCharacter, exBody, afterCooldown),
+        "switching character must isolate EX gauge");
+    require(exCast.exGauge(otherCharacter.characterId()) == 0.0, "new character starts at zero EX gauge");
+
+    Session lowHp = makeSession(channel, 1, 100.0);
+    SkillCast hpCast = new SkillCast();
+    require(!hpCast.start(db, root, lowHp, bloodBody, now),
+        "ConsumeHp skill leaving HP below safety floor must be rejected");
+    require(lowHp.combatPlayerHp() == 100.0 && lowHp.combatPlayerMp() == 500.0,
+        "rejected ConsumeHp cast must not debit HP or MP");
+
+    Session sufficientHp = makeSession(channel, 1, 300.0);
+    SkillCast okHpCast = new SkillCast();
+    require(okHpCast.start(db, root, sufficientHp, bloodBody, now),
+        "ConsumeHp skill with sufficient HP must succeed");
+    require(sufficientHp.combatPlayerHp() == 200.0, "accepted ConsumeHp cast must debit HP");
+    require(sufficientHp.combatPlayerMp() == 485.0, "accepted ConsumeHp cast must debit MP");
+  }
+
   private static void checkCastGuards() throws Exception {
     Path scratch = Files.createTempDirectory("zenith-cast-boundary-");
     EmbeddedChannel channel = new EmbeddedChannel();
@@ -462,6 +549,7 @@ public final class ZenithCastBoundaryRegression {
       Database db = seedCastDatabase(scratch);
       checkHpGuards(db, root, channel);
       checkClassLevelAndCooldownGuards(db, root, channel);
+      checkExGaugeAndNonMpCostGuards(db, root, channel);
     } finally {
       channel.finishAndReleaseAll();
     }
