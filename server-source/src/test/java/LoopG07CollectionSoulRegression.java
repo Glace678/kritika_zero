@@ -107,6 +107,7 @@ public final class LoopG07CollectionSoulRegression {
         testCardCollectionAndDeck(db, resRoot.toString());
         testEquipmentCollectionsAndMilestones(db, resRoot.toString());
         testPassiveCacheAndInvalidation(db, resRoot.toString());
+        testSoulSlotBackfillEnhanceAndSynthesis(db, resRoot.toString());
         testSoulInventoryCapacitySlotsAndRollback(db, resRoot.toString());
       }
       testFallbackCrestSyncValidationAndAppearanceBounds(tmpDir);
@@ -630,5 +631,115 @@ public final class LoopG07CollectionSoulRegression {
       check(scalar(db, "SELECT kind FROM p9_selection WHERE owner=101") == 0,
           "0xE9F1 persisted valid slot 0");
     }
+  }
+
+  private static void testSoulSlotBackfillEnhanceAndSynthesis(Database db, String root)
+      throws Exception {
+    execSql(db, "INSERT INTO game_character VALUES (103,1,'HeroC',60,50000),(104,2,'HeroD',60,50000)");
+    execSql(
+        db,
+        "INSERT INTO character_inventory(character_id,item_id,stack_count,slot_index,tab)"
+            + " VALUES (103,'Item_Soul_Fire',10,22,1)");
+    execSql(db, "INSERT INTO p9_goods(owner,item,n) VALUES (103,'P9_Essence',20)");
+    execSql(
+        db,
+        "INSERT INTO p9_souls(owner,kind,identified,equipped,lvl) VALUES (103,'Soul_Fire',0,0,0)");
+    long legacyOid = scalar(db, "SELECT oid FROM p9_souls WHERE owner=103");
+
+    // Read-only listSlots projects historical soul without creating p9_soul_slot table
+    Map<Integer, Long> projected = Phase9WireSoulInventory.listSlots(db, 103L);
+    check(projected.size() == 1 && Long.valueOf(legacyOid).equals(projected.get(0)),
+        "read-only listSlots projects legacy soul to slot 0");
+    check(scalar(db, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='p9_soul_slot'")
+            == 0,
+        "read-only listSlots must not create p9_soul_slot");
+
+    // 0x4496 open stones creates p9_soul_slot and backfills legacy soul + assigns new souls
+    var clock = Clock.fixed(Instant.ofEpochSecond(1_720_000_000L), ZoneOffset.UTC);
+    var game = new Phase9Endgame(db, 103L, root, clock);
+    Packet opened = Phase9GameplayRouter.dispatch(game, wirePacket(0x4496, 22, 2), null, 1, 10L);
+    check(opened.body()[0] == 0, "0x4496 open 2 soul stones");
+    check(scalar(db, "SELECT count(*) FROM p9_souls WHERE owner=103") == 3
+            && scalar(db, "SELECT count(*) FROM p9_soul_slot WHERE owner=103") == 3
+            && Phase9WireSoulInventory.listSlots(db, 103L).size() == 3,
+        "0x4496 backfills legacy soul and syncs all 3 slots");
+
+    // Untracked soul backfilled before storeSoulAtSlot checks target slot occupancy
+    execSql(
+        db,
+        "INSERT INTO p9_souls(owner,kind,identified,equipped,lvl) VALUES (103,'Soul_Fire',0,0,0)");
+    rejects(() -> Phase9WireSoulInventory.storeSoulAtSlot(db, 103L, "Soul_Fire", 0, false, 3),
+        "storeSoulAtSlot must backfill untracked soul before checking slot 3");
+    long storedOid = Phase9WireSoulInventory.storeSoulAtSlot(db, 103L, "Soul_Fire", 0, false, 5);
+    Map<Integer, Long> syncedSlots = Phase9WireSoulInventory.listSlots(db, 103L);
+    check(scalar(db, "SELECT count(*) FROM p9_souls WHERE owner=103") == 5
+            && scalar(db, "SELECT count(*) FROM p9_soul_slot WHERE owner=103") == 5
+            && Long.valueOf(storedOid).equals(syncedSlots.get(5)),
+        "storeSoulAtSlot keeps p9_souls and p9_soul_slot 1:1");
+
+    // 0x0BA8 rejects unidentified soul and rolls back P9_Essence
+    long essenceBefore = scalar(db, "SELECT n FROM p9_goods WHERE owner=103 AND item='P9_Essence'");
+    Packet failEnhance =
+        Phase9GameplayRouter.dispatch(game, wirePacket(0x0BA8, legacyOid), null, 1, 11L);
+    check(failEnhance.body()[0] == 1, "0x0BA8 rejects unidentified soul");
+    check(scalar(db, "SELECT lvl FROM p9_souls WHERE oid=" + legacyOid) == 0
+            && scalar(db, "SELECT n FROM p9_goods WHERE owner=103 AND item='P9_Essence'")
+                == essenceBefore,
+        "unidentified 0x0BA8 leaves level unchanged and rolls back essence");
+
+    // Identify then enhance succeeds
+    Packet identified =
+        Phase9GameplayRouter.dispatch(game, wirePacket(0x632F, List.of(legacyOid), 0), null, 1, 12L);
+    check(identified.body()[0] == 0, "0x632F identify soul");
+    Packet okEnhance =
+        Phase9GameplayRouter.dispatch(game, wirePacket(0x0BA8, legacyOid), null, 1, 13L);
+    check(okEnhance.body()[0] == 0
+            && scalar(db, "SELECT lvl FROM p9_souls WHERE oid=" + legacyOid) == 1
+            && scalar(db, "SELECT n FROM p9_goods WHERE owner=103 AND item='P9_Essence'")
+                == essenceBefore - 1,
+        "identified 0x0BA8 increments level and deducts 1 essence");
+
+    // 0x24FC synthesis of 3 identified lvl=5 souls preserves lvl=5 and identified=1
+    long hi1 = Phase9WireSoulInventory.storeSoulAtSlot(db, 103L, "Soul_Ice", 5, true, 10);
+    long hi2 = Phase9WireSoulInventory.storeSoulAtSlot(db, 103L, "Soul_Ice", 5, true, 11);
+    long hi3 = Phase9WireSoulInventory.storeSoulAtSlot(db, 103L, "Soul_Ice", 5, true, 12);
+    Packet synthHigh =
+        Phase9GameplayRouter.dispatch(
+            game, wirePacket(0x24FC, Map.of(1, List.of(hi1, hi2, hi3))), null, 1, 14L);
+    check(synthHigh.body()[0] == 0, "0x24FC high-level identified synthesis succeeds");
+    long synthHighOid = scalar(db, "SELECT max(oid) FROM p9_souls WHERE owner=103 AND kind='Soul_Ice'");
+    check(scalar(db, "SELECT lvl FROM p9_souls WHERE oid=" + synthHighOid) == 5
+            && scalar(db, "SELECT identified FROM p9_souls WHERE oid=" + synthHighOid) == 1
+            && scalar(db, "SELECT count(*) FROM p9_souls WHERE owner=103")
+                == scalar(db, "SELECT count(*) FROM p9_soul_slot WHERE owner=103"),
+        "0x24FC preserves lvl=5 and identified=1 for 3 identified lvl=5 souls");
+
+    // 0x24FC synthesis of 3 unidentified lvl=0 souls remains compatible (lvl=1, identified=0)
+    long lo1 = Phase9WireSoulInventory.storeSoulAtSlot(db, 103L, "Soul_Ice", 0, false, 13);
+    long lo2 = Phase9WireSoulInventory.storeSoulAtSlot(db, 103L, "Soul_Ice", 0, false, 14);
+    long lo3 = Phase9WireSoulInventory.storeSoulAtSlot(db, 103L, "Soul_Ice", 0, false, 15);
+    Packet synthLow =
+        Phase9GameplayRouter.dispatch(
+            game, wirePacket(0x24FC, Map.of(1, List.of(lo1, lo2, lo3))), null, 1, 15L);
+    check(synthLow.body()[0] == 0, "0x24FC unidentified lvl=0 synthesis succeeds");
+    long synthLowOid = scalar(db, "SELECT max(oid) FROM p9_souls WHERE owner=103 AND kind='Soul_Ice'");
+    check(synthLowOid > synthHighOid
+            && scalar(db, "SELECT lvl FROM p9_souls WHERE oid=" + synthLowOid) == 1
+            && scalar(db, "SELECT identified FROM p9_souls WHERE oid=" + synthLowOid) == 0,
+        "0x24FC keeps lvl=1 identified=0 compatibility for 3 unidentified lvl=0 souls");
+
+    // 256 historical untracked souls: read-only projection returns 256, 257th write rejected
+    for (int i = 0; i < Phase9WireSoulInventory.MAX_SOUL_CAPACITY; i++) {
+      execSql(
+          db,
+          "INSERT INTO p9_souls(owner,kind,identified,equipped,lvl) VALUES (104,'Soul_Fire',0,0,0)");
+    }
+    check(Phase9WireSoulInventory.listSlots(db, 104L).size() == 256
+            && scalar(db, "SELECT count(*) FROM p9_soul_slot WHERE owner=104") == 0,
+        "read-only listSlots projects 256 untracked souls without writing");
+    rejects(() -> Phase9WireSoulInventory.storeSoulAtSlot(db, 104L, "Soul_Fire", 0, false, 0),
+        "257th soul rejected after backfilling 256 historical souls");
+    check(scalar(db, "SELECT count(*) FROM p9_souls WHERE owner=104") == 256,
+        "historical soul count remains 256 after capacity rejection");
   }
 }

@@ -12,11 +12,13 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 import org.jfzr.data.Database;
 
 public final class SoulInventorySlotSupport {
@@ -45,11 +47,35 @@ public final class SoulInventorySlotSupport {
     }
   }
 
-  static void assignFirstFreeSlotIfTracked(Connection connection, long owner, long oid)
-      throws SQLException {
-    if (!CardDeckSupport.tableExists(connection, "p9_soul_slot")) {
+  static void syncMissingSlotsInTxn(Connection connection, long owner) throws SQLException {
+    ensureSlotSchema(connection);
+    List<Long> missing = findUntrackedSoulOids(connection, owner);
+    if (missing.isEmpty()) {
       return;
     }
+    Set<Integer> used = readUsedSlots(connection, owner);
+    int nextSlot = 0;
+    for (long oid : missing) {
+      while (nextSlot < MAX_SOUL_CAPACITY && used.contains(nextSlot)) {
+        nextSlot++;
+      }
+      require(nextSlot < MAX_SOUL_CAPACITY);
+      require(
+          exec(
+                  connection,
+                  "INSERT INTO p9_soul_slot(owner,slot_index,oid) VALUES(?,?,?)",
+                  owner,
+                  nextSlot,
+                  oid)
+              == 1);
+      used.add(nextSlot);
+      nextSlot++;
+    }
+  }
+
+  static void assignFirstFreeSlotIfTracked(Connection connection, long owner, long oid)
+      throws SQLException {
+    ensureSlotSchema(connection);
     int slot = findFirstFreeSlot(connection, owner);
     require(slot >= 0 && slot < MAX_SOUL_CAPACITY);
     require(
@@ -71,6 +97,7 @@ public final class SoulInventorySlotSupport {
     try (Connection connection = db.open();
         WriteTxn tx = new WriteTxn(connection)) {
       ensureSlotSchema(connection);
+      syncMissingSlotsInTxn(connection, owner);
       require(one(connection, "SELECT count(*) FROM SoulInfo WHERE Id=?", kind) > 0);
       require(
           one(connection, "SELECT count(*) FROM p9_souls WHERE owner=?", owner)
@@ -112,6 +139,7 @@ public final class SoulInventorySlotSupport {
     try (Connection connection = db.open();
         WriteTxn tx = new WriteTxn(connection)) {
       ensureSlotSchema(connection);
+      syncMissingSlotsInTxn(connection, owner);
       long sourceOid = readSlotOid(connection, owner, fromSlot);
       require(sourceOid > 0);
       require(
@@ -208,6 +236,8 @@ public final class SoulInventorySlotSupport {
     }
     try (Connection connection = db.open();
         WriteTxn tx = new WriteTxn(connection)) {
+      ensureSlotSchema(connection);
+      syncMissingSlotsInTxn(connection, owner);
       for (long oid : oids) {
         require(
             exec(
@@ -234,22 +264,99 @@ public final class SoulInventorySlotSupport {
       return Map.of();
     }
     try (Connection connection = db.open()) {
-      if (!CardDeckSupport.tableExists(connection, "p9_soul_slot")) {
-        return Map.of();
+      Map<Integer, Long> out = new TreeMap<>();
+      Set<Long> trackedOids = new HashSet<>();
+      if (CardDeckSupport.tableExists(connection, "p9_soul_slot")) {
+        loadTrackedSlots(connection, owner, out, trackedOids);
       }
-      Map<Integer, Long> out = new LinkedHashMap<>();
-      try (PreparedStatement ps =
-          connection.prepareStatement(
-              "SELECT slot_index, oid FROM p9_soul_slot WHERE owner=? ORDER BY slot_index")) {
-        ps.setLong(1, owner);
-        try (ResultSet rs = ps.executeQuery()) {
-          while (rs.next()) {
-            out.put(rs.getInt(1), rs.getLong(2));
-          }
+      if (CardDeckSupport.tableExists(connection, "p9_souls")) {
+        projectUntrackedSouls(connection, owner, out, trackedOids);
+      }
+      return Collections.unmodifiableMap(out);
+    }
+  }
+
+  private static void loadTrackedSlots(
+      Connection connection, long owner, Map<Integer, Long> out, Set<Long> trackedOids)
+      throws SQLException {
+    try (PreparedStatement ps =
+        connection.prepareStatement(
+            "SELECT slot_index, oid FROM p9_soul_slot WHERE owner=? ORDER BY slot_index")) {
+      ps.setLong(1, owner);
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          int slot = rs.getInt(1);
+          long oid = rs.getLong(2);
+          out.put(slot, oid);
+          trackedOids.add(oid);
         }
       }
-      return Map.copyOf(out);
     }
+  }
+
+  private static void projectUntrackedSouls(
+      Connection connection, long owner, Map<Integer, Long> out, Set<Long> trackedOids)
+      throws SQLException {
+    int nextSlot = 0;
+    for (long oid : readSoulOids(connection, owner)) {
+      if (trackedOids.contains(oid)) {
+        continue;
+      }
+      while (nextSlot < MAX_SOUL_CAPACITY && out.containsKey(nextSlot)) {
+        nextSlot++;
+      }
+      if (nextSlot >= MAX_SOUL_CAPACITY) {
+        return;
+      }
+      out.put(nextSlot, oid);
+      nextSlot++;
+    }
+  }
+
+  private static List<Long> readSoulOids(Connection connection, long owner) throws SQLException {
+    List<Long> oids = new ArrayList<>();
+    try (PreparedStatement ps =
+        connection.prepareStatement("SELECT oid FROM p9_souls WHERE owner=? ORDER BY oid ASC")) {
+      ps.setLong(1, owner);
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          oids.add(rs.getLong(1));
+        }
+      }
+    }
+    return oids;
+  }
+
+  private static List<Long> findUntrackedSoulOids(Connection connection, long owner)
+      throws SQLException {
+    List<Long> oids = new ArrayList<>();
+    try (PreparedStatement ps =
+        connection.prepareStatement(
+            "SELECT s.oid FROM p9_souls s LEFT JOIN p9_soul_slot sl"
+                + " ON sl.owner=s.owner AND sl.oid=s.oid"
+                + " WHERE s.owner=? AND sl.oid IS NULL ORDER BY s.oid ASC")) {
+      ps.setLong(1, owner);
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          oids.add(rs.getLong(1));
+        }
+      }
+    }
+    return oids;
+  }
+
+  private static Set<Integer> readUsedSlots(Connection connection, long owner) throws SQLException {
+    Set<Integer> used = new HashSet<>();
+    try (PreparedStatement ps =
+        connection.prepareStatement("SELECT slot_index FROM p9_soul_slot WHERE owner=?")) {
+      ps.setLong(1, owner);
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          used.add(rs.getInt(1));
+        }
+      }
+    }
+    return used;
   }
 
   private static long readSlotOid(Connection connection, long owner, int slot) throws SQLException {
@@ -265,16 +372,7 @@ public final class SoulInventorySlotSupport {
   }
 
   private static int findFirstFreeSlot(Connection connection, long owner) throws SQLException {
-    Set<Integer> used = new HashSet<>();
-    try (PreparedStatement ps =
-        connection.prepareStatement("SELECT slot_index FROM p9_soul_slot WHERE owner=?")) {
-      ps.setLong(1, owner);
-      try (ResultSet rs = ps.executeQuery()) {
-        while (rs.next()) {
-          used.add(rs.getInt(1));
-        }
-      }
-    }
+    Set<Integer> used = readUsedSlots(connection, owner);
     for (int slot = 0; slot < MAX_SOUL_CAPACITY; slot++) {
       if (!used.contains(slot)) {
         return slot;
