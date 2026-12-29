@@ -171,10 +171,13 @@ public final class PhaseDProgressionRegression {
     var protectedFail = EnhanceSync.applyWithRunes(
         db, 1, 0, 0, 4, "Event_Bind_EnhanceStone", Map.of(6, 1), true, new FixedRng(9999), List.of());
     check(!protectedFail.attempt().improved() && protectedFail.protectedApplied()
-        && !protectedFail.downgraded() && protectedFail.attempt().level() == 11,
-        "protection scroll must prevent downgrade on +11 failure");
-    check(EnhanceSync.failureNotice(protectedFail.attempt(), protectedFail.downgraded())
-        .contains("装备和原等级保留"), "protected failure must report that the level was kept");
+        && !protectedFail.downgraded() && protectedFail.attempt().level() == 11
+        && protectedFail.attempt().forecast() != null,
+        "protection scroll must prevent downgrade on +11 failure and emit PRD forecast");
+    String protectedNotice = EnhanceSync.failureNotice(protectedFail.attempt(), protectedFail.downgraded());
+    check(protectedNotice.contains("装备和原等级保留") && protectedNotice.contains("匠神充能"),
+        "protected failure must report kept level and pity charge");
+    RuneUpgradeWritingRegression.checkLedgerRollback(db);
     var runeRes = EnhanceSync.applyWithRunes(
         db, 1, 0, 0, 4, "Event_Bind_EnhanceStone", Map.of(5, 1), false, new FixedRng(0), List.of());
     check(runeRes.bonusBps() == 2500 && runeRes.attempt().improved() && runeRes.attempt().level() == 12,
@@ -182,8 +185,12 @@ public final class PhaseDProgressionRegression {
     check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=15") == 1, "gold rune consumed");
     var unprotFail = EnhanceSync.applyWithRunes(
         db, 1, 0, 0, 4, "Event_Bind_EnhanceStone", Map.of(5, 1), false, new FixedRng(9999), List.of());
-    check(unprotFail.downgraded() && unprotFail.attempt().level() == 11,
-        "unprotected +12 failure downgrades to +11");
+    check(unprotFail.downgraded() && unprotFail.attempt().level() == 11
+        && unprotFail.attempt().forecast() == null,
+        "unprotected +12 failure downgrades to +11 without kept-level forecast");
+    check(queryLong(db, "SELECT misses FROM solo_enhance_blessing WHERE instance_id=10") == 0
+        && queryLong(db, "SELECT misses FROM economy_enhance_pity WHERE instance_id=10 AND level=11") == 0,
+        "downgrade must reset both pity tables to (level=11, misses=0)");
     String notice = EnhanceSync.failureNotice(unprotFail.attempt(), unprotFail.downgraded());
     long savedLevel = queryLong(db, "SELECT enhance_level FROM character_inventory WHERE id="
         + unprotFail.attempt().item());
@@ -198,6 +205,173 @@ public final class PhaseDProgressionRegression {
     FixedRng(int value) { this.value = value; }
     @Override public long nextLong() { return value; }
     @Override public int nextInt(int bound) { return Math.min(value, bound - 1); }
+    @Override public double nextDouble() { return Math.min(value, 9999) / 10000.0; }
+  }
+
+  private static void testAlternatingEnhanceAndLedger(Path tempDir) throws Exception {
+    Path altPath = tempDir.resolve("alt-enhance-ledger.db");
+    Database altDb = new Database(altPath.toString(),
+        org.jfzr.balance.SoloBalance.from(new java.util.Properties()));
+    try {
+      seedAlternatingSchema(altDb);
+      var normalFailSvc = new org.jfzr.balance.EnhanceService(altDb, new FixedRng(9999));
+      var n1 = normalFailSvc.apply(1, 0, 0, 4, org.jfzr.balance.EnhanceService.MATERIAL);
+      check(!n1.improved() && n1.level() == 11 && n1.losses() == 1, "first normal +11 fail");
+      var r1 = EnhanceSync.applyWithRunes(
+          altDb, 1, 0, 0, 4, org.jfzr.balance.EnhanceService.MATERIAL,
+          Map.of(6, 1), true, new FixedRng(9999), List.of());
+      check(!r1.attempt().improved() && !r1.downgraded() && r1.attempt().level() == 11
+          && r1.attempt().losses() == 2 && r1.attempt().forecast() != null,
+          "protected rune +11 fail advances pity to 2");
+      check(queryLong(altDb, "SELECT misses FROM solo_enhance_blessing WHERE instance_id=10") == 2
+          && queryLong(altDb, "SELECT misses FROM economy_enhance_pity WHERE instance_id=10 AND level=11") == 2,
+          "both pity tables stay at 2 after normal -> rune fail");
+      var n2 = normalFailSvc.apply(1, 0, 0, 4, org.jfzr.balance.EnhanceService.MATERIAL);
+      check(!n2.improved() && n2.level() == 11 && n2.losses() == 3,
+          "subsequent normal enhance does not lock and advances pity to 3");
+
+      // Upgrade to +12, fail once normally, then unprotected rune fail downgrades to +11 and resets both tables.
+      var up = EnhanceSync.applyWithRunes(
+          altDb, 1, 0, 0, 4, org.jfzr.balance.EnhanceService.MATERIAL,
+          Map.of(5, 1), false, new FixedRng(0), List.of());
+      check(up.attempt().improved() && up.attempt().level() == 12, "rune upgrade to +12");
+      var n12 = normalFailSvc.apply(1, 0, 0, 4, org.jfzr.balance.EnhanceService.MATERIAL);
+      check(!n12.improved() && n12.level() == 12 && n12.losses() == 1, "normal +12 fail");
+      var down = EnhanceSync.applyWithRunes(
+          altDb, 1, 0, 0, 4, org.jfzr.balance.EnhanceService.MATERIAL,
+          Map.of(5, 1), false, new FixedRng(9999), List.of());
+      check(down.downgraded() && down.attempt().level() == 11 && down.attempt().losses() == 0,
+          "unprotected +12 rune fail downgrades to +11");
+      check(queryLong(altDb, "SELECT misses FROM solo_enhance_blessing WHERE instance_id=10") == 0
+          && queryLong(altDb, "SELECT misses FROM economy_enhance_pity WHERE instance_id=10 AND level=11") == 0,
+          "both pity tables reset to (11,0) on downgrade");
+      var afterDown = normalFailSvc.apply(1, 0, 0, 4, org.jfzr.balance.EnhanceService.MATERIAL);
+      check(!afterDown.improved() && afterDown.level() == 11 && afterDown.losses() == 1,
+          "normal enhance succeeds immediately after downgrade");
+
+      // High-pity (>10 failures) at +14 alternating normal and protected rune enhancements.
+      exec(altDb, "UPDATE character_inventory SET enhance_level=14 WHERE id=10");
+      exec(altDb, "UPDATE solo_enhance_blessing SET misses=0 WHERE instance_id=10");
+      exec(altDb, "UPDATE economy_enhance_pity SET level=14, misses=0 WHERE instance_id=10");
+      for (int i = 1; i <= 10; i++) {
+        var step = normalFailSvc.apply(1, 0, 0, 4, org.jfzr.balance.EnhanceService.MATERIAL);
+        check(!step.improved() && step.losses() == i, "normal +14 fail #" + i);
+      }
+      var r11 = EnhanceSync.applyWithRunes(
+          altDb, 1, 0, 0, 4, org.jfzr.balance.EnhanceService.MATERIAL,
+          Map.of(6, 1), true, new FixedRng(9999), List.of());
+      check(!r11.attempt().improved() && r11.attempt().losses() == 11 && r11.attempt().forecast() != null,
+          "protected rune +14 fail #11 exceeds legacy cap of 10");
+      check(queryLong(altDb, "SELECT misses FROM solo_enhance_blessing WHERE instance_id=10") == 10
+          && queryLong(altDb, "SELECT misses FROM economy_enhance_pity WHERE instance_id=10 AND level=14") == 11,
+          "legacy table caps at 10 while economy_enhance_pity records 11");
+      var n14 = normalFailSvc.apply(1, 0, 0, 4, org.jfzr.balance.EnhanceService.MATERIAL);
+      check(!n14.improved() && n14.losses() == 12, "normal +14 fail #12 seamlessly continues");
+
+      verifyAlternatingLedgerAudit(altDb);
+      verifyDuplicateUidRejected(altDb);
+    } finally {
+      altDb.close();
+      Files.deleteIfExists(altPath);
+    }
+    testRuneLegacyFallback(tempDir);
+    System.out.println("PASS alternating normal/rune enhance, downgrade reset, >10 pity, ledger conservation, legacy fallback");
+  }
+
+  private static void seedAlternatingSchema(Database db) throws Exception {
+    exec(db, "CREATE TABLE game_character(id INTEGER PRIMARY KEY, gold INTEGER NOT NULL)");
+    exec(db, "CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT, EquipInfo_EquipPart TEXT, EnhanceInfo_Enable TEXT, ItemLevel TEXT)");
+    exec(db, "CREATE TABLE character_inventory(id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INT, slot_key INT, slot_index INT, item_serial INT, item_serial_hi INT, item_id TEXT, item_row_id INT, stack_count INT, equipped INT, tab INT, enhance_level INT DEFAULT 0)");
+    exec(db, "CREATE TABLE solo_enhance_blessing(instance_id INT PRIMARY KEY, character_id INT, misses INT)");
+    exec(db, "INSERT INTO game_character VALUES(1, 5000000), (2, 1000)");
+    exec(db, "INSERT INTO ItemInfo VALUES"
+        + "(1,'Sword_Test','MAIN_WEAPON','true','40'),"
+        + "(5,'Event_Bind_EnhanceStone','','','18'),"
+        + "(6,'Event_Bind_GoldRune','','','49'),"
+        + "(7,'Event_Bind_ProtectScroll','','','40')");
+    exec(db, "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,stack_count,equipped,tab,enhance_level) VALUES"
+        + "(10,1,0,0,7001,0,'Sword_Test',1,1,0,0,11),"
+        + "(14,1,4,4,7005,0,'Event_Bind_EnhanceStone',5,50,0,1,0),"
+        + "(15,1,5,5,7006,0,'Event_Bind_GoldRune',6,5,0,1,0),"
+        + "(16,1,6,6,7007,0,'Event_Bind_ProtectScroll',7,5,0,1,0)");
+  }
+
+  private static void verifyAlternatingLedgerAudit(Database db) throws Exception {
+    check(queryLong(db, """
+        SELECT COUNT(*) FROM (
+          SELECT tx_id,pair_no FROM economy_double_entry_journal GROUP BY tx_id,pair_no
+          HAVING COUNT(*)<>2 OR SUM(delta_amount)<>0 OR SUM(side)<>0
+        )
+        """) == 0, "all double-entry pairs balanced");
+    long actualGold = queryLong(db, "SELECT gold FROM game_character WHERE id=1");
+    long ledgerGold = queryLong(db, """
+        SELECT balance_after FROM economy_double_entry_journal
+        WHERE asset_type='GOLD' AND side=-1 ORDER BY tx_id DESC, pair_no DESC LIMIT 1
+        """);
+    check(actualGold == ledgerGold, "GOLD balance_after matches game_character.gold");
+    long actualStones = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=14");
+    long ledgerStones = queryLong(db, """
+        SELECT balance_after FROM economy_double_entry_journal
+        WHERE asset_type='ITEM:Event_Bind_EnhanceStone' AND side=-1 ORDER BY tx_id DESC, pair_no DESC LIMIT 1
+        """);
+    check(actualStones == ledgerStones, "enhance stone balance_after matches stack_count");
+    long actualRunes = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=15");
+    long ledgerRunes = queryLong(db, """
+        SELECT balance_after FROM economy_double_entry_journal
+        WHERE asset_type='ITEM:Event_Bind_GoldRune' AND side=-1 ORDER BY tx_id DESC, pair_no DESC LIMIT 1
+        """);
+    check(actualRunes == ledgerRunes, "gold rune balance_after matches stack_count");
+    long actualProt = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=16");
+    long ledgerProt = queryLong(db, """
+        SELECT balance_after FROM economy_double_entry_journal
+        WHERE asset_type='ITEM:Event_Bind_ProtectScroll' AND side=-1 ORDER BY tx_id DESC, pair_no DESC LIMIT 1
+        """);
+    check(actualProt == ledgerProt, "protect scroll balance_after matches stack_count");
+  }
+
+  private static void verifyDuplicateUidRejected(Database db) throws Exception {
+    long goldBefore = queryLong(db, "SELECT gold FROM game_character WHERE id=1");
+    long journalBefore = queryLong(db, "SELECT COUNT(*) FROM economy_double_entry_journal");
+    exec(db, "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,stack_count,equipped,tab,enhance_level) "
+        + "VALUES(99,2,0,0,7006,0,'Event_Bind_GoldRune',6,1,0,1,0)");
+    boolean rejected = false;
+    try {
+      EnhanceSync.applyWithRunes(
+          db, 1, 0, 0, 4, org.jfzr.balance.EnhanceService.MATERIAL,
+          Map.of(5, 1), false, new FixedRng(0), List.of());
+    } catch (IllegalArgumentException expected) {
+      rejected = expected.getCause() instanceof P12WaveStateDao.BusinessRejectionException;
+    } finally {
+      exec(db, "DELETE FROM character_inventory WHERE id=99");
+    }
+    check(rejected
+        && queryLong(db, "SELECT gold FROM game_character WHERE id=1") == goldBefore
+        && queryLong(db, "SELECT COUNT(*) FROM economy_double_entry_journal") == journalBefore,
+        "BusinessRejectionException must map to IllegalArgumentException and roll back atomically");
+  }
+
+  private static void testRuneLegacyFallback(Path tempDir) throws Exception {
+    Path legacyPath = tempDir.resolve("legacy-rune.db");
+    Database legacyDb = new Database(legacyPath.toString());
+    System.setProperty("jfzr.ledger.legacyFallback", "true");
+    try {
+      seedAlternatingSchema(legacyDb);
+      var res = EnhanceSync.applyWithRunes(
+          legacyDb, 1, 0, 0, 4, org.jfzr.balance.EnhanceService.MATERIAL,
+          Map.of(6, 1), true, new FixedRng(9999), List.of());
+      check(!res.attempt().improved() && res.attempt().forecast() == null
+          && queryLong(legacyDb, "SELECT misses FROM solo_enhance_blessing WHERE instance_id=10") == 1,
+          "legacy fallback preserves solo_enhance_blessing without forecast");
+      try (Connection conn = legacyDb.open()) {
+        check(!org.jfzr.economy.zenith.StockIdentity.table(conn, "economy_double_entry_journal")
+            && !org.jfzr.economy.zenith.StockIdentity.table(conn, "economy_enhance_pity"),
+            "legacy fallback must not create unified ledger tables");
+      }
+    } finally {
+      System.clearProperty("jfzr.ledger.legacyFallback");
+      legacyDb.close();
+      Files.deleteIfExists(legacyPath);
+    }
   }
 
   private static void testCrafting(Database db, Path tempDir) throws Exception {
@@ -475,6 +649,7 @@ public final class PhaseDProgressionRegression {
       org.jfzr.feature.ProgressionReaderRegression.emptyReads(db);
       testEnchantAndCodec(db);
       testEnhanceRunes(db);
+      testAlternatingEnhanceAndLedger(tempDir);
       testCrafting(db, tempDir);
       ProgressionGiftBoxesRegression.verify(db);
       testQuestExtensions(db);

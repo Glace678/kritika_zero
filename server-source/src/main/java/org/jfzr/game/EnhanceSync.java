@@ -15,6 +15,7 @@ import java.util.concurrent.ThreadLocalRandom;
 import java.util.random.RandomGenerator;
 import org.jfzr.balance.EnhanceService;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.feature.*;
 import org.jfzr.protocol.*;
 import org.jfzr.session.Session;
@@ -265,6 +266,8 @@ public final class EnhanceSync {
           runeIndexes, protectFlag, rng, questGrades);
       tx.commit();
       return result;
+    } catch (BusinessRejectionException ex) {
+      throw new IllegalArgumentException("Stock identity rejected", ex);
     }
   }
 
