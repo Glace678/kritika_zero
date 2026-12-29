@@ -149,6 +149,7 @@ public final class LiveGmAndBanRegression {
     } finally {
       cleanFixture(dir);
     }
+      verifyFairPlayThresholdSnapshotAndConcurrency(dir, sessions);
     System.out.println("LiveGmAndBanRegression PASS assertions=" + assertions);
   }
 
@@ -2962,5 +2963,216 @@ public final class LiveGmAndBanRegression {
                 }
               });
     }
+  }
+
+  private static void verifyFairPlayThresholdSnapshotAndConcurrency(
+      Path dir, SessionManager sessions) throws Exception {
+    // 1. Direct ServerTuning.validateSnapshot checks
+    ServerTuning.validateSnapshot(
+        Map.of("observe", 90.0, "correct", 120.0, "quarantine", 150.0, "suspend", 200.0));
+    expectIllegalArgument(
+        () ->
+            ServerTuning.validateSnapshot(
+                Map.of("observe", 90.0, "correct", 90.0, "quarantine", 150.0, "suspend", 200.0)),
+        "threshold_order",
+        "validateSnapshot rejects observe == correct");
+    expectIllegalArgument(
+        () ->
+            ServerTuning.validateSnapshot(
+                Map.of("observe", 120.0, "correct", 90.0, "quarantine", 150.0, "suspend", 200.0)),
+        "threshold_order",
+        "validateSnapshot rejects observe > correct");
+    expectIllegalArgument(
+        () -> ServerTuning.validateSnapshot(Map.of("unknown_key", 1.0)),
+        "setting",
+        "validateSnapshot rejects unknown key");
+
+    Path snapDbFile = dir.resolve("threshold-snapshot.db");
+    try (Database snapDb = new Database(snapDbFile.toString())) {
+      snapDb.applySchema();
+      org.jfzr.data.EquipmentMigration.apply(snapDb);
+      var client = HttpClient.newHttpClient();
+
+      // 2. Elevate all four FairPlay thresholds to 90/120/150/200 via /api/gm
+      try (var plane =
+          new AdminControlPlane(
+              snapDb,
+              sessions,
+              0,
+              Map.of("admin", "Adm1n-Strong#2026!LiveGM".toCharArray()),
+              true)) {
+        String base = "http://127.0.0.1:" + plane.port();
+        var loginRes =
+            post(
+                client,
+                base + "/api/login",
+                null,
+                null,
+                form("user", "admin", "password", "Adm1n-Strong#2026!LiveGM"));
+        ok(loginRes.statusCode() == 200, "threshold test admin login 200");
+        String cookie = extractCookie(loginRes);
+        String csrf = extractJsonString(loginRes.body(), "csrf");
+
+        for (String[] pair :
+            new String[][] {
+              {"suspend", "200"},
+              {"quarantine", "150"},
+              {"correct", "120"},
+              {"observe", "90"}
+            }) {
+          var res =
+              post(
+                  client,
+                  base + "/api/gm",
+                  cookie,
+                  csrf,
+                  form("action", "rates", "key", pair[0], "value", pair[1]));
+          ok(res.statusCode() == 200, "elevated threshold update ok: " + pair[0]);
+        }
+        assertThresholds(snapDb, 90.0, 120.0, 150.0, 200.0, "before restart");
+      }
+
+      // 3. Restart control plane -> all 4 elevated thresholds restored -> /gm reload preserves them
+      LiveGmOperator.grantGmRole(snapDb, "snap_gm", "SUPER_ADMIN", "bootstrap");
+      Session gmSession = new Session(sessions.nextId(), null, Stage.GAME);
+      gmSession.account("snap_gm");
+      try (var restarted =
+          new AdminControlPlane(
+              snapDb,
+              sessions,
+              0,
+              Map.of("admin", "Adm1n-Strong#2026!LiveGM".toCharArray()),
+              true)) {
+        assertThresholds(snapDb, 90.0, 120.0, 150.0, 200.0, "after restart");
+
+        var reloadRes = LiveGmOperator.dispatchInGameGmCommand(gmSession, "/gm reload");
+        ok(Boolean.TRUE.equals(reloadRes.get("ok")), "/gm reload ok with elevated thresholds");
+        assertThresholds(snapDb, 90.0, 120.0, 150.0, 200.0, "after /gm reload");
+
+        // 4. Concurrent updateRate calls + /gm reload stay serialized without lost updates
+        String base = "http://127.0.0.1:" + restarted.port();
+        var loginRes =
+            post(
+                client,
+                base + "/api/login",
+                null,
+                null,
+                form("user", "admin", "password", "Adm1n-Strong#2026!LiveGM"));
+        String cookie = extractCookie(loginRes);
+        String csrf = extractJsonString(loginRes.body(), "csrf");
+        verifyConcurrentRatesAndReload(snapDb, client, base, cookie, csrf, gmSession);
+
+        // 5. Inverted thresholds in DB -> /gm reload rejects atomically and preserves valid memory
+        try (var conn = snapDb.open()) {
+          AdminSupport.update(
+              conn, "UPDATE p9_server_live_config SET value=120.0 WHERE key='observe'");
+          AdminSupport.update(
+              conn, "UPDATE p9_server_live_config SET value=90.0 WHERE key='correct'");
+        }
+        expectIllegalArgument(
+            () -> {
+              try {
+                LiveGmOperator.dispatchInGameGmCommand(gmSession, "/gm reload");
+              } catch (IllegalArgumentException ex) {
+                throw ex;
+              } catch (Exception ex) {
+                throw new RuntimeException(ex);
+              }
+            },
+            "threshold_order",
+            "/gm reload rejects inverted thresholds");
+        assertThresholds(snapDb, 90.0, 120.0, 150.0, 200.0, "preserved after rejected reload");
+      }
+
+      // 6. Restart against DB with inverted thresholds -> whole snapshot rejected, defaults kept
+      try (var invertedRestart =
+          new AdminControlPlane(
+              snapDb,
+              sessions,
+              0,
+              Map.of("admin", "Adm1n-Strong#2026!LiveGM".toCharArray()),
+              true)) {
+        assertThresholds(snapDb, 30.0, 60.0, 85.0, 100.0, "defaults kept on inverted restart");
+      }
+    }
+  }
+
+  private static void verifyConcurrentRatesAndReload(
+      Database db,
+      HttpClient client,
+      String base,
+      String cookie,
+      String csrf,
+      Session gmSession)
+      throws Exception {
+    Map<String, String> updates =
+        Map.of(
+            "experience", "2.5",
+            "gold", "3.0",
+            "drop", "4.0",
+            "enhance", "1.5",
+            "raid", "2.0");
+    ExecutorService pool = Executors.newFixedThreadPool(6);
+    try {
+      List<Future<?>> futures = new ArrayList<>();
+      for (var entry : updates.entrySet()) {
+        futures.add(
+            pool.submit(
+                () -> {
+                  try {
+                    var res =
+                        post(
+                            client,
+                            base + "/api/gm",
+                            cookie,
+                            csrf,
+                            form("action", "rates", "key", entry.getKey(), "value", entry.getValue()));
+                    ok(res.statusCode() == 200, "concurrent rate ok: " + entry.getKey());
+                  } catch (Exception ex) {
+                    throw new RuntimeException(ex);
+                  }
+                }));
+      }
+      futures.add(
+          pool.submit(
+              () -> {
+                try {
+                  var res = LiveGmOperator.dispatchInGameGmCommand(gmSession, "/gm reload");
+                  ok(Boolean.TRUE.equals(res.get("ok")), "concurrent /gm reload ok");
+                } catch (Exception ex) {
+                  throw new RuntimeException(ex);
+                }
+              }));
+      for (Future<?> future : futures) {
+        future.get(15, TimeUnit.SECONDS);
+      }
+    } finally {
+      pool.shutdownNow();
+    }
+    for (var entry : updates.entrySet()) {
+      double expected = Double.parseDouble(entry.getValue());
+      ok(
+          Math.abs(ServerTuning.factor(db, entry.getKey()) - expected) < 1e-6,
+          "concurrent rate preserved: " + entry.getKey());
+    }
+    assertThresholds(db, 90.0, 120.0, 150.0, 200.0, "after concurrent updates and reload");
+  }
+
+  private static void assertThresholds(
+      Database db, double obs, double cor, double qua, double sus, String stage) {
+    ok(Math.abs(ServerTuning.factor(db, "observe") - obs) < 1e-6, "observe " + stage);
+    ok(Math.abs(ServerTuning.factor(db, "correct") - cor) < 1e-6, "correct " + stage);
+    ok(Math.abs(ServerTuning.factor(db, "quarantine") - qua) < 1e-6, "quarantine " + stage);
+    ok(Math.abs(ServerTuning.factor(db, "suspend") - sus) < 1e-6, "suspend " + stage);
+  }
+
+  private static void expectIllegalArgument(Runnable action, String expectedCode, String label) {
+    try {
+      action.run();
+    } catch (IllegalArgumentException ex) {
+      ok(expectedCode.equals(ex.getMessage()), label + " error=" + ex.getMessage());
+      return;
+    }
+    throw new AssertionError("FAIL: expected IllegalArgumentException(" + expectedCode + "): " + label);
   }
 }

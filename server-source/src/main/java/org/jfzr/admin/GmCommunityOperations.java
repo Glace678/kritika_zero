@@ -15,6 +15,8 @@ import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
 
 final class GmCommunityOperations {
+  private static final org.slf4j.Logger log =
+      org.slf4j.LoggerFactory.getLogger(GmCommunityOperations.class);
   private static final Set<String> VALID_KICK_TYPES = Set.of("ACCOUNT", "CHARACTER", "IP");
   private final GmOperationServices services;
 
@@ -278,41 +280,59 @@ final class GmCommunityOperations {
         "online",
         online,
         "rates",
-        Map.copyOf(services.tuning().values),
+        services.tuning().snapshot(),
         "auditId",
         auditId);
   }
 
+  private record ReloadResult(Map<String, Double> snapshot, int loadedCount, long auditId) {}
+
   Map<String, Object> handleGmReload(AdminAuth.Login login) throws Exception {
-    int loaded =
-        services.sql().read(
-            conn -> {
-              int count = 0;
-              if (scalar(
-                      conn,
-                      "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='p9_server_live_config'")
-                  == 0) {
-                return 0;
-              }
-              for (var row : rows(conn, "SELECT key,value FROM p9_server_live_config")) {
-                String k = String.valueOf(row.get("key"));
-                double v = ((Number) row.get("value")).doubleValue();
-                if (ServerTuning.DEFAULT.containsKey(k)) {
-                  services.tuning().validate(k, v);
-                  services.tuning().values.put(k, v);
-                  count++;
-                }
-              }
-              return count;
-            });
-    long auditId =
+    ReloadResult result =
         services.sql().write(
             true,
             conn -> {
               GmDataOperations.ensureSchema(conn);
-              return services.audit().append(
-                  conn, login, "gm_reload", "config", Map.of(), Map.of("reloaded", loaded), null);
-            });
-    return Map.of("ok", true, "action", "reload", "reloaded", loaded, "auditId", auditId);
+              GmDataOperations.LoadedConfig loaded = loadReloadSnapshot(conn);
+              long auditId =
+                  services.audit().append(
+                      conn,
+                      login,
+                      "gm_reload",
+                      "config",
+                      Map.of(),
+                      Map.of("reloaded", loaded.loadedCount()),
+                      null);
+              return new ReloadResult(loaded.snapshot(), loaded.loadedCount(), auditId);
+            },
+            reloaded -> services.tuning().replaceSnapshot(reloaded.snapshot()));
+    return Map.of(
+        "ok",
+        true,
+        "action",
+        "reload",
+        "reloaded",
+        result.loadedCount(),
+        "auditId",
+        result.auditId());
+  }
+
+  private static GmDataOperations.LoadedConfig loadReloadSnapshot(Connection conn)
+      throws SQLException {
+    try {
+      GmDataOperations.LoadedConfig loaded = GmDataOperations.loadConfigSnapshot(conn);
+      if (loaded.rejectedBounds() > 0 || loaded.ignoredUnknown() > 0) {
+        log.warn(
+            "Ignored {} out-of-range and {} unknown saved server settings during reload",
+            loaded.rejectedBounds(),
+            loaded.ignoredUnknown());
+      }
+      return loaded;
+    } catch (IllegalArgumentException invalidSnapshot) {
+      log.warn(
+          "Rejected invalid saved server config snapshot during reload ({})",
+          invalidSnapshot.getMessage());
+      throw invalidSnapshot;
+    }
   }
 }

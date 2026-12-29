@@ -585,7 +585,7 @@ public final class LiveGmOperator {
   }
 
   private record RollbackOutcome(
-      Map<String, Object> response, String rateKey, Double rateValue) {}
+      Map<String, Object> response, Map<String, Double> rateSnapshot) {}
 
   private static void applyEditCharacterRollback(
       Connection connection, Map<String, String> flat) throws SQLException {
@@ -641,33 +641,43 @@ public final class LiveGmOperator {
                   user.user());
               String act = String.valueOf(row.get("action"));
               Map<String, String> flat = parseSimpleFlatJson(String.valueOf(row.get("before_json")));
-              String rateKey = null;
-              Double rateValue = null;
+              Map<String, Double> rateSnapshot = null;
               if ("rates".equals(act)) {
-                rateKey = flat.get("key");
-                rateValue = Double.parseDouble(flat.get("value"));
-                tuning.validate(rateKey, rateValue);
-                update(
-                    connection,
-                    "INSERT INTO p9_server_live_config(key,value,updated_at,updated_by) "
-                        + "VALUES(?,?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,"
-                        + "updated_at=excluded.updated_at,updated_by=excluded.updated_by",
-                    rateKey,
-                    rateValue,
-                    now(),
-                    user.user());
+                rateSnapshot = applyRateRollback(connection, user, flat);
               } else if ("edit_character".equals(act)) {
                 applyEditCharacterRollback(connection, flat);
               } else {
                 throw new IllegalArgumentException("action_not_rollbackable");
               }
               long auditId = recordRollback(connection, user, token, sourceAuditId, flat);
-              return new RollbackOutcome(rollbackResponse(act, flat, auditId), rateKey, rateValue);
+              return new RollbackOutcome(rollbackResponse(act, flat, auditId), rateSnapshot);
+            },
+            committed -> {
+              if (committed.rateSnapshot() != null) {
+                tuning.replaceSnapshot(committed.rateSnapshot());
+              }
             });
-    if (outcome.rateKey() != null) {
-      tuning.values.put(outcome.rateKey(), outcome.rateValue());
-    }
     return outcome.response();
+  }
+
+  private Map<String, Double> applyRateRollback(
+      Connection connection, AdminAuth.Login user, Map<String, String> flat) throws SQLException {
+    String rateKey = flat.get("key");
+    double rateValue = Double.parseDouble(flat.get("value"));
+    ServerTuning.validateSingleValue(rateKey, rateValue);
+    Map<String, Double> next = new LinkedHashMap<>(tuning.snapshot());
+    next.put(rateKey, rateValue);
+    ServerTuning.validateSnapshot(next);
+    update(
+        connection,
+        "INSERT INTO p9_server_live_config(key,value,updated_at,updated_by) "
+            + "VALUES(?,?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,"
+            + "updated_at=excluded.updated_at,updated_by=excluded.updated_by",
+        rateKey,
+        rateValue,
+        now(),
+        user.user());
+    return Map.copyOf(next);
   }
 
 }

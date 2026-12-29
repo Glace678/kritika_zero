@@ -17,36 +17,77 @@ final class GmDataOperations {
 
   GmDataOperations(GmOperationServices services) { this.services = services; }
 
+  record LoadedConfig(
+      Map<String, Double> snapshot, int loadedCount, int ignoredUnknown, int rejectedBounds) {}
+
+  static LoadedConfig loadConfigSnapshot(Connection connection) throws SQLException {
+    Map<String, Double> candidate = new LinkedHashMap<>(ServerTuning.DEFAULT);
+    int loadedCount = 0;
+    int ignoredUnknown = 0;
+    int rejectedBounds = 0;
+    for (var row : rows(connection, "SELECT key,value FROM p9_server_live_config")) {
+      String key = String.valueOf(row.get("key"));
+      if (!ServerTuning.DEFAULT.containsKey(key)) {
+        ignoredUnknown++;
+        continue;
+      }
+      if (!(row.get("value") instanceof Number number)) {
+        throw new SQLException("Persisted server setting must be numeric: " + key);
+      }
+      double value = number.doubleValue();
+      if (!isValidSingleSetting(key, value)) {
+        rejectedBounds++;
+        continue;
+      }
+      candidate.put(key, value);
+      loadedCount++;
+    }
+    ServerTuning.validateSnapshot(candidate);
+    return new LoadedConfig(Map.copyOf(candidate), loadedCount, ignoredUnknown, rejectedBounds);
+  }
+
+  private static boolean isValidSingleSetting(String key, double value) {
+    try {
+      ServerTuning.validateSingleValue(key, value);
+      return true;
+    } catch (IllegalArgumentException invalidValue) {
+      return false;
+    }
+  }
+
   void initSchemaAndLoadRates() throws Exception {
     services.sql().write(
         true,
         connection -> {
           ensureSchema(connection);
           FairPlayBanStore.ensureSchema(connection);
-          int rejected = 0;
-          for (var row : rows(connection, "SELECT key,value FROM p9_server_live_config")) {
-            String key = String.valueOf(row.get("key"));
-            if (!ServerTuning.DEFAULT.containsKey(key)) {
-              continue;
-            }
-            if (!(row.get("value") instanceof Number number)) {
-              throw new SQLException("Persisted server setting must be numeric: " + key);
-            }
-            double value = number.doubleValue();
-            try {
-              services.tuning().validate(key, value);
-            } catch (IllegalArgumentException invalidValue) {
-              ++rejected;
-              continue;
-            }
-            services.tuning().values.put(key, value);
-          }
-          if (rejected > 0) {
-            log.warn("Ignored {} out-of-range saved server settings; other settings loaded", rejected);
-          }
+          Map<String, Double> snapshot = loadStartupSnapshot(connection);
           loadActiveMutes(connection);
-          return null;
+          return snapshot;
+        },
+        snapshot -> {
+          if (snapshot != null) {
+            services.tuning().replaceSnapshot(snapshot);
+          }
         });
+  }
+
+  private Map<String, Double> loadStartupSnapshot(Connection connection) throws SQLException {
+    try {
+      LoadedConfig loaded = loadConfigSnapshot(connection);
+      if (loaded.rejectedBounds() > 0 || loaded.ignoredUnknown() > 0) {
+        log.warn(
+            "Ignored {} out-of-range and {} unknown saved server settings; other settings loaded",
+            loaded.rejectedBounds(),
+            loaded.ignoredUnknown());
+      }
+      return loaded.snapshot();
+    } catch (IllegalArgumentException invalidSnapshot) {
+      log.warn(
+          "Rejected invalid saved server config snapshot ({}); keeping defaults",
+          invalidSnapshot.getMessage());
+      return null;
+    }
   }
 
   private void loadActiveMutes(Connection connection) throws SQLException {

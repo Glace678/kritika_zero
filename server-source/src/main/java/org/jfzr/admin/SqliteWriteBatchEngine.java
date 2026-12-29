@@ -8,6 +8,7 @@ import java.sql.*;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.*;
+import java.util.function.Consumer;
 import org.jfzr.data.Database;
 import org.jfzr.feature.WriteTxn;
 import org.slf4j.Logger;
@@ -25,17 +26,25 @@ public final class SqliteWriteBatchEngine implements AutoCloseable {
   private static final class Work<T> {
     final Job<T> fn;
     final boolean urgent;
+    final Consumer<T> onCommit;
     final CompletableFuture<T> future = new CompletableFuture<>();
     T value;
     Throwable failure;
 
-    Work(Job<T> fn, boolean urgent) {
+    Work(Job<T> fn, boolean urgent, Consumer<T> onCommit) {
       this.fn = fn;
       this.urgent = urgent;
+      this.onCommit = onCommit;
     }
 
     void run(Connection connection) throws Exception {
       value = fn.run(connection);
+    }
+
+    void applyOnCommit() {
+      if (failure == null && onCommit != null) {
+        onCommit.accept(value);
+      }
     }
 
     void abortBatch(Throwable batchFailure) {
@@ -55,7 +64,7 @@ public final class SqliteWriteBatchEngine implements AutoCloseable {
     }
   }
 
-  private final Work<Void> shutdown = new Work<>(connection -> null, true);
+  private final Work<Void> shutdown = new Work<>(connection -> null, true, null);
   private final BlockingQueue<Work<?>> queue = new ArrayBlockingQueue<>(2048);
   private final ConcurrentLinkedQueue<Connection> readers = new ConcurrentLinkedQueue<>();
   private final Semaphore permits;
@@ -105,7 +114,12 @@ public final class SqliteWriteBatchEngine implements AutoCloseable {
   }
 
   public synchronized <T> CompletableFuture<T> submit(boolean immediate, Job<T> fn) {
-    var work = new Work<>(fn, immediate);
+    return submit(immediate, fn, null);
+  }
+
+  public synchronized <T> CompletableFuture<T> submit(
+      boolean immediate, Job<T> fn, Consumer<T> onCommit) {
+    var work = new Work<>(fn, immediate, onCommit);
     if (stopped.get()) {
       bad.increment();
       work.future.completeExceptionally(new RejectedExecutionException("WAL batch engine closed"));
@@ -122,12 +136,16 @@ public final class SqliteWriteBatchEngine implements AutoCloseable {
   }
 
   public <T> T write(boolean immediate, Job<T> job) throws Exception {
+    return write(immediate, job, null);
+  }
+
+  public <T> T write(boolean immediate, Job<T> job, Consumer<T> onCommit) throws Exception {
     if (Thread.currentThread() == worker) {
       throw new IllegalStateException("recursive submission");
     }
 
     try {
-      return submit(immediate, job).get();
+      return submit(immediate, job, onCommit).get();
     } catch (ExecutionException executionException) {
       if (executionException.getCause() instanceof Exception ex) {
         throw ex;
@@ -405,6 +423,7 @@ public final class SqliteWriteBatchEngine implements AutoCloseable {
       tx.commit();
       committed = true;
       commits.increment();
+      committed = true;
     } catch (Throwable problem) {
       if (!committed) {
         rollbackQuietly(tx, problem);
@@ -418,6 +437,9 @@ public final class SqliteWriteBatchEngine implements AutoCloseable {
       }
     } finally {
       cleanupBatchResources(statement, connection, committed);
+    }
+    if (committed) {
+      runCommitCallbacks(items);
     }
     for (var job : items) {
       job.done();
@@ -459,6 +481,16 @@ public final class SqliteWriteBatchEngine implements AutoCloseable {
       }
     } catch (Throwable failure) {
       log.warn("Failed to restore SQLite writer autoCommit=true", failure);
+    }
+  }
+
+  private static void runCommitCallbacks(List<Work<?>> items) {
+    for (var job : items) {
+      try {
+        job.applyOnCommit();
+      } catch (Throwable problem) {
+        job.abortBatch(problem);
+      }
     }
   }
 

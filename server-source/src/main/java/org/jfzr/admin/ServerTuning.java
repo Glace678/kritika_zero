@@ -29,7 +29,9 @@ public final class ServerTuning {
           Map.entry("enforce", 1.));
   public static final Set<String> SECURITY_POLICY_KEYS =
       Set.of("enforce", "observe", "correct", "quarantine", "suspend");
-  final Map<String, Double> values = new ConcurrentHashMap<>(DEFAULT);
+  static final Set<String> TOGGLE_KEYS = Set.of("water", "fishing", "fatigue", "enforce");
+  static final Set<String> THRESHOLD_KEYS = Set.of("observe", "correct", "quarantine", "suspend");
+  private volatile Map<String, Double> values = DEFAULT;
   final Map<Long, Long> mutes = new ConcurrentHashMap<>();
 
   public static boolean isSecurityPolicyKey(String key) {
@@ -56,22 +58,64 @@ public final class ServerTuning {
     ACTIVE.remove(db);
   }
 
-  void validate(String key, double v) {
-    AdminSupport.check(DEFAULT.containsKey(key) && Double.isFinite(v), "setting");
-    if (List.of("water", "fishing", "fatigue", "enforce").contains(key)) {
+  Map<String, Double> snapshot() {
+    return values;
+  }
+
+  void replaceSnapshot(Map<String, Double> candidate) {
+    Map<String, Double> merged = validatedCandidate(candidate);
+    this.values = Map.copyOf(merged);
+  }
+
+  public static void validateSnapshot(Map<String, Double> snapshot) {
+    validatedCandidate(snapshot);
+  }
+
+  static void validateSingleValue(String key, Double value) {
+    AdminSupport.check(
+        key != null && DEFAULT.containsKey(key) && value != null && Double.isFinite(value),
+        "setting");
+    double v = value;
+    if (TOGGLE_KEYS.contains(key)) {
       AdminSupport.check(v == 0 || v == 1, "toggle");
-    } else if (List.of("observe", "correct", "quarantine", "suspend").contains(key)) {
-      var copy = new HashMap<>(values);
-      copy.put(key, v);
-      AdminSupport.check(
-          copy.get("observe") > 0
-              && copy.get("observe") < copy.get("correct")
-              && copy.get("correct") < copy.get("quarantine")
-              && copy.get("quarantine") < copy.get("suspend")
-              && copy.get("suspend") <= 1000,
-          "threshold_order");
+    } else if (THRESHOLD_KEYS.contains(key)) {
+      AdminSupport.check(v > 0 && v <= 1000, "threshold_order");
     } else {
       AdminSupport.check(v >= .1 && v <= 100, "multiplier");
+    }
+  }
+
+  private static Map<String, Double> validatedCandidate(Map<String, Double> snapshot) {
+    AdminSupport.check(snapshot != null, "setting");
+    Map<String, Double> merged = new LinkedHashMap<>(DEFAULT);
+    for (var entry : snapshot.entrySet()) {
+      validateSingleValue(entry.getKey(), entry.getValue());
+      merged.put(entry.getKey(), entry.getValue());
+    }
+    validateThresholdOrder(merged);
+    return merged;
+  }
+
+  private static void validateThresholdOrder(Map<String, Double> candidate) {
+    double observe = candidate.get("observe");
+    double correct = candidate.get("correct");
+    double quarantine = candidate.get("quarantine");
+    double suspend = candidate.get("suspend");
+    AdminSupport.check(
+        observe > 0
+            && observe < correct
+            && correct < quarantine
+            && quarantine < suspend
+            && suspend <= 1000,
+        "threshold_order");
+  }
+
+  void validate(String key, double v) {
+    validateSingleValue(key, v);
+    if (THRESHOLD_KEYS.contains(key)) {
+      var copy = new HashMap<>(values);
+      copy.put(key, v);
+      validateThresholdOrder(copy);
     }
   }
 }

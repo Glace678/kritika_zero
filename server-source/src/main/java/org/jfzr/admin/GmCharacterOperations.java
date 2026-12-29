@@ -55,6 +55,8 @@ final class GmCharacterOperations {
         });
   }
 
+  private record RateUpdateResult(double before, Map<String, Double> snapshot, long auditId) {}
+
   Map<String, Object> updateRate(AdminAuth.Login user, Map<String, String> args)
       throws Exception {
     String key = text(args, "key", 32);
@@ -85,14 +87,18 @@ final class GmCharacterOperations {
       throw new AdminAuth.Denied(403);
     }
     double value = Double.parseDouble(args.getOrDefault("value", "NaN"));
-    services.tuning().validate(key, value);
-    double before = services.tuning().values.getOrDefault(key, ServerTuning.DEFAULT.get(key));
     String tok = "rb_rate_" + AdminAuth.random(12);
-    long auditId =
+    RateUpdateResult result =
         services.sql().write(
             true,
             connection -> {
               GmDataOperations.ensureSchema(connection);
+              ServerTuning.validateSingleValue(key, value);
+              Map<String, Double> current = services.tuning().snapshot();
+              double before = current.getOrDefault(key, ServerTuning.DEFAULT.get(key));
+              Map<String, Double> next = new LinkedHashMap<>(current);
+              next.put(key, value);
+              ServerTuning.validateSnapshot(next);
               update(
                   connection,
                   "INSERT INTO p9_server_live_config(key,value,updated_at,updated_by) VALUES(?,?,?,?) "
@@ -102,16 +108,18 @@ final class GmCharacterOperations {
                   value,
                   now(),
                   user.user());
-              return services.audit().append(
-                  connection,
-                  user,
-                  "rates",
-                  key,
-                  Map.of("key", key, "value", before),
-                  Map.of("key", key, "value", value),
-                  tok);
-            });
-    services.tuning().values.put(key, value);
+              long auditId =
+                  services.audit().append(
+                      connection,
+                      user,
+                      "rates",
+                      key,
+                      Map.of("key", key, "value", before),
+                      Map.of("key", key, "value", value),
+                      tok);
+              return new RateUpdateResult(before, Map.copyOf(next), auditId);
+            },
+            updated -> services.tuning().replaceSnapshot(updated.snapshot()));
     return Map.of(
         "ok",
         true,
@@ -120,11 +128,11 @@ final class GmCharacterOperations {
         "key",
         key,
         "before",
-        before,
+        result.before(),
         "value",
         value,
         "auditId",
-        auditId,
+        result.auditId(),
         "rollbackToken",
         tok);
   }
