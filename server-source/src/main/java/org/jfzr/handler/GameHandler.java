@@ -226,7 +226,7 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
     return true;
   }
 
-  private static void closeChannelQuietly(Session clientSession) {
+  static void closeChannelQuietly(Session clientSession) {
     if (clientSession != null && clientSession.channel() != null) {
       clientSession.channel().close();
     }
@@ -508,14 +508,9 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
       this.activeGameSessions.remove(session.account(), session);
     }
     boolean owned = this.ctx.sessions().releaseAccountOwnership(session);
-    StageWarpPresence.forget(session);
     if (owned) {
-      this.partyService.onDisconnect(session);
+      cleanupOnlineModesOnDisconnect(session);
     }
-    SessionGatewayRouter.onDisconnect(this, session, owned);
-
-    this.partyService.onDisconnect(session);
-    cleanupOnlineModesOnDisconnect(session);
     SessionGatewayRouter.onDisconnect(this, session);
   }
 

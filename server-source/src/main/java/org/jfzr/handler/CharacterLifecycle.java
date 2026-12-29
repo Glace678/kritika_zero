@@ -224,7 +224,24 @@ final class CharacterLifecycle {
             : "\u8fdb\u5165\u5220\u9664\u51b7\u9759\u671f 72h");
     replyDelete(game, clientSession, enabled, currentCharacter);
     if (enabled) {
+      cleanupDeletedCharacterSessions(game, clientSession, currentAccount, currentCharacter.id());
       SessionGatewayRouter.pushRoleList(game, clientSession, currentAccount);
+    }
+  }
+
+  private static void cleanupDeletedCharacterSessions(
+      GameHandler game, Session clientSession, String currentAccount, long deletedCharacterId) {
+    if (clientSession.characterId() == deletedCharacterId) {
+      SessionGatewayRouter.unbindActiveCharacter(game, clientSession);
+    }
+    for (Session other : game.ctx.sessions().all()) {
+      if (other != clientSession
+          && currentAccount.equals(other.account())
+          && other.characterId() == deletedCharacterId) {
+        SessionGatewayRouter.unbindActiveCharacter(game, other);
+        other.revoke();
+        GameHandler.closeChannelQuietly(other);
+      }
     }
   }
 
