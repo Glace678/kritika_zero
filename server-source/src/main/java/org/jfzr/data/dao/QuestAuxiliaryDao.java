@@ -20,11 +20,8 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import org.jfzr.data.Database;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 public final class QuestAuxiliaryDao {
-  private static final Logger log = LoggerFactory.getLogger(QuestAuxiliaryDao.class);
   private static final Set<String> CORE_REWARD_KEYS =
       Set.of(
           "ItemsToGive", "ItemsToRemove", "SelectableItems", "LicensesToGive", "LicensesToRemove",
@@ -115,13 +112,30 @@ public final class QuestAuxiliaryDao {
     if (value == 0L) {
       return;
     }
+    long current = currentTierAttackPower(conn, owner);
+    long total = Math.addExact(current, value);
+    if (total > Integer.MAX_VALUE) {
+      throw new IllegalStateException("Quest TierAttackPower exceeds native range");
+    }
     try (PreparedStatement ps =
         conn.prepareStatement(
             "INSERT INTO character_quest_permanent_stat VALUES(?,'TierAttackPower',?) "
-                + "ON CONFLICT(character_id,status_key) DO UPDATE SET value=value+excluded.value")) {
+                + "ON CONFLICT(character_id,status_key) DO UPDATE SET value=excluded.value")) {
       ps.setLong(1, owner);
-      ps.setLong(2, value);
+      ps.setLong(2, total);
       ps.executeUpdate();
+    }
+  }
+
+  private static long currentTierAttackPower(Connection conn, long owner) throws SQLException {
+    try (PreparedStatement ps =
+        conn.prepareStatement(
+            "SELECT value FROM character_quest_permanent_stat "
+                + "WHERE character_id=? AND status_key='TierAttackPower'")) {
+      ps.setLong(1, owner);
+      try (ResultSet rows = ps.executeQuery()) {
+        return rows.next() ? rows.getLong(1) : 0L;
+      }
     }
   }
 
@@ -134,7 +148,7 @@ public final class QuestAuxiliaryDao {
       }
       boolean inDb = existsInEquipEnum(conn, normalized);
       if (!inDb && !EXTENDED_EQUIP_PARTS.containsKey(normalized)) {
-        log.warn("Granting unknown extended quest equip slot {} for quest {}", normalized, sourceQuest);
+        throw new IllegalArgumentException("Unknown quest equip slot: " + normalized);
       }
       try (PreparedStatement ps =
           conn.prepareStatement("INSERT OR IGNORE INTO character_quest_equip_unlock VALUES(?,?,?)")) {

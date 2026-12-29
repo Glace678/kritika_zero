@@ -69,6 +69,10 @@ public final class Phase18QuestSnapshotProof {
   }
 
   public static void main(String[] args) throws Exception {
+    if (args.length == 0 || (args.length == 1 && args[0].equals("--quest-auxiliary"))) {
+      verifyQuestAuxiliaryBounds();
+      return;
+    }
     if (args.length == 2 && args[0].equals("--archive")) {
       archiveWrites(args[1]);
       return;
@@ -307,6 +311,134 @@ public final class Phase18QuestSnapshotProof {
       throw new AssertionError("SQL detail collation did not bind to active quest identity");
     }
     System.out.println("Both binary active IDs received their matching case-insensitive details");
+  }
+
+  private static void verifyQuestAuxiliaryBounds() throws Exception {
+    Path dir = java.nio.file.Files.createTempDirectory("quest-aux-proof-");
+    try (var db = new org.jfzr.data.Database(dir.resolve("aux.db").toString())) {
+      initAuxiliarySchema(db);
+      verifyEquipUnlockWhitelist(db);
+      verifyTierAttackPowerCap(db);
+      verifyConcurrentTierAttackPowerCap(db);
+    } finally {
+      try (var walk = java.nio.file.Files.walk(dir)) {
+        for (Path entry : walk.sorted(java.util.Comparator.reverseOrder()).toList()) {
+          java.nio.file.Files.deleteIfExists(entry);
+        }
+      }
+    }
+  }
+
+  private static void initAuxiliarySchema(org.jfzr.data.Database db) throws Exception {
+    try (var conn = db.open(); var sql = conn.createStatement()) {
+      sql.execute("CREATE TABLE quest_title_definition(title_id TEXT PRIMARY KEY,definition_xml TEXT NOT NULL,source TEXT NOT NULL)");
+      sql.execute("CREATE TABLE character_quest_title(oid INTEGER PRIMARY KEY AUTOINCREMENT,character_id INTEGER NOT NULL,"
+          + "title_id TEXT NOT NULL,source_quest TEXT NOT NULL,UNIQUE(character_id,title_id))");
+      sql.execute("CREATE TABLE character_quest_permanent_stat(character_id INTEGER NOT NULL,"
+          + "status_key TEXT NOT NULL,value INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(character_id,status_key))");
+      sql.execute("CREATE TABLE character_quest_equip_unlock(character_id INTEGER NOT NULL,"
+          + "equip_part TEXT NOT NULL,source_quest TEXT NOT NULL,PRIMARY KEY(character_id,equip_part))");
+      sql.execute("CREATE TABLE quest_equip_part_enum(name TEXT PRIMARY KEY,wire_value INTEGER NOT NULL,source TEXT NOT NULL)");
+      sql.execute("INSERT INTO quest_equip_part_enum VALUES('DICE',19,'test'),('BELT',20,'test'),('BELTACC',21,'test')");
+    }
+  }
+
+  private static void grantInWriteTxn(
+      org.jfzr.data.Database db, long charId, String questId, String rewardXml) throws Exception {
+    var parsed = QuestRulesDao.parse(rewardXml);
+    try (var conn = db.open(); var tx = org.jfzr.feature.WriteTxn.withFiveSecondWait(conn)) {
+      QuestAuxiliaryDao.grant(conn, charId, questId, parsed);
+      tx.commit();
+    }
+  }
+
+  private static void verifyEquipUnlockWhitelist(org.jfzr.data.Database db) throws Exception {
+    String badXml = "<item><TierAttackPower value=\"100\"/><UnlockBasicEquipSlots type=\"array\">"
+        + "<item type=\"wstring\" value=\"DICE\"/><item type=\"wstring\" value=\"UNKNOWN_SLOT_TEST\"/>"
+        + "</UnlockBasicEquipSlots></item>";
+    boolean rejected = false;
+    try {
+      grantInWriteTxn(db, 101L, "Q_BAD_SLOT", badXml);
+    } catch (IllegalArgumentException expected) {
+      rejected = expected.getMessage().contains("Unknown quest equip slot: UNKNOWN_SLOT_TEST");
+    }
+    var aux = new QuestAuxiliaryDao(db);
+    if (!rejected || !aux.unlocked(101L).isEmpty() || !aux.statuses(101L).isEmpty()) {
+      throw new AssertionError("Unknown equip slot was not rejected and rolled back cleanly");
+    }
+    String okXml = "<item><UnlockBasicEquipSlots type=\"array\">"
+        + "<item type=\"wstring\" value=\"DICE\"/><item type=\"wstring\" value=\"IMPRINTING\"/>"
+        + "</UnlockBasicEquipSlots></item>";
+    grantInWriteTxn(db, 101L, "Q_OK_SLOT_1", okXml);
+    grantInWriteTxn(db, 101L, "Q_OK_SLOT_2", okXml);
+    var unlocked = aux.unlocked(101L);
+    if (unlocked.size() != 2 || !Integer.valueOf(19).equals(unlocked.get("DICE"))
+        || !Integer.valueOf(17).equals(unlocked.get("IMPRINTING"))) {
+      throw new AssertionError("Valid equip slots missing or not idempotent: " + unlocked);
+    }
+    System.out.println("PASS unknown equip slot rejected+rolled back, valid slots persisted idempotently");
+  }
+
+  private static void verifyTierAttackPowerCap(org.jfzr.data.Database db) throws Exception {
+    var aux = new QuestAuxiliaryDao(db);
+    grantInWriteTxn(db, 202L, "Q_TAP_1", "<item><TierAttackPower value=\"1500000000\"/></item>");
+    grantInWriteTxn(db, 202L, "Q_TAP_2", "<item><TierAttackPower value=\"647483647\"/></item>");
+    grantInWriteTxn(db, 202L, "Q_TAP_0", "<item><TierAttackPower value=\"0\"/></item>");
+    if (!Long.valueOf(2_147_483_647L).equals(aux.statuses(202L).get("TierAttackPower"))) {
+      throw new AssertionError("Expected exact Integer.MAX_VALUE TierAttackPower");
+    }
+    boolean overflowed = false;
+    try {
+      grantInWriteTxn(db, 202L, "Q_TAP_3", "<item><TierAttackPower value=\"1\"/></item>");
+    } catch (IllegalStateException expected) {
+      overflowed = expected.getMessage().contains("exceeds native range");
+    }
+    if (!overflowed || !Long.valueOf(2_147_483_647L).equals(aux.statuses(202L).get("TierAttackPower"))) {
+      throw new AssertionError("TierAttackPower overflow was not rejected and rolled back");
+    }
+    System.out.println("PASS TierAttackPower exact cap 2147483647 and +1 overflow rollback");
+  }
+
+  private static void verifyConcurrentTierAttackPowerCap(org.jfzr.data.Database db) throws Exception {
+    String xml = "<item><TierAttackPower value=\"1500000000\"/></item>";
+    var ready = new java.util.concurrent.CountDownLatch(2);
+    var start = new java.util.concurrent.CountDownLatch(1);
+    var succeeded = new java.util.concurrent.atomic.AtomicInteger();
+    var overflowed = new java.util.concurrent.atomic.AtomicInteger();
+    var pool = java.util.concurrent.Executors.newFixedThreadPool(2);
+    try {
+      var futures = new java.util.ArrayList<java.util.concurrent.Future<?>>();
+      for (int i = 0; i < 2; i++) {
+        String questId = "Q_CONC_" + i;
+        futures.add(pool.submit(() -> {
+          ready.countDown();
+          start.await();
+          try {
+            grantInWriteTxn(db, 303L, questId, xml);
+            succeeded.incrementAndGet();
+          } catch (IllegalStateException expected) {
+            if (!expected.getMessage().contains("exceeds native range")) {
+              throw expected;
+            }
+            overflowed.incrementAndGet();
+          }
+          return null;
+        }));
+      }
+      ready.await();
+      start.countDown();
+      for (var future : futures) {
+        future.get(15, java.util.concurrent.TimeUnit.SECONDS);
+      }
+    } finally {
+      pool.shutdownNow();
+    }
+    Long actual = new QuestAuxiliaryDao(db).statuses(303L).get("TierAttackPower");
+    if (succeeded.get() != 1 || overflowed.get() != 1 || !Long.valueOf(1_500_000_000L).equals(actual)) {
+      throw new AssertionError("Concurrent cap failed: ok=" + succeeded.get()
+          + " overflow=" + overflowed.get() + " actual=" + actual);
+    }
+    System.out.println("PASS concurrent TierAttackPower grants: 1 committed, 1 rolled back, value=1500000000");
   }
 
 }
