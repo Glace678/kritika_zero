@@ -94,6 +94,7 @@ public final class PhaseASecurityRegression {
       testAccountSessionExclusivity(dir);
 
       testUnselectedCharacterGate(dir);
+      testGatewayEntryAndRelogonGuard(dir);
     } finally {
       Files.deleteIfExists(dbPath);
       Files.deleteIfExists(Path.of(dbPath + "-wal"));
@@ -1087,5 +1088,117 @@ public final class PhaseASecurityRegression {
       }
     }
     return opcodes;
+  }
+
+  private static void testGatewayEntryAndRelogonGuard(Path dir) throws Exception {
+    Path gwDbPath = dir.resolve("gw-guard.db");
+    ServerConfig config = new ServerConfig(
+        "127.0.0.1", 23333, 23332, 23331, gwDbPath.toString(), dir.toString(),
+        ServerConfig.FrameMode.FRAMED, 4096, "TestWorld", "COMFORTABLE", "127.0.0.1", "INFO",
+        false, 65389, false, false, "13", false, 6, 8, 30, 15, false, "", SoloBalance.VANILLA);
+    Database gwDb = new Database(config.databasePath(), SoloBalance.VANILLA);
+    GameContext ctx = null;
+    try {
+      seedGateDb(gwDb);
+      try (Connection conn = gwDb.open();
+          PreparedStatement upd = conn.prepareStatement("UPDATE account SET password_hash=? WHERE login='alice'");
+          PreparedStatement ins = conn.prepareStatement(
+              "INSERT INTO account(id,login,password_hash,cash_point,bound_cash_point) VALUES(2,'bob',?,50,25)")) {
+        upd.setString(1, GatewayHandler.hashSaltedPassword("AlicePass1!"));
+        upd.executeUpdate();
+        ins.setString(1, GatewayHandler.hashSaltedPassword("BobPass1!"));
+        ins.executeUpdate();
+      }
+      Constructor<GameContext> ctor = GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
+      ctor.setAccessible(true);
+      ctx = ctor.newInstance(config, gwDb);
+      GatewayHandler gateway = new GatewayHandler(ctx);
+      verifyUnauthenticatedGatewayRejected(ctx, gateway);
+      verifyAuthenticatedGatewayAndRelogonBlocked(gateway, 1L);
+    } finally {
+      if (ctx != null) {
+        ctx.close();
+      } else {
+        gwDb.close();
+      }
+      Files.deleteIfExists(gwDbPath);
+      Files.deleteIfExists(Path.of(gwDbPath + "-wal"));
+      Files.deleteIfExists(Path.of(gwDbPath + "-shm"));
+    }
+  }
+
+  private static void verifyUnauthenticatedGatewayRejected(GameContext ctx, GatewayHandler gateway) {
+    int[] blockedOps = {33002, 63849, 58185, 63239, 32119, 0x9999};
+    for (int op : blockedOps) {
+      EmbeddedChannel ch = new EmbeddedChannel();
+      try {
+        Session unauth = new Session("gw-unauth-" + op, ch, Stage.GATEWAY);
+        gateway.onPacket(unauth, new Packet(op, new byte[0]));
+        check(unauth.isRevoked(), "unauthenticated gateway op=0x" + Integer.toHexString(op) + " revokes session");
+        check(!ch.isOpen(), "unauthenticated gateway op=0x" + Integer.toHexString(op) + " closes channel");
+        check(!unauth.keepAliveStarted(), "unauthenticated gateway op does not start keepAlive");
+        check(!unauth.shutdownRequested(), "unauthenticated gateway op does not set shutdownRequested");
+        check(drainOpcodes(ch).isEmpty(), "unauthenticated gateway op emits no business frames");
+        gateway.onPacket(unauth, buildLogonPacket("alice", "AlicePass1!"));
+        check(unauth.account().isEmpty(), "revoked gateway session ignores subsequent OP_LOGON");
+      } finally {
+        ch.finishAndReleaseAll();
+      }
+    }
+    check(!ctx.unhandledOpcodes().contains(0x9999),
+        "unauthenticated unknown opcode does not pollute unhandledOpcodes");
+  }
+
+  private static void verifyAuthenticatedGatewayAndRelogonBlocked(GatewayHandler gateway, long aliceId) {
+    EmbeddedChannel okCh = new EmbeddedChannel();
+    try {
+      Session ok = new Session("gw-auth-ok", okCh, Stage.GATEWAY);
+      gateway.onPacket(ok, buildLogonPacket("alice", "AlicePass1!"));
+      check(okCh.isOpen() && !ok.isRevoked(), "valid OP_LOGON keeps gateway channel open");
+      check("alice".equals(ok.account()) && ok.accountId() == aliceId, "valid OP_LOGON binds account and id");
+      check(ok.keepAliveStarted(), "valid OP_LOGON starts keepAlive");
+      gateway.onPacket(ok, new Packet(58185, new byte[0]));
+      check(ok.shutdownRequested() && !ok.isRevoked(), "authenticated gateway session handles 58185 normally");
+    } finally {
+      okCh.finishAndReleaseAll();
+    }
+
+    for (String target : new String[] {"bob", "alice"}) {
+      String password = "bob".equals(target) ? "BobPass1!" : "AlicePass1!";
+      EmbeddedChannel ch = new EmbeddedChannel();
+      try {
+        Session sess = new Session("gw-relogon-" + target, ch, Stage.GATEWAY);
+        gateway.onPacket(sess, buildLogonPacket("alice", "AlicePass1!"));
+        check("alice".equals(sess.account()) && sess.accountId() == aliceId && ch.isOpen(),
+            "initial OP_LOGON succeeds before duplicate logon check");
+        gateway.onPacket(sess, buildLogonPacket(target, password));
+        check(sess.isRevoked(), "duplicate OP_LOGON (" + target + ") revokes session");
+        check(!ch.isOpen(), "duplicate OP_LOGON (" + target + ") closes channel");
+        check("alice".equals(sess.account()) && sess.accountId() == aliceId,
+            "duplicate OP_LOGON (" + target + ") does not overwrite bound account");
+      } finally {
+        ch.finishAndReleaseAll();
+      }
+    }
+  }
+
+  private static Packet buildLogonPacket(String account, String loginKey) {
+    PacketWriter w = new PacketWriter();
+    byte[] accBytes = account.getBytes(StandardCharsets.UTF_16LE);
+    w.u16(account.length() + 1);
+    w.bytes(accBytes);
+    w.u16(0);
+    w.u16(1);
+    w.u16(0);
+    byte[] keyBytes = loginKey.getBytes(StandardCharsets.ISO_8859_1);
+    w.u16(keyBytes.length + 1);
+    w.bytes(keyBytes);
+    w.u8(0);
+    w.u8(0);
+    w.u8(0);
+    w.u16(4);
+    w.bytes("sig".getBytes(StandardCharsets.ISO_8859_1));
+    w.u8(0);
+    return new Packet(28971, w.toByteArray());
   }
 }
