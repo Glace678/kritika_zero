@@ -1,0 +1,482 @@
+// 【职责】Loop G05 全套回归测试：外观目录、外发字节边界、染色扣点回滚、套装属性去重与角色外观聚合/预设/AOI快照。
+// 【输入输出】独立临时目录与 SQLite 库，验证 AppearanceCatalog、AppearanceWireCheck、DyePointService、WardrobeStatusBonuses 与 CharacterAppearanceService。
+// 【不变量】每个用例隔离临时库与临时 XML，不污染生产配置；异常路径必须原子回滚且不修改原状态。
+// 【修改指南】新增外观规则或协议字段时同步补充边界、降级与回滚断言。
+
+package org.jfzr.feature;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Arrays;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import org.jfzr.balance.SoloBalance;
+import org.jfzr.data.Database;
+import org.jfzr.protocol.RoleOtherPlayerNativeCodec;
+import org.jfzr.protocol.RolePartialNativeCodec;
+
+public final class CharacterAppearanceRegression {
+  private static int checks;
+
+  private CharacterAppearanceRegression() {}
+
+  public static void main(String[] args) throws Exception {
+    Path work = Files.createTempDirectory("g05-appearance-reg-");
+    try {
+      Path xmlRoot = writeValidXmlCatalog(work.resolve("res-ok"));
+      AppearanceCatalog catalog = AppearanceCatalog.load(xmlRoot);
+      testAppearanceCatalog(work, catalog);
+      testWardrobeStatusBonuses(work.resolve("wardrobe.db"));
+      testDyePointServiceAndRollback(work.resolve("dye.db"), catalog);
+      testCharacterAppearanceServiceAndWire(work.resolve("service.db"), catalog);
+      System.out.println("PASS CharacterAppearanceRegression checks=" + checks);
+    } finally {
+      deleteTree(work);
+    }
+  }
+
+  private static void testAppearanceCatalog(Path work, AppearanceCatalog catalog) throws Exception {
+    require(AppearanceCatalog.avatarSlotParts().size() == 15, "15 canonical avatar slots");
+    require("FACE".equals(AppearanceCatalog.partForSlot(1, 0)), "slot 0 FACE");
+    require("HEAD".equals(AppearanceCatalog.partForSlot(1, 1)), "slot 1 HEAD");
+    require("EVENT".equals(AppearanceCatalog.partForSlot(1, 9)), "slot 9 EVENT");
+    require("EVENT".equals(AppearanceCatalog.partForSlot(2, 12)), "slot 12 EVENT on tab 2");
+    require("FOOTPRINT".equals(AppearanceCatalog.partForSlot(1, 14)), "slot 14 FOOTPRINT");
+    require("PET".equals(AppearanceCatalog.partForSlot(3, 0)), "tab 3 slot 0 PET");
+    require(!AppearanceCatalog.isValidWearSlot(1, -1), "negative avatar slot rejected");
+    require(!AppearanceCatalog.isValidWearSlot(1, 15), "slot 15 rejected");
+    require(!AppearanceCatalog.isValidWearSlot(3, 1), "pet slot 1 rejected");
+    require(!AppearanceCatalog.isValidWearSlot(0, 0), "basic tab rejected as wear slot");
+    require(AppearanceCatalog.isKnownEquipPart("UPPER") && AppearanceCatalog.isKnownEquipPart("PET"),
+        "known equip parts");
+    require(!AppearanceCatalog.isKnownEquipPart("UNKNOWN_PART"), "unknown equip part");
+    require(AppearanceCatalog.isValidChannel(0) && AppearanceCatalog.isValidChannel(3), "valid channels");
+    require(!AppearanceCatalog.isValidChannel(-1) && !AppearanceCatalog.isValidChannel(4), "invalid channels");
+
+    require(catalog.hasColor(0) && catalog.hasColor(1) && !catalog.hasColor(999), "color lookup");
+    require(catalog.resolveColor(999).equals(catalog.colors.get(0)), "missing color degrades to base 0");
+    require(catalog.isDyeable("NormalHat", "RARE", "HEAD", true), "dyeable normal item");
+    require(!catalog.isDyeable("BannedHat", "RARE", "HEAD", true), "limited item blocked");
+    require(!catalog.isDyeable("NormalHat", "BANNED_GRADE", "HEAD", true), "limited grade blocked");
+    require(!catalog.isDyeable("NormalHat", "RARE", "FOOTPRINT", true), "limited part blocked");
+    require(!catalog.isDyeable("NormalHat", "RARE", "HEAD", false), "non-dyeable flag blocked");
+
+    // Optional limit lists omitted should degrade to empty sets
+    Path minimalRoot = writeMinimalXmlWithoutLimits(work.resolve("res-nolimits"));
+    AppearanceCatalog minimal = AppearanceCatalog.load(minimalRoot);
+    require(minimal.parts.isEmpty() && minimal.grades.isEmpty() && minimal.items.isEmpty(),
+        "omitted limit lists degrade to empty sets");
+
+    // Malformed RGBA must throw IllegalArgumentException (not StringIndexOutOfBoundsException)
+    Path badRoot = writeBadRgbaXml(work.resolve("res-bad"));
+    expectThrows(IllegalArgumentException.class, () -> AppearanceCatalog.load(badRoot), "malformed RGBA");
+
+    // Missing config degradation via loadOrFallback
+    AppearanceCatalog fallbackMissing = AppearanceCatalog.loadOrFallback(work.resolve("nonexistent"));
+    require(fallbackMissing.hasColor(0) && fallbackMissing.resolveColor(42).equals(AppearanceCatalog.DEFAULT_RGBA),
+        "missing catalog degrades cleanly");
+    AppearanceCatalog fallbackNull = AppearanceCatalog.loadOrFallback(null);
+    require(fallbackNull.resolveColor(1).equals(AppearanceCatalog.DEFAULT_RGBA), "null root degrades cleanly");
+  }
+
+  private static void testWardrobeStatusBonuses(Path dbPath) throws Exception {
+    try (var db = new Database(dbPath.toString(), SoloBalance.VANILLA)) {
+      seedWardrobeSchema(db);
+      var wear = List.of(
+          new Phase3Gear.Worn(1, 1, 1001L, 1L, "AvHead", "RARE", 100f, 1001L, 0, true, "",
+              "SET_A", "ATK|HP", "10|100"),
+          new Phase3Gear.Worn(1, 9, 1002L, 2L, "AvEv1", "RARE", 100f, 1002L, 0, true, "",
+              "SET_A", "ATK", "5"),
+          // Second EVENT slot (slot 10) for same SET_A: deduplicated to 1 EVENT part!
+          new Phase3Gear.Worn(1, 10, 1003L, 3L, "AvEv2", "RARE", 100f, 1003L, 0, true, "",
+              "SET_A", "DEF", "3"),
+          // Duplicate slot (1,1) should be ignored (no double stacking)
+          new Phase3Gear.Worn(1, 1, 1004L, 1L, "AvHeadDup", "RARE", 100f, 1004L, 0, true, "",
+              "SET_A", "ATK", "999"),
+          // Cosmetic AVATAR_LOOK (tab 2) must NEVER contribute item stats or set counts
+          new Phase3Gear.Worn(2, 4, 2001L, 4L, "LookUpper", "RARE", 100f, 2001L, 0, true, "",
+              "SET_A", "ATK", "500"),
+          new Phase3Gear.Worn(2, 7, 2002L, 5L, "LookLower", "RARE", 100f, 2002L, 0, true, "",
+              "SET_A", "HP", "500"),
+          // Combat BASIC tab (tab 0) must be ignored by WardrobeStatusBonuses
+          new Phase3Gear.Worn(0, 0, 3001L, 6L, "BasicSword", "RARE", 100f, 3001L, 0, true, "",
+              "", "ATK", "777"),
+          // Pet tab (tab 3) contributes item stats only
+          new Phase3Gear.Worn(3, 0, 4001L, 7L, "Pet1", "RARE", 100f, 4001L, 0, true, "PET_01",
+              "", "CRIT", "7"));
+
+      try (var conn = db.open()) {
+        var breakdown = WardrobeStatusBonuses.breakdown(conn, wear);
+        require(breakdown.skippedLookCount() == 2, "two AVATAR_LOOK items skipped");
+        require(Double.compare(breakdown.itemBonuses().get("ATK"), 15.0) == 0, "item ATK = 10 + 5");
+        require(Double.compare(breakdown.itemBonuses().get("HP"), 100.0) == 0, "item HP = 100");
+        require(Double.compare(breakdown.itemBonuses().get("DEF"), 3.0) == 0, "item DEF = 3");
+        require(Double.compare(breakdown.itemBonuses().get("CRIT"), 7.0) == 0, "pet CRIT = 7");
+        // SET_A has HEAD + EVENT (2 unique parts, NOT 3!). 2-piece ADD triggers (+20 ATK), 3-piece does NOT!
+        require(breakdown.setDetails().size() == 1, "only 2-piece ADD tier triggers");
+        var detail = breakdown.setDetails().get(0);
+        require("SET_A".equals(detail.setId())
+            && detail.matchedPieces() == 2
+            && detail.matchedParts().equals(Set.of("EVENT", "HEAD"))
+            && detail.minEquippedCount() == 2
+            && "ATK".equals(detail.statId())
+            && Double.compare(detail.value(), 20.0) == 0,
+            "exact deduplicated set breakdown");
+        require(Double.compare(breakdown.totalBonuses().get("ATK"), 35.0) == 0, "total ATK = 15 + 20");
+        require(WardrobeStatusBonuses.bonuses(conn, wear).equals(breakdown.totalBonuses()),
+            "bonuses() matches breakdown().totalBonuses()");
+      }
+    }
+  }
+
+  private static void testDyePointServiceAndRollback(Path dbPath, AppearanceCatalog catalog)
+      throws Exception {
+    try (var db = new Database(dbPath.toString(), SoloBalance.VANILLA)) {
+      seedAppearanceDb(db, catalog);
+      require(DyePointService.balance(db, 1L) == 25, "account 1 dye balance = 25");
+      require(DyePointService.balance(db, 999L) == 0, "missing account dye balance = 0");
+      require(DyePointService.balanceForCharacter(db, 1L) == 25, "character 1 dye balance = 25");
+      expectThrows(IllegalArgumentException.class, () -> DyePointService.balance(db, 0L), "invalid accountId");
+      expectThrows(IllegalArgumentException.class,
+          () -> DyePointService.balanceForCharacter(db, 999L), "unknown character balance");
+
+      // Multi-channel atomic dye: ch0 -> color 1 (cost 7), ch1 -> color 2 (cost 11) => total 18, balance 25 -> 7
+      var change = new AvatarDyes.Change(1, 1, Map.of(0, 1, 1, 2));
+      var receipt = DyePointService.applyChanges(db, 1L, List.of(change));
+      require(receipt.beforePoints() == 25 && receipt.afterPoints() == 7 && receipt.cost() == 18,
+          "multi-channel dye charge 25 -> 7");
+      require(receipt.palettes().get(501L).equals(Map.of(0, 1, 1, 2)), "persisted 2 channels");
+      require(DyePointService.balanceForCharacter(db, 1L) == 7, "balance updated to 7");
+
+      // Replaying same colors costs 0
+      var replay = DyePointService.applyChanges(db, 1L, List.of(change));
+      require(replay.cost() == 0 && replay.afterPoints() == 7, "replay costs 0");
+
+      // Insufficient balance rollback: ch2 -> color 1 (7) + ch3 -> color 2 (11) = 18 > 7
+      var tooExpensive = new AvatarDyes.Change(1, 1, Map.of(2, 1, 3, 2));
+      expectThrows(IllegalArgumentException.class,
+          () -> DyePointService.applyChanges(db, 1L, List.of(tooExpensive)), "insufficient points");
+      require(DyePointService.balanceForCharacter(db, 1L) == 7, "balance rolled back after insufficient points");
+      require(AvatarDyes.palette(db, 501L).equals(Map.of(0, 1, 1, 2)),
+          "all dye channels rolled back on insufficient points");
+
+      // Invalid channel & unknown color rejection
+      expectThrows(IllegalArgumentException.class,
+          () -> DyePointService.applyChanges(db, 1L, List.of(new AvatarDyes.Change(1, 1, Map.of(4, 1)))),
+          "invalid channel 4 rejected");
+      expectThrows(IllegalArgumentException.class,
+          () -> DyePointService.applyChanges(db, 1L, List.of(new AvatarDyes.Change(1, 1, Map.of(0, 999)))),
+          "unknown color 999 rejected");
+      // Non-dyeable item (slot 4, Dyeable=false)
+      expectThrows(IllegalArgumentException.class,
+          () -> DyePointService.applyChanges(db, 1L, List.of(new AvatarDyes.Change(1, 4, Map.of(0, 1)))),
+          "non-dyeable item rejected");
+      require(DyePointService.balanceForCharacter(db, 1L) == 7, "balance untouched after rejected dyes");
+    }
+  }
+
+  private static void testCharacterAppearanceServiceAndWire(Path dbPath, AppearanceCatalog catalog)
+      throws Exception {
+    try (var db = new Database(dbPath.toString(), SoloBalance.VANILLA)) {
+      seedAppearanceDb(db, catalog);
+      DyePointService.applyChanges(db, 1L, List.of(new AvatarDyes.Change(1, 1, Map.of(0, 1, 1, 2))));
+      Phase3Gear.visibility(db, 1L, Map.of(1, Map.of(1, true, 4, false)));
+      WearPreferences.setHidden(db, 1L, Map.of(0, true, 2, false));
+
+      var service = new CharacterAppearanceService();
+      var snap = service.snapshot(db, 1L);
+      require("HeroOne".equals(snap.actorId()), "resolved actor name");
+      require(snap.displayedParts().size() == 3, "avatar head, avatar upper, and look head");
+      var head = snap.displayedParts().get(0);
+      require(head.tab() == 1 && head.slot() == 1 && "HEAD".equals(head.equipPart()) && head.visible(),
+          "head part visible");
+      require(head.channelColors().size() == 2
+          && Float.compare(head.channelColors().get(0).r(), 0.25f) == 0
+          && Float.compare(head.channelColors().get(1).g(), 0.5f) == 0,
+          "resolved RGBA dye channels");
+      require(snap.wardrobeBonuses().skippedLookCount() == 1, "look item excluded from bonuses");
+      require(Double.compare(snap.wardrobeBonuses().totalBonuses().get("ATK"), 10.0) == 0,
+          "snapshot wardrobe bonus matches");
+
+      // Snapshot immutability checks
+      expectThrows(UnsupportedOperationException.class, () -> snap.displayedParts().clear(), "immutable parts");
+      expectThrows(UnsupportedOperationException.class, () -> snap.hiddenEquipments().put(9, true), "immutable hidden");
+
+      // Quick preset save -> mutate -> applyPreset -> restore
+      var preset0 = service.savePreset(db, 1L, 0, "TownStyle");
+      require(preset0.presetId() == 0 && "TownStyle".equals(preset0.name()), "preset saved");
+      require(service.listPresets(1L).size() == 1 && service.listPresets(2L).isEmpty(), "character isolated presets");
+
+      Phase3Gear.visibility(db, 1L, Map.of(1, Map.of(1, false, 4, true)));
+      WearPreferences.setHidden(db, 1L, Map.of(0, false, 2, true));
+      var mutated = service.snapshot(db, 1L);
+      require(!mutated.displayedParts().get(0).visible() && mutated.displayedParts().get(1).visible(),
+          "visibility mutated before preset switch");
+
+      var restored = service.applyPreset(db, 1L, 0);
+      require(restored.displayedParts().get(0).visible() && !restored.displayedParts().get(1).visible(),
+          "preset restored avatar visibility");
+      require(Boolean.TRUE.equals(restored.hiddenEquipments().get(0))
+          && Boolean.FALSE.equals(restored.hiddenEquipments().get(2)),
+          "preset restored hidden equipments");
+      require(service.deletePreset(1L, 0) && service.listPresets(1L).isEmpty(), "preset deleted");
+      expectThrows(IllegalArgumentException.class, () -> service.applyPreset(db, 1L, 0), "missing preset rejected");
+      expectThrows(IllegalArgumentException.class, () -> service.savePreset(db, 1L, 8, "Bad"), "preset >= 8 rejected");
+
+      // Town AOI / Other-player observer snapshot + AppearanceWireCheck byte-boundary verification
+      var observer = service.observerSnapshot(db, 1L, "HeroOne");
+      byte[] otherWire = RoleOtherPlayerNativeCodec.encode(minimalOtherPlayerMap(observer));
+      var verifiedOther = AppearanceWireCheck.verifyOtherPlayerPacket(otherWire);
+      require(((List<?>) verifiedOther.get("MinimumEquipRenderInfos")).size() == 3,
+          "observer render infos round-trip byte-for-byte");
+
+      // Trailing garbage byte must fail AppearanceWireCheck
+      byte[] trailing = Arrays.copyOf(otherWire, otherWire.length + 1);
+      expectThrows(RuntimeException.class, () -> AppearanceWireCheck.verifyOtherPlayerPacket(trailing),
+          "trailing byte rejected");
+
+      // Duplicate (Tab, Slot) in render infos must fail AppearanceWireCheck
+      var dupMap = minimalOtherPlayerMap(observer);
+      var dupList = new java.util.ArrayList<>(observer.toMinimumEquipRenderInfos());
+      dupList.add(dupList.get(0));
+      dupMap.put("MinimumEquipRenderInfos", dupList);
+      byte[] dupWire = RoleOtherPlayerNativeCodec.encode(dupMap);
+      expectThrows(AssertionError.class, () -> AppearanceWireCheck.verifyOtherPlayerPacket(dupWire),
+          "duplicate render slot rejected");
+
+      // VisibleAvatar packet check (16326)
+      byte[] visWire = RolePartialNativeCodec.encode(16326, minimalVisibleAvatarMap(db, 1L));
+      AppearanceWireCheck.verifyVisibleAvatarPacket(visWire);
+      byte[] visTrailing = Arrays.copyOf(visWire, visWire.length + 2);
+      expectThrows(RuntimeException.class, () -> AppearanceWireCheck.verifyVisibleAvatarPacket(visTrailing),
+          "visible avatar trailing bytes rejected");
+    }
+  }
+
+  private static Map<String, Object> minimalOtherPlayerMap(
+      CharacterAppearanceService.ObserverSnapshot observer) {
+    var player = new LinkedHashMap<String, Object>();
+    player.put("Serial", 1001L);
+    player.put("ActorId", observer.actorId());
+    player.put("Position", Map.of("X", 0f, "Y", 0f, "Z", 0f));
+    player.put("Direction", Map.of("X", 0f, "Z", 1f));
+    player.put("ObjectType", 1L);
+    player.put("Level", 10L);
+    player.put("MaxHp", 1000L);
+    player.put("MaxMp", 500L);
+    player.put("ClassType", "WARRIOR");
+    player.put("OidPlayer", 1L);
+    player.put("PetSerials", List.of());
+    player.put("VehicleHash", 0L);
+    player.put("VehicleSerial", 0L);
+    player.put("CustomizingData", Map.of("CustomizingPartDatas", List.of(), "SelectedSkinColorIndex", 0L));
+    player.put("SelectedTitleIds", List.of());
+    player.put("IsOvercome", 0L);
+    player.put("TransformNpcHash", 0L);
+    var root = new LinkedHashMap<String, Object>();
+    root.put("Player", player);
+    root.put("Status", List.of());
+    root.put("MinimumEquipRenderInfos", observer.toMinimumEquipRenderInfos());
+    root.put("BenefitType", 0L);
+    root.put("IsMembership", 0L);
+    root.put("DisableWeaponInVillage", 0L);
+    root.put("HiddenEquipments", List.of());
+    root.put("SubAvatarSlots", List.of());
+    root.put("NameDecoboard", 0L);
+    root.put("SpeechBubble", 0L);
+    root.put("AvatarSetVisualEffectInfos", List.of());
+    root.put("VipStep", 0L);
+    root.put("GraduateMentorName", "");
+    return root;
+  }
+
+  private static Map<String, Object> minimalVisibleAvatarMap(Database db, long cid) {
+    var root = new LinkedHashMap<String, Object>();
+    root.put("AccountId", "acc1");
+    root.put("PlayerId", "HeroOne");
+    root.put("TitleSubGroupRewardStatus", List.of());
+    root.put("TitleSubGroupStepReward", List.of());
+    root.put("TitleSubGroupStepRewardEventOption", List.of());
+    root.put("Tutorials", List.of());
+    root.put("SecondCharacterXpBonusLimitLevel", 0L);
+    root.put("EnableSecondCharacterXpBonus", 0L);
+    root.put("CustomizingData", Map.of("CustomizingPartDatas", List.of(), "SelectedSkinColorIndex", 0L));
+    root.put("SubAvatarSlots", List.of());
+    root.put("StageLimits", List.of());
+    root.put("VolatileEventInfo", Map.of("OnTimeEventIds", List.of(), "EffectiveEventIds", List.of()));
+    root.put("MarketAccountUsage", 0L);
+    root.put("MarketCharacterUsage", 0L);
+    root.put("CashExchangeAccountUsage", 0L);
+    root.put("CashExchangeCharacterUsage", 0L);
+    root.put("MailAccountUsage", 0L);
+    root.put("MailCharacterUsage", 0L);
+    root.put("RecoveredFatigues", List.of());
+    root.put("GoldTradeAccountUsage", 0L);
+    root.put("GoldTradeCharacterUsage", 0L);
+    root.put("PersonalTradeUsage", 0L);
+    root.put("VisibleAvatar", WearPreferences.avatar(db, cid));
+    root.put("DailyItemUseCounts", List.of());
+    root.put("PlayerBankItemLockInfos", List.of());
+    root.put("AvatarBankItemLockInfos", List.of());
+    root.put("StashItemLockInfos", List.of());
+    root.put("ItemLockCount", 0L);
+    root.put("IsExistOldSkills", 0L);
+    return root;
+  }
+
+  private static void seedWardrobeSchema(Database db) throws Exception {
+    sql(db,
+        "CREATE TABLE EquipmentSetInfo(row_id INTEGER PRIMARY KEY,Id TEXT,EquipParts TEXT,src_file TEXT)",
+        "CREATE TABLE EquipEffectInfo(row_id INTEGER PRIMARY KEY,_parent_table TEXT,_parent_row_id TEXT,MinEquipedCount INTEGER)",
+        "CREATE TABLE IncreaseStatus(row_id INTEGER PRIMARY KEY,_parent_table TEXT,_parent_row_id TEXT,Id TEXT,IncreaseType TEXT,Value REAL)",
+        "INSERT INTO EquipmentSetInfo VALUES(1,'SET_A','HEAD|EVENT|UPPER','Item/EquipmentSetAvatarInfo_CN.xml')",
+        "INSERT INTO EquipEffectInfo VALUES(10,'EquipmentSetInfo','1',2),(11,'EquipmentSetInfo','1',3)",
+        "INSERT INTO IncreaseStatus VALUES(100,'EquipEffectInfo','10','ATK','ADD',20.0),"
+            + "(101,'EquipEffectInfo','10','ATK','MULTIPLY',99.0),"
+            + "(102,'EquipEffectInfo','11','ATK','ADD',50.0)");
+  }
+
+  private static void seedAppearanceDb(Database db, AppearanceCatalog catalog) throws Exception {
+    seedWardrobeSchema(db);
+    sql(db,
+        "CREATE TABLE game_character(id INTEGER PRIMARY KEY,account_id INTEGER,name TEXT,delete_at TEXT)",
+        "CREATE TABLE account_dye_point(account_id INTEGER PRIMARY KEY,points INTEGER)",
+        "CREATE TABLE AvatarDyePaletteInfo(IsNormal TEXT,PaletteColorTable TEXT,RequiredDyePoint INTEGER)",
+        "CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY,Id TEXT,Grade TEXT,Dyeable TEXT,"
+            + "EquipInfo_EquipPart TEXT,EquipInfo_PetInfoId TEXT,EquipInfo_EquipmentSetInfoId TEXT,"
+            + "EquipInfo_Status_key TEXT,EquipInfo_Status_value TEXT)",
+        "CREATE TABLE character_inventory(id INTEGER PRIMARY KEY,character_id INTEGER,slot_key INTEGER,"
+            + "slot_index INTEGER,item_serial INTEGER,item_serial_hi INTEGER DEFAULT 0,item_row_id INTEGER,"
+            + "item_id TEXT,tab INTEGER,equipped INTEGER,grade TEXT DEFAULT 'RARE',durability REAL DEFAULT 100.0,"
+            + "enhance_level INTEGER DEFAULT 0)",
+        "CREATE TABLE track2_mail(id INTEGER PRIMARY KEY)",
+        "CREATE TABLE game_guild(id INTEGER PRIMARY KEY,novice INTEGER,level INTEGER)",
+        "CREATE TABLE guild_member(character_id INTEGER PRIMARY KEY,guild_id INTEGER)",
+        "CREATE TABLE character_fatigue(character_id INTEGER,business_day TEXT,base_spent INTEGER,membership_spent INTEGER)",
+        "INSERT INTO game_character VALUES(1,1,'HeroOne',NULL)",
+        "INSERT INTO account_dye_point VALUES(1,25)",
+        "INSERT INTO AvatarDyePaletteInfo VALUES('true','1',7),('true','2',11)",
+        "INSERT INTO ItemInfo VALUES(1,'AvHead','RARE','true','HEAD','','','ATK','10'),"
+            + "(2,'AvUpper','RARE','false','UPPER','','','',''),"
+            + "(3,'LookHead','RARE','true','HEAD','','','ATK','500')",
+        "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_row_id,item_id,tab,equipped)"
+            + " VALUES(501,1,0,-1,501,1,'AvHead',4,1),(502,1,0,-1,502,2,'AvUpper',4,1),(503,1,0,-1,503,3,'LookHead',4,1)");
+    try (var conn = db.open()) {
+      GearRevisionSchema.schema(conn);
+      WearPreferences.schema(conn);
+      SoloGuildProgress.schema(conn);
+    }
+    SoloGuildProgress.configure(db, catalog);
+    sql(db,
+        "INSERT INTO p3_worn(character_id,tab,slot,instance,visible) VALUES(1,1,1,501,1),(1,1,4,502,1),(1,2,1,503,1)");
+  }
+
+  private static Path writeValidXmlCatalog(Path root) throws Exception {
+    Path itemDir = root.resolve("Common/Database/Item");
+    Files.createDirectories(itemDir);
+    Files.writeString(itemDir.resolve("AvatarDyeColorInfo.xml"), """
+        <Root><AvatarDyeColorInfo>
+          <ColorInfoList>
+            <item><key value="0"/><value value="(1.0, 1.0, 1.0, 1.0)"/></item>
+            <item><key value="1"/><value value="(0.25, 0.75, 0.5, 1.0)"/></item>
+            <item><key value="2"/><value value="(0.1, 0.5, 0.9, 1.0)"/></item>
+          </ColorInfoList>
+          <LimitedEquipPartList><item value="FOOTPRINT"/></LimitedEquipPartList>
+          <LimitedGradeList><item value="BANNED_GRADE"/></LimitedGradeList>
+          <LimitedItemList><item value="BannedHat"/></LimitedItemList>
+        </AvatarDyeColorInfo></Root>
+        """);
+    Files.writeString(root.resolve("Common/Database/GuildInfo.xml"), """
+        <Root><GuildInfo>
+          <MaxLevel value="2"/>
+          <XpTable><item value="0"/><item value="100"/></XpTable>
+          <ConnectionGainGuildXp value="10"/>
+          <SpentFatigueGainGuildXp value="2"/>
+          <SpGainPerLevelUp value="1"/>
+          <Skills><item><Id value="GUILD_PASSIVE_01"/></item></Skills>
+        </GuildInfo></Root>
+        """);
+    return root;
+  }
+
+  private static Path writeMinimalXmlWithoutLimits(Path root) throws Exception {
+    Path itemDir = root.resolve("Common/Database/Item");
+    Files.createDirectories(itemDir);
+    Files.writeString(itemDir.resolve("AvatarDyeColorInfo.xml"), """
+        <Root><AvatarDyeColorInfo>
+          <ColorInfoList><item><key value="0"/><value value="(1.0,1.0,1.0,1.0)"/></item></ColorInfoList>
+        </AvatarDyeColorInfo></Root>
+        """);
+    Files.writeString(root.resolve("Common/Database/GuildInfo.xml"), """
+        <Root><GuildInfo>
+          <MaxLevel value="1"/><XpTable><item value="0"/></XpTable>
+          <ConnectionGainGuildXp value="5"/><SpentFatigueGainGuildXp value="1"/>
+          <SpGainPerLevelUp value="1"/><Skills><item><Id value="G1"/></item></Skills>
+        </GuildInfo></Root>
+        """);
+    return root;
+  }
+
+  private static Path writeBadRgbaXml(Path root) throws Exception {
+    Path itemDir = root.resolve("Common/Database/Item");
+    Files.createDirectories(itemDir);
+    Files.writeString(itemDir.resolve("AvatarDyeColorInfo.xml"), """
+        <Root><AvatarDyeColorInfo>
+          <ColorInfoList><item><key value="0"/><value value="X"/></item></ColorInfoList>
+        </AvatarDyeColorInfo></Root>
+        """);
+    Files.writeString(root.resolve("Common/Database/GuildInfo.xml"), """
+        <Root><GuildInfo>
+          <MaxLevel value="1"/><XpTable><item value="0"/></XpTable>
+          <ConnectionGainGuildXp value="5"/><SpentFatigueGainGuildXp value="1"/>
+          <SpGainPerLevelUp value="1"/><Skills><item><Id value="G1"/></item></Skills>
+        </GuildInfo></Root>
+        """);
+    return root;
+  }
+
+  private static void sql(Database db, String... statements) throws Exception {
+    try (var conn = db.open(); var st = conn.createStatement()) {
+      for (String s : statements) {
+        st.execute(s);
+      }
+    }
+  }
+
+  @FunctionalInterface
+  private interface ThrowingRunnable {
+    void run() throws Exception;
+  }
+
+  private static void expectThrows(
+      Class<? extends Throwable> expected, ThrowingRunnable action, String label) {
+    checks++;
+    try {
+      action.run();
+    } catch (Throwable caught) {
+      if (expected.isInstance(caught)) {
+        return;
+      }
+      throw new AssertionError("FAIL " + label + ": unexpected " + caught, caught);
+    }
+    throw new AssertionError("FAIL " + label + ": expected " + expected.getSimpleName());
+  }
+
+  private static void require(boolean ok, String label) {
+    checks++;
+    if (!ok) {
+      throw new AssertionError("FAIL: " + label);
+    }
+  }
+
+  private static void deleteTree(Path root) throws Exception {
+    if (!Files.exists(root)) {
+      return;
+    }
+    try (var walk = Files.walk(root)) {
+      walk.sorted((a, b) -> b.compareTo(a)).forEach(p -> p.toFile().delete());
+    }
+  }
+}

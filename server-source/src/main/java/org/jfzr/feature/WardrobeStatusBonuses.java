@@ -5,43 +5,99 @@
 
 package org.jfzr.feature;
 
+import static org.jfzr.feature.Phase3Gear.part;
+
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.TreeSet;
+import org.jfzr.data.Database;
 import org.jfzr.feature.Phase3Gear.Worn;
-import static org.jfzr.feature.Phase3Gear.part;
 
-final class WardrobeStatusBonuses {
+public final class WardrobeStatusBonuses {
   private WardrobeStatusBonuses() {}
 
+  public record SetBonusDetail(
+      String setId,
+      int matchedPieces,
+      Set<String> matchedParts,
+      int minEquippedCount,
+      String statId,
+      double value) {
+    public SetBonusDetail {
+      matchedParts = Set.copyOf(new TreeSet<>(matchedParts));
+    }
+  }
+
+  public record BonusBreakdown(
+      Map<String, Double> itemBonuses,
+      Map<String, Double> setBonuses,
+      List<SetBonusDetail> setDetails,
+      Map<String, Double> totalBonuses,
+      int skippedLookCount) {
+    public BonusBreakdown {
+      itemBonuses = Map.copyOf(new TreeMap<>(itemBonuses));
+      setBonuses = Map.copyOf(new TreeMap<>(setBonuses));
+      setDetails = List.copyOf(setDetails);
+      totalBonuses = Map.copyOf(new TreeMap<>(totalBonuses));
+    }
+  }
+
   private static void applyAvatarSetRows(
-      java.sql.PreparedStatement findEquipmentSetInfo, Set<String> parts, Map<String, Double> stats)
+      java.sql.PreparedStatement findEquipmentSetInfo,
+      String setId,
+      Set<String> parts,
+      Map<String, Double> setStats,
+      List<SetBonusDetail> details)
       throws SQLException {
     try (var rows = findEquipmentSetInfo.executeQuery()) {
       while (rows.next()) {
-        var eligible = new HashSet<>(parts);
-        if (rows.getString(5) != null) {
-          eligible.retainAll(List.of(rows.getString(5).split("\\|")));
-        }
-        if (eligible.size() >= rows.getInt(1) && "ADD".equals(rows.getString(3))) {
-          stats.merge(rows.getString(2), rows.getDouble(4), Double::sum);
+        var eligible = eligibleParts(parts, rows.getString(5));
+        int minCount = rows.getInt(1);
+        String statId = rows.getString(2);
+        String increaseType = rows.getString(3);
+        double value = rows.getDouble(4);
+        if (eligible.size() >= minCount && "ADD".equals(increaseType) && Double.isFinite(value)) {
+          setStats.merge(statId, value, Double::sum);
+          details.add(new SetBonusDetail(setId, eligible.size(), eligible, minCount, statId, value));
         }
       }
     }
   }
 
+  private static Set<String> eligibleParts(Set<String> wornParts, String allowedRaw) {
+    var eligible = new TreeSet<>(wornParts);
+    if (allowedRaw == null || allowedRaw.isBlank()) {
+      return eligible;
+    }
+    var allowed = new LinkedHashSet<String>();
+    for (String token : allowedRaw.split("\\|")) {
+      if (!token.isBlank()) {
+        allowed.add(token.trim());
+      }
+    }
+    eligible.retainAll(allowed);
+    return eligible;
+  }
+
   private static void applyAvatarSetBonuses(
-      Connection connection, Map<String, Set<String>> counts, Map<String, Double> stats)
+      Connection connection,
+      Map<String, Set<String>> counts,
+      Map<String, Double> setStats,
+      List<SetBonusDetail> details)
       throws SQLException {
     if (counts.isEmpty()) {
       return;
     }
+    var sortedSets = new TreeMap<>(counts);
     try (var findEquipmentSetInfo =
         connection.prepareStatement(
             "SELECT e.MinEquipedCount,s.Id,s.IncreaseType,s.Value,t.EquipParts FROM"
@@ -51,16 +107,15 @@ final class WardrobeStatusBonuses {
                 + " s._parent_row_id=CAST(e.row_id AS TEXT) WHERE t.Id=? AND"
                 + " t.src_file='Item/EquipmentSetAvatarInfo_CN.xml' ORDER BY"
                 + " e.row_id,s.row_id")) {
-      for (var ce : counts.entrySet()) {
+      for (var ce : sortedSets.entrySet()) {
         findEquipmentSetInfo.setString(1, ce.getKey());
-        applyAvatarSetRows(findEquipmentSetInfo, ce.getValue(), stats);
+        applyAvatarSetRows(findEquipmentSetInfo, ce.getKey(), ce.getValue(), setStats, details);
       }
     }
   }
 
-  private static void mergeWornStatus(Worn worn, Map<String, Double> stats)
-      throws SQLException {
-    if (worn.keys() == null) {
+  private static void mergeWornStatus(Worn worn, Map<String, Double> stats) throws SQLException {
+    if (worn.keys() == null || worn.keys().isBlank()) {
       return;
     }
     String[] keys = worn.keys().split("\\|");
@@ -77,23 +132,76 @@ final class WardrobeStatusBonuses {
     }
   }
 
-  static Map<String, Double> bonuses(Connection connection, List<Worn> wear)
+  public static BonusBreakdown breakdown(Connection connection, List<Worn> wear)
       throws SQLException {
-    var stats = new TreeMap<String, Double>();
+    if (wear == null || wear.isEmpty()) {
+      return new BonusBreakdown(Map.of(), Map.of(), List.of(), Map.of(), 0);
+    }
+    var itemStats = new TreeMap<String, Double>();
+    var setStats = new TreeMap<String, Double>();
+    var details = new ArrayList<SetBonusDetail>();
     var counts = new HashMap<String, Set<String>>();
+    var seenSlots = new HashSet<String>();
+    var seenInstances = new HashSet<Long>();
+    int skippedLookCount = 0;
     for (var currentWorn : wear) {
-      if (currentWorn.tab() == 2) {
+      if (currentWorn == null) {
         continue;
       }
-
-      mergeWornStatus(currentWorn, stats);
-      if (currentWorn.tab() == 1 && !currentWorn.set().isBlank()) {
-        counts
-            .computeIfAbsent(currentWorn.set(), unused -> new HashSet<>())
-            .add(part(1, currentWorn.slot()));
+      if (currentWorn.tab() == 2) {
+        skippedLookCount++;
+        continue;
       }
+      if (currentWorn.tab() != 1 && currentWorn.tab() != 3) {
+        continue;
+      }
+      if (!recordUniqueWorn(currentWorn, seenSlots, seenInstances)) {
+        continue;
+      }
+      mergeWornStatus(currentWorn, itemStats);
+      recordSetPart(currentWorn, counts);
     }
-    applyAvatarSetBonuses(connection, counts, stats);
-    return Map.copyOf(stats);
+    applyAvatarSetBonuses(connection, counts, setStats, details);
+    var total = combineTotals(itemStats, setStats);
+    return new BonusBreakdown(itemStats, setStats, details, total, skippedLookCount);
+  }
+
+  private static boolean recordUniqueWorn(
+      Worn worn, Set<String> seenSlots, Set<Long> seenInstances) {
+    if (!seenSlots.add(worn.tab() + ":" + worn.slot())) {
+      return false;
+    }
+    return worn.instance() <= 0 || seenInstances.add(worn.instance());
+  }
+
+  private static void recordSetPart(Worn worn, Map<String, Set<String>> counts) {
+    if (worn.tab() == 1 && worn.set() != null && !worn.set().isBlank()) {
+      counts
+          .computeIfAbsent(worn.set(), unused -> new HashSet<>())
+          .add(part(1, worn.slot()));
+    }
+  }
+
+  private static Map<String, Double> combineTotals(
+      Map<String, Double> itemStats, Map<String, Double> setStats) {
+    var total = new TreeMap<>(itemStats);
+    setStats.forEach((stat, value) -> total.merge(stat, value, Double::sum));
+    return total;
+  }
+
+  public static BonusBreakdown breakdown(Database db, long characterId) {
+    if (db == null || characterId <= 0) {
+      throw new IllegalArgumentException("Invalid character for wardrobe breakdown");
+    }
+    var worn = Phase3Gear.worn(db, characterId);
+    try (var connection = db.open()) {
+      return breakdown(connection, worn);
+    } catch (SQLException sqlFailure) {
+      throw new IllegalStateException("Read wardrobe status breakdown", sqlFailure);
+    }
+  }
+
+  static Map<String, Double> bonuses(Connection connection, List<Worn> wear) throws SQLException {
+    return breakdown(connection, wear).totalBonuses();
   }
 }
