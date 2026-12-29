@@ -32,20 +32,27 @@ public final class StyleDirectorEngine {
       return new StyleReport(0.0, MIN_SCORE, StyleRank.D, 0);
     }
     Map<Integer, Integer> counts = new HashMap<>();
-    for (int id : recentSkillIds) {
-      counts.merge(id, 1, Integer::sum);
+    int validCount = 0;
+    for (Integer id : recentSkillIds) {
+      if (id != null) {
+        counts.merge(id, 1, Integer::sum);
+        validCount++;
+      }
     }
-    double n = recentSkillIds.size();
+    if (validCount == 0) {
+      return new StyleReport(0.0, MIN_SCORE, StyleRank.D, 0);
+    }
+    double n = validCount;
     double entropy = 0.0;
     for (int c : counts.values()) {
       double p = c / n;
       entropy -= p * (Math.log(p) / Math.log(2.0));
     }
-    double diversityScore = entropy * 30.0 + Math.min(20.0, recentSkillIds.size() * 1.5);
+    double diversityScore = entropy * 30.0 + Math.min(20.0, validCount * 1.5);
     double bonus = Math.clamp(perfectParries, 0, 100) * 14.0
         + Math.clamp(perfectEvades, 0, 100) * 10.0
         + Math.clamp(superArmorBreaks, 0, 100) * 12.0;
-    double spamPenalty = counts.size() == 1 && recentSkillIds.size() >= 3 ? 0.35 : 1.0;
+    double spamPenalty = counts.size() == 1 && validCount >= 3 ? 0.35 : 1.0;
     double score = Math.clamp((diversityScore + bonus) * spamPenalty, MIN_SCORE, MAX_SCORE);
     return new StyleReport(entropy, score, rankForScore(score), counts.size());
   }
@@ -92,6 +99,7 @@ public final class StyleDirectorEngine {
   }
 
   public double evaluateSdfDistance(TelegraphHazard h, double px, double pz) {
+    validateHazard(h, px, pz);
     double dx = px - h.originX();
     double dz = pz - h.originZ();
     double dist = Math.hypot(dx, dz);
@@ -117,6 +125,26 @@ public final class StyleDirectorEngine {
         yield Math.hypot(dx - ux * t, dz - uz * t) - h.innerRadius();
       }
     };
+  }
+
+  private static void validateHazard(TelegraphHazard h, double px, double pz) {
+    if (h == null || h.shape() == null) {
+      throw new IllegalArgumentException("TelegraphHazard and shape must not be null");
+    }
+    if (!Double.isFinite(px)
+        || !Double.isFinite(pz)
+        || !Double.isFinite(h.originX())
+        || !Double.isFinite(h.originZ())
+        || !Double.isFinite(h.dirX())
+        || !Double.isFinite(h.dirZ())
+        || !Double.isFinite(h.outerRadius())
+        || !Double.isFinite(h.innerRadius())
+        || !Double.isFinite(h.halfAngleRad())) {
+      throw new IllegalArgumentException("TelegraphHazard parameters and point must be finite");
+    }
+    if (h.outerRadius() < 0.0 || h.innerRadius() < 0.0) {
+      throw new IllegalArgumentException("TelegraphHazard radii must be non-negative");
+    }
   }
 
   private static StyleRank rankForScore(double s) {

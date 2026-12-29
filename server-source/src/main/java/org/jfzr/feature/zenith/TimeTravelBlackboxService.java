@@ -177,6 +177,12 @@ public final class TimeTravelBlackboxService {
     if (frame == null) {
       throw new IllegalArgumentException("TickFrame must not be null");
     }
+    if (!Double.isFinite(frame.playerX()) || !Double.isFinite(frame.playerZ())) {
+      throw new IllegalArgumentException("TickFrame coordinates must be finite");
+    }
+    if (frame.playerHp() < 0 || frame.bossHp() < 0) {
+      throw new IllegalArgumentException("TickFrame HP values must be non-negative");
+    }
     RingLog log = getOrCreateLog(sessionId);
     synchronized (log) {
       log.append(frame);
@@ -231,13 +237,21 @@ public final class TimeTravelBlackboxService {
     if (frames.isEmpty()) {
       return tape.startTick() == 0L && tape.endTick() == 0L;
     }
-    if (tape.startTick() != frames.getFirst().tick() || tape.endTick() != frames.getLast().tick()) {
+    TickFrame first = frames.getFirst();
+    TickFrame last = frames.getLast();
+    if (first == null || last == null) {
       return false;
     }
+    if (tape.startTick() != first.tick() || tape.endTick() != last.tick()) {
+      return false;
+    }
+    TickFrame prev = first;
     for (int i = 1; i < frames.size(); i++) {
-      if (frames.get(i).tick() <= frames.get(i - 1).tick()) {
+      TickFrame curr = frames.get(i);
+      if (curr == null || curr.tick() <= prev.tick()) {
         return false;
       }
+      prev = curr;
     }
     return true;
   }
