@@ -31,8 +31,8 @@ public final class AppearanceWireCheck {
   }
 
   private static void verifyScene(Path dir, int slot, String[] args) throws Exception {
-    var scene =
-        RoleScenePlayerNativeCodec.decode(Files.readAllBytes(dir.resolve("scene.bin"))).values();
+    byte[] raw = Files.readAllBytes(dir.resolve("scene.bin"));
+    var scene = verifySceneRenderPacket(raw);
     boolean av = false, pt = false;
     for (Object value : list(scene, "MinimumEquipRenderInfos")) {
       var pair = m(value);
@@ -42,7 +42,9 @@ public final class AppearanceWireCheck {
         check(
             args[2].equals(lookup.get("ItemId")) && integer(lookup.get("IsVisible")) == 1,
             "scene visible avatar");
-        var currentLookup = m(list(lookup, "ChannelColors").get(0));
+        var channelColors = list(lookup, "ChannelColors");
+        check(!channelColors.isEmpty(), "scene dye channels present");
+        var currentLookup = m(channelColors.get(0));
         String[] rgba = {"R", "G", "B", "A"};
         for (int i = 0; i < 4; i++) {
           check(
@@ -64,12 +66,144 @@ public final class AppearanceWireCheck {
     check(av && pt, "both native render entries");
   }
 
+  public static Map<String, Object> verifySceneRenderPacket(byte[] payload) {
+    check(payload != null && payload.length > 0, "empty scene packet");
+    var decoded = RoleScenePlayerNativeCodec.decode(payload).values();
+    verifyRenderEntries(list(decoded, "MinimumEquipRenderInfos"));
+    byte[] reencoded = RoleScenePlayerNativeCodec.encode(decoded);
+    check(Arrays.equals(payload, reencoded), "scene packet byte boundary mismatch");
+    return decoded;
+  }
+
+  public static Map<String, Object> verifyOtherPlayerPacket(byte[] payload) {
+    check(payload != null && payload.length > 0, "empty other-player packet");
+    var decoded = RoleOtherPlayerNativeCodec.decode(payload).values();
+    verifyRenderEntries(list(decoded, "MinimumEquipRenderInfos"));
+    byte[] reencoded = RoleOtherPlayerNativeCodec.encode(decoded);
+    check(Arrays.equals(payload, reencoded), "other-player packet byte boundary mismatch");
+    return decoded;
+  }
+
+  public static Map<String, Object> verifyRoleEquipGroupsPacket(byte[] payload) {
+    check(payload != null && payload.length > 0, "empty equip-groups packet");
+    var decoded = RolePartialNativeCodec.decode(48117, payload).values();
+    var groups = list(decoded, "EquipItems");
+    check(groups != null && !groups.isEmpty(), "missing equip groups");
+    for (Object groupObj : groups) {
+      verifyEquipGroup(m(groupObj));
+    }
+    byte[] reencoded = RolePartialNativeCodec.encode(48117, decoded);
+    check(Arrays.equals(payload, reencoded), "equip-groups packet byte boundary mismatch");
+    return decoded;
+  }
+
+  public static Map<String, Object> verifyVisibleAvatarPacket(byte[] payload) {
+    check(payload != null && payload.length > 0, "empty visible-avatar packet");
+    var decoded = RolePartialNativeCodec.decode(16326, payload).values();
+    var visible = list(decoded, "VisibleAvatar");
+    check(visible != null, "missing VisibleAvatar list");
+    for (Object tabEntry : visible) {
+      verifyVisibleTab(m(tabEntry));
+    }
+    byte[] reencoded = RolePartialNativeCodec.encode(16326, decoded);
+    check(Arrays.equals(payload, reencoded), "visible-avatar packet byte boundary mismatch");
+    return decoded;
+  }
+
+  private static void verifyRenderEntries(List<?> entries) {
+    check(entries != null, "missing MinimumEquipRenderInfos");
+    var seen = new HashSet<String>();
+    for (Object entryObj : entries) {
+      var pair = m(entryObj);
+      var key = m(pair.get("Key"));
+      int tab = (int) integer(key.get("Tab"));
+      int slot = (int) integer(key.get("Slot"));
+      check(isValidRenderSlot(tab, slot), "invalid render slot tab=" + tab + " slot=" + slot);
+      check(seen.add(tab + ":" + slot), "duplicate render slot tab=" + tab + " slot=" + slot);
+      verifyRenderValue(m(pair.get("Value")));
+    }
+  }
+
+  private static boolean isValidRenderSlot(int tab, int slot) {
+    if (tab == 0) {
+      return slot >= 0 && slot < 32;
+    }
+    return AppearanceCatalog.isValidWearSlot(tab, slot);
+  }
+
+  private static void verifyRenderValue(Map<String, Object> value) {
+    Object itemId = value.get("ItemId");
+    check(itemId instanceof String, "missing render ItemId");
+    if (((String) itemId).isEmpty()) {
+      return;
+    }
+    long isVisible = integer(value.get("IsVisible"));
+    long isBroken = integer(value.get("IsBroken"));
+    check(isVisible == 0 || isVisible == 1, "invalid IsVisible flag");
+    check(isBroken == 0 || isBroken == 1, "invalid IsBroken flag");
+    var colors = list(value, "ChannelColors");
+    check(colors != null && colors.size() <= AppearanceCatalog.MAX_DYE_CHANNELS, "too many dye channels");
+    for (Object colorObj : colors) {
+      verifyRgbaMap(m(colorObj));
+    }
+  }
+
+  private static void verifyRgbaMap(Map<String, Object> rgba) {
+    for (String component : List.of("R", "G", "B", "A")) {
+      Object raw = rgba.get(component);
+      check(raw instanceof Number, "missing RGBA " + component);
+      float val = ((Number) raw).floatValue();
+      check(Float.isFinite(val), "non-finite RGBA " + component);
+    }
+  }
+
+  private static void verifyEquipGroup(Map<String, Object> group) {
+    var slots = list(group, "Value");
+    check(slots != null, "missing equip group slots");
+    for (Object slotObj : slots) {
+      var item = m(m(slotObj).get("Item"));
+      var dyeColors = list(item, "DyePartColors");
+      if (dyeColors == null) {
+        continue;
+      }
+      verifyDyePartColors(dyeColors);
+    }
+  }
+
+  private static void verifyDyePartColors(List<?> dyeColors) {
+    check(dyeColors.size() <= AppearanceCatalog.MAX_DYE_CHANNELS, "excess DyePartColors");
+    var channels = new HashSet<Integer>();
+    for (Object entryObj : dyeColors) {
+      var entry = m(entryObj);
+      int ch = (int) integer(entry.get("Key"));
+      int color = (int) integer(entry.get("Value"));
+      check(AppearanceCatalog.isValidChannel(ch), "invalid dye channel " + ch);
+      check(color >= 0, "negative dye color " + color);
+      check(channels.add(ch), "duplicate dye channel " + ch);
+    }
+  }
+
+  private static void verifyVisibleTab(Map<String, Object> tabEntry) {
+    int tab = (int) integer(tabEntry.get("Key"));
+    check(tab == 1 || tab == 2, "invalid VisibleAvatar tab " + tab);
+    var slots = list(tabEntry, "Value");
+    check(slots != null && slots.size() <= AppearanceCatalog.AVATAR_SLOT_COUNT, "excess VisibleAvatar slots");
+    var seenSlots = new HashSet<Integer>();
+    for (Object slotObj : slots) {
+      var slotEntry = m(slotObj);
+      int slot = (int) integer(slotEntry.get("Key"));
+      long flag = integer(slotEntry.get("Value"));
+      check(AppearanceCatalog.isValidWearSlot(tab, slot), "invalid VisibleAvatar slot " + slot);
+      check(flag == 0 || flag == 1, "invalid VisibleAvatar flag " + flag);
+      check(seenSlots.add(slot), "duplicate VisibleAvatar slot " + slot);
+    }
+  }
+
   public static void main(String[] args) throws Exception {
+    check(args != null && args.length >= 10, "expected 10 wire check arguments");
     Path dir = Path.of(args[0]);
     int slot = Integer.parseInt(args[1]), expectedHash = ItemHash.of(args[2]);
-    var groups =
-        RolePartialNativeCodec.decode(48117, Files.readAllBytes(dir.resolve("groups.bin")))
-            .values();
+    var groups = verifyRoleEquipGroupsPacket(Files.readAllBytes(dir.resolve("groups.bin")));
     var avatar = m(m(list(m(list(groups, "EquipItems").get(1)), "Value").get(slot)).get("Item"));
     check(
         integer(avatar.get("ItemHash")) == Integer.toUnsignedLong(expectedHash),

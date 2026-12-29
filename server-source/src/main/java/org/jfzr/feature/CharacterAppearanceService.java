@@ -1,0 +1,364 @@
+// 【模块职责】聚合角色外显部位、染色色值、快捷外观预设切换与城镇 AOI 不可变外观快照。
+// 【上游入口与下游输出】读取 Phase3Gear、AvatarDyes、WearPreferences 与 WardrobeStatusBonuses，输出不可变外观与观察快照。
+// 【线程模型与不变量】预设表按角色并发安全隔离，切换预设仅写入合法显隐偏好，不凭空造装备、不绕过染色扣点。
+// 【安全修改指南（供人类与轻量 AI 阅读）】变更后运行 CharacterAppearanceRegression 与 WardrobeCommitRegression。
+
+package org.jfzr.feature;
+
+import java.sql.Connection;
+import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.TreeMap;
+import java.util.concurrent.ConcurrentHashMap;
+import org.jfzr.data.Database;
+
+/** Aggregates immutable character appearance views, quick presets, and AOI observer snapshots. */
+public final class CharacterAppearanceService {
+  public static final int MAX_PRESETS = 8;
+
+  private final ConcurrentHashMap<Long, ConcurrentHashMap<Integer, AppearancePreset>> presets =
+      new ConcurrentHashMap<>();
+
+  public record RgbaColor(float r, float g, float b, float a) {
+    public RgbaColor {
+      if (!Float.isFinite(r) || !Float.isFinite(g) || !Float.isFinite(b) || !Float.isFinite(a)) {
+        throw new IllegalArgumentException("Non-finite RGBA color component");
+      }
+    }
+
+    public Map<String, Float> toWireMap() {
+      return Map.of("R", r, "G", g, "B", b, "A", a);
+    }
+  }
+
+  public record DisplayedPart(
+      int tab,
+      int slot,
+      String equipPart,
+      long instanceId,
+      String itemId,
+      String gradeId,
+      int enhanceLevel,
+      float durability,
+      boolean visible,
+      boolean broken,
+      String petInfoId,
+      String setId,
+      Map<Integer, Integer> dyeChannels,
+      List<RgbaColor> channelColors) {
+    public DisplayedPart {
+      equipPart = Objects.requireNonNull(equipPart, "equipPart");
+      itemId = Objects.requireNonNull(itemId, "itemId");
+      gradeId = Objects.toString(gradeId, "");
+      petInfoId = Objects.toString(petInfoId, "");
+      setId = Objects.toString(setId, "");
+      dyeChannels = Map.copyOf(new TreeMap<>(dyeChannels));
+      channelColors = List.copyOf(channelColors);
+    }
+
+    public Map<String, Object> toRenderInfoEntry() {
+      var value = new LinkedHashMap<String, Object>();
+      value.put("ItemId", itemId);
+      value.put("OptionId", "");
+      value.put("EnhanceLevel", enhanceLevel);
+      value.put("Durability", durability);
+      value.put("IsVisible", visible ? 1 : 0);
+      value.put("IsBroken", broken ? 1 : 0);
+      value.put("GradeId", gradeId);
+      value.put("GivenName", "");
+      value.put("PetInfoId", petInfoId);
+      value.put("PetExp", 0);
+      value.put("ChannelColors", channelColors.stream().map(RgbaColor::toWireMap).toList());
+      return Map.of("Key", Map.of("Tab", tab, "Slot", slot), "Value", Map.copyOf(value));
+    }
+  }
+
+  public record ObserverSnapshot(
+      long characterId,
+      String actorId,
+      long revision,
+      List<DisplayedPart> renderParts,
+      Map<Integer, Boolean> hiddenEquipments) {
+    public ObserverSnapshot {
+      actorId = Objects.toString(actorId, "");
+      renderParts = List.copyOf(renderParts);
+      hiddenEquipments = Map.copyOf(new TreeMap<>(hiddenEquipments));
+    }
+
+    public List<Map<String, Object>> toMinimumEquipRenderInfos() {
+      return renderParts.stream().map(DisplayedPart::toRenderInfoEntry).toList();
+    }
+  }
+
+  public record AppearanceSnapshot(
+      long characterId,
+      String actorId,
+      long revision,
+      List<DisplayedPart> displayedParts,
+      Map<Integer, Map<Integer, Boolean>> avatarVisibility,
+      Map<Integer, Boolean> hiddenEquipments,
+      WardrobeStatusBonuses.BonusBreakdown wardrobeBonuses) {
+    public AppearanceSnapshot {
+      actorId = Objects.toString(actorId, "");
+      displayedParts = List.copyOf(displayedParts);
+      avatarVisibility = immutableNestedMap(avatarVisibility);
+      hiddenEquipments = Map.copyOf(new TreeMap<>(hiddenEquipments));
+      wardrobeBonuses = Objects.requireNonNull(wardrobeBonuses, "wardrobeBonuses");
+    }
+
+    public ObserverSnapshot toObserverSnapshot() {
+      return new ObserverSnapshot(characterId, actorId, revision, displayedParts, hiddenEquipments);
+    }
+  }
+
+  public record AppearancePreset(
+      int presetId,
+      String name,
+      Map<Integer, Map<Integer, Boolean>> avatarVisibility,
+      Map<Integer, Boolean> hiddenEquipments,
+      List<DisplayedPart> capturedParts) {
+    public AppearancePreset {
+      if (presetId < 0 || presetId >= MAX_PRESETS) {
+        throw new IllegalArgumentException("Invalid appearance preset id: " + presetId);
+      }
+      if (name == null || name.isBlank() || name.length() > 32) {
+        throw new IllegalArgumentException("Invalid appearance preset name");
+      }
+      avatarVisibility = immutableNestedMap(avatarVisibility);
+      hiddenEquipments = Map.copyOf(new TreeMap<>(hiddenEquipments));
+      capturedParts = List.copyOf(capturedParts);
+    }
+  }
+
+  public AppearanceSnapshot snapshot(Database db, long characterId) {
+    return snapshot(db, characterId, resolveActorName(db, characterId));
+  }
+
+  public AppearanceSnapshot snapshot(Database db, long characterId, String actorId) {
+    validateCharacter(db, characterId);
+    var worn = Phase3Gear.worn(db, characterId);
+    var instanceIds = worn.stream().map(Phase3Gear.Worn::instance).toList();
+    var palettes = AvatarDyes.palettes(db, instanceIds);
+    var catalog = resolveCatalog(db);
+    var parts = buildDisplayedParts(worn, palettes, catalog);
+    var visibility = readAvatarVisibility(db, characterId);
+    var hidden = readHiddenEquipments(db, characterId);
+    long revision = readRevision(db, characterId);
+    var bonuses = WardrobeStatusBonuses.breakdown(db, characterId);
+    return new AppearanceSnapshot(
+        characterId, actorId, revision, parts, visibility, hidden, bonuses);
+  }
+
+  public ObserverSnapshot observerSnapshot(Database db, long characterId, String actorId) {
+    return snapshot(db, characterId, actorId).toObserverSnapshot();
+  }
+
+  public AppearancePreset savePreset(Database db, long characterId, int presetId, String name) {
+    validatePresetId(presetId);
+    var current = snapshot(db, characterId);
+    var preset =
+        new AppearancePreset(
+            presetId,
+            name.trim(),
+            current.avatarVisibility(),
+            current.hiddenEquipments(),
+            current.displayedParts());
+    presets
+        .computeIfAbsent(characterId, ignored -> new ConcurrentHashMap<>())
+        .put(presetId, preset);
+    return preset;
+  }
+
+  public AppearanceSnapshot applyPreset(Database db, long characterId, int presetId) {
+    validateCharacter(db, characterId);
+    validatePresetId(presetId);
+    var charPresets = presets.get(characterId);
+    var preset = charPresets == null ? null : charPresets.get(presetId);
+    if (preset == null) {
+      throw new IllegalArgumentException("Appearance preset not found: " + presetId);
+    }
+    if (!preset.avatarVisibility().isEmpty()) {
+      Phase3Gear.visibility(db, characterId, preset.avatarVisibility());
+    }
+    if (!preset.hiddenEquipments().isEmpty()) {
+      WearPreferences.setHidden(db, characterId, preset.hiddenEquipments());
+    }
+    return snapshot(db, characterId);
+  }
+
+  public List<AppearancePreset> listPresets(long characterId) {
+    var charPresets = presets.get(characterId);
+    if (charPresets == null || charPresets.isEmpty()) {
+      return List.of();
+    }
+    return charPresets.values().stream()
+        .sorted(Comparator.comparingInt(AppearancePreset::presetId))
+        .toList();
+  }
+
+  public boolean deletePreset(long characterId, int presetId) {
+    validatePresetId(presetId);
+    var charPresets = presets.get(characterId);
+    return charPresets != null && charPresets.remove(presetId) != null;
+  }
+
+  public void clearPresets(long characterId) {
+    presets.remove(characterId);
+  }
+
+  private static void validateCharacter(Database db, long characterId) {
+    if (db == null || characterId <= 0) {
+      throw new IllegalArgumentException("Invalid character appearance query");
+    }
+  }
+
+  private static void validatePresetId(int presetId) {
+    if (presetId < 0 || presetId >= MAX_PRESETS) {
+      throw new IllegalArgumentException("Appearance preset id out of range: " + presetId);
+    }
+  }
+
+  private static AppearanceCatalog resolveCatalog(Database db) {
+    var catalog = SoloGuildProgress.catalog(db);
+    return catalog != null ? catalog : AppearanceCatalog.fallback();
+  }
+
+  private static List<DisplayedPart> buildDisplayedParts(
+      List<Phase3Gear.Worn> worn,
+      Map<Long, Map<Integer, Integer>> palettes,
+      AppearanceCatalog catalog) {
+    var result = new ArrayList<DisplayedPart>(worn.size());
+    for (var item : worn) {
+      if (!AppearanceCatalog.isValidWearSlot(item.tab(), item.slot())) {
+        continue;
+      }
+      var channels = palettes.getOrDefault(item.instance(), Map.of());
+      var rgbaColors = resolveChannelColors(channels, catalog);
+      result.add(
+          new DisplayedPart(
+              item.tab(),
+              item.slot(),
+              AppearanceCatalog.partForSlot(item.tab(), item.slot()),
+              item.instance(),
+              item.id(),
+              item.grade(),
+              item.enhance(),
+              item.durability(),
+              item.visible(),
+              item.durability() <= 0.0f,
+              item.pet(),
+              item.set(),
+              channels,
+              rgbaColors));
+    }
+    result.sort(
+        Comparator.comparingInt(DisplayedPart::tab).thenComparingInt(DisplayedPart::slot));
+    return List.copyOf(result);
+  }
+
+  private static List<RgbaColor> resolveChannelColors(
+      Map<Integer, Integer> channels, AppearanceCatalog catalog) {
+    if (channels.isEmpty()) {
+      return List.of();
+    }
+    int maxChannel =
+        channels.keySet().stream()
+            .filter(AppearanceCatalog::isValidChannel)
+            .mapToInt(Integer::intValue)
+            .max()
+            .orElse(-1);
+    if (maxChannel < 0) {
+      return List.of();
+    }
+    var colors = new ArrayList<RgbaColor>(maxChannel + 1);
+    for (int ch = 0; ch <= maxChannel; ch++) {
+      int colorIndex = channels.getOrDefault(ch, 0);
+      List<Float> rgba = catalog.resolveColor(colorIndex);
+      colors.add(new RgbaColor(rgba.get(0), rgba.get(1), rgba.get(2), rgba.get(3)));
+    }
+    return List.copyOf(colors);
+  }
+
+  @SuppressWarnings("unchecked")
+  private static Map<Integer, Map<Integer, Boolean>> readAvatarVisibility(
+      Database db, long characterId) {
+    var result = new TreeMap<Integer, Map<Integer, Boolean>>();
+    for (var tabEntry : WearPreferences.avatar(db, characterId)) {
+      int tab = ((Number) tabEntry.get("Key")).intValue();
+      var slots = new TreeMap<Integer, Boolean>();
+      for (var slotEntry : (List<Map<String, Object>>) tabEntry.get("Value")) {
+        int slot = ((Number) slotEntry.get("Key")).intValue();
+        boolean visible = ((Number) slotEntry.get("Value")).intValue() != 0;
+        slots.put(slot, visible);
+      }
+      if (!slots.isEmpty()) {
+        result.put(tab, Map.copyOf(slots));
+      }
+    }
+    return Map.copyOf(result);
+  }
+
+  private static Map<Integer, Boolean> readHiddenEquipments(Database db, long characterId) {
+    var result = new TreeMap<Integer, Boolean>();
+    for (var entry : WearPreferences.hidden(db, characterId)) {
+      int selector = ((Number) entry.get("Key")).intValue();
+      boolean hidden = ((Number) entry.get("Value")).intValue() != 0;
+      result.put(selector, hidden);
+    }
+    return Map.copyOf(result);
+  }
+
+  private static long readRevision(Database db, long characterId) {
+    try (Connection connection = db.open()) {
+      if (!hasTable(connection, "p3_status_revision")) {
+        return 0L;
+      }
+      try (var ps =
+          connection.prepareStatement("SELECT revision FROM p3_status_revision WHERE character_id=?")) {
+        ps.setLong(1, characterId);
+        try (var rows = ps.executeQuery()) {
+          return rows.next() ? rows.getLong(1) : 0L;
+        }
+      }
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Read appearance status revision", failure);
+    }
+  }
+
+  private static String resolveActorName(Database db, long characterId) {
+    try (Connection connection = db.open();
+        var ps = connection.prepareStatement("SELECT name FROM game_character WHERE id=?")) {
+      ps.setLong(1, characterId);
+      try (var rows = ps.executeQuery()) {
+        return rows.next() ? Objects.toString(rows.getString(1), "") : "";
+      }
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Read character actor name", failure);
+    }
+  }
+
+  private static boolean hasTable(Connection connection, String tableName) throws SQLException {
+    try (var ps =
+        connection.prepareStatement(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?")) {
+      ps.setString(1, tableName);
+      try (var rows = ps.executeQuery()) {
+        return rows.next();
+      }
+    }
+  }
+
+  private static Map<Integer, Map<Integer, Boolean>> immutableNestedMap(
+      Map<Integer, Map<Integer, Boolean>> source) {
+    var outer = new TreeMap<Integer, Map<Integer, Boolean>>();
+    for (var entry : source.entrySet()) {
+      outer.put(entry.getKey(), Map.copyOf(new TreeMap<>(entry.getValue())));
+    }
+    return Map.copyOf(outer);
+  }
+}
