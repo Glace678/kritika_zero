@@ -330,9 +330,7 @@ public final class ZenithGuildStageRegression {
 
   private static void verifyNoviceTransitions(org.jfzr.data.Database db,
       org.jfzr.data.dao.GuildDao store) throws Exception {
-    commandSql(db, "INSERT INTO game_guild VALUES(3,'Novice','',50,1,8,1,0,'','','',0)");
-    commandSql(db, "INSERT INTO guild_rule VALUES('novice_id','Novice')");
-    commandSql(db, "INSERT INTO game_character VALUES(50,'Newbie',10,1)");
+    seedNovice(db);
     require(store.current(50) == null && store.reconcile(50).changed(), "ordinary novice joins");
     require(store.current(50).oid() == 3 && !store.reconcile(50).changed(), "repeat novice join");
     commandSql(db, "UPDATE game_character SET level=20 WHERE id=50");
@@ -342,15 +340,83 @@ public final class ZenithGuildStageRegression {
     System.out.println("PASS ordinary novice join, repeat, exit and no reenrollment");
   }
 
+  private static void seedNovice(org.jfzr.data.Database db) throws Exception {
+    commandSql(db, "INSERT INTO game_guild VALUES(3,'Novice','',50,1,8,1,0,'','','',0)");
+    commandSql(db, "INSERT INTO guild_rule VALUES('novice_id','Novice')");
+    commandSql(db, "INSERT INTO game_character VALUES(50,'Newbie',10,1)");
+  }
+
+  private static void noviceMarkerFault(org.jfzr.data.Database db, org.jfzr.data.dao.GuildDao store,
+      String mode) throws Exception {
+    seedNovice(db);
+    boolean joining = mode.startsWith("novice-join"), manual = mode.startsWith("novice-manual");
+    if (!joining) {
+      require(store.reconcile(50).changed(), "seed ordinary novice member");
+      if (!manual) {
+        commandSql(db, "UPDATE game_character SET level=20 WHERE id=50");
+      }
+    }
+    String event = joining ? "INSERT" : "UPDATE";
+    String action = mode.endsWith("ignore") ? "SELECT RAISE(IGNORE)"
+        : "UPDATE character_novice_guild SET state='WRONG' WHERE character_id=50";
+    String when = (mode.endsWith("ignore") ? "BEFORE " : "AFTER ") + event;
+    commandSql(db, "CREATE TRIGGER fixture_write " + when
+        + " ON character_novice_guild WHEN NEW.character_id=50 BEGIN " + action + "; END");
+    Runnable attempt = manual ? () -> store.leave(50, "Novice") : () -> store.reconcile(50);
+    requireFailure(attempt);
+    require(guildCount(db, "guild_member", 3) == (joining ? 0 : 1), "membership fault partly committed");
+    commandSql(db, "DROP TRIGGER fixture_write");
+    require(manual ? store.leave(50, "Novice").changed() : store.reconcile(50).changed(), "normal retry");
+    require(guildCount(db, "guild_member", 3) == (joining ? 1 : 0), "retry membership");
+    require(store.dynamic(50).get("NoviceGuildJoin").equals(joining ? "JOINED" : "LEAVED"), "retry marker");
+    require(!store.reconcile(50).changed(), "ordinary novice replay");
+    System.out.println("PASS actual novice marker " + mode + " rollback, retry and replay");
+  }
+
+  private static void verifyMasterTransfer(org.jfzr.data.dao.GuildDao store, int master) {
+    require(store.current(10).master() == master && store.current(11).master() == master, "master row");
+    require(store.dynamic(10).get("GradeInGuild").equals(master == 10 ? "MASTER" : "NORMAL")
+        && store.dynamic(11).get("GradeInGuild").equals(master == 11 ? "MASTER" : "NORMAL"), "member grades");
+  }
+
+  private static void delegateFault(org.jfzr.data.Database db, org.jfzr.data.dao.GuildDao store,
+      String mode) throws Exception {
+    String trigger = switch (mode) {
+      case "delegate-grade-ignore" -> "BEFORE UPDATE ON guild_member WHEN NEW.character_id=11 "
+          + "BEGIN SELECT RAISE(IGNORE); END";
+      case "delegate-grade-rewrite" -> "AFTER UPDATE ON guild_member WHEN NEW.character_id=11 "
+          + "BEGIN UPDATE guild_member SET grade='NORMAL' WHERE character_id=11; END";
+      case "delegate-master-ignore" -> "BEFORE UPDATE ON game_guild WHEN NEW.id=1 BEGIN SELECT RAISE(IGNORE); END";
+      case "delegate-master-rewrite" -> "AFTER UPDATE ON game_guild WHEN NEW.id=1 "
+          + "BEGIN UPDATE game_guild SET master_character_id=10 WHERE id=1; END";
+      default -> throw new IllegalArgumentException(mode);
+    };
+    commandSql(db, "CREATE TRIGGER fixture_write " + trigger);
+    requireFailure(() -> store.delegate(10, "Practice", "Owner", "Member"));
+    verifyMasterTransfer(store, 10);
+    commandSql(db, "DROP TRIGGER fixture_write");
+    require(store.delegate(10, "Practice", "Owner", "Member").changed(), "ordinary transfer retry");
+    verifyMasterTransfer(store, 11);
+    require(!store.delegate(10, "Practice", "Owner", "Member").changed(), "former master not repeated");
+    System.out.println("PASS ordinary master transfer " + mode + " rollback and retry");
+  }
+
   private static void governanceFixture(String mode) throws Exception {
     var directory = java.nio.file.Files.createTempDirectory("owned-guild-governance-");
-    try (var db = new org.jfzr.data.Database(directory.resolve("practice.db").toString())) {
+    String file = directory.resolve("practice.db").toString();
+    try (var db = mode.startsWith("novice-manual")
+        ? new org.jfzr.data.Database(file, new org.jfzr.balance.SoloBalance(true, 0, 0, 0, 1, 150, 0))
+        : new org.jfzr.data.Database(file)) {
       seedGovernance(db);
       var store = new org.jfzr.data.dao.GuildDao(db);
       if (mode.equals("dynamic")) {
         verifyGuildDynamic(store);
       } else if (mode.equals("novice")) {
         verifyNoviceTransitions(db, store);
+      } else if (mode.startsWith("novice-")) {
+        noviceMarkerFault(db, store, mode);
+      } else if (mode.startsWith("delegate-")) {
+        delegateFault(db, store, mode);
       } else if (mode.startsWith("join-") || mode.startsWith("reject-")) {
         approvalWrite(db, store, mode);
       } else if (mode.startsWith("leave-")) {

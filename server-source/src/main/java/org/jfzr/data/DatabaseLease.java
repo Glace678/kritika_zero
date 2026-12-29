@@ -111,16 +111,21 @@ final class DatabaseLease implements java.lang.reflect.InvocationHandler {
     }
     done = true;
     try {
-      for (Statement currentStatement : children) {
-        try {
-          currentStatement.close();
-        } catch (SQLException sqlFailure) {
-          reusable = false;
-        }
-      }
+      closeOutstandingStatements();
     } finally {
       children.clear();
       owner.release(turn, physical, reusable);
+    }
+  }
+
+  private void closeOutstandingStatements() {
+    for (Statement statement : children) {
+      try {
+        statement.close();
+      } catch (SQLException failure) {
+        reusable = false;
+        org.slf4j.LoggerFactory.getLogger(DatabaseLease.class).debug("Closing owned SQLite statement", failure);
+      }
     }
   }
 
@@ -160,29 +165,37 @@ final class DatabaseLease implements java.lang.reflect.InvocationHandler {
       cursor++;
       children.remove(inputStatement);
       try {
-        if (clean && reusable) {
-          var ps = (java.sql.PreparedStatement) inputStatement;
-          if (current != null) {
-            current.close();
-            current = null;
-          }
-          ps.clearParameters();
-          ps.clearBatch();
-          ps.clearWarnings();
-          if (owner.give(turn, physical, key, ps)) {
-            return;
-          }
+        if (!returnCleanStatement()) {
+          inputStatement.close();
         }
-        inputStatement.close();
       } catch (SQLException ex) {
         reusable = false;
-        try {
-          inputStatement.close();
-        } catch (SQLException sqlFailure) {
-          ex.addSuppressed(sqlFailure);
-        }
+        discardAfterFailure(ex);
         throw ex;
       }
+    }
+
+    private void discardAfterFailure(SQLException primary) {
+      try {
+        inputStatement.close();
+      } catch (SQLException cleanup) {
+        primary.addSuppressed(cleanup);
+      }
+    }
+
+    private boolean returnCleanStatement() throws SQLException {
+      if (!clean || !reusable) {
+        return false;
+      }
+      var prepared = (java.sql.PreparedStatement) inputStatement;
+      if (current != null) {
+        current.close();
+        current = null;
+      }
+      prepared.clearParameters();
+      prepared.clearBatch();
+      prepared.clearWarnings();
+      return owner.give(turn, physical, key, prepared);
     }
 
     public Object invoke(Object value, java.lang.reflect.Method inputMethod, Object[] arguments)

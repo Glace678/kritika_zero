@@ -20,7 +20,11 @@ public final class ContractLifecycleRegression {
   public static void main(String[] args) throws Exception {
     var file = Files.createTempFile("phase22-contract-lifecycle-", ".db");
     try (var db = new Database(file.toString(), new SoloBalance(true, 0, 0, 0, 1, 150, 0))) {
-      run(db);
+      if (args.length == 1) {
+        submissionFault(db, args[0]);
+      } else {
+        run(db);
+      }
     } finally {
       Files.delete(file);
     }
@@ -42,6 +46,74 @@ public final class ContractLifecycleRegression {
     require(!omitted.accepted() && omitted.reason().equals("unsupported"), "non-contract opcode");
     assertChange(db, OP_CONTRACT_REMOVE, now + 504, "REMOVED", now + 502);
     System.out.println("Contract lifecycle: remove, late expiry, replay, renewal and owner isolation PASS");
+  }
+
+  private static void submissionFault(Database db, String mode) throws Exception {
+    boolean report = mode.startsWith("report-");
+    String table = report ? "e2_user_reports" : "e2_cash_item_inputs";
+    try (var conn = db.open(); var sql = conn.createStatement()) {
+      ContractAndLuckySchema.ensure(conn);
+      sql.execute("CREATE TRIGGER owned_submission_fault " + submissionTrigger(mode, table));
+    }
+    try {
+      submit(db, report, 2000, false);
+      throw new AssertionError("submission returned instead of reporting failed write " + mode);
+    } catch (java.sql.SQLException expected) {
+      require(expected.getMessage().contains("not recorded exactly"), "ordinary receipt failure lost");
+    }
+    try (var conn = db.open();
+        var sql = conn.createStatement();
+        var rows = sql.executeQuery("SELECT count(*) FROM " + table)) {
+      require(rows.next() && rows.getInt(1) == 0, "partial submission survived");
+    }
+    try (var conn = db.open(); var sql = conn.createStatement()) {
+      sql.execute("DROP TRIGGER owned_submission_fault");
+    }
+    require(submit(db, report, 2000, false).accepted(), "real retry");
+    var repeat = submit(db, report, 3000, true);
+    require(!repeat.accepted() && repeat.reason().equals(report ? "duplicate_report" : "duplicate_code"),
+        "ordinary duplicate key");
+    verifySubmission(db, report, table);
+    System.out.println("PASS ordinary submission " + mode
+        + " rollback, retry, duplicate and exact original fields");
+  }
+
+  private static String submissionTrigger(String mode, String table) {
+    return switch (mode) {
+      case "report-ignore", "cash-ignore" -> "BEFORE INSERT ON " + table + " BEGIN SELECT RAISE(IGNORE); END";
+      case "report-reason" -> "AFTER INSERT ON " + table + " BEGIN UPDATE " + table + " SET reason='wrong'; END";
+      case "report-status", "cash-status" ->
+          "AFTER INSERT ON " + table + " BEGIN UPDATE " + table + " SET status='wrong'; END";
+      case "cash-quantity" -> "AFTER INSERT ON " + table + " BEGIN UPDATE " + table + " SET quantity=999; END";
+      case "cash-product" -> "AFTER INSERT ON " + table + " BEGIN UPDATE " + table + " SET product_key='wrong'; END";
+      case "report-delete", "cash-delete" -> "AFTER INSERT ON " + table + " BEGIN DELETE FROM " + table + "; END";
+      default -> throw new IllegalArgumentException(mode);
+    };
+  }
+
+  private static ContractAndLuckyService.ActionResult submit(Database db, boolean report,
+      long now, boolean alternate) throws java.sql.SQLException {
+    if (report) {
+      return ContractAndLuckyService.submitUserReport(db, 909L, "OwnedFixture", 2,
+          alternate ? "different" : "普通𠀋文字", now);
+    }
+    return ContractAndLuckyService.submitCashItemInput(db, 909L, alternate ? "other" : "fixture-product",
+        "owned synthetic input", alternate ? 9 : 2, now);
+  }
+
+  private static void verifySubmission(Database db, boolean report, String table) throws java.sql.SQLException {
+    String fields = report ? "target_name,category,reason,status,created_at"
+        : "product_key,quantity,input_code,status,created_at";
+    try (var conn = db.open();
+        var sql = conn.createStatement();
+        var row = sql.executeQuery("SELECT " + fields + " FROM " + table)) {
+      require(row.next(), "missing ordinary submission");
+      require(row.getString(1).equals(report ? "OwnedFixture" : "fixture-product")
+          && row.getInt(2) == 2
+          && row.getString(3).equals(report ? "普通𠀋文字" : "owned synthetic input")
+          && row.getString(4).equals(report ? "OPEN" : "RECORDED")
+          && row.getLong(5) == 2000 && !row.next(), "ordinary submission mutated or duplicated");
+    }
   }
 
   private static void assertChange(Database db, int op, long eventTime, String status, long changedAt)

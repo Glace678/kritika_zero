@@ -4,8 +4,7 @@
 // 【复核】核对真实 SQLite 字符、回执、重复提交、原有玩家记录及只读列表。
 package org.jfzr.feature;
 
-import java.sql.PreparedStatement;
-import java.sql.ResultSet;
+import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
@@ -25,16 +24,37 @@ final class PlayerSubmissionStore {
       return new ActionResult(false, "invalid_report", Map.of());
     }
     String name = target.trim();
-    String sql = "INSERT OR IGNORE INTO e2_user_reports"
+    ReportReceipt expected = new ReportReceipt(boundedReason(reason), "OPEN", now);
+    String sql = "INSERT INTO e2_user_reports"
         + "(reporter_id,target_name,category,reason,status,created_at) VALUES(?,?,?,?,'OPEN',?)";
     try (var conn = db.open(); var tx = new WriteTxn(conn)) {
       ContractAndLuckySchema.ensure(conn);
-      int inserted = ContractAndLuckyService.exec(conn, sql, reporter, name, category, boundedReason(reason), now);
-      tx.commit();
-      if (inserted == 0) {
+      if (reportReceipt(conn, reporter, name, category) != null) {
+        tx.commit();
         return new ActionResult(false, "duplicate_report", Map.of());
       }
+      int inserted = ContractAndLuckyService.exec(conn, sql, reporter, name, category, expected.reason(), now);
+      if (inserted != 1 || !expected.equals(reportReceipt(conn, reporter, name, category))) {
+        throw new SQLException("User report was not recorded exactly");
+      }
+      tx.commit();
       return new ActionResult(true, "submitted", Map.of("TargetName", name, "Category", category));
+    }
+  }
+
+  private record ReportReceipt(String reason, String status, long createdAt) {}
+
+  private static ReportReceipt reportReceipt(Connection conn, long reporter, String target, int category)
+      throws SQLException {
+    String sql = "SELECT reason,status,created_at FROM e2_user_reports "
+        + "WHERE reporter_id=? AND target_name=? AND category=?";
+    try (var query = conn.prepareStatement(sql)) {
+      query.setLong(1, reporter);
+      query.setString(2, target);
+      query.setInt(3, category);
+      try (var row = query.executeQuery()) {
+        return row.next() ? new ReportReceipt(row.getString(1), row.getString(2), row.getLong(3)) : null;
+      }
     }
   }
 
@@ -56,58 +76,85 @@ final class PlayerSubmissionStore {
       return new ActionResult(false, "invalid_input", Map.of());
     }
     String key = product.trim();
-    String sql = "INSERT OR IGNORE INTO e2_cash_item_inputs"
+    String inputCode = code.trim();
+    CashReceipt expected = new CashReceipt(key, quantity, "RECORDED", now);
+    String sql = "INSERT INTO e2_cash_item_inputs"
         + "(character_id,product_key,input_code,quantity,status,created_at) VALUES(?,?,?,?,'RECORDED',?)";
     try (var conn = db.open(); var tx = new WriteTxn(conn)) {
       ContractAndLuckySchema.ensure(conn);
-      int inserted = ContractAndLuckyService.exec(conn, sql, character, key, code.trim(), quantity, now);
-      tx.commit();
-      if (inserted == 0) {
+      if (cashReceipt(conn, character, inputCode) != null) {
+        tx.commit();
         return new ActionResult(false, "duplicate_code", Map.of());
       }
+      int inserted = ContractAndLuckyService.exec(conn, sql, character, key, inputCode, quantity, now);
+      if (inserted != 1 || !expected.equals(cashReceipt(conn, character, inputCode))) {
+        throw new SQLException("Cash item input was not recorded exactly");
+      }
+      tx.commit();
       return new ActionResult(true, "recorded", Map.of("ProductKey", key, "Quantity", quantity));
     }
   }
 
-  static List<UserReportRow> reports(Database db, long reporter) throws SQLException {
-    String sql = "SELECT report_id,reporter_id,target_name,category,status"
-        + " FROM e2_user_reports WHERE reporter_id=? ORDER BY report_id";
-    try (var conn = db.open()) {
-      if (!ContractAndLuckyService.tableExists(conn, "e2_user_reports")) {
-        return List.of();
-      }
-      var rows = new ArrayList<UserReportRow>();
-      try (PreparedStatement query = conn.prepareStatement(sql)) {
-        query.setLong(1, reporter);
-        try (ResultSet data = query.executeQuery()) {
-          while (data.next()) {
-            rows.add(new UserReportRow(data.getLong(1), data.getLong(2),
-                data.getString(3), data.getInt(4), data.getString(5)));
-          }
+  private record CashReceipt(String product, int quantity, String status, long createdAt) {}
+
+  private static CashReceipt cashReceipt(Connection conn, long character, String code) throws SQLException {
+    String sql = "SELECT product_key,quantity,status,created_at FROM e2_cash_item_inputs "
+        + "WHERE character_id=? AND input_code=?";
+    try (var query = conn.prepareStatement(sql)) {
+      query.setLong(1, character);
+      query.setString(2, code);
+      try (var row = query.executeQuery()) {
+        if (!row.next()) {
+          return null;
         }
+        return new CashReceipt(row.getString(1), row.getInt(2), row.getString(3), row.getLong(4));
       }
-      return List.copyOf(rows);
     }
   }
 
-  static List<CashInputRow> cashInputs(Database db, long character) throws SQLException {
-    String sql = "SELECT input_id,character_id,product_key,input_code,quantity,status"
-        + " FROM e2_cash_item_inputs WHERE character_id=? ORDER BY input_id";
+  static List<UserReportRow> reports(Database db, long reporter) throws SQLException {
     try (var conn = db.open()) {
-      if (!ContractAndLuckyService.tableExists(conn, "e2_cash_item_inputs")) {
-        return List.of();
-      }
-      var rows = new ArrayList<CashInputRow>();
-      try (PreparedStatement query = conn.prepareStatement(sql)) {
-        query.setLong(1, character);
-        try (ResultSet data = query.executeQuery()) {
-          while (data.next()) {
-            rows.add(new CashInputRow(data.getLong(1), data.getLong(2), data.getString(3),
-                data.getString(4), data.getInt(5), data.getString(6)));
-          }
+      return ContractAndLuckyService.tableExists(conn, "e2_user_reports")
+          ? reportRows(conn, reporter) : List.of();
+    }
+  }
+
+  private static List<UserReportRow> reportRows(Connection conn, long reporter) throws SQLException {
+    String sql = "SELECT report_id,reporter_id,target_name,category,status"
+        + " FROM e2_user_reports WHERE reporter_id=? ORDER BY report_id";
+    var rows = new ArrayList<UserReportRow>();
+    try (var query = conn.prepareStatement(sql)) {
+      query.setLong(1, reporter);
+      try (var data = query.executeQuery()) {
+        while (data.next()) {
+          rows.add(new UserReportRow(data.getLong(1), data.getLong(2),
+              data.getString(3), data.getInt(4), data.getString(5)));
         }
       }
-      return List.copyOf(rows);
     }
+    return List.copyOf(rows);
+  }
+
+  static List<CashInputRow> cashInputs(Database db, long character) throws SQLException {
+    try (var conn = db.open()) {
+      return ContractAndLuckyService.tableExists(conn, "e2_cash_item_inputs")
+          ? cashRows(conn, character) : List.of();
+    }
+  }
+
+  private static List<CashInputRow> cashRows(Connection conn, long character) throws SQLException {
+    String sql = "SELECT input_id,character_id,product_key,input_code,quantity,status"
+        + " FROM e2_cash_item_inputs WHERE character_id=? ORDER BY input_id";
+    var rows = new ArrayList<CashInputRow>();
+    try (var query = conn.prepareStatement(sql)) {
+      query.setLong(1, character);
+      try (var data = query.executeQuery()) {
+        while (data.next()) {
+          rows.add(new CashInputRow(data.getLong(1), data.getLong(2),
+              data.getString(3), data.getString(4), data.getInt(5), data.getString(6)));
+        }
+      }
+    }
+    return List.copyOf(rows);
   }
 }

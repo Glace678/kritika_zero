@@ -12,37 +12,26 @@ import java.util.List;
 import java.util.Map;
 
 final class GuildGovernance {
-  static GuildDao.Change leave(GuildDao owner, long leaveId, String leaveKey) {
-    return owner.transaction(
-        connection -> {
-          GuildDao.Guild currentGuild = GuildDirectory.current(connection, leaveId);
-          if (currentGuild == null || !currentGuild.id().equals(leaveKey)) {
-            return new GuildDao.Change(2, currentGuild, leaveId, false);
-          } else if (currentGuild.novice()) {
-            if (!owner.db.solo().enabled()) {
-              return new GuildDao.Change(4, currentGuild, leaveId, false);
-            }
-
-            // Explicit solo withdrawal from the automatic novice guild; prevents rejoining on the
-            // next login.
-            GuildMembership.remove(connection, leaveId);
-            try (var insertCharacterNoviceGuild =
-                connection.prepareStatement(
-                    "INSERT INTO character_novice_guild VALUES(?,'LEAVED',?) ON CONFLICT(character_id) DO UPDATE SET state='LEAVED',updated_at=excluded.updated_at")) {
-              insertCharacterNoviceGuild.setLong(1, leaveId);
-              insertCharacterNoviceGuild.setLong(2, GuildMembership.now());
-              insertCharacterNoviceGuild.executeUpdate();
-            }
-            GuildMembership.clearPending(connection, leaveId);
-            return new GuildDao.Change(0, currentGuild, leaveId, true);
-          } else if (currentGuild.master() == leaveId) {
-            return new GuildDao.Change(3, currentGuild, leaveId, false);
-          } else {
-            GuildMembership.remove(connection, leaveId);
-            GuildMembership.clearPending(connection, leaveId);
-            return new GuildDao.Change(0, currentGuild, leaveId, true);
-          }
-        });
+  static GuildDao.Change leave(GuildDao owner, long role, String guildKey) {
+    return owner.transaction(connection -> {
+      GuildDao.Guild guild = GuildDirectory.current(connection, role);
+      if (guild == null || !guild.id().equals(guildKey)) {
+        return new GuildDao.Change(2, guild, role, false);
+      }
+      if (guild.novice() && !owner.db.solo().enabled()) {
+        return new GuildDao.Change(4, guild, role, false);
+      }
+      if (!guild.novice() && guild.master() == role) {
+        return new GuildDao.Change(3, guild, role, false);
+      }
+      GuildMembership.remove(connection, role);
+      if (guild.novice()) {
+        // Explicit solo withdrawal prevents the next login from enrolling the same member.
+        GuildMembership.markLeft(connection, role, true);
+      }
+      GuildMembership.clearPending(connection, role);
+      return new GuildDao.Change(0, guild, role, true);
+    });
   }
 
   static GuildDao.Change breakup(GuildDao owner, long role, String guildKey) {
@@ -89,49 +78,45 @@ final class GuildGovernance {
     }
   }
 
-  static GuildDao.Change kick(GuildDao owner, long kickId, String kickKey, String inputKickKey) {
-    return owner.transaction(
-        connection -> {
-          GuildDao.Guild currentGuild = GuildDirectory.current(connection, kickId);
-          if (!(currentGuild != null && currentGuild.id().equals(kickKey))) {
-            return new GuildDao.Change(1, currentGuild, 0L, false);
-          }
+  private record NamedMember(long role, String grade) {}
 
-          if (!currentGuild.novice()
-              && List.of("MASTER", "MANAGER")
-                  .contains(GuildMembership.grade(connection, kickId, currentGuild.oid()))) {
-            long identifier = 0L;
-            String currentKey = "";
+  private static NamedMember memberByName(Connection connection, long guild, String name)
+      throws SQLException {
+    String sql = "SELECT m.character_id,m.grade FROM guild_member m "
+        + "JOIN game_character ch ON ch.id=m.character_id WHERE m.guild_id=? AND ch.name=?";
+    try (var query = connection.prepareStatement(sql)) {
+      query.setLong(1, guild);
+      query.setString(2, name);
+      try (var rows = query.executeQuery()) {
+        return rows.next() ? new NamedMember(rows.getLong(1), rows.getString(2)) : null;
+      }
+    }
+  }
 
-            try (PreparedStatement findGuildMember =
-                connection.prepareStatement(
-                    "SELECT m.character_id,m.grade FROM guild_member m JOIN game_character ch ON ch.id=m.character_id WHERE m.guild_id=? AND ch.name=?")) {
-              findGuildMember.setLong(1, currentGuild.oid());
-              findGuildMember.setString(2, inputKickKey);
-
-              try (ResultSet rows = findGuildMember.executeQuery()) {
-                if (rows.next()) {
-                  identifier = rows.getLong(1);
-                  currentKey = rows.getString(2);
-                }
-              }
-            }
-
-            if (identifier == 0L) {
-              return new GuildDao.Change(2, currentGuild, 0L, false);
-            } else if (identifier != kickId
-                && !currentKey.equals("MASTER")
-                && (!GuildMembership.grade(connection, kickId, currentGuild.oid()).equals("MANAGER")
-                    || !currentKey.equals("MANAGER"))) {
-              GuildMembership.remove(connection, identifier);
-              return new GuildDao.Change(0, currentGuild, identifier, true);
-            } else {
-              return new GuildDao.Change(5, currentGuild, identifier, false);
-            }
-          } else {
-            return new GuildDao.Change(5, currentGuild, 0L, false);
-          }
-        });
+  static GuildDao.Change kick(GuildDao owner, long role, String guildKey, String name) {
+    return owner.transaction(connection -> {
+      GuildDao.Guild guild = GuildDirectory.current(connection, role);
+      if (guild == null || !guild.id().equals(guildKey)) {
+        return new GuildDao.Change(1, guild, 0L, false);
+      }
+      if (guild.novice()) {
+        return new GuildDao.Change(5, guild, 0L, false);
+      }
+      String grade = GuildMembership.grade(connection, role, guild.oid());
+      if (!List.of("MASTER", "MANAGER").contains(grade)) {
+        return new GuildDao.Change(5, guild, 0L, false);
+      }
+      NamedMember target = memberByName(connection, guild.oid(), name);
+      if (target == null || target.role() == 0) {
+        return new GuildDao.Change(2, guild, 0L, false);
+      }
+      if (target.role() == role || target.grade().equals("MASTER")
+          || (grade.equals("MANAGER") && target.grade().equals("MANAGER"))) {
+        return new GuildDao.Change(5, guild, target.role(), false);
+      }
+      GuildMembership.remove(connection, target.role());
+      return new GuildDao.Change(0, guild, target.role(), true);
+    });
   }
 
   static int cancel(GuildDao owner, long cancelId, long inputCancelId, String cancelKey) {
@@ -221,72 +206,58 @@ final class GuildGovernance {
         });
   }
 
-  static GuildDao.Change delegate(
-      GuildDao owner,
-      long delegateId,
-      String delegateKey,
-      String inputDelegateKey,
-      String localDelegateKey) {
-    return owner.transaction(
-        connection -> {
-          GuildDao.Guild currentGuild = GuildDirectory.current(connection, delegateId);
-          if (currentGuild != null
-              && !currentGuild.novice()
-              && currentGuild.id().equals(delegateKey)
-              && currentGuild.master() == delegateId) {
-            long identifier = 0L;
+  static GuildDao.Change delegate(GuildDao owner, long role, String guildKey,
+      String currentName, String targetName) {
+    return owner.transaction(connection -> {
+      GuildDao.Guild guild = GuildDirectory.current(connection, role);
+      if (guild == null || guild.novice() || !guild.id().equals(guildKey) || guild.master() != role) {
+        return new GuildDao.Change(1, guild, 0L, false);
+      }
+      NamedMember target = memberByName(connection, guild.oid(), targetName);
+      long next = target == null ? 0L : target.role();
+      if (!sameCharacterName(connection, role, currentName) || next == 0L || next == role) {
+        return new GuildDao.Change(1, guild, next, false);
+      }
+      transferMaster(connection, guild.oid(), role, next);
+      return new GuildDao.Change(0, GuildDirectory.find(connection, guild.oid(), ""), next, true);
+    });
+  }
 
-            try (PreparedStatement findGuildMember =
-                connection.prepareStatement(
-                    "SELECT ch.id FROM guild_member m JOIN game_character ch ON ch.id=m.character_id WHERE m.guild_id=? AND ch.name=?")) {
-              findGuildMember.setLong(1, currentGuild.oid());
-              findGuildMember.setString(2, localDelegateKey);
+  private static boolean sameCharacterName(Connection connection, long role, String name) throws SQLException {
+    try (var query = connection.prepareStatement("SELECT name FROM game_character WHERE id=?")) {
+      query.setLong(1, role);
+      try (var row = query.executeQuery()) {
+        return row.next() && row.getString(1).equals(name);
+      }
+    }
+  }
 
-              try (ResultSet rows = findGuildMember.executeQuery()) {
-                if (rows.next()) {
-                  identifier = rows.getLong(1);
-                }
-              }
-            }
-
-            try (PreparedStatement findGameCharacter =
-                connection.prepareStatement("SELECT name FROM game_character WHERE id=?")) {
-              findGameCharacter.setLong(1, delegateId);
-
-              try (ResultSet currentRows = findGameCharacter.executeQuery()) {
-                if (!currentRows.next()
-                    || !currentRows.getString(1).equals(inputDelegateKey)
-                    || identifier == 0L
-                    || identifier == delegateId) {
-                  return new GuildDao.Change(1, currentGuild, identifier, false);
-                }
-              }
-            }
-
-            try (PreparedStatement updateGuildMember =
-                connection.prepareStatement(
-                    "UPDATE guild_member SET grade=CASE WHEN character_id=? THEN 'MASTER' ELSE 'NORMAL' END WHERE character_id IN (?,?) AND guild_id=?")) {
-              updateGuildMember.setLong(1, identifier);
-              updateGuildMember.setLong(2, identifier);
-              updateGuildMember.setLong(3, delegateId);
-              updateGuildMember.setLong(4, currentGuild.oid());
-              updateGuildMember.executeUpdate();
-            }
-
-            try (PreparedStatement updateGameGuild =
-                connection.prepareStatement(
-                    "UPDATE game_guild SET master_character_id=? WHERE id=?")) {
-              updateGameGuild.setLong(1, identifier);
-              updateGameGuild.setLong(2, currentGuild.oid());
-              updateGameGuild.executeUpdate();
-            }
-
-            return new GuildDao.Change(
-                0, GuildDirectory.find(connection, currentGuild.oid(), ""), identifier, true);
-          } else {
-            return new GuildDao.Change(1, currentGuild, 0L, false);
-          }
-        });
+  private static void transferMaster(Connection connection, long guild, long former, long next)
+      throws Exception {
+    String sql = "UPDATE guild_member SET grade=CASE WHEN character_id=? THEN 'MASTER' ELSE 'NORMAL' END "
+        + "WHERE character_id IN (?,?) AND guild_id=?";
+    try (var update = connection.prepareStatement(sql)) {
+      update.setLong(1, next);
+      update.setLong(2, next);
+      update.setLong(3, former);
+      update.setLong(4, guild);
+      if (update.executeUpdate() != 2) {
+        throw new SQLException("Guild master transfer did not update both members");
+      }
+    }
+    try (var update = connection.prepareStatement("UPDATE game_guild SET master_character_id=? WHERE id=?")) {
+      update.setLong(1, next);
+      update.setLong(2, guild);
+      if (update.executeUpdate() != 1) {
+        throw new SQLException("Guild master transfer was not persisted");
+      }
+    }
+    GuildDao.Guild current = GuildDirectory.find(connection, guild, "");
+    if (current == null || current.master() != next
+        || !"MASTER".equals(GuildMembership.grade(connection, next, guild))
+        || !"NORMAL".equals(GuildMembership.grade(connection, former, guild))) {
+      throw new SQLException("Guild master transfer differs from persisted members");
+    }
   }
 
   static GuildDao.Change editGuildNotice(
