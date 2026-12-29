@@ -1,0 +1,397 @@
+// 【模块职责】管理观战房间状态、角色战斗选择/取消、混沌塔难度校验、掷骰防重摇与城镇木桩峰值持久状态机。
+// 【上游入口与下游输出】StageVisitRequests 与 P12CombatStageService 委派调用；读写 g12_* 与 p12_progression_state。
+// 【线程模型与不变量】所有状态迁移均先校验合法性与前置状态，非法或截断报文不落库；木桩峰值跨重启单调递增。
+// 【安全修改指南（供人类与轻量 AI 阅读）】变更状态机或边界后运行 LoopG12StageRankingEventRegression 与 P12AllWavesRegression。
+
+package org.jfzr.feature;
+
+import java.security.SecureRandom;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketReader;
+import org.jfzr.session.Session;
+
+public final class StageLobbyStateStore {
+  public static final int MAX_CHAOS_DIFFICULTY = 10;
+  public static final long MAX_VALID_VILLAGE_DPS = 10_000_000_000L;
+  private static final SecureRandom DICE_RNG = new SecureRandom();
+
+  private static final String[] SCHEMA_DDL = {
+    "CREATE TABLE IF NOT EXISTS g12_watchable_stage_room ("
+        + "room_number INTEGER PRIMARY KEY, "
+        + "host_character_id INTEGER NOT NULL, "
+        + "stage_hash INTEGER NOT NULL, "
+        + "sector_id TEXT NOT NULL, "
+        + "difficulty INTEGER NOT NULL, "
+        + "route_index INTEGER NOT NULL DEFAULT 0, "
+        + "is_pvp INTEGER NOT NULL DEFAULT 0, "
+        + "state TEXT NOT NULL DEFAULT 'ACTIVE', "
+        + "updated_at INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS g12_dice_roll_log ("
+        + "character_id INTEGER NOT NULL, "
+        + "round_id INTEGER NOT NULL, "
+        + "roll_value INTEGER NOT NULL, "
+        + "rolled_at INTEGER NOT NULL, "
+        + "PRIMARY KEY (character_id, round_id))"
+  };
+
+  private StageLobbyStateStore() {}
+
+  public record WatchableRoom(
+      long roomNumber,
+      int hostCharacterId,
+      int stageHash,
+      String sectorId,
+      int difficulty,
+      int routeIndex,
+      boolean pvp) {}
+
+  private record DiceOutcome(boolean accepted, int rollValue) {}
+
+  public static void ensureSchema(Connection conn) throws SQLException {
+    try (Statement stmt = conn.createStatement()) {
+      for (String ddl : SCHEMA_DDL) {
+        stmt.execute(ddl);
+      }
+    }
+  }
+
+  public static void registerWatchableRoom(
+      P12WaveStateDao dao,
+      long roomNumber,
+      int hostCharacterId,
+      int stageHash,
+      String sectorId,
+      int difficulty,
+      int routeIndex,
+      boolean pvp) {
+    if (dao == null || roomNumber <= 0L || hostCharacterId <= 0 || sectorId == null || sectorId.isBlank()) {
+      return;
+    }
+    long now = System.currentTimeMillis();
+    dao.runAtomic(true, conn -> {
+      ensureSchema(conn);
+      String sql =
+          "INSERT INTO g12_watchable_stage_room "
+              + "(room_number, host_character_id, stage_hash, sector_id, difficulty, route_index, is_pvp, state, updated_at) "
+              + "VALUES (?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?) "
+              + "ON CONFLICT(room_number) DO UPDATE SET host_character_id = excluded.host_character_id, "
+              + "stage_hash = excluded.stage_hash, sector_id = excluded.sector_id, "
+              + "difficulty = excluded.difficulty, route_index = excluded.route_index, "
+              + "is_pvp = excluded.is_pvp, state = 'ACTIVE', updated_at = excluded.updated_at";
+      try (PreparedStatement ps = conn.prepareStatement(sql)) {
+        ps.setLong(1, roomNumber);
+        ps.setInt(2, hostCharacterId);
+        ps.setInt(3, stageHash);
+        ps.setString(4, sectorId.trim());
+        ps.setInt(5, difficulty);
+        ps.setInt(6, routeIndex);
+        ps.setInt(7, pvp ? 1 : 0);
+        ps.setLong(8, now);
+        ps.executeUpdate();
+      }
+      return null;
+    });
+  }
+
+  public static void closeWatchableRoom(P12WaveStateDao dao, long roomNumber) {
+    if (dao == null || roomNumber <= 0L) {
+      return;
+    }
+    long now = System.currentTimeMillis();
+    dao.runAtomic(true, conn -> {
+      ensureSchema(conn);
+      String sql =
+          "UPDATE g12_watchable_stage_room SET state = 'CLOSED', updated_at = ? WHERE room_number = ?";
+      try (PreparedStatement ps = conn.prepareStatement(sql)) {
+        ps.setLong(1, now);
+        ps.setLong(2, roomNumber);
+        ps.executeUpdate();
+      }
+      return null;
+    });
+  }
+
+  static void handleWatchStage(
+      P12WaveStateDao dao, int characterId, Packet packet, Map<String, Object> overrides) {
+    byte[] body = packet == null || packet.body() == null ? new byte[0] : packet.body();
+    long roomNumber = body.length >= 4 ? Integer.toUnsignedLong(P12WireDecoders.readIntAt(body, 0)) : 0L;
+    if (dao == null || characterId <= 0 || roomNumber <= 0L) {
+      rejectWatchStage(overrides);
+      return;
+    }
+    WatchableRoom room = findActiveRoom(dao, roomNumber);
+    if (room == null || room.hostCharacterId() == characterId) {
+      rejectWatchStage(overrides);
+      return;
+    }
+    dao.upsertProgressionState(
+        characterId, "watching_room_number", Long.toString(room.roomNumber()), (int) Math.min(Integer.MAX_VALUE, room.roomNumber()));
+    overrides.put("StageHash", room.stageHash());
+    overrides.put("SectorId", room.sectorId());
+    overrides.put("Difficulty", room.difficulty());
+    overrides.put("SelectedRouteIndex", room.routeIndex());
+    overrides.put("IsPvp", room.pvp());
+    overrides.put("RoomNumber", room.roomNumber());
+  }
+
+  static void handleRoleCombatSelect(
+      P12WaveStateDao dao, int characterId, Packet packet, Map<String, Object> overrides) {
+    byte[] body = packet == null || packet.body() == null ? new byte[0] : packet.body();
+    String stageId = P12WireDecoders.tryReadWideStringAt(body, 0).trim();
+    int diffOffset = P12WireDecoders.nextWideStringOffset(body, 0);
+    int difficulty =
+        diffOffset > 0 && diffOffset + 4 <= body.length ? P12WireDecoders.readIntAt(body, diffOffset) : 1;
+    if (dao == null || characterId <= 0 || !isValidStageId(stageId) || !isValidStageDifficulty(difficulty)) {
+      rejectRoleCombatSelect(overrides);
+      return;
+    }
+    boolean readyLocked = dao.loadProgressionLevel(characterId, "role_change_ready", 0) != 0;
+    if (readyLocked) {
+      rejectRoleCombatSelect(overrides);
+      return;
+    }
+    dao.upsertProgressionState(characterId, "role_combat_stage", stageId, difficulty);
+    overrides.put("Result", 0);
+    overrides.put("StageId", stageId);
+    overrides.put("DifficultyType", difficulty);
+  }
+
+  static void handleRoleCombatCancel(
+      P12WaveStateDao dao, int characterId, Map<String, Object> overrides) {
+    if (dao == null || characterId <= 0) {
+      overrides.put("Result", 1);
+      return;
+    }
+    String selected = dao.loadProgressionValue(characterId, "role_combat_stage", "");
+    if (selected == null || selected.isBlank()) {
+      overrides.put("Result", 1);
+      return;
+    }
+    dao.upsertProgressionState(characterId, "role_combat_stage", "", 0);
+    dao.upsertProgressionState(characterId, "role_change_ready", "false", 0);
+    overrides.put("Result", 0);
+  }
+
+  static void handleSelectChaosDifficulty(
+      P12WaveStateDao dao, int characterId, Packet packet) {
+    if (dao == null || characterId <= 0 || packet == null || packet.bodyLength() < 4) {
+      return;
+    }
+    int difficulty = P12WireDecoders.readIntAt(packet.body(), 0);
+    if (difficulty < 1 || difficulty > MAX_CHAOS_DIFFICULTY) {
+      return;
+    }
+    int maxUnlocked = dao.loadProgressionLevel(characterId, "chaos_tower_max_difficulty", MAX_CHAOS_DIFFICULTY);
+    int clampedCap = Math.clamp(maxUnlocked <= 0 ? 1 : maxUnlocked, 1, MAX_CHAOS_DIFFICULTY);
+    if (difficulty > clampedCap) {
+      return;
+    }
+    String label = Integer.toString(difficulty);
+    dao.putPreference(characterId, "chaos_tower_difficulty", label);
+    dao.upsertProgressionState(characterId, "chaos_tower_difficulty", label, difficulty);
+  }
+
+  static void handleRollDice(
+      P12WaveStateDao dao, int characterId, Packet packet, Map<String, Object> overrides) {
+    if (dao == null || characterId <= 0) {
+      overrides.put("Result", 1);
+      overrides.put("RandomNumber", 0);
+      return;
+    }
+    byte[] body = packet == null || packet.body() == null ? new byte[0] : packet.body();
+    int roundId = body.length >= 4 ? P12WireDecoders.readIntAt(body, 0) : 0;
+    int candidate = 1 + DICE_RNG.nextInt(100);
+    if (roundId == 0) {
+      overrides.put("Result", 0);
+      overrides.put("RandomNumber", candidate);
+      dao.putPreference(characterId, "last_dice_roll", Integer.toString(candidate));
+      return;
+    }
+    long now = System.currentTimeMillis();
+    DiceOutcome outcome = dao.runAtomic(true, conn -> {
+      ensureSchema(conn);
+      return recordRoundDiceAtomic(conn, characterId, roundId, candidate, now);
+    });
+    overrides.put("Result", outcome.accepted() ? 0 : 1);
+    overrides.put("RandomNumber", outcome.rollValue());
+    if (outcome.accepted()) {
+      dao.putPreference(characterId, "last_dice_roll", Integer.toString(outcome.rollValue()));
+    }
+  }
+
+  static void handleChangeVillageDps(
+      P12WaveStateDao dao,
+      int characterId,
+      Session clientSession,
+      Packet packet,
+      ConcurrentHashMap<Integer, Long> peakCache,
+      Map<String, Object> overrides) {
+    long existingPeak = loadPersistedVillageDps(dao, characterId, peakCache);
+    if (dao == null || characterId <= 0 || packet == null || packet.bodyLength() < 8) {
+      overrides.put("Value", existingPeak);
+      return;
+    }
+    if (isInCombatDungeon(clientSession)) {
+      overrides.put("Value", existingPeak);
+      return;
+    }
+    long reported = new PacketReader(packet.body()).u64();
+    if (reported < 0L || reported > MAX_VALID_VILLAGE_DPS) {
+      overrides.put("Value", existingPeak);
+      return;
+    }
+    long newPeak = Math.max(existingPeak, reported);
+    peakCache.put(characterId, newPeak);
+    dao.upsertProgressionState(
+        characterId,
+        "village_dps_peak",
+        Long.toString(newPeak),
+        (int) Math.min(Integer.MAX_VALUE, newPeak));
+    overrides.put("Value", reported);
+  }
+
+  public static long loadPersistedVillageDps(
+      P12WaveStateDao dao, int characterId, ConcurrentHashMap<Integer, Long> peakCache) {
+    if (characterId <= 0) {
+      return 0L;
+    }
+    long persisted = 0L;
+    if (dao != null) {
+      String raw = dao.loadProgressionValue(characterId, "village_dps_peak", "0");
+      persisted = parseNonNegativeLong(raw);
+    }
+    if (persisted > 0L) {
+      peakCache.merge(characterId, persisted, Math::max);
+    }
+    return persisted;
+  }
+
+  public static boolean isValidStageDifficulty(int difficulty) {
+    if (difficulty >= 1 && difficulty <= 9) {
+      return true;
+    }
+    if (difficulty >= 100 && difficulty <= 110) {
+      return true;
+    }
+    return difficulty >= 1000 && difficulty <= 1010;
+  }
+
+  private static DiceOutcome recordRoundDiceAtomic(
+      Connection conn, int characterId, int roundId, int candidate, long now) throws SQLException {
+    String insertSql =
+        "INSERT OR IGNORE INTO g12_dice_roll_log (character_id, round_id, roll_value, rolled_at) "
+            + "VALUES (?, ?, ?, ?)";
+    try (PreparedStatement ps = conn.prepareStatement(insertSql)) {
+      ps.setInt(1, characterId);
+      ps.setInt(2, roundId);
+      ps.setInt(3, candidate);
+      ps.setLong(4, now);
+      if (ps.executeUpdate() == 1) {
+        return new DiceOutcome(true, candidate);
+      }
+    }
+    String querySql =
+        "SELECT roll_value FROM g12_dice_roll_log WHERE character_id = ? AND round_id = ? LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(querySql)) {
+      ps.setInt(1, characterId);
+      ps.setInt(2, roundId);
+      try (ResultSet rs = ps.executeQuery()) {
+        int existing = rs.next() ? rs.getInt(1) : 0;
+        return new DiceOutcome(false, existing);
+      }
+    }
+  }
+
+  private static WatchableRoom findActiveRoom(P12WaveStateDao dao, long roomNumber) {
+    try (Connection conn = dao.database().open()) {
+      if (!hasWatchableTable(conn)) {
+        return null;
+      }
+      String sql =
+          "SELECT room_number, host_character_id, stage_hash, sector_id, difficulty, route_index, is_pvp "
+              + "FROM g12_watchable_stage_room WHERE room_number = ? AND state = 'ACTIVE' LIMIT 1";
+      try (PreparedStatement ps = conn.prepareStatement(sql)) {
+        ps.setLong(1, roomNumber);
+        try (ResultSet rs = ps.executeQuery()) {
+          if (!rs.next()) {
+            return null;
+          }
+          return new WatchableRoom(
+              rs.getLong(1), rs.getInt(2), rs.getInt(3), rs.getString(4),
+              rs.getInt(5), rs.getInt(6), rs.getInt(7) != 0);
+        }
+      }
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Failed to query watchable stage room " + roomNumber, failure);
+    }
+  }
+
+  private static boolean hasWatchableTable(Connection conn) throws SQLException {
+    String sql =
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='g12_watchable_stage_room' LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql); ResultSet rs = ps.executeQuery()) {
+      return rs.next();
+    }
+  }
+
+  private static boolean isInCombatDungeon(Session session) {
+    if (session == null) {
+      return false;
+    }
+    String stage = session.currentStage();
+    if (stage == null || stage.isBlank()) {
+      return false;
+    }
+    return !stage.toLowerCase().contains("village") && !stage.toLowerCase().contains("town");
+  }
+
+  private static boolean isValidStageId(String stageId) {
+    if (stageId == null || stageId.isEmpty() || stageId.length() > 64) {
+      return false;
+    }
+    for (int i = 0; i < stageId.length(); i++) {
+      char ch = stageId.charAt(i);
+      boolean ok = Character.isLetterOrDigit(ch) || ch == '_' || ch == '-' || ch == '.';
+      if (!ok) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private static long parseNonNegativeLong(String raw) {
+    if (raw == null || raw.isBlank()) {
+      return 0L;
+    }
+    try {
+      long value = Long.parseLong(raw.trim());
+      return Math.max(0L, value);
+    } catch (NumberFormatException ignored) {
+      return 0L;
+    }
+  }
+
+  private static void rejectWatchStage(Map<String, Object> overrides) {
+    overrides.put("StageHash", 0);
+    overrides.put("SectorId", "");
+    overrides.put("Difficulty", 0);
+    overrides.put("SelectedRouteIndex", 0);
+    overrides.put("IsPvp", false);
+    overrides.put("RoomNumber", 0L);
+    overrides.put("zenith.suppressUnresolvedReply", true);
+  }
+
+  private static void rejectRoleCombatSelect(Map<String, Object> overrides) {
+    overrides.put("Result", 1);
+    overrides.put("StageId", "");
+    overrides.put("DifficultyType", 0);
+  }
+}

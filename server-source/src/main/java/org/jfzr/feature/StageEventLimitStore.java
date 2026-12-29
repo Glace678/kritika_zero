@@ -1,0 +1,433 @@
+// 【模块职责】管理账号维度每日/每周副本限次、活动本准入校验及 NPC 狩猎结束状态机。
+// 【上游入口与下游输出】StageVisitRequests 委派 0x81A0/0xD9DC/0xEB76；读写 g12_account_stage_limit_* 与狩猎会话表。
+// 【线程模型与不变量】所有限次扣减与会话关闭在 runAtomic 内原子执行；账号下多角色共享同一限次配额。
+// 【安全修改指南（供人类与轻量 AI 阅读）】变更限次或狩猎结算规则后运行 LoopG12StageRankingEventRegression 与 P12AllWavesRegression。
+
+package org.jfzr.feature;
+
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.time.Clock;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.ZoneOffset;
+import java.time.temporal.WeekFields;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.protocol.Packet;
+import org.jfzr.session.Session;
+
+public final class StageEventLimitStore {
+  public static final String DEFAULT_GRADED_STAGE = StageGradedRewardStore.DEFAULT_GRADED_STAGE;
+  public static final int DEFAULT_EVENT_DAILY_LIMIT = 3;
+  public static final int DEFAULT_EVENT_WEEKLY_LIMIT = 10;
+  private static final String PERIOD_DAILY = "DAILY";
+  private static final String PERIOD_WEEKLY = "WEEKLY";
+  private static volatile Clock clock = Clock.systemUTC();
+
+  private static final String[] SCHEMA_DDL = {
+    "CREATE TABLE IF NOT EXISTS g12_account_stage_limit_rule ("
+        + "stage_key TEXT PRIMARY KEY, "
+        + "daily_limit INTEGER NOT NULL DEFAULT 3, "
+        + "weekly_limit INTEGER NOT NULL DEFAULT 10, "
+        + "enabled INTEGER NOT NULL DEFAULT 1, "
+        + "min_level INTEGER NOT NULL DEFAULT 1)",
+    "CREATE TABLE IF NOT EXISTS g12_account_stage_limit_usage ("
+        + "account_id INTEGER NOT NULL, "
+        + "stage_key TEXT NOT NULL, "
+        + "period_type TEXT NOT NULL, "
+        + "period_key TEXT NOT NULL, "
+        + "used_count INTEGER NOT NULL DEFAULT 0, "
+        + "updated_at INTEGER NOT NULL, "
+        + "PRIMARY KEY (account_id, stage_key, period_type, period_key))",
+    "CREATE TABLE IF NOT EXISTS g12_npc_hunting_session ("
+        + "character_id INTEGER PRIMARY KEY, "
+        + "stage_key TEXT NOT NULL, "
+        + "state TEXT NOT NULL, "
+        + "started_at INTEGER NOT NULL, "
+        + "ended_at INTEGER NOT NULL DEFAULT 0)"
+  };
+
+  private StageEventLimitStore() {}
+
+  public record AccountStageLimitSnapshot(
+      long accountId,
+      String dayKey,
+      String weekKey,
+      Map<String, Integer> dailyUsed,
+      Map<String, Integer> weeklyUsed) {}
+
+  private record LimitRule(int dailyLimit, int weeklyLimit, boolean enabled, int minLevel) {}
+
+  public static void useClock(Clock customClock) {
+    clock = customClock == null ? Clock.systemUTC() : customClock;
+  }
+
+  public static void resetClock() {
+    clock = Clock.systemUTC();
+  }
+
+  static long currentMillis() {
+    return clock.millis();
+  }
+
+  public static String dayKey(Instant instant) {
+    return instant.atZone(ZoneOffset.UTC).toLocalDate().toString();
+  }
+
+  public static String weekKey(Instant instant) {
+    LocalDate date = instant.atZone(ZoneOffset.UTC).toLocalDate();
+    WeekFields iso = WeekFields.ISO;
+    int year = date.get(iso.weekBasedYear());
+    int week = date.get(iso.weekOfWeekBasedYear());
+    return String.format("%04d-W%02d", year, week);
+  }
+
+  public static void ensureSchema(Connection conn) throws SQLException {
+    try (Statement stmt = conn.createStatement()) {
+      for (String ddl : SCHEMA_DDL) {
+        stmt.execute(ddl);
+      }
+    }
+  }
+
+  public static void recordGradedClear(
+      P12WaveStateDao dao,
+      int characterId,
+      String stageId,
+      int clearedSectors,
+      int mvpClassType,
+      long clearTimeMs) {
+    StageGradedRewardStore.recordGradedClear(
+        dao, characterId, stageId, clearedSectors, mvpClassType, clearTimeMs);
+  }
+
+  public static void configureStageLimitRule(
+      P12WaveStateDao dao,
+      String stageKey,
+      int dailyLimit,
+      int weeklyLimit,
+      boolean enabled,
+      int minLevel) {
+    if (dao == null || stageKey == null || stageKey.isBlank()) {
+      return;
+    }
+    String safeKey = stageKey.trim();
+    dao.runAtomic(true, conn -> {
+      ensureSchema(conn);
+      String sql =
+          "INSERT INTO g12_account_stage_limit_rule (stage_key, daily_limit, weekly_limit, enabled, min_level) "
+              + "VALUES (?, ?, ?, ?, ?) "
+              + "ON CONFLICT(stage_key) DO UPDATE SET daily_limit = excluded.daily_limit, "
+              + "weekly_limit = excluded.weekly_limit, enabled = excluded.enabled, "
+              + "min_level = excluded.min_level";
+      try (PreparedStatement ps = conn.prepareStatement(sql)) {
+        ps.setString(1, safeKey);
+        ps.setInt(2, Math.max(0, dailyLimit));
+        ps.setInt(3, Math.max(0, weeklyLimit));
+        ps.setInt(4, enabled ? 1 : 0);
+        ps.setInt(5, Math.max(1, minLevel));
+        ps.executeUpdate();
+      }
+      return null;
+    });
+  }
+
+  public static AccountStageLimitSnapshot listAccountLimits(
+      P12WaveStateDao dao, long accountId, Instant now) {
+    Instant moment = now == null ? clock.instant() : now;
+    String today = dayKey(moment);
+    String thisWeek = weekKey(moment);
+    if (dao == null || accountId <= 0L) {
+      return new AccountStageLimitSnapshot(Math.max(0L, accountId), today, thisWeek, Map.of(), Map.of());
+    }
+    try (Connection conn = dao.database().open()) {
+      if (!tableExists(conn, "g12_account_stage_limit_usage")) {
+        return new AccountStageLimitSnapshot(accountId, today, thisWeek, Map.of(), Map.of());
+      }
+      Map<String, Integer> daily = loadPeriodUsage(conn, accountId, PERIOD_DAILY, today);
+      Map<String, Integer> weekly = loadPeriodUsage(conn, accountId, PERIOD_WEEKLY, thisWeek);
+      return new AccountStageLimitSnapshot(
+          accountId, today, thisWeek, Collections.unmodifiableMap(daily), Collections.unmodifiableMap(weekly));
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Failed to list account stage limits for " + accountId, failure);
+    }
+  }
+
+  static void handleStartEventStage(
+      P12WaveStateDao dao,
+      int characterId,
+      Session clientSession,
+      Packet packet,
+      Map<String, Object> overrides) {
+    if (dao == null || characterId <= 0) {
+      overrides.put("IsValidationPass", false);
+      return;
+    }
+    String stageKey = parseEventStageKey(packet, clientSession);
+    if (stageKey.isEmpty()) {
+      overrides.put("IsValidationPass", false);
+      return;
+    }
+    Instant now = clock.instant();
+    String today = dayKey(now);
+    String thisWeek = weekKey(now);
+    long nowMs = now.toEpochMilli();
+    boolean allowed = dao.runAtomic(true, conn -> {
+      ensureSchema(conn);
+      long accountId = resolveAccountId(conn, clientSession, characterId);
+      return accountId > 0L
+          && tryConsumeEventEntryAtomic(conn, accountId, characterId, stageKey, today, thisWeek, nowMs);
+    });
+    overrides.put("IsValidationPass", allowed);
+    if (allowed) {
+      dao.incrementProgressionLevel(characterId, "event_stage_runs", stageKey, 1);
+    }
+  }
+
+  static void handleListAccountStageLimit(
+      P12WaveStateDao dao, int characterId, Session clientSession, Map<String, Object> overrides) {
+    if (dao == null || characterId <= 0) {
+      overrides.put("Index", 0L);
+      return;
+    }
+    long accountId = resolveAccountIdReadOnly(dao, clientSession, characterId);
+    AccountStageLimitSnapshot snapshot = listAccountLimits(dao, accountId, clock.instant());
+    overrides.put("Index", (long) Math.max(snapshot.dailyUsed().size(), snapshot.weeklyUsed().size()));
+  }
+
+  static void handleNpcHuntingEnd(
+      P12WaveStateDao dao, int characterId, Packet packet, Map<String, Object> overrides) {
+    if (dao == null || characterId <= 0) {
+      overrides.put("EndType", 1);
+      overrides.put("zenith.suppressUnresolvedReply", true);
+      return;
+    }
+    byte[] body = packet == null || packet.body() == null ? new byte[0] : packet.body();
+    int requestedEndType = body.length >= 4 ? P12WireDecoders.readIntAt(body, 0) : 0;
+    long nowMs = clock.millis();
+    boolean closedActive = dao.runAtomic(true, conn -> {
+      ensureSchema(conn);
+      String sql =
+          "UPDATE g12_npc_hunting_session SET state = 'ENDED', ended_at = ? "
+              + "WHERE character_id = ? AND state = 'ACTIVE'";
+      try (PreparedStatement ps = conn.prepareStatement(sql)) {
+        ps.setLong(1, nowMs);
+        ps.setInt(2, characterId);
+        return ps.executeUpdate() == 1;
+      }
+    });
+    if (!closedActive) {
+      overrides.put("EndType", 1);
+      overrides.put("zenith.suppressUnresolvedReply", true);
+      return;
+    }
+    overrides.put("EndType", requestedEndType);
+    if (requestedEndType == 0) {
+      dao.incrementProgressionLevel(characterId, "npc_hunting_clears", "DONE", 1);
+    }
+  }
+
+  private static boolean tryConsumeEventEntryAtomic(
+      Connection conn,
+      long accountId,
+      int characterId,
+      String stageKey,
+      String today,
+      String thisWeek,
+      long nowMs) throws SQLException {
+    LimitRule rule = loadRule(conn, stageKey);
+    if (!rule.enabled() || !meetsCharacterLevel(conn, characterId, rule.minLevel())) {
+      return false;
+    }
+    int dailyUsed = loadUsageCount(conn, accountId, stageKey, PERIOD_DAILY, today);
+    if (rule.dailyLimit() > 0 && dailyUsed >= rule.dailyLimit()) {
+      return false;
+    }
+    int weeklyUsed = loadUsageCount(conn, accountId, stageKey, PERIOD_WEEKLY, thisWeek);
+    if (rule.weeklyLimit() > 0 && weeklyUsed >= rule.weeklyLimit()) {
+      return false;
+    }
+    incrementUsage(conn, accountId, stageKey, PERIOD_DAILY, today, nowMs);
+    incrementUsage(conn, accountId, stageKey, PERIOD_WEEKLY, thisWeek, nowMs);
+    openHuntingSession(conn, characterId, stageKey, nowMs);
+    return true;
+  }
+
+  private static LimitRule loadRule(Connection conn, String stageKey) throws SQLException {
+    String sql =
+        "SELECT daily_limit, weekly_limit, enabled, min_level "
+            + "FROM g12_account_stage_limit_rule WHERE stage_key = ? LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, stageKey);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (rs.next()) {
+          return new LimitRule(rs.getInt(1), rs.getInt(2), rs.getInt(3) != 0, rs.getInt(4));
+        }
+      }
+    }
+    return new LimitRule(DEFAULT_EVENT_DAILY_LIMIT, DEFAULT_EVENT_WEEKLY_LIMIT, true, 1);
+  }
+
+  private static boolean meetsCharacterLevel(Connection conn, int characterId, int minLevel)
+      throws SQLException {
+    if (minLevel <= 1 || !tableExists(conn, "game_character")) {
+      return true;
+    }
+    String sql = "SELECT level FROM game_character WHERE id = ? LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return !rs.next() || rs.getInt(1) >= minLevel;
+      }
+    }
+  }
+
+  private static int loadUsageCount(
+      Connection conn, long accountId, String stageKey, String periodType, String periodKey)
+      throws SQLException {
+    String sql =
+        "SELECT used_count FROM g12_account_stage_limit_usage "
+            + "WHERE account_id = ? AND stage_key = ? AND period_type = ? AND period_key = ? LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, accountId);
+      ps.setString(2, stageKey);
+      ps.setString(3, periodType);
+      ps.setString(4, periodKey);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
+    }
+  }
+
+  private static void incrementUsage(
+      Connection conn, long accountId, String stageKey, String periodType, String periodKey, long nowMs)
+      throws SQLException {
+    String sql =
+        "INSERT INTO g12_account_stage_limit_usage "
+            + "(account_id, stage_key, period_type, period_key, used_count, updated_at) "
+            + "VALUES (?, ?, ?, ?, 1, ?) "
+            + "ON CONFLICT(account_id, stage_key, period_type, period_key) DO UPDATE SET "
+            + "used_count = used_count + 1, updated_at = excluded.updated_at";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, accountId);
+      ps.setString(2, stageKey);
+      ps.setString(3, periodType);
+      ps.setString(4, periodKey);
+      ps.setLong(5, nowMs);
+      ps.executeUpdate();
+    }
+  }
+
+  private static void openHuntingSession(
+      Connection conn, int characterId, String stageKey, long nowMs) throws SQLException {
+    String sql =
+        "INSERT INTO g12_npc_hunting_session (character_id, stage_key, state, started_at, ended_at) "
+            + "VALUES (?, ?, 'ACTIVE', ?, 0) "
+            + "ON CONFLICT(character_id) DO UPDATE SET stage_key = excluded.stage_key, "
+            + "state = 'ACTIVE', started_at = excluded.started_at, ended_at = 0";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, characterId);
+      ps.setString(2, stageKey);
+      ps.setLong(3, nowMs);
+      ps.executeUpdate();
+    }
+  }
+
+  private static Map<String, Integer> loadPeriodUsage(
+      Connection conn, long accountId, String periodType, String periodKey) throws SQLException {
+    String sql =
+        "SELECT stage_key, used_count FROM g12_account_stage_limit_usage "
+            + "WHERE account_id = ? AND period_type = ? AND period_key = ? ORDER BY stage_key ASC";
+    LinkedHashMap<String, Integer> result = new LinkedHashMap<>();
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, accountId);
+      ps.setString(2, periodType);
+      ps.setString(3, periodKey);
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          result.put(rs.getString(1), rs.getInt(2));
+        }
+      }
+    }
+    return result;
+  }
+
+  private static long resolveAccountId(Connection conn, Session session, int characterId)
+      throws SQLException {
+    if (session != null && session.accountId() > 0L) {
+      return session.accountId();
+    }
+    if (characterId > 0 && tableExists(conn, "game_character")) {
+      String sql = "SELECT account_id FROM game_character WHERE id = ? LIMIT 1";
+      try (PreparedStatement ps = conn.prepareStatement(sql)) {
+        ps.setInt(1, characterId);
+        try (ResultSet rs = ps.executeQuery()) {
+          if (rs.next() && rs.getLong(1) > 0L) {
+            return rs.getLong(1);
+          }
+        }
+      }
+    }
+    return Math.max(0L, characterId);
+  }
+
+  private static long resolveAccountIdReadOnly(
+      P12WaveStateDao dao, Session session, int characterId) {
+    if (session != null && session.accountId() > 0L) {
+      return session.accountId();
+    }
+    try (Connection conn = dao.database().open()) {
+      return resolveAccountId(conn, session, characterId);
+    } catch (SQLException failure) {
+      return Math.max(0L, characterId);
+    }
+  }
+
+  private static String parseEventStageKey(Packet packet, Session session) {
+    byte[] body = packet == null || packet.body() == null ? new byte[0] : packet.body();
+    String stageText = P12WireDecoders.tryReadWideStringAt(body, 0).trim();
+    if (!stageText.isEmpty() && isSafeIdentifier(stageText)) {
+      return stageText;
+    }
+    if (body.length >= 4) {
+      int stageHash = P12WireDecoders.readIntAt(body, 0);
+      if (stageHash > 0) {
+        return "EVENT_" + stageHash;
+      }
+    }
+    String current = session == null ? null : session.currentStage();
+    return current != null && !current.isBlank() && isSafeIdentifier(current.trim())
+        ? current.trim()
+        : "";
+  }
+
+  private static boolean isSafeIdentifier(String value) {
+    if (value.isEmpty() || value.length() > 64) {
+      return false;
+    }
+    for (int i = 0; i < value.length(); i++) {
+      char ch = value.charAt(i);
+      boolean ok = Character.isLetterOrDigit(ch) || ch == '_' || ch == '-' || ch == '.';
+      if (!ok) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  static boolean tableExists(Connection conn, String tableName) throws SQLException {
+    String sql = "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, tableName);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
+  }
+}

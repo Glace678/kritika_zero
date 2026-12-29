@@ -86,6 +86,10 @@ public final class P12CombatStageService {
     return VILLAGE_DPS_PEAK.getOrDefault(characterId, 0L);
   }
 
+  public static long peakVillageDps(P12WaveStateDao stateDao, int characterId) {
+    return StageLobbyStateStore.loadPersistedVillageDps(stateDao, characterId, VILLAGE_DPS_PEAK);
+  }
+
   public static void handleWave1(
       P12WaveStateDao stateDao,
       int characterId,
@@ -106,7 +110,7 @@ public final class P12CombatStageService {
       return;
     }
     if ("StatusSystem".equals(systemName)) {
-      handleStatus(stateDao, characterId, packet, overrides);
+      handleStatus(stateDao, characterId, clientSession, packet, overrides);
       return;
     }
     handleStage(stateDao, characterId, clientSession, packet, overrides);
@@ -130,9 +134,7 @@ public final class P12CombatStageService {
       Map<String, Object> overrides) {
     int opcode = packet.opcode();
     if (opcode == OP_ROLL_DICE) {
-      int roll = 1 + Math.floorMod((int) (System.nanoTime() ^ characterId), 100);
-      overrides.put("RandomNumber", roll);
-      stateDao.putPreference(characterId, "last_dice_roll", Integer.toString(roll));
+      StageLobbyStateStore.handleRollDice(stateDao, characterId, packet, overrides);
       return;
     }
     if (opcode == OP_TEMP_RESPONSE) {
@@ -312,15 +314,15 @@ public final class P12CombatStageService {
   }
 
   private static void handleStatus(
-      P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides) {
+      P12WaveStateDao stateDao,
+      int characterId,
+      Session clientSession,
+      Packet packet,
+      Map<String, Object> overrides) {
     int opcode = packet.opcode();
     if (opcode == OP_CHANGE_VILLAGE_DPS) {
-      long dps = packet.bodyLength() >= 8 ? new PacketReader(packet.body()).u64() : 0L;
-      long clamped = Math.max(0L, dps);
-      long peak = VILLAGE_DPS_PEAK.merge(characterId, clamped, Math::max);
-      stateDao.upsertProgressionState(
-          characterId, "village_dps_peak", Long.toString(peak), (int) Math.min(Integer.MAX_VALUE, peak));
-      overrides.put("Value", clamped);
+      StageLobbyStateStore.handleChangeVillageDps(
+          stateDao, characterId, clientSession, packet, VILLAGE_DPS_PEAK, overrides);
       return;
     }
     if (opcode == OP_APPLY_PRACTICE_STATUS) {
@@ -340,7 +342,8 @@ public final class P12CombatStageService {
       Packet packet,
       Map<String, Object> overrides) {
     int opcode = packet.opcode();
-    if (StageVisitRequests.handleStageArenaAndRank(stateDao, characterId, clientSession, opcode, overrides)) {
+    if (StageVisitRequests.handleStageArenaAndRank(
+        stateDao, characterId, clientSession, opcode, packet, overrides)) {
       return;
     }
     if (StageVisitRequests.handleStageRoleAndReady(stateDao, characterId, clientSession, opcode, packet, overrides)) {
