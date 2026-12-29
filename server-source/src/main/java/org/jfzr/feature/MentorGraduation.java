@@ -6,7 +6,10 @@
 package org.jfzr.feature;
 
 import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.time.Instant;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
@@ -18,50 +21,209 @@ import static org.jfzr.feature.P12FriendMentorService.ensureMentorSchema;
 import static org.jfzr.feature.P12FriendMentorService.exec;
 
 final class MentorGraduation {
+  static final int GRADUATION_LEVEL = 60;
+  static final String GRADUATION_MILESTONE_ID = "GRADUATION";
+
   private MentorGraduation() {}
 
+  static void ensureClaimSchema(Connection conn) throws SQLException {
+    try (Statement st = conn.createStatement()) {
+      st.execute(
+          """
+          CREATE TABLE IF NOT EXISTS p12_mentor_reward_claim (
+            mentor_id INTEGER NOT NULL,
+            apprentice_id INTEGER NOT NULL,
+            milestone_id TEXT NOT NULL,
+            binding_id INTEGER NOT NULL,
+            claimed_at INTEGER NOT NULL,
+            PRIMARY KEY (mentor_id, apprentice_id, milestone_id)
+          )
+          """);
+      st.execute(
+          "CREATE UNIQUE INDEX IF NOT EXISTS idx_p12_mentor_apprentice_milestone "
+              + "ON p12_mentor_reward_claim(apprentice_id, milestone_id)");
+    }
+  }
+
   static boolean claim(P12WaveStateDao stateDao, long bindingId) {
+    if (stateDao == null || bindingId <= 0) {
+      return false;
+    }
     return stateDao.runAtomic(
         true,
         conn -> {
           ensureMentorSchema(conn);
+          ensureClaimSchema(conn);
           MentorBinding b = MentorReadModel.queryBinding(conn, bindingId);
-          if (!"ACTIVE".equals(b.status()) || b.graduated() || b.milestonePoints() < GRADUATION_POINTS) {
+          int apprenticeLevel = queryCharacterLevel(conn, b.apprenticeId());
+          return graduateBinding(conn, b, apprenticeLevel);
+        });
+  }
+
+  static boolean autoGraduateOnLevelUp(
+      P12WaveStateDao stateDao, long apprenticeId, int currentLevel) {
+    if (stateDao == null || apprenticeId <= 0 || currentLevel < GRADUATION_LEVEL) {
+      return false;
+    }
+    return stateDao.runAtomic(
+        true,
+        conn -> {
+          ensureMentorSchema(conn);
+          ensureClaimSchema(conn);
+          Long activeBindingId = findActiveBindingIdForApprentice(conn, apprenticeId);
+          if (activeBindingId == null) {
             return false;
           }
-          int n =
-              exec(
-                  conn,
-                  "UPDATE p12_mentor_binding SET status='GRADUATED',graduation_claimed=1,updated_at=? "
-                      + "WHERE id=? AND graduation_claimed=0 AND status='ACTIVE'",
-                  Instant.now().getEpochSecond(),
-                  bindingId);
-          if (n != 1) {
+          MentorBinding b = MentorReadModel.queryBinding(conn, activeBindingId);
+          int effectiveLevel = Math.max(currentLevel, queryCharacterLevel(conn, apprenticeId));
+          return graduateBinding(conn, b, effectiveLevel);
+        });
+  }
+
+  static boolean checkAutoGraduation(P12WaveStateDao stateDao, long apprenticeId) {
+    if (stateDao == null || apprenticeId <= 0) {
+      return false;
+    }
+    return stateDao.runAtomic(
+        true,
+        conn -> {
+          ensureMentorSchema(conn);
+          ensureClaimSchema(conn);
+          int level = queryCharacterLevel(conn, apprenticeId);
+          if (level < GRADUATION_LEVEL) {
             return false;
           }
-          grantGraduationReward(conn, b.mentorId());
-          grantGraduationReward(conn, b.apprenticeId());
+          Long activeBindingId = findActiveBindingIdForApprentice(conn, apprenticeId);
+          if (activeBindingId == null) {
+            return false;
+          }
+          MentorBinding b = MentorReadModel.queryBinding(conn, activeBindingId);
+          return graduateBinding(conn, b, level);
+        });
+  }
+
+  static boolean claimMilestoneReward(
+      P12WaveStateDao stateDao,
+      long bindingId,
+      String milestoneId,
+      int requiredPoints,
+      long goldReward,
+      int essenceReward) {
+    if (stateDao == null
+        || bindingId <= 0
+        || milestoneId == null
+        || milestoneId.isBlank()
+        || requiredPoints <= 0
+        || goldReward < 0
+        || essenceReward < 0
+        || (goldReward == 0 && essenceReward == 0)) {
+      throw new BusinessRejectionException("invalid_milestone_claim");
+    }
+    String normalizedId = milestoneId.trim();
+    return stateDao.runAtomic(
+        true,
+        conn -> {
+          ensureMentorSchema(conn);
+          ensureClaimSchema(conn);
+          MentorBinding b = MentorReadModel.queryBinding(conn, bindingId);
+          if (!"ACTIVE".equals(b.status()) || b.milestonePoints() < requiredPoints) {
+            return false;
+          }
+          if (!recordUniqueClaim(conn, b, normalizedId)) {
+            return false;
+          }
+          grantReward(conn, b.mentorId(), goldReward, essenceReward);
+          grantReward(conn, b.apprenticeId(), goldReward, essenceReward);
           return true;
         });
   }
 
-  private static void grantGraduationReward(Connection conn, long characterId) throws SQLException {
-    int credited = exec(
-        conn,
-        "UPDATE game_character SET gold=gold+? WHERE id=? AND gold+?<=2147483647",
-        GRADUATION_GOLD,
-        characterId,
-        GRADUATION_GOLD);
-    if (credited != 1) {
-      throw new BusinessRejectionException("graduation_gold_unavailable");
+  private static boolean graduateBinding(
+      Connection conn, MentorBinding b, int apprenticeLevel) throws SQLException {
+    boolean eligible =
+        b.milestonePoints() >= GRADUATION_POINTS || apprenticeLevel >= GRADUATION_LEVEL;
+    if (!"ACTIVE".equals(b.status()) || b.graduated() || !eligible) {
+      return false;
     }
-    exec(
-        conn,
-        "CREATE TABLE IF NOT EXISTS p9_goods(owner INTEGER,item TEXT,n INTEGER CHECK(n>=0),PRIMARY KEY(owner,item))");
-    exec(
-        conn,
-        "INSERT INTO p9_goods VALUES(?,'P9_Essence',?) ON CONFLICT(owner,item) DO UPDATE SET n=n+excluded.n",
-        characterId,
-        GRADUATION_ESSENCE);
+    if (!recordUniqueClaim(conn, b, GRADUATION_MILESTONE_ID)) {
+      return false;
+    }
+    int n =
+        exec(
+            conn,
+            "UPDATE p12_mentor_binding SET status='GRADUATED',graduation_claimed=1,updated_at=? "
+                + "WHERE id=? AND graduation_claimed=0 AND status='ACTIVE'",
+            Instant.now().getEpochSecond(),
+            b.bindingId());
+    if (n != 1) {
+      throw new BusinessRejectionException("graduation_state_conflict");
+    }
+    grantReward(conn, b.mentorId(), GRADUATION_GOLD, GRADUATION_ESSENCE);
+    grantReward(conn, b.apprenticeId(), GRADUATION_GOLD, GRADUATION_ESSENCE);
+    return true;
+  }
+
+  private static boolean recordUniqueClaim(
+      Connection conn, MentorBinding b, String milestoneId) throws SQLException {
+    int inserted =
+        exec(
+            conn,
+            "INSERT OR IGNORE INTO p12_mentor_reward_claim("
+                + "mentor_id,apprentice_id,milestone_id,binding_id,claimed_at) VALUES(?,?,?,?,?)",
+            b.mentorId(),
+            b.apprenticeId(),
+            milestoneId,
+            b.bindingId(),
+            Instant.now().getEpochSecond());
+    return inserted == 1;
+  }
+
+  private static int queryCharacterLevel(Connection conn, long characterId) throws SQLException {
+    try (PreparedStatement ps =
+        conn.prepareStatement("SELECT level FROM game_character WHERE id=?")) {
+      ps.setLong(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
+    }
+  }
+
+  private static Long findActiveBindingIdForApprentice(Connection conn, long apprenticeId)
+      throws SQLException {
+    String sql =
+        "SELECT id FROM p12_mentor_binding WHERE apprentice_id=? AND status='ACTIVE' "
+            + "ORDER BY id DESC LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, apprenticeId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getLong(1) : null;
+      }
+    }
+  }
+
+  private static void grantReward(
+      Connection conn, long characterId, long goldReward, int essenceReward) throws SQLException {
+    if (goldReward > 0) {
+      int credited =
+          exec(
+              conn,
+              "UPDATE game_character SET gold=gold+? WHERE id=? AND gold+?<=2147483647",
+              goldReward,
+              characterId,
+              goldReward);
+      if (credited != 1) {
+        throw new BusinessRejectionException("graduation_gold_unavailable");
+      }
+    }
+    if (essenceReward > 0) {
+      exec(
+          conn,
+          "CREATE TABLE IF NOT EXISTS p9_goods(owner INTEGER,item TEXT,n INTEGER CHECK(n>=0),PRIMARY KEY(owner,item))");
+      exec(
+          conn,
+          "INSERT INTO p9_goods VALUES(?,'P9_Essence',?) ON CONFLICT(owner,item) DO UPDATE SET n=n+excluded.n",
+          characterId,
+          essenceReward);
+    }
   }
 }

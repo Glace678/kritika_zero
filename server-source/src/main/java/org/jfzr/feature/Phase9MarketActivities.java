@@ -30,7 +30,7 @@ final class Phase9MarketActivities {
   static List<Offer> market(Phase9Endgame ctx) throws Exception {
     return ctx.write(
         connection -> {
-          long epoch = ctx.now() / 1800;
+          long epoch = Math.max(0L, ctx.now()) / 1800L;
           List<Offer> items = new ArrayList<>();
           try (var old =
               connection.prepareStatement(
@@ -83,10 +83,10 @@ final class Phase9MarketActivities {
   }
 
   static void buy(Phase9Endgame ctx, long id, int n, UUID nonce) throws Exception {
-    Phase9Endgame.require(n >= 1 && n <= 12 && nonce != null);
+    Phase9Endgame.require(id > 0 && n >= 1 && n <= 12 && nonce != null);
     ctx.write(
         connection -> {
-          long epoch = ctx.now() / 1800;
+          long epoch = Math.max(0L, ctx.now()) / 1800L;
           try (var findP =
               connection.prepareStatement(
                   "SELECT item,price FROM p9_market WHERE oid=? AND epoch=? AND stock>=?")) {
@@ -95,7 +95,9 @@ final class Phase9MarketActivities {
             findP.setInt(3, n);
             try (var row = findP.executeQuery()) {
               Phase9Endgame.require(row.next());
-              long price = Math.multiplyExact(row.getLong(2), n);
+              long unitPrice = row.getLong(2);
+              Phase9Endgame.require(unitPrice > 0 && unitPrice <= Integer.MAX_VALUE / n);
+              long price = unitPrice * n;
               String item = row.getString(1);
               Phase9Endgame.require(
                   exec(
@@ -124,7 +126,8 @@ final class Phase9MarketActivities {
 
   /** Transfer from offline escrow only through the normal full-bag/ownership-aware grant. */
   static void redeem(Phase9Endgame ctx, String item, int n) throws Exception {
-    Phase9Endgame.require(!item.startsWith("P9_") && n >= 1 && n <= 12);
+    Phase9Endgame.require(
+        item != null && !item.isBlank() && !item.startsWith("P9_") && n >= 1 && n <= 12);
     ctx.write(
         connection -> {
           ctx.consume(connection, item, n);

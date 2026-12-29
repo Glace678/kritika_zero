@@ -7,6 +7,8 @@ package org.jfzr.feature;
 
 import java.time.Clock;
 import java.util.Set;
+import java.util.stream.Collectors;
+import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.game.GameContext;
 import org.jfzr.physics.ServerPhysicsWorld;
 import org.jfzr.protocol.*;
@@ -32,6 +34,12 @@ public final class Phase9GameplayRouter {
     return raw == null || raw.isBlank() || Boolean.parseBoolean(raw.trim());
   }
 
+  public static Set<Integer> registeredOpcodes() {
+    return Phase9Wire.shapes().stream()
+        .map(Phase9Wire.Shape::opcode)
+        .collect(Collectors.toUnmodifiableSet());
+  }
+
   public static boolean handle(GameContext ctx, Session clientSession, Packet inputPacket) {
     return handle(ctx, clientSession, inputPacket, null);
   }
@@ -41,7 +49,10 @@ public final class Phase9GameplayRouter {
       Session clientSession,
       Packet inputPacket,
       org.jfzr.admin.SqliteWriteBatchEngine lane) {
-    if (!isEnabled()
+    if (ctx == null
+        || clientSession == null
+        || inputPacket == null
+        || !isEnabled()
         || !Phase9Wire.supports(inputPacket.opcode())
         || !ctx.database().solo().enabled()) {
       return false;
@@ -72,19 +83,24 @@ public final class Phase9GameplayRouter {
 
       if (reply != null) {
         ctx.sendPacket(clientSession, reply);
-        if (inputPacket.opcode() == 0x5B01 && reply.bodyLength() > 0 && reply.body()[0] == 0) {
+        if (inputPacket.opcode() == 0x5B01 && isSuccessReply(reply)) {
           refreshCrest(ctx, clientSession, inputPacket, game.who);
         }
       }
 
-    } catch (IllegalArgumentException | IndexOutOfBoundsException malformed) {
-      org.slf4j.LoggerFactory.getLogger(Phase9GameplayRouter.class)
-          .debug("Rejected P9 opcode {}", inputPacket.opcode());
+    } catch (IllegalArgumentException
+        | IndexOutOfBoundsException
+        | ArithmeticException
+        | P12WaveStateDao.BusinessRejectionException malformed) {
+      LOG.debug("Rejected P9 opcode 0x{}: {}", Integer.toHexString(inputPacket.opcode()), malformed.getMessage());
     } catch (Exception internal) {
-      org.slf4j.LoggerFactory.getLogger(Phase9GameplayRouter.class)
-          .error("P9 transaction failed", internal);
+      LOG.error("P9 transaction failed for opcode 0x{}", Integer.toHexString(inputPacket.opcode()), internal);
     }
     return true;
+  }
+
+  private static boolean isSuccessReply(Packet reply) {
+    return reply == null || (reply.bodyLength() > 0 && reply.body()[0] == 0);
   }
 
   private static void refreshCrest(GameContext ctx, Session session, Packet input, long owner)
@@ -109,12 +125,15 @@ public final class Phase9GameplayRouter {
   public static Packet dispatch(
       Phase9Endgame game, Packet inputPacket, ServerPhysicsWorld world, int actor, long nanos)
       throws Exception {
+    if (game == null || inputPacket == null) {
+      throw new IllegalArgumentException("Missing P9 dispatch context");
+    }
     var request = Phase9Wire.decode(inputPacket);
     if (SUPPORTED.contains(inputPacket.opcode())) {
       Packet reply;
       try {
         reply = original(game, inputPacket, world, actor, nanos);
-      } catch (IllegalArgumentException rejected) {
+      } catch (IllegalArgumentException | ArithmeticException | P12WaveStateDao.BusinessRejectionException rejected) {
         Phase9Expansion.observe(game, inputPacket.opcode(), false);
         if (inputPacket.opcode() == 0xE6AA) {
           return null;
@@ -122,7 +141,7 @@ public final class Phase9GameplayRouter {
         // No response exists, including on a refused save.
         throw rejected;
       }
-      boolean accepted = reply == null || reply.body()[0] == 0;
+      boolean accepted = isSuccessReply(reply);
       Phase9Expansion.observe(game, inputPacket.opcode(), accepted);
       return reply;
     }
@@ -130,7 +149,7 @@ public final class Phase9GameplayRouter {
     var handler = new Phase9Expansion(game);
     try {
       value = handler.execute(request, world, actor, nanos);
-    } catch (IllegalArgumentException rejected) {
+    } catch (IllegalArgumentException | ArithmeticException | P12WaveStateDao.BusinessRejectionException rejected) {
       status = 1;
     }
     Phase9Expansion.observe(game, inputPacket.opcode(), status == 0);
@@ -246,8 +265,13 @@ public final class Phase9GameplayRouter {
       Phase9Endgame game, int op, ServerPhysicsWorld world, int actor, long nanos)
       throws Exception {
     if (op == 0x402B || op == 0xCB98) {
-      game.cancel();
-      return result(op == 0x402B ? 0x4F35 : 0x5D21, 0);
+      int replyOp = op == 0x402B ? 0x4F35 : 0x5D21;
+      try {
+        game.cancel();
+        return result(replyOp, 0);
+      } catch (IllegalArgumentException invalid) {
+        return result(replyOp, 1);
+      }
     }
     if (op == 0x5A69) {
       try {

@@ -19,10 +19,16 @@ import static org.jfzr.feature.P12FriendMentorService.ensureMentorSchema;
 import static org.jfzr.feature.P12FriendMentorService.scalar;
 
 final class MentorReadModel {
+  static final int MAX_ACTIVE_APPRENTICES_PER_MENTOR = 5;
+  static final int MAX_ACTIVE_MENTORS_PER_APPRENTICE = 1;
+
   private MentorReadModel() {}
 
   static PageResult<Long> listIdsWithArgs(
       P12WaveStateDao stateDao, String selectSql, int page, int pageSize, Object... args) {
+    if (stateDao == null || selectSql == null || selectSql.isBlank()) {
+      throw new BusinessRejectionException("invalid_mentor_query");
+    }
     int safePage = Math.max(1, page);
     int safeSize = Math.max(1, Math.min(50, pageSize));
     return stateDao.runAtomic(
@@ -32,10 +38,134 @@ final class MentorReadModel {
           String countSql = "SELECT COUNT(*) FROM (" + selectSql + ")";
           int total = (int) scalar(conn, countSql, args);
           int totalPages = Math.max(1, (total + safeSize - 1) / safeSize);
-          int offset = (safePage - 1) * safeSize;
-          List<Long> items = readPage(conn, selectSql, args, safeSize, offset);
+          int effectivePage = Math.min(safePage, totalPages);
+          List<Long> items =
+              safePage > totalPages
+                  ? List.of()
+                  : readPage(conn, selectSql, args, safeSize, (effectivePage - 1) * safeSize);
           return new PageResult<>(List.copyOf(items), safePage, safeSize, total, totalPages);
         });
+  }
+
+  static PageResult<MentorBinding> listBindingsPage(
+      P12WaveStateDao stateDao, long actorId, int page, int pageSize) {
+    if (stateDao == null || actorId <= 0) {
+      throw new BusinessRejectionException("invalid_mentor_actor");
+    }
+    int safePage = Math.max(1, page);
+    int safeSize = Math.max(1, Math.min(50, pageSize));
+    return stateDao.runAtomic(
+        false,
+        conn -> {
+          ensureMentorSchema(conn);
+          String countSql =
+              "SELECT COUNT(*) FROM p12_mentor_binding WHERE mentor_id=? OR apprentice_id=?";
+          int total = (int) scalar(conn, countSql, actorId, actorId);
+          int totalPages = Math.max(1, (total + safeSize - 1) / safeSize);
+          if (safePage > totalPages || total == 0) {
+            return new PageResult<>(List.of(), safePage, safeSize, total, totalPages);
+          }
+          int offset = (safePage - 1) * safeSize;
+          List<MentorBinding> items = readBindingsPage(conn, actorId, safeSize, offset);
+          return new PageResult<>(List.copyOf(items), safePage, safeSize, total, totalPages);
+        });
+  }
+
+  static int countActiveApprentices(P12WaveStateDao stateDao, long mentorId) {
+    if (stateDao == null || mentorId <= 0) {
+      return 0;
+    }
+    return stateDao.runAtomic(
+        false,
+        conn -> {
+          ensureMentorSchema(conn);
+          return countActiveApprentices(conn, mentorId);
+        });
+  }
+
+  static int countActiveMentors(P12WaveStateDao stateDao, long apprenticeId) {
+    if (stateDao == null || apprenticeId <= 0) {
+      return 0;
+    }
+    return stateDao.runAtomic(
+        false,
+        conn -> {
+          ensureMentorSchema(conn);
+          return countActiveMentors(conn, apprenticeId);
+        });
+  }
+
+  static boolean canBind(P12WaveStateDao stateDao, long mentorId, long apprenticeId) {
+    if (stateDao == null || mentorId <= 0 || apprenticeId <= 0 || mentorId == apprenticeId) {
+      return false;
+    }
+    return stateDao.runAtomic(
+        false,
+        conn -> {
+          ensureMentorSchema(conn);
+          return hasBindingCapacity(conn, mentorId, apprenticeId);
+        });
+  }
+
+  static void validateCapacity(P12WaveStateDao stateDao, long mentorId, long apprenticeId) {
+    if (stateDao == null || mentorId <= 0 || apprenticeId <= 0 || mentorId == apprenticeId) {
+      throw new BusinessRejectionException("invalid_mentor_pair");
+    }
+    stateDao.runAtomic(
+        false,
+        conn -> {
+          ensureMentorSchema(conn);
+          if (countActiveApprentices(conn, mentorId) >= MAX_ACTIVE_APPRENTICES_PER_MENTOR) {
+            throw new BusinessRejectionException("mentor_apprentice_limit_reached");
+          }
+          if (countActiveMentors(conn, apprenticeId) >= MAX_ACTIVE_MENTORS_PER_APPRENTICE) {
+            throw new BusinessRejectionException("apprentice_mentor_limit_reached");
+          }
+          return null;
+        });
+  }
+
+  static int countActiveApprentices(Connection conn, long mentorId) throws SQLException {
+    return (int)
+        scalar(
+            conn,
+            "SELECT COUNT(*) FROM p12_mentor_binding WHERE mentor_id=? AND status='ACTIVE'",
+            mentorId);
+  }
+
+  static int countActiveMentors(Connection conn, long apprenticeId) throws SQLException {
+    return (int)
+        scalar(
+            conn,
+            "SELECT COUNT(*) FROM p12_mentor_binding WHERE apprentice_id=? AND status='ACTIVE'",
+            apprenticeId);
+  }
+
+  private static boolean hasBindingCapacity(
+      Connection conn, long mentorId, long apprenticeId) throws SQLException {
+    return countActiveApprentices(conn, mentorId) < MAX_ACTIVE_APPRENTICES_PER_MENTOR
+        && countActiveMentors(conn, apprenticeId) < MAX_ACTIVE_MENTORS_PER_APPRENTICE;
+  }
+
+  private static List<MentorBinding> readBindingsPage(
+      Connection conn, long actorId, int pageSize, int offset) throws SQLException {
+    List<MentorBinding> out = new ArrayList<>();
+    String sql =
+        "SELECT id,mentor_id,apprentice_id,status,milestone_points,graduation_claimed,updated_at "
+            + "FROM p12_mentor_binding WHERE mentor_id=? OR apprentice_id=? "
+            + "ORDER BY id DESC LIMIT ? OFFSET ?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, actorId);
+      ps.setLong(2, actorId);
+      ps.setInt(3, pageSize);
+      ps.setInt(4, offset);
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          out.add(readBinding(rs));
+        }
+      }
+    }
+    return out;
   }
 
   private static List<Long> readPage(
