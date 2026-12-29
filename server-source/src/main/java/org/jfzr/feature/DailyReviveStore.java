@@ -8,6 +8,8 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.time.LocalDate;
+import java.time.format.DateTimeParseException;
 
 final class DailyReviveStore {
   static long reviveStone(FeatureDb owner, long reviveStoneId) {
@@ -26,13 +28,33 @@ final class DailyReviveStore {
     }
   }
 
+  private static LocalDate parseDayOrNull(String raw) {
+    if (raw == null || raw.isBlank()) {
+      return null;
+    }
+    try {
+      return LocalDate.parse(raw);
+    } catch (DateTimeParseException ignored) {
+      return null;
+    }
+  }
+
+  private static boolean shouldSkipRefresh(String requestedDay, String recordedDay) {
+    if (requestedDay == null || requestedDay.equals(recordedDay)) {
+      return true;
+    }
+    LocalDate requested = parseDayOrNull(requestedDay);
+    LocalDate recorded = parseDayOrNull(recordedDay);
+    return requested != null && recorded != null && !requested.isAfter(recorded);
+  }
+
   static long refreshDailyRevive(FeatureDb owner, long role, int grant, String day) {
     try (var connection = owner.db.open(); var tx = new WriteTxn(connection)) {
       var previous = readLegacyDay(connection, role);
       if (previous == null) {
         return 0;
       }
-      if (day == null || day.equals(previous.day())) {
+      if (shouldSkipRefresh(day, previous.day())) {
         tx.commit();
         return previous.daily();
       }
@@ -47,9 +69,10 @@ final class DailyReviveStore {
       tx.commit();
       FeatureDb.log.info("[revive] daily grant={} day={} character={}", amount, day, role);
       return amount;
-    } catch (java.sql.SQLException failure) {
+    } catch (SQLException failure) {
       FeatureDb.log.warn("[revive] daily refresh rolled back", failure);
-      return 0;
+      throw new IllegalStateException(
+          "Failed to refresh game_character.revive_stone_daily for role=" + role, failure);
     }
   }
 
@@ -104,9 +127,10 @@ final class DailyReviveStore {
       }
       tx.commit();
       return DailyGrants.DAILY_REVIVE;
-    } catch (java.sql.SQLException failure) {
+    } catch (SQLException failure) {
       FeatureDb.log.warn("[daily] character grant rolled back", failure);
-      return 0;
+      throw new IllegalStateException(
+          "Failed to grant daily revival for role=" + role, failure);
     }
   }
 
@@ -170,9 +194,10 @@ final class DailyReviveStore {
       tx.commit();
       FeatureDb.log.info("[revive] remaining daily={} regular={}", stones[0], stones[1]);
       return stones;
-    } catch (java.sql.SQLException failure) {
+    } catch (SQLException failure) {
       FeatureDb.log.warn("[revive] spending rolled back", failure);
-      return new long[2];
+      throw new IllegalStateException(
+          "Failed to consume revive stone for role=" + role, failure);
     }
   }
 
@@ -194,18 +219,19 @@ final class DailyReviveStore {
     }
   }
 
-  static String dailyTime(FeatureDb owner, String dailyTimeKey, long dailyTimeId) {
-    String text = "id";
-
-    try (Connection connection = owner.db.open();
-        PreparedStatement statement =
-            connection.prepareStatement(
-                "SELECT daily_time FROM " + dailyTimeKey + " WHERE " + text + "=?"); ) {
-      statement.setLong(1, dailyTimeId);
-
+  static String dailyTime(Connection connection, String table, long id) throws SQLException {
+    try (PreparedStatement statement =
+        connection.prepareStatement("SELECT daily_time FROM " + table + " WHERE id=?")) {
+      statement.setLong(1, id);
       try (ResultSet rows = statement.executeQuery()) {
         return rows.next() ? rows.getString(1) : null;
       }
+    }
+  }
+
+  static String dailyTime(FeatureDb owner, String dailyTimeKey, long dailyTimeId) {
+    try (Connection connection = owner.db.open()) {
+      return dailyTime(connection, dailyTimeKey, dailyTimeId);
     } catch (SQLException currentFailure) {
       FeatureDb.log.warn(
           "[daily] \u8bfb\u53d6 {} \u5931\u8d25: {}", dailyTimeKey, currentFailure.getMessage());
@@ -215,20 +241,26 @@ final class DailyReviveStore {
     }
   }
 
+  static void setDailyTime(Connection connection, String table, long id, String time)
+      throws SQLException {
+    try (PreparedStatement statement =
+        connection.prepareStatement("UPDATE " + table + " SET daily_time=? WHERE id=?")) {
+      statement.setString(1, time);
+      statement.setLong(2, id);
+      statement.executeUpdate();
+    }
+  }
+
   static void setDailyTime(FeatureDb owner,
       String setDailyTimeKey, long setDailyTimeId, String inputSetDailyTimeKey) {
-    String text = "id";
-
-    try (Connection connection = owner.db.open();
-        PreparedStatement statement =
-            connection.prepareStatement(
-                "UPDATE " + setDailyTimeKey + " SET daily_time=? WHERE " + text + "=?"); ) {
-      statement.setString(1, inputSetDailyTimeKey);
-      statement.setLong(2, setDailyTimeId);
-      statement.executeUpdate();
-    } catch (Exception currentFailure) {
+    try (Connection connection = owner.db.open()) {
+      setDailyTime(connection, setDailyTimeKey, setDailyTimeId, inputSetDailyTimeKey);
+    } catch (SQLException currentFailure) {
       FeatureDb.log.warn(
           "[daily] \u5199\u5165 {} \u5931\u8d25: {}", setDailyTimeKey, currentFailure.getMessage());
+      throw new IllegalStateException(
+          "Failed to update " + setDailyTimeKey + ".daily_time for id=" + setDailyTimeId,
+          currentFailure);
     }
   }
 
@@ -243,8 +275,11 @@ final class DailyReviveStore {
       updateGameCharacter.setString(2, setDailyReviveKey);
       updateGameCharacter.setLong(3, setDailyReviveId);
       updateGameCharacter.executeUpdate();
-    } catch (Exception currentFailure) {
+    } catch (SQLException currentFailure) {
       FeatureDb.log.warn("[revive] \u8bbe\u7f6e\u6bcf\u65e5\u5931\u8d25: {}", currentFailure.getMessage());
+      throw new IllegalStateException(
+          "Failed to update game_character.revive_stone_daily for id=" + setDailyReviveId,
+          currentFailure);
     }
   }
 

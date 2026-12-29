@@ -6,6 +6,8 @@
 package org.jfzr.feature;
 
 import java.time.Instant;
+import java.sql.Connection;
+import java.sql.SQLException;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
@@ -60,18 +62,29 @@ public final class DailyGrants {
         accountLevel(featureService, featureDb, accountLevelId, stamp);
       } catch (RuntimeException runtimeException) {
         log.warn(
-            "[daily] \u8d26\u53f7\u7ea7(\u767b\u5f55\u671f)\u5904\u7406\u5931\u8d25: {}",
-            runtimeException.getMessage());
+            "[daily] \u8d26\u53f7\u7ea7(\u767b\u5f55\u671f)\u5904\u7406\u5931\u8d25 account={}",
+            accountLevelId,
+            runtimeException);
       }
     }
   }
 
-  private static void accountLevel(
+  static boolean accountLevel(
       FeatureService service, FeatureDb db, long account, LocalDateTime stamp) {
-    LocalDate recorded = recordedDay(db.dailyTime("account", account));
-    if (recorded == null || recorded.isBefore(businessDay(stamp))) {
-      service.dailyVip(account, stamp);
-      db.setDailyTime("account", account, stamp.format(FMT));
+    try (Connection connection = db.database().open();
+        WriteTxn tx = new WriteTxn(connection)) {
+      LocalDate recorded = recordedDay(DailyReviveStore.dailyTime(connection, "account", account));
+      if (recorded != null && !recorded.isBefore(businessDay(stamp))) {
+        return false;
+      }
+      if (!service.dailyVip(connection, account, stamp)) {
+        return false;
+      }
+      DailyReviveStore.setDailyTime(connection, "account", account, stamp.format(FMT));
+      tx.commit();
+      return true;
+    } catch (SQLException ex) {
+      throw new IllegalStateException("Daily account grant rolled back", ex);
     }
   }
 

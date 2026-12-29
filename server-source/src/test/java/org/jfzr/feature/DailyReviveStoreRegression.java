@@ -1,14 +1,20 @@
-// 【职责】验证 DailyReviveStore 单列查询复用与 SQL 读失败传播契约。
-// 【上下游】使用隔离 SQLite 库覆盖 FeatureDb 复活/特权/日切查询与 DailyGrants.accountLevel。
-// 【不变量】缺失行返回 0L 或 null 且缺失角色 404 不报错；缺表等 SQL 故障抛出 IllegalStateException 且不误发每日奖励。
-// 【复核】分别覆盖正常行、缺失行（含 404）、缺表异常与 dailyTime 读失败时 accountLevel 保护。
+// 【职责】验证 DailyReviveStore 读写异常传播、时钟回拨保护与 DailyGrants.accountLevel 单事务原子性。
+// 【上下游】使用隔离 SQLite 库覆盖 FeatureDb 复活/特权/日切读写与 DailyGrants.accountLevel 并发及回滚路径。
+// 【不变量】缺失行返回 0L 或 null 且缺失角色 404 不报错；SQL 故障一律抛出 IllegalStateException；时钟回拨不补发；并发日切 VIP 仅发 1 次。
+// 【复核】分别覆盖正常行、缺失行、5 处写方法 SQL 故障、refreshDailyRevive 回拨、VIP 并发与失败回滚重试。
 package org.jfzr.feature;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.time.LocalDateTime;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import org.jfzr.data.Database;
 
 public final class DailyReviveStoreRegression {
@@ -99,6 +105,28 @@ public final class DailyReviveStoreRegression {
         "refreshDailyRevive missing role 404 should return 0");
   }
 
+  private static void verifyRefreshClockRollbackGuard(Connection connection, FeatureDb owner)
+      throws Exception {
+    try (var sql = connection.createStatement()) {
+      sql.execute("UPDATE game_character SET revive_stone_daily=1 WHERE id=7");
+    }
+    expect(
+        owner.refreshDailyRevive(7, 9, "2026-12-26") == 1L,
+        "clock rollback to earlier day must keep existing revive count");
+    expect(
+        owner.reviveDaily(7) == 1L,
+        "clock rollback must not overwrite revive_stone_daily");
+    expect(
+        owner.refreshDailyRevive(7, 9, "2026-12-27") == 1L,
+        "same day refresh must keep existing revive count");
+    expect(
+        owner.refreshDailyRevive(7, 4, "2026-12-28") == 4L,
+        "strictly later business day should refresh revive count");
+    expect(
+        owner.refreshDailyRevive(7, 9, "2026-12-27") == 4L,
+        "clock rollback after advancing day must keep new revive count");
+  }
+
   private static int rewardCount(Connection connection) throws Exception {
     try (var sql = connection.createStatement();
         var rows = sql.executeQuery("SELECT COUNT(*) FROM character_vip_reward")) {
@@ -112,6 +140,10 @@ public final class DailyReviveStoreRegression {
       sql.execute("DROP TABLE account");
     }
     expectSqlFailure(() -> owner.dailyTime("account", 77), "account.daily_time", "dailyTime");
+    expectSqlFailure(
+        () -> owner.setDailyTime("account", 77, "2026-12-28 08:00:00"),
+        "account.daily_time",
+        "setDailyTime");
 
     DailyGrants.accountLevel(service, owner, 77);
     var vipAfterReadFailure = owner.vip(77);
@@ -132,6 +164,111 @@ public final class DailyReviveStoreRegression {
     expectSqlFailure(() -> owner.reviveDaily(7), "revive_stone_daily", "reviveDaily");
     expectSqlFailure(() -> owner.revivePcCafe(7), "revive_stone_pccafe", "revivePcCafe");
     expectSqlFailure(() -> owner.accountIdOf(7), "account_id", "accountIdOf");
+    expectSqlFailure(
+        () -> owner.refreshDailyRevive(7, 3, "2026-12-29"),
+        "revive_stone_daily",
+        "refreshDailyRevive");
+    expectSqlFailure(
+        () -> owner.dailyRevival(7, LocalDateTime.of(2026, 12, 29, 8, 0)),
+        "daily revival",
+        "dailyRevival");
+    expectSqlFailure(() -> owner.consumeRevive(7), "consume revive", "consumeRevive");
+    expectSqlFailure(
+        () -> owner.setDailyRevive(7, 3, "2026-12-29"),
+        "revive_stone_daily",
+        "setDailyRevive");
+  }
+
+  private static void verifyAtomicAccountLevelVipGrant(Path baseDir) throws Exception {
+    Path atomicDb = baseDir.resolve("atomic-vip.db");
+    LocalDateTime stamp = LocalDateTime.of(2026, 12, 28, 8, 0, 0);
+    try (var database = new Database(atomicDb.toString());
+        var connection = database.open()) {
+      seedSchema(connection);
+      try (var sql = connection.createStatement()) {
+        sql.execute("UPDATE account SET daily_time=NULL WHERE id=77");
+        sql.execute("UPDATE account_vip SET noble_ticket_expire=NULL WHERE account_id=77");
+        sql.execute(
+            """
+            CREATE TRIGGER abort_vip_receipt BEFORE INSERT ON character_vip_reward
+            BEGIN SELECT RAISE(ABORT, 'simulated vip failure'); END
+            """);
+      }
+      var owner = new FeatureDb(database);
+      var service = new FeatureService(owner);
+
+      expectSqlFailure(
+          () -> DailyGrants.accountLevel(service, owner, 77, stamp),
+          "Daily account grant rolled back",
+          "accountLevel vip failure");
+      expect(
+          owner.dailyTime("account", 77) == null
+              && owner.vip(77).point() == 95
+              && owner.vip(77).lastDaily() == null
+              && rewardCount(connection) == 0,
+          "VIP failure must roll back account.daily_time and VIP state");
+
+      try (var sql = connection.createStatement()) {
+        sql.execute("DROP TRIGGER abort_vip_receipt");
+        sql.execute(
+            """
+            CREATE TRIGGER abort_account_daily_time BEFORE UPDATE OF daily_time ON account
+            BEGIN SELECT RAISE(ABORT, 'simulated account.daily_time failure'); END
+            """);
+      }
+      expectSqlFailure(
+          () -> DailyGrants.accountLevel(service, owner, 77, stamp),
+          "Daily account grant rolled back",
+          "accountLevel daily_time failure");
+      expect(
+          owner.dailyTime("account", 77) == null
+              && owner.vip(77).point() == 95
+              && owner.vip(77).lastDaily() == null
+              && rewardCount(connection) == 0,
+          "account.daily_time failure must roll back VIP points and receipts in the same txn");
+
+      try (var sql = connection.createStatement()) {
+        sql.execute("DROP TRIGGER abort_account_daily_time");
+      }
+
+      int workers = 6;
+      CountDownLatch gate = new CountDownLatch(1);
+      List<Future<Boolean>> results = new ArrayList<>();
+      try (var pool = Executors.newFixedThreadPool(workers)) {
+        for (int i = 0; i < workers; i++) {
+          results.add(
+              pool.submit(
+                  () -> {
+                    gate.await();
+                    return DailyGrants.accountLevel(service, owner, 77, stamp);
+                  }));
+        }
+        gate.countDown();
+        int grantedCount = 0;
+        for (Future<Boolean> result : results) {
+          if (result.get()) {
+            grantedCount++;
+          }
+        }
+        expect(
+            grantedCount == 1,
+            "concurrent accountLevel must grant VIP strictly once, got: " + grantedCount);
+      }
+
+      var vipAfter = owner.vip(77);
+      expect(
+          vipAfter.point() == 105
+              && vipAfter.step() == 2
+              && "2026-12-28".equals(vipAfter.lastDaily())
+              && "2026-12-28 08:00:00".equals(owner.dailyTime("account", 77))
+              && rewardCount(connection) == 2,
+          "concurrent retry should commit VIP points, step receipts and account.daily_time once");
+
+      expect(
+          !DailyGrants.accountLevel(service, owner, 77, stamp.minusDays(1)),
+          "clock rollback on accountLevel must not re-grant VIP");
+      expect(owner.vip(77).point() == 105, "clock rollback changed VIP points");
+    }
   }
 
   public static void main(String[] args) throws Exception {
@@ -139,15 +276,18 @@ public final class DailyReviveStoreRegression {
         args.length > 0
             ? Path.of(args[0])
             : Files.createTempDirectory("daily-revive-store-").resolve("fixture.db");
+    Path baseDir = dbPath.toAbsolutePath().getParent();
     try (var database = new Database(dbPath.toString());
         var connection = database.open()) {
       seedSchema(connection);
       var owner = new FeatureDb(database);
       verifyNormalAndMissingRows(owner);
+      verifyRefreshClockRollbackGuard(connection, owner);
       verifySqlFailuresAndAccountLevelGuard(connection, owner, new FeatureService(owner));
     }
+    verifyAtomicAccountLevelVipGrant(baseDir);
     System.out.println(
-        "PASS DailyReviveStore queryLong delegation, missing-row semantics, SQL failure propagation"
-            + " and DailyGrants.accountLevel guard");
+        "PASS DailyReviveStore SQL failure propagation, clock-rollback guard,"
+            + " and DailyGrants.accountLevel single-transaction atomicity");
   }
 }

@@ -288,48 +288,57 @@ final class FeatureLedger {
   }
 
   static boolean dailyVip(FeatureDb db, long account, LocalDateTime now) {
-    String day = DailyGrants.businessDay(now).toString();
     try (var connection = db.database().open();
         var tx = new WriteTxn(connection)) {
-      DailySnapshot snapshot = dailySnapshot(connection, account);
-      String previousDay = snapshot.lastDaily();
-      if (previousDay != null && previousDay.matches("[0-9]{4}-[0-9]{2}-[0-9]{2}")
-          && previousDay.compareTo(day) >= 0) {
+      if (!dailyVipInTxn(connection, account, now)) {
         return false;
       }
-      long points = snapshot.points();
-      if (points >= FeatureConfig.VIP_POINT_CAP) {
-        return false;
-      }
-
-      var until = expire(snapshot.ticket());
-      long grant =
-          (long) FeatureConfig.DAILY_VIP_POINT * (until != null && until.isAfter(now) ? 2 : 1);
-      long next = Math.min(FeatureConfig.VIP_POINT_CAP, points + grant);
-      int step = FeatureConfig.stepFor(next);
-      write(
-          connection,
-          "INSERT INTO account_vip(account_id,vip_point,vip_step,last_daily_grant) VALUES(?,?,?,?)"
-              + " ON CONFLICT(account_id) DO UPDATE SET"
-              + " vip_point=excluded.vip_point,vip_step=excluded.vip_step,"
-              + "last_daily_grant=excluded.last_daily_grant,updated_at=CURRENT_TIMESTAMP",
-          account,
-          next,
-          step,
-          day);
-      String saved = """
-          SELECT 1 FROM account_vip
-          WHERE account_id=? AND vip_point=? AND vip_step=? AND last_daily_grant=?
-          """;
-      if (value(connection, saved, account, next, step, day) != 1) {
-        throw new SQLException("Daily loyalty grant differs from the recorded points and day");
-      }
-      // The timer, account-login and character-ready paths must commit the same role receipts.
-      ProgressionRewardStore.recordDailySteps(connection, account, step);
       tx.commit();
       return true;
     } catch (SQLException ex) {
       throw new IllegalStateException("Daily loyalty grant rolled back", ex);
     }
+  }
+
+  static boolean dailyVipInTxn(Connection connection, long account, LocalDateTime now)
+      throws SQLException {
+    String day = DailyGrants.businessDay(now).toString();
+    DailySnapshot snapshot = dailySnapshot(connection, account);
+    String previousDay = snapshot.lastDaily();
+    if (previousDay != null
+        && previousDay.matches("[0-9]{4}-[0-9]{2}-[0-9]{2}")
+        && previousDay.compareTo(day) >= 0) {
+      return false;
+    }
+    long points = snapshot.points();
+    if (points >= FeatureConfig.VIP_POINT_CAP) {
+      return false;
+    }
+
+    var until = expire(snapshot.ticket());
+    long grant =
+        (long) FeatureConfig.DAILY_VIP_POINT * (until != null && until.isAfter(now) ? 2 : 1);
+    long next = Math.min(FeatureConfig.VIP_POINT_CAP, points + grant);
+    int step = FeatureConfig.stepFor(next);
+    write(
+        connection,
+        "INSERT INTO account_vip(account_id,vip_point,vip_step,last_daily_grant) VALUES(?,?,?,?)"
+            + " ON CONFLICT(account_id) DO UPDATE SET"
+            + " vip_point=excluded.vip_point,vip_step=excluded.vip_step,"
+            + "last_daily_grant=excluded.last_daily_grant,updated_at=CURRENT_TIMESTAMP",
+        account,
+        next,
+        step,
+        day);
+    String saved = """
+        SELECT 1 FROM account_vip
+        WHERE account_id=? AND vip_point=? AND vip_step=? AND last_daily_grant=?
+        """;
+    if (value(connection, saved, account, next, step, day) != 1) {
+      throw new SQLException("Daily loyalty grant differs from the recorded points and day");
+    }
+    // The timer, account-login and character-ready paths must commit the same role receipts.
+    ProgressionRewardStore.recordDailySteps(connection, account, step);
+    return true;
   }
 }
