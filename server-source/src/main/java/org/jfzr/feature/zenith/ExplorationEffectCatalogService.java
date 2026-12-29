@@ -13,6 +13,8 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.sql.Connection;
+import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -33,6 +35,15 @@ public final class ExplorationEffectCatalogService {
 
   public record CatalogSummary(
       int scannedStages, int indexedEffects, int missingRefs, List<FallbackBinding> bindings) {}
+
+  public record UnlockProgress(
+      long characterId,
+      String entryKey,
+      int progress,
+      int target,
+      boolean unlocked,
+      long unlockedAtMs,
+      long updatedAtMs) {}
 
   private final CatalogSummary summary;
   private final Map<String, String> fallbackByRef;
@@ -191,5 +202,129 @@ public final class ExplorationEffectCatalogService {
 
   public String resolveEffectOrFallback(String requestedRef) {
     return fallbackByRef.getOrDefault(requestedRef.replace('\\', '/'), requestedRef);
+  }
+
+  public void ensureUnlockSchema(Connection conn) throws SQLException {
+    try (var st = conn.createStatement()) {
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS p14_exploration_unlock ("
+              + "character_id INTEGER NOT NULL, "
+              + "entry_key TEXT NOT NULL, "
+              + "progress INTEGER NOT NULL DEFAULT 0, "
+              + "target INTEGER NOT NULL DEFAULT 1, "
+              + "unlocked INTEGER NOT NULL DEFAULT 0, "
+              + "unlocked_at_ms INTEGER NOT NULL DEFAULT 0, "
+              + "updated_at_ms INTEGER NOT NULL, "
+              + "PRIMARY KEY(character_id, entry_key))");
+    }
+  }
+
+  public UnlockProgress recordUnlockProgress(
+      Connection conn, long characterId, String entryKey, int delta, int target, long nowMs)
+      throws SQLException {
+    if (characterId <= 0 || entryKey == null || entryKey.isBlank()
+        || delta < 0 || target < 1 || nowMs < 0) {
+      throw new IllegalArgumentException("Invalid exploration unlock progress parameters");
+    }
+    String key = entryKey.strip();
+    ensureUnlockSchema(conn);
+    boolean managedTx = conn.getAutoCommit();
+    if (managedTx) {
+      conn.setAutoCommit(false);
+    }
+    try {
+      UnlockProgress updated = upsertUnlockProgress(conn, characterId, key, delta, target, nowMs);
+      if (managedTx) {
+        conn.commit();
+      }
+      return updated;
+    } catch (SQLException e) {
+      if (managedTx) {
+        conn.rollback();
+      }
+      throw e;
+    } finally {
+      if (managedTx) {
+        conn.setAutoCommit(true);
+      }
+    }
+  }
+
+  private UnlockProgress upsertUnlockProgress(
+      Connection conn, long characterId, String key, int delta, int target, long nowMs)
+      throws SQLException {
+    int oldProgress = 0;
+    int oldTarget = target;
+    boolean oldUnlocked = false;
+    long oldUnlockedAt = 0L;
+    try (var sel = conn.prepareStatement(
+        "SELECT progress, target, unlocked, unlocked_at_ms FROM p14_exploration_unlock "
+            + "WHERE character_id = ? AND entry_key = ?")) {
+      sel.setLong(1, characterId);
+      sel.setString(2, key);
+      try (var rs = sel.executeQuery()) {
+        if (rs.next()) {
+          oldProgress = rs.getInt(1);
+          oldTarget = rs.getInt(2);
+          oldUnlocked = rs.getInt(3) != 0;
+          oldUnlockedAt = rs.getLong(4);
+        }
+      }
+    }
+    int effectiveTarget = Math.max(oldTarget, target);
+    int newProgress = (int) Math.min(effectiveTarget, (long) oldProgress + delta);
+    boolean unlocked = oldUnlocked || newProgress >= effectiveTarget;
+    long unlockedAt = oldUnlocked ? oldUnlockedAt : (unlocked ? nowMs : 0L);
+    try (var up = conn.prepareStatement(
+        "INSERT INTO p14_exploration_unlock"
+            + "(character_id,entry_key,progress,target,unlocked,unlocked_at_ms,updated_at_ms) "
+            + "VALUES(?,?,?,?,?,?,?) ON CONFLICT(character_id,entry_key) DO UPDATE SET "
+            + "progress=excluded.progress, target=excluded.target, unlocked=excluded.unlocked, "
+            + "unlocked_at_ms=excluded.unlocked_at_ms, updated_at_ms=excluded.updated_at_ms")) {
+      up.setLong(1, characterId);
+      up.setString(2, key);
+      up.setInt(3, newProgress);
+      up.setInt(4, effectiveTarget);
+      up.setInt(5, unlocked ? 1 : 0);
+      up.setLong(6, unlockedAt);
+      up.setLong(7, nowMs);
+      up.executeUpdate();
+    }
+    return new UnlockProgress(characterId, key, newProgress, effectiveTarget, unlocked, unlockedAt, nowMs);
+  }
+
+  public List<UnlockProgress> loadUnlockProgress(Connection conn, long characterId) throws SQLException {
+    if (characterId <= 0) {
+      throw new IllegalArgumentException("Positive characterId required");
+    }
+    ensureUnlockSchema(conn);
+    List<UnlockProgress> out = new ArrayList<>();
+    try (var ps = conn.prepareStatement(
+        "SELECT entry_key, progress, target, unlocked, unlocked_at_ms, updated_at_ms "
+            + "FROM p14_exploration_unlock WHERE character_id = ? ORDER BY entry_key ASC")) {
+      ps.setLong(1, characterId);
+      try (var rs = ps.executeQuery()) {
+        while (rs.next()) {
+          out.add(new UnlockProgress(
+              characterId, rs.getString(1), rs.getInt(2), rs.getInt(3),
+              rs.getInt(4) != 0, rs.getLong(5), rs.getLong(6)));
+        }
+      }
+    }
+    return List.copyOf(out);
+  }
+
+  public int countUnlocked(Connection conn, long characterId) throws SQLException {
+    if (characterId <= 0) {
+      throw new IllegalArgumentException("Positive characterId required");
+    }
+    ensureUnlockSchema(conn);
+    try (var ps = conn.prepareStatement(
+        "SELECT COUNT(*) FROM p14_exploration_unlock WHERE character_id = ? AND unlocked = 1")) {
+      ps.setLong(1, characterId);
+      try (var rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
+    }
   }
 }

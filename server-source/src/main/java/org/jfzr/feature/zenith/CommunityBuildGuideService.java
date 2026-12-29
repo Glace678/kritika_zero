@@ -16,9 +16,27 @@ import org.jfzr.admin.AdminSupport;
 import org.jfzr.feature.zenith.guides.*;
 
 public final class CommunityBuildGuideService implements AutoCloseable {
+  public static final int MAX_PAGE_SIZE = 50;
   private static final int APP = 0x50313847;
   private final StockBuildCatalog stock;
   private final Connection shelf;
+
+  public record ReactionSummary(
+      String role,
+      String id,
+      int likeCount,
+      int favoriteCount,
+      boolean likedByActor,
+      boolean favoritedByActor) {}
+
+  public record BuildPage(
+      int page,
+      int pageSize,
+      int totalItems,
+      int totalPages,
+      boolean hasPrev,
+      boolean hasNext,
+      List<Map<String, Object>> items) {}
 
   public CommunityBuildGuideService(StockBuildCatalog stock, Path privateShelf)
       throws IOException, SQLException {
@@ -43,6 +61,7 @@ public final class CommunityBuildGuideService implements AutoCloseable {
           AdminSupport.scalar(c, "PRAGMA application_id") == APP
               && AdminSupport.scalar(c, "PRAGMA user_version") == 1,
           "not a private P18 guide collection");
+      ensureReactionTables(c);
       shelf = c;
     } catch (SQLException | RuntimeException e) {
       c.close();
@@ -70,6 +89,7 @@ public final class CommunityBuildGuideService implements AutoCloseable {
       s.execute(
           "CREATE TABLE p18_pinned_builds(role TEXT PRIMARY KEY,id TEXT NOT NULL,FOREIGN"
               + " KEY(role,id) REFERENCES p18_community_builds(role,id))");
+      createReactionTables(s);
       connection.commit();
     } catch (SQLException e) {
       connection.rollback();
@@ -77,6 +97,25 @@ public final class CommunityBuildGuideService implements AutoCloseable {
     } finally {
       connection.setAutoCommit(true);
     }
+  }
+
+  private static void ensureReactionTables(Connection connection) throws SQLException {
+    try (var s = connection.createStatement()) {
+      createReactionTables(s);
+    }
+  }
+
+  private static void createReactionTables(Statement s) throws SQLException {
+    s.execute(
+        "CREATE TABLE IF NOT EXISTS p18_build_likes("
+            + "role TEXT NOT NULL,id TEXT NOT NULL,actor_id INTEGER NOT NULL,"
+            + "created_at_ms INTEGER NOT NULL,PRIMARY KEY(role,id,actor_id),"
+            + "FOREIGN KEY(role,id) REFERENCES p18_community_builds(role,id) ON DELETE CASCADE)");
+    s.execute(
+        "CREATE TABLE IF NOT EXISTS p18_build_favorites("
+            + "role TEXT NOT NULL,id TEXT NOT NULL,actor_id INTEGER NOT NULL,"
+            + "created_at_ms INTEGER NOT NULL,PRIMARY KEY(role,id,actor_id),"
+            + "FOREIGN KEY(role,id) REFERENCES p18_community_builds(role,id) ON DELETE CASCADE)");
   }
 
   public String importCode(String role, String code) throws IOException, SQLException {
@@ -149,6 +188,78 @@ public final class CommunityBuildGuideService implements AutoCloseable {
     return liked;
   }
 
+  public ReactionSummary toggleLike(
+      String role, String id, long actorId, boolean liked, long nowMs) throws SQLException {
+    return toggleReaction("p18_build_likes", role, id, actorId, liked, nowMs);
+  }
+
+  public ReactionSummary toggleFavorite(
+      String role, String id, long actorId, boolean favorited, long nowMs) throws SQLException {
+    return toggleReaction("p18_build_favorites", role, id, actorId, favorited, nowMs);
+  }
+
+  private ReactionSummary toggleReaction(
+      String table, String role, String id, long actorId, boolean active, long nowMs)
+      throws SQLException {
+    require(actorId > 0 && nowMs >= 0, "positive actorId and non-negative timestamp required");
+    stored(role, id);
+    if (active) {
+      AdminSupport.update(
+          shelf,
+          "INSERT OR IGNORE INTO " + table + "(role,id,actor_id,created_at_ms) VALUES(?,?,?,?)",
+          role,
+          id,
+          actorId,
+          nowMs);
+    } else {
+      AdminSupport.update(
+          shelf, "DELETE FROM " + table + " WHERE role=? AND id=? AND actor_id=?", role, id, actorId);
+    }
+    return reactionSummary(role, id, actorId);
+  }
+
+  public ReactionSummary reactionSummary(String role, String id, long actorId) throws SQLException {
+    require(actorId > 0, "positive actorId required");
+    stored(role, id);
+    int likes = countReactions("p18_build_likes", role, id);
+    int favs = countReactions("p18_build_favorites", role, id);
+    boolean likedByActor = hasReaction("p18_build_likes", role, id, actorId);
+    boolean favByActor = hasReaction("p18_build_favorites", role, id, actorId);
+    return new ReactionSummary(role, id, likes, favs, likedByActor, favByActor);
+  }
+
+  private int countReactions(String table, String role, String id) throws SQLException {
+    var rows =
+        AdminSupport.rows(
+            shelf, "SELECT COUNT(*) AS cnt FROM " + table + " WHERE role=? AND id=?", role, id);
+    return rows.isEmpty() ? 0 : ((Number) rows.get(0).get("cnt")).intValue();
+  }
+
+  private boolean hasReaction(String table, String role, String id, long actorId)
+      throws SQLException {
+    var rows =
+        AdminSupport.rows(
+            shelf,
+            "SELECT 1 AS hit FROM " + table + " WHERE role=? AND id=? AND actor_id=?",
+            role,
+            id,
+            actorId);
+    return !rows.isEmpty();
+  }
+
+  public List<Map<String, Object>> listFavorites(String role, long actorId) throws SQLException {
+    require(actorId > 0, "positive actorId required");
+    return AdminSupport.rows(
+        shelf,
+        "SELECT b.id,b.title,b.liked,b.id=? AS pinned,f.created_at_ms AS favorited_at_ms "
+            + "FROM p18_build_favorites f JOIN p18_community_builds b "
+            + "ON f.role=b.role AND f.id=b.id "
+            + "WHERE f.role=? AND f.actor_id=? ORDER BY f.created_at_ms DESC,b.id ASC",
+        current(role),
+        role,
+        actorId);
+  }
+
   public List<Map<String, Object>> list(String role) throws SQLException {
     return AdminSupport.rows(
         shelf,
@@ -156,6 +267,32 @@ public final class CommunityBuildGuideService implements AutoCloseable {
             + " pinned DESC,liked DESC,title,id",
         current(role),
         role);
+  }
+
+  public BuildPage listPage(String role, int page, int pageSize) throws SQLException {
+    require(page >= 1, "page must be >= 1");
+    require(pageSize >= 1 && pageSize <= MAX_PAGE_SIZE, "pageSize must be 1.." + MAX_PAGE_SIZE);
+    var cntRows =
+        AdminSupport.rows(
+            shelf, "SELECT COUNT(*) AS cnt FROM p18_community_builds WHERE role=?", role);
+    int totalItems = cntRows.isEmpty() ? 0 : ((Number) cntRows.get(0).get("cnt")).intValue();
+    int totalPages = Math.max(1, (totalItems + pageSize - 1) / pageSize);
+    if (totalItems == 0 || page > totalPages) {
+      return new BuildPage(
+          page, pageSize, totalItems, totalPages, page > 1 && totalItems > 0, false, List.of());
+    }
+    int offset = (page - 1) * pageSize;
+    List<Map<String, Object>> items =
+        AdminSupport.rows(
+            shelf,
+            "SELECT id,title,liked,id=? AS pinned FROM p18_community_builds WHERE role=? "
+                + "ORDER BY pinned DESC,liked DESC,title,id LIMIT ? OFFSET ?",
+            current(role),
+            role,
+            pageSize,
+            offset);
+    return new BuildPage(
+        page, pageSize, totalItems, totalPages, page > 1, page < totalPages, List.copyOf(items));
   }
 
   public String export(String role, String id) throws SQLException, IOException {

@@ -6,12 +6,21 @@
 package org.jfzr.feature.zenith;
 
 import java.io.PrintStream;
+import java.time.LocalDate;
+import java.time.ZoneOffset;
 import java.util.Locale;
+import java.util.Objects;
 
 public final class TownSkyAlmanac {
   private static final long STEP_MS = 45_000L;
 
   private TownSkyAlmanac() {}
+
+  public static void writeUtcDate(LocalDate utcDate, int days, PrintStream out) {
+    Objects.requireNonNull(utcDate, "utcDate required");
+    long start = utcDate.atStartOfDay().toInstant(ZoneOffset.UTC).toEpochMilli();
+    write(start, days, out);
+  }
 
   static void write(long start, int days, PrintStream out) {
     if (days < 1 || days > 32 || start < 0) {

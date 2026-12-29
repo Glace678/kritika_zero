@@ -35,6 +35,48 @@ public final class BuildCoachService {
     return compare(attacker, target, skill, rank, "explicit_nonplayer_scenario");
   }
 
+  public record ArchetypeDiagnosis(
+      String archetypeId,
+      boolean activated,
+      List<String> matchedItems,
+      List<String> missingItems,
+      List<String> matchedSkills,
+      List<String> missingSkills) {}
+
+  public ArchetypeDiagnosis diagnoseArchetype(
+      Set<String> equippedItems,
+      Set<String> equippedSkills,
+      BuildcraftSynergyService.ArchetypeRule rule) {
+    GuideDocument.require(
+        rule != null && rule.archetypeId() != null && !rule.archetypeId().isBlank(),
+        "valid archetype rule required");
+    Set<String> items = equippedItems == null ? Set.of() : equippedItems;
+    Set<String> skills = equippedSkills == null ? Set.of() : equippedSkills;
+    List<String> matchedItems = partition(rule.requiredItems(), items, true);
+    List<String> missingItems = partition(rule.requiredItems(), items, false);
+    List<String> matchedSkills = partition(rule.requiredSkills(), skills, true);
+    List<String> missingSkills = partition(rule.requiredSkills(), skills, false);
+    int reqItems = Math.max(0, rule.minRequiredItems());
+    int reqSkills = Math.max(0, rule.minRequiredSkills());
+    boolean activated = (reqItems > 0 || reqSkills > 0)
+        && matchedItems.size() >= reqItems
+        && matchedSkills.size() >= reqSkills;
+    return new ArchetypeDiagnosis(
+        rule.archetypeId(), activated, matchedItems, missingItems, matchedSkills, missingSkills);
+  }
+
+  private static List<String> partition(Set<String> required, Set<String> owned, boolean present) {
+    if (required == null || required.isEmpty()) {
+      return List.of();
+    }
+    return required.stream()
+        .filter(Objects::nonNull)
+        .map(String::strip)
+        .filter(id -> !id.isEmpty() && owned.contains(id) == present)
+        .sorted()
+        .toList();
+  }
+
   private static DamageFormulaEngine.Actor increased(
       DamageFormulaEngine.Actor old, String key, double baseline, double step) {
     var v = new HashMap<>(old.stats());

@@ -40,6 +40,9 @@ public final class DojoAndQolService {
   }
 
   public SalvageDecision evaluateAntiSalvage(GearItemDescriptor item) {
+    if (item == null) {
+      throw new IllegalArgumentException("GearItemDescriptor required");
+    }
     if (item.manualLock()) {
       return new SalvageDecision(true, "MANUAL_VAULT_LOCK");
     }
@@ -49,9 +52,11 @@ public final class DojoAndQolService {
     if (item.enhanceLevel() >= 12) {
       return new SalvageDecision(true, "HIGH_ENHANCE_PROTECTED");
     }
-    for (String affix : item.rareAffixes()) {
-      if (PROTECTED_AFFIXES.contains(affix)) {
-        return new SalvageDecision(true, "RARE_AFFIX_" + affix);
+    if (item.rareAffixes() != null) {
+      for (String affix : item.rareAffixes()) {
+        if (PROTECTED_AFFIXES.contains(affix)) {
+          return new SalvageDecision(true, "RARE_AFFIX_" + affix);
+        }
       }
     }
     return new SalvageDecision(false, "SAFE_TO_SALVAGE");
@@ -59,11 +64,12 @@ public final class DojoAndQolService {
 
   public LoadoutPreset savePreset(
       long characterId, int slotIndex, String name, List<Long> items, List<Integer> skills) {
-    if (slotIndex < 0 || slotIndex >= 8) {
-      throw new IllegalArgumentException("Preset slot must be 0..7");
+    if (characterId <= 0 || slotIndex < 0 || slotIndex >= 8
+        || name == null || name.isBlank() || items == null || skills == null) {
+      throw new IllegalArgumentException("Valid characterId, preset slot 0..7, name, items, skills required");
     }
     LoadoutPreset preset =
-        new LoadoutPreset(slotIndex, name, List.copyOf(items), List.copyOf(skills));
+        new LoadoutPreset(slotIndex, name.strip(), List.copyOf(items), List.copyOf(skills));
     presets.computeIfAbsent(characterId, k -> new ConcurrentHashMap<>()).put(slotIndex, preset);
     return preset;
   }

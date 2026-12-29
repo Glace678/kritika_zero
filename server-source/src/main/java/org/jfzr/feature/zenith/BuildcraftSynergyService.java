@@ -6,8 +6,12 @@
 
 package org.jfzr.feature.zenith;
 
+import java.util.ArrayList;
 import java.util.EnumMap;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 public final class BuildcraftSynergyService {
   public enum Dimension {
@@ -44,6 +48,25 @@ public final class BuildcraftSynergyService {
 
   public record AppearanceSpec(String transmogItemId, OklabDye primaryDye, OklabDye accentDye) {}
 
+  public record ArchetypeRule(
+      String archetypeId,
+      String displayName,
+      Set<String> requiredItems,
+      int minRequiredItems,
+      Set<String> requiredSkills,
+      int minRequiredSkills,
+      StatDelta activationBonus) {}
+
+  public record ArchetypeActivation(
+      String archetypeId,
+      String displayName,
+      boolean activated,
+      int matchedItems,
+      int requiredItems,
+      int matchedSkills,
+      int requiredSkills,
+      StatDelta appliedBonus) {}
+
   public record BuildSnapshot(
       double totalAttackPower,
       double totalCritRate,
@@ -54,29 +77,116 @@ public final class BuildcraftSynergyService {
       boolean dyeGamutValid) {}
 
   public BuildSnapshot evaluate(Map<Dimension, StatDelta> inputs, AppearanceSpec appearance) {
+    return evaluateWithArchetypes(inputs, appearance, List.of());
+  }
+
+  public List<ArchetypeActivation> evaluateArchetypes(
+      Set<String> equippedItemIds, Set<String> equippedSkillIds, List<ArchetypeRule> rules) {
+    if (rules == null || rules.isEmpty()) {
+      return List.of();
+    }
+    Set<String> items = normalizeIds(equippedItemIds);
+    Set<String> skills = normalizeIds(equippedSkillIds);
+    List<ArchetypeActivation> out = new ArrayList<>(rules.size());
+    for (ArchetypeRule rule : rules) {
+      if (rule == null || rule.archetypeId() == null || rule.archetypeId().isBlank()) {
+        throw new IllegalArgumentException("ArchetypeRule and archetypeId must be non-blank");
+      }
+      int reqItems = Math.max(0, rule.minRequiredItems());
+      int reqSkills = Math.max(0, rule.minRequiredSkills());
+      int matchedItems = countOverlap(items, rule.requiredItems());
+      int matchedSkills = countOverlap(skills, rule.requiredSkills());
+      boolean hasCondition = reqItems > 0 || reqSkills > 0;
+      boolean activated = hasCondition && matchedItems >= reqItems && matchedSkills >= reqSkills;
+      StatDelta bonus = activated ? sanitizeDelta(rule.activationBonus()) : StatDelta.ZERO;
+      out.add(new ArchetypeActivation(
+          rule.archetypeId(), rule.displayName(), activated,
+          matchedItems, reqItems, matchedSkills, reqSkills, bonus));
+    }
+    return List.copyOf(out);
+  }
+
+  public BuildSnapshot evaluateWithArchetypes(
+      Map<Dimension, StatDelta> inputs,
+      AppearanceSpec appearance,
+      List<ArchetypeActivation> activations) {
     double atk = 0.0;
     double crit = 0.0;
     double critDmg = 1.5;
     double hp = 0.0;
     int activeDims = 0;
-    EnumMap<Dimension, StatDelta> map = new EnumMap<>(Dimension.class);
-    map.putAll(inputs);
-    for (Map.Entry<Dimension, StatDelta> e : map.entrySet()) {
-      // Strictly ignore TRANSMOG_OKLAB_DYE even if caller mistakenly supplies non-zero StatDelta.
-      if (!e.getKey().affectsCombatStats || e.getValue() == null) {
-        continue;
+    if (inputs != null && !inputs.isEmpty()) {
+      EnumMap<Dimension, StatDelta> map = new EnumMap<>(Dimension.class);
+      map.putAll(inputs);
+      for (Map.Entry<Dimension, StatDelta> e : map.entrySet()) {
+        // Strictly ignore TRANSMOG_OKLAB_DYE even if caller mistakenly supplies non-zero StatDelta.
+        if (!e.getKey().affectsCombatStats || e.getValue() == null) {
+          continue;
+        }
+        StatDelta d = sanitizeDelta(e.getValue());
+        atk += d.attackPower();
+        crit += d.critRate();
+        critDmg += d.critDamage();
+        hp += d.hp();
+        activeDims++;
       }
-      StatDelta d = e.getValue();
-      atk += Math.max(0.0, d.attackPower());
-      crit += Math.max(0.0, d.critRate());
-      critDmg += Math.max(0.0, d.critDamage());
-      hp += Math.max(0.0, d.hp());
-      activeDims++;
+    }
+    if (activations != null) {
+      for (ArchetypeActivation act : activations) {
+        if (act != null && act.activated() && act.appliedBonus() != null) {
+          StatDelta b = sanitizeDelta(act.appliedBonus());
+          atk += b.attackPower();
+          crit += b.critRate();
+          critDmg += b.critDamage();
+          hp += b.hp();
+        }
+      }
     }
     double cappedCrit = Math.min(1.0, crit);
     boolean dyeValid = appearance == null
         || (appearance.primaryDye() != null && appearance.primaryDye().inSafeGamut()
             && appearance.accentDye() != null && appearance.accentDye().inSafeGamut());
     return new BuildSnapshot(atk, cappedCrit, critDmg, hp, activeDims, true, dyeValid);
+  }
+
+  private static Set<String> normalizeIds(Set<String> raw) {
+    if (raw == null || raw.isEmpty()) {
+      return Set.of();
+    }
+    Set<String> out = new LinkedHashSet<>();
+    for (String id : raw) {
+      if (id != null && !id.isBlank()) {
+        out.add(id.strip());
+      }
+    }
+    return out;
+  }
+
+  private static int countOverlap(Set<String> equipped, Set<String> required) {
+    if (required == null || required.isEmpty() || equipped.isEmpty()) {
+      return 0;
+    }
+    int count = 0;
+    for (String id : required) {
+      if (id != null && equipped.contains(id.strip())) {
+        count++;
+      }
+    }
+    return count;
+  }
+
+  private static StatDelta sanitizeDelta(StatDelta d) {
+    if (d == null) {
+      return StatDelta.ZERO;
+    }
+    return new StatDelta(
+        nonNegativeFinite(d.attackPower()),
+        nonNegativeFinite(d.critRate()),
+        nonNegativeFinite(d.critDamage()),
+        nonNegativeFinite(d.hp()));
+  }
+
+  private static double nonNegativeFinite(double value) {
+    return Double.isFinite(value) && value > 0.0 ? value : 0.0;
   }
 }
