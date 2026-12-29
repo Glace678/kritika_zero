@@ -202,6 +202,7 @@ public final class PhaseDProgressionRegression {
         "failed golden-rune attempt must show the level actually saved");
     testEnhanceWhitelistClassification();
     testEnhanceTabAndSlotSafety(db);
+    testRuneCapAndProtectLimit(db);
     System.out.println("PASS enhance protection scroll, gold rune bonus, downgrade prevention, atomic reject");
   }
 
@@ -232,10 +233,11 @@ public final class PhaseDProgressionRegression {
 
   private static void testEnhanceTabAndSlotSafety(Database db) throws Exception {
     exec(db, "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level) VALUES"
-        + "(118,1,7,7,5009,0,'Event_Bind_GoldRune',6,'LEGENDARY',0.0,3,0,3,0),"
-        + "(119,1,8,8,5010,0,'Event_Bind_EnhanceStone',5,'MIDDLE',0.0,5,0,3,0),"
-        + "(120,1,9,9,5011,0,'Cash_Enhance_DestroyShiled_Rune',7,'RARE',0.0,2,0,1,0),"
-        + "(121,1,9,9,5012,0,'Material_Ore',8,'LOW',0.0,4,0,3,0)");
+        + "(118,1,7,7,5021,0,'Event_Bind_GoldRune',6,'LEGENDARY',0.0,3,0,3,0),"
+        + "(119,1,8,8,5022,0,'Event_Bind_EnhanceStone',5,'MIDDLE',0.0,5,0,3,0),"
+        + "(120,1,9,9,5023,0,'Cash_Enhance_DestroyShiled_Rune',7,'RARE',0.0,2,0,1,0),"
+        + "(121,1,9,9,5024,0,'Material_Ore',8,'LOW',0.0,4,0,3,0),"
+        + "(122,1,10,10,5025,0,'Event_Bind_EnhanceStone',5,'MIDDLE',0.0,5,0,4,0)");
 
     long goldBefore = queryLong(db, "SELECT gold FROM game_character WHERE id=1");
     long stonesBefore = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=14");
@@ -243,10 +245,19 @@ public final class PhaseDProgressionRegression {
         "rune lookup must not match items in non-consume tab");
     check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=118") == 3,
         "cross-tab rune decoy must remain untouched");
-    expectIllegalArg(() -> applyUnchecked(db, 8, "Event_Bind_EnhanceStone", Map.of(), false),
-        "stone lookup must not match items in non-consume tab");
-    check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=119") == 5,
-        "cross-tab stone decoy must remain untouched");
+    expectIllegalArg(() -> applyUnchecked(db, 10, "Event_Bind_EnhanceStone", Map.of(), false),
+        "stone lookup must not match items outside consume/material tabs");
+    check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=122") == 5,
+        "quest-tab stone decoy must remain untouched");
+    var materialTabStone = EnhanceSync.applyWithRunes(
+        db, 1, 0, 0, 8, "Event_Bind_EnhanceStone", Map.of(9, 1), true, new FixedRng(9999), List.of());
+    check(!materialTabStone.attempt().improved() && materialTabStone.protectedApplied()
+        && materialTabStone.attempt().materialTab() == 3
+        && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=119") == 4
+        && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=120") == 1,
+        "stone in MATERIAL_TAB (tab=3) must work in rune enhance consistently with EnhanceService");
+    exec(db, "UPDATE character_inventory SET stack_count=2 WHERE id=120");
+    goldBefore = queryLong(db, "SELECT gold FROM game_character WHERE id=1");
     expectIllegalArg(() -> applyUnchecked(db, 4, "Event_Bind_EnhanceStone", Map.of(4, 1), false),
         "stone and rune pointing to same slot must throw IllegalArgumentException");
     check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=14") == stonesBefore
@@ -264,7 +275,56 @@ public final class PhaseDProgressionRegression {
         && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=120") == 1
         && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=121") == 4,
         "official Cash_Enhance_DestroyShiled_Rune in tab=1 protects without touching tab=3 same slot");
-    exec(db, "DELETE FROM character_inventory WHERE id IN (118,119,120,121)");
+    exec(db, "DELETE FROM character_inventory WHERE id IN (118,119,120,121,122)");
+  }
+
+  private static void testRuneCapAndProtectLimit(Database db) throws Exception {
+    exec(db, "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level) VALUES"
+        + "(201,1,20,20,5101,0,'GoldRune',6,'LEGENDARY',0.0,10,0,1,0),"
+        + "(202,1,21,21,5102,0,'WhiteRune',6,'LOW',0.0,12,0,1,0),"
+        + "(203,1,22,22,5103,0,'Event_Bind_ProtectScroll',7,'RARE',0.0,5,0,1,0),"
+        + "(204,1,23,23,5104,0,'Cash_Enhance_DestroyShiled_Rune',7,'RARE',0.0,2,0,1,0),"
+        + "(205,1,24,24,5105,0,'GoldRune',6,'LEGENDARY',0.0,2147483647,0,1,0)");
+    long prevLevel = queryLong(db, "SELECT enhance_level FROM character_inventory WHERE id=10");
+    exec(db, "UPDATE character_inventory SET enhance_level=19 WHERE id=10");
+    long goldBefore = queryLong(db, "SELECT gold FROM game_character WHERE id=1");
+    long stonesBefore = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=14");
+
+    expectIllegalArg(() -> applyUnchecked(db, 4, "Event_Bind_EnhanceStone", Map.of(20, 4), false),
+        "4x GoldRune exceeding MAX_RUNE_BONUS_BPS must be rejected");
+    expectIllegalArg(() -> applyUnchecked(db, 4, "Event_Bind_EnhanceStone", Map.of(20, 1, 21, 1), false),
+        "GoldRune + WhiteRune (2800 bps) exceeding cap must be rejected");
+    expectIllegalArg(() -> applyUnchecked(db, 4, "Event_Bind_EnhanceStone", Map.of(21, 9), false),
+        "9x WhiteRune exceeding MAX_BONUS_RUNES_PER_ATTEMPT must be rejected");
+    expectIllegalArg(() -> applyUnchecked(db, 4, "Event_Bind_EnhanceStone", Map.of(24, Integer.MAX_VALUE), false),
+        "overflowing rune quantity must throw IllegalArgumentException");
+    expectIllegalArg(() -> applyUnchecked(db, 4, "Event_Bind_EnhanceStone", Map.of(22, 5), true),
+        "protection scroll qty=5 must be rejected");
+    expectIllegalArg(() -> applyUnchecked(db, 4, "Event_Bind_EnhanceStone", Map.of(22, 1, 23, 1), true),
+        "dual-slot protection scrolls must be rejected");
+    check(queryLong(db, "SELECT gold FROM game_character WHERE id=1") == goldBefore
+        && queryLong(db, "SELECT enhance_level FROM character_inventory WHERE id=10") == 19
+        && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=14") == stonesBefore
+        && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=201") == 10
+        && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=202") == 12
+        && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=203") == 5
+        && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=204") == 2,
+        "all over-cap rune and protection rejections must leave gold, level, stones, and runes untouched");
+
+    var validCombined = EnhanceSync.applyWithRunes(
+        db, 1, 0, 0, 4, "Event_Bind_EnhanceStone", Map.of(20, 1, 22, 1), true, new FixedRng(9999), List.of());
+    check(!validCombined.attempt().improved()
+        && validCombined.bonusBps() == 2500
+        && validCombined.protectedApplied()
+        && !validCombined.downgraded()
+        && validCombined.attempt().level() == 19
+        && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=201") == 9
+        && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=203") == 4,
+        "1x GoldRune + 1x ProtectScroll must succeed and consume exactly 1 of each");
+
+    exec(db, "UPDATE character_inventory SET enhance_level=" + prevLevel + " WHERE id=10");
+    exec(db, "DELETE FROM character_inventory WHERE id IN (201,202,203,204,205)");
+    System.out.println("PASS rune bonus/count caps, protection scroll limit=1, and valid 1+1 combination");
   }
 
   private static void applyUnchecked(
@@ -428,10 +488,21 @@ public final class PhaseDProgressionRegression {
 
   private static void testRuneLegacyFallback(Path tempDir) throws Exception {
     Path legacyPath = tempDir.resolve("legacy-rune.db");
-    Database legacyDb = new Database(legacyPath.toString());
+    Database vanillaDb = new Database(legacyPath.toString());
+    try {
+      seedAlternatingSchema(vanillaDb);
+      long goldBefore = queryLong(vanillaDb, "SELECT gold FROM game_character WHERE id=1");
+      expectIllegalArg(() -> applyUnchecked(vanillaDb, 4, org.jfzr.balance.EnhanceService.MATERIAL,
+          Map.of(6, 1), true), "applyWithRunes must reject when solo balance is disabled");
+      check(queryLong(vanillaDb, "SELECT gold FROM game_character WHERE id=1") == goldBefore
+          && queryLong(vanillaDb, "SELECT stack_count FROM character_inventory WHERE id=16") == 5,
+          "disabled solo balance rejection must not consume gold or scrolls");
+    } finally {
+      vanillaDb.close();
+    }
+    Database legacyDb = new Database(legacyPath.toString(), SoloBalance.from(new Properties()));
     System.setProperty("jfzr.ledger.legacyFallback", "true");
     try {
-      seedAlternatingSchema(legacyDb);
       var res = EnhanceSync.applyWithRunes(
           legacyDb, 1, 0, 0, 4, org.jfzr.balance.EnhanceService.MATERIAL,
           Map.of(6, 1), true, new FixedRng(9999), List.of());
@@ -876,7 +947,7 @@ public final class PhaseDProgressionRegression {
       return;
     }
     Path dbPath = tempDir.resolve("test.db");
-    Database db = new Database(dbPath.toString());
+    Database db = new Database(dbPath.toString(), SoloBalance.from(new Properties()));
     try {
       if (args.length == 1 && args[0].equals("--enchant-ordinary")) {
         seedBaseSchema(db);
