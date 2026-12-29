@@ -26,6 +26,7 @@ public final class StageClearRewardsRegression {
       return;
     }
     try (var db = DriverManager.getConnection("jdbc:sqlite::memory:"); var sql = db.createStatement()) {
+      sql.execute("PRAGMA foreign_keys=ON");
       sql.execute("CREATE TABLE game_character(id INTEGER PRIMARY KEY, gold INTEGER NOT NULL)");
       sql.execute("INSERT INTO game_character VALUES (7,100)");
       sql.execute("CREATE TABLE StageInfo(row_id INTEGER PRIMARY KEY, Id TEXT, ClearExp INTEGER, ClearGold INTEGER)");
@@ -53,8 +54,11 @@ public final class StageClearRewardsRegression {
       dailySettlement(java.nio.file.Path.of(args[0]).toRealPath());
     }
     crossPathIdempotency();
-    System.out.println("PASS: credit, duplicate, XP rollback, missing receipt and failed license retry;"
-        + " each award once");
+    verifyGoldCapBoundary();
+    verifyJournalFailureRollback();
+    verifyConcurrentClearSubmissions();
+    System.out.println("PASS: credit, duplicate, XP rollback, missing receipt, failed license retry,"
+        + " unified ledger, 32-bit gold cap, journal rollback and concurrency; each award once");
   }
 
   private static void checkPostings(String mode) throws Exception {
@@ -402,16 +406,27 @@ public final class StageClearRewardsRegression {
   }
 
   private static void crossPathIdempotency() throws Exception {
+    crossPathSuite(org.jfzr.balance.SoloBalance.VANILLA, false);
+    crossPathSuite(new org.jfzr.balance.SoloBalance(true, 12, 8, 12, 2, 12, 300), true);
+  }
+
+  private static void crossPathSuite(org.jfzr.balance.SoloBalance solo, boolean soloEnabled) throws Exception {
     var home = java.nio.file.Files.createTempDirectory("stage-clear-cross-path-");
     var file = home.resolve("fixture.sqlite");
-    try (var db = new org.jfzr.data.Database(file.toString(), org.jfzr.balance.SoloBalance.VANILLA)) {
+    long firstSoloGold = soloEnabled ? 96L : 0L;
+    long repeatSoloGold = soloEnabled ? 48L : 0L;
+    try (var db = new org.jfzr.data.Database(file.toString(), solo)) {
       var cards = new org.jfzr.data.dao.StageSettlementDao(db, new java.util.Random(42));
       try (var conn = db.open()) {
         installCrossPathFixture(conn);
-        verifyCardOnlyRun(conn, cards, "run-card-only-no-table", 1000L, 10L, 0L);
-        verifyClearThenCard(conn, cards, "run-clear-then-card", 1145L, 70L, 1L);
-        verifyCardThenClear(conn, cards, "run-card-then-clear", 1290L, 130L, 2L);
-        verifyCardOnlyRun(conn, cards, "run-card-only-with-table", 1435L, 190L, 3L);
+        long gold = 1000L;
+        verifyCardOnlyRun(conn, cards, "run-card-only-no-table", gold, 10L, 0L, firstSoloGold);
+        gold += 145L + firstSoloGold;
+        verifyClearThenCard(conn, cards, "run-clear-then-card", gold, 70L, 1L, repeatSoloGold);
+        gold += 145L + repeatSoloGold;
+        verifyCardThenClear(conn, cards, "run-card-then-clear", gold, 130L, 2L, repeatSoloGold);
+        gold += 145L + repeatSoloGold;
+        verifyCardOnlyRun(conn, cards, "run-card-only-with-table", gold, 190L, 3L, repeatSoloGold);
       }
     } finally {
       for (String suffix : java.util.List.of("", "-wal", "-shm", "-journal")) {
@@ -422,57 +437,100 @@ public final class StageClearRewardsRegression {
   }
 
   private static void verifyCardOnlyRun(Connection conn, org.jfzr.data.dao.StageSettlementDao cards,
-      String run, long goldBefore, long xpBefore, long gemsBefore) throws Exception {
+      String run, long goldBefore, long xpBefore, long gemsBefore, long soloGold) throws Exception {
     cards.prepare(7, run, "StCross", "HARD", "SS", 2);
     var claim = cards.claim(7, run, 0);
     if (!claim.ok() || claim.replay()) {
       throw new AssertionError("Card-only claim failed: " + run);
     }
-    assertCrossPathState(conn, run, goldBefore + 145L, xpBefore + 60L, gemsBefore + 1L, 100L, 20L, 40L, 20L);
+    assertCrossPathState(conn, run, goldBefore + 145L + soloGold, xpBefore + 60L, gemsBefore + 1L,
+        100L, 20L, 40L, 20L);
+    assertUnifiedJournal(conn, run, 0L, 145L + soloGold);
   }
 
   private static void verifyClearThenCard(Connection conn, org.jfzr.data.dao.StageSettlementDao cards,
-      String run, long goldBefore, long xpBefore, long gemsBefore) throws Exception {
+      String run, long goldBefore, long xpBefore, long gemsBefore, long soloGold) throws Exception {
     var first = StageClearRewards.commit(conn, 7, run, "StCross", "HARD", 12, CLEAR);
     if (!first.committed() || first.goldAfter() != goldBefore + 120L || first.expGranted() != 60L) {
       throw new AssertionError("0x3BBF clear commit did not grant single net gold/xp");
     }
+    assertUnifiedJournal(conn, run, 120L, 0L);
     cards.prepare(7, run, "StCross", "HARD", "SS", 2);
     var claim = cards.claim(7, run, 0);
     if (!claim.ok() || claim.replay()) {
       throw new AssertionError("0x1B1D claim after 0x3BBF failed");
     }
-    assertCrossPathState(conn, run, goldBefore + 145L, xpBefore + 60L, gemsBefore + 1L, 0L, 0L, 0L, 0L);
+    assertCrossPathState(conn, run, goldBefore + 145L + soloGold, xpBefore + 60L, gemsBefore + 1L,
+        0L, 0L, 0L, 0L);
+    assertUnifiedJournal(conn, run, 120L, 25L + soloGold);
     var clearReplay = StageClearRewards.commit(conn, 7, run, "StCross", "HARD", 12, CLEAR);
     var cardReplay = cards.claim(7, run, 0);
     if (!clearReplay.alreadyCleared() || clearReplay.committed() || !cardReplay.ok() || !cardReplay.replay()) {
       throw new AssertionError("Replay after 0x3BBF->0x1B1D was not idempotent");
     }
-    assertCrossPathState(conn, run, goldBefore + 145L, xpBefore + 60L, gemsBefore + 1L, 0L, 0L, 0L, 0L);
+    assertCrossPathState(conn, run, goldBefore + 145L + soloGold, xpBefore + 60L, gemsBefore + 1L,
+        0L, 0L, 0L, 0L);
+    assertUnifiedJournal(conn, run, 120L, 25L + soloGold);
   }
 
   private static void verifyCardThenClear(Connection conn, org.jfzr.data.dao.StageSettlementDao cards,
-      String run, long goldBefore, long xpBefore, long gemsBefore) throws Exception {
+      String run, long goldBefore, long xpBefore, long gemsBefore, long soloGold) throws Exception {
     cards.prepare(7, run, "StCross", "HARD", "SS", 2);
     var claim = cards.claim(7, run, 0);
     if (!claim.ok() || claim.replay()) {
       throw new AssertionError("0x1B1D claim before 0x3BBF failed");
     }
     var clear = StageClearRewards.commit(conn, 7, run, "StCross", "HARD", 12, CLEAR);
-    if (!clear.committed() || clear.goldAfter() != goldBefore + 145L || clear.expGranted() != 0L) {
+    if (!clear.committed() || clear.goldAfter() != goldBefore + 145L + soloGold || clear.expGranted() != 0L) {
       throw new AssertionError("0x3BBF after 0x1B1D double-granted rewards");
     }
     if (scalar(conn, "SELECT clear_gold FROM stage_clear_commit WHERE character_id=7 AND run_id='" + run + "'") != 0L
         || scalar(conn, "SELECT clear_exp FROM stage_clear_commit WHERE character_id=7 AND run_id='" + run + "'") != 0L) {
       throw new AssertionError("stage_clear_commit after 0x1B1D must record zero clear_gold and clear_exp");
     }
-    assertCrossPathState(conn, run, goldBefore + 145L, xpBefore + 60L, gemsBefore + 1L, 100L, 20L, 40L, 20L);
+    assertCrossPathState(conn, run, goldBefore + 145L + soloGold, xpBefore + 60L, gemsBefore + 1L,
+        100L, 20L, 40L, 20L);
+    assertUnifiedJournal(conn, run, 0L, 145L + soloGold);
     var cardReplay = cards.claim(7, run, 0);
     var clearReplay = StageClearRewards.commit(conn, 7, run, "StCross", "HARD", 12, CLEAR);
     if (!cardReplay.ok() || !cardReplay.replay() || !clearReplay.alreadyCleared() || clearReplay.committed()) {
       throw new AssertionError("Replay after 0x1B1D->0x3BBF was not idempotent");
     }
-    assertCrossPathState(conn, run, goldBefore + 145L, xpBefore + 60L, gemsBefore + 1L, 100L, 20L, 40L, 20L);
+    assertCrossPathState(conn, run, goldBefore + 145L + soloGold, xpBefore + 60L, gemsBefore + 1L,
+        100L, 20L, 40L, 20L);
+    assertUnifiedJournal(conn, run, 0L, 145L + soloGold);
+  }
+
+  private static void assertUnifiedJournal(Connection conn, String run, long expectedClearGold,
+      long expectedCardGold) throws SQLException {
+    assertJournalLeg(conn, "stage:clear-gold:7:" + run, 0x3BBF, expectedClearGold);
+    assertJournalLeg(conn, "stage:ordinary-gold:7:" + run, 0x1B1D, expectedCardGold);
+  }
+
+  private static void assertJournalLeg(Connection conn, String key, int opcode, long expectedGold)
+      throws SQLException {
+    long txCount = scalar(conn, "SELECT COUNT(*) FROM economy_ledger_tx WHERE request_key='" + key + "'");
+    if (expectedGold == 0L) {
+      if (txCount != 0L) {
+        throw new AssertionError("Unexpected ledger tx for zero-gold leg: " + key);
+      }
+      return;
+    }
+    if (txCount != 1L) {
+      throw new AssertionError("Expected one ledger tx for " + key + " got " + txCount);
+    }
+    long rows = scalar(conn, "SELECT COUNT(*) FROM economy_double_entry_journal j"
+        + " JOIN economy_ledger_tx t ON t.tx_id=j.tx_id WHERE t.request_key='" + key
+        + "' AND j.reason_opcode=" + opcode
+        + " AND j.source_account='system:stage_clear' AND j.sink_account='character:7' AND j.asset_type='GOLD'");
+    long sum = scalar(conn, "SELECT COALESCE(SUM(j.delta_amount),0) FROM economy_double_entry_journal j"
+        + " JOIN economy_ledger_tx t ON t.tx_id=j.tx_id WHERE t.request_key='" + key + "'");
+    long credit = scalar(conn, "SELECT COALESCE(SUM(j.delta_amount),0) FROM economy_double_entry_journal j"
+        + " JOIN economy_ledger_tx t ON t.tx_id=j.tx_id WHERE t.request_key='" + key + "' AND j.side=1");
+    if (rows != 2L || sum != 0L || credit != expectedGold) {
+      throw new AssertionError("Unbalanced or wrong unified ledger leg " + key
+          + " rows=" + rows + " sum=" + sum + " credit=" + credit + " expected=" + expectedGold);
+    }
   }
 
   private static void assertCrossPathState(Connection conn, String run, long expectedGold, long expectedXp,
@@ -502,8 +560,8 @@ public final class StageClearRewardsRegression {
       sql.execute("CREATE TABLE account_vip(account_id INTEGER PRIMARY KEY,membership_expire TEXT)");
       sql.execute("INSERT INTO account_vip VALUES(1,'2099-01-01 00:00:00')");
       sql.execute("CREATE TABLE game_character(id INTEGER PRIMARY KEY,account_id INTEGER,class_id INTEGER,"
-          + "level INTEGER,exp INTEGER,gold INTEGER,updated_at TEXT)");
-      sql.execute("INSERT INTO game_character VALUES(7,1,1,1,10,1000,CURRENT_TIMESTAMP)");
+          + "level INTEGER,exp INTEGER,gold INTEGER,updated_at TEXT,delete_at TEXT)");
+      sql.execute("INSERT INTO game_character VALUES(7,1,1,1,10,1000,CURRENT_TIMESTAMP,NULL)");
       sql.execute("CREATE TABLE character_progression(character_id INTEGER PRIMARY KEY,skill_points INTEGER,updated_at TEXT)");
       sql.execute("CREATE TABLE character_exp_curve(level INTEGER PRIMARY KEY,required_exp INTEGER)");
       sql.execute("INSERT INTO character_exp_curve VALUES(1,1000),(2,1000),(3,1000),(4,1000),(5,1000)");
@@ -558,14 +616,196 @@ public final class StageClearRewardsRegression {
     sql.execute("INSERT INTO InventoryExtendLevelInfo VALUES('GeneralInfo_CN.xml',1,40,0)");
     sql.execute("CREATE TABLE character_inventory_expansion(character_id INTEGER PRIMARY KEY,paid_expand_level INTEGER)");
     sql.execute("CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY,Id TEXT,Grade TEXT,ItemLevel INTEGER,"
-        + "InventoryTab TEXT,MaxStackCount INTEGER,MaxPossessionLimit INTEGER,EquipInfo_MaxDurability REAL)");
-    sql.execute("INSERT INTO ItemInfo VALUES(2,'TestGem','HIGH',10,'MISC',99,0,0)");
+        + "InventoryTab TEXT,MaxStackCount INTEGER,MaxPossessionLimit INTEGER,EquipInfo_MaxDurability REAL,"
+        + "src_file TEXT,StatusCondition_key TEXT,EquipInfo_EquipPart TEXT,EquipInfo_EquipCategory TEXT,"
+        + "EquipInfo_LimitLevel TEXT)");
+    sql.execute("INSERT INTO ItemInfo(row_id,Id,Grade,ItemLevel,InventoryTab,MaxStackCount,"
+        + "MaxPossessionLimit,EquipInfo_MaxDurability) VALUES"
+        + "(2,'TestGem','HIGH',10,'MISC',99,0,0),(3,'Event_Bind_EnhanceStone','HIGH',1,'MISC',999,0,0)");
+    sql.execute("CREATE TABLE class_equip_category(class_type TEXT,category TEXT)");
+    sql.execute("CREATE TABLE solo_run_performance(character_id INTEGER NOT NULL,run_id TEXT NOT NULL,"
+        + "kills INTEGER NOT NULL,hits INTEGER NOT NULL,deaths INTEGER NOT NULL,score INTEGER NOT NULL,"
+        + "tier TEXT NOT NULL,PRIMARY KEY(character_id,run_id))");
+    sql.execute("CREATE TABLE solo_clear_income(character_id INTEGER NOT NULL,run_id TEXT NOT NULL,"
+        + "stage_id TEXT NOT NULL,tier TEXT NOT NULL,first_clear INTEGER NOT NULL,"
+        + "gold INTEGER NOT NULL,cash INTEGER NOT NULL,bound INTEGER NOT NULL,PRIMARY KEY(character_id,run_id))");
     sql.execute("CREATE TABLE character_inventory(id INTEGER PRIMARY KEY AUTOINCREMENT,character_id INTEGER,"
         + "slot_key INTEGER,slot_index INTEGER,item_serial INTEGER,item_serial_hi INTEGER,item_id TEXT,"
         + "item_row_id INTEGER,grade TEXT,durability REAL,stack_count INTEGER,equipped INTEGER,tab INTEGER,"
         + "option_choice TEXT,enhance_level INTEGER NOT NULL DEFAULT 0)");
     sql.execute("CREATE TABLE equipment_instance_status(instance_id INTEGER,kind TEXT,status_key TEXT,"
         + "value REAL,source TEXT,PRIMARY KEY(instance_id,kind,status_key))");
+  }
+
+  private static void verifyGoldCapBoundary() throws Exception {
+    try (var db = DriverManager.getConnection("jdbc:sqlite::memory:"); var sql = db.createStatement()) {
+      sql.execute("PRAGMA foreign_keys=ON");
+      sql.execute("CREATE TABLE game_character(id INTEGER PRIMARY KEY, gold INTEGER NOT NULL)");
+      sql.execute("INSERT INTO game_character VALUES (7, " + (Integer.MAX_VALUE - 5L) + ")");
+      sql.execute("CREATE TABLE StageInfo(row_id INTEGER PRIMARY KEY, Id TEXT, ClearExp INTEGER, ClearGold INTEGER)");
+      sql.execute("INSERT INTO StageInfo VALUES(1,'cap-stage',0,10)");
+      installLicenseSchema(db);
+      try {
+        StageClearRewards.commit(db, 7, "cap-overflow", "cap-stage", "NORMAL", 2, CLEAR);
+        throw new AssertionError("Gold exceeding Integer.MAX_VALUE must be rejected");
+      } catch (IllegalStateException expected) {
+        if (expected.getMessage() == null || !expected.getMessage().contains("exceeds native range")) {
+          throw new AssertionError("Unexpected overflow message: " + expected.getMessage(), expected);
+        }
+      }
+      if (scalar(db, "SELECT gold FROM game_character WHERE id=7") != Integer.MAX_VALUE - 5L
+          || scalar(db, "SELECT count(*) FROM stage_clear_commit") != 0L
+          || tableRowCount(db, "economy_ledger_tx") != 0L
+          || tableRowCount(db, "economy_double_entry_journal") != 0L) {
+        throw new AssertionError("Overflow clear leaked gold, receipt or ledger rows");
+      }
+      sql.execute("UPDATE game_character SET gold=" + (Integer.MAX_VALUE - 10L) + " WHERE id=7");
+      var exact = StageClearRewards.commit(db, 7, "cap-exact", "cap-stage", "NORMAL", 2, CLEAR);
+      if (!exact.committed() || exact.goldAfter() != Integer.MAX_VALUE
+          || scalar(db, "SELECT gold FROM game_character WHERE id=7") != Integer.MAX_VALUE) {
+        throw new AssertionError("Exact Integer.MAX_VALUE boundary clear did not commit");
+      }
+      assertJournalLeg(db, "stage:clear-gold:7:cap-exact", 0x3BBF, 10L);
+    }
+  }
+
+  private static void verifyJournalFailureRollback() throws Exception {
+    var home = java.nio.file.Files.createTempDirectory("stage-clear-journal-rb-");
+    var file = home.resolve("fixture.sqlite");
+    try (var db = new org.jfzr.data.Database(file.toString(), org.jfzr.balance.SoloBalance.VANILLA);
+        var conn = db.open();
+        var sql = conn.createStatement()) {
+      installCrossPathFixture(conn);
+      sql.execute("INSERT INTO stage_difficulty_rule VALUES('StCross','NORMAL'),('StCross','HARD')");
+      sql.execute("INSERT INTO character_stage_license VALUES(7,'StCross','NORMAL',1,0,'test-origin')");
+      StageClearRewards.commit(conn, 7, "warmup-0", "StCross", "HARD", 12, CLEAR);
+      long goldBefore = scalar(conn, "SELECT gold FROM game_character WHERE id=7");
+      long expBefore = scalar(conn, "SELECT exp FROM game_character WHERE id=7");
+      long commitsBefore = scalar(conn, "SELECT count(*) FROM stage_clear_commit");
+      long clearsBefore = scalar(conn, "SELECT count(*) FROM character_stage_clear");
+      long licensesBefore = scalar(conn, "SELECT count(*) FROM character_stage_license");
+      long txBefore = scalar(conn, "SELECT count(*) FROM economy_ledger_tx");
+      long journalBefore = scalar(conn, "SELECT count(*) FROM economy_double_entry_journal");
+
+      sql.execute("CREATE TRIGGER fail_stage_journal BEFORE INSERT ON economy_double_entry_journal"
+          + " WHEN NEW.reason_opcode=15295 BEGIN SELECT RAISE(ABORT,'simulated journal failure'); END");
+      try {
+        StageClearRewards.commit(conn, 7, "journal-fail-1", "StCross", "NORMAL", 12, CLEAR);
+        throw new AssertionError("Journal trigger failure was not propagated");
+      } catch (SQLException expected) {
+        if (expected.getMessage() == null || !expected.getMessage().contains("simulated journal failure")) {
+          throw new AssertionError("Unexpected journal failure cause", expected);
+        }
+      }
+      if (scalar(conn, "SELECT gold FROM game_character WHERE id=7") != goldBefore
+          || scalar(conn, "SELECT exp FROM game_character WHERE id=7") != expBefore
+          || scalar(conn, "SELECT count(*) FROM stage_clear_commit") != commitsBefore
+          || scalar(conn, "SELECT count(*) FROM character_stage_clear") != clearsBefore
+          || scalar(conn, "SELECT count(*) FROM character_stage_license") != licensesBefore
+          || scalar(conn, "SELECT count(*) FROM economy_ledger_tx") != txBefore
+          || scalar(conn, "SELECT count(*) FROM economy_double_entry_journal") != journalBefore) {
+        throw new AssertionError("Journal failure did not atomically roll back all stage-clear writes");
+      }
+      sql.execute("DROP TRIGGER fail_stage_journal");
+      var recovered = StageClearRewards.commit(conn, 7, "journal-fail-1", "StCross", "NORMAL", 12, CLEAR);
+      if (!recovered.committed()
+          || scalar(conn, "SELECT gold FROM game_character WHERE id=7") != goldBefore + 100L
+          || scalar(conn, "SELECT exp FROM game_character WHERE id=7") != expBefore + 40L
+          || scalar(conn, "SELECT count(*) FROM character_stage_license WHERE difficulty='HARD'") != 1L) {
+        throw new AssertionError("Retry after removing journal trigger did not commit cleanly");
+      }
+      assertJournalLeg(conn, "stage:clear-gold:7:journal-fail-1", 0x3BBF, 100L);
+    } finally {
+      for (String suffix : java.util.List.of("", "-wal", "-shm", "-journal")) {
+        java.nio.file.Files.deleteIfExists(home.resolve("fixture.sqlite" + suffix));
+      }
+      java.nio.file.Files.deleteIfExists(home);
+    }
+  }
+
+  private static void verifyConcurrentClearSubmissions() throws Exception {
+    var home = java.nio.file.Files.createTempDirectory("stage-clear-concurrent-");
+    var file = home.resolve("fixture.sqlite");
+    try (var db = new org.jfzr.data.Database(file.toString(), org.jfzr.balance.SoloBalance.VANILLA)) {
+      var cards = new org.jfzr.data.dao.StageSettlementDao(db, new java.util.Random(42));
+      try (var setup = db.open()) {
+        installCrossPathFixture(setup);
+      }
+      try (var pool = java.util.concurrent.Executors.newFixedThreadPool(2)) {
+        var gate1 = new java.util.concurrent.CountDownLatch(1);
+        var f1 = pool.submit(() -> {
+          gate1.await();
+          try (var c = db.open()) {
+            return StageClearRewards.commit(c, 7, "race-clear-only", "StCross", "HARD", 12, CLEAR);
+          }
+        });
+        var f2 = pool.submit(() -> {
+          gate1.await();
+          try (var c = db.open()) {
+            return StageClearRewards.commit(c, 7, "race-clear-only", "StCross", "HARD", 12, CLEAR);
+          }
+        });
+        gate1.countDown();
+        var r1 = f1.get();
+        var r2 = f2.get();
+        if ((r1.committed() ? 1 : 0) + (r2.committed() ? 1 : 0) != 1
+            || (r1.alreadyCleared() ? 1 : 0) + (r2.alreadyCleared() ? 1 : 0) != 1) {
+          throw new AssertionError("Concurrent 0x3BBF did not yield exactly one commit and one replay");
+        }
+        try (var check = db.open()) {
+          if (scalar(check, "SELECT gold FROM game_character WHERE id=7") != 1120L) {
+            throw new AssertionError("Concurrent 0x3BBF double-granted gold");
+          }
+          assertJournalLeg(check, "stage:clear-gold:7:race-clear-only", 0x3BBF, 120L);
+        }
+
+        cards.prepare(7, "race-clear-and-card", "StCross", "HARD", "SS", 2);
+        var gate2 = new java.util.concurrent.CountDownLatch(1);
+        var clearFuture = pool.submit(() -> {
+          gate2.await();
+          try (var c = db.open()) {
+            return StageClearRewards.commit(c, 7, "race-clear-and-card", "StCross", "HARD", 12, CLEAR);
+          }
+        });
+        var cardFuture = pool.submit(() -> {
+          gate2.await();
+          return cards.claim(7, "race-clear-and-card", 0);
+        });
+        gate2.countDown();
+        var clearRes = clearFuture.get();
+        var cardRes = cardFuture.get();
+        if (!clearRes.committed() || !cardRes.ok()) {
+          throw new AssertionError("Concurrent 0x3BBF + 0x1B1D failed");
+        }
+        try (var check = db.open()) {
+          if (scalar(check, "SELECT gold FROM game_character WHERE id=7") != 1265L) {
+            throw new AssertionError("Concurrent 0x3BBF + 0x1B1D granted wrong gold total");
+          }
+          long totalCredit = scalar(check, "SELECT COALESCE(SUM(j.delta_amount),0) FROM economy_double_entry_journal j"
+              + " JOIN economy_ledger_tx t ON t.tx_id=j.tx_id"
+              + " WHERE t.request_key IN ('stage:clear-gold:7:race-clear-and-card','stage:ordinary-gold:7:race-clear-and-card')"
+              + " AND j.side=1");
+          long netSum = scalar(check, "SELECT COALESCE(SUM(j.delta_amount),0) FROM economy_double_entry_journal j"
+              + " JOIN economy_ledger_tx t ON t.tx_id=j.tx_id"
+              + " WHERE t.request_key IN ('stage:clear-gold:7:race-clear-and-card','stage:ordinary-gold:7:race-clear-and-card')");
+          if (totalCredit != 145L || netSum != 0L) {
+            throw new AssertionError("Concurrent 0x3BBF + 0x1B1D ledger mismatch credit=" + totalCredit + " net=" + netSum);
+          }
+        }
+      }
+    } finally {
+      for (String suffix : java.util.List.of("", "-wal", "-shm", "-journal")) {
+        java.nio.file.Files.deleteIfExists(home.resolve("fixture.sqlite" + suffix));
+      }
+      java.nio.file.Files.deleteIfExists(home);
+    }
+  }
+
+  private static long tableRowCount(Connection db, String table) throws SQLException {
+    if (scalar(db, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='" + table + "'") == 0L) {
+      return 0L;
+    }
+    return scalar(db, "SELECT count(*) FROM " + table);
   }
 
   private static void verifyAuthorityGate() {

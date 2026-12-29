@@ -238,7 +238,7 @@ final class StageSettlementClaims {
     var walletAfter = StageLedger.wallet(db, role);
     StageLedger.write(db, role, run, walletBefore, walletAfter, effectiveStage, cardGold,
         solo.gold(), solo.cash(), solo.bound(), bridge);
-    if (owner.db.solo().enabled() && UnifiedGameLedgerRepository.enabled() && credited > 0) {
+    if (UnifiedGameLedgerRepository.enabled() && credited > 0) {
       StageGoldJournal.record(db, role, run, walletBefore.gold(), walletAfter.gold(), credited);
     }
     var xpAfter = CharacterProgressionDao.state(db, role);
