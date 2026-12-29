@@ -704,6 +704,119 @@ public final class LoopG12StageRankingEventRegression {
     }
   }
 
+  private static void verifyDiceRoundAndVillageDpsGuards(Database db, P12WaveStateDao dao)
+      throws Exception {
+    Session diceHero = makeSession(601, 601L, 6010, "DiceGuardHero");
+    // 0x4214: empty body (roundId=0), explicit roundId=0, and negative roundId must all be rejected
+    Map<String, Object> emptyRoll =
+        dispatchAndDecode(db, diceHero, P12CombatStageService.OP_ROLL_DICE, new byte[0]);
+    check(asInt(emptyRoll, "Result") == 1 && asInt(emptyRoll, "RandomNumber") == 0,
+        "empty 0x4214 rejected with Result=1 RandomNumber=0");
+    Map<String, Object> zeroRoll1 = dispatchAndDecode(
+        db, diceHero, P12CombatStageService.OP_ROLL_DICE, new PacketWriter().u32(0).toByteArray());
+    Map<String, Object> zeroRoll2 = dispatchAndDecode(
+        db, diceHero, P12CombatStageService.OP_ROLL_DICE, new PacketWriter().u32(0).toByteArray());
+    check(asInt(zeroRoll1, "Result") == 1 && asInt(zeroRoll1, "RandomNumber") == 0
+        && asInt(zeroRoll2, "Result") == 1 && asInt(zeroRoll2, "RandomNumber") == 0,
+        "repeated roundId=0 never rolls random number");
+    Map<String, Object> negRoll = dispatchAndDecode(
+        db, diceHero, P12CombatStageService.OP_ROLL_DICE, new PacketWriter().u32(-7).toByteArray());
+    check(asInt(negRoll, "Result") == 1 && asInt(negRoll, "RandomNumber") == 0,
+        "negative roundId rejected with Result=1 RandomNumber=0");
+    check("".equals(dao.getPreference(601, "last_dice_roll", "")),
+        "rejected roundId<=0 does not write last_dice_roll");
+
+    // Valid roundId > 0 succeeds once, then duplicate returns original roll with Result=1
+    Map<String, Object> validRoll = dispatchAndDecode(
+        db, diceHero, P12CombatStageService.OP_ROLL_DICE, new PacketWriter().u32(1001).toByteArray());
+    int rolled = asInt(validRoll, "RandomNumber");
+    check(asInt(validRoll, "Result") == 0 && rolled >= 1 && rolled <= 100,
+        "positive roundId succeeds with roll in [1,100]");
+    Map<String, Object> dupRoll = dispatchAndDecode(
+        db, diceHero, P12CombatStageService.OP_ROLL_DICE, new PacketWriter().u32(1001).toByteArray());
+    check(asInt(dupRoll, "Result") == 1 && asInt(dupRoll, "RandomNumber") == rolled,
+        "duplicate positive roundId returns original roll");
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement(
+            "SELECT COUNT(*) FROM g12_dice_roll_log WHERE character_id = ? AND round_id <= 0")) {
+      ps.setInt(1, 601);
+      try (ResultSet rs = ps.executeQuery()) {
+        check(rs.next() && rs.getInt(1) == 0, "no round_id<=0 persisted in g12_dice_roll_log");
+      }
+    }
+
+    // 0x140C: online session (channel != null) requires valid town stage
+    EmbeddedChannel onlineChannel = new EmbeddedChannel();
+    try {
+      Session online = new Session("g12-online-602", onlineChannel, null);
+      online.characterId(602);
+      online.accountId(602L);
+      online.playerSerial(6020);
+      online.account("OnlineDpsHero");
+
+      // Null and blank currentStage rejected for online session
+      Map<String, Object> nullStageReply = dispatchAndDecode(
+          db, online, P12CombatStageService.OP_CHANGE_VILLAGE_DPS, new PacketWriter().u64(40000L).toByteArray());
+      check(asLong(nullStageReply, "Value") == 0L && P12CombatStageService.peakVillageDps(dao, 602) == 0L,
+          "online null currentStage rejected");
+      online.currentStage("   ");
+      Map<String, Object> blankStageReply = dispatchAndDecode(
+          db, online, P12CombatStageService.OP_CHANGE_VILLAGE_DPS, new PacketWriter().u64(45000L).toByteArray());
+      check(asLong(blankStageReply, "Value") == 0L && P12CombatStageService.peakVillageDps(dao, 602) == 0L,
+          "online blank currentStage rejected");
+
+      // Combat dungeon stages rejected for online session
+      online.currentStage("Ep01Stage01");
+      Map<String, Object> dungeonReply = dispatchAndDecode(
+          db, online, P12CombatStageService.OP_CHANGE_VILLAGE_DPS, new PacketWriter().u64(50000L).toByteArray());
+      check(asLong(dungeonReply, "Value") == 0L && P12CombatStageService.peakVillageDps(dao, 602) == 0L,
+          "online combat dungeon rejected");
+      online.currentStage("Ep01VillageStage01");
+      Map<String, Object> hybridDungeonReply = dispatchAndDecode(
+          db, online, P12CombatStageService.OP_CHANGE_VILLAGE_DPS, new PacketWriter().u64(55000L).toByteArray());
+      check(asLong(hybridDungeonReply, "Value") == 0L && P12CombatStageService.peakVillageDps(dao, 602) == 0L,
+          "online village-named stage dungeon rejected");
+
+      // Valid town scenes accepted monotonically for online session
+      online.currentStage("Ep01Village01");
+      Map<String, Object> villageReply = dispatchAndDecode(
+          db, online, P12CombatStageService.OP_CHANGE_VILLAGE_DPS, new PacketWriter().u64(60000L).toByteArray());
+      check(asLong(villageReply, "Value") == 60000L && P12CombatStageService.peakVillageDps(dao, 602) == 60000L,
+          "online Ep01Village01 updates peak");
+      online.currentStage("TownA");
+      Map<String, Object> townReply = dispatchAndDecode(
+          db, online, P12CombatStageService.OP_CHANGE_VILLAGE_DPS, new PacketWriter().u64(70000L).toByteArray());
+      check(asLong(townReply, "Value") == 70000L && P12CombatStageService.peakVillageDps(dao, 602) == 70000L,
+          "online TownA updates peak");
+      online.currentStage("Lobby01");
+      Map<String, Object> lobbyReply = dispatchAndDecode(
+          db, online, P12CombatStageService.OP_CHANGE_VILLAGE_DPS, new PacketWriter().u64(80000L).toByteArray());
+      check(asLong(lobbyReply, "Value") == 80000L && P12CombatStageService.peakVillageDps(dao, 602) == 80000L,
+          "online Lobby01 updates peak");
+
+      // Leaving town to empty stage or dungeon returns existing peak without overwriting
+      online.currentStage("");
+      Map<String, Object> leftTownReply = dispatchAndDecode(
+          db, online, P12CombatStageService.OP_CHANGE_VILLAGE_DPS, new PacketWriter().u64(99999L).toByteArray());
+      check(asLong(leftTownReply, "Value") == 80000L && P12CombatStageService.peakVillageDps(dao, 602) == 80000L,
+          "online empty stage preserves existing peak");
+    } finally {
+      onlineChannel.finishAndReleaseAll();
+    }
+
+    // 0x140C: offline session (channel == null) preserves compatibility with unset currentStage
+    Session offline = makeSession(603, 603L, 6030, "OfflineDpsHero");
+    Map<String, Object> offlineNoStage = dispatchAndDecode(
+        db, offline, P12CombatStageService.OP_CHANGE_VILLAGE_DPS, new PacketWriter().u64(42000L).toByteArray());
+    check(asLong(offlineNoStage, "Value") == 42000L && P12CombatStageService.peakVillageDps(dao, 603) == 42000L,
+        "offline channel==null without currentStage remains compatible");
+    offline.currentStage("Ep01Stage01");
+    Map<String, Object> offlineDungeon = dispatchAndDecode(
+        db, offline, P12CombatStageService.OP_CHANGE_VILLAGE_DPS, new PacketWriter().u64(99000L).toByteArray());
+    check(asLong(offlineDungeon, "Value") == 42000L && P12CombatStageService.peakVillageDps(dao, 603) == 42000L,
+        "offline combat dungeon still rejected");
+  }
+
   public static void main(String[] args) throws Exception {
     Path dir = Files.createTempDirectory("jfzr-loop-g12-");
     Path dbPath = dir.resolve("g12.db");
@@ -716,6 +829,7 @@ public final class LoopG12StageRankingEventRegression {
       verifyStageEventLimitHardening(db, dao);
       verifyLobbySpectateCombatChaosDiceAndDps(db, dao);
       verifyLifecycleBridgeEndToEnd();
+      verifyDiceRoundAndVillageDpsGuards(db, dao);
       System.out.println("{\"loopG12Assertions\":" + assertions + ",\"status\":\"PASS\"}");
     } finally {
       P12WaveRouter.shutdownBatchEngine(db);

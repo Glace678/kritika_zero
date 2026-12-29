@@ -11,6 +11,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import org.jfzr.data.dao.P12WaveStateDao;
@@ -208,13 +209,12 @@ public final class StageLobbyStateStore {
     }
     byte[] body = packet == null || packet.body() == null ? new byte[0] : packet.body();
     int roundId = body.length >= 4 ? P12WireDecoders.readIntAt(body, 0) : 0;
-    int candidate = 1 + DICE_RNG.nextInt(100);
-    if (roundId == 0) {
-      overrides.put("Result", 0);
-      overrides.put("RandomNumber", candidate);
-      dao.putPreference(characterId, "last_dice_roll", Integer.toString(candidate));
+    if (roundId <= 0) {
+      overrides.put("Result", 1);
+      overrides.put("RandomNumber", 0);
       return;
     }
+    int candidate = 1 + DICE_RNG.nextInt(100);
     long now = System.currentTimeMillis();
     DiceOutcome outcome = dao.runAtomic(true, conn -> {
       ensureSchema(conn);
@@ -239,7 +239,7 @@ public final class StageLobbyStateStore {
       overrides.put("Value", existingPeak);
       return;
     }
-    if (isInCombatDungeon(clientSession)) {
+    if (!canUpdateVillageDps(clientSession)) {
       overrides.put("Value", existingPeak);
       return;
     }
@@ -342,6 +342,28 @@ public final class StageLobbyStateStore {
     }
   }
 
+  private static boolean canUpdateVillageDps(Session session) {
+    if (session != null && session.channel() != null) {
+      return isInTownScene(session);
+    }
+    return !isInCombatDungeon(session);
+  }
+
+  private static boolean isInTownScene(Session session) {
+    return session != null && isTownStageName(session.currentStage());
+  }
+
+  private static boolean isTownStageName(String stage) {
+    if (stage == null || stage.isBlank()) {
+      return false;
+    }
+    String lower = stage.trim().toLowerCase(Locale.ROOT);
+    if (lower.contains("stage") || lower.contains("dungeon")) {
+      return false;
+    }
+    return lower.contains("village") || lower.contains("town") || lower.contains("lobby");
+  }
+
   private static boolean isInCombatDungeon(Session session) {
     if (session == null) {
       return false;
@@ -350,7 +372,7 @@ public final class StageLobbyStateStore {
     if (stage == null || stage.isBlank()) {
       return false;
     }
-    return !stage.toLowerCase().contains("village") && !stage.toLowerCase().contains("town");
+    return !isTownStageName(stage);
   }
 
   private static boolean isValidStageId(String stageId) {
