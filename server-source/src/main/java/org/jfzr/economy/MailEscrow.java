@@ -37,13 +37,25 @@ final class MailEscrow {
       Connection conn, long owner, long mailId, List<EscrowedItemSpec> held) throws Exception {
     var grants = new ArrayList<FeatureDb.InventoryChange>(held.size());
     for (EscrowedItemSpec spec : held) {
-      TradeModels.insertRestoredItem(conn, owner, spec);
-      long rowId = findRestoredRowId(conn, owner, spec.itemUid());
+      EscrowedItemSpec resolved = TradeModels.reallocateUidIfColliding(conn, spec);
+      if (resolved.itemUid() != spec.itemUid()) {
+        int updated = EconomyTransaction.change(
+            conn,
+            "UPDATE mail_attachments SET item_uid=? WHERE mail_id=? AND item_uid=? AND state='HELD'",
+            resolved.itemUid(), mailId, spec.itemUid());
+        if (updated != 1) {
+          throw new IllegalStateException(
+              "Failed to reallocate colliding mail attachment UID: mailId=" + mailId
+                  + " oldUid=" + spec.itemUid());
+        }
+      }
+      TradeModels.insertRestoredItem(conn, owner, resolved);
+      long rowId = findRestoredRowId(conn, owner, resolved.itemUid());
       int slot = findRestoredSlot(conn, rowId);
       grants.add(new FeatureDb.InventoryChange(
-          new FeatureDb.InvRow(rowId, slot, spec.tab(), spec.itemRowId(), spec.itemId(),
-              spec.stackCount(), false, spec.optionChoice()),
-          spec.stackCount()));
+          new FeatureDb.InvRow(rowId, slot, resolved.tab(), resolved.itemRowId(), resolved.itemId(),
+              resolved.stackCount(), false, resolved.optionChoice()),
+          resolved.stackCount()));
     }
     EconomyTransaction.change(
         conn, "UPDATE mail_attachments SET state='CLAIMED' WHERE mail_id=? AND state='HELD'", mailId);
