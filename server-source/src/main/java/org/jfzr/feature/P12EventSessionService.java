@@ -228,7 +228,8 @@ public final class P12EventSessionService {
     if (handleEventGachaAndMinigames(stateDao, characterId, opcode, packet, overrides)) {
       return;
     }
-    stateDao.incrementEventProgress(characterId, "event_" + Integer.toHexString(opcode), 1);
+    throw new BusinessRejectionException(
+        "unregistered event opcode: 0x" + Integer.toHexString(opcode));
   }
 
   private static boolean handleEventAttendanceAndBingo(
@@ -246,7 +247,8 @@ public final class P12EventSessionService {
       return true;
     }
     if (opcode == OP_EVENT_ATTEND_ROULETTE) {
-      int days = stateDao.incrementEventProgress(characterId, "continuous_attend", 1);
+      int days = EventRequests.claimDailyProgress(
+          stateDao, characterId, "continuous_attend", "continuous_attend", 1, 1);
       overrides.put("ContinuousAttendCount", days);
       overrides.put("AttendCount", days);
       overrides.put("AttendRoulettePosition", days % 12);
@@ -258,7 +260,6 @@ public final class P12EventSessionService {
     }
     if (opcode == OP_EVENT_FATIGUE) {
       overrides.put("IsActive", true);
-      stateDao.incrementEventProgress(characterId, "fatigue_event_checks", 1);
       return true;
     }
     return false;
@@ -270,13 +271,15 @@ public final class P12EventSessionService {
       int opcode,
       byte[] body,
       Map<String, Object> overrides) {
-    int count = stateDao.incrementEventProgress(characterId, "bingo_opens", 1);
     if (opcode == OP_BINGO_DATA) {
+      int count = stateDao.loadEventProgress(characterId, "bingo_opens");
       overrides.put("EventId", "P12_BINGO_DEFAULT");
       overrides.put("StackBingoCount", count);
       return true;
     }
     if (opcode == OP_EVENT_BINGO_USE) {
+      int count = EventRequests.claimDailyProgress(
+          stateDao, characterId, "bingo_use", "bingo_opens", 1, 1);
       int selected = body != null && body.length >= 4 ? P12WireDecoders.readIntAt(body, 0) : 7;
       int tabIndex = body != null && body.length >= 8 ? P12WireDecoders.readIntAt(body, 4) : 0;
       int slotIndex = body != null && body.length >= 10 ? readI16At(body, 8) : 0;
@@ -286,6 +289,8 @@ public final class P12EventSessionService {
       overrides.put("BingoStackCount", count);
       return true;
     }
+    int count = EventRequests.claimDailyProgress(
+        stateDao, characterId, "bingo_reset", "bingo_opens", 1, 1);
     int boardOff = P12WireDecoders.nextWideStringOffset(body, 0);
     int boardNum =
         boardOff > 0 && body != null && boardOff + 4 <= body.length
@@ -302,15 +307,25 @@ public final class P12EventSessionService {
       Packet packet,
       Map<String, Object> overrides) {
     if (opcode == OP_EVENT_GACHA_PICK || opcode == OP_EVENT_GACHA_RESET) {
-      int opens = stateDao.incrementEventProgress(characterId, "gacha_board_ops", 1);
+      String dailyKey = opcode == OP_EVENT_GACHA_PICK ? "gacha_pick" : "gacha_reset";
+      int opens = EventRequests.claimDailyProgress(
+          stateDao, characterId, dailyKey, "gacha_board_ops", 1, 1);
       overrides.put("Index", opens % 16);
       overrides.put("RewardLevel", 1);
       overrides.put("IsOpened", true);
       overrides.put("GachaBoardResetCount", opens);
       return true;
     }
-    if (opcode == OP_EVENT_PUZZLE_INFO || opcode == OP_EVENT_PUZZLE_USE) {
-      int piece = stateDao.incrementEventProgress(characterId, "puzzle_pieces", 1);
+    if (opcode == OP_EVENT_PUZZLE_INFO) {
+      int piece = stateDao.loadEventProgress(characterId, "puzzle_pieces");
+      overrides.put("BoardNumber", 1);
+      overrides.put("SelectedPieceNumber", piece % 9);
+      overrides.put("RewardItemCount", 0);
+      return true;
+    }
+    if (opcode == OP_EVENT_PUZZLE_USE) {
+      int piece = EventRequests.claimDailyProgress(
+          stateDao, characterId, "puzzle_use", "puzzle_pieces", 1, 1);
       overrides.put("BoardNumber", 1);
       overrides.put("SelectedPieceNumber", piece % 9);
       overrides.put("RewardItemCount", 1);
@@ -320,7 +335,9 @@ public final class P12EventSessionService {
         || opcode == OP_EVENT_KEYPUSH_START
         || opcode == OP_EVENT_KEYPUSH_REWARD
         || opcode == OP_EVENT_BUILDING) {
-      int score = stateDao.incrementEventProgress(characterId, "event_minigame_score", 10);
+      String dailyKey = minigameDailyKey(opcode);
+      int score = EventRequests.claimDailyProgress(
+          stateDao, characterId, dailyKey, "event_minigame_score", 1, 10);
       overrides.put("CurrentDistance", score);
       overrides.put("MaxDistance", Math.max(100, score));
       overrides.put("IsJackpot", score % 50 == 0);
@@ -330,7 +347,9 @@ public final class P12EventSessionService {
       return true;
     }
     if (opcode == OP_EVENT_EVOLVE_KRIPET || opcode == OP_EVENT_KRIPET_EXP) {
-      int exp = stateDao.incrementEventProgress(characterId, "kripet_exp", 50);
+      String dailyKey = opcode == OP_EVENT_EVOLVE_KRIPET ? "kripet_evolve" : "kripet_exp";
+      int exp = EventRequests.claimDailyProgress(
+          stateDao, characterId, dailyKey, "kripet_exp", 1, 50);
       int idx = packet.bodyLength() >= 4 ? (int) new PacketReader(packet.body()).u32() : 0;
       overrides.put("Index", idx);
       overrides.put("PetIndex", idx);
@@ -343,6 +362,15 @@ public final class P12EventSessionService {
       return true;
     }
     return false;
+  }
+
+  private static String minigameDailyKey(int opcode) {
+    return switch (opcode) {
+      case OP_EVENT_PAPER_AIRPLANE -> "paper_airplane";
+      case OP_EVENT_KEYPUSH_START -> "keypush_start";
+      case OP_EVENT_KEYPUSH_REWARD -> "keypush_reward";
+      default -> "event_building";
+    };
   }
 
   private static boolean verifySecondPassword(

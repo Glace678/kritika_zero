@@ -311,8 +311,8 @@ public final class ZenithSocialRegression {
     check("BEST_FRIEND".equals(dao.loadFriendRelations(2).get("p14qa_north")), "reciprocal row");
     System.out.printf("{\"friend_business_sha256\":\"%s\",\"counts\":[%s,%s,%s]}%n", hash, before, denied, after);
     var firstVisit = expect(north, 0xD634, EMPTY, true);
-    var repeat = expect(north, 0xD634, EMPTY, true);
-    check(number(firstVisit, "AccountAttendCount") == 1 && number(repeat, "AccountAttendCount") == 1,
+    expect(north, 0xD634, EMPTY, false);
+    check(number(firstVisit, "AccountAttendCount") == 1,
         "same-day account double counted");
     check("1".equals(scalar("SELECT count(*) FROM p14_school_attendance WHERE account_id=1"
         + " AND event_id=''")), "basic attendance must belong to the account");
@@ -322,25 +322,26 @@ public final class ZenithSocialRegression {
   private void events() throws Exception {
     expect(alice, 0x6008, EMPTY, false);
     expect(alice, 0x6008, wide("record"), false);
-    for (int bad : new int[] {0, -1, Integer.MIN_VALUE}) {
+    for (int bad : new int[] {0, -1, Integer.MIN_VALUE, 100}) {
       byte[] invalid = new PacketWriter().bytes(wide("record")).u32(bad).toByteArray();
       expect(alice, 0x6008, invalid, false);
     }
+    expect(alice, 0x6008, new PacketWriter().bytes(wide("unknown_event")).u32(1).toByteArray(), false);
     check(dao.loadEventProgress(101, "lucky_draw:record") == 0, "invalid event incremented");
     byte[] complete = new PacketWriter().bytes(wide("record")).u32(3).toByteArray();
     var event = expect(alice, 0x6008, complete, true);
     check("record".equals(event.get("EventId")), "event identity");
-    check(dao.loadEventProgress(101, "lucky_draw:record") == 3, "event delta");
+    check(dao.loadEventProgress(101, "lucky_draw:record") == 1, "event fixed server step");
     byte[] overflow = new PacketWriter().bytes(wide("record")).u32(Integer.MAX_VALUE).toByteArray();
     expect(alice, 0x6008, overflow, false);
-    check(dao.loadEventProgress(101, "lucky_draw:record") == 3, "event overflow changed progress");
+    check(dao.loadEventProgress(101, "lucky_draw:record") == 1, "event overflow changed progress");
     expect(alice, 0x1E9B, new PacketWriter().u64(102).toByteArray(), false);
     expect(alice, 0x1E9B, new PacketWriter().u64(102).u32(2).toByteArray(), true);
-    check(dao.loadEventProgress(101, "event_present_ready") == 2, "present count");
+    check(dao.loadEventProgress(101, "event_present_ready") == 1, "present fixed server step");
     expect(alice, 0x8E56, EMPTY, false);
+    expect(alice, 0x8E56, wide("UnregisteredCampus"), false);
     expect(alice, 0x8E56, wide("Campus"), true);
-    var second = expect(actor(104, FIRST, "Alice"), 0x8E56, wide("Campus"), true);
-    check(number(second, "AccountAttendCount") == 1, "same-day duplicate attendance");
+    expect(actor(104, FIRST, "Alice"), 0x8E56, wide("Campus"), false);
     check("1".equals(scalar("SELECT count(*) FROM p14_school_attendance")), "account scope");
     expect(alice, 0x15A9, EMPTY, false);
     dao.upsertProgressionState(101, "special_time_attack_state", "READY", 1);

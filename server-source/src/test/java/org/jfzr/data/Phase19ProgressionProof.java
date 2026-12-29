@@ -323,6 +323,7 @@ public final class Phase19ProgressionProof {
       run(db);
       growthRules(db);
     }
+    P12EventDailyLimitProof.verify();
     if (args.length == 1) {
       Path file = Path.of(args[0]);
       need(!Files.exists(file), "refuse to use an existing player database");

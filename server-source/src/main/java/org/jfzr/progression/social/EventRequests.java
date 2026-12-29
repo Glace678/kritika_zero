@@ -14,15 +14,50 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
-import java.time.LocalDate;
 import java.util.Map;
+import java.util.Set;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.feature.DailyGrants;
 import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
 import org.jfzr.social.community.CommunityIdentity;
 import org.jfzr.social.community.SocialBody;
 
 public final class EventRequests {
+  private static final Set<String> ACTIVE_SCHOOL_EVENTS =
+      Set.of("Campus", "P12_SCHOOL_ATTENDANCE_DEFAULT");
+  private static final Set<String> ACTIVE_LUCKY_DRAW_EVENTS =
+      Set.of("record", "P12_LUCKY_DRAW_DEFAULT");
+  private static final int MAX_CLIENT_REQUEST_COUNT = 5;
+  private static final int FIXED_PROGRESS_STEP = 1;
+  private static final int DEFAULT_DAILY_LIMIT = 1;
+  private static final String DAILY_PARTICIPATION_DDL = """
+      CREATE TABLE IF NOT EXISTS p12_event_daily_participation(
+        character_id INTEGER NOT NULL,
+        event_key TEXT NOT NULL,
+        business_day TEXT NOT NULL,
+        play_count INTEGER NOT NULL DEFAULT 0 CHECK(play_count >= 0),
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY(character_id,event_key,business_day)
+      ) WITHOUT ROWID
+      """;
+  private static final String DAILY_PARTICIPATION_UPSERT = """
+      INSERT INTO p12_event_daily_participation(
+        character_id,event_key,business_day,play_count,updated_at)
+      VALUES(?,?,?,1,?)
+      ON CONFLICT(character_id,event_key,business_day) DO UPDATE SET
+        play_count=play_count+1,
+        updated_at=excluded.updated_at
+      WHERE play_count < ?
+      """;
+  private static final String PROGRESS_UPSERT = """
+      INSERT INTO p12_event_progress(character_id,event_key,progress_value,updated_at) VALUES(?,?,?,?)
+      ON CONFLICT(character_id,event_key) DO UPDATE SET
+        progress_value=progress_value+excluded.progress_value,updated_at=excluded.updated_at
+      WHERE typeof(progress_value)='integer' AND progress_value BETWEEN 0 AND 2147483647-excluded.progress_value
+      RETURNING progress_value
+      """;
+
   private EventRequests() {}
 
   // 0xD04F 已明确由 CharacterTutorialDao.report 写入。0x136A 含义不足以增删报告；
@@ -59,8 +94,10 @@ public final class EventRequests {
   public static void school(
       P12WaveStateDao dao, int characterId, Session session, Packet packet, Map<String, Object> reply) {
     SocialBody body = new SocialBody(packet);
-    String eventId = packet.opcode() == OP_SCHOOL_ATTENDANCE_V2 ? body.id() : "";
+    boolean isV2 = packet.opcode() == OP_SCHOOL_ATTENDANCE_V2;
+    String eventId = isV2 ? body.id() : "";
     body.done();
+    require(!isV2 || ACTIVE_SCHOOL_EVENTS.contains(eventId), "unregistered school attendance event");
     int updated = dao.runAtomic(true, connection -> {
       CommunityIdentity actor = CommunityIdentity.owner(connection, session);
       require(actor.characterId() == characterId, "attendance owner changed");
@@ -73,6 +110,8 @@ public final class EventRequests {
   }
 
   private static int attend(Connection connection, long account, String eventId) throws SQLException {
+    require(eventId.isEmpty() || ACTIVE_SCHOOL_EVENTS.contains(eventId),
+        "unregistered school attendance event");
     String schema = """
         CREATE TABLE IF NOT EXISTS p14_school_attendance(
           account_id INTEGER NOT NULL,event_id TEXT NOT NULL,server_day TEXT NOT NULL,
@@ -85,12 +124,14 @@ public final class EventRequests {
         INSERT INTO p14_school_attendance(account_id,event_id,server_day) VALUES(?,?,?)
         ON CONFLICT(account_id,event_id,server_day) DO NOTHING
         """;
+    int inserted;
     try (PreparedStatement statement = connection.prepareStatement(insert)) {
       statement.setLong(1, account);
       statement.setString(2, eventId);
-      statement.setString(3, LocalDate.now().toString());
-      statement.executeUpdate();
+      statement.setString(3, DailyGrants.businessDay().toString());
+      inserted = statement.executeUpdate();
     }
+    require(inserted == 1, "already attended on current business day");
     String select = "SELECT count(*) FROM p14_school_attendance WHERE account_id=? AND event_id=?";
     try (PreparedStatement statement = connection.prepareStatement(select)) {
       statement.setLong(1, account);
@@ -107,37 +148,84 @@ public final class EventRequests {
     SocialBody body = new SocialBody(packet);
     if (packet.opcode() == OP_EVENT_LUCKY_DRAW) {
       String eventId = body.id();
-      int count = body.positive();
+      int requestedCount = body.positive();
       body.done();
-      increment(dao, characterId, "lucky_draw:" + eventId, count);
+      require(ACTIVE_LUCKY_DRAW_EVENTS.contains(eventId), "unregistered lucky draw event");
+      require(requestedCount <= MAX_CLIENT_REQUEST_COUNT, "requested count exceeds server limit");
+      String key = "lucky_draw:" + eventId;
+      claimDailyProgress(dao, characterId, key, key, DEFAULT_DAILY_LIMIT, FIXED_PROGRESS_STEP);
       reply.put("EventId", eventId);
       return;
     }
     long recipient = body.oid();
-    int count = body.positive();
+    int requestedCount = body.positive();
     body.done();
-    increment(dao, characterId, "event_present_ready", count);
+    require(requestedCount <= MAX_CLIENT_REQUEST_COUNT, "requested count exceeds server limit");
+    claimDailyProgress(
+        dao,
+        characterId,
+        "event_present_ready",
+        "event_present_ready",
+        DEFAULT_DAILY_LIMIT,
+        FIXED_PROGRESS_STEP);
     reply.put("TargetOidPlayer", recipient);
-    reply.put("ReceiveCount", count);
+    reply.put("ReceiveCount", requestedCount);
   }
 
-  private static void increment(P12WaveStateDao dao, int characterId, String key, int count) {
-    String sql = """
-        INSERT INTO p12_event_progress(character_id,event_key,progress_value,updated_at) VALUES(?,?,?,?)
-        ON CONFLICT(character_id,event_key) DO UPDATE SET
-          progress_value=progress_value+excluded.progress_value,updated_at=excluded.updated_at
-        WHERE typeof(progress_value)='integer' AND progress_value BETWEEN 0 AND 2147483647-excluded.progress_value
-        """;
-    dao.runAtomic(true, connection -> {
-      try (PreparedStatement statement = connection.prepareStatement(sql)) {
-        statement.setInt(1, characterId);
-        statement.setString(2, key);
-        statement.setInt(3, count);
-        statement.setLong(4, System.currentTimeMillis());
-        require(statement.executeUpdate() == 1, "activity counter overflow");
-      }
-      return true;
+  public static int claimDailyProgress(
+      P12WaveStateDao dao,
+      int characterId,
+      String dailyKey,
+      String progressKey,
+      int dailyLimit,
+      int fixedStep) {
+    require(characterId > 0 && dailyLimit > 0 && fixedStep > 0, "invalid event participation claim");
+    require(dailyKey != null && !dailyKey.isBlank(), "missing daily event key");
+    require(progressKey != null && !progressKey.isBlank(), "missing progress event key");
+    String businessDay = DailyGrants.businessDay().toString();
+    long nowMillis = System.currentTimeMillis();
+    return dao.runAtomic(true, connection -> {
+      ensureDailyParticipationTable(connection);
+      recordDailyParticipation(connection, characterId, dailyKey, businessDay, dailyLimit, nowMillis);
+      return incrementProgressInTx(connection, characterId, progressKey, fixedStep, nowMillis);
     });
+  }
+
+  private static void ensureDailyParticipationTable(Connection connection) throws SQLException {
+    try (Statement statement = connection.createStatement()) {
+      statement.execute(DAILY_PARTICIPATION_DDL);
+    }
+  }
+
+  private static void recordDailyParticipation(
+      Connection connection,
+      int characterId,
+      String dailyKey,
+      String businessDay,
+      int dailyLimit,
+      long nowMillis) throws SQLException {
+    try (PreparedStatement statement = connection.prepareStatement(DAILY_PARTICIPATION_UPSERT)) {
+      statement.setInt(1, characterId);
+      statement.setString(2, dailyKey);
+      statement.setString(3, businessDay);
+      statement.setLong(4, nowMillis);
+      statement.setInt(5, dailyLimit);
+      require(statement.executeUpdate() == 1, "daily event limit reached");
+    }
+  }
+
+  private static int incrementProgressInTx(
+      Connection connection, int characterId, String key, int step, long nowMillis) throws SQLException {
+    try (PreparedStatement statement = connection.prepareStatement(PROGRESS_UPSERT)) {
+      statement.setInt(1, characterId);
+      statement.setString(2, key);
+      statement.setInt(3, step);
+      statement.setLong(4, nowMillis);
+      try (ResultSet rows = statement.executeQuery()) {
+        require(rows.next(), "activity counter overflow");
+        return rows.getInt(1);
+      }
+    }
   }
 
   public static void timeAttack(P12WaveStateDao dao, int characterId, Packet packet) {
