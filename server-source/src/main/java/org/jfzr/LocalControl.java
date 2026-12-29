@@ -12,11 +12,21 @@ import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.Arrays;
 import java.util.HexFormat;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /** Loopback-only, per-run authenticated status and graceful shutdown endpoint. */
 final class LocalControl implements AutoCloseable {
   private static final System.Logger log = System.getLogger(LocalControl.class.getName());
   private static final int MAX_REQUEST_BYTES = 256;
+  private static final int MAX_WORKERS = 4;
+  private static final int MAX_PENDING_CONNECTIONS = 4;
+  private static final long WORKER_KEEP_ALIVE_SECONDS = 30L;
+  private static final long READ_DEADLINE_NANOS = TimeUnit.MILLISECONDS.toNanos(500L);
   private static final int FAILURE_THRESHOLD = 3;
   private static final int MAX_FAILURE_STREAK = 8;
   private static final long BASE_BACKOFF_MS = 250L;
@@ -34,6 +44,10 @@ final class LocalControl implements AutoCloseable {
   private final String token;
   private final byte[] tokenBytes;
   private final Runnable stop;
+  private final ThreadPoolExecutor workers;
+  private final AtomicInteger workerSeq = new AtomicInteger();
+  private final AtomicBoolean stopTriggered = new AtomicBoolean();
+  private final Object authLock = new Object();
   private volatile boolean closed;
   private int consecutiveFailures;
   private long blockedUntilNanos;
@@ -82,9 +96,30 @@ final class LocalControl implements AutoCloseable {
       closeAfterFailedStart(opened, ex);
       throw ex;
     }
+    workers = createWorkerPool();
     Thread thread = new Thread(this::serve, "local-control");
     thread.setDaemon(true);
     thread.start();
+  }
+
+  private ThreadPoolExecutor createWorkerPool() {
+    ThreadPoolExecutor pool =
+        new ThreadPoolExecutor(
+            MAX_WORKERS,
+            MAX_WORKERS,
+            WORKER_KEEP_ALIVE_SECONDS,
+            TimeUnit.SECONDS,
+            new ArrayBlockingQueue<>(MAX_PENDING_CONNECTIONS),
+            this::newWorkerThread,
+            new ThreadPoolExecutor.AbortPolicy());
+    pool.allowCoreThreadTimeOut(true);
+    return pool;
+  }
+
+  private Thread newWorkerThread(Runnable task) {
+    Thread thread = new Thread(task, "local-control-worker-" + workerSeq.incrementAndGet());
+    thread.setDaemon(true);
+    return thread;
   }
 
   private void closeAfterFailedStart(ServerSocket opened, Throwable startupFailure) {
@@ -105,33 +140,75 @@ final class LocalControl implements AutoCloseable {
 
   private void serve() {
     while (!closed) {
-      try (Socket socket = server.accept()) {
-        if (handleConnection(socket)) {
-          stop.run();
-          return;
-        }
-      } catch (IOException ignored) {
+      Socket socket;
+      try {
+        socket = server.accept();
+      } catch (IOException failure) {
         if (closed) {
           return;
         }
+        log.log(
+            System.Logger.Level.DEBUG,
+            "Local control accept error: {0}",
+            failure.getClass().getSimpleName());
+        continue;
+      }
+      dispatchConnection(socket);
+    }
+  }
+
+  private void dispatchConnection(Socket socket) {
+    if (closed) {
+      closeQuietly(socket);
+      return;
+    }
+    try {
+      workers.execute(() -> serveConnection(socket));
+    } catch (RejectedExecutionException overloaded) {
+      closeQuietly(socket);
+    }
+  }
+
+  private void serveConnection(Socket socket) {
+    try (Socket conn = socket) {
+      if (handleConnection(conn)) {
+        triggerStop();
+      }
+    } catch (IOException failure) {
+      if (!closed) {
+        log.log(
+            System.Logger.Level.DEBUG,
+            "Local control connection ended: {0}",
+            failure.getClass().getSimpleName());
       }
     }
   }
 
+  private void triggerStop() {
+    if (stopTriggered.compareAndSet(false, true)) {
+      stop.run();
+    }
+  }
+
+  private void closeQuietly(Socket socket) {
+    try {
+      socket.close();
+    } catch (IOException failure) {
+      log.log(
+          System.Logger.Level.DEBUG,
+          "Local control socket close failed: {0}",
+          failure.getClass().getSimpleName());
+    }
+  }
+
   private boolean handleConnection(Socket socket) throws IOException {
-    socket.setSoTimeout(2000);
-    if (isInCooldown(System.nanoTime())) {
-      writeReply(socket, "DENIED\n");
-      return false;
-    }
-    Command command = authenticate(readLine(socket.getInputStream()));
+    Command command = authenticate(readLine(socket));
     if (command == Command.NONE) {
-      recordFailure();
+      recordFailure(System.nanoTime());
       writeReply(socket, "DENIED\n");
       return false;
     }
-    consecutiveFailures = 0;
-    blockedUntilNanos = 0L;
+    resetFailures();
     writeReply(socket, "OK " + ProcessHandle.current().pid() + "\n");
     return command == Command.STOP;
   }
@@ -140,22 +217,39 @@ final class LocalControl implements AutoCloseable {
     return consecutiveFailures >= FAILURE_THRESHOLD && (blockedUntilNanos - nowNanos) > 0L;
   }
 
-  private void recordFailure() {
-    consecutiveFailures = Math.min(MAX_FAILURE_STREAK, consecutiveFailures + 1);
-    if (consecutiveFailures < FAILURE_THRESHOLD) {
-      return;
+  private void recordFailure(long nowNanos) {
+    int streak;
+    long backoffMs;
+    boolean shouldLog;
+    synchronized (authLock) {
+      boolean wasInCooldown = isInCooldown(nowNanos);
+      consecutiveFailures = Math.min(MAX_FAILURE_STREAK, consecutiveFailures + 1);
+      if (consecutiveFailures < FAILURE_THRESHOLD) {
+        return;
+      }
+      streak = consecutiveFailures;
+      backoffMs =
+          Math.min(
+              MAX_BACKOFF_MS,
+              BASE_BACKOFF_MS << Math.min(5, consecutiveFailures - FAILURE_THRESHOLD));
+      blockedUntilNanos = nowNanos + TimeUnit.MILLISECONDS.toNanos(backoffMs);
+      shouldLog = !wasInCooldown || streak < MAX_FAILURE_STREAK;
     }
-    long backoffMs =
-        Math.min(
-            MAX_BACKOFF_MS,
-            BASE_BACKOFF_MS << Math.min(5, consecutiveFailures - FAILURE_THRESHOLD));
-    blockedUntilNanos = System.nanoTime() + backoffMs * 1_000_000L;
-    // Keep the control token, raw payload, and local paths out of the auth log.
-    log.log(
-        System.Logger.Level.WARNING,
-        "Local control auth rejected (consecutive={0}, cooldownMs={1})",
-        consecutiveFailures,
-        backoffMs);
+    if (shouldLog) {
+      // Keep the control token, raw payload, and local paths out of the auth log.
+      log.log(
+          System.Logger.Level.WARNING,
+          "Local control auth rejected (consecutive={0}, cooldownMs={1})",
+          streak,
+          backoffMs);
+    }
+  }
+
+  private void resetFailures() {
+    synchronized (authLock) {
+      consecutiveFailures = 0;
+      blockedUntilNanos = 0L;
+    }
   }
 
   private Command authenticate(byte[] line) {
@@ -174,10 +268,14 @@ final class LocalControl implements AutoCloseable {
     return MessageDigest.isEqual(tokenBytes, presented) ? verb : Command.NONE;
   }
 
-  private static byte[] readLine(InputStream in) throws IOException {
+  private static byte[] readLine(Socket socket) throws IOException {
+    InputStream in = socket.getInputStream();
     byte[] buffer = new byte[MAX_REQUEST_BYTES];
     int length = 0;
+    long deadlineNanos = System.nanoTime() + READ_DEADLINE_NANOS;
+    int lastTimeoutMs = -1;
     while (true) {
+      lastTimeoutMs = updateReadTimeout(socket, deadlineNanos, lastTimeoutMs);
       int b = in.read();
       if (b < 0 || b == '\n') {
         break;
@@ -191,6 +289,19 @@ final class LocalControl implements AutoCloseable {
       length--;
     }
     return Arrays.copyOf(buffer, length);
+  }
+
+  private static int updateReadTimeout(Socket socket, long deadlineNanos, int lastTimeoutMs)
+      throws IOException {
+    long remainingNanos = deadlineNanos - System.nanoTime();
+    if (remainingNanos <= 0L) {
+      throw new SocketTimeoutException("Local control read deadline exceeded");
+    }
+    int timeoutMs = (int) Math.max(1L, (remainingNanos + 999_999L) / 1_000_000L);
+    if (timeoutMs != lastTimeoutMs) {
+      socket.setSoTimeout(timeoutMs);
+    }
+    return timeoutMs;
   }
 
   private static int indexOfSpace(byte[] line) {
@@ -244,6 +355,7 @@ final class LocalControl implements AutoCloseable {
     } catch (IOException failure) {
       warnCleanup("listener", failure);
     }
+    workers.shutdownNow();
     try {
       if (Files.exists(state) && Files.readString(state).contains(token)) {
         Files.delete(state);
