@@ -219,18 +219,7 @@ public final class P12ProgressionMiscService {
       Packet packet,
       Map<String, Object> overrides) {
     if (opcode == OP_PRESS_INTERACTIVE_NPC || opcode == OP_RELEASE_INTERACTIVE_NPC) {
-      byte[] body = packet.body();
-      int npcSerial = body != null && body.length >= 4 ? (int) new PacketReader(body).u32() : 1;
-      int justTime = 1;
-      if (opcode == OP_RELEASE_INTERACTIVE_NPC && body != null && body.length >= 8) {
-        PacketReader reader = new PacketReader(body);
-        reader.u32();
-        justTime = (int) reader.u32();
-      }
-      overrides.put("NpcSerial", npcSerial);
-      overrides.put("ActivateOwner", clientSession.playerSerial());
-      overrides.put("JustTimeResult", justTime);
-      stateDao.upsertProgressionState(characterId, "interactive_npc", "USED", npcSerial);
+      InteractiveNpcService.handle(stateDao, characterId, clientSession, opcode, packet, overrides);
       return;
     }
     if (opcode == OP_ENTER_AUTO_HUNTING
