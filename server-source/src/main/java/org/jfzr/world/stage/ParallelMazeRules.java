@@ -138,6 +138,45 @@ public record ParallelMazeRules(
     return List.copyOf(result);
   }
 
+  public record EntryCheck(
+      boolean allowed,
+      String reason,
+      Step step,
+      int verifiedStep,
+      int verifiedAffixLevel,
+      boolean verifiedIntrusionItem) {}
+
+  /** Read-only server verification of parallel-maze step, DPS gate, and client entry parameters. */
+  public static EntryCheck verifyEntry(
+      StageReferences.Maze maze,
+      String stageId,
+      int requestedStep,
+      int requestedAffixLevel,
+      boolean requestedIntrusionItem,
+      long combatPower) {
+    if (requestedAffixLevel < 0) {
+      return new EntryCheck(false, "negative affix level", null, 0, 0, false);
+    }
+    boolean isMazeStage = maze != null && maze.id().equals(stageId);
+    if (!isMazeStage) {
+      if (requestedStep != 0) {
+        return new EntryCheck(false, "parallel maze step on non-maze stage", null, 0, 0, false);
+      }
+      return new EntryCheck(true, "non-maze", null, 0, 0, false);
+    }
+    if (requestedStep <= 0 || !maze.steps().contains(requestedStep)) {
+      return new EntryCheck(false, "unconfigured parallel maze step", null, 0, 0, false);
+    }
+    Step step = maze.rules().levels().get(requestedStep);
+    if (step == null) {
+      return new EntryCheck(false, "missing parallel maze step rules", null, 0, 0, false);
+    }
+    if (combatPower < step.requiredDps()) {
+      return new EntryCheck(false, "insufficient combat power for maze step", null, 0, 0, false);
+    }
+    return new EntryCheck(true, "ok", step, requestedStep, 0, false);
+  }
+
   public record Route(
       StageReferences.Maze maze, int step, String stage,
       List<StageGraph.Sector> choices, StageGraph.Sector boss) {

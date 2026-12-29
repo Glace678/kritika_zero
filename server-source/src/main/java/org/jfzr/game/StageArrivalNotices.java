@@ -56,10 +56,28 @@ final class StageArrivalNotices {
   }
 
   Packet loadEnd(Session clientSession) {
-    int number = 0;
-    String text = dailyLimit(StageBusinessFrames.stage(clientSession));
-    if (text != null && !text.isBlank()) {
-      number = Integer.parseInt(text);
+    return loadEnd(clientSession, null);
+  }
+
+  Packet loadEnd(Session clientSession, DungeonEntry.FrameInput accepted) {
+    String stage = StageBusinessFrames.stage(clientSession);
+    int configuredLimit = parseDailyLimit(dailyLimit(stage));
+    long usedFatigueTicket = 0L;
+    long usedPlayCountTicket = 0L;
+    int stagePlayCount = configuredLimit;
+    String ticketId = "";
+
+    DungeonEntry.Consumption consumption = accepted != null
+        ? accepted.consumption()
+        : DungeonEntry.latestConsumption(clientSession, stage);
+    if (consumption != null) {
+      usedFatigueTicket = consumption.usedFatigueTicket() ? 1L : 0L;
+      usedPlayCountTicket = consumption.usedPlayCountTicket() ? 1L : 0L;
+      stagePlayCount = consumption.dailyLimited() ? consumption.remainingDailyCount() : configuredLimit;
+      ticketId = consumption.ticketId();
+    } else if (clientSession != null && clientSession.characterId() > 0 && configuredLimit > 0) {
+      int usedToday = todayPlayCount(clientSession.characterId(), stage);
+      stagePlayCount = Math.max(0, configuredLimit - usedToday);
     }
 
     var packet = new Packet(
@@ -70,17 +88,45 @@ final class StageArrivalNotices {
                 "LoadEndInfos",
                 GameFields.ordered(
                     "UsedFatigutTicket",
-                    0L,
+                    usedFatigueTicket,
                     "UsedStagePlayCountTicket",
-                    0L,
+                    usedPlayCountTicket,
                     "StagePlayCount",
-                    (long) number,
+                    (long) stagePlayCount,
                     "UsedStagePlayCountTicketId",
-                    ""))));
+                    ticketId))));
     if (clientSession != null) {
       clientSession.stageRoom().prepareInitialRoster(packet.body());
     }
     return packet;
+  }
+
+  private static int parseDailyLimit(String text) {
+    if (text == null || text.isBlank()) {
+      return 0;
+    }
+    try {
+      return Integer.parseInt(text.trim());
+    } catch (NumberFormatException invalid) {
+      return 0;
+    }
+  }
+
+  private int todayPlayCount(long characterId, String stage) {
+    String sql =
+        "SELECT COUNT(*) FROM character_dungeon_entry "
+            + "WHERE character_id=? AND stage_id=? AND substr(entered_at,1,10)=?";
+    try (Connection connection = this.context.database().open();
+        PreparedStatement ps = connection.prepareStatement(sql)) {
+      ps.setLong(1, characterId);
+      ps.setString(2, stage);
+      ps.setString(3, org.jfzr.feature.DailyGrants.businessDay().toString());
+      try (ResultSet rows = ps.executeQuery()) {
+        return rows.next() ? rows.getInt(1) : 0;
+      }
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Read daily dungeon play count failed", failure);
+    }
   }
 
   List<Packet> questTail(Session clientSession) {

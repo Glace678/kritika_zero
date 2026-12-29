@@ -258,11 +258,59 @@ public final class SoloEndgamePolicy {
     };
   }
 
-  /**
-   * Evaluates solo entry eligibility; lifts multiplayer party/schedule gates when solo mode is
-   * enabled.
-   */
-  public static EntryDecision evaluateEntry(
+  public static Mode modeForStage(String stageId, String mazeStageId) {
+    if (stageId == null || stageId.isBlank()) {
+      return null;
+    }
+    if (mazeStageId != null && mazeStageId.equals(stageId)) {
+      return Mode.PARALLEL_MAZE;
+    }
+    String lower = stageId.toLowerCase(java.util.Locale.ROOT);
+    if (lower.contains("parallelmaze")) {
+      return Mode.PARALLEL_MAZE;
+    }
+    if (lower.contains("worldboss")) {
+      return Mode.WORLD_BOSS;
+    }
+    return (lower.startsWith("raid_") || lower.contains("raid")) ? Mode.RAID : null;
+  }
+
+  /** Evaluates and atomically reserves one solo endgame run inside the caller's active WriteTxn. */
+  public static EntryDecision reserveEntry(
+      Connection connection, Database db, String resourceRoot,
+      long characterId, Mode mode, String contentId) throws SQLException {
+    EntryDecision precheck = precheckEntry(db, resourceRoot, characterId, mode, contentId);
+    if (precheck != null) {
+      return precheck;
+    }
+    String period = currentPeriod(mode);
+    int limit = maxSoloRuns(mode);
+    SingleplayerBalanceProfile profile = SingleplayerBalanceProfile.resolve(db.solo());
+    String diffKey = mode == Mode.RAID || mode == Mode.WORLD_BOSS ? "HERO" : "HELL";
+    if (limit <= 0) {
+      return decision(false, "SOLO_PERIOD_LIMIT_REACHED", 0, limit, profile, diffKey, period);
+    }
+    String sql =
+        "INSERT INTO p4_solo_endgame_progress(character_id,mode,content_id,period,clear_count) "
+            + "VALUES(?,?,?,?,1) ON CONFLICT(character_id,mode,content_id,period) DO UPDATE "
+            + "SET clear_count=clear_count+1, updated_at=CURRENT_TIMESTAMP "
+            + "WHERE p4_solo_endgame_progress.clear_count<?";
+    int affected;
+    try (PreparedStatement up = connection.prepareStatement(sql)) {
+      up.setLong(1, characterId);
+      up.setString(2, mode.name());
+      up.setString(3, contentId);
+      up.setString(4, period);
+      up.setInt(5, limit);
+      affected = up.executeUpdate();
+    }
+    int used = usedRuns(connection, characterId, mode, contentId, period);
+    boolean allowed = affected == 1;
+    return decision(allowed, allowed ? "SOLO_AUTHORIZED" : "SOLO_PERIOD_LIMIT_REACHED",
+        used, limit, profile, diffKey, period);
+  }
+
+  private static EntryDecision precheckEntry(
       Database db, String resourceRoot, long characterId, Mode mode, String contentId) {
     if (characterId <= 0 || mode == null || contentId == null || contentId.isBlank()) {
       return new EntryDecision(false, "INVALID_REQUEST", 0, 0, 1.0, 1.0, 1.0, "");
@@ -277,47 +325,42 @@ public final class SoloEndgamePolicy {
     if (mode == Mode.PARALLEL_MAZE && cat.parallelMazeCandidates() == 0) {
       return new EntryDecision(false, "MAZE_CATALOG_UNAVAILABLE", 0, 0, 1.0, 1.0, 1.0, "");
     }
+    return null;
+  }
+
+  private static EntryDecision decision(
+      boolean allowed, String reason, int used, int limit,
+      SingleplayerBalanceProfile profile, String diffKey, String period) {
+    return new EntryDecision(allowed, reason, used, limit,
+        profile.difficultyHpRate(diffKey), profile.difficultyAttackRate(diffKey),
+        profile.difficultyExtraGoldRate(diffKey), period);
+  }
+
+  /**
+   * Evaluates solo entry eligibility; lifts multiplayer party/schedule gates when solo mode is
+   * enabled.
+   */
+  public static EntryDecision evaluateEntry(
+      Database db, String resourceRoot, long characterId, Mode mode, String contentId) {
+    EntryDecision precheck = precheckEntry(db, resourceRoot, characterId, mode, contentId);
+    if (precheck != null) {
+      return precheck;
+    }
     String period = currentPeriod(mode);
     int limit = maxSoloRuns(mode);
     int used = usedRuns(db, characterId, mode, contentId, period);
     SingleplayerBalanceProfile profile = SingleplayerBalanceProfile.resolve(db.solo());
     String diffKey = mode == Mode.RAID || mode == Mode.WORLD_BOSS ? "HERO" : "HELL";
     if (used >= limit) {
-      return new EntryDecision(
-          false,
-          "SOLO_PERIOD_LIMIT_REACHED",
-          used,
-          limit,
-          profile.difficultyHpRate(diffKey),
-          profile.difficultyAttackRate(diffKey),
-          profile.difficultyExtraGoldRate(diffKey),
-          period);
+      return decision(false, "SOLO_PERIOD_LIMIT_REACHED", used, limit, profile, diffKey, period);
     }
-    return new EntryDecision(
-        true,
-        "SOLO_AUTHORIZED",
-        used,
-        limit,
-        profile.difficultyHpRate(diffKey),
-        profile.difficultyAttackRate(diffKey),
-        profile.difficultyExtraGoldRate(diffKey),
-        period);
+    return decision(true, "SOLO_AUTHORIZED", used, limit, profile, diffKey, period);
   }
 
   public static int usedRuns(
       Database db, long characterId, Mode mode, String contentId, String period) {
-    try (Connection connection = db.open();
-        PreparedStatement ps =
-            connection.prepareStatement(
-                "SELECT clear_count FROM p4_solo_endgame_progress WHERE character_id=? AND mode=?"
-                    + " AND content_id=? AND period=?")) {
-      ps.setLong(1, characterId);
-      ps.setString(2, mode.name());
-      ps.setString(3, contentId);
-      ps.setString(4, period);
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() ? rs.getInt(1) : 0;
-      }
+    try (Connection connection = db.open()) {
+      return usedRuns(connection, characterId, mode, contentId, period);
     } catch (SQLException ex) {
       log.error(
           "[endgame] Failed to query solo endgame progress: characterId={} mode={} contentId={}"
@@ -328,6 +371,23 @@ public final class SoloEndgamePolicy {
           period,
           ex);
       throw new IllegalStateException("Query solo endgame progress failed", ex);
+    }
+  }
+
+  static int usedRuns(
+      Connection connection, long characterId, Mode mode, String contentId, String period)
+      throws SQLException {
+    try (PreparedStatement ps =
+        connection.prepareStatement(
+            "SELECT clear_count FROM p4_solo_endgame_progress WHERE character_id=? AND mode=?"
+                + " AND content_id=? AND period=?")) {
+      ps.setLong(1, characterId);
+      ps.setString(2, mode.name());
+      ps.setString(3, contentId);
+      ps.setString(4, period);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
     }
   }
 

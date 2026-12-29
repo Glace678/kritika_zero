@@ -12,6 +12,7 @@ import java.sql.Statement;
 import java.util.UUID;
 import org.jfzr.data.dao.StageInfoDao;
 import org.jfzr.data.dao.StageLicenseDao;
+import org.jfzr.game.DungeonEntry;
 import org.jfzr.game.StageBusinessFrames;
 import org.jfzr.game.VillageReturnSync;
 import org.jfzr.protocol.CombatHandler;
@@ -77,13 +78,24 @@ final class CrossStageTransfer {
     if (difficulty == null || difficulty.isBlank()) {
       difficulty = "NORMAL";
     }
-    if (!toVillage && session.characterId() > 0
-        && !game.ctx.stageLicenses().allowed(session.characterId(), destination.stageId(), difficulty)) {
-      log.warn("[Game] Cross-stage warp denied (no license): char={} target={} diff={}",
-          session.characterId(), destination.stageId(), difficulty);
-      return;
+    boolean entryRecorded = false;
+    if (!toVillage && session.characterId() > 0) {
+      if (!game.ctx.stageLicenses().allowed(session.characterId(), destination.stageId(), difficulty)) {
+        log.warn("[Game] Cross-stage warp denied (no license): char={} target={} diff={}",
+            session.characterId(), destination.stageId(), difficulty);
+        return;
+      }
+      DungeonEntry.Consumption consumption = DungeonEntry.authorizeCrossStage(
+          game.ctx, session, destination.stageId(), difficulty, fromStage);
+      if (consumption == null) {
+        log.warn("[Game] Cross-stage warp denied (resource gate): char={} target={} diff={}",
+            session.characterId(), destination.stageId(), difficulty);
+        return;
+      }
+      entryRecorded = consumption.entryRecorded();
     }
-    if (!persistCrossStageTransition(game, session, fromStage, fromSector, fromGate, destination, toVillage, difficulty)) {
+    if (!persistCrossStageTransition(
+        game, session, fromStage, fromSector, fromGate, destination, toVillage, difficulty, entryRecorded)) {
       return;
     }
     applyCrossStageSessionState(game, session, destination, target, toVillage);
@@ -141,7 +153,8 @@ final class CrossStageTransfer {
 
   private static boolean persistCrossStageTransition(
       GameHandler game, Session session, String fromStage, String fromSector,
-      String fromGate, StageInfoDao.Destination dest, boolean toVillage, String difficulty) {
+      String fromGate, StageInfoDao.Destination dest, boolean toVillage, String difficulty,
+      boolean entryRecorded) {
     long charId = session.characterId();
     if (charId <= 0L) {
       return true;
@@ -172,7 +185,7 @@ final class CrossStageTransfer {
       }
       if (toVillage) {
         game.ctx.progress().recordVillageEnter(charId, dest.stageId());
-      } else {
+      } else if (!entryRecorded) {
         StageLicenseDao.ReturnPoint returnPoint = session.villageEntry() ? VillageReturnSync.departure(session) : null;
         String originVillage = session.villageEntry() ? fromStage : null;
         game.ctx.stageLicenses().recordEntry(charId, dest.stageId(), difficulty, originVillage, returnPoint);

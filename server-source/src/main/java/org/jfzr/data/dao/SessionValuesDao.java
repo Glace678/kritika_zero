@@ -35,6 +35,69 @@ public final class SessionValuesDao {
     }
   }
 
+  public static boolean consumeFatigue(
+      Connection connection, long character, VipEffectsDao.Active active, LocalDate day, int cost)
+      throws SQLException {
+    if (cost <= 0) {
+      return true;
+    }
+    resetFatigueDay(connection, character, day);
+    int baseMax;
+    int baseSpent;
+    int memberSpent;
+    String querySql =
+        "SELECT r.base_max,f.base_spent,f.membership_spent FROM character_fatigue f "
+            + "CROSS JOIN fatigue_rule r WHERE f.character_id=? AND r.id=1";
+    try (var query = connection.prepareStatement(querySql)) {
+      query.setLong(1, character);
+      try (var rows = query.executeQuery()) {
+        if (!rows.next()) {
+          throw new IllegalStateException("Missing fatigue rule");
+        }
+        baseMax = rows.getInt(1);
+        baseSpent = rows.getInt(2);
+        memberSpent = rows.getInt(3);
+      }
+    }
+    int memberMax = readVipBonusFatigue(active, connection);
+    int baseAvail = Math.max(0, baseMax - baseSpent);
+    int memberAvail = memberMax < 0 ? 0 : Math.max(0, memberMax - memberSpent);
+    if ((long) baseAvail + memberAvail < cost) {
+      return false;
+    }
+    int baseDelta = Math.min(baseAvail, cost);
+    int memberDelta = cost - baseDelta;
+    return applyFatigueSpend(
+        connection, character, day, baseDelta, memberDelta, baseMax, memberMax);
+  }
+
+  private static boolean applyFatigueSpend(
+      Connection connection,
+      long character,
+      LocalDate day,
+      int baseDelta,
+      int memberDelta,
+      int baseMax,
+      int memberMax)
+      throws SQLException {
+    String sql =
+        "UPDATE character_fatigue SET base_spent=base_spent+?,membership_spent=membership_spent+? "
+            + "WHERE character_id=? AND business_day=? AND base_spent+?<=? "
+            + "AND (?=0 OR membership_spent+?<=?)";
+    try (var update = connection.prepareStatement(sql)) {
+      update.setInt(1, baseDelta);
+      update.setInt(2, memberDelta);
+      update.setLong(3, character);
+      update.setString(4, day.toString());
+      update.setInt(5, baseDelta);
+      update.setInt(6, baseMax);
+      update.setInt(7, memberDelta);
+      update.setInt(8, memberDelta);
+      update.setInt(9, Math.max(0, memberMax));
+      return update.executeUpdate() == 1;
+    }
+  }
+
   private static void resetFatigueDay(Connection connection, long character, LocalDate day) throws SQLException {
     // A request started before midnight can arrive after the new day has already spent fatigue.
     String sql = """
