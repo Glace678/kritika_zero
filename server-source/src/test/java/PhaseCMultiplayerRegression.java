@@ -19,6 +19,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
+import org.jfzr.admin.AdminSupport;
+import org.jfzr.admin.ServerTuning;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.ConsumableUseDao;
@@ -145,6 +147,7 @@ public final class PhaseCMultiplayerRegression {
 
       testWhisperBlocklist(db);
       testChatAccountRateLimitAndLruAntiDos(db, tmpDir);
+      testAccountMuteEnforcement(db);
       testParty17OpcodesAndDungeonSync();
       testAoiDefaultsAndMovementBroadcast();
       System.out.println("PASS: PhaseCMultiplayerRegression (chat + megaphone + rate-limit + audit + party 17-op + dungeon sync + AOI 0x66DC/0xA8B2/0x1379)");
@@ -240,6 +243,152 @@ public final class PhaseCMultiplayerRegression {
     drain(alice, bob);
     check(resumed.status() == Status.OK && resumed.delivered() == 2, "unblocked whisper resumed");
     check(inbox.containsKey(1) && inbox.containsKey(2), "unblocked whisper delivered to recipient and sender");
+  }
+
+  @SuppressWarnings("unchecked")
+  private static void setServerTuningMute(Database db, long charId, long muteUntil) throws Exception {
+    if (muteUntil <= 0L) {
+      var remove = ServerTuning.class.getDeclaredMethod("remove", Database.class);
+      remove.setAccessible(true);
+      remove.invoke(null, db);
+      return;
+    }
+    ServerTuning tuning = new ServerTuning();
+    var mutesField = ServerTuning.class.getDeclaredField("mutes");
+    mutesField.setAccessible(true);
+    ((Map<Long, Long>) mutesField.get(tuning)).put(charId, muteUntil);
+    var bind = ServerTuning.class.getDeclaredMethod("bind", Database.class, ServerTuning.class);
+    bind.setAccessible(true);
+    bind.invoke(null, db, tuning);
+  }
+
+  private static int queryAuditCount(Database db) throws Exception {
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement();
+        ResultSet rs = st.executeQuery("SELECT COUNT(*) FROM chat_audit_log")) {
+      return rs.next() ? rs.getInt(1) : 0;
+    }
+  }
+
+  private static void testAccountMuteEnforcement(Database db) throws Exception {
+    long muteUntil = AdminSupport.now() + 600L;
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS p9_character_mutes("
+              + "character_id INTEGER PRIMARY KEY, "
+              + "mute_until INTEGER NOT NULL, "
+              + "updated_at INTEGER NOT NULL, "
+              + "updated_by TEXT NOT NULL)");
+      st.executeUpdate(
+          "INSERT OR IGNORE INTO game_character VALUES("
+              + "104,1,2,'AliceAlt2',1,20,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0)");
+      st.executeUpdate(
+          "INSERT OR REPLACE INTO p9_character_mutes(character_id,mute_until,updated_at,updated_by) "
+              + "VALUES(1," + muteUntil + "," + AdminSupport.now() + ",'gm')");
+    }
+    setServerTuningMute(db, 1L, muteUntil);
+    try {
+      SessionManager sm = new SessionManager();
+      Session alice = makeSession(sm, 1, "Alice", "TownA", "S1", 0f, 0f);
+      Session aliceAlt = makeSession(sm, 104, "Alice", "TownA", "S1", 2f, 0f);
+      Session bob = makeSession(sm, 2, "Bob", "TownA", "S1", 10f, 0f);
+      Session carol = makeSession(sm, 3, "Carol", "TownB", "S1", 0f, 0f);
+      ChatSync.setPartyResolver(id -> (id == 1 || id == 2) ? Set.of(1, 2) : Set.of());
+
+      Map<Integer, List<String>> inbox = new HashMap<>();
+      ChatSync.ChannelDelivery sink = (p, ch, sender, txt, d) ->
+          inbox.computeIfAbsent(p.characterId(), k -> new ArrayList<>()).add(ch + ":" + sender + ":" + txt);
+      List<Packet> bobMegaPackets = new ArrayList<>();
+      AtomicInteger verifierCalls = new AtomicInteger();
+      ChatSync.MegaphoneItemVerifier countingVerifier = (s, tab, slot) -> {
+        verifierCalls.incrementAndGet();
+        return true;
+      };
+      Packet megaPkt = ChatSync.encodeUseMegaphone(1, 0, "muted megaphone", "standard");
+      int auditBefore = queryAuditCount(db);
+
+      check(ServerTuning.silenced(db, 1L) && !ServerTuning.silenced(db, 104L),
+          "memory mute tracks main char 1 while alt 104 relies on account DB check");
+      for (ChatRequest req : List.of(
+          new ChatRequest(Channel.GLOBAL, "", "m-global", ""),
+          new ChatRequest(Channel.VILLAGE, "", "m-village", ""),
+          new ChatRequest(Channel.PARTY, "", "m-party", ""),
+          new ChatRequest(Channel.GUILD, "", "m-guild", ""),
+          new ChatRequest(Channel.WHISPER, "Bob", "m-whisper", ""))) {
+        var res = ChatSync.sendChat(db, sm, alice, req, sink);
+        check(res.status() == Status.MUTED && res.delivered() == 0,
+            "muted Alice " + req.channel() + " must return MUTED, got " + res);
+      }
+      var aliceMega = ChatSync.handleUseMegaphone(
+          db, sm, alice, megaPkt, countingVerifier, (p, pk) -> {
+            if (p.characterId() == 2) {
+              bobMegaPackets.add(pk);
+            }
+          });
+      check(aliceMega.status() == Status.MUTED && aliceMega.delivered() == 0,
+          "muted Alice megaphone must return MUTED, got " + aliceMega);
+
+      for (ChatRequest req : List.of(
+          new ChatRequest(Channel.GLOBAL, "", "alt-global", ""),
+          new ChatRequest(Channel.WHISPER, "Bob", "alt-whisper", ""))) {
+        var res = ChatSync.sendChat(db, sm, aliceAlt, req, sink);
+        check(res.status() == Status.MUTED && res.delivered() == 0,
+            "same-account alt 104 " + req.channel() + " must return MUTED, got " + res);
+      }
+      var altMega = ChatSync.handleUseMegaphone(
+          db, sm, aliceAlt, megaPkt, countingVerifier, (p, pk) -> {
+            if (p.characterId() == 2) {
+              bobMegaPackets.add(pk);
+            }
+          });
+      drain(alice, aliceAlt, bob, carol);
+      check(altMega.status() == Status.MUTED && altMega.delivered() == 0,
+          "same-account alt 104 megaphone must return MUTED, got " + altMega);
+      check(verifierCalls.get() == 0, "muted megaphone must not invoke verifier, got " + verifierCalls.get());
+      check(!inbox.containsKey(2) && bobMegaPackets.isEmpty(), "Bob must receive 0 messages/packets from muted account");
+      check(queryAuditCount(db) == auditBefore, "muted attempts must not write chat_audit_log");
+
+      // Control group: unmuted Bob can still chat, whisper, and broadcast megaphone in the same window.
+      var bobGlobal = ChatSync.sendChat(db, sm, bob, new ChatRequest(Channel.GLOBAL, "", "bob ok", ""), sink);
+      var bobWhisper = ChatSync.sendChat(db, sm, bob, new ChatRequest(Channel.WHISPER, "Alice", "bob hi", ""), sink);
+      List<Packet> bobBroadcast = new ArrayList<>();
+      var bobMega = ChatSync.handleUseMegaphone(
+          db, sm, bob, ChatSync.encodeUseMegaphone(1, 0, "bob world", "standard"),
+          (s, tab, slot) -> true, (p, pk) -> bobBroadcast.add(pk));
+      drain(alice, aliceAlt, bob, carol);
+      check(bobGlobal.status() == Status.OK && bobGlobal.delivered() == 4, "unmuted Bob global OK");
+      check(bobWhisper.status() == Status.OK && bobWhisper.delivered() == 2, "unmuted Bob whisper OK");
+      check(bobMega.status() == Status.OK && bobBroadcast.size() == 4, "unmuted Bob megaphone OK");
+
+      // Expired mute must not block once memory mute is cleared.
+      setServerTuningMute(db, 1L, 0L);
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.executeUpdate(
+            "UPDATE p9_character_mutes SET mute_until=" + (AdminSupport.now() - 10L) + " WHERE character_id=1");
+      }
+      var expiredMain = ChatSync.sendChat(db, sm, alice, new ChatRequest(Channel.GLOBAL, "", "expired ok", ""), sink);
+      var expiredAlt = ChatSync.sendChat(db, sm, aliceAlt, new ChatRequest(Channel.WHISPER, "Bob", "alt expired", ""), sink);
+      drain(alice, aliceAlt, bob, carol);
+      check(expiredMain.status() == Status.OK && expiredAlt.status() == Status.OK,
+          "expired mute must allow Alice main and alt");
+
+      // Full unmute recovery: delete p9_character_mutes row and verify main + alt recover immediately.
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.executeUpdate("DELETE FROM p9_character_mutes WHERE character_id=1");
+      }
+      var recoveredMain = ChatSync.sendChat(db, sm, alice, new ChatRequest(Channel.GLOBAL, "", "back ok", ""), sink);
+      var recoveredAlt = ChatSync.sendChat(db, sm, aliceAlt, new ChatRequest(Channel.GLOBAL, "", "alt back", ""), sink);
+      List<Packet> recoveredMegaOut = new ArrayList<>();
+      var recoveredMega = ChatSync.handleUseMegaphone(
+          db, sm, aliceAlt, ChatSync.encodeUseMegaphone(1, 0, "alt mega ok", "standard"),
+          (s, tab, slot) -> true, (p, pk) -> recoveredMegaOut.add(pk));
+      drain(alice, aliceAlt, bob, carol);
+      check(recoveredMain.status() == Status.OK && recoveredMain.delivered() == 4, "unmuted Alice(1) recovered");
+      check(recoveredAlt.status() == Status.OK && recoveredAlt.delivered() == 4, "unmuted Alice(104) recovered");
+      check(recoveredMega.status() == Status.OK && recoveredMegaOut.size() == 4, "unmuted Alice(104) megaphone recovered");
+    } finally {
+      setServerTuningMute(db, 1L, 0L);
+    }
   }
 
   private static void testChatRateLimitAndMegaphone(

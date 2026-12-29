@@ -48,7 +48,8 @@ public final class ChatSync {
     NO_PARTY,
     NO_GUILD,
     ITEM_REJECTED,
-    BLOCKED
+    BLOCKED,
+    MUTED
   }
 
   public interface Delivery {
@@ -282,6 +283,9 @@ public final class ChatSync {
     if (senderName == null) {
       return new Result(Status.INVALID_SENDER, 0, "", message);
     }
+    if (isAccountSilenced(db, owner)) {
+      return new Result(Status.MUTED, 0, senderName, "");
+    }
     if (!ChatMessagePolicy.allow(sessions, rateAccount(sender, owner), req.channel(), System.nanoTime())) {
       return new Result(Status.RATE_LIMITED, 0, "", message);
     }
@@ -366,6 +370,9 @@ public final class ChatSync {
     String senderName = resolveSenderName(ctx, db, sender, owner);
     if (senderName == null) {
       return new Result(Status.INVALID_SENDER, 0, "", message);
+    }
+    if (isAccountSilenced(db, owner)) {
+      return new Result(Status.MUTED, 0, senderName, "");
     }
     String accountKey = rateAccount(sender, owner);
     if (!ChatMessagePolicy.canAllow(sessions, accountKey, Channel.MEGAPHONE, System.nanoTime())) {
