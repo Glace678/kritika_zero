@@ -363,4 +363,69 @@ final class RoomSql {
       ps.executeUpdate();
     }
   }
+
+  static boolean hasRoomSchema(Connection connection) throws SQLException {
+    String sql =
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('p14_auto_room','p14_auto_seat')";
+    try (PreparedStatement ps = connection.prepareStatement(sql);
+        ResultSet rs = ps.executeQuery()) {
+      return rs.next() && rs.getInt(1) == 2;
+    }
+  }
+
+  static int countPublicRooms(Connection connection, boolean includeFull) throws SQLException {
+    String sql = """
+        SELECT COUNT(*)
+        FROM p14_auto_room r
+        JOIN game_character c ON c.id = r.owner_id
+        LEFT JOIN p14_auto_seat gs ON gs.room_id = r.id AND gs.seat = 1
+        LEFT JOIN game_character gc
+          ON gc.id = gs.character_id AND gc.account_id = gs.account_id AND gc.delete_at IS NULL
+        WHERE c.delete_at IS NULL AND (? OR gc.id IS NULL)
+        """;
+    try (PreparedStatement ps = connection.prepareStatement(sql)) {
+      ps.setInt(1, includeFull ? 1 : 0);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
+    }
+  }
+
+  static List<Room> listPublicRooms(
+      Connection connection, boolean includeFull, int limit, long offset) throws SQLException {
+    String sql = """
+        SELECT r.id, r.stage_id, r.title, r.cost,
+               c.id, c.account_id, c.name, c.level, COALESCE(os.state, 'WAITING'),
+               gc.id, gc.account_id, gc.name, gc.level, gs.state
+        FROM p14_auto_room r
+        JOIN game_character c ON c.id = r.owner_id
+        LEFT JOIN p14_auto_seat os
+          ON os.room_id = r.id AND os.seat = 0 AND os.character_id = c.id AND os.account_id = c.account_id
+        LEFT JOIN p14_auto_seat gs ON gs.room_id = r.id AND gs.seat = 1
+        LEFT JOIN game_character gc
+          ON gc.id = gs.character_id AND gc.account_id = gs.account_id AND gc.delete_at IS NULL
+        WHERE c.delete_at IS NULL AND (? OR gc.id IS NULL)
+        ORDER BY r.id
+        LIMIT ? OFFSET ?
+        """;
+    List<Room> rooms = new ArrayList<>();
+    try (PreparedStatement ps = connection.prepareStatement(sql)) {
+      ps.setInt(1, includeFull ? 1 : 0);
+      ps.setInt(2, limit);
+      ps.setLong(3, offset);
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          Seat owner = new Seat(
+              rs.getInt(5), rs.getLong(6), rs.getString(7), rs.getInt(8), rs.getString(9), true);
+          int guestId = rs.getInt(10);
+          List<Seat> seats = !rs.wasNull() && guestId > 0
+              ? List.of(owner, new Seat(
+                  guestId, rs.getLong(11), rs.getString(12), rs.getInt(13), rs.getString(14), false))
+              : List.of(owner);
+          rooms.add(new Room(rs.getInt(1), rs.getString(2), rs.getString(3), rs.getInt(4), seats));
+        }
+      }
+    }
+    return List.copyOf(rooms);
+  }
 }

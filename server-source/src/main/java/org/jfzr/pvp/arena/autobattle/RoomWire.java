@@ -8,6 +8,7 @@ package org.jfzr.pvp.arena.autobattle;
 
 import static org.jfzr.social.community.SocialBody.require;
 
+import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
@@ -20,6 +21,7 @@ import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.social.community.SocialBody;
 
 final class RoomWire {
+  static final int MAX_PAGE_SIZE = 50;
   private static final int ROOM_TAG = OpcodeHash.hash16(
       "Apple::Protocol::FromServer::AutoBattleSystem::GetRoomList::RoomInfo");
   private static final int PLAYER_TAG = OpcodeHash.hash16("Apple::AutoBattle::PlayerInfo");
@@ -30,38 +32,52 @@ final class RoomWire {
 
   private RoomWire() {}
 
-  static void list(RoomSql store, SocialBody body, Map<String, Object> reply) throws SQLException {
+  static void listReadOnly(Connection connection, SocialBody body, Map<String, Object> reply)
+      throws SQLException {
+    listReadOnly(connection, body, reply, FRAME_LIMIT);
+  }
+
+  static void listReadOnly(
+      Connection connection, SocialBody body, Map<String, Object> reply, int frameLimit)
+      throws SQLException {
     int page = body.positive();
     int size = body.positive();
     int mode = body.number();
     boolean all = body.bit();
     body.done();
-    require(mode == 0 && size <= FRAME_LIMIT / ITEM_HEADER_SIZE, "unsupported free room filter");
-    String filter = """
-        FROM p14_auto_room r JOIN game_character c ON c.id=r.owner_id
-        WHERE c.delete_at IS NULL AND (? OR NOT EXISTS(
-          SELECT 1 FROM p14_auto_seat s JOIN game_character gc ON gc.id=s.character_id
-          WHERE s.room_id=r.id AND s.seat=1 AND gc.delete_at IS NULL))
-        """;
-    int count = store.scalar("SELECT count(*) " + filter, all);
+    require(mode == 0 && size <= MAX_PAGE_SIZE, "unsupported free room filter");
+    if (!RoomSql.hasRoomSchema(connection)) {
+      require(page == 1, "page out of bounds");
+      reply.put("MaxPageCount", 0L);
+      reply.put("CurrentPageCount", 0);
+      reply.put("RoomInfos", ContainerPayload.arrayOf(List.of(), ROOM_TAG));
+      return;
+    }
+    int count = RoomSql.countPublicRooms(connection, all);
     long pageCount = ((long) count + size - 1) / size;
     require(page == 1 || page <= pageCount, "page out of bounds");
-    List<Integer> ids = store.read("SELECT r.id " + filter + " ORDER BY r.id LIMIT ? OFFSET ?",
-        rows -> rows.getInt(1), all, size, (long) (page - 1) * size);
+    List<RoomSql.Room> rooms = count == 0
+        ? List.of()
+        : RoomSql.listPublicRooms(connection, all, size, (long) (page - 1) * size);
+    List<byte[]> records = encodeRooms(rooms, frameLimit);
+    reply.put("MaxPageCount", pageCount);
+    reply.put("CurrentPageCount", count == 0 ? 0 : page);
+    reply.put("RoomInfos", ContainerPayload.arrayOf(records, ROOM_TAG));
+  }
+
+  static List<byte[]> encodeRooms(List<RoomSql.Room> rooms, int frameLimit) {
     List<byte[]> records = new ArrayList<>();
     int length = HEADER_SIZE;
-    for (int id : ids) {
-      byte[] entry = encode(store.room(id));
+    for (RoomSql.Room room : rooms) {
+      byte[] entry = encode(room);
       int entryBytes = ITEM_HEADER_SIZE + entry.length;
-      if (length + entryBytes > FRAME_LIMIT) {
-        continue;
+      if (length + entryBytes > frameLimit) {
+        break;
       }
       length += entryBytes;
       records.add(entry);
     }
-    reply.put("MaxPageCount", pageCount);
-    reply.put("CurrentPageCount", count == 0 ? 0 : page);
-    reply.put("RoomInfos", ContainerPayload.arrayOf(records, ROOM_TAG));
+    return records;
   }
 
   private static byte[] encode(RoomSql.Room room) {

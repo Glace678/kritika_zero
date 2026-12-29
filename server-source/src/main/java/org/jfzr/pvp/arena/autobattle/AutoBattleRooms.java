@@ -71,6 +71,17 @@ public final class AutoBattleRooms {
       P12WaveStateDao dao, int character, Session session, Packet packet, Map<String, Object> reply) {
     try {
       require(character > 0 && session.characterId() == character, "unselected character");
+      if (packet.opcode() == OP_AUTOBATTLE_ROOM_LIST) {
+        Map<String, Object> fields = dao.runRead(connection -> {
+          CommunityIdentity actor = CommunityIdentity.owner(connection, session);
+          require(actor.characterId() == character, "character changed");
+          Map<String, Object> result = new HashMap<>();
+          RoomWire.listReadOnly(connection, new SocialBody(packet), result);
+          return Map.copyOf(result);
+        });
+        reply.putAll(fields);
+        return Map.of();
+      }
       Commit committed = dao.runAtomic(true, connection -> {
         CommunityIdentity actor = CommunityIdentity.owner(connection, session);
         require(actor.characterId() == character, "character changed");
@@ -93,7 +104,6 @@ public final class AutoBattleRooms {
       case OP_AUTOBATTLE_LEAVE -> leave(body, false);
       case KICK -> leave(body, true);
       case OP_AUTOBATTLE_READY -> ready(body);
-      case OP_AUTOBATTLE_ROOM_LIST -> RoomWire.list(store, body, fields);
       case OP_AUTOBATTLE_SELECT_CARD -> {
         requireNoPendingReceipt();
         new CardSelection(store, actor).select(body, fields);
