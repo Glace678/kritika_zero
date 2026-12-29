@@ -366,6 +366,19 @@ public final class Database implements AutoCloseable {
           java.util.Set.of("_parent_table", "_parent_row_id", "id"),
           "CREATE INDEX IF NOT EXISTS idx_track4_sector_parent_id ON"
               + " Sector(_parent_table,_parent_row_id,Id)");
+      ensureCatalogIndex(
+          connection,
+          "Projectile",
+          java.util.Set.of("skillids", "id", "attackpowerrate"),
+          "CREATE INDEX IF NOT EXISTS idx_p22_projectile_skill_rate ON"
+              + " Projectile(SkillIds,Id,AttackPowerRate)"
+              + " WHERE SkillIds IS NOT NULL AND AttackPowerRate IS NOT NULL");
+      ensureCatalogIndex(
+          connection,
+          "Skill",
+          java.util.Set.of("actionlistinfo_startactionid", "skilltype"),
+          "CREATE INDEX IF NOT EXISTS idx_p22_skill_active_start ON"
+              + " Skill(ActionListInfo_StartActionId) WHERE SkillType='ACTIVE'");
       // Both indexes are derived solely from immutable authored fields; no role data is read.
       var questColumns = catalogColumns(connection, "Quest");
       if (questColumns.contains("id")) {
