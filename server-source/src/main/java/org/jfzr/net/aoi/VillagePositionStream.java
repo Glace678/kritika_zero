@@ -435,16 +435,19 @@ public final class VillagePositionStream {
   }
 
   private synchronized boolean acceptMotion(Session sender, float[] pos, StampKind kind, int stamp) {
-    if (kind != StampKind.NONE && stamp < 0) {
-      return false;
-    }
     long now = clock.getAsLong();
     MotionState state = motionStates.get(sender);
     boolean sameCtx = state != null && state.sameContext(sender);
-    if (sameCtx && kind == StampKind.POSITION && stamp < state.lastPositionTimestamp) {
+    if (sameCtx
+        && kind == StampKind.POSITION
+        && state.hasPositionTimestamp
+        && (stamp - state.lastPositionTimestamp) < 0) {
       return false;
     }
-    if (sameCtx && kind == StampKind.ACTION && stamp < state.lastActionClientTime) {
+    if (sameCtx
+        && kind == StampKind.ACTION
+        && state.hasActionClientTime
+        && (stamp - state.lastActionClientTime) < 0) {
       return false;
     }
     float[] prev = sender.scenePosition();
@@ -468,8 +471,10 @@ public final class VillagePositionStream {
     state.lastAcceptedNanos = now;
     if (kind == StampKind.POSITION) {
       state.lastPositionTimestamp = stamp;
+      state.hasPositionTimestamp = true;
     } else if (kind == StampKind.ACTION) {
       state.lastActionClientTime = stamp;
+      state.hasActionClientTime = true;
     }
     return true;
   }

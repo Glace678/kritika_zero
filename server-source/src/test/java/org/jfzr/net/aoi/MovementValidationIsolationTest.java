@@ -171,12 +171,8 @@ public final class MovementValidationIsolationTest {
     Session alice = makeSession(sm, 1, true, "TownA", "S1", 0f, 0f);
     makeSession(sm, 2, true, "TownA", "S1", 10f, 0f);
 
-    Packet negPos = VillagePositionStream.encodePositionSync(alice.playerSerial(), new float[] {1f, 0f, 1f}, -5);
-    check(stream.onMovementUplink(alice, negPos) == 0, "negative 0xA8B2 timestamp rejected");
-    check(Arrays.equals(alice.scenePosition(), new float[] {0f, 0f, 0f}), "pos unchanged after negative ts");
-
     Packet pos100 = VillagePositionStream.encodePositionSync(alice.playerSerial(), new float[] {2f, 0f, 2f}, 100);
-    check(stream.onMovementUplink(alice, pos100) == 1, "positive 0xA8B2 timestamp accepted");
+    check(stream.onMovementUplink(alice, pos100) == 1, "initial 0xA8B2 timestamp accepted");
 
     clock.addAndGet(100_000_000L);
     Packet posEq = VillagePositionStream.encodePositionSync(alice.playerSerial(), new float[] {3f, 0f, 3f}, 100);
@@ -185,10 +181,6 @@ public final class MovementValidationIsolationTest {
     Packet posBack = VillagePositionStream.encodePositionSync(alice.playerSerial(), new float[] {4f, 0f, 4f}, 99);
     check(stream.onMovementUplink(alice, posBack) == 0, "regressing 0xA8B2 timestamp rejected");
     check(Arrays.equals(alice.scenePosition(), new float[] {3f, 0f, 3f}), "pos unchanged after regressing ts");
-
-    Packet negAct = VillagePositionStream.encodeActionSync(
-        alice.playerSerial(), sampleAction(alice.playerSerial(), 4f, 0f, 4f, -1));
-    check(stream.onMovementUplink(alice, negAct) == 0, "negative 0x66DC clientTime rejected");
 
     Packet act50 = VillagePositionStream.encodeActionSync(
         alice.playerSerial(), sampleAction(alice.playerSerial(), 4f, 0f, 4f, 50));
@@ -205,8 +197,71 @@ public final class MovementValidationIsolationTest {
     check(Arrays.equals(alice.scenePosition(), new float[] {5f, 0f, 5f}), "pos unchanged after regressing action ts");
 
     stream.forget(alice);
-    Packet posReset = VillagePositionStream.encodePositionSync(alice.playerSerial(), new float[] {6f, 0f, 6f}, 1);
-    check(stream.onMovementUplink(alice, posReset) == 1, "forget resets MotionState timestamp baseline");
+    Packet posReset = VillagePositionStream.encodePositionSync(
+        alice.playerSerial(), new float[] {6f, 0f, 6f}, 0xFFFF_FFFF);
+    check(stream.onMovementUplink(alice, posReset) == 1, "forget resets MotionState and accepts 0xFFFF_FFFF baseline");
+  }
+
+  private static void testUnsigned32BitTimestampWraparound() {
+    String prevInterval = System.setProperty("jfzr.p14.aoi.fanout.minIntervalMs", "0");
+    try {
+      SessionManager sm = new SessionManager();
+      AtomicLong clock = new AtomicLong(1_000_000_000L);
+      var stream = new VillagePositionStream(sm, (p, pk) -> {}, clock::get, 10.0);
+
+      Session alice = makeSession(sm, 1, true, "TownA", "S1", 0f, 0f);
+      makeSession(sm, 2, true, "TownA", "S1", 10f, 0f);
+
+      int[] highAndWrapStamps = {
+          0x8000_0000,
+          0x8000_0001,
+          0x8000_0010,
+      };
+      float stepX = 1f;
+      for (int stamp : highAndWrapStamps) {
+        clock.addAndGet(100_000_000L);
+        Packet pos = VillagePositionStream.encodePositionSync(alice.playerSerial(), new float[] {stepX, 0f, 0f}, stamp);
+        check(stream.onMovementUplink(alice, pos) == 1, "high-half 0xA8B2 accepted: 0x" + Integer.toHexString(stamp));
+        Packet act = VillagePositionStream.encodeActionSync(
+            alice.playerSerial(), sampleAction(alice.playerSerial(), stepX, 0f, 0.5f, stamp));
+        check(stream.onMovementUplink(alice, act) == 1, "high-half 0x66DC accepted: 0x" + Integer.toHexString(stamp));
+        stepX += 1f;
+      }
+
+      Packet posHighBack = VillagePositionStream.encodePositionSync(
+          alice.playerSerial(), new float[] {stepX, 0f, 0f}, 0x8000_0005);
+      check(stream.onMovementUplink(alice, posHighBack) == 0, "high-half 0xA8B2 regression rejected");
+      Packet actHighBack = VillagePositionStream.encodeActionSync(
+          alice.playerSerial(), sampleAction(alice.playerSerial(), stepX, 0f, 0.5f, 0x8000_0005));
+      check(stream.onMovementUplink(alice, actHighBack) == 0, "high-half 0x66DC regression rejected");
+      check(Arrays.equals(alice.scenePosition(), new float[] {3f, 0f, 0.5f}), "pos unchanged after high-half regression");
+
+      int[] wrapSeq = {0xFFFF_FFFE, 0xFFFF_FFFF, 0x0000_0000, 0x0000_0001, 0x0000_0005};
+      for (int stamp : wrapSeq) {
+        clock.addAndGet(100_000_000L);
+        Packet pos = VillagePositionStream.encodePositionSync(alice.playerSerial(), new float[] {stepX, 0f, 0f}, stamp);
+        check(stream.onMovementUplink(alice, pos) == 1, "wraparound 0xA8B2 accepted: 0x" + Integer.toHexString(stamp));
+        Packet act = VillagePositionStream.encodeActionSync(
+            alice.playerSerial(), sampleAction(alice.playerSerial(), stepX, 0f, 0.5f, stamp));
+        check(stream.onMovementUplink(alice, act) == 1, "wraparound 0x66DC accepted: 0x" + Integer.toHexString(stamp));
+        stepX += 1f;
+      }
+
+      float[] lastAcceptedPos = alice.scenePosition();
+      Packet posWrapBack = VillagePositionStream.encodePositionSync(
+          alice.playerSerial(), new float[] {stepX, 0f, 0f}, 0xFFFF_FFFE);
+      check(stream.onMovementUplink(alice, posWrapBack) == 0, "cross-wrap 0xA8B2 regression rejected");
+      Packet actWrapBack = VillagePositionStream.encodeActionSync(
+          alice.playerSerial(), sampleAction(alice.playerSerial(), stepX, 0f, 0.5f, 0xFFFF_FFFE));
+      check(stream.onMovementUplink(alice, actWrapBack) == 0, "cross-wrap 0x66DC regression rejected");
+      check(Arrays.equals(alice.scenePosition(), lastAcceptedPos), "pos unchanged after cross-wrap regression");
+    } finally {
+      if (prevInterval == null) {
+        System.clearProperty("jfzr.p14.aoi.fanout.minIntervalMs");
+      } else {
+        System.setProperty("jfzr.p14.aoi.fanout.minIntervalMs", prevInterval);
+      }
+    }
   }
 
   private static void assertTruncatedActionRejected(
@@ -300,6 +355,7 @@ public final class MovementValidationIsolationTest {
     testIdentityFrameGuard();
     testCoordinateBoundsAndTeleportRejection();
     testTimestampMonotonicity();
+    testUnsigned32BitTimestampWraparound();
     testTruncatedActionSyncPayloads();
     testLegitimateMovementSprintAndServerTeleport();
     System.out.println("PASS: MovementValidationIsolationTest");
