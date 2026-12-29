@@ -17,6 +17,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.feature.WriteTxn;
 
 public final class WorldBossService {
@@ -485,6 +486,8 @@ public final class WorldBossService {
       RewardClaimResult res = WorldBossRewards.claimTx(conn, instanceId, characterId, catalog, now);
       tx.commit();
       return res;
+    } catch (RewardInventory.Full full) {
+      return new RewardClaimResult(false, false, "inventory_full", 0, 0, 0, List.of());
     }
   }
 }

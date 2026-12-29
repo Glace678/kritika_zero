@@ -75,7 +75,23 @@ public final class PhaseEWorldBossEndgameRegression {
     try (Connection conn = db.open(); Statement st = conn.createStatement()) {
       st.execute("CREATE TABLE IF NOT EXISTS account (id INTEGER PRIMARY KEY, login TEXT UNIQUE NOT NULL, banned INTEGER NOT NULL DEFAULT 0)");
       st.execute("CREATE TABLE IF NOT EXISTS game_character (id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL, name TEXT UNIQUE NOT NULL, level INTEGER NOT NULL DEFAULT 60, gold INTEGER NOT NULL DEFAULT 10000, delete_at TEXT)");
-      st.execute("CREATE TABLE IF NOT EXISTS character_inventory (id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL, item_id TEXT NOT NULL, stack_count INTEGER NOT NULL DEFAULT 1)");
+      st.execute("CREATE TABLE IF NOT EXISTS character_inventory ("
+          + "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL,"
+          + " slot_key INTEGER NOT NULL DEFAULT 0, slot_index INTEGER NOT NULL DEFAULT 0,"
+          + " item_serial INTEGER NOT NULL DEFAULT 0, item_serial_hi INTEGER NOT NULL DEFAULT 0,"
+          + " item_id TEXT NOT NULL, item_row_id INTEGER NOT NULL DEFAULT 0,"
+          + " grade TEXT DEFAULT 'LOW', durability REAL NOT NULL DEFAULT 0,"
+          + " stack_count INTEGER NOT NULL DEFAULT 1, equipped INTEGER NOT NULL DEFAULT 0,"
+          + " tab INTEGER NOT NULL DEFAULT 0, option_choice TEXT)");
+      st.execute("CREATE TABLE IF NOT EXISTS character_inventory_expansion ("
+          + "character_id INTEGER PRIMARY KEY, paid_expand_level INTEGER NOT NULL DEFAULT 0)");
+      st.execute("CREATE TABLE IF NOT EXISTS InventoryExtendLevelInfo ("
+          + "ExpandLevel INTEGER, SlotSize INTEGER, CashInventoryNumber INTEGER, src_file TEXT)");
+      st.execute("INSERT INTO InventoryExtendLevelInfo VALUES (1, 32, 0, 'GeneralInfo_CN.xml')");
+      st.execute("CREATE TABLE IF NOT EXISTS inventory_tab_map (code TEXT, tab_value INTEGER, scope TEXT)");
+      st.execute("INSERT INTO inventory_tab_map VALUES ('CONSUME_TAB', 1, 'ROLE'), ('MATERIAL_TAB', 3, 'ROLE')");
+      st.execute("CREATE TABLE IF NOT EXISTS ItemInfo (row_id INTEGER PRIMARY KEY, Id TEXT, InventoryTab TEXT,"
+          + " MaxStackCount INTEGER, MaxPossessionLimit INTEGER, Grade TEXT, EquipInfo_MaxDurability REAL)");
       st.execute("CREATE TABLE IF NOT EXISTS p4_account_collection (account_id INTEGER NOT NULL, category TEXT NOT NULL, collection_id TEXT NOT NULL, PRIMARY KEY(account_id,category,collection_id))");
       st.execute("CREATE TABLE IF NOT EXISTS account_login_card (account_id INTEGER NOT NULL, card_id TEXT NOT NULL, count INTEGER NOT NULL DEFAULT 0, level INTEGER NOT NULL DEFAULT 0, win_count INTEGER NOT NULL DEFAULT 0, draw_count INTEGER NOT NULL DEFAULT 0, lose_count INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(account_id,card_id))");
       st.execute("CREATE TABLE IF NOT EXISTS account_login_redraw_card (account_id INTEGER NOT NULL, oid_card INTEGER NOT NULL, card_hash INTEGER NOT NULL, expiration_time TEXT, redraw_count INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(account_id,oid_card))");

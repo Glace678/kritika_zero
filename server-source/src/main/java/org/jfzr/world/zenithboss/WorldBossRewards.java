@@ -10,26 +10,22 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.sql.Statement;
 import java.time.Instant;
 import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
-import java.util.Set;
-import org.jfzr.util.InventoryTabIndex;
+import org.jfzr.data.dao.RewardInventory;
 
 final class WorldBossRewards {
   private static final int DEFAULT_FINISH_POINTS = 500;
   private static final int DEFAULT_BASE_POINTS = 100;
-  private static final int INVENTORY_TAB = InventoryTabIndex.of("CONSUME_TAB");
 
   private WorldBossRewards() {}
 
   static WorldBossService.RewardClaimResult claimTx(Connection conn, long instanceId,
-      long characterId, WorldBossCatalog catalog, Instant now) throws SQLException {
+      long characterId, WorldBossCatalog catalog, Instant now)
+      throws SQLException, RewardInventory.Full {
     Optional<WorldBossService.BossInstance> opt = WorldBossService.findById(conn, instanceId);
     if (opt.isEmpty()) {
       return empty("not_found", false);
@@ -146,10 +142,6 @@ final class WorldBossRewards {
     if (tier != null) {
       addTierItems(out, catalog, tier, rank, isFinisher, playerDamage, maxHp, totalContributors);
     }
-    if (out.isEmpty()) {
-      out.add(new WorldBossCatalog.Item(
-          "WB_Reward_Token", Math.max(1, 10 - Math.min(rank, 9)) + (isFinisher ? 5 : 0)));
-    }
     return List.copyOf(out);
   }
 
@@ -216,97 +208,18 @@ final class WorldBossRewards {
   }
 
   private static void grantInventoryItems(
-      Connection conn, long characterId, List<WorldBossCatalog.Item> items) throws SQLException {
-    Set<String> cols = inventoryColumns(conn);
-    if (cols.isEmpty()
-        || !cols.contains("character_id")
-        || !cols.contains("item_id")
-        || !cols.contains("stack_count")) {
-      return;
-    }
-    boolean full =
-        cols.contains("slot_key")
-            && cols.contains("slot_index")
-            && cols.contains("item_serial")
-            && cols.contains("tab");
+      Connection conn, long characterId, List<WorldBossCatalog.Item> items)
+      throws SQLException, RewardInventory.Full {
     for (WorldBossCatalog.Item item : items) {
       if (item.id() == null || item.id().isBlank() || item.quantity() <= 0) {
         continue;
       }
-      grantInventoryItem(conn, characterId, item.id(), item.quantity(), full);
-    }
-  }
-
-  private static void grantInventoryItem(
-      Connection conn, long characterId, String itemId, int count, boolean full)
-      throws SQLException {
-    if (!full) {
-      String sql = "INSERT INTO character_inventory(character_id,item_id,stack_count) VALUES(?,?,?)";
-      try (PreparedStatement ps = conn.prepareStatement(sql)) {
-        ps.setLong(1, characterId);
-        ps.setString(2, itemId);
-        ps.setInt(3, count);
-        ps.executeUpdate();
-      }
-      return;
-    }
-    String stackSql =
-        "UPDATE character_inventory SET stack_count=stack_count+? "
-            + "WHERE rowid=(SELECT rowid FROM character_inventory "
-            + "WHERE character_id=? AND item_id=? AND tab=? AND equipped=0 "
-            + "ORDER BY slot_index ASC LIMIT 1)";
-    try (PreparedStatement ps = conn.prepareStatement(stackSql)) {
-      ps.setInt(1, count);
-      ps.setLong(2, characterId);
-      ps.setString(3, itemId);
-      ps.setInt(4, INVENTORY_TAB);
-      if (ps.executeUpdate() > 0) {
-        return;
-      }
-    }
-    int nextSlot = (int) scalarLong(
-        conn,
-        "SELECT coalesce(max(slot_index),-1)+1 FROM character_inventory WHERE character_id=? AND tab=?",
-        characterId,
-        INVENTORY_TAB);
-    long serial = Math.max(
-        1L, scalarLong(conn, "SELECT coalesce(max(item_serial),0)+1 FROM character_inventory"));
-    int slotKey = 0x5362 + (INVENTORY_TAB * 64) + nextSlot;
-    String insertSql =
-        "INSERT INTO character_inventory"
-            + "(character_id,slot_key,slot_index,item_serial,item_id,grade,stack_count,equipped,tab)"
-            + " VALUES(?,?,?,?,?,?,?,0,?)";
-    try (PreparedStatement ps = conn.prepareStatement(insertSql)) {
-      ps.setLong(1, characterId);
-      ps.setInt(2, slotKey);
-      ps.setInt(3, nextSlot);
-      ps.setLong(4, serial);
-      ps.setString(5, itemId);
-      ps.setString(6, "HIGH");
-      ps.setInt(7, count);
-      ps.setInt(8, INVENTORY_TAB);
-      ps.executeUpdate();
-    }
-  }
-
-  private static Set<String> inventoryColumns(Connection conn) throws SQLException {
-    Set<String> cols = new HashSet<>();
-    try (Statement st = conn.createStatement();
-        ResultSet rs = st.executeQuery("PRAGMA table_info('character_inventory')")) {
-      while (rs.next()) {
-        cols.add(rs.getString("name").toLowerCase(Locale.ROOT));
-      }
-    }
-    return cols;
-  }
-
-  private static long scalarLong(Connection conn, String sql, Object... args) throws SQLException {
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      for (int i = 0; i < args.length; i++) {
-        ps.setObject(i + 1, args[i]);
-      }
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() ? rs.getLong(1) : 0L;
+      try {
+        RewardInventory.give(conn, characterId, item.id(), item.quantity());
+      } catch (RewardInventory.Full | SQLException | RuntimeException failure) {
+        throw failure;
+      } catch (Exception failure) {
+        throw new SQLException("World boss reward inventory grant failed", failure);
       }
     }
   }
