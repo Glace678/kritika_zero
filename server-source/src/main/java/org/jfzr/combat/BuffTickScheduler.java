@@ -49,8 +49,12 @@ public final class BuffTickScheduler implements AutoCloseable {
       boolean refreshOnStack,
       boolean global) {
     public BuffSpec {
-      if (!Double.isFinite(dotPerStack) || !Double.isFinite(hotPerStack)) {
-        throw new IllegalArgumentException("dotPerStack and hotPerStack must be finite");
+      if (!Double.isFinite(dotPerStack) || !Double.isFinite(hotPerStack)
+          || dotPerStack < 0.0 || hotPerStack < 0.0) {
+        throw new IllegalArgumentException("dotPerStack and hotPerStack must be finite and >= 0");
+      }
+      if (durationMs < 0L || tickIntervalMs < 0L) {
+        throw new IllegalArgumentException("durationMs and tickIntervalMs must be >= 0");
       }
       statDeltas = statDeltas == null ? Map.of() : Map.copyOf(statDeltas);
       for (double delta : statDeltas.values()) {
@@ -119,6 +123,11 @@ public final class BuffTickScheduler implements AutoCloseable {
   private record ActorHp(double hp, double maxHp) {}
 
   private record FloorKey(int ownerSerial, int floorSerial) {}
+
+  private record PendingActorDispatch(
+      int actorSerial,
+      List<TickEffect> effects,
+      List<P12ConditionalS2cCodec.BuffDurationEntry> wireUpdates) {}
 
   private final long tickIntervalMs;
   private final Consumer<Packet> packetEmitter;
@@ -205,101 +214,127 @@ public final class BuffTickScheduler implements AutoCloseable {
     return entry == null ? -1.0 : entry.hp();
   }
 
-  public synchronized BuffSnapshot applyBuff(
+  public BuffSnapshot applyBuff(
       int actorSerial, int casterSerial, BuffSpec spec, long nowMs) {
     if (spec == null || spec.buffId() == null || spec.buffId().isBlank()) {
       throw new IllegalArgumentException("BuffSpec and buffId must not be null or blank");
     }
-    observeNow(nowMs);
-    Map<Integer, ActiveBuff> map =
-        actorBuffs.computeIfAbsent(actorSerial, ignored -> new LinkedHashMap<>());
-    ActiveBuff existing = findById(map, spec.buffId());
-    ActiveBuff target;
-    if (existing != null) {
-      existing.stacks = Math.min(existing.spec.maxStacks(), existing.stacks + 1);
-      if (existing.spec.refreshOnStack() && spec.durationMs() > 0L) {
-        existing.endTimeMs = saturatingAdd(nowMs, spec.durationMs());
+    P12ConditionalS2cCodec.BuffDurationEntry wireEntry;
+    BuffSnapshot snapshot;
+    synchronized (this) {
+      observeNow(nowMs);
+      Map<Integer, ActiveBuff> map =
+          actorBuffs.computeIfAbsent(actorSerial, ignored -> new LinkedHashMap<>());
+      ActiveBuff existing = findById(map, spec.buffId());
+      if (existing != null && nowMs >= existing.endTimeMs) {
+        map.remove(existing.buffSerial);
+        existing = null;
       }
-      target = existing;
-    } else {
-      int serial = nextBuffSerial.getAndIncrement();
-      target = new ActiveBuff(actorSerial, serial, casterSerial, spec, nowMs);
-      map.put(serial, target);
+      ActiveBuff target;
+      if (existing != null) {
+        if (existing.stacks < existing.spec.maxStacks()) {
+          existing.stacks++;
+        }
+        if (existing.spec.refreshOnStack() && spec.durationMs() > 0L) {
+          existing.endTimeMs = saturatingAdd(nowMs, spec.durationMs());
+        }
+        target = existing;
+      } else {
+        int serial = nextBuffSerial.getAndIncrement();
+        target = new ActiveBuff(actorSerial, serial, casterSerial, spec, nowMs);
+        map.put(serial, target);
+      }
+      wireEntry = target.wireEntry(nowMs, false);
+      snapshot = target.snapshot(nowMs);
     }
-    emitBuffChanges(actorSerial, List.of(target.wireEntry(nowMs, false)));
-    return target.snapshot(nowMs);
+    emitBuffChanges(actorSerial, List.of(wireEntry));
+    return snapshot;
   }
 
-  public synchronized int detachAll(int actorSerial, boolean includeGlobal, long nowMs) {
+  public int detachAll(int actorSerial, boolean includeGlobal, long nowMs) {
     return detachMatching(actorSerial, buff -> includeGlobal || !buff.spec.global(), nowMs);
   }
 
-  public synchronized int detachById(int actorSerial, String buffId, int count, long nowMs) {
-    observeNow(nowMs);
-    if (buffId == null || buffId.isBlank() || count <= 0) {
-      return 0;
+  public int detachById(int actorSerial, String buffId, int count, long nowMs) {
+    int removedStacks;
+    P12ConditionalS2cCodec.BuffDurationEntry wireEntry;
+    synchronized (this) {
+      observeNow(nowMs);
+      if (buffId == null || buffId.isBlank() || count <= 0) {
+        return 0;
+      }
+      Map<Integer, ActiveBuff> map = actorBuffs.get(actorSerial);
+      if (map == null) {
+        return 0;
+      }
+      ActiveBuff buff = findById(map, buffId);
+      if (buff == null) {
+        return 0;
+      }
+      removedStacks = Math.min(buff.stacks, count);
+      buff.stacks -= removedStacks;
+      if (buff.stacks <= 0) {
+        map.remove(buff.buffSerial);
+        pruneEmptyActor(actorSerial, map);
+        wireEntry = buff.wireEntry(nowMs, true);
+      } else {
+        wireEntry = buff.wireEntry(nowMs, false);
+      }
     }
-    Map<Integer, ActiveBuff> map = actorBuffs.get(actorSerial);
-    if (map == null) {
-      return 0;
-    }
-    ActiveBuff buff = findById(map, buffId);
-    if (buff == null) {
-      return 0;
-    }
-    int removedStacks = Math.min(buff.stacks, count);
-    buff.stacks -= removedStacks;
-    if (buff.stacks <= 0) {
-      map.remove(buff.buffSerial);
-      pruneEmptyActor(actorSerial, map);
-      emitBuffChanges(actorSerial, List.of(buff.wireEntry(nowMs, true)));
-    } else {
-      emitBuffChanges(actorSerial, List.of(buff.wireEntry(nowMs, false)));
-    }
+    emitBuffChanges(actorSerial, List.of(wireEntry));
     return removedStacks;
   }
 
-  public synchronized boolean detachBySerial(int actorSerial, int buffSerial, long nowMs) {
-    observeNow(nowMs);
-    Map<Integer, ActiveBuff> map = actorBuffs.get(actorSerial);
-    if (map == null) {
-      return false;
+  public boolean detachBySerial(int actorSerial, int buffSerial, long nowMs) {
+    P12ConditionalS2cCodec.BuffDurationEntry wireEntry;
+    synchronized (this) {
+      observeNow(nowMs);
+      Map<Integer, ActiveBuff> map = actorBuffs.get(actorSerial);
+      if (map == null) {
+        return false;
+      }
+      ActiveBuff removed = map.remove(buffSerial);
+      if (removed == null) {
+        return false;
+      }
+      pruneEmptyActor(actorSerial, map);
+      wireEntry = removed.wireEntry(nowMs, true);
     }
-    ActiveBuff removed = map.remove(buffSerial);
-    if (removed == null) {
-      return false;
-    }
-    pruneEmptyActor(actorSerial, map);
-    emitBuffChanges(actorSerial, List.of(removed.wireEntry(nowMs, true)));
+    emitBuffChanges(actorSerial, List.of(wireEntry));
     return true;
   }
 
-  public synchronized int detachByCategory(int actorSerial, String category, long nowMs) {
+  public int detachByCategory(int actorSerial, String category, long nowMs) {
     if (category == null || category.isBlank()) {
-      observeNow(nowMs);
+      synchronized (this) {
+        observeNow(nowMs);
+      }
       return 0;
     }
     return detachMatching(actorSerial, buff -> category.equalsIgnoreCase(buff.spec.category()), nowMs);
   }
 
   private int detachMatching(int actorSerial, Predicate<ActiveBuff> matcher, long nowMs) {
-    observeNow(nowMs);
-    Map<Integer, ActiveBuff> map = actorBuffs.get(actorSerial);
-    if (map == null || map.isEmpty()) {
-      pruneEmptyActor(actorSerial, map);
-      return 0;
-    }
-    List<P12ConditionalS2cCodec.BuffDurationEntry> changes = new ArrayList<>();
-    var it = map.values().iterator();
-    while (it.hasNext()) {
-      ActiveBuff buff = it.next();
-      if (!matcher.test(buff)) {
-        continue;
+    List<P12ConditionalS2cCodec.BuffDurationEntry> changes;
+    synchronized (this) {
+      observeNow(nowMs);
+      Map<Integer, ActiveBuff> map = actorBuffs.get(actorSerial);
+      if (map == null || map.isEmpty()) {
+        pruneEmptyActor(actorSerial, map);
+        return 0;
       }
-      changes.add(buff.wireEntry(nowMs, true));
-      it.remove();
+      changes = new ArrayList<>();
+      var it = map.values().iterator();
+      while (it.hasNext()) {
+        ActiveBuff buff = it.next();
+        if (!matcher.test(buff)) {
+          continue;
+        }
+        changes.add(buff.wireEntry(nowMs, true));
+        it.remove();
+      }
+      pruneEmptyActor(actorSerial, map);
     }
-    pruneEmptyActor(actorSerial, map);
     if (!changes.isEmpty()) {
       emitBuffChanges(actorSerial, changes);
     }
@@ -402,22 +437,43 @@ public final class BuffTickScheduler implements AutoCloseable {
         continue;
       }
       int stacks = buff.stacks;
-      buff.spec.statDeltas().forEach((k, v) -> totals.merge(k, v * stacks, Double::sum));
+      for (Map.Entry<String, Double> stat : buff.spec.statDeltas().entrySet()) {
+        double raw = stat.getValue() * stacks;
+        if (Double.isNaN(raw)) {
+          continue;
+        }
+        totals.merge(stat.getKey(), clampFinite(raw), BuffTickScheduler::saturatingDoubleAdd);
+      }
     }
     return Map.copyOf(totals);
   }
 
-  public synchronized List<TickEffect> tickOnce(long nowMs) {
-    observeNow(nowMs);
-    pruneExpiredFloors(nowMs);
+  public List<TickEffect> tickOnce(long nowMs) {
     List<TickEffect> effects = new ArrayList<>();
-    for (Map.Entry<Integer, Map<Integer, ActiveBuff>> entry : actorBuffs.entrySet()) {
-      tickActor(entry.getKey(), entry.getValue(), nowMs, effects);
+    List<PendingActorDispatch> dispatches = new ArrayList<>();
+    synchronized (this) {
+      observeNow(nowMs);
+      pruneExpiredFloors(nowMs);
+      for (Map.Entry<Integer, Map<Integer, ActiveBuff>> entry : actorBuffs.entrySet()) {
+        PendingActorDispatch dispatch =
+            tickActor(entry.getKey(), entry.getValue(), nowMs, effects);
+        if (dispatch != null) {
+          dispatches.add(dispatch);
+        }
+      }
+    }
+    for (PendingActorDispatch dispatch : dispatches) {
+      for (TickEffect effect : dispatch.effects()) {
+        notifyHpDelta(effect);
+      }
+      if (!dispatch.wireUpdates().isEmpty()) {
+        emitBuffChanges(dispatch.actorSerial(), dispatch.wireUpdates());
+      }
     }
     return List.copyOf(effects);
   }
 
-  private void tickActor(
+  private PendingActorDispatch tickActor(
       int actorSerial, Map<Integer, ActiveBuff> map, long nowMs, List<TickEffect> effects) {
     List<P12ConditionalS2cCodec.BuffDurationEntry> wireUpdates = new ArrayList<>();
     List<TickEffect> actorEffects = new ArrayList<>();
@@ -443,12 +499,10 @@ public final class BuffTickScheduler implements AutoCloseable {
       }
     }
     pruneEmptyActor(actorSerial, map);
-    for (TickEffect effect : actorEffects) {
-      notifyHpDelta(effect);
+    if (actorEffects.isEmpty() && wireUpdates.isEmpty()) {
+      return null;
     }
-    if (!wireUpdates.isEmpty()) {
-      emitBuffChanges(actorSerial, wireUpdates);
-    }
+    return new PendingActorDispatch(actorSerial, actorEffects, wireUpdates);
   }
 
   private double effectivePeriodicDelta(int actorSerial, ActiveBuff buff, long nowMs) {
@@ -464,7 +518,11 @@ public final class BuffTickScheduler implements AutoCloseable {
       return 0.0;
     }
     buff.nextTickMs = saturatingAdd(nowMs, buff.spec.tickIntervalMs());
-    return (buff.spec.hotPerStack() - buff.spec.dotPerStack()) * buff.stacks;
+    double raw = (buff.spec.hotPerStack() - buff.spec.dotPerStack()) * buff.stacks;
+    if (Double.isNaN(raw)) {
+      return 0.0;
+    }
+    return clampFinite(raw);
   }
 
   private double applyActorHpDelta(int actorSerial, double delta) {
@@ -559,6 +617,37 @@ public final class BuffTickScheduler implements AutoCloseable {
       return Math.max(lastObservedNowMs, System.currentTimeMillis());
     }
     return lastObservedNowMs;
+  }
+
+  private long clampFloorEndTime(long endTimeMs) {
+    long baseMs;
+    if (endTimeMs >= WALL_CLOCK_THRESHOLD_MS) {
+      baseMs = System.currentTimeMillis();
+    } else if (lastObservedNowMs >= 0L && lastObservedNowMs < WALL_CLOCK_THRESHOLD_MS) {
+      baseMs = lastObservedNowMs;
+    } else {
+      baseMs = 0L;
+    }
+    long maxEndTimeMs = saturatingAdd(baseMs, MAX_FLOOR_DURATION_MS);
+    return Math.min(endTimeMs, maxEndTimeMs);
+  }
+
+  private static double clampFinite(double value) {
+    if (Double.isFinite(value)) {
+      return value;
+    }
+    if (value > 0.0) {
+      return Double.MAX_VALUE;
+    }
+    return -Double.MAX_VALUE;
+  }
+
+  private static double saturatingDoubleAdd(double left, double right) {
+    double sum = left + right;
+    if (Double.isNaN(sum)) {
+      return left;
+    }
+    return clampFinite(sum);
   }
 
   private static long saturatingAdd(long base, long delta) {

@@ -563,7 +563,7 @@ public final class PhaseCCombatAiRegression {
     }
   }
 
-  private static void verifyBuffTickSchedulerHardening() {
+  private static void verifyBuffTickSchedulerHardening() throws Exception {
     checkThrowsIae(() -> new BuffTickScheduler.BuffSpec(
         "Bad_NaN_Dot", "DOT", 1, 1, 1000L, 500L, Double.NaN, 0.0, Map.of(), false, false), "NaN dotPerStack");
     checkThrowsIae(() -> new BuffTickScheduler.BuffSpec(
@@ -621,6 +621,119 @@ public final class PhaseCCombatAiRegression {
       check(buffs.actorHp(604) == -1.0 && buffs.activeFloors(100L).isEmpty(),
           "removeActor clears buffs, HP, and owned floors");
     }
+    verifyBuffSpecAndStateHardening();
+    verifyBuffLockFreeCallbacksAndFloors();
+  }
+
+  private static void verifyBuffSpecAndStateHardening() throws Exception {
+    checkThrowsIae(() -> new BuffTickScheduler.BuffSpec(
+        "Bad_Neg_Dot", "DOT", 1, 1, 1000L, 500L, -10.0, 0.0, Map.of(), false, false), "negative dotPerStack");
+    checkThrowsIae(() -> new BuffTickScheduler.BuffSpec(
+        "Bad_Neg_Hot", "HOT", 1, 1, 1000L, 500L, 0.0, -5.0, Map.of(), false, false), "negative hotPerStack");
+    checkThrowsIae(() -> new BuffTickScheduler.BuffSpec(
+        "Bad_Neg_Dur", "STAT", 1, 1, -1L, 0L, 0.0, 0.0, Map.of(), false, false), "negative durationMs");
+    checkThrowsIae(() -> new BuffTickScheduler.BuffSpec(
+        "Bad_Neg_Tick", "STAT", 1, 1, 1000L, -1L, 0.0, 0.0, Map.of(), false, false), "negative tickIntervalMs");
+
+    try (BuffTickScheduler buffs = new BuffTickScheduler(50L, null, null)) {
+      BuffTickScheduler.BuffSpec noRefresh = new BuffTickScheduler.BuffSpec(
+          "NoRefresh_Buff", "STAT", 1, 3, 500L, 0L, 0.0, 0.0, Map.of("Atk", 10.0), false, false);
+      buffs.applyBuff(610, 1, noRefresh, 0L);
+      BuffTickScheduler.BuffSnapshot reappliedNoRefresh = buffs.applyBuff(610, 1, noRefresh, 600L);
+      buffs.tickOnce(700L);
+      List<BuffTickScheduler.BuffSnapshot> aliveNoRefresh = buffs.activeBuffs(610, 700L);
+      check(reappliedNoRefresh.stacks() == 1 && aliveNoRefresh.size() == 1
+          && aliveNoRefresh.get(0).stacks() == 1,
+          "expired non-refresh buff reapplied before tick survives with 1 stack");
+
+      BuffTickScheduler.BuffSpec refreshable = new BuffTickScheduler.BuffSpec(
+          "Refresh_Buff", "DOT", 1, 5, 500L, 200L, 10.0, 0.0, Map.of(), true, false);
+      buffs.applyBuff(611, 1, refreshable, 0L);
+      buffs.applyBuff(611, 1, refreshable, 100L);
+      BuffTickScheduler.BuffSnapshot reappliedRefresh = buffs.applyBuff(611, 1, refreshable, 700L);
+      check(reappliedRefresh.stacks() == 1,
+          "expired refreshable buff resets to 1 stack instead of resurrecting old stacks");
+
+      BuffTickScheduler.BuffSpec maxStackSpec = new BuffTickScheduler.BuffSpec(
+          "MaxStack_Buff", "STAT", 1, Integer.MAX_VALUE, 5000L, 0L, 0.0, 0.0, Map.of(), false, false);
+      buffs.applyBuff(612, 1, maxStackSpec, 0L);
+      setActiveBuffStacksForTest(buffs, 612, Integer.MAX_VALUE);
+      BuffTickScheduler.BuffSnapshot atCap = buffs.applyBuff(612, 1, maxStackSpec, 100L);
+      check(atCap.stacks() == Integer.MAX_VALUE && atCap.stacks() > 0,
+          "maxStacks Integer.MAX_VALUE saturates without signed overflow");
+
+      BuffTickScheduler.BuffSpec hugeStat = new BuffTickScheduler.BuffSpec(
+          "HugeStat_Buff", "STAT", 1, 3, 5000L, 0L, 0.0, 0.0,
+          Map.of("Atk", Double.MAX_VALUE * 0.75), false, false);
+      buffs.applyBuff(613, 1, hugeStat, 0L);
+      buffs.applyBuff(613, 1, hugeStat, 10L);
+      Map<String, Double> hugeDeltas = buffs.activeStatDeltas(613, 20L);
+      check(!hugeDeltas.isEmpty() && hugeDeltas.values().stream().allMatch(Double::isFinite),
+          "activeStatDeltas clamps overflow to finite values without Infinity or NaN");
+    }
+  }
+
+  private static void verifyBuffLockFreeCallbacksAndFloors() {
+    var emitterLockFree = new java.util.concurrent.atomic.AtomicBoolean(true);
+    var listenerLockFree = new java.util.concurrent.atomic.AtomicBoolean(true);
+    var emitterCount = new java.util.concurrent.atomic.AtomicInteger(0);
+    var listenerCount = new java.util.concurrent.atomic.AtomicInteger(0);
+    var schedulerRef = new java.util.concurrent.atomic.AtomicReference<BuffTickScheduler>();
+    try (BuffTickScheduler buffs = new BuffTickScheduler(
+        50L,
+        packet -> {
+          BuffTickScheduler s = schedulerRef.get();
+          if (s != null) {
+            if (Thread.holdsLock(s)) {
+              emitterLockFree.set(false);
+            }
+            s.activeBuffs(620, 500L);
+            emitterCount.incrementAndGet();
+          }
+        },
+        effect -> {
+          BuffTickScheduler s = schedulerRef.get();
+          if (s != null) {
+            if (Thread.holdsLock(s)) {
+              listenerLockFree.set(false);
+            }
+            s.activeBuffs(effect.actorSerial(), 500L);
+            listenerCount.incrementAndGet();
+          }
+        })) {
+      schedulerRef.set(buffs);
+      buffs.setActorHp(620, 500.0, 1000.0);
+      BuffTickScheduler.BuffSpec dot = new BuffTickScheduler.BuffSpec(
+          "LockFree_Dot", "DOT", 1, 2, 1000L, 200L, 10.0, 0.0, Map.of(), true, false);
+      BuffTickScheduler.BuffSnapshot applied = buffs.applyBuff(620, 1, dot, 0L);
+      buffs.tickOnce(250L);
+      buffs.detachBySerial(620, applied.buffSerial(), 300L);
+      buffs.applyBuff(620, 1, dot, 310L);
+      buffs.detachById(620, "LockFree_Dot", 1, 320L);
+      buffs.applyBuff(620, 1, dot, 330L);
+      buffs.detachAll(620, true, 340L);
+      check(emitterCount.get() >= 6 && listenerCount.get() >= 1
+          && emitterLockFree.get() && listenerLockFree.get(),
+          "packetEmitter and hpDeltaListener execute without holding BuffTickScheduler lock");
+
+      buffs.addFloor(new BuffTickScheduler.FloorEffect(
+          621, 1, "F_Perm", 0, 0, 0, 0, 0, 1, Long.MAX_VALUE, true));
+      List<BuffTickScheduler.FloorEffect> permFloors = buffs.activeFloors(100L);
+      check(permFloors.size() == 1 && permFloors.get(0).endTimeMs() < Long.MAX_VALUE,
+          "Long.MAX_VALUE floor endTimeMs is clamped to bounded duration");
+    }
+  }
+
+  private static void setActiveBuffStacksForTest(
+      BuffTickScheduler buffs, int actorSerial, int stacks) throws Exception {
+    java.lang.reflect.Field actorBuffsField = BuffTickScheduler.class.getDeclaredField("actorBuffs");
+    actorBuffsField.setAccessible(true);
+    Map<?, ?> actorBuffs = (Map<?, ?>) actorBuffsField.get(buffs);
+    Map<?, ?> perActor = (Map<?, ?>) actorBuffs.get(actorSerial);
+    Object activeBuff = perActor.values().iterator().next();
+    java.lang.reflect.Field stacksField = activeBuff.getClass().getDeclaredField("stacks");
+    stacksField.setAccessible(true);
+    stacksField.setInt(activeBuff, stacks);
   }
 
   private static void checkThrowsIae(Runnable action, String label) {
