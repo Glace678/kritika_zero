@@ -13,6 +13,10 @@ public final class NpcSourceMigrationRegression {
   private NpcSourceMigrationRegression() {}
 
   public static void main(String[] args) throws Exception {
+    if (args.length == 2 && args[0].equals("--cold-vital-fault")) {
+      coldVitalFault(Files.createTempDirectory("npc-cold-vital-proof-"), args[1]);
+      return;
+    }
     if (args.length == 2 && args[0].equals("--cold-loot-fault")) {
       coldLootFault(Files.createTempDirectory("npc-cold-loot-proof-"), args[1]);
       return;
@@ -87,6 +91,73 @@ public final class NpcSourceMigrationRegression {
     }
     checkExperienceRestore(temp);
     System.out.println("PASS NPC source ownership, missing derived-table recovery and marked replay");
+  }
+
+  private static void seedColdVital(Path root, Statement sql) throws Exception {
+    write(root, "Common/Script/Formula/NpcStatus.lua",
+        "NpcStatus[\"MaxHp\"][1].Basis=100; NpcStatus[\"MaxHp\"][2].Basis=200;"
+            + " NpcStatus[\"MaxHp\"][\"NORMAL\"]=1;");
+    write(root, "Common/Script/Formula/UpdateStatus.lua", "actor:SetMaxHp(stat * 0.5)");
+    write(root, "Common/Database/a.xml", definitions("12", false));
+    write(root, "Common/Database/b.xml", definitions("91", true));
+    seed(sql);
+    for (String ddl : new String[]{
+        "CREATE TABLE npc_vital_import(source TEXT PRIMARY KEY)",
+        "CREATE TABLE npc_vital_level(level INTEGER,kind TEXT,value REAL,PRIMARY KEY(level,kind))",
+        "CREATE TABLE npc_vital_class(class_type TEXT PRIMARY KEY,rate REAL)",
+        "CREATE TABLE npc_vital_default(npc_id TEXT PRIMARY KEY,hit_counter REAL,absolute_hp REAL,hp_rate REAL,little_hp INTEGER,source TEXT)",
+        "CREATE TABLE npc_vital_race(race_id TEXT PRIMARY KEY,hp_rate REAL)",
+        "CREATE TABLE npc_vital_policy(key TEXT PRIMARY KEY,value REAL)"
+    }) {
+      sql.execute(ddl);
+    }
+    sql.execute("INSERT INTO npc_vital_level VALUES(1,'Basis',75)");
+  }
+
+  private static void coldVitalFault(Path root, String fault) throws Exception {
+    try (var database = new Database(root.resolve("vital.sqlite").toString());
+        var connection = database.open(); var sql = connection.createStatement()) {
+      seedColdVital(root, sql);
+      String table = switch (fault) {
+        case "level" -> "npc_vital_level";
+        case "class" -> "npc_vital_class";
+        case "default" -> "npc_vital_default";
+        case "race" -> "npc_vital_race";
+        case "policy" -> "npc_vital_policy";
+        case "marker" -> "npc_vital_import";
+        default -> throw new IllegalArgumentException(fault);
+      };
+      sql.execute("CREATE TRIGGER vital_fixture BEFORE INSERT ON " + table
+          + (fault.equals("level") ? " WHEN NEW.level=2" : "")
+          + " BEGIN SELECT RAISE(IGNORE); END");
+      try {
+        NpcVitalMigration.apply(database, root.toString());
+        throw new AssertionError("Missing cold vital write reported success: " + fault);
+      } catch (IllegalStateException expected) {
+        requireRetirement(expected.getCause() instanceof java.sql.SQLException, expected.toString());
+      }
+      for (String name : new String[]{"npc_vital_import", "npc_vital_class",
+          "npc_vital_default", "npc_vital_race", "npc_vital_policy"}) {
+        expect(sql, "SELECT count(*) FROM " + name, "0");
+      }
+      expect(sql, "SELECT count(*) FROM npc_vital_level", "1");
+      expect(sql, "SELECT value FROM npc_vital_level WHERE level=1", "75.0");
+      sql.execute("DROP TRIGGER vital_fixture");
+      verifyColdVitalRetry(database, root, sql);
+      System.out.println("PASS ordinary cold vital abort preserves local data and exact retry: " + fault);
+    }
+  }
+
+  private static void verifyColdVitalRetry(Database database, Path root, Statement sql) throws Exception {
+    NpcVitalMigration.apply(database, root.toString());
+    NpcVitalMigration.apply(database, root.toString());
+    expect(sql, "SELECT count(*) FROM npc_vital_import", "1");
+    expect(sql, "SELECT value FROM npc_vital_level WHERE level=1", "75.0");
+    expect(sql, "SELECT value FROM npc_vital_level WHERE level=2", "200.0");
+    expect(sql, "SELECT count(*) FROM npc_vital_class", "1");
+    expect(sql, "SELECT count(*) FROM npc_vital_default", "2");
+    expect(sql, "SELECT count(*) FROM npc_vital_race", "2");
+    expect(sql, "SELECT value FROM npc_vital_policy", "0.5");
   }
 
   private static void seedColdLoot(Path root, Statement sql) throws Exception {
