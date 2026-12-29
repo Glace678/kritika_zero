@@ -24,13 +24,17 @@ public final class CharacterDeletionDeadlineRegression {
     boolean ownDir = args.length == 0;
     Path fixture = workDir.resolve("character-deletion-deadline.fixture.db");
     Path missingTableFixture = workDir.resolve("character-deletion-missing-table.fixture.db");
+    Path lifecycleFixture = workDir.resolve("character-deletion-lifecycle.fixture.db");
     try {
       checkDeadlineStates(fixture);
       checkMissingTableFault(missingTableFixture);
-      System.out.println("CHARACTER_DELETION_DEADLINE_OK: null, blank, missing, future, past, malformed, missing-table");
+      checkLifecycleTransitionsAndPurge(lifecycleFixture);
+      System.out.println(
+          "CHARACTER_DELETION_DEADLINE_OK: null, blank, missing, future, past, malformed, missing-table, lifecycle, purge, 8-slot-reclaim");
     } finally {
       deleteDbFiles(fixture);
       deleteDbFiles(missingTableFixture);
+      deleteDbFiles(lifecycleFixture);
       if (ownDir) {
         Files.deleteIfExists(workDir);
       }
@@ -85,6 +89,119 @@ public final class CharacterDeletionDeadlineRegression {
           () -> dao.deleteRemainingSeconds("acc1", "any"),
           SQLException.class,
           "deleteRemainingSeconds missing table");
+      assertThrowsIllegalState(
+          () -> dao.purgeExpiredByLogin("acc1"),
+          SQLException.class,
+          "purgeExpiredByLogin missing table");
+    }
+  }
+
+  private static void checkLifecycleTransitionsAndPurge(Path fixture) throws Exception {
+    try (var db = new Database(fixture.toString())) {
+      db.applySchema();
+      long accId = new AccountDao(db).findOrCreate("lifecycle_acc", "").id();
+      CharacterDao dao = new CharacterDao(db);
+
+      CharacterDao.Character active = dao.create(accId, 0, "hero_active", 1);
+      CharacterDao.Character pending = dao.create(accId, 1, "hero_pending", 1);
+      CharacterDao.Character expired = dao.create(accId, 2, "hero_expired", 1);
+      require(active != null && pending != null && expired != null, "seed characters failed");
+
+      String future = LocalDateTime.now().plusHours(48).toString();
+      String past = LocalDateTime.now().minusHours(2).toString();
+      setDeleteAt(db, pending.id(), future);
+      setDeleteAt(db, expired.id(), past);
+      seedChildRow(db, active.id());
+      seedChildRow(db, pending.id());
+      seedChildRow(db, expired.id());
+
+      // markDeleted: succeeds for active, fails without mutating pending or expired
+      require(dao.markDeleted("lifecycle_acc", "hero_active"), "markDeleted must succeed for active");
+      require(dao.isDeletePending("lifecycle_acc", "hero_active"), "marked active must become pending");
+      require(!dao.markDeleted("lifecycle_acc", "hero_pending"), "markDeleted must reject pending");
+      require(future.equals(rawDeleteAt(db, pending.id())), "pending delete_at must stay unchanged");
+      require(!dao.markDeleted("lifecycle_acc", "hero_expired"), "markDeleted must reject expired");
+      require(past.equals(rawDeleteAt(db, expired.id())), "expired delete_at must stay unchanged");
+
+      // restore: succeeds for pending, fails without mutating expired or active
+      require(dao.restore("lifecycle_acc", "hero_active"), "restore must succeed for pending");
+      require(rawDeleteAt(db, active.id()) == null, "restored character delete_at must be NULL");
+      require(!dao.restore("lifecycle_acc", "hero_active"), "restore must return false for active");
+      require(!dao.restore("lifecycle_acc", "hero_expired"), "restore must reject expired");
+      require(past.equals(rawDeleteAt(db, expired.id())), "expired delete_at must remain unchanged after restore");
+
+      // purgeExpiredByLogin: deletes expired + cascades child rows, keeps active and pending
+      int purged = dao.purgeExpiredByLogin("lifecycle_acc");
+      require(purged == 1, "purgeExpiredByLogin must delete exactly 1 expired row, got " + purged);
+      require(dao.findByName("lifecycle_acc", "hero_expired") == null, "expired row must be physically deleted");
+      require(countChildRows(db, expired.id()) == 0, "expired child rows must be cascade deleted");
+      require(dao.findByName("lifecycle_acc", "hero_active") != null, "active row must be retained");
+      require(dao.findByName("lifecycle_acc", "hero_pending") != null, "pending row must be retained");
+      require(countChildRows(db, active.id()) == 1 && countChildRows(db, pending.id()) == 1,
+          "non-expired child rows must be retained");
+
+      // malformed delete_at in purgeExpiredByLogin must throw IllegalStateException(DateTimeParseException)
+      CharacterDao.Character bad = dao.create(accId, 3, "hero_bad_ts", 1);
+      require(bad != null, "seed bad timestamp character failed");
+      setDeleteAt(db, bad.id(), "not-a-timestamp");
+      assertThrowsIllegalState(
+          () -> dao.purgeExpiredByLogin("lifecycle_acc"),
+          DateTimeParseException.class,
+          "purgeExpiredByLogin malformed timestamp");
+
+      // 8-slot full expiration & reclamation
+      long fullAccId = new AccountDao(db).findOrCreate("full8_acc", "").id();
+      for (int slot = 0; slot < CharacterDao.MAX_ROLE_PER_ACCOUNT; slot++) {
+        CharacterDao.Character ch = dao.create(fullAccId, slot, "slot_hero_" + slot, 1);
+        require(ch != null, "create slot " + slot + " failed");
+        seedChildRow(db, ch.id());
+        setDeleteAt(db, ch.id(), past);
+      }
+      require(dao.nextFreeSlot("full8_acc") == -1, "all 8 slots must be full before purge");
+      int purgedAll = dao.purgeExpiredByLogin("full8_acc");
+      require(purgedAll == 8, "purgeExpiredByLogin must purge all 8 expired rows, got " + purgedAll);
+      require(dao.nextFreeSlot("full8_acc") == 0, "nextFreeSlot must return 0 after purging all 8 slots");
+      CharacterDao.Character recreated = dao.create(fullAccId, 0, "slot_hero_0", 1);
+      require(recreated != null && recreated.slot() == 0 && "slot_hero_0".equals(recreated.name()),
+          "recreating character with reclaimed slot 0 and reused name must succeed");
+    }
+  }
+
+  private static void setDeleteAt(Database db, long charId, String deleteAt) throws SQLException {
+    try (var conn = db.open();
+        var ps = conn.prepareStatement("UPDATE game_character SET delete_at = ? WHERE id = ?")) {
+      ps.setString(1, deleteAt);
+      ps.setLong(2, charId);
+      ps.executeUpdate();
+    }
+  }
+
+  private static String rawDeleteAt(Database db, long charId) throws SQLException {
+    try (var conn = db.open();
+        var ps = conn.prepareStatement("SELECT delete_at FROM game_character WHERE id = ?")) {
+      ps.setLong(1, charId);
+      try (var rs = ps.executeQuery()) {
+        return rs.next() ? rs.getString(1) : null;
+      }
+    }
+  }
+
+  private static void seedChildRow(Database db, long charId) throws SQLException {
+    try (var conn = db.open();
+        var ps = conn.prepareStatement(
+            "INSERT INTO character_skill(character_id, skill_id, level) VALUES (?, 'test_skill', 1)")) {
+      ps.setLong(1, charId);
+      ps.executeUpdate();
+    }
+  }
+
+  private static int countChildRows(Database db, long charId) throws SQLException {
+    try (var conn = db.open();
+        var ps = conn.prepareStatement("SELECT COUNT(*) FROM character_skill WHERE character_id = ?")) {
+      ps.setLong(1, charId);
+      try (var rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
     }
   }
 

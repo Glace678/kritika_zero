@@ -151,6 +151,9 @@ final class RoleSelection {
     if (rejectSuspendedCharacter(game, clientSession, currentCharacter)) {
       return;
     }
+    if (rejectDeletedCharacter(game, clientSession, currentCharacter)) {
+      return;
+    }
 
     clientSession.selectCharacter(currentCharacter);
     long observedOwner = currentCharacter.accountId();
@@ -193,6 +196,23 @@ final class RoleSelection {
     if (clientSession.channel() != null) {
       clientSession.channel().close();
     }
+    return true;
+  }
+
+  private static boolean rejectDeletedCharacter(
+      GameHandler game, Session clientSession, CharacterDao.Character currentCharacter) {
+    String account = clientSession.account();
+    String name = currentCharacter.name();
+    boolean pending = game.ctx.characters().isDeletePending(account, name);
+    boolean expired = !pending && game.ctx.characters().isDeleteExpired(account, name);
+    if (!pending && !expired) {
+      return false;
+    }
+    log.warn(
+        "[Game] 拒绝选角：角色 '{}'（账号={}）处于{}",
+        name,
+        account,
+        expired ? "已到期删除状态" : "删除冷静期");
     return true;
   }
 

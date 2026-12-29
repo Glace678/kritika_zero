@@ -154,6 +154,7 @@ final class CharacterLifecycle {
       game.ctx.sendPacket(clientSession, new Packet(1230, CreateReplyBuilder.buildNg(6)));
       return -1;
     }
+    game.ctx.characters().purgeExpiredByLogin(loginName);
     if (game.ctx.characters().nameExists(loginName, requestedName)) {
       log.warn(
           "[Game]   \u521b\u5efa\u88ab\u62d2\uff1a\u89d2\u8272\u540d '{}' \u5df2\u5b58\u5728",
@@ -201,21 +202,29 @@ final class CharacterLifecycle {
     if (currentCharacter == null) {
       log.warn("[Game]   删除失败：角色不存在或解析不出名字");
       replyDelete(game, clientSession, false, (CharacterDao.Character) null);
-    } else {
-      boolean isDeletePending =
-          game.ctx.characters().isDeletePending(currentAccount, leadingWString);
-      boolean enabled =
-          isDeletePending || game.ctx.characters().markDeleted(currentAccount, leadingWString);
-      log.info(
-          "[Game] \u2714 \u89d2\u8272 '{}' {}",
+      return;
+    }
+    if (game.ctx.characters().isDeleteExpired(currentAccount, leadingWString)) {
+      log.warn(
+          "[Game]   删除失败：角色 '{}'（账号={}）已超过删除冷静期",
           leadingWString,
-          isDeletePending
-              ? "已在删除冷静期内（幂等，不刷新截止时刻）"
-              : "\u8fdb\u5165\u5220\u9664\u51b7\u9759\u671f 72h");
-      replyDelete(game, clientSession, enabled, currentCharacter);
-      if (enabled) {
-        SessionGatewayRouter.pushRoleList(game, clientSession, currentAccount);
-      }
+          currentAccount);
+      replyDelete(game, clientSession, false, (CharacterDao.Character) null);
+      return;
+    }
+    boolean isDeletePending =
+        game.ctx.characters().isDeletePending(currentAccount, leadingWString);
+    boolean enabled =
+        isDeletePending || game.ctx.characters().markDeleted(currentAccount, leadingWString);
+    log.info(
+        "[Game] \u2714 \u89d2\u8272 '{}' {}",
+        leadingWString,
+        isDeletePending
+            ? "已在删除冷静期内（幂等，不刷新截止时刻）"
+            : "\u8fdb\u5165\u5220\u9664\u51b7\u9759\u671f 72h");
+    replyDelete(game, clientSession, enabled, currentCharacter);
+    if (enabled) {
+      SessionGatewayRouter.pushRoleList(game, clientSession, currentAccount);
     }
   }
 
@@ -256,17 +265,36 @@ final class CharacterLifecycle {
     if (currentCharacter == null) {
       log.warn("[Game]   \u64a4\u9500\u5931\u8d25\uff1a\u89d2\u8272\u4e0d\u5b58\u5728");
       replyRestore(game, clientSession, false, leadingWString);
-    } else {
-      boolean restore = game.ctx.characters().restore(currentAccount, leadingWString);
-      log.info(
-          "[Game] \u2714 \u64a4\u9500\u5220\u9664 '{}' {}",
+      return;
+    }
+    if (game.ctx.characters().isDeleteExpired(currentAccount, leadingWString)) {
+      log.warn(
+          "[Game]   撤销失败：角色 '{}'（账号={}）已超过删除冷静期",
           leadingWString,
-          restore
-              ? "\u6210\u529f\uff0c\u89d2\u8272\u6062\u590d\u6b63\u5e38"
-              : "\uff08\u672c\u5c31\u4e0d\u5728\u51b7\u9759\u671f\uff0c\u5e42\u7b49 OK\uff09");
+          currentAccount);
+      replyRestore(game, clientSession, false, leadingWString);
+      return;
+    }
+    if (!game.ctx.characters().isDeletePending(currentAccount, leadingWString)) {
+      log.info(
+          "[Game] \u2714 \u64a4\u9500\u5220\u9664 '{}' \uff08\u672c\u5c31\u4e0d\u5728\u51b7\u9759\u671f\uff0c\u5e42\u7b49 OK\uff09",
+          leadingWString);
       replyRestore(game, clientSession, true, leadingWString);
       SessionGatewayRouter.pushRoleList(game, clientSession, currentAccount);
+      return;
     }
+    boolean restored = game.ctx.characters().restore(currentAccount, leadingWString);
+    if (!restored) {
+      log.warn(
+          "[Game]   撤销失败：角色 '{}'（账号={}）已超过删除冷静期",
+          leadingWString,
+          currentAccount);
+      replyRestore(game, clientSession, false, leadingWString);
+      return;
+    }
+    log.info("[Game] \u2714 \u64a4\u9500\u5220\u9664 '{}' \u6210\u529f\uff0c\u89d2\u8272\u6062\u590d\u6b63\u5e38", leadingWString);
+    replyRestore(game, clientSession, true, leadingWString);
+    SessionGatewayRouter.pushRoleList(game, clientSession, currentAccount);
   }
 
   static void replyRestore(GameHandler game, Session clientSession, boolean enabled, String characterName) {

@@ -1,0 +1,258 @@
+/* 【模块职责】验证选角、删角、恢复与建角入口对删除冷静期及已到期角色的门禁与惰性清理。
+ * 【上游入口与下游输出】在临时隔离 SQLite 库上通过 GameContext 与 GameHandler 直接调用包内入口。
+ * 【线程模型与不变量】仅使用临时库与 EmbeddedChannel，不触碰真实存档或网络监听端口。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】扩展删除状态机门禁时同步补充正反场景断言并保持零残留。
+ */
+
+package org.jfzr.handler;
+
+import io.netty.buffer.ByteBuf;
+import io.netty.channel.embedded.EmbeddedChannel;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.sql.PreparedStatement;
+import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.List;
+import org.jfzr.config.ServerConfig;
+import org.jfzr.data.Database;
+import org.jfzr.data.dao.CharacterDao;
+import org.jfzr.game.GameContext;
+import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.RoleListBuilder;
+import org.jfzr.session.Session;
+import org.jfzr.session.Stage;
+
+public final class CharacterDeleteGuardsRegression {
+  private static final int OP_DELETE_REPLY = 43570;
+  private static final int OP_RESTORE_REPLY = 11629;
+
+  private CharacterDeleteGuardsRegression() {}
+
+  public static void main(String[] args) throws Exception {
+    Path workDir = Files.createTempDirectory("character-delete-guards-");
+    Path dbPath = workDir.resolve("guards.db");
+    String prevDb = System.getProperty("jfzr.db.path");
+    String prevRes = System.getProperty("jfzr.resource.root");
+    System.setProperty("jfzr.db.path", dbPath.toString());
+    System.setProperty("jfzr.resource.root", Path.of("resource-minimal").toAbsolutePath().toString());
+    try (GameContext ctx = openMinimalContext(ServerConfig.load())) {
+      GameHandler game = new GameHandler(ctx);
+      verifySelectionAndLifecycleGuards(ctx, game);
+      verifyLazyPurgeInCreationAndRoleList(ctx, game);
+      System.out.println(
+          "CHARACTER_DELETE_GUARDS_OK: select-pending, select-expired, delete-expired, restore-expired, create-purge, rolelist-purge");
+    } finally {
+      restoreProp("jfzr.db.path", prevDb);
+      restoreProp("jfzr.resource.root", prevRes);
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(Path.of(dbPath + "-wal"));
+      Files.deleteIfExists(Path.of(dbPath + "-shm"));
+      Files.deleteIfExists(workDir);
+    }
+  }
+
+  private static GameContext openMinimalContext(ServerConfig config) throws Exception {
+    Database database = new Database(config.databasePath(), config.soloBalance());
+    try {
+      database.applySchema();
+      try (var input = Database.class.getResourceAsStream("/gameplay_defaults.sql");
+          var connection = database.open();
+          var schema = connection.createStatement()) {
+        require(input != null, "missing /gameplay_defaults.sql");
+        schema.executeUpdate(new String(input.readAllBytes(), StandardCharsets.UTF_8));
+      }
+      org.jfzr.data.EquipmentMigration.apply(database, config.resourceRoot());
+      var constructor = GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
+      constructor.setAccessible(true);
+      return constructor.newInstance(config, database);
+    } catch (Exception failure) {
+      database.close();
+      throw failure;
+    }
+  }
+
+  private static void verifySelectionAndLifecycleGuards(GameContext ctx, GameHandler game)
+      throws Exception {
+    String login = "guard_acc";
+    long accountId = ctx.accounts().findOrCreate(login, "").id();
+    CharacterDao dao = ctx.characters();
+    dao.create(accountId, 0, "PendingHero", 1);
+    dao.create(accountId, 1, "ExpiredHero", 1);
+    String future = LocalDateTime.now().plusHours(48).toString();
+    String past = LocalDateTime.now().minusHours(2).toString();
+    setDeleteAt(ctx.database(), login, "PendingHero", future);
+    setDeleteAt(ctx.database(), login, "ExpiredHero", past);
+
+    EmbeddedChannel channel = new EmbeddedChannel();
+    try {
+      Session session = new Session("guard-session", channel, Stage.GAME);
+      session.account(login);
+      session.accountId(accountId);
+
+      // 1. SelectPlayer must reject DELETE_PENDING and DELETE_EXPIRED without selecting character
+      RoleSelection.onSelectPlayer(game, session, new Packet(0, wstrPacket("PendingHero")));
+      require(session.characterId() == -1, "DELETE_PENDING character must not be selected");
+
+      RoleSelection.onSelectPlayer(game, session, new Packet(0, wstrPacket("ExpiredHero")));
+      require(session.characterId() == -1, "DELETE_EXPIRED character must not be selected");
+
+      // 2. DeletePlayer on DELETE_EXPIRED must reply NG (result=1) and preserve past delete_at
+      drainPackets(channel);
+      CharacterLifecycle.onDeletePlayer(game, session, new Packet(0, wstrPacket("ExpiredHero")));
+      List<Packet> deleteReplies = drainPackets(channel);
+      require(
+          hasReplyCode(deleteReplies, OP_DELETE_REPLY, 1),
+          "DeletePlayer on expired character must reply NG (1)");
+      require(
+          past.equals(rawDeleteAt(ctx.database(), login, "ExpiredHero")),
+          "DeletePlayer on expired character must not extend delete_at");
+
+      // 3. RestorePlayer on DELETE_EXPIRED must reply NG (result=1) and keep delete_at unchanged
+      drainPackets(channel);
+      CharacterLifecycle.onRestorePlayer(game, session, new Packet(0, wstrPacket("ExpiredHero")));
+      List<Packet> restoreReplies = drainPackets(channel);
+      require(
+          hasReplyCode(restoreReplies, OP_RESTORE_REPLY, 1),
+          "RestorePlayer on expired character must reply NG (1)");
+      require(
+          past.equals(rawDeleteAt(ctx.database(), login, "ExpiredHero")),
+          "RestorePlayer on expired character must not clear delete_at");
+      require(
+          restoreReplies.size() == 1,
+          "RestorePlayer on expired character must not push role list");
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  private static void verifyLazyPurgeInCreationAndRoleList(GameContext ctx, GameHandler game)
+      throws Exception {
+    String createLogin = "full_expired_create";
+    long createAccId = ctx.accounts().findOrCreate(createLogin, "").id();
+    CharacterDao dao = ctx.characters();
+    String past = LocalDateTime.now().minusHours(5).toString();
+    for (int slot = 0; slot < CharacterDao.MAX_ROLE_PER_ACCOUNT; slot++) {
+      String name = "OldChar" + slot;
+      dao.create(createAccId, slot, name, 1);
+      setDeleteAt(ctx.database(), createLogin, name, past);
+    }
+    require(dao.nextFreeSlot(createLogin) == -1, "all 8 slots must be occupied before purge");
+
+    EmbeddedChannel channel = new EmbeddedChannel();
+    try {
+      Session session = new Session("create-purge-session", channel, Stage.GAME);
+      session.account(createLogin);
+      session.accountId(createAccId);
+
+      int slot = CharacterLifecycle.availableCreationSlot(game, session, createLogin, "OldChar0", 1);
+      require(slot == 0, "availableCreationSlot must lazily purge expired rows and return slot 0, got " + slot);
+      require(dao.listByLogin(createLogin).isEmpty(), "all 8 expired rows must be physically purged");
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+
+    String listLogin = "expired_rolelist_acc";
+    long listAccId = ctx.accounts().findOrCreate(listLogin, "").id();
+    dao.create(listAccId, 0, "PurgeMe", 1);
+    setDeleteAt(ctx.database(), listLogin, "PurgeMe", past);
+
+    EmbeddedChannel listChannel = new EmbeddedChannel();
+    try {
+      Session session = new Session("list-purge-session", listChannel, Stage.GAME);
+      session.account(listLogin);
+      session.accountId(listAccId);
+      SessionGatewayRouter.pushRoleList(game, session, listLogin);
+      require(
+          dao.findByName(listLogin, "PurgeMe") == null,
+          "pushRoleList must lazily purge expired characters");
+      require(
+          dao.nextFreeSlot(listLogin) == 0,
+          "pushRoleList must reclaim slot 0 after purging expired character");
+    } finally {
+      listChannel.finishAndReleaseAll();
+    }
+  }
+
+  private static byte[] wstrPacket(String value) {
+    return RoleListBuilder.wstr(value);
+  }
+
+  private static List<Packet> drainPackets(EmbeddedChannel channel) {
+    List<Packet> packets = new ArrayList<>();
+    Object msg;
+    while ((msg = channel.readOutbound()) != null) {
+      if (msg instanceof ByteBuf buf) {
+        try {
+          if (buf.readableBytes() >= 6) {
+            int totalLen = buf.readUnsignedShortLE();
+            buf.readUnsignedShortLE(); // flags
+            int opcode = buf.readUnsignedShortLE();
+            int bodyLen = Math.min(Math.max(0, totalLen - 6), buf.readableBytes());
+            byte[] body = new byte[bodyLen];
+            buf.readBytes(body);
+            packets.add(new Packet(opcode, body));
+          }
+        } finally {
+          buf.release();
+        }
+      }
+    }
+    return packets;
+  }
+
+  private static boolean hasReplyCode(List<Packet> packets, int opcode, int expectedResult) {
+    for (Packet packet : packets) {
+      if (packet.opcode() == opcode && packet.body().length >= 4) {
+        int result = RoleSelection.readU32(packet.body(), 0);
+        if (result == expectedResult) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  private static void setDeleteAt(Database db, String login, String name, String value)
+      throws Exception {
+    try (var conn = db.open();
+        PreparedStatement ps =
+            conn.prepareStatement(
+                "UPDATE game_character SET delete_at = ? WHERE name = ? "
+                    + "AND account_id = (SELECT id FROM account WHERE login = ?)")) {
+      ps.setString(1, value);
+      ps.setString(2, name);
+      ps.setString(3, login);
+      ps.executeUpdate();
+    }
+  }
+
+  private static String rawDeleteAt(Database db, String login, String name) throws Exception {
+    try (var conn = db.open();
+        PreparedStatement ps =
+            conn.prepareStatement(
+                "SELECT ch.delete_at FROM game_character ch JOIN account a ON a.id = ch.account_id "
+                    + "WHERE a.login = ? AND ch.name = ?")) {
+      ps.setString(1, login);
+      ps.setString(2, name);
+      try (var rs = ps.executeQuery()) {
+        return rs.next() ? rs.getString(1) : null;
+      }
+    }
+  }
+
+  private static void restoreProp(String key, String previous) {
+    if (previous == null) {
+      System.clearProperty(key);
+    } else {
+      System.setProperty(key, previous);
+    }
+  }
+
+  private static void require(boolean condition, String reason) {
+    if (!condition) {
+      throw new AssertionError(reason);
+    }
+  }
+}

@@ -139,8 +139,13 @@ final class SessionGatewayRouter {
 
   static void pushRoleList(GameHandler game, Session clientSession, String loginId) {
     clientSession.equipmentListRevisions().clear();
+    if (loginId != null && !loginId.isEmpty()) {
+      game.ctx.characters().purgeExpiredByLogin(loginId);
+    }
     List<CharacterDao.Character> characterList =
-        loginId.isEmpty() ? List.of() : game.ctx.characters().listByLogin(loginId);
+        loginId == null || loginId.isEmpty()
+            ? List.of()
+            : game.ctx.characters().listByLogin(loginId);
     List<CharacterDao.Character> visibleCharacters =
         characterList.stream()
             .filter(
