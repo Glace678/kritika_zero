@@ -7,6 +7,7 @@ import java.util.*;
 import java.util.concurrent.*;
 import org.jfzr.admin.*;
 import org.jfzr.data.Database;
+import org.jfzr.economy.MailService;
 import org.jfzr.fairplay.*;
 import org.jfzr.session.Session;
 import org.jfzr.session.SessionManager;
@@ -113,7 +114,7 @@ public final class LiveGmAndBanRegression {
         String charRb = verifyCharacterEdit(db, adminClient, base, aCookie, csrf);
         verifyCharacterRollback(db, adminClient, base, aCookie, csrf, charRb);
 
-        verifyMailLifecycle(adminClient, base, aCookie, csrf);
+        verifyMailLifecycle(db, adminClient, base, aCookie, csrf);
         verifyMuteAndBroadcast(db, adminClient, base, aCookie, csrf);
         verifyTemporaryBanLifecycle(db, adminClient, base, aCookie, csrf);
         verifyAutomaticSuspension(db, sessions);
@@ -331,8 +332,9 @@ public final class LiveGmAndBanRegression {
   }
 
   private static void verifyMailLifecycle(
-      HttpClient adminClient, String base, String aCookie, String csrf) throws Exception {
-    // 6. Live GM mail send (single & broadcast all) + recall
+      Database db, HttpClient adminClient, String base, String aCookie, String csrf)
+      throws Exception {
+    // 6. Live GM mail send (single & broadcast all) + recall + player escrow isolation
     var mailRes =
         post(
             adminClient,
@@ -359,9 +361,26 @@ public final class LiveGmAndBanRegression {
         "single mail sent");
     var mailView = get(adminClient, base + "/api/view?view=mail&owner=10", aCookie);
     ok(
-        mailView.statusCode() == 200 && mailView.body().contains("Event_Bind_EnhanceStone"),
-        "mail query visible");
+        mailView.statusCode() == 200
+            && mailView.body().contains("Event_Bind_EnhanceStone")
+            && mailView.body().contains("\"gm_issued\":1"),
+        "mail query visible with gm_issued=1");
     long mailId = extractJsonLong(mailView.body(), "id");
+    var globalGmView = get(adminClient, base + "/api/view?view=mail&owner=0", aCookie);
+    ok(
+        globalGmView.statusCode() == 200 && globalGmView.body().contains("Event_Bind_EnhanceStone"),
+        "single gm mail visible in global view");
+    try (var conn = db.open()) {
+      ok(
+          AdminSupport.scalar(
+                  conn,
+                  "SELECT COUNT(*) FROM p9_gm_mail_dispatches WHERE mail_id=? AND owner=10 "
+                      + "AND actor='admin' AND recalled_at IS NULL",
+                  mailId)
+              == 1,
+          "single gm mail registered in p9_gm_mail_dispatches");
+    }
+
     var recallRes =
         post(
             adminClient,
@@ -370,6 +389,26 @@ public final class LiveGmAndBanRegression {
             csrf,
             form("action", "recall_mail", "mail_id", Long.toString(mailId)));
     ok(recallRes.statusCode() == 200, "unclaimed mail recalled");
+    try (var conn = db.open()) {
+      ok(
+          AdminSupport.scalar(
+                  conn,
+                  "SELECT COUNT(*) FROM p9_gm_mail_dispatches WHERE mail_id=? AND recalled_at IS NOT NULL",
+                  mailId)
+              == 1,
+          "recalled gm mail updates recalled_at");
+    }
+    var duplicateRecallRes =
+        post(
+            adminClient,
+            base + "/api/gm",
+            aCookie,
+            csrf,
+            form("action", "recall_mail", "mail_id", Long.toString(mailId)));
+    ok(
+        duplicateRecallRes.statusCode() == 400
+            && duplicateRecallRes.body().contains("invalid_request"),
+        "duplicate recall rejected 400 got=" + duplicateRecallRes.statusCode());
 
     var allMailRes =
         post(
@@ -381,6 +420,65 @@ public final class LiveGmAndBanRegression {
     ok(
         allMailRes.statusCode() == 200 && allMailRes.body().contains("\"sentCount\":2"),
         "broadcast mail to all 2 chars");
+    try (var conn = db.open()) {
+      ok(
+          AdminSupport.scalar(conn, "SELECT COUNT(*) FROM p9_gm_mail_dispatches") == 3,
+          "broadcast gm mail registered for both recipients");
+    }
+
+    // Player escrowed mail after GM mail inherits large negative milestone, but must stay isolated
+    var mailService = new MailService(db);
+    var playerSend =
+        mailService.sendMail(
+            10L, "HeroB", "玩家托管邮件", "玩家间寄送金币", 1500L, 0L, 0L, List.of());
+    long playerMailId = playerSend.mailId();
+    ok(playerSend.goldAfter() == 3500L, "sender HeroA gold deducted to 3500");
+    try (var conn = db.open()) {
+      long playerMilestone =
+          AdminSupport.scalar(conn, "SELECT milestone FROM track2_mail WHERE id=?", playerMailId);
+      ok(
+          playerMilestone < -1000L,
+          "player mail inherited large negative milestone got=" + playerMilestone);
+    }
+
+    var globalAfterPlayer = get(adminClient, base + "/api/view?view=mail&owner=0", aCookie);
+    ok(
+        globalAfterPlayer.statusCode() == 200
+            && globalAfterPlayer.body().contains("全服补偿")
+            && !globalAfterPlayer.body().contains("玩家托管邮件")
+            && !globalAfterPlayer.body().contains("\"id\":" + playerMailId),
+        "player escrowed mail excluded from global GM mail view");
+
+    var heroBMailView = get(adminClient, base + "/api/view?view=mail&owner=20", aCookie);
+    ok(
+        heroBMailView.statusCode() == 200
+            && heroBMailView.body().contains("玩家托管邮件")
+            && heroBMailView.body().contains("\"gm_issued\":0"),
+        "per-character mail view marks player mail with gm_issued=0");
+
+    var recallPlayerRes =
+        post(
+            adminClient,
+            base + "/api/gm",
+            aCookie,
+            csrf,
+            form("action", "recall_mail", "mail_id", Long.toString(playerMailId)));
+    ok(
+        recallPlayerRes.statusCode() == 400
+            && recallPlayerRes.body().contains("invalid_request"),
+        "recall_mail rejects player escrowed mail 400 got=" + recallPlayerRes.statusCode());
+    try (var conn = db.open()) {
+      ok(
+          AdminSupport.scalar(conn, "SELECT deleted FROM track2_mail WHERE id=?", playerMailId)
+              == 0,
+          "player escrowed mail remains undeleted");
+      ok(
+          AdminSupport.scalar(conn, "SELECT gold FROM game_character WHERE id=10") == 3500L,
+          "sender HeroA balance intact");
+    }
+
+    var claim = mailService.claim(20L, playerMailId);
+    ok(claim.wallet() == 2500L, "recipient HeroB can still claim player escrowed mail");
   }
 
   private static void verifyMuteAndBroadcast(

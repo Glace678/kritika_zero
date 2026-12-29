@@ -14,26 +14,60 @@ final class GmMailOperations {
 
   GmMailOperations(GmOperationServices services) { this.services = services; }
 
+  private static boolean tableExists(Connection connection, String tableName) throws SQLException {
+    return scalar(
+            connection,
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?",
+            tableName)
+        > 0;
+  }
+
+  private static void rejectEscrowMail(Connection connection, long mailId) throws SQLException {
+    if (tableExists(connection, "mail_currency_meta")
+        && scalar(connection, "SELECT COUNT(*) FROM mail_currency_meta WHERE mail_id=?", mailId)
+            > 0) {
+      check(false, "mail_not_recallable");
+    }
+    if (tableExists(connection, "mail_attachments")
+        && scalar(connection, "SELECT COUNT(*) FROM mail_attachments WHERE mail_id=?", mailId)
+            > 0) {
+      check(false, "mail_not_recallable");
+    }
+  }
+
   List<Map<String, Object>> recentMail(long owner) throws Exception {
     return services.sql().read(
         connection -> {
-          if (scalar(
-                  connection,
-                  "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='track2_mail'")
-              == 0) {
+          if (!tableExists(connection, "track2_mail")) {
             return List.of();
           }
+          boolean hasDispatches = tableExists(connection, "p9_gm_mail_dispatches");
           if (owner > 0) {
+            if (!hasDispatches) {
+              return rows(
+                  connection,
+                  "SELECT id,owner,milestone,title,message,sent_at,gold,item,quantity,is_read,claimed,deleted,"
+                      + "0 AS gm_issued FROM track2_mail WHERE owner=? ORDER BY id DESC LIMIT 100",
+                  owner);
+            }
             return rows(
                 connection,
-                "SELECT id,owner,milestone,title,message,sent_at,gold,item,quantity,is_read,claimed,deleted "
-                    + "FROM track2_mail WHERE owner=? ORDER BY id DESC LIMIT 100",
+                "SELECT m.id,m.owner,m.milestone,m.title,m.message,m.sent_at,m.gold,m.item,m.quantity,"
+                    + "m.is_read,m.claimed,m.deleted,"
+                    + "CASE WHEN d.mail_id IS NOT NULL THEN 1 ELSE 0 END AS gm_issued "
+                    + "FROM track2_mail m LEFT JOIN p9_gm_mail_dispatches d ON d.mail_id = m.id "
+                    + "WHERE m.owner=? ORDER BY m.id DESC LIMIT 100",
                 owner);
+          }
+          if (!hasDispatches) {
+            return List.of();
           }
           return rows(
               connection,
-              "SELECT id,owner,milestone,title,message,sent_at,gold,item,quantity,is_read,claimed,deleted "
-                  + "FROM track2_mail WHERE milestone<0 ORDER BY id DESC LIMIT 100");
+              "SELECT m.id,m.owner,m.milestone,m.title,m.message,m.sent_at,m.gold,m.item,m.quantity,"
+                  + "m.is_read,m.claimed,m.deleted "
+                  + "FROM track2_mail m INNER JOIN p9_gm_mail_dispatches d ON d.mail_id = m.id "
+                  + "ORDER BY m.id DESC LIMIT 100");
         });
   }
 
@@ -74,6 +108,43 @@ final class GmMailOperations {
         auditId);
   }
 
+  private static long insertDispatchedMail(
+      Connection connection,
+      long recipientId,
+      String actor,
+      long batchMilestone,
+      long sentAt,
+      String title,
+      String message,
+      long gold,
+      String item,
+      long qty)
+      throws SQLException {
+    update(
+        connection,
+        "INSERT INTO track2_mail(owner,milestone,title,message,sent_at,gold,item,quantity)"
+            + " VALUES(?,?,?,?,?,?,?,?)",
+        recipientId,
+        batchMilestone,
+        title,
+        message,
+        sentAt,
+        gold,
+        item,
+        qty);
+    long mailId = scalar(connection, "SELECT last_insert_rowid()");
+    update(
+        connection,
+        "INSERT INTO p9_gm_mail_dispatches(mail_id, owner, actor, batch_milestone, sent_at)"
+            + " VALUES(?,?,?,?,?)",
+        mailId,
+        recipientId,
+        actor,
+        batchMilestone,
+        sentAt);
+    return mailId;
+  }
+
   Map<String, Object> sendMail(AdminAuth.Login user, Map<String, String> args)
       throws Exception {
     long owner = number(args, "owner", 0, Integer.MAX_VALUE); // 0 = all active characters
@@ -106,19 +177,10 @@ final class GmMailOperations {
           long batchMilestone = -(at * 1000L + services.mailSeq().incrementAndGet());
           List<Long> mailIds = new ArrayList<>();
           for (long rid : recipients) {
-            update(
-                connection,
-                "INSERT INTO track2_mail(owner,milestone,title,message,sent_at,gold,item,quantity)"
-                    + " VALUES(?,?,?,?,?,?,?,?)",
-                rid,
-                batchMilestone,
-                title,
-                message,
-                at,
-                gold,
-                item,
-                qty);
-            mailIds.add(scalar(connection, "SELECT last_insert_rowid()"));
+            mailIds.add(
+                insertDispatchedMail(
+                    connection, rid, user.user(), batchMilestone, at, title, message, gold, item,
+                    qty));
           }
           long auditId =
               services.audit().append(
@@ -141,12 +203,22 @@ final class GmMailOperations {
         true,
         connection -> {
           GmDataOperations.ensureSchema(connection);
+          check(tableExists(connection, "track2_mail"), "mail_not_recallable");
+          rejectEscrowMail(connection, mailId);
           int n =
               update(
                   connection,
-                  "UPDATE track2_mail SET deleted=1 WHERE id=? AND claimed=0 AND deleted=0 AND milestone<0",
+                  "UPDATE track2_mail SET deleted=1 "
+                      + "WHERE id=? AND claimed=0 AND deleted=0 "
+                      + "AND EXISTS (SELECT 1 FROM p9_gm_mail_dispatches "
+                      + "WHERE mail_id=track2_mail.id AND recalled_at IS NULL)",
                   mailId);
           check(n == 1, "mail_not_recallable");
+          update(
+              connection,
+              "UPDATE p9_gm_mail_dispatches SET recalled_at=? WHERE mail_id=?",
+              now(),
+              mailId);
           long auditId =
               services.audit().append(
                   connection,
