@@ -131,6 +131,9 @@ final class GuildApplications {
                 "BlockExpiration",
                 0L));
     this.ctx.sendRaw(clientSession, localPacket);
+    if (!invitation.changed()) {
+      return;
+    }
     long character2 = this.dao.character(text(lookup, "InviterId"));
 
     for (Session inviterSession : this.ctx.sessions().all()) {
@@ -139,7 +142,7 @@ final class GuildApplications {
       }
     }
 
-    if (invitation.changed() && currentEnabled) {
+    if (currentEnabled) {
       GuildSync.snapshot(this.ctx, clientSession, true);
       GuildSync.refreshGuild(this.ctx, invitation.guild().oid());
     }

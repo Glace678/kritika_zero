@@ -361,6 +361,133 @@ public final class ZenithGuildStageRegression {
     }
   }
 
+  private static Session onlineSession(GameContext ctx, String id, int characterId) {
+    Session session = new Session(id, new io.netty.channel.embedded.EmbeddedChannel(), Stage.GAME);
+    session.characterId(characterId);
+    ctx.sessions().add(session);
+    return session;
+  }
+
+  private static java.util.List<org.jfzr.protocol.Packet> drainFrames(Session session) {
+    var channel = (io.netty.channel.embedded.EmbeddedChannel) session.channel();
+    channel.runPendingTasks();
+    var packets = new java.util.ArrayList<org.jfzr.protocol.Packet>();
+    for (Object out = channel.readOutbound(); out != null; out = channel.readOutbound()) {
+      var buf = (io.netty.buffer.ByteBuf) out;
+      try {
+        byte[] frame = new byte[buf.readableBytes()];
+        buf.readBytes(frame);
+        int opcode = (frame[4] & 255) | ((frame[5] & 255) << 8);
+        packets.add(new org.jfzr.protocol.Packet(opcode, java.util.Arrays.copyOfRange(frame, 6, frame.length)));
+      } finally {
+        buf.release();
+      }
+    }
+    return packets;
+  }
+
+  private static long replyResult(java.util.List<org.jfzr.protocol.Packet> packets) {
+    var reply = packets.stream().filter(p -> p.opcode() == 2091).findFirst().orElseThrow();
+    return ((Number) org.jfzr.protocol.GuildCodec.decode(2091, reply.body()).values().get("Result")).longValue();
+  }
+
+  private static void answerInvite(GuildHandler handler, Session session, String guild, long oid,
+      String inviter, String invitee, long result) {
+    byte[] encoded = org.jfzr.protocol.GuildCodec.encode(30322, GuildSync.m("GuildId", guild,
+        "OidGuild", oid, "InviterId", inviter, "OidInviter", 10L, "InviteeId", invitee, "Result", result));
+    require(handler.handle(session, 30322, java.util.Arrays.copyOf(encoded, encoded.length + 3)), "handled 30322");
+  }
+
+  private static void seedInvitationFixture(java.nio.file.Path dir, org.jfzr.data.Database db) throws Exception {
+    var formula = dir.resolve("Common/Script/Formula");
+    java.nio.file.Files.createDirectories(formula);
+    java.nio.file.Files.writeString(formula.resolve("PlayerStatus.lua"),
+        "PlayerStatus[\"WARRIOR\"][\"MaxHp\"].Basis = 100;\nPlayerStatus[\"WARRIOR\"][\"MaxHp\"].Increment = 10;\n");
+    java.nio.file.Files.writeString(formula.resolve("UpdateStatus.lua"),
+        "local hasFloatStatusList = { \"AttackPower\" }\nfunction CommonStatusInit(actor)\n"
+            + "actor:SetFloat(\"AttackPower\", 100);\nend\nfunction CalculatePlayerStatus(actor)\n"
+            + "actor:SetFloat(\"AttackPower\", 100);\nend\n");
+    db.applySchema();
+    for (String sql : java.util.List.of(
+        "CREATE TABLE IF NOT EXISTS game_guild(id INTEGER PRIMARY KEY,guild_id,promotion,master_character_id,"
+            + "level,capacity,novice,hidden,notice_title,notice_content,notice_writer,notice_time)",
+        "CREATE TABLE IF NOT EXISTS guild_member(character_id INTEGER PRIMARY KEY,guild_id INTEGER,grade TEXT,"
+            + "title TEXT NOT NULL DEFAULT '',memo TEXT NOT NULL DEFAULT '',joined_at INTEGER NOT NULL DEFAULT 0,"
+            + "contribution INTEGER NOT NULL DEFAULT 0,coin INTEGER NOT NULL DEFAULT 0)",
+        "CREATE TABLE IF NOT EXISTS guild_application(guild_id INTEGER,character_id INTEGER,memo,created_at)",
+        "CREATE TABLE IF NOT EXISTS guild_invitation(guild_id INTEGER,character_id INTEGER,inviter_id INTEGER,created_at)",
+        "CREATE TABLE IF NOT EXISTS character_novice_guild(character_id INTEGER PRIMARY KEY,state,updated_at)",
+        "CREATE TABLE IF NOT EXISTS guild_rule(key TEXT PRIMARY KEY,value TEXT,source TEXT)",
+        "CREATE TABLE IF NOT EXISTS ClassInfo(row_id INTEGER PRIMARY KEY,ClassType INTEGER,Id TEXT,BaseStatusId TEXT)",
+        "CREATE TABLE IF NOT EXISTS character_protocol_identity(character_id INTEGER,player_serial INTEGER)",
+        "CREATE TABLE IF NOT EXISTS character_equipment(character_id INTEGER,slot TEXT,equip_id INTEGER,instance_id INTEGER)",
+        "CREATE TABLE IF NOT EXISTS character_inventory(id INTEGER PRIMARY KEY,character_id INTEGER,equipped INTEGER,"
+            + "item_row_id INTEGER,item_serial INTEGER,item_serial_hi INTEGER,grade INTEGER,durability INTEGER,stack_count INTEGER,enhance_level INTEGER)",
+        "CREATE TABLE IF NOT EXISTS item_detail(equip_id INTEGER,item_def_id TEXT,item_level INTEGER,grade INTEGER,attack_power INTEGER,src_file TEXT)",
+        "CREATE TABLE IF NOT EXISTS weapon_display_config(equip_id INTEGER,panel_attack_power INTEGER)",
+        "CREATE TABLE IF NOT EXISTS ItemInfo(row_id INTEGER PRIMARY KEY,Id TEXT,src_file TEXT,EquipInfo_Status_key TEXT,"
+            + "EquipInfo_Status_value TEXT,EquipInfo_BaseStatusId TEXT,EquipInfo_MaxDurability TEXT)",
+        "CREATE TABLE IF NOT EXISTS DefaultStatusData(row_id INTEGER PRIMARY KEY,Key TEXT,StatusType TEXT,Range TEXT)",
+        "CREATE TABLE IF NOT EXISTS stage_combat_power_setting(key TEXT,value TEXT)",
+        "CREATE TABLE IF NOT EXISTS stage_combat_power_critical_requirement(level INTEGER,required_rating REAL)",
+        "CREATE TABLE IF NOT EXISTS vip_effect_status(status_key TEXT,status_value REAL,vip_step TEXT,step_level INTEGER)",
+        "CREATE TABLE IF NOT EXISTS vip_level_rule(level INTEGER,min_point INTEGER,tier TEXT,sub INTEGER)",
+        "CREATE TABLE IF NOT EXISTS account_vip(account_id INTEGER,membership_expire INTEGER,vip_point INTEGER)",
+        "CREATE TABLE IF NOT EXISTS character_quest_permanent_stat(character_id INTEGER,status_key TEXT,value INTEGER)",
+        "CREATE TABLE IF NOT EXISTS p3_guild_rule(id INTEGER PRIMARY KEY,fatigue INTEGER,sp INTEGER,skill TEXT)",
+        "CREATE TABLE IF NOT EXISTS p3_guild_level(level INTEGER PRIMARY KEY,threshold INTEGER)",
+        "CREATE TABLE IF NOT EXISTS p3_guild_xp(gid INTEGER PRIMARY KEY,xp INTEGER)",
+        "INSERT INTO ClassInfo VALUES(1,1,'WARRIOR','')",
+        "INSERT INTO stage_combat_power_critical_requirement VALUES(99,100.0)",
+        "INSERT INTO stage_combat_power_setting VALUES('percent','100'),('attack_factor','1'),('primary_step','1'),"
+            + "('primary_step_bonus','0'),('primary_linear','0'),('critical_BaseProbability','0'),"
+            + "('critical_DeltaPerValueDiff','0'),('critical_Min','0'),('critical_Max','1')",
+        "INSERT INTO account(id,login,password_hash) VALUES(1,'invite-test','x')",
+        "INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,exp,gold) VALUES"
+            + "(10,1,0,'Inviter',1,99,0,100),(11,1,1,'Stranger',1,99,0,100),"
+            + "(12,1,2,'Accepter',1,99,0,100),(13,1,3,'Rejecter',1,99,0,100)",
+        "INSERT INTO guild_rule VALUES('novice_leave_level','20','test'),('novice_join_level','1','test')",
+        "INSERT INTO game_guild VALUES(701,'InviteDemo','',10,1,20,0,0,'','','',0)",
+        "INSERT INTO guild_member VALUES(10,701,'MASTER','','',0,0,0)",
+        "INSERT INTO guild_invitation VALUES(701,12,10,0),(701,13,10,0)")) {
+      commandSql(db, sql);
+    }
+  }
+
+  private static void verifyInvitationReplyBroadcast() throws Exception {
+    var dir = java.nio.file.Files.createTempDirectory("guild-invite-reply-");
+    var cfg = new org.jfzr.config.ServerConfig("127.0.0.1", 0, 0, 0, dir.resolve("t.db").toString(),
+        dir.toString(), org.jfzr.config.ServerConfig.FrameMode.FRAMED, 4096, "TestWorld", "OK",
+        "127.0.0.1", "INFO", false, 0, false, false, "", false, 6, 8, 30, 15, false, "",
+        org.jfzr.balance.SoloBalance.VANILLA);
+    try (var db = new org.jfzr.data.Database(cfg.databasePath())) {
+      seedInvitationFixture(dir, db);
+      try (var ctx = new GameContext(cfg, db, org.jfzr.protocol.WaveSpawner.prepareResourceRoot(dir.toString()))) {
+        var handler = new GuildHandler(ctx);
+        var dao = new org.jfzr.data.dao.GuildDao(db);
+        Session inviter = onlineSession(ctx, "inviter", 10), stranger = onlineSession(ctx, "stranger", 11);
+        Session accepter = onlineSession(ctx, "accepter", 12), rejecter = onlineSession(ctx, "rejecter", 13);
+        var inviterCh = (io.netty.channel.embedded.EmbeddedChannel) inviter.channel();
+        answerInvite(handler, stranger, "NoSuchGuild", 999L, "Inviter", "Stranger", 7L);
+        require(replyResult(drainFrames(stranger)) == 1L && inviterCh.readOutbound() == null, "forged unknown guild leaked");
+        answerInvite(handler, stranger, "InviteDemo", 701L, "Inviter", "Stranger", 7L);
+        require(replyResult(drainFrames(stranger)) == 5L && inviterCh.readOutbound() == null, "forged missing invite leaked");
+        answerInvite(handler, accepter, "InviteDemo", 701L, "Inviter", "Accepter", 7L);
+        var accFrames = drainFrames(accepter);
+        var invAccFrames = drainFrames(inviter);
+        require(replyResult(accFrames) == 0L && replyResult(invAccFrames) == 0L, "accept must notify both");
+        require(accFrames.stream().anyMatch(p -> p.opcode() == 21060) && dao.current(12).oid() == 701L, "accept snapshot");
+        answerInvite(handler, rejecter, "InviteDemo", 701L, "Inviter", "Rejecter", 8L);
+        var rejFrames = drainFrames(rejecter);
+        var invRejFrames = drainFrames(inviter);
+        require(replyResult(rejFrames) == 8L && replyResult(invRejFrames) == 8L, "reject must notify both");
+        require(rejFrames.size() == 1 && invRejFrames.size() == 1 && dao.current(13) == null
+            && guildCount(db, "guild_invitation", 701) == 0, "reject must delete invite without snapshot");
+        System.out.println("PASS guild invitation 2091 forwarding guard: forged blocked, accept/reject intact");
+      }
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     if (args.length == 2 && "--ordinary-governance".equals(args[0])) {
       governanceFixture(args[1]);
@@ -372,6 +499,7 @@ public final class ZenithGuildStageRegression {
     client.characterId(1);
     check(client, "");
     paired(client);
+    verifyInvitationReplyBroadcast();
     System.out.println("PASS ZenithGuildStageRegression: absent, selecting, 200 ordered transitions");
   }
 }
