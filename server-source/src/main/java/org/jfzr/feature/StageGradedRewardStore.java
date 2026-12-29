@@ -54,7 +54,11 @@ public final class StageGradedRewardStore {
       int clearedSectors,
       int mvpClassType,
       long clearTimeMs) {
-    if (dao == null || characterId <= 0 || clearedSectors <= 0 || clearTimeMs < 0L) {
+    if (dao == null
+        || characterId <= 0
+        || clearedSectors <= 0
+        || clearedSectors > StageRankingStore.MAX_CLEAR_SECTORS
+        || clearTimeMs < 0L) {
       return;
     }
     String safeStage = normalizeStageId(stageId, DEFAULT_GRADED_STAGE);
@@ -158,8 +162,13 @@ public final class StageGradedRewardStore {
     if (clearedSectors <= 0 && DEFAULT_GRADED_STAGE.equals(stageId)) {
       clearedSectors = StageRankingStore.loadArenaClearedSectors(conn, characterId);
     }
+    if (clearedSectors <= 0 || clearedSectors > StageRankingStore.MAX_CLEAR_SECTORS) {
+      return new GradedClaimOutcome(false, 0, 0);
+    }
     int targetTier = requestedTier > 0 ? requestedTier : clearedSectors;
-    if (clearedSectors <= 0 || targetTier <= 0 || targetTier > clearedSectors) {
+    if (targetTier <= 0
+        || targetTier > clearedSectors
+        || targetTier > StageRankingStore.MAX_CLEAR_SECTORS) {
       return new GradedClaimOutcome(false, 0, 0);
     }
     String claimSql =

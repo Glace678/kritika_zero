@@ -58,6 +58,18 @@ final class WaveStateSchema {
         statement.execute(ddl);
       }
       ensureEscrowDiaColumns(connection, statement);
+      ensureGuildCompetitionColumns(connection, statement);
+    }
+  }
+
+  private static void ensureGuildCompetitionColumns(Connection connection, Statement statement)
+      throws SQLException {
+    if (!TradeModels.columnExists(connection, "p12_guild_competition", "season_key")) {
+      statement.execute(
+          "ALTER TABLE p12_guild_competition ADD COLUMN season_key TEXT NOT NULL DEFAULT 'CURRENT'");
+      statement.execute(
+          "CREATE UNIQUE INDEX IF NOT EXISTS idx_p12_guild_comp_season "
+              + "ON p12_guild_competition (character_id, mode, season_key)");
     }
   }
 
@@ -141,10 +153,11 @@ final class WaveStateSchema {
     "CREATE TABLE IF NOT EXISTS p12_guild_competition ("
         + "character_id INTEGER NOT NULL,"
         + "mode TEXT NOT NULL,"
-        + "score INTEGER NOT NULL DEFAULT 0,"
-        + "stage_cleared INTEGER NOT NULL DEFAULT 0,"
+        + "score INTEGER NOT NULL DEFAULT 0 CHECK(score >= 0),"
+        + "stage_cleared INTEGER NOT NULL DEFAULT 0 CHECK(stage_cleared >= 0),"
+        + "season_key TEXT NOT NULL DEFAULT 'CURRENT',"
         + "updated_at INTEGER NOT NULL,"
-        + "PRIMARY KEY (character_id, mode))",
+        + "PRIMARY KEY (character_id, mode, season_key))",
     "CREATE TABLE IF NOT EXISTS p12_pvp_match ("
         + "character_id INTEGER PRIMARY KEY,"
         + "mode TEXT NOT NULL,"

@@ -14,6 +14,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.regex.Pattern;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.economy.TradeModels;
 import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
 
@@ -48,6 +49,10 @@ public final class RankingPersistenceService {
   public static final int OP_STAGE_MONSTER_WAVE_RANK = 0xC215;
   public static final int OP_STAGE_SEARCH_MONSTER_WAVE_RANK = 0xE252;
   public static final int OP_STAGE_REQUEST_ARENA_RANK = 0xF27F;
+
+  public static final String MODE_GUILD_COMPETITION = "COMPETITION";
+  public static final String MODE_GUILD_BOSS = "GUILD_BOSS";
+  public static final String DEFAULT_SEASON_KEY = "CURRENT";
 
   public static final Set<Integer> SUPPORTED_OPCODES = Set.of(
       OP_MY_DPS, OP_WB_INDIV_RANK, OP_WB_GUILD_RANK, OP_WB_INDIV_MY, OP_MY_DPS_STAGE,
@@ -233,37 +238,72 @@ public final class RankingPersistenceService {
   }
 
   public static List<GuildRankEntry> guildLeaderboard(P12WaveStateDao dao, int limit) {
+    return guildLeaderboard(dao, MODE_GUILD_COMPETITION, DEFAULT_SEASON_KEY, limit);
+  }
+
+  public static List<GuildRankEntry> guildLeaderboard(
+      P12WaveStateDao dao, String mode, String seasonKey, int limit) {
     if (dao == null || limit <= 0) {
       return List.of();
     }
+    String safeMode = normalizeMode(mode);
+    String safeSeason = normalizeSeason(seasonKey);
     try (Connection conn = dao.database().open()) {
       if (!PvpMatchService.hasTable(conn, "game_guild")) {
         return List.of();
       }
-      boolean hasComp = PvpMatchService.hasTable(conn, "p12_guild_competition");
-      boolean hasMembers = PvpMatchService.hasTable(conn, "guild_member");
-      String sql = buildGuildRankSql(hasComp, hasMembers);
-      try (PreparedStatement ps = conn.prepareStatement(sql)) {
-        ps.setInt(1, Math.min(100, limit));
-        return OrderedResults.read(ps, (row, rank) -> new GuildRankEntry(rank,
-            row.getInt(1), row.getString(2), row.getInt(3), row.getString(4), row.getLong(5), row.getInt(6)));
-      }
+      return queryGuildLeaderboard(conn, safeMode, safeSeason, Math.min(100, limit));
     } catch (SQLException failure) {
       throw new IllegalStateException("Failed to query guild leaderboard", failure);
     }
   }
 
-  private static String buildGuildRankSql(boolean hasComp, boolean hasMembers) {
-    String scoreExpr = hasComp && hasMembers
-        ? "COALESCE((SELECT SUM(c.score) FROM guild_member gm JOIN p12_guild_competition c "
-            + "ON c.character_id=gm.character_id WHERE gm.guild_id=g.id), 0)"
-        : "0";
-    String countExpr = hasMembers
-        ? "COALESCE((SELECT COUNT(*) FROM guild_member gm WHERE gm.guild_id=g.id), 0)"
-        : "0";
-    return "SELECT g.id, g.guild_id, g.level, COALESCE(g.notice_writer, ''), "
-        + scoreExpr + " AS total_score, " + countExpr + " AS member_cnt "
-        + "FROM game_guild g ORDER BY total_score DESC, g.level DESC, g.id ASC LIMIT ?";
+  private static List<GuildRankEntry> queryGuildLeaderboard(
+      Connection conn, String mode, String seasonKey, int limit) throws SQLException {
+    boolean hasComp = PvpMatchService.hasTable(conn, "p12_guild_competition");
+    boolean hasMembers = PvpMatchService.hasTable(conn, "guild_member");
+    boolean hasSeason = hasComp && TradeModels.columnExists(conn, "p12_guild_competition", "season_key");
+    String sql = buildGuildRankBaseSql(hasComp, hasMembers, hasSeason)
+        + " ORDER BY total_score DESC, g.level DESC, g.id ASC LIMIT ?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      int idx = bindGuildScoreParams(ps, hasComp, hasMembers, hasSeason, mode, seasonKey);
+      ps.setInt(idx, limit);
+      return OrderedResults.read(ps, (row, rank) -> new GuildRankEntry(rank,
+          row.getInt(1), row.getString(2), row.getInt(3), row.getString(4), row.getLong(5), row.getInt(6)));
+    }
+  }
+
+  private static String buildGuildRankBaseSql(boolean hasComp, boolean hasMembers, boolean hasSeason) {
+    String scoreJoin = "";
+    String scoreCol = "0";
+    if (hasComp && hasMembers) {
+      String seasonClause = hasSeason ? " AND c.season_key=?" : "";
+      scoreJoin = " LEFT JOIN (SELECT gm.guild_id, SUM(c.score) AS total_score "
+          + "FROM guild_member gm JOIN p12_guild_competition c ON c.character_id=gm.character_id "
+          + "WHERE c.mode=?" + seasonClause + " GROUP BY gm.guild_id) s ON s.guild_id=g.id";
+      scoreCol = "COALESCE(s.total_score, 0)";
+    }
+    String countJoin = hasMembers
+        ? " LEFT JOIN (SELECT guild_id, COUNT(*) AS member_cnt FROM guild_member GROUP BY guild_id) m "
+            + "ON m.guild_id=g.id"
+        : "";
+    String countCol = hasMembers ? "COALESCE(m.member_cnt, 0)" : "0";
+    return "SELECT g.id, g.guild_id, g.level, COALESCE(g.notice_writer, '') AS notice_writer, "
+        + scoreCol + " AS total_score, " + countCol + " AS member_cnt "
+        + "FROM game_guild g" + scoreJoin + countJoin;
+  }
+
+  private static int bindGuildScoreParams(
+      PreparedStatement ps, boolean hasComp, boolean hasMembers, boolean hasSeason,
+      String mode, String seasonKey) throws SQLException {
+    int idx = 1;
+    if (hasComp && hasMembers) {
+      ps.setString(idx++, mode);
+      if (hasSeason) {
+        ps.setString(idx++, seasonKey);
+      }
+    }
+    return idx;
   }
 
   public static void handlePacket(
@@ -274,7 +314,8 @@ public final class RankingPersistenceService {
     }
     int op = packet.opcode();
     if (op == OP_GUILD_COMP_RANK || op == OP_GUILD_BOSS_RANK) {
-      fillGuildOverrides(dao, characterId, overrides);
+      String mode = op == OP_GUILD_BOSS_RANK ? MODE_GUILD_BOSS : MODE_GUILD_COMPETITION;
+      fillGuildOverrides(dao, characterId, mode, overrides);
       return;
     }
     if (op == OP_TOP100_DPS || op == OP_MY_DPS || op == OP_TOP100_DPS_STAGE
@@ -340,18 +381,86 @@ public final class RankingPersistenceService {
   }
 
   private static void fillGuildOverrides(
-      P12WaveStateDao dao, int characterId, Map<String, Object> overrides) {
-    List<GuildRankEntry> rows = guildLeaderboard(dao, 100);
-    GuildRankEntry top = rows.isEmpty() ? null : rows.get(0);
+      P12WaveStateDao dao, int characterId, String mode, Map<String, Object> overrides) {
+    long totalCount = 0L;
+    GuildRankEntry target = null;
+    try (Connection conn = dao.database().open()) {
+      if (PvpMatchService.hasTable(conn, "game_guild")) {
+        totalCount = queryGuildTotal(conn);
+        if (totalCount > 0L) {
+          target = querySelfGuildRank(conn, characterId, mode, DEFAULT_SEASON_KEY);
+          if (target == null) {
+            List<GuildRankEntry> top = queryGuildLeaderboard(conn, mode, DEFAULT_SEASON_KEY, 1);
+            target = top.isEmpty() ? null : top.get(0);
+          }
+        }
+      }
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Failed to query guild overrides", failure);
+    }
     overrides.put("Result", 0);
-    overrides.put("RankListCount", (long) rows.size());
-    overrides.put("TotalCount", (long) rows.size());
-    overrides.put("Rank", top == null ? 0L : (long) top.rank());
-    overrides.put("GuildLevel", top == null ? 0L : (long) top.guildLevel());
-    overrides.put("GuildName", top == null ? "" : top.guildName());
-    overrides.put("GuildMasterName", top == null ? "" : top.masterName());
-    overrides.put("RatingPoint", top == null ? 0L : top.totalScore());
-    overrides.put("WarPoint", top == null ? 0L : top.totalScore());
+    overrides.put("RankListCount", Math.min(100L, totalCount));
+    overrides.put("TotalCount", totalCount);
+    overrides.put("Rank", target == null ? 0L : (long) target.rank());
+    overrides.put("GuildLevel", target == null ? 0L : (long) target.guildLevel());
+    overrides.put("GuildName", target == null ? "" : target.guildName());
+    overrides.put("GuildMasterName", target == null ? "" : target.masterName());
+    overrides.put("RatingPoint", target == null ? 0L : target.totalScore());
+    overrides.put("WarPoint", target == null ? 0L : target.totalScore());
+  }
+
+  private static long queryGuildTotal(Connection conn) throws SQLException {
+    try (PreparedStatement ps = conn.prepareStatement("SELECT COUNT(*) FROM game_guild");
+        ResultSet rs = ps.executeQuery()) {
+      return rs.next() ? rs.getLong(1) : 0L;
+    }
+  }
+
+  private static GuildRankEntry querySelfGuildRank(
+      Connection conn, int characterId, String mode, String seasonKey) throws SQLException {
+    if (characterId <= 0 || !PvpMatchService.hasTable(conn, "guild_member")) {
+      return null;
+    }
+    Integer guildId = loadCharacterGuildId(conn, characterId);
+    if (guildId == null) {
+      return null;
+    }
+    boolean hasComp = PvpMatchService.hasTable(conn, "p12_guild_competition");
+    boolean hasSeason = hasComp && TradeModels.columnExists(conn, "p12_guild_competition", "season_key");
+    String baseSql = buildGuildRankBaseSql(hasComp, true, hasSeason);
+    String sql = "SELECT rank_num, id, guild_id, level, notice_writer, total_score, member_cnt FROM ("
+        + "SELECT ROW_NUMBER() OVER (ORDER BY total_score DESC, level DESC, id ASC) AS rank_num, "
+        + "id, guild_id, level, notice_writer, total_score, member_cnt FROM (" + baseSql + ")"
+        + ") WHERE id = ?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      int idx = bindGuildScoreParams(ps, hasComp, true, hasSeason, mode, seasonKey);
+      ps.setInt(idx, guildId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          return null;
+        }
+        return new GuildRankEntry(rs.getInt(1), rs.getInt(2), rs.getString(3),
+            rs.getInt(4), rs.getString(5), rs.getLong(6), rs.getInt(7));
+      }
+    }
+  }
+
+  private static Integer loadCharacterGuildId(Connection conn, int characterId) throws SQLException {
+    String sql = "SELECT guild_id FROM guild_member WHERE character_id = ? LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : null;
+      }
+    }
+  }
+
+  private static String normalizeMode(String mode) {
+    return mode == null || mode.isBlank() ? MODE_GUILD_COMPETITION : mode.trim();
+  }
+
+  private static String normalizeSeason(String seasonKey) {
+    return seasonKey == null || seasonKey.isBlank() ? DEFAULT_SEASON_KEY : seasonKey.trim();
   }
 
   private static void fillZeroRankOverrides(Map<String, Object> overrides) {
