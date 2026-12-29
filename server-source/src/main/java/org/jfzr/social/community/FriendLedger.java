@@ -61,6 +61,14 @@ final class FriendLedger {
     require(!isBlocked(targetAccountId, targetCharacterId, actor.accountId(), 0), "blocked by recipient");
   }
 
+  void requireNotMutuallyBlocked(String kind, long targetAccountId, int targetCharacterId)
+      throws SQLException {
+    requireNotBlocked(targetAccountId, targetCharacterId);
+    int actorScope = BEST.equals(kind) ? 0 : actor.characterId();
+    require(!isBlocked(actor.accountId(), actorScope, targetAccountId, targetCharacterId),
+        "recipient is blocked");
+  }
+
   private boolean isBlocked(
       long blockerAccountId, int blockerCharacterId, long blockedAccountId, int blockedCharacterId)
       throws SQLException {
@@ -172,7 +180,34 @@ final class FriendLedger {
     change(sql, actor.characterId(), name, kind);
   }
 
+  void removeFriend(CommunityIdentity target) throws SQLException {
+    remove(target.name(), FRIEND);
+    removeCharacterRelationIfPresent(target.characterId(), actor.name(), FRIEND);
+  }
+
+  void cancelPendingFriend(CommunityIdentity target) throws SQLException {
+    require(!hasPeerRelation(FRIEND, target.accountId(), target.characterId()),
+        "relationship already established");
+    remove(target.name(), FRIEND);
+  }
+
+  void removeBestFriend(String targetLogin, long targetAccountId) throws SQLException {
+    remove(targetLogin, BEST);
+    removeAccountRelations(targetAccountId, actor.login(), BEST);
+  }
+
+  void clearFriendlyRelationsOnBlock(CommunityIdentity target) throws SQLException {
+    removeAccountRelations(actor.accountId(), target.login(), BEST);
+    removeAccountRelations(target.accountId(), actor.login(), BEST);
+    removeCharacterRelationIfPresent(target.characterId(), actor.name(), FRIEND);
+  }
+
   void requireIncomingInvite(String kind, long senderAccountId, int senderCharacterId)
+      throws SQLException {
+    require(hasPeerRelation(kind, senderAccountId, senderCharacterId), "no pending invitation");
+  }
+
+  private boolean hasPeerRelation(String kind, long peerAccountId, int peerCharacterId)
       throws SQLException {
     String sql = """
         SELECT 1 FROM p12_friend_relation peer
@@ -184,11 +219,11 @@ final class FriendLedger {
     try (PreparedStatement statement = connection.prepareStatement(sql)) {
       statement.setString(1, BEST.equals(kind) ? actor.login() : actor.name());
       statement.setString(2, kind);
-      statement.setLong(3, senderAccountId);
-      statement.setInt(4, senderCharacterId);
-      statement.setInt(5, senderCharacterId);
+      statement.setLong(3, peerAccountId);
+      statement.setInt(4, peerCharacterId);
+      statement.setInt(5, peerCharacterId);
       try (ResultSet rows = statement.executeQuery()) {
-        require(rows.next(), "no pending invitation");
+        return rows.next();
       }
     }
   }
@@ -244,14 +279,33 @@ final class FriendLedger {
   }
 
 
-  void removeIfPresent(String name, String kind) throws SQLException {
+  private void removeCharacterRelationIfPresent(int characterId, String name, String kind)
+      throws SQLException {
     String sql = """
         DELETE FROM p12_friend_relation WHERE character_id=? AND target_name=? AND relation_type=?
         """;
     try (PreparedStatement statement = connection.prepareStatement(sql)) {
-      statement.setInt(1, actor.characterId());
+      statement.setInt(1, characterId);
       statement.setString(2, name);
       statement.setString(3, kind);
+      statement.executeUpdate();
+    }
+  }
+
+  private void removeAccountRelations(long accountId, String targetName, String kind)
+      throws SQLException {
+    String sql = """
+        DELETE FROM p12_friend_relation
+        WHERE target_name=? AND relation_type=?
+          AND character_id IN (
+            SELECT ch.id FROM game_character ch
+            WHERE ch.account_id=? AND ch.delete_at IS NULL
+          )
+        """;
+    try (PreparedStatement statement = connection.prepareStatement(sql)) {
+      statement.setString(1, targetName);
+      statement.setString(2, kind);
+      statement.setLong(3, accountId);
       statement.executeUpdate();
     }
   }
@@ -291,9 +345,7 @@ final class FriendLedger {
   }
 
   private int reciprocal(String kind, String target, long account, int targetCharacter) throws SQLException {
-    requireNotBlocked(account, targetCharacter);
-    int actorScope = BEST.equals(kind) ? 0 : actor.characterId();
-    require(!isBlocked(actor.accountId(), actorScope, account, targetCharacter), "recipient is blocked");
+    requireNotMutuallyBlocked(kind, account, targetCharacter);
     String sql = """
         SELECT peer.character_id FROM p12_friend_relation me
         JOIN p12_friend_relation peer ON peer.target_name=? AND peer.relation_type=me.relation_type

@@ -211,9 +211,8 @@ public final class ZenithSocialRegression {
     }
     var aliceRemoved = expect(alice, 0x65EF, EMPTY, true);
     check("Bob".equals(aliceRemoved.get("TargetAccountId")), "alice best friend cancellation restored");
-    var removed = expect(bob, 0x65EF, EMPTY, true);
-    check("Alice".equals(removed.get("TargetAccountId")), "empty-body cancellation lost target");
-    check(dao.loadFriendRelations(102).isEmpty(), "target not removed");
+    check(dao.loadFriendRelations(102).isEmpty(), "bob best friend row not cleared on alice cancel");
+    expect(bob, 0x65EF, EMPTY, false);
     expect(alice, 0x5CC9, wide("Bob"), false);
   }
 
@@ -288,9 +287,11 @@ public final class ZenithSocialRegression {
     check("BEST_FRIEND".equals(dao.loadFriendRelations(102).get("Casey")), "established best row deleted");
 
     expect(bob, P12FriendMentorService.OP_DELETE_FRIEND, pair("Rain", "Snow"), true);
-    expect(casey, P12FriendMentorService.OP_DELETE_FRIEND, pair("Snow", "Rain"), true);
+    check(dao.loadFriendRelations(103).get("Snow") == null, "casey friend row not cleared on bob delete");
+    expect(casey, P12FriendMentorService.OP_DELETE_FRIEND, pair("Snow", "Rain"), false);
     expect(bob, 0x65EF, EMPTY, true);
-    expect(casey, 0x65EF, EMPTY, true);
+    check(dao.loadFriendRelations(103).get("Bob") == null, "casey best friend row not cleared on bob cancel");
+    expect(casey, 0x65EF, EMPTY, false);
 
     expect(bob, 0x0E4C, pair("Rain", "Snow"), true);
     expect(bob, P12FriendMentorService.OP_CANCEL_ADD_FRIEND, pair("Rain", "Snow"), true);
@@ -299,6 +300,101 @@ public final class ZenithSocialRegression {
     check(dao.loadFriendRelations(102).isEmpty() && dao.loadFriendRelations(103).isEmpty(),
         "withdrawn invite left residual rows");
     softDeletedSenderGuard();
+  }
+
+  private void bidirectionalCleanupAndBlockAcceptGuards() throws Exception {
+    // Clear Alice's pending unilateral friend invite left from friends()
+    expect(alice, P12FriendMentorService.OP_CANCEL_ADD_FRIEND, pair("Snow", "Wind"), true);
+    check(dao.loadFriendRelations(101).isEmpty() && dao.loadFriendRelations(102).isEmpty(),
+        "alice and bob start clean");
+
+    // Establish mutual FRIEND and BEST_FRIEND between Alice(101/Wind) and Bob(102/Snow)
+    expect(alice, 0x0E4C, pair("Snow", "Wind"), true);
+    expect(bob, 0xED55, friendResp(1, "Wind", "Snow"), true);
+    expect(alice, 0xD2A3, target("Bob", SECOND), true);
+    expect(bob, 0xA682, bestResp(2, FIRST, "Alice"), true);
+    expect(alice, P12FriendMentorService.OP_CANCEL_ADD_FRIEND, pair("Snow", "Wind"), false);
+
+    // Alice unilaterally deletes friend and cancels best friend; Bob's side must have zero orphan rows
+    expect(alice, P12FriendMentorService.OP_DELETE_FRIEND, pair("Snow", "Wind"), true);
+    expect(alice, 0x65EF, EMPTY, true);
+    check("0".equals(scalar("SELECT count(*) FROM p12_friend_relation WHERE character_id=102"
+        + " AND target_name IN ('Wind','Alice')")), "bob orphan rows remain after alice unilateral removal");
+    expect(bob, P12FriendMentorService.OP_DELETE_FRIEND, pair("Wind", "Snow"), false);
+    expect(bob, 0x65EF, EMPTY, false);
+
+    // Bob enables friend_apply_deny and blocks Alice; forged accepts must be rejected
+    ack(bob, 0x72DA, new byte[] {1});
+    expect(bob, 0xF391, wide("Wind"), true);
+    for (int mode : new int[] {1, 2}) {
+      expect(alice, 0xED55, friendResp(mode, "Snow", "Wind"), false);
+      expect(alice, 0xA682, bestResp(mode, SECOND, "Bob"), false);
+    }
+    check("0".equals(scalar("SELECT count(*) FROM p12_friend_relation WHERE character_id IN (101,102)"
+        + " AND relation_type IN ('FRIEND','BEST_FRIEND')")), "forged accept under deny+block persisted row");
+
+    // Legacy orphan BEST_FRIEND row on Bob's side must still be rejected by accept-branch block check
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("INSERT INTO p12_friend_relation(character_id,target_name,relation_type,memo,updated_at)"
+          + " VALUES(102,'Alice','BEST_FRIEND','',1)");
+    }
+    try {
+      for (int mode : new int[] {1, 2}) {
+        expect(alice, 0xA682, bestResp(mode, SECOND, "Bob"), false);
+      }
+      check(dao.loadFriendRelations(101).isEmpty(), "blocked alice accepted legacy orphan best-friend row");
+    } finally {
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute("DELETE FROM p12_friend_relation WHERE character_id=102 AND target_name='Alice'");
+      }
+    }
+
+    // Unblock and disable deny; re-establish mutual FRIEND + BEST_FRIEND, then Bob blocks directly
+    expect(bob, 0x2A79, wide("Wind"), true);
+    ack(bob, 0x72DA, new byte[] {0});
+    expect(alice, 0x0E4C, pair("Snow", "Wind"), true);
+    expect(bob, 0xED55, friendResp(1, "Wind", "Snow"), true);
+    expect(alice, 0xD2A3, target("Bob", SECOND), true);
+    expect(bob, 0xA682, bestResp(2, FIRST, "Alice"), true);
+    expect(alice, 0x5CC9, EMPTY, true);
+    expect(bob, 0x4FB4, wide("Alice"), true);
+
+    expect(bob, 0xF391, wide("Wind"), true);
+    check(dao.loadFriendRelations(101).isEmpty(), "alice friendly rows not cleared when bob blocked");
+    var bobAfterBlock = dao.loadFriendRelations(102);
+    check(bobAfterBlock.size() == 1 && "BLOCKED".equals(bobAfterBlock.get("Wind")),
+        "bob should keep only BLOCKED row after blocking");
+    for (int mode : new int[] {1, 2}) {
+      expect(alice, 0xED55, friendResp(mode, "Snow", "Wind"), false);
+      expect(alice, 0xA682, bestResp(mode, SECOND, "Bob"), false);
+    }
+
+    // Acceptor-side block check: Alice blocks Bob, legacy orphan FRIEND row on Bob cannot be accepted by Alice
+    expect(bob, 0x2A79, wide("Wind"), true);
+    expect(alice, 0xF391, wide("Snow"), true);
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("INSERT INTO p12_friend_relation(character_id,target_name,relation_type,memo,updated_at)"
+          + " VALUES(102,'Wind','FRIEND','',1)");
+    }
+    try {
+      for (int mode : new int[] {1, 2}) {
+        expect(alice, 0xED55, friendResp(mode, "Snow", "Wind"), false);
+      }
+      check("BLOCKED".equals(dao.loadFriendRelations(101).get("Snow")),
+          "alice block row overwritten by friend accept");
+    } finally {
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute("DELETE FROM p12_friend_relation WHERE character_id=102 AND target_name='Wind'");
+      }
+      expect(alice, 0x2A79, wide("Snow"), true);
+    }
+
+    // Positive unilateral withdraw regression
+    expect(alice, 0x0E4C, pair("Snow", "Wind"), true);
+    expect(alice, P12FriendMentorService.OP_CANCEL_ADD_FRIEND, pair("Snow", "Wind"), true);
+    expect(bob, 0xED55, friendResp(1, "Wind", "Snow"), false);
+    check(dao.loadFriendRelations(101).isEmpty() && dao.loadFriendRelations(102).isEmpty(),
+        "bidirectional cleanup guard left residual rows");
   }
 
   private void softDeletedSenderGuard() throws Exception {
@@ -841,6 +937,7 @@ public final class ZenithSocialRegression {
     friends();
     bestFriendAccountQuota();
     friendResponseGuards();
+    bidirectionalCleanupAndBlockAcceptGuards();
     mentors();
 
     blockedSocialAndBestCleanup();

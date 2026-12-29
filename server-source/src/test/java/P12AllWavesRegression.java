@@ -104,6 +104,7 @@ public final class P12AllWavesRegression {
         verifyFriendInviteResponseGuards(directory, actor);
         verifyMentorSecurity(directory, actor);
         verifyBlocklistEnforcement(directory, actor);
+        verifyBidirectionalCleanupAndBlockAccept(directory);
         verifyTutorialIdentity(directory, actor);
       } finally {
         P12WaveRouter.shutdownBatchEngine(directory);
@@ -561,6 +562,93 @@ public final class P12AllWavesRegression {
         "unblocked user can apply mentor");
     check(P12FriendMentorService.listBindings(stateDao, 7007).size() == 1,
         "unblocked mentor apply created binding");
+  }
+
+  private static void verifyBidirectionalCleanupAndBlockAccept(Database database) throws Exception {
+    P12WaveStateDao stateDao = new P12WaveStateDao(database, P12WaveRouter.batchEngineFor(database));
+    Session host = makeSession(7007, 42007, "HostLogin");
+    host.accountId(998882L);
+    Session peer = makeSession(7006, 42006, "BlockLogin");
+    peer.accountId(998881L);
+
+    // Complete pending invites left by verifyBlocklistEnforcement into mutual FRIEND + BEST_FRIEND
+    byte[] hostAcceptFriend = new PacketWriter()
+        .u32(1)
+        .bytes(RoleListBuilder.wstr("BlockChar"))
+        .bytes(RoleListBuilder.wstr("HostChar"))
+        .toByteArray();
+    byte[] hostAcceptBest = new PacketWriter()
+        .u32(2)
+        .u64(998881L)
+        .bytes(RoleListBuilder.wstr("BlockLogin"))
+        .toByteArray();
+    byte[] peerAddFriend = new PacketWriter()
+        .bytes(RoleListBuilder.wstr("HostChar"))
+        .bytes(RoleListBuilder.wstr("BlockChar"))
+        .toByteArray();
+    byte[] hostDeleteFriend = new PacketWriter()
+        .bytes(RoleListBuilder.wstr("BlockChar"))
+        .bytes(RoleListBuilder.wstr("HostChar"))
+        .toByteArray();
+    byte[] peerAddBest = new PacketWriter()
+        .bytes(RoleListBuilder.wstr("HostLogin"))
+        .u64(998882L)
+        .toByteArray();
+
+    check(replySucceeded(dispatchAndDecode(database, host, P12SocialService.OP_RESPONSE_ADD_FRIEND, hostAcceptFriend)),
+        "host accepts friend from peer");
+    check(replySucceeded(dispatchAndDecode(database, host, P12FriendMentorService.OP_RESP_ADD_BEST_FRIEND, hostAcceptBest)),
+        "host accepts best friend from peer");
+    check(!replySucceeded(dispatchAndDecode(database, peer, P12FriendMentorService.OP_CANCEL_ADD_FRIEND, peerAddFriend)),
+        "cancel_add_friend rejected on established friendship");
+
+    // Host unilaterally deletes friend and cancels best friend; peer's side must have zero orphan rows
+    check(replySucceeded(dispatchAndDecode(database, host, P12FriendMentorService.OP_DELETE_FRIEND, hostDeleteFriend)),
+        "host deletes friend");
+    check(replySucceeded(dispatchAndDecode(database, host, P12FriendMentorService.OP_CANCEL_BEST_FRIEND, new byte[0])),
+        "host cancels best friend");
+    check(stateDao.loadFriendRelations(7006).isEmpty(), "peer has zero orphan rows after host removal");
+    check(!replySucceeded(dispatchAndDecode(database, peer, P12FriendMentorService.OP_DELETE_FRIEND, peerAddFriend)),
+        "peer repeat delete friend rejected");
+    check(!replySucceeded(dispatchAndDecode(database, peer, P12FriendMentorService.OP_CANCEL_BEST_FRIEND, new byte[0])),
+        "peer repeat cancel best friend rejected");
+
+    // Re-establish mutual FRIEND + BEST_FRIEND, then peer enables deny and blocks host directly
+    check(replySucceeded(dispatchAndDecode(database, peer, P12SocialService.OP_ADD_FRIEND, peerAddFriend)),
+        "peer re-adds host");
+    check(replySucceeded(dispatchAndDecode(database, host, P12SocialService.OP_RESPONSE_ADD_FRIEND, hostAcceptFriend)),
+        "host re-accepts friend");
+    check(replySucceeded(dispatchAndDecode(database, peer, P12FriendMentorService.OP_ADD_BEST_FRIEND, peerAddBest)),
+        "peer re-adds best friend");
+    check(replySucceeded(dispatchAndDecode(database, host, P12FriendMentorService.OP_RESP_ADD_BEST_FRIEND, hostAcceptBest)),
+        "host re-accepts best friend");
+
+    P12WaveRouter.dispatch(
+        database, peer, new Packet(P12FriendMentorService.OP_UPDATE_FRIEND_OPTION, new byte[] {1}), p -> {});
+    check(replySucceeded(dispatchAndDecode(
+            database, peer, P12SocialService.OP_ADD_BLOCKING, RoleListBuilder.wstr("HostChar"))),
+        "peer blocks host");
+    check(stateDao.loadFriendRelations(7007).isEmpty(), "host friendly rows cleared on block");
+    Map<String, String> peerAfterBlock = stateDao.loadFriendRelations(7006);
+    check(peerAfterBlock.size() == 1 && "BLOCKED".equals(peerAfterBlock.get("HostChar")),
+        "peer retains only BLOCKED row");
+    for (int mode : new int[] {1, 2}) {
+      byte[] forgedFriend = new PacketWriter()
+          .u32(mode)
+          .bytes(RoleListBuilder.wstr("BlockChar"))
+          .bytes(RoleListBuilder.wstr("HostChar"))
+          .toByteArray();
+      byte[] forgedBest = new PacketWriter()
+          .u32(mode)
+          .u64(998881L)
+          .bytes(RoleListBuilder.wstr("BlockLogin"))
+          .toByteArray();
+      check(!replySucceeded(dispatchAndDecode(database, host, P12SocialService.OP_RESPONSE_ADD_FRIEND, forgedFriend)),
+          "blocked host friend accept rejected mode=" + mode);
+      check(!replySucceeded(dispatchAndDecode(database, host, P12FriendMentorService.OP_RESP_ADD_BEST_FRIEND, forgedBest)),
+          "blocked host best accept rejected mode=" + mode);
+    }
+    check(stateDao.loadFriendRelations(7007).isEmpty(), "no rows persisted for blocked host");
   }
 
 

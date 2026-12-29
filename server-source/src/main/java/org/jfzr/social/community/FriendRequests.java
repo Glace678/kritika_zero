@@ -89,7 +89,7 @@ public final class FriendRequests {
       return;
     }
     if (opcode == OP_CANCEL_BEST_FRIEND) {
-      ledger.remove(target, BEST);
+      ledger.removeBestFriend(target, accountId);
       return;
     }
     if (opcode == OP_RESP_ADD_BEST_FRIEND) {
@@ -98,6 +98,7 @@ public final class FriendRequests {
         return;
       }
       ledger.requireIncomingInvite(BEST, accountId, 0);
+      ledger.requireNotMutuallyBlocked(BEST, accountId, 0);
     } else if (opcode == OP_ADD_BEST_FRIEND) {
       ledger.requireInvitationsAllowed(accountId, 0);
     }
@@ -187,14 +188,16 @@ public final class FriendRequests {
           ledger.declineIncomingInvite(FRIEND, name, target.accountId(), target.characterId());
         } else {
           ledger.requireIncomingInvite(FRIEND, target.accountId(), target.characterId());
+          ledger.requireNotMutuallyBlocked(FRIEND, target.accountId(), target.characterId());
           ledger.save(name, FRIEND);
         }
       }
       case OP_ADD_BLOCKING -> {
         fields.put("OidFriend_Block", ledger.save(name, BLOCKED));
-        ledger.removeIfPresent(target.login(), BEST);
+        ledger.clearFriendlyRelationsOnBlock(target);
       }
-      case OP_DELETE_FRIEND, OP_CANCEL_ADD_FRIEND -> ledger.remove(name, FRIEND);
+      case OP_DELETE_FRIEND -> ledger.removeFriend(target);
+      case OP_CANCEL_ADD_FRIEND -> ledger.cancelPendingFriend(target);
       case OP_DELETE_BLOCKING -> ledger.remove(name, BLOCKED);
       case OP_CHANGE_MEMO -> ledger.memo(name, FRIEND, (String) fields.get("Memo"));
       case OP_CHANGE_BLOCKING ->
