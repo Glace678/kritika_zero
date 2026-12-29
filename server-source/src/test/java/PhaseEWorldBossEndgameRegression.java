@@ -96,7 +96,7 @@ public final class PhaseEWorldBossEndgameRegression {
     check(catalog == null || catalog.scheduledWindow(now, java.time.ZoneOffset.ofHours(8)).isPresent(),
         "catalog window");
     WorldBossService.BossInstance inst = WorldBossService.spawnInstance(
-        db, 0, 1, "WB_Stage", "WB_Npc", 1000L, now.minusSeconds(10), now.plusSeconds(290));
+        db, 0, 1, "WB_Stage", "WB_Npc", 1000L, now.minusSeconds(10), now.plusSeconds(290), now);
     WorldBossService.DamageResult d1 = WorldBossQueries.recordDamage(db,
         inst.instanceId(), 101L, "HeroA", 1L, 1, 400L, now);
     check(d1.applied() && d1.remainingHp() == 600L && !d1.killedNow(), "d1 hit");
@@ -125,7 +125,8 @@ public final class PhaseEWorldBossEndgameRegression {
     Packet postClaim = WorldBossQueries.rewardPacket(db, 102L, now);
     check(postClaim.body()[16] == 0 && postClaim.body()[17] == 1, "post-claim received");
     WorldBossService.BossInstance exp = WorldBossService.spawnInstance(
-        db, 1, 1, "WB_Exp", "WB_Npc2", 500L, now.minusSeconds(600), now.minusSeconds(10));
+        db, 1, 1, "WB_Exp", "WB_Npc2", 500L, now.minusSeconds(600), now.minusSeconds(10),
+        now.minusSeconds(600));
     check(WorldBossService.expireOverdue(db, now) == 1 && exp.instanceId() > 0, "expire overdue");
   }
 

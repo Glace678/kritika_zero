@@ -38,7 +38,7 @@ public final class WorldBossBoardRegression {
   public static void concurrentContribution(Database db) throws Exception {
     Instant now = Instant.parse("2026-12-20T12:01:35Z");
     long instance = WorldBossService.spawnInstance(db, 71, 1, "practice", "practice", 1000L,
-        now.minusSeconds(5), now.plusSeconds(30)).instanceId();
+        now.minusSeconds(5), now.plusSeconds(30), now).instanceId();
     hit(db, instance, 101, now);
     hit(db, instance, 102, now);
     var advanced = new AtomicBoolean();
@@ -122,7 +122,7 @@ public final class WorldBossBoardRegression {
     try (Database db = new Database(tmpDir.resolve("wb.db").toString(),
         new SoloBalance(true, 0, 0, 0, 1, 150, 0))) {
       Instant t0 = Instant.parse("2026-12-21T12:00:00Z");
-      var wb1 = WorldBossService.spawnInstance(db, 0, 1, "S1", "N1", 1000L, t0, t0.plusSeconds(300));
+      var wb1 = WorldBossService.spawnInstance(db, 0, 1, "S1", "N1", 1000L, t0, t0.plusSeconds(300), t0);
       hit(db, wb1.instanceId(), 101, t0.plusSeconds(10));
       var d102 = WorldBossService.recordDamage(db, wb1.instanceId(), 102, "B", 0, 1, 250L, t0.plusSeconds(20));
       check(d102.applied() && "ACTIVE".equals(d102.status()), "wb1 active hit");
@@ -146,7 +146,7 @@ public final class WorldBossBoardRegression {
       }
 
       var wb2 = WorldBossService.spawnInstance(
-          db, 0, 1, "S2", "N2", 1000L, t0.plusSeconds(1000), t0.plusSeconds(1300));
+          db, 0, 1, "S2", "N2", 1000L, t0.plusSeconds(1000), t0.plusSeconds(1300), t0.plusSeconds(1000));
       hit(db, wb2.instanceId(), 101, t0.plusSeconds(1010));
       Instant afterWb2 = t0.plusSeconds(1400);
       Packet wb2Preview = WorldBossQueries.rewardPacket(db, 101L, afterWb2);
@@ -159,7 +159,7 @@ public final class WorldBossBoardRegression {
       }
 
       var wb3 = WorldBossService.spawnInstance(
-          db, 0, 1, "S3", "N3", 1000L, t0.plusSeconds(2000), t0.plusSeconds(2300));
+          db, 0, 1, "S3", "N3", 1000L, t0.plusSeconds(2000), t0.plusSeconds(2300), t0.plusSeconds(2000));
       try (Connection conn = db.open(); var st = conn.createStatement()) {
         st.executeUpdate("INSERT INTO wb_instances(boss_index,boss_level,stage_id,npc_id,"
             + "max_hp,current_hp,status,window_start,window_end) VALUES(1,1,'S4','N4',1000,1000,'ACTIVE',"
@@ -170,7 +170,7 @@ public final class WorldBossBoardRegression {
       }
 
       var wb5 = WorldBossService.spawnInstance(
-          db, 0, 1, "S5", "N5", 1000L, t0.plusSeconds(4000), t0.plusSeconds(4300));
+          db, 0, 1, "S5", "N5", 1000L, t0.plusSeconds(4000), t0.plusSeconds(4300), t0.plusSeconds(4000));
       try (Connection conn = db.open()) {
         check("EXPIRED".equals(WorldBossService.findById(conn, wb3.instanceId()).orElseThrow().status()),
             "spawnInstance expires overdue wb3");
@@ -254,7 +254,7 @@ public final class WorldBossBoardRegression {
     try (Database db = new Database(tmpDir.resolve("wb.db").toString(),
         new SoloBalance(true, 0, 0, 0, 1, 150, 0))) {
       Instant t0 = Instant.parse("2026-12-21T12:00:00Z");
-      var inst = WorldBossService.spawnInstance(db, 0, 1, "S", "N", 1000L, t0, t0.plusSeconds(300));
+      var inst = WorldBossService.spawnInstance(db, 0, 1, "S", "N", 1000L, t0, t0.plusSeconds(300), t0);
       WorldBossService.recordDamage(db, inst.instanceId(), 101L, "A", 0, 1, 400L, t0.plusSeconds(10));
       WorldBossService.recordDamage(db, inst.instanceId(), 102L, "B", 0, 1, 600L, t0.plusSeconds(20));
       try (Connection conn = db.open(); var st = conn.createStatement()) {
