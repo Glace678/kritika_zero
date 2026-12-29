@@ -1,0 +1,298 @@
+/* 【模块职责】验证 SDB 本地化与派生关系构建的事务原子性、受保护回滚与缺表兼容。
+ * 【上游入口与下游输出】独立 main 入口在临时 SQLite 库中调用 LocalizeImporter 与 RelationBuilder。
+ * 【线程模型与不变量】单线程离线回归；每次失败后脏更新必须为 0 且数据库连接租约归零。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】仅操作临时目录中的合成表，不触碰真实资源库或存档。
+ */
+package org.jfzr.data.sdb;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.SQLException;
+import java.util.Arrays;
+import org.jfzr.data.Database;
+import org.jfzr.data.Locale;
+
+public final class SdbTransactionAtomicityRegression {
+  private static final int SNAKE_ROWS = 504;
+
+  private SdbTransactionAtomicityRegression() {}
+
+  public static void main(String[] args) throws Exception {
+    Path workspace = Files.createTempDirectory("sdb-txn-atomicity-");
+    Path resourceRoot = writeSyntheticLocale(workspace.resolve("resource"));
+    Locale.load(resourceRoot.toString());
+
+    verifyLocalizeAndCommitPreservesPrimaryFailure(workspace.resolve("localize-rollback.db"));
+    verifyStatusDefsBatchRollbackAndRecovery(workspace.resolve("status-defs.db"));
+    verifyMissingStatusDefsTable(workspace.resolve("missing-status-defs.db"));
+    verifyRelationBuilderRollbackAndRecovery(workspace.resolve("relation-builder.db"));
+
+    System.out.println("PASS SdbTransactionAtomicityRegression");
+  }
+
+  private static Path writeSyntheticLocale(Path root) throws Exception {
+    Path dir = Files.createDirectories(root.resolve("Common/Database"));
+    var content = new StringBuilder();
+    content.append("tr \"Probe.ItemName\" = \"测试道具\"\n");
+    content.append("tr \"UiAs.Enum.StatusType.StatusType.DIRECT_STAT\" = \"直接属性\"\n");
+    for (int i = 1; i <= SNAKE_ROWS; i++) {
+      String suffix = String.format("%03d", i);
+      content
+          .append("tr \"UiAs.Enum.StatusType.StatusType.STAT_KEY")
+          .append(suffix)
+          .append("\" = \"属性")
+          .append(suffix)
+          .append("\"\n");
+    }
+    Files.writeString(dir.resolve("FontConfig_zh-Hans.txt"), content.toString());
+    return root;
+  }
+
+  private static void verifyLocalizeAndCommitPreservesPrimaryFailure(Path dbPath) throws Exception {
+    try (var db = new Database(dbPath.toString())) {
+      try (Connection conn = db.open(); var stmt = conn.createStatement()) {
+        stmt.execute("CREATE TABLE locale_probe (Name TEXT, Name_cn TEXT)");
+        stmt.execute("INSERT INTO locale_probe VALUES ('Probe.ItemName', NULL)");
+        stmt.execute(
+            "CREATE TRIGGER trg_probe_rollback BEFORE UPDATE ON locale_probe BEGIN "
+                + "SELECT RAISE(ROLLBACK, 'forced_trigger_rollback'); END");
+      }
+
+      IllegalStateException caught = null;
+      try {
+        new LocalizeImporter(db).localizeAll();
+      } catch (IllegalStateException expected) {
+        caught = expected;
+      }
+      require(caught != null, "localizeAndCommit did not throw on trigger rollback");
+      require(
+          caught.getCause() != null
+              && caught.getCause().getMessage() != null
+              && caught.getCause().getMessage().contains("forced_trigger_rollback"),
+          "primary trigger failure was masked: " + caught);
+      require(
+          scalar(db, "SELECT COUNT(*) FROM locale_probe WHERE Name_cn IS NOT NULL") == 0,
+          "dirty row remained after localizeAndCommit rollback");
+      requireZeroLeases(db, "localizeAndCommit failure");
+    }
+  }
+
+  private static void verifyStatusDefsBatchRollbackAndRecovery(Path dbPath) throws Exception {
+    try (var db = new Database(dbPath.toString())) {
+      seedStatusDefs(db);
+      try (Connection conn = db.open(); var stmt = conn.createStatement()) {
+        stmt.execute(
+            "CREATE TRIGGER trg_abort_501 BEFORE UPDATE ON character_status_def "
+                + "WHEN NEW.status_key = 'StatKey501' BEGIN "
+                + "SELECT RAISE(ABORT, 'abort_at_501'); END");
+      }
+
+      IllegalStateException caught = null;
+      try {
+        new LocalizeImporter(db).localizeAll();
+      } catch (IllegalStateException expected) {
+        caught = expected;
+      }
+      require(caught != null, "localizeStatusDefs did not throw on 501st row failure");
+      require(
+          caught.getMessage().contains("character_status_def"),
+          "unexpected exception message: " + caught.getMessage());
+      require(
+          caught.getCause() != null
+              && caught.getCause().getMessage() != null
+              && caught.getCause().getMessage().contains("abort_at_501"),
+          "original failure cause lost: " + caught);
+      require(
+          scalar(db, "SELECT COUNT(*) FROM character_status_def WHERE cn_name IS NOT NULL") == 0,
+          "partial status_def updates leaked after 501st row abort");
+      requireZeroLeases(db, "localizeStatusDefs failure");
+
+      try (Connection conn = db.open(); var stmt = conn.createStatement()) {
+        stmt.execute("DROP TRIGGER trg_abort_501");
+      }
+      var report = new LocalizeImporter(db).localizeAll();
+      require(
+          scalar(db, "SELECT COUNT(*) FROM character_status_def WHERE cn_name IS NOT NULL")
+              == SNAKE_ROWS + 1L,
+          "expected all 505 status_def rows updated after trigger removal");
+      require(report.rowsFilled() == SNAKE_ROWS + 1L, "unexpected report rowsFilled: " + report);
+      requireZeroLeases(db, "localizeStatusDefs recovery");
+    }
+  }
+
+  private static void seedStatusDefs(Database db) throws SQLException {
+    try (Connection conn = db.open(); var stmt = conn.createStatement()) {
+      stmt.execute("CREATE TABLE character_status_def (status_key TEXT PRIMARY KEY, cn_name TEXT)");
+      try (var insert =
+          conn.prepareStatement("INSERT INTO character_status_def(status_key, cn_name) VALUES (?, NULL)")) {
+        insert.setString(1, "DIRECT_STAT");
+        insert.addBatch();
+        for (int i = 1; i <= SNAKE_ROWS; i++) {
+          insert.setString(1, String.format("StatKey%03d", i));
+          insert.addBatch();
+        }
+        insert.executeBatch();
+      }
+    }
+  }
+
+  private static void verifyMissingStatusDefsTable(Path dbPath) throws Exception {
+    try (var db = new Database(dbPath.toString())) {
+      try (Connection conn = db.open(); var stmt = conn.createStatement()) {
+        stmt.execute("CREATE TABLE item_demo (Name TEXT)");
+        stmt.execute("INSERT INTO item_demo VALUES ('Probe.ItemName')");
+      }
+      var report = new LocalizeImporter(db).localizeAll();
+      require(report.tables() == 1 && report.columns() == 1 && report.rowsFilled() == 1,
+          "unexpected report without character_status_def: " + report);
+      require(
+          scalar(db, "SELECT COUNT(*) FROM item_demo WHERE Name_cn = '测试道具'") == 1,
+          "normal table localization failed when character_status_def is absent");
+      requireZeroLeases(db, "missing character_status_def");
+    }
+  }
+
+  private static void verifyRelationBuilderRollbackAndRecovery(Path dbPath) throws Exception {
+    try (var db = new Database(dbPath.toString())) {
+      seedShopTables(db);
+      verifyBuildDerivedRollback(db);
+      verifyContextualSellItemRollback(db);
+      verifyRelationBuilderSuccess(db);
+    }
+  }
+
+  private static void seedShopTables(Database db) throws SQLException {
+    try (Connection conn = db.open(); var stmt = conn.createStatement()) {
+      stmt.execute("CREATE TABLE ShopInfo (row_id INTEGER PRIMARY KEY, Id TEXT, src_file TEXT)");
+      stmt.execute("INSERT INTO ShopInfo VALUES (1, 'SHOP_A', 'Shop_BASE.xml')");
+      stmt.execute("INSERT INTO ShopInfo VALUES (2, 'SHOP_A', 'Shop_CN.xml')");
+
+      stmt.execute(
+          "CREATE TABLE LimitedNpcShopItemInfo "
+              + "(row_id INTEGER PRIMARY KEY, Id TEXT, Shop_row_id INTEGER)");
+      stmt.execute("INSERT INTO LimitedNpcShopItemInfo VALUES (10, 'SHOP_A', 2)");
+
+      stmt.execute(
+          "CREATE TABLE SellItem ("
+              + "row_id INTEGER PRIMARY KEY, "
+              + "Id TEXT, "
+              + "SellItemId TEXT, "
+              + "_parent_type TEXT, "
+              + "_parent_row_id TEXT, "
+              + "_parent_table TEXT)");
+      stmt.execute(
+          "INSERT INTO SellItem VALUES "
+              + "(100, 'ITEM_1', NULL, 'Apple::Sdb::ShopInfo', '2', 'ShopInfo')");
+      stmt.execute(
+          "INSERT INTO SellItem VALUES "
+              + "(101, 'LIMIT_1', 'ITEM_1', 'Apple::Sdb::LimitedNpcShopItemInfo', '10', 'LimitedNpcShopItemInfo')");
+    }
+  }
+
+  private static void verifyBuildDerivedRollback(Database db) throws SQLException {
+    try (Connection conn = db.open(); var stmt = conn.createStatement()) {
+      stmt.execute(
+          "CREATE TRIGGER trg_fail_derived BEFORE UPDATE ON SellItem BEGIN "
+              + "SELECT RAISE(ABORT, 'fail_derived'); END");
+    }
+
+    new RelationBuilder(db).build();
+    requireZeroLeases(db, "buildDerived failure");
+    require(
+        !hasColumn(db, "ShopInfo", "Region") && !hasColumn(db, "ShopInfo", "IsCanonical"),
+        "ShopInfo derived columns leaked after buildDerived rollback");
+    require(
+        !hasColumn(db, "SellItem", "RowKind"),
+        "SellItem RowKind leaked after buildDerived rollback");
+
+    try (Connection conn = db.open(); var stmt = conn.createStatement()) {
+      stmt.execute("DROP TRIGGER trg_fail_derived");
+    }
+  }
+
+  private static void verifyContextualSellItemRollback(Database db) throws SQLException {
+    try (Connection conn = db.open(); var stmt = conn.createStatement()) {
+      stmt.execute("ALTER TABLE SellItem ADD COLUMN Shop_row_id INTEGER");
+      stmt.execute("ALTER TABLE SellItem ADD COLUMN SellItemRef_shop_id TEXT");
+      stmt.execute("ALTER TABLE SellItem ADD COLUMN SellItemRef_row_id INTEGER");
+      stmt.execute(
+          "CREATE TRIGGER trg_fail_contextual BEFORE UPDATE OF SellItemRef_row_id ON SellItem "
+              + "BEGIN SELECT RAISE(ABORT, 'fail_contextual'); END");
+    }
+
+    new RelationBuilder(db).build();
+    requireZeroLeases(db, "buildContextualSellItem failure");
+    require(
+        scalar(db, "SELECT COUNT(*) FROM ShopInfo WHERE IsCanonical = 1 AND Region = 'CN'") == 1,
+        "buildDerived should commit independently before buildContextualSellItem fails");
+    require(
+        scalar(
+                db,
+                "SELECT COUNT(*) FROM SellItem WHERE Shop_row_id IS NOT NULL "
+                    + "OR SellItemRef_shop_id IS NOT NULL OR SellItemRef_row_id IS NOT NULL")
+            == 0,
+        "SellItem contextual updates leaked after buildContextualSellItem rollback");
+
+    try (Connection conn = db.open(); var stmt = conn.createStatement()) {
+      stmt.execute("DROP TRIGGER trg_fail_contextual");
+    }
+  }
+
+  private static void verifyRelationBuilderSuccess(Database db) throws SQLException {
+    var report = new RelationBuilder(db).build();
+    requireZeroLeases(db, "RelationBuilder success");
+    require(
+        scalar(db, "SELECT COUNT(*) FROM ShopInfo WHERE Region = 'CN' AND IsCanonical = 1") == 1,
+        "canonical CN shop not marked");
+    require(
+        scalar(db, "SELECT COUNT(*) FROM ShopInfo WHERE Region = 'BASE' AND IsCanonical = 0") == 1,
+        "non-canonical BASE shop not marked");
+    require(
+        scalar(db, "SELECT COUNT(*) FROM SellItem WHERE RowKind = 'GOODS' AND Shop_row_id = 2")
+            == 1,
+        "GOODS SellItem row mismatch");
+    require(
+        scalar(
+                db,
+                "SELECT COUNT(*) FROM SellItem WHERE RowKind = 'LIMIT' AND Shop_row_id = 2 "
+                    + "AND SellItemRef_shop_id = 'SHOP_A' AND SellItemRef_row_id = 100")
+            == 1,
+        "LIMIT SellItem contextual pointer mismatch");
+    require(report.pointerRows() >= 1, "expected resolved contextual SellItem count >= 1: " + report);
+  }
+
+  private static boolean hasColumn(Database db, String table, String column) throws SQLException {
+    try (Connection conn = db.open();
+        var stmt = conn.createStatement();
+        var rows = stmt.executeQuery("PRAGMA table_info(\"" + table + "\")")) {
+      while (rows.next()) {
+        if (column.equals(rows.getString("name"))) {
+          return true;
+        }
+      }
+      return false;
+    }
+  }
+
+  private static long scalar(Database db, String sql) throws SQLException {
+    try (Connection conn = db.open();
+        var stmt = conn.createStatement();
+        var rows = stmt.executeQuery(sql)) {
+      return rows.next() ? rows.getLong(1) : 0L;
+    }
+  }
+
+  private static void requireZeroLeases(Database db, String phase) {
+    int[] counts = db.openLeaseCounts();
+    require(
+        counts[0] == 0 && counts[1] == 0 && counts[2] == 0,
+        "non-zero database leases after " + phase + ": " + Arrays.toString(counts));
+  }
+
+  private static void require(boolean condition, String reason) {
+    if (!condition) {
+      throw new AssertionError(reason);
+    }
+  }
+}

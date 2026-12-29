@@ -18,6 +18,7 @@ import java.util.Set;
 import java.util.regex.Pattern;
 import org.jfzr.data.Database;
 import org.jfzr.data.Locale;
+import org.jfzr.data.dao.TransactionRollback;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -86,7 +87,7 @@ public final class LocalizeImporter {
         connection.commit();
         return result;
       } catch (SQLException | RuntimeException failure) {
-        connection.rollback();
+        TransactionRollback.connection(connection, failure);
         throw failure;
       }
     } catch (SQLException failure) {
@@ -226,31 +227,48 @@ public final class LocalizeImporter {
   }
 
   private int localizeStatusDefs(Map<String, String> translations) {
-    int number = 0;
-    String currentText =
-        "UPDATE character_status_def SET cn_name =  (SELECT zh FROM locale_text WHERE key = 'UiAs.Enum.StatusType.StatusType.' || status_key) WHERE (cn_name IS NULL OR cn_name = '') AND EXISTS (SELECT 1 FROM locale_text  WHERE key = 'UiAs.Enum.StatusType.StatusType.' || status_key)";
-
-    try (Connection connection = this.db.open();
-        Statement statement = connection.createStatement(); ) {
-      number = statement.executeUpdate(currentText);
-    } catch (Exception failure) {
-      log.warn("\u5c5e\u6027\u4e2d\u6587\u540d\u8865\u9f50\u5931\u8d25: {}", failure.toString());
-      return 0;
+    try (Connection connection = this.db.open()) {
+      if (!hasTable(connection, "character_status_def")) {
+        return 0;
+      }
+      connection.setAutoCommit(false);
+      try {
+        int number = updateStatusDefsDirect(connection);
+        number += this.localizeStatusDefsSnake(connection, translations);
+        connection.commit();
+        if (number > 0) {
+          log.info("  character_status_def.cn_name : {} \u884c", number);
+        }
+        return number;
+      } catch (SQLException | RuntimeException failure) {
+        TransactionRollback.connection(connection, failure);
+        throw failure;
+      }
+    } catch (SQLException failure) {
+      throw new IllegalStateException(
+          "Localization transaction failed for table character_status_def", failure);
     }
+  }
 
-    try (Connection currentConnection = db.open()) {
-      number += this.localizeStatusDefsSnake(currentConnection, translations);
-    } catch (Exception currentFailure) {
-      log.warn(
-          "\u5c5e\u6027\u4e2d\u6587\u540d(SNAKE)\u8865\u9f50\u5931\u8d25: {}",
-          currentFailure.toString());
+  private static boolean hasTable(Connection connection, String table) throws SQLException {
+    String sql = "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?";
+    try (PreparedStatement query = connection.prepareStatement(sql)) {
+      query.setString(1, table);
+      try (ResultSet rows = query.executeQuery()) {
+        return rows.next();
+      }
     }
+  }
 
-    if (number > 0) {
-      log.info("  character_status_def.cn_name : {} \u884c", number);
+  private static int updateStatusDefsDirect(Connection connection) throws SQLException {
+    String sql =
+        "UPDATE character_status_def SET cn_name = "
+            + "(SELECT zh FROM locale_text WHERE key = 'UiAs.Enum.StatusType.StatusType.' || status_key) "
+            + "WHERE (cn_name IS NULL OR cn_name = '') "
+            + "AND EXISTS (SELECT 1 FROM locale_text WHERE key = 'UiAs.Enum.StatusType.StatusType.' || status_key)";
+    try (Statement statement = connection.createStatement()) {
+      return statement.executeUpdate(sql);
     }
-
-    return number;
   }
 
   private int localizeStatusDefsSnake(Connection connection, Map<String, String> translations)
