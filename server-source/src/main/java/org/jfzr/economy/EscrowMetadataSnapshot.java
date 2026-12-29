@@ -1,5 +1,5 @@
-// 【模块职责】按 item_uid 快照并原子恢复托管装备的附魔词条与双强化保底进度。
-// 【上游入口与下游输出】供 TradeModels 提取/恢复调用；读写 economy_escrow_enchants 与 economy_escrow_pity。
+// 【模块职责】按 item_uid 快照并原子恢复托管装备的附魔词条、双强化保底及染色/属性/宝石/星蚀/基础属性元数据。
+// 【上游入口与下游输出】供 TradeModels 提取/恢复调用；读写 economy_escrow_enchants、economy_escrow_pity 及 6 张扩展快照表。
 // 【线程模型与不变量】所有读写均在调用方 BEGIN IMMEDIATE 事务内执行；已存在同 UID 快照时拒绝覆盖。
 // 【安全修改指南（供人类与轻量 AI 阅读）】变更附魔或保底列结构后运行 PhaseDEconomyRegression 与 ZenithLedgerRegression。
 
@@ -54,6 +54,7 @@ final class EscrowMetadataSnapshot {
           ) STRICT
           """);
     }
+    EscrowExtendedMetadataSnapshot.ensureTables(connection);
   }
 
   static void capture(Connection connection, long ownerId, long rowId, long escrowUid)
@@ -62,12 +63,14 @@ final class EscrowMetadataSnapshot {
     rejectExistingSnapshot(connection, escrowUid);
     captureEnchants(connection, rowId, escrowUid);
     capturePity(connection, ownerId, rowId, escrowUid);
+    EscrowExtendedMetadataSnapshot.capture(connection, ownerId, rowId, escrowUid);
   }
 
   static void restore(Connection connection, long ownerId, long newRowId, long itemUid)
       throws SQLException {
     restoreEnchants(connection, ownerId, newRowId, itemUid);
     restorePity(connection, ownerId, newRowId, itemUid);
+    EscrowExtendedMetadataSnapshot.restore(connection, ownerId, newRowId, itemUid);
   }
 
   private static void rejectExistingSnapshot(Connection connection, long itemUid)
@@ -77,6 +80,7 @@ final class EscrowMetadataSnapshot {
     if (enchants != 0L || pity != 0L) {
       throw new IllegalStateException("Escrow metadata snapshot already exists for UID: " + itemUid);
     }
+    EscrowExtendedMetadataSnapshot.rejectExistingSnapshots(connection, itemUid);
   }
 
   private static void captureEnchants(Connection connection, long rowId, long escrowUid)
@@ -242,7 +246,7 @@ final class EscrowMetadataSnapshot {
     }
   }
 
-  private static long count(Connection connection, String sql, Object... args) throws SQLException {
+  static long count(Connection connection, String sql, Object... args) throws SQLException {
     try (PreparedStatement stmt = connection.prepareStatement(sql)) {
       for (int i = 0; i < args.length; i++) {
         stmt.setObject(i + 1, args[i]);

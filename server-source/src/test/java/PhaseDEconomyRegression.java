@@ -87,6 +87,7 @@ public final class PhaseDEconomyRegression {
       testTradeUidCollisionSelfHealingAndRecoveryIsolation();
       testMixedMailDoubleEntryConservation(db);
       testEscrowEnchantAndPityPreservation(db);
+      testEscrowExtendedMetadataRoundTrip();
       testFallbackTradeTradabilityAndEscrowDia();
       AuctionExpiryAndPriceRegression.wireStackAndUnifiedLimit();
       testTradeDisconnectAutoCancel(db);
@@ -1635,5 +1636,247 @@ public final class PhaseDEconomyRegression {
     // Clean up corrupt test fixture rows.
     exec(db, "DELETE FROM trade_escrow_currency WHERE trade_id='" + bad.tradeId() + "'");
     exec(db, "DELETE FROM trade_sessions WHERE trade_id='" + bad.tradeId() + "'");
+  }
+
+  private static void testEscrowExtendedMetadataRoundTrip() throws Exception {
+    Path dir = Files.createTempDirectory("jfzr-escrow-ext-meta-");
+    try (Database db = new Database(dir.resolve("ext-meta.db").toString(), SoloBalance.VANILLA)) {
+      initSchema(db);
+      createExtendedMetadataTables(db);
+      // 1. Face-to-face trade: cancel return (Alice -> Alice) & settle (Alice -> Bob).
+      long tradeUid = 4001L;
+      long tradeRow0 = seedExtendedMetadataItem(db, 1L, tradeUid);
+      var trade = new TradeTransactionService(db, java.time.Clock.systemUTC(), 0L);
+      int slot0 = (int) scalar(db, "SELECT slot_index FROM character_inventory WHERE id=" + tradeRow0);
+      var cancelSess = trade.beginOpenTrade(1L, 2L, "Bob");
+      trade.putItem(1L, cancelSess.tradeId(), 0, slot0, 1, tradeUid);
+      assertExtendedSnapshotHeld(db, tradeUid, tradeRow0, "trade cancel escrow");
+      trade.cancelTrade(1L, cancelSess.tradeId());
+      long tradeRow1 = assertExtendedMetadataRestored(db, tradeUid, 1L, tradeRow0, "trade cancel");
+
+      int slot1 = (int) scalar(db, "SELECT slot_index FROM character_inventory WHERE id=" + tradeRow1);
+      var settleSess = trade.beginOpenTrade(1L, 2L, "Bob");
+      trade.putItem(1L, settleSess.tradeId(), 0, slot1, 1, tradeUid);
+      assertExtendedSnapshotHeld(db, tradeUid, tradeRow1, "trade settle escrow");
+      trade.firstConfirm(1L, settleSess.tradeId());
+      trade.secondConfirmAndSettle(2L, settleSess.tradeId());
+      assertExtendedMetadataRestored(db, tradeUid, 2L, tradeRow1, "trade settle");
+
+      // 2. Ordinary mail: send & claim (Alice -> Bob).
+      long mailUid = 4002L;
+      long mailRow0 = seedExtendedMetadataItem(db, 1L, mailUid);
+      int mailSlot = (int) scalar(db, "SELECT slot_index FROM character_inventory WHERE id=" + mailRow0);
+      var mail = new MailService(db);
+      var sent = mail.sendMail(
+          1L, "Bob", "ExtMeta", "All 6 tables", 0L, 0L, 0L,
+          List.of(new AttachmentSpec(0, mailSlot, 1)));
+      assertExtendedSnapshotHeld(db, mailUid, mailRow0, "mail escrow");
+      mail.claimDetailed(2L, sent.mailId());
+      assertExtendedMetadataRestored(db, mailUid, 2L, mailRow0, "mail claim");
+
+      // 3. Auction: cancel return (Alice -> Alice) & buyout (Alice -> Bob).
+      long aucUid = 4003L;
+      long aucRow0 = seedExtendedMetadataItem(db, 1L, aucUid);
+      int aucSlot0 = (int) scalar(db, "SELECT slot_index FROM character_inventory WHERE id=" + aucRow0);
+      var cancelList = Phase9Auction.listItem(db, 1L, 0, aucSlot0, 1, 1000L, 0L, 1, 3000L);
+      assertExtendedSnapshotHeld(db, aucUid, aucRow0, "auction cancel escrow");
+      Phase9Auction.cancelListing(db, 1L, cancelList.listingId(), 3010L);
+      long aucRow1 = assertExtendedMetadataRestored(db, aucUid, 1L, aucRow0, "auction cancel");
+
+      int aucSlot1 = (int) scalar(db, "SELECT slot_index FROM character_inventory WHERE id=" + aucRow1);
+      var buyList = Phase9Auction.listItem(db, 1L, 0, aucSlot1, 1, 1000L, 0L, 1, 3020L);
+      assertExtendedSnapshotHeld(db, aucUid, aucRow1, "auction buyout escrow");
+      Phase9Auction.buyout(db, 2L, buyList.listingId(), 3030L);
+      assertExtendedMetadataRestored(db, aucUid, 2L, aucRow1, "auction buyout");
+
+      testExtendedMetadataGuardrails(db, mail);
+    }
+  }
+
+  private static void createExtendedMetadataTables(Database db) throws Exception {
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("CREATE TABLE IF NOT EXISTS p3_dye("
+          + "instance INTEGER NOT NULL REFERENCES character_inventory(id) ON DELETE CASCADE,"
+          + "channel INTEGER NOT NULL CHECK(channel BETWEEN 0 AND 3),"
+          + "color INTEGER NOT NULL, PRIMARY KEY(instance,channel))");
+      st.execute("CREATE TABLE IF NOT EXISTS equipment_instance_status("
+          + "instance_id INTEGER NOT NULL,"
+          + "kind TEXT NOT NULL CHECK(kind IN ('STATUS','BASE','ENHANCE')),"
+          + "status_key TEXT NOT NULL, value REAL NOT NULL, source TEXT NOT NULL,"
+          + "PRIMARY KEY(instance_id,kind,status_key))");
+      st.execute("CREATE TABLE IF NOT EXISTS p12_item_jewel_sockets("
+          + "character_id INTEGER NOT NULL, item_row_id INTEGER NOT NULL,"
+          + "socket_count INTEGER NOT NULL DEFAULT 0 CHECK(socket_count BETWEEN 0 AND 2),"
+          + "primary_socket_shape_id TEXT NOT NULL DEFAULT '',"
+          + "secondary_socket_shape_id TEXT NOT NULL DEFAULT '',"
+          + "primary_jewel_id TEXT NOT NULL DEFAULT '',"
+          + "secondary_jewel_id TEXT NOT NULL DEFAULT '',"
+          + "updated_at INTEGER NOT NULL, PRIMARY KEY(character_id,item_row_id))");
+      st.execute("CREATE TABLE IF NOT EXISTS p12_item_star_engrave("
+          + "character_id INTEGER NOT NULL, item_row_id INTEGER NOT NULL,"
+          + "star_level INTEGER NOT NULL DEFAULT 0 CHECK(star_level >= 0),"
+          + "updated_at INTEGER NOT NULL, PRIMARY KEY(character_id,item_row_id))");
+      st.execute("CREATE TABLE IF NOT EXISTS p12_item_star_engrave_pieces("
+          + "character_id INTEGER NOT NULL, item_row_id INTEGER NOT NULL,"
+          + "piece_slot INTEGER NOT NULL CHECK(piece_slot >= 0),"
+          + "active INTEGER NOT NULL DEFAULT 0 CHECK(active IN (0,1)),"
+          + "attempt_count INTEGER NOT NULL DEFAULT 0 CHECK(attempt_count >= 0),"
+          + "updated_at INTEGER NOT NULL, PRIMARY KEY(character_id,item_row_id,piece_slot))");
+      st.execute("CREATE TABLE IF NOT EXISTS p12_base_status_state("
+          + "character_id INTEGER NOT NULL, instance_id INTEGER NOT NULL,"
+          + "base_status_id TEXT NOT NULL, current_value REAL NOT NULL DEFAULT 0,"
+          + "increase_steps INTEGER NOT NULL DEFAULT 0, override_count INTEGER NOT NULL DEFAULT 0,"
+          + "block_expiration_ms INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL,"
+          + "PRIMARY KEY(character_id,instance_id))");
+    }
+  }
+
+  private static long seedExtendedMetadataItem(Database db, long ownerId, long uid)
+      throws Exception {
+    int slot = freeEquipSlot(db, ownerId);
+    exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+        + "item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level,option_choice) "
+        + "VALUES(" + ownerId + "," + (400 + slot) + "," + slot + "," + uid
+        + ",0,'Equip_Blade_01',10,'RARE',96.0,1,0,0,9,'CRIT+9')");
+    long rowId = scalar(db, "SELECT id FROM character_inventory WHERE item_serial=" + uid);
+    exec(db, "INSERT INTO p3_dye(instance,channel,color) VALUES(" + rowId + ",0,1122867),(" + rowId + ",2,11189196)");
+    exec(db, "INSERT INTO equipment_instance_status(instance_id,kind,status_key,value,source) VALUES"
+        + "(" + rowId + ",'BASE','ATK',125.5,'BASE_ROLL'),"
+        + "(" + rowId + ",'STATUS','CRIT_RATE',8.25,'IDENTIFY'),"
+        + "(" + rowId + ",'ENHANCE','ATK',45.0,'ENHANCE_9')");
+    exec(db, "INSERT INTO p12_item_jewel_sockets(character_id,item_row_id,socket_count,"
+        + "primary_socket_shape_id,secondary_socket_shape_id,primary_jewel_id,secondary_jewel_id,updated_at) "
+        + "VALUES(" + ownerId + "," + rowId + ",2,'SHAPE_CIRCLE','SHAPE_STAR','JEWEL_ATK_5','JEWEL_CRIT_4',1700001001)");
+    exec(db, "INSERT INTO p12_item_star_engrave(character_id,item_row_id,star_level,updated_at) "
+        + "VALUES(" + ownerId + "," + rowId + ",3,1700001002)");
+    exec(db, "INSERT INTO p12_item_star_engrave_pieces(character_id,item_row_id,piece_slot,active,attempt_count,updated_at) VALUES"
+        + "(" + ownerId + "," + rowId + ",0,1,5,1700001003),"
+        + "(" + ownerId + "," + rowId + ",1,0,2,1700001004)");
+    exec(db, "INSERT INTO p12_base_status_state(character_id,instance_id,base_status_id,"
+        + "current_value,increase_steps,override_count,block_expiration_ms,updated_at) "
+        + "VALUES(" + ownerId + "," + rowId + ",'BASE_ATK_TIER1',210.75,4,2,1700099999000,1700001005)");
+    return rowId;
+  }
+
+  private static void assertExtendedSnapshotHeld(Database db, long uid, long oldRowId, String phase)
+      throws Exception {
+    check(scalar(db, "SELECT count(*) FROM character_inventory WHERE item_serial=" + uid) == 0L,
+        phase + ": item extracted");
+    check(scalar(db, "SELECT count(*) FROM economy_escrow_dye WHERE item_uid=" + uid) == 2L,
+        phase + ": dye snapshot held");
+    check(scalar(db, "SELECT count(*) FROM economy_escrow_instance_status WHERE item_uid=" + uid) == 3L,
+        phase + ": instance status snapshot held");
+    check(scalar(db, "SELECT count(*) FROM economy_escrow_jewel_sockets WHERE item_uid=" + uid) == 1L,
+        phase + ": jewel sockets snapshot held");
+    check(scalar(db, "SELECT count(*) FROM economy_escrow_star_engrave WHERE item_uid=" + uid) == 1L,
+        phase + ": star engrave snapshot held");
+    check(scalar(db, "SELECT count(*) FROM economy_escrow_star_engrave_pieces WHERE item_uid=" + uid) == 2L,
+        phase + ": star engrave pieces snapshot held");
+    check(scalar(db, "SELECT count(*) FROM economy_escrow_base_status WHERE item_uid=" + uid) == 1L,
+        phase + ": base status snapshot held");
+    assertZeroSourceRowsForId(db, oldRowId, phase);
+  }
+
+  private static long assertExtendedMetadataRestored(
+      Database db, long uid, long ownerId, long oldRowId, String phase) throws Exception {
+    long newRowId = scalar(db, "SELECT id FROM character_inventory WHERE item_serial=" + uid);
+    check(newRowId > 0L && newRowId != oldRowId, phase + ": new row id assigned");
+    check(scalar(db, "SELECT character_id FROM character_inventory WHERE id=" + newRowId) == ownerId,
+        phase + ": final owner updated");
+    check(scalar(db, "SELECT count(*) FROM p3_dye WHERE instance=" + newRowId
+        + " AND ((channel=0 AND color=1122867) OR (channel=2 AND color=11189196))") == 2L,
+        phase + ": p3_dye dual channels restored");
+    check(scalar(db, "SELECT count(*) FROM equipment_instance_status WHERE instance_id=" + newRowId
+        + " AND ((kind='BASE' AND status_key='ATK' AND value=125.5 AND source='BASE_ROLL')"
+        + " OR (kind='STATUS' AND status_key='CRIT_RATE' AND value=8.25 AND source='IDENTIFY')"
+        + " OR (kind='ENHANCE' AND status_key='ATK' AND value=45.0 AND source='ENHANCE_9'))") == 3L,
+        phase + ": equipment_instance_status restored");
+    check(scalar(db, "SELECT count(*) FROM p12_item_jewel_sockets WHERE character_id=" + ownerId
+        + " AND item_row_id=" + newRowId
+        + " AND socket_count=2 AND primary_socket_shape_id='SHAPE_CIRCLE'"
+        + " AND secondary_socket_shape_id='SHAPE_STAR' AND primary_jewel_id='JEWEL_ATK_5'"
+        + " AND secondary_jewel_id='JEWEL_CRIT_4' AND updated_at=1700001001") == 1L,
+        phase + ": p12_item_jewel_sockets restored");
+    check(scalar(db, "SELECT count(*) FROM p12_item_star_engrave WHERE character_id=" + ownerId
+        + " AND item_row_id=" + newRowId + " AND star_level=3 AND updated_at=1700001002") == 1L,
+        phase + ": p12_item_star_engrave restored");
+    check(scalar(db, "SELECT count(*) FROM p12_item_star_engrave_pieces WHERE character_id=" + ownerId
+        + " AND item_row_id=" + newRowId
+        + " AND ((piece_slot=0 AND active=1 AND attempt_count=5 AND updated_at=1700001003)"
+        + " OR (piece_slot=1 AND active=0 AND attempt_count=2 AND updated_at=1700001004))") == 2L,
+        phase + ": p12_item_star_engrave_pieces restored");
+    check(scalar(db, "SELECT count(*) FROM p12_base_status_state WHERE character_id=" + ownerId
+        + " AND instance_id=" + newRowId + " AND base_status_id='BASE_ATK_TIER1'"
+        + " AND current_value=210.75 AND increase_steps=4 AND override_count=2"
+        + " AND block_expiration_ms=1700099999000 AND updated_at=1700001005") == 1L,
+        phase + ": p12_base_status_state restored");
+    assertZeroSourceRowsForId(db, oldRowId, phase);
+    assertZeroExtendedSnapshots(db, uid, phase);
+    return newRowId;
+  }
+
+  private static void assertZeroSourceRowsForId(Database db, long rowId, String phase)
+      throws Exception {
+    check(scalar(db, "SELECT count(*) FROM p3_dye WHERE instance=" + rowId) == 0L,
+        phase + ": zero old p3_dye rows");
+    check(scalar(db, "SELECT count(*) FROM equipment_instance_status WHERE instance_id=" + rowId) == 0L,
+        phase + ": zero old equipment_instance_status rows");
+    check(scalar(db, "SELECT count(*) FROM p12_item_jewel_sockets WHERE item_row_id=" + rowId) == 0L,
+        phase + ": zero old p12_item_jewel_sockets rows");
+    check(scalar(db, "SELECT count(*) FROM p12_item_star_engrave WHERE item_row_id=" + rowId) == 0L,
+        phase + ": zero old p12_item_star_engrave rows");
+    check(scalar(db, "SELECT count(*) FROM p12_item_star_engrave_pieces WHERE item_row_id=" + rowId) == 0L,
+        phase + ": zero old p12_item_star_engrave_pieces rows");
+    check(scalar(db, "SELECT count(*) FROM p12_base_status_state WHERE instance_id=" + rowId) == 0L,
+        phase + ": zero old p12_base_status_state rows");
+  }
+
+  private static void assertZeroExtendedSnapshots(Database db, long uid, String phase)
+      throws Exception {
+    check(scalar(db, "SELECT count(*) FROM economy_escrow_dye WHERE item_uid=" + uid) == 0L,
+        phase + ": dye snapshot cleared");
+    check(scalar(db, "SELECT count(*) FROM economy_escrow_instance_status WHERE item_uid=" + uid) == 0L,
+        phase + ": instance status snapshot cleared");
+    check(scalar(db, "SELECT count(*) FROM economy_escrow_jewel_sockets WHERE item_uid=" + uid) == 0L,
+        phase + ": jewel sockets snapshot cleared");
+    check(scalar(db, "SELECT count(*) FROM economy_escrow_star_engrave WHERE item_uid=" + uid) == 0L,
+        phase + ": star engrave snapshot cleared");
+    check(scalar(db, "SELECT count(*) FROM economy_escrow_star_engrave_pieces WHERE item_uid=" + uid) == 0L,
+        phase + ": star engrave pieces snapshot cleared");
+    check(scalar(db, "SELECT count(*) FROM economy_escrow_base_status WHERE item_uid=" + uid) == 0L,
+        phase + ": base status snapshot cleared");
+  }
+
+  private static void testExtendedMetadataGuardrails(Database db, MailService mail)
+      throws Exception {
+    long uid = 4004L;
+    long rowId = seedExtendedMetadataItem(db, 1L, uid);
+    int slot = (int) scalar(db, "SELECT slot_index FROM character_inventory WHERE id=" + rowId);
+    // A. Duplicate UID in new snapshot table must reject capture and roll back cleanly.
+    exec(db, "INSERT INTO economy_escrow_dye(item_uid,channel,color) VALUES(" + uid + ",0,1)");
+    expectFail(() -> Phase9Auction.listItem(db, 1L, 0, slot, 1, 500L, 0L, 1, 4000L),
+        "duplicate dye snapshot UID rejected");
+    exec(db, "DELETE FROM economy_escrow_dye WHERE item_uid=" + uid);
+    check(scalar(db, "SELECT count(*) FROM p3_dye WHERE instance=" + rowId) == 2L,
+        "snapshot collision rollback preserves p3_dye");
+
+    // B. Mismatched character_id in P12 table must reject capture instead of silently skipping.
+    exec(db, "UPDATE p12_item_jewel_sockets SET character_id=2 WHERE item_row_id=" + rowId);
+    expectFail(() -> Phase9Auction.listItem(db, 1L, 0, slot, 1, 500L, 0L, 1, 4010L),
+        "mismatched P12 owner rejected on capture");
+    exec(db, "UPDATE p12_item_jewel_sockets SET character_id=1 WHERE item_row_id=" + rowId);
+
+    // C. Missing target source table on restore must fail and keep snapshot intact.
+    var sent = mail.sendMail(
+        1L, "Bob", "MissingTable", "Guardrail", 0L, 0L, 0L,
+        List.of(new AttachmentSpec(0, slot, 1)));
+    exec(db, "DROP TABLE p12_base_status_state");
+    expectFail(() -> mail.claimDetailed(2L, sent.mailId()),
+        "missing target table rejects restore without dropping snapshot");
+    check(scalar(db, "SELECT count(*) FROM economy_escrow_base_status WHERE item_uid=" + uid) == 1L,
+        "failed restore preserves economy_escrow_base_status snapshot");
+    createExtendedMetadataTables(db);
+    mail.claimDetailed(2L, sent.mailId());
+    assertExtendedMetadataRestored(db, uid, 2L, rowId, "recovered after table recreated");
   }
 }
