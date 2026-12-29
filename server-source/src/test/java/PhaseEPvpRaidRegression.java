@@ -204,27 +204,88 @@ public final class PhaseEPvpRaidRegression {
     expectReject(() -> GuildExpeditionService.settleAndDistributeDiamonds(dao, run, 101L), "double exped settle");
   }
 
-  private static void testPartyMiniGameRealScoring(P12WaveStateDao dao) {
+  private static void testPartyMiniGameRealScoring(P12WaveStateDao dao) throws Exception {
+    try (Connection conn = dao.database().open(); Statement stmt = conn.createStatement()) {
+      stmt.execute("CREATE TABLE IF NOT EXISTS game_character("
+          + "id INTEGER PRIMARY KEY, gold INTEGER NOT NULL DEFAULT 0, dia INTEGER NOT NULL DEFAULT 0)");
+      stmt.execute("INSERT OR IGNORE INTO game_character(id, gold, dia) VALUES(500, 0, 0),(501, 0, 0),(502, 0, 0)");
+    }
+    for (int i = 0; i < 3; i++) {
+      Map<String, Object> ov = new LinkedHashMap<>();
+      PartyMiniGameService.handlePacket(dao, 500, null,
+          new Packet(PartyMiniGameService.OP_END_EVENT_STAGE, new byte[0]), ov);
+      check(!Integer.valueOf(0).equals(ov.get("Result")), "unstarted end packet rejected");
+    }
+    check(queryLong(dao, "SELECT COUNT(*) FROM minigame_match") == 0L, "unstarted end creates no room");
+    check(queryLong(dao, "SELECT gold FROM game_character WHERE id=500") == 0L, "unstarted end grants zero gold");
+
     long m = PartyMiniGameService.autoMatch(dao, 501, "M1", 1);
     long m2 = PartyMiniGameService.autoMatch(dao, 502, "M2", 1);
     check(m > 0 && m == m2, "minigame matched");
-    check(PartyMiniGameService.selectMode(dao, m, 2), "mode changed");
+    check(PartyMiniGameService.autoMatch(dao, 501, "M1", 1) == m, "single active room per player");
+    check(!PartyMiniGameService.selectMode(dao, m, 502, 2), "non-host cannot select mode");
+    check(PartyMiniGameService.selectMode(dao, m, 501, 2), "host mode changed");
     check(PartyMiniGameService.setReady(dao, m, 501, true), "ready 501");
-    check(PartyMiniGameService.startMatch(dao, m, 501, 10000L), "started");
+    check(!PartyMiniGameService.startMatch(dao, m, 501, 10000L), "cannot start until all ready");
+    check(PartyMiniGameService.setReady(dao, m, 502, true), "ready 502");
+    check(!PartyMiniGameService.startMatch(dao, m, 502, 10000L), "non-host cannot start");
+    check(PartyMiniGameService.startMatch(dao, m, 501, 10000L), "host started");
+
+    expectReject(() -> PartyMiniGameService.performAction(dao, m, 502, 2, 14000L), "out of turn action");
     var a1 = PartyMiniGameService.performAction(dao, m, 501, 6, 15000L);
-    check(a1.newPos() == 6 && a1.deltaScore() == 105, "roll 6 -> tile 6 bonus 45 => 105 (not 100)");
+    check(a1.newPos() == 6 && a1.deltaScore() == 105 && a1.nextActorId() == 502,
+        "roll 6 -> tile 6 bonus 45 => 105 and rotates to 502");
     var a2 = PartyMiniGameService.performAction(dao, m, 502, 2, 16000L);
-    check(a2.newPos() == 2 && a2.deltaScore() == 25, "roll 2 -> tile 2 => 25");
+    check(a2.newPos() == 2 && a2.deltaScore() == 25 && a2.nextActorId() == 501,
+        "roll 2 -> tile 2 => 25 and rotates to 501");
+    expectReject(() -> PartyMiniGameService.goalEventStage(dao, m, 501, 20000L), "goal before lap");
+    expectReject(() -> PartyMiniGameService.endEventStage(dao, m, 25000L), "early end rejected");
+
+    PartyMiniGameService.performAction(dao, m, 501, 6, 21000L);
+    PartyMiniGameService.performAction(dao, m, 502, 2, 22000L);
+    PartyMiniGameService.performAction(dao, m, 501, 6, 23000L);
+    PartyMiniGameService.performAction(dao, m, 502, 2, 24000L);
+    var lapMove = PartyMiniGameService.performAction(dao, m, 501, 6, 25000L);
+    check(lapMove.newPos() == 0, "501 completed full lap");
     var late = PartyMiniGameService.performAction(dao, m, 502, 4, 250000L);
     check(late.timeOverCount() == 1 && late.deltaScore() == 0, "timeout recorded");
+
     long lap = PartyMiniGameService.goalEventStage(dao, m, 501, 40000L);
     check(lap == 30000L, "real lap ms");
+    long scoreAfterGoal = queryLong(dao,
+        "SELECT score FROM minigame_player WHERE match_id=" + m + " AND character_id=501");
+    expectReject(() -> PartyMiniGameService.goalEventStage(dao, m, 501, 41000L), "duplicate goal");
+    check(queryLong(dao,
+        "SELECT score FROM minigame_player WHERE match_id=" + m + " AND character_id=501") == scoreAfterGoal,
+        "duplicate goal keeps score unchanged");
+
+    PartyMiniGameService.performAction(dao, m, 501, 1, 42000L);
+    PartyMiniGameService.performAction(dao, m, 502, 1, 43000L);
+    expectReject(() -> PartyMiniGameService.performAction(dao, m, 501, 1, 44000L), "exceeds max_rounds");
+
     var end1 = PartyMiniGameService.endEventStage(dao, m, 50000L);
     var end2 = PartyMiniGameService.endEventStage(dao, m, 50000L);
     check(end1.newlySettled() && !end2.newlySettled(), "end stage idempotent");
     var winner = end1.rankings().get(0);
     check(winner.characterId() == 501 && winner.rewardGold() > end1.rankings().get(1).rewardGold(),
         "winner reward higher");
+    check(queryLong(dao, "SELECT gold FROM game_character WHERE id=501") == winner.rewardGold(),
+        "winner gold credited once");
+
+    long capRoom = PartyMiniGameService.autoMatch(dao, 511, "C1", 3);
+    check(PartyMiniGameService.autoMatch(dao, 512, "C2", 3) == capRoom, "cap player 2");
+    check(PartyMiniGameService.autoMatch(dao, 513, "C3", 3) == capRoom, "cap player 3");
+    check(PartyMiniGameService.autoMatch(dao, 514, "C4", 3) == capRoom, "cap player 4");
+    long overflowRoom = PartyMiniGameService.autoMatch(dao, 515, "C5", 3);
+    check(overflowRoom > 0L && overflowRoom != capRoom, "5th player routed to new lobby");
+  }
+
+  private static long queryLong(P12WaveStateDao dao, String sql) throws Exception {
+    try (Connection conn = dao.database().open();
+        Statement stmt = conn.createStatement();
+        var rs = stmt.executeQuery(sql)) {
+      return rs.next() ? rs.getLong(1) : 0L;
+    }
   }
 
   private static void testOpcodeCoverageCounts() {
