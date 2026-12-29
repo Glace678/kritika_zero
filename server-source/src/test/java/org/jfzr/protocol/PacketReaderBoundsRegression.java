@@ -1,6 +1,6 @@
-/* 【模块职责】验证 PacketReader 构造偏移与 bytes()/lenPrefixedUtf8()/rest() 的分配前边界校验。
+/* 【模块职责】验证 PacketReader 构造偏移、标量读取与 bytes()/lenPrefixedUtf8()/rest() 的前置边界校验。
  * 【上游入口与下游输出】独立运行无资产回归测试，输出通过计数；不依赖数据库或网络。
- * 【线程模型与不变量】纯内存单线程测试；非法偏移或长度必须在分配前抛出 IllegalArgumentException。
+ * 【线程模型与不变量】纯内存单线程测试；非法偏移或截断负载必须在读取或分配前抛出 IllegalArgumentException 且不推进游标。
  * 【安全修改指南（供人类与轻量 AI 阅读）】改动 PacketReader 时同步运行本测试、Phase8PlayabilityRegression 与 WorldBossWireRegression。
  */
 
@@ -14,8 +14,10 @@ public final class PacketReaderBoundsRegression {
 
   public static void main(String[] args) {
     verifyConstructorBounds();
+    verifyScalarBounds();
     verifyBytesBounds();
     verifyLenPrefixedUtf8Bounds();
+    verifyTruncatedCodecRegressions();
     verifyValidReadsAndBoundaries();
     System.out.println("packet_reader_bounds: all checks passed");
   }
@@ -26,6 +28,94 @@ public final class PacketReaderBoundsRegression {
     expectIllegalArg("startOffset < 0", () -> new PacketReader(new byte[4], -1));
     expectIllegalArg("null payload with startOffset > 0", () -> new PacketReader(null, 1));
     expectIllegalArg("null payload with startOffset < 0", () -> new PacketReader(null, -1));
+  }
+
+  private static void verifyScalarBounds() {
+    PacketReader empty = new PacketReader(new byte[0]);
+    expectIllegalArg("u8 on 0B buffer", empty::u8);
+    assertEquals(0, empty.position(), "position unchanged after rejected u8()");
+    assertEquals(0, empty.remaining(), "remaining unchanged after rejected u8()");
+
+    PacketReader nullReader = new PacketReader(null);
+    expectIllegalArg("u8 on null payload", nullReader::u8);
+    assertEquals(0, nullReader.position(), "position unchanged on null payload u8()");
+
+    PacketReader oneByte = new PacketReader(new byte[] {0x42});
+    expectIllegalArg("u16 on 1B buffer", oneByte::u16);
+    assertEquals(0, oneByte.position(), "position unchanged after rejected u16()");
+    assertEquals(1, oneByte.remaining(), "remaining unchanged after rejected u16()");
+
+    PacketReader threeBytes = new PacketReader(new byte[] {1, 2, 3});
+    expectIllegalArg("u32 on 3B buffer", threeBytes::u32);
+    assertEquals(0, threeBytes.position(), "position unchanged after rejected u32()");
+    assertEquals(3, threeBytes.remaining(), "remaining unchanged after rejected u32()");
+
+    PacketReader sevenBytes = new PacketReader(new byte[] {1, 2, 3, 4, 5, 6, 7});
+    expectIllegalArg("u64 on 7B buffer", sevenBytes::u64);
+    assertEquals(0, sevenBytes.position(), "position unchanged after rejected u64()");
+    assertEquals(7, sevenBytes.remaining(), "remaining unchanged after rejected u64()");
+
+    PacketReader midCursor = new PacketReader(new byte[] {1, 2, 3, 4, 5});
+    assertEquals(1, midCursor.u8(), "advance cursor to 1");
+    expectIllegalArg("u64 at mid cursor", midCursor::u64);
+    assertEquals(1, midCursor.position(), "mid-cursor position unchanged after rejected u64()");
+    assertEquals(4, midCursor.remaining(), "mid-cursor remaining unchanged after rejected u64()");
+  }
+
+  private static void verifyTruncatedCodecRegressions() {
+    PacketWriter mailPayload = new PacketWriter();
+    mailPayload.u32(0).u32(0).u16(19);
+    for (int i = 0; i < 18; i++) {
+      mailPayload.u16('a');
+    }
+    mailPayload.u16(0);
+    byte[] rawMailPayload = mailPayload.toByteArray();
+    assertEquals(48, rawMailPayload.length, "truncated 0x59D4 payload length");
+
+    byte[] framedMailBody = withValidNativeTrailer(0x59D4, rawMailPayload);
+    assertEquals(51, framedMailBody.length, "truncated 0x59D4 body length with trailer");
+    Packet truncatedMailSend = new Packet(0x59D4, framedMailBody);
+    assertEquals(
+        48,
+        NativeRequestEnvelope.payload(truncatedMailSend, 48, 8192).length,
+        "truncated 0x59D4 passes NativeRequestEnvelope CRC");
+    expectIllegalArg(
+        "51B valid-CRC truncated 0x59D4 readMailSend",
+        () -> Phase8EconomyCodec.readMailSend(truncatedMailSend));
+
+    byte[] truncatedLogonBody = new byte[] {0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00};
+    assertEquals(8, truncatedLogonBody.length, "truncated 0x712B body length");
+    Packet truncatedLogon = new Packet(0x712B, truncatedLogonBody);
+    expectIllegalArg(
+        "8B truncated 0x712B ClientLogon.read", () -> ClientLogon.read(truncatedLogon));
+  }
+
+  private static byte[] withValidNativeTrailer(int opcode, byte[] payload) {
+    byte[] body = Arrays.copyOf(payload, payload.length + 3);
+    int total = FrameCodec.HEADER_LEN + body.length;
+    int stream = FrameCodec.HASH_NETSTREAM;
+    int crc = 0;
+    crc = crc16Step(crc, total);
+    crc = crc16Step(crc, total >>> 8);
+    crc = crc16Step(crc, stream);
+    crc = crc16Step(crc, stream >>> 8);
+    crc = crc16Step(crc, opcode);
+    crc = crc16Step(crc, opcode >>> 8);
+    for (int i = 0; i < body.length - 2; i++) {
+      crc = crc16Step(crc, body[i]);
+    }
+    body[body.length - 2] = (byte) ((crc >>> 8) & 0xFF);
+    body[body.length - 1] = (byte) (crc & 0xFF);
+    return body;
+  }
+
+  private static int crc16Step(int crc, int input) {
+    crc ^= (input & 0xFF) << 8;
+    for (int bit = 0; bit < 8; bit++) {
+      int poly = (crc & 0x8000) != 0 ? 0x8005 : 0;
+      crc = ((crc << 1) ^ poly) & 0xFFFF;
+    }
+    return crc;
   }
 
   private static void verifyBytesBounds() {
