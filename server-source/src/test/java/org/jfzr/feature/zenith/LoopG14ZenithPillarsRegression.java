@@ -8,6 +8,7 @@ package org.jfzr.feature.zenith;
 
 import java.io.ByteArrayOutputStream;
 import java.io.PrintStream;
+import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -27,6 +28,10 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.jfzr.combat.FormulaTables;
 import org.jfzr.feature.zenith.guides.StockBuildCatalog;
 
@@ -58,6 +63,7 @@ public final class LoopG14ZenithPillarsRegression {
     Path tempDir = Files.createTempDirectory("loop_g14_reg_");
     try {
       verifyAltSquadPersistenceCooldownAndBonus(tempDir);
+      verifyAltSquadDeleteConcurrencyBoundsAndReadOnly(tempDir);
       verifyBuildcraftAndCoachArchetypes(tempDir);
       verifyCommunityGuideDedupAndPagination(tempDir);
       verifyExplorationUnlockPersistence(tempDir);
@@ -141,6 +147,273 @@ public final class LoopG14ZenithPillarsRegression {
           "Empty squad bonus must be zero");
     }
     System.out.println("[PASS] AltSquad ownership, relogin persistence, cooldown & stat bonus");
+  }
+
+  private static void verifyAltSquadDeleteConcurrencyBoundsAndReadOnly(Path dir) throws Exception {
+    var svc = new AltSquadCompanionService();
+    verifyAltSquadDeleteResilience(dir, svc);
+    verifyAltSquadConcurrentCooldownWal(dir, svc);
+    verifyAltSquadNumericAndParameterBounds(svc);
+    verifyAltSquadReadOnlyZeroDdlAndPragma(dir, svc);
+    System.out.println("[PASS] AltSquad delete resilience, WAL concurrency, bounds & read-only zero-DDL");
+  }
+
+  private static void verifyAltSquadDeleteResilience(Path dir, AltSquadCompanionService svc)
+      throws Exception {
+    Path dbFile = dir.resolve("alt_squad_delete.db");
+    String url = "jdbc:sqlite:" + dbFile.toAbsolutePath();
+    try (Connection conn = DriverManager.getConnection(url);
+        var st = conn.createStatement()) {
+      st.execute("CREATE TABLE game_character ("
+          + "id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL, name TEXT NOT NULL, "
+          + "level INTEGER NOT NULL, class_id INTEGER NOT NULL, delete_at TEXT)");
+      st.execute("INSERT INTO game_character VALUES "
+          + "(101, 10, 'MainHero', 70, 1, NULL),"
+          + "(102, 10, 'AltAlive', 70, 2, NULL),"
+          + "(103, 10, 'AltSoftDel', 68, 3, NULL),"
+          + "(104, 10, 'AltHardDel', 65, 4, NULL),"
+          + "(105, 10, 'AltAlreadyDel', 70, 2, '2026-12-30T00:00:00Z'),"
+          + "(106, 10, 'AltBlankDeleteAt', 66, 3, '   '),"
+          + "(201, 20, 'ForeignHero', 70, 1, NULL)");
+
+      var eligible = svc.listEligibleCompanions(conn, 10L, 101L);
+      List<Long> eligibleIds = eligible.stream().map(AltSquadCompanionService.CompanionMember::characterId).toList();
+      check(eligibleIds.equals(List.of(102L, 103L, 104L, 106L)),
+          "listEligibleCompanions must include blank delete_at and exclude non-blank delete_at: " + eligibleIds);
+
+      var roles = List.of(
+          AltSquadCompanionService.TacticalRole.ROLE_ATTACKER_NEAR,
+          AltSquadCompanionService.TacticalRole.ROLE_DEFENDER_NEAR,
+          AltSquadCompanionService.TacticalRole.ROLE_SUPPORTER);
+      svc.saveSquad(conn, 10L, 101L, List.of(102L, 103L, 104L), roles);
+
+      st.execute("UPDATE game_character SET delete_at = '2026-12-30T00:00:00Z' WHERE id = 103");
+      st.execute("DELETE FROM game_character WHERE id = 104");
+
+      var loaded = svc.loadSquad(conn, 10L, 101L);
+      check(loaded.size() == 1 && loaded.get(0).characterId() == 102L,
+          "loadSquad must skip soft-deleted and hard-deleted companions, got " + loaded);
+
+      var aliveTrig = svc.triggerAssist(
+          conn, 10L, 101L, 102L, AltSquadCompanionService.ActionDecision.SYNERGY_BURST, 2_000L, 5_000L);
+      check(aliveTrig.nextReadyAtMs() == 7_000L, "Alive companion assist must succeed after teammate deletion");
+      checkThrows(IllegalArgumentException.class,
+          () -> svc.triggerAssist(conn, 10L, 101L, 103L, AltSquadCompanionService.ActionDecision.BASIC_COMBO, 2_000L, 5_000L),
+          "Soft-deleted companion assist must fail");
+      checkThrows(IllegalArgumentException.class,
+          () -> svc.triggerAssist(conn, 10L, 101L, 104L, AltSquadCompanionService.ActionDecision.BASIC_COMBO, 2_000L, 5_000L),
+          "Hard-deleted companion assist must fail");
+
+      check(svc.remainingCooldownMs(conn, 10L, 101L, 102L, 4_000L) == 3_000L,
+          "5-arg remainingCooldownMs must return remaining cooldown for owner");
+      checkThrows(IllegalArgumentException.class,
+          () -> svc.remainingCooldownMs(conn, 20L, 101L, 102L, 4_000L),
+          "5-arg remainingCooldownMs must reject foreign account");
+      checkThrows(IllegalArgumentException.class,
+          () -> svc.remainingCooldownMs(conn, 101L, 101L, 1_000L),
+          "4-arg remainingCooldownMs must reject leaderId == companionId");
+      checkThrows(IllegalArgumentException.class,
+          () -> svc.remainingCooldownMs(conn, 10L, 101L, 101L, 1_000L),
+          "5-arg remainingCooldownMs must reject leaderId == companionId");
+      checkThrows(IllegalArgumentException.class,
+          () -> svc.triggerAssist(conn, 10L, 101L, 102L, AltSquadCompanionService.ActionDecision.BASIC_COMBO, 10_000L, 0L),
+          "triggerAssist must reject cooldownMs == 0");
+
+      st.execute("INSERT INTO p14_alt_squad_preset VALUES (101, 9, 101, 'ROLE_ATTACKER_NEAR')");
+      checkThrows(IllegalStateException.class,
+          () -> svc.loadSquad(conn, 10L, 101L),
+          "Corrupted self companion row must still throw IllegalStateException");
+    }
+  }
+
+  private static void verifyAltSquadConcurrentCooldownWal(Path dir, AltSquadCompanionService svc)
+      throws Exception {
+    Path dbFile = dir.resolve("alt_squad_wal.db");
+    String url = "jdbc:sqlite:" + dbFile.toAbsolutePath();
+    try (Connection setup = DriverManager.getConnection(url);
+        var st = setup.createStatement()) {
+      st.execute("PRAGMA journal_mode=WAL");
+      st.execute("CREATE TABLE game_character ("
+          + "id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL, name TEXT NOT NULL, "
+          + "level INTEGER NOT NULL, class_id INTEGER NOT NULL, delete_at TEXT)");
+      st.execute("INSERT INTO game_character VALUES "
+          + "(101, 10, 'MainHero', 70, 1, NULL),"
+          + "(102, 10, 'AltBlade', 70, 2, NULL)");
+      svc.saveSquad(setup, 10L, 101L, List.of(102L),
+          List.of(AltSquadCompanionService.TacticalRole.ROLE_ATTACKER_NEAR));
+    }
+
+    ExecutorService pool = Executors.newFixedThreadPool(2);
+    int doubleTriggerRounds = 0;
+    try (Connection connA = DriverManager.getConnection(url);
+        Connection connB = DriverManager.getConnection(url)) {
+      for (int round = 0; round < 10; round++) {
+        long nowMs = 10_000L + round * 20_000L;
+        CountDownLatch ready = new CountDownLatch(2);
+        CountDownLatch go = new CountDownLatch(1);
+        AtomicInteger successes = new AtomicInteger();
+        AtomicInteger cooldownRejects = new AtomicInteger();
+
+        Future<Throwable> fA = pool.submit(() -> {
+          ready.countDown();
+          go.await();
+          try {
+            svc.triggerAssist(connA, 10L, 101L, 102L,
+                AltSquadCompanionService.ActionDecision.SYNERGY_BURST, nowMs, 10_000L);
+            successes.incrementAndGet();
+            return null;
+          } catch (IllegalStateException expected) {
+            if (expected.getMessage() != null && expected.getMessage().contains("remainingMs=")) {
+              cooldownRejects.incrementAndGet();
+              return null;
+            }
+            return expected;
+          } catch (Throwable t) {
+            return t;
+          }
+        });
+        Future<Throwable> fB = pool.submit(() -> {
+          ready.countDown();
+          go.await();
+          try {
+            svc.triggerAssist(connB, 10L, 101L, 102L,
+                AltSquadCompanionService.ActionDecision.SYNERGY_BURST, nowMs, 10_000L);
+            successes.incrementAndGet();
+            return null;
+          } catch (IllegalStateException expected) {
+            if (expected.getMessage() != null && expected.getMessage().contains("remainingMs=")) {
+              cooldownRejects.incrementAndGet();
+              return null;
+            }
+            return expected;
+          } catch (Throwable t) {
+            return t;
+          }
+        });
+        ready.await();
+        go.countDown();
+        Throwable errA = fA.get();
+        Throwable errB = fB.get();
+        check(errA == null, "Thread A unexpected error in round " + round + ": " + errA);
+        check(errB == null, "Thread B unexpected error in round " + round + ": " + errB);
+        if (successes.get() > 1) {
+          doubleTriggerRounds++;
+        }
+        check(successes.get() == 1 && cooldownRejects.get() == 1,
+            "Round " + round + " expected 1 success & 1 cooldown reject, got "
+                + successes.get() + "/" + cooldownRejects.get());
+      }
+    } finally {
+      pool.shutdownNow();
+    }
+    check(doubleTriggerRounds == 0, "Expected 0 double-trigger rounds, got " + doubleTriggerRounds);
+  }
+
+  private static void verifyAltSquadNumericAndParameterBounds(AltSquadCompanionService svc) {
+    List<AltSquadCompanionService.CompanionMember> fiveValid = List.of(
+        new AltSquadCompanionService.CompanionMember(1L, "A", 70, 1, AltSquadCompanionService.TacticalRole.ROLE_ATTACKER_NEAR),
+        new AltSquadCompanionService.CompanionMember(2L, "B", 70, 2, AltSquadCompanionService.TacticalRole.ROLE_ATTACKER_FAR),
+        new AltSquadCompanionService.CompanionMember(3L, "C", 70, 3, AltSquadCompanionService.TacticalRole.ROLE_DEFENDER_NEAR),
+        new AltSquadCompanionService.CompanionMember(4L, "D", 70, 4, AltSquadCompanionService.TacticalRole.ROLE_SUPPORTER),
+        new AltSquadCompanionService.CompanionMember(5L, "E", 70, 1, AltSquadCompanionService.TacticalRole.ROLE_ATTACKER_NEAR));
+    var capped = svc.computeSquadBonus(fiveValid);
+    check(capped.activeCompanions() == 3 && capped.distinctRoles() == 3,
+        "computeSquadBonus must cap activeCompanions at 3, got " + capped);
+
+    List<AltSquadCompanionService.CompanionMember> invalidMembers = new ArrayList<>();
+    invalidMembers.add(null);
+    invalidMembers.add(new AltSquadCompanionService.CompanionMember(10L, "NegLv", -50, 1, AltSquadCompanionService.TacticalRole.ROLE_ATTACKER_NEAR));
+    invalidMembers.add(new AltSquadCompanionService.CompanionMember(11L, "ZeroLv", 0, 1, AltSquadCompanionService.TacticalRole.ROLE_DEFENDER_NEAR));
+    invalidMembers.add(new AltSquadCompanionService.CompanionMember(0L, "ZeroId", 70, 1, AltSquadCompanionService.TacticalRole.ROLE_SUPPORTER));
+    invalidMembers.add(new AltSquadCompanionService.CompanionMember(-5L, "NegId", 70, 1, AltSquadCompanionService.TacticalRole.ROLE_ATTACKER_FAR));
+    var invalidBonus = svc.computeSquadBonus(invalidMembers);
+    check(invalidBonus.activeCompanions() == 0 && invalidBonus.distinctRoles() == 0
+        && invalidBonus.attackBonusRate() == 0.0 && invalidBonus.defenseBonusRate() == 0.0
+        && invalidBonus.critRateBonus() == 0.0 && invalidBonus.maxHpBonusRate() == 0.0,
+        "Invalid members must yield zero bonus with no 0.1 floor, got " + invalidBonus);
+
+    checkThrows(IllegalArgumentException.class,
+        () -> svc.collectMagnetLoot(0.0, 0.0, -15.0, List.of()),
+        "Negative magnetRadius must be rejected");
+    checkThrows(IllegalArgumentException.class,
+        () -> svc.collectMagnetLoot(0.0, 0.0, Double.NaN, List.of()),
+        "NaN magnetRadius must be rejected");
+    checkThrows(IllegalArgumentException.class,
+        () -> svc.collectMagnetLoot(0.0, 0.0, Double.POSITIVE_INFINITY, List.of()),
+        "Infinite magnetRadius must be rejected");
+    checkThrows(IllegalArgumentException.class,
+        () -> svc.collectMagnetLoot(Double.NaN, 0.0, 5.0, List.of()),
+        "Non-finite petX must be rejected");
+    checkThrows(IllegalArgumentException.class,
+        () -> svc.collectMagnetLoot(0.0, 0.0, 5.0, null),
+        "Null drops list must be rejected");
+
+    List<AltSquadCompanionService.LootDrop> mixedDrops = new ArrayList<>();
+    mixedDrops.add(null);
+    mixedDrops.add(new AltSquadCompanionService.LootDrop(1L, 10.0, 20.0, 2));
+    mixedDrops.add(new AltSquadCompanionService.LootDrop(2L, 10.1, 20.0, 5));
+    mixedDrops.add(new AltSquadCompanionService.LootDrop(3L, Double.NaN, 20.0, 4));
+    var zeroRadius = svc.collectMagnetLoot(10.0, 20.0, 0.0, mixedDrops);
+    check(zeroRadius.collectedDropIds().equals(List.of(1L)) && zeroRadius.totalItems() == 2,
+        "Zero magnetRadius must collect exact-coordinate drops only and skip invalid drops");
+  }
+
+  private static void verifyAltSquadReadOnlyZeroDdlAndPragma(Path dir, AltSquadCompanionService svc)
+      throws Exception {
+    Path emptyDb = dir.resolve("alt_squad_empty_ro.db");
+    try (Connection init = DriverManager.getConnection("jdbc:sqlite:" + emptyDb.toAbsolutePath())) {
+      check(!init.isClosed(), "Empty sqlite file created");
+    }
+    List<String> executedSql = new ArrayList<>();
+    try (Connection raw = DriverManager.getConnection("jdbc:sqlite:file:" + emptyDb.toAbsolutePath() + "?mode=ro")) {
+      Connection roConn = spyReadOnlyConnection(raw, executedSql);
+      check(svc.loadSquad(roConn, 10L, 101L).isEmpty(), "Read-only empty DB loadSquad must return empty list");
+      check(svc.remainingCooldownMs(roConn, 101L, 102L, 1_000L) == 0L,
+          "Read-only empty DB remainingCooldownMs(4-arg) must return 0");
+      check(svc.remainingCooldownMs(roConn, 10L, 101L, 102L, 1_000L) == 0L,
+          "Read-only empty DB remainingCooldownMs(5-arg) must return 0");
+    }
+
+    Path charOnlyDb = dir.resolve("alt_squad_char_only_ro.db");
+    try (Connection init = DriverManager.getConnection("jdbc:sqlite:" + charOnlyDb.toAbsolutePath());
+        var st = init.createStatement()) {
+      st.execute("CREATE TABLE game_character ("
+          + "id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL, name TEXT NOT NULL, "
+          + "level INTEGER NOT NULL, class_id INTEGER NOT NULL, delete_at TEXT)");
+      st.execute("INSERT INTO game_character VALUES "
+          + "(101, 10, 'MainHero', 70, 1, NULL),"
+          + "(102, 10, 'AltBlade', 70, 2, '   ')");
+    }
+    try (Connection raw = DriverManager.getConnection("jdbc:sqlite:file:" + charOnlyDb.toAbsolutePath() + "?mode=ro")) {
+      Connection roConn = spyReadOnlyConnection(raw, executedSql);
+      check(svc.loadSquad(roConn, 10L, 101L).isEmpty(), "Read-only DB without preset table must return empty");
+      check(svc.remainingCooldownMs(roConn, 101L, 102L, 1_000L) == 0L,
+          "Read-only DB without cooldown table must return 0");
+      check(svc.remainingCooldownMs(roConn, 10L, 101L, 102L, 1_000L) == 0L,
+          "Read-only DB without cooldown table (5-arg) must return 0");
+      var eligible = svc.listEligibleCompanions(roConn, 10L, 101L);
+      check(eligible.size() == 1 && eligible.get(0).characterId() == 102L,
+          "Read-only listEligibleCompanions must work without DDL or PRAGMA");
+    }
+    check(!executedSql.isEmpty(), "Expected read-only queries to be observed");
+    for (String sql : executedSql) {
+      String trimmed = sql.stripLeading().toUpperCase(java.util.Locale.ROOT);
+      check(trimmed.startsWith("SELECT "), "Read-only path executed non-SELECT SQL: " + sql);
+    }
+  }
+
+  private static Connection spyReadOnlyConnection(Connection delegate, List<String> sqlLog) {
+    return (Connection) Proxy.newProxyInstance(
+        Connection.class.getClassLoader(),
+        new Class<?>[] {Connection.class},
+        (proxy, method, args) -> {
+          if ("prepareStatement".equals(method.getName()) && args != null && args.length > 0 && args[0] instanceof String s) {
+            sqlLog.add(s);
+          } else if ("createStatement".equals(method.getName())) {
+            throw new AssertionError("Read-only path must not call createStatement() (use PreparedStatement SELECT)");
+          }
+          return method.invoke(delegate, args);
+        });
   }
 
   private static void verifyBuildcraftAndCoachArchetypes(Path dir) throws Exception {
