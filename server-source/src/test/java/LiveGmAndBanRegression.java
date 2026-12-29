@@ -3,6 +3,7 @@ import java.net.http.*;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.util.*;
+import java.util.concurrent.*;
 import org.jfzr.admin.*;
 import org.jfzr.data.Database;
 import org.jfzr.fairplay.*;
@@ -113,6 +114,8 @@ public final class LiveGmAndBanRegression {
         verifyMuteAndBroadcast(db, adminClient, base, aCookie, csrf);
         verifyTemporaryBanLifecycle(db, adminClient, base, aCookie, csrf);
         verifyAutomaticSuspension(db, sessions);
+        verifyConcurrentEnforceDecision(db, sessions);
+        verifyEnforceDecisionRollbackAndSingleObservation(db, sessions);
         verifySaveBackup(adminClient, base, aCookie, csrf);
         verifyHealthAndAudit(db, adminClient, base, aCookie);
       }
@@ -461,6 +464,109 @@ public final class LiveGmAndBanRegression {
     ok(
         FairPlayBanStore.isBanned(db, "player2", 20, "10.0.0.5"),
         "auto-suspended player2 blocked at login");
+  }
+
+  private static void verifyConcurrentEnforceDecision(Database db, SessionManager sessions)
+      throws Exception {
+    int threads = 8;
+    int perThread = 10;
+    long evidenceBefore;
+    long bansBefore;
+    try (var conn = db.open()) {
+      evidenceBefore = AdminSupport.scalar(conn, "SELECT COUNT(*) FROM p9_fairplay_evidence");
+      bansBefore = AdminSupport.scalar(conn, "SELECT COUNT(*) FROM p9_fairplay_bans");
+    }
+    var startGate = new CountDownLatch(1);
+    var errors = new ConcurrentLinkedQueue<Throwable>();
+    var pool = Executors.newFixedThreadPool(threads);
+    var futures = new ArrayList<Future<?>>();
+    for (int t = 0; t < threads; t++) {
+      int workerId = t;
+      futures.add(
+          pool.submit(
+              () -> runEnforceWorker(db, sessions, workerId, perThread, startGate, errors)));
+    }
+    startGate.countDown();
+    for (var future : futures) {
+      future.get(30, TimeUnit.SECONDS);
+    }
+    pool.shutdown();
+    ok(errors.isEmpty(), "concurrent enforceDecision errors: " + errors);
+    long expectedDelta = (long) threads * perThread;
+    try (var conn = db.open()) {
+      ok(FairPlayEnforcementEngine.verifyJournal(conn), "concurrent enforceDecision chain valid");
+      ok(
+          AdminSupport.scalar(conn, "SELECT COUNT(*) FROM p9_fairplay_evidence")
+              == evidenceBefore + expectedDelta,
+          "concurrent enforceDecision evidence delta");
+      ok(
+          AdminSupport.scalar(conn, "SELECT COUNT(*) FROM p9_fairplay_bans")
+              == bansBefore + expectedDelta,
+          "concurrent enforceDecision bans delta");
+    }
+  }
+
+  private static void runEnforceWorker(
+      Database db,
+      SessionManager sessions,
+      int workerId,
+      int perThread,
+      CountDownLatch startGate,
+      ConcurrentLinkedQueue<Throwable> errors) {
+    try {
+      startGate.await(10, TimeUnit.SECONDS);
+      var fp = new FairPlayEnforcementEngine(FairPlayEnforcementEngine.Policy.standard());
+      for (int i = 0; i < perThread; i++) {
+        var sig = CombatConsistencyValidator.damage(60_000 + workerId * 100 + i, 1_000);
+        var dec = fp.assess(20_000L + workerId * 100L + i, 60_000L + workerId * 100L + i, sig);
+        long banId =
+            FairPlayBanStore.enforceDecision(
+                db, sessions, dec, "conc_" + workerId + "_" + i, "10.0.1." + workerId, true);
+        if (banId <= 0) {
+          throw new AssertionError("expected persisted banId > 0");
+        }
+      }
+    } catch (Throwable failure) {
+      errors.add(failure);
+    }
+  }
+
+  private static void verifyEnforceDecisionRollbackAndSingleObservation(
+      Database db, SessionManager sessions) throws Exception {
+    long evidenceBefore;
+    long bansBefore;
+    try (var conn = db.open()) {
+      evidenceBefore = AdminSupport.scalar(conn, "SELECT COUNT(*) FROM p9_fairplay_evidence");
+      bansBefore = AdminSupport.scalar(conn, "SELECT COUNT(*) FROM p9_fairplay_bans");
+    }
+    long obsBefore = SessionObservations.revision(db);
+    var fp = new FairPlayEnforcementEngine(FairPlayEnforcementEngine.Policy.standard());
+    var badSig = CombatConsistencyValidator.damage(99_999, 1_000);
+    var badDec = fp.assess(99_001, 90_000, badSig);
+    boolean threw = false;
+    try {
+      FairPlayBanStore.enforceDecision(db, sessions, badDec, "x".repeat(200), "", true);
+    } catch (IllegalArgumentException expected) {
+      threw = true;
+      ok(
+          SessionObservations.revision(db) == obsBefore,
+          "failed enforceDecision must not pre-write SessionObservations");
+      // Mirror StageProjectileContact.recordIntegrityViolation fallback branch
+      SessionObservations.add(db, badDec);
+    }
+    ok(threw, "over-length account triggers ban validation failure");
+    ok(
+        SessionObservations.revision(db) == obsBefore + 1,
+        "fallback observation recorded exactly once (no double-write)");
+    try (var conn = db.open()) {
+      ok(
+          AdminSupport.scalar(conn, "SELECT COUNT(*) FROM p9_fairplay_evidence") == evidenceBefore,
+          "evidence rolled back on ban failure");
+      ok(
+          AdminSupport.scalar(conn, "SELECT COUNT(*) FROM p9_fairplay_bans") == bansBefore,
+          "bans unchanged on ban failure");
+      ok(FairPlayEnforcementEngine.verifyJournal(conn), "journal intact after rollback");
+    }
   }
 
   private static void verifySaveBackup(

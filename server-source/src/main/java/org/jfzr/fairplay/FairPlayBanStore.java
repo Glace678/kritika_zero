@@ -12,6 +12,7 @@ import org.jfzr.fairplay.telemetry.ReviewFamily;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import org.jfzr.data.Database;
+import org.jfzr.feature.WriteTxn;
 import org.jfzr.session.Session;
 import org.jfzr.session.SessionManager;
 
@@ -23,8 +24,14 @@ public final class FairPlayBanStore {
   private static final Set<String> VALID_TYPES = Set.of("ACCOUNT", "CHARACTER", "IP");
   private static final Set<Database> INITIALIZED =
       Collections.newSetFromMap(Collections.synchronizedMap(new WeakHashMap<>()));
+  private static final Map<Database, Object> WRITE_LOCKS =
+      Collections.synchronizedMap(new WeakHashMap<>());
 
   private FairPlayBanStore() {}
+
+  private static Object writeLock(Database db) {
+    return WRITE_LOCKS.computeIfAbsent(db, unused -> new Object());
+  }
 
   /**
    * Context for detached audits only. No migration, account lookup, journal write or enforcement.
@@ -69,10 +76,15 @@ public final class FairPlayBanStore {
       return;
     }
 
-    try (var connection = db.open()) {
-      ensureSchema(connection);
+    synchronized (writeLock(db)) {
+      if (INITIALIZED.contains(db)) {
+        return;
+      }
+      try (var connection = db.open()) {
+        ensureSchema(connection);
+      }
+      INITIALIZED.add(db);
     }
-    INITIALIZED.add(db);
   }
 
   public static long ban(
@@ -84,6 +96,17 @@ public final class FairPlayBanStore {
       String actor)
       throws SQLException {
     ensureSchema(connection);
+    return banInTxn(connection, targetType, targetValue, durationSeconds, reason, actor);
+  }
+
+  private static long banInTxn(
+      Connection connection,
+      String targetType,
+      String targetValue,
+      long durationSeconds,
+      String reason,
+      String actor)
+      throws SQLException {
     String type = targetType == null ? "" : targetType.trim().toUpperCase(Locale.ROOT);
     check(VALID_TYPES.contains(type), "ban_target_type");
     String val = targetValue == null ? "" : targetValue.trim();
@@ -248,31 +271,42 @@ public final class FairPlayBanStore {
       return 0;
     }
 
-    SessionObservations.add(db, decision);
+    Objects.requireNonNull(db, "db");
+    boolean shouldBan =
+        enforceActive
+            && (decision.grade() == FairPlayEnforcementEngine.Grade.QUARANTINE
+                || decision.grade() == FairPlayEnforcementEngine.Grade.AUTO_SUSPEND);
+    String targetType = (account != null && !account.isBlank()) ? "ACCOUNT" : "CHARACTER";
+    String targetVal =
+        (account != null && !account.isBlank())
+            ? account.trim()
+            : Long.toString(decision.owner());
     long banId = 0;
-    try (var connection = db.open()) {
-      ensureSchema(connection);
-      FairPlayEnforcementEngine.journal(connection, decision);
-      if (enforceActive
-          && (decision.grade() == FairPlayEnforcementEngine.Grade.QUARANTINE
-              || decision.grade() == FairPlayEnforcementEngine.Grade.AUTO_SUSPEND)) {
-        boolean permanent = decision.grade() == FairPlayEnforcementEngine.Grade.AUTO_SUSPEND;
-        long duration = permanent ? 0L : 1800L; // 30m quarantine vs permanent auto-suspend
-        String targetType = (account != null && !account.isBlank()) ? "ACCOUNT" : "CHARACTER";
-        String targetVal =
-            (account != null && !account.isBlank())
-                ? account.trim()
-                : Long.toString(decision.owner());
-        String reason =
-            "fairplay:"
-                + decision.signal().kind().name()
-                + " score="
-                + String.format(Locale.ROOT, "%.1f", decision.score());
-        banId = ban(connection, targetType, targetVal, duration, reason, "fairplay-engine");
-        kickMatching(sessions, targetType, targetVal);
-        if (decision.owner() > 0 && "ACCOUNT".equals(targetType)) {
-          kickMatching(sessions, "CHARACTER", Long.toString(decision.owner()));
+
+    synchronized (writeLock(db)) {
+      initOnce(db);
+      try (var connection = db.open();
+          var txn = WriteTxn.withFiveSecondWait(connection)) {
+        FairPlayEnforcementEngine.journalInTxn(connection, decision);
+        if (shouldBan) {
+          long duration =
+              decision.grade() == FairPlayEnforcementEngine.Grade.AUTO_SUSPEND ? 0L : 1800L;
+          String reason =
+              "fairplay:"
+                  + decision.signal().kind().name()
+                  + " score="
+                  + String.format(Locale.ROOT, "%.1f", decision.score());
+          banId = banInTxn(connection, targetType, targetVal, duration, reason, "fairplay-engine");
         }
+        txn.commit();
+      }
+    }
+
+    SessionObservations.add(db, decision);
+    if (shouldBan) {
+      kickMatching(sessions, targetType, targetVal);
+      if (decision.owner() > 0 && "ACCOUNT".equals(targetType)) {
+        kickMatching(sessions, "CHARACTER", Long.toString(decision.owner()));
       }
     }
     return banId;

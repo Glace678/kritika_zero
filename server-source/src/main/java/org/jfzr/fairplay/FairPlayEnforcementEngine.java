@@ -8,6 +8,7 @@ package org.jfzr.fairplay;
 import java.util.*;
 import org.jfzr.fairplay.telemetry.ReviewFamily;
 import org.jfzr.fairplay.telemetry.SequentialMonitor;
+import org.jfzr.feature.WriteTxn;
 import java.sql.*;
 import static org.jfzr.admin.AdminSupport.*;
 
@@ -128,6 +129,22 @@ public final class FairPlayEnforcementEngine {
   }
 
   public static void journal(Connection inputConnection, Decision decision) throws Exception {
+    if (decision.signal.allowedEvent()) {
+      return;
+    }
+
+    if (inputConnection.getAutoCommit()) {
+      try (var txn = WriteTxn.withFiveSecondWait(inputConnection)) {
+        journalInTxn(inputConnection, decision);
+        txn.commit();
+      }
+      return;
+    }
+    journalInTxn(inputConnection, decision);
+  }
+
+  /** Appends an evidence record assuming the caller already holds an active transaction. */
+  static void journalInTxn(Connection inputConnection, Decision decision) throws Exception {
     if (decision.signal.allowedEvent()) {
       return;
     }
