@@ -222,12 +222,16 @@ public final class P12ProgressionMiscService {
       InteractiveNpcService.handle(stateDao, characterId, clientSession, opcode, packet, overrides);
       return;
     }
-    if (opcode == OP_ENTER_AUTO_HUNTING
-        || opcode == OP_REWARD_AUTO_HUNTING
-        || opcode == OP_CANCEL_AUTO_HUNTING) {
-      String state = opcode == OP_CANCEL_AUTO_HUNTING ? "CANCELLED" : "ACTIVE";
-      stateDao.upsertProgressionState(characterId, "auto_hunting", state, 1);
-      overrides.put("OidPlayer", (long) Math.max(1, characterId));
+    if (opcode == OP_ENTER_AUTO_HUNTING) {
+      AutoHuntingService.enter(stateDao, characterId, clientSession, packet, overrides);
+      return;
+    }
+    if (opcode == OP_REWARD_AUTO_HUNTING) {
+      AutoHuntingService.reward(stateDao, characterId, clientSession, packet, overrides);
+      return;
+    }
+    if (opcode == OP_CANCEL_AUTO_HUNTING) {
+      AutoHuntingService.cancel(stateDao, characterId, clientSession, packet, overrides);
       return;
     }
     if (opcode == OP_EXPIRE_RETURN) {

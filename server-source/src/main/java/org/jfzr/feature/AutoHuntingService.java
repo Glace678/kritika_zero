@@ -1,0 +1,443 @@
+/* 【模块职责】管理自动挂机狩猎（0xDA0D/0x7AF6/0xEDBA）的权威状态机、独立表持久化与原子封顶结算。
+ * 【上游入口与下游输出】P12ProgressionMiscService 委派入场/领奖/取消；读写 p12_auto_hunting_session 与角色金币/背包。
+ * 【线程模型与不变量】建表独立预提交防回滚撤销；入场、发奖、取消均在单次 runAtomic 内按 IDLE/ACTIVE/REWARDED/CANCELLED 流转。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】变更时长上限或奖励规则后运行 AutoHuntingStateMachineRegression 与 P12AllWavesRegression。
+ */
+
+package org.jfzr.feature;
+
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
+import java.util.List;
+import java.util.Map;
+import java.util.WeakHashMap;
+import org.jfzr.data.Database;
+import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
+import org.jfzr.data.dao.RewardInventory;
+import org.jfzr.economy.TradeModels;
+import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
+import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketWriter;
+import org.jfzr.session.Session;
+import org.jfzr.social.community.SocialBody;
+
+public final class AutoHuntingService {
+  public static final String TABLE_NAME = "p12_auto_hunting_session";
+  public static final String STATUS_IDLE = "IDLE";
+  public static final String STATUS_ACTIVE = "ACTIVE";
+  public static final String STATUS_REWARDED = "REWARDED";
+  public static final String STATUS_CANCELLED = "CANCELLED";
+  public static final String REWARD_SCOPE = "AUTO_HUNTING";
+  public static final int MAX_STEP_LEVEL = 100;
+  public static final int MAX_SESSION_MINUTES = 480;
+  public static final long GOLD_PER_MINUTE_BASE = 50L;
+  public static final long GOLD_PER_MINUTE_STEP = 25L;
+
+  private static final int MAX_REGION_ID_LENGTH = 64;
+  private static final long MIN_REWARD_SECONDS = 60L;
+  private static final int MAX_REWARD_STONES = 10;
+  private static final String REWARD_ITEM_ID = "Event_Bind_EnhanceStone";
+  private static final DateTimeFormatter UTC_DAY =
+      DateTimeFormatter.ISO_LOCAL_DATE.withZone(ZoneOffset.UTC);
+
+  private static final String CREATE_TABLE_SQL =
+      "CREATE TABLE IF NOT EXISTS p12_auto_hunting_session ("
+          + "character_id INTEGER PRIMARY KEY,"
+          + "region_id TEXT NOT NULL DEFAULT '',"
+          + "step_level INTEGER NOT NULL DEFAULT 0,"
+          + "status TEXT NOT NULL DEFAULT 'IDLE',"
+          + "started_at INTEGER NOT NULL DEFAULT 0,"
+          + "settled_at INTEGER NOT NULL DEFAULT 0,"
+          + "hunting_time_min INTEGER NOT NULL DEFAULT 0,"
+          + "last_claim_key TEXT NOT NULL DEFAULT '',"
+          + "daily_day_key TEXT NOT NULL DEFAULT '',"
+          + "updated_at INTEGER NOT NULL DEFAULT 0)";
+
+  private static final AutoHuntingSnapshot IDLE_SNAPSHOT =
+      new AutoHuntingSnapshot("", 0, STATUS_IDLE, 0L, 0L, 0, "", false);
+
+  private static final WeakHashMap<Database, Boolean> SCHEMA_COMMITTED = new WeakHashMap<>();
+
+  public record AutoHuntingSnapshot(
+      String regionId,
+      int stepLevel,
+      String status,
+      long startedAt,
+      long settledAt,
+      int huntingTimeMin,
+      String dailyDayKey,
+      boolean isTodayAutoHunting) {}
+
+  private record SessionRow(String regionId, int stepLevel, String status, long startedAt) {}
+
+  private AutoHuntingService() {}
+
+  public static void enter(
+      P12WaveStateDao stateDao,
+      int characterId,
+      Session clientSession,
+      Packet packet,
+      Map<String, Object> overrides) {
+    Packet decoded = SocialBody.businessPacket(clientSession, packet);
+    SocialBody body = new SocialBody(decoded);
+    String regionId = body.id();
+    int stepLevel = body.positive();
+    body.done();
+    SocialBody.require(
+        characterId > 0 && characterId == clientSession.characterId(), "invalid character");
+    SocialBody.require(regionId.length() <= MAX_REGION_ID_LENGTH, "regionId too long");
+    SocialBody.require(stepLevel <= MAX_STEP_LEVEL, "stepLevel out of range");
+
+    ensureSchemaCommitted(stateDao);
+    long nowEpoch = Instant.now().getEpochSecond();
+    String dayKey = utcDayKey(nowEpoch);
+    stateDao.runAtomic(
+        true,
+        conn -> {
+          int level = requireCharacterLevel(conn, characterId);
+          SocialBody.require(level >= stepLevel, "character level below step requirement");
+          SessionRow existing = readSession(conn, characterId);
+          SocialBody.require(
+              existing == null || !STATUS_ACTIVE.equals(existing.status()),
+              "auto hunting session already active");
+          upsertActiveSession(conn, characterId, regionId, stepLevel, nowEpoch, dayKey);
+          syncProgressionState(conn, characterId, STATUS_ACTIVE, stepLevel, nowEpoch * 1000L);
+          return null;
+        });
+
+    byte[] oidBytes = new PacketWriter().u64(characterId).toByteArray();
+    overrides.put("OidPlayers", ContainerPayload.arrayOf(List.of(oidBytes), 0));
+    overrides.put("Result", 0);
+  }
+
+  public static void reward(
+      P12WaveStateDao stateDao,
+      int characterId,
+      Session clientSession,
+      Packet packet,
+      Map<String, Object> overrides) {
+    Packet decoded = SocialBody.businessPacket(clientSession, packet);
+    new SocialBody(decoded).done();
+    SocialBody.require(
+        characterId > 0 && characterId == clientSession.characterId(), "invalid character");
+
+    ensureSchemaCommitted(stateDao);
+    long nowEpoch = Instant.now().getEpochSecond();
+    String dayKey = utcDayKey(nowEpoch);
+    stateDao.runAtomic(
+        true,
+        conn -> {
+          settleActiveSession(conn, characterId, nowEpoch, dayKey);
+          return null;
+        });
+
+    byte[] resultEntry = new PacketWriter().u32(0).toByteArray();
+    overrides.put("Results", ContainerPayload.arrayOf(List.of(resultEntry), 0));
+    overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, true);
+  }
+
+  public static void cancel(
+      P12WaveStateDao stateDao,
+      int characterId,
+      Session clientSession,
+      Packet packet,
+      Map<String, Object> overrides) {
+    Packet decoded = SocialBody.businessPacket(clientSession, packet);
+    new SocialBody(decoded).done();
+    SocialBody.require(
+        characterId > 0 && characterId == clientSession.characterId(), "invalid character");
+
+    ensureSchemaCommitted(stateDao);
+    long nowEpoch = Instant.now().getEpochSecond();
+    stateDao.runAtomic(
+        true,
+        conn -> {
+          String sql =
+              "UPDATE p12_auto_hunting_session "
+                  + "SET status=?, started_at=0, updated_at=? "
+                  + "WHERE character_id=? AND status=?";
+          try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, STATUS_CANCELLED);
+            ps.setLong(2, nowEpoch);
+            ps.setInt(3, characterId);
+            ps.setString(4, STATUS_ACTIVE);
+            SocialBody.require(ps.executeUpdate() == 1, "no active auto hunting session");
+          }
+          syncProgressionState(conn, characterId, STATUS_CANCELLED, 0, nowEpoch * 1000L);
+          return null;
+        });
+
+    overrides.put("OidPlayer", (long) characterId);
+    overrides.put("Result", 0);
+  }
+
+  public static AutoHuntingSnapshot loadSnapshot(Connection conn, int characterId)
+      throws SQLException {
+    if (characterId <= 0 || !TradeModels.tableExists(conn, TABLE_NAME)) {
+      return IDLE_SNAPSHOT;
+    }
+    String sql =
+        "SELECT region_id, step_level, status, started_at, settled_at, "
+            + "hunting_time_min, daily_day_key "
+            + "FROM p12_auto_hunting_session WHERE character_id=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          return IDLE_SNAPSHOT;
+        }
+        String dayKey = rs.getString(7);
+        boolean today = utcDayKey(Instant.now().getEpochSecond()).equals(dayKey);
+        return new AutoHuntingSnapshot(
+            rs.getString(1),
+            rs.getInt(2),
+            rs.getString(3),
+            rs.getLong(4),
+            rs.getLong(5),
+            rs.getInt(6),
+            dayKey,
+            today);
+      }
+    }
+  }
+
+  private static void ensureSchemaCommitted(P12WaveStateDao stateDao) {
+    Database db = stateDao.database();
+    synchronized (SCHEMA_COMMITTED) {
+      if (Boolean.TRUE.equals(SCHEMA_COMMITTED.get(db))) {
+        return;
+      }
+      stateDao.runAtomic(
+          true,
+          conn -> {
+            try (Statement st = conn.createStatement()) {
+              st.execute(CREATE_TABLE_SQL);
+            }
+            ProgressionRewardGrantor.ensureSchema(conn);
+            return null;
+          });
+      SCHEMA_COMMITTED.put(db, Boolean.TRUE);
+    }
+  }
+
+  private static void settleActiveSession(
+      Connection conn, int characterId, long nowEpoch, String dayKey) throws SQLException {
+    requireCharacterLevel(conn, characterId);
+    SessionRow session = readSession(conn, characterId);
+    SocialBody.require(
+        session != null && STATUS_ACTIVE.equals(session.status()) && session.startedAt() > 0L,
+        "no active auto hunting session");
+    long elapsedSeconds = nowEpoch - session.startedAt();
+    SocialBody.require(elapsedSeconds >= MIN_REWARD_SECONDS, "hunting duration below minimum");
+    int cappedMinutes = (int) Math.min(elapsedSeconds / 60L, MAX_SESSION_MINUTES);
+    long goldReward =
+        (long) cappedMinutes
+            * (GOLD_PER_MINUTE_BASE + (long) session.stepLevel() * GOLD_PER_MINUTE_STEP);
+    String claimKey = "ah_" + characterId + "_" + session.startedAt();
+    int stoneCount = grantOptionalItem(conn, characterId, cappedMinutes);
+    String itemsSummary = stoneCount > 0 ? REWARD_ITEM_ID + "=" + stoneCount : "";
+    recordIdempotentClaim(conn, characterId, claimKey, itemsSummary, goldReward, nowEpoch);
+    addGoldAtomic(conn, characterId, goldReward);
+    closeSessionRewarded(conn, characterId, nowEpoch, cappedMinutes, claimKey, dayKey);
+    syncProgressionState(conn, characterId, STATUS_REWARDED, cappedMinutes, nowEpoch * 1000L);
+  }
+
+  private static int requireCharacterLevel(Connection conn, int characterId) throws SQLException {
+    SocialBody.require(
+        TradeModels.tableExists(conn, "game_character"), "game_character table missing");
+    String sql = "SELECT level FROM game_character WHERE id=? AND delete_at IS NULL";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        SocialBody.require(rs.next(), "character not found");
+        return rs.getInt(1);
+      }
+    }
+  }
+
+  private static SessionRow readSession(Connection conn, int characterId) throws SQLException {
+    String sql =
+        "SELECT region_id, step_level, status, started_at "
+            + "FROM p12_auto_hunting_session WHERE character_id=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          return null;
+        }
+        return new SessionRow(rs.getString(1), rs.getInt(2), rs.getString(3), rs.getLong(4));
+      }
+    }
+  }
+
+  private static void upsertActiveSession(
+      Connection conn,
+      int characterId,
+      String regionId,
+      int stepLevel,
+      long nowEpoch,
+      String dayKey)
+      throws SQLException {
+    String sql =
+        "INSERT INTO p12_auto_hunting_session "
+            + "(character_id, region_id, step_level, status, started_at, settled_at, "
+            + "hunting_time_min, last_claim_key, daily_day_key, updated_at) "
+            + "VALUES (?, ?, ?, ?, ?, 0, 0, '', ?, ?) "
+            + "ON CONFLICT(character_id) DO UPDATE SET "
+            + "region_id=excluded.region_id, step_level=excluded.step_level, "
+            + "status=excluded.status, started_at=excluded.started_at, settled_at=0, "
+            + "hunting_time_min=0, daily_day_key=excluded.daily_day_key, "
+            + "updated_at=excluded.updated_at";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, characterId);
+      ps.setString(2, regionId);
+      ps.setInt(3, stepLevel);
+      ps.setString(4, STATUS_ACTIVE);
+      ps.setLong(5, nowEpoch);
+      ps.setString(6, dayKey);
+      ps.setLong(7, nowEpoch);
+      ps.executeUpdate();
+    }
+  }
+
+  private static void closeSessionRewarded(
+      Connection conn,
+      int characterId,
+      long nowEpoch,
+      int cappedMinutes,
+      String claimKey,
+      String dayKey)
+      throws SQLException {
+    String sql =
+        "UPDATE p12_auto_hunting_session "
+            + "SET status=?, settled_at=?, hunting_time_min=?, last_claim_key=?, "
+            + "daily_day_key=?, updated_at=? "
+            + "WHERE character_id=? AND status=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, STATUS_REWARDED);
+      ps.setLong(2, nowEpoch);
+      ps.setInt(3, cappedMinutes);
+      ps.setString(4, claimKey);
+      ps.setString(5, dayKey);
+      ps.setLong(6, nowEpoch);
+      ps.setInt(7, characterId);
+      ps.setString(8, STATUS_ACTIVE);
+      SocialBody.require(ps.executeUpdate() == 1, "auto hunting session no longer active");
+    }
+  }
+
+  private static void recordIdempotentClaim(
+      Connection conn,
+      int characterId,
+      String claimKey,
+      String itemsSummary,
+      long goldGranted,
+      long nowEpoch)
+      throws SQLException {
+    String sql =
+        "INSERT OR IGNORE INTO progression_reward_claim "
+            + "(character_id, reward_scope, reward_key, items_summary, gold_granted, claimed_at) "
+            + "VALUES (?, ?, ?, ?, ?, ?)";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, characterId);
+      ps.setString(2, REWARD_SCOPE);
+      ps.setString(3, claimKey);
+      ps.setString(4, itemsSummary);
+      ps.setLong(5, goldGranted);
+      ps.setLong(6, nowEpoch);
+      SocialBody.require(ps.executeUpdate() == 1, "duplicate auto hunting reward claim");
+    }
+  }
+
+  private static int grantOptionalItem(Connection conn, int characterId, int cappedMinutes)
+      throws SQLException {
+    if (!itemUsable(conn, REWARD_ITEM_ID)
+        || !TradeModels.tableExists(conn, "character_inventory")) {
+      return 0;
+    }
+    int count = Math.max(1, Math.min(MAX_REWARD_STONES, cappedMinutes / 30));
+    try {
+      RewardInventory.give(conn, characterId, REWARD_ITEM_ID, count);
+      return count;
+    } catch (RewardInventory.Full full) {
+      throw new BusinessRejectionException("inventory full for auto hunting reward");
+    } catch (SQLException ex) {
+      throw ex;
+    } catch (Exception ex) {
+      throw new SQLException("auto hunting item grant failed", ex);
+    }
+  }
+
+  private static boolean itemUsable(Connection conn, String itemId) throws SQLException {
+    if (!TradeModels.tableExists(conn, "ItemInfo")
+        || !TradeModels.tableExists(conn, "inventory_tab_map")) {
+      return false;
+    }
+    String sql =
+        "SELECT 1 FROM ItemInfo i JOIN inventory_tab_map m "
+            + "ON m.code=i.InventoryTab AND m.code<>'PENDING' "
+            + "WHERE i.Id=? LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, itemId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
+  }
+
+  private static void addGoldAtomic(Connection conn, int characterId, long delta)
+      throws SQLException {
+    long currentGold;
+    try (PreparedStatement ps =
+        conn.prepareStatement("SELECT gold FROM game_character WHERE id=? AND delete_at IS NULL")) {
+      ps.setInt(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        SocialBody.require(rs.next(), "character not found");
+        currentGold = rs.getLong(1);
+      }
+    }
+    long nextGold;
+    try {
+      nextGold = Math.addExact(currentGold, delta);
+    } catch (ArithmeticException overflow) {
+      throw new BusinessRejectionException("gold overflow during auto hunting reward");
+    }
+    SocialBody.require(nextGold >= 0L && nextGold <= Integer.MAX_VALUE, "gold cap exceeded");
+    try (PreparedStatement ps =
+        conn.prepareStatement("UPDATE game_character SET gold=? WHERE id=?")) {
+      ps.setLong(1, nextGold);
+      ps.setInt(2, characterId);
+      SocialBody.require(ps.executeUpdate() == 1, "character gold update failed");
+    }
+  }
+
+  private static void syncProgressionState(
+      Connection conn, int characterId, String stateValue, int levelValue, long nowMillis)
+      throws SQLException {
+    String sql =
+        "INSERT INTO p12_progression_state "
+            + "(character_id, state_key, state_value, level_value, updated_at) "
+            + "VALUES (?, 'auto_hunting', ?, ?, ?) "
+            + "ON CONFLICT(character_id, state_key) DO UPDATE SET "
+            + "state_value=excluded.state_value, level_value=excluded.level_value, "
+            + "updated_at=excluded.updated_at";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, characterId);
+      ps.setString(2, stateValue);
+      ps.setInt(3, levelValue);
+      ps.setLong(4, nowMillis);
+      ps.executeUpdate();
+    }
+  }
+
+  private static String utcDayKey(long epochSeconds) {
+    return UTC_DAY.format(Instant.ofEpochSecond(epochSeconds));
+  }
+}
