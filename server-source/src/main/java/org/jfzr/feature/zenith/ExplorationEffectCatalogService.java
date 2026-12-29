@@ -24,6 +24,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import org.jfzr.feature.WriteTxn;
 
 public final class ExplorationEffectCatalogService {
   private static final String SUFFIX = ".effectInfo";
@@ -201,6 +202,9 @@ public final class ExplorationEffectCatalogService {
   }
 
   public String resolveEffectOrFallback(String requestedRef) {
+    if (requestedRef == null || requestedRef.isBlank()) {
+      return FALLBACK_EFFECT;
+    }
     return fallbackByRef.getOrDefault(requestedRef.replace('\\', '/'), requestedRef);
   }
 
@@ -227,27 +231,16 @@ public final class ExplorationEffectCatalogService {
       throw new IllegalArgumentException("Invalid exploration unlock progress parameters");
     }
     String key = entryKey.strip();
+    if (conn.getAutoCommit()) {
+      try (WriteTxn txn = WriteTxn.withFiveSecondWait(conn)) {
+        ensureUnlockSchema(conn);
+        UnlockProgress updated = upsertUnlockProgress(conn, characterId, key, delta, target, nowMs);
+        txn.commit();
+        return updated;
+      }
+    }
     ensureUnlockSchema(conn);
-    boolean managedTx = conn.getAutoCommit();
-    if (managedTx) {
-      conn.setAutoCommit(false);
-    }
-    try {
-      UnlockProgress updated = upsertUnlockProgress(conn, characterId, key, delta, target, nowMs);
-      if (managedTx) {
-        conn.commit();
-      }
-      return updated;
-    } catch (SQLException e) {
-      if (managedTx) {
-        conn.rollback();
-      }
-      throw e;
-    } finally {
-      if (managedTx) {
-        conn.setAutoCommit(true);
-      }
-    }
+    return upsertUnlockProgress(conn, characterId, key, delta, target, nowMs);
   }
 
   private UnlockProgress upsertUnlockProgress(
@@ -257,9 +250,10 @@ public final class ExplorationEffectCatalogService {
     int oldTarget = target;
     boolean oldUnlocked = false;
     long oldUnlockedAt = 0L;
+    long oldUpdatedAt = 0L;
     try (var sel = conn.prepareStatement(
-        "SELECT progress, target, unlocked, unlocked_at_ms FROM p14_exploration_unlock "
-            + "WHERE character_id = ? AND entry_key = ?")) {
+        "SELECT progress, target, unlocked, unlocked_at_ms, updated_at_ms "
+            + "FROM p14_exploration_unlock WHERE character_id = ? AND entry_key = ?")) {
       sel.setLong(1, characterId);
       sel.setString(2, key);
       try (var rs = sel.executeQuery()) {
@@ -268,13 +262,18 @@ public final class ExplorationEffectCatalogService {
           oldTarget = rs.getInt(2);
           oldUnlocked = rs.getInt(3) != 0;
           oldUnlockedAt = rs.getLong(4);
+          oldUpdatedAt = rs.getLong(5);
         }
       }
     }
+    if (oldUnlocked) {
+      return new UnlockProgress(
+          characterId, key, oldProgress, oldTarget, true, oldUnlockedAt, oldUpdatedAt);
+    }
     int effectiveTarget = Math.max(oldTarget, target);
     int newProgress = (int) Math.min(effectiveTarget, (long) oldProgress + delta);
-    boolean unlocked = oldUnlocked || newProgress >= effectiveTarget;
-    long unlockedAt = oldUnlocked ? oldUnlockedAt : (unlocked ? nowMs : 0L);
+    boolean unlocked = newProgress >= effectiveTarget;
+    long unlockedAt = unlocked ? nowMs : 0L;
     try (var up = conn.prepareStatement(
         "INSERT INTO p14_exploration_unlock"
             + "(character_id,entry_key,progress,target,unlocked,unlocked_at_ms,updated_at_ms) "
@@ -293,11 +292,22 @@ public final class ExplorationEffectCatalogService {
     return new UnlockProgress(characterId, key, newProgress, effectiveTarget, unlocked, unlockedAt, nowMs);
   }
 
+  private static boolean hasUnlockTable(Connection conn) throws SQLException {
+    try (var ps = conn.prepareStatement(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='p14_exploration_unlock'")) {
+      try (var rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
+  }
+
   public List<UnlockProgress> loadUnlockProgress(Connection conn, long characterId) throws SQLException {
     if (characterId <= 0) {
       throw new IllegalArgumentException("Positive characterId required");
     }
-    ensureUnlockSchema(conn);
+    if (!hasUnlockTable(conn)) {
+      return List.of();
+    }
     List<UnlockProgress> out = new ArrayList<>();
     try (var ps = conn.prepareStatement(
         "SELECT entry_key, progress, target, unlocked, unlocked_at_ms, updated_at_ms "
@@ -318,7 +328,9 @@ public final class ExplorationEffectCatalogService {
     if (characterId <= 0) {
       throw new IllegalArgumentException("Positive characterId required");
     }
-    ensureUnlockSchema(conn);
+    if (!hasUnlockTable(conn)) {
+      return 0;
+    }
     try (var ps = conn.prepareStatement(
         "SELECT COUNT(*) FROM p14_exploration_unlock WHERE character_id = ? AND unlocked = 1")) {
       ps.setLong(1, characterId);
