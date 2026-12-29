@@ -24,6 +24,8 @@ import org.slf4j.LoggerFactory;
 
 public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
   private static final Logger log = LoggerFactory.getLogger(ConnectionHandler.class);
+  private static final int MIN_ACC_CAPACITY = 4096;
+  private static final int SHRINK_THRESHOLD_BYTES = 64 * 1024;
   private final GameContext ctx;
   private final SessionManager sessions;
   private final FrameCodec frameCodec;
@@ -34,6 +36,7 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
   private final InboundRateLimiter rateLimiter;
   private Session session;
   private byte[] acc;
+  private int defaultAccCapacity;
   private int accPos;
   private int accLen;
   private long lastRxAtNanos;
@@ -45,12 +48,21 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
   public ConnectionHandler(GameContext gameContext, Stage inputStage, StageHandler stageHandler) {
     this(
         gameContext,
-        gameContext.sessions(),
-        gameContext.frameCodec(),
-        gameContext.opcodes(),
+        gameContext != null ? gameContext.sessions() : null,
+        gameContext != null ? gameContext.frameCodec() : null,
+        gameContext != null ? gameContext.opcodes() : null,
         inputStage,
         stageHandler,
         System::nanoTime);
+  }
+
+  ConnectionHandler(
+      SessionManager inputSessions,
+      FrameCodec inputFrameCodec,
+      OpcodeRegistry inputOpcodes,
+      Stage inputStage,
+      StageHandler stageHandler) {
+    this(null, inputSessions, inputFrameCodec, inputOpcodes, inputStage, stageHandler, System::nanoTime);
   }
 
   ConnectionHandler(
@@ -88,9 +100,11 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
     this.rateLimiter.reset();
     this.session = new Session(this.sessions.nextId(), channelContext.channel(), this.stage);
     this.sessions.add(this.session);
-    int initialCap =
-        Math.min(this.rateLimiter.maxAccBytes(), Math.max(1, this.frameCodec.dumpLimit() * 4));
-    this.acc = new byte[initialCap];
+    this.defaultAccCapacity =
+        Math.min(
+            this.rateLimiter.maxAccBytes(),
+            Math.max(MIN_ACC_CAPACITY, this.frameCodec.dumpLimit() * 4));
+    this.acc = new byte[this.defaultAccCapacity];
     this.accPos = 0;
     this.accLen = 0;
     this.lastRxAtNanos = this.nanoClock.getAsLong();
@@ -188,6 +202,7 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
       if (this.accPos >= this.accLen) {
         this.accPos = 0;
         this.accLen = 0;
+        this.shrinkAccIfNeeded();
       }
       if (this.session.cryptEnabled()) {
         this.session.dec().decodeInPlace(frameBytes, 4, frameLength - 4);
@@ -230,7 +245,7 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
             KeepAliveScheduler.quietNanos(this.session.channel(), now, this.lastRxAtNanos));
     if (quietMillis >= 25_000 && !this.idleWarned) {
       log.warn(
-          "[{}] transport had no inbound or successful outbound progress for {}ms (>=25s)",
+          "[{}] transport had no inbound progress for {}ms (>=25s)",
           this.session,
           quietMillis);
     }
@@ -258,7 +273,7 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
       }
 
       Packet innerPacket = FrameCodec.unwrapContainer(frameBytes);
-      if (innerPacket != null && this.opcodes.contains(innerPacket.opcode())) {
+      if (innerPacket != null && this.opcodes != null && this.opcodes.contains(innerPacket.opcode())) {
         if (WireDiagnostics.frames()) {
           log.info(
               "[{}] 容器帧 0x73DE 外层op=0x{} → 内层 op=0x{} len={} body={}",
@@ -350,6 +365,9 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
       this.c_close("累计缓冲超限");
       return false;
     }
+    if (this.acc == null) {
+      this.acc = new byte[Math.max(1, this.defaultAccCapacity)];
+    }
     if (this.accPos > 0 && this.accLen + len > this.acc.length) {
       this.compactIfNeeded();
     }
@@ -369,6 +387,23 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
     src.readBytes(this.acc, this.accLen, len);
     this.accLen += len;
     return true;
+  }
+
+  private void shrinkAccIfNeeded() {
+    int threshold = Math.max(SHRINK_THRESHOLD_BYTES, this.defaultAccCapacity);
+    if (this.acc != null && this.acc.length > threshold) {
+      this.acc = new byte[this.defaultAccCapacity];
+    }
+  }
+
+  private void clearAcc() {
+    this.acc = null;
+    this.accPos = 0;
+    this.accLen = 0;
+  }
+
+  int accCapacity() {
+    return this.acc == null ? 0 : this.acc.length;
   }
 
   private void compactIfNeeded() {
@@ -401,12 +436,38 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
     return this.acc == null ? 0 : this.accLen - this.accPos;
   }
 
+  @Override
+  public void userEventTriggered(ChannelHandlerContext channelContext, Object evt) throws Exception {
+    if (evt == ReadIdleHandler.ReadIdleEvent.READER_IDLE) {
+      int buffered = this.accLen - this.accPos;
+      log.warn(
+          "[{}] 读空闲超时 stage={} bufferedBytes={} | {}",
+          new Object[] {
+            this.session,
+            this.stage.label(),
+            buffered,
+            this.session == null ? "-" : this.session.stats()
+          });
+      this.c_close(channelContext, "读空闲超时");
+      return;
+    }
+    super.userEventTriggered(channelContext, evt);
+  }
+
   private void c_close(String reason) {
+    this.c_close(null, reason);
+  }
+
+  private void c_close(ChannelHandlerContext channelContext, String reason) {
     this.closed = true;
     this.discardBuffered();
     if (this.session != null) {
-      log.warn("[{}] 主动断开（{}）| {}", this.session, reason, this.session.stats());
+      log.warn("[{}] 主动断开（{}）| {}", new Object[] {this.session, reason, this.session.stats()});
       this.session.channel().close();
+      return;
+    }
+    if (channelContext != null) {
+      channelContext.close();
     }
   }
 
@@ -435,8 +496,11 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
         }
       } finally {
         this.sessions.remove(closing);
+        this.clearAcc();
       }
+      return;
     }
+    this.clearAcc();
   }
 
   @Override

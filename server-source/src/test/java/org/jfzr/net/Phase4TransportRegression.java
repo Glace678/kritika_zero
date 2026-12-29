@@ -309,6 +309,57 @@ public final class Phase4TransportRegression {
     }
   }
 
+  private static void quietNanosNotMaskedByOutboundWrite() {
+    var pipe = new EmbeddedChannel();
+    var now = new AtomicLong();
+    pipe.freezeTime();
+    try {
+      KeepAliveScheduler.start(pipe, 10, 7, () -> {}, now::get);
+      long lastRead = now.get();
+      advance(pipe, now, 10);
+      KeepAliveScheduler.onWrite(pipe);
+      advance(pipe, now, 20);
+      long quietSec = TimeUnit.NANOSECONDS.toSeconds(KeepAliveScheduler.quietNanos(pipe, now.get(), lastRead));
+      require(quietSec == 30, "outbound write masked inbound read quiet time: " + quietSec);
+    } finally {
+      pipe.finishAndReleaseAll();
+    }
+  }
+
+  private static EmbeddedChannel openFrozen(long idleSeconds, AtomicLong now, ConnectionHandler conn) {
+    var pipe = new EmbeddedChannel();
+    pipe.freezeTime();
+    pipe.pipeline().addLast("readIdle", new ReadIdleHandler(TimeUnit.SECONDS.toNanos(idleSeconds), now::get));
+    pipe.pipeline().addLast("connection", conn);
+    pipe.pipeline().fireChannelActive();
+    return pipe;
+  }
+
+  private static void silentConnectionReadIdleDisconnect() throws Exception {
+    var sessions = new SessionManager();
+    var codec = new FrameCodec(FrameCodec.Mode.FRAMED, 4096);
+    var probe = new CountingStageHandler(Stage.GAME);
+    var now = new AtomicLong();
+    var conn = new ConnectionHandler(sessions, codec, null, Stage.GAME, probe);
+    var pipe = openFrozen(45, now, conn);
+    try {
+      require(sessions.size() == 1 && probe.connects.get() == 1, "session did not activate");
+      require(conn.accCapacity() == 16_384, "unexpected initial acc capacity: " + conn.accCapacity());
+      advance(pipe, now, 20);
+      WriteBatchScope.write(pipe, FrameCodec.packetBuffer(FrameCodec.HASH_COMPRESSED, FrameCodec.OP_HEARTBEAT, new byte[0]));
+      advance(pipe, now, 24);
+      require(pipe.isActive() && sessions.size() == 1, "disconnected before 45s read idle");
+      advance(pipe, now, 1);
+      pipe.runPendingTasks();
+      require(!pipe.isActive(), "silent connection was not closed on READER_IDLE");
+      require(sessions.size() == 0 && probe.disconnects.get() == 1, "session not released on idle close");
+      require(conn.accCapacity() == 0, "acc buffer not cleared on channelInactive");
+      System.out.println("read_idle_silent_close=true outbound_masked=false acc_cleared=true");
+    } finally {
+      pipe.finishAndReleaseAll();
+    }
+  }
+
   private static void unwritableGraceTimeoutClosesChannel() {
     var gate = new FlushGate();
     var unwritableEvents = new AtomicInteger();
@@ -331,6 +382,68 @@ public final class Phase4TransportRegression {
       require(!pipe.isActive(), "keepalive tick must close channel stalled past grace period");
       require(ticks.get() == 0, "stalled channel must not send keepalive frame before closing");
       System.out.println("slow_consumer_grace_timeout_closed=true keepalive_suppressed=true");
+    } finally {
+      pipe.finishAndReleaseAll();
+    }
+  }
+
+  private static void halfPacketIdleAndBufferShrink() throws Exception {
+    var sessions = new SessionManager();
+    var codec = new FrameCodec(FrameCodec.Mode.FRAMED, 4096);
+    var probe = new CountingStageHandler(Stage.GATEWAY);
+    var now = new AtomicLong();
+    var conn = new ConnectionHandler(sessions, codec, null, Stage.GATEWAY, probe);
+    var pipe = openFrozen(45, now, conn);
+    try {
+      byte[] stalledHeader = new byte[20_000];
+      stalledHeader[0] = (byte) 0xFF;
+      stalledHeader[1] = (byte) 0xFF;
+      stalledHeader[2] = (byte) (FrameCodec.HASH_NETSTREAM & 0xFF);
+      stalledHeader[3] = (byte) ((FrameCodec.HASH_NETSTREAM >> 8) & 0xFF);
+      stalledHeader[4] = 0x34;
+      stalledHeader[5] = 0x12;
+      pipe.writeInbound(Unpooled.wrappedBuffer(stalledHeader));
+      require(conn.accCapacity() >= 20_000, "acc did not grow for half packet");
+      advance(pipe, now, 45);
+      pipe.runPendingTasks();
+      require(!pipe.isActive() && sessions.size() == 0 && conn.accCapacity() == 0, "half packet leaked after idle");
+    } finally {
+      pipe.finishAndReleaseAll();
+    }
+
+    var shrinkProbe = new CountingStageHandler(Stage.GAME);
+    var shrinkConn = new ConnectionHandler(sessions, codec, null, Stage.GAME, shrinkProbe);
+    var shrinkPipe = new EmbeddedChannel(shrinkConn);
+    try {
+      byte[] frameA = FrameCodec.packetBuffer(FrameCodec.HASH_NETSTREAM, 0x6101, new byte[40_000]);
+      byte[] frameB = FrameCodec.packetBuffer(FrameCodec.HASH_NETSTREAM, 0x6102, new byte[40_000]);
+      ByteBuf burst = Unpooled.buffer(frameA.length + frameB.length);
+      burst.writeBytes(frameA).writeBytes(frameB);
+      shrinkPipe.writeInbound(burst);
+      require(shrinkProbe.packets.get() == 2, "burst frames not delivered");
+      require(shrinkConn.accCapacity() == 16_384, "acc did not shrink back after burst: " + shrinkConn.accCapacity());
+      System.out.println("half_packet_idle_close=true burst_acc_shrunk=16384");
+    } finally {
+      shrinkPipe.finishAndReleaseAll();
+    }
+    require(sessions.size() == 0 && shrinkConn.accCapacity() == 0, "shrink channel leaked resources");
+  }
+
+  private static void activeHeartbeatStaysConnected() throws Exception {
+    var sessions = new SessionManager();
+    var codec = new FrameCodec(FrameCodec.Mode.FRAMED, 4096);
+    var probe = new CountingStageHandler(Stage.GAME);
+    var now = new AtomicLong();
+    var conn = new ConnectionHandler(sessions, codec, null, Stage.GAME, probe);
+    var pipe = openFrozen(45, now, conn);
+    try {
+      byte[] hb = FrameCodec.packetBuffer(FrameCodec.HASH_COMPRESSED, FrameCodec.OP_HEARTBEAT, new byte[0]);
+      for (int i = 0; i < 5; i++) {
+        advance(pipe, now, 20);
+        pipe.writeInbound(Unpooled.wrappedBuffer(hb));
+        require(pipe.isActive() && sessions.size() == 1, "active heartbeat session closed at step " + i);
+      }
+      System.out.println("active_heartbeat_kept_alive=true");
     } finally {
       pipe.finishAndReleaseAll();
     }
@@ -603,7 +716,66 @@ public final class Phase4TransportRegression {
     }
   }
 
-  public static void main(String[] args) {
+  private static void connectionQuotaLimitsAndIdempotency() {
+    var quota = new ConnectionQuota(3, 2);
+    var a1 = quota.tryAcquire("10.0.0.1");
+    var a2 = quota.tryAcquire("10.0.0.1");
+    var a3 = quota.tryAcquire("10.0.0.1");
+    require(a1.allowed() && a2.allowed() && !a3.allowed(), "per-IP quota failed");
+    require("per_ip_limit".equals(a3.reason()) && a3.permit() == null, "unexpected per-IP reject");
+    var b1 = quota.tryAcquire("10.0.0.2");
+    var b2 = quota.tryAcquire("10.0.0.3");
+    require(b1.allowed() && !b2.allowed() && "global_limit".equals(b2.reason()), "global quota failed");
+    a1.permit().release();
+    a1.permit().release();
+    require(quota.activeGlobal() == 2 && quota.activeForIp("10.0.0.1") == 1, "double release underflowed");
+    a2.permit().release();
+    b1.permit().release();
+    require(quota.activeGlobal() == 0 && quota.activeForIp("10.0.0.1") == 0, "quota leaked after release");
+
+    var noPerIp = new ConnectionQuota(2, 0);
+    var c1 = noPerIp.tryAcquire("10.0.0.9");
+    var c2 = noPerIp.tryAcquire("10.0.0.9");
+    var c3 = noPerIp.tryAcquire("10.0.0.9");
+    require(c1.allowed() && c2.allowed() && !c3.allowed() && "global_limit".equals(c3.reason()), "perIp=0 failed");
+    c1.permit().release();
+    c2.permit().release();
+    require(noPerIp.activeGlobal() == 0, "noPerIp quota leaked");
+    System.out.println("connection_quota_unit=ok");
+  }
+
+  private static final class CountingStageHandler implements StageHandler.DisconnectObserver {
+    private final Stage stage;
+    private final AtomicInteger connects = new AtomicInteger();
+    private final AtomicInteger packets = new AtomicInteger();
+    private final AtomicInteger disconnects = new AtomicInteger();
+
+    private CountingStageHandler(Stage stage) {
+      this.stage = stage;
+    }
+
+    @Override
+    public Stage stage() {
+      return stage;
+    }
+
+    @Override
+    public void onConnect(Session session) {
+      connects.incrementAndGet();
+    }
+
+    @Override
+    public void onPacket(Session session, Packet packet) {
+      packets.incrementAndGet();
+    }
+
+    @Override
+    public void onDisconnect(Session session) {
+      disconnects.incrementAndGet();
+    }
+  }
+
+  public static void main(String[] args) throws Exception {
     compareCiphertext();
     frameLimitAndNesting();
     writeFailureClosesStream();
@@ -616,5 +788,10 @@ public final class Phase4TransportRegression {
     perConnectionPpsLimitAndWindowReset();
     perReadFrameBudgetDisconnectsBurst();
     inboundBpsAndAccumulatorLimits();
+    quietNanosNotMaskedByOutboundWrite();
+    silentConnectionReadIdleDisconnect();
+    halfPacketIdleAndBufferShrink();
+    activeHeartbeatStaysConnected();
+    connectionQuotaLimitsAndIdempotency();
   }
 }

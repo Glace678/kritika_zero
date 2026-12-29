@@ -4,9 +4,18 @@
 // 【修改指南】配合正常 start-server.cmd 三监听验收，组件测试不替代业务联调。
 package org.jfzr.net;
 
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
+import java.net.Socket;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.jfzr.handler.StageHandler;
+import org.jfzr.protocol.FrameCodec;
+import org.jfzr.protocol.Packet;
+import org.jfzr.session.Session;
+import org.jfzr.session.SessionManager;
 import org.jfzr.session.Stage;
 
 public final class TcpEventLoopOwnershipRegression {
@@ -14,10 +23,16 @@ public final class TcpEventLoopOwnershipRegression {
 
   public static void main(String[] args) throws Exception {
     if (args.length != 1) {
-      throw new IllegalArgumentException("Use boss, worker or bound-port");
+      throw new IllegalArgumentException("Use boss, worker, bound-port or quota-and-idle");
     }
     if (args[0].equals("bound-port")) {
       checkEphemeralPort();
+      return;
+    }
+    if (args[0].equals("quota-and-idle")) {
+      checkQuotaLimits();
+      checkPerIpDisabledAndGlobalLimit();
+      checkReadIdleAndHeartbeatLoopback();
       return;
     }
     boolean boss = args[0].equals("boss");
@@ -65,5 +80,194 @@ public final class TcpEventLoopOwnershipRegression {
       }
     }
     System.out.println("EPHEMERAL actual port released=" + assigned);
+  }
+
+  private static void checkQuotaLimits() throws Exception {
+    var sessions = new SessionManager();
+    var codec = new FrameCodec(FrameCodec.Mode.FRAMED, 4096);
+    var handler = new CountingHandler(Stage.GAME);
+    var quota = new ConnectionQuota(3, 2);
+    try (var service =
+        new TcpService(
+            "127.0.0.1",
+            0,
+            Stage.GAME,
+            handler,
+            null,
+            null,
+            null,
+            quota,
+            TimeUnit.SECONDS.toMillis(10),
+            () -> new ConnectionHandler(sessions, codec, null, Stage.GAME, handler))) {
+      service.start();
+      int port = service.port();
+      try (var s1 = connect(port);
+          var s2 = connect(port)) {
+        await(() -> sessions.size() == 2 && quota.activeGlobal() == 2, "two accepted connections");
+        try (var rejected = connect(port)) {
+          rejected.setSoTimeout(2000);
+          require(rejected.getInputStream().read() == -1, "over-quota connection was not closed");
+        }
+        require(handler.connects.get() == 2, "rejected connection reached onConnect");
+        require(quota.activeGlobal() == 2 && quota.activeForIp("127.0.0.1") == 2, "quota drifted on reject");
+        s1.close();
+        await(() -> sessions.size() == 1 && quota.activeGlobal() == 1, "first connection release");
+        try (var s3 = connect(port)) {
+          await(() -> sessions.size() == 2 && handler.connects.get() == 3, "replacement connection");
+        }
+      }
+      await(() -> sessions.size() == 0 && quota.activeGlobal() == 0 && quota.activeForIp("127.0.0.1") == 0,
+          "all quota permits released");
+      System.out.println("LOOPBACK per_ip_quota=2 rejected_before_onConnect=true released=0");
+    }
+  }
+
+  private static void checkPerIpDisabledAndGlobalLimit() throws Exception {
+    var sessions = new SessionManager();
+    var codec = new FrameCodec(FrameCodec.Mode.FRAMED, 4096);
+    var handler = new CountingHandler(Stage.GATEWAY);
+    var quota = new ConnectionQuota(2, 0);
+    try (var service =
+        new TcpService(
+            "127.0.0.1",
+            0,
+            Stage.GATEWAY,
+            handler,
+            null,
+            null,
+            null,
+            quota,
+            TimeUnit.SECONDS.toMillis(10),
+            () -> new ConnectionHandler(sessions, codec, null, Stage.GATEWAY, handler))) {
+      service.start();
+      int port = service.port();
+      try (var s1 = connect(port);
+          var s2 = connect(port)) {
+        await(() -> sessions.size() == 2 && quota.activeGlobal() == 2, "global limit reached");
+        try (var rejected = connect(port)) {
+          rejected.setSoTimeout(2000);
+          require(rejected.getInputStream().read() == -1, "over-global-quota connection was not closed");
+        }
+        require(handler.connects.get() == 2, "over-global-quota connection reached onConnect");
+      }
+      await(() -> sessions.size() == 0 && quota.activeGlobal() == 0, "global quota released");
+      System.out.println("LOOPBACK per_ip_disabled_global_quota=2 released=0");
+    }
+  }
+
+  private static void checkReadIdleAndHeartbeatLoopback() throws Exception {
+    var sessions = new SessionManager();
+    var codec = new FrameCodec(FrameCodec.Mode.FRAMED, 4096);
+    var handler = new CountingHandler(Stage.WORLD_STATUS);
+    var quota = new ConnectionQuota(10, 10);
+    try (var service =
+        new TcpService(
+            "127.0.0.1",
+            0,
+            Stage.WORLD_STATUS,
+            handler,
+            null,
+            null,
+            null,
+            quota,
+            300L,
+            () -> new ConnectionHandler(sessions, codec, null, Stage.WORLD_STATUS, handler))) {
+      service.start();
+      int port = service.port();
+      verifyIdleDisconnects(port, sessions, quota);
+      verifyHeartbeatStaysOpen(port, sessions, quota);
+      System.out.println("LOOPBACK read_idle_silent=closed read_idle_half_packet=closed heartbeat=kept");
+    }
+  }
+
+  private static void verifyIdleDisconnects(int port, SessionManager sessions, ConnectionQuota quota)
+      throws Exception {
+    try (var silent = connect(port)) {
+      silent.setSoTimeout(2000);
+      require(silent.getInputStream().read() == -1, "silent loopback socket did not idle-close");
+    }
+    try (var halfPacket = connect(port)) {
+      halfPacket.setSoTimeout(2000);
+      byte[] partial = new byte[106];
+      partial[0] = (byte) 0xFF;
+      partial[1] = (byte) 0xFF;
+      partial[2] = (byte) (FrameCodec.HASH_NETSTREAM & 0xFF);
+      partial[3] = (byte) ((FrameCodec.HASH_NETSTREAM >> 8) & 0xFF);
+      partial[4] = 0x34;
+      partial[5] = 0x12;
+      OutputStream out = halfPacket.getOutputStream();
+      out.write(partial);
+      out.flush();
+      require(halfPacket.getInputStream().read() == -1, "half-packet loopback socket did not idle-close");
+    }
+    await(() -> sessions.size() == 0 && quota.activeGlobal() == 0, "idle sockets released");
+  }
+
+  private static void verifyHeartbeatStaysOpen(
+      int port, SessionManager sessions, ConnectionQuota quota) throws Exception {
+    byte[] hb = FrameCodec.packetBuffer(FrameCodec.HASH_COMPRESSED, FrameCodec.OP_HEARTBEAT, new byte[0]);
+    try (var active = connect(port)) {
+      await(() -> sessions.size() == 1, "active heartbeat socket connected");
+      OutputStream out = active.getOutputStream();
+      InputStream in = active.getInputStream();
+      active.setSoTimeout(50);
+      for (int i = 0; i < 6; i++) {
+        out.write(hb);
+        out.flush();
+        Thread.sleep(100);
+        require(sessions.size() == 1, "heartbeat socket closed prematurely at iteration " + i);
+      }
+      require(in.available() == 0, "unexpected server response to heartbeat");
+    }
+    await(() -> sessions.size() == 0 && quota.activeGlobal() == 0, "active socket released");
+  }
+
+  private static Socket connect(int port) throws Exception {
+    var socket = new Socket();
+    socket.connect(new InetSocketAddress("127.0.0.1", port), 2000);
+    return socket;
+  }
+
+  private static void await(java.util.function.BooleanSupplier condition, String label)
+      throws InterruptedException {
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+    while (System.nanoTime() < deadline) {
+      if (condition.getAsBoolean()) {
+        return;
+      }
+      Thread.sleep(20);
+    }
+    throw new AssertionError("Timed out waiting for: " + label);
+  }
+
+  private static void require(boolean condition, String message) {
+    if (!condition) {
+      throw new AssertionError(message);
+    }
+  }
+
+  private static final class CountingHandler implements StageHandler.DisconnectObserver {
+    private final Stage stage;
+    private final AtomicInteger connects = new AtomicInteger();
+
+    private CountingHandler(Stage stage) {
+      this.stage = stage;
+    }
+
+    @Override
+    public Stage stage() {
+      return stage;
+    }
+
+    @Override
+    public void onConnect(Session session) {
+      connects.incrementAndGet();
+    }
+
+    @Override
+    public void onPacket(Session session, Packet packet) {}
+
+    @Override
+    public void onDisconnect(Session session) {}
   }
 }

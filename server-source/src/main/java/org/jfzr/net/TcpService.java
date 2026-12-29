@@ -8,6 +8,8 @@ import io.netty.bootstrap.ServerBootstrap;
 import io.netty.channel.AdaptiveRecvByteBufAllocator;
 import io.netty.channel.ChannelFuture;
 import io.netty.channel.WriteBufferWaterMark;
+import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.channel.ChannelInitializer;
 import io.netty.channel.ChannelOption;
 import io.netty.channel.EventLoopGroup;
@@ -17,6 +19,7 @@ import io.netty.channel.socket.SocketChannel;
 import io.netty.channel.socket.nio.NioServerSocketChannel;
 import java.net.InetSocketAddress;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 import org.jfzr.game.GameContext;
 import org.jfzr.handler.StageHandler;
 import org.jfzr.session.Stage;
@@ -30,6 +33,9 @@ public final class TcpService implements AutoCloseable {
   private final Stage stage;
   private final StageHandler handler;
   private final GameContext ctx;
+  private final ConnectionQuota quota;
+  private final long readerIdleMillis;
+  private final Supplier<ConnectionHandler> handlerFactory;
   private EventLoopGroup boss;
   private EventLoopGroup worker;
   private final boolean ownsBoss;
@@ -54,12 +60,39 @@ public final class TcpService implements AutoCloseable {
       GameContext inputCtx,
       EventLoopGroup sharedBoss,
       EventLoopGroup sharedWorker) {
+    this(
+        inputBindAddress,
+        inputPort,
+        inputStage,
+        inputHandler,
+        inputCtx,
+        sharedBoss,
+        sharedWorker,
+        ConnectionQuota.shared(),
+        -1L,
+        null);
+  }
+
+  TcpService(
+      String inputBindAddress,
+      int inputPort,
+      Stage inputStage,
+      StageHandler inputHandler,
+      GameContext inputCtx,
+      EventLoopGroup sharedBoss,
+      EventLoopGroup sharedWorker,
+      ConnectionQuota inputQuota,
+      long inputReaderIdleMillis,
+      Supplier<ConnectionHandler> inputHandlerFactory) {
     this.bindAddress = inputBindAddress;
     this.port = inputPort;
     this.boundPort = inputPort;
     this.stage = inputStage;
     this.handler = inputHandler;
     this.ctx = inputCtx;
+    this.quota = inputQuota == null ? ConnectionQuota.shared() : inputQuota;
+    this.readerIdleMillis = inputReaderIdleMillis;
+    this.handlerFactory = inputHandlerFactory;
     this.boss = sharedBoss;
     this.worker = sharedWorker;
     this.ownsBoss = sharedBoss == null;
@@ -91,12 +124,57 @@ public final class TcpService implements AutoCloseable {
     var bootstrap = listenerSettings().group(boss, worker).childHandler(new ChannelInitializer<SocketChannel>() {
       @Override
       protected void initChannel(SocketChannel socket) {
-        socket.pipeline().addLast(new ConnectionHandler(ctx, stage, handler));
+        initializeClientChannel(socket);
       }
     });
     bindFuture = bootstrap.bind(bindAddress, port).sync();
     boundPort = ((InetSocketAddress) bindFuture.channel().localAddress()).getPort();
     log.info("{} 已监听 {}:{}", stage.label(), bindAddress, boundPort);
+  }
+
+  private void initializeClientChannel(SocketChannel socket) {
+    ConnectionQuota.AcquireResult acquired = quota.tryAcquire(socket);
+    if (!acquired.allowed()) {
+      log.warn(
+          "[{}] 拒绝超额连接 remote={} reason={} global={}/{} perIp={}/{}",
+          new Object[] {
+            stage.label(),
+            socket.remoteAddress(),
+            acquired.reason(),
+            acquired.activeGlobal(),
+            acquired.maxGlobal(),
+            acquired.activeForIp(),
+            acquired.maxPerIp()
+          });
+      socket.close();
+      return;
+    }
+
+    ConnectionQuota.Permit permit = acquired.permit();
+    socket.closeFuture().addListener(ignored -> permit.release());
+    socket.pipeline().addLast("quotaRelease", new QuotaReleaseHandler(permit));
+    long idleMs =
+        readerIdleMillis >= 0L ? readerIdleMillis : ReadIdleHandler.defaultTimeoutMillis(stage);
+    if (idleMs > 0L) {
+      socket.pipeline().addLast("readIdle", new ReadIdleHandler(idleMs));
+    }
+    ConnectionHandler connectionHandler =
+        handlerFactory != null ? handlerFactory.get() : new ConnectionHandler(ctx, stage, handler);
+    socket.pipeline().addLast("connection", connectionHandler);
+  }
+
+  private static final class QuotaReleaseHandler extends ChannelInboundHandlerAdapter {
+    private final ConnectionQuota.Permit permit;
+
+    private QuotaReleaseHandler(ConnectionQuota.Permit permit) {
+      this.permit = permit;
+    }
+
+    @Override
+    public void channelInactive(ChannelHandlerContext ctx) {
+      permit.release();
+      ctx.fireChannelInactive();
+    }
   }
 
   private static ServerBootstrap listenerSettings() {
