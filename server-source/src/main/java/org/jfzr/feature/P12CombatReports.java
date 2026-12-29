@@ -10,6 +10,9 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BiConsumer;
 import org.jfzr.combat.BuffTickScheduler;
+import org.jfzr.data.Database;
+import org.jfzr.fairplay.FairPlayReportBridge;
+import org.jfzr.fairplay.Signal;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.P12ConditionalS2cCodec;
 import org.jfzr.protocol.P12ItemWireHelper;
@@ -136,6 +139,7 @@ public final class P12CombatReports {
 
   public static void clearState(Session session) {
     STATES.remove(sessionKey(session));
+    FairPlayReportBridge.clear(session);
   }
 
   public static boolean supports(int opcode) {
@@ -192,15 +196,30 @@ public final class P12CombatReports {
 
   /** Entry point wired from the GameHandler opcode switch; never throws. */
   public static void handle(GameContext context, Session session, Packet packet) {
-    BiConsumer<Integer, byte[]> emitter =
-        context == null || session == null
-            ? null
-            : (op, body) -> context.sendPacket(session, new Packet(op, body));
-    handle(session, packet, defaultBuffScheduler, emitter);
+    try {
+      Database db = context == null ? null : context.database();
+      BiConsumer<Integer, byte[]> emitter =
+          context == null || session == null
+              ? null
+              : (op, body) -> context.sendPacket(session, new Packet(op, body));
+      handle(db, session, packet, defaultBuffScheduler, emitter);
+    } catch (RuntimeException ex) {
+      log.warn("[combat] P12CombatReports.handle failed: {}", ex.getMessage());
+    }
   }
 
   /** Headless/integrator overload with explicit BuffTickScheduler and packet emitter. */
   public static boolean handle(
+      Session session,
+      Packet packet,
+      BuffTickScheduler buffScheduler,
+      BiConsumer<Integer, byte[]> emitter) {
+    return handle(null, session, packet, buffScheduler, emitter);
+  }
+
+  /** Overload accepting optional Database for FairPlay observation/enforcement persistence. */
+  public static boolean handle(
+      Database db,
       Session session,
       Packet packet,
       BuffTickScheduler buffScheduler,
@@ -213,7 +232,7 @@ public final class P12CombatReports {
     byte[] body = packet.body() == null ? new byte[0] : packet.body();
     long nowMs = System.currentTimeMillis();
     int opcode = packet.opcode();
-    if (handleActionUplink(opcode, body, session, state)) {
+    if (handleActionUplink(db, opcode, body, session, state)) {
       return true;
     }
     if (handleStageUplink(opcode, session, state, buffs, nowMs)) {
@@ -222,11 +241,11 @@ public final class P12CombatReports {
     if (handleBuffUplink(opcode, body, state, buffs, nowMs)) {
       return true;
     }
-    return handleStatusAndGaugeUplink(opcode, body, session, state, emitter);
+    return handleStatusAndGaugeUplink(db, opcode, body, session, state, emitter);
   }
 
   private static boolean handleActionUplink(
-      int opcode, byte[] body, Session session, ActorReportState state) {
+      Database db, int opcode, byte[] body, Session session, ActorReportState state) {
     switch (opcode) {
       case OP_REBIRTH_POS -> applyRebirthPose(body, session, state);
       case OP_START_AIR -> state.airActive = true;
@@ -235,7 +254,7 @@ public final class P12CombatReports {
         state.airActive = false;
         state.airReserved = false;
       }
-      case OP_POSITION_SYNC -> applyPositionSync(body, session, state);
+      case OP_POSITION_SYNC -> applyPositionSync(db, body, session, state);
       case OP_VILLAGE_ACTION -> state.villageActionCount++;
       case OP_HIT_EVENT_OPT -> state.hitEventOptionCount++;
       case OP_EVENT_OPT -> state.eventOptionCount++;
@@ -301,10 +320,7 @@ public final class P12CombatReports {
   }
 
   private static boolean handleStatusAndGaugeUplink(
-      int opcode,
-      byte[] body,
-      Session session,
-      ActorReportState state,
+      Database db, int opcode, byte[] body, Session session, ActorReportState state,
       BiConsumer<Integer, byte[]> emitter) {
     if (opcode == OP_DEADLY_GAUGE) {
       applyDeadlyGauge(body, state);
@@ -318,7 +334,7 @@ public final class P12CombatReports {
       return true;
     }
     if (opcode == OP_HEAL) {
-      applyHeal(decodeHeal(body), session, state, emitter);
+      applyHeal(db, decodeHeal(body), session, state, emitter);
       return true;
     }
     if (opcode == OP_CHANGE_HP_RESULTS) {
@@ -326,7 +342,7 @@ public final class P12CombatReports {
       return true;
     }
     if (opcode == OP_CHANGE_MP_RESULTS) {
-      applyMpBatch(body, session, state);
+      applyMpBatch(db, body, session, state);
       return true;
     }
     return false;
@@ -348,22 +364,30 @@ public final class P12CombatReports {
   }
 
   private static void applyHeal(
-      HealReport report,
-      Session session,
-      ActorReportState state,
+      Database db, HealReport report, Session session, ActorReportState state,
       BiConsumer<Integer, byte[]> emitter) {
-    if (report == null || report.deltaHp() <= 0L || state.dead) {
+    if (report == null) {
+      return;
+    }
+    if (report.deltaHp() > 0L && state.dead) {
+      FairPlayReportBridge.checkHeal(db, session, report.serial(), report.deltaHp(), true);
+      return;
+    }
+    if (report.deltaHp() <= 0L) {
       return;
     }
     state.healReportCount++;
     if (session == null || report.serial() != (session.playerSerial() & 0xFFFFFFFFL)) {
       return;
     }
+    Signal signal = FairPlayReportBridge.checkHeal(db, session, report.serial(), report.deltaHp(), false);
+    if (!signal.allowedEvent() && FairPlayReportBridge.enforceReportsEnabled()) {
+      return;
+    }
     double maxHp = session.actorStatusValues().getOrDefault("MaxHp", 0.0);
     double curHp = session.combatPlayerHp();
     if (maxHp > 0.0 && curHp > 0.0) {
-      double nextHp = Math.min(maxHp, curHp + report.deltaHp());
-      session.combatPlayerHp(nextHp);
+      session.combatPlayerHp(Math.min(maxHp, curHp + report.deltaHp()));
     }
   }
 
@@ -374,31 +398,35 @@ public final class P12CombatReports {
     PacketReader r = new PacketReader(body);
     r.u32();
     float[] pos = new float[] {
-        CombatReportValues.readF32(r), CombatReportValues.readF32(r), CombatReportValues.readF32(r)
-    };
+        CombatReportValues.readF32(r), CombatReportValues.readF32(r), CombatReportValues.readF32(r)};
     float[] dir = new float[] {
-        CombatReportValues.readF32(r), CombatReportValues.readF32(r), CombatReportValues.readF32(r)
-    };
+        CombatReportValues.readF32(r), CombatReportValues.readF32(r), CombatReportValues.readF32(r)};
     state.lastPosition = pos;
     state.lastDirection = dir;
     state.dead = false;
     if (session != null) {
       session.scenePosition(pos);
       session.sceneDirection(dir);
+      FairPlayReportBridge.recordWarp(session, pos);
     }
   }
 
-  private static void applyPositionSync(byte[] body, Session session, ActorReportState state) {
+  private static void applyPositionSync(
+      Database db, byte[] body, Session session, ActorReportState state) {
     if (body.length < 20) {
       return;
     }
     PacketReader r = new PacketReader(body);
     r.u32();
     float[] pos = new float[] {
-        CombatReportValues.readF32(r), CombatReportValues.readF32(r), CombatReportValues.readF32(r)
-    };
+        CombatReportValues.readF32(r), CombatReportValues.readF32(r), CombatReportValues.readF32(r)};
+    long clientTs = r.u32();
+    Signal signal = FairPlayReportBridge.checkPosition(db, session, pos, clientTs);
+    if (!signal.allowedEvent() && FairPlayReportBridge.enforceReportsEnabled()) {
+      return;
+    }
     state.lastPosition = pos;
-    state.lastPositionTimestamp = (int) r.u32();
+    state.lastPositionTimestamp = (int) clientTs;
     if (session != null) {
       session.scenePosition(pos);
     }
@@ -421,7 +449,8 @@ public final class P12CombatReports {
     }
   }
 
-  private static void applyMpBatch(byte[] body, Session session, ActorReportState state) {
+  private static void applyMpBatch(
+      Database db, byte[] body, Session session, ActorReportState state) {
     if (body.length < 8) {
       return;
     }
@@ -434,6 +463,10 @@ public final class P12CombatReports {
     }
     int serial = (int) r.u32();
     int deltaMp = (int) r.u32();
+    Signal signal = FairPlayReportBridge.checkMpDelta(db, session, serial, deltaMp);
+    if (!signal.allowedEvent() && FairPlayReportBridge.enforceReportsEnabled()) {
+      return;
+    }
     double maxMp = session.actorStatusValues().getOrDefault("MaxMp", 0.0);
     double curMp = session.combatPlayerMp();
     if (serial == session.playerSerial() && maxMp > 0.0 && curMp >= 0.0) {
