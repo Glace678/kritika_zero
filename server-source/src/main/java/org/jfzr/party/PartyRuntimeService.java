@@ -311,6 +311,12 @@ public final class PartyRuntimeService {
       if (p == null) {
         return new ActionResult(Status.NOT_IN_PARTY, 1, "NOT_IN_PARTY", null);
       }
+      if (p.leaderCharId != actor.characterId()) {
+        return new ActionResult(Status.LEADER_ONLY, 3, "LEADER_ONLY", p.snapshot());
+      }
+      if (!p.enterWaiting) {
+        return new ActionResult(Status.INVALID_STATE, 9, "NOT_WAITING", p.snapshot());
+      }
       p.enterWaiting = false;
       for (MutableMember m : p.members.values()) {
         m.ready = false;

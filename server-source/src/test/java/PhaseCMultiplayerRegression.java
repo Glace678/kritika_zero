@@ -298,14 +298,7 @@ public final class PhaseCMultiplayerRegression {
 
     check(parties.setLootRule(leader, LootRule.ROUND_ROBIN).status() == PartyModels.Status.OK,
         "set loot rule");
-    sendParty(parties, seen, leader, PartyModels.OP_C2S_CHANGE_ENTER_WAITING_STATE, new PacketWriter()
-        .u8(1));
-    sendParty(parties, seen, member, PartyModels.OP_C2S_CHANGE_ENTER_WAITING_STATE, new PacketWriter()
-        .u8(1));
-    sendParty(parties, seen, applicant, PartyModels.OP_C2S_CHANGE_ENTER_WAITING_STATE, new PacketWriter()
-        .u8(1));
-    sendParty(parties, seen, leader, PartyModels.OP_C2S_CANCEL_ENTER_WAITING, new PacketWriter());
-    check(rxOps.get(2).contains(PartyModels.OP_S2C_CANCEL_ENTER_WAITING), "0x79B2 sent");
+    exerciseCancelEnterWaitingGuards(parties, seen, rxOps, leader, member, partySerial);
 
     PacketWriter warpW = new PacketWriter().u8(1);
     PartyModels.writeWString(warpW, "GATE_1");
@@ -320,6 +313,61 @@ public final class PhaseCMultiplayerRegression {
     sendParty(parties, seen, leader, PartyModels.OP_C2S_START_ENTER_WAITING, new PacketWriter().u32(1));
     check(rxOps.get(3).contains(PartyModels.OP_S2C_COMPLETE_ENTER_WAITING), "0xD68F sent");
     check(guest.characterId() == 4, "Dave present");
+  }
+
+  private static boolean memberReady(PartyModels.PartySnapshot snap, int charId) {
+    return snap.members().stream()
+        .filter(m -> m.characterId() == charId)
+        .findFirst()
+        .orElseThrow()
+        .ready();
+  }
+
+  private static int cancelWaitingNotices(Map<Integer, List<Integer>> rxOps, int charId) {
+    return java.util.Collections.frequency(
+        rxOps.getOrDefault(charId, List.of()), PartyModels.OP_S2C_CANCEL_ENTER_WAITING);
+  }
+
+  private static void exerciseCancelEnterWaitingGuards(
+      PartyRuntimeService parties, Set<Integer> seen, Map<Integer, List<Integer>> rxOps,
+      Session leader, Session member, int partySerial) {
+    sendParty(parties, seen, leader, PartyModels.OP_C2S_CHANGE_ENTER_WAITING_STATE,
+        new PacketWriter().u8(1));
+    sendParty(parties, seen, member, PartyModels.OP_C2S_CHANGE_ENTER_WAITING_STATE,
+        new PacketWriter().u8(1));
+    sendParty(parties, seen, leader, PartyModels.OP_C2S_START_ENTER_WAITING,
+        new PacketWriter().u32(1));
+    var waiting = parties.getPartyInfo(partySerial);
+    check(waiting.enterWaiting() && memberReady(waiting, 1) && memberReady(waiting, 2)
+        && !memberReady(waiting, 3), "party entered waiting with leader and member ready");
+
+    int cancelBefore = cancelWaitingNotices(rxOps, 2);
+    var nonLeaderRes = parties.cancelEnterWaiting(member);
+    var afterNonLeader = parties.getPartyInfo(partySerial);
+    check(nonLeaderRes.status() == PartyModels.Status.LEADER_ONLY && nonLeaderRes.code() == 3,
+        "non-leader cancelEnterWaiting rejected with LEADER_ONLY");
+    check(cancelWaitingNotices(rxOps, 2) == cancelBefore && afterNonLeader.enterWaiting()
+        && memberReady(afterNonLeader, 1) && memberReady(afterNonLeader, 2),
+        "non-leader cancelEnterWaiting did not broadcast 0x79B2 or clear ready");
+
+    sendParty(parties, seen, leader, PartyModels.OP_C2S_CANCEL_ENTER_WAITING, new PacketWriter());
+    var afterCancel = parties.getPartyInfo(partySerial);
+    check(cancelWaitingNotices(rxOps, 2) == cancelBefore + 1, "0x79B2 sent");
+    check(!afterCancel.enterWaiting() && !memberReady(afterCancel, 1)
+        && !memberReady(afterCancel, 2) && !memberReady(afterCancel, 3),
+        "leader cancelEnterWaiting reset waiting state and all ready flags");
+
+    sendParty(parties, seen, leader, PartyModels.OP_C2S_CHANGE_ENTER_WAITING_STATE,
+        new PacketWriter().u8(1));
+    check(parties.cancelEnterWaiting(member).status() == PartyModels.Status.LEADER_ONLY,
+        "non-leader in non-waiting state still rejected with LEADER_ONLY");
+    var notWaitingRes = parties.cancelEnterWaiting(leader);
+    var afterNotWaiting = parties.getPartyInfo(partySerial);
+    check(notWaitingRes.status() == PartyModels.Status.INVALID_STATE && notWaitingRes.code() == 9
+        && "NOT_WAITING".equals(notWaitingRes.message()),
+        "leader cancelEnterWaiting outside waiting state rejected with INVALID_STATE");
+    check(cancelWaitingNotices(rxOps, 2) == cancelBefore + 1 && memberReady(afterNotWaiting, 1),
+        "non-waiting cancelEnterWaiting did not broadcast 0x79B2 or clear ready");
   }
 
   private static void exerciseDungeonAndCleanup(
