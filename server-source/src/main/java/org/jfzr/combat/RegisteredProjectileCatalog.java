@@ -22,11 +22,27 @@ import java.util.concurrent.ConcurrentHashMap;
 import org.w3c.dom.Element;
 
 final class RegisteredProjectileCatalog {
+  static final double MAX_PROJECTILE_RATE = 100_000.0;
+
+  enum LegacyRatesStatus {
+    MISSING,
+    VALID,
+    UNTRUSTED
+  }
+
   private RegisteredProjectileCatalog() {}
 
   private record Catalog(Map<String, List<Double>> rates, Set<String> untrusted, boolean malformed) {}
 
   private static final Map<Path, Catalog> PROJECTILES = new ConcurrentHashMap<>();
+
+  static boolean isValidRate(double rate) {
+    return Double.isFinite(rate) && rate > 0 && rate <= MAX_PROJECTILE_RATE;
+  }
+
+  private static boolean isImprintingVariant(String projectileId) {
+    return ("_" + projectileId + "_").contains("_Imprinting_");
+  }
 
   private static List<Path> projectileFiles(Path root) throws Exception {
     Path database = root.resolve("Common/Database");
@@ -132,8 +148,13 @@ final class RegisteredProjectileCatalog {
 
   private static void addProjectile(
       Element currentElement, Map<String, List<Double>> all, Set<String> untrusted) {
-    if (!currentElement.getAttribute("type").endsWith("::Projectile")
-        || CombatXml.val(currentElement, "Id").isBlank()) {
+    String projectileId = CombatXml.val(currentElement, "Id");
+    if (!currentElement.getAttribute("type").endsWith("::Projectile") || projectileId.isBlank()) {
+      return;
+    }
+    String projectileType = CombatXml.val(currentElement, "Type").trim();
+    if ((!projectileType.isEmpty() && !"ATTACK".equals(projectileType))
+        || isImprintingVariant(projectileId)) {
       return;
     }
 
@@ -157,7 +178,7 @@ final class RegisteredProjectileCatalog {
     } catch (NumberFormatException unknown) {
       rate = Double.NaN;
     }
-    boolean invalidRate = !Double.isFinite(rate) || rate <= 0;
+    boolean invalidRate = !isValidRate(rate);
     for (String id : matched) {
       if (!id.isBlank()) {
         all.computeIfAbsent(id, unused -> new ArrayList<>()).add(rate);
@@ -168,39 +189,71 @@ final class RegisteredProjectileCatalog {
     }
   }
 
-  static boolean appendLegacyRates(
+  static LegacyRatesStatus appendLegacyRates(
       Connection connection, String skillId, List<Double> projectile) throws SQLException {
-    try (PreparedStatement readRates =
-        connection.prepareStatement(
-            """
-                SELECT AttackPowerRate FROM Projectile
-                WHERE SkillIds=? AND AttackPowerRate IS NOT NULL
-                ORDER BY src_file, CAST(_ordinal AS INTEGER), row_id LIMIT 257
-                """)) {
+    String sql = legacyRatesSql(connection);
+    boolean untrusted = false;
+    try (PreparedStatement readRates = connection.prepareStatement(sql)) {
       readRates.setString(1, skillId);
       try (ResultSet rows = readRates.executeQuery()) {
         while (rows.next()) {
-          projectile.add(rows.getDouble(1));
+          double rate = parseLegacyRate(rows);
+          projectile.add(rate);
+          if (!isValidRate(rate)) {
+            untrusted = true;
+          }
         }
       }
-      return true;
+      return untrusted ? LegacyRatesStatus.UNTRUSTED : LegacyRatesStatus.VALID;
     } catch (SQLException failure) {
       if (failure.getErrorCode() != org.sqlite.SQLiteErrorCode.SQLITE_ERROR.code
           || hasLegacyProjectileColumns(connection)) {
         throw failure;
       }
-      return false;
+      return LegacyRatesStatus.MISSING;
     }
   }
 
-  private static boolean hasLegacyProjectileColumns(Connection connection) throws SQLException {
-    try (var check = connection.prepareStatement(
-        """
-        SELECT count(*) FROM pragma_table_info('Projectile')
-        WHERE lower(name) IN ('attackpowerrate','skillids','src_file','_ordinal','row_id')
-        """);
-        var rows = check.executeQuery()) {
-      return rows.next() && rows.getInt(1) == 5;
+  private static double parseLegacyRate(ResultSet rows) throws SQLException {
+    String raw = rows.getString(1);
+    if (raw == null) {
+      return Double.NaN;
     }
+    try {
+      return Double.parseDouble(raw.trim());
+    } catch (NumberFormatException invalid) {
+      return Double.NaN;
+    }
+  }
+
+  private static String legacyRatesSql(Connection connection) throws SQLException {
+    Set<String> columns = projectileColumns(connection);
+    StringBuilder sql = new StringBuilder(
+        "SELECT AttackPowerRate FROM Projectile WHERE SkillIds=? AND AttackPowerRate IS NOT NULL");
+    if (columns.contains("type")) {
+      sql.append(" AND (Type IS NULL OR Type = '' OR Type = 'ATTACK')");
+    }
+    if (columns.contains("id")) {
+      sql.append(" AND instr('_' || coalesce(Id, '') || '_', '_Imprinting_') = 0");
+    }
+    sql.append(" ORDER BY src_file, CAST(_ordinal AS INTEGER), row_id LIMIT 257");
+    return sql.toString();
+  }
+
+  private static Set<String> projectileColumns(Connection connection) throws SQLException {
+    Set<String> columns = new HashSet<>();
+    try (var check = connection.prepareStatement(
+        "SELECT lower(name) FROM pragma_table_info('Projectile')");
+        var rows = check.executeQuery()) {
+      while (rows.next()) {
+        columns.add(rows.getString(1));
+      }
+    }
+    return columns;
+  }
+
+  private static boolean hasLegacyProjectileColumns(Connection connection) throws SQLException {
+    return projectileColumns(connection)
+        .containsAll(List.of("attackpowerrate", "skillids", "src_file", "_ordinal", "row_id"));
   }
 }

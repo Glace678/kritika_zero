@@ -112,7 +112,8 @@ public final class SkillCast {
       """;
 
   private record Learned(
-      int level, NativeLaunchClock clock, PracticeDoubleSlash.Plan practice, boolean baseLaunch) {}
+      int level, NativeLaunchClock clock, PracticeDoubleSlash.Plan practice,
+      boolean baseLaunch, boolean untrustedLegacy) {}
 
   public void clearWindow() {
     contacts = List.of();
@@ -303,7 +304,8 @@ public final class SkillCast {
       return false;
     }
     return openCastWindow(
-        clientSession, definition, projectile, learned, untrusted && !learned.baseLaunch(), now);
+        clientSession, definition, projectile, learned,
+        (untrusted || learned.untrustedLegacy()) && !learned.baseLaunch(), now);
   }
 
   private boolean globalCoolingDown(long now) {
@@ -332,7 +334,7 @@ public final class SkillCast {
     }
     var plan = source.plan();
     return openCastWindow(
-        actor, source.definition(), plan.rates(), new Learned(1, null, plan, false), false, now);
+        actor, source.definition(), plan.rates(), new Learned(1, null, plan, false, false), false, now);
   }
 
   private static boolean readPracticeSkill(Database db, Session actor) {
@@ -420,15 +422,19 @@ public final class SkillCast {
     int lv;
     NativeLaunchClock clock = null;
     boolean baseLaunch = false;
+    boolean untrustedLegacy = false;
     try (Connection connection = db.open()) {
       lv = readVerifiedSkillLevel(connection, clientSession, definition);
       if (lv < 1) {
         return null;
       }
-      if (projectile.isEmpty()
-          && !RegisteredProjectileCatalog.appendLegacyRates(connection, definition.id, projectile)) {
-        reject("missing legacy projectile definitions");
-        return null;
+      if (projectile.isEmpty()) {
+        var status = RegisteredProjectileCatalog.appendLegacyRates(connection, definition.id, projectile);
+        if (status == RegisteredProjectileCatalog.LegacyRatesStatus.MISSING) {
+          reject("missing legacy projectile definitions");
+          return null;
+        }
+        untrustedLegacy = status == RegisteredProjectileCatalog.LegacyRatesStatus.UNTRUSTED;
       }
       if (launches != null
           && launches.useBase(db, root, connection, clientSession, definition, lv, projectile)) {
@@ -441,7 +447,7 @@ public final class SkillCast {
     } catch (SQLException sqlFailure) {
       throw new IllegalStateException("Cannot read learned skill", sqlFailure);
     }
-    return new Learned(lv, clock, null, baseLaunch);
+    return new Learned(lv, clock, null, baseLaunch, untrustedLegacy);
   }
 
   private void setTiming(long now, int count, NativeLaunchClock clock) {
@@ -499,8 +505,9 @@ public final class SkillCast {
     long acceptedCast = ++castSequence;
     var parts = new ArrayList<Contact>();
     boolean mapped =
-        projectile.size() == definition.hits
-            && projectile.stream().allMatch(x -> Double.isFinite(x) && x > 0);
+        !untrustedFallback
+            && projectile.size() == definition.hits
+            && projectile.stream().allMatch(RegisteredProjectileCatalog::isValidRate);
     double fallbackScale = mapped ? 1d : fallbackRateScale(definition, projectile, untrustedFallback);
     // Skill rates are per segment in SDB; 75% and 125% projectiles retain their native relative
     // power.
