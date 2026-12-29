@@ -26,6 +26,8 @@ public final class SdbTransactionAtomicityRegression {
     verifyLocalizeAndCommitPreservesPrimaryFailure(workspace.resolve("localize-rollback.db"));
     verifyStatusDefsBatchRollbackAndRecovery(workspace.resolve("status-defs.db"));
     verifyMissingStatusDefsTable(workspace.resolve("missing-status-defs.db"));
+    verifyMetadataTablesExcludedFromLocalization(workspace.resolve("metadata-filter.db"));
+    verifySdbImporterRollbackCleansMemoryCache(workspace);
     verifyRelationBuilderRollbackAndRecovery(workspace.resolve("relation-builder.db"));
 
     System.out.println("PASS SdbTransactionAtomicityRegression");
@@ -35,6 +37,7 @@ public final class SdbTransactionAtomicityRegression {
     Path dir = Files.createDirectories(root.resolve("Common/Database"));
     var content = new StringBuilder();
     content.append("tr \"Probe.ItemName\" = \"测试道具\"\n");
+    content.append("tr \"KEY_TEST\" = \"测试键值\"\n");
     content.append("tr \"UiAs.Enum.StatusType.StatusType.DIRECT_STAT\" = \"直接属性\"\n");
     for (int i = 1; i <= SNAKE_ROWS; i++) {
       String suffix = String.format("%03d", i);
@@ -150,6 +153,73 @@ public final class SdbTransactionAtomicityRegression {
           scalar(db, "SELECT COUNT(*) FROM item_demo WHERE Name_cn = '测试道具'") == 1,
           "normal table localization failed when character_status_def is absent");
       requireZeroLeases(db, "missing character_status_def");
+    }
+  }
+
+  private static void verifyMetadataTablesExcludedFromLocalization(Path dbPath) throws Exception {
+    try (var db = new Database(dbPath.toString())) {
+      try (Connection conn = db.open(); var stmt = conn.createStatement()) {
+        stmt.execute("CREATE TABLE sdb_type_map (parent_type TEXT PRIMARY KEY, table_name TEXT)");
+        stmt.execute("INSERT INTO sdb_type_map VALUES ('T', 'KEY_TEST')");
+        stmt.execute("CREATE TABLE item_demo (Name TEXT)");
+        stmt.execute("INSERT INTO item_demo VALUES ('KEY_TEST')");
+      }
+      var report = new LocalizeImporter(db).localizeAll();
+      require(report.tables() == 1, "expected only item_demo localized, got: " + report);
+      require(
+          !hasColumn(db, "sdb_type_map", "table_name_cn"),
+          "sdb_type_map must not be polluted with table_name_cn");
+      require(
+          scalar(db, "SELECT COUNT(*) FROM item_demo WHERE Name_cn = '测试键值'") == 1,
+          "item_demo should still be localized");
+      requireZeroLeases(db, "metadata exclusion");
+    }
+  }
+
+  private static void verifySdbImporterRollbackCleansMemoryCache(Path workspace) throws Exception {
+    Path srcDir = Files.createDirectories(workspace.resolve("sdb-rollback-src"));
+    Files.writeString(
+        srcDir.resolve("01-ok.xml"),
+        "<root><item type=\"Trial::Alpha\"><Id value=\"a1\"/></item></root>");
+    Files.writeString(
+        srcDir.resolve("02-fail.xml"),
+        "<root><item type=\"Trial::Alpha\"><Id value=\"a2\"/><Extra value=\"e2\"/></item>"
+            + "<item type=\"Trial::Beta\"><Id value=\"b1\"/></item></root>");
+    Path dbPath = workspace.resolve("sdb-rollback.db");
+    try (var db = new Database(dbPath.toString())) {
+      try (Connection conn = db.open(); var stmt = conn.createStatement()) {
+        stmt.execute(
+            "CREATE TABLE sdb_source_import_state (source_file TEXT PRIMARY KEY, sha256 TEXT NOT NULL)");
+        stmt.execute(
+            "CREATE TRIGGER trg_fail_second_sdb BEFORE INSERT ON sdb_source_import_state "
+                + "WHEN NEW.source_file = '02-fail.xml' BEGIN "
+                + "SELECT RAISE(ABORT, 'forced_sdb_rollback'); END");
+      }
+      var importer = new SdbImporter(db);
+      boolean failed = false;
+      try {
+        importer.importAll(srcDir);
+      } catch (IllegalStateException expected) {
+        failed = true;
+      }
+      require(failed, "expected second SDB file import to fail");
+      require(
+          importer.tables().equals(java.util.Set.of("Alpha")),
+          "rolled-back Beta table leaked into SdbImporter memory cache: " + importer.tables());
+      require(!hasColumn(db, "Alpha", "Extra"), "rolled-back Alpha.Extra column leaked to DB");
+      require(
+          scalar(db, "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='Beta'") == 0,
+          "rolled-back Beta table leaked to DB");
+      try (Connection conn = db.open(); var stmt = conn.createStatement()) {
+        stmt.execute("DROP TRIGGER trg_fail_second_sdb");
+      }
+      importer.importAll(srcDir);
+      require(
+          importer.tables().equals(java.util.Set.of("Alpha", "Beta")),
+          "retry import did not register Alpha and Beta: " + importer.tables());
+      require(hasColumn(db, "Alpha", "Extra"), "retry import missed Alpha.Extra column");
+      require(scalar(db, "SELECT COUNT(*) FROM Beta") == 1, "retry import missed Beta row");
+      requireZeroLeases(db, "sdb importer rollback recovery");
     }
   }
 

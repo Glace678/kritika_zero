@@ -65,6 +65,19 @@ final class SdbImportRows {
     return new TreeSet<>(schema.keySet());
   }
 
+  SdbImportRows snapshot() {
+    var copy = new SdbImportRows();
+    schema.forEach((table, cols) -> copy.schema.put(table, new LinkedHashSet<>(cols)));
+    copy.rowCount.putAll(rowCount);
+    copy.sourceOf.putAll(sourceOf);
+    fieldNames.forEach((table, names) -> copy.fieldNames.put(table, new HashMap<>(names)));
+    occupiedColumns.forEach(
+        (table, cols) -> copy.occupiedColumns.put(table, new java.util.HashSet<>(cols)));
+    copy.canonicalTables.putAll(canonicalTables);
+    copy.createdTables.addAll(createdTables);
+    return copy;
+  }
+
   private static String asciiKey(String name) {
     StringBuilder key = new StringBuilder(name.length());
     for (int index = 0; index < name.length(); index++) {

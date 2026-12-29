@@ -68,7 +68,12 @@ public final class LocalizeImporter {
 
   private static List<String> tableNames(Connection connection) throws SQLException {
     var names = new ArrayList<String>();
-    String sql = "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name";
+    String sql =
+        "SELECT name FROM sqlite_master WHERE type='table'"
+            + " AND name NOT LIKE 'sqlite_%'"
+            + " AND name NOT LIKE 'sdb_%'"
+            + " AND name <> 'locale_text'"
+            + " ORDER BY name";
     try (var statement = connection.createStatement(); var tables = statement.executeQuery(sql)) {
       while (tables.next()) {
         names.add(tables.getString(1));

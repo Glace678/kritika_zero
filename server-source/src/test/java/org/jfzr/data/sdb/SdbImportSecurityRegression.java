@@ -174,6 +174,20 @@ public final class SdbImportSecurityRegression {
     }
   }
 
+  private static void verifyNoFollowDirectSymlinkReadRejected(Path workspace) throws Exception {
+    Path outside = Files.createDirectory(workspace.resolve("outside-direct-read"));
+    Path secret = outside.resolve("secret.xml");
+    Files.writeString(secret, EXTERNAL_XML);
+    Path link = workspace.resolve("direct-read-link.xml");
+    createSymlinkOrFail(link, secret);
+    try {
+      SdbImporter.readRegularFileBytes(link);
+      throw new AssertionError("expected NOFOLLOW_LINKS read to reject symbolic link");
+    } catch (IOException expected) {
+      expect(expected.getMessage() != null, "missing IOException message for NOFOLLOW_LINKS read");
+    }
+  }
+
   private static void deleteTree(Path root) throws IOException {
     try (var walk = Files.walk(root)) {
       for (Path path : walk.sorted(Comparator.reverseOrder()).toList()) {
@@ -191,11 +205,12 @@ public final class SdbImportSecurityRegression {
       verifyNormalXmlImport(workspace);
       verifyExternalFileSymlinkRejected(workspace);
       verifyExternalDirSymlinkRejected(workspace);
+      verifyNoFollowDirectSymlinkReadRejected(workspace);
       verifyDoctypeRejectedAndRolledBack(workspace);
       verifyEntityReferenceRejectedAndRolledBack(workspace);
       System.out.println(
           "SDB_SECURITY_REGRESSION OK: normal=2, fileSymlink=rejected, dirSymlink=rejected,"
-              + " doctype=rejected, entityRef=rejected");
+              + " noFollowRead=rejected, doctype=rejected, entityRef=rejected");
     } finally {
       deleteTree(workspace);
     }
