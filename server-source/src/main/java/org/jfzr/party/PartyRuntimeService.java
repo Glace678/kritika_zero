@@ -10,6 +10,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 import java.util.function.BiConsumer;
+import java.util.function.BiPredicate;
 import java.util.function.Predicate;
 import org.jfzr.feature.room.RoomInviteLobbyService;
 import org.jfzr.game.GameContext;
@@ -30,6 +31,7 @@ import org.jfzr.session.Stage;
 /** Live 17-op PartySystem runtime bridged to RoomInviteLobbyService and PartyDungeonSync. */
 public final class PartyRuntimeService {
   private final PartyState state;
+  private final BiPredicate<Session, String> warpGateValidator;
 
   public PartyRuntimeService(GameContext ctx) {
     this(
@@ -44,12 +46,27 @@ public final class PartyRuntimeService {
       RoomInviteLobbyService roomInvites,
       Predicate<String> knownStage,
       BiConsumer<Session, Packet> sink) {
+    this(sessions, roomInvites, knownStage, sink, null);
+  }
+
+  public PartyRuntimeService(
+      SessionManager sessions,
+      RoomInviteLobbyService roomInvites,
+      Predicate<String> knownStage,
+      BiConsumer<Session, Packet> sink,
+      BiPredicate<Session, String> warpGateValidator) {
     this.state =
         new PartyState(
             Objects.requireNonNull(sessions),
             roomInvites == null ? new RoomInviteLobbyService() : roomInvites,
             knownStage == null ? s -> true : knownStage,
             Objects.requireNonNull(sink));
+    this.warpGateValidator =
+        warpGateValidator != null
+            ? warpGateValidator
+            : (session, gateId) ->
+                this.state.knownStage.test(session.currentStage())
+                    && PartyModels.isValidWarpGateId(gateId);
   }
 
   public PartyDungeonSync dungeonSync() {
@@ -370,6 +387,7 @@ public final class PartyRuntimeService {
   }
 
   public ActionResult stepInWarpGate(Session member, boolean stepIn, String warpGateId) {
+    String gate = warpGateId == null ? "" : warpGateId;
     PartySnapshot snap;
     String name;
     synchronized (state) {
@@ -377,14 +395,63 @@ public final class PartyRuntimeService {
       if (p == null) {
         return new ActionResult(Status.NOT_IN_PARTY, 1, "NOT_IN_PARTY", null);
       }
+      ActionResult rejected = validateWarpGateLocked(p, member, stepIn, gate);
+      if (rejected != null) {
+        return rejected;
+      }
       MutableMember m = p.members.get(member.characterId());
+      m.villageId = member.currentStage();
+      if (!stepIn && !m.inWarpGate) {
+        return new ActionResult(Status.OK, 0, "WARP_UPDATED", p.snapshot());
+      }
+      if (!stepIn && !gate.isEmpty() && !gate.equals(m.warpGateId)) {
+        return new ActionResult(Status.INVALID_STATE, 9, "INVALID_WARP_GATE", p.snapshot());
+      }
       m.inWarpGate = stepIn;
-      m.warpGateId = warpGateId == null ? "" : warpGateId;
+      m.warpGateId = stepIn ? gate : "";
       name = m.name;
       snap = p.snapshot();
     }
-    state.broadcast(snap, PartyModels.encodeStepInWarpGate(name, stepIn, warpGateId), -1);
+    state.broadcast(snap, PartyModels.encodeStepInWarpGate(name, stepIn, gate), -1);
     return new ActionResult(Status.OK, 0, "WARP_UPDATED", snap);
+  }
+
+  private ActionResult validateWarpGateLocked(
+      MutableParty p, Session member, boolean stepIn, String gate) {
+    if (stepIn && !PartyModels.isValidWarpGateId(gate)) {
+      return new ActionResult(Status.INVALID_STATE, 9, "INVALID_WARP_GATE", p.snapshot());
+    }
+    if (!stepIn && !gate.isEmpty() && !PartyModels.isValidWarpGateId(gate)) {
+      return new ActionResult(Status.INVALID_STATE, 9, "INVALID_WARP_GATE", p.snapshot());
+    }
+    String memberStage = member.currentStage();
+    if (memberStage == null || memberStage.isBlank()) {
+      return new ActionResult(Status.INVALID_STATE, 9, "STAGE_MISMATCH", p.snapshot());
+    }
+    String expectedStage = resolveExpectedWarpStageLocked(p);
+    if (!expectedStage.isEmpty() && !memberStage.equals(expectedStage)) {
+      return new ActionResult(Status.INVALID_STATE, 9, "STAGE_MISMATCH", p.snapshot());
+    }
+    if (stepIn && !warpGateValidator.test(member, gate)) {
+      return new ActionResult(Status.INVALID_STATE, 9, "INVALID_WARP_GATE", p.snapshot());
+    }
+    return null;
+  }
+
+  private String resolveExpectedWarpStageLocked(MutableParty p) {
+    Session leaderSession = state.findSessionByCharId(p.leaderCharId);
+    if (leaderSession != null && leaderSession.currentStage() != null
+        && !leaderSession.currentStage().isBlank()) {
+      return leaderSession.currentStage();
+    }
+    if (!p.stageId.isBlank()) {
+      return p.stageId;
+    }
+    MutableMember leaderMember = p.members.get(p.leaderCharId);
+    if (leaderMember != null && !leaderMember.villageId.isBlank()) {
+      return leaderMember.villageId;
+    }
+    return "";
   }
 
   public ActionResult changePartyInfo(
