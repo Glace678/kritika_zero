@@ -63,6 +63,7 @@ public final class LocaleTextCatalog {
       schema.executeUpdate(CREATE);
     }
     insertTranslations(connection, translations);
+    verifyTranslations(connection, translations);
   }
 
   private static void insertTranslations(Connection connection, Map<String, String> translations)
@@ -81,6 +82,28 @@ public final class LocaleTextCatalog {
       if (queued != 0) {
         upsert.executeBatch();
       }
+    }
+  }
+
+  private static void verifyTranslations(Connection connection, Map<String, String> translations)
+      throws SQLException {
+    int matched = 0;
+    try (var query = connection.createStatement();
+        var rows = query.executeQuery("SELECT key, zh FROM locale_text")) {
+      while (rows.next()) {
+        String key = rows.getString(1);
+        String expected = translations.get(key);
+        if (expected == null) {
+          continue;
+        }
+        if (!expected.equals(rows.getString(2))) {
+          throw new SQLException("Stored localization text differs for " + key);
+        }
+        matched++;
+      }
+    }
+    if (matched != translations.size()) {
+      throw new SQLException("Incomplete localization catalog: " + matched + "/" + translations.size());
     }
   }
 }

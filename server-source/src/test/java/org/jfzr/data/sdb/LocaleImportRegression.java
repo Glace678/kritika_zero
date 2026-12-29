@@ -36,6 +36,10 @@ public final class LocaleImportRegression {
       verifyDictionaryDigest(args[1]);
       return;
     }
+    if (args.length == 2 && args[0].equals("--catalog-write-fault")) {
+      verifyCatalogWriteFault(Files.createTempDirectory("owned-locale-catalog-"), args[1]);
+      return;
+    }
     verifyImport(args);
   }
 
@@ -288,6 +292,77 @@ public final class LocaleImportRegression {
       require(!rows.next() && report.tables() == 1 && report.columns() == 1 && report.rowsFilled() == 5,
           "incorrect row count");
     }
+  }
+
+  private static final java.util.Map<String, String> EXPECTED_CATALOG = java.util.Map.of(
+      "existing", "更新后的文字\nA|B", "new", "新翻译", "empty", "");
+
+  private static void verifyCatalogWriteFault(Path root, String fault) throws Exception {
+    Path destination = Files.createFile(root.resolve("owned-static.db"));
+    var database = new Database(destination.toString());
+    try (var connection = database.open(); var sql = connection.createStatement()) {
+      sql.execute("CREATE TABLE locale_text(key TEXT PRIMARY KEY,zh TEXT)");
+      sql.execute("INSERT INTO locale_text VALUES('existing','old'),('custom','keep me')");
+      sql.execute(catalogTrigger(fault));
+      boolean failed = false;
+      try {
+        LocaleTextCatalog.write(connection, EXPECTED_CATALOG);
+      } catch (java.sql.SQLException failure) {
+        failed = true;
+      }
+      require(failed, "catalog returned success despite " + fault);
+      require(catalogRows(connection).equals(java.util.Map.of("existing", "old", "custom", "keep me")),
+          "partially committed damaged translations");
+      sql.execute("DROP TRIGGER owned_fault");
+      LocaleTextCatalog.write(connection, EXPECTED_CATALOG);
+      var expected = new java.util.HashMap<>(EXPECTED_CATALOG);
+      expected.put("custom", "keep me");
+      require(catalogRows(connection).equals(expected), "normal retry changed or missed text");
+      LocaleTextCatalog.write(connection, EXPECTED_CATALOG);
+      require(catalogRows(connection).equals(expected), "ordinary repeat changed text");
+    } finally {
+      database.close();
+    }
+    try (var reopened = new Database(destination.toString()); var connection = reopened.open()) {
+      require(catalogRows(connection).get("existing").equals(EXPECTED_CATALOG.get("existing")),
+          "normal translation missing after reopening");
+    }
+    System.out.println("PASS atomic catalog " + fault + ", rollback/retry/repeat/reopen");
+  }
+
+  private static String catalogTrigger(String fault) {
+    return switch (fault) {
+      case "ignore-insert" ->
+          "CREATE TRIGGER owned_fault BEFORE INSERT ON locale_text WHEN NEW.key='new' "
+              + "BEGIN SELECT RAISE(IGNORE); END";
+      case "ignore-update" ->
+          "CREATE TRIGGER owned_fault BEFORE UPDATE ON locale_text WHEN NEW.key='existing' "
+              + "BEGIN SELECT RAISE(IGNORE); END";
+      case "rewrite-insert" ->
+          "CREATE TRIGGER owned_fault AFTER INSERT ON locale_text WHEN NEW.key='new' "
+              + "BEGIN UPDATE locale_text SET zh='wrong' WHERE key=NEW.key; END";
+      case "rewrite-update" ->
+          "CREATE TRIGGER owned_fault AFTER UPDATE ON locale_text WHEN NEW.key='existing' "
+              + "BEGIN UPDATE locale_text SET zh='wrong' WHERE key=NEW.key; END";
+      case "remove-after-insert" ->
+          "CREATE TRIGGER owned_fault AFTER INSERT ON locale_text WHEN NEW.key='new' "
+              + "BEGIN DELETE FROM locale_text WHERE key=NEW.key; END";
+      case "abort" ->
+          "CREATE TRIGGER owned_fault BEFORE INSERT ON locale_text WHEN NEW.key='new' "
+              + "BEGIN SELECT RAISE(ABORT, 'ordinary write failure'); END";
+      default -> throw new IllegalArgumentException(fault);
+    };
+  }
+
+  private static java.util.Map<String, String> catalogRows(java.sql.Connection connection)
+      throws java.sql.SQLException {
+    var result = new java.util.HashMap<String, String>();
+    try (var sql = connection.createStatement(); var rows = sql.executeQuery("SELECT key,zh FROM locale_text")) {
+      while (rows.next()) {
+        result.put(rows.getString(1), rows.getString(2));
+      }
+    }
+    return result;
   }
 
   private static void require(boolean condition, String reason) {
