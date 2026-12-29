@@ -104,8 +104,15 @@ public final class Phase9ForceActivities {
       int lvl =
           (int) one(connection, "SELECT lvl FROM p9_tolerance WHERE owner=? AND k=?", ctx.who, type);
       Phase9Endgame.require(lvl < 15);
-      ctx.consume(connection, "P9_Essence", 1 + lvl / 5);
-      exec(connection, "UPDATE p9_tolerance SET lvl=lvl+1 WHERE owner=? AND k=?", ctx.who, type);
+      int cost = 1 + lvl / 5;
+      String wallet = "SELECT n FROM p9_goods WHERE owner=? AND item=?";
+      long essence = one(connection, wallet, ctx.who, "P9_Essence");
+      ctx.consume(connection, "P9_Essence", cost);
+      int changed = exec(connection, "UPDATE p9_tolerance SET lvl=lvl+1 WHERE owner=? AND k=?", ctx.who, type);
+      if (changed != 1 || one(connection, "SELECT lvl FROM p9_tolerance WHERE owner=? AND k=?", ctx.who, type) != lvl + 1
+          || one(connection, wallet, ctx.who, "P9_Essence") != essence - cost) {
+        throw new SQLException("Force resistance enhancement did not persist its level and material cost");
+      }
       return lvl + 1;
     });
   }
@@ -205,21 +212,7 @@ public final class Phase9ForceActivities {
   private static Map<String, Double> aggregateStats(Connection conn, long owner,
       List<CubeState> cubes, Map<Integer, Integer> tol) throws SQLException {
     Map<String, Double> totals = new TreeMap<>();
-    if (tableExists(conn, "p9_force_stats")) {
-      String sql =
-          "SELECT name,coalesce(sum(applied),0) FROM p9_force_stats WHERE owner=? GROUP BY name";
-      try (PreparedStatement ps = conn.prepareStatement(sql)) {
-        ps.setLong(1, owner);
-        try (ResultSet rs = ps.executeQuery()) {
-          while (rs.next()) {
-            double v = rs.getDouble(2);
-            if (v != 0.0) {
-              totals.merge(rs.getString(1), v, Double::sum);
-            }
-          }
-        }
-      }
-    }
+    addAppliedStats(conn, owner, totals);
     for (CubeState cube : cubes) {
       if (!cube.statName().isBlank() && cube.statValue() != 0.0f) {
         totals.merge("cube." + cube.statName(), (double) cube.statValue(), Double::sum);
@@ -231,6 +224,29 @@ public final class Phase9ForceActivities {
       }
     });
     return Map.copyOf(totals);
+  }
+
+  private static void addAppliedStats(Connection connection, long owner, Map<String, Double> totals)
+      throws SQLException {
+    if (!tableExists(connection, "p9_force_stats")) {
+      return;
+    }
+    String sql = "SELECT name,coalesce(sum(applied),0) FROM p9_force_stats WHERE owner=? GROUP BY name";
+    try (PreparedStatement query = connection.prepareStatement(sql)) {
+      query.setLong(1, owner);
+      try (ResultSet rows = query.executeQuery()) {
+        mergeAppliedRows(rows, totals);
+      }
+    }
+  }
+
+  private static void mergeAppliedRows(ResultSet rows, Map<String, Double> totals) throws SQLException {
+    while (rows.next()) {
+      double value = rows.getDouble(2);
+      if (value != 0.0) {
+        totals.merge(rows.getString(1), value, Double::sum);
+      }
+    }
   }
 
   private static boolean tableExists(Connection conn, String table) throws SQLException {
