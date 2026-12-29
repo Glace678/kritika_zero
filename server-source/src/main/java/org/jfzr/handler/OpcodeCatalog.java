@@ -128,4 +128,21 @@ final class OpcodeCatalog {
       default -> false;
     };
   }
+
+  static boolean isAllowedDuringLoading(int opcode) {
+    return switch (opcode) {
+      case OP_STAGE_LOAD_REQUEST,
+          OP_STAGE_LOAD_REPORT,
+          OP_ACTORS_LOADED,
+          OP_SYNC_PROGRESS,
+          OP_REQUEST_SERVER_TIME,
+          OP_REQUEST_SWITCH_CHANNEL,
+          OP_GATEWAY_SELECTION_D102,
+          OP_GATEWAY_SELECTION_F707,
+          OP_SWITCH_CHANNEL,
+          OP_LIST_PLAYERS,
+          OP_GATEWAY_COMMAND -> true;
+      default -> false;
+    };
+  }
 }

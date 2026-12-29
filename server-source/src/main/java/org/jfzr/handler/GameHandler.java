@@ -66,9 +66,12 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
   private static final int MAX_TRACKED_AUDIT_OPCODES = 256;
   private final AtomicLong isolatedOpcodeHits = new AtomicLong();
   private final AtomicLong unregisteredOpcodeHits = new AtomicLong();
+  private final AtomicLong loadingGateBlockedHits = new AtomicLong();
   private final OpcodeRateLimiter isolatedLogLimiter =
       new OpcodeRateLimiter(MAX_TRACKED_AUDIT_OPCODES);
   private final OpcodeRateLimiter unregisteredLogLimiter =
+      new OpcodeRateLimiter(MAX_TRACKED_AUDIT_OPCODES);
+  private final OpcodeRateLimiter loadingGateLogLimiter =
       new OpcodeRateLimiter(MAX_TRACKED_AUDIT_OPCODES);
   private final OpcodeRateLimiter unroutedDetailLimiter =
       new OpcodeRateLimiter(MAX_TRACKED_AUDIT_OPCODES);
@@ -262,6 +265,7 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
     return index.freeze(
         P12BinaryWireCodec::supportsC2s,
         OpcodeCatalog::isPreCharacterAllowed,
+        OpcodeCatalog::isAllowedDuringLoading,
         new Target<>("binary", Preparation.SESSION, FeatureCommandRouter::binaryRequest),
         new Target<>("unregistered", Preparation.UNREGISTERED, FeatureCommandRouter::noteUnroutedInput));
   }
@@ -404,6 +408,10 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
           session.account());
       return;
     }
+    if (session.gate() != null && session.gate().isOpen() && !target.allowDuringLoading()) {
+      recordLoadingGateBlocked(session, packet, target);
+      return;
+    }
     try {
       if (target.preparation() != Preparation.IMMEDIATE) {
         TownServiceRouter.notePosition(this, session, packet);
@@ -442,6 +450,25 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
 
   long unregisteredOpcodeHits() {
     return this.unregisteredOpcodeHits.get();
+  }
+
+  long loadingGateBlockedHits() {
+    return this.loadingGateBlockedHits.get();
+  }
+
+  private void recordLoadingGateBlocked(
+      Session session, Packet packet, Target<GameHandler> target) {
+    long hits = this.loadingGateBlockedHits.incrementAndGet();
+    if (this.loadingGateLogLimiter.tryAcquire(
+        packet.opcode(), System.currentTimeMillis(), AUDIT_LOG_WINDOW_MS)) {
+      log.warn(
+          "[Game] blocked packet during loading gate route={} op={} session={} account={} hits={}",
+          target.name(),
+          packet.opcodeHex(),
+          sessionId(session),
+          sessionAccount(session),
+          hits);
+    }
   }
 
   boolean shouldLogUnroutedDetail(int opcode) {
