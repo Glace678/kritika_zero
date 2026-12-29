@@ -263,22 +263,22 @@ public final class AutoBattleRooms {
         "INSERT INTO p14_auto_battle_log(room_id,stage_id,owner_id,guest_id,winner_id,loser_id,"
             + "seed_hex,rounds,owner_power,guest_power,owner_rating_delta,guest_rating_delta,"
             + "winner_reward_gold,loser_reward_gold,settled_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)";
-    store.update(logSql, room.number(), room.stage(), owner.character(), guest.character(),
+    store.change(logSql, room.number(), room.stage(), owner.character(), guest.character(),
         out.winnerId(), out.loserId(), out.seedHex(), out.rounds(), out.ownerPower(), out.guestPower(),
         out.ownerRatingDelta(), out.guestRatingDelta(), out.winnerRewardGold(), out.loserRewardGold(), now);
     upsertRating(owner.character(), out.ownerRatingDelta(), out.winnerId() == owner.character(), now);
     upsertRating(guest.character(), out.guestRatingDelta(), out.winnerId() == guest.character(), now);
-    store.update("UPDATE game_character SET gold=gold+? WHERE id=? AND gold+?<=2147483647",
+    store.change("UPDATE game_character SET gold=gold+? WHERE id=? AND gold+?<=2147483647",
         out.winnerRewardGold(), out.winnerId(), out.winnerRewardGold());
-    store.update("UPDATE game_character SET gold=gold+? WHERE id=? AND gold+?<=2147483647",
+    store.change("UPDATE game_character SET gold=gold+? WHERE id=? AND gold+?<=2147483647",
         out.loserRewardGold(), out.loserId(), out.loserRewardGold());
-    store.update(
+    store.change(
         "INSERT INTO p12_progression_state(character_id,state_key,state_value,level_value,updated_at)"
             + " VALUES(?,'autobattle_clears','SETTLED',1,?) ON CONFLICT(character_id,state_key)"
             + " DO UPDATE SET state_value='SETTLED',level_value=level_value+1,updated_at=excluded.updated_at",
         out.winnerId(), now);
     store.project(out.winnerId(), room.stage(), "SETTLED_WIN");
-    store.update(
+    store.change(
         "UPDATE p12_autobattle_session SET clear_count=COALESCE((SELECT level_value FROM"
             + " p12_progression_state WHERE character_id=? AND state_key='autobattle_clears'),0),"
             + " updated_at=? WHERE character_id=?",
@@ -292,7 +292,8 @@ public final class AutoBattleRooms {
             + " ON CONFLICT(character_id) DO UPDATE SET rating=max(0,rating+excluded.rating-?),"
             + "wins=wins+excluded.wins,losses=losses+excluded.losses,updated_at=excluded.updated_at";
     int next = Math.max(0, BASE_RATING + delta);
-    store.update(sql, characterId, next, won ? 1 : 0, won ? 0 : 1, now, BASE_RATING);
+    int wins = won ? 1 : 0;
+    store.change(sql, characterId, next, wins, 1 - wins, now, BASE_RATING);
   }
 
   public static BattleOutcome resolveDeterministic(

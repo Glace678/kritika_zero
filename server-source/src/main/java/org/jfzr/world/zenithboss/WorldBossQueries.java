@@ -106,7 +106,8 @@ public final class WorldBossQueries {
           0x9ED3,
           new PacketWriter()
               .u32(0).u32(bossHpClamped).u32(inst.bossLevel()).u32(points)
-              .u8(receivable ? 1 : 0).u8(claimed ? 1 : 0)
+              .u8(receivable ? 1 : 0)
+              .u8(claimed ? 1 : 0)
               .toByteArray());
     } catch (SQLException failure) {
       LoggerFactory.getLogger(WorldBossQueries.class).warn("WorldBoss reward query failed", failure);

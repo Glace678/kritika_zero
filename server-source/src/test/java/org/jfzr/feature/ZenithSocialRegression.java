@@ -457,6 +457,44 @@ public final class ZenithSocialRegression {
     }
   }
 
+  private void executeSettlementFaultSql(String sql) throws Exception {
+    try (Connection connection = db.open(); Statement statement = connection.createStatement()) {
+      statement.execute(sql);
+    }
+  }
+
+  private void verifySettlementWriteFailures() throws Exception {
+    try (Connection connection = db.open()) {
+      org.jfzr.pvp.arena.autobattle.AutoBattleRooms.ensureBattleSchema(connection);
+    }
+    String gold = scalar("SELECT sum(gold) FROM game_character WHERE id IN(101,102)");
+    String cards = scalar("SELECT count(*) FROM p14_auto_card");
+    String positioned = scalar("SELECT count(*) FROM p14_auto_seat WHERE state='POSITIONED'");
+    String[][] faults = {
+        {"INSERT", "p14_auto_battle_log"},
+        {"INSERT", "p14_auto_rating"},
+        {"UPDATE OF gold", "game_character"},
+        {"INSERT", "p12_progression_state"},
+        {"UPDATE OF clear_count", "p12_autobattle_session"}
+    };
+    for (String[] fault : faults) {
+      executeSettlementFaultSql("CREATE TRIGGER settlement_write_unavailable BEFORE " + fault[0]
+          + " ON " + fault[1] + " BEGIN SELECT RAISE(IGNORE); END");
+      try {
+        check(rejectEnd(alice), "ordinary settlement must reject incomplete write: " + fault[1]);
+        check("0".equals(scalar("SELECT count(*) FROM p14_auto_battle_log")), "log not rolled back");
+        check("0".equals(scalar("SELECT count(*) FROM p14_auto_rating")), "rating not rolled back");
+        check(gold.equals(scalar("SELECT sum(gold) FROM game_character WHERE id IN(101,102)")), "gold not rolled back");
+        check(cards.equals(scalar("SELECT count(*) FROM p14_auto_card")), "deck not rolled back");
+        check(positioned.equals(scalar("SELECT count(*) FROM p14_auto_seat WHERE state='POSITIONED'")), "seat not rolled back");
+        check("0".equals(scalar("SELECT sum(clear_count) FROM p12_autobattle_session")), "clear not rolled back");
+        check("0".equals(scalar("SELECT count(*) FROM p12_progression_state WHERE state_key='autobattle_clears'")), "progress not rolled back");
+      } finally {
+        executeSettlementFaultSql("DROP TRIGGER settlement_write_unavailable");
+      }
+    }
+  }
+
   private void unresolvedEnd() throws Exception {
     var live = new EmbeddedChannel();
     try {
@@ -528,6 +566,7 @@ public final class ZenithSocialRegression {
     check(number(guest, "OwnerLevel") == 47 && "Wind".equals(guest.get("OwnerPlayerId")), "joined self");
     expect(casey, 0xEB2A, join(room), false);
     selections();
+    verifySettlementWriteFailures();
     unresolvedEnd();
     expect(bob, 0x6162, wide("Wind"), false);
     expect(alice, 0x6162, wide("Snow"), true);
