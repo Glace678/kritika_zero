@@ -378,17 +378,16 @@ public final class PhaseASecurityRegression {
         "valid owned imprinting equipped");
     int afterDisasm = Phase8GameplayRouter.disassembleImprinting(db, 101, "Imp_A", 0, 2);
     check(afterDisasm == 2, "disassembly consumed 2 owned items and granted 2 coins");
-    check(queryInt(db, "SELECT stack_count FROM character_inventory WHERE character_id=101 AND item_id='Imp_A' AND enhance_level=0") == 2,
-        "inventory stack decremented 4->2");
+    check(queryInt(db, "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE character_id=101 AND item_id='Imp_A' AND enhance_level=0") == 2,
+        "inventory total decremented 4->2 (1 equipped + 1 unequipped)");
+    check(queryInt(db, "SELECT COUNT(*) FROM character_inventory WHERE character_id=101 AND item_id='Imp_A' AND equipped=1 AND stack_count=1") == 1,
+        "equipped imprinting bound to dedicated equipped=1 instance");
     Phase8GameplayRouter.updateImprintingCoins(db, 101, 18);
     expectThrows(() -> Phase8GameplayRouter.composeImprinting(db, 101, "Imp_A", 0, 1),
         "grade=0 zero-material compose rejected even with coins");
     expectThrows(() -> Phase8GameplayRouter.composeImprinting(db, 101, "Imp_A", 1, 1),
         "compose rejected when equipped imprinting is not unequipped");
-    try (Connection conn = db.open();
-        Statement st = conn.createStatement()) {
-      st.execute("DELETE FROM p8_imprinting_slot WHERE character_id=101 AND slot_type=0");
-    }
+    Phase8GameplayRouter.unequipImprinting(db, 101, 0);
     int afterCompose = Phase8GameplayRouter.composeImprinting(db, 101, "Imp_A", 1, 1);
     check(afterCompose == 0, "compose deducted 20 coins and 2x grade-0 materials");
     check(queryInt(db, "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE character_id=101 AND item_id='Imp_A' AND enhance_level=1") == 1,
