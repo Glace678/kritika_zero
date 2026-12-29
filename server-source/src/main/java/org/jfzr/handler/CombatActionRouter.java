@@ -4,11 +4,14 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】修改行为前用 ZenithDispatchRegression 与对应玩家场景核对。
 package org.jfzr.handler;
 
+import java.lang.ref.WeakReference;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.WeakHashMap;
 import org.jfzr.combat.HitFeedbackValidator;
+import org.jfzr.combat.ai.MonsterAiScheduler;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.game.GameContext;
 import org.jfzr.game.MonsterExperienceSync;
@@ -223,6 +226,9 @@ public final class CombatActionRouter {
   }
 
   public static final int MAX_HITS_PER_PACKET = 32;
+  public static final long HIT_DROP_MIN_ATTACK_WINDOWS = 6L;
+  public static final long HIT_DROP_MIN_WINDOW_SPAN_MS = 5_000L;
+  public static final long HIT_DROP_ALERT_COOLDOWN_MS = 10_000L;
   private static final int PROJECTILE_HIT_MAGIC = 960267203;
   private static final int PROJECTILE_HIT_HEADER_BYTES = 8;
   private static final int PROJECTILE_HIT_ENTRY_BYTES = 109;
@@ -232,6 +238,102 @@ public final class CombatActionRouter {
           + MAX_HITS_PER_PACKET * PROJECTILE_HIT_ENTRY_BYTES
           + PROJECTILE_HIT_TAIL_BYTES;
   private static final WeakHashMap<Session, HitFeedbackValidator> SESSION_HIT_GUARDS = new WeakHashMap<>();
+
+  public record ProjectileHitCounts(int fromPlayer, int toPlayer) {}
+
+  public record HitDropAuditSnapshot(
+      long alertCount, long reportedFromPlayer, long reportedToPlayer, long unreportedAttackWindows) {
+    public static final HitDropAuditSnapshot EMPTY = new HitDropAuditSnapshot(0L, 0L, 0L, 0L);
+  }
+
+  private static final class IncomingHitAuditState {
+    WeakReference<Object> roomRef = new WeakReference<>(null);
+    long baselineAttackCount, baselineWindowMs, fromPlayerSinceReset;
+    long reportedFromPlayer, reportedToPlayer, alertCount;
+    long lastAlertMs = Long.MIN_VALUE;
+  }
+
+  private static final Map<Session, IncomingHitAuditState> HIT_DROP_AUDITS =
+      Collections.synchronizedMap(new WeakHashMap<>());
+
+  public static ProjectileHitCounts parseProjectileHitCounts(byte[] payload, int playerSerial) {
+    if (payload == null || payload.length < 12 || playerSerial <= 0
+        || StageCombatState.readU32Static(payload, 0) != PROJECTILE_HIT_MAGIC) {
+      return new ProjectileHitCounts(0, 0);
+    }
+    int available = Math.max(0, (payload.length - PROJECTILE_HIT_HEADER_BYTES - PROJECTILE_HIT_TAIL_BYTES)
+        / PROJECTILE_HIT_ENTRY_BYTES);
+    int hitCount = (int) Math.min(Integer.toUnsignedLong(StageCombatState.readU32Static(payload, 4)), available);
+    int fromPlayer = 0;
+    int toPlayer = 0;
+    for (int i = 0; i < hitCount; i++) {
+      int hitOffset = PROJECTILE_HIT_HEADER_BYTES + i * PROJECTILE_HIT_ENTRY_BYTES;
+      int targetSerial = StageCombatState.readU32Static(payload, hitOffset + 8);
+      int attackerSerial = StageCombatState.readU32Static(payload, hitOffset + 12);
+      if (targetSerial != attackerSerial && attackerSerial == playerSerial) {
+        fromPlayer++;
+      } else if (targetSerial != attackerSerial && targetSerial == playerSerial) {
+        toPlayer++;
+      }
+    }
+    return new ProjectileHitCounts(fromPlayer, toPlayer);
+  }
+
+  public static HitDropAuditSnapshot auditProjectileHit(
+      Session clientSession, byte[] payload, MonsterAiScheduler.AttackWindowSnapshot attackWindow) {
+    if (clientSession == null) {
+      return HitDropAuditSnapshot.EMPTY;
+    }
+    ProjectileHitCounts counts = parseProjectileHitCounts(payload, clientSession.playerSerial());
+    var window = attackWindow == null ? MonsterAiScheduler.AttackWindowSnapshot.EMPTY : attackWindow;
+    IncomingHitAuditState state =
+        HIT_DROP_AUDITS.computeIfAbsent(clientSession, ignored -> new IncomingHitAuditState());
+    synchronized (state) {
+      return updateHitDropAudit(clientSession, state, counts, window);
+    }
+  }
+
+  public static void clearHitDropAudit(Session clientSession) {
+    if (clientSession != null) {
+      HIT_DROP_AUDITS.remove(clientSession);
+    }
+  }
+
+  private static HitDropAuditSnapshot updateHitDropAudit(Session session, IncomingHitAuditState state,
+      ProjectileHitCounts counts, MonsterAiScheduler.AttackWindowSnapshot window) {
+    Object room = session.stageRoom();
+    if (state.roomRef.get() != room || window.hitWindowCount() < state.baselineAttackCount) {
+      state.roomRef = new WeakReference<>(room);
+      state.baselineAttackCount = state.baselineWindowMs = state.fromPlayerSinceReset = 0L;
+      state.lastAlertMs = Long.MIN_VALUE;
+    }
+    state.reportedFromPlayer += counts.fromPlayer();
+    state.reportedToPlayer += counts.toPlayer();
+    if (counts.toPlayer() > 0) {
+      state.baselineAttackCount = window.hitWindowCount();
+      state.baselineWindowMs = window.lastWindowMs();
+      state.fromPlayerSinceReset = 0L;
+      state.lastAlertMs = Long.MIN_VALUE;
+      return new HitDropAuditSnapshot(state.alertCount, state.reportedFromPlayer, state.reportedToPlayer, 0L);
+    }
+    state.fromPlayerSinceReset += counts.fromPlayer();
+    long unreported = Math.max(0L, window.hitWindowCount() - state.baselineAttackCount);
+    long originMs = state.baselineAttackCount == 0L ? window.firstWindowMs() : state.baselineWindowMs;
+    long spanMs = Math.max(0L, window.lastWindowMs() - originMs);
+    boolean cooled = state.lastAlertMs == Long.MIN_VALUE
+        || window.lastWindowMs() - state.lastAlertMs >= HIT_DROP_ALERT_COOLDOWN_MS;
+    if (counts.fromPlayer() > 0 && unreported >= HIT_DROP_MIN_ATTACK_WINDOWS
+        && spanMs >= HIT_DROP_MIN_WINDOW_SPAN_MS && cooled) {
+      state.alertCount++;
+      state.lastAlertMs = window.lastWindowMs();
+      log.warn(
+          "[combat][audit] 0xA6B8 疑似受击掉包免伤 session={} charId={} serial={} attackWindows={} "
+              + "fromPlayer={} toPlayer={} spanMs={} alerts={}",
+          session.id(), session.characterId(), session.playerSerial(), unreported,
+          state.fromPlayerSinceReset, state.reportedToPlayer, spanMs, state.alertCount);
+    }
+    return new HitDropAuditSnapshot(state.alertCount, state.reportedFromPlayer, state.reportedToPlayer, unreported);
+  }
 
   public static byte[] capProjectileHitBody(byte[] body) {
     if (body == null || body.length < 12 || StageCombatState.readU32Static(body, 0) != PROJECTILE_HIT_MAGIC) {
@@ -360,6 +462,11 @@ public final class CombatActionRouter {
       return;
     }
     org.jfzr.combat.CombatFeedbackSync.start(game.ctx, clientSession);
+    byte[] payload = capProjectileHitBody(packet.body());
+    auditProjectileHit(
+        clientSession,
+        payload,
+        MonsterAiScheduler.latestAttackWindowSnapshot(clientSession.playerSerial()));
     int onHitReport =
         CombatHandler.onHitReport(
             clientSession,
