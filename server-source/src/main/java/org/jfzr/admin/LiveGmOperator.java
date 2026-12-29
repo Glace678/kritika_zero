@@ -388,63 +388,90 @@ public final class LiveGmOperator {
         connection, user, "rollback", token, Map.of("sourceAuditId", sourceId), flat, null);
   }
 
+  private record RollbackOutcome(
+      Map<String, Object> response, String rateKey, Double rateValue) {}
+
+  private static void applyEditCharacterRollback(
+      Connection connection, Map<String, String> flat) throws SQLException {
+    long charId = Long.parseLong(flat.get("id"));
+    long accId = Long.parseLong(flat.get("account_id"));
+    int charUpdated =
+        update(
+            connection,
+            "UPDATE game_character SET level=?,exp=?,gold=? WHERE id=? AND delete_at IS NULL",
+            Long.parseLong(flat.get("level")),
+            Long.parseLong(flat.get("exp")),
+            Long.parseLong(flat.get("gold")),
+            charId);
+    check(charUpdated == 1, "character_not_found");
+    int accountUpdated =
+        update(
+            connection,
+            "UPDATE account SET cash_point=? WHERE id=?",
+            Long.parseLong(flat.get("cash_point")),
+            accId);
+    check(accountUpdated == 1, "account_not_found");
+    if (flat.containsKey("vip_step")
+        && scalar(
+                connection,
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='character_vip'")
+            > 0) {
+      update(
+          connection,
+          "UPDATE character_vip SET vip_step=? WHERE character_id=?",
+          Long.parseLong(flat.get("vip_step")),
+          charId);
+    }
+  }
+
   private Map<String, Object> rollbackByToken(AdminAuth.Login user, Map<String, String> args)
       throws Exception {
     String token = text(args, "token", 64);
-    return sql.write(
-        true,
-        connection -> {
-          ensureSchema(connection);
-          var row = auditRecord(connection, token);
-          String act = String.valueOf(row.get("action"));
-          String beforeJson = String.valueOf(row.get("before_json"));
-          Map<String, String> flat = parseSimpleFlatJson(beforeJson);
-          if ("rates".equals(act)) {
-            String currentKey = flat.get("key");
-            double v = Double.parseDouble(flat.get("value"));
-            tuning.validate(currentKey, v);
-            update(
-                connection,
-                "INSERT INTO p9_server_live_config(key,value,updated_at,updated_by) VALUES(?,?,?,?) "
-                    + "ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at,"
-                    + "updated_by=excluded.updated_by",
-                currentKey,
-                v,
-                now(),
-                user.user());
-            tuning.values.put(currentKey, v);
-          } else if ("edit_character".equals(act)) {
-            long charId = Long.parseLong(flat.get("id"));
-            long accId = Long.parseLong(flat.get("account_id"));
-            long level = Long.parseLong(flat.get("level"));
-            long exp = Long.parseLong(flat.get("exp"));
-            long gold = Long.parseLong(flat.get("gold"));
-            long cash = Long.parseLong(flat.get("cash_point"));
-            update(
-                connection,
-                "UPDATE game_character SET level=?,exp=?,gold=? WHERE id=?",
-                level,
-                exp,
-                gold,
-                charId);
-            update(connection, "UPDATE account SET cash_point=? WHERE id=?", cash, accId);
-            if (flat.containsKey("vip_step")
-                && scalar(
-                        connection,
-                        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='character_vip'")
-                    > 0) {
+    RollbackOutcome outcome =
+        sql.write(
+            true,
+            connection -> {
+              ensureSchema(connection);
+              var row = auditRecord(connection, token);
+              long sourceAuditId = ((Number) row.get("id")).longValue();
               update(
                   connection,
-                  "UPDATE character_vip SET vip_step=? WHERE character_id=?",
-                  Long.parseLong(flat.get("vip_step")),
-                  charId);
-            }
-          } else {
-            throw new IllegalArgumentException("action_not_rollbackable");
-          }
-          long auditId = recordRollback(connection, user, token, row.get("id"), flat);
-          return rollbackResponse(act, flat, auditId);
-        });
+                  "INSERT INTO p9_rollback_consumptions("
+                      + "rollback_token,source_audit_id,rolled_back_at,rolled_back_by) "
+                      + "VALUES(?,?,?,?)",
+                  token,
+                  sourceAuditId,
+                  now(),
+                  user.user());
+              String act = String.valueOf(row.get("action"));
+              Map<String, String> flat = parseSimpleFlatJson(String.valueOf(row.get("before_json")));
+              String rateKey = null;
+              Double rateValue = null;
+              if ("rates".equals(act)) {
+                rateKey = flat.get("key");
+                rateValue = Double.parseDouble(flat.get("value"));
+                tuning.validate(rateKey, rateValue);
+                update(
+                    connection,
+                    "INSERT INTO p9_server_live_config(key,value,updated_at,updated_by) "
+                        + "VALUES(?,?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,"
+                        + "updated_at=excluded.updated_at,updated_by=excluded.updated_by",
+                    rateKey,
+                    rateValue,
+                    now(),
+                    user.user());
+              } else if ("edit_character".equals(act)) {
+                applyEditCharacterRollback(connection, flat);
+              } else {
+                throw new IllegalArgumentException("action_not_rollbackable");
+              }
+              long auditId = recordRollback(connection, user, token, sourceAuditId, flat);
+              return new RollbackOutcome(rollbackResponse(act, flat, auditId), rateKey, rateValue);
+            });
+    if (outcome.rateKey() != null) {
+      tuning.values.put(outcome.rateKey(), outcome.rateValue());
+    }
+    return outcome.response();
   }
 
 }

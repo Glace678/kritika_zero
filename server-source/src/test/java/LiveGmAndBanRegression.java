@@ -122,8 +122,10 @@ public final class LiveGmAndBanRegression {
         verifyBanDimensionsNormalizationAndFailClosed(dir);
         verifyCrossRoomRiskRegistryAndEpoch(db, sessions, dir);
         verifySaveBackup(adminClient, base, aCookie, csrf);
+        verifyKickMuteAndRollbackGuards(db, adminClient, base, aCookie, csrf);
         verifyHealthAndAudit(db, adminClient, base, aCookie);
       }
+      verifyMutePersistenceAcrossRestart(db, sessions);
     } finally {
       cleanFixture(dir);
     }
@@ -787,6 +789,228 @@ public final class LiveGmAndBanRegression {
     ok(
         auditView.statusCode() == 200 && auditView.body().contains("rollback"),
         "persistent audit log returned");
+    try (var connection3 = db.open()) {
+      var verifyMethod =
+          LiveGmOperator.class.getDeclaredMethod("verifyAuditChain", java.sql.Connection.class);
+      verifyMethod.setAccessible(true);
+      ok(
+          Boolean.TRUE.equals(verifyMethod.invoke(null, connection3)),
+          "persistent admin audit chain valid");
+    }
+  }
+
+  private static void verifyKickMuteAndRollbackGuards(
+      Database db, HttpClient adminClient, String base, String aCookie, String csrf)
+      throws Exception {
+    long auditBefore;
+    try (var conn = db.open()) {
+      auditBefore = AdminSupport.scalar(conn, "SELECT COUNT(*) FROM p9_admin_audit_log");
+    }
+    var badKick =
+        post(
+            adminClient,
+            base + "/api/gm",
+            aCookie,
+            csrf,
+            form("action", "kick", "target_type", "INVALID_TYPE", "target_value", "HeroA"));
+    ok(badKick.statusCode() == 400, "kick INVALID_TYPE rejected 400");
+    var ctrlKick =
+        post(
+            adminClient,
+            base + "/api/gm",
+            aCookie,
+            csrf,
+            form("action", "kick", "target_type", "CHARACTER\n", "target_value", "HeroA"));
+    ok(ctrlKick.statusCode() == 400, "kick control-char target_type rejected 400");
+    try (var conn = db.open()) {
+      ok(
+          AdminSupport.scalar(conn, "SELECT COUNT(*) FROM p9_admin_audit_log") == auditBefore,
+          "rejected kick writes no audit");
+    }
+    var okKick =
+        post(
+            adminClient,
+            base + "/api/gm",
+            aCookie,
+            csrf,
+            form("action", "kick", "target_type", "ACCOUNT", "target_value", "player1"));
+    ok(okKick.statusCode() == 200 && okKick.body().contains("\"ok\":true"), "valid ACCOUNT kick ok");
+
+    // Non-existent and soft-deleted character mute rejected without polluting memory or audit
+    try (var conn = db.open()) {
+      AdminSupport.update(
+          conn,
+          "INSERT INTO game_character(id,account_id,slot_index,name,level,class_id,exp,gold,delete_at) "
+              + "VALUES(30,1,1,'DeletedHero',10,1,0,0,1700000000)");
+      auditBefore = AdminSupport.scalar(conn, "SELECT COUNT(*) FROM p9_admin_audit_log");
+    }
+    var missingMute =
+        post(
+            adminClient,
+            base + "/api/gm",
+            aCookie,
+            csrf,
+            form("action", "mute", "id", "99999", "seconds", "300"));
+    ok(
+        missingMute.statusCode() == 400 && !ServerTuning.silenced(db, 99999),
+        "mute nonexistent character rejected 400 and memory clean");
+    var deletedMute =
+        post(
+            adminClient,
+            base + "/api/gm",
+            aCookie,
+            csrf,
+            form("action", "mute", "id", "30", "seconds", "300"));
+    ok(
+        deletedMute.statusCode() == 400 && !ServerTuning.silenced(db, 30),
+        "mute soft-deleted character rejected 400 and memory clean");
+    try (var conn = db.open()) {
+      ok(
+          AdminSupport.scalar(conn, "SELECT COUNT(*) FROM p9_admin_audit_log") == auditBefore,
+          "rejected mute writes no audit");
+    }
+
+    // Single-use rollback token protection (including legacy audit-log-only compatibility)
+    var rate1 =
+        post(
+            adminClient,
+            base + "/api/gm",
+            aCookie,
+            csrf,
+            form("action", "rates", "key", "experience", "value", "4.0"));
+    ok(rate1.statusCode() == 200, "rate set 4.0 ok");
+    String rateToken = extractJsonString(rate1.body(), "rollbackToken");
+    var firstRb =
+        post(
+            adminClient,
+            base + "/api/gm",
+            aCookie,
+            csrf,
+            form("action", "rollback", "token", rateToken));
+    ok(firstRb.statusCode() == 200, "first rate rollback ok");
+    var rate2 =
+        post(
+            adminClient,
+            base + "/api/gm",
+            aCookie,
+            csrf,
+            form("action", "rates", "key", "experience", "value", "5.0"));
+    ok(
+        rate2.statusCode() == 200 && Math.abs(ServerTuning.factor(db, "experience") - 5.0) < 1e-6,
+        "subsequent valid rate 5.0 applied");
+    var replayRb =
+        post(
+            adminClient,
+            base + "/api/gm",
+            aCookie,
+            csrf,
+            form("action", "rollback", "token", rateToken));
+    ok(
+        replayRb.statusCode() == 400 && Math.abs(ServerTuning.factor(db, "experience") - 5.0) < 1e-6,
+        "replayed rollback token rejected 400 and rate 5.0 preserved");
+    try (var conn = db.open()) {
+      AdminSupport.update(
+          conn, "DELETE FROM p9_rollback_consumptions WHERE rollback_token=?", rateToken);
+    }
+    var legacyReplayRb =
+        post(
+            adminClient,
+            base + "/api/gm",
+            aCookie,
+            csrf,
+            form("action", "rollback", "token", rateToken));
+    ok(
+        legacyReplayRb.statusCode() == 400
+            && Math.abs(ServerTuning.factor(db, "experience") - 5.0) < 1e-6,
+        "legacy audit-only rollback token replay rejected 400");
+
+    // Deleted character edit_character rollback returns 400 and rolls back transaction atomically
+    try (var conn = db.open()) {
+      AdminSupport.update(
+          conn,
+          "INSERT INTO game_character(id,account_id,slot_index,name,level,class_id,exp,gold) "
+              + "VALUES(31,2,1,'TempHero',15,1,100,200)");
+    }
+    var tempEdit =
+        post(
+            adminClient,
+            base + "/api/gm",
+            aCookie,
+            csrf,
+            form("action", "edit_character", "id", "31", "level", "40", "cash_point", "777"));
+    ok(tempEdit.statusCode() == 200, "temp character edit ok");
+    String tempCharRb = extractJsonString(tempEdit.body(), "rollbackToken");
+    try (var conn = db.open()) {
+      AdminSupport.update(conn, "DELETE FROM game_character WHERE id=31");
+      auditBefore = AdminSupport.scalar(conn, "SELECT COUNT(*) FROM p9_admin_audit_log");
+    }
+    var deletedCharRb =
+        post(
+            adminClient,
+            base + "/api/gm",
+            aCookie,
+            csrf,
+            form("action", "rollback", "token", tempCharRb));
+    ok(deletedCharRb.statusCode() == 400, "edit_character rollback on deleted char rejected 400");
+    try (var conn = db.open()) {
+      ok(
+          AdminSupport.scalar(conn, "SELECT cash_point FROM account WHERE id=2") == 777,
+          "failed edit_character rollback leaves account cash_point unchanged");
+      ok(
+          AdminSupport.scalar(
+                  conn,
+                  "SELECT COUNT(*) FROM p9_rollback_consumptions WHERE rollback_token=?",
+                  tempCharRb)
+              == 0,
+          "failed rollback does not consume token");
+      ok(
+          AdminSupport.scalar(conn, "SELECT COUNT(*) FROM p9_admin_audit_log") == auditBefore,
+          "failed edit_character rollback writes no audit");
+    }
+
+    // Leave character 10 muted to verify persistence across control-plane restart
+    var persistMute =
+        post(
+            adminClient,
+            base + "/api/gm",
+            aCookie,
+            csrf,
+            form("action", "mute", "id", "10", "seconds", "300"));
+    ok(
+        persistMute.statusCode() == 200 && ServerTuning.silenced(db, 10),
+        "mute persisted before restart");
+  }
+
+  private static void verifyMutePersistenceAcrossRestart(
+      Database db, SessionManager sessions) throws Exception {
+    Map<String, char[]> freshSecrets1 =
+        Map.of("admin", "Adm1n-Strong#2026!LiveGM".toCharArray());
+    try (var restarted = new AdminControlPlane(db, sessions, 0, freshSecrets1, true)) {
+      ok(ServerTuning.silenced(db, 10), "mute survives AdminControlPlane restart");
+      String base = "http://127.0.0.1:" + restarted.port();
+      var client = HttpClient.newHttpClient();
+      var loginRes =
+          post(
+              client,
+              base + "/api/login",
+              null,
+              null,
+              form("user", "admin", "password", "Adm1n-Strong#2026!LiveGM"));
+      ok(loginRes.statusCode() == 200, "restarted admin login 200");
+      var unmuteRes =
+          post(
+              client,
+              base + "/api/gm",
+              extractCookie(loginRes),
+              extractJsonString(loginRes.body(), "csrf"),
+              form("action", "mute", "id", "10", "seconds", "0"));
+      ok(unmuteRes.statusCode() == 200 && !ServerTuning.silenced(db, 10), "unmute after restart ok");
+    }
+    Map<String, char[]> freshSecrets2 =
+        Map.of("admin", "Adm1n-Strong#2026!LiveGM".toCharArray());
+    try (var restartedAgain = new AdminControlPlane(db, sessions, 0, freshSecrets2, true)) {
+      ok(!ServerTuning.silenced(db, 10), "unmute persists across subsequent restart");
+    }
   }
 
   private static void cleanFixture(Path dir) throws Exception {

@@ -44,8 +44,21 @@ final class GmDataOperations {
           if (rejected > 0) {
             log.warn("Ignored {} out-of-range saved server settings; other settings loaded", rejected);
           }
+          loadActiveMutes(connection);
           return null;
         });
+  }
+
+  private void loadActiveMutes(Connection connection) throws SQLException {
+    for (var row :
+        rows(
+            connection,
+            "SELECT character_id,mute_until FROM p9_character_mutes WHERE mute_until > ?",
+            now())) {
+      long charId = ((Number) row.get("character_id")).longValue();
+      long muteUntil = ((Number) row.get("mute_until")).longValue();
+      services.tuning().mutes.put(charId, muteUntil);
+    }
   }
 
   static void ensureSchema(Connection connection) throws SQLException {
@@ -81,6 +94,20 @@ final class GmDataOperations {
             + "account TEXT PRIMARY KEY, "
             + "role TEXT NOT NULL CHECK(role IN ('SUPER_ADMIN','GM_OPERATOR','VIEWER')), "
             + "granted_at INTEGER NOT NULL, granted_by TEXT NOT NULL)");
+    update(
+        connection,
+        "CREATE TABLE IF NOT EXISTS p9_character_mutes("
+            + "character_id INTEGER PRIMARY KEY, "
+            + "mute_until INTEGER NOT NULL, "
+            + "updated_at INTEGER NOT NULL, "
+            + "updated_by TEXT NOT NULL)");
+    update(
+        connection,
+        "CREATE TABLE IF NOT EXISTS p9_rollback_consumptions("
+            + "rollback_token TEXT PRIMARY KEY, "
+            + "source_audit_id INTEGER NOT NULL, "
+            + "rolled_back_at INTEGER NOT NULL, "
+            + "rolled_back_by TEXT NOT NULL)");
   }
 
   List<Map<String, Object>> recentAudit() throws Exception {
@@ -127,6 +154,17 @@ final class GmDataOperations {
                 + "WHERE rollback_token=? ORDER BY id DESC LIMIT 1",
             token);
     check(!hit.isEmpty(), "rollback_token_not_found");
+    long consumed =
+        scalar(
+            connection,
+            "SELECT COUNT(*) FROM p9_rollback_consumptions WHERE rollback_token=?",
+            token);
+    long legacyRolledBack =
+        scalar(
+            connection,
+            "SELECT COUNT(*) FROM p9_admin_audit_log WHERE action='rollback' AND target=?",
+            token);
+    check(consumed == 0 && legacyRolledBack == 0, "rollback_token_already_used");
     return hit.getFirst();
   }
 
