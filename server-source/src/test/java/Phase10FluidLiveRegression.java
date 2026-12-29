@@ -20,6 +20,7 @@ public final class Phase10FluidLiveRegression {
         LiveWaterPatches live = new LiveWaterPatches(NavTerrain.fromZones(zones), 2);
         testContactAndSamples(live, zones);
         testCapacityAndClock(live, zones);
+        testMinimumResidencyProtection(zones);
         System.out.println("{\"case\":\"live_patch_adapter\",\"passed\":true,\"patch_cap\":2,"
                 + "\"max_substeps_per_patch_per_advance\":4,\"snapshot_sample_cap\":256}");
     }
@@ -90,6 +91,50 @@ public final class Phase10FluidLiveRegression {
         check(live.stats().residentPatches() == 0 && live.stats().evictions() == 3, "idle eviction");
         live.clear();
         check(live.stats().totalSubsteps() == 0 && live.stats().discardedPatchSeconds() == 0.0, "room reset");
+    }
+
+    private static void testMinimumResidencyProtection(List<Zone> zones) {
+        NavTerrain terrain = NavTerrain.fromZones(zones);
+        boolean rejectedNegative = false;
+        try {
+            new LiveWaterPatches(terrain, 2, -1L);
+        } catch (IllegalArgumentException expected) {
+            rejectedNegative = true;
+        }
+        check(rejectedNegative, "negative minResidencyNanos must be rejected");
+
+        LiveWaterPatches guarded = new LiveWaterPatches(terrain, 2, 250_000_000L);
+        Zone first = zones.get(0);
+        Zone second = zones.get(9);
+        Zone third = zones.get(18);
+        Vec velocity = new Vec(8.0, 0.0, -1.0);
+        guarded.advance(START);
+        check(guarded.contact(first, point(first), velocity, WaterInteraction.Action.STEP, START).isPresent(),
+                "first window admitted");
+        check(guarded.contact(second, point(second), velocity, WaterInteraction.Action.STEP, START + 10_000_000L)
+                .isPresent(), "second window admitted");
+        check(guarded.contact(third, point(third), velocity, WaterInteraction.Action.AREA_SKILL, START + 100_000_000L)
+                .isEmpty(), "third window blocked while oldest resident is hot");
+        check(guarded.contact(third, point(third), velocity, WaterInteraction.Action.STEP, START - 50_000_000L)
+                .isEmpty(), "out-of-order timestamp cannot bypass residency protection");
+        check(guarded.stats().evictions() == 0 && guarded.stats().residentPatches() == 2,
+                "zero evictions during residency window");
+        check(guarded.sample(third, point(third)).isEmpty(), "blocked window not allocated");
+
+        check(guarded.contact(third, point(third), velocity, WaterInteraction.Action.STEP, START + 250_000_000L)
+                .isPresent(), "third window admitted once residency elapses");
+        check(guarded.stats().evictions() == 1 && guarded.stats().residentPatches() == 2,
+                "oldest resident evicted after minResidencyNanos");
+        check(guarded.sample(first, point(first)).isEmpty() && guarded.sample(third, point(third)).isPresent(),
+                "eviction replaced oldest window with third window");
+
+        guarded.advance(START + 4_000_000_000L);
+        check(guarded.stats().residentPatches() == 0 && guarded.stats().evictions() == 3,
+                "idle expiry frees capacity");
+        check(guarded.contact(first, point(first), velocity, WaterInteraction.Action.STEP, START + 4_000_000_000L)
+                .isPresent(), "new window admits immediately after idle expiry");
+        check(guarded.stats().evictions() == 3 && guarded.stats().residentPatches() == 1,
+                "no eviction needed when capacity is available");
     }
 
     private static Vec point(Zone zone) {

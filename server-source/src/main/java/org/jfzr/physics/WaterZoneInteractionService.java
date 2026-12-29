@@ -26,6 +26,7 @@ import org.jfzr.physics.fluid.WaterInteraction;
 public final class WaterZoneInteractionService {
   private static final double MIN_VELOCITY_DT_SECONDS = 0.016;
   private static final double MAX_OBSERVED_SPEED = 64.0;
+  private static final long MIN_PATCH_RESIDENCY_NANOS = 250_000_000L;
 
   public record Zone(String map, List<Vec> vertices, double y, double limit, double drag) {
     public Zone {
@@ -175,6 +176,7 @@ public final class WaterZoneInteractionService {
 
   private final Grid grid;
   private final Map<Integer, Sample> observations = new HashMap<>();
+  private final Map<Integer, Long> lastFluidContactNanos = new HashMap<>();
   private final Consumer<Event> publish;
   private final boolean drag;
   private final LiveWaterPatches waves;
@@ -193,6 +195,10 @@ public final class WaterZoneInteractionService {
       throw new IllegalArgumentException("Expected at most 256 samples");
     }
     return waves == null ? List.of() : waves.snapshot(limit);
+  }
+
+  public Optional<LiveWaterPatches.RuntimeStats> fluidStats() {
+    return waves == null ? Optional.empty() : Optional.of(waves.stats());
   }
 
   private void remember(int actor, ContactResult result) {
@@ -228,7 +234,10 @@ public final class WaterZoneInteractionService {
     this.grid = grid;
     this.drag = drag;
     // Opt-in requires nav-v2 rectangles. Legacy polygon nav is unchanged by default.
-    waves = Boolean.getBoolean("jfzr.p10.fluid") ? new LiveWaterPatches(grid.terrain(), 4) : null;
+    waves =
+        Boolean.getBoolean("jfzr.p10.fluid")
+            ? new LiveWaterPatches(grid.terrain(), 4, MIN_PATCH_RESIDENCY_NANOS)
+            : null;
     this.publish = Objects.requireNonNull(publish);
   }
 
@@ -275,13 +284,7 @@ public final class WaterZoneInteractionService {
               point,
               depth,
               FluidDragModel.energy(velocity, depth));
-      if (waves != null) {
-        var contact = waves.onEvent(event, zone, velocity, now);
-        if (contact.isPresent()) {
-          remember(actor, contact.get());
-          velocity = LiveWaterPatches.reactedVelocity(velocity, contact.get());
-        }
-      }
+      velocity = applyFluidContact(actor, event, zone, velocity, now, interval);
       publish.accept(event);
       last = now;
     }
@@ -292,6 +295,24 @@ public final class WaterZoneInteractionService {
     var state = new Sample(point, velocity, now, last, zone);
     observations.put(actor, state);
     return state;
+  }
+
+  private Vec applyFluidContact(
+      int actor, Event event, Zone zone, Vec velocity, long now, long interval) {
+    if (waves == null || zone == null) {
+      return velocity;
+    }
+    Long lastFluid = lastFluidContactNanos.get(actor);
+    if (lastFluid != null && now - lastFluid < interval) {
+      return velocity;
+    }
+    var contact = waves.onEvent(event, zone, velocity, now);
+    if (contact.isEmpty()) {
+      return velocity;
+    }
+    lastFluidContactNanos.put(actor, now);
+    remember(actor, contact.get());
+    return LiveWaterPatches.reactedVelocity(velocity, contact.get());
   }
 
   private boolean arrivesOnWater(Zone zone, Sample old) {
@@ -342,11 +363,13 @@ public final class WaterZoneInteractionService {
 
   public void forget(int actor) {
     observations.remove(actor);
+    lastFluidContactNanos.remove(actor);
     contacts.removeIf(contact -> contact.actor() == actor);
   }
 
   public void clear() {
     observations.clear();
+    lastFluidContactNanos.clear();
     contacts.clear();
     if (waves != null) {
       waves.clear();

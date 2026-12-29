@@ -163,12 +163,113 @@ public final class WaterPhysicsBoundaryRegressionTest {
     check(shoreline.vertices().size() == 4, "shoreline zero depth accepted");
   }
 
+  private static Zone unitTile(String map, int x, int z, double depth) {
+    return new Zone(
+        map,
+        List.of(
+            new Vec(x, depth, z),
+            new Vec(x + 1, depth, z),
+            new Vec(x + 1, depth, z + 1),
+            new Vec(x, depth, z + 1)),
+        1.0,
+        1.2,
+        0.7);
+  }
+
+  private static void withFluidEnabled(Runnable test) {
+    String previousFluid = System.getProperty("jfzr.p10.fluid");
+    System.setProperty("jfzr.p10.fluid", "true");
+    try {
+      test.run();
+    } finally {
+      if (previousFluid == null) {
+        System.clearProperty("jfzr.p10.fluid");
+      } else {
+        System.setProperty("jfzr.p10.fluid", previousFluid);
+      }
+    }
+  }
+
+  private static void multiWindowThrashingProtected() {
+    withFluidEnabled(
+        () -> {
+          var zones = new ArrayList<Zone>();
+          for (int w = 0; w < 5; w++) {
+            zones.add(unitTile("thrash", w * 64, 0, 0.5));
+          }
+          var events = new ArrayList<WaterZoneInteractionService.Event>();
+          var service = new WaterZoneInteractionService(zones, true, events::add);
+          long now = 1_000_000_000L;
+          for (int round = 0; round < 10; round++) {
+            for (int actor = 0; actor < 5; actor++) {
+              double baseX = actor * 64.0;
+              service.update(actor + 1, "thrash", new Vec(baseX - 0.5, 1.0, 0.5), now);
+              now += 1_000_000L;
+              service.update(actor + 1, "thrash", new Vec(baseX + 0.5, 1.0, 0.5), now);
+              now += 1_000_000L;
+            }
+          }
+          var stats = service.fluidStats().orElseThrow();
+          check(stats.evictions() == 0, "five actors alternating within 100ms must not evict");
+          check(stats.residentPatches() == 4, "capacity remains saturated at 4 patches");
+          long enters = events.stream().filter(e -> "enter".equals(e.state())).count();
+          long exits = events.stream().filter(e -> "exit".equals(e.state())).count();
+          check(enters == 50 && exits == 45, "all enter and exit events remain published");
+
+          now += 400_000_000L;
+          service.update(5, "thrash", new Vec(4 * 64.0 - 0.5, 1.0, 0.5), now);
+          now += 20_000_000L;
+          service.update(5, "thrash", new Vec(4 * 64.0 + 0.5, 1.0, 0.5), now);
+          var afterCooldown = service.fluidStats().orElseThrow();
+          check(
+              afterCooldown.evictions() == 1,
+              "window 5 evicts oldest patch after cooldown and residency elapse");
+          check(afterCooldown.residentPatches() == 4, "capacity stays bounded at 4");
+        });
+  }
+
+  private static void singleActorEdgeReentryThrottled() {
+    withFluidEnabled(
+        () -> {
+          var zones = List.of(unitTile("edge", 0, 0, 0.5));
+          var events = new ArrayList<WaterZoneInteractionService.Event>();
+          var service = new WaterZoneInteractionService(zones, true, events::add);
+          long now = 2_000_000_000L;
+          service.update(1, "edge", new Vec(-0.2, 1.0, 0.5), now);
+          for (int i = 0; i < 6; i++) {
+            now += 15_000_000L;
+            service.update(1, "edge", new Vec(0.5, 1.0, 0.5), now);
+            now += 15_000_000L;
+            service.update(1, "edge", new Vec(-0.2, 1.0, 0.5), now);
+          }
+          check(events.size() == 12, "edge bounces still emit all enter/exit events");
+          check(
+              service.drainContacts().size() == 1,
+              "rapid edge re-entries within cooldown produce only one fluid contact");
+          now += 400_000_000L;
+          service.update(1, "edge", new Vec(0.5, 1.0, 0.5), now);
+          check(
+              service.drainContacts().size() == 1,
+              "re-entry after cooldown emits a fresh fluid contact");
+          service.forget(1);
+          now += 15_000_000L;
+          service.update(1, "edge", new Vec(-0.2, 1.0, 0.5), now);
+          now += 15_000_000L;
+          service.update(1, "edge", new Vec(0.5, 1.0, 0.5), now);
+          check(
+              service.drainContacts().size() == 1,
+              "forget clears per-actor fluid contact cooldown");
+        });
+  }
+
   public static void main(String[] args) {
     microsecondBurstAndJitter();
     monotonicTimestampWraparound();
     extremeDisplacementAtOneNanosecond();
     fluidEnergyValidation();
     zoneDepthValidation();
+    multiWindowThrashingProtected();
+    singleActorEdgeReentryThrottled();
     System.out.println("WaterPhysicsBoundaryRegressionTest PASS assertions=" + assertions);
   }
 }
