@@ -231,6 +231,22 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
       clientSession.channel().close();
     }
   }
+  private static final Set<String> PRE_CHARACTER_ROUTES =
+      Set.of(
+          "gateway.enter",
+          "gateway.switch",
+          "gateway.selection",
+          "gateway.list",
+          "gateway.create",
+          "gateway.select",
+          "gateway.restore",
+          "gateway.delete",
+          "gateway.clock",
+          "gateway.confirm",
+          "gateway.command",
+          "gateway.settings",
+          "economy.catalog",
+          "unregistered");
   private static final UnifiedOpcodeDispatcher<GameHandler> UPLINKS = buildRoutes();
 
   static UnifiedOpcodeDispatcher<GameHandler> buildRoutes() {
@@ -260,11 +276,9 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
     index.game(
         "endgame.rift",
         (h, s, p) -> {
-          if (s.characterId() > 0) {
-            Packet reply = h.endlessRift.handlePacket(h.ctx.database(), s.characterId(), p);
-            if (reply != null) {
-              h.ctx.sendPacket(s, reply);
-            }
+          Packet reply = h.endlessRift.handlePacket(h.ctx.database(), s.characterId(), p);
+          if (reply != null) {
+            h.ctx.sendPacket(s, reply);
           }
         },
         org.jfzr.feature.zenith.EndlessRiftSessionService.OP_RIFT_ENTER,
@@ -386,6 +400,14 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
           target.name(),
           packet.opcodeHex(),
           session.id(),
+          session.account());
+      return;
+    }
+    if (session.characterId() <= 0 && !allowsUnselectedCharacter(target)) {
+      log.warn(
+          "[Game] rejected unselected-character packet route={} op={} account={}",
+          target.name(),
+          packet.opcodeHex(),
           session.account());
       return;
     }

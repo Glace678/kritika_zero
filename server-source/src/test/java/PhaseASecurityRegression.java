@@ -7,6 +7,7 @@ import java.nio.charset.StandardCharsets;
 import io.netty.channel.embedded.EmbeddedChannel;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
+import io.netty.buffer.ByteBuf;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
@@ -27,6 +28,7 @@ import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.AccountDao;
 import org.jfzr.data.dao.CharacterDao;
+import org.jfzr.data.DirectPurchaseMigration;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.feature.AdminDbConsole;
 import org.jfzr.feature.P12CombatStageService;
@@ -39,6 +41,7 @@ import org.jfzr.launcher.LauncherAccounts;
 import org.jfzr.launcher.LauncherApi;
 import org.jfzr.protocol.LoginBusinessFrames;
 import org.jfzr.party.PartyRuntimeService;
+import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
@@ -89,6 +92,8 @@ public final class PhaseASecurityRegression {
       testSwitchChannelClaimAndBanCheck(db, dbPath);
 
       testAccountSessionExclusivity(dir);
+
+      testUnselectedCharacterGate(dir);
     } finally {
       Files.deleteIfExists(dbPath);
       Files.deleteIfExists(Path.of(dbPath + "-wal"));
@@ -899,5 +904,195 @@ public final class PhaseASecurityRegression {
         ResultSet rows = stmt.executeQuery()) {
       return rows.next() ? rows.getString(1) : "";
     }
+  }
+
+
+  private static void testUnselectedCharacterGate(Path dir) throws Exception {
+    String prevFallback = System.getProperty("jfzr.replay.legacyFallback");
+    System.setProperty("jfzr.replay.legacyFallback", "false");
+    Path gateDbPath = dir.resolve("gate.db");
+    ServerConfig config = new ServerConfig(
+        "127.0.0.1", 23333, 23332, 23331, gateDbPath.toString(), dir.toString(),
+        ServerConfig.FrameMode.FRAMED, 4096, "TestWorld", "COMFORTABLE", "127.0.0.1", "INFO",
+        false, 65389, false, false, "13", false, 6, 8, 30, 15, false, "", SoloBalance.VANILLA);
+    Database gateDb = new Database(config.databasePath(), SoloBalance.VANILLA);
+    EmbeddedChannel channel = new EmbeddedChannel();
+    GameContext ctx = null;
+    try {
+      seedGateDb(gateDb);
+      Constructor<GameContext> ctor = GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
+      ctor.setAccessible(true);
+      ctx = ctor.newInstance(config, gateDb);
+      GameHandler handler = new GameHandler(ctx);
+      verifyUnselectedBlockedAndAllowed(handler, channel);
+      verifyMissingAndValidCharacterStageOps(ctx, handler, channel);
+    } finally {
+      channel.finishAndReleaseAll();
+      if (ctx != null) {
+        ctx.close();
+      } else {
+        gateDb.close();
+      }
+      Files.deleteIfExists(gateDbPath);
+      Files.deleteIfExists(Path.of(gateDbPath + "-wal"));
+      Files.deleteIfExists(Path.of(gateDbPath + "-shm"));
+      if (prevFallback == null) {
+        System.clearProperty("jfzr.replay.legacyFallback");
+      } else {
+        System.setProperty("jfzr.replay.legacyFallback", prevFallback);
+      }
+    }
+  }
+
+  private static void verifyUnselectedBlockedAndAllowed(GameHandler handler, EmbeddedChannel channel) {
+    Session lobby = new Session("sec-lobby", channel, Stage.GAME);
+    lobby.account("alice");
+    lobby.accountId(1L);
+    for (int op : new int[] {26606, 37951, 43422, 0x082F, 2408}) {
+      handler.onPacket(lobby, new Packet(op, new byte[0]));
+    }
+    List<Integer> blockedOps = drainOpcodes(channel);
+    check(!lobby.villageEntry() && lobby.currentStage() == null && lobby.entrySector() == null,
+        "unselected session stage fields remain untouched");
+    check(!lobby.enter151Pending() && lobby.combatSector() == null,
+        "unselected session enter151Pending and combatSector remain untouched");
+    check(!blockedOps.contains(42021) && !blockedOps.contains(11111) && blockedOps.isEmpty(),
+        "unselected session receives no 0xA425/0x2B67 or game frames: " + blockedOps);
+
+    handler.onPacket(lobby, new Packet(58300, new byte[0]));
+    check(!drainOpcodes(channel).isEmpty(), "unselected OP_LIST_PLAYERS allowed");
+    handler.onPacket(lobby, new Packet(43611, new byte[0]));
+    check(drainOpcodes(channel).contains(60229), "unselected OP_REQUEST_SERVER_TIME allowed");
+    handler.onPacket(lobby, new Packet(30099, new byte[0]));
+    check(drainOpcodes(channel).contains(46965), "unselected OP_CASH_PRODUCT_LIST allowed");
+    handler.onPacket(lobby, new Packet(0x80EA, signedEmptyEnvelope(0x80EA)));
+    check(!drainOpcodes(channel).isEmpty(), "unselected gateway.settings 0x80EA allowed");
+  }
+
+  private static void verifyMissingAndValidCharacterStageOps(
+      GameContext ctx, GameHandler handler, EmbeddedChannel channel) {
+    Session stale = new Session("sec-stale", channel, Stage.GAME);
+    stale.account("alice");
+    stale.accountId(1L);
+    stale.characterId(999999);
+    handler.onPacket(stale, new Packet(26606, new byte[0]));
+    handler.onPacket(stale, new Packet(37951, new byte[0]));
+    List<Integer> staleOps = drainOpcodes(channel);
+    check(!stale.villageEntry() && stale.currentStage() == null && stale.entrySector() == null
+            && !stale.enter151Pending() && stale.combatSector() == null,
+        "missing DB character early-returns without mutating session");
+    check(!staleOps.contains(42021) && !staleOps.contains(11111),
+        "missing DB character emits no 0xA425/0x2B67: " + staleOps);
+
+    Session valid = new Session("sec-valid", channel, Stage.GAME);
+    valid.account("alice");
+    valid.accountId(1L);
+    var role = ctx.characters().findById(1L);
+    check(role != null, "seeded character exists for stage gate regression");
+    valid.selectCharacter(role);
+    handler.onPacket(valid, new Packet(26606, new byte[0]));
+    List<Integer> enterOps = drainOpcodes(channel);
+    check(valid.villageEntry() && "Ep01Village01".equals(valid.currentStage())
+            && "Sector01".equals(valid.entrySector()) && enterOps.contains(42021),
+        "valid character OP_STAGE_ENTER enters village and emits 0xA425: " + enterOps);
+    handler.onPacket(valid, new Packet(37951, new byte[0]));
+    List<Integer> returnOps = drainOpcodes(channel);
+    check(valid.villageEntry() && "Ep01Village01".equals(valid.currentStage())
+            && "Sector01".equals(valid.combatSector()) && returnOps.contains(11111),
+        "valid character OP_RETURN_VILLAGE returns to village and emits 0x2B67: " + returnOps);
+  }
+
+  private static void seedGateDb(Database db) throws Exception {
+    db.applySchema();
+    DirectPurchaseMigration.apply(db);
+    try (Connection c = db.open(); Statement s = c.createStatement()) {
+      s.execute("ALTER TABLE account ADD COLUMN bound_cash_point INTEGER NOT NULL DEFAULT 0");
+      for (String col : List.of("revive_stone INTEGER NOT NULL DEFAULT 0",
+          "revive_stone_daily INTEGER NOT NULL DEFAULT 0", "revive_daily_date TEXT",
+          "revive_stone_pccafe INTEGER NOT NULL DEFAULT 0", "daily_time TEXT")) {
+        s.execute("ALTER TABLE game_character ADD COLUMN " + col);
+      }
+      s.execute("ALTER TABLE character_progress ADD COLUMN tutorial_end_at TEXT");
+      s.execute("CREATE TABLE IF NOT EXISTS StageInfo(row_id INTEGER PRIMARY KEY, Id TEXT, StageType TEXT,"
+          + " StartingSectorId TEXT, StartingPosition TEXT, StartingRectangle TEXT, ClearExp TEXT,"
+          + " ClearGold TEXT, Level TEXT, IsStageLevelByPlayer TEXT, RandomSector_Enable TEXT,"
+          + " MaxDailyPlayCount TEXT, MinimumLevelToGetLicense TEXT, OpenAllDifficultiesByLevelUp TEXT,"
+          + " EnterLevelRange TEXT, StageClearRewardRule_Id TEXT, LinkedStageId TEXT)");
+      s.execute("CREATE TABLE IF NOT EXISTS Sector(row_id INTEGER PRIMARY KEY, _parent_table TEXT,"
+          + " _parent_row_id TEXT, _ordinal TEXT, Id TEXT, SectorCenterPosition TEXT, SectorPath TEXT, IsBossSector TEXT)");
+      s.execute("CREATE TABLE IF NOT EXISTS gameplay_setting(key TEXT PRIMARY KEY, value TEXT)");
+      s.execute("CREATE TABLE IF NOT EXISTS account_login_profile(account_id INTEGER PRIMARY KEY)");
+      s.execute("CREATE TABLE IF NOT EXISTS account_dye_point(account_id INTEGER PRIMARY KEY, points INTEGER DEFAULT 0)");
+      s.execute("CREATE TABLE IF NOT EXISTS account_protocol_option(account_id INTEGER PRIMARY KEY,"
+          + " json_value TEXT NOT NULL, input_command_reset INTEGER NOT NULL DEFAULT 0, source TEXT, updated_at TEXT)");
+      s.execute("CREATE TABLE IF NOT EXISTS account_secondary_password_state(account_id INTEGER PRIMARY KEY,"
+          + " is_configured INTEGER NOT NULL DEFAULT 0)");
+      s.execute("CREATE TABLE IF NOT EXISTS input_command_default(ordinal INTEGER PRIMARY KEY,"
+          + " binding_id TEXT NOT NULL, key_name TEXT NOT NULL, command_name TEXT NOT NULL,"
+          + " key_state TEXT NOT NULL, active_state TEXT NOT NULL, with_key TEXT NOT NULL,"
+          + " enabled INTEGER NOT NULL DEFAULT 1, source TEXT NOT NULL)");
+      s.execute("INSERT OR IGNORE INTO input_command_default VALUES(0,'MOVE_UP','W','MOVE_UP','DOWN','ALL','',1,'test')");
+      s.execute("CREATE TABLE IF NOT EXISTS character_stage_license(character_id INTEGER, stage_id TEXT,"
+          + " difficulty TEXT, oid INTEGER, license_type INTEGER, source TEXT, PRIMARY KEY(character_id, stage_id, difficulty))");
+      s.execute("CREATE TABLE IF NOT EXISTS character_dungeon_entry(id INTEGER PRIMARY KEY AUTOINCREMENT,"
+          + " character_id INTEGER, origin_village TEXT, origin_sector TEXT, origin_x REAL, origin_y REAL, origin_z REAL)");
+      s.execute("CREATE TABLE IF NOT EXISTS login_protocol_config(key TEXT PRIMARY KEY, value TEXT NOT NULL, evidence TEXT NOT NULL)");
+      s.execute("INSERT OR IGNORE INTO login_protocol_config VALUES('default.channel.id','local-game','test'),"
+          + "('world.id','local-world','test'),('payments.url','','test'),('portal.id','','test'),"
+          + "('gateway.channel.id','local-login','test'),('period.event.elapsed.day','0','test')");
+      s.execute("INSERT OR IGNORE INTO gameplay_setting VALUES('default_village','Ep01Village01')");
+      s.execute("INSERT OR IGNORE INTO StageInfo VALUES(1,'Ep01Village01','VILLAGE','Sector01','(1,2)','(0,0,4,4)',"
+          + "'0','0','1','false','false','0','1','false','','','')");
+      s.execute("INSERT OR IGNORE INTO Sector VALUES(1,'StageInfo','1','0','Sector01','(1,0,2)','village1','false')");
+      s.execute("INSERT OR IGNORE INTO account(id,login,password_hash,cash_point,bound_cash_point) VALUES(1,'alice','x',50,25)");
+      s.execute("INSERT OR IGNORE INTO account_login_profile(account_id) VALUES(1)");
+      s.execute("INSERT OR IGNORE INTO account_dye_point VALUES(1,12)");
+      s.execute("INSERT OR IGNORE INTO account_protocol_option(account_id,json_value,input_command_reset,source)"
+          + " VALUES(1,'{\"OP\":[]}',0,'test')");
+      s.execute("INSERT OR IGNORE INTO game_character(id,account_id,slot_index,name,class_id,level,exp,gold)"
+          + " VALUES(1,1,0,'HeroA',1,1,0,100)");
+      s.execute("INSERT OR IGNORE INTO character_progress(character_id,tutorial_done,current_village)"
+          + " VALUES(1,1,'Ep01Village01')");
+    }
+  }
+
+  private static byte[] signedEmptyEnvelope(int opcode) {
+    int total = FrameCodec.HEADER_LEN + 3;
+    int stream = FrameCodec.HASH_NETSTREAM;
+    int crc = 0;
+    for (int b : new int[] {total & 0xFF, (total >>> 8) & 0xFF, stream & 0xFF, (stream >>> 8) & 0xFF,
+        opcode & 0xFF, (opcode >>> 8) & 0xFF, 0}) {
+      int value = ((crc >>> 8) ^ b) << 8;
+      for (int bit = 0; bit < 8; bit++) {
+        value = ((value << 1) ^ ((value & 0x8000) != 0 ? 0x8005 : 0)) & 0xFFFF;
+      }
+      crc = ((crc << 8) & 0xFFFF) ^ value;
+    }
+    return new byte[] {0, (byte) ((crc >>> 8) & 0xFF), (byte) (crc & 0xFF)};
+  }
+
+  private static List<Integer> drainOpcodes(EmbeddedChannel channel) {
+    channel.runPendingTasks();
+    List<Integer> opcodes = new ArrayList<>();
+    for (Object msg = channel.readOutbound(); msg != null; msg = channel.readOutbound()) {
+      if (!(msg instanceof ByteBuf buf)) {
+        continue;
+      }
+      try {
+        byte[] bytes = new byte[buf.readableBytes()];
+        buf.readBytes(bytes);
+        for (int off = 0; off + 6 <= bytes.length; ) {
+          int len = (bytes[off] & 255) | ((bytes[off + 1] & 255) << 8);
+          if (len < 6 || len > bytes.length - off) {
+            break;
+          }
+          opcodes.add((bytes[off + 4] & 255) | ((bytes[off + 5] & 255) << 8));
+          off += len;
+        }
+      } finally {
+        buf.release();
+      }
+    }
+    return opcodes;
   }
 }

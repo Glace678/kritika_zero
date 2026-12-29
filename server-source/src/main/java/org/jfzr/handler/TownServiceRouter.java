@@ -162,6 +162,10 @@ final class TownServiceRouter {
         clientSession.characterId() > 0
             ? game.ctx.characters().findById((long) clientSession.characterId())
             : null;
+    if (currentCharacter == null) {
+      log.warn("[Game]   回城失败：session 无有效角色（characterId={}）", clientSession.characterId());
+      return;
+    }
     TutorialProgressSync.ReturnGate gate =
         TutorialProgressSync.evaluateReturnVillage(game.ctx, clientSession, currentCharacter);
     if (!gate.allowed()) {
