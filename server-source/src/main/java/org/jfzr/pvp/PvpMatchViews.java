@@ -40,9 +40,12 @@ final class PvpMatchViews {
   private static Summary readSummary(PreparedStatement query) throws SQLException {
     try (ResultSet row = query.executeQuery()) {
       row.next();
-      int rating = row.getInt(2);
-      int grade = row.wasNull() ? 0 : PvpMatchService.gradeForRating(rating);
-      return new Summary(row.getInt(1), rating, grade);
+      int rawRating = row.getInt(2);
+      if (row.wasNull()) {
+        return new Summary(row.getInt(1), 0, 0);
+      }
+      int rating = Math.max(0, rawRating);
+      return new Summary(row.getInt(1), rating, PvpMatchService.gradeForRating(rating));
     }
   }
 
@@ -59,7 +62,7 @@ final class PvpMatchViews {
       try (PreparedStatement ps = conn.prepareStatement(sql)) {
         ps.setInt(1, Math.min(200, limit));
         return OrderedResults.read(ps, (row, rank) -> {
-          int rating = row.getInt(3);
+          int rating = Math.max(0, row.getInt(3));
           return new PvpRankRow(rank, row.getInt(1), row.getString(2), rating,
               row.getInt(4), row.getInt(5), row.getInt(6), row.getInt(7),
               row.getString(8), PvpMatchService.gradeForRating(rating));
