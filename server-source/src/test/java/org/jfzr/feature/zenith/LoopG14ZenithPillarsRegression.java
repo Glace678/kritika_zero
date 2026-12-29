@@ -19,6 +19,8 @@ import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
@@ -59,6 +61,9 @@ public final class LoopG14ZenithPillarsRegression {
       verifyExplorationUnlockPersistence(tempDir);
       verifyReturneeWishlistIdempotency(tempDir);
       verifyTownWeatherClockCrossDayAndBuffs(tempDir);
+      verifyDojoQolPersistenceAndReadOnly(tempDir);
+      verifyDojoQolLruAndValidation();
+      verifyDojoQolAntiSalvageAndTelemetryBounds();
       System.out.println("LOOP_G14_ZENITH_PILLARS_REGRESSION_PASSED");
     } finally {
       deleteTree(tempDir);
@@ -388,6 +393,134 @@ public final class LoopG14ZenithPillarsRegression {
     check(!dojo.evaluateAntiSalvage(new DojoAndQolService.GearItemDescriptor(1L, 1, 0, null, false)).blocked(),
         "Dojo anti-salvage handles null rareAffixes safely");
     System.out.println("[PASS] TownWeatherClock UTC cross-day consistency, zone buffs & almanac");
+  }
+
+  private static void verifyDojoQolPersistenceAndReadOnly(Path dir) throws Exception {
+    Path roDb = dir.resolve("dojo_empty_ro.db");
+    Files.createFile(roDb);
+    var roService = new DojoAndQolService();
+    String roUrl = "jdbc:sqlite:file:" + roDb.toAbsolutePath() + "?mode=ro";
+    try (Connection roConn = DriverManager.getConnection(roUrl)) {
+      check(roService.listPresets(roConn, 9001L).isEmpty(),
+          "Read-only empty DB listPresets must return empty without DDL");
+      checkThrows(IllegalArgumentException.class,
+          () -> roService.swapPreset(roConn, 9001L, 0),
+          "Read-only empty DB swapPreset must throw IllegalArgumentException, not SQLITE_READONLY");
+    }
+
+    Path dbFile = dir.resolve("dojo_presets.db");
+    String url = "jdbc:sqlite:" + dbFile.toAbsolutePath();
+    var writer = new DojoAndQolService();
+    try (Connection conn = DriverManager.getConnection(url)) {
+      var saved0 = writer.savePreset(conn, 9001L, 0, "  RaidBurst ", List.of(101L, 102L), List.of(1, 2, 3), 1000L);
+      check("RaidBurst".equals(saved0.name())
+          && saved0.equippedItemUids().equals(List.of(101L, 102L))
+          && saved0.skillIds().equals(List.of(1, 2, 3)),
+          "Saved SQLite preset must match input");
+      writer.savePreset(conn, 9001L, 2, "EmptyBuild", List.of(), List.of(), 1500L);
+      writer.savePreset(conn, 9001L, 0, "RaidBurst", List.of(101L, 102L), List.of(1, 2, 3), 2000L);
+
+      var nullItems = new ArrayList<Long>();
+      nullItems.add(101L);
+      nullItems.add(null);
+      checkThrows(IllegalArgumentException.class,
+          () -> writer.savePreset(conn, 9001L, 1, "Bad", nullItems, List.of(1), 1000L),
+          "Null element in items must be rejected");
+      checkThrows(IllegalArgumentException.class,
+          () -> writer.savePreset(conn, 9001L, 1, "Bad", List.of(101L), List.of(1), -1L),
+          "Negative nowMs must be rejected");
+    }
+
+    var freshReader = new DojoAndQolService();
+    try (Connection reopened = DriverManager.getConnection(url)) {
+      var loaded = freshReader.swapPreset(reopened, 9001L, 0);
+      check("RaidBurst".equals(loaded.name())
+          && loaded.equippedItemUids().equals(List.of(101L, 102L))
+          && loaded.skillIds().equals(List.of(1, 2, 3)),
+          "Preset must survive fresh service instance and reopened SQLite connection");
+      var all = freshReader.listPresets(reopened, 9001L);
+      check(all.size() == 2 && all.get(0).slotIndex() == 0 && all.get(1).slotIndex() == 2
+          && all.get(1).equippedItemUids().isEmpty() && all.get(1).skillIds().isEmpty(),
+          "listPresets must return ordered presets including empty-list slots");
+    }
+    System.out.println("[PASS] DojoAndQol SQLite persistence & read-only zero-DDL");
+  }
+
+  private static void verifyDojoQolLruAndValidation() {
+    var dojo = new DojoAndQolService();
+    int limit = DojoAndQolService.MAX_CACHED_CHARACTERS;
+    dojo.savePreset(1L, 0, "Char1", List.of(1L), List.of(1));
+    dojo.savePreset(2L, 0, "Char2", List.of(2L), List.of(2));
+    // Touch character 1 so character 2 becomes the eldest unaccessed entry
+    check("Char1".equals(dojo.swapPreset(1L, 0).name()), "Char1 swap before eviction");
+    for (long cid = 3L; cid <= limit + 1L; cid++) {
+      dojo.savePreset(cid, 0, "Char" + cid, List.of(cid), List.of((int) cid));
+    }
+    checkThrows(IllegalArgumentException.class,
+        () -> dojo.swapPreset(2L, 0),
+        "Eldest unaccessed character must be evicted past MAX_CACHED_CHARACTERS");
+    check("Char1".equals(dojo.swapPreset(1L, 0).name()),
+        "Recently accessed character must remain in LRU cache");
+    dojo.evictCharacter(1L);
+    checkThrows(IllegalArgumentException.class,
+        () -> dojo.swapPreset(1L, 0),
+        "Explicitly evicted character must no longer be cached");
+    checkThrows(IllegalArgumentException.class,
+        () -> dojo.swapPreset(0L, 0), "Non-positive characterId rejected in swapPreset");
+    checkThrows(IllegalArgumentException.class,
+        () -> dojo.swapPreset(3L, -1), "Negative slotIndex rejected in swapPreset");
+    checkThrows(IllegalArgumentException.class,
+        () -> dojo.swapPreset(3L, 8), "Out-of-range slotIndex rejected in swapPreset");
+    System.out.println("[PASS] DojoAndQol bounded LRU eviction & swapPreset validation");
+  }
+
+  private static void verifyDojoQolAntiSalvageAndTelemetryBounds() {
+    var dojo = new DojoAndQolService();
+    var lower = dojo.evaluateAntiSalvage(
+        new DojoAndQolService.GearItemDescriptor(10L, 1, 0, Set.of("boss_damage"), false));
+    check(lower.blocked() && "RARE_AFFIX_BOSS_DAMAGE".equals(lower.reason()),
+        "Lowercase protected affix must be blocked and normalized");
+    var spaced = dojo.evaluateAntiSalvage(
+        new DojoAndQolService.GearItemDescriptor(11L, 1, 0, Set.of(" BOSS_DAMAGE "), false));
+    check(spaced.blocked() && "RARE_AFFIX_BOSS_DAMAGE".equals(spaced.reason()),
+        "Whitespace-padded protected affix must be blocked and normalized");
+    var withNull = new HashSet<String>();
+    withNull.add(null);
+    withNull.add("ordinary_affix");
+    check(!dojo.evaluateAntiSalvage(
+        new DojoAndQolService.GearItemDescriptor(12L, 1, 0, withNull, false)).blocked(),
+        "Set containing null affix must not throw NPE");
+
+    checkThrows(IllegalArgumentException.class,
+        () -> dojo.aggregateDojo(List.of(100L), 0, Double.NaN), "NaN durationSec rejected");
+    checkThrows(IllegalArgumentException.class,
+        () -> dojo.aggregateDojo(List.of(100L), 0, Double.POSITIVE_INFINITY), "Infinity durationSec rejected");
+    checkThrows(IllegalArgumentException.class,
+        () -> dojo.aggregateDojo(List.of(100L), 0, -1.0), "Negative durationSec rejected");
+    checkThrows(IllegalArgumentException.class,
+        () -> dojo.aggregateDojo(null, 0, 1.0), "Null hitDamages rejected");
+
+    var sat = dojo.aggregateDojo(List.of(Long.MAX_VALUE - 10L, 100L), 1, 1.0);
+    check(sat.totalDamage() == Long.MAX_VALUE && sat.hitCount() == 2 && sat.dps() > 0.0,
+        "Saturating damage addition must clamp to Long.MAX_VALUE with positive DPS");
+    var neg = dojo.aggregateDojo(List.of(-50L, -10L), 0, 1.0);
+    check(neg.totalDamage() == 0L && neg.hitCount() == 0,
+        "Negative damages must not increment hitCount");
+    var withNullHit = new ArrayList<Long>();
+    withNullHit.add(null);
+    withNullHit.add(500L);
+    var mixed = dojo.aggregateDojo(withNullHit, 0, 1.0);
+    check(mixed.totalDamage() == 500L && mixed.hitCount() == 1,
+        "Null hit entry must be skipped safely");
+
+    checkThrows(IllegalArgumentException.class,
+        () -> dojo.issueZeroReloadRestart("   ", System.nanoTime()), "Blank stageId rejected");
+    checkThrows(IllegalArgumentException.class,
+        () -> dojo.issueZeroReloadRestart(null, System.nanoTime()), "Null stageId rejected");
+    var tok = dojo.issueZeroReloadRestart("  Stage_01  ", System.nanoTime() - 10_000L);
+    check("Stage_01".equals(tok.stageId()) && tok.resetLatencyMicros() >= 1L,
+        "Restart token must strip stageId and compute positive latency");
+    System.out.println("[PASS] DojoAndQol anti-salvage normalization, DPS bounds & restart validation");
   }
 
   private static String createMiniBuildCatalog(Path file) throws Exception {
