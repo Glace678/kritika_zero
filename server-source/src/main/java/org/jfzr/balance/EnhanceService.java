@@ -201,7 +201,7 @@ public final class EnhanceService {
     }
   }
 
-  private static void validateEnhanceablePart(String part, String flag, int enhancement) {
+  public static void validateEnhanceablePart(String part, String flag, int enhancement) {
     if (part == null
         || !Set.of(
                 "MAIN_WEAPON",

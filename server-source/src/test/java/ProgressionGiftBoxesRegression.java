@@ -11,11 +11,11 @@ final class ProgressionGiftBoxesRegression {
 
   private static void seedDefinitions(Database db) throws Exception {
     PhaseDProgressionRegression.exec(db, "INSERT INTO ItemInfo VALUES"
-        + "(20,'Box_Prob','CONSUME_TAB',10,0,'HIGH',0.0,'','1','OPEN_ITEMPACKAGE','0','0'),"
-        + "(21,'Box_Select','CONSUME_TAB',10,0,'HIGH',0.0,'','1','OPEN_ITEMPACKAGE','0','0'),"
-        + "(22,'Box_Lock','CONSUME_TAB',10,0,'HIGH',0.0,'','1','OPEN_ITEMPACKAGE','0','0'),"
-        + "(23,'Box_Keyed','CONSUME_TAB',10,0,'HIGH',0.0,'','1','OPEN_ITEMPACKAGE','0','0'),"
-        + "(24,'Key_Box','CONSUME_TAB',10,0,'LOW',0.0,'','1','','0','0')");
+        + "(20,'Box_Prob','CONSUME_TAB',10,0,'HIGH',0.0,'','1','OPEN_ITEMPACKAGE','0','0',''),"
+        + "(21,'Box_Select','CONSUME_TAB',10,0,'HIGH',0.0,'','1','OPEN_ITEMPACKAGE','0','0',''),"
+        + "(22,'Box_Lock','CONSUME_TAB',10,0,'HIGH',0.0,'','1','OPEN_ITEMPACKAGE','0','0',''),"
+        + "(23,'Box_Keyed','CONSUME_TAB',10,0,'HIGH',0.0,'','1','OPEN_ITEMPACKAGE','0','0',''),"
+        + "(24,'Key_Box','CONSUME_TAB',10,0,'LOW',0.0,'','1','','0','0','')");
     String openXml = "<item><UsableInfo><UseEffect type=\"wstring\" value=\"OPEN_ITEMPACKAGE\"/>"
         + "<CooldownCategory type=\"wstring\" value=\"NONE\"/>"
         + "<CanUseInVillage type=\"bool\" value=\"true\"/>"
