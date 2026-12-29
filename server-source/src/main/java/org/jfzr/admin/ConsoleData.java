@@ -39,20 +39,30 @@ final class ConsoleData {
     this.gm = gm;
   }
 
-  synchronized void record(String actor, String action) throws Exception {
-    var row = new LinkedHashMap<String, Object>();
-    row.put("id", ++sequence);
-    row.put("time", now());
-    row.put("actor", actor);
-    row.put("event", action);
-    row.put("previous", previous);
-    previous = sha(json(row));
-    row.put("digest", previous);
-    if (history.size() == 500) {
-      history.removeLast();
+  void record(String actor, AdminAuth.Role role, String action) throws Exception {
+    if (gm != null) {
+      if (action.startsWith("gm:")) {
+        return;
+      }
+      String target = action.startsWith("view:") ? action.substring(5) : "console";
+      gm.recordConsoleEvent(actor, role, action, target);
+      return;
     }
+    synchronized (this) {
+      var row = new LinkedHashMap<String, Object>();
+      row.put("id", ++sequence);
+      row.put("time", now());
+      row.put("actor", actor);
+      row.put("event", action);
+      row.put("previous", previous);
+      previous = sha(json(row));
+      row.put("digest", previous);
+      if (history.size() == 500) {
+        history.removeLast();
+      }
 
-    history.addFirst(row);
+      history.addFirst(row);
+    }
   }
 
   private static long rss() {

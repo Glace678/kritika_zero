@@ -111,6 +111,14 @@ public final class AdminControlPlaneRegression {
     var admin = login("admin", "SUPER_ADMIN");
     verifyViewPermissions(viewer, operator, admin);
     verifyReadOnlySearchAndInspection(viewer, operator, admin);
+    String readOnlyAudit = get("/api/view?view=audit", admin, 200).body();
+    check(readOnlyAudit.contains("\"event\":\"login\""), "read-only audit records login");
+    check(
+        readOnlyAudit.contains("\"event\":\"view:characters\""),
+        "read-only audit records view:characters");
+    check(
+        readOnlyAudit.contains("\"digest\":\"") && readOnlyAudit.contains("\"previous\":\""),
+        "read-only audit preserves in-memory hash chain");
     verifyEventStream(viewer, admin);
     for (var currentAccount : List.of(viewer, operator, admin)) {
       post("/api/action", currentAccount, "action=readonly", 403);

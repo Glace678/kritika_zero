@@ -125,9 +125,12 @@ public final class LiveGmAndBanRegression {
         verifyInGameGmAuthBoundaryAndAuditFlood(db, sessions, adminClient, base, aCookie, csrf);
         verifySaveBackup(adminClient, base, aCookie, csrf);
         verifyKickMuteAndRollbackGuards(db, adminClient, base, aCookie, csrf);
+        verifyGmRoleGrantAuditActive(db);
         verifyHealthAndAudit(db, adminClient, base, aCookie);
+        verifyConsoleSessionAudit(db, adminClient, base, aCookie, csrf);
       }
       verifyMutePersistenceAcrossRestart(db, sessions);
+      verifyGmRoleGrantAuditOfflineAndRestart(db, sessions);
     } finally {
       cleanFixture(dir);
     }
@@ -976,6 +979,154 @@ public final class LiveGmAndBanRegression {
     ok(
         bakList.statusCode() == 200 && bakList.body().contains("\"indexVerified\":true"),
         "backup index verified");
+  }
+
+  private static void verifyGmRoleGrantAuditActive(Database db) throws Exception {
+    LiveGmOperator.grantGmRole(db, "gm_audit_active", "GM_OPERATOR", "admin_ops");
+    LiveGmOperator.grantGmRole(db, "gm_audit_active", "SUPER_ADMIN", "root_ops");
+    long rolesBefore;
+    long auditsBefore;
+    try (var conn = db.open()) {
+      var rows =
+          AdminSupport.rows(
+              conn,
+              "SELECT actor,before_json,after_json FROM p9_admin_audit_log "
+                  + "WHERE action='grant_gm_role' AND target='account:gm_audit_active' ORDER BY id");
+      ok(rows.size() == 2, "active grantGmRole wrote 2 audit rows");
+      ok(
+          "admin_ops".equals(rows.get(0).get("actor"))
+              && String.valueOf(rows.get(0).get("before_json")).contains("\"role\":\"NONE\"")
+              && String.valueOf(rows.get(0).get("after_json")).contains("\"role\":\"GM_OPERATOR\"")
+              && String.valueOf(rows.get(0).get("after_json"))
+                  .contains("\"grantedBy\":\"admin_ops\""),
+          "active first grant audit before/after snapshot");
+      ok(
+          "root_ops".equals(rows.get(1).get("actor"))
+              && String.valueOf(rows.get(1).get("before_json")).contains("\"role\":\"GM_OPERATOR\"")
+              && String.valueOf(rows.get(1).get("after_json")).contains("\"role\":\"SUPER_ADMIN\"")
+              && String.valueOf(rows.get(1).get("after_json"))
+                  .contains("\"grantedBy\":\"root_ops\""),
+          "active role upgrade audit before/after snapshot");
+      ok(LiveGmOperator.verifyAuditChain(conn), "audit chain valid after active grantGmRole");
+      rolesBefore = AdminSupport.scalar(conn, "SELECT COUNT(*) FROM p9_gm_roles");
+      auditsBefore = AdminSupport.scalar(conn, "SELECT COUNT(*) FROM p9_admin_audit_log");
+    }
+
+    for (String[] badCase :
+        new String[][] {
+          {"bad\naccount", "GM_OPERATOR", "admin_ops"},
+          {"bad\0account", "GM_OPERATOR", "admin_ops"},
+          {"good_account", "GM_OPERATOR", "bad\ngrantor"},
+          {"good_account", "GM_OPERATOR", "bad\rgrantor"},
+          {"good_account", "GM_OPERATOR", "g".repeat(65)}
+        }) {
+      boolean threw = false;
+      try {
+        LiveGmOperator.grantGmRole(db, badCase[0], badCase[1], badCase[2]);
+      } catch (IllegalArgumentException expected) {
+        threw = true;
+      }
+      ok(threw, "invalid grantGmRole input rejected: " + badCase[0] + "/" + badCase[2]);
+    }
+    try (var conn = db.open()) {
+      ok(
+          AdminSupport.scalar(conn, "SELECT COUNT(*) FROM p9_gm_roles") == rolesBefore,
+          "rejected grantGmRole did not modify p9_gm_roles");
+      ok(
+          AdminSupport.scalar(conn, "SELECT COUNT(*) FROM p9_admin_audit_log") == auditsBefore,
+          "rejected grantGmRole did not write p9_admin_audit_log");
+    }
+  }
+
+  private static void verifyConsoleSessionAudit(
+      Database db, HttpClient adminClient, String base, String aCookie, String csrf)
+      throws Exception {
+    var charsView = get(adminClient, base + "/api/view?view=characters", aCookie);
+    ok(charsView.statusCode() == 200, "characters view 200");
+    var logoutRes = post(adminClient, base + "/api/logout", aCookie, csrf, "");
+    ok(logoutRes.statusCode() == 200, "admin logout 200");
+    var reloginRes =
+        post(
+            adminClient,
+            base + "/api/login",
+            null,
+            null,
+            form("user", "admin", "password", "Adm1n-Strong#2026!LiveGM"));
+    ok(reloginRes.statusCode() == 200, "admin relogin 200");
+    String newCookie = extractCookie(reloginRes);
+    var auditView = get(adminClient, base + "/api/view?view=audit", newCookie);
+    ok(auditView.statusCode() == 200, "audit view 200 after relogin");
+    String body = auditView.body();
+    ok(body.contains("\"event\":\"login\""), "write-mode audit includes login");
+    ok(body.contains("\"event\":\"view:characters\""), "write-mode audit includes view:characters");
+    ok(body.contains("\"event\":\"logout\""), "write-mode audit includes logout");
+    ok(body.contains("\"event\":\"grant_gm_role\""), "write-mode audit includes grant_gm_role");
+    try (var conn = db.open()) {
+      ok(
+          AdminSupport.scalar(
+                  conn, "SELECT COUNT(*) FROM p9_admin_audit_log WHERE action LIKE 'gm:%'")
+              == 0,
+          "no duplicate gm:* rows in p9_admin_audit_log");
+      ok(LiveGmOperator.verifyAuditChain(conn), "audit chain valid after console events");
+    }
+  }
+
+  private static void verifyGmRoleGrantAuditOfflineAndRestart(Database db, SessionManager sessions)
+      throws Exception {
+    LiveGmOperator.grantGmRole(db, "gm_audit_offline", "VIEWER", "offline_cli");
+    LiveGmOperator.grantGmRole(db, "gm_audit_offline", "GM_OPERATOR", "offline_cli");
+    try (var conn = db.open()) {
+      var rows =
+          AdminSupport.rows(
+              conn,
+              "SELECT actor,before_json,after_json FROM p9_admin_audit_log "
+                  + "WHERE action='grant_gm_role' AND target='account:gm_audit_offline' ORDER BY id");
+      ok(rows.size() == 2, "offline grantGmRole wrote 2 audit rows");
+      ok(
+          String.valueOf(rows.get(0).get("before_json")).contains("\"role\":\"NONE\"")
+              && String.valueOf(rows.get(0).get("after_json")).contains("\"role\":\"VIEWER\""),
+          "offline first grant snapshot");
+      ok(
+          String.valueOf(rows.get(1).get("before_json")).contains("\"role\":\"VIEWER\"")
+              && String.valueOf(rows.get(1).get("after_json")).contains("\"role\":\"GM_OPERATOR\""),
+          "offline role change snapshot");
+      ok(LiveGmOperator.verifyAuditChain(conn), "audit chain valid after offline grantGmRole");
+    }
+
+    var freshSecrets =
+        Map.of(
+            "admin", "Adm1n-Strong#2026!LiveGM".toCharArray(),
+            "operator", "Oper-Strong#2026!LiveGM".toCharArray(),
+            "viewer", "View-Strong#2026!LiveGM".toCharArray());
+    try (var restarted = new AdminControlPlane(db, sessions, 0, freshSecrets, true)) {
+      String base = "http://127.0.0.1:" + restarted.port();
+      var client = HttpClient.newHttpClient();
+      var loginRes =
+          post(
+              client,
+              base + "/api/login",
+              null,
+              null,
+              form("user", "admin", "password", "Adm1n-Strong#2026!LiveGM"));
+      ok(loginRes.statusCode() == 200, "restarted admin login 200");
+      String cookie = extractCookie(loginRes);
+      var auditView = get(client, base + "/api/view?view=audit", cookie);
+      ok(auditView.statusCode() == 200, "restarted audit view 200");
+      String body = auditView.body();
+      ok(body.contains("\"event\":\"login\""), "persisted login survives restart");
+      ok(body.contains("\"event\":\"view:characters\""), "persisted view:characters survives restart");
+      ok(body.contains("\"event\":\"logout\""), "persisted logout survives restart");
+      ok(body.contains("\"event\":\"grant_gm_role\""), "persisted grant_gm_role survives restart");
+      ok(body.contains("account:gm_audit_offline"), "offline grant_gm_role visible after restart");
+      try (var conn = db.open()) {
+        ok(
+            AdminSupport.scalar(
+                    conn, "SELECT COUNT(*) FROM p9_admin_audit_log WHERE action LIKE 'gm:%'")
+                == 0,
+            "still zero duplicate gm:* rows after restart");
+        ok(LiveGmOperator.verifyAuditChain(conn), "audit chain valid after restart");
+      }
+    }
   }
 
   private static void verifyHealthAndAudit(
