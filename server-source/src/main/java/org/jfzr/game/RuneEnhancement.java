@@ -11,8 +11,10 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.random.RandomGenerator;
 import org.jfzr.balance.EnhanceService;
 import org.jfzr.balance.SoloEconomy;
@@ -24,6 +26,8 @@ import org.jfzr.game.EnhanceSync.ConsumedRune;
 import org.jfzr.game.EnhanceSync.RuneEnhanceResult;
 
 final class RuneEnhancement {
+  private static final int CONSUME_TAB = 1;
+
   private RuneEnhancement() {}
 
   static RuneEnhanceResult apply(
@@ -170,11 +174,14 @@ final class RuneEnhancement {
     if (!EnhanceService.MATERIAL.equals(itemId)) {
       throw new IllegalArgumentException("Unsupported enhance stone: " + itemId);
     }
-    String sql = "SELECT id,stack_count,tab FROM character_inventory WHERE character_id=? AND item_id=? AND slot_index=? AND equipped=0";
+    String sql =
+        "SELECT id,stack_count,tab FROM character_inventory "
+            + "WHERE character_id=? AND tab=? AND item_id=? AND slot_index=? AND equipped=0";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, owner);
-      ps.setString(2, EnhanceService.MATERIAL);
-      ps.setInt(3, slot);
+      ps.setInt(2, CONSUME_TAB);
+      ps.setString(3, EnhanceService.MATERIAL);
+      ps.setInt(4, slot);
       try (ResultSet rs = ps.executeQuery()) {
         if (!rs.next()) {
           throw new IllegalArgumentException("Missing material: " + EnhanceService.MATERIAL);
@@ -197,12 +204,16 @@ final class RuneEnhancement {
     List<ConsumedRune> out = new ArrayList<>();
     int bonusBps = 0;
     boolean hasProtection = false;
-    String sql = "SELECT id,item_id,stack_count,tab FROM character_inventory WHERE character_id=? AND slot_index=? AND equipped=0";
+    Set<Long> consumedIds = new HashSet<>();
+    String sql =
+        "SELECT id,item_id,stack_count,tab FROM character_inventory "
+            + "WHERE character_id=? AND tab=? AND slot_index=? AND equipped=0";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       for (Map.Entry<Integer, Integer> entry : runeIndexes.entrySet()) {
         ps.setLong(1, owner);
-        ps.setInt(2, entry.getKey());
-        ConsumedRune rune = readRune(targetId, stoneId, entry, ps);
+        ps.setInt(2, CONSUME_TAB);
+        ps.setInt(3, entry.getKey());
+        ConsumedRune rune = readRune(targetId, stoneId, consumedIds, entry, ps);
         out.add(rune);
         bonusBps += runeBonusBps(rune.itemId()) * rune.usedCount();
         hasProtection = hasProtection || isProtectionItem(rune.itemId());
@@ -212,7 +223,7 @@ final class RuneEnhancement {
   }
 
   private static ConsumedRune readRune(
-      long targetId, long stoneId, Map.Entry<Integer, Integer> entry, PreparedStatement ps)
+      long targetId, long stoneId, Set<Long> consumedIds, Map.Entry<Integer, Integer> entry, PreparedStatement ps)
       throws SQLException {
     try (ResultSet rs = ps.executeQuery()) {
       if (!rs.next()) {
@@ -222,9 +233,15 @@ final class RuneEnhancement {
       String itemId = rs.getString(2);
       int stack = rs.getInt(3);
       int tab = rs.getInt(4);
+      if (rs.next()) {
+        throw new IllegalArgumentException("Ambiguous enhance rune at slot " + entry.getKey());
+      }
       int used = entry.getValue();
+      if (id == targetId || id == stoneId || !consumedIds.add(id)) {
+        throw new IllegalArgumentException("Rune slot conflicts with enhance material");
+      }
       boolean isRune = runeBonusBps(itemId) != 0 || isProtectionItem(itemId);
-      if (id == targetId || id == stoneId || used < 1 || stack < used || !isRune) {
+      if (used < 1 || stack < used || !isRune) {
         throw new IllegalArgumentException("Invalid enhance rune item: " + itemId);
       }
       return new ConsumedRune(id, tab, entry.getKey(), itemId, used, stack - used);

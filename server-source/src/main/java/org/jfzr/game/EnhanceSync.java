@@ -9,8 +9,8 @@ import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.random.RandomGenerator;
 import org.jfzr.balance.EnhanceService;
@@ -271,32 +271,70 @@ public final class EnhanceSync {
     }
   }
 
+  private static final Map<String, Integer> RUNE_BONUS_BPS =
+      Map.ofEntries(
+          Map.entry("GoldRune", 2500),
+          Map.entry("SuperGoldRune", 2500),
+          Map.entry("Event_Bind_GoldRune", 2500),
+          Map.entry("Event_GoldRune_20130630", 2500),
+          Map.entry("CN_Cash_GoldRune_01_Bind", 2500),
+          Map.entry("CN_Cash_GoldRune_01_ACBind", 2500),
+          Map.entry("PurpleRune", 1500),
+          Map.entry("PurpleRune_Bind", 1500),
+          Map.entry("SuperPurpleRune", 1500),
+          Map.entry("Event_Bind_PurpleRune", 1500),
+          Map.entry("Event_PurpleRune_20130630", 1500),
+          Map.entry("BlueRune", 1000),
+          Map.entry("BlueRune_Bind", 1000),
+          Map.entry("SuperBlueRune", 1000),
+          Map.entry("Event_Bind_BlueRune", 1000),
+          Map.entry("Event_BlueRune_20130630", 1000),
+          Map.entry("GreenRune", 600),
+          Map.entry("SuperGreenRune", 600),
+          Map.entry("Event_Bind_GreenRune", 600),
+          Map.entry("Event_GreenRune_20130630", 600),
+          Map.entry("Event_FriendEventGreenRune", 600),
+          Map.entry("WhiteRune", 300),
+          Map.entry("SuperWhiteRune", 300),
+          Map.entry("Event_Bind_WhiteRune", 300),
+          Map.entry("Event_WhiteRune_20130630", 300),
+          Map.entry("Event_FriendEventWhiteRune", 300),
+          Map.entry("CN_FatigueSeed_WhiteRune_01_Bind", 300));
+
+  private static final Set<String> PROTECTION_ITEMS =
+      Set.of(
+          "Cash_Enhance_DestroyShiled_Rune",
+          "Cash_Enhance_DestroyShiled_Rune_A",
+          "Cash_Enhance_DestroyShiled_Rune_B",
+          "Event_Bind_ProtectScroll",
+          "Enhance_DestroyShield",
+          "Enhance_DestroyShield_Bind",
+          "Enhance_DestroyShield_ACBind",
+          "Enhance_DestroyShiled_All_7Days_Bind",
+          "CN_Enhance_DestroyShield_Nor_01",
+          "CN_Enhance_DestroyShield_Nor_01_Bind",
+          "CN_Enhance_Super_DestroyShield_01_Bind",
+          "CN_Enhance_Super_DestroyShield_01_ACBind",
+          "CN_Enhance_Super_DestroyShield_02_Bind",
+          "Prevent_EnhanceExpand_Fuse",
+          "Prevent_EnhanceExpand_Fuse_Bind",
+          "Prevent_EnhanceExpand_Fuse_ACBind",
+          "Prevent_Expand_75_Fuse",
+          "Prevent_Expand_75_Fuse_Bind",
+          "Prevent_Expand_75_Fuse_ACBind",
+          "Prevent_Expand_Heaven_Fuse",
+          "Prevent_Expand_Heaven_Fuse_Bind",
+          "Prevent_Expand_Heaven_Fuse_ACBind");
+
   public static int runeBonusBps(String itemId) {
-    String lower = itemId == null ? "" : itemId.toLowerCase(Locale.ROOT);
-    if (lower.contains("goldrune")) {
-      return 2500;
+    if (itemId == null) {
+      return 0;
     }
-    if (lower.contains("purplerune")) {
-      return 1500;
-    }
-    if (lower.contains("bluerune")) {
-      return 1000;
-    }
-    if (lower.contains("greenrune")) {
-      return 600;
-    }
-    if (lower.contains("whiterune")) {
-      return 300;
-    }
-    if (lower.contains("rune")) {
-      return 500;
-    }
-    return 0;
+    return RUNE_BONUS_BPS.getOrDefault(itemId, 0);
   }
 
   public static boolean isProtectionItem(String itemId) {
-    String lower = itemId == null ? "" : itemId.toLowerCase(Locale.ROOT);
-    return lower.contains("protect") || lower.contains("shield") || lower.contains("safeguard");
+    return itemId != null && PROTECTION_ITEMS.contains(itemId);
   }
 
   private EnhanceSync() {}
