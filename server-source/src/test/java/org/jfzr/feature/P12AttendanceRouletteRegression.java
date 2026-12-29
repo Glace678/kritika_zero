@@ -22,6 +22,11 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.jfzr.admin.SqliteWriteBatchEngine;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
@@ -48,6 +53,10 @@ public final class P12AttendanceRouletteRegression {
 
     private void advanceDays(long days) {
       this.current = this.current.plusSeconds(days * 86400L);
+    }
+
+    private void setInstant(Instant next) {
+      this.current = next;
     }
 
     @Override
@@ -397,6 +406,141 @@ public final class P12AttendanceRouletteRegression {
     }
   }
 
+  private static void verifyBusinessDayBoundaryRollbackAndCorruptedDate(Path tempDir)
+      throws Exception {
+    Path dbPath = tempDir.resolve("roulette-calendar-rollback.db");
+    // Use an arbitrary non-Shanghai zone (America/Los_Angeles) to verify clock.getZone() is ignored.
+    MutableClock clock =
+        new MutableClock(LocalDate.of(2026, 12, 28), ZoneId.of("America/Los_Angeles"));
+    P12AttendanceRouletteService service = new P12AttendanceRouletteService(clock);
+    int actorId = 8101;
+    try (Database db = new Database(dbPath.toString())) {
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+
+      // Asia/Shanghai 2026-12-29 05:59:59 (UTC 2026-12-28T21:59:59Z) -> business day 2026-12-28.
+      clock.setInstant(Instant.parse("2026-12-28T21:59:59Z"));
+      Map<String, Object> beforeCut =
+          call(service, dao, actorId, P12EventSessionService.OP_EVENT_ATTEND_ROULETTE);
+      check(intVal(beforeCut, "Result") == P12AttendanceRouletteService.RESULT_OK, "05:59:59 CST spin ok");
+      check(
+          "2026-12-28".equals(
+              scalarText(db, "SELECT last_attend_date FROM p12_attendance_roulette WHERE character_id=8101")),
+          "05:59:59 CST maps to business day 2026-12-28");
+
+      // Asia/Shanghai 2026-12-29 06:00:00 (UTC 2026-12-28T22:00:00Z) -> business day 2026-12-29.
+      clock.setInstant(Instant.parse("2026-12-28T22:00:00Z"));
+      Map<String, Object> atCut =
+          call(service, dao, actorId, P12EventSessionService.OP_EVENT_ATTEND_ROULETTE);
+      check(intVal(atCut, "Result") == P12AttendanceRouletteService.RESULT_OK, "06:00:00 CST spin ok");
+      check(
+          "2026-12-29".equals(
+              scalarText(db, "SELECT last_attend_date FROM p12_attendance_roulette WHERE character_id=8101")),
+          "06:00:00 CST maps to business day 2026-12-29");
+      verifyQueries(service, dao, actorId, 2, 2, 2, "06:00:00 CST streak=2");
+
+      // UTC midnight 2026-12-29T00:00:01Z (Asia/Shanghai 08:00:01) must NOT reset business day.
+      clock.setInstant(Instant.parse("2026-12-29T00:00:01Z"));
+      Map<String, Object> afterUtcMidnight =
+          call(service, dao, actorId, P12EventSessionService.OP_EVENT_ATTEND_ROULETTE);
+      check(
+          intVal(afterUtcMidnight, "Result")
+              == P12AttendanceRouletteService.RESULT_ALREADY_ATTENDED_TODAY,
+          "UTC midnight does not reset attendance day");
+
+      // Clock rollback from 2026-12-29 back to 2026-12-28 must reject without modifying state or ledger.
+      clock.setInstant(Instant.parse("2026-12-28T10:00:00Z"));
+      Map<String, Object> rollbackSpin =
+          call(service, dao, actorId, P12EventSessionService.OP_EVENT_ATTEND_ROULETTE);
+      check(
+          intVal(rollbackSpin, "Result")
+              == P12AttendanceRouletteService.RESULT_ALREADY_ATTENDED_TODAY,
+          "clock rollback rejected with RESULT_ALREADY_ATTENDED_TODAY");
+      check(intVal(rollbackSpin, "Count") == 0 && "".equals(rollbackSpin.get("ItemId")),
+          "clock rollback grants no reward");
+      check(
+          "2026-12-29".equals(
+              scalarText(db, "SELECT last_attend_date FROM p12_attendance_roulette WHERE character_id=8101")),
+          "clock rollback preserves last_attend_date=2026-12-29");
+      check(
+          scalarInt(db, "SELECT count(*) FROM p12_attendance_roulette_reward_log") == 2,
+          "clock rollback preserves ledger count=2");
+
+      // Corrupted last_attend_date must fail-closed and roll back without granting reward.
+      try (Connection conn = db.open();
+          Statement st = conn.createStatement()) {
+        st.execute(
+            "UPDATE p12_attendance_roulette SET last_attend_date='CORRUPTED-DATE' WHERE character_id=8101");
+      }
+      clock.setInstant(Instant.parse("2026-12-30T10:00:00Z"));
+      boolean failedClosed = false;
+      try {
+        call(service, dao, actorId, P12EventSessionService.OP_EVENT_ATTEND_ROULETTE);
+      } catch (IllegalStateException expected) {
+        failedClosed = true;
+      }
+      check(failedClosed, "corrupted last_attend_date fails closed with IllegalStateException");
+      check(
+          scalarInt(db, "SELECT count(*) FROM p12_attendance_roulette_reward_log") == 2,
+          "corrupted last_attend_date writes no reward ledger");
+    } finally {
+      deleteDbFiles(dbPath);
+    }
+  }
+
+  private static void verifyConcurrentSameDaySpinsGrantOnce(Path tempDir) throws Exception {
+    Path dbPath = tempDir.resolve("roulette-concurrent.db");
+    MutableClock clock = new MutableClock(LocalDate.of(2026, 12, 29), ZoneOffset.UTC);
+    P12AttendanceRouletteService service = new P12AttendanceRouletteService(clock);
+    int actorId = 8201;
+    int threads = 6;
+    try (Database db = new Database(dbPath.toString())) {
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      P12AttendanceRouletteService.ensureSchema(dao);
+      ExecutorService pool = Executors.newFixedThreadPool(threads);
+      CountDownLatch ready = new CountDownLatch(threads);
+      CountDownLatch start = new CountDownLatch(1);
+      AtomicInteger okCount = new AtomicInteger();
+      AtomicInteger dupCount = new AtomicInteger();
+      try {
+        List<Future<Void>> futures = new ArrayList<>();
+        for (int i = 0; i < threads; i++) {
+          futures.add(
+              pool.submit(
+                  () -> {
+                    ready.countDown();
+                    start.await();
+                    Map<String, Object> result =
+                        call(service, dao, actorId, P12EventSessionService.OP_EVENT_ATTEND_ROULETTE);
+                    int code = intVal(result, "Result");
+                    if (code == P12AttendanceRouletteService.RESULT_OK) {
+                      okCount.incrementAndGet();
+                    } else if (code == P12AttendanceRouletteService.RESULT_ALREADY_ATTENDED_TODAY) {
+                      dupCount.incrementAndGet();
+                    }
+                    return null;
+                  }));
+        }
+        ready.await();
+        start.countDown();
+        for (Future<Void> future : futures) {
+          future.get();
+        }
+      } finally {
+        pool.shutdownNow();
+      }
+      check(okCount.get() == 1, "concurrent spins grant exactly once (ok=" + okCount.get() + ")");
+      check(dupCount.get() == threads - 1, "concurrent duplicate spins rejected");
+      check(
+          scalarInt(db, "SELECT total_days FROM p12_attendance_roulette WHERE character_id=8201") == 1,
+          "concurrent spins persist total_days=1");
+      check(
+          scalarInt(db, "SELECT count(*) FROM p12_attendance_roulette_reward_log") == 1,
+          "concurrent spins persist single reward ledger row");
+    } finally {
+      deleteDbFiles(dbPath);
+    }
+  }
+
   private static void deleteDbFiles(Path dbPath) throws Exception {
     Files.deleteIfExists(dbPath);
     Files.deleteIfExists(Path.of(dbPath + "-wal"));
@@ -409,6 +553,8 @@ public final class P12AttendanceRouletteRegression {
       verifyCoreStateMachineAndRollback(tempDir);
       verifyStockInventoryGrantAndFullRollback(tempDir);
       verifyWaveRouterWireRoundTrip(tempDir);
+      verifyBusinessDayBoundaryRollbackAndCorruptedDate(tempDir);
+      verifyConcurrentSameDaySpinsGrantOnce(tempDir);
       System.out.println(
           "{\"p12AttendanceRouletteAssertions\":" + assertions + ",\"status\":\"PASS\"}");
     } finally {

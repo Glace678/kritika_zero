@@ -13,6 +13,7 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Clock;
 import java.time.LocalDate;
+import java.time.format.DateTimeParseException;
 import java.util.Map;
 import java.util.Objects;
 import java.util.WeakHashMap;
@@ -78,7 +79,7 @@ public final class P12AttendanceRouletteService {
 
   private static final WeakHashMap<Database, Boolean> SCHEMA_READY = new WeakHashMap<>();
   private static final P12AttendanceRouletteService DEFAULT_INSTANCE =
-      new P12AttendanceRouletteService(Clock.systemDefaultZone());
+      new P12AttendanceRouletteService(Clock.systemUTC());
 
   private final Clock clock;
   private final RewardGrantor rewardGrantor;
@@ -120,7 +121,7 @@ public final class P12AttendanceRouletteService {
       boolean stockGoldUpdated) {}
 
   public P12AttendanceRouletteService() {
-    this(Clock.systemDefaultZone(), P12AttendanceRouletteService::grantRewardDefault);
+    this(Clock.systemUTC(), P12AttendanceRouletteService::grantRewardDefault);
   }
 
   public P12AttendanceRouletteService(Clock clock) {
@@ -196,12 +197,10 @@ public final class P12AttendanceRouletteService {
       P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides) {
     validateRequest(stateDao, characterId, packet);
     ensureSchema(stateDao);
-    LocalDate today = LocalDate.now(clock);
-    String todayKey = today.toString();
-    String yesterdayKey = today.minusDays(1).toString();
+    LocalDate today = DailyGrants.businessDay(clock.instant());
     long nowMillis = clock.millis();
     SpinOutcome outcome = stateDao.runAtomic(true, connection ->
-        executeSpinInTx(connection, characterId, DEFAULT_EVENT_ID, todayKey, yesterdayKey, nowMillis));
+        executeSpinInTx(connection, characterId, DEFAULT_EVENT_ID, today, nowMillis));
     if (outcome.duplicate()) {
       overrides.put("Result", RESULT_ALREADY_ATTENDED_TODAY);
       overrides.put("AttendRoulettePosition", outcome.roulettePosition());
@@ -222,7 +221,8 @@ public final class P12AttendanceRouletteService {
       P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides) {
     validateRequest(stateDao, characterId, packet);
     AttendanceState state = loadStateReadOnly(stateDao, characterId, DEFAULT_EVENT_ID);
-    int effectiveContinuous = computeEffectiveContinuousDays(state, LocalDate.now(clock));
+    int effectiveContinuous =
+        computeEffectiveContinuousDays(state, DailyGrants.businessDay(clock.instant()));
     overrides.put("Result", RESULT_OK);
     overrides.put("ContinuousAttendCount", effectiveContinuous);
     overrides.put("AttendRoulettePosition", state == null ? 0 : state.roulettePosition());
@@ -251,14 +251,18 @@ public final class P12AttendanceRouletteService {
       Connection connection,
       int characterId,
       String eventId,
-      String todayKey,
-      String yesterdayKey,
+      LocalDate today,
       long nowMillis)
       throws SQLException {
     AttendanceState existing = selectState(connection, characterId, eventId);
-    if (existing != null && todayKey.equals(existing.lastAttendDate())) {
-      return new SpinOutcome(true, existing.roulettePosition(), null, false);
+    if (existing != null) {
+      LocalDate lastAttendDate = parseAttendDateStrict(existing.lastAttendDate());
+      if (!today.isAfter(lastAttendDate)) {
+        return new SpinOutcome(true, existing.roulettePosition(), null, false);
+      }
     }
+    String todayKey = today.toString();
+    String yesterdayKey = today.minusDays(1).toString();
     int nextContinuous = computeNextContinuousDays(existing, yesterdayKey);
     int nextTotal = computeNextTotalDays(existing);
     int nextPosition = existing == null ? 1 : (existing.roulettePosition() + 1) % ROULETTE_SLOTS;
@@ -277,6 +281,17 @@ public final class P12AttendanceRouletteService {
     GrantOutcome grant =
         rewardGrantor.grant(connection, characterId, eventId, todayKey, nextPosition, reward, nowMillis);
     return new SpinOutcome(false, nextPosition, reward, grant.stockGoldUpdated());
+  }
+
+  private static LocalDate parseAttendDateStrict(String rawDate) {
+    if (rawDate == null || rawDate.isBlank()) {
+      throw new IllegalStateException("Corrupted last_attend_date: empty");
+    }
+    try {
+      return LocalDate.parse(rawDate);
+    } catch (DateTimeParseException failure) {
+      throw new IllegalStateException("Corrupted last_attend_date: " + rawDate, failure);
+    }
   }
 
   private static void validateRequest(P12WaveStateDao stateDao, int characterId, Packet packet) {
