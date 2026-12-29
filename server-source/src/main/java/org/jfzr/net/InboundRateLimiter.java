@@ -38,7 +38,8 @@ final class InboundRateLimiter {
 
   private final int[] frameBuckets = new int[WINDOW_BUCKETS];
   private final int[] byteBuckets = new int[WINDOW_BUCKETS];
-  private long windowBucketIndex = -1L;
+  private long windowBucketIndex;
+  private boolean windowInitialized;
   private int windowFrames;
   private int windowBytes;
 
@@ -52,7 +53,8 @@ final class InboundRateLimiter {
   void reset() {
     Arrays.fill(this.frameBuckets, 0);
     Arrays.fill(this.byteBuckets, 0);
-    this.windowBucketIndex = -1L;
+    this.windowBucketIndex = 0L;
+    this.windowInitialized = false;
     this.windowFrames = 0;
     this.windowBytes = 0;
   }
@@ -105,8 +107,9 @@ final class InboundRateLimiter {
 
   private void advanceWindow(long nowNanos) {
     long bucket = Math.floorDiv(nowNanos, BUCKET_NANOS);
-    if (this.windowBucketIndex < 0L) {
+    if (!this.windowInitialized) {
       this.windowBucketIndex = bucket;
+      this.windowInitialized = true;
       return;
     }
     long delta = bucket - this.windowBucketIndex;
