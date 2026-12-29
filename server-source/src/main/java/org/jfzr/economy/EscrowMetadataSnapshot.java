@@ -100,6 +100,17 @@ final class EscrowMetadataSnapshot {
     }
   }
 
+  static void discard(Connection connection, long itemUid) throws SQLException {
+    if (TradeModels.tableExists(connection, TABLE_ENCHANTS)) {
+      EconomyTransaction.change(
+          connection, "DELETE FROM economy_escrow_enchants WHERE item_uid=?", itemUid);
+    }
+    if (TradeModels.tableExists(connection, TABLE_PITY)) {
+      EconomyTransaction.change(
+          connection, "DELETE FROM economy_escrow_pity WHERE item_uid=?", itemUid);
+    }
+  }
+
   private static void rejectExistingSnapshot(Connection connection, long itemUid)
       throws SQLException {
     if (hasSnapshot(connection, itemUid)) {

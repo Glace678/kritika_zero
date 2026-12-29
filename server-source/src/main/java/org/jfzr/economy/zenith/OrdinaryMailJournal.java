@@ -12,6 +12,7 @@ import org.jfzr.economy.MailService.Message;
 public final class OrdinaryMailJournal {
   private static final int SEND = 0x59D4;
   private static final int CLAIM = 0x3096;
+  private static final int REFUND = 0x3097;
 
   private static final String SEND_PROOF = """
       SELECT t.reason_opcode,j.source_account,j.sink_account,j.asset_type,j.item_uid,j.delta_amount,
@@ -82,6 +83,21 @@ public final class OrdinaryMailJournal {
     require(escrow(recipient, mail.id()).equals(source));
     var ledger = new UnifiedGameLedgerRepository(connection, CLAIM, key("claim", recipient, mail.id()));
     ledger.transfer(source, UnifiedGameLedgerRepository.player(recipient), "GOLD", 0, mail.gold(), 0, balance);
+  }
+
+  public static void refunded(
+      Connection connection,
+      long recipientId,
+      long mailId,
+      String currency,
+      long amount,
+      String idempotencyKey)
+      throws SQLException {
+    require(recipientId > 0L && mailId > 0L && amount > 0L);
+    require("GOLD".equals(currency) || "DIA".equals(currency));
+    require(idempotencyKey != null && !idempotencyKey.isBlank());
+    var ledger = new UnifiedGameLedgerRepository(connection, REFUND, idempotencyKey);
+    ledger.forfeitToOrphanEscrow(escrow(recipientId, mailId), currency, amount);
   }
 
   private static void require(boolean condition) throws SQLException {
