@@ -36,6 +36,7 @@ public final class LiveWaterPatches {
     private static final double CONTACT_DRY_DEPTH = 1e-8;
     private final NavTerrain terrain;
     private final int capacity;
+    private final long minResidencyNanos;
     private final Map<NavTerrain.Window, Resident> residents = new LinkedHashMap<>(MAX_PATCHES, 0.75f, true);
     private boolean clockInitialized;
     private long lastAdvance;
@@ -70,11 +71,19 @@ public final class LiveWaterPatches {
     }
 
     public LiveWaterPatches(NavTerrain terrain, int capacity) {
+        this(terrain, capacity, 0L);
+    }
+
+    public LiveWaterPatches(NavTerrain terrain, int capacity, long minResidencyNanos) {
         if (terrain == null || capacity < 1 || capacity > MAX_PATCHES) {
             throw new IllegalArgumentException("Expected read-only terrain and a capacity of one to four patches");
         }
+        if (minResidencyNanos < 0L) {
+            throw new IllegalArgumentException("Expected non-negative minimum patch residency");
+        }
         this.terrain = terrain;
         this.capacity = capacity;
+        this.minResidencyNanos = minResidencyNanos;
     }
 
     /**
@@ -148,6 +157,9 @@ public final class LiveWaterPatches {
         NavTerrain.Window window = located.get().window();
         Resident resident = residents.get(window);
         if (resident == null) {
+            if (isEvictionProtected(nowNanos)) {
+                return Optional.empty();
+            }
             resident = new Resident(terrain.open(window), zone.drag(), nowNanos);
             admit(window, resident);
         }
@@ -165,6 +177,14 @@ public final class LiveWaterPatches {
         WaterInteraction.Exchange worldExchange = new WaterInteraction.Exchange(
                 exchange.reactionX(), exchange.reactionY(), exchange.fluidWorkJoules(), translated);
         return Optional.of(new ContactResult(worldExchange, normalSample(resident.patch, address)));
+    }
+
+    private boolean isEvictionProtected(long nowNanos) {
+        if (minResidencyNanos <= 0L || residents.size() < capacity) {
+            return false;
+        }
+        Resident oldest = residents.values().iterator().next();
+        return nowNanos - oldest.lastContact < minResidencyNanos;
     }
 
     private void admit(NavTerrain.Window window, Resident resident) {
