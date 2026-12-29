@@ -80,10 +80,11 @@ final class PvpPacketHandler {
       P12WaveStateDao dao, int characterId, String name, int op, Map<String, Object> overrides) {
     if (op == PvpMatchService.OP_RANK_LIST) {
       var summary = PvpMatchViews.summary(dao, characterId);
+      long battlePoint = Math.max(0L, (long) summary.rating());
       overrides.put("ListCount", (long) summary.shown());
       overrides.put("PvpGradeNumber", (long) summary.grade());
-      overrides.put("BattlePoint", (long) summary.rating());
-      overrides.put("BattlePointOnline", (long) summary.rating());
+      overrides.put("BattlePoint", battlePoint);
+      overrides.put("BattlePointOnline", battlePoint);
       overrides.put("Result", 0);
       return true;
     }

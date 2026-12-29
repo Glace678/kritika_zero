@@ -17,7 +17,7 @@ final class PvpMatchStore {
   static final String[] SCHEMA_DDL = {
     "CREATE TABLE IF NOT EXISTS pvp_player_rating ("
         + "character_id INTEGER PRIMARY KEY, player_name TEXT NOT NULL DEFAULT '', "
-        + "rating INTEGER NOT NULL DEFAULT 1500, deviation REAL NOT NULL DEFAULT 350.0, "
+        + "rating INTEGER NOT NULL DEFAULT 1500 CHECK (rating >= 0), deviation REAL NOT NULL DEFAULT 350.0, "
         + "volatility REAL NOT NULL DEFAULT 0.06, wins INTEGER NOT NULL DEFAULT 0, "
         + "losses INTEGER NOT NULL DEFAULT 0, draws INTEGER NOT NULL DEFAULT 0, "
         + "streak INTEGER NOT NULL DEFAULT 0, max_streak INTEGER NOT NULL DEFAULT 0, "
@@ -106,13 +106,14 @@ final class PvpMatchStore {
   static void applyRatingUpdate(
       Connection conn, int characterId, PracticeRating next, int rounded,
       int winDelta, int lossDelta, int drawDelta, long now) throws SQLException {
+    int clamped = Math.max(0, rounded);
     String sql = "UPDATE pvp_player_rating SET rating=?, deviation=?, volatility=?, "
         + "wins=wins+?, losses=losses+?, draws=draws+?, "
         + "streak=CASE WHEN ?>0 THEN streak+1 WHEN ?>0 THEN 0 ELSE streak END, "
         + "max_streak=MAX(max_streak, CASE WHEN ?>0 THEN streak+1 ELSE max_streak END), "
         + "tier=?, updated_at=? WHERE character_id=?";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setInt(1, rounded);
+      ps.setInt(1, clamped);
       ps.setDouble(2, next.deviation());
       ps.setDouble(3, next.volatility());
       ps.setInt(4, winDelta);
@@ -121,7 +122,7 @@ final class PvpMatchStore {
       ps.setInt(7, winDelta);
       ps.setInt(8, lossDelta);
       ps.setInt(9, winDelta);
-      ps.setString(10, PvpMatchService.tierForRating(rounded));
+      ps.setString(10, PvpMatchService.tierForRating(clamped));
       ps.setLong(11, now);
       ps.setInt(12, characterId);
       ps.executeUpdate();

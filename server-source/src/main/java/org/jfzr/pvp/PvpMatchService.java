@@ -310,18 +310,18 @@ public final class PvpMatchService {
       PracticeRating.Result lRes = draw ? PracticeRating.Result.DRAW : PracticeRating.Result.LOSS;
       PracticeRating wNew = wOld.period(List.of(new PracticeRating.Game(lOld, wRes)));
       PracticeRating lNew = lOld.period(List.of(new PracticeRating.Game(wOld, lRes)));
-      wBefore = (int) Math.round(wOld.points());
-      wAfter = (int) Math.round(wNew.points());
-      lBefore = (int) Math.round(lOld.points());
-      lAfter = (int) Math.round(lNew.points());
+      wBefore = Math.max(0, (int) Math.round(wOld.points()));
+      wAfter = Math.max(0, (int) Math.round(wNew.points()));
+      lBefore = Math.max(0, (int) Math.round(lOld.points()));
+      lAfter = Math.max(0, (int) Math.round(lNew.points()));
       int decisive = draw ? 0 : 1;
       int tied = 1 - decisive;
       PvpMatchStore.applyRatingUpdate(conn, winnerId, wNew, wAfter, decisive, 0, tied, now);
       PvpMatchStore.applyRatingUpdate(conn, loserId, lNew, lAfter, 0, decisive, tied, now);
     } else {
-      wBefore = PvpMatchStore.readRatingPoints(conn, winnerId);
+      wBefore = Math.max(0, PvpMatchStore.readRatingPoints(conn, winnerId));
       wAfter = wBefore;
-      lBefore = PvpMatchStore.readRatingPoints(conn, loserId);
+      lBefore = Math.max(0, PvpMatchStore.readRatingPoints(conn, loserId));
       lAfter = lBefore;
     }
     long matchId = PvpMatchStore.insertMatchHistory(
