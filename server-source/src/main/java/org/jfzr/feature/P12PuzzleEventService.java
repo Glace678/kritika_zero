@@ -37,7 +37,9 @@ import org.jfzr.util.SlotKey;
 public final class P12PuzzleEventService {
   public static final int PIECE_COUNT = 9;
   public static final int FULL_BOARD_MASK = 0x1FF;
+  public static final int MAX_BOARD_NUMBER = 10;
   public static final String DEFAULT_EVENT_ID = "P12_PUZZLE_DEFAULT";
+  public static final Set<String> ALLOWED_PUZZLE_ITEM_IDS = Set.of("Event_Puzzle_Piece");
   public static final String PIECE_REWARD_ITEM_ID = "P12_PUZZLE_PIECE_REWARD";
   public static final int PIECE_REWARD_COUNT = 1;
   public static final String COMPLETE_REWARD_ITEM_ID = "P12_PUZZLE_COMPLETE_REWARD";
@@ -103,8 +105,19 @@ public final class P12PuzzleEventService {
       P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides) {
     SocialBody.require(stateDao != null && stateDao.database() != null, "missing database");
     SocialBody.require(characterId > 0, "missing character");
+    boolean emptyProbe = packet.bodyLength() == 0;
     String eventId = parseInfoEventId(packet);
-    List<BoardState> boards = loadBoardsReadOnly(stateDao.database(), characterId, eventId);
+    List<BoardState> boards;
+    if (emptyProbe) {
+      boards =
+          P12EventConfigStore.isEventActive(stateDao, eventId)
+              ? loadBoardsReadOnly(stateDao.database(), characterId, eventId)
+              : List.of();
+    } else {
+      SocialBody.require(
+          P12EventConfigStore.isEventActive(stateDao, eventId), "inactive puzzle event: " + eventId);
+      boards = loadBoardsReadOnly(stateDao.database(), characterId, eventId);
+    }
     List<Map.Entry<byte[], byte[]>> entries = new ArrayList<>(boards.size());
     long latestEpoch = 0L;
     for (BoardState board : boards) {
@@ -130,6 +143,9 @@ public final class P12PuzzleEventService {
     SocialBody.require(stateDao != null && stateDao.database() != null, "missing database");
     SocialBody.require(characterId > 0, "missing character");
     UseRequest request = parseUseRequest(packet);
+    SocialBody.require(
+        P12EventConfigStore.isEventActive(stateDao, request.eventId()),
+        "inactive puzzle event: " + request.eventId());
     ensureSchema(stateDao);
     UseOutcome outcome =
         stateDao.runAtomic(
@@ -155,7 +171,11 @@ public final class P12PuzzleEventService {
     SocialBody body = new SocialBody(packet);
     String eventId = body.id();
     int boardNumber = body.positive();
+    SocialBody.require(
+        boardNumber <= MAX_BOARD_NUMBER, "puzzle board number out of range: " + boardNumber);
     String itemId = body.id();
+    SocialBody.require(
+        ALLOWED_PUZZLE_ITEM_IDS.contains(itemId), "invalid puzzle item: " + itemId);
     body.done();
     return new UseRequest(eventId, boardNumber, itemId);
   }
@@ -211,6 +231,10 @@ public final class P12PuzzleEventService {
 
   private static BoardState loadSingleBoardInTx(
       Connection connection, int characterId, UseRequest request) throws SQLException {
+    if (request.boardNumber() > 1) {
+      requirePreviousBoardCompletedInTx(
+          connection, characterId, request.eventId(), request.boardNumber() - 1);
+    }
     String sql =
         "SELECT piece_mask, completion_rewarded, last_update_epoch FROM p12_puzzle_board "
             + "WHERE character_id = ? AND event_id = ? AND board_number = ?";
@@ -224,6 +248,25 @@ public final class P12PuzzleEventService {
         }
         return new BoardState(
             request.boardNumber(), rows.getInt(1), rows.getInt(2) == 1, rows.getLong(3));
+      }
+    }
+  }
+
+  private static void requirePreviousBoardCompletedInTx(
+      Connection connection, int characterId, String eventId, int previousBoardNumber)
+      throws SQLException {
+    String sql =
+        "SELECT piece_mask, completion_rewarded FROM p12_puzzle_board "
+            + "WHERE character_id = ? AND event_id = ? AND board_number = ?";
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      stmt.setInt(1, characterId);
+      stmt.setString(2, eventId);
+      stmt.setInt(3, previousBoardNumber);
+      try (ResultSet rows = stmt.executeQuery()) {
+        boolean completed =
+            rows.next() && rows.getInt(1) == FULL_BOARD_MASK && rows.getInt(2) == 1;
+        SocialBody.require(
+            completed, "previous puzzle board not completed: " + previousBoardNumber);
       }
     }
   }
