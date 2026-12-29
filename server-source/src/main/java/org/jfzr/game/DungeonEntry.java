@@ -97,18 +97,15 @@ public final class DungeonEntry {
     if (!inRange(stage.enterLevels(), character.level())) {
       return reject(gameContext, clientSession, character, 15, "outside configured entry level range");
     }
-    if (isRandomSectorStage(gameContext, stage.id())) {
-      return reject(gameContext, clientSession, character, 15, "random-sector stage requires route plan");
+    if (!org.jfzr.combat.ChaosTower.ID.equals(stage.id())
+        && hasRandomSectors(gameContext, stage.id())) {
+      return reject(gameContext, clientSession, character, StageLicenseCodec.BLOCK_STAGE,
+          "random-sector stage requires persisted route plan");
     }
     var pose = practiceEntry(gameContext, clientSession, inputResult, character, stage.id(), difficulty);
     if (pose == null && !hasEntry(gameContext, stage.id(), inputResult.difficulty())) {
       return reject(gameContext, clientSession, character, 15,
           "no frame binding and content not synthesizable");
-    }
-    if (!org.jfzr.combat.ChaosTower.ID.equals(stage.id())
-        && hasRandomSectors(gameContext, stage.id())) {
-      return reject(gameContext, clientSession, character, StageLicenseCodec.BLOCK_STAGE,
-          "random-sector stage requires persisted route plan");
     }
 
     var mazeCheck = verifyMaze(gameContext, clientSession, character, stage.id(), inputResult);
@@ -138,10 +135,6 @@ public final class DungeonEntry {
         ? gameContext.characters().findById(clientSession.characterId()) : null;
     if (character == null || stageId == null || stageId.isBlank()) {
       reject(gameContext, clientSession, character, 15, "invalid cross-stage request");
-      return null;
-    }
-    if (isRandomSectorStage(gameContext, stageId)) {
-      reject(gameContext, clientSession, character, 15, "random-sector stage requires route plan");
       return null;
     }
     var maze = gameContext.stageInfos().catalog().references().maze();
@@ -432,15 +425,6 @@ public final class DungeonEntry {
     String raw = index != null ? index.lookup(stageId).dailyLimit()
         : StageEntryResourceTxn.readStageColumn(game.database(), "MaxDailyPlayCount", stageId);
     return StageEntryResourceTxn.parsePositiveInt(raw);
-  }
-
-  private static boolean isRandomSectorStage(GameContext game, String stageId) {
-    StageEntryIndex index = game.stageEntryIndex();
-    if (index != null) {
-      return index.lookup(stageId).randomSectors();
-    }
-    return Boolean.parseBoolean(
-        StageEntryResourceTxn.readStageColumn(game.database(), "RandomSector_Enable", stageId));
   }
 
   private static void logAuthorization(

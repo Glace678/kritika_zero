@@ -19,7 +19,9 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import org.jfzr.combat.ChaosTower;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.CharacterDao;
@@ -50,23 +52,28 @@ public final class StageEnterPrevalidationRegression {
     Path work = Files.createTempDirectory("stage-preval-");
     Path dbFile = work.resolve("preval.sqlite");
     Path resDir = Files.createDirectories(work.resolve("resources"));
+    seedChaosTowerResources(resDir);
     System.setProperty("jfzr.db.path", dbFile.toString());
     System.setProperty("jfzr.resource.root", resDir.toString());
     System.setProperty("jfzr.log.dir", work.resolve("logs").toString());
     ServerConfig config = ServerConfig.load();
     try (Database db = new Database(dbFile.toString())) {
       db.applySchema();
-      seedStaticTables(db);
+      seedStaticTables(db, true);
       try (GameContext ctx = constructContext(config, db)) {
         GameHandler handler = new GameHandler(ctx);
         var role = createCharacter(ctx, "preval_user", "PrevalHero");
         case1RandomSector0xD20F(ctx, handler, role, "sql");
+        case5ChaosTowerExemption(ctx, role, "sql");
         ctx.preloadStages();
         case1RandomSector0xD20F(ctx, handler, role, "index");
+        case5ChaosTowerExemption(ctx, role, "index");
         case2CrossStageRandomSector(ctx, handler, role);
         case3UnselectedCharacterEarlyReturn(handler);
         case4ConcurrentSingleResourceBoundary(ctx, role);
-        System.out.println("STAGE_ENTER_PREVALIDATION_OK cases=4 sql=1 index=1");
+        case6SqlFailureFailClosedAndCrossStage(work, resDir);
+        case7NormalCrossStageLinkAllowed(ctx, handler, role);
+        System.out.println("STAGE_ENTER_PREVALIDATION_OK cases=7 sql=2 index=2");
       }
     } finally {
       deleteTree(work);
@@ -80,20 +87,34 @@ public final class StageEnterPrevalidationRegression {
     return ctor.newInstance(config, db);
   }
 
-  private static void seedStaticTables(Database db) throws Exception {
+  private static void seedStaticTables(Database db, boolean includeRandomCol) throws Exception {
     try (Connection conn = db.open(); Statement stmt = conn.createStatement()) {
       stmt.execute("CREATE TABLE ClassInfo(row_id INTEGER PRIMARY KEY, ClassType TEXT, Id TEXT)");
       stmt.execute("INSERT INTO ClassInfo VALUES(1, '1', 'Warrior')");
-      stmt.execute(
-          "CREATE TABLE StageInfo(row_id INTEGER PRIMARY KEY, Id TEXT, RandomSector_Enable TEXT,"
-              + " IsStageLevelByPlayer TEXT, Level TEXT, StageType TEXT, MaxDailyPlayCount TEXT,"
-              + " MinimumLevelToGetLicense TEXT, EnterLevelRange TEXT,"
-              + " OpenAllDifficultiesByLevelUp TEXT)");
-      stmt.execute(
-          "INSERT INTO StageInfo VALUES"
-              + " (1,'" + VILLAGE + "','false','false','1','VILLAGE','0','1','(1,70)','true'),"
-              + " (2,'" + NORMAL_STAGE + "','false','false','5','STAGE','0','1','(1,70)','true'),"
-              + " (3,'" + RANDOM_STAGE + "','true','false','5','STAGE','0','1','(1,70)','true')");
+      if (includeRandomCol) {
+        stmt.execute(
+            "CREATE TABLE StageInfo(row_id INTEGER PRIMARY KEY, Id TEXT, RandomSector_Enable TEXT,"
+                + " IsStageLevelByPlayer TEXT, Level TEXT, StageType TEXT, MaxDailyPlayCount TEXT,"
+                + " MinimumLevelToGetLicense TEXT, EnterLevelRange TEXT,"
+                + " OpenAllDifficultiesByLevelUp TEXT)");
+        stmt.execute(
+            "INSERT INTO StageInfo VALUES"
+                + " (1,'" + VILLAGE + "','false','false','1','VILLAGE','0','1','(1,70)','true'),"
+                + " (2,'" + NORMAL_STAGE + "','false','false','5','STAGE','0','1','(1,70)','true'),"
+                + " (3,'" + RANDOM_STAGE + "','true','false','5','STAGE','0','1','(1,70)','true'),"
+                + " (4,'" + ChaosTower.ID + "','true','false','5','STAGE','0','1','(1,70)','true')");
+      } else {
+        stmt.execute(
+            "CREATE TABLE StageInfo(row_id INTEGER PRIMARY KEY, Id TEXT,"
+                + " IsStageLevelByPlayer TEXT, Level TEXT, StageType TEXT, MaxDailyPlayCount TEXT,"
+                + " MinimumLevelToGetLicense TEXT, EnterLevelRange TEXT,"
+                + " OpenAllDifficultiesByLevelUp TEXT)");
+        stmt.execute(
+            "INSERT INTO StageInfo VALUES"
+                + " (1,'" + VILLAGE + "','false','1','VILLAGE','0','1','(1,70)','true'),"
+                + " (2,'" + NORMAL_STAGE + "','false','5','STAGE','0','1','(1,70)','true'),"
+                + " (3,'" + RANDOM_STAGE + "','false','5','STAGE','0','1','(1,70)','true')");
+      }
       stmt.execute(
           "CREATE TABLE Sector(row_id INTEGER PRIMARY KEY, Id TEXT, _parent_row_id TEXT,"
               + " _parent_table TEXT, _ordinal TEXT, SectorPath TEXT, StartSector TEXT,"
@@ -114,13 +135,16 @@ public final class StageEnterPrevalidationRegression {
       stmt.execute("CREATE TABLE IF NOT EXISTS stage_difficulty_enum(name TEXT PRIMARY KEY,"
           + " wire_value INTEGER UNIQUE)");
       stmt.execute("INSERT OR IGNORE INTO stage_difficulty_enum(name, wire_value) VALUES('NORMAL', 1)");
+      stmt.execute("INSERT OR IGNORE INTO stage_difficulty_enum(name, wire_value) VALUES('HARD', 2)");
       stmt.execute("CREATE TABLE IF NOT EXISTS stage_difficulty_rule(stage_id TEXT, difficulty TEXT,"
           + " PRIMARY KEY(stage_id, difficulty))");
       stmt.execute(
           "INSERT OR IGNORE INTO stage_difficulty_rule(stage_id, difficulty) VALUES"
               + " ('" + VILLAGE + "','NORMAL'),"
               + " ('" + NORMAL_STAGE + "','NORMAL'),"
-              + " ('" + RANDOM_STAGE + "','NORMAL')");
+              + " ('" + RANDOM_STAGE + "','NORMAL'),"
+              + " ('" + ChaosTower.ID + "','NORMAL'),"
+              + " ('" + ChaosTower.ID + "','HARD')");
       stmt.execute("CREATE TABLE IF NOT EXISTS gameplay_setting(key TEXT PRIMARY KEY, value TEXT)");
       stmt.execute("INSERT OR IGNORE INTO gameplay_setting VALUES('stage_license.level_unlock','true')");
       stmt.execute("CREATE TABLE IF NOT EXISTS stage_default_license(stage_id TEXT, difficulty TEXT,"
@@ -133,7 +157,8 @@ public final class StageEnterPrevalidationRegression {
           + " stage_id TEXT, difficulty TEXT, oid INTEGER UNIQUE, license_type INTEGER,"
           + " source TEXT, PRIMARY KEY(character_id, stage_id, difficulty))");
       stmt.execute("CREATE TABLE IF NOT EXISTS character_dungeon_entry(character_id INTEGER,"
-          + " stage_id TEXT, difficulty TEXT, origin_village TEXT, entered_at INTEGER)");
+          + " stage_id TEXT, difficulty TEXT, origin_village TEXT, origin_sector TEXT,"
+          + " origin_x REAL, origin_y REAL, origin_z REAL, entered_at INTEGER)");
     }
   }
 
@@ -293,6 +318,128 @@ public final class StageEnterPrevalidationRegression {
     require(normalSuccess.get() == 1, "expected exactly 1 normal entry to consume single resource");
     require(normalDeniedByResource.get() == 3, "expected 3 remaining normal requests denied");
     require(resourceRemaining.get() == 0, "single resource must end at 0");
+  }
+
+  private static void seedChaosTowerResources(Path resDir) throws Exception {
+    Path formulaDir = Files.createDirectories(resDir.resolve("Common/Script/Formula"));
+    Path stageDir = Files.createDirectories(resDir.resolve("Common/Database/Stage"));
+    Files.writeString(formulaDir.resolve("NpcStatus.lua"), "NpcStatus[\"MaxHp\"][1].Basis = 100;\n");
+    Files.writeString(formulaDir.resolve("RequiredValueTable.lua"), "RequiredArmorList[1] = 10;\n");
+    Files.writeString(
+        stageDir.resolve("StageDifficultySettings.xml"),
+        "<allm><StageDifficultySettings><item><Id value=\"NORMAL\"/><StatusIncreaseRate>"
+            + "<item><key value=\"MaxHp\"/><value value=\"1.0\"/></item>"
+            + "</StatusIncreaseRate></item></StageDifficultySettings></allm>\n");
+    Path dbDir = Files.createDirectories(resDir.resolve("Common/Database"));
+    Path buffDir = Files.createDirectories(dbDir.resolve("Buff"));
+    Files.writeString(buffDir.resolve("StageBuff.xml"), "<Root/>");
+    Files.writeString(dbDir.resolve("StatusDeltaInfo.xml"), "<Root/>");
+    StringBuilder floors = new StringBuilder();
+    for (int f = 1; f <= 20; f++) {
+      floors.append("<item><key value=\"").append(f)
+          .append("\"/><value><NpcStatusBonus>"
+              + "<item><key value=\"AttackPower\"/><value value=\"1\"/></item>"
+              + "<item><key value=\"MaxHp\"/><value value=\"1\"/></item>"
+              + "</NpcStatusBonus><RewardId value=\"R1\"/></value></item>");
+    }
+    String xml = "<Root><ChaosTowerInfo>"
+        + "<StageId value=\"" + ChaosTower.ID + "\"/>"
+        + "<Enable value=\"true\"/><NpcLevel value=\"60\"/>"
+        + "<CandidateStageInfos><item><key value=\"" + NORMAL_STAGE
+        + "\"/><value value=\"" + SECTOR + "\"/></item></CandidateStageInfos>"
+        + "<FloorInfos><item><key value=\"1\"/><value>" + floors + "</value></item></FloorInfos>"
+        + "<RewardTable><item><key value=\"R1\"/><value>"
+        + "<item><key value=\"Gold\"/><value value=\"1\"/></item></value></item></RewardTable>"
+        + "<SelectBuffListOnFloor/><BuffTable/></ChaosTowerInfo></Root>";
+    Files.writeString(dbDir.resolve("ChaosTowerInfo_CN.xml"), xml);
+  }
+
+  private static void case5ChaosTowerExemption(
+      GameContext ctx, CharacterDao.Character role, String mode) {
+    var channel = new EmbeddedChannel();
+    try {
+      Session session = boundSession(channel, role, VILLAGE, true, "tower-run-" + mode);
+      StartStagePacket.Result req = new StartStagePacket.Result(
+          ItemHash.of(ChaosTower.ID), true, "", 1, false, false, true, false, 0, 0);
+      AtomicBoolean admitted = new AtomicBoolean();
+      var authorized = DungeonEntry.authorize(ctx, session, req, frame -> admitted.set(true));
+      List<WireFrame> frames = drainFrames(channel);
+      require(authorized != null && ChaosTower.ID.equals(authorized.id()),
+          mode + ": ChaosTower_Rank must be exempted from random-sector gate");
+      require(admitted.get(), mode + ": ChaosTower_Rank must reach accepted callback");
+      require(frames.stream().noneMatch(f -> f.opcode() == StageLicenseCodec.FAILED),
+          mode + ": ChaosTower_Rank must not emit 1293 rejection");
+
+      StartStagePacket.Result missingTier = new StartStagePacket.Result(
+          ItemHash.of(ChaosTower.ID), true, "", 2, false, false, true, false, 0, 0);
+      var denied = DungeonEntry.authorize(ctx, session, missingTier, frame -> {
+        throw new AssertionError("missing tower tier must not be admitted");
+      });
+      List<WireFrame> deniedFrames = drainFrames(channel);
+      require(denied == null, mode + ": missing tower tier must be rejected by hasEntry");
+      require(deniedFrames.size() == 1 && deniedFrames.get(0).opcode() == StageLicenseCodec.FAILED
+          && readLastU32(deniedFrames.get(0).body()) == StageLicenseCodec.BLOCK_STAGE,
+          mode + ": missing tower tier must emit 1293/15");
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  private static void case6SqlFailureFailClosedAndCrossStage(Path work, Path resDir) throws Exception {
+    Path brokenDbPath = work.resolve("broken-random.sqlite");
+    System.setProperty("jfzr.db.path", brokenDbPath.toString());
+    System.setProperty("jfzr.resource.root", resDir.toString());
+    ServerConfig brokenConfig = ServerConfig.load();
+    try (Database brokenDb = new Database(brokenDbPath.toString())) {
+      brokenDb.applySchema();
+      seedStaticTables(brokenDb, false);
+      try (GameContext brokenCtx = constructContext(brokenConfig, brokenDb)) {
+        GameHandler brokenHandler = new GameHandler(brokenCtx);
+        var role = createCharacter(brokenCtx, "broken_user", "BrokenHero");
+        var channel = new EmbeddedChannel();
+        try {
+          Session session = boundSession(channel, role, VILLAGE, true, "fail-closed-run");
+          Packet req = new Packet(OpcodeCatalog.OP_STAGE_ENTER_MID, buildStartStageBody(NORMAL_STAGE, 1));
+          StageLifecycleRouter.onStageEnterMid(brokenHandler, session, req);
+          List<WireFrame> frames = drainFrames(channel);
+          require(frames.size() == 1, "sql-fail: expected 1 rejection packet, got " + frames.size());
+          require(frames.get(0).opcode() == StageLicenseCodec.FAILED, "sql-fail: expected opcode 1293");
+          require(readLastU32(frames.get(0).body()) == StageLicenseCodec.BLOCK_STAGE,
+              "sql-fail: expected BLOCK_STAGE (15)");
+          require(countRows(brokenCtx, "character_dungeon_entry") == 0,
+              "sql-fail: character_dungeon_entry must remain 0");
+          require(VILLAGE.equals(session.currentStage()) && session.villageEntry()
+              && "fail-closed-run".equals(session.dungeonRunId()), "sql-fail: session mutated");
+
+          DungeonEntry.Consumption cross = DungeonEntry.authorizeCrossStage(
+              brokenCtx, session, NORMAL_STAGE, "NORMAL", VILLAGE);
+          require(cross != null, "authorizeCrossStage must not query RandomSector_Enable or fail");
+          require(drainFrames(channel).isEmpty(), "authorizeCrossStage must not emit rejection frames");
+        } finally {
+          channel.finishAndReleaseAll();
+        }
+      }
+    }
+  }
+
+  private static void case7NormalCrossStageLinkAllowed(
+      GameContext ctx, GameHandler handler, CharacterDao.Character role) throws Exception {
+    var channel = new EmbeddedChannel();
+    try {
+      Session session = boundSession(channel, role, VILLAGE, true, "warp-normal-run");
+      session.combatSector(SECTOR);
+      var dest = new StageInfoDao.Destination(NORMAL_STAGE, SECTOR, "Warp01");
+      CrossStageTransfer.useCrossStageLink(handler, session, VILLAGE, SECTOR, "Gate01", dest);
+      List<WireFrame> frames = drainFrames(channel);
+      require(frames.stream().noneMatch(f -> f.opcode() == StageLicenseCodec.FAILED),
+          "normal cross-stage transfer must not emit 1293");
+      require(NORMAL_STAGE.equals(session.currentStage()) && !session.villageEntry(),
+          "normal cross-stage transfer must transition to NORMAL_STAGE");
+      require(countRows(ctx, "character_warp_transition") == 1,
+          "normal cross-stage transfer must record character_warp_transition");
+    } finally {
+      channel.finishAndReleaseAll();
+    }
   }
 
   private static Session boundSession(
