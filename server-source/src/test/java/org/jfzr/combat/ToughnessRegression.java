@@ -115,7 +115,41 @@ public final class ToughnessRegression {
         "unmapped skill uses ordinary fallback");
     check(!hitFeedbackValidator.claim(0, 0, 1, 0), "no client zero token");
     check(!hitFeedbackValidator.claim(1, -1, 1, 0), "invalid segment");
+    basicBurstDedup();
     verifyFeedbackGeometry();
+  }
+
+  private static void basicBurstDedup() {
+    var burstEngine = ToughnessEngine.fixture(POLICY, 201, 500, false, Map.of());
+    burstEngine.add(202, 500, false, Map.of(), 0);
+    long now = 5_000_000_000L;
+    for (int i = 0; i < 10; i++) {
+      burstEngine.accepted(201, null, 100, false, now);
+    }
+    var snapshot = burstEngine.snapshot(201, now);
+    check(!snapshot.broken(), "same-ns 10x basic burst does not break toughness");
+    check(snapshot.current() == 400, "same-ns 10x basic burst applies exactly once");
+
+    burstEngine.accepted(202, null, 100, false, now);
+    check(burstEngine.snapshot(202, now).current() == 400, "basic dedup is per target");
+
+    long justBefore = now + HitFeedbackValidator.BASIC_MIN_INTERVAL_NANOS - 1L;
+    burstEngine.accepted(201, null, 100, false, justBefore);
+    check(burstEngine.snapshot(201, justBefore).current() == 400, "basic hit inside window ignored");
+
+    long atWindow = now + HitFeedbackValidator.BASIC_MIN_INTERVAL_NANOS;
+    burstEngine.accepted(201, null, 100, false, atWindow);
+    check(burstEngine.snapshot(201, atWindow).current() == 300, "basic hit after window accepted");
+
+    var validator = new HitFeedbackValidator();
+    long wrapStart = Long.MAX_VALUE - 20_000_000L;
+    check(validator.claimBasic(9, wrapStart), "basic claim near wrap start");
+    check(
+        !validator.claimBasic(9, wrapStart + HitFeedbackValidator.BASIC_MIN_INTERVAL_NANOS - 1L),
+        "wrap-safe basic dedup rejects inside window");
+    check(
+        validator.claimBasic(9, wrapStart + HitFeedbackValidator.BASIC_MIN_INTERVAL_NANOS),
+        "wrap-safe basic dedup accepts at window");
   }
 
   private static Map<String, String> classifications() throws IOException {

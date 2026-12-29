@@ -124,7 +124,7 @@ public final class ToughnessEngine {
   private ToughnessCatalog catalog;
   private Database database;
   private Policy policy = Policy.configured();
-  private long generation, basicSequence = 1_000_000_000L;
+  private long generation;
   private boolean scheduled;
   private String difficulty = "NORMAL";
 
@@ -301,22 +301,23 @@ public final class ToughnessEngine {
 
   public synchronized void accepted(
       int serial, SkillCast.Contact contact, double damage, boolean back, long now) {
-    long cast = contact == null ? ++basicSequence : contact.castId();
-    int segment = contact == null ? 0 : contact.segment();
-    HitType type = contact == null ? HitType.BASIC : trustedType(contact.skillId());
+    boolean basic = contact == null;
+    long cast = basic ? 0L : contact.castId();
+    int segment = basic ? 0 : contact.segment();
+    HitType type = basic ? HitType.BASIC : trustedType(contact.skillId());
     hit(
         serial,
         new Hit(
             cast,
             segment,
-            contact == null ? 1 : contact.rate(),
+            basic ? 1 : contact.rate(),
             damage,
-            contact == null ? "" : contact.element(),
-            contact == null ? "" : contact.physical(),
+            basic ? "" : contact.element(),
+            basic ? "" : contact.physical(),
             type,
             back),
         now,
-        contact == null);
+        basic);
   }
 
   private static HitType trustedType(String skill) {
@@ -347,7 +348,11 @@ public final class ToughnessEngine {
       return false;
     }
 
-    if (!validator.claim(hit.castId(), hit.segment(), serial, now, issuedAsBasic)) {
+    boolean claimed =
+        issuedAsBasic
+            ? validator.claimBasic(serial, now)
+            : validator.claim(hit.castId(), hit.segment(), serial, now, false);
+    if (!claimed) {
       return false;
     }
 

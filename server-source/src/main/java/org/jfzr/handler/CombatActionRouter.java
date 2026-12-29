@@ -186,17 +186,59 @@ public final class CombatActionRouter {
     return enabled;
   }
 
+  public static final int MAX_HITS_PER_PACKET = 32;
+  private static final int PROJECTILE_HIT_MAGIC = 960267203;
+  private static final int PROJECTILE_HIT_HEADER_BYTES = 8;
+  private static final int PROJECTILE_HIT_ENTRY_BYTES = 109;
+  private static final int PROJECTILE_HIT_TAIL_BYTES = 3;
+  private static final int PROJECTILE_HIT_MAX_BYTES =
+      PROJECTILE_HIT_HEADER_BYTES
+          + MAX_HITS_PER_PACKET * PROJECTILE_HIT_ENTRY_BYTES
+          + PROJECTILE_HIT_TAIL_BYTES;
+
+  public static byte[] capProjectileHitBody(byte[] body) {
+    if (body == null || body.length < 12) {
+      return body;
+    }
+    if (StageCombatState.readU32Static(body, 0) != PROJECTILE_HIT_MAGIC) {
+      return body;
+    }
+    long claimedHits = Integer.toUnsignedLong(StageCombatState.readU32Static(body, 4));
+    int availableHits =
+        Math.max(
+            0,
+            (body.length - PROJECTILE_HIT_HEADER_BYTES - PROJECTILE_HIT_TAIL_BYTES)
+                / PROJECTILE_HIT_ENTRY_BYTES);
+    if (claimedHits <= MAX_HITS_PER_PACKET && availableHits <= MAX_HITS_PER_PACKET) {
+      return body;
+    }
+    int cappedHits = (int) Math.min(claimedHits, MAX_HITS_PER_PACKET);
+    int cappedLength = Math.min(body.length, PROJECTILE_HIT_MAX_BYTES);
+    log.warn(
+        "[combat] 0xA6B8 单包命中条数超限 claimed={} available={} max={} len={} → 裁剪至 {} 条/{}B",
+        new Object[] {
+          claimedHits, availableHits, MAX_HITS_PER_PACKET, body.length, cappedHits, cappedLength
+        });
+    byte[] trimmed = Arrays.copyOf(body, cappedLength);
+    trimmed[4] = (byte) (cappedHits & 0xFF);
+    trimmed[5] = (byte) ((cappedHits >>> 8) & 0xFF);
+    trimmed[6] = (byte) ((cappedHits >>> 16) & 0xFF);
+    trimmed[7] = (byte) ((cappedHits >>> 24) & 0xFF);
+    return trimmed;
+  }
+
   static void onProjectileHit(GameHandler game, Session clientSession, Packet packet) {
     org.jfzr.combat.CombatFeedbackSync.start(game.ctx, clientSession);
+    byte[] payload = capProjectileHitBody(packet.body());
     int onHitReport =
         clientSession
             .stageRoom()
             .combat()
             .onHitReport(
                 clientSession,
-                packet.body(),
-                (number, payload) ->
-                    game.ctx.sendPacket(clientSession, new Packet(number, payload)));
+                payload,
+                (number, out) ->
+                    game.ctx.sendPacket(clientSession, new Packet(number, out)));
     org.jfzr.combat.CombatFeedbackSync.flush(game.ctx, clientSession);
     game.questSync.drainDeaths(clientSession);
     MonsterLootSync.drain(game.ctx, clientSession);
