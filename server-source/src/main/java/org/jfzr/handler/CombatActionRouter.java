@@ -51,8 +51,23 @@ public final class CombatActionRouter {
   }
 
   private static void onCombatReport(GameHandler game, Session session, Packet packet) {
-    org.jfzr.feature.P12CombatReports.handle(game.ctx, session, packet);
-    forwardToReportListener(game.ctx, session, packet);
+    GameContext ctx = game == null ? null : game.ctx;
+    if (session != null
+        && packet != null
+        && (packet.opcode() == OP_COMBAT_REPORT_04B1
+            || packet.opcode() == OP_COMBAT_REPORT_8FBC)) {
+      double authoritativeHp = session.combatPlayerHp();
+      double authoritativeMp = session.combatPlayerMp();
+      try {
+        org.jfzr.feature.P12CombatReports.handle(ctx, session, packet);
+      } finally {
+        session.combatPlayerHp(authoritativeHp);
+        session.combatPlayerMp(authoritativeMp);
+      }
+    } else {
+      org.jfzr.feature.P12CombatReports.handle(ctx, session, packet);
+    }
+    forwardToReportListener(ctx, session, packet);
   }
 
   static void applySkillAndPublishMana(GameHandler game, Session clientSession, Packet packet) throws Exception {
