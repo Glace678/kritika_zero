@@ -116,24 +116,29 @@ public final class GuildExpeditionService {
       Connection conn, long runId, int characterId, String playerName, long damage)
       throws SQLException {
     ensureSchema(conn);
+    int guildId = 0;
     long remaining = 0L;
+    String state = "";
     int settled = 1;
     try (PreparedStatement ps = conn.prepareStatement(
-        "SELECT boss_remaining_hp, settled FROM guild_expedition_run WHERE run_id=?")) {
+        "SELECT guild_id, boss_remaining_hp, state, settled FROM guild_expedition_run WHERE run_id=?")) {
       ps.setLong(1, runId);
       try (ResultSet rs = ps.executeQuery()) {
         if (!rs.next()) {
           throw new BusinessRejectionException("Expedition not found: " + runId);
         }
-        remaining = rs.getLong(1);
-        settled = rs.getInt(2);
+        guildId = rs.getInt(1);
+        remaining = rs.getLong(2);
+        state = rs.getString(3);
+        settled = rs.getInt(4);
       }
     }
-    if (settled != 0) {
-      throw new BusinessRejectionException("Expedition already settled: " + runId);
+    if (settled != 0 || !"ACTIVE".equals(state) || remaining <= 0L) {
+      throw new BusinessRejectionException("Expedition not active for damage: " + runId);
     }
-    long effective = Math.min(damage, Math.max(0L, remaining));
-    long nextHp = Math.max(0L, remaining - effective);
+    requireGuildMember(conn, guildId, characterId);
+    long effective = Math.min(damage, remaining);
+    long nextHp = remaining - effective;
     long now = System.currentTimeMillis();
     String upsert = "INSERT INTO guild_expedition_contrib(run_id,character_id,player_name,"
         + "damage_dealt,clear_points,diamonds_awarded,updated_at) VALUES(?,?,?,?,?,0,?) "
@@ -159,6 +164,24 @@ public final class GuildExpeditionService {
     return nextHp;
   }
 
+  private static void requireGuildMember(Connection conn, int guildId, int characterId)
+      throws SQLException {
+    if (!PvpMatchService.hasTable(conn, "guild_member")) {
+      throw new BusinessRejectionException("Guild membership table unavailable");
+    }
+    try (PreparedStatement ps = conn.prepareStatement(
+        "SELECT 1 FROM guild_member WHERE character_id=? AND guild_id=?")) {
+      ps.setInt(1, characterId);
+      ps.setInt(2, guildId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          throw new BusinessRejectionException(
+              "Character " + characterId + " is not a member of guild " + guildId);
+        }
+      }
+    }
+  }
+
   public static DiamondSplitResult settleAndDistributeDiamonds(
       P12WaveStateDao dao, long runId, long diamondPool) {
     if (dao == null || runId <= 0L || diamondPool < 0L) {
@@ -171,11 +194,18 @@ public final class GuildExpeditionService {
       throws SQLException {
     ensureSchema(conn);
     try (PreparedStatement ps = conn.prepareStatement(
-        "SELECT settled FROM guild_expedition_run WHERE run_id=?")) {
+        "SELECT state, boss_remaining_hp, settled FROM guild_expedition_run WHERE run_id=?")) {
       ps.setLong(1, runId);
       try (ResultSet rs = ps.executeQuery()) {
-        if (!rs.next() || rs.getInt(1) != 0) {
-          throw new BusinessRejectionException("Expedition missing or already settled: " + runId);
+        if (!rs.next()) {
+          throw new BusinessRejectionException("Expedition not found: " + runId);
+        }
+        String state = rs.getString(1);
+        long bossRemainingHp = rs.getLong(2);
+        int settled = rs.getInt(3);
+        if (settled != 0 || !"BOSS_DEFEATED".equals(state) || bossRemainingHp != 0L) {
+          throw new BusinessRejectionException(
+              "Expedition not eligible for settlement: " + runId);
         }
       }
     }
@@ -273,8 +303,15 @@ public final class GuildExpeditionService {
     }
     if (op == OP_GUILD_STAGE_CLEAR_RANK) {
       overrides.put("Result", "SUCCESS");
-    } else if (op == OP_GUILD_WITHDRAW_SIEGE || op == OP_GUILD_DISTRIBUTE_DIA) {
-      overrides.put("Result", "OK");
+      return;
+    }
+    if (op == OP_GUILD_WITHDRAW_SIEGE || op == OP_GUILD_DISTRIBUTE_DIA) {
+      overrides.put("Result", "UNSUPPORTED");
+      return;
+    }
+    if (op == OP_GUILD_UPDATE_AUTH) {
+      overrides.put("Result", 1);
+      overrides.put("zenith.suppressUnresolvedReply", true);
     }
   }
 

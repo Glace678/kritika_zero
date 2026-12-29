@@ -184,16 +184,30 @@ public final class PhaseEPvpRaidRegression {
         && Long.valueOf(80000L).equals(ov.get("AttackPowerForSecond")), "stage rank real");
   }
 
-  private static void testGuildExpeditionDiamondConservation(P12WaveStateDao dao) {
+  private static void testGuildExpeditionDiamondConservation(P12WaveStateDao dao) throws Exception {
+    try (Connection connection = dao.database().open(); Statement statement = connection.createStatement()) {
+      statement.execute("INSERT OR REPLACE INTO guild_member VALUES(401,1),(402,1),(403,1)");
+    }
     Map<String, Object> qOv = new LinkedHashMap<>();
     GuildExpeditionService.handlePacket(dao, 401, null,
         new Packet(GuildExpeditionService.OP_MY_STAGE_RECORDS, new byte[0]), qOv);
     check("".equals(qOv.get("GuildName")) && Long.valueOf(0L).equals(qOv.get("RankNumber")),
         "empty exped zero fake");
     long run = GuildExpeditionService.startExpedition(dao, 1, "IronWing", 777, 1000L);
+    expectReject(() -> GuildExpeditionService.recordBossDamage(dao, run, 302, "OtherGuild", 10L),
+        "other guild member blocked");
+    expectReject(() -> GuildExpeditionService.recordBossDamage(dao, run, 499, "NoGuild", 10L),
+        "non-member blocked");
     check(GuildExpeditionService.recordBossDamage(dao, run, 401, "P1", 333L) == 667L, "dmg1");
+    expectReject(() -> GuildExpeditionService.settleAndDistributeDiamonds(dao, run, 101L),
+        "early settle before boss defeated");
     check(GuildExpeditionService.recordBossDamage(dao, run, 402, "P2", 333L) == 334L, "dmg2");
     check(GuildExpeditionService.recordBossDamage(dao, run, 403, "P3", 334L) == 0L, "boss defeated");
+    long pointsBeforeExtraHit = readExpeditionTotalPoint(dao, 401);
+    expectReject(() -> GuildExpeditionService.recordBossDamage(dao, run, 401, "P1", 100L),
+        "post-death damage blocked");
+    check(readExpeditionTotalPoint(dao, 401) == pointsBeforeExtraHit,
+        "post-death clear_points unchanged");
     var split = GuildExpeditionService.settleAndDistributeDiamonds(dao, run, 101L);
     long sum = split.shares().stream().mapToLong(GuildExpeditionService.MemberShare::diamonds).sum();
     check(sum == 101L && split.totalDamage() == 1000L, "diamond exact conservation 101");
@@ -202,6 +216,37 @@ public final class PhaseEPvpRaidRegression {
         + GuildExpeditionService.walletDiamonds(dao, 403);
     check(wSum == 101L, "wallet conservation 101");
     expectReject(() -> GuildExpeditionService.settleAndDistributeDiamonds(dao, run, 101L), "double exped settle");
+    testGuildExpeditionUnsupportedWriteOpcodes(dao);
+  }
+
+  private static long readExpeditionTotalPoint(P12WaveStateDao dao, int characterId) {
+    Map<String, Object> ov = new LinkedHashMap<>();
+    GuildExpeditionService.handlePacket(dao, characterId, null,
+        new Packet(GuildExpeditionService.OP_MY_STAGE_RECORDS, new byte[0]), ov);
+    return ((Number) ov.get("TotalPoint")).longValue();
+  }
+
+  private static void testGuildExpeditionUnsupportedWriteOpcodes(P12WaveStateDao dao) {
+    Map<String, Object> diaOv = new LinkedHashMap<>();
+    GuildExpeditionService.handlePacket(dao, 401, null,
+        new Packet(GuildExpeditionService.OP_GUILD_DISTRIBUTE_DIA, new byte[0]), diaOv);
+    check(diaOv.get("Result") instanceof String
+        && !"OK".equals(diaOv.get("Result"))
+        && !"SUCCESS".equals(diaOv.get("Result")),
+        "distribute dia rejects fake ok");
+    Map<String, Object> siegeOv = new LinkedHashMap<>();
+    GuildExpeditionService.handlePacket(dao, 401, null,
+        new Packet(GuildExpeditionService.OP_GUILD_WITHDRAW_SIEGE, new byte[0]), siegeOv);
+    check(siegeOv.get("Result") instanceof String
+        && !"OK".equals(siegeOv.get("Result"))
+        && !"SUCCESS".equals(siegeOv.get("Result")),
+        "withdraw siege rejects fake ok");
+    Map<String, Object> authOv = new LinkedHashMap<>();
+    GuildExpeditionService.handlePacket(dao, 401, null,
+        new Packet(GuildExpeditionService.OP_GUILD_UPDATE_AUTH, new byte[0]), authOv);
+    check(Boolean.TRUE.equals(authOv.get("zenith.suppressUnresolvedReply"))
+        && !Integer.valueOf(0).equals(authOv.get("Result")),
+        "update auth suppresses fake success");
   }
 
   private static void testPartyMiniGameRealScoring(P12WaveStateDao dao) {
