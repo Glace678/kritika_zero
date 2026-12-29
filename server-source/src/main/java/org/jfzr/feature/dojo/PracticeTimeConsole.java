@@ -1,3 +1,7 @@
+// 【模块职责】独立本机匿名双席练习，真实60Hz持有者与可重开的回放。
+// 【上下游】控制台命令进入原练习队列；只返回实际帧、快照或已保存的本地幽灵。
+// 【线程模型与不变量】单工作线程推进房间；无人查看时暂停，不推进原版或线上记录。
+// 【复核】真实默认控制台与自有时间房界面，退出不关闭其他进程。
 package org.jfzr.feature.dojo;
 
 import java.io.BufferedReader;
@@ -25,14 +29,26 @@ public final class PracticeTimeConsole implements AutoCloseable {
     gallery = new PracticeGhostStore(dir);
     clock.setRemoveOnCancelPolicy(true);
     clock.setExecuteExistingDelayedTasksAfterShutdownPolicy(false);
-    clock
-        .submit(
-            () -> {
-              newRoom();
-              expected = System.nanoTime() + STEP;
-              clock.schedule(this::pulse, STEP, TimeUnit.NANOSECONDS);
-            })
-        .get();
+    try {
+      clock.submit(this::startRoomClock).get();
+    } catch (Exception failure) {
+      closeFailedStart(failure);
+      throw failure;
+    }
+  }
+
+  private void startRoomClock() {
+    newRoom();
+    expected = System.nanoTime() + STEP;
+    clock.schedule(this::pulse, STEP, TimeUnit.NANOSECONDS);
+  }
+
+  private void closeFailedStart(Exception failure) {
+    try {
+      close();
+    } catch (Exception closing) {
+      failure.addSuppressed(closing);
+    }
   }
 
   private void newRoom() {
@@ -166,19 +182,33 @@ public final class PracticeTimeConsole implements AutoCloseable {
         var in = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8))) {
       String line;
       while ((line = in.readLine()) != null) {
-        try {
-          System.out.println(AdminSupport.json(Map.of("ok", true, "value", svc.call(line))));
-        } catch (IllegalArgumentException | SQLException e) {
-          System.out.println(AdminSupport.json(Map.of("ok", false, "error", e.getMessage())));
-        }
+        respond(svc, line);
         System.out.flush();
       }
     }
   }
 
-  public void close() throws Exception {
+  private static void respond(PracticeTimeConsole service, String line) throws Exception {
+    try {
+      System.out.println(AdminSupport.json(Map.of("ok", true, "value", service.call(line))));
+    } catch (IllegalArgumentException | SQLException failure) {
+      System.out.println(AdminSupport.json(Map.of("ok", false, "error", failure.getMessage())));
+    }
+  }
+
+  public void close() throws SQLException {
     clock.shutdownNow();
-    clock.awaitTermination(2, TimeUnit.SECONDS);
-    gallery.close();
+    try (gallery) {
+      awaitClockStop();
+    }
+  }
+
+  private void awaitClockStop() {
+    try {
+      clock.awaitTermination(2, TimeUnit.SECONDS);
+    } catch (InterruptedException failure) {
+      Thread.currentThread().interrupt();
+      throw new IllegalStateException("Interrupted waiting for practice clock", failure);
+    }
   }
 }
