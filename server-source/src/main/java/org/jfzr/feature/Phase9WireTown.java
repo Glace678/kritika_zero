@@ -82,6 +82,7 @@ final class Phase9WireTown {
     } else {
       throw new IllegalArgumentException();
     }
+    Phase9Auction.requireEnabled();
     var market = new AuctionMarket(ctx.game);
     Integer fullListing = market.settleDisplayedListing(connection, request);
     if (fullListing != null) {
