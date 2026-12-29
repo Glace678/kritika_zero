@@ -302,7 +302,8 @@ public final class Phase9Auction {
           bidStatus, listingId);
     }
     EscrowedItemSpec spec = loadListingSpec(conn, listingId);
-    TradeModels.insertRestoredItem(conn, buyerId, spec);
+    EscrowedItemSpec resolved = resolveAuctionUid(conn, listingId, spec);
+    TradeModels.insertRestoredItem(conn, buyerId, resolved);
     exec(conn,
         "INSERT INTO auction_fee_ledger(listing_id,gross_price,fee_amount,net_proceeds,settled_at) VALUES(?,?,?,?,?)",
         listingId, listing.buyoutPrice(), fee, net, nowSec);
@@ -331,14 +332,33 @@ public final class Phase9Auction {
         "UPDATE auction_listings SET status='CANCELLED' WHERE listing_id=? AND status='ACTIVE' AND current_bidder_id=0",
         listingId) == 1);
     EscrowedItemSpec spec = loadListingSpec(conn, listingId);
+    EscrowedItemSpec resolved = resolveAuctionUid(conn, listingId, spec);
     try {
-      TradeModels.insertRestoredItem(conn, sellerId, spec);
+      TradeModels.insertRestoredItem(conn, sellerId, resolved);
     } catch (org.jfzr.data.dao.RewardInventory.Full bagFull) {
       MailService.deliverEscrowedItem(
           conn, sellerId, "auction:cancel:" + listingId, "拍卖取消退回",
-          "背包已满，已将取消挂牌的物品退回至邮件。", 0, 0L, 0L, AUCTION_SENDER, "AUCTION", spec);
+          "背包已满，已将取消挂牌的物品退回至邮件。", 0, 0L, 0L, AUCTION_SENDER, "AUCTION", resolved);
     }
     return loadListing(conn, listingId);
+  }
+
+  private static EscrowedItemSpec resolveAuctionUid(
+      Connection conn, long listingId, EscrowedItemSpec spec) throws SQLException {
+    EscrowedItemSpec resolved = TradeModels.reallocateUidIfColliding(conn, spec);
+    if (resolved.itemUid() != spec.itemUid()) {
+      int updated = exec(
+          conn,
+          "UPDATE auction_listings SET item_uid=? WHERE listing_id=?",
+          resolved.itemUid(), listingId);
+      if (updated != 1) {
+        throw new IllegalStateException("Failed to reallocate colliding auction UID: " + listingId);
+      }
+      log.warn(
+          "Reallocated colliding auction listing UID: listingId={} oldUid={} newUid={}",
+          listingId, spec.itemUid(), resolved.itemUid());
+    }
+    return resolved;
   }
 
   private record SingleOutcome(int returned, int won, long fee) {

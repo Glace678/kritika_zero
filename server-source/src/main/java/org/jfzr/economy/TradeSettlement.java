@@ -176,16 +176,16 @@ final class TradeSettlement {
     }
     EscrowedItemSpec leftover =
         remaining == spec.stackCount() ? spec : withStackCount(spec, remaining);
+    EscrowedItemSpec resolved =
+        TradeModels.resolveNonCollidingUid(conn, item.escrowId(), leftover);
     try {
-      EscrowedItemSpec resolved =
-          TradeModels.resolveNonCollidingUid(conn, item.escrowId(), leftover);
       TradeModels.insertRestoredItem(conn, item.ownerId(), resolved);
     } catch (RewardInventory.Full bagFull) {
       String sourceKey = "trade-refund:" + tradeId + ":" + item.escrowId();
       MailService.deliverEscrowedItem(
           conn, item.ownerId(), sourceKey, "交易取消退回",
           "背包已满，已将交易托管物品退回至系统邮件。", 0, 0L, 0L,
-          MailService.DEFAULT_SENDER, "SYSTEM", leftover);
+          MailService.DEFAULT_SENDER, "SYSTEM", resolved);
     }
   }
 

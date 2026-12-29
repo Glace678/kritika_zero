@@ -15,6 +15,7 @@ import java.sql.Types;
 final class EscrowMetadataSnapshot {
   private static final String TABLE_ENCHANTS = "economy_escrow_enchants";
   private static final String TABLE_PITY = "economy_escrow_pity";
+  private static final String[] SNAPSHOT_TABLES = {TABLE_ENCHANTS, TABLE_PITY};
   private static final String SRC_ENCHANTS = "character_item_enchants";
   private static final String SRC_SOLO_PITY = "solo_enhance_blessing";
   private static final String SRC_LEDGER_PITY = "economy_enhance_pity";
@@ -70,11 +71,35 @@ final class EscrowMetadataSnapshot {
     restorePity(connection, ownerId, newRowId, itemUid);
   }
 
+  static boolean hasSnapshot(Connection connection, long itemUid) throws SQLException {
+    for (String table : SNAPSHOT_TABLES) {
+      if (TradeModels.tableExists(connection, table)
+          && count(connection, "SELECT count(*) FROM " + table + " WHERE item_uid=?", itemUid)
+              != 0L) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  static void rekey(Connection connection, long oldUid, long newUid) throws SQLException {
+    if (oldUid == newUid) {
+      return;
+    }
+    if (hasSnapshot(connection, newUid)) {
+      throw new IllegalStateException("Escrow metadata snapshot already exists for UID: " + newUid);
+    }
+    for (String table : SNAPSHOT_TABLES) {
+      if (TradeModels.tableExists(connection, table)) {
+        EconomyTransaction.change(
+            connection, "UPDATE " + table + " SET item_uid=? WHERE item_uid=?", newUid, oldUid);
+      }
+    }
+  }
+
   private static void rejectExistingSnapshot(Connection connection, long itemUid)
       throws SQLException {
-    long enchants = count(connection, "SELECT count(*) FROM economy_escrow_enchants WHERE item_uid=?", itemUid);
-    long pity = count(connection, "SELECT count(*) FROM economy_escrow_pity WHERE item_uid=?", itemUid);
-    if (enchants != 0L || pity != 0L) {
+    if (hasSnapshot(connection, itemUid)) {
       throw new IllegalStateException("Escrow metadata snapshot already exists for UID: " + itemUid);
     }
   }

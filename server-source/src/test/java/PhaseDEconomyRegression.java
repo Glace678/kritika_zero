@@ -95,6 +95,7 @@ public final class PhaseDEconomyRegression {
       testFullBagPartialStackTradeRefund(db);
       testFullBagEquipmentRefundToMail(db);
       testRecoveryIsolatesSingleCorruptSession(db);
+      testCrossChannelUidCollisionSnapshotRekey();
     }
     testVanillaMailProtocolLoop();
     System.out.println("PASS PhaseDEconomyRegression checks=" + checks);
@@ -1635,5 +1636,201 @@ public final class PhaseDEconomyRegression {
     // Clean up corrupt test fixture rows.
     exec(db, "DELETE FROM trade_escrow_currency WHERE trade_id='" + bad.tradeId() + "'");
     exec(db, "DELETE FROM trade_sessions WHERE trade_id='" + bad.tradeId() + "'");
+  }
+
+  private static void testCrossChannelUidCollisionSnapshotRekey() throws Exception {
+    Path dir = Files.createTempDirectory("jfzr-uid-collision-rekey-");
+    try (Database db = new Database(dir.resolve("rekey.db").toString(), SoloBalance.VANILLA)) {
+      initSchema(db);
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        EnchantService.ensureSchema(conn);
+        MailService.ensureSchema(conn);
+        st.execute("CREATE TABLE IF NOT EXISTS solo_enhance_blessing("
+            + "instance_id INTEGER PRIMARY KEY REFERENCES character_inventory(id) ON DELETE CASCADE,"
+            + "character_id INTEGER NOT NULL, misses INTEGER NOT NULL CHECK(misses BETWEEN 0 AND 10))");
+        st.execute("CREATE TABLE IF NOT EXISTS economy_enhance_pity("
+            + "instance_id INTEGER PRIMARY KEY REFERENCES character_inventory(id) ON DELETE CASCADE,"
+            + "item_uid INTEGER NOT NULL UNIQUE, level INTEGER NOT NULL CHECK(level BETWEEN 0 AND 20),"
+            + "misses INTEGER NOT NULL CHECK(misses BETWEEN 0 AND 100)) STRICT");
+      }
+      Phase9Auction.installSchema(db);
+      TradeTransactionService.installSchema(db);
+
+      var trade = new TradeTransactionService(db, java.time.Clock.systemUTC(), 0L);
+      var mail = new MailService(db);
+
+      // 1. Trade commit with UID collision + cross-channel held UID avoidance.
+      long uid1 = 41001L;
+      int slot1 = seedEnchantedPityEquip(db, 1L, uid1);
+      var t1 = trade.beginOpenTrade(1L, 2L, "Bob");
+      trade.putItem(1L, t1.tradeId(), 0, slot1, 1, uid1);
+      injectCollidingThirdPartyItem(db, 3L, uid1, "CAROL_T1");
+      // Occupy the next 3 split UIDs in mail_attachments, auction_listings, and economy_escrow_pity
+      // to verify escrowHasHeldUid skips all three channels.
+      long seqBase = 0x5000000000000001L;
+      exec(db, "INSERT INTO track2_mail(id,owner,milestone,title,message,sent_at,gold,item,quantity) "
+          + "VALUES(9001,3,-9001,'hold','hold',1,0,'Equip_Blade_01',1)");
+      exec(db, "INSERT INTO mail_attachments(mail_id,item_uid,origin_uid,item_id,item_row_id,grade,"
+          + "durability,stack_count,enhance_level,option_choice,tab,origin_slot,state) "
+          + "VALUES(9001," + seqBase + "," + seqBase + ",'Equip_Blade_01',10,'RARE',100.0,1,0,NULL,0,0,'HELD')");
+      exec(db, "INSERT INTO auction_listings(listing_id,seller_id,item_uid,origin_uid,item_id,item_row_id,"
+          + "category,grade,durability,item_level,stack_count,enhance_level,option_choice,tab,origin_slot,"
+          + "buyout_price,start_bid,current_bid,current_bidder_id,fee_bps,created_at,expires_at,status) "
+          + "VALUES(9002,3," + (seqBase + 1L) + "," + (seqBase + 1L)
+          + ",'Equip_Blade_01',10,'010101','RARE',100.0,60,1,0,NULL,0,0,500,0,0,0,500,1000,99999,'ACTIVE')");
+      exec(db, "INSERT INTO economy_escrow_pity(item_uid,old_misses,ledger_level,ledger_misses) "
+          + "VALUES(" + (seqBase + 2L) + ",1,1,1)");
+      trade.firstConfirm(1L, t1.tradeId());
+      trade.secondConfirmAndSettle(2L, t1.tradeId());
+      long newUid1 = assertRekeyedEquipIntact(db, 2L, uid1, 3L, "CAROL_T1", "trade commit collision");
+      check(newUid1 == seqBase + 3L, "reallocation skipped held mail/auction/snapshot UIDs");
+      exec(db, "DELETE FROM economy_escrow_pity WHERE item_uid=" + (seqBase + 2L));
+      exec(db, "DELETE FROM auction_listings WHERE listing_id=9002");
+      exec(db, "DELETE FROM mail_attachments WHERE mail_id=9001");
+      exec(db, "DELETE FROM track2_mail WHERE id=9001");
+
+      // 2. Trade cancel full-bag mail fallback with UID collision, then mail claim.
+      long uid2 = 41002L;
+      int slot2 = seedEnchantedPityEquip(db, 1L, uid2);
+      var t2 = trade.beginOpenTrade(1L, 2L, "Bob");
+      trade.putItem(1L, t2.tradeId(), 0, slot2, 1, uid2);
+      injectCollidingThirdPartyItem(db, 3L, uid2, "CAROL_T2");
+      fillEquipTab(db, 1L, 8100);
+      trade.cancelTrade(1L, t2.tradeId());
+      check(scalar(db, "SELECT count(*) FROM economy_escrow_enchants WHERE item_uid=" + uid2) == 0L
+          && scalar(db, "SELECT count(*) FROM economy_escrow_pity WHERE item_uid=" + uid2) == 0L,
+          "trade full-bag mail fallback rekeyed old snapshot immediately");
+      var refundInbox = mail.listDetailed(1L);
+      check(refundInbox.size() == 1 && refundInbox.getFirst().attachments().size() == 1,
+          "trade full-bag fallback delivered mail");
+      long mailUid2 = refundInbox.getFirst().attachments().getFirst().itemUid();
+      check(mailUid2 != uid2, "trade full-bag mail carries reallocated non-colliding UID");
+      exec(db, "DELETE FROM character_inventory WHERE character_id=1 AND tab=0 AND item_serial>=8100");
+      mail.claimDetailed(1L, refundInbox.getFirst().message().id());
+      mail.remove(1L, refundInbox.getFirst().message().id());
+      long newUid2 = assertRekeyedEquipIntact(db, 1L, uid2, 3L, "CAROL_T2", "trade full-bag mail claim");
+      check(newUid2 == mailUid2, "trade full-bag mail claimed with rekeyed UID");
+
+      // 3. Ordinary mail claim with UID collision.
+      long uid3 = 41003L;
+      int slot3 = seedEnchantedPityEquip(db, 1L, uid3);
+      var sent = mail.sendMail(1L, "Bob", "CollideMail", "enchanted+pity", 0L, 0L, 0L,
+          List.of(new AttachmentSpec(0, slot3, 1)));
+      injectCollidingThirdPartyItem(db, 3L, uid3, "CAROL_M3");
+      mail.claimDetailed(2L, sent.mailId());
+      mail.remove(2L, sent.mailId());
+      assertRekeyedEquipIntact(db, 2L, uid3, 3L, "CAROL_M3", "ordinary mail claim collision");
+
+      // 4. Auction buyout with UID collision.
+      long uid4 = 41004L;
+      int slot4 = seedEnchantedPityEquip(db, 1L, uid4);
+      var buyListing = Phase9Auction.listItem(db, 1L, 0, slot4, 1, 500L, 0L, 1, 3000L);
+      injectCollidingThirdPartyItem(db, 3L, uid4, "CAROL_A4");
+      Phase9Auction.buyout(db, 2L, buyListing.listingId(), 3010L);
+      long newUid4 = assertRekeyedEquipIntact(db, 2L, uid4, 3L, "CAROL_A4", "auction buyout collision");
+      check(scalar(db, "SELECT item_uid FROM auction_listings WHERE listing_id=" + buyListing.listingId()) == newUid4,
+          "auction_listings.item_uid updated on buyout collision");
+
+      // 5a. Auction cancel direct restore with UID collision.
+      long uid5 = 41005L;
+      int slot5 = seedEnchantedPityEquip(db, 1L, uid5);
+      var cancelDirect = Phase9Auction.listItem(db, 1L, 0, slot5, 1, 500L, 0L, 1, 3020L);
+      injectCollidingThirdPartyItem(db, 3L, uid5, "CAROL_A5");
+      Phase9Auction.cancelListing(db, 1L, cancelDirect.listingId(), 3030L);
+      long newUid5 = assertRekeyedEquipIntact(db, 1L, uid5, 3L, "CAROL_A5", "auction cancel direct collision");
+      check(scalar(db, "SELECT item_uid FROM auction_listings WHERE listing_id=" + cancelDirect.listingId()) == newUid5,
+          "auction_listings.item_uid updated on cancel collision");
+
+      // 5b. Auction cancel full-bag mail fallback with UID collision, then claim.
+      long uid6 = 41006L;
+      int slot6 = seedEnchantedPityEquip(db, 1L, uid6);
+      var cancelFull = Phase9Auction.listItem(db, 1L, 0, slot6, 1, 500L, 0L, 1, 3040L);
+      injectCollidingThirdPartyItem(db, 3L, uid6, "CAROL_A6");
+      fillEquipTab(db, 1L, 8200);
+      Phase9Auction.cancelListing(db, 1L, cancelFull.listingId(), 3050L);
+      check(scalar(db, "SELECT count(*) FROM economy_escrow_enchants WHERE item_uid=" + uid6) == 0L
+          && scalar(db, "SELECT count(*) FROM economy_escrow_pity WHERE item_uid=" + uid6) == 0L,
+          "auction cancel full-bag fallback rekeyed old snapshot immediately");
+      var auctionInbox = mail.listDetailed(1L);
+      check(auctionInbox.size() == 1 && auctionInbox.getFirst().attachments().size() == 1,
+          "auction cancel full-bag fallback delivered mail");
+      long mailUid6 = auctionInbox.getFirst().attachments().getFirst().itemUid();
+      check(mailUid6 != uid6, "auction cancel full-bag mail carries reallocated UID");
+      exec(db, "DELETE FROM character_inventory WHERE character_id=1 AND tab=0 AND item_serial>=8200");
+      mail.claimDetailed(1L, auctionInbox.getFirst().message().id());
+      mail.remove(1L, auctionInbox.getFirst().message().id());
+      long newUid6 = assertRekeyedEquipIntact(db, 1L, uid6, 3L, "CAROL_A6", "auction cancel full-bag mail claim");
+      check(newUid6 == mailUid6, "auction cancel full-bag mail claimed with rekeyed UID");
+    }
+  }
+
+  private static int seedEnchantedPityEquip(Database db, long ownerId, long uid) throws Exception {
+    int slot = freeEquipSlot(db, ownerId);
+    exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+        + "item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level,option_choice) "
+        + "VALUES(" + ownerId + "," + (400 + slot) + "," + slot + "," + uid
+        + ",0,'Equip_Blade_01',10,'RARE',91.0,1,0,0,9,'REKEY_OPT_" + uid + "')");
+    long invId = scalar(db, "SELECT id FROM character_inventory WHERE character_id=" + ownerId
+        + " AND item_serial=" + uid + " AND item_serial_hi=0");
+    exec(db, "INSERT INTO character_item_enchants(character_id,inventory_id,slot_index,enchant_id,"
+        + "scroll_item_id,grade,stat_key,increase_type,stat_value,relative_rate,market_product_id,applied_at) "
+        + "VALUES(" + ownerId + "," + invId + ",0,'ENCH_" + uid + "','SCROLL_" + uid
+        + "','RARE','ATK','PLUS',55.5,0.25,88,1700000999)");
+    exec(db, "INSERT INTO solo_enhance_blessing(instance_id,character_id,misses) VALUES("
+        + invId + "," + ownerId + ",6)");
+    exec(db, "INSERT INTO economy_enhance_pity(instance_id,item_uid,level,misses) VALUES("
+        + invId + "," + uid + ",9,6)");
+    return slot;
+  }
+
+  private static void injectCollidingThirdPartyItem(
+      Database db, long thirdPartyId, long uid, String marker) throws Exception {
+    int slot = freeEquipSlot(db, thirdPartyId);
+    exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+        + "item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level,option_choice) "
+        + "VALUES(" + thirdPartyId + "," + (500 + slot) + "," + slot + "," + uid
+        + ",0,'Equip_Blade_01',10,'RARE',100.0,1,0,0,2,'" + marker + "')");
+  }
+
+  private static void fillEquipTab(Database db, long ownerId, int serialBase) throws Exception {
+    for (int slot = 0; slot < 32; slot++) {
+      if (scalar(db, "SELECT count(*) FROM character_inventory WHERE character_id=" + ownerId
+          + " AND tab=0 AND equipped=0 AND slot_index=" + slot) == 0L) {
+        exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+            + "item_id,item_row_id,grade,durability,stack_count,equipped,tab) "
+            + "VALUES(" + ownerId + "," + (serialBase + slot) + "," + slot + "," + (serialBase + slot)
+            + ",0,'Equip_Blade_01',10,'RARE',100.0,1,0,0)");
+      }
+    }
+  }
+
+  private static long assertRekeyedEquipIntact(
+      Database db, long targetOwner, long oldUid, long thirdPartyOwner, String thirdPartyMarker, String phase)
+      throws Exception {
+    long invId = scalar(db, "SELECT id FROM character_inventory WHERE character_id=" + targetOwner
+        + " AND option_choice='REKEY_OPT_" + oldUid + "'");
+    check(invId > 0L, phase + ": target received restored item");
+    long newUid = scalar(db,
+        "SELECT ((COALESCE(item_serial_hi,0)<<32)|(item_serial&4294967295)) FROM character_inventory WHERE id=" + invId);
+    check(newUid != oldUid && (newUid >>> 32) == 0x50000000L, phase + ": item reallocated to non-colliding high-segment UID");
+    check(scalar(db, "SELECT count(*) FROM character_item_enchants WHERE inventory_id=" + invId
+        + " AND character_id=" + targetOwner + " AND enchant_id='ENCH_" + oldUid + "'"
+        + " AND scroll_item_id='SCROLL_" + oldUid + "' AND stat_value=55.5 AND relative_rate=0.25") == 1L,
+        phase + ": enchant preserved 100%");
+    check(scalar(db, "SELECT count(*) FROM solo_enhance_blessing WHERE instance_id=" + invId
+        + " AND character_id=" + targetOwner + " AND misses=6") == 1L,
+        phase + ": solo_enhance_blessing preserved 100%");
+    check(scalar(db, "SELECT count(*) FROM economy_enhance_pity WHERE instance_id=" + invId
+        + " AND item_uid=" + newUid + " AND level=9 AND misses=6") == 1L,
+        phase + ": economy_enhance_pity preserved with rekeyed UID");
+    check(scalar(db, "SELECT count(*) FROM economy_escrow_enchants WHERE item_uid IN (" + oldUid + "," + newUid + ")") == 0L,
+        phase + ": zero residual enchant snapshots");
+    check(scalar(db, "SELECT count(*) FROM economy_escrow_pity WHERE item_uid IN (" + oldUid + "," + newUid + ")") == 0L,
+        phase + ": zero residual pity snapshots");
+    check(scalar(db, "SELECT count(*) FROM character_inventory WHERE character_id=" + thirdPartyOwner
+        + " AND item_serial=" + oldUid + " AND item_serial_hi=0 AND enhance_level=2"
+        + " AND option_choice='" + thirdPartyMarker + "'") == 1L,
+        phase + ": third-party colliding item untouched");
+    return newUid;
   }
 }

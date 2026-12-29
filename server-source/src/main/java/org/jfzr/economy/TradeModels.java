@@ -231,8 +231,8 @@ public final class TradeModels {
     }
   }
 
-  public static EscrowedItemSpec resolveNonCollidingUid(
-      Connection connection, long escrowId, EscrowedItemSpec spec) throws SQLException {
+  public static EscrowedItemSpec reallocateUidIfColliding(
+      Connection connection, EscrowedItemSpec spec) throws SQLException {
     if (!inventoryHasUid(connection, spec.itemUid())) {
       return spec;
     }
@@ -240,25 +240,57 @@ public final class TradeModels {
     do {
       nextUid = allocateSplitUid(connection);
     } while (inventoryHasUid(connection, nextUid) || escrowHasHeldUid(connection, nextUid));
-    int updated =
-        EconomyTransaction.change(
-            connection,
-            "UPDATE trade_escrow_items SET item_uid=? WHERE escrow_id=? AND state='HELD'",
-            nextUid, escrowId);
-    if (updated != 1) {
-      throw new IllegalStateException("Failed to reallocate colliding escrow UID: " + escrowId);
-    }
-    log.warn(
-        "Reallocated colliding trade escrow UID: escrowId={} oldUid={} newUid={}",
-        escrowId, spec.itemUid(), nextUid);
+    EscrowMetadataSnapshot.rekey(connection, spec.itemUid(), nextUid);
     return new EscrowedItemSpec(
         nextUid, spec.originUid(), spec.itemId(), spec.itemRowId(), spec.grade(),
         spec.durability(), spec.stackCount(), spec.enhanceLevel(), spec.optionChoice(),
         spec.tab(), spec.originSlot());
   }
 
+  public static EscrowedItemSpec resolveNonCollidingUid(
+      Connection connection, long escrowId, EscrowedItemSpec spec) throws SQLException {
+    EscrowedItemSpec resolved = reallocateUidIfColliding(connection, spec);
+    if (resolved.itemUid() == spec.itemUid()) {
+      return resolved;
+    }
+    int updated =
+        EconomyTransaction.change(
+            connection,
+            "UPDATE trade_escrow_items SET item_uid=? WHERE escrow_id=? AND state='HELD'",
+            resolved.itemUid(), escrowId);
+    if (updated != 1) {
+      throw new IllegalStateException("Failed to reallocate colliding escrow UID: " + escrowId);
+    }
+    log.warn(
+        "Reallocated colliding trade escrow UID: escrowId={} oldUid={} newUid={}",
+        escrowId, spec.itemUid(), resolved.itemUid());
+    return resolved;
+  }
+
   private static boolean escrowHasHeldUid(Connection connection, long uid) throws SQLException {
-    String sql = "SELECT 1 FROM trade_escrow_items WHERE item_uid=? AND state='HELD' LIMIT 1";
+    return queryUidExists(
+            connection,
+            "trade_escrow_items",
+            "SELECT 1 FROM trade_escrow_items WHERE item_uid=? AND state='HELD' LIMIT 1",
+            uid)
+        || queryUidExists(
+            connection,
+            "mail_attachments",
+            "SELECT 1 FROM mail_attachments WHERE item_uid=? AND state='HELD' LIMIT 1",
+            uid)
+        || queryUidExists(
+            connection,
+            "auction_listings",
+            "SELECT 1 FROM auction_listings WHERE item_uid=? AND status='ACTIVE' LIMIT 1",
+            uid)
+        || EscrowMetadataSnapshot.hasSnapshot(connection, uid);
+  }
+
+  private static boolean queryUidExists(
+      Connection connection, String table, String sql, long uid) throws SQLException {
+    if (!tableExists(connection, table)) {
+      return false;
+    }
     try (PreparedStatement stmt = connection.prepareStatement(sql)) {
       stmt.setLong(1, uid);
       try (ResultSet rows = stmt.executeQuery()) {
