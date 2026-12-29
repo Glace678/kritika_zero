@@ -18,6 +18,11 @@ final class StageRuleSourceRace {
   private StageRuleSourceRace() {}
 
   public static void main(String[] args) throws Exception {
+    if (args.length == 3 && "--ordinary-static-row-receipt".equals(args[0])) {
+      ordinaryRowReceipt(Path.of(args[1]), args[2]);
+      System.out.println("ordinary stage static rule receipts rollback and exact retry: " + args[2]);
+      return;
+    }
     if (args.length == 3 && "--ignored-import-receipt".equals(args[0])) {
       ignoredReceipt(Path.of(args[1]), args[2]);
       System.out.println("durable stage rules and stamp on " + args[2] + ": rollback, repair, replay");
@@ -94,6 +99,82 @@ final class StageRuleSourceRace {
       expect(reread == 0, "replay imported again");
       connection.commit();
     }
+  }
+
+  private static void ordinaryRowReceipt(Path folder, String fault) throws Exception {
+    Path resources = folder.resolve("resource");
+    Path root = Files.createDirectories(resources.resolve("Common/Database"));
+    Files.writeString(root.resolve("Z.xml"), stageRules(false));
+    Files.writeString(root.resolve("GeneralInfo.xml"), """
+        <root><DefaultLicenses><item><StageId value='S'/><Difficulty value='NORMAL'/>
+        </item></DefaultLicenses></root>
+        """);
+    Files.writeString(root.resolve("Quest.xml"), """
+        <root><item type='Fixture::Quest'><Id value='Q'/><AcceptReward>
+        <LicensesToGive><item type='pair'><key value='S'/><value value='NORMAL'/></item>
+        </LicensesToGive></AcceptReward></item></root>
+        """);
+    try (var db = new Database(folder.resolve("ordinary-static.sqlite").toString());
+        var connection = db.open();
+        var statement = connection.createStatement()) {
+      schema(connection);
+      statement.execute("INSERT INTO Quest VALUES(1,'Q','Quest.xml')");
+      statement.execute("CREATE TRIGGER fixture_static " + ordinaryFault(fault));
+      expectOrdinaryWriteFailure(db, resources, fault);
+      expect(value(connection, "SELECT COUNT(*) FROM gameplay_import_state").equals("0"),
+          "import marker escaped rollback");
+      expect(value(connection, "SELECT COUNT(*) FROM stage_difficulty_rule").equals("1"),
+          "partial new stage rules escaped rollback");
+      expect(value(connection, "SELECT COUNT(*) FROM quest_stage_license_reward").equals("0"),
+          "partial quest rule escaped rollback");
+      expect(value(connection, "SELECT COUNT(*) FROM stage_default_license").equals("0"),
+          "partial default rule escaped rollback");
+      statement.execute("DROP TRIGGER fixture_static");
+      StageLicenseRulesImporter.apply(db, resources.toString());
+      StageLicenseRulesImporter.apply(db, resources.toString());
+      verifyOrdinaryRows(connection);
+    }
+  }
+
+  private static String ordinaryFault(String fault) {
+    return switch (fault) {
+      case "difficulty-ignored" -> "BEFORE INSERT ON stage_difficulty_rule "
+          + "WHEN NEW.difficulty='NORMAL' BEGIN SELECT RAISE(IGNORE); END";
+      case "difficulty-rewritten" -> "AFTER INSERT ON stage_difficulty_rule "
+          + "WHEN NEW.difficulty='NORMAL' BEGIN UPDATE stage_difficulty_rule SET rule_value='bad' "
+          + "WHERE stage_id=NEW.stage_id AND difficulty=NEW.difficulty; END";
+      case "quest-ignored" -> "BEFORE INSERT ON quest_stage_license_reward "
+          + "BEGIN SELECT RAISE(IGNORE); END";
+      case "default-ignored" -> "BEFORE INSERT ON stage_default_license "
+          + "BEGIN SELECT RAISE(IGNORE); END";
+      case "stamp-rewritten" -> "AFTER INSERT ON gameplay_import_state WHEN NEW.source LIKE '%:Z.xml' "
+          + "BEGIN UPDATE gameplay_import_state SET stamp='bad' WHERE source=NEW.source; END";
+      default -> throw new IllegalArgumentException(fault);
+    };
+  }
+
+  private static void expectOrdinaryWriteFailure(Database db, Path resources, String fault) {
+    try {
+      StageLicenseRulesImporter.apply(db, resources.toString());
+      throw new AssertionError("Incomplete ordinary static row reported success: " + fault);
+    } catch (IllegalStateException failure) {
+      expect(failure.getCause() instanceof java.sql.SQLException, "wrong primary cause");
+    }
+  }
+
+  private static void verifyOrdinaryRows(Connection connection) throws Exception {
+    expect(value(connection, "SELECT COUNT(*) FROM gameplay_import_state").equals("3"),
+        "source receipt count");
+    expect(value(connection, "SELECT rule_value FROM stage_difficulty_rule WHERE difficulty='NORMAL'")
+        .equals("ordinary"), "ordinary difficulty was not persisted exactly");
+    expect(value(connection, "SELECT rule_value FROM stage_difficulty_rule WHERE difficulty='HARD'")
+        .equals("CUSTOM"), "administrator rule overwritten");
+    expect(value(connection, "SELECT COUNT(*) FROM quest_stage_license_reward WHERE "
+        + "quest_id='Q' AND event='ACCEPT' AND stage_id='S' AND difficulty='NORMAL'").equals("1"),
+        "quest row missing or duplicated");
+    expect(value(connection, "SELECT COUNT(*) FROM stage_default_license WHERE "
+        + "class_code='' AND stage_id='S' AND difficulty='NORMAL'").equals("1"),
+        "default row missing or duplicated");
   }
 
   private static String stageRules(boolean easy) {

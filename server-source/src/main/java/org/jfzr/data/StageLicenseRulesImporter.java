@@ -99,7 +99,9 @@ public final class StageLicenseRulesImporter {
         + "ON CONFLICT(source) DO UPDATE SET stamp=excluded.stamp";
     int changed = 0;
     var importer = new StampReader();
-    try (var update = connection.prepareStatement(sql)) {
+    try (var update = connection.prepareStatement(sql);
+        var verify = connection.prepareStatement(
+            "SELECT stamp FROM gameplay_import_state WHERE source=?")) {
       for (Input input : inputs) {
         String key = IMPORT_VERSION + ":" + input.owner().relative;
         if (input.stamp().equals(prior.get(key))) {
@@ -109,13 +111,21 @@ public final class StageLicenseRulesImporter {
         String imported = importer.importFile(connection, input);
         update.setString(1, key);
         update.setString(2, imported);
-        if (update.executeUpdate() != 1) {
+        if (update.executeUpdate() != 1 || !receiptMatches(verify, key, imported)) {
           throw new java.sql.SQLException("No import receipt stored for " + input.owner().relative);
         }
         changed++;
       }
     }
     return changed;
+  }
+
+  private static boolean receiptMatches(java.sql.PreparedStatement query, String key, String stamp)
+      throws java.sql.SQLException {
+    query.setString(1, key);
+    try (var row = query.executeQuery()) {
+      return row.next() && stamp.equals(row.getString(1));
+    }
   }
 
   // Resolve every declared input through the same boundary before reading it. Only the

@@ -1069,7 +1069,38 @@ public class RecoveryRegression {
     System.out.println("PASS actor defaults exact snapshot and rollback: " + fault);
   }
 
+  private static void missingClassDefaultsTable(Path directory) throws Exception {
+    Path root = Files.createDirectories(directory.resolve("Common/Database"));
+    Files.writeString(root.resolve("Actor.xml"), """
+        <db><item type="Apple::Sdb::ClassInfo"><Id value="Fighter"/>
+        <DefaultStatus type="associative_array">
+          <item type="pair"><key value="Hp"/><value value="25"/></item>
+          <item type="pair"><key value="SkillRate"/><value value="1.0"/></item>
+        </DefaultStatus></item></db>
+        """);
+    try (var db = new org.jfzr.data.Database(directory.resolve("actor-recovery.sqlite").toString())) {
+      installActorDefaultsFixture(db, directory);
+      org.jfzr.data.ClassActorStatusMigration.apply(db, directory.toString());
+      try (var connection = db.open(); var statement = connection.createStatement()) {
+        statement.execute("DROP TABLE class_actor_status_default");
+      }
+      org.jfzr.data.ClassActorStatusMigration.apply(db, directory.toString());
+      org.jfzr.data.ClassActorStatusMigration.apply(db, directory.toString());
+      if (ledgerValue(db, "SELECT count(*) FROM class_actor_status_default") != 2
+          || ledgerValue(db, "SELECT count(*) FROM class_actor_status_default WHERE "
+              + "status_key='Hp' AND value='25' AND status_type='Int'") != 1
+          || ledgerValue(db, "SELECT count(*) FROM class_actor_status_source") != 1) {
+        throw new AssertionError("Marked but absent actor defaults table was not restored");
+      }
+      System.out.println("PASS missing class defaults table restored from exact authored sources");
+    }
+  }
+
   public static void main(String[] args) throws Exception {
+    if (args[0].equals("--actor-default-missing-table")) {
+      missingClassDefaultsTable(Path.of(args[1]));
+      return;
+    }
     if (args[0].equals("--actor-default-write-receipts")) {
       actorDefaultsFault(Path.of(args[1]), args[2]);
       return;

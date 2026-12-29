@@ -46,6 +46,7 @@ public final class ClassActorStatusMigration {
   }
 
   private static void ensureTables(Connection connection) throws SQLException {
+    boolean hadDefaults = defaultTableExists(connection);
     try (var statement = connection.createStatement()) {
       statement.execute("""
           CREATE TABLE IF NOT EXISTS class_actor_status_default(
@@ -57,6 +58,19 @@ public final class ClassActorStatusMigration {
             source_file TEXT PRIMARY KEY,sha256 TEXT NOT NULL,
             imported_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)
           """);
+      if (!hadDefaults) {
+        statement.executeUpdate("DELETE FROM class_actor_status_source");
+      }
+    }
+  }
+
+  private static boolean defaultTableExists(Connection connection) throws SQLException {
+    try (var statement = connection.createStatement();
+        var row = statement.executeQuery("""
+            SELECT 1 FROM sqlite_schema WHERE type='table'
+            AND name='class_actor_status_default' COLLATE NOCASE
+            """)) {
+      return row.next();
     }
   }
 
@@ -64,7 +78,10 @@ public final class ClassActorStatusMigration {
     var paths = new ArrayList<String>();
     try (var statement = connection.createStatement();
         var rows = statement.executeQuery("""
-            SELECT DISTINCT src_file FROM ClassInfo WHERE src_file IS NOT NULL ORDER BY src_file
+            SELECT DISTINCT c.src_file FROM ClassInfo c
+            WHERE c.src_file IS NOT NULL AND NOT EXISTS (
+              SELECT 1 FROM class_actor_status_source s WHERE s.source_file=c.src_file)
+            ORDER BY c.src_file
             """)) {
       while (rows.next()) {
         paths.add(rows.getString(1));
@@ -75,9 +92,6 @@ public final class ClassActorStatusMigration {
 
   private static void importActorSource(Connection connection, Path resource, String source)
       throws Exception {
-    if (sourceDigest(connection, source) != null) {
-      return;
-    }
     Path localPath = resource.resolve(source).normalize();
     if (!localPath.startsWith(resource)) {
       throw new IllegalArgumentException("Invalid class source path");
