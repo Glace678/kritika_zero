@@ -124,7 +124,7 @@ public final class BuyBackService {
           if (linked != null) {
             return snapshot.capture(connection, linked);
           }
-          var journal = trackedPartial(connection, owner, vendor, ticket, sale);
+          var journal = trackedSale(connection, owner, vendor, ticket, sale);
           checkLimits(connection, owner, ticket, sale.count());
           int slot = selectDestinationSlot(connection, owner, sale.tab(), sale.preferred());
           long wallet = EconomyTransaction.gold(connection, owner, -sale.price());
@@ -138,13 +138,12 @@ public final class BuyBackService {
         });
   }
 
-  private TownStackSaleJournal.Repurchase trackedPartial(
+  private TownStackSaleJournal.Repurchase trackedSale(
       Connection connection, long owner, String vendor, long ticket, Sale sale) throws SQLException {
-    if (sale.full()) {
-      return null;
-    }
     long parent = (sale.serialHi() << 32) | (sale.serialLo() & 0xffffffffL);
-    var lot = new TownStackSaleJournal.Lot(owner, vendor, ticket, parent, sale.item(), sale.count(), sale.price());
+    var lot =
+        new TownStackSaleJournal.Lot(
+            owner, vendor, ticket, parent, sale.item(), sale.count(), sale.price(), sale.full());
     return TownStackSaleJournal.tracked(connection, db, lot);
   }
 
