@@ -185,7 +185,8 @@ public final class ZenithGuildStageRegression {
           "CREATE TABLE guild_member(character_id INTEGER PRIMARY KEY,guild_id INTEGER,grade,title,"
               + "memo,joined_at,contribution,coin)",
           "CREATE TABLE guild_application(guild_id INTEGER,character_id INTEGER)",
-          "CREATE TABLE guild_invitation(guild_id INTEGER,character_id INTEGER)",
+          "CREATE TABLE guild_invitation(guild_id INTEGER,character_id INTEGER,inviter_id INTEGER,"
+              + "created_at INTEGER,PRIMARY KEY(guild_id,character_id))",
           "CREATE TABLE game_character(id INTEGER PRIMARY KEY,name,level,class_id)",
           "CREATE TABLE ClassInfo(ClassType INTEGER,Id TEXT)",
           "CREATE TABLE character_protocol_identity(character_id INTEGER,player_serial INTEGER)",
@@ -196,7 +197,7 @@ public final class ZenithGuildStageRegression {
           "INSERT INTO guild_member VALUES(10,1,'MASTER','','',0,0,0),(11,1,'NORMAL','','',0,0,0),"
               + "(20,2,'MASTER','','',0,0,0),(40,1,'NORMAL','','',0,0,0)",
           "INSERT INTO guild_application VALUES(1,12),(2,22)",
-          "INSERT INTO guild_invitation VALUES(1,13),(2,23)",
+          "INSERT INTO guild_invitation VALUES(1,13,10,0),(2,23,20,0)",
           "INSERT INTO game_character VALUES(10,'Owner',99,1),(11,'Member',99,1),(20,'Other',99,1)",
           "INSERT INTO guild_rule VALUES('novice_leave_level','20'),('novice_join_level','1')")) {
         statement.execute(sql);
@@ -289,7 +290,7 @@ public final class ZenithGuildStageRegression {
 
   private static void approvalWrite(org.jfzr.data.Database db, org.jfzr.data.dao.GuildDao store,
       String mode) throws Exception {
-    commandSql(db, "INSERT INTO guild_invitation VALUES(1,12)");
+    commandSql(db, "INSERT INTO guild_invitation VALUES(1,12,10,0)");
     String trigger = approvalTrigger(mode);
     commandSql(db, trigger);
     boolean accepted = !mode.startsWith("reject-");
@@ -342,6 +343,131 @@ public final class ZenithGuildStageRegression {
     System.out.println("PASS ordinary novice join, repeat, exit and no reenrollment");
   }
 
+  private static int invitationCount(org.jfzr.data.Database db, long guildId, long characterId)
+      throws Exception {
+    try (var connection = db.open();
+        var query = connection.prepareStatement(
+            "SELECT count(*) FROM guild_invitation WHERE guild_id=? AND character_id=?")) {
+      query.setLong(1, guildId);
+      query.setLong(2, characterId);
+      try (var rows = query.executeQuery()) {
+        require(rows.next(), "missing invitation count");
+        return rows.getInt(1);
+      }
+    }
+  }
+
+  private static void verifyDemotionRevocation(org.jfzr.data.Database db,
+      org.jfzr.data.dao.GuildDao store) throws Exception {
+    require(store.edit(10, "Practice", "Member", "grade", "MANAGER", "Officer").changed(),
+        "promote manager");
+    require(store.invite(11, "Practice", "Member", "InviteeA").changed(), "manager invite");
+    require(invitationCount(db, 1, 31) == 1, "pending manager invitation missing");
+
+    require(store.edit(10, "Practice", "Member", "grade", "NORMAL", "").changed(),
+        "demote manager");
+    require(invitationCount(db, 1, 31) == 0, "demotion must clear manager invitation");
+    var rejected = store.acceptInvite(31, "Practice", 1, "Member", 11, "InviteeA", true);
+    require(rejected.result() == 5 && !rejected.changed() && store.current(31) == null,
+        "demoted manager invite must be rejected");
+
+    require(store.edit(10, "Practice", "Member", "grade", "MANAGER", "Officer").changed(),
+        "re-promote manager");
+    var stillRejected = store.acceptInvite(31, "Practice", 1, "Member", 11, "InviteeA", true);
+    require(stillRejected.result() == 5 && !stillRejected.changed() && store.current(31) == null,
+        "re-promoted manager old invite must not resurrect");
+  }
+
+  private static void verifyKickAndLeaveRevocation(org.jfzr.data.Database db,
+      org.jfzr.data.dao.GuildDao store) throws Exception {
+    require(store.edit(10, "Practice", "ManagerB", "grade", "MANAGER", "OfficerB").changed(),
+        "promote manager B");
+    require(store.invite(11, "Practice", "Member", "InviteeB").changed(), "manager A invite");
+    require(store.invite(14, "Practice", "ManagerB", "InviteeC").changed(), "manager B invite");
+    require(store.invite(10, "Practice", "Owner", "InviteeD").changed(), "master invite");
+    require(store.invite(20, "Other", "Other", "InviteeE").changed(), "other guild invite");
+
+    require(store.kick(10, "Practice", "Member").changed(), "kick manager A");
+    require(invitationCount(db, 1, 32) == 0, "kick must clear kicked manager invitation");
+    require(invitationCount(db, 1, 33) == 1 && invitationCount(db, 1, 34) == 1
+        && invitationCount(db, 2, 35) == 1, "kick must preserve other invitations");
+    var kickedAccept = store.acceptInvite(32, "Practice", 1, "Member", 11, "InviteeB", true);
+    require(kickedAccept.result() == 5 && !kickedAccept.changed() && store.current(32) == null,
+        "kicked manager invite must be rejected");
+
+    require(store.leave(14, "Practice").changed(), "leave manager B");
+    require(invitationCount(db, 1, 33) == 0, "leave must clear leaving manager invitation");
+    require(invitationCount(db, 1, 34) == 1 && invitationCount(db, 2, 35) == 1,
+        "leave must preserve other invitations");
+    var leftAccept = store.acceptInvite(33, "Practice", 1, "ManagerB", 14, "InviteeC", true);
+    require(leftAccept.result() == 5 && !leftAccept.changed() && store.current(33) == null,
+        "left manager invite must be rejected");
+  }
+
+  private static void verifyDelegateRevocation(org.jfzr.data.Database db,
+      org.jfzr.data.dao.GuildDao store) throws Exception {
+    require(store.edit(10, "Practice", "Successor", "grade", "MANAGER", "Deputy").changed(),
+        "promote successor");
+    require(store.invite(15, "Practice", "Successor", "InviteeF").changed(), "successor invite");
+    require(invitationCount(db, 1, 34) == 1 && invitationCount(db, 1, 36) == 1,
+        "master and successor invitations present");
+
+    require(store.delegate(10, "Practice", "Owner", "Successor").changed(), "delegate master");
+    require(invitationCount(db, 1, 34) == 0, "delegate must clear former master invitation");
+    var oldMasterAccept = store.acceptInvite(34, "Practice", 1, "Owner", 10, "InviteeD", true);
+    require(oldMasterAccept.result() == 5 && !oldMasterAccept.changed() && store.current(34) == null,
+        "former master invite must be rejected");
+
+    require(invitationCount(db, 1, 36) == 1, "new master invitation must survive delegation");
+    var newMasterAccept = store.acceptInvite(36, "Practice", 1, "Successor", 15, "InviteeF", true);
+    require(newMasterAccept.result() == 0 && newMasterAccept.changed()
+        && store.current(36) != null && store.current(36).oid() == 1,
+        "new master invitation must remain acceptable");
+  }
+
+  private static void verifyLegacyAndNormalInvites(org.jfzr.data.Database db,
+      org.jfzr.data.dao.GuildDao store) throws Exception {
+    commandSql(db, "INSERT INTO guild_invitation VALUES(1,37,10,0),(1,38,14,0),(1,39,999,0)");
+    var staleAccept = store.acceptInvite(37, "Practice", 1, "Owner", 10, "InviteeG", true);
+    require(staleAccept.result() == 5 && !staleAccept.changed() && store.current(37) == null
+        && invitationCount(db, 1, 37) == 0, "stale NORMAL inviter accept must reject and delete");
+
+    var staleReject = store.acceptInvite(38, "Practice", 1, "ManagerB", 14, "InviteeH", false);
+    require(staleReject.result() == 5 && !staleReject.changed() && store.current(38) == null
+        && invitationCount(db, 1, 38) == 0, "stale non-member inviter reject must reject and delete");
+
+    var deletedInviter = store.acceptInvite(39, "Practice", 1, "Ghost", 999, "InviteeI", true);
+    require(deletedInviter.result() == 5 && !deletedInviter.changed() && store.current(39) == null,
+        "deleted inviter must reject without error");
+
+    require(store.invite(15, "Practice", "Successor", "InviteeG").changed(), "active master invite");
+    var normalAccept = store.acceptInvite(37, "Practice", 1, "Successor", 15, "InviteeG", true);
+    require(normalAccept.result() == 0 && normalAccept.changed()
+        && store.current(37) != null && store.current(37).oid() == 1
+        && "NORMAL".equals(store.dynamic(37).get("GradeInGuild"))
+        && invitationCount(db, 1, 37) == 0, "normal active invite accept");
+
+    require(store.invite(15, "Practice", "Successor", "InviteeH").changed(), "active invite reject");
+    var normalReject = store.acceptInvite(38, "Practice", 1, "Successor", 15, "InviteeH", false);
+    require(normalReject.result() == 8 && normalReject.changed() && store.current(38) == null
+        && invitationCount(db, 1, 38) == 0, "normal active invite reject");
+  }
+
+  private static void verifyInviteRevocation(org.jfzr.data.Database db,
+      org.jfzr.data.dao.GuildDao store) throws Exception {
+    commandSql(db, "INSERT INTO game_character VALUES(14,'ManagerB',99,1),(15,'Successor',99,1),"
+        + "(31,'InviteeA',99,1),(32,'InviteeB',99,1),(33,'InviteeC',99,1),(34,'InviteeD',99,1),"
+        + "(35,'InviteeE',99,1),(36,'InviteeF',99,1),(37,'InviteeG',99,1),(38,'InviteeH',99,1),"
+        + "(39,'InviteeI',99,1)");
+    commandSql(db, "INSERT INTO guild_member VALUES(14,1,'NORMAL','','',0,0,0),"
+        + "(15,1,'NORMAL','','',0,0,0)");
+    verifyDemotionRevocation(db, store);
+    verifyKickAndLeaveRevocation(db, store);
+    verifyDelegateRevocation(db, store);
+    verifyLegacyAndNormalInvites(db, store);
+    System.out.println("PASS ordinary guild invite revocation, no-resurrection, legacy recheck and normal flow");
+  }
+
   private static void governanceFixture(String mode) throws Exception {
     var directory = java.nio.file.Files.createTempDirectory("owned-guild-governance-");
     try (var db = new org.jfzr.data.Database(directory.resolve("practice.db").toString())) {
@@ -351,6 +477,8 @@ public final class ZenithGuildStageRegression {
         verifyGuildDynamic(store);
       } else if (mode.equals("novice")) {
         verifyNoviceTransitions(db, store);
+      } else if (mode.equals("invite-revocation")) {
+        verifyInviteRevocation(db, store);
       } else if (mode.startsWith("join-") || mode.startsWith("reject-")) {
         approvalWrite(db, store, mode);
       } else if (mode.startsWith("leave-")) {
@@ -372,6 +500,7 @@ public final class ZenithGuildStageRegression {
     client.characterId(1);
     check(client, "");
     paired(client);
+    governanceFixture("invite-revocation");
     System.out.println("PASS ZenithGuildStageRegression: absent, selecting, 200 ordered transitions");
   }
 }
