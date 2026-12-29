@@ -8,13 +8,22 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import org.jfzr.data.Database;
 import org.jfzr.data.MonsterLootMigration;
 import org.jfzr.feature.WriteTxn;
+import org.jfzr.protocol.GroundLootCodec;
 import org.jfzr.protocol.NpcClassifier;
+import org.jfzr.protocol.PacketWriter;
 
 public final class MonsterLootLifecycleRegression {
   private MonsterLootLifecycleRegression() {}
@@ -26,6 +35,11 @@ public final class MonsterLootLifecycleRegression {
       verifyPurgeRunIsolation(tempDir.resolve("case2_purge_run.db"));
       verifyPurgeCharacterIsolation(tempDir.resolve("case3_purge_char.db"));
       verifyLegacyMigrationAndStalePurge(tempDir.resolve("case4_migration_stale.db"));
+      verifyPickupDistanceAndRetry(tempDir.resolve("case5_distance.db"));
+      verifyNonFiniteCoordinatesRejected(tempDir.resolve("case6_nonfinite.db"));
+      verifyConcurrentAndReplayConservation(tempDir.resolve("case7_concurrent.db"));
+      verifyOverflowAndFullBagRollbackRetry(tempDir.resolve("case8_rollback.db"));
+      verifyPickupEntryVisibilityAndPosition(tempDir.resolve("case9_entry"));
       System.out.println("PASS: MonsterLootLifecycleRegression all checks passed");
     } finally {
       NpcClassifier.bindDatabase(null);
@@ -171,6 +185,304 @@ public final class MonsterLootLifecycleRegression {
       check(scalar(db, "SELECT count(*) FROM monster_ground_status") == 0,
           "expired & orphaned statuses must be purged");
       System.out.println("  [OK] Case 4: legacy migration backfill & stale character purge");
+    }
+  }
+
+  private static void verifyPickupDistanceAndRetry(Path dbPath) throws Exception {
+    try (var db = new Database(dbPath.toString())) {
+      seedRuntimeSchema(db);
+      exec(db, "INSERT INTO game_character VALUES(11, 100)");
+      var goldItem = new MonsterLootDao.Item("Gold", 1, 75L, "LOW", Map.of(), 0);
+      var gemItem = new MonsterLootDao.Item("TestGem", 2, 0L, "HIGH", Map.of("atk", 5.0), 1);
+      var drops = persistDropsAt(db, 11L, "run-dist", "sec1", 301, 100f, 10f, 200f,
+          List.of(goldItem, gemItem));
+      int goldSerial = drops.get(0).serial();
+      int gemSerial = drops.get(1).serial();
+      var dao = new MonsterLootDao(db, new Random(19));
+
+      var farHoriz = dao.claim(11L, "run-dist", "sec1", goldSerial, 600f, 10f, 200f);
+      check(farHoriz.result() == 2 && !farHoriz.replay(), "horizontal out-of-range must reject");
+      check(scalar(db, "SELECT gold FROM game_character WHERE id=11") == 100L, "gold mutated on horiz reject");
+      check(scalar(db, "SELECT count(*) FROM monster_ground_loot WHERE state='GROUND'") == 2,
+          "ground state mutated on horiz reject");
+
+      var farVert = dao.claim(11L, "run-dist", "sec1", gemSerial, 100f, 500f, 200f);
+      check(farVert.result() == 2 && !farVert.replay(), "vertical out-of-range must reject");
+      check(scalar(db, "SELECT count(*) FROM character_inventory WHERE character_id=11") == 0,
+          "inventory mutated on vertical reject");
+      check(scalar(db, "SELECT count(*) FROM monster_ground_loot WHERE state='GROUND'") == 2,
+          "ground state mutated on vertical reject");
+
+      var nearGold = dao.claim(11L, "run-dist", "sec1", goldSerial, 350f, 120f, 200f);
+      check(nearGold.result() == 0 && !nearGold.replay() && nearGold.afterGold() == 175L,
+          "in-range gold claim should succeed");
+      var nearGem = dao.claim(11L, "run-dist", "sec1", gemSerial, 100f, 10f, 500f);
+      check(nearGem.result() == 0 && !nearGem.replay(), "in-range item claim should succeed");
+      check(scalar(db, "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE character_id=11") == 2,
+          "in-range item stack count mismatch");
+      check(scalar(db, "SELECT count(*) FROM monster_ground_loot WHERE state='PICKED'") == 2,
+          "both drops must be PICKED");
+      System.out.println("  [OK] Case 5: horizontal/vertical distance reject preserves GROUND & in-range succeeds");
+    }
+  }
+
+  private static void verifyNonFiniteCoordinatesRejected(Path dbPath) throws Exception {
+    try (var db = new Database(dbPath.toString())) {
+      seedRuntimeSchema(db);
+      exec(db, "INSERT INTO game_character VALUES(11, 100)");
+      var goldItem = new MonsterLootDao.Item("Gold", 1, 50L, "LOW", Map.of(), 0);
+      var drops = persistDropsAt(db, 11L, "run-nan", "sec1", 302, 10f, 0f, 10f, List.of(goldItem));
+      int serial = drops.get(0).serial();
+      var dao = new MonsterLootDao(db, new Random(23));
+
+      check(dao.claim(11L, "run-nan", "sec1", serial, Float.NaN, 0f, 10f).result() == 2,
+          "NaN X must be rejected");
+      check(dao.claim(11L, "run-nan", "sec1", serial, 10f, Float.POSITIVE_INFINITY, 10f).result() == 2,
+          "+Infinity Y must be rejected");
+      check(dao.claim(11L, "run-nan", "sec1", serial, 10f, 0f, Float.NEGATIVE_INFINITY).result() == 2,
+          "-Infinity Z must be rejected");
+      check(scalar(db, "SELECT gold FROM game_character WHERE id=11") == 100L, "non-finite claim mutated gold");
+      check(scalar(db, "SELECT count(*) FROM monster_ground_loot WHERE state='GROUND'") == 1,
+          "non-finite claim mutated ground state");
+      System.out.println("  [OK] Case 6: non-finite coordinates rejected without DB mutation");
+    }
+  }
+
+  private static void verifyConcurrentAndReplayConservation(Path dbPath) throws Exception {
+    try (var db = new Database(dbPath.toString())) {
+      seedRuntimeSchema(db);
+      exec(db, "INSERT INTO game_character VALUES(11, 100)");
+      var goldItem = new MonsterLootDao.Item("Gold", 1, 80L, "LOW", Map.of(), 0);
+      var gemItem = new MonsterLootDao.Item("TestGem", 3, 0L, "HIGH", Map.of("atk", 7.0), 2);
+      var drops = persistDropsAt(db, 11L, "run-race", "sec1", 303, 50f, 0f, 50f,
+          List.of(goldItem, gemItem));
+      int goldSerial = drops.get(0).serial();
+      int gemSerial = drops.get(1).serial();
+      var dao = new MonsterLootDao(db, new Random(29));
+
+      var pool = Executors.newFixedThreadPool(2);
+      try {
+        for (int serial : new int[] {goldSerial, gemSerial}) {
+          var ready = new CountDownLatch(2);
+          var go = new CountDownLatch(1);
+          Callable<MonsterLootDao.Claim> task = () -> {
+            ready.countDown();
+            go.await(5, TimeUnit.SECONDS);
+            return dao.claim(11L, "run-race", "sec1", serial, 60f, 0f, 60f);
+          };
+          Future<MonsterLootDao.Claim> f1 = pool.submit(task);
+          Future<MonsterLootDao.Claim> f2 = pool.submit(task);
+          check(ready.await(5, TimeUnit.SECONDS), "workers did not start");
+          go.countDown();
+          var c1 = f1.get(10, TimeUnit.SECONDS);
+          var c2 = f2.get(10, TimeUnit.SECONDS);
+          check(c1.result() == 0 && c2.result() == 0, "concurrent claim must succeed/replay cleanly");
+          check(c1.replay() != c2.replay(), "exactly one concurrent request must be primary grant");
+        }
+      } finally {
+        pool.shutdownNow();
+      }
+
+      var farReplay = dao.claim(11L, "run-race", "sec1", goldSerial, 9000f, 0f, 9000f);
+      check(farReplay.result() == 0 && farReplay.replay(), "post-pickup replay must remain idempotent");
+      check(scalar(db, "SELECT gold FROM game_character WHERE id=11") == 180L,
+          "gold conservation violated on concurrent/replay claims");
+      check(scalar(db, "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE character_id=11") == 3,
+          "item conservation violated on concurrent/replay claims");
+      System.out.println("  [OK] Case 7: concurrent dual claims & far replay conserve gold and items");
+    }
+  }
+
+  private static void verifyOverflowAndFullBagRollbackRetry(Path dbPath) throws Exception {
+    try (var db = new Database(dbPath.toString())) {
+      seedRuntimeSchema(db);
+      exec(db,
+          "INSERT INTO game_character VALUES(11, " + (Integer.MAX_VALUE - 5) + ")",
+          "INSERT INTO ItemInfo VALUES(2,'LimitedGem',1,1,'HIGH','BAG',100)",
+          "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+              + "item_id,item_row_id,grade,durability,stack_count,equipped,tab,option_choice,enhance_level)"
+              + " VALUES(11,1,0,1001,0,'LimitedGem',2,'HIGH',100,1,0,1,'',0)");
+      var goldItem = new MonsterLootDao.Item("Gold", 1, 20L, "LOW", Map.of(), 0);
+      var limitedItem = new MonsterLootDao.Item("LimitedGem", 1, 0L, "HIGH", Map.of(), 0);
+      var drops = persistDropsAt(db, 11L, "run-cap", "sec1", 304, 20f, 0f, 20f,
+          List.of(goldItem, limitedItem));
+      int goldSerial = drops.get(0).serial();
+      int itemSerial = drops.get(1).serial();
+      var dao = new MonsterLootDao(db, new Random(31));
+
+      var goldOverflow = dao.claim(11L, "run-cap", "sec1", goldSerial, 25f, 0f, 25f);
+      check(goldOverflow.result() == 3 && !goldOverflow.replay(), "gold overflow must return 3");
+      check(scalar(db, "SELECT gold FROM game_character WHERE id=11") == Integer.MAX_VALUE - 5L,
+          "gold overflow mutated gold");
+
+      var bagFull = dao.claim(11L, "run-cap", "sec1", itemSerial, 25f, 0f, 25f);
+      check(bagFull.result() == 3 && !bagFull.replay(), "full bag / possession cap must return 3");
+      check(scalar(db, "SELECT count(*) FROM monster_ground_loot WHERE state='GROUND'") == 2,
+          "rollback must keep both drops in GROUND state");
+
+      exec(db,
+          "UPDATE game_character SET gold=500 WHERE id=11",
+          "DELETE FROM character_inventory WHERE character_id=11");
+      var goldRetry = dao.claim(11L, "run-cap", "sec1", goldSerial, 25f, 0f, 25f);
+      check(goldRetry.result() == 0 && goldRetry.afterGold() == 520L, "gold retry should succeed");
+      var itemRetry = dao.claim(11L, "run-cap", "sec1", itemSerial, 25f, 0f, 25f);
+      check(itemRetry.result() == 0, "item retry should succeed after freeing capacity");
+      check(scalar(db, "SELECT count(*) FROM character_inventory WHERE character_id=11") == 1,
+          "item retry must persist 1 row");
+      System.out.println("  [OK] Case 8: gold overflow & full-bag rollback keep GROUND and allow retry");
+    }
+  }
+
+  private static void verifyPickupEntryVisibilityAndPosition(Path dir) throws Exception {
+    Files.createDirectories(dir);
+    Path dbPath = dir.resolve("entry.db");
+    Path resDir = Files.createDirectories(dir.resolve("res"));
+    var config = new org.jfzr.config.ServerConfig(
+        "127.0.0.1", 23333, 23332, 23331,
+        dbPath.toString(), resDir.toString(), org.jfzr.config.ServerConfig.FrameMode.FRAMED, 4096,
+        "TestWorld", "COMFORTABLE", "127.0.0.1", "INFO",
+        false, 65389, false, false, "13", false, 6, 8, 30, 15, false, "",
+        org.jfzr.balance.SoloBalance.VANILLA);
+    var db = new Database(dbPath.toString(), org.jfzr.balance.SoloBalance.VANILLA);
+    var channel = new io.netty.channel.embedded.EmbeddedChannel();
+    org.jfzr.game.GameContext ctx = null;
+    try {
+      db.applySchema();
+      exec(db,
+          "INSERT INTO account(id,login,password_hash) VALUES(1,'loot_entry','x')",
+          "INSERT INTO game_character(id,account_id,slot_index,name,gold) VALUES(11,1,0,'loot_entry',100)",
+          "CREATE TABLE IF NOT EXISTS monster_loot_death(character_id INTEGER NOT NULL,run_id TEXT NOT NULL,"
+              + "sector_id TEXT NOT NULL,npc_serial INTEGER NOT NULL,npc_id TEXT NOT NULL,"
+              + "PRIMARY KEY(character_id,run_id,sector_id,npc_serial))",
+          "CREATE TABLE IF NOT EXISTS monster_ground_loot(id INTEGER PRIMARY KEY AUTOINCREMENT,"
+              + "character_id INTEGER NOT NULL,run_id TEXT NOT NULL,sector_id TEXT NOT NULL,"
+              + "npc_serial INTEGER NOT NULL,ordinal INTEGER NOT NULL,run_serial INTEGER,"
+              + "item_id TEXT NOT NULL,quantity INTEGER NOT NULL,gold INTEGER NOT NULL,"
+              + "grade TEXT NOT NULL,status_xml TEXT NOT NULL,x REAL NOT NULL,y REAL NOT NULL,"
+              + "z REAL NOT NULL,npc_rank INTEGER NOT NULL,enhance_level INTEGER NOT NULL DEFAULT 0,"
+              + "state TEXT NOT NULL DEFAULT 'GROUND',inventory_id INTEGER,"
+              + "UNIQUE(character_id,run_id,sector_id,npc_serial,ordinal),"
+              + "UNIQUE(character_id,run_id,run_serial))",
+          "CREATE TABLE IF NOT EXISTS monster_ground_status(loot_id INTEGER NOT NULL REFERENCES"
+              + " monster_ground_loot(id) ON DELETE CASCADE,status_key TEXT NOT NULL,"
+              + "value REAL NOT NULL,PRIMARY KEY(loot_id,status_key))");
+      var goldItem = new MonsterLootDao.Item("Gold", 1, 40L, "LOW", Map.of(), 0);
+      var drops = persistDropsAt(db, 11L, "run-entry", "sec1", 401, 100f, 5f, 100f, List.of(goldItem));
+      int serial = drops.get(0).serial();
+      var ctor = org.jfzr.game.GameContext.class.getDeclaredConstructor(
+          org.jfzr.config.ServerConfig.class, Database.class);
+      ctor.setAccessible(true);
+      ctx = ctor.newInstance(config, db);
+      var quests = new org.jfzr.game.QuestSync(ctx);
+      var session = new org.jfzr.session.Session("loot-entry", channel, org.jfzr.session.Stage.GAME);
+      session.characterId(11);
+      session.villageEntry(false);
+      session.dungeonRunId("run-entry");
+      session.combatSector("sec1");
+      session.combatPlayerHp(100.0);
+      byte[] request = new PacketWriter().u32(serial).toByteArray();
+
+      session.scenePosition(new float[] {100f, 5f, 100f});
+      org.jfzr.game.MonsterLootSync.pickup(ctx, quests, session, request);
+      checkRejectedFrame(channel, serial, "unseen actor");
+      check(scalar(db, "SELECT gold FROM game_character WHERE id=11") == 100L, "unseen pickup mutated gold");
+
+      session.markLootActorSent(serial);
+      session.scenePosition(null);
+      org.jfzr.game.MonsterLootSync.pickup(ctx, quests, session, request);
+      checkRejectedFrame(channel, serial, "null scenePosition");
+
+      session.scenePosition(new float[] {900f, 5f, 100f});
+      org.jfzr.game.MonsterLootSync.pickup(ctx, quests, session, request);
+      checkRejectedFrame(channel, serial, "out-of-range scenePosition");
+      check(scalar(db, "SELECT count(*) FROM monster_ground_loot WHERE state='GROUND'") == 1,
+          "rejected entry pickup mutated ground state");
+
+      session.scenePosition(new float[] {120f, 5f, 120f});
+      org.jfzr.game.MonsterLootSync.pickup(ctx, quests, session, request);
+      var opcodes = drainOpcodes(channel);
+      check(opcodes.contains(51373) && opcodes.contains(63424),
+          "valid entry pickup must emit result 51373 and remove 63424, got " + opcodes);
+      check(scalar(db, "SELECT gold FROM game_character WHERE id=11") == 140L,
+          "valid entry pickup did not grant gold");
+      System.out.println("  [OK] Case 9: MonsterLootSync.pickup guards visibility, position, and range");
+    } finally {
+      channel.finishAndReleaseAll();
+      if (ctx != null) {
+        ctx.close();
+      } else {
+        db.close();
+      }
+    }
+  }
+
+  private static void checkRejectedFrame(
+      io.netty.channel.embedded.EmbeddedChannel channel, int serial, String label) {
+    channel.runPendingTasks();
+    var opcodes = new ArrayList<Integer>();
+    byte[] resultBody = null;
+    for (Object msg = channel.readOutbound(); msg != null; msg = channel.readOutbound()) {
+      if (!(msg instanceof io.netty.buffer.ByteBuf buf)) {
+        continue;
+      }
+      try {
+        byte[] bytes = new byte[buf.readableBytes()];
+        buf.readBytes(bytes);
+        for (int off = 0; off + 6 <= bytes.length; ) {
+          int len = (bytes[off] & 255) | ((bytes[off + 1] & 255) << 8);
+          if (len < 6 || len > bytes.length - off) {
+            break;
+          }
+          int op = (bytes[off + 4] & 255) | ((bytes[off + 5] & 255) << 8);
+          opcodes.add(op);
+          if (op == 51373) {
+            resultBody = Arrays.copyOfRange(bytes, off + 6, off + len);
+          }
+          off += len;
+        }
+      } finally {
+        buf.release();
+      }
+    }
+    check(opcodes.equals(List.of(51373)), label + " expected only 51373, got " + opcodes);
+    check(Arrays.equals(resultBody, GroundLootCodec.result(serial, 2)),
+        label + " must return GroundLootCodec result 2");
+  }
+
+  private static List<Integer> drainOpcodes(io.netty.channel.embedded.EmbeddedChannel channel) {
+    channel.runPendingTasks();
+    var opcodes = new ArrayList<Integer>();
+    for (Object msg = channel.readOutbound(); msg != null; msg = channel.readOutbound()) {
+      if (!(msg instanceof io.netty.buffer.ByteBuf buf)) {
+        continue;
+      }
+      try {
+        byte[] bytes = new byte[buf.readableBytes()];
+        buf.readBytes(bytes);
+        for (int off = 0; off + 6 <= bytes.length; ) {
+          int len = (bytes[off] & 255) | ((bytes[off + 1] & 255) << 8);
+          if (len < 6 || len > bytes.length - off) {
+            break;
+          }
+          opcodes.add((bytes[off + 4] & 255) | ((bytes[off + 5] & 255) << 8));
+          off += len;
+        }
+      } finally {
+        buf.release();
+      }
+    }
+    return opcodes;
+  }
+
+  private static List<MonsterLootDao.Ground> persistDropsAt(
+      Database db, long charId, String runId, String sector, int npcSerial,
+      float x, float y, float z, List<MonsterLootDao.Item> items) throws Exception {
+    try (Connection conn = db.open(); var txn = WriteTxn.withFiveSecondWait(conn)) {
+      GroundLootPersistence.recordDeath(conn, charId, runId, sector, npcSerial, "Mob1");
+      var drops = GroundLootPersistence.persistGroundDrops(
+          conn, charId, runId, sector, npcSerial, x, y, z, 0, items);
+      txn.commit();
+      return drops;
     }
   }
 

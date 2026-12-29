@@ -13,20 +13,40 @@ import org.jfzr.feature.FeatureDb;
 import org.jfzr.feature.WriteTxn;
 
 final class GroundLootClaims {
+  static final String PICKUP_RADIUS_PROPERTY = "jfzr.loot.pickupRadius";
+  static final String PICKUP_VERTICAL_PROPERTY = "jfzr.loot.pickupVerticalTolerance";
+  static final float DEFAULT_PICKUP_RADIUS = 450.0f;
+  static final float DEFAULT_PICKUP_VERTICAL_TOLERANCE = 300.0f;
+
   static MonsterLootDao.Claim claim(MonsterLootDao owner,
       long character, String run, String sector, int serial) {
+    return executeClaim(owner, character, run, sector, serial, null);
+  }
+
+  static MonsterLootDao.Claim claim(MonsterLootDao owner,
+      long character, String run, String sector, int serial,
+      float playerX, float playerY, float playerZ) {
+    if (!Float.isFinite(playerX) || !Float.isFinite(playerY) || !Float.isFinite(playerZ)) {
+      return new MonsterLootDao.Claim(2, false, null, List.of(), 0L, 0L);
+    }
+    return executeClaim(
+        owner, character, run, sector, serial, new float[] {playerX, playerY, playerZ});
+  }
+
+  private static MonsterLootDao.Claim executeClaim(MonsterLootDao owner,
+      long character, String run, String sector, int serial, float[] playerPos) {
     if (serial <= MonsterLootDao.SERIAL_BASE) {
       return new MonsterLootDao.Claim(2, false, null, List.of(), 0L, 0L);
     }
     try (var connection = owner.db.open(); var tx = WriteTxn.withFiveSecondWait(connection)) {
-      return settleGroundClaim(connection, tx, character, run, sector, serial);
+      return settleGroundClaim(connection, tx, character, run, sector, serial, playerPos);
     } catch (Exception failure) {
       throw new IllegalStateException("Claim monster ground loot failed", failure);
     }
   }
 
   private static MonsterLootDao.Claim settleGroundClaim(Connection connection, WriteTxn tx,
-      long owner, String run, String sector, int serial) throws Exception {
+      long owner, String run, String sector, int serial, float[] playerPos) throws Exception {
     int runSerial = serial - MonsterLootDao.SERIAL_BASE;
     var ground = GroundLootPersistence.hasRunSerialColumn(connection)
         ? GroundLootCatalog.loadByRunSerial(connection, owner, run, runSerial)
@@ -41,6 +61,10 @@ final class GroundLootClaims {
       boolean replay = ground.state().equals("PICKED");
       tx.commit();
       return new MonsterLootDao.Claim(replay ? 0 : 2, replay, ground, List.of(), gold, gold);
+    }
+    if (playerPos != null && !withinPickupRange(playerPos, ground)) {
+      tx.commit();
+      return new MonsterLootDao.Claim(2, false, ground, List.of(), gold, gold);
     }
 
     long afterGold = gold;
@@ -65,6 +89,34 @@ final class GroundLootClaims {
         : QuestRuntimeDao.refreshInventoryItem(connection, owner, ground.item().id());
     tx.commit();
     return new MonsterLootDao.Claim(0, false, ground, List.copyOf(entries), gold, afterGold, quests);
+  }
+
+  private static boolean withinPickupRange(float[] playerPos, MonsterLootDao.Ground ground) {
+    if (!Float.isFinite(ground.x()) || !Float.isFinite(ground.y()) || !Float.isFinite(ground.z())) {
+      return false;
+    }
+    double dx = (double) playerPos[0] - ground.x();
+    double dy = Math.abs((double) playerPos[1] - ground.y());
+    double dz = (double) playerPos[2] - ground.z();
+    double maxHorizontal = configuredLimit(PICKUP_RADIUS_PROPERTY, DEFAULT_PICKUP_RADIUS);
+    double maxVertical = configuredLimit(PICKUP_VERTICAL_PROPERTY, DEFAULT_PICKUP_VERTICAL_TOLERANCE);
+    double horizontalSq = dx * dx + dz * dz;
+    return Double.isFinite(horizontalSq) && Double.isFinite(dy)
+        && horizontalSq <= maxHorizontal * maxHorizontal
+        && dy <= maxVertical;
+  }
+
+  private static double configuredLimit(String property, float fallback) {
+    String raw = System.getProperty(property);
+    if (raw == null || raw.isBlank()) {
+      return fallback;
+    }
+    try {
+      double parsed = Double.parseDouble(raw.trim());
+      return Double.isFinite(parsed) && parsed > 0.0 ? parsed : fallback;
+    } catch (NumberFormatException invalid) {
+      return fallback;
+    }
   }
 
   private static long computeAfterGold(long gold, long drop) {
