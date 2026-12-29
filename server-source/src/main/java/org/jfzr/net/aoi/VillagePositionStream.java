@@ -34,7 +34,7 @@ public final class VillagePositionStream {
   private static final int FANOUT_CELL_SPAN = (int) Math.ceil(OUTER_METRES / FANOUT_CELL_METRES);
   private static final int DEFAULT_MAX_FANOUT_PEERS = 20;
   private static final long DEFAULT_FANOUT_MIN_INTERVAL_MS = 50L;
-  private static final long DEFAULT_ACTION_MIN_INTERVAL_MS = 0L;
+  private static final long DEFAULT_ACTION_MIN_INTERVAL_MS = 50L;
   private static final long MILLIS_TO_NANOS = 1_000_000L;
   private static final long SECOND = 1_000_000_000L;
   private static final int PENDING_FAST_CHECK_LIMIT = 16;
@@ -425,7 +425,9 @@ public final class VillagePositionStream {
   }
 
   public int broadcastActionSync(Session sender, ActionSync action) {
-    if (action == null || !canBroadcast(sender)) {
+    if (action == null
+        || !canBroadcast(sender)
+        || !VillageMotionFields.validActionParams(action.params())) {
       return 0;
     }
     float[] pos = new float[] {action.x(), action.y(), action.z()};

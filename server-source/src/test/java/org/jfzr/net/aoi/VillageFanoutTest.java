@@ -358,6 +358,54 @@ public final class VillageFanoutTest {
     testSameOpcodeThrottleAndCrossOpcodeIsolation();
     testPropertyOverrides();
     testUnreadySessionsDoNotThrashColdSyncAndPromoteWhenReady();
+    testZeroIntervalActionSyncBurstThrottle();
     System.out.println("PASS: VillageFanoutTest all assertions verified");
+  }
+
+  private static void testZeroIntervalActionSyncBurstThrottle() {
+    SessionManager sm = new SessionManager();
+    AtomicLong clock = new AtomicLong(1_000_000_000L);
+    List<Session> all = new ArrayList<>();
+    int[] totalFrames = new int[1];
+    VillagePositionStream stream =
+        new VillagePositionStream(sm, (peer, pkt) -> totalFrames[0]++, clock::get, 10.0);
+    try {
+      Session sender = makeSession(sm, 1, "TownA", "Square", 0f, 0f, true);
+      all.add(sender);
+      for (int i = 2; i <= 21; i++) {
+        all.add(makeSession(sm, i, "TownA", "Square", i * 5f, 0f, true));
+      }
+
+      for (int i = 0; i < 50; i++) {
+        float x = i * 0.5f;
+        Packet act = VillagePositionStream.encodeActionSync(
+            sender.playerSerial(),
+            new VillagePositionStream.ActionSync(
+                sender.playerSerial(), 100 + i, 777, Map.of("k", "v"), x, 0f, 0f,
+                (short) 1, (short) 0, (short) 0, (short) 1, 100 + i, 123, 99 + i, 50, false));
+        int delivered = stream.onMovementUplink(sender, act);
+        if (i == 0) {
+          require(delivered == 20, "first 0x66DC must fanout to 20 peers, got " + delivered);
+        } else {
+          require(delivered == 0, "0ms burst 0x66DC #" + i + " must be throttled, got " + delivered);
+        }
+      }
+      require(totalFrames[0] == 20, "expected 20 total frames for 50x 0ms burst, got " + totalFrames[0]);
+      require(sender.scenePosition()[0] == 24.5f,
+          "throttled valid 0x66DC must still update sender.scenePosition");
+
+      clock.addAndGet(50L * MS);
+      Packet resumed = VillagePositionStream.encodeActionSync(
+          sender.playerSerial(),
+          new VillagePositionStream.ActionSync(
+              sender.playerSerial(), 200, 777, Map.of("k", "v"), 25f, 0f, 0f,
+              (short) 1, (short) 0, (short) 0, (short) 1, 200, 123, 199, 50, false));
+      int afterWindow = stream.onMovementUplink(sender, resumed);
+      require(afterWindow == 20, "0x66DC after 50ms must resume fanout to 20 peers, got " + afterWindow);
+      require(totalFrames[0] == 40, "expected 40 total frames after 50ms resume, got " + totalFrames[0]);
+      System.out.println("PASS: 0x66DC 0ms burst throttle verified (20/1000 frames, resumed at +50ms)");
+    } finally {
+      closeAll(all);
+    }
   }
 }
