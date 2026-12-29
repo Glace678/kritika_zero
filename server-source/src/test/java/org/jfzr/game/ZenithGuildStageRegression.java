@@ -616,6 +616,105 @@ public final class ZenithGuildStageRegression {
     }
   }
 
+  private static void seedAttendanceCatalog(java.nio.file.Path dir) throws Exception {
+    var itemDir = dir.resolve("Common/Database/Item");
+    java.nio.file.Files.createDirectories(itemDir);
+    java.nio.file.Files.writeString(itemDir.resolve("AvatarDyeColorInfo.xml"), """
+        <Root><AvatarDyeColorInfo>
+          <ColorInfoList>
+            <item><key value="0"/><value value="(1.0, 1.0, 1.0, 1.0)"/></item>
+          </ColorInfoList>
+        </AvatarDyeColorInfo></Root>
+        """);
+    java.nio.file.Files.writeString(dir.resolve("Common/Database/GuildInfo.xml"), """
+        <Root><GuildInfo>
+          <MaxLevel value="2"/>
+          <XpTable><item value="0"/><item value="100"/></XpTable>
+          <ConnectionGainGuildXp value="10"/>
+          <SpentFatigueGainGuildXp value="2"/>
+          <SpGainPerLevelUp value="1"/>
+          <Skills><item><Id value="GUILD_PASSIVE_01"/></item></Skills>
+        </GuildInfo></Root>
+        """);
+  }
+
+  private static java.util.List<String> attendanceDays(org.jfzr.data.Database db, long cid)
+      throws Exception {
+    var days = new java.util.ArrayList<String>();
+    try (var connection = db.open();
+        var query = connection.prepareStatement(
+            "SELECT day FROM p3_guild_attendance WHERE cid=? ORDER BY day")) {
+      query.setLong(1, cid);
+      try (var rows = query.executeQuery()) {
+        while (rows.next()) {
+          days.add(rows.getString(1));
+        }
+      }
+    }
+    return days;
+  }
+
+  private static long guildXp(org.jfzr.data.Database db, long gid) throws Exception {
+    try (var connection = db.open();
+        var query = connection.prepareStatement(
+            "SELECT coalesce(sum(xp),0) FROM p3_guild_xp WHERE gid=?")) {
+      query.setLong(1, gid);
+      try (var rows = query.executeQuery()) {
+        require(rows.next(), "missing guild xp");
+        return rows.getLong(1);
+      }
+    }
+  }
+
+  private static void verifyAttendanceBusinessDay() throws Exception {
+    var dir = java.nio.file.Files.createTempDirectory("guild-attendance-day-");
+    var solo = new org.jfzr.balance.SoloBalance(true, 0, 0, 0, 1, 1, 0);
+    var cfg = new org.jfzr.config.ServerConfig("127.0.0.1", 39138, 39136, 39135,
+        dir.resolve("attendance.db").toString(), dir.toString(),
+        org.jfzr.config.ServerConfig.FrameMode.FRAMED, 4096, "TestWorld", "OK",
+        "127.0.0.1", "INFO", false, 0, false, false, "", false, 6, 8, 30, 15, false, "", solo);
+    try (var db = new org.jfzr.data.Database(cfg.databasePath(), solo)) {
+      seedInvitationFixture(dir, db);
+      seedAttendanceCatalog(dir);
+      commandSql(db, "CREATE TABLE IF NOT EXISTS p3_guild_attendance("
+          + "cid INTEGER NOT NULL REFERENCES game_character(id) ON DELETE CASCADE,"
+          + " day TEXT NOT NULL,PRIMARY KEY(cid,day))");
+      commandSql(db, "INSERT INTO game_guild VALUES(702,'SecondGuild','',11,1,20,0,0,'','','',0)");
+      commandSql(db, "INSERT INTO guild_member VALUES(11,702,'MASTER','','',0,0,0)");
+      try (var ctx = new GameContext(cfg, db,
+          org.jfzr.protocol.WaveSpawner.prepareResourceRoot(dir.toString()))) {
+        var rules = org.jfzr.feature.SoloGuildProgress.catalog(db);
+        require(rules != null && rules.loginXp > 0, "guild attendance rules loaded");
+        var beforeUtc = org.jfzr.feature.DailyGrants.businessDay(
+            java.time.ZonedDateTime.parse("2026-12-29T07:55:00+08:00").toInstant());
+        var afterUtc = org.jfzr.feature.DailyGrants.businessDay(
+            java.time.ZonedDateTime.parse("2026-12-29T08:05:00+08:00").toInstant());
+        require("2026-12-29".equals(beforeUtc.toString()) && beforeUtc.equals(afterUtc),
+            "07:55 CST and 08:05 CST share one business day");
+        org.jfzr.feature.SoloGuildProgress.attend(db, 10, beforeUtc);
+        org.jfzr.feature.SoloGuildProgress.attend(db, 10, afterUtc);
+        require(attendanceDays(db, 10).equals(java.util.List.of("2026-12-29"))
+            && guildXp(db, 701) == rules.loginXp && guildXp(db, 702) == 0,
+            "same business day across UTC midnight must grant once and isolate other guild");
+
+        var beforeCutoff = org.jfzr.feature.DailyGrants.businessDay(
+            java.time.ZonedDateTime.parse("2026-12-29T05:55:00+08:00").toInstant());
+        var afterCutoff = org.jfzr.feature.DailyGrants.businessDay(
+            java.time.ZonedDateTime.parse("2026-12-29T06:05:00+08:00").toInstant());
+        require("2026-12-28".equals(beforeCutoff.toString())
+            && "2026-12-29".equals(afterCutoff.toString()),
+            "06:00 CST cutoff must advance business day");
+        org.jfzr.feature.SoloGuildProgress.attend(db, 11, beforeCutoff);
+        org.jfzr.feature.SoloGuildProgress.attend(db, 11, afterCutoff);
+        org.jfzr.feature.SoloGuildProgress.attend(db, 11, afterCutoff);
+        require(attendanceDays(db, 11).equals(java.util.List.of("2026-12-28", "2026-12-29"))
+            && guildXp(db, 702) == 2L * rules.loginXp && guildXp(db, 701) == rules.loginXp,
+            "06:00 CST rollover must allow next business day once and isolate other guild");
+        System.out.println("PASS guild attendance 06:00 CST business day idempotency, rollover and isolation");
+      }
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     if (args.length == 2 && "--ordinary-governance".equals(args[0])) {
       governanceFixture(args[1]);
@@ -629,6 +728,7 @@ public final class ZenithGuildStageRegression {
     paired(client);
     governanceFixture("invite-revocation");
     verifyInvitationReplyBroadcast();
+    verifyAttendanceBusinessDay();
     System.out.println("PASS ZenithGuildStageRegression: absent, selecting, 200 ordered transitions");
   }
 }
