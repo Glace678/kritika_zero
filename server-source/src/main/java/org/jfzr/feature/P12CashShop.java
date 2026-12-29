@@ -210,6 +210,12 @@ final class P12CashShop {
       overrides.put("OidProduct", 0);
       return true;
     }
+    BattlePassRewardService.unlockGrade(
+        stateDao,
+        characterId,
+        BattlePassRewardService.DEFAULT_SEASON,
+        BattlePassRewardService.PAID_GRADE,
+        true);
     overrides.put("OidProduct", (int) productId);
     return true;
   }

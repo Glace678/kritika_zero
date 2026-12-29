@@ -153,14 +153,15 @@ public final class P12WaveRouter {
         channel != null && channel.eventLoop() != null && channel.eventLoop().inEventLoop();
     AtomicBoolean stockWalletDirty = new AtomicBoolean();
     List<P12StockSaveBridge.InventorySlotSync> stockInventorySync = new ArrayList<>();
+    List<FeatureDb.InventoryChange> acquiredItems = new ArrayList<>();
     if (canBatch) {
       try (WriteBatchScope ignored = context.writeBatch(clientSession)) {
         return dispatchAndSync(
-            context, batchEngine, clientSession, packet, stockWalletDirty, stockInventorySync);
+            context, batchEngine, clientSession, packet, stockWalletDirty, stockInventorySync, acquiredItems);
       }
     }
     return dispatchAndSync(
-        context, batchEngine, clientSession, packet, stockWalletDirty, stockInventorySync);
+        context, batchEngine, clientSession, packet, stockWalletDirty, stockInventorySync, acquiredItems);
   }
 
   private static boolean dispatchAndSync(
@@ -169,7 +170,8 @@ public final class P12WaveRouter {
       Session clientSession,
       Packet packet,
       AtomicBoolean stockWalletDirty,
-      List<P12StockSaveBridge.InventorySlotSync> stockInventorySync) {
+      List<P12StockSaveBridge.InventorySlotSync> stockInventorySync,
+      List<FeatureDb.InventoryChange> acquiredItems) {
     boolean handled =
         dispatchInternal(
             context.database(),
@@ -178,9 +180,13 @@ public final class P12WaveRouter {
             packet,
             reply -> context.sendPacket(clientSession, reply),
             stockWalletDirty,
-            stockInventorySync);
+            stockInventorySync,
+            acquiredItems);
     P12StockSyncSender.syncAfterCommit(
         context, clientSession, stockWalletDirty.get(), stockInventorySync);
+    if (!acquiredItems.isEmpty()) {
+      P12WaveHandlers.syncStockAssets(context, clientSession, false, acquiredItems);
+    }
     return handled;
   }
 
@@ -196,7 +202,7 @@ public final class P12WaveRouter {
       Packet packet,
       Consumer<Packet> replySink) {
     return dispatchInternal(
-        database, explicitBatchEngine, clientSession, packet, replySink, null, null);
+        database, explicitBatchEngine, clientSession, packet, replySink, null, null, null);
   }
 
   private static boolean dispatchInternal(
@@ -206,7 +212,8 @@ public final class P12WaveRouter {
       Packet packet,
       Consumer<Packet> replySink,
       AtomicBoolean stockWalletDirty,
-      List<P12StockSaveBridge.InventorySlotSync> stockInventorySync) {
+      List<P12StockSaveBridge.InventorySlotSync> stockInventorySync,
+      List<FeatureDb.InventoryChange> acquiredItems) {
     if (!isEnabled() || database == null || clientSession == null || packet == null) {
       return false;
     }
@@ -227,10 +234,7 @@ public final class P12WaveRouter {
     int characterId = Math.max(0, clientSession.characterId());
     Map<String, Object> overrides =
         P12WaveHandlers.applyBusinessLogic(stateDao, clientSession, routeSchema, packet);
-    if (stockWalletDirty != null
-        && Boolean.TRUE.equals(overrides.get(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY))) {
-      stockWalletDirty.set(true);
-    }
+    P12WaveHandlers.collectStockSync(overrides, stockWalletDirty, acquiredItems);
     if (stockInventorySync != null
         && overrides.get(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY) instanceof List<?> slots) {
       for (Object entry : slots) {

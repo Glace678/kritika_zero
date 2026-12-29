@@ -250,7 +250,7 @@ public final class P12ProgressionMiscService {
       Map<String, Object> overrides) {
     int opcode = packet.opcode();
     if (opcode == OP_REWARD_BATTLE_PASS) {
-      BattlePassRoyalAndReturnService.handleBattlePassReward(stateDao, characterId, packet, overrides);
+      BattlePassRewardService.handleRewardRequest(stateDao, characterId, packet, overrides);
       return;
     }
     if (opcode == OP_SELECT_BP_ROYAL) {

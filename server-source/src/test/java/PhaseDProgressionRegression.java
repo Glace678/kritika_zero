@@ -501,12 +501,30 @@ public final class PhaseDProgressionRegression {
     session.playerSerial(101);
     byte[] bpBody = new PacketWriter().u32(2).u32(5).toByteArray();
     Packet bpPkt = new Packet(P12ProgressionMiscService.OP_REWARD_BATTLE_PASS, bpBody);
+    Map<String, Object> ovDenied = new java.util.LinkedHashMap<>();
+    P12ProgressionMiscService.handleWave4(stateDao, 1, session, "DailyTodoSystem", bpPkt, ovDenied);
+    check(Boolean.FALSE.equals(ovDenied.get("RewardGranted"))
+        && Integer.valueOf(org.jfzr.feature.BattlePassRewardService.RESULT_GRADE_LOCKED)
+            .equals(ovDenied.get("Result"))
+        && !ovDenied.containsKey(org.jfzr.feature.P12StockSaveBridge.STOCK_GOLD_SYNC_KEY),
+        "battle-pass rejects unlocked grade before server entitlement");
+    org.jfzr.feature.BattlePassRewardService.unlockGrade(
+        stateDao, 1, org.jfzr.feature.BattlePassRewardService.DEFAULT_SEASON, 2, true);
+    org.jfzr.feature.BattlePassRewardService.advanceProgress(
+        stateDao, 1, org.jfzr.feature.BattlePassRewardService.DEFAULT_SEASON, 5);
     Map<String, Object> ov1 = new java.util.LinkedHashMap<>();
     Map<String, Object> ov2 = new java.util.LinkedHashMap<>();
     P12ProgressionMiscService.handleWave4(stateDao, 1, session, "DailyTodoSystem", bpPkt, ov1);
     P12ProgressionMiscService.handleWave4(stateDao, 1, session, "DailyTodoSystem", bpPkt, ov2);
-    check(Boolean.TRUE.equals(ov1.get("RewardGranted")) && Boolean.FALSE.equals(ov2.get("RewardGranted"))
-        && Boolean.TRUE.equals(ov2.get("DuplicateClaim")), "battle-pass grants real reward once and blocks dup");
+    check(Boolean.TRUE.equals(ov1.get("RewardGranted"))
+        && Integer.valueOf(0).equals(ov1.get("Result"))
+        && Boolean.TRUE.equals(ov1.get(org.jfzr.feature.P12StockSaveBridge.STOCK_GOLD_SYNC_KEY))
+        && Boolean.FALSE.equals(ov2.get("RewardGranted"))
+        && Boolean.TRUE.equals(ov2.get("DuplicateClaim"))
+        && Integer.valueOf(org.jfzr.feature.BattlePassRewardService.RESULT_ALREADY_CLAIMED)
+            .equals(ov2.get("Result"))
+        && !ov2.containsKey(org.jfzr.feature.P12StockSaveBridge.STOCK_GOLD_SYNC_KEY),
+        "battle-pass grants real reward once with sync key and blocks dup");
     check(queryLong(db, "SELECT gold FROM game_character WHERE id=1") > goldBefore, "gold increased from real grants");
     System.out.println("PASS real level/daily/point/battle-pass item & gold grants + duplicate prevention");
   }

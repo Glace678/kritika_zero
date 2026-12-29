@@ -488,6 +488,124 @@ public final class Phase19ProgressionProof {
     }
   }
 
+
+  private static void seedBattlePassFixture(Database store) throws Exception {
+    var ddl = List.of(
+        "CREATE TABLE game_character(id INTEGER PRIMARY KEY,name TEXT,class_id INT,level INT,gold INTEGER,exp INTEGER,updated_at INTEGER)",
+        "CREATE TABLE character_inventory_expansion(character_id INT,paid_expand_level INT)",
+        "CREATE TABLE InventoryExtendLevelInfo(ExpandLevel INT,SlotSize INT,CashInventoryNumber INT,src_file TEXT)",
+        "CREATE TABLE inventory_tab_map(code TEXT,tab_value INT,scope TEXT)",
+        "CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY,Id TEXT,InventoryTab TEXT,MaxStackCount INT,MaxPossessionLimit INT,Grade TEXT,EquipInfo_MaxDurability REAL)",
+        "CREATE TABLE character_inventory(id INTEGER PRIMARY KEY AUTOINCREMENT,character_id INT,slot_key INT,slot_index INT,item_serial INT,item_serial_hi INT,item_id TEXT,item_row_id INT,grade TEXT,durability REAL,stack_count INT,equipped INT,tab INT,enhance_level INT DEFAULT 0,option_choice TEXT,UNIQUE(character_id,tab,slot_index))",
+        "INSERT INTO game_character VALUES(7,'Hero',1,20,1000,0,0)",
+        "INSERT INTO InventoryExtendLevelInfo VALUES(1,32,0,'GeneralInfo_CN.xml')",
+        "INSERT INTO inventory_tab_map VALUES('CONSUME_TAB',1,'ROLE')",
+        "INSERT INTO ItemInfo VALUES(5,'Event_Bind_EnhanceStone','CONSUME_TAB',99,10,'MIDDLE',0.0)");
+    for (String sql : ddl) {
+      setSql(store, sql);
+    }
+  }
+
+  private static java.util.Map<String, Object> claimBp(
+      org.jfzr.data.dao.P12WaveStateDao dao, int characterId, int grade, int step) {
+    byte[] body = new org.jfzr.protocol.PacketWriter().u32(grade).u32(step).toByteArray();
+    var pkt = new org.jfzr.protocol.Packet(org.jfzr.feature.P12ProgressionMiscService.OP_REWARD_BATTLE_PASS, body);
+    var session = new org.jfzr.session.Session("bp-proof", null, org.jfzr.session.Stage.GAME);
+    session.playerSerial(701);
+    var out = new java.util.LinkedHashMap<String, Object>();
+    org.jfzr.feature.P12ProgressionMiscService.handleWave4(dao, characterId, session, "DailyTodoSystem", pkt, out);
+    return out;
+  }
+
+  private static void battlePassAuthorityAndSync(Path file) throws Exception {
+    need(!Files.exists(file), "refuse an existing database");
+    try (var store = new Database(file.toString())) {
+      seedBattlePassFixture(store);
+      var dao = new org.jfzr.data.dao.P12WaveStateDao(store);
+      var stepZero = claimBp(dao, 7, 1, 0);
+      need(Integer.valueOf(org.jfzr.feature.BattlePassRewardService.RESULT_INVALID_REQUEST).equals(stepZero.get("Result"))
+          && !stepZero.containsKey(org.jfzr.feature.P12StockSaveBridge.STOCK_GOLD_SYNC_KEY), "step=0 must fail");
+      var lockedStep = claimBp(dao, 7, 1, 1);
+      need(Integer.valueOf(org.jfzr.feature.BattlePassRewardService.RESULT_STEP_LOCKED).equals(lockedStep.get("Result")),
+          "locked step must fail");
+      org.jfzr.feature.BattlePassRewardService.advanceProgress(dao, 7, "S1", 3);
+      var lockedGrade = claimBp(dao, 7, 2, 1);
+      need(Integer.valueOf(org.jfzr.feature.BattlePassRewardService.RESULT_GRADE_LOCKED).equals(lockedGrade.get("Result")),
+          "locked grade must fail");
+      need(count(store, "SELECT COUNT(*) FROM progression_reward_claim") == 0
+          && count(store, "SELECT gold FROM game_character WHERE id=7") == 1000
+          && count(store, "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE character_id=7") == 0,
+          "rejected claims mutated DB");
+      org.jfzr.feature.BattlePassRewardService.configureSeason(dao, "S1", false, 100, 2);
+      need(Integer.valueOf(org.jfzr.feature.BattlePassRewardService.RESULT_SEASON_INACTIVE)
+          .equals(claimBp(dao, 7, 1, 1).get("Result")), "inactive season must fail");
+      org.jfzr.feature.BattlePassRewardService.configureSeason(dao, "S1", true, 100, 2);
+      var ok = claimBp(dao, 7, 1, 2);
+      need(Integer.valueOf(0).equals(ok.get("Result")) && Boolean.TRUE.equals(ok.get("RewardGranted"))
+          && Boolean.TRUE.equals(ok.get(org.jfzr.feature.P12StockSaveBridge.STOCK_GOLD_SYNC_KEY))
+          && ok.get(org.jfzr.feature.P12StockSaveBridge.STOCK_ITEMS_SYNC_KEY) instanceof List<?> items && !items.isEmpty(),
+          "valid claim must grant and mark gold+item sync");
+      need(count(store, "SELECT gold FROM game_character WHERE id=7") == 2500
+          && count(store, "SELECT SUM(stack_count) FROM character_inventory WHERE character_id=7") == 1,
+          "valid claim DB balances mismatch");
+      org.jfzr.feature.BattlePassRewardService.unlockGrade(dao, 7, "S1", 2, true);
+      verifyBattlePassConcurrencyAndRollback(store, dao);
+    }
+    System.out.println("PASS battle-pass auth, step=0 block, season gate, concurrent dedup, rollback, and asset sync");
+  }
+
+  private static void verifyBattlePassConcurrencyAndRollback(
+      Database store, org.jfzr.data.dao.P12WaveStateDao dao) throws Exception {
+    var gate = new java.util.concurrent.CountDownLatch(1);
+    var pool = java.util.concurrent.Executors.newFixedThreadPool(6);
+    var futures = new java.util.ArrayList<java.util.concurrent.Future<java.util.Map<String, Object>>>();
+    try {
+      for (int i = 0; i < 6; i++) {
+        futures.add(pool.submit(() -> {
+          gate.await();
+          return claimBp(dao, 7, 2, 3);
+        }));
+      }
+      gate.countDown();
+      int granted = 0;
+      int duplicates = 0;
+      for (var future : futures) {
+        var res = future.get(30, java.util.concurrent.TimeUnit.SECONDS);
+        if (Integer.valueOf(0).equals(res.get("Result"))) {
+          need(Boolean.TRUE.equals(res.get(org.jfzr.feature.P12StockSaveBridge.STOCK_GOLD_SYNC_KEY)), "sync missing");
+          granted++;
+        } else if (Integer.valueOf(org.jfzr.feature.BattlePassRewardService.RESULT_ALREADY_CLAIMED)
+            .equals(res.get("Result"))) {
+          need(!res.containsKey(org.jfzr.feature.P12StockSaveBridge.STOCK_GOLD_SYNC_KEY), "dup must not sync");
+          duplicates++;
+        }
+      }
+      need(granted == 1 && duplicates == 5, "concurrent claims granted=" + granted + " dup=" + duplicates);
+    } finally {
+      pool.shutdownNow();
+    }
+    need(count(store, "SELECT gold FROM game_character WHERE id=7") == 5250, "concurrent gold mismatch");
+    setSql(store, "UPDATE game_character SET gold=" + (Integer.MAX_VALUE - 10) + " WHERE id=7");
+    var overflow = claimBp(dao, 7, 1, 3);
+    need(Integer.valueOf(org.jfzr.feature.BattlePassRewardService.RESULT_DELIVERY_FAILED).equals(overflow.get("Result"))
+        && !overflow.containsKey(org.jfzr.feature.P12StockSaveBridge.STOCK_GOLD_SYNC_KEY)
+        && count(store, "SELECT COUNT(*) FROM progression_reward_claim WHERE reward_key='S1_g1_s3'") == 0,
+        "gold overflow must roll back claim and item");
+    setSql(store, "UPDATE game_character SET gold=5250 WHERE id=7");
+    setSql(store, "UPDATE ItemInfo SET MaxPossessionLimit=3 WHERE Id='Event_Bind_EnhanceStone'");
+    var bagFull = claimBp(dao, 7, 1, 3);
+    need(Integer.valueOf(org.jfzr.feature.BattlePassRewardService.RESULT_DELIVERY_FAILED).equals(bagFull.get("Result"))
+        && !bagFull.containsKey(org.jfzr.feature.P12StockSaveBridge.STOCK_GOLD_SYNC_KEY)
+        && count(store, "SELECT COUNT(*) FROM progression_reward_claim WHERE reward_key='S1_g1_s3'") == 0
+        && count(store, "SELECT gold FROM game_character WHERE id=7") == 5250,
+        "full inventory must roll back claim and gold");
+    setSql(store, "UPDATE ItemInfo SET MaxPossessionLimit=10 WHERE Id='Event_Bind_EnhanceStone'");
+    setSql(store, "CREATE TRIGGER bp_fault BEFORE INSERT ON progression_reward_claim "
+        + "BEGIN SELECT RAISE(ROLLBACK,'bp-db-fault'); END");
+    dbRejected(() -> claimBp(dao, 7, 1, 3), "bp-db-fault");
+    setSql(store, "DROP TRIGGER bp_fault");
+  }
+
   public static void main(String[] args) throws Exception {
     if (args.length == 3 && args[0].equals("--solo-cursor")) {
       questCursorFailure(Path.of(args[1]), args[2]);
@@ -509,6 +627,17 @@ public final class Phase19ProgressionProof {
       need(!Files.exists(file), "refuse to use an existing player database");
       monsterGrants(file);
       ignoredDeath(file.resolveSibling(file.getFileName() + ".ignored"));
+      battlePassAuthorityAndSync(file.resolveSibling(file.getFileName() + ".battlepass"));
+    } else {
+      Path tmp = Files.createTempDirectory("p19-bp-").resolve("battlepass.db");
+      try {
+        battlePassAuthorityAndSync(tmp);
+      } finally {
+        Files.deleteIfExists(tmp);
+        Files.deleteIfExists(tmp.resolveSibling(tmp.getFileName() + "-wal"));
+        Files.deleteIfExists(tmp.resolveSibling(tmp.getFileName() + "-shm"));
+        Files.deleteIfExists(tmp.getParent());
+      }
     }
   }
 }
