@@ -7,6 +7,8 @@
 package org.jfzr.data;
 
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.HexFormat;
 import java.sql.Connection;
 import java.sql.Statement;
 import java.sql.SQLException;
@@ -28,7 +30,11 @@ public final class DirectPurchaseMigration {
         throw new IllegalStateException("Missing direct-purchase business seed");
       }
       createCatalogTables(statement);
-      String sql = new String(input.readAllBytes(), StandardCharsets.UTF_8);
+      byte[] raw = input.readAllBytes();
+      if (generatedKeysComplete(statement, raw)) {
+        return;
+      }
+      String sql = new String(raw, StandardCharsets.UTF_8);
       for (String text : Database.splitStatements(sql)) {
         statement.execute(text);
       }
@@ -63,6 +69,34 @@ public final class DirectPurchaseMigration {
       new SeedTable("direct_purchase_relation", List.of("parent_oid_product", "ordinal")),
       new SeedTable("direct_purchase_seed_source", List.of("source_sha256")));
 
+  private static boolean generatedKeysComplete(Statement statement, byte[] source) throws Exception {
+    try (var index = DirectPurchaseMigration.class.getResourceAsStream("/direct_purchase_seed_key_index.sql")) {
+      if (index == null) {
+        return false; // Loose/older bytecode builds still run the complete authored-row path.
+      }
+      String sql = new String(index.readAllBytes(), StandardCharsets.UTF_8);
+      String digest = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(source));
+      if (!sql.startsWith("-- direct-purchase-source-sha256 " + digest + "\n")) {
+        return false; // A stale generated index is never a reason to skip verification.
+      }
+      try (var rows = statement.executeQuery(sql)) {
+        requireRegisteredIdentity(rows);
+        boolean registered = rows.getBoolean(1);
+        boolean ownSource = rows.getBoolean(2);
+        return (registered && !ownSource) || (ownSource && rows.getBoolean(4));
+      }
+    }
+  }
+
+  private static void requireRegisteredIdentity(java.sql.ResultSet rows) throws SQLException {
+    if (!rows.next()) {
+      throw new SQLException("Missing authored direct-purchase seed identity");
+    }
+    if (rows.getBoolean(2) && !rows.getBoolean(3)) {
+      throw new SQLException("Registered direct-purchase seed metadata differs from its identity");
+    }
+  }
+
   private static boolean differentRegisteredSource(Statement statement) throws SQLException {
     String sql = """
         SELECT EXISTS(SELECT 1 FROM direct_purchase_seed_source),
@@ -74,12 +108,7 @@ public final class DirectPurchaseMigration {
         LEFT JOIN direct_purchase_seed_source actual USING(source_sha256)
         """;
     try (var rows = statement.executeQuery(sql)) {
-      if (!rows.next()) {
-        throw new SQLException("Missing authored direct-purchase seed identity");
-      }
-      if (rows.getBoolean(2) && !rows.getBoolean(3)) {
-        throw new SQLException("Registered direct-purchase seed metadata differs from its identity");
-      }
+      requireRegisteredIdentity(rows);
       return rows.getBoolean(1) && !rows.getBoolean(2);
     }
   }
