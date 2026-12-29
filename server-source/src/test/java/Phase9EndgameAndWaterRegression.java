@@ -271,6 +271,7 @@ public final class Phase9EndgameAndWaterRegression {
     count += Phase9RoundTwoRegression.run();
     Phase9ForceToleranceRollbackRegression.runAll();
     Phase9LedgerPersistenceRegression.runAll();
+    Phase9HomesteadInventoryRegression.runAll();
     System.out.println("Phase9EndgameAndWaterRegression PASS assertions=" + count);
   }
 

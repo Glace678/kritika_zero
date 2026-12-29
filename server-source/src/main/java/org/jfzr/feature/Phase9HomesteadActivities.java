@@ -245,57 +245,52 @@ final class Phase9HomesteadActivities {
       Connection connection, long owner, String itemId, String tabCode, String grade, int count)
       throws SQLException {
     Set<String> cols = inventoryColumns(connection);
-    if (cols.isEmpty() || !cols.contains("character_id") || !cols.contains("item_id")) {
-      return;
+    if (!cols.containsAll(Set.of("character_id", "item_id", "stack_count"))) {
+      throw new SQLException("Ordinary homestead inventory is unavailable");
     }
-    int tab = InventoryTabIndex.of(tabCode);
-    boolean full =
-        cols.contains("slot_key")
-            && cols.contains("slot_index")
-            && cols.contains("item_serial")
-            && cols.contains("tab");
-    if (!full) {
-      exec(
-          connection,
+    String total = "SELECT coalesce(sum(stack_count),0) FROM character_inventory "
+        + "WHERE character_id=? AND item_id=?";
+    long before = one(connection, total, owner, itemId);
+    boolean full = cols.containsAll(Set.of("slot_key", "slot_index", "item_serial", "tab", "equipped"));
+    int changed;
+    if (full) {
+      changed = grantSlottedInventory(connection, owner, itemId, InventoryTabIndex.of(tabCode), grade, count);
+    } else {
+      changed = exec(connection,
           "INSERT INTO character_inventory(character_id,item_id,stack_count) VALUES(?,?,?)",
-          owner,
-          itemId,
-          count);
-      return;
+          owner, itemId, count);
     }
-    int updated =
-        exec(
-            connection,
-            "UPDATE character_inventory SET stack_count=stack_count+? "
-                + "WHERE character_id=? AND item_id=? AND tab=? AND equipped=0",
-            count,
-            owner,
-            itemId,
-            tab);
-    if (updated > 0) {
-      return;
+    if (changed != 1 || one(connection, total, owner, itemId) != Math.addExact(before, count)) {
+      throw new SQLException("Ordinary homestead inventory reward was not persisted");
     }
-    int nextSlot =
-        (int)
-            one(
-                connection,
-                "SELECT coalesce(max(slot_index),-1)+1 FROM character_inventory WHERE character_id=? AND tab=?",
-                owner,
-                tab);
-    long serial = Math.max(1L, one(connection, "SELECT coalesce(max(item_serial),0)+1 FROM character_inventory"));
+  }
+
+  private static int grantSlottedInventory(
+      Connection connection, long owner, String itemId, int tab, String grade, int count)
+      throws SQLException {
+    long stack = one(connection,
+        "SELECT coalesce((SELECT rowid FROM character_inventory WHERE character_id=? AND item_id=? "
+            + "AND tab=? AND equipped=0 ORDER BY slot_index,rowid LIMIT 1),0)", owner, itemId, tab);
+    if (stack != 0) {
+      String quantity = "SELECT stack_count FROM character_inventory WHERE rowid=?";
+      long before = one(connection, quantity, stack);
+      int changed = exec(connection,
+          "UPDATE character_inventory SET stack_count=stack_count+? WHERE rowid=?", count, stack);
+      if (changed != 1 || one(connection, quantity, stack) != Math.addExact(before, count)) {
+        throw new SQLException("Ordinary homestead stack increase was not persisted");
+      }
+      return changed;
+    }
+    int nextSlot = (int) one(connection,
+        "SELECT coalesce(max(slot_index),-1)+1 FROM character_inventory WHERE character_id=? AND tab=?",
+        owner, tab);
+    long serial = Math.max(1L, one(connection,
+        "SELECT coalesce(max(item_serial),0)+1 FROM character_inventory"));
     int slotKey = 0x5362 + (tab * 64) + nextSlot;
-    exec(
-        connection,
-        "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_id,grade,stack_count,equipped,tab) "
-            + "VALUES(?,?,?,?,?,?,?,0,?)",
-        owner,
-        slotKey,
-        nextSlot,
-        serial,
-        itemId,
-        grade,
-        count,
-        tab);
+    return exec(connection,
+        "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_id,grade,"
+            + "stack_count,equipped,tab) VALUES(?,?,?,?,?,?,?,0,?)",
+        owner, slotKey, nextSlot, serial, itemId, grade, count, tab);
   }
 
   private static Set<String> inventoryColumns(Connection connection) throws SQLException {
