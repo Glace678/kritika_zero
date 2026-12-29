@@ -67,13 +67,26 @@ public final class Phase9WireSoulInventory {
 
   static void createSoul(Phase9Expansion ctx, Connection connection, String kind, int level)
       throws SQLException {
+    createSoul(ctx, connection, kind, level, false);
+  }
+
+  static void createSoul(
+      Phase9Expansion ctx, Connection connection, String kind, int level, boolean identified)
+      throws SQLException {
     require(kind != null && !kind.isBlank());
     require(level >= 0 && level <= SoulInventorySlotSupport.MAX_SOUL_LEVEL);
     require(one(connection, "SELECT count(*) FROM SoulInfo WHERE Id=?", kind) > 0);
+    SoulInventorySlotSupport.syncMissingSlotsInTxn(connection, ctx.owner);
     require(
         one(connection, "SELECT count(*) FROM p9_souls WHERE owner=?", ctx.owner)
             < MAX_SOUL_CAPACITY);
-    exec(connection, "INSERT INTO p9_souls(owner,kind,lvl) VALUES(?,?,?)", ctx.owner, kind, level);
+    exec(
+        connection,
+        "INSERT INTO p9_souls(owner,kind,identified,lvl) VALUES(?,?,?,?)",
+        ctx.owner,
+        kind,
+        identified ? 1 : 0,
+        level);
     long oid = one(connection, "SELECT last_insert_rowid()");
     SoulInventorySlotSupport.assignFirstFreeSlotIfTracked(connection, ctx.owner, oid);
     ctx.data.added.add(readSoul(ctx, connection, oid));
@@ -112,7 +125,8 @@ public final class Phase9WireSoulInventory {
       require(
           exec(
                   connection,
-                  "UPDATE p9_souls SET lvl=lvl+1 WHERE owner=? AND oid=? AND lvl<?",
+                  "UPDATE p9_souls SET lvl=lvl+1 WHERE owner=? AND oid=?"
+                      + " AND identified=1 AND lvl<?",
                   ctx.owner,
                   id,
                   SoulInventorySlotSupport.MAX_SOUL_LEVEL)
@@ -209,14 +223,18 @@ public final class Phase9WireSoulInventory {
 
     require(op == 0x24FC || op == 0x3913);
     List<Long> ids = resolveBatchIds(ctx, request, op);
-    String kind = deleteBatchSouls(ctx, connection, ids, op);
+    BatchDeleteSummary summary = deleteBatchSouls(ctx, connection, ids, op);
     if (op == 0x24FC) {
-      createSoul(ctx, connection, kind, 1);
+      int outputLevel =
+          Math.min(SoulInventorySlotSupport.MAX_SOUL_LEVEL, Math.max(1, summary.maxLevel()));
+      createSoul(ctx, connection, summary.kind(), outputLevel, summary.allIdentified());
     } else {
       ctx.game.credit(connection, "P9_Essence", ids.size());
     }
     return ids.size();
   }
+
+  private record BatchDeleteSummary(String kind, int maxLevel, boolean allIdentified) {}
 
   private static List<Long> resolveBatchIds(
       Phase9Expansion ctx, Phase9Wire.Request request, int op) {
@@ -234,15 +252,20 @@ public final class Phase9WireSoulInventory {
     return ids;
   }
 
-  private static String deleteBatchSouls(
+  private static BatchDeleteSummary deleteBatchSouls(
       Phase9Expansion ctx, Connection connection, List<Long> ids, int op) throws SQLException {
+    SoulInventorySlotSupport.syncMissingSlotsInTxn(connection, ctx.owner);
     String kind = null;
+    int maxLevel = 0;
+    boolean allIdentified = true;
     Set<Long> seen = new HashSet<>();
     for (Long oid : ids) {
       require(oid != null && oid > 0 && seen.add(oid));
       var row = readSoul(ctx, connection, oid);
       require(!row.equipped() && (op != 0x24FC || kind == null || kind.equals(row.kind())));
       kind = row.kind();
+      maxLevel = Math.max(maxLevel, row.level());
+      allIdentified = allIdentified && row.identified();
       ctx.data.deleted.add(row);
       require(
           exec(
@@ -253,6 +276,6 @@ public final class Phase9WireSoulInventory {
               == 1);
       SoulInventorySlotSupport.deleteSlotIfTracked(connection, ctx.owner, oid);
     }
-    return kind;
+    return new BatchDeleteSummary(kind, maxLevel, allIdentified);
   }
 }
