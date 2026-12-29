@@ -1,6 +1,6 @@
 // 【模块职责】解析称号原版属性、校验限时/活动到期状态并计算续期叠加时间。
 // 【上游入口与下游输出】TitleSelection 与 TitleSelectionSync 调用；读写 character_quest_title_meta。
-// 【线程模型与不变量】永久称号 expires_at<=0 永不降级为限时；到期判定为 expires_at>0 且 now>=expires_at。
+// 【线程模型与不变量】永久称号 expires_at==0 永不降级为限时；缺元数据的相对时长限时称号按已到期处理。
 // 【安全修改指南（供人类与轻量 AI 阅读）】变更后运行 LoopG09TitleSnapshotCombatPowerRegression 核验到期与续期。
 
 package org.jfzr.feature;
@@ -17,6 +17,7 @@ import org.jfzr.data.dao.QuestRulesDao;
 
 final class TitleLifecycle {
   private static final long EPOCH_THRESHOLD_SEC = 1_000_000_000L;
+  static final long MISSING_TIMED_EXPIRY = -1L;
 
   private TitleLifecycle() {}
 
@@ -25,7 +26,11 @@ final class TitleLifecycle {
       Map<String, Double> periodStatus,
       List<String> eventOptions,
       long periodDurationSeconds,
-      long fixedExpiryEpochSec) {}
+      long fixedExpiryEpochSec) {
+    boolean isTimedDefinition() {
+      return periodDurationSeconds > 0L || fixedExpiryEpochSec > 0L;
+    }
+  }
 
   record MetaRow(boolean present, List<String> eventOptions, long expiresAt) {
     static final MetaRow EMPTY = new MetaRow(false, List.of(), 0L);
@@ -84,14 +89,23 @@ final class TitleLifecycle {
   }
 
   static boolean isActiveAt(long expiresAt, long nowEpochSec) {
-    return expiresAt <= 0L || nowEpochSec < expiresAt;
+    if (expiresAt == 0L) {
+      return true;
+    }
+    return expiresAt > 0L && nowEpochSec < expiresAt;
   }
 
   static long resolveExpiresAt(MetaRow meta, ParsedDefinition definition) {
     if (meta.present()) {
       return Math.max(0L, meta.expiresAt());
     }
-    return Math.max(0L, definition.fixedExpiryEpochSec());
+    if (definition.fixedExpiryEpochSec() > 0L) {
+      return definition.fixedExpiryEpochSec();
+    }
+    if (definition.isTimedDefinition()) {
+      return MISSING_TIMED_EXPIRY;
+    }
+    return 0L;
   }
 
   static List<String> resolveEventOptions(MetaRow meta, ParsedDefinition definition) {
@@ -118,10 +132,10 @@ final class TitleLifecycle {
     if (durationSeconds < 0L) {
       throw new IllegalArgumentException("Invalid title duration");
     }
-    if (durationSeconds == 0L || currentExpiresAt <= 0L) {
+    if (durationSeconds == 0L || currentExpiresAt == 0L) {
       return 0L;
     }
-    long base = Math.max(currentExpiresAt, nowEpochSec);
+    long base = currentExpiresAt < 0L ? nowEpochSec : Math.max(currentExpiresAt, nowEpochSec);
     if (base > Long.MAX_VALUE - durationSeconds) {
       return Long.MAX_VALUE;
     }

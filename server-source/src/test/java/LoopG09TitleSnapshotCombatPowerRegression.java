@@ -50,6 +50,10 @@ public final class LoopG09TitleSnapshotCombatPowerRegression {
     return new Database(dbPath.toString(), SoloBalance.from(props));
   }
 
+  private static Database openNonSoloDb(Path dbPath) {
+    return new Database(dbPath.toString(), SoloBalance.VANILLA);
+  }
+
   private static void seedTitleSchema(Database db) throws Exception {
     exec(db, "CREATE TABLE game_character(id INTEGER PRIMARY KEY, delete_at TEXT)");
     exec(db, "INSERT INTO game_character(id, delete_at) VALUES(1, NULL),(2, NULL)");
@@ -212,6 +216,118 @@ public final class LoopG09TitleSnapshotCombatPowerRegression {
       check(upgraded == 0L, "duration=0 renewal must upgrade timed title to permanent");
     }
     System.out.println("PASS title lifecycle: expiry, auto-unequip, renewal stacking, mutual exclusion, bonuses");
+  }
+
+  private static void testRenewalGuardsAndMissingMetaTimedTitle(Path tempDir) throws Exception {
+    Path dbPath = tempDir.resolve("title-guards-missing-meta.db");
+    long baseNow = 1_755_000_000L;
+
+    try (Database db = openSoloDb(dbPath)) {
+      seedTitleSchema(db);
+      exec(
+          db,
+          "INSERT INTO quest_title_definition VALUES('Title_EmptyPeriod',"
+              + "'<item><PeriodOption/><Status type=\"associative_array\">"
+              + "<item type=\"pair\"><key value=\"AttackPower\"/><value value=\"10\"/></item>"
+              + "</Status></item>')");
+      exec(db, "INSERT INTO game_character(id, delete_at) VALUES(3, '2026-01-01 00:00:00')");
+      exec(
+          db,
+          "INSERT INTO character_quest_title(character_id, title_id, source_quest) VALUES"
+              + "(1, 'Title_EmptyPeriod', 'Q4'),"
+              + "(3, 'Title_Perm', 'Q5'),"
+              + "(3, 'Title_Timed', 'Q6')");
+      exec(
+          db,
+          "INSERT INTO character_quest_title_meta(character_id, title_id, event_options, expires_at)"
+              + " VALUES(3, 'Title_Timed', 'Rare_Drop_05', "
+              + (baseNow + 7200L)
+              + ")");
+
+      // 1. Soft-deleted character is rejected by isOwnedActiveAt and renewAt.
+      check(
+          !TitleSelection.isOwnedActiveAt(db, 3L, "Title_Perm", baseNow),
+          "deleted character must not be reported as owning active permanent title");
+      check(
+          !TitleSelection.isOwnedActiveAt(db, 3L, "Title_Timed", baseNow),
+          "deleted character must not be reported as owning active timed title");
+      boolean deletedRenewRejected = false;
+      try {
+        TitleSelection.renewAt(db, 3L, "Title_Timed", 1000L, baseNow);
+      } catch (IllegalArgumentException expected) {
+        deletedRenewRejected = true;
+      }
+      check(deletedRenewRejected, "renewAt must reject soft-deleted character");
+      check(
+          queryLong(
+                  db,
+                  "SELECT expires_at FROM character_quest_title_meta"
+                      + " WHERE character_id=3 AND title_id='Title_Timed'")
+              == baseNow + 7200L,
+          "rejected renewAt for deleted character must not mutate meta");
+
+      // 2. Relative-duration timed title with missing meta row must NOT be treated as permanent.
+      check(
+          !TitleSelection.isOwnedActiveAt(db, 1L, "Title_Timed", baseNow),
+          "missing-meta relative timed title must be inactive/expired, not permanent");
+      boolean missingMetaEquipRejected = false;
+      try {
+        TitleSelection.setAt(db, 1L, 1, "Title_Timed", baseNow);
+      } catch (IllegalArgumentException expected) {
+        missingMetaEquipRejected = true;
+      }
+      check(missingMetaEquipRejected, "equipping missing-meta relative timed title must fail");
+      long recoveredExpiry = TitleSelection.renewAt(db, 1L, "Title_Timed", 3600L, baseNow);
+      check(
+          recoveredExpiry == baseNow + 3600L,
+          "renewAt on missing-meta relative timed title must initialize now + duration");
+      check(
+          TitleSelection.isOwnedActiveAt(db, 1L, "Title_Timed", baseNow),
+          "renewed relative timed title must become active");
+      TitleSelection.setAt(db, 1L, 1, "Title_Timed", baseNow);
+
+      // 3. Explicit duration=0 upgrade on missing-meta relative timed title still upgrades to permanent.
+      exec(
+          db,
+          "DELETE FROM character_quest_title_meta WHERE character_id=1 AND title_id='Title_Timed'");
+      check(
+          !TitleSelection.isOwnedActiveAt(db, 1L, "Title_Timed", baseNow),
+          "after removing meta row, relative timed title must again be inactive");
+      long explicitPerm = TitleSelection.renewAt(db, 1L, "Title_Timed", 0L, baseNow);
+      check(explicitPerm == 0L, "duration=0 renewal must still upgrade missing-meta timed title to permanent");
+      check(
+          TitleSelection.isOwnedActiveAt(db, 1L, "Title_Timed", baseNow + 999_999L),
+          "upgraded title must remain permanently active");
+
+      // 4. Empty <PeriodOption/> title without meta row remains permanent.
+      check(
+          TitleSelection.isOwnedActiveAt(db, 1L, "Title_EmptyPeriod", baseNow),
+          "empty PeriodOption title must be treated as permanent");
+      long emptyPeriodRenew = TitleSelection.renewAt(db, 1L, "Title_EmptyPeriod", 600L, baseNow);
+      check(emptyPeriodRenew == 0L, "empty PeriodOption permanent title must never downgrade");
+    }
+
+    // 5. Non-solo mode rejects renewAt without writing to DB.
+    try (Database nonSoloDb = openNonSoloDb(dbPath)) {
+      exec(
+          nonSoloDb,
+          "DELETE FROM character_quest_title_meta WHERE character_id=1 AND title_id='Title_Timed'");
+      boolean nonSoloRejected = false;
+      try {
+        TitleSelection.renewAt(nonSoloDb, 1L, "Title_Timed", 1000L, baseNow);
+      } catch (IllegalArgumentException expected) {
+        nonSoloRejected = true;
+      }
+      check(nonSoloRejected, "renewAt must reject when solo mode is disabled");
+      check(
+          queryLong(
+                  nonSoloDb,
+                  "SELECT count(*) FROM character_quest_title_meta"
+                      + " WHERE character_id=1 AND title_id='Title_Timed'")
+              == 0L,
+          "rejected non-solo renewAt must not write meta row");
+    }
+    System.out.println("PASS title guards & missing-meta timed title: solo guard, deleted owner, missing meta recovery, empty PeriodOption");
   }
 
   private static void testCombatPowerPrecisionAndBounds(Path tempDir) throws Exception {
@@ -441,6 +557,7 @@ public final class LoopG09TitleSnapshotCombatPowerRegression {
     Path tempDir = Files.createTempDirectory("loop-g09-reg-");
     try {
       testTitleLifecycleAndRenewal(tempDir);
+      testRenewalGuardsAndMissingMetaTimedTitle(tempDir);
       testCombatPowerPrecisionAndBounds(tempDir);
       testSnapshotProjectionAndReloginParity(tempDir);
       System.out.println("ALL LOOP G09 REGRESSION CHECKS PASSED");
