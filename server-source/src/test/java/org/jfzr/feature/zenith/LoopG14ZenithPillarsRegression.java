@@ -59,6 +59,7 @@ public final class LoopG14ZenithPillarsRegression {
       verifyExplorationUnlockPersistence(tempDir);
       verifyReturneeWishlistIdempotency(tempDir);
       verifyTownWeatherClockCrossDayAndBuffs(tempDir);
+      ZenithPillarHubStatusLifecycleRegression.verifyAll(tempDir);
       System.out.println("LOOP_G14_ZENITH_PILLARS_REGRESSION_PASSED");
     } finally {
       deleteTree(tempDir);
