@@ -18,6 +18,7 @@ public final class HitFeedbackValidator {
 
   private final LinkedHashMap<ContactId, Long> seen = new LinkedHashMap<>();
   private final LinkedHashMap<Integer, Long> lastBasicByTarget = new LinkedHashMap<>();
+  private final LinkedHashMap<Long, Long> lastPairContact = new LinkedHashMap<>();
   private static final long RETENTION = 8_000_000_000L;
   private static final int LIMIT = 8192;
 
@@ -37,7 +38,7 @@ public final class HitFeedbackValidator {
     if (last != null && !(now - last >= windowNanos)) {
       return false;
     }
-    evictExpiredBasics(now, windowNanos);
+    evictExpired(lastBasicByTarget, now, windowNanos);
     if (lastBasicByTarget.size() >= LIMIT && !lastBasicByTarget.containsKey(target)) {
       var oldest = lastBasicByTarget.keySet().iterator().next();
       lastBasicByTarget.remove(oldest);
@@ -47,9 +48,32 @@ public final class HitFeedbackValidator {
     return true;
   }
 
-  private void evictExpiredBasics(long now, long windowNanos) {
+  public synchronized boolean claimPair(int attacker, int target, long now) {
+    return claimPair(attacker, target, now, BASIC_MIN_INTERVAL_NANOS);
+  }
+
+  public synchronized boolean claimPair(int attacker, int target, long now, long windowNanos) {
+    if ((attacker == 0 && target == 0) || windowNanos <= 0) {
+      return false;
+    }
+    long key = (((long) attacker) << 32) | (target & 0xFFFFFFFFL);
+    Long last = lastPairContact.get(key);
+    if (last != null && !(now - last >= windowNanos)) {
+      return false;
+    }
+    evictExpired(lastPairContact, now, windowNanos);
+    if (lastPairContact.size() >= LIMIT && !lastPairContact.containsKey(key)) {
+      var oldest = lastPairContact.keySet().iterator().next();
+      lastPairContact.remove(oldest);
+    }
+    lastPairContact.remove(key);
+    lastPairContact.put(key, now);
+    return true;
+  }
+
+  private static void evictExpired(LinkedHashMap<?, Long> map, long now, long windowNanos) {
     long retention = Math.max(RETENTION, windowNanos);
-    var it = lastBasicByTarget.entrySet().iterator();
+    var it = map.entrySet().iterator();
     while (it.hasNext()) {
       if (now - it.next().getValue() >= retention) {
         it.remove();
@@ -105,6 +129,7 @@ public final class HitFeedbackValidator {
   public synchronized void reset() {
     seen.clear();
     lastBasicByTarget.clear();
+    lastPairContact.clear();
     Arrays.fill(retired, 0);
   }
 
