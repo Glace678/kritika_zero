@@ -167,6 +167,8 @@ public final class Database implements AutoCloseable {
   static final class ReadTurn {
     Connection idle;
     boolean ended;
+    io.netty.util.concurrent.GenericFutureListener<io.netty.util.concurrent.Future<Object>>
+        listener;
   }
 
   public Connection open() throws SQLException {
@@ -236,12 +238,14 @@ public final class Database implements AutoCloseable {
       return known;
     }
     var installed = new ReadTurn();
+    installed.listener = ignored -> finishTurn(executor, installed);
     turns.put(executor, installed);
     try {
-      executor.terminationFuture().addListener(ignored -> finishTurn(executor, installed));
+      executor.terminationFuture().addListener(installed.listener);
       return installed;
     } catch (RuntimeException stopped) {
       turns.remove(executor, installed);
+      installed.listener = null;
       log.debug("Event loop closed before its SQLite reader cache was installed", stopped);
       return null;
     }
@@ -251,6 +255,7 @@ public final class Database implements AutoCloseable {
       io.netty.util.concurrent.EventExecutor executor, ReadTurn turn) {
     turns.remove(executor, turn);
     turn.ended = true;
+    turn.listener = null;
     if (turn.idle != null) {
       closePhysical(turn.idle);
       turn.idle = null;
@@ -260,16 +265,40 @@ public final class Database implements AutoCloseable {
   synchronized void release(ReadTurn turn, Connection inputConnection, boolean reusable)
       throws SQLException {
     checkedOut.remove(inputConnection);
-    if (turn != null
-        && reusable
-        && !closed
-        && !turn.ended
-        && turn.idle == null
-        && !inputConnection.isClosed()) {
-      turn.idle = inputConnection;
+    boolean parked = false;
+    Throwable primary = null;
+    try {
+      if (turn != null
+          && reusable
+          && !closed
+          && !turn.ended
+          && turn.idle == null
+          && !inputConnection.isClosed()) {
+        turn.idle = inputConnection;
+        parked = true;
+      }
+    } catch (Throwable failure) {
+      primary = failure;
+      throw failure;
+    } finally {
+      if (!parked) {
+        closePhysicalAfterFailure(inputConnection, primary);
+      }
+    }
+  }
+
+  private void closePhysicalAfterFailure(Connection inputConnection, Throwable primary) {
+    if (primary == null) {
+      closePhysical(inputConnection);
       return;
     }
-    closePhysical(inputConnection);
+    try {
+      closePhysical(inputConnection);
+    } catch (Throwable closeFailure) {
+      if (closeFailure != primary) {
+        primary.addSuppressed(closeFailure);
+      }
+    }
   }
 
   private static void closeCachedStatement(java.sql.PreparedStatement statement) {
@@ -301,8 +330,10 @@ public final class Database implements AutoCloseable {
       return;
     }
     closed = true;
-    for (ReadTurn currentTurn : turns.values()) {
+    for (var entry : turns.entrySet()) {
+      ReadTurn currentTurn = entry.getValue();
       currentTurn.ended = true;
+      unbindTerminationListener(entry.getKey(), currentTurn);
       if (currentTurn.idle != null) {
         closePhysical(currentTurn.idle);
         currentTurn.idle = null;
@@ -314,8 +345,28 @@ public final class Database implements AutoCloseable {
     }
 
     checkedOut.clear();
+    if (!prepared.isEmpty()) {
+      for (Connection orphan : List.copyOf(prepared.keySet())) {
+        closePhysical(orphan);
+      }
+      prepared.clear();
+    }
     if (!readOnlySnapshot) {
       checkpoint();
+    }
+  }
+
+  private static void unbindTerminationListener(
+      io.netty.util.concurrent.EventExecutor executor, ReadTurn turn) {
+    var listener = turn.listener;
+    if (listener == null) {
+      return;
+    }
+    turn.listener = null;
+    try {
+      executor.terminationFuture().removeListener(listener);
+    } catch (RuntimeException failure) {
+      log.debug("Could not remove SQLite reader termination listener", failure);
     }
   }
 
