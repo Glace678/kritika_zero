@@ -1,0 +1,286 @@
+// 【模块职责】验证 GameHandler 在 OP_SWITCH_CHANNEL 认领成功后踢旧保新、断连不误删及并发切线唯一性。
+// 【上游入口与下游输出】使用隔离临时 SQLite 库、EmbeddedChannel 与真实 GameContext/GameHandler 链路验证。
+// 【线程模型与不变量】任一时刻同账号最多保留 1 条未撤销的活跃 Stage.GAME 会话，测试结束清理全部临时资源。
+// 【安全修改指南（供人类与轻量 AI 阅读）】仅在隔离临时库运行，不触碰真实存档；修改 GameHandler 切线逻辑后须复跑本用例。
+package org.jfzr.handler;
+
+import io.netty.buffer.ByteBuf;
+import io.netty.channel.embedded.EmbeddedChannel;
+import java.lang.reflect.Constructor;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.atomic.AtomicReference;
+import org.jfzr.balance.SoloBalance;
+import org.jfzr.config.ServerConfig;
+import org.jfzr.data.Database;
+import org.jfzr.game.GameContext;
+import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketReader;
+import org.jfzr.protocol.PacketWriter;
+import org.jfzr.session.Session;
+import org.jfzr.session.Stage;
+
+public final class GameSessionUniquenessRegression {
+  private static int checks;
+
+  private GameSessionUniquenessRegression() {}
+
+  public static void main(String[] args) throws Exception {
+    System.setProperty("jfzr.replay.legacyFallback", "false");
+    Path dir = Files.createTempDirectory("game-session-uniqueness-");
+    var config = buildConfig(dir.resolve("test.db"), dir.toString());
+    var db = new Database(config.databasePath(), SoloBalance.VANILLA);
+    GameContext ctx = null;
+    try {
+      seedTempDb(db);
+      ctx = constructContext(config, db);
+      var handler = new GameHandler(ctx);
+      testKickOldKeepNew(ctx, handler);
+      testOldDisconnectPreservesNewSession(ctx, handler);
+      testConcurrentSwitchRace(ctx, handler);
+      System.out.println("PASS GameSessionUniquenessRegression checks=" + checks);
+    } finally {
+      if (ctx != null) {
+        ctx.close();
+      } else {
+        db.close();
+      }
+      deleteTempDb(dir);
+    }
+  }
+
+  private static void testKickOldKeepNew(GameContext ctx, GameHandler handler) {
+    String account = "acct_kick_old";
+    var ch1 = new EmbeddedChannel();
+    var ch2 = new EmbeddedChannel();
+    try {
+      Session s1 = registerGameSession(ctx, "s1", ch1);
+      handler.onPacket(s1, issueSwitchPacket(ctx, account));
+      check(!s1.isRevoked() && ch1.isOpen(), "s1 active after initial switch");
+      check(account.equals(s1.account()), "s1 bound to account");
+      drainOutbound(ch1);
+
+      Session s2 = registerGameSession(ctx, "s2", ch2);
+      handler.onPacket(s2, issueSwitchPacket(ctx, account));
+      check(s1.isRevoked(), "s1 revoked after s2 switch");
+      check(!ch1.isOpen(), "s1 channel closed after s2 switch");
+      check(!s2.isRevoked() && ch2.isOpen(), "s2 remains active");
+      drainOutbound(ch1);
+      drainOutbound(ch2);
+
+      handler.onPacket(s1, new Packet(OpcodeCatalog.OP_REQUEST_SERVER_TIME, new byte[0]));
+      check(drainOutbound(ch1) == 0, "revoked s1 uplink blocked without routing");
+
+      handler.onPacket(s2, new Packet(OpcodeCatalog.OP_REQUEST_SERVER_TIME, new byte[0]));
+      check(drainOutbound(ch2) > 0, "active s2 uplink still routed normally");
+
+      ctx.sessions().remove(s1);
+      ctx.sessions().remove(s2);
+      handler.onDisconnect(s2);
+    } finally {
+      ch1.finishAndReleaseAll();
+      ch2.finishAndReleaseAll();
+    }
+  }
+
+  private static void testOldDisconnectPreservesNewSession(GameContext ctx, GameHandler handler) {
+    String account = "acct_async_disconnect";
+    var ch1 = new EmbeddedChannel();
+    var ch2 = new EmbeddedChannel();
+    var ch3 = new EmbeddedChannel();
+    try {
+      Session s1 = registerGameSession(ctx, "d1", ch1);
+      handler.onPacket(s1, issueSwitchPacket(ctx, account));
+
+      Session s2 = registerGameSession(ctx, "d2", ch2);
+      handler.onPacket(s2, issueSwitchPacket(ctx, account));
+      check(s1.isRevoked() && !ch1.isOpen(), "d1 evicted by d2");
+      check(!s2.isRevoked() && ch2.isOpen(), "d2 active after replacing d1");
+
+      // Simulate delayed async disconnect of evicted d1 and remove d2 from SessionManager so that
+      // only activeGameSessions tracks d2 — proving onDisconnect(d1) did not clear d2's entry.
+      ctx.sessions().remove(s1);
+      handler.onDisconnect(s1);
+      ctx.sessions().remove(s2);
+
+      Session s3 = registerGameSession(ctx, "d3", ch3);
+      handler.onPacket(s3, issueSwitchPacket(ctx, account));
+      check(s2.isRevoked() && !ch2.isOpen(), "d2 still tracked and evicted by d3");
+      check(!s3.isRevoked() && ch3.isOpen(), "d3 remains active");
+
+      ctx.sessions().remove(s3);
+      handler.onDisconnect(s3);
+    } finally {
+      ch1.finishAndReleaseAll();
+      ch2.finishAndReleaseAll();
+      ch3.finishAndReleaseAll();
+    }
+  }
+
+  private static void testConcurrentSwitchRace(GameContext ctx, GameHandler handler) throws Exception {
+    for (int round = 0; round < 20; round++) {
+      String account = "acct_race_" + round;
+      runConcurrentRound(ctx, handler, account, round);
+    }
+  }
+
+  private static void runConcurrentRound(
+      GameContext ctx, GameHandler handler, String account, int round) throws Exception {
+    var ch1 = new EmbeddedChannel();
+    var ch2 = new EmbeddedChannel();
+    Session s1 = registerGameSession(ctx, "r1-" + round, ch1);
+    Session s2 = registerGameSession(ctx, "r2-" + round, ch2);
+    Packet p1 = issueSwitchPacket(ctx, account);
+    Packet p2 = issueSwitchPacket(ctx, account);
+    var barrier = new CyclicBarrier(2);
+    var failure = new AtomicReference<Throwable>();
+    Thread t1 = startSwitchThread(handler, s1, p1, barrier, failure);
+    Thread t2 = startSwitchThread(handler, s2, p2, barrier, failure);
+    try {
+      t1.join(5000L);
+      t2.join(5000L);
+      check(!t1.isAlive() && !t2.isAlive(), "concurrent switch threads completed");
+      if (failure.get() != null) {
+        throw new AssertionError("concurrent switch threw exception", failure.get());
+      }
+      boolean s1Alive = !s1.isRevoked() && ch1.isOpen();
+      boolean s2Alive = !s2.isRevoked() && ch2.isOpen();
+      boolean s1Dead = s1.isRevoked() && !ch1.isOpen();
+      boolean s2Dead = s2.isRevoked() && !ch2.isOpen();
+      check((s1Alive && s2Dead) || (s2Alive && s1Dead),
+          "exactly one active session after race round=" + round
+              + " s1(revoked=" + s1.isRevoked() + ",open=" + ch1.isOpen() + ")"
+              + " s2(revoked=" + s2.isRevoked() + ",open=" + ch2.isOpen() + ")");
+    } finally {
+      ctx.sessions().remove(s1);
+      ctx.sessions().remove(s2);
+      handler.onDisconnect(s1);
+      handler.onDisconnect(s2);
+      ch1.finishAndReleaseAll();
+      ch2.finishAndReleaseAll();
+    }
+  }
+
+  private static Thread startSwitchThread(
+      GameHandler handler,
+      Session session,
+      Packet packet,
+      CyclicBarrier barrier,
+      AtomicReference<Throwable> failure) {
+    Thread thread =
+        new Thread(
+            () -> {
+              try {
+                barrier.await();
+                handler.onPacket(session, packet);
+              } catch (Throwable ex) {
+                failure.compareAndSet(null, ex);
+              }
+            });
+    thread.start();
+    return thread;
+  }
+
+  private static Session registerGameSession(GameContext ctx, String id, EmbeddedChannel channel) {
+    Session session = new Session(id, channel, Stage.GAME);
+    ctx.sessions().add(session);
+    return session;
+  }
+
+  private static Packet issueSwitchPacket(GameContext ctx, String account) {
+    var gatewayChannel = new EmbeddedChannel();
+    try {
+      Session gatewaySession = new Session("gw-" + account, gatewayChannel, Stage.GATEWAY);
+      gatewaySession.account(account);
+      Packet allow = ctx.loginFrames().allowSwitchChannel(gatewaySession);
+      PacketReader reader = new PacketReader(allow.body());
+      reader.u32(); // result
+      String channelId = readWide(reader);
+      String accountId = readWide(reader);
+      String sessionKey = readWide(reader);
+      PacketWriter writer = new PacketWriter();
+      writeWide(writer, channelId);
+      writeWide(writer, accountId);
+      writeWide(writer, sessionKey);
+      return new Packet(OpcodeCatalog.OP_SWITCH_CHANNEL, writer.toByteArray());
+    } finally {
+      gatewayChannel.finishAndReleaseAll();
+    }
+  }
+
+  private static String readWide(PacketReader reader) {
+    int count = reader.u16();
+    byte[] raw = reader.bytes(count * 2);
+    return new String(raw, 0, raw.length - 2, StandardCharsets.UTF_16LE);
+  }
+
+  private static void writeWide(PacketWriter writer, String text) {
+    byte[] utf16 = text.getBytes(StandardCharsets.UTF_16LE);
+    writer.u16(text.length() + 1);
+    writer.bytes(utf16);
+    writer.u16(0);
+  }
+
+  private static int drainOutbound(EmbeddedChannel channel) {
+    channel.runPendingTasks();
+    int count = 0;
+    for (Object msg = channel.readOutbound(); msg != null; msg = channel.readOutbound()) {
+      if (msg instanceof ByteBuf buf) {
+        buf.release();
+      }
+      count++;
+    }
+    return count;
+  }
+
+  private static ServerConfig buildConfig(Path dbPath, String resourceRoot) {
+    return new ServerConfig(
+        "127.0.0.1", 23333, 23332, 23331,
+        dbPath.toString(), resourceRoot, ServerConfig.FrameMode.FRAMED, 4096,
+        "TestWorld", "COMFORTABLE", "127.0.0.1", "INFO",
+        false, 65389, false, false, "13", false, 6, 8, 30, 15, false, "",
+        SoloBalance.VANILLA);
+  }
+
+  private static GameContext constructContext(ServerConfig config, Database db) throws Exception {
+    Constructor<GameContext> ctor =
+        GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
+    ctor.setAccessible(true);
+    return ctor.newInstance(config, db);
+  }
+
+  private static void seedTempDb(Database db) throws Exception {
+    db.applySchema();
+    try (Connection c = db.open(); Statement s = c.createStatement()) {
+      s.execute("CREATE TABLE IF NOT EXISTS login_channel(number INTEGER, id TEXT PRIMARY KEY, title TEXT, enabled INTEGER, capacity INTEGER, min_pvp_point INTEGER, max_pvp_point INTEGER, property_id TEXT, crowded_low INTEGER, crowded_high INTEGER)");
+      s.execute("CREATE TABLE IF NOT EXISTS login_protocol_config(key TEXT PRIMARY KEY, value TEXT NOT NULL, evidence TEXT NOT NULL)");
+      s.execute("CREATE TABLE IF NOT EXISTS account_login_profile(account_id INTEGER PRIMARY KEY, premium_slots INTEGER NOT NULL DEFAULT 0, kirenos_spent_fatigue INTEGER NOT NULL DEFAULT 0, is_returnee INTEGER NOT NULL DEFAULT 0, return_expiration TEXT, returnee_grade INTEGER NOT NULL DEFAULT 0, yesterday_fatigue_used INTEGER NOT NULL DEFAULT 0, return_attend_count INTEGER NOT NULL DEFAULT 0, returnee_fatigue_seed_grade INTEGER NOT NULL DEFAULT 0, leave_days INTEGER NOT NULL DEFAULT 0)");
+      s.execute("CREATE TABLE IF NOT EXISTS account_item_package_fever(account_id INTEGER NOT NULL, package_id INTEGER NOT NULL, point INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(account_id,package_id))");
+      s.execute("INSERT OR IGNORE INTO login_channel VALUES(1,'local-game','LocalGame',1,1000,0,0,'prop',100,800)");
+      s.execute("INSERT OR IGNORE INTO login_protocol_config VALUES('default.channel.id','local-game','test'),('world.id','local-world','test'),('payments.url','','test'),('portal.id','','test'),('gateway.channel.id','local-login','test'),('period.event.elapsed.day','0','test')");
+    }
+  }
+
+  private static void deleteTempDb(Path dir) throws Exception {
+    if (dir == null || !Files.exists(dir)) {
+      return;
+    }
+    for (String f : new ArrayList<>(List.of("test.db-wal", "test.db-shm", "test.db-journal", "test.db"))) {
+      Files.deleteIfExists(dir.resolve(f));
+    }
+    Files.deleteIfExists(dir);
+  }
+
+  private static void check(boolean ok, String label) {
+    checks++;
+    if (!ok) {
+      throw new AssertionError("FAIL: " + label);
+    }
+  }
+}
