@@ -15,6 +15,7 @@ import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.config.ServerConfig;
@@ -128,13 +129,19 @@ public final class CrossStageTransferBoundaryRegression {
     session.clearedSectors().add("StageA/Sector01");
     session.pendingSectorTail(new int[] {1, 2, 3, 4, 0, -1});
 
-    StageCombatState combat = session.stageRoom().combat();
-    markSectorClearedAndSettled(combat);
-    check(readSectorCleared(combat), "precondition: StageA/Sector01 cleared=true");
-    check(combat.settlementDone(), "precondition: StageA/Sector01 settlementDone=true");
-    long generationBefore = combat.sectorEntryGeneration();
+    StageRoom oldRoom = session.stageRoom();
+    StageCombatState oldCombat = oldRoom.combat();
+    markSectorClearedAndSettled(oldCombat);
+    check(readSectorCleared(oldCombat), "precondition: StageA/Sector01 cleared=true");
+    check(oldCombat.settlementDone(), "precondition: StageA/Sector01 settlementDone=true");
+    oldCombat.statusEffect("stale-stage-a-buff", Map.of("Atk", 77.0), System.currentTimeMillis() + 60_000L);
+    check(oldCombat.verifySkillCooldown(session.playerSerial(), 0x22334455, 1_000L, 20_000L),
+        "precondition: skill cooldown recorded on old combat");
+    check(session.gate().open("cross-stage-a"), "precondition: LoadingGate opened on StageA");
+    check(session.gate().intercept(0xF704, new byte[] {1, 2, 3, 4}),
+        "precondition: 0xF704 suspended in LoadingGate");
     AtomicInteger staleDeferred = new AtomicInteger();
-    session.stageRoom().transfers().deferLoadEnd(session, 10L, staleDeferred::incrementAndGet);
+    oldRoom.transfers().deferLoadEnd(session, 10L, staleDeferred::incrementAndGet);
 
     var dest = new StageInfoDao.Destination("StageB", "Sector01", "WarpGate01");
     CrossStageTransfer.useCrossStageLink(handler, session, "StageA", "Sector01", "WarpGate01", dest);
@@ -142,19 +149,30 @@ public final class CrossStageTransferBoundaryRegression {
     channel.advanceTimeBy(100L, java.util.concurrent.TimeUnit.MILLISECONDS);
     channel.runPendingTasks();
 
+    StageRoom newRoom = session.stageRoom();
+    StageCombatState newCombat = newRoom.combat();
+    check(newRoom != oldRoom, "cross-stage dungeon transfer rebuilds StageRoom");
+    check(!session.gate().isOpen(), "cross-stage dungeon transfer discards LoadingGate");
     check("StageB".equals(session.currentStage()), "transitioned to StageB");
     check("Sector01".equals(session.combatSector()), "entered same-named Sector01");
     check("StageB".equals(session.sectorResetStage()), "sectorResetStage updated to StageB");
     check("Sector01".equals(session.pendingSectorName()), "pendingSectorName set for dungeon cross-stage");
-    check(combat.sectorEntryGeneration() > generationBefore, "entryGeneration strictly incremented");
-    check(!readSectorCleared(combat), "same-named sector cleared reset to false");
-    check(!combat.settlementDone(), "same-named sector settlementDone reset to false");
+    check(newCombat.sectorEntryGeneration() > 0, "new room entryGeneration initialized > 0");
+    check(!readSectorCleared(newCombat), "same-named sector cleared reset to false");
+    check(!newCombat.settlementDone(), "same-named sector settlementDone reset to false");
+    check(readModifierEffects(newCombat).isEmpty(), "new room does not inherit old modifiers");
+    check(readSkillCooldowns(newCombat).isEmpty(), "new room does not inherit old skillCooldownReadyMs");
     check(session.clearedSectors().isEmpty(), "clearedSectors emptied");
     check(session.pendingSectorTail() == null, "pendingSectorTail cleared");
     check(staleDeferred.get() == 0, "old deferred transfer callback cancelled by resetRun");
     check(ops.contains(36249) && ops.contains(60229), "emitted StartStage and clock: " + ops);
     check("StageB".equals(queryString(db, "SELECT to_stage FROM character_warp_transition WHERE character_id=1")),
         "persisted StageB transition");
+
+    channel.eventLoop().execute(() -> handler.onPacket(session, new Packet(0xFE97, new byte[0])));
+    channel.eventLoop().execute(() -> handler.onPacket(session, new Packet(0x9033, new byte[0])));
+    List<Integer> postLoadOps = drainOpcodes(channel);
+    check(!postLoadOps.contains(0xF704), "cross-stage dungeon load does not replay gated 0xF704: " + postLoadOps);
   }
 
   private static void testCrossStageReturnVillageLeavesRoomAndClearsPending(
@@ -167,6 +185,9 @@ public final class CrossStageTransferBoundaryRegression {
     session.availableAllScanned(true);
     session.pendingSectorName("Sector01");
     session.pendingSectorTail(new int[] {1, 2, 3, 4, 0, -1});
+    check(session.gate().open("cross-stage-to-village"), "precondition: LoadingGate opened on StageB");
+    check(session.gate().intercept(0xF704, new byte[] {9, 8, 7, 6}),
+        "precondition: 0xF704 suspended before village transfer");
     StageRoom oldRoom = session.stageRoom();
 
     var villageDest = new StageInfoDao.Destination("VillageUnlocked", "Sector01", "WarpGate01");
@@ -176,6 +197,7 @@ public final class CrossStageTransferBoundaryRegression {
     check("VillageUnlocked".equals(session.currentStage()), "transitioned to VillageUnlocked");
     check(session.villageEntry(), "villageEntry set to true");
     check(session.stageRoom() != oldRoom, "old dungeon StageRoom retired via leaveStageRoom");
+    check(!session.gate().isOpen(), "cross-stage village transfer discards LoadingGate");
     check(session.pendingSectorName() == null, "pendingSectorName cleared on return village");
     check(session.pendingSectorTail() == null, "pendingSectorTail cleared on return village");
     check(warpOps.contains(42021) && warpOps.contains(60229), "emitted JoinVillage and clock: " + warpOps);
@@ -186,6 +208,7 @@ public final class CrossStageTransferBoundaryRegression {
     List<Integer> loadedOps = drainOpcodes(channel);
     check(session.pendingSectorName() == null, "pendingSectorName remains null after StageLoaded");
     check(loadedOps.contains(12378), "VillageLoadEnd emitted on village StageLoaded: " + loadedOps);
+    check(!loadedOps.contains(0xF704), "no gated 0xF704 replayed on village StageLoaded: " + loadedOps);
     check(!loadedOps.contains(0x15F7), "no dungeon AllLoadEnd emitted on village StageLoaded: " + loadedOps);
   }
 
@@ -273,6 +296,21 @@ public final class CrossStageTransferBoundaryRegression {
     return clearedField.getBoolean(sectors);
   }
 
+  private static Map<?, ?> readModifierEffects(StageCombatState combat) throws Exception {
+    Field modifiersField = StageCombatState.class.getDeclaredField("modifiers");
+    modifiersField.setAccessible(true);
+    Object modifiers = modifiersField.get(combat);
+    Field effectsField = modifiers.getClass().getDeclaredField("effects");
+    effectsField.setAccessible(true);
+    return (Map<?, ?>) effectsField.get(modifiers);
+  }
+
+  private static Map<?, ?> readSkillCooldowns(StageCombatState combat) throws Exception {
+    Field cooldownsField = StageCombatState.class.getDeclaredField("skillCooldownReadyMs");
+    cooldownsField.setAccessible(true);
+    return (Map<?, ?>) cooldownsField.get(combat);
+  }
+
   private static void seedTempDb(Database db) throws Exception {
     db.applySchema();
     try (Connection c = db.open(); Statement s = c.createStatement()) {
@@ -308,6 +346,8 @@ public final class CrossStageTransferBoundaryRegression {
     s.execute("CREATE TABLE IF NOT EXISTS quest_equip_part_enum(name TEXT PRIMARY KEY, wire_value INTEGER)");
     s.execute("CREATE TABLE IF NOT EXISTS sector_frame_segment(stage_id TEXT, sector_id TEXT, phase TEXT, start_frame INTEGER, end_frame INTEGER)");
     s.execute("CREATE TABLE IF NOT EXISTS stage_frame_segment(stage_id TEXT, phase TEXT, start_frame INTEGER, end_frame INTEGER)");
+    s.execute("CREATE TABLE IF NOT EXISTS role_protocol_scene_rule(key TEXT PRIMARY KEY, value TEXT)");
+    s.execute("CREATE TABLE IF NOT EXISTS character_equipment(character_id INTEGER, slot TEXT, item_id TEXT, enhance INTEGER DEFAULT 0, PRIMARY KEY(character_id, slot))");
   }
 
   private static void seedWorldRows(Statement s) throws Exception {

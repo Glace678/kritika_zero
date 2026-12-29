@@ -260,6 +260,7 @@ final class CrossStageTransfer {
       session.pendingSectorTail(null);
       session.pendingLoadEndBody(null);
     } else {
+      session.leaveStageRoom();
       session.stageRoom().combat().enterSectorAfterGate(session, dest.sectorId());
       session.combatBossSector(game.ctx.stageInfos().bossSector(dest.stageId(), dest.sectorId()));
       session.dungeonRunId(nextRunId);

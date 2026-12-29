@@ -58,6 +58,9 @@ public final class StageTransferHistory {
     }
     cancel();
     session.stageRoom().waves().reset(session);
+    if (session.gate() != null) {
+      session.gate().discard("stage run reset");
+    }
     session.clearedSectors().clear();
     session.clearWaveAckCounts();
     session.monsterDeathOpenedDoor(false);

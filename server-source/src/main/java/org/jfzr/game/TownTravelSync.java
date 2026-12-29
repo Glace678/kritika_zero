@@ -102,6 +102,9 @@ public final class TownTravelSync {
     clientSession.pendingReopenGate(null);
     clientSession.changeSectorLoadEndSent(false);
     clientSession.beginVillageTravel(destinationStage, startingSector);
+    if (clientSession.gate() != null) {
+      clientSession.gate().discard("village travel");
+    }
     clientSession.leaveStageRoom();
   }
 

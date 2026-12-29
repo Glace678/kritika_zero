@@ -112,9 +112,13 @@ final class StageLifecycleRouter {
 
   private static void resetRunState(Session clientSession) {
     clientSession.stageRoom().transfers().resetRun(clientSession);
+    clientSession.leaveStageRoom();
     if (!clientSession.villageEntry()) {
       clientSession.dungeonRunId(UUID.randomUUID().toString());
       clientSession.dungeonRunStartedAtMillis(System.currentTimeMillis());
+    } else {
+      clientSession.dungeonRunId(null);
+      clientSession.dungeonRunStartedAtMillis(0L);
     }
     clientSession.sectorResetStage(clientSession.currentStage());
     clientSession.stageRoom().combat().resetSectorClear();
