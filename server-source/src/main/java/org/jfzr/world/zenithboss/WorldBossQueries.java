@@ -64,7 +64,7 @@ public final class WorldBossQueries {
 
   public static Packet infoPacket(Database db, long characterId, Instant now) {
     try (Connection conn = db.open()) {
-      Optional<WorldBossService.BossInstance> opt = WorldBossService.latestInstance(conn);
+      Optional<WorldBossService.BossInstance> opt = WorldBossService.latestInstance(conn, now);
       if (opt.isEmpty()) {
         return Phase8EconomyCodec.worldBossInfoEmpty();
       }
@@ -92,15 +92,16 @@ public final class WorldBossQueries {
 
   public static Packet rewardPacket(Database db, long characterId, Instant now) {
     try (Connection conn = db.open()) {
-      Optional<WorldBossService.BossInstance> opt = WorldBossService.latestInstance(conn);
+      Optional<WorldBossService.BossInstance> opt = WorldBossService.latestInstance(conn, now);
       if (opt.isEmpty()) {
         return Phase8EconomyCodec.worldBossRewardEmpty();
       }
       WorldBossService.BossInstance inst = opt.get();
-      long dealt = WorldBossService.playerDamage(conn, inst.instanceId(), characterId);
+      int rank = WorldBossRewards.contributionRank(conn, inst.instanceId(), characterId);
       boolean claimed = WorldBossService.hasClaimed(conn, inst.instanceId(), characterId);
-      boolean receivable = inst.claimable() && dealt > 0L && !claimed;
-      int points = dealt > 0L ? (int) Math.min(Integer.MAX_VALUE, 100L + (dealt / 1000L)) : 0;
+      boolean receivable = inst.claimableAt(now) && rank > 0 && !claimed;
+      boolean isFinisher = characterId > 0L && inst.finishCharacterId() == characterId;
+      int points = WorldBossRewards.computePoints(rank, isFinisher);
       long bossHpClamped = Math.min(inst.currentHp(), 0xFFFF_FFFFL);
       return new Packet(
           0x9ED3,

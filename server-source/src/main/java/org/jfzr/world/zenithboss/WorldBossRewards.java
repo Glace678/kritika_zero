@@ -10,14 +10,21 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+import org.jfzr.util.InventoryTabIndex;
 
 final class WorldBossRewards {
   private static final int DEFAULT_FINISH_POINTS = 500;
   private static final int DEFAULT_BASE_POINTS = 100;
+  private static final int INVENTORY_TAB = InventoryTabIndex.of("CONSUME_TAB");
 
   private WorldBossRewards() {}
 
@@ -28,7 +35,9 @@ final class WorldBossRewards {
       return empty("not_found", false);
     }
     WorldBossService.BossInstance inst = opt.get();
-    if (!inst.claimable()) {
+    if ("ACTIVE".equals(inst.status()) && now.getEpochSecond() >= inst.windowEndEpoch()) {
+      WorldBossService.expireInstanceTx(conn, instanceId, now.getEpochSecond());
+    } else if (!inst.claimable()) {
       return empty("not_finished", false);
     }
     if (WorldBossService.hasClaimed(conn, instanceId, characterId)) {
@@ -40,9 +49,11 @@ final class WorldBossRewards {
     }
     boolean isFinisher = inst.finishCharacterId() == characterId;
     int finishBonus = isFinisher ? DEFAULT_FINISH_POINTS : 0;
-    int totalPoints = DEFAULT_BASE_POINTS + Math.max(50, 400 - (rank - 1) * 50) + finishBonus;
-    List<WorldBossCatalog.Item> items =
-        resolveItems(catalog, inst.bossLevel(), rank, isFinisher);
+    int totalPoints = computePoints(rank, isFinisher);
+    long dealt = WorldBossService.playerDamage(conn, instanceId, characterId);
+    long totalContributors = contributorCount(conn, instanceId);
+    List<WorldBossCatalog.Item> items = resolveItems(
+        catalog, inst.bossLevel(), rank, isFinisher, dealt, inst.maxHp(), totalContributors);
     if (!insertClaim(
             conn, instanceId, characterId, rank, finishBonus, totalPoints, items, now)) {
       if (WorldBossService.hasClaimed(conn, instanceId, characterId)) {
@@ -50,13 +61,26 @@ final class WorldBossRewards {
       }
       throw new SQLException("World boss reward receipt was not written");
     }
+    grantInventoryItems(conn, characterId, items);
     return new WorldBossService.RewardClaimResult(
         true, false, "claimed", rank, finishBonus, totalPoints, items);
   }
 
-  private static int contributionRank(Connection conn, long instanceId, long characterId)
+  static int computePoints(int rank, boolean isFinisher) {
+    if (rank <= 0) {
+      return 0;
+    }
+    long rankBonus = Math.max(50L, 400L - (rank - 1L) * 50L);
+    int finishBonus = isFinisher ? DEFAULT_FINISH_POINTS : 0;
+    return (int) (DEFAULT_BASE_POINTS + rankBonus + finishBonus);
+  }
+
+  static int contributionRank(Connection conn, long instanceId, long characterId)
       throws SQLException {
-    // Preserve the displayed damage, first-update, then character-ID ordering and top-10,000 boundary.
+    if (characterId <= 0L) {
+      return 0;
+    }
+    // Preserve the displayed damage, first-update, then character-ID ordering for all positive contributors.
     String sql = "SELECT 1 + (SELECT count(*) FROM wb_damage_log better"
         + " WHERE better.instance_id=mine.instance_id AND ("
         + "better.total_damage>mine.total_damage OR (better.total_damage=mine.total_damage"
@@ -72,7 +96,17 @@ final class WorldBossRewards {
           return 0;
         }
         long rank = rows.getLong(1);
-        return rank <= 10000 ? (int) rank : 0;
+        return rank > Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) rank;
+      }
+    }
+  }
+
+  private static long contributorCount(Connection conn, long instanceId) throws SQLException {
+    String sql = "SELECT count(*) FROM wb_damage_log WHERE instance_id=? AND total_damage>0";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, instanceId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getLong(1) : 0L;
       }
     }
   }
@@ -100,11 +134,17 @@ final class WorldBossRewards {
   }
 
   private static List<WorldBossCatalog.Item> resolveItems(
-      WorldBossCatalog catalog, int bossLevel, int rank, boolean isFinisher) {
+      WorldBossCatalog catalog,
+      int bossLevel,
+      int rank,
+      boolean isFinisher,
+      long playerDamage,
+      long maxHp,
+      long totalContributors) {
     List<WorldBossCatalog.Item> out = new ArrayList<>();
     WorldBossCatalog.Rewards tier = catalog == null ? null : catalog.tiers().get(bossLevel);
     if (tier != null) {
-      addTierItems(out, catalog, tier, rank, isFinisher);
+      addTierItems(out, catalog, tier, rank, isFinisher, playerDamage, maxHp, totalContributors);
     }
     if (out.isEmpty()) {
       out.add(new WorldBossCatalog.Item(
@@ -113,21 +153,160 @@ final class WorldBossRewards {
     return List.copyOf(out);
   }
 
-  private static void addTierItems(List<WorldBossCatalog.Item> out, WorldBossCatalog catalog,
-      WorldBossCatalog.Rewards tier, int rank, boolean isFinisher) {
+  private static void addTierItems(
+      List<WorldBossCatalog.Item> out,
+      WorldBossCatalog catalog,
+      WorldBossCatalog.Rewards tier,
+      int rank,
+      boolean isFinisher,
+      long playerDamage,
+      long maxHp,
+      long totalContributors) {
     if (isFinisher && tier.finish() != null) {
-      WorldBossCatalog.Item item = catalog.items().get(tier.finish());
-      if (item != null) {
-        out.add(item);
-      }
+      addRewardItem(out, catalog, tier.finish());
     }
     for (WorldBossCatalog.RankBand band : tier.rank()) {
-      if (rank < band.range().first() || rank > band.range().last()) {
+      if (rank >= band.range().first() && rank <= band.range().last()) {
+        addRewardItem(out, catalog, band.reward());
+      }
+    }
+    addDamageTierItem(out, catalog, tier, playerDamage, maxHp);
+    if (totalContributors > 0L) {
+      int percentile = (int) Math.min(100L, (rank * 100L) / totalContributors);
+      for (WorldBossCatalog.RankBand band : tier.percentile()) {
+        if (percentile >= band.range().first() && percentile <= band.range().last()) {
+          addRewardItem(out, catalog, band.reward());
+        }
+      }
+    }
+  }
+
+  private static void addDamageTierItem(
+      List<WorldBossCatalog.Item> out,
+      WorldBossCatalog catalog,
+      WorldBossCatalog.Rewards tier,
+      long playerDamage,
+      long maxHp) {
+    if (maxHp <= 0L || tier.damage().isEmpty()) {
+      return;
+    }
+    int damagePercent = playerDamage >= maxHp
+        ? 100
+        : (int) Math.min(100L, (long) (((double) playerDamage * 100.0) / maxHp));
+    String matched = null;
+    int bestThreshold = -1;
+    for (Map.Entry<Integer, String> entry : tier.damage().entrySet()) {
+      int threshold = entry.getKey();
+      if (damagePercent >= threshold && threshold > bestThreshold) {
+        bestThreshold = threshold;
+        matched = entry.getValue();
+      }
+    }
+    if (matched != null) {
+      addRewardItem(out, catalog, matched);
+    }
+  }
+
+  private static void addRewardItem(
+      List<WorldBossCatalog.Item> out, WorldBossCatalog catalog, String rewardId) {
+    WorldBossCatalog.Item item = catalog.items().get(rewardId);
+    if (item != null) {
+      out.add(item);
+    }
+  }
+
+  private static void grantInventoryItems(
+      Connection conn, long characterId, List<WorldBossCatalog.Item> items) throws SQLException {
+    Set<String> cols = inventoryColumns(conn);
+    if (cols.isEmpty()
+        || !cols.contains("character_id")
+        || !cols.contains("item_id")
+        || !cols.contains("stack_count")) {
+      return;
+    }
+    boolean full =
+        cols.contains("slot_key")
+            && cols.contains("slot_index")
+            && cols.contains("item_serial")
+            && cols.contains("tab");
+    for (WorldBossCatalog.Item item : items) {
+      if (item.id() == null || item.id().isBlank() || item.quantity() <= 0) {
         continue;
       }
-      WorldBossCatalog.Item item = catalog.items().get(band.reward());
-      if (item != null) {
-        out.add(item);
+      grantInventoryItem(conn, characterId, item.id(), item.quantity(), full);
+    }
+  }
+
+  private static void grantInventoryItem(
+      Connection conn, long characterId, String itemId, int count, boolean full)
+      throws SQLException {
+    if (!full) {
+      String sql = "INSERT INTO character_inventory(character_id,item_id,stack_count) VALUES(?,?,?)";
+      try (PreparedStatement ps = conn.prepareStatement(sql)) {
+        ps.setLong(1, characterId);
+        ps.setString(2, itemId);
+        ps.setInt(3, count);
+        ps.executeUpdate();
+      }
+      return;
+    }
+    String stackSql =
+        "UPDATE character_inventory SET stack_count=stack_count+? "
+            + "WHERE rowid=(SELECT rowid FROM character_inventory "
+            + "WHERE character_id=? AND item_id=? AND tab=? AND equipped=0 "
+            + "ORDER BY slot_index ASC LIMIT 1)";
+    try (PreparedStatement ps = conn.prepareStatement(stackSql)) {
+      ps.setInt(1, count);
+      ps.setLong(2, characterId);
+      ps.setString(3, itemId);
+      ps.setInt(4, INVENTORY_TAB);
+      if (ps.executeUpdate() > 0) {
+        return;
+      }
+    }
+    int nextSlot = (int) scalarLong(
+        conn,
+        "SELECT coalesce(max(slot_index),-1)+1 FROM character_inventory WHERE character_id=? AND tab=?",
+        characterId,
+        INVENTORY_TAB);
+    long serial = Math.max(
+        1L, scalarLong(conn, "SELECT coalesce(max(item_serial),0)+1 FROM character_inventory"));
+    int slotKey = 0x5362 + (INVENTORY_TAB * 64) + nextSlot;
+    String insertSql =
+        "INSERT INTO character_inventory"
+            + "(character_id,slot_key,slot_index,item_serial,item_id,grade,stack_count,equipped,tab)"
+            + " VALUES(?,?,?,?,?,?,?,0,?)";
+    try (PreparedStatement ps = conn.prepareStatement(insertSql)) {
+      ps.setLong(1, characterId);
+      ps.setInt(2, slotKey);
+      ps.setInt(3, nextSlot);
+      ps.setLong(4, serial);
+      ps.setString(5, itemId);
+      ps.setString(6, "HIGH");
+      ps.setInt(7, count);
+      ps.setInt(8, INVENTORY_TAB);
+      ps.executeUpdate();
+    }
+  }
+
+  private static Set<String> inventoryColumns(Connection conn) throws SQLException {
+    Set<String> cols = new HashSet<>();
+    try (Statement st = conn.createStatement();
+        ResultSet rs = st.executeQuery("PRAGMA table_info('character_inventory')")) {
+      while (rs.next()) {
+        cols.add(rs.getString("name").toLowerCase(Locale.ROOT));
+      }
+    }
+    return cols;
+  }
+
+  private static long scalarLong(Connection conn, String sql, Object... args) throws SQLException {
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      for (int i = 0; i < args.length; i++) {
+        ps.setObject(i + 1, args[i]);
+      }
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getLong(1) : 0L;
       }
     }
   }

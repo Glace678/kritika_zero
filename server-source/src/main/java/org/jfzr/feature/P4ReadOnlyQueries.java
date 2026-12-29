@@ -45,13 +45,13 @@ final class P4ReadOnlyQueries {
     }
 
     if (WearSync.selected(context, session)) {
-      Packet response = response(context, packet);
+      Packet response = response(context, session, packet);
       context.sendPacket(session, response);
     }
     return true;
   }
 
-  private static Packet response(GameContext context, Packet packet) {
+  private static Packet response(GameContext context, Session session, Packet packet) {
     var shape = SHAPES.get(packet.opcode());
     if (shape == null) {
       throw new IllegalArgumentException("No verified query contract");
@@ -75,7 +75,7 @@ final class P4ReadOnlyQueries {
     }
     byte[] payload = NativeRequestEnvelope.payload(packet, shape.length(), shape.length());
     if (packet.opcode() == WorldBossQueries.INFO) {
-      return WorldBossQueries.info(context);
+      return WorldBossQueries.info(context, session.characterId());
     }
     if (packet.opcode() == WorldBossQueries.REWARD) {
       int isSync = payload[0] & 255;
@@ -83,7 +83,7 @@ final class P4ReadOnlyQueries {
         throw new IllegalArgumentException("Invalid WorldBoss IsSync flag");
       }
 
-      return WorldBossQueries.reward(context);
+      return WorldBossQueries.reward(context, session.characterId());
     }
     if (packet.opcode() == 0x2f1a) {
       // The pinned 0x8515 writer uses a pair<wstring,wstring>, not a vector.

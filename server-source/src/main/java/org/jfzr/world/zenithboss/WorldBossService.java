@@ -46,6 +46,18 @@ public final class WorldBossService {
     public boolean claimable() {
       return "KILLED".equals(status) || "EXPIRED".equals(status);
     }
+
+    public String effectiveStatus(Instant now) {
+      if ("ACTIVE".equals(status) && now.getEpochSecond() >= windowEndEpoch) {
+        return "EXPIRED";
+      }
+      return status;
+    }
+
+    public boolean claimableAt(Instant now) {
+      String effective = effectiveStatus(now);
+      return "KILLED".equals(effective) || "EXPIRED".equals(effective);
+    }
   }
 
   public record DamageEntry(
@@ -162,6 +174,7 @@ public final class WorldBossService {
     long we = ends.getEpochSecond();
     try (Connection conn = db.open(); WriteTxn tx = new WriteTxn(conn)) {
       ensureSchema(conn);
+      expireOverdueTx(conn, ws);
       String ins =
           "INSERT OR IGNORE INTO wb_instances"
               + "(boss_index,boss_level,stage_id,npc_id,max_hp,current_hp,status,window_start,window_end)"
@@ -188,14 +201,29 @@ public final class WorldBossService {
       if (!hasSchema(conn)) {
         return 0;
       }
-      int updated;
-      String sql = "UPDATE wb_instances SET status='EXPIRED' WHERE status='ACTIVE' AND window_end<=?";
-      try (PreparedStatement ps = conn.prepareStatement(sql)) {
-        ps.setLong(1, now.getEpochSecond());
-        updated = ps.executeUpdate();
-      }
+      int updated = expireOverdueTx(conn, now.getEpochSecond());
       tx.commit();
       return updated;
+    }
+  }
+
+  static int expireOverdueTx(Connection conn, long epochSec) throws SQLException {
+    String sql = "UPDATE wb_instances SET status='EXPIRED' WHERE status='ACTIVE' AND window_end<=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, epochSec);
+      return ps.executeUpdate();
+    }
+  }
+
+  static boolean expireInstanceTx(Connection conn, long instanceId, long epochSec)
+      throws SQLException {
+    String sql =
+        "UPDATE wb_instances SET status='EXPIRED'"
+            + " WHERE instance_id=? AND status='ACTIVE' AND window_end<=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, instanceId);
+      ps.setLong(2, epochSec);
+      return ps.executeUpdate() > 0;
     }
   }
 
@@ -237,12 +265,23 @@ public final class WorldBossService {
   }
 
   public static Optional<BossInstance> latestInstance(Connection conn) throws SQLException {
+    return latestInstance(conn, Instant.now());
+  }
+
+  public static Optional<BossInstance> latestInstance(Connection conn, Instant now)
+      throws SQLException {
     if (!hasSchema(conn)) {
       return Optional.empty();
     }
-    String sql = SELECT_INST + "ORDER BY CASE status WHEN 'ACTIVE' THEN 0 ELSE 1 END, instance_id DESC LIMIT 1";
-    try (PreparedStatement ps = conn.prepareStatement(sql); ResultSet rs = ps.executeQuery()) {
-      return rs.next() ? Optional.of(mapInstance(rs)) : Optional.empty();
+    String sql =
+        SELECT_INST
+            + "ORDER BY CASE WHEN status='ACTIVE' AND window_end > ? THEN 0 ELSE 1 END,"
+            + " instance_id DESC LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, now.getEpochSecond());
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? Optional.of(mapInstance(rs)) : Optional.empty();
+      }
     }
   }
 
@@ -286,8 +325,12 @@ public final class WorldBossService {
       return new DamageResult(false, "not_active", 0L, inst.currentHp(), false, inst.status());
     }
     long sec = now.getEpochSecond();
-    if (sec < inst.windowStartEpoch() || sec >= inst.windowEndEpoch()) {
+    if (sec < inst.windowStartEpoch()) {
       return new DamageResult(false, "outside_window", 0L, inst.currentHp(), false, inst.status());
+    }
+    if (sec >= inst.windowEndEpoch()) {
+      expireInstanceTx(conn, instanceId, sec);
+      return new DamageResult(false, "outside_window", 0L, inst.currentHp(), false, "EXPIRED");
     }
     long applied = Math.min(rawDamage, inst.currentHp());
     long remaining = inst.currentHp() - applied;
