@@ -36,15 +36,85 @@ final class StageClearPublicationCases {
     }
   }
 
+  private static void assertRejectedClear(
+      GameHandler handler,
+      Session session,
+      EmbeddedChannel channel,
+      Database db,
+      byte[] body,
+      String label) throws Exception {
+    PhaseBStageReplayRegression.dispatch(handler, session, 0x3BBF, body);
+    List<Integer> ops = PhaseBStageReplayRegression.drainOpcodes(channel);
+    PhaseBStageReplayRegression.check(!ops.contains(8773), label + ": must not emit 0x2245 ack");
+    PhaseBStageReplayRegression.check(
+        PhaseBStageReplayRegression.queryInt(db, "SELECT gold FROM game_character WHERE id=1") == 100,
+        label + ": gold unchanged");
+    PhaseBStageReplayRegression.check(
+        PhaseBStageReplayRegression.queryInt(db, "SELECT exp FROM game_character WHERE id=1") == 0,
+        label + ": exp unchanged");
+    PhaseBStageReplayRegression.check(
+        tableRowCount(db, "stage_clear_commit") == 0,
+        label + ": stage_clear_commit row count remained 0");
+    PhaseBStageReplayRegression.check(
+        tableRowCount(db, "character_stage_clear") == 0,
+        label + ": character_stage_clear row count remained 0");
+  }
+
+  private static int tableRowCount(Database db, String table) throws Exception {
+    int exists = PhaseBStageReplayRegression.queryInt(
+        db, "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='" + table + "'");
+    if (exists == 0) {
+      return 0;
+    }
+    return PhaseBStageReplayRegression.queryInt(db, "SELECT COUNT(*) FROM " + table);
+  }
+
+  private static void completeBossClear(Session session, int bossSerial) {
+    var combat = session.stageRoom().combat();
+    combat.resetSectorClear();
+    session.combatSector("Sector03");
+    session.combatBossSector(true);
+    combat.setBossSerial(bossSerial);
+    boolean cleared = combat.onMonsterDeath(session, bossSerial);
+    PhaseBStageReplayRegression.check(cleared && combat.settlementDone(),
+        "authoritative boss death published settlementDone");
+  }
+
   static void verify(
       GameHandler handler, Session session, EmbeddedChannel channel, Database db) throws Exception {
+    byte[] clearBody = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putFloat(42.5F).putInt(0).array();
     session.currentStage("Ep01Stage01");
-    session.combatSector("Sector01");
     session.villageEntry(false);
     session.dungeonDifficulty(1);
     session.dungeonRunId("run-b2-clear-001");
-    byte[] clearBody = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putFloat(42.5F).putInt(0).array();
+
+    // 1. Non-boss sector (isBossSector == false) must reject 0x3BBF.
+    session.stageRoom().combat().resetSectorClear();
+    session.combatSector("Sector01");
+    session.combatBossSector(false);
+    assertRejectedClear(handler, session, channel, db, clearBody, "non-boss sector");
+
+    // 2. Boss sector not cleared (isBossSector == true && settlementDone == false) must reject 0x3BBF.
+    session.combatSector("Sector03");
+    session.combatBossSector(true);
+    assertRejectedClear(handler, session, channel, db, clearBody, "uncleared boss sector");
+
+    // 3. Boss sector cleared (settlementDone == true) with null/blank dungeonRunId must reject without synthetic runId.
+    completeBossClear(session, 9001);
+    session.dungeonRunId(null);
+    assertRejectedClear(handler, session, channel, db, clearBody, "null dungeonRunId");
+    PhaseBStageReplayRegression.check(session.dungeonRunId() == null,
+        "null dungeonRunId must not be replaced by synthetic clear-*");
+    session.dungeonRunId("   ");
+    assertRejectedClear(handler, session, channel, db, clearBody, "blank dungeonRunId");
+    PhaseBStageReplayRegression.check("   ".equals(session.dungeonRunId()),
+        "blank dungeonRunId must not be replaced by synthetic clear-*");
+
+    // 4. Valid boss-cleared session with unreadable character: village still acks, dungeon rejects.
+    session.dungeonRunId("run-b2-clear-001");
     unavailableCharacterRead(handler, session, channel, db, clearBody);
+
+    // 5. Valid boss-cleared session: first 0x3BBF credits and persists, replay acks without double-granting.
     PhaseBStageReplayRegression.dispatch(handler, session, 0x3BBF, clearBody);
     List<Integer> ops1 = PhaseBStageReplayRegression.drainOpcodes(channel);
     PhaseBStageReplayRegression.check(ops1.contains(8773), "0x3BBF emitted 0x2245 ack");

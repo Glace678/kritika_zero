@@ -13,7 +13,6 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.HexFormat;
-import java.util.UUID;
 import org.jfzr.balance.StageLedger;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.StageLicenseClear;
@@ -60,11 +59,14 @@ final class StageClearRewards {
   /** Only a committed reward or its already-committed replay can acknowledge a dungeon clear. */
   private static boolean settleDungeonClear(
       GameHandler game, Session session, String stageId, byte[] body) {
+    if (!hasClearAuthority(session, stageId)) {
+      return false;
+    }
     CharacterDao.Character character = CombatActionRouter.charOf(game, session);
     if (character == null) {
       return false;
     }
-    var result = commitStageClear(game, character.id(), resolveClearRunId(session, stageId),
+    var result = commitStageClear(game, character.id(), session.dungeonRunId(),
         stageId, resolveDifficultyName(game, session.dungeonDifficulty()), readClearPlayTime(body), body);
     if (result.committed()) {
       publishClearUpdates(game, session, character, stageId, result);
@@ -73,16 +75,24 @@ final class StageClearRewards {
     return result.alreadyCleared();
   }
 
-  private static String resolveClearRunId(Session session, String stageId) {
-    String existing = session.dungeonRunId();
-    if (existing != null && !existing.isBlank()) {
-      return existing;
+  static boolean hasClearAuthority(Session session, String stageId) {
+    var combat = session.stageRoom().combat();
+    boolean bossSector = combat.isBossSector(session);
+    boolean settlementDone = combat.settlementDone();
+    String runId = session.dungeonRunId();
+    boolean hasRunId = runId != null && !runId.isBlank();
+    if (!bossSector || !settlementDone || !hasRunId) {
+      log.warn(
+          "[Game] StageClear rejected char={} stage={} sector={} isBossSector={} settlementDone={} hasRunId={}",
+          session.characterId(),
+          stageId,
+          session.combatSector(),
+          bossSector,
+          settlementDone,
+          hasRunId);
+      return false;
     }
-    long entry = session.stageRoom().combat().sectorEntryGeneration();
-    String generated =
-        "clear-" + stageId + "-" + entry + "-" + UUID.randomUUID().toString().substring(0, 8);
-    session.dungeonRunId(generated);
-    return generated;
+    return true;
   }
 
   private static float readClearPlayTime(byte[] body) {

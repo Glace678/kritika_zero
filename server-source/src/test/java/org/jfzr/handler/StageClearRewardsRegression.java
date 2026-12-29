@@ -48,6 +48,7 @@ public final class StageClearRewardsRegression {
         throw new AssertionError("A failed settlement left gold or a partial receipt");
       }
     }
+    verifyAuthorityGate();
     if (args.length == 1) {
       dailySettlement(java.nio.file.Path.of(args[0]).toRealPath());
     }
@@ -565,6 +566,41 @@ public final class StageClearRewardsRegression {
         + "option_choice TEXT,enhance_level INTEGER NOT NULL DEFAULT 0)");
     sql.execute("CREATE TABLE equipment_instance_status(instance_id INTEGER,kind TEXT,status_key TEXT,"
         + "value REAL,source TEXT,PRIMARY KEY(instance_id,kind,status_key))");
+  }
+
+  private static void verifyAuthorityGate() {
+    var session = new org.jfzr.session.Session("clear-gate-test", null, org.jfzr.session.Stage.GAME);
+    var combat = session.stageRoom().combat();
+    session.currentStage("Ep01Stage01");
+    session.combatSector("Sector01");
+    session.combatBossSector(false);
+    session.dungeonRunId("run-gate-001");
+    if (StageClearRewards.hasClearAuthority(session, "Ep01Stage01")) {
+      throw new AssertionError("Non-boss sector must be rejected by clear authority gate");
+    }
+    session.combatSector("Sector03");
+    session.combatBossSector(true);
+    if (StageClearRewards.hasClearAuthority(session, "Ep01Stage01")) {
+      throw new AssertionError("Uncleared boss sector must be rejected by clear authority gate");
+    }
+    synchronized (combat) {
+      combat.setBossSerial(777);
+      if (!combat.onMonsterDeath(session, 777) || !combat.settlementDone()) {
+        throw new AssertionError("Authoritative boss death did not publish settlementDone");
+      }
+    }
+    session.dungeonRunId(null);
+    if (StageClearRewards.hasClearAuthority(session, "Ep01Stage01") || session.dungeonRunId() != null) {
+      throw new AssertionError("Null dungeonRunId must be rejected without synthetic fallback");
+    }
+    session.dungeonRunId("  ");
+    if (StageClearRewards.hasClearAuthority(session, "Ep01Stage01") || !"  ".equals(session.dungeonRunId())) {
+      throw new AssertionError("Blank dungeonRunId must be rejected without synthetic fallback");
+    }
+    session.dungeonRunId("run-gate-001");
+    if (!StageClearRewards.hasClearAuthority(session, "Ep01Stage01")) {
+      throw new AssertionError("Boss-cleared session with valid runId must pass clear authority gate");
+    }
   }
 
   private static long scalar(Connection db, String query) throws SQLException {
