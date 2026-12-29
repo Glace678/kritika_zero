@@ -32,44 +32,83 @@ public final class RelationBuilder {
     this.db = inputDb;
   }
 
-  private record ParentCounts(int addedColumns, int indexedTables) {}
-  private record PointerCounts(int idIndexes, int definitions, long resolvedRows) {}
+  private record ParentCounts(int addedColumns, int indexedTables, int failedStages) {}
+  private record PointerCounts(int idIndexes, int definitions, long resolvedRows, int failedStages) {}
+  private record ViewCounts(int committed, int failedStages) {}
 
   public Report build() {
     long started = System.currentTimeMillis();
+    int failedStages = 0;
     ParentCounts parents = rebuildParents();
+    failedStages += parents.failedStages();
     try {
       buildDerived();
     } catch (Exception failure) {
+      failedStages++;
       log.warn("重建派生列失败: {}", failure.toString());
     }
     PointerCounts pointers = rebuildPointers();
+    failedStages += pointers.failedStages();
     long resolvedRows = pointers.resolvedRows();
     try {
       resolvedRows += buildContextualSellItem();
     } catch (Exception failure) {
+      failedStages++;
       log.warn("重建商品上下文指针失败: {}", failure.toString());
     }
+    ViewCounts views = rebuildViews();
+    failedStages += views.failedStages();
     var report = new Report(parents.addedColumns(), parents.indexedTables(), pointers.definitions(),
-        resolvedRows, pointers.idIndexes(), rebuildViews());
-    log.info("关系重建完成：{}（{} ms）", report, System.currentTimeMillis() - started);
+        resolvedRows, pointers.idIndexes(), views.committed(), failedStages);
+    long elapsedMs = System.currentTimeMillis() - started;
+    if (failedStages > 0) {
+      log.warn("关系重建完成（存在 {} 个失败阶段）：{}（{} ms）", failedStages, report, elapsedMs);
+    } else {
+      log.info("关系重建完成：{}（{} ms）", report, elapsedMs);
+    }
+    return report;
+  }
+
+  public Report buildStrict() {
+    Report report = build();
+    if (report.failedStages() > 0) {
+      throw new IllegalStateException(
+          "关系重建存在 " + report.failedStages() + " 个失败阶段: " + report);
+    }
     return report;
   }
 
   private PointerCounts rebuildPointers() {
-    int idIndexes = 0;
-    int definitions = 0;
-    long resolvedRows = 0;
     try (Connection connection = db.open()) {
-      idIndexes = indexIds(connection);
-      definitions = POINTERS.size();
-      for (Pointer pointer : POINTERS) {
-        resolvedRows += rebuildPointer(connection, pointer);
+      int idIndexes = 0;
+      int failedStages = 0;
+      try {
+        idIndexes = indexIds(connection);
+      } catch (Exception failure) {
+        failedStages++;
+        log.warn("重建 Id 索引失败: {}", failure.toString());
       }
+      return fillPointers(connection, idIndexes, failedStages);
     } catch (Exception failure) {
       log.warn("重建外键/索引失败: {}", failure.toString());
+      return new PointerCounts(0, 0, 0, 1);
     }
-    return new PointerCounts(idIndexes, definitions, resolvedRows);
+  }
+
+  private static PointerCounts fillPointers(
+      Connection connection, int idIndexes, int failedStages) {
+    long resolvedRows = 0;
+    boolean pointerFailed = false;
+    for (Pointer pointer : POINTERS) {
+      long rows = rebuildPointer(connection, pointer);
+      if (rows < 0) {
+        pointerFailed = true;
+      } else {
+        resolvedRows += rows;
+      }
+    }
+    int totalFailures = failedStages + (pointerFailed ? 1 : 0);
+    return new PointerCounts(idIndexes, POINTERS.size(), resolvedRows, totalFailures);
   }
 
   private static long rebuildPointer(Connection connection, Pointer pointer) {
@@ -77,11 +116,11 @@ public final class RelationBuilder {
       return SdbRelationPointers.fill(connection, pointer);
     } catch (Exception failure) {
       log.debug("指针 {}.{} 失败: {}", pointer.table(), pointer.column(), failure.toString());
-      return 0;
+      return -1L;
     }
   }
 
-  private int rebuildViews() {
+  private ViewCounts rebuildViews() {
     int committed = 0;
     try (Connection connection = db.open()) {
       for (String[] view : VIEWS) {
@@ -89,10 +128,11 @@ public final class RelationBuilder {
           committed++;
         }
       }
+      return new ViewCounts(committed, 0);
     } catch (Exception failure) {
       log.warn("重建视图失败: {}", failure.toString());
+      return new ViewCounts(committed, 1);
     }
-    return committed;
   }
 
   private static boolean rebuildView(Connection connection, String name, String sql) {
@@ -137,10 +177,10 @@ public final class RelationBuilder {
         }
       }
       tx.commit();
-      return new ParentCounts(added, indexed);
+      return new ParentCounts(added, indexed, 0);
     } catch (Exception failure) {
       log.warn("重建父键失败: {}", failure.toString());
-      return new ParentCounts(0, 0);
+      return new ParentCounts(0, 0, 1);
     }
   }
 
@@ -309,21 +349,40 @@ public final class RelationBuilder {
       int pointerColumns,
       long pointerRows,
       int idIndexes,
-      int views) {
+      int views,
+      int failedStages) {
+    public Report(
+        int parentTables,
+        int parentIndexes,
+        int pointerColumns,
+        long pointerRows,
+        int idIndexes,
+        int views) {
+      this(parentTables, parentIndexes, pointerColumns, pointerRows, idIndexes, views, 0);
+    }
+
+    public boolean hasFailures() {
+      return this.failedStages > 0;
+    }
+
     @Override
     public String toString() {
-      return this.parentTables
-          + " \u7236\u952e\u8868 / "
-          + this.parentIndexes
-          + " \u7236\u952e\u7d22\u5f15 / "
-          + this.pointerColumns
-          + " \u6307\u9488\u5217 / "
-          + this.pointerRows
-          + " \u5f15\u7528\u884c / "
-          + this.idIndexes
-          + " Id \u7d22\u5f15 / "
-          + this.views
-          + " \u89c6\u56fe";
+      String summary =
+          this.parentTables
+              + " \u7236\u952e\u8868 / "
+              + this.parentIndexes
+              + " \u7236\u952e\u7d22\u5f15 / "
+              + this.pointerColumns
+              + " \u6307\u9488\u5217 / "
+              + this.pointerRows
+              + " \u5f15\u7528\u884c / "
+              + this.idIndexes
+              + " Id \u7d22\u5f15 / "
+              + this.views
+              + " \u89c6\u56fe";
+      return this.failedStages > 0
+          ? summary + " / " + this.failedStages + " \u5931\u8d25\u9636\u6bb5"
+          : summary;
     }
   }
 }
