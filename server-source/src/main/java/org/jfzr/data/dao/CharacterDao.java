@@ -9,6 +9,7 @@ package org.jfzr.data.dao;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.Statement;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
@@ -274,20 +275,23 @@ public final class CharacterDao {
   }
 
   public boolean restore(String restoreKey, String inputRestoreKey) {
-    LocalDateTime deadline = deletionDeadline(restoreKey, inputRestoreKey);
-    if (deadline == null || !deadline.isAfter(LocalDateTime.now())) {
-      return false;
-    }
+    return restore(restoreKey, inputRestoreKey, LocalDateTime.now());
+  }
+
+  boolean restore(String restoreKey, String inputRestoreKey, LocalDateTime now) {
+    String sql =
+        "UPDATE game_character SET delete_at = NULL, updated_at = ? "
+            + "WHERE account_id = (SELECT id FROM account WHERE login = ?) AND name = ? "
+            + "AND delete_at IS NOT NULL AND trim(delete_at) != '' "
+            + "AND delete_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]*' "
+            + "AND delete_at > ?";
+    String nowText = now.toString();
     try (Connection currentConnection = this.db.open();
-        PreparedStatement updateGameCharacter =
-            currentConnection.prepareStatement(
-                "UPDATE game_character SET delete_at = NULL, updated_at = ? WHERE id IN ("
-                    + "SELECT ch.id FROM game_character ch JOIN account a ON a.id = ch.account_id "
-                    + "WHERE a.login = ? AND ch.name = ? "
-                    + "AND ch.delete_at IS NOT NULL AND trim(ch.delete_at) != '')"); ) {
-      updateGameCharacter.setString(1, LocalDateTime.now().toString());
+        PreparedStatement updateGameCharacter = currentConnection.prepareStatement(sql)) {
+      updateGameCharacter.setString(1, nowText);
       updateGameCharacter.setString(2, restoreKey);
       updateGameCharacter.setString(3, inputRestoreKey);
+      updateGameCharacter.setString(4, nowText);
       return updateGameCharacter.executeUpdate() > 0;
     } catch (Exception currentFailure) {
       throw new IllegalStateException(
@@ -296,67 +300,81 @@ public final class CharacterDao {
   }
 
   public int purgeExpiredByLogin(String login) {
+    return purgeExpiredByLogin(login, LocalDateTime.now());
+  }
+
+  int purgeExpiredByLogin(String login, LocalDateTime now) {
     if (login == null || login.isBlank()) {
       return 0;
     }
-    List<Long> expiredIds = findExpiredIdsByLogin(login);
-    if (expiredIds.isEmpty()) {
-      return 0;
-    }
-    return deleteCharactersByIds(login, expiredIds);
-  }
-
-  private List<Long> findExpiredIdsByLogin(String login) {
-    String sql = """
-        SELECT ch.id, ch.delete_at FROM game_character ch
-        JOIN account a ON a.id = ch.account_id
-        WHERE a.login = ? AND ch.delete_at IS NOT NULL AND trim(ch.delete_at) != ''""";
-    List<Long> expiredIds = new ArrayList<>();
-    LocalDateTime now = LocalDateTime.now();
-    try (var connection = db.open(); var query = connection.prepareStatement(sql)) {
-      query.setString(1, login);
-      try (var rows = query.executeQuery()) {
-        while (rows.next()) {
-          LocalDateTime deadline = LocalDateTime.parse(rows.getString(2));
-          if (!deadline.isAfter(now)) {
-            expiredIds.add(rows.getLong(1));
-          }
-        }
-      }
-      return expiredIds;
+    try (Connection connection = db.open();
+        Statement tx = connection.createStatement()) {
+      tx.execute("BEGIN IMMEDIATE");
+      return commitPurge(connection, tx, login, now);
     } catch (java.sql.SQLException | java.time.format.DateTimeParseException failure) {
-      throw new IllegalStateException("查询已到期删除角色失败: " + login, failure);
-    }
-  }
-
-  private int deleteCharactersByIds(String login, List<Long> expiredIds) {
-    try (Connection connection = db.open()) {
-      connection.setAutoCommit(false);
-      int deleted = 0;
-      try (PreparedStatement delete =
-          connection.prepareStatement("DELETE FROM game_character WHERE id = ?")) {
-        for (long id : expiredIds) {
-          delete.setLong(1, id);
-          deleted += delete.executeUpdate();
-        }
-      } catch (java.sql.SQLException failure) {
-        rollbackQuietly(connection, failure);
-        throw failure;
-      }
-      connection.commit();
-      return deleted;
-    } catch (java.sql.SQLException failure) {
       throw new IllegalStateException("清理已到期删除角色失败: " + login, failure);
     }
   }
 
-  private static void rollbackQuietly(Connection connection, java.sql.SQLException primary) {
+  private int commitPurge(Connection connection, Statement tx, String login, LocalDateTime now)
+      throws java.sql.SQLException {
     try {
-      connection.rollback();
+      List<ExpiredRow> expired = findExpiredRows(connection, login, now);
+      int deleted = expired.isEmpty() ? 0 : deleteExpiredRows(connection, expired, now.toString());
+      tx.execute("COMMIT");
+      return deleted;
+    } catch (Exception | Error failure) {
+      rollbackQuietly(tx, failure);
+      throw failure;
+    }
+  }
+
+  private List<ExpiredRow> findExpiredRows(Connection connection, String login, LocalDateTime now)
+      throws java.sql.SQLException {
+    String sql =
+        "SELECT ch.id, ch.account_id, ch.delete_at FROM game_character ch "
+            + "JOIN account a ON a.id = ch.account_id "
+            + "WHERE a.login = ? AND ch.delete_at IS NOT NULL AND trim(ch.delete_at) != ''";
+    List<ExpiredRow> expired = new ArrayList<>();
+    try (PreparedStatement query = connection.prepareStatement(sql)) {
+      query.setString(1, login);
+      try (ResultSet rows = query.executeQuery()) {
+        while (rows.next()) {
+          if (!LocalDateTime.parse(rows.getString(3)).isAfter(now)) {
+            expired.add(new ExpiredRow(rows.getLong(1), rows.getLong(2)));
+          }
+        }
+      }
+    }
+    return expired;
+  }
+
+  private int deleteExpiredRows(Connection connection, List<ExpiredRow> expired, String nowText)
+      throws java.sql.SQLException {
+    String sql =
+        "DELETE FROM game_character WHERE id = ? AND account_id = ? "
+            + "AND delete_at IS NOT NULL AND trim(delete_at) != '' AND delete_at <= ?";
+    int deleted = 0;
+    try (PreparedStatement delete = connection.prepareStatement(sql)) {
+      for (ExpiredRow row : expired) {
+        delete.setLong(1, row.id());
+        delete.setLong(2, row.accountId());
+        delete.setString(3, nowText);
+        deleted += delete.executeUpdate();
+      }
+    }
+    return deleted;
+  }
+
+  private static void rollbackQuietly(Statement tx, Throwable primary) {
+    try {
+      tx.execute("ROLLBACK");
     } catch (java.sql.SQLException suppressed) {
       primary.addSuppressed(suppressed);
     }
   }
+
+  private record ExpiredRow(long id, long accountId) {}
 
   public int nextFreeSlot(String nextFreeSlotKey) {
     boolean[] booleanArray = new boolean[8];
