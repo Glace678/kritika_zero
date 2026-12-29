@@ -59,12 +59,14 @@ public final class SqliteWriteBatchEngine implements AutoCloseable {
   private final BlockingQueue<Work<?>> queue = new ArrayBlockingQueue<>(2048);
   private final ConcurrentLinkedQueue<Connection> readers = new ConcurrentLinkedQueue<>();
   private final Semaphore permits;
+  private final int readerCount;
   private final List<Connection> leases = new ArrayList<>();
   private final Thread worker;
   private final Database db;
   private final Object closeMonitor = new Object();
   private final ThreadLocal<Boolean> reading = new ThreadLocal<>();
   private volatile Connection writer;
+  private volatile Throwable workerFailure;
   private final AtomicBoolean stopped = new AtomicBoolean();
   private final LongAdder commits = new LongAdder(), bad = new LongAdder();
   private final int window;
@@ -76,17 +78,13 @@ public final class SqliteWriteBatchEngine implements AutoCloseable {
     }
 
     this.db = Objects.requireNonNull(db, "db");
+    this.readerCount = readerCount;
     permits = new Semaphore(readerCount);
     window = milliseconds;
     writer = this.db.open();
     try {
       for (int i = 0; i < readerCount; i++) {
-        Connection connection = db.open();
-        leases.add(connection);
-        try (var statement = connection.createStatement()) {
-          statement.execute("PRAGMA query_only=ON");
-        }
-        readers.add(connection);
+        readers.add(openReader());
       }
     } catch (SQLException failure) {
       throw closeConnections(failure);
@@ -111,6 +109,10 @@ public final class SqliteWriteBatchEngine implements AutoCloseable {
     if (stopped.get()) {
       bad.increment();
       work.future.completeExceptionally(new RejectedExecutionException("WAL batch engine closed"));
+    } else if (workerFailure != null) {
+      bad.increment();
+      work.future.completeExceptionally(
+          new IllegalStateException("WAL batch writer failed", workerFailure));
     } else if (!queue.offer(work)) {
       bad.increment();
       work.future.completeExceptionally(new RejectedExecutionException("WAL queue full"));
@@ -164,7 +166,7 @@ public final class SqliteWriteBatchEngine implements AutoCloseable {
   }
 
   private <T> T runReader(Job<T> fn, boolean nested) throws Exception {
-    Connection connection = readers.remove();
+    Connection connection = borrowReader();
     if (!nested) {
       reading.set(true);
     }
@@ -174,20 +176,103 @@ public final class SqliteWriteBatchEngine implements AutoCloseable {
       if (!nested) {
         reading.remove();
       }
-      readers.add(connection);
+      returnReader(connection);
     }
+  }
+
+  private Connection borrowReader() throws SQLException {
+    Connection connection = readers.poll();
+    if (isReaderUsable(connection)) {
+      return connection;
+    }
+    retireReader(connection);
+    requireOpen();
+    return openReader();
+  }
+
+  private void returnReader(Connection connection) {
+    if (isReaderUsable(connection)) {
+      readers.add(connection);
+      return;
+    }
+    retireReader(connection);
+    if (stopped.get()) {
+      return;
+    }
+    try {
+      readers.add(openReader());
+    } catch (SQLException failure) {
+      log.warn("Could not rebuild closed SQLite reader connection immediately", failure);
+    }
+  }
+
+  private Connection openReader() throws SQLException {
+    Connection connection = db.open();
+    try (var statement = connection.createStatement()) {
+      statement.execute("PRAGMA query_only=ON");
+    } catch (SQLException failure) {
+      closeQuietly(connection);
+      throw failure;
+    }
+    synchronized (leases) {
+      leases.add(connection);
+    }
+    return connection;
+  }
+
+  private static boolean isReaderUsable(Connection connection) {
+    if (connection == null) {
+      return false;
+    }
+    try {
+      return !connection.isClosed();
+    } catch (SQLException failure) {
+      log.debug("SQLite reader health check failed; replacing reader connection", failure);
+      return false;
+    }
+  }
+
+  private void retireReader(Connection connection) {
+    if (connection == null) {
+      return;
+    }
+    synchronized (leases) {
+      leases.removeIf(lease -> lease == connection);
+    }
+    closeQuietly(connection);
   }
 
   private void loop() {
     var batch = new ArrayList<Work<?>>(128);
-    while (!stopped.get() || !queue.isEmpty()) {
-      if (!runNextBatch(batch)) {
-        return;
+    try {
+      while (!stopped.get() || !queue.isEmpty()) {
+        if (!runNextBatch(batch)) {
+          return;
+        }
+      }
+    } catch (Throwable fatal) {
+      failWorker(batch, fatal);
+    }
+  }
+
+  private void failWorker(List<Work<?>> batch, Throwable fatal) {
+    log.error("SQLite batch writer thread terminated unexpectedly", fatal);
+    bad.increment();
+    List<Work<?>> pending = new ArrayList<>(batch);
+    batch.clear();
+    synchronized (this) {
+      workerFailure = fatal;
+      queue.drainTo(pending);
+    }
+    for (Work<?> work : pending) {
+      if (work != shutdown) {
+        work.future.completeExceptionally(fatal);
       }
     }
   }
 
   private boolean runNextBatch(List<Work<?>> batch) {
+    batch.clear();
     try {
       Work<?> first = queue.take();
       if (first == shutdown) {
@@ -199,9 +284,8 @@ public final class SqliteWriteBatchEngine implements AutoCloseable {
       if (!batch.isEmpty()) {
         apply(batch);
       }
-    } finally {
-      batch.clear();
     }
+    batch.clear();
     return true;
   }
 
@@ -307,23 +391,74 @@ public final class SqliteWriteBatchEngine implements AutoCloseable {
   }
 
   private void apply(List<Work<?>> items) {
-    try (var tx = beginBatchTxn();
-        var statement = writer.createStatement()) {
-      Connection connection = writer;
+    WriteTxn tx = null;
+    Statement statement = null;
+    Connection connection = null;
+    boolean committed = false;
+    try {
+      tx = beginBatchTxn();
+      connection = writer;
+      statement = connection.createStatement();
       for (var job : items) {
         runSavepoint(connection, statement, job);
       }
       tx.commit();
+      committed = true;
       commits.increment();
     } catch (Throwable problem) {
-      bad.increment();
-      recoverWriterAfterFailure();
-      for (var job : items) {
-        job.abortBatch(problem);
+      if (!committed) {
+        rollbackQuietly(tx, problem);
+        bad.increment();
+        recoverWriterAfterFailure();
+        for (var job : items) {
+          job.abortBatch(problem);
+        }
+      } else {
+        log.warn("Post-commit failure in SQLite batch engine; keeping committed result", problem);
       }
+    } finally {
+      cleanupBatchResources(statement, connection, committed);
     }
     for (var job : items) {
       job.done();
+    }
+  }
+
+  private static void rollbackQuietly(WriteTxn tx, Throwable primary) {
+    if (tx == null) {
+      return;
+    }
+    try {
+      tx.rollback();
+    } catch (Throwable rollbackFailure) {
+      if (rollbackFailure != primary) {
+        primary.addSuppressed(rollbackFailure);
+      }
+    }
+  }
+
+  private static void cleanupBatchResources(
+      Statement statement, Connection connection, boolean committed) {
+    if (statement != null) {
+      try {
+        statement.close();
+      } catch (Throwable failure) {
+        log.warn("Failed to close SQLite batch statement (committed={})", committed, failure);
+      }
+    }
+    restoreAutoCommit(connection);
+  }
+
+  private static void restoreAutoCommit(Connection connection) {
+    if (connection == null) {
+      return;
+    }
+    try {
+      if (!connection.isClosed() && !connection.getAutoCommit()) {
+        connection.setAutoCommit(true);
+      }
+    } catch (Throwable failure) {
+      log.warn("Failed to restore SQLite writer autoCommit=true", failure);
     }
   }
 
@@ -399,7 +534,13 @@ public final class SqliteWriteBatchEngine implements AutoCloseable {
   }
 
   private SQLException closeConnections(SQLException failure) {
-    for (Connection reader : leases) {
+    List<Connection> snapshot;
+    synchronized (leases) {
+      snapshot = new ArrayList<>(leases);
+      leases.clear();
+    }
+    readers.clear();
+    for (Connection reader : snapshot) {
       failure = closeLease(reader, failure);
     }
     return closeLease(writer, failure);
@@ -455,14 +596,14 @@ public final class SqliteWriteBatchEngine implements AutoCloseable {
       queue.offer(shutdown);
     }
     awaitWriter();
-    permits.acquireUninterruptibly(leases.size());
+    permits.acquireUninterruptibly(readerCount);
     try {
       SQLException failure = closeConnections(null);
       if (failure != null) {
         throw failure;
       }
     } finally {
-      permits.release(leases.size());
+      permits.release(readerCount);
     }
   }
 }
