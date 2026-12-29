@@ -332,6 +332,77 @@ public final class PhaseCCombatAiRegression {
       buffs.start();
       Thread.sleep(70L);
     }
+    verifyBuffTickSchedulerHardening();
+  }
+
+  private static void verifyBuffTickSchedulerHardening() {
+    checkThrowsIae(() -> new BuffTickScheduler.BuffSpec(
+        "Bad_NaN_Dot", "DOT", 1, 1, 1000L, 500L, Double.NaN, 0.0, Map.of(), false, false), "NaN dotPerStack");
+    checkThrowsIae(() -> new BuffTickScheduler.BuffSpec(
+        "Bad_Inf_Hot", "HOT", 1, 1, 1000L, 500L, 0.0, Double.POSITIVE_INFINITY, Map.of(), false, false),
+        "Infinite hotPerStack");
+    checkThrowsIae(() -> new BuffTickScheduler.BuffSpec(
+        "Bad_NaN_Stat", "STAT", 1, 1, 1000L, 0L, 0.0, 0.0, Map.of("Atk", Double.NaN), false, false),
+        "NaN statDelta");
+
+    List<Integer> notifiedActors = new ArrayList<>();
+    try (BuffTickScheduler buffs = new BuffTickScheduler(
+        50L,
+        packet -> {
+          if (P12ConditionalS2cCodec.decodeChangeBuffDuration(packet.body()).actorSerial() == 601) {
+            throw new IllegalStateException("emitter boom");
+          }
+        },
+        effect -> {
+          notifiedActors.add(effect.actorSerial());
+          if (effect.actorSerial() == 601) {
+            throw new IllegalStateException("listener boom");
+          }
+        })) {
+      BuffTickScheduler.BuffSpec dot = new BuffTickScheduler.BuffSpec(
+          "Debuff_Poison", "DOT", 1, 1, 1000L, 500L, 50.0, 0.0, Map.of("Atk", -5.0), true, false);
+      buffs.setActorHp(600, 0.0, 1000.0);
+      buffs.applyBuff(600, 1, dot, 0L);
+      check(buffs.tickOnce(500L).isEmpty() && buffs.actorHp(600) == 0.0,
+          "dead actor suppresses non-zero periodic TickEffect");
+
+      buffs.setActorHp(601, 500.0, 1000.0);
+      buffs.setActorHp(602, 500.0, 1000.0);
+      buffs.applyBuff(601, 1, dot, 0L);
+      buffs.applyBuff(602, 1, dot, 0L);
+      buffs.tickOnce(1000L);
+      check(buffs.activeBuffs(601, 1000L).isEmpty(), "failing actor expired buff still removed");
+      check(buffs.actorHp(602) == 450.0 && notifiedActors.contains(602),
+          "actor 602 still settled despite actor 601 callback failure");
+
+      BuffTickScheduler.BuffSnapshot sat = buffs.applyBuff(603, 1, dot, Long.MAX_VALUE - 10L);
+      check(sat.endTimeMs() == Long.MAX_VALUE, "duration addition saturates without negative overflow");
+
+      buffs.addFloor(new BuffTickScheduler.FloorEffect(604, 1, "F_Neg", 0, 0, 0, 0, 0, 1, -100L, true));
+      buffs.addFloor(new BuffTickScheduler.FloorEffect(604, 2, "F_NaN", Float.NaN, 0, 0, 0, 0, 1, 5000L, true));
+      check(buffs.activeFloors(100L).isEmpty(), "negative-overflow and NaN floors rejected");
+      buffs.tickOnce(100L);
+      check(buffs.activeFloors(100L).isEmpty(), "overflow floor stays cleaned after tickOnce");
+
+      buffs.setActorHp(604, 800.0, 1000.0);
+      buffs.applyBuff(604, 1, dot, 0L);
+      buffs.addFloor(new BuffTickScheduler.FloorEffect(604, 3, "F_Ok", 1, 2, 3, 0, 0, 1, 5000L, true));
+      check(buffs.activeBuffs(604, 1500L).isEmpty() && buffs.activeStatDeltas(604, 1500L).isEmpty(),
+          "expired buffs filtered on read");
+      buffs.removeActor(604);
+      check(buffs.actorHp(604) == -1.0 && buffs.activeFloors(100L).isEmpty(),
+          "removeActor clears buffs, HP, and owned floors");
+    }
+  }
+
+  private static void checkThrowsIae(Runnable action, String label) {
+    try {
+      action.run();
+    } catch (IllegalArgumentException expected) {
+      check(true, label);
+      return;
+    }
+    check(false, label + " should throw IllegalArgumentException");
   }
 
   private static void verifyDefaultDamageCheckAndAntiTamper() {
