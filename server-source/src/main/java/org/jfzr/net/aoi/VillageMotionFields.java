@@ -32,8 +32,10 @@ final class VillageMotionFields {
     String sector;
     Object stageRoom;
     long lastAcceptedNanos;
-    int lastPositionTimestamp = -1;
-    int lastActionClientTime = -1;
+    int lastPositionTimestamp;
+    int lastActionClientTime;
+    boolean hasPositionTimestamp;
+    boolean hasActionClientTime;
     boolean initialized;
 
     boolean sameContext(Session session) {
@@ -51,8 +53,10 @@ final class VillageMotionFields {
       stage = session.currentStage();
       sector = session.combatSector();
       stageRoom = session.stageRoom();
-      lastPositionTimestamp = -1;
-      lastActionClientTime = -1;
+      lastPositionTimestamp = 0;
+      lastActionClientTime = 0;
+      hasPositionTimestamp = false;
+      hasActionClientTime = false;
       initialized = true;
     }
   }
