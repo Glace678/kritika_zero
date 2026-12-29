@@ -209,13 +209,19 @@ public final class NativeLaunchBook {
     return List.copyOf(rates);
   }
 
+  private static boolean matchesBaseRates(
+      Rule rule, SkillCast.Definition def, List<Double> rates) {
+    return rates != null
+        && (rates.isEmpty() || (rule.rates().equals(rates) && rates.size() == def.hits()));
+  }
+
   boolean useBase(Database db, Path resources, Connection connection, Session actor,
       SkillCast.Definition def, int level, List<Double> rates) throws SQLException {
     Rule rule = verified.get(def.id());
     if (rule == null || source != db || !db.solo().enabled()
         || !root.equals(resources.toAbsolutePath().normalize())
-        || actor.stage() != Stage.GAME || actor.villageEntry() || !rule.rates().equals(rates)
-        || rates.size() != def.hits() || level < 1 || level > def.max()) {
+        || actor.stage() != Stage.GAME || actor.villageEntry()
+        || !matchesBaseRates(rule, def, rates) || level < 1 || level > def.max()) {
       return false;
     }
     try (var check = connection.prepareStatement(ELIGIBILITY)) {

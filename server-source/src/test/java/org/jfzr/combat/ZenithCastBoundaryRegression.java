@@ -334,10 +334,99 @@ public final class ZenithCastBoundaryRegression {
       Path minimal = skillRoot(scratch, "minimal", null);
       require(!RegisteredProjectileCatalog.isUntrusted(minimal, MULTI_SKILL), "clean minimal");
       assertRatesAndPulse(db, minimal, 2.0d, 2.0d, 2.0d, 2.0d);
+      checkProjectileCatalogFiltering(scratch, db);
     } finally {
       try (var walk = Files.walk(scratch)) {
         walk.sorted(java.util.Comparator.reverseOrder()).forEach(p -> p.toFile().delete());
       }
+    }
+  }
+
+  private static String typedProjectileRow(String id, String type, String rate) {
+    String typeTag = type == null ? "" : "<Type value='" + type + "'/>";
+    return "<item type='Test::Projectile'><Id value='" + id + "'/>"
+        + typeTag + "<SkillIds value='" + MULTI_SKILL + "'/>"
+        + "<AttackPowerRate value='" + rate + "'/></item>";
+  }
+
+  private static void checkProjectileCatalogFiltering(Path scratch, Database db) throws Exception {
+    String imprintingOnlyXml = "<allm>"
+        + typedProjectileRow("Foo_Imprinting_01", "ATTACK", "300")
+        + typedProjectileRow("Foo_Imprinting_02", "ATTACK", "300")
+        + typedProjectileRow("Foo_Imprinting_03", "ATTACK", "300")
+        + typedProjectileRow("Foo_Imprinting_04", "ATTACK", "300")
+        + typedProjectileRow("AuxDummy", "DUMMY", "9999")
+        + "</allm>";
+    Path imprintingOnly = skillRoot(scratch, "imprinting-only", imprintingOnlyXml);
+    require(
+        RegisteredProjectileCatalog.rates(imprintingOnly)
+            .getOrDefault(MULTI_SKILL, java.util.List.of()).isEmpty(),
+        "DUMMY and _Imprinting_ must be filtered out of XML catalog");
+    require(!RegisteredProjectileCatalog.isUntrusted(imprintingOnly, MULTI_SKILL), "filtered clean");
+    assertRatesAndPulse(db, imprintingOnly, 2.0d, 2.0d, 2.0d, 2.0d);
+
+    String mixedXml = "<allm>"
+        + typedProjectileRow("AuxDummy", "DUMMY", "0")
+        + typedProjectileRow("Hit0", "ATTACK", "75")
+        + typedProjectileRow("Foo_Imprinting_01", "ATTACK", "500")
+        + typedProjectileRow("Hit1", "ATTACK", "125")
+        + typedProjectileRow("Hit2", null, "50")
+        + typedProjectileRow("Hit3", "ATTACK", "150")
+        + "</allm>";
+    Path mixed = skillRoot(scratch, "mixed-attack", mixedXml);
+    require(!RegisteredProjectileCatalog.isUntrusted(mixed, MULTI_SKILL), "mixed attack clean");
+    assertRatesAndPulse(db, mixed, 1.5d, 2.5d, 1.0d, 3.0d);
+
+    String extremeXml = "<allm>"
+        + typedProjectileRow("Hit0", "ATTACK", "50")
+        + typedProjectileRow("Hit1", "ATTACK", "1e9")
+        + typedProjectileRow("Hit2", "ATTACK", "50")
+        + typedProjectileRow("Hit3", "ATTACK", "50")
+        + "</allm>";
+    Path extreme = skillRoot(scratch, "extreme-rate", extremeXml);
+    require(RegisteredProjectileCatalog.isUntrusted(extreme, MULTI_SKILL), "1e9 rate untrusted");
+    assertRatesAndPulse(db, extreme, 0.5d, 0.5d, 0.5d, 0.5d);
+
+    checkLegacySqlProjectileFiltering(scratch);
+  }
+
+  private static void checkLegacySqlProjectileFiltering(Path scratch) throws Exception {
+    Path noXmlRoot = skillRoot(scratch, "legacy-sql-filter", null);
+    Path legacyDbFile = scratch.resolve("legacy-filter.sqlite");
+    try (Database legacyDb = new Database(legacyDbFile.toString())) {
+      try (var conn = legacyDb.open(); var sql = conn.createStatement()) {
+        sql.execute("CREATE TABLE account (id INTEGER PRIMARY KEY, login TEXT UNIQUE NOT NULL)");
+        sql.execute("INSERT INTO account VALUES (1, 'caster')");
+        sql.execute("CREATE TABLE game_character"
+            + " (id INTEGER PRIMARY KEY, account_id INTEGER, class_id INTEGER, level INTEGER, delete_at TEXT)");
+        sql.execute("INSERT INTO game_character VALUES (1, 1, 1, 60, NULL)");
+        sql.execute("CREATE TABLE character_skill (character_id INTEGER, skill_id TEXT, level INTEGER)");
+        sql.execute("INSERT INTO character_skill VALUES (1, '" + MULTI_SKILL + "', 1)");
+        sql.execute("CREATE TABLE Projectile"
+            + " (Id TEXT, Type TEXT, AttackPowerRate REAL, SkillIds TEXT,"
+            + " src_file TEXT, _ordinal INTEGER, row_id INTEGER)");
+        sql.execute("INSERT INTO Projectile VALUES"
+            + " ('Foo_Imprinting_01', 'ATTACK', 300, '" + MULTI_SKILL + "', 'a.xml', 1, 1),"
+            + " ('Foo_Imprinting_02', 'ATTACK', 300, '" + MULTI_SKILL + "', 'a.xml', 2, 2),"
+            + " ('Foo_Imprinting_03', 'ATTACK', 300, '" + MULTI_SKILL + "', 'a.xml', 3, 3),"
+            + " ('Foo_Imprinting_04', 'ATTACK', 300, '" + MULTI_SKILL + "', 'a.xml', 4, 4),"
+            + " ('AuxDummy', 'DUMMY', 9999, '" + MULTI_SKILL + "', 'a.xml', 5, 5)");
+      }
+      assertRatesAndPulse(legacyDb, noXmlRoot, 2.0d, 2.0d, 2.0d, 2.0d);
+
+      try (var conn = legacyDb.open(); var sql = conn.createStatement()) {
+        sql.execute("INSERT INTO Projectile VALUES"
+            + " ('Hit0', 'ATTACK', 75, '" + MULTI_SKILL + "', 'b.xml', 1, 10),"
+            + " ('Hit1', 'ATTACK', 125, '" + MULTI_SKILL + "', 'b.xml', 2, 11),"
+            + " ('Hit2', '', 50, '" + MULTI_SKILL + "', 'b.xml', 3, 12),"
+            + " ('Hit3', NULL, 150, '" + MULTI_SKILL + "', 'b.xml', 4, 13)");
+      }
+      assertRatesAndPulse(legacyDb, noXmlRoot, 1.5d, 2.5d, 1.0d, 3.0d);
+
+      try (var conn = legacyDb.open(); var sql = conn.createStatement()) {
+        sql.execute("UPDATE Projectile SET AttackPowerRate = 1e9 WHERE Id = 'Hit1'");
+      }
+      assertRatesAndPulse(legacyDb, noXmlRoot, 0.5d, 0.5d, 0.5d, 0.5d);
     }
   }
 
