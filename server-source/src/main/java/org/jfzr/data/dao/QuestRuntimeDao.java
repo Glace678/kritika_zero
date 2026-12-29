@@ -88,11 +88,6 @@ public final class QuestRuntimeDao {
     QuestStageObjectives.reconcileStarterTutorial(this, character, quest, run, stage, wireDifficulty);
   }
 
-  public void stageEvent(
-      long stageEventId, String stageEventKey, int stageEventIndex, boolean enabled) {
-    QuestStageObjectives.stageEvent(this, stageEventId, stageEventKey, stageEventIndex, enabled);
-  }
-
   public void stageEvent(long stageEventId, String stageEventKey, int stageEventIndex,
       boolean enabled, String run, org.jfzr.balance.RunMetrics.QuestEvidence evidence) {
     QuestStageObjectives.stageEvent(
