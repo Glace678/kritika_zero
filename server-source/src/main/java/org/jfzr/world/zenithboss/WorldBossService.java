@@ -154,7 +154,8 @@ public final class WorldBossService {
     }
     WorldBossCatalog.Window w = win.get();
     return Optional.of(
-        spawnInstance(db, bossIndex, bossLevel, enc.stage(), enc.npc(), hp, w.starts(), w.ends()));
+        spawnInstance(
+            db, bossIndex, bossLevel, enc.stage(), enc.npc(), hp, w.starts(), w.ends(), now));
   }
 
   public static BossInstance spawnInstance(
@@ -167,32 +168,93 @@ public final class WorldBossService {
       Instant starts,
       Instant ends)
       throws SQLException {
-    if (bossIndex < 0 || bossLevel < 1 || maxHp <= 0L || !ends.isAfter(starts)) {
+    return spawnInstance(
+        db, bossIndex, bossLevel, stageId, npcId, maxHp, starts, ends, Instant.now());
+  }
+
+  public static BossInstance spawnInstance(
+      Database db,
+      int bossIndex,
+      int bossLevel,
+      String stageId,
+      String npcId,
+      long maxHp,
+      Instant starts,
+      Instant ends,
+      Instant now)
+      throws SQLException {
+    if (bossIndex < 0
+        || bossLevel < 1
+        || maxHp <= 0L
+        || starts == null
+        || ends == null
+        || now == null
+        || !ends.isAfter(starts)
+        || !ends.isAfter(now)) {
       throw new IllegalArgumentException("Invalid world boss spawn parameters");
     }
     long ws = starts.getEpochSecond();
     long we = ends.getEpochSecond();
+    long nowSec = now.getEpochSecond();
+    if (we <= ws || we <= nowSec) {
+      throw new IllegalArgumentException("Invalid world boss spawn parameters");
+    }
     try (Connection conn = db.open(); WriteTxn tx = new WriteTxn(conn)) {
       ensureSchema(conn);
-      expireOverdueTx(conn, ws);
-      String ins =
-          "INSERT OR IGNORE INTO wb_instances"
-              + "(boss_index,boss_level,stage_id,npc_id,max_hp,current_hp,status,window_start,window_end)"
-              + " VALUES(?,?,?,?,?,?,'ACTIVE',?,?)";
-      try (PreparedStatement ps = conn.prepareStatement(ins)) {
-        ps.setInt(1, bossIndex);
-        ps.setInt(2, bossLevel);
-        ps.setString(3, stageId == null ? "" : stageId);
-        ps.setString(4, npcId == null ? "" : npcId);
-        ps.setLong(5, maxHp);
-        ps.setLong(6, maxHp);
-        ps.setLong(7, ws);
-        ps.setLong(8, we);
-        ps.executeUpdate();
+      expireOverdueTx(conn, nowSec);
+      Optional<BossInstance> existing = findByWindow(conn, bossIndex, ws);
+      if (existing.isPresent() && existing.get().windowEndEpoch() == we) {
+        tx.commit();
+        return existing.get();
       }
+      if (hasOverlappingActive(conn, ws, we)) {
+        throw new IllegalStateException("Overlapping active world boss window");
+      }
+      insertInstance(conn, bossIndex, bossLevel, stageId, npcId, maxHp, ws, we);
       BossInstance inst = findByWindow(conn, bossIndex, ws).orElseThrow();
       tx.commit();
       return inst;
+    }
+  }
+
+  private static void insertInstance(
+      Connection conn,
+      int bossIndex,
+      int bossLevel,
+      String stageId,
+      String npcId,
+      long maxHp,
+      long ws,
+      long we)
+      throws SQLException {
+    String ins =
+        "INSERT OR IGNORE INTO wb_instances"
+            + "(boss_index,boss_level,stage_id,npc_id,max_hp,current_hp,status,window_start,window_end)"
+            + " VALUES(?,?,?,?,?,?,'ACTIVE',?,?)";
+    try (PreparedStatement ps = conn.prepareStatement(ins)) {
+      ps.setInt(1, bossIndex);
+      ps.setInt(2, bossLevel);
+      ps.setString(3, stageId == null ? "" : stageId);
+      ps.setString(4, npcId == null ? "" : npcId);
+      ps.setLong(5, maxHp);
+      ps.setLong(6, maxHp);
+      ps.setLong(7, ws);
+      ps.setLong(8, we);
+      ps.executeUpdate();
+    }
+  }
+
+  private static boolean hasOverlappingActive(Connection conn, long ws, long we)
+      throws SQLException {
+    String sql =
+        "SELECT instance_id, boss_index, window_start, window_end FROM wb_instances"
+            + " WHERE status='ACTIVE' AND window_start < ? AND window_end > ? LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, we);
+      ps.setLong(2, ws);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
     }
   }
 
@@ -273,12 +335,18 @@ public final class WorldBossService {
     if (!hasSchema(conn)) {
       return Optional.empty();
     }
+    long nowSec = now.getEpochSecond();
     String sql =
         SELECT_INST
-            + "ORDER BY CASE WHEN status='ACTIVE' AND window_end > ? THEN 0 ELSE 1 END,"
+            + "ORDER BY CASE"
+            + " WHEN status='ACTIVE' AND window_start <= ? AND window_end > ? THEN 0"
+            + " WHEN status='ACTIVE' AND window_end > ? THEN 1"
+            + " ELSE 2 END,"
             + " instance_id DESC LIMIT 1";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setLong(1, now.getEpochSecond());
+      ps.setLong(1, nowSec);
+      ps.setLong(2, nowSec);
+      ps.setLong(3, nowSec);
       try (ResultSet rs = ps.executeQuery()) {
         return rs.next() ? Optional.of(mapInstance(rs)) : Optional.empty();
       }

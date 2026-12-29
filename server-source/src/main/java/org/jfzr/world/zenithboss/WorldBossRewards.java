@@ -171,8 +171,8 @@ final class WorldBossRewards {
       }
     }
     addDamageTierItem(out, catalog, tier, playerDamage, maxHp);
-    if (totalContributors > 0L) {
-      int percentile = (int) Math.min(100L, (rank * 100L) / totalContributors);
+    if (rank >= 1 && totalContributors > 0L) {
+      int percentile = (int) Math.min(100L, ((rank - 1L) * 100L) / totalContributors + 1L);
       for (WorldBossCatalog.RankBand band : tier.percentile()) {
         if (percentile >= band.range().first() && percentile <= band.range().last()) {
           addRewardItem(out, catalog, band.reward());
