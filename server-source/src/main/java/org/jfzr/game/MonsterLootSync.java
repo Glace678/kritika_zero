@@ -233,13 +233,16 @@ public final class MonsterLootSync {
       return;
     }
 
-    MonsterLootDao.Claim claim =
-        new MonsterLootDao(gameContext.database())
-            .claim(
-                owner,
-                clientSession.dungeonRunId(),
-                clientSession.combatSector(),
-                number);
+    MonsterLootDao.Claim claim;
+    try {
+      claim = new MonsterLootDao(gameContext.database())
+          .claim(owner, clientSession.dungeonRunId(), clientSession.combatSector(), number);
+    } catch (IllegalStateException failure) {
+      log.warn("[loot] pickup failed character={} serial={} cause={}",
+          new Object[] {clientSession.characterId(), number, failure.getMessage()});
+      gameContext.sendPacket(clientSession, new Packet(51373, GroundLootCodec.result(number, 2)));
+      return;
+    }
 
     for (FeatureDb.InventoryChange inventoryChange : claim.changes()) {
       gameContext.sendPacket(
