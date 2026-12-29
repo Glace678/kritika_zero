@@ -14,6 +14,16 @@ import org.w3c.dom.Element;
 import org.xml.sax.InputSource;
 
 final class Phase9Plants {
+  enum GrowthStage {
+    SEED,
+    SPROUT,
+    GROWING,
+    MATURE
+  }
+
+  record GrowthProgress(
+      GrowthStage stage, long elapsedSeconds, long remainingSeconds, boolean mature) {}
+
   record PlantSpec(
       String id,
       String grade,
@@ -21,7 +31,11 @@ final class Phase9Plants {
       long growthSeconds,
       int harvestGold,
       int harvestEssence,
-      String rewardItem) {}
+      String rewardItem) {
+    String seedItem() {
+      return "Plant_Seed_" + id;
+    }
+  }
 
   private static final Map<Path, Map<String, PlantSpec>> CACHE =
       new java.util.concurrent.ConcurrentHashMap<>();
@@ -33,7 +47,29 @@ final class Phase9Plants {
   }
 
   static PlantSpec spec(String root, String id) {
+    if (id == null || id.isBlank()) {
+      return null;
+    }
     return catalog(root).get(id);
+  }
+
+  static GrowthProgress progress(PlantSpec spec, long readyEpochSeconds, long nowEpochSeconds) {
+    long duration = spec == null ? 300L : Math.max(1L, spec.growthSeconds());
+    long remaining = Math.max(0L, readyEpochSeconds - nowEpochSeconds);
+    if (remaining == 0L) {
+      return new GrowthProgress(GrowthStage.MATURE, duration, 0L, true);
+    }
+    long elapsed = Math.max(0L, Math.min(duration, duration - remaining));
+    long scaled = elapsed * 3L;
+    GrowthStage stage;
+    if (scaled < duration) {
+      stage = GrowthStage.SEED;
+    } else if (scaled < duration * 2L) {
+      stage = GrowthStage.SPROUT;
+    } else {
+      stage = GrowthStage.GROWING;
+    }
+    return new GrowthProgress(stage, elapsed, remaining, false);
   }
 
   static Map<String, PlantSpec> catalog(String root) {

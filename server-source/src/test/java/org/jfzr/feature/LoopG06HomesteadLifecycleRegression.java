@@ -1,0 +1,496 @@
+// 【模块职责】回归验证 Loop G06 家园多槽位种植、休闲钓鱼全生命周期、并发幂等与满包回滚。
+// 【上游入口与下游输出】在隔离临时 SQLite 库中执行，覆盖种植/钓鱼/图鉴/库存映射全路径。
+// 【线程模型与不变量】不触碰生产库；多并发线程经 CyclicBarrier 同刻收杆验证仅发放一次奖励。
+// 【修改后的验证入口】编译 server.jar 后独立运行 org.jfzr.feature.LoopG06HomesteadLifecycleRegression。
+package org.jfzr.feature;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.Statement;
+import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Properties;
+import java.util.Set;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.jfzr.balance.SoloBalance;
+import org.jfzr.data.Database;
+import org.jfzr.physics.ServerPhysicsWorld;
+import org.jfzr.physics.Vec;
+import org.jfzr.physics.WaterZoneInteractionService;
+import org.jfzr.util.InventoryTabIndex;
+import org.jfzr.util.SlotKey;
+
+public final class LoopG06HomesteadLifecycleRegression {
+  private static int passed;
+
+  private static final class TestClock extends Clock {
+    long sec = 1_740_000_000L;
+
+    @Override
+    public ZoneId getZone() {
+      return ZoneOffset.UTC;
+    }
+
+    @Override
+    public Clock withZone(ZoneId zone) {
+      return Clock.fixed(instant(), zone);
+    }
+
+    @Override
+    public Instant instant() {
+      return Instant.ofEpochSecond(sec);
+    }
+  }
+
+  @FunctionalInterface
+  private interface ThrowingOp {
+    void run() throws Exception;
+  }
+
+  private static void check(boolean cond, String label) {
+    if (!cond) {
+      throw new AssertionError("FAIL: " + label);
+    }
+    passed++;
+  }
+
+  private static void rejects(ThrowingOp op, String label) throws Exception {
+    try {
+      op.run();
+    } catch (IllegalArgumentException expected) {
+      passed++;
+      return;
+    }
+    throw new AssertionError("Expected rejection: " + label);
+  }
+
+  private static void seed(Path dir, Database db) throws Exception {
+    Path sdb = Files.createDirectories(dir.resolve("Common/Database"));
+    Files.writeString(
+        sdb.resolve("PlantInfo_CN.xml"),
+        """
+        <allm><Objects>
+          <item><Id value="Plant_Low_Herb"/><Grade value="LOW"/></item>
+          <item><Id value="Plant_Rare_Orchid"/><Grade value="RARE"/></item>
+          <item><Id value="Plant_Drogon_Egg"/></item>
+        </Objects></allm>""");
+    db.applySchema();
+    Phase9Endgame.install(db);
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement()) {
+      st.execute("INSERT INTO account(id,login,password_hash) VALUES(1,'angler',''),(2,'poor','')");
+      st.execute(
+          "INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,gold) "
+              + "VALUES(1,1,0,'HomesteadOne',1,70,5000),(2,2,0,'PoorFarmer',1,70,5)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS character_inventory("
+              + "id INTEGER PRIMARY KEY AUTOINCREMENT,character_id INTEGER NOT NULL,"
+              + "slot_key INTEGER NOT NULL,slot_index INTEGER NOT NULL,"
+              + "item_serial INTEGER NOT NULL,item_serial_hi INTEGER DEFAULT 0,"
+              + "item_id TEXT NOT NULL,item_row_id INTEGER DEFAULT 0,grade TEXT DEFAULT 'LOW',"
+              + "durability REAL DEFAULT 100,stack_count INTEGER DEFAULT 1,"
+              + "equipped INTEGER DEFAULT 0,tab INTEGER NOT NULL DEFAULT 0)");
+    }
+  }
+
+  private static ServerPhysicsWorld createWaterWorld(Path dir) throws Exception {
+    Path nav = dir.resolve("water_zones_nav.json");
+    Files.writeString(
+        nav,
+        """
+        {"version":1,"zones":[{"map":"town","polygon":[[0,0],[10,0],[10,10],[0,10]],
+        "surfaceY":1,"limit":1.2,"drag":0.7,"depth":[0.4,0.5,0.6,0.5]}]}""");
+    return new ServerPhysicsWorld(
+        true, List.of(), WaterZoneInteractionService.load(nav), true, e -> {});
+  }
+
+  private static void insertInv(
+      Database db, long charId, int tab, int slot, String itemId, int stack) throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement ps =
+            conn.prepareStatement(
+                "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,"
+                    + "item_id,grade,stack_count,equipped,tab) "
+                    + "VALUES(?,?,?,(SELECT coalesce(max(item_serial),0)+1 FROM character_inventory),"
+                    + "?,'LOW',?,0,?)")) {
+      ps.setLong(1, charId);
+      ps.setInt(2, SlotKey.of(slot));
+      ps.setInt(3, slot);
+      ps.setString(4, itemId);
+      ps.setInt(5, stack);
+      ps.setInt(6, tab);
+      ps.executeUpdate();
+    }
+  }
+
+  private static long scalar(Database db, String sql, Object... args) throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement(sql)) {
+      for (int i = 0; i < args.length; i++) {
+        ps.setObject(i + 1, args[i]);
+      }
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getLong(1) : 0L;
+      }
+    }
+  }
+
+  private static String textScalar(Database db, String sql, Object... args) throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement(sql)) {
+      for (int i = 0; i < args.length; i++) {
+        ps.setObject(i + 1, args[i]);
+      }
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getString(1) : "";
+      }
+    }
+  }
+
+  private static void testPlantLifecycle(Path dir, Database db) throws Exception {
+    TestClock clock = new TestClock();
+    Phase9Endgame game = new Phase9Endgame(db, 1, dir.toString(), clock);
+    Phase9Endgame poor = new Phase9Endgame(db, 2, dir.toString(), clock);
+
+    // 1. Out-of-bounds & invalid plant ID guards
+    rejects(() -> game.sow("Plant_Low_Herb", -1), "sow negative slot");
+    rejects(() -> game.sow("Plant_Low_Herb", 6), "sow slot == MAX_GARDEN_SLOTS");
+    rejects(() -> game.sow("Plant_Low_Herb", 99), "sow slot 99");
+    rejects(() -> game.sow(null, 0), "sow null plant id");
+    rejects(() -> game.sow("  ", 0), "sow blank plant id");
+    rejects(() -> game.sow("Plant_Not_Exist", 0), "sow unknown plant id");
+    rejects(() -> game.harvest(-1), "harvest negative slot");
+    rejects(() -> game.harvest(6), "harvest slot 6");
+    rejects(() -> game.uproot(-1), "uproot negative slot");
+    rejects(() -> game.uproot(6), "uproot slot 6");
+    rejects(() -> PlantPresentation.summon(game, ""), "summon blank id");
+    rejects(() -> PlantPresentation.dismiss(game, -1), "dismiss negative slot");
+    rejects(() -> PlantPresentation.dismiss(game, 6), "dismiss slot 6");
+
+    // 2. Real seed deduction + atomic rollback on failure
+    int matTab = InventoryTabIndex.of("MATERIAL_TAB");
+    rejects(
+        () -> Phase9HomesteadActivities.sowWithSeed(game, "Plant_Low_Herb", 0, "Plant_Seed_Plant_Low_Herb"),
+        "sowWithSeed rejects missing seed");
+    insertInv(db, 1, matTab, 0, "Plant_Seed_Plant_Low_Herb", 2);
+    long goldBefore = scalar(db, "SELECT gold FROM game_character WHERE id=1");
+    Phase9HomesteadActivities.sowWithSeed(game, "Plant_Low_Herb", 0, "Plant_Seed_Plant_Low_Herb");
+    check(
+        scalar(db, "SELECT stack_count FROM character_inventory WHERE character_id=1 AND item_id='Plant_Seed_Plant_Low_Herb'")
+            == 1,
+        "seed deducted by 1");
+    check(scalar(db, "SELECT gold FROM game_character WHERE id=1") == goldBefore - 10, "seed cost deducted");
+
+    // Duplicate slot rollback must preserve remaining seed and gold
+    rejects(
+        () -> Phase9HomesteadActivities.sowWithSeed(game, "Plant_Low_Herb", 0, "Plant_Seed_Plant_Low_Herb"),
+        "duplicate slot rejected");
+    check(
+        scalar(db, "SELECT stack_count FROM character_inventory WHERE character_id=1 AND item_id='Plant_Seed_Plant_Low_Herb'")
+            == 1,
+        "seed rolled back on duplicate slot");
+    check(scalar(db, "SELECT gold FROM game_character WHERE id=1") == goldBefore - 10, "gold unchanged on duplicate slot");
+
+    // Insufficient gold rollback must preserve seed and garden slot
+    insertInv(db, 2, matTab, 0, "Plant_Seed_Plant_Low_Herb", 1);
+    rejects(
+        () -> Phase9HomesteadActivities.sowWithSeed(poor, "Plant_Low_Herb", 0, "Plant_Seed_Plant_Low_Herb"),
+        "insufficient gold rejected");
+    check(
+        scalar(db, "SELECT stack_count FROM character_inventory WHERE character_id=2 AND item_id='Plant_Seed_Plant_Low_Herb'")
+            == 1,
+        "seed rolled back on insufficient gold");
+    check(poor.activeGardenSlots().isEmpty(), "garden row rolled back on insufficient gold");
+
+    // 3. Growth stage progression & premature harvest rejection
+    var s0 = Phase9HomesteadActivities.activeSlotStatuses(game).getFirst();
+    check(s0.stage() == Phase9Plants.GrowthStage.SEED && !s0.mature() && s0.remainingSeconds() == 120L, "stage SEED at t=0");
+    rejects(() -> game.harvest(0), "premature harvest rejected at t=0");
+    clock.sec += 45;
+    var s1 = Phase9HomesteadActivities.activeSlotStatuses(game).getFirst();
+    check(s1.stage() == Phase9Plants.GrowthStage.SPROUT && !s1.mature(), "stage SPROUT at t=45");
+    clock.sec += 45;
+    var s2 = Phase9HomesteadActivities.activeSlotStatuses(game).getFirst();
+    check(s2.stage() == Phase9Plants.GrowthStage.GROWING && !s2.mature(), "stage GROWING at t=90");
+    clock.sec += 29;
+    rejects(() -> game.harvest(0), "premature harvest rejected at t=119");
+    clock.sec += 1;
+    var s3 = Phase9HomesteadActivities.activeSlotStatuses(game).getFirst();
+    check(s3.stage() == Phase9Plants.GrowthStage.MATURE && s3.mature() && s3.remainingSeconds() == 0L, "stage MATURE at t=120");
+
+    // 4. Mature harvest, grade mapping, SlotKey, and anti-duplicate harvest
+    game.harvest(0);
+    rejects(() -> game.harvest(0), "duplicate harvest rejected");
+    check(game.activeGardenSlots().isEmpty(), "slot cleared after harvest");
+    check(game.count("Plant_Harvest_Plant_Low_Herb") == 1, "harvest reward in p9_goods");
+    check(
+        "LOW".equals(textScalar(db, "SELECT grade FROM character_inventory WHERE character_id=1 AND item_id='Plant_Harvest_Plant_Low_Herb'")),
+        "harvest reward grade mapped accurately");
+    int harvestSlot =
+        (int)
+            scalar(
+                db,
+                "SELECT slot_index FROM character_inventory WHERE character_id=1 AND item_id='Plant_Harvest_Plant_Low_Herb'");
+    check(
+        scalar(
+                db,
+                "SELECT slot_key FROM character_inventory WHERE character_id=1 AND item_id='Plant_Harvest_Plant_Low_Herb'")
+            == SlotKey.of(harvestSlot),
+        "harvest reward uses SlotKey.of");
+
+    // 5. Uproot cleanup + PlantViewSession dismissal
+    game.sow("Plant_Rare_Orchid", 2);
+    PlantPresentation.summon(game, "Plant_Rare_Orchid");
+    check(game.plantView.displayedSlot() == 2, "plant displayed before uproot");
+    game.uproot(2);
+    check(game.plantView.displayedSlot() == -1, "plant view dismissed on uproot");
+    check(game.activeGardenSlots().isEmpty(), "uproot clears slot");
+    rejects(() -> game.uproot(2), "double uproot rejected");
+  }
+
+  private static void testFishingLifecycle(Path dir, Database db) throws Exception {
+    TestClock clock = new TestClock();
+    Phase9Endgame game = new Phase9Endgame(db, 1, dir.toString(), clock);
+    ServerPhysicsWorld world = createWaterWorld(dir);
+    int consumeTab = InventoryTabIndex.of("CONSUME_TAB");
+    insertInv(db, 1, consumeTab, 4, "Consume_Fishing_Bait_01", 3);
+    insertInv(db, 1, consumeTab, 5, "Consume_HP_Potion", 2);
+
+    // 1. Out-of-zone rejects and does NOT consume bait
+    rejects(
+        () -> Phase9HomesteadActivities.prepareWithBait(game, world, 7, 1L, 4),
+        "prepareWithBait outside water zone rejected");
+    check(
+        scalar(db, "SELECT stack_count FROM character_inventory WHERE character_id=1 AND item_id='Consume_Fishing_Bait_01'")
+            == 3,
+        "bait untouched when outside water zone");
+
+    // 2. Non-bait slot rejected
+    world.observe(7, "town", new Vec(3, 1, 3), 10L);
+    rejects(
+        () -> Phase9HomesteadActivities.prepareWithBait(game, world, 7, 11L, 5),
+        "non-bait item rejected");
+
+    // 3. Valid bait cast consumes 1 bait atomically
+    String consumedBait = Phase9HomesteadActivities.prepareWithBait(game, world, 7, 12L, 4);
+    check("Consume_Fishing_Bait_01".equals(consumedBait), "bait id returned");
+    check(
+        scalar(db, "SELECT stack_count FROM character_inventory WHERE character_id=1 AND item_id='Consume_Fishing_Bait_01'")
+            == 2,
+        "bait decremented to 2");
+
+    // 4. Too-early catch rejected without purging cast
+    clock.sec += 2;
+    world.observe(7, "town", new Vec(3, 1, 3), 2_000_000_000L);
+    rejects(() -> game.catchFishDetail(world, 7, 2_000_000_010L), "too-early catch rejected");
+    check(Phase9HomesteadActivities.hasActiveCast(game), "cast still active after too-early reject");
+
+    // 5. Timeout (>20s) auto-expires and purges p9_fishing row
+    clock.sec += 22;
+    world.observe(7, "town", new Vec(3, 1, 3), 25_000_000_000L);
+    rejects(() -> game.catchFishDetail(world, 7, 25_000_000_010L), "expired catch rejected");
+    check(scalar(db, "SELECT count(*) FROM p9_fishing WHERE owner=1") == 0, "expired cast purged from DB");
+
+    // 6. Successful catch + codex & size persistence
+    Phase9HomesteadActivities.prepareWithBaitItem(game, world, 7, 25_000_000_020L, "Consume_Fishing_Bait_01");
+    check(
+        scalar(db, "SELECT stack_count FROM character_inventory WHERE character_id=1 AND item_id='Consume_Fishing_Bait_01'")
+            == 1,
+        "bait decremented to 1");
+    clock.sec += 5;
+    world.observe(7, "town", new Vec(3, 1, 3), 30_000_000_000L);
+    var c1 = game.catchFishDetail(world, 7, 30_000_000_010L);
+    check(c1 != null && c1.gold() > 0, "catch 1 succeeded");
+    var codex = Phase9HomesteadActivities.fishingCodex(game);
+    check(codex.size() == 1 && codex.getFirst().catchCount() == 1 && codex.getFirst().maxSizeCm() >= 15,
+        "codex persisted with size");
+
+    // 7. Concurrent duplicate reel-in: strictly idempotent (only 1 of 8 succeeds)
+    Phase9HomesteadActivities.prepareWithBaitItem(game, world, 7, 30_000_000_020L, "Consume_Fishing_Bait_01");
+    check(
+        scalar(db, "SELECT count(*) FROM character_inventory WHERE character_id=1 AND item_id='Consume_Fishing_Bait_01'")
+            == 0,
+        "last bait row deleted on reaching 0");
+    clock.sec += 6;
+    world.observe(7, "town", new Vec(3, 1, 3), 36_000_000_000L);
+    long essenceBefore = game.count("P9_Essence");
+    int threads = 8;
+    CyclicBarrier barrier = new CyclicBarrier(threads);
+    AtomicInteger okCount = new AtomicInteger();
+    AtomicInteger rejectCount = new AtomicInteger();
+    try (ExecutorService pool = Executors.newFixedThreadPool(threads)) {
+      List<Future<?>> futures = new ArrayList<>();
+      for (int i = 0; i < threads; i++) {
+        long nanos = 36_000_000_010L + i;
+        futures.add(
+            pool.submit(
+                () -> {
+                  try {
+                    barrier.await();
+                    game.catchFishDetail(world, 7, nanos);
+                    okCount.incrementAndGet();
+                  } catch (IllegalArgumentException expected) {
+                    rejectCount.incrementAndGet();
+                  } catch (Exception ex) {
+                    throw new RuntimeException(ex);
+                  }
+                }));
+      }
+      for (Future<?> f : futures) {
+        f.get();
+      }
+    }
+    check(okCount.get() == 1 && rejectCount.get() == threads - 1, "concurrent reel-in strictly idempotent");
+    check(game.count("P9_Essence") == essenceBefore + 1, "essence granted exactly once under concurrency");
+
+    // 8. FishingDropRules_CN.xml custom rules loading
+    Path customRoot = Files.createTempDirectory("g06-fish-xml-");
+    try {
+      Path xmlDir = Files.createDirectories(customRoot.resolve("Common/Database"));
+      Files.writeString(
+          xmlDir.resolve("FishingDropRules_CN.xml"),
+          """
+          <allm><DropRules>
+            <item><ItemId value="Fish_Common_Carp"/><Grade value="LOW"/><Weight value="70"/><InventoryTab value="MATERIAL_TAB"/></item>
+            <item><ItemId value="Fish_Golden_Koi"/><Grade value="LEGENDARY"/><Weight value="30"/><InventoryTab value="MATERIAL_TAB"/></item>
+          </DropRules></allm>""");
+      Set<String> seen = new HashSet<>();
+      for (long seed = 0; seed < 100; seed++) {
+        seen.add(Phase9HomesteadActivities.pickFishLoot(customRoot.toString(), seed).itemId());
+      }
+      check(seen.contains("Fish_Common_Carp") && seen.contains("Fish_Golden_Koi") && seen.size() == 2,
+          "FishingDropRules_CN.xml weighted loot loaded");
+    } finally {
+      deleteTree(customRoot);
+    }
+  }
+
+  private static void testInventoryFullRollback(Path dir, Database db) throws Exception {
+    TestClock clock = new TestClock();
+    Phase9Endgame game = new Phase9Endgame(db, 1, dir.toString(), clock);
+    ServerPhysicsWorld world = createWaterWorld(dir);
+
+    // Clear existing inventory for character 1 and fill MATERIAL_TAB + CONSUME_TAB to capacity
+    int matTab = InventoryTabIndex.of("MATERIAL_TAB");
+    int consumeTab = InventoryTabIndex.of("CONSUME_TAB");
+    int cap = FeatureConfig.INVENTORY_CAP;
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement()) {
+      st.executeUpdate("DELETE FROM character_inventory WHERE character_id=1");
+    }
+    for (int s = 0; s < cap; s++) {
+      insertInv(db, 1, matTab, s, "Dummy_Mat_" + s, 1);
+      insertInv(db, 1, consumeTab, s, "Dummy_Con_" + s, 1);
+    }
+
+    // 1. Harvest rollback on full inventory
+    game.sow("Plant_Low_Herb", 3);
+    clock.sec += 125;
+    long goldBeforeHarvest = scalar(db, "SELECT gold FROM game_character WHERE id=1");
+    long essenceBeforeHarvest = game.count("P9_Essence");
+    long rewardBeforeHarvest = game.count("Plant_Harvest_Plant_Low_Herb");
+    long traitsBeforeHarvest =
+        scalar(db, "SELECT coalesce(sum(v),0) FROM p9_traits WHERE owner=1 AND k='harvests'");
+
+    rejects(() -> game.harvest(3), "harvest rejected when MATERIAL_TAB is full");
+    check(game.activeGardenSlots().size() == 1, "garden slot preserved on full-bag rollback");
+    check(scalar(db, "SELECT gold FROM game_character WHERE id=1") == goldBeforeHarvest, "gold rolled back on full bag");
+    check(game.count("P9_Essence") == essenceBeforeHarvest, "essence rolled back on full bag");
+    check(game.count("Plant_Harvest_Plant_Low_Herb") == rewardBeforeHarvest, "p9_goods rolled back on full bag");
+    check(
+        scalar(db, "SELECT coalesce(sum(v),0) FROM p9_traits WHERE owner=1 AND k='harvests'")
+            == traitsBeforeHarvest,
+        "harvest traits rolled back on full bag");
+
+    // Free slot 5 in MATERIAL_TAB -> harvest succeeds and reuses slot 5
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement()) {
+      st.executeUpdate(
+          "DELETE FROM character_inventory WHERE character_id=1 AND tab=" + matTab + " AND slot_index=5");
+    }
+    game.harvest(3);
+    check(game.activeGardenSlots().isEmpty(), "harvest succeeds after freeing slot");
+    check(
+        scalar(
+                db,
+                "SELECT slot_index FROM character_inventory WHERE character_id=1 AND item_id='Plant_Harvest_Plant_Low_Herb'")
+            == 5,
+        "freed slot 5 reused");
+
+    // Refill slot 5 so both MATERIAL_TAB and CONSUME_TAB are completely full again
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement()) {
+      st.executeUpdate(
+          "DELETE FROM character_inventory WHERE character_id=1 AND tab=" + matTab + " AND slot_index=5");
+    }
+    insertInv(db, 1, matTab, 5, "Dummy_Mat_Refill", 1);
+
+    // 2. Fishing catch rollback on full inventory
+    world.observe(7, "town", new Vec(3, 1, 3), 100L);
+    game.prepare(world, 7, 101L);
+    clock.sec += 5;
+    world.observe(7, "town", new Vec(3, 1, 3), 5_000_000_100L);
+    long goldBeforeFish = scalar(db, "SELECT gold FROM game_character WHERE id=1");
+    long essenceBeforeFish = game.count("P9_Essence");
+    long codexTotalBefore =
+        scalar(db, "SELECT coalesce(sum(catch_count),0) FROM p9_fishing_codex WHERE owner=1");
+
+    rejects(() -> game.catchFishDetail(world, 7, 5_000_000_110L), "fishing catch rejected when bags full");
+    check(scalar(db, "SELECT count(*) FROM p9_fishing WHERE owner=1") == 1, "fishing cast preserved on full-bag rollback");
+    check(scalar(db, "SELECT gold FROM game_character WHERE id=1") == goldBeforeFish, "fishing gold rolled back");
+    check(game.count("P9_Essence") == essenceBeforeFish, "fishing essence rolled back");
+    check(
+        scalar(db, "SELECT coalesce(sum(catch_count),0) FROM p9_fishing_codex WHERE owner=1")
+            == codexTotalBefore,
+        "fishing codex rolled back on full bag");
+
+    // Free 1 slot in both tabs -> retry catch succeeds
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement()) {
+      st.executeUpdate(
+          "DELETE FROM character_inventory WHERE character_id=1 AND tab IN ("
+              + matTab
+              + ","
+              + consumeTab
+              + ") AND slot_index=0");
+    }
+    var caught = game.catchFishDetail(world, 7, 5_000_000_120L);
+    check(caught != null && caught.gold() > 0, "fishing catch succeeds after freeing slot");
+    check(scalar(db, "SELECT count(*) FROM p9_fishing WHERE owner=1") == 0, "fishing cast cleared after success");
+  }
+
+  private static void deleteTree(Path root) throws Exception {
+    try (var walk = Files.walk(root)) {
+      walk.sorted(Comparator.reverseOrder()).forEach(p -> p.toFile().delete());
+    }
+  }
+
+  public static void main(String[] args) throws Exception {
+    Path dir = Files.createTempDirectory("loop-g06-homestead-");
+    Path dbFile = dir.resolve("homestead.db");
+    Properties props = new Properties();
+    props.setProperty("singleplayer.rebalance.enabled", "true");
+    try (Database db = new Database(dbFile.toString(), SoloBalance.from(props))) {
+      seed(dir, db);
+      testPlantLifecycle(dir, db);
+      testFishingLifecycle(dir, db);
+      testInventoryFullRollback(dir, db);
+      System.out.println("LoopG06HomesteadLifecycleRegression PASS assertions=" + passed);
+    } finally {
+      deleteTree(dir);
+    }
+  }
+}
