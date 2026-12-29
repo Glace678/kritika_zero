@@ -12,6 +12,10 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeParseException;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import org.jfzr.data.Database;
 
 public final class CharacterDeletionDeadlineRegression {
@@ -25,16 +29,20 @@ public final class CharacterDeletionDeadlineRegression {
     Path fixture = workDir.resolve("character-deletion-deadline.fixture.db");
     Path missingTableFixture = workDir.resolve("character-deletion-missing-table.fixture.db");
     Path lifecycleFixture = workDir.resolve("character-deletion-lifecycle.fixture.db");
+    Path boundaryFixture = workDir.resolve("character-deletion-boundary.fixture.db");
     try {
       checkDeadlineStates(fixture);
       checkMissingTableFault(missingTableFixture);
       checkLifecycleTransitionsAndPurge(lifecycleFixture);
+      checkBoundaryAndConcurrentRace(boundaryFixture);
       System.out.println(
-          "CHARACTER_DELETION_DEADLINE_OK: null, blank, missing, future, past, malformed, missing-table, lifecycle, purge, 8-slot-reclaim");
+          "CHARACTER_DELETION_DEADLINE_OK: null, blank, missing, future, past, malformed, "
+              + "missing-table, lifecycle, purge, 8-slot-reclaim, boundary, concurrent-race");
     } finally {
       deleteDbFiles(fixture);
       deleteDbFiles(missingTableFixture);
       deleteDbFiles(lifecycleFixture);
+      deleteDbFiles(boundaryFixture);
       if (ownDir) {
         Files.deleteIfExists(workDir);
       }
@@ -164,6 +172,124 @@ public final class CharacterDeletionDeadlineRegression {
       CharacterDao.Character recreated = dao.create(fullAccId, 0, "slot_hero_0", 1);
       require(recreated != null && recreated.slot() == 0 && "slot_hero_0".equals(recreated.name()),
           "recreating character with reclaimed slot 0 and reused name must succeed");
+    }
+  }
+
+  private static void checkBoundaryAndConcurrentRace(Path fixture) throws Exception {
+    try (var db = new Database(fixture.toString())) {
+      db.applySchema();
+      checkExactBoundaryComplementarity(db);
+      checkConcurrentRestoreVsPurge(db);
+    }
+  }
+
+  private static void checkExactBoundaryComplementarity(Database db) throws Exception {
+    String login = "boundary_acc";
+    long accId = new AccountDao(db).findOrCreate(login, "").id();
+    CharacterDao dao = new CharacterDao(db);
+    LocalDateTime boundary = LocalDateTime.of(2026, 12, 29, 12, 0, 0, 500_000_000);
+
+    CharacterDao.Character exact = dao.create(accId, 0, "exact_boundary", 1);
+    CharacterDao.Character before = dao.create(accId, 1, "just_before", 1);
+    CharacterDao.Character past = dao.create(accId, 2, "just_past", 1);
+    CharacterDao.Character bad = dao.create(accId, 3, "malformed_ts", 1);
+    require(exact != null && before != null && past != null && bad != null, "seed boundary roles failed");
+
+    setDeleteAt(db, exact.id(), boundary.toString());
+    setDeleteAt(db, before.id(), boundary.plusNanos(1).toString());
+    setDeleteAt(db, past.id(), boundary.minusNanos(1).toString());
+    setDeleteAt(db, bad.id(), "not-a-timestamp");
+    seedChildRow(db, exact.id());
+    seedChildRow(db, before.id());
+    seedChildRow(db, past.id());
+
+    // delete_at == now: cannot restore, MUST be purged
+    require(!dao.restore(login, "exact_boundary", boundary), "restore must reject delete_at == now");
+    require(boundary.toString().equals(rawDeleteAt(db, exact.id())), "exact_boundary delete_at must remain");
+    // delete_at == now - 1ns: cannot restore
+    require(!dao.restore(login, "just_past", boundary), "restore must reject delete_at < now");
+    // malformed timestamp: restore must reject without mutating
+    require(!dao.restore(login, "malformed_ts", boundary), "restore must reject malformed delete_at");
+    require("not-a-timestamp".equals(rawDeleteAt(db, bad.id())), "malformed delete_at must remain unchanged");
+    // delete_at == now + 1ns: restore succeeds, and subsequent purge must NOT delete it
+    require(dao.restore(login, "just_before", boundary), "restore must succeed when delete_at > now");
+    require(rawDeleteAt(db, before.id()) == null, "restored character must have NULL delete_at");
+
+    // Clear malformed row so purge can verify exact + past deletion cleanly
+    setDeleteAt(db, bad.id(), null);
+    int purged = dao.purgeExpiredByLogin(login, boundary);
+    require(purged == 2, "purgeExpiredByLogin must delete exact_boundary and just_past, got " + purged);
+    require(dao.findByName(login, "exact_boundary") == null, "exact_boundary must be purged");
+    require(dao.findByName(login, "just_past") == null, "just_past must be purged");
+    require(countChildRows(db, exact.id()) == 0 && countChildRows(db, past.id()) == 0,
+        "purged boundary child rows must be cascade deleted");
+    require(dao.findByName(login, "just_before") != null, "restored character must survive purge");
+    require(countChildRows(db, before.id()) == 1, "restored character child row must survive purge");
+  }
+
+  private static void checkConcurrentRestoreVsPurge(Database db) throws Exception {
+    CharacterDao dao = new CharacterDao(db);
+    AccountDao accounts = new AccountDao(db);
+    ExecutorService pool = Executors.newFixedThreadPool(2);
+    try {
+      for (int round = 0; round < 30; round++) {
+        String login = "race_acc_" + round;
+        long accId = accounts.findOrCreate(login, "").id();
+        String name = "race_hero_" + round;
+        CharacterDao.Character ch = dao.create(accId, 0, name, 1);
+        require(ch != null, "seed race hero failed at round " + round);
+        seedChildRow(db, ch.id());
+
+        boolean alreadyExpired = (round % 3 == 0);
+        long futureNanos = round % 3 == 1 ? 2_000_000L : 25_000_000L;
+        LocalDateTime deadline = alreadyExpired
+            ? LocalDateTime.now().minusNanos(10_000_000L)
+            : LocalDateTime.now().plusNanos(futureNanos);
+        setDeleteAt(db, ch.id(), deadline.toString());
+
+        CyclicBarrier barrier = new CyclicBarrier(2);
+        Future<Boolean> restoreFuture = pool.submit(() -> {
+          barrier.await();
+          return dao.restore(login, name);
+        });
+        Future<Integer> purgeFuture = pool.submit(() -> {
+          barrier.await();
+          return dao.purgeExpiredByLogin(login);
+        });
+
+        boolean restored = restoreFuture.get();
+        int purged = purgeFuture.get();
+        verifyRaceOutcome(db, dao, login, name, ch.id(), alreadyExpired, restored, purged, round);
+      }
+    } finally {
+      pool.shutdownNow();
+    }
+  }
+
+  private static void verifyRaceOutcome(
+      Database db,
+      CharacterDao dao,
+      String login,
+      String name,
+      long charId,
+      boolean alreadyExpired,
+      boolean restored,
+      int purged,
+      int round)
+      throws Exception {
+    if (alreadyExpired) {
+      require(!restored, "round " + round + ": expired character must never be restored");
+      require(purged == 1, "round " + round + ": expired character must be purged, got " + purged);
+    }
+    require(!(restored && purged > 0),
+        "round " + round + ": restored character must never be concurrently purged");
+    if (restored) {
+      require(dao.findByName(login, name) != null, "round " + round + ": restored row missing");
+      require(rawDeleteAt(db, charId) == null, "round " + round + ": restored delete_at not NULL");
+      require(countChildRows(db, charId) == 1, "round " + round + ": restored child row missing");
+    } else if (purged > 0) {
+      require(dao.findByName(login, name) == null, "round " + round + ": purged row still exists");
+      require(countChildRows(db, charId) == 0, "round " + round + ": purged child row remains");
     }
   }
 
