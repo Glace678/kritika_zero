@@ -118,9 +118,15 @@ final class FeatureCommandRouter {
   }
 
   static void noteUnroutedInput(GameHandler game, Packet packet) throws Exception {
+    noteUnroutedInput(game, null, packet);
+  }
 
+  static void noteUnroutedInput(GameHandler game, Session session, Packet packet) throws Exception {
     int opcode = packet.opcode();
     if (ClientUplinkTable.known(opcode)) {
+      if (!game.shouldLogUnroutedDetail(opcode)) {
+        return;
+      }
       int disposition = ClientUplinkTable.disposition(opcode);
       log.info(
           "[Game] \u5df2\u767b\u8bb0\u4e0a\u884c op=0x{} [{}] \u5904\u7f6e={} len={} body={}",
@@ -132,17 +138,21 @@ final class FeatureCommandRouter {
             Hex.toHex(packet.body(), 0, Math.min(packet.bodyLength(), 48))
           });
       log.debug("[Game]   \u5907\u6ce8: {}", ClientUplinkTable.note(opcode));
-    } else {
-      game.ctx.recordUnhandledOpcode(opcode);
-      SessionPreparation.dumpUplink(game, opcode, packet.body());
-      log.info(
-          "[Game] \u672a\u5b9e\u73b0 op=0x{} len={} body={}",
-          new Object[] {
-            Integer.toHexString(opcode).toUpperCase(),
-            packet.bodyLength(),
-            Hex.toHex(packet.body(), 0, Math.min(packet.bodyLength(), 80))
-          });
+      return;
     }
+    game.ctx.recordUnhandledOpcode(opcode);
+    if (!game.shouldLogUnroutedDetail(opcode)) {
+      return;
+    }
+    log.info(
+        "[Game] \u672a\u5b9e\u73b0 op=0x{} session={} account={} len={} body={}",
+        new Object[] {
+          Integer.toHexString(opcode).toUpperCase(),
+          session == null ? "?" : session.id(),
+          session == null ? "" : session.account(),
+          packet.bodyLength(),
+          Hex.toHex(packet.body(), 0, Math.min(packet.bodyLength(), 80))
+        });
   }
 
   static void onGuideReport(GameHandler game, Session clientSession, Packet packet) {

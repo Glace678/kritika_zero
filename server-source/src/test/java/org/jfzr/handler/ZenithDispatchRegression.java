@@ -180,6 +180,13 @@ public final class ZenithDispatchRegression {
         }
         preCharacter++;
       }
+
+      if ("unregistered".equals(kind) && target.preparation() != Preparation.UNREGISTERED) {
+        throw new AssertionError("unregistered slot must use UNREGISTERED: " + op + " " + target.preparation());
+      }
+      if (!"unregistered".equals(kind) && target.preparation() == Preparation.UNREGISTERED) {
+        throw new AssertionError("registered slot must not use UNREGISTERED: " + op + " " + target.name());
+      }
       if ("direct".equals(kind)) {
         direct++;
       } else if ("binary".equals(kind)) {
