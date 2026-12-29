@@ -24,6 +24,7 @@ import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.Phase9Wire;
 import org.jfzr.protocol.PromotionTrialSync;
 import org.jfzr.protocol.RoleListBuilder;
+import org.jfzr.protocol.TutorialNoticeCodec;
 import org.jfzr.session.Session;
 import org.jfzr.util.Hex;
 import static org.jfzr.handler.GameHandler.log;
@@ -155,11 +156,15 @@ final class FeatureCommandRouter {
         tutorialId);
     CharacterDao.Character currentCharacter = CombatActionRouter.charOf(game, clientSession);
     if (currentCharacter == null || !currentCharacter.name().equals(playerId)
-        || tutorialId.isBlank() || tutorialId.length() > 1023) {
+        || !TutorialNoticeCodec.isValidTutorialId(tutorialId)) {
       log.warn("[tutorial-state] rejected report for unmatched character or invalid marker");
       return;
     }
-    game.ctx.tutorials().report(currentCharacter.id(), tutorialId);
+    if (!game.ctx.tutorials().report(currentCharacter.id(), tutorialId)) {
+      log.warn("[tutorial-state] char={} rejected marker={} due to marker limit",
+          currentCharacter.id(), tutorialId);
+      return;
+    }
     if (!"TutorialStage".equals(tutorialId)) {
       game.ctx.sendPacket(clientSession,
           new Packet(62966, TutorialProgressSync.reportBody(playerId, tutorialId)));
