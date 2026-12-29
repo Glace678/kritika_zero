@@ -14,6 +14,8 @@ import java.sql.PreparedStatement;
 import java.sql.Statement;
 import java.sql.SQLException;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import javax.xml.parsers.DocumentBuilderFactory;
 import org.w3c.dom.Document;
 import org.w3c.dom.Element;
@@ -114,8 +116,13 @@ public final class ProgressionMigration {
       insert.setString(3, "GeneralInfo_CN.xml#MaxLevel");
       insert.executeUpdate();
     }
-    if (!hasMaximum(connection)) {
-      throw new SQLException("Progression maximum not persisted");
+    try (var query = connection.prepareStatement(
+        "SELECT value,source FROM gameplay_setting WHERE key='progression.max_level'");
+        var row = query.executeQuery()) {
+      if (!row.next() || !Integer.toString(maximum).equals(row.getString(1))
+          || !"GeneralInfo_CN.xml#MaxLevel".equals(row.getString(2))) {
+        throw new SQLException("Progression maximum not persisted exactly");
+      }
     }
   }
 
@@ -132,7 +139,8 @@ public final class ProgressionMigration {
 
   private static int importExperienceCurve(Connection connection, Element element) throws Exception {
     var existing = existingLevels(connection);
-    int number = 0, missing = 0;
+    var pending = new LinkedHashMap<Integer, Long>();
+    int number = 0;
     try (var insert = connection.prepareStatement("INSERT OR IGNORE INTO character_exp_curve VALUES(?,?,?)")) {
       for (Node node = element.getFirstChild(); node != null; node = node.getNextSibling()) {
         if (!(node instanceof Element item) || !item.getTagName().equals("item")) {
@@ -147,11 +155,11 @@ public final class ProgressionMigration {
           continue;
         }
         addCurveRow(insert, number, required);
-        missing++;
+        pending.put(number, required);
       }
-      if (missing != 0) {
+      if (!pending.isEmpty()) {
         insert.executeBatch();
-        requireCompleteCurve(connection, number);
+        verifyNewCurveRows(connection, pending);
       }
     }
     return number;
@@ -160,19 +168,32 @@ public final class ProgressionMigration {
   private static void addCurveRow(PreparedStatement insert, int level, long required) throws SQLException {
     insert.setInt(1, level);
     insert.setLong(2, required);
-    insert.setString(3, "ExpTable.xml#ExpTable[" + (level - 1) + "]");
+    insert.setString(3, curveSource(level));
     insert.addBatch();
   }
 
-  private static void requireCompleteCurve(Connection connection, int levels) throws SQLException {
-    String query = "SELECT count(*) FROM character_exp_curve WHERE level BETWEEN 1 AND ?";
-    try (var statement = connection.prepareStatement(query)) {
-      statement.setInt(1, levels);
-      try (var row = statement.executeQuery()) {
-        if (!row.next() || row.getInt(1) != levels) {
-          throw new SQLException("Incomplete ordinary experience curve");
+  private static String curveSource(int level) {
+    return "ExpTable.xml#ExpTable[" + (level - 1) + "]";
+  }
+
+  private static void verifyNewCurveRows(Connection connection, Map<Integer, Long> pending) throws SQLException {
+    int matched = 0;
+    String query = "SELECT level,required_exp,source FROM character_exp_curve";
+    try (var statement = connection.createStatement(); var rows = statement.executeQuery(query)) {
+      while (rows.next()) {
+        int level = rows.getInt(1);
+        Long required = pending.get(level);
+        if (required == null) {
+          continue;
         }
+        if (!required.toString().equals(rows.getString(2)) || !curveSource(level).equals(rows.getString(3))) {
+          throw new SQLException("Progression curve changed while writing level " + level);
+        }
+        matched++;
       }
+    }
+    if (matched != pending.size()) {
+      throw new SQLException("Incomplete ordinary experience curve");
     }
   }
 }

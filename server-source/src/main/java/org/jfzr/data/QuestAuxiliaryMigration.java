@@ -15,7 +15,10 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.sql.SQLException;
-import java.util.LinkedHashSet;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.Set;
 import org.jfzr.data.dao.QuestRulesDao;
 import org.w3c.dom.Element;
 import org.w3c.dom.NodeList;
@@ -80,36 +83,74 @@ public final class QuestAuxiliaryMigration {
       currentText = currentText.substring(1);
     }
 
-    NodeList nodeList = QuestRulesDao.documentText(currentText).getElementsByTagName("item");
-    var expected = new LinkedHashSet<String>();
-
-    try (PreparedStatement insertQuestTitleDefinition =
-        connection.prepareStatement(
-            "INSERT OR IGNORE INTO quest_title_definition"
-                + " VALUES(?,?,'Title/TitleInfo_CN.xml')")) {
-      for (int index = 0; index < nodeList.getLength(); index++) {
-        Element element = (Element) nodeList.item(index);
-        if (element.getAttribute("type").equals("Apple::Sdb::TitleInfo")) {
-          String id = QuestRulesDao.read(element).value("Id");
-          expected.add(id);
-          insertQuestTitleDefinition.setString(1, id);
-          insertQuestTitleDefinition.setString(2, QuestRulesDao.xml(element));
-          insertQuestTitleDefinition.addBatch();
-        }
-      }
-
-      insertQuestTitleDefinition.executeBatch();
-    }
-
-    try (var rows = statement.executeQuery("SELECT title_id FROM quest_title_definition")) {
-      while (rows.next()) {
-        expected.remove(rows.getString(1));
-      }
-    }
-    if (!expected.isEmpty()) {
-      throw new SQLException("Title definition import incomplete: " + expected.size());
-    }
+    NodeList nodes = QuestRulesDao.documentText(currentText).getElementsByTagName("item");
+    var pending = missingTitles(nodes, existingTitles(statement));
+    insertTitles(connection, pending);
+    verifyTitles(statement, pending);
     QuestCatalogMigration.mark(connection, "quest-title-v1",
         "Complete CN title definition trees for quest rewards");
+  }
+
+  private static Set<String> existingTitles(Statement statement) throws SQLException {
+    var existing = new HashSet<String>();
+    try (var rows = statement.executeQuery("SELECT title_id FROM quest_title_definition")) {
+      while (rows.next()) {
+        existing.add(rows.getString(1));
+      }
+    }
+    return existing;
+  }
+
+  private static Map<String, String> missingTitles(NodeList nodes, Set<String> existing) throws Exception {
+    var pending = new LinkedHashMap<String, String>();
+    for (int index = 0; index < nodes.getLength(); index++) {
+      Element element = (Element) nodes.item(index);
+      if (!element.getAttribute("type").equals("Apple::Sdb::TitleInfo")) {
+        continue;
+      }
+      String id = QuestRulesDao.read(element).value("Id");
+      if (id == null || id.isBlank()) {
+        throw new IllegalArgumentException("Missing static title identifier");
+      }
+      if (existing.add(id)) {
+        pending.put(id, QuestRulesDao.xml(element));
+      }
+    }
+    return pending;
+  }
+
+  private static void insertTitles(Connection connection, Map<String, String> pending) throws SQLException {
+    if (pending.isEmpty()) {
+      return;
+    }
+    try (var insert = connection.prepareStatement(
+        "INSERT OR IGNORE INTO quest_title_definition VALUES(?,?,'Title/TitleInfo_CN.xml')")) {
+      for (var entry : pending.entrySet()) {
+        insert.setString(1, entry.getKey());
+        insert.setString(2, entry.getValue());
+        insert.addBatch();
+      }
+      insert.executeBatch();
+    }
+  }
+
+  private static void verifyTitles(Statement statement, Map<String, String> pending) throws SQLException {
+    int matched = 0;
+    try (var rows = statement.executeQuery("SELECT title_id,definition_xml,source FROM quest_title_definition")) {
+      while (rows.next()) {
+        String id = rows.getString(1);
+        String expected = pending.get(id);
+        if (expected == null) {
+          continue;
+        }
+        if (!expected.equals(rows.getString(2)) || !"Title/TitleInfo_CN.xml".equals(rows.getString(3))) {
+          throw new SQLException("Title definition changed while writing: " + id);
+        }
+        matched++;
+      }
+    }
+    if (matched != pending.size()) {
+      throw new SQLException("Title definition import incomplete: " + matched + "/" + pending.size());
+    }
   }
 }
