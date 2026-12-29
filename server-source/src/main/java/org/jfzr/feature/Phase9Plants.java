@@ -28,10 +28,6 @@ final class Phase9Plants {
 
   private Phase9Plants() {}
 
-  static Set<String> ids(String root) {
-    return catalog(root).keySet();
-  }
-
   static PlantSpec spec(String root, String id) {
     return catalog(root).get(id);
   }

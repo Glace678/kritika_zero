@@ -12,10 +12,6 @@ import org.jfzr.session.Session;
 public final class InventoryTemplateSender {
   private InventoryTemplateSender() {}
 
-  static int sdbm(String sdbmKey) {
-    return BackpackSender.sdbm(sdbmKey);
-  }
-
   public static void sendAll(
       GameContext gameContext, FeatureDb featureDb, Session clientSession, long sendAllId) {
     if (FeatureConfig.INV_TEMPLATE && clientSession != null && sendAllId > 0L) {
