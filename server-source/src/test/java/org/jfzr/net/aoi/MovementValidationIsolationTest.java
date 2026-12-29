@@ -47,13 +47,24 @@ public final class MovementValidationIsolationTest {
     return s;
   }
 
-  private static void shareStageRoom(Session host, Session guest) throws Exception {
+  private static void setStageRoom(Session session, Object room) throws Exception {
     Field actorsField = Session.class.getDeclaredField("actors");
     actorsField.setAccessible(true);
-    Object guestActors = actorsField.get(guest);
-    Field roomField = guestActors.getClass().getDeclaredField("stageRoom");
+    Object actors = actorsField.get(session);
+    Field roomField = actors.getClass().getDeclaredField("stageRoom");
     roomField.setAccessible(true);
-    roomField.set(guestActors, host.stageRoom());
+    roomField.set(actors, room);
+  }
+
+  private static void shareStageRoom(Session host, Session guest) throws Exception {
+    setStageRoom(guest, host.stageRoom());
+  }
+
+  @SuppressWarnings("unchecked")
+  private static SpatialAoiGrid<Session> movementGridOf(VillagePositionStream stream) throws Exception {
+    Field gridField = VillagePositionStream.class.getDeclaredField("movementGrid");
+    gridField.setAccessible(true);
+    return (SpatialAoiGrid<Session>) gridField.get(stream);
   }
 
   private static ActionSync sampleAction(int serial, float x, float y, float z, int clientTime) {
@@ -295,8 +306,80 @@ public final class MovementValidationIsolationTest {
     }
   }
 
+  private static void testDungeonGridPhysicalIsolationByStageRoom() throws Exception {
+    SessionManager sm = new SessionManager();
+    Map<Integer, List<Packet>> rx = new HashMap<>();
+    AtomicLong clock = new AtomicLong(1_000_000_000L);
+    var stream = new VillagePositionStream(
+        sm, (p, pk) -> rx.computeIfAbsent(p.characterId(), k -> new ArrayList<>()).add(pk), clock::get, 10.0);
+    SpatialAoiGrid<Session> grid = movementGridOf(stream);
+
+    Session roomA1 = makeSession(sm, 1, false, "D01", "S1", 0f, 0f);
+    Session roomA2 = makeSession(sm, 2, false, "D01", "S1", 5f, 0f);
+    shareStageRoom(roomA1, roomA2);
+    Session roomB1 = makeSession(sm, 3, false, "D01", "S1", 2f, 0f);
+    Session roomB2 = makeSession(sm, 4, false, "D01", "S1", 6f, 0f);
+    shareStageRoom(roomB1, roomB2);
+    for (int i = 5; i <= 12; i++) {
+      makeSession(sm, i, false, "D01", "S1", i, 0f);
+    }
+
+    Packet posA1 = VillagePositionStream.encodePositionSync(roomA1.playerSerial(), new float[] {1f, 0f, 1f}, 10);
+    check(stream.onMovementUplink(roomA1, posA1) == 1, "roomA1 fans out only to roomA2");
+    check(rx.keySet().equals(java.util.Set.of(2)), "cross-room dungeon peers receive zero packets");
+
+    List<Session> nearA1 = grid.nearby(roomA1, 3);
+    check(nearA1.size() == 1 && nearA1.get(0) == roomA2, "roomA1 grid nearby must only contain roomA2");
+    List<Session> nearB1 = grid.nearby(roomB1, 3);
+    check(nearB1.size() == 1 && nearB1.get(0) == roomB2, "roomB1 grid nearby must only contain roomB2");
+
+    Session solo = sm.byStage(Stage.GAME).stream().filter(s -> s.characterId() == 5).findFirst().orElseThrow();
+    check(grid.nearby(solo, 3).isEmpty(), "solo StageRoom must have 0 nearby candidates in same stage/sector");
+
+    stream.forget(roomA2);
+    check(!grid.contains(roomA2), "forget must remove dungeon session from movementGrid");
+    check(grid.nearby(roomA1, 3).isEmpty(), "forgotten teammate must disappear from nearby candidates");
+  }
+
+  private static void testUnboundDungeonSessionAndSectorNormalization() throws Exception {
+    SessionManager sm = new SessionManager();
+    Map<Integer, List<Packet>> rx = new HashMap<>();
+    AtomicLong clock = new AtomicLong(1_000_000_000L);
+    var stream = new VillagePositionStream(
+        sm, (p, pk) -> rx.computeIfAbsent(p.characterId(), k -> new ArrayList<>()).add(pk), clock::get, 10.0);
+    SpatialAoiGrid<Session> grid = movementGridOf(stream);
+
+    Session unboundA = makeSession(sm, 1, false, "D01", "S1", 0f, 0f);
+    Session unboundB = makeSession(sm, 2, false, "D01", "S1", 5f, 0f);
+    setStageRoom(unboundA, null);
+    setStageRoom(unboundB, null);
+    stream.changed(unboundA);
+    stream.changed(unboundB);
+    check(!grid.contains(unboundA) && !grid.contains(unboundB), "stageRoom==null dungeon sessions must not be indexed");
+
+    Packet posUnbound = VillagePositionStream.encodePositionSync(unboundA.playerSerial(), new float[] {1f, 0f, 0f}, 10);
+    check(stream.onMovementUplink(unboundA, posUnbound) == 0, "stageRoom==null dungeon session must not fan out");
+    check(!grid.contains(unboundA), "uplink must not index stageRoom==null dungeon session");
+
+    Session bound = makeSession(sm, 3, false, "D01", "S1", 10f, 0f);
+    stream.changed(bound);
+    check(grid.contains(bound), "bound dungeon session should be indexed");
+    setStageRoom(bound, null);
+    stream.changed(bound);
+    check(!grid.contains(bound), "clearing stageRoom must evict dungeon session from movementGrid");
+
+    Session townNull = makeSession(sm, 4, true, "TownA", null, 0f, 0f);
+    Session townEmpty = makeSession(sm, 5, true, "TownA", "", 10f, 0f);
+    check(townNull.stageRoom() != townEmpty.stageRoom(), "village sessions have distinct StageRooms");
+    Packet posTown = VillagePositionStream.encodePositionSync(townNull.playerSerial(), new float[] {2f, 0f, 0f}, 10);
+    check(stream.onMovementUplink(townNull, posTown) == 1, "village sessions must ignore stageRoom and normalize null/empty sector");
+    check(grid.nearby(townNull, 3).equals(List.of(townEmpty)), "village null/empty sectors must share grid bucket");
+  }
+
   public static void main(String[] args) throws Exception {
     testDungeonRoomIsolationAndPartySharing();
+    testDungeonGridPhysicalIsolationByStageRoom();
+    testUnboundDungeonSessionAndSectorNormalization();
     testIdentityFrameGuard();
     testCoordinateBoundsAndTeleportRejection();
     testTimestampMonotonicity();
