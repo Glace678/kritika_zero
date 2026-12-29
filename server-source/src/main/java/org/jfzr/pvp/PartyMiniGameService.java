@@ -21,6 +21,8 @@ import org.jfzr.session.Session;
 public final class PartyMiniGameService {
   public static final int BOARD_TILES = 24;
   public static final int DEFAULT_TIME_LIMIT_SEC = 180;
+  public static final int MIN_PLAYERS = 2;
+  public static final int MAX_PLAYERS = 4;
   public static final int OP_START = 0x029F;
   public static final int OP_ACTION = 0x63BE;
   public static final int OP_GOAL_EVENT_STAGE = 0x7391;
@@ -36,14 +38,16 @@ public final class PartyMiniGameService {
   private static final String[] SCHEMA_DDL = {
     "CREATE TABLE IF NOT EXISTS minigame_match (match_id INTEGER PRIMARY KEY AUTOINCREMENT,"
         + "party_id TEXT NOT NULL,mode_type INTEGER NOT NULL,board_index INTEGER NOT NULL,"
-        + "state TEXT NOT NULL,current_turn INTEGER NOT NULL DEFAULT 0,"
+        + "state TEXT NOT NULL,host_id INTEGER NOT NULL DEFAULT 0,"
+        + "current_turn INTEGER NOT NULL DEFAULT 0,"
         + "max_rounds INTEGER NOT NULL DEFAULT 10,active_actor_id INTEGER NOT NULL DEFAULT 0,"
         + "started_at INTEGER NOT NULL DEFAULT 0,time_limit_sec INTEGER NOT NULL DEFAULT 180,"
         + "ended_at INTEGER NOT NULL DEFAULT 0,reward_granted INTEGER NOT NULL DEFAULT 0)",
     "CREATE TABLE IF NOT EXISTS minigame_player (match_id INTEGER NOT NULL,"
         + "character_id INTEGER NOT NULL,player_name TEXT NOT NULL,"
         + "is_ready INTEGER NOT NULL DEFAULT 0,board_position INTEGER NOT NULL DEFAULT 0,"
-        + "score INTEGER NOT NULL DEFAULT 0,lap_time_ms INTEGER NOT NULL DEFAULT 0,"
+        + "score INTEGER NOT NULL DEFAULT 0,laps_completed INTEGER NOT NULL DEFAULT 0,"
+        + "lap_time_ms INTEGER NOT NULL DEFAULT 0,"
         + "time_over_count INTEGER NOT NULL DEFAULT 0,rank_order INTEGER NOT NULL DEFAULT 0,"
         + "reward_gold INTEGER NOT NULL DEFAULT 0,reward_claimed INTEGER NOT NULL DEFAULT 0,"
         + "updated_at INTEGER NOT NULL,PRIMARY KEY (match_id,character_id))",
@@ -57,7 +61,7 @@ public final class PartyMiniGameService {
 
   public record ActionResult(
       long matchId, int turnNumber, int diceRoll, int prevPos, int newPos,
-      int deltaScore, int totalScore, int timeOverCount) {}
+      int deltaScore, int totalScore, int timeOverCount, int nextActorId) {}
 
   public record PlayerFinalRow(
       int rank, int characterId, String playerName, int score, long lapTimeMs, long rewardGold) {}
@@ -74,6 +78,23 @@ public final class PartyMiniGameService {
         stmt.execute(ddl);
       }
     }
+    ensureColumn(conn, "minigame_match", "host_id", "INTEGER NOT NULL DEFAULT 0");
+    ensureColumn(conn, "minigame_player", "laps_completed", "INTEGER NOT NULL DEFAULT 0");
+  }
+
+  private static void ensureColumn(
+      Connection conn, String table, String column, String definition) throws SQLException {
+    try (Statement stmt = conn.createStatement();
+        ResultSet rs = stmt.executeQuery("PRAGMA table_info(" + table + ")")) {
+      while (rs.next()) {
+        if (column.equalsIgnoreCase(rs.getString("name"))) {
+          return;
+        }
+      }
+    }
+    try (Statement alter = conn.createStatement()) {
+      alter.execute("ALTER TABLE " + table + " ADD COLUMN " + column + " " + definition);
+    }
   }
 
   public static long autoMatch(
@@ -83,44 +104,58 @@ public final class PartyMiniGameService {
     }
     return dao.runAtomic(true, conn -> {
       ensureSchema(conn);
-      long matchId = 0L;
-      try (PreparedStatement ps = conn.prepareStatement(
-          "SELECT match_id FROM minigame_match WHERE state='LOBBY' AND mode_type=? ORDER BY match_id ASC LIMIT 1")) {
-        ps.setInt(1, modeType);
-        try (ResultSet rs = ps.executeQuery()) {
-          if (rs.next()) {
-            matchId = rs.getLong(1);
-          }
-        }
+      long activeMatch = findActiveMatchIdInConn(conn, characterId);
+      if (activeMatch > 0L) {
+        return activeMatch;
       }
+      long matchId = findOpenLobby(conn, modeType);
       if (matchId <= 0L) {
-        String ins = "INSERT INTO minigame_match(party_id,mode_type,board_index,state,time_limit_sec) "
-            + "VALUES(?,?,1,'LOBBY',?)";
-        try (PreparedStatement ps = conn.prepareStatement(ins, Statement.RETURN_GENERATED_KEYS)) {
-          ps.setString(1, "mg-" + characterId);
-          ps.setInt(2, modeType);
-          ps.setInt(3, DEFAULT_TIME_LIMIT_SEC);
-          ps.executeUpdate();
-          try (ResultSet keys = ps.getGeneratedKeys()) {
-            matchId = keys.next() ? keys.getLong(1) : 0L;
-          }
-        }
+        matchId = createLobby(conn, characterId, modeType);
       }
       upsertPlayer(conn, matchId, characterId, playerName, System.currentTimeMillis());
       return matchId;
     });
   }
 
-  public static boolean selectMode(P12WaveStateDao dao, long matchId, int modeType) {
-    if (dao == null || matchId <= 0L) {
+  private static long findOpenLobby(Connection conn, int modeType) throws SQLException {
+    String sql = "SELECT m.match_id FROM minigame_match m WHERE m.state='LOBBY' AND m.mode_type=? "
+        + "AND (SELECT COUNT(*) FROM minigame_player p WHERE p.match_id=m.match_id) < ? "
+        + "ORDER BY m.match_id ASC LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, modeType);
+      ps.setInt(2, MAX_PLAYERS);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getLong(1) : 0L;
+      }
+    }
+  }
+
+  private static long createLobby(Connection conn, int hostId, int modeType) throws SQLException {
+    String sql = "INSERT INTO minigame_match(party_id,mode_type,board_index,state,host_id,time_limit_sec) "
+        + "VALUES(?,?,1,'LOBBY',?,?)";
+    try (PreparedStatement ps = conn.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS)) {
+      ps.setString(1, "mg-" + hostId);
+      ps.setInt(2, modeType);
+      ps.setInt(3, hostId);
+      ps.setInt(4, DEFAULT_TIME_LIMIT_SEC);
+      ps.executeUpdate();
+      try (ResultSet keys = ps.getGeneratedKeys()) {
+        return keys.next() ? keys.getLong(1) : 0L;
+      }
+    }
+  }
+
+  public static boolean selectMode(P12WaveStateDao dao, long matchId, int actorId, int modeType) {
+    if (dao == null || matchId <= 0L || actorId <= 0) {
       return false;
     }
     return dao.runAtomic(true, conn -> {
       ensureSchema(conn);
       try (PreparedStatement ps = conn.prepareStatement(
-          "UPDATE minigame_match SET mode_type=? WHERE match_id=? AND state='LOBBY'")) {
+          "UPDATE minigame_match SET mode_type=? WHERE match_id=? AND state='LOBBY' AND host_id=?")) {
         ps.setInt(1, modeType);
         ps.setLong(2, matchId);
+        ps.setInt(3, actorId);
         return ps.executeUpdate() == 1;
       }
     });
@@ -133,11 +168,13 @@ public final class PartyMiniGameService {
     return dao.runAtomic(true, conn -> {
       ensureSchema(conn);
       try (PreparedStatement ps = conn.prepareStatement(
-          "UPDATE minigame_player SET is_ready=?, updated_at=? WHERE match_id=? AND character_id=?")) {
+          "UPDATE minigame_player SET is_ready=?, updated_at=? WHERE match_id=? AND character_id=? "
+              + "AND EXISTS (SELECT 1 FROM minigame_match WHERE match_id=? AND state='LOBBY')")) {
         ps.setInt(1, ready ? 1 : 0);
         ps.setLong(2, System.currentTimeMillis());
         ps.setLong(3, matchId);
         ps.setInt(4, characterId);
+        ps.setLong(5, matchId);
         return ps.executeUpdate() == 1;
       }
     });
@@ -147,17 +184,49 @@ public final class PartyMiniGameService {
     if (dao == null || matchId <= 0L || actorId <= 0) {
       return false;
     }
-    return dao.runAtomic(true, conn -> {
-      ensureSchema(conn);
-      try (PreparedStatement ps = conn.prepareStatement(
-          "UPDATE minigame_match SET state='PLAYING', active_actor_id=?, started_at=?, current_turn=0 "
-              + "WHERE match_id=? AND state='LOBBY'")) {
-        ps.setInt(1, actorId);
-        ps.setLong(2, nowMillis);
-        ps.setLong(3, matchId);
-        return ps.executeUpdate() == 1;
+    return dao.runAtomic(true, conn -> startMatchAtomic(conn, matchId, actorId, nowMillis));
+  }
+
+  private static boolean startMatchAtomic(
+      Connection conn, long matchId, int actorId, long nowMillis) throws SQLException {
+    ensureSchema(conn);
+    try (PreparedStatement ps = conn.prepareStatement(
+        "SELECT state, host_id FROM minigame_match WHERE match_id=?")) {
+      ps.setLong(1, matchId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next() || !"LOBBY".equals(rs.getString(1)) || rs.getInt(2) != actorId) {
+          return false;
+        }
       }
-    });
+    }
+    int firstActorId = 0;
+    int playerCount = 0;
+    try (PreparedStatement ps = conn.prepareStatement(
+        "SELECT character_id, is_ready FROM minigame_player WHERE match_id=? ORDER BY character_id ASC")) {
+      ps.setLong(1, matchId);
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          if (rs.getInt(2) == 0) {
+            return false;
+          }
+          if (firstActorId == 0) {
+            firstActorId = rs.getInt(1);
+          }
+          playerCount++;
+        }
+      }
+    }
+    if (playerCount < MIN_PLAYERS) {
+      return false;
+    }
+    try (PreparedStatement ps = conn.prepareStatement(
+        "UPDATE minigame_match SET state='PLAYING', active_actor_id=?, started_at=?, current_turn=0 "
+            + "WHERE match_id=? AND state='LOBBY'")) {
+      ps.setInt(1, firstActorId);
+      ps.setLong(2, nowMillis);
+      ps.setLong(3, matchId);
+      return ps.executeUpdate() == 1;
+    }
   }
 
   public static ActionResult performAction(
@@ -171,6 +240,8 @@ public final class PartyMiniGameService {
     return dao.runAtomic(true, conn -> actionAtomic(conn, matchId, characterId, dice, nowMillis));
   }
 
+  private record PlayerActionState(int prevPos, int prevScore, int timeOvers) {}
+
   private static ActionResult actionAtomic(
       Connection conn, long matchId, int characterId, int dice, long nowMillis) throws SQLException {
     ensureSchema(conn);
@@ -178,21 +249,43 @@ public final class PartyMiniGameService {
     int limitSec = DEFAULT_TIME_LIMIT_SEC;
     int turn = 0;
     try (PreparedStatement ps = conn.prepareStatement(
-        "SELECT state, current_turn, started_at, time_limit_sec FROM minigame_match WHERE match_id=?")) {
+        "SELECT state, current_turn, max_rounds, active_actor_id, started_at, time_limit_sec "
+            + "FROM minigame_match WHERE match_id=?")) {
       ps.setLong(1, matchId);
       try (ResultSet rs = ps.executeQuery()) {
         if (!rs.next() || !"PLAYING".equals(rs.getString(1))) {
           throw new BusinessRejectionException("MiniGame match not PLAYING: " + matchId);
         }
-        turn = rs.getInt(2) + 1;
-        startedAt = rs.getLong(3);
-        limitSec = rs.getInt(4);
+        int currentTurn = rs.getInt(2);
+        int maxRounds = rs.getInt(3);
+        if (rs.getInt(4) != characterId) {
+          throw new BusinessRejectionException("Not active minigame actor: " + characterId);
+        }
+        if (currentTurn >= maxRounds) {
+          throw new BusinessRejectionException("MiniGame max rounds reached: " + matchId);
+        }
+        turn = currentTurn + 1;
+        startedAt = rs.getLong(5);
+        limitSec = rs.getInt(6);
       }
     }
     boolean timedOut = startedAt > 0L && (nowMillis - startedAt) > limitSec * 1000L;
-    int prevPos = 0;
-    int prevScore = 0;
-    int timeOvers = 0;
+    PlayerActionState player = loadPlayerActionState(conn, matchId, characterId, timedOut);
+    int rawNext = player.prevPos() + dice;
+    boolean passedLap = rawNext >= BOARD_TILES;
+    int newPos = rawNext % BOARD_TILES;
+    int deltaScore = timedOut ? 0 : computeTileScore(dice, passedLap, newPos);
+    int totalScore = player.prevScore() + deltaScore;
+    int nextActorId = findNextActorId(conn, matchId, characterId);
+    recordActionRows(conn, matchId, turn, characterId, nextActorId, dice,
+        player.prevPos(), newPos, passedLap, deltaScore, totalScore, player.timeOvers(), nowMillis);
+    return new ActionResult(
+        matchId, turn, dice, player.prevPos(), newPos, deltaScore, totalScore,
+        player.timeOvers(), nextActorId);
+  }
+
+  private static PlayerActionState loadPlayerActionState(
+      Connection conn, long matchId, int characterId, boolean timedOut) throws SQLException {
     try (PreparedStatement ps = conn.prepareStatement(
         "SELECT board_position, score, time_over_count FROM minigame_player WHERE match_id=? AND character_id=?")) {
       ps.setLong(1, matchId);
@@ -201,17 +294,26 @@ public final class PartyMiniGameService {
         if (!rs.next()) {
           throw new BusinessRejectionException("Player not in minigame: " + characterId);
         }
-        prevPos = rs.getInt(1);
-        prevScore = rs.getInt(2);
-        timeOvers = rs.getInt(3) + (timedOut ? 1 : 0);
+        int timeOvers = rs.getInt(3) + (timedOut ? 1 : 0);
+        return new PlayerActionState(rs.getInt(1), rs.getInt(2), timeOvers);
       }
     }
-    int rawNext = prevPos + dice;
-    int newPos = rawNext % BOARD_TILES;
-    int deltaScore = timedOut ? 0 : computeTileScore(dice, rawNext >= BOARD_TILES, newPos);
-    int totalScore = prevScore + deltaScore;
-    recordActionRows(conn, matchId, turn, characterId, dice, prevPos, newPos, deltaScore, totalScore, timeOvers, nowMillis);
-    return new ActionResult(matchId, turn, dice, prevPos, newPos, deltaScore, totalScore, timeOvers);
+  }
+
+  private static int findNextActorId(Connection conn, long matchId, int currentActorId)
+      throws SQLException {
+    List<Integer> players = new ArrayList<>();
+    try (PreparedStatement ps = conn.prepareStatement(
+        "SELECT character_id FROM minigame_player WHERE match_id=? ORDER BY character_id ASC")) {
+      ps.setLong(1, matchId);
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          players.add(rs.getInt(1));
+        }
+      }
+    }
+    int idx = players.indexOf(currentActorId);
+    return players.get((idx + 1) % players.size());
   }
 
   private static int computeTileScore(int dice, boolean passedLap, int tile) {
@@ -230,35 +332,57 @@ public final class PartyMiniGameService {
     if (dao == null || matchId <= 0L || characterId <= 0) {
       throw new BusinessRejectionException("Invalid minigame goal report");
     }
-    return dao.runAtomic(true, conn -> {
-      ensureSchema(conn);
-      long startedAt = 0L;
-      int limitSec = DEFAULT_TIME_LIMIT_SEC;
-      try (PreparedStatement ps = conn.prepareStatement(
-          "SELECT started_at, time_limit_sec FROM minigame_match WHERE match_id=? AND state='PLAYING'")) {
-        ps.setLong(1, matchId);
-        try (ResultSet rs = ps.executeQuery()) {
-          if (!rs.next()) {
-            throw new BusinessRejectionException("MiniGame match not PLAYING: " + matchId);
-          }
-          startedAt = rs.getLong(1);
-          limitSec = rs.getInt(2);
+    return dao.runAtomic(true, conn -> goalEventStageAtomic(conn, matchId, characterId, nowMillis));
+  }
+
+  private static long goalEventStageAtomic(
+      Connection conn, long matchId, int characterId, long nowMillis) throws SQLException {
+    ensureSchema(conn);
+    long startedAt = 0L;
+    int limitSec = DEFAULT_TIME_LIMIT_SEC;
+    try (PreparedStatement ps = conn.prepareStatement(
+        "SELECT started_at, time_limit_sec FROM minigame_match WHERE match_id=? AND state='PLAYING'")) {
+      ps.setLong(1, matchId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          throw new BusinessRejectionException("MiniGame match not PLAYING: " + matchId);
+        }
+        startedAt = rs.getLong(1);
+        limitSec = rs.getInt(2);
+      }
+    }
+    try (PreparedStatement ps = conn.prepareStatement(
+        "SELECT laps_completed, lap_time_ms FROM minigame_player WHERE match_id=? AND character_id=?")) {
+      ps.setLong(1, matchId);
+      ps.setInt(2, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          throw new BusinessRejectionException("Player not in minigame: " + characterId);
+        }
+        if (rs.getInt(1) < 1) {
+          throw new BusinessRejectionException("Player has not completed a lap: " + characterId);
+        }
+        if (rs.getLong(2) != 0L) {
+          throw new BusinessRejectionException("Player goal already recorded: " + characterId);
         }
       }
-      long lapMs = Math.max(1L, nowMillis - startedAt);
-      long limitMs = Math.max(1000L, limitSec * 1000L);
-      int speedBonus = lapMs < limitMs ? (int) ((limitMs - lapMs) / 1000L) : 0;
-      try (PreparedStatement up = conn.prepareStatement(
-          "UPDATE minigame_player SET lap_time_ms=?, score=score+?, updated_at=? WHERE match_id=? AND character_id=?")) {
-        up.setLong(1, lapMs);
-        up.setInt(2, speedBonus);
-        up.setLong(3, nowMillis);
-        up.setLong(4, matchId);
-        up.setInt(5, characterId);
-        up.executeUpdate();
+    }
+    long lapMs = Math.max(1L, nowMillis - startedAt);
+    long limitMs = Math.max(1000L, limitSec * 1000L);
+    int speedBonus = lapMs < limitMs ? (int) ((limitMs - lapMs) / 1000L) : 0;
+    try (PreparedStatement up = conn.prepareStatement(
+        "UPDATE minigame_player SET lap_time_ms=?, score=score+?, updated_at=? "
+            + "WHERE match_id=? AND character_id=? AND lap_time_ms=0")) {
+      up.setLong(1, lapMs);
+      up.setInt(2, speedBonus);
+      up.setLong(3, nowMillis);
+      up.setLong(4, matchId);
+      up.setInt(5, characterId);
+      if (up.executeUpdate() != 1) {
+        throw new BusinessRejectionException("Player goal already recorded: " + characterId);
       }
-      return lapMs;
-    });
+    }
+    return lapMs;
   }
 
   public static EndStageResult endEventStage(P12WaveStateDao dao, long matchId, long nowMillis) {
@@ -271,21 +395,50 @@ public final class PartyMiniGameService {
   private static EndStageResult endStageAtomic(Connection conn, long matchId, long nowMillis)
       throws SQLException {
     ensureSchema(conn);
-    int rewardGranted = 0;
+    String state;
+    int rewardGranted;
+    int currentTurn;
+    int maxRounds;
+    long startedAt;
+    int limitSec;
     try (PreparedStatement ps = conn.prepareStatement(
-        "SELECT reward_granted FROM minigame_match WHERE match_id=?")) {
+        "SELECT state, reward_granted, current_turn, max_rounds, started_at, time_limit_sec "
+            + "FROM minigame_match WHERE match_id=?")) {
       ps.setLong(1, matchId);
       try (ResultSet rs = ps.executeQuery()) {
         if (!rs.next()) {
           throw new BusinessRejectionException("MiniGame match not found: " + matchId);
         }
-        rewardGranted = rs.getInt(1);
+        state = rs.getString(1);
+        rewardGranted = rs.getInt(2);
+        currentTurn = rs.getInt(3);
+        maxRounds = rs.getInt(4);
+        startedAt = rs.getLong(5);
+        limitSec = rs.getInt(6);
       }
     }
-    List<PlayerFinalRow> ordered = loadRankedPlayers(conn, matchId, rewardGranted == 0);
     if (rewardGranted != 0) {
-      return new EndStageResult(matchId, false, ordered);
+      return new EndStageResult(matchId, false, loadRankedPlayers(conn, matchId, false));
     }
+    if (!"PLAYING".equals(state)) {
+      throw new BusinessRejectionException("MiniGame match not PLAYING: " + matchId);
+    }
+    List<PlayerFinalRow> ordered = loadRankedPlayers(conn, matchId, true);
+    if (ordered.size() < MIN_PLAYERS) {
+      throw new BusinessRejectionException("MiniGame has insufficient players: " + matchId);
+    }
+    boolean timedOut = startedAt > 0L && (nowMillis - startedAt) >= limitSec * 1000L;
+    boolean anyGoal = ordered.stream().anyMatch(row -> row.lapTimeMs() > 0L);
+    if (currentTurn < maxRounds && !timedOut && !anyGoal) {
+      throw new BusinessRejectionException("MiniGame completion condition not met: " + matchId);
+    }
+    settleMatchRows(conn, matchId, ordered, nowMillis);
+    return new EndStageResult(matchId, true, ordered);
+  }
+
+  private static void settleMatchRows(
+      Connection conn, long matchId, List<PlayerFinalRow> ordered, long nowMillis)
+      throws SQLException {
     for (PlayerFinalRow row : ordered) {
       try (PreparedStatement up = conn.prepareStatement(
           "UPDATE minigame_player SET rank_order=?, reward_gold=?, reward_claimed=1, updated_at=? "
@@ -305,7 +458,6 @@ public final class PartyMiniGameService {
       up.setLong(2, matchId);
       up.executeUpdate();
     }
-    return new EndStageResult(matchId, true, ordered);
   }
 
   private static List<PlayerFinalRow> loadRankedPlayers(
@@ -350,18 +502,43 @@ public final class PartyMiniGameService {
     long now = System.currentTimeMillis();
     String name = session != null && session.account() != null ? session.account() : "";
     int serial = session != null ? session.playerSerial() : characterId;
-    long matchId = findOrCreateActive(dao, characterId, name, op);
-    overrides.put("Result", 0);
     overrides.put("ActorSerial", serial);
+    try {
+      dispatchPacket(dao, characterId, name, serial, op, now, overrides);
+      overrides.put("Result", 0);
+    } catch (BusinessRejectionException rejected) {
+      overrides.put("Result", 1);
+    }
+  }
+
+  private static void dispatchPacket(
+      P12WaveStateDao dao, int characterId, String name, int serial, int op, long now,
+      Map<String, Object> overrides) {
+    if (op == OP_AUTO_MATCHING) {
+      if (autoMatch(dao, characterId, name, 1) <= 0L) {
+        throw new BusinessRejectionException("Auto match failed: " + characterId);
+      }
+      return;
+    }
+    long matchId = findActiveMatchId(dao, characterId);
+    if (matchId <= 0L) {
+      throw new BusinessRejectionException("No active minigame match: " + characterId);
+    }
     if (op == OP_START) {
-      startMatch(dao, matchId, characterId, now);
+      if (!startMatch(dao, matchId, characterId, now)) {
+        throw new BusinessRejectionException("Start minigame rejected: " + matchId);
+      }
       overrides.put("FirstPlayerIndex", 0L);
       overrides.put("MarbleBoardIndex", 1L);
     } else if (op == OP_READY) {
-      setReady(dao, matchId, characterId, true);
+      if (!setReady(dao, matchId, characterId, true)) {
+        throw new BusinessRejectionException("Ready rejected: " + matchId);
+      }
       overrides.put("IsReady", true);
     } else if (op == OP_SELECT_MODE) {
-      selectMode(dao, matchId, 1);
+      if (!selectMode(dao, matchId, characterId, 1)) {
+        throw new BusinessRejectionException("Select mode rejected: " + matchId);
+      }
       overrides.put("Type", 1);
     } else if (op == OP_ACTION) {
       ActionResult res = performAction(dao, matchId, characterId, 0, now);
@@ -369,7 +546,7 @@ public final class PartyMiniGameService {
       overrides.put("DiceNumber", (long) res.diceRoll());
       overrides.put("NewPosition", (long) res.newPos());
       overrides.put("TimeOverCount", (long) res.timeOverCount());
-      overrides.put("NextActorSerial", serial);
+      overrides.put("NextActorSerial", res.nextActorId());
     } else if (op == OP_GOAL_EVENT_STAGE) {
       long lapMs = goalEventStage(dao, matchId, characterId, now);
       overrides.put("PlayerSerial", serial);
@@ -380,23 +557,27 @@ public final class PartyMiniGameService {
     }
   }
 
-  private static long findOrCreateActive(
-      P12WaveStateDao dao, int characterId, String name, int op) {
-    if (op == OP_AUTO_MATCHING) {
-      return autoMatch(dao, characterId, name, 1);
+  private static long findActiveMatchId(P12WaveStateDao dao, int characterId) {
+    if (characterId <= 0) {
+      return 0L;
     }
-    long existing = dao.runAtomic(true, conn -> {
+    return dao.runAtomic(true, conn -> {
       ensureSchema(conn);
-      try (PreparedStatement ps = conn.prepareStatement(
-          "SELECT m.match_id FROM minigame_match m JOIN minigame_player p ON p.match_id=m.match_id "
-              + "WHERE p.character_id=? AND m.state<>'ENDED' ORDER BY m.match_id DESC LIMIT 1")) {
-        ps.setInt(1, characterId);
-        try (ResultSet rs = ps.executeQuery()) {
-          return rs.next() ? rs.getLong(1) : 0L;
-        }
-      }
+      return findActiveMatchIdInConn(conn, characterId);
     });
-    return existing > 0L ? existing : autoMatch(dao, characterId, name, 1);
+  }
+
+  private static long findActiveMatchIdInConn(Connection conn, int characterId)
+      throws SQLException {
+    String sql = "SELECT m.match_id FROM minigame_match m JOIN minigame_player p "
+        + "ON p.match_id=m.match_id WHERE p.character_id=? AND m.state<>'ENDED' "
+        + "ORDER BY m.match_id DESC LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getLong(1) : 0L;
+      }
+    }
   }
 
   private static void upsertPlayer(
@@ -413,24 +594,26 @@ public final class PartyMiniGameService {
   }
 
   private static void recordActionRows(
-      Connection conn, long matchId, int turn, int characterId, int dice,
-      int prevPos, int newPos, int deltaScore, int totalScore, int timeOvers, long now)
-      throws SQLException {
+      Connection conn, long matchId, int turn, int characterId, int nextActorId, int dice,
+      int prevPos, int newPos, boolean passedLap, int deltaScore, int totalScore, int timeOvers,
+      long now) throws SQLException {
     try (PreparedStatement ps = conn.prepareStatement(
-        "UPDATE minigame_player SET board_position=?, score=?, time_over_count=?, updated_at=? "
-            + "WHERE match_id=? AND character_id=?")) {
+        "UPDATE minigame_player SET board_position=?, score=?, time_over_count=?, "
+            + "laps_completed=laps_completed+?, updated_at=? WHERE match_id=? AND character_id=?")) {
       ps.setInt(1, newPos);
       ps.setInt(2, totalScore);
       ps.setInt(3, timeOvers);
-      ps.setLong(4, now);
-      ps.setLong(5, matchId);
-      ps.setInt(6, characterId);
+      ps.setInt(4, passedLap ? 1 : 0);
+      ps.setLong(5, now);
+      ps.setLong(6, matchId);
+      ps.setInt(7, characterId);
       ps.executeUpdate();
     }
     try (PreparedStatement ps = conn.prepareStatement(
-        "UPDATE minigame_match SET current_turn=? WHERE match_id=?")) {
+        "UPDATE minigame_match SET current_turn=?, active_actor_id=? WHERE match_id=?")) {
       ps.setInt(1, turn);
-      ps.setLong(2, matchId);
+      ps.setInt(2, nextActorId);
+      ps.setLong(3, matchId);
       ps.executeUpdate();
     }
     try (PreparedStatement ps = conn.prepareStatement(
