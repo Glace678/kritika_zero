@@ -1,0 +1,394 @@
+/* 【模块职责】验证 0xC844 骰子洗练闭环：真值回包、扣费落盘、重读、回滚、缺配置拒绝与 0xC843 零退化。
+ * 【上游入口与下游输出】直接通过 P12WaveRouter.dispatch 驱动临时 SQLite 库与临时 XML 夹具，输出断言统计。
+ * 【线程模型与不变量】每次运行独占临时目录与数据库并在 finally 清理；不污染全局配置或正式存档。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】修改 ReforgeDiceService 或 ReforgeDiceCatalog 后以 java -ea 运行本回归。
+ */
+
+package org.jfzr.feature;
+
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import org.jfzr.data.Database;
+import org.jfzr.protocol.P12BinaryWireCodec;
+import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketReader;
+import org.jfzr.protocol.PacketWriter;
+import org.jfzr.session.Session;
+
+public final class ReforgeDiceRegression {
+  private static final int OP_REFORGE_DICE = P12InventoryTransformService.OP_REFORGE_DICE;
+  private static final int S2C_REFORGE_DICE = 0x6768;
+  private static final int OP_BUY_GOLD_INFO = P12EconomyService.OP_CASH_EXCHANGE_BUY_INFO;
+  private static final int S2C_BUY_GOLD_INFO = 0x27C7;
+  private static final int TAG_CHANGE_EVENT_OPTIONS = 55673;
+  private static final int TYPE_MAP = 52878;
+  private static final Set<String> WHITELIST =
+      Set.of("EVT_OPT_ATK_01", "EVT_OPT_CRIT_02", "EVT_OPT_HP_03", "EVT_OPT_DMG_04");
+
+  private static int assertions;
+
+  private ReforgeDiceRegression() {}
+
+  private record DecodedReforgeReply(int result, Map<Integer, String> options) {}
+
+  private static void check(boolean condition, String label) {
+    assertions++;
+    if (!condition) {
+      throw new AssertionError("ReforgeDiceRegression failed: " + label);
+    }
+  }
+
+  public static void main(String[] args) throws Exception {
+    Path tempDir = Files.createTempDirectory("jfzr-reforge-dice-");
+    Path dbPath = tempDir.resolve("dice-test.db");
+    Path resourceDir = tempDir.resolve("Resource");
+    String prevResourceProp = System.getProperty("jfzr.resourceRoot");
+    try {
+      writeXmlFixtures(resourceDir);
+      System.setProperty("jfzr.resourceRoot", resourceDir.toString());
+      runAllChecks(dbPath, resourceDir);
+      System.out.println("{\"reforgeDiceAssertions\":" + assertions + ",\"status\":\"PASS\"}");
+    } finally {
+      if (prevResourceProp == null) {
+        System.clearProperty("jfzr.resourceRoot");
+      } else {
+        System.setProperty("jfzr.resourceRoot", prevResourceProp);
+      }
+      deleteRecursively(tempDir);
+    }
+  }
+
+  private static void runAllChecks(Path dbPath, Path resourceDir) throws Exception {
+    try (Database db = new Database(dbPath.toString())) {
+      try {
+        seedStockSchema(db);
+        Session player1 = makeSession(101, 10001, "DiceTester1");
+        verifyDdlRollbackImmunity(db, player1);
+        Map<Integer, String> firstRoll = verifyPositiveReforgeAndReload(db, dbPath, player1);
+        verifyLockPreservation(db, player1, firstRoll);
+        verifyRejectionAndRollbackCases(db, player1);
+        verifyMissingXmlFailClosed(db, resourceDir, player1);
+        verifyCashExchange0xC843Intact(db, player1);
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(db);
+      }
+    }
+  }
+
+  private static void verifyDdlRollbackImmunity(Database db, Session player1) throws Exception {
+    // First call on fresh DB fails due to insufficient material (only 1 stone, needs 3).
+    DecodedReforgeReply rejected = sendReforge(db, player1, 0, 19, 1001L);
+    check(rejected.result() != 0, "first call with insufficient material rejected");
+    check(rejected.options().isEmpty(), "rejected call returns empty ChangeEventOptionIds");
+    check(readGold(db, 101) == 50000L, "gold unchanged after insufficient material rollback");
+    check(readMaterialCount(db, 101, "Mat_Dice_Stone") == 1, "material unchanged after rollback");
+
+    // Top up material to 20 stones; subsequent call must succeed (proving independent DDL survived).
+    updateMaterialCount(db, 2001L, 20);
+  }
+
+  private static Map<Integer, String> verifyPositiveReforgeAndReload(
+      Database db, Path dbPath, Session player1) throws Exception {
+    DecodedReforgeReply reply = sendReforge(db, player1, 0, 19, 1001L);
+    check(reply.result() == 0, "valid reforge succeeds with Result=0");
+    check(reply.options().size() == 3, "valid reforge returns 3 event option slots");
+    for (int slot = 0; slot < 3; slot++) {
+      String optId = reply.options().get(slot);
+      check(WHITELIST.contains(optId), "slot " + slot + " option in EventOptionInfoList whitelist: " + optId);
+    }
+    check(readGold(db, 101) == 45000L, "gold atomically deducted by 5000");
+    check(readMaterialCount(db, 101, "Mat_Dice_Stone") == 17, "material atomically deducted by 3");
+    check(readReforgeCount(db, 101, 1001L) == 1, "reforge_count initialized to 1");
+
+    // Re-open fresh SQLite connection to verify persistence across sessions.
+    try (Database reopened = new Database(dbPath.toString());
+        Connection conn = reopened.open()) {
+      Map<Integer, String> persisted = ReforgeDiceService.loadDiceEventOptions(conn, 101, 1001L);
+      check(persisted.equals(reply.options()), "persisted options match 0x6768 reply on fresh connection");
+    }
+    return reply.options();
+  }
+
+  private static void verifyLockPreservation(
+      Database db, Session player1, Map<Integer, String> previousOptions) throws Exception {
+    String lockedOption = previousOptions.get(0);
+    DecodedReforgeReply reply = sendReforge(db, player1, 0, 19, 1001L, 0);
+    check(reply.result() == 0, "reforge with locked slot 0 succeeds");
+    check(reply.options().size() == 3, "locked reforge still returns 3 slots");
+    check(lockedOption.equals(reply.options().get(0)), "locked slot 0 preserved across reforge");
+    check(readReforgeCount(db, 101, 1001L) == 2, "reforge_count incremented to 2");
+    check(readGold(db, 101) == 40000L, "gold deducted on second reforge");
+    check(readMaterialCount(db, 101, "Mat_Dice_Stone") == 14, "material deducted on second reforge");
+  }
+
+  private static void verifyRejectionAndRollbackCases(Database db, Session player1) throws Exception {
+    long goldBefore = readGold(db, 101);
+    int matBefore = readMaterialCount(db, 101, "Mat_Dice_Stone");
+    Map<Integer, String> optsBefore = loadOptions(db, 101, 1001L);
+
+    // 1. Non-dice item (id=1002 is Sword_Iron_01)
+    DecodedReforgeReply nonDice = sendReforge(db, player1, 0, 1, 1002L);
+    check(nonDice.result() != 0 && nonDice.options().isEmpty(), "non-dice item rejected");
+
+    // 2. Other character's dice (id=1003 belongs to character 102)
+    DecodedReforgeReply otherOwner = sendReforge(db, player1, 0, 19, 1003L);
+    check(otherOwner.result() != 0 && otherOwner.options().isEmpty(), "other player dice rejected");
+
+    // 3. Malformed short payload
+    DecodedReforgeReply malformed = sendRawReforge(db, player1, new byte[] {1, 2, 3, 4});
+    check(malformed.result() != 0 && malformed.options().isEmpty(), "malformed payload rejected");
+
+    // 4. Insufficient gold
+    setGold(db, 101, 1000L);
+    DecodedReforgeReply poorGold = sendReforge(db, player1, 0, 19, 1001L);
+    check(poorGold.result() != 0 && poorGold.options().isEmpty(), "insufficient gold rejected");
+    check(readGold(db, 101) == 1000L, "gold unchanged on insufficient gold rejection");
+    check(readMaterialCount(db, 101, "Mat_Dice_Stone") == matBefore, "material unchanged on gold rejection");
+
+    // 5. Insufficient material (with plenty of gold -> verifies gold rollback!)
+    setGold(db, 101, goldBefore);
+    updateMaterialCount(db, 2001L, 2);
+    DecodedReforgeReply poorMat = sendReforge(db, player1, 0, 19, 1001L);
+    check(poorMat.result() != 0 && poorMat.options().isEmpty(), "insufficient material rejected");
+    check(readGold(db, 101) == goldBefore, "gold rolled back when material deduction fails");
+    check(readMaterialCount(db, 101, "Mat_Dice_Stone") == 2, "material unchanged on rollback");
+    check(loadOptions(db, 101, 1001L).equals(optsBefore), "existing dice options unchanged on rollback");
+
+    // Restore material count for missing-XML test
+    updateMaterialCount(db, 2001L, matBefore);
+  }
+
+  private static void verifyMissingXmlFailClosed(
+      Database db, Path resourceDir, Session player1) throws Exception {
+    long goldBefore = readGold(db, 101);
+    int matBefore = readMaterialCount(db, 101, "Mat_Dice_Stone");
+    deleteRecursively(resourceDir);
+    DecodedReforgeReply missingXml = sendReforge(db, player1, 0, 19, 1001L);
+    check(missingXml.result() != 0, "missing XML fail-closed returns Result != 0");
+    check(missingXml.options().isEmpty(), "missing XML returns empty ChangeEventOptionIds");
+    check(readGold(db, 101) == goldBefore, "missing XML deducts 0 gold");
+    check(readMaterialCount(db, 101, "Mat_Dice_Stone") == matBefore, "missing XML deducts 0 material");
+  }
+
+  private static void verifyCashExchange0xC843Intact(Database db, Session player1) {
+    List<Packet> replies = new ArrayList<>();
+    boolean handled =
+        P12WaveRouter.dispatch(db, player1, new Packet(OP_BUY_GOLD_INFO, new byte[0]), replies::add);
+    check(handled && replies.size() == 1, "0xC843 RequestBuyGoldInfo still handled");
+    check(replies.get(0).opcode() == S2C_BUY_GOLD_INFO, "0xC843 still replies with 0x27C7");
+    Map<String, Object> decoded =
+        P12BinaryWireCodec.decodeReply(
+            P12BinaryWireCodec.route(OP_BUY_GOLD_INFO), replies.get(0).body());
+    check(((Number) decoded.get("Result")).intValue() == 0, "0xC843 Result == 0");
+  }
+
+  private static DecodedReforgeReply sendReforge(
+      Database db, Session session, int tab, int slot, long instanceId, int... lockedSlots) {
+    PacketWriter writer = new PacketWriter().u32(tab).u32(slot).u64(instanceId);
+    if (lockedSlots.length > 0) {
+      writer.u32(lockedSlots.length);
+      for (int locked : lockedSlots) {
+        writer.u32(locked);
+      }
+    }
+    return sendRawReforge(db, session, writer.toByteArray());
+  }
+
+  private static DecodedReforgeReply sendRawReforge(Database db, Session session, byte[] body) {
+    List<Packet> replies = new ArrayList<>();
+    boolean handled =
+        P12WaveRouter.dispatch(db, session, new Packet(OP_REFORGE_DICE, body), replies::add);
+    check(handled && replies.size() == 1, "0xC844 dispatched with 1 reply");
+    Packet reply = replies.get(0);
+    check(reply.opcode() == S2C_REFORGE_DICE, "0xC844 reply opcode is 0x6768");
+    return decodeReforgeReply(reply.body());
+  }
+
+  private static DecodedReforgeReply decodeReforgeReply(byte[] body) {
+    PacketReader reader = new PacketReader(body);
+    int result = (int) reader.u32();
+    int tag = reader.u16();
+    int type = reader.u16();
+    check(tag == TAG_CHANGE_EVENT_OPTIONS, "ChangeEventOptionIds tag == 55673");
+    check(type == TYPE_MAP, "ChangeEventOptionIds type == 52878");
+    long count = reader.u32();
+    LinkedHashMap<Integer, String> options = new LinkedHashMap<>();
+    for (int i = 0; i < count; i++) {
+      int slot = (int) reader.u32();
+      String optionId = readWideString(reader);
+      options.put(slot, optionId);
+    }
+    check(reader.remaining() == 0, "0x6768 reply has 0 unread trailing bytes");
+    return new DecodedReforgeReply(result, options);
+  }
+
+  private static String readWideString(PacketReader reader) {
+    int codeUnits = reader.u16();
+    check(codeUnits >= 1 && codeUnits * 2 <= reader.remaining(), "valid wstring code unit count");
+    byte[] raw = reader.bytes(codeUnits * 2);
+    check(raw[raw.length - 1] == 0 && raw[raw.length - 2] == 0, "null-terminated wstring");
+    return new String(raw, 0, raw.length - 2, StandardCharsets.UTF_16LE);
+  }
+
+  private static Session makeSession(int characterId, int serial, String accountName) {
+    Session session = new Session("dice-test-" + characterId, null, null);
+    session.characterId(characterId);
+    session.playerSerial(serial);
+    session.account(accountName);
+    return session;
+  }
+
+  private static void seedStockSchema(Database db) throws Exception {
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement()) {
+      st.execute("CREATE TABLE account(id INTEGER PRIMARY KEY, login TEXT NOT NULL UNIQUE)");
+      st.execute(
+          "CREATE TABLE game_character("
+              + "id INTEGER PRIMARY KEY, account_id INTEGER, name TEXT, "
+              + "gold INTEGER NOT NULL DEFAULT 0, dia INTEGER NOT NULL DEFAULT 0, "
+              + "updated_at TEXT)");
+      st.execute(
+          "CREATE TABLE character_inventory("
+              + "id INTEGER PRIMARY KEY, character_id INTEGER NOT NULL, "
+              + "tab INTEGER NOT NULL DEFAULT 0, slot_index INTEGER NOT NULL, "
+              + "item_id TEXT NOT NULL, stack_count INTEGER NOT NULL DEFAULT 1, "
+              + "equipped INTEGER NOT NULL DEFAULT 0)");
+      st.execute("INSERT INTO account VALUES (1, 'DiceTester1'), (2, 'DiceTester2')");
+      st.execute(
+          "INSERT INTO game_character VALUES "
+              + "(101, 1, 'DiceTester1', 50000, 0, datetime('now')), "
+              + "(102, 2, 'DiceTester2', 50000, 0, datetime('now'))");
+      st.execute(
+          "INSERT INTO character_inventory VALUES "
+              + "(1001, 101, 0, 19, 'Item_Dice_Mythic_01', 1, 1), "
+              + "(1002, 101, 0, 1, 'Sword_Iron_01', 1, 0), "
+              + "(1003, 102, 0, 19, 'Item_Dice_Mythic_01', 1, 1), "
+              + "(2001, 101, 1, 0, 'Mat_Dice_Stone', 1, 0)");
+    }
+  }
+
+  private static void writeXmlFixtures(Path resourceDir) throws Exception {
+    Path dbDir = resourceDir.resolve("Common/Database");
+    Path itemDir = dbDir.resolve("Item");
+    Files.createDirectories(itemDir);
+    String eventOptionsXml =
+        """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <EventOptionInfoList>
+          <EventOptionInfo><EventOptionId value="EVT_OPT_ATK_01"/></EventOptionInfo>
+          <EventOptionInfo><EventOptionId value="EVT_OPT_CRIT_02"/></EventOptionInfo>
+          <EventOptionInfo><EventOptionId value="EVT_OPT_HP_03"/></EventOptionInfo>
+          <EventOptionInfo><EventOptionId value="EVT_OPT_DMG_04"/></EventOptionInfo>
+        </EventOptionInfoList>
+        """;
+    String diceInfoXml =
+        """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <DiceInfoList>
+          <DiceInfo>
+            <ItemId value="Item_Dice_Mythic_01"/>
+            <MaterialItemId value="Mat_Dice_Stone"/>
+            <MaterialCount value="3"/>
+            <GoldCost value="5000"/>
+            <OptionSlotCount value="3"/>
+            <AllowLock value="true"/>
+            <MaxLockCount value="2"/>
+            <EventOptionPool>
+              <Option EventOptionId="EVT_OPT_ATK_01" Weight="30"/>
+              <Option EventOptionId="EVT_OPT_CRIT_02" Weight="30"/>
+              <Option EventOptionId="EVT_OPT_HP_03" Weight="20"/>
+              <Option EventOptionId="EVT_OPT_DMG_04" Weight="20"/>
+            </EventOptionPool>
+          </DiceInfo>
+        </DiceInfoList>
+        """;
+    Files.writeString(dbDir.resolve("EventOptionInfoList.xml"), eventOptionsXml, StandardCharsets.UTF_8);
+    Files.writeString(itemDir.resolve("DiceInfo.xml"), diceInfoXml, StandardCharsets.UTF_8);
+  }
+
+  private static long readGold(Database db, int characterId) throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement("SELECT gold FROM game_character WHERE id = ?")) {
+      ps.setInt(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getLong(1) : -1L;
+      }
+    }
+  }
+
+  private static void setGold(Database db, int characterId, long gold) throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement("UPDATE game_character SET gold = ? WHERE id = ?")) {
+      ps.setLong(1, gold);
+      ps.setInt(2, characterId);
+      ps.executeUpdate();
+    }
+  }
+
+  private static int readMaterialCount(Database db, int characterId, String itemId) throws Exception {
+    String sql =
+        "SELECT COALESCE(SUM(stack_count), 0) FROM character_inventory "
+            + "WHERE character_id = ? AND item_id = ? AND equipped = 0";
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, characterId);
+      ps.setString(2, itemId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
+    }
+  }
+
+  private static void updateMaterialCount(Database db, long rowId, int count) throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement ps =
+            conn.prepareStatement("UPDATE character_inventory SET stack_count = ? WHERE id = ?")) {
+      ps.setInt(1, count);
+      ps.setLong(2, rowId);
+      ps.executeUpdate();
+    }
+  }
+
+  private static int readReforgeCount(Database db, int characterId, long instanceId) throws Exception {
+    String sql =
+        "SELECT COALESCE(MAX(reforge_count), 0) FROM p12_dice_reforge_state "
+            + "WHERE character_id = ? AND instance_id = ?";
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, characterId);
+      ps.setLong(2, instanceId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
+    }
+  }
+
+  private static Map<Integer, String> loadOptions(Database db, int characterId, long instanceId)
+      throws Exception {
+    try (Connection conn = db.open()) {
+      return ReforgeDiceService.loadDiceEventOptions(conn, characterId, instanceId);
+    }
+  }
+
+  private static void deleteRecursively(Path root) throws Exception {
+    if (!Files.exists(root)) {
+      return;
+    }
+    try (var walk = Files.walk(root)) {
+      List<Path> paths = walk.sorted((a, b) -> b.compareTo(a)).toList();
+      for (Path path : paths) {
+        Files.deleteIfExists(path);
+      }
+    }
+  }
+}
