@@ -10,7 +10,7 @@ import java.util.WeakHashMap;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 
-final class P12TransformStateSchema {
+final class BaseStatusSchema {
   private static final String CREATE_BASE_STATUS_STATE_SQL =
       "CREATE TABLE IF NOT EXISTS p12_base_status_state ("
           + "character_id INTEGER NOT NULL, "
@@ -23,22 +23,22 @@ final class P12TransformStateSchema {
           + "updated_at INTEGER NOT NULL, "
           + "PRIMARY KEY (character_id, instance_id))";
 
-  private static final WeakHashMap<Database, P12TransformStateSchema> GUARDS =
+  private static final WeakHashMap<Database, BaseStatusSchema> GUARDS =
       new WeakHashMap<>();
 
   private volatile boolean baseStatusCommitted;
 
-  private P12TransformStateSchema() {}
+  private BaseStatusSchema() {}
 
-  private static synchronized P12TransformStateSchema forDatabase(Database database) {
-    return GUARDS.computeIfAbsent(database, ignored -> new P12TransformStateSchema());
+  private static synchronized BaseStatusSchema forDatabase(Database database) {
+    return GUARDS.computeIfAbsent(database, ignored -> new BaseStatusSchema());
   }
 
   static void ensureBaseStatusSchema(P12WaveStateDao stateDao) {
     if (stateDao == null || stateDao.database() == null) {
       return;
     }
-    P12TransformStateSchema guard = forDatabase(stateDao.database());
+    BaseStatusSchema guard = forDatabase(stateDao.database());
     if (!guard.baseStatusCommitted) {
       guard.commitBaseStatusSchema(stateDao);
     }

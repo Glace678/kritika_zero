@@ -53,7 +53,7 @@ final class BaseStatusProgressionService {
       overrides.put("Result", 1);
       return;
     }
-    P12TransformStateSchema.ensureBaseStatusSchema(stateDao);
+    BaseStatusSchema.ensureBaseStatusSchema(stateDao);
     long nowMs = System.currentTimeMillis();
     try {
       MutationResult result =
@@ -88,7 +88,7 @@ final class BaseStatusProgressionService {
       overrides.put("Result", 1);
       return;
     }
-    P12TransformStateSchema.ensureBaseStatusSchema(stateDao);
+    BaseStatusSchema.ensureBaseStatusSchema(stateDao);
     long nowMs = System.currentTimeMillis();
     try {
       MutationResult result =
@@ -131,7 +131,7 @@ final class BaseStatusProgressionService {
       overrides.put("Result", 1);
       return;
     }
-    P12TransformStateSchema.ensureBaseStatusSchema(stateDao);
+    BaseStatusSchema.ensureBaseStatusSchema(stateDao);
     long nowMs = System.currentTimeMillis();
     try {
       MutationResult result =
