@@ -489,10 +489,16 @@ public final class VillagePositionStream {
     return VillageMotionFields.validPoint(pos, limits.maxWorldCoord());
   }
 
-  private static String movementRoomKey(Session session) {
-    String prefix = session.villageEntry() ? "V:" : "D:";
+  private record MovementRoomKey(boolean villageEntry, String sector, Object stageRoom) {}
+
+  private static MovementRoomKey movementRoomKey(Session session) {
+    boolean village = session.villageEntry();
     String sector = session.combatSector();
-    return sector == null ? prefix : prefix + sector;
+    if (sector == null) {
+      sector = "";
+    }
+    Object stageRoom = village ? null : session.stageRoom();
+    return new MovementRoomKey(village, sector, stageRoom);
   }
 
   private void indexMovementPeer(Session session) {
@@ -500,7 +506,9 @@ public final class VillagePositionStream {
       return;
     }
     float[] pos = session.scenePosition();
-    if (!canBroadcast(session) || !validPoint(pos)) {
+    if (!canBroadcast(session)
+        || !validPoint(pos)
+        || (!session.villageEntry() && session.stageRoom() == null)) {
       movementGrid.remove(session);
       return;
     }
