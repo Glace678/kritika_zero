@@ -1,0 +1,174 @@
+// 【模块职责】验证水域物理边界：极小步长速度钳位、单调时间戳回绕、超大位移与深度非负契约。
+// 【上游入口与下游输出】直接驱动 ServerPhysicsWorld、WaterZoneInteractionService 与 FluidDragModel。
+// 【线程模型与不变量】单线程隔离夹具，断言零未捕获异常、有限速度及明确非法参数拒绝。
+// 【安全修改指南（供人类与轻量 AI 阅读）】仅覆盖边界契约，不改动既有基线回归断言。
+
+import java.util.ArrayList;
+import java.util.List;
+import org.jfzr.physics.FluidDragModel;
+import org.jfzr.physics.ServerPhysicsWorld;
+import org.jfzr.physics.Vec;
+import org.jfzr.physics.WaterZoneInteractionService;
+import org.jfzr.physics.WaterZoneInteractionService.Zone;
+
+public final class WaterPhysicsBoundaryRegressionTest {
+  private static int assertions;
+
+  private static void check(boolean valid, String label) {
+    assertions++;
+    if (!valid) {
+      throw new AssertionError(label);
+    }
+  }
+
+  private static void expectIllegalArgument(Runnable action, String expectedMessage, String label) {
+    assertions++;
+    try {
+      action.run();
+    } catch (IllegalArgumentException ex) {
+      if (!expectedMessage.equals(ex.getMessage())) {
+        throw new AssertionError(
+            label + ": expected message '" + expectedMessage + "' got '" + ex.getMessage() + "'");
+      }
+      return;
+    }
+    throw new AssertionError(label + ": expected IllegalArgumentException");
+  }
+
+  private static Zone rectZone(String map, double depth) {
+    return new Zone(
+        map,
+        List.of(
+            new Vec(0, depth, 0),
+            new Vec(8, depth, 0),
+            new Vec(8, depth, 8),
+            new Vec(0, depth, 8)),
+        1.0,
+        1.2,
+        0.7);
+  }
+
+  private static void microsecondBurstAndJitter() {
+    var events = new ArrayList<WaterZoneInteractionService.Event>();
+    var service = new WaterZoneInteractionService(List.of(rectZone("test", 0.5)), true, events::add);
+    long t0 = 1_000_000_000L;
+    service.update(1, "test", new Vec(2.0, 1.0, 2.0), t0);
+
+    long t1 = t0 + 1_000L;
+    var burst = service.update(1, "test", new Vec(2.05, 1.0, 2.0), t1);
+    check(Double.isFinite(burst.velocity().planar()), "burst velocity finite");
+    check(burst.velocity().planar() <= 3.125 + 1e-6, "burst planar speed clamped");
+    for (var event : events) {
+      check(!"water_impact_heavy".equals(event.effect()), "burst must not trigger heavy impact");
+    }
+
+    var jitterEvents = new ArrayList<WaterZoneInteractionService.Event>();
+    var jitterService =
+        new WaterZoneInteractionService(List.of(rectZone("test", 0.5)), true, jitterEvents::add);
+    jitterService.update(2, "test", new Vec(2.0, 1.0, 2.0), t0);
+    var jitter = jitterService.update(2, "test", new Vec(2.005, 1.0, 2.0), t1);
+    check(jitter.velocity().planar() <= 0.5, "micro jitter stays within fishing speed");
+    check(jitterService.canFish(2, t1), "micro jitter preserves canFish");
+  }
+
+  private static void monotonicTimestampWraparound() {
+    var events = new ArrayList<WaterZoneInteractionService.Event>();
+    var service = new WaterZoneInteractionService(List.of(rectZone("test", 0.5)), true, events::add);
+
+    long minNear = Long.MIN_VALUE + 10L;
+    long maxNear = Long.MAX_VALUE - 10L;
+    var first = service.update(1, "test", new Vec(2.0, 1.0, 2.0), minNear);
+    var backwards = service.update(1, "test", new Vec(2.5, 1.0, 2.0), maxNear);
+    check(backwards == first, "negative wrapped elapsed returns previous sample");
+
+    String previousFluid = System.getProperty("jfzr.p10.fluid");
+    System.setProperty("jfzr.p10.fluid", "true");
+    try {
+      var fluidService =
+          new WaterZoneInteractionService(List.of(rectZone("wrap", 0.5)), true, event -> {});
+      long beforeWrap = Long.MAX_VALUE - 500_000_000L;
+      long afterWrap = Long.MIN_VALUE + 500_000_000L;
+      fluidService.update(7, "wrap", new Vec(2.0, 1.0, 2.0), beforeWrap);
+      check(fluidService.canFish(7, afterWrap), "canFish valid across sign wraparound");
+      var advanced = fluidService.update(7, "wrap", new Vec(2.2, 1.0, 2.0), afterWrap);
+      check(advanced.time() == afterWrap, "forward wraparound advances sample");
+      check(advanced.velocity().planar() <= 0.5, "forward wraparound speed computed with 1s elapsed");
+      check(
+          fluidService.canFish(7, afterWrap + 1_000_000_000L),
+          "canFish stays valid after wraparound");
+
+      long areaBeforeWrap = Long.MAX_VALUE - 100_000_000L;
+      long areaAfterWrap = Long.MIN_VALUE + 100_000_000L;
+      fluidService.update(8, "wrap", new Vec(3.0, 1.0, 3.0), areaBeforeWrap);
+      var contact = fluidService.areaContact(8, new Vec(2.0, 0.0, 0.0), areaAfterWrap);
+      check(contact.isPresent(), "areaContact accepted within 500ms across sign wraparound");
+    } finally {
+      if (previousFluid == null) {
+        System.clearProperty("jfzr.p10.fluid");
+      } else {
+        System.setProperty("jfzr.p10.fluid", previousFluid);
+      }
+    }
+  }
+
+  private static void extremeDisplacementAtOneNanosecond() {
+    var zones = List.of(rectZone("test", 0.5));
+    var service = new WaterZoneInteractionService(zones, true, event -> {});
+    long t0 = 1_000_000_000L;
+    service.update(1, "test", new Vec(2.0, 1.0, 2.0), t0);
+    var huge = service.update(1, "test", new Vec(1e300, 1.0, 2.0), t0 + 1L);
+    check(Double.isFinite(huge.velocity().x()), "service huge vx finite");
+    check(Double.isFinite(huge.velocity().y()), "service huge vy finite");
+    check(Double.isFinite(huge.velocity().z()), "service huge vz finite");
+    check(huge.velocity().length() <= 64.0 + 1e-9, "service huge speed capped at 64");
+
+    var overflow = service.update(1, "test", new Vec(-1e308, 1.0, 2.0), t0 + 2L);
+    check(Double.isFinite(overflow.velocity().length()), "service overflow speed finite");
+    check(overflow.velocity().length() <= 64.0 + 1e-9, "service overflow speed capped at 64");
+
+    var world = new ServerPhysicsWorld(true, List.of(), zones, true, event -> {});
+    world.observe(2, "test", new Vec(2.0, 1.0, 2.0), t0);
+    var response = world.observe(2, "test", new Vec(1e300, 1.0, 2.0), t0 + 1L);
+    check(Double.isFinite(response.velocity().x()), "world huge vx finite");
+    check(Double.isFinite(response.velocity().y()), "world huge vy finite");
+    check(Double.isFinite(response.velocity().z()), "world huge vz finite");
+    check(response.velocity().length() <= 64.0 + 1e-9, "world huge speed capped at 64");
+  }
+
+  private static void fluidEnergyValidation() {
+    expectIllegalArgument(
+        () -> FluidDragModel.energy(Vec.ZERO, Double.NaN), "fluid input", "energy NaN depth");
+    expectIllegalArgument(
+        () -> FluidDragModel.energy(Vec.ZERO, -0.1), "fluid input", "energy negative depth");
+    expectIllegalArgument(
+        () -> FluidDragModel.energy(null, 0.5), "fluid input", "energy null velocity");
+    double zeroDepthEnergy = FluidDragModel.energy(new Vec(2.0, 0.0, 0.0), 0.0);
+    check(Double.isFinite(zeroDepthEnergy) && zeroDepthEnergy >= 0.0, "energy zero depth valid");
+  }
+
+  private static void zoneDepthValidation() {
+    expectIllegalArgument(
+        () -> rectZone("bad", -5.0), "invalid navigation zone", "zone rejects negative depth");
+    var shoreline =
+        new Zone(
+            "shore",
+            List.of(
+                new Vec(0, 0.0, 0),
+                new Vec(4, 0.2, 0),
+                new Vec(4, 0.4, 4),
+                new Vec(0, 0.0, 4)),
+            1.0,
+            1.2,
+            0.7);
+    check(shoreline.vertices().size() == 4, "shoreline zero depth accepted");
+  }
+
+  public static void main(String[] args) {
+    microsecondBurstAndJitter();
+    monotonicTimestampWraparound();
+    extremeDisplacementAtOneNanosecond();
+    fluidEnergyValidation();
+    zoneDepthValidation();
+    System.out.println("WaterPhysicsBoundaryRegressionTest PASS assertions=" + assertions);
+  }
+}
