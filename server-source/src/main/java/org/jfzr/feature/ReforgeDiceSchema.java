@@ -13,7 +13,7 @@ import java.util.WeakHashMap;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 
-final class P12TransformStateSchema {
+final class ReforgeDiceSchema {
   private static final String DICE_REFORGE_TABLE_DDL =
       "CREATE TABLE IF NOT EXISTS p12_dice_reforge_state ("
           + "character_id INTEGER NOT NULL,"
@@ -24,22 +24,22 @@ final class P12TransformStateSchema {
           + "updated_at INTEGER NOT NULL,"
           + "PRIMARY KEY (character_id, instance_id, option_slot))";
 
-  private static final WeakHashMap<Database, P12TransformStateSchema> DATABASES =
+  private static final WeakHashMap<Database, ReforgeDiceSchema> DATABASES =
       new WeakHashMap<>();
 
   private volatile boolean diceReforgeCommitted;
 
-  private P12TransformStateSchema() {}
+  private ReforgeDiceSchema() {}
 
-  private static synchronized P12TransformStateSchema forDatabase(Database database) {
-    return DATABASES.computeIfAbsent(database, ignored -> new P12TransformStateSchema());
+  private static synchronized ReforgeDiceSchema forDatabase(Database database) {
+    return DATABASES.computeIfAbsent(database, ignored -> new ReforgeDiceSchema());
   }
 
   static void ensureDiceReforgeSchema(P12WaveStateDao stateDao) {
     if (stateDao == null || stateDao.database() == null) {
       return;
     }
-    P12TransformStateSchema guard = forDatabase(stateDao.database());
+    ReforgeDiceSchema guard = forDatabase(stateDao.database());
     if (!guard.diceReforgeCommitted) {
       guard.commitDiceReforgeOnce(stateDao);
     }

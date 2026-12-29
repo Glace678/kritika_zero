@@ -70,7 +70,7 @@ public final class ReforgeDiceService {
       overrides.put("Result", 1);
       return;
     }
-    P12TransformStateSchema.ensureDiceReforgeSchema(stateDao);
+    ReforgeDiceSchema.ensureDiceReforgeSchema(stateDao);
     try {
       ReforgeOutcome outcome = executeReforgeAtomic(stateDao, characterId, request, catalog);
       overrides.put("Result", 0);
