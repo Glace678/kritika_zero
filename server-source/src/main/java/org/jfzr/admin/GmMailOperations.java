@@ -345,6 +345,17 @@ final class GmMailOperations {
             "SELECT owner FROM track2_mail WHERE id=? AND claimed=0 AND deleted=0 AND milestone<0",
             mailId);
     check(!found.isEmpty(), "mail_not_recallable");
+    long activeDispatch =
+        scalar(
+            connection,
+            "SELECT COUNT(*) FROM p9_gm_mail_dispatches WHERE mail_id=? AND recalled_at IS NULL",
+            mailId);
+    check(activeDispatch == 1, "mail_not_recallable");
+    if (tableExists(connection, "p4_mail_delivery")) {
+      long systemDeliveries =
+          scalar(connection, "SELECT COUNT(*) FROM p4_mail_delivery WHERE mail_id=?", mailId);
+      check(systemDeliveries == 0, "mail_not_recallable");
+    }
     long owner = ((Number) found.getFirst().get("owner")).longValue();
     if (tableExists(connection, "mail_currency_meta")) {
       long blockedMeta =
@@ -391,13 +402,14 @@ final class GmMailOperations {
                   connection,
                   "UPDATE track2_mail SET deleted=1 "
                       + "WHERE id=? AND claimed=0 AND deleted=0 AND milestone<0 "
-                      + "AND NOT EXISTS (SELECT 1 FROM p9_gm_mail_dispatches "
-                      + "WHERE mail_id=track2_mail.id AND recalled_at IS NOT NULL)",
+                      + "AND EXISTS (SELECT 1 FROM p9_gm_mail_dispatches "
+                      + "WHERE mail_id=track2_mail.id AND recalled_at IS NULL)",
                   mailId);
           check(n == 1, "mail_not_recallable");
           update(
               connection,
-              "UPDATE p9_gm_mail_dispatches SET recalled_at=? WHERE mail_id=?",
+              "UPDATE p9_gm_mail_dispatches SET recalled_at=? "
+                  + "WHERE mail_id=? AND recalled_at IS NULL",
               now(),
               mailId);
           long auditId =
