@@ -15,6 +15,7 @@ import org.jfzr.combat.SkillCast;
 import org.jfzr.combat.ToughnessEngine;
 import org.jfzr.data.Database;
 import org.jfzr.fairplay.FairPlayBanStore;
+import org.jfzr.fairplay.CombatConsistencyValidator;
 import org.jfzr.fairplay.FairPlayReportBridge;
 import org.jfzr.fairplay.FairPlayRiskRegistry;
 import org.jfzr.fairplay.SessionObservations;
@@ -104,12 +105,48 @@ public final class P12CombatReportRegression {
   }
 
   static byte[] mpBatchBody(int serial, int deltaMp) {
-    byte[] body = new byte[16];
+    return mpBatchBody(new int[] {serial}, new int[] {deltaMp});
+  }
+
+  static byte[] mpBatchBody(int[] serials, int[] deltas) {
+    byte[] body = new byte[8 + serials.length * 8];
     put32(body, 0, 1);
-    put32(body, 4, 1);
-    put32(body, 8, serial);
-    put32(body, 12, deltaMp);
+    put32(body, 4, serials.length);
+    for (int i = 0; i < serials.length; i++) {
+      put32(body, 8 + i * 8, serials[i]);
+      put32(body, 12 + i * 8, deltas[i]);
+    }
     return body;
+  }
+
+  static byte[] nativeUseSkillBody(int opcode, int skillHash) {
+    byte[] body = new byte[18 + 3];
+    put32(body, 0, skillHash);
+    int total = org.jfzr.protocol.FrameCodec.HEADER_LEN + body.length;
+    int stream = org.jfzr.protocol.FrameCodec.HASH_NETSTREAM;
+    int crc = 0;
+    int[] header = {
+      total & 0xFF, (total >>> 8) & 0xFF,
+      stream & 0xFF, (stream >>> 8) & 0xFF,
+      opcode & 0xFF, (opcode >>> 8) & 0xFF
+    };
+    for (int b : header) {
+      crc = crc16Step(crc, b);
+    }
+    for (int i = 0; i < body.length - 2; i++) {
+      crc = crc16Step(crc, body[i] & 0xFF);
+    }
+    body[body.length - 2] = (byte) ((crc >>> 8) & 0xFF);
+    body[body.length - 1] = (byte) (crc & 0xFF);
+    return body;
+  }
+
+  private static int crc16Step(int value, int input) {
+    int tableVal = ((value >>> 8) ^ (input & 0xFF)) << 8;
+    for (int bit = 0; bit < 8; bit++) {
+      tableVal = ((tableVal << 1) ^ ((tableVal & 0x8000) != 0 ? 0x8005 : 0)) & 0xFFFF;
+    }
+    return ((value << 8) & 0xFFFF) ^ tableVal;
   }
 
   private static boolean hasCategory(Database db, Signal.Kind kind) {
@@ -627,10 +664,173 @@ public final class P12CombatReportRegression {
     verifyFairPlayPositionAndResourceGates();
     verifyCrossSessionRiskPersistenceAndRemoteIp();
     verifyCombatActionRouterLocksAuthoritativeHpMp();
+    verifySkillResetCooldownPreserved();
+    verifyMpBatchMultiEntryAndMalformedBounds();
+    verifyCombatActionRouterPreCastGate();
     verifyProjectileHitCap();
     verifyProjectileHitDedupAndRateLimit();
     verifyBasicToughnessBurstDedup();
 
     System.out.println("{\"assertions\":" + checks + "}");
+  }
+
+  private static void verifySkillResetCooldownPreserved() throws Exception {
+    CombatConsistencyValidator validator = new CombatConsistencyValidator(100L);
+    check(validator.cast(0x5001, 1_000L, 60_000L, 100L).allowedEvent(), "direct cast consumes energy");
+    check(validator.energy() == 0L, "energy drained to zero");
+    validator.replenishEnergy(1_000L);
+    check(validator.energy() == 1_000L, "replenishEnergy restores energy");
+    Signal directCd = validator.cast(0x5001, 2_000L, 60_000L, 10L);
+    check(
+        directCd.kind() == Signal.Kind.COOLDOWN && directCd.weight() == 60,
+        "direct replenishEnergy preserves 60s skill cooldown");
+
+    Path dir = Files.createTempDirectory("p12-inv4-cd-");
+    Path dbPath = dir.resolve("cd.sqlite");
+    Session session = new Session("p12-inv4-cd-session", null, Stage.GAME);
+    session.characterId(303);
+    session.account("inv4_cd_tester");
+    session.playerSerial(702);
+    try (Database db = new Database(dbPath.toString())) {
+      Signal first = FairPlayReportBridge.checkSkillCast(db, session, 0x5001, 60_000L, 10L);
+      check(first.allowedEvent(), "initial 60s CD skill cast allowed");
+      Signal drain =
+          FairPlayReportBridge.checkSkillCast(db, session, 0x5002, 0L, 1_000_000_000L);
+      check(drain.allowedEvent(), "high-cost cast triggers replenish without error");
+      Signal refill = FairPlayReportBridge.checkSkillCast(db, session, 0x5003, 0L, 10L);
+      check(refill.allowedEvent(), "post-drain cast triggers replenishEnergy");
+      Signal replay = FairPlayReportBridge.checkSkillCast(db, session, 0x5001, 60_000L, 10L);
+      check(
+          replay.kind() == Signal.Kind.COOLDOWN && replay.weight() == 60,
+          "60s CD skill replay after energy replenish still returns COOLDOWN(60)");
+      check(hasCategory(db, Signal.Kind.COOLDOWN), "COOLDOWN recorded after replenish");
+    } finally {
+      FairPlayReportBridge.clear(session);
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(dir);
+    }
+  }
+
+  private static void verifyMpBatchMultiEntryAndMalformedBounds() throws Exception {
+    Path dir = Files.createTempDirectory("p12-inv4-mp-");
+    Path dbPath = dir.resolve("mp.sqlite");
+    String prevEnforce = System.getProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP);
+    Session session = new Session("p12-inv4-mp-session", null, Stage.GAME);
+    session.characterId(304);
+    session.account("inv4_mp_tester");
+    session.playerSerial(703);
+    session.actorStatusValues(Map.of("MaxHp", 1000.0, "MaxMp", 500.0));
+    session.combatPlayerHp(500.0);
+    session.combatPlayerMp(100.0);
+    try (Database db = new Database(dbPath.toString())) {
+      System.setProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP, "true");
+
+      // count=2 with valid entry #1 (+1) and spoofed entry #2 (+9999)
+      byte[] batch2 = mpBatchBody(new int[] {703, 703}, new int[] {1, 9999});
+      P12CombatReports.handle(
+          db, session, new Packet(P12CombatReports.OP_CHANGE_MP_RESULTS, batch2), null, null);
+      check(
+          FairPlayReportBridge.lastSignal(session).kind() == Signal.Kind.RESOURCE,
+          "count=2 second entry +9999 triggers RESOURCE");
+      check(session.combatPlayerMp() == 100.0, "count=2 spoofed batch leaves MP unchanged");
+      check(hasCategory(db, Signal.Kind.RESOURCE), "count=2 RESOURCE recorded");
+
+      // count=3 with anomalous middle entry (+1, +9999, +1)
+      byte[] batch3Bad = mpBatchBody(new int[] {703, 703, 703}, new int[] {1, 9999, 1});
+      P12CombatReports.handle(
+          db, session, new Packet(P12CombatReports.OP_CHANGE_MP_RESULTS, batch3Bad), null, null);
+      check(
+          FairPlayReportBridge.lastSignal(session).kind() == Signal.Kind.RESOURCE,
+          "count=3 middle anomaly triggers RESOURCE");
+      check(session.combatPlayerMp() == 100.0, "count=3 anomalous batch rejected atomically");
+
+      // count=3 all valid entries (+20, +30, +50) -> +100 MP
+      byte[] batch3Ok = mpBatchBody(new int[] {703, 703, 703}, new int[] {20, 30, 50});
+      P12CombatReports.handle(
+          db, session, new Packet(P12CombatReports.OP_CHANGE_MP_RESULTS, batch3Ok), null, null);
+      check(FairPlayReportBridge.lastSignal(session) == Signal.OK, "count=3 valid batch ok");
+      check(session.combatPlayerMp() == 200.0, "count=3 valid batch applies all entries");
+
+      int countBeforeMalformed = P12CombatReports.stateOf(session).mpBatchCount;
+
+      // Malformed count=100000 -> safely rejected without exception or state corruption
+      byte[] hugeCount = new byte[16];
+      put32(hugeCount, 0, 1);
+      put32(hugeCount, 4, 100_000);
+      put32(hugeCount, 8, 703);
+      put32(hugeCount, 12, 9999);
+      P12CombatReports.handle(
+          db, session, new Packet(P12CombatReports.OP_CHANGE_MP_RESULTS, hugeCount), null, null);
+      check(session.combatPlayerMp() == 200.0, "count=100000 malformed batch rejected");
+      check(
+          P12CombatReports.stateOf(session).mpBatchCount == countBeforeMalformed,
+          "count=100000 does not inflate mpBatchCount");
+
+      // Malformed negative/unsigned-max count and truncated count > remaining bytes
+      byte[] negCount = new byte[16];
+      put32(negCount, 0, 1);
+      put32(negCount, 4, -1);
+      P12CombatReports.handle(
+          db, session, new Packet(P12CombatReports.OP_CHANGE_MP_RESULTS, negCount), null, null);
+      byte[] truncated = new byte[16];
+      put32(truncated, 0, 1);
+      put32(truncated, 4, 3);
+      P12CombatReports.handle(
+          db, session, new Packet(P12CombatReports.OP_CHANGE_MP_RESULTS, truncated), null, null);
+      check(session.combatPlayerMp() == 200.0, "negative and truncated batches rejected safely");
+    } finally {
+      P12CombatReports.clearState(session);
+      if (prevEnforce == null) {
+        System.clearProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP);
+      } else {
+        System.setProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP, prevEnforce);
+      }
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(dir);
+    }
+  }
+
+  @SuppressWarnings("unchecked")
+  private static void verifyCombatActionRouterPreCastGate() throws Exception {
+    Path dir = Files.createTempDirectory("p12-inv4-cast-gate-");
+    Path dbPath = dir.resolve("cast.sqlite");
+    String prevEnforce = System.getProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP);
+    Session session = new Session("p12-inv4-cast-gate", null, Stage.GAME);
+    session.characterId(305);
+    session.account("inv4_cast_tester");
+    session.playerSerial(704);
+    session.actorStatusValues(Map.of("MaxHp", 1000.0, "MaxMp", 500.0));
+    session.combatPlayerHp(500.0);
+    session.combatPlayerMp(300.0);
+    try (Database db = new Database(dbPath.toString())) {
+      int skillHash = 0x6001;
+      Signal prime = FairPlayReportBridge.checkSkillCast(db, session, skillHash, 60_000L, 20L);
+      check(prime.allowedEvent(), "primed skill cast allowed");
+
+      System.setProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP, "true");
+      Method buildRoutes = GameHandler.class.getDeclaredMethod("buildRoutes");
+      buildRoutes.setAccessible(true);
+      UnifiedOpcodeDispatcher<GameHandler> routes =
+          (UnifiedOpcodeDispatcher<GameHandler>) buildRoutes.invoke(null);
+      var castTarget = routes.resolve(43422, false, false);
+      check(castTarget != null && "combat.cast".equals(castTarget.name()), "OP_USE_SKILL routes to combat.cast");
+
+      Packet castPacket = new Packet(43422, nativeUseSkillBody(43422, skillHash));
+      // Passing null GameHandler proves pre-gate returns BEFORE touching useSkill or 8730 mana sync.
+      castTarget.action().run(null, session, castPacket);
+      check(
+          FairPlayReportBridge.lastSignal(session).kind() == Signal.Kind.COOLDOWN,
+          "enforced combat.cast pre-gate flags COOLDOWN");
+      check(session.combatPlayerMp() == 300.0, "enforced combat.cast pre-gate does not debit MP");
+    } finally {
+      FairPlayReportBridge.clear(session);
+      if (prevEnforce == null) {
+        System.clearProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP);
+      } else {
+        System.setProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP, prevEnforce);
+      }
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(dir);
+    }
   }
 }

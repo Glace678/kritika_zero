@@ -143,6 +143,10 @@ public final class SkillCast {
     return RegisteredSkillCatalog.cooldownMillis(root, skillHash);
   }
 
+  public static long mpCost(Path root, int skillHash) {
+    return RegisteredSkillCatalog.mpCost(root, skillHash);
+  }
+
   public void bindPractice(Database database, Path root, Session owner) {
     practice = new PracticeResetGate(database, root, owner);
   }

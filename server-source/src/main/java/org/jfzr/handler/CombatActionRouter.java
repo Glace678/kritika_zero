@@ -79,26 +79,28 @@ public final class CombatActionRouter {
     } catch (IllegalArgumentException malformedFrame) {
       return;
     }
-    double mpBefore = clientSession.combatPlayerMp();
+    int skillHash = StageCombatState.readU32Static(payload, 0);
+    GameContext ctx = game == null ? null : game.ctx;
+    long cooldownMs = resolveSkillCooldownMs(ctx, skillHash);
+    long mpCost = resolveSkillMpCost(ctx, skillHash);
+    org.jfzr.fairplay.Signal castSignal =
+        org.jfzr.fairplay.FairPlayReportBridge.checkSkillCast(
+            ctx == null ? null : ctx.database(), clientSession, skillHash, cooldownMs, mpCost);
+    if (!castSignal.allowedEvent() && org.jfzr.fairplay.FairPlayReportBridge.enforceReportsEnabled()) {
+      return;
+    }
     if (clientSession.stageRoom().combat().useSkill(
-        clientSession, payload, game.ctx.nativeLaunches(), game.ctx.skillBlessings(),
-        change -> game.ctx.sendPacket(clientSession, change))) {
-      int skillHash = StageCombatState.readU32Static(payload, 0);
-      double mpAfter = clientSession.combatPlayerMp();
-      long spentMp = mpBefore > 0.0 && mpAfter >= 0.0 && mpBefore >= mpAfter
-          ? Math.round(mpBefore - mpAfter) : 0L;
-      long cooldownMs = resolveSkillCooldownMs(game.ctx, skillHash);
-      org.jfzr.fairplay.FairPlayReportBridge.checkSkillCast(
-          game.ctx.database(), clientSession, skillHash, cooldownMs, spentMp);
-      game.ctx.sendPacket(
+        clientSession, payload, ctx.nativeLaunches(), ctx.skillBlessings(),
+        change -> ctx.sendPacket(clientSession, change))) {
+      ctx.sendPacket(
           clientSession,
           new Packet(
               8730,
               org.jfzr.protocol.StatusBundleCodec.build(
                   clientSession.playerSerial(),
                   java.util.Map.of("Mp", clientSession.combatPlayerMp()))));
-      if (game.ctx.authoredPractice() != null) {
-        clientSession.stageRoom().scheduleAuthoredPractice(game.ctx.authoredPractice());
+      if (ctx.authoredPractice() != null) {
+        clientSession.stageRoom().scheduleAuthoredPractice(ctx.authoredPractice());
       }
     }
   }
@@ -112,6 +114,17 @@ public final class CombatActionRouter {
       return 0L;
     }
     return org.jfzr.combat.SkillCast.cooldownMillis(java.nio.file.Path.of(root), skillHash);
+  }
+
+  static long resolveSkillMpCost(GameContext ctx, int skillHash) {
+    if (ctx == null || ctx.config() == null) {
+      return 0L;
+    }
+    String root = ctx.config().effectiveResourceRoot();
+    if (root == null || root.isBlank()) {
+      return 0L;
+    }
+    return org.jfzr.combat.SkillCast.mpCost(java.nio.file.Path.of(root), skillHash);
   }
 
   static void onStageReward(GameHandler game, Session clientSession, Packet packet) {

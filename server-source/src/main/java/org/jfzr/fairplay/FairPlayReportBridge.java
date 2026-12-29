@@ -172,7 +172,7 @@ public final class FairPlayReportBridge {
         long safeCooldown = Math.max(0L, cooldownMs);
         long safeCost = Math.max(0L, cost);
         if (safeCost > state.combat.energy()) {
-          state.combat = new CombatConsistencyValidator(INITIAL_CAST_ENERGY);
+          state.combat.replenishEnergy(INITIAL_CAST_ENERGY);
         }
         signal = state.combat.cast(skillHash, nowMs, safeCooldown, safeCost);
         state.lastSignal = signal;

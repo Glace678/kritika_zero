@@ -27,6 +27,13 @@ public final class CombatConsistencyValidator {
     return energy;
   }
 
+  public void replenishEnergy(long amount) {
+    if (amount < 0) {
+      throw new IllegalArgumentException("energy");
+    }
+    energy = amount;
+  }
+
   public static double ceiling(
       DamageFormulaEngine engine,
       DamageFormulaEngine.Actor from,

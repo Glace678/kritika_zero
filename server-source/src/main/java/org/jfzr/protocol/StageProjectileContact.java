@@ -374,6 +374,10 @@ final class StageProjectileContact {
     return 0;
   }
 
+  /**
+   * 归口说明：生产 0xA6B8 投射物命中链路已由服务端 {@code DamageFormulaEngine.roll} 权威结算、
+   * 不采信客户端伤害声明；本方法仅作为 {@link StageCombatState#validateClientDamageClaim} 兼容入口保留。
+   */
   static boolean validateClientDamageClaim(
       StageCombatState room,
       Session clientSession,
@@ -408,6 +412,11 @@ final class StageProjectileContact {
     return true;
   }
 
+  /**
+   * 归口说明：生产技能冷却门控已归口至 {@code CombatActionRouter.applySkillAndPublishMana}
+   * （{@code FairPlayReportBridge.checkSkillCast}）与 {@code SkillCast.start}；单次施法可产生多段命中，
+   * 不在投射物命中阶段重复计冷却，本方法仅作为 {@link StageCombatState#verifySkillCooldown} 兼容入口保留。
+   */
   static boolean verifySkillCooldown(
       StageCombatState room, int actorSerial, int skillHash, long nowMs, long cooldownMs) {
     if (!StageCombatState.CHECK_DAMAGE || cooldownMs <= 0L) {
@@ -423,6 +432,11 @@ final class StageProjectileContact {
     return true;
   }
 
+  /**
+   * 归口说明：生产投射物命中距离校验已在 {@link #projectileContactAllowed} 中通过
+   * {@code CombatConsistencyValidator.range}（受 {@code FairPlayReportBridge.enforceReportsEnabled()} 门控）接入；
+   * 本方法仅作为 {@link StageCombatState#verifyHitRange} 无副作用布尔封装保留。
+   */
   static boolean verifyHitRange(
       org.jfzr.physics.Vec origin, org.jfzr.physics.Vec target, double maxRange, long latencyMs) {
     if (!StageCombatState.CHECK_DAMAGE || origin == null || target == null) {
