@@ -15,6 +15,12 @@ import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.jfzr.admin.SqliteWriteBatchEngine;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
@@ -27,12 +33,12 @@ import org.jfzr.session.Session;
 public final class P12KriPetEventRegression {
   private static final int OP_FEED = P12EventSessionService.OP_EVENT_KRIPET_EXP;
   private static final int OP_EVOLVE = P12EventSessionService.OP_EVENT_EVOLVE_KRIPET;
-  private static int assertions;
+  private static final AtomicInteger assertions = new AtomicInteger();
 
   private P12KriPetEventRegression() {}
 
   private static void check(boolean condition, String message) {
-    assertions++;
+    assertions.incrementAndGet();
     if (!condition) {
       throw new AssertionError("P12KriPetEventRegression failed: " + message);
     }
@@ -67,6 +73,16 @@ public final class P12KriPetEventRegression {
     return new PacketWriter().u32(petIndex).u32(cardCount).toByteArray();
   }
 
+  private static byte[] feedBodyWithItem(int petIndex, int cardCount, String itemId) {
+    int codeUnits = itemId.length() + 1;
+    return new PacketWriter()
+        .u32(petIndex)
+        .u32(cardCount)
+        .u16(codeUnits)
+        .fixedUtf16(itemId, codeUnits)
+        .toByteArray();
+  }
+
   private static byte[] evolveBody(int petIndex) {
     return new PacketWriter().u32(petIndex).toByteArray();
   }
@@ -85,26 +101,50 @@ public final class P12KriPetEventRegression {
   }
 
   private static void addExpCards(Database database, int characterId, int count) throws Exception {
+    addItem(database, characterId, P12KriPetEventService.DEFAULT_EXP_CARD_ITEM_ID, count);
+  }
+
+  private static void addItem(Database database, int characterId, String itemId, int count)
+      throws Exception {
     try (Connection connection = database.open();
         PreparedStatement statement =
             connection.prepareStatement(
                 "INSERT INTO character_inventory(character_id, item_id, stack_count, equipped) "
                     + "VALUES (?, ?, ?, 0)")) {
       statement.setInt(1, characterId);
-      statement.setString(2, P12KriPetEventService.DEFAULT_EXP_CARD_ITEM_ID);
+      statement.setString(2, itemId);
       statement.setInt(3, count);
       statement.executeUpdate();
     }
   }
 
   private static int countExpCards(Database database, int characterId) throws Exception {
+    return countItem(database, characterId, P12KriPetEventService.DEFAULT_EXP_CARD_ITEM_ID);
+  }
+
+  private static int countItem(Database database, int characterId, String itemId) throws Exception {
     try (Connection connection = database.open();
         PreparedStatement statement =
             connection.prepareStatement(
                 "SELECT COALESCE(SUM(stack_count), 0) FROM character_inventory "
                     + "WHERE character_id = ? AND item_id = ?")) {
       statement.setInt(1, characterId);
-      statement.setString(2, P12KriPetEventService.DEFAULT_EXP_CARD_ITEM_ID);
+      statement.setString(2, itemId);
+      try (ResultSet rows = statement.executeQuery()) {
+        return rows.next() ? rows.getInt(1) : 0;
+      }
+    }
+  }
+
+  private static int countEventProgressRows(Database database, int characterId, String eventKey)
+      throws Exception {
+    try (Connection connection = database.open();
+        PreparedStatement statement =
+            connection.prepareStatement(
+                "SELECT COUNT(*) FROM p12_event_progress "
+                    + "WHERE character_id = ? AND event_key = ?")) {
+      statement.setInt(1, characterId);
+      statement.setString(2, eventKey);
       try (ResultSet rows = statement.executeQuery()) {
         return rows.next() ? rows.getInt(1) : 0;
       }
@@ -279,7 +319,11 @@ public final class P12KriPetEventRegression {
         }
         boolean feedThrew = false;
         try {
-          dispatchAndDecode(reopened, reloginAlice, OP_FEED, feedBody(2, 1));
+          dispatchAndDecode(
+              reopened,
+              reloginAlice,
+              OP_FEED,
+              feedBodyWithItem(2, 1, P12KriPetEventService.DEFAULT_EXP_CARD_ITEM_ID));
         } catch (IllegalStateException expected) {
           feedThrew = true;
         }
@@ -321,10 +365,154 @@ public final class P12KriPetEventRegression {
                 && pet2AfterEvolveRollback.exp() == 100
                 && pet2AfterEvolveRollback.maxExp() == 100,
             "PetIndex=2 stage transition rolled back on reward write failure");
+        check(
+            countEventProgressRows(reopened, 201, "kripet_evolve_reward:pet_2:stage_1") == 0,
+            "reward row absent after evolve rollback");
       } finally {
         P12WaveRouter.shutdownBatchEngine(reopened);
       }
     }
+  }
+
+  private static void verifyExpCardWhitelistAndLegalVariants(
+      Database database, P12WaveStateDao dao) throws Exception {
+    Session dave = makeSession(203, "KriPetDave");
+    addItem(database, dave.characterId(), "HP_POTION_SMALL", 50);
+    addItem(database, dave.characterId(), "MAT_IRON_ORE", 20);
+    addItem(database, dave.characterId(), "%KRIPET%EXP%CARD%", 10);
+    addItem(database, dave.characterId(), "_KRIPET_EXP_CARD_", 5);
+
+    String[] disallowed = {
+      "HP_POTION_SMALL",
+      "MAT_IRON_ORE",
+      "%KRIPET%EXP%CARD%",
+      "EV_KRIPET_EXP_CARD%",
+      "_KRIPET_EXP_CARD_",
+      "_",
+      "KRIPET_CARD_EXP",
+      "EV_KRIPET_EXP_CARD' OR '1'='1",
+    };
+    for (String badItem : disallowed) {
+      check(!P12KriPetEventService.isAllowedExpCardItemId(badItem), "whitelist rejects " + badItem);
+      Map<String, Object> reply =
+          dispatchAndDecode(database, dave, OP_FEED, feedBodyWithItem(1, 1, badItem));
+      check(
+          asInt(reply, "Result") == P12KriPetEventService.RESULT_INVALID_REQUEST,
+          "non-exp-card rejected: " + badItem);
+    }
+    check(countItem(database, dave.characterId(), "HP_POTION_SMALL") == 50, "potion unchanged");
+    check(countItem(database, dave.characterId(), "MAT_IRON_ORE") == 20, "material unchanged");
+    check(countItem(database, dave.characterId(), "%KRIPET%EXP%CARD%") == 10, "wildcard item kept");
+    check(countItem(database, dave.characterId(), "_KRIPET_EXP_CARD_") == 5, "underscore item kept");
+    GrowthState untouched = P12KriPetEventService.loadGrowthState(dao, dave.characterId(), 1);
+    check(untouched.stage() == 0 && untouched.exp() == 0, "pet growth untouched on rejected items");
+
+    // Legal explicit, whitespace/case variant, empty/blank fallback, and controlled variant
+    addExpCards(database, dave.characterId(), 4);
+    addItem(database, dave.characterId(), "EV_KRIPET_SUPER_EXP_CARD", 1);
+    Map<String, Object> explicit =
+        dispatchAndDecode(
+            database, dave, OP_FEED, feedBodyWithItem(1, 1, "EV_KRIPET_EXP_CARD"));
+    check(asInt(explicit, "Result") == P12KriPetEventService.RESULT_OK, "explicit card succeeds");
+    Map<String, Object> caseTrim =
+        dispatchAndDecode(
+            database, dave, OP_FEED, feedBodyWithItem(1, 1, "  ev_kripet_exp_card  "));
+    check(asInt(caseTrim, "Result") == P12KriPetEventService.RESULT_OK, "trimmed lower succeeds");
+    check(asInt(caseTrim, "ResultExp") == 100, "pet 1 reaches 100 exp via explicit cards");
+    Map<String, Object> evolve = dispatchAndDecode(database, dave, OP_EVOLVE, evolveBody(1));
+    check(asInt(evolve, "Result") == P12KriPetEventService.RESULT_OK, "evolve succeeds after feed");
+    Map<String, Object> emptyFallback =
+        dispatchAndDecode(database, dave, OP_FEED, feedBodyWithItem(1, 1, ""));
+    check(asInt(emptyFallback, "Result") == P12KriPetEventService.RESULT_OK, "empty falls back");
+    Map<String, Object> blankFallback =
+        dispatchAndDecode(database, dave, OP_FEED, feedBodyWithItem(1, 1, "   "));
+    check(asInt(blankFallback, "Result") == P12KriPetEventService.RESULT_OK, "blank falls back");
+    Map<String, Object> superCard =
+        dispatchAndDecode(
+            database, dave, OP_FEED, feedBodyWithItem(1, 1, "EV_KRIPET_SUPER_EXP_CARD"));
+    check(asInt(superCard, "Result") == P12KriPetEventService.RESULT_OK, "variant card succeeds");
+    check(countExpCards(database, dave.characterId()) == 0, "all default exp cards consumed");
+    check(
+        countItem(database, dave.characterId(), "EV_KRIPET_SUPER_EXP_CARD") == 0,
+        "variant exp card consumed");
+    check(countItem(database, dave.characterId(), "HP_POTION_SMALL") == 50, "cheap item untouched");
+  }
+
+  private static List<Integer> runConcurrentOpcode(
+      Database database, int characterId, int opcode, byte[] body, int threads) throws Exception {
+    ExecutorService pool = Executors.newFixedThreadPool(threads);
+    CountDownLatch ready = new CountDownLatch(threads);
+    CountDownLatch start = new CountDownLatch(1);
+    List<Future<Integer>> futures = new ArrayList<>();
+    try {
+      for (int i = 0; i < threads; i++) {
+        int workerId = i;
+        futures.add(
+            pool.submit(
+                () -> {
+                  Session session = makeSession(characterId, "KriPetRace-" + workerId);
+                  ready.countDown();
+                  start.await(5, TimeUnit.SECONDS);
+                  Map<String, Object> reply = dispatchAndDecode(database, session, opcode, body);
+                  return asInt(reply, "Result");
+                }));
+      }
+      check(ready.await(5, TimeUnit.SECONDS), "concurrent workers ready");
+      start.countDown();
+      List<Integer> results = new ArrayList<>(threads);
+      for (Future<Integer> future : futures) {
+        results.add(future.get(10, TimeUnit.SECONDS));
+      }
+      return results;
+    } finally {
+      pool.shutdownNow();
+    }
+  }
+
+  private static void verifyConcurrentLastCardAndRewardDedup(
+      Database database, P12WaveStateDao dao) throws Exception {
+    int charId = 204;
+    int threads = 6;
+    addExpCards(database, charId, 1);
+    byte[] feedLast = feedBodyWithItem(1, 1, P12KriPetEventService.DEFAULT_EXP_CARD_ITEM_ID);
+    List<Integer> feedResults = runConcurrentOpcode(database, charId, OP_FEED, feedLast, threads);
+    AtomicInteger feedOk = new AtomicInteger();
+    AtomicInteger feedLack = new AtomicInteger();
+    for (int code : feedResults) {
+      if (code == P12KriPetEventService.RESULT_OK) {
+        feedOk.incrementAndGet();
+      } else if (code == P12KriPetEventService.RESULT_INSUFFICIENT_EXP_CARD) {
+        feedLack.incrementAndGet();
+      }
+    }
+    check(feedOk.get() == 1, "exactly 1 concurrent feed succeeds for last exp card");
+    check(feedLack.get() == threads - 1, "remaining concurrent feeds rejected for insufficient card");
+    check(countExpCards(database, charId) == 0, "last exp card stock is exactly 0");
+    GrowthState afterRace = P12KriPetEventService.loadGrowthState(dao, charId, 1);
+    check(afterRace.stage() == 0 && afterRace.exp() == 50, "pet exp incremented exactly once");
+
+    // Fill to 100/100 then race OP_EVOLVE across threads to verify milestone reward dedup
+    addExpCards(database, charId, 1);
+    Session filler = makeSession(charId, "KriPetRaceFiller");
+    Map<String, Object> fill = dispatchAndDecode(database, filler, OP_FEED, feedBody(1, 1));
+    check(asInt(fill, "ResultExp") == 100, "race pet reaches 100/100 before concurrent evolve");
+
+    List<Integer> evoResults =
+        runConcurrentOpcode(database, charId, OP_EVOLVE, evolveBody(1), threads);
+    int evoOk = 0;
+    int evoNotFull = 0;
+    for (int code : evoResults) {
+      if (code == P12KriPetEventService.RESULT_OK) {
+        evoOk++;
+      } else if (code == P12KriPetEventService.RESULT_EXP_NOT_FULL) {
+        evoNotFull++;
+      }
+    }
+    check(evoOk == 1, "exactly 1 concurrent evolve succeeds");
+    check(evoNotFull == threads - 1, "remaining concurrent evolves rejected");
+    String rewardKey = "kripet_evolve_reward:pet_1:stage_1";
+    check(dao.loadEventProgress(charId, rewardKey) == 1, "milestone reward value stays 1");
+    check(countEventProgressRows(database, charId, rewardKey) == 1, "single milestone reward row");
   }
 
   public static void main(String[] args) throws Exception {
@@ -341,6 +529,8 @@ public final class P12KriPetEventRegression {
               new P12WaveStateDao(database, P12WaveRouter.batchEngineFor(database));
           verifyFeedIsolationAndCapping(database, dao, alice, bob);
           verifyEvolutionCurveAndMaxStage(database, dao, alice);
+          verifyExpCardWhitelistAndLegalVariants(database, dao);
+          verifyConcurrentLastCardAndRewardDedup(database, dao);
           SqliteWriteBatchEngine engine = P12WaveRouter.batchEngineFor(database);
           check(engine != null && engine.errors() == 0L, "0 WAL errors across normal and reject paths");
         } finally {
@@ -348,7 +538,7 @@ public final class P12KriPetEventRegression {
         }
       }
       verifyReloginAndRollback(dbPath);
-      System.out.println("{\"p12KriPetAssertions\":" + assertions + ",\"status\":\"PASS\"}");
+      System.out.println("{\"p12KriPetAssertions\":" + assertions.get() + ",\"status\":\"PASS\"}");
     } finally {
       Files.deleteIfExists(dbPath);
       Files.deleteIfExists(Path.of(dbPath + "-wal"));
