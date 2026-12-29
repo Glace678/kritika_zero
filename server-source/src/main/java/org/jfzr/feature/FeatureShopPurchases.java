@@ -7,7 +7,6 @@
 package org.jfzr.feature;
 
 import java.nio.charset.StandardCharsets;
-import java.util.List;
 import java.util.UUID;
 import org.jfzr.data.dao.InventoryCapacityDao;
 import org.jfzr.game.GameContext;
@@ -50,13 +49,18 @@ final class FeatureShopPurchases {
       long desired = rd.u32();
       var product = this.db.productByOid(oid);
       var role = this.ctx.characters().findById(characterId);
+      int effectivePrice =
+          product == null
+              ? 0
+              : CashShopCatalogPolicy.effectivePrice(product.price(), product.discountPrice());
       if ((rd.remaining() != 0 && rd.remaining() != 3)
           || product == null
           || role == null
           || !target.isEmpty() && !target.equals(role.name())
           || coupon != 0
           || type != product.productType()
-          || desired != product.price()) {
+          || effectivePrice < 1
+          || desired != effectivePrice) {
         this.sendPurchaseResult(clientSession, 1, type, false);
         return;
       }
@@ -101,34 +105,27 @@ final class FeatureShopPurchases {
           currentProduct == null ? "(\u672a\u547d\u4e2d)" : currentProduct.productId());
     }
 
-    String text =
-        currentProduct != null
-            ? currentProduct.productId()
-            : findProductId(currentBody, this.db.productIds());
-    if (text == null) {
-      text = this.matchMembership(currentBody);
-    }
-
-    if (text == null) {
+    if (currentProduct == null) {
       log.warn(
           "[shop] 0xC30D"
-              + " \u672a\u5339\u914d\u5230\u5546\u54c1/\u4f1a\u5458\u6807\u8bc6\uff08{}B\uff09",
+              + " \u672a\u547d\u4e2d\u6709\u6548\u5546\u54c1 oid\uff08{}B\uff09",
           packet.bodyLength());
       this.sendPurchaseResult(clientSession, 1, 0, false);
-    } else {
-      FeatureService.Result currentResult = this.service.purchase(accountId, characterId, text);
-      log.info(
-          "[shop] 0xC30D \u8d2d\u4e70 product={} \u21d2 {} {}\uff08\u4f59\u989d {}\uff09",
-          new Object[] {
-            text, currentResult.ok(), currentResult.message(), currentResult.cashAfter()
-          });
-      this.sendPurchaseResult(clientSession, currentResult.ok() ? 0 : 1, 0, false);
-      if (currentResult.ok()) {
-        catalog.onRequestCashInfo(clientSession);
-        FeatureDb.Product localProduct = this.db.product(text);
-        if (localProduct != null && "MEMBERSHIP".equalsIgnoreCase(localProduct.category())) {
-          handler.pushMembership(clientSession);
-        }
+      return;
+    }
+    String text = currentProduct.productId();
+    FeatureService.Result currentResult = this.service.purchase(accountId, characterId, text);
+    log.info(
+        "[shop] 0xC30D \u8d2d\u4e70 product={} \u21d2 {} {}\uff08\u4f59\u989d {}\uff09",
+        new Object[] {
+          text, currentResult.ok(), currentResult.message(), currentResult.cashAfter()
+        });
+    this.sendPurchaseResult(clientSession, currentResult.ok() ? 0 : 1, 0, false);
+    if (currentResult.ok()) {
+      catalog.onRequestCashInfo(clientSession);
+      FeatureDb.Product localProduct = this.db.product(text);
+      if (localProduct != null && "MEMBERSHIP".equalsIgnoreCase(localProduct.category())) {
+        handler.pushMembership(clientSession);
       }
     }
   }
@@ -201,35 +198,6 @@ final class FeatureShopPurchases {
     }
   }
 
-  private String matchMembership(byte[] payload) {
-    String text = new String(payload, StandardCharsets.ISO_8859_1);
-    String currentText = new String(payload, StandardCharsets.UTF_16LE);
-    boolean enabled = false;
-
-    for (String localText :
-        new String[] {"MemberShip", "Membership", "MEMBERSHIP", "Cash_Contract_Membership"}) {
-      if (text.contains(localText) || currentText.contains(localText)) {
-        enabled = true;
-        break;
-      }
-    }
-
-    if (!enabled) {
-      return null;
-    } else {
-      String text2 = "JFZR_Membership_30D";
-      if (text.contains("180") || currentText.contains("180")) {
-        text2 = "JFZR_Membership_180D";
-      }
-
-      if (text.contains("365") || currentText.contains("365")) {
-        text2 = "JFZR_Membership_365D";
-      }
-
-      return text2;
-    }
-  }
-
   static String printable(byte[] payload) {
     StringBuilder textBuilder = new StringBuilder();
     StringBuilder currentTextBuilder = new StringBuilder();
@@ -276,11 +244,19 @@ final class FeatureShopPurchases {
 
   void onMembershipPurchase(Session clientSession, Packet packet) {
     byte[] currentBody = packet.body();
-    int number = currentBody.length > 0 ? (currentBody[0] & 255) - 87 : 0;
+    if (currentBody.length < 1) {
+      log.warn("[shop] 0x16C3 \u4f1a\u5458\u8d2d\u4e70\u5305\u4f53\u4e3a\u7a7a\uff0c\u5df2\u62d2\u7edd");
+      return;
+    }
+    int number = (currentBody[0] & 255) - 87;
     String[] parts =
         new String[] {"JFZR_Membership_30D", "JFZR_Membership_180D", "JFZR_Membership_365D"};
     if (number < 0 || number > 2) {
-      number = 0;
+      log.warn(
+          "[shop] 0x16C3 \u975e\u6cd5\u4f1a\u5458\u6863\u4f4d\u5b57\u8282 raw={} body={}\uff0c\u5df2\u62d2\u7edd",
+          currentBody[0] & 255,
+          Hex.toHex(currentBody, 0, Math.min(currentBody.length, 32)));
+      return;
     }
 
     String text = parts[number];
@@ -302,27 +278,6 @@ final class FeatureShopPurchases {
       } else {
         handler.pushMembershipAccount(clientSession);
       }
-    }
-  }
-
-  static String findProductId(byte[] payload, List<String> entries) {
-    if (payload != null && payload.length != 0) {
-      String text = new String(payload, StandardCharsets.ISO_8859_1);
-      String currentText = new String(payload, StandardCharsets.UTF_16LE);
-      String localText = null;
-
-      for (String text2 : entries) {
-        if (text2 != null
-            && text2.length() >= 4
-            && (text.contains(text2) || currentText.contains(text2))
-            && (localText == null || text2.length() > localText.length())) {
-          localText = text2;
-        }
-      }
-
-      return localText;
-    } else {
-      return null;
     }
   }
 }

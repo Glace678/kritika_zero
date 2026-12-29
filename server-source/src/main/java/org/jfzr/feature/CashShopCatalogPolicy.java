@@ -1,0 +1,359 @@
+// 【模块职责】统一校验商城目录准入规则、计算有效价并原子扣减全服限量。
+// 【上游入口与下游输出】供 CashShopStore、FeatureLedger 与 FeatureShopPurchases 复用，读写 cash_product、account_vip 与 cash_purchase_log。
+// 【线程模型与不变量】所有 SQL 在调用方传入的事务连接内执行；非空时段或档期解析失败一律拒绝（fail-closed）。
+// 【安全修改指南（供人类与轻量 AI 阅读）】改动策略字段后需同时验证单机与原版双路径、会员限购及全服限量回滚。
+
+package org.jfzr.feature;
+
+import java.sql.Connection;
+import java.sql.SQLException;
+import java.time.DayOfWeek;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeParseException;
+import java.util.EnumSet;
+import java.util.Locale;
+
+final class CashShopCatalogPolicy {
+  private static final DateTimeFormatter DATE_TIME_SEC =
+      DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+  private static final DateTimeFormatter DATE_TIME_MIN =
+      DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm");
+  private static final DateTimeFormatter ISO_TIME_SEC = DateTimeFormatter.ofPattern("H:mm:ss");
+  private static final DateTimeFormatter ISO_TIME_MIN = DateTimeFormatter.ofPattern("H:mm");
+
+  private CashShopCatalogPolicy() {}
+
+  record Offer(
+      long itemRowId,
+      String itemId,
+      boolean membership,
+      int units,
+      int pricePoint,
+      int discountPrice,
+      int effectivePrice,
+      int onShelf,
+      int purchaseLimit,
+      int accountMaxQuantity,
+      int usableClass,
+      int productType,
+      int isCashUsable,
+      int purchaseInterval,
+      String salePeriodStart,
+      String salePeriodEnd,
+      int limitProductCount,
+      int soldCount,
+      String limitWeek,
+      String limitTime,
+      int isBuyableVip,
+      String memo,
+      boolean allowBound) {}
+
+  static int effectivePrice(int pricePoint, int discountPrice) {
+    if (discountPrice > 0 && discountPrice <= pricePoint) {
+      return discountPrice;
+    }
+    return pricePoint;
+  }
+
+  static Offer loadOffer(FeatureDb owner, Connection connection, String productId)
+      throws SQLException {
+    String soloColumn = owner.soloEnabled() ? "solo_offer" : "0 AS solo_offer";
+    String sql =
+        "SELECT item_row_id,item_id,category,item_count,price_point,discount_price,on_shelf,"
+            + "purchase_limit,account_max_quantity,usable_class,product_type,is_cash_usable,"
+            + "purchase_interval,sale_period_start,sale_period_end,limit_product_count,sold_count,"
+            + "limit_week,limit_time,is_buyable_vip,memo,"
+            + soloColumn
+            + " FROM "
+            + owner.catalog()
+            + " WHERE product_id=?";
+    try (var statement = connection.prepareStatement(sql)) {
+      statement.setString(1, productId);
+      try (var rows = statement.executeQuery()) {
+        if (!rows.next()) {
+          return null;
+        }
+        int pricePoint = rows.getInt("price_point");
+        int discountPrice = rows.getInt("discount_price");
+        return new Offer(
+            rows.getLong("item_row_id"),
+            rows.getString("item_id"),
+            "MEMBERSHIP".equalsIgnoreCase(rows.getString("category")),
+            rows.getInt("item_count"),
+            pricePoint,
+            discountPrice,
+            effectivePrice(pricePoint, discountPrice),
+            rows.getInt("on_shelf"),
+            rows.getInt("purchase_limit"),
+            rows.getInt("account_max_quantity"),
+            rows.getInt("usable_class"),
+            rows.getInt("product_type"),
+            rows.getInt("is_cash_usable"),
+            rows.getInt("purchase_interval"),
+            rows.getString("sale_period_start"),
+            rows.getString("sale_period_end"),
+            rows.getInt("limit_product_count"),
+            rows.getInt("sold_count"),
+            rows.getString("limit_week"),
+            rows.getString("limit_time"),
+            rows.getInt("is_buyable_vip"),
+            rows.getString("memo"),
+            rows.getInt("solo_offer") == 1);
+      }
+    }
+  }
+
+  static boolean isOfferAvailable(
+      Connection connection, Offer offer, long accountId, int roleClass, LocalDateTime now)
+      throws SQLException {
+    if (offer == null || offer.onShelf() != 1 || offer.isCashUsable() != 1) {
+      return false;
+    }
+    if (!offer.membership() && !isValidItemOffer(offer)) {
+      return false;
+    }
+    if (offer.usableClass() != 0 && offer.usableClass() != roleClass) {
+      return false;
+    }
+    if (offer.purchaseInterval() != 0) {
+      return false;
+    }
+    if (!withinSalePeriod(offer.salePeriodStart(), offer.salePeriodEnd(), now)) {
+      return false;
+    }
+    if (!withinLimitWeek(offer.limitWeek(), now.getDayOfWeek())) {
+      return false;
+    }
+    if (!withinLimitTime(offer.limitTime(), now.toLocalTime())) {
+      return false;
+    }
+    return offer.isBuyableVip() == 0 || hasActiveVip(connection, accountId, now);
+  }
+
+  private static boolean isValidItemOffer(Offer offer) {
+    return offer.productType() == 1
+        && offer.itemRowId() > 0
+        && offer.units() >= 1
+        && offer.units() <= 9999;
+  }
+
+  static boolean withinPurchaseLimits(
+      Connection connection,
+      long accountId,
+      long characterId,
+      String productId,
+      int roleLimit,
+      int accountLimit)
+      throws SQLException {
+    if (roleLimit <= 0 && accountLimit <= 0) {
+      return true;
+    }
+    String sql =
+        "SELECT (SELECT COUNT(*) FROM cash_purchase_log WHERE character_id=? AND product_id=?"
+            + " AND result='OK') AS role_count,(SELECT COUNT(*) FROM cash_purchase_log WHERE"
+            + " account_id=? AND product_id=? AND result='OK') AS account_count";
+    try (var statement = connection.prepareStatement(sql)) {
+      statement.setLong(1, characterId);
+      statement.setString(2, productId);
+      statement.setLong(3, accountId);
+      statement.setString(4, productId);
+      try (var rows = statement.executeQuery()) {
+        if (!rows.next()) {
+          return false;
+        }
+        if (roleLimit > 0 && rows.getInt("role_count") >= roleLimit) {
+          return false;
+        }
+        return accountLimit <= 0 || rows.getInt("account_count") < accountLimit;
+      }
+    }
+  }
+
+  static boolean reserveGlobalStock(Connection connection, String productId) throws SQLException {
+    String sql =
+        "UPDATE cash_product SET sold_count = COALESCE(sold_count, 0) + 1"
+            + " WHERE product_id = ?"
+            + " AND (COALESCE(limit_product_count, 0) <= 0"
+            + " OR COALESCE(sold_count, 0) < limit_product_count)";
+    try (var statement = connection.prepareStatement(sql)) {
+      statement.setString(1, productId);
+      return statement.executeUpdate() == 1;
+    }
+  }
+
+  private static boolean hasActiveVip(
+      Connection connection, long accountId, LocalDateTime now) throws SQLException {
+    String sql =
+        "SELECT vip_step, membership_expire, noble_ticket_expire"
+            + " FROM account_vip WHERE account_id = ?";
+    try (var statement = connection.prepareStatement(sql)) {
+      statement.setLong(1, accountId);
+      try (var rows = statement.executeQuery()) {
+        if (!rows.next()) {
+          return false;
+        }
+        if (rows.getInt("vip_step") > 1) {
+          return true;
+        }
+        return isUnexpired(rows.getString("membership_expire"), now)
+            || isUnexpired(rows.getString("noble_ticket_expire"), now);
+      }
+    }
+  }
+
+  private static boolean isUnexpired(String raw, LocalDateTime now) {
+    if (raw == null || raw.isBlank()) {
+      return false;
+    }
+    try {
+      LocalDateTime expiry = FeaturePackets.parseExpire(raw);
+      return expiry != null && expiry.isAfter(now);
+    } catch (DateTimeParseException invalidExpiry) {
+      return false;
+    }
+  }
+
+  static boolean withinSalePeriod(String startRaw, String endRaw, LocalDateTime now) {
+    if (startRaw != null && !startRaw.isBlank()) {
+      LocalDateTime start = parseBoundaryTime(startRaw, false);
+      if (start == null || now.isBefore(start)) {
+        return false;
+      }
+    }
+    if (endRaw != null && !endRaw.isBlank()) {
+      LocalDateTime end = parseBoundaryTime(endRaw, true);
+      if (end == null || now.isAfter(end)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private static LocalDateTime parseBoundaryTime(String raw, boolean endOfDay) {
+    String value = raw.trim();
+    try {
+      if (value.length() == 10) {
+        LocalDate date = LocalDate.parse(value);
+        return endOfDay ? date.atTime(23, 59, 59) : date.atStartOfDay();
+      }
+      if (value.indexOf('T') >= 0) {
+        return LocalDateTime.parse(value);
+      }
+      if (value.length() == 16) {
+        return LocalDateTime.parse(value, DATE_TIME_MIN);
+      }
+      return LocalDateTime.parse(value, DATE_TIME_SEC);
+    } catch (DateTimeParseException invalid) {
+      return null;
+    }
+  }
+
+  static boolean withinLimitWeek(String raw, DayOfWeek currentDay) {
+    if (raw == null || raw.isBlank()) {
+      return true;
+    }
+    EnumSet<DayOfWeek> allowed = EnumSet.noneOf(DayOfWeek.class);
+    String[] tokens = raw.trim().split("[,;|/\\s]+");
+    for (String token : tokens) {
+      if (token.isEmpty() || !addDayToken(allowed, token)) {
+        return false;
+      }
+    }
+    return !allowed.isEmpty() && allowed.contains(currentDay);
+  }
+
+  private static boolean addDayToken(EnumSet<DayOfWeek> target, String token) {
+    int dash = token.indexOf('-');
+    if (dash < 0) {
+      DayOfWeek day = parseDayOfWeek(token);
+      if (day == null) {
+        return false;
+      }
+      target.add(day);
+      return true;
+    }
+    DayOfWeek start = parseDayOfWeek(token.substring(0, dash));
+    DayOfWeek end = parseDayOfWeek(token.substring(dash + 1));
+    if (start == null || end == null) {
+      return false;
+    }
+    DayOfWeek cursor = start;
+    target.add(cursor);
+    while (cursor != end) {
+      cursor = cursor.plus(1);
+      target.add(cursor);
+    }
+    return true;
+  }
+
+  private static DayOfWeek parseDayOfWeek(String raw) {
+    return switch (raw.trim().toUpperCase(Locale.ROOT)) {
+      case "1", "MON", "MONDAY" -> DayOfWeek.MONDAY;
+      case "2", "TUE", "TUES", "TUESDAY" -> DayOfWeek.TUESDAY;
+      case "3", "WED", "WEDNESDAY" -> DayOfWeek.WEDNESDAY;
+      case "4", "THU", "THUR", "THURS", "THURSDAY" -> DayOfWeek.THURSDAY;
+      case "5", "FRI", "FRIDAY" -> DayOfWeek.FRIDAY;
+      case "6", "SAT", "SATURDAY" -> DayOfWeek.SATURDAY;
+      case "0", "7", "SUN", "SUNDAY" -> DayOfWeek.SUNDAY;
+      default -> null;
+    };
+  }
+
+  static boolean withinLimitTime(String raw, LocalTime currentTime) {
+    if (raw == null || raw.isBlank()) {
+      return true;
+    }
+    String[] windows = raw.trim().split("[,;]+");
+    boolean matched = false;
+    for (String window : windows) {
+      String trimmed = window.trim();
+      if (trimmed.isEmpty()) {
+        return false;
+      }
+      Boolean hit = matchesTimeWindow(trimmed, currentTime);
+      if (hit == null) {
+        return false;
+      }
+      if (hit) {
+        matched = true;
+      }
+    }
+    return matched;
+  }
+
+  private static Boolean matchesTimeWindow(String window, LocalTime currentTime) {
+    int sep = window.indexOf('-');
+    if (sep < 0) {
+      sep = window.indexOf('~');
+    }
+    if (sep <= 0 || sep >= window.length() - 1) {
+      return null;
+    }
+    LocalTime start = parseClockTime(window.substring(0, sep));
+    LocalTime end = parseClockTime(window.substring(sep + 1));
+    if (start == null || end == null) {
+      return null;
+    }
+    if (!start.isAfter(end)) {
+      return !currentTime.isBefore(start) && !currentTime.isAfter(end);
+    }
+    return !currentTime.isBefore(start) || !currentTime.isAfter(end);
+  }
+
+  private static LocalTime parseClockTime(String raw) {
+    String value = raw.trim();
+    if ("24:00".equals(value) || "24:00:00".equals(value)) {
+      return LocalTime.MAX;
+    }
+    try {
+      return value.chars().filter(ch -> ch == ':').count() == 2
+          ? LocalTime.parse(value, ISO_TIME_SEC)
+          : LocalTime.parse(value, ISO_TIME_MIN);
+    } catch (DateTimeParseException invalid) {
+      return null;
+    }
+  }
+}

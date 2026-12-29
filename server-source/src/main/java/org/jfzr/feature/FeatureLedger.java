@@ -65,36 +65,25 @@ final class FeatureLedger {
     }
   }
 
-  private record Item(
-      long row, String item, boolean member, int price, int shelf, int limit, String memo) {}
-
-  private static Item item(Connection connection, FeatureDb db, String id) throws SQLException {
-    String sql =
-        "SELECT item_row_id,item_id,category,price_point,on_shelf,purchase_limit,memo FROM "
-            + db.catalog()
-            + " WHERE product_id=?";
-    try (var statement = query(connection, sql, id);
+  private static Integer loadRoleClass(Connection connection, long account, long role)
+      throws SQLException {
+    try (var statement =
+            query(
+                connection,
+                "SELECT class_id FROM game_character WHERE id=? AND account_id=?",
+                role,
+                account);
         var rows = statement.executeQuery()) {
-      return rows.next()
-          ? new Item(
-              rows.getLong(1),
-              rows.getString(2),
-              "MEMBERSHIP".equalsIgnoreCase(rows.getString(3)),
-              rows.getInt(4),
-              rows.getInt(5),
-              rows.getInt(6),
-              rows.getString(7))
-          : null;
+      return rows.next() ? rows.getInt(1) : null;
     }
   }
 
-  private static FeatureService.Result checkPurchaseStorage(
-      Connection connection, FeatureDb db, long role, String id, Item item, int cash)
+  private static FeatureService.Result checkStorageCapacity(
+      Connection connection, FeatureDb db, long role, CashShopCatalogPolicy.Offer offer, int cash)
       throws SQLException {
-    if (item.row < 1 || db.soloEnabled()) {
+    if (offer.itemRowId() < 1 || db.soloEnabled()) {
       return new FeatureService.Result(false, "UNAVAILABLE", "商品不可用", cash);
     }
-
     if (value(
             connection,
             "SELECT COUNT(*) FROM character_cash_storage WHERE character_id=? AND status='STORED'",
@@ -102,91 +91,119 @@ final class FeatureLedger {
         >= FeatureConfig.STORAGE_CAP) {
       return new FeatureService.Result(false, "STORAGE_FULL", "保存箱已满", cash);
     }
+    return null;
+  }
 
-    if (item.limit > 0
-        && value(
-                connection,
-                "SELECT COUNT(*) FROM cash_purchase_log WHERE character_id=? AND product_id=?"
-                    + " AND result='OK'",
-                role,
-                id)
-            >= item.limit) {
+  private static FeatureService.Result checkLimitsAndStock(
+      Connection connection,
+      long account,
+      long role,
+      String id,
+      CashShopCatalogPolicy.Offer offer,
+      int cash)
+      throws SQLException {
+    if (!CashShopCatalogPolicy.withinPurchaseLimits(
+            connection, account, role, id, offer.purchaseLimit(), offer.accountMaxQuantity())
+        || !CashShopCatalogPolicy.reserveGlobalStock(connection, id)) {
       return new FeatureService.Result(false, "LIMIT", "已达限购", cash);
     }
     return null;
   }
 
   private static void deliverPurchasedProduct(
-      Connection connection, FeatureDb db, long account, long role, String id, Item item)
+      Connection connection,
+      FeatureDb db,
+      long account,
+      long role,
+      String id,
+      CashShopCatalogPolicy.Offer offer)
       throws SQLException {
-    if (item.member) {
-      extend(connection, account, FeatureService.parseDays(item.memo), DailyGrants.now());
+    if (offer.membership()) {
+      extend(connection, account, FeatureService.parseDays(offer.memo()), DailyGrants.now());
     } else {
       int slot = db.nextSlotIndex(connection, role, "PURCHASE");
+      int units = offer.units();
       write(
           connection,
           "INSERT INTO"
               + " character_cash_storage(character_id,item_row_id,item_id,product_id,"
               + "status,tab,slot_index,stack_count)"
-              + " VALUES(?,?,?,?,'STORED','PURCHASE',?,1)",
-          role, item.row, item.item, id, slot);
+              + " VALUES(?,?,?,?,'STORED','PURCHASE',?,?)",
+          role, offer.itemRowId(), offer.itemId(), id, slot, units);
       String saved = """
           SELECT 1 FROM character_cash_storage WHERE rowid=last_insert_rowid()
           AND character_id=? AND item_row_id=? AND item_id IS ? AND product_id=?
-          AND status='STORED' AND tab='PURCHASE' AND slot_index=? AND stack_count=1
+          AND status='STORED' AND tab='PURCHASE' AND slot_index=? AND stack_count=?
           """;
-      requireSaved(connection, saved, role, item.row, item.item, id, slot);
+      requireSaved(connection, saved, role, offer.itemRowId(), offer.itemId(), id, slot, units);
     }
+  }
+
+  private static FeatureService.Result validatePurchase(
+      Connection connection,
+      FeatureDb db,
+      long account,
+      long role,
+      String id,
+      CashShopCatalogPolicy.Offer offer,
+      int cash)
+      throws SQLException {
+    if (offer == null) {
+      return new FeatureService.Result(false, "NO_PRODUCT", "商品不存在", cash);
+    }
+    if (offer.onShelf() != 1) {
+      return new FeatureService.Result(false, "OFF_SHELF", "商品已下架", cash);
+    }
+    int roleClass = 0;
+    if (!offer.membership() || role > 0) {
+      Integer foundClass = loadRoleClass(connection, account, role);
+      if (foundClass == null) {
+        return new FeatureService.Result(false, "UNAVAILABLE", "角色不可用", cash);
+      }
+      roleClass = foundClass;
+    }
+    if (!CashShopCatalogPolicy.isOfferAvailable(
+        connection, offer, account, roleClass, DailyGrants.now())) {
+      return new FeatureService.Result(false, "UNAVAILABLE", "商品不可用", cash);
+    }
+    int price = offer.effectivePrice();
+    if (price < 1 || cash < price) {
+      return new FeatureService.Result(false, "NO_CASH", "点券不足", cash);
+    }
+    if (!offer.membership()) {
+      var storageFailure = checkStorageCapacity(connection, db, role, offer, cash);
+      if (storageFailure != null) {
+        return storageFailure;
+      }
+    }
+    return checkLimitsAndStock(connection, account, role, id, offer, cash);
   }
 
   static FeatureService.Result purchase(FeatureDb db, long account, long role, String id) {
     try (var connection = db.database().open();
         var tx = new WriteTxn(connection)) {
       int cash = value(connection, "SELECT cash_point FROM account WHERE id=?", account);
-      Item item = item(connection, db, id);
-      if (item == null) {
-        return new FeatureService.Result(false, "NO_PRODUCT", "商品不存在", cash);
+      var offer = CashShopCatalogPolicy.loadOffer(db, connection, id);
+      var failure = validatePurchase(connection, db, account, role, id, offer, cash);
+      if (failure != null) {
+        return failure;
       }
-
-      if (item.shelf != 1) {
-        return new FeatureService.Result(false, "OFF_SHELF", "商品已下架", cash);
-      }
-
-      if (item.price < 1 || cash < item.price) {
-        return new FeatureService.Result(false, "NO_CASH", "点券不足", cash);
-      }
-
-      if ((!item.member || role > 0)
-          && value(
-                  connection,
-                  "SELECT COUNT(*) FROM game_character WHERE id=? AND account_id=?",
-                  role,
-                  account)
-              != 1) {
-        return new FeatureService.Result(false, "UNAVAILABLE", "角色不可用", cash);
-      }
-
-      if (!item.member) {
-        var storageFailure = checkPurchaseStorage(connection, db, role, id, item, cash);
-        if (storageFailure != null) {
-          return storageFailure;
-        }
-      }
-      int cashAfter = cash - item.price;
+      int price = offer.effectivePrice();
+      int cashAfter = cash - price;
       write(
           connection,
           "UPDATE account SET cash_point=cash_point-? WHERE id=? AND cash_point>=?",
-          item.price, account, item.price);
-      deliverPurchasedProduct(connection, db, account, role, id, item);
-      recordPurchase(connection, account, role, id, item.price, cashAfter);
+          price, account, price);
+      deliverPurchasedProduct(connection, db, account, role, id, offer);
+      recordPurchase(connection, account, role, id, price, cashAfter);
       requireSaved(connection, "SELECT 1 FROM account WHERE id=? AND cash_point=?",
           account, cashAfter);
       tx.commit();
-      return new FeatureService.Result(
-          true,
-          "OK",
-          item.member ? "会员续费 " + FeatureService.parseDays(item.memo) + " 天" : "购买成功",
-          cashAfter);
+      String message =
+          offer.membership()
+              ? "会员续费 " + FeatureService.parseDays(offer.memo()) + " 天"
+              : "购买成功";
+      return new FeatureService.Result(true, "OK", message, cashAfter);
     } catch (SQLException ex) {
       throw new IllegalStateException("Local checkout rolled back", ex);
     }

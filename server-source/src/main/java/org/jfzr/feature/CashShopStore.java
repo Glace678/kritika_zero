@@ -34,127 +34,45 @@ final class CashShopStore {
     return new PurchaseOwner(cash, cls, bound, level);
   }
 
-  record PurchaseOffer(
-      long row,
-      String item,
-      int units,
-      int price,
-      int limit,
-      int accountLimit,
-      boolean allowBound) {}
-
-  static PurchaseOffer loadPurchaseOffer(FeatureDb owner, Connection connection, String id, int cls)
+  private static boolean storageFull(Connection connection, long character, int level)
       throws java.sql.SQLException {
-    long row;
-    String item;
-    int units, price, limit, accountLimit;
-    boolean allowBound;
-    try (var statement =
+    try (var findStored =
         connection.prepareStatement(
-            "SELECT"
-                + " item_row_id,item_id,item_count,price_point,purchase_limit,"
-                + "account_max_quantity,usable_class,product_type,is_cash_usable,on_shelf,"
-                + "purchase_interval,sale_period_start,sale_period_end,solo_offer"
-                + " FROM "
-                + owner.catalog()
-                + " WHERE product_id=?")) {
-      statement.setString(1, id);
-      try (var currentRows = statement.executeQuery()) {
-        if (!currentRows.next()
-            || currentRows.getInt("on_shelf") != 1
-            || currentRows.getInt("is_cash_usable") != 1
-            || currentRows.getInt("product_type") != 1
-            || currentRows.getInt("usable_class") != 0 && currentRows.getInt("usable_class") != cls
-            || currentRows.getInt("purchase_interval") != 0
-            || currentRows.getString("sale_period_start") != null
-                && !currentRows.getString("sale_period_start").isBlank()
-            || currentRows.getString("sale_period_end") != null
-                && !currentRows.getString("sale_period_end").isBlank()) {
-          return null;
-        }
-        row = currentRows.getLong("item_row_id");
-        item = currentRows.getString("item_id");
-        units = currentRows.getInt("item_count");
-        price = currentRows.getInt("price_point");
-        limit = currentRows.getInt("purchase_limit");
-        accountLimit = currentRows.getInt("account_max_quantity");
-        allowBound = currentRows.getInt("solo_offer") == 1;
+            "SELECT COUNT(*) FROM character_cash_storage WHERE character_id=? AND status='STORED'")) {
+      findStored.setLong(1, character);
+      try (var rows = findStored.executeQuery()) {
+        rows.next();
+        int cap = org.jfzr.balance.SoloCatalogPolicy.storage(FeatureConfig.STORAGE_CAP, level);
+        return rows.getInt(1) >= cap;
       }
     }
-    return new PurchaseOffer(row, item, units, price, limit, accountLimit, allowBound);
   }
 
-  static boolean withinPurchaseLimits(
+  private static void deliverAndDebit(
       Connection connection,
+      long account,
       long character,
       String id,
-      long account,
-      int level,
-      int limit,
-      int accountLimit)
+      CashShopCatalogPolicy.Offer offer,
+      int price,
+      int cashCost,
+      int boundCost,
+      int cashAfter)
       throws java.sql.SQLException {
-    try (var findCharacterCashStorage =
-        connection.prepareStatement(
-            "SELECT (SELECT COUNT(*) FROM character_cash_storage WHERE character_id=? AND"
-                + " status='STORED') AS stored_count,(SELECT COUNT(*) FROM cash_purchase_log WHERE character_id=?"
-                + " AND product_id=? AND result='OK') AS role_count,(SELECT COUNT(*) FROM cash_purchase_log WHERE"
-                + " account_id=? AND product_id=? AND result='OK') AS account_count")) {
-      findCharacterCashStorage.setLong(1, character);
-      findCharacterCashStorage.setLong(2, character);
-      findCharacterCashStorage.setString(3, id);
-      findCharacterCashStorage.setLong(4, account);
-      findCharacterCashStorage.setString(5, id);
-      try (var localRows = findCharacterCashStorage.executeQuery()) {
-        localRows.next();
-        if (localRows.getInt("stored_count")
-                >= org.jfzr.balance.SoloCatalogPolicy.storage(FeatureConfig.STORAGE_CAP, level)
-            || limit > 0 && localRows.getInt("role_count") >= limit
-            || accountLimit > 0 && localRows.getInt("account_count") >= accountLimit) {
-          return false;
-        }
-      }
-    }
-    return true;
-  }
-
-  static FeatureService.Result performSoloPurchase(
-      FeatureDb owner, Connection connection, long account, long character, String id)
-      throws Exception {
-    var buyer = loadPurchaseOwner(connection, account, character);
-    int cash = buyer.cash(), cls = buyer.roleClass(), bound = buyer.bound(), level = buyer.level();
-    var offer = loadPurchaseOffer(owner, connection, id, cls);
-    if (offer == null) {
-      return new FeatureService.Result(false, "UNAVAILABLE", "此商品不适用于当前角色或活动。", cash);
-    }
-    long row = offer.row();
-    String item = offer.item();
-    int units = offer.units(),
-        price = offer.price(),
-        limit = offer.limit(),
-        accountLimit = offer.accountLimit();
-    boolean allowBound = offer.allowBound();
-    int boundCost = allowBound ? Math.min(Math.max(0, bound), price) : 0;
-    int cashCost = price - boundCost;
-    if (price < 1 || units < 1 || units > 9999 || row <= 0 || cash < cashCost) {
-      return new FeatureService.Result(false, "NO_CASH", "点券不足或商品配置无效。", cash);
-    }
-    if (!withinPurchaseLimits(connection, character, id, account, level, limit, accountLimit)) {
-      return new FeatureService.Result(false, "LIMIT", "保存箱已满或超出购买限额。", cash);
-    }
     int slot = InventoryStorageStore.nextSlotIndex(connection, character, "PURCHASE");
-    try (var insertCharacterCashStorage =
+    try (var insertStorage =
         connection.prepareStatement(
             "INSERT INTO"
                 + " character_cash_storage(character_id,item_row_id,item_id,product_id,"
                 + "status,tab,slot_index,stack_count)"
                 + " VALUES(?,?,?,?,'STORED','PURCHASE',?,?)")) {
-      insertCharacterCashStorage.setLong(1, character);
-      insertCharacterCashStorage.setLong(2, row);
-      insertCharacterCashStorage.setString(3, item);
-      insertCharacterCashStorage.setString(4, id);
-      insertCharacterCashStorage.setInt(5, slot);
-      insertCharacterCashStorage.setInt(6, units);
-      insertCharacterCashStorage.executeUpdate();
+      insertStorage.setLong(1, character);
+      insertStorage.setLong(2, offer.itemRowId());
+      insertStorage.setString(3, offer.itemId());
+      insertStorage.setString(4, id);
+      insertStorage.setInt(5, slot);
+      insertStorage.setInt(6, offer.units());
+      insertStorage.executeUpdate();
     }
     try (var updateAccount =
         connection.prepareStatement(
@@ -169,19 +87,45 @@ final class CashShopStore {
         throw new IllegalStateException("Wallet changed while checking out");
       }
     }
-    try (var insertCashPurchaseLog =
+    try (var insertLog =
         connection.prepareStatement(
             "INSERT INTO"
                 + " cash_purchase_log(account_id,character_id,product_id,price_point,cash_point_after,result)"
                 + " VALUES(?,?,?,?,?,'OK')")) {
-      insertCashPurchaseLog.setLong(1, account);
-      insertCashPurchaseLog.setLong(2, character);
-      insertCashPurchaseLog.setString(3, id);
-      insertCashPurchaseLog.setInt(4, price);
-      insertCashPurchaseLog.setInt(5, cash - cashCost);
-      insertCashPurchaseLog.executeUpdate();
+      insertLog.setLong(1, account);
+      insertLog.setLong(2, character);
+      insertLog.setString(3, id);
+      insertLog.setInt(4, price);
+      insertLog.setInt(5, cashAfter);
+      insertLog.executeUpdate();
     }
-    return new FeatureService.Result(true, "OK", "购买成功", cash - cashCost);
+  }
+
+  static FeatureService.Result performSoloPurchase(
+      FeatureDb owner, Connection connection, long account, long character, String id)
+      throws Exception {
+    var buyer = loadPurchaseOwner(connection, account, character);
+    int cash = buyer.cash();
+    var offer = CashShopCatalogPolicy.loadOffer(owner, connection, id);
+    if (!CashShopCatalogPolicy.isOfferAvailable(
+        connection, offer, account, buyer.roleClass(), DailyGrants.now())) {
+      return new FeatureService.Result(false, "UNAVAILABLE", "此商品不适用于当前角色或活动。", cash);
+    }
+    int price = offer.effectivePrice();
+    int boundCost = offer.allowBound() ? Math.min(Math.max(0, buyer.bound()), price) : 0;
+    int cashCost = price - boundCost;
+    if (price < 1 || cash < cashCost) {
+      return new FeatureService.Result(false, "NO_CASH", "点券不足或商品配置无效。", cash);
+    }
+    if (storageFull(connection, character, buyer.level())
+        || !CashShopCatalogPolicy.withinPurchaseLimits(
+            connection, account, character, id, offer.purchaseLimit(), offer.accountMaxQuantity())
+        || !CashShopCatalogPolicy.reserveGlobalStock(connection, id)) {
+      return new FeatureService.Result(false, "LIMIT", "保存箱已满或超出购买限额。", cash);
+    }
+    int cashAfter = cash - cashCost;
+    deliverAndDebit(connection, account, character, id, offer, price, cashCost, boundCost, cashAfter);
+    return new FeatureService.Result(true, "OK", "购买成功", cashAfter);
   }
 
   static FeatureService.Result soloPurchase(

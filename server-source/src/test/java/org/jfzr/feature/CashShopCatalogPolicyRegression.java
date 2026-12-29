@@ -1,0 +1,421 @@
+// 【模块职责】在隔离合成 SQLite 中端到端回归点券商城单机与原版双路径策略、限量、发货及协议边界。
+// 【上游入口与下游输出】接收尚不存在的临时目录参数，构造独立单机与原版库，验证 FeatureService 与 FeatureHandler。
+// 【线程模型与不变量】所有账号、角色与商品均在临时库内合成，不接触真实存档或网络连接。
+// 【安全修改指南（供人类与轻量 AI 阅读）】每次新增策略门禁后同步扩充双模式用例，确保返回码与扣款一致。
+
+package org.jfzr.feature;
+
+import io.netty.buffer.ByteBuf;
+import io.netty.channel.embedded.EmbeddedChannel;
+import io.netty.util.ReferenceCountUtil;
+import java.io.ByteArrayOutputStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.Statement;
+import java.time.DayOfWeek;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Properties;
+import org.jfzr.balance.SoloBalance;
+import org.jfzr.config.ServerConfig;
+import org.jfzr.data.Database;
+import org.jfzr.game.GameContext;
+import org.jfzr.protocol.Packet;
+import org.jfzr.session.Session;
+import org.jfzr.session.Stage;
+
+public final class CashShopCatalogPolicyRegression {
+  private static final DateTimeFormatter TS = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+  private static final DateTimeFormatter HM = DateTimeFormatter.ofPattern("HH:mm");
+
+  private static void require(boolean condition, String label) {
+    if (!condition) {
+      throw new AssertionError("FAILED: " + label);
+    }
+  }
+
+  private static void seedTestActor(Connection connection) throws Exception {
+    try (Statement sql = connection.createStatement()) {
+      sql.execute(
+          "INSERT INTO account(id,login,password_hash,cash_point,bound_cash_point)"
+              + " VALUES(1,'shop_tester','',10000,0)");
+      sql.execute(
+          "INSERT INTO game_character(id,account_id,slot_index,name,class_id,level)"
+              + " VALUES(7,1,0,'TesterRole',1,40)");
+    }
+  }
+
+  private static void insertProduct(
+      Connection connection,
+      String productId,
+      long oid,
+      String category,
+      int itemCount,
+      int pricePoint,
+      int discountPrice,
+      int usableClass,
+      int productType,
+      int accountMax,
+      int limitCount,
+      String saleStart,
+      String saleEnd,
+      String limitWeek,
+      String limitTime,
+      int buyableVip,
+      String memo)
+      throws Exception {
+    String sql =
+        "INSERT INTO cash_product(product_id,item_row_id,item_id,category,sub_category,price_point,"
+            + "discount_price,on_shelf,purchase_limit,oid_product,product_name,item_count,"
+            + "usable_class,account_max_quantity,purchase_interval,sale_period_start,"
+            + "sale_period_end,is_cash_usable,product_type,limit_product_count,sold_count,"
+            + "limit_week,limit_time,is_buyable_vip,memo,sort)"
+            + " VALUES(?,101,'ITEM_TEST',?,'',?,?,1,0,?,'TestItem',?,?,?,0,?,?,1,?,?,0,?,?,?,?,0)";
+    try (var st = connection.prepareStatement(sql)) {
+      st.setString(1, productId);
+      st.setString(2, category);
+      st.setInt(3, pricePoint);
+      st.setInt(4, discountPrice);
+      st.setLong(5, oid);
+      st.setInt(6, itemCount);
+      st.setInt(7, usableClass);
+      st.setInt(8, accountMax);
+      st.setString(9, saleStart);
+      st.setString(10, saleEnd);
+      st.setInt(11, productType);
+      st.setInt(12, limitCount);
+      st.setString(13, limitWeek);
+      st.setString(14, limitTime);
+      st.setInt(15, buyableVip);
+      st.setString(16, memo);
+      st.executeUpdate();
+    }
+  }
+
+  private static int queryInt(Database db, String sql) throws Exception {
+    try (var c = db.open(); var s = c.createStatement(); var r = s.executeQuery(sql)) {
+      require(r.next(), "expected scalar row: " + sql);
+      return r.getInt(1);
+    }
+  }
+
+  private static String queryText(Database db, String sql) throws Exception {
+    try (var c = db.open(); var s = c.createStatement(); var r = s.executeQuery(sql)) {
+      return r.next() ? r.getString(1) : null;
+    }
+  }
+
+  private static byte[] soloPurchaseBody(long oid, String target, int type, long coupon, long desired) {
+    ByteArrayOutputStream out = new ByteArrayOutputStream();
+    writeU32(out, oid);
+    byte[] utf16 = (target + "\0").getBytes(StandardCharsets.UTF_16LE);
+    writeU16(out, target.length() + 1);
+    out.writeBytes(utf16);
+    writeU32(out, type);
+    writeU64(out, coupon);
+    writeU32(out, desired);
+    return out.toByteArray();
+  }
+
+  private static void writeU16(ByteArrayOutputStream out, int v) {
+    out.write(v & 0xFF);
+    out.write((v >>> 8) & 0xFF);
+  }
+
+  private static void writeU32(ByteArrayOutputStream out, long v) {
+    out.write((int) (v & 0xFF));
+    out.write((int) ((v >>> 8) & 0xFF));
+    out.write((int) ((v >>> 16) & 0xFF));
+    out.write((int) ((v >>> 24) & 0xFF));
+  }
+
+  private static void writeU64(ByteArrayOutputStream out, long v) {
+    for (int i = 0; i < 8; i++) {
+      out.write((int) ((v >>> (8 * i)) & 0xFF));
+    }
+  }
+
+  private static List<Integer> drainPurchaseResults(EmbeddedChannel channel) {
+    channel.runPendingTasks();
+    List<Integer> results = new ArrayList<>();
+    Object msg;
+    while ((msg = channel.readOutbound()) != null) {
+      try {
+        ByteBuf buf = (ByteBuf) msg;
+        byte[] raw = new byte[buf.readableBytes()];
+        buf.getBytes(buf.readerIndex(), raw);
+        if (raw.length >= 10) {
+          int opcode = (raw[4] & 0xFF) | ((raw[5] & 0xFF) << 8);
+          if (opcode == FeaturePackets.OP_PURCHASE_RESULT) {
+            int resultCode =
+                (raw[6] & 0xFF)
+                    | ((raw[7] & 0xFF) << 8)
+                    | ((raw[8] & 0xFF) << 16)
+                    | ((raw[9] & 0xFF) << 24);
+            results.add(resultCode);
+          }
+        }
+      } finally {
+        ReferenceCountUtil.release(msg);
+      }
+    }
+    return results;
+  }
+
+  private static GameContext openContext(Path dbPath, boolean solo) throws Exception {
+    Path cfgPath = dbPath.resolveSibling(dbPath.getFileName() + ".properties");
+    Properties props = new Properties();
+    props.setProperty("db.path", dbPath.toString());
+    props.setProperty("singleplayer.rebalance.enabled", Boolean.toString(solo));
+    try (var out = Files.newOutputStream(cfgPath)) {
+      props.store(out, "cashshop regression");
+    }
+    String previous = System.getProperty("jfzr.config");
+    ServerConfig config;
+    try {
+      System.setProperty("jfzr.config", cfgPath.toString());
+      config = ServerConfig.load();
+    } finally {
+      if (previous == null) {
+        System.clearProperty("jfzr.config");
+      } else {
+        System.setProperty("jfzr.config", previous);
+      }
+    }
+    Database db =
+        new Database(dbPath.toString(), solo ? SoloBalance.from(props) : SoloBalance.VANILLA);
+    db.applySchema();
+    try (var c = db.open()) {
+      try (Statement sql = c.createStatement()) {
+        sql.execute(
+            "CREATE TABLE IF NOT EXISTS character_inventory(id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                + " character_id INTEGER NOT NULL, item_row_id INTEGER NOT NULL DEFAULT 0,"
+                + " item_id TEXT NOT NULL, tab INTEGER NOT NULL DEFAULT 0,"
+                + " slot_index INTEGER NOT NULL DEFAULT 0, stack_count INTEGER NOT NULL DEFAULT 1,"
+                + " equipped INTEGER NOT NULL DEFAULT 0, enhance_level INTEGER NOT NULL DEFAULT 0)");
+        sql.execute(
+            "CREATE TABLE IF NOT EXISTS ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT,"
+                + " InventoryTab TEXT, Name_cn TEXT, IconPath TEXT, IconPathByGrade_value TEXT,"
+                + " EquipInfo_EquipPart TEXT)");
+      }
+      FeatureStorageLayout.createTables(c);
+      FeatureStorageLayout.addColumns(c);
+      seedTestActor(c);
+    }
+    var ctor = GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
+    ctor.setAccessible(true);
+    return ctor.newInstance(config, db);
+  }
+
+  private static Session makeSession(EmbeddedChannel channel) {
+    Session session = new Session("cashshop-regression", channel, Stage.GAME);
+    session.account("shop_tester");
+    session.accountId(1L);
+    session.characterId(7);
+    return session;
+  }
+
+  private static void verifyCatalogGates(Database db, FeatureService service, String mode)
+      throws Exception {
+    LocalDateTime now = DailyGrants.now();
+    DayOfWeek otherDay = now.getDayOfWeek().plus(1);
+    LocalTime offStart = now.toLocalTime().plusHours(2);
+    LocalTime offEnd = offStart.plusMinutes(5);
+    LocalTime onStart = now.toLocalTime().minusMinutes(5);
+    LocalTime onEnd = now.toLocalTime().plusMinutes(5);
+
+    try (var c = db.open()) {
+      insertProduct(c, "vip_only", 2001, "CONSUME", 1, 100, 0, 0, 1, 0, 0, "", "", "", "", 1, "");
+      insertProduct(c, "class_99", 2002, "CONSUME", 1, 100, 0, 99, 1, 0, 0, "", "", "", "", 0, "");
+      insertProduct(c, "expired_sale", 2003, "CONSUME", 1, 100, 0, 0, 1, 0, 0,
+          "2020-01-01 00:00:00", "2020-01-02 00:00:00", "", "", 0, "");
+      insertProduct(c, "bad_sale", 2004, "CONSUME", 1, 100, 0, 0, 1, 0, 0,
+          "not-a-date", "", "", "", 0, "");
+      insertProduct(c, "other_week", 2005, "CONSUME", 1, 100, 0, 0, 1, 0, 0,
+          "", "", Integer.toString(otherDay.getValue()), "", 0, "");
+      insertProduct(c, "other_time", 2006, "CONSUME", 1, 100, 0, 0, 1, 0, 0,
+          "", "", "", offStart.format(HM) + "-" + offEnd.format(HM), 0, "");
+      insertProduct(c, "bad_week", 2007, "CONSUME", 1, 100, 0, 0, 1, 0, 0,
+          "", "", "INVALID_DAY", "", 0, "");
+      insertProduct(c, "active_window", 2008, "CONSUME", 1, 100, 0, 1, 1, 0, 0,
+          now.minusHours(1).format(TS), now.plusHours(1).format(TS),
+          Integer.toString(now.getDayOfWeek().getValue()),
+          onStart.format(HM) + "-" + onEnd.format(HM), 0, "");
+    }
+
+    require(!service.purchase(1, 7, "vip_only").ok(), mode + " vip_only rejected without VIP");
+    require(!service.purchase(1, 7, "class_99").ok(), mode + " usable_class mismatch rejected");
+    require(!service.purchase(1, 7, "expired_sale").ok(), mode + " expired sale_period rejected");
+    require(!service.purchase(1, 7, "bad_sale").ok(), mode + " malformed sale_period fail-closed");
+    require(!service.purchase(1, 7, "other_week").ok(), mode + " non-current limit_week rejected");
+    require(!service.purchase(1, 7, "other_time").ok(), mode + " non-current limit_time rejected");
+    require(!service.purchase(1, 7, "bad_week").ok(), mode + " malformed limit_week fail-closed");
+    require(service.purchase(1, 7, "active_window").ok(), mode + " active window accepted");
+
+    try (var c = db.open(); var s = c.createStatement()) {
+      s.execute("INSERT INTO account_vip(account_id,vip_point,vip_step,membership_expire)"
+          + " VALUES(1,100,2,NULL)");
+    }
+    require(service.purchase(1, 7, "vip_only").ok(), mode + " vip_only accepted with vip_step>1");
+  }
+
+  private static void verifyGlobalStock(Database db, FeatureService service, String mode)
+      throws Exception {
+    try (var c = db.open()) {
+      insertProduct(c, "limited_one", 3001, "CONSUME", 1, 150, 0, 0, 1, 0, 1, "", "", "", "", 0, "");
+    }
+    int cashBefore = queryInt(db, "SELECT cash_point FROM account WHERE id=1");
+    int storageBefore = queryInt(db, "SELECT COUNT(*) FROM character_cash_storage WHERE character_id=7");
+
+    var first = service.purchase(1, 7, "limited_one");
+    require(first.ok(), mode + " first limited stock purchase ok");
+    require(queryInt(db, "SELECT sold_count FROM cash_product WHERE product_id='limited_one'") == 1,
+        mode + " sold_count incremented to 1");
+
+    int cashAfterFirst = queryInt(db, "SELECT cash_point FROM account WHERE id=1");
+    int storageAfterFirst = queryInt(db, "SELECT COUNT(*) FROM character_cash_storage WHERE character_id=7");
+    require(cashAfterFirst == cashBefore - 150 && storageAfterFirst == storageBefore + 1,
+        mode + " first limited stock debit and delivery");
+
+    var second = service.purchase(1, 7, "limited_one");
+    require(!second.ok() && "LIMIT".equals(second.code()), mode + " second limited stock returns LIMIT");
+    require(queryInt(db, "SELECT cash_point FROM account WHERE id=1") == cashAfterFirst,
+        mode + " rejected limited stock zero debit");
+    require(queryInt(db, "SELECT COUNT(*) FROM character_cash_storage WHERE character_id=7") == storageAfterFirst,
+        mode + " rejected limited stock zero delivery");
+    require(queryInt(db, "SELECT sold_count FROM cash_product WHERE product_id='limited_one'") == 1,
+        mode + " sold_count stays 1");
+  }
+
+  private static void verifySoloSuite(Path dbPath) throws Exception {
+    try (var ctx = openContext(dbPath, true)) {
+      var db = ctx.database();
+      var handler = ctx.features();
+      var service = handler.service();
+      try (var c = db.open()) {
+        insertProduct(c, "promo_item", 1001, "CONSUME", 1, 500, 300, 0, 1, 0, 0, "", "", "", "", 0, "");
+        insertProduct(c, "JFZR_Membership_30D", 9001, "MEMBERSHIP", 1, 100, 0, 0, 0, 1, 0, "", "", "", "", 0, "30");
+      }
+
+      var channel = new EmbeddedChannel();
+      try {
+        var session = makeSession(channel);
+        int cash0 = queryInt(db, "SELECT cash_point FROM account WHERE id=1");
+
+        // Case 1 (solo): desired=500 rejected, desired=300 accepted and debits 300.
+        handler.onUplink(session, new Packet(FeatureHandler.OP_PURCHASE_PRODUCT,
+            soloPurchaseBody(1001, "TesterRole", 1, 0, 500)));
+        require(drainPurchaseResults(channel).equals(List.of(1)), "solo desired=500 rejected");
+        require(queryInt(db, "SELECT cash_point FROM account WHERE id=1") == cash0,
+            "solo desired=500 zero debit");
+
+        handler.onUplink(session, new Packet(FeatureHandler.OP_PURCHASE_PRODUCT,
+            soloPurchaseBody(1001, "TesterRole", 1, 0, 300)));
+        require(drainPurchaseResults(channel).equals(List.of(0)), "solo desired=300 accepted");
+        require(queryInt(db, "SELECT cash_point FROM account WHERE id=1") == cash0 - 300,
+            "solo desired=300 debited 300");
+
+        // Case 5 (solo): membership invalid tier bytes rejected, valid tier once, second hits account_max_quantity=1.
+        int cashBeforeMem = queryInt(db, "SELECT cash_point FROM account WHERE id=1");
+        handler.onUplink(session, new Packet(FeatureHandler.OP_UPDATE_MEMBERSHIP, new byte[0]));
+        handler.onUplink(session, new Packet(FeatureHandler.OP_UPDATE_MEMBERSHIP, new byte[] {0x00}));
+        handler.onUplink(session, new Packet(FeatureHandler.OP_UPDATE_MEMBERSHIP, new byte[] {(byte) 0xFF}));
+        drainPurchaseResults(channel);
+        require(queryInt(db, "SELECT cash_point FROM account WHERE id=1") == cashBeforeMem,
+            "invalid membership tier bytes zero debit");
+        require(queryText(db, "SELECT membership_expire FROM account_vip WHERE account_id=1") == null,
+            "invalid membership tier bytes did not extend membership");
+
+        handler.onUplink(session, new Packet(FeatureHandler.OP_UPDATE_MEMBERSHIP, new byte[] {87}));
+        drainPurchaseResults(channel);
+        require(queryInt(db, "SELECT cash_point FROM account WHERE id=1") == cashBeforeMem - 100,
+            "valid 30D membership debited 100");
+        String firstExpire = queryText(db, "SELECT membership_expire FROM account_vip WHERE account_id=1");
+        require(firstExpire != null && !firstExpire.isBlank(), "membership_expire set after valid purchase");
+
+        handler.onUplink(session, new Packet(FeatureHandler.OP_UPDATE_MEMBERSHIP, new byte[] {87}));
+        drainPurchaseResults(channel);
+        require(queryInt(db, "SELECT cash_point FROM account WHERE id=1") == cashBeforeMem - 100,
+            "second membership purchase rejected by account_max_quantity=1");
+        require(firstExpire.equals(queryText(db, "SELECT membership_expire FROM account_vip WHERE account_id=1")),
+            "membership_expire unchanged on rejected repeat");
+      } finally {
+        channel.finishAndReleaseAll();
+      }
+
+      // Case 2 & Case 3 (solo)
+      try (var c = db.open(); var s = c.createStatement()) {
+        s.execute("DELETE FROM account_vip");
+      }
+      verifyCatalogGates(db, service, "solo");
+      verifyGlobalStock(db, service, "solo");
+    }
+  }
+
+  private static void verifyVanillaSuite(Path dbPath) throws Exception {
+    try (var ctx = openContext(dbPath, false)) {
+      var db = ctx.database();
+      var handler = ctx.features();
+      var service = handler.service();
+      try (var c = db.open()) {
+        insertProduct(c, "promo_item", 1001, "CONSUME", 1, 500, 300, 0, 1, 0, 0, "", "", "", "", 0, "");
+        insertProduct(c, "stack_ten", 1002, "CONSUME", 10, 200, 0, 0, 1, 0, 0, "", "", "", "", 0, "");
+        insertProduct(c, "JFZR_Membership_30D", 9001, "MEMBERSHIP", 1, 100, 0, 0, 0, 1, 0, "", "", "", "", 0, "30");
+      }
+
+      // Case 1 (vanilla): discount price debits 300.
+      int cash0 = queryInt(db, "SELECT cash_point FROM account WHERE id=1");
+      var promo = service.purchase(1, 7, "promo_item");
+      require(promo.ok() && queryInt(db, "SELECT cash_point FROM account WHERE id=1") == cash0 - 300,
+          "vanilla discount price debited 300");
+
+      // Case 4 (vanilla): multi-item delivery stack_count == 10.
+      var stack = service.purchase(1, 7, "stack_ten");
+      require(stack.ok(), "vanilla stack_ten ok");
+      int deliveredStack =
+          queryInt(db, "SELECT stack_count FROM character_cash_storage WHERE product_id='stack_ten'");
+      require(deliveredStack == 10, "vanilla stack_count expected 10, got " + deliveredStack);
+
+      // Case 6 (vanilla): unknown oid_product=999999 with trailing valid product_id bytes rejected.
+      var channel = new EmbeddedChannel();
+      try {
+        var session = makeSession(channel);
+        int cashBeforeSpoof = queryInt(db, "SELECT cash_point FROM account WHERE id=1");
+        int storageBeforeSpoof =
+            queryInt(db, "SELECT COUNT(*) FROM character_cash_storage WHERE character_id=7");
+        ByteArrayOutputStream spoof = new ByteArrayOutputStream();
+        writeU32(spoof, 999999L);
+        spoof.writeBytes("promo_item".getBytes(StandardCharsets.ISO_8859_1));
+        spoof.writeBytes("promo_item".getBytes(StandardCharsets.UTF_16LE));
+        spoof.writeBytes("MemberShip30".getBytes(StandardCharsets.ISO_8859_1));
+        handler.onUplink(session, new Packet(FeatureHandler.OP_PURCHASE_PRODUCT, spoof.toByteArray()));
+        require(drainPurchaseResults(channel).equals(List.of(1)),
+            "vanilla spoofed oid_product=999999 returns Result=1");
+        require(queryInt(db, "SELECT cash_point FROM account WHERE id=1") == cashBeforeSpoof,
+            "vanilla spoofed packet zero debit");
+        require(queryInt(db, "SELECT COUNT(*) FROM character_cash_storage WHERE character_id=7")
+                == storageBeforeSpoof,
+            "vanilla spoofed packet zero delivery");
+      } finally {
+        channel.finishAndReleaseAll();
+      }
+
+      // Case 2 & Case 3 (vanilla)
+      verifyCatalogGates(db, service, "vanilla");
+      verifyGlobalStock(db, service, "vanilla");
+    }
+  }
+
+  public static void main(String[] args) throws Exception {
+    Path workDir = args.length > 0 ? Path.of(args[0]) : Files.createTempDirectory("cashshop-policy-");
+    Files.createDirectories(workDir);
+    verifySoloSuite(workDir.resolve("solo.sqlite"));
+    verifyVanillaSuite(workDir.resolve("vanilla.sqlite"));
+    System.out.println("PASS cashshop catalog policy, global stock, stack delivery, and strict protocol guards");
+  }
+}
