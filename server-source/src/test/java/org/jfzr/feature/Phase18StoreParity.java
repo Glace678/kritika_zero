@@ -5,14 +5,24 @@
 package org.jfzr.feature;
 
 import java.nio.file.Files;
+import java.nio.file.StandardOpenOption;
+import java.nio.charset.StandardCharsets;
+import java.io.BufferedWriter;
+import java.io.IOException;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.Statement;
 import java.util.Arrays;
+import java.util.Base64;
+import java.util.LinkedHashSet;
+import java.util.random.RandomGenerator;
+import java.util.stream.IntStream;
 import java.util.Properties;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import org.jfzr.balance.SoloBalance;
+import org.jfzr.balance.SoloEconomy;
+import org.jfzr.economy.SalvageFormulas;
 import org.jfzr.data.Database;
 
 public final class Phase18StoreParity {
@@ -21,7 +31,8 @@ public final class Phase18StoreParity {
       + "oid_product product_name item_count usable_class discount_price category_id expire_product kpoint_limit "
       + "account_max_quantity purchase_interval sale_period_start sale_period_end is_refundable is_presentable "
       + "is_cash_usable is_kpoint_usable is_mileage_usable is_gold_usable is_relation_sort_desc product_type "
-      + "product_tag limit_product_count sold_count order_category limit_week limit_time is_buyable_vip sort is_new";
+      + "product_tag limit_product_count sold_count order_category limit_week limit_time "
+      + "is_buyable_vip sort is_new";
 
   private static void schema(Statement sql) throws Exception {
     String columns = String.join(",", Arrays.stream(COLUMNS.split(" ")).map(c -> c + " NUMERIC").toList());
@@ -39,8 +50,8 @@ public final class Phase18StoreParity {
         + "WHEN NEW.product_id='fixture-fail' BEGIN SELECT RAISE(ABORT,'fixture log full'); END");
   }
 
-  private static void offer(Connection c, int id, String product, int price) throws Exception {
-    try (var row = c.prepareStatement("INSERT INTO cash_product(id,product_id,item_row_id,item_id,category,"
+  private static void offer(Connection connection, int id, String product, int price) throws Exception {
+    try (var row = connection.prepareStatement("INSERT INTO cash_product(id,product_id,item_row_id,item_id,category,"
         + "price_point,on_shelf,purchase_limit,oid_product,product_name,item_count,usable_class,"
         + "account_max_quantity,purchase_interval,is_cash_usable,product_type,sort)"
         + " VALUES(?,?,1,'fixture-gear','GEAR',?,1,1,?,'fixture',2,0,1,0,1,1,0)")) {
@@ -53,11 +64,13 @@ public final class Phase18StoreParity {
   }
 
   private static void state(Database db, int cash, int count) throws Exception {
-    try (var c = db.open(); var s = c.createStatement(); var r = s.executeQuery(
-        "SELECT cash_point,bound_cash_point,(SELECT count(*) FROM character_cash_storage),"
-        + "(SELECT count(*) FROM cash_purchase_log) FROM account WHERE id=1")) {
-      if (!r.next() || r.getInt(1) != cash || r.getInt(2) != 4
-          || r.getInt(3) != count || r.getInt(4) != count) {
+    try (var connection = db.open();
+        var statement = connection.createStatement();
+        var rows = statement.executeQuery(
+            "SELECT cash_point,bound_cash_point,(SELECT count(*) FROM character_cash_storage),"
+                + "(SELECT count(*) FROM cash_purchase_log) FROM account WHERE id=1")) {
+      if (!rows.next() || rows.getInt(1) != cash || rows.getInt(2) != 4
+          || rows.getInt(3) != count || rows.getInt(4) != count) {
         throw new AssertionError("partial debit, delivery or ledger");
       }
     }
@@ -108,7 +121,8 @@ public final class Phase18StoreParity {
         throw new AssertionError("VIP claim count must equal the rows actually added: " + reported);
       }
     }
-    try (var connection = db.open(); var sql = connection.createStatement();
+    try (var connection = db.open();
+        var sql = connection.createStatement();
         var rows = sql.executeQuery("SELECT COUNT(*),MAX(step) FROM character_vip_reward")) {
       if (!rows.next() || rows.getInt(1) != 4 || rows.getInt(2) != 2) {
         throw new AssertionError("VIP role/step ledger mismatch");
@@ -116,30 +130,143 @@ public final class Phase18StoreParity {
     }
   }
 
+  private static final String[] ORACLE_GRADES = {
+      "LOW", "MIDDLE", "HIGH", "RARE", "RARE1", "RARE2", "RARE3", "LEGENDARY", "MYTH",
+      "HEAVEN", "rare", null, "UNKNOWN"};
+  private static final String[] ORACLE_CATEGORIES = {
+      "COMMON", "CONSUME", "MATERIAL", "EQUIPMENT", "WEAPON", "ARMOR", "ACCESSORY",
+      "", "OTHER", "equipment", null};
+
+  private static final double[] ORACLE_ROLLS = {0.0125, 0.9375};
+
+  private static int[] oracleLevels() {
+    return IntStream.concat(IntStream.rangeClosed(1, 150),
+        IntStream.of(-20, 0, 151, 200, Integer.MIN_VALUE, Integer.MAX_VALUE)).toArray();
+  }
+
+  private static int[] oracleRange(int start, int end) {
+    return IntStream.concat(IntStream.rangeClosed(start, end),
+        IntStream.of(Integer.MIN_VALUE, Integer.MAX_VALUE)).toArray();
+  }
+
+  private static BufferedWriter newOracleOutput(Path path) throws IOException {
+    return Files.newBufferedWriter(path, StandardCharsets.UTF_8,
+        StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
+  }
+
+  private static void writeSoloOracle(Path output) throws IOException {
+    try (var out = newOracleOutput(output)) {
+      for (int level : oracleLevels()) {
+        writeSellLevel(out, level);
+        for (int enhance : oracleRange(-1, 21)) {
+          out.write("fee\t" + level + "\t" + enhance + "\t"
+              + SoloEconomy.enhanceFee(level, enhance) + "\n");
+        }
+      }
+      for (int enhance : oracleRange(-2, 23)) {
+        for (int misses : oracleRange(-2, 13)) {
+          out.write("chance\t" + enhance + "\t" + misses + "\t"
+              + SoloEconomy.enhanceChance(enhance, misses) + "\n");
+        }
+      }
+    }
+  }
+
+  private static void writeSellLevel(BufferedWriter out, int level) throws IOException {
+    for (int grade = 0; grade < ORACLE_GRADES.length; grade++) {
+      for (int category = 0; category < ORACLE_CATEGORIES.length; category++) {
+        int amount = SoloEconomy.sell(level, ORACLE_GRADES[grade], ORACLE_CATEGORIES[category]);
+        out.write("sell\t" + level + "\t" + grade + "\t" + category + "\t" + amount + "\n");
+      }
+    }
+  }
+
+  private record FixedRoll(double roll) implements RandomGenerator {
+    @Override
+    public long nextLong() {
+      return 0L;
+    }
+
+    @Override
+    public double nextDouble() {
+      return roll;
+    }
+  }
+
+  private static String decoded(String input) {
+    return new String(Base64.getDecoder().decode(input), StandardCharsets.UTF_8);
+  }
+
+  private static void writeSalvageOracle(Path resource, Path data, Path quotes, Path prices)
+      throws IOException {
+    var formulas = new SalvageFormulas(resource);
+    var priceKeys = new LinkedHashSet<PriceKey>();
+    try (var input = Files.newBufferedReader(data, StandardCharsets.UTF_8);
+        var out = newOracleOutput(quotes)) {
+      for (String line; (line = input.readLine()) != null; ) {
+        String[] row = line.split("\t", -1);
+        int level = Integer.parseInt(row[1]);
+        String item = decoded(row[0]);
+        String grade = decoded(row[2]);
+        String tab = decoded(row[3]);
+        String part = decoded(row[4]);
+        priceKeys.add(new PriceKey(level, grade));
+        for (double roll : ORACLE_ROLLS) {
+          var quote = formulas.quote(item, level, grade, tab, part, new FixedRoll(roll));
+          out.write(quote.outputKey() + "\t" + quote.fee() + "\n");
+        }
+      }
+    }
+    try (var out = newOracleOutput(prices)) {
+      for (PriceKey key : priceKeys) {
+        double value = formulas.equipmentPrice(key.level(), key.grade());
+        String grade = Base64.getEncoder().encodeToString(key.grade().getBytes(StandardCharsets.UTF_8));
+        out.write(key.level() + "\t" + grade + "\t"
+            + Long.toUnsignedString(Double.doubleToRawLongBits(value), 16) + "\n");
+      }
+    }
+  }
+
+  private record PriceKey(int level, String grade) {}
+
+  private static void injectedStoreFailure(FeatureDb shop) throws Exception {
+    try {
+      shop.soloPurchase(1, 7, "fixture-fail");
+      throw new AssertionError("injected SQLite failure must abort");
+    } catch (IllegalStateException expected) {
+      if (!(expected.getCause() instanceof java.sql.SQLException)) {
+        throw expected;
+      }
+    }
+  }
+
   public static void main(String[] args) throws Exception {
+    if (args.length == 2 && "--classic-solo-oracle".equals(args[0])) {
+      writeSoloOracle(Path.of(args[1]));
+      return;
+    }
+    if (args.length == 5 && "--classic-salvage-oracle".equals(args[0])) {
+      writeSalvageOracle(Path.of(args[1]), Path.of(args[2]), Path.of(args[3]), Path.of(args[4]));
+      return;
+    }
     if (args.length != 1 || Files.exists(Path.of(args[0]))) {
       throw new IllegalArgumentException("new test DB required");
     }
     try (var db = new Database(args[0], SoloBalance.from(new Properties()))) {
-      try (var c = db.open(); var s = c.createStatement()) {
-        schema(s);
-        offer(c, 1, "fixture", 3);
-        offer(c, 2, "fixture-expensive", 99);
-        offer(c, 3, "fixture-fail", 2);
+      try (var connection = db.open();
+          var statement = connection.createStatement()) {
+        schema(statement);
+        offer(connection, 1, "fixture", 3);
+        offer(connection, 2, "fixture-expensive", 99);
+        offer(connection, 3, "fixture-fail", 2);
       }
       var shop = new FeatureDb(db);
-      if (shop.product("fixture").itemCount() != 2 || !shop.soloPurchase(1, 7, "missing").code().equals("UNAVAILABLE")
+      if (shop.product("fixture").itemCount() != 2
+          || !shop.soloPurchase(1, 7, "missing").code().equals("UNAVAILABLE")
           || !shop.soloPurchase(1, 7, "fixture-expensive").code().equals("NO_CASH")) {
         throw new AssertionError();
       }
-      try {
-        shop.soloPurchase(1, 7, "fixture-fail");
-        throw new AssertionError("injected SQLite failure must abort");
-      } catch (IllegalStateException expected) {
-        if (!(expected.getCause() instanceof java.sql.SQLException)) {
-          throw expected;
-        }
-      }
+      injectedStoreFailure(shop);
       state(db, 12, 0);
       compete(shop);
       state(db, 9, 1);
