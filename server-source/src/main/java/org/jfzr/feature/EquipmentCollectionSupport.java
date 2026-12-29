@@ -138,6 +138,7 @@ public final class EquipmentCollectionSupport {
 
   private static void registerEntryInTxn(
       Connection connection, long accountId, long characterId, Entry entry) throws SQLException {
+    require(!entry.targetItems().isEmpty() || !entry.registrations().isEmpty());
     require(
         one(
                 connection,
@@ -162,15 +163,33 @@ public final class EquipmentCollectionSupport {
 
   private static void verifyTargetItems(Connection connection, long characterId, Entry entry)
       throws SQLException {
+    if (entry.targetItems().isEmpty()) {
+      return;
+    }
+    boolean hasExpireTime = hasInventoryColumn(connection, "expire_time");
+    String sql =
+        "SELECT count(*) FROM character_inventory WHERE character_id=? AND item_id=?"
+            + " AND stack_count>0 AND equipped=0"
+            + (hasExpireTime
+                ? " AND (coalesce(expire_time,'')='' OR julianday(expire_time)>julianday('now'))"
+                : "");
     for (String itemId : entry.targetItems()) {
-      long owned =
-          one(
-              connection,
-              "SELECT count(*) FROM character_inventory WHERE character_id=? AND item_id=?"
-                  + " AND stack_count>0",
-              characterId,
-              itemId);
+      long owned = one(connection, sql, characterId, itemId);
       require(owned > 0);
+    }
+  }
+
+  private static boolean hasInventoryColumn(Connection connection, String columnName)
+      throws SQLException {
+    try (PreparedStatement ps =
+            connection.prepareStatement("PRAGMA table_info(character_inventory)");
+        ResultSet rs = ps.executeQuery()) {
+      while (rs.next()) {
+        if (columnName.equalsIgnoreCase(rs.getString("name"))) {
+          return true;
+        }
+      }
+      return false;
     }
   }
 

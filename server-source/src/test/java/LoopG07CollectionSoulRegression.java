@@ -109,6 +109,7 @@ public final class LoopG07CollectionSoulRegression {
         testPassiveCacheAndInvalidation(db, resRoot.toString());
         testSoulInventoryCapacitySlotsAndRollback(db, resRoot.toString());
       }
+      testFallbackCrestSyncValidationAndAppearanceBounds(tmpDir);
       System.out.println("PASS LoopG07CollectionSoulRegression assertions=" + assertions);
     } finally {
       try (var stream = Files.walk(tmpDir)) {
@@ -449,5 +450,185 @@ public final class LoopG07CollectionSoulRegression {
     check(scalar(db, "SELECT count(*) FROM p9_souls WHERE owner=102") == 256, "filled to 256 capacity");
     rejects(() -> Phase9WireSoulInventory.storeSoulAtSlot(db, 102L, "Soul_Fire", 0, false, 0),
         "257th soul rejected at capacity");
+  }
+
+  private static Path prepareExtendedResources(Path root) throws Exception {
+    Path dbDir = Files.createDirectories(root.resolve("Common/Database"));
+    Files.writeString(
+        dbDir.resolve("CrestCollectionInfo_CN.xml"),
+        """
+        <allm><CrestCollectionInfo>
+          <Crests>
+            <item><key value="Crest_A"/><value value="1"/></item>
+            <item><key value="Crest_B"/><value value="2"/></item>
+          </Crests>
+          <CollectionGroups><item><Collections>
+            <item><Id value="CrestGroup_AB"/>
+              <Crests><item value="Crest_A"/><item value="Crest_B"/></Crests>
+            </item>
+          </Collections></item></CollectionGroups>
+          <CollectionEffects>
+            <item><Id value="CrestGroup_AB"/>
+              <Crests><item value="Crest_A"/><item value="Crest_B"/></Crests>
+              <Status><item><key value="CriticalDamage"/><value value="18.5"/></item></Status>
+            </item>
+          </CollectionEffects>
+        </CrestCollectionInfo></allm>
+        """);
+    Files.writeString(
+        dbDir.resolve("PetCollectionInfo_CN.xml"),
+        """
+        <allm><Collections>
+          <item><Id value="PetEquipped"/><TargetItemIds><item value="Item_Pet_Eq"/></TargetItemIds>
+            <RewardStatus><item><key value="AttackPower"/><value value="10.0"/></item></RewardStatus>
+          </item>
+          <item><Id value="PetExpired"/><TargetItemIds><item value="Item_Pet_Exp"/></TargetItemIds>
+            <RewardStatus><item><key value="AttackPower"/><value value="10.0"/></item></RewardStatus>
+          </item>
+          <item><Id value="PetValid"/><TargetItemIds><item value="Item_Pet_Ok"/></TargetItemIds>
+            <RewardStatus><item><key value="AttackPower"/><value value="10.0"/></item></RewardStatus>
+          </item>
+          <item><Id value="PetEmpty"/>
+            <RewardStatus><item><key value="AttackPower"/><value value="99.0"/></item></RewardStatus>
+          </item>
+        </Collections></allm>
+        """);
+    return root;
+  }
+
+  private static void seedExtendedSchema(Database db) throws Exception {
+    execSql(db, "CREATE TABLE account (id INTEGER PRIMARY KEY, login TEXT UNIQUE NOT NULL)");
+    execSql(
+        db,
+        "CREATE TABLE game_character (id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL,"
+            + " name TEXT UNIQUE NOT NULL, level INTEGER NOT NULL DEFAULT 60,"
+            + " gold INTEGER NOT NULL DEFAULT 50000)");
+    execSql(
+        db,
+        "CREATE TABLE character_inventory (id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            + " character_id INTEGER NOT NULL, item_id TEXT NOT NULL,"
+            + " stack_count INTEGER NOT NULL DEFAULT 1, slot_index INTEGER DEFAULT 0,"
+            + " tab INTEGER DEFAULT 1, equipped INTEGER DEFAULT 0, expire_time TEXT)");
+    execSql(
+        db,
+        "CREATE TABLE p4_account_collection (account_id INTEGER NOT NULL,"
+            + " category TEXT NOT NULL, collection_id TEXT NOT NULL,"
+            + " PRIMARY KEY(account_id,category,collection_id))");
+    execSql(
+        db,
+        "CREATE TABLE ItemInfo (row_id INTEGER PRIMARY KEY, Id TEXT, Grade TEXT,"
+            + " UsableInfo_Params_key TEXT, UsableInfo_Params_value TEXT)");
+    Phase9Endgame.install(db);
+    execSql(db, "INSERT INTO account VALUES (1,'alice')");
+    execSql(db, "INSERT INTO game_character VALUES (101,1,'HeroA',60,50000)");
+    execSql(
+        db,
+        "INSERT INTO ItemInfo(Id,Grade,UsableInfo_Params_key,UsableInfo_Params_value) VALUES"
+            + " ('Crest_Item_A','MIDDLE','CrestId','Crest_A'),"
+            + " ('Crest_Item_B','MIDDLE','CrestId','Crest_B')");
+    execSql(
+        db,
+        "INSERT INTO character_inventory(character_id,item_id,stack_count,slot_index,tab,equipped,expire_time)"
+            + " VALUES"
+            + " (101,'Crest_Item_A',1,1,1,0,NULL),"
+            + " (101,'Crest_Item_B',1,2,1,0,NULL),"
+            + " (101,'Item_Pet_Eq',1,10,1,1,NULL),"
+            + " (101,'Item_Pet_Exp',1,11,1,0,'2000-01-01 00:00:00'),"
+            + " (101,'Item_Pet_Ok',1,12,1,0,'2099-01-01 00:00:00')");
+    execSql(db, "INSERT INTO p4_account_collection VALUES (1,'TRANSFORM','Transform_Hero')");
+  }
+
+  private static void testFallbackCrestSyncValidationAndAppearanceBounds(Path tmpDir)
+      throws Exception {
+    String extRoot = prepareExtendedResources(tmpDir.resolve("res-ext")).toString();
+    String dbPath = tmpDir.resolve("g07-ext.db").toString();
+    try (Database db = new Database(dbPath, new SoloBalance(true, 0, 0, 0, 1, 150, 0))) {
+      seedExtendedSchema(db);
+      var clock = Clock.fixed(Instant.ofEpochSecond(1_720_000_000L), ZoneOffset.UTC);
+      var game = new Phase9Endgame(db, 101L, extRoot, clock);
+
+      // 1. Fallback 0x5B01 syncs single crest and only settles group once all members are registered
+      Packet first = Phase9GameplayRouter.dispatch(game, wirePacket(0x5B01, 1), null, 1, 10L);
+      check(first.body()[0] == 0, "fallback first crest accepted");
+      check(
+          scalar(
+                  db,
+                  "SELECT count(*) FROM p4_account_collection WHERE account_id=1"
+                      + " AND category='CREST' AND collection_id='Crest_A'")
+              == 1,
+          "fallback single crest written to p4_account_collection");
+      check(
+          scalar(
+                  db,
+                  "SELECT count(*) FROM p4_account_collection WHERE account_id=1"
+                      + " AND category='CREST' AND collection_id='CrestGroup_AB'")
+              == 0,
+          "partial multi-member crest group not prematurely settled");
+      var pPartial = Phase9WireEquipmentCollections.categoryProgress(db, extRoot, 1L, Category.CREST);
+      check(
+          pPartial.unlockedCount() == 0 && pPartial.totalCount() == 1,
+          "CREST progress remains 0/1 before group completion");
+      check(
+          !CollectionPassiveService.bonuses(db, extRoot, 101L).containsKey("CriticalDamage"),
+          "crest group passive not granted before completion");
+
+      Packet second = Phase9GameplayRouter.dispatch(game, wirePacket(0x5B01, 2), null, 1, 11L);
+      check(second.body()[0] == 0, "fallback second crest accepted");
+      check(
+          scalar(
+                  db,
+                  "SELECT count(*) FROM p4_account_collection WHERE account_id=1"
+                      + " AND category='CREST' AND collection_id='Crest_B'")
+              == 1,
+          "fallback second crest written to p4_account_collection");
+      check(
+          scalar(
+                  db,
+                  "SELECT count(*) FROM p4_account_collection WHERE account_id=1"
+                      + " AND category='CREST' AND collection_id='CrestGroup_AB'")
+              == 1,
+          "completed crest group settled into p4_account_collection");
+      var pFull = Phase9WireEquipmentCollections.categoryProgress(db, extRoot, 1L, Category.CREST);
+      check(
+          pFull.unlockedCount() == 1 && pFull.totalCount() == 1 && pFull.percentage() == 100.0,
+          "CREST progress updated to 1/1 immediately");
+      check(
+          Double.valueOf(18.5)
+              .equals(CollectionPassiveService.bonuses(db, extRoot, 101L).get("CriticalDamage")),
+          "CREST group passive stat active immediately after fallback 0x5B01");
+
+      // 2. Reject equipped item, expired TEXT expire_time item, and empty-condition entry
+      rejects(
+          () -> Phase9WireEquipmentCollections.registerEntry(db, extRoot, 101L, Category.PET, "PetEquipped"),
+          "equipped item rejected for collection registration");
+      rejects(
+          () -> Phase9WireEquipmentCollections.registerEntry(db, extRoot, 101L, Category.PET, "PetExpired"),
+          "expired TEXT expire_time item rejected for collection registration");
+      rejects(
+          () -> Phase9WireEquipmentCollections.registerEntry(db, extRoot, 101L, Category.PET, "PetEmpty"),
+          "empty-condition entry rejected for collection registration");
+      Phase9WireEquipmentCollections.registerEntry(db, extRoot, 101L, Category.PET, "PetValid");
+      check(
+          scalar(
+                  db,
+                  "SELECT count(*) FROM p4_account_collection WHERE account_id=1"
+                      + " AND category='PET' AND collection_id='PetValid'")
+              == 1,
+          "unequipped non-expired item accepted");
+
+      // 3. Reject negative and out-of-bounds 0xE9F1 appearance slots, accept valid slot
+      Packet negSlot =
+          Phase9GameplayRouter.dispatch(game, wirePacket(0xE9F1, "Transform_Hero", -5), null, 1, 12L);
+      Packet overSlot =
+          Phase9GameplayRouter.dispatch(game, wirePacket(0xE9F1, "Transform_Hero", 64), null, 1, 13L);
+      check(negSlot.body()[0] == 1 && overSlot.body()[0] == 1, "0xE9F1 rejects negative and >=64 slots");
+      check(scalar(db, "SELECT count(*) FROM p9_selection WHERE owner=101") == 0,
+          "rejected 0xE9F1 wrote no selection row");
+      Packet okSlot =
+          Phase9GameplayRouter.dispatch(game, wirePacket(0xE9F1, "Transform_Hero", 0), null, 1, 14L);
+      check(okSlot.body()[0] == 0, "0xE9F1 accepts valid slot 0");
+      check(scalar(db, "SELECT kind FROM p9_selection WHERE owner=101") == 0,
+          "0xE9F1 persisted valid slot 0");
+    }
   }
 }

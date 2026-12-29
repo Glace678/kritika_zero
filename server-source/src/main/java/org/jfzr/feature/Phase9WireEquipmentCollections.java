@@ -81,6 +81,8 @@ public final class Phase9WireEquipmentCollections {
       }
       case 0xE9F1 -> {
         String appearanceId = request.text(0);
+        int slot = request.i(1);
+        require(slot >= 0 && slot < 64);
         require(appearanceId != null && !appearanceId.isBlank());
         require(
             one(
@@ -94,7 +96,7 @@ public final class Phase9WireEquipmentCollections {
             connection,
             "INSERT OR REPLACE INTO p9_selection VALUES(?,?,?,0,?)",
             ctx.owner,
-            request.i(1),
+            slot,
             appearanceId,
             Long.MAX_VALUE);
       }
@@ -143,6 +145,7 @@ public final class Phase9WireEquipmentCollections {
                     ctx.owner,
                     "crest:" + ctx.data.crest)
                 == 0);
+        syncFallbackCrestToAccountCollection(ctx, connection, ctx.data.crest);
       }
       ctx.add(connection, "crest:" + ctx.data.crest, 1);
       CollectionPassiveService.invalidateForCharacter(connection, ctx.owner);
@@ -167,5 +170,50 @@ public final class Phase9WireEquipmentCollections {
     ctx.game.consume(connection, "P9_Essence", request.i(2));
     ctx.add(connection, "growth:" + item, request.i(2));
     return request.i(2);
+  }
+
+  private static void syncFallbackCrestToAccountCollection(
+      Phase9Expansion ctx, Connection connection, String crest) throws SQLException {
+    if (one(
+            connection,
+            "SELECT count(*) FROM sqlite_master WHERE type='table'"
+                + " AND name IN ('game_character','p4_account_collection')")
+        < 2) {
+      return;
+    }
+    long accountId = one(connection, "SELECT account_id FROM game_character WHERE id=?", ctx.owner);
+    if (accountId <= 0) {
+      return;
+    }
+    String insertSql =
+        "INSERT OR IGNORE INTO p4_account_collection(account_id,category,collection_id)"
+            + " VALUES(?,'CREST',?)";
+    exec(connection, insertSql, accountId, crest);
+    for (CollectionPassiveService.Entry group : ctx.game.crestGroups(crest)) {
+      if (isCrestGroupComplete(connection, accountId, group)) {
+        exec(connection, insertSql, accountId, group.id());
+      }
+    }
+  }
+
+  private static boolean isCrestGroupComplete(
+      Connection connection, long accountId, CollectionPassiveService.Entry group)
+      throws SQLException {
+    if (group.registrations().isEmpty()) {
+      return false;
+    }
+    for (String member : group.registrations()) {
+      long present =
+          one(
+              connection,
+              "SELECT count(*) FROM p4_account_collection WHERE account_id=?"
+                  + " AND category='CREST' AND collection_id=?",
+              accountId,
+              member);
+      if (present != 1) {
+        return false;
+      }
+    }
+    return true;
   }
 }
