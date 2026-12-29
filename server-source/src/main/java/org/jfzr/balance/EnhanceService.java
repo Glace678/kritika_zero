@@ -174,7 +174,7 @@ public final class EnhanceService {
         connection.prepareStatement(
             projection
                 + " FROM character_inventory v JOIN game_character ch ON ch.id=v.character_id"
-                + " JOIN ItemInfo i ON i.row_id=v.item_row_id"
+                + " JOIN ItemInfo i ON i.row_id=v.item_row_id AND i.Id=v.item_id"
                 + target
                 + " AND v.stack_count=1")) {
       findCharacterInventory.setLong(1, id);
@@ -202,6 +202,7 @@ public final class EnhanceService {
   }
 
   public static void validateEnhanceablePart(String part, String flag, int enhancement) {
+    String normalizedFlag = flag == null ? null : flag.trim();
     if (part == null
         || !Set.of(
                 "MAIN_WEAPON",
@@ -219,8 +220,8 @@ public final class EnhanceService {
                 "RING",
                 "BRACELET")
             .contains(part)
-        || "false".equalsIgnoreCase(flag)
-        || "0".equals(flag)
+        || "false".equalsIgnoreCase(normalizedFlag)
+        || "0".equals(normalizedFlag)
         || enhancement < 0
         || enhancement >= 20) {
       throw new IllegalArgumentException("Unsupported part or at cap");
@@ -284,10 +285,11 @@ public final class EnhanceService {
     try (var deleteCharacterInventory =
         connection.prepareStatement(
             qty == 1
-                ? "DELETE FROM character_inventory WHERE id=? AND character_id=?"
-                : "UPDATE character_inventory SET stack_count=stack_count-1 WHERE id=? AND character_id=?")) {
+                ? "DELETE FROM character_inventory WHERE id=? AND character_id=? AND stack_count=?"
+                : "UPDATE character_inventory SET stack_count=stack_count-1 WHERE id=? AND character_id=? AND stack_count=?")) {
       deleteCharacterInventory.setLong(1, stone);
       deleteCharacterInventory.setLong(2, id);
+      deleteCharacterInventory.setInt(3, qty);
       if (deleteCharacterInventory.executeUpdate() != 1) {
         throw new IllegalStateException("Material changed");
       }
@@ -317,7 +319,9 @@ public final class EnhanceService {
       insertSoloEnhanceBlessing.setLong(1, item);
       insertSoloEnhanceBlessing.setLong(2, id);
       insertSoloEnhanceBlessing.setInt(3, blessing);
-      insertSoloEnhanceBlessing.executeUpdate();
+      if (insertSoloEnhanceBlessing.executeUpdate() != 1) {
+        throw new SQLException("Enhancement blessing write failed");
+      }
     }
   }
 }

@@ -7,6 +7,7 @@ import java.sql.SQLException;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import org.jfzr.balance.EnhanceService;
 import org.jfzr.data.Database;
 import org.jfzr.economy.zenith.StockIdentity;
 import org.jfzr.game.EnhanceSync;
@@ -24,6 +25,46 @@ final class RuneUpgradeWritingRegression {
     confirmRollback(db, "INSERT ON economy_enhance_pity", "RAISE(IGNORE)", "Enhancement progress write failed");
     confirmRollback(db, "INSERT ON economy_double_entry_journal",
         "RAISE(ABORT,'block rune journal')", "block rune journal");
+  }
+
+  static void checkNormalBlessingRollback(Database db, EnhanceService service, String triggerEvent)
+      throws Exception {
+    var before = snapshot(db);
+    long blessingMissesBefore = queryOrZero(db, "SELECT misses FROM solo_enhance_blessing WHERE instance_id=10");
+    long pityMissesBefore = tableCount(db, "economy_enhance_pity") == 0L
+        ? 0L
+        : queryOrZero(db, "SELECT misses FROM economy_enhance_pity WHERE instance_id=10");
+    PhaseDProgressionRegression.exec(db, "CREATE TRIGGER pause_normal_blessing BEFORE " + triggerEvent
+        + " BEGIN SELECT RAISE(IGNORE); END");
+    try {
+      service.apply(1, 0, 0, 4, EnhanceService.MATERIAL);
+      throw new AssertionError("Normal enhance acknowledged a missing blessing write: " + triggerEvent
+          + "; before=" + before + "; after=" + snapshot(db));
+    } catch (SQLException failure) {
+      PhaseDProgressionRegression.check(
+          failure.getMessage().contains("Enhancement blessing write failed"),
+          "report blessing write failure: " + failure.getMessage());
+    } finally {
+      PhaseDProgressionRegression.exec(db, "DROP TRIGGER pause_normal_blessing");
+    }
+    PhaseDProgressionRegression.check(snapshot(db).equals(before),
+        "rollback normal enhance values on blessing failure: " + triggerEvent);
+    PhaseDProgressionRegression.check(
+        queryOrZero(db, "SELECT misses FROM solo_enhance_blessing WHERE instance_id=10") == blessingMissesBefore,
+        "solo_enhance_blessing misses unchanged after rollback: " + triggerEvent);
+    long pityMissesAfter = tableCount(db, "economy_enhance_pity") == 0L
+        ? 0L
+        : queryOrZero(db, "SELECT misses FROM economy_enhance_pity WHERE instance_id=10");
+    PhaseDProgressionRegression.check(pityMissesAfter == pityMissesBefore,
+        "economy_enhance_pity misses unchanged after rollback: " + triggerEvent);
+  }
+
+  private static long queryOrZero(Database db, String sql) throws Exception {
+    try (Connection conn = db.open();
+        var st = conn.createStatement();
+        var rs = st.executeQuery(sql)) {
+      return rs.next() ? rs.getLong(1) : 0L;
+    }
   }
 
   private record State(
