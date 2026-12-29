@@ -100,11 +100,7 @@ public final class DailyMissionService {
         }
 
         var rule = requireRule(id);
-        if (level < rule.minLevel()
-            || level > rule.maxLevel()
-            || !rule.days().isEmpty() && !rule.days().contains(day.getDayOfWeek())
-            || !rule.prerequisite().isBlank()
-                && !completionExists(connection, owner, rule.prerequisite())) {
+        if (!isEligible(connection, owner, rule, level, day)) {
           continue;
         }
 
@@ -238,7 +234,13 @@ public final class DailyMissionService {
         return new Claimed(false, -1, null, List.of());
       }
       boolean accepted = unclaimed(connection, owner, id, period);
-      if ((!accepted && !isPointRule(rule)) || !complete(connection, owner, rule, period, level, day)) {
+      if (!accepted && !isPointRule(rule)) {
+        throw new IllegalArgumentException("Daily mission is not claimable");
+      }
+      if (!accepted && !isEligible(connection, owner, rule, level, day)) {
+        throw new IllegalArgumentException("Daily mission is not available");
+      }
+      if (!complete(connection, owner, rule, period, level, day)) {
         throw new IllegalArgumentException("Daily mission is not claimable");
       }
       recordMissionReceipt(connection, owner, id, period, now.getEpochSecond(), rule.reward().points(), accepted);
@@ -336,6 +338,15 @@ public final class DailyMissionService {
       throw new IllegalArgumentException("Weekly reward threshold not reached");
     }
     return pending;
+  }
+
+  private static boolean isEligible(
+      Connection connection, long owner, DailyMissionRules.Rule rule, int level, LocalDate day)
+      throws SQLException {
+    return level >= rule.minLevel()
+        && level <= rule.maxLevel()
+        && (rule.days().isEmpty() || rule.days().contains(day.getDayOfWeek()))
+        && (rule.prerequisite().isBlank() || completionExists(connection, owner, rule.prerequisite()));
   }
 
   private static boolean isPointRule(DailyMissionRules.Rule rule) {

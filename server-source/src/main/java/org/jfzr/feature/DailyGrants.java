@@ -197,7 +197,7 @@ public final class DailyGrants {
       statement.setLong(2, nextDayStartEpochSecond(day));
       statement.setLong(3, owner);
       statement.setLong(4, weekStartEpochSecond(day));
-      statement.setLong(5, nextDayStartEpochSecond(day));
+      statement.setLong(5, nextWeekStartEpochSecond(day));
       try (var row = statement.executeQuery()) {
         row.next();
         return new int[] {row.getInt(1), row.getInt(2)};
