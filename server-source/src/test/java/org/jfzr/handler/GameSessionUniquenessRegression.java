@@ -30,6 +30,14 @@ import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.jfzr.data.dao.CharacterDao;
+import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.gateway.UnifiedOpcodeDispatcher.Preparation;
+import org.jfzr.gateway.UnifiedOpcodeDispatcher.Target;
+import org.jfzr.pvp.PvpMatchService;
 
 public final class GameSessionUniquenessRegression {
   private static int checks;
@@ -51,6 +59,8 @@ public final class GameSessionUniquenessRegression {
       testEvictsSessionManagerPreviousOwner(ctx, handler);
       testConcurrentSwitchRace(ctx, handler);
       testMultiEventLoopConcurrentSwitchRace(ctx, handler);
+      testTakeoverCleansPvpQueueAndSharedState(ctx, handler);
+      testDispatchTargetOwnershipGate(ctx, handler);
       System.out.println("PASS GameSessionUniquenessRegression checks=" + checks);
     } finally {
       if (ctx != null) {
@@ -421,6 +431,126 @@ public final class GameSessionUniquenessRegression {
     checks++;
     if (!ok) {
       throw new AssertionError("FAIL: " + label);
+    }
+  }
+
+  private static void testTakeoverCleansPvpQueueAndSharedState(
+      GameContext ctx, GameHandler handler) throws Exception {
+    String account = "acct_takeover_cleanup";
+    long accId = ctx.accounts().findOrCreate(account, "").id();
+    CharacterDao.Character hero = ctx.characters().create(accId, 0, "TakeoverHero", 1);
+    int charId = Math.toIntExact(hero.id());
+    try (Connection conn = ctx.database().open();
+        Statement st = conn.createStatement()) {
+      st.execute(
+          "INSERT OR IGNORE INTO character_progress(character_id, current_village) VALUES("
+              + charId
+              + ", 'InitialTown')");
+    }
+    var dao = new P12WaveStateDao(ctx.database(), null);
+    var ch1 = new EmbeddedChannel();
+    var ch2 = new EmbeddedChannel();
+    try {
+      Session s1 = registerGameSession(ctx, "tk-1", ch1);
+      handler.onPacket(s1, issueSwitchPacket(ctx, account));
+      s1.selectCharacter(hero);
+      s1.currentStage("TownBeforeTakeover");
+      s1.villageEntry(true);
+      handler.partyService.createParty(s1, "TakeoverParty", "TownBeforeTakeover", 0, "", 0, 4, "", true);
+      PvpMatchService.enqueue(dao, charId, hero.name(), "RANKED_1V1");
+      check(countPvpQueueRows(ctx.database(), charId) == 1, "s1 enqueued in pvp_match_queue");
+      check(handler.partyService.memberIdsOf(charId).contains(charId), "s1 joined party");
+
+      Session s2 = registerGameSession(ctx, "tk-2", ch2);
+      handler.onPacket(s2, issueSwitchPacket(ctx, account));
+      check(s1.isRevoked() && !ch1.isOpen(), "s1 revoked and closed on takeover");
+      check(s1.isSharedStateCleaned(), "s1 shared state marked cleaned before ownership handoff");
+      check(countPvpQueueRows(ctx.database(), charId) == 0,
+          "pvp_match_queue cleared synchronously on takeover before s1 onDisconnect");
+      check(handler.partyService.memberIdsOf(charId).isEmpty(),
+          "party membership cleared synchronously on takeover");
+      check("TownBeforeTakeover".equals(queryVillage(ctx.database(), charId)),
+          "village persisted synchronously on takeover");
+      check(handler.activeGameSession(account) == s2, "activeGameSessions points to s2");
+      check(ctx.sessions().activeAccountOwner(account) == s2, "activeGameByAccount points to s2");
+
+      s2.selectCharacter(hero);
+      s2.currentStage("TownAfterTakeover");
+      s2.villageEntry(true);
+      handler.partyService.createParty(s2, "NewParty", "TownAfterTakeover", 0, "", 0, 4, "", true);
+      PvpMatchService.enqueue(dao, charId, hero.name(), "RANKED_1V1");
+      check(countPvpQueueRows(ctx.database(), charId) == 1, "s2 enqueued in pvp_match_queue");
+
+      ctx.sessions().remove(s1);
+      handler.onDisconnect(s1);
+      check(countPvpQueueRows(ctx.database(), charId) == 1,
+          "delayed s1 onDisconnect must not clear s2 pvp_match_queue");
+      check(handler.partyService.memberIdsOf(charId).contains(charId),
+          "delayed s1 onDisconnect must not kick s2 from party");
+      check(ctx.sessions().isActiveAccountOwner(s2), "s2 retains ownership after s1 onDisconnect");
+      check(handler.activeGameSession(account) == s2, "activeGameSessions retains s2 after s1 onDisconnect");
+
+      handler.onDisconnect(s2);
+      ctx.sessions().remove(s2);
+      check(countPvpQueueRows(ctx.database(), charId) == 0, "s2 onDisconnect clears s2 pvp_match_queue");
+      check("TownAfterTakeover".equals(queryVillage(ctx.database(), charId)),
+          "s2 onDisconnect persists TownAfterTakeover");
+    } finally {
+      ch1.finishAndReleaseAll();
+      ch2.finishAndReleaseAll();
+    }
+  }
+
+  private static void testDispatchTargetOwnershipGate(GameContext ctx, GameHandler handler) {
+    String account = "acct_dispatch_gate";
+    var chOwner = new EmbeddedChannel();
+    var chStale = new EmbeddedChannel();
+    try {
+      Session owner = registerGameSession(ctx, "gate-owner", chOwner);
+      handler.onPacket(owner, issueSwitchPacket(ctx, account));
+      owner.characterId(1);
+      Session stale = registerGameSession(ctx, "gate-stale", chStale);
+      stale.account(account);
+      stale.characterId(1);
+
+      var hits = new AtomicInteger();
+      var target = new Target<GameHandler>(
+          "test.ownership", Preparation.IMMEDIATE, (h, s, p) -> hits.incrementAndGet());
+      handler.dispatchTarget(stale, new Packet(OpcodeCatalog.OP_REQUEST_SERVER_TIME, new byte[0]), target, false);
+      check(hits.get() == 0, "non-owner session blocked at dispatchTarget");
+      check(!chStale.isOpen(), "non-owner channel closed by dispatchTarget");
+
+      handler.dispatchTarget(owner, new Packet(OpcodeCatalog.OP_REQUEST_SERVER_TIME, new byte[0]), target, false);
+      check(hits.get() == 1, "active owner session allowed at dispatchTarget");
+
+      ctx.sessions().remove(stale);
+      ctx.sessions().remove(owner);
+      handler.onDisconnect(owner);
+    } finally {
+      chOwner.finishAndReleaseAll();
+      chStale.finishAndReleaseAll();
+    }
+  }
+
+  private static int countPvpQueueRows(Database db, int charId) throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement ps =
+            conn.prepareStatement("SELECT COUNT(*) FROM pvp_match_queue WHERE character_id = ?")) {
+      ps.setInt(1, charId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
+    }
+  }
+
+  private static String queryVillage(Database db, int charId) throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement ps =
+            conn.prepareStatement("SELECT current_village FROM character_progress WHERE character_id = ?")) {
+      ps.setInt(1, charId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getString(1) : "";
+      }
     }
   }
 }

@@ -16,6 +16,7 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.jfzr.crypto.CryptorFactory;
 import org.jfzr.crypto.ICryptor;
 import org.jfzr.crypto.IdentityCryptor;
@@ -42,6 +43,7 @@ public final class Session {
   private volatile boolean cryptEnabled;
   private volatile boolean loginBatchSent;
   private volatile boolean revoked;
+  private final AtomicBoolean sharedStateCleaned = new AtomicBoolean(false);
   private volatile double combatPlayerMp = -1.0;
   // One authenticated selection per connection. Slots come from CharacterDao, not client payloads.
   private record ManaSeat(int character, double balance) {}
@@ -422,6 +424,14 @@ public final class Session {
 
   public boolean isRevoked() {
     return this.revoked;
+  }
+
+  public boolean tryMarkSharedStateCleaned() {
+    return this.sharedStateCleaned.compareAndSet(false, true);
+  }
+
+  public boolean isSharedStateCleaned() {
+    return this.sharedStateCleaned.get();
   }
 
   public void enableCrypt(int inputHandshakeEncKey, int inputHandshakeDecKey) {

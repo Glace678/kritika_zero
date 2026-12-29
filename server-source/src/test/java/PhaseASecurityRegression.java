@@ -1206,7 +1206,7 @@ public final class PhaseASecurityRegression {
       ctor.setAccessible(true);
       ctx = ctor.newInstance(config, gateDb);
       GameHandler handler = new GameHandler(ctx);
-      verifyUnselectedBlockedAndAllowed(handler, channel);
+      verifyUnselectedBlockedAndAllowed(ctx, handler, channel);
       verifyMissingAndValidCharacterStageOps(ctx, handler, channel);
     } finally {
       channel.finishAndReleaseAll();
@@ -1226,10 +1226,13 @@ public final class PhaseASecurityRegression {
     }
   }
 
-  private static void verifyUnselectedBlockedAndAllowed(GameHandler handler, EmbeddedChannel channel) {
+  private static void verifyUnselectedBlockedAndAllowed(
+      GameContext ctx, GameHandler handler, EmbeddedChannel channel) {
     Session lobby = new Session("sec-lobby", channel, Stage.GAME);
     lobby.account("alice");
     lobby.accountId(1L);
+    ctx.sessions().add(lobby);
+    ctx.sessions().claimAccountOwnership(lobby);
     for (int op : new int[] {26606, 37951, 43422, 0x082F, 2408}) {
       handler.onPacket(lobby, new Packet(op, new byte[0]));
     }
@@ -1257,6 +1260,8 @@ public final class PhaseASecurityRegression {
     stale.account("alice");
     stale.accountId(1L);
     stale.characterId(999999);
+    ctx.sessions().add(stale);
+    ctx.sessions().claimAccountOwnership(stale);
     handler.onPacket(stale, new Packet(26606, new byte[0]));
     handler.onPacket(stale, new Packet(37951, new byte[0]));
     List<Integer> staleOps = drainOpcodes(channel);
@@ -1269,6 +1274,8 @@ public final class PhaseASecurityRegression {
     Session valid = new Session("sec-valid", channel, Stage.GAME);
     valid.account("alice");
     valid.accountId(1L);
+    ctx.sessions().add(valid);
+    ctx.sessions().claimAccountOwnership(valid);
     var role = ctx.characters().findById(1L);
     check(role != null, "seeded character exists for stage gate regression");
     valid.selectCharacter(role);

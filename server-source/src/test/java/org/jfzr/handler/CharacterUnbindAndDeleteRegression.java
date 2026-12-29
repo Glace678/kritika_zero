@@ -117,6 +117,7 @@ public final class CharacterUnbindAndDeleteRegression {
     Session session = new Session(id, channel, Stage.GAME);
     session.account(LOGIN);
     ctx.sessions().add(session);
+    ctx.sessions().claimAccountOwnership(session);
     return session;
   }
 
@@ -260,6 +261,7 @@ public final class CharacterUnbindAndDeleteRegression {
     EmbeddedChannel ch2 = new EmbeddedChannel();
     Session session1 = newBoundSession(ctx, "s-del-1", ch1);
     Session session2 = newBoundSession(ctx, "s-del-2", ch2);
+    ctx.sessions().claimAccountOwnership(session1);
     try {
       session1.selectCharacter(charA);
       session2.selectCharacter(charA);

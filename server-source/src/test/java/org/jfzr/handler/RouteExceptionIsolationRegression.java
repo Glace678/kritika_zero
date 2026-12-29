@@ -108,12 +108,15 @@ public final class RouteExceptionIsolationRegression {
     return actor;
   }
 
-  private static Session createSession(EmbeddedChannel channel, CharacterDao.Character actor) {
+  private static Session createSession(
+      GameContext ctx, EmbeddedChannel channel, CharacterDao.Character actor) {
     Session session = new Session("route-iso-session", channel, Stage.GAME);
     session.account("route_iso_fixture");
     session.selectCharacter(actor);
     session.villageEntry(true);
     session.combatPlayerHp(100.0);
+    ctx.sessions().add(session);
+    ctx.sessions().claimAccountOwnership(session);
     return session;
   }
 
@@ -121,7 +124,7 @@ public final class RouteExceptionIsolationRegression {
       GameHandler handler, CharacterDao.Character actor) {
     EmbeddedChannel channel = new EmbeddedChannel();
     try {
-      Session session = createSession(channel, actor);
+      Session session = createSession(handler.ctx, channel, actor);
       AtomicInteger followUpCalls = new AtomicInteger();
       var positionBoom =
           new Target<GameHandler>(
@@ -156,7 +159,7 @@ public final class RouteExceptionIsolationRegression {
 
     EmbeddedChannel revokedChannel = new EmbeddedChannel();
     try {
-      Session revokedSession = createSession(revokedChannel, actor);
+      Session revokedSession = createSession(handler.ctx, revokedChannel, actor);
       var revokeAndFail =
           new Target<GameHandler>(
               "test.revoked",
@@ -175,7 +178,7 @@ public final class RouteExceptionIsolationRegression {
   private static void verifyErrorPropagates(GameHandler handler, CharacterDao.Character actor) {
     EmbeddedChannel channel = new EmbeddedChannel();
     try {
-      Session session = createSession(channel, actor);
+      Session session = createSession(handler.ctx, channel, actor);
       var fatalError =
           new Target<GameHandler>(
               "test.error",
@@ -369,7 +372,7 @@ public final class RouteExceptionIsolationRegression {
       GameContext ctx, GameHandler handler, CharacterDao.Character actor) throws Exception {
     EmbeddedChannel channel = new EmbeddedChannel();
     try {
-      Session session = createSession(channel, actor);
+      Session session = createSession(ctx, channel, actor);
       verifyInvalidArgStillSendsReject(ctx, channel, session);
 
       // Simulate transient SQL/schema failure so EconomySession.owner() fails with DB exception.
