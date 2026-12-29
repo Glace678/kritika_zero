@@ -1,0 +1,290 @@
+// 【模块职责】验证分发层非致命运行时异常统一隔离、经济瞬时异常明确回执与 Error 继续上抛。
+// 【上游入口与下游输出】独立临时 SQLite + EmbeddedChannel + 真实 GameHandler / EconomyPacketRouter。
+// 【线程模型与不变量】单 JVM 隔离夹具，每次运行使用全新临时库；不伪造成功码 0。
+// 【安全修改指南（供人类与轻量 AI 阅读）】变更分发或经济异常策略后须同步回归三类场景。
+package org.jfzr.handler;
+
+import io.netty.buffer.ByteBuf;
+import io.netty.channel.embedded.EmbeddedChannel;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.jfzr.config.ServerConfig;
+import org.jfzr.data.Database;
+import org.jfzr.data.dao.AccountDao;
+import org.jfzr.data.dao.CharacterDao;
+import org.jfzr.economy.EconomyPacketRouter;
+import org.jfzr.game.GameContext;
+import org.jfzr.gateway.UnifiedOpcodeDispatcher.Preparation;
+import org.jfzr.gateway.UnifiedOpcodeDispatcher.Target;
+import org.jfzr.protocol.FrameCodec;
+import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketReader;
+import org.jfzr.protocol.RoleListBuilder;
+import org.jfzr.session.Session;
+import org.jfzr.session.Stage;
+
+public final class RouteExceptionIsolationRegression {
+  private static final int OP_DISASSEMBLY = 0x6F6B;
+  private static final int OP_REASSIGN = 0xCA0C;
+  private static final int OP_REIDENTIFY = 0xDAFF;
+  private static final int OP_REPAIR = 0xD1E1;
+  private static final int REPLY_DISASSEMBLY = 0x4BD5;
+  private static final int REPLY_REASSIGN = 0x6A3B;
+  private static final int REPLY_REIDENTIFY = 0x3234;
+  private static final int REPLY_NOTICE = 3695;
+  private static final String REJECT = "本地交易未执行，请检查物品、条件及背包空间。";
+  private static final String TRANSIENT_FAILURE = "本地交易暂时失败，请稍后重试。";
+
+  private RouteExceptionIsolationRegression() {}
+
+  public static void main(String[] args) throws Exception {
+    Path work =
+        args.length > 0
+            ? Path.of(args[0]).toAbsolutePath().normalize()
+            : Files.createTempDirectory("route-exception-isolation-");
+    Files.createDirectories(work);
+    Path dbPath = work.resolve("fixture.sqlite");
+    Files.deleteIfExists(dbPath);
+    Path resourceRoot = prepareMinimalResources(work);
+    System.setProperty("jfzr.db.path", dbPath.toString());
+    System.setProperty("jfzr.resource.root", resourceRoot.toString());
+    System.setProperty("jfzr.resourceRoot", resourceRoot.toString());
+    System.setProperty("jfzr.frame.mode", "framed");
+    System.setProperty("singleplayer.rebalance.enabled", "true");
+    ServerConfig config = ServerConfig.load();
+    try (GameContext ctx = openContext(config)) {
+      CharacterDao.Character actor = seedActor(ctx.database());
+      GameHandler handler = new GameHandler(ctx);
+      verifyRouteRuntimeIsolation(handler, actor);
+      verifyErrorPropagates(handler, actor);
+      verifyEconomyTransientFailureReplies(ctx, handler, actor);
+    }
+    System.out.println("ROUTE_EXCEPTION_ISOLATION PASS scenarios=A,B,C");
+  }
+
+  private static Path prepareMinimalResources(Path work) throws Exception {
+    Path resourceRoot = work.resolve("resource");
+    Path formula = resourceRoot.resolve("Common/Script/Formula/ScoreFomula.lua");
+    Files.createDirectories(formula.getParent());
+    Files.writeString(
+        formula,
+        "function CalculateScore(avgChainkill, avgMultikill)\n"
+            + "  return avgChainkill * 1.0 + avgMultikill * 1.0\n"
+            + "end\n",
+        java.nio.charset.StandardCharsets.ISO_8859_1);
+    return resourceRoot;
+  }
+
+  private static GameContext openContext(ServerConfig config) throws Exception {
+    require(config.soloBalance().enabled(), "solo balance must be enabled");
+    Database db = new Database(config.databasePath(), config.soloBalance());
+    try {
+      db.applySchema();
+      var ctor = GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
+      ctor.setAccessible(true);
+      return ctor.newInstance(config, db);
+    } catch (Exception failure) {
+      db.close();
+      throw failure;
+    }
+  }
+
+  private static CharacterDao.Character seedActor(Database db) {
+    var account = new AccountDao(db).findOrCreate("route_iso_fixture", "");
+    var actor = new CharacterDao(db).create(account.id(), 0, "RouteIsoHero", 1);
+    require(actor != null && actor.id() > 0, "failed to create fixture character");
+    return actor;
+  }
+
+  private static Session createSession(EmbeddedChannel channel, CharacterDao.Character actor) {
+    Session session = new Session("route-iso-session", channel, Stage.GAME);
+    session.account("route_iso_fixture");
+    session.selectCharacter(actor);
+    session.villageEntry(true);
+    session.combatPlayerHp(100.0);
+    return session;
+  }
+
+  private static void verifyRouteRuntimeIsolation(
+      GameHandler handler, CharacterDao.Character actor) {
+    EmbeddedChannel channel = new EmbeddedChannel();
+    try {
+      Session session = createSession(channel, actor);
+      AtomicInteger followUpCalls = new AtomicInteger();
+      var positionBoom =
+          new Target<GameHandler>(
+              "test.position",
+              Preparation.POSITION,
+              (h, s, p) -> {
+                throw new IllegalStateException("simulated position runtime failure");
+              });
+      var immediateBoom =
+          new Target<GameHandler>(
+              "test.immediate",
+              Preparation.IMMEDIATE,
+              (h, s, p) -> {
+                throw new RuntimeException("simulated immediate runtime failure");
+              });
+      var healthy =
+          new Target<GameHandler>(
+              "test.healthy", Preparation.POSITION, (h, s, p) -> followUpCalls.incrementAndGet());
+
+      handler.dispatchTarget(session, new Packet(0xD1E1, new byte[0]), positionBoom, true);
+      require(channel.isOpen() && channel.isActive(), "POSITION RuntimeException closed channel");
+      handler.dispatchTarget(session, new Packet(0xD1E1, new byte[0]), healthy, true);
+      require(followUpCalls.get() == 1, "subsequent request failed after POSITION exception");
+
+      handler.dispatchTarget(session, new Packet(0x1089, new byte[0]), immediateBoom, true);
+      require(channel.isOpen() && channel.isActive(), "IMMEDIATE RuntimeException closed channel");
+      handler.dispatchTarget(session, new Packet(0x1089, new byte[0]), healthy, true);
+      require(followUpCalls.get() == 2, "subsequent request failed after IMMEDIATE exception");
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+
+    EmbeddedChannel revokedChannel = new EmbeddedChannel();
+    try {
+      Session revokedSession = createSession(revokedChannel, actor);
+      var revokeAndFail =
+          new Target<GameHandler>(
+              "test.revoked",
+              Preparation.POSITION,
+              (h, s, p) -> {
+                s.revoke();
+                throw new RuntimeException("revoked session failure");
+              });
+      handler.dispatchTarget(revokedSession, new Packet(0xD1E1, new byte[0]), revokeAndFail, true);
+      require(!revokedChannel.isOpen(), "revoked session channel must close on failure");
+    } finally {
+      revokedChannel.finishAndReleaseAll();
+    }
+  }
+
+  private static void verifyErrorPropagates(GameHandler handler, CharacterDao.Character actor) {
+    EmbeddedChannel channel = new EmbeddedChannel();
+    try {
+      Session session = createSession(channel, actor);
+      var fatalError =
+          new Target<GameHandler>(
+              "test.error",
+              Preparation.POSITION,
+              (h, s, p) -> {
+                throw new AssertionError("simulated fatal error");
+              });
+      boolean caughtError = false;
+      try {
+        handler.dispatchTarget(session, new Packet(0xD1E1, new byte[0]), fatalError, true);
+      } catch (AssertionError expected) {
+        caughtError = "simulated fatal error".equals(expected.getMessage());
+      }
+      require(caughtError, "java.lang.Error was swallowed by GameHandler");
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  private static void verifyEconomyTransientFailureReplies(
+      GameContext ctx, GameHandler handler, CharacterDao.Character actor) throws Exception {
+    EmbeddedChannel channel = new EmbeddedChannel();
+    try {
+      Session session = createSession(channel, actor);
+      verifyInvalidArgStillSendsReject(ctx, channel, session);
+
+      // Simulate transient SQL/schema failure so EconomySession.owner() fails with DB exception.
+      try (var conn = ctx.database().open();
+          var stmt = conn.createStatement()) {
+        stmt.execute("PRAGMA foreign_keys=OFF");
+        stmt.execute("DROP TABLE game_character");
+      }
+
+      assertStatusFailure(handler, channel, session, OP_DISASSEMBLY, REPLY_DISASSEMBLY);
+      assertStatusFailure(handler, channel, session, OP_REASSIGN, REPLY_REASSIGN);
+      assertStatusFailure(handler, channel, session, OP_REIDENTIFY, REPLY_REIDENTIFY);
+      assertNoticeFailure(handler, channel, session, OP_REPAIR, TRANSIENT_FAILURE);
+      verifyNoReplyWithoutCharacter(ctx, channel);
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  private static void verifyInvalidArgStillSendsReject(
+      GameContext ctx, EmbeddedChannel channel, Session session) {
+    boolean handled = EconomyPacketRouter.tryHandle(ctx, session, new Packet(OP_REPAIR, new byte[] {2}));
+    require(handled, "invalid repair packet should be handled");
+    List<Packet> replies = drain(channel);
+    require(replies.size() == 1 && replies.get(0).opcode() == REPLY_NOTICE, "expected REJECT notice");
+    require(
+        Arrays.equals(replies.get(0).body(), RoleListBuilder.wstr(REJECT)),
+        "expected REJECT message payload");
+  }
+
+  private static void assertStatusFailure(
+      GameHandler handler,
+      EmbeddedChannel channel,
+      Session session,
+      int requestOp,
+      int expectedReplyOp) {
+    handler.onPacket(session, new Packet(requestOp, new byte[0]));
+    require(channel.isOpen() && channel.isActive(), "channel closed on transient economy failure");
+    List<Packet> replies = drain(channel);
+    require(replies.size() == 1, "expected 1 reply for op 0x" + Integer.toHexString(requestOp));
+    Packet reply = replies.get(0);
+    require(reply.opcode() == expectedReplyOp, "unexpected reply opcode: 0x" + reply.opcodeHex());
+    long status = new PacketReader(reply.body()).u32();
+    require(status == 1L, "expected failure status 1, got " + status);
+  }
+
+  private static void assertNoticeFailure(
+      GameHandler handler,
+      EmbeddedChannel channel,
+      Session session,
+      int requestOp,
+      String expectedMessage) {
+    handler.onPacket(session, new Packet(requestOp, new byte[] {0}));
+    require(channel.isOpen() && channel.isActive(), "channel closed on transient repair failure");
+    List<Packet> replies = drain(channel);
+    require(replies.size() == 1, "expected 1 notice reply for repair");
+    Packet reply = replies.get(0);
+    require(reply.opcode() == REPLY_NOTICE, "expected notice opcode 3695");
+    require(
+        Arrays.equals(reply.body(), RoleListBuilder.wstr(expectedMessage)),
+        "expected transient failure message");
+  }
+
+  private static void verifyNoReplyWithoutCharacter(GameContext ctx, EmbeddedChannel channel) {
+    Session guest = new Session("route-iso-guest", channel, Stage.GAME);
+    guest.account("route_iso_fixture");
+    boolean handled = EconomyPacketRouter.tryHandle(ctx, guest, new Packet(OP_REPAIR, new byte[] {0}));
+    require(handled, "guest economy packet should still return handled");
+    require(drain(channel).isEmpty(), "must not send economy failure reply without characterId");
+  }
+
+  private static List<Packet> drain(EmbeddedChannel channel) {
+    var result = new ArrayList<Packet>();
+    channel.runPendingTasks();
+    for (ByteBuf data = channel.readOutbound(); data != null; data = channel.readOutbound()) {
+      try {
+        int length = data.readUnsignedShortLE();
+        require(data.readUnsignedShortLE() == FrameCodec.HASH_NETSTREAM, "native frame signature");
+        int opcode = data.readUnsignedShortLE();
+        require(length == data.readableBytes() + FrameCodec.HEADER_LEN, "native frame length");
+        byte[] body = new byte[data.readableBytes()];
+        data.readBytes(body);
+        result.add(new Packet(opcode, body));
+      } finally {
+        data.release();
+      }
+    }
+    return result;
+  }
+
+  private static void require(boolean condition, String message) {
+    if (!condition) {
+      throw new AssertionError(message);
+    }
+  }
+}
