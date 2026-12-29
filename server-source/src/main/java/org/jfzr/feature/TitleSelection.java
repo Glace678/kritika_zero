@@ -7,13 +7,14 @@ package org.jfzr.feature;
 
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 import org.jfzr.data.Database;
-import org.jfzr.data.dao.QuestRulesDao;
 
-/** The selected-title slots can reference only a title already earned by that same character. */
+/** The selected-title slots can reference only an active title already earned by that character. */
 public final class TitleSelection {
   public static final int SLOT_COUNT = 5;
 
@@ -21,9 +22,36 @@ public final class TitleSelection {
 
   public record Entry(int slot, String id, long oid, Map<String, Double> status) {}
 
-  private static long checkedTitleOid(Connection connection, long owner, String title)
+  public record SelectedDetail(
+      int slot,
+      String id,
+      long oid,
+      long expiresAt,
+      boolean permanent,
+      List<String> eventOptions,
+      Map<String, Double> status) {}
+
+  public record BonusSummary(
+      List<SelectedDetail> equipped,
+      Map<String, Double> totalBonuses,
+      List<String> expiredUnequipped) {}
+
+  private record OwnedTitle(
+      long oid,
+      TitleLifecycle.ParsedDefinition definition,
+      TitleLifecycle.MetaRow meta,
+      long expiresAt) {}
+
+  private record ScanResult(List<SelectedDetail> active, List<Integer> expiredSlots, List<String> expiredIds) {}
+
+  private static long nowEpochSec() {
+    return Instant.now().getEpochSecond();
+  }
+
+  private static OwnedTitle checkedOwnedTitle(
+      Connection connection, long owner, String title, long nowEpochSec, boolean requireActive)
       throws SQLException {
-    long oid;
+    boolean hasMeta = TitleLifecycle.hasMetaTable(connection);
     try (var findCharacterQuestTitle =
         connection.prepareStatement(
             """
@@ -36,15 +64,23 @@ public final class TitleSelection {
         if (!record.next()) {
           throw new IllegalArgumentException("Unowned title");
         }
-
-        oid = record.getLong(1);
-        status(record.getString(2)); // Check native definition before changing a slot.
+        long oid = record.getLong(1);
+        var definition = TitleLifecycle.parseDefinition(record.getString(2));
+        var meta = TitleLifecycle.readMeta(connection, hasMeta, owner, title);
+        long expiresAt = TitleLifecycle.resolveExpiresAt(meta, definition);
+        if (requireActive && !TitleLifecycle.isActiveAt(expiresAt, nowEpochSec)) {
+          throw new IllegalArgumentException("Expired title");
+        }
+        return new OwnedTitle(oid, definition, meta, expiresAt);
       }
     }
-    return oid;
   }
 
   public static void set(Database db, long owner, int slot, String title) {
+    setAt(db, owner, slot, title, nowEpochSec());
+  }
+
+  public static void setAt(Database db, long owner, int slot, String title, long nowEpochSec) {
     if (!db.solo().enabled() || owner <= 0 || slot < 0 || slot >= SLOT_COUNT || title == null) {
       throw new IllegalArgumentException("Invalid title selector");
     }
@@ -58,6 +94,7 @@ public final class TitleSelection {
           connection, "SELECT 1 FROM game_character WHERE id=? AND delete_at IS NULL", owner)) {
         throw new IllegalArgumentException("No active owner");
       }
+      deleteSlots(connection, owner, scanSelected(connection, owner, nowEpochSec).expiredSlots());
       if (title.isEmpty()) {
         DailyMissionService.change(
             connection,
@@ -65,13 +102,10 @@ public final class TitleSelection {
             owner,
             slot);
       } else {
-        long oid;
-        oid = checkedTitleOid(connection, owner, title);
+        long oid = checkedOwnedTitle(connection, owner, title, nowEpochSec, true).oid();
         DailyMissionService.change(
             connection,
-            """
-            DELETE FROM p4_selected_title WHERE character_id=? AND oid=? AND slot<>?
-            """,
+            "DELETE FROM p4_selected_title WHERE character_id=? AND oid=? AND slot<>?",
             owner,
             oid,
             slot);
@@ -92,60 +126,174 @@ public final class TitleSelection {
   }
 
   public static List<Entry> selected(Database db, long owner) {
-    if (!db.solo().enabled()) {
-      return List.of();
-    }
+    return selectedAt(db, owner, nowEpochSec());
+  }
 
-    try (var connection = db.open();
-        var findP =
-            connection.prepareStatement(
-                """
-                SELECT s.slot,t.title_id,t.oid,d.definition_xml FROM p4_selected_title s
-                  JOIN character_quest_title t ON t.oid=s.oid AND t.character_id=s.character_id
-                  JOIN quest_title_definition d ON d.title_id=t.title_id
-                  WHERE s.character_id=? ORDER BY s.slot
-                """)) {
-      findP.setLong(1, owner);
-      var selected = new java.util.ArrayList<Entry>();
-      try (var rows = findP.executeQuery()) {
-        while (rows.next()) {
-          selected.add(
-              new Entry(
-                  rows.getInt(1), rows.getString(2), rows.getLong(3), status(rows.getString(4))));
+  public static List<Entry> selectedAt(Database db, long owner, long nowEpochSec) {
+    var result = new ArrayList<Entry>();
+    for (SelectedDetail detail : selectedDetailsAt(db, owner, nowEpochSec)) {
+      result.add(new Entry(detail.slot(), detail.id(), detail.oid(), detail.status()));
+    }
+    return List.copyOf(result);
+  }
+
+  public static List<SelectedDetail> selectedDetails(Database db, long owner) {
+    return selectedDetailsAt(db, owner, nowEpochSec());
+  }
+
+  public static List<SelectedDetail> selectedDetailsAt(Database db, long owner, long nowEpochSec) {
+    return bonusSummary(db, owner, nowEpochSec).equipped();
+  }
+
+  public static List<String> pruneExpired(Database db, long owner) {
+    return pruneExpiredAt(db, owner, nowEpochSec());
+  }
+
+  public static List<String> pruneExpiredAt(Database db, long owner, long nowEpochSec) {
+    return bonusSummary(db, owner, nowEpochSec).expiredUnequipped();
+  }
+
+  public static boolean isOwnedActiveAt(Database db, long owner, String titleId, long nowEpochSec) {
+    if (owner <= 0 || titleId == null || titleId.isBlank()) {
+      return false;
+    }
+    try (Connection connection = db.open()) {
+      boolean hasMeta = TitleLifecycle.hasMetaTable(connection);
+      try (var find =
+          connection.prepareStatement(
+              """
+              SELECT d.definition_xml FROM character_quest_title t JOIN quest_title_definition d
+                ON d.title_id=t.title_id WHERE t.character_id=? AND t.title_id=?
+              """)) {
+        find.setLong(1, owner);
+        find.setString(2, titleId);
+        try (var rows = find.executeQuery()) {
+          if (!rows.next()) {
+            return false;
+          }
+          var definition = TitleLifecycle.parseDefinition(rows.getString(1));
+          var meta = TitleLifecycle.readMeta(connection, hasMeta, owner, titleId);
+          long expiresAt = TitleLifecycle.resolveExpiresAt(meta, definition);
+          return TitleLifecycle.isActiveAt(expiresAt, nowEpochSec);
         }
       }
-      return List.copyOf(selected);
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Cannot check owned title expiry", failure);
+    }
+  }
+
+  public static long renew(Database db, long owner, String titleId, long durationSeconds) {
+    return renewAt(db, owner, titleId, durationSeconds, nowEpochSec());
+  }
+
+  public static long renewAt(
+      Database db, long owner, String titleId, long durationSeconds, long nowEpochSec) {
+    if (owner <= 0 || titleId == null || titleId.isBlank()) {
+      throw new IllegalArgumentException("Invalid title renewal target");
+    }
+    if (durationSeconds < 0L) {
+      throw new IllegalArgumentException("Invalid title duration");
+    }
+    P4Sdb.id(titleId);
+    try (Connection connection = db.open();
+        var txn = new WriteTxn(connection)) {
+      OwnedTitle owned = checkedOwnedTitle(connection, owner, titleId, nowEpochSec, false);
+      long nextExpiry =
+          TitleLifecycle.stackedExpiry(owned.expiresAt(), durationSeconds, nowEpochSec);
+      List<String> events = TitleLifecycle.resolveEventOptions(owned.meta(), owned.definition());
+      TitleLifecycle.upsertMeta(connection, owner, titleId, events, nextExpiry);
+      txn.commit();
+      return nextExpiry;
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Cannot renew local title", failure);
+    }
+  }
+
+  public static Map<String, Double> bonuses(Database db, long owner) {
+    return bonusesAt(db, owner, nowEpochSec());
+  }
+
+  public static Map<String, Double> bonusesAt(Database db, long owner, long nowEpochSec) {
+    return bonusSummary(db, owner, nowEpochSec).totalBonuses();
+  }
+
+  public static BonusSummary bonusSummary(Database db, long owner, long nowEpochSec) {
+    if (!db.solo().enabled() || owner <= 0) {
+      return new BonusSummary(List.of(), Map.of(), List.of());
+    }
+    try (Connection connection = db.open()) {
+      ScanResult scan = scanSelected(connection, owner, nowEpochSec);
+      if (!scan.expiredSlots().isEmpty()) {
+        try (var txn = new WriteTxn(connection)) {
+          deleteSlots(connection, owner, scan.expiredSlots());
+          txn.commit();
+        }
+      }
+      var points = new TreeMap<String, Double>();
+      for (SelectedDetail detail : scan.active()) {
+        detail.status().forEach((key, value) -> points.merge(key, value, Double::sum));
+      }
+      return new BonusSummary(scan.active(), Map.copyOf(points), scan.expiredIds());
     } catch (SQLException failure) {
       throw new IllegalStateException("Cannot read selected titles", failure);
     }
   }
 
-  public static Map<String, Double> bonuses(Database db, long owner) {
-    var points = new TreeMap<String, Double>();
-    for (Entry title : selected(db, owner)) {
-      title.status().forEach((bonusesKey, v) -> points.merge(bonusesKey, v, Double::sum));
+  private static ScanResult scanSelected(Connection connection, long owner, long nowEpochSec)
+      throws SQLException {
+    boolean hasMeta = TitleLifecycle.hasMetaTable(connection);
+    var active = new ArrayList<SelectedDetail>();
+    var expiredSlots = new ArrayList<Integer>();
+    var expiredIds = new ArrayList<String>();
+    try (var findP =
+        connection.prepareStatement(
+            """
+            SELECT s.slot,t.title_id,t.oid,d.definition_xml FROM p4_selected_title s
+              JOIN character_quest_title t ON t.oid=s.oid AND t.character_id=s.character_id
+              JOIN quest_title_definition d ON d.title_id=t.title_id
+              WHERE s.character_id=? ORDER BY s.slot
+            """)) {
+      findP.setLong(1, owner);
+      try (var rows = findP.executeQuery()) {
+        while (rows.next()) {
+          collectRow(connection, hasMeta, owner, nowEpochSec, rows, active, expiredSlots, expiredIds);
+        }
+      }
     }
-    return points;
+    return new ScanResult(List.copyOf(active), List.copyOf(expiredSlots), List.copyOf(expiredIds));
   }
 
-  private static Map<String, Double> status(String xml) {
-    try {
-      var title = QuestRulesDao.parse(xml);
-      if (!title.child("EventOptionList").empty() || !title.child("PeriodOption").empty()) {
-        throw new IllegalArgumentException("Unsupported time-limited title effect");
-      }
-      var result = new TreeMap<String, Double>();
-      for (var pair : title.child("Status").pairs().entrySet()) {
-        var v = Double.parseDouble(pair.getValue());
-        if (!Double.isFinite(v)) {
-          throw new IllegalArgumentException("Invalid title status");
-        }
+  private static void collectRow(
+      Connection connection,
+      boolean hasMeta,
+      long owner,
+      long nowEpochSec,
+      java.sql.ResultSet rows,
+      List<SelectedDetail> active,
+      List<Integer> expiredSlots,
+      List<String> expiredIds)
+      throws SQLException {
+    int slot = rows.getInt(1);
+    String titleId = rows.getString(2);
+    long oid = rows.getLong(3);
+    var definition = TitleLifecycle.parseDefinition(rows.getString(4));
+    var meta = TitleLifecycle.readMeta(connection, hasMeta, owner, titleId);
+    long expiresAt = TitleLifecycle.resolveExpiresAt(meta, definition);
+    if (!TitleLifecycle.isActiveAt(expiresAt, nowEpochSec)) {
+      expiredSlots.add(slot);
+      expiredIds.add(titleId);
+      return;
+    }
+    var effectiveStatus = TitleLifecycle.effectiveStatus(definition, expiresAt, nowEpochSec);
+    var events = TitleLifecycle.resolveEventOptions(meta, definition);
+    active.add(new SelectedDetail(slot, titleId, oid, expiresAt, expiresAt <= 0L, events, effectiveStatus));
+  }
 
-        result.put(pair.getKey(), v);
-      }
-      return Map.copyOf(result);
-    } catch (Exception failure) {
-      throw new IllegalArgumentException("Invalid title definition", failure);
+  private static void deleteSlots(Connection connection, long owner, List<Integer> slots)
+      throws SQLException {
+    for (int slot : slots) {
+      DailyMissionService.change(
+          connection, "DELETE FROM p4_selected_title WHERE character_id=? AND slot=?", owner, slot);
     }
   }
 }

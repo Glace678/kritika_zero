@@ -1,0 +1,180 @@
+// 【模块职责】解析称号原版属性、校验限时/活动到期状态并计算续期叠加时间。
+// 【上游入口与下游输出】TitleSelection 与 TitleSelectionSync 调用；读写 character_quest_title_meta。
+// 【线程模型与不变量】永久称号 expires_at<=0 永不降级为限时；到期判定为 expires_at>0 且 now>=expires_at。
+// 【安全修改指南（供人类与轻量 AI 阅读）】变更后运行 LoopG09TitleSnapshotCombatPowerRegression 核验到期与续期。
+
+package org.jfzr.feature;
+
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
+import org.jfzr.data.dao.QuestAuxiliaryDao;
+import org.jfzr.data.dao.QuestRulesDao;
+
+final class TitleLifecycle {
+  private static final long EPOCH_THRESHOLD_SEC = 1_000_000_000L;
+
+  private TitleLifecycle() {}
+
+  record ParsedDefinition(
+      Map<String, Double> baseStatus,
+      Map<String, Double> periodStatus,
+      List<String> eventOptions,
+      long periodDurationSeconds,
+      long fixedExpiryEpochSec) {}
+
+  record MetaRow(boolean present, List<String> eventOptions, long expiresAt) {
+    static final MetaRow EMPTY = new MetaRow(false, List.of(), 0L);
+  }
+
+  static ParsedDefinition parseDefinition(String xml) {
+    try {
+      QuestRulesDao.Value title = QuestRulesDao.parse(xml);
+      Map<String, Double> baseStatus = parseStatusMap(title.child("Status"));
+      List<String> eventOptions = List.copyOf(title.child("EventOptionList").strings());
+      QuestRulesDao.Value periodNode = title.child("PeriodOption");
+      Map<String, Double> periodStatus =
+          periodNode.empty() ? Map.of() : parseStatusMap(periodNode.child("Status"));
+      long[] periodSpec = parsePeriodSpec(periodNode);
+      return new ParsedDefinition(
+          baseStatus, periodStatus, eventOptions, periodSpec[0], periodSpec[1]);
+    } catch (Exception failure) {
+      throw new IllegalArgumentException("Invalid title definition", failure);
+    }
+  }
+
+  private static Map<String, Double> parseStatusMap(QuestRulesDao.Value statusNode) {
+    if (statusNode.empty()) {
+      return Map.of();
+    }
+    var result = new TreeMap<String, Double>();
+    for (var pair : statusNode.pairs().entrySet()) {
+      double parsed = Double.parseDouble(pair.getValue());
+      if (!Double.isFinite(parsed)) {
+        throw new IllegalArgumentException("Invalid title status");
+      }
+      result.put(pair.getKey(), parsed);
+    }
+    return Map.copyOf(result);
+  }
+
+  private static long[] parsePeriodSpec(QuestRulesDao.Value periodNode) {
+    if (periodNode.empty()) {
+      return new long[] {0L, 0L};
+    }
+    long sec = periodNode.number("Seconds", periodNode.number("Duration", 0L));
+    if (sec > 0L) {
+      return new long[] {sec, 0L};
+    }
+    long days = periodNode.number("Days", 0L);
+    if (days > 0L) {
+      long seconds = days > Long.MAX_VALUE / 86400L ? Long.MAX_VALUE : days * 86400L;
+      return new long[] {seconds, 0L};
+    }
+    String text = periodNode.text().trim();
+    if (text.matches("[1-9][0-9]*")) {
+      long raw = Long.parseLong(text);
+      return raw > EPOCH_THRESHOLD_SEC ? new long[] {0L, raw} : new long[] {raw, 0L};
+    }
+    return new long[] {0L, 0L};
+  }
+
+  static boolean isActiveAt(long expiresAt, long nowEpochSec) {
+    return expiresAt <= 0L || nowEpochSec < expiresAt;
+  }
+
+  static long resolveExpiresAt(MetaRow meta, ParsedDefinition definition) {
+    if (meta.present()) {
+      return Math.max(0L, meta.expiresAt());
+    }
+    return Math.max(0L, definition.fixedExpiryEpochSec());
+  }
+
+  static List<String> resolveEventOptions(MetaRow meta, ParsedDefinition definition) {
+    if (meta.present() && !meta.eventOptions().isEmpty()) {
+      return meta.eventOptions();
+    }
+    return definition.eventOptions();
+  }
+
+  static Map<String, Double> effectiveStatus(
+      ParsedDefinition definition, long expiresAt, long nowEpochSec) {
+    if (!isActiveAt(expiresAt, nowEpochSec)) {
+      return Map.of();
+    }
+    if (definition.periodStatus().isEmpty()) {
+      return definition.baseStatus();
+    }
+    var merged = new TreeMap<String, Double>(definition.baseStatus());
+    definition.periodStatus().forEach((key, value) -> merged.merge(key, value, Double::sum));
+    return Map.copyOf(merged);
+  }
+
+  static long stackedExpiry(long currentExpiresAt, long durationSeconds, long nowEpochSec) {
+    if (durationSeconds < 0L) {
+      throw new IllegalArgumentException("Invalid title duration");
+    }
+    if (durationSeconds == 0L || currentExpiresAt <= 0L) {
+      return 0L;
+    }
+    long base = Math.max(currentExpiresAt, nowEpochSec);
+    if (base > Long.MAX_VALUE - durationSeconds) {
+      return Long.MAX_VALUE;
+    }
+    return base + durationSeconds;
+  }
+
+  static boolean hasMetaTable(Connection connection) throws SQLException {
+    String sql =
+        "SELECT 1 FROM sqlite_schema WHERE name='character_quest_title_meta' COLLATE NOCASE"
+            + " AND type IN ('table','view')";
+    try (PreparedStatement query = connection.prepareStatement(sql);
+        ResultSet rows = query.executeQuery()) {
+      return rows.next();
+    }
+  }
+
+  static MetaRow readMeta(Connection connection, boolean hasMeta, long owner, String titleId)
+      throws SQLException {
+    if (!hasMeta) {
+      return MetaRow.EMPTY;
+    }
+    String sql =
+        "SELECT event_options,expires_at FROM character_quest_title_meta"
+            + " WHERE character_id=? AND title_id=?";
+    try (PreparedStatement query = connection.prepareStatement(sql)) {
+      query.setLong(1, owner);
+      query.setString(2, titleId);
+      try (ResultSet rows = query.executeQuery()) {
+        if (!rows.next()) {
+          return MetaRow.EMPTY;
+        }
+        String raw = rows.getString(1);
+        List<String> events =
+            raw == null || raw.isBlank() ? List.of() : List.of(raw.split("\\|"));
+        return new MetaRow(true, events, rows.getLong(2));
+      }
+    }
+  }
+
+  static void upsertMeta(
+      Connection connection, long owner, String titleId, List<String> eventOptions, long expiresAt)
+      throws SQLException {
+    QuestAuxiliaryDao.ensureExtSchema(connection);
+    String sql =
+        "INSERT INTO character_quest_title_meta(character_id,title_id,event_options,expires_at)"
+            + " VALUES(?,?,?,?) ON CONFLICT(character_id,title_id) DO UPDATE SET"
+            + " event_options=excluded.event_options,expires_at=excluded.expires_at";
+    try (PreparedStatement statement = connection.prepareStatement(sql)) {
+      statement.setLong(1, owner);
+      statement.setString(2, titleId);
+      statement.setString(3, String.join("|", eventOptions));
+      statement.setLong(4, Math.max(0L, expiresAt));
+      statement.executeUpdate();
+    }
+  }
+}
