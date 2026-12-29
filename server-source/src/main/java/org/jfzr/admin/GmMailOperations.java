@@ -10,6 +10,11 @@ import java.sql.*;
 import java.util.*;
 
 final class GmMailOperations {
+  static final int MAX_BROADCAST_RECIPIENTS = 1000;
+  static final long MAX_BATCH_GOLD = 10_000_000_000L;
+  static final long MAX_BATCH_ITEM_QTY = 100_000L;
+  private static final String BATCH_ID_PREFIX = "mail_batch_";
+
   private final GmOperationServices services;
 
   GmMailOperations(GmOperationServices services) { this.services = services; }
@@ -71,13 +76,39 @@ final class GmMailOperations {
         });
   }
 
+  private static void requireKnownItem(Connection connection, String item) throws SQLException {
+    if (item.isEmpty()) {
+      return;
+    }
+    check(
+        scalar(
+                connection,
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='ItemInfo'")
+            == 1,
+        "item_catalog_unavailable");
+    check(scalar(connection, "SELECT COUNT(*) FROM ItemInfo WHERE Id=?", item) >= 1, "unknown_item");
+  }
+
+  private static long aggregateCap(
+      long perRecipient, int recipientCount, long maxTotal, String code) {
+    final long total;
+    try {
+      total = Math.multiplyExact(perRecipient, (long) recipientCount);
+    } catch (ArithmeticException overflow) {
+      throw new IllegalArgumentException(code, overflow);
+    }
+    check(total <= maxTotal, code);
+    return total;
+  }
+
   private static List<Long> mailRecipients(Connection connection, long owner) throws Exception {
     List<Long> recipients = new ArrayList<>();
     if (owner == 0) {
+      long total =
+          scalar(connection, "SELECT COUNT(*) FROM game_character WHERE delete_at IS NULL");
+      check(total <= MAX_BROADCAST_RECIPIENTS, "recipient_cap_exceeded");
       for (var lookup :
-          rows(
-              connection,
-              "SELECT id FROM game_character WHERE delete_at IS NULL ORDER BY id LIMIT 1000")) {
+          rows(connection, "SELECT id FROM game_character WHERE delete_at IS NULL ORDER BY id")) {
         recipients.add(((Number) lookup.get("id")).longValue());
       }
     } else {
@@ -94,7 +125,38 @@ final class GmMailOperations {
     return recipients;
   }
 
-  private static Map<String, Object> mailResponse(List<Long> mailIds, long auditId) {
+  private static List<Long> insertBatchMail(
+      Connection connection,
+      List<Long> recipients,
+      long batchMilestone,
+      String title,
+      String message,
+      long at,
+      long gold,
+      String item,
+      long qty)
+      throws SQLException {
+    List<Long> mailIds = new ArrayList<>(recipients.size());
+    for (long rid : recipients) {
+      update(
+          connection,
+          "INSERT INTO track2_mail(owner,milestone,title,message,sent_at,gold,item,quantity)"
+              + " VALUES(?,?,?,?,?,?,?,?)",
+          rid,
+          batchMilestone,
+          title,
+          message,
+          at,
+          gold,
+          item,
+          qty);
+      mailIds.add(scalar(connection, "SELECT last_insert_rowid()"));
+    }
+    return mailIds;
+  }
+
+  private static Map<String, Object> mailResponse(
+      List<Long> mailIds, long auditId, String batchId) {
     return Map.of(
         "ok",
         true,
@@ -105,7 +167,20 @@ final class GmMailOperations {
         "mailIds",
         mailIds,
         "auditId",
-        auditId);
+        auditId,
+        "batchId",
+        batchId);
+  }
+
+  private static void ensureMailTable(Connection connection) throws SQLException {
+    update(
+        connection,
+        "CREATE TABLE IF NOT EXISTS track2_mail("
+            + "id INTEGER PRIMARY KEY AUTOINCREMENT, owner INTEGER NOT NULL, milestone INTEGER NOT NULL,"
+            + "title TEXT NOT NULL, message TEXT NOT NULL, sent_at INTEGER NOT NULL,"
+            + "gold INTEGER NOT NULL DEFAULT 0, item TEXT NOT NULL DEFAULT '',"
+            + "quantity INTEGER NOT NULL DEFAULT 0, is_read INTEGER NOT NULL DEFAULT 0,"
+            + "claimed INTEGER NOT NULL DEFAULT 0, deleted INTEGER NOT NULL DEFAULT 0)");
   }
 
   private static long insertDispatchedMail(
@@ -164,24 +239,24 @@ final class GmMailOperations {
         true,
         connection -> {
           GmDataOperations.ensureSchema(connection);
-          update(
-              connection,
-              "CREATE TABLE IF NOT EXISTS track2_mail("
-                  + "id INTEGER PRIMARY KEY AUTOINCREMENT, owner INTEGER NOT NULL, milestone INTEGER NOT NULL,"
-                  + "title TEXT NOT NULL, message TEXT NOT NULL, sent_at INTEGER NOT NULL,"
-                  + "gold INTEGER NOT NULL DEFAULT 0, item TEXT NOT NULL DEFAULT '',"
-                  + "quantity INTEGER NOT NULL DEFAULT 0, is_read INTEGER NOT NULL DEFAULT 0,"
-                  + "claimed INTEGER NOT NULL DEFAULT 0, deleted INTEGER NOT NULL DEFAULT 0)");
+          requireKnownItem(connection, item);
+          ensureMailTable(connection);
           List<Long> recipients = mailRecipients(connection, owner);
+          long totalGold =
+              aggregateCap(gold, recipients.size(), MAX_BATCH_GOLD, "batch_gold_cap_exceeded");
+          long totalQty =
+              aggregateCap(qty, recipients.size(), MAX_BATCH_ITEM_QTY, "batch_item_cap_exceeded");
           long at = now();
-          long batchMilestone = -(at * 1000L + services.mailSeq().incrementAndGet());
-          List<Long> mailIds = new ArrayList<>();
+          long batchToken = at * 1000L + services.mailSeq().incrementAndGet();
+          long batchMilestone = -batchToken;
+          String batchId = BATCH_ID_PREFIX + batchToken;
+          List<Long> mailIds = new ArrayList<>(recipients.size());
           for (long rid : recipients) {
             mailIds.add(
                 insertDispatchedMail(
-                    connection, rid, user.user(), batchMilestone, at, title, message, gold, item,
-                    qty));
+                    connection, rid, user.user(), batchMilestone, at, title, message, gold, item, qty));
           }
+          Map<String, Object> after =
           long auditId =
               services.audit().append(
                   connection,
@@ -189,15 +264,78 @@ final class GmMailOperations {
                   "send_mail",
                   owner == 0 ? "all:" + recipients.size() : "char:" + owner,
                   Map.of("recipients", recipients.size()),
-                  Map.of(
-                      "mailIds", mailIds, "gold", gold, "item", item, "qty", qty, "title", title),
+                  after,
+                  batchId);
+          return mailResponse(mailIds, auditId, batchId);
+        });
+  }
+
+  private static long parseBatchMilestone(String batchId) {
+    check(batchId.startsWith(BATCH_ID_PREFIX), "batch_id");
+    String digits = batchId.substring(BATCH_ID_PREFIX.length());
+    check(digits.matches("[1-9][0-9]{0,18}"), "batch_id");
+    final long positive;
+    try {
+      positive = Long.parseLong(digits);
+    } catch (NumberFormatException ex) {
+      throw new IllegalArgumentException("batch_id", ex);
+    }
+    check(positive > 0, "batch_id");
+    return -positive;
+  }
+
+  private Map<String, Object> recallMailBatch(AdminAuth.Login user, String rawBatchId)
+      throws Exception {
+    String batchId = rawBatchId == null ? "" : rawBatchId.strip();
+    long milestone = parseBatchMilestone(batchId);
+    return services.sql().write(
+        true,
+        connection -> {
+          GmDataOperations.ensureSchema(connection);
+          int recalledCount =
+              update(
+                  connection,
+                  "UPDATE track2_mail SET deleted=1 "
+                      + "WHERE milestone=? AND claimed=0 AND deleted=0 AND milestone<0 "
+                      + "AND id IN (SELECT mail_id FROM p9_gm_mail_dispatches WHERE recalled_at IS NULL)",
+                  milestone);
+          check(recalledCount >= 1, "mail_not_recallable");
+          update(
+              connection,
+              "UPDATE p9_gm_mail_dispatches SET recalled_at=? "
+                  + "WHERE batch_milestone=? AND recalled_at IS NULL "
+                  + "AND mail_id IN (SELECT id FROM track2_mail WHERE milestone=? AND deleted=1)",
+              services.now().getAsLong(),
+              milestone,
+              milestone);
+          long auditId =
+              services.audit().append(
+                  connection,
+                  user,
+                  "recall_mail",
+                  "batch:" + batchId,
+                  Map.of("deleted", 0, "batchId", batchId),
+                  Map.of("deleted", 1, "batchId", batchId, "recalledCount", recalledCount),
                   null);
-          return mailResponse(mailIds, auditId);
+          return Map.of(
+              "ok",
+              true,
+              "action",
+              "recall_mail",
+              "batchId",
+              batchId,
+              "recalledCount",
+              recalledCount,
+              "auditId",
+              auditId);
         });
   }
 
   Map<String, Object> recallMail(AdminAuth.Login user, Map<String, String> args)
       throws Exception {
+    if (args.containsKey("batch_id")) {
+      return recallMailBatch(user, args.get("batch_id"));
+    }
     long mailId = number(args, "mail_id", 1, Integer.MAX_VALUE);
     return services.sql().write(
         true,
