@@ -10,6 +10,7 @@ import java.sql.SQLException;
 import java.util.function.Consumer;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.StageLicenseDao;
+import org.jfzr.protocol.ItemHash;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.protocol.StageLicenseCodec;
@@ -85,14 +86,83 @@ public final class DungeonEntry {
   private static StageLicenseDao.Stage enterVillage(GameContext game, Session player,
       StartStagePacket.Result request, Consumer<FrameInput> accepted, CharacterDao.Character character,
       StageLicenseDao.Stage stage, String difficulty) {
-    if (!stage.id().equals(player.currentStage()) && game.stageLicenses().refresh(character.id()).stream()
-        .noneMatch(license -> license.stageId().equals(stage.id()))) {
+    if (!hasVillageLicense(game, player, character, stage)) {
       game.sendPacket(player, new Packet(3695,
           RoleListBuilder.wstr("尚未解锁该城镇，所需等级：" + stage.minimumLevel())));
       game.sendPacket(player, new Packet(1293, StageLicenseCodec.failure(character.name(), 9)));
       return null;
     }
     return deliver(game, player, request, accepted, character, stage, difficulty, null);
+  }
+
+  public static boolean allowCrossStage(
+      GameContext gameContext, Session session, String stageId, int difficultyWire,
+      String difficulty, boolean toVillage) {
+    CharacterDao.Character character = session.characterId() > 0
+        ? gameContext.characters().findById(session.characterId()) : null;
+    if (character == null || stageId == null || stageId.isBlank()) {
+      log.warn("[dungeon-entry] cross-stage denied char={} stage={} reason=invalid character or stage",
+          session.characterId(), stageId);
+      return false;
+    }
+    StageLicenseDao.Stage stage = gameContext.stageLicenses().stageByHash(ItemHash.of(stageId));
+    if (stage == null || !stageId.equals(stage.id())) {
+      log.warn("[dungeon-entry] cross-stage denied char={} stage={} reason=unknown stage",
+          character.id(), stageId);
+      return false;
+    }
+    if (toVillage) {
+      return allowVillageCrossStage(gameContext, session, character, stage);
+    }
+    return allowDungeonCrossStage(gameContext, character, stage, difficultyWire, difficulty);
+  }
+
+  private static boolean allowVillageCrossStage(
+      GameContext game, Session player, CharacterDao.Character character, StageLicenseDao.Stage stage) {
+    if (!"VILLAGE".equalsIgnoreCase(stage.type())) {
+      log.warn("[dungeon-entry] cross-stage denied char={} stage={} reason=not a village",
+          character.id(), stage.id());
+      return false;
+    }
+    if (!hasVillageLicense(game, player, character, stage)) {
+      log.warn("[dungeon-entry] cross-stage denied char={} stage={} reason=village not unlocked",
+          character.id(), stage.id());
+      return false;
+    }
+    return true;
+  }
+
+  private static boolean allowDungeonCrossStage(
+      GameContext game, CharacterDao.Character character, StageLicenseDao.Stage stage,
+      int difficultyWire, String difficulty) {
+    if (!"STAGE".equalsIgnoreCase(stage.type()) || difficulty == null || difficulty.isBlank()) {
+      log.warn("[dungeon-entry] cross-stage denied char={} stage={} reason=invalid stage or difficulty",
+          character.id(), stage.id());
+      return false;
+    }
+    if (!game.stageLicenses().allowed(character.id(), stage.id(), difficulty)) {
+      log.warn("[dungeon-entry] cross-stage denied char={} stage={} diff={} reason=no license",
+          character.id(), stage.id(), difficulty);
+      return false;
+    }
+    if (!inRange(stage.enterLevels(), character.level())) {
+      log.warn("[dungeon-entry] cross-stage denied char={} stage={} level={} range={} reason=out of level range",
+          character.id(), stage.id(), character.level(), stage.enterLevels());
+      return false;
+    }
+    if (!hasEntry(game, stage.id(), difficultyWire)) {
+      log.warn("[dungeon-entry] cross-stage denied char={} stage={} reason=missing usable entry",
+          character.id(), stage.id());
+      return false;
+    }
+    return true;
+  }
+
+  private static boolean hasVillageLicense(
+      GameContext game, Session player, CharacterDao.Character character, StageLicenseDao.Stage stage) {
+    return stage.id().equals(player.currentStage())
+        || game.stageLicenses().refresh(character.id()).stream()
+            .anyMatch(license -> license.stageId().equals(stage.id()));
   }
 
   private static VerifiedPracticeEntry.Pose practiceEntry(
