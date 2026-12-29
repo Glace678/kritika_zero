@@ -10,13 +10,16 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.BiConsumer;
+import java.util.function.LongSupplier;
 import java.util.function.Predicate;
 import org.jfzr.feature.room.RoomInviteLobbyService;
+import org.jfzr.party.PartyModels.ActionResult;
 import org.jfzr.party.PartyModels.InviteRecord;
 import org.jfzr.party.PartyModels.JoinRequestRecord;
 import org.jfzr.party.PartyModels.LootRule;
 import org.jfzr.party.PartyModels.MemberSnapshot;
 import org.jfzr.party.PartyModels.PartySnapshot;
+import org.jfzr.party.PartyModels.Status;
 import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
 import org.jfzr.session.SessionManager;
@@ -109,6 +112,7 @@ final class PartyState {
   final RoomInviteLobbyService roomInvites;
   final Predicate<String> knownStage;
   final BiConsumer<Session, Packet> sink;
+  final LongSupplier clockNs;
   final PartyDungeonSync dungeonSync = new PartyDungeonSync();
   final Map<Integer, MutableParty> parties = new LinkedHashMap<>();
   final Map<Integer, MutableParty> byMember = new LinkedHashMap<>();
@@ -120,11 +124,86 @@ final class PartyState {
       SessionManager sessions,
       RoomInviteLobbyService roomInvites,
       Predicate<String> knownStage,
-      BiConsumer<Session, Packet> sink) {
+      BiConsumer<Session, Packet> sink,
+      LongSupplier clockNs) {
     this.sessions = sessions;
     this.roomInvites = roomInvites;
     this.knownStage = knownStage;
     this.sink = sink;
+    this.clockNs = clockNs == null ? System::nanoTime : clockNs;
+  }
+
+  long nowNs() {
+    return clockNs.getAsLong();
+  }
+
+  static String inviteKey(Session session) {
+    return session.account() + "#" + session.characterId();
+  }
+
+  static boolean inviteKeyMatchesCharId(String key, int charId) {
+    int sep = key.lastIndexOf('#');
+    if (sep < 0 || sep + 1 >= key.length()) {
+      return false;
+    }
+    return key.substring(sep + 1).equals(Integer.toString(charId));
+  }
+
+  static boolean isExpired(long createdAtNs, long nowNs, long ttlNs) {
+    return nowNs - createdAtNs >= ttlNs;
+  }
+
+  boolean isInviteActiveLocked(InviteRecord inv, long nowNs) {
+    if (isExpired(inv.createdAtNs(), nowNs, PartyModels.INVITE_TTL_NS)) {
+      return false;
+    }
+    MutableParty party = parties.get(inv.partySerial());
+    return party != null && party.leaderCharId == inv.inviterCharId();
+  }
+
+  ActionResult validateInviteAcceptLocked(InviteRecord inv, int inviteeCharId, long nowNs) {
+    if (isExpired(inv.createdAtNs(), nowNs, PartyModels.INVITE_TTL_NS)) {
+      return new ActionResult(Status.NO_PENDING_INVITE, 1, "INVITE_EXPIRED", null);
+    }
+    MutableParty p = parties.get(inv.partySerial());
+    if (p == null) {
+      return new ActionResult(Status.PARTY_NOT_FOUND, 1, "PARTY_NOT_FOUND", null);
+    }
+    if (p.leaderCharId != inv.inviterCharId()) {
+      return new ActionResult(Status.INVALID_STATE, 9, "LEADER_CHANGED", p.snapshot());
+    }
+    if (byMember.containsKey(inviteeCharId)) {
+      return new ActionResult(Status.ALREADY_IN_PARTY, 5, "ALREADY_IN_PARTY", p.snapshot());
+    }
+    if (p.members.size() >= p.maxMemberCount) {
+      return new ActionResult(Status.PARTY_FULL, 4, "PARTY_FULL", p.snapshot());
+    }
+    return null;
+  }
+
+  void clearPendingForParty(int partySerial) {
+    pendingInvites.values().removeIf(inv -> inv.partySerial() == partySerial);
+    pendingJoins.values().removeIf(req -> req.partySerial() == partySerial);
+  }
+
+  void clearPendingInvitesByInviter(int partySerial, int inviterCharId) {
+    pendingInvites.values().removeIf(
+        inv -> inv.partySerial() == partySerial && inv.inviterCharId() == inviterCharId);
+  }
+
+  void clearPendingForMemberInParty(int partySerial, int charId) {
+    pendingInvites.entrySet().removeIf(e ->
+        e.getValue().partySerial() == partySerial && inviteKeyMatchesCharId(e.getKey(), charId));
+    pendingJoins.values().removeIf(
+        req -> req.partySerial() == partySerial && req.requesterCharId() == charId);
+  }
+
+  void clearPendingInvitesForChar(int charId) {
+    pendingInvites.keySet().removeIf(key -> inviteKeyMatchesCharId(key, charId));
+  }
+
+  void clearPendingJoinsForChar(int charId) {
+    pendingJoins.values().removeIf(req -> req.requesterCharId() == charId);
   }
 
   void bridgeCreateRoom(MutableParty p, int leaderCharId) {

@@ -18,7 +18,15 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiConsumer;
+import java.util.function.LongSupplier;
+import java.util.function.Predicate;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.ConsumableUseDao;
@@ -671,6 +679,7 @@ public final class PhaseCMultiplayerRegression {
     check(seen.equals(PartyModels.PARTY_C2S_OPCODES), "expected all 17 party ops, got " + seen.size());
     testPartyCharacterUnbindAndSessionGuards();
     testEnterWaitingStateMachine();
+    testPartyInviteLifecycleTtlAndGating();
   }
 
   private static void testPartyCharacterUnbindAndSessionGuards() {
@@ -1113,6 +1122,327 @@ public final class PhaseCMultiplayerRegression {
     check(secondRun != null && !firstRunId.equals(secondRun.runId())
         && secondRun.waveIndex() == 1, "new runId created after completion");
     checkWaitingReset(f.parties(), f.partySerial(), "post-complete restart");
+  }
+
+  private static PartyRuntimeService makePartyServiceWithClock(
+      SessionManager sessions, BiConsumer<Session, Packet> sink, LongSupplier clockNs) {
+    try {
+      Constructor<PartyRuntimeService> ctor = PartyRuntimeService.class.getDeclaredConstructor(
+          SessionManager.class, RoomInviteLobbyService.class, Predicate.class,
+          BiConsumer.class, LongSupplier.class);
+      ctor.setAccessible(true);
+      return ctor.newInstance(
+          sessions, new RoomInviteLobbyService(), (Predicate<String>) st -> true, sink, clockNs);
+    } catch (Exception ex) {
+      throw new AssertionError("Failed to construct PartyRuntimeService with test clock", ex);
+    }
+  }
+
+  private static List<Integer> decodeAcceptResults(List<Packet> packets) {
+    List<Integer> codes = new ArrayList<>();
+    for (Packet pkt : packets) {
+      if (pkt.opcode() == PartyModels.OP_S2C_ACCEPT) {
+        codes.add((int) new PacketReader(pkt.body()).u32());
+      }
+    }
+    return codes;
+  }
+
+  private static void testPartyInviteLifecycleTtlAndGating() {
+    testKickedMemberCannotRejoinViaStaleInvite();
+    testFormerLeaderInviteInvalidatedOnTransferAndLeave();
+    testThirdPartyInviteBlockedWhileActiveAllowedAfterExpiryOrDisband();
+    testFullPartyInviteResponseEmitsNonZeroAcceptCode();
+    testInviteAndJoinRequestTtlExpiry();
+    testConcurrentInviteAcceptAndJoinRace50Rounds();
+  }
+
+  private static void testKickedMemberCannotRejoinViaStaleInvite() {
+    SessionManager sessions = new SessionManager();
+    Map<Integer, List<Packet>> rxPkts = new HashMap<>();
+    PartyRuntimeService parties = new PartyRuntimeService(
+        sessions, new RoomInviteLobbyService(), st -> true,
+        (peer, pkt) -> rxPkts.computeIfAbsent(peer.characterId(), k -> new ArrayList<>()).add(pkt));
+    Session alice = makeSession(sessions, 101, "Alice", "TownA", "S1", 0f, 0f);
+    Session bob = makeSession(sessions, 102, "Bob", "TownA", "S1", 5f, 0f);
+    check(parties.createParty(alice, "Sec12A", "TownA", 101, "Stage1", 1, 4, "pw1", true).status()
+        == PartyModels.Status.OK, "scenarioA create party");
+    check(parties.invite(alice, "Bob").status() == PartyModels.Status.OK, "scenarioA invite Bob");
+    check(parties.requestJoinParty(bob, "Alice", "pw1").status() == PartyModels.Status.OK,
+        "scenarioA Bob auto-joined via requestJoinParty");
+    check(parties.kick(alice, "Bob").status() == PartyModels.Status.OK, "scenarioA Alice kicked Bob");
+    rxPkts.values().forEach(List::clear);
+
+    var directReplay = parties.respondInvite(bob, 0);
+    check(directReplay.status() == PartyModels.Status.NO_PENDING_INVITE,
+        "scenarioA direct replay must return NO_PENDING_INVITE, got " + directReplay.status());
+    check(parties.getMyPartyInfo(102) == null, "scenarioA Bob stays outside party after direct replay");
+    check(!decodeAcceptResults(rxPkts.getOrDefault(102, List.of())).contains(0),
+        "scenarioA Bob must not receive OP_S2C_ACCEPT(0) on direct replay");
+
+    check(parties.handle(bob, new Packet(PartyModels.OP_C2S_ACCEPT, new PacketWriter().u32(0).toByteArray())),
+        "scenarioA wire OP_C2S_ACCEPT handled");
+    check(parties.getMyPartyInfo(102) == null, "scenarioA Bob stays outside party after wire replay");
+    check(!decodeAcceptResults(rxPkts.getOrDefault(102, List.of())).contains(0),
+        "scenarioA Bob must not receive OP_S2C_ACCEPT(0) on wire replay");
+  }
+
+  private static void testFormerLeaderInviteInvalidatedOnTransferAndLeave() {
+    SessionManager sessions = new SessionManager();
+    Map<Integer, List<Packet>> rxPkts = new HashMap<>();
+    PartyRuntimeService parties = new PartyRuntimeService(
+        sessions, new RoomInviteLobbyService(), st -> true,
+        (peer, pkt) -> rxPkts.computeIfAbsent(peer.characterId(), k -> new ArrayList<>()).add(pkt));
+    Session alice = makeSession(sessions, 101, "Alice", "TownA", "S1", 0f, 0f);
+    Session bob = makeSession(sessions, 102, "Bob", "TownA", "S1", 5f, 0f);
+    Session carol = makeSession(sessions, 103, "Carol", "TownA", "S1", 8f, 0f);
+    check(parties.createParty(alice, "Sec12B", "TownA", 101, "Stage1", 1, 4, "", true).status()
+        == PartyModels.Status.OK, "scenarioB create party");
+    check(parties.requestJoinParty(bob, "Alice", "").status() == PartyModels.Status.OK, "scenarioB Bob joins");
+    check(parties.invite(alice, "Carol").status() == PartyModels.Status.OK, "scenarioB Alice invites Carol");
+    check(parties.transferLeader(alice, "Bob").status() == PartyModels.Status.OK, "scenarioB transfer to Bob");
+    rxPkts.values().forEach(List::clear);
+
+    var afterTransfer = parties.respondInvite(carol, 0);
+    check(afterTransfer.status() != PartyModels.Status.OK && parties.getMyPartyInfo(103) == null,
+        "scenarioB Carol rejected after leader transfer, got " + afterTransfer.status());
+    check(!decodeAcceptResults(rxPkts.getOrDefault(103, List.of())).contains(0),
+        "scenarioB Carol must not receive OP_S2C_ACCEPT(0) after transfer");
+
+    check(parties.invite(bob, "Carol").status() == PartyModels.Status.OK, "scenarioB Bob invites Carol");
+    check(parties.leave(bob).status() == PartyModels.Status.OK, "scenarioB Bob leaves, Alice becomes leader");
+    rxPkts.values().forEach(List::clear);
+
+    var afterLeave = parties.respondInvite(carol, 0);
+    check(afterLeave.status() != PartyModels.Status.OK && parties.getMyPartyInfo(103) == null,
+        "scenarioB Carol rejected after leader leave, got " + afterLeave.status());
+    check(!decodeAcceptResults(rxPkts.getOrDefault(103, List.of())).contains(0),
+        "scenarioB Carol must not receive OP_S2C_ACCEPT(0) after leader leave");
+  }
+
+  private static void testThirdPartyInviteBlockedWhileActiveAllowedAfterExpiryOrDisband() {
+    SessionManager sessions = new SessionManager();
+    AtomicLong clockNs = new AtomicLong(1_000_000_000L);
+    PartyRuntimeService parties = makePartyServiceWithClock(sessions, (peer, pkt) -> {}, clockNs::get);
+    Session alice = makeSession(sessions, 101, "Alice", "TownA", "S1", 0f, 0f);
+    Session carol = makeSession(sessions, 103, "Carol", "TownA", "S1", 8f, 0f);
+    Session dave = makeSession(sessions, 104, "Dave", "TownA", "S1", 12f, 0f);
+    var pAlice = parties.createParty(alice, "PartyA", "TownA", 101, "Stage1", 1, 4, "", false);
+    var pDave = parties.createParty(dave, "PartyB", "TownA", 101, "Stage1", 1, 4, "", false);
+    check(parties.invite(alice, "Carol").status() == PartyModels.Status.OK, "scenarioC Alice invites Carol");
+
+    var hijack = parties.invite(dave, "Carol");
+    check(hijack.status() == PartyModels.Status.INVALID_STATE,
+        "scenarioC Dave invite must fail with INVALID_STATE, got " + hijack.status());
+    check(parties.respondInvite(carol, 0).status() == PartyModels.Status.OK, "scenarioC Carol accepts Alice");
+    check(parties.getMyPartyInfo(103).partySerial() == pAlice.party().partySerial(),
+        "scenarioC Carol joined Alice party, not Dave");
+
+    check(parties.leave(carol).status() == PartyModels.Status.OK, "scenarioC Carol leaves Alice");
+    check(parties.invite(alice, "Carol").status() == PartyModels.Status.OK, "scenarioC Alice re-invites Carol");
+    clockNs.addAndGet(PartyModels.INVITE_TTL_NS + 1L);
+    check(parties.invite(dave, "Carol").status() == PartyModels.Status.OK,
+        "scenarioC Dave can invite Carol after Alice invite expires");
+    check(parties.disbandParty(dave).status() == PartyModels.Status.OK, "scenarioC Dave disbands");
+    check(parties.respondInvite(carol, 0).status() == PartyModels.Status.NO_PENDING_INVITE,
+        "scenarioC disbanded party invite cleared");
+    check(pDave.party().partySerial() != pAlice.party().partySerial(), "scenarioC distinct party serials");
+  }
+
+  private static void testFullPartyInviteResponseEmitsNonZeroAcceptCode() {
+    SessionManager sessions = new SessionManager();
+    Map<Integer, List<Packet>> rxPkts = new HashMap<>();
+    PartyRuntimeService parties = new PartyRuntimeService(
+        sessions, new RoomInviteLobbyService(), st -> true,
+        (peer, pkt) -> rxPkts.computeIfAbsent(peer.characterId(), k -> new ArrayList<>()).add(pkt));
+    Session alice = makeSession(sessions, 101, "Alice", "TownA", "S1", 0f, 0f);
+    Session bob = makeSession(sessions, 102, "Bob", "TownA", "S1", 5f, 0f);
+    Session carol = makeSession(sessions, 103, "Carol", "TownA", "S1", 8f, 0f);
+    check(parties.createParty(alice, "Sec12D", "TownA", 101, "Stage1", 1, 2, "", true).status()
+        == PartyModels.Status.OK, "scenarioD create 2-member party");
+    check(parties.invite(alice, "Carol").status() == PartyModels.Status.OK, "scenarioD invite Carol");
+    check(parties.requestJoinParty(bob, "Alice", "").status() == PartyModels.Status.OK,
+        "scenarioD Bob fills last slot");
+    rxPkts.values().forEach(List::clear);
+
+    var fullRes = parties.respondInvite(carol, 0);
+    check(fullRes.status() == PartyModels.Status.PARTY_FULL && fullRes.code() == 4,
+        "scenarioD Carol full response returns PARTY_FULL(4), got " + fullRes);
+    List<Packet> carolPkts = rxPkts.getOrDefault(103, List.of());
+    List<Integer> acceptCodes = decodeAcceptResults(carolPkts);
+    check(acceptCodes.equals(List.of(4)),
+        "scenarioD Carol must receive OP_S2C_ACCEPT(4) only, got " + acceptCodes);
+    check(carolPkts.stream().noneMatch(p -> p.opcode() == PartyModels.OP_S2C_ADD),
+        "scenarioD Carol must not receive OP_S2C_ADD");
+    check(carolPkts.stream().noneMatch(p -> p.opcode() == PartyModels.OP_S2C_PARTY_INFO_RESULT),
+        "scenarioD Carol must not receive OP_S2C_PARTY_INFO_RESULT");
+    check(parties.getMyPartyInfo(103) == null && parties.memberIdsOf(101).equals(Set.of(101, 102)),
+        "scenarioD party membership unchanged");
+  }
+
+  private static void testInviteAndJoinRequestTtlExpiry() {
+    SessionManager sessions = new SessionManager();
+    AtomicLong clockNs = new AtomicLong(5_000_000_000L);
+    Map<Integer, List<Packet>> rxPkts = new HashMap<>();
+    PartyRuntimeService parties = makePartyServiceWithClock(
+        sessions,
+        (peer, pkt) -> rxPkts.computeIfAbsent(peer.characterId(), k -> new ArrayList<>()).add(pkt),
+        clockNs::get);
+    Session alice = makeSession(sessions, 101, "Alice", "TownA", "S1", 0f, 0f);
+    Session bob = makeSession(sessions, 102, "Bob", "TownA", "S1", 5f, 0f);
+    Session carol = makeSession(sessions, 103, "Carol", "TownA", "S1", 8f, 0f);
+    check(parties.createParty(alice, "Sec12E", "TownA", 101, "Stage1", 1, 4, "", false).status()
+        == PartyModels.Status.OK, "scenarioE create party");
+    check(parties.invite(alice, "Carol").status() == PartyModels.Status.OK, "scenarioE invite Carol");
+    check(parties.requestJoinParty(bob, "Alice", "").status() == PartyModels.Status.OK,
+        "scenarioE Bob requests join");
+
+    clockNs.addAndGet(Math.max(PartyModels.INVITE_TTL_NS, PartyModels.JOIN_REQUEST_TTL_NS) + 1L);
+    rxPkts.values().forEach(List::clear);
+
+    var expiredInvite = parties.respondInvite(carol, 0);
+    check(expiredInvite.status() == PartyModels.Status.NO_PENDING_INVITE && expiredInvite.code() != 0,
+        "scenarioE expired invite rejected, got " + expiredInvite);
+    check(parties.getMyPartyInfo(103) == null, "scenarioE Carol not joined on expired invite");
+    List<Integer> carolCodes = decodeAcceptResults(rxPkts.getOrDefault(103, List.of()));
+    check(!carolCodes.isEmpty() && carolCodes.stream().allMatch(c -> c != 0),
+        "scenarioE expired invite emits non-zero OP_S2C_ACCEPT, got " + carolCodes);
+
+    var expiredJoin = parties.acceptJoinParty(alice, "Bob", true);
+    check(expiredJoin.status() == PartyModels.Status.NO_PENDING_JOIN,
+        "scenarioE expired join returns NO_PENDING_JOIN, got " + expiredJoin.status());
+    check(parties.getMyPartyInfo(102) == null, "scenarioE Bob not joined on expired request");
+  }
+
+  private static void testConcurrentInviteAcceptAndJoinRace50Rounds() {
+    for (int round = 0; round < 50; round++) {
+      runConcurrentTwoInviteeRaceRound(round);
+      runConcurrentInviteVsAcceptJoinRaceRound(round);
+    }
+  }
+
+  private static void runConcurrentTwoInviteeRaceRound(int round) {
+    SessionManager sessions = new SessionManager();
+    Map<Integer, List<Packet>> rxPkts = new ConcurrentHashMap<>();
+    PartyRuntimeService parties = new PartyRuntimeService(
+        sessions, new RoomInviteLobbyService(), st -> true,
+        (peer, pkt) -> rxPkts.computeIfAbsent(peer.characterId(), k -> new CopyOnWriteArrayList<>()).add(pkt));
+    Session alice = makeSession(sessions, 101, "Alice", "TownA", "S1", 0f, 0f);
+    Session bob = makeSession(sessions, 102, "Bob", "TownA", "S1", 5f, 0f);
+    Session carol = makeSession(sessions, 103, "Carol", "TownA", "S1", 8f, 0f);
+    var created = parties.createParty(alice, "RaceInv-" + round, "TownA", 101, "Stage1", 1, 2, "", false);
+    check(parties.invite(alice, "Bob").status() == PartyModels.Status.OK, "race invite Bob");
+    check(parties.invite(alice, "Carol").status() == PartyModels.Status.OK, "race invite Carol");
+    rxPkts.values().forEach(List::clear);
+
+    CountDownLatch ready = new CountDownLatch(2);
+    CountDownLatch go = new CountDownLatch(1);
+    AtomicReference<PartyModels.ActionResult> rBob = new AtomicReference<>();
+    AtomicReference<PartyModels.ActionResult> rCarol = new AtomicReference<>();
+    Thread t1 = new Thread(() -> {
+      ready.countDown();
+      awaitLatch(go);
+      rBob.set(parties.respondInvite(bob, 0));
+    });
+    Thread t2 = new Thread(() -> {
+      ready.countDown();
+      awaitLatch(go);
+      rCarol.set(parties.respondInvite(carol, 0));
+    });
+    t1.start();
+    t2.start();
+    awaitLatch(ready);
+    go.countDown();
+    joinThread(t1);
+    joinThread(t2);
+
+    var snap = parties.getPartyInfo(created.party().partySerial());
+    check(snap != null && snap.members().size() == 2,
+        "race round " + round + " size must stay 2, got " + (snap == null ? -1 : snap.members().size()));
+    boolean bobWon = rBob.get().status() == PartyModels.Status.OK;
+    boolean carolWon = rCarol.get().status() == PartyModels.Status.OK;
+    check(bobWon ^ carolWon, "race round " + round + " exactly one winner: bob=" + rBob.get()
+        + " carol=" + rCarol.get());
+    int winnerId = bobWon ? 102 : 103;
+    int loserId = bobWon ? 103 : 102;
+    PartyModels.ActionResult loserRes = bobWon ? rCarol.get() : rBob.get();
+    check(loserRes.status() == PartyModels.Status.PARTY_FULL && loserRes.code() == 4,
+        "race round " + round + " loser must get PARTY_FULL(4), got " + loserRes);
+    check(decodeAcceptResults(rxPkts.getOrDefault(winnerId, List.of())).equals(List.of(0)),
+        "race round " + round + " winner received OP_S2C_ACCEPT(0)");
+    check(decodeAcceptResults(rxPkts.getOrDefault(loserId, List.of())).equals(List.of(4)),
+        "race round " + round + " loser received OP_S2C_ACCEPT(4) only");
+  }
+
+  private static void runConcurrentInviteVsAcceptJoinRaceRound(int round) {
+    SessionManager sessions = new SessionManager();
+    Map<Integer, List<Packet>> rxPkts = new ConcurrentHashMap<>();
+    PartyRuntimeService parties = new PartyRuntimeService(
+        sessions, new RoomInviteLobbyService(), st -> true,
+        (peer, pkt) -> rxPkts.computeIfAbsent(peer.characterId(), k -> new CopyOnWriteArrayList<>()).add(pkt));
+    Session alice = makeSession(sessions, 101, "Alice", "TownA", "S1", 0f, 0f);
+    Session bob = makeSession(sessions, 102, "Bob", "TownA", "S1", 5f, 0f);
+    Session carol = makeSession(sessions, 103, "Carol", "TownA", "S1", 8f, 0f);
+    var created = parties.createParty(alice, "RaceMix-" + round, "TownA", 101, "Stage1", 1, 2, "", false);
+    check(parties.requestJoinParty(bob, "Alice", "").status() == PartyModels.Status.OK, "mix Bob req");
+    check(parties.invite(alice, "Carol").status() == PartyModels.Status.OK, "mix Carol invite");
+    rxPkts.values().forEach(List::clear);
+
+    CountDownLatch ready = new CountDownLatch(2);
+    CountDownLatch go = new CountDownLatch(1);
+    AtomicReference<PartyModels.ActionResult> rJoin = new AtomicReference<>();
+    AtomicReference<PartyModels.ActionResult> rInvite = new AtomicReference<>();
+    Thread t1 = new Thread(() -> {
+      ready.countDown();
+      awaitLatch(go);
+      rJoin.set(parties.acceptJoinParty(alice, "Bob", true));
+    });
+    Thread t2 = new Thread(() -> {
+      ready.countDown();
+      awaitLatch(go);
+      rInvite.set(parties.respondInvite(carol, 0));
+    });
+    t1.start();
+    t2.start();
+    awaitLatch(ready);
+    go.countDown();
+    joinThread(t1);
+    joinThread(t2);
+
+    var snap = parties.getPartyInfo(created.party().partySerial());
+    check(snap != null && snap.members().size() == 2,
+        "mix race round " + round + " size must stay 2");
+    boolean bobJoined = parties.getMyPartyInfo(102) != null;
+    boolean carolJoined = parties.getMyPartyInfo(103) != null;
+    check(bobJoined ^ carolJoined, "mix race round " + round + " exactly one joined");
+    if (carolJoined) {
+      check(rInvite.get().status() == PartyModels.Status.OK
+          && decodeAcceptResults(rxPkts.getOrDefault(103, List.of())).equals(List.of(0)),
+          "mix race round " + round + " Carol won with OP_S2C_ACCEPT(0)");
+    } else {
+      check(rInvite.get().status() == PartyModels.Status.PARTY_FULL
+          && decodeAcceptResults(rxPkts.getOrDefault(103, List.of())).equals(List.of(4)),
+          "mix race round " + round + " Carol lost with PARTY_FULL and OP_S2C_ACCEPT(4)");
+    }
+  }
+
+  private static void awaitLatch(CountDownLatch latch) {
+    try {
+      latch.await();
+    } catch (InterruptedException ex) {
+      Thread.currentThread().interrupt();
+      throw new AssertionError("Interrupted while awaiting latch", ex);
+    }
+  }
+
+  private static void joinThread(Thread thread) {
+    try {
+      thread.join(5000L);
+      check(!thread.isAlive(), "race worker thread did not finish in time");
+    } catch (InterruptedException ex) {
+      Thread.currentThread().interrupt();
+      throw new AssertionError("Interrupted while joining thread", ex);
+    }
   }
 
   private static void testAoiDefaultsAndMovementBroadcast() {

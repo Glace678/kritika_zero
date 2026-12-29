@@ -16,6 +16,8 @@ import org.jfzr.protocol.PacketWriter;
 /** Verified PartySystem opcodes, immutable snapshots, and wire encoders/decoders. */
 public final class PartyModels {
   public static final int MAX_PARTY_SIZE = 4;
+  public static final long INVITE_TTL_NS = 60_000_000_000L;
+  public static final long JOIN_REQUEST_TTL_NS = 60_000_000_000L;
   public static final int TAG_DATETIME_FIELD = 38047;
   public static final int TAG_DATETIME_TYPE = 30425;
   public static final int TAG_ARRAY_TYPE = 14652;
