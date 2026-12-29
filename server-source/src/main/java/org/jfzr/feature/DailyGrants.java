@@ -140,7 +140,23 @@ public final class DailyGrants {
       return 0;
     }
 
-    return db.dailyRevival(role, stamp);
+    long revival = db.dailyRevival(role, stamp);
+    ensurePeriodicMissionsOnLogin(ctx, role);
+    return revival;
+  }
+
+  private static void ensurePeriodicMissionsOnLogin(GameContext ctx, long role) {
+    if (ctx == null || ctx.database() == null || !ctx.database().solo().enabled()) {
+      return;
+    }
+    try {
+      DailyMissionService missions = DailyMissionSync.forStageSettlement(ctx);
+      if (missions != null) {
+        missions.ensurePeriodicActive(role);
+      }
+    } catch (Exception ex) {
+      log.warn("[daily] periodic mission warmup failed role={}", role, ex);
+    }
   }
 
   static DailyMissionService.Claimed grantReward(
