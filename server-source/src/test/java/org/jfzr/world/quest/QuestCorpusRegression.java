@@ -36,6 +36,11 @@ public final class QuestCorpusRegression {
       fingerprint(Path.of(args[1]));
       return;
     }
+    if (args.length == 5 && args[0].equals("--catalog-receipt-fault")) {
+      catalogReceiptFault(Path.of(args[1]).toRealPath(), Path.of(args[2]).toRealPath(),
+          Path.of(args[3]).toRealPath(), args[4]);
+      return;
+    }
     if (args.length == 5 && args[0].equals("--defaults-fault")) {
       defaultsFault(Path.of(args[1]).toRealPath(), Path.of(args[2]).toRealPath(),
           Path.of(args[3]).toRealPath(), args[4]);
@@ -89,6 +94,77 @@ public final class QuestCorpusRegression {
       require(expected.equals(hash), "unchanged original authored tree");
       System.out.println("FINGERPRINT " + hash + " " + elapsed + " " + bytes);
     }
+  }
+
+  private static void catalogReceiptFault(Path root, Path seed, Path scratch, String fault)
+      throws Exception {
+    require(seed.getFileName().toString().equals("static-only.db"), "static projection only");
+    Path file = scratch.resolve("quest-catalog-receipt.db");
+    require(Files.notExists(file), "fresh isolated fixture");
+    String url = "jdbc:sqlite:" + seed.toUri().toASCIIString() + "?mode=ro&immutable=1";
+    try (var reference = DriverManager.getConnection(url);
+        var db = new Database(file.toString())) {
+      createFixture(db, reference);
+      QuestRulesMigration.apply(db, root.toString());
+      try (var connection = db.open();
+          var sql = connection.createStatement()) {
+        sql.execute("DELETE FROM quest_rule_definition WHERE quest_id='" + BROKEN + "'");
+        sql.execute("DELETE FROM gameplay_import_state WHERE source=" + VERSION);
+        sql.execute("INSERT INTO quest_rule_definition VALUES('local-catalog-override','MAIN',1,"
+            + "'<item/>','manual')");
+        sql.execute("CREATE TRIGGER fixture_catalog " + catalogFault(fault));
+        expectCatalogWriteFailure(db, root, fault);
+        require(number(connection, "SELECT COUNT(*) FROM quest_rule_definition WHERE quest_id='"
+            + BROKEN + "'") == 0, "rewritten definition escaped rollback");
+        require(number(connection, MARKS + VERSION) == 0, "bad marker escaped rollback");
+        sql.execute("DROP TRIGGER fixture_catalog");
+        QuestRulesMigration.apply(db, root.toString());
+        QuestRulesMigration.apply(db, root.toString());
+        verifyCatalogRepair(connection, root);
+      }
+    }
+  }
+
+  private static String catalogFault(String fault) {
+    return switch (fault) {
+      case "definition-rewritten" -> "AFTER INSERT ON quest_rule_definition WHEN NEW.quest_id='"
+          + BROKEN + "' BEGIN UPDATE quest_rule_definition SET definition_xml='<item/>' "
+          + "WHERE quest_id=NEW.quest_id; END";
+      case "source-rewritten" -> "AFTER INSERT ON quest_rule_definition WHEN NEW.quest_id='"
+          + BROKEN + "' BEGIN UPDATE quest_rule_definition SET source='wrong' "
+          + "WHERE quest_id=NEW.quest_id; END";
+      case "marker-rewritten" -> "AFTER INSERT ON gameplay_import_state WHEN NEW.source="
+          + VERSION + " BEGIN UPDATE gameplay_import_state SET stamp='bad' WHERE source=NEW.source; END";
+      default -> throw new IllegalArgumentException(fault);
+    };
+  }
+
+  private static void expectCatalogWriteFailure(Database db, Path root, String fault) {
+    try {
+      QuestRulesMigration.apply(db, root.toString());
+      throw new AssertionError("Incomplete authored quest catalog reported success: " + fault);
+    } catch (IllegalStateException failure) {
+      require(failure.getCause() instanceof java.sql.SQLException, "wrong primary catalog failure");
+    }
+  }
+
+  private static void verifyCatalogRepair(Connection connection, Path root) throws Exception {
+    var catalog = QuestXmlCorpus.read(root.resolve("Common/Database"));
+    var original = catalog.enabled().get(BROKEN);
+    require(original != null && number(connection, COUNT) == 2068, "repair did not restore one rule");
+    require(number(connection, "SELECT COUNT(*) FROM quest_rule_definition WHERE "
+        + "quest_id='local-catalog-override' AND source='manual'") == 1, "local rule overwritten");
+    try (var query = connection.prepareStatement(
+        "SELECT category,level,definition_xml,source FROM quest_rule_definition WHERE quest_id=?")) {
+      query.setString(1, BROKEN);
+      try (var row = query.executeQuery()) {
+        require(row.next() && original.rule().category().equals(row.getString(1))
+            && original.rule().level() == row.getInt(2) && original.xml().equals(row.getString(3))
+            && original.source().equals(row.getString(4)), "exact authored definition not restored");
+      }
+    }
+    require(number(connection, MARKS + VERSION) == 1, "missing final catalog marker");
+    System.out.println("PASS authored quest catalog exact rollback and retry");
   }
 
   private static void defaultsFault(Path root, Path seed, Path scratch, String mode) throws Exception {

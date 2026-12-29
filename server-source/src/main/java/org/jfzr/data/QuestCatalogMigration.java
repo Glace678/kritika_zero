@@ -77,13 +77,19 @@ final class QuestCatalogMigration {
     try (var remove = connection.prepareStatement("DELETE FROM gameplay_import_state WHERE source=?")) {
       remove.setString(1, KEY);
       remove.executeUpdate();
+      if (stamp(connection, KEY) != null) {
+        throw new java.sql.SQLException("Obsolete quest import marker was not removed");
+      }
     }
   }
 
   private static int appendMissing(Connection connection, QuestXmlCorpus.Snapshot catalog, Set<String> existing)
       throws Exception {
     int count = 0;
-    try (var insert = connection.prepareStatement(INSERT)) {
+    try (var insert = connection.prepareStatement(INSERT);
+        var read = connection.prepareStatement("""
+            SELECT category,level,definition_xml,source FROM quest_rule_definition WHERE quest_id=?
+            """)) {
       for (var entry : catalog.enabled().values()) {
         var rule = entry.rule();
         if (existing.contains(rule.id())) {
@@ -94,10 +100,27 @@ final class QuestCatalogMigration {
         insert.setInt(3, rule.level());
         insert.setString(4, entry.xml());
         insert.setString(5, entry.source());
-        count += insert.executeUpdate();
+        if (insert.executeUpdate() != 1) {
+          throw new java.sql.SQLException("Quest rule was not saved: " + rule.id());
+        }
+        verifyInserted(read, entry);
+        count++;
       }
     }
     return count;
+  }
+
+  private static void verifyInserted(java.sql.PreparedStatement read, QuestXmlCorpus.Definition entry)
+      throws java.sql.SQLException {
+    var rule = entry.rule();
+    read.setString(1, rule.id());
+    try (var row = read.executeQuery()) {
+      if (!row.next() || !rule.category().equals(row.getString(1))
+          || rule.level() != row.getInt(2) || !entry.xml().equals(row.getString(3))
+          || !entry.source().equals(row.getString(4))) {
+        throw new java.sql.SQLException("Quest rule changed while writing: " + rule.id());
+      }
+    }
   }
 
   private static Set<SourceRow> sourceRows(Connection connection) throws Exception {
@@ -158,7 +181,7 @@ final class QuestCatalogMigration {
     try (var insert = connection.prepareStatement(sql)) {
       insert.setString(1, source);
       insert.setString(2, stamp);
-      if (insert.executeUpdate() != 1) {
+      if (insert.executeUpdate() != 1 || !stamp.equals(stamp(connection, source))) {
         throw new java.sql.SQLException("Quest import marker was not saved: " + source);
       }
     }
