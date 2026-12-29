@@ -5,8 +5,10 @@
 package org.jfzr.handler;
 
 import io.netty.buffer.ByteBuf;
+import io.netty.channel.DefaultEventLoopGroup;
 import io.netty.channel.embedded.EmbeddedChannel;
 import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -14,7 +16,10 @@ import java.sql.Connection;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.config.ServerConfig;
@@ -43,7 +48,9 @@ public final class GameSessionUniquenessRegression {
       var handler = new GameHandler(ctx);
       testKickOldKeepNew(ctx, handler);
       testOldDisconnectPreservesNewSession(ctx, handler);
+      testEvictsSessionManagerPreviousOwner(ctx, handler);
       testConcurrentSwitchRace(ctx, handler);
+      testMultiEventLoopConcurrentSwitchRace(ctx, handler);
       System.out.println("PASS GameSessionUniquenessRegression checks=" + checks);
     } finally {
       if (ctx != null) {
@@ -71,6 +78,9 @@ public final class GameSessionUniquenessRegression {
       check(s1.isRevoked(), "s1 revoked after s2 switch");
       check(!ch1.isOpen(), "s1 channel closed after s2 switch");
       check(!s2.isRevoked() && ch2.isOpen(), "s2 remains active");
+      check(activeGameSession(handler, account) == s2, "activeGameSessions points to s2");
+      check(ctx.sessions().isActiveAccountOwner(s2), "SessionManager owner is s2");
+      check(!ctx.sessions().isActiveAccountOwner(s1), "SessionManager no longer owned by s1");
       drainOutbound(ch1);
       drainOutbound(ch2);
 
@@ -123,10 +133,145 @@ public final class GameSessionUniquenessRegression {
     }
   }
 
+  private static void testEvictsSessionManagerPreviousOwner(GameContext ctx, GameHandler handler) {
+    String account = "acct_owner_prev_only";
+    var chOld = new EmbeddedChannel();
+    var chNew = new EmbeddedChannel();
+    try {
+      Session staleOwner = new Session("stale-owner", chOld, Stage.GAME);
+      staleOwner.account(account);
+      ctx.sessions().claimAccountOwnership(staleOwner);
+      check(ctx.sessions().isActiveAccountOwner(staleOwner), "staleOwner pre-registered in SessionManager");
+
+      Session incoming = registerGameSession(ctx, "incoming-owner", chNew);
+      handler.onPacket(incoming, issueSwitchPacket(ctx, account));
+      check(staleOwner.isRevoked() && !chOld.isOpen(), "ownerPrev evicted and closed");
+      check(!incoming.isRevoked() && chNew.isOpen(), "incoming remains active");
+      check(activeGameSession(handler, account) == incoming, "activeGameSessions points to incoming");
+      check(ctx.sessions().isActiveAccountOwner(incoming), "SessionManager owner is incoming");
+      check(!ctx.sessions().isActiveAccountOwner(staleOwner), "staleOwner no longer owner");
+
+      ctx.sessions().remove(incoming);
+      handler.onDisconnect(incoming);
+    } finally {
+      chOld.finishAndReleaseAll();
+      chNew.finishAndReleaseAll();
+    }
+  }
+
   private static void testConcurrentSwitchRace(GameContext ctx, GameHandler handler) throws Exception {
     for (int round = 0; round < 20; round++) {
       String account = "acct_race_" + round;
       runConcurrentRound(ctx, handler, account, round);
+    }
+  }
+
+  private static void testMultiEventLoopConcurrentSwitchRace(
+      GameContext ctx, GameHandler handler) throws Exception {
+    DefaultEventLoopGroup eventLoops = new DefaultEventLoopGroup(3);
+    try {
+      for (int round = 0; round < 50; round++) {
+        int participants = (round % 2 == 0) ? 2 : 3;
+        runEventLoopRaceRound(ctx, handler, eventLoops, "acct_el_race_" + round, round, participants);
+      }
+    } finally {
+      eventLoops.shutdownGracefully(0, 2, TimeUnit.SECONDS).sync();
+    }
+  }
+
+  private static void runEventLoopRaceRound(
+      GameContext ctx,
+      GameHandler handler,
+      DefaultEventLoopGroup eventLoops,
+      String account,
+      int round,
+      int participants) throws Exception {
+    var channels = new ArrayList<EmbeddedChannel>(participants);
+    var sessions = new ArrayList<Session>(participants);
+    var packets = new ArrayList<Packet>(participants);
+    for (int i = 0; i < participants; i++) {
+      var ch = new EmbeddedChannel();
+      channels.add(ch);
+      sessions.add(registerGameSession(ctx, "el-" + round + "-" + i, ch));
+      packets.add(issueSwitchPacket(ctx, account));
+    }
+    var barrier = new CyclicBarrier(participants);
+    var failure = new AtomicReference<Throwable>();
+    var futures = new ArrayList<Future<?>>(participants);
+    for (int i = 0; i < participants; i++) {
+      final Session s = sessions.get(i);
+      final Packet p = packets.get(i);
+      futures.add(
+          eventLoops.next().submit(() -> {
+            try {
+              barrier.await(5, TimeUnit.SECONDS);
+              handler.onPacket(s, p);
+            } catch (Throwable ex) {
+              failure.compareAndSet(null, ex);
+            }
+          }));
+    }
+    try {
+      for (Future<?> f : futures) {
+        f.get(5, TimeUnit.SECONDS);
+      }
+      if (failure.get() != null) {
+        throw new AssertionError("event-loop concurrent switch threw exception", failure.get());
+      }
+      assertSingleWinnerAndDualTableParity(ctx, handler, account, sessions, channels, "el-round=" + round);
+    } finally {
+      for (Session s : sessions) {
+        ctx.sessions().remove(s);
+        handler.onDisconnect(s);
+      }
+      for (EmbeddedChannel ch : channels) {
+        ch.finishAndReleaseAll();
+      }
+    }
+  }
+
+  private static void assertSingleWinnerAndDualTableParity(
+      GameContext ctx,
+      GameHandler handler,
+      String account,
+      List<Session> sessions,
+      List<EmbeddedChannel> channels,
+      String tag) {
+    Session winner = null;
+    for (int i = 0; i < sessions.size(); i++) {
+      Session s = sessions.get(i);
+      EmbeddedChannel ch = channels.get(i);
+      boolean alive = !s.isRevoked() && ch.isOpen();
+      boolean dead = s.isRevoked() && !ch.isOpen();
+      check(alive || dead, tag + " session in consistent state id=" + s.id()
+          + " revoked=" + s.isRevoked() + " open=" + ch.isOpen());
+      if (alive) {
+        check(winner == null, tag + " duplicate surviving session " + s.id());
+        winner = s;
+      }
+    }
+    check(winner != null, tag + " mutual kill detected (zero surviving sessions)");
+    check(activeGameSession(handler, account) == winner,
+        tag + " activeGameSessions mismatch for account=" + account);
+    check(ctx.sessions().isActiveAccountOwner(winner),
+        tag + " SessionManager owner mismatch for winner=" + winner.id());
+    for (Session s : sessions) {
+      if (s != winner) {
+        check(!ctx.sessions().isActiveAccountOwner(s),
+            tag + " evicted session still marked owner id=" + s.id());
+      }
+    }
+  }
+
+  @SuppressWarnings("unchecked")
+  private static Session activeGameSession(GameHandler handler, String account) {
+    try {
+      Field field = GameHandler.class.getDeclaredField("activeGameSessions");
+      field.setAccessible(true);
+      Map<String, Session> map = (Map<String, Session>) field.get(handler);
+      return map.get(account);
+    } catch (ReflectiveOperationException ex) {
+      throw new AssertionError("failed to inspect GameHandler.activeGameSessions", ex);
     }
   }
 
@@ -149,14 +294,8 @@ public final class GameSessionUniquenessRegression {
       if (failure.get() != null) {
         throw new AssertionError("concurrent switch threw exception", failure.get());
       }
-      boolean s1Alive = !s1.isRevoked() && ch1.isOpen();
-      boolean s2Alive = !s2.isRevoked() && ch2.isOpen();
-      boolean s1Dead = s1.isRevoked() && !ch1.isOpen();
-      boolean s2Dead = s2.isRevoked() && !ch2.isOpen();
-      check((s1Alive && s2Dead) || (s2Alive && s1Dead),
-          "exactly one active session after race round=" + round
-              + " s1(revoked=" + s1.isRevoked() + ",open=" + ch1.isOpen() + ")"
-              + " s2(revoked=" + s2.isRevoked() + ",open=" + ch2.isOpen() + ")");
+      assertSingleWinnerAndDualTableParity(
+          ctx, handler, account, List.of(s1, s2), List.of(ch1, ch2), "race-round=" + round);
     } finally {
       ctx.sessions().remove(s1);
       ctx.sessions().remove(s2);

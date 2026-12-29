@@ -139,16 +139,6 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
       if (!evictDuplicateGameSessions(clientSession)) {
         return;
       }
-      Session previous = this.ctx.sessions().claimAccountOwnership(clientSession);
-      if (previous != null) {
-        previous.revoke();
-        closeChannelQuietly(previous);
-        log.info(
-            "[Game] 账号顶号踢旧 account={} newSession={} previousSession={}",
-            clientSession.account(),
-            clientSession.id(),
-            previous.id());
-      }
       this.ctx.observeReturneeLogin(clientSession);
     } else if (packet.opcode() == OP_SWITCH_CHANNEL) {
       closeChannelQuietly(clientSession);
@@ -198,23 +188,13 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
       return true;
     }
     Set<Session> evicted = new LinkedHashSet<>();
+    boolean claimed;
     synchronized (this.switchEvictionLock) {
-      if (clientSession.isRevoked()) {
-        closeChannelQuietly(clientSession);
-        return false;
-      }
-      Session previous = this.activeGameSessions.put(account, clientSession);
-      if (previous != null && previous != clientSession) {
-        evicted.add(previous);
-      }
-      for (Session other : this.ctx.sessions().byStage(Stage.GAME)) {
-        if (other != clientSession && account.equals(other.account())) {
-          evicted.add(other);
-        }
-      }
-      for (Session oldSession : evicted) {
-        oldSession.revoke();
-      }
+      claimed = claimAndCollectEvictionsLocked(account, clientSession, evicted);
+    }
+    if (!claimed) {
+      closeChannelQuietly(clientSession);
+      return false;
     }
     for (Session oldSession : evicted) {
       log.warn(
@@ -223,6 +203,30 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
           oldSession.id(),
           clientSession.id());
       closeChannelQuietly(oldSession);
+    }
+    return true;
+  }
+
+  private boolean claimAndCollectEvictionsLocked(
+      String account, Session clientSession, Set<Session> evicted) {
+    if (clientSession.isRevoked()) {
+      return false;
+    }
+    Session previous = this.activeGameSessions.put(account, clientSession);
+    if (previous != null && previous != clientSession) {
+      evicted.add(previous);
+    }
+    Session ownerPrev = this.ctx.sessions().claimAccountOwnership(clientSession);
+    if (ownerPrev != null && ownerPrev != clientSession) {
+      evicted.add(ownerPrev);
+    }
+    for (Session other : this.ctx.sessions().byStage(Stage.GAME)) {
+      if (other != clientSession && account.equals(other.account())) {
+        evicted.add(other);
+      }
+    }
+    for (Session oldSession : evicted) {
+      oldSession.revoke();
     }
     return true;
   }
