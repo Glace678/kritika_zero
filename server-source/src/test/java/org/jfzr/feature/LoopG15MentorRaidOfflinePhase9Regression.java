@@ -16,7 +16,9 @@ import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Properties;
 import java.util.UUID;
 import org.jfzr.balance.SoloBalance;
@@ -27,6 +29,9 @@ import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.Phase9Wire;
+import org.jfzr.protocol.RoleListBuilder;
+import org.jfzr.session.Session;
+import org.jfzr.social.community.FriendLedger;
 
 public final class LoopG15MentorRaidOfflinePhase9Regression {
   private static int assertions;
@@ -435,6 +440,139 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
     check(pw.size() > 0, "null market view and negative timestamp serialize safely");
   }
 
+  private static Session socialSession(int characterId, long accountId, String login) {
+    Session session = new Session("g15-social-" + characterId, null, null);
+    session.characterId(characterId);
+    session.accountId(accountId);
+    session.account(login);
+    session.playerSerial(characterId + 800);
+    return session;
+  }
+
+  private static Map<String, Object> callFriendSystem(
+      P12WaveStateDao dao, Session session, int opcode, byte[] body, boolean expectSuccess) {
+    Map<String, Object> reply = new HashMap<>();
+    P12FriendMentorService.handleFriendSystem(
+        dao, session.characterId(), session, new Packet(opcode, body), reply);
+    boolean accepted = !reply.containsKey("Result");
+    check(
+        accepted == expectSuccess,
+        "friendSystem status mismatch for 0x" + Integer.toHexString(opcode) + ": " + reply);
+    return reply;
+  }
+
+  private static void expectBlockedByMentor(Runnable op, String msg) {
+    try {
+      op.run();
+    } catch (BusinessRejectionException ex) {
+      check("blocked_by_mentor".equals(ex.getMessage()), msg + " reason=" + ex.getMessage());
+      return;
+    }
+    throw new AssertionError("Expected blocked_by_mentor: " + msg);
+  }
+
+  private static void testMentorAccountBlocklistFlow(Database db) throws Exception {
+    P12WaveStateDao dao = new P12WaveStateDao(db);
+    exec(
+        db,
+        "INSERT INTO account(id,login,password_hash) VALUES "
+            + "(1001,'AliceAcc',''),(1002,'BobAcc','')");
+    exec(
+        db,
+        "INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,gold) VALUES "
+            + "(101,1001,0,'Alice',1,70,10000),"
+            + "(104,1001,1,'AliceAlt',1,65,10000),"
+            + "(102,1002,0,'Bob',2,25,5000),"
+            + "(105,1002,1,'BobAlt',2,22,5000)");
+    Session alice = socialSession(101, 1001L, "AliceAcc");
+    Session aliceAlt = socialSession(104, 1001L, "AliceAcc");
+    Session bob = socialSession(102, 1002L, "BobAcc");
+    Session bobAlt = socialSession(105, 1002L, "BobAcc");
+
+    long aliceReg = P12FriendMentorService.registerMentor(dao, 101, "Alice", 0, "A", "Hi");
+    long aliceAltReg = P12FriendMentorService.registerMentor(dao, 104, "AliceAlt", 0, "AA", "Hi");
+
+    // 1. Alice(101) blocks Bob(102) -> Bob(102) and BobAlt(105) cannot apply to AliceAlt(104)
+    callFriendSystem(dao, alice, P12FriendMentorService.OP_ADD_BLOCKING, RoleListBuilder.wstr("Bob"), true);
+    try (Connection conn = db.open()) {
+      check(FriendLedger.isAccountBlockedBy(conn, 1001L, 1002L), "account 1001 blocks 1002");
+      check(!FriendLedger.isAccountBlockedBy(conn, 1002L, 1001L), "account 1002 does not block 1001");
+      check(FriendLedger.isBlockedBetweenAccounts(conn, 1001L, 1002L), "bidirectional block A->B");
+      check(FriendLedger.isBlockedBetweenAccounts(conn, 1002L, 1001L), "bidirectional block B->A");
+    }
+    long bindingsBefore = scalar(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE mentor_id IN (101,104)");
+    expectBlockedByMentor(
+        () -> P12FriendMentorService.applyMentor(dao, aliceAltReg, 104, 102),
+        "Bob applyMentor to AliceAlt rejected");
+    expectBlockedByMentor(
+        () -> P12FriendMentorService.applyMentor(dao, aliceAltReg, 104, 105),
+        "BobAlt applyMentor to AliceAlt rejected");
+    byte[] applyAliceAlt = new PacketWriter().u64(aliceAltReg).u64(104L).toByteArray();
+    callFriendSystem(dao, bob, P12FriendMentorService.OP_APPLY_MENTOR, applyAliceAlt, false);
+    callFriendSystem(dao, bobAlt, P12FriendMentorService.OP_APPLY_MENTOR, applyAliceAlt, false);
+    check(
+        scalar(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE mentor_id IN (101,104)") == bindingsBefore,
+        "blocked applyMentor inserted no binding");
+
+    // Unblock Alice -> Bob so Bob can submit a PENDING application
+    callFriendSystem(dao, alice, P12FriendMentorService.OP_DELETE_BLOCKING, RoleListBuilder.wstr("Bob"), true);
+
+    // 2. Bob(102) applies to Alice(101) -> Bob blocks Alice -> PENDING becomes BROKEN, reply rejected
+    byte[] applyAlice = new PacketWriter().u64(aliceReg).u64(101L).toByteArray();
+    Map<String, Object> applied =
+        callFriendSystem(dao, bob, P12FriendMentorService.OP_APPLY_MENTOR, applyAlice, true);
+    long pendingId = ((Number) applied.get("OidApply")).longValue();
+    check(
+        scalar(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='PENDING'", pendingId) == 1,
+        "pending mentor application created");
+    callFriendSystem(dao, bob, P12FriendMentorService.OP_ADD_BLOCKING, RoleListBuilder.wstr("Alice"), true);
+    check(
+        scalar(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='BROKEN'", pendingId) == 1,
+        "OP_ADD_BLOCKING broke pending mentor application");
+    check(
+        !P12FriendMentorService.replyMentor(dao, 101, pendingId, true),
+        "replyMentor rejects broken application after blocking");
+    callFriendSystem(
+        dao,
+        alice,
+        P12FriendMentorService.OP_REPLY_MENTOR,
+        new PacketWriter().u64(pendingId).toByteArray(),
+        false);
+    check(
+        scalar(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='ACTIVE'", pendingId) == 0,
+        "blocked pending application never becomes ACTIVE");
+
+    // 3. Legacy pre-existing PENDING row while blocked in either direction -> replyMentor returns false
+    exec(
+        db,
+        "INSERT INTO p12_mentor_binding(regist_id,mentor_id,apprentice_id,status,milestone_points,graduation_claimed,updated_at) "
+            + "VALUES(" + aliceReg + ",101,102,'PENDING',0,0,1)");
+    long legacyPendingId =
+        scalar(db, "SELECT id FROM p12_mentor_binding WHERE mentor_id=101 AND apprentice_id=102 AND status='PENDING'");
+    check(
+        !P12FriendMentorService.replyMentor(dao, 101, legacyPendingId, true),
+        "legacy PENDING binding rejected by replyMentor while blocked");
+    check(
+        scalar(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='PENDING'", legacyPendingId) == 1,
+        "legacy PENDING binding not promoted to ACTIVE");
+    exec(db, "UPDATE p12_mentor_binding SET status='BROKEN' WHERE id=" + legacyPendingId);
+
+    // 4. Positive control: OP_DELETE_BLOCKING restores normal apply + accept flow
+    callFriendSystem(dao, bob, P12FriendMentorService.OP_DELETE_BLOCKING, RoleListBuilder.wstr("Alice"), true);
+    long restoredApplyId =
+        ((Number) callFriendSystem(dao, bob, P12FriendMentorService.OP_APPLY_MENTOR, applyAlice, true).get("OidApply"))
+            .longValue();
+    callFriendSystem(
+        dao,
+        alice,
+        P12FriendMentorService.OP_REPLY_MENTOR,
+        new PacketWriter().u64(restoredApplyId).toByteArray(),
+        true);
+    check(
+        scalar(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='ACTIVE'", restoredApplyId) == 1,
+        "unblocking restores normal mentor apply and accept");
+  }
+
   public static void main(String[] args) throws Exception {
     Path dir = Files.createTempDirectory("loop-g15-reg-");
     Properties props = new Properties();
@@ -442,6 +580,7 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
     try (Database db = new Database(dir.resolve("g15.db").toString(), SoloBalance.from(props))) {
       seedCharacters(db);
       testMentorGraduationAndReadModel(db);
+      testMentorAccountBlocklistFlow(db);
       testSoloRaidAndActivityRank(db);
       testOfflineAndPhase9Wiring(dir, db);
     }
