@@ -141,6 +141,7 @@ public final class DailyGrants {
     }
 
     long revived = db.dailyRevival(role, stamp);
+    ensurePeriodicMissionsOnLogin(ctx, role);
     if (ctx != null && session != null) {
       try {
         DailyMissionSync.pushAchievement(ctx, session, role);
@@ -149,6 +150,20 @@ public final class DailyGrants {
       }
     }
     return revived;
+  }
+
+  private static void ensurePeriodicMissionsOnLogin(GameContext ctx, long role) {
+    if (ctx == null || ctx.database() == null || !ctx.database().solo().enabled()) {
+      return;
+    }
+    try {
+      DailyMissionService missions = DailyMissionSync.forStageSettlement(ctx);
+      if (missions != null) {
+        missions.ensurePeriodicActive(role);
+      }
+    } catch (Exception ex) {
+      log.warn("[daily] periodic mission warmup failed role={}", role, ex);
+    }
   }
 
   static DailyMissionService.Claimed grantReward(

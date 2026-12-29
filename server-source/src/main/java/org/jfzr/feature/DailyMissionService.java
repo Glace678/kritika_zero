@@ -118,16 +118,7 @@ public final class DailyMissionService {
           continue;
         }
 
-        change(
-            connection,
-            """
-            INSERT INTO p4_daily_mission(owner,mission,period,accepted_at) VALUES(?,?,?,?)
-            ON CONFLICT(owner,mission,period) DO NOTHING
-            """,
-            owner,
-            rule.id(),
-            period,
-            now.getEpochSecond());
+        insertActive(connection, owner, rule.id(), period, now);
         var remaining = remainingTargets(connection, owner, id, period, rule);
         boolean completable = rule.event() == null
             ? withinCompletionLevel(rule, level) : remaining.containsValue(0);
@@ -146,29 +137,44 @@ public final class DailyMissionService {
       var now = clock.instant();
       var day = DailyGrants.businessDay(now);
       int level = level(connection, owner);
-      if (level < rule.minLevel()
-          || level > rule.maxLevel()
-          || !rule.days().isEmpty() && !rule.days().contains(day.getDayOfWeek())) {
+      if (!matchesLevelAndDay(rule, level, day)) {
         throw new IllegalArgumentException("Daily mission is not available");
       }
-      if (!rule.prerequisite().isBlank()
-          && !completionExists(connection, owner, rule.prerequisite())) {
+      if (!isEligible(connection, owner, rule, level, day)) {
         throw new IllegalArgumentException("Daily mission prerequisite is not complete");
       }
-      int result =
-          change(
-              connection,
-              """
-              INSERT INTO p4_daily_mission(owner,mission,period,accepted_at) VALUES(?,?,?,?)
-              ON CONFLICT(owner,mission,period) DO NOTHING
-              """,
-              owner,
-              rule.id(),
-              key(day, rule),
-              now.getEpochSecond());
+      int result = insertActive(connection, owner, rule.id(), key(day, rule), now);
       txn.commit();
       return result == 1;
     }
+  }
+
+  public int ensurePeriodicActive(long owner) throws SQLException {
+    requireEnabled();
+    try (var connection = db.open(); var txn = new WriteTxn(connection)) {
+      int inserted = ensurePeriodicActive(connection, owner, clock.instant());
+      txn.commit();
+      return inserted;
+    }
+  }
+
+  int ensurePeriodicActive(Connection connection, long owner, Instant now) throws SQLException {
+    requireEnabled();
+    LocalDate day = DailyGrants.businessDay(now);
+    int level = level(connection, owner);
+    int inserted = 0;
+    for (DailyMissionRules.Rule rule : rules.rules().values()) {
+      if (!isPeriodicActivatable(rule)) {
+        continue;
+      }
+      String period = key(day, rule);
+      if (isClaimed(connection, owner, rule.id(), period)
+          || !isEligible(connection, owner, rule, level, day)) {
+        continue;
+      }
+      inserted += insertActive(connection, owner, rule.id(), period, now);
+    }
+    return inserted;
   }
 
   /**
@@ -191,42 +197,64 @@ public final class DailyMissionService {
       P4Sdb.id(subject);
     }
 
-    var day = currentDay();
+    var now = clock.instant();
+    var day = DailyGrants.businessDay(now);
+    var eligible = collectEligibleRules(connection, owner, kind, subject, now, day);
+    if (eligible.isEmpty()
+        || change(
+                connection,
+                "INSERT INTO p4_daily_evidence(owner,event_id) VALUES(?,?) ON CONFLICT(owner,event_id) DO NOTHING",
+                owner,
+                eventId)
+            != 1) {
+      return;
+    }
+    for (var rule : eligible) {
+      String target = rule.targets().containsKey(subject) ? subject : "*";
+      change(
+          connection,
+          "INSERT INTO p4_daily_counter(owner,mission,period,target,count) VALUES(?,?,?,?,1)"
+              + " ON CONFLICT(owner,mission,period,target) DO UPDATE SET count=min(count+1,?)",
+          owner,
+          rule.id(),
+          key(day, rule),
+          target,
+          rule.targets().get(target));
+    }
+  }
+
+  private List<DailyMissionRules.Rule> collectEligibleRules(
+      Connection connection,
+      long owner,
+      DailyMissionRules.Event kind,
+      String subject,
+      Instant now,
+      LocalDate day)
+      throws SQLException {
+    Integer cachedLevel = null;
     var eligible = new ArrayList<DailyMissionRules.Rule>();
     for (DailyMissionRules.Rule rule : rules.rules().values()) {
       if (rule.event() != kind
           || !(rule.targets().containsKey("*") || rule.targets().containsKey(subject))) {
         continue;
       }
-
-      if (unclaimed(connection, owner, rule.id(), key(day, rule))) {
+      String period = key(day, rule);
+      if (unclaimed(connection, owner, rule.id(), period)) {
+        eligible.add(rule);
+        continue;
+      }
+      if (!isPeriodicActivatable(rule) || isClaimed(connection, owner, rule.id(), period)) {
+        continue;
+      }
+      if (cachedLevel == null) {
+        cachedLevel = level(connection, owner);
+      }
+      if (isEligible(connection, owner, rule, cachedLevel, day)) {
+        insertActive(connection, owner, rule.id(), period, now);
         eligible.add(rule);
       }
     }
-    if (!eligible.isEmpty()
-        && change(
-                connection,
-                """
-                INSERT INTO p4_daily_evidence(owner,event_id) VALUES(?,?) ON CONFLICT(owner,event_id) DO NOTHING
-                """,
-                owner,
-                eventId)
-            == 1) {
-      for (var rule : eligible) {
-        String target = rule.targets().containsKey(subject) ? subject : "*";
-        change(
-            connection,
-            """
-            INSERT INTO p4_daily_counter(owner,mission,period,target,count) VALUES(?,?,?,?,1)
-            ON CONFLICT(owner,mission,period,target) DO UPDATE SET count=min(count+1,?)
-            """,
-            owner,
-            rule.id(),
-            key(day, rule),
-            target,
-            rule.targets().get(target));
-      }
-    }
+    return eligible;
   }
 
   public Claimed claim(long owner, String id) throws Exception {
@@ -325,6 +353,7 @@ public final class DailyMissionService {
       DailyGrants.insertClaimed(connection, owner, "USER_RESET:" + (used + 1), period, now.getEpochSecond(), 0);
       change(connection, "DELETE FROM p4_daily_mission WHERE owner=? AND period=? AND claimed_at IS NULL",
           owner, period);
+      ensurePeriodicActive(connection, owner, now);
       txn.commit();
       return true;
     }
@@ -361,6 +390,37 @@ public final class DailyMissionService {
   private static boolean isPointRule(DailyMissionRules.Rule rule) {
     return rule.event() == DailyMissionRules.Event.DAY_POINT
         || rule.event() == DailyMissionRules.Event.WEEK_POINT;
+  }
+
+  private static boolean isPeriodicActivatable(DailyMissionRules.Rule rule) {
+    return (rule.period() == DailyMissionRules.Period.DAY
+            || rule.period() == DailyMissionRules.Period.WEEK)
+        && !isPointRule(rule);
+  }
+
+  private static boolean matchesLevelAndDay(DailyMissionRules.Rule rule, int level, LocalDate day) {
+    return level >= rule.minLevel()
+        && level <= rule.maxLevel()
+        && (rule.days().isEmpty() || rule.days().contains(day.getDayOfWeek()));
+  }
+
+  static boolean isEligible(
+      Connection connection, long owner, DailyMissionRules.Rule rule, int level, LocalDate day)
+      throws SQLException {
+    return matchesLevelAndDay(rule, level, day)
+        && (rule.prerequisite().isBlank() || completionExists(connection, owner, rule.prerequisite()));
+  }
+
+  private static int insertActive(
+      Connection connection, long owner, String id, String period, Instant now) throws SQLException {
+    return change(
+        connection,
+        "INSERT INTO p4_daily_mission(owner,mission,period,accepted_at) VALUES(?,?,?,?)"
+            + " ON CONFLICT(owner,mission,period) DO NOTHING",
+        owner,
+        id,
+        period,
+        now.getEpochSecond());
   }
 
   private static void recordMissionReceipt(
