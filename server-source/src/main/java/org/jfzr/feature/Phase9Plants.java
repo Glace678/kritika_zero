@@ -10,10 +10,14 @@ import java.nio.file.*;
 import java.util.*;
 import javax.xml.XMLConstants;
 import javax.xml.parsers.DocumentBuilderFactory;
+import org.w3c.dom.Document;
 import org.w3c.dom.Element;
 import org.xml.sax.InputSource;
 
 final class Phase9Plants {
+  private static final int DEFAULT_FREE_SLOTS = 1;
+  private static final int DEFAULT_PREMIUM_SLOTS = 2;
+
   enum GrowthStage {
     SEED,
     SPROUT,
@@ -23,6 +27,8 @@ final class Phase9Plants {
 
   record GrowthProgress(
       GrowthStage stage, long elapsedSeconds, long remainingSeconds, boolean mature) {}
+
+  record GardenSlotLimits(int freeSlots, int premiumSlots) {}
 
   record PlantSpec(
       String id,
@@ -37,7 +43,9 @@ final class Phase9Plants {
     }
   }
 
-  private static final Map<Path, Map<String, PlantSpec>> CACHE =
+  private record PlantCatalog(Map<String, PlantSpec> specs, GardenSlotLimits slotLimits) {}
+
+  private static final Map<Path, PlantCatalog> CACHE =
       new java.util.concurrent.ConcurrentHashMap<>();
 
   private Phase9Plants() {}
@@ -47,6 +55,10 @@ final class Phase9Plants {
       return null;
     }
     return catalog(root).get(id);
+  }
+
+  static GardenSlotLimits slotLimits(String root) {
+    return loadCatalog(root).slotLimits();
   }
 
   static GrowthProgress progress(PlantSpec spec, long readyEpochSeconds, long nowEpochSeconds) {
@@ -69,7 +81,12 @@ final class Phase9Plants {
   }
 
   static Map<String, PlantSpec> catalog(String root) {
-    return CACHE.computeIfAbsent(Path.of(root).toAbsolutePath(), Phase9Plants::read);
+    return loadCatalog(root).specs();
+  }
+
+  private static PlantCatalog loadCatalog(String root) {
+    Path key = Path.of(root).toAbsolutePath().normalize();
+    return CACHE.computeIfAbsent(key, Phase9Plants::read);
   }
 
   private static PlantSpec buildSpec(String id, String grade) {
@@ -84,7 +101,21 @@ final class Phase9Plants {
     };
   }
 
-  private static Map<String, PlantSpec> read(Path root) {
+  private static int readOptionalSlotCount(Document xml, String tag, int fallback) {
+    Element el = (Element) xml.getElementsByTagName(tag).item(0);
+    if (el == null) {
+      return fallback;
+    }
+    String raw = el.getAttribute("value").trim();
+    if (raw.isEmpty()) {
+      return fallback;
+    }
+    int value = Integer.parseInt(raw);
+    Phase9Endgame.require(value >= 0);
+    return value;
+  }
+
+  private static PlantCatalog read(Path root) {
     try {
       var documentBuilderFactory = DocumentBuilderFactory.newInstance();
       documentBuilderFactory.setFeature(
@@ -101,6 +132,8 @@ final class Phase9Plants {
           documentBuilderFactory
               .newDocumentBuilder()
               .parse(new InputSource(new java.io.StringReader(text.substring(text.indexOf('<')))));
+      int freeSlots = readOptionalSlotCount(xml, "FreeSlotMaxCount", DEFAULT_FREE_SLOTS);
+      int premiumSlots = readOptionalSlotCount(xml, "PremiumSlotMaxCount", DEFAULT_PREMIUM_SLOTS);
       var list = (Element) xml.getElementsByTagName("Objects").item(0);
       var map = new LinkedHashMap<String, PlantSpec>();
       for (var node = list.getFirstChild(); node != null; node = node.getNextSibling()) {
@@ -116,7 +149,7 @@ final class Phase9Plants {
         String grade = gradeEl == null ? "HIGH" : gradeEl.getAttribute("value");
         map.put(plantId, buildSpec(plantId, grade));
       }
-      return Map.copyOf(map);
+      return new PlantCatalog(Map.copyOf(map), new GardenSlotLimits(freeSlots, premiumSlots));
     } catch (Exception ex) {
       throw new IllegalArgumentException("Invalid plant catalog", ex);
     }

@@ -17,6 +17,21 @@ final class PlantPresentation {
       throw new IllegalArgumentException("plant is not registered in original display catalog");
     }
     int slot = game.read(c -> ownedSlot(c, game.who, id));
+    showWithRules(game, slot, id, rules);
+  }
+
+  static void summonSlot(Phase9Endgame game, int slot) throws Exception {
+    Phase9Endgame.require(slot >= 0 && slot < Phase9HomesteadActivities.MAX_GARDEN_SLOTS);
+    String id = game.read(c -> ownedKindAtSlot(c, game.who, slot));
+    var rules = StockGardenDisplayRules.selected(game.root);
+    if (rules != null && !rules.ids().contains(id)) {
+      throw new IllegalArgumentException("plant is not registered in original display catalog");
+    }
+    showWithRules(game, slot, id, rules);
+  }
+
+  private static void showWithRules(
+      Phase9Endgame game, int slot, String id, StockGardenDisplayRules.Rules rules) {
     long cooldown = rules == null ? 0 : rules.summonCooldownMs();
     game.plantView.show(slot, id, game.clockMillis(), cooldown);
   }
@@ -24,16 +39,32 @@ final class PlantPresentation {
   private static int ownedSlot(Connection connection, long owner, String id) throws SQLException {
     String sql =
         "SELECT p.slot FROM p9_garden p JOIN game_character g ON g.id=p.owner "
-            + "WHERE p.owner=? AND p.kind=? ORDER BY p.slot LIMIT 2";
+            + "WHERE p.owner=? AND p.kind=? ORDER BY p.slot LIMIT 1";
     try (var st = connection.prepareStatement(sql)) {
       st.setLong(1, owner);
       st.setString(2, id);
       try (var rows = st.executeQuery()) {
         Phase9Endgame.require(rows.next());
         int slot = rows.getInt(1);
-        Phase9Endgame.require(
-            slot >= 0 && slot < Phase9HomesteadActivities.MAX_GARDEN_SLOTS && !rows.next());
+        Phase9Endgame.require(slot >= 0 && slot < Phase9HomesteadActivities.MAX_GARDEN_SLOTS);
         return slot;
+      }
+    }
+  }
+
+  private static String ownedKindAtSlot(Connection connection, long owner, int slot)
+      throws SQLException {
+    String sql =
+        "SELECT p.kind FROM p9_garden p JOIN game_character g ON g.id=p.owner "
+            + "WHERE p.owner=? AND p.slot=? LIMIT 1";
+    try (var st = connection.prepareStatement(sql)) {
+      st.setLong(1, owner);
+      st.setInt(2, slot);
+      try (var rows = st.executeQuery()) {
+        Phase9Endgame.require(rows.next());
+        String kind = rows.getString(1);
+        Phase9Endgame.require(kind != null && !kind.isBlank());
+        return kind;
       }
     }
   }
