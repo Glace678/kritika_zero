@@ -6,6 +6,12 @@
 
 package org.jfzr.feature.zenith;
 
+import java.time.Clock;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.ZoneOffset;
+import java.util.Locale;
+import java.util.Objects;
 import java.util.SplittableRandom;
 
 public final class TownWeatherClockService {
@@ -30,6 +36,13 @@ public final class TownWeatherClockService {
     }
   }
 
+  public enum DayPhase {
+    NIGHT,
+    DAWN,
+    DAY,
+    DUSK
+  }
+
   public record TownAtmosphere(
       double gameHour,
       double solarElevationDeg,
@@ -38,6 +51,16 @@ public final class TownWeatherClockService {
       double ambientR,
       double ambientG,
       double ambientB) {}
+
+  public record ZoneWeatherBuff(
+      String zoneId,
+      Weather weather,
+      DayPhase dayPhase,
+      double expBonusRate,
+      double staminaRegenRate,
+      double elementalBonusRate,
+      String elementalAffinity,
+      double movementSpeedRate) {}
 
   // 1 game day = 72 real minutes (4,320,000 ms); weather step = 15 real minutes (900,000 ms)
   private static final long GAME_DAY_MS = 4_320_000L;
@@ -50,6 +73,126 @@ public final class TownWeatherClockService {
       {0.25, 0.25, 0.05, 0.02, 0.35, 0.08}, // SNOW
       {0.35, 0.20, 0.05, 0.02, 0.13, 0.25}  // AURORA
   };
+
+  private final Clock utcClock;
+
+  public TownWeatherClockService() {
+    this(Clock.systemUTC());
+  }
+
+  public TownWeatherClockService(Clock clock) {
+    this.utcClock = Objects.requireNonNull(clock, "clock required").withZone(ZoneOffset.UTC);
+  }
+
+  public TownAtmosphere sampleNow() {
+    return sampleAt(utcClock.millis());
+  }
+
+  public TownAtmosphere sampleAtInstant(Instant instant) {
+    return sampleAt(Objects.requireNonNull(instant, "instant required").toEpochMilli());
+  }
+
+  public TownAtmosphere sampleAtUtcDateTime(LocalDate utcDate, int hour, int minute, int second) {
+    Objects.requireNonNull(utcDate, "utcDate required");
+    return sampleAt(utcDate.atTime(hour, minute, second).toInstant(ZoneOffset.UTC).toEpochMilli());
+  }
+
+  public DayPhase dayPhaseAt(double gameHour) {
+    double normalized = ((gameHour % 24.0) + 24.0) % 24.0;
+    if (normalized >= 5.0 && normalized < 7.0) {
+      return DayPhase.DAWN;
+    }
+    if (normalized >= 7.0 && normalized < 18.0) {
+      return DayPhase.DAY;
+    }
+    if (normalized >= 18.0 && normalized < 20.0) {
+      return DayPhase.DUSK;
+    }
+    return DayPhase.NIGHT;
+  }
+
+  public ZoneWeatherBuff queryZoneBuffNow(String zoneId) {
+    return queryZoneBuff(zoneId, utcClock.millis());
+  }
+
+  public ZoneWeatherBuff queryZoneBuff(String zoneId, long epochMillis) {
+    if (zoneId == null || zoneId.isBlank()) {
+      throw new IllegalArgumentException("zoneId must be non-blank");
+    }
+    String normalizedZone = zoneId.strip();
+    TownAtmosphere atmo = sampleAt(epochMillis);
+    DayPhase phase = dayPhaseAt(atmo.gameHour());
+    double zoneScale = zoneMultiplier(normalizedZone);
+    double exp = (baseExpBonus(atmo.weather()) + phaseExpBonus(phase)) * zoneScale;
+    double stamina = (baseStaminaRegen(atmo.weather()) + (phase == DayPhase.DAWN ? 0.03 : 0.0)) * zoneScale;
+    double elem = baseElementalBonus(atmo.weather()) * zoneScale;
+    double move = atmo.weather() == Weather.STORM ? -0.02 : (atmo.weather() == Weather.SUNNY ? 0.03 : 0.0);
+    return new ZoneWeatherBuff(
+        normalizedZone, atmo.weather(), phase, exp, stamina, elem, elementalAffinity(atmo.weather()), move);
+  }
+
+  private static double zoneMultiplier(String zoneId) {
+    String lower = zoneId.toLowerCase(Locale.ROOT);
+    if (lower.contains("citadel") || lower.contains("sanctum")) {
+      return 1.20;
+    }
+    if (lower.contains("harbor") || lower.contains("port")) {
+      return 1.10;
+    }
+    return 1.00;
+  }
+
+  private static double baseExpBonus(Weather weather) {
+    return switch (weather) {
+      case SUNNY -> 0.02;
+      case OVERCAST -> 0.03;
+      case RAIN -> 0.04;
+      case STORM -> 0.06;
+      case SNOW -> 0.05;
+      case AURORA -> 0.10;
+    };
+  }
+
+  private static double phaseExpBonus(DayPhase phase) {
+    return switch (phase) {
+      case NIGHT -> 0.03;
+      case DAWN, DUSK -> 0.02;
+      case DAY -> 0.00;
+    };
+  }
+
+  private static double baseStaminaRegen(Weather weather) {
+    return switch (weather) {
+      case SUNNY -> 0.10;
+      case OVERCAST -> 0.08;
+      case RAIN -> 0.05;
+      case STORM -> 0.03;
+      case SNOW -> 0.06;
+      case AURORA -> 0.12;
+    };
+  }
+
+  private static double baseElementalBonus(Weather weather) {
+    return switch (weather) {
+      case SUNNY -> 0.04;
+      case OVERCAST -> 0.02;
+      case RAIN -> 0.06;
+      case STORM -> 0.08;
+      case SNOW -> 0.06;
+      case AURORA -> 0.10;
+    };
+  }
+
+  private static String elementalAffinity(Weather weather) {
+    return switch (weather) {
+      case SUNNY -> "Fire";
+      case OVERCAST -> "Neutral";
+      case RAIN -> "Ice";
+      case STORM -> "Lightning";
+      case SNOW -> "Ice";
+      case AURORA -> "All";
+    };
+  }
 
   public TownAtmosphere sampleAt(long epochMillis) {
     long dayOffset = Math.floorMod(epochMillis, GAME_DAY_MS);

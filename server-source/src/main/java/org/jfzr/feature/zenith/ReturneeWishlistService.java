@@ -11,8 +11,10 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import javax.xml.XMLConstants;
 import javax.xml.parsers.DocumentBuilderFactory;
@@ -30,6 +32,13 @@ public final class ReturneeWishlistService {
 
   public record WishlistStatus(
       long characterId, String targetItemId, int clears, int threshold, boolean guaranteedReady) {}
+
+  public record ClaimReceipt(
+      String claimToken,
+      long characterId,
+      String itemId,
+      boolean freshlyGranted,
+      long claimedAtMs) {}
 
   private final ReturneePolicy policy;
 
@@ -95,31 +104,43 @@ public final class ReturneeWishlistService {
               + "clears INTEGER NOT NULL DEFAULT 0, "
               + "threshold INTEGER NOT NULL DEFAULT 10, "
               + "updated_at_ms INTEGER NOT NULL)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS p14_returnee_wishlist_claim ("
+              + "claim_token TEXT PRIMARY KEY, "
+              + "character_id INTEGER NOT NULL, "
+              + "target_item_id TEXT NOT NULL, "
+              + "clears_consumed INTEGER NOT NULL, "
+              + "claimed_at_ms INTEGER NOT NULL)");
     }
   }
 
   public WishlistStatus setWishlist(
       Connection conn, long characterId, String targetItemId, int threshold, long nowMs)
       throws SQLException {
-    if (characterId <= 0 || targetItemId == null || targetItemId.isBlank() || threshold < 1) {
+    if (characterId <= 0 || targetItemId == null || targetItemId.isBlank()
+        || threshold < 1 || nowMs < 0) {
       throw new IllegalArgumentException("Invalid wishlist parameters");
     }
+    String cleanItem = targetItemId.strip();
     ensureSchema(conn);
     try (var ps = conn.prepareStatement(
         "INSERT INTO p14_returnee_wishlist(character_id,target_item_id,clears,threshold,updated_at_ms) "
             + "VALUES(?,?,0,?,?) ON CONFLICT(character_id) DO UPDATE SET "
             + "target_item_id=excluded.target_item_id, clears=0, threshold=excluded.threshold, updated_at_ms=excluded.updated_at_ms")) {
       ps.setLong(1, characterId);
-      ps.setString(2, targetItemId);
+      ps.setString(2, cleanItem);
       ps.setInt(3, threshold);
       ps.setLong(4, nowMs);
       ps.executeUpdate();
     }
-    return new WishlistStatus(characterId, targetItemId, 0, threshold, false);
+    return new WishlistStatus(characterId, cleanItem, 0, threshold, false);
   }
 
   public WishlistStatus recordStageClear(
       Connection conn, long characterId, boolean isReturnee, long nowMs) throws SQLException {
+    if (characterId <= 0 || nowMs < 0) {
+      throw new IllegalArgumentException("Invalid stage clear parameters");
+    }
     ensureSchema(conn);
     int increment = isReturnee && policy.enabled() ? 2 : 1;
     try (var ps = conn.prepareStatement(
@@ -135,17 +156,139 @@ public final class ReturneeWishlistService {
   }
 
   public String claimGuaranteedItem(Connection conn, long characterId, long nowMs) throws SQLException {
+    if (characterId <= 0 || nowMs < 0) {
+      throw new IllegalArgumentException("Invalid claim parameters");
+    }
+    ensureSchema(conn);
+    boolean managedTx = conn.getAutoCommit();
+    if (managedTx) {
+      conn.setAutoCommit(false);
+    }
+    try {
+      WishlistStatus st = readStatus(conn, characterId);
+      if (!st.guaranteedReady()) {
+        throw new IllegalStateException("Wishlist pity threshold not yet reached");
+      }
+      resetPityAtomic(conn, characterId, nowMs);
+      if (managedTx) {
+        conn.commit();
+      }
+      return st.targetItemId();
+    } catch (SQLException | RuntimeException e) {
+      if (managedTx) {
+        conn.rollback();
+      }
+      throw e;
+    } finally {
+      if (managedTx) {
+        conn.setAutoCommit(true);
+      }
+    }
+  }
+
+  public ClaimReceipt claimGuaranteedItemIdempotent(
+      Connection conn, long characterId, String claimToken, long nowMs) throws SQLException {
+    if (characterId <= 0 || claimToken == null || claimToken.isBlank() || nowMs < 0) {
+      throw new IllegalArgumentException("Invalid idempotent claim parameters");
+    }
+    String token = claimToken.strip();
+    ensureSchema(conn);
+    boolean managedTx = conn.getAutoCommit();
+    if (managedTx) {
+      conn.setAutoCommit(false);
+    }
+    try {
+      ClaimReceipt existing = findClaimReceipt(conn, token);
+      if (existing != null) {
+        if (existing.characterId() != characterId) {
+          throw new IllegalArgumentException("Claim token belongs to another character: " + token);
+        }
+        if (managedTx) {
+          conn.commit();
+        }
+        return existing;
+      }
+      ClaimReceipt fresh = executeFreshClaim(conn, characterId, token, nowMs);
+      if (managedTx) {
+        conn.commit();
+      }
+      return fresh;
+    } catch (SQLException | RuntimeException e) {
+      if (managedTx) {
+        conn.rollback();
+      }
+      throw e;
+    } finally {
+      if (managedTx) {
+        conn.setAutoCommit(true);
+      }
+    }
+  }
+
+  public List<ClaimReceipt> listClaimReceipts(Connection conn, long characterId) throws SQLException {
+    if (characterId <= 0) {
+      throw new IllegalArgumentException("Positive characterId required");
+    }
+    ensureSchema(conn);
+    List<ClaimReceipt> out = new ArrayList<>();
+    try (var ps = conn.prepareStatement(
+        "SELECT claim_token, target_item_id, claimed_at_ms FROM p14_returnee_wishlist_claim "
+            + "WHERE character_id = ? ORDER BY claimed_at_ms ASC, claim_token ASC")) {
+      ps.setLong(1, characterId);
+      try (var rs = ps.executeQuery()) {
+        while (rs.next()) {
+          out.add(new ClaimReceipt(rs.getString(1), characterId, rs.getString(2), false, rs.getLong(3)));
+        }
+      }
+    }
+    return List.copyOf(out);
+  }
+
+  private ClaimReceipt findClaimReceipt(Connection conn, String token) throws SQLException {
+    try (var ps = conn.prepareStatement(
+        "SELECT character_id, target_item_id, claimed_at_ms "
+            + "FROM p14_returnee_wishlist_claim WHERE claim_token = ?")) {
+      ps.setString(1, token);
+      try (var rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          return null;
+        }
+        return new ClaimReceipt(token, rs.getLong(1), rs.getString(2), false, rs.getLong(3));
+      }
+    }
+  }
+
+  private ClaimReceipt executeFreshClaim(
+      Connection conn, long characterId, String token, long nowMs) throws SQLException {
     WishlistStatus st = readStatus(conn, characterId);
     if (!st.guaranteedReady()) {
       throw new IllegalStateException("Wishlist pity threshold not yet reached");
     }
+    resetPityAtomic(conn, characterId, nowMs);
+    try (var ins = conn.prepareStatement(
+        "INSERT INTO p14_returnee_wishlist_claim"
+            + "(claim_token,character_id,target_item_id,clears_consumed,claimed_at_ms) "
+            + "VALUES(?,?,?,?,?)")) {
+      ins.setString(1, token);
+      ins.setLong(2, characterId);
+      ins.setString(3, st.targetItemId());
+      ins.setInt(4, st.clears());
+      ins.setLong(5, nowMs);
+      ins.executeUpdate();
+    }
+    return new ClaimReceipt(token, characterId, st.targetItemId(), true, nowMs);
+  }
+
+  private void resetPityAtomic(Connection conn, long characterId, long nowMs) throws SQLException {
     try (var ps = conn.prepareStatement(
-        "UPDATE p14_returnee_wishlist SET clears = 0, updated_at_ms = ? WHERE character_id = ?")) {
+        "UPDATE p14_returnee_wishlist SET clears = 0, updated_at_ms = ? "
+            + "WHERE character_id = ? AND clears >= threshold")) {
       ps.setLong(1, nowMs);
       ps.setLong(2, characterId);
-      ps.executeUpdate();
+      if (ps.executeUpdate() != 1) {
+        throw new IllegalStateException("Wishlist pity threshold not yet reached");
+      }
     }
-    return st.targetItemId();
   }
 
   public WishlistStatus readStatus(Connection conn, long characterId) throws SQLException {

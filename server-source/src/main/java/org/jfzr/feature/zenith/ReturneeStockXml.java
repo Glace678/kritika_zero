@@ -17,7 +17,7 @@ final class ReturneeStockXml {
   private ReturneeStockXml() {}
 
   static byte[] forParser(byte[] source) throws NoSuchAlgorithmException {
-    if (source.length != ORIGINAL_SIZE) {
+    if (source == null || source.length != ORIGINAL_SIZE) {
       return source;
     }
     String hash = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(source));

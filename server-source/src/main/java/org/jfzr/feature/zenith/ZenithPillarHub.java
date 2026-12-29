@@ -151,8 +151,16 @@ public final class ZenithPillarHub {
     return styleDirector;
   }
 
+  public TownWeatherClockService.ZoneWeatherBuff townZoneBuff(String zoneId, long epochMillis) {
+    return townWeather.queryZoneBuff(zoneId, epochMillis);
+  }
+
+  public TownWeatherClockService.ZoneWeatherBuff townZoneBuffNow(String zoneId) {
+    return townWeather.queryZoneBuffNow(zoneId);
+  }
+
   public List<Map<String, Object>> pillarStatusRows() {
-    TownWeatherClockService.TownAtmosphere atmo = townWeather.sampleAt(System.currentTimeMillis());
+    TownWeatherClockService.TownAtmosphere atmo = townWeather.sampleNow();
     ExplorationEffectCatalogService expCat = this.explorationCatalog;
     String expDetail = expCat == null ? "indexing_async"
                                       : "stages=" + expCat.summary().scannedStages() + ",effects="
