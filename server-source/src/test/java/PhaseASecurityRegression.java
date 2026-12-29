@@ -68,6 +68,7 @@ public final class PhaseASecurityRegression {
       Files.deleteIfExists(Path.of(dbPath + "-shm"));
       Files.deleteIfExists(dir);
     }
+    testP12EntitlementSecurity();
     System.out.println("PHASE_A_SECURITY_REGRESSION PASS assertions=" + assertions);
   }
 
@@ -332,6 +333,191 @@ public final class PhaseASecurityRegression {
     String ok = AdminDbConsole.execute(db, "SELECT id, login FROM account WHERE login = 'alice' LIMIT 5");
     check(ok.contains("login=alice") && ok.contains("OK rows=1"), "safe parameterized SELECT succeeded");
     check(queryInt(db, "SELECT COUNT(*) FROM account") >= 1, "account table intact after SQLi attempts");
+  }
+
+  private static void testP12EntitlementSecurity() throws Exception {
+    Path dir = Files.createTempDirectory("phase-a-p12-ent-");
+    Path dbPath = dir.resolve("ent.db");
+    try (Database db = new Database(dbPath.toString())) {
+      seedFullEntitlementSchema(db);
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      Session alice = makeSession("alice_ent", 1L, 201);
+      Session bob = makeSession("bob_ent", 2L, 202);
+      verifyCrossCategoryOidRejected(db, dao, alice);
+      verifyWhitelistLimitsAndStock(db, dao, alice, bob);
+      verifyAtomicPreferenceRollback(db, dao, alice);
+      verifyGoldLedgerAndLogAccuracy(db, dao, alice);
+      verifyIntrusionRenewBillingAndCap(db, dao, alice);
+    } finally {
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(Path.of(dbPath + "-wal"));
+      Files.deleteIfExists(Path.of(dbPath + "-shm"));
+      Files.deleteIfExists(dir);
+    }
+  }
+
+  private static Session makeSession(String account, long accountId, int charId) {
+    Session session = new Session("sec-" + account, null, null);
+    session.account(account);
+    session.accountId(accountId);
+    session.characterId(charId);
+    return session;
+  }
+
+  private static void seedFullEntitlementSchema(Database db) throws Exception {
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement()) {
+      st.execute(
+          "CREATE TABLE account(id INTEGER PRIMARY KEY, login TEXT UNIQUE NOT NULL,"
+              + " password_hash TEXT NOT NULL DEFAULT '', cash_point INTEGER NOT NULL DEFAULT 0)");
+      st.execute(
+          "CREATE TABLE game_character(id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL,"
+              + " name TEXT NOT NULL, class_id INTEGER NOT NULL DEFAULT 1, level INTEGER NOT NULL DEFAULT 60,"
+              + " gold INTEGER NOT NULL DEFAULT 0, delete_at TEXT)");
+      st.execute(
+          "CREATE TABLE account_vip(account_id INTEGER PRIMARY KEY, vip_point INTEGER NOT NULL DEFAULT 0,"
+              + " vip_step INTEGER NOT NULL DEFAULT 1, membership_expire TEXT)");
+      st.execute(
+          "CREATE TABLE cash_product(product_id TEXT PRIMARY KEY, oid_product INTEGER NOT NULL DEFAULT 0,"
+              + " category TEXT NOT NULL DEFAULT '', price_point INTEGER NOT NULL DEFAULT 0,"
+              + " discount_price INTEGER NOT NULL DEFAULT 0, on_shelf INTEGER NOT NULL DEFAULT 1,"
+              + " is_cash_usable INTEGER NOT NULL DEFAULT 1, is_gold_usable INTEGER NOT NULL DEFAULT 0,"
+              + " usable_class INTEGER NOT NULL DEFAULT 0, is_buyable_vip INTEGER NOT NULL DEFAULT 0,"
+              + " sale_period_start TEXT DEFAULT '', sale_period_end TEXT DEFAULT '',"
+              + " limit_week TEXT DEFAULT '', limit_time TEXT DEFAULT '',"
+              + " purchase_limit INTEGER NOT NULL DEFAULT 0, account_max_quantity INTEGER NOT NULL DEFAULT 0,"
+              + " limit_product_count INTEGER NOT NULL DEFAULT 0, sold_count INTEGER NOT NULL DEFAULT 0)");
+      st.execute(
+          "CREATE TABLE cash_purchase_log(id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER,"
+              + " character_id INTEGER, product_id TEXT, price_point INTEGER, cash_point_after INTEGER, result TEXT)");
+      st.execute("INSERT INTO account(id,login,cash_point) VALUES(1,'alice_ent',2000),(2,'bob_ent',2000)");
+      st.execute("INSERT INTO game_character(id,account_id,name,class_id,gold) VALUES(201,1,'Alice',1,5000),(202,2,'Bob',2,5000)");
+      st.execute("INSERT INTO account_vip(account_id,vip_step,membership_expire) VALUES(1,2,'2099-01-01 00:00:00')");
+    }
+  }
+
+  private static void verifyCrossCategoryOidRejected(Database db, P12WaveStateDao dao, Session alice)
+      throws Exception {
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement()) {
+      st.execute("INSERT INTO cash_product(product_id,oid_product,category,price_point,on_shelf,is_cash_usable)"
+          + " VALUES('normal_potion_9001',9001,'CONSUME',90,1,1)");
+    }
+    byte[] oid9001 = new PacketWriter().u32(9001).toByteArray();
+    Map<String, Object> bpOut = new LinkedHashMap<>();
+    P12EconomyService.handleWave2(dao, 201, alice, "CashShopSystem", new Packet(P12EconomyService.OP_CASHSHOP_BUY_BATTLE_PASS, oid9001), bpOut);
+    check(Integer.valueOf(1).equals(bpOut.get("Result")), "0xE58D rejects CONSUME oid=9001");
+    Map<String, Object> cpOut = new LinkedHashMap<>();
+    P12EconomyService.handleWave2(dao, 201, alice, "CashShopSystem", new Packet(P12EconomyService.OP_CASHSHOP_BUY_CUSTOM, oid9001), cpOut);
+    check("PAYMENT_REQUIRED".equals(cpOut.get("Result")), "0xE0E9 rejects CONSUME oid=9001");
+    check(queryInt(db, "SELECT cash_point FROM account WHERE id=1") == 2000, "cash_point untouched on oid bypass");
+    check(dao.countTableRows("p12_cashshop_entitlement", 201) == 0, "no entitlement row on oid bypass");
+    check(queryInt(db, "SELECT COUNT(*) FROM p12_player_preferences WHERE character_id=201") == 0, "no preference row on oid bypass");
+  }
+
+  private static void verifyWhitelistLimitsAndStock(
+      Database db, P12WaveStateDao dao, Session alice, Session bob) throws Exception {
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement()) {
+      st.execute("INSERT INTO cash_product(product_id,oid_product,category,price_point,on_shelf,"
+          + "is_cash_usable,usable_class,is_buyable_vip,limit_product_count,sold_count)"
+          + " VALUES('battle_pass_s1',9002,'BATTLE_PASS',500,1,1,1,1,1,0)");
+    }
+    byte[] oid9002 = new PacketWriter().u32(9002).toByteArray();
+    Map<String, Object> bobOut = new LinkedHashMap<>();
+    P12EconomyService.handleWave2(dao, 202, bob, "CashShopSystem", new Packet(P12EconomyService.OP_CASHSHOP_BUY_BATTLE_PASS, oid9002), bobOut);
+    check(Integer.valueOf(1).equals(bobOut.get("Result")), "wrong class/non-VIP rejected for battle pass");
+    Map<String, Object> firstOut = new LinkedHashMap<>();
+    P12EconomyService.handleWave2(dao, 201, alice, "CashShopSystem", new Packet(P12EconomyService.OP_CASHSHOP_BUY_BATTLE_PASS, oid9002), firstOut);
+    check(Integer.valueOf(9002).equals(firstOut.get("OidProduct")), "whitelisted battle pass succeeded");
+    check(queryInt(db, "SELECT cash_point FROM account WHERE id=1") == 1500, "battle pass deducted 500 cash");
+    check(queryInt(db, "SELECT sold_count FROM cash_product WHERE oid_product=9002") == 1, "sold_count incremented to 1");
+    check("true".equals(dao.getPreference(201, "battle_pass_purchased", "")), "battle_pass_purchased persisted in tx");
+    Map<String, Object> dupOut = new LinkedHashMap<>();
+    P12EconomyService.handleWave2(dao, 201, alice, "CashShopSystem", new Packet(P12EconomyService.OP_CASHSHOP_BUY_BATTLE_PASS, oid9002), dupOut);
+    check(Integer.valueOf(1).equals(dupOut.get("Result")), "duplicate battle pass purchase rejected");
+    check(queryInt(db, "SELECT cash_point FROM account WHERE id=1") == 1500, "balance unchanged on duplicate");
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement()) {
+      st.execute("UPDATE cash_product SET usable_class=0, is_buyable_vip=0 WHERE oid_product=9002");
+    }
+    Map<String, Object> soldOut = new LinkedHashMap<>();
+    P12EconomyService.handleWave2(dao, 202, bob, "CashShopSystem", new Packet(P12EconomyService.OP_CASHSHOP_BUY_BATTLE_PASS, oid9002), soldOut);
+    check(Integer.valueOf(1).equals(soldOut.get("Result")), "sold-out battle pass rejected for second character");
+    check(queryInt(db, "SELECT cash_point FROM account WHERE id=2") == 2000, "bob balance unchanged when sold out");
+  }
+
+  private static void verifyAtomicPreferenceRollback(Database db, P12WaveStateDao dao, Session alice)
+      throws Exception {
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement()) {
+      st.execute("INSERT INTO cash_product(product_id,oid_product,category,price_point,on_shelf,is_cash_usable,limit_product_count,sold_count)"
+          + " VALUES('custom_package_9003',9003,'CUSTOM_PACKAGE',300,1,1,5,0)");
+      st.execute("CREATE TRIGGER fail_custom_pref BEFORE INSERT ON p12_player_preferences"
+          + " WHEN NEW.pref_key='cashshop_custom_pkg' BEGIN SELECT RAISE(ABORT,'sim_pref_fail'); END");
+    }
+    boolean threw = false;
+    try {
+      P12EconomyService.handleWave2(dao, 201, alice, "CashShopSystem",
+          new Packet(P12EconomyService.OP_CASHSHOP_BUY_CUSTOM, new PacketWriter().u32(9003).toByteArray()), new LinkedHashMap<>());
+    } catch (IllegalStateException expected) {
+      threw = true;
+    }
+    check(threw, "preference write failure aborts atomic tx");
+    check(queryInt(db, "SELECT cash_point FROM account WHERE id=1") == 1500, "cash rolled back on pref failure");
+    check(queryInt(db, "SELECT sold_count FROM cash_product WHERE oid_product=9003") == 0, "sold_count rolled back");
+    check(queryInt(db, "SELECT COUNT(*) FROM p12_cashshop_entitlement WHERE character_id=201 AND product_key='custom_package'") == 0,
+        "entitlement rolled back on pref failure");
+    check("".equals(dao.getPreference(201, "cashshop_custom_pkg", "")), "preference absent after rollback");
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement()) {
+      st.execute("DROP TRIGGER fail_custom_pref");
+    }
+  }
+
+  private static void verifyGoldLedgerAndLogAccuracy(Database db, P12WaveStateDao dao, Session alice)
+      throws Exception {
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement()) {
+      st.execute("INSERT INTO cash_product(product_id,oid_product,category,price_point,on_shelf,is_cash_usable,is_gold_usable)"
+          + " VALUES('entitlement_c6c4',9004,'ENTITLEMENT',400,1,0,1)");
+    }
+    Map<String, Object> out = new LinkedHashMap<>();
+    P12EconomyService.handleWave2(dao, 201, alice, "CashShopSystem",
+        new Packet(P12EconomyService.OP_CASHSHOP_PLANT_SLOT, new byte[0]), out);
+    check(Integer.valueOf(0).equals(out.get("Result")), "gold-only entitlement succeeded");
+    check(queryInt(db, "SELECT gold FROM game_character WHERE id=201") == 4600, "gold reduced 5000->4600");
+    check(queryInt(db, "SELECT COUNT(*) FROM economy_double_entry_journal WHERE asset_type='GOLD' AND reason_opcode="
+        + P12EconomyService.OP_CASHSHOP_PLANT_SLOT) == 2, "double-entry GOLD debit/credit written");
+    check(queryInt(db, "SELECT COALESCE(SUM(delta_amount),1) FROM economy_double_entry_journal WHERE asset_type='GOLD' AND reason_opcode="
+        + P12EconomyService.OP_CASHSHOP_PLANT_SLOT) == 0, "GOLD journal pair balanced to zero");
+    int loggedCashAfter = queryInt(db, "SELECT cash_point_after FROM cash_purchase_log WHERE product_id='entitlement_c6c4' ORDER BY id DESC LIMIT 1");
+    check(loggedCashAfter == 1500 && loggedCashAfter != 4600, "cash_purchase_log records true cash_point not gold balance");
+  }
+
+  private static void verifyIntrusionRenewBillingAndCap(Database db, P12WaveStateDao dao, Session alice)
+      throws Exception {
+    Map<String, Object> uncfg = new LinkedHashMap<>();
+    P12EconomyService.handleWave2(dao, 201, alice, "CashShopSystem",
+        new Packet(P12EconomyService.OP_CASHSHOP_RENEW_INTRUSION, new byte[0]), uncfg);
+    check(Integer.valueOf(1).equals(uncfg.get("Result")), "unconfigured 0x2184 rejected fail-closed");
+    check(dao.loadProgressionLevel(201, "intrusion_shop_renew", 0) == 0, "intrusion_shop_renew stays 0 when unconfigured");
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement()) {
+      st.execute("INSERT INTO cash_product(product_id,oid_product,category,price_point,on_shelf,is_cash_usable,purchase_limit)"
+          + " VALUES('entitlement_2184',9005,'ENTITLEMENT',100,1,1,2)");
+    }
+    Map<String, Object> r1 = new LinkedHashMap<>();
+    P12EconomyService.handleWave2(dao, 201, alice, "CashShopSystem", new Packet(P12EconomyService.OP_CASHSHOP_RENEW_INTRUSION, new byte[0]), r1);
+    check(Integer.valueOf(1).equals(r1.get("RenewalCount")), "0x2184 1st renew succeeds count=1");
+    Map<String, Object> r2 = new LinkedHashMap<>();
+    P12EconomyService.handleWave2(dao, 201, alice, "CashShopSystem", new Packet(P12EconomyService.OP_CASHSHOP_RENEW_INTRUSION, new byte[0]), r2);
+    check(Integer.valueOf(2).equals(r2.get("RenewalCount")), "0x2184 2nd renew succeeds count=2");
+    Map<String, Object> r3 = new LinkedHashMap<>();
+    P12EconomyService.handleWave2(dao, 201, alice, "CashShopSystem", new Packet(P12EconomyService.OP_CASHSHOP_RENEW_INTRUSION, new byte[0]), r3);
+    check(Integer.valueOf(1).equals(r3.get("Result")), "0x2184 3rd renew rejected at purchase_limit=2");
+    check(queryInt(db, "SELECT cash_point FROM account WHERE id=1") == 1300, "0x2184 deducted 200 total and held on 3rd reject");
+    check(dao.loadProgressionLevel(201, "intrusion_shop_renew", 0) == 2, "intrusion_shop_renew capped at 2");
   }
 
   private static int queryInt(Database db, String sql) throws Exception {

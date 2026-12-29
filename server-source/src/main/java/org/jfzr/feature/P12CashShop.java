@@ -51,8 +51,21 @@ final class P12CashShop {
       return;
     }
     if (opcode == OP_CASHSHOP_RENEW_INTRUSION) {
-      int count = stateDao.incrementProgressionLevel(characterId, "intrusion_shop_renew", "OK", 1);
-      overrides.put("RenewalCount", count);
+      P12EntitlementTransactions.EntitlementPurchase purchased =
+          P12EntitlementTransactions.purchaseEntitlementAtomic(
+              stateDao,
+              characterId,
+              OP_CASHSHOP_RENEW_INTRUSION,
+              0L,
+              "entitlement_2184",
+              0L,
+              "intrusion_shop_renew",
+              1);
+      if (purchased == null) {
+        overrides.put("Result", 1);
+        return;
+      }
+      overrides.put("RenewalCount", purchased.progressedValue());
       return;
     }
     if (opcode == OP_CASHSHOP_HOT_LIST || opcode == OP_CASHSHOP_MAIN_HOT_LIST) {
@@ -157,12 +170,19 @@ final class P12CashShop {
     long oid = packet.bodyLength() >= 4 ? new PacketReader(packet.body()).u32() : 0L;
     P12EntitlementTransactions.EntitlementPurchase purchased =
         P12EntitlementTransactions.purchaseEntitlementAtomic(
-            stateDao, characterId, OP_CASHSHOP_BUY_CUSTOM, oid, "custom_package", 0L, null, 0);
+            stateDao,
+            characterId,
+            OP_CASHSHOP_BUY_CUSTOM,
+            oid,
+            "custom_package",
+            0L,
+            null,
+            0,
+            P12EntitlementTransactions.PreferenceWrite.fixed("cashshop_custom_pkg", "PURCHASED"));
     if (purchased == null) {
       overrides.put("Result", "PAYMENT_REQUIRED");
       return true;
     }
-    stateDao.putPreference(characterId, "cashshop_custom_pkg", "PURCHASED");
     overrides.put("Result", "OK");
     return true;
   }
@@ -183,13 +203,13 @@ final class P12CashShop {
             "battle_pass:" + productId,
             0L,
             null,
-            0);
+            0,
+            P12EntitlementTransactions.PreferenceWrite.fixed("battle_pass_purchased", "true"));
     if (purchased == null) {
       overrides.put("Result", 1);
       overrides.put("OidProduct", 0);
       return true;
     }
-    stateDao.putPreference(characterId, "battle_pass_purchased", "true");
     overrides.put("OidProduct", (int) productId);
     return true;
   }
@@ -205,9 +225,13 @@ final class P12CashShop {
       int baseValue,
       String prefKey,
       Map<String, Object> overrides) {
+    P12EntitlementTransactions.PreferenceWrite preference =
+        prefKey == null
+            ? null
+            : P12EntitlementTransactions.PreferenceWrite.fromProgress(prefKey, baseValue, delta);
     P12EntitlementTransactions.EntitlementPurchase purchased =
         P12EntitlementTransactions.purchaseEntitlementAtomic(
-            stateDao, characterId, opcode, 0L, entitlementKey, 0L, progKey, delta);
+            stateDao, characterId, opcode, 0L, entitlementKey, 0L, progKey, delta, preference);
     if (purchased == null) {
       overrides.put("Result", 1);
       return true;
@@ -216,9 +240,6 @@ final class P12CashShop {
         baseValue > 0
             ? baseValue + purchased.progressedValue()
             : Math.max(delta, purchased.progressedValue());
-    if (prefKey != null) {
-      stateDao.putPreference(characterId, prefKey, Integer.toString(finalVal));
-    }
     overrides.put(replyField, (long) finalVal);
     return true;
   }
