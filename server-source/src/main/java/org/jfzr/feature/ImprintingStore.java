@@ -29,6 +29,7 @@ final class ImprintingStore {
       ProgressionSchema.ensureSchema(connection);
       requireActiveCharacter(connection, owner);
       requireInventoryTable(connection);
+      requireImprintingCatalog(connection, id);
       int slotType = resolveAndValidateImprintingSlot(connection, requestedSlot, id);
       requireOwnedImprintingItem(connection, owner, id, grade, 1, false);
       int changed = ProgressionSchema.exec(
@@ -49,7 +50,7 @@ final class ImprintingStore {
 
   static int composeImprinting(
       Database db, long owner, String id, int grade, int count) throws Exception {
-    validateImprintingRequest(owner, id, grade, count);
+    validateImprintingRequest(owner, id, grade, 1, count);
     long costLong = Math.multiplyExact((long) count, (long) COMPOSE_COIN_COST_PER_UNIT * (grade + 1L));
     int coinCost = Math.toIntExact(costLong);
     try (var connection = db.open();
@@ -57,10 +58,8 @@ final class ImprintingStore {
       ProgressionSchema.ensureSchema(connection);
       requireActiveCharacter(connection, owner);
       requireInventoryTable(connection);
-      verifyImprintingCatalogIfPresent(connection, id);
-      if (grade > 0) {
-        consumeOwnedImprintingItems(connection, owner, id, grade - 1, Math.multiplyExact(count, 2));
-      }
+      requireImprintingCatalog(connection, id);
+      consumeOwnedImprintingItems(connection, owner, id, grade - 1, Math.multiplyExact(count, 2));
       int remainingCoins = ImprintingCoins.deductImprintingCoinsInTx(connection, owner, coinCost);
       grantComposedImprintingInTx(connection, owner, id, grade, count);
       txn.commit();
@@ -70,13 +69,14 @@ final class ImprintingStore {
 
   static int disassembleImprinting(
       Database db, long owner, String id, int grade, int count) throws Exception {
-    validateImprintingRequest(owner, id, grade, count);
+    validateImprintingRequest(owner, id, grade, 0, count);
     int rewardCoins = Math.multiplyExact(count, DISASM_COIN_YIELD_PER_UNIT);
     try (var connection = db.open();
         var txn = new WriteTxn(connection)) {
       ProgressionSchema.ensureSchema(connection);
       requireActiveCharacter(connection, owner);
       requireInventoryTable(connection);
+      requireImprintingCatalog(connection, id);
       consumeOwnedImprintingItems(connection, owner, id, grade, count);
       int coins = ImprintingCoins.creditImprintingCoinsInTx(connection, owner, rewardCoins);
       txn.commit();
@@ -84,11 +84,12 @@ final class ImprintingStore {
     }
   }
 
-  private static void validateImprintingRequest(long owner, String id, int grade, int count) {
+  private static void validateImprintingRequest(
+      long owner, String id, int grade, int minGrade, int count) {
     if (owner <= 0L
         || id == null
         || id.isBlank()
-        || grade < 0
+        || grade < minGrade
         || grade > MAX_IMPRINTING_GRADE
         || count < 1
         || count > 100) {
@@ -117,8 +118,7 @@ final class ImprintingStore {
 
   private static int resolveAndValidateImprintingSlot(
       Connection connection, int requestedSlot, String id) throws SQLException {
-    int derivedSlot = TradeModels.tableExists(connection, "ImprintingInfo") ? catalogSlot(connection, id) : 0;
-    int slotType = requestedSlot >= 0 ? requestedSlot : derivedSlot;
+    int slotType = requestedSlot >= 0 ? requestedSlot : catalogSlot(connection, id);
     if (slotType < 0 || slotType > MAX_IMPRINTING_SLOT) {
       throw new IllegalArgumentException("Invalid imprinting slotType");
     }
@@ -138,10 +138,10 @@ final class ImprintingStore {
     }
   }
 
-  private static void verifyImprintingCatalogIfPresent(Connection connection, String id)
+  private static void requireImprintingCatalog(Connection connection, String id)
       throws SQLException {
     if (!TradeModels.tableExists(connection, "ImprintingInfo")) {
-      return;
+      throw new IllegalArgumentException("Imprinting catalog unavailable");
     }
     try (PreparedStatement stmt =
         connection.prepareStatement("SELECT 1 FROM ImprintingInfo WHERE Id=? LIMIT 1")) {
@@ -160,9 +160,9 @@ final class ImprintingStore {
     String sql =
         unequippedOnly
             ? "SELECT COALESCE(SUM(stack_count), 0) FROM character_inventory"
-                + " WHERE character_id=? AND item_id=? AND enhance_level=? AND equipped=0"
+                + " WHERE character_id=? AND item_id=? AND tab=3 AND enhance_level=? AND equipped=0"
             : "SELECT COALESCE(SUM(stack_count), 0) FROM character_inventory"
-                + " WHERE character_id=? AND item_id=? AND enhance_level=?";
+                + " WHERE character_id=? AND item_id=? AND tab=3 AND enhance_level=?";
     try (PreparedStatement stmt = connection.prepareStatement(sql)) {
       stmt.setLong(1, owner);
       stmt.setString(2, id);
@@ -182,7 +182,7 @@ final class ImprintingStore {
     int remaining = count;
     String selectSql =
         "SELECT id, stack_count FROM character_inventory"
-            + " WHERE character_id=? AND item_id=? AND enhance_level=? AND equipped=0 ORDER BY id ASC";
+            + " WHERE character_id=? AND item_id=? AND tab=3 AND enhance_level=? AND equipped=0 ORDER BY id ASC";
     try (PreparedStatement stmt = connection.prepareStatement(selectSql)) {
       stmt.setLong(1, owner);
       stmt.setString(2, id);
@@ -218,7 +218,7 @@ final class ImprintingStore {
   private static Long existingStack(Connection connection, long owner, String id, int grade)
       throws SQLException {
     String sql = "SELECT id FROM character_inventory WHERE character_id=? AND item_id=?"
-        + " AND enhance_level=? AND equipped=0 ORDER BY id ASC LIMIT 1";
+        + " AND tab=3 AND enhance_level=? AND equipped=0 ORDER BY id ASC LIMIT 1";
     try (var query = connection.prepareStatement(sql)) {
       query.setLong(1, owner);
       query.setString(2, id);
