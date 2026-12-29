@@ -120,11 +120,6 @@ final class QuestStageObjectives {
   }
 
   static void stageEvent(QuestRuntimeDao owner,
-      long stageEventId, String stageEventKey, int stageEventIndex, boolean enabled) {
-    stageEvent(owner, stageEventId, stageEventKey, stageEventIndex, enabled, null, null, false);
-  }
-
-  static void stageEvent(QuestRuntimeDao owner,
       long character, String stage, int wireDifficulty, boolean cleared, String run,
       org.jfzr.balance.RunMetrics.QuestEvidence evidence) {
     stageEvent(owner, character, stage, wireDifficulty, cleared, run, evidence, false);
@@ -133,6 +128,13 @@ final class QuestStageObjectives {
   static void stageEvent(QuestRuntimeDao owner,
       long character, String stage, int wireDifficulty, boolean cleared, String run,
       org.jfzr.balance.RunMetrics.QuestEvidence evidence, boolean allSectorsCleared) {
+    if (run == null || run.isBlank()) {
+      QuestRuntimeDao.log.warn(
+          "Ignored quest stage event with blank runId: character={} stage={} cleared={}",
+          character, stage, cleared);
+      return;
+    }
+    String normalizedRun = run.trim();
     try (var connection = owner.db.open(); var tx = new WriteTxn(connection)) {
       var quests = new ArrayList<String>();
       QuestActionCoordinator.readAcceptedStageQuests(connection, character, quests);
@@ -141,7 +143,7 @@ final class QuestStageObjectives {
         if (rule == null || !difficulty(connection, rule, wireDifficulty)) {
           continue;
         }
-        if (run != null && !run.isBlank() && !recordStageEventOnce(connection, character, run, quest, cleared)) {
+        if (!recordStageEventOnce(connection, character, normalizedRun, quest, cleared)) {
           continue;
         }
         applyVerifiedStageObjectives(

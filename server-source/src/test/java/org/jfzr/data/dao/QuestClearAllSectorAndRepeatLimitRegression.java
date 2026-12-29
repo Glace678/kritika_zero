@@ -13,6 +13,8 @@ import java.util.List;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicReference;
 import org.jfzr.data.Database;
 
 public final class QuestClearAllSectorAndRepeatLimitRegression {
@@ -40,6 +42,9 @@ public final class QuestClearAllSectorAndRepeatLimitRegression {
       verifyExpiryAndTimedItemFiltering(db);
       verifyPermanentStackIsolationAndFullBagRollback(db);
       verifyConcurrentQuestSubmission(db);
+      verifyBlankRunIdRejected(db);
+      verifySameRunIdDeduplicatedAndConcurrent(db);
+      verifyStageEventPartialFailureRollback(db);
     }
     System.out.println("PASS QuestClearAllSectorAndRepeatLimitRegression");
   }
@@ -122,6 +127,9 @@ public final class QuestClearAllSectorAndRepeatLimitRegression {
     insertRule(conn, "Q_ACCEPT_ITEM", "SIDE", acceptItemXml("ITEM_COLLECT", 1));
     insertRule(conn, "Q_EXP_FULL", "SIDE", collectXml("ITEM_COLLECT", 2, "false", "ITEM_REWARD", 5));
     insertRule(conn, "Q_CONCURRENT", "SIDE", collectXml("ITEM_COLLECT", 2, "false", "ITEM_REWARD", 3));
+    insertRule(conn, "Q_RUNID_TWO", "SIDE", stageXml(STAGE, 2, false));
+    insertRule(conn, "Q_RUNID_CONC", "SIDE", stageXml(STAGE, 2, false));
+    insertRule(conn, "Q_RUNID_ROLLBACK", "SIDE", stageXml(STAGE, 2, false));
   }
 
   private static void insertRule(Connection conn, String id, String category, String xml) throws Exception {
@@ -264,6 +272,80 @@ public final class QuestClearAllSectorAndRepeatLimitRegression {
         "unlimited repeat quests must stay available");
     check(plain.accept(OWNER, "Q_REP_ZERO").ok(), "4th accept of repeatCount=0 must succeed");
     check(plain.accept(OWNER, "Q_REP_OMIT").ok(), "4th accept of omitted repeatCount must succeed");
+  }
+
+  private static void verifyBlankRunIdRejected(Database db) throws Exception {
+    var runtime = new QuestRuntimeDao(db, false);
+    check(runtime.accept(OWNER, "Q_RUNID_TWO").ok(), "accept Q_RUNID_TWO failed");
+    checkCounter(db, "Q_RUNID_TWO", "CLEAR", STAGE, 2, 2);
+    runtime.stageEvent(OWNER, STAGE, 1, true, null, null, false);
+    runtime.stageEvent(OWNER, STAGE, 1, true, "", null, false);
+    runtime.stageEvent(OWNER, STAGE, 1, true, "   ", null, false);
+    checkCounter(db, "Q_RUNID_TWO", "CLEAR", STAGE, 2, 2);
+    checkState(db, "Q_RUNID_TWO", "ACCEPTED");
+    checkCount(db, "SELECT COUNT(*) FROM p3_quest_stage_event WHERE character_id=? AND quest_id='Q_RUNID_TWO'", 0);
+  }
+
+  private static void verifySameRunIdDeduplicatedAndConcurrent(Database db) throws Exception {
+    var runtime = new QuestRuntimeDao(db, false);
+    runtime.stageEvent(OWNER, STAGE, 1, true, "run-dedup-1", null, false);
+    runtime.stageEvent(OWNER, STAGE, 1, true, " run-dedup-1 ", null, false);
+    checkCounter(db, "Q_RUNID_TWO", "CLEAR", STAGE, 2, 1);
+    checkState(db, "Q_RUNID_TWO", "ACCEPTED");
+    checkCount(db, "SELECT COUNT(*) FROM p3_quest_stage_event WHERE character_id=? AND quest_id='Q_RUNID_TWO' AND run_id='run-dedup-1'", 1);
+
+    check(runtime.accept(OWNER, "Q_RUNID_CONC").ok(), "accept Q_RUNID_CONC failed");
+    var start = new CountDownLatch(1);
+    var failure = new AtomicReference<Throwable>();
+    Thread first = startConcurrentStageEvent(runtime, start, failure, "run-concurrent-1");
+    Thread second = startConcurrentStageEvent(runtime, start, failure, " run-concurrent-1 ");
+    start.countDown();
+    first.join();
+    second.join();
+    check(failure.get() == null, "concurrent stageEvent failed: " + failure.get());
+    checkCounter(db, "Q_RUNID_CONC", "CLEAR", STAGE, 2, 1);
+    checkState(db, "Q_RUNID_CONC", "ACCEPTED");
+    checkCount(db, "SELECT COUNT(*) FROM p3_quest_stage_event WHERE character_id=? AND quest_id='Q_RUNID_CONC' AND run_id='run-concurrent-1'", 1);
+  }
+
+  private static Thread startConcurrentStageEvent(
+      QuestRuntimeDao runtime, CountDownLatch start, AtomicReference<Throwable> failure, String runId) {
+    Thread worker = new Thread(() -> {
+      try {
+        start.await();
+        runtime.stageEvent(OWNER, STAGE, 1, true, runId, null, false);
+      } catch (Throwable error) {
+        failure.compareAndSet(null, error);
+      }
+    });
+    worker.start();
+    return worker;
+  }
+
+  private static void verifyStageEventPartialFailureRollback(Database db) throws Exception {
+    var runtime = new QuestRuntimeDao(db, false);
+    check(runtime.accept(OWNER, "Q_RUNID_ROLLBACK").ok(), "accept Q_RUNID_ROLLBACK failed");
+    try (var conn = db.open(); var sql = conn.createStatement()) {
+      sql.execute("CREATE TRIGGER stage_rollback_fault BEFORE UPDATE OF remaining_count "
+          + "ON character_quest_counter WHEN OLD.quest_id='Q_RUNID_ROLLBACK' "
+          + "BEGIN SELECT RAISE(ROLLBACK,'stage-counter-update-fault'); END");
+    }
+    try {
+      runtime.stageEvent(OWNER, STAGE, 1, true, "run-rollback-1", null, false);
+      throw new AssertionError("expected counter update failure");
+    } catch (IllegalStateException expected) {
+      check(expected.getCause() != null
+          && expected.getCause().getMessage().contains("stage-counter-update-fault"),
+          "unexpected rollback failure cause: " + expected);
+    }
+    checkCounter(db, "Q_RUNID_ROLLBACK", "CLEAR", STAGE, 2, 2);
+    checkCount(db, "SELECT COUNT(*) FROM p3_quest_stage_event WHERE character_id=? AND quest_id='Q_RUNID_ROLLBACK' AND run_id='run-rollback-1'", 0);
+    try (var conn = db.open(); var sql = conn.createStatement()) {
+      sql.execute("DROP TRIGGER stage_rollback_fault");
+    }
+    runtime.stageEvent(OWNER, STAGE, 1, true, "run-rollback-1", null, false);
+    checkCounter(db, "Q_RUNID_ROLLBACK", "CLEAR", STAGE, 2, 1);
+    checkCount(db, "SELECT COUNT(*) FROM p3_quest_stage_event WHERE character_id=? AND quest_id='Q_RUNID_ROLLBACK' AND run_id='run-rollback-1'", 1);
   }
 
   private static void completeRepeatCycle(QuestRuntimeDao runtime, String questId) {

@@ -202,6 +202,13 @@ final class QuestStageProgress {
 
   void recordStageEvent(Session clientSession, boolean enabled, boolean allSectorsCleared) {
     long characterId = (long) clientSession.characterId();
+    String runId = clientSession.dungeonRunId();
+    if (runId == null || runId.isBlank()) {
+      log.warn(
+          "Skipped quest stage event with blank dungeonRunId: character={} stage={} cleared={}",
+          characterId, clientSession.currentStage(), enabled);
+      return;
+    }
     Set<String> members = new HashSet<>();
 
     for (QuestDao.Active active : context.quests().snapshot(characterId).active()) {
@@ -215,7 +222,7 @@ final class QuestStageProgress {
         clientSession.currentStage(),
         clientSession.dungeonDifficulty(),
         enabled,
-        clientSession.dungeonRunId(),
+        runId,
         enabled ? clientSession.stageRoom().metrics().questEvidence() : null,
         enabled && allSectorsCleared);
     Set<String> currentMembers = new LinkedHashSet<>();
