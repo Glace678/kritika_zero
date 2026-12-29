@@ -285,6 +285,9 @@ public final class ZenithCastBoundaryRegression {
     require(Math.abs(first.rate() - expectedPerHit[0]) < 1e-9, "unexpected hit 0 rate " + first.rate());
     require(caster.take(now) == null, "same nanosecond must not drain segment 1");
     require(
+        caster.take(now + 10_000_000L) == null,
+        "10ms interval must be rejected under raised fallback pulse floor");
+    require(
         caster.take(now + SkillCast.MIN_MULTI_HIT_PULSE_NANOS - 1) == null,
         "sub-pulse interval must not drain segment 1");
     long at = now + SkillCast.MIN_MULTI_HIT_PULSE_NANOS;
@@ -454,6 +457,90 @@ public final class ZenithCastBoundaryRegression {
     FairPlayReportBridge.clear(promoted);
   }
 
+  private static void checkGlobalCooldownGuard(
+      Database db, Path root, EmbeddedChannel channel) {
+    byte[] warriorBody = castBody(WARRIOR_SKILL);
+    byte[] genericBody = castBody(GENERIC_SKILL);
+    long now = 3_000_000_000L;
+
+    Session actor = makeSession(channel, 1, 250.0);
+    SkillCast cast = new SkillCast();
+    require(cast.start(db, root, actor, warriorBody, now), "first skill cast should succeed");
+    require(actor.combatPlayerMp() == 480.0, "first skill cast debits MP");
+    SkillCast.Contact firstPaid = cast.paidContact();
+    require(firstPaid != null && WARRIOR_SKILL.equals(firstPaid.skillId()), "first window opened");
+
+    require(
+        !cast.start(db, root, actor, genericBody, now + 1_000_000L),
+        "second skill within 1ms must be rejected by GCD");
+    require(actor.combatPlayerMp() == 480.0, "GCD rejection must not debit MP");
+    require(
+        cast.paidContact() == firstPaid,
+        "GCD rejection must not overwrite active cast window");
+    require(
+        !cast.start(db, root, actor, genericBody, now + SkillCast.GLOBAL_COOLDOWN_NANOS - 1L),
+        "second skill 1ns before GCD expiry must be rejected");
+    require(actor.combatPlayerMp() == 480.0, "pre-expiry GCD rejection must not debit MP");
+
+    SkillCast.Contact takenFirst = cast.take(now + 1_000_000L);
+    require(
+        takenFirst != null && WARRIOR_SKILL.equals(takenFirst.skillId()),
+        "first cast window must remain consumable after rejected recast");
+
+    require(
+        cast.start(db, root, actor, genericBody, now + SkillCast.GLOBAL_COOLDOWN_NANOS),
+        "second skill at GCD expiry must succeed");
+    require(actor.combatPlayerMp() == 470.0, "second skill debits its own MP after GCD");
+    require(
+        cast.paidContact() != null && GENERIC_SKILL.equals(cast.paidContact().skillId()),
+        "second skill opens its own window after GCD");
+
+    cast.reset();
+    long nearWrap = Long.MAX_VALUE - 50_000_000L;
+    require(cast.start(db, root, actor, warriorBody, nearWrap), "wrap-around first cast succeeds");
+    require(
+        !cast.start(db, root, actor, genericBody, nearWrap + 100_000_000L),
+        "wrap-safe GCD must reject across Long.MAX_VALUE overflow");
+    require(
+        cast.start(db, root, actor, genericBody, nearWrap + SkillCast.GLOBAL_COOLDOWN_NANOS),
+        "wrap-safe GCD must release after GLOBAL_COOLDOWN_NANOS");
+  }
+
+  private static void checkNativeLaunchClockScaling() {
+    NativeLaunchClock base = new NativeLaunchClock(300_000_000L, 100_000_000L, 600_000_000L);
+    require(base.scaled(1.0d) == base, "1.0 attack speed must return identical clock instance");
+
+    NativeLaunchClock faster = base.scaled(1.5d);
+    require(faster.first() == 200_000_000L, "1.5x first launch must scale proportionally");
+    require(faster.period() == 66_666_667L, "1.5x period must scale proportionally");
+    require(faster.end() == 400_000_000L && faster.end() > faster.first(), "1.5x end must scale");
+
+    NativeLaunchClock slower = base.scaled(0.5d);
+    require(slower.first() == 600_000_000L, "0.5x first launch must double");
+    require(slower.period() == 200_000_000L, "0.5x period must double");
+    require(slower.end() == 1_200_000_000L && slower.end() > slower.first(), "0.5x end must double");
+
+    NativeLaunchClock clampedSlow = base.scaled(0.1d);
+    require(clampedSlow.equals(slower), "sub-minimum attack speed must clamp to 0.5x");
+
+    NativeLaunchClock extremeFast = base.scaled(100.0d);
+    require(extremeFast.first() == 120_000_000L, "100x attack speed must clamp to 2.5x first");
+    require(
+        extremeFast.period() == 40_000_000L
+            && extremeFast.period() >= NativeLaunchClock.MIN_SCALED_PULSE_NANOS,
+        "100x attack speed must clamp period and never degrade to 0ms");
+    require(
+        extremeFast.end() == 240_000_000L && extremeFast.end() > extremeFast.first(),
+        "100x attack speed must clamp end");
+
+    NativeLaunchClock shortPeriod = new NativeLaunchClock(100_000_000L, 30_000_000L, 200_000_000L);
+    NativeLaunchClock floored = shortPeriod.scaled(100.0d);
+    require(
+        floored.period() == NativeLaunchClock.MIN_SCALED_PULSE_NANOS,
+        "scaled period must respect MIN_SCALED_PULSE_NANOS floor");
+    require(floored.end() > floored.first(), "floored clock must preserve end > first");
+  }
+
   private static void checkCastGuards() throws Exception {
     Path scratch = Files.createTempDirectory("zenith-cast-boundary-");
     EmbeddedChannel channel = new EmbeddedChannel();
@@ -462,6 +549,8 @@ public final class ZenithCastBoundaryRegression {
       Database db = seedCastDatabase(scratch);
       checkHpGuards(db, root, channel);
       checkClassLevelAndCooldownGuards(db, root, channel);
+      checkGlobalCooldownGuard(db, root, channel);
+      checkNativeLaunchClockScaling();
     } finally {
       channel.finishAndReleaseAll();
     }

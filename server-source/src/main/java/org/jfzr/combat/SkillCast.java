@@ -71,10 +71,13 @@ public final class SkillCast {
     }
   }
 
-  static final long MIN_MULTI_HIT_PULSE_NANOS = 10_000_000L;
+  static final long MIN_MULTI_HIT_PULSE_NANOS = 50_000_000L;
+  static final long GLOBAL_COOLDOWN_NANOS = 150_000_000L;
+  static final long MAX_GLOBAL_LOCK_NANOS = 500_000_000L;
 
   private long castSequence;
   private final Map<String, Long> ready = new HashMap<>();
+  private long globalReadyUntil;
   private double lastMp = Double.NaN;
   private int manaOwner;
   // No flag on a client packet supplies this binding: only a learned, paid cast sets the serial.
@@ -126,6 +129,7 @@ public final class SkillCast {
     practice = null;
     castingSerial = 0;
     lastCooldownMs = 0L;
+    globalReadyUntil = 0L;
     ready.clear();
     clearWindow();
   }
@@ -285,6 +289,9 @@ public final class SkillCast {
     if (definition == null) {
       return reject("unknown skill or unsupported wire shape");
     }
+    if (globalCoolingDown(now)) {
+      return reject("global cooldown");
+    }
     if (coolingDown(definition, now)) {
       return reject("cooldown");
     }
@@ -299,6 +306,10 @@ public final class SkillCast {
         clientSession, definition, projectile, learned, untrusted && !learned.baseLaunch(), now);
   }
 
+  private boolean globalCoolingDown(long now) {
+    return globalReadyUntil != 0L && now - globalReadyUntil < 0;
+  }
+
   private boolean coolingDown(Definition definition, long now) {
     Long release = ready.get(definition.id);
     return release != null && now - release < 0;
@@ -308,6 +319,9 @@ public final class SkillCast {
       Database db, Session actor, PracticeDoubleSlash.Verified source, long now) {
     if (source == null) {
       return reject("unverified original practice timeline");
+    }
+    if (globalCoolingDown(now)) {
+      return reject("global cooldown");
     }
     if (coolingDown(source.definition(), now)) {
       return reject("cooldown");
@@ -510,9 +524,20 @@ public final class SkillCast {
     lastCooldownMs = definition.cooldownMillis();
     ready.put(definition.id, now + cd);
     setAcceptedTiming(clientSession, now, definition, learned);
+    globalReadyUntil = now + globalLockNanos(learned);
     org.jfzr.practice.zenith.PracticeContacts.opened(
         clientSession, contacts, lv, now, until, cd, mp, cost, lastMp, mapped);
     return true;
+  }
+
+  private static long globalLockNanos(Learned learned) {
+    long firstLaunchNanos = 0L;
+    if (learned.clock() != null) {
+      firstLaunchNanos = learned.clock().first();
+    } else if (learned.practice() != null && !learned.practice().segments().isEmpty()) {
+      firstLaunchNanos = learned.practice().segments().getFirst().start();
+    }
+    return Math.clamp(firstLaunchNanos, GLOBAL_COOLDOWN_NANOS, MAX_GLOBAL_LOCK_NANOS);
   }
 
   private void setAcceptedTiming(Session owner, long now, Definition definition, Learned learned) {

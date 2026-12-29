@@ -10,6 +10,10 @@ import java.sql.SQLException;
 import java.util.Arrays;
 
 record NativeLaunchClock(long first, long period, long end) {
+  static final double MIN_ATTACK_SPEED = 0.5d;
+  static final double MAX_ATTACK_SPEED = 2.5d;
+  static final long MIN_SCALED_PULSE_NANOS = 25_000_000L;
+
   static NativeLaunchClock from(NativeShotProfile profile, String start, int budget) {
     require(profile.simpleStationary() && budget == profile.contacts());
     long launch = nanos(start);
@@ -18,6 +22,18 @@ record NativeLaunchClock(long first, long period, long end) {
     require(launch >= 0 && launch < 6_000_000_000L && step > 0 && active > 0 && active <= 6_000_000_000L);
     require(step <= active && launch + active <= 6_000_000_000L && step * (budget - 1L) < active);
     return new NativeLaunchClock(launch, step, launch + active);
+  }
+
+  NativeLaunchClock scaled(double attackSpeed) {
+    if (attackSpeed == 1.0d) {
+      return this;
+    }
+    require(Double.isFinite(attackSpeed) && attackSpeed > 0.0d);
+    double clamped = Math.clamp(attackSpeed, MIN_ATTACK_SPEED, MAX_ATTACK_SPEED);
+    long scaledFirst = Math.max(0L, Math.round(first / clamped));
+    long scaledPeriod = Math.max(MIN_SCALED_PULSE_NANOS, Math.round(period / clamped));
+    long scaledEnd = Math.max(scaledFirst + 1L, Math.round(end / clamped));
+    return new NativeLaunchClock(scaledFirst, scaledPeriod, scaledEnd);
   }
 
   private static long nanos(String seconds) {
