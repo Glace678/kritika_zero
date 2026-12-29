@@ -7,7 +7,9 @@ package org.jfzr.data.dao;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.util.List;
+import java.util.Objects;
 
 final class GuildInvitations {
   static GuildDao.Change invite(
@@ -83,50 +85,96 @@ final class GuildInvitations {
         connection -> {
           GuildDao.Guild currentGuild =
               GuildDirectory.find(connection, inputAcceptInviteId, acceptInviteKey);
-          if (currentGuild != null
-              && !currentGuild.novice()
-              && currentGuild.id().equals(acceptInviteKey)) {
-            try (PreparedStatement findGameCharacter =
-                connection.prepareStatement(
-                    "SELECT ch.name,i.inviter_id,(SELECT name FROM game_character WHERE id=i.inviter_id) AS inviter FROM guild_invitation i JOIN game_character ch ON ch.id=i.character_id WHERE i.guild_id=? AND i.character_id=?")) {
-              findGameCharacter.setLong(1, currentGuild.oid());
-              findGameCharacter.setLong(2, acceptInviteId);
-
-              try (ResultSet rows = findGameCharacter.executeQuery()) {
-                if (!rows.next()
-                    || !rows.getString(1).equals(localAcceptInviteKey)
-                    || !rows.getString(3).equals(inputAcceptInviteKey)
-                    || GuildDirectory.identity(connection, rows.getLong(2))
-                        != localAcceptInviteId) {
-                  return new GuildDao.Change(5, currentGuild, acceptInviteId, false);
-                }
-              }
-            }
-
-            if (enabled && GuildDirectory.current(connection, acceptInviteId) != null) {
-              return new GuildDao.Change(3, currentGuild, acceptInviteId, false);
-            }
-            if (enabled
-                && GuildMembership.count(connection, "guild_member", currentGuild.oid())
-                    >= currentGuild.capacity()) {
-              return new GuildDao.Change(6, currentGuild, acceptInviteId, false);
-            }
-            if (enabled) {
-              GuildMembership.insertMember(connection, acceptInviteId, currentGuild, "NORMAL");
-            } else {
-              try (PreparedStatement deleteGuildInvitation =
-                  connection.prepareStatement(
-                      "DELETE FROM guild_invitation WHERE guild_id=? AND character_id=?")) {
-                deleteGuildInvitation.setLong(1, currentGuild.oid());
-                deleteGuildInvitation.setLong(2, acceptInviteId);
-                deleteGuildInvitation.executeUpdate();
-              }
-            }
-
-            return new GuildDao.Change(enabled ? 0 : 8, currentGuild, acceptInviteId, true);
+          if (currentGuild == null
+              || currentGuild.novice()
+              || !currentGuild.id().equals(acceptInviteKey)) {
+            return new GuildDao.Change(1, currentGuild, acceptInviteId, false);
           }
-          return new GuildDao.Change(1, currentGuild, acceptInviteId, false);
+
+          long inviterId =
+              findMatchingInviter(
+                  connection,
+                  currentGuild.oid(),
+                  acceptInviteId,
+                  inputAcceptInviteKey,
+                  localAcceptInviteId,
+                  localAcceptInviteKey);
+          if (inviterId == 0L) {
+            return new GuildDao.Change(5, currentGuild, acceptInviteId, false);
+          }
+          if (!List.of("MASTER", "MANAGER")
+              .contains(GuildMembership.grade(connection, inviterId, currentGuild.oid()))) {
+            deleteInvitation(connection, currentGuild.oid(), acceptInviteId);
+            return new GuildDao.Change(5, currentGuild, acceptInviteId, false);
+          }
+
+          if (enabled && GuildDirectory.current(connection, acceptInviteId) != null) {
+            return new GuildDao.Change(3, currentGuild, acceptInviteId, false);
+          }
+          if (enabled
+              && GuildMembership.count(connection, "guild_member", currentGuild.oid())
+                  >= currentGuild.capacity()) {
+            return new GuildDao.Change(6, currentGuild, acceptInviteId, false);
+          }
+          if (enabled) {
+            GuildMembership.insertMember(connection, acceptInviteId, currentGuild, "NORMAL");
+          } else {
+            deleteInvitation(connection, currentGuild.oid(), acceptInviteId);
+          }
+
+          return new GuildDao.Change(enabled ? 0 : 8, currentGuild, acceptInviteId, true);
         });
+  }
+
+  static void revokeByInviter(Connection connection, long guildId, long inviterId)
+      throws SQLException {
+    try (PreparedStatement deleteGuildInvitation =
+        connection.prepareStatement(
+            "DELETE FROM guild_invitation WHERE guild_id=? AND inviter_id=?")) {
+      deleteGuildInvitation.setLong(1, guildId);
+      deleteGuildInvitation.setLong(2, inviterId);
+      deleteGuildInvitation.executeUpdate();
+    }
+  }
+
+  private static long findMatchingInviter(
+      Connection connection,
+      long guildId,
+      long acceptInviteId,
+      String inputAcceptInviteKey,
+      long localAcceptInviteId,
+      String localAcceptInviteKey)
+      throws Exception {
+    try (PreparedStatement findGameCharacter =
+        connection.prepareStatement(
+            "SELECT ch.name,i.inviter_id,(SELECT name FROM game_character WHERE id=i.inviter_id) AS inviter FROM guild_invitation i JOIN game_character ch ON ch.id=i.character_id WHERE i.guild_id=? AND i.character_id=?")) {
+      findGameCharacter.setLong(1, guildId);
+      findGameCharacter.setLong(2, acceptInviteId);
+
+      try (ResultSet rows = findGameCharacter.executeQuery()) {
+        if (!rows.next()) {
+          return 0L;
+        }
+        long inviterId = rows.getLong(2);
+        if (!Objects.equals(rows.getString(1), localAcceptInviteKey)
+            || !Objects.equals(rows.getString(3), inputAcceptInviteKey)
+            || GuildDirectory.identity(connection, inviterId) != localAcceptInviteId) {
+          return 0L;
+        }
+        return inviterId;
+      }
+    }
+  }
+
+  private static void deleteInvitation(Connection connection, long guildId, long characterId)
+      throws SQLException {
+    try (PreparedStatement deleteGuildInvitation =
+        connection.prepareStatement(
+            "DELETE FROM guild_invitation WHERE guild_id=? AND character_id=?")) {
+      deleteGuildInvitation.setLong(1, guildId);
+      deleteGuildInvitation.setLong(2, characterId);
+      deleteGuildInvitation.executeUpdate();
+    }
   }
 
   static boolean matchesInviterName(Connection connection, long inviteId, String inputInviteKey)

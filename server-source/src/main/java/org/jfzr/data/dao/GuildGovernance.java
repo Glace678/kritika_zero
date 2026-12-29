@@ -40,6 +40,7 @@ final class GuildGovernance {
           } else {
             GuildMembership.remove(connection, leaveId);
             GuildMembership.clearPending(connection, leaveId);
+            GuildInvitations.revokeByInviter(connection, currentGuild.oid(), leaveId);
             return new GuildDao.Change(0, currentGuild, leaveId, true);
           }
         });
@@ -124,6 +125,7 @@ final class GuildGovernance {
                 && (!GuildMembership.grade(connection, kickId, currentGuild.oid()).equals("MANAGER")
                     || !currentKey.equals("MANAGER"))) {
               GuildMembership.remove(connection, identifier);
+              GuildInvitations.revokeByInviter(connection, currentGuild.oid(), identifier);
               return new GuildDao.Change(0, currentGuild, identifier, true);
             } else {
               return new GuildDao.Change(5, currentGuild, identifier, false);
@@ -281,6 +283,8 @@ final class GuildGovernance {
               updateGameGuild.executeUpdate();
             }
 
+            GuildInvitations.revokeByInviter(connection, currentGuild.oid(), delegateId);
+
             return new GuildDao.Change(
                 0, GuildDirectory.find(connection, currentGuild.oid(), ""), identifier, true);
           } else {
@@ -402,6 +406,9 @@ final class GuildGovernance {
           currentUpdateGuildMember.setString(2, editKey2);
           currentUpdateGuildMember.setLong(3, identifier);
           currentUpdateGuildMember.executeUpdate();
+        }
+        if (localEditKey.equals("NORMAL")) {
+          GuildInvitations.revokeByInviter(connection, currentGuild.oid(), identifier);
         }
       }
 
