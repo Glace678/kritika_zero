@@ -174,7 +174,7 @@ public final class ConsumableUseDao {
     FeatureDb.InvRow invRow;
     try (PreparedStatement findCharacterInventory =
         connection.prepareStatement(
-            "SELECT v.id,v.item_row_id,v.item_id,v.stack_count,v.option_choice,d.definition_xml FROM character_inventory v JOIN ItemInfo i ON i.row_id=v.item_row_id AND i.Id=v.item_id JOIN inventory_tab_map m ON m.tab_value=v.tab AND m.code=i.InventoryTab JOIN consumable_item_definition d ON d.item_id=v.item_id WHERE v.character_id=? AND v.tab=? AND v.slot_index=? AND v.equipped=0")) {
+            "SELECT v.id,v.item_row_id,v.item_id,v.stack_count,v.option_choice,d.definition_xml FROM character_inventory v JOIN ItemInfo i ON i.row_id=v.item_row_id AND i.Id=v.item_id JOIN inventory_tab_map m ON m.tab_value=v.tab AND m.code=i.InventoryTab JOIN consumable_item_definition d ON d.item_id=v.item_id WHERE v.character_id=? AND v.tab=? AND v.slot_index=? AND v.equipped=0 AND (coalesce(v.expire_time,'')='' OR julianday(v.expire_time)>julianday('now'))")) {
       findCharacterInventory.setLong(1, useId);
       findCharacterInventory.setInt(2, useIndex);
       findCharacterInventory.setInt(3, inputUseIndex);
@@ -328,7 +328,8 @@ public final class ConsumableUseDao {
             + "JOIN ItemInfo i ON i.row_id=v.item_row_id AND i.Id=v.item_id "
             + "JOIN inventory_tab_map m ON m.tab_value=v.tab AND m.code=i.InventoryTab "
             + "JOIN consumable_item_definition d ON d.item_id=v.item_id "
-            + "WHERE v.character_id=? AND v.tab=? AND v.slot_index=? AND v.equipped=0";
+            + "WHERE v.character_id=? AND v.tab=? AND v.slot_index=? AND v.equipped=0 "
+            + "AND (coalesce(v.expire_time,'')='' OR julianday(v.expire_time)>julianday('now'))";
     try (PreparedStatement query = connection.prepareStatement(sql)) {
       query.setLong(1, characterId);
       query.setInt(2, tab);

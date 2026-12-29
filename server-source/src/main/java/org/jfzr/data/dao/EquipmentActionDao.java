@@ -166,7 +166,11 @@ public final class EquipmentActionDao {
       query.setLong(1, role);
       query.setString(2, slot);
       try (var rows = query.executeQuery()) {
-        return rows.next() ? rows.getLong(1) : null;
+        if (!rows.next()) {
+          return null;
+        }
+        long instanceId = rows.getLong(1);
+        return rows.wasNull() || instanceId <= 0L ? null : instanceId;
       }
     }
   }
@@ -182,11 +186,12 @@ public final class EquipmentActionDao {
     }
     try (var update = connection.prepareStatement(
         "UPDATE character_inventory SET equipped=1,slot_index=-1,slot_key=0"
-            + " WHERE id=? AND character_id=? AND equipped=0")) {
+            + " WHERE id=? AND character_id=? AND equipped=0"
+            + " AND (coalesce(expire_time,'')='' OR julianday(expire_time)>julianday('now'))")) {
       update.setLong(1, source.id());
       update.setLong(2, role);
       if (update.executeUpdate() != 1) {
-        throw new IllegalStateException("Equipment source changed");
+        throw new IllegalArgumentException("Expired or changed equipment source");
       }
     }
     try (var write = connection.prepareStatement(
@@ -226,7 +231,7 @@ public final class EquipmentActionDao {
       throws Exception {
     try (PreparedStatement findCharacterInventory =
         connection.prepareStatement(
-            "SELECT i.EquipInfo_EquipPart,i.EquipInfo_EquipCategory,i.EquipInfo_LimitLevel,i.StatusCondition_key,ch.level,ci.EquipCategories FROM character_inventory v JOIN ItemInfo i ON i.row_id=v.item_row_id AND i.Id=v.item_id JOIN game_character ch ON ch.id=v.character_id JOIN ClassInfo ci ON CAST(ci.ClassType AS INTEGER)=ch.class_id WHERE v.id=? AND v.character_id=?")) {
+            "SELECT i.EquipInfo_EquipPart,i.EquipInfo_EquipCategory,i.EquipInfo_LimitLevel,i.StatusCondition_key,ch.level,ci.EquipCategories FROM character_inventory v JOIN ItemInfo i ON i.row_id=v.item_row_id AND i.Id=v.item_id JOIN game_character ch ON ch.id=v.character_id JOIN ClassInfo ci ON CAST(ci.ClassType AS INTEGER)=ch.class_id WHERE v.id=? AND v.character_id=? AND (coalesce(v.expire_time,'')='' OR julianday(v.expire_time)>julianday('now'))")) {
       findCharacterInventory.setLong(1, invRow.id());
       findCharacterInventory.setLong(2, validateId);
 
