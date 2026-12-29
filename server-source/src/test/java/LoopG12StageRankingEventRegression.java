@@ -3,9 +3,12 @@
 // 【线程模型与不变量】单 JVM 隔离临时库，测试结束恢复时钟并清理临时文件，不触碰玩家存档。
 // 【安全修改指南（供人类与轻量 AI 阅读）】变更 G12 排位、领奖、限次或大厅状态机后运行本回归与 P12AllWavesRegression。
 
+import io.netty.channel.embedded.EmbeddedChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.Statement;
 import java.time.Clock;
 import java.time.Instant;
@@ -266,6 +269,191 @@ public final class LoopG12StageRankingEventRegression {
     }
   }
 
+  private static void verifyStageEventLimitHardening(Database db, P12WaveStateDao dao)
+      throws Exception {
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("INSERT OR REPLACE INTO game_character VALUES (410, 9010, 50)");
+    }
+    StageEventLimitStore.configureStageLimitRule(dao, "Event_Hardening", 2, 5, true, 1);
+    StageEventLimitStore.configureStageLimitRule(dao, "Event_LevelGate", 3, 5, true, 20);
+    StageEventLimitStore.configureStageLimitRule(dao, "Event_OpenLevel", 3, 5, true, 1);
+    Instant fixedNow = Instant.parse("2026-12-28T12:00:00Z");
+    StageEventLimitStore.useClock(Clock.fixed(fixedNow, ZoneOffset.UTC));
+    try {
+      byte[] hardeningBody = RoleListBuilder.wstr("Event_Hardening");
+      byte[] levelGateBody = RoleListBuilder.wstr("Event_LevelGate");
+      byte[] openLevelBody = RoleListBuilder.wstr("Event_OpenLevel");
+
+      // 1a. Missing account with game_character table present must NOT collide with real accountId
+      Session realOwner = makeSession(410, 9010L, 4100, "RealOwner");
+      check(Boolean.TRUE.equals(
+          dispatchAndDecode(db, realOwner, P12CombatStageService.OP_START_EVENT_STAGE, hardeningBody)
+              .get("IsValidationPass")),
+          "real account 9010 entry 1/2 succeeds");
+      Session unboundCollider = makeSession(9010, -1L, 90100, "UnboundCollider");
+      check(Boolean.FALSE.equals(
+          dispatchAndDecode(db, unboundCollider, P12CombatStageService.OP_START_EVENT_STAGE, hardeningBody)
+              .get("IsValidationPass")),
+          "unbound character matching real accountId rejected when game_character exists");
+      Map<String, Object> unboundList =
+          dispatchAndDecode(db, unboundCollider, P12CombatStageService.OP_LIST_ACCOUNT_STAGE_LIMIT, new byte[0]);
+      check(asLong(unboundList, "Index") == 0L,
+          "unbound character cannot read real account 9010 limit list");
+      StageEventLimitStore.AccountStageLimitSnapshot ownerSnap =
+          StageEventLimitStore.listAccountLimits(dao, 9010L, fixedNow);
+      check(Integer.valueOf(1).equals(ownerSnap.dailyUsed().get("Event_Hardening"))
+          && Integer.valueOf(1).equals(ownerSnap.weeklyUsed().get("Event_Hardening")),
+          "real account 9010 quota untouched by unbound character");
+
+      // 2. Missing row in game_character must fail-closed when minLevel > 1, allow when minLevel <= 1
+      Session ghost = makeSession(499, 9099L, 4990, "GhostChar");
+      check(Boolean.FALSE.equals(
+          dispatchAndDecode(db, ghost, P12CombatStageService.OP_START_EVENT_STAGE, levelGateBody)
+              .get("IsValidationPass")),
+          "missing game_character row rejected for minLevel > 1");
+      check(StageEventLimitStore.listAccountLimits(dao, 9099L, fixedNow).dailyUsed().isEmpty(),
+          "rejected missing character does not consume quota");
+      check(Boolean.TRUE.equals(
+          dispatchAndDecode(db, ghost, P12CombatStageService.OP_START_EVENT_STAGE, openLevelBody)
+              .get("IsValidationPass")),
+          "missing game_character row allowed for minLevel <= 1");
+      Map<String, Object> ghostEnd =
+          dispatchAndDecode(db, ghost, P12CombatStageService.OP_NPC_HUNTING_END, new PacketWriter().u32(0).toByteArray());
+      check(asInt(ghostEnd, "EndType") == 0, "ghost closes active session cleanly");
+
+      // 3. Duplicate 0x81A0 while ACTIVE hunting session exists must be rejected without consuming quota
+      check(Boolean.FALSE.equals(
+          dispatchAndDecode(db, realOwner, P12CombatStageService.OP_START_EVENT_STAGE, hardeningBody)
+              .get("IsValidationPass")),
+          "duplicate 0x81A0 rejected while ACTIVE hunting session exists");
+      check(Boolean.FALSE.equals(
+          dispatchAndDecode(db, realOwner, P12CombatStageService.OP_START_EVENT_STAGE, openLevelBody)
+              .get("IsValidationPass")),
+          "cross-stage 0x81A0 rejected while ACTIVE hunting session exists");
+      StageEventLimitStore.AccountStageLimitSnapshot afterDup =
+          StageEventLimitStore.listAccountLimits(dao, 9010L, fixedNow);
+      check(Integer.valueOf(1).equals(afterDup.dailyUsed().get("Event_Hardening"))
+          && Integer.valueOf(1).equals(afterDup.weeklyUsed().get("Event_Hardening"))
+          && !afterDup.dailyUsed().containsKey("Event_OpenLevel"),
+          "active-session rejection does not deduct daily/weekly quota");
+
+      // 4. 0xEB76 EndType validation & online (channel != null) explicit replies (no silent drop)
+      EmbeddedChannel channel = new EmbeddedChannel();
+      try {
+        Session onlineOwner = new Session("g12-live-410", channel, null);
+        onlineOwner.characterId(410);
+        onlineOwner.accountId(9010L);
+        onlineOwner.playerSerial(4100);
+        onlineOwner.account("RealOwner");
+
+        Map<String, Object> negEnd = dispatchAndDecode(
+            db, onlineOwner, P12CombatStageService.OP_NPC_HUNTING_END, new PacketWriter().u32(-1).toByteArray());
+        check(asInt(negEnd, "EndType") == 1 && dao.loadProgressionLevel(410, "npc_hunting_clears", 0) == 0,
+            "online negative EndType rejected with explicit reply");
+
+        Map<String, Object> hugeEnd = dispatchAndDecode(
+            db, onlineOwner, P12CombatStageService.OP_NPC_HUNTING_END, new PacketWriter().u32(99).toByteArray());
+        check(asInt(hugeEnd, "EndType") == 1 && dao.loadProgressionLevel(410, "npc_hunting_clears", 0) == 0,
+            "online out-of-range EndType rejected with explicit reply");
+
+        // Active session must remain intact after invalid EndType attempts
+        try (Connection conn = db.open();
+            PreparedStatement ps = conn.prepareStatement(
+                "SELECT stage_key, state FROM g12_npc_hunting_session WHERE character_id = ?")) {
+          ps.setInt(1, 410);
+          try (ResultSet rs = ps.executeQuery()) {
+            check(rs.next() && "Event_Hardening".equals(rs.getString(1)) && "ACTIVE".equals(rs.getString(2)),
+                "invalid EndType keeps ACTIVE hunting session intact");
+          }
+        }
+
+        // Valid EndType=0 closes active session on online connection
+        Map<String, Object> validEnd = dispatchAndDecode(
+            db, onlineOwner, P12CombatStageService.OP_NPC_HUNTING_END, new PacketWriter().u32(0).toByteArray());
+        check(asInt(validEnd, "EndType") == 0 && dao.loadProgressionLevel(410, "npc_hunting_clears", 0) == 1,
+            "online valid EndType=0 closes active session and increments clears");
+
+        // No active session on online connection must STILL emit explicit reply (EndType=1)
+        Map<String, Object> noActiveOnline = dispatchAndDecode(
+            db, onlineOwner, P12CombatStageService.OP_NPC_HUNTING_END, new PacketWriter().u32(0).toByteArray());
+        check(asInt(noActiveOnline, "EndType") == 1 && dao.loadProgressionLevel(410, "npc_hunting_clears", 0) == 1,
+            "online 0xEB76 without active session emits explicit EndType=1 reply");
+
+        // After closing active session, char 410 can re-enter Event_Hardening (2/2)
+        check(Boolean.TRUE.equals(
+            dispatchAndDecode(db, onlineOwner, P12CombatStageService.OP_START_EVENT_STAGE, hardeningBody)
+                .get("IsValidationPass")),
+            "char 410 can re-enter after closing previous active session");
+      } finally {
+        channel.finishAndReleaseAll();
+      }
+
+      // 1b & 1c. Isolated offline DB without game_character (negative namespace) + SQL error fail-closed
+      verifyOfflineAndSqlFailureAccountIsolation(fixedNow);
+    } finally {
+      StageEventLimitStore.resetClock();
+    }
+  }
+
+  private static void verifyOfflineAndSqlFailureAccountIsolation(Instant fixedNow) throws Exception {
+    Path dir = Files.createTempDirectory("jfzr-loop-g12-iso-");
+    Path offlinePath = dir.resolve("offline.db");
+    Path brokenPath = dir.resolve("broken.db");
+    Database offlineDb = new Database(offlinePath.toString());
+    Database brokenDb = new Database(brokenPath.toString());
+    try {
+      P12WaveStateDao offlineDao = new P12WaveStateDao(offlineDb);
+      StageEventLimitStore.configureStageLimitRule(offlineDao, "Event_Offline", 1, 2, true, 1);
+      byte[] offlineBody = RoleListBuilder.wstr("Event_Offline");
+
+      Session realAcct = makeSession(1, 9020L, 10, "Real9020");
+      check(Boolean.TRUE.equals(
+          dispatchAndDecode(offlineDb, realAcct, P12CombatStageService.OP_START_EVENT_STAGE, offlineBody)
+              .get("IsValidationPass")),
+          "offline real account 9020 consumes 1/1 daily quota");
+
+      Session unboundOffline = makeSession(9020, -1L, 90200, "Unbound9020");
+      check(Boolean.TRUE.equals(
+          dispatchAndDecode(offlineDb, unboundOffline, P12CombatStageService.OP_START_EVENT_STAGE, offlineBody)
+              .get("IsValidationPass")),
+          "offline unbound char 9020 uses negative namespace without colliding with account 9020");
+      StageEventLimitStore.AccountStageLimitSnapshot realSnap =
+          StageEventLimitStore.listAccountLimits(offlineDao, 9020L, fixedNow);
+      check(Integer.valueOf(1).equals(realSnap.dailyUsed().get("Event_Offline")),
+          "offline real account 9020 quota remains 1");
+      Map<String, Object> unboundOfflineList =
+          dispatchAndDecode(offlineDb, unboundOffline, P12CombatStageService.OP_LIST_ACCOUNT_STAGE_LIMIT, new byte[0]);
+      check(asLong(unboundOfflineList, "Index") == 1L,
+          "offline unbound char 9020 sees its own negative-namespace usage");
+
+      // Malformed game_character table (missing account_id column) triggers SQLException -> fail-closed
+      try (Connection conn = brokenDb.open(); Statement st = conn.createStatement()) {
+        st.execute("CREATE TABLE game_character (id INTEGER PRIMARY KEY)");
+      }
+      Session brokenSession = makeSession(9030, -1L, 90300, "BrokenSchemaChar");
+      check(Boolean.FALSE.equals(
+          dispatchAndDecode(brokenDb, brokenSession, P12CombatStageService.OP_START_EVENT_STAGE, offlineBody)
+              .get("IsValidationPass")),
+          "SQLException in account resolution rejects 0x81A0 instead of falling back to characterId");
+      Map<String, Object> brokenList =
+          dispatchAndDecode(brokenDb, brokenSession, P12CombatStageService.OP_LIST_ACCOUNT_STAGE_LIMIT, new byte[0]);
+      check(asLong(brokenList, "Index") == 0L,
+          "SQLException in read-only account resolution returns Index=0");
+    } finally {
+      P12WaveRouter.shutdownBatchEngine(offlineDb);
+      P12WaveRouter.shutdownBatchEngine(brokenDb);
+      offlineDb.close();
+      brokenDb.close();
+      Files.deleteIfExists(offlinePath);
+      Files.deleteIfExists(Path.of(offlinePath + "-wal"));
+      Files.deleteIfExists(Path.of(offlinePath + "-shm"));
+      Files.deleteIfExists(brokenPath);
+      Files.deleteIfExists(Path.of(brokenPath + "-wal"));
+      Files.deleteIfExists(Path.of(brokenPath + "-shm"));
+      Files.deleteIfExists(dir);
+    }
+  }
+
   private static void verifyLobbySpectateCombatChaosDiceAndDps(Database db, P12WaveStateDao dao) {
     Session host = makeSession(501, 501L, 5010, "HostPlayer");
     Session watcher = makeSession(502, 502L, 5020, "Spectator");
@@ -361,6 +549,7 @@ public final class LoopG12StageRankingEventRegression {
       verifyStageAndWaveRanking(db, dao);
       verifyGradedRewardPrerequisiteAndIdempotency(db, dao);
       verifyAccountLimitsEventAdmissionAndHuntingEnd(db, dao);
+      verifyStageEventLimitHardening(db, dao);
       verifyLobbySpectateCombatChaosDiceAndDps(db, dao);
       System.out.println("{\"loopG12Assertions\":" + assertions + ",\"status\":\"PASS\"}");
     } finally {
