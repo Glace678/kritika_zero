@@ -22,7 +22,7 @@ import org.jfzr.data.dao.InventoryDao;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 
-final class P12TransformStateSchema {
+final class JewelSocketSchema {
   private static final int MAX_STACK_COUNT = 9999;
   private static final AtomicLong SERIAL_SEQ =
       new AtomicLong(((System.currentTimeMillis() & 0x7FFFFFFFL) << 16) ^ 0x4A570000L);
@@ -38,25 +38,25 @@ final class P12TransformStateSchema {
           + "updated_at INTEGER NOT NULL,"
           + "PRIMARY KEY (character_id, item_row_id))";
 
-  private static final WeakHashMap<Database, P12TransformStateSchema> GUARDS = new WeakHashMap<>();
+  private static final WeakHashMap<Database, JewelSocketSchema> GUARDS = new WeakHashMap<>();
   private volatile boolean jewelCommitted;
 
   record InventoryItemRow(long id, String itemId, int stackCount, String expireTime) {}
 
-  private P12TransformStateSchema() {}
+  private JewelSocketSchema() {}
 
   static void ensureJewelSchema(P12WaveStateDao stateDao) {
     if (stateDao == null || stateDao.database() == null) {
       throw new IllegalArgumentException("stateDao and database must not be null");
     }
-    P12TransformStateSchema guard = forDatabase(stateDao.database());
+    JewelSocketSchema guard = forDatabase(stateDao.database());
     if (!guard.jewelCommitted) {
       guard.commitJewelSchemaOnce(stateDao);
     }
   }
 
-  private static synchronized P12TransformStateSchema forDatabase(Database database) {
-    return GUARDS.computeIfAbsent(database, ignored -> new P12TransformStateSchema());
+  private static synchronized JewelSocketSchema forDatabase(Database database) {
+    return GUARDS.computeIfAbsent(database, ignored -> new JewelSocketSchema());
   }
 
   private synchronized void commitJewelSchemaOnce(P12WaveStateDao stateDao) {

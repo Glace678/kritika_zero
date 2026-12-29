@@ -12,7 +12,7 @@ import java.util.Optional;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.TradeModels;
-import org.jfzr.feature.P12TransformStateSchema.InventoryItemRow;
+import org.jfzr.feature.JewelSocketSchema.InventoryItemRow;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.session.Session;
@@ -66,10 +66,10 @@ public final class JewelSocketService {
     if (stateDao == null || stateDao.database() == null || characterId <= 0 || itemRowId <= 0L) {
       return Optional.empty();
     }
-    P12TransformStateSchema.ensureJewelSchema(stateDao);
+    JewelSocketSchema.ensureJewelSchema(stateDao);
     stateDao.flush();
     try (Connection connection = stateDao.database().open()) {
-      return P12TransformStateSchema.readSocketState(connection, characterId, itemRowId);
+      return JewelSocketSchema.readSocketState(connection, characterId, itemRowId);
     } catch (SQLException failure) {
       log.warn("Failed to load jewel socket state for item {}: {}", itemRowId, failure.getMessage());
       return Optional.empty();
@@ -82,7 +82,7 @@ public final class JewelSocketService {
     if (handleNonStockMode(stateDao, clientSession, packet, overrides, false)) {
       return;
     }
-    P12TransformStateSchema.ensureJewelSchema(stateDao);
+    JewelSocketSchema.ensureJewelSchema(stateDao);
     SocketOpRequest req = decodeSocketRequest(packet.body());
     JewelRuleCatalog.Rules rules = JewelRuleCatalog.current();
     if (req == null || rules.socketRules().isEmpty()) {
@@ -98,7 +98,7 @@ public final class JewelSocketService {
     if (handleNonStockMode(stateDao, clientSession, packet, overrides, false)) {
       return;
     }
-    P12TransformStateSchema.ensureJewelSchema(stateDao);
+    JewelSocketSchema.ensureJewelSchema(stateDao);
     SocketOpRequest req = decodeSocketRequest(packet.body());
     JewelRuleCatalog.Rules rules = JewelRuleCatalog.current();
     if (req == null || rules.upgradeRules().isEmpty()) {
@@ -114,7 +114,7 @@ public final class JewelSocketService {
     if (handleNonStockMode(stateDao, clientSession, packet, overrides, false)) {
       return;
     }
-    P12TransformStateSchema.ensureJewelSchema(stateDao);
+    JewelSocketSchema.ensureJewelSchema(stateDao);
     InsertJewelRequest req = decodeInsertRequest(packet.body());
     JewelRuleCatalog.Rules rules = JewelRuleCatalog.current();
     if (req == null || rules.jewels().isEmpty()) {
@@ -130,7 +130,7 @@ public final class JewelSocketService {
     if (handleNonStockMode(stateDao, clientSession, packet, overrides, true)) {
       return;
     }
-    P12TransformStateSchema.ensureJewelSchema(stateDao);
+    JewelSocketSchema.ensureJewelSchema(stateDao);
     CombineJewelRequest req = decodeCombineRequest(packet.body());
     JewelRuleCatalog.Rules rules = JewelRuleCatalog.current();
     if (req == null || rules.combineRecipes().isEmpty()) {
@@ -202,7 +202,7 @@ public final class JewelSocketService {
       Connection conn, int characterId, SocketOpRequest req, JewelRuleCatalog.Rules rules)
       throws SQLException {
     requireStockCharacter(conn, characterId);
-    InventoryItemRow equip = P12TransformStateSchema.loadOwnedItem(
+    InventoryItemRow equip = JewelSocketSchema.loadOwnedItem(
         conn, characterId, req.equipTab(), req.equipSlot(), false);
     JewelRuleCatalog.SocketRule rule = rules.findSocketRule(equip.itemId(), req.socketIndex());
     if (rule == null) {
@@ -215,7 +215,7 @@ public final class JewelSocketService {
     deductGoldIfPositive(conn, characterId, rule.goldCost());
     String primary = req.socketIndex() == 0 ? rule.initialShapeId() : current.primarySocketShapeId();
     String secondary = req.socketIndex() == 1 ? rule.initialShapeId() : current.secondarySocketShapeId();
-    P12TransformStateSchema.upsertSocketState(conn, characterId, equip.id(), current.socketCount() + 1,
+    JewelSocketSchema.upsertSocketState(conn, characterId, equip.id(), current.socketCount() + 1,
         primary, secondary, current.primaryJewelId(), current.secondaryJewelId());
     return rule.goldCost();
   }
@@ -224,7 +224,7 @@ public final class JewelSocketService {
       Connection conn, int characterId, SocketOpRequest req, JewelRuleCatalog.Rules rules)
       throws SQLException {
     requireStockCharacter(conn, characterId);
-    InventoryItemRow equip = P12TransformStateSchema.loadOwnedItem(
+    InventoryItemRow equip = JewelSocketSchema.loadOwnedItem(
         conn, characterId, req.equipTab(), req.equipSlot(), false);
     ItemSocketState current = readOrDefaultState(conn, characterId, equip.id());
     String currentShape = shapeAt(current, req.socketIndex());
@@ -240,7 +240,7 @@ public final class JewelSocketService {
     deductGoldIfPositive(conn, characterId, rule.goldCost());
     String primary = req.socketIndex() == 0 ? rule.toShapeId() : current.primarySocketShapeId();
     String secondary = req.socketIndex() == 1 ? rule.toShapeId() : current.secondarySocketShapeId();
-    P12TransformStateSchema.upsertSocketState(conn, characterId, equip.id(), current.socketCount(),
+    JewelSocketSchema.upsertSocketState(conn, characterId, equip.id(), current.socketCount(),
         primary, secondary, current.primaryJewelId(), current.secondaryJewelId());
     return rule.goldCost();
   }
@@ -249,9 +249,9 @@ public final class JewelSocketService {
       Connection conn, int characterId, InsertJewelRequest req, JewelRuleCatalog.Rules rules)
       throws SQLException {
     requireStockCharacter(conn, characterId);
-    InventoryItemRow equip = P12TransformStateSchema.loadOwnedItem(
+    InventoryItemRow equip = JewelSocketSchema.loadOwnedItem(
         conn, characterId, req.equipTab(), req.equipSlot(), false);
-    InventoryItemRow jewel = P12TransformStateSchema.loadOwnedItem(
+    InventoryItemRow jewel = JewelSocketSchema.loadOwnedItem(
         conn, characterId, req.jewelTab(), req.jewelSlot(), true);
     if (jewel.id() == equip.id()) {
       throw new BusinessRejectionException("Jewel row cannot be target equipment");
@@ -262,11 +262,11 @@ public final class JewelSocketService {
     if (socketShape.isEmpty() || spec == null || !isCompatible(spec, socketShape, equip.itemId())) {
       throw new BusinessRejectionException("Target socket unopened or jewel incompatible");
     }
-    P12TransformStateSchema.consumeStackAtomic(conn, characterId, jewel.id(), jewel.stackCount(), 1);
+    JewelSocketSchema.consumeStackAtomic(conn, characterId, jewel.id(), jewel.stackCount(), 1);
     deductGoldIfPositive(conn, characterId, spec.insertGoldCost());
     String primaryJewel = req.socketIndex() == 0 ? jewel.itemId() : current.primaryJewelId();
     String secondaryJewel = req.socketIndex() == 1 ? jewel.itemId() : current.secondaryJewelId();
-    P12TransformStateSchema.upsertSocketState(conn, characterId, equip.id(), current.socketCount(),
+    JewelSocketSchema.upsertSocketState(conn, characterId, equip.id(), current.socketCount(),
         current.primarySocketShapeId(), current.secondarySocketShapeId(), primaryJewel, secondaryJewel);
     return spec.insertGoldCost();
   }
@@ -275,7 +275,7 @@ public final class JewelSocketService {
       Connection conn, int characterId, CombineJewelRequest req, JewelRuleCatalog.Rules rules)
       throws SQLException {
     requireStockCharacter(conn, characterId);
-    InventoryItemRow input = P12TransformStateSchema.loadOwnedItem(
+    InventoryItemRow input = JewelSocketSchema.loadOwnedItem(
         conn, characterId, req.jewelTab(), req.jewelSlot(), true);
     JewelRuleCatalog.CombineRecipe recipe = rules.findCombineRecipe(input.itemId());
     if (recipe == null || input.stackCount() < recipe.inputCount()) {
@@ -283,7 +283,7 @@ public final class JewelSocketService {
     }
     consumeCombineInputs(conn, characterId, input, req, recipe);
     deductGoldIfPositive(conn, characterId, recipe.goldCost());
-    P12TransformStateSchema.grantOutputJewelInTx(
+    JewelSocketSchema.grantOutputJewelInTx(
         conn, characterId, recipe.outputJewelId(), recipe.outputCount(), recipe.outputTab());
     return new CombineOutcome(recipe.outputJewelId(), recipe.outputCount(), recipe.goldCost());
   }
@@ -292,27 +292,27 @@ public final class JewelSocketService {
       Connection conn, int characterId, InventoryItemRow input,
       CombineJewelRequest req, JewelRuleCatalog.CombineRecipe recipe) throws SQLException {
     if (recipe.materialCount() <= 0) {
-      P12TransformStateSchema.consumeStackAtomic(
+      JewelSocketSchema.consumeStackAtomic(
           conn, characterId, input.id(), input.stackCount(), recipe.inputCount());
       return;
     }
     if (req.materialTab() < 0 || req.materialSlot() < 0) {
       throw new BusinessRejectionException("Missing combine material slot");
     }
-    InventoryItemRow mat = P12TransformStateSchema.loadOwnedItem(
+    InventoryItemRow mat = JewelSocketSchema.loadOwnedItem(
         conn, characterId, req.materialTab(), req.materialSlot(), true);
     if (!recipe.materialItemId().equals(mat.itemId())) {
       throw new BusinessRejectionException("Combine material item mismatch");
     }
     if (mat.id() == input.id()) {
-      P12TransformStateSchema.consumeStackAtomic(
+      JewelSocketSchema.consumeStackAtomic(
           conn, characterId, input.id(), input.stackCount(),
           recipe.inputCount() + recipe.materialCount());
       return;
     }
-    P12TransformStateSchema.consumeStackAtomic(
+    JewelSocketSchema.consumeStackAtomic(
         conn, characterId, input.id(), input.stackCount(), recipe.inputCount());
-    P12TransformStateSchema.consumeStackAtomic(
+    JewelSocketSchema.consumeStackAtomic(
         conn, characterId, mat.id(), mat.stackCount(), recipe.materialCount());
   }
 
@@ -325,18 +325,18 @@ public final class JewelSocketService {
     if (matTab < 0 || matSlot < 0 || expectedItemId == null || expectedItemId.isEmpty()) {
       throw new BusinessRejectionException("Missing required material slot");
     }
-    InventoryItemRow mat = P12TransformStateSchema.loadOwnedItem(
+    InventoryItemRow mat = JewelSocketSchema.loadOwnedItem(
         conn, characterId, matTab, matSlot, true);
     if (mat.id() == equipRowId || !expectedItemId.equals(mat.itemId())) {
       throw new BusinessRejectionException("Material item mismatch");
     }
-    P12TransformStateSchema.consumeStackAtomic(
+    JewelSocketSchema.consumeStackAtomic(
         conn, characterId, mat.id(), mat.stackCount(), requiredCount);
   }
 
   private static ItemSocketState readOrDefaultState(
       Connection conn, int characterId, long itemRowId) throws SQLException {
-    return P12TransformStateSchema.readSocketState(conn, characterId, itemRowId)
+    return JewelSocketSchema.readSocketState(conn, characterId, itemRowId)
         .orElse(new ItemSocketState(characterId, itemRowId, 0, "", "", "", "", 0L));
   }
 
