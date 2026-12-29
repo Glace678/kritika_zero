@@ -118,8 +118,18 @@ public final class MotionFilter {
   private long sequence = -1L;
 
   public MotionFilter(Dynamics model, Vec origin, Vec initialVelocity, long epochNanos) {
-    if (model == null || epochNanos < 0) {
-      throw new IllegalArgumentException("Model or epoch unavailable");
+    if (model == null || origin == null || initialVelocity == null || epochNanos < 0) {
+      throw new IllegalArgumentException("Model, state, or epoch unavailable");
+    }
+    if (!Double.isFinite(origin.x())
+        || !Double.isFinite(origin.y())
+        || !Double.isFinite(origin.z())
+        || !Double.isFinite(initialVelocity.x())
+        || !Double.isFinite(initialVelocity.y())
+        || !Double.isFinite(initialVelocity.z())
+        || !Double.isFinite(initialVelocity.length())
+        || initialVelocity.length() > MAX_POSTERIOR_SPEED) {
+      throw new IllegalArgumentException("Initial motion state out of bounds");
     }
     dynamics = model;
     previousNanos = epochNanos;
@@ -133,6 +143,9 @@ public final class MotionFilter {
    * explicitly calibrated epoch after a long discontinuity.
    */
   public Optional<Innovation> observe(Frame frame) {
+    if (frame == null) {
+      throw new IllegalArgumentException("Missing motion frame");
+    }
     if (frame.sequence() <= sequence
         || frame.eventNanos() <= previousNanos
         || frame.receiptNanos() < receiptNanos) {

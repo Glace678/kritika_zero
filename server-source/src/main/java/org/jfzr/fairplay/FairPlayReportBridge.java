@@ -5,10 +5,19 @@
 
 package org.jfzr.fairplay;
 
+import java.sql.Connection;
+import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import org.jfzr.admin.ServerTuning;
 import org.jfzr.data.Database;
+import org.jfzr.fairplay.telemetry.MotionFilter;
+import org.jfzr.fairplay.telemetry.ObservationStream;
+import org.jfzr.fairplay.telemetry.ReviewFamily;
+import org.jfzr.fairplay.telemetry.SequentialMonitor;
+import org.jfzr.fairplay.telemetry.SplitCalibration;
 import org.jfzr.physics.ServerPhysicsWorld;
 import org.jfzr.physics.Vec;
 import org.jfzr.session.Session;
@@ -22,6 +31,10 @@ import org.slf4j.LoggerFactory;
 public final class FairPlayReportBridge {
   private static final Logger log = LoggerFactory.getLogger(FairPlayReportBridge.class);
   public static final String ENFORCE_REPORTS_PROP = "jfzr.p9.enforceReports";
+  public static final String TELEMETRY_SAMPLING_PROP = "jfzr.p9.telemetrySampling";
+  private static final MotionFilter.Dynamics TELEMETRY_DYNAMICS =
+      new MotionFilter.Dynamics(32.0, 0.002, 1.0);
+  private static volatile SplitCalibration defaultTelemetryCalibration;
   private static final double MAX_SINGLE_HEAL_RATIO = 0.50;
   private static final double MAX_SINGLE_MP_RATIO = 0.50;
   private static final long INITIAL_CAST_ENERGY = 1_000_000_000L;
@@ -37,11 +50,18 @@ public final class FairPlayReportBridge {
   private static final class SessionState {
     MovementConsistencyValidator movement;
     CombatConsistencyValidator combat = new CombatConsistencyValidator(INITIAL_CAST_ENERGY);
+    final EconomyAndProtocolValidator economy = new EconomyAndProtocolValidator();
     final FairPlayEnforcementEngine scorer =
         new FairPlayEnforcementEngine(FairPlayEnforcementEngine.Policy.standard());
+    ObservationStream telemetry;
+    long telemetrySeq;
+    long telemetryLastEventNanos;
+    long telemetryLastReceiptNanos;
+    long protocolMessageSeq;
     long lastServerMs;
     long lastClientMs;
     long lastDecisionMs;
+    volatile boolean highRisk;
     volatile Signal lastSignal = Signal.OK;
   }
 
@@ -49,6 +69,10 @@ public final class FairPlayReportBridge {
 
   public static boolean enforceReportsEnabled() {
     return Boolean.getBoolean(ENFORCE_REPORTS_PROP);
+  }
+
+  public static boolean telemetrySamplingEnabled() {
+    return Boolean.getBoolean(TELEMETRY_SAMPLING_PROP);
   }
 
   public static void clear(Session session) {
@@ -110,6 +134,11 @@ public final class FairPlayReportBridge {
                 MovementConsistencyValidator.Transition.NONE);
         if (signal.allowedEvent()) {
           state.lastClientMs = clientMs;
+        } else {
+          state.highRisk = true;
+        }
+        if (telemetrySamplingEnabled() || state.highRisk) {
+          samplePositionTelemetry(state, vec, nowMs);
         }
         state.lastSignal = signal;
       }
@@ -188,6 +217,212 @@ public final class FairPlayReportBridge {
     }
   }
 
+  /**
+   * Read-only protocol frequency/sequence/phase observation hook backed by
+   * {@link EconomyAndProtocolValidator#message}. Non-OK signals are routed to the account-level
+   * {@link FairPlayRiskRegistry} and recorded without blocking or mutating business state.
+   */
+  public static Signal checkProtocolMessage(
+      Database db,
+      Session session,
+      EconomyAndProtocolValidator.Scene actual,
+      EconomyAndProtocolValidator.Scene required,
+      long value,
+      long maximum) {
+    if (session == null) {
+      return Signal.OK;
+    }
+    SessionState state = stateOf(session);
+    long atMs;
+    long serial;
+    synchronized (state) {
+      atMs = nextServerMs(state);
+      serial = ++state.protocolMessageSeq;
+    }
+    return checkProtocolMessage(db, session, atMs, serial, actual, required, value, maximum);
+  }
+
+  public static Signal checkProtocolMessage(
+      Database db,
+      Session session,
+      long atMs,
+      long serial,
+      EconomyAndProtocolValidator.Scene actual,
+      EconomyAndProtocolValidator.Scene required,
+      long value,
+      long maximum) {
+    if (session == null) {
+      return Signal.OK;
+    }
+    try {
+      SessionState state = stateOf(session);
+      Signal signal;
+      synchronized (state) {
+        signal = state.economy.message(atMs, serial, actual, required, value, maximum);
+        state.lastSignal = signal;
+        if (!signal.allowedEvent()) {
+          state.highRisk = true;
+        }
+      }
+      if (!signal.allowedEvent()) {
+        recordReadOnlyRiskSignal(db, session, state, ownerOf(session), accountOf(session), signal);
+      }
+      return signal;
+    } catch (Exception ex) {
+      log.warn("[fairplay] protocol message check failed: {}", ex.getMessage());
+      return Signal.OK;
+    }
+  }
+
+  /**
+   * Read-only currency consistency observation hook backed by
+   * {@link EconomyAndProtocolValidator#currency}. Never modifies currency balances or transactions.
+   */
+  public static Signal auditCurrencyDelta(
+      Database db,
+      Session session,
+      EconomyAndProtocolValidator.Source source,
+      long before,
+      long delta,
+      long after) {
+    if (session == null) {
+      return Signal.OK;
+    }
+    SessionState state = stateOf(session);
+    long atMs;
+    synchronized (state) {
+      atMs = nextServerMs(state);
+    }
+    return auditCurrencyDelta(db, session, atMs, source, before, delta, after);
+  }
+
+  public static Signal auditCurrencyDelta(
+      Database db,
+      Session session,
+      long atMs,
+      EconomyAndProtocolValidator.Source source,
+      long before,
+      long delta,
+      long after) {
+    if (session == null) {
+      return Signal.OK;
+    }
+    try {
+      SessionState state = stateOf(session);
+      Signal signal;
+      synchronized (state) {
+        signal = state.economy.currency(atMs, source, before, delta, after);
+        state.lastSignal = signal;
+        if (!signal.allowedEvent()) {
+          state.highRisk = true;
+        }
+      }
+      if (!signal.allowedEvent()) {
+        recordReadOnlyRiskSignal(db, session, state, ownerOf(session), accountOf(session), signal);
+      }
+      return signal;
+    } catch (Exception ex) {
+      log.warn("[fairplay] currency audit failed: {}", ex.getMessage());
+      return Signal.OK;
+    }
+  }
+
+  /**
+   * Read-only inventory OID collision audit backed by {@link EconomyAndProtocolValidator#inventory}.
+   * Queries {@code character_inventory} without mutating any rows and logs any duplicate OID
+   * signals to {@link FairPlayRiskRegistry} and read-only audit evidence.
+   */
+  public static List<EconomyAndProtocolValidator.Collision> auditInventorySnapshot(Database db) {
+    return auditInventorySnapshot(db, null, List.of());
+  }
+
+  public static List<EconomyAndProtocolValidator.Collision> auditInventorySnapshot(
+      Database db, Session session) {
+    return auditInventorySnapshot(db, session, List.of());
+  }
+
+  public static List<EconomyAndProtocolValidator.Collision> auditInventorySnapshot(
+      Database db, Session session, Collection<EconomyAndProtocolValidator.Entry> other) {
+    if (db == null) {
+      return List.of();
+    }
+    Collection<EconomyAndProtocolValidator.Entry> extra = other == null ? List.of() : other;
+    try (Connection conn = db.open()) {
+      List<EconomyAndProtocolValidator.Collision> collisions =
+          EconomyAndProtocolValidator.inventory(conn, extra);
+      if (collisions.isEmpty()) {
+        return List.of();
+      }
+      SessionState state = session == null ? null : stateOf(session);
+      for (EconomyAndProtocolValidator.Collision collision : collisions) {
+        Signal signal = collision.signal();
+        long owner =
+            session != null && session.characterId() > 0
+                ? session.characterId()
+                : collision.first().owner();
+        String account = session != null ? accountOf(session) : "";
+        if (state != null) {
+          state.lastSignal = signal;
+          state.highRisk = true;
+        }
+        recordReadOnlyRiskSignal(db, session, state, owner, account, signal);
+      }
+      return collisions;
+    } catch (Exception ex) {
+      log.debug("[fairplay] inventory snapshot audit skipped: {}", ex.getMessage());
+      return List.of();
+    }
+  }
+
+  /**
+   * Submits one telemetry sample into the session's {@link ObservationStream}. Useful for
+   * high-risk session sampling or offline replay review without altering gameplay decisions.
+   */
+  public static Optional<MotionFilter.Innovation> recordTelemetrySample(
+      Session session, MotionFilter.Frame frame, ObservationStream.Window sample) {
+    if (session == null || frame == null || sample == null) {
+      return Optional.empty();
+    }
+    try {
+      SessionState state = stateOf(session);
+      synchronized (state) {
+        if (state.telemetry == null
+            || state.telemetry.monitor().observations() >= SequentialMonitor.HORIZON) {
+          long epochNanos = Math.max(0L, frame.eventNanos() - 16_666_667L);
+          state.telemetry =
+              new ObservationStream(
+                  defaultCalibration(), TELEMETRY_DYNAMICS, frame.measured(), Vec.ZERO, epochNanos);
+        }
+        return state.telemetry.add(frame, sample);
+      }
+    } catch (Exception ex) {
+      log.debug("[fairplay] telemetry sample skipped: {}", ex.getMessage());
+      return Optional.empty();
+    }
+  }
+
+  /**
+   * Identity-free aggregate telemetry review over currently active sampled session streams via
+   * {@link FairPlayEnforcementEngine#reviewTelemetry(List)}.
+   */
+  public static ReviewFamily.Report reviewActiveTelemetry() {
+    List<SequentialMonitor> monitors = new ArrayList<>();
+    for (SessionState state : STATES.values()) {
+      synchronized (state) {
+        if (state.telemetry != null && state.telemetry.monitor().observations() > 0) {
+          monitors.add(state.telemetry.monitor());
+          if (monitors.size() >= SequentialMonitor.MAX_PLAYERS) {
+            break;
+          }
+        }
+      }
+    }
+    if (monitors.isEmpty()) {
+      return new ReviewFamily.Report(0, 0, 0, 0, 0, 0);
+    }
+    return FairPlayEnforcementEngine.reviewTelemetry(monitors);
+  }
+
   private static Signal evaluateHeal(Session session, long deltaHp, boolean dead) {
     if (dead || deltaHp <= 0L) {
       return CombatConsistencyValidator.health(0L, Math.max(1L, deltaHp), 0L, 0L, 0L, 0L, 0L);
@@ -234,6 +469,7 @@ public final class FairPlayReportBridge {
     if (signal == null || signal.allowedEvent()) {
       return;
     }
+    state.highRisk = true;
     FairPlayEnforcementEngine.Decision decision;
     synchronized (state) {
       if (db != null) {
@@ -263,6 +499,94 @@ public final class FairPlayReportBridge {
       log.warn("[fairplay] report enforcement fallback to observation: {}", failure.getMessage());
       SessionObservations.add(db, decision);
     }
+  }
+
+  private static void recordReadOnlyRiskSignal(
+      Database db,
+      Session session,
+      SessionState state,
+      long owner,
+      String account,
+      Signal signal) {
+    if (signal == null || signal.allowedEvent()) {
+      return;
+    }
+    long safeOwner = owner > 0 ? owner : 1L;
+    String safeAccount = account == null ? "" : account;
+    FairPlayEnforcementEngine.Decision decision;
+    if (db != null) {
+      var engine =
+          FairPlayRiskRegistry.engineFor(db, safeAccount, safeOwner, policyFor(db));
+      decision = engine.assessMonotonic(safeOwner, System.currentTimeMillis(), signal);
+      try {
+        FairPlayBanStore.enforceDecision(db, null, decision, safeAccount, "", false);
+      } catch (Exception failure) {
+        log.warn("[fairplay] read-only evidence fallback to observation: {}", failure.getMessage());
+        SessionObservations.add(db, decision);
+      }
+      return;
+    }
+    if (state != null) {
+      synchronized (state) {
+        decision = state.scorer.assessMonotonic(safeOwner, nextDecisionMs(state), signal);
+      }
+    } else {
+      decision =
+          new FairPlayEnforcementEngine(FairPlayEnforcementEngine.Policy.standard())
+              .assessMonotonic(safeOwner, System.currentTimeMillis(), signal);
+    }
+    SessionObservations.add(null, decision);
+  }
+
+  private static void samplePositionTelemetry(SessionState state, Vec pos, long serverMs) {
+    try {
+      long nowNanos = Math.max(1L, serverMs) * 1_000_000L;
+      if (state.telemetry == null
+          || state.telemetry.monitor().observations() >= SequentialMonitor.HORIZON
+          || (state.telemetryLastEventNanos > 0
+              && (nowNanos - state.telemetryLastEventNanos) > 1_900_000_000L)) {
+        state.telemetry =
+            new ObservationStream(
+                defaultCalibration(), TELEMETRY_DYNAMICS, pos, Vec.ZERO, Math.max(0L, nowNanos - 16_666_667L));
+        state.telemetrySeq = 0L;
+        state.telemetryLastEventNanos = Math.max(0L, nowNanos - 16_666_667L);
+        state.telemetryLastReceiptNanos = state.telemetryLastEventNanos;
+      }
+      long eventNanos = Math.max(state.telemetryLastEventNanos + 16_666_667L, nowNanos);
+      long receiptNanos = Math.max(state.telemetryLastReceiptNanos, eventNanos);
+      long seq = ++state.telemetrySeq;
+      MotionFilter.Frame frame =
+          new MotionFilter.Frame(seq, eventNanos, receiptNanos, 20.0, pos, Vec.ZERO);
+      double intervalSec = Math.max(0.016, (eventNanos - state.telemetryLastEventNanos) * 1e-9);
+      state.telemetry.add(frame, new ObservationStream.Window(intervalSec, 0.0, 0.0));
+      state.telemetryLastEventNanos = eventNanos;
+      state.telemetryLastReceiptNanos = receiptNanos;
+    } catch (Exception ex) {
+      log.debug("[fairplay] position telemetry sampling skipped: {}", ex.getMessage());
+    }
+  }
+
+  private static SplitCalibration defaultCalibration() {
+    SplitCalibration cached = defaultTelemetryCalibration;
+    if (cached != null) {
+      return cached;
+    }
+    synchronized (FairPlayReportBridge.class) {
+      if (defaultTelemetryCalibration == null) {
+        SplitCalibration.Trainer trainer = new SplitCalibration.Trainer("default");
+        for (int i = 0; i < SplitCalibration.SIZE; i++) {
+          double u = (i + 1.0) / (SplitCalibration.SIZE + 1.0);
+          trainer.add(
+              new SplitCalibration.Reading(u * 10.0, 0.016 + u * 2.0, u * 5000.0, u * 1000.0));
+        }
+        defaultTelemetryCalibration = trainer.freeze();
+      }
+      return defaultTelemetryCalibration;
+    }
+  }
+
+  private static String accountOf(Session session) {
+    return session == null || session.account() == null ? "" : session.account();
   }
 
   private static FairPlayEnforcementEngine.Policy policyFor(Database db) {

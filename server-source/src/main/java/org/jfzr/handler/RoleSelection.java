@@ -178,6 +178,8 @@ final class RoleSelection {
     clientSession.actorStatusPublishedRevision(null);
     clientSession.actorStatusValues(Map.of());
     RoleEquipmentFrames.startEquipmentWatch(game, clientSession);
+    org.jfzr.fairplay.FairPlayReportBridge.auditInventorySnapshot(
+        game.ctx.database(), clientSession);
     log.info(
         "[Game] ✓ 身份闭环：库中角色 id={} name='{}' classId={} level={}",
         new Object[] {

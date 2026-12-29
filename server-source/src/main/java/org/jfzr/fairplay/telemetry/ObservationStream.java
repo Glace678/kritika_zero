@@ -30,6 +30,7 @@ public final class ObservationStream {
   private final MotionFilter filter;
   private final SequentialMonitor monitor;
   private final String profession;
+  private long droppedFrames;
 
   public ObservationStream(
       SplitCalibration calibration,
@@ -46,15 +47,22 @@ public final class ObservationStream {
     if (monitor.observations() == SequentialMonitor.HORIZON || sample == null) {
       throw new IllegalStateException("Missing window or exhausted error budget");
     }
+    if (frame == null) {
+      throw new IllegalArgumentException("Missing motion frame");
+    }
     Optional<Innovation> update = filter.observe(frame);
     if (update.isPresent()) {
       double distance = update.get().squaredDistance();
       monitor.add(
           profession, new Reading(distance, sample.interval, sample.damageRate, sample.goldRate));
     } else {
-      monitor.addWindowOnly(profession, sample.interval, sample.damageRate, sample.goldRate);
+      droppedFrames++;
     }
     return update;
+  }
+
+  public long droppedFrames() {
+    return droppedFrames;
   }
 
   public SequentialMonitor monitor() {

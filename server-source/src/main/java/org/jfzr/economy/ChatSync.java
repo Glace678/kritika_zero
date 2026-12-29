@@ -282,6 +282,17 @@ public final class ChatSync {
     if (senderName == null) {
       return new Result(Status.INVALID_SENDER, 0, "", message);
     }
+    org.jfzr.fairplay.EconomyAndProtocolValidator.Scene scene =
+        sender.stageRoom() != null
+            ? org.jfzr.fairplay.EconomyAndProtocolValidator.Scene.STAGE
+            : org.jfzr.fairplay.EconomyAndProtocolValidator.Scene.TOWN;
+    org.jfzr.fairplay.FairPlayReportBridge.checkProtocolMessage(
+        db,
+        sender,
+        scene,
+        org.jfzr.fairplay.EconomyAndProtocolValidator.Scene.ANY,
+        message.length(),
+        MAX_RAW_LENGTH);
     if (!ChatMessagePolicy.allow(sessions, rateAccount(sender, owner), req.channel(), System.nanoTime())) {
       return new Result(Status.RATE_LIMITED, 0, "", message);
     }
