@@ -32,6 +32,14 @@ final class RegisteredSkillCatalog {
     return definition == null ? 0L : definition.cooldownMillis();
   }
 
+  static long mpCost(Path root, int skillHash) {
+    if (root == null) {
+      return 0L;
+    }
+    Definition definition = load(root).get(skillHash);
+    return definition == null ? 0L : Math.max(0L, Math.round(definition.mp()));
+  }
+
   private static Map<Integer, Definition> readSkillCatalog(Path root) {
     Map<Integer, Definition> definitions = new HashMap<>();
     Set<Integer> ambiguous = new HashSet<>();

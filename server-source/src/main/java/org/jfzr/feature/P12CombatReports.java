@@ -456,21 +456,34 @@ public final class P12CombatReports {
     }
     PacketReader r = new PacketReader(body);
     r.u32();
-    int count = (int) Math.min(MAX_BATCH_ENTRIES, r.u32());
-    state.mpBatchCount += count;
-    if (session == null || count <= 0 || r.remaining() < 8) {
+    long rawCount = r.u32();
+    if (rawCount <= 0L || rawCount > MAX_BATCH_ENTRIES || rawCount > r.remaining() / 8L) {
       return;
     }
-    int serial = (int) r.u32();
-    int deltaMp = (int) r.u32();
-    Signal signal = FairPlayReportBridge.checkMpDelta(db, session, serial, deltaMp);
-    if (!signal.allowedEvent() && FairPlayReportBridge.enforceReportsEnabled()) {
+    int count = (int) rawCount;
+    state.mpBatchCount += count;
+    if (session == null) {
       return;
+    }
+    boolean enforce = FairPlayReportBridge.enforceReportsEnabled();
+    long totalPlayerDelta = 0L;
+    boolean hasPlayerEntry = false;
+    for (int i = 0; i < count; i++) {
+      int serial = (int) r.u32();
+      int deltaMp = (int) r.u32();
+      Signal signal = FairPlayReportBridge.checkMpDelta(db, session, serial, deltaMp);
+      if (!signal.allowedEvent() && enforce) {
+        return;
+      }
+      if (serial == session.playerSerial()) {
+        totalPlayerDelta += deltaMp;
+        hasPlayerEntry = true;
+      }
     }
     double maxMp = session.actorStatusValues().getOrDefault("MaxMp", 0.0);
     double curMp = session.combatPlayerMp();
-    if (serial == session.playerSerial() && maxMp > 0.0 && curMp >= 0.0) {
-      session.combatPlayerMp(Math.clamp(curMp + deltaMp, 0.0, maxMp));
+    if (hasPlayerEntry && maxMp > 0.0 && curMp >= 0.0) {
+      session.combatPlayerMp(Math.clamp(curMp + totalPlayerDelta, 0.0, maxMp));
     }
   }
 
