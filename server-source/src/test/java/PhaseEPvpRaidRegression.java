@@ -35,6 +35,7 @@ public final class PhaseEPvpRaidRegression {
       testPvpLifecycleAndElo(dao);
       testRaidLockoutAndLoot(dao);
       raidMemberReplayAndFinishOrder(dao);
+      testRaidAuthStageContributionAndLifecycle(dao);
       testPopulatedLeaderboards(dao);
       testGuildExpeditionDiamondConservation(dao);
       testPartyMiniGameRealScoring(dao);
@@ -92,11 +93,21 @@ public final class PhaseEPvpRaidRegression {
     check(raid > 0, "raid created");
     check(RaidInstanceService.joinRaid(dao, raid, 202, 202L, "Mate", 2, wk), "mate joined");
     check(RaidInstanceService.startRaid(dao, raid, 201, wk), "raid started");
+    expectReject(() -> RaidInstanceService.completeRaidClear(dao, raid, wk, 1001L, 101L, "BossCore"),
+        "early clear phase 1");
     check(RaidInstanceService.advancePhase(dao, raid, 50) == 2, "phase 2");
+    expectReject(() -> RaidInstanceService.completeRaidClear(dao, raid, wk, 1001L, 101L, "BossCore"),
+        "early clear phase 2");
+    check(RaidInstanceService.advancePhase(dao, raid, 50) == 3, "phase 3");
+    expectReject(() -> RaidInstanceService.completeRaidClear(dao, raid, wk, 1001L, 101L, "BossCore"),
+        "zero damage clear rejected");
+    check(RaidInstanceService.recordMemberDamage(dao, raid, 201, 1500L), "leader damage recorded");
+    check(RaidInstanceService.recordMemberDamage(dao, raid, 202, 1200L), "mate damage recorded");
+    check(!RaidInstanceService.recordMemberDamage(dao, raid, 999, 500L), "non-member damage rejected");
     var clear = RaidInstanceService.completeRaidClear(dao, raid, wk, 1001L, 101L, "BossCore");
     long goldSum = clear.grants().stream().mapToLong(RaidInstanceService.RaidLootGrant::goldReward).sum();
     long diaSum = clear.grants().stream().mapToLong(RaidInstanceService.RaidLootGrant::diaReward).sum();
-    check(goldSum == 1001L && diaSum == 101L, "raid loot exact conservation");
+    check(clear.grants().size() == 2 && goldSum == 1001L && diaSum == 101L, "raid loot exact conservation");
     check(RaidInstanceService.isLockedOut(dao, 201, "SKY_RAID", wk), "leader locked");
     expectReject(() -> RaidInstanceService.completeRaidClear(dao, raid, wk, 500L, 50L, "BossCore"),
         "double clear");
@@ -149,8 +160,126 @@ public final class PhaseEPvpRaidRegression {
         + "; delayed clear kept failure=" + stayedFailed);
   }
 
-  private static void sendMemberAction(P12WaveStateDao dao, int actor, int action) {
-    RaidInstanceService.handlePacket(dao, actor, null, new Packet(action, new byte[0]), new LinkedHashMap<>());
+  private static Map<String, Object> sendMemberAction(P12WaveStateDao dao, int actor, int action) {
+    Map<String, Object> overrides = new LinkedHashMap<>();
+    RaidInstanceService.handlePacket(dao, actor, null, new Packet(action, new byte[0]), overrides);
+    return overrides;
+  }
+
+  private static void testRaidAuthStageContributionAndLifecycle(P12WaveStateDao dao) throws Exception {
+    String wk = RaidInstanceService.weekKey(Instant.parse("2026-12-22T12:00:00Z"));
+    verifyRaidAuthAndStageGating(dao, wk);
+    verifyRaidContributionAndLockoutRejection(dao, wk);
+    verifyRaidMemberCapAndLeaderLeave(dao, wk);
+  }
+
+  private static void verifyRaidAuthAndStageGating(P12WaveStateDao dao, String wk) throws Exception {
+    int raid = RaidInstanceService.createRaid(dao, 601, 601L, "L601", "AuthRaid", "AUTH_RAID", 3);
+    check(RaidInstanceService.joinRaid(dao, raid, 602, 602L, "M602", 2, wk), "auth mate joined");
+    check(RaidInstanceService.startRaid(dao, raid, 601, wk), "auth raid started");
+    check(Boolean.FALSE.equals(sendMemberAction(dao, 602, RaidInstanceService.OP_RAID_FAIL).get("IsSuccess")),
+        "non-leader OP_RAID_FAIL rejected");
+    check(!RaidInstanceService.failRaid(dao, raid, 602), "non-leader failRaid rejected");
+    check(Integer.valueOf(1).equals(
+        sendMemberAction(dao, 602, RaidInstanceService.OP_UPDATE_STAGE_STATE).get("Result")),
+        "non-leader OP_UPDATE_STAGE_STATE rejected");
+    check(Integer.valueOf(1).equals(
+        sendMemberAction(dao, 601, RaidInstanceService.OP_UPDATE_STAGE_STATE).get("Result")),
+        "leader OP_UPDATE_STAGE_STATE rejected before server completion");
+    verifyRaidPhaseAndProgress(dao, raid, "IN_PROGRESS", 1, 0);
+    check(RaidInstanceService.advancePhase(dao, raid, 40) == 2, "server phase 2");
+    check(RaidInstanceService.advancePhase(dao, raid, 60) == 3, "server phase 3");
+    check(Integer.valueOf(1).equals(
+        sendMemberAction(dao, 602, RaidInstanceService.OP_UPDATE_STAGE_STATE).get("Result")),
+        "non-leader OP_UPDATE_STAGE_STATE still rejected after server completion");
+    check(Integer.valueOf(0).equals(
+        sendMemberAction(dao, 601, RaidInstanceService.OP_UPDATE_STAGE_STATE).get("Result")),
+        "leader OP_UPDATE_STAGE_STATE accepted after server completion");
+    verifyRaidPhaseAndProgress(dao, raid, "IN_PROGRESS", 3, 100);
+    check(Boolean.TRUE.equals(sendMemberAction(dao, 601, RaidInstanceService.OP_RAID_FAIL).get("IsSuccess")),
+        "leader OP_RAID_FAIL accepted");
+    verifyRaidPhaseAndProgress(dao, raid, "FAILED", 3, 100);
+  }
+
+  private static void verifyRaidContributionAndLockoutRejection(P12WaveStateDao dao, String wk)
+      throws Exception {
+    int raid = RaidInstanceService.createRaid(dao, 611, 611L, "L611", "Contrib", "CONTRIB_RAID", 2);
+    check(RaidInstanceService.joinRaid(dao, raid, 612, 612L, "ZeroDmg", 2, wk), "zero dmg joined");
+    check(RaidInstanceService.joinRaid(dao, raid, 613, 613L, "DeadMate", 3, wk), "dead mate joined");
+    check(RaidInstanceService.startRaid(dao, raid, 611, wk), "contrib started");
+    check(RaidInstanceService.advancePhase(dao, raid, 100) == 2, "contrib phase 2");
+    check(RaidInstanceService.recordMemberDamage(dao, raid, 611, 900L), "611 damage");
+    check(RaidInstanceService.recordMemberDamage(dao, raid, 613, 800L), "613 damage");
+    try (var conn = dao.database().open(); var ps = conn.prepareStatement(
+        "UPDATE raid_member SET member_state=0 WHERE raid_serial=? AND character_id=613")) {
+      ps.setInt(1, raid);
+      ps.executeUpdate();
+    }
+    var clear = RaidInstanceService.completeRaidClear(dao, raid, wk, 500L, 50L, "Core");
+    check(clear.grants().size() == 1 && clear.grants().get(0).characterId() == 611,
+        "only alive contributing member receives loot");
+    check(!RaidInstanceService.isLockedOut(dao, 612, "CONTRIB_RAID", wk), "zero dmg not locked");
+    check(!RaidInstanceService.isLockedOut(dao, 613, "CONTRIB_RAID", wk), "dead mate not locked");
+    int raidA = RaidInstanceService.createRaid(dao, 614, 614L, "L614", "LockA", "LOCK_EDGE", 2);
+    int raidB = RaidInstanceService.createRaid(dao, 614, 614L, "L614", "LockB", "LOCK_EDGE", 2);
+    check(RaidInstanceService.startRaid(dao, raidA, 614, wk), "raidA start");
+    check(RaidInstanceService.startRaid(dao, raidB, 614, wk), "raidB start");
+    check(RaidInstanceService.advancePhase(dao, raidA, 100) == 2, "raidA phase 2");
+    check(RaidInstanceService.advancePhase(dao, raidB, 100) == 2, "raidB phase 2");
+    check(RaidInstanceService.recordMemberDamage(dao, raidA, 614, 500L), "raidA dmg");
+    check(RaidInstanceService.recordMemberDamage(dao, raidB, 614, 500L), "raidB dmg");
+    RaidInstanceService.completeRaidClear(dao, raidA, wk, 100L, 10L, "Core");
+    expectReject(() -> RaidInstanceService.completeRaidClear(dao, raidB, wk, 100L, 10L, "Core"),
+        "all locked out raid rejected");
+    verifyRaidPhaseAndProgress(dao, raidB, "IN_PROGRESS", 2, 100);
+  }
+
+  private static void verifyRaidMemberCapAndLeaderLeave(P12WaveStateDao dao, String wk)
+      throws Exception {
+    int capRaid = RaidInstanceService.createRaid(dao, 621, 621L, "L621", "CapRaid", "CAP_RAID", 2);
+    for (int id = 622; id < 621 + RaidInstanceService.MAX_RAID_MEMBERS; id++) {
+      check(RaidInstanceService.joinRaid(dao, capRaid, id, id, "M" + id, 1, wk), "join under cap " + id);
+    }
+    check(!RaidInstanceService.joinRaid(dao, capRaid, 629, 629L, "Overflow", 1, wk),
+        "member beyond MAX_RAID_MEMBERS rejected");
+    sendMemberAction(dao, 622, RaidInstanceService.OP_CHANGE_READY);
+    check(RaidInstanceService.joinRaid(dao, capRaid, 622, 622L, "M622", 1, wk),
+        "existing member idempotent join at full cap");
+    int leaveRaid = RaidInstanceService.createRaid(dao, 631, 631L, "L631", "LeaveRaid", "LEAVE_RAID", 2);
+    check(RaidInstanceService.joinRaid(dao, leaveRaid, 632, 632L, "M632", 2, wk), "632 joined");
+    check(RaidInstanceService.joinRaid(dao, leaveRaid, 633, 633L, "M633", 3, wk), "633 joined");
+    sendMemberAction(dao, 631, RaidInstanceService.OP_LEAVE_RAID);
+    verifyRaidLeaderAndState(dao, leaveRaid, 632, "RECRUITING");
+    sendMemberAction(dao, 632, RaidInstanceService.OP_LEAVE_RAID);
+    verifyRaidLeaderAndState(dao, leaveRaid, 633, "RECRUITING");
+    sendMemberAction(dao, 633, RaidInstanceService.OP_LEAVE_RAID);
+    verifyRaidLeaderAndState(dao, leaveRaid, 633, "DISBANDED");
+  }
+
+  private static void verifyRaidPhaseAndProgress(
+      P12WaveStateDao dao, int raidSerial, String expectedState, int expectedPhase, int expectedProgress)
+      throws Exception {
+    try (var conn = dao.database().open(); var ps = conn.prepareStatement(
+        "SELECT state, current_phase, progress_point FROM raid_instance WHERE raid_serial=?")) {
+      ps.setInt(1, raidSerial);
+      try (var rs = ps.executeQuery()) {
+        check(rs.next() && expectedState.equals(rs.getString(1))
+            && rs.getInt(2) == expectedPhase && rs.getInt(3) == expectedProgress,
+            "raid state/phase/progress mismatch for " + raidSerial);
+      }
+    }
+  }
+
+  private static void verifyRaidLeaderAndState(
+      P12WaveStateDao dao, int raidSerial, int expectedLeader, String expectedState) throws Exception {
+    try (var conn = dao.database().open(); var ps = conn.prepareStatement(
+        "SELECT leader_id, state FROM raid_instance WHERE raid_serial=?")) {
+      ps.setInt(1, raidSerial);
+      try (var rs = ps.executeQuery()) {
+        check(rs.next() && rs.getInt(1) == expectedLeader && expectedState.equals(rs.getString(2)),
+            "raid leader/state mismatch for " + raidSerial);
+      }
+    }
   }
 
   private static void testPopulatedLeaderboards(P12WaveStateDao dao) throws Exception {
