@@ -24,8 +24,6 @@ import org.slf4j.LoggerFactory;
 
 public final class TradeTransactionService {
   private static final Logger log = LoggerFactory.getLogger(TradeTransactionService.class);
-  public static final String CONFIRM_COOLDOWN_MS_PROP = "jfzr.trade.confirmCooldownMs";
-  public static final long DEFAULT_CONFIRM_COOLDOWN_MS = 3000L;
   private static final int DIA_FEE_DIVISOR = 20;
   public static final long DEFAULT_PENDING_TTL_SEC = 60L;
   public static final long DEFAULT_OPEN_TTL_SEC = 300L;
@@ -514,45 +512,47 @@ public final class TradeTransactionService {
   }
 
   public static RecoveryReport recoverPendingEscrows(Database db) throws Exception {
-    List<TradeSession> pending =
+    List<String> pendingIds =
         TradeModels.runImmediate(
             db,
             connection -> {
               ensureSchema(connection);
-              return listPendingSessions(connection);
+              return listPendingSessions(connection).stream()
+                  .map(TradeSession::tradeId)
+                  .toList();
             });
-    int rolledBack = 0;
+    int sessions = 0;
     int items = 0;
     long gold = 0L;
     long dia = 0L;
-    for (TradeSession session : pending) {
-      var refund = recoverSingleSession(db, session);
-      if (refund == null) {
-        continue;
+    for (String tradeId : pendingIds) {
+      try {
+        var refund = recoverSingleSession(db, tradeId);
+        if (refund == null) {
+          continue;
+        }
+        sessions++;
+        items += refund.items();
+        gold += refund.gold();
+        dia += refund.diamonds();
+      } catch (Exception ex) {
+        log.warn("Failed to recover pending trade session {}: {}", tradeId, ex.getMessage(), ex);
       }
-      rolledBack++;
-      items += refund.items();
-      gold += refund.gold();
-      dia += refund.diamonds();
     }
-    return new RecoveryReport(rolledBack, items, gold, dia);
+    return new RecoveryReport(sessions, items, gold, dia);
   }
 
-  private static TradeSettlement.Refund recoverSingleSession(Database db, TradeSession session) {
-    try {
-      return TradeModels.runImmediate(
-          db,
-          connection -> {
-            TradeSession current = loadSession(connection, session.tradeId());
-            if ("COMMITTED".equals(current.status()) || "ROLLED_BACK".equals(current.status())) {
-              return null;
-            }
-            return TradeSettlement.refund(connection, current);
-          });
-    } catch (Exception ex) {
-      log.error("Failed to recover pending trade escrow session={}, skipping", session.tradeId(), ex);
-      return null;
-    }
+  private static TradeSettlement.Refund recoverSingleSession(Database db, String tradeId)
+      throws Exception {
+    return TradeModels.runImmediate(
+        db,
+        connection -> {
+          TradeSession session = loadSession(connection, tradeId);
+          if ("COMMITTED".equals(session.status()) || "ROLLED_BACK".equals(session.status())) {
+            return null;
+          }
+          return TradeSettlement.refund(connection, session);
+        });
   }
 
   public TradeSession getSession(String tradeId) throws Exception {
