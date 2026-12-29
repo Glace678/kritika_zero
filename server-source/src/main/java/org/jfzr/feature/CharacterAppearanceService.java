@@ -20,6 +20,17 @@ import org.jfzr.data.Database;
 /** Aggregates immutable character appearance views, quick presets, and AOI observer snapshots. */
 public final class CharacterAppearanceService {
   public static final int MAX_PRESETS = 8;
+  private static final String PRESET_TABLE = "p5_appearance_preset";
+  private static final String CREATE_PRESET_TABLE_SQL =
+      """
+      CREATE TABLE IF NOT EXISTS p5_appearance_preset(
+          character_id INTEGER NOT NULL REFERENCES game_character(id) ON DELETE CASCADE,
+          preset_id INTEGER NOT NULL CHECK(preset_id BETWEEN 0 AND 7),
+          name TEXT NOT NULL,
+          avatar_visibility_spec TEXT NOT NULL,
+          hidden_equipments_spec TEXT NOT NULL,
+          PRIMARY KEY(character_id, preset_id))
+      """;
 
   private final ConcurrentHashMap<Long, ConcurrentHashMap<Integer, AppearancePreset>> presets =
       new ConcurrentHashMap<>();
@@ -159,36 +170,113 @@ public final class CharacterAppearanceService {
   }
 
   public AppearancePreset savePreset(Database db, long characterId, int presetId, String name) {
+    validateCharacter(db, characterId);
     validatePresetId(presetId);
+    String normalizedName = normalizePresetName(name);
     var current = snapshot(db, characterId);
     var preset =
         new AppearancePreset(
             presetId,
-            name.trim(),
+            normalizedName,
             current.avatarVisibility(),
             current.hiddenEquipments(),
             current.displayedParts());
-    presets
-        .computeIfAbsent(characterId, ignored -> new ConcurrentHashMap<>())
-        .put(presetId, preset);
-    return preset;
+    try (var conn = db.open();
+        var txn = new WriteTxn(conn)) {
+      requireActiveCharacter(conn, characterId);
+      ensurePresetTable(conn);
+      upsertPreset(conn, characterId, preset);
+      txn.commit();
+      return preset;
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Save appearance preset", failure);
+    }
   }
 
   public AppearanceSnapshot applyPreset(Database db, long characterId, int presetId) {
     validateCharacter(db, characterId);
     validatePresetId(presetId);
-    var charPresets = presets.get(characterId);
-    var preset = charPresets == null ? null : charPresets.get(presetId);
-    if (preset == null) {
-      throw new IllegalArgumentException("Appearance preset not found: " + presetId);
-    }
-    if (!preset.avatarVisibility().isEmpty()) {
-      Phase3Gear.visibility(db, characterId, preset.avatarVisibility());
-    }
-    if (!preset.hiddenEquipments().isEmpty()) {
-      WearPreferences.setHidden(db, characterId, preset.hiddenEquipments());
+    try (var conn = db.open();
+        var txn = new WriteTxn(conn)) {
+      requireActiveCharacter(conn, characterId);
+      var preset = readPreset(conn, characterId, presetId);
+      if (preset == null) {
+        throw new IllegalArgumentException("Appearance preset not found: " + presetId);
+      }
+      overwriteAvatarVisibility(conn, characterId, preset.avatarVisibility());
+      overwriteHiddenEquipments(conn, characterId, preset.hiddenEquipments());
+      txn.commit();
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Apply appearance preset", failure);
     }
     return snapshot(db, characterId);
+  }
+
+  public List<AppearancePreset> listPresets(Database db, long characterId) {
+    validateCharacter(db, characterId);
+    try (var conn = db.open()) {
+      if (!hasTable(conn, PRESET_TABLE)) {
+        return List.of();
+      }
+      var result = new ArrayList<AppearancePreset>();
+      try (var ps =
+          conn.prepareStatement(
+              "SELECT preset_id,name,avatar_visibility_spec,hidden_equipments_spec"
+                  + " FROM p5_appearance_preset WHERE character_id=? ORDER BY preset_id")) {
+        ps.setLong(1, characterId);
+        try (var rows = ps.executeQuery()) {
+          while (rows.next()) {
+            result.add(
+                new AppearancePreset(
+                    rows.getInt(1),
+                    rows.getString(2),
+                    decodeAvatarVisibility(rows.getString(3)),
+                    decodeHiddenEquipments(rows.getString(4)),
+                    List.of()));
+          }
+        }
+      }
+      return List.copyOf(result);
+    } catch (SQLException failure) {
+      throw new IllegalStateException("List appearance presets", failure);
+    }
+  }
+
+  public boolean deletePreset(Database db, long characterId, int presetId) {
+    validateCharacter(db, characterId);
+    validatePresetId(presetId);
+    try (var conn = db.open();
+        var txn = new WriteTxn(conn)) {
+      ensurePresetTable(conn);
+      int deleted;
+      try (var ps =
+          conn.prepareStatement(
+              "DELETE FROM p5_appearance_preset WHERE character_id=? AND preset_id=?")) {
+        ps.setLong(1, characterId);
+        ps.setInt(2, presetId);
+        deleted = ps.executeUpdate();
+      }
+      txn.commit();
+      return deleted > 0;
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Delete appearance preset", failure);
+    }
+  }
+
+  public void clearPresets(Database db, long characterId) {
+    validateCharacter(db, characterId);
+    try (var conn = db.open();
+        var txn = new WriteTxn(conn)) {
+      ensurePresetTable(conn);
+      try (var ps =
+          conn.prepareStatement("DELETE FROM p5_appearance_preset WHERE character_id=?")) {
+        ps.setLong(1, characterId);
+        ps.executeUpdate();
+      }
+      txn.commit();
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Clear appearance presets", failure);
+    }
   }
 
   public List<AppearancePreset> listPresets(long characterId) {
@@ -221,6 +309,257 @@ public final class CharacterAppearanceService {
     if (presetId < 0 || presetId >= MAX_PRESETS) {
       throw new IllegalArgumentException("Appearance preset id out of range: " + presetId);
     }
+  }
+
+  private static String normalizePresetName(String name) {
+    if (name == null) {
+      throw new IllegalArgumentException("Invalid appearance preset name");
+    }
+    String trimmed = name.trim();
+    if (trimmed.isEmpty() || trimmed.length() > 32) {
+      throw new IllegalArgumentException("Invalid appearance preset name");
+    }
+    return trimmed;
+  }
+
+  private static void ensurePresetTable(Connection conn) throws SQLException {
+    try (var st = conn.createStatement()) {
+      st.execute(CREATE_PRESET_TABLE_SQL);
+    }
+  }
+
+  private static void requireActiveCharacter(Connection conn, long characterId)
+      throws SQLException {
+    try (var ps =
+        conn.prepareStatement("SELECT 1 FROM game_character WHERE id=? AND delete_at IS NULL")) {
+      ps.setLong(1, characterId);
+      try (var rows = ps.executeQuery()) {
+        if (!rows.next()) {
+          throw new IllegalArgumentException("Active character not found: " + characterId);
+        }
+      }
+    }
+  }
+
+  private static void upsertPreset(Connection conn, long characterId, AppearancePreset preset)
+      throws SQLException {
+    try (var ps =
+        conn.prepareStatement(
+            "INSERT INTO p5_appearance_preset"
+                + "(character_id,preset_id,name,avatar_visibility_spec,hidden_equipments_spec)"
+                + " VALUES(?,?,?,?,?)"
+                + " ON CONFLICT(character_id,preset_id) DO UPDATE SET"
+                + " name=excluded.name,"
+                + " avatar_visibility_spec=excluded.avatar_visibility_spec,"
+                + " hidden_equipments_spec=excluded.hidden_equipments_spec")) {
+      ps.setLong(1, characterId);
+      ps.setInt(2, preset.presetId());
+      ps.setString(3, preset.name());
+      ps.setString(4, encodeAvatarVisibility(preset.avatarVisibility()));
+      ps.setString(5, encodeHiddenEquipments(preset.hiddenEquipments()));
+      ps.executeUpdate();
+    }
+  }
+
+  private static AppearancePreset readPreset(Connection conn, long characterId, int presetId)
+      throws SQLException {
+    if (!hasTable(conn, PRESET_TABLE)) {
+      return null;
+    }
+    try (var ps =
+        conn.prepareStatement(
+            "SELECT name,avatar_visibility_spec,hidden_equipments_spec"
+                + " FROM p5_appearance_preset WHERE character_id=? AND preset_id=?")) {
+      ps.setLong(1, characterId);
+      ps.setInt(2, presetId);
+      try (var rows = ps.executeQuery()) {
+        if (!rows.next()) {
+          return null;
+        }
+        return new AppearancePreset(
+            presetId,
+            rows.getString(1),
+            decodeAvatarVisibility(rows.getString(2)),
+            decodeHiddenEquipments(rows.getString(3)),
+            List.of());
+      }
+    }
+  }
+
+  private static void overwriteAvatarVisibility(
+      Connection conn, long characterId, Map<Integer, Map<Integer, Boolean>> visibility)
+      throws SQLException {
+    try (var del =
+            conn.prepareStatement("DELETE FROM p4_avatar_visibility WHERE character_id=?");
+        var reset =
+            conn.prepareStatement(
+                "UPDATE p3_worn SET visible=1 WHERE character_id=? AND tab IN (1, 2)")) {
+      del.setLong(1, characterId);
+      del.executeUpdate();
+      reset.setLong(1, characterId);
+      reset.executeUpdate();
+    }
+    if (visibility.isEmpty()) {
+      return;
+    }
+    try (var save =
+            conn.prepareStatement(
+                "INSERT INTO p4_avatar_visibility(character_id,tab,slot,visible) VALUES(?,?,?,?)");
+        var wear =
+            conn.prepareStatement(
+                "UPDATE p3_worn SET visible=? WHERE character_id=? AND tab=? AND slot=?")) {
+      for (var group : visibility.entrySet()) {
+        int tab = group.getKey();
+        for (var entry : group.getValue().entrySet()) {
+          int slot = entry.getKey();
+          validateAvatarSlot(tab, slot);
+          int visible = Boolean.TRUE.equals(entry.getValue()) ? 1 : 0;
+          save.setLong(1, characterId);
+          save.setInt(2, tab);
+          save.setInt(3, slot);
+          save.setInt(4, visible);
+          save.executeUpdate();
+          wear.setInt(1, visible);
+          wear.setLong(2, characterId);
+          wear.setInt(3, tab);
+          wear.setInt(4, slot);
+          wear.executeUpdate();
+        }
+      }
+    }
+  }
+
+  private static void overwriteHiddenEquipments(
+      Connection conn, long characterId, Map<Integer, Boolean> hidden) throws SQLException {
+    try (var del = conn.prepareStatement("DELETE FROM p4_hidden_equipment WHERE character_id=?")) {
+      del.setLong(1, characterId);
+      del.executeUpdate();
+    }
+    if (hidden.isEmpty()) {
+      return;
+    }
+    try (var save =
+        conn.prepareStatement(
+            "INSERT INTO p4_hidden_equipment(character_id,selector,hidden) VALUES(?,?,?)")) {
+      for (var entry : hidden.entrySet()) {
+        int selector = entry.getKey();
+        validateHiddenSelector(selector);
+        save.setLong(1, characterId);
+        save.setInt(2, selector);
+        save.setInt(3, Boolean.TRUE.equals(entry.getValue()) ? 1 : 0);
+        save.executeUpdate();
+      }
+    }
+  }
+
+  private static String encodeAvatarVisibility(Map<Integer, Map<Integer, Boolean>> visibility) {
+    if (visibility.isEmpty()) {
+      return "";
+    }
+    var sb = new StringBuilder();
+    for (var group : new TreeMap<>(visibility).entrySet()) {
+      int tab = group.getKey();
+      for (var entry : new TreeMap<>(group.getValue()).entrySet()) {
+        int slot = entry.getKey();
+        validateAvatarSlot(tab, slot);
+        sb.append(tab)
+            .append(':')
+            .append(slot)
+            .append('=')
+            .append(Boolean.TRUE.equals(entry.getValue()) ? '1' : '0')
+            .append(';');
+      }
+    }
+    return sb.toString();
+  }
+
+  private static Map<Integer, Map<Integer, Boolean>> decodeAvatarVisibility(String spec) {
+    if (spec == null || spec.isEmpty()) {
+      return Map.of();
+    }
+    var result = new TreeMap<Integer, Map<Integer, Boolean>>();
+    for (String token : spec.split(";")) {
+      if (token.isEmpty()) {
+        continue;
+      }
+      int colon = token.indexOf(':');
+      int eq = token.indexOf('=');
+      if (colon <= 0 || eq <= colon + 1 || eq >= token.length() - 1) {
+        throw new IllegalStateException("Corrupt avatar visibility spec: " + token);
+      }
+      int tab = parseStrictInt(token.substring(0, colon), token);
+      int slot = parseStrictInt(token.substring(colon + 1, eq), token);
+      validateAvatarSlot(tab, slot);
+      boolean visible = parseBinaryFlag(token.substring(eq + 1), token);
+      result.computeIfAbsent(tab, ignored -> new TreeMap<>()).put(slot, visible);
+    }
+    return immutableNestedMap(result);
+  }
+
+  private static String encodeHiddenEquipments(Map<Integer, Boolean> hidden) {
+    if (hidden.isEmpty()) {
+      return "";
+    }
+    var sb = new StringBuilder();
+    for (var entry : new TreeMap<>(hidden).entrySet()) {
+      int selector = entry.getKey();
+      validateHiddenSelector(selector);
+      sb.append(selector)
+          .append('=')
+          .append(Boolean.TRUE.equals(entry.getValue()) ? '1' : '0')
+          .append(';');
+    }
+    return sb.toString();
+  }
+
+  private static Map<Integer, Boolean> decodeHiddenEquipments(String spec) {
+    if (spec == null || spec.isEmpty()) {
+      return Map.of();
+    }
+    var result = new TreeMap<Integer, Boolean>();
+    for (String token : spec.split(";")) {
+      if (token.isEmpty()) {
+        continue;
+      }
+      int eq = token.indexOf('=');
+      if (eq <= 0 || eq >= token.length() - 1) {
+        throw new IllegalStateException("Corrupt hidden equipment spec: " + token);
+      }
+      int selector = parseStrictInt(token.substring(0, eq), token);
+      validateHiddenSelector(selector);
+      result.put(selector, parseBinaryFlag(token.substring(eq + 1), token));
+    }
+    return Map.copyOf(result);
+  }
+
+  private static void validateAvatarSlot(int tab, int slot) {
+    if ((tab != 1 && tab != 2) || slot < 0 || slot > 14) {
+      throw new IllegalArgumentException("Invalid avatar visibility slot: " + tab + ":" + slot);
+    }
+  }
+
+  private static void validateHiddenSelector(int selector) {
+    if (selector < 0 || selector > 31) {
+      throw new IllegalArgumentException("Invalid hidden equipment selector: " + selector);
+    }
+  }
+
+  private static int parseStrictInt(String raw, String token) {
+    try {
+      return Integer.parseInt(raw);
+    } catch (NumberFormatException failure) {
+      throw new IllegalStateException("Corrupt appearance preset token: " + token, failure);
+    }
+  }
+
+  private static boolean parseBinaryFlag(String raw, String token) {
+    if ("1".equals(raw)) {
+      return true;
+    }
+    if ("0".equals(raw)) {
+      return false;
+    }
+    throw new IllegalStateException("Corrupt appearance preset flag: " + token);
   }
 
   private static AppearanceCatalog resolveCatalog(Database db) {

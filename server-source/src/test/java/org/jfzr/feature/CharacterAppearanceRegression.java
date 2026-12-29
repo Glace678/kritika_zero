@@ -31,6 +31,7 @@ public final class CharacterAppearanceRegression {
       testWardrobeStatusBonuses(work.resolve("wardrobe.db"));
       testDyePointServiceAndRollback(work.resolve("dye.db"), catalog);
       testCharacterAppearanceServiceAndWire(work.resolve("service.db"), catalog);
+      testPresetPersistenceAndAtomicRestore(work, catalog);
       System.out.println("PASS CharacterAppearanceRegression checks=" + checks);
     } finally {
       deleteTree(work);
@@ -207,7 +208,8 @@ public final class CharacterAppearanceRegression {
       // Quick preset save -> mutate -> applyPreset -> restore
       var preset0 = service.savePreset(db, 1L, 0, "TownStyle");
       require(preset0.presetId() == 0 && "TownStyle".equals(preset0.name()), "preset saved");
-      require(service.listPresets(1L).size() == 1 && service.listPresets(2L).isEmpty(), "character isolated presets");
+      require(service.listPresets(db, 1L).size() == 1 && service.listPresets(db, 2L).isEmpty(),
+          "character isolated presets");
 
       Phase3Gear.visibility(db, 1L, Map.of(1, Map.of(1, false, 4, true)));
       WearPreferences.setHidden(db, 1L, Map.of(0, false, 2, true));
@@ -221,9 +223,10 @@ public final class CharacterAppearanceRegression {
       require(Boolean.TRUE.equals(restored.hiddenEquipments().get(0))
           && Boolean.FALSE.equals(restored.hiddenEquipments().get(2)),
           "preset restored hidden equipments");
-      require(service.deletePreset(1L, 0) && service.listPresets(1L).isEmpty(), "preset deleted");
+      require(service.deletePreset(db, 1L, 0) && service.listPresets(db, 1L).isEmpty(), "preset deleted");
       expectThrows(IllegalArgumentException.class, () -> service.applyPreset(db, 1L, 0), "missing preset rejected");
       expectThrows(IllegalArgumentException.class, () -> service.savePreset(db, 1L, 8, "Bad"), "preset >= 8 rejected");
+      expectThrows(IllegalArgumentException.class, () -> service.savePreset(db, 1L, 0, null), "null preset name rejected");
 
       // Town AOI / Other-player observer snapshot + AppearanceWireCheck byte-boundary verification
       var observer = service.observerSnapshot(db, 1L, "HeroOne");
@@ -252,6 +255,111 @@ public final class CharacterAppearanceRegression {
       byte[] visTrailing = Arrays.copyOf(visWire, visWire.length + 2);
       expectThrows(RuntimeException.class, () -> AppearanceWireCheck.verifyVisibleAvatarPacket(visTrailing),
           "visible avatar trailing bytes rejected");
+    }
+  }
+
+  private static void testPresetPersistenceAndAtomicRestore(Path work, AppearanceCatalog catalog)
+      throws Exception {
+    Path dbPath = work.resolve("preset-persist.db");
+
+    // 1. Seed DB without p5_appearance_preset and verify read-only snapshot safety before table exists
+    try (var db = new Database(dbPath.toString(), SoloBalance.VANILLA)) {
+      seedAppearanceDb(db, catalog);
+      sql(db,
+          "INSERT INTO game_character VALUES(2,1,'DeletedHero','2026-01-01T00:00:00Z')",
+          "INSERT INTO ItemInfo VALUES(4,'PetBuddy','RARE','false','PET','PET_01','','','')",
+          "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_row_id,item_id,tab,equipped)"
+              + " VALUES(504,1,0,-1,504,4,'PetBuddy',4,1)",
+          "INSERT INTO p3_worn(character_id,tab,slot,instance,visible) VALUES(1,3,0,504,0)");
+    }
+    try (var roDb = Database.readOnlySnapshot(dbPath, SoloBalance.VANILLA)) {
+      var roService = new CharacterAppearanceService();
+      require(roService.listPresets(roDb, 1L).isEmpty(), "read-only snapshot before table creation returns empty");
+    }
+
+    // 2. Argument validation, default empty-preference preset save, mutation, and cross-instance restore
+    try (var db = new Database(dbPath.toString(), SoloBalance.VANILLA)) {
+      var service1 = new CharacterAppearanceService();
+      expectThrows(IllegalArgumentException.class, () -> service1.savePreset(db, 1L, 0, null),
+          "null preset name throws IllegalArgumentException");
+      expectThrows(IllegalArgumentException.class, () -> service1.savePreset(db, 1L, 0, "   "),
+          "blank preset name throws IllegalArgumentException");
+      expectThrows(IllegalArgumentException.class,
+          () -> service1.savePreset(db, 1L, 0, "a".repeat(33)),
+          "overlong preset name throws IllegalArgumentException");
+      expectThrows(IllegalArgumentException.class, () -> service1.savePreset(db, 2L, 0, "Ghost"),
+          "soft-deleted character rejected on savePreset");
+      expectThrows(IllegalArgumentException.class, () -> service1.applyPreset(db, 2L, 0),
+          "soft-deleted character rejected on applyPreset");
+
+      // Save preset 0 in default no-hidden state
+      var defaultSnap = service1.snapshot(db, 1L);
+      require(defaultSnap.hiddenEquipments().isEmpty(), "default hidden equipments empty");
+      var saved = service1.savePreset(db, 1L, 0, " DefaultClean ");
+      require("DefaultClean".equals(saved.name()), "preset name trimmed");
+
+      // Mutate avatar visibility and hidden equipment
+      Phase3Gear.visibility(db, 1L, Map.of(1, Map.of(1, false, 4, false), 2, Map.of(1, false)));
+      WearPreferences.setHidden(db, 1L, Map.of(0, true, 3, true));
+      var dirty = service1.snapshot(db, 1L);
+      require(!dirty.displayedParts().get(0).visible() && Boolean.TRUE.equals(dirty.hiddenEquipments().get(0)),
+          "dirty state applied before cross-instance restore");
+
+      // Destroy service1, recreate service2, list & apply preset 0
+      var service2 = new CharacterAppearanceService();
+      var listed = service2.listPresets(db, 1L);
+      require(listed.size() == 1 && listed.get(0).presetId() == 0
+          && "DefaultClean".equals(listed.get(0).name())
+          && listed.get(0).capturedParts().isEmpty(),
+          "cross-instance listPresets reads from SQLite with empty capturedParts");
+
+      var restored = service2.applyPreset(db, 1L, 0);
+      require(restored.hiddenEquipments().isEmpty(), "empty hiddenEquipments fully restored");
+      require(restored.avatarVisibility().equals(defaultSnap.avatarVisibility()),
+          "avatarVisibility matches saved default");
+      for (var part : restored.displayedParts()) {
+        if (part.tab() == 1 || part.tab() == 2) {
+          require(part.visible(), "avatar/look slot restored visible tab=" + part.tab() + " slot=" + part.slot());
+        } else if (part.tab() == 3) {
+          require(!part.visible(), "pet slot visibility untouched");
+        }
+      }
+
+      // Also verify an explicit empty-spec preset clears p4_avatar_visibility and resets p3_worn.visible (tab 1,2 only)
+      sql(db,
+          "INSERT INTO p5_appearance_preset(character_id,preset_id,name,avatar_visibility_spec,hidden_equipments_spec)"
+              + " VALUES(1,1,'PureEmpty','','')");
+      Phase3Gear.visibility(db, 1L, Map.of(1, Map.of(1, false)));
+      WearPreferences.setHidden(db, 1L, Map.of(0, true));
+      var restoredEmpty = service2.applyPreset(db, 1L, 1);
+      require(restoredEmpty.hiddenEquipments().isEmpty(), "pure empty preset clears hiddenEquipments");
+      for (var part : restoredEmpty.displayedParts()) {
+        if (part.tab() == 1 || part.tab() == 2) {
+          require(part.visible(), "pure empty preset resets avatar/look p3_worn.visible to true");
+        } else if (part.tab() == 3) {
+          require(!part.visible(), "pure empty preset leaves pet slot untouched");
+        }
+      }
+    }
+
+    // 3. Read-only snapshot safety after presets exist
+    try (var roDb = Database.readOnlySnapshot(dbPath, SoloBalance.VANILLA)) {
+      var roService = new CharacterAppearanceService();
+      var roList = roService.listPresets(roDb, 1L);
+      require(roList.size() == 2 && roList.get(0).presetId() == 0 && roList.get(1).presetId() == 1,
+          "read-only snapshot reads persisted presets without DDL error");
+    }
+
+    // 4. Deletion consistency and clearPresets
+    try (var db = new Database(dbPath.toString(), SoloBalance.VANILLA)) {
+      var service3 = new CharacterAppearanceService();
+      require(service3.deletePreset(db, 1L, 0), "deletePreset removes preset 0");
+      require(!service3.deletePreset(db, 1L, 0), "second deletePreset returns false");
+      expectThrows(IllegalArgumentException.class, () -> service3.applyPreset(db, 1L, 0),
+          "deleted preset cannot be applied");
+      require(service3.listPresets(db, 1L).size() == 1, "preset 1 still remains");
+      service3.clearPresets(db, 1L);
+      require(service3.listPresets(db, 1L).isEmpty(), "clearPresets removes all character presets");
     }
   }
 
