@@ -8,14 +8,19 @@ package org.jfzr.data;
 
 import java.nio.file.Path;
 import java.sql.Connection;
+import java.sql.SQLException;
 import java.sql.PreparedStatement;
 import java.sql.Statement;
 import org.jfzr.data.dao.QuestRulesDao;
+import org.jfzr.data.dao.TransactionRollback;
 import org.w3c.dom.Document;
 import org.w3c.dom.Element;
 import org.w3c.dom.NodeList;
 
 public final class StageProgressMigration {
+  private static final String QUICK_SERVICE = "stage.quick_service_npc";
+  private static final String QUICK_SOURCE = "GeneralInfo_CN.xml/QuickServiceNpcId";
+
   private StageProgressMigration() {}
 
   public static void apply(Database database, String applyKey) {
@@ -29,30 +34,57 @@ public final class StageProgressMigration {
                 + " TEXT NOT NULL,stage_id TEXT NOT NULL,difficulty TEXT NOT NULL,next_difficulty"
                 + " TEXT,cleared_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,PRIMARY"
                 + " KEY(character_id,run_id))");
-        Path path = Path.of(applyKey).resolve("Common/Database/GeneralInfo_CN.xml");
-        Document document = QuestRulesDao.document(path);
-        NodeList nodeList = document.getElementsByTagName("QuickServiceNpcId");
-        if (nodeList.getLength() != 1) {
-          throw new IllegalStateException("Expected one Chinese quick-service NPC definition");
-        }
-
-        String text = ((Element) nodeList.item(0)).getAttribute("value");
-
-        try (PreparedStatement insertGameplaySetting =
-            connection.prepareStatement(
-                "INSERT OR IGNORE INTO gameplay_setting(key,value,source)"
-                    + " VALUES('stage.quick_service_npc',?,'GeneralInfo_CN.xml/QuickServiceNpcId')")) {
-          insertGameplaySetting.setString(1, text);
-          insertGameplaySetting.executeUpdate();
-        }
+        seedQuickService(connection, quickServiceNpc(applyKey));
 
         connection.commit();
       } catch (Exception failure) {
-        connection.rollback();
+        TransactionRollback.connection(connection, failure);
         throw failure;
       }
     } catch (Exception currentFailure) {
       throw new IllegalStateException("Migrate stage progress failed", currentFailure);
     }
   }
+
+  private static String quickServiceNpc(String resourceRoot) throws Exception {
+    Path path = Path.of(resourceRoot).resolve("Common/Database/GeneralInfo_CN.xml");
+    Document document = QuestRulesDao.document(path);
+    NodeList nodes = document.getElementsByTagName("QuickServiceNpcId");
+    if (nodes.getLength() != 1) {
+      throw new IllegalStateException("Expected one Chinese quick-service NPC definition");
+    }
+    String npc = ((Element) nodes.item(0)).getAttribute("value");
+    if (npc.isBlank()) {
+      throw new IllegalStateException("Empty Chinese quick-service NPC definition");
+    }
+    return npc;
+  }
+
+  private static void seedQuickService(Connection connection, String npc) throws SQLException {
+    String select = "SELECT value,source FROM gameplay_setting WHERE key=?";
+    try (var query = connection.prepareStatement(select)) {
+      query.setString(1, QUICK_SERVICE);
+      try (var existing = query.executeQuery()) {
+        if (existing.next()) {
+          // Local administrators own previously installed settings.
+          return;
+        }
+      }
+      try (PreparedStatement insert = connection.prepareStatement(
+          "INSERT INTO gameplay_setting(key,value,source) VALUES(?,?,?)")) {
+        insert.setString(1, QUICK_SERVICE);
+        insert.setString(2, npc);
+        insert.setString(3, QUICK_SOURCE);
+        if (insert.executeUpdate() != 1) {
+          throw new SQLException("Quick-service NPC setting was not recorded");
+        }
+      }
+      try (var receipt = query.executeQuery()) {
+        if (!receipt.next() || !npc.equals(receipt.getString(1)) || !QUICK_SOURCE.equals(receipt.getString(2))) {
+          throw new SQLException("Quick-service NPC setting differs from the authored definition");
+        }
+      }
+    }
+  }
+
 }

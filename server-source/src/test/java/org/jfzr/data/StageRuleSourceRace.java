@@ -18,6 +18,14 @@ final class StageRuleSourceRace {
   private StageRuleSourceRace() {}
 
   public static void main(String[] args) throws Exception {
+    if (args.length == 3 && "--quick-service-receipt".equals(args[0])) {
+      quickServiceReceipt(Path.of(args[1]), args[2]);
+      return;
+    }
+    if (args.length == 3 && "--quick-service-real".equals(args[0])) {
+      quickServiceReal(Path.of(args[1]), Path.of(args[2]));
+      return;
+    }
     if (args.length == 3 && "--ordinary-static-row-receipt".equals(args[0])) {
       ordinaryRowReceipt(Path.of(args[1]), args[2]);
       System.out.println("ordinary stage static rule receipts rollback and exact retry: " + args[2]);
@@ -56,6 +64,87 @@ final class StageRuleSourceRace {
     replacement(folder.resolve("rule-race-parallel"), 6);
     ignoredReceipt(folder.resolve("absent-stamp"), "INSERT");
     ignoredReceipt(folder.resolve("unchanged-stamp"), "UPDATE");
+  }
+
+  private static void quickSchema(Connection connection) throws Exception {
+    try (var sql = connection.createStatement()) {
+      sql.execute("CREATE TABLE gameplay_setting(key TEXT PRIMARY KEY,value TEXT NOT NULL,source TEXT NOT NULL)");
+    }
+  }
+
+  private static void quickServiceReceipt(Path folder, String fault) throws Exception {
+    Path resource = folder.resolve("resource");
+    Path root = Files.createDirectories(resource.resolve("Common/Database"));
+    Path file = root.resolve("GeneralInfo_CN.xml");
+    String source = "<root><QuickServiceNpcId value='FixtureQuick'/></root>";
+    Files.writeString(file, fault.equals("blank") ? source.replace("FixtureQuick", " ") : source);
+    try (var db = new Database(folder.resolve("quick-only.sqlite").toString());
+        var connection = db.open(); var sql = connection.createStatement()) {
+      quickSchema(connection);
+      if (fault.equals("admin")) {
+        sql.execute("INSERT INTO gameplay_setting VALUES('stage.quick_service_npc','custom','local')");
+        StageProgressMigration.apply(db, resource.toString());
+        expect(value(connection, "SELECT value||':'||source FROM gameplay_setting").equals("custom:local"),
+            "local setting overwritten");
+      } else {
+        if (!fault.equals("blank")) {
+          sql.execute("CREATE TRIGGER fixture_quick " + quickFault(fault));
+        }
+        expectQuickFailure(db, resource, fault);
+        expect(value(connection, "SELECT count(*) FROM gameplay_setting").equals("0"),
+            "setting escaped rollback");
+        expect(value(connection, "SELECT count(*) FROM sqlite_schema WHERE name='character_stage_clear'").equals("0"),
+            "history structure escaped rollback");
+        if (fault.equals("blank")) {
+          Files.writeString(file, source);
+        } else {
+          sql.execute("DROP TRIGGER fixture_quick");
+        }
+        StageProgressMigration.apply(db, resource.toString());
+        StageProgressMigration.apply(db, resource.toString());
+        expect(value(connection, "SELECT value||':'||source FROM gameplay_setting")
+            .equals("FixtureQuick:GeneralInfo_CN.xml/QuickServiceNpcId"), "exact retry");
+      }
+    }
+    System.out.println("PASS quick-service NPC ordinary source and rollback/retry: " + fault);
+  }
+
+  private static void expectQuickFailure(Database db, Path root, String fault) {
+    try {
+      StageProgressMigration.apply(db, root.toString());
+      throw new AssertionError("Incomplete quick-service NPC definition reported success: " + fault);
+    } catch (IllegalStateException failure) {
+      if (fault.equals("blank")) {
+        expect(failure.getCause() instanceof IllegalStateException, "wrong invalid source cause");
+      } else {
+        expect(failure.getCause() instanceof java.sql.SQLException, "wrong write failure cause");
+      }
+    }
+  }
+
+  private static String quickFault(String fault) {
+    return switch (fault) {
+      case "ignored" -> "BEFORE INSERT ON gameplay_setting BEGIN SELECT RAISE(IGNORE); END";
+      case "rewritten-value" -> "AFTER INSERT ON gameplay_setting "
+          + "BEGIN UPDATE gameplay_setting SET value='bad' WHERE key=NEW.key; END";
+      case "rewritten-source" -> "AFTER INSERT ON gameplay_setting "
+          + "BEGIN UPDATE gameplay_setting SET source='bad' WHERE key=NEW.key; END";
+      default -> throw new IllegalArgumentException(fault);
+    };
+  }
+
+  private static void quickServiceReal(Path resource, Path folder) throws Exception {
+    Files.createDirectories(folder);
+    try (var db = new Database(folder.resolve("quick-real-only.sqlite").toString());
+        var connection = db.open()) {
+      quickSchema(connection);
+      StageProgressMigration.apply(db, resource.toString());
+      StageProgressMigration.apply(db, resource.toString());
+      expect(value(connection, "SELECT value||':'||source FROM gameplay_setting")
+          .equals("Yolana_QuickService:GeneralInfo_CN.xml/QuickServiceNpcId"),
+          "actual original quick-service definition differs");
+      System.out.println("PASS original quick-service NPC source Yolana_QuickService, replay unchanged");
+    }
   }
 
   private static void ignoredReceipt(Path folder, String operation) throws Exception {
