@@ -19,6 +19,8 @@ final class ConsoleData {
   private final SessionManager sessions;
   private final SqliteWriteBatchEngine sql, observed;
   private final LiveGmOperator gm;
+  private final GmDataOperations.DeniedAuditThrottle readOnlyDeniedThrottle =
+      new GmDataOperations.DeniedAuditThrottle();
   private final Semaphore verifying = new Semaphore(1);
   private final Deque<Map<String, Object>> history = new ArrayDeque<>();
   private final Map<Session, long[]> prior = new IdentityHashMap<>();
@@ -40,29 +42,64 @@ final class ConsoleData {
   }
 
   void record(String actor, AdminAuth.Role role, String action) throws Exception {
+    String target = action.startsWith("view:") ? action.substring(5) : "console";
+    record(actor, role, action, target);
+  }
+
+  void record(String actor, AdminAuth.Role role, String action, String target) throws Exception {
+    String safeTarget = target == null ? "console" : target;
     if (gm != null) {
       if (action.startsWith("gm:")) {
         return;
       }
-      String target = action.startsWith("view:") ? action.substring(5) : "console";
-      gm.recordConsoleEvent(actor, role, action, target);
+      gm.recordConsoleEvent(actor, role, action, safeTarget);
       return;
     }
-    synchronized (this) {
-      var row = new LinkedHashMap<String, Object>();
-      row.put("id", ++sequence);
-      row.put("time", now());
-      row.put("actor", actor);
-      row.put("event", action);
-      row.put("previous", previous);
-      previous = sha(json(row));
-      row.put("digest", previous);
-      if (history.size() == 500) {
-        history.removeLast();
-      }
+    appendHistory(actor, action, safeTarget, null, 0);
+  }
 
-      history.addFirst(row);
+  void recordSecurityDenial(
+      String ip, String actor, AdminAuth.Role role, String actionName, int status)
+      throws Exception {
+    if (gm != null) {
+      gm.recordSecurityDenial(ip, actor, role, actionName, status);
+      return;
     }
+    String safeIp = GmDataOperations.sanitizeLabel(ip, 45);
+    String safeActor = GmDataOperations.sanitizeActor(actor);
+    String safeAction = GmDataOperations.sanitizeLabel(actionName, 40);
+    if (safeAction.isEmpty()) {
+      safeAction = "unknown";
+    }
+    String key = safeIp + ":" + safeActor + ":" + safeAction + ":" + status;
+    if (readOnlyDeniedThrottle.acquire(key, System.nanoTime()) < 0L) {
+      return;
+    }
+    String event = status == 403 ? "access_denied" : "auth_denied";
+    appendHistory(safeActor, event, safeAction + ":" + status, safeIp, status);
+  }
+
+  private synchronized void appendHistory(
+      String actor, String action, String target, String ip, int status) throws Exception {
+    var row = new LinkedHashMap<String, Object>();
+    row.put("id", ++sequence);
+    row.put("time", now());
+    row.put("actor", actor);
+    row.put("event", action);
+    row.put("target", target);
+    if (ip != null) {
+      row.put("ip", ip);
+    }
+    if (status > 0) {
+      row.put("status", status);
+    }
+    row.put("previous", previous);
+    previous = sha(json(row));
+    row.put("digest", previous);
+    if (history.size() == 500) {
+      history.removeLast();
+    }
+    history.addFirst(row);
   }
 
   private static long rss() {

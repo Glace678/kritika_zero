@@ -34,7 +34,6 @@ final class GmCommunityOperations {
             && VALID_KICK_TYPES.contains(targetType),
         "invalid_target_type");
     String targetValue = text(args, "target_value", 96);
-    int kicked = FairPlayBanStore.kickMatching(services.sessions(), targetType, targetValue);
     long auditId =
         services.sql().write(
             true,
@@ -45,10 +44,11 @@ final class GmCommunityOperations {
                   user,
                   "kick",
                   targetType + ":" + targetValue,
-                  Map.of("connected", kicked > 0),
-                  Map.of("kicked", kicked),
+                  Map.of("targetType", targetType),
+                  Map.of("targetType", targetType, "targetValue", targetValue),
                   null);
             });
+    int kicked = FairPlayBanStore.kickMatching(services.sessions(), targetType, targetValue);
     return Map.of("ok", true, "action", "kick", "kicked", kicked, "auditId", auditId);
   }
 
@@ -135,21 +135,8 @@ final class GmCommunityOperations {
       throws Exception {
     String msg = text(args, "message", 240);
     Packet noticePacket = buildNoticePacket(user.user(), msg);
-    BiConsumer<Session, Packet> callback =
-        services.localNotice().get() != null ? services.localNotice().get() : services.globalNotice().get();
     Collection<Session> snapshot = services.sessions().all();
     int online = snapshot.size();
-    int delivered = 0;
-    if (callback != null) {
-      for (Session target : snapshot) {
-        if (target == null) {
-          continue;
-        }
-        callback.accept(target, noticePacket);
-        delivered++;
-      }
-    }
-    int finalDelivered = delivered;
     long auditId =
         services.sql().write(
             true,
@@ -172,12 +159,22 @@ final class GmCommunityOperations {
                       msg,
                       "sessions",
                       online,
-                      "delivered",
-                      finalDelivered,
                       "opcode",
                       noticePacket.opcode()),
                   null);
             });
+    BiConsumer<Session, Packet> callback =
+        services.localNotice().get() != null ? services.localNotice().get() : services.globalNotice().get();
+    int delivered = 0;
+    if (callback != null) {
+      for (Session target : snapshot) {
+        if (target == null) {
+          continue;
+        }
+        callback.accept(target, noticePacket);
+        delivered++;
+      }
+    }
     return Map.of(
         "ok",
         true,
