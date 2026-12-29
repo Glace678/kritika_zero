@@ -11,6 +11,7 @@ import java.util.Set;
 import java.util.random.RandomGenerator;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
+import org.jfzr.economy.TradeModels;
 import org.jfzr.economy.zenith.EnhancementJournal;
 import org.jfzr.economy.zenith.EnhancementPrd;
 import org.jfzr.economy.zenith.StockIdentity;
@@ -170,13 +171,15 @@ public final class EnhanceService {
         "SELECT v.id,v.enhance_level,CAST(i.ItemLevel AS INTEGER),"
             + "i.EquipInfo_EquipPart,i.EnhanceInfo_Enable,ch.gold,"
             + (worn ? "m.slot" : "NULL");
+    String expireFilter = expireFilter(connection, "v.");
     try (var findCharacterInventory =
         connection.prepareStatement(
             projection
                 + " FROM character_inventory v JOIN game_character ch ON ch.id=v.character_id"
                 + " JOIN ItemInfo i ON i.row_id=v.item_row_id AND i.Id=v.item_id"
                 + target
-                + " AND v.stack_count=1")) {
+                + " AND v.stack_count=1"
+                + expireFilter)) {
       findCharacterInventory.setLong(1, id);
       findCharacterInventory.setInt(2, tab);
       findCharacterInventory.setInt(3, slot);
@@ -230,9 +233,11 @@ public final class EnhanceService {
 
   private static EarnedMaterial readMaterial(
       Connection connection, long id, int stoneSlot, long item) throws SQLException {
+    String expireFilter = expireFilter(connection, "");
     try (var currentFindCharacterInventory =
         connection.prepareStatement(
-            "SELECT id,stack_count,tab FROM character_inventory WHERE character_id=? AND item_id=? AND slot_index=? AND equipped=0")) {
+            "SELECT id,stack_count,tab FROM character_inventory WHERE character_id=? AND item_id=? AND slot_index=? AND equipped=0"
+                + expireFilter)) {
       currentFindCharacterInventory.setLong(1, id);
       currentFindCharacterInventory.setString(2, MATERIAL);
       currentFindCharacterInventory.setInt(3, stoneSlot);
@@ -250,6 +255,14 @@ public final class EnhanceService {
         return new EarnedMaterial(stone, qty, stoneTab);
       }
     }
+  }
+
+  private static String expireFilter(Connection connection, String prefix) throws SQLException {
+    if (!TradeModels.columnExists(connection, "character_inventory", "expire_time")) {
+      return "";
+    }
+    return " AND (COALESCE(" + prefix + "expire_time,'')='' OR julianday(" + prefix
+        + "expire_time)>julianday('now'))";
   }
 
   private static int misses(Connection connection, long item, long id) throws SQLException {

@@ -178,6 +178,17 @@ public final class DisassembleService {
           "DELETE FROM solo_enhance_blessing WHERE instance_id=? AND character_id=?",
           currentInput.id,
           owner);
+      if (TradeModels.tableExists(connection, "character_item_enchants")) {
+        EconomyTransaction.change(
+            connection, "DELETE FROM character_item_enchants WHERE inventory_id=?", currentInput.id);
+      }
+      if (TradeModels.tableExists(connection, "p12_item_jewel_sockets")) {
+        EconomyTransaction.change(
+            connection,
+            "DELETE FROM p12_item_jewel_sockets WHERE character_id=? AND item_row_id=?",
+            owner,
+            currentInput.id);
+      }
     }
   }
 
@@ -252,12 +263,22 @@ public final class DisassembleService {
     if (pet) {
       return readPet(connection, owner, slot);
     }
-    try (var statement =
-        connection.prepareStatement(
-            """
-            SELECT v.id,v.item_id,i.ItemLevel,i.Grade,i.InventoryTab,i.EquipInfo_EquipPart,i.Disassemblable
-            FROM character_inventory v JOIN ItemInfo i ON i.row_id=v.item_row_id AND i.Id=v.item_id
-            WHERE v.character_id=? AND v.equipped=0 AND v.stack_count=1 AND v.tab=? AND v.slot_index=?""")) {
+    StringBuilder sql = new StringBuilder(
+        """
+        SELECT v.id,v.item_id,i.ItemLevel,i.Grade,i.InventoryTab,i.EquipInfo_EquipPart,i.Disassemblable
+        FROM character_inventory v JOIN ItemInfo i ON i.row_id=v.item_row_id AND i.Id=v.item_id
+        JOIN inventory_tab_map m ON m.code=i.InventoryTab AND m.tab_value=v.tab AND m.code='EQUIPMENT_TAB' AND m.scope='ROLE'
+        WHERE v.character_id=? AND v.equipped=0 AND v.stack_count=1 AND v.tab=? AND v.slot_index=?""");
+    if (TradeModels.columnExists(connection, "character_inventory", "expire_time")) {
+      sql.append(" AND (COALESCE(v.expire_time,'')='' OR julianday(v.expire_time)>julianday('now'))");
+    }
+    if (TradeModels.tableExists(connection, "character_equipment")) {
+      sql.append(" AND NOT EXISTS(SELECT 1 FROM character_equipment e WHERE e.instance_id=v.id)");
+    }
+    if (TradeModels.tableExists(connection, "p3_worn")) {
+      sql.append(" AND NOT EXISTS(SELECT 1 FROM p3_worn w WHERE w.instance=v.id)");
+    }
+    try (var statement = connection.prepareStatement(sql.toString())) {
       statement.setLong(1, owner);
       statement.setInt(2, slot.tab);
       statement.setInt(3, slot.index);

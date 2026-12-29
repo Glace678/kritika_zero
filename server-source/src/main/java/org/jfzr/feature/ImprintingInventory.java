@@ -68,7 +68,7 @@ final class ImprintingInventory {
     String sql =
         "SELECT 1 FROM character_inventory"
             + " WHERE id=? AND character_id=? AND item_id=? AND enhance_level=?"
-            + " AND tab=? AND equipped=1 AND stack_count=1";
+            + " AND tab=? AND equipped=1 AND stack_count=1" + expireFilter(connection);
     try (PreparedStatement stmt = connection.prepareStatement(sql)) {
       stmt.setLong(1, instanceId);
       stmt.setLong(2, owner);
@@ -116,7 +116,7 @@ final class ImprintingInventory {
     String selectSql =
         "SELECT id, stack_count FROM character_inventory"
             + " WHERE character_id=? AND item_id=? AND tab=? AND enhance_level=? AND equipped=0"
-            + " ORDER BY id ASC";
+            + expireFilter(connection) + " ORDER BY id ASC";
     try (PreparedStatement stmt = connection.prepareStatement(selectSql)) {
       stmt.setLong(1, owner);
       stmt.setString(2, id);
@@ -153,7 +153,7 @@ final class ImprintingInventory {
     String sql =
         "SELECT id, stack_count, item_row_id, grade, durability FROM character_inventory"
             + " WHERE character_id=? AND item_id=? AND enhance_level=? AND tab=?"
-            + " AND equipped=0 AND stack_count>=1 ORDER BY id ASC LIMIT 1";
+            + " AND equipped=0 AND stack_count>=1" + expireFilter(connection) + " ORDER BY id ASC LIMIT 1";
     try (PreparedStatement stmt = connection.prepareStatement(sql)) {
       stmt.setLong(1, owner);
       stmt.setString(2, id);
@@ -454,5 +454,12 @@ final class ImprintingInventory {
     insert.setInt(10, equipped);
     insert.setInt(11, IMPRINTING_TAB);
     insert.setInt(12, grade);
+  }
+
+  private static String expireFilter(Connection connection) throws SQLException {
+    if (!TradeModels.columnExists(connection, "character_inventory", "expire_time")) {
+      return "";
+    }
+    return " AND (expire_time IS NULL OR trim(expire_time)='' OR datetime(expire_time) > datetime('now'))";
   }
 }

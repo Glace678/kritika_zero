@@ -351,6 +351,9 @@ public final class RepairAndOptionService {
       throws SQLException {
     // Only the unrestricted single consumable family: no paid locks, choices, pet tables,
     // or level-restricted variants.
+    String expireFilter = TradeModels.columnExists(connection, "character_inventory", "expire_time")
+        ? " AND (COALESCE(v.expire_time,'')='' OR julianday(v.expire_time)>julianday('now'))"
+        : "";
     try (var localFindCharacterInventory =
         connection.prepareStatement(
             """
@@ -358,7 +361,7 @@ public final class RepairAndOptionService {
           WHERE v.id=? AND v.character_id=? AND v.equipped=0 AND v.slot_index>=0 AND v.stack_count>0 AND i.UsableInfo_UseEffect='REIDENTIFY_ALL_GOOD'
             AND i.UsableInfo_Params_key='TargetItemType' AND i.UsableInfo_Params_value='ALL'
             AND replace(i.UsableInfo_TargetLimitGrade,' ','')='(0,0)' AND replace(i.UsableInfo_TargetLimitItemLevel,' ','')='(0,0)'
-            AND replace(i.UsableInfo_LimitLevel,' ','')='(0,0)'""")) {
+            AND replace(i.UsableInfo_LimitLevel,' ','')='(0,0)'""" + expireFilter)) {
       localFindCharacterInventory.setLong(1, catalyst);
       localFindCharacterInventory.setLong(2, owner);
       try (var localRows = localFindCharacterInventory.executeQuery()) {
@@ -418,7 +421,8 @@ public final class RepairAndOptionService {
     var cost = options.price(currentGear.grade, currentGear.level);
     int fee = cost.gold();
     for (var entry : cost.mats().entrySet()) {
-      consumed.addAll(RewardInventory.remove(connection, owner, entry.getKey(), entry.getValue()));
+      consumed.addAll(
+          CraftingService.removeUnexpiredMaterials(connection, owner, entry.getKey(), entry.getValue()));
     }
     return fee;
   }

@@ -44,6 +44,7 @@ public final class ProgressionReaderRegression {
       System.out.println("PASS imprint wallet/material/result/slot rollback and ordinary retry");
     }
     verifyImprintingGuardrails(folder);
+    verifyImprintingExpiryGuards(folder);
     if (args[1].equals("equip")) {
       verifyImprintingSlotAndStockGuards(folder);
       verifyEquippedInstanceBindingAndGuards(folder);
@@ -98,6 +99,58 @@ public final class ProgressionReaderRegression {
       require(number(connection, "SELECT coalesce(sum(stack_count),0) FROM character_inventory WHERE character_id=11") == totalBefore,
           "missing catalog mutated inventory");
     }
+  }
+
+  public static void verifyImprintingExpiryGuards(Path folder) throws Exception {
+    try (var db = new Database(folder.resolve("imprint-expiry.db").toString());
+        var connection = db.open();
+        var sql = connection.createStatement()) {
+      ProgressionSchema.ensureSchema(connection);
+      sql.execute("CREATE TABLE game_character(id INTEGER PRIMARY KEY,delete_at INTEGER)");
+      sql.execute("CREATE TABLE character_inventory("
+          + "id INTEGER PRIMARY KEY AUTOINCREMENT,character_id INTEGER NOT NULL,"
+          + "slot_key INTEGER NOT NULL,slot_index INTEGER NOT NULL,item_serial INTEGER NOT NULL,"
+          + "item_serial_hi INTEGER DEFAULT 0,item_id TEXT NOT NULL,item_row_id INTEGER DEFAULT 0,"
+          + "grade TEXT DEFAULT 'LOW',durability REAL DEFAULT 100,stack_count INTEGER DEFAULT 1,"
+          + "equipped INTEGER DEFAULT 0,enhance_level INTEGER NOT NULL DEFAULT 0,"
+          + "expire_time TEXT,tab INTEGER NOT NULL DEFAULT 0)");
+      sql.execute("CREATE TABLE ImprintingInfo(Id TEXT PRIMARY KEY,BigImprintingTag TEXT)");
+      sql.execute("INSERT INTO ImprintingInfo VALUES('TimedImp','')");
+      sql.execute("INSERT INTO game_character VALUES(11,NULL)");
+      sql.execute("INSERT INTO p8_imprinting_wallet VALUES(11,200)");
+      sql.execute("INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,"
+          + "item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,enhance_level,expire_time,tab) VALUES"
+          + "(1,11," + SlotKey.of(0) + ",0,1,0,'TimedImp',0,'LOW',100,4,0,0,'2020-01-01 00:00:00',3),"
+          + "(2,11," + SlotKey.of(1) + ",1,2,0,'TimedImp',0,'LOW',100,1,0,1,'2020-01-01 00:00:00',3)");
+      long coinsBefore = number(connection, "SELECT coin_count FROM p8_imprinting_wallet WHERE character_id=11");
+      expectIllegalArgument(() -> ImprintingStore.equipImprinting(db, 11, 0, "TimedImp", 0),
+          "expired imprinting must not equip");
+      expectIllegalArgument(() -> ImprintingStore.composeImprinting(db, 11, "TimedImp", 1, 1),
+          "expired imprinting must not compose");
+      expectIllegalArgument(() -> ImprintingStore.disassembleImprinting(db, 11, "TimedImp", 0, 1),
+          "expired imprinting must not disassemble");
+      require(number(connection, "SELECT coin_count FROM p8_imprinting_wallet WHERE character_id=11") == coinsBefore
+          && number(connection, "SELECT stack_count FROM character_inventory WHERE id=1") == 4
+          && number(connection, "SELECT count(*) FROM p8_imprinting_slot WHERE character_id=11") == 0,
+          "expired imprinting rejections must not mutate wallet, inventory, or slots");
+      sql.execute("INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,"
+          + "item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,enhance_level,expire_time,tab) VALUES"
+          + "(3,11," + SlotKey.of(2) + ",2,3,0,'TimedImp',0,'LOW',100,3,0,0,'2099-01-01 00:00:00',3)");
+      require(ImprintingStore.equipImprinting(db, 11, 0, "TimedImp", 0) == 0,
+          "unexpired timed imprinting must equip");
+      sql.execute("DELETE FROM p8_imprinting_slot WHERE character_id=11");
+      ImprintingStore.disassembleImprinting(db, 11, "TimedImp", 0, 1);
+      require(number(connection, "SELECT stack_count FROM character_inventory WHERE id=3") == 2
+          && number(connection, "SELECT stack_count FROM character_inventory WHERE id=1") == 4,
+          "disassemble must consume unexpired stack and leave expired stack untouched");
+      ImprintingStore.composeImprinting(db, 11, "TimedImp", 1, 1);
+      require(number(connection, "SELECT count(*) FROM character_inventory WHERE id=3") == 0
+          && number(connection, "SELECT stack_count FROM character_inventory WHERE id=1") == 4
+          && number(connection, "SELECT stack_count FROM character_inventory WHERE id=2") == 1
+          && number(connection, "SELECT count(*) FROM character_inventory WHERE character_id=11 AND enhance_level=1 AND COALESCE(expire_time,'')=''") == 1,
+          "compose must consume unexpired grade-0 and allocate permanent grade-1 without merging into expired stack");
+    }
+    System.out.println("PASS imprinting expire_time enforcement across equip, compose, and disassemble");
   }
 
   private static void seedImprint(Connection db, String mode) throws Exception {

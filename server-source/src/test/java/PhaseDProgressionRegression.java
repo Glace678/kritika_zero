@@ -18,8 +18,10 @@ import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.QuestAuxiliaryDao;
 import org.jfzr.data.dao.QuestRulesDao;
 import org.jfzr.economy.CraftingService;
+import org.jfzr.economy.DisassembleService;
 import org.jfzr.economy.EnchantService;
 import org.jfzr.economy.RepairAndOptionService;
+import org.jfzr.economy.SalvageFormulas;
 import org.jfzr.feature.P12ProgressionMiscService;
 import org.jfzr.feature.ProgressionRewardGrantor;
 import org.jfzr.game.EnhanceSync;
@@ -999,6 +1001,306 @@ public final class PhaseDProgressionRegression {
     }
   }
 
+  private static void testProgressionExpiryAndDisassembleHardening(Path tempDir) throws Exception {
+    testEnhanceExpiryGuards(tempDir);
+    testDisassembleHardening(tempDir);
+    testCraftingExpiryAndOrphanCleanup(tempDir);
+    testRepairCatalystAndIdentifyMaterialExpiry(tempDir);
+    System.out.println("PASS progression expire_time enforcement & disassemble/craft hardening");
+  }
+
+  private static void testEnhanceExpiryGuards(Path tempDir) throws Exception {
+    Path dbPath = tempDir.resolve("enhance-expiry.db");
+    try (Database db = new Database(dbPath.toString(), SoloBalance.from(new Properties()))) {
+      exec(db, "CREATE TABLE game_character(id INTEGER PRIMARY KEY, gold INT)");
+      exec(db, "CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT, EquipInfo_EquipPart TEXT, EnhanceInfo_Enable TEXT, ItemLevel TEXT)");
+      exec(db, "CREATE TABLE character_inventory(id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INT, slot_key INT, slot_index INT, item_serial INT, item_serial_hi INT, item_id TEXT, item_row_id INT, stack_count INT, equipped INT, tab INT, enhance_level INT DEFAULT 0, expire_time TEXT)");
+      exec(db, "CREATE TABLE solo_enhance_blessing(instance_id INT PRIMARY KEY, character_id INT, misses INT)");
+      exec(db, "INSERT INTO game_character VALUES(1, 500000)");
+      exec(db, "INSERT INTO ItemInfo VALUES"
+          + "(1,'Sword_Perm','MAIN_WEAPON','true','40'),"
+          + "(2,'Sword_Timed','MAIN_WEAPON','true','40'),"
+          + "(5,'Event_Bind_EnhanceStone','','','18'),"
+          + "(7,'Enhance_DestroyShiled_All_7Days_Bind','','','40')");
+      exec(db, "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,stack_count,equipped,tab,enhance_level,expire_time) VALUES"
+          + "(10,1,0,0,8001,0,'Sword_Perm',1,1,0,0,12,NULL),"
+          + "(11,1,1,1,8002,0,'Sword_Timed',2,1,0,0,12,'2020-01-01 00:00:00'),"
+          + "(12,1,2,2,8003,0,'Sword_Timed',2,1,0,0,1,'2099-01-01 00:00:00'),"
+          + "(14,1,4,4,8004,0,'Event_Bind_EnhanceStone',5,10,0,1,0,NULL),"
+          + "(15,1,5,5,8005,0,'Event_Bind_EnhanceStone',5,10,0,1,0,'2020-01-01 00:00:00'),"
+          + "(16,1,6,6,8006,0,'Event_Bind_EnhanceStone',5,10,0,1,0,'2099-01-01 00:00:00'),"
+          + "(17,1,7,7,8007,0,'Enhance_DestroyShiled_All_7Days_Bind',7,2,0,1,0,'2020-01-01 00:00:00'),"
+          + "(18,1,8,8,8008,0,'Enhance_DestroyShiled_All_7Days_Bind',7,2,0,1,0,'2099-01-01 00:00:00')");
+      var svc = new org.jfzr.balance.EnhanceService(db, new FixedRng(0));
+      long goldBefore = queryLong(db, "SELECT gold FROM game_character WHERE id=1");
+      expectIllegalArg(() -> {
+        try { svc.apply(1, 0, 1, 4, org.jfzr.balance.EnhanceService.MATERIAL); }
+        catch (java.sql.SQLException ex) { throw new AssertionError(ex); }
+      }, "expired weapon rejected in EnhanceService");
+      expectIllegalArg(() -> {
+        try { svc.apply(1, 0, 0, 5, org.jfzr.balance.EnhanceService.MATERIAL); }
+        catch (java.sql.SQLException ex) { throw new AssertionError(ex); }
+      }, "expired stone rejected in EnhanceService");
+      expectIllegalArg(() -> {
+        try {
+          EnhanceSync.applyWithRunes(db, 1, 0, 1, 4, org.jfzr.balance.EnhanceService.MATERIAL,
+              Map.of(), false, new FixedRng(0), List.of());
+        } catch (java.sql.SQLException ex) { throw new AssertionError(ex); }
+      }, "expired weapon rejected in RuneEnhancement");
+      expectIllegalArg(() -> {
+        try {
+          EnhanceSync.applyWithRunes(db, 1, 0, 0, 5, org.jfzr.balance.EnhanceService.MATERIAL,
+              Map.of(), false, new FixedRng(0), List.of());
+        } catch (java.sql.SQLException ex) { throw new AssertionError(ex); }
+      }, "expired stone rejected in RuneEnhancement");
+      expectIllegalArg(() -> {
+        try {
+          EnhanceSync.applyWithRunes(db, 1, 0, 0, 4, org.jfzr.balance.EnhanceService.MATERIAL,
+              Map.of(7, 1), true, new FixedRng(9999), List.of());
+        } catch (java.sql.SQLException ex) { throw new AssertionError(ex); }
+      }, "expired 7-day protection scroll must be rejected atomically");
+      check(queryLong(db, "SELECT gold FROM game_character WHERE id=1") == goldBefore
+          && queryLong(db, "SELECT enhance_level FROM character_inventory WHERE id=10") == 12
+          && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=14") == 10
+          && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=17") == 2,
+          "rejected expired enhance attempts must roll back gold, stone, scroll, and level");
+      var validProt = EnhanceSync.applyWithRunes(
+          db, 1, 0, 0, 4, org.jfzr.balance.EnhanceService.MATERIAL,
+          Map.of(8, 1), true, new FixedRng(9999), List.of());
+      check(!validProt.attempt().improved() && validProt.protectedApplied() && !validProt.downgraded()
+          && validProt.attempt().level() == 12
+          && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=18") == 1,
+          "unexpired 7-day protection scroll must still prevent downgrade");
+      var validTimed = svc.apply(1, 0, 2, 6, org.jfzr.balance.EnhanceService.MATERIAL);
+      check(validTimed.improved() && validTimed.level() == 2
+          && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=16") == 9,
+          "unexpired timed weapon and stone must enhance normally");
+    } finally {
+      Files.deleteIfExists(dbPath);
+    }
+  }
+
+  private static void testDisassembleHardening(Path tempDir) throws Exception {
+    Path dbPath = tempDir.resolve("disassemble-hardening.db");
+    Path res = tempDir.resolve("disasm-res");
+    Path formulaDir = res.resolve("Common/Script/Formula");
+    Files.createDirectories(formulaDir);
+    Files.writeString(formulaDir.resolve("PriceTable.lua"), "-- empty\n");
+    Files.writeString(formulaDir.resolve("GetPrice.lua"), "function GetSellPrice(l, g) return 100 end\n");
+    Files.writeString(formulaDir.resolve("GetDisassembleFee.lua"), "function GetDisassembleFee(l, g) return 100 end\n");
+    Files.writeString(formulaDir.resolve("GetDisassembleOutputId.lua"), "function GetDisassembleOutputId(l, g) return 'Break_Test' end\n");
+    try (Database db = new Database(dbPath.toString(), SoloBalance.from(new Properties()))) {
+      exec(db, "CREATE TABLE game_character(id INTEGER PRIMARY KEY, level INT, gold INT)");
+      exec(db, "CREATE TABLE character_inventory_expansion(character_id INT, paid_expand_level INT)");
+      exec(db, "CREATE TABLE InventoryExtendLevelInfo(ExpandLevel INT, SlotSize INT, CashInventoryNumber INT, src_file TEXT)");
+      exec(db, "CREATE TABLE inventory_tab_map(code TEXT, tab_value INT, scope TEXT)");
+      exec(db, "CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT, InventoryTab TEXT, MaxStackCount INT, MaxPossessionLimit INT, Grade TEXT, EquipInfo_MaxDurability REAL, EquipInfo_EquipPart TEXT, ItemLevel TEXT, Disassemblable TEXT)");
+      exec(db, "CREATE TABLE character_inventory(id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INT, slot_key INT, slot_index INT, item_serial INT, item_serial_hi INT, item_id TEXT, item_row_id INT, grade TEXT, durability REAL, stack_count INT, equipped INT, tab INT, enhance_level INT DEFAULT 0, option_choice TEXT, expire_time TEXT)");
+      exec(db, "CREATE TABLE character_equipment(character_id INT, slot TEXT, instance_id INT)");
+      exec(db, "CREATE TABLE p3_worn(character_id INT, tab INT, slot INT, instance INT)");
+      exec(db, "CREATE TABLE equipment_instance_status(instance_id INT, kind TEXT, status_key TEXT, value REAL, source TEXT)");
+      exec(db, "CREATE TABLE solo_enhance_blessing(instance_id INT PRIMARY KEY, character_id INT, misses INT)");
+      exec(db, "CREATE TABLE character_item_enchants(id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INT, inventory_id INT, slot_index INT, enchant_id TEXT)");
+      exec(db, "CREATE TABLE p12_item_jewel_sockets(character_id INT, item_row_id INT, socket_count INT, PRIMARY KEY(character_id, item_row_id))");
+      exec(db, "CREATE TABLE ItemDisassemblyInfo(row_id INTEGER PRIMARY KEY, Id TEXT)");
+      exec(db, "CREATE TABLE DisassemblyOutput(row_id INTEGER PRIMARY KEY, _parent_row_id INT, _parent_table TEXT, _ordinal INT, ItemId TEXT, QuantityRange TEXT)");
+      exec(db, "INSERT INTO game_character VALUES(1, 40, 50000)");
+      exec(db, "INSERT INTO InventoryExtendLevelInfo VALUES(1, 32, 0, 'GeneralInfo_CN.xml')");
+      exec(db, "INSERT INTO inventory_tab_map VALUES('EQUIPMENT_TAB',0,'ROLE'),('CONSUME_TAB',1,'ROLE'),('MATERIAL_TAB',3,'ROLE')");
+      exec(db, "INSERT INTO ItemInfo VALUES"
+          + "(1,'Sword_Disasm','EQUIPMENT_TAB',1,0,'RARE',100.0,'MAIN_WEAPON','40','true'),"
+          + "(2,'Material_Ore','MATERIAL_TAB',99,0,'LOW',0.0,'','10','false'),"
+          + "(3,'Event_Bind_EnhanceStone','CONSUME_TAB',99,0,'MIDDLE',0.0,'','18','false')");
+      exec(db, "INSERT INTO ItemDisassemblyInfo VALUES(1,'Break_Test')");
+      exec(db, "INSERT INTO DisassemblyOutput VALUES(1,1,'ItemDisassemblyInfo',1,'Material_Ore','(2,2)')");
+      exec(db, "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level,expire_time) VALUES"
+          + "(101,1,0,0,9001,0,'Sword_Disasm',1,'RARE',100.0,1,0,0,0,'2020-01-01 00:00:00'),"
+          + "(102,1,1,1,9002,0,'Sword_Disasm',1,'RARE',100.0,1,0,1,0,NULL),"
+          + "(103,1,2,2,9003,0,'Sword_Disasm',1,'RARE',100.0,1,0,0,0,NULL),"
+          + "(104,1,3,3,9004,0,'Sword_Disasm',1,'RARE',100.0,1,0,0,0,NULL),"
+          + "(105,1,4,4,9005,0,'Sword_Disasm',1,'RARE',100.0,1,0,0,0,'2099-01-01 00:00:00')");
+      exec(db, "INSERT INTO p3_worn VALUES(1, 0, 1, 103)");
+      exec(db, "INSERT INTO character_item_enchants(character_id,inventory_id,slot_index,enchant_id) VALUES(1,104,0,'Enchant_Attack_Rare')");
+      exec(db, "INSERT INTO p12_item_jewel_sockets VALUES(1,104,2)");
+      var svc = new DisassembleService(db, new SalvageFormulas(res), new Random(1));
+      long goldBefore = queryLong(db, "SELECT gold FROM game_character WHERE id=1");
+      expectIllegalArg(() -> {
+        try { svc.execute(1L, List.of(new DisassembleService.Slot(0, 0))); }
+        catch (IllegalArgumentException ex) { throw ex; }
+        catch (Exception ex) { throw new AssertionError(ex); }
+      }, "expired equipment must be rejected by DisassembleService");
+      expectIllegalArg(() -> {
+        try { svc.execute(1L, List.of(new DisassembleService.Slot(1, 1))); }
+        catch (IllegalArgumentException ex) { throw ex; }
+        catch (Exception ex) { throw new AssertionError(ex); }
+      }, "cross-tab misplaced equipment must be rejected by DisassembleService");
+      expectIllegalArg(() -> {
+        try { svc.execute(1L, List.of(new DisassembleService.Slot(0, 2))); }
+        catch (IllegalArgumentException ex) { throw ex; }
+        catch (Exception ex) { throw new AssertionError(ex); }
+      }, "p3_worn referenced equipment must be rejected by DisassembleService");
+      check(queryLong(db, "SELECT gold FROM game_character WHERE id=1") == goldBefore
+          && queryLong(db, "SELECT count(*) FROM character_inventory WHERE id IN (101,102,103)") == 3,
+          "rejected disassemble calls must preserve gold and equipment");
+      svc.execute(1L, List.of(new DisassembleService.Slot(0, 3), new DisassembleService.Slot(0, 4)));
+      check(queryLong(db, "SELECT count(*) FROM character_inventory WHERE id IN (104,105)") == 0
+          && queryLong(db, "SELECT count(*) FROM character_item_enchants WHERE inventory_id=104") == 0
+          && queryLong(db, "SELECT count(*) FROM p12_item_jewel_sockets WHERE character_id=1 AND item_row_id=104") == 0
+          && queryLong(db, "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE item_id='Material_Ore'") == 4,
+          "normal and unexpired disassemble must grant outputs and delete enchant/jewel orphans");
+    } finally {
+      Files.deleteIfExists(dbPath);
+    }
+  }
+
+  private static void testCraftingExpiryAndOrphanCleanup(Path tempDir) throws Exception {
+    Path dbPath = tempDir.resolve("craft-expiry.db");
+    Path res = tempDir.resolve("craft-expiry-res");
+    Path dbDir = res.resolve("Common/Database");
+    Files.createDirectories(dbDir);
+    Files.writeString(dbDir.resolve("GeneralInfo_CN.xml"),
+        "<root><item><MaxCraftAndBuyCount value=\"10\"/></item></root>");
+    Files.writeString(dbDir.resolve("ShopInfoList.xml"),
+        "<root><list><item value=\"/Database/ShopExpiry.xml\"/></list></root>");
+    Files.writeString(dbDir.resolve("ShopExpiry.xml"),
+        "<root><list><item><Id type=\"wstring\" value=\"SHOP_EXPIRY\"/><CraftItems type=\"array\">"
+            + "<item><key type=\"int\" value=\"1\"/><value type=\"Apple::Sdb::ShopInfo::CraftItem\">"
+            + "<OutputItemId value=\"Event_Bind_EnhanceStone\"/><OutputItemStackCount value=\"1\"/>"
+            + "<RequiredGold value=\"100\"/><RequiredLevelRange value=\"(0, 100)\"/>"
+            + "<RequiredTierAttackPowerRange value=\"(0, 1000)\"/>"
+            + "<RequiredItems type=\"associative_array\"><item>"
+            + "<key value=\"Material_Ore\"/><value value=\"2\"/></item></RequiredItems>"
+            + "</value></item>"
+            + "<item><key type=\"int\" value=\"2\"/><value type=\"Apple::Sdb::ShopInfo::CraftItem\">"
+            + "<OutputItemId value=\"Event_Bind_EnhanceStone\"/><OutputItemStackCount value=\"1\"/>"
+            + "<RequiredGold value=\"100\"/><RequiredLevelRange value=\"(0, 100)\"/>"
+            + "<RequiredTierAttackPowerRange value=\"(0, 1000)\"/>"
+            + "<RequiredItems type=\"associative_array\"><item>"
+            + "<key value=\"Sword_CraftIn\"/><value value=\"1\"/></item></RequiredItems>"
+            + "</value></item></CraftItems></item></list></root>");
+    try (Database db = new Database(dbPath.toString())) {
+      exec(db, "CREATE TABLE game_character(id INTEGER PRIMARY KEY, level INT, gold INT)");
+      exec(db, "CREATE TABLE character_inventory_expansion(character_id INT, paid_expand_level INT)");
+      exec(db, "CREATE TABLE InventoryExtendLevelInfo(ExpandLevel INT, SlotSize INT, CashInventoryNumber INT, src_file TEXT)");
+      exec(db, "CREATE TABLE inventory_tab_map(code TEXT, tab_value INT, scope TEXT)");
+      exec(db, "CREATE TABLE FixedNpcInfo(Id TEXT, Shop_table TEXT, Shop_row_id INT)");
+      exec(db, "CREATE TABLE ShopInfo(row_id INT, Id TEXT, IsCanonical INT)");
+      exec(db, "CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT, InventoryTab TEXT, MaxStackCount INT, MaxPossessionLimit INT, Grade TEXT, EquipInfo_MaxDurability REAL)");
+      exec(db, "CREATE TABLE character_inventory(id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INT, slot_key INT, slot_index INT, item_serial INT, item_serial_hi INT, item_id TEXT, item_row_id INT, grade TEXT, durability REAL, stack_count INT, equipped INT, tab INT, enhance_level INT DEFAULT 0, option_choice TEXT, expire_time TEXT)");
+      exec(db, "CREATE TABLE equipment_instance_status(instance_id INT)");
+      exec(db, "CREATE TABLE solo_enhance_blessing(instance_id INT PRIMARY KEY, character_id INT, misses INT)");
+      exec(db, "CREATE TABLE character_item_enchants(id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INT, inventory_id INT, slot_index INT, enchant_id TEXT)");
+      exec(db, "CREATE TABLE p12_item_jewel_sockets(character_id INT, item_row_id INT, socket_count INT, PRIMARY KEY(character_id, item_row_id))");
+      exec(db, "INSERT INTO game_character VALUES(1, 40, 50000)");
+      exec(db, "INSERT INTO InventoryExtendLevelInfo VALUES(1, 32, 0, 'GeneralInfo_CN.xml')");
+      exec(db, "INSERT INTO inventory_tab_map VALUES('EQUIPMENT_TAB',0,'ROLE'),('CONSUME_TAB',1,'ROLE'),('MATERIAL_TAB',3,'ROLE')");
+      exec(db, "INSERT INTO FixedNpcInfo VALUES('NPC_Smith','ShopInfo',1)");
+      exec(db, "INSERT INTO ShopInfo VALUES(1,'SHOP_EXPIRY',1)");
+      exec(db, "INSERT INTO ItemInfo VALUES"
+          + "(1,'Sword_CraftIn','EQUIPMENT_TAB',1,0,'RARE',100.0),"
+          + "(2,'Material_Ore','MATERIAL_TAB',99,0,'LOW',0.0),"
+          + "(3,'Event_Bind_EnhanceStone','CONSUME_TAB',99,0,'MIDDLE',0.0)");
+      exec(db, "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab,expire_time) VALUES"
+          + "(201,1,0,0,9101,0,'Material_Ore',2,'LOW',0.0,5,0,3,'2020-01-01 00:00:00'),"
+          + "(202,1,0,0,9102,0,'Sword_CraftIn',1,'RARE',100.0,1,0,0,NULL)");
+      exec(db, "INSERT INTO character_item_enchants(character_id,inventory_id,slot_index,enchant_id) VALUES(1,202,0,'Enchant_Attack_Rare')");
+      exec(db, "INSERT INTO p12_item_jewel_sockets VALUES(1,202,1)");
+      CraftingService crafting = new CraftingService(db, res);
+      long goldBefore = queryLong(db, "SELECT gold FROM game_character WHERE id=1");
+      expectIllegalArg(() -> {
+        try { crafting.craft(1, "NPC_Smith", 1, 1, 0.0); }
+        catch (IllegalArgumentException ex) { throw ex; }
+        catch (Exception ex) { throw new AssertionError(ex); }
+      }, "expired crafting material must be rejected");
+      check(queryLong(db, "SELECT gold FROM game_character WHERE id=1") == goldBefore
+          && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=201") == 5,
+          "expired material craft rejection must roll back gold and stack");
+      exec(db, "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab,expire_time) VALUES"
+          + "(203,1,1,1,9103,0,'Material_Ore',2,'LOW',0.0,2,0,3,'2099-01-01 00:00:00')");
+      crafting.craft(1, "NPC_Smith", 1, 1, 0.0);
+      check(queryLong(db, "SELECT count(*) FROM character_inventory WHERE id=203") == 0
+          && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=201") == 5,
+          "craft must consume unexpired material and leave expired stack untouched");
+      crafting.craft(1, "NPC_Smith", 2, 1, 0.0);
+      check(queryLong(db, "SELECT count(*) FROM character_inventory WHERE id=202") == 0
+          && queryLong(db, "SELECT count(*) FROM character_item_enchants WHERE inventory_id=202") == 0
+          && queryLong(db, "SELECT count(*) FROM p12_item_jewel_sockets WHERE character_id=1 AND item_row_id=202") == 0,
+          "craft consuming equipment must delete enchant and jewel socket orphans");
+    } finally {
+      Files.deleteIfExists(dbPath);
+    }
+  }
+
+  private static void testRepairCatalystAndIdentifyMaterialExpiry(Path tempDir) throws Exception {
+    Path dbPath = tempDir.resolve("reforge-expiry.db");
+    Path res = writeReforgeFixtureResources(tempDir);
+    Files.writeString(res.resolve("Common/Database/Item/IdentifyUnsealCostInfo.xml"),
+        "<root><item><IdentifyCost type=\"array\"><item><CostType value=\"IDENTIFY\"/>"
+            + "<Grade value=\"RARE\"/><LevelRange value=\"(1, 100)\"/><Gold value=\"100\"/>"
+            + "<Materials type=\"associative_array\"><item><key value=\"Material_Ore\"/><value value=\"1\"/></item></Materials>"
+            + "</item></IdentifyCost></item></root>");
+    try (Database db = new Database(dbPath.toString())) {
+      exec(db, "CREATE TABLE game_character(id INTEGER PRIMARY KEY, gold INT)");
+      exec(db, "CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT, InventoryTab TEXT, "
+          + "EquipInfo_EquipPart TEXT, ItemLevel TEXT, EquipInfo_MaxDurability REAL, "
+          + "EquipInfo_Identified TEXT, EquipInfo_Status_key TEXT, EquipInfo_Status_value TEXT, "
+          + "EquipInfo_SpecificIdentifyTableId TEXT, UsableInfo_UseEffect TEXT, "
+          + "UsableInfo_Params_key TEXT, UsableInfo_Params_value TEXT, "
+          + "UsableInfo_TargetLimitGrade TEXT, UsableInfo_TargetLimitItemLevel TEXT, UsableInfo_LimitLevel TEXT)");
+      exec(db, "CREATE TABLE character_inventory(id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INT, "
+          + "slot_key INT, slot_index INT, item_serial INT, item_serial_hi INT, item_id TEXT, "
+          + "item_row_id INT, grade TEXT, durability REAL, stack_count INT, equipped INT, tab INT, option_choice TEXT, expire_time TEXT)");
+      exec(db, "CREATE TABLE character_equipment(character_id INT, slot TEXT, instance_id INT)");
+      exec(db, "CREATE TABLE item_detail(equip_id INT, attack_power REAL)");
+      exec(db, "CREATE TABLE equipment_instance_status(instance_id INT, kind TEXT, status_key TEXT, value REAL, source TEXT)");
+      exec(db, "CREATE TABLE equipment_level_status(level INT, status_key TEXT, factor REAL)");
+      exec(db, "INSERT INTO equipment_level_status VALUES(40,'AttackPower',1.0),(40,'Critical',1.0)");
+      exec(db, "INSERT INTO game_character VALUES(1, 50000)");
+      exec(db, "INSERT INTO ItemInfo VALUES"
+          + "(1,'Sword_Reforge','EQUIPMENT_TAB','MAIN_WEAPON','40',100.0,'true',NULL,NULL,'','','','','','',''),"
+          + "(2,'Catalyst_Reforge','CONSUME_TAB','','40',0.0,'',NULL,NULL,'','REIDENTIFY_ALL_GOOD','TargetItemType','ALL','(0,0)','(0,0)','(0,0)'),"
+          + "(3,'Sword_Unid','EQUIPMENT_TAB','MAIN_WEAPON','40',100.0,'false',NULL,NULL,'','','','','','',''),"
+          + "(4,'Material_Ore','MATERIAL_TAB','','10',0.0,'',NULL,NULL,'','','','','','','')");
+      exec(db, "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+          + "item_id,item_row_id,grade,durability,stack_count,equipped,tab,option_choice,expire_time) VALUES"
+          + "(10,1,0,0,6101,1,'Sword_Reforge',1,'RARE',100.0,1,0,0,'p3:SDB-identify',NULL),"
+          + "(11,1,1,1,6102,1,'Sword_Unid',3,'RARE',100.0,1,0,0,NULL,NULL),"
+          + "(20,1,0,0,7101,1,'Catalyst_Reforge',2,'RARE',0.0,2,0,1,NULL,'2020-01-01 00:00:00'),"
+          + "(21,1,1,1,7102,1,'Catalyst_Reforge',2,'RARE',0.0,2,0,1,NULL,'2099-01-01 00:00:00'),"
+          + "(30,1,0,0,7103,1,'Material_Ore',4,'LOW',0.0,3,0,3,NULL,'2020-01-01 00:00:00')");
+      exec(db, "INSERT INTO equipment_instance_status VALUES(10,'STATUS','AttackPower',15.0,'p3:SDB-identify')");
+      var service = new RepairAndOptionService(db, res);
+      String statsBefore = queryEquipmentStatusSnapshot(db, 10L);
+      expectIllegalArg(() -> {
+        try { service.identify(1L, 10L, 20L, 101L); }
+        catch (IllegalArgumentException ex) { throw ex; }
+        catch (Exception ex) { throw new AssertionError(ex); }
+      }, "expired reforge catalyst must be rejected");
+      check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=20") == 2
+          && statsBefore.equals(queryEquipmentStatusSnapshot(db, 10L)),
+          "expired catalyst rejection must preserve stack and options");
+      service.identify(1L, 10L, 21L, 102L);
+      check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=21") == 1,
+          "unexpired reforge catalyst must succeed");
+      expectIllegalArg(() -> {
+        try { service.identifyBag(1L, 0, 1, 103L); }
+        catch (IllegalArgumentException ex) { throw ex; }
+        catch (Exception ex) { throw new AssertionError(ex); }
+      }, "expired identify material must be rejected");
+      check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=30") == 3,
+          "expired identify material rejection must preserve stack");
+      exec(db, "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+          + "item_id,item_row_id,grade,durability,stack_count,equipped,tab,option_choice,expire_time) VALUES"
+          + "(31,1,1,1,7104,1,'Material_Ore',4,'LOW',0.0,1,0,3,NULL,'2099-01-01 00:00:00')");
+      service.identifyBag(1L, 0, 1, 104L);
+      check(queryLong(db, "SELECT count(*) FROM character_inventory WHERE id=31") == 0
+          && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=30") == 3,
+          "unexpired identify material must be consumed while expired stack stays untouched");
+    } finally {
+      Files.deleteIfExists(dbPath);
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path tempDir = Files.createTempDirectory("phase-d-reg-");
     if (runStorageCase(args, tempDir)) {
@@ -1030,6 +1332,8 @@ public final class PhaseDProgressionRegression {
       testTitleGroupSnapshot(db);
       testRewardsAndBattlePass(db);
       testReforgeCatalystJournal(tempDir);
+      testProgressionExpiryAndDisassembleHardening(tempDir);
+      org.jfzr.feature.ProgressionReaderRegression.verifyImprintingExpiryGuards(tempDir);
       org.jfzr.feature.ProgressionReaderRegression.walletFailureAndRetry(db);
       System.out.println("ALL PHASE D1 REGRESSION CHECKS PASSED");
     } finally {
