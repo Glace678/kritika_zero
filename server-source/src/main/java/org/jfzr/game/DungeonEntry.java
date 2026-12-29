@@ -6,6 +6,7 @@
 package org.jfzr.game;
 
 import java.sql.Connection;
+import java.sql.SQLException;
 import java.util.function.Consumer;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.StageLicenseDao;
@@ -63,6 +64,11 @@ public final class DungeonEntry {
     if (pose == null && !hasEntry(gameContext, stage.id(), inputResult.difficulty())) {
       return reject(gameContext, clientSession, character, 15,
           "no frame binding and content not synthesizable");
+    }
+    if (!org.jfzr.combat.ChaosTower.ID.equals(stage.id())
+        && hasRandomSectors(gameContext, stage.id())) {
+      return reject(gameContext, clientSession, character, StageLicenseCodec.BLOCK_STAGE,
+          "random-sector stage requires persisted route plan");
     }
     logAuthorization(character, inputResult, stage, difficulty);
     return deliver(gameContext, clientSession, inputResult, accepted, character, stage, difficulty, pose);
@@ -201,6 +207,24 @@ public final class DungeonEntry {
           request.gateName(),
           request.restart()
         });
+  }
+
+  public static boolean hasRandomSectors(GameContext gameContext, String stage) {
+    StageEntryIndex index = gameContext.stageEntryIndex();
+    if (index != null) {
+      return index.lookup(stage).randomSectors();
+    }
+    String sql = "SELECT RandomSector_Enable FROM StageInfo WHERE Id=? ORDER BY row_id LIMIT 1";
+    try (Connection connection = gameContext.database().open();
+        var select = connection.prepareStatement(sql)) {
+      select.setString(1, stage);
+      try (var rows = select.executeQuery()) {
+        return rows.next() && Boolean.parseBoolean(rows.getString(1));
+      }
+    } catch (SQLException failure) {
+      log.warn("[dungeon-entry] random-sector check failed for {}: {}", stage, failure.getMessage());
+      return true;
+    }
   }
 
   private static boolean hasEntry(GameContext gameContext, String stage, int difficulty) {

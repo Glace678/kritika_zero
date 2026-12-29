@@ -298,12 +298,13 @@ final class StageLifecycleRouter {
             : null;
     if (currentCharacter == null) {
       log.warn("[Game]   进关失败：session 无有效角色（characterId={}）", clientSession.characterId());
+      return;
     }
 
     GameHandler.EntryRoute entryRoute = RoleSelection.resolveEntryRoute(game, currentCharacter);
     String currentStage = entryRoute.stage();
     String currentSector = entryRoute.sector();
-    if (entryRoute.village() && currentCharacter != null) {
+    if (entryRoute.village()) {
       try {
         boolean currentState = game.ctx.tutorials().state(currentCharacter.id()).tutorialDone();
         boolean completeTutorial =
