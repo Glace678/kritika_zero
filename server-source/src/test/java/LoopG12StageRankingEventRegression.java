@@ -15,9 +15,11 @@ import java.util.List;
 import java.util.Map;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.feature.P12CombatReports;
 import org.jfzr.feature.P12CombatStageService;
 import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.feature.StageEventLimitStore;
+import org.jfzr.feature.StageG12LifecycleBridge;
 import org.jfzr.feature.StageLobbyStateStore;
 import org.jfzr.feature.StageRankingStore;
 import org.jfzr.protocol.P12BinaryWireCodec;
@@ -352,6 +354,135 @@ public final class LoopG12StageRankingEventRegression {
     check(P12CombatStageService.peakVillageDps(dao, 501) == 95000L, "higher village DPS updates peak");
   }
 
+  private static void verifyLifecycleBridgeEndToEnd() throws Exception {
+    Path dir = Files.createTempDirectory("jfzr-loop-g12-bridge-");
+    Path dbPath = dir.resolve("g12-bridge.db");
+    Database bridgeDb = new Database(dbPath.toString());
+    try {
+      try (Connection conn = bridgeDb.open(); Statement st = conn.createStatement()) {
+        st.execute(
+            "CREATE TABLE IF NOT EXISTS game_character ("
+                + "id INTEGER PRIMARY KEY, account_id INTEGER, name TEXT, class_id INTEGER, level INTEGER)");
+        st.execute(
+            "INSERT INTO game_character VALUES "
+                + "(701, 9701, 'SyncAlpha', 2, 70), "
+                + "(702, 9702, 'SyncBeta', 4, 65), "
+                + "(703, 9703, 'LowbieEvt', 1, 20)");
+        st.execute(
+            "CREATE TABLE IF NOT EXISTS stage_clear_commit("
+                + "character_id INTEGER NOT NULL, run_id TEXT NOT NULL, stage_id TEXT NOT NULL, "
+                + "difficulty TEXT NOT NULL, clear_time_sec REAL NOT NULL, clear_exp INTEGER NOT NULL, "
+                + "clear_gold INTEGER NOT NULL, body_hash TEXT NOT NULL, "
+                + "committed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, "
+                + "PRIMARY KEY(character_id, run_id))");
+        st.execute(
+            "INSERT INTO stage_clear_commit "
+                + "(character_id, run_id, stage_id, difficulty, clear_time_sec, clear_exp, clear_gold, body_hash) VALUES "
+                + "(701, 'run-a1', 'Arena_Stage01', 'INFINITE_5', 24.5, 4000, 3000, 'h1'), "
+                + "(702, 'run-a2', 'Arena_Stage01', 'MASTER', 31.0, 2000, 1500, 'h2'), "
+                + "(701, 'run-mw1', 'MonsterWave_Stage01', 'INFINITE_8', 48.0, 6000, 5000, 'h3'), "
+                + "(702, 'run-mw2', 'MonsterWave_Stage01', 'INFINITE_8', 42.0, 6000, 5000, 'h4')");
+      }
+
+      Session alpha = makeSession(701, 9701L, 7010, "SyncAlpha");
+      Session beta = makeSession(702, 9702L, 7020, "SyncBeta");
+      Session lowbie = makeSession(703, 9703L, 7030, "LowbieEvt");
+
+      // Multi-character arena & monster wave sync via packet queries only (no direct Store write calls)
+      Map<String, Object> alphaArenaRank =
+          dispatchAndDecode(bridgeDb, alpha, P12CombatStageService.OP_REQUEST_ARENA_RANK, new byte[0]);
+      check(asLong(alphaArenaRank, "RankNumber") == 1L && asLong(alphaArenaRank, "TotalRankCount") == 2L
+          && asLong(alphaArenaRank, "ClearSectorCount") == 5L,
+          "bridge arena rank synced for SyncAlpha rank=1");
+      Map<String, Object> betaArenaRank =
+          dispatchAndDecode(bridgeDb, beta, P12CombatStageService.OP_REQUEST_ARENA_RANK, new byte[0]);
+      check(asLong(betaArenaRank, "RankNumber") == 2L && asLong(betaArenaRank, "ClearSectorCount") == 3L,
+          "bridge arena rank synced for SyncBeta rank=2");
+
+      Map<String, Object> alphaArenaInfo =
+          dispatchAndDecode(bridgeDb, alpha, P12CombatStageService.OP_REQUEST_ARENA_INFO, new byte[0]);
+      check(asLong(alphaArenaInfo, "ClearFloorNumber") == 5L && asLong(alphaArenaInfo, "LastSectorClearTime") == 24L,
+          "bridge arena info reflects synced clear floor and time");
+
+      Map<String, Object> alphaClearCnt1 =
+          dispatchAndDecode(bridgeDb, alpha, P12CombatStageService.OP_REQUEST_ARENA_CLEAR_COUNT, new byte[0]);
+      Map<String, Object> alphaClearCnt2 =
+          dispatchAndDecode(bridgeDb, alpha, P12CombatStageService.OP_REQUEST_ARENA_CLEAR_COUNT, new byte[0]);
+      check(asLong(alphaClearCnt1, "ClearCount") == 1L && asLong(alphaClearCnt2, "ClearCount") == 1L,
+          "bridge arena_clear_count increments once and repeated query does not double count");
+
+      Map<String, Object> alphaWaveRank =
+          dispatchAndDecode(bridgeDb, alpha, P12CombatStageService.OP_MONSTER_WAVE_RANK, new byte[0]);
+      check(asLong(alphaWaveRank, "RankNumber") == 2L && asLong(alphaWaveRank, "TotalRankCount") == 2L,
+          "bridge monster wave rank synced with faster SyncBeta ahead");
+      Map<String, Object> betaWaveSearch = dispatchAndDecode(
+          bridgeDb, alpha, P12CombatStageService.OP_SEARCH_MONSTER_WAVE_RANK, RoleListBuilder.wstr("SyncBeta"));
+      check(asLong(betaWaveSearch, "RankNumber") == 1L && "SyncBeta".equals(betaWaveSearch.get("PlayerId")),
+          "bridge monster wave search finds SyncBeta at rank 1");
+
+      // Graded reward unlocked by synced clear, then duplicate blocked
+      Map<String, Object> gradedClaim = dispatchAndDecode(
+          bridgeDb, alpha, P12CombatStageService.OP_REQUEST_GRADED_REWARD, new PacketWriter().u32(5).toByteArray());
+      check(asLong(gradedClaim, "ClearedSectorCount") == 5L && asInt(gradedClaim, "MvpPlayerClass") == 2,
+          "bridge graded reward tier 5 unlocked from stage_clear_commit");
+      Map<String, Object> gradedDup = dispatchAndDecode(
+          bridgeDb, alpha, P12CombatStageService.OP_REQUEST_GRADED_REWARD, new PacketWriter().u32(5).toByteArray());
+      check(asLong(gradedDup, "ClearedSectorCount") == 0L, "bridge graded reward duplicate rejected");
+
+      // Watchable room auto-registration on OP_RENEW_SECTOR and auto-close on OP_STAGE_FAIL & town return
+      alpha.currentStage("Ep03Stage02");
+      alpha.combatSector("Sector02");
+      alpha.dungeonDifficulty(4);
+      long hostRoom = StageG12LifecycleBridge.resolveWatchableRoomNumber(alpha, 701);
+      byte[] watchBody = new PacketWriter().u32((int) hostRoom).toByteArray();
+      check(P12CombatReports.handle(bridgeDb, alpha, new Packet(P12CombatReports.OP_RENEW_SECTOR, new byte[0]), null, null),
+          "OP_RENEW_SECTOR handled with db");
+      Map<String, Object> watchOpen =
+          dispatchAndDecode(bridgeDb, beta, P12CombatStageService.OP_WATCH_STAGE, watchBody);
+      check(asLong(watchOpen, "RoomNumber") == hostRoom && "Sector02".equals(watchOpen.get("SectorId"))
+          && asInt(watchOpen, "Difficulty") == 4,
+          "spectator joins auto-registered watchable room");
+      check(P12CombatReports.handle(bridgeDb, alpha, new Packet(P12CombatReports.OP_STAGE_FAIL, new byte[0]), null, null),
+          "OP_STAGE_FAIL handled with db");
+      Map<String, Object> watchAfterFail =
+          dispatchAndDecode(bridgeDb, beta, P12CombatStageService.OP_WATCH_STAGE, watchBody);
+      check(asLong(watchAfterFail, "RoomNumber") == 0L, "OP_STAGE_FAIL closes watchable room");
+
+      // Re-register and verify OP_JOIN_TEST_VILLAGE closes watchable room too
+      P12CombatReports.handle(bridgeDb, alpha, new Packet(P12CombatReports.OP_RENEW_SECTOR, new byte[0]), null, null);
+      Map<String, Object> watchReopened =
+          dispatchAndDecode(bridgeDb, beta, P12CombatStageService.OP_WATCH_STAGE, watchBody);
+      check(asLong(watchReopened, "RoomNumber") == hostRoom, "watchable room reopened on next sector renew");
+      dispatchAndDecode(bridgeDb, alpha, P12CombatStageService.OP_JOIN_TEST_VILLAGE, RoleListBuilder.wstr("Ep01Village01"));
+      Map<String, Object> watchAfterTown =
+          dispatchAndDecode(bridgeDb, beta, P12CombatStageService.OP_WATCH_STAGE, watchBody);
+      check(asLong(watchAfterTown, "RoomNumber") == 0L, "return to village closes watchable room");
+
+      // Default event stage rules auto-loaded without manual configureStageLimitRule:
+      // Event_ChaosTrial has dailyLimit=1, weeklyLimit=3, minLevel=60
+      byte[] chaosTrialBody = RoleListBuilder.wstr("Event_ChaosTrial");
+      Map<String, Object> lowbieChaos =
+          dispatchAndDecode(bridgeDb, lowbie, P12CombatStageService.OP_START_EVENT_STAGE, chaosTrialBody);
+      check(Boolean.FALSE.equals(lowbieChaos.get("IsValidationPass")),
+          "default event rule rejects under-level character for Event_ChaosTrial");
+      Map<String, Object> alphaChaos1 =
+          dispatchAndDecode(bridgeDb, alpha, P12CombatStageService.OP_START_EVENT_STAGE, chaosTrialBody);
+      Map<String, Object> alphaChaos2 =
+          dispatchAndDecode(bridgeDb, alpha, P12CombatStageService.OP_START_EVENT_STAGE, chaosTrialBody);
+      check(Boolean.TRUE.equals(alphaChaos1.get("IsValidationPass"))
+          && Boolean.FALSE.equals(alphaChaos2.get("IsValidationPass")),
+          "default event rule enforces dailyLimit=1 for Event_ChaosTrial");
+    } finally {
+      P12CombatReports.clearState(makeSession(701, 9701L, 7010, "SyncAlpha"));
+      P12WaveRouter.shutdownBatchEngine(bridgeDb);
+      bridgeDb.close();
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(Path.of(dbPath + "-wal"));
+      Files.deleteIfExists(Path.of(dbPath + "-shm"));
+      Files.deleteIfExists(dir);
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path dir = Files.createTempDirectory("jfzr-loop-g12-");
     Path dbPath = dir.resolve("g12.db");
@@ -362,6 +493,7 @@ public final class LoopG12StageRankingEventRegression {
       verifyGradedRewardPrerequisiteAndIdempotency(db, dao);
       verifyAccountLimitsEventAdmissionAndHuntingEnd(db, dao);
       verifyLobbySpectateCombatChaosDiceAndDps(db, dao);
+      verifyLifecycleBridgeEndToEnd();
       System.out.println("{\"loopG12Assertions\":" + assertions + ",\"status\":\"PASS\"}");
     } finally {
       P12WaveRouter.shutdownBatchEngine(db);

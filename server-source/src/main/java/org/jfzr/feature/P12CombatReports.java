@@ -235,7 +235,7 @@ public final class P12CombatReports {
     if (handleActionUplink(db, opcode, body, session, state)) {
       return true;
     }
-    if (handleStageUplink(opcode, session, state, buffs, nowMs)) {
+    if (handleStageUplink(db, opcode, session, state, buffs, nowMs)) {
       return true;
     }
     if (handleBuffUplink(opcode, body, state, buffs, nowMs)) {
@@ -269,7 +269,12 @@ public final class P12CombatReports {
   }
 
   private static boolean handleStageUplink(
-      int opcode, Session session, ActorReportState state, BuffTickScheduler buffs, long nowMs) {
+      Database db,
+      int opcode,
+      Session session,
+      ActorReportState state,
+      BuffTickScheduler buffs,
+      long nowMs) {
     switch (opcode) {
       case OP_LOCAL_DEAD -> {
         state.dead = true;
@@ -281,8 +286,16 @@ public final class P12CombatReports {
         state.sectorRenewals++;
         state.activeProjectiles.clear();
         buffs.activeFloors(Long.MAX_VALUE);
+        if (db != null) {
+          StageG12LifecycleBridge.onSectorRenewed(db, session, state.sectorRenewals);
+        }
       }
-      case OP_STAGE_FAIL -> state.stageFailed = true;
+      case OP_STAGE_FAIL -> {
+        state.stageFailed = true;
+        if (db != null) {
+          StageG12LifecycleBridge.onStageEnded(db, session);
+        }
+      }
       case OP_UPDATE_DPS -> state.dpsUpdates++;
       case OP_STOP_POPUP_SCORE -> state.popupScoreActive = false;
       case OP_SWITCH_POPUP -> state.popupSwitchOn = true;
