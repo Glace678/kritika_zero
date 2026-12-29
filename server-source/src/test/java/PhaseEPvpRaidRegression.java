@@ -27,6 +27,10 @@ public final class PhaseEPvpRaidRegression {
   private PhaseEPvpRaidRegression() {}
 
   public static void main(String[] args) throws Exception {
+    if (args.length == 2 && args[0].equals("--ordinary-expedition-write")) {
+      expeditionWriteRegression(args[1]);
+      return;
+    }
     Path dir = Files.createTempDirectory("phase-e1-test-");
     Path dbPath = dir.resolve("phase_e1.db");
     try (Database db = new Database(dbPath.toString())) {
@@ -202,6 +206,178 @@ public final class PhaseEPvpRaidRegression {
         + GuildExpeditionService.walletDiamonds(dao, 403);
     check(wSum == 101L, "wallet conservation 101");
     expectReject(() -> GuildExpeditionService.settleAndDistributeDiamonds(dao, run, 101L), "double exped settle");
+  }
+
+  private static void expeditionWriteRegression(String mode) throws Exception {
+    Path dir = Files.createTempDirectory("ordinary-expedition-receipts-");
+    Path file = dir.resolve("practice.db");
+    try {
+      long run;
+      try (Database db = new Database(file.toString())) {
+        run = expeditionWriteCase(db, mode);
+      }
+      try (Database reopened = new Database(file.toString())) {
+        verifyExpeditionRows(new P12WaveStateDao(reopened), run, mode);
+      }
+      System.out.println("PASS ordinary expedition " + mode + " exact rollback and normal retry");
+    } finally {
+      Files.deleteIfExists(file);
+      Files.deleteIfExists(dir);
+    }
+  }
+
+  private static long expeditionWriteCase(Database db, String mode) throws Exception {
+    var dao = new P12WaveStateDao(db);
+    try (var connection = db.open(); var sql = connection.createStatement()) {
+      GuildExpeditionService.ensureSchema(connection);
+      sql.execute("CREATE TABLE game_character(id INTEGER PRIMARY KEY, gold INTEGER, dia INTEGER)");
+      sql.execute("INSERT INTO game_character VALUES(401,100,10),(402,200,20)");
+    }
+    long run = seedExpedition(dao, mode);
+    if (!mode.endsWith("-normal")) {
+      requireOrdinaryExpeditionRollback(dao, run, mode);
+    }
+    finishExpedition(dao, run, mode);
+    verifyExpeditionRows(dao, run, mode);
+    return run;
+  }
+
+  private static void requireOrdinaryExpeditionRollback(P12WaveStateDao dao, long run, String mode)
+      throws Exception {
+    Database db = dao.database();
+    List<String> before = expeditionRows(db);
+    withExpeditionSql(db, expeditionTrigger(mode));
+    try {
+      finishExpedition(dao, run, mode);
+      throw new AssertionError("ordinary expedition write did not reject " + mode);
+    } catch (IllegalStateException rejected) {
+      check(rejected.getCause() instanceof java.sql.SQLException, "ordinary SQL rollback");
+    }
+    check(before.equals(expeditionRows(db)), "ordinary expedition rollback " + mode);
+    withExpeditionSql(db, "DROP TRIGGER ordinary_fault");
+  }
+
+  private static long seedExpedition(P12WaveStateDao dao, String mode) {
+    if (mode.startsWith("start")) {
+      return 0L;
+    }
+    long run = GuildExpeditionService.startExpedition(dao, 1, "PracticeGuild", 777, 1000L);
+    long first = mode.startsWith("damage") ? 200L : 400L;
+    check(GuildExpeditionService.recordBossDamage(dao, run, 401, "P1", first) == 1000L - first, "seed damage");
+    if (!mode.startsWith("damage")) {
+      check(GuildExpeditionService.recordBossDamage(dao, run, 402, "P2", 600L) == 0L, "seed defeated");
+    }
+    return run;
+  }
+
+  private static void finishExpedition(P12WaveStateDao dao, long run, String mode) {
+    if (mode.startsWith("start")) {
+      GuildExpeditionService.startExpedition(dao, 1, "PracticeGuild", 777, 1000L);
+    } else if (mode.startsWith("damage")) {
+      GuildExpeditionService.recordBossDamage(dao, run, 402, "P2", 300L);
+    } else {
+      GuildExpeditionService.settleAndDistributeDiamonds(dao, run, 101L);
+    }
+  }
+
+  private static void verifyExpeditionRows(P12WaveStateDao dao, long run, String mode) throws Exception {
+    Database db = dao.database();
+    if (mode.startsWith("start")) {
+      check(expeditionScalar(db, "SELECT count(*) FROM guild_expedition_run WHERE guild_name='PracticeGuild'"
+          + " AND boss_remaining_hp=1000 AND state='ACTIVE'") == 1L, "exactly one created run");
+      return;
+    }
+    if (mode.startsWith("damage")) {
+      check(expeditionScalar(db, "SELECT boss_remaining_hp FROM guild_expedition_run") == 500L, "exact HP");
+      check(expeditionScalar(db, "SELECT sum(damage_dealt) FROM guild_expedition_contrib") == 500L, "exact damage");
+      check(expeditionScalar(db, "SELECT sum(clear_points) FROM guild_expedition_contrib") == 5L, "exact points");
+      return;
+    }
+    check(GuildExpeditionService.walletDiamonds(dao, 401) == 40L, "first share");
+    check(GuildExpeditionService.walletDiamonds(dao, 402) == 61L, "second share");
+    check(expeditionScalar(db, "SELECT sum(diamonds_awarded) FROM guild_expedition_contrib") == 101L, "conservation");
+    check(expeditionScalar(db, "SELECT sum(dia) FROM game_character") == 131L, "character wallet conservation");
+    check(expeditionScalar(db, "SELECT sum(gold) FROM game_character") == 300L, "unchanged gold");
+    check(expeditionScalar(db, "SELECT count(*) FROM guild_expedition_run WHERE settled=1 AND diamond_pool=101"
+        + " AND state='CLEARED'") == 1L, "settled run");
+    expectReject(() -> GuildExpeditionService.settleAndDistributeDiamonds(dao, run, 101L), "ordinary repeat");
+    check(expeditionScalar(db, "SELECT sum(dia) FROM game_character") == 131L, "no repeat credit");
+  }
+
+  private static String expeditionTrigger(String mode) {
+    String action = switch (mode) {
+      case "start-ignore" -> "BEFORE INSERT ON guild_expedition_run BEGIN SELECT RAISE(IGNORE); END";
+      case "start-rewrite" -> "AFTER INSERT ON guild_expedition_run BEGIN UPDATE guild_expedition_run"
+          + " SET guild_name='changed' WHERE run_id=NEW.run_id; END";
+      case "damage-contrib-ignore" -> "BEFORE INSERT ON guild_expedition_contrib"
+          + " WHEN NEW.character_id=402 BEGIN SELECT RAISE(IGNORE); END";
+      case "damage-contrib-rewrite" -> "AFTER INSERT ON guild_expedition_contrib WHEN NEW.character_id=402"
+          + " BEGIN UPDATE guild_expedition_contrib SET damage_dealt=NEW.damage_dealt+1"
+          + " WHERE run_id=NEW.run_id AND character_id=NEW.character_id; END";
+      case "damage-run-ignore" -> "BEFORE UPDATE OF boss_remaining_hp ON guild_expedition_run"
+          + " BEGIN SELECT RAISE(IGNORE); END";
+      case "damage-run-rewrite" -> "AFTER UPDATE OF boss_remaining_hp ON guild_expedition_run"
+          + " BEGIN UPDATE guild_expedition_run SET boss_remaining_hp=NEW.boss_remaining_hp+1"
+          + " WHERE run_id=NEW.run_id; END";
+      case "settle-member-ignore" -> "BEFORE UPDATE OF diamonds_awarded ON guild_expedition_contrib"
+          + " WHEN NEW.character_id=402 BEGIN SELECT RAISE(IGNORE); END";
+      case "settle-member-rewrite" -> "AFTER UPDATE OF diamonds_awarded ON guild_expedition_contrib"
+          + " WHEN NEW.character_id=402 BEGIN UPDATE guild_expedition_contrib SET diamonds_awarded=NEW.diamonds_awarded+1"
+          + " WHERE run_id=NEW.run_id AND character_id=NEW.character_id; END";
+      case "settle-wallet-ignore" -> "BEFORE INSERT ON guild_expedition_wallet WHEN NEW.character_id=402"
+          + " BEGIN SELECT RAISE(IGNORE); END";
+      case "settle-wallet-rewrite" -> "AFTER INSERT ON guild_expedition_wallet WHEN NEW.character_id=402"
+          + " BEGIN UPDATE guild_expedition_wallet SET diamonds=NEW.diamonds+1 WHERE character_id=402; END";
+      case "settle-player-ignore" -> "BEFORE UPDATE OF dia ON game_character WHEN NEW.id=402"
+          + " BEGIN SELECT RAISE(IGNORE); END";
+      case "settle-player-rewrite" -> "AFTER UPDATE OF dia ON game_character WHEN NEW.id=402"
+          + " BEGIN UPDATE game_character SET dia=NEW.dia+1 WHERE id=402; END";
+      case "settle-run-ignore" -> "BEFORE UPDATE OF settled ON guild_expedition_run BEGIN SELECT RAISE(IGNORE); END";
+      case "settle-run-rewrite" -> "AFTER UPDATE OF settled ON guild_expedition_run"
+          + " BEGIN UPDATE guild_expedition_run SET diamond_pool=NEW.diamond_pool+1 WHERE run_id=NEW.run_id; END";
+      default -> throw new IllegalArgumentException("unknown ordinary expedition mode " + mode);
+    };
+    return "CREATE TRIGGER ordinary_fault " + action;
+  }
+
+  private static void withExpeditionSql(Database db, String text) throws Exception {
+    try (var connection = db.open(); var statement = connection.createStatement()) {
+      statement.execute(text);
+    }
+  }
+
+  private static long expeditionScalar(Database db, String text) throws Exception {
+    try (var connection = db.open();
+        var statement = connection.createStatement();
+        var row = statement.executeQuery(text)) {
+      check(row.next(), text);
+      return row.getLong(1);
+    }
+  }
+
+  private static List<String> expeditionRows(Database db) throws Exception {
+    var result = new ArrayList<String>();
+    try (var connection = db.open(); var statement = connection.createStatement()) {
+      for (String table : List.of("guild_expedition_run", "guild_expedition_contrib",
+          "guild_expedition_wallet", "game_character")) {
+        collectExpeditionTable(statement, table, result);
+      }
+    }
+    return List.copyOf(result);
+  }
+
+  private static void collectExpeditionTable(Statement statement, String table, List<String> result)
+      throws Exception {
+    try (var rows = statement.executeQuery("SELECT * FROM " + table + " ORDER BY 1")) {
+      result.add(table);
+      while (rows.next()) {
+        StringBuilder line = new StringBuilder();
+        for (int col = 1; col <= rows.getMetaData().getColumnCount(); ++col) {
+          line.append(rows.getString(col)).append('|');
+        }
+        result.add(line.toString());
+      }
+    }
   }
 
   private static void testPartyMiniGameRealScoring(P12WaveStateDao dao) {
