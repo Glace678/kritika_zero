@@ -12,6 +12,9 @@ import org.jfzr.data.Database;
 import org.jfzr.protocol.*;
 
 public final class Phase9WireCardCollection {
+  private static final Set<String> CARD_GRADES =
+      Set.of("LOW", "MIDDLE", "HIGH", "RARE", "LEGENDARY", "MYTH");
+
   private Phase9WireCardCollection() {}
 
   public static void collectCards(
@@ -71,6 +74,7 @@ public final class Phase9WireCardCollection {
 
   static void mint(Connection connection, long acct, String key, int n) throws SQLException {
     require(acct > 0 && key != null && !key.isBlank() && n >= 1 && n <= 999);
+    require(one(connection, "SELECT count(*) FROM RandomCardInfo WHERE Id=?", key) > 0);
     exec(
         connection,
         "INSERT INTO account_login_card(account_id,card_id,count) VALUES(?,?,?)"
@@ -101,6 +105,13 @@ public final class Phase9WireCardCollection {
                   cardId,
                   n)
               == 1);
+      if (!equipped) {
+        exec(
+            connection,
+            "DELETE FROM account_login_card WHERE account_id=? AND card_id=? AND count=0",
+            acct,
+            cardId);
+      }
       ctx.add(connection, "points", n);
       CardDeckSupport.refreshSummaryIfPresent(connection, acct, ctx.game.root);
     }
@@ -157,21 +168,7 @@ public final class Phase9WireCardCollection {
       return request.i(1);
     }
     if (op == 0x7151 || op == 0x135B) {
-      int n = request.i(1);
-      require(n > 0 && n <= 50);
-      String id =
-          Phase9Expansion.text(
-              connection, "SELECT Id FROM RandomCardInfo WHERE Id=? LIMIT 1", request.text(0));
-      ctx.add(connection, "points", -n * 3);
-      if (op == 0x135B) {
-        id =
-            Phase9Expansion.text(
-                connection, "SELECT Id FROM RandomCardInfo ORDER BY random() LIMIT 1");
-      }
-
-      mint(connection, acct, id, n);
-      CollectionPassiveService.invalidateAccount(acct);
-      return n;
+      return makeCard(ctx, connection, request, acct, op);
     }
     if (op == 0xF3B8 || op == 0x1CDC) {
       return collectOrConfirmCards(ctx, connection, request, acct, op);
@@ -194,6 +191,36 @@ public final class Phase9WireCardCollection {
                 request.oid(0))
             == 1);
     return 1;
+  }
+
+  private static int makeCard(
+      Phase9Expansion ctx, Connection connection, Phase9Wire.Request request, long acct, int op)
+      throws SQLException {
+    int n = request.i(1);
+    require(n > 0 && n <= 50);
+    String requested = request.text(0);
+    String id;
+    if (op == 0x135B) {
+      if (requested != null && CARD_GRADES.contains(requested)) {
+        id =
+            Phase9Expansion.text(
+                connection,
+                "SELECT Id FROM RandomCardInfo WHERE Grade=? ORDER BY random() LIMIT 1",
+                requested);
+      } else {
+        id =
+            Phase9Expansion.text(
+                connection, "SELECT Id FROM RandomCardInfo ORDER BY random() LIMIT 1");
+      }
+    } else {
+      id =
+          Phase9Expansion.text(
+              connection, "SELECT Id FROM RandomCardInfo WHERE Id=? LIMIT 1", requested);
+    }
+    ctx.add(connection, "points", -n * 3);
+    mint(connection, acct, id, n);
+    CollectionPassiveService.invalidateAccount(acct);
+    return n;
   }
 
   private static void collectKnownCards(
