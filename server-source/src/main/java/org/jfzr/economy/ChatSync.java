@@ -368,24 +368,25 @@ public final class ChatSync {
       return new Result(Status.INVALID_SENDER, 0, "", message);
     }
     String accountKey = rateAccount(sender, owner);
-    if (!ChatMessagePolicy.canAllow(sessions, accountKey, Channel.MEGAPHONE, System.nanoTime())) {
+    long reserveStamp = System.nanoTime();
+    if (!ChatMessagePolicy.tryReserveMegaphone(sessions, accountKey, reserveStamp)) {
       return new Result(Status.RATE_LIMITED, 0, "", message);
     }
-    if (verifier == null || !verifier.consume(sender, req.tabCategory(), req.slotIndex())) {
+    boolean consumed = false;
+    try {
+      consumed = verifier != null && verifier.consume(sender, req.tabCategory(), req.slotIndex());
+    } finally {
+      if (!consumed) {
+        ChatMessagePolicy.releaseMegaphoneReject(
+            sessions, accountKey, reserveStamp, System.nanoTime());
+      }
+    }
+    if (!consumed) {
       return new Result(Status.ITEM_REJECTED, 0, "", "");
     }
-    ChatMessagePolicy.record(sessions, accountKey, Channel.MEGAPHONE, System.nanoTime());
     ChatRequest chat = new ChatRequest(Channel.MEGAPHONE, "", req.message(), sanitizedDesign);
     return dispatchToAudience(
-        db,
-        sessions,
-        sender,
-        expected,
-        owner,
-        senderName,
-        chat,
-        message,
-        sanitizedDesign,
+        db, sessions, sender, expected, owner, senderName, chat, message, sanitizedDesign,
         (peer, ch, name, text, design) ->
             packetSink.accept(peer, encodeBroadcastToWorld("WORLD", name, text, design, 0)));
   }
