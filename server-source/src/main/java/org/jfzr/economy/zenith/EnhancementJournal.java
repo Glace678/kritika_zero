@@ -59,6 +59,12 @@ public final class EnhancementJournal {
         """, row, gearUid, level, misses) != 1) {
       throw new SQLException("Enhancement progress write failed");
     }
+    if (scalar(connection, """
+        SELECT count(*) FROM economy_enhance_pity
+        WHERE instance_id=? AND item_uid=? AND level=? AND misses=?
+        """, row, gearUid, level, misses) != 1) {
+      throw new SQLException("Enhancement progress was not persisted");
+    }
     ledger.consume(owner, "enhance", "GOLD", 0, fee, goldAfter);
     ledger.consume(owner, "enhance", UnifiedGameLedgerRepository.item(stone), stoneUid, 1, quantity - 1);
   }

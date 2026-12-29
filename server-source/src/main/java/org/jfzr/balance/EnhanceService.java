@@ -11,6 +11,7 @@ import java.util.Set;
 import java.util.random.RandomGenerator;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
+import org.jfzr.data.dao.TransactionRollback;
 import org.jfzr.economy.zenith.EnhancementJournal;
 import org.jfzr.economy.zenith.EnhancementPrd;
 import org.jfzr.economy.zenith.StockIdentity;
@@ -47,6 +48,10 @@ public final class EnhanceService {
       this(item, level, losses, improved, fee, gold, materialTab, materialSlot, wornSlot, null);
     }
   }
+
+  private static final Set<String> ENHANCEABLE_PARTS = Set.of(
+      "MAIN_WEAPON", "SUB_WEAPON", "HEAD", "UPPER", "LOWER", "HAND", "FOOT",
+      "SHOULDER", "BELT", "EAR", "NECK", "FINGER", "RING", "BRACELET");
 
   private final Database db;
   private final RandomGenerator random;
@@ -89,16 +94,21 @@ public final class EnhanceService {
 
     try (var connection = db.open();
         var tx = connection.createStatement()) {
-      tx.execute("BEGIN IMMEDIATE");
-      try {
-        return applyLocked(connection, tx, id, tab, slot, stoneSlot, worn);
-      } catch (Exception ex) {
-        tx.execute("ROLLBACK");
-        if (ex instanceof BusinessRejectionException) {
-          throw new IllegalArgumentException("Stock identity rejected", ex);
-        }
-        throw ex;
+      return applyTransaction(connection, tx, id, tab, slot, stoneSlot, worn);
+    }
+  }
+
+  private Attempt applyTransaction(Connection connection, Statement tx, long id, int tab,
+      int slot, int stoneSlot, boolean worn) throws SQLException {
+    tx.execute("BEGIN IMMEDIATE");
+    try {
+      return applyLocked(connection, tx, id, tab, slot, stoneSlot, worn);
+    } catch (Exception failure) {
+      TransactionRollback.statement(tx, failure);
+      if (failure instanceof BusinessRejectionException) {
+        throw new IllegalArgumentException("Stock identity rejected", failure);
       }
+      throw failure;
     }
   }
 
@@ -132,11 +142,10 @@ public final class EnhanceService {
     saveBlessing(connection, id, target.item(), Math.min(10, blessing));
     if (journal != null) {
       journal.apply(next, blessing, fee, target.gold() - fee);
+    } else {
+      verifyLegacySettlement(connection, id, target, material, next, fee);
     }
-    EnhancementPrd.Forecast forecast = null;
-    if (journal != null && !improved && next < 15) {
-      forecast = EnhancementPrd.profile(next).forecast(blessing);
-    }
+    EnhancementPrd.Forecast forecast = failureForecast(journal, improved, next, blessing);
     var changedQuests = org.jfzr.data.dao.QuestRuntimeDao.recordSuccessfulEnhancement(
         connection, id, target.item(), target.enhancement(), next, questGrades);
     tx.execute("COMMIT");
@@ -152,6 +161,14 @@ public final class EnhanceService {
         target.wornSlot(),
         forecast,
         changedQuests);
+  }
+
+  private static EnhancementPrd.Forecast failureForecast(
+      EnhancementJournal journal, boolean improved, int next, int blessing) {
+    if (journal == null || improved || next >= 15) {
+      return null;
+    }
+    return EnhancementPrd.profile(next).forecast(blessing);
   }
 
   private record UpgradeTarget(long item, int enhancement, int level, long gold, String wornSlot) {}
@@ -203,22 +220,7 @@ public final class EnhanceService {
 
   private static void validateEnhanceablePart(String part, String flag, int enhancement) {
     if (part == null
-        || !Set.of(
-                "MAIN_WEAPON",
-                "SUB_WEAPON",
-                "HEAD",
-                "UPPER",
-                "LOWER",
-                "HAND",
-                "FOOT",
-                "SHOULDER",
-                "BELT",
-                "EAR",
-                "NECK",
-                "FINGER",
-                "RING",
-                "BRACELET")
-            .contains(part)
+        || !ENHANCEABLE_PARTS.contains(part)
         || "false".equalsIgnoreCase(flag)
         || "0".equals(flag)
         || enhancement < 0
@@ -317,7 +319,58 @@ public final class EnhanceService {
       insertSoloEnhanceBlessing.setLong(1, item);
       insertSoloEnhanceBlessing.setLong(2, id);
       insertSoloEnhanceBlessing.setInt(3, blessing);
-      insertSoloEnhanceBlessing.executeUpdate();
+      if (insertSoloEnhanceBlessing.executeUpdate() != 1) {
+        throw new SQLException("Enhancement blessing was not written");
+      }
     }
+    verifyBlessing(connection, id, item, blessing);
+  }
+
+  private static void verifyBlessing(Connection connection, long owner, long item, int blessing)
+      throws SQLException {
+    try (var read = connection.prepareStatement(
+        "SELECT 1 FROM solo_enhance_blessing WHERE instance_id=? AND character_id=? AND misses=?")) {
+      read.setLong(1, item);
+      read.setLong(2, owner);
+      read.setInt(3, blessing);
+      try (var rows = read.executeQuery()) {
+        if (!rows.next()) {
+          throw new SQLException("Enhancement blessing was not persisted");
+        }
+      }
+    }
+  }
+
+  // The normal journal validates these same stock receipts itself. The ordinary
+  // legacy path needs an equivalent check at its own transaction boundary.
+  private static void verifyLegacySettlement(Connection connection, long owner,
+      UpgradeTarget target, EarnedMaterial material, int level, int fee) throws SQLException {
+    String sql = """
+        SELECT ch.gold,v.enhance_level,m.id,m.character_id,m.stack_count
+        FROM game_character ch
+        JOIN character_inventory v ON v.character_id=ch.id AND v.id=?
+        LEFT JOIN character_inventory m ON m.id=?
+        WHERE ch.id=?
+        """;
+    try (var read = connection.prepareStatement(sql)) {
+      read.setLong(1, target.item());
+      read.setLong(2, material.item());
+      read.setLong(3, owner);
+      try (var row = read.executeQuery()) {
+        if (!row.next() || row.getLong(1) != target.gold() - fee || row.getInt(2) != level
+            || !legacyMaterialMatches(row, owner, material)) {
+          throw new SQLException("Divergent enhancement receipt");
+        }
+      }
+    }
+  }
+
+  private static boolean legacyMaterialMatches(ResultSet row, long owner, EarnedMaterial material)
+      throws SQLException {
+    if (material.quantity() == 1) {
+      return row.getObject(3) == null;
+    }
+    return row.getLong(3) == material.item() && row.getLong(4) == owner
+        && row.getInt(5) == material.quantity() - 1;
   }
 }

@@ -23,7 +23,7 @@ public final class TransactionRollback {
     }
   }
 
-  static void statement(Statement transaction, Exception failure) {
+  public static void statement(Statement transaction, Exception failure) {
     try {
       transaction.execute("ROLLBACK");
     } catch (Exception suppressed) {
