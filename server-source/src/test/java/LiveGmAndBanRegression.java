@@ -138,12 +138,14 @@ public final class LiveGmAndBanRegression {
         verifyInGameGmAuthBoundaryAndAuditFlood(db, sessions, adminClient, base, aCookie, csrf);
         verifySaveBackup(adminClient, base, aCookie, csrf);
         verifyKickMuteAndRollbackGuards(db, adminClient, base, aCookie, csrf);
+        verifyRoleHierarchyReservedIpAndUnbanGuards(db, sessions, adminClient, base, aCookie, csrf);
         verifyGmRoleGrantAuditActive(db);
         verifyHealthAndAudit(db, adminClient, base, aCookie);
         verifyConsoleSessionAudit(db, adminClient, base, aCookie, csrf);
       }
       verifyMutePersistenceAcrossRestart(db, sessions);
       verifyGmRoleGrantAuditOfflineAndRestart(db, sessions);
+      verifyAdminBindHostIpRejection(dir);
     } finally {
       cleanFixture(dir);
     }
@@ -2472,6 +2474,448 @@ public final class LiveGmAndBanRegression {
     ok(
         persistMute.statusCode() == 200 && ServerTuning.silenced(db, 10),
         "mute persisted before restart");
+  }
+
+  private static void verifyRoleHierarchyReservedIpAndUnbanGuards(
+      Database db,
+      SessionManager sessions,
+      HttpClient adminClient,
+      String base,
+      String aCookie,
+      String aCsrf)
+      throws Exception {
+    try (var conn = db.open()) {
+      AdminSupport.update(
+          conn, "INSERT OR IGNORE INTO account(id,login,cash_point) VALUES(3,'root_gm',9999)");
+      AdminSupport.update(
+          conn,
+          "INSERT OR IGNORE INTO game_character(id,account_id,slot_index,name,level,class_id,exp,gold) "
+              + "VALUES(35,3,0,'RootHero',70,1,0,10000)");
+    }
+    LiveGmOperator.grantGmRole(db, "root_gm", "SUPER_ADMIN", "admin");
+    LiveGmOperator.grantGmRole(db, "peer_gm", "GM_OPERATOR", "admin");
+
+    var opClient = HttpClient.newHttpClient();
+    var opLogin =
+        post(
+            opClient,
+            base + "/api/login",
+            null,
+            null,
+            form("user", "operator", "password", "Oper-Strong#2026!LiveGM"));
+    ok(opLogin.statusCode() == 200, "operator login 200");
+    String opCookie = extractCookie(opLogin);
+    String opCsrf = extractJsonString(opLogin.body(), "csrf");
+
+    verifyOperatorCannotTargetSuperAdmin(db, sessions, opClient, base, opCookie, opCsrf);
+    verifyReservedIpBanBlacklist(db, adminClient, base, aCookie, aCsrf, opClient, opCookie, opCsrf);
+    verifyUnbanIssuerHierarchy(db, adminClient, base, aCookie, aCsrf, opClient, opCookie, opCsrf);
+
+    try (var conn = db.open()) {
+      ok(LiveGmOperator.verifyAuditChain(conn), "audit chain valid after hierarchy/IP/unban guards");
+      var deniedRows =
+          AdminSupport.rows(
+              conn,
+              "SELECT action, after_json FROM p9_admin_audit_log "
+                  + "WHERE action IN ('ban_denied','unban_denied','kick_denied','mute_denied')");
+      ok(deniedRows.size() >= 10, "all denied branches recorded in audit log");
+      for (var row : deniedRows) {
+        String after = String.valueOf(row.get("after_json"));
+        ok(
+            !after.contains("Adm1n-Strong") && !after.contains("Oper-Strong"),
+            "denied audit does not leak credentials");
+      }
+    }
+  }
+
+  private static void verifyOperatorCannotTargetSuperAdmin(
+      Database db,
+      SessionManager sessions,
+      HttpClient opClient,
+      String base,
+      String opCookie,
+      String opCsrf)
+      throws Exception {
+    long banDeniedBefore = countAuditByAction(db, "ban_denied");
+    for (String[] target :
+        new String[][] {
+          {"ACCOUNT", "admin"},
+          {"ACCOUNT", "root_gm"},
+          {"ACCOUNT", "ROOT_GM"},
+          {"CHARACTER", "35"}
+        }) {
+      var res =
+          post(
+              opClient,
+              base + "/api/gm",
+              opCookie,
+              opCsrf,
+              form(
+                  "action",
+                  "ban",
+                  "target_type",
+                  target[0],
+                  "target_value",
+                  target[1],
+                  "duration",
+                  "3600",
+                  "reason",
+                  "p03_escalation"));
+      ok(
+          res.statusCode() == 403,
+          "GM_OPERATOR ban " + target[0] + ":" + target[1] + " rejected 403 got=" + res.statusCode());
+    }
+    ok(!FairPlayBanStore.isBanned(db, "admin", 0L, ""), "console admin not banned");
+    ok(!FairPlayBanStore.isBanned(db, "root_gm", 35L, ""), "rootBanned=false");
+    ok(
+        countAuditByAction(db, "ban_denied") == banDeniedBefore + 4,
+        "4 protected ban attempts audited as ban_denied");
+
+    // Kick protection on ACCOUNT, CHARACTER, and IP (via live SUPER_ADMIN session)
+    var rootChannel =
+        new EmbeddedChannel() {
+          @Override
+          protected SocketAddress remoteAddress0() {
+            return new InetSocketAddress("203.0.113.99", 55000);
+          }
+        };
+    var rootSession = new Session(sessions.nextId(), rootChannel, Stage.GAME);
+    rootSession.account("root_gm");
+    rootSession.characterId(35);
+    sessions.add(rootSession);
+    long kickDeniedBefore = countAuditByAction(db, "kick_denied");
+    try {
+      for (String[] target :
+          new String[][] {
+            {"ACCOUNT", "root_gm"},
+            {"CHARACTER", "35"},
+            {"IP", "203.0.113.99"}
+          }) {
+        var kickRes =
+            post(
+                opClient,
+                base + "/api/gm",
+                opCookie,
+                opCsrf,
+                form("action", "kick", "target_type", target[0], "target_value", target[1]));
+        ok(
+            kickRes.statusCode() == 403,
+            "GM_OPERATOR kick " + target[0] + ":" + target[1] + " rejected 403");
+        ok(!rootSession.isRevoked(), "SUPER_ADMIN session remains active after denied kick");
+      }
+      // In-game /gm kick by GM_OPERATOR against SUPER_ADMIN also denied cleanly
+      Session opGameSession = new Session(sessions.nextId(), null, Stage.GAME);
+      opGameSession.account("peer_gm");
+      opGameSession.characterId(20);
+      var inGameKick = LiveGmOperator.dispatchInGameGmCommand(opGameSession, "/gm kick ACCOUNT root_gm");
+      ok(
+          Boolean.FALSE.equals(inGameKick.get("ok"))
+              && "access_denied".equals(inGameKick.get("error"))
+              && !rootSession.isRevoked(),
+          "in-game /gm kick against SUPER_ADMIN denied cleanly");
+    } finally {
+      sessions.remove(rootSession);
+      rootChannel.finishAndReleaseAll();
+    }
+    ok(
+        countAuditByAction(db, "kick_denied") == kickDeniedBefore + 4,
+        "protected kick attempts audited as kick_denied");
+
+    // Mute protection on SUPER_ADMIN character
+    long muteDeniedBefore = countAuditByAction(db, "mute_denied");
+    var muteRes =
+        post(
+            opClient,
+            base + "/api/gm",
+            opCookie,
+            opCsrf,
+            form("action", "mute", "id", "35", "seconds", "600"));
+    ok(muteRes.statusCode() == 403, "GM_OPERATOR mute SUPER_ADMIN char rejected 403");
+    ok(!ServerTuning.silenced(db, 35L), "SUPER_ADMIN char not silenced");
+    ok(
+        countAuditByAction(db, "mute_denied") == muteDeniedBefore + 1,
+        "protected mute attempt audited as mute_denied");
+
+    // Regular player mute & unmute still works for GM_OPERATOR
+    var regMute =
+        post(
+            opClient,
+            base + "/api/gm",
+            opCookie,
+            opCsrf,
+            form("action", "mute", "id", "20", "seconds", "120"));
+    ok(regMute.statusCode() == 200 && ServerTuning.silenced(db, 20L), "GM_OPERATOR can mute regular char");
+    var regUnmute =
+        post(
+            opClient,
+            base + "/api/gm",
+            opCookie,
+            opCsrf,
+            form("action", "mute", "id", "20", "seconds", "0"));
+    ok(regUnmute.statusCode() == 200 && !ServerTuning.silenced(db, 20L), "GM_OPERATOR can unmute regular char");
+  }
+
+  private static void verifyReservedIpBanBlacklist(
+      Database db,
+      HttpClient adminClient,
+      String base,
+      String aCookie,
+      String aCsrf,
+      HttpClient opClient,
+      String opCookie,
+      String opCsrf)
+      throws Exception {
+    long banDeniedBefore = countAuditByAction(db, "ban_denied");
+    List<String> reservedIps =
+        List.of(
+            "127.0.0.1",
+            "127.0.0.2",
+            "::1",
+            "0:0:0:0:0:0:0:1",
+            "[::1]",
+            "::ffff:127.0.0.1",
+            "0.0.0.0",
+            "::",
+            "localhost");
+    for (String ip : reservedIps) {
+      var opRes =
+          post(
+              opClient,
+              base + "/api/gm",
+              opCookie,
+              opCsrf,
+              form(
+                  "action",
+                  "ban",
+                  "target_type",
+                  "IP",
+                  "target_value",
+                  ip,
+                  "duration",
+                  "3600",
+                  "reason",
+                  "reserved_ip_test"));
+      ok(opRes.statusCode() == 400, "operator IP ban " + ip + " rejected 400 got=" + opRes.statusCode());
+      ok(!FairPlayBanStore.isBanned(db, "", 0L, ip), "reserved IP not persisted: " + ip);
+    }
+    var adminLoopback =
+        post(
+            adminClient,
+            base + "/api/gm",
+            aCookie,
+            aCsrf,
+            form(
+                "action",
+                "ban",
+                "target_type",
+                "IP",
+                "target_value",
+                "127.0.0.1",
+                "duration",
+                "3600",
+                "reason",
+                "admin_loopback_test"));
+    ok(adminLoopback.statusCode() == 400, "even SUPER_ADMIN cannot ban 127.0.0.1");
+    ok(
+        countAuditByAction(db, "ban_denied") == banDeniedBefore + reservedIps.size() + 1,
+        "reserved IP rejections audited as ban_denied");
+
+    // Regular routable player IP ban + unban by GM_OPERATOR still succeeds
+    var okIpBan =
+        post(
+            opClient,
+            base + "/api/gm",
+            opCookie,
+            opCsrf,
+            form(
+                "action",
+                "ban",
+                "target_type",
+                "IP",
+                "target_value",
+                "203.0.113.42",
+                "duration",
+                "3600",
+                "reason",
+                "regular_ip_ban"));
+    ok(okIpBan.statusCode() == 200, "regular IP ban allowed for GM_OPERATOR");
+    long ipBanId = extractJsonLong(okIpBan.body(), "banId");
+    ok(FairPlayBanStore.isBanned(db, "", 0L, "203.0.113.42"), "regular IP ban active");
+    var okIpUnban =
+        post(
+            opClient,
+            base + "/api/gm",
+            opCookie,
+            opCsrf,
+            form("action", "unban", "ban_id", Long.toString(ipBanId)));
+    ok(okIpUnban.statusCode() == 200, "GM_OPERATOR can unban own IP ban");
+    ok(!FairPlayBanStore.isBanned(db, "", 0L, "203.0.113.42"), "regular IP unbanned");
+  }
+
+  private static void verifyAdminBindHostIpRejection(Path dir) throws Exception {
+    Path bindDbFile = dir.resolve("bind-host-check.db");
+    String prevHost = System.getProperty("jfzr.p9.adminHost");
+    System.setProperty("jfzr.p9.adminHost", "198.51.100.10");
+    try (var bindDb = new Database(bindDbFile.toString());
+        var bindPlane =
+            new AdminControlPlane(
+                bindDb,
+                new SessionManager(),
+                0,
+                Map.of("admin", "Adm1n-Strong#2026!LiveGM".toCharArray()),
+                true)) {
+      String bindBase = "http://127.0.0.1:" + bindPlane.port();
+      var bindClient = HttpClient.newHttpClient();
+      var bindLogin =
+          post(
+              bindClient,
+              bindBase + "/api/login",
+              null,
+              null,
+              form("user", "admin", "password", "Adm1n-Strong#2026!LiveGM"));
+      ok(bindLogin.statusCode() == 200, "bind host plane login 200");
+      String bCookie = extractCookie(bindLogin);
+      String bCsrf = extractJsonString(bindLogin.body(), "csrf");
+      for (String boundIp : List.of("198.51.100.10", "::ffff:198.51.100.10")) {
+        var boundRes =
+            post(
+                bindClient,
+                bindBase + "/api/gm",
+                bCookie,
+                bCsrf,
+                form(
+                    "action",
+                    "ban",
+                    "target_type",
+                    "IP",
+                    "target_value",
+                    boundIp,
+                    "duration",
+                    "3600",
+                    "reason",
+                    "bind_host_ban_test"));
+        ok(
+            boundRes.statusCode() == 400,
+            "current admin bind host IP rejected 400: " + boundIp);
+        ok(!FairPlayBanStore.isBanned(bindDb, "", 0L, boundIp), "admin bind host IP not persisted");
+      }
+      try (var conn = bindDb.open()) {
+        ok(
+            AdminSupport.scalar(
+                    conn, "SELECT COUNT(*) FROM p9_admin_audit_log WHERE action='ban_denied'")
+                == 2,
+            "admin bind host rejections audited");
+        ok(LiveGmOperator.verifyAuditChain(conn), "bind host plane audit chain valid");
+      }
+    } finally {
+      if (prevHost == null) {
+        System.clearProperty("jfzr.p9.adminHost");
+      } else {
+        System.setProperty("jfzr.p9.adminHost", prevHost);
+      }
+    }
+  }
+
+  private static void verifyUnbanIssuerHierarchy(
+      Database db,
+      HttpClient adminClient,
+      String base,
+      String aCookie,
+      String aCsrf,
+      HttpClient opClient,
+      String opCookie,
+      String opCsrf)
+      throws Exception {
+    // 1. SUPER_ADMIN issues ban on player1 -> GM_OPERATOR cannot unban (403, playerStillBanned=true)
+    var adminBan =
+        post(
+            adminClient,
+            base + "/api/gm",
+            aCookie,
+            aCsrf,
+            form(
+                "action",
+                "ban",
+                "target_type",
+                "ACCOUNT",
+                "target_value",
+                "player1",
+                "duration",
+                "3600",
+                "reason",
+                "super_admin_ban"));
+    ok(adminBan.statusCode() == 200, "SUPER_ADMIN ban player1 ok");
+    long adminBanId = extractJsonLong(adminBan.body(), "banId");
+
+    long unbanDeniedBefore = countAuditByAction(db, "unban_denied");
+    var opUnbanAdmin =
+        post(
+            opClient,
+            base + "/api/gm",
+            opCookie,
+            opCsrf,
+            form("action", "unban", "ban_id", Long.toString(adminBanId)));
+    ok(opUnbanAdmin.statusCode() == 403, "GM_OPERATOR unban SUPER_ADMIN ban rejected 403");
+    ok(FairPlayBanStore.isBanned(db, "player1", 0L, ""), "playerStillBanned=true after denied unban");
+
+    // 2. fairplay-engine ban -> GM_OPERATOR cannot unban (403)
+    long fpBanId;
+    long peerBanId;
+    try (var conn = db.open()) {
+      fpBanId =
+          FairPlayBanStore.ban(conn, "ACCOUNT", "fp_victim", 3600, "fairplay_auto", "fairplay-engine");
+      peerBanId = FairPlayBanStore.ban(conn, "ACCOUNT", "peer_victim", 3600, "peer_ban", "peer_gm");
+    }
+    var opUnbanFp =
+        post(
+            opClient,
+            base + "/api/gm",
+            opCookie,
+            opCsrf,
+            form("action", "unban", "ban_id", Long.toString(fpBanId)));
+    ok(opUnbanFp.statusCode() == 403, "GM_OPERATOR unban fairplay-engine ban rejected 403");
+    ok(FairPlayBanStore.isBanned(db, "fp_victim", 0L, ""), "fairplay-engine ban remains active");
+    ok(
+        countAuditByAction(db, "unban_denied") == unbanDeniedBefore + 2,
+        "2 protected unban attempts audited as unban_denied");
+
+    // 3. GM_OPERATOR CAN unban peer GM_OPERATOR ban
+    var opUnbanPeer =
+        post(
+            opClient,
+            base + "/api/gm",
+            opCookie,
+            opCsrf,
+            form("action", "unban", "ban_id", Long.toString(peerBanId)));
+    ok(opUnbanPeer.statusCode() == 200, "GM_OPERATOR can unban peer GM_OPERATOR ban");
+    ok(!FairPlayBanStore.isBanned(db, "peer_victim", 0L, ""), "peer GM ban lifted");
+
+    // 4. SUPER_ADMIN CAN unban both SUPER_ADMIN ban and fairplay-engine ban
+    var adminUnbanOwn =
+        post(
+            adminClient,
+            base + "/api/gm",
+            aCookie,
+            aCsrf,
+            form("action", "unban", "ban_id", Long.toString(adminBanId)));
+    ok(adminUnbanOwn.statusCode() == 200, "SUPER_ADMIN unban own ban ok");
+    var adminUnbanFp =
+        post(
+            adminClient,
+            base + "/api/gm",
+            aCookie,
+            aCsrf,
+            form("action", "unban", "ban_id", Long.toString(fpBanId)));
+    ok(adminUnbanFp.statusCode() == 200, "SUPER_ADMIN unban fairplay-engine ban ok");
+    ok(!FairPlayBanStore.isBanned(db, "player1", 0L, ""), "player1 unbanned by SUPER_ADMIN");
+    ok(!FairPlayBanStore.isBanned(db, "fp_victim", 0L, ""), "fp_victim unbanned by SUPER_ADMIN");
+  }
+
+  private static long countAuditByAction(Database db, String action) throws Exception {
+    try (var conn = db.open()) {
+      return AdminSupport.scalar(
+          conn, "SELECT COUNT(*) FROM p9_admin_audit_log WHERE action=?", action);
+    }
   }
 
   private static void verifyMutePersistenceAcrossRestart(

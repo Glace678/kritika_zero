@@ -34,6 +34,10 @@ final class GmCommunityOperations {
             && VALID_KICK_TYPES.contains(targetType),
         "invalid_target_type");
     String targetValue = text(args, "target_value", 96);
+    if (user.role() != AdminAuth.Role.SUPER_ADMIN
+        && denyKickIfProtected(user, targetType, targetValue)) {
+      throw new AdminAuth.Denied(403);
+    }
     int kicked = FairPlayBanStore.kickMatching(services.sessions(), targetType, targetValue);
     long auditId =
         services.sql().write(
@@ -50,6 +54,28 @@ final class GmCommunityOperations {
                   null);
             });
     return Map.of("ok", true, "action", "kick", "kicked", kicked, "auditId", auditId);
+  }
+
+  private boolean denyKickIfProtected(
+      AdminAuth.Login user, String targetType, String targetValue) throws Exception {
+    return services.sql().write(
+        true,
+        connection -> {
+          GmDataOperations.ensureSchema(connection);
+          if (!GmEnforcementGuards.isProtectedTarget(
+              connection, services.sessions(), targetType, targetValue)) {
+            return false;
+          }
+          services.audit().append(
+              connection,
+              user,
+              "kick_denied",
+              targetType + ":" + targetValue,
+              Map.of(),
+              Map.of("denied", true, "reason", "protected_super_admin_target"),
+              null);
+          return true;
+        });
   }
 
   private static void persistMute(
@@ -90,6 +116,19 @@ final class GmCommunityOperations {
             true,
             connection -> {
               GmDataOperations.ensureSchema(connection);
+              if (user.role() != AdminAuth.Role.SUPER_ADMIN
+                  && GmEnforcementGuards.isProtectedCharacter(
+                      connection, services.sessions(), charId)) {
+                services.audit().append(
+                    connection,
+                    user,
+                    "mute_denied",
+                    "char:" + charId,
+                    Map.of("mute_until", prev),
+                    Map.of("denied", true, "reason", "protected_super_admin_target"),
+                    null);
+                return -1L;
+              }
               persistMute(connection, charId, until, nowTs, user.user());
               return services.audit().append(
                   connection,
@@ -100,6 +139,9 @@ final class GmCommunityOperations {
                   Map.of("mute_until", until),
                   null);
             });
+    if (auditId < 0) {
+      throw new AdminAuth.Denied(403);
+    }
     if (until == 0) {
       services.tuning().mutes.remove(charId);
     } else {
@@ -211,7 +253,11 @@ final class GmCommunityOperations {
     String[] targetParts = parts[2].trim().split("\\s+", 2);
     String type = targetParts.length == 2 ? targetParts[0] : "CHARACTER";
     String value = targetParts.length == 2 ? targetParts[1] : targetParts[0];
-    return kickSession(login, Map.of("target_type", type, "target_value", value));
+    try {
+      return kickSession(login, Map.of("target_type", type, "target_value", value));
+    } catch (AdminAuth.Denied ex) {
+      return Map.of("ok", false, "error", "access_denied");
+    }
   }
 
   Map<String, Object> handleGmStatus(AdminAuth.Login login) throws Exception {
