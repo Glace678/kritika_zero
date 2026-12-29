@@ -13,6 +13,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 import org.jfzr.physics.Vec;
 import org.jfzr.physics.WaterZoneInteractionService;
@@ -24,6 +25,8 @@ import org.jfzr.physics.WaterZoneInteractionService;
  * Separate water elevations on the same map are independent layers.
  */
 public final class NavTerrain {
+    private static final double GRID_ALIGNMENT_TOLERANCE = 1e-7;
+    private static final int MAX_GRID_INDEX = 100_000_000;
     private final Map<LayerKey, Layer> layers;
     private final int zoneCount;
 
@@ -34,6 +37,9 @@ public final class NavTerrain {
     }
 
     public record Window(LayerKey layer, int firstColumn, int firstRow, int width, int height) {
+    }
+
+    public record LocatedCell(Window window, int localX, int localY) {
     }
 
     private record Tile(int column, int row) {
@@ -107,6 +113,29 @@ public final class NavTerrain {
         return new Window(key, firstColumn, firstRow, width, height);
     }
 
+    /** Locates an already-matched rectangular nav zone using the same aligned grid contract as Layer.add. */
+    public Optional<LocatedCell> locateZone(WaterZoneInteractionService.Zone zone, int width, int height) {
+        validateShape(width, height);
+        if (zone == null) {
+            return Optional.empty();
+        }
+        LayerKey key = new LayerKey(zone.map(), zone.y());
+        Layer layer = layers.get(key);
+        Rectangle tile = layer == null ? null : tryRectangle(zone);
+        if (tile == null || tile.dx() != layer.dx || tile.dz() != layer.dz) {
+            return Optional.empty();
+        }
+        Integer column = tryAlignedIndex(tile.x(), layer.dx);
+        Integer row = tryAlignedIndex(tile.z(), layer.dz);
+        if (column == null || row == null || !layer.beds.containsKey(new Tile(column, row))) {
+            return Optional.empty();
+        }
+        int firstColumn = Math.floorDiv(column, width) * width;
+        int firstRow = Math.floorDiv(row, height) * height;
+        Window window = new Window(key, firstColumn, firstRow, width, height);
+        return Optional.of(new LocatedCell(window, column - firstColumn, row - firstRow));
+    }
+
     public Patch open(Window window) {
         validateShape(window.width(), window.height());
         Layer layer = layer(window.layer());
@@ -174,9 +203,20 @@ public final class NavTerrain {
     }
 
     private static Rectangle rectangle(WaterZoneInteractionService.Zone zone) {
+        Rectangle tile = tryRectangle(zone);
+        if (tile == null) {
+            String message = zone.vertices().size() != 4
+                    ? "Expected rectangular nav-v2 terrain tile"
+                    : "Malformed rectangular nav-v2 terrain tile";
+            throw new IllegalArgumentException(message);
+        }
+        return tile;
+    }
+
+    private static Rectangle tryRectangle(WaterZoneInteractionService.Zone zone) {
         List<Vec> corners = zone.vertices();
         if (corners.size() != 4) {
-            throw new IllegalArgumentException("Expected rectangular nav-v2 terrain tile");
+            return null;
         }
         Vec southwest = corners.get(0);
         Vec southeast = corners.get(1);
@@ -187,7 +227,7 @@ public final class NavTerrain {
         double dx = northeast.x() - southwest.x();
         double dz = northeast.z() - southwest.z();
         if (!aligned || !(dx > 0.0) || !(dz > 0.0) || !Double.isFinite(dx) || !Double.isFinite(dz)) {
-            throw new IllegalArgumentException("Malformed rectangular nav-v2 terrain tile");
+            return null;
         }
         // The legacy parser exposes depth as Vec.y; convert back to bed elevation after averaging.
         double meanDepth = 0.25 * southwest.y() + 0.25 * southeast.y()
@@ -198,18 +238,34 @@ public final class NavTerrain {
     private static int alignedIndex(double world, double spacing) {
         double index = world / spacing;
         double rounded = Math.rint(index);
-        if (Math.abs(index - rounded) > 1e-7) {
+        if (Math.abs(index - rounded) > GRID_ALIGNMENT_TOLERANCE) {
             throw new IllegalArgumentException("Nav tile is not on the map's world-aligned grid");
         }
         return checkedIndex(rounded);
     }
 
+    private static Integer tryAlignedIndex(double world, double spacing) {
+        double index = world / spacing;
+        double rounded = Math.rint(index);
+        if (!Double.isFinite(rounded) || Math.abs(rounded) > MAX_GRID_INDEX
+                || Math.abs(index - rounded) > GRID_ALIGNMENT_TOLERANCE) {
+            return null;
+        }
+        return (int) rounded;
+    }
+
     private static int floorIndex(double world, double spacing) {
-        return checkedIndex(Math.floor(world / spacing));
+        double index = world / spacing;
+        double floored = Math.floor(index);
+        double rounded = Math.rint(index);
+        if (rounded > floored && Math.abs(index - rounded) <= GRID_ALIGNMENT_TOLERANCE) {
+            return checkedIndex(rounded);
+        }
+        return checkedIndex(floored);
     }
 
     private static int checkedIndex(double index) {
-        if (!Double.isFinite(index) || Math.abs(index) > 100_000_000) {
+        if (!Double.isFinite(index) || Math.abs(index) > MAX_GRID_INDEX) {
             throw new IllegalArgumentException("Nav tile outside supported grid");
         }
         return (int) index;
