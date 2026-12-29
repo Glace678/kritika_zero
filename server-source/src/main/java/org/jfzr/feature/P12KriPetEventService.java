@@ -1,0 +1,391 @@
+/* 【模块职责】实现活动宠物按 PetIndex 隔离的经验卡喂养封顶、库存扣减与进化阶段状态机。
+ * 【上游入口与下游输出】P12EventSessionService 委派 0xF695/0xA5C1，读写 p12_kripet_growth 与可选库存/奖励表。
+ * 【线程模型与不变量】DDL 在独立幂等 ensureSchema 提交；单次喂养/进化在原子事务内完成，失败不改状态。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】调整阶段曲线或校验规则后运行 P12KriPetEventRegression 与 P12AllWavesRegression。
+ */
+
+package org.jfzr.feature;
+
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.WeakHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import org.jfzr.data.Database;
+import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
+import org.jfzr.economy.TradeModels;
+import org.jfzr.protocol.Packet;
+
+/** Per-PetIndex growth and evolution state machine for EventSystem 0xF695 and 0xA5C1. */
+public final class P12KriPetEventService {
+  public static final int RESULT_OK = 0;
+  public static final int RESULT_INVALID_REQUEST = 1;
+  public static final int RESULT_EXP_ALREADY_FULL = 2;
+  public static final int RESULT_INSUFFICIENT_EXP_CARD = 3;
+  public static final int RESULT_EXP_NOT_FULL = 4;
+  public static final int RESULT_MAX_STAGE_REACHED = 5;
+
+  public static final int[] STAGE_MAX_EXP = {100, 250, 500, 1000};
+  public static final int MAX_STAGE = STAGE_MAX_EXP.length - 1;
+  public static final int DEFAULT_CARD_EXP = 50;
+  public static final int MAX_PET_INDEX = 1024;
+  public static final int MAX_CARDS_PER_USE = 1000;
+  public static final String DEFAULT_EXP_CARD_ITEM_ID = "EV_KRIPET_EXP_CARD";
+
+  private static final String SCHEMA_DDL =
+      "CREATE TABLE IF NOT EXISTS p12_kripet_growth ("
+          + "character_id INTEGER NOT NULL,"
+          + "pet_index INTEGER NOT NULL,"
+          + "stage INTEGER NOT NULL DEFAULT 0 CHECK(stage >= 0),"
+          + "exp INTEGER NOT NULL DEFAULT 0 CHECK(exp >= 0),"
+          + "max_exp INTEGER NOT NULL CHECK(max_exp > 0),"
+          + "updated_at INTEGER NOT NULL,"
+          + "PRIMARY KEY (character_id, pet_index))";
+
+  private static final Object SCHEMA_LOCK = new Object();
+  private static final WeakHashMap<Database, Boolean> SCHEMA_READY = new WeakHashMap<>();
+
+  public record GrowthState(int stage, int exp, int maxExp) {}
+
+  private record FeedRequest(int petIndex, int cardCount, String itemId) {}
+
+  private record StackRow(long rowId, int stackCount) {}
+
+  private P12KriPetEventService() {}
+
+  public static int maxExpForStage(int stage) {
+    if (stage < 0) {
+      return STAGE_MAX_EXP[0];
+    }
+    if (stage >= STAGE_MAX_EXP.length) {
+      return STAGE_MAX_EXP[MAX_STAGE];
+    }
+    return STAGE_MAX_EXP[stage];
+  }
+
+  public static void ensureSchema(P12WaveStateDao stateDao) {
+    if (stateDao == null || stateDao.database() == null) {
+      return;
+    }
+    Database database = stateDao.database();
+    synchronized (SCHEMA_LOCK) {
+      if (Boolean.TRUE.equals(SCHEMA_READY.get(database))) {
+        return;
+      }
+      stateDao.runAtomic(
+          true,
+          connection -> {
+            ensureSchema(connection);
+            return null;
+          });
+      SCHEMA_READY.put(database, Boolean.TRUE);
+    }
+  }
+
+  public static void ensureSchema(Connection connection) throws SQLException {
+    try (Statement statement = connection.createStatement()) {
+      statement.execute(SCHEMA_DDL);
+    }
+  }
+
+  public static GrowthState loadGrowthState(
+      P12WaveStateDao stateDao, int characterId, int petIndex) {
+    if (stateDao == null || characterId <= 0 || !isValidPetIndex(petIndex)) {
+      return initialState();
+    }
+    ensureSchema(stateDao);
+    return stateDao.runAtomic(
+        true, connection -> loadGrowthInTx(connection, characterId, petIndex));
+  }
+
+  public static void useExpCard(
+      P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides) {
+    FeedRequest request = parseFeedRequest(packet == null ? null : packet.body());
+    if (stateDao == null || characterId <= 0 || request == null) {
+      writeFeedReply(overrides, RESULT_INVALID_REQUEST, 0, 0, STAGE_MAX_EXP[0]);
+      return;
+    }
+    ensureSchema(stateDao);
+    AtomicInteger rejectCode = new AtomicInteger(RESULT_OK);
+    AtomicReference<GrowthState> snapshot = new AtomicReference<>(initialState());
+    try {
+      GrowthState updated =
+          stateDao.runAtomic(
+              true,
+              connection ->
+                  applyFeedInTx(connection, characterId, request, rejectCode, snapshot));
+      writeFeedReply(
+          overrides, RESULT_OK, request.petIndex(), updated.exp(), updated.maxExp());
+    } catch (BusinessRejectionException rejected) {
+      int code = rejectCode.get() != RESULT_OK ? rejectCode.get() : RESULT_INVALID_REQUEST;
+      GrowthState current = snapshot.get();
+      writeFeedReply(overrides, code, request.petIndex(), current.exp(), current.maxExp());
+    }
+  }
+
+  public static void evolvePet(
+      P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides) {
+    Integer petIndex = parseEvolvePetIndex(packet == null ? null : packet.body());
+    if (stateDao == null || characterId <= 0 || petIndex == null) {
+      writeEvolveReply(overrides, RESULT_INVALID_REQUEST, 0);
+      return;
+    }
+    ensureSchema(stateDao);
+    AtomicInteger rejectCode = new AtomicInteger(RESULT_OK);
+    try {
+      stateDao.runAtomic(
+          true, connection -> applyEvolveInTx(connection, characterId, petIndex, rejectCode));
+      writeEvolveReply(overrides, RESULT_OK, petIndex);
+    } catch (BusinessRejectionException rejected) {
+      int code = rejectCode.get() != RESULT_OK ? rejectCode.get() : RESULT_INVALID_REQUEST;
+      writeEvolveReply(overrides, code, petIndex);
+    }
+  }
+
+  private static GrowthState applyFeedInTx(
+      Connection connection,
+      int characterId,
+      FeedRequest request,
+      AtomicInteger rejectCode,
+      AtomicReference<GrowthState> snapshot)
+      throws SQLException {
+    GrowthState current = loadGrowthInTx(connection, characterId, request.petIndex());
+    snapshot.set(current);
+    if (current.exp() >= current.maxExp()) {
+      rejectCode.set(RESULT_EXP_ALREADY_FULL);
+      throw new BusinessRejectionException("kripet exp already at stage cap");
+    }
+    if (TradeModels.tableExists(connection, "character_inventory")) {
+      consumeExpCardsInTx(
+          connection, characterId, request.itemId(), request.cardCount(), rejectCode);
+    }
+    long gain = (long) request.cardCount() * DEFAULT_CARD_EXP;
+    int cappedExp = (int) Math.min(current.maxExp(), current.exp() + gain);
+    GrowthState next = new GrowthState(current.stage(), cappedExp, current.maxExp());
+    upsertGrowthInTx(connection, characterId, request.petIndex(), next);
+    return next;
+  }
+
+  private static GrowthState applyEvolveInTx(
+      Connection connection, int characterId, int petIndex, AtomicInteger rejectCode)
+      throws SQLException {
+    GrowthState current = loadGrowthInTx(connection, characterId, petIndex);
+    if (current.stage() >= MAX_STAGE) {
+      rejectCode.set(RESULT_MAX_STAGE_REACHED);
+      throw new BusinessRejectionException("kripet already at max stage");
+    }
+    if (current.exp() < current.maxExp()) {
+      rejectCode.set(RESULT_EXP_NOT_FULL);
+      throw new BusinessRejectionException("kripet exp below stage max_exp");
+    }
+    int nextStage = current.stage() + 1;
+    GrowthState next = new GrowthState(nextStage, 0, maxExpForStage(nextStage));
+    upsertGrowthInTx(connection, characterId, petIndex, next);
+    recordEvolutionRewardInTx(connection, characterId, petIndex, nextStage);
+    return next;
+  }
+
+  private static GrowthState loadGrowthInTx(
+      Connection connection, int characterId, int petIndex) throws SQLException {
+    String sql =
+        "SELECT stage, exp, max_exp FROM p12_kripet_growth WHERE character_id = ? AND pet_index = ?";
+    try (PreparedStatement statement = connection.prepareStatement(sql)) {
+      statement.setInt(1, characterId);
+      statement.setInt(2, petIndex);
+      try (ResultSet rows = statement.executeQuery()) {
+        if (!rows.next()) {
+          return initialState();
+        }
+        int stage = rows.getInt(1);
+        int exp = rows.getInt(2);
+        int maxExp = rows.getInt(3);
+        return new GrowthState(stage, exp, maxExp);
+      }
+    }
+  }
+
+  private static void upsertGrowthInTx(
+      Connection connection, int characterId, int petIndex, GrowthState state)
+      throws SQLException {
+    String sql =
+        "INSERT INTO p12_kripet_growth (character_id, pet_index, stage, exp, max_exp, updated_at) "
+            + "VALUES (?, ?, ?, ?, ?, ?) "
+            + "ON CONFLICT(character_id, pet_index) DO UPDATE SET "
+            + "stage = excluded.stage, exp = excluded.exp, max_exp = excluded.max_exp, "
+            + "updated_at = excluded.updated_at";
+    try (PreparedStatement statement = connection.prepareStatement(sql)) {
+      statement.setInt(1, characterId);
+      statement.setInt(2, petIndex);
+      statement.setInt(3, state.stage());
+      statement.setInt(4, state.exp());
+      statement.setInt(5, state.maxExp());
+      statement.setLong(6, System.currentTimeMillis());
+      statement.executeUpdate();
+    }
+  }
+
+  private static void recordEvolutionRewardInTx(
+      Connection connection, int characterId, int petIndex, int newStage) throws SQLException {
+    if (!TradeModels.tableExists(connection, "p12_event_progress")) {
+      return;
+    }
+    String key = "kripet_evolve_reward:pet_" + petIndex + ":stage_" + newStage;
+    String sql =
+        "INSERT INTO p12_event_progress (character_id, event_key, progress_value, updated_at) "
+            + "VALUES (?, ?, 1, ?) ON CONFLICT(character_id, event_key) DO NOTHING";
+    try (PreparedStatement statement = connection.prepareStatement(sql)) {
+      statement.setInt(1, characterId);
+      statement.setString(2, key);
+      statement.setLong(3, System.currentTimeMillis());
+      statement.executeUpdate();
+    }
+  }
+
+  private static void consumeExpCardsInTx(
+      Connection connection,
+      int characterId,
+      String itemId,
+      int needed,
+      AtomicInteger rejectCode)
+      throws SQLException {
+    List<StackRow> stacks = queryExpCardStacks(connection, characterId, itemId);
+    long owned = 0L;
+    for (StackRow row : stacks) {
+      owned += row.stackCount();
+    }
+    if (owned < needed) {
+      rejectCode.set(RESULT_INSUFFICIENT_EXP_CARD);
+      throw new BusinessRejectionException("insufficient kripet exp cards");
+    }
+    int remaining = needed;
+    for (StackRow row : stacks) {
+      if (remaining <= 0) {
+        break;
+      }
+      int take = Math.min(remaining, row.stackCount());
+      deductInventoryRow(connection, characterId, row, take);
+      remaining -= take;
+    }
+  }
+
+  private static List<StackRow> queryExpCardStacks(
+      Connection connection, int characterId, String itemId) throws SQLException {
+    boolean hasEquipped = StockLedgerRows.hasColumn(connection, "character_inventory", "equipped");
+    boolean exactItem = itemId != null && !itemId.isEmpty();
+    String itemClause =
+        exactItem
+            ? "AND item_id = ? "
+            : "AND (item_id = ? OR UPPER(item_id) LIKE '%KRIPET%EXP%CARD%') ";
+    String equippedClause = hasEquipped ? "AND equipped = 0 " : "";
+    String sql =
+        "SELECT id, stack_count FROM character_inventory WHERE character_id = ? "
+            + itemClause
+            + equippedClause
+            + "AND stack_count > 0 ORDER BY id ASC";
+    List<StackRow> stacks = new ArrayList<>();
+    try (PreparedStatement statement = connection.prepareStatement(sql)) {
+      statement.setInt(1, characterId);
+      statement.setString(2, exactItem ? itemId : DEFAULT_EXP_CARD_ITEM_ID);
+      try (ResultSet rows = statement.executeQuery()) {
+        while (rows.next()) {
+          stacks.add(new StackRow(rows.getLong(1), rows.getInt(2)));
+        }
+      }
+    }
+    return stacks;
+  }
+
+  private static void deductInventoryRow(
+      Connection connection, int characterId, StackRow row, int take) throws SQLException {
+    boolean deleteRow = take >= row.stackCount();
+    String sql =
+        deleteRow
+            ? "DELETE FROM character_inventory WHERE id = ? AND character_id = ? AND stack_count = ?"
+            : "UPDATE character_inventory SET stack_count = stack_count - ? "
+                + "WHERE id = ? AND character_id = ? AND stack_count = ?";
+    try (PreparedStatement statement = connection.prepareStatement(sql)) {
+      if (deleteRow) {
+        statement.setLong(1, row.rowId());
+        statement.setInt(2, characterId);
+        statement.setInt(3, row.stackCount());
+      } else {
+        statement.setInt(1, take);
+        statement.setLong(2, row.rowId());
+        statement.setInt(3, characterId);
+        statement.setInt(4, row.stackCount());
+      }
+      if (statement.executeUpdate() != 1) {
+        throw new SQLException("Failed to deduct kripet exp card row id=" + row.rowId());
+      }
+    }
+  }
+
+  private static FeedRequest parseFeedRequest(byte[] body) {
+    if (body == null || body.length < 4) {
+      return null;
+    }
+    int petIndex = P12WireDecoders.readIntAt(body, 0);
+    if (!isValidPetIndex(petIndex)) {
+      return null;
+    }
+    if (body.length == 4) {
+      return new FeedRequest(petIndex, 1, "");
+    }
+    if (body.length < 8) {
+      return null;
+    }
+    int cardCount = P12WireDecoders.readIntAt(body, 4);
+    if (cardCount <= 0 || cardCount > MAX_CARDS_PER_USE) {
+      return null;
+    }
+    if (body.length == 8) {
+      return new FeedRequest(petIndex, cardCount, "");
+    }
+    int nextOff = P12WireDecoders.nextWideStringOffset(body, 8);
+    if (nextOff != body.length) {
+      return null;
+    }
+    String itemId = P12WireDecoders.tryReadWideStringAt(body, 8).trim();
+    if (itemId.isEmpty()) {
+      return null;
+    }
+    return new FeedRequest(petIndex, cardCount, itemId);
+  }
+
+  private static Integer parseEvolvePetIndex(byte[] body) {
+    if (body == null || body.length != 4) {
+      return null;
+    }
+    int petIndex = P12WireDecoders.readIntAt(body, 0);
+    return isValidPetIndex(petIndex) ? petIndex : null;
+  }
+
+  private static boolean isValidPetIndex(int petIndex) {
+    return petIndex >= 0 && petIndex <= MAX_PET_INDEX;
+  }
+
+  private static GrowthState initialState() {
+    return new GrowthState(0, 0, STAGE_MAX_EXP[0]);
+  }
+
+  private static void writeFeedReply(
+      Map<String, Object> overrides, int result, int petIndex, int exp, int maxExp) {
+    overrides.put("Result", result);
+    overrides.put("PetIndex", petIndex);
+    overrides.put("ResultExp", exp);
+    overrides.put("MaxExp", maxExp);
+  }
+
+  private static void writeEvolveReply(
+      Map<String, Object> overrides, int result, int petIndex) {
+    overrides.put("Result", result);
+    overrides.put("Index", petIndex);
+  }
+}
