@@ -40,8 +40,6 @@ public final class StageCombatState {
   final org.jfzr.combat.ToughnessEngine toughness = new org.jfzr.combat.ToughnessEngine();
   NpcCombatStatsResolver formulas;
   DamageFormulaEngine damageEngine;
-  final Map<Long, org.jfzr.fairplay.FairPlayEnforcementEngine> integrity =
-      new java.util.HashMap<>();
   static final boolean CHECK_DAMAGE =
       Boolean.parseBoolean(System.getProperty("jfzr.p9.checkDamage", "true"));
   final Map<Long, Long> skillCooldownReadyMs = new java.util.HashMap<>();

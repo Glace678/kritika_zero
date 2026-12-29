@@ -249,14 +249,14 @@ final class StageProjectileContact {
             org.jfzr.admin.ServerTuning.factor(room.combatDb, "quarantine"),
             org.jfzr.admin.ServerTuning.factor(room.combatDb, "suspend"),
             30000);
-    var scorer =
-        room.integrity.computeIfAbsent(
-            owner, unused -> new org.jfzr.fairplay.FairPlayEnforcementEngine(policy));
-    scorer.configure(policy);
-    var decision = scorer.assess(owner, Math.max(0, System.nanoTime() / 1_000_000L), event);
-    boolean enforce = resolveEnforcement(room, decision, owner);
     String remoteIp = extractRemoteIp(clientSession);
+    org.jfzr.fairplay.FairPlayEnforcementEngine.Decision decision = null;
     try {
+      var scorer =
+          org.jfzr.fairplay.FairPlayRiskRegistry.engineFor(
+              room.combatDb, clientSession.account(), owner, policy);
+      decision = scorer.assessMonotonic(owner, System.currentTimeMillis(), event);
+      boolean enforce = resolveEnforcement(room, decision, owner);
       long banId =
           org.jfzr.fairplay.FairPlayBanStore.enforceDecision(
               room.combatDb, null, decision, clientSession.account(), remoteIp, enforce);
@@ -270,7 +270,9 @@ final class StageProjectileContact {
       // enforceDecision records SessionObservations only after WriteTxn commits, so this
       // fallback branch is the sole observation writer on persistence failure (no double-write).
       log.warn("[fairplay] Ban store failed, recording observation: {}", failure.getMessage());
-      org.jfzr.fairplay.SessionObservations.add(room.combatDb, decision);
+      if (decision != null) {
+        org.jfzr.fairplay.SessionObservations.add(room.combatDb, decision);
+      }
     }
   }
 

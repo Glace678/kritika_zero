@@ -265,6 +265,9 @@ public final class FairPlayValidatorRegression {
           "reopen");
     }
     verifyConcurrentJournal();
+    verifyNullSignalAtomicity();
+    verifyCadenceWindowCap();
+    verifyMonotonicEpochAndJournal();
     int[] values = normal(damageFormulaEngine, actor, npc, atk, cap);
     var out = new LinkedHashMap<String, Object>();
     out.put("scope", "in-process policy recommendations; no account action");
@@ -420,6 +423,69 @@ public final class FairPlayValidatorRegression {
       }
     } catch (Throwable failure) {
       errors.add(failure);
+    }
+  }
+
+  private static void verifyNullSignalAtomicity() {
+    var engine = fresh();
+    var initial = engine.assess(77, 1000L, new Signal(DAMAGE, 60, 200, 100, false));
+    check(Math.abs(initial.score() - 60.0) < 1e-9 && initial.at() == 1000L, "seed score 60");
+    boolean threw = false;
+    try {
+      engine.assess(77, 31_000L, null);
+    } catch (NullPointerException expected) {
+      threw = true;
+    }
+    check(threw, "null signal throws NPE");
+    var after = engine.assess(77, 1000L, Signal.OK);
+    check(after.at() == 1000L, "null signal must not mutate clock");
+    check(Math.abs(after.score() - 60.0) < 1e-9, "null signal must not decay score");
+  }
+
+  private static void verifyCadenceWindowCap() {
+    var engine = fresh();
+    var soft = new Signal(DAMAGE, 40, 1300, 1000, false);
+    Decision sixth = null;
+    Decision twelfth = null;
+    for (int step = 0; step < 12; step++) {
+      var decision = engine.assess(88, step * 30_000L, soft);
+      if (step == 5) {
+        sixth = decision;
+      } else if (step == 11) {
+        twelfth = decision;
+      }
+    }
+    check(sixth != null && sixth.grade() == Grade.QUARANTINE && sixth.score() >= 85.0,
+        "30s cadence escalates to QUARANTINE on long-window cap");
+    check(twelfth != null && twelfth.grade() == Grade.AUTO_SUSPEND && twelfth.score() >= 100.0,
+        "30s cadence escalates to AUTO_SUSPEND on suspend cap");
+
+    var cleanEngine = fresh();
+    for (int step = 0; step < 20; step++) {
+      var okDecision = cleanEngine.assess(89, step * 30_000L, Signal.OK);
+      check(okDecision.grade() == Grade.PASS && okDecision.score() == 0.0,
+          "OK signals never trigger long-window cap");
+    }
+  }
+
+  private static void verifyMonotonicEpochAndJournal() throws Exception {
+    var engine = fresh();
+    long epochMs = System.currentTimeMillis();
+    check(epochMs > 1_700_000_000_000L, "valid Unix epoch ms");
+    var first = engine.assessMonotonic(99, epochMs, new Signal(DAMAGE, 40, 1400, 1000, false));
+    check(first.at() == epochMs, "monotonic initial epoch");
+    var rolledBack =
+        engine.assessMonotonic(99, epochMs - 5_000L, new Signal(DAMAGE, 40, 1500, 1000, false));
+    check(rolledBack.at() == epochMs, "clock rollback clamped monotonically");
+    check(rolledBack.score() >= 80.0, "rolled-back violation still accumulates");
+
+    Path tmpDb = Files.createTempDirectory("p9-epoch-journal-").resolve("epoch.sqlite");
+    try (var db = new Database(tmpDb.toString());
+        var conn = db.open()) {
+      createJournal(conn);
+      journal(conn, first);
+      journal(conn, rolledBack);
+      check(verifyJournal(conn), "epoch journal hash chain valid");
     }
   }
 }

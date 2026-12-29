@@ -120,6 +120,7 @@ public final class LiveGmAndBanRegression {
         verifyConcurrentEnforceDecision(db, sessions);
         verifyEnforceDecisionRollbackAndSingleObservation(db, sessions);
         verifyBanDimensionsNormalizationAndFailClosed(dir);
+        verifyCrossRoomRiskRegistryAndEpoch(db, sessions, dir);
         verifySaveBackup(adminClient, base, aCookie, csrf);
         verifyHealthAndAudit(db, adminClient, base, aCookie);
       }
@@ -710,6 +711,54 @@ public final class LiveGmAndBanRegression {
       } else {
         System.setProperty("jfzr.p9.banCheckFailClosed", prevProp);
       }
+    }
+  }
+
+  private static void verifyCrossRoomRiskRegistryAndEpoch(
+      Database db, SessionManager sessions, Path dir) throws Exception {
+    var policy = FairPlayEnforcementEngine.Policy.standard();
+    var roomOne = new org.jfzr.protocol.StageCombatState();
+    var roomTwo = new org.jfzr.protocol.StageCombatState();
+    ok(roomOne != roomTwo, "simulated room recreation uses distinct StageCombatState");
+
+    var engineRoom1 = FairPlayRiskRegistry.engineFor(db, "PlayerCross", 101L, policy);
+    var engineRoom2 = FairPlayRiskRegistry.engineFor(db, "  playercross ", 102L, policy);
+    ok(engineRoom1 == engineRoom2, "same account across rooms and characters shares risk engine");
+
+    long epochMs = System.currentTimeMillis();
+    var soft = new Signal(Signal.Kind.DAMAGE, 40, 1300, 1000, false);
+    FairPlayEnforcementEngine.Decision last = null;
+    for (int i = 0; i < 6; i++) {
+      long charId = (i % 2 == 0) ? 101L : 102L;
+      var engine = FairPlayRiskRegistry.engineFor(db, "PlayerCross", charId, policy);
+      last = engine.assessMonotonic(charId, epochMs + i * 30_000L, soft);
+    }
+    ok(
+        last != null
+            && last.grade() == FairPlayEnforcementEngine.Grade.QUARANTINE
+            && last.at() >= epochMs,
+        "cross-room/cross-character accumulation reaches QUARANTINE with Unix epoch ms");
+
+    var rolledBack = engineRoom2.assessMonotonic(102L, epochMs, soft);
+    ok(rolledBack.at() == last.at(), "monotonic clock resists rollback in shared engine");
+    long banId =
+        FairPlayBanStore.enforceDecision(db, sessions, rolledBack, "PlayerCross", "10.0.0.9", true);
+    ok(banId > 0 && FairPlayBanStore.isBanned(db, "PlayerCross", 102L, ""),
+        "shared account quarantine persisted to ban store");
+
+    var fallbackA = FairPlayRiskRegistry.engineFor(db, "  ", 201L, policy);
+    var fallbackB = FairPlayRiskRegistry.engineFor(db, "", 202L, policy);
+    var fallbackAReuse = FairPlayRiskRegistry.engineFor(db, null, 201L, policy);
+    ok(fallbackA == fallbackAReuse && fallbackA != fallbackB,
+        "blank account falls back to char:<id>");
+
+    Path otherDbPath = dir.resolve("isolated-risk.db");
+    try (Database otherDb = new Database(otherDbPath.toString())) {
+      var isolated = FairPlayRiskRegistry.engineFor(otherDb, "PlayerCross", 101L, policy);
+      ok(isolated != engineRoom1, "distinct Database instances isolate risk registries");
+      var freshDec = isolated.assessMonotonic(101L, epochMs, soft);
+      ok(freshDec.grade() == FairPlayEnforcementEngine.Grade.OBSERVE,
+          "isolated Database starts with clean score");
     }
   }
 
