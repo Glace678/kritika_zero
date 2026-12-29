@@ -151,6 +151,14 @@ public final class Phase9GameplayRouter {
       value = handler.execute(request, world, actor, nanos);
     } catch (IllegalArgumentException | ArithmeticException | P12WaveStateDao.BusinessRejectionException rejected) {
       status = 1;
+    } catch (IllegalStateException rejected) {
+      if ("Market".equals(request.shape().system())
+          && !Phase9Auction.isEnabled()
+          && rejected.getCause() == null) {
+        status = 1;
+      } else {
+        throw rejected;
+      }
     }
     Phase9Expansion.observe(game, inputPacket.opcode(), status == 0);
     return Phase9Replies.encode(
