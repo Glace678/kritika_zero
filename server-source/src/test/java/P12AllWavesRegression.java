@@ -195,6 +195,19 @@ public final class P12AllWavesRegression {
     byte[] bfBody = new PacketWriter().u32(2).u64(998877L).bytes(RoleListBuilder.wstr("BestPal")).toByteArray();
     P12WaveRouter.dispatch(
         database, clientSession, new Packet(P12FriendMentorService.OP_RESP_ADD_BEST_FRIEND, bfBody), sink::add);
+    Map<String, Object> rejectedBf =
+        P12BinaryWireCodec.decodeReply(
+            P12BinaryWireCodec.route(P12FriendMentorService.OP_RESP_ADD_BEST_FRIEND), sink.get(0).body());
+    check(((Number) rejectedBf.get("Result")).intValue() != 0, "second best friend rejected while SoulMate bound");
+
+    sink.clear();
+    P12WaveRouter.dispatch(
+        database, clientSession, new Packet(P12FriendMentorService.OP_CANCEL_BEST_FRIEND, new byte[0]), sink::add);
+    check(!stateDao.loadFriendRelations(characterId).containsKey("SoulMate"), "SoulMate best friend cancelled");
+
+    sink.clear();
+    P12WaveRouter.dispatch(
+        database, clientSession, new Packet(P12FriendMentorService.OP_RESP_ADD_BEST_FRIEND, bfBody), sink::add);
     Map<String, Object> decBf =
         P12BinaryWireCodec.decodeReply(
             P12BinaryWireCodec.route(P12FriendMentorService.OP_RESP_ADD_BEST_FRIEND), sink.get(0).body());
@@ -547,6 +560,162 @@ public final class P12AllWavesRegression {
         "unblocked user can apply mentor");
     check(P12FriendMentorService.listBindings(stateDao, 7007).size() == 1,
         "unblocked mentor apply created binding");
+  }
+
+
+  private static void verifySocialQuotasAndMentorLimits(Path path) throws Exception {
+    try (Database quotaDb = new Database(path.toString())) {
+      try {
+        seedQuotaDirectory(quotaDb);
+        Session actor = makeSession(7001, 42001, "QuotaActor");
+        actor.accountId(420001L);
+        verifyFriendAndBlockedQuotas(quotaDb, actor);
+        verifyMentorQuotasAndDedup(quotaDb);
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(quotaDb);
+      }
+    } finally {
+      Files.deleteIfExists(path);
+      Files.deleteIfExists(Path.of(path + "-wal"));
+      Files.deleteIfExists(Path.of(path + "-shm"));
+    }
+  }
+
+  private static void seedQuotaDirectory(Database db) throws Exception {
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("CREATE TABLE account(id INTEGER PRIMARY KEY, login TEXT NOT NULL UNIQUE, banned INTEGER NOT NULL DEFAULT 0)");
+      st.execute("CREATE TABLE game_character(id INTEGER PRIMARY KEY, account_id INTEGER, name TEXT NOT NULL UNIQUE, "
+          + "level INTEGER NOT NULL DEFAULT 1, gold INTEGER NOT NULL DEFAULT 5000, delete_at TEXT)");
+      st.execute("INSERT INTO account(id,login) VALUES(420001,'QuotaActor'),(420002,'SameAcctPeer')");
+      st.execute("INSERT INTO game_character(id,account_id,name,level,gold,delete_at) VALUES"
+          + "(7001,420001,'QuotaActor',50,5000,NULL),(7002,420001,'QuotaAlt',50,5000,NULL)");
+      for (int i = 1; i <= 105; i++) {
+        long accId = 500000L + i;
+        int charId = 8000 + i;
+        st.execute("INSERT INTO account(id,login) VALUES(" + accId + ",'Peer" + i + "')");
+        st.execute("INSERT INTO game_character(id,account_id,name,level,gold,delete_at) VALUES("
+            + charId + "," + accId + ",'Peer" + i + "',30,5000,NULL)");
+      }
+      for (int i = 1; i <= 105; i++) {
+        long accId = 600000L + i;
+        int charId = 9000 + i;
+        st.execute("INSERT INTO account(id,login) VALUES(" + accId + ",'Block" + i + "')");
+        st.execute("INSERT INTO game_character(id,account_id,name,level,gold,delete_at) VALUES("
+            + charId + "," + accId + ",'Block" + i + "',30,5000,NULL)");
+      }
+    }
+  }
+
+  private static int dispatchResultCode(Database db, Session session, int opcode, byte[] body) {
+    List<Packet> sink = new ArrayList<>();
+    P12WaveRouter.dispatch(db, session, new Packet(opcode, body), sink::add);
+    Map<String, Object> decoded =
+        P12BinaryWireCodec.decodeReply(P12BinaryWireCodec.route(opcode), sink.get(0).body());
+    Object res = decoded.get("Result");
+    return res instanceof Boolean b ? (b ? 0 : 1) : ((Number) res).intValue();
+  }
+
+  private static void verifyFriendAndBlockedQuotas(Database db, Session actor) {
+    for (int i = 1; i <= 100; i++) {
+      byte[] body = new PacketWriter()
+          .bytes(RoleListBuilder.wstr("Peer" + i))
+          .bytes(RoleListBuilder.wstr("QuotaActor"))
+          .toByteArray();
+      check(dispatchResultCode(db, actor, P12SocialService.OP_ADD_FRIEND, body) == 0, "friend #" + i + " added");
+    }
+    byte[] friend101 = new PacketWriter()
+        .bytes(RoleListBuilder.wstr("Peer101"))
+        .bytes(RoleListBuilder.wstr("QuotaActor"))
+        .toByteArray();
+    check(dispatchResultCode(db, actor, P12SocialService.OP_ADD_FRIEND, friend101) != 0, "101st friend rejected");
+    byte[] friend1Repeat = new PacketWriter()
+        .bytes(RoleListBuilder.wstr("Peer1"))
+        .bytes(RoleListBuilder.wstr("QuotaActor"))
+        .toByteArray();
+    check(dispatchResultCode(db, actor, P12SocialService.OP_ADD_FRIEND, friend1Repeat) == 0, "existing friend idempotent");
+    check(dispatchResultCode(db, actor, P12FriendMentorService.OP_DELETE_FRIEND, friend1Repeat) == 0, "delete 1 friend");
+    check(dispatchResultCode(db, actor, P12SocialService.OP_ADD_FRIEND, friend101) == 0, "101st friend allowed after delete");
+
+    for (int i = 1; i <= 100; i++) {
+      check(
+          dispatchResultCode(db, actor, P12SocialService.OP_ADD_BLOCKING, RoleListBuilder.wstr("Block" + i)) == 0,
+          "blocked #" + i + " added");
+    }
+    check(
+        dispatchResultCode(db, actor, P12SocialService.OP_ADD_BLOCKING, RoleListBuilder.wstr("Block101")) != 0,
+        "101st blocked rejected");
+    check(
+        dispatchResultCode(db, actor, P12SocialService.OP_ADD_BLOCKING, RoleListBuilder.wstr("Peer2")) != 0,
+        "friend-to-blocked conversion respects blocked limit");
+    check(
+        dispatchResultCode(db, actor, P12SocialService.OP_ADD_BLOCKING, RoleListBuilder.wstr("Block1")) == 0,
+        "existing blocked idempotent");
+    check(
+        dispatchResultCode(db, actor, P12FriendMentorService.OP_DELETE_BLOCKING, RoleListBuilder.wstr("Block1")) == 0,
+        "delete 1 blocked");
+    check(
+        dispatchResultCode(db, actor, P12SocialService.OP_ADD_BLOCKING, RoleListBuilder.wstr("Block101")) == 0,
+        "101st blocked allowed after delete");
+  }
+
+  private static void expectBusinessRejection(Runnable action, String label) {
+    try {
+      action.run();
+    } catch (P12WaveStateDao.BusinessRejectionException expected) {
+      assertions++;
+      return;
+    }
+    throw new AssertionError("Expected BusinessRejectionException: " + label);
+  }
+
+  private static void verifyMentorQuotasAndDedup(Database db) throws Exception {
+    P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+    expectBusinessRejection(() -> P12FriendMentorService.applyMentor(dao, 1L, 7001L, 7002L), "same account mentor");
+
+    long b1 = P12FriendMentorService.applyMentor(dao, 1L, 7001L, 8001L);
+    expectBusinessRejection(() -> P12FriendMentorService.applyMentor(dao, 1L, 7001L, 8001L), "duplicate pending pair");
+    expectBusinessRejection(() -> P12FriendMentorService.applyMentor(dao, 1L, 8001L, 7001L), "reverse pending pair");
+    check(P12FriendMentorService.replyMentor(dao, 7001L, b1, true), "accept first mentor binding");
+    expectBusinessRejection(() -> P12FriendMentorService.applyMentor(dao, 1L, 7001L, 8001L), "duplicate active pair");
+    P12FriendMentorService.recordMilestone(dao, b1, P12FriendMentorService.GRADUATION_POINTS);
+    check(P12FriendMentorService.claimGraduation(dao, b1), "graduate pair once");
+    expectBusinessRejection(() -> P12FriendMentorService.applyMentor(dao, 1L, 7001L, 8001L), "rebind graduated pair");
+    expectBusinessRejection(() -> P12FriendMentorService.applyMentor(dao, 1L, 8001L, 7001L), "reverse graduated pair");
+
+    // Partial unique index enforces pair uniqueness at SQLite level
+    boolean indexBlocked = false;
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("INSERT INTO p12_mentor_binding(regist_id,mentor_id,apprentice_id,status,milestone_points,graduation_claimed,updated_at) "
+          + "VALUES(1,7001,8001,'PENDING',0,0,1)");
+    } catch (java.sql.SQLException ex) {
+      indexBlocked = true;
+    }
+    check(indexBlocked, "idx_p12_mentor_pair_unique blocks duplicate pair insert");
+
+    // Pending application limit (10)
+    for (int i = 1; i <= 10; i++) {
+      P12FriendMentorService.applyMentor(dao, i, 8010L + i, 8002L);
+    }
+    expectBusinessRejection(() -> P12FriendMentorService.applyMentor(dao, 11L, 8021L, 8002L), "11th pending rejected");
+
+    // Apprentice active mentor limit (1) on concurrent pending replies
+    long pA = P12FriendMentorService.applyMentor(dao, 1L, 8030L, 8003L);
+    long pB = P12FriendMentorService.applyMentor(dao, 2L, 8031L, 8003L);
+    check(P12FriendMentorService.replyMentor(dao, 8030L, pA, true), "first mentor accepted");
+    check(!P12FriendMentorService.replyMentor(dao, 8031L, pB, true), "second mentor reply rejected at apprentice limit");
+
+    // Mentor active apprentice limit (3) on concurrent pending replies + slot release after BROKEN
+    long m1 = P12FriendMentorService.applyMentor(dao, 1L, 8040L, 8041L);
+    long m2 = P12FriendMentorService.applyMentor(dao, 1L, 8040L, 8042L);
+    long m3 = P12FriendMentorService.applyMentor(dao, 1L, 8040L, 8043L);
+    long m4 = P12FriendMentorService.applyMentor(dao, 1L, 8040L, 8044L);
+    check(P12FriendMentorService.replyMentor(dao, 8040L, m1, true), "mentor active slot 1");
+    check(P12FriendMentorService.replyMentor(dao, 8040L, m2, true), "mentor active slot 2");
+    check(P12FriendMentorService.replyMentor(dao, 8040L, m3, true), "mentor active slot 3");
+    check(!P12FriendMentorService.replyMentor(dao, 8040L, m4, true), "mentor 4th active reply rejected");
+    expectBusinessRejection(() -> P12FriendMentorService.applyMentor(dao, 1L, 8040L, 8045L), "mentor full on apply");
+    P12FriendMentorService.breakOrDeleteMentor(dao, 8041L, false);
+    check(P12FriendMentorService.replyMentor(dao, 8040L, m4, true), "mentor 4th reply succeeds after BROKEN frees slot");
   }
 
   private static void verifyAll482Routes(Database database, Session clientSession) {
@@ -1383,6 +1552,7 @@ public final class P12AllWavesRegression {
     try {
       Session clientSession = makeSession(7001, 42001, "AetherTester");
       verifyFriendDirectory(tempDir.resolve("friends.db"));
+      verifySocialQuotasAndMentorLimits(tempDir.resolve("social-quotas.db"));
       verifyAll482Routes(database, clientSession);
       verifyAll904S2cCatalog();
       verifyBinaryFixedStructs(database, clientSession);

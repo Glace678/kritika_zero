@@ -17,6 +17,9 @@ final class FriendLedger {
   static final String BEST = "BEST_FRIEND";
   static final String FRIEND = "FRIEND";
   static final String BLOCKED = "BLOCKED";
+  static final int MAX_BEST_FRIENDS = 1;
+  static final int MAX_FRIENDS = 100;
+  static final int MAX_BLOCKED = 100;
 
   private final Connection connection;
   private final CommunityIdentity actor;
@@ -84,6 +87,10 @@ final class FriendLedger {
   }
 
   long save(String name, String kind) throws SQLException {
+    int limit = quotaLimit(kind);
+    if (!hasRelation(name, kind)) {
+      require(countByKind(kind) < limit, "relation_limit_reached");
+    }
     String sql = """
         INSERT INTO p12_friend_relation(character_id,target_name,relation_type,memo,updated_at)
         VALUES(?,?,?,'',?)
@@ -101,6 +108,48 @@ final class FriendLedger {
       try (ResultSet rows = statement.executeQuery()) {
         require(rows.next(), "conflicting relationship");
         return rows.getLong(1);
+      }
+    }
+  }
+
+  private static int quotaLimit(String kind) {
+    if (BEST.equals(kind)) {
+      return MAX_BEST_FRIENDS;
+    }
+    if (FRIEND.equals(kind)) {
+      return MAX_FRIENDS;
+    }
+    if (BLOCKED.equals(kind)) {
+      return MAX_BLOCKED;
+    }
+    require(false, "unsupported_relation_type");
+    return 0;
+  }
+
+  private boolean hasRelation(String name, String kind) throws SQLException {
+    String sql = """
+        SELECT 1 FROM p12_friend_relation
+        WHERE character_id=? AND target_name=? AND relation_type=? LIMIT 1
+        """;
+    try (PreparedStatement statement = connection.prepareStatement(sql)) {
+      statement.setInt(1, actor.characterId());
+      statement.setString(2, name);
+      statement.setString(3, kind);
+      try (ResultSet rows = statement.executeQuery()) {
+        return rows.next();
+      }
+    }
+  }
+
+  private int countByKind(String kind) throws SQLException {
+    String sql = """
+        SELECT COUNT(*) FROM p12_friend_relation WHERE character_id=? AND relation_type=?
+        """;
+    try (PreparedStatement statement = connection.prepareStatement(sql)) {
+      statement.setInt(1, actor.characterId());
+      statement.setString(2, kind);
+      try (ResultSet rows = statement.executeQuery()) {
+        return rows.next() ? rows.getInt(1) : 0;
       }
     }
   }

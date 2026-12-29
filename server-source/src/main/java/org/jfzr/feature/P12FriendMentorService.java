@@ -75,6 +75,9 @@ public final class P12FriendMentorService {
   public static final int GRADUATION_POINTS = 100;
   public static final long GRADUATION_GOLD = 10_000L;
   public static final int GRADUATION_ESSENCE = 5;
+  public static final int MAX_ACTIVE_APPRENTICES_PER_MENTOR = 3;
+  public static final int MAX_ACTIVE_MENTORS_PER_APPRENTICE = 1;
+  public static final int MAX_PENDING_MENTOR_APPLICATIONS = 10;
 
   private P12FriendMentorService() {}
 
@@ -105,6 +108,12 @@ public final class P12FriendMentorService {
             graduation_claimed INTEGER NOT NULL DEFAULT 0,
             updated_at INTEGER NOT NULL
           )
+          """);
+      st.execute(
+          """
+          CREATE UNIQUE INDEX IF NOT EXISTS idx_p12_mentor_pair_unique
+          ON p12_mentor_binding(mentor_id, apprentice_id)
+          WHERE status IN ('PENDING','ACTIVE','GRADUATED')
           """);
       st.execute(
           """
@@ -289,6 +298,8 @@ public final class P12FriendMentorService {
           requireActiveMentorRegistration(conn, registId, mentorId);
 
           requireNotBlockedByMentor(conn, mentorId, apprenticeId);
+
+          validateMentorApplication(conn, mentorId, apprenticeId);
           exec(
               conn,
               "INSERT INTO p12_mentor_binding(regist_id,mentor_id,apprentice_id,status,milestone_points,graduation_claimed,updated_at) "
@@ -359,6 +370,12 @@ public final class P12FriendMentorService {
         true,
         conn -> {
           ensureMentorSchema(conn);
+          if (accept) {
+            long apprenticeId = findPendingApprenticeId(conn, applyId, mentorId);
+            if (apprenticeId <= 0 || !hasActiveMentorRoom(conn, mentorId, apprenticeId)) {
+              return false;
+            }
+          }
           int n =
               exec(
                   conn,
@@ -369,6 +386,67 @@ public final class P12FriendMentorService {
                   mentorId);
           return n == 1;
         });
+  }
+
+  private static void validateMentorApplication(Connection conn, long mentorId, long apprenticeId)
+      throws SQLException {
+    if (loadActiveAccountId(conn, mentorId) == loadActiveAccountId(conn, apprenticeId)) {
+      throw new BusinessRejectionException("same_account_mentor_forbidden");
+    }
+    long existingPair =
+        scalar(
+            conn,
+            "SELECT COUNT(*) FROM p12_mentor_binding WHERE status IN ('PENDING','ACTIVE','GRADUATED') "
+                + "AND ((mentor_id=? AND apprentice_id=?) OR (mentor_id=? AND apprentice_id=?))",
+            mentorId,
+            apprenticeId,
+            apprenticeId,
+            mentorId);
+    if (existingPair > 0) {
+      throw new BusinessRejectionException("mentor_pair_already_bound");
+    }
+    if (scalar(conn, "SELECT COUNT(*) FROM p12_mentor_binding WHERE apprentice_id=? AND status='PENDING'", apprenticeId)
+        >= MAX_PENDING_MENTOR_APPLICATIONS) {
+      throw new BusinessRejectionException("mentor_pending_limit_reached");
+    }
+    if (!hasActiveMentorRoom(conn, mentorId, apprenticeId)) {
+      throw new BusinessRejectionException("mentor_active_limit_reached");
+    }
+  }
+
+  private static long loadActiveAccountId(Connection conn, long characterId) throws SQLException {
+    String sql = "SELECT account_id FROM game_character WHERE id=? AND delete_at IS NULL";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          throw new BusinessRejectionException("mentor_character_not_found");
+        }
+        return rs.getLong(1);
+      }
+    }
+  }
+
+  private static long findPendingApprenticeId(Connection conn, long applyId, long mentorId)
+      throws SQLException {
+    String sql = "SELECT apprentice_id FROM p12_mentor_binding WHERE id=? AND mentor_id=? AND status='PENDING'";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, applyId);
+      ps.setLong(2, mentorId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getLong(1) : 0L;
+      }
+    }
+  }
+
+  private static boolean hasActiveMentorRoom(Connection conn, long mentorId, long apprenticeId)
+      throws SQLException {
+    long mentorActive =
+        scalar(conn, "SELECT COUNT(*) FROM p12_mentor_binding WHERE mentor_id=? AND status='ACTIVE'", mentorId);
+    long apprenticeActive =
+        scalar(conn, "SELECT COUNT(*) FROM p12_mentor_binding WHERE apprentice_id=? AND status='ACTIVE'", apprenticeId);
+    return mentorActive < MAX_ACTIVE_APPRENTICES_PER_MENTOR
+        && apprenticeActive < MAX_ACTIVE_MENTORS_PER_APPRENTICE;
   }
 
   public static void breakOrDeleteMentor(P12WaveStateDao stateDao, long actorId, boolean deleteRegist) {
