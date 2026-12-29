@@ -79,6 +79,9 @@ public final class TownShopSync {
       throws Exception {
     tx.execute("BEGIN IMMEDIATE");
     try {
+      if (!P12EconomyService.enforceRuntimeArbitrageGuard(new P12WaveStateDao(db))) {
+        throw new BusinessRejectionException("Runtime shop arbitrage guard active");
+      }
       ShopActor actor = readShopActor(connection, id);
       int shop = readCanonicalShop(connection, vendor);
       long wallet = actor.gold();
@@ -97,7 +100,7 @@ public final class TownShopSync {
         wallet = sale.gold();
       }
       updateShopWallet(connection, id, wallet);
-      if (buy && db.solo().enabled() && UnifiedGameLedgerRepository.enabled()
+      if (buy && UnifiedGameLedgerRepository.enabled()
           && StockIdentity.hasIdentityColumns(connection)) {
         TownPurchaseJournal.record(connection,
             new TownPurchaseJournal.Receipt(id, actor.gold(), wallet, actor.dia(), units, add));
@@ -238,7 +241,7 @@ public final class TownShopSync {
     try (var findCharacterInventory =
         connection.prepareStatement(
             "SELECT v.id,v.stack_count,i.SellPrice,i.PriceCategory,i.Grade,CAST(i.ItemLevel"
-                + " AS INTEGER),i.CanSellTotheShop FROM character_inventory v JOIN ItemInfo i"
+                + " AS INTEGER),i.CanSellTotheShop,i.Id FROM character_inventory v JOIN ItemInfo i"
                 + " ON i.row_id=v.item_row_id WHERE v.character_id=? AND v.tab=? AND"
                 + " v.slot_index=? AND v.equipped=0")) {
       findCharacterInventory.setLong(1, id);
@@ -252,7 +255,7 @@ public final class TownShopSync {
           throw new IllegalArgumentException("Item cannot be sold");
         }
 
-        long price = sellingPrice(db, rows2);
+        long price = sellingPrice(connection, db, rows2);
         long instance = rows2.getLong(1);
         int count = rows2.getInt(2);
         long proceeds = Math.multiplyExact(price, n);
@@ -280,7 +283,8 @@ public final class TownShopSync {
     }
   }
 
-  private static long sellingPrice(Database db, ResultSet item) throws SQLException {
+  private static long sellingPrice(Connection connection, Database db, ResultSet item)
+      throws SQLException {
     long price = item.getLong(3);
     if (item.wasNull() || price < 0) {
       if (!db.solo().enabled()) {
@@ -290,11 +294,38 @@ public final class TownShopSync {
       price =
           org.jfzr.balance.SoloEconomy.sell(
               item.getInt(6), item.getString(5), item.getString(4));
+      verifyFallbackSellPrice(connection, item.getString(8), price);
     }
     if (price <= 0) {
       throw new IllegalArgumentException("Unsellable item");
     }
     return price;
+  }
+
+  private static void verifyFallbackSellPrice(
+      Connection connection, String itemId, long fallbackPrice) throws SQLException {
+    if (fallbackPrice <= 0 || itemId == null || itemId.isBlank()) {
+      return;
+    }
+    try (var query =
+        connection.prepareStatement(
+            "SELECT MIN(CAST(si.Price_Gold AS INTEGER)"
+                + " / CASE WHEN CAST(si.OutputItemStackCount AS INTEGER) > 0"
+                + " THEN CAST(si.OutputItemStackCount AS INTEGER) ELSE 1 END)"
+                + " FROM SellItem si"
+                + " WHERE si.OutputItemId=?"
+                + " AND (si.RowKind IS NULL OR si.RowKind='GOODS')"
+                + " AND CAST(si.Price_Gold AS INTEGER)>0")) {
+      query.setString(1, itemId);
+      try (var rows = query.executeQuery()) {
+        if (rows.next()) {
+          long minUnitBuyGold = rows.getLong(1);
+          if (!rows.wasNull() && fallbackPrice > minUnitBuyGold) {
+            throw new BusinessRejectionException("Fallback sell price exceeds shop buy price");
+          }
+        }
+      }
+    }
   }
 
   private static void updateSoldInventory(

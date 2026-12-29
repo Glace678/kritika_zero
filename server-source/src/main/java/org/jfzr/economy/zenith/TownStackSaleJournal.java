@@ -70,7 +70,7 @@ public final class TownStackSaleJournal {
 
   public static Sale capture(Connection db, Database database, long owner, long row,
       int count, int units, long unitGold) throws SQLException {
-    if (units <= 0 || units > count || !database.solo().enabled()
+    if (units <= 0 || units > count
         || !UnifiedGameLedgerRepository.enabled() || !StockIdentity.hasIdentityColumns(db)) {
       return null;
     }
@@ -123,7 +123,7 @@ public final class TownStackSaleJournal {
   }
 
   public static Repurchase tracked(Connection connection, Database database, Lot lot) throws SQLException {
-    if (!database.solo().enabled() || !UnifiedGameLedgerRepository.enabled()
+    if (!UnifiedGameLedgerRepository.enabled()
         || !StockIdentity.table(connection, "economy_ledger_tx")) {
       return null;
     }

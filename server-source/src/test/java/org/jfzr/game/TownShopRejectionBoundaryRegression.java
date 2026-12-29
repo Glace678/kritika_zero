@@ -13,10 +13,14 @@ import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Properties;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
+import org.jfzr.economy.BuyBackService;
+import org.jfzr.feature.P12EconomyService;
 import org.jfzr.handler.GameHandler;
 import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.ItemHash;
@@ -30,8 +34,11 @@ public final class TownShopRejectionBoundaryRegression {
   private static final String VENDOR = "Ep01VillageMerchant_Boundary";
   private static final String ITEM_OVERFLOW = "Boundary_Overflow_Mat";
   private static final String ITEM_NORMAL = "Boundary_Normal_Mat";
+  private static final String ITEM_FALLBACK_ARB = "Boundary_Fallback_Arb_Equip";
   private static final long INITIAL_GOLD = 50_000L;
   private static final int OFFER_OVERFLOW = 9001;
+  private static final int OFFER_NORMAL = 9002;
+  private static final int OFFER_FALLBACK_ARB = 9003;
   private static final long OVERFLOW_UNIT_PRICE = (Long.MAX_VALUE / 2L) + 17L;
 
   private TownShopRejectionBoundaryRegression() {}
@@ -53,14 +60,20 @@ public final class TownShopRejectionBoundaryRegression {
           Session session = prepareSession(ctx, channel);
           verifySellMultiplyOverflow(db, handler, session, channel);
           verifySellAddOverflow(db, handler, session, channel);
+          verifySellNativeGoldBound(db, handler, session, channel);
           verifyBuyMultiplyOverflow(db, handler, session, channel);
           verifyPartialSellDuplicateUid(db, handler, session, channel);
           verifyDirectCallerContract(db);
           verifyUnexpectedDbFailureRethrows(ctx, db, handler, session, channel);
+          verifyRuntimeArbitrageGuard(db, handler, session, channel);
+          verifyFallbackSellArbitrageGuard(db, handler, session, channel);
+          verifyConcurrentSellAndRepurchase(db);
+          verifyLedgerInsertFailureRollsBack(ctx, db, session, channel);
         } finally {
           channel.finishAndReleaseAll();
         }
       }
+      verifyNonSoloTownShopLedger(work, resourceRoot);
     } finally {
       deleteTree(work);
     }
@@ -93,7 +106,21 @@ public final class TownShopRejectionBoundaryRegression {
           + "Price_Mileage INTEGER)");
       sql.execute("CREATE TABLE IF NOT EXISTS ItemInfo("
           + "row_id INTEGER PRIMARY KEY, Id TEXT, SellPrice INTEGER, PriceCategory TEXT, "
-          + "Grade TEXT, ItemLevel INTEGER, CanSellTotheShop TEXT, MaxStackCount INTEGER)");
+          + "Grade TEXT, ItemLevel INTEGER, CanSellTotheShop TEXT, MaxStackCount INTEGER, "
+          + "InventoryTab TEXT DEFAULT 'MATERIAL', MaxPossessionLimit INTEGER DEFAULT 0, "
+          + "EquipInfo_MaxDurability REAL DEFAULT 100.0, EquipInfo_EquipPart TEXT DEFAULT 'NONE', "
+          + "src_file TEXT DEFAULT '', EquipInfo_Status_key TEXT DEFAULT '', "
+          + "EquipInfo_Status_value TEXT DEFAULT '')");
+      sql.execute("CREATE TABLE IF NOT EXISTS item_detail("
+          + "equip_id INTEGER PRIMARY KEY, attack_power REAL DEFAULT 0.0)");
+      sql.execute("CREATE TABLE IF NOT EXISTS inventory_tab_map("
+          + "tab_value INTEGER PRIMARY KEY, scope TEXT NOT NULL, code TEXT NOT NULL, "
+          + "name_cn TEXT NOT NULL, evidence TEXT)");
+      sql.execute("CREATE TABLE IF NOT EXISTS InventoryExtendLevelInfo("
+          + "ExpandLevel INTEGER, SlotSize INTEGER, CashInventoryNumber INTEGER, src_file TEXT)");
+      sql.execute("CREATE TABLE IF NOT EXISTS character_inventory_expansion("
+          + "character_id INTEGER PRIMARY KEY, paid_expand_level INTEGER NOT NULL DEFAULT 0, "
+          + "updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)");
       sql.execute("CREATE TABLE IF NOT EXISTS character_inventory("
           + "id INTEGER PRIMARY KEY, character_id INTEGER, item_row_id INTEGER, item_id TEXT, "
           + "tab INTEGER NOT NULL DEFAULT 0, slot_key INTEGER, slot_index INTEGER, "
@@ -106,18 +133,25 @@ public final class TownShopRejectionBoundaryRegression {
       sql.execute("CREATE TABLE IF NOT EXISTS solo_enhance_blessing("
           + "instance_id INTEGER, character_id INTEGER, misses INTEGER DEFAULT 0)");
       ensureColumn(connection, "game_character", "dia", "dia INTEGER NOT NULL DEFAULT 0");
+      sql.execute("INSERT OR IGNORE INTO inventory_tab_map VALUES"
+          + "(0,'ROLE','EQUIP','装备',''),(1,'ROLE','CONSUME','消耗',''),"
+          + "(3,'ROLE','MATERIAL','材料','')");
+      sql.execute("INSERT INTO InventoryExtendLevelInfo VALUES(1,24,0,'GeneralInfo_CN.xml')");
       sql.execute("INSERT INTO ClassInfo(row_id, ClassType, Id) VALUES(1, 1, 'F_WARRIOR')");
       sql.execute("INSERT INTO ShopInfo(row_id, IsCanonical) VALUES(10, 1)");
       sql.execute("INSERT INTO FixedNpcInfo(row_id, Id, Shop_table, Shop_row_id) "
           + "VALUES(1, '" + VENDOR + "', 'ShopInfo', 10)");
       sql.execute("INSERT INTO ItemInfo(row_id, Id, SellPrice, PriceCategory, Grade, ItemLevel, "
-          + "CanSellTotheShop, MaxStackCount) VALUES"
-          + "(101, '" + ITEM_OVERFLOW + "', " + OVERFLOW_UNIT_PRICE + ", 'NORMAL', 'COMMON', 1, 'true', 99),"
-          + "(102, '" + ITEM_NORMAL + "', 100, 'NORMAL', 'COMMON', 1, 'true', 99)");
+          + "CanSellTotheShop, MaxStackCount, InventoryTab) VALUES"
+          + "(101, '" + ITEM_OVERFLOW + "', " + OVERFLOW_UNIT_PRICE + ", 'NORMAL', 'COMMON', 1, 'true', 99, 'MATERIAL'),"
+          + "(102, '" + ITEM_NORMAL + "', 100, 'NORMAL', 'COMMON', 1, 'true', 99, 'MATERIAL'),"
+          + "(103, '" + ITEM_FALLBACK_ARB + "', NULL, 'EQUIPMENT', 'RARE', 10, 'true', 1, 'EQUIP')");
       sql.execute("INSERT INTO SellItem(row_id, RowKind, Shop_row_id, Id, OutputItemId, "
           + "Price_Gold, OutputItemStackCount) VALUES"
           + "(1, 'GOODS', 10, '" + OFFER_OVERFLOW + "', '" + ITEM_NORMAL + "', "
-          + OVERFLOW_UNIT_PRICE + ", 1)");
+          + OVERFLOW_UNIT_PRICE + ", 1),"
+          + "(2, 'GOODS', 10, '" + OFFER_NORMAL + "', '" + ITEM_NORMAL + "', 200, 1),"
+          + "(3, 'GOODS', 10, '" + OFFER_FALLBACK_ARB + "', '" + ITEM_FALLBACK_ARB + "', 50, 1)");
       sql.execute("INSERT INTO account(id, login, password_hash) VALUES(1, 'shop-boundary', '')");
       sql.execute("INSERT INTO game_character(id, account_id, slot_index, name, class_id, level, gold, dia) "
           + "VALUES(1, 1, 0, 'ShopGuard', 1, 70, " + INITIAL_GOLD + ", 0)");
@@ -231,6 +265,296 @@ public final class TownShopRejectionBoundaryRegression {
         sql.execute("DROP TRIGGER IF EXISTS abort_shop_sale");
       }
     }
+  }
+
+  private static void verifySellNativeGoldBound(
+      Database db, GameHandler handler, Session session, EmbeddedChannel channel) throws Exception {
+    updateGold(db, Integer.MAX_VALUE - 50L);
+    try {
+      String before = snapshot(db);
+      handler.onPacket(session, sellPacket(3, 3, 1));
+      assertSingleRejection(drain(channel), "sell Integer.MAX_VALUE bound");
+      need(before.equals(snapshot(db)), "sell Integer.MAX_VALUE bound mutated wallet or inventory");
+    } finally {
+      updateGold(db, INITIAL_GOLD);
+    }
+  }
+
+  private static void verifyRuntimeArbitrageGuard(
+      Database db, GameHandler handler, Session session, EmbeddedChannel channel) throws Exception {
+    try (var connection = db.open(); var sql = connection.createStatement()) {
+      sql.execute("INSERT INTO SellItem(row_id, RowKind, Shop_row_id, Id, OutputItemId, "
+          + "Price_Gold, OutputItemStackCount) VALUES(99, 'GOODS', 10, '9099', '" + ITEM_NORMAL + "', 50, 1)");
+    }
+    P12EconomyService.clearArbitrageCache(db);
+    try {
+      String before = snapshot(db);
+      long journalBefore = journalCount(db);
+      handler.onPacket(session, buyPacket(OFFER_NORMAL, 1));
+      assertSingleRejection(drain(channel), "runtime arbitrage guard buy");
+      handler.onPacket(session, sellPacket(3, 3, 1));
+      assertSingleRejection(drain(channel), "runtime arbitrage guard sell");
+      need(before.equals(snapshot(db)), "runtime arbitrage guard mutated wallet or inventory");
+      need(journalCount(db) == journalBefore, "runtime arbitrage guard wrote journal entries");
+    } finally {
+      try (var connection = db.open(); var sql = connection.createStatement()) {
+        sql.execute("DELETE FROM SellItem WHERE row_id=99");
+      }
+      P12EconomyService.clearArbitrageCache(db);
+    }
+  }
+
+  private static void verifyFallbackSellArbitrageGuard(
+      Database db, GameHandler handler, Session session, EmbeddedChannel channel) throws Exception {
+    try (var connection = db.open(); var sql = connection.createStatement()) {
+      sql.execute("INSERT INTO character_inventory(id, character_id, item_row_id, item_id, tab, "
+          + "slot_key, slot_index, item_serial, item_serial_hi, stack_count, grade, durability, "
+          + "enhance_level, equipped) VALUES"
+          + "(5, 1, 103, '" + ITEM_FALLBACK_ARB + "', 0, 0, 0, 5005, 1, 1, 'RARE', 100.0, 0, 0)");
+    }
+    P12EconomyService.clearArbitrageCache(db);
+    try {
+      String before = snapshot(db);
+      long journalBefore = journalCount(db);
+      expectDirectFailure(BusinessRejectionException.class,
+          () -> TownShopSync.sell(db, 1, VENDOR, 0, 0, 1),
+          "direct fallback sell price exceeds buy price");
+      handler.onPacket(session, sellPacket(0, 0, 1));
+      assertSingleRejection(drain(channel), "fallback sell price exceeds buy price");
+      need(before.equals(snapshot(db)), "fallback sell arbitrage mutated wallet or inventory");
+      need(journalCount(db) == journalBefore, "fallback sell arbitrage wrote journal entries");
+    } finally {
+      try (var connection = db.open(); var sql = connection.createStatement()) {
+        sql.execute("DELETE FROM character_inventory WHERE id=5");
+      }
+    }
+  }
+
+  private static void verifyLedgerInsertFailureRollsBack(
+      GameContext ctx, Database db, Session session, EmbeddedChannel channel) throws Exception {
+    try (var connection = db.open(); var sql = connection.createStatement()) {
+      sql.execute("CREATE TRIGGER abort_shop_ledger BEFORE INSERT ON economy_double_entry_journal "
+          + "BEGIN SELECT RAISE(ABORT, 'simulated-ledger-fault'); END");
+    }
+    String before = snapshot(db);
+    long salesBefore = scalar(db, "SELECT count(*) FROM track2_merchant_sale");
+    long journalBefore = journalCount(db);
+    try {
+      Throwable sellCause = null;
+      try {
+        TownShopSync.handle(ctx, session, sellPacket(3, 3, 1));
+      } catch (IllegalStateException expected) {
+        sellCause = expected.getCause();
+      }
+      need(sellCause instanceof SQLException
+          && String.valueOf(sellCause.getMessage()).contains("simulated-ledger-fault"),
+          "ledger fault on sell must rethrow, got " + sellCause);
+      need(drain(channel).isEmpty(), "ledger fault on sell must not send 3695");
+      need(before.equals(snapshot(db)), "ledger fault on sell did not roll back wallet/inventory");
+      need(scalar(db, "SELECT count(*) FROM track2_merchant_sale") == salesBefore,
+          "ledger fault on sell leaked track2_merchant_sale");
+      need(journalCount(db) == journalBefore, "ledger fault on sell leaked journal rows");
+
+      Throwable buyCause = null;
+      try {
+        TownShopSync.handle(ctx, session, buyPacket(OFFER_NORMAL, 1));
+      } catch (IllegalStateException expected) {
+        buyCause = expected.getCause();
+      }
+      need(buyCause instanceof SQLException
+          && String.valueOf(buyCause.getMessage()).contains("simulated-ledger-fault"),
+          "ledger fault on buy must rethrow, got " + buyCause);
+      need(drain(channel).isEmpty(), "ledger fault on buy must not send 3695");
+      need(before.equals(snapshot(db)), "ledger fault on buy did not roll back wallet/inventory");
+      need(journalCount(db) == journalBefore, "ledger fault on buy leaked journal rows");
+    } finally {
+      try (var connection = db.open(); var sql = connection.createStatement()) {
+        sql.execute("DROP TRIGGER IF EXISTS abort_shop_ledger");
+      }
+    }
+  }
+
+  private static void verifyConcurrentSellAndRepurchase(Database db) throws Exception {
+    try (var connection = db.open(); var sql = connection.createStatement()) {
+      sql.execute("INSERT INTO character_inventory(id, character_id, item_row_id, item_id, tab, "
+          + "slot_key, slot_index, item_serial, item_serial_hi, stack_count, grade, durability, "
+          + "enhance_level, equipped) VALUES"
+          + "(6, 1, 102, '" + ITEM_NORMAL + "', 3, 196612, 4, 6006, 1, 2, 'COMMON', 100.0, 0, 0)");
+    }
+    long sellTxBefore = txCount(db, 0xBE87);
+    var errors = java.util.Collections.synchronizedList(new ArrayList<String>());
+    var sellStart = new CountDownLatch(1);
+    int sellWins = 0;
+    try (var pool = Executors.newFixedThreadPool(2)) {
+      var futures = List.of(
+          pool.submit(() -> {
+            sellStart.await();
+            try {
+              TownShopSync.sell(db, 1, VENDOR, 3, 4, 2);
+              return true;
+            } catch (Exception failure) {
+              errors.add(failure.toString());
+              return false;
+            }
+          }),
+          pool.submit(() -> {
+            sellStart.await();
+            try {
+              TownShopSync.sell(db, 1, VENDOR, 3, 4, 2);
+              return true;
+            } catch (Exception failure) {
+              errors.add(failure.toString());
+              return false;
+            }
+          }));
+      sellStart.countDown();
+      for (var future : futures) {
+        if (future.get()) {
+          sellWins++;
+        }
+      }
+    }
+    need(sellWins == 1, "concurrent sell must allow exactly 1 winner, got " + sellWins + " errors=" + errors);
+    need(txCount(db, 0xBE87) == sellTxBefore + 1,
+        "concurrent sell must record exactly 1 ledger tx");
+
+    var buyBack = new BuyBackService(db);
+    var offers = buyBack.list(1, VENDOR);
+    need(!offers.isEmpty(), "expected buyback ticket after concurrent sell");
+    long ticket = offers.get(0).ticket();
+    long rebuyTxBefore = txCount(db, 0xBF00);
+    var rebuyStart = new CountDownLatch(1);
+    int rebuyWins = 0;
+    try (var pool = Executors.newFixedThreadPool(2)) {
+      var futures = List.of(
+          pool.submit(() -> {
+            rebuyStart.await();
+            try {
+              buyBack.restore(1, VENDOR, ticket);
+              return true;
+            } catch (Exception ignored) {
+              return false;
+            }
+          }),
+          pool.submit(() -> {
+            rebuyStart.await();
+            try {
+              buyBack.restore(1, VENDOR, ticket);
+              return true;
+            } catch (Exception ignored) {
+              return false;
+            }
+          }));
+      rebuyStart.countDown();
+      for (var future : futures) {
+        if (future.get()) {
+          rebuyWins++;
+        }
+      }
+    }
+    need(rebuyWins == 1, "concurrent repurchase must allow exactly 1 winner, got " + rebuyWins);
+    need(txCount(db, 0xBF00) == rebuyTxBefore + 1,
+        "concurrent repurchase must record exactly 1 ledger tx");
+    assertBalancedJournal(db);
+  }
+
+  private static void verifyNonSoloTownShopLedger(Path work, Path resourceRoot) throws Exception {
+    SoloBalance nonSolo = SoloBalance.VANILLA;
+    need(!nonSolo.enabled(), "SoloBalance.VANILLA must have solo disabled");
+    Path dbPath = work.resolve("non-solo-shop.sqlite");
+    try (var db = new Database(dbPath.toString(), nonSolo)) {
+      seedDatabase(db);
+      try (var connection = db.open(); var sql = connection.createStatement()) {
+        sql.execute("DELETE FROM character_inventory");
+      }
+      ServerConfig config = testConfig(dbPath, resourceRoot, nonSolo);
+      try (var ctx = new GameContext(config, db, WaveSpawner.prepareResourceRoot(resourceRoot.toString()))) {
+        var handler = new GameHandler(ctx);
+        var channel = new EmbeddedChannel();
+        try {
+          Session session = prepareSession(ctx, channel);
+          // 1. Buy 3 units at 200 gold each -> 600 gold spent
+          handler.onPacket(session, buyPacket(OFFER_NORMAL, 3));
+          drain(channel);
+          need(scalar(db, "SELECT gold FROM game_character WHERE id=1") == INITIAL_GOLD - 600L,
+              "non-solo buy gold mismatch");
+          need(scalar(db, "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE character_id=1") == 3,
+              "non-solo buy inventory mismatch");
+          need(scalar(db, "SELECT count(*) FROM economy_double_entry_journal WHERE reason_opcode=0x2878") == 4,
+              "non-solo buy must write 4 balanced ledger rows");
+
+          // 2. Partial sell 1 unit at 100 gold -> 2 left
+          handler.onPacket(session, sellPacket(3, 0, 1));
+          drain(channel);
+          need(scalar(db, "SELECT gold FROM game_character WHERE id=1") == INITIAL_GOLD - 500L,
+              "non-solo partial sell gold mismatch");
+          need(scalar(db, "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE character_id=1") == 2,
+              "non-solo partial sell inventory mismatch");
+          need(scalar(db, "SELECT count(*) FROM economy_double_entry_journal WHERE reason_opcode=0xBE87") == 4,
+              "non-solo partial sell must write 4 balanced ledger rows");
+
+          // 3. Full sell remaining 2 units at 100 gold each -> 0 left
+          handler.onPacket(session, sellPacket(3, 0, 2));
+          drain(channel);
+          need(scalar(db, "SELECT gold FROM game_character WHERE id=1") == INITIAL_GOLD - 300L,
+              "non-solo full sell gold mismatch");
+          need(scalar(db, "SELECT count(*) FROM character_inventory WHERE character_id=1") == 0,
+              "non-solo full sell inventory must be empty");
+          need(scalar(db, "SELECT count(*) FROM economy_double_entry_journal WHERE reason_opcode=0xBE87") == 8,
+              "non-solo full sell must append 4 balanced ledger rows");
+
+          // 4. Repurchase via BuyBackService.restore -> 0xBF00 ledger
+          var buyBack = new BuyBackService(db);
+          var offers = buyBack.list(1, VENDOR);
+          need(offers.size() == 2, "expected 2 buyback offers in non-solo mode");
+          var restored = buyBack.restore(1, VENDOR, offers.get(0).ticket());
+          need(restored.wallet() == INITIAL_GOLD - 500L, "non-solo repurchase gold mismatch");
+          need(scalar(db, "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE character_id=1") == 2,
+              "non-solo repurchase inventory mismatch");
+          need(scalar(db, "SELECT count(*) FROM economy_double_entry_journal WHERE reason_opcode=0xBF00") == 4,
+              "non-solo repurchase must write 4 balanced ledger rows");
+          assertBalancedJournal(db);
+        } finally {
+          channel.finishAndReleaseAll();
+        }
+      }
+      P12EconomyService.clearArbitrageCache(db);
+    }
+  }
+
+  private static long journalCount(Database db) throws SQLException {
+    if (scalar(db, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='economy_double_entry_journal'") == 0L) {
+      return 0L;
+    }
+    return scalar(db, "SELECT count(*) FROM economy_double_entry_journal");
+  }
+
+  private static long txCount(Database db, int opcode) throws SQLException {
+    if (scalar(db, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='economy_ledger_tx'") == 0L) {
+      return 0L;
+    }
+    return scalar(db, "SELECT count(*) FROM economy_ledger_tx WHERE reason_opcode=" + opcode);
+  }
+
+  private static long scalar(Database db, String sql) throws SQLException {
+    try (var connection = db.open();
+        var statement = connection.createStatement();
+        var rows = statement.executeQuery(sql)) {
+      return rows.next() ? rows.getLong(1) : 0L;
+    }
+  }
+
+  private static void assertBalancedJournal(Database db) throws SQLException {
+    long unbalanced = scalar(db, """
+        SELECT count(*) FROM (
+          SELECT tx_id, pair_no FROM economy_double_entry_journal
+          GROUP BY tx_id, pair_no
+          HAVING count(*)<>2 OR sum(delta_amount)<>0 OR sum(side)<>0
+            OR count(DISTINCT asset_type)<>1 OR count(DISTINCT item_uid)<>1
+            OR count(DISTINCT source_account)<>1 OR count(DISTINCT sink_account)<>1
+        )
+        """);
+    need(unbalanced == 0, "unbalanced double-entry journal rows detected: " + unbalanced);
   }
 
   private static Packet sellPacket(int tab, int slot, int count) {

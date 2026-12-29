@@ -10,9 +10,11 @@ import static org.jfzr.economy.zenith.LedgerFixture.ints;
 import static org.jfzr.economy.zenith.LedgerFixture.sale;
 
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.sql.SQLException;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Properties;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
@@ -20,6 +22,7 @@ import org.jfzr.balance.EnhanceService;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.data.dao.QuestRuntimeDao;
 import org.jfzr.economy.MailService;
 import org.jfzr.economy.MailService.AttachmentSpec;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
@@ -59,6 +62,7 @@ public final class ZenithLedgerRegression {
       enhancement(fx);
       ordinaryMail(fx);
       stageClear(fx);
+      batchQuestCompletionAndRollbacks(fx);
       immutable(fx);
       fx.audit();
       int metadataChecks = fallbackMetadataMigration();
@@ -698,6 +702,228 @@ public final class ZenithLedgerRegression {
       throw new AssertionError("duplicate stage clear request_key must reject");
     } catch (BusinessRejectionException expected) {
       fx.check("Duplicate settlement".equals(expected.getMessage()), "duplicate stage clear rejected");
+    }
+  }
+
+  private static void batchQuestCompletionAndRollbacks(LedgerFixture fx) throws Exception {
+    verifyBatchQuestMode(fx, SoloBalance.from(new Properties()), "solo");
+    verifyBatchQuestMode(fx, SoloBalance.VANILLA, "non-solo");
+  }
+
+  private static void verifyBatchQuestMode(LedgerFixture fx, SoloBalance balance, String label)
+      throws Exception {
+    Path dir = Files.createTempDirectory("zenith-quest-batch-" + label + "-");
+    Path dbPath = dir.resolve("quest.db");
+    try (var db = new Database(dbPath.toString(), balance)) {
+      seedQuestFixture(db);
+      var runtime = new QuestRuntimeDao(db);
+
+      // 1. 0xC752 batch completion records gold + fixed item with reason_opcode=0xC752
+      var outcome = runtime.complete(101L, "Q_BATCH_LEDGER", "", true);
+      fx.check(outcome.ok() && outcome.changed() && outcome.freshCompletionReceipt(),
+          label + " batch quest must succeed");
+      try (var conn = db.open()) {
+        fx.check(UnifiedGameLedgerRepository.scalar(conn,
+            "SELECT gold FROM game_character WHERE id=101") == 800L,
+            label + " batch quest gold mismatch");
+        fx.check(UnifiedGameLedgerRepository.scalar(conn,
+            "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE character_id=101 AND item_id='quest_fixed_potion'")
+            == 2L, label + " batch quest fixed item mismatch");
+        fx.check(UnifiedGameLedgerRepository.scalar(conn,
+            "SELECT count(*) FROM economy_double_entry_journal WHERE reason_opcode=0xC752") == 4L,
+            label + " batch quest must write 4 balanced journal rows (gold + fixed item)");
+        fx.check(UnifiedGameLedgerRepository.scalar(conn,
+            "SELECT count(*) FROM economy_double_entry_journal WHERE reason_opcode=0xC752 AND asset_type='GOLD' AND side=1 AND delta_amount=300")
+            == 1L, label + " batch quest gold leg mismatch");
+        fx.check(UnifiedGameLedgerRepository.scalar(conn,
+            "SELECT count(*) FROM economy_double_entry_journal WHERE reason_opcode=0xC752 AND asset_type='ITEM:quest_fixed_potion' AND side=1 AND delta_amount=2")
+            == 1L, label + " batch quest fixed item leg mismatch");
+        assertQuestJournalBalanced(fx, conn, label);
+      }
+
+      // 2. Replay does not re-grant or re-journal
+      var replay = runtime.complete(101L, "Q_BATCH_LEDGER", "", true);
+      fx.check(!replay.ok(), label + " batch quest replay must not succeed again");
+      try (var conn = db.open()) {
+        fx.check(UnifiedGameLedgerRepository.scalar(conn,
+            "SELECT gold FROM game_character WHERE id=101") == 800L,
+            label + " batch quest replay mutated gold");
+        fx.check(UnifiedGameLedgerRepository.scalar(conn,
+            "SELECT count(*) FROM economy_double_entry_journal WHERE reason_opcode=0xC752") == 4L,
+            label + " batch quest replay duplicated journal");
+      }
+
+      // 3. Negative control: gold > Integer.MAX_VALUE rolls back entire quest transaction
+      try (var conn = db.open(); var sql = conn.createStatement()) {
+        sql.execute("UPDATE game_character SET gold=" + (Integer.MAX_VALUE - 100L) + " WHERE id=101");
+      }
+      boolean overflowThrew = false;
+      try {
+        runtime.complete(101L, "Q_OVERFLOW_GOLD", "", true);
+      } catch (IllegalStateException expected) {
+        overflowThrew = expected.getCause() != null
+            && String.valueOf(expected.getCause().getMessage()).contains("Quest gold exceeds native range");
+      }
+      fx.check(overflowThrew, label + " quest gold > Integer.MAX_VALUE must throw");
+      try (var conn = db.open()) {
+        fx.check(UnifiedGameLedgerRepository.scalar(conn,
+            "SELECT gold FROM game_character WHERE id=101") == Integer.MAX_VALUE - 100L,
+            label + " overflow quest mutated gold");
+        fx.check(UnifiedGameLedgerRepository.scalar(conn,
+            "SELECT count(*) FROM character_quest_history WHERE character_id=101 AND quest_id='Q_OVERFLOW_GOLD'")
+            == 0L, label + " overflow quest leaked history");
+        fx.check(UnifiedGameLedgerRepository.scalar(conn,
+            "SELECT count(*) FROM economy_double_entry_journal WHERE reason_opcode=0xC752") == 4L,
+            label + " overflow quest leaked journal");
+      }
+
+      // 4. Negative control: UPDATE game_character affects 0 rows (BEFORE UPDATE RAISE(IGNORE)) rolls back
+      try (var conn = db.open(); var sql = conn.createStatement()) {
+        sql.execute("UPDATE game_character SET gold=500 WHERE id=101");
+        sql.execute("CREATE TRIGGER ignore_quest_gold_update BEFORE UPDATE OF gold ON game_character "
+            + "BEGIN SELECT RAISE(IGNORE); END");
+      }
+      boolean disappearedThrew = false;
+      try {
+        runtime.complete(101L, "Q_DISAPPEARED_GOLD", "", true);
+      } catch (IllegalStateException expected) {
+        disappearedThrew = expected.getCause() != null
+            && String.valueOf(expected.getCause().getMessage()).contains("Quest character disappeared");
+      } finally {
+        try (var conn = db.open(); var sql = conn.createStatement()) {
+          sql.execute("DROP TRIGGER IF EXISTS ignore_quest_gold_update");
+        }
+      }
+      fx.check(disappearedThrew, label + " 0-row gold update must throw Quest character disappeared");
+      try (var conn = db.open()) {
+        fx.check(UnifiedGameLedgerRepository.scalar(conn,
+            "SELECT gold FROM game_character WHERE id=101") == 500L,
+            label + " 0-row gold update mutated gold");
+        fx.check(UnifiedGameLedgerRepository.scalar(conn,
+            "SELECT count(*) FROM character_quest_history WHERE character_id=101 AND quest_id='Q_DISAPPEARED_GOLD'")
+            == 0L, label + " 0-row gold update leaked history");
+        fx.check(UnifiedGameLedgerRepository.scalar(conn,
+            "SELECT count(*) FROM economy_double_entry_journal WHERE reason_opcode=0xC752") == 4L,
+            label + " 0-row gold update leaked journal");
+        assertQuestJournalBalanced(fx, conn, label);
+      }
+    } finally {
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(dir.resolve("quest.db-wal"));
+      Files.deleteIfExists(dir.resolve("quest.db-shm"));
+      Files.deleteIfExists(dir);
+    }
+  }
+
+  private static void assertQuestJournalBalanced(
+      LedgerFixture fx, java.sql.Connection conn, String label) throws SQLException {
+    fx.check(UnifiedGameLedgerRepository.scalar(conn, """
+        SELECT count(*) FROM (
+          SELECT tx_id, pair_no FROM economy_double_entry_journal
+          GROUP BY tx_id, pair_no
+          HAVING count(*)<>2 OR sum(delta_amount)<>0 OR sum(side)<>0
+            OR count(DISTINCT asset_type)<>1 OR count(DISTINCT item_uid)<>1
+            OR count(DISTINCT source_account)<>1 OR count(DISTINCT sink_account)<>1
+        )
+        """) == 0L, label + " quest journal unbalanced");
+  }
+
+  private static void seedQuestFixture(Database db) throws Exception {
+    db.applySchema();
+    try (var conn = db.open(); var sql = conn.createStatement()) {
+      sql.execute("CREATE TABLE ClassInfo(row_id INTEGER PRIMARY KEY, Id TEXT, ClassType TEXT, "
+          + "EquipCategories TEXT)");
+      sql.execute("CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT, InventoryTab TEXT, "
+          + "MaxStackCount INTEGER, MaxPossessionLimit INTEGER, Grade TEXT, "
+          + "EquipInfo_MaxDurability REAL, EquipInfo_EquipCategory TEXT)");
+      sql.execute("CREATE TABLE SkillPointInfo(row_id INTEGER PRIMARY KEY, Id TEXT)");
+      sql.execute("CREATE TABLE SkillPointPerLevelInfo(row_id INTEGER PRIMARY KEY, _parent_table TEXT, "
+          + "_parent_row_id TEXT, LevelRange TEXT, GainSkillPoint INTEGER)");
+      sql.execute("CREATE TABLE Quest(row_id INTEGER PRIMARY KEY, Id TEXT, Category TEXT, src_file TEXT)");
+      sql.execute("CREATE TABLE IF NOT EXISTS inventory_tab_map(tab_value INTEGER PRIMARY KEY, "
+          + "scope TEXT NOT NULL, code TEXT NOT NULL, name_cn TEXT NOT NULL, evidence TEXT)");
+      sql.execute("CREATE TABLE IF NOT EXISTS character_inventory(id INTEGER PRIMARY KEY AUTOINCREMENT,"
+          + "character_id INTEGER NOT NULL,slot_key INTEGER NOT NULL,slot_index INTEGER NOT NULL,"
+          + "item_serial INTEGER NOT NULL,item_serial_hi INTEGER DEFAULT 0,item_id TEXT NOT NULL,"
+          + "item_row_id INTEGER DEFAULT 0,grade TEXT DEFAULT 'LOW',durability REAL DEFAULT 100,"
+          + "stack_count INTEGER DEFAULT 1,equipped INTEGER DEFAULT 0,enhance_level INTEGER DEFAULT 0,"
+          + "created_at TEXT DEFAULT CURRENT_TIMESTAMP,option_choice TEXT,expire_time TEXT,"
+          + "tab INTEGER NOT NULL DEFAULT 0)");
+      sql.execute("CREATE TABLE IF NOT EXISTS character_inventory_expansion("
+          + "character_id INTEGER PRIMARY KEY,paid_expand_level INTEGER NOT NULL DEFAULT 0,"
+          + "updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)");
+      sql.execute("ALTER TABLE character_quest ADD COLUMN quest_type TEXT DEFAULT ''");
+      sql.execute("ALTER TABLE character_quest_history ADD COLUMN quest_type TEXT DEFAULT ''");
+      sql.execute("CREATE TABLE IF NOT EXISTS quest_rule_definition(quest_id TEXT PRIMARY KEY, "
+          + "category TEXT, level INTEGER, definition_xml TEXT, source TEXT DEFAULT 'test')");
+      sql.execute("CREATE TABLE IF NOT EXISTS quest_reward_by_level(level INTEGER PRIMARY KEY, "
+          + "exp INTEGER, gold INTEGER)");
+      sql.execute("CREATE TABLE IF NOT EXISTS quest_category_zh(category TEXT PRIMARY KEY, zh TEXT)");
+      sql.execute("CREATE TABLE IF NOT EXISTS character_quest_reward_event(character_id INTEGER, "
+          + "quest_id TEXT, event TEXT, cycle TEXT, selected_item TEXT DEFAULT '', "
+          + "PRIMARY KEY(character_id, quest_id, event, cycle))");
+      sql.execute("CREATE TABLE IF NOT EXISTS character_quest_counter(character_id INTEGER, "
+          + "quest_id TEXT, kind TEXT, target TEXT, required_count INTEGER, remaining_count INTEGER)");
+      sql.execute("CREATE TABLE IF NOT EXISTS character_exp_curve(level INTEGER PRIMARY KEY, "
+          + "required_exp INTEGER)");
+      sql.execute("CREATE TABLE IF NOT EXISTS character_progression(character_id INTEGER PRIMARY KEY, "
+          + "skill_points INTEGER, updated_at TEXT DEFAULT CURRENT_TIMESTAMP)");
+      sql.execute("CREATE TABLE IF NOT EXISTS character_exp_event(character_id INTEGER, event_key TEXT, "
+          + "amount INTEGER, source TEXT, old_level INTEGER, new_level INTEGER, old_exp INTEGER, "
+          + "new_exp INTEGER, old_sp INTEGER, new_sp INTEGER, base_amount INTEGER, multiplier INTEGER, "
+          + "PRIMARY KEY(character_id, event_key))");
+      sql.execute("CREATE TABLE IF NOT EXISTS gameplay_setting(key TEXT PRIMARY KEY, value TEXT)");
+      sql.execute("CREATE TABLE InventoryExtendLevelInfo(ExpandLevel INTEGER, SlotSize INTEGER, "
+          + "CashInventoryNumber INTEGER, src_file TEXT)");
+      sql.execute("CREATE TABLE skill_level_growth_rule(skill_id TEXT, enabled INTEGER)");
+      sql.execute("CREATE TABLE Skill(Id TEXT, OwnerClassType TEXT, UsableClassTypeList TEXT, "
+          + "SkillType TEXT, SkillDetailInfo_SpToLearn TEXT, SkillDetailInfo_MinLevelToLearn INTEGER, "
+          + "SkillDetailInfo_LearnInterval INTEGER, SkillDetailInfo_MaxLevel INTEGER, "
+          + "SkillDetailInfo_AutoLearnSkillLevel INTEGER, SkillDetailInfo_LimitedLevel INTEGER)");
+      sql.execute("INSERT INTO InventoryExtendLevelInfo VALUES(1,24,0,'GeneralInfo_CN.xml')");
+      sql.execute("INSERT INTO ClassInfo VALUES(1,'WARRIOR','1','HEAVYARMOR|GREATSWORD')");
+      sql.execute("INSERT INTO ItemInfo VALUES"
+          + "(1,'quest_fixed_potion','CONSUME',99,0,'COMMON',0.0,NULL)");
+      sql.execute("INSERT OR IGNORE INTO inventory_tab_map VALUES"
+          + "(0,'ROLE','EQUIP','装备',''),(1,'ROLE','CONSUME','消耗','')");
+      sql.execute("INSERT OR IGNORE INTO quest_reward_by_level VALUES(1,10,100),(5,20,100)");
+      sql.execute("INSERT OR IGNORE INTO quest_category_zh VALUES('MAIN','主线'),('SIDE','支线')");
+      sql.execute("INSERT OR IGNORE INTO character_exp_curve VALUES(1,1000),(10,5000)");
+      sql.execute("INSERT OR REPLACE INTO gameplay_setting(key,value) VALUES"
+          + "('progression.max_level','70'),('quest.batch_main_level_gap','3')");
+      sql.execute("INSERT INTO SkillPointInfo VALUES(1,'WARRIOR')");
+      sql.execute("INSERT INTO SkillPointPerLevelInfo VALUES(1,'SkillPointInfo','1','(1, 70)',1)");
+      sql.execute("INSERT INTO account(id,login,password_hash) VALUES(1,'quest-tester','x')");
+      sql.execute("INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,exp,gold) "
+          + "VALUES(101,1,0,'QuestHero',1,10,0,500)");
+      sql.execute("INSERT INTO character_progression(character_id,skill_points) VALUES(101,0)");
+
+      String batchXml = """
+          <Quest><CompleteReward>
+            <Gold value="200"/>
+            <ItemsToGive>
+              <item type="pair"><key value="quest_fixed_potion"/><value value="2"/></item>
+            </ItemsToGive>
+          </CompleteReward></Quest>""";
+      String goldOnlyXml = "<Quest><CompleteReward><Gold value=\"200\"/></CompleteReward></Quest>";
+      for (String[] spec : new String[][] {
+          {"Q_BATCH_LEDGER", batchXml},
+          {"Q_OVERFLOW_GOLD", goldOnlyXml},
+          {"Q_DISAPPEARED_GOLD", goldOnlyXml}
+      }) {
+        try (var insertRule = conn.prepareStatement(
+            "INSERT INTO quest_rule_definition(quest_id,category,level,definition_xml) VALUES(?,'MAIN',5,?)")) {
+          insertRule.setString(1, spec[0]);
+          insertRule.setString(2, spec[1]);
+          insertRule.executeUpdate();
+        }
+        try (var insertQuest = conn.prepareStatement(
+            "INSERT INTO character_quest(character_id,quest_id,state,state_num,quest_type) "
+                + "VALUES(101,?,'COMPLETABLE',1,'主线')")) {
+          insertQuest.setString(1, spec[0]);
+          insertQuest.executeUpdate();
+        }
+      }
     }
   }
 
