@@ -22,7 +22,12 @@ import org.jfzr.feature.P12EconomyService.ArbitrageAuditResult;
 final class P12MarketAudit {
   private P12MarketAudit() {}
 
-  private static final Map<Database, ArbitrageAuditResult> ARBITRAGE_CACHE =
+  private record CachedAudit(ArbitrageAuditResult result, String fingerprint, long expiresAtNanos) {}
+
+  private static final long DEFAULT_CACHE_TTL_MS = 5_000L;
+  private static final String CACHE_TTL_PROP = "jfzr.arbitrage.cache.ttl.ms";
+
+  private static final Map<Database, CachedAudit> ARBITRAGE_CACHE =
       Collections.synchronizedMap(new WeakHashMap<>());
 
   static void clearArbitrageCache(Database database) {
@@ -31,17 +36,36 @@ final class P12MarketAudit {
     }
   }
 
+  private static long resolveCacheTtlNanos() {
+    String raw = System.getProperty(CACHE_TTL_PROP);
+    if (raw == null || raw.isBlank()) {
+      return DEFAULT_CACHE_TTL_MS * 1_000_000L;
+    }
+    try {
+      long ms = Math.max(0L, Long.parseLong(raw.trim()));
+      return Math.multiplyExact(ms, 1_000_000L);
+    } catch (NumberFormatException | ArithmeticException ignored) {
+      return DEFAULT_CACHE_TTL_MS * 1_000_000L;
+    }
+  }
+
   static boolean enforceRuntimeArbitrageGuard(P12WaveStateDao stateDao) {
     if (stateDao == null || stateDao.database() == null) {
       return true;
     }
     Database database = stateDao.database();
-    ArbitrageAuditResult cached = ARBITRAGE_CACHE.get(database);
-    if (cached == null) {
-      cached = auditRuntimeShopArbitrage(new P12ContentCatalogDao(database));
-      ARBITRAGE_CACHE.put(database, cached);
+    P12ContentCatalogDao catalogDao = new P12ContentCatalogDao(database);
+    String fingerprint = catalogDao.computeShopCatalogFingerprint();
+    long now = System.nanoTime();
+    CachedAudit cached = ARBITRAGE_CACHE.get(database);
+    if (cached == null
+        || !cached.fingerprint().equals(fingerprint)
+        || now >= cached.expiresAtNanos()) {
+      ArbitrageAuditResult fresh = auditRuntimeShopArbitrage(catalogDao);
+      ARBITRAGE_CACHE.put(database, new CachedAudit(fresh, fingerprint, now + resolveCacheTtlNanos()));
+      return !fresh.arbitrageDetected();
     }
-    return !cached.arbitrageDetected();
+    return !cached.result().arbitrageDetected();
   }
 
   static List<PriceEdge> buildRuntimeShopPriceEdges(P12ContentCatalogDao catalogDao) {
@@ -73,17 +97,24 @@ final class P12MarketAudit {
   }
 
   static ArbitrageAuditResult auditShopSnapshot(List<P12ContentCatalogDao.ShopOfferPrice> offers) {
+    if (offers == null || offers.isEmpty()) {
+      return new ArbitrageAuditResult(0, false);
+    }
     List<PriceEdge> edges = buildRuntimeShopPriceEdges(offers);
     boolean hasCycle = !edges.isEmpty() && hasNegativeWeightArbitrageCycle(edges);
     Map<String, Long> highestSell = new HashMap<>();
+    Map<String, Long> lowestUnitBuy = new HashMap<>();
     for (var offer : offers) {
-      if (offer.canSell() && offer.unitSellPrice() > 0) {
+      if (offer.canSell() && offer.unitSellPrice() > 0L) {
         highestSell.merge(offer.itemId(), offer.unitSellPrice(), Math::max);
       }
+      if (offer.buyGold() > 0L && offer.stackCount() > 0) {
+        lowestUnitBuy.merge(offer.itemId(), offer.buyGold() / offer.stackCount(), Math::min);
+      }
     }
-    for (var offer : offers) {
-      if (offer.buyGold() > 0 && offer.stackCount() > 0
-          && highestSell.getOrDefault(offer.itemId(), 0L) > offer.buyGold() / offer.stackCount()) {
+    for (var entry : highestSell.entrySet()) {
+      Long minBuy = lowestUnitBuy.get(entry.getKey());
+      if (minBuy != null && entry.getValue() > minBuy) {
         hasCycle = true;
         break;
       }
