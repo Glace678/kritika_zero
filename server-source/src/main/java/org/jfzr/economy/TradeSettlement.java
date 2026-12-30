@@ -204,11 +204,13 @@ final class TradeSettlement {
     try {
       TradeModels.insertRestoredItem(conn, item.ownerId(), resolved);
     } catch (RewardInventory.Full bagFull) {
+      EscrowedItemSpec mailSafe =
+          TradeModels.resolveNonCollidingUidForMail(conn, item.escrowId(), resolved);
       String sourceKey = "trade-refund:" + tradeId + ":" + item.escrowId();
       MailService.deliverEscrowedItem(
           conn, item.ownerId(), sourceKey, "交易取消退回",
           "背包已满，已将交易托管物品退回至系统邮件。", 0, 0L, 0L,
-          MailService.DEFAULT_SENDER, "SYSTEM", resolved);
+          MailService.DEFAULT_SENDER, "SYSTEM", mailSafe);
     }
   }
 

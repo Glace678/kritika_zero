@@ -112,9 +112,9 @@ public final class StageEntryResourceTxn {
       throws SQLException {
     try (Connection conn = db.open(); WriteTxn tx = WriteTxn.withFiveSecondWait(conn)) {
       if (req.fatigueCost() > 0
-          && TradeModels.tableExists(conn, "character_fatigue")
-          && !SessionValuesDao.consumeFatigue(
-              conn, req.characterId(), req.vip(), req.day(), req.fatigueCost())) {
+          && (!TradeModels.tableExists(conn, "character_fatigue")
+              || !SessionValuesDao.consumeFatigue(
+                  conn, req.characterId(), req.vip(), req.day(), req.fatigueCost()))) {
         return null;
       }
       int remainingDaily = 0;

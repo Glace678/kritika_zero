@@ -74,7 +74,8 @@ final class CardSelection {
 
   private AutoBattleRules.Card eligible(String id) {
     AutoBattleRules.Card card = rules.cards().get(id);
-    require(card != null && card.cost() <= rules.maxFirstCost(), "card unavailable this round");
+    int maxCost = rules.maxCardCostForRound(room.roundNo());
+    require(card != null && card.cost() <= maxCost, "card unavailable this round");
     return card;
   }
 

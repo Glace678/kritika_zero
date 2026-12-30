@@ -5,14 +5,13 @@
 package org.jfzr.feature;
 
 import static org.jfzr.feature.Phase9Endgame.*;
+import static org.jfzr.feature.Phase9PetExpeditionLedger.*;
 
 import java.sql.*;
 import java.util.*;
 import org.jfzr.protocol.*;
 
 final class Phase9WirePetGarden {
-  private static final int DEFAULT_PET_TAB = 6;
-  private static final int LEGACY_PET_TAB = 11;
   private static final int DEFAULT_REPEAT_FACTOR = 10;
 
   private record Binding(String petId, long petSerial, int repeatCount) {}
@@ -33,64 +32,37 @@ final class Phase9WirePetGarden {
     }
   }
 
-  private static int resolvePetTab(Connection connection) throws SQLException {
-    boolean hasTabMap =
-        one(
-                connection,
-                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='inventory_tab_map'")
-            == 1;
-    if (!hasTabMap) {
-      return DEFAULT_PET_TAB;
-    }
-    try (var statement =
-            connection.prepareStatement(
-                "SELECT tab_value FROM inventory_tab_map WHERE code='PET_TAB'"
-                    + " ORDER BY CASE WHEN scope='PET' THEN 0 ELSE 1 END, tab_value LIMIT 1");
-        var rows = statement.executeQuery()) {
-      if (rows.next()) {
-        return rows.getInt(1);
-      }
-      return DEFAULT_PET_TAB;
-    }
-  }
-
-  private static long resolvePetSerial(Connection connection, long owner, String petId)
-      throws SQLException {
-    int petTab = resolvePetTab(connection);
-    long serial =
-        one(
-            connection,
-            "SELECT coalesce(max(item_serial),0) FROM character_inventory"
-                + " WHERE character_id=? AND item_id=? AND tab=?",
-            owner,
-            petId,
-            petTab);
-    if (serial != 0 || petTab == LEGACY_PET_TAB) {
-      return serial;
-    }
-    return one(
-        connection,
-        "SELECT coalesce(max(item_serial),0) FROM character_inventory"
-            + " WHERE character_id=? AND item_id=? AND tab=?",
-        owner,
-        petId,
-        LEGACY_PET_TAB);
-  }
-
   private static String pickAvailablePet(Connection connection, long owner) throws SQLException {
-    return Phase9Expansion.text(
-        connection,
-        "SELECT c.collection_id FROM p4_account_collection c"
-            + " WHERE c.category='PET'"
-            + " AND c.account_id=(SELECT account_id FROM game_character WHERE id=?)"
-            + " AND NOT EXISTS("
-            + "SELECT 1 FROM p9_explore_pet_binding b WHERE b.owner=? AND b.pet_id=c.collection_id)"
-            + " ORDER BY c.collection_id LIMIT 1",
-        owner,
-        owner);
+    StringBuilder sql =
+        new StringBuilder(
+            "SELECT c.collection_id FROM p4_account_collection c"
+                + " WHERE c.category='PET'"
+                + " AND c.account_id=(SELECT account_id FROM game_character WHERE id=?)"
+                + " AND NOT EXISTS("
+                + "SELECT 1 FROM p9_explore_pet_binding b"
+                + " WHERE b.owner=? AND b.pet_id=c.collection_id)");
+    List<Object> params = new ArrayList<>();
+    params.add(owner);
+    params.add(owner);
+    if (tableExists(connection, "p19_pet_instance")) {
+      sql.append(
+          " AND NOT EXISTS("
+              + "SELECT 1 FROM p19_pet_instance p"
+              + " WHERE p.character_id=? AND p.pet_id=c.collection_id AND p.summoned=1)");
+      params.add(owner);
+    }
+    if (tableExists(connection, "p19_servant_ride_state")) {
+      sql.append(
+          " AND NOT EXISTS("
+              + "SELECT 1 FROM p19_servant_ride_state r"
+              + " WHERE r.character_id=? AND r.servant_id=c.collection_id AND r.riding=1)");
+      params.add(owner);
+    }
+    sql.append(" ORDER BY c.collection_id LIMIT 1");
+    return Phase9Expansion.text(connection, sql.toString(), params.toArray());
   }
 
-  private static Binding readBinding(Connection connection, long owner, int slot)
+  private static Binding readBindingOptional(Connection connection, long owner, int slot)
       throws SQLException {
     try (var statement =
         connection.prepareStatement(
@@ -99,7 +71,9 @@ final class Phase9WirePetGarden {
       statement.setLong(1, owner);
       statement.setInt(2, slot);
       try (var rows = statement.executeQuery()) {
-        require(rows.next());
+        if (!rows.next()) {
+          return null;
+        }
         String petId = rows.getString(1);
         require(petId != null && !petId.isEmpty());
         return new Binding(petId, rows.getLong(2), rows.getInt(3));
@@ -114,40 +88,55 @@ final class Phase9WirePetGarden {
     return completedRepeats >= 0 && completedRepeats < DEFAULT_REPEAT_FACTOR;
   }
 
-  static int explore(Phase9Expansion ctx, Connection connection, Phase9Wire.Request request)
+  static Phase9ResponseData.Pet dispatchExplore(
+      Connection connection,
+      Phase9Endgame game,
+      long owner,
+      long now,
+      int tier,
+      int slot,
+      boolean repeat)
       throws Exception {
-    int tier = request.i(0), slot = request.i(1);
-    boolean repeat = request.i(2) == 1;
     require(tier >= 1 && tier <= 5 && slot >= 0 && slot < 3);
-    require(one(connection, "SELECT level FROM game_character WHERE id=?", ctx.owner) >= tier * 5);
+    require(one(connection, "SELECT level FROM game_character WHERE id=?", owner) >= tier * 5);
     ensureBindingTable(connection);
-    long ready = Math.addExact(ctx.now, ctx.game.expeditionSeconds(tier));
-    String petId = pickAvailablePet(connection, ctx.owner);
-    long serial = resolvePetSerial(connection, ctx.owner, petId);
+    String petId = pickAvailablePet(connection, owner);
+    long serial = resolvePetSerial(connection, owner, petId);
+    int petLevel = resolvePetLevel(connection, owner, petId, serial);
+    StockPetExpeditions.Catalog catalog = StockPetExpeditions.selected(game.root);
+    if (catalog != null) {
+      catalog.requireCharm(tier, resolvePetCharm(connection, owner, petId, serial));
+    }
+    long ready = Math.addExact(now, game.expeditionSeconds(tier));
     require(
-        exec(
-                connection,
-                "INSERT OR IGNORE INTO p9_explore VALUES(?,?,?,?)",
-                ctx.owner,
-                slot,
-                tier,
-                ready)
+        exec(connection, "INSERT OR IGNORE INTO p9_explore VALUES(?,?,?,?)", owner, slot, tier, ready)
             == 1);
     require(
         exec(
                 connection,
                 "INSERT OR IGNORE INTO p9_explore_pet_binding(owner,slot,pet_id,pet_serial,repeat_count)"
                     + " VALUES(?,?,?,?,0)",
-                ctx.owner,
+                owner,
                 slot,
                 petId,
                 serial)
             == 1);
-    exec(connection, "DELETE FROM p9_pet_repeat WHERE owner=? AND slot=?", ctx.owner, slot);
-    if (repeat) {
-      exec(connection, "INSERT INTO p9_pet_repeat VALUES(?,?)", ctx.owner, slot);
+    if (tableExists(connection, "p9_pet_repeat")) {
+      exec(connection, "DELETE FROM p9_pet_repeat WHERE owner=? AND slot=?", owner, slot);
+      if (repeat) {
+        exec(connection, "INSERT INTO p9_pet_repeat VALUES(?,?)", owner, slot);
+      }
     }
-    ctx.data.pet = new Phase9ResponseData.Pet(serial, petId, tier, ready, repeat);
+    return new Phase9ResponseData.Pet(serial, petId, petLevel, ready, repeat);
+  }
+
+  static int explore(Phase9Expansion ctx, Connection connection, Phase9Wire.Request request)
+      throws Exception {
+    int tier = request.i(0), slot = request.i(1);
+    boolean repeat = request.i(2) == 1;
+    Phase9ResponseData.Pet pet =
+        dispatchExplore(connection, ctx.game, ctx.owner, ctx.now, tier, slot, repeat);
+    ctx.data.recordPet(pet);
     return slot;
   }
 
@@ -155,43 +144,34 @@ final class Phase9WirePetGarden {
       throws Exception {
     switch (request.shape().opcode()) {
       case 0xB4D4 -> {
-        int n = ctx.materials(connection, request.list(0), "*Plant*Food*");
-        require(
-            exec(
-                    connection,
-                    "UPDATE p9_garden SET ready=max(?,ready-?) WHERE owner=? AND slot=? AND"
-                        + " ready>?",
-                    ctx.now,
-                    n * 15,
-                    ctx.owner,
-                    request.i(1),
-                    ctx.now)
-                == 1);
-        return n;
+        return Phase9HomesteadActivities.accelerateGrowth(
+            ctx.game, connection, request.i(1), request.list(0));
       }
       case 0xF077 -> {
-        require(request.i(1) >= 0 && request.i(2) >= 0);
+        int slot = request.i(0);
+        require(
+            slot >= 0
+                && slot < Phase9HomesteadActivities.MAX_GARDEN_SLOTS
+                && request.i(1) >= 0
+                && request.i(2) >= 0);
         require(
             exec(
                     connection,
                     "UPDATE p9_garden SET ready=? WHERE owner=? AND slot=? AND ready<?",
                     ctx.now + 60,
                     ctx.owner,
-                    request.i(0),
+                    slot,
                     ctx.now - 86400)
                 == 1);
         ctx.game.gold(connection, -5);
         return 1;
       }
       case 0xFCA0 -> {
-        require(request.i(0) >= 1 && request.i(0) <= 100);
-        require(
-            one(
-                    connection,
-                    "SELECT coalesce(sum(v),0) FROM p9_traits WHERE owner=? AND k='harvests'",
-                    ctx.owner)
-                >= request.i(0) * 5L);
-        claim(ctx, connection, "garden:" + request.i(0));
+        int index = request.i(0);
+        require(index >= 1 && index <= 100);
+        require(Phase9Plants.harvestedSpeciesCount(connection, ctx.owner) >= index);
+        Phase9Plants.recordCollectionReward(connection, ctx.owner, index);
+        claim(ctx, connection, "garden:" + index);
         return 1;
       }
       default -> throw new IllegalArgumentException();
@@ -206,7 +186,13 @@ final class Phase9WirePetGarden {
   }
 
   private static void repeatSlot(
-      Phase9Expansion ctx, Connection connection, int slot, int tier, Binding binding)
+      Phase9Expansion ctx,
+      Connection connection,
+      int slot,
+      int tier,
+      int petLevel,
+      Binding binding,
+      SlotRewards rewards)
       throws Exception {
     long next = Math.addExact(ctx.now, ctx.game.expeditionSeconds(tier));
     int nextRepeatCount = Math.addExact(binding.repeatCount(), 1);
@@ -224,15 +210,64 @@ final class Phase9WirePetGarden {
                 binding.petSerial(),
                 nextRepeatCount)
             == 1);
-    ctx.data.pet =
-        new Phase9ResponseData.Pet(binding.petSerial(), binding.petId(), tier, next, true);
+    ctx.data.recordPet(
+        new Phase9ResponseData.Pet(
+            binding.petSerial(),
+            binding.petId(),
+            petLevel,
+            next,
+            true,
+            rewards.normal(),
+            rewards.special()));
+  }
+
+  static int returnSlotOffline(
+      Connection connection, Phase9Endgame game, long owner, long now, int slot) throws Exception {
+    require(slot >= 0 && slot < 3);
+    ensureBindingTable(connection);
+    int tier =
+        (int)
+            one(
+                connection,
+                "SELECT tier FROM p9_explore WHERE owner=? AND slot=? AND ready<=?",
+                owner,
+                slot,
+                now);
+    Binding binding = readBindingOptional(connection, owner, slot);
+    require(
+        exec(
+                connection,
+                "DELETE FROM p9_explore WHERE owner=? AND slot=? AND ready<=?",
+                owner,
+                slot,
+                now)
+            == 1);
+    exec(connection, "DELETE FROM p9_explore_pet_binding WHERE owner=? AND slot=?", owner, slot);
+    if (tableExists(connection, "p9_pet_repeat")) {
+      exec(connection, "DELETE FROM p9_pet_repeat WHERE owner=? AND slot=?", owner, slot);
+    }
+    StockPetExpeditions.Catalog catalog = StockPetExpeditions.selected(game.root);
+    settleSlotRewards(
+        connection,
+        game,
+        catalog,
+        owner,
+        now,
+        slot,
+        tier,
+        binding == null ? "" : binding.petId(),
+        binding == null ? 0L : binding.petSerial(),
+        binding == null ? 0 : binding.repeatCount(),
+        0);
+    return tier;
   }
 
   private static int claimSlot(
       Phase9Expansion ctx,
       Connection connection,
       StockPetExpeditions.Catalog catalog,
-      int slot)
+      int slot,
+      int claimMode)
       throws Exception {
     require(slot >= 0 && slot < 3);
     int tier =
@@ -243,7 +278,7 @@ final class Phase9WirePetGarden {
                 ctx.owner,
                 slot,
                 ctx.now);
-    Binding binding = readBinding(connection, ctx.owner, slot);
+    Binding binding = readBindingOptional(connection, ctx.owner, slot);
     require(
         exec(
                 connection,
@@ -252,26 +287,51 @@ final class Phase9WirePetGarden {
                 slot,
                 ctx.now)
             == 1);
-    require(
-        exec(
-                connection,
-                "DELETE FROM p9_explore_pet_binding WHERE owner=? AND slot=?",
-                ctx.owner,
-                slot)
-            == 1);
+    if (binding != null) {
+      require(
+          exec(
+                  connection,
+                  "DELETE FROM p9_explore_pet_binding WHERE owner=? AND slot=?",
+                  ctx.owner,
+                  slot)
+              == 1);
+    }
+    String petId = binding == null ? "" : binding.petId();
+    long petSerial = binding == null ? 0L : binding.petSerial();
+    int repeatCount = binding == null ? 0 : binding.repeatCount();
+    SlotRewards rewards =
+        settleSlotRewards(
+            connection,
+            ctx.game,
+            catalog,
+            ctx.owner,
+            ctx.now,
+            slot,
+            tier,
+            petId,
+            petSerial,
+            repeatCount,
+            claimMode);
+    boolean hasRepeatTable = tableExists(connection, "p9_pet_repeat");
     boolean repeat =
-        one(
-                connection,
-                "SELECT count(*) FROM p9_pet_repeat WHERE owner=? AND slot=?",
-                ctx.owner,
-                slot)
-            > 0;
-    if (repeat && canRepeat(catalog, binding.repeatCount())) {
-      repeatSlot(ctx, connection, slot, tier, binding);
+        binding != null
+            && hasRepeatTable
+            && one(
+                    connection,
+                    "SELECT count(*) FROM p9_pet_repeat WHERE owner=? AND slot=?",
+                    ctx.owner,
+                    slot)
+                > 0;
+    int petLevel = resolvePetLevel(connection, ctx.owner, petId, petSerial);
+    if (repeat && canRepeat(catalog, repeatCount)) {
+      repeatSlot(ctx, connection, slot, tier, petLevel, binding, rewards);
     } else {
-      exec(connection, "DELETE FROM p9_pet_repeat WHERE owner=? AND slot=?", ctx.owner, slot);
-      ctx.data.pet =
-          new Phase9ResponseData.Pet(binding.petSerial(), binding.petId(), tier, 0L, false);
+      if (hasRepeatTable) {
+        exec(connection, "DELETE FROM p9_pet_repeat WHERE owner=? AND slot=?", ctx.owner, slot);
+      }
+      ctx.data.recordPet(
+          new Phase9ResponseData.Pet(
+              petSerial, petId, petLevel, 0L, false, rewards.normal(), rewards.special()));
     }
     return tier;
   }
@@ -283,11 +343,9 @@ final class Phase9WirePetGarden {
     ensureBindingTable(connection);
     StockPetExpeditions.Catalog catalog = StockPetExpeditions.selected(ctx.game.root);
     int result = 0;
-    for (int slot : pets.keySet()) {
-      result += claimSlot(ctx, connection, catalog, slot);
+    for (var entry : pets.entrySet()) {
+      result += claimSlot(ctx, connection, catalog, entry.getKey(), entry.getValue());
     }
-    ctx.game.credit(connection, "P9_Essence", result);
-    ctx.game.gold(connection, 25L * result);
     return result;
   }
 

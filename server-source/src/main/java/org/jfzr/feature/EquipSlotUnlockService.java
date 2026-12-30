@@ -23,7 +23,6 @@ import java.util.Set;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.TradeModels;
-import org.jfzr.feature.P12StockSaveBridge.InventorySlotSync;
 import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
 import org.slf4j.Logger;
@@ -37,6 +36,8 @@ public final class EquipSlotUnlockService {
   private static final String DIRECT_UNLOCK_SOURCE = "DIRECT_UNLOCK";
   private static final String SUB_PATH_PREFIX = "Common/Database";
   private static final int MIN_UNLOCK_BODY_BYTES = 12;
+  private static final String EXPIRE_FILTER_SQL =
+      " AND (COALESCE(expire_time, '') = '' OR julianday(expire_time) > julianday('now'))";
 
   private static volatile CachedRules cachedRules;
 
@@ -55,7 +56,8 @@ public final class EquipSlotUnlockService {
 
   private record InventoryStack(long rowId, int tab, int slotIndex, int stackCount) {}
 
-  private record UnlockOutcome(long goldCost, List<InventorySlotSync> syncedSlots) {}
+  private record UnlockTxResult(
+      long goldSpent, List<P12StockSaveBridge.InventorySlotSync> syncedSlots) {}
 
   static void handleUnlockEquipSlot(
       P12WaveStateDao stateDao,
@@ -98,17 +100,17 @@ public final class EquipSlotUnlockService {
       Map<String, Object> overrides) {
     long nowMillis = System.currentTimeMillis();
     try {
-      UnlockOutcome outcome =
+      UnlockTxResult txResult =
           stateDao.runAtomic(
               true,
               connection ->
                   unlockInTransaction(connection, characterId, tabIndex, slotIndex, nowMillis));
       overrides.put("Result", 0);
-      if (outcome.goldCost() > 0L) {
+      if (txResult.goldSpent() > 0L) {
         overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
       }
-      if (!outcome.syncedSlots().isEmpty()) {
-        overrides.put(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY, outcome.syncedSlots());
+      if (!txResult.syncedSlots().isEmpty()) {
+        overrides.put(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY, txResult.syncedSlots());
       }
     } catch (BusinessRejectionException rejected) {
       log.debug(
@@ -121,7 +123,7 @@ public final class EquipSlotUnlockService {
     }
   }
 
-  private static UnlockOutcome unlockInTransaction(
+  private static UnlockTxResult unlockInTransaction(
       Connection connection, int characterId, int tabIndex, int slotIndex, long nowMillis)
       throws SQLException {
     String equipPart = resolveRequiredUnlockPart(connection, tabIndex, slotIndex);
@@ -131,13 +133,13 @@ public final class EquipSlotUnlockService {
     if (rule.goldCost() > 0L) {
       StockLedgerRows.adjustCharacterWallet(connection, characterId, -rule.goldCost(), 0L);
     }
-    List<InventorySlotSync> syncedSlots =
+    List<P12StockSaveBridge.InventorySlotSync> syncedSlots =
         rule.ticketCount() > 0
             ? deductUnlockTickets(connection, characterId, rule.ticketItemId(), rule.ticketCount())
             : List.of();
     insertAuthoritativeUnlock(connection, characterId, equipPart);
     insertUnlockAudit(connection, characterId, equipPart, tabIndex, slotIndex, rule, nowMillis);
-    return new UnlockOutcome(rule.goldCost(), syncedSlots);
+    return new UnlockTxResult(rule.goldCost(), syncedSlots);
   }
 
   private static TableMode detectTableMode(P12WaveStateDao stateDao, Session clientSession) {
@@ -220,42 +222,49 @@ public final class EquipSlotUnlockService {
     }
   }
 
-  private static List<InventorySlotSync> deductUnlockTickets(
+  private static List<P12StockSaveBridge.InventorySlotSync> deductUnlockTickets(
       Connection connection, int characterId, String itemId, int requiredCount)
       throws SQLException {
     if (!TradeModels.tableExists(connection, "character_inventory")) {
       throw new BusinessRejectionException("Missing character_inventory table");
     }
-    List<InventoryStack> stacks = loadTicketStacks(connection, characterId, itemId);
-    Set<InventorySlotSync> synced = new LinkedHashSet<>();
+    boolean hasTab = StockLedgerRows.hasColumn(connection, "character_inventory", "tab");
+    boolean hasExpire = StockLedgerRows.hasColumn(connection, "character_inventory", "expire_time");
+    List<InventoryStack> stacks =
+        loadTicketStacks(connection, characterId, itemId, hasTab, hasExpire);
+    Set<P12StockSaveBridge.InventorySlotSync> syncedSlots = new LinkedHashSet<>();
     int remaining = requiredCount;
     for (InventoryStack stack : stacks) {
       int take = Math.min(remaining, stack.stackCount());
-      applyTicketStackDeduction(connection, characterId, stack, take);
-      synced.add(new InventorySlotSync(stack.tab(), stack.slotIndex(), 0));
+      applyTicketStackDeduction(connection, characterId, stack, take, hasExpire);
+      syncedSlots.add(new P12StockSaveBridge.InventorySlotSync(stack.tab(), stack.slotIndex(), 0));
       remaining -= take;
       if (remaining == 0) {
-        return List.copyOf(synced);
+        return List.copyOf(syncedSlots);
       }
     }
     throw new BusinessRejectionException("Insufficient unlock ticket items: " + itemId);
   }
 
   private static List<InventoryStack> loadTicketStacks(
-      Connection connection, int characterId, String itemId) throws SQLException {
-    boolean hasTab = StockLedgerRows.hasColumn(connection, "character_inventory", "tab");
-    String tabCol = hasTab ? "COALESCE(tab, 0)" : "0";
+      Connection connection, int characterId, String itemId, boolean hasTab, boolean hasExpire)
+      throws SQLException {
+    String tabExpr = hasTab ? "tab" : "0";
+    String expireFilter = hasExpire ? EXPIRE_FILTER_SQL : "";
     String sql =
-        "SELECT id, " + tabCol + ", slot_index, stack_count FROM character_inventory "
+        "SELECT id, " + tabExpr + ", slot_index, stack_count FROM character_inventory "
             + "WHERE character_id = ? AND item_id = ? AND equipped = 0 AND stack_count > 0 "
-            + "ORDER BY id ASC";
+            + "AND slot_index >= 0"
+            + expireFilter
+            + " ORDER BY id ASC";
     List<InventoryStack> stacks = new ArrayList<>();
     try (PreparedStatement statement = connection.prepareStatement(sql)) {
       statement.setInt(1, characterId);
       statement.setString(2, itemId);
       try (ResultSet rows = statement.executeQuery()) {
         while (rows.next()) {
-          stacks.add(new InventoryStack(rows.getLong(1), rows.getInt(2), rows.getInt(3), rows.getInt(4)));
+          stacks.add(
+              new InventoryStack(rows.getLong(1), rows.getInt(2), rows.getInt(3), rows.getInt(4)));
         }
       }
     }
@@ -263,11 +272,15 @@ public final class EquipSlotUnlockService {
   }
 
   private static void applyTicketStackDeduction(
-      Connection connection, int characterId, InventoryStack stack, int take) throws SQLException {
+      Connection connection, int characterId, InventoryStack stack, int take, boolean hasExpire)
+      throws SQLException {
+    String expireFilter = hasExpire ? EXPIRE_FILTER_SQL : "";
     if (take < stack.stackCount()) {
       String updateSql =
           "UPDATE character_inventory SET stack_count = stack_count - ? "
-              + "WHERE id = ? AND character_id = ? AND equipped = 0 AND stack_count >= ?";
+              + "WHERE id = ? AND character_id = ? AND equipped = 0 AND slot_index >= 0 "
+              + "AND stack_count >= ?"
+              + expireFilter;
       try (PreparedStatement update = connection.prepareStatement(updateSql)) {
         update.setInt(1, take);
         update.setLong(2, stack.rowId());
@@ -281,7 +294,9 @@ public final class EquipSlotUnlockService {
     }
     String deleteSql =
         "DELETE FROM character_inventory "
-            + "WHERE id = ? AND character_id = ? AND equipped = 0 AND stack_count = ?";
+            + "WHERE id = ? AND character_id = ? AND equipped = 0 AND slot_index >= 0 "
+            + "AND stack_count = ?"
+            + expireFilter;
     try (PreparedStatement delete = connection.prepareStatement(deleteSql)) {
       delete.setLong(1, stack.rowId());
       delete.setInt(2, characterId);
