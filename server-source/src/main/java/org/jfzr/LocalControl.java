@@ -14,6 +14,7 @@ import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -31,6 +32,8 @@ final class LocalControl implements AutoCloseable {
   private static final int MAX_FAILURE_STREAK = 8;
   private static final long BASE_BACKOFF_MS = 250L;
   private static final long MAX_BACKOFF_MS = 8000L;
+  private static final long MAX_INLINE_BACKOFF_MS = 1000L;
+  private static final long WARNING_INTERVAL_NANOS = TimeUnit.MILLISECONDS.toNanos(MAX_BACKOFF_MS);
 
   private enum Command {
     NONE,
@@ -48,9 +51,13 @@ final class LocalControl implements AutoCloseable {
   private final AtomicInteger workerSeq = new AtomicInteger();
   private final AtomicBoolean stopTriggered = new AtomicBoolean();
   private final Object authLock = new Object();
+  private final Object backoffLock = new Object();
+  private final Semaphore backoffSlots = new Semaphore(MAX_WORKERS - 1);
   private volatile boolean closed;
   private int consecutiveFailures;
   private long blockedUntilNanos;
+  private long lastWarningNanos;
+  private long suppressedFailures;
 
   LocalControl(String filename, Runnable stop) throws IOException {
     this.stop = stop;
@@ -204,7 +211,11 @@ final class LocalControl implements AutoCloseable {
   private boolean handleConnection(Socket socket) throws IOException {
     Command command = authenticate(readLine(socket));
     if (command == Command.NONE) {
-      recordFailure(System.nanoTime());
+      long delayMs = recordFailure(System.nanoTime());
+      awaitFailureBackoff(delayMs);
+      if (closed) {
+        return false;
+      }
       writeReply(socket, "DENIED\n");
       return false;
     }
@@ -213,19 +224,44 @@ final class LocalControl implements AutoCloseable {
     return command == Command.STOP;
   }
 
+  private void awaitFailureBackoff(long delayMs) {
+    if (delayMs <= 0L || closed || !backoffSlots.tryAcquire()) {
+      return;
+    }
+    try {
+      waitUntilDeadline(System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(delayMs));
+    } catch (InterruptedException interrupted) {
+      Thread.currentThread().interrupt();
+    } finally {
+      backoffSlots.release();
+    }
+  }
+
+  private void waitUntilDeadline(long deadlineNanos) throws InterruptedException {
+    synchronized (backoffLock) {
+      long remainingNanos = deadlineNanos - System.nanoTime();
+      while (!closed && remainingNanos > 0L) {
+        backoffLock.wait(remainingNanos / 1_000_000L, (int) (remainingNanos % 1_000_000L));
+        remainingNanos = deadlineNanos - System.nanoTime();
+      }
+    }
+  }
+
   private boolean isInCooldown(long nowNanos) {
     return consecutiveFailures >= FAILURE_THRESHOLD && (blockedUntilNanos - nowNanos) > 0L;
   }
 
-  private void recordFailure(long nowNanos) {
+  private long recordFailure(long nowNanos) {
     int streak;
     long backoffMs;
-    boolean shouldLog;
+    long suppressedToLog = 0L;
+    boolean shouldLog = false;
     synchronized (authLock) {
       boolean wasInCooldown = isInCooldown(nowNanos);
+      int previousFailures = consecutiveFailures;
       consecutiveFailures = Math.min(MAX_FAILURE_STREAK, consecutiveFailures + 1);
       if (consecutiveFailures < FAILURE_THRESHOLD) {
-        return;
+        return 0L;
       }
       streak = consecutiveFailures;
       backoffMs =
@@ -233,22 +269,34 @@ final class LocalControl implements AutoCloseable {
               MAX_BACKOFF_MS,
               BASE_BACKOFF_MS << Math.min(5, consecutiveFailures - FAILURE_THRESHOLD));
       blockedUntilNanos = nowNanos + TimeUnit.MILLISECONDS.toNanos(backoffMs);
-      shouldLog = !wasInCooldown || streak < MAX_FAILURE_STREAK;
+      boolean intervalElapsed = (nowNanos - lastWarningNanos) >= WARNING_INTERVAL_NANOS;
+      if (!wasInCooldown || previousFailures < MAX_FAILURE_STREAK || intervalElapsed) {
+        shouldLog = true;
+        suppressedToLog = suppressedFailures;
+        suppressedFailures = 0L;
+        lastWarningNanos = nowNanos;
+      } else {
+        suppressedFailures++;
+      }
     }
     if (shouldLog) {
       // Keep the control token, raw payload, and local paths out of the auth log.
       log.log(
           System.Logger.Level.WARNING,
-          "Local control auth rejected (consecutive={0}, cooldownMs={1})",
+          "Local control auth rejected (consecutive={0}, cooldownMs={1}, suppressed={2})",
           streak,
-          backoffMs);
+          backoffMs,
+          suppressedToLog);
     }
+    return Math.min(backoffMs, MAX_INLINE_BACKOFF_MS);
   }
 
   private void resetFailures() {
     synchronized (authLock) {
       consecutiveFailures = 0;
       blockedUntilNanos = 0L;
+      lastWarningNanos = 0L;
+      suppressedFailures = 0L;
     }
   }
 
@@ -350,6 +398,9 @@ final class LocalControl implements AutoCloseable {
     }
 
     closed = true;
+    synchronized (backoffLock) {
+      backoffLock.notifyAll();
+    }
     try {
       server.close();
     } catch (IOException failure) {
