@@ -54,13 +54,7 @@ public final class CharacterDao {
   }
 
   public CharacterDao.Character findByLoginAndName(String loginAndName, String inputLoginAndName) {
-    for (CharacterDao.Character currentCharacter : this.listByLogin(loginAndName)) {
-      if (currentCharacter.name().equals(inputLoginAndName)) {
-        return currentCharacter;
-      }
-    }
-
-    return null;
+    return this.findByName(loginAndName, inputLoginAndName);
   }
 
   public List<CharacterDao.Character> listByAccount(long listByAccountId) {
@@ -211,7 +205,7 @@ public final class CharacterDao {
     try (Connection currentConnection = this.db.open();
         PreparedStatement currentStatement =
             currentConnection.prepareStatement(
-                "SELECT ch.id, ch.account_id, ch.slot_index, ch.name, ch.class_id, ch.level, ch.exp, ch.gold, ch.dia, ch.part_head, ch.part_upper, ch.part_lower, ch.part_hand, ch.part_foot, ch.part_face, ch.part_eye, ch.color_head, ch.color_upper, ch.color_lower, ch.color_hand, ch.color_foot, ch.color_face, ch.color_eye FROM game_character ch JOIN account a ON a.id = ch.account_id WHERE a.login = ? AND ch.name = ? LIMIT 1"); ) {
+                "SELECT ch.id, ch.account_id, ch.slot_index, ch.name, ch.class_id, ch.level, ch.exp, ch.gold, ch.dia, ch.part_head, ch.part_upper, ch.part_lower, ch.part_hand, ch.part_foot, ch.part_face, ch.part_eye, ch.color_head, ch.color_upper, ch.color_lower, ch.color_hand, ch.color_foot, ch.color_face, ch.color_eye FROM game_character ch JOIN account a ON a.id = ch.account_id WHERE a.login = ? AND ch.name = ? ORDER BY (ch.delete_at IS NULL OR trim(ch.delete_at) = '') DESC, ch.id DESC LIMIT 1"); ) {
       currentStatement.setString(1, inputName);
       currentStatement.setString(2, localName);
 
@@ -228,7 +222,8 @@ public final class CharacterDao {
     String sql = """
         SELECT ch.delete_at FROM game_character ch
         JOIN account a ON a.id = ch.account_id
-        WHERE a.login = ? AND ch.name = ? LIMIT 1""";
+        WHERE a.login = ? AND ch.name = ?
+        ORDER BY (ch.delete_at IS NULL OR trim(ch.delete_at) = '') DESC, ch.id DESC LIMIT 1""";
     try (var connection = db.open(); var query = connection.prepareStatement(sql)) {
       query.setString(1, login);
       query.setString(2, characterName);
