@@ -5,15 +5,120 @@
 package org.jfzr.data.dao;
 
 import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import org.jfzr.data.Database;
 
 public final class GuildDao {
+  public static final long DEFAULT_SKILL_DURATION_MS = 30L * 24L * 60L * 60L * 1000L;
+  public static final long DEFAULT_RENAME_COOLDOWN_MS = 7L * 24L * 60L * 60L * 1000L;
+  private static final int DEFAULT_MAX_GUILD_ID_LENGTH = 12;
+  static final String ALIVE_CHARACTER_PREDICATE =
+      "(delete_at IS NULL OR trim(delete_at) = '')";
+  private static final String DDL_SKILL_STATE =
+      "CREATE TABLE IF NOT EXISTS guild_skill_state("
+          + "guild_id INTEGER NOT NULL, skill_id TEXT NOT NULL, "
+          + "level INTEGER NOT NULL CHECK(level >= 0), sp_cost INTEGER NOT NULL DEFAULT 0, "
+          + "expiration_time_ms INTEGER NOT NULL DEFAULT 0, buff_active INTEGER NOT NULL DEFAULT 1, "
+          + "updated_at INTEGER NOT NULL, PRIMARY KEY(guild_id, skill_id))";
+  private static final String DDL_RENAME_COOLDOWN =
+      "CREATE TABLE IF NOT EXISTS guild_rename_cooldown("
+          + "guild_id INTEGER PRIMARY KEY, last_renamed_at INTEGER NOT NULL, "
+          + "block_expiration_ms INTEGER NOT NULL)";
+
   final Database db;
 
   public GuildDao(Database inputDb) {
     this.db = inputDb;
+  }
+
+  static String alivePredicate(Connection connection, String alias) throws SQLException {
+    if (!hasDeleteAtColumn(connection)) {
+      return "1=1";
+    }
+    if (alias == null || alias.isEmpty()) {
+      return ALIVE_CHARACTER_PREDICATE;
+    }
+    return "(" + alias + ".delete_at IS NULL OR trim(" + alias + ".delete_at) = '')";
+  }
+
+  private static boolean hasDeleteAtColumn(Connection connection) throws SQLException {
+    try (PreparedStatement query = connection.prepareStatement("PRAGMA table_info(game_character)");
+        ResultSet rows = query.executeQuery()) {
+      while (rows.next()) {
+        if ("delete_at".equalsIgnoreCase(rows.getString("name"))) {
+          return true;
+        }
+      }
+      return false;
+    }
+  }
+
+  static boolean hasValidMaster(Connection connection, long guildId, long masterId)
+      throws SQLException {
+    if (masterId <= 0L) {
+      return false;
+    }
+    String sql = "SELECT 1 FROM guild_member m JOIN game_character ch ON ch.id=m.character_id"
+        + " WHERE m.guild_id=? AND m.character_id=?";
+    try (PreparedStatement query = connection.prepareStatement(sql)) {
+      query.setLong(1, guildId);
+      query.setLong(2, masterId);
+      try (ResultSet rows = query.executeQuery()) {
+        return rows.next();
+      }
+    }
+  }
+
+  static long findSuccessor(Connection connection, long guildId) throws SQLException {
+    String sql = "SELECT m.character_id FROM guild_member m JOIN game_character ch ON ch.id=m.character_id"
+        + " WHERE m.guild_id=? AND " + alivePredicate(connection, "ch")
+        + " ORDER BY CASE m.grade WHEN 'MANAGER' THEN 0 ELSE 1 END, m.joined_at ASC, m.character_id ASC LIMIT 1";
+    try (PreparedStatement query = connection.prepareStatement(sql)) {
+      query.setLong(1, guildId);
+      try (ResultSet rows = query.executeQuery()) {
+        return rows.next() ? rows.getLong(1) : 0L;
+      }
+    }
+  }
+
+  static void promoteSuccessor(
+      Connection connection, long guildId, long successorId, long oldMasterId) throws SQLException {
+    try (PreparedStatement memberUpdate = connection.prepareStatement(
+        "UPDATE guild_member SET grade='MASTER' WHERE guild_id=? AND character_id=?")) {
+      memberUpdate.setLong(1, guildId);
+      memberUpdate.setLong(2, successorId);
+      if (memberUpdate.executeUpdate() != 1) {
+        throw new SQLException("Failed to promote guild master successor");
+      }
+    }
+    try (PreparedStatement guildUpdate = connection.prepareStatement(
+        "UPDATE game_guild SET master_character_id=? WHERE id=?")) {
+      guildUpdate.setLong(1, successorId);
+      guildUpdate.setLong(2, guildId);
+      if (guildUpdate.executeUpdate() != 1) {
+        throw new SQLException("Failed to update guild master");
+      }
+    }
+    if (oldMasterId > 0L) {
+      GuildInvitations.revokeByInviter(connection, guildId, oldMasterId);
+    }
+  }
+
+  static boolean hasAnyMember(Connection connection, long guildId) throws SQLException {
+    try (PreparedStatement query = connection.prepareStatement(
+        "SELECT 1 FROM guild_member WHERE guild_id=? LIMIT 1")) {
+      query.setLong(1, guildId);
+      try (ResultSet rows = query.executeQuery()) {
+        return rows.next();
+      }
+    }
   }
 
   <T> T transaction(GuildDao.Work<T> work) {
@@ -44,35 +149,213 @@ public final class GuildDao {
 
   public List<GuildDao.Guild> search(String searchKey, int searchIndex, int inputSearchIndex,
       int localSearchIndex, int searchIndex2) {
-    return GuildDirectory.search(
-        this, searchKey, searchIndex, inputSearchIndex, localSearchIndex, searchIndex2);
+    String searchColumn = switch (searchIndex) {
+      case 1 -> "g.promotion";
+      case 2 -> "COALESCE(ch.name,'')";
+      default -> "g.guild_id";
+    };
+    try (Connection connection = db.open()) {
+      String aliveCh = alivePredicate(connection, "ch");
+      String aliveMember = alivePredicate(connection, "gc");
+      String countSubquery =
+          "(SELECT count(*) FROM guild_member gm JOIN game_character gc ON gc.id=gm.character_id"
+              + " WHERE gm.guild_id=g.id AND " + aliveMember + ")";
+      String orderBy = switch (searchIndex2) {
+        case 1 -> "g.guild_id DESC";
+        case 2 -> "COALESCE(ch.name,'') ASC";
+        case 3 -> "COALESCE(ch.name,'') DESC";
+        case 4 -> "g.level ASC";
+        case 5 -> "g.level DESC";
+        case 6 -> countSubquery + " ASC";
+        case 7 -> countSubquery + " DESC";
+        default -> "g.guild_id ASC";
+      };
+      String sql =
+          "SELECT g.* FROM game_guild g LEFT JOIN game_character ch"
+              + " ON ch.id=g.master_character_id AND " + aliveCh
+              + " WHERE g.hidden=0 AND g.novice=0 AND g.level>=? AND (?<=0 OR g.level<=?) AND "
+              + searchColumn + " LIKE ? ORDER BY " + orderBy;
+      try (PreparedStatement findGameGuild = connection.prepareStatement(sql)) {
+        findGameGuild.setInt(1, Math.max(0, inputSearchIndex));
+        findGameGuild.setInt(2, localSearchIndex);
+        findGameGuild.setInt(3, localSearchIndex);
+        findGameGuild.setString(4, "%" + Objects.toString(searchKey, "") + "%");
+        var matches = new ArrayList<GuildDao.Guild>();
+        try (ResultSet rows = findGameGuild.executeQuery()) {
+          while (rows.next()) {
+            matches.add(GuildDirectory.read(rows));
+          }
+        }
+        return matches;
+      }
+    } catch (Exception failure) {
+      throw new IllegalStateException(failure);
+    }
   }
 
   public record FloatingLabel(String player, String guild, String nickname) {}
 
   public List<FloatingLabel> floatingLabels(List<String> names) {
-    return GuildDirectory.floatingLabels(this, names);
+    if (names.isEmpty()) {
+      return List.of();
+    }
+    try (var connection = db.open()) {
+      connection.setAutoCommit(false);
+      var labels = new ArrayList<FloatingLabel>();
+      for (int start = 0; start < names.size(); start += 200) {
+        int end = Math.min(names.size(), start + 200);
+        appendLabels(connection, names.subList(start, end), labels);
+      }
+      connection.commit();
+      return List.copyOf(labels);
+    } catch (Exception failure) {
+      throw new IllegalStateException("Cannot read guild labels", failure);
+    }
+  }
+
+  private static void appendLabels(
+      Connection connection, List<String> names, List<FloatingLabel> labels) throws Exception {
+    var values = new java.util.StringJoiner(",");
+    for (int index = 0; index < names.size(); index++) {
+      values.add("(" + index + ",?)");
+    }
+    String alive = alivePredicate(connection, "");
+    String sql = "WITH requested(seq,name) AS (VALUES " + values + ") "
+        + "SELECT r.name, g.id, g.guild_id, g.novice, m.title "
+        + "FROM requested r JOIN game_character c ON c.id=("
+        + "SELECT id FROM game_character WHERE name=r.name AND " + alive + " ORDER BY id ASC LIMIT 1) "
+        + "LEFT JOIN guild_member m ON m.character_id=c.id "
+        + "LEFT JOIN game_guild g ON g.id=m.guild_id "
+        + "WHERE c.id>0 ORDER BY r.seq";
+    try (var query = connection.prepareStatement(sql)) {
+      for (int index = 0; index < names.size(); index++) {
+        query.setString(index + 1, names.get(index));
+      }
+      readLabels(connection, query, labels);
+    }
+  }
+
+  private static void readLabels(
+      Connection connection, PreparedStatement query, List<FloatingLabel> labels) throws Exception {
+    int maxTitle = GuildTextPolicy.maxMemberTitle(connection);
+    String noviceName = null;
+    try (var rows = query.executeQuery()) {
+      while (rows.next()) {
+        String player = rows.getString(1);
+        if (rows.getObject(2) == null) {
+          labels.add(new FloatingLabel(player, "", ""));
+          continue;
+        }
+        String guild = rows.getString(3);
+        if (rows.getInt(4) != 0) {
+          if (noviceName == null) {
+            noviceName = GuildDirectory.rule(connection, "novice_name");
+          }
+          guild = noviceName;
+        }
+        labels.add(
+            new FloatingLabel(
+                player, guild, GuildTextPolicy.clampForWire(rows.getString(5), maxTitle)));
+      }
+    }
   }
 
   public int memberCount(long guildId) {
-    String sql = "SELECT count(*) FROM guild_member m JOIN game_character c ON c.id=m.character_id WHERE m.guild_id=?";
-    try (var connection = db.open(); var query = connection.prepareStatement(sql)) {
-      query.setLong(1, guildId);
-      try (var rows = query.executeQuery()) {
-        rows.next();
-        return rows.getInt(1);
+    try (var connection = db.open()) {
+      String sql = "SELECT count(*) FROM guild_member m JOIN game_character c ON c.id=m.character_id"
+          + " WHERE m.guild_id=? AND " + alivePredicate(connection, "c");
+      try (var query = connection.prepareStatement(sql)) {
+        query.setLong(1, guildId);
+        try (var rows = query.executeQuery()) {
+          rows.next();
+          return rows.getInt(1);
+        }
       }
-    } catch (java.sql.SQLException failure) {
+    } catch (SQLException failure) {
       throw new IllegalStateException("Cannot count guild members", failure);
     }
   }
 
+  public long bossPoint(long guildId, long characterId) {
+    if (guildId <= 0L || characterId <= 0L) {
+      return 0L;
+    }
+    try (var connection = db.open()) {
+      if (!hasTable(connection, "guild_boss_member_progress")) {
+        return 0L;
+      }
+      String sql = "SELECT boss_point FROM guild_boss_member_progress WHERE guild_id=? AND character_id=?";
+      try (var query = connection.prepareStatement(sql)) {
+        query.setLong(1, guildId);
+        query.setLong(2, characterId);
+        try (var rows = query.executeQuery()) {
+          return rows.next() ? Math.max(0L, rows.getLong(1)) : 0L;
+        }
+      }
+    } catch (java.sql.SQLException failure) {
+      throw new IllegalStateException("Cannot read guild boss point", failure);
+    }
+  }
+
   public List<GuildDao.Member> members(long membersId) {
-    return GuildDirectory.members(this, membersId);
+    try (Connection connection = db.open()) {
+      String sql =
+          "SELECT m.*,ch.name,ch.level,ci.Id AS class_code,COALESCE(ri.player_serial,ch.id) AS oid_player"
+              + " FROM guild_member m JOIN game_character ch ON ch.id=m.character_id"
+              + " LEFT JOIN ClassInfo ci ON CAST(ci.ClassType AS INTEGER)=ch.class_id"
+              + " LEFT JOIN character_protocol_identity ri ON ri.character_id=ch.id"
+              + " WHERE m.guild_id=? AND " + alivePredicate(connection, "ch")
+              + " GROUP BY ch.id ORDER BY CASE m.grade WHEN 'MASTER' THEN 0 WHEN 'MANAGER' THEN 1 ELSE 2 END,ch.id";
+      int maxTitle = GuildTextPolicy.maxMemberTitle(connection);
+      int maxMemo = GuildTextPolicy.maxMemberMemo(connection);
+      try (PreparedStatement findGuildMember = connection.prepareStatement(sql)) {
+        findGuildMember.setLong(1, membersId);
+        var matches = new ArrayList<GuildDao.Member>();
+        try (ResultSet rows = findGuildMember.executeQuery()) {
+          while (rows.next()) {
+            matches.add(new GuildDao.Member(
+                rows.getLong("character_id"), rows.getLong("guild_id"),
+                rows.getString("name"), rows.getInt("level"), rows.getString("class_code"),
+                rows.getString("grade"),
+                GuildTextPolicy.clampForWire(rows.getString("title"), maxTitle),
+                GuildTextPolicy.clampForWire(rows.getString("memo"), maxMemo),
+                rows.getLong("joined_at"), rows.getLong("contribution"),
+                rows.getLong("coin"), rows.getLong("oid_player")));
+          }
+        }
+        return matches;
+      }
+    } catch (Exception failure) {
+      throw new IllegalStateException("Guild members read failed", failure);
+    }
   }
 
   public List<GuildDao.Applicant> applicants(long applicantsId) {
-    return GuildDirectory.applicants(this, applicantsId);
+    try (Connection connection = db.open()) {
+      String sql =
+          "SELECT a.character_id,ch.name,ch.level,ci.Id AS class_code,a.memo,COALESCE(ri.player_serial,ch.id) AS oid_player"
+              + " FROM guild_application a JOIN game_character ch ON ch.id=a.character_id"
+              + " LEFT JOIN ClassInfo ci ON CAST(ci.ClassType AS INTEGER)=ch.class_id"
+              + " LEFT JOIN character_protocol_identity ri ON ri.character_id=ch.id"
+              + " WHERE a.guild_id=? AND " + alivePredicate(connection, "ch")
+              + " GROUP BY ch.id ORDER BY a.created_at,ch.id";
+      int maxMemo = GuildTextPolicy.maxApplicationMemo(connection);
+      try (PreparedStatement findGuildApplication = connection.prepareStatement(sql)) {
+        findGuildApplication.setLong(1, applicantsId);
+        var matches = new ArrayList<GuildDao.Applicant>();
+        try (ResultSet rows = findGuildApplication.executeQuery()) {
+          while (rows.next()) {
+            matches.add(new GuildDao.Applicant(
+                rows.getLong(1), rows.getString(2), rows.getString(4),
+                rows.getInt(3), GuildTextPolicy.clampForWire(rows.getString(5), maxMemo),
+                rows.getLong(6)));
+          }
+        }
+        return matches;
+      }
+    } catch (Exception failure) {
+      throw new IllegalStateException(failure);
+    }
   }
 
   public GuildDao.Change create(long createId, String createKey, String inputCreateKey) {
@@ -120,7 +403,18 @@ public final class GuildDao {
   }
 
   public long character(String characterKey) {
-    return GuildDirectory.character(this, characterKey);
+    try (Connection connection = db.open()) {
+      String sql = "SELECT id FROM game_character WHERE name=? AND "
+          + alivePredicate(connection, "") + " ORDER BY id ASC LIMIT 1";
+      try (PreparedStatement findGameCharacter = connection.prepareStatement(sql)) {
+        findGameCharacter.setString(1, characterKey);
+        try (ResultSet rows = findGameCharacter.executeQuery()) {
+          return rows.next() ? rows.getLong(1) : 0L;
+        }
+      }
+    } catch (Exception failure) {
+      throw new IllegalStateException(failure);
+    }
   }
 
   public GuildDao.Change invite(
@@ -140,6 +434,221 @@ public final class GuildDao {
     return GuildGovernance.delegate(
         this, delegateId, delegateKey, inputDelegateKey, localDelegateKey);
   }
+
+  public static boolean hasTable(Connection connection, String tableName) throws SQLException {
+    String sql = "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1";
+    try (PreparedStatement query = connection.prepareStatement(sql)) {
+      query.setString(1, tableName);
+      try (ResultSet rows = query.executeQuery()) {
+        return rows.next();
+      }
+    }
+  }
+
+  public static void ensureLifecycleSchema(Connection connection) throws SQLException {
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute(DDL_SKILL_STATE);
+      stmt.execute(DDL_RENAME_COOLDOWN);
+    }
+  }
+
+  public static List<SkillStateRow> readSkillStates(Connection connection, long guildId)
+      throws SQLException {
+    if (guildId <= 0L || !hasTable(connection, "guild_skill_state")) {
+      return null;
+    }
+    String sql = "SELECT skill_id, level, sp_cost, expiration_time_ms, buff_active "
+        + "FROM guild_skill_state WHERE guild_id=? ORDER BY skill_id ASC";
+    List<SkillStateRow> list = new ArrayList<>();
+    try (PreparedStatement ps = connection.prepareStatement(sql)) {
+      ps.setLong(1, guildId);
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          list.add(new SkillStateRow(
+              rs.getString(1), rs.getInt(2), rs.getInt(3), rs.getLong(4), rs.getInt(5) != 0));
+        }
+      }
+    }
+    return list.isEmpty() ? null : List.copyOf(list);
+  }
+
+  public static RenameResult renameGuild(
+      Connection conn, long characterId, String requestedGuildId, String newGuildId, long nowMs)
+      throws SQLException {
+    ActorGuild actor = loadActorGuild(conn, characterId);
+    if (actor == null) {
+      return new RenameResult(1, "", 0L);
+    }
+    long existingBlock = loadRenameBlockExpiration(conn, actor.oid());
+    if (actor.novice() || actor.master() != characterId || !"MASTER".equals(actor.grade())) {
+      return new RenameResult(2, actor.id(), existingBlock);
+    }
+    if (requestedGuildId != null && !requestedGuildId.isBlank() && !actor.id().equals(requestedGuildId)) {
+      return new RenameResult(1, actor.id(), existingBlock);
+    }
+    if (!isValidGuildName(conn, newGuildId)) {
+      return new RenameResult(3, actor.id(), existingBlock);
+    }
+    if (existingBlock > nowMs) {
+      return new RenameResult(5, actor.id(), existingBlock);
+    }
+    if (guildNameExists(conn, newGuildId)) {
+      return new RenameResult(4, actor.id(), existingBlock);
+    }
+    try (PreparedStatement up = conn.prepareStatement("UPDATE game_guild SET guild_id=? WHERE id=?")) {
+      up.setString(1, newGuildId);
+      up.setLong(2, actor.oid());
+      up.executeUpdate();
+    }
+    long nextBlock = nowMs + renameCooldownMs(conn);
+    String cdSql = "INSERT INTO guild_rename_cooldown(guild_id,last_renamed_at,block_expiration_ms) "
+        + "VALUES(?,?,?) ON CONFLICT(guild_id) DO UPDATE SET "
+        + "last_renamed_at=excluded.last_renamed_at, block_expiration_ms=excluded.block_expiration_ms";
+    try (PreparedStatement cd = conn.prepareStatement(cdSql)) {
+      cd.setLong(1, actor.oid());
+      cd.setLong(2, nowMs);
+      cd.setLong(3, nextBlock);
+      cd.executeUpdate();
+    }
+    return new RenameResult(0, newGuildId, nextBlock);
+  }
+
+  public static ActorGuild loadOfficerGuild(
+      Connection conn, long characterId, String requestedGuildId) throws SQLException {
+    ActorGuild actor = loadActorGuild(conn, characterId);
+    if (actor == null || actor.novice()) {
+      return null;
+    }
+    if (!"MASTER".equals(actor.grade()) && !"MANAGER".equals(actor.grade())) {
+      return null;
+    }
+    if (requestedGuildId != null && !requestedGuildId.isBlank() && !actor.id().equals(requestedGuildId)) {
+      return null;
+    }
+    return actor;
+  }
+
+  public static ActorGuild loadActorGuild(Connection conn, long characterId) throws SQLException {
+    if (characterId <= 0L || !hasTable(conn, "game_guild") || !hasTable(conn, "guild_member")) {
+      return null;
+    }
+    boolean hasChar = hasTable(conn, "game_character");
+    String charJoin = hasChar ? "LEFT JOIN game_character ch ON ch.id=m.character_id" : "";
+    String nameExpr = hasChar ? "COALESCE(ch.name,'')" : "''";
+    String sql = "SELECT g.id, g.guild_id, COALESCE(g.master_character_id,0), g.level, g.novice, "
+        + "m.grade, " + nameExpr + " FROM guild_member m JOIN game_guild g ON g.id=m.guild_id "
+        + charJoin + " WHERE m.character_id=? LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          return null;
+        }
+        return new ActorGuild(
+            rs.getLong(1), rs.getString(2), rs.getLong(3), rs.getInt(4),
+            rs.getInt(5) != 0, rs.getString(6), rs.getString(7));
+      }
+    }
+  }
+
+  public static long skillDurationMs(Connection conn) throws SQLException {
+    int days = readRuleInt(conn, "GuildSkillExpirationDays", 0);
+    return days > 0 ? days * 86_400_000L : DEFAULT_SKILL_DURATION_MS;
+  }
+
+  private static long loadRenameBlockExpiration(Connection conn, long guildId) throws SQLException {
+    if (!hasTable(conn, "guild_rename_cooldown")) {
+      return 0L;
+    }
+    String sql = "SELECT block_expiration_ms FROM guild_rename_cooldown WHERE guild_id=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, guildId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getLong(1) : 0L;
+      }
+    }
+  }
+
+  private static boolean isValidGuildName(Connection conn, String name) throws SQLException {
+    if (name == null || name.isBlank() || !name.equals(name.strip())) {
+      return false;
+    }
+    if (name.codePoints().anyMatch(cp -> !Character.isLetterOrDigit(cp))) {
+      return false;
+    }
+    int maxLen = readRuleInt(conn, "MaxGuildIdLength", DEFAULT_MAX_GUILD_ID_LENGTH);
+    return name.length() <= maxLen;
+  }
+
+  private static boolean guildNameExists(Connection conn, String name) throws SQLException {
+    try (PreparedStatement ps = conn.prepareStatement("SELECT 1 FROM game_guild WHERE guild_id=? LIMIT 1")) {
+      ps.setString(1, name);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
+  }
+
+  private static long renameCooldownMs(Connection conn) throws SQLException {
+    int days = readRuleInt(conn, "GuildRenameCooldownDays", 0);
+    return days > 0 ? days * 86_400_000L : DEFAULT_RENAME_COOLDOWN_MS;
+  }
+
+  private static int readRuleInt(Connection conn, String key, int fallback) throws SQLException {
+    if (!hasTable(conn, "guild_rule")) {
+      return fallback;
+    }
+    try (PreparedStatement ps = conn.prepareStatement("SELECT value FROM guild_rule WHERE key=?")) {
+      ps.setString(1, key);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? Integer.parseInt(rs.getString(1).trim()) : fallback;
+      }
+    } catch (NumberFormatException ignored) {
+      return fallback;
+    }
+  }
+
+  public record ActorGuild(
+      long oid, String id, long master, int level, boolean novice, String grade, String playerName) {}
+
+  public record SkillStateRow(
+      String skillId, int level, int spCost, long expirationTimeMs, boolean buffActive) {}
+
+  public record SkillLifecycleResult(
+      int result, String guildId, String playerId, long expirationTimeMs) {}
+
+  public record RenameResult(int result, String guildId, long blockExpirationMs) {}
+
+  public GuildDao.ExpeditionEligibility expeditionEligibility(long characterId, int minLevel) {
+    GuildDao.Guild guild = current(characterId);
+    if (guild == null) {
+      return new GuildDao.ExpeditionEligibility(null, "", false, 1);
+    }
+    String grade = "";
+    try (var connection = db.open();
+        var ps = connection.prepareStatement(
+            "SELECT grade FROM guild_member WHERE character_id=? AND guild_id=?")) {
+      ps.setLong(1, characterId);
+      ps.setLong(2, guild.oid());
+      try (var rs = ps.executeQuery()) {
+        if (rs.next()) {
+          grade = rs.getString(1) == null ? "" : rs.getString(1);
+        }
+      }
+    } catch (java.sql.SQLException failure) {
+      throw new IllegalStateException("Cannot read guild member grade", failure);
+    }
+    if (guild.novice()) {
+      return new GuildDao.ExpeditionEligibility(guild, grade, false, 2);
+    }
+    if (guild.level() < minLevel) {
+      return new GuildDao.ExpeditionEligibility(guild, grade, false, 3);
+    }
+    return new GuildDao.ExpeditionEligibility(guild, grade, true, 0);
+  }
+
+  public static record ExpeditionEligibility(
+      GuildDao.Guild guild, String grade, boolean eligible, int resultCode) {}
 
   public static record Applicant(
       long character, String name, String classCode, int level, String memo, long oidPlayer) {}

@@ -18,6 +18,8 @@ import java.util.concurrent.Executors;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.P12ContentCatalogDao;
+import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.BuyBackService;
 import org.jfzr.feature.P12EconomyService;
@@ -67,6 +69,8 @@ public final class TownShopRejectionBoundaryRegression {
           verifyUnexpectedDbFailureRethrows(ctx, db, handler, session, channel);
           verifyRuntimeArbitrageGuard(db, handler, session, channel);
           verifyFallbackSellArbitrageGuard(db, handler, session, channel);
+          verifyExpiredItemSaleBuyBackAndCanSellFlag(db, handler, session, channel);
+          verifyMultiSourceArbitragePenetrationAndHotReload(db, handler, session, channel);
           verifyConcurrentSellAndRepurchase(db);
           verifyLedgerInsertFailureRollsBack(ctx, db, session, channel);
         } finally {
@@ -328,6 +332,174 @@ public final class TownShopRejectionBoundaryRegression {
       try (var connection = db.open(); var sql = connection.createStatement()) {
         sql.execute("DELETE FROM character_inventory WHERE id=5");
       }
+    }
+  }
+
+  private static void verifyExpiredItemSaleBuyBackAndCanSellFlag(
+      Database db, GameHandler handler, Session session, EmbeddedChannel channel) throws Exception {
+    try (var connection = db.open(); var sql = connection.createStatement()) {
+      sql.execute("INSERT INTO ItemInfo(row_id, Id, SellPrice, PriceCategory, Grade, ItemLevel, "
+          + "CanSellTotheShop, MaxStackCount, InventoryTab) VALUES"
+          + "(104, 'Boundary_NoSell_Flag', 100, 'NORMAL', 'COMMON', 1, ' n ', 99, 'MATERIAL')");
+      sql.execute("INSERT INTO character_inventory(id, character_id, item_row_id, item_id, tab, "
+          + "slot_key, slot_index, item_serial, item_serial_hi, stack_count, grade, durability, "
+          + "enhance_level, equipped, expire_time) VALUES"
+          + "(7, 1, 102, '" + ITEM_NORMAL + "', 3, 196613, 5, 7007, 1, 2, 'COMMON', 100.0, 0, 0, '2020-01-01 00:00:00'),"
+          + "(8, 1, 102, '" + ITEM_NORMAL + "', 3, 196614, 6, 7008, 1, 1, 'COMMON', 100.0, 0, 0, 'not-a-timestamp'),"
+          + "(9, 1, 102, '" + ITEM_NORMAL + "', 3, 196615, 7, 7009, 1, 2, 'COMMON', 100.0, 0, 0, '2099-01-01 00:00:00'),"
+          + "(10, 1, 104, 'Boundary_NoSell_Flag', 3, 196616, 8, 7010, 1, 1, 'COMMON', 100.0, 0, 0, NULL)");
+    }
+    try {
+      String before = snapshot(db);
+      long salesBefore = scalar(db, "SELECT count(*) FROM track2_merchant_sale");
+      long journalBefore = journalCount(db);
+
+      handler.onPacket(session, sellPacket(3, 5, 1));
+      assertSingleRejection(drain(channel), "expired item 0xBE87 sale");
+      expectDirectFailure(IllegalArgumentException.class,
+          () -> TownShopSync.sell(db, 1, VENDOR, 3, 5, 1), "direct expired item sell");
+
+      handler.onPacket(session, sellPacket(3, 6, 1));
+      assertSingleRejection(drain(channel), "malformed expire_time 0xBE87 sale");
+
+      handler.onPacket(session, sellPacket(3, 8, 1));
+      assertSingleRejection(drain(channel), "CanSellTotheShop=' n ' 0xBE87 sale");
+
+      try (var connection = db.open()) {
+        expectDirectFailure(IllegalArgumentException.class,
+            () -> BuyBackService.remember(connection, 1, VENDOR, 7L, 1, 100L),
+            "direct BuyBackService.remember on expired item");
+      }
+
+      need(before.equals(snapshot(db)), "rejected expired/unsellable sales mutated wallet or inventory");
+      need(scalar(db, "SELECT count(*) FROM track2_merchant_sale") == salesBefore,
+          "rejected expired/unsellable sales wrote track2_merchant_sale");
+      need(journalCount(db) == journalBefore,
+          "rejected expired/unsellable sales wrote journal entries");
+
+      // Valid future timed item can still be sold and enters buyback
+      handler.onPacket(session, sellPacket(3, 7, 2));
+      List<Packet> soldFrames = drain(channel);
+      need(soldFrames.stream().anyMatch(p -> p.opcode() == 0x8A17),
+          "valid future timed item 0xBE87 sell must succeed");
+      need(scalar(db, "SELECT gold FROM game_character WHERE id=1") == INITIAL_GOLD + 200L,
+          "valid future timed item sell must credit 200 gold");
+      need(scalar(db, "SELECT count(*) FROM character_inventory WHERE id=9") == 0L,
+          "valid future timed item slot must be removed after full sell");
+
+      var buyBack = new BuyBackService(db);
+      var offers = buyBack.list(1, VENDOR);
+      need(!offers.isEmpty(), "valid future timed item must appear in buyback list");
+      long ticket = offers.get(0).ticket();
+
+      // Expire the ticket while in buyback window -> list hides it and restore rejects it
+      try (var connection = db.open();
+          var update = connection.prepareStatement(
+              "UPDATE track2_merchant_sale SET expire_time='2020-01-01 00:00:00' WHERE id=?")) {
+        update.setLong(1, ticket);
+        need(update.executeUpdate() == 1, "failed to expire buyback ticket");
+      }
+      need(buyBack.list(1, VENDOR).stream().noneMatch(o -> o.ticket() == ticket),
+          "expired buyback ticket must not be listed");
+      String beforeRestore = snapshot(db);
+      expectDirectFailure(IllegalArgumentException.class,
+          () -> buyBack.restore(1, VENDOR, ticket),
+          "buyback restore on expired ticket");
+      need(beforeRestore.equals(snapshot(db)), "rejected expired buyback restore mutated state");
+      assertBalancedJournal(db);
+    } finally {
+      try (var connection = db.open(); var sql = connection.createStatement()) {
+        sql.execute("DELETE FROM track2_merchant_sale WHERE owner=1 AND original_instance=9");
+        sql.execute("DELETE FROM character_inventory WHERE id IN (7, 8, 9, 10)");
+        sql.execute("DELETE FROM ItemInfo WHERE row_id=104");
+      }
+      updateGold(db, INITIAL_GOLD);
+    }
+  }
+
+  private static void verifyMultiSourceArbitragePenetrationAndHotReload(
+      Database db, GameHandler handler, Session session, EmbeddedChannel channel) throws Exception {
+    P12ContentCatalogDao.applyContentSchema(db);
+    var stateDao = new P12WaveStateDao(db);
+    try {
+      // Scenario A: non-inverted p12_content_* + inverted stock SellItem/ItemInfo
+      try (var connection = db.open(); var sql = connection.createStatement()) {
+        sql.execute("INSERT INTO p12_content_item_price(item_id,source_xml,grade,item_level,sell_price,buy_price,can_sell) "
+            + "VALUES('P12_Safe_Item','test.xml','COMMON',1,100,500,1)");
+        sql.execute("INSERT INTO p12_content_shop_item(shop_entry_id,shop_id,output_item_id,category,price,stack_count,source_xml) "
+            + "VALUES('p12:safe','town','P12_Safe_Item','ITEM',500,1,'test.xml')");
+        sql.execute("INSERT INTO SellItem(row_id, RowKind, Shop_row_id, Id, OutputItemId, "
+            + "Price_Gold, OutputItemStackCount) VALUES(199, 'GOODS', 10, '9199', '" + ITEM_NORMAL + "', 50, 1)");
+      }
+      need(!P12EconomyService.enforceRuntimeArbitrageGuard(stateDao),
+          "Scenario A: guard must return false when stock SellItem/ItemInfo is inverted alongside safe p12_content_*");
+      String beforeA = snapshot(db);
+      long journalBeforeA = journalCount(db);
+      handler.onPacket(session, buyPacket(OFFER_NORMAL, 1));
+      assertSingleRejection(drain(channel), "Scenario A buy blocked");
+      handler.onPacket(session, sellPacket(3, 3, 1));
+      assertSingleRejection(drain(channel), "Scenario A sell blocked");
+      need(beforeA.equals(snapshot(db)), "Scenario A mutated wallet or inventory");
+      need(journalCount(db) == journalBeforeA, "Scenario A wrote journal entries");
+
+      // Scenario B: p12_content_* safe (300 <= 500) and SellItem/ItemInfo safe (100 <= 200),
+      // but cross-table SellItem buy (200) < p12_content_item_price sell (300)
+      try (var connection = db.open(); var sql = connection.createStatement()) {
+        sql.execute("DELETE FROM SellItem WHERE row_id=199");
+        sql.execute("INSERT INTO p12_content_item_price(item_id,source_xml,grade,item_level,sell_price,buy_price,can_sell) "
+            + "VALUES('" + ITEM_NORMAL + "','test.xml','COMMON',1,300,500,1)");
+        sql.execute("INSERT INTO p12_content_shop_item(shop_entry_id,shop_id,output_item_id,category,price,stack_count,source_xml) "
+            + "VALUES('p12:cross','town','" + ITEM_NORMAL + "','ITEM',500,1,'test.xml')");
+      }
+      need(!P12EconomyService.enforceRuntimeArbitrageGuard(stateDao),
+          "Scenario B: guard must return false on cross-table SellItem buy < p12_content_item_price sell");
+      String beforeB = snapshot(db);
+      long journalBeforeB = journalCount(db);
+      handler.onPacket(session, buyPacket(OFFER_NORMAL, 1));
+      assertSingleRejection(drain(channel), "Scenario B cross-table buy blocked");
+      handler.onPacket(session, sellPacket(3, 3, 1));
+      assertSingleRejection(drain(channel), "Scenario B cross-table sell blocked");
+      need(beforeB.equals(snapshot(db)), "Scenario B mutated wallet or inventory");
+      need(journalCount(db) == journalBeforeB, "Scenario B wrote journal entries");
+
+      // Scenario C: legitimate pricing succeeds (including non-gold Price_Gold=0 row),
+      // then hot-insert inverted SellItem WITHOUT clearArbitrageCache -> immediately rejected
+      try (var connection = db.open(); var sql = connection.createStatement()) {
+        sql.execute("DELETE FROM p12_content_item_price WHERE item_id='" + ITEM_NORMAL + "'");
+        sql.execute("DELETE FROM p12_content_shop_item WHERE shop_entry_id='p12:cross'");
+        sql.execute("INSERT INTO SellItem(row_id, RowKind, Shop_row_id, Id, OutputItemId, "
+            + "Price_Gold, OutputItemStackCount, Price_GuildCoin) VALUES(198, 'GOODS', 10, '9198', '" + ITEM_NORMAL + "', 0, 1, 10)");
+      }
+      need(P12EconomyService.enforceRuntimeArbitrageGuard(stateDao),
+          "Scenario C: guard must allow legitimate pricing with non-gold Price_Gold=0 row");
+      long goldBeforeC = scalar(db, "SELECT gold FROM game_character WHERE id=1");
+      handler.onPacket(session, sellPacket(3, 3, 1));
+      drain(channel);
+      need(scalar(db, "SELECT gold FROM game_character WHERE id=1") == goldBeforeC + 100L,
+          "Scenario C: legitimate sell must succeed and warm arbitrage cache");
+
+      // Hot-update: insert inverted SellItem WITHOUT calling clearArbitrageCache
+      try (var connection = db.open(); var sql = connection.createStatement()) {
+        sql.execute("INSERT INTO SellItem(row_id, RowKind, Shop_row_id, Id, OutputItemId, "
+            + "Price_Gold, OutputItemStackCount) VALUES(199, 'GOODS', 10, '9199', '" + ITEM_NORMAL + "', 50, 1)");
+      }
+      need(!P12EconomyService.enforceRuntimeArbitrageGuard(stateDao),
+          "Scenario C: hot-updated inverted price must invalidate cache without explicit clear");
+      String beforeHotReject = snapshot(db);
+      handler.onPacket(session, buyPacket(OFFER_NORMAL, 1));
+      assertSingleRejection(drain(channel), "Scenario C hot-reload buy blocked");
+      handler.onPacket(session, sellPacket(3, 3, 1));
+      assertSingleRejection(drain(channel), "Scenario C hot-reload sell blocked");
+      need(beforeHotReject.equals(snapshot(db)), "Scenario C hot-reload mutated wallet or inventory");
+    } finally {
+      try (var connection = db.open(); var sql = connection.createStatement()) {
+        sql.execute("DELETE FROM SellItem WHERE row_id IN (198, 199)");
+        sql.execute("DELETE FROM p12_content_shop_item");
+        sql.execute("DELETE FROM p12_content_item_price");
+        sql.execute("UPDATE character_inventory SET stack_count=4 WHERE id=4");
+        sql.execute("UPDATE game_character SET gold=" + INITIAL_GOLD + " WHERE id=1");
+      }
+      P12EconomyService.clearArbitrageCache(db);
     }
   }
 

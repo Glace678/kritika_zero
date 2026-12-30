@@ -18,6 +18,10 @@ import org.jfzr.protocol.PacketReader;
 import org.jfzr.session.Session;
 
 public final class SocialBody {
+  public static final int MAX_MEMO_CODE_POINTS = 120;
+  public static final int MAX_MEMO_RAW_UNITS = 480;
+  public static final int MAX_STORED_MEMO_CODE_POINTS = MAX_MEMO_CODE_POINTS * 5;
+
   private final PacketReader reader;
 
   public SocialBody(Packet packet) {
@@ -88,8 +92,34 @@ public final class SocialBody {
   }
 
   public String text() {
+    return readText(-1);
+  }
+
+  public String memo() {
+    return sanitizeMemo(readText(MAX_MEMO_RAW_UNITS));
+  }
+
+  public static String sanitizeMemo(String raw) {
+    require(raw != null, "missing memo");
+    require(raw.length() <= MAX_MEMO_RAW_UNITS, "memo too long");
+    require(raw.codePointCount(0, raw.length()) <= MAX_MEMO_CODE_POINTS, "memo too long");
+    require(!hasControlOrFormat(raw), "invalid memo characters");
+    return escapeMarkup(raw);
+  }
+
+  static void validateStoredMemo(String value) {
+    require(value != null, "missing memo");
+    require(
+        value.codePointCount(0, value.length()) <= MAX_STORED_MEMO_CODE_POINTS, "memo too long");
+    require(!hasControlOrFormat(value), "invalid memo characters");
+    require(value.indexOf('<') < 0 && value.indexOf('>') < 0, "unescaped memo markup");
+  }
+
+  private String readText(int maxCodeUnits) {
     int units = u16();
-    require(units > 0 && reader.remaining() >= units * 2, "incomplete wstring");
+    require(units > 0, "incomplete wstring");
+    require(maxCodeUnits < 0 || units - 1 <= maxCodeUnits, "memo too long");
+    require(reader.remaining() >= units * 2, "incomplete wstring");
     byte[] value = reader.bytes((units - 1) * 2);
     require(reader.u16() == 0, "unterminated wstring");
     try {
@@ -99,6 +129,22 @@ public final class SocialBody {
     } catch (CharacterCodingException malformed) {
       throw new BusinessRejectionException("malformed UTF-16");
     }
+  }
+
+  private static boolean hasControlOrFormat(String value) {
+    return value
+        .codePoints()
+        .anyMatch(
+            c ->
+                Character.isISOControl(c)
+                    || Character.getType(c) == Character.FORMAT
+                    || Character.getType(c) == Character.SURROGATE
+                    || c == 0x2028
+                    || c == 0x2029);
+  }
+
+  private static String escapeMarkup(String value) {
+    return value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
   }
 
   public static void reject(Packet packet, Map<String, Object> reply) {

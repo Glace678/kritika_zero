@@ -824,7 +824,6 @@ public final class ZenithGuildStageRegression {
         "ctrl\u0001char",
         "line1\nline2",
         "zero\u200Bwidth",
-        "<font color='#fff'>hi</font>",
         "sep\u2028char",
         "x".repeat(40000));
     for (String bad : wireInvalidMemos) {
@@ -836,7 +835,7 @@ public final class ZenithGuildStageRegression {
           "rejected 16180 must send only 38447");
       var decoded = org.jfzr.protocol.GuildCodec.decode(38447, replies.getFirst().body()).values();
       require(((Number) decoded.get("Result")).longValue() == 3L, "16180 reject Result=3");
-      require("OriginalMemo".equals(decoded.get("Memo")),
+      require("".equals(decoded.get("Memo")),
           "38447 must not echo invalid Memo");
       require(drainFrames(master).isEmpty(), "rejected 16180 must not refresh guild");
       require("OriginalMemo".equals(
@@ -878,7 +877,7 @@ public final class ZenithGuildStageRegression {
     var dao = new org.jfzr.data.dao.GuildDao(db);
     commandSql(db, "UPDATE guild_member SET grade='NORMAL',title='InitTitle' WHERE character_id=14");
     for (String bad : java.util.List.of(
-        "t".repeat(33), "ctrl\u0001x", "nl\nx", "fmt\u200Bx", "<b>tag</b>")) {
+        "t".repeat(33), "ctrl\u0001x", "nl\nx", "fmt\u200Bx")) {
       sendGuildRequest(handler, master, 17947,
           GuildSync.m("GuildId", "InviteDemo", "TargetPlayerId", "NormalMember",
               "Title", bad, "Grade", 2L));
@@ -960,7 +959,7 @@ public final class ZenithGuildStageRegression {
       org.jfzr.data.Database db, Session master, Session applicant) throws Exception {
     var dao = new org.jfzr.data.dao.GuildDao(db);
     for (String bad : java.util.List.of(
-        "a".repeat(101), "bad\u0001app", "nl\napp", "fmt\u200Bapp", "<img src=1>")) {
+        "a".repeat(101), "bad\u0001app", "nl\napp", "fmt\u200Bapp")) {
       sendGuildRequest(handler, applicant, 38596,
           GuildSync.m("TargetGuildID", "InviteDemo", "Memo", bad, "OidGuild", 701L));
       var replies = drainFrames(applicant);
@@ -1078,8 +1077,8 @@ public final class ZenithGuildStageRegression {
     assertFramesWithinBudget(fail38447, "38447 legacy reject");
     var failDecoded = org.jfzr.protocol.GuildCodec.decode(38447, fail38447.getFirst().body()).values();
     require(((Number) failDecoded.get("Result")).longValue() == 3L
-        && "M".repeat(99).equals(failDecoded.get("Memo")),
-        "38447 reject against legacy dirty row must return clamped memo");
+        && "".equals(failDecoded.get("Memo")),
+        "38447 reject against legacy dirty row must not echo invalid memo");
 
     // Read paths must not silently UPDATE SQLite rows.
     require(querySingleString(db, "SELECT memo FROM guild_member WHERE character_id=?", 14)

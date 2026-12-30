@@ -20,6 +20,7 @@ import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
+import org.jfzr.pvp.arena.PvpWirePayloads;
 import org.jfzr.session.Session;
 
 public final class PvpRatingClampRegression {
@@ -48,6 +49,9 @@ public final class PvpRatingClampRegression {
     P12WaveRouter.flushBatchEngine(db);
     var route = P12BinaryWireCodec.route(opcode);
     check(replies.size() == 1, "expected single reply for opcode: " + opcode);
+    if (opcode == PvpMatchService.OP_RANK_LIST) {
+      return PvpWirePayloads.decodeRankListReply(replies.getFirst().body());
+    }
     return P12BinaryWireCodec.decodeReply(route, replies.getFirst().body());
   }
 

@@ -30,6 +30,10 @@ final class StageSettlementCoordinator {
     return settlementSnapshot(room).bossSerial();
   }
 
+  static boolean isBossSerial(StageCombatState room, int serial) {
+    return settlementSnapshot(room).isBoss(serial);
+  }
+
   static boolean settlementDone(StageCombatState room) {
     return settlementSnapshot(room).done();
   }
