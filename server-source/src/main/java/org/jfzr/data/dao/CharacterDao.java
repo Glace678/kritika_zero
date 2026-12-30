@@ -144,7 +144,7 @@ public final class CharacterDao {
         "INSERT INTO game_character(account_id,slot_index,name,class_id,level,exp,gold,dia,created_at,updated_at,"
             + columns
             + ") SELECT ?,?,?,?,?,0,0,0,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,? "
-            + "WHERE NOT EXISTS(SELECT 1 FROM game_character WHERE (account_id=? AND slot_index=?) OR (name=? AND delete_at IS NULL)) "
+            + "WHERE NOT EXISTS(SELECT 1 FROM game_character WHERE (account_id=? AND slot_index=?) OR (LOWER(name)=LOWER(?) AND delete_at IS NULL)) "
             + "RETURNING id,account_id,slot_index,name,class_id,level,exp,gold,dia,"
             + columns;
     try (PreparedStatement insert = inputConnection.prepareStatement(sql)) {
@@ -292,7 +292,7 @@ public final class CharacterDao {
             + "AND delete_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]*' "
             + "AND delete_at > ? "
             + "AND NOT EXISTS (SELECT 1 FROM game_character active "
-            + "WHERE active.name = ? AND active.delete_at IS NULL)";
+            + "WHERE LOWER(active.name) = LOWER(?) AND active.delete_at IS NULL)";
     String nowText = now.toString();
     try (Connection currentConnection = this.db.open();
         PreparedStatement updateGameCharacter = currentConnection.prepareStatement(sql)) {
@@ -433,7 +433,7 @@ public final class CharacterDao {
     try (Connection currentConnection = this.db.open();
         PreparedStatement currentStatement =
             currentConnection.prepareStatement(
-                "SELECT 1 FROM game_character WHERE name = ? AND delete_at IS NULL LIMIT 1")) {
+                "SELECT 1 FROM game_character WHERE LOWER(name) = LOWER(?) AND delete_at IS NULL LIMIT 1")) {
       currentStatement.setString(1, name);
       try (ResultSet currentRows = currentStatement.executeQuery()) {
         return currentRows.next();
