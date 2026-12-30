@@ -325,11 +325,19 @@ public final class JewelSocketServiceRegression {
       insertItem(db, 501, MATERIAL_TAB, 0, "Mat_Catalyst_01", 1, 0);
       try (Connection conn = db.open(); Statement st = conn.createStatement()) {
         st.execute(
-            "CREATE TABLE IF NOT EXISTS ItemInfo("
-                + "row_id INTEGER PRIMARY KEY, Id TEXT NOT NULL, InventoryTab TEXT, EquipInfo_EquipPart TEXT)");
+            "CREATE TABLE IF NOT EXISTS ClassInfo("
+                + "ClassType INTEGER NOT NULL, EquipCategories TEXT NOT NULL)");
         st.execute(
-            "INSERT OR REPLACE INTO ItemInfo(row_id, Id, InventoryTab, EquipInfo_EquipPart) "
-                + "VALUES (1, 'Avatar_Face_01', 'AVATAR_TAB', 'FACE')");
+            "INSERT OR REPLACE INTO ClassInfo(ClassType, EquipCategories) "
+                + "VALUES (1, 'AVATAR_ALL')");
+        st.execute(
+            "CREATE TABLE IF NOT EXISTS ItemInfo("
+                + "row_id INTEGER PRIMARY KEY, Id TEXT NOT NULL, InventoryTab TEXT, EquipInfo_EquipPart TEXT, "
+                + "EquipInfo_EquipCategory TEXT, EquipInfo_LimitLevel TEXT, StatusCondition_key TEXT)");
+        st.execute(
+            "INSERT OR REPLACE INTO ItemInfo(row_id, Id, InventoryTab, EquipInfo_EquipPart, "
+                + "EquipInfo_EquipCategory, EquipInfo_LimitLevel, StatusCondition_key) "
+                + "VALUES (1, 'Avatar_Face_01', 'AVATAR_TAB', 'FACE', 'AVATAR_ALL', '(1,70)', '')");
       }
       long avatarSerial = 501_401L;
       try (Connection conn = db.open();
@@ -363,6 +371,7 @@ public final class JewelSocketServiceRegression {
           .u32(0)
           .u64(avatarSerial)
           .toByteArray();
+      byte[] equipSlotZero = new PacketWriter().u32(0).toByteArray();
       online.villageEntry(false);
       Map<String, Object> nonTownCc18 =
           dispatchReply(db, online, P12InventoryTransformService.OP_UPGRADE_JEWEL_ITEM, validCombine);
@@ -372,6 +381,9 @@ public final class JewelSocketServiceRegression {
       check(intVal(dispatchReply(db, online, P12InventoryTransformService.OP_REGIST_AVATAR_QUICKSLOT, slotZero),
               "Result") == 1,
           "online non-town 0x2483 rejected");
+      check(intVal(dispatchReply(db, online, P12InventoryTransformService.OP_EQUIP_AVATAR_QUICKSLOT, equipSlotZero),
+              "Result") == 1,
+          "online non-town 0x951F rejected");
 
       online.villageEntry(true);
       online.combatPlayerHp(0.0);
@@ -383,6 +395,9 @@ public final class JewelSocketServiceRegression {
       check(intVal(dispatchReply(db, online, P12InventoryTransformService.OP_REGIST_AVATAR_QUICKSLOT, slotZero),
               "Result") == 1,
           "online dead 0x2483 rejected");
+      check(intVal(dispatchReply(db, online, P12InventoryTransformService.OP_EQUIP_AVATAR_QUICKSLOT, equipSlotZero),
+              "Result") == 1,
+          "online dead 0x951F rejected");
       check(queryGold(db, 501) == 10_000L, "non-town/dead 0xCC18 leaves gold unchanged");
 
       // 3. Alive in town: unvalidated write routes fail closed with zero progression writes
@@ -476,6 +491,11 @@ public final class JewelSocketServiceRegression {
       P12InventoryTransformService.handle(dao, 501, null, "InventorySystem",
           new Packet(P12InventoryTransformService.OP_REGIST_AVATAR_QUICKSLOT, slotZero), nullQuickslot);
       check(intVal(nullQuickslot, "Result") == 1, "null session 0x2483 fails closed");
+      Map<String, Object> nullEquipQuickslot = new HashMap<>();
+      P12InventoryTransformService.handle(dao, 501, null, "InventorySystem",
+          new Packet(P12InventoryTransformService.OP_EQUIP_AVATAR_QUICKSLOT, equipSlotZero),
+          nullEquipQuickslot);
+      check(intVal(nullEquipQuickslot, "Result") == 1, "null session 0x951F fails closed");
       check(countProgressionRows(db, 501) == 0,
           "null session calls added zero rows to p12_wave_progression_state");
       } finally {
@@ -836,6 +856,7 @@ public final class JewelSocketServiceRegression {
       st.execute(
           "CREATE TABLE game_character("
               + "id INTEGER PRIMARY KEY, name TEXT, account_id INTEGER NOT NULL, "
+              + "level INTEGER NOT NULL DEFAULT 60, class_id INTEGER NOT NULL DEFAULT 1, "
               + "gold INTEGER NOT NULL, dia INTEGER NOT NULL, updated_at TEXT)");
       st.execute(
           "CREATE TABLE character_inventory("

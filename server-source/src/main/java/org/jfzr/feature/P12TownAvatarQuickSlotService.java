@@ -12,13 +12,17 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.WeakHashMap;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.InventoryCapacityDao;
 import org.jfzr.data.dao.P12WaveStateDao;
@@ -43,6 +47,8 @@ final class P12TownAvatarQuickSlotService {
   private static final int AVATAR_PART_COUNT = 15;
   private static final int DEFAULT_AVATAR_BAG_TAB = 4;
   private static final int REGIST_MAP_TAG = OpcodeHash.hash16("RegistSerialInfos");
+  private static final Pattern LIMIT_LEVEL_PATTERN =
+      Pattern.compile("\\(\\s*(\\d+)\\s*,\\s*(\\d+)\\s*\\)");
   private static final String TABLE_NAME = "p12_avatar_quickslot";
   private static final String CAPACITY_KEY = "avatar_quickslot_capacity";
   private static final String CREATE_TABLE_SQL =
@@ -335,9 +341,8 @@ final class P12TownAvatarQuickSlotService {
     if (req.slotIndex() < 0 || req.slotIndex() >= capacity) {
       throw new BusinessRejectionException("Quickslot index out of bounds: " + req.slotIndex());
     }
-    if (!TradeModels.tableExists(connection, "character_inventory")
-        || !TradeModels.tableExists(connection, "ItemInfo")) {
-      throw new BusinessRejectionException("Missing inventory or ItemInfo schema");
+    if (!hasWearQualificationSchema(connection)) {
+      throw new BusinessRejectionException("Missing inventory, character, class, or ItemInfo schema");
     }
     boolean hasSerialHi =
         TradeModels.columnExists(connection, "character_inventory", "item_serial_hi");
@@ -375,9 +380,7 @@ final class P12TownAvatarQuickSlotService {
     if (slotIndex < 0 || slotIndex >= resolveEffectiveCapacity(connection, characterId)) {
       throw new BusinessRejectionException("Quickslot index out of bounds: " + slotIndex);
     }
-    if (!TradeModels.tableExists(connection, "character_inventory")
-        || !TradeModels.tableExists(connection, "ItemInfo")
-        || !TradeModels.tableExists(connection, "p3_worn")) {
+    if (!hasWearQualificationSchema(connection) || !TradeModels.tableExists(connection, "p3_worn")) {
       throw new BusinessRejectionException("Missing wardrobe or inventory schema");
     }
     Map<Integer, Long> saved = queryQuickSlots(connection, characterId).getOrDefault(slotIndex, Map.of());
@@ -405,6 +408,45 @@ final class P12TownAvatarQuickSlotService {
     return applyAvatarSwaps(connection, characterId, validEntries, hasSerialHi);
   }
 
+  private static boolean hasWearQualificationSchema(Connection connection) throws SQLException {
+    return TradeModels.tableExists(connection, "character_inventory")
+        && TradeModels.tableExists(connection, "ItemInfo")
+        && TradeModels.tableExists(connection, "game_character")
+        && TradeModels.tableExists(connection, "ClassInfo")
+        && TradeModels.columnExists(connection, "game_character", "level")
+        && TradeModels.columnExists(connection, "game_character", "class_id")
+        && TradeModels.columnExists(connection, "ClassInfo", "ClassType")
+        && TradeModels.columnExists(connection, "ClassInfo", "EquipCategories")
+        && TradeModels.columnExists(connection, "ItemInfo", "EquipInfo_EquipCategory")
+        && TradeModels.columnExists(connection, "ItemInfo", "EquipInfo_LimitLevel")
+        && TradeModels.columnExists(connection, "ItemInfo", "StatusCondition_key");
+  }
+
+  private static boolean isWearQualified(
+      String equipCategory,
+      String limitLevel,
+      String statusConditionKey,
+      int charLevel,
+      String equipCategories) {
+    if (equipCategory == null || equipCategory.isBlank()) {
+      return false;
+    }
+    if (!Arrays.asList(Objects.toString(equipCategories, "").split("\\|"))
+        .contains(equipCategory)) {
+      return false;
+    }
+    Matcher levelMatcher = LIMIT_LEVEL_PATTERN.matcher(Objects.toString(limitLevel, ""));
+    if (!levelMatcher.matches()) {
+      return false;
+    }
+    int minLevel = Integer.parseInt(levelMatcher.group(1));
+    int maxLevel = Integer.parseInt(levelMatcher.group(2));
+    if (charLevel < minLevel || charLevel > maxLevel) {
+      return false;
+    }
+    return Objects.toString(statusConditionKey, "").isBlank();
+  }
+
   private static AvatarItemRow findValidAvatarItem(
       Connection connection, int characterId, int partSlot, long itemSerial, boolean hasSerialHi)
       throws SQLException {
@@ -414,22 +456,32 @@ final class P12TownAvatarQuickSlotService {
             ? "((COALESCE(v.item_serial_hi, 0) << 32) | (v.item_serial & 4294967295))"
             : "v.item_serial";
     String sql =
-        "SELECT v.id, v.tab, v.slot_index, v.equipped FROM character_inventory v "
+        "SELECT v.id, v.tab, v.slot_index, v.equipped, "
+            + "i.EquipInfo_EquipCategory, i.EquipInfo_LimitLevel, i.StatusCondition_key, "
+            + "ch.level, cl.EquipCategories "
+            + "FROM character_inventory v "
             + "JOIN ItemInfo i ON (v.item_row_id > 0 AND i.row_id = v.item_row_id AND i.Id = v.item_id) "
             + "OR (v.item_row_id <= 0 AND i.Id = v.item_id) "
+            + "JOIN game_character ch ON ch.id = v.character_id "
+            + "JOIN ClassInfo cl ON CAST(cl.ClassType AS INTEGER) = ch.class_id "
             + "WHERE v.character_id = ? AND " + serialExpr + " = ? "
             + "AND v.stack_count = 1 AND i.InventoryTab = 'AVATAR_TAB' "
             + "AND i.EquipInfo_EquipPart = ? "
             + "AND (COALESCE(v.expire_time, '') = '' OR julianday(v.expire_time) > julianday('now')) "
-            + "LIMIT 1";
+            + "ORDER BY cl.rowid LIMIT 1";
     try (PreparedStatement ps = connection.prepareStatement(sql)) {
       ps.setInt(1, characterId);
       ps.setLong(2, itemSerial);
       ps.setString(3, expectedPart);
       try (ResultSet rs = ps.executeQuery()) {
-        return rs.next()
-            ? new AvatarItemRow(rs.getLong(1), rs.getInt(2), rs.getInt(3), rs.getInt(4) != 0)
-            : null;
+        if (!rs.next()) {
+          return null;
+        }
+        if (!isWearQualified(
+            rs.getString(5), rs.getString(6), rs.getString(7), rs.getInt(8), rs.getString(9))) {
+          return null;
+        }
+        return new AvatarItemRow(rs.getLong(1), rs.getInt(2), rs.getInt(3), rs.getInt(4) != 0);
       }
     }
   }

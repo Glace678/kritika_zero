@@ -4,6 +4,7 @@
  * 【安全修改指南（供人类与轻量 AI 阅读）】变更 P12TownConvenienceService 或 P12InventoryTransformService 后运行 java -ea AvatarQuickSlotTownConvenienceRegression。
  */
 
+import io.netty.channel.embedded.EmbeddedChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -11,6 +12,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -27,6 +29,7 @@ import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.session.Session;
+import org.jfzr.session.Stage;
 import org.jfzr.util.SlotKey;
 
 public final class AvatarQuickSlotTownConvenienceRegression {
@@ -209,7 +212,14 @@ public final class AvatarQuickSlotTownConvenienceRegression {
         db,
         "CREATE TABLE IF NOT EXISTS ItemInfo ("
             + "row_id INTEGER PRIMARY KEY, Id TEXT NOT NULL UNIQUE,"
-            + " InventoryTab TEXT NOT NULL, EquipInfo_EquipPart TEXT NOT NULL)");
+            + " InventoryTab TEXT NOT NULL, EquipInfo_EquipPart TEXT NOT NULL,"
+            + " EquipInfo_EquipCategory TEXT NOT NULL DEFAULT '',"
+            + " EquipInfo_LimitLevel TEXT NOT NULL DEFAULT '',"
+            + " StatusCondition_key TEXT NOT NULL DEFAULT '')");
+    exec(
+        db,
+        "CREATE TABLE IF NOT EXISTS ClassInfo ("
+            + "ClassType INTEGER NOT NULL, EquipCategories TEXT NOT NULL)");
     exec(
         db,
         "CREATE TABLE IF NOT EXISTS inventory_tab_map ("
@@ -262,12 +272,22 @@ public final class AvatarQuickSlotTownConvenienceRegression {
             + "VALUES('entitlement_fd93',2001,200,0,1,1,0,0,0)");
     exec(
         db,
-        "INSERT OR REPLACE INTO ItemInfo(row_id,Id,InventoryTab,EquipInfo_EquipPart) VALUES"
-            + "(1,'AVATAR_FACE_A','AVATAR_TAB','FACE'),"
-            + "(2,'AVATAR_HEAD_A','AVATAR_TAB','HEAD'),"
-            + "(3,'AVATAR_FACE_OLD','AVATAR_TAB','FACE'),"
-            + "(4,'SWORD_BASIC','EQUIPMENT_TAB','WEAPON'),"
-            + "(5,'AVATAR_BACK_LOCKED','AVATAR_TAB','BACK')");
+        "INSERT OR REPLACE INTO ClassInfo(ClassType,EquipCategories) VALUES"
+            + "(1,'AVATAR_CLASS_1|AVATAR_ALL')");
+    exec(
+        db,
+        "INSERT OR REPLACE INTO ItemInfo"
+            + "(row_id,Id,InventoryTab,EquipInfo_EquipPart,EquipInfo_EquipCategory,EquipInfo_LimitLevel,StatusCondition_key) VALUES"
+            + "(1,'AVATAR_FACE_A','AVATAR_TAB','FACE','AVATAR_CLASS_1','(1,70)',''),"
+            + "(2,'AVATAR_HEAD_A','AVATAR_TAB','HEAD','AVATAR_CLASS_1','(1,70)',''),"
+            + "(3,'AVATAR_FACE_OLD','AVATAR_TAB','FACE','AVATAR_CLASS_1','(1,70)',''),"
+            + "(4,'SWORD_BASIC','EQUIPMENT_TAB','WEAPON','WEAPON_CLASS_1','(1,70)',''),"
+            + "(5,'AVATAR_BACK_LOCKED','AVATAR_TAB','BACK','AVATAR_CLASS_1','(1,70)',''),"
+            + "(6,'AVATAR_FACE_WRONG_CLASS','AVATAR_TAB','FACE','AVATAR_CLASS_2','(1,70)',''),"
+            + "(7,'AVATAR_FACE_MIN_LV_65','AVATAR_TAB','FACE','AVATAR_CLASS_1','(65,70)',''),"
+            + "(8,'AVATAR_FACE_MAX_LV_50','AVATAR_TAB','FACE','AVATAR_CLASS_1','(1,50)',''),"
+            + "(9,'AVATAR_FACE_STATUS_COND','AVATAR_TAB','FACE','AVATAR_CLASS_1','(1,70)','COND_VIP_ONLY'),"
+            + "(10,'AVATAR_HEAD_WRONG_CLASS','AVATAR_TAB','HEAD','AVATAR_CLASS_2','(1,70)','')");
   }
 
   private static void insertInv(
@@ -535,6 +555,167 @@ public final class AvatarQuickSlotTownConvenienceRegression {
         "adjacent pet stat pct branch routes to P12PetTransformBridge unaffected");
   }
 
+  private static void scenario6WearQualificationAndOnlineTownAliveGuards(
+      Database db, Session alice) throws Exception {
+    long serialWrongClassFace = (1L << 32) | 3001L;
+    long serialMinLv65 = (1L << 32) | 3002L;
+    long serialMaxLv50 = (1L << 32) | 3003L;
+    long serialStatusCond = (1L << 32) | 3004L;
+    long serialWrongClassHead = (1L << 32) | 3005L;
+    long serialValidFace = (1L << 32) | 1001L;
+    insertInv(db, 101, 4, 3, serialWrongClassFace, "AVATAR_FACE_WRONG_CLASS", 6, 0);
+    insertInv(db, 101, 4, 4, serialMinLv65, "AVATAR_FACE_MIN_LV_65", 7, 0);
+    insertInv(db, 101, 4, 5, serialMaxLv50, "AVATAR_FACE_MAX_LV_50", 8, 0);
+    insertInv(db, 101, 4, 6, serialStatusCond, "AVATAR_FACE_STATUS_COND", 9, 0);
+    insertInv(db, 101, 4, 7, serialWrongClassHead, "AVATAR_HEAD_WRONG_CLASS", 10, 0);
+
+    List<String> qsBeforeReg =
+        dumpTable(db, "SELECT character_id,slot_index,part_slot,item_serial FROM p12_avatar_quickslot ORDER BY 1,2,3");
+
+    // 1) 0x2483 atomically rejects cross-class, under-min-level, over-max-level, and non-blank StatusCondition_key
+    DecodedRegistReply wrongClassReg =
+        decodeRegistReply(
+            dispatchPacket(
+                db, alice, P12InventoryTransformService.OP_REGIST_AVATAR_QUICKSLOT,
+                encodeRegistReq(2, Map.of(0, serialWrongClassFace))));
+    check(wrongClassReg.result() != 0 && wrongClassReg.serials().isEmpty(),
+        "0x2483 rejects cross-class avatar");
+
+    DecodedRegistReply underMinReg =
+        decodeRegistReply(
+            dispatchPacket(
+                db, alice, P12InventoryTransformService.OP_REGIST_AVATAR_QUICKSLOT,
+                encodeRegistReq(2, Map.of(0, serialMinLv65))));
+    check(underMinReg.result() != 0 && underMinReg.serials().isEmpty(),
+        "0x2483 rejects avatar above character level (below minLevel)");
+
+    DecodedRegistReply overMaxReg =
+        decodeRegistReply(
+            dispatchPacket(
+                db, alice, P12InventoryTransformService.OP_REGIST_AVATAR_QUICKSLOT,
+                encodeRegistReq(2, Map.of(0, serialMaxLv50))));
+    check(overMaxReg.result() != 0 && overMaxReg.serials().isEmpty(),
+        "0x2483 rejects avatar below character level (above maxLevel)");
+
+    DecodedRegistReply statusCondReg =
+        decodeRegistReply(
+            dispatchPacket(
+                db, alice, P12InventoryTransformService.OP_REGIST_AVATAR_QUICKSLOT,
+                encodeRegistReq(2, Map.of(0, serialStatusCond))));
+    check(statusCondReg.result() != 0 && statusCondReg.serials().isEmpty(),
+        "0x2483 rejects avatar with non-blank StatusCondition_key");
+
+    List<String> qsAfterReg =
+        dumpTable(db, "SELECT character_id,slot_index,part_slot,item_serial FROM p12_avatar_quickslot ORDER BY 1,2,3");
+    check(qsBeforeReg.equals(qsAfterReg),
+        "p12_avatar_quickslot unchanged after qualification-rejected 0x2483");
+
+    // 2) Pre-seeded legacy quickslots with unqualified entries rejected or filtered on 0x951F
+    exec(db, "INSERT OR REPLACE INTO p12_avatar_quickslot(character_id,slot_index,part_slot,item_serial,updated_at) "
+        + "VALUES (101,2,0," + serialWrongClassFace + ",1),"
+        + "(101,3,0," + serialMinLv65 + ",1),"
+        + "(101,4,0," + serialStatusCond + ",1)");
+    List<String> wornBeforeLegacy =
+        dumpTable(db, "SELECT character_id,tab,slot,instance FROM p3_worn ORDER BY 1,2,3");
+    List<String> invBeforeLegacy =
+        dumpTable(db, "SELECT id,character_id,tab,slot_index,equipped FROM character_inventory ORDER BY 1");
+    check(decodeEquipResult(dispatchPacket(db, alice, P12InventoryTransformService.OP_EQUIP_AVATAR_QUICKSLOT,
+            encodeEquipReq(2))) != 0,
+        "0x951F rejects legacy pre-seeded cross-class quickslot");
+    check(decodeEquipResult(dispatchPacket(db, alice, P12InventoryTransformService.OP_EQUIP_AVATAR_QUICKSLOT,
+            encodeEquipReq(3))) != 0,
+        "0x951F rejects legacy pre-seeded over-level quickslot");
+    check(decodeEquipResult(dispatchPacket(db, alice, P12InventoryTransformService.OP_EQUIP_AVATAR_QUICKSLOT,
+            encodeEquipReq(4))) != 0,
+        "0x951F rejects legacy pre-seeded StatusCondition_key quickslot");
+    check(wornBeforeLegacy.equals(
+            dumpTable(db, "SELECT character_id,tab,slot,instance FROM p3_worn ORDER BY 1,2,3")),
+        "p3_worn unchanged after rejected legacy 0x951F");
+    check(invBeforeLegacy.equals(
+            dumpTable(db, "SELECT id,character_id,tab,slot_index,equipped FROM character_inventory ORDER BY 1")),
+        "character_inventory unchanged after rejected legacy 0x951F");
+
+    // Mixed slot (valid face + cross-class head): equips valid part, purges invalid part
+    exec(db, "INSERT OR REPLACE INTO p12_avatar_quickslot(character_id,slot_index,part_slot,item_serial,updated_at) "
+        + "VALUES (101,5,0," + serialValidFace + ",1),(101,5,1," + serialWrongClassHead + ",1)");
+    check(decodeEquipResult(dispatchPacket(db, alice, P12InventoryTransformService.OP_EQUIP_AVATAR_QUICKSLOT,
+            encodeEquipReq(5))) == 0,
+        "0x951F with mixed valid+unqualified parts equips valid part and filters unqualified part");
+    check(queryLong(db, "SELECT COUNT(*) FROM p3_worn WHERE character_id=101 AND tab=2 AND slot=1") == 0L,
+        "unqualified cross-class head was NOT written to p3_worn");
+    check(queryLong(db, "SELECT COUNT(*) FROM p12_avatar_quickslot WHERE character_id=101 AND slot_index=5 AND part_slot=1") == 0L,
+        "unqualified cross-class head purged from p12_avatar_quickslot");
+
+    // 3) Online non-town, online dead, and null clientSession reject 0x951F with Result=1
+    EmbeddedChannel channel = new EmbeddedChannel();
+    try {
+      Session onlineAlice = new Session("avatar-qs-online-101", channel, Stage.GAME);
+      onlineAlice.characterId(101);
+      onlineAlice.playerSerial(10001);
+      onlineAlice.account("AliceAcc");
+
+      List<String> wornBeforeGate =
+          dumpTable(db, "SELECT character_id,tab,slot,instance FROM p3_worn ORDER BY 1,2,3");
+      List<String> invBeforeGate =
+          dumpTable(db, "SELECT id,character_id,tab,slot_index,equipped FROM character_inventory ORDER BY 1");
+
+      onlineAlice.villageEntry(false);
+      onlineAlice.combatPlayerHp(100.0);
+      check(decodeEquipResult(dispatchPacket(db, onlineAlice,
+              P12InventoryTransformService.OP_EQUIP_AVATAR_QUICKSLOT, encodeEquipReq(8))) == 1,
+          "online non-town 0x951F rejected with Result=1");
+
+      onlineAlice.villageEntry(true);
+      onlineAlice.combatPlayerHp(0.0);
+      check(decodeEquipResult(dispatchPacket(db, onlineAlice,
+              P12InventoryTransformService.OP_EQUIP_AVATAR_QUICKSLOT, encodeEquipReq(8))) == 1,
+          "online dead 0x951F rejected with Result=1");
+
+      Map<String, Object> nullOverrides = new HashMap<>();
+      P12InventoryTransformService.handle(
+          new P12WaveStateDao(db), 101, null, "InventorySystem",
+          new Packet(P12InventoryTransformService.OP_EQUIP_AVATAR_QUICKSLOT, encodeEquipReq(8)),
+          nullOverrides);
+      check(((Number) nullOverrides.get("Result")).intValue() == 1,
+          "null clientSession 0x951F rejected with Result=1");
+
+      check(wornBeforeGate.equals(
+              dumpTable(db, "SELECT character_id,tab,slot,instance FROM p3_worn ORDER BY 1,2,3")),
+          "p3_worn unchanged after online gate-rejected 0x951F");
+      check(invBeforeGate.equals(
+              dumpTable(db, "SELECT id,character_id,tab,slot_index,equipped FROM character_inventory ORDER BY 1")),
+          "character_inventory unchanged after online gate-rejected 0x951F");
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+
+    // 4) Missing ClassInfo / qualification columns fail closed with Result=1 without uncaught SQLException
+    Path missingDir = Files.createTempDirectory("jfzr-avatar-qs-missing-schema-");
+    Database missingDb = new Database(missingDir.resolve("missing.db").toString());
+    try {
+      exec(missingDb, "CREATE TABLE game_character(id INTEGER PRIMARY KEY, account_id INTEGER, name TEXT)");
+      exec(missingDb, "CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT, InventoryTab TEXT, EquipInfo_EquipPart TEXT)");
+      exec(missingDb, "CREATE TABLE character_inventory(id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER, "
+          + "slot_key INTEGER, slot_index INTEGER, item_serial INTEGER, item_serial_hi INTEGER DEFAULT 0, "
+          + "item_id TEXT, item_row_id INTEGER DEFAULT 0, stack_count INTEGER DEFAULT 1, equipped INTEGER DEFAULT 0, "
+          + "expire_time TEXT, tab INTEGER DEFAULT 4)");
+      exec(missingDb, "CREATE TABLE p3_worn(character_id INTEGER, tab INTEGER, slot INTEGER, instance INTEGER, visible INTEGER DEFAULT 1)");
+      Session tempAlice = makeSession(101, 10001, "AliceAcc");
+      DecodedRegistReply missingReg =
+          decodeRegistReply(
+              dispatchPacket(
+                  missingDb, tempAlice, P12InventoryTransformService.OP_REGIST_AVATAR_QUICKSLOT,
+                  encodeRegistReq(0, Map.of(0, serialValidFace))));
+      check(missingReg.result() == 1, "missing qualification schema fails closed on 0x2483");
+      check(decodeEquipResult(dispatchPacket(missingDb, tempAlice,
+              P12InventoryTransformService.OP_EQUIP_AVATAR_QUICKSLOT, encodeEquipReq(0))) == 1,
+          "missing qualification schema fails closed on 0x951F");
+    } finally {
+      P12WaveRouter.shutdownBatchEngine(missingDb);
+      missingDb.close();
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path dir = Files.createTempDirectory("jfzr-avatar-qs-reg-");
     Database db = new Database(dir.resolve("avatar-qs.db").toString());
@@ -547,6 +728,7 @@ public final class AvatarQuickSlotTownConvenienceRegression {
       scenario3EquipAndStaleCleanup(db, alice);
       scenario4InvalidRequestsAndAtomicRollback(db, alice, bob);
       scenario5PetBranchesUntouched(db, alice);
+      scenario6WearQualificationAndOnlineTownAliveGuards(db, alice);
       System.out.println("{\"avatarQuickSlotTownConvenienceAssertions\":" + assertions + ",\"status\":\"PASS\"}");
     } finally {
       P12WaveRouter.shutdownBatchEngine(db);
