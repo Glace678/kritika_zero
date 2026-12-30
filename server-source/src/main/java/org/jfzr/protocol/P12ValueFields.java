@@ -71,13 +71,13 @@ final class P12ValueFields {
       case "u16", "i16" -> writer.u16((int) asLong(supplied));
       case "u32", "i32" -> writer.u32(asLong(supplied));
       case "u64", "i64" -> writer.u64(asLong(supplied));
-      case "f32" -> writer.f32(asFloat(supplied));
-      case "f64" -> writer.f64(asDouble(supplied));
+      case "f32" -> writer.f32(asFloat(supplied, fieldSpec.name()));
+      case "f64" -> writer.f64(asDouble(supplied, fieldSpec.name()));
       case "wstring" -> writer.bytes(RoleListBuilder.wstr(asString(supplied)));
       case "string" -> writeNarrowString(writer, asString(supplied));
-      case "vec2f" -> writeVec(writer, 2, supplied);
-      case "vec3f" -> writeVec(writer, 3, supplied);
-      case "vec4f" -> writeVec(writer, 4, supplied);
+      case "vec2f" -> writeVec(writer, 2, supplied, fieldSpec.name());
+      case "vec3f" -> writeVec(writer, 3, supplied, fieldSpec.name());
+      case "vec4f" -> writeVec(writer, 4, supplied, fieldSpec.name());
       case "date_time" -> writer.u16(fieldSpec.tag16()).u16(DATETIME_TYPE_TAG).u64(asLong(supplied));
       case "array" -> writeArrayField(writer, fieldSpec, supplied);
       case "map" -> writeMapField(writer, fieldSpec, supplied);
@@ -130,13 +130,13 @@ final class P12ValueFields {
       case "u16", "i16" -> reader.u16();
       case "u32", "i32" -> reader.u32();
       case "u64", "i64" -> reader.u64();
-      case "f32" -> Float.intBitsToFloat((int) reader.u32());
-      case "f64" -> Double.longBitsToDouble(reader.u64());
+      case "f32" -> requireFiniteFloat(Float.intBitsToFloat((int) reader.u32()), fieldSpec.name());
+      case "f64" -> requireFiniteDouble(Double.longBitsToDouble(reader.u64()), fieldSpec.name());
       case "wstring" -> readWideString(reader);
       case "string" -> readNarrowString(reader);
-      case "vec2f" -> readVec(reader, 2);
-      case "vec3f" -> readVec(reader, 3);
-      case "vec4f" -> readVec(reader, 4);
+      case "vec2f" -> readVec(reader, 2, fieldSpec.name());
+      case "vec3f" -> readVec(reader, 3, fieldSpec.name());
+      case "vec4f" -> readVec(reader, 4, fieldSpec.name());
       case "date_time" -> readDateTime(reader, fieldSpec.tag16());
       case "array" -> readContainerHeader(reader, fieldSpec.tag16(), ARRAY_TYPE_TAG);
       case "map" -> readContainerHeader(reader, fieldSpec.tag16(), MAP_TYPE_TAG);
@@ -184,22 +184,61 @@ final class P12ValueFields {
     return new String(raw, 0, raw.length - 2, StandardCharsets.UTF_16LE);
   }
 
-  private static void writeVec(PacketWriter writer, int dims, Object supplied) {
-    if (supplied instanceof float[] vector && vector.length == dims) {
+  private static void writeVec(
+      PacketWriter writer, int dims, Object supplied, String fieldName) {
+    if (supplied == null) {
       for (int index = 0; index < dims; index++) {
-        writer.f32(vector[index]);
+        writer.f32(0.0F);
       }
       return;
     }
+    if (supplied instanceof float[] vector) {
+      writeFloatArrayVec(writer, dims, vector, fieldName);
+      return;
+    }
+    if (supplied instanceof List<?> list) {
+      writeListVec(writer, dims, list, fieldName);
+      return;
+    }
+    throw new IllegalArgumentException(
+        "Expected float[] or List<? extends Number> for vector field "
+            + fieldName
+            + ", got "
+            + supplied.getClass().getName());
+  }
+
+  private static void writeFloatArrayVec(
+      PacketWriter writer, int dims, float[] vector, String fieldName) {
+    if (vector.length != dims) {
+      throw new IllegalArgumentException(
+          "Vector field " + fieldName + " requires " + dims + " components, got " + vector.length);
+    }
     for (int index = 0; index < dims; index++) {
-      writer.f32(0.0F);
+      writer.f32(requireFiniteFloat(vector[index], fieldName + "[" + index + "]"));
     }
   }
 
-  private static List<Float> readVec(PacketReader reader, int dims) {
+  private static void writeListVec(
+      PacketWriter writer, int dims, List<?> list, String fieldName) {
+    if (list.size() != dims) {
+      throw new IllegalArgumentException(
+          "Vector field " + fieldName + " requires " + dims + " components, got " + list.size());
+    }
+    for (int index = 0; index < dims; index++) {
+      Object element = list.get(index);
+      if (!(element instanceof Number number)) {
+        throw new IllegalArgumentException(
+            "Vector field " + fieldName + "[" + index + "] requires numeric component");
+      }
+      writer.f32(requireFiniteFloat(number.floatValue(), fieldName + "[" + index + "]"));
+    }
+  }
+
+  private static List<Float> readVec(PacketReader reader, int dims, String fieldName) {
     List<Float> components = new ArrayList<>(dims);
     for (int index = 0; index < dims; index++) {
-      components.add(Float.intBitsToFloat((int) reader.u32()));
+      float component = Float.intBitsToFloat((int) reader.u32());
+      components.add(requireFiniteFloat(component, fieldName + "[" + index + "]"));
     }
     return List.copyOf(components);
   }
@@ -359,18 +398,42 @@ final class P12ValueFields {
     return 0L;
   }
 
-  private static float asFloat(Object value) {
-    if (value instanceof Number number && Float.isFinite(number.floatValue())) {
-      return number.floatValue();
+  private static float requireFiniteFloat(float value, String fieldName) {
+    if (!Float.isFinite(value)) {
+      throw new IllegalArgumentException(
+          "Non-finite float value for field " + fieldName + ": " + value);
     }
-    return 0.0F;
+    return value;
   }
 
-  private static double asDouble(Object value) {
-    if (value instanceof Number number && Double.isFinite(number.doubleValue())) {
-      return number.doubleValue();
+  private static double requireFiniteDouble(double value, String fieldName) {
+    if (!Double.isFinite(value)) {
+      throw new IllegalArgumentException(
+          "Non-finite double value for field " + fieldName + ": " + value);
     }
-    return 0.0;
+    return value;
+  }
+
+  private static float asFloat(Object value, String fieldName) {
+    if (value == null) {
+      return 0.0F;
+    }
+    if (value instanceof Number number) {
+      return requireFiniteFloat(number.floatValue(), fieldName);
+    }
+    throw new IllegalArgumentException(
+        "Expected numeric value for f32 field " + fieldName + ", got " + value.getClass().getName());
+  }
+
+  private static double asDouble(Object value, String fieldName) {
+    if (value == null) {
+      return 0.0;
+    }
+    if (value instanceof Number number) {
+      return requireFiniteDouble(number.doubleValue(), fieldName);
+    }
+    throw new IllegalArgumentException(
+        "Expected numeric value for f64 field " + fieldName + ", got " + value.getClass().getName());
   }
 
   private static String asString(Object value) {
