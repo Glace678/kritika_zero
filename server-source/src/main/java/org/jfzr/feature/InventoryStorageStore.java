@@ -207,9 +207,9 @@ final class InventoryStorageStore {
       throw new IllegalStateException("Invalid storage quantity");
     }
 
-    var entries = CashStorageStacks.transferStorageStacks(
+    var grants = CashStorageStacks.transferStorageStacksWithSerials(
         owner, connection, characterId, itemRowId, itemCode, quantity);
-    if (entries == null) {
+    if (grants == null) {
       tx.rollback();
       return new FeatureDb.ClaimTransfer("INVENTORY_FULL", List.of());
     }
@@ -222,9 +222,36 @@ final class InventoryStorageStore {
         throw new IllegalStateException("Storage claim changed during transfer");
       }
     }
+    if (org.jfzr.economy.zenith.UnifiedGameLedgerRepository.enabled()) {
+      recordCashStorageLedger(connection, characterId, orderId, itemCode, grants);
+    }
 
     tx.commit();
-    return new FeatureDb.ClaimTransfer("OK", List.copyOf(entries));
+    return new FeatureDb.ClaimTransfer(
+        "OK", grants.stream().map(CashStorageStacks.StorageGrant::change).toList());
+  }
+
+  private static void recordCashStorageLedger(
+      Connection connection,
+      long characterId,
+      long orderId,
+      String itemCode,
+      List<CashStorageStacks.StorageGrant> grants)
+      throws SQLException {
+    if (grants.isEmpty()) {
+      return;
+    }
+    String key = "cash-storage:claim:" + characterId + ":" + orderId;
+    var ledger = new org.jfzr.economy.zenith.UnifiedGameLedgerRepository(connection, 0x8A57, key);
+    String asset = org.jfzr.economy.zenith.UnifiedGameLedgerRepository.item(itemCode);
+    for (var grant : grants) {
+      long serial = grant.itemSerial();
+      if (serial == 0L) {
+        throw new IllegalStateException("Cash storage item serial must be non-zero");
+      }
+      var change = grant.change();
+      ledger.grant(characterId, "cash_storage", asset, serial, change.added(), change.item().count());
+    }
   }
 
   static FeatureDb.ClaimTransfer claimToInventory(

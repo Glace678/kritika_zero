@@ -10,11 +10,13 @@ import java.sql.SQLException;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
+import java.util.List;
 import java.util.Map;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.feature.BaseStatusPersistence.BaseStatusState;
+import org.jfzr.feature.BaseStatusPersistence.OwnedEquipment;
 import org.jfzr.feature.BaseStatusXmlCatalog.BaseStatusRule;
 import org.jfzr.feature.BaseStatusXmlCatalog.OverrideRule;
 import org.jfzr.protocol.LoginProtocolCodec;
@@ -34,7 +36,11 @@ final class BaseStatusProgressionService {
   private record ChangeRequest(int targetTab, int targetSlot, String statusId) {}
 
   private record MutationResult(
-      String statusId, float value, long blockExpirationMs, boolean goldSpent) {}
+      String statusId,
+      float value,
+      long blockExpirationMs,
+      boolean goldSpent,
+      List<P12StockSaveBridge.InventorySlotSync> syncedSlots) {}
 
   static void handleIncrease(
       P12WaveStateDao stateDao,
@@ -47,9 +53,9 @@ final class BaseStatusProgressionService {
       return;
     }
     TargetSlot req = decodeIncreaseRequest(packet.body());
-    Map<String, BaseStatusRule> baseRules =
+    Map<String, Map<String, BaseStatusRule>> baseRuleCatalog =
         BaseStatusXmlCatalog.loadBaseStatusRules(stateDao.database());
-    if (req == null || baseRules.isEmpty() || characterId <= 0) {
+    if (req == null || baseRuleCatalog.isEmpty() || characterId <= 0) {
       overrides.put("Result", 1);
       return;
     }
@@ -58,12 +64,10 @@ final class BaseStatusProgressionService {
     try {
       MutationResult result =
           stateDao.runAtomic(
-              true, conn -> executeIncreaseTx(conn, characterId, req, baseRules, nowMs));
+              true, conn -> executeIncreaseTx(conn, characterId, req, baseRuleCatalog, nowMs));
       overrides.put("Result", 0);
       overrides.put("Value", result.value());
-      if (result.goldSpent()) {
-        overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
-      }
+      publishStockSync(overrides, result);
     } catch (BusinessRejectionException rejected) {
       overrides.put("Result", 1);
     }
@@ -80,11 +84,11 @@ final class BaseStatusProgressionService {
       return;
     }
     OverrideRequest req = decodeOverrideRequest(packet.body());
-    Map<String, BaseStatusRule> baseRules =
+    Map<String, Map<String, BaseStatusRule>> baseRuleCatalog =
         BaseStatusXmlCatalog.loadBaseStatusRules(stateDao.database());
     Map<String, OverrideRule> overrideRules =
         BaseStatusXmlCatalog.loadOverrideRules(stateDao.database());
-    if (req == null || baseRules.isEmpty() || overrideRules.isEmpty() || characterId <= 0) {
+    if (req == null || baseRuleCatalog.isEmpty() || overrideRules.isEmpty() || characterId <= 0) {
       overrides.put("Result", 1);
       return;
     }
@@ -94,13 +98,12 @@ final class BaseStatusProgressionService {
       MutationResult result =
           stateDao.runAtomic(
               true,
-              conn -> executeOverrideTx(conn, characterId, req, baseRules, overrideRules, nowMs));
+              conn ->
+                  executeOverrideTx(conn, characterId, req, baseRuleCatalog, overrideRules, nowMs));
       overrides.put("Result", 0);
       overrides.put("StatusId", result.statusId());
       overrides.put("Value", result.value());
-      if (result.goldSpent()) {
-        overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
-      }
+      publishStockSync(overrides, result);
     } catch (BusinessRejectionException rejected) {
       overrides.put("Result", 1);
     }
@@ -120,14 +123,9 @@ final class BaseStatusProgressionService {
       return;
     }
     ChangeRequest req = decodeChangeRequest(packet.body());
-    Map<String, BaseStatusRule> baseRules =
+    Map<String, Map<String, BaseStatusRule>> baseRuleCatalog =
         BaseStatusXmlCatalog.loadBaseStatusRules(stateDao.database());
-    if (req == null || baseRules.isEmpty() || characterId <= 0) {
-      overrides.put("Result", 1);
-      return;
-    }
-    BaseStatusRule targetRule = baseRules.get(req.statusId());
-    if (targetRule == null || targetRule.cooldownMs() <= 0L) {
+    if (req == null || baseRuleCatalog.isEmpty() || characterId <= 0) {
       overrides.put("Result", 1);
       return;
     }
@@ -135,15 +133,23 @@ final class BaseStatusProgressionService {
     long nowMs = System.currentTimeMillis();
     try {
       MutationResult result =
-          stateDao.runAtomic(true, conn -> executeChangeTx(conn, characterId, req, targetRule, nowMs));
+          stateDao.runAtomic(
+              true, conn -> executeChangeTx(conn, characterId, req, baseRuleCatalog, nowMs));
       overrides.put("Result", 0);
       overrides.put("ChangedBaseStatusId", result.statusId());
       overrides.put("BlockExpiration", toAppleMicros(result.blockExpirationMs()));
-      if (result.goldSpent()) {
-        overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
-      }
+      publishStockSync(overrides, result);
     } catch (BusinessRejectionException rejected) {
       overrides.put("Result", 1);
+    }
+  }
+
+  private static void publishStockSync(Map<String, Object> overrides, MutationResult result) {
+    if (result.goldSpent()) {
+      overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
+    }
+    if (result.syncedSlots() != null && !result.syncedSlots().isEmpty()) {
+      overrides.put(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY, result.syncedSlots());
     }
   }
 
@@ -167,17 +173,20 @@ final class BaseStatusProgressionService {
       Connection conn,
       int characterId,
       TargetSlot req,
-      Map<String, BaseStatusRule> baseRules,
+      Map<String, Map<String, BaseStatusRule>> baseRuleCatalog,
       long nowMs)
       throws SQLException {
     BaseStatusPersistence.requireStockTables(conn);
-    long instanceId =
+    OwnedEquipment target =
         BaseStatusPersistence.resolveOwnedEquipmentInstance(conn, characterId, req.tab(), req.slot());
+    Map<String, BaseStatusRule> tierRules =
+        requireTierRules(baseRuleCatalog, target.baseStatusGroupId());
+    long instanceId = target.instanceId();
     BaseStatusState current = BaseStatusPersistence.loadState(conn, characterId, instanceId);
-    String statusId = resolveCurrentStatusId(current, baseRules);
-    BaseStatusRule rule = baseRules.get(statusId);
+    String statusId = resolveCurrentStatusId(current, tierRules);
+    BaseStatusRule rule = tierRules.get(statusId);
     if (rule == null) {
-      throw new BusinessRejectionException("Base status rule not configured: " + statusId);
+      throw new BusinessRejectionException("Base status rule not configured for tier: " + statusId);
     }
     int steps = current != null ? current.increaseSteps() : 0;
     if (rule.maxSteps() > 0 && steps >= rule.maxSteps()) {
@@ -192,54 +201,49 @@ final class BaseStatusProgressionService {
       throw new BusinessRejectionException("No positive increase delta");
     }
     boolean goldSpent = BaseStatusPersistence.deductGold(conn, characterId, rule.increaseGoldCost());
-    BaseStatusPersistence.consumeMaterialById(
-        conn, characterId, instanceId, rule.increaseMaterialItemId(), rule.increaseMaterialCount());
+    List<P12StockSaveBridge.InventorySlotSync> syncedSlots =
+        BaseStatusPersistence.consumeMaterialById(
+            conn, characterId, instanceId, rule.increaseMaterialItemId(), rule.increaseMaterialCount());
     int overridesCount = current != null ? current.overrideCount() : 0;
     long blockExp = current != null ? current.blockExpirationMs() : 0L;
     BaseStatusPersistence.upsertState(
         conn, characterId, instanceId, statusId, nextVal, steps + 1, overridesCount, blockExp, nowMs);
     BaseStatusPersistence.syncInstanceStatus(conn, instanceId, statusId, nextVal);
-    return new MutationResult(statusId, nextVal, blockExp, goldSpent);
+    return new MutationResult(statusId, nextVal, blockExp, goldSpent, syncedSlots);
   }
 
   private static MutationResult executeOverrideTx(
       Connection conn,
       int characterId,
       OverrideRequest req,
-      Map<String, BaseStatusRule> baseRules,
+      Map<String, Map<String, BaseStatusRule>> baseRuleCatalog,
       Map<String, OverrideRule> overrideRules,
       long nowMs)
       throws SQLException {
     BaseStatusPersistence.requireStockTables(conn);
-    long instanceId =
+    OwnedEquipment target =
         BaseStatusPersistence.resolveOwnedEquipmentInstance(
             conn, characterId, req.targetTab(), req.targetSlot());
-    String stoneItemId =
-        req.stoneItemId() != null && !req.stoneItemId().isBlank()
-            ? req.stoneItemId()
-            : BaseStatusPersistence.resolveStoneItemIdAtSlot(
-                conn, characterId, instanceId, req.stoneTab(), req.stoneSlot());
+    Map<String, BaseStatusRule> tierRules =
+        requireTierRules(baseRuleCatalog, target.baseStatusGroupId());
+    long instanceId = target.instanceId();
+    String stoneItemId = resolveOverrideStoneId(conn, characterId, instanceId, req);
     OverrideRule overrideRule = overrideRules.get(stoneItemId);
     if (overrideRule == null) {
       throw new BusinessRejectionException("Unknown override stone: " + stoneItemId);
     }
-    BaseStatusRule targetBaseRule = baseRules.get(overrideRule.statusId());
+    BaseStatusRule targetBaseRule = tierRules.get(overrideRule.statusId());
     if (targetBaseRule == null) {
-      throw new BusinessRejectionException("Override target status not in whitelist");
+      throw new BusinessRejectionException("Override target status not in equipment tier whitelist");
     }
     float nextVal = Math.min(targetBaseRule.maxValue(), overrideRule.value());
     if (nextVal < overrideRule.minValue() || nextVal > overrideRule.maxValue()) {
       throw new BusinessRejectionException("Override value out of configured bounds");
     }
     boolean goldSpent = BaseStatusPersistence.deductGold(conn, characterId, overrideRule.goldCost());
-    if (req.stoneItemId() != null && !req.stoneItemId().isBlank()) {
-      BaseStatusPersistence.consumeMaterialById(
-          conn, characterId, instanceId, stoneItemId, overrideRule.materialCount());
-    } else {
-      BaseStatusPersistence.consumeStoneAtSlot(
-          conn, characterId, instanceId, req.stoneTab(), req.stoneSlot(),
-          stoneItemId, overrideRule.materialCount());
-    }
+    List<P12StockSaveBridge.InventorySlotSync> syncedSlots =
+        consumeOverrideStone(
+            conn, characterId, instanceId, req, stoneItemId, overrideRule.materialCount());
     BaseStatusState current = BaseStatusPersistence.loadState(conn, characterId, instanceId);
     int steps = current != null ? current.increaseSteps() : 0;
     int nextOverrides = (current != null ? current.overrideCount() : 0) + 1;
@@ -248,47 +252,93 @@ final class BaseStatusProgressionService {
         conn, characterId, instanceId, overrideRule.statusId(), nextVal,
         steps, nextOverrides, blockExp, nowMs);
     BaseStatusPersistence.syncInstanceStatus(conn, instanceId, overrideRule.statusId(), nextVal);
-    return new MutationResult(overrideRule.statusId(), nextVal, blockExp, goldSpent);
+    return new MutationResult(overrideRule.statusId(), nextVal, blockExp, goldSpent, syncedSlots);
   }
 
   private static MutationResult executeChangeTx(
       Connection conn,
       int characterId,
       ChangeRequest req,
-      BaseStatusRule targetRule,
+      Map<String, Map<String, BaseStatusRule>> baseRuleCatalog,
       long nowMs)
       throws SQLException {
     BaseStatusPersistence.requireStockTables(conn);
-    long instanceId =
+    OwnedEquipment target =
         BaseStatusPersistence.resolveOwnedEquipmentInstance(
             conn, characterId, req.targetTab(), req.targetSlot());
+    Map<String, BaseStatusRule> tierRules =
+        requireTierRules(baseRuleCatalog, target.baseStatusGroupId());
+    BaseStatusRule targetRule = tierRules.get(req.statusId());
+    if (targetRule == null || targetRule.cooldownMs() <= 0L) {
+      throw new BusinessRejectionException("Change target status not allowed for equipment tier");
+    }
+    long instanceId = target.instanceId();
     BaseStatusState current = BaseStatusPersistence.loadState(conn, characterId, instanceId);
     if (current != null && nowMs < current.blockExpirationMs()) {
       throw new BusinessRejectionException("Base status change cooldown active");
     }
+    if (targetRule.cooldownMs() <= 0L || nowMs > Long.MAX_VALUE - targetRule.cooldownMs()) {
+      throw new BusinessRejectionException("Base status change cooldown overflow");
+    }
+    long nextBlockExp = nowMs + targetRule.cooldownMs();
     float nextVal =
         current != null && current.currentValue() > 0f
             ? Math.min(targetRule.maxValue(), Math.max(targetRule.initialValue(), current.currentValue()))
             : targetRule.initialValue();
     boolean goldSpent = BaseStatusPersistence.deductGold(conn, characterId, targetRule.changeGoldCost());
-    BaseStatusPersistence.consumeMaterialById(
-        conn, characterId, instanceId, targetRule.changeMaterialItemId(), targetRule.changeMaterialCount());
-    long nextBlockExp = nowMs + targetRule.cooldownMs();
+    List<P12StockSaveBridge.InventorySlotSync> syncedSlots =
+        BaseStatusPersistence.consumeMaterialById(
+            conn, characterId, instanceId, targetRule.changeMaterialItemId(), targetRule.changeMaterialCount());
     int steps = current != null ? current.increaseSteps() : 0;
     int overridesCount = current != null ? current.overrideCount() : 0;
     BaseStatusPersistence.upsertState(
         conn, characterId, instanceId, targetRule.statusId(), nextVal,
         steps, overridesCount, nextBlockExp, nowMs);
     BaseStatusPersistence.syncInstanceStatus(conn, instanceId, targetRule.statusId(), nextVal);
-    return new MutationResult(targetRule.statusId(), nextVal, nextBlockExp, goldSpent);
+    return new MutationResult(targetRule.statusId(), nextVal, nextBlockExp, goldSpent, syncedSlots);
+  }
+
+  private static Map<String, BaseStatusRule> requireTierRules(
+      Map<String, Map<String, BaseStatusRule>> catalog, String baseStatusGroupId) {
+    Map<String, BaseStatusRule> tierRules = catalog.get(baseStatusGroupId);
+    if (tierRules == null || tierRules.isEmpty()) {
+      throw new BusinessRejectionException(
+          "Base status tier not configured in catalog: " + baseStatusGroupId);
+    }
+    return tierRules;
+  }
+
+  private static String resolveOverrideStoneId(
+      Connection conn, int characterId, long instanceId, OverrideRequest req) throws SQLException {
+    if (req.stoneItemId() != null && !req.stoneItemId().isBlank()) {
+      return req.stoneItemId();
+    }
+    return BaseStatusPersistence.resolveStoneItemIdAtSlot(
+        conn, characterId, instanceId, req.stoneTab(), req.stoneSlot());
+  }
+
+  private static List<P12StockSaveBridge.InventorySlotSync> consumeOverrideStone(
+      Connection conn,
+      int characterId,
+      long instanceId,
+      OverrideRequest req,
+      String stoneItemId,
+      int materialCount)
+      throws SQLException {
+    if (req.stoneItemId() != null && !req.stoneItemId().isBlank()) {
+      return BaseStatusPersistence.consumeMaterialById(
+          conn, characterId, instanceId, stoneItemId, materialCount);
+    }
+    return BaseStatusPersistence.consumeStoneAtSlot(
+        conn, characterId, instanceId, req.stoneTab(), req.stoneSlot(), stoneItemId, materialCount);
   }
 
   private static String resolveCurrentStatusId(
-      BaseStatusState current, Map<String, BaseStatusRule> baseRules) {
+      BaseStatusState current, Map<String, BaseStatusRule> tierRules) {
     if (current != null && current.baseStatusId() != null && !current.baseStatusId().isBlank()) {
       return current.baseStatusId();
     }
-    return baseRules.keySet().iterator().next();
+    return tierRules.keySet().iterator().next();
   }
 
   private static long toAppleMicros(long epochMs) {

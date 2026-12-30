@@ -57,6 +57,14 @@ public final class StageSettlementDao {
         localPrepareKey, prepareKey2, prepareIndex, stats);
   }
 
+  public StageSettlementDao.PreparedOpen prepareOpen(long characterId, String runId,
+      String stageId, String difficulty, String rank, int cardCount,
+      org.jfzr.balance.RunMetrics.Snapshot stats,
+      org.jfzr.feature.DailyMissionService daily) {
+    return StageSettlementPreparation.prepareOpen(
+        this, characterId, runId, stageId, difficulty, rank, cardCount, stats, daily);
+  }
+
   public StageSettlementDao.Run find(long findId, String findKey) {
     return StageSettlementHistory.find(this, findId, findKey);
   }
@@ -255,6 +263,14 @@ public final class StageSettlementDao {
   public static record Run(long characterId, String runId, String stageId, String difficulty,
       String rank, String ruleId, int stageLevel, boolean vip, int rewardCount,
       List<StageSettlementDao.Card> cards, Integer chosenIndex) {}
+
+  public static record PreparedOpen(StageSettlementDao.Run run, boolean licenseRecorded) {}
+
+  public static final class RewardConfigurationException extends IllegalStateException {
+    public RewardConfigurationException(String message, Throwable cause) {
+      super(message, cause);
+    }
+  }
 
   record SettlementStage(String rule, String levelRange, int level, String vipRule) {}
 

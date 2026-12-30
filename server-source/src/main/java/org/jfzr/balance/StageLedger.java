@@ -49,10 +49,13 @@ public final class StageLedger {
     }
   }
 
+  private static final BigDecimal MAX_BONUS_FACTOR = BigDecimal.valueOf(100);
+
   public static long net(long base, String rate) {
-    var factor =
-        BigDecimal.ONE.add(rate == null || rate.isBlank() ? BigDecimal.ZERO : new BigDecimal(rate));
-    if (base < 0 || factor.signum() < 0) {
+    var delta =
+        rate == null || rate.isBlank() ? BigDecimal.ZERO : new BigDecimal(rate.trim());
+    var factor = BigDecimal.ONE.add(delta);
+    if (base < 0 || factor.signum() < 0 || factor.compareTo(MAX_BONUS_FACTOR) > 0) {
       throw new IllegalArgumentException("Invalid clear bonus");
     }
 
