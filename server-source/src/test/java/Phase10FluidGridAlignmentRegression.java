@@ -33,6 +33,9 @@ public final class Phase10FluidGridAlignmentRegression {
         testPowerOfTwoSpacingWithToleranceDrift();
         testUnregisteredAndNonRectangularZones();
         testPureCoordinateLocateTolerance();
+        testNonFiniteBedRejectedAtLoadTime();
+        testUniformNonDyadicSpacingLoadedAndLocated();
+        testInconsistentSpacingStillRejected();
         System.out.println("{\"case\":\"fluid_grid_alignment\",\"passed\":true}");
     }
 
@@ -182,6 +185,81 @@ public final class Phase10FluidGridAlignmentRegression {
 
         NavTerrain.Window insideCol64 = terrain.locate(key, 19.2 + 1e-8, 0.15, 64, 64);
         check(insideCol64.firstColumn() == 64, "normal point inside col=64 must remain in col=64");
+    }
+
+    private static void testNonFiniteBedRejectedAtLoadTime() {
+        Zone overflowBed = new Zone(MAP, List.of(
+                new Vec(0.0, 1e308, 0.0),
+                new Vec(1.0, 1e308, 0.0),
+                new Vec(1.0, 1e308, 1.0),
+                new Vec(0.0, 1e308, 1.0)),
+                -1e308, 1.2, 0.3);
+        boolean rejected = false;
+        try {
+            NavTerrain.fromZones(List.of(overflowBed));
+        } catch (IllegalArgumentException expected) {
+            rejected = true;
+        }
+        check(rejected, "non-finite bed elevation (y=-1e308, depth=1e308) must be rejected in fromZones");
+
+        NavTerrain valid = NavTerrain.fromZones(List.of(rectZone(MAP, 0.0, 0.0, 1.0, 1.0)));
+        check(valid.locateZone(overflowBed, 64, 64).isEmpty(),
+                "locateZone must return empty for zone with non-finite bed elevation");
+    }
+
+    private static void testUniformNonDyadicSpacingLoadedAndLocated() {
+        Zone origin = rectZone(MAP, 0.0, 0.0, 0.3, 0.3);
+        Zone farAligned = rectZone(MAP, 99.9, 0.0, 100.2, 0.3);
+        Zone veryFarAligned = rectZone(MAP, 300.0, 99.9, 300.3, 100.2);
+        check((100.2 - 99.9) != (0.3 - 0.0), "expected IEEE-754 subtraction drift for 0.3m grid at x=99.9");
+        check((300.3 - 300.0) != (0.3 - 0.0), "expected IEEE-754 subtraction drift for 0.3m grid at x=300.0");
+
+        NavTerrain terrain = NavTerrain.fromZones(List.of(origin, farAligned, veryFarAligned));
+        NavTerrain.LocatedCell locatedOrigin = terrain.locateZone(origin, 64, 64)
+                .orElseThrow(() -> new AssertionError("locateZone must find origin 0.3m tile"));
+        check(locatedOrigin.window().firstColumn() == 0 && locatedOrigin.localX() == 0 && locatedOrigin.localY() == 0,
+                "unexpected origin location: " + locatedOrigin);
+
+        NavTerrain.LocatedCell locatedFar = terrain.locateZone(farAligned, 64, 64)
+                .orElseThrow(() -> new AssertionError("locateZone must find far 0.3m tile [99.9, 100.2]"));
+        check(locatedFar.window().firstColumn() == 320 && locatedFar.localX() == 13 && locatedFar.localY() == 0,
+                "expected col=333 (window=320, localX=13, localY=0), got " + locatedFar);
+
+        NavTerrain.LocatedCell locatedVeryFar = terrain.locateZone(veryFarAligned, 64, 64)
+                .orElseThrow(() -> new AssertionError("locateZone must find [300.0, 300.3]x[99.9, 100.2] tile"));
+        check(locatedVeryFar.window().firstColumn() == 960 && locatedVeryFar.localX() == 40
+                && locatedVeryFar.window().firstRow() == 320 && locatedVeryFar.localY() == 13,
+                "expected col=1000 row=333, got " + locatedVeryFar);
+
+        LiveWaterPatches live = new LiveWaterPatches(terrain, 2);
+        Vec point = new Vec(100.05, 0.0, 0.15);
+        check(live.contact(farAligned, point, new Vec(4.0, 0.0, 0.0), WaterInteraction.Action.STEP, START).isPresent(),
+                "expected wave contact on far 0.3m tile");
+    }
+
+    private static void testInconsistentSpacingStillRejected() {
+        Zone tile03 = rectZone(MAP, 0.0, 0.0, 0.3, 0.3);
+        Zone tile05 = rectZone(MAP, 0.0, 0.0, 0.5, 0.5);
+        expectInconsistentSpacing(tile03, tile05, "0.3m vs 0.5m");
+
+        NavTerrain terrain = NavTerrain.fromZones(List.of(tile03));
+        check(terrain.locateZone(tile05, 64, 64).isEmpty(),
+                "locateZone must reject zone with mismatched spacing (0.5m in 0.3m layer)");
+
+        Zone smallA = rectZone(MAP, 0.0, 0.0, 1e-3, 1e-3);
+        Zone smallB = rectZone(MAP, 1e-3, 0.0, 2e-3 + 1e-6, 1e-3);
+        expectInconsistentSpacing(smallA, smallB, "1e-3 vs 1e-3+1e-6");
+    }
+
+    private static void expectInconsistentSpacing(Zone first, Zone second, String label) {
+        try {
+            NavTerrain.fromZones(List.of(first, second));
+        } catch (IllegalArgumentException expected) {
+            check(expected.getMessage() != null && expected.getMessage().contains("Inconsistent tile spacing"),
+                    "unexpected error message for " + label + ": " + expected.getMessage());
+            return;
+        }
+        throw new AssertionError("expected inconsistent spacing rejection for " + label);
     }
 
     private static Zone rectZone(String map, double x0, double z0, double x1, double z1) {
