@@ -59,11 +59,15 @@ public final class P12ProgressionMiscService {
   public static final int OP_AUTOBATTLE_SELECT_CARD = 0x034B;
   public static final int OP_AUTOBATTLE_FINISH = 0x3208;
   public static final int OP_AUTOBATTLE_ROOM_LIST = 0x4921;
+  public static final int OP_AUTOBATTLE_TELEPORT_VILLAGE = 0x6FF7;
   public static final int OP_AUTOBATTLE_LEAVE = 0x8EFD;
   public static final int OP_AUTOBATTLE_READY = 0xA3D6;
   public static final int OP_AUTOBATTLE_CREATE = 0xCE20;
+  public static final int OP_AUTOBATTLE_START_NEXT_ROUND = 0xD121;
+  public static final int OP_AUTOBATTLE_BATTLE_COUNTDOWN_ENDED = 0xD72B;
   public static final int OP_AUTOBATTLE_END = 0xDDCD;
   public static final int OP_AUTOBATTLE_JOIN = 0xEB2A;
+  public static final int OP_AUTOBATTLE_STARTING_COUNTDOWN_ENDED = 0xEB5B;
 
   public static final int OP_SPECIAL_ATTACK_START = 0x1B23;
   public static final int OP_SPECIAL_ATTACK_INACTIVATE = 0x421F;

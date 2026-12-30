@@ -20,11 +20,17 @@ import java.util.HashMap;
 import org.jfzr.social.community.CommunityIdentity;
 
 final class RoomSql {
+  static final String PHASE_LOBBY = "LOBBY";
+  static final String PHASE_CARD_SELECT = "CARD_SELECT";
+  static final String PHASE_BATTLE_ACTIVE = "BATTLE_ACTIVE";
+
   private static final String ROOMS = """
       CREATE TABLE IF NOT EXISTS p14_auto_room(
         id INTEGER PRIMARY KEY AUTOINCREMENT CHECK(id BETWEEN 1 AND 2147483647),
         title TEXT NOT NULL,stage_id TEXT NOT NULL,owner_id INTEGER NOT NULL UNIQUE,
-        cost INTEGER NOT NULL CHECK(cost=0))
+        cost INTEGER NOT NULL CHECK(cost=0),
+        phase TEXT NOT NULL DEFAULT 'LOBBY',
+        round_no INTEGER NOT NULL DEFAULT 1)
       """;
   private static final String SEATS = """
       CREATE TABLE IF NOT EXISTS p14_auto_seat(
@@ -45,7 +51,8 @@ final class RoomSql {
   }
 
   record Seat(int character, long account, String name, int level, String state, boolean owner) {}
-  record Room(int number, String stage, String title, int cost, List<Seat> seats) {
+  record Room(
+      int number, String stage, String title, int cost, String phase, int roundNo, List<Seat> seats) {
     Seat member(CommunityIdentity player) {
       for (Seat seat : seats) {
         if (seat.character == player.characterId() && seat.account == player.accountId()) {
@@ -75,6 +82,39 @@ final class RoomSql {
       statement.execute(SEATS);
       statement.execute(CARDS);
     }
+    ensureRoomColumns(connection);
+  }
+
+  private static void ensureRoomColumns(Connection connection) throws SQLException {
+    boolean hasPhase = hasRoomColumn(connection, "phase");
+    boolean hasRoundNo = hasRoomColumn(connection, "round_no");
+    if (hasPhase && hasRoundNo) {
+      return;
+    }
+    try (Statement statement = connection.createStatement()) {
+      if (!hasPhase) {
+        statement.execute("ALTER TABLE p14_auto_room ADD COLUMN phase TEXT NOT NULL DEFAULT 'LOBBY'");
+      }
+      if (!hasRoundNo) {
+        statement.execute("ALTER TABLE p14_auto_room ADD COLUMN round_no INTEGER NOT NULL DEFAULT 1");
+      }
+    }
+  }
+
+  static boolean hasRoomColumn(Connection connection, String columnName) throws SQLException {
+    try (PreparedStatement ps = connection.prepareStatement("PRAGMA table_info(p14_auto_room)");
+        ResultSet rs = ps.executeQuery()) {
+      while (rs.next()) {
+        if (columnName.equalsIgnoreCase(rs.getString("name"))) {
+          return true;
+        }
+      }
+      return false;
+    }
+  }
+
+  private static String normalizePhase(String phase) {
+    return phase == null || phase.isBlank() ? PHASE_LOBBY : phase;
   }
 
   void change(String sql, Object... args) throws SQLException {
@@ -150,9 +190,10 @@ final class RoomSql {
     List<Seat> seats = read(members, rows -> new Seat(rows.getInt(1), rows.getLong(2),
         rows.getString(3), rows.getInt(4), rows.getString(5), rows.getInt(6) == 0), number);
     require(!seats.isEmpty() && seats.getFirst().owner, "no live owner");
-    String query = "SELECT stage_id,title,cost FROM p14_auto_room WHERE id=? AND owner_id=?";
+    String query = "SELECT stage_id,title,cost,phase,round_no FROM p14_auto_room WHERE id=? AND owner_id=?";
     var rooms = read(query, rows -> new Room(number, rows.getString(1), rows.getString(2),
-        rows.getInt(3), seats), number, seats.getFirst().character);
+        rows.getInt(3), normalizePhase(rows.getString(4)), Math.max(1, rows.getInt(5)), seats),
+        number, seats.getFirst().character);
     require(rooms.size() == 1, "room identity mismatch");
     return rooms.getFirst();
   }
@@ -189,6 +230,13 @@ final class RoomSql {
     return true;
   }
 
+  void updatePhase(int roomId, String phase) throws SQLException {
+    change("UPDATE p14_auto_room SET phase=? WHERE id=?", phase, roomId);
+  }
+
+  void updateRoomState(int roomId, String phase, int roundNo) throws SQLException {
+    change("UPDATE p14_auto_room SET phase=?,round_no=? WHERE id=?", phase, roundNo, roomId);
+  }
   private void purgeDeletedGuests(int roomId) throws SQLException {
     String sql = """
         DELETE FROM p14_auto_seat
@@ -488,21 +536,20 @@ final class RoomSql {
 
   static List<Room> listPublicRooms(
       Connection connection, boolean includeFull, int limit, long offset) throws SQLException {
-    String sql = """
-        SELECT r.id, r.stage_id, r.title, r.cost,
-               c.id, c.account_id, c.name, c.level, COALESCE(os.state, 'WAITING'),
-               gc.id, gc.account_id, gc.name, gc.level, gs.state
-        FROM p14_auto_room r
-        JOIN game_character c ON c.id = r.owner_id
-        LEFT JOIN p14_auto_seat os
-          ON os.room_id = r.id AND os.seat = 0 AND os.character_id = c.id AND os.account_id = c.account_id
-        LEFT JOIN p14_auto_seat gs ON gs.room_id = r.id AND gs.seat = 1
-        LEFT JOIN game_character gc
-          ON gc.id = gs.character_id AND gc.account_id = gs.account_id AND gc.delete_at IS NULL
-        WHERE c.delete_at IS NULL AND (? OR gc.id IS NULL)
-        ORDER BY r.id
-        LIMIT ? OFFSET ?
-        """;
+    String phaseExpr = hasRoomColumn(connection, "phase") ? "COALESCE(r.phase, 'LOBBY')" : "'LOBBY'";
+    String roundExpr = hasRoomColumn(connection, "round_no") ? "COALESCE(r.round_no, 1)" : "1";
+    String sql = "SELECT r.id, r.stage_id, r.title, r.cost, " + phaseExpr + ", " + roundExpr + ", "
+        + "c.id, c.account_id, c.name, c.level, COALESCE(os.state, 'WAITING'), "
+        + "gc.id, gc.account_id, gc.name, gc.level, gs.state "
+        + "FROM p14_auto_room r "
+        + "JOIN game_character c ON c.id = r.owner_id "
+        + "LEFT JOIN p14_auto_seat os "
+        + "  ON os.room_id = r.id AND os.seat = 0 AND os.character_id = c.id AND os.account_id = c.account_id "
+        + "LEFT JOIN p14_auto_seat gs ON gs.room_id = r.id AND gs.seat = 1 "
+        + "LEFT JOIN game_character gc "
+        + "  ON gc.id = gs.character_id AND gc.account_id = gs.account_id AND gc.delete_at IS NULL "
+        + "WHERE c.delete_at IS NULL AND (? OR gc.id IS NULL) "
+        + "ORDER BY r.id LIMIT ? OFFSET ?";
     List<Room> rooms = new ArrayList<>();
     try (PreparedStatement ps = connection.prepareStatement(sql)) {
       ps.setInt(1, includeFull ? 1 : 0);
@@ -511,13 +558,14 @@ final class RoomSql {
       try (ResultSet rs = ps.executeQuery()) {
         while (rs.next()) {
           Seat owner = new Seat(
-              rs.getInt(5), rs.getLong(6), rs.getString(7), rs.getInt(8), rs.getString(9), true);
-          int guestId = rs.getInt(10);
+              rs.getInt(7), rs.getLong(8), rs.getString(9), rs.getInt(10), rs.getString(11), true);
+          int guestId = rs.getInt(12);
           List<Seat> seats = !rs.wasNull() && guestId > 0
               ? List.of(owner, new Seat(
-                  guestId, rs.getLong(11), rs.getString(12), rs.getInt(13), rs.getString(14), false))
+                  guestId, rs.getLong(13), rs.getString(14), rs.getInt(15), rs.getString(16), false))
               : List.of(owner);
-          rooms.add(new Room(rs.getInt(1), rs.getString(2), rs.getString(3), rs.getInt(4), seats));
+          rooms.add(new Room(rs.getInt(1), rs.getString(2), rs.getString(3), rs.getInt(4),
+              normalizePhase(rs.getString(5)), Math.max(1, rs.getInt(6)), seats));
         }
       }
     }

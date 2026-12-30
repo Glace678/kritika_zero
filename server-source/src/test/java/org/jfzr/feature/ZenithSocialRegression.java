@@ -795,6 +795,7 @@ public final class ZenithSocialRegression {
     expect(alice, 0x034B, card(three, true), false);
     expect(alice, 0xA3D6, new byte[] {1}, true);
     expect(bob, 0xA3D6, new byte[] {1}, true);
+    ack(alice, 0xEB5B, EMPTY);
     expect(alice, 0x034B, card("unknown", true), false);
     expect(alice, 0x034B, card("Card_Cordis_Rg07_2_KoredisOgre", true), false);
     var debit = expect(alice, 0x034B, card(seven, true), true);
@@ -820,6 +821,8 @@ public final class ZenithSocialRegression {
     ack(alice, 0x2EC2, EMPTY);
     check(rejectEnd(alice), "premature 0xDDCD before both POSITIONED accepted");
     ack(bob, 0x2EC2, EMPTY);
+    check(rejectEnd(alice), "premature 0xDDCD before 0xD72B accepted");
+    ack(alice, 0xD72B, EMPTY);
   }
 
   private void verifyBoard(Session player, int own, int rival, boolean owner) {
