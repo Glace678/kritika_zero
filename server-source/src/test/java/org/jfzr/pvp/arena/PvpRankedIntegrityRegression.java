@@ -54,7 +54,7 @@ public final class PvpRankedIntegrityRegression {
       return Map.of();
     }
     check(replies.size() == 1, "expected single reply for 0x" + Integer.toHexString(opcode));
-    return P12BinaryWireCodec.decodeReply(route, replies.getFirst().body());
+    return PvpMatchService.decodeRoomReply(route, replies.getFirst().body());
   }
 
   private static Map<String, Object> sendDirect(

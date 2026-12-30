@@ -17,6 +17,7 @@ import org.jfzr.balance.SingleplayerBalanceProfile;
 import org.jfzr.combat.DamageFormulaEngine.Actor;
 import org.jfzr.combat.DamageFormulaEngine.Attack;
 import org.jfzr.data.Database;
+import org.jfzr.feature.Phase8GameplayRouter;
 import org.jfzr.protocol.CombatHandler;
 import org.jfzr.protocol.ItemHash;
 import org.jfzr.fairplay.FairPlayReportBridge;
@@ -797,10 +798,13 @@ public final class ZenithCastBoundaryRegression {
 
     int playerSerial = session.playerSerial();
     int monsterSerial = 9001;
+    session.scenePosition(new float[] {100f, 0f, 100f});
+    session.lootPosition(monsterSerial, new float[] {150f, 0f, 100f});
     session.questNpc(monsterSerial, "GoblinFighter");
     CombatHandler.noteFrame(
         session, 1, 0xF704, CombatHandler.buildCreatePopInfoNpc(0, monsterSerial, 0, 50000L, 50000L));
 
+    long awakeningBefore = Phase8GameplayRouter.serverAwakeningGauge(1);
     double hpBefore = session.combatPlayerHp();
     int monsterHits = CombatHandler.onHitReport(
         session, buildHitReport(new int[] {playerSerial, monsterSerial}), (op, body) -> {});
@@ -808,6 +812,8 @@ public final class ZenithCastBoundaryRegression {
     require(session.combatPlayerHp() < hpBefore, "monster hit should reduce player HP");
     require(CombatHandler.exGauge(session) == 0.0,
         "monster hit against player must not charge EX gauge, got " + CombatHandler.exGauge(session));
+    require(Phase8GameplayRouter.serverAwakeningGauge(1) == awakeningBefore,
+        "monster hit against player must not charge awakening gauge");
 
     require(combat.useSkill(session, castBody(WARRIOR_SKILL)), "normal skill cast should succeed");
     int normalHits = CombatHandler.onHitReport(
@@ -815,6 +821,8 @@ public final class ZenithCastBoundaryRegression {
     require(normalHits == 1, "normal skill hit against monster should apply");
     require(CombatHandler.exGauge(session) == 10.0,
         "normal player hit should charge +10.0 EX gauge, got " + CombatHandler.exGauge(session));
+    require(Phase8GameplayRouter.serverAwakeningGauge(1) == awakeningBefore + 10L,
+        "normal player hit should charge +10 awakening gauge");
 
     double hpBeforeMixed = session.combatPlayerHp();
     int mixedHits = CombatHandler.onHitReport(
@@ -827,14 +835,21 @@ public final class ZenithCastBoundaryRegression {
     require(session.combatPlayerHp() < hpBeforeMixed, "mixed packet monster hit should reduce player HP");
     require(CombatHandler.exGauge(session) == 20.0,
         "mixed packet should charge only +10.0 for player hit, got " + CombatHandler.exGauge(session));
+    require(Phase8GameplayRouter.serverAwakeningGauge(1) == awakeningBefore + 20L,
+        "mixed packet should charge only +10 awakening gauge for player hit");
 
     byte[] playerHitPacket = buildHitReport(new int[] {monsterSerial, playerSerial});
     for (int i = 0; i < 8; i++) {
+      if (i % 2 == 0) {
+        Thread.sleep(110L);
+      }
       require(CombatHandler.onHitReport(session, playerHitPacket, (op, body) -> {}) == 1,
           "charging hit " + i + " should apply");
     }
     require(CombatHandler.exGauge(session) == 100.0,
         "10 total non-EX player hits should reach 100.0 EX gauge");
+    require(Phase8GameplayRouter.serverAwakeningGauge(1) == awakeningBefore + 100L,
+        "10 total non-EX player hits should charge +100 awakening gauge");
 
     Thread.sleep(160L);
     require(combat.useSkill(session, castBody(EX_SKILL)), "EX skill cast at 100.0 gauge should succeed");
@@ -843,6 +858,8 @@ public final class ZenithCastBoundaryRegression {
     require(exHits == 1, "EX skill hit against monster should apply");
     require(CombatHandler.exGauge(session) == 0.0,
         "EX skill hit must not self-recharge EX gauge, got " + CombatHandler.exGauge(session));
+    require(Phase8GameplayRouter.serverAwakeningGauge(1) == awakeningBefore + 100L,
+        "EX skill hit must not charge awakening gauge");
   }
 
   private static void checkCastGuards() throws Exception {

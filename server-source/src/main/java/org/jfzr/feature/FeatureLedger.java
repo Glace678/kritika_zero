@@ -198,6 +198,8 @@ final class FeatureLedger {
       recordPurchase(connection, account, role, id, price, cashAfter);
       requireSaved(connection, "SELECT 1 FROM account WHERE id=? AND cash_point=?",
           account, cashAfter);
+      org.jfzr.economy.zenith.CashPointJournal.consume(
+          connection, 0xC30D, null, account, "cash_shop", price, 0L, cashAfter, 0L);
       tx.commit();
       String message =
           offer.membership()

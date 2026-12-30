@@ -91,7 +91,7 @@ final class ImprintingStore {
       requireImprintingCatalog(connection, id);
       reconcileLegacySlots(connection, owner);
       ImprintingInventory.consumeUnequippedItems(
-          connection, owner, id, grade - 1, Math.multiplyExact(count, 2));
+          connection, owner, id, grade - 1, Math.multiplyExact(count, 2), true);
       int remainingCoins = ImprintingCoins.deductImprintingCoinsInTx(connection, owner, coinCost);
       ImprintingInventory.grantComposedItems(connection, owner, id, grade, count);
       txn.commit();
@@ -108,7 +108,7 @@ final class ImprintingStore {
       prepareImprintingTxn(connection, owner);
       requireImprintingCatalog(connection, id);
       reconcileLegacySlots(connection, owner);
-      ImprintingInventory.consumeUnequippedItems(connection, owner, id, grade, count);
+      ImprintingInventory.consumeUnequippedItems(connection, owner, id, grade, count, false);
       int coins = ImprintingCoins.creditImprintingCoinsInTx(connection, owner, rewardCoins);
       txn.commit();
       return coins;
@@ -130,11 +130,12 @@ final class ImprintingStore {
     if (!id.equals(existing.imprintingId()) || grade != existing.imprintingGrade()) {
       return false;
     }
-    if (!ImprintingInventory.hasValidEquippedInstance(
-        connection, owner, existing.instanceId(), id, grade)) {
+    ImprintingInventory.EquippedState state = ImprintingInventory.inspectEquippedInstance(
+        connection, owner, existing.instanceId(), id, grade);
+    if (state == ImprintingInventory.EquippedState.MISSING) {
       throw new SQLException("Imprinting equipped instance state mismatch");
     }
-    return true;
+    return state == ImprintingInventory.EquippedState.VALID;
   }
 
   private static void insertBoundSlot(
