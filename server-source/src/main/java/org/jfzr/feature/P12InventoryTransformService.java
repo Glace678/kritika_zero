@@ -57,6 +57,7 @@ public final class P12InventoryTransformService {
   public static final int OP_PLAY_MINI_SLOT_GAME = 0x5D04;
   public static final int OP_ANSWER_QUIZ = 0x6DC1;
   public static final int OP_REQUEST_RENAME = 0x9479;
+  public static final int OP_EQUIP_AVATAR_QUICKSLOT = 0x951F;
   public static final int OP_OPEN_QUIZ_BOX = 0x9869;
   public static final int OP_CHANGE_PET_STAT_PCT = 0xB1D5;
   public static final int OP_SET_AUTO_PET_FOOD = 0xC452;
@@ -311,16 +312,18 @@ public final class P12InventoryTransformService {
       Packet packet,
       Map<String, Object> overrides) {
     if (opcode == OP_AVATAR_QUICKSLOT_LIST) {
-      int capacity = stateDao.loadProgressionLevel(characterId, "avatar_quickslot_capacity", 8);
-      overrides.put("PageIndex", 0L);
-      overrides.put("CountPerPage", 8L);
-      overrides.put("Capacity", (long) Math.max(8, capacity));
+      P12TownConvenienceService.handleAvatarQuickSlotList(
+          stateDao, characterId, clientSession, packet, overrides);
       return true;
     }
     if (opcode == OP_REGIST_AVATAR_QUICKSLOT) {
-      int slotIdx = packet.bodyLength() >= 4 ? (int) new PacketReader(packet.body()).u32() : 0;
-      overrides.put("Index", (long) Math.max(0, slotIdx));
-      stateDao.upsertProgressionState(characterId, "avatar_quickslot_last", "REG", slotIdx);
+      P12TownConvenienceService.handleRegistAvatarQuickSlot(
+          stateDao, characterId, clientSession, packet, overrides);
+      return true;
+    }
+    if (opcode == OP_EQUIP_AVATAR_QUICKSLOT) {
+      P12TownConvenienceService.handleEquipAvatarQuickSlot(
+          stateDao, characterId, clientSession, packet, overrides);
       return true;
     }
     if (opcode == OP_INCREASE_BASE_STATUS) {
