@@ -52,6 +52,7 @@ final class GmCharacterEditQuota {
   }
 
   String checkRejection(AdminAuth.Login user, long goldDelta, long cashDelta, long nowNs) {
+    requireNonNegativeDeltas(goldDelta, cashDelta);
     Limits limits = limitsFor(user.role());
     String key = actorKey(user);
     synchronized (lock) {
@@ -75,14 +76,30 @@ final class GmCharacterEditQuota {
   }
 
   void record(AdminAuth.Login user, long goldDelta, long cashDelta, long nowNs) {
+    requireNonNegativeDeltas(goldDelta, cashDelta);
     String key = actorKey(user);
     synchronized (lock) {
       OperatorWindow window = byOperator.computeIfAbsent(key, ignored -> new OperatorWindow());
       pruneExpired(window, nowNs);
+      long nextGoldDelta = Math.addExact(window.totalGoldDelta, goldDelta);
+      long nextCashDelta = Math.addExact(window.totalCashDelta, cashDelta);
       window.entries.addLast(new Entry(nowNs, goldDelta, cashDelta));
-      window.totalGoldDelta += goldDelta;
-      window.totalCashDelta += cashDelta;
+      window.totalGoldDelta = nextGoldDelta;
+      window.totalCashDelta = nextCashDelta;
     }
+  }
+
+  private static void requireNonNegativeDeltas(long goldDelta, long cashDelta) {
+    if (goldDelta < 0L || cashDelta < 0L) {
+      throw new IllegalArgumentException("negative_quota_delta");
+    }
+  }
+
+  private static long saturatedAdd(long base, long delta) {
+    if (base > Long.MAX_VALUE - delta) {
+      return Long.MAX_VALUE;
+    }
+    return base + delta;
   }
 
   private static String checkAgainstLimits(
@@ -95,10 +112,10 @@ final class GmCharacterEditQuota {
     if (usedRequests >= limits.maxRequests()) {
       return "requests";
     }
-    if (addGoldDelta > limits.maxGoldDelta() - usedGoldDelta) {
+    if (saturatedAdd(usedGoldDelta, addGoldDelta) > limits.maxGoldDelta()) {
       return "gold_delta";
     }
-    if (addCashDelta > limits.maxCashDelta() - usedCashDelta) {
+    if (saturatedAdd(usedCashDelta, addCashDelta) > limits.maxCashDelta()) {
       return "cash_delta";
     }
     return null;

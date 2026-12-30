@@ -265,7 +265,12 @@ final class GmCharacterOperations {
                 charId)
             == 1,
         "character_update_failed");
-    update(connection, "UPDATE account SET cash_point=? WHERE id=?", values.cash(), accId);
+    String cashArg = args.get("cash_point");
+    if (cashArg != null && !cashArg.isBlank()) {
+      int updated =
+          update(connection, "UPDATE account SET cash_point=? WHERE id=?", values.cash(), accId);
+      check(updated == 1, "account_not_found");
+    }
     if (hasVipTable && args.containsKey("vip_step") && !args.get("vip_step").isBlank()) {
       int updatedVip =
           update(
