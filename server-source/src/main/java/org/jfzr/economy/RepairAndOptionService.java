@@ -245,25 +245,58 @@ public final class RepairAndOptionService {
     }
   }
 
+  private record CatalystRef(Long id, Integer slot, String itemId) {}
+
   public Identification identify(long owner, long instance, Long catalyst, long seed)
       throws Exception {
-    return identify(owner, instance, null, null, catalyst, seed, false);
+    var ref = catalyst == null ? null : new CatalystRef(catalyst, null, null);
+    return identify(owner, instance, null, null, ref, seed, false);
   }
 
-  public Identification reassignNative(long owner, long instance, long catalyst, long seed) throws Exception {
-    return identify(owner, instance, null, null, catalyst, seed, true);
+  public Identification reassignNative(long owner, long instance, long catalyst, long seed)
+      throws Exception {
+    return identify(owner, instance, null, null, new CatalystRef(catalyst, null, null), seed, true);
   }
 
   public Identification identifyBag(long owner, int tab, int slot, long seed) throws Exception {
     if (tab < 0 || slot < 0) {
       throw new IllegalArgumentException("Invalid bag location");
     }
-
     return identify(owner, 0L, tab, slot, null, seed, false);
   }
 
+  public Identification reidentifyBag(
+      long owner, int targetTab, int targetSlot, Integer catalystSlot,
+      String catalystItemId, long seed) throws Exception {
+    return reforgeBag(owner, targetTab, targetSlot, catalystSlot, catalystItemId, seed, false);
+  }
+
+  public Identification reassignNativeBag(
+      long owner, int targetTab, int targetSlot, Integer catalystSlot,
+      String catalystItemId, long seed) throws Exception {
+    return reforgeBag(owner, targetTab, targetSlot, catalystSlot, catalystItemId, seed, true);
+  }
+
+  private Identification reforgeBag(
+      long owner, int targetTab, int targetSlot, Integer catalystSlot,
+      String catalystItemId, long seed, boolean reassign) throws Exception {
+    if (targetTab < 0 || targetSlot < 0) {
+      throw new IllegalArgumentException("Invalid bag location");
+    }
+    if (catalystSlot != null && catalystSlot < 0) {
+      throw new IllegalArgumentException("Invalid catalyst bag location");
+    }
+    boolean hasItemId = catalystItemId != null && !catalystItemId.isBlank();
+    if (catalystSlot == null && !hasItemId) {
+      throw new IllegalArgumentException("Missing eligible reforge catalyst");
+    }
+    var ref = new CatalystRef(null, catalystSlot, hasItemId ? catalystItemId : null);
+    return identify(owner, 0L, targetTab, targetSlot, ref, seed, reassign);
+  }
+
   private Identification identify(
-      long owner, long instance, Integer tab, Integer slot, Long catalyst, long seed, boolean reassign)
+      long owner, long instance, Integer tab, Integer slot,
+      CatalystRef catalyst, long seed, boolean reassign)
       throws Exception {
     return EconomyTransaction.write(
         db,
@@ -271,6 +304,9 @@ public final class RepairAndOptionService {
           long target = equipmentInstance(connection, owner, instance, tab, slot);
           Gear currentGear = one(connection, owner, target);
           boolean good = catalyst != null;
+          if (good && currentGear.worn != null) {
+            throw new IllegalArgumentException("Equipped gear cannot be reforged");
+          }
           var details = EquipmentIdentificationValues.read(connection, owner, currentGear.id);
           var rolled = rollOptions(currentGear, details, good, seed);
           var consumed = new ArrayList<RewardInventory.Removed>();
@@ -294,7 +330,7 @@ public final class RepairAndOptionService {
                   SOURCE, currentGear.id, owner) != 1) {
             throw new SQLException("Identification state not persisted");
           }
-          if (tab != null) {
+          if (!good && tab != null) {
             recordIdentifyGold(connection, owner, fee, wallet);
           }
           return new Identification(
@@ -346,53 +382,62 @@ public final class RepairAndOptionService {
     return options.roll(currentGear.part, currentGear.grade, currentGear.level, good, seed);
   }
 
+  private static final String CATALYST_QUERY = """
+      SELECT v.id,v.stack_count,v.item_id,v.slot_index,v.tab,v.item_row_id,v.option_choice
+      FROM character_inventory v JOIN ItemInfo i ON i.row_id=v.item_row_id AND i.Id=v.item_id
+      WHERE v.character_id=? AND v.equipped=0 AND v.tab=1 AND v.slot_index>=0 AND v.stack_count>0
+        AND i.InventoryTab='CONSUME_TAB' AND i.UsableInfo_UseEffect='REIDENTIFY_ALL_GOOD'
+        AND i.UsableInfo_Params_key='TargetItemType' AND i.UsableInfo_Params_value='ALL'
+        AND replace(i.UsableInfo_TargetLimitGrade,' ','')='(0,0)'
+        AND replace(i.UsableInfo_TargetLimitItemLevel,' ','')='(0,0)'
+        AND replace(i.UsableInfo_LimitLevel,' ','')='(0,0)'""";
+
+  private static PreparedStatement prepareCatalystQuery(
+      Connection connection, long owner, CatalystRef catalyst) throws SQLException {
+    String expire = TradeModels.columnExists(connection, "character_inventory", "expire_time")
+        ? " AND (COALESCE(v.expire_time,'')='' OR julianday(v.expire_time)>julianday('now'))"
+        : "";
+    if (catalyst.id() != null) {
+      var stmt = connection.prepareStatement(CATALYST_QUERY + " AND v.id=?" + expire);
+      stmt.setLong(1, owner);
+      stmt.setLong(2, catalyst.id());
+      return stmt;
+    }
+    if (catalyst.slot() != null) {
+      String itemClause = catalyst.itemId() != null ? " AND v.item_id=?" : "";
+      var stmt = connection.prepareStatement(
+          CATALYST_QUERY + " AND v.slot_index=?" + itemClause + expire + " ORDER BY v.id ASC LIMIT 1");
+      stmt.setLong(1, owner);
+      stmt.setInt(2, catalyst.slot());
+      if (catalyst.itemId() != null) {
+        stmt.setString(3, catalyst.itemId());
+      }
+      return stmt;
+    }
+    var stmt = connection.prepareStatement(
+        CATALYST_QUERY + " AND v.item_id=?" + expire + " ORDER BY v.slot_index ASC, v.id ASC LIMIT 1");
+    stmt.setLong(1, owner);
+    stmt.setString(2, catalyst.itemId());
+    return stmt;
+  }
+
   private static RewardInventory.Removed useCatalyst(
-      Connection connection, long owner, long catalyst, boolean journal, int opcode)
+      Connection connection, long owner, CatalystRef catalyst, boolean journal, int opcode)
       throws SQLException {
     // Only the unrestricted single consumable family: no paid locks, choices, pet tables,
     // or level-restricted variants.
-    String expireFilter = TradeModels.columnExists(connection, "character_inventory", "expire_time")
-        ? " AND (COALESCE(v.expire_time,'')='' OR julianday(v.expire_time)>julianday('now'))"
-        : "";
-    try (var localFindCharacterInventory =
-        connection.prepareStatement(
-            """
-          SELECT v.id,v.stack_count,v.item_id,v.slot_index,v.tab,v.item_row_id,v.option_choice FROM character_inventory v JOIN ItemInfo i ON i.row_id=v.item_row_id AND i.Id=v.item_id
-          WHERE v.id=? AND v.character_id=? AND v.equipped=0 AND v.slot_index>=0 AND v.stack_count>0 AND i.UsableInfo_UseEffect='REIDENTIFY_ALL_GOOD'
-            AND i.UsableInfo_Params_key='TargetItemType' AND i.UsableInfo_Params_value='ALL'
-            AND replace(i.UsableInfo_TargetLimitGrade,' ','')='(0,0)' AND replace(i.UsableInfo_TargetLimitItemLevel,' ','')='(0,0)'
-            AND replace(i.UsableInfo_LimitLevel,' ','')='(0,0)'""" + expireFilter)) {
-      localFindCharacterInventory.setLong(1, catalyst);
-      localFindCharacterInventory.setLong(2, owner);
-      try (var localRows = localFindCharacterInventory.executeQuery()) {
-        if (!localRows.next()) {
-          throw new IllegalArgumentException("Missing eligible reforge catalyst");
-        }
-
-        var before =
-            new org.jfzr.feature.FeatureDb.InvRow(
-                localRows.getLong(1),
-                localRows.getInt(4),
-                localRows.getInt(5),
-                localRows.getLong(6),
-                localRows.getString(3),
-                localRows.getInt(2),
-                false,
-                localRows.getString(7));
-        var after =
-            before.count() == 1
-                ? null
-                : new org.jfzr.feature.FeatureDb.InvRow(
-                    before.id(),
-                    before.slot(),
-                    before.tab(),
-                    before.itemRowId(),
-                    before.itemId(),
-                    before.count() - 1,
-                    false,
-                    before.optionChoice());
-        return consumeCatalyst(connection, owner, before, after, journal, opcode);
+    try (var find = prepareCatalystQuery(connection, owner, catalyst);
+        var rows = find.executeQuery()) {
+      if (!rows.next()) {
+        throw new IllegalArgumentException("Missing eligible reforge catalyst");
       }
+      var before = new org.jfzr.feature.FeatureDb.InvRow(
+          rows.getLong(1), rows.getInt(4), rows.getInt(5), rows.getLong(6),
+          rows.getString(3), rows.getInt(2), false, rows.getString(7));
+      var after = before.count() == 1 ? null : new org.jfzr.feature.FeatureDb.InvRow(
+          before.id(), before.slot(), before.tab(), before.itemRowId(),
+          before.itemId(), before.count() - 1, false, before.optionChoice());
+      return consumeCatalyst(connection, owner, before, after, journal, opcode);
     }
   }
 
