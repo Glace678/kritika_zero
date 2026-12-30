@@ -4,13 +4,18 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】新增 opcode 需同步 PvpMatchService.SUPPORTED_OPCODES。
 package org.jfzr.pvp;
 
+import java.sql.Connection;
 import java.sql.PreparedStatement;
+import java.sql.SQLException;
 import java.util.List;
 import java.util.Map;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.RoleListBuilder;
+import org.jfzr.pvp.arena.PvpCombatLedger;
+import org.jfzr.pvp.arena.PvpScoreBoardQueries;
+import org.jfzr.pvp.arena.PvpWirePayloads;
 import org.jfzr.session.Session;
 
 final class PvpPacketHandler {
@@ -80,12 +85,16 @@ final class PvpPacketHandler {
   private static boolean handleMatchOps(
       P12WaveStateDao dao, int characterId, String name, int op, Map<String, Object> overrides) {
     if (op == PvpMatchService.OP_RANK_LIST) {
-      var summary = PvpMatchViews.summary(dao, characterId);
-      long battlePoint = Math.max(0L, (long) summary.rating());
-      overrides.put("ListCount", (long) summary.shown());
-      overrides.put("PvpGradeNumber", (long) summary.grade());
+      var snap = PvpMatchViews.rankListSnapshot(dao, characterId);
+      long battlePoint = Math.max(0L, (long) snap.rating());
+      overrides.put("TopRankList", PvpWirePayloads.encodeRankList(snap.topRanks()));
+      overrides.put("MyRankList", PvpWirePayloads.encodeRankList(snap.myRanks()));
+      overrides.put("ListCount", (long) snap.shown());
+      overrides.put("PvpRecordInfos", PvpWirePayloads.encodeRecordInfos(snap.recordInfos()));
+      overrides.put("PvpGradeNumber", (long) snap.grade());
       overrides.put("BattlePoint", battlePoint);
       overrides.put("BattlePointOnline", battlePoint);
+      overrides.put("PvpRankUpdataTime", snap.updateTimeMs());
       overrides.put("Result", 0);
       return true;
     }
@@ -109,8 +118,33 @@ final class PvpPacketHandler {
       overrides.put("Result", settled ? 0 : 1);
       return true;
     }
-    if (op == PvpMatchService.OP_MVP || op == PvpMatchService.OP_SCORE_BOARD
-        || op == PvpMatchService.OP_REVIVE || op == PvpMatchService.OP_RETURN_ROOM) {
+    if (op == PvpMatchService.OP_SCORE_BOARD) {
+      List<PvpScoreBoardQueries.ScoreBoardEntry> entries = loadScoreBoardReadOnly(dao, characterId);
+      overrides.put("Players", PvpWirePayloads.encodeScoreBoardPlayers(entries));
+      overrides.put("Result", 0);
+      return true;
+    }
+    if (op == PvpMatchService.OP_MVP) {
+      PvpScoreBoardQueries.MvpSnapshot mvp = loadMvpReadOnly(dao, characterId);
+      overrides.put("MvpId", mvp.mvpId());
+      overrides.put("ClassId", mvp.classId());
+      overrides.put("Result", 0);
+      overrides.put("MvpComment", "");
+      overrides.put("WinningStreak", mvp.winningStreak());
+      overrides.put("WinCount", (long) mvp.winCount());
+      overrides.put("DeltaPoint", mvp.deltaPoint());
+      overrides.put("IsRankedGame", mvp.rankedGame());
+      return true;
+    }
+    if (op == PvpMatchService.OP_REVIVE) {
+      PvpCombatLedger.ReviveOutcome outcome =
+          PvpMatchService.requestRevive(dao, characterId, name, System.currentTimeMillis());
+      overrides.put("Result", outcome.revived() ? 0 : 1);
+      overrides.put("RevivePlayerId", outcome.playerName());
+      overrides.put("RevivePositionIndex", (long) outcome.positionIndex());
+      return true;
+    }
+    if (op == PvpMatchService.OP_RETURN_ROOM) {
       overrides.put("Result", 0);
       return true;
     }
@@ -311,6 +345,24 @@ final class PvpPacketHandler {
       }
       return null;
     });
+  }
+
+  private static List<PvpScoreBoardQueries.ScoreBoardEntry> loadScoreBoardReadOnly(
+      P12WaveStateDao dao, int characterId) {
+    try (Connection conn = dao.database().open()) {
+      return PvpScoreBoardQueries.loadScoreBoard(conn, characterId);
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Failed to read PvP score board", failure);
+    }
+  }
+
+  private static PvpScoreBoardQueries.MvpSnapshot loadMvpReadOnly(
+      P12WaveStateDao dao, int characterId) {
+    try (Connection conn = dao.database().open()) {
+      return PvpScoreBoardQueries.loadMvpSnapshot(conn, characterId);
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Failed to read PvP MVP snapshot", failure);
+    }
   }
 
   static String tryReadWideString(byte[] body, int offset) {

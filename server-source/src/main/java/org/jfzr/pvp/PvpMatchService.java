@@ -15,11 +15,16 @@ import java.util.Set;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.pvp.arena.PracticeRating;
+import org.jfzr.pvp.arena.PvpCombatLedger;
+import org.jfzr.pvp.arena.PvpScoreBoardQueries;
+import org.jfzr.pvp.arena.PvpWirePayloads;
 import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
 
 public final class PvpMatchService {
   public static final int DEFAULT_SEASON_ID = 1;
+  public static final int OP_S2C_SCORE_CHANGED = PvpWirePayloads.OP_S2C_SCORE_CHANGED;
+  public static final long DEFAULT_REVIVE_COOLDOWN_MS = PvpCombatLedger.DEFAULT_REVIVE_COOLDOWN_MS;
   public static final int OP_CANCEL_PRELIM = 0x035B;
   public static final int OP_ENTRY_SELECT = 0x059E;
   public static final int OP_ENTRY_TIMEOUT = 0x081C;
@@ -110,6 +115,14 @@ public final class PvpMatchService {
   public record QueueMatchResult(boolean matched, int roomSerial, int opponentId, String status) {}
 
   public record SeasonRewardResult(boolean claimed, String tier, long goldReward, long diaReward) {}
+
+  public record CombatEventResult(
+      boolean accepted, int redScore, int blueScore, int fightEndScore, boolean settled,
+      MatchSettlement settlement, int mvpCharacterId, Packet scoreChangedPacket) {
+    static CombatEventResult rejected() {
+      return new CombatEventResult(false, 0, 0, 0, false, null, 0, null);
+    }
+  }
 
   public static boolean supports(int opcode) {
     return SUPPORTED_OPCODES.contains(opcode);
@@ -265,6 +278,95 @@ public final class PvpMatchService {
       ensureSchema(conn);
       return PvpMatchStore.joinRoom(conn, roomSerial, characterId, playerName, safeTeam);
     });
+  }
+
+  public static CombatEventResult recordCombatKill(
+      P12WaveStateDao dao, int roomSerial, int killerId, int victimId) {
+    return recordCombatKill(dao, roomSerial, killerId, victimId, List.of(), System.currentTimeMillis());
+  }
+
+  public static CombatEventResult recordCombatKill(
+      P12WaveStateDao dao, int roomSerial, int killerId, int victimId,
+      List<Integer> assistIds, long nowMs) {
+    if (dao == null || roomSerial <= 0 || killerId <= 0 || victimId <= 0 || killerId == victimId) {
+      return CombatEventResult.rejected();
+    }
+    return dao.runAtomic(true, conn -> {
+      ensureSchema(conn);
+      long ts = nowMs > 0L ? nowMs : System.currentTimeMillis();
+      var mutation = PvpCombatLedger.recordKill(conn, roomSerial, killerId, victimId, assistIds, ts);
+      return finalizeCombatMutation(conn, roomSerial, mutation, ts);
+    });
+  }
+
+  public static CombatEventResult recordCombatDamage(
+      P12WaveStateDao dao, int roomSerial, int attackerId, int defenderId, long damageAmount) {
+    return recordCombatDamage(dao, roomSerial, attackerId, defenderId, damageAmount,
+        System.currentTimeMillis());
+  }
+
+  public static CombatEventResult recordCombatDamage(
+      P12WaveStateDao dao, int roomSerial, int attackerId, int defenderId,
+      long damageAmount, long nowMs) {
+    if (dao == null || roomSerial <= 0 || attackerId <= 0 || defenderId <= 0
+        || attackerId == defenderId || damageAmount <= 0L) {
+      return CombatEventResult.rejected();
+    }
+    return dao.runAtomic(true, conn -> {
+      ensureSchema(conn);
+      long ts = nowMs > 0L ? nowMs : System.currentTimeMillis();
+      var mutation = PvpCombatLedger.recordDamage(conn, roomSerial, attackerId, defenderId, damageAmount, ts);
+      return finalizeCombatMutation(conn, roomSerial, mutation, ts);
+    });
+  }
+
+  public static CombatEventResult recordAuthoritativeSubstageWin(
+      P12WaveStateDao dao, int roomSerial, int winnerId) {
+    return recordAuthoritativeSubstageWin(dao, roomSerial, winnerId, System.currentTimeMillis());
+  }
+
+  public static CombatEventResult recordAuthoritativeSubstageWin(
+      P12WaveStateDao dao, int roomSerial, int winnerId, long nowMs) {
+    if (dao == null || roomSerial <= 0 || winnerId <= 0) {
+      return CombatEventResult.rejected();
+    }
+    return dao.runAtomic(true, conn -> {
+      ensureSchema(conn);
+      long ts = nowMs > 0L ? nowMs : System.currentTimeMillis();
+      var mutation = PvpCombatLedger.recordSubstageWin(conn, roomSerial, winnerId, ts);
+      return finalizeCombatMutation(conn, roomSerial, mutation, ts);
+    });
+  }
+
+  public static PvpCombatLedger.ReviveOutcome requestRevive(
+      P12WaveStateDao dao, int characterId, String fallbackName, long nowMs) {
+    if (dao == null || characterId <= 0) {
+      return PvpCombatLedger.ReviveOutcome.rejected();
+    }
+    return dao.runAtomic(true, conn -> {
+      ensureSchema(conn);
+      return PvpCombatLedger.attemptRevive(
+          conn, characterId, fallbackName, nowMs, DEFAULT_REVIVE_COOLDOWN_MS);
+    });
+  }
+
+  private static CombatEventResult finalizeCombatMutation(
+      Connection conn, int roomSerial, PvpCombatLedger.CombatMutation mutation, long nowMs)
+      throws SQLException {
+    if (!mutation.accepted()) {
+      return CombatEventResult.rejected();
+    }
+    Packet scorePacket = PvpWirePayloads.encodeScoreChanged(mutation.redScore(), mutation.blueScore());
+    if (!mutation.reachedEnd()) {
+      return new CombatEventResult(true, mutation.redScore(), mutation.blueScore(),
+          mutation.fightEndScore(), false, null, 0, scorePacket);
+    }
+    int mvpId = PvpScoreBoardQueries.resolveMvpCandidate(conn, roomSerial, mutation.winnerId(), false);
+    int settlementWinner = mvpId > 0 ? mvpId : mutation.winnerId();
+    MatchSettlement settlement = recordResult(
+        conn, roomSerial, mutation.ranked(), settlementWinner, mutation.loserId(), false, nowMs);
+    return new CombatEventResult(true, mutation.redScore(), mutation.blueScore(),
+        mutation.fightEndScore(), true, settlement, settlementWinner, scorePacket);
   }
 
   public static MatchSettlement settleMatch(
