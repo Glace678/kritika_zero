@@ -102,6 +102,56 @@ final class GmDataOperations {
     }
   }
 
+  static String normalizeGmAccount(String raw) {
+    return raw == null ? "" : raw.trim().toLowerCase(Locale.ROOT);
+  }
+
+  private static void migrateGmRolesCaseInsensitive(Connection connection) throws SQLException {
+    var tableRows =
+        rows(
+            connection,
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='p9_gm_roles'");
+    if (tableRows.isEmpty()) {
+      return;
+    }
+    String ddl = String.valueOf(tableRows.getFirst().get("sql"));
+    boolean hasNocase = ddl.toUpperCase(Locale.ROOT).contains("COLLATE NOCASE");
+    long nonCanonical =
+        scalar(
+            connection,
+            "SELECT COUNT(*) FROM p9_gm_roles WHERE account != LOWER(TRIM(account))");
+    if (hasNocase && nonCanonical == 0) {
+      return;
+    }
+    update(connection, "DROP TABLE IF EXISTS p9_gm_roles_v2");
+    update(
+        connection,
+        "CREATE TABLE p9_gm_roles_v2("
+            + "account TEXT PRIMARY KEY COLLATE NOCASE, "
+            + "role TEXT NOT NULL CHECK(role IN ('SUPER_ADMIN','GM_OPERATOR','VIEWER')), "
+            + "granted_at INTEGER NOT NULL, granted_by TEXT NOT NULL)");
+    Set<String> seen = new HashSet<>();
+    for (var row :
+        rows(
+            connection,
+            "SELECT account,role,granted_at,granted_by FROM p9_gm_roles "
+                + "ORDER BY granted_at DESC, rowid DESC")) {
+      String normalized = normalizeGmAccount(row.get("account") == null ? "" : String.valueOf(row.get("account")));
+      if (normalized.isEmpty() || !seen.add(normalized)) {
+        continue;
+      }
+      update(
+          connection,
+          "INSERT INTO p9_gm_roles_v2(account,role,granted_at,granted_by) VALUES(?,?,?,?)",
+          normalized,
+          row.get("role"),
+          row.get("granted_at"),
+          row.get("granted_by"));
+    }
+    update(connection, "DROP TABLE p9_gm_roles");
+    update(connection, "ALTER TABLE p9_gm_roles_v2 RENAME TO p9_gm_roles");
+  }
+
   static void ensureSchema(Connection connection) throws SQLException {
     update(
         connection,
@@ -132,9 +182,10 @@ final class GmDataOperations {
     update(
         connection,
         "CREATE TABLE IF NOT EXISTS p9_gm_roles("
-            + "account TEXT PRIMARY KEY, "
+            + "account TEXT PRIMARY KEY COLLATE NOCASE, "
             + "role TEXT NOT NULL CHECK(role IN ('SUPER_ADMIN','GM_OPERATOR','VIEWER')), "
             + "granted_at INTEGER NOT NULL, granted_by TEXT NOT NULL)");
+    migrateGmRolesCaseInsensitive(connection);
     update(
         connection,
         "CREATE TABLE IF NOT EXISTS p9_gm_mail_dispatches("

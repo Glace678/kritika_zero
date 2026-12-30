@@ -427,34 +427,38 @@ public final class LiveGmOperator {
         "gm_grantor");
     String grantor = (grantedBy == null || grantedBy.isBlank()) ? "system" : grantedBy.trim();
     check(grantor.length() <= 64, "gm_grantor");
-    String trimmedAccount = account.trim();
+    String normalizedAccount = GmDataOperations.normalizeGmAccount(account);
     LiveGmOperator op = activeInstance;
     if (op != null && op.db == db) {
       op.sql.write(true, conn -> {
-        grantGmRoleInTxn(conn, trimmedAccount, parsed, grantor);
+        grantGmRoleInTxn(conn, normalizedAccount, parsed, grantor);
         return null;
       });
       return;
     }
     try (Connection conn = db.open();
         WriteTxn tx = WriteTxn.withFiveSecondWait(conn)) {
-      grantGmRoleInTxn(conn, trimmedAccount, parsed, grantor);
+      grantGmRoleInTxn(conn, normalizedAccount, parsed, grantor);
       tx.commit();
     }
   }
 
   private static void grantGmRoleInTxn(
-      Connection conn, String trimmedAccount, AdminAuth.Role parsed, String grantor)
+      Connection conn, String normalizedAccount, AdminAuth.Role parsed, String grantor)
       throws Exception {
     ensureSchema(conn);
-    var existing = rows(conn, "SELECT role FROM p9_gm_roles WHERE account=?", trimmedAccount);
+    var existing =
+        rows(
+            conn,
+            "SELECT role FROM p9_gm_roles WHERE LOWER(account)=? ORDER BY granted_at DESC, rowid DESC LIMIT 1",
+            normalizedAccount);
     String beforeRole = existing.isEmpty() ? "NONE" : String.valueOf(existing.getFirst().get("role"));
     update(conn,
         "INSERT INTO p9_gm_roles(account,role,granted_at,granted_by) VALUES(?,?,?,?) "
             + "ON CONFLICT(account) DO UPDATE SET role=excluded.role,granted_at=excluded.granted_at,granted_by=excluded.granted_by",
-        trimmedAccount, parsed.name(), now(), grantor);
+        normalizedAccount, parsed.name(), now(), grantor);
     var grantorLogin = new AdminAuth.Login(grantor, AdminAuth.Role.SUPER_ADMIN, "", now(), "system");
-    appendAudit(conn, grantorLogin, "grant_gm_role", "account:" + trimmedAccount,
+    appendAudit(conn, grantorLogin, "grant_gm_role", "account:" + normalizedAccount,
         Map.of("role", beforeRole), Map.of("role", parsed.name(), "grantedBy", grantor), null);
   }
 
@@ -586,7 +590,8 @@ public final class LiveGmOperator {
   }
 
   private AdminAuth.Role lookupGmRole(String account) throws Exception {
-    if (account.isEmpty()) {
+    String normalized = GmDataOperations.normalizeGmAccount(account);
+    if (normalized.isEmpty()) {
       return null;
     }
     return sql.read(
@@ -597,7 +602,11 @@ public final class LiveGmOperator {
               == 0) {
             return null;
           }
-          var found = rows(conn, "SELECT role FROM p9_gm_roles WHERE account=?", account);
+          var found =
+              rows(
+                  conn,
+                  "SELECT role FROM p9_gm_roles WHERE LOWER(account)=? ORDER BY granted_at DESC, rowid DESC LIMIT 1",
+                  normalized);
           if (found.isEmpty()) {
             return null;
           }
