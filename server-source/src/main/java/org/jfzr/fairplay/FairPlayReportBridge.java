@@ -7,6 +7,7 @@ package org.jfzr.fairplay;
 
 import java.net.InetSocketAddress;
 import java.sql.Connection;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
@@ -39,12 +40,15 @@ public final class FairPlayReportBridge {
   private static volatile SplitCalibration defaultTelemetryCalibration;
   private static final double MAX_SINGLE_HEAL_RATIO = 0.50;
   private static final double MAX_SINGLE_MP_RATIO = 0.50;
+  private static final long RESOURCE_WINDOW_MS = 2_000L;
+  private static final double MAX_HEAL_WINDOW_RATIO = 0.80;
+  private static final double MAX_MP_WINDOW_RATIO = 0.80;
   private static final long INITIAL_CAST_ENERGY = 1_000_000_000L;
   private static final MovementConsistencyValidator.Bounds SAFE_BOUNDS =
       new MovementConsistencyValidator.Bounds(
           new Vec(-100_000.0, -10_000.0, -100_000.0), new Vec(100_000.0, 10_000.0, 100_000.0));
   private static final MovementConsistencyValidator.Authority DEFAULT_AUTHORITY =
-      new MovementConsistencyValidator.Authority(600.0, 1.5, 1.2, 200.0, 600.0, 1000L);
+      new MovementConsistencyValidator.Authority(600.0, 1.5, 1.2, 200.0, 120.0, 1000L);
   private static final ServerPhysicsWorld FALLBACK_WORLD =
       new ServerPhysicsWorld(false, List.of(), List.of(), false, ignored -> {});
   private static final ConcurrentHashMap<String, SessionState> STATES = new ConcurrentHashMap<>();
@@ -52,7 +56,12 @@ public final class FairPlayReportBridge {
       new ConcurrentHashMap<>();
 
   private static final double GROUND_CONTACT_EPSILON = 0.3;
+  private static final double GROUND_CONFIRM_DY_EPSILON = 0.05;
   private static final double MAX_SLOPE_STEP_Y = 2.0;
+  private static final double MAX_CONTINUOUS_SLOPE_GAIN_Y = 6.0;
+  private static final double MAX_UNSUPPORTED_AIR_HEIGHT = 50.0;
+
+  private record ResourceSample(long atMs, long amount) {}
 
   private static final class SessionState {
     MovementConsistencyValidator movement;
@@ -61,6 +70,8 @@ public final class FairPlayReportBridge {
     final EconomyAndProtocolValidator economy = new EconomyAndProtocolValidator();
     final FairPlayEnforcementEngine scorer =
         new FairPlayEnforcementEngine(FairPlayEnforcementEngine.Policy.standard());
+    final ArrayDeque<ResourceSample> healWindow = new ArrayDeque<>();
+    final ArrayDeque<ResourceSample> mpWindow = new ArrayDeque<>();
     ObservationStream telemetry;
     long telemetrySeq;
     long telemetryLastEventNanos;
@@ -71,6 +82,7 @@ public final class FairPlayReportBridge {
     long lastDecisionMs;
     volatile boolean highRisk;
     double lastGroundedY = Double.NaN;
+    double continuousSlopeGainY;
     volatile Signal lastSignal = Signal.OK;
   }
 
@@ -180,6 +192,9 @@ public final class FairPlayReportBridge {
         long nowMs = nextServerMs(state);
         Vec vec = new Vec(pos[0], pos[1], pos[2]);
         state.lastGroundedY = vec.y();
+        state.continuousSlopeGainY = 0.0;
+        state.healWindow.clear();
+        state.mpWindow.clear();
         validator.observe(
             nowMs,
             state.lastClientMs,
@@ -218,6 +233,13 @@ public final class FairPlayReportBridge {
                 ground,
                 DEFAULT_AUTHORITY,
                 MovementConsistencyValidator.Transition.NONE);
+        if (signal.allowedEvent()
+            && state.continuousSlopeGainY >= MAX_CONTINUOUS_SLOPE_GAIN_Y
+            && vec.y() - ground > MAX_UNSUPPORTED_AIR_HEIGHT) {
+          signal =
+              Signal.issue(
+                  Signal.Kind.FLIGHT, 60, vec.y(), ground + MAX_UNSUPPORTED_AIR_HEIGHT);
+        }
         if (signal.allowedEvent()) {
           if (clientMs >= state.lastClientMs
               || MovementConsistencyValidator.isU32Wrap(state.lastClientMs, clientMs)) {
@@ -248,9 +270,13 @@ public final class FairPlayReportBridge {
       return Signal.OK;
     }
     try {
-      Signal signal = evaluateHeal(session, deltaHp, dead);
       SessionState state = stateOf(session);
-      state.lastSignal = signal;
+      Signal signal;
+      synchronized (state) {
+        long nowMs = nextServerMs(state);
+        signal = evaluateHeal(state, session, deltaHp, dead, nowMs);
+        state.lastSignal = signal;
+      }
       if (!signal.allowedEvent()) {
         recordSignal(db, session, state, signal);
       }
@@ -266,9 +292,13 @@ public final class FairPlayReportBridge {
       return Signal.OK;
     }
     try {
-      Signal signal = evaluateMp(session, deltaMp);
       SessionState state = stateOf(session);
-      state.lastSignal = signal;
+      Signal signal;
+      synchronized (state) {
+        long nowMs = nextServerMs(state);
+        signal = evaluateMp(state, session, deltaMp, nowMs);
+        state.lastSignal = signal;
+      }
       if (!signal.allowedEvent()) {
         recordSignal(db, session, state, signal);
       }
@@ -513,7 +543,27 @@ public final class FairPlayReportBridge {
     return FairPlayEnforcementEngine.reviewTelemetry(monitors);
   }
 
-  private static Signal evaluateHeal(Session session, long deltaHp, boolean dead) {
+  private static long saturatingAdd(long left, long right) {
+    if (right > 0L && left > Long.MAX_VALUE - right) {
+      return Long.MAX_VALUE;
+    }
+    return left + right;
+  }
+
+  private static long windowTotal(ArrayDeque<ResourceSample> window, long nowMs) {
+    long cutoff = nowMs - RESOURCE_WINDOW_MS;
+    while (!window.isEmpty() && window.peekFirst().atMs() <= cutoff) {
+      window.pollFirst();
+    }
+    long total = 0L;
+    for (ResourceSample sample : window) {
+      total = saturatingAdd(total, sample.amount());
+    }
+    return total;
+  }
+
+  private static Signal evaluateHeal(
+      SessionState state, Session session, long deltaHp, boolean dead, long nowMs) {
     if (dead || deltaHp <= 0L) {
       return CombatConsistencyValidator.health(0L, Math.max(1L, deltaHp), 0L, 0L, 0L, 0L, 0L);
     }
@@ -529,13 +579,20 @@ public final class FairPlayReportBridge {
       return CombatConsistencyValidator.health(0L, deltaHp, 0L, 0L, 0L, 0L, 0L);
     }
     long maxAllowed = Math.max(1L, Math.round(maxHp * MAX_SINGLE_HEAL_RATIO));
-    long cur = Math.round(curHp);
-    long expected = Math.min(Math.round(maxHp), cur + Math.min(deltaHp, maxAllowed));
-    long after = deltaHp > maxAllowed ? expected + (deltaHp - maxAllowed) : expected;
-    return CombatConsistencyValidator.health(expected, after, 0L, 0L, 0L, 0L, 0L);
+    long windowAllowed = Math.max(maxAllowed, Math.round(maxHp * MAX_HEAL_WINDOW_RATIO));
+    long projectedWindow = saturatingAdd(windowTotal(state.healWindow, nowMs), deltaHp);
+    if (deltaHp > maxAllowed) {
+      return CombatConsistencyValidator.health(maxAllowed, deltaHp, 0L, 0L, 0L, 0L, 0L);
+    }
+    if (projectedWindow > windowAllowed) {
+      return CombatConsistencyValidator.health(windowAllowed, projectedWindow, 0L, 0L, 0L, 0L, 0L);
+    }
+    state.healWindow.addLast(new ResourceSample(nowMs, deltaHp));
+    return Signal.OK;
   }
 
-  private static Signal evaluateMp(Session session, int deltaMp) {
+  private static Signal evaluateMp(
+      SessionState state, Session session, int deltaMp, long nowMs) {
     double maxMp = session.actorStatusValues().getOrDefault("MaxMp", 0.0);
     double curMp = session.combatPlayerMp();
     if (!Double.isFinite(maxMp) || !Double.isFinite(curMp)) {
@@ -548,9 +605,15 @@ public final class FairPlayReportBridge {
       return Signal.issue(Signal.Kind.RESOURCE, 65, deltaMp, 0);
     }
     long maxAllowed = Math.max(1L, Math.round(maxMp * MAX_SINGLE_MP_RATIO));
+    long windowAllowed = Math.max(maxAllowed, Math.round(maxMp * MAX_MP_WINDOW_RATIO));
+    long projectedWindow = saturatingAdd(windowTotal(state.mpWindow, nowMs), deltaMp);
     if (deltaMp > maxAllowed) {
       return Signal.issue(Signal.Kind.RESOURCE, 65, deltaMp, maxAllowed);
     }
+    if (projectedWindow > windowAllowed) {
+      return Signal.issue(Signal.Kind.RESOURCE, 65, projectedWindow, windowAllowed);
+    }
+    state.mpWindow.addLast(new ResourceSample(nowMs, deltaMp));
     return Signal.OK;
   }
 
@@ -736,16 +799,26 @@ public final class FairPlayReportBridge {
 
   private static void updateGroundedY(
       SessionState state, Vec prevAccepted, Vec current, double ground) {
-    if (Double.isNaN(state.lastGroundedY) || current.y() <= ground + GROUND_CONTACT_EPSILON) {
+    if (Double.isNaN(state.lastGroundedY) || prevAccepted == null) {
       state.lastGroundedY = current.y();
+      state.continuousSlopeGainY = 0.0;
       return;
     }
-    if (prevAccepted != null) {
-      double dy = current.y() - ground;
-      double planar = current.minus(prevAccepted).planar();
-      if (dy > 0.0 && dy <= MAX_SLOPE_STEP_Y && planar >= dy * 2.0) {
-        state.lastGroundedY = current.y();
-      }
+    double stepDy = current.y() - prevAccepted.y();
+    if (current.y() <= ground + GROUND_CONTACT_EPSILON && stepDy <= GROUND_CONFIRM_DY_EPSILON) {
+      state.lastGroundedY = current.y();
+      state.continuousSlopeGainY = 0.0;
+      return;
+    }
+    double dy = current.y() - ground;
+    double planar = current.minus(prevAccepted).planar();
+    if (stepDy > 0.0
+        && dy > 0.0
+        && dy <= MAX_SLOPE_STEP_Y
+        && planar >= dy * 2.0
+        && state.continuousSlopeGainY + stepDy <= MAX_CONTINUOUS_SLOPE_GAIN_Y) {
+      state.continuousSlopeGainY += stepDy;
+      state.lastGroundedY = current.y();
     }
   }
 
@@ -756,6 +829,9 @@ public final class FairPlayReportBridge {
       state.physicsWorld = world;
       state.movement = new MovementConsistencyValidator(world, SAFE_BOUNDS);
       if (worldChanged) {
+        state.continuousSlopeGainY = 0.0;
+        state.healWindow.clear();
+        state.mpWindow.clear();
         float[] authPos = session == null ? null : session.scenePosition();
         if (validPosition(authPos)) {
           Vec baseline = new Vec(authPos[0], authPos[1], authPos[2]);

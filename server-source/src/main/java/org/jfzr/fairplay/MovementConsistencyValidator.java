@@ -63,13 +63,15 @@ public final class MovementConsistencyValidator {
 
   private static final long MAX_CLIENT_REORDER_MS = 150L;
   private static final long MAX_CLOCK_ROLLBACK_MS = 1000L;
+  private static final long CLOCK_WINDOW_MS = 6000L;
   private static final long U32_WRAP_MOD = 1L << 32;
   private static final long U32_WRAP_MARGIN_MS = 60_000L;
 
   private final ServerPhysicsWorld world;
   private final Bounds bounds;
   private Vec accepted;
-  private long last = -1, lastClient = -1, start, clientStart, airStart = -1;
+  private long last = -1, lastClient = -1, start, clientStart, windowMaxClient, airStart = -1;
+  private boolean windowWrapped;
   private double airFloor, budget;
   private int drift;
 
@@ -93,6 +95,28 @@ public final class MovementConsistencyValidator {
     return wrappedDelta >= 0L && wrappedDelta <= U32_WRAP_MARGIN_MS;
   }
 
+  private void recordWindowClient(long client, boolean wrapped) {
+    if (wrapped) {
+      windowWrapped = true;
+      windowMaxClient = client;
+      return;
+    }
+    if (client > windowMaxClient
+        && (!windowWrapped || client < U32_WRAP_MOD - U32_WRAP_MARGIN_MS)) {
+      windowMaxClient = client;
+    }
+  }
+
+  private long computeAdvanced(long effectiveClient) {
+    if (!windowWrapped && effectiveClient >= clientStart) {
+      return effectiveClient - clientStart;
+    }
+    if (windowWrapped || (clientStart < U32_WRAP_MOD && effectiveClient < U32_WRAP_MOD)) {
+      return (effectiveClient + U32_WRAP_MOD) - clientStart;
+    }
+    return effectiveClient - clientStart;
+  }
+
   private Signal clock(long at, long client) {
     if (at < last) {
       return issue(CLOCK, 65, at - last, 0);
@@ -102,29 +126,31 @@ public final class MovementConsistencyValidator {
     if (client < lastClient) {
       if (isU32Wrap(lastClient, client)) {
         wrapped = true;
-      } else {
-        long rollback = lastClient - client;
-        if (rollback <= MAX_CLIENT_REORDER_MS || rollback <= MAX_CLOCK_ROLLBACK_MS) {
-          return Signal.OK;
-        }
+      } else if (lastClient - client > MAX_CLOCK_ROLLBACK_MS) {
         return issue(CLOCK, 65, client - lastClient, 0);
       }
     }
+    recordWindowClient(client, wrapped);
 
     long dt = at - start;
-    if (dt >= 6000) {
-      long advanced =
-          client >= clientStart
-              ? client - clientStart
-              : ((wrapped || (clientStart < U32_WRAP_MOD && client < U32_WRAP_MOD))
-                  ? (client + U32_WRAP_MOD) - clientStart
-                  : client - clientStart);
-      start = at;
-      clientStart = client;
-      drift = advanced > 1.06 * dt + 300 ? drift + 1 : Math.max(0, drift - 1);
-      if (drift >= 2) {
-        return critical(CLOCK, (double) advanced / dt, 1.06);
-      }
+    if (dt < CLOCK_WINDOW_MS) {
+      return Signal.OK;
+    }
+    long effectiveClient = windowWrapped ? windowMaxClient : Math.max(client, windowMaxClient);
+    long advanced = computeAdvanced(effectiveClient);
+    start = at;
+    clientStart = effectiveClient;
+    windowMaxClient = effectiveClient;
+    windowWrapped = false;
+    if (advanced > 2.0 * dt + 1000.0) {
+      drift += 2;
+    } else if (advanced > 1.06 * dt + 300.0) {
+      drift += 1;
+    } else {
+      drift = Math.max(0, drift - 1);
+    }
+    if (drift >= 2) {
+      return critical(CLOCK, (double) advanced / dt, 1.06);
     }
     return Signal.OK;
   }
@@ -171,7 +197,11 @@ public final class MovementConsistencyValidator {
       if (last < 0 || authorized == Transition.STAGE_ENTRY) {
         start = at;
         clientStart = client;
+        windowMaxClient = client;
+        windowWrapped = false;
         drift = 0;
+      } else {
+        recordWindowClient(client, isU32Wrap(lastClient, client));
       }
       last = at;
       lastClient = client;
