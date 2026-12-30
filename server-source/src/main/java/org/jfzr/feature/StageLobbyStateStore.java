@@ -27,6 +27,7 @@ import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.SessionValuesDao;
 import org.jfzr.data.dao.VipEffectsDao;
 import org.jfzr.game.GameContext;
+import org.jfzr.handler.GameHandler;
 import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
@@ -566,6 +567,19 @@ public final class StageLobbyStateStore {
     if (clientSession == null) {
       return;
     }
+    clearRechallengeTransfersAndGate(clientSession);
+    clientSession.pendingSectorName(null);
+    clientSession.pendingSectorTail(null);
+    clientSession.pendingReopenGate(null);
+    clientSession.pendingLoadEndBody(null);
+    clientSession.pendingSpawnBodies(null);
+    clientSession.entrySector(null);
+    clientSession.changeSectorLoadEndSent(false);
+    clientSession.loadRound(0);
+    clientSession.tutorialASent(false);
+    clientSession.round1TailSent(false);
+    clientSession.postEnterSent(false);
+    GameHandler.clearStageLoadedMark(clientSession);
     clientSession.resetQuestActors();
     clientSession.leaveStageRoom();
     clientSession.clearWaveAckCounts();
@@ -577,6 +591,25 @@ public final class StageLobbyStateStore {
     clientSession.combatBossSector(false);
     clientSession.dungeonRunId(null);
     clientSession.dungeonRunStartedAtMillis(0L);
+  }
+
+  private static void clearRechallengeTransfersAndGate(Session clientSession) {
+    var room = clientSession.stageRoom();
+    if (room == null) {
+      return;
+    }
+    var channel = clientSession.channel();
+    if (channel != null && channel.isActive() && channel.eventLoop().inEventLoop()) {
+      room.transfers().resetRun(clientSession);
+      return;
+    }
+    room.transfers().cancel();
+    if (channel != null && channel.eventLoop().inEventLoop()) {
+      room.waves().reset(clientSession);
+    }
+    if (clientSession.gate() != null) {
+      clientSession.gate().discard("rechallenge reset");
+    }
   }
 
   static String resolveStageContext(

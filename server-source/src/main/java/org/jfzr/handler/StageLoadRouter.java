@@ -35,7 +35,13 @@ final class StageLoadRouter {
     if (clientSession.villageEntry()) {
       return !clientSession.villageASent();
     }
-    return clientSession.loadRound() == 0;
+    if (clientSession.loadRound() != 0) {
+      return false;
+    }
+    String runId = clientSession.dungeonRunId();
+    String entrySector = clientSession.entrySector();
+    return (runId != null && !runId.isBlank())
+        || (entrySector != null && !entrySector.isBlank());
   }
 
   private static boolean recordDungeonLoadIfNew(Session clientSession, int opcode) {

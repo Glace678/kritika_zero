@@ -732,5 +732,9 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
     }
   }
 
+  public static void clearStageLoadedMark(Session session) {
+    StageLoadRouter.clearLoadedMark(session);
+  }
+
   static record EntryRoute(String stage, String sector, boolean village) {}
 }
