@@ -135,6 +135,11 @@ final class GmDataOperations {
             + "account TEXT PRIMARY KEY, "
             + "role TEXT NOT NULL CHECK(role IN ('SUPER_ADMIN','GM_OPERATOR','VIEWER')), "
             + "granted_at INTEGER NOT NULL, granted_by TEXT NOT NULL)");
+    normalizeLegacyGmRoles(connection);
+    update(
+        connection,
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_p9_gm_roles_account_lower "
+            + "ON p9_gm_roles(LOWER(account))");
     update(
         connection,
         "CREATE TABLE IF NOT EXISTS p9_gm_mail_dispatches("
@@ -154,6 +159,48 @@ final class GmDataOperations {
             + "source_audit_id INTEGER NOT NULL, "
             + "rolled_back_at INTEGER NOT NULL, "
             + "rolled_back_by TEXT NOT NULL)");
+  }
+
+  private static void normalizeLegacyGmRoles(Connection connection) throws SQLException {
+    long dirtyCount =
+        scalar(
+            connection,
+            "SELECT COUNT(*) FROM ("
+                + "SELECT 1 FROM p9_gm_roles WHERE account <> LOWER(account) "
+                + "UNION ALL "
+                + "SELECT 1 FROM p9_gm_roles GROUP BY LOWER(account) HAVING COUNT(*) > 1)");
+    if (dirtyCount == 0L) {
+      return;
+    }
+    var allRows =
+        rows(
+            connection,
+            "SELECT LOWER(account) AS lower_account, account, role, granted_at, granted_by "
+                + "FROM p9_gm_roles "
+                + "ORDER BY LOWER(account) ASC, granted_at DESC, "
+                + "CASE role WHEN 'VIEWER' THEN 0 WHEN 'GM_OPERATOR' THEN 1 "
+                + "WHEN 'SUPER_ADMIN' THEN 2 ELSE 3 END ASC, rowid DESC");
+    Set<String> processed = new HashSet<>();
+    for (var row : allRows) {
+      String lowerAccount = String.valueOf(row.get("lower_account"));
+      if (!processed.add(lowerAccount)) {
+        continue;
+      }
+      update(
+          connection,
+          "DELETE FROM p9_gm_roles WHERE LOWER(account)=? AND account<>?",
+          lowerAccount,
+          lowerAccount);
+      update(
+          connection,
+          "INSERT INTO p9_gm_roles(account,role,granted_at,granted_by) VALUES(?,?,?,?) "
+              + "ON CONFLICT(account) DO UPDATE SET role=excluded.role,"
+              + "granted_at=excluded.granted_at,granted_by=excluded.granted_by",
+          lowerAccount,
+          String.valueOf(row.get("role")),
+          ((Number) row.get("granted_at")).longValue(),
+          String.valueOf(row.get("granted_by")));
+    }
   }
 
   private static final String RECENT_AUDIT_COLUMNS =
