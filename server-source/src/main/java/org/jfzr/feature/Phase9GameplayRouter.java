@@ -129,18 +129,28 @@ public final class Phase9GameplayRouter {
   static List<Packet> dispatchFrames(
       Phase9Endgame game, Packet inputPacket, ServerPhysicsWorld world, int actor, long nanos)
       throws Exception {
-    Packet reply = dispatch(game, inputPacket, world, actor, nanos);
-    if (reply == null) {
+    List<Packet> replies = dispatchAll(game, inputPacket, world, actor, nanos);
+    if (replies.isEmpty()) {
       return List.of();
     }
     int op = inputPacket.opcode();
-    if ((op == 0x4C03 || op == 0xFCA0) && isSuccessReply(reply)) {
-      return List.of(reply, Phase9Replies.plantAccountSync(game));
+    if ((op == 0x4C03 || op == 0xFCA0) && isSuccessReply(replies.getFirst())) {
+      var frames = new ArrayList<Packet>(replies.size() + 1);
+      frames.addAll(replies);
+      frames.add(Phase9Replies.plantAccountSync(game));
+      return List.copyOf(frames);
     }
-    return List.of(reply);
+    return replies;
   }
 
   public static Packet dispatch(
+      Phase9Endgame game, Packet inputPacket, ServerPhysicsWorld world, int actor, long nanos)
+      throws Exception {
+    List<Packet> replies = dispatchAll(game, inputPacket, world, actor, nanos);
+    return replies.isEmpty() ? null : replies.getFirst();
+  }
+
+  public static List<Packet> dispatchAll(
       Phase9Endgame game, Packet inputPacket, ServerPhysicsWorld world, int actor, long nanos)
       throws Exception {
     if (game == null || inputPacket == null) {
@@ -154,14 +164,14 @@ public final class Phase9GameplayRouter {
       } catch (IllegalArgumentException | ArithmeticException | P12WaveStateDao.BusinessRejectionException rejected) {
         Phase9Expansion.observe(game, inputPacket.opcode(), false);
         if (inputPacket.opcode() == 0xE6AA) {
-          return null;
+          return List.of();
         }
         // No response exists, including on a refused save.
         throw rejected;
       }
       boolean accepted = isSuccessReply(reply);
       Phase9Expansion.observe(game, inputPacket.opcode(), accepted);
-      return reply;
+      return reply == null ? List.of() : List.of(reply);
     }
     int status = 0, value = 0;
     var handler = new Phase9Expansion(game);
@@ -179,10 +189,7 @@ public final class Phase9GameplayRouter {
       }
     }
     Phase9Expansion.observe(game, inputPacket.opcode(), status == 0);
-    if (request.shape().response() == 0) {
-      return null;
-    }
-    return Phase9Replies.encode(
+    return Phase9Replies.encodeAll(
         game, request, actor, status, value, status == 0 ? handler.data : new Phase9ResponseData());
   }
 

@@ -86,6 +86,28 @@ final class Phase9Replies {
     }
   }
 
+  static List<Packet> encodeAll(
+      Phase9Endgame phase9Endgame,
+      Phase9Wire.Request request,
+      int actor,
+      int status,
+      int value,
+      Phase9ResponseData data)
+      throws Exception {
+    Phase9Endgame.require(request != null && request.shape() != null && data != null && status >= 0);
+    if (request.shape().opcode() == 0x54C1 && status == 0 && data.petSlots().size() > 1) {
+      var packets = new ArrayList<Packet>(data.petSlots().size());
+      for (Phase9ResponseData.Pet slotState : data.petSlots()) {
+        PacketWriter packetWriter = new PacketWriter();
+        explore(packetWriter, 0x54C1, 0, slotState);
+        Phase9Endgame.require(packetWriter.size() < 65520);
+        packets.add(new Packet(request.shape().response(), packetWriter.toByteArray()));
+      }
+      return List.copyOf(packets);
+    }
+    return List.of(encode(phase9Endgame, request, actor, status, value, data));
+  }
+
   static Packet encode(
       Phase9Endgame phase9Endgame,
       Phase9Wire.Request request,
