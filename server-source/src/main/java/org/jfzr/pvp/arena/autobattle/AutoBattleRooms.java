@@ -349,6 +349,9 @@ public final class AutoBattleRooms {
   private void leave(SocialBody body, boolean kick) throws SQLException {
     String requested = kick ? body.id() : null;
     body.done();
+    if (!kick && store.purgeDeletedOwnerForCharacter(actor.characterId())) {
+      return;
+    }
     RoomSql.Room room = store.current(actor);
     RoomSql.Seat member = room.member(actor);
     boolean locked = room.seats().size() == 2

@@ -114,6 +114,7 @@ final class RoomSql {
   }
 
   void requireFree(int character) throws SQLException {
+    purgeDeletedOwnerForCharacter(character);
     String sql = "SELECT count(*) FROM p14_auto_seat WHERE character_id=?";
     require(scalar(sql, character) == 0, "already seated");
   }
@@ -127,6 +128,7 @@ final class RoomSql {
 
   Room room(int number) throws SQLException {
     purgeDeletedGuests(number);
+    require(!purgeIfOwnerDeleted(number), "no live owner");
     String members = """
         SELECT s.character_id,s.account_id,ch.name,ch.level,s.state,s.seat FROM p14_auto_seat s
         JOIN game_character ch ON ch.id=s.character_id AND ch.account_id=s.account_id
@@ -150,6 +152,42 @@ final class RoomSql {
           WHERE ch.id=p14_auto_seat.character_id AND ch.delete_at IS NOT NULL)
         """;
     update(sql, roomId);
+  }
+
+  boolean purgeDeletedOwnerForCharacter(int characterId) throws SQLException {
+    List<Integer> rooms = read(
+        "SELECT room_id FROM p14_auto_seat WHERE character_id=?",
+        rows -> rows.getInt(1), characterId);
+    boolean purged = false;
+    for (int roomId : rooms) {
+      if (purgeIfOwnerDeleted(roomId)) {
+        purged = true;
+      }
+    }
+    return purged;
+  }
+
+  boolean purgeIfOwnerDeleted(int roomId) throws SQLException {
+    String checkSql = """
+        SELECT r.stage_id FROM p14_auto_room r
+        LEFT JOIN game_character ch ON ch.id=r.owner_id
+        WHERE r.id=? AND (ch.id IS NULL OR ch.delete_at IS NOT NULL)
+        """;
+    List<String> stages = read(checkSql, rows -> rows.getString(1), roomId);
+    if (stages.isEmpty()) {
+      return false;
+    }
+    String stageId = stages.getFirst();
+    String liveSeatsSql = """
+        SELECT s.character_id FROM p14_auto_seat s
+        JOIN game_character ch ON ch.id=s.character_id AND ch.account_id=s.account_id
+        WHERE s.room_id=? AND ch.delete_at IS NULL
+        """;
+    for (int liveCharacter : read(liveSeatsSql, rows -> rows.getInt(1), roomId)) {
+      project(liveCharacter, stageId, "LEFT");
+    }
+    update("DELETE FROM p14_auto_room WHERE id=?", roomId);
+    return true;
   }
 
   void enter(CommunityIdentity player, int number, boolean owner) throws SQLException {
