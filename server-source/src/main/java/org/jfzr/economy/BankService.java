@@ -12,6 +12,7 @@ import org.jfzr.data.Database;
 import org.jfzr.data.dao.InventoryCapacityDao;
 import org.jfzr.economy.BankItemTransfers.DepositSource;
 import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
+import org.jfzr.feature.BackpackSender;
 import org.jfzr.feature.FeatureDb;
 import static org.jfzr.economy.BankItemTransfers.creditBag;
 import static org.jfzr.economy.BankItemTransfers.debitBag;
@@ -64,14 +65,33 @@ public final class BankService {
       FeatureDb.InvRow bagBefore,
       FeatureDb.InvRow bagAfter,
       BankItem bankBefore,
-      BankItem bankAfter) {}
+      BankItem bankAfter,
+      byte[] bagDefinition) {
+    public DepositResult(
+        FeatureDb.InvRow bagBefore,
+        FeatureDb.InvRow bagAfter,
+        BankItem bankBefore,
+        BankItem bankAfter) {
+      this(bagBefore, bagAfter, bankBefore, bankAfter, null);
+    }
+  }
 
   public record WithdrawResult(
       BankItem bankBefore,
       BankItem bankAfter,
       FeatureDb.InvRow bagAfter,
       int bagTab,
-      int bagSlot) {}
+      int bagSlot,
+      byte[] bagDefinition) {
+    public WithdrawResult(
+        BankItem bankBefore,
+        BankItem bankAfter,
+        FeatureDb.InvRow bagAfter,
+        int bagTab,
+        int bagSlot) {
+      this(bankBefore, bankAfter, bagAfter, bagTab, bagSlot, null);
+    }
+  }
 
   public record MoveResult(
       BankItem fromBefore, BankItem fromAfter, BankItem toBefore, BankItem toAfter) {}
@@ -169,6 +189,31 @@ public final class BankService {
       int toPage,
       int toSlot)
       throws Exception {
+    return putItem(characterId, fromTab, fromSlot, count, toCategory, toPage, toSlot, false);
+  }
+
+  public DepositResult putItemForSync(
+      long characterId,
+      int fromTab,
+      int fromSlot,
+      int count,
+      int toCategory,
+      int toPage,
+      int toSlot)
+      throws Exception {
+    return putItem(characterId, fromTab, fromSlot, count, toCategory, toPage, toSlot, true);
+  }
+
+  private DepositResult putItem(
+      long characterId,
+      int fromTab,
+      int fromSlot,
+      int count,
+      int toCategory,
+      int toPage,
+      int toSlot,
+      boolean buildBagDefinition)
+      throws Exception {
     if (fromTab < 0
         || fromSlot < 0
         || count <= 0
@@ -208,7 +253,11 @@ public final class BankService {
                   existing,
                   deposit);
           FeatureDb.InvRow bagAfter = debitBag(connection, characterId, count, bagBefore);
-          return new DepositResult(bagBefore, bagAfter, existing, afterBank);
+          byte[] bagDefinition =
+              buildBagDefinition && bagAfter != null
+                  ? BackpackSender.buildCommittedDefinition(connection, bagAfter)
+                  : null;
+          return new DepositResult(bagBefore, bagAfter, existing, afterBank, bagDefinition);
         });
   }
 
@@ -220,6 +269,31 @@ public final class BankService {
       int count,
       int toTab,
       int toSlot)
+      throws Exception {
+    return takeItem(characterId, fromCategory, fromPage, fromSlot, count, toTab, toSlot, false);
+  }
+
+  public WithdrawResult takeItemForSync(
+      long characterId,
+      int fromCategory,
+      int fromPage,
+      int fromSlot,
+      int count,
+      int toTab,
+      int toSlot)
+      throws Exception {
+    return takeItem(characterId, fromCategory, fromPage, fromSlot, count, toTab, toSlot, true);
+  }
+
+  private WithdrawResult takeItem(
+      long characterId,
+      int fromCategory,
+      int fromPage,
+      int fromSlot,
+      int count,
+      int toTab,
+      int toSlot,
+      boolean buildBagDefinition)
       throws Exception {
     if (fromPage < 0
         || fromSlot < 0
@@ -262,7 +336,11 @@ public final class BankService {
                 1);
             bankAfter = findSlot(connection, owner, fromCategory, fromPage, fromSlot);
           }
-          return new WithdrawResult(src, bankAfter, bagAfter, toTab, toSlot);
+          byte[] bagDefinition =
+              buildBagDefinition && bagAfter != null
+                  ? BackpackSender.buildCommittedDefinition(connection, bagAfter)
+                  : null;
+          return new WithdrawResult(src, bankAfter, bagAfter, toTab, toSlot, bagDefinition);
         });
   }
 

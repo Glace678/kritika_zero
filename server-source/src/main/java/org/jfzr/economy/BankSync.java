@@ -93,6 +93,13 @@ public final class BankSync {
           owner,
           failure);
       sendError(ctx, clientSession, op);
+    } catch (IllegalStateException failure) {
+      log.error(
+          "Local bank state operation failed: opcode=0x{}, characterId={}",
+          Integer.toHexString(op),
+          owner,
+          failure);
+      sendError(ctx, clientSession, op);
     } catch (Exception failure) {
       throw new IllegalStateException("Local bank operation failed", failure);
     }
@@ -160,7 +167,7 @@ public final class BankSync {
       throw new IllegalArgumentException("Invalid IsTransportToAcBank flag");
     }
 
-    var res = bank.putItem(owner, fromTab, fromSlot, count, toCat, toPage, toSlot);
+    var res = bank.putItemForSync(owner, fromTab, fromSlot, count, toCat, toPage, toSlot);
     if (EconomySession.same(clientSession, owner)) {
       ctx.sendPacket(
           clientSession,
@@ -168,7 +175,7 @@ public final class BankSync {
               60812,
               res.bagAfter() == null
                   ? BackpackSender.buildEmpty(fromTab, fromSlot)
-                  : BackpackSender.buildDefinition(res.bagAfter(), res.bagAfter().count())));
+                  : res.bagDefinition()));
       ctx.sendPacket(
           clientSession,
           setBankItem(toCat, toPage, toSlot, res.bankBefore(), res.bankAfter(), "INPUT_ITEM"));
@@ -185,12 +192,9 @@ public final class BankSync {
         fromSlot = (int) packetReader3.u32(),
         count = (int) packetReader3.u32();
     int toTab = (int) packetReader3.u32(), toSlot = (int) packetReader3.u32();
-    var res = bank.takeItem(owner, fromCat, fromPage, fromSlot, count, toTab, toSlot);
+    var res = bank.takeItemForSync(owner, fromCat, fromPage, fromSlot, count, toTab, toSlot);
     if (EconomySession.same(clientSession, owner)) {
-      ctx.sendPacket(
-          clientSession,
-          new Packet(
-              60812, BackpackSender.buildDefinition(res.bagAfter(), res.bagAfter().count())));
+      ctx.sendPacket(clientSession, new Packet(60812, res.bagDefinition()));
       ctx.sendPacket(
           clientSession,
           setBankItem(
