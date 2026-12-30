@@ -27,6 +27,7 @@ public final class CashProductCodec {
   public static final int TAG_ITEM_INDEX = hash16("item_");
   public static final int TAG_APPLE_DATETIME = hash16("Apple::DateTime");
   public static final long SALE_PERIOD_NONE = 271389657600000000L;
+  public static final int MAX_PRODUCT_LIST_SIZE = 4096;
 
   private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(CashProductCodec.class);
   private static final DateTimeFormatter SALE_TIME = DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm:ss")
@@ -61,7 +62,9 @@ public final class CashProductCodec {
     number += 4;
     element.category = i32r(payload, number);
     number += 4;
+    element.packageCount = i32r(payload, number + 4);
     number += 8;
+    element.relationCount = i32r(payload, number + 4);
     number += 8;
     element.expireProduct = i32r(payload, number);
     number += 4;
@@ -102,6 +105,7 @@ public final class CashProductCodec {
     number = str(payload, number, localDecodeKey -> element.limitWeek = localDecodeKey);
     number = str(payload, number, decodeKey2 -> element.limitTime = decodeKey2);
     element.buyableVip = payload[number++] != 0;
+    validateElement(element);
     if (numbers != null) {
       numbers[0] = number - decodeIndex;
     }
@@ -125,6 +129,7 @@ public final class CashProductCodec {
 
   public static void writeElement(
       ByteArrayOutputStream payloadStream, CashProductCodec.Element element) {
+    validateElement(element);
     u16(payloadStream, 39297);
     i32(payloadStream, (int) element.oidProduct);
     wstr(payloadStream, element.productId);
@@ -171,14 +176,60 @@ public final class CashProductCodec {
 
   public static void writeProductList(
       ByteArrayOutputStream payloadStream, List<CashProductCodec.Element> elementList) {
+    int size = elementList == null ? 0 : elementList.size();
+    if (size > MAX_PRODUCT_LIST_SIZE) {
+      throw new IllegalArgumentException(
+          "elementList size out of range [0, " + MAX_PRODUCT_LIST_SIZE + "]: " + size);
+    }
+    if (elementList != null) {
+      for (int index = 0; index < size; index++) {
+        validateElement(elementList.get(index));
+      }
+    }
     u16(payloadStream, 7344);
     u16(payloadStream, 14652);
-    i32(payloadStream, elementList == null ? 0 : elementList.size());
+    i32(payloadStream, size);
     if (elementList != null) {
-      for (int index = 0; index < elementList.size(); index++) {
+      for (int index = 0; index < size; index++) {
         u16(payloadStream, hash16("item_" + index));
-        writeElement(payloadStream, (CashProductCodec.Element) elementList.get(index));
+        writeElement(payloadStream, elementList.get(index));
       }
+    }
+  }
+
+  private static void validateElement(CashProductCodec.Element element) {
+    if (element == null) {
+      throw new IllegalArgumentException("element must not be null");
+    }
+    if (element.oidProduct < 0L || element.oidProduct > 0xFFFFFFFFL) {
+      throw new IllegalArgumentException(
+          "oidProduct out of u32 range [0, 4294967295]: " + element.oidProduct);
+    }
+    if (element.count < 1) {
+      throw new IllegalArgumentException("count must be >= 1: " + element.count);
+    }
+    requireNonNegative("price", element.price);
+    if (element.discountPrice < 0 || element.discountPrice > element.price) {
+      throw new IllegalArgumentException(
+          "discountPrice out of range [0, " + element.price + "]: " + element.discountPrice);
+    }
+    requireNonNegative("expireProduct", element.expireProduct);
+    requireNonNegative("kpointLimit", element.kpointLimit);
+    requireNonNegative("accountMaxQuantity", element.accountMaxQuantity);
+    requireNonNegative("purchaseInterval", element.purchaseInterval);
+    requireNonNegative("limitProductCount", element.limitProductCount);
+    requireNonNegative("soldCount", element.soldCount);
+    if (element.packageCount != 0) {
+      throw new IllegalArgumentException("packageCount must be 0: " + element.packageCount);
+    }
+    if (element.relationCount != 0) {
+      throw new IllegalArgumentException("relationCount must be 0: " + element.relationCount);
+    }
+  }
+
+  private static void requireNonNegative(String fieldName, int value) {
+    if (value < 0) {
+      throw new IllegalArgumentException(fieldName + " must be >= 0: " + value);
     }
   }
 
