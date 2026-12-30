@@ -87,19 +87,12 @@ public final class FriendLedger {
         LIMIT 1
         """;
     require(!exists(sql, accountId, characterId, characterId), "recipient disabled friend applications");
-    requireNotBlocked(accountId, characterId);
+    requireNotMutuallyBlocked(accountId);
   }
 
-  void requireNotBlocked(long targetAccountId, int targetCharacterId) throws SQLException {
-    require(!isBlocked(targetAccountId, targetCharacterId, actor.accountId(), 0), "blocked by recipient");
-  }
-
-  void requireNotMutuallyBlocked(String kind, long targetAccountId, int targetCharacterId)
-      throws SQLException {
-    requireNotBlocked(targetAccountId, targetCharacterId);
-    int actorScope = BEST.equals(kind) ? 0 : actor.characterId();
-    require(!isBlocked(actor.accountId(), actorScope, targetAccountId, targetCharacterId),
-        "recipient is blocked");
+  void requireNotMutuallyBlocked(long targetAccountId) throws SQLException {
+    require(!isBlockedBetweenAccounts(connection, actor.accountId(), targetAccountId),
+        "blocked between accounts");
   }
 
   public static boolean isAccountBlockedBy(
@@ -111,13 +104,6 @@ public final class FriendLedger {
       Connection connection, long accountA, long accountB) throws SQLException {
     return isAccountBlockedBy(connection, accountA, accountB)
         || isAccountBlockedBy(connection, accountB, accountA);
-  }
-
-  private boolean isBlocked(
-      long blockerAccountId, int blockerCharacterId, long blockedAccountId, int blockedCharacterId)
-      throws SQLException {
-    return isBlocked(
-        connection, blockerAccountId, blockerCharacterId, blockedAccountId, blockedCharacterId);
   }
 
   private static boolean isBlocked(
@@ -347,14 +333,14 @@ public final class FriendLedger {
     return executeUpdate(sql, targetLogin, accountId);
   }
 
-  void breakPendingMentorApplications(long targetAccountId) throws SQLException {
+  void breakMentorBindings(long targetAccountId) throws SQLException {
     if (!exists("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='p12_mentor_binding' LIMIT 1")) {
       return;
     }
     String sql = """
         UPDATE p12_mentor_binding
         SET status='BROKEN', updated_at=?
-        WHERE status='PENDING'
+        WHERE status IN ('PENDING','ACTIVE','BREAK_PENDING')
           AND (
             (mentor_id IN (SELECT id FROM game_character WHERE account_id=?)
               AND apprentice_id IN (SELECT id FROM game_character WHERE account_id=?))
@@ -405,7 +391,7 @@ public final class FriendLedger {
   }
 
   private int reciprocal(String kind, String target, long account, int targetCharacter) throws SQLException {
-    requireNotMutuallyBlocked(kind, account, targetCharacter);
+    requireNotMutuallyBlocked(account);
     if (BEST.equals(kind)) {
       return reciprocalBest(target, account);
     }
