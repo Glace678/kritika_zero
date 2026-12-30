@@ -486,29 +486,32 @@ public final class AltSquadCompanionService {
         || !Double.isFinite(petX) || !Double.isFinite(petY)) {
       throw new IllegalArgumentException("Invalid magnet loot parameters");
     }
-    double radiusSq = magnetRadius * magnetRadius;
-    List<Long> picked = new ArrayList<>();
-    int total = 0;
+    Set<Long> picked = new LinkedHashSet<>();
+    long total = 0L;
     for (LootDrop d : drops) {
-      if (d == null || !Double.isFinite(d.x()) || !Double.isFinite(d.y())) {
+      if (d == null || d.dropId() <= 0L || d.itemCount() <= 0
+          || !Double.isFinite(d.x()) || !Double.isFinite(d.y())) {
         continue;
       }
-      double dx = d.x() - petX;
-      double dy = d.y() - petY;
-      if (dx * dx + dy * dy <= radiusSq && d.itemCount() > 0) {
-        picked.add(d.dropId());
-        total += d.itemCount();
+      if (Math.hypot(d.x() - petX, d.y() - petY) <= magnetRadius && picked.add(d.dropId())) {
+        total = Math.min((long) Integer.MAX_VALUE, total + d.itemCount());
       }
     }
-    return new MagnetResult(List.copyOf(picked), total);
+    return new MagnetResult(List.copyOf(picked), (int) total);
   }
 
   /**
    * Computes mount banking lean angle theta = atan(v^2 * kappa / g), clamped to [-38, +38] deg.
    */
   public double computeMountLeanRadians(double speedMps, double curvatureInvM, double gravityMps2) {
-    double g = gravityMps2 > 0.1 ? gravityMps2 : 9.80665;
+    if (!Double.isFinite(speedMps) || !Double.isFinite(curvatureInvM)) {
+      return 0.0;
+    }
+    double g = Double.isFinite(gravityMps2) && gravityMps2 > 0.1 ? gravityMps2 : 9.80665;
     double raw = Math.atan((speedMps * speedMps * curvatureInvM) / g);
+    if (!Double.isFinite(raw)) {
+      return 0.0;
+    }
     double maxRad = Math.toRadians(38.0);
     return Math.max(-maxRad, Math.min(maxRad, raw));
   }
