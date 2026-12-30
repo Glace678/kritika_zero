@@ -18,6 +18,10 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
@@ -354,6 +358,14 @@ public final class LoopG11BettingClosureRegression {
     }
   }
 
+  private static void seedBettingPoolFunding(Database db, int roundId, long amount) throws Exception {
+    try (Connection conn = db.open()) {
+      var ledger = new UnifiedGameLedgerRepository(
+          conn, P12EconomyService.OP_BETTING_REQUEST, "test:fund:" + roundId);
+      ledger.transfer("test:seed:" + roundId, "betting:round:" + roundId, "GOLD", 0L, amount, 0L, amount);
+    }
+  }
+
   private static void verifyFullWalletMailFallbackAndPendingGuard(Database db, P12WaveStateDao dao) throws Exception {
     Session alice = makeSession(101, 1L, "Alice");
     Session bob = makeSession(102, 2L, "Bob");
@@ -442,6 +454,7 @@ public final class LoopG11BettingClosureRegression {
     long aliceStake = 1_000_000_000L;
     exec(db, "INSERT INTO p12_betting_ticket(character_id,round_id,option_id,stake,status,updated_at)"
         + " VALUES(101, 111, 1, " + aliceStake + ", 'PLACED', 1)");
+    seedBettingPoolFunding(db, 111, chunk * 10L + aliceStake);
     P12EconomyService.settleBettingRound(dao, 111, 1, "BigIntFullWallet");
     long totalPool = chunk * 10L + aliceStake;
     long expectedPayout = BigInteger.valueOf(aliceStake)
@@ -464,6 +477,7 @@ public final class LoopG11BettingClosureRegression {
         + " VALUES(103, 112, 1, 1500000000, 'PLACED', 1)");
     exec(db, "INSERT INTO p12_betting_ticket(character_id,round_id,option_id,stake,status,updated_at)"
         + " VALUES(103, 112, 1, 1500000000, 'PLACED', 1)");
+    seedBettingPoolFunding(db, 112, 3_000_000_000L);
     P12EconomyService.settleBettingRound(dao, 112, 1, "MultiTicketChunked");
     Map<String, Object> chunkedReward = dispatch(db, carol, P12EconomyService.OP_BETTING_REWARD, new byte[0]);
     check(Boolean.TRUE.equals(chunkedReward.get("IsSucceeded")),
@@ -472,6 +486,111 @@ public final class LoopG11BettingClosureRegression {
         "Carol tickets cleared after chunked payout delivery");
     check(queryLong(db, "SELECT COALESCE(SUM(gold), 0) FROM track2_mail WHERE owner = 103") == 3_000_000_000L,
         "chunked payout mails sum to exact 3000000000");
+    verifyJournalBalanced(db);
+  }
+
+  private static boolean openRejected(P12WaveStateDao dao, int roundId, long closeAt, int feeBps) {
+    try {
+      P12EconomyService.openBettingRound(dao, roundId, closeAt, feeBps);
+      return false;
+    } catch (BusinessRejectionException expected) {
+      return true;
+    }
+  }
+
+  private static void verifyProbe4ReopenBlockedAndPoolConserved(Database db, P12WaveStateDao dao) throws Exception {
+    Session alice = makeSession(101, 1L, "Alice");
+    Session bob = makeSession(102, 2L, "Bob");
+    Session carol = makeSession(103, 3L, "Carol");
+    long aliceBefore = goldOf(db, 101);
+    long bobBefore = goldOf(db, 102);
+    long carolBefore = goldOf(db, 103);
+
+    // 1. 已开盘/已封盘/已结算轮次均禁止 openBettingRound 覆盖重开
+    P12EconomyService.openBettingRound(dao, 201, System.currentTimeMillis() + 60_000L, 500);
+    check(openRejected(dao, 201, System.currentTimeMillis() + 60_000L, 500), "已 OPEN 轮次禁止重复开盘覆盖");
+    check(resultCode(dispatch(db, alice, P12EconomyService.OP_BETTING_REQUEST,
+        new PacketWriter().u32(1).u32(1000).toByteArray())) == 0, "Alice 首轮下注 1000");
+    check(resultCode(dispatch(db, bob, P12EconomyService.OP_BETTING_REQUEST,
+        new PacketWriter().u32(2).u32(1000).toByteArray())) == 0, "Bob 首轮下注 1000");
+    P12EconomyService.closeBettingRound(dao, 201);
+    check(openRejected(dao, 201, System.currentTimeMillis() + 60_000L, 500), "已 CLOSED 轮次禁止重开覆盖");
+    P12EconomyService.settleBettingRound(dao, 201, 1, "Probe4Champ");
+    check(Boolean.TRUE.equals(dispatch(db, alice, P12EconomyService.OP_BETTING_REWARD, new byte[0])
+        .get("IsSucceeded")), "Alice 领取首轮奖金 1900");
+    check(goldOf(db, 101) == aliceBefore - 1000L + 1900L, "Alice 实得 1900");
+
+    // 复现 PROBE4：尝试重开已结算轮次 201 必须抛出 BusinessRejectionException，且后续下注被拒
+    check(openRejected(dao, 201, System.currentTimeMillis() + 60_000L, 500), "已 SETTLED 轮次禁止重开覆盖");
+    check(resultCode(dispatch(db, carol, P12EconomyService.OP_BETTING_REQUEST,
+        new PacketWriter().u32(1).u32(1000).toByteArray())) == 1, "已结算轮次保持终态并拒绝追加下注");
+    check(goldOf(db, 103) == carolBefore, "被拒下注不扣 Carol 金币");
+    check(queryLong(db, "SELECT settled_total_pool FROM p12_betting_round WHERE round_id = 201") == 2000L,
+        "已结算轮次奖池快照未被篡改");
+    long totalStaked = (aliceBefore - goldOf(db, 101) + 1900L) + (bobBefore - goldOf(db, 102));
+    check(totalStaked == 2000L && 1900L <= totalStaked, "实付派彩严守不超奖池实收金额");
+    verifyJournalBalanced(db);
+  }
+
+  private static void verifyConcurrentOpenAndSettledTicketExclusion(Database db, P12WaveStateDao dao) throws Exception {
+    // 2. 多线程并发 openBettingRound 同一轮次仅允许一次成功
+    var start = new CountDownLatch(1);
+    var okCount = new AtomicInteger();
+    var rejectCount = new AtomicInteger();
+    try (var pool = Executors.newFixedThreadPool(4)) {
+      List<Future<?>> futures = new ArrayList<>();
+      for (int i = 0; i < 4; i++) {
+        futures.add(pool.submit(() -> {
+          start.await();
+          try {
+            P12EconomyService.openBettingRound(dao, 202, System.currentTimeMillis() + 60_000L, 500);
+            okCount.incrementAndGet();
+          } catch (BusinessRejectionException rejected) {
+            rejectCount.incrementAndGet();
+          }
+          return null;
+        }));
+      }
+      start.countDown();
+      for (Future<?> f : futures) {
+        f.get();
+      }
+    }
+    check(okCount.get() == 1 && rejectCount.get() == 3, "并发 openBettingRound 仅允许一次成功");
+
+    // 3. 历史终态票据（CLAIMED/LOST/REFUNDED）绝不参与 settleBettingRound 奖池聚合
+    Session carol = makeSession(103, 3L, "Carol");
+    long carolBefore = goldOf(db, 103);
+    exec(db, "INSERT INTO p12_betting_ticket(character_id,round_id,option_id,stake,status,updated_at) VALUES"
+        + "(101,202,1,1000,'CLAIMED',1),(102,202,2,1000,'LOST',1),(102,202,2,500,'REFUNDED',1)");
+    check(resultCode(dispatch(db, carol, P12EconomyService.OP_BETTING_REQUEST,
+        new PacketWriter().u32(1).u32(1000).toByteArray())) == 0, "Carol 在 202 轮下注 1000");
+    P12EconomyService.settleBettingRound(dao, 202, 1, "OnlyPlaced");
+    check(queryLong(db, "SELECT settled_total_pool FROM p12_betting_round WHERE round_id = 202") == 1000L
+        && queryLong(db, "SELECT settled_win_pool FROM p12_betting_round WHERE round_id = 202") == 1000L,
+        "settleBettingRound 仅聚合 PLACED 票据，排除历史终态票据");
+    check(Boolean.TRUE.equals(dispatch(db, carol, P12EconomyService.OP_BETTING_REWARD, new byte[0])
+        .get("IsSucceeded")), "Carol 仅按本轮 1000 奖池领取 950");
+    check(goldOf(db, 103) == carolBefore - 1000L + 950L, "Carol 派彩 950 未包含历史终态票据");
+    verifyJournalBalanced(db);
+  }
+
+  private static void verifyPoolOverdraftHardRejectRollback(Database db, P12WaveStateDao dao) throws Exception {
+    // 4. 奖池余额不足（poolBalance < payout）必须硬拒绝并完整回滚事务，禁止静默归零
+    Session alice = makeSession(101, 1L, "Alice");
+    long aliceBefore = goldOf(db, 101);
+    P12EconomyService.openBettingRound(dao, 203, System.currentTimeMillis() + 60_000L, 0);
+    exec(db, "INSERT INTO p12_betting_ticket(character_id,round_id,option_id,stake,status,updated_at)"
+        + " VALUES(101,203,1,1000,'PLACED',1)");
+    P12EconomyService.settleBettingRound(dao, 203, 1, "UnfundedPool");
+    long journalBefore = queryLong(db, "SELECT COUNT(*) FROM economy_double_entry_journal");
+    check(Boolean.FALSE.equals(dispatch(db, alice, P12EconomyService.OP_BETTING_REWARD, new byte[0])
+        .get("IsSucceeded")), "奖池余额不足时领奖必须被拒绝");
+    check(goldOf(db, 101) == aliceBefore, "奖池透支拒绝后角色钱包必须回滚不变");
+    check(queryLong(db, "SELECT COUNT(*) FROM p12_betting_ticket WHERE round_id = 203 AND status = 'PLACED'") == 1L,
+        "奖池透支拒绝后票据状态必须回滚为 PLACED");
+    check(queryLong(db, "SELECT COUNT(*) FROM economy_double_entry_journal") == journalBefore,
+        "奖池透支拒绝后复式账本不得写入截断分录");
     verifyJournalBalanced(db);
   }
 
@@ -638,6 +757,7 @@ public final class LoopG11BettingClosureRegression {
     P12EconomyService.openBettingRound(dao, 108, System.currentTimeMillis() + 60_000L, 0);
     exec(db, "INSERT INTO p12_betting_ticket(character_id,round_id,option_id,stake,status,updated_at)"
         + " VALUES(103, 108, 2, 3000000000, 'PLACED', 1),(102, 108, 1, 1000, 'PLACED', 1)");
+    seedBettingPoolFunding(db, 108, 3_000_001_000L);
     P12EconomyService.settleBettingRound(dao, 108, 1, "MegaChamp");
     long bobBeforeMega = goldOf(db, 102);
     check(Boolean.TRUE.equals(dispatch(db, bob, P12EconomyService.OP_BETTING_REWARD, new byte[0])
@@ -703,6 +823,9 @@ public final class LoopG11BettingClosureRegression {
         verifyFullWalletMailFallbackAndBigIntegerPayout(db, dao);
         verifyFullWalletMailFallbackAndPendingGuard(db, dao);
         verifyBigIntegerFullWalletAndCeilingBoundary(db, dao);
+        verifyProbe4ReopenBlockedAndPoolConserved(db, dao);
+        verifyConcurrentOpenAndSettledTicketExclusion(db, dao);
+        verifyPoolOverdraftHardRejectRollback(db, dao);
         verifyRoundImmutabilityAndSoftDeleteGuard(db, dao);
       } finally {
         P12WaveRouter.shutdownBatchEngine(db);

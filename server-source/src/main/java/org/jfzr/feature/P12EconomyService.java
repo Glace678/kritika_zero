@@ -119,7 +119,9 @@ public final class P12EconomyService {
 
   private record LuckyConfig(int roundId, long minNumber, long maxNumber, long drawCostGold, long fixCostGold) {}
 
-  private record BettingRound(int roundId, String state, int winningOption, String winPlayer, int feeBps, long closeAt) {}
+  private record BettingRound(
+      int roundId, String state, int winningOption, String winPlayer, int feeBps, long closeAt,
+      long settledTotalPool, long settledWinPool) {}
 
   private record BettingCaseStat(int optionId, int ticketCount, long totalStake, int bettorCount) {}
 
@@ -240,7 +242,18 @@ public final class P12EconomyService {
         st.execute("CREATE TABLE IF NOT EXISTS p12_betting_round ("
             + "round_id INTEGER PRIMARY KEY, state TEXT NOT NULL, winning_option INTEGER NOT NULL DEFAULT -1,"
             + " win_player_name TEXT NOT NULL DEFAULT '', fee_bps INTEGER NOT NULL DEFAULT 0,"
-            + " close_at INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL)");
+            + " close_at INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL,"
+            + " settled_total_pool INTEGER NOT NULL DEFAULT -1, settled_win_pool INTEGER NOT NULL DEFAULT -1)");
+      }
+      if (!hasColumn(connection, "p12_betting_round", "settled_total_pool")) {
+        try (Statement st = connection.createStatement()) {
+          st.execute("ALTER TABLE p12_betting_round ADD COLUMN settled_total_pool INTEGER NOT NULL DEFAULT -1");
+        }
+      }
+      if (!hasColumn(connection, "p12_betting_round", "settled_win_pool")) {
+        try (Statement st = connection.createStatement()) {
+          st.execute("ALTER TABLE p12_betting_round ADD COLUMN settled_win_pool INTEGER NOT NULL DEFAULT -1");
+        }
       }
       return null;
     });
@@ -264,13 +277,18 @@ public final class P12EconomyService {
         throw new BusinessRejectionException("Betting round already has historical tickets: " + roundId);
       }
       try (PreparedStatement ps = conn.prepareStatement(
-          "INSERT INTO p12_betting_round(round_id,state,winning_option,win_player_name,fee_bps,close_at,updated_at)"
+          "INSERT OR IGNORE INTO p12_betting_round(round_id,state,winning_option,win_player_name,fee_bps,close_at,updated_at)"
               + " VALUES(?, 'OPEN', -1, '', ?, ?, ?)")) {
         ps.setInt(1, roundId);
         ps.setInt(2, safeFee);
         ps.setLong(3, Math.max(0L, closeAtMillis));
         ps.setLong(4, now);
-        ps.executeUpdate();
+        if (ps.executeUpdate() != 1) {
+          BettingRound conflict = loadBettingRoundById(conn, roundId);
+          String state = conflict == null ? "UNKNOWN" : conflict.state();
+          throw new BusinessRejectionException(
+              "Betting round already exists and cannot be reopened: roundId=" + roundId + ", state=" + state);
+        }
       }
       return null;
     });
@@ -305,13 +323,17 @@ public final class P12EconomyService {
   public static void settleBettingRound(P12WaveStateDao stateDao, int roundId, int winningOption, String winPlayer) {
     ensureBettingSchema(stateDao);
     stateDao.runAtomic(true, conn -> {
+      long[] pools = readPendingRoundPools(conn, roundId, winningOption);
       try (PreparedStatement ps = conn.prepareStatement(
-          "UPDATE p12_betting_round SET state = 'SETTLED', winning_option = ?, win_player_name = ?, updated_at = ?"
+          "UPDATE p12_betting_round SET state = 'SETTLED', winning_option = ?, win_player_name = ?,"
+              + " settled_total_pool = ?, settled_win_pool = ?, updated_at = ?"
               + " WHERE round_id = ? AND state IN ('OPEN','CLOSED')")) {
         ps.setInt(1, winningOption);
         ps.setString(2, winPlayer == null ? "" : winPlayer);
-        ps.setLong(3, System.currentTimeMillis());
-        ps.setInt(4, roundId);
+        ps.setLong(3, pools[0]);
+        ps.setLong(4, pools[1]);
+        ps.setLong(5, System.currentTimeMillis());
+        ps.setInt(6, roundId);
         ps.executeUpdate();
       }
       return null;
@@ -400,7 +422,7 @@ public final class P12EconomyService {
     int myTickets = (int) charTotals[0];
     boolean settled = "SETTLED".equals(round.state());
     long[] pools = settled && round.winningOption() >= 0
-        ? readRoundPools(conn, roundId, round.winningOption())
+        ? resolveSettledRoundPools(conn, round)
         : new long[] {totalPool, 0L};
     long distributable = computeDistributablePool(pools[0], round.feeBps());
     long winPool = pools[1];
@@ -691,6 +713,9 @@ public final class P12EconomyService {
   }
 
   private static long queryBettingPoolBalance(Connection conn, String poolAccount) throws SQLException {
+    if (!TradeModels.tableExists(conn, "economy_double_entry_journal")) {
+      return 0L;
+    }
     String sql = "SELECT COALESCE(SUM(CASE WHEN sink_account = ? AND side = 1 THEN delta_amount"
         + " WHEN source_account = ? AND side = -1 THEN delta_amount ELSE 0 END), 0)"
         + " FROM economy_double_entry_journal";
@@ -738,7 +763,7 @@ public final class P12EconomyService {
         if (round == null || !"SETTLED".equals(round.state())) {
           return 0L;
         }
-        long[] pools = readRoundPools(conn, roundId, round.winningOption());
+        long[] pools = resolveSettledRoundPools(conn, round);
         long totalPool = pools[0];
         long distributable = computeDistributablePool(totalPool, round.feeBps());
         long winningPool = pools[1];
@@ -757,6 +782,12 @@ public final class P12EconomyService {
   private static void disburseBettingPayoutInTx(
       Connection conn, int roundId, int characterId, long payout) throws SQLException {
     String poolAccount = bettingPoolAccount(roundId);
+    long poolBalance = queryBettingPoolBalance(conn, poolAccount);
+    if (poolBalance < payout) {
+      throw new BusinessRejectionException(
+          "Betting pool balance insufficient: roundId=" + roundId
+              + ", poolBalance=" + poolBalance + ", payout=" + payout);
+    }
     var ledger = new UnifiedGameLedgerRepository(
         conn, OP_BETTING_REWARD, "bet:payout:" + roundId + ":" + characterId);
     long currentGold = StockLedgerRows.readCharacterWallet(conn, characterId)[0];
@@ -765,12 +796,11 @@ public final class P12EconomyService {
       if (UnifiedGameLedgerRepository.enabled() && StockIdentity.hasIdentityColumns(conn)) {
         StockIdentity.assertWallet(conn, characterId, after[0], after[1]);
       }
-      long poolAfter = Math.max(0L, queryBettingPoolBalance(conn, poolAccount) - payout);
+      long poolAfter = poolBalance - payout;
       ledger.transfer(
           poolAccount, UnifiedGameLedgerRepository.player(characterId), "GOLD", 0L, payout, poolAfter, after[0]);
       return;
     }
-    long poolBalance = queryBettingPoolBalance(conn, poolAccount);
     long remaining = payout;
     int partIndex = 0;
     while (remaining > 0L) {
@@ -778,7 +808,7 @@ public final class P12EconomyService {
       partIndex++;
       String sourceKey = "betting:payout:" + roundId + ":" + characterId + ":" + partIndex;
       long mailId = deliverBettingPayoutMailInTx(conn, characterId, sourceKey, chunk);
-      poolBalance = Math.max(0L, poolBalance - chunk);
+      poolBalance -= chunk;
       ledger.transfer(
           poolAccount, "escrow:mail:" + characterId + ":" + mailId, "GOLD", 0L, chunk, poolBalance, chunk);
       remaining -= chunk;
@@ -905,31 +935,40 @@ public final class P12EconomyService {
       return null;
     }
     try (PreparedStatement ps = conn.prepareStatement(
-        "SELECT round_id, state, winning_option, win_player_name, fee_bps, close_at"
+        "SELECT round_id, state, winning_option, win_player_name, fee_bps, close_at,"
+            + " settled_total_pool, settled_win_pool"
             + " FROM p12_betting_round ORDER BY round_id DESC LIMIT 1");
         ResultSet rs = ps.executeQuery()) {
       return rs.next()
-          ? new BettingRound(rs.getInt(1), rs.getString(2), rs.getInt(3), rs.getString(4), rs.getInt(5), rs.getLong(6))
+          ? new BettingRound(
+              rs.getInt(1), rs.getString(2), rs.getInt(3), rs.getString(4), rs.getInt(5), rs.getLong(6),
+              rs.getLong(7), rs.getLong(8))
           : null;
     }
   }
 
   private static BettingRound loadBettingRoundById(Connection conn, int roundId) throws SQLException {
     try (PreparedStatement ps = conn.prepareStatement(
-        "SELECT round_id, state, winning_option, win_player_name, fee_bps, close_at"
+        "SELECT round_id, state, winning_option, win_player_name, fee_bps, close_at,"
+            + " settled_total_pool, settled_win_pool"
             + " FROM p12_betting_round WHERE round_id = ?")) {
       ps.setInt(1, roundId);
       try (ResultSet rs = ps.executeQuery()) {
         return rs.next()
-            ? new BettingRound(rs.getInt(1), rs.getString(2), rs.getInt(3), rs.getString(4), rs.getInt(5), rs.getLong(6))
+            ? new BettingRound(
+                rs.getInt(1), rs.getString(2), rs.getInt(3), rs.getString(4), rs.getInt(5), rs.getLong(6),
+                rs.getLong(7), rs.getLong(8))
             : null;
       }
     }
   }
 
-  private static long[] readRoundPools(Connection conn, int roundId, int winOpt) throws SQLException {
+  private static long[] readPendingRoundPools(Connection conn, int roundId, int winOpt) throws SQLException {
+    if (!TradeModels.tableExists(conn, "p12_betting_ticket")) {
+      return new long[] {0L, 0L};
+    }
     String sql = "SELECT COALESCE(SUM(stake),0), COALESCE(SUM(CASE WHEN option_id=? THEN stake ELSE 0 END),0)"
-        + " FROM p12_betting_ticket WHERE round_id = ? AND stake > 0 AND status IN " + VALID_TICKET_STATUS_SQL;
+        + " FROM p12_betting_ticket WHERE round_id = ? AND stake > 0 AND status = 'PLACED'";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, winOpt);
       ps.setInt(2, roundId);
@@ -937,6 +976,13 @@ public final class P12EconomyService {
         return rs.next() ? new long[] {rs.getLong(1), rs.getLong(2)} : new long[] {0L, 0L};
       }
     }
+  }
+
+  private static long[] resolveSettledRoundPools(Connection conn, BettingRound round) throws SQLException {
+    if (round.settledTotalPool() >= 0L && round.settledWinPool() >= 0L) {
+      return new long[] {round.settledTotalPool(), round.settledWinPool()};
+    }
+    return readPendingRoundPools(conn, round.roundId(), round.winningOption());
   }
 
   private static BettingPoolSummary readBettingPoolInTx(Connection conn, int requestedRound, int characterId)
@@ -966,7 +1012,7 @@ public final class P12EconomyService {
     }
     double rate = 0.0;
     if (round != null && round.winningOption() >= 0) {
-      long[] pools = readRoundPools(conn, roundId, round.winningOption());
+      long[] pools = resolveSettledRoundPools(conn, round);
       long dist = computeDistributablePool(pools[0], round.feeBps());
       rate = pools[1] > 0L ? (double) dist / (double) pools[1] : 0.0;
     }

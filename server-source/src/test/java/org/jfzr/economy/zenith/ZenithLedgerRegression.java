@@ -1380,6 +1380,11 @@ public final class ZenithLedgerRegression {
       long aliceStake = 1_000_000_000L;
       fx.exec("INSERT INTO p12_betting_ticket(character_id,round_id,option_id,stake,status,updated_at)"
           + " VALUES(1, 601, 1, ?, 'PLACED', 1)", aliceStake);
+      dao.runAtomic(true, conn -> {
+        var ledger = new UnifiedGameLedgerRepository(conn, P12EconomyService.OP_BETTING_REQUEST, "test:bet:stake:601:1");
+        ledger.transfer(UnifiedGameLedgerRepository.player(1), "betting:round:601", "GOLD", 0L, aliceStake, 0L, aliceStake);
+        return null;
+      });
       P12EconomyService.settleBettingRound(dao, 601, 1, "BigPoolWinner");
       long totalPool = chunk * 10L + aliceStake;
       long expectedPayout = BigInteger.valueOf(aliceStake)
