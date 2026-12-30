@@ -37,7 +37,7 @@ public final class LiveWaterPatches {
     private final NavTerrain terrain;
     private final int capacity;
     private final long minResidencyNanos;
-    private final Map<NavTerrain.Window, Resident> residents = new LinkedHashMap<>(MAX_PATCHES, 0.75f, true);
+    private final Map<NavTerrain.Window, Resident> residents = new LinkedHashMap<>(MAX_PATCHES, 0.75f, false);
     private boolean clockInitialized;
     private long lastAdvance;
     private long totalSubsteps;
@@ -155,44 +155,89 @@ public final class LiveWaterPatches {
             return Optional.empty();
         }
         NavTerrain.Window window = located.get().window();
+        long contactTime = effectiveNow(nowNanos);
         Resident resident = residents.get(window);
         if (resident == null) {
             if (isEvictionProtected(nowNanos)) {
                 return Optional.empty();
             }
-            resident = new Resident(terrain.open(window), zone.drag(), nowNanos);
+            resident = new Resident(terrain.open(window), zone.drag(), contactTime);
             admit(window, resident);
+        } else {
+            resident.lastContact = monotonicMax(resident.lastContact, contactTime);
         }
-        resident.lastContact = nowNanos;
         CellAddress address = new CellAddress(located.get().localX(), located.get().localY());
-        double speed = Math.hypot(velocity.x(), velocity.z());
-        if (speed == 0.0 || !wet(resident.patch.water(), address)) {
+        double[] clampedVelocity = clampHorizontalVelocity(velocity.x(), velocity.z());
+        if (clampedVelocity == null || !wet(resident.patch.water(), address)) {
             return Optional.empty();
         }
-        double motionScale = Math.min(1.0, MAX_CONTACT_SPEED / speed);
         WaterInteraction.Exchange exchange = WaterInteraction.contact(resident.patch.water(), address.x(),
-                address.y(), action, ESTIMATED_ACTOR_MASS, velocity.x() * motionScale,
-                velocity.z() * motionScale, PATCH_DENSITY);
+                address.y(), action, ESTIMATED_ACTOR_MASS, clampedVelocity[0],
+                clampedVelocity[1], PATCH_DENSITY);
         WaterInteraction.Splash translated = translate(exchange.splash(), resident.patch);
         WaterInteraction.Exchange worldExchange = new WaterInteraction.Exchange(
                 exchange.reactionX(), exchange.reactionY(), exchange.fluidWorkJoules(), translated);
         return Optional.of(new ContactResult(worldExchange, normalSample(resident.patch, address)));
     }
 
+    private long effectiveNow(long nowNanos) {
+        if (clockInitialized && lastAdvance - nowNanos > 0L) {
+            return lastAdvance;
+        }
+        return nowNanos;
+    }
+
+    private static long monotonicMax(long current, long candidate) {
+        return candidate - current > 0L ? candidate : current;
+    }
+
+    private static double[] clampHorizontalVelocity(double vx, double vz) {
+        if (!Double.isFinite(vx) || !Double.isFinite(vz)) {
+            throw new IllegalArgumentException("Invalid contact velocity");
+        }
+        double maxAbs = Math.max(Math.abs(vx), Math.abs(vz));
+        if (maxAbs == 0.0) {
+            return null;
+        }
+        if (maxAbs > MAX_CONTACT_SPEED) {
+            double nx = vx / maxAbs;
+            double nz = vz / maxAbs;
+            double norm = Math.hypot(nx, nz);
+            return new double[] {(nx / norm) * MAX_CONTACT_SPEED, (nz / norm) * MAX_CONTACT_SPEED};
+        }
+        double speed = Math.hypot(vx, vz);
+        if (speed > MAX_CONTACT_SPEED) {
+            double scale = MAX_CONTACT_SPEED / speed;
+            return new double[] {vx * scale, vz * scale};
+        }
+        return new double[] {vx, vz};
+    }
+
+    private Map.Entry<NavTerrain.Window, Resident> oldestEntry() {
+        Map.Entry<NavTerrain.Window, Resident> oldest = null;
+        for (Map.Entry<NavTerrain.Window, Resident> entry : residents.entrySet()) {
+            if (oldest == null || entry.getValue().lastContact - oldest.getValue().lastContact < 0L) {
+                oldest = entry;
+            }
+        }
+        return oldest;
+    }
+
     private boolean isEvictionProtected(long nowNanos) {
         if (minResidencyNanos <= 0L || residents.size() < capacity) {
             return false;
         }
-        Resident oldest = residents.values().iterator().next();
-        return nowNanos - oldest.lastContact < minResidencyNanos;
+        Resident oldest = oldestEntry().getValue();
+        return effectiveNow(nowNanos) - oldest.lastContact < minResidencyNanos;
     }
 
     private void admit(NavTerrain.Window window, Resident resident) {
         if (residents.size() == capacity) {
-            Iterator<NavTerrain.Window> leastRecentlyUsed = residents.keySet().iterator();
-            leastRecentlyUsed.next();
-            leastRecentlyUsed.remove();
-            evictions++;
+            Map.Entry<NavTerrain.Window, Resident> oldest = oldestEntry();
+            if (oldest != null) {
+                residents.remove(oldest.getKey());
+                evictions++;
+            }
         }
         residents.put(window, resident);
     }
@@ -263,6 +308,7 @@ public final class LiveWaterPatches {
     public void clear() {
         residents.clear();
         clockInitialized = false;
+        lastAdvance = 0L;
         totalSubsteps = 0;
         evictions = 0;
         discardedSeconds = 0.0;
