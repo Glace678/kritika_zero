@@ -71,6 +71,24 @@ public final class WorldBossService {
       int hitCount,
       double sharePercent) {}
 
+  public record GuildDamageEntry(
+      int rank,
+      long guildId,
+      long totalDamage,
+      int memberCount,
+      double sharePercent) {}
+
+  public record PageResult<T>(
+      List<T> items,
+      int pageIndex,
+      int pageSize,
+      int pageCount,
+      long totalCount) {
+    public PageResult {
+      items = List.copyOf(items);
+    }
+  }
+
   public record DamageResult(
       boolean applied,
       String reason,
@@ -506,6 +524,114 @@ public final class WorldBossService {
     return List.copyOf(out);
   }
 
+  public static PageResult<DamageEntry> leaderboardPage(
+      Database db, long instanceId, int pageIndex, int pageSize) throws SQLException {
+    try (Connection conn = db.open()) {
+      return leaderboardPage(conn, instanceId, pageIndex, pageSize);
+    }
+  }
+
+  static PageResult<DamageEntry> leaderboardPage(
+      Connection conn, long instanceId, int pageIndex, int pageSize) throws SQLException {
+    int safePage = Math.max(1, pageIndex);
+    int safeSize = Math.max(1, Math.min(100, pageSize));
+    if (!hasSchema(conn)) {
+      return new PageResult<>(List.of(), safePage, safeSize, 0, 0L);
+    }
+    long offset = (safePage - 1L) * safeSize;
+    String sql =
+        "WITH base AS ("
+            + " SELECT character_id,player_name,guild_id,class_type,total_damage,hit_count,"
+            + " ROW_NUMBER() OVER (ORDER BY total_damage DESC, updated_at ASC, character_id ASC) AS rn"
+            + " FROM wb_damage_log WHERE instance_id=?"
+            + "), summary AS ("
+            + " SELECT COUNT(*) AS total_rows, COALESCE(SUM(total_damage), 0) AS all_damage FROM base"
+            + ") SELECT s.total_rows, s.all_damage, b.rn,"
+            + " b.character_id, b.player_name, b.guild_id, b.class_type, b.total_damage, b.hit_count"
+            + " FROM summary s LEFT JOIN base b ON b.rn > ? AND b.rn <= ? ORDER BY b.rn ASC";
+    List<DamageEntry> out = new ArrayList<>();
+    long totalCount = 0L;
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, instanceId);
+      ps.setLong(2, offset);
+      ps.setLong(3, offset + safeSize);
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          totalCount = rs.getLong(1);
+          if (rs.getObject(3) == null) {
+            continue;
+          }
+          long allDamage = rs.getLong(2);
+          long dmg = rs.getLong(8);
+          double pct = allDamage > 0L ? (dmg * 100.0) / allDamage : 0.0;
+          int rank = (int) Math.min(Integer.MAX_VALUE, offset + out.size() + 1L);
+          out.add(new DamageEntry(rank, rs.getLong(4), rs.getString(5), rs.getLong(6),
+              rs.getInt(7), dmg, rs.getInt(9), pct));
+        }
+      }
+    }
+    return new PageResult<>(out, safePage, safeSize, computePageCount(totalCount, safeSize), totalCount);
+  }
+
+  public static PageResult<GuildDamageEntry> guildLeaderboardPage(
+      Database db, long instanceId, int pageIndex, int pageSize) throws SQLException {
+    try (Connection conn = db.open()) {
+      return guildLeaderboardPage(conn, instanceId, pageIndex, pageSize);
+    }
+  }
+
+  static PageResult<GuildDamageEntry> guildLeaderboardPage(
+      Connection conn, long instanceId, int pageIndex, int pageSize) throws SQLException {
+    int safePage = Math.max(1, pageIndex);
+    int safeSize = Math.max(1, Math.min(100, pageSize));
+    if (!hasSchema(conn)) {
+      return new PageResult<>(List.of(), safePage, safeSize, 0, 0L);
+    }
+    long offset = (safePage - 1L) * safeSize;
+    String sql =
+        "WITH agg AS ("
+            + " SELECT guild_id, SUM(total_damage) AS guild_damage, COUNT(*) AS member_count,"
+            + " MAX(updated_at) AS last_updated_at FROM wb_damage_log"
+            + " WHERE instance_id=? AND guild_id > 0 AND total_damage > 0 GROUP BY guild_id"
+            + "), ranked AS ("
+            + " SELECT guild_id, guild_damage, member_count,"
+            + " ROW_NUMBER() OVER (ORDER BY guild_damage DESC, last_updated_at ASC, guild_id ASC) AS rn"
+            + " FROM agg"
+            + "), summary AS ("
+            + " SELECT COUNT(*) AS total_rows, COALESCE(SUM(guild_damage), 0) AS all_damage FROM agg"
+            + ") SELECT s.total_rows, s.all_damage, r.rn, r.guild_id, r.guild_damage, r.member_count"
+            + " FROM summary s LEFT JOIN ranked r ON r.rn > ? AND r.rn <= ? ORDER BY r.rn ASC";
+    List<GuildDamageEntry> out = new ArrayList<>();
+    long totalCount = 0L;
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, instanceId);
+      ps.setLong(2, offset);
+      ps.setLong(3, offset + safeSize);
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          totalCount = rs.getLong(1);
+          if (rs.getObject(3) == null) {
+            continue;
+          }
+          long allDamage = rs.getLong(2);
+          long dmg = rs.getLong(5);
+          double pct = allDamage > 0L ? (dmg * 100.0) / allDamage : 0.0;
+          int rank = (int) Math.min(Integer.MAX_VALUE, offset + out.size() + 1L);
+          out.add(new GuildDamageEntry(rank, rs.getLong(4), dmg, rs.getInt(6), pct));
+        }
+      }
+    }
+    return new PageResult<>(out, safePage, safeSize, computePageCount(totalCount, safeSize), totalCount);
+  }
+
+  private static int computePageCount(long totalCount, int pageSize) {
+    if (totalCount <= 0L) {
+      return 0;
+    }
+    long pages = (totalCount + pageSize - 1L) / pageSize;
+    return pages > Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) pages;
+  }
+
   static long totalDamage(Connection conn, long instanceId) throws SQLException {
     String sql = "SELECT coalesce(sum(total_damage),0) FROM wb_damage_log WHERE instance_id=?";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
@@ -521,6 +647,21 @@ public final class WorldBossService {
       return 0L;
     }
     String sql = "SELECT total_damage FROM wb_damage_log WHERE instance_id=? AND character_id=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, instanceId);
+      ps.setLong(2, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getLong(1) : 0L;
+      }
+    }
+  }
+
+  static long playerGuildId(Connection conn, long instanceId, long characterId)
+      throws SQLException {
+    if (!hasSchema(conn) || characterId <= 0L) {
+      return 0L;
+    }
+    String sql = "SELECT guild_id FROM wb_damage_log WHERE instance_id=? AND character_id=?";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, instanceId);
       ps.setLong(2, characterId);
