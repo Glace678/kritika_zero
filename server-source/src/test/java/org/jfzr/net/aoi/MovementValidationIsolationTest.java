@@ -654,6 +654,166 @@ public final class MovementValidationIsolationTest {
     check(Arrays.equals(alice.scenePosition(), origin), "introduced anchor rolls back scenePosition");
   }
 
+  @SuppressWarnings("unchecked")
+  private static float[] lastAcceptedPosOf(VillagePositionStream stream, Session session) throws Exception {
+    Field statesField = VillagePositionStream.class.getDeclaredField("motionStates");
+    statesField.setAccessible(true);
+    Map<Session, Object> states = (Map<Session, Object>) statesField.get(stream);
+    Object state = states.get(session);
+    if (state == null) {
+      return null;
+    }
+    Field posField = state.getClass().getDeclaredField("lastAcceptedPos");
+    posField.setAccessible(true);
+    return (float[]) posField.get(state);
+  }
+
+  @SuppressWarnings("unchecked")
+  private static Object seatFrameOf(VillagePositionStream stream, Session session) throws Exception {
+    Field activeField = VillagePositionStream.class.getDeclaredField("active");
+    activeField.setAccessible(true);
+    Map<Session, Object> active = (Map<Session, Object>) activeField.get(stream);
+    Object seat = active.get(session);
+    if (seat == null) {
+      return null;
+    }
+    Field frameField = seat.getClass().getDeclaredField("frame");
+    frameField.setAccessible(true);
+    return frameField.get(seat);
+  }
+
+  private static void forceRawScenePosition(Session session, float[] raw) throws Exception {
+    Field villageField = Session.class.getDeclaredField("village");
+    villageField.setAccessible(true);
+    Object village = villageField.get(session);
+    Field posField = village.getClass().getDeclaredField("scenePosition");
+    posField.setAccessible(true);
+    posField.set(village, raw);
+  }
+
+  private static void testFirstPacketWarpAnchoredBySceneIdentityAndLegitStart() throws Exception {
+    String prevInterval = System.setProperty("jfzr.p14.aoi.fanout.minIntervalMs", "0");
+    try {
+      SessionManager sm = new SessionManager();
+      Map<Integer, List<Packet>> rx = new HashMap<>();
+      AtomicLong clock = new AtomicLong(1_000_000_000L);
+      var stream = new VillagePositionStream(
+          sm, (p, pk) -> rx.computeIfAbsent(p.characterId(), k -> new ArrayList<>()).add(pk), clock::get, 10.0);
+
+      Session alice = makeSession(sm, 1, true, "TownA", "S1", 0f, 0f);
+      Session bob = makeSession(sm, 2, true, "TownA", "S1", 10f, 0f);
+      float[] origin = new float[] {0f, 0f, 0f};
+
+      // Fresh arrival without introduced(): pre-hook overwrites scenePosition to 5km (50000 units)
+      Packet spoof5km = VillagePositionStream.encodePositionSync(
+          alice.playerSerial(), new float[] {50_000f, 0f, 0f}, 10);
+      VillageReturnSync.notePosition(alice, spoof5km);
+      stream.changed(alice);
+      check(stream.onMovementUplink(alice, spoof5km) == 0,
+          "first-packet 5km warp must be rejected using sceneIdentity anchor");
+      check(Arrays.equals(alice.scenePosition(), origin),
+          "alice scenePosition must roll back to spawn origin");
+      check(Arrays.equals(lastAcceptedPosOf(stream, alice), origin),
+          "alice lastAcceptedPos must remain at spawn origin");
+      check(rx.isEmpty(), "observer must receive zero fanout/3872 packets for 5km first-packet warp");
+
+      // Fresh arrival 10km (100000 units) warp
+      Session charlie = makeSession(sm, 3, true, "TownA", "S1", 0f, 0f);
+      Packet spoof10km = VillagePositionStream.encodePositionSync(
+          charlie.playerSerial(), new float[] {100_000f, 0f, 0f}, 10);
+      VillageReturnSync.notePosition(charlie, spoof10km);
+      stream.changed(charlie);
+      check(stream.onMovementUplink(charlie, spoof10km) == 0,
+          "first-packet 10km warp must be rejected using sceneIdentity anchor");
+      check(Arrays.equals(charlie.scenePosition(), origin),
+          "charlie scenePosition must roll back to spawn origin");
+      check(Arrays.equals(lastAcceptedPosOf(stream, charlie), origin),
+          "charlie lastAcceptedPos must remain at spawn origin");
+      check(rx.isEmpty(), "observer must receive zero packets for 10km first-packet warp");
+
+      // Negative control: normal 1.5m (15 units) first move succeeds and updates anchor
+      Session dave = makeSession(sm, 4, true, "TownA", "S1", 0f, 0f);
+      float[] step15 = new float[] {15f, 0f, 0f};
+      Packet legitFirst = VillagePositionStream.encodePositionSync(dave.playerSerial(), step15, 10);
+      VillageReturnSync.notePosition(dave, legitFirst);
+      stream.changed(dave);
+      int delivered = stream.onMovementUplink(dave, legitFirst);
+      check(delivered > 0, "legitimate 1.5m (15-unit) first move must be accepted and fan out");
+      check(Arrays.equals(dave.scenePosition(), step15), "dave scenePosition must update to 15 units");
+      check(Arrays.equals(lastAcceptedPosOf(stream, dave), step15),
+          "dave lastAcceptedPos must update to 15 units");
+      check(bob.characterId() == 2 && rx.containsKey(2), "nearby observer bob must receive legit 1.5m move");
+    } finally {
+      restoreProperty("jfzr.p14.aoi.fanout.minIntervalMs", prevInterval);
+    }
+  }
+
+  private static void testChangedRejectsUnverifiedAndOutOfBoundsAndNaNCoordinates() throws Exception {
+    SessionManager sm = new SessionManager();
+    List<Packet> sent = new ArrayList<>();
+    AtomicLong clock = new AtomicLong(1_000_000_000L);
+    var stream = new VillagePositionStream(sm, (p, pk) -> sent.add(pk), clock::get, 10.0);
+
+    Session alice = makeSession(sm, 1, true, "TownA", "S1", 0f, 0f);
+    Session bob = makeSession(sm, 2, true, "TownA", "S1", 10f, 0f);
+    ((EmbeddedChannel) alice.channel()).freezeTime();
+    ((EmbeddedChannel) bob.channel()).freezeTime();
+
+    stream.introduced(bob, alice, alice.sceneIdentity(), alice.scenePosition(), alice.sceneDirection());
+    Object initialFrame = seatFrameOf(stream, alice);
+    check(initialFrame != null, "introduced alice must have an initial seat.frame");
+
+    // 1. Pre-hook overwrite to 50000 (5km) must not refresh seat.frame or schedule 3872
+    Packet spoof5km = VillagePositionStream.encodePositionSync(
+        alice.playerSerial(), new float[] {50_000f, 0f, 0f}, 10);
+    VillageReturnSync.notePosition(alice, spoof5km);
+    stream.changed(alice);
+    check(seatFrameOf(stream, alice) == initialFrame,
+        "changed() with 5km unverified overwrite must not refresh seat.frame");
+
+    clock.addAndGet(50_000_000L);
+    EmbeddedChannel bobCh = (EmbeddedChannel) bob.channel();
+    bobCh.advanceTimeBy(50, java.util.concurrent.TimeUnit.MILLISECONDS);
+    bobCh.runScheduledPendingTasks();
+    bobCh.runPendingTasks();
+    check(sent.isEmpty(), "changed() with 5km unverified overwrite must not wake 3872 push");
+
+    check(stream.onMovementUplink(alice, spoof5km) == 0, "5km uplink after changed() must be rejected");
+    check(Arrays.equals(alice.scenePosition(), new float[] {0f, 0f, 0f}),
+        "alice position rolled back to origin");
+    check(sent.isEmpty(), "rejected 5km uplink must produce zero fanout or 3872 packets");
+
+    // 2. Out-of-bounds (>100000 units) in changed() must not refresh seat.frame or throw
+    alice.scenePosition(new float[] {150_000f, 0f, 0f});
+    stream.changed(alice);
+    check(seatFrameOf(stream, alice) == initialFrame,
+        "changed() with >100000 units must not refresh seat.frame");
+
+    // 3. NaN coordinate in changed() must not refresh seat.frame or crash
+    forceRawScenePosition(alice, new float[] {Float.NaN, 0f, 0f});
+    stream.changed(alice);
+    check(seatFrameOf(stream, alice) == initialFrame,
+        "changed() with NaN coordinate must not refresh seat.frame");
+
+    clock.addAndGet(50_000_000L);
+    bobCh.advanceTimeBy(50, java.util.concurrent.TimeUnit.MILLISECONDS);
+    bobCh.runScheduledPendingTasks();
+    bobCh.runPendingTasks();
+    check(sent.isEmpty(), "OOB/NaN changed() must not emit 3872 packets");
+
+    // 4. Legitimate 1.5m (15 units) move refreshes seat.frame and emits 3872
+    alice.scenePosition(new float[] {15f, 0f, 0f});
+    stream.changed(alice);
+    check(seatFrameOf(stream, alice) != initialFrame,
+        "legitimate 1.5m move must refresh seat.frame");
+    clock.addAndGet(50_000_000L);
+    bobCh.advanceTimeBy(50, java.util.concurrent.TimeUnit.MILLISECONDS);
+    bobCh.runScheduledPendingTasks();
+    bobCh.runPendingTasks();
+    check(sent.size() == 1 && sent.get(0).opcode() == 3872,
+        "legitimate 1.5m move must deliver 3872 update to viewer");
+  }
+
   public static void main(String[] args) throws Exception {
     testDungeonRoomIsolationAndPartySharing();
     testDungeonGridPhysicalIsolationByStageRoom();
@@ -671,6 +831,8 @@ public final class MovementValidationIsolationTest {
     testLegitimateRunDashKnockbackAndCliffFall();
     testPreHookOverwriteTeleportRejectionAndRollback();
     testIntroducedAnchorRejectsFirstPacketSpoof();
+    testFirstPacketWarpAnchoredBySceneIdentityAndLegitStart();
+    testChangedRejectsUnverifiedAndOutOfBoundsAndNaNCoordinates();
     System.out.println("PASS: MovementValidationIsolationTest");
   }
 

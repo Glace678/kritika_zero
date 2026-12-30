@@ -145,6 +145,16 @@ public final class SpatialAoiGridUnitTest {
       scenes.update(peer);
       require(scenes.candidates(viewer, manager).size() == 1, "initial peer should be present");
 
+      peer.scenePosition(new float[] {150_000f, 0f, 0f});
+      scenes.update(peer);
+      require(
+          scenes.candidates(viewer, manager).isEmpty(),
+          "coordinate exceeding maxWorldCoord (100000 units / 10000m) must remove peer from grid");
+
+      peer.scenePosition(new float[] {100f, 0f, 0f});
+      scenes.update(peer);
+      require(scenes.candidates(viewer, manager).size() == 1, "valid peer should rejoin grid after maxWorldCoord");
+
       peer.scenePosition(new float[] {2e8f, 0f, 0f});
       scenes.update(peer);
       require(
