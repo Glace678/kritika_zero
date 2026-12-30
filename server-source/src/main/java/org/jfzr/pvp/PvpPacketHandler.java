@@ -94,10 +94,16 @@ final class PvpPacketHandler {
       overrides.put("Result", 0);
       return true;
     }
-    if (op == PvpMatchService.OP_START_PVP || op == PvpMatchService.OP_TEAM_ROUND_START
-        || op == PvpMatchService.OP_COUNTDOWN_END) {
-      boolean started = updateRoomPlaying(dao, characterId);
-      overrides.put("Result", started ? 0 : 1);
+    if (op == PvpMatchService.OP_START_PVP) {
+      handleStartPvp(dao, characterId, overrides);
+      return true;
+    }
+    if (op == PvpMatchService.OP_COUNTDOWN_END) {
+      handleCountdownEnd(dao, characterId, overrides);
+      return true;
+    }
+    if (op == PvpMatchService.OP_TEAM_ROUND_START) {
+      handleTeamRoundStart(dao, characterId, overrides);
       return true;
     }
     if (op == PvpMatchService.OP_ADD_SCORE || op == PvpMatchService.OP_WIN_SUBSTAGE) {
@@ -218,28 +224,49 @@ final class PvpPacketHandler {
     });
   }
 
-  private static boolean updateRoomPlaying(P12WaveStateDao dao, int characterId) {
-    return dao.runAtomic(true, conn -> {
-      PvpMatchService.ensureSchema(conn);
-      int room = PvpMatchStore.findActiveRoom(conn, characterId);
-      if (room <= 0) {
-        return false;
-      }
-      PvpMatchStore.RoomMeta meta = PvpMatchStore.loadRoomMeta(conn, room);
-      if (meta == null || !"WAITING".equals(meta.state()) || meta.hostId() != characterId) {
-        return false;
-      }
-      if (!PvpMatchStore.canStartRoom(conn, room, characterId)) {
-        return false;
-      }
-      try (PreparedStatement ps = conn.prepareStatement(
-          "UPDATE pvp_room SET is_playing=1, state='PLAYING', updated_at=? "
-              + "WHERE room_serial=? AND state='WAITING'")) {
-        ps.setLong(1, System.currentTimeMillis());
-        ps.setInt(2, room);
-        return ps.executeUpdate() > 0;
-      }
-    });
+  private static void handleStartPvp(
+      P12WaveStateDao dao, int characterId, Map<String, Object> overrides) {
+    PvpMatchService.StartMatchResult result = PvpMatchService.startRoom(dao, characterId);
+    if (!result.started()) {
+      overrides.put("Result", 1);
+      return;
+    }
+    overrides.put("StageHash", result.stageHash());
+    overrides.put("TimeStamp", result.timeStamp());
+    overrides.put("SpecialStageType", result.specialStageType());
+    overrides.put("Result", 0);
+  }
+
+  private static void handleCountdownEnd(
+      P12WaveStateDao dao, int characterId, Map<String, Object> overrides) {
+    PvpMatchService.CountdownResult result = PvpMatchService.completeCountdown(dao, characterId);
+    if (!result.accepted()) {
+      overrides.put("Result", 1);
+      overrides.put("zenith.suppressUnresolvedReply", true);
+      return;
+    }
+    overrides.put("Result", 0);
+    overrides.put("AllCountdownEnd", result.allCompleted());
+    if (!result.allCompleted()) {
+      overrides.put("zenith.suppressUnresolvedReply", true);
+    }
+  }
+
+  private static void handleTeamRoundStart(
+      P12WaveStateDao dao, int characterId, Map<String, Object> overrides) {
+    PvpMatchService.RoundStartResult result = PvpMatchService.startTeamRound(dao, characterId);
+    if (!result.accepted()) {
+      overrides.put("Result", 1);
+      overrides.put("zenith.suppressUnresolvedReply", true);
+      return;
+    }
+    overrides.put("RedTeamPlayerId", result.redTeamPlayerId());
+    overrides.put("BlueTeamPlayerId", result.blueTeamPlayerId());
+    overrides.put("RedTeamPosition", result.redTeamPosition());
+    overrides.put("BlueTeamPosition", result.blueTeamPosition());
+    overrides.put("RedTeamDirection", result.redTeamDirection());
+    overrides.put("BlueTeamDirection", result.blueTeamDirection());
+    overrides.put("Result", 0);
   }
 
   private static boolean settleForfeit(P12WaveStateDao dao, int loserId) {
