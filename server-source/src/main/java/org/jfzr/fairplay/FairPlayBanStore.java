@@ -103,9 +103,28 @@ public final class FairPlayBanStore {
       }
       try (var connection = db.open()) {
         ensureSchema(connection);
+        verifyJournalOnInit(connection);
       }
       INITIALIZED.add(db);
       TABLE_PRESENT.add(db);
+    }
+  }
+
+  private static void verifyJournalOnInit(Connection connection) {
+    try {
+      if (!FairPlayEnforcementEngine.verifyJournal(connection)) {
+        log.error("[FairPlay] evidence journal integrity check FAILED during store init");
+      }
+    } catch (Exception failure) {
+      log.error("[FairPlay] evidence journal self-check error during store init", failure);
+    }
+  }
+
+  public static boolean verifyJournal(Database db) throws Exception {
+    Objects.requireNonNull(db, "db");
+    try (var connection = db.open()) {
+      ensureSchema(connection);
+      return FairPlayEnforcementEngine.verifyJournal(connection);
     }
   }
 
@@ -166,6 +185,21 @@ public final class FairPlayBanStore {
     String who = (actor == null || actor.isBlank()) ? "system" : actor.trim();
     long at = now();
     long expires = durationSeconds == 0 ? 0L : at + durationSeconds;
+    List<Map<String, Object>> existing = findExistingActiveBan(connection, type, val, at);
+    if (!existing.isEmpty()) {
+      long existingId = ((Number) existing.getFirst().get("id")).longValue();
+      long existingExpires = ((Number) existing.getFirst().get("expires_at")).longValue();
+      boolean stricter = existingExpires > 0L && (expires == 0L || expires > existingExpires);
+      if (stricter) {
+        update(
+            connection,
+            "UPDATE p9_fairplay_bans SET expires_at=?,reason=? WHERE id=? AND active=1",
+            expires,
+            why,
+            existingId);
+      }
+      return existingId;
+    }
     update(
         connection,
         "INSERT INTO p9_fairplay_bans(created_at,expires_at,target_type,target_value,reason,actor,active)"
@@ -179,16 +213,84 @@ public final class FairPlayBanStore {
     return scalar(connection, "SELECT last_insert_rowid()");
   }
 
+  private static List<Map<String, Object>> findExistingActiveBan(
+      Connection connection, String type, String val, long at) throws SQLException {
+    if ("ACCOUNT".equals(type)) {
+      return rows(
+          connection,
+          "SELECT id,expires_at FROM p9_fairplay_bans "
+              + "WHERE active=1 AND target_type='ACCOUNT' AND LOWER(target_value)=? "
+              + "AND (expires_at=0 OR expires_at>?) ORDER BY id DESC LIMIT 1",
+          val,
+          at);
+    }
+    if ("IP".equals(type)) {
+      String mappedIp = isIpv4Literal(val) ? "::ffff:" + val : val;
+      return rows(
+          connection,
+          "SELECT id,expires_at FROM p9_fairplay_bans "
+              + "WHERE active=1 AND target_type='IP' "
+              + "AND (LOWER(target_value)=? OR LOWER(target_value)=?) "
+              + "AND (expires_at=0 OR expires_at>?) ORDER BY id DESC LIMIT 1",
+          val,
+          mappedIp,
+          at);
+    }
+    return rows(
+        connection,
+        "SELECT id,expires_at FROM p9_fairplay_bans "
+            + "WHERE active=1 AND target_type='CHARACTER' AND target_value=? "
+            + "AND (expires_at=0 OR expires_at>?) ORDER BY id DESC LIMIT 1",
+        val,
+        at);
+  }
+
   public static boolean unban(Connection connection, long banId, String actor) throws SQLException {
+    return unbanInternal(null, connection, banId, actor);
+  }
+
+  public static boolean unban(Database db, Connection connection, long banId, String actor)
+      throws SQLException {
+    return unbanInternal(db, connection, banId, actor);
+  }
+
+  public static boolean unban(Database db, long banId, String actor) throws SQLException {
+    Objects.requireNonNull(db, "db");
+    try (var connection = db.open()) {
+      return unbanInternal(db, connection, banId, actor);
+    }
+  }
+
+  private static boolean unbanInternal(Database db, Connection connection, long banId, String actor)
+      throws SQLException {
     ensureSchema(connection);
-    String who = (actor == null || actor.isBlank()) ? "system" : actor.trim();
-    return update(
+    var targetRows =
+        rows(
             connection,
-            "UPDATE p9_fairplay_bans SET active=0,unbanned_at=?,unbanned_by=? WHERE id=? AND active=1",
-            now(),
-            who,
-            banId)
-        == 1;
+            "SELECT target_type,target_value FROM p9_fairplay_bans WHERE id=? AND active=1",
+            banId);
+    if (targetRows.isEmpty()) {
+      return false;
+    }
+    String targetType = Objects.toString(targetRows.getFirst().get("target_type"), "");
+    String targetValue = Objects.toString(targetRows.getFirst().get("target_value"), "");
+    String who = (actor == null || actor.isBlank()) ? "system" : actor.trim();
+    boolean updated =
+        update(
+                connection,
+                "UPDATE p9_fairplay_bans SET active=0,unbanned_at=?,unbanned_by=? WHERE id=? AND active=1",
+                now(),
+                who,
+                banId)
+            == 1;
+    if (updated) {
+      if (db != null) {
+        FairPlayRiskRegistry.resetTarget(db, targetType, targetValue);
+      } else {
+        FairPlayRiskRegistry.resetTargetForConnection(connection, targetType, targetValue);
+      }
+    }
+    return updated;
   }
 
   public static Map<String, Object> activeBan(
@@ -279,14 +381,159 @@ public final class FairPlayBanStore {
     if (text.isEmpty()) {
       return "";
     }
-    String lower = text.toLowerCase(Locale.ROOT);
-    if (lower.startsWith("::ffff:")) {
-      String suffix = lower.substring(7);
-      if (isIpv4Literal(suffix)) {
-        return suffix;
+    if (isIpv4Literal(text)) {
+      return text;
+    }
+    if (text.indexOf(':') >= 0) {
+      int[] groups = parseIpv6Hextets(text);
+      if (groups != null) {
+        return formatRfc5952(groups);
       }
     }
-    return lower;
+    return text.toLowerCase(Locale.ROOT);
+  }
+
+  private static int[] parseIpv6Hextets(String text) {
+    int doubleColon = text.indexOf("::");
+    if (doubleColon >= 0 && text.indexOf("::", doubleColon + 2) >= 0) {
+      return null;
+    }
+    List<Integer> left = new ArrayList<>(8);
+    List<Integer> right = new ArrayList<>(8);
+    if (doubleColon < 0) {
+      if (!parseIpv6Segment(text, true, left) || left.size() != 8) {
+        return null;
+      }
+      return toHextetArray(left, right);
+    }
+    String leftStr = text.substring(0, doubleColon);
+    String rightStr = text.substring(doubleColon + 2);
+    if (leftStr.startsWith(":") || leftStr.endsWith(":") || rightStr.startsWith(":") || rightStr.endsWith(":")) {
+      return null;
+    }
+    if (!leftStr.isEmpty() && !parseIpv6Segment(leftStr, false, left)) {
+      return null;
+    }
+    if (!rightStr.isEmpty() && !parseIpv6Segment(rightStr, true, right)) {
+      return null;
+    }
+    return (left.size() + right.size() < 8) ? toHextetArray(left, right) : null;
+  }
+
+  private static boolean parseIpv6Segment(String segment, boolean allowIpv4Tail, List<Integer> out) {
+    String[] parts = segment.split(":", -1);
+    for (int i = 0; i < parts.length; i++) {
+      String part = parts[i];
+      if (part.isEmpty()) {
+        return false;
+      }
+      if (part.indexOf('.') >= 0) {
+        if (!allowIpv4Tail || i != parts.length - 1 || !appendIpv4AsHextets(part, out)) {
+          return false;
+        }
+        continue;
+      }
+      int value = parseHexGroup(part);
+      if (value < 0) {
+        return false;
+      }
+      out.add(value);
+    }
+    return true;
+  }
+
+  private static int parseHexGroup(String part) {
+    if (part.length() > 4) {
+      return -1;
+    }
+    int value = 0;
+    for (int i = 0; i < part.length(); i++) {
+      int digit = Character.digit(part.charAt(i), 16);
+      if (digit < 0) {
+        return -1;
+      }
+      value = (value << 4) | digit;
+    }
+    return value;
+  }
+
+  private static boolean appendIpv4AsHextets(String ipv4, List<Integer> out) {
+    if (!isIpv4Literal(ipv4)) {
+      return false;
+    }
+    String[] octets = ipv4.split("\\.", -1);
+    int b0 = Integer.parseInt(octets[0]);
+    int b1 = Integer.parseInt(octets[1]);
+    int b2 = Integer.parseInt(octets[2]);
+    int b3 = Integer.parseInt(octets[3]);
+    out.add((b0 << 8) | b1);
+    out.add((b2 << 8) | b3);
+    return true;
+  }
+
+  private static int[] toHextetArray(List<Integer> left, List<Integer> right) {
+    int[] groups = new int[8];
+    for (int i = 0; i < left.size(); i++) {
+      groups[i] = left.get(i);
+    }
+    int rightStart = 8 - right.size();
+    for (int i = 0; i < right.size(); i++) {
+      groups[rightStart + i] = right.get(i);
+    }
+    return groups;
+  }
+
+  private static String formatRfc5952(int[] groups) {
+    if (groups[0] == 0
+        && groups[1] == 0
+        && groups[2] == 0
+        && groups[3] == 0
+        && groups[4] == 0
+        && groups[5] == 0xffff) {
+      return ((groups[6] >> 8) & 0xff)
+          + "."
+          + (groups[6] & 0xff)
+          + "."
+          + ((groups[7] >> 8) & 0xff)
+          + "."
+          + (groups[7] & 0xff);
+    }
+    int bestStart = -1;
+    int bestLen = 0;
+    int curStart = -1;
+    int curLen = 0;
+    for (int i = 0; i < 8; i++) {
+      if (groups[i] == 0) {
+        if (curStart < 0) {
+          curStart = i;
+        }
+        curLen++;
+        if (curLen > bestLen) {
+          bestStart = curStart;
+          bestLen = curLen;
+        }
+      } else {
+        curStart = -1;
+        curLen = 0;
+      }
+    }
+    if (bestLen < 2) {
+      bestStart = -1;
+    }
+    StringBuilder sb = new StringBuilder(39);
+    for (int i = 0; i < 8; ) {
+      if (i == bestStart) {
+        sb.append("::");
+        i += bestLen;
+        continue;
+      }
+      if (sb.length() > 0 && sb.charAt(sb.length() - 1) != ':') {
+        sb.append(':');
+      }
+      sb.append(Integer.toHexString(groups[i]));
+      i++;
+    }
+    return sb.toString();
   }
 
   private static boolean isIpv4Literal(String text) {
@@ -413,11 +660,11 @@ public final class FairPlayBanStore {
             ? account.trim()
             : Long.toString(decision.owner());
     long banId = 0;
+    String normalizedIp = normalizeIp(ip);
     synchronized (writeLock(db)) {
       initOnce(db);
       try (var connection = db.open();
           var txn = WriteTxn.withFiveSecondWait(connection)) {
-        FairPlayEnforcementEngine.journalInTxn(connection, decision);
         if (shouldBan) {
           long duration =
               decision.grade() == FairPlayEnforcementEngine.Grade.AUTO_SUSPEND ? 0L : 1800L;
@@ -428,6 +675,7 @@ public final class FairPlayBanStore {
                   + String.format(Locale.ROOT, "%.1f", decision.score());
           banId = banInTxn(connection, targetType, targetVal, duration, reason, "fairplay-engine");
         }
+        FairPlayEnforcementEngine.journalInTxn(connection, decision, account, normalizedIp, banId);
         txn.commit();
       }
     }

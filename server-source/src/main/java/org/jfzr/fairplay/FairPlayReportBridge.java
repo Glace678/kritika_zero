@@ -13,6 +13,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
+import java.util.function.DoubleSupplier;
 import org.jfzr.admin.ServerTuning;
 import org.jfzr.data.Database;
 import org.jfzr.fairplay.telemetry.MotionFilter;
@@ -577,22 +578,32 @@ public final class FairPlayReportBridge {
     boolean enforceBan =
         Boolean.getBoolean("jfzr.p9.fairplayEnforce")
             && ServerTuning.factor(db, "enforce") >= 0.5;
+    boolean highSeverity =
+        decision.grade() == FairPlayEnforcementEngine.Grade.QUARANTINE
+            || decision.grade() == FairPlayEnforcementEngine.Grade.AUTO_SUSPEND;
     String remoteIp = extractRemoteIp(session);
     try {
       long banId =
           FairPlayBanStore.enforceDecision(
               db, null, decision, session.account(), remoteIp, enforceBan);
       if (banId > 0) {
-        session.revoke();
-        if (session.channel() != null) {
-          session.channel().close();
-        }
+        revokeAndClose(session);
       } else {
         maybeIssueCaptcha(db, session, decision);
       }
     } catch (Exception failure) {
       log.warn("[fairplay] report enforcement fallback to observation: {}", failure.getMessage());
       SessionObservations.add(db, decision);
+      if (enforceBan && highSeverity) {
+        revokeAndClose(session);
+      }
+    }
+  }
+
+  private static void revokeAndClose(Session session) {
+    session.revoke();
+    if (session.channel() != null) {
+      session.channel().close();
     }
   }
 
@@ -715,13 +726,47 @@ public final class FairPlayReportBridge {
     return session == null || session.account() == null ? "" : session.account();
   }
 
-  private static FairPlayEnforcementEngine.Policy policyFor(Database db) {
-    return new FairPlayEnforcementEngine.Policy(
-        ServerTuning.factor(db, "observe"),
-        ServerTuning.factor(db, "correct"),
-        ServerTuning.factor(db, "quarantine"),
-        ServerTuning.factor(db, "suspend"),
-        30000);
+  static FairPlayEnforcementEngine.Policy policyFor(Database db) {
+    return resolvePolicy(
+        () -> ServerTuning.factor(db, "observe"),
+        () -> ServerTuning.factor(db, "correct"),
+        () -> ServerTuning.factor(db, "quarantine"),
+        () -> ServerTuning.factor(db, "suspend"));
+  }
+
+  public static FairPlayEnforcementEngine.Policy resolvePolicy(
+      DoubleSupplier observeReader,
+      DoubleSupplier correctReader,
+      DoubleSupplier quarantineReader,
+      DoubleSupplier suspendReader) {
+    for (int attempt = 0; attempt < 3; attempt++) {
+      try {
+        double watch = observeReader.getAsDouble();
+        double correct = correctReader.getAsDouble();
+        double quarantine = quarantineReader.getAsDouble();
+        double suspend = suspendReader.getAsDouble();
+        if (isValidThresholdOrder(watch, correct, quarantine, suspend)) {
+          return new FairPlayEnforcementEngine.Policy(watch, correct, quarantine, suspend, 30000);
+        }
+      } catch (RuntimeException ex) {
+        log.debug("[fairplay] policy threshold read attempt {} failed: {}", attempt + 1, ex.getMessage());
+      }
+    }
+    log.warn("[fairplay] inconsistent policy thresholds after retries, falling back to Policy.standard()");
+    return FairPlayEnforcementEngine.Policy.standard();
+  }
+
+  private static boolean isValidThresholdOrder(
+      double watch, double correct, double quarantine, double suspend) {
+    return Double.isFinite(watch)
+        && Double.isFinite(correct)
+        && Double.isFinite(quarantine)
+        && Double.isFinite(suspend)
+        && watch > 0
+        && watch < correct
+        && correct < quarantine
+        && quarantine < suspend
+        && suspend <= 1000;
   }
 
   private static ServerPhysicsWorld resolvePhysicsWorld(Session session) {

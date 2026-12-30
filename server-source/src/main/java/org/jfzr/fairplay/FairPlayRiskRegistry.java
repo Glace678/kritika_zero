@@ -5,6 +5,9 @@
 
 package org.jfzr.fairplay;
 
+import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.SQLException;
 import java.util.*;
 import org.jfzr.data.Database;
 
@@ -87,6 +90,107 @@ public final class FairPlayRiskRegistry {
       FairPlayEnforcementEngine created = new FairPlayEnforcementEngine(policy);
       bucket.entries.put(key, new Entry(created, nowMs));
       return created;
+    }
+  }
+
+  public static boolean reset(Database db, String account, long characterId) {
+    if (db == null) {
+      return false;
+    }
+    boolean hasAccount = account != null && !account.isBlank();
+    if (!hasAccount && characterId <= 0) {
+      return false;
+    }
+    String key = identityKey(account, characterId);
+    return resetKey(db, key);
+  }
+
+  static boolean resetTarget(Database db, String targetType, String targetValue) {
+    if (db == null || targetType == null || targetValue == null) {
+      return false;
+    }
+    String key = keyForTarget(targetType, targetValue);
+    return key != null && resetKey(db, key);
+  }
+
+  static boolean resetTargetForConnection(
+      Connection connection, String targetType, String targetValue) {
+    if (connection == null || targetType == null || targetValue == null) {
+      return false;
+    }
+    String key = keyForTarget(targetType, targetValue);
+    if (key == null) {
+      return false;
+    }
+    Path connPath = sqlitePath(connection);
+    if (connPath == null) {
+      return false;
+    }
+    List<Database> matched = new ArrayList<>();
+    synchronized (TABLE) {
+      for (Database db : TABLE.keySet()) {
+        if (db != null && db.file() != null && connPath.equals(db.file().toAbsolutePath().normalize())) {
+          matched.add(db);
+        }
+      }
+    }
+    boolean any = false;
+    for (Database db : matched) {
+      any |= resetKey(db, key);
+    }
+    return any;
+  }
+
+  private static boolean resetKey(Database db, String key) {
+    Bucket bucket;
+    synchronized (TABLE) {
+      bucket = TABLE.get(db);
+    }
+    if (bucket == null) {
+      return false;
+    }
+    Entry removed;
+    synchronized (bucket) {
+      removed = bucket.entries.remove(key);
+    }
+    if (removed != null) {
+      removed.engine.reset();
+      return true;
+    }
+    return false;
+  }
+
+  private static String keyForTarget(String targetType, String targetValue) {
+    String type = targetType.trim().toUpperCase(Locale.ROOT);
+    String value = targetValue.trim();
+    if ("ACCOUNT".equals(type) && !value.isEmpty()) {
+      return value.toLowerCase(Locale.ROOT);
+    }
+    if ("CHARACTER".equals(type) && !value.isEmpty()) {
+      try {
+        long charId = Long.parseLong(value);
+        return charId > 0 ? "char:" + charId : null;
+      } catch (NumberFormatException ignored) {
+        return null;
+      }
+    }
+    return null;
+  }
+
+  private static Path sqlitePath(Connection connection) {
+    try {
+      String url = connection.getMetaData().getURL();
+      if (url == null || !url.startsWith("jdbc:sqlite:")) {
+        return null;
+      }
+      String raw = url.substring("jdbc:sqlite:".length());
+      int queryIdx = raw.indexOf('?');
+      if (queryIdx >= 0) {
+        raw = raw.substring(0, queryIdx);
+      }
+      return raw.isEmpty() || ":memory:".equals(raw) ? null : Path.of(raw).toAbsolutePath().normalize();
+    } catch (SQLException | IllegalArgumentException ignored) {
+      return null;
     }
   }
 

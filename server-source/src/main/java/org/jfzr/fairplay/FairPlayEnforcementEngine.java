@@ -116,6 +116,12 @@ public final class FairPlayEnforcementEngine {
     policy = Objects.requireNonNull(inputPolicy);
   }
 
+  public synchronized void reset() {
+    at = -1;
+    score = 0.0;
+    violationWindow.clear();
+  }
+
   public synchronized Decision assess(long owner, long now, Signal inputSignal) {
     Objects.requireNonNull(inputSignal, "signal");
     if (owner <= 0 || now < 0 || now < at) {
@@ -208,35 +214,81 @@ public final class FairPlayEnforcementEngine {
     journalInTxn(inputConnection, decision);
   }
 
-  /** Appends an evidence record assuming the caller already holds an active transaction. */
+  public static void journal(
+      Connection inputConnection, Decision decision, String account, String ip, long banId)
+      throws Exception {
+    if (decision.signal.allowedEvent()) {
+      return;
+    }
+
+    if (inputConnection.getAutoCommit()) {
+      try (var txn = WriteTxn.withFiveSecondWait(inputConnection)) {
+        journalInTxn(inputConnection, decision, account, ip, banId);
+        txn.commit();
+      }
+      return;
+    }
+    journalInTxn(inputConnection, decision, account, ip, banId);
+  }
+
+  /** Appends a v1 evidence record assuming the caller already holds an active transaction. */
   static void journalInTxn(Connection inputConnection, Decision decision) throws Exception {
     if (decision.signal.allowedEvent()) {
       return;
     }
 
-    var prev =
-        rows(inputConnection, "SELECT digest FROM p9_fairplay_evidence ORDER BY id DESC LIMIT 1");
-    String previous =
-        prev.isEmpty() ? "0".repeat(64) : String.valueOf(prev.getFirst().get("digest"));
     String detail =
         json(
             List.of(decision.signal.observed(), decision.signal.allowed(), decision.signal.hard()));
+    appendJournalRow(inputConnection, decision, detail, false);
+  }
+
+  /** Appends a v2 evidence record with enforcement context in an active transaction. */
+  static void journalInTxn(
+      Connection inputConnection, Decision decision, String account, String ip, long banId)
+      throws Exception {
+    if (decision.signal.allowedEvent()) {
+      return;
+    }
+
+    Map<String, Object> detailObj = new LinkedHashMap<>();
+    detailObj.put("v", 2);
+    detailObj.put("observed", decision.signal.observed());
+    detailObj.put("allowed", decision.signal.allowed());
+    detailObj.put("hard", decision.signal.hard());
+    detailObj.put("weight", decision.signal.weight());
+    detailObj.put("account", account == null ? "" : account.trim());
+    detailObj.put("ip", ip == null ? "" : ip.trim());
+    detailObj.put("ban_id", banId);
+    appendJournalRow(inputConnection, decision, json(detailObj), true);
+  }
+
+  private static void appendJournalRow(
+      Connection inputConnection, Decision decision, String detail, boolean v2) throws Exception {
+    var prev =
+        rows(
+            inputConnection,
+            "SELECT at, digest FROM p9_fairplay_evidence ORDER BY id DESC LIMIT 1");
+    String previous =
+        prev.isEmpty() ? "0".repeat(64) : String.valueOf(prev.getFirst().get("digest"));
+    long lastAt =
+        prev.isEmpty() ? Long.MIN_VALUE : ((Number) prev.getFirst().get("at")).longValue();
+    long effectiveAt = prev.isEmpty() ? decision.at : Math.max(decision.at, lastAt);
     String digest =
-        sha(
-            json(
-                List.of(
-                    decision.at,
-                    decision.owner,
-                    decision.signal.kind().name(),
-                    decision.score,
-                    decision.grade.name(),
-                    detail,
-                    previous)));
+        computeJournalDigest(
+            v2,
+            effectiveAt,
+            decision.owner,
+            decision.signal.kind().name(),
+            decision.score,
+            decision.grade.name(),
+            detail,
+            previous);
     update(
         inputConnection,
         "INSERT INTO p9_fairplay_evidence(at,owner,category,score,verdict,detail,previous,digest)"
             + " VALUES(?,?,?,?,?,?,?,?)",
-        decision.at,
+        effectiveAt,
         decision.owner,
         decision.signal.kind().name(),
         decision.score,
@@ -246,26 +298,49 @@ public final class FairPlayEnforcementEngine {
         digest);
   }
 
+  private static String computeJournalDigest(
+      boolean v2,
+      long atMs,
+      long owner,
+      String category,
+      double score,
+      String verdict,
+      String detail,
+      String previous)
+      throws Exception {
+    if (v2) {
+      return sha(json(List.of("v2", atMs, owner, category, score, verdict, detail, previous)));
+    }
+    return sha(json(List.of(atMs, owner, category, score, verdict, detail, previous)));
+  }
+
   public static boolean verifyJournal(Connection inputConnection) throws Exception {
     String prev = "0".repeat(64);
+    long lastAt = Long.MIN_VALUE;
     try (var statement = inputConnection.createStatement();
         var rows = statement.executeQuery("SELECT * FROM p9_fairplay_evidence ORDER BY id")) {
       while (rows.next()) {
+        long rowAt = rows.getLong("at");
+        if (rowAt < 0 || rowAt < lastAt) {
+          return false;
+        }
+        lastAt = rowAt;
         if (!prev.equals(rows.getString("previous"))) {
           return false;
         }
 
+        String detail = rows.getString("detail");
+        boolean v2 = detail != null && detail.startsWith("{\"v\":2,");
         prev =
-            sha(
-                json(
-                    List.of(
-                        rows.getLong("at"),
-                        rows.getLong("owner"),
-                        rows.getString("category"),
-                        rows.getDouble("score"),
-                        rows.getString("verdict"),
-                        rows.getString("detail"),
-                        prev)));
+            computeJournalDigest(
+                v2,
+                rowAt,
+                rows.getLong("owner"),
+                rows.getString("category"),
+                rows.getDouble("score"),
+                rows.getString("verdict"),
+                detail,
+                prev);
         if (!prev.equals(rows.getString("digest"))) {
           return false;
         }
