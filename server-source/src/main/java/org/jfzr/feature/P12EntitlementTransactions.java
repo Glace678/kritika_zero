@@ -1936,7 +1936,7 @@ final class P12EntitlementTransactions {
     if (productId == null
         || productId.isBlank()
         || !TradeModels.tableExists(connection, "cash_product")
-        || !hasProductColumn(connection, "oid_product")) {
+        || !hasTableColumn(connection, "cash_product", "oid_product")) {
       return 0L;
     }
     String sql = "SELECT COALESCE(oid_product, 0) FROM cash_product WHERE product_id = ? LIMIT 1";

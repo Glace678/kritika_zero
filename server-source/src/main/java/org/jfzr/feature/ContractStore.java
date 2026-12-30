@@ -182,6 +182,9 @@ final class ContractStore {
   private static StoredContract loadContract(Connection conn, long characterId, String contractId) throws SQLException {
     String sql = "SELECT status,kind,expires_at FROM e2_contracts WHERE character_id=? AND contract_id=?";
     try (var query = conn.prepareStatement(sql)) {
+      query.setLong(1, characterId);
+      query.setString(2, contractId);
+      try (var rows = query.executeQuery()) {
         return rows.next() ? new StoredContract(rows.getString(1), rows.getString(2), rows.getLong(3)) : null;
       }
     }
