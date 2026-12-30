@@ -7,6 +7,7 @@ package org.jfzr.fairplay;
 
 import java.net.InetSocketAddress;
 import java.sql.Connection;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
@@ -39,6 +40,10 @@ public final class FairPlayReportBridge {
   private static volatile SplitCalibration defaultTelemetryCalibration;
   private static final double MAX_SINGLE_HEAL_RATIO = 0.50;
   private static final double MAX_SINGLE_MP_RATIO = 0.50;
+  private static final long RECOVERY_WINDOW_MS = 1000L;
+  private static final double MAX_WINDOW_HEAL_RATIO = 0.65;
+  private static final double MAX_WINDOW_MP_RATIO = 0.65;
+  private static final int MAX_RECOVERY_WINDOW_SAMPLES = 64;
   private static final long INITIAL_CAST_ENERGY = 1_000_000_000L;
   private static final MovementConsistencyValidator.Bounds SAFE_BOUNDS =
       new MovementConsistencyValidator.Bounds(
@@ -54,6 +59,33 @@ public final class FairPlayReportBridge {
   private static final double GROUND_CONTACT_EPSILON = 0.3;
   private static final double MAX_SLOPE_STEP_Y = 2.0;
 
+  private record RecoverySample(long atMs, long delta) {}
+
+  private static final class RecoveryWindow {
+    private final ArrayDeque<RecoverySample> samples = new ArrayDeque<>();
+    private long sum;
+
+    long addAndSum(long nowMs, long delta) {
+      prune(nowMs);
+      if (samples.size() >= MAX_RECOVERY_WINDOW_SAMPLES) {
+        RecoverySample oldest = samples.pollFirst();
+        if (oldest != null) {
+          sum = Math.max(0L, sum - oldest.delta());
+        }
+      }
+      samples.addLast(new RecoverySample(nowMs, delta));
+      sum = sum > Long.MAX_VALUE - delta ? Long.MAX_VALUE : sum + delta;
+      return sum;
+    }
+
+    private void prune(long nowMs) {
+      while (!samples.isEmpty() && nowMs - samples.peekFirst().atMs() >= RECOVERY_WINDOW_MS) {
+        RecoverySample expired = samples.pollFirst();
+        sum = Math.max(0L, sum - expired.delta());
+      }
+    }
+  }
+
   private static final class SessionState {
     MovementConsistencyValidator movement;
     ServerPhysicsWorld physicsWorld;
@@ -61,6 +93,8 @@ public final class FairPlayReportBridge {
     final EconomyAndProtocolValidator economy = new EconomyAndProtocolValidator();
     final FairPlayEnforcementEngine scorer =
         new FairPlayEnforcementEngine(FairPlayEnforcementEngine.Policy.standard());
+    final RecoveryWindow hpRecoveryWindow = new RecoveryWindow();
+    final RecoveryWindow mpRecoveryWindow = new RecoveryWindow();
     ObservationStream telemetry;
     long telemetrySeq;
     long telemetryLastEventNanos;
@@ -248,9 +282,13 @@ public final class FairPlayReportBridge {
       return Signal.OK;
     }
     try {
-      Signal signal = evaluateHeal(session, deltaHp, dead);
       SessionState state = stateOf(session);
-      state.lastSignal = signal;
+      Signal signal;
+      synchronized (state) {
+        long nowMs = nextServerMs(state);
+        signal = evaluateHeal(session, state, nowMs, deltaHp, dead);
+        state.lastSignal = signal;
+      }
       if (!signal.allowedEvent()) {
         recordSignal(db, session, state, signal);
       }
@@ -266,9 +304,13 @@ public final class FairPlayReportBridge {
       return Signal.OK;
     }
     try {
-      Signal signal = evaluateMp(session, deltaMp);
       SessionState state = stateOf(session);
-      state.lastSignal = signal;
+      Signal signal;
+      synchronized (state) {
+        long nowMs = nextServerMs(state);
+        signal = evaluateMp(session, state, nowMs, deltaMp);
+        state.lastSignal = signal;
+      }
       if (!signal.allowedEvent()) {
         recordSignal(db, session, state, signal);
       }
@@ -436,32 +478,53 @@ public final class FairPlayReportBridge {
     if (db == null) {
       return List.of();
     }
+    if (session != null && session.characterId() <= 0) {
+      return List.of();
+    }
     Collection<EconomyAndProtocolValidator.Entry> extra = other == null ? List.of() : other;
     try (Connection conn = db.open()) {
+      if (session != null) {
+        return auditCharacterInventory(db, conn, session, extra);
+      }
       List<EconomyAndProtocolValidator.Collision> collisions =
           EconomyAndProtocolValidator.inventory(conn, extra);
-      if (collisions.isEmpty()) {
-        return List.of();
-      }
-      SessionState state = session == null ? null : stateOf(session);
       for (EconomyAndProtocolValidator.Collision collision : collisions) {
-        Signal signal = collision.signal();
-        long owner =
-            session != null && session.characterId() > 0
-                ? session.characterId()
-                : collision.first().owner();
-        String account = session != null ? accountOf(session) : "";
-        if (state != null) {
-          state.lastSignal = signal;
-          state.highRisk = true;
-        }
-        recordReadOnlyRiskSignal(db, session, state, owner, account, signal);
+        recordReadOnlyRiskSignal(
+            db, null, null, collision.first().owner(), "", collision.signal());
       }
       return collisions;
     } catch (Exception ex) {
       log.debug("[fairplay] inventory snapshot audit skipped: {}", ex.getMessage());
       return List.of();
     }
+  }
+
+  private static List<EconomyAndProtocolValidator.Collision> auditCharacterInventory(
+      Database db,
+      Connection conn,
+      Session session,
+      Collection<EconomyAndProtocolValidator.Entry> extra)
+      throws java.sql.SQLException {
+    long charId = session.characterId();
+    List<EconomyAndProtocolValidator.Collision> collisions =
+        EconomyAndProtocolValidator.inventoryForCharacter(conn, charId, extra);
+    if (collisions.isEmpty()) {
+      return List.of();
+    }
+    SessionState state = stateOf(session);
+    List<EconomyAndProtocolValidator.Collision> owned = new ArrayList<>(collisions.size());
+    String account = accountOf(session);
+    for (EconomyAndProtocolValidator.Collision collision : collisions) {
+      if (collision.first().owner() != charId && collision.second().owner() != charId) {
+        continue;
+      }
+      Signal signal = collision.signal();
+      state.lastSignal = signal;
+      state.highRisk = true;
+      recordReadOnlyRiskSignal(db, session, state, charId, account, signal);
+      owned.add(collision);
+    }
+    return List.copyOf(owned);
   }
 
   /**
@@ -513,7 +576,8 @@ public final class FairPlayReportBridge {
     return FairPlayEnforcementEngine.reviewTelemetry(monitors);
   }
 
-  private static Signal evaluateHeal(Session session, long deltaHp, boolean dead) {
+  private static Signal evaluateHeal(
+      Session session, SessionState state, long nowMs, long deltaHp, boolean dead) {
     if (dead || deltaHp <= 0L) {
       return CombatConsistencyValidator.health(0L, Math.max(1L, deltaHp), 0L, 0L, 0L, 0L, 0L);
     }
@@ -532,10 +596,21 @@ public final class FairPlayReportBridge {
     long cur = Math.round(curHp);
     long expected = Math.min(Math.round(maxHp), cur + Math.min(deltaHp, maxAllowed));
     long after = deltaHp > maxAllowed ? expected + (deltaHp - maxAllowed) : expected;
-    return CombatConsistencyValidator.health(expected, after, 0L, 0L, 0L, 0L, 0L);
+    Signal singleSignal = CombatConsistencyValidator.health(expected, after, 0L, 0L, 0L, 0L, 0L);
+    if (!singleSignal.allowedEvent()) {
+      return singleSignal;
+    }
+    long windowSum = state.hpRecoveryWindow.addAndSum(nowMs, deltaHp);
+    long maxWindowAllowed = Math.max(1L, Math.round(maxHp * MAX_WINDOW_HEAL_RATIO));
+    if (windowSum > maxWindowAllowed) {
+      return CombatConsistencyValidator.health(
+          maxWindowAllowed, windowSum, 0L, 0L, 0L, 0L, 0L);
+    }
+    return Signal.OK;
   }
 
-  private static Signal evaluateMp(Session session, int deltaMp) {
+  private static Signal evaluateMp(
+      Session session, SessionState state, long nowMs, int deltaMp) {
     double maxMp = session.actorStatusValues().getOrDefault("MaxMp", 0.0);
     double curMp = session.combatPlayerMp();
     if (!Double.isFinite(maxMp) || !Double.isFinite(curMp)) {
@@ -550,6 +625,11 @@ public final class FairPlayReportBridge {
     long maxAllowed = Math.max(1L, Math.round(maxMp * MAX_SINGLE_MP_RATIO));
     if (deltaMp > maxAllowed) {
       return Signal.issue(Signal.Kind.RESOURCE, 65, deltaMp, maxAllowed);
+    }
+    long windowSum = state.mpRecoveryWindow.addAndSum(nowMs, deltaMp);
+    long maxWindowAllowed = Math.max(1L, Math.round(maxMp * MAX_WINDOW_MP_RATIO));
+    if (windowSum > maxWindowAllowed) {
+      return Signal.issue(Signal.Kind.RESOURCE, 65, windowSum, maxWindowAllowed);
     }
     return Signal.OK;
   }

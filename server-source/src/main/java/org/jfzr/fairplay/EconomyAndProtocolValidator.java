@@ -60,6 +60,8 @@ public final class EconomyAndProtocolValidator {
     return List.copyOf(out);
   }
 
+  private static final int SERIAL_QUERY_BATCH_SIZE = 200;
+
   /**
    * Uses authoritative inventory identities. No inference from a product ID or an unissued
    * attachment.
@@ -72,7 +74,7 @@ public final class EconomyAndProtocolValidator {
             statement.executeQuery(
                 "SELECT id,character_id,item_serial,item_serial_hi FROM character_inventory")) {
       while (rows.next()) {
-        long oid = Integer.toUnsignedLong(rows.getInt(3)) | ((long) rows.getInt(4) << 32);
+        long oid = readInventoryOid(rows);
         if (oid != 0) {
           entries.add(
               new Entry(oid, new Position(rows.getLong(2), Container.BAG, rows.getLong(1))));
@@ -80,6 +82,134 @@ public final class EconomyAndProtocolValidator {
       }
     }
     return consistency(entries);
+  }
+
+  /**
+   * Read-only character-scoped OID collision audit. Checks only OIDs held by {@code characterId}
+   * for self-duplicates or cross-character sharing without attributing unrelated collisions.
+   */
+  public static List<Collision> inventoryForCharacter(
+      Connection connection, long characterId, Collection<Entry> other) throws SQLException {
+    if (characterId <= 0) {
+      return List.of();
+    }
+    var entries = new ArrayList<Entry>();
+    var targetOids = new HashSet<Long>();
+    loadCharacterBagEntries(connection, characterId, entries, targetOids);
+    if (other != null) {
+      for (var entry : other) {
+        if (entry != null && entry.held != null && entry.held.owner == characterId) {
+          entries.add(entry);
+          if (entry.oid != 0) {
+            targetOids.add(entry.oid);
+          }
+        }
+      }
+    }
+    if (targetOids.isEmpty()) {
+      return filterCollisionsForOwner(consistency(entries), characterId);
+    }
+    if (other != null) {
+      for (var entry : other) {
+        if (entry != null
+            && entry.held != null
+            && entry.held.owner != characterId
+            && targetOids.contains(entry.oid)) {
+          entries.add(entry);
+        }
+      }
+    }
+    queryOtherOwnersBySerials(connection, characterId, targetOids, entries);
+    return filterCollisionsForOwner(consistency(entries), characterId);
+  }
+
+  private static void loadCharacterBagEntries(
+      Connection connection, long characterId, List<Entry> entries, Set<Long> targetOids)
+      throws SQLException {
+    try (var statement =
+        connection.prepareStatement(
+            "SELECT id,character_id,item_serial,item_serial_hi FROM character_inventory WHERE character_id = ?")) {
+      statement.setLong(1, characterId);
+      try (var rows = statement.executeQuery()) {
+        while (rows.next()) {
+          long oid = readInventoryOid(rows);
+          if (oid != 0) {
+            entries.add(
+                new Entry(oid, new Position(rows.getLong(2), Container.BAG, rows.getLong(1))));
+            targetOids.add(oid);
+          }
+        }
+      }
+    }
+  }
+
+  private static void queryOtherOwnersBySerials(
+      Connection connection, long characterId, Set<Long> targetOids, List<Entry> entries)
+      throws SQLException {
+    var serialCandidates = new ArrayList<Long>();
+    var seen = new HashSet<Long>();
+    for (long oid : targetOids) {
+      long signedLo = (int) oid;
+      long unsignedLo = Integer.toUnsignedLong((int) oid);
+      if (seen.add(signedLo)) {
+        serialCandidates.add(signedLo);
+      }
+      if (seen.add(unsignedLo)) {
+        serialCandidates.add(unsignedLo);
+      }
+    }
+    for (int start = 0; start < serialCandidates.size(); start += SERIAL_QUERY_BATCH_SIZE) {
+      int end = Math.min(serialCandidates.size(), start + SERIAL_QUERY_BATCH_SIZE);
+      querySerialBatch(connection, characterId, serialCandidates.subList(start, end), targetOids, entries);
+    }
+  }
+
+  private static void querySerialBatch(
+      Connection connection,
+      long characterId,
+      List<Long> batch,
+      Set<Long> targetOids,
+      List<Entry> entries)
+      throws SQLException {
+    var placeholders = String.join(",", Collections.nCopies(batch.size(), "?"));
+    String sql =
+        "SELECT id,character_id,item_serial,item_serial_hi FROM character_inventory "
+            + "WHERE character_id <> ? AND item_serial IN ("
+            + placeholders
+            + ")";
+    try (var statement = connection.prepareStatement(sql)) {
+      statement.setLong(1, characterId);
+      for (int i = 0; i < batch.size(); i++) {
+        statement.setLong(i + 2, batch.get(i));
+      }
+      try (var rows = statement.executeQuery()) {
+        while (rows.next()) {
+          long oid = readInventoryOid(rows);
+          if (oid != 0 && targetOids.contains(oid)) {
+            entries.add(
+                new Entry(oid, new Position(rows.getLong(2), Container.BAG, rows.getLong(1))));
+          }
+        }
+      }
+    }
+  }
+
+  private static long readInventoryOid(ResultSet rows) throws SQLException {
+    return Integer.toUnsignedLong(rows.getInt(3)) | ((long) rows.getInt(4) << 32);
+  }
+
+  private static List<Collision> filterCollisionsForOwner(
+      List<Collision> collisions, long characterId) {
+    if (collisions.isEmpty()) {
+      return List.of();
+    }
+    var matched = new ArrayList<Collision>(collisions.size());
+    for (var collision : collisions) {
+      if (collision.first.owner == characterId || collision.second.owner == characterId) {
+        matched.add(collision);
+      }
+    }
+    return List.copyOf(matched);
   }
 
   private long last = -1, sequence = -1, lastBusiness = -1;
