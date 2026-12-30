@@ -71,14 +71,40 @@ public final class CombatHandler {
   public static int onHitReport(
       Session clientSession, byte[] payload, BiConsumer<Integer, byte[]> emit) {
     StageCombatState combat = state(clientSession);
+    int playerSerial = clientSession != null ? clientSession.playerSerial() : 0;
     long exBefore = combat.casts.exContactsTaken();
-    int appliedHits = combat.onHitReport(clientSession, payload, emit);
+    int[] playerAttackHits = new int[1];
+    BiConsumer<Integer, byte[]> trackingEmit =
+        (opcode, body) -> {
+          if (isPlayerAttackHpFrame(playerSerial, opcode, body)) {
+            playerAttackHits[0]++;
+          }
+          if (emit != null) {
+            emit.accept(opcode, body);
+          }
+        };
+    int appliedHits = combat.onHitReport(clientSession, payload, trackingEmit);
     if (appliedHits > 0 && clientSession != null && clientSession.characterId() > 0) {
+      int settledPlayerHits = Math.min(appliedHits, playerAttackHits[0]);
       long exHits = Math.max(0L, combat.casts.exContactsTaken() - exBefore);
-      int nonExHits = (int) Math.max(0L, appliedHits - exHits);
-      combat.casts.recordAuthoritativeHits(clientSession.characterId(), nonExHits);
+      int nonExHits = (int) Math.max(0L, settledPlayerHits - exHits);
+      if (nonExHits > 0) {
+        combat.casts.recordAuthoritativeHits(clientSession.characterId(), nonExHits);
+      }
     }
     return appliedHits;
+  }
+
+  static boolean isPlayerAttackHpFrame(int playerSerial, Integer opcode, byte[] body) {
+    if (playerSerial == 0 || opcode == null || opcode != 59254 || body == null || body.length < 18) {
+      return false;
+    }
+    if (StageCombatState.OUTPUT.showUi() && body[13] == 0) {
+      return false;
+    }
+    int actorSerial = StageCombatWire.readU32(body, 0);
+    int sourceSerial = StageCombatWire.readU32(body, 14);
+    return sourceSerial == playerSerial && actorSerial != playerSerial;
   }
 
   public static int onPlayerStatusDelta(
