@@ -107,6 +107,7 @@ public final class PhaseDEconomyRegression {
       org.jfzr.economy.TradeFullBagMailUidCollisionRegression.runAll();
       testEscrowExtendedMetadataRoundTrip();
       testWalletCapCurrencyRefundFallback();
+      testSoftDeletedTradeRefundMailKindAndGuards();
       testTradeInstanceBoundGuardAndModifiedBoeSwitch();
       testEscrowGuardCoverage(db);
       testMailReturnEscrowRolloverConservation();
@@ -2344,7 +2345,7 @@ public final class PhaseDEconomyRegression {
       var inbox = mail.listDetailed(1L);
       check(inbox.size() == 1, label + " exactly one refund mail delivered");
       var detail = inbox.getFirst();
-      check("SYSTEM".equals(detail.mailKind())
+      check("TRADE".equals(detail.mailKind())
           && "冒险者协会".equals(detail.senderName()),
           label + " refund mail sender and kind");
       check(detail.message().gold() == (isGold ? escrowAmount : 0L)
@@ -2429,6 +2430,202 @@ public final class PhaseDEconomyRegression {
           && inbox.getFirst().dia() == 0L,
           "mixed overflow delivered only overflowing gold via system mail");
       checkConserved(db, expectedTotals, "mixed overflow conserved");
+    }
+  }
+
+  private static void testSoftDeletedTradeRefundMailKindAndGuards() throws Exception {
+    String[] paths = {"cancel", "disconnect", "expire", "recover"};
+    for (String path : paths) {
+      runSoftDeletedFullWalletTradeRefund(path, true);
+      runSoftDeletedFullWalletTradeRefund(path, false);
+    }
+    runSoftDeletedFullBagEquipmentTradeRefund("cancel");
+    runSoftDeletedFullBagEquipmentTradeRefund("recover");
+    runSoftDeletedFullBagPartialStackTradeRefund();
+    runSoftDeletedMailSystemGuardAndPhysicalDeleteIsolation();
+  }
+
+  private static void runSoftDeletedFullWalletTradeRefund(String path, boolean isGold)
+      throws Exception {
+    String label = "softdel-wallet-" + path + "-" + (isGold ? "gold" : "dia");
+    Path dir = Files.createTempDirectory("jfzr-" + label + "-");
+    try (Database db = new Database(dir.resolve("softdel.db").toString(), SoloBalance.VANILLA)) {
+      initSchema(db);
+      exec(db, "UPDATE game_character SET gold=5000, dia=1000 WHERE id=1");
+      exec(db, "UPDATE game_character SET gold=10000, dia=1000 WHERE id=2");
+      var svc = new TradeTransactionService(db);
+      new MailService(db).listDetailed(1L);
+      long aliceEscrow = isGold ? 1_000L : 100L;
+      var session = svc.beginOpenTrade(1L, 2L, "Bob");
+      String tradeId = session.tradeId();
+      svc.putCurrency(1L, tradeId, isGold ? "GOLD" : "DIA", aliceEscrow);
+      svc.putCurrency(2L, tradeId, "GOLD", 4_000L);
+      check(gold(db, 2L) == 6_000L, label + " Bob remaining wallet is 6000");
+
+      String walletCol = isGold ? "gold" : "dia";
+      exec(db, "UPDATE game_character SET " + walletCol + "=" + Integer.MAX_VALUE
+          + ", delete_at='2026-01-01' WHERE id=1");
+      LedgerTotals expectedTotals = snapshotTotals(db);
+      triggerTradeRefundPath(db, svc, tradeId, path, 2L);
+
+      check("ROLLED_BACK".equals(svc.getSession(tradeId).status()), label + " status ROLLED_BACK");
+      checkNoHeldEscrow(db, tradeId, label);
+      check(scalar(db, "SELECT count(*) FROM trade_escrow_currency WHERE trade_id='" + tradeId
+          + "' AND state='RETURNED'") == 2L, label + " all escrow currency RETURNED");
+      check(gold(db, 2L) == 10_000L, label + " Bob wallet restored to 10000");
+      check(scalar(db, "SELECT count(*) FROM track2_mail m JOIN mail_currency_meta cm "
+          + "ON cm.mail_id=m.id WHERE m.owner=1 AND m.claimed=0 AND m.deleted=0 "
+          + "AND cm.mail_kind='TRADE' AND m.gold=" + (isGold ? aliceEscrow : 0L)
+          + " AND cm.dia=" + (isGold ? 0L : aliceEscrow)) == 1L,
+          label + " Alice received exactly one TRADE refund mail");
+      checkConserved(db, expectedTotals, label + " after refund");
+
+      var repeat = TradeTransactionService.recoverPendingEscrows(db);
+      check(repeat.sessionsRolledBack() == 0, label + " repeated recovery idempotent");
+      check(scalar(db, "SELECT count(*) FROM track2_mail WHERE owner=1 AND deleted=0") == 1L,
+          label + " no duplicate mail after repeated recovery");
+      var next = svc.beginOpenTrade(2L, 3L, "Carol");
+      check("OPEN".equals(next.status()), label + " Bob immediately opened new trade");
+      svc.cancelTrade(2L, next.tradeId());
+    }
+  }
+
+  private static void triggerTradeRefundPath(
+      Database db, TradeTransactionService svc, String tradeId, String path, long actorId)
+      throws Exception {
+    if ("cancel".equals(path)) {
+      svc.cancelTrade(actorId, tradeId);
+    } else if ("disconnect".equals(path)) {
+      P12SocialService.onCharacterDisconnect(db, actorId);
+    } else if ("expire".equals(path)) {
+      exec(db, "UPDATE trade_sessions SET updated_at=100 WHERE trade_id='" + tradeId + "'");
+      var report = TradeTransactionService.expireStaleSessions(db, 1000L, 60L, 60L);
+      check(report.sessionsRolledBack() == 1, path + " expireStaleSessions rolled back 1");
+    } else {
+      var report = TradeTransactionService.recoverPendingEscrows(db);
+      check(report.sessionsRolledBack() == 1, path + " recoverPendingEscrows rolled back 1");
+    }
+  }
+
+  private static void runSoftDeletedFullBagEquipmentTradeRefund(String path) throws Exception {
+    String label = "softdel-equip-" + path;
+    Path dir = Files.createTempDirectory("jfzr-" + label + "-");
+    try (Database db = new Database(dir.resolve("equip.db").toString(), SoloBalance.VANILLA)) {
+      initSchema(db);
+      var svc = new TradeTransactionService(db);
+      new MailService(db).listDetailed(1L);
+      var session = svc.beginOpenTrade(1L, 2L, "Bob");
+      String tradeId = session.tradeId();
+      svc.putItem(1L, tradeId, 0, 0, 1, 1001L);
+      svc.putItem(2L, tradeId, 0, 0, 1, 2001L);
+      svc.putCurrency(2L, tradeId, "GOLD", 1_500L);
+      for (int slot = 0; slot < 32; slot++) {
+        if (scalar(db, "SELECT count(*) FROM character_inventory WHERE character_id=1 "
+            + "AND tab=0 AND equipped=0 AND slot_index=" + slot) == 0L) {
+          exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,"
+              + "item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab) "
+              + "VALUES(1," + (800 + slot) + "," + slot + "," + (8000 + slot)
+              + ",0,'Equip_Blade_01',10,'RARE',100.0,1,0,0)");
+        }
+      }
+      exec(db, "UPDATE game_character SET delete_at='2026-01-01' WHERE id=1");
+      LedgerTotals expectedTotals = snapshotTotals(db);
+      triggerTradeRefundPath(db, svc, tradeId, path, 2L);
+
+      check("ROLLED_BACK".equals(svc.getSession(tradeId).status()), label + " status ROLLED_BACK");
+      checkNoHeldEscrow(db, tradeId, label);
+      check(scalar(db, "SELECT count(*) FROM trade_escrow_items WHERE trade_id='" + tradeId
+          + "' AND state='RETURNED'") == 2L, label + " all escrow items RETURNED");
+      check(gold(db, 2L) == 5_000L, label + " Bob gold returned");
+      check(scalar(db, "SELECT character_id FROM character_inventory WHERE item_serial=2001") == 2L,
+          label + " Bob equipment returned");
+      check(scalar(db, "SELECT count(*) FROM track2_mail m JOIN mail_currency_meta cm "
+          + "ON cm.mail_id=m.id JOIN mail_attachments ma ON ma.mail_id=m.id "
+          + "WHERE m.owner=1 AND m.claimed=0 AND cm.mail_kind='TRADE' AND ma.state='HELD' "
+          + "AND ma.item_uid=1001 AND ma.enhance_level=7") == 1L,
+          label + " Alice received TRADE attachment mail preserving uid and enhance_level");
+      checkConserved(db, expectedTotals, label + " items and currency conserved");
+    }
+  }
+
+  private static void runSoftDeletedFullBagPartialStackTradeRefund() throws Exception {
+    String label = "softdel-stack-cancel";
+    Path dir = Files.createTempDirectory("jfzr-" + label + "-");
+    try (Database db = new Database(dir.resolve("stack.db").toString(), SoloBalance.VANILLA)) {
+      initSchema(db);
+      var svc = new TradeTransactionService(db);
+      new MailService(db).listDetailed(1L);
+      exec(db, "DELETE FROM character_inventory WHERE character_id=1 AND tab=1");
+      exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,"
+          + "item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab) "
+          + "VALUES(1,100,0,5000,0,'Consume_Potion_01',12,'MIDDLE',0.0,99,0,1)");
+      for (int slot = 1; slot < 32; slot++) {
+        exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,"
+            + "item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab) "
+            + "VALUES(1," + (100 + slot) + "," + slot + "," + (5000 + slot)
+            + ",0,'Consume_Potion_01',12,'MIDDLE',0.0,99,0,1)");
+      }
+      var session = svc.beginOpenTrade(1L, 2L, "Bob");
+      String tradeId = session.tradeId();
+      svc.putItem(1L, tradeId, 1, 0, 3, 5000L);
+      svc.putCurrency(2L, tradeId, "GOLD", 1_000L);
+      exec(db, "UPDATE character_inventory SET stack_count=98 WHERE character_id=1 AND tab=1 "
+          + "AND slot_index=0");
+      exec(db, "UPDATE game_character SET delete_at='2026-01-01' WHERE id=1");
+      LedgerTotals expectedTotals = snapshotTotals(db);
+
+      svc.cancelTrade(2L, tradeId);
+      check("ROLLED_BACK".equals(svc.getSession(tradeId).status()), label + " status ROLLED_BACK");
+      checkNoHeldEscrow(db, tradeId, label);
+      check(scalar(db, "SELECT stack_count FROM character_inventory WHERE character_id=1 AND tab=1 "
+          + "AND slot_index=0") == 99L, label + " slot 0 merged to 99");
+      check(gold(db, 2L) == 5_000L, label + " Bob gold returned");
+      check(scalar(db, "SELECT count(*) FROM track2_mail m JOIN mail_currency_meta cm "
+          + "ON cm.mail_id=m.id JOIN mail_attachments ma ON ma.mail_id=m.id "
+          + "WHERE m.owner=1 AND m.claimed=0 AND cm.mail_kind='TRADE' AND ma.state='HELD' "
+          + "AND ma.stack_count=2") == 1L,
+          label + " overflow stack remainder delivered as TRADE mail");
+      checkConserved(db, expectedTotals, label + " stack totals conserved");
+    }
+  }
+
+  private static void runSoftDeletedMailSystemGuardAndPhysicalDeleteIsolation() throws Exception {
+    Path dir = Files.createTempDirectory("jfzr-softdel-guard-");
+    try (Database db = new Database(dir.resolve("guard.db").toString(), SoloBalance.VANILLA)) {
+      initSchema(db);
+      exec(db, "INSERT OR REPLACE INTO game_character(id,name,gold,dia,level) "
+          + "VALUES (14,'Dave',5000,1000,60)");
+      exec(db, "UPDATE game_character SET delete_at='2026-01-01' WHERE id=1");
+      new MailService(db).listDetailed(2L);
+
+      // 1. Generic SYSTEM mail still rejects soft-deleted recipient.
+      boolean rejectedSystem = false;
+      try (Connection conn = db.open()) {
+        MailService.deliverCurrencyMail(conn, 1L, "guard-system-softdel", "系统通知", "测试",
+            100, 0L, 0L, "冒险者协会", "SYSTEM");
+      } catch (IllegalArgumentException expected) {
+        rejectedSystem = "System mail recipient is not active".equals(expected.getMessage());
+      }
+      check(rejectedSystem, "generic SYSTEM mail still rejects soft-deleted recipient");
+
+      // 2. Physically deleted participant fails refund and is isolated by recoverPendingEscrows.
+      exec(db, "UPDATE game_character SET delete_at=NULL WHERE id=1");
+      var svc = new TradeTransactionService(db);
+      var bad = svc.beginOpenTrade(14L, 3L, "Carol");
+      svc.putCurrency(14L, bad.tradeId(), "GOLD", 500L);
+      var good = svc.beginOpenTrade(1L, 2L, "Bob");
+      svc.putCurrency(1L, good.tradeId(), "GOLD", 300L);
+      exec(db, "DELETE FROM game_character WHERE id=14");
+
+      expectFail(() -> svc.cancelTrade(3L, bad.tradeId()),
+          "physically deleted participant still fails cancelTrade");
+      var report = TradeTransactionService.recoverPendingEscrows(db);
+      check(report.sessionsRolledBack() == 1 && report.goldReturned() == 300L,
+          "recoverPendingEscrows isolates physically deleted session and recovers healthy sibling");
+      check("ROLLED_BACK".equals(svc.getSession(good.tradeId()).status()),
+          "healthy session rolled back");
+      check("OPEN".equals(svc.getSession(bad.tradeId()).status()),
+          "physically deleted corrupt session left OPEN");
     }
   }
 
