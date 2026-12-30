@@ -256,7 +256,7 @@ public final class P12CombatReports {
     if (handleStageUplink(db, opcode, session, state, buffs, nowMs)) {
       return true;
     }
-    if (handleBuffUplink(opcode, body, state, buffs, nowMs)) {
+    if (handleBuffUplink(opcode, body, session, state, buffs, nowMs)) {
       return true;
     }
     return handleStatusAndGaugeUplink(db, opcode, body, session, state, emitter);
@@ -330,30 +330,88 @@ public final class P12CombatReports {
     return true;
   }
 
+  private static boolean isBuffUplink(int opcode) {
+    return opcode == OP_DETACH_ALL
+        || opcode == OP_DETACH_BY_ID
+        || opcode == OP_DETACH
+        || opcode == OP_DETACH_BY_CAT
+        || opcode == OP_REMOVE_FLOOR
+        || opcode == OP_ADD_FLOOR
+        || opcode == OP_CHANGE_FLOOR;
+  }
+
   private static boolean handleBuffUplink(
-      int opcode, byte[] body, ActorReportState state, BuffTickScheduler buffs, long nowMs) {
+      int opcode,
+      byte[] body,
+      Session session,
+      ActorReportState state,
+      BuffTickScheduler buffs,
+      long nowMs) {
+    if (!isBuffUplink(opcode)) {
+      return false;
+    }
+    if (session == null || session.playerSerial() <= 0) {
+      CombatFloorEffects.warnOwnershipMismatch(opcode, 0, -1);
+      return true;
+    }
+    int ownerSerial = session.playerSerial();
     PacketReader reader = new PacketReader(body);
     switch (opcode) {
-      case OP_DETACH_ALL -> {
-        if (reader.remaining() >= 5) {
-          state.buffDetachCount += buffs.detachAll((int) reader.u32(), reader.u8() != 0, nowMs);
-        }
-      }
-      case OP_DETACH_BY_ID -> CombatFloorEffects.applyDetachById(reader, state, buffs, nowMs);
-      case OP_DETACH -> {
-        if (reader.remaining() >= 8 && buffs.detachBySerial((int) reader.u32(), (int) reader.u32(), nowMs)) {
-          state.buffDetachCount++;
-        }
-      }
-      case OP_DETACH_BY_CAT -> CombatFloorEffects.applyDetachByCategory(reader, state, buffs, nowMs);
-      case OP_REMOVE_FLOOR -> CombatFloorEffects.applyRemoveFloor(reader, state, buffs);
-      case OP_ADD_FLOOR -> CombatFloorEffects.applyAddFloor(reader, state, buffs, nowMs);
-      case OP_CHANGE_FLOOR -> CombatFloorEffects.applyChangeFloor(reader, state, buffs);
+      case OP_DETACH_ALL -> applyDetachAll(reader, ownerSerial, state, buffs, nowMs);
+      case OP_DETACH_BY_ID ->
+          CombatFloorEffects.applyDetachById(reader, ownerSerial, state, buffs, nowMs);
+      case OP_DETACH -> applyDetachBySerial(reader, ownerSerial, state, buffs, nowMs);
+      case OP_DETACH_BY_CAT ->
+          CombatFloorEffects.applyDetachByCategory(reader, ownerSerial, state, buffs, nowMs);
+      case OP_REMOVE_FLOOR ->
+          CombatFloorEffects.applyRemoveFloor(reader, ownerSerial, state, buffs);
+      case OP_ADD_FLOOR ->
+          CombatFloorEffects.applyAddFloor(reader, ownerSerial, state, buffs, nowMs);
+      case OP_CHANGE_FLOOR ->
+          CombatFloorEffects.applyChangeFloor(reader, ownerSerial, state, buffs);
       default -> {
         return false;
       }
     }
     return true;
+  }
+
+  private static void applyDetachAll(
+      PacketReader reader,
+      int ownerSerial,
+      ActorReportState state,
+      BuffTickScheduler buffs,
+      long nowMs) {
+    if (reader.remaining() < 5) {
+      return;
+    }
+    int targetSerial = (int) reader.u32();
+    reader.u8();
+    if (targetSerial != ownerSerial) {
+      CombatFloorEffects.warnOwnershipMismatch(OP_DETACH_ALL, ownerSerial, targetSerial);
+      return;
+    }
+    state.buffDetachCount += buffs.detachAll(ownerSerial, false, nowMs);
+  }
+
+  private static void applyDetachBySerial(
+      PacketReader reader,
+      int ownerSerial,
+      ActorReportState state,
+      BuffTickScheduler buffs,
+      long nowMs) {
+    if (reader.remaining() < 8) {
+      return;
+    }
+    int targetSerial = (int) reader.u32();
+    int buffSerial = (int) reader.u32();
+    if (targetSerial != ownerSerial) {
+      CombatFloorEffects.warnOwnershipMismatch(OP_DETACH, ownerSerial, targetSerial);
+      return;
+    }
+    if (buffs.detachBySerial(ownerSerial, buffSerial, nowMs)) {
+      state.buffDetachCount++;
+    }
   }
 
   private static boolean handleStatusAndGaugeUplink(
