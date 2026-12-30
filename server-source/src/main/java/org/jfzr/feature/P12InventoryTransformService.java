@@ -390,13 +390,14 @@ public final class P12InventoryTransformService {
       overrides.put("IsJackpot", plays % 5 == 0);
       return true;
     }
-    if (opcode == OP_REQUEST_RENAME || opcode == OP_CHANGE_EQUIP_NAME) {
-      String name = P12WireDecoders.tryReadWideStringAt(packet.body(), 6);
-      String safeName = name.isEmpty() ? account : name;
-      overrides.put("AlterationName", safeName);
-      overrides.put("GivenName", safeName);
-      overrides.put("Serial", Math.max(1, characterId));
-      stateDao.upsertProgressionState(characterId, "last_custom_name", safeName, 1);
+    if (opcode == OP_REQUEST_RENAME) {
+      P12TownConvenienceService.handleCharacterRename(
+          stateDao, characterId, clientSession, packet, overrides);
+      return true;
+    }
+    if (opcode == OP_CHANGE_EQUIP_NAME) {
+      P12TownConvenienceService.handleChangeEquipGivenName(
+          stateDao, characterId, clientSession, packet, overrides);
       return true;
     }
     if (opcode == OP_CHANGE_PET_STAT_PCT) {
