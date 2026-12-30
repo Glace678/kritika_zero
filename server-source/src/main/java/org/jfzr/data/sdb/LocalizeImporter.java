@@ -111,7 +111,9 @@ public final class LocalizeImporter {
     }
     var plans = new ArrayList<Plan>();
     for (String column : columns) {
-      if (META.contains(column) || column.endsWith("_cn") || !TEXT_HINT.matcher(column).find()) {
+      if (META.contains(column)
+          || SdbRelationSql.asciiEndsWith(column, "_cn")
+          || !TEXT_HINT.matcher(column).find()) {
         continue;
       }
       var plan = findTranslationPlan(connection, table, column, translations);
@@ -159,8 +161,9 @@ public final class LocalizeImporter {
     String name = plan.column() + "_cn";
     String translated = quote(name);
     try (var query = connection.createStatement()) {
-      if (!columns.contains(name)) {
+      if (!SdbRelationSql.hasColumn(columns, name)) {
         query.executeUpdate("ALTER TABLE " + table + " ADD COLUMN " + translated + " TEXT");
+        columns.add(name);
       }
       String direct = "UPDATE " + table + " SET " + translated
           + " = (SELECT zh FROM locale_text WHERE key=" + table + "." + source + ")"

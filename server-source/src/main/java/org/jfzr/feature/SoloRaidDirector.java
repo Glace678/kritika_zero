@@ -17,13 +17,19 @@ import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneOffset;
 import java.time.temporal.WeekFields;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.regex.Pattern;
 import javax.xml.XMLConstants;
 import javax.xml.parsers.DocumentBuilderFactory;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
+import org.jfzr.data.dao.RewardInventory;
+import org.w3c.dom.Document;
 import org.w3c.dom.Element;
 import org.xml.sax.InputSource;
 
@@ -133,13 +139,89 @@ public final class SoloRaidDirector {
     }
   }
 
+  public record RegionMetadata(
+      String regionId, int maxPhases, int maxMembers, int clearLimitSeconds, List<String> stageIds) {}
+
   private static final Map<Path, Map<String, Rule>> CACHE =
       new java.util.concurrent.ConcurrentHashMap<>();
 
+  private static final Map<Path, Map<String, Integer>> REGION_PHASES_CACHE =
+      new java.util.concurrent.ConcurrentHashMap<>();
+
+  private static final Map<Path, Map<String, RegionMetadata>> REGION_CACHE =
+      new java.util.concurrent.ConcurrentHashMap<>();
+
+  private static volatile Path defaultResourceRoot;
+
+  public static void setDefaultResourceRoot(Path root) {
+    defaultResourceRoot = root == null ? null : root.toAbsolutePath().normalize();
+  }
   public static Map<String, Rule> catalog(Path root) {
     return CACHE.computeIfAbsent(root.toAbsolutePath().normalize(), SoloRaidDirector::parse);
   }
 
+  public static Map<String, Integer> regionMaxPhases(Path root) {
+    if (root == null) {
+      throw new IllegalArgumentException("resourceRoot required");
+    }
+    return REGION_PHASES_CACHE.computeIfAbsent(
+        root.toAbsolutePath().normalize(), SoloRaidDirector::parseRegionMaxPhases);
+  }
+
+  public static Map<String, RegionMetadata> regionCatalog(Path root) {
+    if (root == null) {
+      return Map.of();
+    }
+    Path normalized = root.toAbsolutePath().normalize();
+    return REGION_CACHE.computeIfAbsent(normalized, SoloRaidDirector::buildRegionCatalog);
+  }
+
+  public static RegionMetadata regionMetadata(Path root, String regionId) {
+    String normalized = normalizeRegionId(regionId);
+    if (normalized == null || root == null) {
+      return null;
+    }
+    return regionCatalog(root).get(normalized);
+  }
+
+  public static RegionMetadata resolveRegionMetadata(String regionId) {
+    String normalized = normalizeRegionId(regionId);
+    String safeRegion = normalized == null ? "RgRd01" : normalized;
+    Path root = defaultResourceRoot;
+    if (root != null) {
+      RegionMetadata configured = regionCatalog(root).get(safeRegion);
+      if (configured != null) {
+        return configured;
+      }
+    }
+    return new RegionMetadata(safeRegion, 3, 8, 1800, List.of());
+  }
+
+  private static Map<String, RegionMetadata> buildRegionCatalog(Path root) {
+    Map<String, Rule> stageRules = catalog(root);
+    if (stageRules.isEmpty()) {
+      return Map.of();
+    }
+    Map<String, Integer> maxPhases = new LinkedHashMap<>();
+    Map<String, Integer> maxMembers = new LinkedHashMap<>();
+    Map<String, Integer> clearLimits = new LinkedHashMap<>();
+    Map<String, List<String>> stagesByRegion = new LinkedHashMap<>();
+    for (var entry : stageRules.entrySet()) {
+      Rule rule = entry.getValue();
+      String region = rule.region();
+      maxPhases.merge(region, rule.step(), Math::max);
+      maxMembers.merge(region, rule.members(), Math::max);
+      clearLimits.merge(region, rule.seconds(), Math::max);
+      stagesByRegion.computeIfAbsent(region, ignored -> new ArrayList<>()).add(entry.getKey());
+    }
+    Map<String, RegionMetadata> result = new LinkedHashMap<>();
+    for (String region : stagesByRegion.keySet()) {
+      result.put(region, new RegionMetadata(
+          region, maxPhases.get(region), maxMembers.get(region),
+          clearLimits.get(region), List.copyOf(stagesByRegion.get(region))));
+    }
+    return Map.copyOf(result);
+  }
   private static String field(Element element, String name) {
     for (var node = element.getFirstChild(); node != null; node = node.getNextSibling()) {
       if (node instanceof Element currentElement && name.equals(currentElement.getTagName())) {
@@ -154,10 +236,19 @@ public final class SoloRaidDirector {
     return Integer.parseInt(field(element, field));
   }
 
-  private static Map<String, Rule> parse(Path root) {
+  private static Element childElement(Element parent, String tagName) {
+    for (var node = parent.getFirstChild(); node != null; node = node.getNextSibling()) {
+      if (node instanceof Element current && tagName.equals(current.getTagName())) {
+        return current;
+      }
+    }
+    return null;
+  }
+
+  private static Document parseRaidInfoDocument(Path root) {
     Path file = root.resolve("Common/Database/RaidInfo_CN.xml");
     if (!Files.isRegularFile(file)) {
-      return Map.of();
+      return null;
     }
 
     try {
@@ -172,17 +263,64 @@ public final class SoloRaidDirector {
               : StandardCharsets.UTF_8;
       String text = new String(bytes, charset);
       var source = new InputSource(new java.io.StringReader(text.substring(text.indexOf('<'))));
-      var doc = factory.newDocumentBuilder().parse(source);
-      var map = new LinkedHashMap<String, Rule>();
-      var lists = doc.getElementsByTagName("StageInfos");
-      for (int i = 0; i < lists.getLength(); ++i) {
-        add((Element) lists.item(i), map);
-      }
-
-      return Map.copyOf(map);
+      return factory.newDocumentBuilder().parse(source);
     } catch (Exception ex) {
       throw new IllegalArgumentException("Malformed raid rules", ex);
     }
+  }
+
+  private static Map<String, Rule> parse(Path root) {
+    Document doc = parseRaidInfoDocument(root);
+    if (doc == null) {
+      return Map.of();
+    }
+    var map = new LinkedHashMap<String, Rule>();
+    var lists = doc.getElementsByTagName("StageInfos");
+    for (int i = 0; i < lists.getLength(); ++i) {
+      add((Element) lists.item(i), map);
+    }
+    return Map.copyOf(map);
+  }
+
+  private static Map<String, Integer> parseRegionMaxPhases(Path root) {
+    Document doc = parseRaidInfoDocument(root);
+    if (doc == null) {
+      return Map.of();
+    }
+    var result = new LinkedHashMap<String, Integer>();
+    var regionLists = doc.getElementsByTagName("RegionInfos");
+    for (int i = 0; i < regionLists.getLength(); ++i) {
+      collectRegionPhases((Element) regionLists.item(i), result);
+    }
+    return Map.copyOf(result);
+  }
+
+  private static void collectRegionPhases(Element regionInfos, Map<String, Integer> result) {
+    for (var node = regionInfos.getFirstChild(); node != null; node = node.getNextSibling()) {
+      if (!(node instanceof Element item) || !"item".equals(item.getTagName())) {
+        continue;
+      }
+      String regionId = normalizeRegionId(field(item, "key"));
+      Element valueEl = childElement(item, "value");
+      Element stepInfos = valueEl == null ? null : childElement(valueEl, "StepInfos");
+      int stepCount = stepInfos == null ? 0 : countUniqueSteps(stepInfos);
+      if (regionId != null && stepCount >= 1 && stepCount <= 16) {
+        result.put(regionId, stepCount);
+      }
+    }
+  }
+
+  private static int countUniqueSteps(Element stepInfos) {
+    Set<Integer> steps = new LinkedHashSet<>();
+    for (var node = stepInfos.getFirstChild(); node != null; node = node.getNextSibling()) {
+      if (node instanceof Element stepItem && "item".equals(stepItem.getTagName())) {
+        int step = value(stepItem, "key");
+        if (step >= 1) {
+          steps.add(step);
+        }
+      }
+    }
+    return steps.size();
   }
 
   private static void add(Element list, Map<String, Rule> map) {
@@ -202,7 +340,26 @@ public final class SoloRaidDirector {
     }
   }
 
+  public static final String DEFAULT_REGION_ID = "RgRd01";
   public static final int DEFAULT_MAX_RETRIES = 3;
+
+  public record RegionSpec(
+      String regionId, int maxPhases, String waitingVillageId, int clearLimitSeconds) {}
+
+  public static RegionSpec resolveRegionSpec(String regionId) {
+    String normalized = normalizeRegionId(regionId);
+    String target = normalized == null ? DEFAULT_REGION_ID : normalized;
+    return switch (target) {
+      case "RgRd01" -> new RegionSpec("RgRd01", 3, "RgRd01_WaitingVillage", 1800);
+      case "RgRd02" -> new RegionSpec("RgRd02", 3, "RgRd02_WaitingVillage", 1800);
+      case "RgRd03" -> new RegionSpec("RgRd03", 4, "RgRd03_WaitingVillage", 2400);
+      case "RgRd04" -> new RegionSpec("RgRd04", 3, "RgRd04_WaitingVillage", 1800);
+      case "RgRd05" -> new RegionSpec("RgRd05", 4, "RgRd05_WaitingVillage", 2400);
+      case "RgRd06" -> new RegionSpec("RgRd06", 3, "RgRd06_WaitingVillage", 1800);
+      case "RgRd07" -> new RegionSpec("RgRd07", 5, "RgRd07_WaitingVillage", 3000);
+      default -> new RegionSpec(target, 3, target + "_WaitingVillage", 1800);
+    };
+  }
 
   private static final Pattern WEEK_KEY_PATTERN =
       Pattern.compile("^(\\d{4})-W(0[1-9]|[1-4]\\d|5[0-3])$");
@@ -220,12 +377,48 @@ public final class SoloRaidDirector {
       int retryCount,
       boolean weeklyLocked) {}
 
+  public record ClearReward(String itemId, int quantity) {
+    public ClearReward {
+      if (itemId == null || itemId.isBlank() || quantity <= 0) {
+        throw new BusinessRejectionException("invalid_solo_raid_reward");
+      }
+    }
+  }
+
   public static String weekKey(Instant instant) {
     Instant target = instant == null ? Instant.now() : instant;
     var date = target.atZone(ZoneOffset.UTC).toLocalDate();
     int year = date.get(WeekFields.ISO.weekBasedYear());
     int week = date.get(WeekFields.ISO.weekOfWeekBasedYear());
     return String.format("%d-W%02d", year, week);
+  }
+
+  public static RunState startRun(
+      P12WaveStateDao dao, long characterId, String regionId, String weekKey, Path resourceRoot) {
+    NormalizedKey key = requireKey(dao, characterId, regionId, weekKey);
+    Integer xmlPhases = regionMaxPhases(resourceRoot).get(key.regionId());
+    if (xmlPhases == null) {
+      throw new BusinessRejectionException("unknown_solo_raid_region");
+    }
+    return startRun(dao, characterId, key.regionId(), xmlPhases, key.weekKey());
+  }
+
+  public static RunState startRun(
+      P12WaveStateDao dao,
+      long characterId,
+      String regionId,
+      int maxPhases,
+      String weekKey,
+      Path resourceRoot) {
+    NormalizedKey key = requireKey(dao, characterId, regionId, weekKey);
+    Integer xmlPhases = regionMaxPhases(resourceRoot).get(key.regionId());
+    if (xmlPhases == null) {
+      throw new BusinessRejectionException("unknown_solo_raid_region");
+    }
+    if (maxPhases != xmlPhases) {
+      throw new BusinessRejectionException("solo_raid_phases_mismatch");
+    }
+    return startRun(dao, characterId, key.regionId(), xmlPhases, key.weekKey());
   }
 
   public static RunState startRun(
@@ -265,11 +458,14 @@ public final class SoloRaidDirector {
       return existing;
     }
     if ("FAILED".equals(existing.status())) {
+      if (existing.maxPhases() != maxPhases) {
+        throw new BusinessRejectionException("solo_raid_phases_mismatch");
+      }
       execSql(conn,
-          "UPDATE p9_solo_raid_progress SET current_phase=1, max_phases=?, status='IN_PROGRESS', "
+          "UPDATE p9_solo_raid_progress SET current_phase=1, status='IN_PROGRESS', "
               + "retry_count=0, updated_at=? WHERE character_id=? AND region_id=? AND week_key=?",
-          maxPhases, Instant.now().getEpochSecond(), characterId, key.regionId(), key.weekKey());
-      return new RunState(characterId, key.regionId(), key.weekKey(), 1, maxPhases,
+          Instant.now().getEpochSecond(), characterId, key.regionId(), key.weekKey());
+      return new RunState(characterId, key.regionId(), key.weekKey(), 1, existing.maxPhases(),
           "IN_PROGRESS", existing.failCount(), 0, false);
     }
     throw new BusinessRejectionException("invalid_solo_raid_state");
@@ -277,10 +473,17 @@ public final class SoloRaidDirector {
 
   public static RunState advancePhase(
       P12WaveStateDao dao, long characterId, String regionId, int expectedPhase, String weekKey) {
+    return advancePhase(dao, characterId, regionId, expectedPhase, weekKey, List.of());
+  }
+
+  public static RunState advancePhase(
+      P12WaveStateDao dao, long characterId, String regionId, int expectedPhase, String weekKey,
+      List<ClearReward> clearRewards) {
     NormalizedKey key = requireKey(dao, characterId, regionId, weekKey);
     if (expectedPhase < 1) {
       throw new BusinessRejectionException("invalid_solo_raid_phase");
     }
+    List<ClearReward> rewards = normalizeRewards(clearRewards);
     return dao.runAtomic(true, conn -> {
       ensureSoloRaidSchema(conn);
       if (hasWeeklyLock(conn, characterId, key.regionId(), key.weekKey())) {
@@ -300,13 +503,41 @@ public final class SoloRaidDirector {
       updateProgress(conn, characterId, key.regionId(), key.weekKey(), nextPhase, nextStatus,
           cur.failCount(), cur.retryCount(), now);
       if (cleared) {
-        execSql(conn,
-            "INSERT OR IGNORE INTO p9_solo_raid_weekly_lock(character_id,region_id,week_key,cleared_at) VALUES(?,?,?,?)",
-            characterId, key.regionId(), key.weekKey(), now);
+        writeWeeklyLock(conn, characterId, key.regionId(), key.weekKey(), now);
+        grantClearRewards(conn, characterId, rewards);
       }
       return new RunState(characterId, key.regionId(), key.weekKey(), nextPhase, cur.maxPhases(),
           nextStatus, cur.failCount(), cur.retryCount(), cleared);
     });
+  }
+
+  private static List<ClearReward> normalizeRewards(List<ClearReward> clearRewards) {
+    if (clearRewards == null || clearRewards.isEmpty()) {
+      return List.of();
+    }
+    for (ClearReward reward : clearRewards) {
+      if (reward == null) {
+        throw new BusinessRejectionException("invalid_solo_raid_reward");
+      }
+    }
+    return List.copyOf(clearRewards);
+  }
+
+  private static void grantClearRewards(
+      Connection conn, long characterId, List<ClearReward> rewards) throws SQLException {
+    for (ClearReward reward : rewards) {
+      try {
+        RewardInventory.give(conn, characterId, reward.itemId(), reward.quantity());
+      } catch (RewardInventory.Full full) {
+        throw new BusinessRejectionException("solo_raid_inventory_full");
+      } catch (IllegalArgumentException invalid) {
+        throw new BusinessRejectionException("invalid_solo_raid_reward");
+      } catch (SQLException | RuntimeException failure) {
+        throw failure;
+      } catch (Exception failure) {
+        throw new SQLException("Solo raid reward inventory grant failed", failure);
+      }
+    }
   }
 
   public static RunState failPhase(
@@ -359,9 +590,8 @@ public final class SoloRaidDirector {
     if (key == null) {
       return false;
     }
-    return dao.runAtomic(false, conn ->
-        tableExists(conn, "p9_solo_raid_weekly_lock")
-            && hasWeeklyLock(conn, characterId, key.regionId(), key.weekKey()));
+    return runReadOnly(dao, conn ->
+        hasWeeklyLock(conn, characterId, key.regionId(), key.weekKey()));
   }
 
   public static RunState queryRunState(
@@ -370,13 +600,24 @@ public final class SoloRaidDirector {
     if (key == null) {
       return null;
     }
-    return dao.runAtomic(false, conn ->
+    return runReadOnly(dao, conn ->
         tableExists(conn, "p9_solo_raid_progress")
             ? loadRunState(conn, characterId, key.regionId(), key.weekKey())
             : null);
   }
 
-  private static String normalizeRegionId(String regionId) {
+  private static <T> T runReadOnly(P12WaveStateDao dao, P12WaveStateDao.SqlWriteWork<T> work) {
+    if (dao.usesBatchEngine()) {
+      return dao.runRead(work);
+    }
+    try (Connection conn = dao.database().open()) {
+      return work.execute(conn);
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Solo raid read failed", failure);
+    }
+  }
+
+  public static String normalizeRegionId(String regionId) {
     if (regionId == null) {
       return null;
     }
@@ -384,7 +625,7 @@ public final class SoloRaidDirector {
     return trimmed.isEmpty() ? null : trimmed;
   }
 
-  private static String normalizeWeekKey(String weekKey) {
+  public static String normalizeWeekKey(String weekKey) {
     if (weekKey == null) {
       return null;
     }
@@ -461,11 +702,38 @@ public final class SoloRaidDirector {
     return existsRow(conn, "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?", tableName);
   }
 
+  private static void writeWeeklyLock(
+      Connection conn, long characterId, String regionId, String weekKey, long nowSeconds)
+      throws SQLException {
+    execSql(conn,
+        "INSERT OR IGNORE INTO p9_solo_raid_weekly_lock(character_id,region_id,week_key,cleared_at) VALUES(?,?,?,?)",
+        characterId, regionId, weekKey, nowSeconds);
+    try (Statement st = conn.createStatement()) {
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS raid_weekly_lockout ("
+              + "character_id INTEGER NOT NULL, region_id TEXT NOT NULL, week_key TEXT NOT NULL, "
+              + "clear_count INTEGER NOT NULL DEFAULT 0, last_raid_serial INTEGER NOT NULL DEFAULT 0, "
+              + "cleared_at INTEGER NOT NULL, PRIMARY KEY (character_id, region_id, week_key))");
+    }
+    execSql(conn,
+        "INSERT INTO raid_weekly_lockout(character_id,region_id,week_key,clear_count,"
+            + "last_raid_serial,cleared_at) VALUES(?,?,?,1,0,?) "
+            + "ON CONFLICT(character_id,region_id,week_key) DO UPDATE SET "
+            + "clear_count=MAX(clear_count, 1), cleared_at=excluded.cleared_at",
+        characterId, regionId, weekKey, nowSeconds * 1000L);
+  }
+
   private static boolean hasWeeklyLock(
       Connection conn, long characterId, String regionId, String weekKey) throws SQLException {
-    return tableExists(conn, "p9_solo_raid_weekly_lock")
+    if (tableExists(conn, "p9_solo_raid_weekly_lock")
         && existsRow(conn,
             "SELECT COUNT(*) FROM p9_solo_raid_weekly_lock WHERE character_id=? AND region_id=? AND week_key=?",
+            characterId, regionId, weekKey)) {
+      return true;
+    }
+    return tableExists(conn, "raid_weekly_lockout")
+        && existsRow(conn,
+            "SELECT COUNT(*) FROM raid_weekly_lockout WHERE character_id=? AND region_id=? AND week_key=? AND clear_count > 0",
             characterId, regionId, weekKey);
   }
 

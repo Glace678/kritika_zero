@@ -22,6 +22,7 @@ final class TradeEscrowBook {
   static final ConcurrentHashMap<String, Long> OFFER_UPDATED_MS = new ConcurrentHashMap<>();
   static final ConcurrentHashMap<String, ConcurrentHashMap<Long, Integer>> QUANTITIES =
       new ConcurrentHashMap<>();
+  static final ConcurrentHashMap<String, P12WaveStateDao> TRADE_DAOS = new ConcurrentHashMap<>();
 
   private TradeEscrowBook() {}
 
@@ -79,6 +80,7 @@ final class TradeEscrowBook {
     FIRST_APPROVER.remove(escrow.tradeId());
     OFFER_UPDATED_MS.remove(escrow.tradeId());
     QUANTITIES.remove(escrow.tradeId());
+    TRADE_DAOS.remove(escrow.tradeId());
     if (escrow.initiatorId() > 0) {
       CHAR_TO_TRADE.remove(escrow.initiatorId(), escrow.tradeId());
     }
@@ -113,6 +115,8 @@ final class TradeEscrowBook {
   }
 
   private static void cancelInMemoryTrade(String tradeId, int charId, boolean[] cancelled) {
+    TradeEscrowState[] rolledBack = new TradeEscrowState[1];
+    P12WaveStateDao[] daoHolder = new P12WaveStateDao[1];
     TRADES_BY_ID.computeIfPresent(tradeId, (id, existing) -> {
       if (existing.initiatorId() != charId && existing.partnerId() != charId) {
         return existing;
@@ -120,10 +124,15 @@ final class TradeEscrowBook {
       if ("COMMITTED".equals(existing.status()) || "ROLLED_BACK".equals(existing.status())) {
         return existing;
       }
+      daoHolder[0] = TRADE_DAOS.get(id);
       removeTradeIndex(existing);
+      rolledBack[0] = withStatus(existing, "ROLLED_BACK");
       cancelled[0] = true;
       return null;
     });
+    if (rolledBack[0] != null && daoHolder[0] != null) {
+      persistEscrow(daoHolder[0], rolledBack[0]);
+    }
   }
 
   static int resolvePartyId(int characterId, String actorName) {
@@ -144,13 +153,13 @@ final class TradeEscrowBook {
     if (pendingId != null) {
       TradeEscrowState[] joinedHolder = new TradeEscrowState[1];
       TRADES_BY_ID.computeIfPresent(pendingId, (id, invited) -> {
-        if (invited.initiatorId() == partyId || invited.partnerId() != 0
-            || "LOCKED".equals(invited.status())) {
+        if (!"PENDING".equals(invited.status()) || invited.initiatorId() == partyId
+            || invited.partnerId() != 0) {
           return invited;
         }
         TradeEscrowState joined = new TradeEscrowState(invited.tradeId(), invited.initiatorId(),
             partyId, invited.targetName(), invited.gold(), invited.dia(), invited.partnerGold(),
-            invited.partnerDia(), invited.itemsA(), invited.itemsB(), invited.status());
+            invited.partnerDia(), invited.itemsA(), invited.itemsB(), "PENDING");
         joinedHolder[0] = joined;
         return joined;
       });
@@ -160,11 +169,7 @@ final class TradeEscrowBook {
         return pendingId;
       }
     }
-    String soloId = "tr-" + partyId;
-    TradeEscrowState created =
-        new TradeEscrowState(soloId, partyId, 0, "Partner", 0L, 0L, 0L, Set.of(), Set.of(), "OPEN");
-    storeTrade(created);
-    return soloId;
+    return "";
   }
 
   private static String findPendingTargetKey(
@@ -186,8 +191,13 @@ final class TradeEscrowBook {
   }
 
   static void persistEscrow(P12WaveStateDao stateDao, TradeEscrowState escrow) {
-    if ("ESCROW".equals(escrow.status())) {
-      OFFER_UPDATED_MS.put(escrow.tradeId(), System.currentTimeMillis());
+    if (stateDao == null) {
+      return;
+    }
+    if ("COMMITTED".equals(escrow.status()) || "ROLLED_BACK".equals(escrow.status())) {
+      TRADE_DAOS.remove(escrow.tradeId());
+    } else {
+      TRADE_DAOS.put(escrow.tradeId(), stateDao);
     }
     stateDao.upsertTradeEscrow(escrow.tradeId(), escrow.initiatorId(), escrow.partnerId(),
         escrow.gold(), escrow.partnerGold(), escrow.dia(), escrow.partnerDia(),

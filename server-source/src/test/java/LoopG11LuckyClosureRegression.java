@@ -3,6 +3,7 @@
 // 【线程模型与不变量】单测独占隔离临时 SQLite 库，校验重复锁零扣费、复式借贷平衡与协议榜单非空零残留字节。
 // 【安全修改指南】以 java -ea LoopG11LuckyClosureRegression 运行，不得修改正式玩家存档或原版经济费率。
 
+import io.netty.channel.embedded.EmbeddedChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -11,17 +12,20 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.feature.P12EconomyService;
 import org.jfzr.feature.P12WaveRouter;
+import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.session.Session;
+import org.jfzr.session.Stage;
 
 public final class LoopG11LuckyClosureRegression {
   private static final int TAG_LUCKY_NUMBERS_RANKS = 10855;
@@ -33,6 +37,108 @@ public final class LoopG11LuckyClosureRegression {
   private record WireRankRow(int rank, long characterId, String name, int drawCount, long bestNumber) {}
 
   private record WireRankReply(boolean syncUi, List<WireRankRow> rows) {}
+
+  private static Map<String, Object> decodeDrawWireReply(Packet reply) {
+    PacketReader reader = new PacketReader(reply.body());
+    int result = (int) reader.u32();
+    List<Long> numbers = readU32Array(reader, 24972);
+    List<Long> history = readU32Array(reader, 732);
+    List<WireRankRow> ranks = readRankArray(reader, TAG_LUCKY_NUMBERS_RANKS, P12EconomyService.LUCKY_RANK_ENTRY_TYPE16);
+    check(reader.remaining() == 0, "0x244C draw reply has 0 unread wire bytes");
+    return Map.of("Result", result, "Numbers", numbers, "History", history, "Ranks", ranks);
+  }
+
+  private static Map<String, Object> decodeLanternDrawWireReply(Packet reply) {
+    PacketReader reader = new PacketReader(reply.body());
+    int result = (int) reader.u32();
+    long luckyCount = reader.u32();
+    List<Long> successCounts = readU32Array(reader, 51530);
+    List<Long> drawResults = readU32Array(reader, 20979);
+    List<WireRankRow> ranks = readRankArray(reader, 59689, P12EconomyService.LUCKY_LANTERN_RANK_ENTRY_TYPE16);
+    check(reader.remaining() == 0, "0x42CB lantern draw reply has 0 unread wire bytes");
+    return Map.of(
+        "Result", result,
+        "LuckyCount", luckyCount,
+        "SuccessCounts", successCounts,
+        "DrawResults", drawResults,
+        "Ranks", ranks);
+  }
+
+  private static Map<String, Object> decodeRerollWireReply(Packet reply) {
+    PacketReader reader = new PacketReader(reply.body());
+    int result = (int) reader.u32();
+    long type = reader.u32();
+    int boardEntries = readU32MapSize(reader, 50771);
+    check(reader.u16() == 15191 && reader.u16() == 63617, "0xCD42 BoardInfo struct_hdr");
+    boolean isFixed = reader.u8() == 1;
+    boolean recvBoth = reader.u8() == 1;
+    boolean recvStage = reader.u8() == 1;
+    boolean recvLevel = reader.u8() == 1;
+    long rerollCount = reader.u32();
+    long rewardRerollCount = reader.u32();
+    check(reader.u16() == 61304 && reader.u16() == P12BinaryWireCodec.DATETIME_TYPE_TAG, "0xCD42 UpdateTime hdr");
+    long updateTime = reader.u64();
+    int rewardEntries = readU32MapSize(reader, 53179);
+    check(reader.remaining() == 0, "0xCD42 reroll reply has 0 unread wire bytes");
+    if (result == 0) {
+      check(boardEntries > 0 && rewardEntries > 0 && updateTime > 0L,
+          "0xCD42 populates BoardData, RewardData, and UpdateTime");
+    } else {
+      check(boardEntries == 0 && rewardEntries == 0 && updateTime == 0L,
+          "rejected 0xCD42 leaves BoardData, RewardData, and UpdateTime empty");
+    }
+    return Map.of(
+        "Result", result,
+        "Type", type,
+        "IsFixed", isFixed,
+        "IsReceiveBothJackpot", recvBoth,
+        "IsReceiveStageJackpot", recvStage,
+        "IsReceiveLevelJackpot", recvLevel,
+        "RerollCount", rerollCount,
+        "RewardRerollCount", rewardRerollCount,
+        "UpdateTime", updateTime);
+  }
+
+  private static List<Long> readU32Array(PacketReader reader, int expectedFieldTag) {
+    check(reader.u16() == expectedFieldTag, "u32 array field tag " + expectedFieldTag);
+    check(reader.u16() == P12BinaryWireCodec.ARRAY_TYPE_TAG, "u32 array container type tag");
+    int count = (int) reader.u32();
+    List<Long> values = new ArrayList<>(count);
+    for (int i = 0; i < count; i++) {
+      values.add(reader.u32());
+    }
+    return values;
+  }
+
+  private static int readU32MapSize(PacketReader reader, int expectedFieldTag) {
+    check(reader.u16() == expectedFieldTag, "u32 map field tag " + expectedFieldTag);
+    check(reader.u16() == P12BinaryWireCodec.MAP_TYPE_TAG, "u32 map container type tag");
+    int count = (int) reader.u32();
+    for (int i = 0; i < count; i++) {
+      reader.u32();
+      reader.u32();
+    }
+    return count;
+  }
+
+  private static List<WireRankRow> readRankArray(
+      PacketReader reader, int expectedFieldTag, int expectedElemType) {
+    check(reader.u16() == expectedFieldTag, "rank array field tag matches schema");
+    check(reader.u16() == P12BinaryWireCodec.ARRAY_TYPE_TAG, "rank array container type tag");
+    int count = (int) reader.u32();
+    List<WireRankRow> rows = new ArrayList<>(count);
+    for (int i = 0; i < count; i++) {
+      check(reader.u16() == P12BinaryWireCodec.itemTag16(i), "rank item tag " + i);
+      check(reader.u16() == expectedElemType, "rank item type16 " + i);
+      int rank = (int) reader.u32();
+      long charId = reader.u64();
+      String name = readWstr(reader);
+      int drawCount = (int) reader.u32();
+      long bestNumber = reader.u32();
+      rows.add(new WireRankRow(rank, charId, name, drawCount, bestNumber));
+    }
+    return rows;
+  }
 
   private static void check(boolean cond, String label) {
     assertions++;
@@ -48,6 +154,32 @@ public final class LoopG11LuckyClosureRegression {
     s.playerSerial(charId * 10);
     s.account(name);
     return s;
+  }
+
+  private static Session makeOnlineSession(EmbeddedChannel ch, int charId, long accountId, String name) {
+    Session s = new Session("lucky-closure-online-" + charId, ch, Stage.GAME);
+    s.characterId(charId);
+    s.accountId(accountId);
+    s.playerSerial(charId * 10);
+    s.account(name);
+    return s;
+  }
+
+  private static byte[] wrapNativeEnvelope(int opcode, byte[] payload, int sequence) {
+    byte[] body = Arrays.copyOf(payload, payload.length + 3);
+    body[payload.length] = (byte) sequence;
+    byte[] frame = FrameCodec.packetBuffer(FrameCodec.HASH_NETSTREAM, opcode, body);
+    int checksum = 0;
+    for (int offset = 0; offset < frame.length - 2; offset++) {
+      checksum ^= Byte.toUnsignedInt(frame[offset]) << 8;
+      for (int bit = 0; bit < Byte.SIZE; bit++) {
+        int poly = (checksum & 0x8000) == 0 ? 0 : 0x8005;
+        checksum = ((checksum << 1) ^ poly) & 0xFFFF;
+      }
+    }
+    body[payload.length + 1] = (byte) (checksum >>> 8);
+    body[payload.length + 2] = (byte) checksum;
+    return body;
   }
 
   private static void exec(Database db, String sql) throws Exception {
@@ -77,8 +209,29 @@ public final class LoopG11LuckyClosureRegression {
     return sink.get(0);
   }
 
+  private static Map<String, Object> decodeChangeNumberWireReply(Packet reply) {
+    PacketReader reader = new PacketReader(reply.body());
+    int result = (int) reader.u32();
+    long number = reader.u32();
+    List<WireRankRow> ranks = readRankArray(reader, TAG_LUCKY_NUMBERS_RANKS, P12EconomyService.LUCKY_RANK_ENTRY_TYPE16);
+    check(reader.remaining() == 0, "0x1D57 change number reply has 0 unread wire bytes");
+    return Map.of("Result", result, "Number", number, "Ranks", ranks);
+  }
+
   private static Map<String, Object> dispatchDecoded(Database db, Session actor, int opcode, byte[] body) {
     Packet reply = dispatchPacket(db, actor, opcode, body);
+    if (opcode == P12EconomyService.OP_LUCKY_CHANGE_NUMBER) {
+      return decodeChangeNumberWireReply(reply);
+    }
+    if (opcode == P12EconomyService.OP_LUCKY_DRAW) {
+      return decodeDrawWireReply(reply);
+    }
+    if (opcode == P12EconomyService.OP_LUCKY_DRAW_LANTERN) {
+      return decodeLanternDrawWireReply(reply);
+    }
+    if (opcode == P12EconomyService.OP_LUCKY_REROLL_AFFIX) {
+      return decodeRerollWireReply(reply);
+    }
     return P12BinaryWireCodec.decodeReply(P12BinaryWireCodec.route(opcode), reply.body());
   }
 
@@ -280,11 +433,81 @@ public final class LoopG11LuckyClosureRegression {
           + " AND reason_opcode IN (9292,17099,49502,52546)") == 14L,
           "all 14 journal sides recorded with expected lucky opcodes and system:sink:lucky");
 
+      // 6. Online EmbeddedChannel EconomyEnvelope & replay checks for Lucky Numbers write operations
+      verifyOnlineLuckyEnvelopeAndReplay(db);
+
       System.out.println("{\"loopG11LuckyClosureAssertions\":" + assertions + ",\"status\":\"PASS\"}");
     } finally {
       try (var walk = Files.walk(tempDir)) {
         walk.sorted((a, b) -> b.compareTo(a)).forEach(p -> p.toFile().delete());
       }
+    }
+  }
+
+  private static void verifyOnlineLuckyEnvelopeAndReplay(Database db) throws Exception {
+    EmbeddedChannel ch = new EmbeddedChannel();
+    try {
+      Session onlineBob = makeOnlineSession(ch, 102, 2L, "Bob");
+      long bobGold = queryLong(db, "SELECT gold FROM game_character WHERE id=102");
+
+      // Bare packets on online channel must be rejected with 0 gold deducted
+      byte[] rawPick4 = new PacketWriter().u32(42).toByteArray();
+      check(((Number) dispatchDecoded(db, onlineBob, P12EconomyService.OP_LUCKY_CHANGE_NUMBER, rawPick4)
+          .get("Result")).intValue() == 1, "bare 0x1D57 rejected on online channel");
+      check(((Number) dispatchDecoded(db, onlineBob, P12EconomyService.OP_LUCKY_DRAW, new byte[0])
+          .get("Result")).intValue() == 1, "bare 0x244C rejected on online channel");
+      check(((Number) dispatchDecoded(db, onlineBob, P12EconomyService.OP_LUCKY_FIX_AFFIX,
+          new PacketWriter().u32(1).toByteArray()).get("Result")).intValue() == 1,
+          "bare 0xC15E rejected on online channel");
+      check(((Number) dispatchDecoded(db, onlineBob, P12EconomyService.OP_LUCKY_REROLL_AFFIX, new byte[0])
+          .get("Result")).intValue() == 1, "bare 0xCD42 rejected on online channel");
+      check(queryLong(db, "SELECT gold FROM game_character WHERE id=102") == bobGold,
+          "bare online lucky writes leave Bob gold untouched");
+
+      // Tampered checksum rejected
+      byte[] badPick7 = wrapNativeEnvelope(P12EconomyService.OP_LUCKY_CHANGE_NUMBER, rawPick4, 1);
+      badPick7[badPick7.length - 1] ^= 0x0F;
+      check(((Number) dispatchDecoded(db, onlineBob, P12EconomyService.OP_LUCKY_CHANGE_NUMBER, badPick7)
+          .get("Result")).intValue() == 1, "tampered CRC16 0x1D57 rejected on online channel");
+
+      // Valid enveloped 0x1D57 (seq=1) succeeds; replayed seq=1 rejected
+      byte[] okPick7 = wrapNativeEnvelope(P12EconomyService.OP_LUCKY_CHANGE_NUMBER, rawPick4, 1);
+      Map<String, Object> pickRes = dispatchDecoded(db, onlineBob, P12EconomyService.OP_LUCKY_CHANGE_NUMBER, okPick7);
+      check(((Number) pickRes.get("Result")).intValue() == 0 && Long.valueOf(42L).equals(pickRes.get("Number")),
+          "valid 7-byte online 0x1D57 accepted");
+      check(((Number) dispatchDecoded(db, onlineBob, P12EconomyService.OP_LUCKY_CHANGE_NUMBER, okPick7)
+          .get("Result")).intValue() == 1, "replayed seq=1 online 0x1D57 rejected");
+
+      // Valid enveloped 0x244C (seq=2), 0xC15E (seq=3), 0xCD42 (seq=4), 0x42CB (seq=5)
+      byte[] okDraw = wrapNativeEnvelope(P12EconomyService.OP_LUCKY_DRAW, new byte[0], 2);
+      check(((Number) dispatchDecoded(db, onlineBob, P12EconomyService.OP_LUCKY_DRAW, okDraw)
+          .get("Result")).intValue() == 0, "valid 3-byte online 0x244C accepted");
+      check(((Number) dispatchDecoded(db, onlineBob, P12EconomyService.OP_LUCKY_DRAW, okDraw)
+          .get("Result")).intValue() == 1, "replayed seq=2 online 0x244C rejected");
+      check(queryLong(db, "SELECT gold FROM game_character WHERE id=102") == bobGold - 100L,
+          "online 0x244C deducted 100 gold once");
+
+      byte[] okFix = wrapNativeEnvelope(P12EconomyService.OP_LUCKY_FIX_AFFIX,
+          new PacketWriter().u32(1).toByteArray(), 3);
+      check(((Number) dispatchDecoded(db, onlineBob, P12EconomyService.OP_LUCKY_FIX_AFFIX, okFix)
+          .get("Result")).intValue() == 0, "valid 7-byte online 0xC15E accepted");
+      check(queryLong(db, "SELECT gold FROM game_character WHERE id=102") == bobGold - 300L,
+          "online 0xC15E deducted 200 gold");
+
+      byte[] okReroll = wrapNativeEnvelope(P12EconomyService.OP_LUCKY_REROLL_AFFIX, new byte[0], 4);
+      check(((Number) dispatchDecoded(db, onlineBob, P12EconomyService.OP_LUCKY_REROLL_AFFIX, okReroll)
+          .get("Result")).intValue() == 0, "valid 3-byte online 0xCD42 accepted");
+      check(queryLong(db, "SELECT gold FROM game_character WHERE id=102") == bobGold - 400L,
+          "online 0xCD42 deducted 100 gold");
+
+      byte[] okLantern = wrapNativeEnvelope(P12EconomyService.OP_LUCKY_DRAW_LANTERN, new byte[0], 5);
+      check(((Number) dispatchDecoded(db, onlineBob, P12EconomyService.OP_LUCKY_DRAW_LANTERN, okLantern)
+          .get("Result")).intValue() == 0, "valid 3-byte online 0x42CB accepted");
+      check(queryLong(db, "SELECT gold FROM game_character WHERE id=102") == bobGold - 500L,
+          "online 0x42CB deducted 100 gold");
+      verifyJournalBalanced(db, 11L, 1400L);
+    } finally {
+      ch.finishAndReleaseAll();
     }
   }
 }

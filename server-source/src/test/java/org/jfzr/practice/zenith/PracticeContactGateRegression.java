@@ -71,21 +71,52 @@ public final class PracticeContactGateRegression {
     }
   }
 
+  private static Path resolveResourceRoot(String p14Root) throws Exception {
+    if (p14Root != null && !p14Root.isBlank()) {
+      return Path.of(p14Root).toRealPath().resolve("runtime/Resource");
+    }
+    String explicit = System.getProperty("jfzr.resourceRoot");
+    List<Path> candidates = new java.util.ArrayList<>();
+    if (explicit != null && !explicit.isBlank()) {
+      candidates.add(Path.of(explicit));
+    }
+    candidates.add(Path.of("resource-minimal"));
+    candidates.add(Path.of("../resource-minimal"));
+    candidates.add(Path.of("../../Resource"));
+    for (Path candidate : candidates) {
+      Path script = candidate.resolve("Common/Script/Formula/VerifyHit.lua");
+      Path difficulty = candidate.resolve("Common/Database/Stage/StageDifficultySettings.xml");
+      if (Files.isRegularFile(script) && Files.isRegularFile(difficulty)) {
+        return candidate.toRealPath();
+      }
+    }
+    throw new IllegalStateException("cannot locate Common/Script/Formula/VerifyHit.lua");
+  }
+
   public static void main(String[] args) throws Exception {
     if (args.length != 0) {
       throw new IllegalArgumentException("uses local test classpath and P14_ROOT");
     }
-    Path workspace = Path.of(System.getenv("P14_ROOT")).toRealPath();
-    Path root = workspace.resolve("runtime/Resource");
+    String p14Root = System.getenv("P14_ROOT");
+    Path root = resolveResourceRoot(p14Root);
     Path script = root.resolve("Common/Script/Formula/VerifyHit.lua");
-    Path jar = Path.of(DamageFormulaEngine.class.getProtectionDomain().getCodeSource().getLocation().toURI());
+    Path codeSource = Path.of(DamageFormulaEngine.class.getProtectionDomain().getCodeSource().getLocation().toURI());
     if (!script.toRealPath().equals(script) || !SOURCE.equals(sha(script))) {
       throw new IllegalStateException("review the reference formula before changing the test");
     }
-    if (!Files.isRegularFile(jar) || !jar.toRealPath().equals(jar)) {
+    String codeId;
+    if (Files.isRegularFile(codeSource)) {
+      if (!codeSource.toRealPath().equals(codeSource)) {
+        throw new IllegalStateException("an isolated compiled JAR is required");
+      }
+      codeId = sha(codeSource);
+    } else if ((p14Root == null || p14Root.isBlank()) && Files.isDirectory(codeSource)) {
+      Path classFile = codeSource.resolve("org/jfzr/combat/DamageFormulaEngine.class");
+      codeId = Files.isRegularFile(classFile) ? sha(classFile) : codeSource.toRealPath().toString();
+    } else {
       throw new IllegalStateException("an isolated compiled JAR is required");
     }
-    System.out.println("sources\t" + SOURCE + "\t" + sha(jar));
+    System.out.println("sources\t" + SOURCE + "\t" + codeId);
     DamageFormulaEngine engine = new DamageFormulaEngine(FormulaTables.load(root));
     for (String height : HEIGHTS) {
       for (String stance : STANCES) {

@@ -89,7 +89,13 @@ final class FeatureCommandRouter {
   }
 
   static void binaryRequest(GameHandler game, Session session, Packet packet) throws Exception {
-    if (session.characterId() <= 0) {
+    if (session == null || packet == null) {
+      return;
+    }
+    boolean allowPreCharacterSecondPassword =
+        OpcodeCatalog.isPreCharacterSecondPassword(packet.opcode())
+            && session.accountId() > 0L;
+    if (session.characterId() <= 0 && !allowPreCharacterSecondPassword) {
       return;
     }
     requireDispatch(game, session, P12WaveRouter.tryHandle(game.ctx, session, packet), packet);

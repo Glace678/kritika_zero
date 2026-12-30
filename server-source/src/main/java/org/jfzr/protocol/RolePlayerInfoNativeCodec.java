@@ -327,10 +327,10 @@ public final class RolePlayerInfoNativeCodec {
             "ImprintingSlots",
             "ActiveForces",
             "PlantInfos",
-            "CrestInfos",
-            "CustomHudOffsets")) {
+            "CrestInfos")) {
       empty(wire, text5, 52878);
     }
+    customHudOffsets(wire);
 
     empty(wire, "EquipSouls", 14652);
 
@@ -393,5 +393,24 @@ public final class RolePlayerInfoNativeCodec {
           wire2.date("ExpireDate");
         });
     wire.date("GraduateDateTime");
+  }
+
+  static void customHudOffsets(NativeWireCodec.Wire wire) {
+    wire.list(
+        "CustomHudOffsets",
+        52878,
+        entryWire -> {
+          entryWire.string("Key");
+          entryWire.header(
+              "Value", "item_second_" + entryWire.index, hash("Apple::CustomHudOffset"));
+          if (entryWire.reading) {
+            throw entryWire.error("Nonempty CustomHudOffsets decode requires proven element size");
+          }
+          Object raw = entryWire.input("RawValue");
+          if (!(raw instanceof byte[] bytes) || bytes.length == 0) {
+            throw entryWire.error("Expected non-empty CustomHudOffset RawValue bytes");
+          }
+          entryWire.out.writeBytes(bytes);
+        });
   }
 }
