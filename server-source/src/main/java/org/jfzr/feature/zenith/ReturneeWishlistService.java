@@ -17,6 +17,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.regex.Pattern;
 import javax.xml.XMLConstants;
 import javax.xml.parsers.DocumentBuilderFactory;
 import org.jfzr.feature.WriteTxn;
@@ -25,6 +26,8 @@ import org.w3c.dom.Node;
 
 public final class ReturneeWishlistService {
   public static final int DEFAULT_PITY_THRESHOLD = 10;
+  private static final Pattern CANONICAL_UINT = Pattern.compile("[0-9]{1,6}");
+  private static final Pattern GIFT_ID_PATTERN = Pattern.compile("[A-Za-z0-9_]{1,160}");
 
   public record ReturneeGrade(
       int gradeId, int absentDays, int benefitDays, String giftItemId, int giftCount) {}
@@ -63,21 +66,22 @@ public final class ReturneeWishlistService {
     if (root == null) {
       throw new IllegalArgumentException("Missing <ReturneeInfo> root element: " + xmlPath);
     }
-    boolean enabled = Boolean.parseBoolean(attr(root, "IsEnableReturneeSystem"));
-    double expBonus = Double.parseDouble(attr(root, "ExpBonusRateForReturnee"));
-    int extraBoxes = Integer.parseInt(attr(root, "RewardItemCountForReturnee"));
+    boolean enabled = parseStrictBoolean(root, "IsEnableReturneeSystem");
+    double expBonus = parseBoundedDouble(root, "ExpBonusRateForReturnee", 0.0, 10.0);
+    int extraBoxes = parseBoundedInt(root, "RewardItemCountForReturnee", 0, 99);
     Map<Integer, ReturneeGrade> grades = new LinkedHashMap<>();
     Element gradeArr = child(root, "ReturneeGradeInfos");
     for (Node n = gradeArr.getFirstChild(); n != null; n = n.getNextSibling()) {
       if (!(n instanceof Element pair) || !"item".equals(pair.getTagName())) {
         continue;
       }
-      Element val = child(pair, "value");
-      int id = Integer.parseInt(attr(val, "Id"));
-      grades.put(id, new ReturneeGrade(
-          id, Integer.parseInt(attr(val, "ReturneePeriod")),
-          Integer.parseInt(attr(val, "ReturneePreferentialDate")),
-          attr(val, "ReturneeGift"), Integer.parseInt(attr(val, "ReturneeGiftValue"))));
+      ReturneeGrade grade = parseGrade(child(pair, "value"));
+      if (grades.putIfAbsent(grade.gradeId(), grade) != null) {
+        throw new IllegalArgumentException("Duplicate returnee grade Id: " + grade.gradeId());
+      }
+    }
+    if (grades.isEmpty()) {
+      throw new IllegalArgumentException("ReturneeGradeInfos must not be empty: " + xmlPath);
     }
     return new ReturneeWishlistService(
         new ReturneePolicy(enabled, expBonus, extraBoxes, Collections.unmodifiableMap(grades)));
@@ -356,7 +360,61 @@ public final class ReturneeWishlistService {
     throw new IllegalArgumentException("Missing tag <" + tag + ">");
   }
 
+  private static ReturneeGrade parseGrade(Element val) {
+    int id = parseBoundedInt(val, "Id", 1, 64);
+    int absentDays = parseBoundedInt(val, "ReturneePeriod", 1, 3650);
+    int benefitDays = parseBoundedInt(val, "ReturneePreferentialDate", 1, 365);
+    String giftItemId = parseGiftId(val, "ReturneeGift");
+    int giftCount = parseBoundedInt(val, "ReturneeGiftValue", 1, 10000);
+    return new ReturneeGrade(id, absentDays, benefitDays, giftItemId, giftCount);
+  }
+
+  private static boolean parseStrictBoolean(Element parent, String tag) {
+    String raw = attr(parent, tag);
+    if ("true".equals(raw)) {
+      return true;
+    }
+    if ("false".equals(raw)) {
+      return false;
+    }
+    throw new IllegalArgumentException("Invalid boolean for <" + tag + ">: " + raw);
+  }
+
+  private static double parseBoundedDouble(Element parent, String tag, double min, double max) {
+    String raw = attr(parent, tag);
+    double value = Double.parseDouble(raw);
+    if (!Double.isFinite(value) || value < min || value > max) {
+      throw new IllegalArgumentException("Out-of-range double for <" + tag + ">: " + raw);
+    }
+    return value;
+  }
+
+  private static int parseBoundedInt(Element parent, String tag, int min, int max) {
+    String raw = attr(parent, tag);
+    if (!CANONICAL_UINT.matcher(raw).matches()) {
+      throw new IllegalArgumentException("Invalid integer for <" + tag + ">: " + raw);
+    }
+    int value = Integer.parseInt(raw);
+    if (value < min || value > max) {
+      throw new IllegalArgumentException("Out-of-range integer for <" + tag + ">: " + raw);
+    }
+    return value;
+  }
+
+  private static String parseGiftId(Element parent, String tag) {
+    String gift = attr(parent, tag);
+    if (!GIFT_ID_PATTERN.matcher(gift).matches()) {
+      throw new IllegalArgumentException("Invalid gift id for <" + tag + ">: " + gift);
+    }
+    return gift;
+  }
+
   private static String attr(Element parent, String tag) {
-    return child(parent, tag).getAttribute("value");
+    Element el = child(parent, tag);
+    String val = el.getAttribute("value");
+    if (!el.hasAttribute("value") || val.isBlank()) {
+      throw new IllegalArgumentException("Missing or blank value attribute on <" + tag + ">");
+    }
+    return val;
   }
 }
