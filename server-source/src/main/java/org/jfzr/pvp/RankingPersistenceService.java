@@ -1,5 +1,5 @@
-// 【模块职责】基于 SQLite 实时聚合全部 25 个 RankSystem 与 4 个竞技场/波次榜单查询。
-// 【上游入口与下游输出】P12SocialService 与 P12CombatStageService 委派至此；空库严格返回空列表和 0 名次。
+// 【模块职责】基于 SQLite 实时聚合 22 个 RankSystem 与 4 个竞技场/波次榜单查询；0x4BB9/0xC356/0xA135 由 P4ReadOnlyQueries 只读查询层负责。
+// 【上游入口与下游输出】P12SocialService、P12CombatStageService 与 P4ReadOnlyQueries（周榜只读辅助）委派至此；空库严格返回空列表、空名与 0 名次。
 // 【线程模型与不变量】所有查询只读且检查 sqlite_master；零硬编码假公会、假名次、假等级或假输出值。
 // 【安全修改指南（供人类与轻量 AI 阅读）】变更排序规则后运行 PhaseEPvpRaidRegression 核验空库与实库。
 package org.jfzr.pvp;
@@ -13,6 +13,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.regex.Pattern;
+import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.protocol.Packet;
@@ -27,7 +28,6 @@ public final class RankingPersistenceService {
   public static final int OP_MENTOR_TOP100 = 0x2671;
   public static final int OP_TOP100_DPS_STAGE = 0x26F3;
   public static final int OP_VIP_RANK = 0x3E93;
-  public static final int OP_WB_REWARD = 0x4BB9;
   public static final int OP_GUILD_COMP_RANK = 0x5D80;
   public static final int OP_CHAOS_TOP100 = 0x5E0B;
   public static final int OP_WB_DMG_REWARD = 0x7C2B;
@@ -36,12 +36,10 @@ public final class RankingPersistenceService {
   public static final int OP_WB_CONTRIB = 0x8C25;
   public static final int OP_KIRENOS_REWARD = 0x9914;
   public static final int OP_KIRENOS_TOP100 = 0x9F43;
-  public static final int OP_WEEKLY_DPS_NAMES = 0xA135;
   public static final int OP_KIRENOS_MY = 0xA521;
   public static final int OP_WB_RESULT = 0xB010;
   public static final int OP_KIRENOS_PAST = 0xB8FA;
   public static final int OP_GUILD_BOSS_RANK = 0xBFF5;
-  public static final int OP_WB_INFO = 0xC356;
   public static final int OP_TOP100_DPS = 0xDBB2;
   public static final int OP_PAST_DPS = 0xEDAE;
 
@@ -56,10 +54,10 @@ public final class RankingPersistenceService {
 
   public static final Set<Integer> SUPPORTED_OPCODES = Set.of(
       OP_MY_DPS, OP_WB_INDIV_RANK, OP_WB_GUILD_RANK, OP_WB_INDIV_MY, OP_MY_DPS_STAGE,
-      OP_MENTOR_TOP100, OP_TOP100_DPS_STAGE, OP_VIP_RANK, OP_WB_REWARD, OP_GUILD_COMP_RANK,
+      OP_MENTOR_TOP100, OP_TOP100_DPS_STAGE, OP_VIP_RANK, OP_GUILD_COMP_RANK,
       OP_CHAOS_TOP100, OP_WB_DMG_REWARD, OP_MENTOR_MY, OP_CHAOS_MY, OP_WB_CONTRIB,
-      OP_KIRENOS_REWARD, OP_KIRENOS_TOP100, OP_WEEKLY_DPS_NAMES, OP_KIRENOS_MY, OP_WB_RESULT,
-      OP_KIRENOS_PAST, OP_GUILD_BOSS_RANK, OP_WB_INFO, OP_TOP100_DPS, OP_PAST_DPS);
+      OP_KIRENOS_REWARD, OP_KIRENOS_TOP100, OP_KIRENOS_MY, OP_WB_RESULT,
+      OP_KIRENOS_PAST, OP_GUILD_BOSS_RANK, OP_TOP100_DPS, OP_PAST_DPS);
 
   private static final String[] SCHEMA_DDL = {
     "CREATE TABLE IF NOT EXISTS rank_dps_record ("
@@ -101,6 +99,8 @@ public final class RankingPersistenceService {
   public record GuildRankEntry(
       int rank, int guildId, String guildName, int guildLevel,
       String masterName, long totalScore, int memberCount) {}
+
+  public record TopRankerPair(String first, String second) {}
 
   private record DpsSelfRank(DpsRankEntry entry, long totalCount) {}
 
@@ -188,6 +188,37 @@ public final class RankingPersistenceService {
       }
       return null;
     });
+  }
+
+  public static TopRankerPair queryWeeklyDpsTopRankerPair(Database db) {
+    if (db == null) {
+      return new TopRankerPair("", "");
+    }
+    try (Connection conn = db.open()) {
+      if (!PvpMatchService.hasTable(conn, "rank_dps_record")) {
+        return new TopRankerPair("", "");
+      }
+      String sql = "SELECT player_name FROM rank_dps_record "
+          + "WHERE stage_group_id='GLOBAL' AND season_key='CURRENT' "
+          + "ORDER BY dps DESC, CASE WHEN clear_time_ms>0 THEN clear_time_ms ELSE 999999999 END ASC, "
+          + "character_id ASC LIMIT 2";
+      try (PreparedStatement ps = conn.prepareStatement(sql);
+          ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          return new TopRankerPair("", "");
+        }
+        String rawFirst = rs.getString(1);
+        String first = rawFirst == null ? "" : rawFirst;
+        String second = "";
+        if (rs.next()) {
+          String rawSecond = rs.getString(1);
+          second = rawSecond == null ? "" : rawSecond;
+        }
+        return new TopRankerPair(first, second);
+      }
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Failed to query weekly DPS top rankers", failure);
+    }
   }
 
   public static List<DpsRankEntry> dpsLeaderboard(
@@ -319,7 +350,7 @@ public final class RankingPersistenceService {
       return;
     }
     if (op == OP_TOP100_DPS || op == OP_MY_DPS || op == OP_TOP100_DPS_STAGE
-        || op == OP_MY_DPS_STAGE || op == OP_PAST_DPS || op == OP_WEEKLY_DPS_NAMES
+        || op == OP_MY_DPS_STAGE || op == OP_PAST_DPS
         || op == OP_KIRENOS_TOP100 || op == OP_KIRENOS_MY || op == OP_KIRENOS_PAST) {
       fillDpsOverrides(dao, characterId, overrides);
       return;

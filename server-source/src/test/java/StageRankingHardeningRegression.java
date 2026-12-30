@@ -3,6 +3,14 @@
 // 【线程模型与不变量】单 JVM 隔离临时库，测试结束清理临时文件，不触碰生产数据库。
 // 【安全修改指南（供人类与轻量 AI 阅读）】变更排行榜分页、边界校验或公会榜聚合逻辑后运行本回归。
 
+import io.netty.buffer.ByteBuf;
+import io.netty.channel.embedded.EmbeddedChannel;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -10,20 +18,29 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.feature.P12CombatStageService;
 import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.feature.StageRankingStore;
+import org.jfzr.game.GameContext;
+import org.jfzr.handler.GameHandler;
+import org.jfzr.protocol.ClientUplinkTable;
+import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
+import org.jfzr.pvp.PvpMatchService;
 import org.jfzr.pvp.RankingPersistenceService;
 import org.jfzr.session.Session;
+import org.jfzr.session.Stage;
 
 public final class StageRankingHardeningRegression {
   private static int assertions;
@@ -457,10 +474,195 @@ public final class StageRankingHardeningRegression {
       verifyGradedRewardBlocksDirtyOverboundSectors(db);
       verifyGuildLeaderboardModesSeasonsAndOver100(db, dao);
       verifyLegacyGuildCompetitionSchemaMigration(dir);
+      verifyP4WeeklyDpsAndWorldBossBoundary(dir);
     } finally {
       Files.deleteIfExists(dbPath);
       Files.deleteIfExists(dir);
     }
     System.out.println("{\"stageRankingHardeningAssertions\":" + assertions + ",\"status\":\"PASS\"}");
+  }
+
+  private static void verifyP4WeeklyDpsAndWorldBossBoundary(Path dir) throws Exception {
+    check(!RankingPersistenceService.supports(0x4BB9), "RankingPersistenceService must not own 0x4BB9");
+    check(!RankingPersistenceService.supports(0xC356), "RankingPersistenceService must not own 0xC356");
+    check(!RankingPersistenceService.supports(0xA135), "RankingPersistenceService must not own 0xA135");
+    check(RankingPersistenceService.queryWeeklyDpsTopRankerPair(null)
+        .equals(new RankingPersistenceService.TopRankerPair("", "")), "null db returns empty pair");
+    check(ClientUplinkTable.disposition(41269) == 1
+        && ClientUplinkTable.disposition(19385) == 1
+        && ClientUplinkTable.disposition(50006) == 1, "ClientUplinkTable marks 0xA135/0x4BB9/0xC356 as REPLY");
+    check(!ClientUplinkTable.note(19385).toLowerCase().contains("pending")
+        && !ClientUplinkTable.note(50006).toLowerCase().contains("pending"),
+        "ClientUplinkTable removes stale pending notes for 0x4BB9/0xC356");
+
+    Path p4DbPath = dir.resolve("p4_weekly_dps.db");
+    Path resDir = Files.isDirectory(Path.of("resource-minimal"))
+        ? Path.of("resource-minimal").toAbsolutePath()
+        : Path.of("../resource-minimal").toAbsolutePath();
+    String prevDb = System.getProperty("jfzr.db.path");
+    String prevRes = System.getProperty("jfzr.resource.root");
+    try {
+      System.setProperty("jfzr.db.path", p4DbPath.toString());
+      System.setProperty("jfzr.resource.root", resDir.toString());
+      ServerConfig config = ServerConfig.load();
+      try (Database p4Db = new Database(
+          p4DbPath.toString(), new org.jfzr.balance.SoloBalance(true, 0, 0, 0, 1, 150, 0))) {
+        p4Db.applySchema();
+        Constructor<GameContext> ctor =
+            GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
+        ctor.setAccessible(true);
+        try (GameContext context = ctor.newInstance(config, p4Db)) {
+          GameHandler handler = new GameHandler(context);
+          EmbeddedChannel channel = new EmbeddedChannel();
+          try {
+            Session session = new Session("p4-weekly-dps", channel, Stage.GAME);
+            long acctId = context.accounts().findOrCreate("weekly_dps_user", "").id();
+            session.account("weekly_dps_user");
+            session.accountId(acctId);
+            context.sessions().claimAccountOwnership(session);
+            var role = context.characters().create(acctId, 0, "WeeklyHero", 1);
+            session.selectCharacter(role);
+            session.playerSerial(Math.toIntExact(role.id()));
+            session.villageEntry(true);
+
+            // 1. Empty DB: 0xA135 returns 12-byte empty pair and does not create rank_dps_record
+            Packet validLangReq = checkedEnvelope(0xA135, narrowAscii("zh-CN"));
+            List<Packet> emptyOut = invokeHandler(handler, session, validLangReq);
+            check(emptyOut.size() == 1 && emptyOut.getFirst().opcode() == 0xCD04, "0xA135 empty db replied 0xCD04");
+            check(emptyOut.getFirst().body().length == 12, "0xA135 empty db wire length == 12");
+            String[] emptyPair = decodeTopRankersPair(emptyOut.getFirst().body());
+            check("".equals(emptyPair[0]) && "".equals(emptyPair[1]), "0xA135 empty db returns ('','')");
+            try (Connection conn = p4Db.open()) {
+              check(!PvpMatchService.hasTable(conn, "rank_dps_record"),
+                  "0xA135 empty query must remain strictly read-only");
+            }
+
+            // 2. Single record: returns (first, "")
+            P12WaveStateDao p4Dao = new P12WaveStateDao(p4Db);
+            RankingPersistenceService.recordDps(p4Dao, 101, "SoloFirst", 1, 70, "GLOBAL", "G1", 50_000L, 25_000L, false);
+            List<Packet> oneOut = invokeHandler(handler, session, validLangReq);
+            check(oneOut.size() == 1 && oneOut.getFirst().opcode() == 0xCD04, "0xA135 single record replied 0xCD04");
+            String[] onePair = decodeTopRankersPair(oneOut.getFirst().body());
+            check("SoloFirst".equals(onePair[0]) && "".equals(onePair[1]),
+                "0xA135 single record returns ('SoloFirst', '')");
+
+            // 3. Multiple records with tie-breaker and non-CURRENT/non-GLOBAL filtering
+            RankingPersistenceService.recordDps(p4Dao, 102, "Champion", 2, 70, "GLOBAL", "G2", 95_000L, 30_000L, true);
+            RankingPersistenceService.recordDps(p4Dao, 103, "TieFaster", 3, 70, "GLOBAL", "G3", 95_000L, 18_000L, true);
+            RankingPersistenceService.recordDps(p4Dao, 104, "OtherStage", 1, 70, "STAGE_X", "G4", 999_999L, 5_000L, true);
+            try (Connection conn = p4Db.open(); Statement st = conn.createStatement()) {
+              st.execute("INSERT INTO rank_dps_record VALUES(105,'PastSeason',1,70,'GLOBAL','G5',999999,1000,1,'S0',1)");
+            }
+            List<Packet> topOut = invokeHandler(handler, session, validLangReq);
+            check(topOut.size() == 1 && topOut.getFirst().opcode() == 0xCD04, "0xA135 real db replied 0xCD04");
+            String[] topPair = decodeTopRankersPair(topOut.getFirst().body());
+            check("TieFaster".equals(topPair[0]) && "Champion".equals(topPair[1]),
+                "0xA135 returns top 2 GLOBAL CURRENT rankers: " + Arrays.toString(topPair));
+
+            // 4. Invalid language string throws IllegalArgumentException in P4ReadOnlyQueries.response
+            Packet badLangReq = checkedEnvelope(0xA135, narrowAscii("bad lang!"));
+            check(invokeHandler(handler, session, badLangReq).isEmpty(),
+                "0xA135 invalid language emits no response via GameHandler");
+            Class<?> p4Class = Class.forName("org.jfzr.feature.P4ReadOnlyQueries");
+            Method responseMethod =
+                p4Class.getDeclaredMethod("response", GameContext.class, Session.class, Packet.class);
+            responseMethod.setAccessible(true);
+            boolean threwIllegalArg = false;
+            try {
+              responseMethod.invoke(null, context, session, badLangReq);
+            } catch (InvocationTargetException expected) {
+              threwIllegalArg = expected.getCause() instanceof IllegalArgumentException;
+            }
+            check(threwIllegalArg, "0xA135 invalid language must throw IllegalArgumentException");
+
+            // 5. 0xC356 and 0x4BB9 still handled via P4ReadOnlyQueries -> WorldBossQueries
+            List<Packet> wbInfo = invokeHandler(handler, session, checkedEnvelope(0xC356, new byte[0]));
+            check(wbInfo.size() == 1 && wbInfo.getFirst().opcode() == 0xD479,
+                "0xC356 still handled by P4ReadOnlyQueries -> WorldBossQueries");
+            List<Packet> wbReward = invokeHandler(handler, session, checkedEnvelope(0x4BB9, new byte[] {0}));
+            check(wbReward.size() == 1 && wbReward.getFirst().opcode() == 0x9ED3,
+                "0x4BB9 still handled by P4ReadOnlyQueries -> WorldBossQueries");
+          } finally {
+            channel.finishAndReleaseAll();
+          }
+        }
+      }
+    } finally {
+      if (prevDb == null) {
+        System.clearProperty("jfzr.db.path");
+      } else {
+        System.setProperty("jfzr.db.path", prevDb);
+      }
+      if (prevRes == null) {
+        System.clearProperty("jfzr.resource.root");
+      } else {
+        System.setProperty("jfzr.resource.root", prevRes);
+      }
+      Files.deleteIfExists(p4DbPath);
+    }
+  }
+
+  private static byte[] narrowAscii(String value) {
+    byte[] ascii = value.getBytes(StandardCharsets.US_ASCII);
+    int totalLen = ascii.length + 1;
+    ByteBuffer buf = ByteBuffer.allocate(2 + totalLen).order(ByteOrder.LITTLE_ENDIAN);
+    buf.putShort((short) totalLen);
+    buf.put(ascii);
+    buf.put((byte) 0);
+    return buf.array();
+  }
+
+  private static Packet checkedEnvelope(int opcode, byte[] fields) {
+    int whole = FrameCodec.HEADER_LEN + fields.length + 3;
+    ByteBuffer buffer = ByteBuffer.allocate(whole).order(ByteOrder.LITTLE_ENDIAN);
+    buffer.putShort((short) whole).putShort((short) FrameCodec.HASH_NETSTREAM);
+    buffer.putShort((short) opcode).put(fields).put((byte) 40);
+    int crc = 0;
+    byte[] raw = buffer.array();
+    int limit = buffer.position();
+    for (int i = 0; i < limit; i++) {
+      crc ^= (raw[i] & 255) << 8;
+      for (int bit = 0; bit < 8; bit++) {
+        int carried = crc >>> 15;
+        crc = ((crc << 1) ^ (carried * 0x8005)) & 0xffff;
+      }
+    }
+    buffer.put((byte) (crc >>> 8)).put((byte) crc);
+    return new Packet(opcode, Arrays.copyOfRange(raw, FrameCodec.HEADER_LEN, whole));
+  }
+
+  private static List<Packet> invokeHandler(GameHandler handler, Session session, Packet packet) {
+    handler.onPacket(session, packet);
+    List<Packet> out = new ArrayList<>();
+    EmbeddedChannel channel = (EmbeddedChannel) session.channel();
+    for (Object msg = channel.readOutbound(); msg != null; msg = channel.readOutbound()) {
+      ByteBuf buf = (ByteBuf) msg;
+      try {
+        int len = buf.readUnsignedShortLE();
+        buf.readUnsignedShortLE();
+        int op = buf.readUnsignedShortLE();
+        byte[] body = new byte[len - FrameCodec.HEADER_LEN];
+        buf.readBytes(body);
+        out.add(new Packet(op, body));
+      } finally {
+        buf.release();
+      }
+    }
+    return out;
+  }
+
+  private static String[] decodeTopRankersPair(byte[] body) {
+    PacketReader reader = new PacketReader(body);
+    int fieldTag = reader.u16();
+    int pairTag = reader.u16();
+    check(fieldTag == 47281 && pairTag == 45978, "TopRankersName pair tags intact");
+    int firstUnits = reader.u16();
+    byte[] firstRaw = reader.bytes(firstUnits * 2);
+    String first = new String(firstRaw, 0, Math.max(0, firstRaw.length - 2), StandardCharsets.UTF_16LE);
+    int secondUnits = reader.u16();
+    byte[] secondRaw = reader.bytes(secondUnits * 2);
+    String second = new String(secondRaw, 0, Math.max(0, secondRaw.length - 2), StandardCharsets.UTF_16LE);
+    check(reader.remaining() == 0, "no trailing bytes in 0xCD04 TopRankersName");
+    return new String[] {first, second};
   }
 }
