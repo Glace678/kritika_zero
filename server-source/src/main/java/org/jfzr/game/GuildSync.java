@@ -79,9 +79,11 @@ public final class GuildSync {
 
   private static Map<String, Object> guild(
       GameContext gameContext, GuildDao.Guild inputGuild, List<Map<String, Object>> rows) {
-    var progress =
-        org.jfzr.feature.SoloGuildProgress.get(
-            gameContext.database(), inputGuild == null ? 0 : inputGuild.oid());
+    var snapshot =
+        org.jfzr.feature.SoloGuildProgress.skillSnapshot(
+            gameContext.database(),
+            inputGuild == null ? 0L : inputGuild.oid(),
+            System.currentTimeMillis());
     return m(
         "PublicData",
         publicData(gameContext, inputGuild),
@@ -98,15 +100,15 @@ public final class GuildSync {
         "StageClearRecords",
         List.of(),
         "Skills",
-        progress.wire(),
+        snapshot.skills(),
         "UsedSp",
-        progress.spent(),
+        snapshot.usedSp(),
         "Xp",
-        progress.xp(),
+        snapshot.xp(),
         "Dia",
         0L,
         "SkillExpirationTime",
-        0L,
+        org.jfzr.feature.SoloGuildProgress.toAppleMicros(snapshot.skillExpirationTimeMs()),
         "IsNoviceGuild",
         inputGuild != null && inputGuild.novice() ? 1L : 0L,
         "GuildCompetition",
@@ -126,7 +128,7 @@ public final class GuildSync {
         "GuildManagementAuthorityList",
         List.of(),
         "Buffs",
-        List.of(),
+        snapshot.buffs(),
         "HasSiegeZones",
         List.of());
   }

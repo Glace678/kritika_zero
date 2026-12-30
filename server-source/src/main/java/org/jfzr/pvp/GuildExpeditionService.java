@@ -5,6 +5,7 @@
 package org.jfzr.pvp;
 
 import java.math.BigInteger;
+import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -16,8 +17,10 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import org.jfzr.data.dao.GuildDao;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
+import org.jfzr.feature.SoloGuildProgress;
 import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
 
@@ -35,9 +38,19 @@ public final class GuildExpeditionService {
   public static final int OP_GUILD_UPDATE_AUTH = 0xCA1A;
   public static final int OP_GUILD_DISTRIBUTE_DIA = 0xDABA;
 
+  public static final int OP_LEARN_GUILD_SKILL = 0x3C2D;
+  public static final int OP_EXTEND_GUILD_SKILL_EXPIRATION = 0x3D31;
+  public static final int OP_EXPIRE_GUILD_SKILL = 0x5CBC;
+  public static final int OP_RESET_GUILD_SKILL = 0x78E9;
+  public static final int OP_CHANGE_GUILD_ID = 0xD288;
+
   public static final Set<Integer> SUPPORTED_OPCODES = Set.of(
       OP_MY_STAGE_RECORDS, OP_MY_RANK_LIST, OP_MY_RANK_INFO,
       OP_CLEAR_INFO, OP_STAGE_TOP_RECORDS, OP_TOP_RANK_LIST);
+
+  public static final Set<Integer> ADVANCED_GUILD_OPCODES = Set.of(
+      OP_LEARN_GUILD_SKILL, OP_EXTEND_GUILD_SKILL_EXPIRATION,
+      OP_EXPIRE_GUILD_SKILL, OP_RESET_GUILD_SKILL, OP_CHANGE_GUILD_ID);
 
   private static final String[] SCHEMA_DDL = {
     "CREATE TABLE IF NOT EXISTS guild_expedition_run ("
@@ -76,7 +89,7 @@ public final class GuildExpeditionService {
       long bossMaxHp, long bossRemainingHp, String state, boolean settled) {}
 
   public static boolean supports(int opcode) {
-    return SUPPORTED_OPCODES.contains(opcode);
+    return SUPPORTED_OPCODES.contains(opcode) || ADVANCED_GUILD_OPCODES.contains(opcode);
   }
 
   public static void ensureSchema(Connection conn) throws SQLException {
@@ -403,7 +416,115 @@ public final class GuildExpeditionService {
     if (op == OP_GUILD_UPDATE_AUTH) {
       overrides.put("Result", 1);
       overrides.put("zenith.suppressUnresolvedReply", true);
+      return;
     }
+    if (ADVANCED_GUILD_OPCODES.contains(op)) {
+      handleAdvancedGuildPacket(dao, characterId, account, op, packet.body(), overrides);
+    }
+  }
+
+  private static void handleAdvancedGuildPacket(
+      P12WaveStateDao dao, int characterId, String account, int op, byte[] body,
+      Map<String, Object> overrides) {
+    if (characterId <= 0 || !hasGuildBaseTables(dao)) {
+      fillAdvancedFailure(op, account, overrides);
+      return;
+    }
+    long nowMs = System.currentTimeMillis();
+    List<String> args = decodeWideArgs(body);
+    if (body != null && body.length > 0 && args == null) {
+      fillAdvancedFailure(op, account, overrides);
+      return;
+    }
+    List<String> safeArgs = args == null ? List.of() : args;
+    dao.runAtomic(true, conn -> {
+      GuildDao.ensureLifecycleSchema(conn);
+      return null;
+    });
+    if (op == OP_CHANGE_GUILD_ID) {
+      String reqGuild = safeArgs.size() >= 2 ? safeArgs.get(0) : "";
+      String newName = targetArg(safeArgs);
+      var res = dao.runAtomic(true, conn -> GuildDao.renameGuild(conn, characterId, reqGuild, newName, nowMs));
+      overrides.put("GuildId", res.guildId());
+      overrides.put("BlockExpiration", SoloGuildProgress.toAppleMicros(res.blockExpirationMs()));
+      overrides.put("Result", res.result());
+      return;
+    }
+    var res = dao.runAtomic(true, conn -> dispatchSkillLifecycle(conn, characterId, op, safeArgs, nowMs));
+    overrides.put("Result", res.result());
+    if (op == OP_EXTEND_GUILD_SKILL_EXPIRATION) {
+      overrides.put("GuildId", res.guildId());
+      overrides.put("PlayerId", res.playerId().isBlank() ? account : res.playerId());
+      overrides.put("ExpirationTime", SoloGuildProgress.toAppleMicros(res.expirationTimeMs()));
+    }
+  }
+
+  private static String targetArg(List<String> args) {
+    if (args.size() >= 2) {
+      return args.get(1);
+    }
+    if (args.size() == 1) {
+      return args.get(0);
+    }
+    return "";
+  }
+
+  private static GuildDao.SkillLifecycleResult dispatchSkillLifecycle(
+      Connection conn, int characterId, int op, List<String> args, long nowMs) throws SQLException {
+    String reqGuild = args.size() >= 2 ? args.get(0) : "";
+    String skillArg = targetArg(args);
+    if (op == OP_LEARN_GUILD_SKILL) {
+      return SoloGuildProgress.learnSkill(conn, characterId, reqGuild, skillArg, nowMs);
+    }
+    if (op == OP_EXTEND_GUILD_SKILL_EXPIRATION) {
+      return SoloGuildProgress.extendSkillExpiration(conn, characterId, reqGuild, skillArg, nowMs);
+    }
+    if (op == OP_EXPIRE_GUILD_SKILL) {
+      return SoloGuildProgress.expireGuildSkills(conn, characterId, reqGuild, skillArg, nowMs);
+    }
+    String resetGuild = args.isEmpty() ? "" : args.get(0);
+    return SoloGuildProgress.resetGuildSkills(conn, characterId, resetGuild, nowMs);
+  }
+
+  private static boolean hasGuildBaseTables(P12WaveStateDao dao) {
+    try (Connection conn = dao.database().open()) {
+      return GuildDao.hasTable(conn, "game_guild") && GuildDao.hasTable(conn, "guild_member");
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Failed to inspect guild tables", failure);
+    }
+  }
+
+  private static void fillAdvancedFailure(int op, String account, Map<String, Object> overrides) {
+    overrides.put("Result", 1);
+    if (op == OP_EXTEND_GUILD_SKILL_EXPIRATION) {
+      overrides.put("GuildId", "");
+      overrides.put("PlayerId", account);
+      overrides.put("ExpirationTime", 0L);
+    } else if (op == OP_CHANGE_GUILD_ID) {
+      overrides.put("GuildId", "");
+      overrides.put("BlockExpiration", 0L);
+    }
+  }
+
+  private static List<String> decodeWideArgs(byte[] body) {
+    if (body == null || body.length == 0) {
+      return List.of();
+    }
+    List<String> out = new ArrayList<>(2);
+    int pos = 0;
+    while (pos < body.length && out.size() < 2) {
+      if (pos + 4 > body.length) {
+        return null;
+      }
+      int units = (body[pos] & 0xFF) | ((body[pos + 1] & 0xFF) << 8);
+      int end = pos + 2 + units * 2;
+      if (units < 1 || end > body.length || body[end - 2] != 0 || body[end - 1] != 0) {
+        return null;
+      }
+      out.add(new String(body, pos + 2, (units - 1) * 2, StandardCharsets.UTF_16LE));
+      pos = end;
+    }
+    return out;
   }
 
   private static void fillReadOnlyExpedition(

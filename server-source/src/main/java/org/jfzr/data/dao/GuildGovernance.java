@@ -58,6 +58,11 @@ final class GuildGovernance {
       for (String table : List.of("guild_member", "guild_application", "guild_invitation")) {
         deleteGuildRows(connection, table, "guild_id", guild.oid());
       }
+      for (String optionalTable : List.of("guild_skill_state", "guild_rename_cooldown")) {
+        if (GuildDao.hasTable(connection, optionalTable)) {
+          deleteGuildRows(connection, optionalTable, "guild_id", guild.oid());
+        }
+      }
       deleteGuildRows(connection, "game_guild", "id", guild.oid());
       requireDissolved(connection, guild.oid());
       return new GuildDao.Change(0, guild, role, true);
@@ -86,6 +91,21 @@ final class GuildGovernance {
         if (!rows.next() || rows.getBoolean(1)) {
           throw new SQLException("Guild dissolution left persisted rows");
         }
+      }
+    }
+    for (String optionalTable : List.of("guild_skill_state", "guild_rename_cooldown")) {
+      if (GuildDao.hasTable(connection, optionalTable) && hasGuildRow(connection, optionalTable, id)) {
+        throw new SQLException("Guild dissolution left persisted rows in " + optionalTable);
+      }
+    }
+  }
+
+  private static boolean hasGuildRow(Connection connection, String table, long id) throws SQLException {
+    try (PreparedStatement query = connection.prepareStatement(
+        "SELECT 1 FROM " + table + " WHERE guild_id=? LIMIT 1")) {
+      query.setLong(1, id);
+      try (ResultSet rows = query.executeQuery()) {
+        return rows.next();
       }
     }
   }
