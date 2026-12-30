@@ -58,8 +58,13 @@ final class StatusItemProjection {
         stats.merge(key, value, Double::sum);
       }
     }
-    if (item.panelAttackPower() != null) {
-      stats.merge("AttackPower", db.solo().equipment("AttackPower", rank, item.panelAttackPower()), Double::sum);
+    Double panelAttackPower = item.panelAttackPower();
+    if (panelAttackPower != null) {
+      if (Double.isFinite(panelAttackPower) && panelAttackPower >= 0.0) {
+        stats.merge("AttackPower", db.solo().equipment("AttackPower", rank, panelAttackPower), Double::sum);
+      } else if (skipped.add("panelAttackPower:" + item.definitionId())) {
+        LOG.warn("Omitting invalid panelAttackPower={} for equipment {}", panelAttackPower, item.definitionId());
+      }
     }
     for (var field : item.status().entrySet()) {
       String key = field.getKey();

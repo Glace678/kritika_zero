@@ -27,7 +27,7 @@ public final class TownCombatPowerSync {
         if (character != null) {
           float amount =
               new StageCombatPowerCalculator(gameContext.database())
-                  .calculate(
+                  .calculateAuthoritative(
                       gameContext.classCodeOf(character.classId()),
                       character.level(),
                       clientSession.actorStatusValues());
