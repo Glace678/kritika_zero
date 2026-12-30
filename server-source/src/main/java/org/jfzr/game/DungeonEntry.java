@@ -60,6 +60,12 @@ public final class DungeonEntry {
     return receipt.consumption();
   }
 
+  public static void clearReceipt(Session session) {
+    if (session != null) {
+      RECEIPTS.remove(session);
+    }
+  }
+
   public static StageLicenseDao.Stage authorize(
       GameContext gameContext, Session clientSession, StartStagePacket.Result inputResult) {
     return authorize(gameContext, clientSession, inputResult, null);

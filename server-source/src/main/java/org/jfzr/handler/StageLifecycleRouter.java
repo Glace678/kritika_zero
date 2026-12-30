@@ -28,6 +28,7 @@ import org.jfzr.protocol.ServerFrameCatalog;
 import org.jfzr.protocol.StartStagePacket;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
+import org.jfzr.session.StageRoom;
 import org.jfzr.util.Hex;
 import static org.jfzr.handler.GameHandler.log;
 import static org.jfzr.handler.OpcodeCatalog.*;
@@ -145,6 +146,7 @@ final class StageLifecycleRouter {
   static void onReturnVillage(GameHandler game, Session clientSession, Packet packet) {
     boolean leavingDungeon =
         !clientSession.villageEntry() || clientSession.dungeonRunId() != null;
+    StageRoom previousRoom = clientSession.stageRoom();
     TownServiceRouter.onReturnVillage(game, clientSession, packet);
     if (leavingDungeon
         && clientSession.villageEntry()
@@ -152,11 +154,31 @@ final class StageLifecycleRouter {
       clientSession.combatPlayerHp(-1.0);
       clientSession.combatHits(0);
     }
+    if (!clientSession.villageEntry()
+        || clientSession.dungeonRunId() != null
+        || clientSession.stageRoom() == previousRoom) {
+      return;
+    }
+    if (previousRoom != null) {
+      previousRoom.transfers().cancel();
+    }
+    clientSession.monsterDeathOpenedDoor(false);
+    clientSession.pendingSpawnBodies(null);
+    clientSession.loadRound(0);
+    clientSession.tutorialASent(false);
+    clientSession.round1TailSent(false);
+    clientSession.postEnterSent(false);
+    clientSession.nextStageEntry(false);
+    StageWarpPresence.clearCharacter(game.ctx.database(), clientSession);
+    DungeonEntry.clearReceipt(clientSession);
+    StageLoadRouter.clearLoadedMark(clientSession);
   }
-
   private static void resetRunState(Session clientSession) {
     clientSession.stageRoom().transfers().resetRun(clientSession);
     clientSession.leaveStageRoom();
+    clientSession.pendingSpawnBodies(null);
+    clientSession.monsterDeathOpenedDoor(false);
+    StageLoadRouter.clearLoadedMark(clientSession);
     if (!clientSession.villageEntry()) {
       String runId = UUID.randomUUID().toString();
       clientSession.dungeonRunId(runId);
@@ -166,6 +188,7 @@ final class StageLifecycleRouter {
       clientSession.dungeonRunId(null);
       clientSession.dungeonRunStartedAtMillis(0L);
       RUN_START_NANOS.remove(clientSession);
+      DungeonEntry.clearReceipt(clientSession);
     }
     clientSession.combatPlayerHp(-1.0);
     clientSession.combatHits(0);
