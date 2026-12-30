@@ -19,6 +19,14 @@ import static org.jfzr.handler.GameHandler.log;
 
 final class CharacterLifecycle {
   static void onCreatePlayer(GameHandler game, Session clientSession, Packet packet) {
+    if (clientSession.characterId() > 0) {
+      log.warn(
+          "[Game]   创建被拒：会话已绑定活跃角色 characterId={} account='{}'",
+          clientSession.characterId(),
+          clientSession.account());
+      game.ctx.sendPacket(clientSession, new Packet(1230, CreateReplyBuilder.buildNg(6)));
+      return;
+    }
     String loginName = clientSession.account();
     byte[] creationBytes = packet.body();
     String requestedName = PlayerManagement.readLeadingWString(creationBytes);
@@ -238,6 +246,16 @@ final class CharacterLifecycle {
       replyDelete(game, clientSession, false, (CharacterDao.Character) null);
       return;
     }
+    if (clientSession.characterId() > 0 && clientSession.characterId() != currentCharacter.id()) {
+      log.warn(
+          "[Game]   删除失败：会话已绑定其他活跃角色 activeCharacterId={} targetId={} target='{}' account='{}'",
+          clientSession.characterId(),
+          currentCharacter.id(),
+          leadingWString,
+          currentAccount);
+      replyDelete(game, clientSession, false, (CharacterDao.Character) null);
+      return;
+    }
     if (game.ctx.characters().isDeleteExpired(currentAccount, leadingWString)) {
       log.warn(
           "[Game]   删除失败：角色 '{}'（账号={}）已超过删除冷静期",
@@ -329,6 +347,15 @@ final class CharacterLifecycle {
   static void onRestorePlayer(GameHandler game, Session clientSession, Packet packet) {
     String currentAccount = clientSession.account();
     String leadingWString = PlayerManagement.readLeadingWString(packet.body());
+    if (clientSession.characterId() > 0) {
+      log.warn(
+          "[Game]   撤销失败：会话已绑定活跃角色 characterId={} account='{}' target='{}'",
+          clientSession.characterId(),
+          currentAccount,
+          leadingWString);
+      replyRestore(game, clientSession, false, leadingWString);
+      return;
+    }
     log.info(
         "[Game] \u2605RestorePlayer(\u64a4\u9500\u5220\u9664) \u8d26\u53f7='{}'"
             + " \u89d2\u8272\u540d='{}'",

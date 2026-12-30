@@ -166,6 +166,9 @@ public final class GatewayHandler implements StageHandler.RawObserver, StageHand
       }
     } catch (RuntimeException failure) {
       log.warn("[Gateway] LogOn 解析失败: {}", failure.toString());
+      if (clientSession != null) {
+        clientSession.revoke();
+      }
       closeChannelQuietly(clientSession);
     }
   }

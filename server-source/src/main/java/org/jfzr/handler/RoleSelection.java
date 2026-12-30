@@ -158,18 +158,14 @@ final class RoleSelection {
       return;
     }
 
-    if (clientSession.characterId() > 0) {
-      SessionGatewayRouter.unbindActiveCharacter(game, clientSession);
-    }
-
     if (rejectDeletedCharacter(game, clientSession, currentCharacter)) {
       return;
     }
 
-    if (clientSession.characterId() > 0 && clientSession.characterId() != currentCharacter.id()) {
-      org.jfzr.game.MonsterLootSync.purgeRunIfChanged(
-          game.ctx, clientSession.characterId(), clientSession.dungeonRunId(), null);
+    if (clientSession.characterId() > 0) {
+      SessionGatewayRouter.unbindActiveCharacter(game, clientSession);
     }
+
     clientSession.selectCharacter(currentCharacter);
     long observedOwner = currentCharacter.accountId();
     game.ctx
