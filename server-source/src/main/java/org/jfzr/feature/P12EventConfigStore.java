@@ -11,12 +11,14 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.concurrent.atomic.AtomicLong;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.economy.TradeModels;
 
 /** Configurable event window store backed by {@code p12_event_config}. */
 public final class P12EventConfigStore {
   public static final String EVENT_KEY_FATIGUE = "fatigue_event";
+  private static final AtomicLong HIGH_WATER_MILLIS = new AtomicLong(0L);
 
   private static final String CREATE_TABLE_SQL =
       "CREATE TABLE IF NOT EXISTS p12_event_config ("
@@ -38,6 +40,15 @@ public final class P12EventConfigStore {
 
   private P12EventConfigStore() {}
 
+  /** Advances and returns the process-level monotonic high-water timestamp to prevent rollback. */
+  public static long monotonicNowMillis(long rawNowMillis) {
+    return HIGH_WATER_MILLIS.accumulateAndGet(rawNowMillis, Math::max);
+  }
+
+  static void resetHighWaterForTesting() {
+    HIGH_WATER_MILLIS.set(0L);
+  }
+
   /** Writes or updates an event window configuration atomically. */
   public static void configureWindow(
       P12WaveStateDao stateDao,
@@ -47,6 +58,9 @@ public final class P12EventConfigStore {
       long endAtMillis) {
     if (stateDao == null || eventKey == null || eventKey.isBlank()) {
       throw new IllegalArgumentException("Event key and DAO are required");
+    }
+    if (startAtMillis > 0L && endAtMillis > 0L && startAtMillis > endAtMillis) {
+      throw new IllegalArgumentException("invalid inverted event window");
     }
     long nowMillis = System.currentTimeMillis();
     stateDao.runAtomic(
@@ -67,7 +81,7 @@ public final class P12EventConfigStore {
 
   /** Strictly read-only check for whether the named event is currently active. */
   public static boolean isEventActive(P12WaveStateDao stateDao, String eventKey) {
-    return isEventActive(stateDao, eventKey, System.currentTimeMillis());
+    return isEventActive(stateDao, eventKey, monotonicNowMillis(System.currentTimeMillis()));
   }
 
   /** Strictly read-only check for whether the named event is active at {@code nowMillis}. */
@@ -76,13 +90,22 @@ public final class P12EventConfigStore {
       return false;
     }
     try (Connection connection = stateDao.database().open()) {
-      if (!TradeModels.tableExists(connection, "p12_event_config")) {
-        return false;
-      }
-      return readActiveFlag(connection, eventKey, nowMillis);
+      return isEventActiveInTx(connection, eventKey, nowMillis);
     } catch (SQLException failure) {
       throw new IllegalStateException("Failed to read p12_event_config for " + eventKey, failure);
     }
+  }
+
+  /** Strictly read-only in-transaction check for whether the named event is active; never runs DDL. */
+  public static boolean isEventActiveInTx(Connection connection, String eventKey, long nowMillis)
+      throws SQLException {
+    if (connection == null || eventKey == null || eventKey.isBlank()) {
+      return false;
+    }
+    if (!TradeModels.tableExists(connection, "p12_event_config")) {
+      return false;
+    }
+    return readActiveFlag(connection, eventKey, nowMillis);
   }
 
   private static void ensureTable(Connection connection) throws SQLException {
@@ -102,12 +125,15 @@ public final class P12EventConfigStore {
         boolean enabled = rows.getInt(1) != 0;
         long startAt = rows.getLong(2);
         long endAt = rows.getLong(3);
-        return enabled && withinWindow(nowMillis, startAt, endAt);
+        return enabled && withinWindow(startAt, endAt, nowMillis);
       }
     }
   }
 
-  private static boolean withinWindow(long nowMillis, long startAt, long endAt) {
+  private static boolean withinWindow(long startAt, long endAt, long nowMillis) {
+    if (startAt > 0L && endAt > 0L && startAt > endAt) {
+      return false;
+    }
     boolean afterStart = startAt <= 0L || nowMillis >= startAt;
     boolean beforeEnd = endAt <= 0L || nowMillis <= endAt;
     return afterStart && beforeEnd;

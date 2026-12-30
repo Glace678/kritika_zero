@@ -168,20 +168,18 @@ public final class P12BingoEventService {
   private static DrawOutcome executeDrawInTx(
       Connection connection, int characterId, ItemUseRequest req, long nowMillis)
       throws SQLException {
+    P12BingoBoardStore.requireActiveEventInTx(connection, req.eventId(), nowMillis);
     BoardState current = P12BingoBoardStore.loadBoardInTx(connection, characterId, req.eventId());
     if (req.boardNumber() > 0 && req.boardNumber() != current.boardNumber()) {
       throw new BusinessRejectionException("Stale bingo board number");
     }
-    boolean stockBacked = P12BingoBoardStore.hasStockInventory(connection);
+    if (!P12BingoBoardStore.hasStockInventory(connection)) {
+      throw new BusinessRejectionException("character inventory table missing");
+    }
     boolean clientSelected = req.selectedNumber() != AUTO_SELECT;
-    if (clientSelected && !stockBacked) {
-      throw new BusinessRejectionException("Client-selected bingo cell requires select ticket");
-    }
     int chosenCell = resolveTargetCell(current, req.selectedNumber(), clientSelected);
-    if (stockBacked) {
-      P12BingoBoardStore.consumeBingoTicketInTx(
-          connection, characterId, req.tabIndex(), req.slotIndex(), clientSelected);
-    }
+    P12BingoBoardStore.consumeBingoTicketInTx(
+        connection, characterId, req.tabIndex(), req.slotIndex(), clientSelected);
     int nextOpened = current.openedMask() | (1 << chosenCell);
     int newLines = computeCompletedLines(nextOpened) & ~current.claimedLineMask();
     int nextClaimed = current.claimedLineMask() | newLines;
@@ -196,7 +194,7 @@ public final class P12BingoEventService {
             current.resetCount());
     P12BingoBoardStore.upsertBoardInTx(connection, updated, nowMillis);
     grantNewLineRewardsInTx(
-        connection, characterId, current.eventId(), current.boardNumber(), newLines, stockBacked, nowMillis);
+        connection, characterId, current.eventId(), current.boardNumber(), newLines, nowMillis);
     return new DrawOutcome(chosenCell, nextOpened, nextClaimed, newLines);
   }
 
@@ -222,6 +220,7 @@ public final class P12BingoEventService {
   private static boolean claimStackRewardInTx(
       Connection connection, int characterId, String eventId, int threshold, long nowMillis)
       throws SQLException {
+    P12BingoBoardStore.requireActiveEventInTx(connection, eventId, nowMillis);
     BoardState board = P12BingoBoardStore.loadExistingBoardInTx(connection, characterId, eventId);
     if (board == null || Integer.bitCount(board.claimedLineMask()) < threshold) {
       throw new BusinessRejectionException("Completed bingo lines below threshold");
@@ -278,6 +277,7 @@ public final class P12BingoEventService {
   private static int resetBoardInTx(
       Connection connection, int characterId, String eventId, int expectedBoard, long nowMillis)
       throws SQLException {
+    P12BingoBoardStore.requireActiveEventInTx(connection, eventId, nowMillis);
     BoardState board = P12BingoBoardStore.loadExistingBoardInTx(connection, characterId, eventId);
     if (board == null || board.claimedLineMask() == 0) {
       throw new BusinessRejectionException("Bingo board is not eligible for reset");
@@ -351,7 +351,6 @@ public final class P12BingoEventService {
       String eventId,
       int boardNumber,
       int newLinesMask,
-      boolean stockBacked,
       long nowMillis)
       throws SQLException {
     if (newLinesMask == 0) {
@@ -364,9 +363,7 @@ public final class P12BingoEventService {
       String itemId = "P12_Bingo_Line_Reward_" + line;
       P12BingoBoardStore.recordRewardLedgerInTx(
           connection, characterId, eventId, boardNumber, "line:" + line, itemId, 1, nowMillis);
-      if (stockBacked) {
-        P12BingoBoardStore.grantRewardItemInTx(connection, characterId, itemId, 1000L + line);
-      }
+      P12BingoBoardStore.grantRewardItemInTx(connection, characterId, itemId, 1000L + line);
     }
   }
 

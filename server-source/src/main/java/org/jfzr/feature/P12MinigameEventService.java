@@ -137,7 +137,12 @@ public final class P12MinigameEventService {
 
   public static void handlePaperAirplane(
       P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides) {
-    handlePaperAirplane(stateDao, characterId, packet, overrides, System.currentTimeMillis());
+    handlePaperAirplane(
+        stateDao,
+        characterId,
+        packet,
+        overrides,
+        P12EventConfigStore.monotonicNowMillis(System.currentTimeMillis()));
   }
 
   static void handlePaperAirplane(
@@ -158,7 +163,12 @@ public final class P12MinigameEventService {
 
   public static void handleKeypushStart(
       P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides) {
-    handleKeypushStart(stateDao, characterId, packet, overrides, System.currentTimeMillis());
+    handleKeypushStart(
+        stateDao,
+        characterId,
+        packet,
+        overrides,
+        P12EventConfigStore.monotonicNowMillis(System.currentTimeMillis()));
   }
 
   static void handleKeypushStart(
@@ -177,7 +187,12 @@ public final class P12MinigameEventService {
 
   public static void handleKeypushReward(
       P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides) {
-    handleKeypushReward(stateDao, characterId, packet, overrides, System.currentTimeMillis());
+    handleKeypushReward(
+        stateDao,
+        characterId,
+        packet,
+        overrides,
+        P12EventConfigStore.monotonicNowMillis(System.currentTimeMillis()));
   }
 
   static void handleKeypushReward(
@@ -197,7 +212,12 @@ public final class P12MinigameEventService {
 
   public static void handleBuilding(
       P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides) {
-    handleBuilding(stateDao, characterId, packet, overrides, System.currentTimeMillis());
+    handleBuilding(
+        stateDao,
+        characterId,
+        packet,
+        overrides,
+        P12EventConfigStore.monotonicNowMillis(System.currentTimeMillis()));
   }
 
   static void handleBuilding(
@@ -228,9 +248,17 @@ public final class P12MinigameEventService {
     }
   }
 
+  private static void requireEventActiveInTx(
+      Connection connection, String eventKey, long nowMillis) throws SQLException {
+    if (!P12EventConfigStore.isEventActiveInTx(connection, eventKey, nowMillis)) {
+      throw new BusinessRejectionException("minigame event is not active: " + eventKey);
+    }
+  }
+
   private static PaperAirplaneOutcome runPaperAirplaneTx(
       Connection connection, int characterId, String businessDay, long nowMillis)
       throws SQLException {
+    requireEventActiveInTx(connection, EVENT_KEY_PAPER_AIRPLANE, nowMillis);
     String effectiveDay = claimDailyQuota(
         connection, characterId, EVENT_KEY_PAPER_AIRPLANE, businessDay,
         PAPER_AIRPLANE_DAILY_LIMIT, nowMillis);
@@ -256,6 +284,7 @@ public final class P12MinigameEventService {
   private static int runKeypushStartTx(
       Connection connection, int characterId, String businessDay, long nowMillis)
       throws SQLException {
+    requireEventActiveInTx(connection, EVENT_KEY_KEYPUSH, nowMillis);
     MinigameState prev = selectState(connection, characterId, GAME_KEYPUSH);
     if (prev != null && prev.activeSession()) {
       throw new BusinessRejectionException("keypush session already active");
@@ -279,6 +308,7 @@ public final class P12MinigameEventService {
   private static int runKeypushRewardTx(
       Connection connection, int characterId, int score, String businessDay, long nowMillis)
       throws SQLException {
+    requireEventActiveInTx(connection, EVENT_KEY_KEYPUSH, nowMillis);
     MinigameState prev = selectState(connection, characterId, GAME_KEYPUSH);
     if (prev == null || !prev.activeSession()) {
       throw new BusinessRejectionException("keypush session not active");
@@ -315,6 +345,7 @@ public final class P12MinigameEventService {
   private static int runBuildingTx(
       Connection connection, int characterId, int step, String businessDay, long nowMillis)
       throws SQLException {
+    requireEventActiveInTx(connection, EVENT_KEY_BUILDING, nowMillis);
     String effectiveDay = claimDailyQuota(
         connection, characterId, EVENT_KEY_BUILDING, businessDay, BUILDING_DAILY_LIMIT, nowMillis);
     MinigameState prev = selectState(connection, characterId, GAME_BUILDING);

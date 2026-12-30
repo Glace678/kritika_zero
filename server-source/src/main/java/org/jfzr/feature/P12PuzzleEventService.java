@@ -210,6 +210,10 @@ public final class P12PuzzleEventService {
 
   private static UseOutcome executeUseInTx(
       Connection connection, int characterId, UseRequest request) throws SQLException {
+    long nowMillis = P12EventConfigStore.monotonicNowMillis(System.currentTimeMillis());
+    if (!P12EventConfigStore.isEventActiveInTx(connection, request.eventId(), nowMillis)) {
+      throw new BusinessRejectionException("inactive puzzle event: " + request.eventId());
+    }
     BoardState current = loadSingleBoardInTx(connection, characterId, request);
     SocialBody.require(current.pieceMask() != FULL_BOARD_MASK, "puzzle board already completed");
     consumePuzzleItemInTx(connection, characterId, request.itemId());
@@ -217,7 +221,7 @@ public final class P12PuzzleEventService {
     int newMask = current.pieceMask() | (1 << selectedPiece);
     boolean completedNow = newMask == FULL_BOARD_MASK && !current.completionRewarded();
     int nextRewarded = (current.completionRewarded() || completedNow) ? 1 : 0;
-    long nowEpoch = System.currentTimeMillis() / 1000L;
+    long nowEpoch = nowMillis / 1000L;
     upsertBoardInTx(connection, characterId, request, newMask, nextRewarded, nowEpoch);
     grantRewardInTx(connection, characterId, PIECE_REWARD_ITEM_ID, PIECE_REWARD_COUNT);
     if (completedNow) {
@@ -319,10 +323,18 @@ public final class P12PuzzleEventService {
     }
     long rowId;
     int stackCount;
+    boolean hasExpireTime =
+        StockLedgerRows.hasColumn(connection, "character_inventory", "expire_time");
+    String expiryClause =
+        hasExpireTime
+            ? " AND (coalesce(expire_time,'')='' OR julianday(expire_time)>julianday('now'))"
+            : "";
     String selectSql =
         "SELECT id, stack_count FROM character_inventory "
             + "WHERE character_id = ? AND item_id = ? AND equipped = 0 AND slot_index >= 0 "
-            + "AND stack_count > 0 ORDER BY tab, slot_index, id LIMIT 1";
+            + "AND stack_count > 0"
+            + expiryClause
+            + " ORDER BY tab, slot_index, id LIMIT 1";
     try (PreparedStatement query = connection.prepareStatement(selectSql)) {
       query.setInt(1, characterId);
       query.setString(2, itemId);

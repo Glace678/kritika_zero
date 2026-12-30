@@ -190,7 +190,11 @@ public final class P12GachaBoardService {
   private static CellEntry pickCellInTx(
       Connection conn, int characterId, String eventId, int requestedIndex, int[] rejection)
       throws SQLException {
-    long now = System.currentTimeMillis();
+    long now = P12EventConfigStore.monotonicNowMillis(System.currentTimeMillis());
+    requireActiveEventInTx(conn, eventId, now, rejection);
+    if (!hasFullInventoryTable(conn)) {
+      throw new BusinessRejectionException("character inventory table missing");
+    }
     BoardState board = loadOrCreateBoardInTx(conn, characterId, eventId, now);
     int fullMask = P12GachaBoardCodec.fullMaskFor(board.boardSize());
     if ((board.openedMask() & fullMask) == fullMask) {
@@ -199,19 +203,18 @@ public final class P12GachaBoardService {
     }
     int chosenIndex = selectUnopenedIndex(board, requestedIndex, rejection);
     CellEntry cell = board.cells().get(chosenIndex);
-    boolean hasStockInv = hasFullInventoryTable(conn);
-    if (hasStockInv) {
-      deductTicketInTx(conn, characterId, rejection);
-    }
+    deductTicketInTx(conn, characterId, rejection);
     int nextMask = board.openedMask() | (1 << chosenIndex);
     updateOpenedMaskInTx(conn, characterId, eventId, nextMask, now);
-    String grantMode = grantRewardInTx(conn, characterId, cell, hasStockInv, rejection);
+    String grantMode = grantRewardInTx(conn, characterId, cell, rejection);
     recordRewardLedgerInTx(conn, characterId, eventId, board.resetCount(), cell, grantMode, now, rejection);
     return cell;
   }
 
   private static BoardState resetBoardInTx(
       Connection conn, int characterId, String eventId, int[] rejection) throws SQLException {
+    long now = P12EventConfigStore.monotonicNowMillis(System.currentTimeMillis());
+    requireActiveEventInTx(conn, eventId, now, rejection);
     BoardState existing = loadBoard(conn, characterId, eventId);
     if (existing == null) {
       rejection[0] = ERR_RESET_CONDITION_NOT_MET;
@@ -230,8 +233,16 @@ public final class P12GachaBoardService {
     int nextReset = existing.resetCount() + 1;
     BoardState fresh = P12GachaBoardCodec.buildShuffledBoard(
         characterId, eventId, existing.boardSize(), nextReset, existing.maxResetCount());
-    saveBoardInTx(conn, fresh, System.currentTimeMillis());
+    saveBoardInTx(conn, fresh, now);
     return fresh;
+  }
+
+  private static void requireActiveEventInTx(
+      Connection conn, String eventId, long nowMillis, int[] rejection) throws SQLException {
+    if (!P12EventConfigStore.isEventActiveInTx(conn, eventId, nowMillis)) {
+      rejection[0] = ERR_INVALID_REQUEST;
+      throw new BusinessRejectionException("inactive gacha event: " + eventId);
+    }
   }
 
   private static boolean canReset(BoardState board) {
@@ -280,10 +291,7 @@ public final class P12GachaBoardService {
   }
 
   private static String grantRewardInTx(
-      Connection conn, int characterId, CellEntry cell, boolean hasStockInv, int[] rejection) {
-    if (!hasStockInv) {
-      return "LEDGER_ONLY";
-    }
+      Connection conn, int characterId, CellEntry cell, int[] rejection) {
     try {
       if (hasItemDefinition(conn, cell.itemId())) {
         RewardInventory.give(conn, characterId, cell.itemId(), cell.stackCount());
