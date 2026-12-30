@@ -650,12 +650,9 @@ public final class P12EconomyService {
       return false;
     }
     BettingRound active = loadLatestBettingRound(conn);
-    if (active == null) {
-      return false;
-    }
-    boolean closed = !"OPEN".equals(active.state())
-        || (active.closeAt() > 0L && now >= active.closeAt());
-    if (closed) {
+    if (active == null
+        || !"OPEN".equals(active.state())
+        || (active.closeAt() > 0L && now >= active.closeAt())) {
       return false;
     }
     int roundId = active.roundId();
@@ -736,6 +733,12 @@ public final class P12EconomyService {
       return true;
     }
     ensureBettingSchema(stateDao);
+    BettingRound latest = stateDao.runAtomic(false, P12EconomyService::loadLatestBettingRound);
+    if (latest == null) {
+      overrides.put("IsSucceeded", false);
+      overrides.put("Result", 1);
+      return true;
+    }
     long payout = claimSettledBettingPayoutAtomic(stateDao, characterId);
     if (payout <= 0L) {
       overrides.put("IsSucceeded", false);
