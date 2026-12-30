@@ -15,7 +15,9 @@ import java.util.Properties;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
+import org.jfzr.economy.CraftingService;
 import org.jfzr.economy.EconomyPacketRouter;
+import org.jfzr.economy.RepairAndOptionService;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.*;
 import org.jfzr.session.Session;
@@ -110,7 +112,9 @@ public final class ReidentifyPendingConfirmRegression {
       verifyLockCancelAndAtomicRollback(dbPath);
       verifyReconnectConfirmAndOverwrite(dbPath);
       verifyAllInOneAnd328C(dbPath);
-      System.out.println("ALL REIDENTIFY PENDING CONFIRM REGRESSION CHECKS PASSED (4/4)!");
+      verifyReassignNativeClearsPending(dbPath, resDir);
+      verifyOrphanPendingSelfHealing(dbPath, resDir);
+      System.out.println("ALL REIDENTIFY PENDING CONFIRM REGRESSION CHECKS PASSED (6/6)!");
     } finally {
       if (prevRoot == null) {
         System.clearProperty("jfzr.resourceRoot");
@@ -306,7 +310,148 @@ public final class ReidentifyPendingConfirmRegression {
         channel.finishAndReleaseAll();
       }
     }
-    System.out.println("PASS [4/4]: 0xD73C ReidentifyAllInOne + 0x328C confirm compatibility");
+    System.out.println("PASS [4/6]: 0xD73C ReidentifyAllInOne + 0x328C confirm compatibility");
+  }
+
+  private static void verifyReassignNativeClearsPending(Path dbPath, Path resDir) throws Exception {
+    try (Database db = openDb(dbPath);
+        GameContext ctx = newContext(db)) {
+      exec(db, "UPDATE character_inventory SET stack_count=10 WHERE id=5102");
+      var channel = new EmbeddedChannel();
+      try {
+        Session session = loginSession(ctx, channel);
+        var staged =
+            dispatchAndDrain(
+                ctx,
+                session,
+                channel,
+                nativePacket(
+                    0xD73C,
+                    buildReidentifyPayload(
+                        "Reidentify_AllGood_01", "", 0L, 0, "", List.of())));
+        req(findReidentifyResult(staged) == 0, "0xD73C stage before reassignNative must succeed");
+        req(pendingCount(db, 101L, 5101L) == 1, "pending row must exist before reassignNative");
+        exec(
+            db,
+            "UPDATE pending_reidentify_options SET candidate_options_json='{\"AttackPower\":999.0,\"CriticalDamage\":999.0}' "
+                + "WHERE character_id=101 AND instance_id=5101");
+
+        var optionService = new RepairAndOptionService(db, resDir);
+        optionService.reassignNative(101L, 5101L, 5102L, 777L);
+        req(pendingCount(db, 101L, 5101L) == 0, "reassignNative must atomically clear pending row");
+        String afterReassign = queryStats(db, 5101L);
+        req(afterReassign.equals("AttackPower=10.0;CriticalDamage=88.0;"),
+            "reassignNative must apply new stats, got: " + afterReassign);
+
+        var staleConfirm =
+            dispatchAndDrain(ctx, session, channel, nativePacket(0x9F4C, new byte[] {1}));
+        req(staleConfirm.stream().anyMatch(p -> p.opcode() == 3695),
+            "stale 0x9F4C confirm=true after reassignNative must be rejected");
+        req(staleConfirm.stream().noneMatch(p -> p.opcode() == 60812),
+            "stale 0x9F4C confirm=true must not push equipment snapshot");
+        req(optionService.confirmPendingReidentify(101L, 5101L, true) == null,
+            "direct confirmPendingReidentify after reassignNative must return null");
+        req(afterReassign.equals(queryStats(db, 5101L)),
+            "stale confirm=true must not overwrite stats written by reassignNative");
+      } finally {
+        channel.finishAndReleaseAll();
+      }
+    }
+    System.out.println("PASS [5/6]: reassignNative atomically clears pending and rejects stale confirm=true");
+  }
+
+  private static void verifyOrphanPendingSelfHealing(Path dbPath, Path resDir) throws Exception {
+    try (Database db = openDb(dbPath);
+        GameContext ctx = newContext(db)) {
+      exec(db, "UPDATE character_inventory SET stack_count=10 WHERE id=5102");
+      exec(
+          db,
+          "INSERT INTO character_inventory(id,character_id,slot_key,item_serial,item_row_id,item_id,tab,slot_index,stack_count,equipped,enhance_level,grade,durability,option_choice) VALUES"
+              + "(5201,101,1,95201,101,'Weapon_Reid_01',0,1,1,0,0,'RARE',100.0,'p3:SDB-identify'),"
+              + "(5202,101,2,95202,101,'Weapon_Reid_01',0,2,1,0,0,'RARE',100.0,'p3:SDB-identify'),"
+              + "(5203,101,3,95203,101,'Weapon_Reid_01',0,3,1,0,0,'RARE',100.0,'p3:SDB-identify'),"
+              + "(5204,101,4,95204,101,'Weapon_Reid_01',0,4,1,0,0,'RARE',100.0,'p3:SDB-identify')");
+      var channel = new EmbeddedChannel();
+      try {
+        Session session = loginSession(ctx, channel);
+        // Stage valid pending on 5201 (slot 1), then head-of-line pending on 5202 (slot 2).
+        req(findReidentifyResult(
+                dispatchAndDrain(
+                    ctx, session, channel,
+                    nativePacket(0xD73C, buildReidentifyPayload("Reidentify_AllGood_01", "", 0L, 1, "", List.of()))))
+            == 0, "stage valid 5201 must succeed");
+        req(findReidentifyResult(
+                dispatchAndDrain(
+                    ctx, session, channel,
+                    nativePacket(0xD73C, buildReidentifyPayload("Reidentify_AllGood_01", "", 0L, 2, "", List.of()))))
+            == 0, "stage 5202 must succeed");
+        req(pendingCount(db, 101L, 5201L) == 1 && pendingCount(db, 101L, 5202L) == 1,
+            "both 5201 and 5202 must have pending rows");
+
+        // Delete 5202 -> confirm=false must commit-delete orphan 5202 without touching valid 5201.
+        exec(db, "DELETE FROM character_inventory WHERE id=5202");
+        var cancelOrphan =
+            dispatchAndDrain(ctx, session, channel, nativePacket(0x9F4C, new byte[] {0}));
+        req(cancelOrphan.stream().anyMatch(p -> p.opcode() == 3695),
+            "orphan confirm=false must send cancel-reject notice");
+        req(pendingCount(db, 101L, 5202L) == 0, "orphan 5202 must be removed on confirm=false");
+        req(pendingCount(db, 101L, 5201L) == 1, "valid 5201 pending must remain intact after orphan cancel");
+
+        // Stage head-of-line pending on 5203 (slot 3), delete 5203 -> confirm=true must commit-delete orphan 5203.
+        req(findReidentifyResult(
+                dispatchAndDrain(
+                    ctx, session, channel,
+                    nativePacket(0xD73C, buildReidentifyPayload("Reidentify_AllGood_01", "", 0L, 3, "", List.of()))))
+            == 0, "stage 5203 must succeed");
+        req(pendingCount(db, 101L, 5203L) == 1, "5203 pending row must exist");
+        exec(db, "DELETE FROM character_inventory WHERE id=5203");
+        var confirmOrphan =
+            dispatchAndDrain(ctx, session, channel, nativePacket(0x9F4C, new byte[] {1}));
+        req(confirmOrphan.stream().anyMatch(p -> p.opcode() == 3695),
+            "orphan confirm=true must be rejected after cleanup");
+        req(confirmOrphan.stream().noneMatch(p -> p.opcode() == 60812),
+            "orphan confirm=true must not push equipment snapshot");
+        req(pendingCount(db, 101L, 5203L) == 0, "orphan 5203 must be removed on confirm=true");
+        req(queryStats(db, 5203L).isEmpty(), "orphan 5203 must not receive any stats");
+        req(pendingCount(db, 101L, 5201L) == 1, "valid 5201 pending must remain intact after orphan confirm=true");
+
+        // Confirm valid 5201 -> proves no head-of-line deadlock!
+        var confirmValid =
+            dispatchAndDrain(ctx, session, channel, nativePacket(0x9F4C, new byte[] {1}));
+        req(confirmValid.stream().anyMatch(p -> p.opcode() == 60812),
+            "valid 5201 confirm=true must succeed after orphan cleanup");
+        req(pendingCount(db, 101L, 5201L) == 0, "valid 5201 pending must be cleared after confirm");
+        req(queryStats(db, 5201L).equals("AttackPower=10.0;CriticalDamage=88.0;"),
+            "valid 5201 stats must be applied cleanly");
+
+        // Verify CraftingService.cleanupDeletedEquipment deletes pending_reidentify_options on craft consumption.
+        req(findReidentifyResult(
+                dispatchAndDrain(
+                    ctx, session, channel,
+                    nativePacket(0xD73C, buildReidentifyPayload("Reidentify_AllGood_01", "", 0L, 4, "", List.of()))))
+            == 0, "stage 5204 must succeed");
+        req(pendingCount(db, 101L, 5204L) == 1, "5204 pending row must exist before cleanup");
+        var cleanupMethod =
+            CraftingService.class.getDeclaredMethod(
+                "cleanupDeletedEquipment", Connection.class, long.class, long.class);
+        cleanupMethod.setAccessible(true);
+        try (Connection conn = db.open()) {
+          cleanupMethod.invoke(null, conn, 101L, 5204L);
+        }
+        req(pendingCount(db, 101L, 5204L) == 0,
+            "CraftingService.cleanupDeletedEquipment must delete pending_reidentify_options row");
+      } finally {
+        channel.finishAndReleaseAll();
+      }
+    }
+    System.out.println("PASS [6/6]: Orphan pending self-healing (confirm=false/true), unblocked valid confirm, and CraftingService cleanup");
+  }
+
+  private static void exec(Database db, String sql) throws Exception {
+    try (Connection conn = db.open();
+        var st = conn.createStatement()) {
+      st.execute(sql);
+    }
   }
 
   private static GameContext newContext(Database db) throws Exception {

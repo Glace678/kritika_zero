@@ -130,14 +130,14 @@ public final class RepairAndOptionService {
         : "";
   }
 
-  private static Gear one(Connection connection, long owner, long instance) throws SQLException {
+  private static Gear findOne(Connection connection, long owner, long instance) throws SQLException {
     try (var statement =
         connection.prepareStatement(GEAR + expireFilter(connection) + " AND v.id=?")) {
       statement.setLong(1, owner);
       statement.setLong(2, instance);
       try (var rows = statement.executeQuery()) {
         if (!rows.next()) {
-          throw new IllegalArgumentException("Not owned equipment");
+          return null;
         }
         var currentGear = gear(rows);
         if (rows.next()) {
@@ -146,6 +146,14 @@ public final class RepairAndOptionService {
         return currentGear;
       }
     }
+  }
+
+  private static Gear one(Connection connection, long owner, long instance) throws SQLException {
+    Gear currentGear = findOne(connection, owner, instance);
+    if (currentGear == null) {
+      throw new IllegalArgumentException("Not owned equipment");
+    }
+    return currentGear;
   }
 
   public enum Wear {
@@ -358,7 +366,11 @@ public final class RepairAndOptionService {
           if (pending == null) {
             return null;
           }
-          Gear gear = one(connection, owner, pending.instanceId());
+          Gear gear = findOne(connection, owner, pending.instanceId());
+          if (gear == null) {
+            EquipmentIdentificationValues.deletePending(connection, owner, pending.instanceId());
+            return null;
+          }
           if (confirm) {
             EquipmentIdentificationValues.writeResolved(connection, gear.id, pending.candidateOptions());
             if (EconomyTransaction.change(
@@ -420,6 +432,7 @@ public final class RepairAndOptionService {
           long wallet = EconomyTransaction.gold(connection, owner, -(long) fee);
           EquipmentIdentificationValues.replace(connection, currentGear, rolled, details.stats());
           persistIdentifyFlag(connection, owner, currentGear.id);
+          EquipmentIdentificationValues.deletePending(connection, owner, currentGear.id);
           if (!reforge && tab != null) {
             recordIdentifyGold(connection, owner, fee, wallet);
           }
