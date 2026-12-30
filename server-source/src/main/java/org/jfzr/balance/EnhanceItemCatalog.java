@@ -271,15 +271,22 @@ public final class EnhanceItemCatalog {
       return null;
     }
     boolean hasId = TradeModels.columnExists(conn, "ItemInfo", "Id");
+    boolean useId = hasId && itemId != null;
     String cols = buildMetaColumns(conn);
-    String where = hasId ? "row_id=? AND Id=? LIMIT 1" : "row_id=? LIMIT 1";
-    String idArg = hasId ? itemId : null;
-    ItemMeta byRow = queryItemMeta(conn, "SELECT " + cols + " FROM ItemInfo WHERE " + where, itemRowId, idArg);
-    if (byRow != null || !fallbackById || !hasId) {
-      return byRow;
+    if (itemRowId >= 0) {
+      String where = useId ? "row_id=? AND Id=? LIMIT 1" : "row_id=? LIMIT 1";
+      String idArg = useId ? itemId : null;
+      ItemMeta byRow = queryItemMeta(
+          conn, "SELECT " + cols + " FROM ItemInfo WHERE " + where, true, itemRowId, idArg);
+      if (byRow != null) {
+        return byRow;
+      }
+    }
+    if (!fallbackById || !useId) {
+      return null;
     }
     return queryItemMeta(
-        conn, "SELECT " + cols + " FROM ItemInfo WHERE Id=? ORDER BY row_id LIMIT 1", -1L, itemId);
+        conn, "SELECT " + cols + " FROM ItemInfo WHERE Id=? ORDER BY row_id LIMIT 1", false, -1L, itemId);
   }
 
   private static String buildMetaColumns(Connection conn) throws SQLException {
@@ -296,11 +303,12 @@ public final class EnhanceItemCatalog {
     return TradeModels.columnExists(conn, "ItemInfo", column) ? "COALESCE(" + column + ",'')" : "''";
   }
 
-  private static ItemMeta queryItemMeta(Connection conn, String sql, long rowId, String itemId)
+  private static ItemMeta queryItemMeta(
+      Connection conn, String sql, boolean bindRowId, long rowId, String itemId)
       throws SQLException {
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       int idx = 1;
-      if (rowId >= 0) {
+      if (bindRowId) {
         ps.setLong(idx++, rowId);
       }
       if (itemId != null) {
@@ -341,24 +349,23 @@ public final class EnhanceItemCatalog {
         params.getOrDefault(
             "enhancelevelrange",
             params.getOrDefault("targetenhancelevel", params.getOrDefault("limitenhancelevel", "")));
-    if (!range.isEmpty() && !matchesRange(range, curEnh)) {
+    if (!range.isBlank() && !matchesRange(range, curEnh)) {
       return false;
     }
     String minStr = params.getOrDefault("minenhancelevel", "");
     String maxStr = params.getOrDefault("maxenhancelevel", "");
-    if (minStr.isEmpty() && maxStr.isEmpty()) {
+    if (minStr.isBlank() && maxStr.isBlank()) {
       return true;
     }
-    try {
-      int min = minStr.isEmpty() ? 0 : Integer.parseInt(minStr);
-      int max = maxStr.isEmpty() ? 0 : Integer.parseInt(maxStr);
-      if (min == 0 && max == 0) {
-        return true;
-      }
-      return curEnh >= min && (max <= 0 || curEnh <= max);
-    } catch (NumberFormatException ex) {
+    int min = minStr.isBlank() ? 0 : parseNonNegativeInt(minStr);
+    int max = maxStr.isBlank() ? Integer.MAX_VALUE : parseNonNegativeInt(maxStr);
+    if (min < 0 || max < 0) {
+      return false;
+    }
+    if (!minStr.isBlank() && !maxStr.isBlank() && min == 0 && max == 0) {
       return true;
     }
+    return min <= max && curEnh >= min && curEnh <= max;
   }
 
   private static boolean hasProtectionParam(Map<String, String> params) {
@@ -379,7 +386,7 @@ public final class EnhanceItemCatalog {
       }
       try {
         double val = Double.parseDouble(raw);
-        if (val <= 0.0) {
+        if (!Double.isFinite(val) || val <= 0.0) {
           return 0;
         }
         if (key.endsWith("bps") || val > 100.0) {
@@ -415,20 +422,38 @@ public final class EnhanceItemCatalog {
     if (rawRange == null || rawRange.isBlank()) {
       return true;
     }
-    String cleaned = rawRange.replace("(", "").replace(")", "").replace(" ", "");
-    String[] parts = cleaned.split("[,~\\-]");
+    String cleaned = rawRange.trim();
+    if (cleaned.startsWith("(") && cleaned.endsWith(")")) {
+      cleaned = cleaned.substring(1, cleaned.length() - 1).trim();
+    }
+    String[] parts = cleaned.split("[,~\\-]", -1);
+    if (parts.length == 1) {
+      int exact = parseNonNegativeInt(parts[0]);
+      return exact >= 0 && value == exact;
+    }
     if (parts.length != 2) {
+      return false;
+    }
+    int min = parseNonNegativeInt(parts[0]);
+    int max = parseNonNegativeInt(parts[1]);
+    if (min < 0 || max < 0 || min > max) {
+      return false;
+    }
+    if (min == 0 && max == 0) {
       return true;
     }
+    return value >= min && value <= max;
+  }
+
+  private static int parseNonNegativeInt(String raw) {
+    String trimmed = raw == null ? "" : raw.trim();
+    if (trimmed.isEmpty() || !trimmed.chars().allMatch(c -> c >= '0' && c <= '9')) {
+      return -1;
+    }
     try {
-      int min = Integer.parseInt(parts[0]);
-      int max = Integer.parseInt(parts[1]);
-      if (min == 0 && max == 0) {
-        return true;
-      }
-      return value >= min && (max <= 0 || value <= max);
+      return Integer.parseInt(trimmed);
     } catch (NumberFormatException ex) {
-      return true;
+      return -1;
     }
   }
 
