@@ -209,16 +209,19 @@ public final class Phase9Auction {
     require(bidAmount >= minBid);
     collectPrice(conn, listing, bidderId, bidAmount);
     if (listing.currentBidderId() > 0L && listing.currentBid() > 0L) {
-      exec(conn, "UPDATE auction_bids SET status='OUTBID' WHERE listing_id=? AND status='ACTIVE'", listingId);
+      AuctionHistory.closeBid(conn, listingId, listing.currentBidderId(), listing.currentBid(), "OUTBID");
     }
-    exec(conn,
-        "INSERT INTO auction_bids(listing_id,bidder_id,bid_amount,created_at,status) VALUES(?,?,?,?,'ACTIVE')",
-        listingId, bidderId, bidAmount, nowSec);
+    AuctionHistory.openBid(conn, listingId, bidderId, bidAmount, nowSec);
     require(exec(conn,
         "UPDATE auction_listings SET current_bid=?,current_bidder_id=? "
             + "WHERE listing_id=? AND status='ACTIVE' AND current_bid=?",
         bidAmount, bidderId, listingId, listing.currentBid()) == 1);
-    return loadListing(conn, listingId);
+    var saved = loadListing(conn, listingId);
+    if (!"ACTIVE".equals(saved.status()) || saved.currentBid() != bidAmount
+        || saved.currentBidderId() != bidderId) {
+      throw new SQLException("Auction current bid was not stored");
+    }
+    return saved;
   }
 
   /** The current high bidder already paid their reservation; another buyer pays the full price. */
@@ -263,14 +266,12 @@ public final class Phase9Auction {
     boolean otherBidder = listing.currentBidderId() > 0L && listing.currentBidderId() != buyerId;
     if (listing.currentBid() > 0L) {
       String bidStatus = otherBidder ? "REFUNDED" : "WON";
-      exec(conn, "UPDATE auction_bids SET status=? WHERE listing_id=? AND status='ACTIVE'",
-          bidStatus, listingId);
+      AuctionHistory.closeBid(conn, listingId, listing.currentBidderId(), listing.currentBid(), bidStatus);
     }
     EscrowedItemSpec spec = loadListingSpec(conn, listingId);
     TradeModels.insertRestoredItem(conn, buyerId, spec);
-    exec(conn,
-        "INSERT INTO auction_fee_ledger(listing_id,gross_price,fee_amount,net_proceeds,settled_at) VALUES(?,?,?,?,?)",
-        listingId, listing.buyoutPrice(), fee, net, nowSec);
+    AuctionHistory.recordFee(conn, listingId, listing.buyoutPrice(), fee, net, nowSec);
+    AuctionHistory.requireStatus(conn, listingId, "SOLD");
     long refundId = otherBidder ? listing.currentBidderId() : 0L;
     long refundAmount = otherBidder ? listing.currentBid() : 0L;
     return new Settlement(listingId, buyerId, listing.sellerId(), listing.buyoutPrice(),
@@ -303,6 +304,7 @@ public final class Phase9Auction {
           conn, sellerId, "auction:cancel:" + listingId, "拍卖取消退回",
           "背包已满，已将取消挂牌的物品退回至邮件。", 0, 0L, 0L, AUCTION_SENDER, "AUCTION", spec);
     }
+    AuctionHistory.requireStatus(conn, listingId, "CANCELLED");
     return loadListing(conn, listingId);
   }
 
@@ -325,38 +327,36 @@ public final class Phase9Auction {
       for (var listing : page) {
         cursor = listing.listingId();
         if (listing.currentBidderId() == 0L) {
-          returned += returnExpired(conn, listing);
+          returnExpired(conn, listing);
+          returned++;
           continue;
         }
-        long fee = settleWonExpired(conn, listing, nowSec);
-        if (fee >= 0L) {
-          won++;
-          fees += fee;
-        }
+        fees += settleWonExpired(conn, listing, nowSec);
+        won++;
       }
     }
   }
 
-  private static int returnExpired(Connection conn, Expiring listing) throws SQLException {
+  private static void returnExpired(Connection conn, Expiring listing) throws SQLException {
     String sql = "UPDATE auction_listings SET status='EXPIRED' WHERE listing_id=? AND status='ACTIVE'";
     if (exec(conn, sql, listing.listingId()) != 1) {
-      return 0;
+      throw new SQLException("Auction expiry state was not stored");
     }
     EscrowedItemSpec spec = loadListingSpec(conn, listing.listingId());
     MailService.deliverEscrowedItem(
         conn, listing.sellerId(), "auction:expire:" + listing.listingId(), "拍卖到期退回",
         "您的拍卖物品已到期未售出，请及时领取。", 0, 0L, 0L, AUCTION_SENDER, "AUCTION", spec);
-    return 1;
+    AuctionHistory.requireStatus(conn, listing.listingId(), "EXPIRED");
   }
 
   private static long settleWonExpired(Connection conn, Expiring listing, long nowSec) throws SQLException {
     if (exec(conn, "UPDATE auction_listings SET status='SOLD' WHERE listing_id=? AND status='ACTIVE'",
         listing.listingId()) != 1) {
-      return -1L;
+      throw new SQLException("Auction expiry state was not stored");
     }
     long fee = calculateFee(listing.currentBid(), listing.feeBps());
     long net = Math.subtractExact(listing.currentBid(), fee);
-    exec(conn, "UPDATE auction_bids SET status='WON' WHERE listing_id=? AND status='ACTIVE'", listing.listingId());
+    AuctionHistory.closeBid(conn, listing.listingId(), listing.currentBidderId(), listing.currentBid(), "WON");
     EscrowedItemSpec spec = loadListingSpec(conn, listing.listingId());
     MailService.deliverEscrowedItem(
         conn, listing.currentBidderId(), "auction:win:" + listing.listingId(), "竞拍成功",
@@ -364,9 +364,8 @@ public final class Phase9Auction {
     MailService.deliverCurrencyMail(
         conn, listing.sellerId(), "auction:proceeds:" + listing.listingId(), "拍卖售出结算",
         "您的物品已成交，扣除手续费后收益已随信寄出。", Math.toIntExact(net), 0L, 0L, AUCTION_SENDER, "AUCTION");
-    exec(conn,
-        "INSERT INTO auction_fee_ledger(listing_id,gross_price,fee_amount,net_proceeds,settled_at) VALUES(?,?,?,?,?)",
-        listing.listingId(), listing.currentBid(), fee, net, nowSec);
+    AuctionHistory.recordFee(conn, listing.listingId(), listing.currentBid(), fee, net, nowSec);
+    AuctionHistory.requireStatus(conn, listing.listingId(), "SOLD");
     return fee;
   }
 

@@ -121,9 +121,6 @@ public final class StageReferences {
       var info = xml.parse(parallel).root();
       maze = readMaze(info, graphs, ParallelMazeReader.read(info, database, xml));
     }
-    if (stageList != null) {
-      readBinary(stageList);
-    }
   }
 
   private void readTimes(StageNode root) {
@@ -178,7 +175,7 @@ public final class StageReferences {
         Integer.parseInt(required(info, "BossSectorOpenPoint")), options, levels, rules);
   }
 
-  private void readBinary(Path source) throws Exception {
+  void readBinary(Path source) throws Exception {
     if (!Files.isRegularFile(source)) {
       throw new IllegalArgumentException("Missing StageList: " + source);
     }
@@ -187,6 +184,9 @@ public final class StageReferences {
         var query = connection.prepareStatement("SELECT Hash, SerializedBinary FROM StageList ORDER BY Hash");
         var rows = query.executeQuery()) {
       while (rows.next()) {
+        if (Thread.currentThread().isInterrupted()) {
+          throw new java.util.concurrent.CancellationException("Native stage references cancelled");
+        }
         var item = StageListReader.read(rows.getLong(1), rows.getBytes(2));
         putUnique(binary, item.id(), item);
         for (var area : item.graph().sectors().values()) {
