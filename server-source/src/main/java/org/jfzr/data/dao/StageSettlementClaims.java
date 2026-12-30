@@ -238,14 +238,52 @@ final class StageSettlementClaims {
     var walletAfter = StageLedger.wallet(db, role);
     StageLedger.write(db, role, run, walletBefore, walletAfter, effectiveStage, cardGold,
         solo.gold(), solo.cash(), solo.bound(), bridge);
-    if (UnifiedGameLedgerRepository.enabled() && credited > 0) {
-      StageGoldJournal.record(db, role, run, walletBefore.gold(), walletAfter.gold(), credited);
+    if (UnifiedGameLedgerRepository.enabled()) {
+      recordUnifiedSettlementLedger(db, role, run, walletBefore, walletAfter, credited, solo);
     }
     var xpAfter = CharacterProgressionDao.state(db, role);
     var xp = new CharacterProgressionDao.Change(
         true, xpBefore, xpAfter, walletAfter.xp() - walletBefore.xp());
     transaction.execute("COMMIT");
     return new StageSettlementDao.Claim("OK", false, savedBoard, List.copyOf(items), oldGold, savedGold, xp);
+  }
+
+  private static void recordUnifiedSettlementLedger(
+      Connection db,
+      long role,
+      String run,
+      StageLedger.Wallet walletBefore,
+      StageLedger.Wallet walletAfter,
+      long creditedGold,
+      SoloBalance.Bonus solo)
+      throws SQLException {
+    if (creditedGold > 0) {
+      StageGoldJournal.record(db, role, run, walletBefore.gold(), walletAfter.gold(), creditedGold);
+    }
+    if (solo.cash() <= 0 && solo.bound() <= 0) {
+      return;
+    }
+    long accountId = accountId(db, role);
+    if (solo.cash() > 0) {
+      StageGoldJournal.recordSoloCash(
+          db, accountId, role, run, walletBefore.cash(), walletAfter.cash(), solo.cash());
+    }
+    if (solo.bound() > 0) {
+      StageGoldJournal.recordSoloBoundCash(
+          db, accountId, role, run, walletBefore.bound(), walletAfter.bound(), solo.bound());
+    }
+  }
+
+  private static long accountId(Connection db, long role) throws SQLException {
+    try (var query = db.prepareStatement("SELECT account_id FROM game_character WHERE id=?")) {
+      query.setLong(1, role);
+      try (var rows = query.executeQuery()) {
+        if (!rows.next()) {
+          throw new SQLException("Unknown settlement character");
+        }
+        return rows.getLong(1);
+      }
+    }
   }
 
   private static boolean alreadySettledByClearCommit(Connection db, long role, String run)

@@ -1517,12 +1517,13 @@ final class P12EntitlementTransactions {
     if (!UnifiedGameLedgerRepository.enabled()) {
       return;
     }
+    UnifiedGameLedgerRepository ledger = new UnifiedGameLedgerRepository(connection, opcode, null);
     if (offer.cashCurrency()) {
       org.jfzr.economy.zenith.CashPointJournal.consume(
           connection, opcode, null, accountId, "p12_cashshop", offer.price(), 0L, balanceAfter, 0L);
+      ledger.consumeAccount(accountId, "p12_cashshop", "CASH_POINT", offer.price(), balanceAfter);
       return;
     }
-    UnifiedGameLedgerRepository ledger = new UnifiedGameLedgerRepository(connection, opcode, null);
     ledger.consume(characterId, "p12_cashshop", "GOLD", 0L, offer.price(), balanceAfter);
   }
 
