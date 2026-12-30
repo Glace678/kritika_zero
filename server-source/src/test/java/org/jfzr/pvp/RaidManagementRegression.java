@@ -34,9 +34,10 @@ public final class RaidManagementRegression {
     verifyRecruitmentAndApprovalLoop(dao);
     verifyManagementAndKickVoteLoop(dao);
     verifyDelayRejoinAndTimeoutRemoval(dao);
+    verifyTimeoutRemovalGraceFloorAndAuth(dao);
     verifySimpleInfoAndMemberProfileSync(dao);
     verifyCombatCallbacksXmlMetadataAndEvents(dao, tempDir);
-    System.out.println("PASS: RaidManagementRegression (all 7 suites passed)");
+    System.out.println("PASS: RaidManagementRegression (all 8 suites passed)");
   }
 
   private static void verifyEmptyDbJoinListReadOnly(Path tempDir) throws Exception {
@@ -323,6 +324,75 @@ public final class RaidManagementRegression {
         "leader transferred to remaining 7402 after leader timeout");
 
     RaidInstanceService.onDisconnect(dao, 7402);
+  }
+
+  private static void verifyTimeoutRemovalGraceFloorAndAuth(P12WaveStateDao dao) throws Exception {
+    String wk = RaidInstanceService.weekKey(Instant.now());
+    int raid = RaidInstanceService.createRaid(dao, 7701, 77010L, "L7701", "AuthGraceRaid", "RgRd01", 2);
+    check(RaidInstanceService.joinRaid(dao, raid, 7702, 77020L, "M7702", 2, wk), "7702 joined");
+    check(RaidInstanceService.joinRaid(dao, raid, 7703, 77030L, "M7703", 3, wk), "7703 joined");
+    check(RaidInstanceService.joinRaid(dao, raid, 7704, 77040L, "M7704", 4, wk), "7704 joined");
+
+    long now = System.currentTimeMillis();
+    // 1. Leader disconnected 5s (< 180_000ms): non-leader sends 0xD9CF with thresholdMs=1 -> rejected
+    check(RaidInstanceService.markMemberDelayed(dao, raid, 7701, now - 5_000L), "leader 7701 delayed 5s");
+    Map<String, Object> hijackAttempt = dispatch(
+        dao, 7702, RaidInstanceService.OP_REMOVE_TIMEOUT, u64Bytes(1L));
+    check(Integer.valueOf(1).equals(hijackAttempt.get("Result"))
+        && Integer.valueOf(0).equals(hijackAttempt.get("RemovedCount")),
+        "non-leader thresholdMs=1 rejected while leader within 180s grace");
+    check(scalarLong(dao, "SELECT leader_id FROM raid_instance WHERE raid_serial=" + raid) == 7701L,
+        "leader remained 7701 after rejected hijack attempt");
+    check(scalarLong(dao, "SELECT COUNT(*) FROM raid_member WHERE raid_serial=" + raid) == 4L,
+        "all 4 members retained after rejected hijack attempt");
+
+    // Leader rejoins within grace
+    Map<String, Object> leaderRejoin = dispatch(
+        dao, 7701, RaidInstanceService.OP_AUTO_JOIN_DELAY, intBytes(raid));
+    check(Integer.valueOf(0).equals(leaderRejoin.get("Result")), "leader 7701 rejoined within grace");
+
+    // 2. Leader online, teammate 7703 delayed 300s (> 180_000ms), teammate 7704 delayed 5s (< 180_000ms)
+    check(RaidInstanceService.markMemberDelayed(dao, raid, 7703, now - 300_000L), "7703 delayed 300s");
+    check(RaidInstanceService.markMemberDelayed(dao, raid, 7704, now - 5_000L), "7704 delayed 5s");
+    Map<String, Object> nonLeaderKick = dispatch(
+        dao, 7702, RaidInstanceService.OP_REMOVE_TIMEOUT, u64Bytes(180_000L));
+    check(Integer.valueOf(1).equals(nonLeaderKick.get("Result"))
+        && Integer.valueOf(0).equals(nonLeaderKick.get("RemovedCount")),
+        "non-leader rejected when leader is online");
+    check(scalarLong(dao, "SELECT COUNT(*) FROM raid_member WHERE raid_serial=" + raid
+        + " AND character_id=7703") == 1L, "7703 not removed by non-leader");
+
+    // 3. Leader sends 0xD9CF with thresholdMs=1 -> server enforces 180s floor (7703 removed, 7704 kept)
+    Map<String, Object> leaderCleanup = dispatch(
+        dao, 7701, RaidInstanceService.OP_REMOVE_TIMEOUT, u64Bytes(1L));
+    check(Integer.valueOf(0).equals(leaderCleanup.get("Result"))
+        && Integer.valueOf(1).equals(leaderCleanup.get("RemovedCount")),
+        "leader removed only >180s timed-out member despite thresholdMs=1");
+    encodeReplyMustSucceed(RaidInstanceService.OP_REMOVE_TIMEOUT, leaderCleanup);
+    check(scalarLong(dao, "SELECT COUNT(*) FROM raid_member WHERE raid_serial=" + raid
+        + " AND character_id=7703") == 0L, "7703 (>180s) removed by leader");
+    check(scalarLong(dao, "SELECT COUNT(*) FROM raid_member WHERE raid_serial=" + raid
+        + " AND character_id=7704") == 1L, "7704 (5s) protected by 180s grace floor");
+
+    // 4. Leader disconnected 300s: timed-out member cannot trigger failover, online member can
+    check(RaidInstanceService.markMemberDelayed(dao, raid, 7701, now - 300_000L), "leader 7701 delayed 300s");
+    check(RaidInstanceService.markMemberDelayed(dao, raid, 7704, now - 300_000L), "7704 delayed 300s");
+    Map<String, Object> timedOutActorFailover = dispatch(
+        dao, 7704, RaidInstanceService.OP_REMOVE_TIMEOUT, u64Bytes(1L));
+    check(Integer.valueOf(1).equals(timedOutActorFailover.get("Result"))
+        && Integer.valueOf(0).equals(timedOutActorFailover.get("RemovedCount")),
+        "timed-out member rejected from triggering leader failover");
+
+    Map<String, Object> onlineFailover = dispatch(
+        dao, 7702, RaidInstanceService.OP_REMOVE_TIMEOUT, u64Bytes(1L));
+    check(Integer.valueOf(0).equals(onlineFailover.get("Result"))
+        && Integer.valueOf(2).equals(onlineFailover.get("RemovedCount")),
+        "online member succeeded failover cleanup when leader timed out >180s");
+    encodeReplyMustSucceed(RaidInstanceService.OP_REMOVE_TIMEOUT, onlineFailover);
+    check(scalarLong(dao, "SELECT leader_id FROM raid_instance WHERE raid_serial=" + raid) == 7702L,
+        "leadership transferred to online member 7702 after leader timeout");
+
+    RaidInstanceService.onDisconnect(dao, 7702);
   }
 
   private static void verifySimpleInfoAndMemberProfileSync(P12WaveStateDao dao) throws Exception {
