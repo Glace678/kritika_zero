@@ -25,8 +25,10 @@ import java.util.Properties;
 import java.util.UUID;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.InventoryCapacityDao;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
+import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
@@ -421,6 +423,7 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
     check(nextWeek.currentPhase() == 1 && !nextWeek.weeklyLocked(), "next week unlocked");
     testSoloRaidKeyNormalizationAndRestart(dao, db, wk1);
     testSoloMultiWeeklyLockXmlAndReadOnly(dao, db);
+    testSoloRaidRewardInventoryAndRollback(dao, db);
 
     // Activity ranking accumulation & consistency
     check(PartyAndRankActivity.topActivityRanks(dao, "EVENT_WINTER", 10).isEmpty(), "empty rank list");
@@ -688,6 +691,117 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
       Files.deleteIfExists(emptyDbPath);
       Files.deleteIfExists(emptyDir);
     }
+  }
+
+  private static void seedSoloRaidInventoryCatalog(Database db) throws Exception {
+    exec(db, "CREATE TABLE IF NOT EXISTS character_inventory_expansion("
+        + "character_id INTEGER PRIMARY KEY, paid_expand_level INTEGER NOT NULL DEFAULT 0)");
+    exec(db, "CREATE TABLE IF NOT EXISTS InventoryExtendLevelInfo("
+        + "ExpandLevel INTEGER, SlotSize INTEGER, CashInventoryNumber INTEGER, src_file TEXT)");
+    exec(db, "DELETE FROM InventoryExtendLevelInfo WHERE src_file='GeneralInfo_CN.xml'");
+    exec(db, "INSERT INTO InventoryExtendLevelInfo VALUES(1, 32, 0, 'GeneralInfo_CN.xml')");
+    exec(db, "CREATE TABLE IF NOT EXISTS inventory_tab_map("
+        + "code TEXT, tab_value INTEGER, scope TEXT)");
+    exec(db, "DELETE FROM inventory_tab_map WHERE code='CONSUME_TAB'");
+    exec(db, "INSERT INTO inventory_tab_map VALUES('CONSUME_TAB', 1, 'ROLE')");
+    exec(db, "CREATE TABLE IF NOT EXISTS ItemInfo("
+        + "row_id INTEGER PRIMARY KEY, Id TEXT, InventoryTab TEXT,"
+        + " MaxStackCount INTEGER, MaxPossessionLimit INTEGER, Grade TEXT,"
+        + " EquipInfo_MaxDurability REAL)");
+    exec(db, "INSERT OR REPLACE INTO ItemInfo VALUES"
+        + "(901,'SoloRaidCore','CONSUME_TAB',99,0,'HIGH',0),"
+        + "(902,'SoloRaidRelic','CONSUME_TAB',1,0,'HIGH',0),"
+        + "(903,'SoloFillerItem','CONSUME_TAB',1,0,'LOW',0)");
+    exec(db, "CREATE TABLE IF NOT EXISTS character_inventory("
+        + "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL,"
+        + " slot_key INTEGER NOT NULL, slot_index INTEGER NOT NULL, item_serial INTEGER NOT NULL,"
+        + " item_serial_hi INTEGER NOT NULL DEFAULT 0, item_id TEXT NOT NULL,"
+        + " item_row_id INTEGER NOT NULL DEFAULT 0, grade TEXT DEFAULT 'LOW',"
+        + " durability REAL NOT NULL DEFAULT 0, stack_count INTEGER DEFAULT 1,"
+        + " equipped INTEGER DEFAULT 0, tab INTEGER NOT NULL DEFAULT 0, option_choice TEXT)");
+  }
+
+  private static long countSoloItem(Database db, long characterId, String itemId) throws Exception {
+    try (Connection conn = db.open()) {
+      return RewardInventory.count(conn, characterId, itemId);
+    }
+  }
+
+  private static void testSoloRaidRewardInventoryAndRollback(P12WaveStateDao dao, Database db)
+      throws Exception {
+    seedSoloRaidInventoryCatalog(db);
+
+    // 1. Invalid ClearReward inputs rejected
+    expectRejectCode(() -> new SoloRaidDirector.ClearReward("", 1),
+        "invalid_solo_raid_reward", "blank reward itemId rejected");
+    expectRejectCode(() -> new SoloRaidDirector.ClearReward(null, 1),
+        "invalid_solo_raid_reward", "null reward itemId rejected");
+    expectRejectCode(() -> new SoloRaidDirector.ClearReward("SoloRaidCore", 0),
+        "invalid_solo_raid_reward", "zero reward quantity rejected");
+
+    // 2. Normal 6-arg advancePhase grants all ClearReward items only on final phase clear
+    List<SoloRaidDirector.ClearReward> rewards = List.of(
+        new SoloRaidDirector.ClearReward("SoloRaidCore", 3),
+        new SoloRaidDirector.ClearReward("SoloRaidRelic", 1));
+    SoloRaidDirector.startRun(dao, 7, "RgRd01", 2, "2026-W20");
+    var mid = SoloRaidDirector.advancePhase(dao, 7, "RgRd01", 1, "2026-W20", rewards);
+    check("IN_PROGRESS".equals(mid.status()) && !mid.weeklyLocked()
+        && countSoloItem(db, 7, "SoloRaidCore") == 0L
+        && countSoloItem(db, 7, "SoloRaidRelic") == 0L,
+        "non-final phase does not grant clear rewards");
+    var cleared = SoloRaidDirector.advancePhase(dao, 7, "RgRd01", 2, "2026-W20", rewards);
+    check("CLEARED".equals(cleared.status()) && cleared.weeklyLocked()
+        && SoloRaidDirector.isWeeklyLocked(dao, 7, "RgRd01", "2026-W20")
+        && countSoloItem(db, 7, "SoloRaidCore") == 3L
+        && countSoloItem(db, 7, "SoloRaidRelic") == 1L,
+        "final phase clear persists all ClearReward items and weekly lock");
+
+    // 3. Multi-item clear where 2nd item hits RewardInventory.Full rolls back 1st item, progress, and lock
+    exec(db, "DELETE FROM character_inventory WHERE character_id=7");
+    dao.runAtomic(true, conn -> {
+      try {
+        int cap = InventoryCapacityDao.capacity(conn, 7, 1);
+        RewardInventory.give(conn, 7, "SoloFillerItem", cap - 1);
+      } catch (Exception ex) {
+        throw new IllegalStateException(ex);
+      }
+      return null;
+    });
+    SoloRaidDirector.startRun(dao, 7, "RgRd02", 2, "2026-W21");
+    SoloRaidDirector.advancePhase(dao, 7, "RgRd02", 1, "2026-W21", rewards);
+    expectRejectCode(
+        () -> SoloRaidDirector.advancePhase(dao, 7, "RgRd02", 2, "2026-W21", rewards),
+        "solo_raid_inventory_full", "2nd reward hitting full bag throws solo_raid_inventory_full");
+    var afterFull = SoloRaidDirector.queryRunState(dao, 7, "RgRd02", "2026-W21");
+    check(afterFull != null && "IN_PROGRESS".equals(afterFull.status())
+        && afterFull.currentPhase() == afterFull.maxPhases() && !afterFull.weeklyLocked(),
+        "full-bag rollback keeps IN_PROGRESS at maxPhases");
+    check(!SoloRaidDirector.isWeeklyLocked(dao, 7, "RgRd02", "2026-W21")
+        && scalar(db, "SELECT COUNT(*) FROM p9_solo_raid_weekly_lock "
+            + "WHERE character_id=7 AND region_id='RgRd02' AND week_key='2026-W21'") == 0L,
+        "full-bag rollback leaves zero weekly lock rows");
+    check(countSoloItem(db, 7, "SoloRaidCore") == 0L && countSoloItem(db, 7, "SoloRaidRelic") == 0L,
+        "full-bag rollback reverts 1st reward stack");
+
+    // Clear bag and retry -> succeeds
+    exec(db, "DELETE FROM character_inventory WHERE character_id=7 AND item_id='SoloFillerItem'");
+    var retried = SoloRaidDirector.advancePhase(dao, 7, "RgRd02", 2, "2026-W21", rewards);
+    check("CLEARED".equals(retried.status()) && retried.weeklyLocked()
+        && SoloRaidDirector.isWeeklyLocked(dao, 7, "RgRd02", "2026-W21")
+        && countSoloItem(db, 7, "SoloRaidCore") == 3L
+        && countSoloItem(db, 7, "SoloRaidRelic") == 1L,
+        "retry after freeing bag clears, locks, and grants all rewards");
+
+    // 4. Unknown itemId rolls back entire transaction without leaving weekly lock
+    SoloRaidDirector.startRun(dao, 7, "RgRd03", 1, "2026-W22");
+    expectRejectCode(
+        () -> SoloRaidDirector.advancePhase(dao, 7, "RgRd03", 1, "2026-W22",
+            List.of(new SoloRaidDirector.ClearReward("NoSuchSoloItem", 1))),
+        "invalid_solo_raid_reward", "unknown itemId rejected and rolled back");
+    var afterUnknown = SoloRaidDirector.queryRunState(dao, 7, "RgRd03", "2026-W22");
+    check(afterUnknown != null && "IN_PROGRESS".equals(afterUnknown.status())
+        && !SoloRaidDirector.isWeeklyLocked(dao, 7, "RgRd03", "2026-W22"),
+        "unknown itemId leaves IN_PROGRESS without weekly lock");
   }
 
   private static void testOfflineAndPhase9Wiring(Path dir, Database db) throws Exception {
