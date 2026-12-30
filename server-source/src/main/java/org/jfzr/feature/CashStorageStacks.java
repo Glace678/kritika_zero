@@ -6,6 +6,8 @@ package org.jfzr.feature;
 
 import java.sql.Connection;
 import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
 import org.jfzr.data.dao.InventoryCapacityDao;
@@ -14,14 +16,29 @@ import org.jfzr.util.SlotKey;
 final class CashStorageStacks {
   private record PartialStack(int slot, int count) {}
 
+  private static boolean hasInventoryColumn(Connection db, String columnName) throws SQLException {
+    try (PreparedStatement query = db.prepareStatement("PRAGMA table_info(character_inventory)");
+        ResultSet rows = query.executeQuery()) {
+      while (rows.next()) {
+        if (columnName.equalsIgnoreCase(rows.getString("name"))) {
+          return true;
+        }
+      }
+      return false;
+    }
+  }
+
   private static List<PartialStack> partialStacks(
       Connection db, long characterId, int tab, long itemRow, String itemId, int capacity, int cap)
       throws Exception {
-    String sql = """
-        SELECT slot_index,stack_count FROM character_inventory WHERE character_id=?
-        AND tab=? AND equipped=0 AND item_row_id=? AND item_id=? AND slot_index>=0
-        AND slot_index<? AND stack_count<? ORDER BY slot_index
-        """;
+    String expireFilter =
+        hasInventoryColumn(db, "expire_time") ? " AND COALESCE(expire_time,'')=''" : "";
+    String sql = "SELECT slot_index,stack_count FROM character_inventory WHERE character_id=?"
+        + " AND tab=? AND equipped=0 AND item_row_id=? AND item_id=? AND slot_index>=0"
+        + " AND slot_index<? AND stack_count>0 AND stack_count<?"
+        + " AND COALESCE(option_choice,'')=''"
+        + expireFilter
+        + " ORDER BY slot_index";
     try (var query = db.prepareStatement(sql)) {
       query.setLong(1, characterId);
       query.setInt(2, tab);
@@ -46,16 +63,27 @@ final class CashStorageStacks {
     if (remaining == 0 || partial.isEmpty()) {
       return remaining;
     }
-    try (var update = db.prepareStatement("UPDATE character_inventory SET stack_count=? WHERE id=?")) {
+    String sql = "UPDATE character_inventory SET stack_count=?"
+        + " WHERE id=? AND character_id=? AND tab=? AND equipped=0 AND stack_count=?";
+    try (var update = db.prepareStatement(sql)) {
       for (var stack : partial) {
         if (remaining == 0) {
           break;
         }
         int added = Math.min(remaining, cap - stack.count());
         var previous = InventoryBagStore.inventoryAt(db, characterId, tab, stack.slot());
+        if (previous == null) {
+          throw new SQLException("Cash storage merge target slot disappeared: slot=" + stack.slot());
+        }
         update.setInt(1, stack.count() + added);
         update.setLong(2, previous.id());
-        update.executeUpdate();
+        update.setLong(3, characterId);
+        update.setInt(4, tab);
+        update.setInt(5, stack.count());
+        if (update.executeUpdate() != 1) {
+          throw new SQLException(
+              "Cash storage stack merge did not affect expected row: id=" + previous.id());
+        }
         var current = InventoryBagStore.inventoryAt(db, characterId, tab, stack.slot());
         changes.add(new FeatureDb.InventoryChange(current, added));
         remaining -= added;
