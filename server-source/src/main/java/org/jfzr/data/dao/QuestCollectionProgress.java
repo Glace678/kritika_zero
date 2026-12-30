@@ -31,8 +31,8 @@ final class QuestCollectionProgress {
       return false;
     }
     var complete = rule.complete();
-    var classes = complete.child("Classes").strings();
-    if (!classes.isEmpty() && !classes.contains(QuestEligibilityRules.role(db, role).classCode())) {
+    if (!complete.child("Classes").strings().isEmpty()
+        && !matchesCompleteClasses(rule, QuestEligibilityRules.role(db, role).classCode())) {
       return false;
     }
     // Keep the objective-before-counter short circuit; an unfinished objective settles this question.
@@ -43,6 +43,11 @@ final class QuestCollectionProgress {
     return ownsCollectedItems(db, role, complete)
         && completionFieldsSupported(db, role, rule, complete)
         && stageConditionsReady(db, role, rule);
+  }
+
+  static boolean matchesCompleteClasses(QuestRulesDao.Rule rule, String classCode) {
+    var classes = rule.complete().child("Classes").strings();
+    return classes.isEmpty() || (classCode != null && classes.contains(classCode));
   }
 
   static boolean allowsExpirableItems(QuestRulesDao.Rule rule) {

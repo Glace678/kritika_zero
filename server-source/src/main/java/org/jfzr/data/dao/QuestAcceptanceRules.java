@@ -113,7 +113,8 @@ final class QuestAcceptanceRules {
       return QuestRuntimeDao.Outcome.fail("LEVEL_REQUIRED");
     }
 
-    if (!QuestEligibilityRules.eligible(currentConnection, mutateId, currentRule, true)) {
+    if (!QuestEligibilityRules.eligible(currentConnection, mutateId, currentRule, true)
+        || !QuestCollectionProgress.matchesCompleteClasses(currentRule, currentRole.classCode())) {
       currentStatement.execute("ROLLBACK");
       return QuestRuntimeDao.Outcome.fail("INELIGIBLE");
     }
