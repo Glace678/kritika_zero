@@ -4,23 +4,41 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】改结算或查询同时检查成功、拒绝和回滚路径，不使用真实存档。
 package org.jfzr.data.dao;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.TreeMap;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.regex.Pattern;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 final class MonsterLootEquipment {
   private static final Logger log = LoggerFactory.getLogger(MonsterLootEquipment.class);
+  private static final Pattern SDB_PAIR =
+      Pattern.compile("\\(\\s*(-?[\\d.]+)\\s*,\\s*(-?[\\d.]+)\\s*\\)");
+  private static final ConcurrentHashMap<Path, CachedPools> OPTION_CACHE =
+      new ConcurrentHashMap<>();
 
+  private record EquipmentMeta(boolean identified, String equipPart, int itemLevel) {}
+
+  private record OptionStat(String id, double lo, double hi, double weight) {}
+
+  private record OptionPool(
+      int minLevel, int maxLevel, int minSlots, int maxSlots, List<OptionStat> stats, boolean special) {}
+
+  private record CachedPools(String stamp, Map<String, List<OptionPool>> pools) {}
   static MonsterLootDao.Item gold(
       MonsterLootDao owner,
       Connection connection,
@@ -119,10 +137,16 @@ final class MonsterLootEquipment {
     }
     String item = candidates.get(owner.random.nextInt(candidates.size()));
     var statuses = new TreeMap<String, Double>();
-    if (randomTemplate && !mergeSettlementTemplateStatuses(connection, grade, item, statuses)) {
-      log.warn("[monster-loot] skipping template equipment {} ({}) due to missing SDB status factors",
-          item, grade);
-      return null;
+    if (randomTemplate) {
+      EquipmentMeta meta = readEquipmentMeta(connection, item, part, levels[0]);
+      if (meta.identified()) {
+        if (!mergeSettlementTemplateStatuses(connection, grade, item, statuses)) {
+          log.warn("[monster-loot] skipping template equipment {} ({}) due to missing SDB status factors",
+              item, grade);
+          return null;
+        }
+        mergeRandomIdentifyAffixes(owner, connection, meta, grade, statuses);
+      }
     }
     var drop = new MonsterLootDao.Item(item, 1, 0L, grade, Map.copyOf(statuses));
     return enhance(owner, connection, drop, inputValue.value("RandomEnhanceInfoId"));
@@ -195,7 +219,7 @@ final class MonsterLootEquipment {
   }
 
   private static boolean hasItemInfoColumn(Connection connection, String columnName)
-      throws Exception {
+      throws SQLException {
     try (Statement statement = connection.createStatement();
         ResultSet rows = statement.executeQuery("PRAGMA table_info(ItemInfo)")) {
       while (rows.next()) {
@@ -305,6 +329,253 @@ final class MonsterLootEquipment {
       double value = rows.getDouble(1);
       return !rows.wasNull() && Double.isFinite(value) ? value : null;
     }
+  }
+
+  static EquipmentMeta readEquipmentMeta(
+      Connection connection, String itemId, String fallbackPart, int fallbackLevel)
+      throws SQLException {
+    if (!hasItemInfoColumn(connection, "EquipInfo_Identified")) {
+      return new EquipmentMeta(false, fallbackPart, fallbackLevel);
+    }
+    String sql =
+        "SELECT EquipInfo_Identified,EquipInfo_EquipPart,CAST(ItemLevel AS INTEGER)"
+            + " FROM ItemInfo WHERE Id=? AND src_file='Item/Equipment_Random.xml' ORDER BY row_id LIMIT 1";
+    try (var stmt = connection.prepareStatement(sql)) {
+      stmt.setString(1, itemId);
+      try (var rows = stmt.executeQuery()) {
+        if (!rows.next()) {
+          return new EquipmentMeta(false, fallbackPart, fallbackLevel);
+        }
+        String flag = Objects.requireNonNullElse(rows.getString(1), "").trim();
+        boolean identified = "true".equalsIgnoreCase(flag) || "1".equals(flag);
+        String part = Objects.requireNonNullElse(rows.getString(2), "").trim();
+        String resolvedPart = part.isEmpty() ? fallbackPart : part;
+        int level = rows.getInt(3);
+        int resolvedLevel = rows.wasNull() ? fallbackLevel : level;
+        return new EquipmentMeta(identified, resolvedPart, resolvedLevel);
+      }
+    }
+  }
+
+  private static void mergeRandomIdentifyAffixes(
+      MonsterLootDao owner, Connection connection, EquipmentMeta meta, String grade,
+      TreeMap<String, Double> statuses) throws Exception {
+    Path sdbRoot = resolveIdentifyOptionRoot(owner.db.file());
+    if (sdbRoot == null) {
+      log.debug("[monster-loot] IdentifyOptionList.xml not found near {}; keeping base statuses",
+          owner.db.file());
+      return;
+    }
+    OptionPool pool = matchUniquePool(loadOptionPoolsCached(sdbRoot), meta.equipPart(), grade, meta.itemLevel());
+    if (pool == null) {
+      log.debug("[monster-loot] No unique SDB OptionDetails pool for {}/{}/lv{}",
+          meta.equipPart(), grade, meta.itemLevel());
+      return;
+    }
+    rollPoolAffixes(owner, connection, meta.itemLevel(), pool, statuses);
+  }
+
+  private static OptionPool matchUniquePool(
+      Map<String, List<OptionPool>> pools, String part, String grade, int level) {
+    OptionPool matched = null;
+    for (var pool : pools.getOrDefault(part + "|" + grade, List.of())) {
+      if (level < pool.minLevel || level > pool.maxLevel) {
+        continue;
+      }
+      if (matched != null) {
+        return null;
+      }
+      matched = pool;
+    }
+    if (matched == null || matched.special || matched.maxSlots <= 0
+        || matched.maxSlots > matched.stats.size()) {
+      return null;
+    }
+    return matched;
+  }
+
+  private static void rollPoolAffixes(
+      MonsterLootDao owner, Connection connection, int itemLevel, OptionPool pool,
+      TreeMap<String, Double> statuses) throws Exception {
+    int slots = pool.minSlots == pool.maxSlots
+        ? pool.minSlots : owner.random.nextInt(pool.minSlots, pool.maxSlots + 1);
+    var remaining = new ArrayList<>(pool.stats);
+    for (int slot = 0; slot < slots && !remaining.isEmpty(); slot++) {
+      var weights = remaining.stream().map(OptionStat::weight).toList();
+      OptionStat stat = remaining.remove(owner.choose(weights));
+      double raw = stat.lo == stat.hi ? stat.lo : owner.random.nextDouble(stat.lo, stat.hi);
+      double scaled = raw * statusFactor(connection, itemLevel, stat.id);
+      if (Double.isFinite(scaled)) {
+        statuses.merge(stat.id, scaled, Double::sum);
+      }
+    }
+  }
+
+  private static double statusFactor(Connection connection, int level, String key) throws Exception {
+    if (EquipmentDefinitionStatus.hasTable(connection, "equipment_level_status")) {
+      try (var stmt = connection.prepareStatement(
+          "SELECT factor FROM equipment_level_status WHERE level=? AND status_key=?")) {
+        stmt.setInt(1, level);
+        stmt.setString(2, key);
+        try (var row = stmt.executeQuery()) {
+          if (row.next()) {
+            return row.getDouble(1);
+          }
+        }
+      }
+    }
+    Double attack = "AttackPower".equals(key) ? queryAttackPowerFactor(connection, level) : null;
+    return attack != null ? attack : 1.0;
+  }
+
+  private static Double queryAttackPowerFactor(Connection connection, int level) throws Exception {
+    if (!EquipmentDefinitionStatus.hasTable(connection, "item_status_by_level")) {
+      return null;
+    }
+    try (var stmt = connection.prepareStatement("SELECT attack_power FROM item_status_by_level WHERE level=?")) {
+      stmt.setInt(1, level);
+      try (var row = stmt.executeQuery()) {
+        return row.next() ? row.getDouble(1) : null;
+      }
+    }
+  }
+
+  private static Path resolveIdentifyOptionRoot(Path dbFile) {
+    Path dir = dbFile == null ? null : dbFile.toAbsolutePath().normalize().getParent();
+    for (int depth = 0; dir != null && depth <= 3; depth++, dir = dir.getParent()) {
+      Path found = findOptionRootUnder(dir);
+      if (found != null) {
+        return found;
+      }
+    }
+    for (String prop : List.of("jfzr.test.resources", "jfzr.resource.root")) {
+      String configured = System.getProperty(prop);
+      Path found = configured == null || configured.isBlank()
+          ? null : findOptionRootUnder(Path.of(configured).toAbsolutePath().normalize());
+      if (found != null) {
+        return found;
+      }
+    }
+    return null;
+  }
+
+  private static Path findOptionRootUnder(Path base) {
+    for (String rel : List.of("", "Common/Database", "Resource/Common/Database")) {
+      Path root = rel.isEmpty() ? base : base.resolve(rel);
+      if (Files.isRegularFile(root.resolve("IdentifyOptionList.xml"))) {
+        return root;
+      }
+    }
+    return null;
+  }
+
+  private static Map<String, List<OptionPool>> loadOptionPoolsCached(Path sdbRoot) {
+    try {
+      Path realRoot = sdbRoot.toRealPath();
+      Path indexFile = realRoot.resolve("IdentifyOptionList.xml");
+      String stamp = Files.getLastModifiedTime(indexFile).toMillis() + ":" + Files.size(indexFile);
+      CachedPools cached = OPTION_CACHE.get(realRoot);
+      if (cached != null && cached.stamp.equals(stamp)) {
+        return cached.pools;
+      }
+      Map<String, List<OptionPool>> parsed = parseOptionPools(realRoot);
+      OPTION_CACHE.put(realRoot, new CachedPools(stamp, parsed));
+      return parsed;
+    } catch (Exception ex) {
+      log.debug("[monster-loot] Failed loading SDB IdentifyOptionList.xml from {}: {}",
+          sdbRoot, ex.getMessage());
+      return Map.of();
+    }
+  }
+
+  private static Map<String, List<OptionPool>> parseOptionPools(Path realRoot) throws Exception {
+    var pools = new HashMap<String, List<OptionPool>>();
+    for (var entry : readSdbList(realRoot, "IdentifyOptionList.xml").children()) {
+      String attr = entry.text().trim();
+      if (!"item".equals(entry.name()) || !attr.startsWith("/Database/")) {
+        throw new IllegalArgumentException("Invalid SDB resource reference: " + attr);
+      }
+      for (var part : readSdbList(realRoot, attr.substring(10)).children()) {
+        if ("item".equals(part.name())) {
+          addPartOptionPools(part, pools);
+        }
+      }
+    }
+    return Map.copyOf(pools);
+  }
+
+  private static QuestRulesDao.Value readSdbList(Path realRoot, String relative) throws Exception {
+    Path resolved = realRoot.resolve(relative).normalize().toRealPath();
+    if (!resolved.startsWith(realRoot)) {
+      throw new IllegalArgumentException("SDB path escapes Database root");
+    }
+    QuestRulesDao.Value root = QuestRulesDao.read(QuestRulesDao.document(resolved).getDocumentElement());
+    if (root.children().size() != 1) {
+      throw new IllegalArgumentException("Invalid SDB root: " + relative);
+    }
+    return root.children().get(0);
+  }
+
+  private static void addPartOptionPools(
+      QuestRulesDao.Value part, Map<String, List<OptionPool>> pools) {
+    if (!part.value("EquipCategory").trim().isBlank() || !part.value("Id").trim().isBlank()) {
+      return;
+    }
+    String key = part.value("EquipPart").trim() + "|" + part.value("Grade").trim();
+    for (var detail : part.child("OptionDetails").children()) {
+      if ("item".equals(detail.name())) {
+        pools.computeIfAbsent(key, unused -> new ArrayList<>()).add(parseOptionPool(detail));
+      }
+    }
+  }
+
+  private static OptionPool parseOptionPool(QuestRulesDao.Value detail) {
+    var stats = new ArrayList<OptionStat>();
+    var seenKeys = new HashSet<String>();
+    String eventRange = detail.value("EventOptionCountRange").trim();
+    String masteryRange = detail.value("MasteryStatusCountRange").trim();
+    boolean special = (!eventRange.isBlank() && MonsterLootDao.range(eventRange)[1] > 0)
+        || (!masteryRange.isBlank() && MonsterLootDao.range(masteryRange)[1] > 0);
+    for (var statElem : detail.child("Statuses").children()) {
+      if ("item".equals(statElem.name()) && !parseStatusEntry(statElem, seenKeys, stats)) {
+        special = true;
+      }
+    }
+    int[] levels = MonsterLootDao.range(detail.value("LevelRange").trim());
+    int[] slots = MonsterLootDao.range(detail.value("StatusCountRange").trim());
+    return new OptionPool(levels[0], levels[1], slots[0], slots[1], List.copyOf(stats), special);
+  }
+
+  private static boolean parseStatusEntry(
+      QuestRulesDao.Value statElem, HashSet<String> seenKeys, List<OptionStat> stats) {
+    if (!"ADD".equals(statElem.value("IncreaseType").trim())) {
+      return false;
+    }
+    String id = statElem.value("Id").trim();
+    if (id.isBlank() || !seenKeys.add(id)) {
+      return false;
+    }
+    double[] range = parseDoublePair(statElem.value("ValueRange").trim());
+    double weight = Double.parseDouble(statElem.value("Probability").trim());
+    if (weight > 0 && Double.isFinite(weight)) {
+      stats.add(new OptionStat(id, range[0], range[1], weight));
+    } else if (weight != 0) {
+      throw new IllegalArgumentException("Invalid SDB option weight: " + weight);
+    }
+    return true;
+  }
+
+  private static double[] parseDoublePair(String raw) {
+    var matcher = SDB_PAIR.matcher(raw);
+    if (!matcher.matches()) {
+      throw new IllegalArgumentException("Invalid SDB range: " + raw);
+    }
+    double lo = Double.parseDouble(matcher.group(1));
+    double hi = Double.parseDouble(matcher.group(2));
+    if (lo > hi || !Double.isFinite(lo) || !Double.isFinite(hi)) {
+      throw new IllegalArgumentException("Invalid SDB bounds: " + raw);
+    }
+    return new double[] {lo, hi};
   }
 
   static MonsterLootDao.Item enhance(

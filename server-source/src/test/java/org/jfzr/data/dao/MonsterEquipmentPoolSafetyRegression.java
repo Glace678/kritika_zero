@@ -249,7 +249,8 @@ public final class MonsterEquipmentPoolSafetyRegression {
         "INSERT INTO game_character VALUES(11, 100)",
         "CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY,Id TEXT,src_file TEXT,Grade TEXT,"
             + "InventoryTab TEXT,EquipInfo_EquipPart TEXT,ItemLevel INTEGER,"
-            + "NoDropFromNpc TEXT,EquipInfo_IsTemplateItem TEXT,StatusCondition_key TEXT)",
+            + "NoDropFromNpc TEXT,EquipInfo_IsTemplateItem TEXT,StatusCondition_key TEXT,"
+            + "EquipInfo_Identified TEXT DEFAULT 'true')",
         "CREATE TABLE ItemGrade(row_id INTEGER PRIMARY KEY,Id TEXT,src_file TEXT,BonusItemLevel INTEGER)",
         "INSERT INTO ItemGrade VALUES(1,'EPIC','Item/ItemGrade.xml',5),(2,'LEGENDARY','Item/ItemGrade.xml',10)",
         "CREATE TABLE stage_settlement_template_status(item_id TEXT,status_key TEXT,weight REAL)",
