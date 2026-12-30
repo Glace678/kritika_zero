@@ -23,6 +23,8 @@ import org.jfzr.session.SessionManager;
 public final class AdminControlPlane implements AutoCloseable {
   private static final int MAX_UNAUTH_PER_IP = 4;
   private static final int MAX_UNAUTH_TOTAL = 12;
+  private static final int MAX_UNAUTH_STATIC_PER_IP = 4;
+  private static final int MAX_UNAUTH_STATIC_TOTAL = 8;
   private static final long BODY_READ_TIMEOUT_MS = 2000L;
   private static final org.slf4j.Logger log =
       org.slf4j.LoggerFactory.getLogger(AdminControlPlane.class);
@@ -39,6 +41,12 @@ public final class AdminControlPlane implements AutoCloseable {
           "/mark.svg", "image/svg+xml");
 
   private static final class ReadTimeoutException extends IOException {}
+
+  private enum QuotaBucket {
+    NONE,
+    UNAUTH_API,
+    UNAUTH_STATIC
+  }
 
   // Only the test source set implements this extension, with its own new isolated SQLite store.
   interface Rehearsal {
@@ -63,9 +71,11 @@ public final class AdminControlPlane implements AutoCloseable {
   private static final int MAX_USER_STREAMS = 2;
   private final Semaphore inFlight = new Semaphore(48);
   private final Semaphore unauthInFlight = new Semaphore(MAX_UNAUTH_TOTAL);
+  private final Semaphore staticUnauthInFlight = new Semaphore(MAX_UNAUTH_STATIC_TOTAL);
   private final Semaphore streams = new Semaphore(12);
   private final Semaphore generalStreams = new Semaphore(10);
   private final ConcurrentHashMap<String, Integer> unauthByIp = new ConcurrentHashMap<>();
+  private final ConcurrentHashMap<String, Integer> staticUnauthByIp = new ConcurrentHashMap<>();
   private final ConcurrentHashMap<String, AtomicInteger> userStreams = new ConcurrentHashMap<>();
   private final ExecutorService tasks = newWorkerPool();
   private final ScheduledExecutorService readWatchdog =
@@ -309,76 +319,103 @@ public final class AdminControlPlane implements AutoCloseable {
     reply(httpExchange, 429, Map.of("error", "busy"));
   }
 
-  private boolean requiresUnauthQuota(HttpExchange httpExchange, String addr) throws Exception {
-    String path = httpExchange.getRequestURI().getRawPath();
-    if ("GET".equals(httpExchange.getRequestMethod()) && CONTENT.containsKey(path)) {
-      return false;
-    }
+  private QuotaBucket classifyQuotaBucket(HttpExchange httpExchange, String addr) throws Exception {
     String token = cookie(httpExchange);
-    if (token == null) {
-      return true;
+    if (token != null) {
+      try {
+        auth.validate(token, addr, null, false);
+        return QuotaBucket.NONE;
+      } catch (AdminAuth.Denied ex) {
+        // Fall through to unauthenticated quota classification.
+      }
     }
-    try {
-      auth.validate(token, addr, null, false);
-      return false;
-    } catch (AdminAuth.Denied ex) {
-      return true;
+    String path = httpExchange.getRequestURI().getRawPath();
+    if ("GET".equals(httpExchange.getRequestMethod()) && path != null && CONTENT.containsKey(path)) {
+      return QuotaBucket.UNAUTH_STATIC;
     }
+    return QuotaBucket.UNAUTH_API;
   }
 
-  private boolean tryAcquireUnauth(String addr) {
-    if (!unauthInFlight.tryAcquire()) {
+  private static boolean tryAcquireScoped(
+      Semaphore total, ConcurrentHashMap<String, Integer> perIp, int maxPerIp, String addr) {
+    if (!total.tryAcquire()) {
       return false;
     }
     var acquired = new boolean[1];
-    unauthByIp.compute(
+    perIp.compute(
         addr,
         (key, count) -> {
           int current = count == null ? 0 : count;
-          if (current >= MAX_UNAUTH_PER_IP) {
+          if (current >= maxPerIp) {
             return count;
           }
           acquired[0] = true;
           return current + 1;
         });
     if (!acquired[0]) {
-      unauthInFlight.release();
+      total.release();
     }
     return acquired[0];
   }
 
-  private void releaseUnauth(String addr) {
-    unauthByIp.computeIfPresent(addr, (key, count) -> count <= 1 ? null : count - 1);
-    unauthInFlight.release();
+  private static void releaseScoped(
+      Semaphore total, ConcurrentHashMap<String, Integer> perIp, String addr) {
+    perIp.computeIfPresent(addr, (key, count) -> count <= 1 ? null : count - 1);
+    total.release();
+  }
+
+  private boolean tryAcquireQuota(QuotaBucket bucket, String addr) {
+    return switch (bucket) {
+      case NONE -> true;
+      case UNAUTH_API -> tryAcquireScoped(unauthInFlight, unauthByIp, MAX_UNAUTH_PER_IP, addr);
+      case UNAUTH_STATIC ->
+          tryAcquireScoped(
+              staticUnauthInFlight, staticUnauthByIp, MAX_UNAUTH_STATIC_PER_IP, addr);
+    };
+  }
+
+  private void releaseQuota(QuotaBucket bucket, String addr) {
+    switch (bucket) {
+      case NONE -> {}
+      case UNAUTH_API -> releaseScoped(unauthInFlight, unauthByIp, addr);
+      case UNAUTH_STATIC -> releaseScoped(staticUnauthInFlight, staticUnauthByIp, addr);
+    }
+  }
+
+  private static void applySecurityHeaders(HttpExchange httpExchange) {
+    var currentHeaders = httpExchange.getResponseHeaders();
+    currentHeaders.set("Cache-Control", "private, no-store");
+    currentHeaders.set("X-Content-Type-Options", "nosniff");
+    currentHeaders.set("X-Frame-Options", "DENY");
+    currentHeaders.set("Referrer-Policy", "no-referrer");
+    currentHeaders.set(
+        "Content-Security-Policy",
+        "default-src 'self'; frame-ancestors 'none'; "
+            + "base-uri 'none'; object-src 'none'; form-action 'self'");
   }
 
   private void handle(HttpExchange httpExchange) throws IOException {
     try (httpExchange) {
-      var currentHeaders = httpExchange.getResponseHeaders();
-      currentHeaders.set("Cache-Control", "private, no-store");
-      currentHeaders.set("X-Content-Type-Options", "nosniff");
-      currentHeaders.set("X-Frame-Options", "DENY");
-      currentHeaders.set("Referrer-Policy", "no-referrer");
-      currentHeaders.set(
-          "Content-Security-Policy",
-          "default-src 'self'; frame-ancestors 'none'; "
-              + "base-uri 'none'; object-src 'none'; form-action 'self'");
+      applySecurityHeaders(httpExchange);
       String addr = httpExchange.getRemoteAddress().getAddress().getHostAddress();
-      boolean unauth = false;
+      if (!allowed.contains(addr)) {
+        recordDenial(addr, "anonymous", AdminAuth.Role.VIEWER, "origin_or_host", 403);
+        reply(httpExchange, 403, Map.of("error", "access_denied"));
+        return;
+      }
+      QuotaBucket bucket;
       try {
-        unauth = requiresUnauthQuota(httpExchange, addr);
+        bucket = classifyQuotaBucket(httpExchange, addr);
       } catch (Exception ex) {
         reply(httpExchange, 500, Map.of("error", "unavailable"));
         return;
       }
-      if (unauth && !tryAcquireUnauth(addr)) {
+      if (!tryAcquireQuota(bucket, addr)) {
         rejectBusy(httpExchange);
         return;
       }
       if (!inFlight.tryAcquire()) {
-        if (unauth) {
-          releaseUnauth(addr);
-        }
+        releaseQuota(bucket, addr);
         rejectBusy(httpExchange);
         return;
       }
@@ -395,9 +432,7 @@ public final class AdminControlPlane implements AutoCloseable {
         reply(httpExchange, 500, Map.of("error", "unavailable"));
       } finally {
         inFlight.release();
-        if (unauth) {
-          releaseUnauth(addr);
-        }
+        releaseQuota(bucket, addr);
       }
     }
   }
@@ -444,9 +479,7 @@ public final class AdminControlPlane implements AutoCloseable {
     String host = headers.getFirst("Host");
     String origin = headers.getFirst("Origin");
     boolean hostOk = isAllowedHost(host);
-    if (!allowed.contains(addr)
-        || !hostOk
-        || (origin != null && !origin.equals("http://" + host))) {
+    if (!hostOk || (origin != null && !origin.equals("http://" + host))) {
       recordDenial(addr, "anonymous", AdminAuth.Role.VIEWER, "origin_or_host", 403);
       throw new AdminAuth.Denied(403);
     }
