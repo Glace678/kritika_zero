@@ -32,7 +32,7 @@ final class Phase9MarketPayloads {
         }
       }
       case 0xB1CA ->
-          object(packetWriter.u64(request.i(0)).u32(status), "Product", "BuyProductStatistics")
+          object(packetWriter.u64(request.oid(0)).u32(status), "Product", "BuyProductStatistics")
               .u64(Math.max(0L, safeView.price()))
               .u32(Math.max(0, safeView.quantity()))
               .f64(Double.isFinite(safeView.mean()) ? safeView.mean() : 0.0)

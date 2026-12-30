@@ -107,7 +107,7 @@ final class Phase9WireTown {
       require(n > 0);
       require(
           exec(connection, "DELETE FROM p9_trades WHERE oid=? AND owner=?", oid, ctx.owner) == 1);
-      ctx.game.credit(connection, item, n);
+      Phase9MarketActivities.giveDirect(connection, ctx.owner, item, n);
       return n;
     }
     require(seller != ctx.owner);
@@ -134,7 +134,7 @@ final class Phase9WireTown {
                 seller,
                 cost)
             == 1);
-    ctx.game.credit(connection, item, n);
+    Phase9MarketActivities.giveDirect(connection, ctx.owner, item, n);
     return n;
   }
 }

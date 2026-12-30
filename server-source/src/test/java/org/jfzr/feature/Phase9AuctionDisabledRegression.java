@@ -107,8 +107,29 @@ public final class Phase9AuctionDisabledRegression {
             + "(1,1,0,'SellerOne',1,70,1000),(2,2,0,'BuyerOne',2,70,5000)");
     exec(
         db,
+        "CREATE TABLE IF NOT EXISTS inventory_tab_map ("
+            + "tab_value INTEGER PRIMARY KEY, code TEXT, scope TEXT DEFAULT 'SHARED')");
+    exec(
+        db,
+        "INSERT OR IGNORE INTO inventory_tab_map(tab_value,code,scope) VALUES "
+            + "(3,'MATERIAL_TAB','SHARED')");
+    exec(
+        db,
+        "CREATE TABLE IF NOT EXISTS character_inventory ("
+            + "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL,"
+            + " slot_key INTEGER NOT NULL, slot_index INTEGER NOT NULL,"
+            + " item_serial INTEGER NOT NULL, item_serial_hi INTEGER DEFAULT 0,"
+            + " item_id TEXT NOT NULL, item_row_id INTEGER DEFAULT 0,"
+            + " grade TEXT DEFAULT 'Common', durability REAL DEFAULT 100,"
+            + " stack_count INTEGER DEFAULT 1, equipped INTEGER DEFAULT 0,"
+            + " tab INTEGER NOT NULL DEFAULT 3, option_choice TEXT, expire_time TEXT)");
+    exec(
+        db,
         "CREATE TABLE IF NOT EXISTS ItemInfo ("
-            + "Id TEXT, MarketCategory TEXT, ItemLevel INTEGER, Grade TEXT)");
+            + "row_id INTEGER PRIMARY KEY AUTOINCREMENT, Id TEXT, MarketCategory TEXT,"
+            + " ItemLevel INTEGER, Grade TEXT, InventoryTab TEXT DEFAULT 'MATERIAL_TAB',"
+            + " MaxStackCount INTEGER DEFAULT 99, MaxPossessionLimit INTEGER DEFAULT 0,"
+            + " EquipInfo_MaxDurability REAL DEFAULT 100)");
     exec(
         db,
         "INSERT INTO ItemInfo(Id,MarketCategory,ItemLevel,Grade) VALUES "
@@ -160,7 +181,7 @@ public final class Phase9AuctionDisabledRegression {
         "0x5D37 denied stat incremented");
 
     Packet rB1CA =
-        Phase9GameplayRouter.dispatch(sellerGame, wirePacket(0xB1CA, 1), null, 1, 13L);
+        Phase9GameplayRouter.dispatch(sellerGame, wirePacket(0xB1CA, 1L), null, 1, 13L);
     check(rB1CA != null && rB1CA.opcode() == 0x2FAA && statusAt(rB1CA, 8) == 1L,
         "0xB1CA returns 0x2FAA status=1 when auction disabled");
     check(
@@ -233,6 +254,15 @@ public final class Phase9AuctionDisabledRegression {
     check(
         scalar(db, "SELECT stock FROM p9_market WHERE oid=101") == 4L,
         "bot market stock decremented");
+    check(
+        scalar(
+                db,
+                "SELECT coalesce(sum(stack_count),0) FROM character_inventory WHERE character_id=2 AND item_id='bot_herb'")
+            == 1L,
+        "bot market buy delivers directly into character_inventory");
+    check(
+        buyerGame.count("bot_herb") == 0L,
+        "bot market online buy does not leave item in p9_goods");
   }
 
   private static void verifyReenabledWorks(Phase9Endgame sellerGame) throws Exception {

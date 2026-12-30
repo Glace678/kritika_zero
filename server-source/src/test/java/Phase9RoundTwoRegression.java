@@ -48,10 +48,15 @@ public final class Phase9RoundTwoRegression {
           List.of(
               "ALTER TABLE character_inventory ADD COLUMN id INTEGER",
               "CREATE UNIQUE INDEX inventory_key ON character_inventory(id)",
+              "ALTER TABLE character_inventory ADD COLUMN slot_key INTEGER DEFAULT 0",
               "ALTER TABLE character_inventory ADD COLUMN slot_index INTEGER",
               "ALTER TABLE character_inventory ADD COLUMN equipped INTEGER DEFAULT 0",
               "ALTER TABLE character_inventory ADD COLUMN tab INTEGER DEFAULT 0",
               "ALTER TABLE character_inventory ADD COLUMN item_serial INTEGER DEFAULT 0",
+              "ALTER TABLE character_inventory ADD COLUMN item_serial_hi INTEGER DEFAULT 0",
+              "ALTER TABLE character_inventory ADD COLUMN item_row_id INTEGER DEFAULT 0",
+              "ALTER TABLE character_inventory ADD COLUMN grade TEXT DEFAULT 'MIDDLE'",
+              "ALTER TABLE character_inventory ADD COLUMN durability REAL DEFAULT 100",
               "ALTER TABLE character_inventory ADD COLUMN enhance_level INTEGER DEFAULT 0",
               "ALTER TABLE character_inventory ADD COLUMN expire_time TEXT",
               "ALTER TABLE character_inventory ADD COLUMN option_choice TEXT",
@@ -60,8 +65,13 @@ public final class Phase9RoundTwoRegression {
               "ALTER TABLE ItemInfo ADD COLUMN MarketCategory TEXT DEFAULT '050200'",
               "ALTER TABLE ItemInfo ADD COLUMN ItemLevel INTEGER DEFAULT 3",
               "ALTER TABLE ItemInfo ADD COLUMN BindType TEXT DEFAULT 'NONE'",
+              "ALTER TABLE ItemInfo ADD COLUMN MaxStackCount INTEGER DEFAULT 999",
+              "ALTER TABLE ItemInfo ADD COLUMN MaxPossessionLimit INTEGER DEFAULT 0",
+              "ALTER TABLE ItemInfo ADD COLUMN EquipInfo_MaxDurability REAL DEFAULT 100",
               "ALTER TABLE ItemInfo ADD COLUMN UsableInfo_Params_key TEXT",
               "ALTER TABLE ItemInfo ADD COLUMN UsableInfo_Params_value TEXT",
+              "CREATE TABLE IF NOT EXISTS inventory_tab_map(tab_value INTEGER PRIMARY KEY,code TEXT,scope TEXT DEFAULT 'SHARED')",
+              "INSERT OR IGNORE INTO inventory_tab_map(tab_value,code,scope) VALUES(0,'EQUIPMENT_TAB','SHARED'),(1,'CONSUME_TAB','SHARED'),(2,'QUEST_TAB','SHARED'),(3,'MATERIAL_TAB','SHARED'),(4,'AVATAR_TAB','SHARED')",
               "CREATE TABLE SoulInfo(Id TEXT,Grade TEXT)",
               "INSERT INTO SoulInfo VALUES('Soul_Blaze_MIDDLE','MIDDLE')",
               "INSERT INTO ItemInfo(Id,UsableInfo_Params_key,UsableInfo_Params_value) VALUES"
@@ -240,17 +250,23 @@ public final class Phase9RoundTwoRegression {
             .filter(inputOffer -> inputOffer.item().equals("Material_A"))
             .findFirst()
             .orElseThrow();
-    send(0xB1CA, Math.toIntExact(offer.id()));
+    send(0xB1CA, offer.id());
     send(0x3356, offer.id(), 2);
+    check(
+        scalar("SELECT coalesce(sum(stack_count),0) FROM character_inventory WHERE character_id=1 AND item_id='Material_A'") == 8,
+        "online bot buy delivers directly to inventory");
     send(0x7373, "DisplayName", 3, 8, 25L, 0, 2);
     send(0x3894);
     check(scalar("SELECT qty FROM p9_trades WHERE owner=1") == 2, "offer");
     check(
-        scalar("SELECT stack_count FROM character_inventory WHERE id=8") == 4,
+        scalar("SELECT stack_count FROM character_inventory WHERE id=8") == 6,
         "quantity, not slot");
     send(0x9E6C, -1L);
     check(scalar("SELECT count(*) FROM p9_trades") == 0, "escrow return");
-    check(game.count("Material_A") == 5, "escrow count");
+    check(
+        scalar("SELECT coalesce(sum(stack_count),0) FROM character_inventory WHERE character_id=1 AND item_id='Material_A'") == 8,
+        "cancel returns directly to inventory");
+    check(game.count("Material_A") == 1, "online market does not write p9_goods");
   }
 
   private Packet submit(Phase9Endgame as, int op, Object... values) throws Exception {
@@ -292,14 +308,20 @@ public final class Phase9RoundTwoRegression {
     check(submit(second, 0x3356, lot, 1).body()[0] == 0, "buyer success");
     check(scalar("SELECT gold FROM game_character WHERE id=2") == 75, "buyer debit once");
     check(scalar("SELECT gold FROM game_character WHERE id=1") == gold + 25, "seller credit once");
-    check(second.count("Material_A") == 1, "exactly one buyer unit");
+    check(
+        scalar("SELECT coalesce(sum(stack_count),0) FROM character_inventory WHERE character_id=2 AND item_id='Material_A'") == 1
+            && second.count("Material_A") == 0,
+        "exactly one buyer unit in inventory");
     check(scalar("SELECT qty FROM p9_trades WHERE owner=1") == 1, "one unit left");
     timer.sec += 86400;
     check(submit(second, 0x3356, lot, 1).body()[0] == 1, "expired listing");
     check(submit(game, 0x9E6C, lot).body()[0] == 0, "seller can recover expired unit");
     check(submit(game, 0x9E6C, lot).body()[0] == 1, "no duplicate recovery");
     check(
-        game.count("Material_A") == 6 && second.count("Material_A") == 1,
+        scalar("SELECT coalesce(sum(stack_count),0) FROM character_inventory WHERE character_id=1 AND item_id='Material_A'") == 7
+            && scalar("SELECT coalesce(sum(stack_count),0) FROM character_inventory WHERE character_id=2 AND item_id='Material_A'") == 1
+            && game.count("Material_A") == 1
+            && second.count("Material_A") == 0,
         "no lost or duplicated goods");
   }
 
@@ -380,6 +402,20 @@ public final class Phase9RoundTwoRegression {
   }
 
   public static int run() throws Exception {
+    String prevFallback = System.getProperty("jfzr.ledger.legacyFallback");
+    System.setProperty("jfzr.ledger.legacyFallback", "true");
+    try {
+      return runLegacy();
+    } finally {
+      if (prevFallback == null) {
+        System.clearProperty("jfzr.ledger.legacyFallback");
+      } else {
+        System.setProperty("jfzr.ledger.legacyFallback", prevFallback);
+      }
+    }
+  }
+
+  private static int runLegacy() throws Exception {
     Path dir = Files.createTempDirectory("p9-wire");
     Properties properties = new Properties();
     properties.setProperty("singleplayer.rebalance.enabled", "true");
