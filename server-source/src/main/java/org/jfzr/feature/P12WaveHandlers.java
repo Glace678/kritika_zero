@@ -86,6 +86,7 @@ public final class P12WaveHandlers {
     int opcode = packet.opcode();
     if (!ContractAndLuckyService.supports(opcode)
         || opcode == ContractAndLuckyService.OP_DEADLY_MODE_CHANGE
+        || opcode == ContractAndLuckyService.OP_SERVANT_RIDE
         || opcode == ContractAndLuckyService.OP_SERVANT_RIDE_VEHICLE
         || opcode == ContractAndLuckyService.OP_DEADLY_FULL_GAUGE
         || opcode == ContractAndLuckyService.OP_LUCKY_CHANGE_NUMBER

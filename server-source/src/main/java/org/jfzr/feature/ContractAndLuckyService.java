@@ -694,6 +694,9 @@ public final class ContractAndLuckyService {
   public static ActionResult handleServantOp(
       Database db, long characterId, int opcode, int vehicleHash, boolean mount, long nowEpoch)
       throws SQLException {
+    if (opcode == OP_SERVANT_RIDE) {
+      return new ActionResult(false, "use_authoritative_servant_service", Map.of());
+    }
     if (mount && vehicleHash == 0) {
       return new ActionResult(false, "invalid_vehicle", Map.of());
     }
