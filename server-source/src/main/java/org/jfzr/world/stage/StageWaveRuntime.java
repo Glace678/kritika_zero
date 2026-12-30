@@ -27,6 +27,7 @@ import org.jfzr.world.stage.StageWaveView.ClearSnapshot;
 
 public final class StageWaveRuntime {
   private volatile ClearSnapshot snapshot;
+  private volatile boolean invalidated;
   private final Map<Key, ScheduledFuture<?>> pending = new HashMap<>();
   private final Map<String, Long> events = new HashMap<>();
   private final HashSet<String> emittedLocations = new HashSet<>();
@@ -34,21 +35,28 @@ public final class StageWaveRuntime {
   private StageObjectTimeline objects;
 
   public boolean needsClearCheck(Session session) {
+    if (untracked(session)) {
+      return false;
+    }
     var current = snapshot;
-    return current != null && current.guarded() && session != null
-        && session.stageRoom().waves() == this && current.binding().matches(session);
+    return stale(session, current) || (current != null && current.guarded());
   }
 
   public boolean blocksClear(Session session, Map<String, Integer> deaths) {
+    if (untracked(session)) {
+      return false;
+    }
     var current = snapshot;
-    if (current == null || session == null || session.stageRoom().waves() != this
-        || !current.binding().matches(session)) {
+    if (stale(session, current)) {
+      return true;
+    }
+    if (current == null) {
       return false;
     }
     var bound = current.binding();
     var failure = StageWaveEngine.failure(bound.definition(), bound.sector(), System.nanoTime() - bound.started(),
         session.stageRoom().metrics().deathCount(), deaths);
-    if (failure != StageWaveEngine.Reason.READY || current.waiting()) {
+    if (failure != StageWaveEngine.Reason.READY || current.waiting() || current.remainingLocations() > 0) {
       return true;
     }
     for (var front : current.fronts()) {
@@ -57,6 +65,15 @@ public final class StageWaveRuntime {
       }
     }
     return false;
+  }
+
+  private static boolean untracked(Session session) {
+    return session == null || session.villageEntry() || session.stageRoom().combat().hasTower();
+  }
+
+  private boolean stale(Session session, ClearSnapshot current) {
+    return session.stageRoom().waves() != this || invalidated
+        || (current != null && !current.binding().matches(session));
   }
 
   public enum Passage { READY, WRONG_OWNER, WRONG_SECTOR, LOAD_IN_PROGRESS, STALE_BINDING,
@@ -153,7 +170,10 @@ public final class StageWaveRuntime {
   private void refresh(Binding bound) {
     Set<String> retired = objects == null ? Set.of() : objects.scripted();
     var fronts = engine.fronts();
-    snapshot = new ClearSnapshot(bound, fronts, retired, objects != null && objects.waiting(fronts));
+    var locations = bound.definition().sectors().get(bound.sector()).locations();
+    int remaining = Math.max(0, locations.size() - emittedLocations.size());
+    snapshot = new ClearSnapshot(bound, fronts, retired, objects != null && objects.waiting(fronts), remaining);
+    invalidated = false;
   }
 
   /** 只登记实际生成的原生对象，按索引生成后又被任务场景替代的对象不获得许可。 */
@@ -184,9 +204,13 @@ public final class StageWaveRuntime {
       throw new IllegalStateException("Reset requires the owning room event loop");
     }
     invalidate();
+    invalidated = false;
   }
 
   private void invalidate() {
+    if (snapshot != null) {
+      invalidated = true;
+    }
     snapshot = null;
     engine = null;
     if (objects != null) {
@@ -323,6 +347,7 @@ public final class StageWaveRuntime {
       for (var actor : actors) {
         emit(context, bound, actor, null);
       }
+      refresh(bound);
       return actors.size();
     } catch (RuntimeException failure) {
       invalidate();

@@ -8,18 +8,30 @@ package org.jfzr.world.stage;
 
 import static org.jfzr.world.stage.UniversalStageRegression.require;
 
+import io.netty.buffer.ByteBuf;
 import io.netty.channel.embedded.EmbeddedChannel;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import org.jfzr.config.ServerConfig;
+import org.jfzr.data.Database;
 import org.jfzr.data.dao.StageInfoDao;
+import org.jfzr.game.GameContext;
+import org.jfzr.protocol.NpcClassifier;
+import org.jfzr.protocol.NpcSpawnCodec;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.WaveSpawner;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
 import org.jfzr.world.stage.StageGraph.Condition;
@@ -31,7 +43,7 @@ import org.jfzr.world.stage.StageGraph.Trigger;
 import org.jfzr.world.stage.StageWaveEngine.Facts;
 import org.jfzr.world.stage.StageWaveEngine.Reason;
 
-final class StageWaveRegression {
+public final class StageWaveRegression {
   private static final long SECOND = 1_000_000_000L;
   private static final Key FIRST = new Key(0, 0);
   private static final Key NEXT = new Key(0, 1);
@@ -40,6 +52,17 @@ final class StageWaveRegression {
 
   private StageWaveRegression() {}
 
+  public static void main(String[] args) {
+    protocol();
+    timing();
+    conditions();
+    scripted();
+    pools();
+    negativeDefinitions();
+    failClosedAndLocationGuards();
+    System.out.println("WAVE_REGRESSION standalone adversarial checks passed");
+  }
+
   static void run(UniversalStageCatalog catalog, StageInfoDao dao) {
     protocol();
     timing();
@@ -47,6 +70,7 @@ final class StageWaveRegression {
     scripted();
     pools();
     negativeDefinitions();
+    failClosedAndLocationGuards();
     transfers(catalog, dao);
     StageTransferRegression.run(catalog);
     System.out.println("WAVE_REGRESSION conditions, timing, ownership, transfer and replay passed");
@@ -331,6 +355,225 @@ final class StageWaveRegression {
       require(!room.waves().mayTransfer(session, room.combat(), to.stage(), to.sector()), "old room transfer");
     } finally {
       channel.finishAndReleaseAll();
+    }
+  }
+
+  private static void failClosedAndLocationGuards() {
+    Path root = null;
+    try {
+      root = Files.createTempDirectory("stage-wave-guard-");
+      Path res = root.resolve("res");
+      writeGuardResources(res);
+      Path dbPath = root.resolve("guard.db");
+      System.setProperty("jfzr.db.path", dbPath.toString());
+      System.setProperty("jfzr.resource.root", res.toString());
+      NpcClassifier.bindResourceRoot(res.toString());
+      WaveSpawner.bindResourceRoot(res.toString());
+      try (var db = new Database(dbPath.toString())) {
+        db.applySchema();
+        seedGuardDb(db);
+        Constructor<GameContext> ctor = GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
+        ctor.setAccessible(true);
+        try (var ctx = ctor.newInstance(ServerConfig.load(), db)) {
+          verifyLocationClearAndPortalGuard(ctx);
+          verifyFailClosedOnMismatchAndInvalidate(ctx);
+        }
+      }
+    } catch (Exception failure) {
+      throw new IllegalStateException("failClosedAndLocationGuards failed", failure);
+    } finally {
+      deleteTempTree(root);
+    }
+  }
+
+  private static void verifyLocationClearAndPortalGuard(GameContext ctx) {
+    var channel = new EmbeddedChannel();
+    try {
+      var session = session(channel, "LocGuardStage", "Sector01");
+      var room = session.stageRoom();
+      var combat = room.combat();
+      var waves = room.waves();
+      require(!waves.needsClearCheck(session) && !waves.blocksClear(session, Map.of()),
+          "fresh unbound room must stay open");
+      waves.bind(session, ctx.stageInfos().catalog(), System.nanoTime());
+      var initialNpc = new WaveSpawner.WaveNpc("GuardMob", 10, 0, 0, 0, 1, 0, "", 1, 1, 1, 100);
+      combat.noteFrame(session, 1, 0x6D54, WaveSpawner.buildCreateNpc(initialNpc, 8001, session.playerSerial()));
+      require(waves.needsClearCheck(session), "untriggered location must require clear check");
+      require(waves.blocksClear(session, combat.defeatedWaveNpcCounts(session)),
+          "untriggered location must block clear");
+      require(waves.passage(session, combat, "LocGuardStage", "Sector01")
+          == StageWaveRuntime.Passage.WAVE_OR_OBJECT, "untriggered location must block passage");
+      session.combatMonsterHp(8001, 0);
+      require(!combat.onMonsterDeath(session, 8001),
+          "killing initial mob must not clear sector before location wave");
+      require(waves.onValidatedPosition(ctx, session, 50.0, 0.0) == 1, "location wave must spawn");
+      int spawnedSerial = decodeSpawnedSerial(channel);
+      require(!waves.blocksClear(session, combat.defeatedWaveNpcCounts(session)),
+          "snapshot must clear remainingLocations after spawn");
+      require(waves.passage(session, combat, "LocGuardStage", "Sector01")
+          == StageWaveRuntime.Passage.LIVING_ACTORS, "living location mob must block passage");
+      session.combatMonsterHp(spawnedSerial, 0);
+      require(combat.onMonsterDeath(session, spawnedSerial), "killing location mob must clear sector");
+      require(waves.passage(session, combat, "LocGuardStage", "Sector01")
+          == StageWaveRuntime.Passage.READY, "passage must be READY after location wave cleared");
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  private static void verifyFailClosedOnMismatchAndInvalidate(GameContext ctx) throws Exception {
+    var bossNpc = new WaveSpawner.WaveNpc("GuardMob", 22, 0, 0, 0, 1, 0, "", 1, 1, 1, 100);
+    var channel = new EmbeddedChannel();
+    try {
+      var session = session(channel, "LocGuardStage", "Sector02");
+      var combat = session.stageRoom().combat();
+      var waves = session.stageRoom().waves();
+      waves.bind(session, ctx.stageInfos().catalog(), System.nanoTime());
+      combat.noteFrame(session, 1, 0x6D54, WaveSpawner.buildCreateNpc(bossNpc, 8101, session.playerSerial()));
+      combat.setBossSerial(8101);
+      session.dungeonRunId("tampered-run-id");
+      require(waves.needsClearCheck(session) && waves.blocksClear(session, Map.of()),
+          "runId mismatch must fail-closed");
+      session.combatMonsterHp(8101, 0);
+      require(!combat.onMonsterDeath(session, 8101) && !combat.settlementDone(),
+          "runId mismatch must block boss settlement");
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+    var channel2 = new EmbeddedChannel();
+    try {
+      var session = session(channel2, "LocGuardStage", "Sector02");
+      var combat = session.stageRoom().combat();
+      var waves = session.stageRoom().waves();
+      waves.bind(session, ctx.stageInfos().catalog(), System.nanoTime());
+      long beforeGen = combat.sectorEntryGeneration();
+      combat.resetSectorClear();
+      require(combat.sectorEntryGeneration() != beforeGen, "sectorEntryGeneration must advance");
+      require(waves.needsClearCheck(session) && waves.blocksClear(session, Map.of()),
+          "sectorEntryGeneration mismatch must fail-closed");
+      waves.bind(session, ctx.stageInfos().catalog(), System.nanoTime());
+      combat.noteFrame(session, 1, 0x6D54, WaveSpawner.buildCreateNpc(bossNpc, 8201, session.playerSerial()));
+      combat.setBossSerial(8201);
+      Method invalidate = StageWaveRuntime.class.getDeclaredMethod("invalidate");
+      invalidate.setAccessible(true);
+      invalidate.invoke(waves);
+      require(waves.needsClearCheck(session) && waves.blocksClear(session, Map.of()),
+          "invalidated runtime must fail-closed");
+      session.combatMonsterHp(8201, 0);
+      require(!combat.onMonsterDeath(session, 8201) && !combat.settlementDone(),
+          "invalidated runtime must block boss settlement");
+      waves.reset(session);
+      require(!waves.needsClearCheck(session) && !waves.blocksClear(session, Map.of()),
+          "explicit reset must restore clean unbound state");
+      session.leaveStageRoom();
+      require(waves.needsClearCheck(session) && waves.blocksClear(session, Map.of()),
+          "wrong room owner must fail-closed");
+      require(!waves.needsClearCheck(null) && !waves.blocksClear(null, Map.of()),
+          "null session must remain untracked");
+      session.villageEntry(true);
+      require(!waves.needsClearCheck(session) && !waves.blocksClear(session, Map.of()),
+          "village entry must remain untracked");
+    } finally {
+      channel2.finishAndReleaseAll();
+    }
+  }
+
+  private static int decodeSpawnedSerial(EmbeddedChannel channel) {
+    for (Object msg = channel.readOutbound(); msg != null; msg = channel.readOutbound()) {
+      if (msg instanceof ByteBuf buf) {
+        try {
+          byte[] raw = new byte[buf.readableBytes()];
+          buf.readBytes(raw);
+          for (int off = 0; off + 6 <= raw.length; ) {
+            int len = (raw[off] & 255) | ((raw[off + 1] & 255) << 8);
+            if (len < 6 || off + len > raw.length) {
+              break;
+            }
+            int op = (raw[off + 4] & 255) | ((raw[off + 5] & 255) << 8);
+            if (op == 0x6D54) {
+              byte[] body = new byte[len - 6];
+              System.arraycopy(raw, off + 6, body, 0, body.length);
+              return NpcSpawnCodec.decodeCreateNpc(body).value().serial();
+            }
+            off += len;
+          }
+        } finally {
+          buf.release();
+        }
+      }
+    }
+    throw new AssertionError("missing 0x6D54 location spawn frame");
+  }
+
+  private static void writeGuardResources(Path res) throws Exception {
+    Path dbDir = res.resolve("Common/Database");
+    Files.createDirectories(dbDir.resolve("Stage"));
+    Files.createDirectories(dbDir.resolve("NpcList"));
+    Files.writeString(dbDir.resolve("Stage/LocGuard.xml"), """
+        <allm><Stage><item type="Apple::Sdb::StageInfo">
+        <Id value="LocGuardStage"/><StageType value="Normal"/><StartingSectorId value="Sector01"/>
+        <StartingPosition value="(0,0)"/><Level value="1"/>
+        <Sectors>
+          <item type="Apple::Sdb::Sector"><Id value="Sector01"/>
+            <SectorPath value="/Test/S1"/><SectorCenterPosition value="(0,5,0)"/>
+            <Locations><item type="Apple::Sdb::SectorInfo::Location">
+              <Id value="MidZone"/><Position value="(50,0)"/><Range value="(20,20)"/>
+            </item></Locations>
+            <SectorSpecificEvents><item type="Apple::Sdb::SectorInfo::SectorSpecificEventInfo">
+              <Id value="MidZone"/><Condition><SpecificConditionType value="ENTER_LOCATION"/>
+              <LocationConditions><item><Position value="(50,0)"/><Range value="(20,20)"/>
+              <UserCount value="1"/></item></LocationConditions><MonsterCount value="0"/></Condition>
+              <Achieve><CreateMonsterInfos>
+                <item><NpcId value="GuardMob"/><Position value="(52,0)"/><Direction value="(1,0,0)"/></item>
+              </CreateMonsterInfos></Achieve>
+            </item></SectorSpecificEvents>
+          </item>
+          <item type="Apple::Sdb::Sector"><Id value="Sector02"/>
+            <SectorPath value="/Test/S2"/><SectorCenterPosition value="(20,5,0)"/>
+            <IsBossSector value="true"/>
+          </item>
+        </Sectors></item></Stage></allm>
+        """);
+    Files.writeString(dbDir.resolve("StageList.xml"),
+        "<allm><StageList><item type=\"resource\" value=\"/Database/Stage/LocGuard.xml\"/></StageList></allm>");
+    Files.writeString(dbDir.resolve("NpcList/GuardMob.xml"),
+        "<allm><Npc><item><Id value=\"GuardMob\"/><RaceId value=\"MONSTER\"/><Rank value=\"NORMAL\"/></item></Npc></allm>");
+  }
+
+  private static void seedGuardDb(Database db) throws Exception {
+    try (var c = db.open(); var s = c.createStatement()) {
+      s.execute("CREATE TABLE StageInfo(row_id INT, Id TEXT, StartingSectorId TEXT, StartingPosition TEXT, StartingRectangle TEXT)");
+      s.execute("INSERT INTO StageInfo VALUES(1,'LocGuardStage','Sector01','(0,0)','')");
+      s.execute("CREATE TABLE Sector(row_id INT, _parent_table TEXT, _parent_row_id TEXT, _ordinal TEXT, Id TEXT, SectorPath TEXT, SectorCenterPosition TEXT, IsBossSector TEXT)");
+      s.execute("INSERT INTO Sector VALUES(10,'StageInfo','1','0','Sector01','/Test/S1','(0,5,0)','false')");
+      s.execute("INSERT INTO Sector VALUES(11,'StageInfo','1','1','Sector02','/Test/S2','(20,5,0)','true')");
+      s.execute("CREATE TABLE SectorSpecificEventInfo(row_id INT, _parent_table TEXT, _parent_row_id TEXT, Id TEXT, Condition_SpecificConditionType TEXT)");
+      s.execute("INSERT INTO SectorSpecificEventInfo VALUES(30,'Sector','10','MidZone','ENTER_LOCATION')");
+      s.execute("CREATE TABLE LocationConditionInfo(row_id INT, _parent_table TEXT, _parent_row_id TEXT, Position TEXT, Range TEXT, UserCount TEXT)");
+      s.execute("INSERT INTO LocationConditionInfo VALUES(20,'SectorSpecificEventInfo','30','(50,0)','(20,20)','1')");
+      s.execute("CREATE TABLE CreateMonsterInfo(row_id INT, _parent_table TEXT, _parent_row_id TEXT, _ordinal TEXT, NpcId TEXT, Position TEXT, Direction TEXT, DefaultActionId TEXT)");
+      s.execute("INSERT INTO CreateMonsterInfo VALUES(40,'SectorSpecificEventInfo','30','0','GuardMob','(52,0)','(1,0,0)','')");
+      s.execute("CREATE TABLE Npc(row_id INT, _parent_type TEXT, Id TEXT, RaceId TEXT, ClassType TEXT, Rank TEXT, Ignorable TEXT, DeltaLevel INT, Level INT, AiScript TEXT, HpGaugeLine TEXT)");
+      s.execute("INSERT INTO Npc VALUES(1,'','GuardMob','MONSTER','NORMAL','NORMAL','false',0,1,'AI_Monster','1')");
+      s.execute("CREATE TABLE npc_vital_default(npc_id TEXT, hit_counter REAL, absolute_hp REAL, hp_rate REAL, little_hp REAL)");
+      s.execute("INSERT INTO npc_vital_default VALUES('GuardMob',0,100,1,0)");
+    }
+  }
+
+  private static void deleteTempTree(Path root) {
+    if (root == null) {
+      return;
+    }
+    try (var stream = Files.walk(root)) {
+      stream.sorted(Comparator.reverseOrder()).forEach(path -> {
+        try {
+          Files.deleteIfExists(path);
+        } catch (Exception ignored) {
+          // Best-effort temp cleanup in test teardown.
+        }
+      });
+    } catch (Exception ignored) {
+      // Best-effort temp cleanup in test teardown.
     }
   }
 }

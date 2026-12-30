@@ -25,11 +25,16 @@ final class StageWaveView {
   }
 
   record ClearSnapshot(
-      Binding binding, List<StageWaveEngine.Front> fronts, Set<String> scripted, boolean waiting) {
+      Binding binding,
+      List<StageWaveEngine.Front> fronts,
+      Set<String> scripted,
+      boolean waiting,
+      int remainingLocations) {
     boolean guarded() {
       var graph = binding.definition();
-      return waiting || !fronts.isEmpty() || !graph.defendedObjects().isEmpty()
-          || graph.fatalPlayerDeaths() > 0 || graph.sectorDeadlines().containsKey(binding.sector());
+      return waiting || remainingLocations > 0 || !fronts.isEmpty()
+          || !graph.defendedObjects().isEmpty() || graph.fatalPlayerDeaths() > 0
+          || graph.sectorDeadlines().containsKey(binding.sector());
     }
   }
 }

@@ -365,6 +365,12 @@ public final class StageRoomIntegrationRegression {
       var room = session.stageRoom();
       var waves = room.waves();
       var area = context.stageInfos().catalog().sector(session.currentStage(), session.combatSector());
+      var combat = room.combat();
+      require(waves.needsClearCheck(session)
+          && waves.blocksClear(session, combat.defeatedWaveNpcCounts(session))
+          && waves.passage(session, combat, session.currentStage(), session.combatSector())
+              == StageWaveRuntime.Passage.WAVE_OR_OBJECT,
+          "untriggered location must block clear and passage");
       var event = area.locations().getFirst();
       double x = event.center().x();
       double z = event.center().z();
