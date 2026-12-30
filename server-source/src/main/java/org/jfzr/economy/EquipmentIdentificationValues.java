@@ -438,7 +438,9 @@ final class EquipmentIdentificationValues {
   }
 
   static int deletePending(Connection connection, long owner, long instanceId) throws SQLException {
-    ensurePendingTable(connection);
+    if (!TradeModels.tableExists(connection, "pending_reidentify_options")) {
+      return 0;
+    }
     return EconomyTransaction.change(
         connection,
         "DELETE FROM pending_reidentify_options WHERE character_id=? AND instance_id=?",

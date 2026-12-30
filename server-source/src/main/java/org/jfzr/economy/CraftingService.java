@@ -364,6 +364,7 @@ public final class CraftingService {
     if (TradeModels.tableExists(connection, "p12_item_jewel_sockets")) {
       EconomyTransaction.change(connection, "DELETE FROM p12_item_jewel_sockets WHERE character_id=? AND item_row_id=?", owner, instanceId);
     }
+    EquipmentIdentificationValues.deletePending(connection, owner, instanceId);
   }
 
   static List<RewardInventory.Removed> removeUnexpiredMaterials(

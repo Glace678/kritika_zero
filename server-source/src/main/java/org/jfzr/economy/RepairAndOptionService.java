@@ -131,13 +131,21 @@ public final class RepairAndOptionService {
   }
 
   private static Gear one(Connection connection, long owner, long instance) throws SQLException {
+    Gear currentGear = findOne(connection, owner, instance);
+    if (currentGear == null) {
+      throw new IllegalArgumentException("Not owned equipment");
+    }
+    return currentGear;
+  }
+
+  private static Gear findOne(Connection connection, long owner, long instance) throws SQLException {
     try (var statement =
         connection.prepareStatement(GEAR + expireFilter(connection) + " AND v.id=?")) {
       statement.setLong(1, owner);
       statement.setLong(2, instance);
       try (var rows = statement.executeQuery()) {
         if (!rows.next()) {
-          throw new IllegalArgumentException("Not owned equipment");
+          return null;
         }
         var currentGear = gear(rows);
         if (rows.next()) {
@@ -351,30 +359,50 @@ public final class RepairAndOptionService {
 
   public PendingConfirm confirmPendingReidentify(long owner, Long instanceId, boolean confirm)
       throws Exception {
-    return EconomyTransaction.write(
-        db,
-        connection -> {
-          var pending = EquipmentIdentificationValues.loadPending(connection, owner, instanceId);
-          if (pending == null) {
-            return null;
-          }
-          Gear gear = one(connection, owner, pending.instanceId());
-          if (confirm) {
-            EquipmentIdentificationValues.writeResolved(connection, gear.id, pending.candidateOptions());
-            if (EconomyTransaction.change(
-                    connection,
-                    "UPDATE character_inventory SET option_choice=? WHERE id=? AND character_id=?",
-                    SOURCE, gear.id, owner) != 1) {
-              throw new SQLException("Identification state not persisted");
-            }
-          }
-          if (EquipmentIdentificationValues.deletePending(connection, owner, gear.id) != 1) {
-            throw new SQLException("Pending reidentify record not removed");
-          }
-          return new PendingConfirm(
-              gear.id, gear.worn, confirm,
-              confirm ? Collections.unmodifiableMap(pending.candidateOptions()) : Map.of());
-        });
+    boolean[] orphanRejected = new boolean[1];
+    PendingConfirm result =
+        EconomyTransaction.write(
+            db,
+            connection ->
+                confirmPendingTx(connection, owner, instanceId, confirm, orphanRejected));
+    if (orphanRejected[0]) {
+      throw new IllegalArgumentException("Not owned equipment");
+    }
+    return result;
+  }
+
+  private static PendingConfirm confirmPendingTx(
+      Connection connection,
+      long owner,
+      Long instanceId,
+      boolean confirm,
+      boolean[] orphanRejected)
+      throws SQLException {
+    var pending = EquipmentIdentificationValues.loadPending(connection, owner, instanceId);
+    if (pending == null) {
+      return null;
+    }
+    Gear gear = findOne(connection, owner, pending.instanceId());
+    if (gear == null) {
+      if (EquipmentIdentificationValues.deletePending(connection, owner, pending.instanceId()) != 1) {
+        throw new SQLException("Pending reidentify record not removed");
+      }
+      if (confirm) {
+        orphanRejected[0] = true;
+        return null;
+      }
+      return new PendingConfirm(pending.instanceId(), null, false, Map.of());
+    }
+    if (confirm) {
+      EquipmentIdentificationValues.writeResolved(connection, gear.id, pending.candidateOptions());
+      persistIdentifyFlag(connection, owner, gear.id);
+    }
+    if (EquipmentIdentificationValues.deletePending(connection, owner, gear.id) != 1) {
+      throw new SQLException("Pending reidentify record not removed");
+    }
+    return new PendingConfirm(
+        gear.id, gear.worn, confirm,
+        confirm ? Collections.unmodifiableMap(pending.candidateOptions()) : Map.of());
   }
 
   public void clearPendingIfExists(long owner, long instanceId) throws Exception {
@@ -420,6 +448,7 @@ public final class RepairAndOptionService {
           long wallet = EconomyTransaction.gold(connection, owner, -(long) fee);
           EquipmentIdentificationValues.replace(connection, currentGear, rolled, details.stats());
           persistIdentifyFlag(connection, owner, currentGear.id);
+          EquipmentIdentificationValues.deletePending(connection, owner, currentGear.id);
           if (!reforge && tab != null) {
             recordIdentifyGold(connection, owner, fee, wallet);
           }

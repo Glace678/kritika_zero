@@ -46,7 +46,8 @@ final class SalvageVaultSnapshot {
       new TableRef("p12_item_star_engrave", "item_row_id"),
       new TableRef("p12_item_star_engrave_pieces", "item_row_id"),
       new TableRef("p12_base_status_state", "instance_id"),
-      new TableRef("p12_dice_reforge_state", "instance_id"));
+      new TableRef("p12_dice_reforge_state", "instance_id"),
+      new TableRef("pending_reidentify_options", "instance_id"));
 
   private record TableRef(String table, String idColumn) {}
   record Ticket(long id, long owner, long uid, int fee, FeatureDb.InvRow item, byte[] nativeBytes) {}

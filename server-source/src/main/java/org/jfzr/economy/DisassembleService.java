@@ -153,6 +153,7 @@ public final class DisassembleService {
       Connection connection, long owner, List<Input> inputs, Map<Long, Map<String, Integer>> itemOutputs)
       throws SQLException {
     for (var input : inputs) {
+      EquipmentIdentificationValues.deletePending(connection, owner, input.id());
       Map<String, Integer> output = itemOutputs.get(input.id());
       // 启用保险箱要求单机模式；逐物冻结额外材料的实际归还数量。
       output.merge("Event_Bind_EnhanceStone", 1, Math::addExact);
@@ -194,6 +195,8 @@ public final class DisassembleService {
         connection, "p12_item_star_engrave_pieces", "item_row_id", owner, instanceId);
     deleteOwnedIfPresent(connection, "p12_base_status_state", "instance_id", owner, instanceId);
     deleteOwnedIfPresent(connection, "p12_dice_reforge_state", "instance_id", owner, instanceId);
+    deleteOwnedIfPresent(
+        connection, "pending_reidentify_options", "instance_id", owner, instanceId);
   }
 
   private static void deleteOwnedIfPresent(
