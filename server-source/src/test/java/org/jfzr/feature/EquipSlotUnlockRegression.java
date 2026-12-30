@@ -6,6 +6,7 @@
 
 package org.jfzr.feature;
 
+import io.netty.buffer.ByteBuf;
 import io.netty.channel.embedded.EmbeddedChannel;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
@@ -16,6 +17,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -26,11 +28,16 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.jfzr.admin.SqliteWriteBatchEngine;
+import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.EquipmentActionDao;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.QuestAuxiliaryDao;
+import org.jfzr.feature.P12StockSaveBridge.InventorySlotSync;
+import org.jfzr.game.GameContext;
+import org.jfzr.protocol.ActorInventoryNativeCodec;
 import org.jfzr.protocol.EquipmentActionCodec;
+import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
@@ -38,6 +45,7 @@ import org.jfzr.protocol.QuestEquipUnlockSnapshot;
 import org.jfzr.protocol.RoleDynamicNativeCodec;
 import org.jfzr.protocol.RoleProtocolDefaults;
 import org.jfzr.session.Session;
+import org.jfzr.session.Stage;
 
 public final class EquipSlotUnlockRegression {
   private static final int CHAR_ID = 8101;
@@ -57,6 +65,7 @@ public final class EquipSlotUnlockRegression {
     try {
       verifyStockUnlockLifecycle(dbPath, resourceDir);
       verifyLiveSessionMissingTablesFailClosed(isolatedDbPath);
+      verifyInventorySlotSyncAndWire60812(tempDir.resolve("sync-unlock.db"), resourceDir);
       System.out.println(
           "{\"equipSlotUnlockAssertions\":" + assertions + ",\"status\":\"PASS\"}");
     } finally {
@@ -281,8 +290,131 @@ public final class EquipSlotUnlockRegression {
     check(Integer.valueOf(0).equals(overrides.get("Result")), "Gold-only DICE unlock must succeed");
     check(Boolean.TRUE.equals(overrides.get(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY)),
         "Gold spend must set STOCK_GOLD_SYNC_KEY for client sync");
+    check(!overrides.containsKey(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY),
+        "Gold-only unlock (ticketCount=0) must not write STOCK_INVENTORY_SYNC_KEY");
     check(queryLong(db, "SELECT gold FROM game_character WHERE id=" + CHAR_ID) == 74000L,
         "Gold-only unlock deducted 1000 gold");
+  }
+
+  private static void verifyInventorySlotSyncAndWire60812(Path dbPath, Path resourceDir)
+      throws Exception {
+    writeExternalCostConfig(resourceDir);
+    System.setProperty(EquipSlotUnlockService.RESOURCE_DIR_PROP, resourceDir.toString());
+    Files.setLastModifiedTime(
+        resourceDir.resolve(EquipSlotUnlockService.COST_TABLE_FILE),
+        java.nio.file.attribute.FileTime.fromMillis(System.currentTimeMillis() + 4000L));
+    EmbeddedChannel channel = new EmbeddedChannel();
+    try (Database db = new Database(dbPath.toString())) {
+      seedStockDatabase(db);
+      execSql(db,
+          "UPDATE game_character SET gold = 500000 WHERE id = " + CHAR_ID,
+          "ALTER TABLE ItemInfo ADD COLUMN ItemLevel INTEGER",
+          "ALTER TABLE ItemInfo ADD COLUMN src_file TEXT",
+          "ALTER TABLE ItemInfo ADD COLUMN EquipInfo_Status_key TEXT",
+          "ALTER TABLE ItemInfo ADD COLUMN EquipInfo_Status_value TEXT",
+          "ALTER TABLE ItemInfo ADD COLUMN EquipInfo_MaxDurability TEXT",
+          "CREATE TABLE IF NOT EXISTS item_detail(equip_id INTEGER PRIMARY KEY, attack_power REAL)",
+          "CREATE TABLE IF NOT EXISTS equipment_instance_status("
+              + "instance_id INTEGER NOT NULL, kind TEXT NOT NULL, status_key TEXT NOT NULL, "
+              + "value REAL NOT NULL, source TEXT NOT NULL)");
+      try (GameContext ctx = openGameContext(dbPath, db)) {
+        Session online = new Session("unlock-online-" + CHAR_ID, channel, Stage.GAME);
+        online.characterId(CHAR_ID);
+        online.account("unlock_tester");
+
+        // 1. BELT consumes 2 tickets across 2 stacks (slot 10 & slot 11, both depleted -> 2 empty 60812)
+        drainPackets(channel);
+        check(P12WaveRouter.tryHandle(ctx, online,
+            new Packet(P12InventoryTransformService.OP_UNLOCK_EQUIP_SLOT, encodeUnlockBody(0, 20))),
+            "online BELT unlock tryHandle succeeds");
+        List<Packet> beltInv = drainPackets(channel).stream().filter(p -> p.opcode() == 60812).toList();
+        check(beltInv.size() == 2, "BELT cross-slot unlock emits 2 60812 empty frames");
+        assertSlotSync60812(beltInv.get(0), 0, 10, 0);
+        assertSlotSync60812(beltInv.get(1), 0, 11, 0);
+
+        // 2. BELTACC consumes 1 of 2 tickets at slot 12 (partial deduction -> 1 60812 remaining=1)
+        drainPackets(channel);
+        check(P12WaveRouter.tryHandle(ctx, online,
+            new Packet(P12InventoryTransformService.OP_UNLOCK_EQUIP_SLOT, encodeUnlockBody(0, 21))),
+            "online BELTACC unlock tryHandle succeeds");
+        List<Packet> accInv = drainPackets(channel).stream().filter(p -> p.opcode() == 60812).toList();
+        check(accInv.size() == 1, "BELTACC partial unlock emits 1 60812 frame");
+        assertSlotSync60812(accInv.get(0), 0, 12, 1);
+
+        // 3. Duplicate unlock rejection omits STOCK_INVENTORY_SYNC_KEY and emits 0 60812 frames
+        P12WaveStateDao dao = new P12WaveStateDao(db);
+        Map<String, Object> failOverrides = new LinkedHashMap<>();
+        EquipSlotUnlockService.handleUnlockEquipSlot(
+            dao, CHAR_ID, online,
+            new Packet(P12InventoryTransformService.OP_UNLOCK_EQUIP_SLOT, encodeUnlockBody(0, 21)),
+            failOverrides);
+        check(Integer.valueOf(1).equals(failOverrides.get("Result")), "duplicate unlock fails");
+        check(!failOverrides.containsKey(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY),
+            "failed unlock must omit STOCK_INVENTORY_SYNC_KEY");
+        drainPackets(channel);
+        P12WaveRouter.tryHandle(ctx, online,
+            new Packet(P12InventoryTransformService.OP_UNLOCK_EQUIP_SLOT, encodeUnlockBody(0, 21)));
+        check(drainPackets(channel).stream().noneMatch(p -> p.opcode() == 60812),
+            "failed unlock must emit zero 60812 frames");
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(db);
+      }
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  private static GameContext openGameContext(Path dbPath, Database db) throws Exception {
+    String prevDb = System.getProperty("jfzr.db.path");
+    System.setProperty("jfzr.db.path", dbPath.toString());
+    try {
+      var ctor = GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
+      ctor.setAccessible(true);
+      return ctor.newInstance(ServerConfig.load(), db);
+    } finally {
+      if (prevDb == null) {
+        System.clearProperty("jfzr.db.path");
+      } else {
+        System.setProperty("jfzr.db.path", prevDb);
+      }
+    }
+  }
+
+  private static List<Packet> drainPackets(EmbeddedChannel ch) {
+    ch.runPendingTasks();
+    List<Packet> out = new ArrayList<>();
+    Object msg;
+    while ((msg = ch.readOutbound()) != null) {
+      if (msg instanceof ByteBuf buf) {
+        try {
+          byte[] raw = new byte[buf.readableBytes()];
+          buf.readBytes(raw);
+          int pos = 0;
+          while (pos + FrameCodec.HEADER_LEN <= raw.length) {
+            int len = (raw[pos] & 0xFF) | ((raw[pos + 1] & 0xFF) << 8);
+            int op = (raw[pos + 4] & 0xFF) | ((raw[pos + 5] & 0xFF) << 8);
+            out.add(new Packet(op, Arrays.copyOfRange(raw, pos + FrameCodec.HEADER_LEN, pos + len)));
+            pos += len;
+          }
+        } finally {
+          buf.release();
+        }
+      }
+    }
+    return out;
+  }
+
+  @SuppressWarnings("unchecked")
+  private static void assertSlotSync60812(Packet packet, int expectedTab, int expectedSlot, int expectedStack) {
+    Map<String, Object> decoded = ActorInventoryNativeCodec.decode(60812, packet.body()).values();
+    check(((Number) decoded.get("TabIndex")).intValue() == expectedTab, "60812 TabIndex=" + expectedTab);
+    check(((Number) decoded.get("SlotIndex")).intValue() == expectedSlot, "60812 SlotIndex=" + expectedSlot);
+    Map<String, Object> itemInfo = (Map<String, Object>) decoded.get("ItemInfo");
+    if (expectedStack == 0) {
+      check(((Number) itemInfo.get("ItemHash")).longValue() == 0L, "60812 empty slot ItemHash=0");
+    } else {
+      check(((Number) itemInfo.get("StackCount")).intValue() == expectedStack, "60812 StackCount=" + expectedStack);
+    }
   }
 
   private static void verifyLiveSessionMissingTablesFailClosed(Path isolatedDbPath) throws Exception {

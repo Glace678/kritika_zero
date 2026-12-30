@@ -10,9 +10,12 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.TradeModels;
+import org.jfzr.feature.P12StockSaveBridge.InventorySlotSync;
 
 final class BaseStatusPersistence {
   static final String STATUS_SOURCE = "P12_BASE_STATUS";
@@ -26,7 +29,7 @@ final class BaseStatusPersistence {
       int overrideCount,
       long blockExpirationMs) {}
 
-  private record StackRow(long id, int stackCount) {}
+  private record StackRow(long id, int tab, int slotIndex, int stackCount) {}
 
   static void requireStockTables(Connection conn) throws SQLException {
     boolean ok =
@@ -122,7 +125,7 @@ final class BaseStatusPersistence {
     return true;
   }
 
-  static void consumeStoneAtSlot(
+  static List<InventorySlotSync> consumeStoneAtSlot(
       Connection conn,
       int characterId,
       long targetInstanceId,
@@ -132,11 +135,12 @@ final class BaseStatusPersistence {
       int needed)
       throws SQLException {
     boolean hasTab = StockLedgerRows.hasColumn(conn, "character_inventory", "tab");
+    String tabCol = hasTab ? "COALESCE(tab, 0)" : "0";
     String sql =
         hasTab
-            ? "SELECT id, stack_count FROM character_inventory "
+            ? "SELECT id, " + tabCol + ", slot_index, stack_count FROM character_inventory "
                 + "WHERE character_id = ? AND tab = ? AND slot_index = ? AND item_id = ? AND equipped = 0"
-            : "SELECT id, stack_count FROM character_inventory "
+            : "SELECT id, " + tabCol + ", slot_index, stack_count FROM character_inventory "
                 + "WHERE character_id = ? AND slot_index = ? AND item_id = ? AND equipped = 0";
     try (PreparedStatement query = conn.prepareStatement(sql)) {
       query.setInt(1, characterId);
@@ -151,25 +155,29 @@ final class BaseStatusPersistence {
           throw new BusinessRejectionException("Override stone missing");
         }
         long rowId = rows.getLong(1);
-        int stack = rows.getInt(2);
+        int tab = rows.getInt(2);
+        int slot = rows.getInt(3);
+        int stack = rows.getInt(4);
         if (rowId == targetInstanceId || stack < needed) {
           throw new BusinessRejectionException("Insufficient override stone stack");
         }
         deductInventoryStack(conn, characterId, rowId, stack, needed);
+        return needed > 0 ? List.of(new InventorySlotSync(tab, slot, 0)) : List.of();
       }
     }
   }
 
-  static void consumeMaterialById(
+  static List<InventorySlotSync> consumeMaterialById(
       Connection conn, int characterId, long excludeInstanceId, String itemId, int needed)
       throws SQLException {
     if (needed <= 0) {
-      return;
+      return List.of();
     }
     if (itemId == null || itemId.isBlank()) {
       throw new BusinessRejectionException("Missing configured material item ID");
     }
     List<StackRow> stacks = loadMaterialStacks(conn, characterId, excludeInstanceId, itemId);
+    Set<InventorySlotSync> synced = new LinkedHashSet<>();
     int remaining = needed;
     for (StackRow stack : stacks) {
       if (remaining <= 0) {
@@ -177,17 +185,21 @@ final class BaseStatusPersistence {
       }
       int take = Math.min(remaining, stack.stackCount());
       deductInventoryStack(conn, characterId, stack.id(), stack.stackCount(), take);
+      synced.add(new InventorySlotSync(stack.tab(), stack.slotIndex(), 0));
       remaining -= take;
     }
     if (remaining > 0) {
       throw new BusinessRejectionException("Insufficient material: " + itemId);
     }
+    return List.copyOf(synced);
   }
 
   private static List<StackRow> loadMaterialStacks(
       Connection conn, int characterId, long excludeInstanceId, String itemId) throws SQLException {
+    boolean hasTab = StockLedgerRows.hasColumn(conn, "character_inventory", "tab");
+    String tabCol = hasTab ? "COALESCE(tab, 0)" : "0";
     String sql =
-        "SELECT id, stack_count FROM character_inventory "
+        "SELECT id, " + tabCol + ", slot_index, stack_count FROM character_inventory "
             + "WHERE character_id = ? AND item_id = ? AND equipped = 0 AND stack_count > 0 AND id <> ? "
             + "ORDER BY id ASC";
     List<StackRow> stacks = new ArrayList<>();
@@ -197,7 +209,7 @@ final class BaseStatusPersistence {
       query.setLong(3, excludeInstanceId);
       try (ResultSet rows = query.executeQuery()) {
         while (rows.next()) {
-          stacks.add(new StackRow(rows.getLong(1), rows.getInt(2)));
+          stacks.add(new StackRow(rows.getLong(1), rows.getInt(2), rows.getInt(3), rows.getInt(4)));
         }
       }
     }

@@ -7,12 +7,16 @@ package org.jfzr.feature;
 
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.feature.JewelSocketSchema.InventoryItemRow;
+import org.jfzr.feature.P12StockSaveBridge.InventorySlotSync;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.session.Session;
@@ -38,7 +42,10 @@ public final class JewelSocketService {
   private record CombineJewelRequest(
       int jewelTab, int jewelSlot, int materialTab, int materialSlot) {}
 
-  private record CombineOutcome(String outputJewelId, int outputCount, long goldCost) {}
+  private record SimpleMutationOutcome(long goldCost, List<InventorySlotSync> syncedSlots) {}
+
+  private record CombineOutcome(
+      String outputJewelId, int outputCount, long goldCost, List<InventorySlotSync> syncedSlots) {}
 
   public static byte[] encodeSocketRequest(
       int equipTab, int equipSlot, int socketIndex, int materialTab, int materialSlot) {
@@ -143,6 +150,9 @@ public final class JewelSocketService {
       if (outcome.goldCost() > 0L) {
         overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
       }
+      if (!outcome.syncedSlots().isEmpty()) {
+        overrides.put(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY, outcome.syncedSlots());
+      }
       overrides.put("Result", 0);
       overrides.put("OutputJewelId", outcome.outputJewelId());
       overrides.put("StackCount", (long) outcome.outputCount());
@@ -152,11 +162,16 @@ public final class JewelSocketService {
   }
 
   private static void executeSimpleMutation(
-      P12WaveStateDao stateDao, Map<String, Object> overrides, P12WaveStateDao.SqlWriteWork<Long> work) {
+      P12WaveStateDao stateDao,
+      Map<String, Object> overrides,
+      P12WaveStateDao.SqlWriteWork<SimpleMutationOutcome> work) {
     try {
-      long goldCost = stateDao.runAtomic(true, work);
-      if (goldCost > 0L) {
+      SimpleMutationOutcome outcome = stateDao.runAtomic(true, work);
+      if (outcome.goldCost() > 0L) {
         overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
+      }
+      if (!outcome.syncedSlots().isEmpty()) {
+        overrides.put(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY, outcome.syncedSlots());
       }
       overrides.put("Result", 0);
     } catch (BusinessRejectionException rejected) {
@@ -198,7 +213,7 @@ public final class JewelSocketService {
     }
   }
 
-  private static long applyMakeSocketInTx(
+  private static SimpleMutationOutcome applyMakeSocketInTx(
       Connection conn, int characterId, SocketOpRequest req, JewelRuleCatalog.Rules rules)
       throws SQLException {
     requireStockCharacter(conn, characterId);
@@ -210,17 +225,17 @@ public final class JewelSocketService {
     }
     ItemSocketState current = readOrDefaultState(conn, characterId, equip.id());
     validateMakeSocketTarget(current, req.socketIndex());
-    consumeOptionalMaterial(conn, characterId, equip.id(), req.materialTab(), req.materialSlot(),
-        rule.materialItemId(), rule.materialCount());
+    List<InventorySlotSync> synced = consumeOptionalMaterial(conn, characterId, equip.id(),
+        req.materialTab(), req.materialSlot(), rule.materialItemId(), rule.materialCount());
     deductGoldIfPositive(conn, characterId, rule.goldCost());
     String primary = req.socketIndex() == 0 ? rule.initialShapeId() : current.primarySocketShapeId();
     String secondary = req.socketIndex() == 1 ? rule.initialShapeId() : current.secondarySocketShapeId();
     JewelSocketSchema.upsertSocketState(conn, characterId, equip.id(), current.socketCount() + 1,
         primary, secondary, current.primaryJewelId(), current.secondaryJewelId());
-    return rule.goldCost();
+    return new SimpleMutationOutcome(rule.goldCost(), synced);
   }
 
-  private static long applyUpgradeSocketInTx(
+  private static SimpleMutationOutcome applyUpgradeSocketInTx(
       Connection conn, int characterId, SocketOpRequest req, JewelRuleCatalog.Rules rules)
       throws SQLException {
     requireStockCharacter(conn, characterId);
@@ -235,17 +250,17 @@ public final class JewelSocketService {
     if (rule == null) {
       throw new BusinessRejectionException("No upgrade rule for socket shape");
     }
-    consumeOptionalMaterial(conn, characterId, equip.id(), req.materialTab(), req.materialSlot(),
-        rule.materialItemId(), rule.materialCount());
+    List<InventorySlotSync> synced = consumeOptionalMaterial(conn, characterId, equip.id(),
+        req.materialTab(), req.materialSlot(), rule.materialItemId(), rule.materialCount());
     deductGoldIfPositive(conn, characterId, rule.goldCost());
     String primary = req.socketIndex() == 0 ? rule.toShapeId() : current.primarySocketShapeId();
     String secondary = req.socketIndex() == 1 ? rule.toShapeId() : current.secondarySocketShapeId();
     JewelSocketSchema.upsertSocketState(conn, characterId, equip.id(), current.socketCount(),
         primary, secondary, current.primaryJewelId(), current.secondaryJewelId());
-    return rule.goldCost();
+    return new SimpleMutationOutcome(rule.goldCost(), synced);
   }
 
-  private static long applyInsertJewelInTx(
+  private static SimpleMutationOutcome applyInsertJewelInTx(
       Connection conn, int characterId, InsertJewelRequest req, JewelRuleCatalog.Rules rules)
       throws SQLException {
     requireStockCharacter(conn, characterId);
@@ -268,7 +283,8 @@ public final class JewelSocketService {
     String secondaryJewel = req.socketIndex() == 1 ? jewel.itemId() : current.secondaryJewelId();
     JewelSocketSchema.upsertSocketState(conn, characterId, equip.id(), current.socketCount(),
         current.primarySocketShapeId(), current.secondarySocketShapeId(), primaryJewel, secondaryJewel);
-    return spec.insertGoldCost();
+    return new SimpleMutationOutcome(
+        spec.insertGoldCost(), List.of(new InventorySlotSync(jewel.tab(), jewel.slotIndex(), 0)));
   }
 
   private static CombineOutcome applyCombineInTx(
@@ -281,20 +297,23 @@ public final class JewelSocketService {
     if (recipe == null || input.stackCount() < recipe.inputCount()) {
       throw new BusinessRejectionException("Combine recipe missing or insufficient input jewel");
     }
-    consumeCombineInputs(conn, characterId, input, req, recipe);
+    List<InventorySlotSync> synced = new ArrayList<>(consumeCombineInputs(conn, characterId, input, req, recipe));
     deductGoldIfPositive(conn, characterId, recipe.goldCost());
-    JewelSocketSchema.grantOutputJewelInTx(
-        conn, characterId, recipe.outputJewelId(), recipe.outputCount(), recipe.outputTab());
-    return new CombineOutcome(recipe.outputJewelId(), recipe.outputCount(), recipe.goldCost());
+    synced.add(JewelSocketSchema.grantOutputJewelInTx(
+        conn, characterId, recipe.outputJewelId(), recipe.outputCount(), recipe.outputTab()));
+    return new CombineOutcome(
+        recipe.outputJewelId(), recipe.outputCount(), recipe.goldCost(), List.copyOf(synced));
   }
 
-  private static void consumeCombineInputs(
+  private static List<InventorySlotSync> consumeCombineInputs(
       Connection conn, int characterId, InventoryItemRow input,
       CombineJewelRequest req, JewelRuleCatalog.CombineRecipe recipe) throws SQLException {
+    LinkedHashSet<InventorySlotSync> synced = new LinkedHashSet<>();
     if (recipe.materialCount() <= 0) {
       JewelSocketSchema.consumeStackAtomic(
           conn, characterId, input.id(), input.stackCount(), recipe.inputCount());
-      return;
+      synced.add(new InventorySlotSync(input.tab(), input.slotIndex(), 0));
+      return List.copyOf(synced);
     }
     if (req.materialTab() < 0 || req.materialSlot() < 0) {
       throw new BusinessRejectionException("Missing combine material slot");
@@ -308,19 +327,23 @@ public final class JewelSocketService {
       JewelSocketSchema.consumeStackAtomic(
           conn, characterId, input.id(), input.stackCount(),
           recipe.inputCount() + recipe.materialCount());
-      return;
+      synced.add(new InventorySlotSync(input.tab(), input.slotIndex(), 0));
+      return List.copyOf(synced);
     }
     JewelSocketSchema.consumeStackAtomic(
         conn, characterId, input.id(), input.stackCount(), recipe.inputCount());
     JewelSocketSchema.consumeStackAtomic(
         conn, characterId, mat.id(), mat.stackCount(), recipe.materialCount());
+    synced.add(new InventorySlotSync(input.tab(), input.slotIndex(), 0));
+    synced.add(new InventorySlotSync(mat.tab(), mat.slotIndex(), 0));
+    return List.copyOf(synced);
   }
 
-  private static void consumeOptionalMaterial(
+  private static List<InventorySlotSync> consumeOptionalMaterial(
       Connection conn, int characterId, long equipRowId, int matTab, int matSlot,
       String expectedItemId, int requiredCount) throws SQLException {
     if (requiredCount <= 0) {
-      return;
+      return List.of();
     }
     if (matTab < 0 || matSlot < 0 || expectedItemId == null || expectedItemId.isEmpty()) {
       throw new BusinessRejectionException("Missing required material slot");
@@ -332,6 +355,7 @@ public final class JewelSocketService {
     }
     JewelSocketSchema.consumeStackAtomic(
         conn, characterId, mat.id(), mat.stackCount(), requiredCount);
+    return List.of(new InventorySlotSync(mat.tab(), mat.slotIndex(), 0));
   }
 
   private static ItemSocketState readOrDefaultState(

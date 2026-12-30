@@ -1,5 +1,7 @@
 package org.jfzr.feature;
 
+import io.netty.buffer.ByteBuf;
+import io.netty.channel.embedded.EmbeddedChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -7,16 +9,25 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.EquipmentDao;
 import org.jfzr.data.dao.EquipmentSnapshot;
+import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.feature.P12StockSaveBridge.InventorySlotSync;
+import org.jfzr.game.GameContext;
+import org.jfzr.protocol.ActorInventoryNativeCodec;
+import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.session.Session;
+import org.jfzr.session.Stage;
 
 public final class BaseStatusProgressionRegression {
   private static final int CHAR_ID = 1001;
@@ -42,6 +53,7 @@ public final class BaseStatusProgressionRegression {
         verifyNonOwnerAndMalformedRejected(db, session);
         verifyNonEquipmentEquippedAndExpiredRejected(db, session);
         verifyMissingXmlFailClosed(db, session, tempRoot.resolve("EmptyResource"));
+        verifyInventorySlotSyncAndWire60812(tempRoot.resolve("sync.db"), resourceRoot);
         P12WaveRouter.shutdownBatchEngine(db);
       }
       System.out.println("BaseStatusProgressionRegression PASS");
@@ -528,6 +540,160 @@ public final class BaseStatusProgressionRegression {
 
   private static int asInt(Object value) {
     return ((Number) value).intValue();
+  }
+
+  private static void verifyInventorySlotSyncAndWire60812(Path dbPath, Path resourceRoot)
+      throws Exception {
+    Path syncResourceRoot = dbPath.getParent().resolve("sync-resources");
+    writeXmlFixtures(syncResourceRoot);
+    Path baseXmlPath = syncResourceRoot.resolve("Common/Database/Item/BaseStatusOptionInfo.xml");
+    String updatedXml = Files.readString(baseXmlPath)
+        .replaceFirst("<ChangeMaterialCount value=\"1\"/>", "<ChangeMaterialCount value=\"2\"/>");
+    Files.writeString(baseXmlPath, updatedXml);
+    System.setProperty("jfzr.resourceRoot", syncResourceRoot.toString());
+    EmbeddedChannel channel = new EmbeddedChannel();
+    try (Database db = new Database(dbPath.toString());
+        GameContext ctx = openGameContext(dbPath, db)) {
+      try {
+        seedStockSchema(db);
+        exec(db, "DROP TABLE game_character");
+        exec(db, "CREATE TABLE game_character("
+            + "id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL DEFAULT 1, slot_index INTEGER NOT NULL DEFAULT 0, "
+            + "name TEXT DEFAULT 'tester', class_id INTEGER NOT NULL DEFAULT 1, level INTEGER NOT NULL DEFAULT 60, "
+            + "exp INTEGER NOT NULL DEFAULT 0, gold INTEGER NOT NULL DEFAULT 0, dia INTEGER NOT NULL DEFAULT 0, "
+            + "part_head INTEGER DEFAULT 0, part_upper INTEGER DEFAULT 0, part_lower INTEGER DEFAULT 0, "
+            + "part_hand INTEGER DEFAULT 0, part_foot INTEGER DEFAULT 0, part_face INTEGER DEFAULT 0, part_eye INTEGER DEFAULT 0, "
+            + "color_head INTEGER DEFAULT 0, color_upper INTEGER DEFAULT 0, color_lower INTEGER DEFAULT 0, "
+            + "color_hand INTEGER DEFAULT 0, color_foot INTEGER DEFAULT 0, color_face INTEGER DEFAULT 0, color_eye INTEGER DEFAULT 0, "
+            + "updated_at TEXT)");
+        exec(db, "INSERT INTO game_character(id, gold, dia) VALUES (1001, 50000, 100)");
+        exec(db, "ALTER TABLE character_inventory ADD COLUMN option_choice TEXT");
+        exec(db, "ALTER TABLE ItemInfo ADD COLUMN ItemLevel INTEGER");
+        exec(db, "UPDATE character_inventory SET stack_count = 1 WHERE id = 5003");
+        exec(db, "INSERT INTO character_inventory(id, character_id, slot_index, item_serial, item_id, stack_count, equipped, tab) "
+            + "VALUES (5006, 1001, 6, 10006, 'MAT_BASE_CHG', 2, 0, 1)");
+        Session online = new Session("base-online-1001", channel, Stage.GAME);
+        online.characterId(CHAR_ID);
+        online.playerSerial(CHAR_ID);
+        online.account("tester");
+
+        // 1. 0x3028 increase: partial deduction at (tab=1, slot=0: 5 -> 4)
+        drainPackets(channel);
+        check(P12WaveRouter.tryHandle(ctx, online,
+            new Packet(P12InventoryTransformService.OP_INCREASE_BASE_STATUS, increaseBody(0, 0))),
+            "online 0x3028 tryHandle succeeds");
+        List<Packet> incInv = drainPackets(channel).stream().filter(p -> p.opcode() == 60812).toList();
+        check(incInv.size() == 1, "0x3028 emits 1 60812 frame");
+        assertSlotSync60812(incInv.get(0), 1, 0, 4);
+
+        // 2. 0x3161 override by slot: partial deduction at (tab=1, slot=2: 2 -> 1)
+        drainPackets(channel);
+        check(P12WaveRouter.tryHandle(ctx, online,
+            new Packet(P12InventoryTransformService.OP_OVERRIDE_BASE_STATUS, overrideSlotBody(0, 0, 1, 2))),
+            "online 0x3161 slot override tryHandle succeeds");
+        List<Packet> ovSlotInv = drainPackets(channel).stream().filter(p -> p.opcode() == 60812).toList();
+        check(ovSlotInv.size() == 1, "0x3161 slot override emits 1 60812 frame");
+        assertSlotSync60812(ovSlotInv.get(0), 1, 2, 1);
+
+        // 3. 0x3161 override by itemId: full depletion at (tab=1, slot=3: 1 -> deleted)
+        byte[] overrideById = new PacketWriter()
+            .u32(0).u16(1).u32(0).u16(0).bytes(RoleListBuilder.wstr("STONE_VIT_35")).toByteArray();
+        drainPackets(channel);
+        check(P12WaveRouter.tryHandle(ctx, online,
+            new Packet(P12InventoryTransformService.OP_OVERRIDE_BASE_STATUS, overrideById)),
+            "online 0x3161 itemId override tryHandle succeeds");
+        List<Packet> ovIdInv = drainPackets(channel).stream().filter(p -> p.opcode() == 60812).toList();
+        check(ovIdInv.size() == 1, "0x3161 itemId override emits 1 60812 empty frame");
+        assertSlotSync60812(ovIdInv.get(0), 1, 3, 0);
+
+        // 4. 0xEF6B change: cross-slot deduction (tab=1, slot=1: 1->deleted, tab=1, slot=6: 2->1)
+        drainPackets(channel);
+        check(P12WaveRouter.tryHandle(ctx, online,
+            new Packet(P12InventoryTransformService.OP_CHANGE_BASE_STATUS, changeBody(0, 0, "STR"))),
+            "online 0xEF6B cross-slot tryHandle succeeds");
+        List<Packet> chgInv = drainPackets(channel).stream().filter(p -> p.opcode() == 60812).toList();
+        check(chgInv.size() == 2, "0xEF6B cross-slot emits 2 60812 frames");
+        assertSlotSync60812(chgInv.get(0), 1, 1, 0);
+        assertSlotSync60812(chgInv.get(1), 1, 6, 1);
+
+        // 5. Cooldown rejection emits no STOCK_INVENTORY_SYNC_KEY and zero 60812 frames
+        P12WaveStateDao dao = new P12WaveStateDao(db);
+        Map<String, Object> failOverrides = new LinkedHashMap<>();
+        BaseStatusProgressionService.handleChange(
+            dao, CHAR_ID, online,
+            new Packet(P12InventoryTransformService.OP_CHANGE_BASE_STATUS, changeBody(0, 0, "INT")),
+            failOverrides);
+        check(Integer.valueOf(1).equals(failOverrides.get("Result")), "cooldown 0xEF6B fails");
+        check(!failOverrides.containsKey(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY),
+            "failed 0xEF6B omits STOCK_INVENTORY_SYNC_KEY");
+        drainPackets(channel);
+        P12WaveRouter.tryHandle(ctx, online,
+            new Packet(P12InventoryTransformService.OP_CHANGE_BASE_STATUS, changeBody(0, 0, "INT")));
+        check(drainPackets(channel).stream().noneMatch(p -> p.opcode() == 60812),
+            "failed 0xEF6B emits zero 60812 frames");
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(db);
+      }
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  private static GameContext openGameContext(Path dbPath, Database db) throws Exception {
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("CREATE TABLE IF NOT EXISTS character_quest("
+          + "character_id INTEGER, quest_id TEXT, on_notice INTEGER NOT NULL DEFAULT 0, notice_order INTEGER)");
+    }
+    String prevDb = System.getProperty("jfzr.db.path");
+    System.setProperty("jfzr.db.path", dbPath.toString());
+    try {
+      var ctor = GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
+      ctor.setAccessible(true);
+      return ctor.newInstance(ServerConfig.load(), db);
+    } finally {
+      if (prevDb == null) {
+        System.clearProperty("jfzr.db.path");
+      } else {
+        System.setProperty("jfzr.db.path", prevDb);
+      }
+    }
+  }
+
+  private static List<Packet> drainPackets(EmbeddedChannel ch) {
+    ch.runPendingTasks();
+    List<Packet> out = new ArrayList<>();
+    Object msg;
+    while ((msg = ch.readOutbound()) != null) {
+      if (msg instanceof ByteBuf buf) {
+        try {
+          byte[] raw = new byte[buf.readableBytes()];
+          buf.readBytes(raw);
+          int pos = 0;
+          while (pos + FrameCodec.HEADER_LEN <= raw.length) {
+            int len = (raw[pos] & 0xFF) | ((raw[pos + 1] & 0xFF) << 8);
+            int op = (raw[pos + 4] & 0xFF) | ((raw[pos + 5] & 0xFF) << 8);
+            out.add(new Packet(op, Arrays.copyOfRange(raw, pos + FrameCodec.HEADER_LEN, pos + len)));
+            pos += len;
+          }
+        } finally {
+          buf.release();
+        }
+      }
+    }
+    return out;
+  }
+
+  @SuppressWarnings("unchecked")
+  private static void assertSlotSync60812(Packet packet, int expectedTab, int expectedSlot, int expectedStack) {
+    Map<String, Object> decoded = ActorInventoryNativeCodec.decode(60812, packet.body()).values();
+    check(((Number) decoded.get("TabIndex")).intValue() == expectedTab, "60812 TabIndex=" + expectedTab);
+    check(((Number) decoded.get("SlotIndex")).intValue() == expectedSlot, "60812 SlotIndex=" + expectedSlot);
+    Map<String, Object> itemInfo = (Map<String, Object>) decoded.get("ItemInfo");
+    if (expectedStack == 0) {
+      check(((Number) itemInfo.get("ItemHash")).longValue() == 0L, "60812 empty slot ItemHash=0");
+    } else {
+      check(((Number) itemInfo.get("StackCount")).intValue() == expectedStack, "60812 StackCount=" + expectedStack);
+    }
   }
 
   private static void check(boolean condition, String message) {

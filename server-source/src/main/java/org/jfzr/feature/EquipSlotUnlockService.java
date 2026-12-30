@@ -16,11 +16,14 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.TradeModels;
+import org.jfzr.feature.P12StockSaveBridge.InventorySlotSync;
 import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
 import org.slf4j.Logger;
@@ -50,7 +53,9 @@ public final class EquipSlotUnlockService {
 
   private record CachedRules(Path sourcePath, long lastModifiedMillis, Map<String, UnlockCostRule> rules) {}
 
-  private record InventoryStack(long rowId, int stackCount) {}
+  private record InventoryStack(long rowId, int tab, int slotIndex, int stackCount) {}
+
+  private record UnlockOutcome(long goldCost, List<InventorySlotSync> syncedSlots) {}
 
   static void handleUnlockEquipSlot(
       P12WaveStateDao stateDao,
@@ -93,14 +98,17 @@ public final class EquipSlotUnlockService {
       Map<String, Object> overrides) {
     long nowMillis = System.currentTimeMillis();
     try {
-      long goldSpent =
+      UnlockOutcome outcome =
           stateDao.runAtomic(
               true,
               connection ->
                   unlockInTransaction(connection, characterId, tabIndex, slotIndex, nowMillis));
       overrides.put("Result", 0);
-      if (goldSpent > 0L) {
+      if (outcome.goldCost() > 0L) {
         overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
+      }
+      if (!outcome.syncedSlots().isEmpty()) {
+        overrides.put(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY, outcome.syncedSlots());
       }
     } catch (BusinessRejectionException rejected) {
       log.debug(
@@ -113,7 +121,7 @@ public final class EquipSlotUnlockService {
     }
   }
 
-  private static long unlockInTransaction(
+  private static UnlockOutcome unlockInTransaction(
       Connection connection, int characterId, int tabIndex, int slotIndex, long nowMillis)
       throws SQLException {
     String equipPart = resolveRequiredUnlockPart(connection, tabIndex, slotIndex);
@@ -123,12 +131,13 @@ public final class EquipSlotUnlockService {
     if (rule.goldCost() > 0L) {
       StockLedgerRows.adjustCharacterWallet(connection, characterId, -rule.goldCost(), 0L);
     }
-    if (rule.ticketCount() > 0) {
-      deductUnlockTickets(connection, characterId, rule.ticketItemId(), rule.ticketCount());
-    }
+    List<InventorySlotSync> syncedSlots =
+        rule.ticketCount() > 0
+            ? deductUnlockTickets(connection, characterId, rule.ticketItemId(), rule.ticketCount())
+            : List.of();
     insertAuthoritativeUnlock(connection, characterId, equipPart);
     insertUnlockAudit(connection, characterId, equipPart, tabIndex, slotIndex, rule, nowMillis);
-    return rule.goldCost();
+    return new UnlockOutcome(rule.goldCost(), syncedSlots);
   }
 
   private static TableMode detectTableMode(P12WaveStateDao stateDao, Session clientSession) {
@@ -211,20 +220,22 @@ public final class EquipSlotUnlockService {
     }
   }
 
-  private static void deductUnlockTickets(
+  private static List<InventorySlotSync> deductUnlockTickets(
       Connection connection, int characterId, String itemId, int requiredCount)
       throws SQLException {
     if (!TradeModels.tableExists(connection, "character_inventory")) {
       throw new BusinessRejectionException("Missing character_inventory table");
     }
     List<InventoryStack> stacks = loadTicketStacks(connection, characterId, itemId);
+    Set<InventorySlotSync> synced = new LinkedHashSet<>();
     int remaining = requiredCount;
     for (InventoryStack stack : stacks) {
       int take = Math.min(remaining, stack.stackCount());
       applyTicketStackDeduction(connection, characterId, stack, take);
+      synced.add(new InventorySlotSync(stack.tab(), stack.slotIndex(), 0));
       remaining -= take;
       if (remaining == 0) {
-        return;
+        return List.copyOf(synced);
       }
     }
     throw new BusinessRejectionException("Insufficient unlock ticket items: " + itemId);
@@ -232,8 +243,10 @@ public final class EquipSlotUnlockService {
 
   private static List<InventoryStack> loadTicketStacks(
       Connection connection, int characterId, String itemId) throws SQLException {
+    boolean hasTab = StockLedgerRows.hasColumn(connection, "character_inventory", "tab");
+    String tabCol = hasTab ? "COALESCE(tab, 0)" : "0";
     String sql =
-        "SELECT id, stack_count FROM character_inventory "
+        "SELECT id, " + tabCol + ", slot_index, stack_count FROM character_inventory "
             + "WHERE character_id = ? AND item_id = ? AND equipped = 0 AND stack_count > 0 "
             + "ORDER BY id ASC";
     List<InventoryStack> stacks = new ArrayList<>();
@@ -242,7 +255,7 @@ public final class EquipSlotUnlockService {
       statement.setString(2, itemId);
       try (ResultSet rows = statement.executeQuery()) {
         while (rows.next()) {
-          stacks.add(new InventoryStack(rows.getLong(1), rows.getInt(2)));
+          stacks.add(new InventoryStack(rows.getLong(1), rows.getInt(2), rows.getInt(3), rows.getInt(4)));
         }
       }
     }

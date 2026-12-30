@@ -6,6 +6,8 @@
 
 package org.jfzr.feature;
 
+import io.netty.buffer.ByteBuf;
+import io.netty.channel.embedded.EmbeddedChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -14,16 +16,24 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.feature.P12StockSaveBridge.InventorySlotSync;
+import org.jfzr.game.GameContext;
+import org.jfzr.protocol.ActorInventoryNativeCodec;
+import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.session.Session;
+import org.jfzr.session.Stage;
 
 public final class ReforgeDiceRegression {
   private static final int OP_REFORGE_DICE = P12InventoryTransformService.OP_REFORGE_DICE;
@@ -79,6 +89,7 @@ public final class ReforgeDiceRegression {
         verifyRejectionAndRollbackCases(db, player1);
         verifyMissingXmlFailClosed(db, resourceDir, player1);
         verifyCashExchange0xC843Intact(db, player1);
+        verifyInventorySlotSyncAndWire60812(dbPath.getParent().resolve("dice-sync.db"), resourceDir);
       } finally {
         P12WaveRouter.shutdownBatchEngine(db);
       }
@@ -377,6 +388,162 @@ public final class ReforgeDiceRegression {
       throws Exception {
     try (Connection conn = db.open()) {
       return ReforgeDiceService.loadDiceEventOptions(conn, characterId, instanceId);
+    }
+  }
+
+  private static void verifyInventorySlotSyncAndWire60812(Path dbPath, Path resourceDir)
+      throws Exception {
+    writeXmlFixtures(resourceDir);
+    System.setProperty("jfzr.resourceRoot", resourceDir.toString());
+    EmbeddedChannel channel = new EmbeddedChannel();
+    try (Database db = new Database(dbPath.toString());
+        GameContext ctx = openGameContext(dbPath, db)) {
+      try {
+        seedStockSchema(db);
+        try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+          st.execute("DROP TABLE game_character");
+          st.execute("CREATE TABLE game_character("
+              + "id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL DEFAULT 1, slot_index INTEGER NOT NULL DEFAULT 0, "
+              + "name TEXT DEFAULT 'DiceTester1', class_id INTEGER NOT NULL DEFAULT 1, level INTEGER NOT NULL DEFAULT 60, "
+              + "exp INTEGER NOT NULL DEFAULT 0, gold INTEGER NOT NULL DEFAULT 0, dia INTEGER NOT NULL DEFAULT 0, "
+              + "part_head INTEGER DEFAULT 0, part_upper INTEGER DEFAULT 0, part_lower INTEGER DEFAULT 0, "
+              + "part_hand INTEGER DEFAULT 0, part_foot INTEGER DEFAULT 0, part_face INTEGER DEFAULT 0, part_eye INTEGER DEFAULT 0, "
+              + "color_head INTEGER DEFAULT 0, color_upper INTEGER DEFAULT 0, color_lower INTEGER DEFAULT 0, "
+              + "color_hand INTEGER DEFAULT 0, color_foot INTEGER DEFAULT 0, color_face INTEGER DEFAULT 0, color_eye INTEGER DEFAULT 0, "
+              + "updated_at TEXT)");
+          st.execute("INSERT INTO game_character(id, account_id, name, gold, dia, updated_at) "
+              + "VALUES (101, 1, 'DiceTester1', 50000, 0, datetime('now'))");
+          st.execute("ALTER TABLE character_inventory ADD COLUMN item_row_id INTEGER DEFAULT 0");
+          st.execute("ALTER TABLE character_inventory ADD COLUMN grade TEXT DEFAULT 'RARE'");
+          st.execute("ALTER TABLE character_inventory ADD COLUMN durability REAL DEFAULT 100.0");
+          st.execute("ALTER TABLE character_inventory ADD COLUMN enhance_level INTEGER NOT NULL DEFAULT 0");
+          st.execute("ALTER TABLE character_inventory ADD COLUMN expire_time TEXT");
+          st.execute("ALTER TABLE character_inventory ADD COLUMN option_choice TEXT");
+          st.execute("CREATE TABLE IF NOT EXISTS ItemInfo("
+              + "row_id INTEGER PRIMARY KEY, Id TEXT, ItemLevel INTEGER, EquipInfo_EquipPart TEXT, "
+              + "src_file TEXT, EquipInfo_Status_key TEXT, EquipInfo_Status_value TEXT, EquipInfo_MaxDurability TEXT)");
+          st.execute("CREATE TABLE IF NOT EXISTS item_detail(equip_id INTEGER PRIMARY KEY, attack_power REAL)");
+          st.execute("CREATE TABLE IF NOT EXISTS equipment_instance_status("
+              + "instance_id INTEGER NOT NULL, kind TEXT NOT NULL, status_key TEXT NOT NULL, "
+              + "value REAL NOT NULL, source TEXT NOT NULL)");
+          st.execute("INSERT INTO character_inventory(id, character_id, tab, slot_index, item_id, stack_count, equipped) "
+              + "VALUES (2002, 101, 1, 1, 'Mat_Dice_Stone', 3, 0)");
+        }
+        Session online = new Session("dice-online-101", channel, Stage.GAME);
+        online.characterId(101);
+        online.playerSerial(10001);
+        online.account("DiceTester1");
+        byte[] body = new PacketWriter().u32(0).u32(19).u64(1001L).toByteArray();
+
+        // 1. Cross-slot deduction: slot 0 (1->deleted) + slot 1 (3->1) emits 2 60812 frames + 9317
+        drainPackets(channel);
+        check(P12WaveRouter.tryHandle(ctx, online, signed(OP_REFORGE_DICE, body)),
+            "online 0xC844 cross-slot tryHandle succeeds");
+        List<Packet> frames1 = drainPackets(channel);
+        check(frames1.stream().anyMatch(p -> p.opcode() == 9317), "online 0xC844 emits gold sync 9317");
+        List<Packet> inv1 = frames1.stream().filter(p -> p.opcode() == 60812).toList();
+        check(inv1.size() == 2, "online 0xC844 cross-slot emits 2 60812 frames");
+        assertSlotSync60812(inv1.get(0), 1, 0, 0);
+        assertSlotSync60812(inv1.get(1), 1, 1, 1);
+
+        // 2. Insufficient material (only 1 stone left < 3) omits STOCK_INVENTORY_SYNC_KEY and emits 0 60812
+        P12WaveStateDao dao = new P12WaveStateDao(db);
+        Map<String, Object> failOverrides = new LinkedHashMap<>();
+        ReforgeDiceService.handleReforgeDice(dao, 101, online, signed(OP_REFORGE_DICE, body), failOverrides);
+        check(Integer.valueOf(1).equals(failOverrides.get("Result")), "insufficient 0xC844 fails");
+        check(!failOverrides.containsKey(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY),
+            "failed 0xC844 omits STOCK_INVENTORY_SYNC_KEY");
+        drainPackets(channel);
+        P12WaveRouter.tryHandle(ctx, online, signed(OP_REFORGE_DICE, body));
+        check(drainPackets(channel).stream().noneMatch(p -> p.opcode() == 60812),
+            "failed 0xC844 emits zero 60812 frames");
+
+        // 3. Exact depletion (3 -> deleted) at (tab=1, slot=1) emits 1 empty 60812 frame
+        updateMaterialCount(db, 2002L, 3);
+        drainPackets(channel);
+        check(P12WaveRouter.tryHandle(ctx, online, signed(OP_REFORGE_DICE, body)),
+            "online 0xC844 depletion tryHandle succeeds");
+        List<Packet> inv2 = drainPackets(channel).stream().filter(p -> p.opcode() == 60812).toList();
+        check(inv2.size() == 1, "online 0xC844 depletion emits 1 60812 empty frame");
+        assertSlotSync60812(inv2.get(0), 1, 1, 0);
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(db);
+      }
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  private static Packet signed(int opcode, byte[] body) {
+    byte[] wire = Arrays.copyOf(body, body.length + 3);
+    byte[] frame = new PacketWriter().u16(FrameCodec.HEADER_LEN + wire.length)
+        .u16(FrameCodec.HASH_NETSTREAM).u16(opcode).bytes(body).u8(0).toByteArray();
+    int crc = 0;
+    for (byte part : frame) {
+      crc ^= (part & 255) << 8;
+      for (int i = 0; i < 8; i++) {
+        crc = (crc << 1 ^ ((crc & 32768) == 0 ? 0 : 0x8005)) & 65535;
+      }
+    }
+    wire[wire.length - 2] = (byte) (crc >>> 8);
+    wire[wire.length - 1] = (byte) crc;
+    return new Packet(opcode, wire);
+  }
+
+  private static GameContext openGameContext(Path dbPath, Database db) throws Exception {
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("CREATE TABLE IF NOT EXISTS character_quest("
+          + "character_id INTEGER, quest_id TEXT, on_notice INTEGER NOT NULL DEFAULT 0, notice_order INTEGER)");
+    }
+    String prevDb = System.getProperty("jfzr.db.path");
+    System.setProperty("jfzr.db.path", dbPath.toString());
+    try {
+      var ctor = GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
+      ctor.setAccessible(true);
+      return ctor.newInstance(ServerConfig.load(), db);
+    } finally {
+      if (prevDb == null) {
+        System.clearProperty("jfzr.db.path");
+      } else {
+        System.setProperty("jfzr.db.path", prevDb);
+      }
+    }
+  }
+
+  private static List<Packet> drainPackets(EmbeddedChannel ch) {
+    ch.runPendingTasks();
+    List<Packet> out = new ArrayList<>();
+    Object msg;
+    while ((msg = ch.readOutbound()) != null) {
+      if (msg instanceof ByteBuf buf) {
+        try {
+          byte[] raw = new byte[buf.readableBytes()];
+          buf.readBytes(raw);
+          int pos = 0;
+          while (pos + FrameCodec.HEADER_LEN <= raw.length) {
+            int len = (raw[pos] & 0xFF) | ((raw[pos + 1] & 0xFF) << 8);
+            int op = (raw[pos + 4] & 0xFF) | ((raw[pos + 5] & 0xFF) << 8);
+            out.add(new Packet(op, Arrays.copyOfRange(raw, pos + FrameCodec.HEADER_LEN, pos + len)));
+            pos += len;
+          }
+        } finally {
+          buf.release();
+        }
+      }
+    }
+    return out;
+  }
+
+  @SuppressWarnings("unchecked")
+  private static void assertSlotSync60812(Packet packet, int expectedTab, int expectedSlot, int expectedStack) {
+    Map<String, Object> decoded = ActorInventoryNativeCodec.decode(60812, packet.body()).values();
+    check(((Number) decoded.get("TabIndex")).intValue() == expectedTab, "60812 TabIndex=" + expectedTab);
+    check(((Number) decoded.get("SlotIndex")).intValue() == expectedSlot, "60812 SlotIndex=" + expectedSlot);
+    Map<String, Object> itemInfo = (Map<String, Object>) decoded.get("ItemInfo");
+    if (expectedStack == 0) {
+      check(((Number) itemInfo.get("ItemHash")).longValue() == 0L, "60812 empty slot ItemHash=0");
+    } else {
+      check(((Number) itemInfo.get("StackCount")).intValue() == expectedStack, "60812 StackCount=" + expectedStack);
     }
   }
 

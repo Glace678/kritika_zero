@@ -22,6 +22,7 @@ import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.economy.zenith.EconomyEnvelope;
+import org.jfzr.feature.P12StockSaveBridge.InventorySlotSync;
 import org.jfzr.feature.ReforgeDiceCatalog.DiceRule;
 import org.jfzr.feature.ReforgeDiceCatalog.WeightedOption;
 import org.jfzr.protocol.P12BinaryWireCodec;
@@ -45,9 +46,10 @@ public final class ReforgeDiceService {
 
   private record ExistingState(Map<Integer, String> optionsBySlot, int maxReforgeCount) {}
 
-  private record MaterialStack(long rowId, int stackCount) {}
+  private record MaterialStack(long rowId, int tab, int slotIndex, int stackCount) {}
 
-  private record ReforgeOutcome(Map<Integer, String> optionsBySlot, boolean goldDeducted) {}
+  private record ReforgeOutcome(
+      Map<Integer, String> optionsBySlot, boolean goldDeducted, List<InventorySlotSync> syncedSlots) {}
 
   public static void handleReforgeDice(
       P12WaveStateDao stateDao,
@@ -77,6 +79,9 @@ public final class ReforgeDiceService {
       overrides.put("ChangeEventOptionIds", encodeChangeEventOptions(outcome.optionsBySlot()));
       if (outcome.goldDeducted()) {
         overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
+      }
+      if (!outcome.syncedSlots().isEmpty()) {
+        overrides.put(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY, outcome.syncedSlots());
       }
     } catch (BusinessRejectionException rejected) {
       overrides.put("Result", 1);
@@ -158,14 +163,16 @@ public final class ReforgeDiceService {
           if (rule.goldCost() > 0L) {
             StockLedgerRows.adjustCharacterWallet(connection, characterId, -rule.goldCost(), 0L);
           }
-          if (rule.materialCount() > 0) {
-            deductMaterialsInTx(
-                connection, characterId, target.instanceId(), rule.materialItemId(), rule.materialCount());
-          }
+          List<InventorySlotSync> syncedSlots =
+              rule.materialCount() > 0
+                  ? deductMaterialsInTx(
+                      connection, characterId, target.instanceId(),
+                      rule.materialItemId(), rule.materialCount())
+                  : List.of();
           Map<Integer, String> rolled = rollOptions(rule, request.lockedSlots(), existing.optionsBySlot());
           persistOptionsInTx(
               connection, characterId, target.instanceId(), rolled, existing.maxReforgeCount() + 1, nowMillis);
-          return new ReforgeOutcome(rolled, rule.goldCost() > 0L);
+          return new ReforgeOutcome(rolled, rule.goldCost() > 0L, syncedSlots);
         });
   }
 
@@ -262,10 +269,11 @@ public final class ReforgeDiceService {
     }
   }
 
-  private static void deductMaterialsInTx(
+  private static List<InventorySlotSync> deductMaterialsInTx(
       Connection connection, int characterId, long targetInstanceId, String materialItemId, int need)
       throws SQLException {
     List<MaterialStack> stacks = loadMaterialStacks(connection, characterId, targetInstanceId, materialItemId);
+    Set<InventorySlotSync> synced = new LinkedHashSet<>();
     int remaining = need;
     for (MaterialStack stack : stacks) {
       if (remaining <= 0) {
@@ -273,18 +281,22 @@ public final class ReforgeDiceService {
       }
       int take = Math.min(remaining, stack.stackCount());
       applyMaterialRowDeduction(connection, characterId, stack.rowId(), stack.stackCount(), take);
+      synced.add(new InventorySlotSync(stack.tab(), stack.slotIndex(), 0));
       remaining -= take;
     }
     if (remaining > 0) {
       throw new BusinessRejectionException("Insufficient reforge material: " + materialItemId);
     }
+    return List.copyOf(synced);
   }
 
   private static List<MaterialStack> loadMaterialStacks(
       Connection connection, int characterId, long targetInstanceId, String materialItemId)
       throws SQLException {
+    boolean hasTab = StockLedgerRows.hasColumn(connection, "character_inventory", "tab");
+    String tabCol = hasTab ? "COALESCE(tab, 0)" : "0";
     String sql =
-        "SELECT id, stack_count FROM character_inventory "
+        "SELECT id, " + tabCol + ", slot_index, stack_count FROM character_inventory "
             + "WHERE character_id = ? AND item_id = ? AND equipped = 0 AND id != ? AND stack_count > 0 "
             + "ORDER BY slot_index ASC, id ASC";
     List<MaterialStack> stacks = new ArrayList<>();
@@ -294,7 +306,7 @@ public final class ReforgeDiceService {
       query.setLong(3, targetInstanceId);
       try (ResultSet rows = query.executeQuery()) {
         while (rows.next()) {
-          stacks.add(new MaterialStack(rows.getLong(1), rows.getInt(2)));
+          stacks.add(new MaterialStack(rows.getLong(1), rows.getInt(2), rows.getInt(3), rows.getInt(4)));
         }
       }
     }
