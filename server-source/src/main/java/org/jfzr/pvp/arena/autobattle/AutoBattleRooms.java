@@ -35,7 +35,6 @@ public final class AutoBattleRooms {
   private static final int CHANGE_POSITION = 0x92C8;
   private static final int POSITIONED = 0x2EC2;
   private static final int ELO_K = 32;
-  private static final int BASE_RATING = 1000;
   private static final int MAX_ROUNDS = 10;
   private static final int MAX_ROOM_TITLE_LENGTH = 32;
   private static final String PENDING_PREFIX = "SETTLED_PENDING:";
@@ -148,12 +147,15 @@ public final class AutoBattleRooms {
     BattleOutcome raw = resolveDeterministic(room.number(), room.stage(), rules.width(),
         ownerDeck, guestDeck, owner.character(), guest.character(), ownerRating, guestRating);
     long now = System.currentTimeMillis();
+    boolean rated = RoomSql.canScorePair(connection, owner.character(), guest.character(), false, now);
+    int ownerDelta = rated ? raw.ownerRatingDelta() : 0;
+    int guestDelta = rated ? raw.guestRatingDelta() : 0;
     int winnerGold = store.cappedGold(raw.winnerId(), raw.winnerRewardGold(), now);
     int loserGold = store.cappedGold(raw.loserId(), raw.loserRewardGold(), now);
     BattleOutcome settled = new BattleOutcome(raw.winnerId(), raw.loserId(), raw.seedHex(),
-        raw.rounds(), raw.ownerPower(), raw.guestPower(), raw.ownerRatingDelta(),
-        raw.guestRatingDelta(), winnerGold, loserGold);
-    int battleId = store.persistOutcome(room, owner, guest, settled, now, true);
+        raw.rounds(), raw.ownerPower(), raw.guestPower(), ownerDelta,
+        guestDelta, winnerGold, loserGold);
+    int battleId = store.persistOutcome(room, owner, guest, settled, now, true, rated);
     RoomSql.Seat rival = member.owner() ? guest : owner;
     reset(room, member);
     store.update("DELETE FROM p14_auto_card WHERE character_id=?", rival.character());
@@ -257,30 +259,20 @@ public final class AutoBattleRooms {
     ensureBattleSchema(conn);
     int ownerId = meta.ownerId();
     int guestId = ownerId == winnerId ? loserId : winnerId;
-    int ownerRating = loadRating(conn, ownerId);
-    int guestRating = loadRating(conn, guestId);
     boolean ownerWins = winnerId == ownerId;
-    double expectedOwner = 1.0 / (1.0 + Math.pow(10.0, (guestRating - ownerRating) / 400.0));
-    int ownerDelta = (int) Math.round(ELO_K * ((ownerWins ? 1.0 : 0.0) - expectedOwner));
-    int guestDelta = -ownerDelta;
-    String logSql =
-        "INSERT INTO p14_auto_battle_log(room_id,stage_id,owner_id,guest_id,winner_id,loser_id,"
-            + "seed_hex,rounds,owner_power,guest_power,owner_rating_delta,guest_rating_delta,"
-            + "winner_reward_gold,loser_reward_gold,settled_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)";
-    RoomSql.execUpdate(conn, logSql, roomId, meta.stageId(), ownerId, guestId, winnerId, loserId,
-        "FORFEIT_DISCONNECT", 0, 0, 0, ownerDelta, guestDelta, 0, 0, now);
-    upsertRatingDirect(conn, ownerId, ownerDelta, ownerWins, now);
-    upsertRatingDirect(conn, guestId, guestDelta, !ownerWins, now);
+    boolean rated = RoomSql.canScorePair(conn, ownerId, guestId, true, now);
+    int ownerDelta = rated ? computeOwnerEloDelta(conn, ownerId, guestId, ownerWins) : 0;
+    BattleOutcome forfeit = new BattleOutcome(winnerId, loserId, "FORFEIT_DISCONNECT", 0, 0, 0,
+        ownerDelta, -ownerDelta, 0, 0);
+    RoomSql.recordForfeitOutcome(conn, roomId, meta.stageId(), ownerId, guestId, forfeit, now, rated);
   }
 
-  private static void upsertRatingDirect(
-      Connection conn, int characterId, int delta, boolean won, long now) throws SQLException {
-    String sql =
-        "INSERT INTO p14_auto_rating(character_id,rating,wins,losses,updated_at) VALUES(?,?,?,?,?)"
-            + " ON CONFLICT(character_id) DO UPDATE SET rating=max(0,rating+excluded.rating-?),"
-            + "wins=wins+excluded.wins,losses=losses+excluded.losses,updated_at=excluded.updated_at";
-    int next = Math.max(0, BASE_RATING + delta);
-    RoomSql.execUpdate(conn, sql, characterId, next, won ? 1 : 0, won ? 0 : 1, now, BASE_RATING);
+  private static int computeOwnerEloDelta(
+      Connection conn, int ownerId, int guestId, boolean ownerWins) throws SQLException {
+    int ownerRating = loadRating(conn, ownerId);
+    int guestRating = loadRating(conn, guestId);
+    double expectedOwner = 1.0 / (1.0 + Math.pow(10.0, (guestRating - ownerRating) / 400.0));
+    return (int) Math.round(ELO_K * ((ownerWins ? 1.0 : 0.0) - expectedOwner));
   }
 
   public static void ensureBattleSchema(Connection conn) throws SQLException {
@@ -382,15 +374,14 @@ public final class AutoBattleRooms {
     RoomSql.Seat owner = room.seats().getFirst();
     RoomSql.Seat guest = room.guest();
     boolean ownerWins = !leaver.owner();
-    int ownerRating = loadRating(connection, owner.character());
-    int guestRating = loadRating(connection, guest.character());
-    double expectedOwner = 1.0 / (1.0 + Math.pow(10.0, (guestRating - ownerRating) / 400.0));
-    int ownerDelta = (int) Math.round(ELO_K * ((ownerWins ? 1.0 : 0.0) - expectedOwner));
+    long now = System.currentTimeMillis();
+    boolean rated = RoomSql.canScorePair(connection, owner.character(), guest.character(), true, now);
+    int ownerDelta = rated ? computeOwnerEloDelta(connection, owner.character(), guest.character(), ownerWins) : 0;
     int winnerId = ownerWins ? owner.character() : guest.character();
     int loserId = ownerWins ? guest.character() : owner.character();
     BattleOutcome forfeit = new BattleOutcome(winnerId, loserId, "forfeit", 0, 0, 0,
         ownerDelta, -ownerDelta, 0, 0);
-    store.persistOutcome(room, owner, guest, forfeit, System.currentTimeMillis(), false);
+    store.persistOutcome(room, owner, guest, forfeit, now, false, rated);
   }
 
   private void reset(RoomSql.Room room, RoomSql.Seat seat) throws SQLException {
