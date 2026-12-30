@@ -23,13 +23,13 @@ public final class SboxCryptor implements ICryptor {
     this.counter = inputKeyInit;
   }
 
-  public static byte[] encodeTable() {
+  private static byte[] internalEncodeTable() {
     byte[] payload = TABLE_ENCODE;
     if (payload == null) {
       synchronized (SboxCryptor.class) {
         payload = TABLE_ENCODE;
         if (payload == null) {
-          TABLE_ENCODE = payload = load("/sbox_encode.bin");
+          TABLE_ENCODE = payload = load("/sbox_encode.bin", true);
         }
       }
     }
@@ -37,13 +37,13 @@ public final class SboxCryptor implements ICryptor {
     return payload;
   }
 
-  public static byte[] decodeTable() {
+  private static byte[] internalDecodeTable() {
     byte[] payload = TABLE_DECODE;
     if (payload == null) {
       synchronized (SboxCryptor.class) {
         payload = TABLE_DECODE;
         if (payload == null) {
-          TABLE_DECODE = payload = load("/sbox_decode.bin");
+          TABLE_DECODE = payload = load("/sbox_decode.bin", false);
         }
       }
     }
@@ -51,15 +51,25 @@ public final class SboxCryptor implements ICryptor {
     return payload;
   }
 
+  public static byte[] encodeTable() {
+    return internalEncodeTable().clone();
+  }
+
+  public static byte[] decodeTable() {
+    return internalDecodeTable().clone();
+  }
+
   public static SboxCryptor forClientUplink(int forClientUplinkIndex) {
-    return new SboxCryptor(decodeTable(), "DefaultCryptor/dec-uplink", forClientUplinkIndex);
+    return new SboxCryptor(
+        internalDecodeTable(), "DefaultCryptor/dec-uplink", forClientUplinkIndex);
   }
 
   public static SboxCryptor forServerDownlink(int forServerDownlinkIndex) {
-    return new SboxCryptor(encodeTable(), "DefaultCryptor/enc-downlink", forServerDownlinkIndex);
+    return new SboxCryptor(
+        internalEncodeTable(), "DefaultCryptor/enc-downlink", forServerDownlinkIndex);
   }
 
-  private static byte[] load(String loadKey) {
+  private static byte[] load(String loadKey, boolean encode) {
     try {
       byte[] payload;
       try (InputStream input = SboxCryptor.class.getResourceAsStream(loadKey)) {
@@ -68,11 +78,7 @@ public final class SboxCryptor implements ICryptor {
         }
 
         byte[] allBytes = input.readAllBytes();
-        if (allBytes.length != 65536) {
-          throw new IllegalStateException(
-              loadKey + " \u5e94\u4e3a 65536 \u5b57\u8282\uff0c\u5b9e\u9645 " + allBytes.length);
-        }
-
+        SboxCryptorGenerator.validateLoadedTable(allBytes, encode, loadKey);
         payload = allBytes;
       }
 
