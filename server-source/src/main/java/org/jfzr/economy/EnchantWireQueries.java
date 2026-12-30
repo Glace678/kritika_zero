@@ -103,10 +103,25 @@ final class EnchantWireQueries {
 
   static Map<Integer, String> queryMarketEnchantIds(Connection conn, long marketProductId)
       throws SQLException {
-    String sql =
-        "SELECT slot_index,enchant_id FROM character_item_enchants "
-            + "WHERE market_product_id=? ORDER BY slot_index";
+    if (conn == null || marketProductId == 0L) {
+      return Map.of();
+    }
     Map<Integer, String> out = new LinkedHashMap<>();
+    if (TradeModels.tableExists(conn, "character_item_enchants")) {
+      readMarketEnchantTable(conn, "character_item_enchants", marketProductId, out);
+    }
+    if (TradeModels.tableExists(conn, "economy_escrow_enchants")) {
+      readMarketEnchantTable(conn, "economy_escrow_enchants", marketProductId, out);
+    }
+    return Map.copyOf(out);
+  }
+
+  private static void readMarketEnchantTable(
+      Connection conn, String table, long marketProductId, Map<Integer, String> out)
+      throws SQLException {
+    String sql =
+        "SELECT slot_index,enchant_id FROM " + table
+            + " WHERE market_product_id=? ORDER BY slot_index";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, marketProductId);
       try (ResultSet rs = ps.executeQuery()) {
@@ -115,7 +130,35 @@ final class EnchantWireQueries {
         }
       }
     }
-    return Map.copyOf(out);
+  }
+
+  static int bindMarketProductEnchants(
+      Connection conn, long characterId, long marketProductId, long inventoryId, long escrowedItemUid)
+      throws SQLException {
+    if (characterId <= 0L || marketProductId == 0L || (inventoryId <= 0L && escrowedItemUid <= 0L)) {
+      throw new IllegalArgumentException("Invalid market enchant binding parameters");
+    }
+    int bound = 0;
+    if (inventoryId > 0L && TradeModels.tableExists(conn, "character_item_enchants")) {
+      String sql =
+          "UPDATE character_item_enchants SET market_product_id=? "
+              + "WHERE character_id=? AND inventory_id=?";
+      try (PreparedStatement ps = conn.prepareStatement(sql)) {
+        ps.setLong(1, marketProductId);
+        ps.setLong(2, characterId);
+        ps.setLong(3, inventoryId);
+        bound += ps.executeUpdate();
+      }
+    }
+    if (escrowedItemUid > 0L && TradeModels.tableExists(conn, "economy_escrow_enchants")) {
+      String sql = "UPDATE economy_escrow_enchants SET market_product_id=? WHERE item_uid=?";
+      try (PreparedStatement ps = conn.prepareStatement(sql)) {
+        ps.setLong(1, marketProductId);
+        ps.setLong(2, escrowedItemUid);
+        bound += ps.executeUpdate();
+      }
+    }
+    return bound;
   }
 
   static List<Map<String, Object>> toWireEnchants(List<EnchantService.EnchantEntry> entries) {

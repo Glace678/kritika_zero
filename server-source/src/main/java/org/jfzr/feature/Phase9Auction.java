@@ -94,7 +94,16 @@ public final class Phase9Auction {
       int grade,
       long price,
       int stock,
-      long expires) {}
+      long expires,
+      int enhanceLevel,
+      double durability,
+      String optionChoice,
+      Map<Integer, String> enchants) {
+    Product {
+      optionChoice = optionChoice == null ? "" : optionChoice;
+      enchants = enchants == null ? Map.of() : Map.copyOf(enchants);
+    }
+  }
 
   record View(
       List<Product> rows,

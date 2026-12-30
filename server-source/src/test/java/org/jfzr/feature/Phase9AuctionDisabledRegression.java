@@ -95,9 +95,80 @@ public final class Phase9AuctionDisabledRegression {
     return reader.u32();
   }
 
+  private static int decode004FProductIds(Packet reply, java.util.List<Long> idsOut) {
+    PacketReader reader = new PacketReader(reply.body());
+    long status = reader.u32();
+    check(status == 0L, "0x004F status must be 0, got " + status);
+    reader.u32(); // TotalPage
+    reader.u16();
+    reader.u16();
+    reader.u64(); // CurrentServerDate
+    reader.u16();
+    reader.u16();
+    int count = (int) reader.u32();
+    for (int i = 0; i < count; i++) {
+      reader.u16();
+      reader.u16();
+      long id = reader.u64();
+      idsOut.add(id);
+      skipWide(reader); // seller
+      skipWide(reader); // category
+      skipWide(reader); // item
+      reader.u32();
+      reader.u32();
+      skipWide(reader); // item repeat
+      reader.u32(); // stock
+      reader.u32(); // durability f32
+      reader.u32(); // grade
+      reader.u32(); // enhance
+      skipWide(reader);
+      skipWide(reader);
+      skipWide(reader);
+      reader.u16();
+      reader.u16();
+      int enchantCount = (int) reader.u32();
+      for (int e = 0; e < enchantCount; e++) {
+        reader.u32();
+        skipWide(reader);
+      }
+      skipWide(reader);
+      reader.bytes(5);
+      reader.u16();
+      reader.u16();
+      reader.u64(); // ExpirationTime
+      reader.u64(); // price
+      reader.u16();
+      reader.u16();
+      reader.u64(); // ExpireDate
+      skipWide(reader);
+      skipWide(reader);
+      skipWide(reader);
+      reader.u16();
+      reader.u16();
+      reader.u32(); // DyePartColors count (0)
+      reader.u32();
+      reader.u16();
+      reader.u16();
+      reader.u32(); // TalismanStatus count (0)
+      reader.u16();
+      reader.u16();
+      reader.u32(); // StarEngraveInfo
+      reader.u16();
+      reader.u16();
+      reader.u32(); // Pieces count (0)
+    }
+    return count;
+  }
+
+  private static void skipWide(PacketReader reader) {
+    int units = reader.u16();
+    reader.bytes(units * 2);
+  }
+
   private static void seed(Database db) throws Exception {
     db.applySchema();
     Phase9Endgame.install(db);
+    Phase9Auction.installSchema(db);
     exec(
         db,
         "INSERT INTO account(id,login,password_hash) VALUES (1,'seller',''),(2,'buyer','')");
@@ -130,12 +201,29 @@ public final class Phase9AuctionDisabledRegression {
             + " ItemLevel INTEGER, Grade TEXT, InventoryTab TEXT DEFAULT 'MATERIAL_TAB',"
             + " MaxStackCount INTEGER DEFAULT 99, MaxPossessionLimit INTEGER DEFAULT 0,"
             + " EquipInfo_MaxDurability REAL DEFAULT 100)");
+            + "row_id INTEGER PRIMARY KEY, Id TEXT, MarketCategory TEXT, ItemLevel INTEGER,"
+            + " Grade TEXT, BindType TEXT, InventoryTab TEXT)");
     exec(
         db,
-        "INSERT INTO ItemInfo(Id,MarketCategory,ItemLevel,Grade) VALUES "
-            + "('mat_ore','Material',10,'Common'),"
-            + "('mat_gem','Material',20,'Rare'),"
-            + "('bot_herb','Material',10,'Common')");
+        "INSERT INTO ItemInfo(row_id,Id,MarketCategory,ItemLevel,Grade,BindType,InventoryTab) VALUES "
+            + "(1,'mat_ore','Material',10,'LOW','NONE','MATERIAL_TAB'),"
+            + "(2,'mat_gem','Material',20,'RARE','NONE','MATERIAL_TAB'),"
+            + "(3,'bot_herb','Material',10,'LOW','NONE','MATERIAL_TAB'),"
+            + "(4,'gear_blade','Weapon',70,'RARE','NONE','EQUIP_TAB')");
+    exec(
+        db,
+        "CREATE TABLE IF NOT EXISTS character_inventory ("
+            + "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL,"
+            + "slot_key INTEGER NOT NULL, slot_index INTEGER NOT NULL, item_serial INTEGER NOT NULL,"
+            + "item_serial_hi INTEGER DEFAULT 0, item_id TEXT NOT NULL, item_row_id INTEGER DEFAULT 0,"
+            + "grade TEXT DEFAULT 'LOW', durability REAL DEFAULT 100, stack_count INTEGER DEFAULT 1,"
+            + "equipped INTEGER DEFAULT 0, enhance_level INTEGER NOT NULL DEFAULT 0,"
+            + "option_choice TEXT, expire_time TEXT, tab INTEGER NOT NULL DEFAULT 0)");
+    exec(
+        db,
+        "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_id,"
+            + "item_row_id,grade,durability,stack_count,equipped,tab,enhance_level,option_choice) VALUES "
+            + "(1,100,0,9001,'bot_herb',3,'LOW',100.0,4,0,3,0,NULL)");
     long expires = FIXED_EPOCH_SEC + 3600L;
     exec(
         db,
@@ -145,6 +233,13 @@ public final class Phase9AuctionDisabledRegression {
             + "),(2,1,'mat_gem',3,250,"
             + expires
             + ")");
+    exec(
+        db,
+        "INSERT INTO auction_listings(seller_id,item_uid,origin_uid,item_id,item_row_id,category,"
+            + "grade,durability,item_level,stack_count,enhance_level,option_choice,tab,origin_slot,"
+            + "buyout_price,start_bid,current_bid,current_bidder_id,fee_bps,created_at,expires_at,status) VALUES "
+            + "(1,88001,88001,'gear_blade',4,'Weapon','RARE',95.0,70,1,10,'AttackPower',0,0,"
+            + "5000,0,0,0,500," + FIXED_EPOCH_SEC + "," + expires + ",'ACTIVE')");
     long epoch = FIXED_EPOCH_SEC / 1800L;
     exec(
         db,
@@ -164,21 +259,20 @@ public final class Phase9AuctionDisabledRegression {
         "0x3894 denied stat incremented");
 
     Packet p4498 =
-        wirePacket(0x4498, 0, 1, "", 0, 0, 0, 0, 0, "", 0, Map.of(), 0);
+        wirePacket(0x4498, 12, 1, "", 0, 0, 0, 0, 0, "", 0, Map.of(), 0);
     Packet r4498 = Phase9GameplayRouter.dispatch(sellerGame, p4498, null, 1, 11L);
-    check(r4498 != null && r4498.opcode() == 0x004F && statusAt(r4498, 0) == 1L,
-        "0x4498 returns 0x004F status=1 when auction disabled");
-    check(
-        scalar(db, "SELECT denied FROM p9_wire_statistics WHERE owner=1 AND op=?", 0x4498) == 1L,
-        "0x4498 denied stat incremented");
+    check(r4498 != null && r4498.opcode() == 0x004F && statusAt(r4498, 0) == 0L,
+        "0x4498 returns 0x004F status=0 with bot market only when auction disabled");
+    var disabledIds = new java.util.ArrayList<Long>();
+    decode004FProductIds(r4498, disabledIds);
+    check(disabledIds.contains(101L), "0x4498 includes positive bot market OID 101");
+    check(disabledIds.stream().allMatch(id -> id > 0L),
+        "0x4498 excludes all player listings (p9_trades and auction_listings) when auction disabled");
 
     Packet r5D37 =
-        Phase9GameplayRouter.dispatch(sellerGame, wirePacket(0x5D37, 1, 0), null, 1, 12L);
-    check(r5D37 != null && r5D37.opcode() == 0x6D87 && statusAt(r5D37, 0) == 1L,
-        "0x5D37 returns 0x6D87 status=1 when auction disabled");
-    check(
-        scalar(db, "SELECT denied FROM p9_wire_statistics WHERE owner=1 AND op=?", 0x5D37) == 1L,
-        "0x5D37 denied stat incremented");
+        Phase9GameplayRouter.dispatch(sellerGame, wirePacket(0x5D37, 3, 0), null, 1, 12L);
+    check(r5D37 != null && r5D37.opcode() == 0x6D87 && statusAt(r5D37, 0) == 0L,
+        "0x5D37 returns 0x6D87 status=0 using bot market stats when auction disabled");
 
     Packet rB1CA =
         Phase9GameplayRouter.dispatch(sellerGame, wirePacket(0xB1CA, 1L), null, 1, 13L);
@@ -187,6 +281,15 @@ public final class Phase9AuctionDisabledRegression {
     check(
         scalar(db, "SELECT denied FROM p9_wire_statistics WHERE owner=1 AND op=?", 0xB1CA) == 1L,
         "0xB1CA denied stat incremented");
+    Packet rB1caBot =
+        Phase9GameplayRouter.dispatch(sellerGame, wirePacket(0xB1CA, 101), null, 1, 13L);
+    check(rB1caBot != null && rB1caBot.opcode() == 0x2FAA && statusAt(rB1caBot, 8) == 0L,
+        "0xB1CA positive bot market OID succeeds when auction disabled");
+
+    Packet rB1caPlayer =
+        Phase9GameplayRouter.dispatch(sellerGame, wirePacket(0xB1CA, -1), null, 1, 13L);
+    check(rB1caPlayer != null && rB1caPlayer.opcode() == 0x2FAA && statusAt(rB1caPlayer, 8) == 1L,
+        "0xB1CA negative player listing OID returns status=1 when auction disabled");
   }
 
   private static void verifyDisabledTradesAndBotMarket(
@@ -269,6 +372,14 @@ public final class Phase9AuctionDisabledRegression {
     Packet r3894 = Phase9GameplayRouter.dispatch(sellerGame, wirePacket(0x3894), null, 1, 18L);
     check(r3894 != null && r3894.opcode() == 0x930F && statusAt(r3894, 0) == 0L,
         "0x3894 succeeds with status=0 after re-enabling auction");
+    Packet p4498 = wirePacket(0x4498, 12, 1, "", 0, 0, 0, 0, 0, "", 0, Map.of(), 0);
+    Packet r4498 = Phase9GameplayRouter.dispatch(sellerGame, p4498, null, 1, 19L);
+    var reenabledIds = new java.util.ArrayList<Long>();
+    decode004FProductIds(r4498, reenabledIds);
+    check(reenabledIds.stream().anyMatch(id -> id < 0L),
+        "0x4498 restores player listings after re-enabling auction");
+    check(reenabledIds.stream().anyMatch(id -> id < -AuctionMarket.FULL_LISTING_OFFSET),
+        "0x4498 restores full auction_listings after re-enabling auction");
   }
 
   public static void main(String[] args) throws Exception {

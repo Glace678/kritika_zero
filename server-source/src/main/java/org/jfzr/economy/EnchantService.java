@@ -364,13 +364,24 @@ public final class EnchantService {
     bindMarketProductEnchants(conn, ownerId, marketProductId, inventoryId);
   }
 
+  public static int bindMarketProductEnchants(
+      Connection conn, long characterId, long marketProductId, long inventoryId, long escrowedItemUid)
+      throws SQLException {
+    return EnchantWireQueries.bindMarketProductEnchants(
+        conn, characterId, marketProductId, inventoryId, escrowedItemUid);
+  }
+
+  public static Map<Integer, String> loadMarketEnchantIds(Connection conn, long marketProductId)
+      throws SQLException {
+    return EnchantWireQueries.queryMarketEnchantIds(conn, marketProductId);
+  }
+
   public static Map<Integer, String> loadMarketEnchantIds(long marketProductId) {
     Database current = defaultDatabase;
     if (current == null || marketProductId == 0L) {
       return Map.of();
     }
     try (Connection conn = current.open()) {
-      ensureSchema(conn);
       return EnchantWireQueries.queryMarketEnchantIds(conn, marketProductId);
     } catch (SQLException ex) {
       throw new IllegalStateException(
