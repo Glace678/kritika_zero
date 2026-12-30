@@ -172,11 +172,11 @@ public final class SalvageRecoveryVault {
   private static Map<Long, Long> boundMaterialUids(Connection connection, long owner, String key, int requested)
       throws SQLException {
     var known = new HashMap<Long, Long>();
-    String sql = """
-        SELECT id,stack_count FROM character_inventory
-        WHERE character_id=? AND item_id=? AND equipped=0 AND slot_index>=0
-        ORDER BY tab,slot_index,id
-        """;
+    String expireFilter = TradeModels.columnExists(connection, "character_inventory", "expire_time")
+        ? " AND (COALESCE(expire_time,'')='' OR julianday(expire_time)>julianday('now'))" : "";
+    String sql = "SELECT id,stack_count FROM character_inventory"
+        + " WHERE character_id=? AND item_id=? AND equipped=0 AND slot_index>=0"
+        + expireFilter + " ORDER BY tab,slot_index,id";
     int left = requested;
     try (var scan = connection.prepareStatement(sql)) {
       scan.setLong(1, owner);
