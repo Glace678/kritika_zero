@@ -104,6 +104,11 @@ final class QuestEligibilityRules {
     return eligibilityFailure(inputConnection, eligibleId, inputRule, enabled).isEmpty();
   }
 
+  static boolean eligible(Connection inputConnection, long eligibleId, QuestRulesDao.Rule inputRule,
+      boolean enabled, String cycle) throws Exception {
+    return eligibilityFailure(inputConnection, eligibleId, inputRule, enabled, cycle).isEmpty();
+  }
+
   static String roleConditionFailure(Connection db, long owner, QuestRulesDao.Rule rule,
       boolean allowAboveMaximum) throws Exception {
     var actor = role(db, owner);
@@ -135,11 +140,24 @@ final class QuestEligibilityRules {
     if (rule == null) {
       return "UNKNOWN_QUEST";
     }
+    return eligibilityFailure(
+        db, owner, rule, allowAboveMaximum, cycle(db, owner, rule, day), day);
+  }
+
+  static String eligibilityFailure(Connection db, long owner, QuestRulesDao.Rule rule,
+      boolean allowAboveMaximum, String cycle) throws Exception {
+    return eligibilityFailure(db, owner, rule, allowAboveMaximum, cycle, DailyGrants.businessDay());
+  }
+
+  private static String eligibilityFailure(Connection db, long owner, QuestRulesDao.Rule rule,
+      boolean allowAboveMaximum, String cycle, LocalDate day) throws Exception {
+    if (rule == null) {
+      return "UNKNOWN_QUEST";
+    }
     String roleFailure = roleConditionFailure(db, owner, rule, allowAboveMaximum);
     if (!roleFailure.isEmpty()) {
       return roleFailure;
     }
-    String cycle = cycle(db, owner, rule, day);
     String cycleFailure = cycleHistoryFailure(db, owner, rule, cycle, day);
     if (!cycleFailure.isEmpty()) {
       return cycleFailure;
