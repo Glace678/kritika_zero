@@ -6,19 +6,24 @@
 package org.jfzr.party;
 
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.function.BiConsumer;
 import java.util.function.BiPredicate;
+import java.util.function.Function;
 import java.util.function.LongSupplier;
 import java.util.function.Predicate;
+import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.feature.room.RoomInviteLobbyService;
 import org.jfzr.game.GameContext;
 import org.jfzr.party.PartyModels.ActionResult;
 import org.jfzr.party.PartyModels.InviteRecord;
 import org.jfzr.party.PartyModels.LootRule;
+import org.jfzr.party.PartyModels.MemberProfile;
 import org.jfzr.party.PartyModels.MemberSnapshot;
 import org.jfzr.party.PartyModels.PartySnapshot;
 import org.jfzr.party.PartyModels.Status;
@@ -30,9 +35,13 @@ import org.jfzr.protocol.PacketReader;
 import org.jfzr.session.Session;
 import org.jfzr.session.SessionManager;
 import org.jfzr.session.Stage;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /** Live 17-op PartySystem runtime bridged to RoomInviteLobbyService and PartyDungeonSync. */
 public final class PartyRuntimeService {
+  private static final Logger log = LoggerFactory.getLogger(PartyRuntimeService.class);
+
   private record EnterCompletion(PartySnapshot party, PartyDungeonSync.RunSnapshot run) {}
 
   private final PartyState state;
@@ -43,7 +52,10 @@ public final class PartyRuntimeService {
         ctx.sessions(),
         ctx.roomInvites(),
         stage -> !ctx.stageInfos().sectors(stage).isEmpty(),
-        ctx::sendPacket);
+        ctx::sendPacket,
+        null,
+        System::nanoTime,
+        createContextProfileResolver(ctx));
   }
 
   public PartyRuntimeService(
@@ -51,7 +63,16 @@ public final class PartyRuntimeService {
       RoomInviteLobbyService roomInvites,
       Predicate<String> knownStage,
       BiConsumer<Session, Packet> sink) {
-    this(sessions, roomInvites, knownStage, sink, null, System::nanoTime);
+    this(sessions, roomInvites, knownStage, sink, null, System::nanoTime, null);
+  }
+
+  public PartyRuntimeService(
+      SessionManager sessions,
+      RoomInviteLobbyService roomInvites,
+      Predicate<String> knownStage,
+      BiConsumer<Session, Packet> sink,
+      Function<Session, MemberProfile> profileResolver) {
+    this(sessions, roomInvites, knownStage, sink, null, System::nanoTime, profileResolver);
   }
 
   public PartyRuntimeService(
@@ -60,7 +81,7 @@ public final class PartyRuntimeService {
       Predicate<String> knownStage,
       BiConsumer<Session, Packet> sink,
       BiPredicate<Session, String> warpGateValidator) {
-    this(sessions, roomInvites, knownStage, sink, warpGateValidator, System::nanoTime);
+    this(sessions, roomInvites, knownStage, sink, warpGateValidator, System::nanoTime, null);
   }
 
   PartyRuntimeService(
@@ -69,7 +90,7 @@ public final class PartyRuntimeService {
       Predicate<String> knownStage,
       BiConsumer<Session, Packet> sink,
       LongSupplier clockNs) {
-    this(sessions, roomInvites, knownStage, sink, null, clockNs);
+    this(sessions, roomInvites, knownStage, sink, null, clockNs, null);
   }
 
   PartyRuntimeService(
@@ -79,19 +100,114 @@ public final class PartyRuntimeService {
       BiConsumer<Session, Packet> sink,
       BiPredicate<Session, String> warpGateValidator,
       LongSupplier clockNs) {
+    this(sessions, roomInvites, knownStage, sink, warpGateValidator, clockNs, null);
+  }
+
+  PartyRuntimeService(
+      SessionManager sessions,
+      RoomInviteLobbyService roomInvites,
+      Predicate<String> knownStage,
+      BiConsumer<Session, Packet> sink,
+      BiPredicate<Session, String> warpGateValidator,
+      LongSupplier clockNs,
+      Function<Session, MemberProfile> profileResolver) {
     this.state =
         new PartyState(
             Objects.requireNonNull(sessions),
             roomInvites == null ? new RoomInviteLobbyService() : roomInvites,
             knownStage == null ? s -> true : knownStage,
             Objects.requireNonNull(sink),
-            clockNs);
+            clockNs,
+            profileResolver);
     this.warpGateValidator =
         warpGateValidator != null
             ? warpGateValidator
             : (session, gateId) ->
                 this.state.knownStage.test(session.currentStage())
                     && PartyModels.isValidWarpGateId(gateId);
+  }
+
+  private static Function<Session, MemberProfile> createContextProfileResolver(GameContext ctx) {
+    CharacterDao characters = ctx.characters();
+    return session -> resolveContextProfile(characters, session);
+  }
+
+  private static MemberProfile resolveContextProfile(CharacterDao characters, Session session) {
+    if (session == null) {
+      return null;
+    }
+    CharacterDao.Character ch = findCharacterSafely(characters, session.characterId());
+    String name = PartyState.fallbackDisplayName(session);
+    int classType = 1;
+    int level = 1;
+    if (ch != null) {
+      if (ch.name() != null && !ch.name().isBlank()) {
+        name = ch.name();
+      }
+      if (ch.classId() > 0) {
+        classType = ch.classId();
+      }
+      if (ch.level() > 0) {
+        level = ch.level();
+      }
+    }
+    Map<String, Double> stats = session.actorStatusValues();
+    long maxHp = positiveLong(stats.get("MaxHp"), 1000L);
+    long hp = resolveCurrentVital(session.combatPlayerHp(), maxHp);
+    int maxMp = positiveInt(stats.get("MaxMp"), 500);
+    int mp = (int) resolveCurrentVital(session.combatPlayerMp(), maxMp);
+    long dps = nonNegativeLong(stats.get("VillageDps"), nonNegativeLong(stats.get("Dps"), 0L));
+    int tierAttackPower = nonNegativeInt(stats.get("TierAttackPower"), 0);
+    int overPower = nonNegativeInt(stats.get("OverPower"), 0);
+    int fatigue = nonNegativeInt(stats.get("Fatigue"), 0);
+    int benefitType = nonNegativeInt(stats.get("BenefitType"), 0);
+    boolean isOvercome = stats.getOrDefault("IsOvercome", 0.0) > 0.0;
+    return new MemberProfile(
+        name, classType, level, hp, maxHp, mp, maxMp, dps,
+        tierAttackPower, overPower, fatigue, benefitType, isOvercome);
+  }
+
+  private static CharacterDao.Character findCharacterSafely(CharacterDao characters, int charId) {
+    if (characters == null || charId <= 0) {
+      return null;
+    }
+    try {
+      return characters.findById(charId);
+    } catch (RuntimeException ex) {
+      log.warn("Failed to resolve character profile for charId={}", charId, ex);
+      return null;
+    }
+  }
+
+  private static long resolveCurrentVital(double current, long max) {
+    if (!Double.isFinite(current) || current < 0.0) {
+      return max;
+    }
+    return Math.max(0L, Math.min(max, Math.round(current)));
+  }
+
+  private static long positiveLong(Double value, long fallback) {
+    if (value == null || !Double.isFinite(value) || value <= 0.0) {
+      return fallback;
+    }
+    return Math.max(1L, Math.round(value));
+  }
+
+  private static int positiveInt(Double value, int fallback) {
+    long parsed = positiveLong(value, fallback);
+    return parsed > Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) parsed;
+  }
+
+  private static long nonNegativeLong(Double value, long fallback) {
+    if (value == null || !Double.isFinite(value) || value < 0.0) {
+      return fallback;
+    }
+    return Math.round(value);
+  }
+
+  private static int nonNegativeInt(Double value, int fallback) {
+    long parsed = nonNegativeLong(value, fallback);
+    return parsed > Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) parsed;
   }
 
   public PartyDungeonSync dungeonSync() {
@@ -128,6 +244,7 @@ public final class PartyRuntimeService {
       state.emitBlock(leader, PartyModels.OP_S2C_CREATE_PARTY_RESULT, 9, "INVALID_PARTY_INFO");
       return new ActionResult(Status.INVALID_STATE, 9, "INVALID_PARTY_INFO", null);
     }
+    MemberProfile leaderProfile = state.resolveProfile(leader);
     PartySnapshot snap;
     synchronized (state) {
       var existing = state.byMember.get(leader.characterId());
@@ -136,7 +253,7 @@ public final class PartyRuntimeService {
         return new ActionResult(Status.ALREADY_IN_PARTY, 1, "ALREADY_IN_PARTY", existing.snapshot());
       }
       int serial = state.nextPartySerial++;
-      MutableMember lm = state.memberFromSession(leader);
+      MutableMember lm = state.memberFromProfile(leader, leaderProfile);
       MutableParty p = new MutableParty(serial, title, region, stageHash, stageId,
           difficulty, maxMembers, password, autoAccept, lm);
       state.bridgeCreateRoom(p, leader.characterId());
@@ -152,8 +269,12 @@ public final class PartyRuntimeService {
   }
 
   public ActionResult invite(Session inviter, String inviteeName) {
-    Session target = null;
-    String targetName = null;
+    Session target = state.findSessionByName(inviteeName);
+    if (target == null) {
+      return new ActionResult(Status.TARGET_OFFLINE, 2, "TARGET_OFFLINE", null);
+    }
+    String targetName = state.displayName(target);
+    MemberProfile inviterProfile = state.hasProfileResolver() ? state.resolveProfile(inviter) : null;
     PartySnapshot snap = null;
     MemberSnapshot inviterSnap = null;
     LeaderReconcile reconcile = LeaderReconcile.NONE;
@@ -161,8 +282,7 @@ public final class PartyRuntimeService {
     PartyDungeonSync.RunTermination staleRun = null;
     ActionResult error = null;
     synchronized (state) {
-      target = state.findSessionByName(inviteeName);
-      if (target == null) {
+      if (!PartyState.isActiveGameSession(target)) {
         return new ActionResult(Status.TARGET_OFFLINE, 2, "TARGET_OFFLINE", null);
       }
       MutableParty p = state.byMember.get(inviter.characterId());
@@ -194,8 +314,11 @@ public final class PartyRuntimeService {
           }
         }
         if (error == null) {
-          inviterSnap = p.members.get(inviter.characterId()).snapshot();
-          targetName = PartyState.displayName(target);
+          MutableMember inviterMember = p.members.get(inviter.characterId());
+          if (inviterProfile != null) {
+            inviterMember.applyProfile(inviterProfile, inviter.currentStage());
+          }
+          inviterSnap = inviterMember.snapshot();
           state.pendingInvites.put(
               targetKey,
               new InviteRecord(p.serial, inviter.characterId(), inviterSnap.name(), targetName, nowNs));
@@ -217,6 +340,7 @@ public final class PartyRuntimeService {
 
   public ActionResult respondInvite(Session invitee, int result) {
     String key = PartyState.inviteKey(invitee);
+    MemberProfile inviteeProfile = result == 0 ? state.resolveProfile(invitee) : null;
     InviteRecord inv;
     PartySnapshot snap = null;
     MemberSnapshot added = null;
@@ -243,7 +367,7 @@ public final class PartyRuntimeService {
         }
         if (failure == null) {
           MutableParty p = state.parties.get(inv.partySerial());
-          MutableMember m = state.memberFromSession(invitee);
+          MutableMember m = state.memberFromProfile(invitee, inviteeProfile);
           p.members.put(m.charId, m);
           state.byMember.put(m.charId, p);
           state.clearPendingJoinsForChar(m.charId);
@@ -791,16 +915,94 @@ public final class PartyRuntimeService {
   }
 
   public PartySnapshot getPartyInfo(int partySerial) {
+    if (!state.hasProfileResolver()) {
+      synchronized (state) {
+        MutableParty p = state.parties.get(partySerial);
+        return p == null ? null : p.snapshot();
+      }
+    }
+    List<Session> memberSessions = collectMemberSessionsForParty(partySerial);
+    if (memberSessions == null) {
+      return null;
+    }
+    Map<Integer, MemberProfile> refreshed = resolveMemberProfiles(memberSessions);
     synchronized (state) {
       MutableParty p = state.parties.get(partySerial);
-      return p == null ? null : p.snapshot();
+      if (p == null) {
+        return null;
+      }
+      applyRefreshedProfilesLocked(p, refreshed);
+      return p.snapshot();
     }
   }
 
   public PartySnapshot getMyPartyInfo(int charId) {
+    if (!state.hasProfileResolver()) {
+      synchronized (state) {
+        MutableParty p = state.byMember.get(charId);
+        return p == null ? null : p.snapshot();
+      }
+    }
+    List<Session> memberSessions = collectMemberSessionsForChar(charId);
+    if (memberSessions == null) {
+      return null;
+    }
+    Map<Integer, MemberProfile> refreshed = resolveMemberProfiles(memberSessions);
     synchronized (state) {
       MutableParty p = state.byMember.get(charId);
-      return p == null ? null : p.snapshot();
+      if (p == null) {
+        return null;
+      }
+      applyRefreshedProfilesLocked(p, refreshed);
+      return p.snapshot();
+    }
+  }
+
+  private List<Session> collectMemberSessionsForParty(int partySerial) {
+    synchronized (state) {
+      return collectMemberSessionsLocked(state.parties.get(partySerial));
+    }
+  }
+
+  private List<Session> collectMemberSessionsForChar(int charId) {
+    synchronized (state) {
+      return collectMemberSessionsLocked(state.byMember.get(charId));
+    }
+  }
+
+  private List<Session> collectMemberSessionsLocked(MutableParty p) {
+    if (p == null) {
+      return null;
+    }
+    List<Session> list = new ArrayList<>(p.members.size());
+    for (int memberCharId : p.members.keySet()) {
+      Session s = state.findSessionByCharId(memberCharId);
+      if (s != null) {
+        list.add(s);
+      }
+    }
+    return list;
+  }
+
+  private Map<Integer, MemberProfile> resolveMemberProfiles(List<Session> memberSessions) {
+    Map<Integer, MemberProfile> map = new LinkedHashMap<>(memberSessions.size());
+    for (Session s : memberSessions) {
+      MemberProfile profile = state.resolveProfile(s);
+      if (profile != null) {
+        map.put(s.characterId(), profile);
+      }
+    }
+    return map;
+  }
+
+  private void applyRefreshedProfilesLocked(MutableParty p, Map<Integer, MemberProfile> refreshed) {
+    for (Map.Entry<Integer, MemberProfile> entry : refreshed.entrySet()) {
+      MutableMember m = p.members.get(entry.getKey());
+      if (m != null) {
+        Session s = state.findSessionByCharId(entry.getKey());
+        String village = s == null ? null : s.currentStage();
+        m.applyProfile(entry.getValue(), village);
+      }
     }
   }
 
