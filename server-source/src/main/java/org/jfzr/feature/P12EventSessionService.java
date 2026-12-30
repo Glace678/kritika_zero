@@ -237,6 +237,10 @@ public final class P12EventSessionService {
     if (handleEventGachaAndMinigames(stateDao, characterId, opcode, packet, overrides)) {
       return;
     }
+    if (P12OnTimeAndPeriodEventService.handleDefault(
+        stateDao, characterId, opcode, packet, overrides)) {
+      return;
+    }
     throw new BusinessRejectionException(
         "unregistered event opcode: 0x" + Integer.toHexString(opcode));
   }
