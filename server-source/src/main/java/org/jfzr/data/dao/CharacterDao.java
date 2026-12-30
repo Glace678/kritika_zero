@@ -54,13 +54,7 @@ public final class CharacterDao {
   }
 
   public CharacterDao.Character findByLoginAndName(String loginAndName, String inputLoginAndName) {
-    for (CharacterDao.Character currentCharacter : this.listByLogin(loginAndName)) {
-      if (currentCharacter.name().equals(inputLoginAndName)) {
-        return currentCharacter;
-      }
-    }
-
-    return null;
+    return findByName(loginAndName, inputLoginAndName);
   }
 
   public List<CharacterDao.Character> listByAccount(long listByAccountId) {
@@ -144,7 +138,8 @@ public final class CharacterDao {
         "INSERT INTO game_character(account_id,slot_index,name,class_id,level,exp,gold,dia,created_at,updated_at,"
             + columns
             + ") SELECT ?,?,?,?,?,0,0,0,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,? "
-            + "WHERE NOT EXISTS(SELECT 1 FROM game_character WHERE (account_id=? AND slot_index=?) OR (name=? AND delete_at IS NULL)) "
+            + "WHERE NOT EXISTS(SELECT 1 FROM game_character WHERE (account_id=? AND slot_index=?) "
+            + "OR (name=? AND delete_at IS NULL) OR (account_id=? AND name=?)) "
             + "RETURNING id,account_id,slot_index,name,class_id,level,exp,gold,dia,"
             + columns;
     try (PreparedStatement insert = inputConnection.prepareStatement(sql)) {
@@ -163,6 +158,8 @@ public final class CharacterDao {
       insert.setLong(22, owner);
       insert.setInt(23, slot);
       insert.setString(24, name);
+      insert.setLong(25, owner);
+      insert.setString(26, name);
       try (ResultSet rows = insert.executeQuery()) {
         return rows.next() ? read(rows) : null;
       }
@@ -211,7 +208,10 @@ public final class CharacterDao {
     try (Connection currentConnection = this.db.open();
         PreparedStatement currentStatement =
             currentConnection.prepareStatement(
-                "SELECT ch.id, ch.account_id, ch.slot_index, ch.name, ch.class_id, ch.level, ch.exp, ch.gold, ch.dia, ch.part_head, ch.part_upper, ch.part_lower, ch.part_hand, ch.part_foot, ch.part_face, ch.part_eye, ch.color_head, ch.color_upper, ch.color_lower, ch.color_hand, ch.color_foot, ch.color_face, ch.color_eye FROM game_character ch JOIN account a ON a.id = ch.account_id WHERE a.login = ? AND ch.name = ? LIMIT 1"); ) {
+                "SELECT ch.id, ch.account_id, ch.slot_index, ch.name, ch.class_id, ch.level, ch.exp, ch.gold, ch.dia, ch.part_head, ch.part_upper, ch.part_lower, ch.part_hand, ch.part_foot, ch.part_face, ch.part_eye, ch.color_head, ch.color_upper, ch.color_lower, ch.color_hand, ch.color_foot, ch.color_face, ch.color_eye "
+                    + "FROM game_character ch JOIN account a ON a.id = ch.account_id "
+                    + "WHERE a.login = ? AND ch.name = ? "
+                    + "ORDER BY (ch.delete_at IS NULL OR trim(ch.delete_at) = '') DESC, ch.slot_index ASC LIMIT 1"); ) {
       currentStatement.setString(1, inputName);
       currentStatement.setString(2, localName);
 
@@ -221,6 +221,25 @@ public final class CharacterDao {
     } catch (Exception currentFailure) {
       throw new IllegalStateException(
           "\u6309\u540d\u67e5\u89d2\u8272\u5931\u8d25: " + localName, currentFailure);
+    }
+  }
+
+  public boolean isOwnedByLogin(long characterId, String login) {
+    if (characterId <= 0 || login == null || login.isBlank()) {
+      return false;
+    }
+    String sql =
+        "SELECT 1 FROM game_character ch JOIN account a ON a.id = ch.account_id "
+            + "WHERE ch.id = ? AND a.login = ? LIMIT 1";
+    try (Connection currentConnection = this.db.open();
+        PreparedStatement query = currentConnection.prepareStatement(sql)) {
+      query.setLong(1, characterId);
+      query.setString(2, login);
+      try (ResultSet rows = query.executeQuery()) {
+        return rows.next();
+      }
+    } catch (Exception currentFailure) {
+      throw new IllegalStateException("校验角色归属失败: id=" + characterId, currentFailure);
     }
   }
 
@@ -258,6 +277,48 @@ public final class CharacterDao {
   public boolean isDeletePending(String login, String characterName) {
     LocalDateTime deadline = deletionDeadline(login, characterName);
     return deadline != null && deadline.isAfter(LocalDateTime.now());
+  }
+
+  public LocalDateTime deletionDeadlineById(long characterId) {
+    String sql = "SELECT delete_at FROM game_character WHERE id = ? LIMIT 1";
+    try (var connection = db.open(); var query = connection.prepareStatement(sql)) {
+      query.setLong(1, characterId);
+      try (var rows = query.executeQuery()) {
+        if (!rows.next()) {
+          return null;
+        }
+        String stored = rows.getString(1);
+        return stored == null || stored.isBlank() ? null : LocalDateTime.parse(stored);
+      }
+    } catch (java.sql.SQLException | java.time.format.DateTimeParseException failure) {
+      throw new IllegalStateException("查询角色删除截止时间失败: id=" + characterId, failure);
+    }
+  }
+
+  public boolean isDeleteExpiredById(long characterId) {
+    LocalDateTime deadline = deletionDeadlineById(characterId);
+    return deadline != null && !deadline.isAfter(LocalDateTime.now());
+  }
+
+  public boolean isDeletePendingById(long characterId) {
+    LocalDateTime deadline = deletionDeadlineById(characterId);
+    return deadline != null && deadline.isAfter(LocalDateTime.now());
+  }
+
+  public boolean markDeletedById(long characterId) {
+    String sql =
+        "UPDATE game_character SET delete_at = ?, updated_at = ? "
+            + "WHERE id = ? AND (delete_at IS NULL OR trim(delete_at) = '')";
+    try (Connection currentConnection = this.db.open();
+        PreparedStatement updateGameCharacter = currentConnection.prepareStatement(sql)) {
+      LocalDateTime now = LocalDateTime.now();
+      updateGameCharacter.setString(1, now.plusHours(DELETE_GRACE_HOURS).toString());
+      updateGameCharacter.setString(2, now.toString());
+      updateGameCharacter.setLong(3, characterId);
+      return updateGameCharacter.executeUpdate() > 0;
+    } catch (Exception currentFailure) {
+      throw new IllegalStateException("标记删除失败: id=" + characterId, currentFailure);
+    }
   }
 
   public boolean markDeleted(String markDeletedKey, String inputMarkDeletedKey) {
@@ -443,8 +504,27 @@ public final class CharacterDao {
     }
   }
 
-  public boolean nameExists(String nameExistsKey, String inputNameExistsKey) {
-    return nameExists(inputNameExistsKey);
+  public boolean nameExists(String login, String name) {
+    if (name == null || name.isBlank()) {
+      return false;
+    }
+    if (login == null || login.isBlank()) {
+      return nameExists(name);
+    }
+    String sql =
+        "SELECT 1 FROM game_character ch JOIN account a ON a.id = ch.account_id "
+            + "WHERE (ch.name = ? AND ch.delete_at IS NULL) OR (a.login = ? AND ch.name = ?) LIMIT 1";
+    try (Connection currentConnection = this.db.open();
+        PreparedStatement currentStatement = currentConnection.prepareStatement(sql)) {
+      currentStatement.setString(1, name);
+      currentStatement.setString(2, login);
+      currentStatement.setString(3, name);
+      try (ResultSet currentRows = currentStatement.executeQuery()) {
+        return currentRows.next();
+      }
+    } catch (Exception currentFailure) {
+      throw new IllegalStateException("按名查重角色失败: " + name, currentFailure);
+    }
   }
 
   private static boolean isUniqueConstraintViolation(java.sql.SQLException failure) {

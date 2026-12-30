@@ -79,6 +79,32 @@ public final class CharacterDeletionDeadlineRegression {
           () -> dao.deleteRemainingSeconds("acc1", "corrupted_time"),
           DateTimeParseException.class,
           "deleteRemainingSeconds malformed timestamp");
+
+      // ID-based deadline checks and ownership checks
+      require(dao.deletionDeadlineById(1L) == null, "active_null id deadline must be null");
+      require(dao.deletionDeadlineById(2L) == null, "active_blank id deadline must be null");
+      require(dao.deletionDeadlineById(999L) == null, "missing id deadline must be null");
+      require(!dao.isDeletePendingById(1L) && !dao.isDeleteExpiredById(1L), "active_null id not deleted");
+      require(!dao.isDeletePendingById(2L) && !dao.isDeleteExpiredById(2L), "active_blank id not deleted");
+      require(!dao.isDeletePendingById(999L) && !dao.isDeleteExpiredById(999L), "missing id not deleted");
+      require(dao.isDeletePendingById(3L) && !dao.isDeleteExpiredById(3L), "pending_future id must be pending");
+      require(!dao.isDeletePendingById(4L) && dao.isDeleteExpiredById(4L), "expired_past id must be expired");
+      assertThrowsIllegalState(
+          () -> dao.deletionDeadlineById(5L),
+          DateTimeParseException.class,
+          "deletionDeadlineById malformed timestamp");
+      assertThrowsIllegalState(
+          () -> dao.isDeletePendingById(5L),
+          DateTimeParseException.class,
+          "isDeletePendingById malformed timestamp");
+      assertThrowsIllegalState(
+          () -> dao.isDeleteExpiredById(5L),
+          DateTimeParseException.class,
+          "isDeleteExpiredById malformed timestamp");
+      require(dao.isOwnedByLogin(1L, "acc1"), "id=1 must be owned by acc1");
+      require(!dao.isOwnedByLogin(1L, "other_acc"), "id=1 must not be owned by other_acc");
+      require(!dao.isOwnedByLogin(999L, "acc1"), "missing id must not be owned by acc1");
+      require(!dao.isOwnedByLogin(0L, "acc1"), "non-positive id must not be owned");
     }
   }
 
@@ -101,6 +127,26 @@ public final class CharacterDeletionDeadlineRegression {
           () -> dao.purgeExpiredByLogin("acc1"),
           SQLException.class,
           "purgeExpiredByLogin missing table");
+      assertThrowsIllegalState(
+          () -> dao.deletionDeadlineById(1L),
+          SQLException.class,
+          "deletionDeadlineById missing table");
+      assertThrowsIllegalState(
+          () -> dao.isDeletePendingById(1L),
+          SQLException.class,
+          "isDeletePendingById missing table");
+      assertThrowsIllegalState(
+          () -> dao.isDeleteExpiredById(1L),
+          SQLException.class,
+          "isDeleteExpiredById missing table");
+      assertThrowsIllegalState(
+          () -> dao.markDeletedById(1L),
+          SQLException.class,
+          "markDeletedById missing table");
+      assertThrowsIllegalState(
+          () -> dao.isOwnedByLogin(1L, "acc1"),
+          SQLException.class,
+          "isOwnedByLogin missing table");
     }
   }
 
@@ -126,14 +172,21 @@ public final class CharacterDeletionDeadlineRegression {
       // markDeleted: succeeds for active, fails without mutating pending or expired
       require(dao.markDeleted("lifecycle_acc", "hero_active"), "markDeleted must succeed for active");
       require(dao.isDeletePending("lifecycle_acc", "hero_active"), "marked active must become pending");
+      require(dao.isDeletePendingById(active.id()), "marked active must become pending by id");
       require(!dao.markDeleted("lifecycle_acc", "hero_pending"), "markDeleted must reject pending");
+      require(!dao.markDeletedById(pending.id()), "markDeletedById must reject pending");
       require(future.equals(rawDeleteAt(db, pending.id())), "pending delete_at must stay unchanged");
       require(!dao.markDeleted("lifecycle_acc", "hero_expired"), "markDeleted must reject expired");
+      require(!dao.markDeletedById(expired.id()), "markDeletedById must reject expired");
       require(past.equals(rawDeleteAt(db, expired.id())), "expired delete_at must stay unchanged");
 
       // restore: succeeds for pending, fails without mutating expired or active
       require(dao.restore("lifecycle_acc", "hero_active"), "restore must succeed for pending");
       require(rawDeleteAt(db, active.id()) == null, "restored character delete_at must be NULL");
+      require(dao.markDeletedById(active.id()), "markDeletedById must succeed for restored active");
+      require(dao.isDeletePendingById(active.id()), "markDeletedById must set pending deadline");
+      require(dao.restore("lifecycle_acc", "hero_active"), "restore must succeed after markDeletedById");
+      require(rawDeleteAt(db, active.id()) == null, "re-restored character delete_at must be NULL");
       require(!dao.restore("lifecycle_acc", "hero_active"), "restore must return false for active");
       require(!dao.restore("lifecycle_acc", "hero_expired"), "restore must reject expired");
       require(past.equals(rawDeleteAt(db, expired.id())), "expired delete_at must remain unchanged after restore");

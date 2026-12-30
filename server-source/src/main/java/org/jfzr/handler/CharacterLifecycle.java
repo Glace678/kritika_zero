@@ -155,7 +155,7 @@ final class CharacterLifecycle {
       return -1;
     }
     game.ctx.characters().purgeExpiredByLogin(loginName);
-    if (game.ctx.characters().nameExists(requestedName)) {
+    if (game.ctx.characters().nameExists(loginName, requestedName)) {
       log.warn(
           "[Game]   \u521b\u5efa\u88ab\u62d2\uff1a\u89d2\u8272\u540d '{}' \u5df2\u5b58\u5728",
           requestedName);
@@ -238,7 +238,8 @@ final class CharacterLifecycle {
       replyDelete(game, clientSession, false, (CharacterDao.Character) null);
       return;
     }
-    if (game.ctx.characters().isDeleteExpired(currentAccount, leadingWString)) {
+    long characterId = currentCharacter.id();
+    if (game.ctx.characters().isDeleteExpiredById(characterId)) {
       log.warn(
           "[Game]   删除失败：角色 '{}'（账号={}）已超过删除冷静期",
           leadingWString,
@@ -246,10 +247,8 @@ final class CharacterLifecycle {
       replyDelete(game, clientSession, false, (CharacterDao.Character) null);
       return;
     }
-    boolean isDeletePending =
-        game.ctx.characters().isDeletePending(currentAccount, leadingWString);
-    boolean enabled =
-        isDeletePending || game.ctx.characters().markDeleted(currentAccount, leadingWString);
+    boolean isDeletePending = game.ctx.characters().isDeletePendingById(characterId);
+    boolean enabled = isDeletePending || game.ctx.characters().markDeletedById(characterId);
     log.info(
         "[Game] \u2714 \u89d2\u8272 '{}' {}",
         leadingWString,

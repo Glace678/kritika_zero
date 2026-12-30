@@ -20,6 +20,7 @@ import java.util.List;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.CharacterDao;
+import org.jfzr.feature.WearSync;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.CreateReplyBuilder;
 import org.jfzr.protocol.OpcodeHash;
@@ -53,8 +54,10 @@ public final class CharacterDeleteGuardsRegression {
       verifyCreateClassValidation(ctx, game);
       verifyCrossAccountActiveNameUniqueness(ctx, game);
       verifyConcurrentCrossAccountCreationRace(ctx);
+      verifySameAccountCooldownBlocksRecreate(ctx, game);
+      verifyLegacyDuplicateNameActivePriorityAndIdGuards(ctx, game);
       System.out.println(
-          "CHARACTER_DELETE_GUARDS_OK: select-pending, select-expired, delete-expired, restore-expired, create-purge, rolelist-purge, create-class-validation, cross-account-unique-name, concurrent-create-race");
+          "CHARACTER_DELETE_GUARDS_OK: select-pending, select-expired, delete-expired, restore-expired, create-purge, rolelist-purge, create-class-validation, cross-account-unique-name, concurrent-create-race, same-account-cooldown-block, legacy-duplicate-active-first");
     } finally {
       restoreProp("jfzr.db.path", prevDb);
       restoreProp("jfzr.resource.root", prevRes);
@@ -194,6 +197,22 @@ public final class CharacterDeleteGuardsRegression {
     schema.executeUpdate(
         "CREATE TABLE IF NOT EXISTS ClassInfo("
             + "row_id INTEGER PRIMARY KEY, Id TEXT, ClassType TEXT, IsCreateableClass TEXT)");
+    schema.executeUpdate(
+        "CREATE TABLE IF NOT EXISTS Skill("
+            + "Id TEXT, OwnerClassType TEXT, UsableClassTypeList TEXT, SkillType TEXT,"
+            + " SkillDetailInfo_MinLevelToLearn TEXT, SkillDetailInfo_LearnInterval TEXT,"
+            + " SkillDetailInfo_MaxLevel TEXT, SkillDetailInfo_AutoLearnSkillLevel TEXT,"
+            + " SkillDetailInfo_LimitedLevel TEXT, SkillDetailInfo_SpToLearn TEXT)");
+    schema.executeUpdate(
+        "CREATE TABLE IF NOT EXISTS promotion_default_quick_slot("
+            + "class_id TEXT, slot INTEGER, skill_id TEXT)");
+    schema.executeUpdate(
+        "CREATE TABLE IF NOT EXISTS skill_level_growth_rule("
+            + "skill_id TEXT PRIMARY KEY, enabled INTEGER NOT NULL DEFAULT 1)");
+    schema.executeUpdate(
+        "CREATE TABLE IF NOT EXISTS character_quick_slot_state(character_id INTEGER PRIMARY KEY)");
+    schema.executeUpdate(
+        "CREATE TABLE IF NOT EXISTS character_item_quick_slot(character_id INTEGER)");
     schema.executeUpdate(
         "INSERT OR IGNORE INTO ClassInfo(row_id, Id, ClassType, IsCreateableClass) VALUES "
             + "(1, 'WARRIOR', '1', 'true'),"
@@ -514,5 +533,154 @@ public final class CharacterDeleteGuardsRegression {
       rejected = true;
     }
     require(rejected, "idx_character_active_name must reject raw duplicate active insert");
+  }
+
+  private static void verifySameAccountCooldownBlocksRecreate(GameContext ctx, GameHandler game)
+      throws Exception {
+    String login = "same_acc_cooldown";
+    long accountId = ctx.accounts().findOrCreate(login, "").id();
+    CharacterDao dao = ctx.characters();
+    CharacterDao.Character hero = dao.create(login, 0, "Hero", 1, 1, null, null);
+    require(hero != null, "account must create initial Hero");
+    require(dao.markDeleted(login, "Hero"), "markDeleted must put Hero into 72h cooldown");
+    require(!dao.nameExists("Hero"), "single-arg nameExists must stay false during cooldown");
+    require(dao.nameExists(login, "Hero"), "2-arg nameExists must block same-account pending name");
+
+    EmbeddedChannel channel = new EmbeddedChannel();
+    try {
+      Session session = new Session("same-acc-cooldown-session", channel, Stage.GAME);
+      session.account(login);
+      session.accountId(accountId);
+
+      drainPackets(channel);
+      int blockedSlot = CharacterLifecycle.availableCreationSlot(game, session, login, "Hero", 1);
+      require(blockedSlot == -1, "availableCreationSlot must reject same-account pending Hero");
+      List<Packet> replies = drainPackets(channel);
+      require(
+          hasExactPayload(replies, OP_CREATE_REPLY, CreateReplyBuilder.buildNg(6)),
+          "same-account cooldown duplicate must reply OP_CREATE_REPLY with buildNg(6)");
+
+      require(
+          dao.create(accountId, 1, "Hero", 1) == null,
+          "CharacterDao.create(long) must reject same-account pending name");
+      require(
+          dao.create(login, 1, "Hero", 1, 1, null, null) == null,
+          "CharacterDao.create(login) must reject same-account pending name");
+
+      String past = LocalDateTime.now().minusHours(2).toString();
+      setDeleteAt(ctx.database(), login, "Hero", past);
+      drainPackets(channel);
+      int reclaimedSlot = CharacterLifecycle.availableCreationSlot(game, session, login, "Hero", 1);
+      require(reclaimedSlot == 0, "expired Hero must be lazily purged and reclaim slot 0, got " + reclaimedSlot);
+      require(drainPackets(channel).isEmpty(), "reclaimed creation check must not emit NG");
+      CharacterDao.Character recreated = dao.create(login, reclaimedSlot, "Hero", 1, 1, null, null);
+      require(
+          recreated != null && recreated.slot() == 0 && "Hero".equals(recreated.name()),
+          "same account must recreate Hero after cooldown expiry and purge");
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  private static void verifyLegacyDuplicateNameActivePriorityAndIdGuards(
+      GameContext ctx, GameHandler game) throws Exception {
+    verifyLegacyDuplicateCase(ctx, game, "legacy_dup_a", "LegacyHero", 0, 1);
+    verifyLegacyDuplicateCase(ctx, game, "legacy_dup_b", "HeroB", 1, 0);
+  }
+
+  private static void verifyLegacyDuplicateCase(
+      GameContext ctx,
+      GameHandler game,
+      String login,
+      String name,
+      int pendingSlot,
+      int activeSlot)
+      throws Exception {
+    long accountId = ctx.accounts().findOrCreate(login, "").id();
+    CharacterDao dao = ctx.characters();
+    String future = LocalDateTime.now().plusHours(48).toString();
+    long pendingId;
+    long activeId;
+    if (pendingSlot < activeSlot) {
+      pendingId = insertRawCharacter(ctx.database(), accountId, pendingSlot, name, future);
+      activeId = insertRawCharacter(ctx.database(), accountId, activeSlot, name, null);
+    } else {
+      activeId = insertRawCharacter(ctx.database(), accountId, activeSlot, name, null);
+      pendingId = insertRawCharacter(ctx.database(), accountId, pendingSlot, name, future);
+    }
+
+    CharacterDao.Character byLoginAndName = dao.findByLoginAndName(login, name);
+    CharacterDao.Character byName = dao.findByName(login, name);
+    require(
+        byLoginAndName != null && byLoginAndName.id() == activeId,
+        login + ": findByLoginAndName must prioritize active row");
+    require(
+        byName != null && byName.id() == activeId,
+        login + ": findByName must prioritize active row");
+
+    EmbeddedChannel channel = new EmbeddedChannel();
+    Session session = new Session("legacy-" + login, channel, Stage.GAME);
+    try {
+      session.account(login);
+      session.accountId(accountId);
+      ctx.sessions().add(session);
+      ctx.sessions().claimAccountOwnership(session);
+
+      game.onPacket(session, new Packet(OpcodeCatalog.OP_SELECT_PLAYER, wstrPacket(name)));
+      require(
+          session.characterId() == activeId,
+          login + ": onSelectPlayer must select active id=" + activeId + ", got " + session.characterId());
+      require(
+          WearSync.selected(ctx, session),
+          login + ": WearSync.selected must return true for selected active row");
+
+      drainPackets(channel);
+      game.onPacket(session, new Packet(OpcodeCatalog.OP_DELETE_PLAYER, wstrPacket(name)));
+      List<Packet> deleteReplies = drainPackets(channel);
+      require(
+          hasReplyCode(deleteReplies, OP_DELETE_REPLY, 0),
+          login + ": onDeletePlayer must reply OK (0) for active row");
+      require(
+          rawDeleteAtById(ctx.database(), activeId) != null,
+          login + ": onDeletePlayer must write delete_at on active row");
+      require(
+          future.equals(rawDeleteAtById(ctx.database(), pendingId)),
+          login + ": onDeletePlayer must not overwrite pending row delete_at");
+      require(
+          session.characterId() == -1,
+          login + ": onDeletePlayer must unbind deleted active character");
+    } finally {
+      ctx.sessions().remove(session);
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  private static long insertRawCharacter(
+      Database db, long accountId, int slot, String name, String deleteAt) throws Exception {
+    try (var conn = db.open();
+        PreparedStatement ps =
+            conn.prepareStatement(
+                "INSERT INTO game_character(account_id, slot_index, name, class_id, level, delete_at) "
+                    + "VALUES(?, ?, ?, 1, 1, ?) RETURNING id")) {
+      ps.setLong(1, accountId);
+      ps.setInt(2, slot);
+      ps.setString(3, name);
+      ps.setString(4, deleteAt);
+      try (var rs = ps.executeQuery()) {
+        require(rs.next(), "raw character insert must return id");
+        return rs.getLong(1);
+      }
+    }
+  }
+
+  private static String rawDeleteAtById(Database db, long characterId) throws Exception {
+    try (var conn = db.open();
+        PreparedStatement ps =
+            conn.prepareStatement("SELECT delete_at FROM game_character WHERE id = ?")) {
+      ps.setLong(1, characterId);
+      try (var rs = ps.executeQuery()) {
+        return rs.next() ? rs.getString(1) : null;
+      }
+    }
   }
 }

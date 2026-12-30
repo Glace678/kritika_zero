@@ -234,8 +234,9 @@ final class RoleSelection {
       GameHandler game, Session clientSession, CharacterDao.Character currentCharacter) {
     String account = clientSession.account();
     String name = currentCharacter.name();
-    boolean pending = game.ctx.characters().isDeletePending(account, name);
-    boolean expired = !pending && game.ctx.characters().isDeleteExpired(account, name);
+    long characterId = currentCharacter.id();
+    boolean pending = game.ctx.characters().isDeletePendingById(characterId);
+    boolean expired = !pending && game.ctx.characters().isDeleteExpiredById(characterId);
     if (!pending && !expired) {
       return false;
     }
