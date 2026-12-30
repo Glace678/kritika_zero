@@ -193,16 +193,12 @@ public final class P12InventoryTransformService {
     P12StockSaveBridge.StockActionResult stock =
         P12TownConvenienceService.sellInventoryItemsAtomic(
             stateDao, characterId, decoded.items(), visibleNpc, online);
-    if (stock.rejected() || (online && !stock.applied())) {
+    if (!stock.applied()) {
       overrides.put("Result", 1);
       return;
     }
-    if (stock.applied()) {
-      overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
-      overrides.put(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY, stock.syncedSlots());
-    } else if (stock.outcome() == P12StockSaveBridge.Outcome.NOT_APPLICABLE) {
-      stateDao.incrementProgressionLevel(characterId, "shop_batch_sells", "SOLD", 1);
-    }
+    overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
+    overrides.put(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY, stock.syncedSlots());
   }
 
   private static boolean isOnlineOrMissing(Session session) {
