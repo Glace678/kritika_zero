@@ -11,13 +11,17 @@ import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.data.dao.SessionValuesDao;
 import org.jfzr.feature.P12EventConfigStore;
 import org.jfzr.feature.P12EventSessionService;
+import org.jfzr.feature.P12SessionPreferenceStore;
 import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.progression.social.EventRewardLedger;
 import org.jfzr.protocol.P12BinaryWireCodec;
@@ -132,6 +136,192 @@ public final class P12SessionPrefsAndMiscEventRegression {
     check(
         P12EventSessionService.loadCustomHudOffset(freshDao, 202).length == 0,
         "legacy SAVED placeholder returns empty array safely");
+
+    // Oversized payloads (> 65_536 bytes) must be rejected without overwriting valid data.
+    byte[] oversized = new byte[P12SessionPreferenceStore.MAX_RAW_PAYLOAD_BYTES + 1];
+    Arrays.fill(oversized, (byte) 0x5A);
+    check(
+        !P12SessionPreferenceStore.saveRawPayload(
+            freshDao, 201, P12EventSessionService.OP_UPDATE_CUSTOM_HUD_OFFSET, oversized),
+        "saveRawPayload rejects oversized 0xDEDD payload");
+    P12WaveRouter.dispatch(
+        db, actor, new Packet(P12EventSessionService.OP_UPDATE_CUSTOM_HUD_OFFSET, oversized), sink::add);
+    P12WaveRouter.dispatch(
+        db, actor, new Packet(P12EventSessionService.OP_UPDATE_PLAYER_OPTION, oversized), sink::add);
+    P12WaveRouter.flushBatchEngine(db);
+    check(
+        Arrays.equals(hudPayload, P12EventSessionService.loadCustomHudOffset(freshDao, 201)),
+        "oversized 0xDEDD must preserve existing HUD payload");
+    check(
+        Arrays.equals(optPayload, P12EventSessionService.loadPlayerOption(freshDao, 201)),
+        "oversized 0x5C9F must preserve existing option payload");
+
+    // Corrupted oversized Base64 in DB must degrade safely on loadRawPayload.
+    freshDao.putPreference(
+        203, "session_pref_dedd", "b64:" + Base64.getEncoder().encodeToString(oversized));
+    check(
+        P12EventSessionService.loadCustomHudOffset(freshDao, 203).length == 0,
+        "oversized stored Base64 degrades safely to empty array");
+  }
+
+  private static void testSessionPreferencesReadbackAndAnonymitySync(Database db) throws Exception {
+    exec(db, "CREATE TABLE IF NOT EXISTS account(id INTEGER PRIMARY KEY)");
+    exec(
+        db,
+        "CREATE TABLE IF NOT EXISTS account_login_profile("
+            + "account_id INTEGER PRIMARY KEY REFERENCES account(id), "
+            + "is_anonymity INTEGER NOT NULL DEFAULT 0)");
+    Session actor = makeSession(201, "PrefHero");
+    exec(db, "INSERT OR IGNORE INTO account(id) VALUES(" + actor.accountId() + ")");
+    exec(
+        db,
+        "INSERT OR IGNORE INTO account_login_profile(account_id, is_anonymity) VALUES("
+            + actor.accountId()
+            + ", 0)");
+
+    P12WaveStateDao freshDao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+    SessionValuesDao sessionDao = new SessionValuesDao(db);
+    List<Packet> sink = new ArrayList<>();
+
+    // 0xC85B CustomCutMenu: default empty, valid round-trip, empty/malformed/oversized non-overwrite.
+    check(
+        P12EventSessionService.loadCustomCutMenu(freshDao, 209).isEmpty(),
+        "unconfigured custom_cut_menu defaults to empty string");
+    String validMenu = "Slot1=SkillA;Slot2=SkillB";
+    check(
+        P12WaveRouter.dispatch(
+            db,
+            actor,
+            new Packet(
+                P12EventSessionService.OP_UPDATE_CUSTOM_CUT_MENU, RoleListBuilder.wstr(validMenu)),
+            sink::add),
+        "0xC85B valid menu dispatched");
+    P12WaveRouter.flushBatchEngine(db);
+    check(
+        validMenu.equals(P12EventSessionService.loadCustomCutMenu(freshDao, 201)),
+        "0xC85B valid menu read back losslessly");
+
+    byte[] oversizedMenu =
+        RoleListBuilder.wstr("X".repeat(P12EventSessionService.MAX_CUSTOM_CUT_MENU_CHARS + 1));
+    byte[][] badMenuPackets =
+        new byte[][] {
+          new byte[0],
+          new byte[] {0x01, 0x02},
+          new byte[] {0x20, 0x00, 0x41, 0x00},
+          RoleListBuilder.wstr(""),
+          oversizedMenu
+        };
+    for (byte[] badMenu : badMenuPackets) {
+      P12WaveRouter.dispatch(
+          db,
+          actor,
+          new Packet(P12EventSessionService.OP_UPDATE_CUSTOM_CUT_MENU, badMenu),
+          sink::add);
+    }
+    P12WaveRouter.flushBatchEngine(db);
+    check(
+        validMenu.equals(P12EventSessionService.loadCustomCutMenu(freshDao, 201)),
+        "0xC85B empty/short/malformed/oversized packets must preserve existing menu");
+
+    // 0x4D1E AllowDisplayPlayerInfo: default true, false/true round-trip, short packet ignored.
+    check(
+        P12EventSessionService.loadAllowDisplayPlayerInfo(freshDao, 209),
+        "unconfigured allow_display_info defaults to true");
+    byte[] disallowBody = new byte[9];
+    disallowBody[8] = 0;
+    P12WaveRouter.dispatch(
+        db, actor, new Packet(P12EventSessionService.OP_SET_ALLOW_DISPLAY_INFO, disallowBody), sink::add);
+    P12WaveRouter.flushBatchEngine(db);
+    check(
+        !P12EventSessionService.loadAllowDisplayPlayerInfo(freshDao, 201),
+        "0x4D1E false persisted and read back");
+
+    byte[] shortAllowBody = new byte[] {1, 1, 1, 1, 1, 1, 1, 1};
+    P12WaveRouter.dispatch(
+        db, actor, new Packet(P12EventSessionService.OP_SET_ALLOW_DISPLAY_INFO, shortAllowBody), sink::add);
+    P12WaveRouter.flushBatchEngine(db);
+    check(
+        !P12EventSessionService.loadAllowDisplayPlayerInfo(freshDao, 201),
+        "short 0x4D1E packet must not overwrite existing allow_display_info");
+
+    byte[] allowBody = new byte[9];
+    allowBody[8] = 1;
+    P12WaveRouter.dispatch(
+        db, actor, new Packet(P12EventSessionService.OP_SET_ALLOW_DISPLAY_INFO, allowBody), sink::add);
+    P12WaveRouter.flushBatchEngine(db);
+    check(
+        P12EventSessionService.loadAllowDisplayPlayerInfo(freshDao, 201),
+        "0x4D1E true persisted and read back");
+
+    // 0x7637 AnonymityState: syncs account_login_profile.is_anonymity + role preference.
+    check(
+        !P12EventSessionService.loadAnonymityState(sessionDao, freshDao, actor.accountId(), 201),
+        "initial anonymity state is false");
+    P12WaveRouter.dispatch(
+        db, actor, new Packet(P12EventSessionService.OP_SET_ANONYMITY_STATE, new byte[] {1}), sink::add);
+    P12WaveRouter.flushBatchEngine(db);
+    check(
+        queryLong(
+                db,
+                "SELECT is_anonymity FROM account_login_profile WHERE account_id="
+                    + actor.accountId())
+            == 1L,
+        "0x7637 true synced to account_login_profile.is_anonymity=1");
+    check(
+        Optional.of(true).equals(sessionDao.readAnonymityState(actor.accountId())),
+        "SessionValuesDao.readAnonymityState returns true");
+    check(
+        P12EventSessionService.loadAnonymityState(sessionDao, freshDao, actor.accountId(), 201),
+        "loadAnonymityState returns true after relogin");
+    check(
+        "true".equals(freshDao.getPreference(201, "anonymity_state", "")),
+        "0x7637 true also persisted in role preferences");
+
+    // Empty 0x7637 must preserve existing anonymity state.
+    P12WaveRouter.dispatch(
+        db, actor, new Packet(P12EventSessionService.OP_SET_ANONYMITY_STATE, new byte[0]), sink::add);
+    P12WaveRouter.flushBatchEngine(db);
+    check(
+        P12EventSessionService.loadAnonymityState(sessionDao, freshDao, actor.accountId(), 201),
+        "empty 0x7637 preserves anonymity state");
+
+    // Toggle back to false and verify sync.
+    P12WaveRouter.dispatch(
+        db, actor, new Packet(P12EventSessionService.OP_SET_ANONYMITY_STATE, new byte[] {0}), sink::add);
+    P12WaveRouter.flushBatchEngine(db);
+    check(
+        queryLong(
+                db,
+                "SELECT is_anonymity FROM account_login_profile WHERE account_id="
+                    + actor.accountId())
+            == 0L,
+        "0x7637 false synced to account_login_profile.is_anonymity=0");
+    check(
+        Optional.of(false).equals(sessionDao.readAnonymityState(actor.accountId())),
+        "SessionValuesDao.readAnonymityState returns false");
+    check(
+        !P12EventSessionService.loadAnonymityState(sessionDao, freshDao, actor.accountId(), 201),
+        "loadAnonymityState returns false after toggle");
+  }
+
+  private static void testAnonymityMinimalDbFallback(Database minDb) throws Exception {
+    Session actor = makeSession(301, "MinimalHero");
+    P12WaveStateDao dao = new P12WaveStateDao(minDb, P12WaveRouter.batchEngineFor(minDb));
+    SessionValuesDao sessionDao = new SessionValuesDao(minDb);
+    List<Packet> sink = new ArrayList<>();
+
+    check(
+        !sessionDao.updateAnonymityState(actor.accountId(), true),
+        "minimal DB without account_login_profile degrades updateAnonymityState to false");
+    check(
+        sessionDao.readAnonymityState(actor.accountId()).isEmpty(),
+        "minimal DB without account_login_profile degrades readAnonymityState to empty");
+    P12WaveRouter.dispatch(
+        minDb, actor, new Packet(P12EventSessionService.OP_SET_ANONYMITY_STATE, new byte[] {1}), sink::add);
+    P12WaveRouter.flushBatchEngine(minDb);
+    check(
+        P12EventSessionService.loadAnonymityState(sessionDao, dao, actor.accountId(), 301),
+        "minimal DB loadAnonymityState falls back to role preference");
   }
 
   private static void testFatigueEventWindow(Database db) throws Exception {
@@ -367,6 +557,7 @@ public final class P12SessionPrefsAndMiscEventRegression {
         Database minDb = new Database(minDbPath.toString())) {
       try {
         testSessionPreferenceRawPayloads(fullDb);
+        testSessionPreferencesReadbackAndAnonymitySync(fullDb);
         testFatigueEventWindow(fullDb);
         testEventRewardsFullDb(fullDb);
         P12WaveRouter.flushBatchEngine(fullDb);
@@ -375,6 +566,7 @@ public final class P12SessionPrefsAndMiscEventRegression {
             "fullDb batchEngine errors()==0");
 
         testEventRewardsMinimalDbDegradation(minDb);
+        testAnonymityMinimalDbFallback(minDb);
         P12WaveRouter.flushBatchEngine(minDb);
         check(
             P12WaveRouter.batchEngineFor(minDb).errors() == 0L,

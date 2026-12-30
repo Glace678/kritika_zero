@@ -17,6 +17,7 @@ import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
 import java.util.EnumSet;
 import java.util.Locale;
+import java.util.Optional;
 import org.jfzr.data.Database;
 import org.jfzr.feature.DailyGrants;
 import org.jfzr.feature.WriteTxn;
@@ -191,6 +192,57 @@ public final class SessionValuesDao {
       updateAccountProtocolOption.setLong(2, ensureSecurityOptionId);
       updateAccountProtocolOption.executeUpdate();
     }
+  }
+
+  public boolean updateAnonymityState(long accountId, boolean anonymous) {
+    if (accountId <= 0) {
+      return false;
+    }
+    try (var connection = db.open();
+        var write = WriteTxn.withFiveSecondWait(connection);
+        var update =
+            connection.prepareStatement(
+                "UPDATE account_login_profile SET is_anonymity=? WHERE account_id=?")) {
+      update.setInt(1, anonymous ? 1 : 0);
+      update.setLong(2, accountId);
+      boolean updated = update.executeUpdate() == 1;
+      write.commit();
+      return updated;
+    } catch (SQLException failure) {
+      if (isMissingSchema(failure)) {
+        return false;
+      }
+      throw new IllegalStateException("Update anonymity state failed", failure);
+    }
+  }
+
+  public Optional<Boolean> readAnonymityState(long accountId) {
+    if (accountId <= 0) {
+      return Optional.empty();
+    }
+    try (var connection = db.open();
+        var query =
+            connection.prepareStatement(
+                "SELECT is_anonymity FROM account_login_profile WHERE account_id=?")) {
+      query.setLong(1, accountId);
+      try (var rows = query.executeQuery()) {
+        return rows.next() ? Optional.of(rows.getInt(1) != 0) : Optional.empty();
+      }
+    } catch (SQLException failure) {
+      if (isMissingSchema(failure)) {
+        return Optional.empty();
+      }
+      throw new IllegalStateException("Read anonymity state failed", failure);
+    }
+  }
+
+  private static boolean isMissingSchema(SQLException failure) {
+    String msg = failure.getMessage();
+    if (msg == null) {
+      return false;
+    }
+    String lower = msg.toLowerCase(Locale.ROOT);
+    return lower.contains("no such table") || lower.contains("no such column");
   }
 
   public int dyePoints(long account) {
