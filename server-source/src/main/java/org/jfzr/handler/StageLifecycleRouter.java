@@ -79,7 +79,7 @@ final class StageLifecycleRouter {
     index.game("stage.destroy", CombatActionRouter::onDestroyActors, OP_STAGE_DESTROY);
     index.game(
         "stage.loaded", StageLoadRouter::onStageLoaded, OP_STAGE_LOAD_REPORT, OP_ACTORS_LOADED);
-    index.game("stage.return", TownServiceRouter::onReturnVillage, OP_RETURN_VILLAGE);
+    index.game("stage.return", StageLifecycleRouter::onReturnVillage, OP_RETURN_VILLAGE);
     index.game("stage.restart", StageLifecycleRouter::onStageEnterMid, OP_STAGE_ENTER_MID);
     index.game("stage.sector", StageSectorRouter::onChangeSector, OP_STAGE_SECTOR);
     index.game("stage.load", StageLoadRouter::onStageLoadRequest, OP_STAGE_LOAD_REQUEST);
@@ -142,6 +142,18 @@ final class StageLifecycleRouter {
         });
   }
 
+  static void onReturnVillage(GameHandler game, Session clientSession, Packet packet) {
+    boolean leavingDungeon =
+        !clientSession.villageEntry() || clientSession.dungeonRunId() != null;
+    TownServiceRouter.onReturnVillage(game, clientSession, packet);
+    if (leavingDungeon
+        && clientSession.villageEntry()
+        && clientSession.dungeonRunId() == null) {
+      clientSession.combatPlayerHp(-1.0);
+      clientSession.combatHits(0);
+    }
+  }
+
   private static void resetRunState(Session clientSession) {
     clientSession.stageRoom().transfers().resetRun(clientSession);
     clientSession.leaveStageRoom();
@@ -155,6 +167,8 @@ final class StageLifecycleRouter {
       clientSession.dungeonRunStartedAtMillis(0L);
       RUN_START_NANOS.remove(clientSession);
     }
+    clientSession.combatPlayerHp(-1.0);
+    clientSession.combatHits(0);
     clientSession.sectorResetStage(clientSession.currentStage());
     clientSession.stageRoom().combat().resetSectorClear();
     log.info("[Game]   ★进入关卡 {} ⇒ 已重置清场/怪物 Serial 状态（段下发前）", clientSession.currentStage());
