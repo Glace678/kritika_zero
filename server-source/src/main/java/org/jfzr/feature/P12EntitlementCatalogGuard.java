@@ -25,7 +25,8 @@ import org.jfzr.economy.TradeModels;
 import org.jfzr.feature.P12EntitlementTransactions.EntitlementOffer;
 
 final class P12EntitlementCatalogGuard {
-  private static final int DEFAULT_INTRUSION_RENEW_LIMIT = 10;
+  private static final long INTRUSION_RENEW_OID_BASE = 104100800L;
+  private static final int INTRUSION_RENEW_MAX_INDEX = 10;
 
   private P12EntitlementCatalogGuard() {}
 
@@ -66,6 +67,82 @@ final class P12EntitlementCatalogGuard {
         return parseAndFilterOffer(rows, opcode, cols);
       }
     }
+  }
+
+  static CatalogOffer lookupIntrusionRenewOffer(Connection connection, int nextRenewalIndex)
+      throws SQLException {
+    if (nextRenewalIndex < 1 || nextRenewalIndex > INTRUSION_RENEW_MAX_INDEX) {
+      return null;
+    }
+    if (!TradeModels.tableExists(connection, "direct_purchase_product")) {
+      return lookupEntitlementOffer(connection, OP_CASHSHOP_RENEW_INTRUSION, 0L);
+    }
+    long oidProduct = INTRUSION_RENEW_OID_BASE + nextRenewalIndex;
+    Set<String> cols = loadColumns(connection, "direct_purchase_product");
+    String sql = buildDirectPurchaseIntrusionQuery(cols);
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      stmt.setLong(1, oidProduct);
+      try (ResultSet rows = stmt.executeQuery()) {
+        if (!rows.next()) {
+          return null;
+        }
+        return parseDirectPurchaseIntrusionOffer(rows, oidProduct, nextRenewalIndex);
+      }
+    }
+  }
+
+  private static String buildDirectPurchaseIntrusionQuery(Set<String> cols) {
+    String enabledClause = cols.contains("enabled") ? " AND COALESCE(enabled, 1) = 1" : "";
+    return "SELECT "
+        + colOrDefault(cols, "product_id", "''") + ", "
+        + colOrDefault(cols, "price", "-1") + ", "
+        + colOrDefault(cols, "discount_price", "0") + ", "
+        + colOrDefault(cols, "is_cash_usable", "0") + ", "
+        + colOrDefault(cols, "usable_class", "0") + ", "
+        + colOrDefault(cols, "is_buyable_vip", "0") + ", "
+        + colOrDefault(cols, "limit_week", "''") + ", "
+        + colOrDefault(cols, "limit_time", "''") + ", "
+        + colOrDefault(cols, "account_max_quantity", "0") + ", "
+        + colOrDefault(cols, "purchase_interval", "0")
+        + " FROM direct_purchase_product WHERE oid_product = ?" + enabledClause + " LIMIT 1";
+  }
+
+  private static CatalogOffer parseDirectPurchaseIntrusionOffer(
+      ResultSet rows, long oidProduct, int nextRenewalIndex) throws SQLException {
+    String rawProductId = rows.getString(1);
+    long basePrice = rows.getLong(2);
+    long discount = rows.getLong(3);
+    boolean cashUsable = rows.getInt(4) == 1;
+    if (!cashUsable || basePrice < 0L || discount < 0L) {
+      return null;
+    }
+    long effective = discount > 0L && discount <= basePrice ? discount : basePrice;
+    if (nextRenewalIndex == 1) {
+      if (effective == 0L && basePrice != 0L) {
+        return null;
+      }
+    } else if (effective <= 0L) {
+      return null;
+    }
+    String productId =
+        rawProductId == null || rawProductId.isBlank() || "#direct#".equals(rawProductId)
+            ? "direct_" + oidProduct
+            : rawProductId;
+    EntitlementOffer base = new EntitlementOffer(productId, effective, true);
+    return new CatalogOffer(
+        base,
+        "DIRECT_PURCHASE",
+        rows.getInt(5),
+        rows.getInt(6),
+        "",
+        "",
+        rows.getString(7),
+        rows.getString(8),
+        0,
+        rows.getInt(9),
+        rows.getInt(10),
+        false,
+        false);
   }
 
   static BuyerIdentity resolveBuyer(Connection connection, int characterId) throws SQLException {
@@ -225,10 +302,7 @@ final class P12EntitlementCatalogGuard {
       String entitlementKey,
       CatalogOffer offer)
       throws SQLException {
-    int charLimit = offer.purchaseLimit();
-    if (charLimit <= 0 && opcode == OP_CASHSHOP_RENEW_INTRUSION) {
-      charLimit = DEFAULT_INTRUSION_RENEW_LIMIT;
-    }
+    int charLimit = opcode == OP_CASHSHOP_RENEW_INTRUSION ? 0 : offer.purchaseLimit();
     boolean hasLog = TradeModels.tableExists(connection, "cash_purchase_log");
     if (charLimit > 0) {
       int bought =

@@ -47,6 +47,8 @@ final class P12CashShop {
       new P12EntitlementTransactions.QuotaRule("period_package", 0, true);
   private static final P12EntitlementTransactions.QuotaRule VIP_BOOST_QUOTA =
       new P12EntitlementTransactions.QuotaRule("vip_boost", 0, false);
+  private static final P12EntitlementTransactions.QuotaRule INTRUSION_RENEW_QUOTA =
+      new P12EntitlementTransactions.QuotaRule("intrusion_shop_renew", 10, false);
 
   static P12EntitlementTransactions.QuotaRule quotaRuleForOpcode(int opcode) {
     return switch (opcode) {
@@ -58,6 +60,7 @@ final class P12CashShop {
       case OP_CASHSHOP_EXPAND_SOUL -> SOUL_SLOT_QUOTA;
       case OP_CASHSHOP_PERIOD_PKG -> PERIOD_PKG_QUOTA;
       case OP_CASHSHOP_VIP_BOOST -> VIP_BOOST_QUOTA;
+      case OP_CASHSHOP_RENEW_INTRUSION -> INTRUSION_RENEW_QUOTA;
       default -> null;
     };
   }
@@ -93,19 +96,13 @@ final class P12CashShop {
     }
     if (opcode == OP_CASHSHOP_RENEW_INTRUSION) {
       P12EntitlementTransactions.EntitlementPurchase purchased =
-          P12EntitlementTransactions.purchaseEntitlementAtomic(
-              stateDao,
-              characterId,
-              OP_CASHSHOP_RENEW_INTRUSION,
-              0L,
-              "entitlement_2184",
-              0L,
-              "intrusion_shop_renew",
-              1);
+          P12EntitlementTransactions.renewIntrusionShopAtomic(
+              stateDao, characterId, INTRUSION_RENEW_QUOTA);
       if (purchased == null) {
         overrides.put("Result", 1);
         return;
       }
+      overrides.put("Result", 0);
       overrides.put("RenewalCount", purchased.progressedValue());
       return;
     }

@@ -10,8 +10,10 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.feature.P12EconomyService;
@@ -286,6 +288,180 @@ public final class LoopG11CashShopClosureRegression {
         "rejected VIP boost leaves entitlement expires_at untouched");
   }
 
+  private static List<String> queryShelfSnapshot(Database db, int characterId) throws Exception {
+    List<String> rowsOut = new ArrayList<>();
+    String sql =
+        "SELECT slot_index, renewal_round, oid_product, product_id, price_point"
+            + " FROM p12_intrusion_shop_shelf WHERE character_id=? ORDER BY slot_index";
+    try (Connection conn = db.open(); PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          rowsOut.add(
+              rs.getInt(1) + ":" + rs.getInt(2) + ":" + rs.getLong(3) + ":"
+                  + rs.getString(4) + ":" + rs.getInt(5));
+        }
+      }
+    }
+    return rowsOut;
+  }
+
+  private static Set<String> queryShelfProductIds(Database db, int characterId) throws Exception {
+    Set<String> ids = new HashSet<>();
+    String sql = "SELECT product_id FROM p12_intrusion_shop_shelf WHERE character_id=?";
+    try (Connection conn = db.open(); PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          ids.add(rs.getString(1));
+        }
+      }
+    }
+    return ids;
+  }
+
+  private static void seedIntrusionOfficialCatalog(Database db) throws Exception {
+    exec(db, "CREATE TABLE account(id INTEGER PRIMARY KEY, login TEXT UNIQUE,"
+        + " cash_point INTEGER NOT NULL DEFAULT 0, banned INTEGER NOT NULL DEFAULT 0)");
+    exec(db, "CREATE TABLE game_character(id INTEGER PRIMARY KEY, account_id INTEGER,"
+        + " name TEXT, class_id INTEGER NOT NULL DEFAULT 1, gold INTEGER NOT NULL DEFAULT 0,"
+        + " dia INTEGER NOT NULL DEFAULT 0, delete_at TEXT, updated_at TEXT)");
+    exec(db, "CREATE TABLE cash_product(product_id TEXT PRIMARY KEY, oid_product INTEGER,"
+        + " category TEXT DEFAULT '', price_point INTEGER, discount_price INTEGER DEFAULT 0,"
+        + " on_shelf INTEGER, is_cash_usable INTEGER, is_gold_usable INTEGER DEFAULT 0)");
+    exec(db, "CREATE TABLE direct_purchase_product(oid_product INTEGER PRIMARY KEY,"
+        + " product_id TEXT NOT NULL, product_name TEXT NOT NULL, usable_class INTEGER NOT NULL DEFAULT 0,"
+        + " price INTEGER NOT NULL, discount_price INTEGER NOT NULL, is_cash_usable INTEGER NOT NULL DEFAULT 1,"
+        + " account_max_quantity INTEGER NOT NULL DEFAULT 0, purchase_interval INTEGER NOT NULL DEFAULT 0,"
+        + " limit_week TEXT NOT NULL DEFAULT '', limit_time TEXT NOT NULL DEFAULT '',"
+        + " is_buyable_vip INTEGER NOT NULL DEFAULT 0, enabled INTEGER NOT NULL DEFAULT 1)");
+    exec(db, "CREATE TABLE cash_purchase_log(id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        + " account_id INTEGER, character_id INTEGER, product_id TEXT,"
+        + " price_point INTEGER, cash_point_after INTEGER, result TEXT)");
+    exec(db, "INSERT INTO account VALUES(1,'Rich',10000,0),(2,'Poor',50,0)");
+    exec(db, "INSERT INTO game_character VALUES"
+        + "(201,1,'Rich',1,5000,0,NULL,'now'),(202,2,'Poor',1,5000,0,NULL,'now')");
+    int[] tierPrices = {0, 100, 200, 200, 300, 300, 400, 400, 500, 500};
+    for (int i = 0; i < tierPrices.length; i++) {
+      long oid = 104100801L + i;
+      int price = tierPrices[i];
+      exec(db, "INSERT INTO direct_purchase_product(oid_product,product_id,product_name,price,"
+          + "discount_price,is_cash_usable,enabled) VALUES("
+          + oid + ",'#direct#','刷新列表（第" + (i + 1) + "次）'," + price + "," + price + ",1,1)");
+    }
+    for (int i = 1; i <= 10; i++) {
+      exec(db, "INSERT INTO cash_product(product_id,oid_product,category,price_point,on_shelf,is_cash_usable)"
+          + " VALUES('shop_item_" + i + "'," + (200000 + i) + ",'GENERAL'," + (100 * i) + ",1,1)");
+    }
+    exec(db, "INSERT INTO cash_product(product_id,oid_product,category,price_point,on_shelf,is_cash_usable)"
+        + " VALUES('off_shelf_item',299991,'GENERAL',500,0,1),('free_item',299992,'GENERAL',0,1,1)");
+  }
+
+  private static void verifyIntrusionShopTieredPricingQuotaAndShelf(Path dir) throws Exception {
+    Path intrusionDbPath = dir.resolve("intrusion_official.db");
+    Database db = new Database(intrusionDbPath.toString());
+    try {
+      seedIntrusionOfficialCatalog(db);
+      Session rich = makeSession(201, 1L, "Rich");
+      Session poor = makeSession(202, 2L, "Poor");
+      int[] expectedPrices = {0, 100, 200, 200, 300, 300, 400, 400, 500, 500};
+      long expectedCash = 10000L;
+      Set<String> prevProducts = Set.of();
+
+      for (int round = 1; round <= 10; round++) {
+        Map<String, Object> reply =
+            dispatch(db, rich, P12EconomyService.OP_CASHSHOP_RENEW_INTRUSION, new byte[0]);
+        check(((Number) reply.get("Result")).intValue() == 0, "0x2184 round #" + round + " succeeds");
+        check(((Number) reply.get("RenewalCount")).intValue() == round,
+            "0x2184 round #" + round + " returns RenewalCount=" + round);
+        expectedCash -= expectedPrices[round - 1];
+        check(queryLong(db, "SELECT cash_point FROM account WHERE id=1") == expectedCash,
+            "0x2184 round #" + round + " deducted " + expectedPrices[round - 1] + " cash");
+        check(queryLong(db, "SELECT COUNT(*) FROM p12_intrusion_shop_shelf"
+                + " WHERE character_id=201 AND renewal_round=" + round) == 6L,
+            "0x2184 round #" + round + " persisted 6 shelf items");
+        Set<String> curProducts = queryShelfProductIds(db, 201);
+        check(curProducts.size() == 6 && !curProducts.contains("off_shelf_item")
+                && !curProducts.contains("free_item"),
+            "0x2184 round #" + round + " shelf contains 6 unique on-shelf paid products");
+        if (!prevProducts.isEmpty()) {
+          check(!curProducts.equals(prevProducts),
+              "0x2184 round #" + round + " shelf differs from previous round");
+        }
+        prevProducts = curProducts;
+      }
+
+      check(expectedCash == 10000L - 2900L, "rounds 1..10 total cash deduction equals 2900");
+      check(queryLong(db, "SELECT used_count FROM p12_cashshop_quota"
+              + " WHERE character_id=201 AND quota_key='intrusion_shop_renew'") == 10L,
+          "p12_cashshop_quota used_count == 10 after 10 rounds");
+
+      // 11th renewal in same cycle must fail-closed without mutating balance, quota, or shelf
+      List<String> shelfAtCap = queryShelfSnapshot(db, 201);
+      Map<String, Object> eleventh =
+          dispatch(db, rich, P12EconomyService.OP_CASHSHOP_RENEW_INTRUSION, new byte[0]);
+      check(((Number) eleventh.get("Result")).intValue() == 1, "11th 0x2184 rejected at daily cap");
+      check(queryLong(db, "SELECT cash_point FROM account WHERE id=1") == expectedCash,
+          "11th rejected 0x2184 leaves cash unchanged");
+      check(queryLong(db, "SELECT used_count FROM p12_cashshop_quota"
+              + " WHERE character_id=201 AND quota_key='intrusion_shop_renew'") == 10L,
+          "11th rejected 0x2184 leaves used_count at 10");
+      check(queryShelfSnapshot(db, 201).equals(shelfAtCap),
+          "11th rejected 0x2184 leaves persisted shelf untouched");
+
+      // Cross-day reset: move expires_at into the past -> resets to free 1st renewal
+      exec(db, "UPDATE p12_cashshop_quota SET expires_at=" + (System.currentTimeMillis() - 60_000L)
+          + " WHERE character_id=201 AND quota_key='intrusion_shop_renew'");
+      Map<String, Object> resetReply =
+          dispatch(db, rich, P12EconomyService.OP_CASHSHOP_RENEW_INTRUSION, new byte[0]);
+      check(((Number) resetReply.get("Result")).intValue() == 0,
+          "0x2184 succeeds after daily quota expiry");
+      check(((Number) resetReply.get("RenewalCount")).intValue() == 1,
+          "0x2184 resets RenewalCount to 1 after daily expiry");
+      check(queryLong(db, "SELECT cash_point FROM account WHERE id=1") == expectedCash,
+          "0x2184 post-reset 1st renewal is free (0 cash deducted)");
+      check(queryLong(db, "SELECT used_count FROM p12_cashshop_quota"
+              + " WHERE character_id=201 AND quota_key='intrusion_shop_renew'") == 1L,
+          "0x2184 post-reset quota used_count reset to 1");
+      check(queryLong(db, "SELECT COUNT(*) FROM p12_intrusion_shop_shelf"
+              + " WHERE character_id=201 AND renewal_round=1") == 6L,
+          "0x2184 post-reset shelf updated to renewal_round=1");
+
+      // Insufficient balance on 2nd renewal (balance=50 < 100) must roll back cleanly
+      Map<String, Object> poorFirst =
+          dispatch(db, poor, P12EconomyService.OP_CASHSHOP_RENEW_INTRUSION, new byte[0]);
+      check(((Number) poorFirst.get("Result")).intValue() == 0
+              && ((Number) poorFirst.get("RenewalCount")).intValue() == 1,
+          "poor player 1st free 0x2184 succeeds");
+      List<String> poorShelfRound1 = queryShelfSnapshot(db, 202);
+      Map<String, Object> poorSecond =
+          dispatch(db, poor, P12EconomyService.OP_CASHSHOP_RENEW_INTRUSION, new byte[0]);
+      check(((Number) poorSecond.get("Result")).intValue() == 1,
+          "poor player 2nd 0x2184 rejected when cash_point < 100");
+      check(queryLong(db, "SELECT cash_point FROM account WHERE id=2") == 50L,
+          "poor player cash_point unchanged after 2nd 0x2184 rejection");
+      check(queryLong(db, "SELECT used_count FROM p12_cashshop_quota"
+              + " WHERE character_id=202 AND quota_key='intrusion_shop_renew'") == 1L,
+          "poor player quota used_count stays 1 after 2nd 0x2184 rejection");
+      check(queryShelfSnapshot(db, 202).equals(poorShelfRound1),
+          "poor player round-1 shelf untouched after 2nd 0x2184 rejection");
+
+      // Missing official tier row when direct_purchase_product exists -> fail-closed
+      exec(db, "DELETE FROM direct_purchase_product WHERE oid_product=104100802");
+      Map<String, Object> missingTier =
+          dispatch(db, rich, P12EconomyService.OP_CASHSHOP_RENEW_INTRUSION, new byte[0]);
+      check(((Number) missingTier.get("Result")).intValue() == 1,
+          "0x2184 rejects fail-closed when official direct_purchase_product tier is missing");
+    } finally {
+      P12WaveRouter.shutdownBatchEngine(db);
+      P12EconomyService.clearArbitrageCache(db);
+      db.close();
+      Files.deleteIfExists(intrusionDbPath);
+      Files.deleteIfExists(Path.of(intrusionDbPath + "-wal"));
+      Files.deleteIfExists(Path.of(intrusionDbPath + "-shm"));
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path dir = Files.createTempDirectory("jfzr-g11-cashshop-closure-");
     Path dbPath = dir.resolve("closure.db");
@@ -296,6 +472,7 @@ public final class LoopG11CashShopClosureRegression {
       verifySoulQuotaClosure(dbPath, db, dao);
       verifyCheckBuyableParity(db);
       verifyVipBoostStacking(db);
+      verifyIntrusionShopTieredPricingQuotaAndShelf(dir);
       System.out.printf("{\"loopG11CashShopClosureAssertions\":%d,\"status\":\"PASS\"}%n", assertions);
     } finally {
       P12WaveRouter.shutdownBatchEngine(db);
