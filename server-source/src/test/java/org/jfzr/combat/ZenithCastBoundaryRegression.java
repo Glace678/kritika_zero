@@ -9,11 +9,16 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import io.netty.channel.embedded.EmbeddedChannel;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.Map;
 import org.jfzr.balance.SingleplayerBalanceProfile;
+import org.jfzr.balance.SoloBalance;
 import org.jfzr.combat.DamageFormulaEngine.Actor;
 import org.jfzr.combat.DamageFormulaEngine.Attack;
 import org.jfzr.data.Database;
@@ -37,6 +42,8 @@ public final class ZenithCastBoundaryRegression {
   private static final String GENERIC_SKILL = "GenericStrike";
   private static final String EX_SKILL = "DoomDownSlash_EX";
   private static final String BLOOD_SKILL = "BloodSacrifice";
+  private static final String RATIO_BLOOD_SKILL = "RatioBloodSacrifice";
+  private static final String RATIO_MP_SKILL = "RatioManaSlash";
   private static final String BAD_HP_COST_SKILL = "InvalidNegativeHpCost";
   private static final String SKILL_LIST =
       "<allm><SkillList type='array'><item type='resource' value='/Database/Skill/Use.xml'/>"
@@ -54,6 +61,10 @@ public final class ZenithCastBoundaryRegression {
           <SkillIds value='DoomDownSlash_EX'/><AttackPowerRate value='100'/></item>
         <item type='Example::Projectile'><Id value='BloodSacrificeHit'/>
           <SkillIds value='BloodSacrifice'/><AttackPowerRate value='100'/></item>
+        <item type='Example::Projectile'><Id value='RatioBloodSacrificeHit'/>
+          <SkillIds value='RatioBloodSacrifice'/><AttackPowerRate value='100'/></item>
+        <item type='Example::Projectile'><Id value='RatioManaSlashHit'/>
+          <SkillIds value='RatioManaSlash'/><AttackPowerRate value='100'/></item>
       </allm>
       """;
   private static final String SKILL_XML = """
@@ -91,6 +102,22 @@ public final class ZenithCastBoundaryRegression {
             <AttackNum value='1'/><MaxLevel value='3'/>
             <AttackPowerRate value='250'/><AttackPowerRatePerLevel value='25'/>
             <ConsumeMp value='15'/><ConsumeHp value='100'/><Cooldown value='2.0'/>
+          </SkillDetailInfo>
+        </item>
+        <item>
+          <Id value='RatioBloodSacrifice'/><SkillType value='ACTIVE'/>
+          <SkillDetailInfo>
+            <AttackNum value='1'/><MaxLevel value='3'/>
+            <AttackPowerRate value='220'/><AttackPowerRatePerLevel value='20'/>
+            <ConsumeMp value='10'/><ConsumeHp value='0.10'/><Cooldown value='2.0'/>
+          </SkillDetailInfo>
+        </item>
+        <item>
+          <Id value='RatioManaSlash'/><SkillType value='ACTIVE'/>
+          <SkillDetailInfo>
+            <AttackNum value='1'/><MaxLevel value='3'/>
+            <AttackPowerRate value='180'/><AttackPowerRatePerLevel value='15'/>
+            <ConsumeMp value='0.06'/><Cooldown value='2.0'/>
           </SkillDetailInfo>
         </item>
         <item>
@@ -497,6 +524,7 @@ public final class ZenithCastBoundaryRegression {
       st.execute("INSERT INTO character_skill(character_id, skill_id, level) VALUES "
           + "(1, 'WarriorSlash', 2), (1, 'GenericStrike', 1),"
           + "(1, 'DoomDownSlash_EX', 1), (1, 'BloodSacrifice', 1),"
+          + "(1, 'RatioBloodSacrifice', 1), (1, 'RatioManaSlash', 1),"
           + "(2, 'WarriorSlash', 1), (2, 'GenericStrike', 1),"
           + "(3, 'WarriorSlash', 2),"
           + "(4, 'WarriorSlash', 2), (4, 'DoomDownSlash_EX', 1),"
@@ -715,6 +743,145 @@ public final class ZenithCastBoundaryRegression {
         "ConsumeHp skill with sufficient HP must succeed");
     require(sufficientHp.combatPlayerHp() == 200.0, "accepted ConsumeHp cast must debit HP");
     require(sufficientHp.combatPlayerMp() == 485.0, "accepted ConsumeHp cast must debit MP");
+
+    // 进图满血哨兵 -1.0 释放固定扣血与比例扣血技能应按权威 MaxHp 结算并写回新血量
+    Session sentinelFlatHp = makeSession(channel, 1, -1.0);
+    SkillCast sentinelFlatCast = new SkillCast();
+    require(sentinelFlatCast.start(db, root, sentinelFlatHp, bloodBody, now),
+        "-1.0 满血哨兵释放固定扣血技能应成功");
+    require(sentinelFlatHp.combatPlayerHp() == 900.0,
+        "-1.0 满血哨兵固定扣血应按 MaxHp(1000)-100=900 写回，实际=" + sentinelFlatHp.combatPlayerHp());
+    require(sentinelFlatHp.combatPlayerMp() == 485.0, "-1.0 满血哨兵固定扣血应同步扣除 MP");
+
+    byte[] ratioBloodBody = castBody(RATIO_BLOOD_SKILL);
+    Session sentinelRatioHp = makeSession(channel, 1, -1.0);
+    SkillCast sentinelRatioCast = new SkillCast();
+    require(sentinelRatioCast.start(db, root, sentinelRatioHp, ratioBloodBody, now),
+        "-1.0 满血哨兵释放比例扣血技能应成功");
+    require(sentinelRatioHp.combatPlayerHp() == 900.0,
+        "-1.0 满血哨兵比例扣血应按 MaxHp(1000)-100=900 写回，实际=" + sentinelRatioHp.combatPlayerHp());
+    require(sentinelRatioHp.combatPlayerMp() == 490.0, "-1.0 满血哨兵比例扣血应同步扣除 MP");
+
+    Session sentinelInsufficientMaxHp = makeSession(channel, 1, -1.0);
+    sentinelInsufficientMaxHp.actorStatusValues(Map.of("MaxHp", 100.0, "MaxMp", 500.0));
+    require(!new SkillCast().start(db, root, sentinelInsufficientMaxHp, bloodBody, now),
+        "-1.0 满血哨兵若 MaxHp-hpCost 低于安全血线必须拒绝");
+    require(sentinelInsufficientMaxHp.combatPlayerHp() == -1.0
+        && sentinelInsufficientMaxHp.combatPlayerMp() == 500.0,
+        "被拒的 -1.0 扣血技能不得改动 HP 或 MP");
+
+    Session sentinelMissingMaxHp = makeSession(channel, 1, -1.0);
+    sentinelMissingMaxHp.actorStatusValues(Map.of("MaxMp", 500.0));
+    require(!new SkillCast().start(db, root, sentinelMissingMaxHp, bloodBody, now),
+        "-1.0 满血哨兵缺少权威 MaxHp 时必须拒绝扣血技能");
+    require(sentinelMissingMaxHp.combatPlayerHp() == -1.0
+        && sentinelMissingMaxHp.combatPlayerMp() == 500.0,
+        "缺少 MaxHp 被拒时不得改动 HP 或 MP");
+  }
+
+  private static void checkResetSentinelMpAndRatioMpCost(
+      Database db, Path root, EmbeddedChannel channel) {
+    byte[] warriorBody = castBody(WARRIOR_SKILL);
+    long now = 4_000_000_000L;
+    Session actor = makeSession(channel, 1, -1.0);
+    SkillCast cast = new SkillCast();
+    require(cast.start(db, root, actor, warriorBody, now), "首局施法应成功");
+    require(actor.combatPlayerMp() == 480.0, "首局施法后应余 480 MP");
+
+    cast.reset();
+    actor.combatPlayerMp(-1.0);
+    require(cast.start(db, root, actor, warriorBody, now + 100_000L),
+        "reset 后跨局 -1.0 MP 哨兵应允许立即施法");
+    require(actor.combatPlayerMp() == 480.0,
+        "reset 后 -1.0 MP 必须按 MaxMp(500) 重置而非复用上局残蓝 480，实际=" + actor.combatPlayerMp());
+
+    int ratioHash = ItemHash.of(RATIO_MP_SKILL);
+    int warriorHash = ItemHash.of(WARRIOR_SKILL);
+    require(SkillCast.mpCost(root, ratioHash, 500.0) == 30L,
+        "比例蓝耗 0.06 * 500 应换算为 30L");
+    require(SkillCast.mpCost(root, ratioHash, 505.0) == 31L,
+        "比例蓝耗 0.06 * 505 应向上取整为 31L");
+    require(SkillCast.mpCost(root, ratioHash, 0.0) == 0L,
+        "缺少有效 MaxMp 时比例蓝耗应返回 0L");
+    require(SkillCast.mpCost(root, warriorHash, 500.0) == 20L,
+        "固定蓝耗 20 应保持 20L");
+    require(SkillCast.mpCost(root, warriorHash) == 20L,
+        "旧 2 参数固定蓝耗重载应保持 20L");
+  }
+
+  private static void checkBlessingsSentinelAndExpiredRenewal(Path scratch, Path root)
+      throws Exception {
+    Path soloDbPath = scratch.resolve("blessing-sentinel.db");
+    SoloBalance solo = new SoloBalance(true, 0, 0, 0, 1, 150, 0);
+    EmbeddedChannel channel = new EmbeddedChannel();
+    try (Database soloDb = new Database(soloDbPath.toString(), solo)) {
+      try (var conn = soloDb.open(); var st = conn.createStatement()) {
+        st.execute("CREATE TABLE account(id INTEGER PRIMARY KEY, login TEXT UNIQUE NOT NULL)");
+        st.execute("CREATE TABLE game_character("
+            + "id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL, class_id INTEGER NOT NULL, "
+            + "level INTEGER NOT NULL, delete_at TEXT)");
+        st.execute("CREATE TABLE character_skill("
+            + "character_id INTEGER NOT NULL, skill_id TEXT NOT NULL, level INTEGER NOT NULL)");
+        st.execute("CREATE TABLE StageInfo("
+            + "Id TEXT NOT NULL, StageType TEXT NOT NULL, IsPractice TEXT, Practice_Enable TEXT)");
+        st.execute("INSERT INTO account(id, login) VALUES (1, 'hero')");
+        st.execute("INSERT INTO game_character(id, account_id, class_id, level, delete_at) "
+            + "VALUES (1, 1, 1, 15, NULL)");
+        st.execute("INSERT INTO character_skill(character_id, skill_id, level) "
+            + "VALUES (1, 'WarriorSlash', 2)");
+        st.execute("INSERT INTO StageInfo(Id, StageType, IsPractice, Practice_Enable) "
+            + "VALUES ('Ep01Stage01', 'STAGE', 'false', 'false')");
+      }
+
+      Session session = makeSession(channel, 1, -1.0);
+      session.currentStage("Ep01Stage01");
+      session.dungeonRunId("run-sentinel-1");
+      session.dungeonDifficulty(0);
+
+      SkillBlessingBook.Row row = new SkillBlessingBook.Row(
+          WARRIOR_SKILL, "Use.xml", "F_WARRIOR", "Act1", 10, 3, 5, 1,
+          "F_WARRIOR", "Act1", 0.05, 0.20, "Buff_Test", "Buff.xml", "icon", "name",
+          "Delta_Test", "AttackPower", 100.0);
+      SkillBlessingBook.Entry entry = new SkillBlessingBook.Entry(row, Map.of("AttackPower", 100.0));
+      Constructor<SkillBlessingBook> bookCtor =
+          SkillBlessingBook.class.getDeclaredConstructor(Database.class, Path.class, Map.class);
+      bookCtor.setAccessible(true);
+      SkillBlessingBook book = bookCtor.newInstance(
+          soloDb, root.toAbsolutePath().normalize(), Map.of(WARRIOR_SKILL, entry));
+
+      Field currentField = SkillBlessings.class.getDeclaredField("current");
+      currentField.setAccessible(true);
+      SkillBlessings blessings = new SkillBlessings(session.stageRoom().combat(), session);
+      SkillCast.Contact contact = new SkillCast.Contact(1.0, "", "", WARRIOR_SKILL, 1L, 0);
+      List<Packet> emitted = new ArrayList<>();
+
+      // 死亡状态 (hp == 0.0) 仍应被拒绝
+      session.combatPlayerHp(0.0);
+      long t0 = System.nanoTime();
+      blessings.paid(soloDb, root, session, contact, book, t0, emitted::add);
+      require(currentField.get(blessings) == null, "hp == 0.0 时不得挂载祝福");
+
+      // 满血哨兵 (hp == -1.0) 应允许挂载祝福
+      session.combatPlayerHp(-1.0);
+      blessings.paid(soloDb, root, session, contact, book, t0, emitted::add);
+      Object firstEffect = currentField.get(blessings);
+      require(firstEffect != null, "hp == -1.0 满血哨兵应允许挂载祝福");
+
+      // 未过期前重复施法保持单层上限，不得覆盖 current
+      long beforeEnd = t0 + 100_000_000L;
+      blessings.paid(soloDb, root, session, contact, book, beforeEnd, emitted::add);
+      require(currentField.get(blessings) == firstEffect, "未过期祝福期间不得重复挂载覆盖");
+
+      // 超过 end（delay 0.05s + duration 0.20s = 0.25s）后应先清理过期槽位并允许立即续杯
+      long afterEnd = t0 + 300_000_000L;
+      blessings.paid(soloDb, root, session, contact, book, afterEnd, emitted::add);
+      Object renewedEffect = currentField.get(blessings);
+      require(renewedEffect != null && renewedEffect != firstEffect,
+          "旧祝福过期后应清理过期槽位并允许立即续杯");
+      blessings.clear();
+    } finally {
+      channel.finishAndReleaseAll();
+    }
   }
 
   private static void checkCastGuards() throws Exception {
@@ -728,6 +895,8 @@ public final class ZenithCastBoundaryRegression {
       checkGlobalCooldownGuard(db, root, channel);
       checkNativeLaunchClockScaling();
       checkExGaugeAndNonMpCostGuards(db, root, channel);
+      checkResetSentinelMpAndRatioMpCost(db, root, channel);
+      checkBlessingsSentinelAndExpiredRenewal(scratch, root);
     } finally {
       channel.finishAndReleaseAll();
     }

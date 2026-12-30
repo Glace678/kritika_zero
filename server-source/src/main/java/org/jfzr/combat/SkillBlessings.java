@@ -55,8 +55,14 @@ public final class SkillBlessings {
 
   public void paid(Database db, Path resources, Session player, SkillCast.Contact contact,
       SkillBlessingBook book, long now, Consumer<Packet> send) {
-    if (player != actor || contact == null || book == null || send == null || current != null) {
+    if (player != actor || contact == null || book == null || send == null) {
       return;
+    }
+    if (current != null) {
+      if (now - current.end() < 0) {
+        return;
+      }
+      clear();
     }
     var entry = book.find(db, resources, contact.skillId());
     int serial = actor.playerSerial();
@@ -113,7 +119,7 @@ public final class SkillBlessings {
 
   private boolean living() {
     double hp = actor.combatPlayerHp();
-    return hp > 0 && Double.isFinite(hp) && !room.settlementDone();
+    return Double.isFinite(hp) && (hp > 0.0 || hp == -1.0) && !room.settlementDone();
   }
 
   private void schedule(Effect effect, long deadline) {

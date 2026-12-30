@@ -148,6 +148,8 @@ public final class SkillCast {
     castingSerial = 0;
     lastCooldownMs = 0L;
     globalReadyUntil = 0L;
+    lastMp = Double.NaN;
+    manaOwner = 0;
     exGauge = 0.0;
     exGaugeOwner = 0;
     exContactsTaken = 0L;
@@ -196,6 +198,10 @@ public final class SkillCast {
 
   public static long mpCost(Path root, int skillHash) {
     return RegisteredSkillCatalog.mpCost(root, skillHash);
+  }
+
+  public static long mpCost(Path root, int skillHash, double maxMp) {
+    return RegisteredSkillCatalog.mpCost(root, skillHash, maxMp);
   }
 
   public void bindPractice(Database database, Path root, Session owner) {
@@ -582,14 +588,15 @@ public final class SkillCast {
       return 0.0;
     }
     double maxHp = clientSession.actorStatusValues().getOrDefault("MaxHp", 0d);
-    if (definition.consumeHp <= 1.0 && (!Double.isFinite(maxHp) || maxHp <= 0.0)) {
+    if ((definition.consumeHp <= 1.0 || hpBefore == -1.0) && (!Double.isFinite(maxHp) || maxHp <= 0.0)) {
       reject("missing authoritative MaxHp");
       return Double.NaN;
     }
+    double effectiveHp = hpBefore == -1.0 ? maxHp : hpBefore;
     double hpCost = Math.ceil(
         definition.consumeHp <= 1.0 ? definition.consumeHp * maxHp : definition.consumeHp);
-    if (!Double.isFinite(hpBefore) || hpBefore <= 0.0 || hpBefore - hpCost < MIN_REMAINING_HP) {
-      reject("insufficient HP " + hpBefore + " - " + hpCost);
+    if (!Double.isFinite(effectiveHp) || effectiveHp <= 0.0 || effectiveHp - hpCost < MIN_REMAINING_HP) {
+      reject("insufficient HP " + effectiveHp + " - " + hpCost);
       return Double.NaN;
     }
     return hpCost;
@@ -662,7 +669,10 @@ public final class SkillCast {
       exGauge = Math.max(0.0, exGauge - exCost);
     }
     if (hpCost > 0.0) {
-      clientSession.combatPlayerHp(hpBefore - hpCost);
+      double effectiveHp = hpBefore == -1.0
+          ? clientSession.actorStatusValues().getOrDefault("MaxHp", 0d)
+          : hpBefore;
+      clientSession.combatPlayerHp(effectiveHp - hpCost);
     }
     activeCastConsumedEx = exCost > 0.0;
     contacts = List.copyOf(parts);
