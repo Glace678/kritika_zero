@@ -23,9 +23,13 @@ public final class Phase9GameplayRouter {
       Set.of(
           0x12A6, 0xE990, 0x1259, 0xE6AA, 0x389B, 0x5A69, 0x1893, 0x402B, 0xCB98, 0x848B, 0x4C03,
           0xC84E);
+  private static final Set<Integer> STATUS_SYNC_OPCODES =
+      Set.of(0x5B01, 0xE990, 0x1259, 0xD652, 0x1192, 0xE6AA, 0x389B, 0x0BA8, 0x4C4B, 0x9D6A);
   private static final boolean SAMPLE = Boolean.getBoolean("jfzr.p9.dispatchTiming");
   private static final org.slf4j.Logger LOG =
       org.slf4j.LoggerFactory.getLogger(Phase9GameplayRouter.class);
+
+  private record DispatchOutcome(Packet reply, boolean succeeded) {}
 
   private Phase9GameplayRouter() {}
 
@@ -74,18 +78,22 @@ public final class Phase9GameplayRouter {
       var world =
           clientSession.stageRoom() == null ? null : clientSession.stageRoom().combat().physics();
       long started = System.nanoTime();
-      Packet reply = dispatch(game, inputPacket, world, clientSession.playerSerial(), started);
+      DispatchOutcome outcome =
+          dispatchOutcome(game, inputPacket, world, clientSession.playerSerial(), started);
       // Disabled by default. Measure decode + business + commit + encode, no identifiers or packet
       // bytes.
       if (SAMPLE) {
         LOG.info("P9_DISPATCH op={} nanos={}", inputPacket.opcode(), System.nanoTime() - started);
       }
 
-      if (reply != null) {
-        ctx.sendPacket(clientSession, reply);
-        if (inputPacket.opcode() == 0x5B01 && isSuccessReply(reply)) {
-          refreshCrest(ctx, clientSession, inputPacket, game.who);
+      if (outcome.reply() != null) {
+        ctx.sendPacket(clientSession, outcome.reply());
+      }
+      if (clientSession.characterId() == game.who) {
+        if (inputPacket.opcode() == 0x5B01 && outcome.succeeded()) {
+          sendCrestSlot(ctx, clientSession, inputPacket, game.who);
         }
+        publishStatusIfNeeded(ctx, clientSession, inputPacket.opcode(), outcome.succeeded());
       }
 
     } catch (IllegalArgumentException
@@ -103,13 +111,23 @@ public final class Phase9GameplayRouter {
     return reply == null || (reply.bodyLength() > 0 && reply.body()[0] == 0);
   }
 
-  private static void refreshCrest(GameContext ctx, Session session, Packet input, long owner)
+  private static void sendCrestSlot(GameContext ctx, Session session, Packet input, long owner)
       throws java.sql.SQLException {
-    if (session.characterId() != owner || !WearSync.selected(ctx, session)) {
+    if (!WearSync.selected(ctx, session)) {
       return;
     }
     int slot = Phase9Wire.decode(input).i(0);
     ctx.sendPacket(session, CrestRegistration.currentSlot(ctx.database(), owner, slot));
+  }
+
+  static void publishStatusIfNeeded(
+      GameContext ctx, Session session, int opcode, boolean succeeded) {
+    if (!succeeded || !STATUS_SYNC_OPCODES.contains(opcode)) {
+      return;
+    }
+    if (ctx == null || session == null || !WearSync.selected(ctx, session)) {
+      return;
+    }
     ActorEquipmentStatusSync.publish(ctx, session);
   }
 
@@ -125,6 +143,12 @@ public final class Phase9GameplayRouter {
   public static Packet dispatch(
       Phase9Endgame game, Packet inputPacket, ServerPhysicsWorld world, int actor, long nanos)
       throws Exception {
+    return dispatchOutcome(game, inputPacket, world, actor, nanos).reply();
+  }
+
+  private static DispatchOutcome dispatchOutcome(
+      Phase9Endgame game, Packet inputPacket, ServerPhysicsWorld world, int actor, long nanos)
+      throws Exception {
     if (game == null || inputPacket == null) {
       throw new IllegalArgumentException("Missing P9 dispatch context");
     }
@@ -136,14 +160,14 @@ public final class Phase9GameplayRouter {
       } catch (IllegalArgumentException | ArithmeticException | P12WaveStateDao.BusinessRejectionException rejected) {
         Phase9Expansion.observe(game, inputPacket.opcode(), false);
         if (inputPacket.opcode() == 0xE6AA) {
-          return null;
+          return new DispatchOutcome(null, false);
         }
         // No response exists, including on a refused save.
         throw rejected;
       }
       boolean accepted = isSuccessReply(reply);
       Phase9Expansion.observe(game, inputPacket.opcode(), accepted);
-      return reply;
+      return new DispatchOutcome(reply, accepted);
     }
     int status = 0, value = 0;
     var handler = new Phase9Expansion(game);
@@ -161,8 +185,10 @@ public final class Phase9GameplayRouter {
       }
     }
     Phase9Expansion.observe(game, inputPacket.opcode(), status == 0);
-    return Phase9Replies.encode(
-        game, request, actor, status, value, status == 0 ? handler.data : new Phase9ResponseData());
+    Packet reply =
+        Phase9Replies.encode(
+            game, request, actor, status, value, status == 0 ? handler.data : new Phase9ResponseData());
+    return new DispatchOutcome(reply, status == 0);
   }
 
   private static Packet original(
@@ -197,8 +223,8 @@ public final class Phase9GameplayRouter {
           // slot.
           try {
             Phase9Endgame.require(tab >= 0 && slot >= 0);
-            game.collect(name);
-            return result(0x39E2, 0, 0, OpcodeHash.hash(name));
+            boolean registered = game.collect(name);
+            return result(0x39E2, registered ? 0 : 1, 0, OpcodeHash.hash(name));
           } catch (IllegalArgumentException
               | ArithmeticException
               | P12WaveStateDao.BusinessRejectionException rejected) {
@@ -251,7 +277,8 @@ public final class Phase9GameplayRouter {
           game.save(v);
           return null;
         case 0x389B:
-          return result(0xAE3A, 0, v, game.enhance(v));
+          Phase9ForceActivities.EnhanceOutcome enhanced = game.enhanceDetail(v);
+          return result(0xAE3A, enhanced.upgraded() ? 0 : 2, v, enhanced.level());
         case 0x4C03:
           game.harvest(v);
           return harvest(0, v);

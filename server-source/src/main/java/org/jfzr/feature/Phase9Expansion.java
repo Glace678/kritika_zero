@@ -8,6 +8,7 @@ import static org.jfzr.feature.Phase9Endgame.*;
 
 import java.sql.*;
 import java.util.*;
+import org.jfzr.economy.TradeModels;
 import org.jfzr.physics.ServerPhysicsWorld;
 import org.jfzr.protocol.*;
 
@@ -47,6 +48,9 @@ final class Phase9Expansion {
             "p9_pet_storage(oid INTEGER PRIMARY KEY,owner INTEGER,kind TEXT,n INTEGER)",
             "p9_selection(owner INTEGER PRIMARY KEY,kind INTEGER,id TEXT,active INTEGER,expires"
                 + " INTEGER)",
+            "p9_card_deck_summary(account_id INTEGER NOT NULL,stat_key TEXT NOT NULL,stat_value"
+                + " REAL NOT NULL,is_static_stat INTEGER NOT NULL DEFAULT 0 CHECK(is_static_stat IN"
+                + " (0,1)),PRIMARY KEY(account_id,stat_key))",
             "p9_wire_statistics(owner INTEGER,op INTEGER,accepted INTEGER,denied INTEGER,last_at"
                 + " INTEGER,PRIMARY KEY(owner,op))")) {
       statement.execute("CREATE TABLE IF NOT EXISTS " + sql);
@@ -54,6 +58,68 @@ final class Phase9Expansion {
 
     statement.execute("CREATE INDEX IF NOT EXISTS p9_soul_owner ON p9_souls(owner)");
     statement.execute("CREATE INDEX IF NOT EXISTS p9_product_owner ON p9_trades(owner,expires)");
+  }
+
+  static void installRevisionTriggers(Connection connection) throws SQLException {
+    if (!TradeModels.tableExists(connection, "p3_status_revision")) {
+      return;
+    }
+    try (Statement statement = connection.createStatement()) {
+      for (String table :
+          List.of(
+              "p9_force",
+              "p9_force_stats",
+              "p9_cubes",
+              "p9_cube_roll",
+              "p9_tolerance",
+              "p9_souls")) {
+        installOwnerRevisionTrigger(statement, table);
+      }
+      if (TradeModels.tableExists(connection, "p9_card_deck_summary")) {
+        installAccountRevisionTrigger(statement, "p9_card_deck_summary");
+      }
+    }
+  }
+
+  private static void installOwnerRevisionTrigger(Statement statement, String table)
+      throws SQLException {
+    for (String op : List.of("INSERT", "UPDATE", "DELETE")) {
+      String ref = op.equals("DELETE") ? "OLD" : "NEW";
+      statement.execute(
+          "CREATE TRIGGER IF NOT EXISTS p9_rev_"
+              + table
+              + "_"
+              + op
+              + " AFTER "
+              + op
+              + " ON "
+              + table
+              + " BEGIN INSERT INTO p3_status_revision SELECT "
+              + ref
+              + ".owner,1 WHERE EXISTS(SELECT 1 FROM game_character WHERE id="
+              + ref
+              + ".owner) ON CONFLICT(character_id) DO UPDATE SET revision=revision+1; END");
+    }
+  }
+
+  private static void installAccountRevisionTrigger(Statement statement, String table)
+      throws SQLException {
+    for (String op : List.of("INSERT", "UPDATE", "DELETE")) {
+      String ref = op.equals("DELETE") ? "OLD" : "NEW";
+      statement.execute(
+          "CREATE TRIGGER IF NOT EXISTS p9_rev_"
+              + table
+              + "_"
+              + op
+              + " AFTER "
+              + op
+              + " ON "
+              + table
+              + " BEGIN INSERT INTO p3_status_revision SELECT ch.id,1 FROM game_character ch"
+              + " WHERE ch.account_id="
+              + ref
+              + ".account_id ON CONFLICT(character_id) DO UPDATE SET revision=revision+1; END");
+    }
   }
 
   static void observe(Phase9Endgame phase9Endgame, int opcode, boolean success) throws Exception {
@@ -266,19 +332,8 @@ final class Phase9Expansion {
       throws Exception {
     int cube = request.i(0), lockedSlot = request.i(1), locked = request.i(2);
     require(one(connection, "SELECT count(*) FROM p9_force WHERE owner=?", owner) > 0);
-    // CLEAN_ROOM_XML/CUSTOM：每个已激活魔方槽绑定一个已解锁力量方块，未绑定时自动分配首个闲置方块。
-    if (one(connection, "SELECT count(*) FROM p9_force WHERE owner=? AND cube=?", owner, cube)
-        == 0) {
-      require(
-          exec(
-                  connection,
-                  "UPDATE p9_force SET cube=? WHERE owner=? AND k=(SELECT k FROM p9_force"
-                      + " WHERE owner=? AND cube<0 ORDER BY k LIMIT 1)",
-                  cube,
-                  owner,
-                  owner)
-              == 1);
-    }
+    // CLEAN_ROOM_XML/CUSTOM：复用 Phase9ForceActivities 绑定规则，未绑定槽位自动分配首个闲置力量方块。
+    Phase9ForceActivities.ensureCubeBoundInTxn(connection, owner, cube);
     if (locked != 0 && lockedSlot != cube) {
       require(
           one(connection, "SELECT count(*) FROM p9_cubes WHERE owner=? AND slot=?", owner, lockedSlot)

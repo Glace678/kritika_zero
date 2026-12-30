@@ -75,7 +75,7 @@ final class Phase9Replies {
 
     if (op == 0x9510 || op == 0xF3B8 || op == 0x7151 || op == 0x135B) {
       long points =
-          phase9Endgame.write(
+          phase9Endgame.read(
               connection ->
                   Phase9Endgame.one(
                       connection,
