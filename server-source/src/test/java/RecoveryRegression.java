@@ -1967,14 +1967,14 @@ public class RecoveryRegression {
             "expected warnings for streaks 3..8, saw " + warningsBeforeInterval);
       }
 
-      // Advance lastWarningNanos past WARNING_INTERVAL_NANOS to verify periodic summary warning.
-      var lastWarningField = control.getClass().getDeclaredField("lastWarningNanos");
-      lastWarningField.setAccessible(true);
-      var intervalField = control.getClass().getDeclaredField("WARNING_INTERVAL_NANOS");
+      // Advance lastAlertNanos past alertSummaryIntervalNanos to verify periodic summary warning.
+      var lastAlertField = control.getClass().getDeclaredField("lastAlertNanos");
+      lastAlertField.setAccessible(true);
+      var intervalField = control.getClass().getDeclaredField("alertSummaryIntervalNanos");
       intervalField.setAccessible(true);
-      long warningInterval = intervalField.getLong(null);
-      long previousLastWarning = lastWarningField.getLong(control);
-      lastWarningField.setLong(control, previousLastWarning - warningInterval - 1_000_000L);
+      long warningInterval = intervalField.getLong(control);
+      long previousLastAlert = lastAlertField.getLong(control);
+      lastAlertField.setLong(control, previousLastAlert - warningInterval - 1_000_000L);
 
       assertControlReply(port, "PING badtoken\n", "DENIED", "periodic warning after interval");
       if (warnings.size() != warningsBeforeInterval + 1) {

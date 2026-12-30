@@ -77,6 +77,7 @@ public final class ReforgeDiceRegression {
         Map<Integer, String> firstRoll = verifyPositiveReforgeAndReload(db, dbPath, player1);
         verifyLockPreservation(db, player1, firstRoll);
         verifyRejectionAndRollbackCases(db, player1);
+        verifyExpiryAndZeroStackGuards(dbPath.getParent().resolve("dice-expiry-test.db"));
         verifyMissingXmlFailClosed(db, resourceDir, player1);
         verifyCashExchange0xC843Intact(db, player1);
       } finally {
@@ -166,6 +167,98 @@ public final class ReforgeDiceRegression {
 
     // Restore material count for missing-XML test
     updateMaterialCount(db, 2001L, matBefore);
+  }
+
+  private static void verifyExpiryAndZeroStackGuards(Path expiryDbPath) throws Exception {
+    try (Database db = new Database(expiryDbPath.toString())) {
+      try {
+        seedExpiryStockSchema(db);
+        Session player = makeSession(101, 10001, "DiceTester1");
+
+        // 1. Only expired reforge stones on permanent dice -> rejected, gold & expired stones unchanged.
+        DecodedReforgeReply expiredMat = sendReforge(db, player, 0, 19, 1001L);
+        check(expiredMat.result() != 0 && expiredMat.options().isEmpty(), "expired reforge stone rejected");
+        check(readGold(db, 101) == 50000L, "expired reforge stone leaves gold unchanged");
+        check(readRowStack(db, 2001L) == 10, "expired reforge stone stack unchanged");
+        check(readReforgeCount(db, 101, 1001L) == 0, "expired reforge stone writes 0 reforge rows");
+
+        // 2. Add unexpired stone stack alongside expired stack -> skips expired and consumes unexpired.
+        try (Connection conn = db.open();
+            Statement st = conn.createStatement()) {
+          st.execute(
+              "INSERT INTO character_inventory VALUES "
+                  + "(2002, 101, 1, 1, 'Mat_Dice_Stone', 5, 0, datetime('now', '+1 day'))");
+        }
+        DecodedReforgeReply mixedOk = sendReforge(db, player, 0, 19, 1001L);
+        check(mixedOk.result() == 0 && mixedOk.options().size() == 3, "mixed expired+unexpired stones succeeds");
+        check(readRowStack(db, 2001L) == 10, "expired stone stack untouched during mixed reforge");
+        check(readRowStack(db, 2002L) == 2, "unexpired stone stack deducted by 3");
+
+        // 3. Expired target dice (by instanceId and by tab+slot) -> rejected, no reforge state written.
+        long goldBefore = readGold(db, 101);
+        DecodedReforgeReply expiredTargetById = sendReforge(db, player, 0, 20, 1004L);
+        check(expiredTargetById.result() != 0 && expiredTargetById.options().isEmpty(),
+            "expired target dice by instanceId rejected");
+        DecodedReforgeReply expiredTargetBySlot = sendReforge(db, player, 0, 20, 0L);
+        check(expiredTargetBySlot.result() != 0 && expiredTargetBySlot.options().isEmpty(),
+            "expired target dice by slot rejected");
+        check(readGold(db, 101) == goldBefore, "expired target dice leaves gold unchanged");
+        check(readRowStack(db, 2002L) == 2, "expired target dice leaves material unchanged");
+        check(readReforgeCount(db, 101, 1004L) == 0, "expired target dice writes 0 reforge rows");
+
+        // 4. Zero-stack target dice (by instanceId and by tab+slot) -> rejected, no reforge state written.
+        DecodedReforgeReply zeroStackById = sendReforge(db, player, 0, 21, 1005L);
+        check(zeroStackById.result() != 0 && zeroStackById.options().isEmpty(),
+            "stack_count=0 target dice by instanceId rejected");
+        DecodedReforgeReply zeroStackBySlot = sendReforge(db, player, 0, 21, 0L);
+        check(zeroStackBySlot.result() != 0 && zeroStackBySlot.options().isEmpty(),
+            "stack_count=0 target dice by slot rejected");
+        check(readGold(db, 101) == goldBefore, "stack_count=0 target dice leaves gold unchanged");
+        check(readRowStack(db, 2002L) == 2, "stack_count=0 target dice leaves material unchanged");
+        check(readReforgeCount(db, 101, 1005L) == 0, "stack_count=0 target dice writes 0 reforge rows");
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(db);
+      }
+    }
+  }
+
+  private static void seedExpiryStockSchema(Database db) throws Exception {
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement()) {
+      st.execute("CREATE TABLE account(id INTEGER PRIMARY KEY, login TEXT NOT NULL UNIQUE)");
+      st.execute(
+          "CREATE TABLE game_character("
+              + "id INTEGER PRIMARY KEY, account_id INTEGER, name TEXT, "
+              + "gold INTEGER NOT NULL DEFAULT 0, dia INTEGER NOT NULL DEFAULT 0, "
+              + "updated_at TEXT)");
+      st.execute(
+          "CREATE TABLE character_inventory("
+              + "id INTEGER PRIMARY KEY, character_id INTEGER NOT NULL, "
+              + "tab INTEGER NOT NULL DEFAULT 0, slot_index INTEGER NOT NULL, "
+              + "item_id TEXT NOT NULL, stack_count INTEGER NOT NULL DEFAULT 1, "
+              + "equipped INTEGER NOT NULL DEFAULT 0, expire_time TEXT)");
+      st.execute("INSERT INTO account VALUES (1, 'DiceTester1')");
+      st.execute(
+          "INSERT INTO game_character VALUES "
+              + "(101, 1, 'DiceTester1', 50000, 0, datetime('now'))");
+      st.execute(
+          "INSERT INTO character_inventory VALUES "
+              + "(1001, 101, 0, 19, 'Item_Dice_Mythic_01', 1, 1, NULL), "
+              + "(1004, 101, 0, 20, 'Item_Dice_Mythic_01', 1, 0, datetime('now', '-1 hour')), "
+              + "(1005, 101, 0, 21, 'Item_Dice_Mythic_01', 0, 0, NULL), "
+              + "(2001, 101, 1, 0, 'Mat_Dice_Stone', 10, 0, datetime('now', '-1 hour'))");
+    }
+  }
+
+  private static int readRowStack(Database db, long rowId) throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement ps =
+            conn.prepareStatement("SELECT stack_count FROM character_inventory WHERE id = ?")) {
+      ps.setLong(1, rowId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
+    }
   }
 
   private static void verifyMissingXmlFailClosed(

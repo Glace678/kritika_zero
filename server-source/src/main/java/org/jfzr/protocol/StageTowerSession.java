@@ -9,6 +9,7 @@ import org.jfzr.session.Session;
 final class StageTowerSession {
   private final StageCombatState room;
   volatile org.jfzr.combat.ChaosTower current;
+  private volatile Session ownerSession;
 
   StageTowerSession(StageCombatState room) {
     this.room = room;
@@ -25,6 +26,9 @@ final class StageTowerSession {
 
   void tower(org.jfzr.combat.ChaosTower chaosTower) {
     current = chaosTower;
+    if (chaosTower == null) {
+      ownerSession = null;
+    }
   }
 
   /** An ordinary entry in an already ordinary room has no tower state to mutate. */
@@ -32,12 +36,17 @@ final class StageTowerSession {
     StageCombatCoordinator.requireLiveRoomOwner(room, owner);
     if (room.detached || route != null || hasTower()) {
       room.tower(route);
+      if (route != null) {
+        ownerSession = owner;
+      }
     }
   }
 
   void claimTowerBuff(byte[] body) {
     if (room.towerMayAdvance() && body != null && (body.length == 0 || body.length == 3)) {
-      current.claim(room.modifiers, System.nanoTime());
+      if (current.claim(room.modifiers, System.nanoTime())) {
+        current.syncSnapshot(ownerSession, org.jfzr.combat.ChaosTower.SYNC_BUFF);
+      }
     }
   }
 
@@ -66,8 +75,11 @@ final class StageTowerSession {
     room.settlement.requireWriter();
     room.sectors.cleared = true;
     if (clientSession != null) {
+      ownerSession = clientSession;
       clientSession.clearedSectors().add(org.jfzr.combat.ChaosTower.ID + "/Floor" + current.number());
     }
+    current.markFloorCleared(System.currentTimeMillis());
+    current.syncSnapshot(clientSession, org.jfzr.combat.ChaosTower.SYNC_CLEAR);
     if (current.last()) {
       room.settlement.publish();
     }

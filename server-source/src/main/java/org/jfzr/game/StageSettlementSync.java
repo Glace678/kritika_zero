@@ -10,10 +10,10 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.TreeMap;
-import java.util.UUID;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.StageSettlementDao;
 import org.jfzr.feature.BackpackSender;
+import org.jfzr.feature.DailyMissionSync;
 import org.jfzr.feature.FeatureDb;
 import org.jfzr.protocol.EquipmentCodec;
 import org.jfzr.protocol.ItemHash;
@@ -44,23 +44,19 @@ public final class StageSettlementSync {
         || !session.stageRoom().combat().settlementDone()) {
       return;
     }
-    if (session.dungeonRunId() == null || session.dungeonRunId().isBlank()) {
-      session.dungeonRunId(UUID.randomUUID().toString());
+    String runId = session.dungeonRunId();
+    if (runId == null || runId.isBlank()) {
+      LoggerFactory.getLogger(StageSettlementSync.class).warn(
+          "[settlement] open rejected due to missing dungeonRunId character={} stage={} sector={}",
+          session.characterId(), session.currentStage(), session.combatSector());
+      return;
     }
     long role = session.characterId();
-    String runId = session.dungeonRunId();
     var prior = rewards.find(role, runId);
     var metrics = settlementMetrics(session, rewards.findPerformance(role, runId));
     String rank = displayRank(prior, metrics);
-    StageSettlementDao.Run prepared;
-    try {
-      prepared = rewards.prepare(role, runId, session.currentStage(),
-          context.stageLicenses().difficulty(session.dungeonDifficulty()), rank, 4, metrics);
-    } catch (IllegalStateException missingConfiguration) {
-      LoggerFactory.getLogger(StageSettlementSync.class).warn(
-          "[settlement] configured rewards unavailable for stage={} difficulty={}: {}",
-          session.currentStage(), session.dungeonDifficulty(), missingConfiguration.getMessage());
-      context.sendPacket(session, new Packet(3695, RoleListBuilder.wstr("当前副本奖励配置不完整，请联系管理员核对奖励表")));
+    StageSettlementDao.PreparedOpen opened = prepareAtomicOpen(session, role, runId, rank, metrics);
+    if (opened == null) {
       return;
     }
     var committed = rewards.findPerformance(role, runId);
@@ -68,12 +64,32 @@ public final class StageSettlementSync {
       metrics = committed;
     }
     var character = context.characters().findById(role);
-    if (context.stageLicenses().recordClear(role, runId, session.currentStage(), prepared.difficulty())) {
+    if (opened.licenseRecorded()) {
       StageLicenseSync.publish(context, session);
     }
-    org.jfzr.feature.DailyMissionSync.stageCleared(context, session, session.currentStage(), runId);
     long score = metrics == null ? 0 : metrics.score();
-    publishClear(session, character, prepared, metrics, score, Collections.nCopies(17, 0L), rank);
+    publishClear(session, character, opened.run(), metrics, score, Collections.nCopies(17, 0L), rank);
+  }
+
+  private StageSettlementDao.PreparedOpen prepareAtomicOpen(Session session, long role,
+      String runId, String rank, org.jfzr.balance.RunMetrics.Snapshot metrics) {
+    try {
+      String difficulty = context.stageLicenses().difficulty(session.dungeonDifficulty());
+      return rewards.prepareOpen(role, runId, session.currentStage(), difficulty, rank, 4, metrics,
+          DailyMissionSync.forStageSettlement(context));
+    } catch (StageSettlementDao.RewardConfigurationException missingConfiguration) {
+      LoggerFactory.getLogger(StageSettlementSync.class).warn(
+          "[settlement] configured rewards unavailable for stage={} difficulty={}: {}",
+          session.currentStage(), session.dungeonDifficulty(), missingConfiguration.getMessage());
+      context.sendPacket(session, new Packet(3695, RoleListBuilder.wstr("当前副本奖励配置不完整，请联系管理员核对奖励表")));
+      return null;
+    } catch (RuntimeException failure) {
+      LoggerFactory.getLogger(StageSettlementSync.class).warn(
+          "[settlement] atomic open failed character={} run={} stage={} difficulty={}: {}",
+          role, runId, session.currentStage(), session.dungeonDifficulty(), failure.getMessage(),
+          failure);
+      return null;
+    }
   }
 
   private String displayRank(

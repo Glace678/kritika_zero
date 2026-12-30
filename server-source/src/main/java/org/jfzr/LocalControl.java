@@ -32,13 +32,17 @@ final class LocalControl implements AutoCloseable {
   private static final int MAX_FAILURE_STREAK = 8;
   private static final long BASE_BACKOFF_MS = 250L;
   private static final long MAX_BACKOFF_MS = 8000L;
-  private static final long MAX_INLINE_BACKOFF_MS = 1000L;
-  private static final long WARNING_INTERVAL_NANOS = TimeUnit.MILLISECONDS.toNanos(MAX_BACKOFF_MS);
+  private static final long MAX_REPLY_DELAY_MS = 250L;
+  private static final long DEFAULT_ALERT_SUMMARY_MS = MAX_BACKOFF_MS;
 
   private enum Command {
     NONE,
     PING,
     STOP
+  }
+
+  private record FailureDecision(boolean inCooldown, long delayMs) {
+    private static final FailureDecision NONE = new FailureDecision(false, 0L);
   }
 
   private final ServerSocket server;
@@ -48,19 +52,27 @@ final class LocalControl implements AutoCloseable {
   private final byte[] tokenBytes;
   private final Runnable stop;
   private final ThreadPoolExecutor workers;
+  private final Semaphore backoffSlots = new Semaphore(MAX_WORKERS - 1);
+  private final long alertSummaryIntervalNanos;
   private final AtomicInteger workerSeq = new AtomicInteger();
   private final AtomicBoolean stopTriggered = new AtomicBoolean();
   private final Object authLock = new Object();
   private final Object backoffLock = new Object();
-  private final Semaphore backoffSlots = new Semaphore(MAX_WORKERS - 1);
   private volatile boolean closed;
   private int consecutiveFailures;
   private long blockedUntilNanos;
-  private long lastWarningNanos;
-  private long suppressedFailures;
+  private int suppressedFailures;
+  private long lastAlertNanos;
+  private boolean hasAlerted;
 
   LocalControl(String filename, Runnable stop) throws IOException {
+    this(filename, stop, DEFAULT_ALERT_SUMMARY_MS);
+  }
+
+  LocalControl(String filename, Runnable stop, long alertSummaryIntervalMs) throws IOException {
     this.stop = stop;
+    this.alertSummaryIntervalNanos =
+        TimeUnit.MILLISECONDS.toNanos(Math.max(1L, alertSummaryIntervalMs));
     byte[] random = new byte[32];
     new SecureRandom().nextBytes(random);
     token = HexFormat.of().formatHex(random);
@@ -211,12 +223,11 @@ final class LocalControl implements AutoCloseable {
   private boolean handleConnection(Socket socket) throws IOException {
     Command command = authenticate(readLine(socket));
     if (command == Command.NONE) {
-      long delayMs = recordFailure(System.nanoTime());
-      awaitFailureBackoff(delayMs);
-      if (closed) {
-        return false;
+      FailureDecision decision = recordFailure(System.nanoTime());
+      applyCooldownBackoff(decision);
+      if (!closed) {
+        writeReply(socket, "DENIED\n");
       }
-      writeReply(socket, "DENIED\n");
       return false;
     }
     resetFailures();
@@ -224,12 +235,90 @@ final class LocalControl implements AutoCloseable {
     return command == Command.STOP;
   }
 
-  private void awaitFailureBackoff(long delayMs) {
-    if (delayMs <= 0L || closed || !backoffSlots.tryAcquire()) {
+  private boolean isInCooldown(long nowNanos) {
+    return consecutiveFailures >= FAILURE_THRESHOLD && (blockedUntilNanos - nowNanos) > 0L;
+  }
+
+  private FailureDecision recordFailure(long nowNanos) {
+    int streak;
+    long backoffMs;
+    int suppressed = 0;
+    boolean shouldLog = false;
+    boolean summaryLog = false;
+    long delayMs;
+    synchronized (authLock) {
+      boolean wasInCooldown = isInCooldown(nowNanos);
+      int previousStreak = consecutiveFailures;
+      consecutiveFailures = Math.min(MAX_FAILURE_STREAK, consecutiveFailures + 1);
+      if (consecutiveFailures < FAILURE_THRESHOLD) {
+        return FailureDecision.NONE;
+      }
+      streak = consecutiveFailures;
+      backoffMs =
+          Math.min(
+              MAX_BACKOFF_MS,
+              BASE_BACKOFF_MS << Math.min(5, consecutiveFailures - FAILURE_THRESHOLD));
+      boolean summaryDue = hasAlerted && (nowNanos - lastAlertNanos) >= alertSummaryIntervalNanos;
+      if (previousStreak < MAX_FAILURE_STREAK) {
+        blockedUntilNanos = nowNanos + TimeUnit.MILLISECONDS.toNanos(backoffMs);
+        lastAlertNanos = nowNanos;
+        hasAlerted = true;
+        shouldLog = true;
+      } else if (!wasInCooldown || summaryDue) {
+        blockedUntilNanos = nowNanos + TimeUnit.MILLISECONDS.toNanos(backoffMs);
+        suppressed = suppressedFailures;
+        suppressedFailures = 0;
+        lastAlertNanos = nowNanos;
+        hasAlerted = true;
+        shouldLog = true;
+        summaryLog = true;
+      } else {
+        suppressedFailures++;
+      }
+      delayMs = boundedRemainingDelayMs(nowNanos);
+    }
+    if (shouldLog) {
+      logAuthRejection(streak, suppressed, backoffMs, summaryLog);
+    }
+    return new FailureDecision(delayMs > 0L, delayMs);
+  }
+
+  private long boundedRemainingDelayMs(long nowNanos) {
+    long remainingNanos = blockedUntilNanos - nowNanos;
+    if (remainingNanos <= 0L) {
+      return 0L;
+    }
+    long remainingMs = (remainingNanos + 999_999L) / 1_000_000L;
+    return Math.min(remainingMs, MAX_REPLY_DELAY_MS);
+  }
+
+  private void logAuthRejection(int streak, int suppressed, long backoffMs, boolean summaryLog) {
+    // Keep the control token, raw payload, and local paths out of the auth log.
+    if (summaryLog) {
+      log.log(
+          System.Logger.Level.WARNING,
+          "Local control auth rejected (consecutive={0}, suppressed={1}, cooldownMs={2})",
+          streak,
+          suppressed,
+          backoffMs);
+      return;
+    }
+    log.log(
+        System.Logger.Level.WARNING,
+        "Local control auth rejected (consecutive={0}, cooldownMs={1})",
+        streak,
+        backoffMs);
+  }
+
+  private void applyCooldownBackoff(FailureDecision decision) {
+    if (closed || !decision.inCooldown() || decision.delayMs() <= 0L) {
+      return;
+    }
+    if (!backoffSlots.tryAcquire()) {
       return;
     }
     try {
-      waitUntilDeadline(System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(delayMs));
+      waitUntilDeadline(System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(decision.delayMs()));
     } catch (InterruptedException interrupted) {
       Thread.currentThread().interrupt();
     } finally {
@@ -247,56 +336,13 @@ final class LocalControl implements AutoCloseable {
     }
   }
 
-  private boolean isInCooldown(long nowNanos) {
-    return consecutiveFailures >= FAILURE_THRESHOLD && (blockedUntilNanos - nowNanos) > 0L;
-  }
-
-  private long recordFailure(long nowNanos) {
-    int streak;
-    long backoffMs;
-    long suppressedToLog = 0L;
-    boolean shouldLog = false;
-    synchronized (authLock) {
-      boolean wasInCooldown = isInCooldown(nowNanos);
-      int previousFailures = consecutiveFailures;
-      consecutiveFailures = Math.min(MAX_FAILURE_STREAK, consecutiveFailures + 1);
-      if (consecutiveFailures < FAILURE_THRESHOLD) {
-        return 0L;
-      }
-      streak = consecutiveFailures;
-      backoffMs =
-          Math.min(
-              MAX_BACKOFF_MS,
-              BASE_BACKOFF_MS << Math.min(5, consecutiveFailures - FAILURE_THRESHOLD));
-      blockedUntilNanos = nowNanos + TimeUnit.MILLISECONDS.toNanos(backoffMs);
-      boolean intervalElapsed = (nowNanos - lastWarningNanos) >= WARNING_INTERVAL_NANOS;
-      if (!wasInCooldown || previousFailures < MAX_FAILURE_STREAK || intervalElapsed) {
-        shouldLog = true;
-        suppressedToLog = suppressedFailures;
-        suppressedFailures = 0L;
-        lastWarningNanos = nowNanos;
-      } else {
-        suppressedFailures++;
-      }
-    }
-    if (shouldLog) {
-      // Keep the control token, raw payload, and local paths out of the auth log.
-      log.log(
-          System.Logger.Level.WARNING,
-          "Local control auth rejected (consecutive={0}, cooldownMs={1}, suppressed={2})",
-          streak,
-          backoffMs,
-          suppressedToLog);
-    }
-    return Math.min(backoffMs, MAX_INLINE_BACKOFF_MS);
-  }
-
   private void resetFailures() {
     synchronized (authLock) {
       consecutiveFailures = 0;
       blockedUntilNanos = 0L;
-      lastWarningNanos = 0L;
-      suppressedFailures = 0L;
+      suppressedFailures = 0;
+      lastAlertNanos = 0L;
+      hasAlerted = false;
     }
   }
 

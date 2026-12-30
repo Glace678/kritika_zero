@@ -26,7 +26,8 @@ public final class WorldBossRewardInventoryRegression {
     verifyLowSlotReuseAndNoCrossTabCollision();
     verifyInventoryFullRollbackAndRetry();
     verifyGlobalSerialAllocatorMonotonic();
-    System.out.println("PASS WorldBossRewardInventoryRegression: all 5 cases passed");
+    verifyStackMergeRespectsGradeEnhanceAndStatusIsolation();
+    System.out.println("PASS WorldBossRewardInventoryRegression: all 6 cases passed");
   }
 
   private static void verifyMissingTableDoesNotSwallowReward() throws Exception {
@@ -254,6 +255,55 @@ public final class WorldBossRewardInventoryRegression {
       System.out.println("Case 5 (global serial allocator monotonic): PASS");
     } finally {
       deleteTree(tmpDir);
+    }
+  }
+
+  private static void verifyStackMergeRespectsGradeEnhanceAndStatusIsolation() throws Exception {
+    WorldBossCatalog catalog = singleItemCatalog("Item_WB_Potion", 3);
+    Path tmpDir = Files.createTempDirectory("wb-stack-isolation-");
+    try (Database db = openDb(tmpDir)) {
+      Instant t0 = Instant.parse("2026-12-21T12:00:00Z");
+      long instanceId = spawnAndKill(db, 101L, t0);
+      seedAuthoritativeInventorySchema(db, 101L, 32);
+      seedItem(db, 4601L, "Item_WB_Potion", "CONSUME_TAB", 99, 0, "HIGH");
+      try (Connection conn = db.open(); var st = conn.createStatement()) {
+        st.execute("ALTER TABLE character_inventory ADD COLUMN enhance_level INTEGER NOT NULL DEFAULT 0");
+        st.execute("CREATE TABLE equipment_instance_status(instance_id INTEGER NOT NULL,"
+            + " kind TEXT NOT NULL, status_key TEXT NOT NULL, value REAL NOT NULL,"
+            + " source TEXT NOT NULL, PRIMARY KEY(instance_id,kind,status_key))");
+        st.execute("INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,"
+            + "item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level) VALUES"
+            + "(1,101," + SlotKey.of(0) + ",0,10,0,'Item_WB_Potion',4601,'LEGEND',0,2,0,1,0),"
+            + "(2,101," + SlotKey.of(1) + ",1,11,0,'Item_WB_Potion',4601,'HIGH',0,2,0,1,5),"
+            + "(3,101," + SlotKey.of(2) + ",2,12,0,'Item_WB_Potion',4601,'HIGH',0,2,0,1,0),"
+            + "(4,101," + SlotKey.of(3) + ",3,13,0,'Item_WB_Potion',4601,NULL,0,2,0,1,0)");
+        st.execute("INSERT INTO equipment_instance_status VALUES(3,'STATUS','atk',10.0,'seed')");
+      }
+
+      var result = WorldBossService.claimReward(db, instanceId, 101L, catalog, t0.plusSeconds(30));
+      check(result.claimed(), "world boss reward claim must succeed");
+      int granted = result.items().stream().mapToInt(item -> item.quantity()).sum();
+      try (Connection conn = db.open(); var st = conn.createStatement()) {
+        check(slotStackCount(st, 101L, 0) == 2, "different grade slot must not be merged");
+        check(slotStackCount(st, 101L, 1) == 2, "non-zero enhance_level slot must not be merged");
+        check(slotStackCount(st, 101L, 2) == 2, "slot with equipment_instance_status must not be merged");
+        check(slotStackCount(st, 101L, 3) == 2 + granted,
+            "legacy NULL grade +0 slot must normalize to template grade HIGH and merge");
+        check(inventoryRowCount(db, 101L, "Item_WB_Potion") == 4,
+            "must reuse legacy NULL grade slot instead of allocating extra slot");
+      }
+      System.out.println("Case 6 (grade/enhance/status isolation & legacy NULL grade merge): PASS");
+    } finally {
+      deleteTree(tmpDir);
+    }
+  }
+
+  private static int slotStackCount(java.sql.Statement st, long characterId, int slotIndex)
+      throws SQLException {
+    try (var rs = st.executeQuery("SELECT stack_count FROM character_inventory WHERE character_id="
+        + characterId + " AND slot_index=" + slotIndex)) {
+      check(rs.next(), "missing row at slot " + slotIndex);
+      return rs.getInt(1);
     }
   }
 
