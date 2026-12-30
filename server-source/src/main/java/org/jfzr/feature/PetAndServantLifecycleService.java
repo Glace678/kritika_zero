@@ -47,6 +47,7 @@ public final class PetAndServantLifecycleService {
     PET_NOT_FOUND,
     INSUFFICIENT_ITEM,
     EVOLVE_REQUIREMENT_NOT_MET,
+    TRANSFORM_REQUIREMENT_NOT_MET,
     PET_ON_EXPEDITION,
     SERVANT_NOT_AUTHORIZED,
     DATABASE_ERROR
@@ -81,7 +82,66 @@ public final class PetAndServantLifecycleService {
       int evolveStage,
       boolean summoned,
       String shapeId,
-      long updatedAt) {}
+      String originalShapeId,
+      String talentId,
+      int statusPercentage,
+      long updatedAt) {
+    public PetInstance(
+        long petSerial,
+        long characterId,
+        String petId,
+        int level,
+        long exp,
+        int satiety,
+        int maxSatiety,
+        int evolveStage,
+        boolean summoned,
+        String shapeId,
+        long updatedAt) {
+      this(
+          petSerial,
+          characterId,
+          petId,
+          level,
+          exp,
+          satiety,
+          maxSatiety,
+          evolveStage,
+          summoned,
+          shapeId,
+          shapeId == null ? "" : shapeId,
+          "",
+          100,
+          updatedAt);
+    }
+  }
+
+  /** Read-only projection of pet stat multiplier and appearance for character panel/visual sync. */
+  public record PetProjection(
+      long petSerial,
+      String petId,
+      int level,
+      int evolveStage,
+      String effectiveShapeId,
+      String originalShapeId,
+      String talentId,
+      int statusPercentage,
+      double statMultiplier) {
+    public static PetProjection from(PetInstance pet) {
+      String shape =
+          pet.shapeId() != null && !pet.shapeId().isEmpty() ? pet.shapeId() : pet.petId();
+      return new PetProjection(
+          pet.petSerial(),
+          pet.petId(),
+          pet.level(),
+          pet.evolveStage(),
+          shape,
+          pet.originalShapeId(),
+          pet.talentId(),
+          pet.statusPercentage(),
+          pet.statusPercentage() / 100.0);
+    }
+  }
 
   public record ServantRideState(
       long characterId, String servantId, long servantSerial, boolean riding, long updatedAt) {}
@@ -90,7 +150,12 @@ public final class PetAndServantLifecycleService {
       Optional<ServantRideState> servantRide, boolean ridingServant, boolean townVehicleOwned) {}
 
   public record EvolveRule(
-      int targetStage, int requiredLevel, String materialItemId, int materialCount) {
+      int targetStage, int requiredLevel, String materialItemId, int materialCount, long goldCost) {
+    public EvolveRule(
+        int targetStage, int requiredLevel, String materialItemId, int materialCount) {
+      this(targetStage, requiredLevel, materialItemId, materialCount, 0L);
+    }
+
     public EvolveRule {
       if (targetStage <= 0) {
         throw new IllegalArgumentException("targetStage must be positive");
@@ -104,6 +169,65 @@ public final class PetAndServantLifecycleService {
       if (materialCount <= 0) {
         throw new IllegalArgumentException("materialCount must be positive");
       }
+      if (goldCost < 0L) {
+        throw new IllegalArgumentException("goldCost must be non-negative");
+      }
+    }
+  }
+
+  /**
+   * Explicitly injectable costs and bounds for pet talent transfer, shape change/restore, and
+   * status percentage reroll.
+   *
+   * <p>Note: {@code resource-minimal/} has no static XML tables for these costs or percentage
+   * bounds; all defaults are explicitly configurable rather than hardcoded in protocol handlers.
+   */
+  public record TransformRules(
+      String talentTransferMaterialItemId,
+      int talentTransferMaterialCount,
+      long talentTransferGoldCost,
+      String changeShapeMaterialItemId,
+      int changeShapeMaterialCount,
+      long changeShapeGoldCost,
+      String restoreShapeMaterialItemId,
+      int restoreShapeMaterialCount,
+      long restoreShapeGoldCost,
+      String rerollStatMaterialItemId,
+      int rerollStatMaterialCount,
+      long rerollStatGoldCost,
+      int minStatusPercentage,
+      int maxStatusPercentage) {
+    public TransformRules {
+      validateMaterialRule("talentTransfer", talentTransferMaterialItemId, talentTransferMaterialCount, talentTransferGoldCost);
+      validateMaterialRule("changeShape", changeShapeMaterialItemId, changeShapeMaterialCount, changeShapeGoldCost);
+      validateMaterialRule("restoreShape", restoreShapeMaterialItemId, restoreShapeMaterialCount, restoreShapeGoldCost);
+      validateMaterialRule("rerollStat", rerollStatMaterialItemId, rerollStatMaterialCount, rerollStatGoldCost);
+      if (minStatusPercentage <= 0 || maxStatusPercentage < minStatusPercentage) {
+        throw new IllegalArgumentException("Invalid status percentage bounds");
+      }
+    }
+
+    private static void validateMaterialRule(String name, String itemId, int count, long gold) {
+      if (count < 0 || gold < 0L) {
+        throw new IllegalArgumentException(name + " cost must be non-negative");
+      }
+      if (count > 0 && (itemId == null || itemId.isBlank())) {
+        throw new IllegalArgumentException(name + " materialItemId must not be blank");
+      }
+    }
+
+    /**
+     * Explicit fallback rules when no external static XML configuration is supplied.
+     *
+     * <p>Repository {@code resource-minimal/} has no static XML evidence for these costs or bounds.
+     */
+    public static TransformRules defaultRules() {
+      return new TransformRules(
+          "Pet_Talent_Transfer_Stone", 1, 1000L,
+          "Pet_Shape_Change_Stone", 1, 500L,
+          "Pet_Shape_Restore_Stone", 1, 200L,
+          "Pet_Stat_Reroll_Stone", 1, 800L,
+          50, 150);
     }
   }
 
@@ -111,8 +235,8 @@ public final class PetAndServantLifecycleService {
    * Explicitly injectable progression and evolution thresholds.
    *
    * <p>Note: {@code resource-minimal/} does not contain static XML tables for pet experience
-   * thresholds, satiety caps, or evolution costs. Callers should inject domain-verified values when
-   * external tables are available.
+   * thresholds, satiety caps, evolution costs, or transform costs. Callers should inject
+   * domain-verified values when external tables are available.
    */
   public record LifecycleRules(
       int maxLevel,
@@ -120,7 +244,25 @@ public final class PetAndServantLifecycleService {
       int defaultMaxSatiety,
       int defaultInitialSatiety,
       int maxEvolveStage,
-      Map<Integer, EvolveRule> evolveRules) {
+      Map<Integer, EvolveRule> evolveRules,
+      TransformRules transformRules) {
+    public LifecycleRules(
+        int maxLevel,
+        List<Long> levelExpThresholds,
+        int defaultMaxSatiety,
+        int defaultInitialSatiety,
+        int maxEvolveStage,
+        Map<Integer, EvolveRule> evolveRules) {
+      this(
+          maxLevel,
+          levelExpThresholds,
+          defaultMaxSatiety,
+          defaultInitialSatiety,
+          maxEvolveStage,
+          evolveRules,
+          TransformRules.defaultRules());
+    }
+
     public LifecycleRules {
       if (maxLevel < 1) {
         throw new IllegalArgumentException("maxLevel must be at least 1");
@@ -136,6 +278,7 @@ public final class PetAndServantLifecycleService {
       }
       Objects.requireNonNull(levelExpThresholds, "levelExpThresholds");
       Objects.requireNonNull(evolveRules, "evolveRules");
+      Objects.requireNonNull(transformRules, "transformRules");
       if (maxLevel > 1 && levelExpThresholds.size() < maxLevel - 1) {
         throw new IllegalArgumentException(
             "levelExpThresholds must have at least maxLevel - 1 entries");
@@ -180,9 +323,9 @@ public final class PetAndServantLifecycleService {
     public static LifecycleRules defaultRules() {
       List<Long> thresholds = List.of(100L, 250L, 500L, 900L, 1400L, 2000L, 2700L, 3500L, 4500L);
       Map<Integer, EvolveRule> stages = new LinkedHashMap<>();
-      stages.put(1, new EvolveRule(1, 5, "Pet_Evolve_Stone_T1", 1));
-      stages.put(2, new EvolveRule(2, 10, "Pet_Evolve_Stone_T2", 2));
-      return new LifecycleRules(10, thresholds, 100, 100, 2, stages);
+      stages.put(1, new EvolveRule(1, 5, "Pet_Evolve_Stone_T1", 1, 1000L));
+      stages.put(2, new EvolveRule(2, 10, "Pet_Evolve_Stone_T2", 2, 2500L));
+      return new LifecycleRules(10, thresholds, 100, 100, 2, stages, TransformRules.defaultRules());
     }
   }
 
@@ -241,9 +384,15 @@ public final class PetAndServantLifecycleService {
             evolve_stage INTEGER NOT NULL,
             summoned INTEGER NOT NULL DEFAULT 0,
             shape_id TEXT NOT NULL DEFAULT '',
+            original_shape_id TEXT NOT NULL DEFAULT '',
+            talent_id TEXT NOT NULL DEFAULT '',
+            status_percentage INTEGER NOT NULL DEFAULT 100,
             updated_at INTEGER NOT NULL
           )
           """);
+      ensurePetColumn(connection, st, "original_shape_id", "TEXT NOT NULL DEFAULT ''");
+      ensurePetColumn(connection, st, "talent_id", "TEXT NOT NULL DEFAULT ''");
+      ensurePetColumn(connection, st, "status_percentage", "INTEGER NOT NULL DEFAULT 100");
       st.execute(
           """
           CREATE INDEX IF NOT EXISTS idx_p19_pet_character_summoned
@@ -306,8 +455,9 @@ public final class PetAndServantLifecycleService {
               """
               INSERT INTO p19_pet_instance (
                 pet_serial, character_id, pet_id, level, exp, satiety, max_satiety,
-                evolve_stage, summoned, shape_id, updated_at
-              ) VALUES (?, ?, ?, 1, 0, ?, ?, 0, 0, ?, ?)
+                evolve_stage, summoned, shape_id, original_shape_id, talent_id,
+                status_percentage, updated_at
+              ) VALUES (?, ?, ?, 1, 0, ?, ?, 0, 0, ?, ?, '', 100, ?)
               """;
           try (PreparedStatement ps = connection.prepareStatement(sql)) {
             ps.setLong(1, petSerial);
@@ -316,7 +466,8 @@ public final class PetAndServantLifecycleService {
             ps.setInt(4, initialSatiety);
             ps.setInt(5, maxSatiety);
             ps.setString(6, normalizedShape);
-            ps.setLong(7, now);
+            ps.setString(7, normalizedShape);
+            ps.setLong(8, now);
             int inserted = ps.executeUpdate();
             if (inserted != 1) {
               throw new LifecycleException(
@@ -334,6 +485,9 @@ public final class PetAndServantLifecycleService {
               0,
               false,
               normalizedShape,
+              normalizedShape,
+              "",
+              100,
               now);
         });
   }
@@ -392,6 +546,9 @@ public final class PetAndServantLifecycleService {
               current.evolveStage(),
               current.summoned(),
               current.shapeId(),
+              current.originalShapeId(),
+              current.talentId(),
+              current.statusPercentage(),
               now);
         });
   }
@@ -435,6 +592,9 @@ public final class PetAndServantLifecycleService {
               current.evolveStage(),
               current.summoned(),
               current.shapeId(),
+              current.originalShapeId(),
+              current.talentId(),
+              current.statusPercentage(),
               now);
         });
   }
@@ -500,6 +660,9 @@ public final class PetAndServantLifecycleService {
               nextStage,
               current.summoned(),
               effectiveShape,
+              current.originalShapeId(),
+              current.talentId(),
+              current.statusPercentage(),
               now);
         });
   }
@@ -557,8 +720,357 @@ public final class PetAndServantLifecycleService {
               current.evolveStage(),
               summoned,
               current.shapeId(),
+              current.originalShapeId(),
+              current.talentId(),
+              current.statusPercentage(),
               now);
         });
+  }
+
+  public PetInstance setPetTalent(long characterId, long petSerial, String talentId) {
+    requirePositive(characterId, "characterId");
+    requirePositive(petSerial, "petSerial");
+    String normalized = talentId == null ? "" : talentId.trim();
+    long now = nowEpochSeconds();
+    return inWriteTxn(
+        connection -> {
+          PetInstance current = loadOwnedPetOrThrow(connection, characterId, petSerial);
+          String sql =
+              """
+              UPDATE p19_pet_instance
+                 SET talent_id = ?, updated_at = ?
+               WHERE pet_serial = ? AND character_id = ?
+              """;
+          try (PreparedStatement ps = connection.prepareStatement(sql)) {
+            ps.setString(1, normalized);
+            ps.setLong(2, now);
+            ps.setLong(3, petSerial);
+            ps.setLong(4, characterId);
+            if (ps.executeUpdate() != 1) {
+              throw new LifecycleException(
+                  Reason.DATABASE_ERROR, "Failed to update pet talent: " + petSerial);
+            }
+          }
+          return new PetInstance(
+              current.petSerial(),
+              current.characterId(),
+              current.petId(),
+              current.level(),
+              current.exp(),
+              current.satiety(),
+              current.maxSatiety(),
+              current.evolveStage(),
+              current.summoned(),
+              current.shapeId(),
+              current.originalShapeId(),
+              normalized,
+              current.statusPercentage(),
+              now);
+        });
+  }
+
+  public static Optional<PetInstance> getPetInTx(
+      Connection connection, long characterId, long petSerial) throws SQLException {
+    if (characterId <= 0L || petSerial <= 0L || !tableExists(connection, TABLE_PET_INSTANCE)) {
+      return Optional.empty();
+    }
+    return findOwnedPet(connection, characterId, petSerial);
+  }
+
+  public static boolean isPetInExpeditionInTx(Connection connection, long petSerial)
+      throws SQLException {
+    return petSerial > 0L && isPetInExpedition(connection, petSerial);
+  }
+
+  public static PetInstance evolvePetInTx(
+      Connection connection,
+      long characterId,
+      long petSerial,
+      String newShapeId,
+      LifecycleRules activeRules,
+      long nowEpochSeconds)
+      throws SQLException {
+    requirePositive(characterId, "characterId");
+    requirePositive(petSerial, "petSerial");
+    Objects.requireNonNull(activeRules, "activeRules");
+    PetInstance current = loadOwnedPetOrThrow(connection, characterId, petSerial);
+    assertNotOnExpedition(connection, petSerial);
+    int nextStage = current.evolveStage() + 1;
+    if (nextStage > activeRules.maxEvolveStage()) {
+      throw new LifecycleException(
+          Reason.EVOLVE_REQUIREMENT_NOT_MET,
+          "Pet already at max evolve stage: " + current.evolveStage());
+    }
+    EvolveRule rule =
+        activeRules
+            .evolveRuleForStage(nextStage)
+            .orElseThrow(
+                () ->
+                    new LifecycleException(
+                        Reason.EVOLVE_REQUIREMENT_NOT_MET,
+                        "No evolve rule configured for stage " + nextStage));
+    if (current.level() < rule.requiredLevel()) {
+      throw new LifecycleException(
+          Reason.EVOLVE_REQUIREMENT_NOT_MET,
+          "Pet level " + current.level() + " below required level " + rule.requiredLevel());
+    }
+    String effectiveShape =
+        newShapeId == null || newShapeId.isBlank() ? current.shapeId() : newShapeId.trim();
+    String sql =
+        """
+        UPDATE p19_pet_instance
+           SET evolve_stage = ?, shape_id = ?, updated_at = ?
+         WHERE pet_serial = ? AND character_id = ?
+        """;
+    try (PreparedStatement ps = connection.prepareStatement(sql)) {
+      ps.setInt(1, nextStage);
+      ps.setString(2, effectiveShape);
+      ps.setLong(3, nowEpochSeconds);
+      ps.setLong(4, petSerial);
+      ps.setLong(5, characterId);
+      if (ps.executeUpdate() != 1) {
+        throw new LifecycleException(
+            Reason.DATABASE_ERROR, "Failed to update evolved pet: " + petSerial);
+      }
+    }
+    return new PetInstance(
+        current.petSerial(),
+        current.characterId(),
+        current.petId(),
+        current.level(),
+        current.exp(),
+        current.satiety(),
+        current.maxSatiety(),
+        nextStage,
+        current.summoned(),
+        effectiveShape,
+        current.originalShapeId(),
+        current.talentId(),
+        current.statusPercentage(),
+        nowEpochSeconds);
+  }
+
+  public static PetInstance transferPetTalentInTx(
+      Connection connection,
+      long characterId,
+      long sourcePetSerial,
+      long targetPetSerial,
+      long nowEpochSeconds)
+      throws SQLException {
+    requirePositive(characterId, "characterId");
+    requirePositive(sourcePetSerial, "sourcePetSerial");
+    requirePositive(targetPetSerial, "targetPetSerial");
+    if (sourcePetSerial == targetPetSerial) {
+      throw new LifecycleException(
+          Reason.INVALID_ARGUMENT, "Source and target pet serials must differ");
+    }
+    PetInstance source = loadOwnedPetOrThrow(connection, characterId, sourcePetSerial);
+    PetInstance target = loadOwnedPetOrThrow(connection, characterId, targetPetSerial);
+    assertNotOnExpedition(connection, sourcePetSerial);
+    assertNotOnExpedition(connection, targetPetSerial);
+    if (source.talentId() == null || source.talentId().isBlank()) {
+      throw new LifecycleException(
+          Reason.TRANSFORM_REQUIREMENT_NOT_MET,
+          "Source pet has no talent to transfer: " + sourcePetSerial);
+    }
+    String updateSql =
+        """
+        UPDATE p19_pet_instance
+           SET talent_id = ?, updated_at = ?
+         WHERE pet_serial = ? AND character_id = ?
+        """;
+    try (PreparedStatement clearSource = connection.prepareStatement(updateSql)) {
+      clearSource.setString(1, "");
+      clearSource.setLong(2, nowEpochSeconds);
+      clearSource.setLong(3, sourcePetSerial);
+      clearSource.setLong(4, characterId);
+      if (clearSource.executeUpdate() != 1) {
+        throw new LifecycleException(
+            Reason.DATABASE_ERROR, "Failed to clear source pet talent: " + sourcePetSerial);
+      }
+    }
+    try (PreparedStatement applyTarget = connection.prepareStatement(updateSql)) {
+      applyTarget.setString(1, source.talentId());
+      applyTarget.setLong(2, nowEpochSeconds);
+      applyTarget.setLong(3, targetPetSerial);
+      applyTarget.setLong(4, characterId);
+      if (applyTarget.executeUpdate() != 1) {
+        throw new LifecycleException(
+            Reason.DATABASE_ERROR, "Failed to apply target pet talent: " + targetPetSerial);
+      }
+    }
+    return new PetInstance(
+        target.petSerial(),
+        target.characterId(),
+        target.petId(),
+        target.level(),
+        target.exp(),
+        target.satiety(),
+        target.maxSatiety(),
+        target.evolveStage(),
+        target.summoned(),
+        target.shapeId(),
+        target.originalShapeId(),
+        source.talentId(),
+        target.statusPercentage(),
+        nowEpochSeconds);
+  }
+
+  public static PetInstance changePetShapeInTx(
+      Connection connection,
+      long characterId,
+      long petSerial,
+      String newShapeId,
+      long nowEpochSeconds)
+      throws SQLException {
+    requirePositive(characterId, "characterId");
+    requirePositive(petSerial, "petSerial");
+    requireNonBlank(newShapeId, "newShapeId");
+    String normalized = newShapeId.trim();
+    PetInstance current = loadOwnedPetOrThrow(connection, characterId, petSerial);
+    assertNotOnExpedition(connection, petSerial);
+    if (normalized.equals(current.shapeId())) {
+      throw new LifecycleException(
+          Reason.TRANSFORM_REQUIREMENT_NOT_MET,
+          "Pet already has shape: " + normalized);
+    }
+    String sql =
+        """
+        UPDATE p19_pet_instance
+           SET shape_id = ?, updated_at = ?
+         WHERE pet_serial = ? AND character_id = ?
+        """;
+    try (PreparedStatement ps = connection.prepareStatement(sql)) {
+      ps.setString(1, normalized);
+      ps.setLong(2, nowEpochSeconds);
+      ps.setLong(3, petSerial);
+      ps.setLong(4, characterId);
+      if (ps.executeUpdate() != 1) {
+        throw new LifecycleException(
+            Reason.DATABASE_ERROR, "Failed to change pet shape: " + petSerial);
+      }
+    }
+    return new PetInstance(
+        current.petSerial(),
+        current.characterId(),
+        current.petId(),
+        current.level(),
+        current.exp(),
+        current.satiety(),
+        current.maxSatiety(),
+        current.evolveStage(),
+        current.summoned(),
+        normalized,
+        current.originalShapeId(),
+        current.talentId(),
+        current.statusPercentage(),
+        nowEpochSeconds);
+  }
+
+  public static PetInstance restorePetShapeInTx(
+      Connection connection, long characterId, long petSerial, long nowEpochSeconds)
+      throws SQLException {
+    requirePositive(characterId, "characterId");
+    requirePositive(petSerial, "petSerial");
+    PetInstance current = loadOwnedPetOrThrow(connection, characterId, petSerial);
+    assertNotOnExpedition(connection, petSerial);
+    String original = current.originalShapeId() == null ? "" : current.originalShapeId();
+    if (original.equals(current.shapeId())) {
+      throw new LifecycleException(
+          Reason.TRANSFORM_REQUIREMENT_NOT_MET,
+          "Pet is already in its original shape: " + petSerial);
+    }
+    String sql =
+        """
+        UPDATE p19_pet_instance
+           SET shape_id = ?, updated_at = ?
+         WHERE pet_serial = ? AND character_id = ?
+        """;
+    try (PreparedStatement ps = connection.prepareStatement(sql)) {
+      ps.setString(1, original);
+      ps.setLong(2, nowEpochSeconds);
+      ps.setLong(3, petSerial);
+      ps.setLong(4, characterId);
+      if (ps.executeUpdate() != 1) {
+        throw new LifecycleException(
+            Reason.DATABASE_ERROR, "Failed to restore pet shape: " + petSerial);
+      }
+    }
+    return new PetInstance(
+        current.petSerial(),
+        current.characterId(),
+        current.petId(),
+        current.level(),
+        current.exp(),
+        current.satiety(),
+        current.maxSatiety(),
+        current.evolveStage(),
+        current.summoned(),
+        original,
+        original,
+        current.talentId(),
+        current.statusPercentage(),
+        nowEpochSeconds);
+  }
+
+  public static PetInstance changePetStatusPercentageInTx(
+      Connection connection,
+      long characterId,
+      long petSerial,
+      int newPercentage,
+      TransformRules transformRules,
+      long nowEpochSeconds)
+      throws SQLException {
+    requirePositive(characterId, "characterId");
+    requirePositive(petSerial, "petSerial");
+    Objects.requireNonNull(transformRules, "transformRules");
+    if (newPercentage < transformRules.minStatusPercentage()
+        || newPercentage > transformRules.maxStatusPercentage()) {
+      throw new LifecycleException(
+          Reason.INVALID_ARGUMENT,
+          "Status percentage out of configured bounds: " + newPercentage);
+    }
+    PetInstance current = loadOwnedPetOrThrow(connection, characterId, petSerial);
+    assertNotOnExpedition(connection, petSerial);
+    String sql =
+        """
+        UPDATE p19_pet_instance
+           SET status_percentage = ?, updated_at = ?
+         WHERE pet_serial = ? AND character_id = ?
+        """;
+    try (PreparedStatement ps = connection.prepareStatement(sql)) {
+      ps.setInt(1, newPercentage);
+      ps.setLong(2, nowEpochSeconds);
+      ps.setLong(3, petSerial);
+      ps.setLong(4, characterId);
+      if (ps.executeUpdate() != 1) {
+        throw new LifecycleException(
+            Reason.DATABASE_ERROR, "Failed to update pet status percentage: " + petSerial);
+      }
+    }
+    return new PetInstance(
+        current.petSerial(),
+        current.characterId(),
+        current.petId(),
+        current.level(),
+        current.exp(),
+        current.satiety(),
+        current.maxSatiety(),
+        current.evolveStage(),
+        current.summoned(),
+        current.shapeId(),
+        current.originalShapeId(),
+        current.talentId(),
+        newPercentage,
+        nowEpochSeconds);
+  }
+
+  public Optional<PetProjection> getPetProjection(long characterId, long petSerial) {
+    return getPet(characterId, petSerial).map(PetProjection::from);
+  }
+
+  public Optional<PetProjection> getActivePetProjection(long characterId) {
+    return getActivePet(characterId).map(PetProjection::from);
   }
 
   public List<PetInstance> listPets(long characterId) {
@@ -570,7 +1082,8 @@ public final class PetAndServantLifecycleService {
       String sql =
           """
           SELECT pet_serial, character_id, pet_id, level, exp, satiety, max_satiety,
-                 evolve_stage, summoned, shape_id, updated_at
+                 evolve_stage, summoned, shape_id, original_shape_id, talent_id,
+                 status_percentage, updated_at
             FROM p19_pet_instance
            WHERE character_id = ?
            ORDER BY pet_serial ASC
@@ -614,7 +1127,8 @@ public final class PetAndServantLifecycleService {
       String sql =
           """
           SELECT pet_serial, character_id, pet_id, level, exp, satiety, max_satiety,
-                 evolve_stage, summoned, shape_id, updated_at
+                 evolve_stage, summoned, shape_id, original_shape_id, talent_id,
+                 status_percentage, updated_at
             FROM p19_pet_instance
            WHERE character_id = ? AND summoned = 1
            LIMIT 1
@@ -982,12 +1496,44 @@ public final class PetAndServantLifecycleService {
                     "Pet not found for character " + characterId + ": " + petSerial));
   }
 
+  private static void assertNotOnExpedition(Connection connection, long petSerial)
+      throws SQLException {
+    if (isPetInExpedition(connection, petSerial)) {
+      throw new LifecycleException(
+          Reason.PET_ON_EXPEDITION,
+          "Pet is currently bound to an active expedition: " + petSerial);
+    }
+  }
+
+  private static void ensurePetColumn(
+      Connection connection, Statement statement, String columnName, String definition)
+      throws SQLException {
+    if (!columnExists(connection, TABLE_PET_INSTANCE, columnName)) {
+      statement.execute(
+          "ALTER TABLE " + TABLE_PET_INSTANCE + " ADD COLUMN " + columnName + " " + definition);
+    }
+  }
+
+  private static boolean columnExists(
+      Connection connection, String tableName, String columnName) throws SQLException {
+    try (PreparedStatement ps = connection.prepareStatement("PRAGMA table_info(" + tableName + ")");
+        ResultSet rs = ps.executeQuery()) {
+      while (rs.next()) {
+        if (columnName.equalsIgnoreCase(rs.getString(2))) {
+          return true;
+        }
+      }
+      return false;
+    }
+  }
+
   private static Optional<PetInstance> findOwnedPet(
       Connection connection, long characterId, long petSerial) throws SQLException {
     String sql =
         """
         SELECT pet_serial, character_id, pet_id, level, exp, satiety, max_satiety,
-               evolve_stage, summoned, shape_id, updated_at
+               evolve_stage, summoned, shape_id, original_shape_id, talent_id,
+               status_percentage, updated_at
           FROM p19_pet_instance
          WHERE pet_serial = ? AND character_id = ?
          LIMIT 1
@@ -1042,7 +1588,10 @@ public final class PetAndServantLifecycleService {
         rs.getInt(8),
         rs.getInt(9) != 0,
         rs.getString(10),
-        rs.getLong(11));
+        rs.getString(11),
+        rs.getString(12),
+        rs.getInt(13),
+        rs.getLong(14));
   }
 
   private static boolean tableExists(Connection connection, String tableName) throws SQLException {
