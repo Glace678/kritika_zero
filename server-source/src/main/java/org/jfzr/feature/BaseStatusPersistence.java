@@ -19,6 +19,8 @@ final class BaseStatusPersistence {
 
   private BaseStatusPersistence() {}
 
+  record OwnedEquipment(long instanceId, String baseStatusGroupId) {}
+
   record BaseStatusState(
       String baseStatusId,
       float currentValue,
@@ -39,13 +41,13 @@ final class BaseStatusPersistence {
     }
   }
 
-  static long resolveOwnedEquipmentInstance(Connection conn, int characterId, int tab, int slot)
-      throws SQLException {
+  static OwnedEquipment resolveOwnedEquipmentInstance(
+      Connection conn, int characterId, int tab, int slot) throws SQLException {
     boolean hasTab = StockLedgerRows.hasColumn(conn, "character_inventory", "tab");
     boolean hasExpire = StockLedgerRows.hasColumn(conn, "character_inventory", "expire_time");
     StringBuilder sql =
         new StringBuilder(
-            "SELECT v.id FROM character_inventory v "
+            "SELECT v.id, i.EquipInfo_BaseStatusId FROM character_inventory v "
                 + "JOIN ItemInfo i ON i.row_id = v.item_row_id AND i.Id = v.item_id "
                 + "WHERE v.character_id = ? ");
     if (hasTab) {
@@ -74,10 +76,14 @@ final class BaseStatusPersistence {
           throw new BusinessRejectionException("Target equipment not owned by character");
         }
         long instanceId = rows.getLong(1);
+        String baseStatusGroupId = rows.getString(2);
         if (rows.next()) {
           throw new BusinessRejectionException("Ambiguous target equipment slot");
         }
-        return instanceId;
+        if (baseStatusGroupId == null || baseStatusGroupId.isBlank()) {
+          throw new BusinessRejectionException("Target equipment has no EquipInfo_BaseStatusId");
+        }
+        return new OwnedEquipment(instanceId, baseStatusGroupId.trim());
       }
     }
   }

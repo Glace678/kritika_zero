@@ -59,21 +59,51 @@ final class EquipmentDefinitionStatus {
     }
   }
 
+  private static final String P12_BASE_STATUS_SOURCE = "P12_BASE_STATUS";
+
   static void readInstanceStatus(Connection connection, long instanceStatusId,
       Map<String, Float> lookup, Map<String, Float> inputLookup, Map<String, Float> localLookup)
       throws Exception {
-    try (PreparedStatement findEquipmentInstanceStatus = connection.prepareStatement(
-             "SELECT kind,status_key,value FROM equipment_instance_status WHERE instance_id=? ORDER"
-             + " BY kind,status_key")) {
+    boolean hasSource = hasColumn(connection, "equipment_instance_status", "source");
+    String sql = hasSource
+        ? "SELECT kind,status_key,value,source FROM equipment_instance_status WHERE instance_id=? ORDER BY kind,status_key"
+        : "SELECT kind,status_key,value FROM equipment_instance_status WHERE instance_id=? ORDER BY kind,status_key";
+    boolean hasBaseStatusOverride = false;
+    try (PreparedStatement findEquipmentInstanceStatus = connection.prepareStatement(sql)) {
       findEquipmentInstanceStatus.setLong(1, instanceStatusId);
 
       try (ResultSet rows = findEquipmentInstanceStatus.executeQuery()) {
         while (rows.next()) {
-          Map<String, Float> target = statusTarget(rows.getString(1), instanceStatusId, lookup, localLookup);
-          target.put(rows.getString(2), rows.getFloat(3));
+          String kind = rows.getString(1);
+          String key = rows.getString(2);
+          float value = rows.getFloat(3);
+          String source = hasSource ? rows.getString(4) : null;
+          Map<String, Float> target = statusTarget(kind, instanceStatusId, lookup, localLookup);
+          if ("STATUS".equals(kind) && P12_BASE_STATUS_SOURCE.equals(source)) {
+            hasBaseStatusOverride = true;
+            target.merge(key, value, Float::sum);
+          } else {
+            target.put(key, value);
+          }
         }
       }
     }
+    if (hasBaseStatusOverride && inputLookup != null) {
+      inputLookup.clear();
+    }
+  }
+
+  private static boolean hasColumn(Connection connection, String table, String column)
+      throws Exception {
+    try (PreparedStatement stmt = connection.prepareStatement("PRAGMA table_info(" + table + ")");
+        ResultSet rows = stmt.executeQuery()) {
+      while (rows.next()) {
+        if (column.equalsIgnoreCase(rows.getString("name"))) {
+          return true;
+        }
+      }
+    }
+    return false;
   }
 
   private static Map<String, Float> statusTarget(String kind, long instance,
