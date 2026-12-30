@@ -14,18 +14,13 @@ import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.Optional;
-import java.util.Set;
 import java.util.WeakHashMap;
-import java.util.concurrent.atomic.AtomicLong;
 import org.jfzr.data.Database;
-import org.jfzr.data.dao.InventoryDao;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 
 final class JewelSocketSchema {
   private static final int MAX_STACK_COUNT = 9999;
-  private static final AtomicLong SERIAL_SEQ =
-      new AtomicLong(((System.currentTimeMillis() & 0x7FFFFFFFL) << 16) ^ 0x4A570000L);
   private static final String JEWEL_SOCKETS_DDL =
       "CREATE TABLE IF NOT EXISTS p12_item_jewel_sockets ("
           + "character_id INTEGER NOT NULL,"
@@ -191,40 +186,19 @@ final class JewelSocketSchema {
     if (tryStackExistingJewelInTx(conn, characterId, itemId, count, targetTab, hasTab)) {
       return;
     }
-    int freeSlot = StockInventoryTransactions.nextUnusedSlot(
-        StockInventoryTransactions.loadUsedSlots(conn, characterId, targetTab, hasTab, Set.of()));
-    if (freeSlot < 0) {
-      throw new BusinessRejectionException("Target inventory tab full");
-    }
-    long uid = SERIAL_SEQ.incrementAndGet();
-    String tabCol = hasTab ? ", tab" : "";
-    String tabVal = hasTab ? ", ?" : "";
-    String sql = "INSERT INTO character_inventory (character_id, slot_key, slot_index, item_serial, "
-        + "item_serial_hi, item_id, item_row_id, grade, durability, stack_count, equipped" + tabCol
-        + ") VALUES (?, ?, ?, ?, ?, ?, 0, 'RARE', 100.0, ?, 0" + tabVal + ")";
-    try (PreparedStatement insert = conn.prepareStatement(sql)) {
-      insert.setInt(1, characterId);
-      insert.setInt(2, InventoryDao.SLOT_KEY_BASE + freeSlot);
-      insert.setInt(3, freeSlot);
-      insert.setLong(4, uid & 0xFFFFFFFFL);
-      insert.setLong(5, (uid >>> 32) & 0xFFFFFFFFL);
-      insert.setString(6, itemId);
-      insert.setInt(7, count);
-      if (hasTab) {
-        insert.setInt(8, targetTab);
-      }
-      if (insert.executeUpdate() != 1) {
-        throw new BusinessRejectionException("Output jewel insert not applied");
-      }
-    }
+    StockInventoryTransactions.grantInventoryItemWithSlotInTx(
+        conn, characterId, itemId, 0L, "RARE", count, targetTab, 0);
   }
 
   private static boolean tryStackExistingJewelInTx(
       Connection conn, int characterId, String itemId, int count, int targetTab, boolean hasTab)
       throws SQLException {
+    boolean hasExpire = StockLedgerRows.hasColumn(conn, "character_inventory", "expire_time");
     String tabFilter = hasTab ? "AND tab = ? " : "";
+    String expireFilter = hasExpire ? "AND COALESCE(expire_time, '') = '' " : "";
     String selectSql = "SELECT id FROM character_inventory WHERE character_id = ? " + tabFilter
-        + "AND item_id = ? AND equipped = 0 AND stack_count + ? <= ? ORDER BY slot_index ASC LIMIT 1";
+        + "AND item_id = ? AND equipped = 0 " + expireFilter
+        + "AND stack_count + ? <= ? ORDER BY slot_index ASC LIMIT 1";
     long rowId = -1L;
     try (PreparedStatement query = conn.prepareStatement(selectSql)) {
       int idx = 1;
@@ -245,7 +219,8 @@ final class JewelSocketSchema {
       return false;
     }
     String updateSql = "UPDATE character_inventory SET stack_count = stack_count + ? "
-        + "WHERE id = ? AND character_id = ? AND equipped = 0 AND stack_count + ? <= ?";
+        + "WHERE id = ? AND character_id = ? AND equipped = 0 " + expireFilter
+        + "AND stack_count + ? <= ?";
     try (PreparedStatement update = conn.prepareStatement(updateSql)) {
       update.setInt(1, count);
       update.setLong(2, rowId);
