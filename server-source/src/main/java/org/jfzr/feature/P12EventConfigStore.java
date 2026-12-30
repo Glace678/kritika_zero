@@ -76,13 +76,25 @@ public final class P12EventConfigStore {
       return false;
     }
     try (Connection connection = stateDao.database().open()) {
-      if (!TradeModels.tableExists(connection, "p12_event_config")) {
-        return false;
-      }
-      return readActiveFlag(connection, eventKey, nowMillis);
+      return isEventActiveInTx(connection, eventKey, nowMillis);
     } catch (SQLException failure) {
       throw new IllegalStateException("Failed to read p12_event_config for " + eventKey, failure);
     }
+  }
+
+  /**
+   * Strictly read-only in-transaction check for whether the named event is active at
+   * {@code nowMillis}. Never creates {@code p12_event_config}.
+   */
+  public static boolean isEventActiveInTx(
+      Connection connection, String eventKey, long nowMillis) throws SQLException {
+    if (connection == null || eventKey == null || eventKey.isBlank()) {
+      return false;
+    }
+    if (!TradeModels.tableExists(connection, "p12_event_config")) {
+      return false;
+    }
+    return readActiveFlag(connection, eventKey, nowMillis);
   }
 
   private static void ensureTable(Connection connection) throws SQLException {
@@ -108,6 +120,9 @@ public final class P12EventConfigStore {
   }
 
   private static boolean withinWindow(long nowMillis, long startAt, long endAt) {
+    if (startAt > 0L && endAt > 0L && startAt > endAt) {
+      return false;
+    }
     boolean afterStart = startAt <= 0L || nowMillis >= startAt;
     boolean beforeEnd = endAt <= 0L || nowMillis <= endAt;
     return afterStart && beforeEnd;

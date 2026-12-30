@@ -129,6 +129,7 @@ public final class P12AttendanceRouletteRegression {
       check(intVal(initCount, "AttendCount") == 0, "initial 0x175A AttendCount=0");
 
       // 2. Day 1 first spin succeeds and synchronizes 0x1725 / 0x175A.
+      P12AttendanceRouletteService.configureEventWindow(dao, true, 0L, 0L);
       Map<String, Object> day1 =
           call(service, dao, actorId, P12EventSessionService.OP_EVENT_ATTEND_ROULETTE);
       check(intVal(day1, "Result") == P12AttendanceRouletteService.RESULT_OK, "day1 Result=0");
@@ -258,6 +259,7 @@ public final class P12AttendanceRouletteRegression {
     try (Database db = new Database(dbPath.toString())) {
       seedStockTables(db, actorId);
       P12WaveStateDao dao = new P12WaveStateDao(db);
+      P12AttendanceRouletteService.configureEventWindow(dao, true, 0L, 0L);
 
       // Day 1 spin credits gold and inventory item atomically.
       Map<String, Object> day1 =
@@ -354,6 +356,7 @@ public final class P12AttendanceRouletteRegression {
         session.characterId(7701);
         session.playerSerial(17701);
         session.account("WireTester");
+        P12AttendanceRouletteService.configureEventWindow(new P12WaveStateDao(db), true, 0L, 0L);
 
         List<Packet> sink = new ArrayList<>();
         P12WaveRouter.dispatch(
@@ -416,6 +419,7 @@ public final class P12AttendanceRouletteRegression {
     int actorId = 8101;
     try (Database db = new Database(dbPath.toString())) {
       P12WaveStateDao dao = new P12WaveStateDao(db);
+      P12AttendanceRouletteService.configureEventWindow(dao, true, 0L, 0L);
 
       // Asia/Shanghai 2026-12-29 05:59:59 (UTC 2026-12-28T21:59:59Z) -> business day 2026-12-28.
       clock.setInstant(Instant.parse("2026-12-28T21:59:59Z"));
@@ -495,6 +499,7 @@ public final class P12AttendanceRouletteRegression {
     int threads = 6;
     try (Database db = new Database(dbPath.toString())) {
       P12WaveStateDao dao = new P12WaveStateDao(db);
+      P12AttendanceRouletteService.configureEventWindow(dao, true, 0L, 0L);
       P12AttendanceRouletteService.ensureSchema(dao);
       ExecutorService pool = Executors.newFixedThreadPool(threads);
       CountDownLatch ready = new CountDownLatch(threads);
@@ -541,6 +546,141 @@ public final class P12AttendanceRouletteRegression {
     }
   }
 
+  private static void verifyEventWindowFailClosed(Path tempDir) throws Exception {
+    Path dbPath = tempDir.resolve("roulette-event-window.db");
+    MutableClock clock = new MutableClock(LocalDate.of(2026, 5, 10), ZoneOffset.UTC);
+    P12AttendanceRouletteService service = new P12AttendanceRouletteService(clock);
+    int actorId = 9001;
+    try (Database db = new Database(dbPath.toString())) {
+      seedStockTables(db, actorId);
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      long now = clock.millis();
+
+      // 1. Unconfigured window: fail-closed with zero DDL and zero wallet/inventory/state writes.
+      assertSpinRejected(service, dao, actorId, "unconfigured window");
+      check(
+          scalarInt(db, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='p12_event_config'") == 0,
+          "unconfigured rejection does not create p12_event_config");
+      check(
+          scalarInt(db, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='p12_attendance_roulette'") == 0,
+          "unconfigured rejection does not create p12_attendance_roulette");
+      check(
+          scalarInt(db, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='p12_attendance_roulette_reward_log'") == 0,
+          "unconfigured rejection does not create p12_attendance_roulette_reward_log");
+      assertStockUnchanged(db, actorId, 1000, 0, "unconfigured window");
+      verifyQueries(service, dao, actorId, 0, 0, 0, "unconfigured read-only queries");
+
+      // Wire router also returns non-zero Result without creating event/roulette tables.
+      try {
+        Session session = new Session("roulette-window-wire", null, null);
+        session.characterId(actorId);
+        session.playerSerial(19001);
+        session.account("WindowTester");
+        List<Packet> sink = new ArrayList<>();
+        P12WaveRouter.dispatch(
+            db, session, new Packet(P12EventSessionService.OP_EVENT_ATTEND_ROULETTE, EMPTY), sink::add);
+        Map<String, Object> wireReply =
+            P12BinaryWireCodec.decodeReply(
+                P12BinaryWireCodec.route(P12EventSessionService.OP_EVENT_ATTEND_ROULETTE),
+                sink.get(0).body());
+        check(intVal(wireReply, "Result") != 0, "wire unconfigured 0x06D8 returns non-zero Result");
+        check(
+            scalarInt(db, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='p12_event_config'") == 0,
+            "wire unconfigured does not create p12_event_config");
+        check(
+            scalarInt(db, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='p12_attendance_roulette'") == 0,
+            "wire unconfigured does not create p12_attendance_roulette");
+        assertStockUnchanged(db, actorId, 1000, 0, "wire unconfigured");
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(db);
+      }
+
+      // 2. Disabled window (enabled=false).
+      P12AttendanceRouletteService.configureEventWindow(dao, false, 0L, 0L);
+      assertSpinRejected(service, dao, actorId, "disabled window");
+      check(
+          scalarInt(db, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='p12_attendance_roulette'") == 0,
+          "disabled rejection does not create p12_attendance_roulette");
+      assertStockUnchanged(db, actorId, 1000, 0, "disabled window");
+
+      // 3. Not-yet-started window (nowMillis < startAtMillis).
+      P12AttendanceRouletteService.configureEventWindow(dao, true, now + 60_000L, now + 120_000L);
+      assertSpinRejected(service, dao, actorId, "not-yet-started window");
+      check(
+          scalarInt(db, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='p12_attendance_roulette'") == 0,
+          "not-yet-started rejection does not create p12_attendance_roulette");
+      assertStockUnchanged(db, actorId, 1000, 0, "not-yet-started window");
+
+      // 4. Expired window (nowMillis > endAtMillis).
+      P12AttendanceRouletteService.configureEventWindow(dao, true, now - 120_000L, now - 60_000L);
+      assertSpinRejected(service, dao, actorId, "expired window");
+      check(
+          scalarInt(db, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='p12_attendance_roulette'") == 0,
+          "expired rejection does not create p12_attendance_roulette");
+      assertStockUnchanged(db, actorId, 1000, 0, "expired window");
+
+      // 5. Inverted window (startAt > endAt) and in-tx check.
+      P12AttendanceRouletteService.configureEventWindow(dao, true, now + 60_000L, now - 60_000L);
+      assertSpinRejected(service, dao, actorId, "inverted window");
+      try (Connection conn = db.open()) {
+        check(
+            !P12EventConfigStore.isEventActiveInTx(
+                conn, P12AttendanceRouletteService.eventKey(null), now),
+            "isEventActiveInTx rejects inverted window");
+      }
+
+      // 6. Active window succeeds; subsequent day after disabling/expiring rejects without mutating state.
+      P12AttendanceRouletteService.configureEventWindow(dao, true, now - 60_000L, now + 60_000L);
+      try (Connection conn = db.open()) {
+        check(
+            P12EventConfigStore.isEventActiveInTx(
+                conn, P12AttendanceRouletteService.eventKey(P12AttendanceRouletteService.DEFAULT_EVENT_ID), now),
+            "isEventActiveInTx accepts active window");
+      }
+      Map<String, Object> activeSpin =
+          call(service, dao, actorId, P12EventSessionService.OP_EVENT_ATTEND_ROULETTE);
+      check(intVal(activeSpin, "Result") == P12AttendanceRouletteService.RESULT_OK, "active window spin ok");
+      int goldAfterActive = 1000 + (int) P12AttendanceRouletteService.rewardForPosition(1).gold();
+      int itemsAfterActive = P12AttendanceRouletteService.rewardForPosition(1).count();
+      assertStockUnchanged(db, actorId, goldAfterActive, itemsAfterActive, "post-active spin");
+
+      clock.advanceDays(1);
+      assertSpinRejected(service, dao, actorId, "expired on next day");
+      check(
+          scalarInt(db, "SELECT total_days FROM p12_attendance_roulette WHERE character_id=" + actorId) == 1,
+          "expired next-day rejection preserves roulette state row");
+      assertStockUnchanged(db, actorId, goldAfterActive, itemsAfterActive, "expired on next day");
+    } finally {
+      deleteDbFiles(dbPath);
+    }
+  }
+
+  private static void assertSpinRejected(
+      P12AttendanceRouletteService service, P12WaveStateDao dao, int actorId, String phase) {
+    boolean rejected = false;
+    try {
+      call(service, dao, actorId, P12EventSessionService.OP_EVENT_ATTEND_ROULETTE);
+    } catch (BusinessRejectionException expected) {
+      rejected = true;
+    }
+    check(rejected, phase + " throws BusinessRejectionException");
+  }
+
+  private static void assertStockUnchanged(
+      Database db, int actorId, int expectedGold, int expectedItems, String phase) throws SQLException {
+    check(
+        scalarInt(db, "SELECT gold FROM game_character WHERE id=" + actorId) == expectedGold,
+        phase + " preserves gold=" + expectedGold);
+    check(
+        scalarInt(
+                db,
+                "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE character_id="
+                    + actorId
+                    + " AND item_id='Event_Bind_EnhanceStone'")
+            == expectedItems,
+        phase + " preserves item count=" + expectedItems);
+  }
+
   private static void deleteDbFiles(Path dbPath) throws Exception {
     Files.deleteIfExists(dbPath);
     Files.deleteIfExists(Path.of(dbPath + "-wal"));
@@ -555,6 +695,7 @@ public final class P12AttendanceRouletteRegression {
       verifyWaveRouterWireRoundTrip(tempDir);
       verifyBusinessDayBoundaryRollbackAndCorruptedDate(tempDir);
       verifyConcurrentSameDaySpinsGrantOnce(tempDir);
+      verifyEventWindowFailClosed(tempDir);
       System.out.println(
           "{\"p12AttendanceRouletteAssertions\":" + assertions + ",\"status\":\"PASS\"}");
     } finally {
