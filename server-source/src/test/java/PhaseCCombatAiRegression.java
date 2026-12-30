@@ -804,15 +804,21 @@ public final class PhaseCCombatAiRegression {
           buffs, (op, b) -> emitted.add(new Packet(op, b)));
       check(buffs.activeBuffs(700, 30L).get(0).stacks() == 1, "DetachById reduced stack");
       P12CombatReports.handle(s, new Packet(P12CombatReports.OP_ADD_FLOOR,
-          new PacketWriter().u32(700).u32(55).bytes(RoleListBuilder.wstr("Floor_Fire")).f32(10.0F).toByteArray()),
+          new PacketWriter()
+              .u16(12769).u16(54659)
+              .u32(700).u32(55).bytes(RoleListBuilder.wstr("Floor_Fire")).f32(10.0F).toByteArray()),
           buffs, null);
-      check(buffs.activeFloors(100L).size() == 1, "_AddBuffFloor added floor");
+      check(buffs.activeFloors(100L).isEmpty(), "_AddBuffFloor temporarily isolated without floor write");
+      buffs.addFloor(new BuffTickScheduler.FloorEffect(
+          700, 55, "Floor_Fire", 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 1.0F, 10_000L, true));
       P12CombatReports.handle(s, new Packet(P12CombatReports.OP_CHANGE_FLOOR,
-          new PacketWriter().u32(700).u32(55).f32(1).f32(2).f32(3).f32(0).f32(0).f32(1).toByteArray()),
+          new PacketWriter()
+              .u16(12769).u16(54659)
+              .u32(700).u32(55).f32(1).f32(2).f32(3).f32(0).f32(0).f32(1).toByteArray()),
           buffs, null);
       check(buffs.activeFloors(100L).get(0).posX() == 1.0F, "ChangeBuffFloorEffect updated pos");
       P12CombatReports.handle(s, new Packet(P12CombatReports.OP_REMOVE_FLOOR,
-          new PacketWriter().u32(700).u32(55).toByteArray()), buffs, null);
+          new PacketWriter().u16(12769).u16(54659).u32(700).u32(55).toByteArray()), buffs, null);
       check(buffs.activeFloors(100L).isEmpty(), "RemoveBuffFloor removed floor");
       P12CombatReports.handle(s, new Packet(P12CombatReports.OP_DEADLY_GAUGE,
           new PacketWriter().u32(700).u32(0).u32(999).toByteArray()), buffs, null);
@@ -824,7 +830,10 @@ public final class PhaseCCombatAiRegression {
           new PacketWriter().u32(700).u64(250).u8(1).toByteArray()), buffs, null);
       check(s.combatPlayerHp() == 750.0, "heal updated player HP");
       P12CombatReports.handle(s, new Packet(P12CombatReports.OP_LOCAL_DEAD, new byte[0]), buffs, null);
-      check(P12CombatReports.stateOf(s).dead, "LocalPlayerDead marks dead");
+      check(!P12CombatReports.stateOf(s).dead, "LocalPlayerDead ignored while HP > 0");
+      s.combatPlayerHp(0.0);
+      P12CombatReports.handle(s, new Packet(P12CombatReports.OP_LOCAL_DEAD, new byte[0]), buffs, null);
+      check(P12CombatReports.stateOf(s).dead, "LocalPlayerDead marks dead when HP <= 0");
       check(buffs.activeBuffs(700, 100L).size() == 1, "death detached non-global buffs only");
       P12CombatReports.handle(s, new Packet(P12CombatReports.OP_DETACH_ALL,
           new PacketWriter().u32(700).u8(1).toByteArray()), buffs, null);

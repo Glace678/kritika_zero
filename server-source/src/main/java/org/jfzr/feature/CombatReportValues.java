@@ -12,21 +12,29 @@ final class CombatReportValues {
   private CombatReportValues() {}
 
   static int readTrailingCount(byte[] body) {
-    if (body.length < 8) {
+    if (body == null || body.length < 8) {
       return 0;
     }
     PacketReader r = new PacketReader(body);
     r.u32();
-    return (int) Math.max(0L, r.u32());
+    return (int) Math.min(Integer.MAX_VALUE, r.u32());
   }
 
   static String readWstr(PacketReader r) {
-    if (r.remaining() < 2) {
-      return "";
+    String value = readWstrStrict(r);
+    return value == null ? "" : value;
+  }
+
+  static String readWstrStrict(PacketReader r) {
+    if (r == null || r.remaining() < 2) {
+      return null;
     }
     int units = r.u16();
-    if (units <= 0 || units * 2 > r.remaining()) {
+    if (units == 0) {
       return "";
+    }
+    if (units * 2 > r.remaining()) {
+      return null;
     }
     byte[] raw = r.bytes(units * 2);
     int len = raw.length >= 2 && raw[raw.length - 1] == 0 && raw[raw.length - 2] == 0
@@ -35,6 +43,9 @@ final class CombatReportValues {
   }
 
   static float readF32(PacketReader r) {
+    if (r == null || r.remaining() < 4) {
+      return Float.NaN;
+    }
     return Float.intBitsToFloat((int) r.u32());
   }
 }

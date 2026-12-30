@@ -10,6 +10,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import org.jfzr.admin.AdminSupport;
+import org.jfzr.combat.BuffTickScheduler;
 import org.jfzr.combat.EncounterGeometry;
 import org.jfzr.combat.HitFeedbackValidator;
 import org.jfzr.combat.SkillCast;
@@ -29,11 +30,15 @@ import org.jfzr.fairplay.telemetry.ObservationStream;
 import org.jfzr.fairplay.telemetry.ReviewFamily;
 import org.jfzr.fairplay.telemetry.SplitCalibration;
 import org.jfzr.feature.P12CombatReports;
+import org.jfzr.feature.SpecialAttackStateService;
 import org.jfzr.gateway.UnifiedOpcodeDispatcher;
 import org.jfzr.handler.CombatActionRouter;
 import org.jfzr.handler.GameHandler;
 import org.jfzr.physics.Vec;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketReader;
+import org.jfzr.protocol.PacketWriter;
+import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.protocol.StageCombatState;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
@@ -219,7 +224,7 @@ public final class P12CombatReportRegression {
       // OP_REBIRTH_POS warp resets baseline -> no false positive on subsequent valid sync
       P12CombatReports.authorizeRebirth(session);
       P12CombatReports.handle(
-          db, session, new Packet(P12CombatReports.OP_REBIRTH_POS, rebirthPoseBody(500f, 0f, 500f)),
+          db, session, new Packet(P12CombatReports.OP_REBIRTH_POS, rebirthPoseBody(700, 500f, 0f, 500f)),
           null, null);
       check(session.scenePosition()[0] == 500f, "rebirth warp updated scenePosition");
       P12CombatReports.handle(
@@ -1065,6 +1070,7 @@ public final class P12CombatReportRegression {
     verifyRebirthGateFlightPhysicsAndClockJitter();
     verifyTelemetryBudgetAndEconomyProtocolHooks();
     verifyProjectileHitDropAudit();
+    verifyAuthGatingFloorIsolationAndValueHardening();
 
     System.out.println("{\"assertions\":" + checks + "}");
   }
@@ -1240,7 +1246,7 @@ public final class P12CombatReportRegression {
     try (Database db = new Database(dbPath.toString())) {
       // INV-2: Alive actor sending forged OP_REBIRTH_POS is rejected even with enforceReports=false
       P12CombatReports.handle(
-          db, session, new Packet(P12CombatReports.OP_REBIRTH_POS, rebirthPoseBody(9000f, 0f, 9000f)),
+          db, session, new Packet(P12CombatReports.OP_REBIRTH_POS, rebirthPoseBody(900, 9000f, 0f, 9000f)),
           null, null);
       check(session.scenePosition()[0] == 10f, "INV-2 alive forged rebirth leaves x unchanged");
       check(
@@ -1250,13 +1256,13 @@ public final class P12CombatReportRegression {
       // Server-authorized rebirth with out-of-bounds or NaN coords is rejected
       P12CombatReports.authorizeRebirth(session);
       P12CombatReports.handle(
-          db, session, new Packet(P12CombatReports.OP_REBIRTH_POS, rebirthPoseBody(Float.NaN, 0f, 0f)),
+          db, session, new Packet(P12CombatReports.OP_REBIRTH_POS, rebirthPoseBody(900, Float.NaN, 0f, 0f)),
           null, null);
       check(session.scenePosition()[0] == 10f, "NaN rebirth rejected");
       check(FairPlayReportBridge.lastSignal(session).kind() == Signal.Kind.GEOMETRY, "NaN rebirth records GEOMETRY");
 
       P12CombatReports.handle(
-          db, session, new Packet(P12CombatReports.OP_REBIRTH_POS, rebirthPoseBody(250_000f, 0f, 0f)),
+          db, session, new Packet(P12CombatReports.OP_REBIRTH_POS, rebirthPoseBody(900, 250_000f, 0f, 0f)),
           null, null);
       check(session.scenePosition()[0] == 10f, "out-of-bounds rebirth rejected");
       check(
@@ -1265,7 +1271,7 @@ public final class P12CombatReportRegression {
 
       // Valid authorized rebirth succeeds and consumes token
       P12CombatReports.handle(
-          db, session, new Packet(P12CombatReports.OP_REBIRTH_POS, rebirthPoseBody(20f, 0f, 20f)),
+          db, session, new Packet(P12CombatReports.OP_REBIRTH_POS, rebirthPoseBody(900, 20f, 0f, 20f)),
           null, null);
       check(session.scenePosition()[0] == 20f, "authorized rebirth updates position");
       check(!P12CombatReports.stateOf(session).rebirthAuthorized, "rebirth authorization consumed");
@@ -1405,6 +1411,186 @@ public final class P12CombatReportRegression {
       }
     } finally {
       P12CombatReports.clearState(session);
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(dir);
+    }
+  }
+
+  private static void verifyAuthGatingFloorIsolationAndValueHardening() throws Exception {
+    Path dir = Files.createTempDirectory("p12-auth-gating-");
+    Path dbPath = dir.resolve("auth.sqlite");
+    Session p1 = new Session("p12-auth-p1", null, Stage.GAME);
+    p1.characterId(501);
+    p1.account("auth_p1");
+    p1.playerSerial(1101);
+    p1.combatPlayerHp(500.0);
+    p1.scenePosition(new float[] {10f, 0f, 10f});
+
+    Session p2 = new Session("p12-auth-p2", null, Stage.GAME);
+    p2.characterId(502);
+    p2.account("auth_p2");
+    p2.playerSerial(2202);
+    p2.combatPlayerHp(500.0);
+
+    try (Database db = new Database(dbPath.toString());
+        BuffTickScheduler buffs = new BuffTickScheduler(null, null)) {
+      // 1. OP_LOCAL_DEAD requires combatPlayerHp <= 0, and dead without token still rejects OP_REBIRTH_POS
+      P12CombatReports.handle(db, p1, new Packet(P12CombatReports.OP_LOCAL_DEAD, new byte[0]), buffs, null);
+      check(!P12CombatReports.stateOf(p1).dead, "OP_LOCAL_DEAD rejected while HP > 0");
+
+      p1.combatPlayerHp(0.0);
+      P12CombatReports.handle(db, p1, new Packet(P12CombatReports.OP_LOCAL_DEAD, new byte[0]), buffs, null);
+      check(P12CombatReports.stateOf(p1).dead, "OP_LOCAL_DEAD accepted when HP <= 0");
+
+      P12CombatReports.handle(
+          db, p1, new Packet(P12CombatReports.OP_REBIRTH_POS, rebirthPoseBody(1101, 200f, 0f, 200f)), buffs, null);
+      check(p1.scenePosition()[0] == 10f, "dead actor without authorizeRebirth rejected");
+      check(
+          FairPlayReportBridge.lastSignal(p1).kind() == Signal.Kind.DISCONTINUITY,
+          "unauthorized rebirth while dead records DISCONTINUITY");
+      check(P12CombatReports.stateOf(p1).dead, "rejected rebirth keeps dead=true");
+
+      // Cross-player serial rejected even with authorizeRebirth, without consuming token
+      P12CombatReports.authorizeRebirth(p1);
+      P12CombatReports.handle(
+          db, p1, new Packet(P12CombatReports.OP_REBIRTH_POS, rebirthPoseBody(2202, 200f, 0f, 200f)), buffs, null);
+      check(p1.scenePosition()[0] == 10f, "cross-serial rebirth rejected");
+      check(P12CombatReports.stateOf(p1).rebirthAuthorized, "cross-serial rebirth does not consume token");
+
+      // Matching serial + token succeeds
+      P12CombatReports.handle(
+          db, p1, new Packet(P12CombatReports.OP_REBIRTH_POS, rebirthPoseBody(1101, 200f, 0f, 200f)), buffs, null);
+      check(p1.scenePosition()[0] == 200f, "authorized matching-serial rebirth succeeds");
+      check(!P12CombatReports.stateOf(p1).dead && !P12CombatReports.stateOf(p1).rebirthAuthorized,
+          "authorized rebirth clears dead and consumes token");
+
+      // 2. OP_RENEW_SECTOR clears only caller's floors, preserving other players' floors
+      long futureEnd = System.currentTimeMillis() + 60_000L;
+      buffs.addFloor(new BuffTickScheduler.FloorEffect(
+          1101, 10, "F_P1", 0f, 0f, 0f, 0f, 0f, 1f, futureEnd, true));
+      buffs.addFloor(new BuffTickScheduler.FloorEffect(
+          2202, 20, "F_P2", 5f, 0f, 5f, 0f, 0f, 1f, futureEnd, true));
+      P12CombatReports.handle(db, p1, new Packet(P12CombatReports.OP_RENEW_SECTOR, new byte[0]), buffs, null);
+      var remainingFloors = buffs.activeFloors(System.currentTimeMillis());
+      check(remainingFloors.size() == 1 && remainingFloors.get(0).ownerSerial() == 2202,
+          "OP_RENEW_SECTOR removes only caller floors and preserves other players");
+
+      // 3. Buff ownership gating across all 4 detach opcodes
+      long nowMs = System.currentTimeMillis();
+      BuffTickScheduler.BuffSpec b1 =
+          new BuffTickScheduler.BuffSpec("B_Own", "CAT_A", 1, 2, 60_000L, 0L, 0, 0, Map.of(), true, false);
+      int p2BuffSerial = buffs.applyBuff(2202, 2202, b1, nowMs).buffSerial();
+      int p1BuffSerial = buffs.applyBuff(1101, 1101, b1, nowMs).buffSerial();
+      // p1 trying to detach p2's buffs via all 4 opcodes must be blocked
+      P12CombatReports.handle(db, p1, new Packet(P12CombatReports.OP_DETACH_ALL,
+          new PacketWriter().u32(2202).u8(1).toByteArray()), buffs, null);
+      P12CombatReports.handle(db, p1, new Packet(P12CombatReports.OP_DETACH_BY_ID,
+          new PacketWriter().u32(2202).bytes(RoleListBuilder.wstr("B_Own")).u16(1).toByteArray()), buffs, null);
+      P12CombatReports.handle(db, p1, new Packet(P12CombatReports.OP_DETACH,
+          new PacketWriter().u32(2202).u32(p2BuffSerial).toByteArray()), buffs, null);
+      P12CombatReports.handle(db, p1, new Packet(P12CombatReports.OP_DETACH_BY_CAT,
+          new PacketWriter().u32(2202).bytes(RoleListBuilder.wstr("CAT_A")).toByteArray()), buffs, null);
+      check(buffs.activeBuffs(2202, nowMs + 10L).size() == 1, "cross-player buff detach blocked");
+      // Own detach succeeds
+      P12CombatReports.handle(db, p1, new Packet(P12CombatReports.OP_DETACH,
+          new PacketWriter().u32(1101).u32(p1BuffSerial).toByteArray()), buffs, null);
+      check(buffs.activeBuffs(1101, nowMs + 10L).isEmpty(), "own buff detach allowed");
+
+      // 4. Floor Key struct_hdr gating, ownership check, finite coords, and OP_ADD_FLOOR isolation
+      // p1 trying to mutate or remove p2's floor (even with valid Key header) must be blocked
+      P12CombatReports.handle(db, p1, new Packet(P12CombatReports.OP_CHANGE_FLOOR,
+          new PacketWriter().u16(12769).u16(54659).u32(2202).u32(20)
+              .f32(99f).f32(0f).f32(0f).f32(0f).f32(0f).f32(1f).toByteArray()), buffs, null);
+      check(buffs.activeFloors(nowMs + 10L).get(0).posX() == 5f, "cross-player OP_CHANGE_FLOOR blocked");
+      P12CombatReports.handle(db, p1, new Packet(P12CombatReports.OP_REMOVE_FLOOR,
+          new PacketWriter().u16(12769).u16(54659).u32(2202).u32(20).toByteArray()), buffs, null);
+      check(buffs.activeFloors(nowMs + 10L).size() == 1, "cross-player OP_REMOVE_FLOOR blocked");
+
+      // Missing/invalid Key header on p2's own floor must be rejected
+      P12CombatReports.handle(db, p2, new Packet(P12CombatReports.OP_CHANGE_FLOOR,
+          new PacketWriter().u32(2202).u32(20)
+              .f32(77f).f32(0f).f32(0f).f32(0f).f32(0f).f32(1f).toByteArray()), buffs, null);
+      check(buffs.activeFloors(nowMs + 10L).get(0).posX() == 5f, "missing Key header OP_CHANGE_FLOOR rejected");
+      // Non-finite coords on p2's own floor with valid Key header must be rejected
+      P12CombatReports.handle(db, p2, new Packet(P12CombatReports.OP_CHANGE_FLOOR,
+          new PacketWriter().u16(12769).u16(54659).u32(2202).u32(20)
+              .f32(Float.NaN).f32(0f).f32(0f).f32(0f).f32(0f).f32(1f).toByteArray()), buffs, null);
+      check(buffs.activeFloors(nowMs + 10L).get(0).posX() == 5f, "NaN OP_CHANGE_FLOOR rejected");
+      // Valid Key header + owner + finite coords updates floor
+      P12CombatReports.handle(db, p2, new Packet(P12CombatReports.OP_CHANGE_FLOOR,
+          new PacketWriter().u16(12769).u16(54659).u32(2202).u32(20)
+              .f32(42f).f32(1f).f32(2f).f32(0f).f32(0f).f32(1f).toByteArray()), buffs, null);
+      check(buffs.activeFloors(nowMs + 10L).get(0).posX() == 42f, "valid Key+owner OP_CHANGE_FLOOR applied");
+
+      // OP_ADD_FLOOR is temporarily isolated: no floor written, floorOpCount unchanged
+      int opsBeforeAdd = P12CombatReports.stateOf(p2).floorOpCount;
+      P12CombatReports.handle(db, p2, new Packet(P12CombatReports.OP_ADD_FLOOR,
+          new PacketWriter().u16(12769).u16(54659).u32(2202).u32(99)
+              .bytes(RoleListBuilder.wstr("F_Blocked")).f32(Float.NaN).toByteArray()), buffs, null);
+      check(buffs.activeFloors(nowMs + 10L).size() == 1, "OP_ADD_FLOOR does not add floor while isolated");
+      check(P12CombatReports.stateOf(p2).floorOpCount == opsBeforeAdd, "OP_ADD_FLOOR does not increment floorOpCount");
+
+      // Valid Key header + owner removes p2's floor
+      P12CombatReports.handle(db, p2, new Packet(P12CombatReports.OP_REMOVE_FLOOR,
+          new PacketWriter().u16(12769).u16(54659).u32(2202).u32(20).toByteArray()), buffs, null);
+      check(buffs.activeFloors(nowMs + 10L).isEmpty(), "valid Key+owner OP_REMOVE_FLOOR applied");
+
+      // 5. OP_DEADLY_GAUGE serial check, server-side baseline overflow guard, and MAX_GAUGE cap
+      P12CombatReports.handle(db, p1, new Packet(P12CombatReports.OP_DEADLY_GAUGE,
+          new PacketWriter().u32(2202).u32(0).u32(50).toByteArray()), buffs, null);
+      check(P12CombatReports.stateOf(p1).deadlyGauge == 0, "cross-serial deadly gauge ignored");
+
+      // Overflow spoof: oldGauge=Integer.MIN_VALUE, newGauge=Integer.MAX_VALUE
+      P12CombatReports.handle(db, p1, new Packet(P12CombatReports.OP_DEADLY_GAUGE,
+          new PacketWriter().u32(1101).u32(Integer.MIN_VALUE).u32(Integer.MAX_VALUE).toByteArray()), buffs, null);
+      check(P12CombatReports.stateOf(p1).deadlyGauge == 0, "deadly gauge int overflow spoof rejected");
+      check(P12CombatReports.stateOf(p1).rejectedGaugeSpikes == 1, "deadly gauge overflow increments rejectedGaugeSpikes");
+
+      // Negative newGauge rejected
+      P12CombatReports.handle(db, p1, new Packet(P12CombatReports.OP_DEADLY_GAUGE,
+          new PacketWriter().u32(1101).u32(0).u32(-1).toByteArray()), buffs, null);
+      check(P12CombatReports.stateOf(p1).rejectedGaugeSpikes == 2, "negative deadly gauge rejected");
+
+      // Step up to MAX_GAUGE and verify cap at SpecialAttackStateService.MAX_GAUGE (1000)
+      for (int step = 100; step <= 1100; step += 100) {
+        P12CombatReports.handle(db, p1, new Packet(P12CombatReports.OP_DEADLY_GAUGE,
+            new PacketWriter().u32(1101).u32(0).u32(step).toByteArray()), buffs, null);
+      }
+      check(P12CombatReports.stateOf(p1).deadlyGauge == SpecialAttackStateService.MAX_GAUGE,
+          "deadly gauge capped at SpecialAttackStateService.MAX_GAUGE");
+
+      // 6. CombatReportValues readTrailingCount null/u32 overflow & readWstrStrict truncation vs empty
+      int hpBefore = P12CombatReports.stateOf(p1).hpBatchCount;
+      byte[] overflowHpBatch = new byte[8];
+      put32(overflowHpBatch, 0, 1);
+      put32(overflowHpBatch, 4, 0x80000000);
+      P12CombatReports.handle(db, p1, new Packet(P12CombatReports.OP_CHANGE_HP_RESULTS, overflowHpBatch), buffs, null);
+      check(P12CombatReports.stateOf(p1).hpBatchCount == hpBefore + 256,
+          "OP_CHANGE_HP_RESULTS 0x80000000 clamps positively instead of subtracting");
+
+      Class<?> valuesCls = Class.forName("org.jfzr.feature.CombatReportValues");
+      Method readTrailing = valuesCls.getDeclaredMethod("readTrailingCount", byte[].class);
+      readTrailing.setAccessible(true);
+      check(((Integer) readTrailing.invoke(null, new Object[] {null})) == 0, "readTrailingCount null returns 0");
+      byte[] maxU32 = new byte[8];
+      put32(maxU32, 0, 1);
+      put32(maxU32, 4, -1);
+      check(((Integer) readTrailing.invoke(null, new Object[] {maxU32})) == Integer.MAX_VALUE,
+          "readTrailingCount 0xFFFFFFFF clamps to Integer.MAX_VALUE");
+
+      Method readWstrStrict = valuesCls.getDeclaredMethod("readWstrStrict", PacketReader.class);
+      readWstrStrict.setAccessible(true);
+      check("".equals(readWstrStrict.invoke(null, new PacketReader(new byte[] {0, 0}))),
+          "readWstrStrict 0-unit empty string returns empty string");
+      check("".equals(readWstrStrict.invoke(null, new PacketReader(RoleListBuilder.wstr("")))),
+          "readWstrStrict NUL empty string returns empty string");
+      check(readWstrStrict.invoke(null, new PacketReader(new byte[] {10, 0, 65, 0})) == null,
+          "readWstrStrict truncated payload returns null");
+      check(readWstrStrict.invoke(null, new PacketReader(new byte[] {1})) == null,
+          "readWstrStrict short header returns null");
+    } finally {
+      P12CombatReports.clearState(p1);
+      P12CombatReports.clearState(p2);
       Files.deleteIfExists(dbPath);
       Files.deleteIfExists(dir);
     }
