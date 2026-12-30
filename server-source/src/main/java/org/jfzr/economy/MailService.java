@@ -319,14 +319,16 @@ public final class MailService {
       int gold, long dia, long quartz, String senderName, String mailKind, EscrowedItemSpec item)
       throws SQLException {
     ensureSchema(connection);
-    Long existing = receipt(connection, owner, sourceKey);
-    if (existing != null) {
-      return existing;
-    }
     String safeSender = senderName == null || senderName.isBlank() ? DEFAULT_SENDER : senderName;
     String safeKind = mailKind == null || mailKind.isBlank() ? "SYSTEM" : mailKind;
     String itemId = item == null ? "" : item.itemId();
     int count = item == null ? 0 : item.stackCount();
+    Long existing = receipt(connection, owner, sourceKey);
+    if (existing != null) {
+      MailRows.requireEscrowDelivery(connection, owner, existing, title, content,
+          gold, dia, quartz, safeSender, safeKind, item);
+      return existing;
+    }
     long mailId = insertMail(connection, owner, title, content, gold, itemId, count);
     insertMailMeta(connection, mailId, 0L, safeSender, dia, quartz, safeKind);
     if (item != null) {

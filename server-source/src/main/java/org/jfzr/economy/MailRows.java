@@ -72,6 +72,24 @@ final class MailRows {
     }
   }
 
+  static void requireEscrowDelivery(Connection conn, long owner, long id, String title,
+      String content, int gold, long dia, long quartz, String senderName, String kind,
+      EscrowedItemSpec item) throws SQLException {
+    Message saved = getAny(conn, owner, id);
+    String itemId = item == null ? "" : item.itemId();
+    int count = item == null ? 0 : item.stackCount();
+    if (!saved.title().equals(title) || !saved.content().equals(content) || saved.gold() != gold
+        || !saved.item().equals(itemId) || saved.count() != count) {
+      throw new SQLException("Mail source key collision");
+    }
+    requireMailMeta(conn, id, 0L, senderName, dia, quartz, kind);
+    // Claiming or deleting a mail does not erase its original attachment identity.
+    List<EscrowedItemSpec> expected = item == null ? List.of() : List.of(item);
+    if (!loadAttachments(conn, id, false).equals(expected)) {
+      throw new SQLException("Mail source key collision: different attachments");
+    }
+  }
+
   static void requireKnownItem(Connection connection, String item) throws SQLException {
     try (var query = connection.prepareStatement("SELECT 1 FROM ItemInfo WHERE Id=? LIMIT 1")) {
       query.setString(1, item);
@@ -211,6 +229,11 @@ final class MailRows {
     if (EconomyTransaction.change(conn, sql, mailId, senderId, senderName, dia, quartz, mailKind) != 1) {
       throw new SQLException("Mail currency metadata was not stored");
     }
+    requireMailMeta(conn, mailId, senderId, senderName, dia, quartz, mailKind);
+  }
+
+  private static void requireMailMeta(Connection conn, long mailId, long senderId,
+      String senderName, long dia, long quartz, String mailKind) throws SQLException {
     try (var query = conn.prepareStatement("""
         SELECT sender_id,sender_name,dia,quartz,mail_kind FROM mail_currency_meta WHERE mail_id=?
         """)) {
@@ -253,10 +276,16 @@ final class MailRows {
 
   static List<EscrowedItemSpec> loadHeldAttachments(Connection conn, long mailId)
       throws SQLException {
+    return loadAttachments(conn, mailId, true);
+  }
+
+  private static List<EscrowedItemSpec> loadAttachments(Connection conn, long mailId,
+      boolean heldOnly) throws SQLException {
     var out = new ArrayList<EscrowedItemSpec>();
+    String state = heldOnly ? " AND state='HELD'" : "";
     String sql = "SELECT item_uid,origin_uid,item_id,item_row_id,grade,durability,stack_count,"
         + "enhance_level,option_choice,tab,origin_slot FROM mail_attachments "
-        + "WHERE mail_id=? AND state='HELD' ORDER BY attach_id";
+        + "WHERE mail_id=?" + state + " ORDER BY attach_id";
     try (PreparedStatement stmt = conn.prepareStatement(sql)) {
       stmt.setLong(1, mailId);
       try (ResultSet rows = stmt.executeQuery()) {

@@ -17,6 +17,10 @@ final class OrdinaryMailReceiptRegression {
 
   static void run(Database db, String mode) throws Exception {
     var mail = new MailService(db);
+    if (mode.startsWith("escrow-replay-")) {
+      escrowReplay(db, mail, mode.substring("escrow-replay-".length()));
+      return;
+    }
     long existing = setup(db, mail, mode);
     if (!mode.endsWith("-normal")) {
       failureAndRollback(db, mail, mode, existing);
@@ -27,6 +31,55 @@ final class OrdinaryMailReceiptRegression {
     String sha = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
         .digest(normal.getBytes(StandardCharsets.UTF_8)));
     System.out.println("PASS ordinary mail " + mode + " exact rollback/retry " + sha);
+  }
+
+  private static void escrowReplay(Database db, MailService mail, String mode) throws Exception {
+    var item = new TradeModels.EscrowedItemSpec(990001, 990001, "Equip_Blade_01", 10,
+        "RARE", 95.0, 1, 7, "CRIT+5", 0, 0);
+    long existing = replayDelivery(db, "Original award", 3, 5, 7, "Fixture", item);
+    require(replayDelivery(db, "Original award", 3, 5, 7, "Fixture", item) == existing,
+        "same escrow receipt changed id");
+    if (mode.equals("normal")) {
+      var claim = mail.claimDetailed(2, existing);
+      require(claim.gold() == 5003 && claim.dia() == 1005 && claim.quartz() == 7,
+          "normal original escrow currencies");
+      require(scalar(db, "SELECT count(*) FROM character_inventory WHERE character_id=2 AND item_serial=990001") == 1,
+          "original item claimed once");
+      mail.remove(2, existing);
+      var before = rows(db, true);
+      require(replayDelivery(db, "Original award", 3, 5, 7, "Fixture", item) == existing
+          && before.equals(rows(db, true)), "deleted claimed escrow receipt must replay without writes");
+      System.out.println("PASS exact escrow before and after claim/deletion");
+      return;
+    }
+    if (mode.equals("missing-meta")) {
+      execute(db, "DELETE FROM mail_currency_meta WHERE mail_id=" + existing);
+    } else if (mode.equals("missing-item")) {
+      execute(db, "DELETE FROM mail_attachments WHERE mail_id=" + existing);
+    } else if (mode.equals("item-field")) {
+      execute(db, "UPDATE mail_attachments SET option_choice='DIFFERENT' WHERE mail_id=" + existing);
+    }
+    var before = rows(db, true);
+    try {
+      String title = mode.equals("message") ? "Changed award" : "Original award";
+      int gold = mode.equals("gold") ? 4 : 3;
+      long dia = mode.equals("dia") ? 6 : 5;
+      long quartz = mode.equals("quartz") ? 8 : 7;
+      String sender = mode.equals("sender") ? "Other" : "Fixture";
+      var attachment = mode.equals("different-item") ? null : item;
+      replayDelivery(db, title, gold, dia, quartz, sender, attachment);
+      throw new AssertionError("Conflicting escrow receipt returned success: " + mode);
+    } catch (SQLException expected) {
+      require(expected.getMessage().startsWith("Mail "), "wrong failure: " + expected.getMessage());
+    }
+    require(before.equals(rows(db, true)), "conflicting escrow replay changed stored rows");
+    System.out.println("PASS conflicting escrow rollback " + mode);
+  }
+
+  private static long replayDelivery(Database db, String title, int gold, long dia, long quartz,
+      String sender, TradeModels.EscrowedItemSpec item) throws Exception {
+    return TradeModels.runImmediate(db, conn -> MailService.deliverEscrowedItem(
+        conn, 2, "owned-escrow-replay", title, "Receipt", gold, dia, quartz, sender, "AUCTION", item));
   }
 
   private static long setup(Database db, MailService mail, String mode) throws Exception {

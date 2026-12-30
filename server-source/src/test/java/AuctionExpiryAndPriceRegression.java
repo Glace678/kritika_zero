@@ -14,6 +14,8 @@ final class AuctionExpiryAndPriceRegression {
       case "--listing-buyout-limit" -> priceRange(db, true);
       case "--listing-bid-limit" -> priceRange(db, false);
       case "--listing-expiry-pages" -> expiryPages(db);
+      case "--listing-expiry-mail-collision" -> staleMailReceipt(db, false);
+      case "--listing-expiry-proceeds-collision" -> staleMailReceipt(db, true);
       case "--listing-bid-insert-ignored", "--listing-bid-insert-deleted", "--listing-bid-close-ignored",
           "--listing-bid-listing-rewritten", "--listing-buyout-fee-ignored", "--listing-buyout-bid-ignored",
           "--listing-expiry-fee-ignored", "--listing-expiry-fee-deleted",
@@ -21,6 +23,34 @@ final class AuctionExpiryAndPriceRegression {
       default -> throw new IllegalArgumentException("Unknown listing regression");
     }
     System.out.println("PASS " + operation);
+  }
+
+  private static void staleMailReceipt(Database db, boolean won) throws Exception {
+    var mail = new org.jfzr.economy.MailService(db);
+    long id = Phase9Auction.listItem(db, 1, 0, 0, 1, 1000, 100, 1, 1000).listingId();
+    if (won) {
+      Phase9Auction.placeBid(db, 2, id, 300, 1001);
+    }
+    long seller = count(db, "SELECT gold FROM game_character WHERE id=1");
+    long buyer = count(db, "SELECT gold FROM game_character WHERE id=2");
+    String key = (won ? "auction:proceeds:" : "auction:expire:") + id;
+    long stale = mail.deliver(1, key, "Unrelated historical receipt", "Owned fixture", 0, "", 0);
+    var before = snapshot(db, id);
+    try {
+      Phase9Auction.settleExpiredListings(db, 87400);
+      throw new AssertionError("Auction settlement with conflicting mail receipt returned success");
+    } catch (SQLException expected) {
+      require(expected.getMessage().startsWith("Mail "), "wrong receipt failure");
+    }
+    require(before.equals(snapshot(db, id)), "stale receipt escaped transaction rollback");
+    // Remove only the intentionally injected fixture conflict; exercise the untouched real retry.
+    try (var conn = db.open(); var stmt = conn.createStatement()) {
+      stmt.execute("DELETE FROM p4_mail_delivery WHERE mail_id=" + stale);
+      stmt.execute("DELETE FROM track2_mail WHERE id=" + stale);
+    }
+    Phase9Auction.settleExpiredListings(db, 87400);
+    verifyExpiryRetry(db, Phase9Auction.getListing(db, id), !won, seller, buyer);
+    System.out.println("PASS auction conflicting receipt rolled back and normal retry paid once");
   }
 
   private static void atomicHistory(Database db, String mode) throws Exception {
