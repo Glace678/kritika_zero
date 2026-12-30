@@ -154,6 +154,17 @@ final class GmDataOperations {
             + "source_audit_id INTEGER NOT NULL, "
             + "rolled_back_at INTEGER NOT NULL, "
             + "rolled_back_by TEXT NOT NULL)");
+    update(
+        connection,
+        "CREATE TABLE IF NOT EXISTS p9_gm_mail_idempotency("
+            + "idempotency_key TEXT PRIMARY KEY, "
+            + "actor TEXT NOT NULL, "
+            + "payload_hash TEXT NOT NULL, "
+            + "batch_id TEXT NOT NULL, "
+            + "batch_milestone INTEGER NOT NULL, "
+            + "audit_id INTEGER NOT NULL, "
+            + "sent_count INTEGER NOT NULL, "
+            + "created_at INTEGER NOT NULL)");
   }
 
   private static final String RECENT_AUDIT_COLUMNS =
