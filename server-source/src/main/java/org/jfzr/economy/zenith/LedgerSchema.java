@@ -31,7 +31,8 @@ final class LedgerSchema {
         side INTEGER NOT NULL CHECK(side IN (-1,1) AND side * delta_amount > 0),
         opposite INTEGER GENERATED ALWAYS AS (-delta_amount) STORED,
         PRIMARY KEY(tx_id,pair_no,side),
-        CHECK(source_account <> sink_account AND length(asset_type)>0),
+        CHECK(length(trim(source_account))>0 AND length(trim(sink_account))>0
+              AND source_account <> sink_account AND length(asset_type)>0),
         CHECK((asset_type IN ('GOLD','DIA') AND item_uid=0)
               OR (asset_type GLOB 'ITEM:?*' AND item_uid<>0)),
         CHECK(balance_after>=0 OR (side<0 AND source_account GLOB 'system:*')
