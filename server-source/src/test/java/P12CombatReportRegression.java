@@ -10,6 +10,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import org.jfzr.admin.AdminSupport;
+import org.jfzr.combat.BuffTickScheduler;
 import org.jfzr.combat.EncounterGeometry;
 import org.jfzr.combat.HitFeedbackValidator;
 import org.jfzr.combat.SkillCast;
@@ -28,12 +29,16 @@ import org.jfzr.fairplay.telemetry.MotionFilter;
 import org.jfzr.fairplay.telemetry.ObservationStream;
 import org.jfzr.fairplay.telemetry.ReviewFamily;
 import org.jfzr.fairplay.telemetry.SplitCalibration;
+import org.jfzr.feature.CombatReportValues;
 import org.jfzr.feature.P12CombatReports;
 import org.jfzr.gateway.UnifiedOpcodeDispatcher;
 import org.jfzr.handler.CombatActionRouter;
 import org.jfzr.handler.GameHandler;
 import org.jfzr.physics.Vec;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketReader;
+import org.jfzr.protocol.PacketWriter;
+import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.protocol.StageCombatState;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
@@ -219,7 +224,7 @@ public final class P12CombatReportRegression {
       // OP_REBIRTH_POS warp resets baseline -> no false positive on subsequent valid sync
       P12CombatReports.authorizeRebirth(session);
       P12CombatReports.handle(
-          db, session, new Packet(P12CombatReports.OP_REBIRTH_POS, rebirthPoseBody(500f, 0f, 500f)),
+          db, session, new Packet(P12CombatReports.OP_REBIRTH_POS, rebirthPoseBody(700, 500f, 0f, 500f)),
           null, null);
       check(session.scenePosition()[0] == 500f, "rebirth warp updated scenePosition");
       P12CombatReports.handle(
@@ -1066,6 +1071,10 @@ public final class P12CombatReportRegression {
     verifyTelemetryBudgetAndEconomyProtocolHooks();
     verifyProjectileHitDropAudit();
     verifyHitRateLimitEvictionAndRangeFailClosed();
+    verifyDeathRebirthOwnershipAndRadiusHardening();
+    verifySectorRenewAndCrossPlayerBuffFloorIsolation();
+    verifyDeadlyGaugeAndCombatReportValuesHardening();
+    verifyNativeFloorWireDecodingAndValidation();
 
     System.out.println("{\"assertions\":" + checks + "}");
   }
@@ -1241,7 +1250,7 @@ public final class P12CombatReportRegression {
     try (Database db = new Database(dbPath.toString())) {
       // INV-2: Alive actor sending forged OP_REBIRTH_POS is rejected even with enforceReports=false
       P12CombatReports.handle(
-          db, session, new Packet(P12CombatReports.OP_REBIRTH_POS, rebirthPoseBody(9000f, 0f, 9000f)),
+          db, session, new Packet(P12CombatReports.OP_REBIRTH_POS, rebirthPoseBody(900, 9000f, 0f, 9000f)),
           null, null);
       check(session.scenePosition()[0] == 10f, "INV-2 alive forged rebirth leaves x unchanged");
       check(
@@ -1251,13 +1260,13 @@ public final class P12CombatReportRegression {
       // Server-authorized rebirth with out-of-bounds or NaN coords is rejected
       P12CombatReports.authorizeRebirth(session);
       P12CombatReports.handle(
-          db, session, new Packet(P12CombatReports.OP_REBIRTH_POS, rebirthPoseBody(Float.NaN, 0f, 0f)),
+          db, session, new Packet(P12CombatReports.OP_REBIRTH_POS, rebirthPoseBody(900, Float.NaN, 0f, 0f)),
           null, null);
       check(session.scenePosition()[0] == 10f, "NaN rebirth rejected");
       check(FairPlayReportBridge.lastSignal(session).kind() == Signal.Kind.GEOMETRY, "NaN rebirth records GEOMETRY");
 
       P12CombatReports.handle(
-          db, session, new Packet(P12CombatReports.OP_REBIRTH_POS, rebirthPoseBody(250_000f, 0f, 0f)),
+          db, session, new Packet(P12CombatReports.OP_REBIRTH_POS, rebirthPoseBody(900, 250_000f, 0f, 0f)),
           null, null);
       check(session.scenePosition()[0] == 10f, "out-of-bounds rebirth rejected");
       check(
@@ -1266,7 +1275,7 @@ public final class P12CombatReportRegression {
 
       // Valid authorized rebirth succeeds and consumes token
       P12CombatReports.handle(
-          db, session, new Packet(P12CombatReports.OP_REBIRTH_POS, rebirthPoseBody(20f, 0f, 20f)),
+          db, session, new Packet(P12CombatReports.OP_REBIRTH_POS, rebirthPoseBody(900, 20f, 0f, 20f)),
           null, null);
       check(session.scenePosition()[0] == 20f, "authorized rebirth updates position");
       check(!P12CombatReports.stateOf(session).rebirthAuthorized, "rebirth authorization consumed");
@@ -1569,8 +1578,337 @@ public final class P12CombatReportRegression {
           !SessionObservations.list(db).isEmpty(),
           "recordIntegrityViolation fell back to SessionObservations without throwing on faulty combatDb");
     } finally {
+  private static byte[] addFloorNativeBody(
+      int creator, int serial, String infoId, int floorPointCount,
+      float px, float py, float pz, float dx, float dy, float dz, float duration) {
+    PacketWriter w =
+        new PacketWriter()
+            .u16(12769).u16(54659) // Key struct_hdr
+            .u32(creator).u32(serial)
+            .u16(54126).u16(28574) // Floor struct_hdr
+            .bytes(RoleListBuilder.wstr(infoId))
+            .u32(0x1234) // InfoHash
+            .u16(29266).u16(14652).u32(floorPointCount); // FloorPoints array
+    for (int i = 0; i < floorPointCount; i++) {
+      w.f32(1.0F).f32(2.0F);
+    }
+    return w.f32(0.0F).f32(10.0F) // HeightRange
+        .f32(px).f32(pz) // Center
+        .f32(5.0F) // Radius
+        .u16(17938).u16(7199) // Effect struct_hdr
+        .f32(px).f32(py).f32(pz) // Position
+        .f32(dx).f32(dy).f32(dz) // Direction
+        .f32(1.0F).f32(1.0F).f32(1.0F) // Scale
+        .u8(0) // Following
+        .f32(duration) // Duration
+        .toByteArray();
+  }
+
+  private static byte[] changeFloorNativeBody(
+      int creator, int serial, float px, float py, float pz, float dx, float dy, float dz) {
+    return new PacketWriter()
+        .u16(12769).u16(54659)
+        .u32(creator).u32(serial)
+        .f32(px).f32(py).f32(pz)
+        .f32(dx).f32(dy).f32(dz)
+        .toByteArray();
+  }
+
+  private static byte[] removeFloorNativeBody(int creator, int serial) {
+    return new PacketWriter().u16(12769).u16(54659).u32(creator).u32(serial).toByteArray();
+  }
+
+  private static void verifyDeathRebirthOwnershipAndRadiusHardening() throws Exception {
+    Path dir = Files.createTempDirectory("p12-death-rebirth-hardening-");
+    Path dbPath = dir.resolve("death.sqlite");
+    String prevRequireToken = System.getProperty(P12CombatReports.REBIRTH_REQUIRE_TOKEN_PROP);
+    Session session = new Session("p12-death-hardening", null, Stage.GAME);
+    session.characterId(501);
+    session.account("death_tester");
+    session.playerSerial(1100);
+    session.combatPlayerHp(500.0);
+    session.scenePosition(new float[] {100.0F, 0.0F, 100.0F});
+    try (Database db = new Database(dbPath.toString());
+        BuffTickScheduler buffs = new BuffTickScheduler(null, null)) {
+      BuffTickScheduler.BuffSpec nonGlobal =
+          new BuffTickScheduler.BuffSpec("B_Atk", "ATK", 1, 1, 60_000L, 0L, 0, 0, Map.of(), true, false);
+      buffs.applyBuff(1100, 1100, nonGlobal, System.currentTimeMillis());
+
+      // Alive player forging OP_LOCAL_DEAD is rejected and buffs remain intact
+      P12CombatReports.handle(db, session, new Packet(P12CombatReports.OP_LOCAL_DEAD, new byte[0]), buffs, null);
+      check(!P12CombatReports.stateOf(session).dead, "alive OP_LOCAL_DEAD keeps dead=false");
+      check(P12CombatReports.stateOf(session).deathPosition == null, "alive OP_LOCAL_DEAD leaves deathPosition null");
+      check(buffs.activeBuffs(1100, System.currentTimeMillis()).size() == 1, "alive OP_LOCAL_DEAD keeps non-global buff");
+
+      // Subsequent OP_REBIRTH_POS while alive is rejected with DISCONTINUITY
+      P12CombatReports.handle(
+          db, session, new Packet(P12CombatReports.OP_REBIRTH_POS, rebirthPoseBody(1100, 5000f, 0f, 5000f)),
+          buffs, null);
+      check(session.scenePosition()[0] == 100.0F, "alive OP_REBIRTH_POS after forged death rejected");
+      check(
+          FairPlayReportBridge.lastSignal(session).kind() == Signal.Kind.DISCONTINUITY,
+          "alive OP_REBIRTH_POS after forged death records DISCONTINUITY");
+
+      // Zero HP allows OP_LOCAL_DEAD
+      session.combatPlayerHp(0.0);
+      P12CombatReports.handle(db, session, new Packet(P12CombatReports.OP_LOCAL_DEAD, new byte[0]), buffs, null);
+      check(P12CombatReports.stateOf(session).dead, "zero-HP OP_LOCAL_DEAD sets dead=true");
+      check(buffs.activeBuffs(1100, System.currentTimeMillis()).isEmpty(), "zero-HP OP_LOCAL_DEAD detaches non-global buff");
+
+      // Mismatched serial in OP_REBIRTH_POS rejected
+      P12CombatReports.handle(
+          db, session, new Packet(P12CombatReports.OP_REBIRTH_POS, rebirthPoseBody(2200, 110f, 0f, 100f)),
+          buffs, null);
+      check(P12CombatReports.stateOf(session).dead, "foreign serial OP_REBIRTH_POS rejected");
+      check(
+          FairPlayReportBridge.lastSignal(session).kind() == Signal.Kind.DISCONTINUITY,
+          "foreign serial OP_REBIRTH_POS records DISCONTINUITY");
+
+      // Dead without token cannot teleport far from deathPosition
+      P12CombatReports.handle(
+          db, session, new Packet(P12CombatReports.OP_REBIRTH_POS, rebirthPoseBody(1100, 5000f, 0f, 100f)),
+          buffs, null);
+      check(P12CombatReports.stateOf(session).dead, "far unauthorized OP_REBIRTH_POS rejected");
+      check(session.scenePosition()[0] == 100.0F, "far unauthorized OP_REBIRTH_POS keeps position");
+
+      // Strict token mode blocks even in-place rebirth without token
+      System.setProperty(P12CombatReports.REBIRTH_REQUIRE_TOKEN_PROP, "true");
+      P12CombatReports.handle(
+          db, session, new Packet(P12CombatReports.OP_REBIRTH_POS, rebirthPoseBody(1100, 110f, 0f, 100f)),
+          buffs, null);
+      check(P12CombatReports.stateOf(session).dead, "token-required mode blocks local radius rebirth");
+      System.clearProperty(P12CombatReports.REBIRTH_REQUIRE_TOKEN_PROP);
+
+      // Default transitional mode allows local rebirth within 150 radius
+      P12CombatReports.handle(
+          db, session, new Packet(P12CombatReports.OP_REBIRTH_POS, rebirthPoseBody(1100, 150f, 0f, 100f)),
+          buffs, null);
+      check(!P12CombatReports.stateOf(session).dead, "in-place local rebirth clears dead");
+      check(session.scenePosition()[0] == 150.0F, "in-place local rebirth updates position");
+
+      // Server-authorized rebirth allows distant legal coordinates
+      P12CombatReports.authorizeRebirth(session);
+      P12CombatReports.handle(
+          db, session, new Packet(P12CombatReports.OP_REBIRTH_POS, rebirthPoseBody(1100, 3000f, 0f, 2000f)),
+          buffs, null);
+      check(session.scenePosition()[0] == 3000.0F, "authorized rebirth allows distant legal coord");
+      check(!P12CombatReports.stateOf(session).rebirthAuthorized, "authorized rebirth consumes token");
+    } finally {
+      if (prevRequireToken == null) {
+        System.clearProperty(P12CombatReports.REBIRTH_REQUIRE_TOKEN_PROP);
+      } else {
+        System.setProperty(P12CombatReports.REBIRTH_REQUIRE_TOKEN_PROP, prevRequireToken);
+      }
+      P12CombatReports.clearState(session);
       Files.deleteIfExists(dbPath);
       Files.deleteIfExists(dir);
+    }
+  }
+
+  private static void verifySectorRenewAndCrossPlayerBuffFloorIsolation() {
+    Session playerA = new Session("p12-iso-a", null, Stage.GAME);
+    playerA.playerSerial(2001);
+    Session playerB = new Session("p12-iso-b", null, Stage.GAME);
+    playerB.playerSerial(2002);
+    try (BuffTickScheduler buffs = new BuffTickScheduler(null, null)) {
+      long now = System.currentTimeMillis();
+      BuffTickScheduler.BuffSpec spec =
+          new BuffTickScheduler.BuffSpec("B_Fire", "ELEMENT", 1, 2, 60_000L, 0L, 0, 0, Map.of(), true, false);
+      int bBuffSerial = buffs.applyBuff(2002, 2002, spec, now).buffSerial();
+
+      // Both players add floors on shared scheduler
+      P12CombatReports.handle(
+          playerA,
+          new Packet(P12CombatReports.OP_ADD_FLOOR, addFloorNativeBody(2001, 10, "Floor_A", 0, 10f, 0f, 20f, 0f, 0f, 1f, 30f)),
+          buffs, null);
+      P12CombatReports.handle(
+          playerB,
+          new Packet(P12CombatReports.OP_ADD_FLOOR, addFloorNativeBody(2002, 20, "Floor_B", 0, 30f, 0f, 40f, 0f, 0f, 1f, 30f)),
+          buffs, null);
+      check(buffs.activeFloors(now).size() == 2, "both players added floors");
+
+      // Player A renews sector -> only player A's floor is removed, player B's floor remains intact
+      P12CombatReports.handle(playerA, new Packet(P12CombatReports.OP_RENEW_SECTOR, new byte[0]), buffs, null);
+      List<BuffTickScheduler.FloorEffect> afterRenew = buffs.activeFloors(now);
+      check(afterRenew.size() == 1, "OP_RENEW_SECTOR removes only renewing player's floors");
+      check(afterRenew.get(0).ownerSerial() == 2002 && afterRenew.get(0).floorSerial() == 20,
+          "player B floor preserved after player A OP_RENEW_SECTOR");
+
+      // Player A attempts all 7 Buff/Floor opcodes targeting player B -> all rejected
+      P12CombatReports.handle(
+          playerA,
+          new Packet(P12CombatReports.OP_DETACH_ALL, new PacketWriter().u32(2002).u8(1).toByteArray()),
+          buffs, null);
+      P12CombatReports.handle(
+          playerA,
+          new Packet(P12CombatReports.OP_DETACH_BY_ID,
+              new PacketWriter().u32(2002).bytes(RoleListBuilder.wstr("B_Fire")).u16(1).toByteArray()),
+          buffs, null);
+      P12CombatReports.handle(
+          playerA,
+          new Packet(P12CombatReports.OP_DETACH, new PacketWriter().u32(2002).u32(bBuffSerial).toByteArray()),
+          buffs, null);
+      P12CombatReports.handle(
+          playerA,
+          new Packet(P12CombatReports.OP_DETACH_BY_CAT,
+              new PacketWriter().u32(2002).bytes(RoleListBuilder.wstr("ELEMENT")).toByteArray()),
+          buffs, null);
+      P12CombatReports.handle(
+          playerA,
+          new Packet(P12CombatReports.OP_ADD_FLOOR, addFloorNativeBody(2002, 99, "Spoof", 0, 1f, 2f, 3f, 0f, 0f, 1f, 30f)),
+          buffs, null);
+      P12CombatReports.handle(
+          playerA,
+          new Packet(P12CombatReports.OP_CHANGE_FLOOR, changeFloorNativeBody(2002, 20, 999f, 999f, 999f, 0f, 0f, 1f)),
+          buffs, null);
+      P12CombatReports.handle(
+          playerA,
+          new Packet(P12CombatReports.OP_REMOVE_FLOOR, removeFloorNativeBody(2002, 20)),
+          buffs, null);
+
+      check(buffs.activeBuffs(2002, now).size() == 1, "cross-player buff detach attempts rejected");
+      List<BuffTickScheduler.FloorEffect> bFloors = buffs.activeFloors(now);
+      check(bFloors.size() == 1 && bFloors.get(0).floorSerial() == 20, "cross-player floor add/remove rejected");
+      check(bFloors.get(0).posX() == 30.0F, "cross-player floor update rejected");
+    } finally {
+      P12CombatReports.clearState(playerA);
+      P12CombatReports.clearState(playerB);
+    }
+  }
+
+  private static void verifyDeadlyGaugeAndCombatReportValuesHardening() {
+    Session session = new Session("p12-gauge-values", null, Stage.GAME);
+    session.playerSerial(3001);
+    try {
+      // Foreign serial deadly gauge rejected without changing state or spikes
+      P12CombatReports.handle(
+          session,
+          new Packet(P12CombatReports.OP_DEADLY_GAUGE, new PacketWriter().u32(9999).u32(0).u32(50).toByteArray()),
+          null, null);
+      check(P12CombatReports.stateOf(session).deadlyGauge == 0, "foreign serial deadly gauge ignored");
+      check(P12CombatReports.stateOf(session).rejectedGaugeSpikes == 0, "foreign serial does not count as self spike");
+
+      // High client-reported oldGauge ignored (server prev=0, new=500 -> rejected)
+      P12CombatReports.handle(
+          session,
+          new Packet(P12CombatReports.OP_DEADLY_GAUGE, new PacketWriter().u32(3001).u32(450).u32(500).toByteArray()),
+          null, null);
+      check(P12CombatReports.stateOf(session).deadlyGauge == 0, "forged oldGauge spike rejected");
+      check(P12CombatReports.stateOf(session).rejectedGaugeSpikes == 1, "forged oldGauge increments rejectedGaugeSpikes");
+
+      // Integer.MIN_VALUE (0x80000000) subtraction overflow rejected
+      P12CombatReports.handle(
+          session,
+          new Packet(P12CombatReports.OP_DEADLY_GAUGE,
+              new PacketWriter().u32(3001).u32(0).u32(0x80000000).toByteArray()),
+          null, null);
+      check(P12CombatReports.stateOf(session).deadlyGauge == 0, "0x80000000 deadly gauge rejected");
+      check(P12CombatReports.stateOf(session).rejectedGaugeSpikes == 2, "0x80000000 increments rejectedGaugeSpikes");
+
+      // Step up to MAX_GAUGE (1000), then > 1000 rejected
+      for (int target = 100; target <= 1000; target += 100) {
+        P12CombatReports.handle(
+            session,
+            new Packet(P12CombatReports.OP_DEADLY_GAUGE, new PacketWriter().u32(3001).u32(0).u32(target).toByteArray()),
+            null, null);
+      }
+      check(P12CombatReports.stateOf(session).deadlyGauge == 1000, "valid stepped deadly gauge reaches 1000");
+      P12CombatReports.handle(
+          session,
+          new Packet(P12CombatReports.OP_DEADLY_GAUGE, new PacketWriter().u32(3001).u32(1000).u32(1001).toByteArray()),
+          null, null);
+      check(P12CombatReports.stateOf(session).deadlyGauge == 1000, "deadly gauge above MAX_GAUGE rejected");
+      check(P12CombatReports.stateOf(session).rejectedGaugeSpikes == 3, "MAX_GAUGE overflow increments rejectedGaugeSpikes");
+
+      // CombatReportValues.readTrailingCount null and 0x80000000 protection
+      check(CombatReportValues.readTrailingCount(null) == 0, "readTrailingCount(null) returns 0");
+      byte[] hugeTrailing = new PacketWriter().u32(1).u32(0x80000000).toByteArray();
+      check(CombatReportValues.readTrailingCount(hugeTrailing) == Integer.MAX_VALUE,
+          "readTrailingCount(0x80000000) clamps to Integer.MAX_VALUE");
+      P12CombatReports.handle(
+          session, new Packet(P12CombatReports.OP_CHANGE_HP_RESULTS, hugeTrailing), null, null);
+      check(P12CombatReports.stateOf(session).hpBatchCount == 256,
+          "OP_CHANGE_HP_RESULTS with 0x80000000 adds positive capped batch count");
+
+      // CombatReportValues.readWstrStrict returns null on truncated/overlong UTF-16LE length
+      byte[] overlongWstr = new PacketWriter().u16(20).u16('A').toByteArray();
+      check(CombatReportValues.readWstrStrict(new PacketReader(overlongWstr)) == null,
+          "readWstrStrict returns null on overlong string");
+      check("".equals(CombatReportValues.readWstrStrict(new PacketReader(new PacketWriter().u16(0).toByteArray()))),
+          "readWstrStrict returns empty string when units==0");
+    } finally {
+      P12CombatReports.clearState(session);
+    }
+  }
+
+  private static void verifyNativeFloorWireDecodingAndValidation() {
+    Session session = new Session("p12-floor-wire", null, Stage.GAME);
+    session.playerSerial(4001);
+    try (BuffTickScheduler buffs = new BuffTickScheduler(null, null)) {
+      long now = System.currentTimeMillis();
+
+      // Valid native OP_ADD_FLOOR writes real non-origin coordinates
+      P12CombatReports.handle(
+          session,
+          new Packet(P12CombatReports.OP_ADD_FLOOR,
+              addFloorNativeBody(4001, 77, "Floor_Ice", 0, 123.5F, 4.5F, -67.25F, 0.0F, 1.0F, 0.0F, 15.0F)),
+          buffs, null);
+      List<BuffTickScheduler.FloorEffect> floors = buffs.activeFloors(now);
+      check(floors.size() == 1, "native OP_ADD_FLOOR added floor");
+      BuffTickScheduler.FloorEffect added = floors.get(0);
+      check("Floor_Ice".equals(added.floorId()), "native OP_ADD_FLOOR decoded InfoId");
+      check(added.posX() == 123.5F && added.posY() == 4.5F && added.posZ() == -67.25F,
+          "native OP_ADD_FLOOR wrote real non-origin position");
+      check(added.dirY() == 1.0F, "native OP_ADD_FLOOR wrote real direction");
+
+      // Invalid durations (NaN, +Infinity, negative) and non-empty FloorPoints rejected
+      P12CombatReports.handle(
+          session,
+          new Packet(P12CombatReports.OP_ADD_FLOOR,
+              addFloorNativeBody(4001, 78, "Floor_NaN", 0, 1f, 2f, 3f, 0f, 0f, 1f, Float.NaN)),
+          buffs, null);
+      P12CombatReports.handle(
+          session,
+          new Packet(P12CombatReports.OP_ADD_FLOOR,
+              addFloorNativeBody(4001, 79, "Floor_Inf", 0, 1f, 2f, 3f, 0f, 0f, 1f, Float.POSITIVE_INFINITY)),
+          buffs, null);
+      P12CombatReports.handle(
+          session,
+          new Packet(P12CombatReports.OP_ADD_FLOOR,
+              addFloorNativeBody(4001, 80, "Floor_Neg", 0, 1f, 2f, 3f, 0f, 0f, 1f, -5.0F)),
+          buffs, null);
+      P12CombatReports.handle(
+          session,
+          new Packet(P12CombatReports.OP_ADD_FLOOR,
+              addFloorNativeBody(4001, 81, "Floor_Pts", 2, 1f, 2f, 3f, 0f, 0f, 1f, 10.0F)),
+          buffs, null);
+      check(buffs.activeFloors(now).size() == 1, "NaN/Infinity/negative duration and non-empty FloorPoints rejected");
+
+      // Valid native OP_CHANGE_FLOOR updates coordinates; NaN rejected
+      P12CombatReports.handle(
+          session,
+          new Packet(P12CombatReports.OP_CHANGE_FLOOR,
+              changeFloorNativeBody(4001, 77, Float.NaN, 0f, 0f, 0f, 0f, 1f)),
+          buffs, null);
+      check(buffs.activeFloors(now).get(0).posX() == 123.5F, "NaN OP_CHANGE_FLOOR rejected");
+
+      P12CombatReports.handle(
+          session,
+          new Packet(P12CombatReports.OP_CHANGE_FLOOR,
+              changeFloorNativeBody(4001, 77, 250.0F, 9.0F, -10.0F, 1.0F, 0.0F, 0.0F)),
+          buffs, null);
+      BuffTickScheduler.FloorEffect updated = buffs.activeFloors(now).get(0);
+      check(updated.posX() == 250.0F && updated.posY() == 9.0F && updated.posZ() == -10.0F,
+          "native OP_CHANGE_FLOOR updated coordinates");
+
+      // Valid native OP_REMOVE_FLOOR removes floor
+      P12CombatReports.handle(
+          session,
+          new Packet(P12CombatReports.OP_REMOVE_FLOOR, removeFloorNativeBody(4001, 77)),
+          buffs, null);
+      check(buffs.activeFloors(now).isEmpty(), "native OP_REMOVE_FLOOR removed floor");
+    } finally {
+      P12CombatReports.clearState(session);
     }
   }
 }

@@ -78,10 +78,14 @@ public final class P12CombatReports {
           OP_STOP_POPUP_SCORE, OP_SWITCH_POPUP, OP_DETACH_ALL, OP_DETACH_BY_ID, OP_DETACH,
           OP_DETACH_BY_CAT, OP_REMOVE_FLOOR, OP_ADD_FLOOR, OP_CHANGE_FLOOR, OP_DEADLY_GAUGE,
           OP_DAMAGE, OP_HEAL, OP_CHANGE_HP_RESULTS, OP_CHANGE_MP_RESULTS);
+  public static final String REBIRTH_REQUIRE_TOKEN_PROP = "jfzr.p12.rebirthRequireToken";
   private static final int DAMAGE_PREFIX_BYTES = 18;
   private static final int HEAL_PREFIX_BYTES = 13;
   private static final int MAX_GAUGE_STEP = 100;
   private static final int MAX_BATCH_ENTRIES = 256;
+  private static final float MAX_LOCAL_REBIRTH_RADIUS = 150.0F;
+  private static final float MAX_FLOOR_DURATION_SEC = 600.0F;
+  private static final int ADD_FLOOR_TAIL_BYTES_EMPTY_POINTS = 77;
   private static final ConcurrentHashMap<String, ActorReportState> STATES = new ConcurrentHashMap<>();
   private static volatile BuffTickScheduler defaultBuffScheduler = new BuffTickScheduler(null, null);
 
@@ -256,7 +260,7 @@ public final class P12CombatReports {
     if (handleStageUplink(db, opcode, session, state, buffs, nowMs)) {
       return true;
     }
-    if (handleBuffUplink(opcode, body, state, buffs, nowMs)) {
+    if (handleBuffUplink(opcode, body, session, state, buffs, nowMs)) {
       return true;
     }
     return handleStatusAndGaugeUplink(db, opcode, body, session, state, emitter);
@@ -295,21 +299,24 @@ public final class P12CombatReports {
       long nowMs) {
     switch (opcode) {
       case OP_LOCAL_DEAD -> {
+        if (session == null || !(session.combatPlayerHp() <= 0.0)) {
+          return true;
+        }
         state.dead = true;
-        float[] currentPos = session != null ? session.scenePosition() : null;
+        float[] currentPos = session.scenePosition();
         if (currentPos != null && currentPos.length >= 3) {
           state.deathPosition = currentPos.clone();
         } else if (state.lastPosition != null && state.lastPosition.length >= 3) {
           state.deathPosition = state.lastPosition.clone();
         }
-        if (session != null && session.playerSerial() > 0) {
+        if (session.playerSerial() > 0) {
           buffs.detachAll(session.playerSerial(), false, nowMs);
         }
       }
       case OP_RENEW_SECTOR -> {
         state.sectorRenewals++;
         state.activeProjectiles.clear();
-        buffs.activeFloors(Long.MAX_VALUE);
+        clearOwnerFloors(session, buffs, nowMs);
         if (db != null) {
           StageG12LifecycleBridge.onSectorRenewed(db, session, state.sectorRenewals);
         }
@@ -330,25 +337,38 @@ public final class P12CombatReports {
     return true;
   }
 
+  private static void clearOwnerFloors(Session session, BuffTickScheduler buffs, long nowMs) {
+    if (session == null || session.playerSerial() <= 0) {
+      return;
+    }
+    int ownerSerial = session.playerSerial();
+    for (BuffTickScheduler.FloorEffect floor : buffs.activeFloors(nowMs)) {
+      if (floor.ownerSerial() == ownerSerial) {
+        buffs.removeFloor(ownerSerial, floor.floorSerial());
+      }
+    }
+  }
+
+  private static boolean isOwnedBySession(Session session, int targetSerial) {
+    return session != null && session.playerSerial() > 0 && targetSerial == session.playerSerial();
+  }
+
   private static boolean handleBuffUplink(
-      int opcode, byte[] body, ActorReportState state, BuffTickScheduler buffs, long nowMs) {
+      int opcode,
+      byte[] body,
+      Session session,
+      ActorReportState state,
+      BuffTickScheduler buffs,
+      long nowMs) {
     PacketReader reader = new PacketReader(body);
     switch (opcode) {
-      case OP_DETACH_ALL -> {
-        if (reader.remaining() >= 5) {
-          state.buffDetachCount += buffs.detachAll((int) reader.u32(), reader.u8() != 0, nowMs);
-        }
-      }
-      case OP_DETACH_BY_ID -> CombatFloorEffects.applyDetachById(reader, state, buffs, nowMs);
-      case OP_DETACH -> {
-        if (reader.remaining() >= 8 && buffs.detachBySerial((int) reader.u32(), (int) reader.u32(), nowMs)) {
-          state.buffDetachCount++;
-        }
-      }
-      case OP_DETACH_BY_CAT -> CombatFloorEffects.applyDetachByCategory(reader, state, buffs, nowMs);
-      case OP_REMOVE_FLOOR -> CombatFloorEffects.applyRemoveFloor(reader, state, buffs);
-      case OP_ADD_FLOOR -> CombatFloorEffects.applyAddFloor(reader, state, buffs, nowMs);
-      case OP_CHANGE_FLOOR -> CombatFloorEffects.applyChangeFloor(reader, state, buffs);
+      case OP_DETACH_ALL -> applyDetachAll(reader, session, state, buffs, nowMs);
+      case OP_DETACH_BY_ID -> applyDetachById(reader, session, state, buffs, nowMs);
+      case OP_DETACH -> applyDetachBySerial(reader, session, state, buffs, nowMs);
+      case OP_DETACH_BY_CAT -> applyDetachByCategory(reader, session, state, buffs, nowMs);
+      case OP_REMOVE_FLOOR -> applyRemoveFloor(reader, session, state, buffs);
+      case OP_ADD_FLOOR -> applyAddFloor(reader, session, state, buffs, nowMs);
+      case OP_CHANGE_FLOOR -> applyChangeFloor(reader, session, state, buffs);
       default -> {
         return false;
       }
@@ -356,11 +376,177 @@ public final class P12CombatReports {
     return true;
   }
 
+  private static void applyDetachAll(
+      PacketReader reader,
+      Session session,
+      ActorReportState state,
+      BuffTickScheduler buffs,
+      long nowMs) {
+    if (reader.remaining() < 5) {
+      return;
+    }
+    int targetSerial = (int) reader.u32();
+    boolean detachGlobal = reader.u8() != 0;
+    if (isOwnedBySession(session, targetSerial)) {
+      state.buffDetachCount += buffs.detachAll(targetSerial, detachGlobal, nowMs);
+    }
+  }
+
+  private static void applyDetachById(
+      PacketReader reader,
+      Session session,
+      ActorReportState state,
+      BuffTickScheduler buffs,
+      long nowMs) {
+    if (reader.remaining() < 6) {
+      return;
+    }
+    int targetSerial = (int) reader.u32();
+    if (!isOwnedBySession(session, targetSerial)) {
+      return;
+    }
+    String buffId = CombatReportValues.readWstrStrict(reader);
+    if (buffId == null) {
+      return;
+    }
+    int count = reader.remaining() >= 2 ? reader.u16() : 1;
+    state.buffDetachCount += buffs.detachById(targetSerial, buffId, Math.max(1, count), nowMs);
+  }
+
+  private static void applyDetachBySerial(
+      PacketReader reader,
+      Session session,
+      ActorReportState state,
+      BuffTickScheduler buffs,
+      long nowMs) {
+    if (reader.remaining() < 8) {
+      return;
+    }
+    int targetSerial = (int) reader.u32();
+    int buffSerial = (int) reader.u32();
+    if (isOwnedBySession(session, targetSerial)
+        && buffs.detachBySerial(targetSerial, buffSerial, nowMs)) {
+      state.buffDetachCount++;
+    }
+  }
+
+  private static void applyDetachByCategory(
+      PacketReader reader,
+      Session session,
+      ActorReportState state,
+      BuffTickScheduler buffs,
+      long nowMs) {
+    if (reader.remaining() < 6) {
+      return;
+    }
+    int targetSerial = (int) reader.u32();
+    if (!isOwnedBySession(session, targetSerial)) {
+      return;
+    }
+    String category = CombatReportValues.readWstrStrict(reader);
+    if (category == null) {
+      return;
+    }
+    state.buffDetachCount += buffs.detachByCategory(targetSerial, category, nowMs);
+  }
+
+  private static void applyRemoveFloor(
+      PacketReader reader, Session session, ActorReportState state, BuffTickScheduler buffs) {
+    if (reader.remaining() < 12) {
+      return;
+    }
+    reader.u32();
+    int creator = (int) reader.u32();
+    int serial = (int) reader.u32();
+    if (isOwnedBySession(session, creator) && buffs.removeFloor(creator, serial)) {
+      state.floorOpCount++;
+    }
+  }
+
+  private static void applyChangeFloor(
+      PacketReader reader, Session session, ActorReportState state, BuffTickScheduler buffs) {
+    if (reader.remaining() < 36) {
+      return;
+    }
+    reader.u32();
+    int creator = (int) reader.u32();
+    int serial = (int) reader.u32();
+    if (!isOwnedBySession(session, creator)) {
+      return;
+    }
+    float[] pos = readVec3(reader);
+    float[] dir = readVec3(reader);
+    if (!CombatReportValues.isFiniteVec3(pos) || !CombatReportValues.isFiniteVec3(dir)) {
+      return;
+    }
+    if (buffs.updateFloor(creator, serial, pos[0], pos[1], pos[2], dir[0], dir[1], dir[2])) {
+      state.floorOpCount++;
+    }
+  }
+
+  private static void applyAddFloor(
+      PacketReader reader,
+      Session session,
+      ActorReportState state,
+      BuffTickScheduler buffs,
+      long nowMs) {
+    if (reader.remaining() < 18) {
+      return;
+    }
+    reader.u32();
+    int creator = (int) reader.u32();
+    int serial = (int) reader.u32();
+    if (!isOwnedBySession(session, creator)) {
+      return;
+    }
+    reader.u32();
+    String infoId = CombatReportValues.readWstrStrict(reader);
+    if (infoId == null || reader.remaining() < ADD_FLOOR_TAIL_BYTES_EMPTY_POINTS) {
+      return;
+    }
+    reader.u32();
+    reader.u32();
+    long floorPointCount = reader.u32();
+    if (floorPointCount != 0L) {
+      log.warn(
+          "[combat] Rejected OP_ADD_FLOOR with unsupported non-empty FloorPoints count={} for creator={}",
+          floorPointCount,
+          creator);
+      return;
+    }
+    reader.bytes(24);
+    float[] pos = readVec3(reader);
+    float[] dir = readVec3(reader);
+    reader.bytes(13);
+    float dur = CombatReportValues.readFiniteF32(reader);
+    if (!CombatReportValues.isFiniteVec3(pos)
+        || !CombatReportValues.isFiniteVec3(dir)
+        || !Float.isFinite(dur)
+        || dur <= 0.0F) {
+      return;
+    }
+    float clampedDur = Math.min(dur, MAX_FLOOR_DURATION_SEC);
+    long durMs = Math.max(1L, Math.round(clampedDur * 1000.0D));
+    long endMs = nowMs > Long.MAX_VALUE - durMs ? Long.MAX_VALUE - 1L : nowMs + durMs;
+    buffs.addFloor(
+        new BuffTickScheduler.FloorEffect(
+            creator, serial, infoId, pos[0], pos[1], pos[2], dir[0], dir[1], dir[2], endMs, true));
+    state.floorOpCount++;
+  }
+
+  private static float[] readVec3(PacketReader reader) {
+    return new float[] {
+      CombatReportValues.readF32(reader),
+      CombatReportValues.readF32(reader),
+      CombatReportValues.readF32(reader)
+    };
+  }
+
   private static boolean handleStatusAndGaugeUplink(
       Database db, int opcode, byte[] body, Session session, ActorReportState state,
       BiConsumer<Integer, byte[]> emitter) {
     if (opcode == OP_DEADLY_GAUGE) {
-      applyDeadlyGauge(body, state);
+      applyDeadlyGauge(body, session, state);
       return true;
     }
     if (opcode == OP_DAMAGE) {
@@ -385,19 +571,23 @@ public final class P12CombatReports {
     return false;
   }
 
-  private static void applyDeadlyGauge(byte[] body, ActorReportState state) {
+  private static void applyDeadlyGauge(byte[] body, Session session, ActorReportState state) {
     if (body.length < 12) {
       return;
     }
     PacketReader reader = new PacketReader(body);
+    int serial = (int) reader.u32();
+    if (session != null && session.playerSerial() > 0 && serial != session.playerSerial()) {
+      return;
+    }
     reader.u32();
-    int oldGauge = (int) reader.u32();
-    int newGauge = (int) reader.u32();
-    if (newGauge < 0 || newGauge - oldGauge > MAX_GAUGE_STEP) {
+    long rawNew = reader.u32();
+    long prev = state.deadlyGauge;
+    if (rawNew > SpecialAttackStateService.MAX_GAUGE || rawNew - prev > MAX_GAUGE_STEP) {
       state.rejectedGaugeSpikes++;
       return;
     }
-    state.deadlyGauge = Math.max(0, newGauge);
+    state.deadlyGauge = (int) rawNew;
   }
 
   private static void applyHeal(
@@ -434,17 +624,18 @@ public final class P12CombatReports {
       return;
     }
     PacketReader r = new PacketReader(body);
-    r.u32();
-    float[] pos = new float[] {
-        CombatReportValues.readF32(r), CombatReportValues.readF32(r), CombatReportValues.readF32(r)};
-    float[] dir = new float[] {
-        CombatReportValues.readF32(r), CombatReportValues.readF32(r), CombatReportValues.readF32(r)};
-    if (!Float.isFinite(pos[0]) || !Float.isFinite(pos[1]) || !Float.isFinite(pos[2])
-        || !Float.isFinite(dir[0]) || !Float.isFinite(dir[1]) || !Float.isFinite(dir[2])) {
+    int serial = (int) r.u32();
+    float[] pos = readVec3(r);
+    float[] dir = readVec3(r);
+    if (session != null && session.playerSerial() > 0 && serial != session.playerSerial()) {
+      FairPlayReportBridge.recordUnauthorizedRebirth(db, session, pos);
+      return;
+    }
+    if (!CombatReportValues.isFiniteVec3(pos) || !CombatReportValues.isFiniteVec3(dir)) {
       FairPlayReportBridge.recordGeometryViolation(db, session);
       return;
     }
-    if (!state.dead && !state.rebirthAuthorized) {
+    if (!canAcceptRebirthPose(session, state, pos)) {
       FairPlayReportBridge.recordUnauthorizedRebirth(db, session, pos);
       return;
     }
@@ -462,6 +653,27 @@ public final class P12CombatReports {
       session.sceneDirection(dir);
       FairPlayReportBridge.recordWarp(session, pos);
     }
+  }
+
+  private static boolean canAcceptRebirthPose(
+      Session session, ActorReportState state, float[] pos) {
+    if (state.rebirthAuthorized) {
+      return true;
+    }
+    if (Boolean.getBoolean(REBIRTH_REQUIRE_TOKEN_PROP)) {
+      return false;
+    }
+    if (!state.dead || session == null || !(session.combatPlayerHp() <= 0.0)) {
+      return false;
+    }
+    float[] deathPos = state.deathPosition;
+    if (!CombatReportValues.isFiniteVec3(deathPos)) {
+      return false;
+    }
+    double dx = (double) pos[0] - deathPos[0];
+    double dy = (double) pos[1] - deathPos[1];
+    double dz = (double) pos[2] - deathPos[2];
+    return Math.hypot(dx, Math.hypot(dy, dz)) <= MAX_LOCAL_REBIRTH_RADIUS;
   }
 
   private static void applyPositionSync(
