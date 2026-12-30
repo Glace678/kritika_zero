@@ -4,6 +4,10 @@
 // 【安全修改指南】这是清楚标记的原创训练道具，不是游戏商业网格、原版刀路或伤害权威源。
 package org.jfzr.physics.authored;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.HexFormat;
 import java.util.List;
 import org.jfzr.physics.authored.ScenePhysics.Contact;
 import org.jfzr.physics.authored.ScenePhysics.Control;
@@ -39,8 +43,110 @@ final class TrainingLabLayout {
       new Control(SECOND_TICK, RIGHT, LEFT, 9),
       new Control(CLEARANCE_TICK, LEFT, TURN, 2),
       new Control(FOLLOW_THROUGH_TICK, TURN, FOLLOW_THROUGH, 9));
+  private static final String LAYOUT_DIGEST = computeLayoutDigest();
 
   private TrainingLabLayout() {}
+
+  static String layoutDigest() {
+    return LAYOUT_DIGEST;
+  }
+
+  static int jointCount() {
+    return RIG.size();
+  }
+
+  static void checkContact(int kind, int joint, int pieces, int prevPieces, int shardCount) {
+    if (kind < 0 || kind > 3) {
+      throw new IllegalArgumentException("invalid contact kind");
+    }
+    if (joint < -1 || joint >= RIG.size()) {
+      throw new IllegalArgumentException("joint index out of bounds");
+    }
+    if (kind == 2 && joint < 0) {
+      throw new IllegalArgumentException("rig contact requires non-negative joint");
+    }
+    if (pieces < 0 || pieces > shardCount || pieces < prevPieces) {
+      throw new IllegalArgumentException("frame pieces invalid");
+    }
+  }
+
+  static void checkFace(int a, int b, int c, int vertexCount) {
+    if (a < 0 || a >= vertexCount || b < 0 || b >= vertexCount || c < 0 || c >= vertexCount) {
+      throw new IllegalArgumentException("face index out of bounds");
+    }
+    if (a == b || b == c || a == c) {
+      throw new IllegalArgumentException("duplicate vertex index in face");
+    }
+  }
+
+  static double finite(double value, String label) {
+    if (!Double.isFinite(value)) {
+      throw new IllegalArgumentException("non-finite value: " + label);
+    }
+    return value == 0.0 ? 0.0 : value;
+  }
+
+  private static String computeLayoutDigest() {
+    var canonical = new StringBuilder(512);
+    appendGeometry(canonical, LAB);
+    canonical.append("|rig:").append(RIG.size());
+    for (Joint joint : RIG) {
+      canonical.append(';').append(joint.parent()).append(',');
+      appendVector(canonical, joint.point());
+      canonical.append(',').append(canonDouble(joint.radius()))
+          .append(',').append(canonDouble(joint.inverseInertia()));
+    }
+    canonical.append("|sweeps:").append(SWEEPS.size());
+    for (Control sweep : SWEEPS) {
+      canonical.append(';').append(sweep.tick()).append(',');
+      appendVector(canonical, sweep.from());
+      canonical.append(',');
+      appendVector(canonical, sweep.to());
+      canonical.append(',').append(canonDouble(sweep.impulse()));
+    }
+    return sha256Hex(canonical.toString());
+  }
+
+  static String sha256Hex(String input) {
+    try {
+      byte[] digest = MessageDigest.getInstance("SHA-256")
+          .digest(input.getBytes(StandardCharsets.UTF_8));
+      return HexFormat.of().formatHex(digest);
+    } catch (NoSuchAlgorithmException missing) {
+      throw new IllegalStateException("SHA-256 unavailable", missing);
+    }
+  }
+
+  private static void appendGeometry(StringBuilder out, Geometry lab) {
+    out.append("lab:");
+    appendVector(out, lab.center());
+    out.append(',');
+    appendRotation(out, lab.attitude());
+    out.append(',');
+    appendVector(out, lab.half());
+    out.append(',');
+    appendVector(out, lab.rigOrigin());
+    out.append(',');
+    appendRotation(out, lab.rigAttitude());
+    out.append(',').append(lab.seed());
+  }
+
+  private static void appendVector(StringBuilder out, Vector v) {
+    out.append(canonDouble(v.x())).append(',')
+        .append(canonDouble(v.y())).append(',')
+        .append(canonDouble(v.z()));
+  }
+
+  private static void appendRotation(StringBuilder out, Rotation r) {
+    out.append(canonDouble(r.w())).append(',')
+        .append(canonDouble(r.x())).append(',')
+        .append(canonDouble(r.y())).append(',')
+        .append(canonDouble(r.z()));
+  }
+
+  private static double canonDouble(double value) {
+    return value == 0.0 ? 0.0 : value;
+  }
 
   static Outcome doubleSlash(ScenePhysics provider) {
     Outcome outcome = provider.evaluate(LAB, RIG, SWEEPS);
