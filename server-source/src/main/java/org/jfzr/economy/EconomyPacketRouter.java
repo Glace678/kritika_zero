@@ -6,6 +6,7 @@ package org.jfzr.economy;
 
 import java.nio.file.Path;
 import java.sql.SQLException;
+import java.util.List;
 import java.util.Map;
 import java.util.WeakHashMap;
 import java.util.concurrent.ThreadLocalRandom;
@@ -28,6 +29,7 @@ import org.slf4j.LoggerFactory;
 public final class EconomyPacketRouter {
   private static final Logger log = LoggerFactory.getLogger(EconomyPacketRouter.class);
   private static final int CRAFT = 0xE4E4, REPAIR = 0xD1E1, CLAIM = 0x3096, DELETE = 0x28F6;
+  private static final int ENCHANT = 0x9F50, ENCHANT_RESULT = 0x48DF;
   private static final Map<GameContext, RepairAndOptionService> REFORGE = new WeakHashMap<>();
 
   private static synchronized RepairAndOptionService reforgeService(GameContext ctx)
@@ -76,7 +78,7 @@ public final class EconomyPacketRouter {
     target.bind("character.bank", Scope.SOLO, BankSync::handle,
         0xe8df, 0xa1f5, 0xbd4d, 0x8d61, 0x6258, 0x61e5, 0xc9d5, 0xe2a8, 0xe060, 0x1996);
     target.bind("economy.order", Scope.SOLO, EconomyPacketRouter::transaction,
-        CRAFT, REPAIR, 0xbf00, 0x6f6b, 0x2845, 0xca0c, 0xdaff, 0x39ca, 0x328c);
+        CRAFT, REPAIR, ENCHANT, 0xbf00, 0x6f6b, 0x2845, 0xca0c, 0xdaff, 0x39ca, 0x328c);
   }
 
   public static void beforeStage(Session session) {
@@ -160,6 +162,9 @@ public final class EconomyPacketRouter {
           new Packet(
               0xBF00, new PacketWriter().u32(extractRebuyIndex(packet)).u32(1).toByteArray()));
       ctx.sendPacket(clientSession, new Packet(3695, RoleListBuilder.wstr(fallbackMessage)));
+    } else if (op == ENCHANT) {
+      ctx.sendPacket(
+          clientSession, new Packet(ENCHANT_RESULT, new PacketWriter().u32(1).toByteArray()));
     } else {
       ctx.sendPacket(clientSession, new Packet(3695, RoleListBuilder.wstr(fallbackMessage)));
     }
@@ -229,6 +234,7 @@ public final class EconomyPacketRouter {
         RebuyWire.restore(ctx, clientSession, index, result);
       }
       case REPAIR -> handleRepair(ctx, clientSession, owner, packetReader);
+      case ENCHANT -> handleEnchant(ctx, clientSession, owner, packet);
       default -> throw new IllegalArgumentException("Unverified transaction variant");
     }
   }
@@ -382,6 +388,102 @@ public final class EconomyPacketRouter {
     if (EconomySession.same(clientSession, owner)) {
       ctx.sendPacket(clientSession, new Packet(0x176E, new PacketWriter().u32(0).toByteArray()));
     }
+  }
+
+  private static void handleEnchant(
+      GameContext ctx, Session clientSession, int owner, Packet packet) throws Exception {
+    var reader = new PacketReader(NativeRequestEnvelope.payload(packet, 13, 14));
+    long targetTab = reader.u32();
+    int targetSlot = reader.u16();
+    int wornFlag = reader.u8();
+    long scrollTab = reader.u32();
+    int scrollSlot = reader.u16();
+    int enchantSlot = reader.remaining() == 1 ? reader.u8() : 0;
+    if (reader.remaining() != 0
+        || targetTab > Integer.MAX_VALUE
+        || scrollTab > Integer.MAX_VALUE
+        || wornFlag > 1
+        || enchantSlot >= EnchantService.MAX_ENCHANT_SLOTS) {
+      throw new IllegalArgumentException("Invalid enchant request payload");
+    }
+    var result =
+        new EnchantService(ctx.database())
+            .applyEnchantAtSlot(
+                owner,
+                (int) targetTab,
+                targetSlot,
+                wornFlag == 1,
+                (int) scrollTab,
+                scrollSlot,
+                enchantSlot);
+    if (EconomySession.same(clientSession, owner)) {
+      publishEnchantUpdates(ctx, clientSession, owner, result);
+      ctx.sendPacket(
+          clientSession, new Packet(ENCHANT_RESULT, new PacketWriter().u32(0).toByteArray()));
+    }
+  }
+
+  private static void publishEnchantUpdates(
+      GameContext ctx, Session clientSession, int owner, EnchantService.SlotApplyResult result) {
+    int remaining = result.applyResult().remainingScrolls();
+    List<FeatureDb.InvRow> inv =
+        remaining > 0 || result.wornSlot() == null
+            ? new FeatureDb(ctx.database()).inventory(owner)
+            : List.of();
+    publishEnchantScroll(ctx, clientSession, inv, result);
+    publishEnchantTarget(ctx, clientSession, owner, inv, result);
+  }
+
+  private static void publishEnchantScroll(
+      GameContext ctx,
+      Session clientSession,
+      List<FeatureDb.InvRow> inv,
+      EnchantService.SlotApplyResult result) {
+    if (result.applyResult().remainingScrolls() == 0) {
+      ctx.sendPacket(
+          clientSession,
+          new Packet(60812, BackpackSender.buildEmpty(result.scrollTab(), result.scrollSlot())));
+      return;
+    }
+    long scrollId = result.applyResult().scrollInventoryId();
+    inv.stream()
+        .filter(row -> row.id() == scrollId && !row.equipped())
+        .findFirst()
+        .ifPresent(
+            row ->
+                ctx.sendPacket(
+                    clientSession,
+                    new Packet(60812, BackpackSender.buildDefinition(row, row.count()))));
+  }
+
+  private static void publishEnchantTarget(
+      GameContext ctx,
+      Session clientSession,
+      int owner,
+      List<FeatureDb.InvRow> inv,
+      EnchantService.SlotApplyResult result) {
+    if (result.wornSlot() == null) {
+      inv.stream()
+          .filter(row -> row.id() == result.targetInventoryId() && !row.equipped())
+          .findFirst()
+          .ifPresent(
+              row ->
+                  ctx.sendPacket(
+                      clientSession,
+                      new Packet(60812, BackpackSender.buildDefinition(row, row.count()))));
+      return;
+    }
+    var snap = ctx.equipment().snapshot(owner);
+    var current = snap.item(result.wornSlot());
+    var role = ctx.characters().findById(owner);
+    if (role == null || current == null || current.inventoryId() != result.targetInventoryId()) {
+      return;
+    }
+    clientSession.equipmentSnapshot(snap);
+    ctx.sendPacket(
+        clientSession,
+        EquipmentSync.delta(snap, role.name(), clientSession.playerSerial(), result.wornSlot(), true));
+    clientSession.equipmentPublishedRevision(snap.revision());
   }
 
   private EconomyPacketRouter() {}
