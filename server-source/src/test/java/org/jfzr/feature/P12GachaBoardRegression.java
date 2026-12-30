@@ -13,6 +13,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -145,6 +146,8 @@ public final class P12GachaBoardRegression {
   }
 
   private static void verifyReadOnlyAndFull16PickAndResetLimits(Database db) throws Exception {
+    seedInventoryTables(db);
+    seedGachaTickets(db, 9001, 50);
     Session session = makeSession(9001, "GachaTester");
     String eventId = "EVT_SPRING_GACHA";
     activateEvent(db, P12GachaBoardService.DEFAULT_EVENT_ID);
@@ -324,10 +327,24 @@ public final class P12GachaBoardRegression {
       byte[] eventBody = RoleListBuilder.wstr("EVT_INV_GACHA");
 
       // 1. With 0 tickets, 0x8001 must reject with ERR_INSUFFICIENT_COST_ITEM and not mutate board.
-      Map<String, Object> noTicket = pick(db, session, eventBody);
+      P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+      Map<String, Object> getOverrides = new HashMap<>();
+      P12GachaBoardService.handleGetBoard(
+          dao, 9101, new Packet(P12EventSessionService.OP_EVENT_GACHA_GET, eventBody), getOverrides);
       check(
-          ((Number) noTicket.get("Result")).intValue() == P12GachaBoardService.ERR_INSUFFICIENT_COST_ITEM,
+          !getOverrides.containsKey(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY),
+          "0xE93B read-only does not set STOCK_INVENTORY_SYNC_KEY");
+
+      Map<String, Object> noTicketOverrides = new HashMap<>();
+      P12GachaBoardService.handlePickCell(
+          dao, 9101, new Packet(P12EventSessionService.OP_EVENT_GACHA_PICK, eventBody), noTicketOverrides);
+      check(
+          ((Number) noTicketOverrides.get("Result")).intValue()
+              == P12GachaBoardService.ERR_INSUFFICIENT_COST_ITEM,
           "0x8001 rejects when ticket missing");
+      check(
+          !noTicketOverrides.containsKey(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY),
+          "rejected 0x8001 does not set STOCK_INVENTORY_SYNC_KEY");
       check(
           scalarInt(db, "SELECT COUNT(*) FROM p12_gacha_board WHERE character_id=9101") == 0,
           "insufficient ticket rolled back board creation");
@@ -341,8 +358,13 @@ public final class P12GachaBoardRegression {
         stmt.setString(1, P12GachaBoardService.COST_ITEM_ID);
         stmt.executeUpdate();
       }
-      Map<String, Object> okPick = pick(db, session, eventBody);
+      Map<String, Object> okPick = new HashMap<>();
+      P12GachaBoardService.handlePickCell(
+          dao, 9101, new Packet(P12EventSessionService.OP_EVENT_GACHA_PICK, eventBody), okPick);
       check(((Number) okPick.get("Result")).intValue() == 0, "0x8001 succeeds with ticket");
+      check(
+          okPick.get(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY) instanceof List<?> list && list.size() >= 2,
+          "committed 0x8001 sets STOCK_INVENTORY_SYNC_KEY for ticket + reward");
       String rewardItem = (String) okPick.get("ItemId");
       int rewardStack = ((Number) okPick.get("ItemStackCount")).intValue();
       try (Connection conn = db.open()) {
@@ -360,10 +382,15 @@ public final class P12GachaBoardRegression {
             "CREATE TRIGGER fail_gacha_ledger BEFORE INSERT ON p12_gacha_board_reward_ledger "
                 + "BEGIN SELECT RAISE(ABORT, 'simulated_grant_failure'); END");
       }
-      Map<String, Object> failedPick = pick(db, session, eventBody);
+      Map<String, Object> failedPick = new HashMap<>();
+      P12GachaBoardService.handlePickCell(
+          dao, 9101, new Packet(P12EventSessionService.OP_EVENT_GACHA_PICK, eventBody), failedPick);
       check(
           ((Number) failedPick.get("Result")).intValue() == P12GachaBoardService.ERR_REWARD_GRANT_FAILED,
           "reward failure returns ERR_REWARD_GRANT_FAILED");
+      check(
+          !failedPick.containsKey(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY),
+          "rolled-back 0x8001 does not set STOCK_INVENTORY_SYNC_KEY");
       check(
           scalarInt(db, "SELECT opened_mask FROM p12_gacha_board WHERE character_id=9101") == maskBeforeFail,
           "rollback preserved opened_mask");
@@ -397,6 +424,50 @@ public final class P12GachaBoardRegression {
     }
   }
 
+  private static void seedGachaTickets(Database db, int characterId, int count) throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement stmt = conn.prepareStatement(
+            "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+                + "item_id,item_row_id,grade,durability,stack_count,equipped,tab) "
+                + "VALUES(?,100,0,1,0,?,1,'NORMAL',100.0,?,0,0)")) {
+      stmt.setInt(1, characterId);
+      stmt.setString(2, P12GachaBoardService.COST_ITEM_ID);
+      stmt.setInt(3, count);
+      stmt.executeUpdate();
+    }
+  }
+
+  private static void verifyMissingInventoryTableFailClosed() throws Exception {
+    Path tempDir = Files.createTempDirectory("jfzr-gacha-noinv-");
+    Path dbPath = tempDir.resolve("gacha-noinv.db");
+    Database db = new Database(dbPath.toString());
+    try {
+      String eventId = "EVT_GACHA_NO_INV";
+      activateEvent(db, eventId);
+      Session session = makeSession(9401, "NoInvTester");
+      byte[] eventBody = RoleListBuilder.wstr(eventId);
+      Map<String, Object> res = pick(db, session, eventBody);
+      check(
+          ((Number) res.get("Result")).intValue() != P12GachaBoardService.ERR_OK
+              && Boolean.FALSE.equals(res.get("IsOpened")),
+          "missing character_inventory table fails closed on 0x8001");
+      check(
+          scalarInt(db, "SELECT COUNT(*) FROM p12_gacha_board WHERE character_id=9401") == 0,
+          "missing character_inventory creates 0 p12_gacha_board rows");
+      check(
+          scalarInt(db, "SELECT COUNT(*) FROM p12_gacha_board_reward_ledger WHERE character_id=9401")
+              == 0,
+          "missing character_inventory creates 0 reward ledger rows");
+    } finally {
+      P12WaveRouter.shutdownBatchEngine(db);
+      db.close();
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(Path.of(dbPath + "-wal"));
+      Files.deleteIfExists(Path.of(dbPath + "-shm"));
+      Files.deleteIfExists(tempDir);
+    }
+  }
+
   private static void verifyEventWhitelistAndExpiration() throws Exception {
     Path tempDir = Files.createTempDirectory("jfzr-gacha-evt-");
     Path dbPath = tempDir.resolve("gacha-evt.db");
@@ -420,6 +491,8 @@ public final class P12GachaBoardRegression {
       assertEventRejectedAllOps(db, session, RoleListBuilder.wstr("EVT_EXPIRED"), "expired event");
 
       // 3. Active event works, then rejects all operations once expired.
+      seedInventoryTables(db);
+      seedGachaTickets(db, 9201, 5);
       String expiringId = "EVT_EXPIRING_LIVE";
       byte[] expiringBody = RoleListBuilder.wstr(expiringId);
       P12GachaBoardService.configureEventWindow(dao, expiringId, true, now - 60_000L, now + 60_000L);
@@ -631,6 +704,7 @@ public final class P12GachaBoardRegression {
     try {
       verifyReadOnlyAndFull16PickAndResetLimits(db);
       verifyInventoryCostRewardAndRollback();
+      verifyMissingInventoryTableFailClosed();
       verifyEventWhitelistAndExpiration();
       verifyCrossNamespaceIsolation();
       verifyConcurrentPickAndResetAtomicity();

@@ -12,6 +12,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.Optional;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.economy.TradeModels;
 
 public final class PetFoodSelection {
   public static final String STATE_KEY = "auto_pet_food";
@@ -41,18 +42,21 @@ public final class PetFoodSelection {
     if (UnifiedGameLedgerRepository.scalar(connection, fields) != 5) {
       return false;
     }
+    String expireFilter = TradeModels.columnExists(connection, "character_inventory", "expire_time")
+        ? " AND (COALESCE(v.expire_time, '') = '' OR julianday(v.expire_time) > julianday('now'))"
+        : "";
     String sql = """
         INSERT INTO p12_progression_state(character_id,state_key,state_value,level_value,updated_at)
         SELECT ?1,'auto_pet_food',?2,1,?3
         WHERE EXISTS (
           SELECT 1 FROM character_inventory v JOIN ItemInfo i ON i.row_id=v.item_row_id AND i.Id=v.item_id
-          WHERE v.character_id=?1 AND v.item_id=?2 AND v.equipped=0 AND v.stack_count>0 AND v.slot_index>=0
+          WHERE v.character_id=?1 AND v.item_id=?2 AND v.equipped=0 AND v.stack_count>0 AND v.slot_index>=0%s
             AND i.InventoryTab='PET_CONSUME_TAB' AND i.UsableInfo_CooldownCategory='PET_Food'
             AND i.UsableInfo_UseEffect='RESTORE_DURABILITY'
         )
         ON CONFLICT(character_id,state_key) DO UPDATE SET
           state_value=excluded.state_value,level_value=1,updated_at=excluded.updated_at
-        """;
+        """.formatted(expireFilter);
     return UnifiedGameLedgerRepository.update(connection, sql, owner, item, System.currentTimeMillis()) == 1;
   }
 

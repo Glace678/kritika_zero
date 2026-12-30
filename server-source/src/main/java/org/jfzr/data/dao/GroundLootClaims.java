@@ -145,39 +145,33 @@ final class GroundLootClaims {
   private static List<FeatureDb.InventoryChange> grantGroundItem(
       Connection connection, long owner, MonsterLootDao.Ground ground) throws Exception {
     var item = ground.item();
-    boolean isolateStack = hasInstanceMetadata(connection, item);
-    var outcome =
-        RewardInventory.giveWithOutcome(connection, owner, item.id(), item.count(), !isolateStack);
+    var outcome = RewardInventory.giveWithOutcome(
+        connection,
+        owner,
+        item.id(),
+        item.count(),
+        item.grade(),
+        item.enhanceLevel(),
+        item.status().isEmpty());
     if (!outcome.created().isEmpty()) {
       applyGroundItemMetadata(connection, owner, ground, outcome.created());
     }
     return outcome.all();
   }
 
-  private static boolean hasInstanceMetadata(Connection connection, MonsterLootDao.Item item)
-      throws Exception {
-    if (item.enhanceLevel() != 0 || !item.status().isEmpty()) {
-      return true;
-    }
-    String rawGrade = item.grade();
-    if (rawGrade == null || rawGrade.isBlank()) {
-      return false;
-    }
-    String defaultGrade = RewardInventory.defaultGrade(connection, item.id());
-    return !RewardInventory.normalizeGrade(rawGrade, defaultGrade)
-        .equalsIgnoreCase(RewardInventory.normalizeGrade(defaultGrade, ""));
-  }
-
   private static void applyGroundItemMetadata(Connection db, long owner, MonsterLootDao.Ground ground,
-      List<FeatureDb.InventoryChange> entries) throws SQLException {
+      List<FeatureDb.InventoryChange> created) throws SQLException {
+    if (created.isEmpty()) {
+      return;
+    }
     var item = ground.item();
     if (item.grade() != null && !item.grade().isBlank()) {
-      applyGrade(db, owner, item, entries);
+      applyGrade(db, owner, item, created);
     } else if (item.enhanceLevel() != 0) {
-      applyEnhanceLevel(db, owner, item.enhanceLevel(), entries);
+      applyEnhanceLevel(db, owner, item.enhanceLevel(), created);
     }
     if (!item.status().isEmpty()) {
-      applyStatus(db, item.status(), entries);
+      applyStatus(db, item.status(), created);
     }
   }
 

@@ -19,9 +19,11 @@ import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.feature.*;
 import org.jfzr.protocol.*;
 import org.jfzr.session.Session;
+import org.jfzr.util.InventoryTabIndex;
 
 public final class EnhanceSync {
   private static final int MAX_RUNE_ENTRIES = 8;
+  private static final int EQUIPMENT_TAB = InventoryTabIndex.of("EQUIPMENT_TAB");
 
   public record ConsumedRune(long inventoryId, int tab, int slot, String itemId, int usedCount, int remaining) {}
 
@@ -35,14 +37,20 @@ public final class EnhanceSync {
       List<ConsumedRune> consumedRunes) {}
 
   private record ParsedRequest(
-      int tab, int slot, int stone, String material, Map<Integer, Integer> runeIndexes, boolean protectFlag) {}
+      int tab,
+      int slot,
+      int materialTab,
+      int stone,
+      String material,
+      Map<Integer, Integer> runeIndexes,
+      boolean protectFlag,
+      boolean worn) {}
 
   public static boolean handle(GameContext ctx, Session clientSession, Packet packet) {
     if (packet.opcode() != 0xE61E) {
       return false;
     }
-    if (!ctx.database().solo().enabled()
-        || !clientSession.villageEntry()
+    if (!clientSession.villageEntry()
         || clientSession.characterId() <= 0
         || clientSession.combatPlayerHp() == 0) {
       return true;
@@ -68,17 +76,23 @@ public final class EnhanceSync {
         return null;
       }
       int stone = (int) reader.u32();
-      reader.u32();
-      reader.u32();
+      int materialTab = (int) reader.u32();
+      int targetScope = (int) reader.u32();
       int protectByte = reader.u8();
-      if (protectByte > 1) {
+      if (protectByte > 1
+          || materialTab < -1
+          || materialTab >= InventoryTabIndex.TAB_COUNT
+          || targetScope < -1
+          || targetScope > 1) {
         return null;
       }
       String material = QuestCodec.readString(reader);
-      if (reader.u8() != 0 || (reader.remaining() != 0 && reader.remaining() != 3)) {
+      int tail = reader.u8();
+      if (tail > 1 || (reader.remaining() != 0 && reader.remaining() != 3)) {
         return null;
       }
-      return new ParsedRequest(tab, slot, stone, material, runes, protectByte == 1);
+      boolean worn = targetScope == 1 || tail == 1;
+      return new ParsedRequest(tab, slot, materialTab, stone, material, runes, protectByte == 1, worn);
     } catch (IndexOutOfBoundsException | IllegalArgumentException ex) {
       return null;
     }
@@ -123,12 +137,16 @@ public final class EnhanceSync {
       List<ConsumedRune> consumedRunes = List.of();
       boolean downgraded = false;
       if (req.runeIndexes().isEmpty() && !req.protectFlag()) {
-        attempt = new EnhanceService(ctx.database(), ThreadLocalRandom.current(), grades)
-            .apply(owner, req.tab(), req.slot(), req.stone(), req.material());
+        var service = new EnhanceService(ctx.database(), ThreadLocalRandom.current(), grades);
+        attempt = req.worn()
+            ? service.applyWorn(owner, req.tab(), req.slot(), req.materialTab(), req.stone(), req.material())
+            : service.apply(owner, req.tab(), req.slot(), req.materialTab(), req.stone(), req.material());
+        downgraded = attempt.downgraded();
       } else {
         RuneEnhanceResult res = applyWithRunes(
-            ctx.database(), owner, req.tab(), req.slot(), req.stone(), req.material(),
-            req.runeIndexes(), req.protectFlag(), ThreadLocalRandom.current(), grades);
+            ctx.database(), owner, req.tab(), req.slot(), req.worn(), req.materialTab(),
+            req.stone(), req.material(), req.runeIndexes(), req.protectFlag(),
+            ThreadLocalRandom.current(), grades);
         attempt = res.attempt();
         consumedRunes = res.consumedRunes();
         downgraded = res.downgraded();
@@ -265,10 +283,29 @@ public final class EnhanceSync {
       RandomGenerator rng,
       List<String> questGrades)
       throws SQLException {
+    return applyWithRunes(
+        db, characterId, tab, slot, false, -1, stoneSlot, stoneId,
+        runeIndexes, protectFlag, rng, questGrades);
+  }
+
+  public static RuneEnhanceResult applyWithRunes(
+      Database db,
+      long characterId,
+      int tab,
+      int slot,
+      boolean worn,
+      int materialTab,
+      int stoneSlot,
+      String stoneId,
+      Map<Integer, Integer> runeIndexes,
+      boolean protectFlag,
+      RandomGenerator rng,
+      List<String> questGrades)
+      throws SQLException {
     if (db == null
-        || !db.solo().enabled()
         || characterId <= 0
         || tab < 0
+        || (!worn && tab != EQUIPMENT_TAB)
         || slot < 0
         || stoneSlot < 0
         || stoneId == null
@@ -277,8 +314,9 @@ public final class EnhanceSync {
     }
     try (Connection conn = db.open();
         var tx = new WriteTxn(conn)) {
-      var result = RuneEnhancement.apply(conn, characterId, tab, slot, stoneSlot, stoneId,
-          runeIndexes, protectFlag, rng, questGrades);
+      var result = RuneEnhancement.apply(
+          conn, db.solo().enabled(), characterId, tab, slot, worn, materialTab,
+          stoneSlot, stoneId, runeIndexes, protectFlag, rng, questGrades);
       tx.commit();
       return result;
     } catch (BusinessRejectionException ex) {

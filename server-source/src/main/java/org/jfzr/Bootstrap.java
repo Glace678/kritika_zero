@@ -7,6 +7,8 @@ package org.jfzr;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Function;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Locale;
 import org.jfzr.data.dao.AccountDao;
@@ -113,17 +115,30 @@ public final class Bootstrap {
         });
     log.info("Source build: TCP framing, Sbox encryption, SQLite and gameplay modules enabled");
     boolean protect = mode == Mode.SERVE && Boolean.getBoolean("jfzr.p9.guardian");
-    try (var guard =
+    var rawGuard =
         protect
             ? new org.jfzr.data.SaveGuardianService(
                 Path.of(serverConfig.databasePath()), Integer.getInteger("jfzr.p9.keep", 5))
-            : null) {
-      if (guard != null && guard.recoverIfNeeded()) {
+            : null;
+    try (AutoCloseable guardClose = idempotentClose(rawGuard)) {
+      if (rawGuard != null && rawGuard.recoverIfNeeded()) {
         log.warn("Recovered a verified offline snapshot");
       }
 
-      run(serverConfig, mode, options, guard);
+      run(serverConfig, mode, options, rawGuard, guardClose, GameContext::create);
     }
+  }
+
+  static AutoCloseable idempotentClose(AutoCloseable resource) {
+    if (resource == null) {
+      return null;
+    }
+    AtomicBoolean closed = new AtomicBoolean();
+    return () -> {
+      if (closed.compareAndSet(false, true)) {
+        resource.close();
+      }
+    };
   }
 
   private static boolean endgameEnabled() {
@@ -134,66 +149,92 @@ public final class Bootstrap {
     return Boolean.parseBoolean(System.getProperty(key, String.valueOf(fallback)));
   }
 
+  static void run(
+      ServerConfig serverConfig, List<String> options, org.jfzr.data.SaveGuardianService guard)
+      throws Exception {
+    try (AutoCloseable guardClose = idempotentClose(guard)) {
+      run(serverConfig, options, guard, guardClose);
+    }
+  }
+
+  static void run(
+      ServerConfig serverConfig,
+      List<String> options,
+      org.jfzr.data.SaveGuardianService guard,
+      AutoCloseable guardianClose)
+      throws Exception {
+    run(serverConfig, options, guard, guardianClose, GameContext::create);
+  }
+
+  static void run(
+      ServerConfig serverConfig,
+      List<String> options,
+      org.jfzr.data.SaveGuardianService guard,
+      AutoCloseable guardianClose,
+      Function<ServerConfig, GameContext> contextFactory)
+      throws Exception {
+    Mode mode = parseMode(options == null ? null : options.toArray(String[]::new));
+    run(serverConfig, mode, options, guard, guardianClose, contextFactory);
+  }
+
   private static void run(
       ServerConfig serverConfig,
       Mode mode,
       List<String> options,
-      org.jfzr.data.SaveGuardianService guard)
+      org.jfzr.data.SaveGuardianService guard,
+      AutoCloseable guardianClose,
+      Function<ServerConfig, GameContext> contextFactory)
       throws Exception {
-    GameContext gameContext = GameContext.create(serverConfig);
-    installCoreServices(gameContext);
-    if (mode == Mode.SERVE
-        && endgameEnabled()
-        && gameContext.database().solo().enabled()) {
-      org.jfzr.feature.Phase9Endgame.install(gameContext.database());
-    }
-    if (guard != null) {
-      guard.start();
-    }
-
-    switch (mode) {
-      case SCHEMA_ONLY -> {
-        log.info("--schema-only 完成，退出");
-        gameContext.close();
+    try (GameContext gameContext = contextFactory.apply(serverConfig)) {
+      try {
+        installCoreServices(gameContext);
+        if (mode == Mode.SERVE
+            && endgameEnabled()
+            && gameContext.database().solo().enabled()) {
+          org.jfzr.feature.Phase9Endgame.install(gameContext.database());
+        }
+        if (guard != null) {
+          guard.start();
+        }
+        dispatchMode(serverConfig, mode, options, gameContext, guardianClose);
+      } finally {
+        org.jfzr.admin.LiveGmOperator.setGlobalNoticeBroadcaster(null);
+        org.jfzr.handler.CombatActionRouter.clearCombatReportListener();
       }
+    }
+  }
+
+  private static void dispatchMode(
+      ServerConfig serverConfig,
+      Mode mode,
+      List<String> options,
+      GameContext gameContext,
+      AutoCloseable guardianClose)
+      throws Exception {
+    switch (mode) {
+      case SCHEMA_ONLY -> log.info("--schema-only 完成，退出");
       case LOCALIZE -> runLocalize(serverConfig, gameContext);
       case RELINK -> runRelink(gameContext);
-      case SEED_CHARACTERS -> {
-        try {
-          seedCharacters(gameContext, options);
-        } finally {
-          gameContext.close();
-        }
-      }
-      case SERVE -> startListeners(serverConfig, gameContext);
-      case IMPORT_SDB -> {
-        gameContext.close();
-        throw new IllegalStateException("IMPORT_SDB must be delegated before GameContext creation");
-      }
+      case SEED_CHARACTERS -> seedCharacters(gameContext, options);
+      case SERVE -> startListeners(serverConfig, gameContext, guardianClose);
+      case IMPORT_SDB ->
+          throw new IllegalStateException("IMPORT_SDB must be delegated before GameContext creation");
     }
   }
 
   private static void runLocalize(ServerConfig serverConfig, GameContext gameContext)
       throws Exception {
-    try {
-      Locale.load(serverConfig.resourceRoot());
-      log.info("开始中文对齐（为每张表的 Name/Desc 等列补 *_cn），本地化条目 {} 条", Locale.size());
-      LocalizeImporter.Report importReport =
-          new LocalizeImporter(gameContext.database()).localizeAll();
-      log.info("中文对齐结果：{}", importReport);
-    } finally {
-      gameContext.close();
-    }
+    Locale.load(serverConfig.resourceRoot());
+    log.info("开始中文对齐（为每张表的 Name/Desc 等列补 *_cn），本地化条目 {} 条", Locale.size());
+    LocalizeImporter.Report importReport =
+        new LocalizeImporter(gameContext.database()).localizeAll();
+    log.info("中文对齐结果：{}", importReport);
   }
 
   private static void runRelink(GameContext gameContext) throws Exception {
-    try {
-      log.info("开始重建表间关系（父键解析 / 外键指针 / 索引 / 视图）...");
-      log.info("关系重建结果：{}", new RelationBuilder(gameContext.database()).build());
-      log.info("提示：需要完整的关系普查表 sdb_relation（340 条引用 + 解析率）时，运行 node tools/relink_db.mjs");
-    } finally {
-      gameContext.close();
-    }
+    log.info("开始重建表间关系（父键解析 / 外键指针 / 索引 / 视图）...");
+    log.info("关系重建结果：{}", new RelationBuilder(gameContext.database()).build());
+    log.info("提示：需要完整的关系普查表 sdb_relation（340 条引用 + 解析率）时，运行 node tools/relink_db.mjs");
   }
 
   private static String resolveSeedAccount(List<String> options) {
@@ -294,10 +335,11 @@ public final class Bootstrap {
         || opcode == org.jfzr.feature.P12CombatReports.OP_CHANGE_MP_RESULTS;
   }
 
-  private static void startListeners(ServerConfig config, GameContext context) throws Exception {
+  private static void startListeners(
+      ServerConfig config, GameContext context, AutoCloseable guardianClose) throws Exception {
     ServerListenerRun.run(config, context, endgameEnabled(),
         boolProp("jfzr.combat.buffScheduler", true), boolProp("jfzr.combat.aiScheduler", true),
         boolProp(ServerListenerRun.AUCTION_EXPIRY_SCHEDULER_PROP, true),
-        ServerListenerRun.auctionExpiryIntervalSec());
+        ServerListenerRun.auctionExpiryIntervalSec(), guardianClose);
   }
 }

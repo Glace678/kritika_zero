@@ -96,10 +96,7 @@ public final class P12WaveHandlers {
         || opcode == ContractAndLuckyService.OP_LUCKY_RANK_INFO
         || opcode == ContractAndLuckyService.OP_LUCKY_FIX_AFFIX
         || opcode == ContractAndLuckyService.OP_LUCKY_LANTERN_RANK
-        || opcode == ContractAndLuckyService.OP_LUCKY_REROLL_AFFIX
-        || opcode == ContractAndLuckyService.OP_SPECIAL_ACTIVATE
-        || opcode == ContractAndLuckyService.OP_SPECIAL_INACTIVATE
-        || opcode == ContractAndLuckyService.OP_SPECIAL_START) {
+        || opcode == ContractAndLuckyService.OP_LUCKY_REROLL_AFFIX) {
       return false;
     }
     if (characterId <= 0 || stateDao == null) {

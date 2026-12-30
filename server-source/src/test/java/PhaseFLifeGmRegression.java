@@ -139,13 +139,23 @@ public final class PhaseFLifeGmRegression {
     clock.sec += 5;
     Packet fishReq = requestPacket(0x1893, new byte[0]);
     Packet reply = Phase9GameplayRouter.dispatch(game, fishReq, world, 7, 5_000_000_000L);
-    check(reply.opcode() == 0x92AD && reply.bodyLength() == 17 && reply.body()[0] == 0, "0x92AD valid");
+    check(
+        reply.opcode() == 0x92AD
+            && reply.body()[0] == 0
+            && Phase9BinaryVerifier.verify(0x1893, reply.body()),
+        "0x92AD valid");
     var caught = game.lastFishCatch();
     check(caught != null && !caught.itemId().isBlank() && caught.gold() > 0, "real fish item caught");
     check(game.count(caught.itemId()) == 1, "fish item in p9_goods");
     check(scalar(db, "SELECT count(*) FROM character_inventory WHERE character_id=1 AND item_id=?", caught.itemId()) == 1,
         "fish item in character_inventory");
-    check(reply.body()[4] != 0 || reply.body()[5] != 0, "0x92AD carries fish hash");
+    PacketReader fishReader = new PacketReader(reply.body());
+    check(fishReader.u32() == 0, "0x92AD result=0");
+    check(fishReader.u32() >= 0, "0x92AD feverPoint");
+    check(caught.itemId().equals(QuestCodec.readString(fishReader)), "0x92AD carries reward item id");
+    check(fishReader.u8() == 0, "0x92AD inventory not full");
+    float waitingSec = Float.intBitsToFloat((int) fishReader.u32());
+    check(Float.isFinite(waitingSec) && waitingSec >= 0.0f && fishReader.remaining() == 0, "0x92AD waitingSeconds f32");
 
     long goldStart = scalar(db, "SELECT gold FROM game_character WHERE id=1");
     game.sow("Plant_Low_Herb", 0);

@@ -194,18 +194,18 @@ public final class PhaseDProgressionRegression {
     check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=15") == 1, "gold rune consumed");
     var unprotFail = EnhanceSync.applyWithRunes(
         db, 1, 0, 0, 4, "Event_Bind_EnhanceStone", Map.of(5, 1), false, new FixedRng(9999), List.of());
-    check(unprotFail.downgraded() && unprotFail.attempt().level() == 11
-        && unprotFail.attempt().forecast() == null,
-        "unprotected +12 failure downgrades to +11 without kept-level forecast");
-    check(queryLong(db, "SELECT misses FROM solo_enhance_blessing WHERE instance_id=10") == 0
-        && queryLong(db, "SELECT misses FROM economy_enhance_pity WHERE instance_id=10 AND level=11") == 0,
-        "downgrade must reset both pity tables to (level=11, misses=0)");
+    check(!unprotFail.downgraded() && unprotFail.attempt().level() == 12
+        && unprotFail.attempt().losses() == 1 && unprotFail.attempt().forecast() != null,
+        "solo unprotected +12 rune failure must match bare enhance (no downgrade, accumulate pity)");
+    check(queryLong(db, "SELECT misses FROM solo_enhance_blessing WHERE instance_id=10") == 1
+        && queryLong(db, "SELECT misses FROM economy_enhance_pity WHERE instance_id=10 AND level=12") == 1,
+        "solo unprotected rune failure must advance both pity tables to (level=12, misses=1)");
     String notice = EnhanceSync.failureNotice(unprotFail.attempt(), unprotFail.downgraded());
     long savedLevel = queryLong(db, "SELECT enhance_level FROM character_inventory WHERE id="
         + unprotFail.attempt().item());
-    check(savedLevel == 11 && unprotFail.consumedRunes().size() == 1
-        && notice.contains("降至 +" + savedLevel) && !notice.contains("原等级保留"),
-        "failed golden-rune attempt must show the level actually saved");
+    check(savedLevel == 12 && unprotFail.consumedRunes().size() == 1
+        && notice.contains("装备和原等级保留") && notice.contains("匠神充能"),
+        "solo failed golden-rune attempt must keep level and report pity charge");
     testEnhanceWhitelistClassification();
     testEnhanceTabAndSlotSafety(db);
     testRuneCapAndProtectLimit(db);
@@ -250,14 +250,21 @@ public final class PhaseDProgressionRegression {
         + "(119,1,8,8,5022,0,'Event_Bind_EnhanceStone',5,'MIDDLE',0.0,5,0,3,0),"
         + "(120,1,9,9,5023,0,'Cash_Enhance_DestroyShiled_Rune',7,'RARE',0.0,2,0,1,0),"
         + "(121,1,9,9,5024,0,'Material_Ore',8,'LOW',0.0,4,0,3,0),"
-        + "(122,1,10,10,5025,0,'Event_Bind_EnhanceStone',5,'MIDDLE',0.0,5,0,4,0)");
+        + "(122,1,10,10,5025,0,'Event_Bind_EnhanceStone',5,'MIDDLE',0.0,5,0,4,0),"
+        + "(123,1,11,11,5026,0,'Event_Bind_GoldRune',6,'LEGENDARY',0.0,2,0,4,0)");
 
     long goldBefore = queryLong(db, "SELECT gold FROM game_character WHERE id=1");
     long stonesBefore = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=14");
-    expectIllegalArg(() -> applyUnchecked(db, 4, "Event_Bind_EnhanceStone", Map.of(7, 1), false),
-        "rune lookup must not match items in non-consume tab");
-    check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=118") == 3,
-        "cross-tab rune decoy must remain untouched");
+    expectIllegalArg(() -> applyUnchecked(db, 4, "Event_Bind_EnhanceStone", Map.of(11, 1), false),
+        "rune lookup must not match items outside consume/material tabs");
+    check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=123") == 2,
+        "quest-tab rune decoy must remain untouched");
+    var materialTabRune = EnhanceSync.applyWithRunes(
+        db, 1, 0, 0, 4, "Event_Bind_EnhanceStone", Map.of(7, 1), false, new FixedRng(9999), List.of());
+    check(!materialTabRune.attempt().improved() && materialTabRune.bonusBps() == 2500
+        && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=118") == 2,
+        "rune in MATERIAL_TAB (tab=3) must be found and consumed");
+    stonesBefore = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=14");
     expectIllegalArg(() -> applyUnchecked(db, 10, "Event_Bind_EnhanceStone", Map.of(), false),
         "stone lookup must not match items outside consume/material tabs");
     check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=122") == 5,
@@ -288,7 +295,98 @@ public final class PhaseDProgressionRegression {
         && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=120") == 1
         && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=121") == 4,
         "official Cash_Enhance_DestroyShiled_Rune in tab=1 protects without touching tab=3 same slot");
-    exec(db, "DELETE FROM character_inventory WHERE id IN (118,119,120,121,122)");
+    testAvatarAndQuestStoneAndStackBounds(db);
+    exec(db, "DELETE FROM character_inventory WHERE id IN (118,119,120,121,122,123)");
+  }
+
+  private static void testAvatarAndQuestStoneAndStackBounds(Database db) throws Exception {
+    exec(db, "INSERT INTO ItemInfo VALUES"
+        + "(11,'Avatar_Helm_Test','AVATAR_TAB',1,0,'RARE',100.0,'HEAD','40','','0','0','')");
+    exec(db, "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level) VALUES"
+        + "(133,1,0,0,5026,0,'Avatar_Helm_Test',11,'RARE',100.0,1,0,6,0),"
+        + "(124,1,12,12,5027,0,'Avatar_Helm_Test',11,'RARE',100.0,1,0,0,0),"
+        + "(126,1,13,13,5029,0,'Sword_Test',1,'RARE',100.0,1,0,0,0)");
+    var normalSvc = new org.jfzr.balance.EnhanceService(db, new FixedRng(0));
+    try {
+      long goldBefore = queryLong(db, "SELECT gold FROM game_character WHERE id=1");
+      long stoneBefore = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=14");
+      long runeBefore = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=15");
+      // (1) AVATAR_TAB fashion with EquipInfo_EquipPart='HEAD' and empty EnhanceInfo_Enable rejected in both paths.
+      expectIllegalArg(() -> applyNormalUnchecked(normalSvc, 6, 0, 4),
+          "normal enhance must reject AVATAR_TAB fashion item in tab=6");
+      expectIllegalArg(() -> applyNormalUnchecked(normalSvc, 0, 12, 4),
+          "normal enhance must reject AVATAR_TAB catalog item even in tab=0");
+      expectIllegalArg(() -> applyRuneTargetUnchecked(db, 6, 0, 4, Map.of(5, 1)),
+          "rune enhance must reject AVATAR_TAB fashion item in tab=6");
+      expectIllegalArg(() -> applyRuneTargetUnchecked(db, 0, 12, 4, Map.of(5, 1)),
+          "rune enhance must reject AVATAR_TAB catalog item even in tab=0");
+      check(queryLong(db, "SELECT enhance_level FROM character_inventory WHERE id=133") == 0
+          && queryLong(db, "SELECT enhance_level FROM character_inventory WHERE id=124") == 0
+          && queryLong(db, "SELECT gold FROM game_character WHERE id=1") == goldBefore
+          && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=14") == stoneBefore
+          && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=15") == runeBefore,
+          "rejected AVATAR_TAB enhancement must leave enhance_level, gold, stones, and runes untouched");
+
+      // (2) Normal enhance must reject stone located only in QUEST_TAB (tab=4, slot=10, id=122).
+      expectIllegalArg(() -> applyNormalUnchecked(normalSvc, 0, 13, 10),
+          "normal enhance must reject stone located only in QUEST_TAB");
+      check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=122") == 5
+          && queryLong(db, "SELECT enhance_level FROM character_inventory WHERE id=126") == 0
+          && queryLong(db, "SELECT gold FROM game_character WHERE id=1") == goldBefore,
+          "rejected QUEST_TAB stone attempt must leave quest stone, gear, and gold untouched");
+
+      // (3) Same slot_index in QUEST_TAB (tab=4) and MATERIAL_TAB (tab=3): normal enhance hits MATERIAL_TAB.
+      exec(db, "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level) VALUES"
+          + "(125,1,10,10,5028,0,'Event_Bind_EnhanceStone',5,'MIDDLE',0.0,5,0,3,0)");
+      var matHit = normalSvc.apply(1, 0, 13, 10, org.jfzr.balance.EnhanceService.MATERIAL);
+      check(matHit.improved() && matHit.level() == 1 && matHit.materialTab() == 3
+          && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=125") == 4
+          && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=122") == 5,
+          "same-slot QUEST_TAB + MATERIAL_TAB stones must hit MATERIAL_TAB and leave QUEST_TAB untouched");
+
+      // (4) EnhanceInventoryWrites.decrementStack must reject used <= 0 or used > stack.
+      var decrementStack = Class.forName("org.jfzr.game.EnhanceInventoryWrites")
+          .getDeclaredMethod("decrementStack", Connection.class, long.class, long.class, int.class, int.class);
+      decrementStack.setAccessible(true);
+      long stackBefore = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=14");
+      try (Connection conn = db.open()) {
+        for (int[] pair : new int[][] {{(int) stackBefore, 0}, {(int) stackBefore, -1},
+            {(int) stackBefore, (int) stackBefore + 1}, {0, 1}}) {
+          boolean rejected = false;
+          try {
+            decrementStack.invoke(null, conn, 1L, 14L, pair[0], pair[1]);
+          } catch (java.lang.reflect.InvocationTargetException expected) {
+            rejected = expected.getCause() instanceof IllegalArgumentException;
+          }
+          check(rejected, "decrementStack must throw IllegalArgumentException for stack="
+              + pair[0] + ", used=" + pair[1]);
+        }
+      }
+      check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=14") == stackBefore,
+          "rejected decrementStack calls must not alter stack_count");
+    } finally {
+      exec(db, "DELETE FROM solo_enhance_blessing WHERE instance_id=126");
+      exec(db, "DELETE FROM character_inventory WHERE id IN (133,124,125,126)");
+      exec(db, "DELETE FROM ItemInfo WHERE row_id=11");
+    }
+  }
+
+  private static void applyNormalUnchecked(org.jfzr.balance.EnhanceService svc, int tab, int slot, int stoneSlot) {
+    try {
+      svc.apply(1, tab, slot, stoneSlot, org.jfzr.balance.EnhanceService.MATERIAL);
+    } catch (java.sql.SQLException ex) {
+      throw new AssertionError("Unexpected SQLException: " + ex.getMessage(), ex);
+    }
+  }
+
+  private static void applyRuneTargetUnchecked(
+      Database db, int tab, int slot, int stoneSlot, Map<Integer, Integer> runes) {
+    try {
+      EnhanceSync.applyWithRunes(db, 1, tab, slot, stoneSlot, org.jfzr.balance.EnhanceService.MATERIAL,
+          runes, false, new FixedRng(0), List.of());
+    } catch (java.sql.SQLException ex) {
+      throw new AssertionError("Unexpected SQLException: " + ex.getMessage(), ex);
+    }
   }
 
   private static void testRuneCapAndProtectLimit(Database db) throws Exception {
@@ -402,24 +500,24 @@ public final class PhaseDProgressionRegression {
       check(!n2.improved() && n2.level() == 11 && n2.losses() == 3,
           "subsequent normal enhance does not lock and advances pity to 3");
 
-      // Upgrade to +12, fail once normally, then unprotected rune fail downgrades to +11 and resets both tables.
+      // Upgrade to +12, fail once normally, then unprotected rune fail keeps +12 and advances pity in solo mode.
       var up = EnhanceSync.applyWithRunes(
           altDb, 1, 0, 0, 4, org.jfzr.balance.EnhanceService.MATERIAL,
           Map.of(5, 1), false, new FixedRng(0), List.of());
       check(up.attempt().improved() && up.attempt().level() == 12, "rune upgrade to +12");
       var n12 = normalFailSvc.apply(1, 0, 0, 4, org.jfzr.balance.EnhanceService.MATERIAL);
       check(!n12.improved() && n12.level() == 12 && n12.losses() == 1, "normal +12 fail");
-      var down = EnhanceSync.applyWithRunes(
+      var runeKeep = EnhanceSync.applyWithRunes(
           altDb, 1, 0, 0, 4, org.jfzr.balance.EnhanceService.MATERIAL,
           Map.of(5, 1), false, new FixedRng(9999), List.of());
-      check(down.downgraded() && down.attempt().level() == 11 && down.attempt().losses() == 0,
-          "unprotected +12 rune fail downgrades to +11");
-      check(queryLong(altDb, "SELECT misses FROM solo_enhance_blessing WHERE instance_id=10") == 0
-          && queryLong(altDb, "SELECT misses FROM economy_enhance_pity WHERE instance_id=10 AND level=11") == 0,
-          "both pity tables reset to (11,0) on downgrade");
-      var afterDown = normalFailSvc.apply(1, 0, 0, 4, org.jfzr.balance.EnhanceService.MATERIAL);
-      check(!afterDown.improved() && afterDown.level() == 11 && afterDown.losses() == 1,
-          "normal enhance succeeds immediately after downgrade");
+      check(!runeKeep.downgraded() && runeKeep.attempt().level() == 12 && runeKeep.attempt().losses() == 2,
+          "solo unprotected +12 rune fail keeps +12 and advances pity to 2");
+      check(queryLong(altDb, "SELECT misses FROM solo_enhance_blessing WHERE instance_id=10") == 2
+          && queryLong(altDb, "SELECT misses FROM economy_enhance_pity WHERE instance_id=10 AND level=12") == 2,
+          "both pity tables stay at (12,2) on solo rune fail");
+      var afterRune = normalFailSvc.apply(1, 0, 0, 4, org.jfzr.balance.EnhanceService.MATERIAL);
+      check(!afterRune.improved() && afterRune.level() == 12 && afterRune.losses() == 3,
+          "normal enhance seamlessly continues pity to 3");
 
       // High-pity (>10 failures) at +14 alternating normal and protected rune enhancements.
       exec(altDb, "UPDATE character_inventory SET enhance_level=14 WHERE id=10");
@@ -452,15 +550,15 @@ public final class PhaseDProgressionRegression {
 
   private static void seedAlternatingSchema(Database db) throws Exception {
     exec(db, "CREATE TABLE game_character(id INTEGER PRIMARY KEY, gold INTEGER NOT NULL)");
-    exec(db, "CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT, EquipInfo_EquipPart TEXT, EnhanceInfo_Enable TEXT, ItemLevel TEXT)");
+    exec(db, "CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT, InventoryTab TEXT, EquipInfo_EquipPart TEXT, EnhanceInfo_Enable TEXT, ItemLevel TEXT)");
     exec(db, "CREATE TABLE character_inventory(id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INT, slot_key INT, slot_index INT, item_serial INT, item_serial_hi INT, item_id TEXT, item_row_id INT, stack_count INT, equipped INT, tab INT, enhance_level INT DEFAULT 0)");
     exec(db, "CREATE TABLE solo_enhance_blessing(instance_id INT PRIMARY KEY, character_id INT, misses INT)");
     exec(db, "INSERT INTO game_character VALUES(1, 5000000), (2, 1000)");
     exec(db, "INSERT INTO ItemInfo VALUES"
-        + "(1,'Sword_Test','MAIN_WEAPON','true','40'),"
-        + "(5,'Event_Bind_EnhanceStone','','','18'),"
-        + "(6,'Event_Bind_GoldRune','','','49'),"
-        + "(7,'Event_Bind_ProtectScroll','','','40')");
+        + "(1,'Sword_Test','EQUIPMENT_TAB','MAIN_WEAPON','true','40'),"
+        + "(5,'Event_Bind_EnhanceStone','CONSUME_TAB','','','18'),"
+        + "(6,'Event_Bind_GoldRune','CONSUME_TAB','','','49'),"
+        + "(7,'Event_Bind_ProtectScroll','CONSUME_TAB','','','40')");
     exec(db, "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,stack_count,equipped,tab,enhance_level) VALUES"
         + "(10,1,0,0,7001,0,'Sword_Test',1,1,0,0,11),"
         + "(14,1,4,4,7005,0,'Event_Bind_EnhanceStone',5,50,0,1,0),"
@@ -524,19 +622,33 @@ public final class PhaseDProgressionRegression {
 
   private static void testRuneLegacyFallback(Path tempDir) throws Exception {
     Path legacyPath = tempDir.resolve("legacy-rune.db");
-    Database vanillaDb = new Database(legacyPath.toString());
+    Path vanillaPath = tempDir.resolve("vanilla-rune.db");
+    Database vanillaDb = new Database(vanillaPath.toString());
     try {
       seedAlternatingSchema(vanillaDb);
       long goldBefore = queryLong(vanillaDb, "SELECT gold FROM game_character WHERE id=1");
-      expectIllegalArg(() -> applyUnchecked(vanillaDb, 4, org.jfzr.balance.EnhanceService.MATERIAL,
-          Map.of(6, 1), true), "applyWithRunes must reject when solo balance is disabled");
-      check(queryLong(vanillaDb, "SELECT gold FROM game_character WHERE id=1") == goldBefore
-          && queryLong(vanillaDb, "SELECT stack_count FROM character_inventory WHERE id=16") == 5,
-          "disabled solo balance rejection must not consume gold or scrolls");
+      var prot = EnhanceSync.applyWithRunes(
+          vanillaDb, 1, 0, 0, 4, org.jfzr.balance.EnhanceService.MATERIAL,
+          Map.of(6, 1), true, new FixedRng(9999), List.of());
+      int expectedFee = org.jfzr.balance.EnhanceService.vanillaEnhanceFee(40, "LOW", 11);
+      check(!prot.attempt().improved() && prot.protectedApplied() && !prot.downgraded()
+          && prot.attempt().level() == 11 && prot.attempt().fee() == expectedFee
+          && prot.attempt().forecast() == null
+          && queryLong(vanillaDb, "SELECT gold FROM game_character WHERE id=1") == goldBefore - expectedFee
+          && queryLong(vanillaDb, "SELECT stack_count FROM character_inventory WHERE id=16") == 4,
+          "vanilla mode protected rune fail keeps +11, charges Enhance.lua fee, and consumes scroll");
+      var unprot = EnhanceSync.applyWithRunes(
+          vanillaDb, 1, 0, 0, 4, org.jfzr.balance.EnhanceService.MATERIAL,
+          Map.of(5, 1), false, new FixedRng(9999), List.of());
+      check(!unprot.attempt().improved() && unprot.downgraded() && unprot.attempt().level() == 10
+          && unprot.attempt().losses() == 0 && unprot.attempt().forecast() == null,
+          "vanilla mode unprotected +11 fail downgrades to +10 with zero pity");
     } finally {
       vanillaDb.close();
+      Files.deleteIfExists(vanillaPath);
     }
     Database legacyDb = new Database(legacyPath.toString(), SoloBalance.from(new Properties()));
+    seedAlternatingSchema(legacyDb);
     System.setProperty("jfzr.ledger.legacyFallback", "true");
     try {
       var res = EnhanceSync.applyWithRunes(
@@ -1018,15 +1130,15 @@ public final class PhaseDProgressionRegression {
     Path dbPath = tempDir.resolve("enhance-expiry.db");
     try (Database db = new Database(dbPath.toString(), SoloBalance.from(new Properties()))) {
       exec(db, "CREATE TABLE game_character(id INTEGER PRIMARY KEY, gold INT)");
-      exec(db, "CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT, EquipInfo_EquipPart TEXT, EnhanceInfo_Enable TEXT, ItemLevel TEXT)");
+      exec(db, "CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT, InventoryTab TEXT, EquipInfo_EquipPart TEXT, EnhanceInfo_Enable TEXT, ItemLevel TEXT)");
       exec(db, "CREATE TABLE character_inventory(id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INT, slot_key INT, slot_index INT, item_serial INT, item_serial_hi INT, item_id TEXT, item_row_id INT, stack_count INT, equipped INT, tab INT, enhance_level INT DEFAULT 0, expire_time TEXT)");
       exec(db, "CREATE TABLE solo_enhance_blessing(instance_id INT PRIMARY KEY, character_id INT, misses INT)");
       exec(db, "INSERT INTO game_character VALUES(1, 500000)");
       exec(db, "INSERT INTO ItemInfo VALUES"
-          + "(1,'Sword_Perm','MAIN_WEAPON','true','40'),"
-          + "(2,'Sword_Timed','MAIN_WEAPON','true','40'),"
-          + "(5,'Event_Bind_EnhanceStone','','','18'),"
-          + "(7,'Enhance_DestroyShiled_All_7Days_Bind','','','40')");
+          + "(1,'Sword_Perm','EQUIPMENT_TAB','MAIN_WEAPON','true','40'),"
+          + "(2,'Sword_Timed','EQUIPMENT_TAB','MAIN_WEAPON','true','40'),"
+          + "(5,'Event_Bind_EnhanceStone','CONSUME_TAB','','','18'),"
+          + "(7,'Enhance_DestroyShiled_All_7Days_Bind','CONSUME_TAB','','','40')");
       exec(db, "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,stack_count,equipped,tab,enhance_level,expire_time) VALUES"
           + "(10,1,0,0,8001,0,'Sword_Perm',1,1,0,0,12,NULL),"
           + "(11,1,1,1,8002,0,'Sword_Timed',2,1,0,0,12,'2020-01-01 00:00:00'),"

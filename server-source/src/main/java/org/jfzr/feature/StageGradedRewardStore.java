@@ -120,7 +120,13 @@ public final class StageGradedRewardStore {
         || expGranted < 0L) {
       return;
     }
-    String safeStage = normalizeStageId(stageId, DEFAULT_GRADED_STAGE);
+    String safeStage =
+        stageId == null || stageId.isBlank()
+            ? DEFAULT_GRADED_STAGE
+            : canonicalizeGradedStageId(stageId);
+    if (safeStage == null) {
+      return;
+    }
     String safeItem = itemId == null ? "" : itemId.trim();
     int safeCount = safeItem.isEmpty() ? 0 : itemCount;
     long now = StageEventLimitStore.currentMillis();

@@ -499,12 +499,6 @@ public final class P12ShopHardeningRegression {
   }
 
   private static int verifyScenarioGExpiredBatchSaleRejection() throws Exception {
-  private static int verifyScenarioGMultiSourceArbitrageAndHotReload() throws Exception {
-    int total = 0;
-    int vendorHash = ItemHash.of(VENDOR);
-    byte[] sellOnePotion = buildBatchSell(vendorHash, new int[][] {{1, 0, 1}});
-
-    // Scenario A: non-inverted p12_content_* + inverted stock SellItem/ItemInfo
     try (var fx = new LedgerFixture()) {
       prepareOnlineSchema(fx);
       seedCanonicalShopCatalog(fx);
@@ -566,6 +560,29 @@ public final class P12ShopHardeningRegression {
             "expired and malformed slots must remain untouched");
         fx.check(fx.value(JOURNAL + " WHERE reason_opcode=0xFA1F") == 6,
             "valid batch sell must write 6 balanced journal rows");
+        fx.audit();
+        P12WaveRouter.shutdownBatchEngine(fx.db);
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(fx.db);
+        ch.finishAndReleaseAll();
+      }
+      return fx.checks();
+    }
+  }
+
+  private static int verifyScenarioGMultiSourceArbitrageAndHotReload() throws Exception {
+    int total = 0;
+    int vendorHash = ItemHash.of(VENDOR);
+    byte[] sellOnePotion = buildBatchSell(vendorHash, new int[][] {{1, 0, 1}});
+
+    // Scenario A: non-inverted p12_content_* + inverted stock SellItem/ItemInfo
+    try (var fx = new LedgerFixture()) {
+      prepareOnlineSchema(fx);
+      seedCanonicalShopCatalog(fx);
+      try (var tx = new WriteTxn(fx.observer)) {
+        LedgerSchema.install(fx.observer);
+        tx.commit();
+      }
       fx.exec("INSERT INTO ItemInfo(row_id, Id, InventoryTab, Grade, MaxStackCount, SellPrice, CanSellTotheShop) "
           + "VALUES (301, 'Stock_Arb_Mat', 'MATERIAL_TAB', 'COMMON', 99, 300, 'true')");
       fx.exec("CREATE TABLE SellItem(row_id INTEGER PRIMARY KEY, RowKind TEXT, OutputItemId TEXT, Price_Gold INTEGER, OutputItemStackCount INTEGER)");
@@ -668,8 +685,6 @@ public final class P12ShopHardeningRegression {
         P12WaveRouter.shutdownBatchEngine(fx.db);
         ch.finishAndReleaseAll();
       }
-      return fx.checks();
-    }
       total += fx.checks();
     }
     return total;

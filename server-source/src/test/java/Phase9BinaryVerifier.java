@@ -23,6 +23,12 @@ final class Phase9BinaryVerifier {
     return b.getLong();
   }
 
+  private float f() {
+    float v = b.getFloat();
+    ok(Float.isFinite(v));
+    return v;
+  }
+
   private int flag() {
     int n = b.get() & 255;
     ok(n <= 1);
@@ -350,20 +356,20 @@ final class Phase9BinaryVerifier {
         flag();
       }
       case 0x3C1B -> {
-        i();
-        i();
+        ok(f() >= 1.0f);
+        ok(f() >= 0.0f);
         wide();
-        i();
-        i();
-        i();
-        i();
+        ok(f() >= 0.0f);
+        ok(f() >= 0.0f);
+        ok(i() >= 0);
+        ok(i() >= 0);
         flag();
       }
       case 0x1893 -> {
-        i();
-        wide();
-        flag();
-        ok(i() > 0);
+        ok(i() >= 0);
+        ok(!wide().isEmpty());
+        ok(flag() == 0);
+        ok(f() >= 0.0f);
       }
       case 0x3356 -> date("BlockExpiration");
       case 0x7373 -> {

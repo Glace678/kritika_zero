@@ -21,6 +21,7 @@ import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.economy.TradeModels;
+import org.jfzr.feature.P12StockSaveBridge.InventorySlotSync;
 import org.jfzr.protocol.Packet;
 import org.jfzr.social.community.SocialBody;
 
@@ -48,6 +49,7 @@ public final class P12MinigameEventService {
   public static final String REWARD_GENERIC = "minigame_generic_reward";
   public static final String REWARD_ITEM_GENERIC = "Event_Bind_EnhanceStone";
   public static final String REWARD_ITEM_BUILDING = "Event_Bind_EnhanceStone";
+  public static final String REWARD_ITEM_ID = "Event_Bind_EnhanceStone";
 
   public static final int PAPER_AIRPLANE_MIN_DISTANCE = 50;
   public static final int PAPER_AIRPLANE_MAX_DISTANCE = 1000;
@@ -86,6 +88,9 @@ public final class P12MinigameEventService {
         jackpot_count INTEGER NOT NULL DEFAULT 0 CHECK(jackpot_count >= 0),
         last_play_date TEXT NOT NULL DEFAULT '',
         updated_at INTEGER NOT NULL,
+        challenge_nonce INTEGER NOT NULL DEFAULT 0,
+        expires_at INTEGER NOT NULL DEFAULT 0,
+        challenge_params TEXT NOT NULL DEFAULT '',
         PRIMARY KEY (character_id, game_type)
       )""";
 
@@ -119,9 +124,23 @@ public final class P12MinigameEventService {
 
   public record MinigameState(
       int playCount, int currentValue, int bestScore, boolean activeSession,
-      int jackpotCount, String lastPlayDate, long updatedAt) {}
+      int jackpotCount, String lastPlayDate, long updatedAt,
+      long challengeNonce, long challengeExpiresAt, String challengeParams) {
+    public MinigameState(
+        int playCount, int currentValue, int bestScore, boolean activeSession,
+        int jackpotCount, String lastPlayDate, long updatedAt) {
+      this(playCount, currentValue, bestScore, activeSession, jackpotCount, lastPlayDate, updatedAt,
+          0L, 0L, "");
+    }
+  }
 
-  private record PaperAirplaneOutcome(int distance, int maxDistance, boolean jackpot) {}
+  private record PaperAirplaneOutcome(
+      int distance, int maxDistance, boolean jackpot, List<InventorySlotSync> syncedSlots) {}
+
+  private record KeypushStartOutcome(
+      int playCount, boolean goldChanged, P12KeypushChallenge.ChallengeSpec challenge) {}
+
+  private record ValueSyncOutcome(int value, List<InventorySlotSync> syncedSlots) {}
 
   private record ClaimSync(boolean goldUpdated, List<FeatureDb.InventoryChange> items) {}
 
@@ -152,6 +171,7 @@ public final class P12MinigameEventService {
       statement.execute(SCHEMA_DDL);
       statement.execute(DAILY_PARTICIPATION_DDL);
       statement.execute(REWARD_CLAIM_DDL);
+      P12KeypushChallenge.ensureColumns(statement);
     }
   }
 
@@ -166,7 +186,12 @@ public final class P12MinigameEventService {
 
   public static void handlePaperAirplane(
       P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides) {
-    handlePaperAirplane(stateDao, characterId, packet, overrides, System.currentTimeMillis());
+    handlePaperAirplane(
+        stateDao,
+        characterId,
+        packet,
+        overrides,
+        P12EventConfigStore.monotonicNowMillis(System.currentTimeMillis()));
   }
 
   static void handlePaperAirplane(
@@ -183,11 +208,18 @@ public final class P12MinigameEventService {
     overrides.put("CurrentDistance", outcome.distance());
     overrides.put("MaxDistance", outcome.maxDistance());
     overrides.put("IsJackpot", outcome.jackpot());
+    P12EventRewardBridge.markGoldSync(overrides);
+    P12EventRewardBridge.markInventorySync(overrides, outcome.syncedSlots());
   }
 
   public static void handleKeypushStart(
       P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides) {
-    handleKeypushStart(stateDao, characterId, packet, overrides, System.currentTimeMillis());
+    handleKeypushStart(
+        stateDao,
+        characterId,
+        packet,
+        overrides,
+        P12EventConfigStore.monotonicNowMillis(System.currentTimeMillis()));
   }
 
   static void handleKeypushStart(
@@ -198,34 +230,52 @@ public final class P12MinigameEventService {
     requireEventActive(stateDao, EVENT_KEY_KEYPUSH, nowMillis);
     ensureSchemaCommitted(stateDao);
     String businessDay = DailyGrants.businessDay(Instant.ofEpochMilli(nowMillis)).toString();
-    int playCount = stateDao.runAtomic(
+    KeypushStartOutcome outcome = stateDao.runAtomic(
         true, connection -> runKeypushStartTx(connection, characterId, businessDay, nowMillis));
     overrides.put("Result", 0);
-    overrides.put("PlayCount", playCount);
+    overrides.put("PlayCount", outcome.playCount());
+    if (outcome.goldChanged()) {
+      P12EventRewardBridge.markGoldSync(overrides);
+    }
+    overrides.put("ChallengeSeed", outcome.challenge().nonce());
+    overrides.put("ExpiresAt", outcome.challenge().expiresAt());
+    overrides.put("SequenceLength", outcome.challenge().sequenceLength());
   }
 
   public static void handleKeypushReward(
       P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides) {
-    handleKeypushReward(stateDao, characterId, packet, overrides, System.currentTimeMillis());
+    handleKeypushReward(
+        stateDao,
+        characterId,
+        packet,
+        overrides,
+        P12EventConfigStore.monotonicNowMillis(System.currentTimeMillis()));
   }
 
   static void handleKeypushReward(
       P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides,
       long nowMillis) {
     SocialBody.require(characterId > 0 && packet != null, "invalid keypush reward actor");
-    int score = parseExactInt(packet.body(), 0, KEYPUSH_MAX_SCORE, "keypush score");
+    P12KeypushChallenge.Submission submission = P12KeypushChallenge.decodeSubmission(packet.body());
     requireEventActive(stateDao, EVENT_KEY_KEYPUSH, nowMillis);
     ensureSchemaCommitted(stateDao);
-    int highestScore = stateDao.runAtomic(
+    ValueSyncOutcome outcome = stateDao.runAtomic(
         true,
-        connection -> runKeypushRewardTx(connection, characterId, score, nowMillis));
+        connection -> runKeypushRewardTx(connection, characterId, submission, nowMillis));
     overrides.put("Result", 0);
-    overrides.put("HighestScore", highestScore);
+    overrides.put("HighestScore", outcome.value());
+    P12EventRewardBridge.markGoldSync(overrides);
+    P12EventRewardBridge.markInventorySync(overrides, outcome.syncedSlots());
   }
 
   public static void handleBuilding(
       P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides) {
-    handleBuilding(stateDao, characterId, packet, overrides, System.currentTimeMillis());
+    handleBuilding(
+        stateDao,
+        characterId,
+        packet,
+        overrides,
+        P12EventConfigStore.monotonicNowMillis(System.currentTimeMillis()));
   }
 
   static void handleBuilding(
@@ -237,10 +287,12 @@ public final class P12MinigameEventService {
     requireEventActive(stateDao, EVENT_KEY_BUILDING, nowMillis);
     ensureSchemaCommitted(stateDao);
     String businessDay = DailyGrants.businessDay(Instant.ofEpochMilli(nowMillis)).toString();
-    int floorCount = stateDao.runAtomic(
+    ValueSyncOutcome outcome = stateDao.runAtomic(
         true, connection -> runBuildingTx(connection, characterId, step, businessDay, nowMillis));
     overrides.put("Result", 0);
-    overrides.put("BuildingFloorCount", floorCount);
+    overrides.put("BuildingFloorCount", outcome.value());
+    P12EventRewardBridge.markGoldSync(overrides);
+    P12EventRewardBridge.markInventorySync(overrides, outcome.syncedSlots());
   }
 
   public static void handleMiniGamePlay(
@@ -313,9 +365,17 @@ public final class P12MinigameEventService {
     }
   }
 
+  private static void requireEventActiveInTx(
+      Connection connection, String eventKey, long nowMillis) throws SQLException {
+    if (!P12EventConfigStore.isEventActiveInTx(connection, eventKey, nowMillis)) {
+      throw new BusinessRejectionException("minigame event is not active: " + eventKey);
+    }
+  }
+
   private static PaperAirplaneOutcome runPaperAirplaneTx(
       Connection connection, int characterId, String businessDay, long nowMillis)
       throws SQLException {
+    requireEventActiveInTx(connection, EVENT_KEY_PAPER_AIRPLANE, nowMillis);
     String effectiveDay = claimDailyQuota(
         connection, characterId, EVENT_KEY_PAPER_AIRPLANE, businessDay,
         PAPER_AIRPLANE_DAILY_LIMIT, nowMillis);
@@ -334,72 +394,80 @@ public final class P12MinigameEventService {
     String rewardKey = jackpot ? REWARD_PAPER_AIRPLANE_JACKPOT : REWARD_PAPER_AIRPLANE;
     long goldReward = jackpot ? PAPER_AIRPLANE_MAX_GOLD_REWARD : PAPER_AIRPLANE_NORMAL_GOLD_REWARD;
     int tokenReward = jackpot ? 3 : 1;
-    grantReward(connection, characterId, rewardKey, goldReward, tokenReward, nowMillis);
-    return new PaperAirplaneOutcome(distance, bestDistance, jackpot);
+    List<InventorySlotSync> syncedSlots =
+        grantReward(connection, characterId, rewardKey, goldReward, tokenReward, nowMillis);
+    return new PaperAirplaneOutcome(distance, bestDistance, jackpot, syncedSlots);
   }
 
-  private static int runKeypushStartTx(
+  private static KeypushStartOutcome runKeypushStartTx(
       Connection connection, int characterId, String businessDay, long nowMillis)
       throws SQLException {
+    requireEventActiveInTx(connection, EVENT_KEY_KEYPUSH, nowMillis);
     MinigameState prev = selectState(connection, characterId, GAME_KEYPUSH);
-    if (prev != null
-        && prev.activeSession()
-        && nowMillis - prev.updatedAt() <= KEYPUSH_MAX_SESSION_MS) {
+    if (prev != null && prev.activeSession()
+        && (prev.challengeExpiresAt() <= 0L || nowMillis <= prev.challengeExpiresAt())) {
       throw new BusinessRejectionException("keypush session already active");
     }
     String effectiveDay = claimDailyQuota(
         connection, characterId, EVENT_KEY_KEYPUSH, businessDay, KEYPUSH_DAILY_LIMIT, nowMillis);
-    consumeEntryCost(connection, characterId, TICKET_KEYPUSH, 1, KEYPUSH_GOLD_COST, nowMillis);
+    boolean goldChanged = consumeEntryCost(
+        connection, characterId, TICKET_KEYPUSH, 1, KEYPUSH_GOLD_COST, nowMillis);
     int nextPlayCount = prev == null ? 1 : Math.addExact(prev.playCount(), 1);
     int prevValue = prev == null ? 0 : prev.currentValue();
     int prevBest = prev == null ? 0 : prev.bestScore();
     int prevJackpots = prev == null ? 0 : prev.jackpotCount();
+    P12KeypushChallenge.ChallengeSpec challenge = P12KeypushChallenge.issue(nowMillis);
     MinigameState next = new MinigameState(
-        nextPlayCount, prevValue, prevBest, true, prevJackpots, effectiveDay, nowMillis);
+        nextPlayCount, prevValue, prevBest, true, prevJackpots, effectiveDay, nowMillis,
+        challenge.nonce(), challenge.expiresAt(), challenge.params());
     upsertState(connection, characterId, GAME_KEYPUSH, next);
-    return nextPlayCount;
+    return new KeypushStartOutcome(nextPlayCount, goldChanged, challenge);
   }
 
-  private static int runKeypushRewardTx(
-      Connection connection, int characterId, int score, long nowMillis)
+  private static ValueSyncOutcome runKeypushRewardTx(
+      Connection connection, int characterId, P12KeypushChallenge.Submission submission,
+      long nowMillis)
       throws SQLException {
+    requireEventActiveInTx(connection, EVENT_KEY_KEYPUSH, nowMillis);
     MinigameState prev = selectState(connection, characterId, GAME_KEYPUSH);
     if (prev == null || !prev.activeSession()) {
       throw new BusinessRejectionException("keypush session not active");
     }
     long elapsedMs = nowMillis - prev.updatedAt();
-    if (elapsedMs < KEYPUSH_MIN_ELAPSED_MS) {
-      throw new BusinessRejectionException("keypush session elapsed time too short");
-    }
-    if (elapsedMs > KEYPUSH_MAX_SESSION_MS) {
-      throw new BusinessRejectionException("keypush session expired");
-    }
-    if (score > maxKeypushScoreForElapsed(elapsedMs)) {
-      throw new BusinessRejectionException("keypush score rate exceeded");
-    }
+    int score = P12KeypushChallenge.evaluateScore(
+        prev.challengeNonce(),
+        prev.challengeExpiresAt(),
+        prev.challengeParams(),
+        submission,
+        elapsedMs,
+        nowMillis);
     int bestScore = Math.max(prev.bestScore(), score);
     String settleSql = "UPDATE p12_minigame_state "
-        + "SET current_value = ?, best_score = ?, active_session = 0, updated_at = ? "
-        + "WHERE character_id = ? AND game_type = ? AND active_session = 1";
+        + "SET current_value = ?, best_score = ?, active_session = 0, "
+        + "challenge_nonce = 0, expires_at = 0, challenge_params = '', updated_at = ? "
+        + "WHERE character_id = ? AND game_type = ? AND active_session = 1 AND challenge_nonce = ?";
     try (PreparedStatement statement = connection.prepareStatement(settleSql)) {
       statement.setInt(1, score);
       statement.setInt(2, bestScore);
       statement.setLong(3, nowMillis);
       statement.setInt(4, characterId);
       statement.setString(5, GAME_KEYPUSH);
+      statement.setLong(6, prev.challengeNonce());
       if (statement.executeUpdate() != 1) {
         throw new BusinessRejectionException("keypush session already settled");
       }
     }
     long goldReward = Math.min(KEYPUSH_MAX_GOLD_REWARD, 100L + (score / 500L) * 50L);
     int tokenReward = Math.max(1, Math.min(5, 1 + score / 2_000));
-    grantReward(connection, characterId, REWARD_KEYPUSH, goldReward, tokenReward, nowMillis);
-    return bestScore;
+    List<InventorySlotSync> syncedSlots =
+        grantReward(connection, characterId, REWARD_KEYPUSH, goldReward, tokenReward, nowMillis);
+    return new ValueSyncOutcome(bestScore, syncedSlots);
   }
 
-  private static int runBuildingTx(
+  private static ValueSyncOutcome runBuildingTx(
       Connection connection, int characterId, int step, String businessDay, long nowMillis)
       throws SQLException {
+    requireEventActiveInTx(connection, EVENT_KEY_BUILDING, nowMillis);
     String effectiveDay = claimDailyQuota(
         connection, characterId, EVENT_KEY_BUILDING, businessDay, BUILDING_DAILY_LIMIT, nowMillis);
     MinigameState prev = selectState(connection, characterId, GAME_BUILDING);
@@ -418,8 +486,9 @@ public final class P12MinigameEventService {
     upsertState(connection, characterId, GAME_BUILDING, next);
     int tier = Math.min(10, 1 + nextFloor / 5);
     long goldReward = Math.min(BUILDING_MAX_GOLD_REWARD, 300L + 50L * tier);
-    grantReward(connection, characterId, REWARD_BUILDING, goldReward, tier, nowMillis);
-    return bestFloor;
+    List<InventorySlotSync> syncedSlots =
+        grantReward(connection, characterId, REWARD_BUILDING, goldReward, tier, nowMillis);
+    return new ValueSyncOutcome(bestFloor, syncedSlots);
   }
 
   private static int runGenericPlayTx(
@@ -435,7 +504,7 @@ public final class P12MinigameEventService {
         >= GENERIC_DAILY_LIMIT) {
       throw new BusinessRejectionException("daily minigame limit reached");
     }
-    consumeEntryCost(connection, characterId, TICKET_GENERIC, GENERIC_GOLD_COST, nowMillis);
+    consumeEntryCost(connection, characterId, TICKET_GENERIC, 1, GENERIC_GOLD_COST, nowMillis);
     int nextPlayCount = prev == null ? 1 : Math.addExact(prev.playCount(), 1);
     int prevBest = prev == null ? 0 : prev.bestScore();
     int prevJackpots = prev == null ? 0 : prev.jackpotCount();
@@ -472,7 +541,7 @@ public final class P12MinigameEventService {
         throw new BusinessRejectionException("generic minigame session already settled");
       }
     }
-    grantReward(connection, characterId, REWARD_GENERIC, GENERIC_GOLD_REWARD, 1, nowMillis);
+    grantProgressAndGold(connection, characterId, REWARD_GENERIC, GENERIC_GOLD_REWARD, 1, nowMillis);
     List<FeatureDb.InventoryChange> items = grantStockItemIfAvailable(
         connection, characterId, REWARD_ITEM_GENERIC, 1);
     return new ClaimSync(true, items);
@@ -493,7 +562,8 @@ public final class P12MinigameEventService {
     insertRewardClaimInTx(
         connection, characterId, GAME_BUILDING, effectiveDay, building.currentValue(),
         REWARD_ITEM_BUILDING, 1, BUILDING_EVENT_BONUS_GOLD, nowMillis);
-    grantReward(connection, characterId, REWARD_BUILDING, BUILDING_EVENT_BONUS_GOLD, 1, nowMillis);
+    grantProgressAndGold(
+        connection, characterId, REWARD_BUILDING, BUILDING_EVENT_BONUS_GOLD, 1, nowMillis);
     List<FeatureDb.InventoryChange> items = grantStockItemIfAvailable(
         connection, characterId, REWARD_ITEM_BUILDING, 1);
     return new ClaimSync(true, items);
@@ -575,16 +645,19 @@ public final class P12MinigameEventService {
         .nextInt(PAPER_AIRPLANE_MIN_DISTANCE, PAPER_AIRPLANE_MAX_DISTANCE + 1);
   }
 
-  private static long maxKeypushScoreForElapsed(long elapsedMs) {
-    if (elapsedMs <= 0L) {
-      return 0L;
+  private static int currentDailyCount(
+      Connection connection, int characterId, String eventKey, String businessDay)
+      throws SQLException {
+    String sql = "SELECT play_count FROM p12_event_daily_participation "
+        + "WHERE character_id = ? AND event_key = ? AND business_day = ?";
+    try (PreparedStatement statement = connection.prepareStatement(sql)) {
+      statement.setInt(1, characterId);
+      statement.setString(2, eventKey);
+      statement.setString(3, businessDay);
+      try (ResultSet rows = statement.executeQuery()) {
+        return rows.next() ? rows.getInt(1) : 0;
+      }
     }
-    long boundedElapsedMs = Math.min(elapsedMs, KEYPUSH_MAX_SESSION_MS);
-    long maxWindowMs = (KEYPUSH_MAX_SCORE * 1_000L) / KEYPUSH_MAX_SCORE_PER_SECOND;
-    if (boundedElapsedMs >= maxWindowMs) {
-      return KEYPUSH_MAX_SCORE;
-    }
-    return (boundedElapsedMs * KEYPUSH_MAX_SCORE_PER_SECOND) / 1_000L;
   }
 
   private static String resolveEffectiveDay(
@@ -638,10 +711,10 @@ public final class P12MinigameEventService {
     return value;
   }
 
-  private static void consumeEntryCost(
+  private static boolean consumeEntryCost(
       Connection connection, int characterId, String ticketKey, int ticketCost,
       long goldCost, long nowMillis) throws SQLException {
-    SocialBody.require(ticketCost > 0, "invalid ticket cost");
+    SocialBody.require(ticketCost >= 1, "invalid ticket cost");
     String consumeTicketSql = "UPDATE p12_event_progress "
         + "SET progress_value = progress_value - ?, updated_at = ? "
         + "WHERE character_id = ? AND event_key = ? AND progress_value >= ?";
@@ -652,13 +725,14 @@ public final class P12MinigameEventService {
       statement.setString(4, ticketKey);
       statement.setInt(5, ticketCost);
       if (statement.executeUpdate() == 1) {
-        return;
+        return false;
       }
     }
     StockLedgerRows.adjustCharacterWallet(connection, characterId, -goldCost, 0L);
+    return true;
   }
 
-  private static void grantReward(
+  private static void grantProgressAndGold(
       Connection connection, int characterId, String rewardKey,
       long goldReward, int tokenReward, long nowMillis) throws SQLException {
     String grantTokenSql = "INSERT INTO p12_event_progress "
@@ -676,10 +750,24 @@ public final class P12MinigameEventService {
     StockLedgerRows.adjustCharacterWallet(connection, characterId, goldReward, 0L);
   }
 
+  private static List<InventorySlotSync> grantReward(
+      Connection connection, int characterId, String rewardKey,
+      long goldReward, int tokenReward, long nowMillis) throws SQLException {
+    grantProgressAndGold(connection, characterId, rewardKey, goldReward, tokenReward, nowMillis);
+    return P12EventRewardBridge.grantRewardItemInTx(
+        connection,
+        characterId,
+        REWARD_ITEM_ID,
+        tokenReward,
+        null,
+        "inventory full for minigame reward");
+  }
+
   private static MinigameState selectState(
       Connection connection, int characterId, String gameType) throws SQLException {
     String sql = "SELECT play_count, current_value, best_score, active_session, jackpot_count, "
-        + "last_play_date, updated_at FROM p12_minigame_state WHERE character_id = ? AND game_type = ?";
+        + "last_play_date, updated_at, challenge_nonce, expires_at, challenge_params "
+        + "FROM p12_minigame_state WHERE character_id = ? AND game_type = ?";
     try (PreparedStatement statement = connection.prepareStatement(sql)) {
       statement.setInt(1, characterId);
       statement.setString(2, gameType);
@@ -689,7 +777,8 @@ public final class P12MinigameEventService {
         }
         return new MinigameState(
             rows.getInt(1), rows.getInt(2), rows.getInt(3), rows.getInt(4) == 1,
-            rows.getInt(5), rows.getString(6), rows.getLong(7));
+            rows.getInt(5), rows.getString(6), rows.getLong(7),
+            rows.getLong(8), rows.getLong(9), rows.getString(10));
       }
     }
   }
@@ -699,12 +788,14 @@ public final class P12MinigameEventService {
       throws SQLException {
     String sql = "INSERT INTO p12_minigame_state "
         + "(character_id, game_type, play_count, current_value, best_score, active_session, "
-        + "jackpot_count, last_play_date, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
+        + "jackpot_count, last_play_date, updated_at, challenge_nonce, expires_at, challenge_params) "
+        + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
         + "ON CONFLICT(character_id, game_type) DO UPDATE SET "
         + "play_count = excluded.play_count, current_value = excluded.current_value, "
         + "best_score = excluded.best_score, active_session = excluded.active_session, "
         + "jackpot_count = excluded.jackpot_count, last_play_date = excluded.last_play_date, "
-        + "updated_at = excluded.updated_at";
+        + "updated_at = excluded.updated_at, challenge_nonce = excluded.challenge_nonce, "
+        + "expires_at = excluded.expires_at, challenge_params = excluded.challenge_params";
     try (PreparedStatement statement = connection.prepareStatement(sql)) {
       statement.setInt(1, characterId);
       statement.setString(2, gameType);
@@ -715,6 +806,9 @@ public final class P12MinigameEventService {
       statement.setInt(7, state.jackpotCount());
       statement.setString(8, state.lastPlayDate());
       statement.setLong(9, state.updatedAt());
+      statement.setLong(10, state.challengeNonce());
+      statement.setLong(11, state.challengeExpiresAt());
+      statement.setString(12, state.challengeParams());
       statement.executeUpdate();
     }
   }

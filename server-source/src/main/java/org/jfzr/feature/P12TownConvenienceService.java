@@ -14,8 +14,10 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import org.jfzr.data.Database;
 import org.jfzr.data.dao.InventoryActionDao;
 import org.jfzr.data.dao.P12ContentCatalogDao;
 import org.jfzr.data.dao.P12WaveStateDao;
@@ -28,15 +30,196 @@ import org.jfzr.feature.P12StockSaveBridge.InventorySlotSync;
 import org.jfzr.feature.P12StockSaveBridge.Outcome;
 import org.jfzr.feature.P12StockSaveBridge.SellItemRequest;
 import org.jfzr.feature.P12StockSaveBridge.StockActionResult;
+import org.jfzr.protocol.Packet;
+import org.jfzr.session.Session;
 
 /**
  * Atomic town-convenience service owning {@code 0xFA1F ShopSystem::SellItems} batch sales,
  * canonical SDB pricing, 1:1 original-price buyback snapshotting, and table-safe aux cleanup.
  */
 public final class P12TownConvenienceService {
+  public static final String RESOURCE_DIR_PROP = P12TownParcelSupportService.RESOURCE_DIR_PROP;
+  public static final String PARCEL_BOX_TABLE_FILE = P12TownParcelSupportService.PARCEL_BOX_TABLE_FILE;
+  public static final String EXP_SUPPORT_TABLE_FILE = P12TownParcelSupportService.EXP_SUPPORT_TABLE_FILE;
+  public static final String SUMMON_NPC_TABLE_FILE = P12TownParcelSupportService.SUMMON_NPC_TABLE_FILE;
+  public static final int S2C_EXP_SUPPORT_COUNT_CHANGED = P12TownParcelSupportService.S2C_EXP_SUPPORT_COUNT_CHANGED;
+  public static final int S2C_SYNC_EXP_SUPPORT_INFO = P12TownParcelSupportService.S2C_SYNC_EXP_SUPPORT_INFO;
+  public static final int S2C_SUMMON_NPC_BY_ITEM = P12TownParcelSupportService.S2C_SUMMON_NPC_BY_ITEM;
+  public static final String SUMMON_NPC_PUSH_KEY = P12TownParcelSupportService.SUMMON_NPC_PUSH_KEY;
+  public static final String EXP_SUPPORT_COUNT_PUSH_KEY = P12TownParcelSupportService.EXP_SUPPORT_COUNT_PUSH_KEY;
+  public static final String EXP_SUPPORT_SYNC_PUSH_KEY = P12TownParcelSupportService.EXP_SUPPORT_SYNC_PUSH_KEY;
+  public static final int DEFAULT_CAPACITY = P12TownAvatarQuickSlotService.DEFAULT_CAPACITY;
+  public static final int MAX_CAPACITY = P12TownAvatarQuickSlotService.MAX_CAPACITY;
+  public static final String RENAME_TICKET_BIND = P12TownRenameGivenNameService.RENAME_TICKET_BIND;
+  public static final String RENAME_TICKET_UNBIND = P12TownRenameGivenNameService.RENAME_TICKET_UNBIND;
+  public static final String EQUIP_GIVEN_NAME_TABLE = P12TownRenameGivenNameService.EQUIP_GIVEN_NAME_TABLE;
   private static final int MAX_SELL_BATCH = 256;
 
   private P12TownConvenienceService() {}
+
+  public static void ensureSchema(P12WaveStateDao stateDao) {
+    P12TownParcelSupportService.ensureSchema(stateDao);
+  }
+
+  static void handleSendParcelBox(
+      P12WaveStateDao stateDao, int characterId, Session session, Packet packet,
+      Map<String, Object> overrides) {
+    P12TownParcelSupportService.handleSendParcelBox(stateDao, characterId, session, packet, overrides);
+  }
+
+  static void handleRequestExpSupportItem(
+      P12WaveStateDao stateDao, int characterId, Session session, Packet packet,
+      Map<String, Object> overrides) {
+    P12TownParcelSupportService.handleRequestExpSupportItem(stateDao, characterId, session, packet, overrides);
+  }
+
+  static void handleSummonNpcPrepare(
+      P12WaveStateDao stateDao, int characterId, Session session, Packet packet,
+      Map<String, Object> overrides) {
+    P12TownParcelSupportService.handleSummonNpcPrepare(stateDao, characterId, session, packet, overrides);
+  }
+
+  static void handleSummonNpcByItem(
+      P12WaveStateDao stateDao, int characterId, Session session, Packet packet,
+      Map<String, Object> overrides) {
+    P12TownParcelSupportService.handleSummonNpcByItem(stateDao, characterId, session, packet, overrides);
+  }
+
+  public static Packet buildExpSupportCountChangedPush(long newRewardReceivableCount) {
+    return P12TownParcelSupportService.buildExpSupportCountChangedPush(newRewardReceivableCount);
+  }
+
+  public static Packet buildSyncExpSupportInfoPush(
+      long point, long rewardReceivedCount, long rewardReceivableCount) {
+    return P12TownParcelSupportService.buildSyncExpSupportInfoPush(
+        point, rewardReceivedCount, rewardReceivableCount);
+  }
+
+  public static Packet buildSummonNpcByItemPush(
+      int result, long remainingChallengeCount, long reviveLimitCount, String playerId, String npcId) {
+    return P12TownParcelSupportService.buildSummonNpcByItemPush(
+        result, remainingChallengeCount, reviveLimitCount, playerId, npcId);
+  }
+
+  static void handlePlayMiniSlotGame(
+      P12WaveStateDao stateDao, int characterId, Session clientSession, Packet packet,
+      Map<String, Object> overrides) {
+    P12TownQuizSlotService.handlePlayMiniSlotGame(
+        stateDao, characterId, clientSession, packet, overrides);
+  }
+
+  static void handleOpenQuizBox(
+      P12WaveStateDao stateDao, int characterId, Session clientSession, Packet packet,
+      Map<String, Object> overrides) {
+    P12TownQuizSlotService.handleOpenQuizBox(
+        stateDao, characterId, clientSession, packet, overrides);
+  }
+
+  static void handleAnswerQuiz(
+      P12WaveStateDao stateDao, int characterId, Session clientSession, Packet packet,
+      Map<String, Object> overrides) {
+    P12TownQuizSlotService.handleAnswerQuiz(
+        stateDao, characterId, clientSession, packet, overrides);
+  }
+
+  public static Map<Integer, Map<Integer, Long>> loadAvatarQuickSlots(
+      Database database, long characterId) {
+    return P12TownAvatarQuickSlotService.loadAvatarQuickSlots(database, characterId);
+  }
+
+  static void handleAvatarQuickSlotList(
+      P12WaveStateDao stateDao, int characterId, Session clientSession, Packet packet,
+      Map<String, Object> overrides) {
+    P12TownAvatarQuickSlotService.handleAvatarQuickSlotList(
+        stateDao, characterId, clientSession, packet, overrides);
+  }
+
+  static void handleRegistAvatarQuickSlot(
+      P12WaveStateDao stateDao, int characterId, Session clientSession, Packet packet,
+      Map<String, Object> overrides) {
+    P12TownAvatarQuickSlotService.handleRegistAvatarQuickSlot(
+        stateDao, characterId, clientSession, packet, overrides);
+  }
+
+  static void handleEquipAvatarQuickSlot(
+      P12WaveStateDao stateDao, int characterId, Session clientSession, Packet packet,
+      Map<String, Object> overrides) {
+    P12TownAvatarQuickSlotService.handleEquipAvatarQuickSlot(
+        stateDao, characterId, clientSession, packet, overrides);
+  }
+
+  public static void handleCharacterRename(
+      P12WaveStateDao stateDao, int characterId, Session clientSession, Packet packet,
+      Map<String, Object> overrides) {
+    P12TownRenameGivenNameService.handleCharacterRename(
+        stateDao, characterId, clientSession, packet, overrides);
+  }
+
+  public static void handleChangeEquipGivenName(
+      P12WaveStateDao stateDao, int characterId, Session clientSession, Packet packet,
+      Map<String, Object> overrides) {
+    P12TownRenameGivenNameService.handleChangeEquipGivenName(
+        stateDao, characterId, clientSession, packet, overrides);
+  }
+
+  public static Map<Long, String> loadEquipGivenNames(Connection connection, long characterId)
+      throws SQLException {
+    return P12TownRenameGivenNameService.loadEquipGivenNames(connection, characterId);
+  }
+
+  public static void ensureEquipGivenNameSchema(P12WaveStateDao stateDao) {
+    P12TownRenameGivenNameService.ensureEquipGivenNameSchema(stateDao);
+  }
+
+  public static void handleUnlockBankExpired(
+      P12WaveStateDao stateDao, int characterId, Session clientSession, Packet packet,
+      Map<String, Object> overrides) {
+    P12TownBankTeleportService.handleUnlockBankExpired(
+        stateDao, characterId, clientSession, packet, overrides);
+  }
+
+  public static void handleShopTeleportVillage(
+      P12WaveStateDao stateDao, int characterId, Session clientSession, Packet packet,
+      Map<String, Object> overrides) {
+    P12TownBankTeleportService.handleShopTeleportVillage(
+        stateDao, characterId, clientSession, packet, overrides);
+  }
+
+  public static void handleApplyCashOption(
+      P12WaveStateDao stateDao, int characterId, Session clientSession, Packet packet,
+      Map<String, Object> overrides) {
+    P12TownBankTeleportService.handleApplyCashOption(
+        stateDao, characterId, clientSession, packet, overrides);
+  }
+
+  public static boolean unlockBankExpired(
+      P12WaveStateDao stateDao, int characterId, Session clientSession, int category, int page,
+      int slot, long nowMillis, Map<String, Object> overrides) {
+    return P12TownBankTeleportService.unlockBankExpired(
+        stateDao, characterId, clientSession, category, page, slot, nowMillis, overrides);
+  }
+
+  public static boolean shopTeleportVillage(
+      P12WaveStateDao stateDao, int characterId, Session clientSession, int fixedNpcHash,
+      Map<String, Object> overrides) {
+    return P12TownBankTeleportService.shopTeleportVillage(
+        stateDao, characterId, clientSession, fixedNpcHash, overrides);
+  }
+
+  public static boolean applyCashOption(
+      P12WaveStateDao stateDao, int characterId, Session clientSession, int cashTab, int cashSlot,
+      long targetInstanceId, String cashOptionId, Map<String, Object> overrides) {
+    return P12TownBankTeleportService.applyCashOption(
+        stateDao, characterId, clientSession, cashTab, cashSlot,
+        targetInstanceId, cashOptionId, overrides);
+  }
+
+  public static void handleOtherPlayerDetail(
+      P12WaveStateDao stateDao, int requesterCharacterId, Session clientSession, Packet packet,
+      Map<String, Object> overrides) {
+    P12TownOtherPlayerDetailService.handleOtherPlayerDetail(
+        stateDao, requesterCharacterId, clientSession, packet, overrides);
+  }
 
   public static StockActionResult sellInventoryItemsAtomic(
       P12WaveStateDao stateDao,

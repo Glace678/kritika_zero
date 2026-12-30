@@ -7,6 +7,7 @@
 package org.jfzr.balance;
 
 import java.sql.*;
+import java.util.Locale;
 import java.util.Set;
 import java.util.random.RandomGenerator;
 import org.jfzr.data.Database;
@@ -17,6 +18,7 @@ import org.jfzr.economy.zenith.EnhancementJournal;
 import org.jfzr.economy.zenith.EnhancementPrd;
 import org.jfzr.economy.zenith.StockIdentity;
 import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
+import org.jfzr.util.InventoryTabIndex;
 
 /**
  * Solo normal weapon/armor only; no destruction, hidden level loss, or cash catalysts. A complete
@@ -25,28 +27,124 @@ import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
  */
 public final class EnhanceService {
   public static final String MATERIAL = "Event_Bind_EnhanceStone";
+  private static final int EQUIPMENT_TAB = InventoryTabIndex.of("EQUIPMENT_TAB");
+  private static final int CONSUME_TAB = InventoryTabIndex.of("CONSUME_TAB");
+  private static final int MATERIAL_TAB = InventoryTabIndex.of("MATERIAL_TAB");
+  private static final Set<String> ENHANCEABLE_PARTS = Set.of(
+      "MAIN_WEAPON", "SUB_WEAPON", "HEAD", "UPPER", "LOWER", "HAND", "FOOT",
+      "SHOULDER", "BELT", "EAR", "NECK", "FINGER", "RING", "BRACELET");
+  private static final int[] VANILLA_CHANCE_BPS = {
+      10000, 9500, 9000, 8500, 8000, 7000, 6000, 5000, 4000, 3000,
+      2000, 1500, 1000, 800, 500, 300, 300, 300, 300, 300
+  };
+
+  public record Outcome(
+      int nextLevel, int blessing, int legacyBlessing, boolean downgraded, boolean protectedApplied) {}
+
+  /** Shared settlement policy for bare and rune enhancement in solo and vanilla modes. */
+  public static Outcome settleOutcome(
+      boolean soloEnabled, int curEnh, int misses, boolean improved, boolean hasProtection) {
+    if (improved) {
+      return new Outcome(curEnh + 1, 0, 0, false, false);
+    }
+    if (soloEnabled) {
+      int nextMisses = misses + 1;
+      return new Outcome(curEnh, nextMisses, Math.min(10, nextMisses), false, hasProtection);
+    }
+    boolean downgraded = !hasProtection && curEnh >= 10;
+    int nextLevel = downgraded ? curEnh - 1 : curEnh;
+    return new Outcome(nextLevel, 0, 0, downgraded, hasProtection);
+  }
+
+  /** Matches resource-minimal/Common/Script/Formula/Enhance.lua + GetPrice.lua + PriceTable.lua. */
+  public static int vanillaEnhanceFee(int itemLevel, String grade, int enhanceLevel) {
+    int lv = Math.clamp(itemLevel, 1, 150);
+    int e = Math.clamp(enhanceLevel, 0, 20);
+    String gradeKey = grade == null ? "" : grade.trim().toUpperCase(Locale.ROOT);
+    double gradeRate = vanillaGradeRate(gradeKey);
+    double sellPrice = 1.0;
+    if (lv >= 65 && !"RARE".equals(gradeKey)) {
+      sellPrice = Math.floor((19.0 * lv) * 2.5 * 1.2);
+    }
+    double poly = ((double) e * e * e) / 5.0 + 10.0;
+    double result = sellPrice / 1.2 * gradeRate / 2.5 * poly * 0.8 * 0.95 * 0.8 * 0.5;
+    return Math.max(1, (int) Math.floor(result));
+  }
+
+  private static double vanillaGradeRate(String gradeKey) {
+    return switch (gradeKey) {
+      case "LOW" -> 1.0;
+      case "MIDDLE" -> 1.2;
+      case "HIGH" -> 1.5;
+      case "RARE" -> 2.0;
+      case "RARE1" -> 2.1;
+      case "RARE2" -> 2.3;
+      default -> 2.5;
+    };
+  }
+
+  /** Reads SDB enhance success rate if present; falls back to strict vanilla rate table without pity. */
+  public static int vanillaChanceBps(Connection connection, int curEnh) throws SQLException {
+    int level = Math.clamp(curEnh, 0, VANILLA_CHANCE_BPS.length - 1);
+    Integer sdbRate = readSdbEnhanceChanceBps(connection, level);
+    return sdbRate != null ? sdbRate : VANILLA_CHANCE_BPS[level];
+  }
+
+  private static Integer readSdbEnhanceChanceBps(Connection connection, int level) throws SQLException {
+    for (String table : java.util.List.of("EnhanceInfo", "ItemEnhanceInfo")) {
+      String col = findRateColumn(connection, table);
+      if (col == null || !TradeModels.columnExists(connection, table, "EnhanceLevel")) {
+        continue;
+      }
+      String sql = "SELECT " + col + " FROM " + table + " WHERE CAST(EnhanceLevel AS INTEGER)=? LIMIT 1";
+      try (PreparedStatement ps = connection.prepareStatement(sql)) {
+        ps.setInt(1, level);
+        try (ResultSet rs = ps.executeQuery()) {
+          if (rs.next()) {
+            double raw = rs.getDouble(1);
+            if (!rs.wasNull() && Double.isFinite(raw) && raw > 0.0) {
+              int bps = raw <= 1.0 ? (int) Math.round(raw * 10000.0) : (int) Math.round(raw);
+              return Math.clamp(bps, 1, 10000);
+            }
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  private static String findRateColumn(Connection connection, String table) throws SQLException {
+    if (TradeModels.columnExists(connection, table, "SuccessRate")) {
+      return "SuccessRate";
+    }
+    if (TradeModels.columnExists(connection, table, "SuccessProbability")) {
+      return "SuccessProbability";
+    }
+    return null;
+  }
 
   public record Attempt(
-      long item,
-      int level,
-      int losses,
-      boolean improved,
-      int fee,
-      long gold,
-      int materialTab,
-      int materialSlot,
-      String wornSlot,
-      EnhancementPrd.Forecast forecast,
-      java.util.Set<String> changedQuests) {
-    public Attempt(long item, int level, int losses, boolean improved, int fee, long gold, int materialTab,
+      long item, int level, int losses, boolean improved, int fee, long gold,
+      int materialTab, int materialSlot, String wornSlot,
+      EnhancementPrd.Forecast forecast, java.util.Set<String> changedQuests, boolean downgraded) {
+    public Attempt(
+        long item, int level, int losses, boolean improved, int fee, long gold, int materialTab,
+        int materialSlot, String wornSlot, EnhancementPrd.Forecast forecast,
+        java.util.Set<String> changedQuests) {
+      this(item, level, losses, improved, fee, gold, materialTab, materialSlot, wornSlot,
+          forecast, changedQuests, false);
+    }
+    public Attempt(
+        long item, int level, int losses, boolean improved, int fee, long gold, int materialTab,
         int materialSlot, String wornSlot, EnhancementPrd.Forecast forecast) {
-      this(item, level, losses, improved, fee, gold, materialTab, materialSlot, wornSlot, forecast,
-          java.util.Set.of());
+      this(item, level, losses, improved, fee, gold, materialTab, materialSlot, wornSlot,
+          forecast, java.util.Set.of(), false);
     }
     public Attempt(
         long item, int level, int losses, boolean improved, int fee, long gold,
         int materialTab, int materialSlot, String wornSlot) {
-      this(item, level, losses, improved, fee, gold, materialTab, materialSlot, wornSlot, null);
+      this(item, level, losses, improved, fee, gold, materialTab, materialSlot, wornSlot,
+          null, java.util.Set.of(), false);
     }
   }
 
@@ -66,7 +164,13 @@ public final class EnhanceService {
 
   public Attempt apply(long id, int tab, int slot, int stoneSlot, String stoneId)
       throws SQLException {
-    return apply(id, tab, slot, stoneSlot, stoneId, false);
+    return apply(id, tab, slot, -1, stoneSlot, stoneId, false);
+  }
+
+  public Attempt apply(
+      long id, int tab, int slot, int materialTab, int stoneSlot, String stoneId)
+      throws SQLException {
+    return apply(id, tab, slot, materialTab, stoneSlot, stoneId, false);
   }
 
   /**
@@ -75,26 +179,32 @@ public final class EnhanceService {
    */
   public Attempt applyWorn(long id, int equipTab, int slot, int stoneSlot, String stoneId)
       throws SQLException {
-    return apply(id, equipTab, slot, stoneSlot, stoneId, true);
+    return apply(id, equipTab, slot, -1, stoneSlot, stoneId, true);
   }
 
-  private Attempt apply(long id, int tab, int slot, int stoneSlot, String stoneId, boolean worn)
+  public Attempt applyWorn(
+      long id, int equipTab, int slot, int materialTab, int stoneSlot, String stoneId)
       throws SQLException {
-    if (!db.solo().enabled()
-        || id < 1
+    return apply(id, equipTab, slot, materialTab, stoneSlot, stoneId, true);
+  }
+
+  private Attempt apply(
+      long id, int tab, int slot, int materialTab, int stoneSlot, String stoneId, boolean worn)
+      throws SQLException {
+    if (id < 1
         || tab < 0
+        || (!worn && tab != EQUIPMENT_TAB)
         || slot < 0
         || stoneSlot < 0
         || stoneId == null
         || stoneId.isBlank()) {
       throw new IllegalArgumentException("Unsupported local enhancement selection");
     }
-
     try (var connection = db.open();
         var tx = connection.createStatement()) {
       tx.execute("BEGIN IMMEDIATE");
       try {
-        return applyLocked(connection, tx, id, tab, slot, stoneSlot, stoneId, worn);
+        return applyLocked(connection, tx, id, tab, slot, materialTab, stoneSlot, stoneId, worn);
       } catch (Exception ex) {
         TransactionRollback.statement(tx, ex);
         if (ex instanceof BusinessRejectionException) {
@@ -111,18 +221,22 @@ public final class EnhanceService {
       long id,
       int tab,
       int slot,
+      int materialTab,
       int stoneSlot,
       String stoneId,
       boolean worn)
       throws SQLException {
+    boolean soloEnabled = db.solo().enabled();
     UpgradeTarget target = readTarget(connection, id, tab, slot, worn);
-    EarnedMaterial material = readMaterial(connection, id, stoneSlot, stoneId, target);
+    EarnedMaterial material =
+        readMaterial(connection, id, materialTab, stoneSlot, stoneId, target);
     int misses = misses(connection, target.item(), id);
-    int fee = SoloEconomy.enhanceFee(target.level(), target.enhancement());
+    int fee = soloEnabled
+        ? SoloEconomy.enhanceFee(target.level(), target.enhancement())
+        : vanillaEnhanceFee(target.level(), target.grade(), target.enhancement());
     if (target.gold() < fee) {
       throw new IllegalArgumentException("Insufficient gold");
     }
-
     EnhancementJournal journal = null;
     if (UnifiedGameLedgerRepository.enabled() && StockIdentity.hasIdentityColumns(connection)) {
       journal =
@@ -136,46 +250,58 @@ public final class EnhanceService {
               java.util.List.of());
       misses = journal.prior(target.enhancement(), misses);
     }
-    boolean improved;
-    if (journal != null && target.enhancement() < 15) {
-      improved = random.nextDouble() < EnhancementPrd.profile(target.enhancement()).chance(misses);
-    } else {
-      improved = random.nextInt(10000) < SoloEconomy.enhanceChance(target.enhancement(), misses);
-    }
-    int next = improved ? target.enhancement() + 1 : target.enhancement();
-    int blessing = improved ? 0 : misses + 1;
+    boolean improved = rollAttempt(connection, soloEnabled, journal != null, target.enhancement(), misses);
+    Outcome outcome = settleOutcome(soloEnabled, target.enhancement(), misses, improved, false);
     debitGold(connection, id, fee);
     consumeMaterial(connection, id, material.item(), material.quantity());
-    updateEnhancement(connection, id, target.item(), target.enhancement(), next);
-    saveBlessing(connection, id, target.item(), Math.min(10, blessing));
+    updateEnhancement(connection, id, target.item(), target.enhancement(), outcome.nextLevel());
+    saveBlessing(connection, id, target.item(), outcome.legacyBlessing());
     if (journal != null) {
-      journal.apply(next, blessing, fee, target.gold() - fee);
+      journal.apply(outcome.nextLevel(), outcome.blessing(), fee, target.gold() - fee);
     }
     EnhancementPrd.Forecast forecast = null;
-    if (journal != null && !improved && next < 15) {
-      forecast = EnhancementPrd.profile(next).forecast(blessing);
+    if (soloEnabled && journal != null && !improved && outcome.nextLevel() < 15) {
+      forecast = EnhancementPrd.profile(outcome.nextLevel()).forecast(outcome.blessing());
     }
     var changedQuests = org.jfzr.data.dao.QuestRuntimeDao.recordSuccessfulEnhancement(
-        connection, id, target.item(), target.enhancement(), next, questGrades);
+        connection, id, target.item(), target.enhancement(), outcome.nextLevel(), questGrades);
     tx.execute("COMMIT");
     return new Attempt(
-        target.item(),
-        next,
-        blessing,
-        improved,
-        fee,
-        target.gold() - fee,
-        material.tab(),
-        stoneSlot,
-        target.wornSlot(),
-        forecast,
-        changedQuests);
+        target.item(), outcome.nextLevel(), outcome.blessing(), improved, fee, target.gold() - fee,
+        material.tab(), stoneSlot, target.wornSlot(), forecast, changedQuests, outcome.downgraded());
+  }
+
+  private boolean rollAttempt(
+      Connection connection, boolean soloEnabled, boolean usePrd, int curEnh, int misses)
+      throws SQLException {
+    if (!soloEnabled) {
+      return random.nextInt(10000) < vanillaChanceBps(connection, curEnh);
+    }
+    if (usePrd && curEnh < 15) {
+      return random.nextDouble() < EnhancementPrd.profile(curEnh).chance(misses);
+    }
+    return random.nextInt(10000) < SoloEconomy.enhanceChance(curEnh, misses);
   }
 
   private record UpgradeTarget(
-      long item, int enhancement, int level, long gold, String wornSlot, String equipPart) {}
+      long item, int enhancement, int level, String grade, long gold, String wornSlot, String equipPart) {}
 
   private record EarnedMaterial(long item, String itemId, int quantity, int tab) {}
+
+  public static String gradeColumnExpr(Connection connection) throws SQLException {
+    boolean hasInvGrade = TradeModels.columnExists(connection, "character_inventory", "grade");
+    boolean hasItemGrade = TradeModels.columnExists(connection, "ItemInfo", "Grade");
+    if (hasInvGrade && hasItemGrade) {
+      return "COALESCE(NULLIF(v.grade,''),NULLIF(i.Grade,''),'LOW')";
+    }
+    if (hasItemGrade) {
+      return "COALESCE(NULLIF(i.Grade,''),'LOW')";
+    }
+    if (hasInvGrade) {
+      return "COALESCE(NULLIF(v.grade,''),'LOW')";
+    }
+    return "'LOW'";
+  }
 
   private static UpgradeTarget readTarget(
       Connection connection, long id, int tab, int slot, boolean worn) throws SQLException {
@@ -188,7 +314,12 @@ public final class EnhanceService {
     String projection =
         "SELECT v.id,v.enhance_level,CAST(i.ItemLevel AS INTEGER),"
             + "i.EquipInfo_EquipPart,i.EnhanceInfo_Enable,ch.gold,"
-            + (worn ? "m.slot" : "NULL");
+            + (worn ? "m.slot," : "NULL,")
+            + gradeColumnExpr(connection);
+    String inventoryTabFilter =
+        TradeModels.columnExists(connection, "ItemInfo", "InventoryTab")
+            ? " AND i.InventoryTab='EQUIPMENT_TAB'"
+            : "";
     String expireFilter = expireFilter(connection, "v.");
     try (var findCharacterInventory =
         connection.prepareStatement(
@@ -196,10 +327,11 @@ public final class EnhanceService {
                 + " FROM character_inventory v JOIN game_character ch ON ch.id=v.character_id"
                 + " JOIN ItemInfo i ON i.row_id=v.item_row_id AND i.Id=v.item_id"
                 + target
+                + inventoryTabFilter
                 + " AND v.stack_count=1"
                 + expireFilter)) {
       findCharacterInventory.setLong(1, id);
-      findCharacterInventory.setInt(2, tab);
+      findCharacterInventory.setInt(2, worn ? tab : EQUIPMENT_TAB);
       findCharacterInventory.setInt(3, slot);
       try (var rows = findCharacterInventory.executeQuery()) {
         if (!rows.next()) {
@@ -212,12 +344,13 @@ public final class EnhanceService {
         String part = rows.getString(4), flag = rows.getString(5);
         long gold = rows.getLong(6);
         String wornSlot = rows.getString(7);
+        String grade = rows.getString(8);
         if (rows.next()) {
           throw new IllegalArgumentException("Ambiguous equipment location");
         }
 
         validateEnhanceablePart(part, flag, enhancement);
-        return new UpgradeTarget(item, enhancement, itemLevel, gold, wornSlot, part);
+        return new UpgradeTarget(item, enhancement, itemLevel, grade, gold, wornSlot, part);
       }
     }
   }
@@ -225,22 +358,7 @@ public final class EnhanceService {
   public static void validateEnhanceablePart(String part, String flag, int enhancement) {
     String normalizedFlag = flag == null ? null : flag.trim();
     if (part == null
-        || !Set.of(
-                "MAIN_WEAPON",
-                "SUB_WEAPON",
-                "HEAD",
-                "UPPER",
-                "LOWER",
-                "HAND",
-                "FOOT",
-                "SHOULDER",
-                "BELT",
-                "EAR",
-                "NECK",
-                "FINGER",
-                "RING",
-                "BRACELET")
-            .contains(part)
+        || !ENHANCEABLE_PARTS.contains(part)
         || "false".equalsIgnoreCase(normalizedFlag)
         || "0".equals(normalizedFlag)
         || enhancement < 0
@@ -250,18 +368,30 @@ public final class EnhanceService {
   }
 
   private static EarnedMaterial readMaterial(
-      Connection connection, long id, int stoneSlot, String stoneId, UpgradeTarget target)
-      throws SQLException {
-    String expireFilter = expireFilter(connection, "");
-    try (var query =
-        connection.prepareStatement(
-            "SELECT id,item_id,stack_count,tab,item_row_id FROM character_inventory"
-                + " WHERE character_id=? AND item_id=? AND slot_index=? AND equipped=0"
-                + expireFilter)) {
-      query.setLong(1, id);
-      query.setString(2, stoneId);
-      query.setInt(3, stoneSlot);
-      try (var currentRows = query.executeQuery()) {
+      Connection connection, long id, int materialTab, int stoneSlot, String stoneId,
+      UpgradeTarget target) throws SQLException {
+    if (materialTab >= 0 && materialTab != CONSUME_TAB && materialTab != MATERIAL_TAB) {
+      throw new IllegalArgumentException("Unsupported material tab");
+    }
+    String tabFilter = materialTab >= 0 ? " AND tab=?" : " AND tab IN (?,?)";
+    String sql =
+        "SELECT id,item_id,stack_count,tab,item_row_id FROM character_inventory"
+            + " WHERE character_id=? AND item_id=?"
+            + tabFilter
+            + " AND slot_index=? AND equipped=0"
+            + expireFilter(connection, "");
+    try (var ps = connection.prepareStatement(sql)) {
+      ps.setLong(1, id);
+      ps.setString(2, stoneId);
+      int idx = 3;
+      if (materialTab >= 0) {
+        ps.setInt(idx++, materialTab);
+      } else {
+        ps.setInt(idx++, CONSUME_TAB);
+        ps.setInt(idx++, MATERIAL_TAB);
+      }
+      ps.setInt(idx, stoneSlot);
+      try (var currentRows = ps.executeQuery()) {
         if (!currentRows.next()) {
           throw new IllegalArgumentException("No earned material");
         }
@@ -316,61 +446,50 @@ public final class EnhanceService {
     return 0;
   }
 
-  private static void debitGold(Connection connection, long id, int fee) throws SQLException {
-    try (var updateGameCharacter =
-        connection.prepareStatement(
-            "UPDATE game_character SET gold=gold-? WHERE id=? AND gold>=?")) {
-      updateGameCharacter.setInt(1, fee);
-      updateGameCharacter.setLong(2, id);
-      updateGameCharacter.setInt(3, fee);
-      if (updateGameCharacter.executeUpdate() != 1) {
-        throw new IllegalStateException("Gold changed");
+  private static void execOneUpdate(
+      Connection connection, String sql, String err, boolean sqlEx, Object... args)
+      throws SQLException {
+    try (var ps = connection.prepareStatement(sql)) {
+      for (int i = 0; i < args.length; i++) {
+        ps.setObject(i + 1, args[i]);
+      }
+      if (ps.executeUpdate() != 1) {
+        if (sqlEx) {
+          throw new SQLException(err);
+        }
+        throw new IllegalStateException(err);
       }
     }
+  }
+
+  private static void debitGold(Connection connection, long id, int fee) throws SQLException {
+    execOneUpdate(
+        connection, "UPDATE game_character SET gold=gold-? WHERE id=? AND gold>=?",
+        "Gold changed", false, fee, id, fee);
   }
 
   private static void consumeMaterial(Connection connection, long id, long stone, int qty)
       throws SQLException {
-    try (var deleteCharacterInventory =
-        connection.prepareStatement(
-            qty == 1
-                ? "DELETE FROM character_inventory WHERE id=? AND character_id=? AND stack_count=?"
-                : "UPDATE character_inventory SET stack_count=stack_count-1 WHERE id=? AND character_id=? AND stack_count=?")) {
-      deleteCharacterInventory.setLong(1, stone);
-      deleteCharacterInventory.setLong(2, id);
-      deleteCharacterInventory.setInt(3, qty);
-      if (deleteCharacterInventory.executeUpdate() != 1) {
-        throw new IllegalStateException("Material changed");
-      }
-    }
+    String sql = qty == 1
+        ? "DELETE FROM character_inventory WHERE id=? AND character_id=? AND stack_count=?"
+        : "UPDATE character_inventory SET stack_count=stack_count-1 WHERE id=? AND character_id=? AND stack_count=?";
+    execOneUpdate(connection, sql, "Material changed", false, stone, id, qty);
   }
 
   private static void updateEnhancement(Connection connection, long id, long item, int e, int next)
       throws SQLException {
-    try (var updateCharacterInventory =
-        connection.prepareStatement(
-            "UPDATE character_inventory SET enhance_level=? WHERE id=? AND character_id=? AND enhance_level=?")) {
-      updateCharacterInventory.setInt(1, next);
-      updateCharacterInventory.setLong(2, item);
-      updateCharacterInventory.setLong(3, id);
-      updateCharacterInventory.setInt(4, e);
-      if (updateCharacterInventory.executeUpdate() != 1) {
-        throw new IllegalStateException("Equipment changed");
-      }
-    }
+    execOneUpdate(
+        connection,
+        "UPDATE character_inventory SET enhance_level=? WHERE id=? AND character_id=? AND enhance_level=?",
+        "Equipment changed", false, next, item, id, e);
   }
 
   private static void saveBlessing(Connection connection, long id, long item, int blessing)
       throws SQLException {
-    try (var insertSoloEnhanceBlessing =
-        connection.prepareStatement(
-            "INSERT INTO solo_enhance_blessing(instance_id,character_id,misses) VALUES(?,?,?) ON CONFLICT(instance_id) DO UPDATE SET misses=excluded.misses,character_id=excluded.character_id")) {
-      insertSoloEnhanceBlessing.setLong(1, item);
-      insertSoloEnhanceBlessing.setLong(2, id);
-      insertSoloEnhanceBlessing.setInt(3, blessing);
-      if (insertSoloEnhanceBlessing.executeUpdate() != 1) {
-        throw new SQLException("Enhancement blessing write failed");
-      }
-    }
+    execOneUpdate(
+        connection,
+        "INSERT INTO solo_enhance_blessing(instance_id,character_id,misses) VALUES(?,?,?) "
+            + "ON CONFLICT(instance_id) DO UPDATE SET misses=excluded.misses,character_id=excluded.character_id",
+        "Enhancement blessing write failed", true, item, id, blessing);
   }
 }

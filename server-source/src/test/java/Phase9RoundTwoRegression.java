@@ -268,9 +268,10 @@ public final class Phase9RoundTwoRegression {
     send(0x9E6C, -1L);
     check(scalar("SELECT count(*) FROM p9_trades") == 0, "escrow return");
     check(
-        scalar("SELECT coalesce(sum(stack_count),0) FROM character_inventory WHERE character_id=1 AND item_id='Material_A'") == 8,
-        "cancel returns directly to inventory");
-    check(game.count("Material_A") == 1, "online market does not write p9_goods");
+        scalar("SELECT coalesce(sum(stack_count),0) FROM character_inventory WHERE character_id=1 AND item_id='Material_A'")
+            == 8,
+        "real inventory count after buy and cancel");
+    check(game.count("Material_A") == 1, "p9_goods only from pet storage");
   }
 
   private Packet submit(Phase9Endgame as, int op, Object... values) throws Exception {
@@ -313,17 +314,20 @@ public final class Phase9RoundTwoRegression {
     check(scalar("SELECT gold FROM game_character WHERE id=2") == 75, "buyer debit once");
     check(scalar("SELECT gold FROM game_character WHERE id=1") == gold + 25, "seller credit once");
     check(
-        scalar("SELECT coalesce(sum(stack_count),0) FROM character_inventory WHERE character_id=2 AND item_id='Material_A'") == 1
-            && second.count("Material_A") == 0,
-        "exactly one buyer unit in inventory");
+        scalar("SELECT coalesce(sum(stack_count),0) FROM character_inventory WHERE character_id=2 AND item_id='Material_A'")
+            == 1,
+        "exactly one buyer unit in real inventory");
+    check(second.count("Material_A") == 0, "no buyer p9_goods sink");
     check(scalar("SELECT qty FROM p9_trades WHERE owner=1") == 1, "one unit left");
     timer.sec += 86400;
     check(submit(second, 0x3356, lot, 1).body()[0] == 1, "expired listing");
     check(submit(game, 0x9E6C, lot).body()[0] == 0, "seller can recover expired unit");
     check(submit(game, 0x9E6C, lot).body()[0] == 1, "no duplicate recovery");
     check(
-        scalar("SELECT coalesce(sum(stack_count),0) FROM character_inventory WHERE character_id=1 AND item_id='Material_A'") == 7
-            && scalar("SELECT coalesce(sum(stack_count),0) FROM character_inventory WHERE character_id=2 AND item_id='Material_A'") == 1
+        scalar("SELECT coalesce(sum(stack_count),0) FROM character_inventory WHERE character_id=1 AND item_id='Material_A'")
+                == 7
+            && scalar("SELECT coalesce(sum(stack_count),0) FROM character_inventory WHERE character_id=2 AND item_id='Material_A'")
+                == 1
             && game.count("Material_A") == 1
             && second.count("Material_A") == 0,
         "no lost or duplicated goods");
@@ -358,7 +362,7 @@ public final class Phase9RoundTwoRegression {
       world.observe(1, zone.map(), p, nanos++);
       maps.add(zone.map());
       send(0x5A69);
-      send(0x3C1B, List.of(), 0, 0);
+      send(0x3C1B, List.of(9), 0, 0);
       timer.sec += 4;
       nanos += 4_000_000_000L;
       var reply = send(0x1893);

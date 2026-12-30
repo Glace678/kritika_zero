@@ -76,7 +76,7 @@ final class Phase9Replies {
 
     if (op == 0x9510 || op == 0xF3B8 || op == 0x7151 || op == 0x135B) {
       long points =
-          phase9Endgame.write(
+          phase9Endgame.read(
               connection ->
                   Phase9Endgame.one(
                       connection,
@@ -84,6 +84,49 @@ final class Phase9Replies {
                       phase9Endgame.who));
       packetWriter.u32(points).u32(0).u32(0);
     }
+  }
+
+  static List<Packet> encodeAll(
+      Phase9Endgame phase9Endgame,
+      Phase9Wire.Request request,
+      int actor,
+      int status,
+      int value,
+      Phase9ResponseData data)
+      throws Exception {
+    Phase9Endgame.require(request != null && request.shape() != null && data != null && status >= 0);
+    if (request.shape().response() == 0) {
+      return List.of();
+    }
+    if (request.shape().opcode() == 0x54C1 && status == 0 && data.petSlots().size() > 1) {
+      var packets = new ArrayList<Packet>(data.petSlots().size());
+      for (Phase9ResponseData.Pet slotState : data.petSlots()) {
+        PacketWriter packetWriter = new PacketWriter();
+        explore(packetWriter, 0x54C1, 0, slotState);
+        Phase9Endgame.require(packetWriter.size() < 65520);
+        packets.add(new Packet(request.shape().response(), packetWriter.toByteArray()));
+      }
+      return List.copyOf(packets);
+    }
+    return List.of(encode(phase9Endgame, request, actor, status, value, data));
+  }
+
+  private static void startFishingReply(PacketWriter packetWriter, int status, int value) {
+    float waitingSeconds = 0.0f;
+    if (status == 0) {
+      waitingSeconds =
+          value > 0 ? (float) value : Phase9HomesteadActivities.DEFAULT_FISHING_WAITING_SECONDS;
+    }
+    packetWriter
+        .u32(Float.floatToIntBits(waitingSeconds))
+        .u32(Float.floatToIntBits(0.0f));
+    wide(packetWriter, "");
+    packetWriter
+        .u32(Float.floatToIntBits(0.0f))
+        .u32(Float.floatToIntBits(0.0f))
+        .u32(0)
+        .u32(0)
+        .u8(0);
   }
 
   static Packet encode(
@@ -102,8 +145,8 @@ final class Phase9Replies {
     }
 
     switch (op) {
-      case 0x3C1B -> wide(packetWriter.u32(value).u32(0), "").u32(0).u32(0).u32(0).u32(0).u8(0);
-      case 0xFCA0 -> packetWriter.u32(request.i(0));
+      case 0x3C1B -> startFishingReply(packetWriter, status, value);
+      case 0x0C24, 0xFCA0 -> packetWriter.u32(request.i(0));
       case 0xB4D4 -> packetWriter.u8(0).u8(0);
       case 0xF077, 0x9E6C -> {}
       case 0xDF8A -> packetWriter.u8(request.i(1)).u64(request.oid(0));
