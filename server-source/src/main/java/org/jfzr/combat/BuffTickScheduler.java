@@ -130,6 +130,8 @@ public final class BuffTickScheduler implements AutoCloseable {
       List<P12ConditionalS2cCodec.BuffDurationEntry> wireUpdates) {}
 
   private final long tickIntervalMs;
+  private final long wallOriginMs = System.currentTimeMillis();
+  private final long nanoOrigin = System.nanoTime();
   private final Consumer<Packet> packetEmitter;
   private final Consumer<TickEffect> hpDeltaListener;
   private final ConcurrentHashMap<Integer, Map<Integer, ActiveBuff>> actorBuffs =
@@ -452,11 +454,11 @@ public final class BuffTickScheduler implements AutoCloseable {
     List<TickEffect> effects = new ArrayList<>();
     List<PendingActorDispatch> dispatches = new ArrayList<>();
     synchronized (this) {
-      observeNow(nowMs);
-      pruneExpiredFloors(nowMs);
+      long effectiveNow = observeAndClampNow(nowMs);
+      pruneExpiredFloors(effectiveNow);
       for (Map.Entry<Integer, Map<Integer, ActiveBuff>> entry : actorBuffs.entrySet()) {
         PendingActorDispatch dispatch =
-            tickActor(entry.getKey(), entry.getValue(), nowMs, effects);
+            tickActor(entry.getKey(), entry.getValue(), effectiveNow, effects);
         if (dispatch != null) {
           dispatches.add(dispatch);
         }
@@ -480,7 +482,8 @@ public final class BuffTickScheduler implements AutoCloseable {
     var it = map.values().iterator();
     while (it.hasNext()) {
       ActiveBuff buff = it.next();
-      double delta = effectivePeriodicDelta(actorSerial, buff, nowMs);
+      long periodicNowMs = Math.min(nowMs, buff.endTimeMs);
+      double delta = effectivePeriodicDelta(actorSerial, buff, periodicNowMs);
       boolean expired = nowMs >= buff.endTimeMs;
       double newHp = delta == 0.0 ? actorHp(actorSerial) : applyActorHpDelta(actorSerial, delta);
       if (expired) {
@@ -517,12 +520,28 @@ public final class BuffTickScheduler implements AutoCloseable {
     if (buff.spec.tickIntervalMs() <= 0L || nowMs < buff.nextTickMs) {
       return 0.0;
     }
-    buff.nextTickMs = saturatingAdd(nowMs, buff.spec.tickIntervalMs());
+    advanceNextTickMs(buff, nowMs);
     double raw = (buff.spec.hotPerStack() - buff.spec.dotPerStack()) * buff.stacks;
     if (Double.isNaN(raw)) {
       return 0.0;
     }
     return clampFinite(raw);
+  }
+
+  private void advanceNextTickMs(ActiveBuff buff, long nowMs) {
+    long interval = buff.spec.tickIntervalMs();
+    long candidate = saturatingAdd(buff.nextTickMs, interval);
+    if (candidate > nowMs) {
+      buff.nextTickMs = candidate;
+      return;
+    }
+    long elapsed = nowMs - buff.nextTickMs;
+    if (elapsed < 0L) {
+      buff.nextTickMs = Long.MAX_VALUE;
+      return;
+    }
+    long missedSteps = saturatingAdd(elapsed / interval, 1L);
+    buff.nextTickMs = saturatingAdd(buff.nextTickMs, saturatingMultiply(missedSteps, interval));
   }
 
   private double applyActorHpDelta(int actorSerial, double delta) {
@@ -537,7 +556,7 @@ public final class BuffTickScheduler implements AutoCloseable {
 
   private void safeScheduledTick() {
     try {
-      tickOnce(System.currentTimeMillis());
+      tickOnce(monotonicCurrentTimeMs());
     } catch (RuntimeException failure) {
       log.warn("[buff] Tick failed: {}", failure.getMessage());
     }
@@ -609,27 +628,27 @@ public final class BuffTickScheduler implements AutoCloseable {
     }
   }
 
-  private long effectiveNowMs() {
-    if (lastObservedNowMs == Long.MIN_VALUE) {
-      return System.currentTimeMillis();
+  private long observeAndClampNow(long nowMs) {
+    if (lastObservedNowMs != Long.MIN_VALUE && nowMs < lastObservedNowMs) {
+      return lastObservedNowMs;
     }
-    if (lastObservedNowMs >= WALL_CLOCK_THRESHOLD_MS) {
-      return Math.max(lastObservedNowMs, System.currentTimeMillis());
-    }
-    return lastObservedNowMs;
+    lastObservedNowMs = nowMs;
+    return nowMs;
   }
 
-  private long clampFloorEndTime(long endTimeMs) {
-    long baseMs;
-    if (endTimeMs >= WALL_CLOCK_THRESHOLD_MS) {
-      baseMs = System.currentTimeMillis();
-    } else if (lastObservedNowMs >= 0L && lastObservedNowMs < WALL_CLOCK_THRESHOLD_MS) {
-      baseMs = lastObservedNowMs;
-    } else {
-      baseMs = 0L;
+  private long monotonicCurrentTimeMs() {
+    long elapsedMs = Math.max(0L, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - nanoOrigin));
+    return saturatingAdd(wallOriginMs, elapsedMs);
+  }
+
+  private long effectiveNowMs() {
+    if (lastObservedNowMs == Long.MIN_VALUE) {
+      return monotonicCurrentTimeMs();
     }
-    long maxEndTimeMs = saturatingAdd(baseMs, MAX_FLOOR_DURATION_MS);
-    return Math.min(endTimeMs, maxEndTimeMs);
+    if (lastObservedNowMs >= WALL_CLOCK_THRESHOLD_MS) {
+      return Math.max(lastObservedNowMs, monotonicCurrentTimeMs());
+    }
+    return lastObservedNowMs;
   }
 
   private static double clampFinite(double value) {
@@ -656,6 +675,16 @@ public final class BuffTickScheduler implements AutoCloseable {
       return delta >= 0L ? Long.MAX_VALUE : Long.MIN_VALUE;
     }
     return sum;
+  }
+
+  private static long saturatingMultiply(long a, long b) {
+    if (a <= 0L || b <= 0L) {
+      return 0L;
+    }
+    if (a > Long.MAX_VALUE / b) {
+      return Long.MAX_VALUE;
+    }
+    return a * b;
   }
 
   private static boolean hasFiniteCoords(FloorEffect floor) {
