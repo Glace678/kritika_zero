@@ -93,6 +93,57 @@ public final class LoopG11BettingClosureRegression {
         + "(103,3,'Carol',100000,1000,NULL,'')");
   }
 
+  private static void verifyNoOpenRoundRejectionAndNoLegacyRefund(Database db, P12WaveStateDao dao)
+      throws Exception {
+    Session alice = makeSession(101, 1L, "Alice");
+    long aliceBefore = goldOf(db, 101);
+
+    // PROBE5: empty p12_betting_round must reject bet with zero gold deduction and zero pool delta
+    Map<String, Object> betReply = dispatch(db, alice, P12EconomyService.OP_BETTING_REQUEST,
+        new PacketWriter().u32(1).u32(1000).toByteArray());
+    check(resultCode(betReply) == 1, "empty p12_betting_round rejects betting request");
+    check(goldOf(db, 101) == aliceBefore, "empty-round rejection leaves player gold unchanged");
+    check(queryLong(db, "SELECT COUNT(*) FROM p12_betting_ticket") == 0L,
+        "empty-round rejection creates 0 betting tickets");
+    check(journalRowCount(db) == 0L, "empty-round rejection writes 0 ledger rows");
+
+    Map<String, Object> emptyReward = dispatch(db, alice, P12EconomyService.OP_BETTING_REWARD, new byte[0]);
+    check(Boolean.FALSE.equals(emptyReward.get("IsSucceeded")),
+        "empty p12_betting_round rejects reward claim");
+    check(goldOf(db, 101) == aliceBefore, "empty-round reward rejection leaves gold unchanged");
+
+    // Even with an orphan PLACED ticket and explicit stockSync=true, legacy bridge refund is blocked
+    exec(db, "INSERT INTO p12_betting_ticket(character_id, round_id, option_id, stake, status, updated_at)"
+        + " VALUES(101, 1, 1, 1000, 'PLACED', 1)");
+    String prev = System.getProperty(P12StockSaveBridge.STOCK_SYNC_FLAG);
+    System.setProperty(P12StockSaveBridge.STOCK_SYNC_FLAG, "true");
+    try {
+      Map<String, Object> legacyReward = dispatch(db, alice, P12EconomyService.OP_BETTING_REWARD, new byte[0]);
+      check(Boolean.FALSE.equals(legacyReward.get("IsSucceeded")),
+          "no-round orphan ticket cannot trigger legacy bridge refund under stockSync=true");
+      check(goldOf(db, 101) == aliceBefore,
+          "blocked legacy refund leaves player gold unchanged");
+      check(journalRowCount(db) == 0L,
+          "blocked legacy refund writes 0 ledger rows");
+    } finally {
+      if (prev == null) {
+        System.clearProperty(P12StockSaveBridge.STOCK_SYNC_FLAG);
+      } else {
+        System.setProperty(P12StockSaveBridge.STOCK_SYNC_FLAG, prev);
+      }
+      exec(db, "DELETE FROM p12_betting_ticket WHERE round_id = 1");
+    }
+  }
+
+  private static long journalRowCount(Database db) throws Exception {
+    long exists = queryLong(db,
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'economy_double_entry_journal'");
+    if (exists == 0L) {
+      return 0L;
+    }
+    return queryLong(db, "SELECT COUNT(*) FROM economy_double_entry_journal");
+  }
+
   private static void verifyDefaultFlagAndPayoutLedger(Database db, P12WaveStateDao dao) throws Exception {
     check(System.getProperty(P12StockSaveBridge.STOCK_SYNC_FLAG) == null,
         "default startup has jfzr.p12.stockSync unset");
@@ -270,6 +321,7 @@ public final class LoopG11BettingClosureRegression {
       try {
         seedSchema(db);
         P12WaveStateDao dao = new P12WaveStateDao(db);
+        verifyNoOpenRoundRejectionAndNoLegacyRefund(db, dao);
         verifyDefaultFlagAndPayoutLedger(db, dao);
         verifyTicketCapAndInvalidPayloads(db, dao);
         verifyZeroWinnerRefundConservation(db, dao);

@@ -328,15 +328,12 @@ public final class P12EconomyService {
       return false;
     }
     BettingRound active = loadLatestBettingRound(conn);
-    int roundId = 1;
-    if (active != null) {
-      boolean closed = !"OPEN".equals(active.state())
-          || (active.closeAt() > 0L && now >= active.closeAt());
-      if (closed) {
-        return false;
-      }
-      roundId = active.roundId();
+    if (active == null
+        || !"OPEN".equals(active.state())
+        || (active.closeAt() > 0L && now >= active.closeAt())) {
+      return false;
     }
+    int roundId = active.roundId();
     if (countCharacterRoundTickets(conn, characterId, roundId) >= MAX_BET_TICKETS_PER_ROUND) {
       return false;
     }
@@ -392,21 +389,14 @@ public final class P12EconomyService {
 
   private static boolean handleBettingReward(
       P12WaveStateDao stateDao, int characterId, Map<String, Object> overrides) {
+    if (!P12StockSaveBridge.isEnabled()) {
+      overrides.put("IsSucceeded", false);
+      overrides.put("Result", 1);
+      return true;
+    }
     ensureBettingSchema(stateDao);
     BettingRound latest = stateDao.runAtomic(false, P12EconomyService::loadLatestBettingRound);
     if (latest == null) {
-      var stock = P12StockSaveBridge.claimBettingRewardAtomic(stateDao, characterId);
-      if (!stock.applied()) {
-        overrides.put("IsSucceeded", false);
-        overrides.put("Result", 1);
-        return true;
-      }
-      overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
-      overrides.put("IsSucceeded", true);
-      stateDao.putPreference(characterId, "betting_last_reward", "CLAIMED");
-      return true;
-    }
-    if (!P12StockSaveBridge.isEnabled()) {
       overrides.put("IsSucceeded", false);
       overrides.put("Result", 1);
       return true;
