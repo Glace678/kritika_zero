@@ -1,0 +1,393 @@
+// 【模块职责】验证团本分层准入门槛校验、开团全员校验、团灭重置重试与末人离团语义统一。
+// 【上游入口与下游输出】隔离临时 SQLite 库，直接驱动 RaidInstanceService 网络入口与策略接口。
+// 【线程模型与不变量】单 JVM 串行断言，不触碰生产库，验证事务原子性与无表/有表夹具兼容。
+// 【安全修改指南（供人类与轻量 AI 阅读）】变更团本准入、开团、团灭重试或离团规则后必须运行本测试。
+package org.jfzr.pvp;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.Statement;
+import java.time.Instant;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import org.jfzr.data.Database;
+import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketWriter;
+import org.jfzr.protocol.RoleListBuilder;
+
+public final class RaidValidationRetryLeaveRegression {
+  private RaidValidationRetryLeaveRegression() {}
+
+  public static void main(String[] args) throws Exception {
+    Path dir = Files.createTempDirectory("raid-validation-retry-leave-");
+    Path dbWithProfile = dir.resolve("with_profile.db");
+    Path dbMinimal = dir.resolve("minimal_no_profile.db");
+    try (Database db = new Database(dbWithProfile.toString());
+        Database minimalDb = new Database(dbMinimal.toString())) {
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      P12WaveStateDao minimalDao = new P12WaveStateDao(minimalDb);
+      seedProfileTables(dao);
+      testEntryThresholdsWithProfileTables(dao);
+      testEntryPolicyWithoutProfileTables(minimalDao);
+      testStrictStartRaidValidation(dao);
+      testRaidFailResetLeaveDisconnectAndRetry(dao);
+      testUnifiedLastMemberLeaveSemantics(dao);
+    } finally {
+      Files.deleteIfExists(dbWithProfile);
+      Files.deleteIfExists(dbMinimal);
+      Files.deleteIfExists(dir);
+    }
+    System.out.println("PASS: RaidValidationRetryLeaveRegression (all 5 suites passed)");
+  }
+
+  private static void seedProfileTables(P12WaveStateDao dao) throws Exception {
+    try (Connection conn = dao.database().open(); Statement st = conn.createStatement()) {
+      st.execute("CREATE TABLE game_character("
+          + "id INTEGER PRIMARY KEY, level INTEGER NOT NULL, "
+          + "gold INTEGER NOT NULL DEFAULT 0, dia INTEGER NOT NULL DEFAULT 0)");
+      st.execute("CREATE TABLE rank_combat_power("
+          + "character_id INTEGER PRIMARY KEY, player_name TEXT NOT NULL, "
+          + "class_type INTEGER NOT NULL, level INTEGER NOT NULL, "
+          + "guild_name TEXT NOT NULL, combat_power INTEGER NOT NULL, updated_at INTEGER NOT NULL)");
+      // 101: qualified (lvl 70, cp 25000); 102: low level (lvl 45, cp 25000)
+      // 103: low OverPower (lvl 70, cp 5000); 104: missing rank_combat_power row (lvl 70)
+      // 105: qualified mate (lvl 65, cp 18000); 106: qualified mate 2 (lvl 68, cp 22000)
+      st.execute("INSERT INTO game_character(id, level) VALUES"
+          + "(101,70),(102,45),(103,70),(104,70),(105,65),(106,68),"
+          + "(201,70),(202,70),(203,70),(301,70),(302,70),(303,70),(401,70),(402,70),(403,70)");
+      st.execute("INSERT INTO rank_combat_power VALUES"
+          + "(101,'QualLead',1,70,'G',25000,1),"
+          + "(102,'LowLvl',1,45,'G',25000,1),"
+          + "(103,'LowCp',1,70,'G',5000,1),"
+          + "(105,'QualMate1',2,65,'G',18000,1),"
+          + "(106,'QualMate2',3,68,'G',22000,1),"
+          + "(201,'StartLead',1,70,'G',30000,1),"
+          + "(202,'StartMate',2,70,'G',30000,1),"
+          + "(203,'SoloLead',1,70,'G',30000,1),"
+          + "(301,'FailLead',1,70,'G',30000,1),"
+          + "(302,'FailMate',2,70,'G',30000,1),"
+          + "(303,'FailMate2',3,70,'G',30000,1),"
+          + "(401,'LeaveProg',1,70,'G',30000,1),"
+          + "(402,'LeaveRec',1,70,'G',30000,1),"
+          + "(403,'LeaveTwo',2,70,'G',30000,1)");
+    }
+  }
+
+  private static void testEntryThresholdsWithProfileTables(P12WaveStateDao dao) throws Exception {
+    RaidInstanceService.configureEntryRequirement(dao, "ABYSS_RAID", 60, 15000L);
+    var req = RaidInstanceService.entryRequirement(dao, "ABYSS_RAID");
+    check(req.minLevel() == 60 && req.minOverPower() == 15000L, "custom entry requirement stored");
+
+    // Low level rejected on OP_CREATE_RAID
+    Map<String, Object> lowLvlCreate = sendCreateRaid(dao, 102, "LowLvlRoom", "ABYSS_RAID");
+    check(Integer.valueOf(1).equals(lowLvlCreate.get("Result")), "low level create rejected");
+    check(Integer.valueOf(RaidInstanceService.COND_LEVEL_TOO_LOW).equals(
+        lowLvlCreate.get("ConditionResult")), "low level condition code");
+    check(lowLvlCreate.get("BlockReason") instanceof String s && s.contains("level"),
+        "low level reason returned");
+    check(queryInt(dao, "SELECT count(*) FROM raid_member WHERE character_id=102") == 0,
+        "no dirty member row on low level create rejection");
+
+    // Low OverPower rejected on OP_CREATE_RAID
+    Map<String, Object> lowCpCreate = sendCreateRaid(dao, 103, "LowCpRoom", "ABYSS_RAID");
+    check(Integer.valueOf(1).equals(lowCpCreate.get("Result")), "low OverPower create rejected");
+    check(Integer.valueOf(RaidInstanceService.COND_OVERPOWER_TOO_LOW).equals(
+        lowCpCreate.get("ConditionResult")), "low OverPower condition code");
+    check(lowCpCreate.get("RaidSystemMessage") instanceof String s && s.contains("OverPower"),
+        "low OverPower system message returned");
+
+    // Missing combat_power row rejected on OP_CREATE_RAID
+    Map<String, Object> noCpCreate = sendCreateRaid(dao, 104, "NoCpRoom", "ABYSS_RAID");
+    check(Integer.valueOf(1).equals(noCpCreate.get("Result")), "missing combat_power create rejected");
+    check(Integer.valueOf(RaidInstanceService.COND_OVERPOWER_TOO_LOW).equals(
+        noCpCreate.get("ConditionResult")), "missing combat_power condition code");
+
+    // Qualified leader creates raid via OP_CREATE_RAID
+    Map<String, Object> okCreate = sendCreateRaid(dao, 101, "AbyssParty", "ABYSS_RAID");
+    check(Integer.valueOf(0).equals(okCreate.get("Result")), "qualified create accepted");
+    int raidSerial = ((Number) okCreate.get("RaidSerial")).intValue();
+    check(raidSerial > 0, "valid raidSerial returned");
+
+    // Low level / low OverPower rejected on OP_REQ_JOIN_RAID
+    Map<String, Object> lowLvlJoin = sendJoinRaid(dao, 102, raidSerial);
+    check(Integer.valueOf(1).equals(lowLvlJoin.get("Result")), "low level join rejected");
+    check(Integer.valueOf(RaidInstanceService.COND_LEVEL_TOO_LOW).equals(
+        lowLvlJoin.get("ConditionResult")), "low level join condition code");
+
+    Map<String, Object> lowCpJoin = sendJoinRaid(dao, 103, raidSerial);
+    check(Integer.valueOf(1).equals(lowCpJoin.get("Result")), "low OverPower join rejected");
+    check(Integer.valueOf(RaidInstanceService.COND_OVERPOWER_TOO_LOW).equals(
+        lowCpJoin.get("ConditionResult")), "low OverPower join condition code");
+    check(queryInt(dao, "SELECT count(*) FROM raid_member WHERE raid_serial=" + raidSerial) == 1,
+        "rejected joiners left no member records");
+
+    // Qualified mate joins via OP_REQ_JOIN_RAID
+    Map<String, Object> okJoin = sendJoinRaid(dao, 105, raidSerial);
+    check(Integer.valueOf(0).equals(okJoin.get("Result")), "qualified join accepted");
+    check(queryInt(dao, "SELECT count(*) FROM raid_member WHERE raid_serial=" + raidSerial) == 2,
+        "qualified mate inserted");
+
+    // Cleanup
+    RaidInstanceService.onDisconnect(dao, 101);
+    RaidInstanceService.onDisconnect(dao, 105);
+  }
+
+  private static void testEntryPolicyWithoutProfileTables(P12WaveStateDao minimalDao) {
+    // STRICT skips absent profile tables to keep lightweight fixtures working
+    var strictNoTable = RaidInstanceService.createRaidWithPolicy(
+        minimalDao, 501, 501L, "Light", "LightRaid", "LIGHT_R", 2,
+        RaidInstanceService.EntryPolicy.STRICT);
+    check(strictNoTable.success() && strictNoTable.raidSerial() > 0,
+        "STRICT allows create when profile tables do not exist");
+    RaidInstanceService.onDisconnect(minimalDao, 501);
+
+    // STRICT_REQUIRE_PROFILE explicitly rejects when profile tables are absent
+    var strictReq = RaidInstanceService.createRaidWithPolicy(
+        minimalDao, 502, 502L, "Light2", "LightRaid2", "LIGHT_R", 2,
+        RaidInstanceService.EntryPolicy.STRICT_REQUIRE_PROFILE);
+    check(!strictReq.success()
+        && strictReq.conditionResult() == RaidInstanceService.COND_LEVEL_TOO_LOW,
+        "STRICT_REQUIRE_PROFILE rejects missing game_character table");
+  }
+
+  private static void testStrictStartRaidValidation(P12WaveStateDao dao) throws Exception {
+    String wk = RaidInstanceService.weekKey(Instant.now());
+    int raid = RaidInstanceService.createRaid(dao, 201, 201L, "StartLead", "StrictStart", "STRICT_R", 2);
+    check(raid > 0, "strict start raid created");
+    check(RaidInstanceService.joinRaid(dao, raid, 202, 202L, "StartMate", 2, wk), "202 joined");
+
+    // 1) Non-leader not ready -> OP_START_RAID rejected
+    Map<String, Object> notReady = sendSimpleOp(dao, 201, RaidInstanceService.OP_START_RAID);
+    check(Integer.valueOf(1).equals(notReady.get("Result")), "start rejected when mate not ready");
+    check(Integer.valueOf(RaidInstanceService.COND_MEMBER_NOT_READY).equals(
+        notReady.get("ConditionResult")), "conditionResult=MEMBER_NOT_READY");
+    check("RECRUITING".equals(queryStr(dao, "SELECT state FROM raid_instance WHERE raid_serial=" + raid)),
+        "raid stays RECRUITING after not-ready rejection");
+
+    // 2) Mate ready, but not in waiting village -> OP_START_RAID rejected
+    check(Integer.valueOf(0).equals(
+        sendSimpleOp(dao, 202, RaidInstanceService.OP_CHANGE_READY).get("Result")), "202 ready");
+    Map<String, Object> notWaiting = sendSimpleOp(dao, 201, RaidInstanceService.OP_START_RAID);
+    check(Integer.valueOf(1).equals(notWaiting.get("Result")), "start rejected when mate not in waiting");
+    check(Integer.valueOf(RaidInstanceService.COND_MEMBER_NOT_IN_WAITING).equals(
+        notWaiting.get("ConditionResult")), "conditionResult=MEMBER_NOT_IN_WAITING");
+    check("RECRUITING".equals(queryStr(dao, "SELECT state FROM raid_instance WHERE raid_serial=" + raid)),
+        "raid stays RECRUITING after not-in-waiting rejection");
+
+    // 3) Mate joins waiting village, but has weekly lockout -> OP_START_RAID rejected
+    check(Integer.valueOf(0).equals(
+        sendSimpleOp(dao, 202, RaidInstanceService.OP_JOIN_WAITING).get("Result")), "202 waiting");
+    try (Connection conn = dao.database().open(); PreparedStatement ps = conn.prepareStatement(
+        "INSERT INTO raid_weekly_lockout(character_id,region_id,week_key,clear_count,last_raid_serial,cleared_at) "
+            + "VALUES(202,'STRICT_R',?,1,999,1)")) {
+      ps.setString(1, wk);
+      ps.executeUpdate();
+    }
+    Map<String, Object> mateLocked = sendSimpleOp(dao, 201, RaidInstanceService.OP_START_RAID);
+    check(Integer.valueOf(1).equals(mateLocked.get("Result")), "start rejected when mate locked out");
+    check(Integer.valueOf(RaidInstanceService.COND_MEMBER_LOCKED_OUT).equals(
+        mateLocked.get("ConditionResult")), "conditionResult=MEMBER_LOCKED_OUT");
+    check("RECRUITING".equals(queryStr(dao, "SELECT state FROM raid_instance WHERE raid_serial=" + raid)),
+        "raid stays RECRUITING after mate lockout rejection");
+
+    // Clear 202's lockout -> OP_START_RAID succeeds!
+    try (Connection conn = dao.database().open(); PreparedStatement ps = conn.prepareStatement(
+        "DELETE FROM raid_weekly_lockout WHERE character_id=202 AND region_id='STRICT_R' AND week_key=?")) {
+      ps.setString(1, wk);
+      ps.executeUpdate();
+    }
+    Map<String, Object> okStart = sendSimpleOp(dao, 201, RaidInstanceService.OP_START_RAID);
+    check(Integer.valueOf(0).equals(okStart.get("Result")), "start accepted when all checks pass");
+    check("IN_PROGRESS".equals(queryStr(dao, "SELECT state FROM raid_instance WHERE raid_serial=" + raid)),
+        "raid transitioned to IN_PROGRESS");
+
+    // Solo leader can start directly without ready/waiting flags
+    int soloRaid = RaidInstanceService.createRaid(dao, 203, 203L, "SoloLead", "Solo", "SOLO_R", 2);
+    Map<String, Object> soloStart = sendSimpleOp(dao, 203, RaidInstanceService.OP_START_RAID);
+    check(Integer.valueOf(0).equals(soloStart.get("Result")), "solo leader start accepted");
+    check("IN_PROGRESS".equals(queryStr(dao, "SELECT state FROM raid_instance WHERE raid_serial=" + soloRaid)),
+        "solo raid transitioned to IN_PROGRESS");
+
+    RaidInstanceService.onDisconnect(dao, 201);
+    RaidInstanceService.onDisconnect(dao, 202);
+    RaidInstanceService.onDisconnect(dao, 203);
+  }
+
+  private static void testRaidFailResetLeaveDisconnectAndRetry(P12WaveStateDao dao) throws Exception {
+    String wk = RaidInstanceService.weekKey(Instant.now());
+    int raid = RaidInstanceService.createRaid(dao, 301, 301L, "FailLead", "FailLoop", "FAIL_R", 3);
+    check(RaidInstanceService.joinRaid(dao, raid, 302, 302L, "FailMate", 2, wk), "302 joined");
+    check(RaidInstanceService.joinRaid(dao, raid, 303, 303L, "FailMate2", 3, wk), "303 joined");
+    sendSimpleOp(dao, 302, RaidInstanceService.OP_CHANGE_READY);
+    sendSimpleOp(dao, 302, RaidInstanceService.OP_JOIN_WAITING);
+    sendSimpleOp(dao, 303, RaidInstanceService.OP_CHANGE_READY);
+    sendSimpleOp(dao, 303, RaidInstanceService.OP_JOIN_WAITING);
+    check(Integer.valueOf(0).equals(
+        sendSimpleOp(dao, 301, RaidInstanceService.OP_START_RAID).get("Result")), "fail-loop raid started");
+    check(RaidInstanceService.advancePhase(dao, raid, 45) == 2, "phase 2");
+    check(RaidInstanceService.recordMemberDamage(dao, raid, 301, 5000L), "301 damage");
+    check(RaidInstanceService.recordMemberDamage(dao, raid, 302, 3000L), "302 damage");
+    try (Connection conn = dao.database().open(); Statement st = conn.createStatement()) {
+      st.execute("UPDATE raid_member SET member_state=0 WHERE raid_serial=" + raid + " AND character_id=302");
+    }
+
+    // Trigger OP_RAID_FAIL -> preserves FAILED + phase=2, progress=45; resets member flags
+    Map<String, Object> failOv = sendSimpleOp(dao, 301, RaidInstanceService.OP_RAID_FAIL);
+    check(Boolean.TRUE.equals(failOv.get("IsSuccess")), "leader OP_RAID_FAIL succeeded");
+    check("FAILED".equals(queryStr(dao, "SELECT state FROM raid_instance WHERE raid_serial=" + raid)),
+        "state is FAILED");
+    check(queryInt(dao, "SELECT current_phase FROM raid_instance WHERE raid_serial=" + raid) == 2,
+        "current_phase snapshot preserved");
+    check(queryInt(dao, "SELECT progress_point FROM raid_instance WHERE raid_serial=" + raid) == 45,
+        "progress_point snapshot preserved");
+    check(queryInt(dao, "SELECT count(*) FROM raid_member WHERE raid_serial=" + raid
+        + " AND (is_ready<>0 OR in_waiting_village<>0 OR member_state<>1)") == 0,
+        "all members reset to is_ready=0, in_waiting_village=0, member_state=1");
+
+    // Non-leader cannot retry
+    check(!RaidInstanceService.retryFailedRaid(dao, raid, 302), "non-leader retry rejected");
+    check(Integer.valueOf(1).equals(
+        sendSimpleOp(dao, 302, RaidInstanceService.OP_EDIT_RAID).get("Result")),
+        "non-leader OP_EDIT_RAID retry rejected");
+
+    // Member 303 can leave in FAILED state
+    check(Integer.valueOf(0).equals(
+        sendSimpleOp(dao, 303, RaidInstanceService.OP_LEAVE_RAID).get("Result")),
+        "303 left FAILED raid");
+    check(queryInt(dao, "SELECT count(*) FROM raid_member WHERE raid_serial=" + raid) == 2,
+        "2 members remain after 303 left FAILED raid");
+
+    // Leader retries via explicit API -> RECRUITING with phase=0, progress=0, is_recruit=1, damage=0
+    check(RaidInstanceService.retryFailedRaid(dao, raid, 301), "leader retryFailedRaid succeeded");
+    check("RECRUITING".equals(queryStr(dao, "SELECT state FROM raid_instance WHERE raid_serial=" + raid)),
+        "retry transitioned to RECRUITING");
+    check(queryInt(dao, "SELECT current_phase FROM raid_instance WHERE raid_serial=" + raid) == 0,
+        "retry reset current_phase=0");
+    check(queryInt(dao, "SELECT progress_point FROM raid_instance WHERE raid_serial=" + raid) == 0,
+        "retry reset progress_point=0");
+    check(queryInt(dao, "SELECT is_recruit FROM raid_instance WHERE raid_serial=" + raid) == 1,
+        "retry restored is_recruit=1");
+    check(queryInt(dao, "SELECT count(*) FROM raid_member WHERE raid_serial=" + raid
+        + " AND damage_dealt<>0") == 0, "retry zeroed damage_dealt");
+
+    // Start again, fail again, then verify OP_EDIT_RAID retry and FAILED last-member leave -> DISBANDED
+    sendSimpleOp(dao, 302, RaidInstanceService.OP_CHANGE_READY);
+    sendSimpleOp(dao, 302, RaidInstanceService.OP_JOIN_WAITING);
+    check(Integer.valueOf(0).equals(
+        sendSimpleOp(dao, 301, RaidInstanceService.OP_START_RAID).get("Result")), "second start ok");
+    check(Boolean.TRUE.equals(
+        sendSimpleOp(dao, 301, RaidInstanceService.OP_RAID_FAIL).get("IsSuccess")), "second fail ok");
+    check(Integer.valueOf(0).equals(
+        sendSimpleOp(dao, 301, RaidInstanceService.OP_EDIT_RAID).get("Result")),
+        "leader OP_EDIT_RAID retries FAILED raid");
+    check("RECRUITING".equals(queryStr(dao, "SELECT state FROM raid_instance WHERE raid_serial=" + raid)),
+        "OP_EDIT_RAID transitioned FAILED to RECRUITING");
+
+    // Fail once more and verify OP_START_RAID retry by leader (non-leader rejected)
+    check(RaidInstanceService.failRaid(dao, raid, 301), "third fail ok");
+    check(Integer.valueOf(1).equals(
+        sendSimpleOp(dao, 302, RaidInstanceService.OP_START_RAID).get("Result")),
+        "non-leader OP_START_RAID retry rejected");
+    check(Integer.valueOf(0).equals(
+        sendSimpleOp(dao, 301, RaidInstanceService.OP_START_RAID).get("Result")),
+        "leader OP_START_RAID retries FAILED raid to RECRUITING");
+    check("RECRUITING".equals(queryStr(dao, "SELECT state FROM raid_instance WHERE raid_serial=" + raid)),
+        "OP_START_RAID transitioned FAILED to RECRUITING");
+
+    // Fail once more and have all remaining members exit in FAILED state -> DISBANDED
+    check(RaidInstanceService.failRaid(dao, raid, 301), "fourth fail ok");
+    RaidInstanceService.onDisconnect(dao, 301);
+    check("FAILED".equals(queryStr(dao, "SELECT state FROM raid_instance WHERE raid_serial=" + raid)),
+        "FAILED raid remains FAILED while 302 is still inside");
+    check(queryInt(dao, "SELECT leader_id FROM raid_instance WHERE raid_serial=" + raid) == 302,
+        "leader transferred to 302 on FAILED leader disconnect");
+    check(Integer.valueOf(0).equals(
+        sendSimpleOp(dao, 302, RaidInstanceService.OP_LEAVE_RAID).get("Result")),
+        "last member 302 left FAILED raid");
+    check("DISBANDED".equals(queryStr(dao, "SELECT state FROM raid_instance WHERE raid_serial=" + raid)),
+        "FAILED raid transitioned to DISBANDED when last member left");
+  }
+
+  private static void testUnifiedLastMemberLeaveSemantics(P12WaveStateDao dao) throws Exception {
+    String wk = RaidInstanceService.weekKey(Instant.now());
+    // 1) IN_PROGRESS last member OP_LEAVE_RAID -> FAILED, is_recruit=0 (matches onDisconnect)
+    int progRaid = RaidInstanceService.createRaid(dao, 401, 401L, "LeaveProg", "ProgLeave", "PROG_L", 2);
+    check(RaidInstanceService.startRaid(dao, progRaid, 401, wk), "progLeave started");
+    check(Integer.valueOf(0).equals(
+        sendSimpleOp(dao, 401, RaidInstanceService.OP_LEAVE_RAID).get("Result")),
+        "IN_PROGRESS last member OP_LEAVE_RAID succeeded");
+    check("FAILED".equals(queryStr(dao, "SELECT state FROM raid_instance WHERE raid_serial=" + progRaid)),
+        "IN_PROGRESS last member leave sets FAILED");
+    check(queryInt(dao, "SELECT is_recruit FROM raid_instance WHERE raid_serial=" + progRaid) == 0,
+        "IN_PROGRESS last member leave sets is_recruit=0");
+
+    // 2) RECRUITING last member OP_LEAVE_RAID -> DISBANDED, is_recruit=0
+    int recRaid = RaidInstanceService.createRaid(dao, 402, 402L, "LeaveRec", "RecLeave", "REC_L", 2);
+    check(RaidInstanceService.joinRaid(dao, recRaid, 403, 403L, "LeaveTwo", 2, wk), "403 joined");
+    check(Integer.valueOf(0).equals(
+        sendSimpleOp(dao, 402, RaidInstanceService.OP_LEAVE_RAID).get("Result")), "402 left");
+    check("RECRUITING".equals(queryStr(dao, "SELECT state FROM raid_instance WHERE raid_serial=" + recRaid)),
+        "still RECRUITING with 403");
+    check(Integer.valueOf(0).equals(
+        sendSimpleOp(dao, 403, RaidInstanceService.OP_LEAVE_RAID).get("Result")), "403 left");
+    check("DISBANDED".equals(queryStr(dao, "SELECT state FROM raid_instance WHERE raid_serial=" + recRaid)),
+        "RECRUITING last member leave sets DISBANDED");
+    check(queryInt(dao, "SELECT is_recruit FROM raid_instance WHERE raid_serial=" + recRaid) == 0,
+        "RECRUITING last member leave sets is_recruit=0");
+  }
+
+  private static Map<String, Object> sendCreateRaid(
+      P12WaveStateDao dao, int characterId, String title, String regionId) {
+    PacketWriter pw = new PacketWriter();
+    pw.bytes(RoleListBuilder.wstr(title));
+    pw.bytes(RoleListBuilder.wstr(regionId));
+    Map<String, Object> ov = new LinkedHashMap<>();
+    RaidInstanceService.handlePacket(
+        dao, characterId, null, new Packet(RaidInstanceService.OP_CREATE_RAID, pw.toByteArray()), ov);
+    return ov;
+  }
+
+  private static Map<String, Object> sendJoinRaid(
+      P12WaveStateDao dao, int characterId, int raidSerial) {
+    PacketWriter pw = new PacketWriter();
+    pw.u32(raidSerial);
+    Map<String, Object> ov = new LinkedHashMap<>();
+    RaidInstanceService.handlePacket(
+        dao, characterId, null, new Packet(RaidInstanceService.OP_REQ_JOIN_RAID, pw.toByteArray()), ov);
+    return ov;
+  }
+
+  private static Map<String, Object> sendSimpleOp(P12WaveStateDao dao, int characterId, int opcode) {
+    Map<String, Object> ov = new LinkedHashMap<>();
+    RaidInstanceService.handlePacket(dao, characterId, null, new Packet(opcode, new byte[0]), ov);
+    return ov;
+  }
+
+  private static int queryInt(P12WaveStateDao dao, String sql) throws Exception {
+    try (Connection conn = dao.database().open();
+        Statement st = conn.createStatement();
+        ResultSet rs = st.executeQuery(sql)) {
+      check(rs.next(), "missing row for: " + sql);
+      return rs.getInt(1);
+    }
+  }
+
+  private static String queryStr(P12WaveStateDao dao, String sql) throws Exception {
+    try (Connection conn = dao.database().open();
+        Statement st = conn.createStatement();
+        ResultSet rs = st.executeQuery(sql)) {
+      check(rs.next(), "missing row for: " + sql);
+      return rs.getString(1);
+    }
+  }
+
+  private static void check(boolean ok, String msg) {
+    if (!ok) {
+      throw new AssertionError("FAILED: " + msg);
+    }
+  }
+}

@@ -71,8 +71,40 @@ public final class RaidInstanceService {
 
   public static final int MAX_RAID_MEMBERS = 8;
   private static final String MEMBER_LOOT_SAVEPOINT = "raid_member_loot";
+  public static final int COND_OK = 0;
+  public static final int COND_LEVEL_TOO_LOW = 1;
+  public static final int COND_OVERPOWER_TOO_LOW = 2;
+  public static final int COND_MEMBER_LOCKED_OUT = 3;
+  public static final int COND_MEMBER_NOT_READY = 4;
+  public static final int COND_MEMBER_NOT_IN_WAITING = 5;
+  public static final int COND_INVALID_STATE = 6;
 
   private RaidInstanceService() {}
+
+  public enum EntryPolicy {
+    LEGACY,
+    STRICT,
+    STRICT_REQUIRE_PROFILE
+  }
+
+  public enum StartRaidPolicy {
+    LEGACY,
+    STRICT
+  }
+
+  public record RaidEntryRequirement(int minLevel, long minOverPower) {}
+
+  public record RaidActionResult(
+      boolean success, int raidSerial, int conditionResult, String message) {
+    static RaidActionResult ok(int raidSerial) {
+      return new RaidActionResult(true, raidSerial, COND_OK, "");
+    }
+
+    static RaidActionResult fail(int raidSerial, int conditionResult, String message) {
+      return new RaidActionResult(
+          false, raidSerial, conditionResult, message == null ? "" : message);
+    }
+  }
 
   public record RaidSummary(
       int raidSerial, String title, String regionId, int leaderId,
@@ -87,6 +119,31 @@ public final class RaidInstanceService {
         int raidSerial, String regionId, String weekKey, List<RaidLootGrant> grants,
         List<Integer> lockedOutMembers) {
       this(raidSerial, regionId, weekKey, grants, lockedOutMembers, List.of());
+    }
+  }
+
+  public static void configureEntryRequirement(
+      P12WaveStateDao dao, String regionId, int minLevel, long minOverPower) {
+    if (dao == null || regionId == null || regionId.isBlank()) {
+      return;
+    }
+    String safeRegion = regionId.trim();
+    dao.runAtomic(true, conn -> {
+      RaidInstanceStore.ensureSchema(conn);
+      RaidInstanceStore.upsertEntryRequirement(conn, safeRegion, minLevel, minOverPower);
+      return null;
+    });
+  }
+
+  public static RaidEntryRequirement entryRequirement(P12WaveStateDao dao, String regionId) {
+    if (dao == null || regionId == null || regionId.isBlank()) {
+      return new RaidEntryRequirement(
+          RaidInstanceStore.DEFAULT_MIN_LEVEL, RaidInstanceStore.DEFAULT_MIN_OVERPOWER);
+    }
+    try (Connection conn = dao.database().open()) {
+      return RaidInstanceStore.loadEntryRequirement(conn, regionId.trim());
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Failed to load raid entry requirement", failure);
     }
   }
 
@@ -110,17 +167,40 @@ public final class RaidInstanceService {
   public static int createRaid(
       P12WaveStateDao dao, int leaderId, long leaderAccountId, String leaderName,
       String title, String regionId, int maxPhases, boolean isRecruit) {
+    return createRaidWithPolicy(
+        dao, leaderId, leaderAccountId, leaderName, title, regionId, maxPhases, isRecruit,
+        EntryPolicy.LEGACY).raidSerial();
+  }
+
+  public static RaidActionResult createRaidWithPolicy(
+      P12WaveStateDao dao, int leaderId, long leaderAccountId, String leaderName,
+      String title, String regionId, int maxPhases, EntryPolicy policy) {
+    return createRaidWithPolicy(
+        dao, leaderId, leaderAccountId, leaderName, title, regionId, maxPhases, true, policy);
+  }
+
+  public static RaidActionResult createRaidWithPolicy(
+      P12WaveStateDao dao, int leaderId, long leaderAccountId, String leaderName,
+      String title, String regionId, int maxPhases, boolean isRecruit, EntryPolicy policy) {
     String normalizedRegion = SoloRaidDirector.normalizeRegionId(regionId);
     if (dao == null || leaderId <= 0 || normalizedRegion == null) {
-      return 0;
+      return RaidActionResult.fail(0, COND_INVALID_STATE, "Invalid raid creation parameters");
     }
     String safeTitle = title == null || title.isBlank() ? normalizedRegion + "-Raid" : title;
     int phases = Math.max(1, maxPhases);
     return dao.runAtomic(true, conn -> {
       RaidInstanceStore.ensureSchema(conn);
-      if (RaidInstanceStore.findActiveRaid(conn, leaderId) > 0
-          || RaidInstanceStore.isLockedOut(conn, leaderId, normalizedRegion, weekKey(Instant.now()))) {
-        return 0;
+      RaidActionResult reqCheck =
+          RaidInstanceStore.validateEntryRequirements(conn, leaderId, normalizedRegion, policy);
+      if (!reqCheck.success()) {
+        return reqCheck;
+      }
+      if (RaidInstanceStore.findActiveRaid(conn, leaderId) > 0) {
+        return RaidActionResult.fail(0, COND_INVALID_STATE, "Character already in an active raid");
+      }
+      if (RaidInstanceStore.isLockedOut(conn, leaderId, normalizedRegion, weekKey(Instant.now()))) {
+        return RaidActionResult.fail(
+            0, COND_MEMBER_LOCKED_OUT, "Leader already locked out this week");
       }
       long now = System.currentTimeMillis();
       String sql = "INSERT INTO raid_instance(title,region_id,leader_id,leader_account_id,"
@@ -142,50 +222,89 @@ public final class RaidInstanceService {
         }
       }
       int lvl = RaidInstanceStore.loadMemberLevel(conn, leaderId);
-      RaidInstanceStore.insertMember(conn, serial, leaderId, leaderAccountId, leaderName, 1, lvl, now);
-      return serial;
+      RaidInstanceStore.insertMember(
+          conn, serial, leaderId, leaderAccountId, leaderName, 1, lvl, now);
+      return RaidActionResult.ok(serial);
     });
   }
 
   public static boolean joinRaid(
       P12WaveStateDao dao, int raidSerial, int characterId, long accountId,
       String playerName, int classType, String weekKey) {
+    return joinRaidWithPolicy(
+        dao, raidSerial, characterId, accountId, playerName, classType, weekKey, EntryPolicy.LEGACY)
+        .success();
+  }
+
+  public static RaidActionResult joinRaidWithPolicy(
+      P12WaveStateDao dao, int raidSerial, int characterId, long accountId,
+      String playerName, int classType, String weekKey, EntryPolicy policy) {
     String normalizedWeek = SoloRaidDirector.normalizeWeekKey(weekKey);
     if (dao == null || raidSerial <= 0 || characterId <= 0 || normalizedWeek == null) {
-      return false;
+      return RaidActionResult.fail(
+          Math.max(0, raidSerial), COND_INVALID_STATE, "Invalid raid join parameters");
     }
     return dao.runAtomic(true, conn -> {
       RaidInstanceStore.ensureSchema(conn);
       String region = SoloRaidDirector.normalizeRegionId(
           RaidInstanceStore.loadRecruitingRegion(conn, raidSerial));
-      if (region == null || RaidInstanceStore.isLockedOut(conn, characterId, region, normalizedWeek)) {
-        return false;
+      if (region == null) {
+        return RaidActionResult.fail(raidSerial, COND_INVALID_STATE, "Raid is not recruiting");
+      }
+      if (RaidInstanceStore.isLockedOut(conn, characterId, region, normalizedWeek)) {
+        return RaidActionResult.fail(
+            raidSerial, COND_MEMBER_LOCKED_OUT, "Character already locked out this week");
       }
       if (RaidInstanceStore.isMember(conn, raidSerial, characterId)) {
-        return true;
+        return RaidActionResult.ok(raidSerial);
+      }
+      RaidActionResult reqCheck =
+          RaidInstanceStore.validateEntryRequirements(conn, characterId, region, policy);
+      if (!reqCheck.success()) {
+        return RaidActionResult.fail(raidSerial, reqCheck.conditionResult(), reqCheck.message());
       }
       if (RaidInstanceStore.findActiveRaid(conn, characterId) > 0) {
-        return false;
+        return RaidActionResult.fail(
+            raidSerial, COND_INVALID_STATE, "Character already in another active raid");
       }
       if (RaidInstanceStore.countMembers(conn, raidSerial) >= MAX_RAID_MEMBERS) {
-        return false;
+        return RaidActionResult.fail(raidSerial, COND_INVALID_STATE, "Raid member cap reached");
       }
       int lvl = RaidInstanceStore.loadMemberLevel(conn, characterId);
       long now = System.currentTimeMillis();
-      RaidInstanceStore.insertMember(conn, raidSerial, characterId, accountId, playerName, classType, lvl, now);
-      return true;
+      RaidInstanceStore.insertMember(
+          conn, raidSerial, characterId, accountId, playerName, classType, lvl, now);
+      return RaidActionResult.ok(raidSerial);
     });
   }
 
   public static boolean startRaid(
       P12WaveStateDao dao, int raidSerial, int actorId, String weekKey) {
+    return startRaidWithPolicy(dao, raidSerial, actorId, weekKey, StartRaidPolicy.LEGACY).success();
+  }
+
+  public static RaidActionResult startRaidWithPolicy(
+      P12WaveStateDao dao, int raidSerial, int actorId, String weekKey, StartRaidPolicy policy) {
     String normalizedWeek = SoloRaidDirector.normalizeWeekKey(weekKey);
     if (dao == null || raidSerial <= 0 || actorId <= 0 || normalizedWeek == null) {
+      return RaidActionResult.fail(
+          Math.max(0, raidSerial), COND_INVALID_STATE, "Invalid start raid parameters");
+    }
+    return dao.runAtomic(true, conn -> {
+      RaidInstanceStore.ensureSchema(conn);
+      return RaidInstanceStore.startRaidWithPolicy(
+          conn, raidSerial, actorId, normalizedWeek, System.currentTimeMillis(), policy);
+    });
+  }
+
+  public static boolean retryFailedRaid(P12WaveStateDao dao, int raidSerial, int leaderId) {
+    if (dao == null || raidSerial <= 0 || leaderId <= 0) {
       return false;
     }
     return dao.runAtomic(true, conn -> {
       RaidInstanceStore.ensureSchema(conn);
-      return RaidInstanceStore.startRaid(conn, raidSerial, actorId, normalizedWeek, System.currentTimeMillis());
+      return RaidInstanceStore.retryFailedRaid(
+          conn, raidSerial, leaderId, System.currentTimeMillis());
     });
   }
 
@@ -528,16 +647,18 @@ public final class RaidInstanceService {
       Map<String, Object> overrides) {
     RaidWire.CreateRaidReq req = RaidWire.decodeCreateRaid(body);
     if (!req.valid()) {
-      putCreateRaidFailure(overrides, account);
+      putCreateRaidFailure(overrides, account, COND_INVALID_STATE, "Invalid raid request");
       return;
     }
     SoloRaidDirector.RegionSpec spec = SoloRaidDirector.resolveRegionSpec(req.regionId());
-    int serial = createRaid(
-        dao, characterId, accountId, account, req.title(), spec.regionId(), spec.maxPhases(), req.isRecruit());
-    if (serial <= 0) {
-      putCreateRaidFailure(overrides, account);
+    RaidActionResult outcome = createRaidWithPolicy(
+        dao, characterId, accountId, account, req.title(), spec.regionId(), spec.maxPhases(),
+        req.isRecruit(), EntryPolicy.STRICT);
+    if (!outcome.success() || outcome.raidSerial() <= 0) {
+      putCreateRaidFailure(overrides, account, outcome.conditionResult(), outcome.message());
       return;
     }
+    int serial = outcome.raidSerial();
     RaidInstanceStore.RaidDetail[] detailHolder = new RaidInstanceStore.RaidDetail[1];
     List<RaidInstanceStore.MemberRow> members = dao.runAtomic(false, conn -> {
       detailHolder[0] = RaidInstanceStore.loadRaidDetail(conn, serial);
@@ -545,7 +666,7 @@ public final class RaidInstanceService {
     });
     RaidInstanceStore.RaidDetail detail = detailHolder[0];
     if (detail == null) {
-      putCreateRaidFailure(overrides, account);
+      putCreateRaidFailure(overrides, account, COND_INVALID_STATE, "Failed to load raid detail");
       return;
     }
     overrides.put("Result", 0);
@@ -568,9 +689,10 @@ public final class RaidInstanceService {
     overrides.put("BlockExpiration", 0L);
   }
 
-  private static void putCreateRaidFailure(Map<String, Object> overrides, String account) {
+  private static void putCreateRaidFailure(
+      Map<String, Object> overrides, String account, int conditionResult, String message) {
     overrides.put("Result", 1);
-    overrides.put("ConditionResult", 0);
+    overrides.put("ConditionResult", conditionResult);
     overrides.put("Serial", 0);
     overrides.put("LeaderOidAccount", 0L);
     overrides.put("Members", RaidWire.encodeMembers(List.of()));
@@ -584,7 +706,11 @@ public final class RaidInstanceService {
     overrides.put("StageInfos", RaidWire.encodeStageInfosMap(0, 0, 0));
     overrides.put("ProgressPoint", 0L);
     overrides.put("AccountId", account);
-    overrides.put("BlockReason", "");
+    overrides.put("BlockReason", message == null ? "" : message);
+    if (message != null && !message.isEmpty()) {
+      overrides.put("Message", message);
+      overrides.put("RaidSystemMessage", message);
+    }
     overrides.put("BlockExpiration", 0L);
   }
 
@@ -642,36 +768,52 @@ public final class RaidInstanceService {
     }
     String wk = weekKey(Instant.now());
     RaidInstanceStore.RaidDetail[] completedDetail = new RaidInstanceStore.RaidDetail[1];
-    boolean ok = dao.runAtomic(true, conn -> {
+    RaidActionResult outcome = dao.runAtomic(true, conn -> {
       if (!hasRaidTable(conn)) {
-        return false;
+        return RaidActionResult.fail(0, COND_INVALID_STATE, "Raid table not initialized");
       }
       int active = req.raidSerial() > 0 ? req.raidSerial() : RaidInstanceStore.findActiveRaid(conn, characterId);
       if (active <= 0) {
-        return false;
+        return RaidActionResult.fail(0, COND_INVALID_STATE, "No active raid found");
       }
       long now = System.currentTimeMillis();
       if (op == OP_START_RAID) {
-        return RaidInstanceStore.startRaid(conn, active, characterId, wk, now);
+        RaidInstanceStore.RaidStateInfo info = RaidInstanceStore.loadRaidStateInfo(conn, active);
+        if (info != null && "FAILED".equals(info.state())) {
+          return RaidInstanceStore.retryFailedRaid(conn, active, characterId, now)
+              ? RaidActionResult.ok(active)
+              : RaidActionResult.fail(active, COND_INVALID_STATE, "Only leader can retry failed raid");
+        }
+        return RaidInstanceStore.startRaidWithPolicy(
+            conn, active, characterId, wk, now, StartRaidPolicy.STRICT);
       }
       if (op == OP_RAID_FAIL) {
-        return RaidInstanceStore.failRaidByLeader(conn, active, characterId, now);
+        return RaidInstanceStore.failRaidByLeader(conn, active, characterId, now)
+            ? RaidActionResult.ok(active)
+            : RaidActionResult.fail(active, COND_INVALID_STATE, "Raid fail rejected");
       }
       if (!RaidInstanceStore.isLeaderStageCompleted(conn, active, characterId)) {
-        return false;
+        return RaidActionResult.fail(active, COND_INVALID_STATE, "Stage state update rejected");
       }
       completedDetail[0] = RaidInstanceStore.loadRaidDetail(conn, active);
-      return completedDetail[0] != null;
+      return completedDetail[0] != null
+          ? RaidActionResult.ok(active)
+          : RaidActionResult.fail(active, COND_INVALID_STATE, "Raid detail missing");
     });
     if (op == OP_RAID_FAIL) {
-      overrides.put("IsSuccess", ok);
+      overrides.put("IsSuccess", outcome.success());
       return;
     }
     if (op == OP_START_RAID) {
-      overrides.put("Result", ok ? 0 : 1);
+      overrides.put("Result", outcome.success() ? 0 : 1);
+      overrides.put("ConditionResult", outcome.conditionResult());
+      if (!outcome.success() && !outcome.message().isEmpty()) {
+        overrides.put("Message", outcome.message());
+        overrides.put("RaidSystemMessage", outcome.message());
+      }
       return;
     }
-    if (!ok || completedDetail[0] == null) {
+    if (!outcome.success() || completedDetail[0] == null) {
       putLifecycleFailure(op, overrides);
       return;
     }
@@ -827,17 +969,24 @@ public final class RaidInstanceService {
   private static void handleEditRaidOpcode(
       P12WaveStateDao dao, int characterId, byte[] body, Map<String, Object> overrides) {
     RaidWire.EditRaidReq req = RaidWire.decodeEditRaid(body);
-    boolean ok = req.valid() && dao.runAtomic(true, conn -> {
+    boolean ok = dao.runAtomic(true, conn -> {
       if (!hasRaidTable(conn)) {
         return false;
       }
       int active = RaidInstanceStore.findActiveRaid(conn, characterId);
-      return active > 0 && RaidInstanceStore.updateRaidMeta(
+      if (active <= 0) {
+        return false;
+      }
+      RaidInstanceStore.RaidStateInfo info = RaidInstanceStore.loadRaidStateInfo(conn, active);
+      if (info != null && "FAILED".equals(info.state()) && (body == null || body.length == 0)) {
+        return RaidInstanceStore.retryFailedRaid(conn, active, characterId, System.currentTimeMillis());
+      }
+      return req.valid() && RaidInstanceStore.updateRaidMeta(
           conn, active, characterId, req.title(), req.isRecruit(), System.currentTimeMillis());
     });
     overrides.put("Result", ok ? 0 : 1);
-    overrides.put("Title", ok ? req.title() : "");
-    overrides.put("IsRecruit", ok && req.isRecruit());
+    overrides.put("Title", ok && req.valid() ? req.title() : "");
+    overrides.put("IsRecruit", ok && req.valid() && req.isRecruit());
     overrides.put("BlockExpiration", 0L);
   }
 
@@ -1028,26 +1177,48 @@ public final class RaidInstanceService {
     RaidWire.SerialReq req = RaidWire.decodeRequiredSerial(body);
     RaidInstanceStore.RaidDetail[] detailOut = new RaidInstanceStore.RaidDetail[1];
     int[] lvlOut = {1};
-    boolean ok = req.valid() && characterId > 0 && dao.runAtomic(true, conn -> {
-      RaidInstanceStore.ensureSchema(conn);
-      RaidInstanceStore.RaidDetail detail = RaidInstanceStore.loadRaidDetail(conn, req.raidSerial());
-      if (detail == null || !"RECRUITING".equals(detail.state())
-          || RaidInstanceStore.findActiveRaid(conn, characterId) > 0
-          || RaidInstanceStore.countMembers(conn, req.raidSerial()) >= MAX_RAID_MEMBERS
-          || RaidInstanceStore.isLockedOut(conn, characterId, detail.regionId(), weekKey(Instant.now()))) {
-        return false;
-      }
-      lvlOut[0] = RaidInstanceStore.loadMemberLevel(conn, characterId);
-      RaidInstanceStore.upsertJoinRequester(
-          conn, req.raidSerial(), characterId, accountId, account,
-          detail.regionId(), lvlOut[0], 1, System.currentTimeMillis());
-      detailOut[0] = detail;
-      return true;
-    });
+    RaidActionResult outcome = (!req.valid() || characterId <= 0)
+        ? RaidActionResult.fail(0, COND_INVALID_STATE, "Invalid join request")
+        : dao.runAtomic(true, conn -> {
+          RaidInstanceStore.ensureSchema(conn);
+          RaidInstanceStore.RaidDetail detail = RaidInstanceStore.loadRaidDetail(conn, req.raidSerial());
+          if (detail == null || !"RECRUITING".equals(detail.state())) {
+            return RaidActionResult.fail(req.raidSerial(), COND_INVALID_STATE, "Raid is not recruiting");
+          }
+          if (RaidInstanceStore.isLockedOut(conn, characterId, detail.regionId(), weekKey(Instant.now()))) {
+            return RaidActionResult.fail(
+                req.raidSerial(), COND_MEMBER_LOCKED_OUT, "Character already locked out this week");
+          }
+          RaidActionResult reqCheck = RaidInstanceStore.validateEntryRequirements(
+              conn, characterId, detail.regionId(), EntryPolicy.STRICT);
+          if (!reqCheck.success()) {
+            return RaidActionResult.fail(req.raidSerial(), reqCheck.conditionResult(), reqCheck.message());
+          }
+          if (RaidInstanceStore.findActiveRaid(conn, characterId) > 0) {
+            return RaidActionResult.fail(
+                req.raidSerial(), COND_INVALID_STATE, "Character already in another active raid");
+          }
+          if (RaidInstanceStore.countMembers(conn, req.raidSerial()) >= MAX_RAID_MEMBERS) {
+            return RaidActionResult.fail(req.raidSerial(), COND_INVALID_STATE, "Raid member cap reached");
+          }
+          lvlOut[0] = RaidInstanceStore.loadMemberLevel(conn, characterId);
+          RaidInstanceStore.upsertJoinRequester(
+              conn, req.raidSerial(), characterId, accountId, account,
+              detail.regionId(), lvlOut[0], 1, System.currentTimeMillis());
+          detailOut[0] = detail;
+          return RaidActionResult.ok(req.raidSerial());
+        });
+    boolean ok = outcome.success();
     putRequesterOrInviterReply(
         overrides, ok, ok ? req.raidSerial() : 0, account, Math.max(0L, characterId), accountId,
         1, lvlOut[0], ok && detailOut[0] != null ? detailOut[0].regionId() : "",
         ok && detailOut[0] != null ? Math.max(1, detailOut[0].currentPhase()) : 0);
+    overrides.put("ConditionResult", outcome.conditionResult());
+    if (!ok && !outcome.message().isEmpty()) {
+      overrides.put("BlockReason", outcome.message());
+      overrides.put("Message", outcome.message());
+      overrides.put("RaidSystemMessage", outcome.message());
+    }
   }
 
   private static void handleInviteRequesterOpcode(
@@ -1555,7 +1726,7 @@ public final class RaidInstanceService {
     if (info == null) {
       return;
     }
-    if ("RECRUITING".equals(info.state())) {
+    if ("RECRUITING".equals(info.state()) || "FAILED".equals(info.state())) {
       RaidInstanceStore.removeMember(conn, raidSerial, characterId);
       RaidInstanceStore.NextLeader next = RaidInstanceStore.findNextMember(conn, raidSerial);
       if (next == null) {
