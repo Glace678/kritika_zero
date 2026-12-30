@@ -1,0 +1,393 @@
+// 【模块职责】验证副本投射物射程默认 fail-closed、零坐标/缺失坐标拦截、坐标快照回退与物理穿墙遮挡拦截。
+// 【上游入口与下游输出】直接覆盖 StageProjectileContact、StageMonsterRoster 与 RegisteredProjectileCatalog 的边界内行为。
+// 【线程模型与不变量】单线程隔离临时数据库与房间状态，恢复系统属性，不污染全局状态。
+// 【安全修改指南（供人类与轻量 AI 阅读）】变更射程、坐标回退或穿墙拦截后编译并运行本类确认全部用例通过。
+package org.jfzr.protocol;
+
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.function.BiConsumer;
+import org.jfzr.combat.DamageFormulaEngine;
+import org.jfzr.combat.NpcCombatStatsResolver;
+import org.jfzr.data.Database;
+import org.jfzr.fairplay.FairPlayReportBridge;
+import org.jfzr.fairplay.SessionObservations;
+import org.jfzr.fairplay.Signal;
+import org.jfzr.physics.ServerPhysicsWorld;
+import org.jfzr.physics.SweptColliderCCD;
+import org.jfzr.physics.Vec;
+import org.jfzr.session.Session;
+
+public final class StageProjectileRangeAndLosRegression {
+  private static final int PLAYER_SERIAL = 7001;
+  private static final int NPC_SERIAL = 9001;
+  private static final int OP_CHANGE_HP = 59254;
+  private static final String FAIL_CLOSED_PROP = "jfzr.l14.projectileRangeFailClosed";
+
+  private static void check(boolean condition, String label) {
+    if (!condition) {
+      throw new AssertionError("FAILED: " + label);
+    }
+    System.out.println("PASS: " + label);
+  }
+
+  private static Session newSession(int charId, String account) {
+    Session s = new Session("l14-test-" + charId, null, null);
+    s.characterId(charId);
+    s.account(account);
+    s.playerSerial(PLAYER_SERIAL);
+    s.combatPlayerHp(1000.0);
+    return s;
+  }
+
+  private static StageCombatState newRoom(Database db) throws Exception {
+    StageCombatState room = new StageCombatState();
+    room.combatDb = db;
+    room.monsterHp(NPC_SERIAL, 10_000.0);
+    return room;
+  }
+
+  private static void setPhysics(StageCombatState room, ServerPhysicsWorld world) throws Exception {
+    Field physicsField = StageCombatState.class.getDeclaredField("physics");
+    physicsField.setAccessible(true);
+    physicsField.set(room, world);
+  }
+
+  private static boolean hasObservation(Database db, Signal.Kind kind) {
+    return SessionObservations.list(db).stream()
+        .anyMatch(row -> kind.equals(row.get("category")));
+  }
+
+  public static void main(String[] args) throws Exception {
+    String prevEnforce = System.getProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP);
+    String prevFailClosed = System.getProperty(FAIL_CLOSED_PROP);
+    try {
+      verifyCase1DefaultOutOfRangeAndCorrectiveHp();
+      verifyCase2ZeroCoordBypassBlocked();
+      verifyCase3MissingAndNanCoordsAndSnapshotFallback();
+      verifyCase4PhysicsWallOcclusionAndClearLos();
+      verifyCase5ValidInRangeRegression();
+      verifyCase6CatalogDynamicRangeAndRollbackSwitch();
+      System.out.println("ALL StageProjectileRangeAndLosRegression CHECKS PASSED");
+    } finally {
+      restoreProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP, prevEnforce);
+      restoreProperty(FAIL_CLOSED_PROP, prevFailClosed);
+    }
+  }
+
+  private static void restoreProperty(String key, String value) {
+    if (value == null) {
+      System.clearProperty(key);
+    } else {
+      System.setProperty(key, value);
+    }
+  }
+
+  /** 用例 1：复现 L14-PROBE-04 默认配置超射程（6400 单位）拒绝并下发 0xE776 纠偏血量包。 */
+  private static void verifyCase1DefaultOutOfRangeAndCorrectiveHp() throws Exception {
+    System.clearProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP);
+    System.clearProperty(FAIL_CLOSED_PROP);
+    check(!FairPlayReportBridge.enforceReportsEnabled(), "case1: enforceReports defaults to false");
+
+    Path dir = Files.createTempDirectory("l14-case1-");
+    try (Database db = new Database(dir.resolve("test.sqlite").toString())) {
+      StageCombatState room = newRoom(db);
+      Session session = newSession(1001, "l14_range_tester");
+      session.scenePosition(new float[] {100f, 0f, 100f});
+      session.lootPosition(NPC_SERIAL, new float[] {6500f, 0f, 100f});
+
+      // Verify reflection signature preserved for 5-arg projectileContactAllowed
+      Method fiveArg =
+          StageProjectileContact.class.getDeclaredMethod(
+              "projectileContactAllowed",
+              StageCombatState.class,
+              Session.class,
+              boolean.class,
+              int.class,
+              double.class);
+      boolean defaultOutOfRangeAllowed =
+          (boolean) fiveArg.invoke(null, room, session, true, NPC_SERIAL, 500.0);
+      check(!defaultOutOfRangeAllowed, "case1: 6400-unit out-of-range rejected by default (fail-closed)");
+      check(hasObservation(db, Signal.Kind.RANGE), "case1: RANGE observation recorded");
+      check(room.rejectedTamperCount(NPC_SERIAL) >= 1L, "case1: rejectedTamperCount incremented");
+
+      // Also verify applyValidatedProjectileContact emits corrective 0xE776 HP without damaging monster
+      Path resRoot = createSyntheticFormulaRoot(dir);
+      room.damageEngine = new DamageFormulaEngine(org.jfzr.combat.FormulaTables.load(resRoot));
+      var playerActor = new DamageFormulaEngine.Actor(1, true, "PLAYER", Map.of("AttackPower", 1000.0));
+      var npcActor = new DamageFormulaEngine.Actor(1, false, "NORMAL", Map.of("Defense", 100.0));
+      var npcStats = new NpcCombatStatsResolver.Stats(10_000L, npcActor);
+      List<Integer> opcodes = new ArrayList<>();
+      List<byte[]> bodies = new ArrayList<>();
+      BiConsumer<Integer, byte[]> send = (op, body) -> {
+        opcodes.add(op);
+        bodies.add(body);
+      };
+      boolean applied =
+          StageProjectileContact.applyValidatedProjectileContact(
+              room, session, send, NPC_SERIAL, PLAYER_SERIAL, true, NPC_SERIAL,
+              npcStats, playerActor, npcActor, ThreadLocalRandom.current(), System.nanoTime());
+      check(!applied, "case1: applyValidatedProjectileContact returns false on out-of-range");
+      check(opcodes.size() == 1 && opcodes.getFirst() == OP_CHANGE_HP, "case1: corrective 0xE776 emitted");
+      ByteBuffer buf = ByteBuffer.wrap(bodies.getFirst()).order(ByteOrder.LITTLE_ENDIAN);
+      check(buf.getInt() == NPC_SERIAL, "case1: corrective packet targets NPC serial");
+      check(buf.getLong() == 10_000L, "case1: corrective packet restores authoritative HP 10000");
+      check(room.monsterHp(NPC_SERIAL) == 10_000.0, "case1: monster HP untouched");
+    } finally {
+      deleteTree(dir);
+    }
+  }
+
+  /** 用例 2：复现 L14-PROBE-04 零坐标绕过，无论 enforceReports 开启或关闭均 100% 拒绝。 */
+  private static void verifyCase2ZeroCoordBypassBlocked() throws Exception {
+    System.clearProperty(FAIL_CLOSED_PROP);
+    Path dir = Files.createTempDirectory("l14-case2-");
+    try (Database db = new Database(dir.resolve("test.sqlite").toString())) {
+      StageCombatState room = newRoom(db);
+      Session session = newSession(1002, "l14_zero_tester");
+      session.scenePosition(new float[] {100f, 0f, 100f});
+      // Even if a prior valid coordinate was cached, explicit (0,0,0) poisoning must fail-closed
+      room.roster.recordValidPosition(NPC_SERIAL, new float[] {250f, 0f, 100f});
+      session.lootPosition(NPC_SERIAL, new float[] {0f, 0f, 0f});
+
+      System.clearProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP);
+      boolean allowedDefault =
+          StageProjectileContact.projectileContactAllowed(room, session, true, NPC_SERIAL, 500.0);
+      check(!allowedDefault, "case2: (0,0,0) target rejected when enforceReports=false");
+
+      System.setProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP, "true");
+      boolean allowedEnforced =
+          StageProjectileContact.projectileContactAllowed(room, session, true, NPC_SERIAL, 500.0);
+      check(!allowedEnforced, "case2: (0,0,0) target rejected when enforceReports=true");
+      check(hasObservation(db, Signal.Kind.GEOMETRY), "case2: GEOMETRY observation recorded for (0,0,0)");
+    } finally {
+      System.clearProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP);
+      deleteTree(dir);
+    }
+  }
+
+  /** 用例 3：缺失/NaN 坐标 fail-closed 与 StageMonsterRoster 非零快照回退及退场清理。 */
+  private static void verifyCase3MissingAndNanCoordsAndSnapshotFallback() throws Exception {
+    System.clearProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP);
+    System.clearProperty(FAIL_CLOSED_PROP);
+    Path dir = Files.createTempDirectory("l14-case3-");
+    try (Database db = new Database(dir.resolve("test.sqlite").toString())) {
+      StageCombatState room = newRoom(db);
+      Session session = newSession(1003, "l14_missing_tester");
+
+      // Null origin -> false
+      session.lootPosition(NPC_SERIAL, new float[] {300f, 0f, 100f});
+      check(
+          !StageProjectileContact.projectileContactAllowed(room, session, true, NPC_SERIAL, 500.0),
+          "case3: null origin rejected fail-closed");
+
+      // (0,0,0) origin -> false
+      session.scenePosition(new float[] {0f, 0f, 0f});
+      check(
+          !StageProjectileContact.projectileContactAllowed(room, session, true, NPC_SERIAL, 500.0),
+          "case3: (0,0,0) origin rejected fail-closed");
+
+      // Valid origin, NaN target -> false
+      session.scenePosition(new float[] {100f, 0f, 100f});
+      session.lootPosition(NPC_SERIAL, new float[] {Float.NaN, 0f, 100f});
+      check(
+          !StageProjectileContact.projectileContactAllowed(room, session, true, NPC_SERIAL, 500.0),
+          "case3: NaN target rejected fail-closed");
+
+      // Valid origin, missing target (null) and no snapshot -> false
+      int freshNpc = 9002;
+      check(
+          !StageProjectileContact.projectileContactAllowed(room, session, true, freshNpc, 500.0),
+          "case3: missing target without snapshot rejected fail-closed");
+
+      // Record valid in-range snapshot -> missing lootPosition falls back to snapshot and passes
+      room.roster.recordValidPosition(freshNpc, new float[] {500f, 0f, 100f});
+      check(
+          StageProjectileContact.projectileContactAllowed(room, session, true, freshNpc, 500.0),
+          "case3: missing target with in-range snapshot allowed");
+
+      // Out-of-range snapshot -> rejected
+      int farNpc = 9003;
+      room.roster.recordValidPosition(farNpc, new float[] {6500f, 0f, 100f});
+      check(
+          !StageProjectileContact.projectileContactAllowed(room, session, true, farNpc, 500.0),
+          "case3: missing target with out-of-range snapshot rejected");
+
+      // markVisualCleanup removes snapshot -> subsequent missing target fails closed
+      room.roster.markVisualCleanup(new int[] {freshNpc});
+      check(room.roster.lastValidPosition(freshNpc) == null, "case3: markVisualCleanup clears snapshot");
+      check(
+          !StageProjectileContact.projectileContactAllowed(room, session, true, freshNpc, 500.0),
+          "case3: cleaned-up target without lootPosition rejected fail-closed");
+    } finally {
+      deleteTree(dir);
+    }
+  }
+
+  /** 用例 4：物理世界穿墙遮挡拦截与无遮挡放行。 */
+  private static void verifyCase4PhysicsWallOcclusionAndClearLos() throws Exception {
+    System.clearProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP);
+    System.clearProperty(FAIL_CLOSED_PROP);
+    Path dir = Files.createTempDirectory("l14-case4-");
+    try (Database db = new Database(dir.resolve("test.sqlite").toString())) {
+      StageCombatState room = newRoom(db);
+      // Place a solid wall between (100,0,100) and (500,0,100) at x in [280, 320], z in [0, 200]
+      var wall = new SweptColliderCCD.Box(1, new Vec(280, -10, 0), new Vec(320, 100, 200));
+      setPhysics(room, new ServerPhysicsWorld(true, List.of(wall), List.of(), false, e -> {}));
+
+      Session session = newSession(1004, "l14_los_tester");
+      session.scenePosition(new float[] {100f, 0f, 100f});
+      session.lootPosition(NPC_SERIAL, new float[] {500f, 0f, 100f});
+
+      long tamperBefore = room.rejectedTamperCount(NPC_SERIAL);
+      boolean throughWall =
+          StageProjectileContact.projectileContactAllowed(room, session, true, NPC_SERIAL, 500.0);
+      check(!throughWall, "case4: through-wall hit rejected by room.physics.blocked");
+      check(
+          room.rejectedTamperCount(NPC_SERIAL) == tamperBefore + 1L,
+          "case4: rejectedTamperCount incremented on LOS block");
+      check(hasObservation(db, Signal.Kind.GEOMETRY), "case4: GEOMETRY observation recorded on LOS block");
+
+      // Unblocked target at (100,0,400) -> allowed
+      session.lootPosition(NPC_SERIAL, new float[] {100f, 0f, 400f});
+      check(
+          StageProjectileContact.projectileContactAllowed(room, session, true, NPC_SERIAL, 500.0),
+          "case4: unblocked target (100,0,400) allowed");
+
+      // Remove wall -> (500,0,100) now allowed
+      setPhysics(room, new ServerPhysicsWorld(true, List.of(), List.of(), false, e -> {}));
+      session.lootPosition(NPC_SERIAL, new float[] {500f, 0f, 100f});
+      check(
+          StageProjectileContact.projectileContactAllowed(room, session, true, NPC_SERIAL, 500.0),
+          "case4: removing wall allows (500,0,100)");
+    } finally {
+      deleteTree(dir);
+    }
+  }
+
+  /** 用例 5：合法射程无遮挡命中回归。 */
+  private static void verifyCase5ValidInRangeRegression() throws Exception {
+    System.clearProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP);
+    System.clearProperty(FAIL_CLOSED_PROP);
+    Path dir = Files.createTempDirectory("l14-case5-");
+    try (Database db = new Database(dir.resolve("test.sqlite").toString())) {
+      StageCombatState room = newRoom(db);
+      Session session = newSession(1005, "l14_valid_tester");
+      session.scenePosition(new float[] {100f, 0f, 100f});
+      session.lootPosition(NPC_SERIAL, new float[] {500f, 0f, 100f});
+      check(
+          StageProjectileContact.projectileContactAllowed(room, session, true, NPC_SERIAL, 500.0),
+          "case5: valid 400-unit hit allowed");
+      // Verify valid position was cached in room.roster
+      float[] cached = room.roster.lastValidPosition(NPC_SERIAL);
+      check(cached != null && cached[0] == 500f && cached[2] == 100f, "case5: valid position cached in roster");
+    } finally {
+      deleteTree(dir);
+    }
+  }
+
+  /** 补充用例 6：RegisteredProjectileCatalog 动态射程上限（含 4000 钳位）与运维回滚开关。 */
+  private static void verifyCase6CatalogDynamicRangeAndRollbackSwitch() throws Exception {
+    System.clearProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP);
+    System.clearProperty(FAIL_CLOSED_PROP);
+    Path dir = Files.createTempDirectory("l14-case6-");
+    try (Database db = new Database(dir.resolve("test.sqlite").toString())) {
+      Path projDir = Files.createDirectories(dir.resolve("Common/Database/Projectile"));
+      Files.writeString(
+          dir.resolve("Common/Database/ProjectileList.xml"),
+          "<allm><ProjectileList type='array'>"
+              + "<item type='resource' value='/Database/Projectile/TestRange.xml'/>"
+              + "</ProjectileList></allm>");
+      Files.writeString(
+          projDir.resolve("TestRange.xml"),
+          "<allm>"
+              + "<item type='Test::Projectile'><Id value='LongShot'/><SkillIds value='SkillLong'/>"
+              + "<AttackPowerRate value='150'/><MaxDistance value='3000'/></item>"
+              + "<item type='Test::Projectile'><Id value='OverCap'/><SkillIds value='SkillOverCap'/>"
+              + "<AttackPowerRate value='150'/><MaxDistance value='99999'/></item>"
+              + "</allm>");
+
+      StageCombatState room = newRoom(db);
+      room.combatResources = dir;
+      Session session = newSession(1006, "l14_catalog_tester");
+      session.scenePosition(new float[] {100f, 0f, 100f});
+      // Distance = 2500: exceeds conservative default (1500+360=1860), within SkillLong (3000+360=3360)
+      session.lootPosition(NPC_SERIAL, new float[] {2600f, 0f, 100f});
+      check(
+          !StageProjectileContact.projectileContactAllowed(room, session, true, NPC_SERIAL, 500.0, null),
+          "case6: 2500-unit hit rejected under conservative default range");
+      check(
+          StageProjectileContact.projectileContactAllowed(room, session, true, NPC_SERIAL, 500.0, "SkillLong"),
+          "case6: 2500-unit hit allowed under SkillLong catalog range 3000");
+
+      // Distance = 5000: even SkillOverCap (99999) is clamped to MAX_PROJECTILE_RANGE (4000+360=4360)
+      session.lootPosition(NPC_SERIAL, new float[] {5100f, 0f, 100f});
+      check(
+          !StageProjectileContact.projectileContactAllowed(room, session, true, NPC_SERIAL, 500.0, "SkillOverCap"),
+          "case6: SkillOverCap clamped to <= 4000 rejects 5000-unit hit");
+
+      // Emergency ops rollback switch: -Djfzr.l14.projectileRangeFailClosed=false restores observe-only
+      System.setProperty(FAIL_CLOSED_PROP, "false");
+      check(
+          StageProjectileContact.projectileContactAllowed(room, session, true, NPC_SERIAL, 500.0, null),
+          "case6: rollback switch jfzr.l14.projectileRangeFailClosed=false restores observe-only");
+    } finally {
+      System.clearProperty(FAIL_CLOSED_PROP);
+      deleteTree(dir);
+    }
+  }
+
+  private static Path createSyntheticFormulaRoot(Path base) throws Exception {
+    Path formulaDir = Files.createDirectories(base.resolve("Common/Script/Formula"));
+    Path stageDir = Files.createDirectories(base.resolve("Common/Database/Stage"));
+    Path minimal = Files.isDirectory(Path.of("resource-minimal/Common/Script/Formula"))
+        ? Path.of("resource-minimal/Common/Script/Formula")
+        : Path.of("../resource-minimal/Common/Script/Formula");
+    if (Files.isRegularFile(minimal.resolve("NpcStatus.lua"))
+        && Files.isRegularFile(minimal.resolve("RequiredValueTable.lua"))) {
+      Files.copy(minimal.resolve("NpcStatus.lua"), formulaDir.resolve("NpcStatus.lua"));
+      Files.copy(minimal.resolve("RequiredValueTable.lua"), formulaDir.resolve("RequiredValueTable.lua"));
+    } else {
+      Files.writeString(
+          formulaDir.resolve("NpcStatus.lua"),
+          "NpcStatus[\"MaxHp\"][1].Basis = 1000;\n",
+          java.nio.charset.StandardCharsets.ISO_8859_1);
+      Files.writeString(
+          formulaDir.resolve("RequiredValueTable.lua"),
+          "RequiredArmorList[1] = 100;\nArmor_BaseProbability = 0.05;\nArmor_DeltaPerValueDiff = 0.05;\n"
+              + "Armor_Min = 0.0;\nArmor_Max = 0.8;\n"
+              + "RequiredCriticalRatingList[1] = 100;\nCriticalRating_BaseProbability = 0.05;\n"
+              + "CriticalRating_DeltaPerValueDiff = 0.05;\nCriticalRating_Min = 0.0;\nCriticalRating_Max = 1.0;\n"
+              + "RequiredEvadeCriticalRatingList[1] = 100;\nEvadeCriticalRating_BaseProbability = 0.05;\n"
+              + "EvadeCriticalRating_DeltaPerValueDiff = 0.05;\nEvadeCriticalRating_Min = 0.0;\n"
+              + "EvadeCriticalRating_Max = 1.0;\n",
+          java.nio.charset.StandardCharsets.ISO_8859_1);
+    }
+    Files.writeString(
+        stageDir.resolve("StageDifficultySettings.xml"),
+        "<Root><StageDifficultySettings>"
+            + "<item><Id value=\"NORMAL\"/><StatusIncreaseRate/></item>"
+            + "</StageDifficultySettings></Root>\n",
+        java.nio.charset.StandardCharsets.UTF_8);
+    return base;
+  }
+
+  private static void deleteTree(Path root) throws Exception {
+    if (!Files.exists(root)) {
+      return;
+    }
+    try (var stream = Files.walk(root)) {
+      for (Path p : stream.sorted(java.util.Comparator.reverseOrder()).toList()) {
+        Files.deleteIfExists(p);
+      }
+    }
+  }
+}

@@ -219,12 +219,14 @@ public final class InventoryCapacityDao {
     if (!reserveDirectStock(connection, offer.productId(), offer.policy())) {
       return new Purchase("UNAVAILABLE", false, before, cash, 0);
     }
-    payAndUnlock(connection, role, account, offer);
+    payAndUnlock(connection, role, account, key, offer, cash - offer.price());
     writePurchaseReceipts(connection, role, key, offer);
     return new Purchase("OK", true, state(connection, role), cash - offer.price(), offer.type());
   }
 
-  private static void payAndUnlock(Connection connection, long role, long account, Offer offer) throws Exception {
+  private static void payAndUnlock(
+      Connection connection, long role, long account, String key, Offer offer, int cashAfter)
+      throws Exception {
     String debit = "UPDATE account SET cash_point=cash_point-? WHERE id=? AND cash_point>=?";
     try (var charge = connection.prepareStatement(debit)) {
       charge.setInt(1, offer.price());
@@ -234,6 +236,9 @@ public final class InventoryCapacityDao {
         throw new IllegalStateException("Expansion cash changed during purchase");
       }
     }
+    org.jfzr.economy.zenith.CashPointJournal.consume(
+        connection, 0x0591, "inventory-expand:" + role + ":" + key, account, "inventory_expand",
+        offer.price(), 0L, cashAfter, 0L);
     String grant = "INSERT INTO character_inventory_expansion(character_id,paid_expand_level) VALUES(?,?)"
         + " ON CONFLICT(character_id) DO UPDATE SET paid_expand_level="
         + "MAX(paid_expand_level,excluded.paid_expand_level),updated_at=CURRENT_TIMESTAMP";
@@ -378,30 +383,28 @@ public final class InventoryCapacityDao {
   private static boolean hasActiveVip(Connection connection, long accountId, LocalDateTime now)
       throws SQLException {
     Set<String> cols = tableColumns(connection, "account_vip");
-    if (cols.isEmpty()) {
+    boolean hasMembership = cols.contains("membership_expire");
+    boolean hasNoble = cols.contains("noble_ticket_expire");
+    if (!hasMembership && !hasNoble) {
       return false;
     }
-    String sql = "SELECT "
-        + (cols.contains("vip_step") ? "vip_step" : "0") + ","
-        + (cols.contains("membership_expire") ? "membership_expire" : "''") + ","
-        + (cols.contains("noble_ticket_expire") ? "noble_ticket_expire" : "''")
-        + " FROM account_vip WHERE account_id=?";
+    String membershipExpr = hasMembership ? "membership_expire" : "''";
+    String nobleExpr = hasNoble ? "noble_ticket_expire" : "''";
+    String sql =
+        "SELECT " + membershipExpr + "," + nobleExpr + " FROM account_vip WHERE account_id=?";
     try (var query = connection.prepareStatement(sql)) {
       query.setLong(1, accountId);
       try (var rows = query.executeQuery()) {
         if (!rows.next()) {
           return false;
         }
-        if (rows.getInt(1) > 1) {
-          return true;
-        }
-        return isUnexpired(rows.getString(2), now) || isUnexpired(rows.getString(3), now);
+        return isUnexpired(rows.getString(1), now) || isUnexpired(rows.getString(2), now);
       }
     }
   }
 
   private static boolean isUnexpired(String raw, LocalDateTime now) {
-    if (raw == null || raw.isBlank()) {
+    if (raw == null || raw.isBlank() || now == null) {
       return false;
     }
     try {

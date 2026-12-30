@@ -19,6 +19,7 @@ import org.jfzr.feature.CollectionPassiveService;
 import org.jfzr.feature.CollectionPassiveService.Category;
 import org.jfzr.feature.EquipmentCollectionSupport;
 import org.jfzr.feature.EquipmentCollectionSupport.MilestoneRule;
+import org.jfzr.feature.Phase3Gear;
 import org.jfzr.feature.Phase9Endgame;
 import org.jfzr.feature.Phase9GameplayRouter;
 import org.jfzr.feature.Phase9WireCardCollection;
@@ -393,6 +394,7 @@ public final class LoopG07CollectionSoulRegression {
     check(CollectionPassiveService.bonuses(db, root, 102L).isEmpty(), "cross-account cache isolation");
 
     testMultiCharacterAccountCacheSharing(db, root);
+    testCardDeckStatusRevisionInvalidation(db, root);
     testDeckSummaryEqualSumSubstitution(db, root);
     testCacheSqlExceptionContract(root);
   }
@@ -419,6 +421,98 @@ public final class LoopG07CollectionSoulRegression {
         CollectionPassiveService.cacheHits() == hitsBefore + 20
             && CollectionPassiveService.cacheMisses() == missesBefore,
         "20 alternating multi-character queries achieve 100% cache hit rate");
+  }
+
+  private static void testCardDeckStatusRevisionInvalidation(Database db, String root)
+      throws Exception {
+    execSql(
+        db,
+        "CREATE TABLE IF NOT EXISTS account_vip"
+            + " (account_id INTEGER PRIMARY KEY, vip_point INTEGER NOT NULL DEFAULT 0,"
+            + " membership_expire TEXT)");
+    execSql(db, "INSERT OR REPLACE INTO p3_status_revision VALUES (101, 1), (102, 5), (103, 99)");
+
+    // 1. 装配卡组：同账号全部角色 p3_status_revision 递增，Phase3Gear.revision() 变化，其他账号不受影响
+    Phase3Gear.Revision rev101BeforeEquip = Phase3Gear.revision(db, 101L);
+    Phase3Gear.Revision rev103BeforeEquip = Phase3Gear.revision(db, 103L);
+    Phase3Gear.Revision rev102BeforeEquip = Phase3Gear.revision(db, 102L);
+    Phase9WireCardCollection.equipDeckSlot(db, 1L, 0, "Card_Alpha", root, 3000L);
+    Phase3Gear.Revision rev101AfterEquip = Phase3Gear.revision(db, 101L);
+    Phase3Gear.Revision rev103AfterEquip = Phase3Gear.revision(db, 103L);
+    Phase3Gear.Revision rev102AfterEquip = Phase3Gear.revision(db, 102L);
+    check(
+        rev101AfterEquip.sequence() > rev101BeforeEquip.sequence()
+            && !rev101AfterEquip.equals(rev101BeforeEquip),
+        "卡组装配后角色 101 的 p3_status_revision 与 Phase3Gear.revision 必须递增");
+    check(
+        rev103AfterEquip.sequence() > rev103BeforeEquip.sequence()
+            && !rev103AfterEquip.equals(rev103BeforeEquip),
+        "卡组装配后同账号角色 103 的 p3_status_revision 与 Phase3Gear.revision 必须同步递增");
+    check(
+        rev102AfterEquip.equals(rev102BeforeEquip),
+        "卡组装配不得影响其他账号角色 102 的 p3_status_revision");
+    check(
+        Double.valueOf(37.0)
+            .equals(CollectionPassiveService.bonuses(db, root, 101L).get("AttackPower")),
+        "装配卡片后静态被动属性 AttackPower 生效");
+
+    // 2. 卸下卡组：同账号全部角色 p3_status_revision 再次递增，不再残留已卸下卡片的静态被动属性
+    Phase9WireCardCollection.unequipDeckSlot(db, 1L, 0, root);
+    Phase3Gear.Revision rev101AfterUnequip = Phase3Gear.revision(db, 101L);
+    Phase3Gear.Revision rev103AfterUnequip = Phase3Gear.revision(db, 103L);
+    check(
+        rev101AfterUnequip.sequence() > rev101AfterEquip.sequence()
+            && !rev101AfterUnequip.equals(rev101AfterEquip),
+        "卡组卸下后角色 101 的 p3_status_revision 与 Phase3Gear.revision 必须再次递增");
+    check(
+        rev103AfterUnequip.sequence() > rev103AfterEquip.sequence()
+            && !rev103AfterUnequip.equals(rev103AfterEquip),
+        "卡组卸下后同账号角色 103 的 p3_status_revision 与 Phase3Gear.revision 必须同步递增");
+    check(
+        Phase3Gear.revision(db, 102L).equals(rev102BeforeEquip),
+        "卡组卸下不得影响其他账号角色 102 的 p3_status_revision");
+    check(
+        Double.valueOf(25.0)
+            .equals(CollectionPassiveService.bonuses(db, root, 101L).get("AttackPower"))
+            && Double.valueOf(25.0)
+                .equals(CollectionPassiveService.bonuses(db, root, 103L).get("AttackPower")),
+        "卡组卸下后同账号多角色均不再残留已卸下卡片的静态被动属性");
+
+    // 3. 触发器覆盖 p9_card_deck_summary 直接 UPDATE / DELETE
+    long revBeforeUpdate = Phase3Gear.revision(db, 101L).sequence();
+    execSql(
+        db,
+        "UPDATE p9_card_deck_summary SET stat_value=stat_value+1"
+            + " WHERE account_id=1 AND stat_key='total_wins'");
+    long revAfterUpdate = Phase3Gear.revision(db, 101L).sequence();
+    check(revAfterUpdate > revBeforeUpdate, "直接 UPDATE p9_card_deck_summary 触发修订号递增");
+
+    // 4. 兜底路径：旧库无触发器时，recordBattleOutcome / upgradeCardStar 仍通过 persistSummary 同事务推进修订号
+    execSql(db, "DROP TRIGGER IF EXISTS p9_rev_card_deck_summary_INSERT");
+    execSql(db, "DROP TRIGGER IF EXISTS p9_rev_card_deck_summary_UPDATE");
+    execSql(db, "DROP TRIGGER IF EXISTS p9_rev_card_deck_summary_DELETE");
+    long rev101BeforeFallback = Phase3Gear.revision(db, 101L).sequence();
+    long rev103BeforeFallback = Phase3Gear.revision(db, 103L).sequence();
+    Phase9WireCardCollection.recordBattleOutcome(
+        db, 1L, "Card_Alpha", CardDeckSupport.BattleOutcome.WIN, root);
+    check(
+        Phase3Gear.revision(db, 101L).sequence() == rev101BeforeFallback + 1
+            && Phase3Gear.revision(db, 103L).sequence() == rev103BeforeFallback + 1,
+        "无触发器旧库执行 recordBattleOutcome 时 persistSummary 兜底推进同账号全部角色修订号");
+
+    // 5. 事务回滚原子性：汇总写入失败回滚时 p3_status_revision 不漂移
+    long revBeforeAbort = Phase3Gear.revision(db, 101L).sequence();
+    execSql(
+        db,
+        "CREATE TRIGGER abort_deck_rev_check BEFORE INSERT ON p9_card_deck_summary"
+            + " BEGIN SELECT RAISE(ABORT,'simulated revision rollback'); END");
+    rejects(
+        () -> Phase9WireCardCollection.equipDeckSlot(db, 1L, 0, "Card_Alpha", root, 3001L),
+        "卡组汇总写入失败应触发事务回滚");
+    execSql(db, "DROP TRIGGER abort_deck_rev_check");
+    check(
+        Phase3Gear.revision(db, 101L).sequence() == revBeforeAbort,
+        "卡组写事务回滚后 p3_status_revision 保持原值不漂移");
   }
 
   private static void testDeckSummaryEqualSumSubstitution(Database db, String root)

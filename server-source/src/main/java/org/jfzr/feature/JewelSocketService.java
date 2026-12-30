@@ -83,13 +83,8 @@ public final class JewelSocketService {
     if (handleNonStockMode(stateDao, clientSession, packet, overrides, false)) {
       return;
     }
-    byte[] payload = packet == null ? null : EconomyEnvelope.body(clientSession, packet, 12, 20);
-    if (payload == null) {
-      overrides.put("Result", 1);
-      return;
-    }
     JewelSocketSchema.ensureJewelSchema(stateDao);
-    SocketOpRequest req = decodeSocketRequest(payload);
+    SocketOpRequest req = decodeSocketRequest(clientSession, packet);
     JewelRuleCatalog.Rules rules = JewelRuleCatalog.current();
     if (req == null || rules.socketRules().isEmpty()) {
       overrides.put("Result", 1);
@@ -104,13 +99,8 @@ public final class JewelSocketService {
     if (handleNonStockMode(stateDao, clientSession, packet, overrides, false)) {
       return;
     }
-    byte[] payload = packet == null ? null : EconomyEnvelope.body(clientSession, packet, 12, 20);
-    if (payload == null) {
-      overrides.put("Result", 1);
-      return;
-    }
     JewelSocketSchema.ensureJewelSchema(stateDao);
-    SocketOpRequest req = decodeSocketRequest(payload);
+    SocketOpRequest req = decodeSocketRequest(clientSession, packet);
     JewelRuleCatalog.Rules rules = JewelRuleCatalog.current();
     if (req == null || rules.upgradeRules().isEmpty()) {
       overrides.put("Result", 1);
@@ -125,13 +115,8 @@ public final class JewelSocketService {
     if (handleNonStockMode(stateDao, clientSession, packet, overrides, false)) {
       return;
     }
-    byte[] payload = packet == null ? null : EconomyEnvelope.body(clientSession, packet, 20, 20);
-    if (payload == null) {
-      overrides.put("Result", 1);
-      return;
-    }
     JewelSocketSchema.ensureJewelSchema(stateDao);
-    InsertJewelRequest req = decodeInsertRequest(payload);
+    InsertJewelRequest req = decodeInsertRequest(clientSession, packet);
     JewelRuleCatalog.Rules rules = JewelRuleCatalog.current();
     if (req == null || rules.jewels().isEmpty()) {
       overrides.put("Result", 1);
@@ -146,13 +131,8 @@ public final class JewelSocketService {
     if (handleNonStockMode(stateDao, clientSession, packet, overrides, true)) {
       return;
     }
-    byte[] payload = packet == null ? null : EconomyEnvelope.body(clientSession, packet, 8, 16);
-    if (payload == null) {
-      rejectCombine(overrides);
-      return;
-    }
     JewelSocketSchema.ensureJewelSchema(stateDao);
-    CombineJewelRequest req = decodeCombineRequest(payload);
+    CombineJewelRequest req = decodeCombineRequest(clientSession, packet);
     JewelRuleCatalog.Rules rules = JewelRuleCatalog.current();
     if (req == null || rules.combineRecipes().isEmpty()) {
       rejectCombine(overrides);
@@ -223,8 +203,7 @@ public final class JewelSocketService {
       Connection conn, int characterId, SocketOpRequest req, JewelRuleCatalog.Rules rules)
       throws SQLException {
     requireStockCharacter(conn, characterId);
-    InventoryItemRow equip = JewelSocketSchema.loadOwnedItem(
-        conn, characterId, req.equipTab(), req.equipSlot(), false);
+    InventoryItemRow equip = loadSingleStackEquipment(conn, characterId, req.equipTab(), req.equipSlot());
     JewelRuleCatalog.SocketRule rule = rules.findSocketRule(equip.itemId(), req.socketIndex());
     if (rule == null) {
       throw new BusinessRejectionException("No socket rule for equipment");
@@ -245,12 +224,14 @@ public final class JewelSocketService {
       Connection conn, int characterId, SocketOpRequest req, JewelRuleCatalog.Rules rules)
       throws SQLException {
     requireStockCharacter(conn, characterId);
-    InventoryItemRow equip = JewelSocketSchema.loadOwnedItem(
-        conn, characterId, req.equipTab(), req.equipSlot(), false);
+    InventoryItemRow equip = loadSingleStackEquipment(conn, characterId, req.equipTab(), req.equipSlot());
     ItemSocketState current = readOrDefaultState(conn, characterId, equip.id());
     String currentShape = shapeAt(current, req.socketIndex());
     if (currentShape.isEmpty()) {
       throw new BusinessRejectionException("Socket slot is not opened");
+    }
+    if (!jewelAt(current, req.socketIndex()).isEmpty()) {
+      throw new BusinessRejectionException("Cannot upgrade occupied socket");
     }
     JewelRuleCatalog.SocketUpgradeRule rule = rules.findUpgradeRule(currentShape);
     if (rule == null) {
@@ -270,14 +251,16 @@ public final class JewelSocketService {
       Connection conn, int characterId, InsertJewelRequest req, JewelRuleCatalog.Rules rules)
       throws SQLException {
     requireStockCharacter(conn, characterId);
-    InventoryItemRow equip = JewelSocketSchema.loadOwnedItem(
-        conn, characterId, req.equipTab(), req.equipSlot(), false);
+    InventoryItemRow equip = loadSingleStackEquipment(conn, characterId, req.equipTab(), req.equipSlot());
     InventoryItemRow jewel = JewelSocketSchema.loadOwnedItem(
         conn, characterId, req.jewelTab(), req.jewelSlot(), true);
     if (jewel.id() == equip.id()) {
       throw new BusinessRejectionException("Jewel row cannot be target equipment");
     }
     ItemSocketState current = readOrDefaultState(conn, characterId, equip.id());
+    if (!jewelAt(current, req.socketIndex()).isEmpty()) {
+      throw new BusinessRejectionException("Target socket already contains a jewel");
+    }
     String socketShape = shapeAt(current, req.socketIndex());
     JewelRuleCatalog.JewelSpec spec = rules.findJewel(jewel.itemId());
     if (socketShape.isEmpty() || spec == null || !isCompatible(spec, socketShape, equip.itemId())) {
@@ -370,8 +353,22 @@ public final class JewelSocketService {
     }
   }
 
+  private static InventoryItemRow loadSingleStackEquipment(
+      Connection conn, int characterId, int equipTab, int equipSlot) throws SQLException {
+    InventoryItemRow equip = JewelSocketSchema.loadOwnedItem(conn, characterId, equipTab, equipSlot, false);
+    if (equip.stackCount() != 1) {
+      throw new BusinessRejectionException("Target equipment must be single-stack");
+    }
+    return equip;
+  }
+
   private static String shapeAt(ItemSocketState state, int socketIndex) {
     return socketIndex == 0 ? state.primarySocketShapeId() : state.secondarySocketShapeId();
+  }
+
+  private static String jewelAt(ItemSocketState state, int socketIndex) {
+    String jewel = socketIndex == 0 ? state.primaryJewelId() : state.secondaryJewelId();
+    return jewel == null ? "" : jewel;
   }
 
   private static boolean isCompatible(
@@ -395,7 +392,8 @@ public final class JewelSocketService {
     }
   }
 
-  private static SocketOpRequest decodeSocketRequest(byte[] body) {
+  private static SocketOpRequest decodeSocketRequest(Session clientSession, Packet packet) {
+    byte[] body = packet == null ? null : EconomyEnvelope.body(clientSession, packet, 12, 20);
     if (body == null || (body.length != 12 && body.length != 20)) {
       return null;
     }
@@ -411,7 +409,8 @@ public final class JewelSocketService {
     return new SocketOpRequest(equipTab, equipSlot, socketIndex, matTab, matSlot);
   }
 
-  private static InsertJewelRequest decodeInsertRequest(byte[] body) {
+  private static InsertJewelRequest decodeInsertRequest(Session clientSession, Packet packet) {
+    byte[] body = packet == null ? null : EconomyEnvelope.body(clientSession, packet, 20, 20);
     if (body == null || body.length != 20) {
       return null;
     }
@@ -427,7 +426,8 @@ public final class JewelSocketService {
     return new InsertJewelRequest(equipTab, equipSlot, socketIndex, jewelTab, jewelSlot);
   }
 
-  private static CombineJewelRequest decodeCombineRequest(byte[] body) {
+  private static CombineJewelRequest decodeCombineRequest(Session clientSession, Packet packet) {
+    byte[] body = packet == null ? null : EconomyEnvelope.body(clientSession, packet, 8, 16);
     if (body == null || (body.length != 8 && body.length != 16)) {
       return null;
     }

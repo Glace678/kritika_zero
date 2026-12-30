@@ -35,11 +35,19 @@ final class QuestRewardCommit {
     int currentNumber =
         QuestRewardGrantor.registerRewardEvent(
             currentConnection, mutateId, mutateKey, currentText, currentCycle, inputMutateKey);
+    if (!inputEnabled && currentNumber == 0) {
+      currentStatement.execute("ROLLBACK");
+      return QuestRuntimeDao.Outcome.fail("QUEST_CYCLE_COMPLETED");
+    }
     boolean journaled = !inputEnabled && currentNumber > 0
         && UnifiedGameLedgerRepository.enabled();
     QuestGoldJournal.FixedItem fixed = null;
     if (journaled && inputMutateKey.isBlank()) {
       fixed = QuestGoldJournal.beforeFixed(currentConnection, mutateId, currentValue);
+    }
+    if (inputEnabled && currentNumber == 0) {
+      QuestAcceptanceRules.grantLicensesToGive(
+          currentConnection, mutateId, currentRule, currentText);
     }
     QuestRuntimeDao.QuestGrant grant =
         currentNumber == 0
@@ -95,7 +103,12 @@ final class QuestRewardCommit {
     QuestRulesDao.Value currentValue = currentRule.reward(currentText);
     var lookup = currentValue.child("SelectableItems").pairs();
     inputMutateKey = inputMutateKey == null ? "" : inputMutateKey;
-    if (isInvalidSelection(currentConnection, currentRole, lookup, inputMutateKey)) {
+    QuestRuntimeDao.Role effectiveRole =
+        inputEnabled
+            ? currentRole
+            : QuestEligibilityRules.roleForTargetClass(
+                currentConnection, currentRole, currentValue.value("ChangeClass"));
+    if (isInvalidSelection(currentConnection, effectiveRole, lookup, inputMutateKey)) {
       currentStatement.execute("ROLLBACK");
       return QuestRuntimeDao.Outcome.fail("INVALID_SELECTION");
     }

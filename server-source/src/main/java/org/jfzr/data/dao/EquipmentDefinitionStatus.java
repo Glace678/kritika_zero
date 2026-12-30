@@ -59,20 +59,59 @@ final class EquipmentDefinitionStatus {
     }
   }
 
+  private static final String P12_BASE_STATUS_SOURCE = "P12_BASE_STATUS";
+
   static void readInstanceStatus(Connection connection, long instanceStatusId,
       Map<String, Float> lookup, Map<String, Float> inputLookup, Map<String, Float> localLookup)
       throws Exception {
-    try (PreparedStatement findEquipmentInstanceStatus = connection.prepareStatement(
-             "SELECT kind,status_key,value FROM equipment_instance_status WHERE instance_id=? ORDER"
-             + " BY kind,status_key")) {
+    boolean hasSource = hasInstanceStatusSourceColumn(connection);
+    String sql = hasSource
+        ? "SELECT kind,status_key,value,source FROM equipment_instance_status WHERE instance_id=? ORDER BY kind,status_key"
+        : "SELECT kind,status_key,value,'' FROM equipment_instance_status WHERE instance_id=? ORDER BY kind,status_key";
+    boolean hasResolvedBaseStatus = false;
+    try (PreparedStatement findEquipmentInstanceStatus = connection.prepareStatement(sql)) {
       findEquipmentInstanceStatus.setLong(1, instanceStatusId);
 
       try (ResultSet rows = findEquipmentInstanceStatus.executeQuery()) {
         while (rows.next()) {
-          Map<String, Float> target = statusTarget(rows.getString(1), instanceStatusId, lookup, localLookup);
-          target.put(rows.getString(2), rows.getFloat(3));
+          hasResolvedBaseStatus |= applyInstanceStatusRow(rows, instanceStatusId, lookup, localLookup);
         }
       }
+    }
+    if (hasResolvedBaseStatus && inputLookup != null) {
+      inputLookup.clear();
+    }
+  }
+
+  private static boolean applyInstanceStatusRow(
+      ResultSet rows,
+      long instanceStatusId,
+      Map<String, Float> lookup,
+      Map<String, Float> localLookup)
+      throws Exception {
+    String kind = rows.getString(1);
+    String statusKey = rows.getString(2);
+    float value = rows.getFloat(3);
+    String source = rows.getString(4);
+    Map<String, Float> target = statusTarget(kind, instanceStatusId, lookup, localLookup);
+    if ("STATUS".equals(kind) && P12_BASE_STATUS_SOURCE.equals(source)) {
+      target.merge(statusKey, value, Float::sum);
+      return true;
+    }
+    target.put(statusKey, value);
+    return false;
+  }
+
+  private static boolean hasInstanceStatusSourceColumn(Connection connection) throws Exception {
+    try (PreparedStatement pragma =
+        connection.prepareStatement("PRAGMA table_info(equipment_instance_status)");
+        ResultSet rows = pragma.executeQuery()) {
+      while (rows.next()) {
+        if ("source".equalsIgnoreCase(rows.getString("name"))) {
+          return true;
+        }
+      }
+      return false;
     }
   }
 

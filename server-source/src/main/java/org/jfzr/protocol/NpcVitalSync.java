@@ -18,70 +18,85 @@ public final class NpcVitalSync {
   private NpcVitalSync() {}
 
   public static Packet rewrite(GameContext gameContext, Session clientSession, Packet packet) {
-    if (clientSession != null
-        && !clientSession.villageEntry()
-        && (packet.opcode() == 63236 || packet.opcode() == 27988)) {
-      String text;
-      int number;
-      int currentNumber;
-      if (packet.opcode() == 63236) {
-        if (packet.body().length < 36) {
-          return packet;
-        }
-
-        int localNumber = (int) new PacketReader(packet.body()).u32();
-        List entries = clientSession.baseNpcIds();
-        if (entries.isEmpty()) {
-          entries =
-              gameContext
-                  .stageInfos()
-                  .baseNpcs(clientSession.currentStage(), clientSession.combatSector());
-        }
-
-        if (localNumber < 0 || localNumber >= entries.size()) {
-          return packet;
-        }
-
-        text = (String) entries.get(localNumber);
-        number = 20;
-        currentNumber = 28;
-      } else {
-        PacketReader packetReader = new PacketReader(packet.body());
-        text = QuestCodec.readString(packetReader);
-
-        for (int index = 0; index < 3; index++) {
-          QuestCodec.readString(packetReader);
-        }
-
-        currentNumber = packetReader.position() + 16;
-        number = packetReader.position() + 28;
-      }
-
-      OptionalLong optionalLong =
-          new NpcVitalDao(gameContext.database()).maximum(text, clientSession.currentStage());
-      if (optionalLong.isEmpty()) {
-        return packet;
-      } else {
-        byte[] clone = (byte[]) packet.body().clone();
-        ByteBuffer buffer = ByteBuffer.wrap(clone).order(ByteOrder.LITTLE_ENDIAN);
-        long identifier = buffer.getLong(number);
-        long currentIdentifier = buffer.getLong(currentNumber);
-        long asLong = optionalLong.getAsLong();
-        long localIdentifier =
-            identifier > 0L
-                ? Math.min(
-                    asLong,
-                    Math.max(
-                        0L,
-                        (long)
-                            ((double) asLong * (double) currentIdentifier / (double) identifier)))
-                : asLong;
-        buffer.putLong(number, asLong);
-        buffer.putLong(currentNumber, localIdentifier);
-        return new Packet(packet.opcode(), clone);
-      }
-    } else {
+    if (gameContext == null
+        || clientSession == null
+        || packet == null
+        || packet.body() == null
+        || clientSession.villageEntry()) {
       return packet;
     }
+
+    int opcode = packet.opcode();
+    if (opcode != 63236 && opcode != 27988) {
+      return packet;
+    }
+
+    byte[] body = packet.body();
+    String text;
+    int number;
+    int currentNumber;
+    if (opcode == 63236) {
+      if (body.length < 36) {
+        return packet;
+      }
+
+      int localNumber = (int) new PacketReader(body).u32();
+      List<String> entries = baseNpcIds(gameContext, clientSession);
+      if (localNumber < 0 || localNumber >= entries.size()) {
+        return packet;
+      }
+
+      text = entries.get(localNumber);
+      number = 20;
+      currentNumber = 28;
+    } else {
+      int npcOffset = StageCombatWire.skipFourWstr(body);
+      text = StageCombatWire.npcIdOf(body);
+      if (npcOffset < 0 || text.isEmpty() || npcOffset + 36 > body.length) {
+        return packet;
+      }
+
+      currentNumber = npcOffset + 16;
+      number = npcOffset + 28;
+    }
+
+    OptionalLong optionalLong =
+        new NpcVitalDao(gameContext.database()).maximum(text, clientSession.currentStage());
+    if (optionalLong.isEmpty()) {
+      return packet;
+    }
+    return rewriteSlots(packet, body, number, currentNumber, optionalLong.getAsLong());
+  }
+
+  private static List<String> baseNpcIds(GameContext gameContext, Session clientSession) {
+    List<String> entries = clientSession.baseNpcIds();
+    if (entries.isEmpty()) {
+      return gameContext
+          .stageInfos()
+          .baseNpcs(clientSession.currentStage(), clientSession.combatSector());
+    }
+    return entries;
+  }
+
+  private static Packet rewriteSlots(
+      Packet packet, byte[] body, int maxOffset, int currentOffset, long configuredMax) {
+    byte[] clone = body.clone();
+    ByteBuffer buffer = ByteBuffer.wrap(clone).order(ByteOrder.LITTLE_ENDIAN);
+    long originalMax = buffer.getLong(maxOffset);
+    long originalCurrent = buffer.getLong(currentOffset);
+    long scaledCurrent =
+        originalMax > 0L
+            ? Math.min(
+                configuredMax,
+                Math.max(
+                    0L,
+                    (long)
+                        ((double) configuredMax
+                            * (double) originalCurrent
+                            / (double) originalMax)))
+            : configuredMax;
+    buffer.putLong(maxOffset, configuredMax);
+    buffer.putLong(currentOffset, scaledCurrent);
+    return new Packet(packet.opcode(), clone);
   }
 }
