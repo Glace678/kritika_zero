@@ -270,7 +270,8 @@ final class CharacterLifecycle {
     }
     for (Session other : game.ctx.sessions().all()) {
       if (other != clientSession
-          && currentAccount.equals(other.account())
+          && currentAccount != null
+          && currentAccount.equalsIgnoreCase(other.account())
           && other.characterId() == deletedCharacterId) {
         evictDeletedCharacterSession(game, other, deletedCharacterId);
       }

@@ -140,13 +140,15 @@ public final class GatewayHandler implements StageHandler.RawObserver, StageHand
         rejectLogOn(clientSession, account, "invalid credentials or unknown account");
         return;
       }
+      String canonicalAccount = resolveCanonicalLogin(this.ctx.database(), accountId, account);
       String remoteIp = extractRemoteIp(clientSession);
       var activeBan =
-          org.jfzr.fairplay.FairPlayBanStore.activeBan(this.ctx.database(), account, 0L, remoteIp);
+          org.jfzr.fairplay.FairPlayBanStore.activeBan(
+              this.ctx.database(), canonicalAccount, 0L, remoteIp);
       if (activeBan != null) {
         log.warn(
             "[FairPlay] rejected suspended login account={} ip={} banId={} reason={}",
-            account,
+            canonicalAccount,
             remoteIp,
             activeBan.get("id"),
             activeBan.get("reason"));
@@ -154,13 +156,16 @@ public final class GatewayHandler implements StageHandler.RawObserver, StageHand
         closeChannelQuietly(clientSession);
         return;
       }
-      clientSession.account(account);
+      clientSession.account(canonicalAccount);
       clientSession.accountId(accountId);
-      log.info("[Gateway] ★ LogOn: account='{}' accountId={} credential=redacted", account, accountId);
+      log.info(
+          "[Gateway] ★ LogOn: account='{}' accountId={} credential=redacted",
+          canonicalAccount,
+          accountId);
       this.ctx.observeReturneeLogin(clientSession);
       if (this.ctx.config().loginBatchReplayEnabled()) {
         this.replayLoginBatch(clientSession);
-        publishLoginMembership(clientSession, account);
+        publishLoginMembership(clientSession, canonicalAccount);
       } else {
         log.info("[Gateway] 响应模式（loginbatch.replay.enabled=false）—— 不回放登录批，等待客户端自主推进");
       }
@@ -296,6 +301,31 @@ public final class GatewayHandler implements StageHandler.RawObserver, StageHand
       return isa.getAddress().getHostAddress();
     }
     return "";
+  }
+
+  static String resolveCanonicalLogin(Database database, long accountId, String fallback) {
+    if (database == null || accountId <= 0L) {
+      return fallback;
+    }
+    try (Connection connection = database.open();
+        PreparedStatement select =
+            connection.prepareStatement("SELECT login FROM account WHERE id = ? LIMIT 1")) {
+      select.setLong(1, accountId);
+      try (ResultSet rows = select.executeQuery()) {
+        if (rows.next()) {
+          String login = rows.getString(1);
+          if (login != null && !login.isBlank()) {
+            return login;
+          }
+        }
+      }
+    } catch (SQLException failure) {
+      log.warn(
+          "[Gateway] canonical login lookup failed accountId={}: {}",
+          accountId,
+          failure.getMessage());
+    }
+    return fallback;
   }
 
   public static long lookupExistingAccountId(Database database, String account) {
