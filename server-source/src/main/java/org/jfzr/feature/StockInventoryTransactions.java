@@ -265,6 +265,10 @@ final class StockInventoryTransactions {
         && unitPrice > P12StockSaveBridge.JEWEL_UPGRADE_GOLD_COST) {
       throw new BusinessRejectionException("Synthetic jewel sell arbitrage blocked");
     }
+    var minUnitBuy = P12ContentCatalogDao.findMinUnitBuyGoldInConnection(connection, itemId);
+    if (minUnitBuy.isPresent() && unitPrice > minUnitBuy.getAsLong()) {
+      throw new BusinessRejectionException("Sell price exceeds shop buy price: " + itemId);
+    }
     return unitPrice;
   }
 
