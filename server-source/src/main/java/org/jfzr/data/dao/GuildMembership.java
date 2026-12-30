@@ -241,7 +241,7 @@ final class GuildMembership {
       debitCreation(connection, role, funds.gold(), cost);
       GuildDao.Guild guild = insertGuild(connection, role, name, cleanPromotion);
       insertMember(connection, role, guild, "MASTER");
-      if (owner.db.solo().enabled() && UnifiedGameLedgerRepository.enabled() && cost > 0) {
+      if (UnifiedGameLedgerRepository.enabled() && cost > 0) {
         GuildGoldJournal.record(connection, role, guild.oid(), funds.gold(), cost);
       }
       return new GuildDao.Change(0, guild, role, true);
