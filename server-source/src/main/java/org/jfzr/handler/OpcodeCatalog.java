@@ -72,6 +72,8 @@ final class OpcodeCatalog {
   static final int OP_GATEWAY_SELECTION_D102 = 0xD102;
   static final int OP_GATEWAY_SELECTION_F707 = 0xF707;
   static final int OP_GATEWAY_COMMAND = 0x97DB;
+  static final int OP_LOGOFF = 0x7B9C;
+  static final int F_LOGOFF = 0xD925;
   static final int OP_QUEST_ABANDON = 0x008D;
   static final int OP_QUEST_COMPLETE = 0x0138;
   static final int OP_QUEST_NPC = 0xBB91;
@@ -147,6 +149,7 @@ final class OpcodeCatalog {
           OP_AUTH_SECOND_PWD,
           OP_DELETE_SECOND_PWD,
           OP_GATEWAY_COMMAND,
+          OP_LOGOFF,
           OP_CASH_PRODUCT_LIST,
           0x80EA -> true;
       default -> false;
@@ -167,7 +170,8 @@ final class OpcodeCatalog {
           OP_GATEWAY_SELECTION_F707,
           OP_SWITCH_CHANNEL,
           OP_LIST_PLAYERS,
-          OP_GATEWAY_COMMAND -> true;
+          OP_GATEWAY_COMMAND,
+          OP_LOGOFF -> true;
       default -> false;
     };
   }

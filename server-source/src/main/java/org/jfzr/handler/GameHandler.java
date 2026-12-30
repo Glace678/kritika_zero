@@ -112,6 +112,9 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
     this.partyService = new org.jfzr.party.PartyRuntimeService(inputCtx);
     org.jfzr.economy.ChatSync.setPartyResolver(this.partyService::memberIdsOf);
     org.jfzr.fairplay.FairPlayBanStore.bindSessions(inputCtx.database(), inputCtx.sessions());
+    org.jfzr.fairplay.FairPlayReportBridge.bindCaptchaIssuer(
+        inputCtx.database(),
+        session -> org.jfzr.feature.P12EventSessionService.issueCaptchaChallenge(inputCtx, session));
   }
 
   @Override
