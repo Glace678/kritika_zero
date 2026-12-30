@@ -291,6 +291,7 @@ public final class AdminControlPlaneRegression {
           verifyFailClosedConfig(db, sessions);
           verifyNonLoopbackChildProcess();
           verifySlowPostAndUnauthIpLimits(db, sessions);
+          verifyLoginAuditFailureDoesNotLeakCookieOrSession(sessions);
         }
         try (var currentConnection = db.open()) {
           check(
@@ -890,6 +891,42 @@ public final class AdminControlPlaneRegression {
       check(refreshedRows.contains(probeName), "backups cache refreshes after 5s TTL");
     } finally {
       Files.deleteIfExists(probeFile);
+    }
+  }
+
+  private static void verifyLoginAuditFailureDoesNotLeakCookieOrSession(SessionManager sessions)
+      throws Exception {
+    var secrets = new HashMap<String, char[]>();
+    secrets.put("admin", TEST_PASSWORD.toCharArray());
+    Path dir = Files.createTempDirectory("p9-login-audit-fail-");
+    URI savedBase = base;
+    try (var writeDb = new Database(dir.resolve("write-fixture.db").toString());
+        var plane = new AdminControlPlane(writeDb, sessions, 0, secrets, true)) {
+      base = URI.create("http://127.0.0.1:" + plane.port());
+      Map<String, Object> active = activeSessions(plane);
+
+      var baseline = login("admin", "SUPER_ADMIN");
+      get("/api/session", baseline, 200);
+      int beforeActiveCount = active.size();
+      check(beforeActiveCount == 1, "baseline write-mode login creates 1 active session");
+
+      Field engineField = AdminControlPlane.class.getDeclaredField("engine");
+      engineField.setAccessible(true);
+      SqliteWriteBatchEngine engine = (SqliteWriteBatchEngine) engineField.get(plane);
+      engine.close();
+
+      var failedLogin = post("/api/login", null, "user=admin&password=" + TEST_PASSWORD, 500);
+      check(
+          failedLogin.headers().allValues("Set-Cookie").isEmpty(),
+          "failed login audit must not emit Set-Cookie header");
+      check(
+          active.size() == beforeActiveCount,
+          "failed login audit must revoke newly issued session, expected "
+              + beforeActiveCount
+              + " got "
+              + active.size());
+    } finally {
+      base = savedBase;
     }
   }
 }

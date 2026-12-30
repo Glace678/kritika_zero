@@ -521,8 +521,13 @@ public final class AdminControlPlane implements AutoCloseable {
       recordDenial(addr, rawUser, AdminAuth.Role.VIEWER, "login", ex.status);
       throw ex;
     }
+    try {
+      data.record(id.profile().user(), id.profile().role(), "login");
+    } catch (Exception ex) {
+      auth.logout(id.token());
+      throw ex;
+    }
     httpExchange.getResponseHeaders().set("Set-Cookie", sessionCookie(id.token(), 1800));
-    data.record(id.profile().user(), id.profile().role(), "login");
     profile(httpExchange, id.profile());
   }
 
