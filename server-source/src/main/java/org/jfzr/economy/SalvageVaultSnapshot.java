@@ -268,6 +268,20 @@ final class SalvageVaultSnapshot {
         """, ticket, instance, owner);
   }
 
+  static void purgeSnapshottedAttributes(Connection connection, long owner, long instance)
+      throws SQLException {
+    if (TradeModels.tableExists(connection, "character_item_enchants")) {
+      EconomyTransaction.change(connection,
+          "DELETE FROM character_item_enchants WHERE inventory_id=? AND character_id=?",
+          instance, owner);
+    }
+    if (TradeModels.tableExists(connection, "p12_item_jewel_sockets")) {
+      EconomyTransaction.change(connection,
+          "DELETE FROM p12_item_jewel_sockets WHERE item_row_id=? AND character_id=?",
+          instance, owner);
+    }
+  }
+
   static Ticket stored(Connection connection, long owner, long ticket) throws SQLException {
     String sql = "SELECT uid,fee,id,slot_index,tab,item_row_id,item_id,option_choice,native_bytes "
         + "FROM p14_salvage_recovery WHERE ticket=? AND character_id=?";
