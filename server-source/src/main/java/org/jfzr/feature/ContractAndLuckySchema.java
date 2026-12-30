@@ -28,6 +28,27 @@ final class ContractAndLuckySchema {
           + "affix_seed INTEGER NOT NULL DEFAULT 0,"
           + "event_active INTEGER NOT NULL DEFAULT 1 CHECK(event_active IN (0, 1)),"
           + "updated_at INTEGER NOT NULL)");
+      st.execute("CREATE TABLE IF NOT EXISTS e2_lucky_affix_state (character_id INTEGER PRIMARY KEY,"
+          + "round_id INTEGER NOT NULL DEFAULT 0, is_fixed INTEGER NOT NULL DEFAULT 0,"
+          + "affix_seed INTEGER NOT NULL DEFAULT 0, reroll_count INTEGER NOT NULL DEFAULT 0,"
+          + "reward_reroll_count INTEGER NOT NULL DEFAULT 0,"
+          + "receive_both_jackpot INTEGER NOT NULL DEFAULT 0,"
+          + "receive_stage_jackpot INTEGER NOT NULL DEFAULT 0,"
+          + "receive_level_jackpot INTEGER NOT NULL DEFAULT 0,"
+          + "expired_round_id INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL)");
+      st.execute("CREATE TABLE IF NOT EXISTS e2_lucky_reward_ledger ("
+          + "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL,"
+          + "round_id INTEGER NOT NULL, opcode INTEGER NOT NULL, drawn_number INTEGER NOT NULL,"
+          + "item_id TEXT NOT NULL, quantity INTEGER NOT NULL, grant_mode TEXT NOT NULL,"
+          + "created_at INTEGER NOT NULL)");
+      st.execute("CREATE TABLE IF NOT EXISTS p12_lucky_numbers ("
+          + "ticket_id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL,"
+          + "round_id INTEGER NOT NULL, numbers_csv TEXT NOT NULL,"
+          + "status TEXT NOT NULL, updated_at INTEGER NOT NULL)");
+      st.execute("CREATE TABLE IF NOT EXISTS p12_progression_state ("
+          + "character_id INTEGER NOT NULL, state_key TEXT NOT NULL,"
+          + "state_value TEXT NOT NULL DEFAULT '', level_value INTEGER NOT NULL DEFAULT 0,"
+          + "updated_at INTEGER NOT NULL, PRIMARY KEY (character_id, state_key))");
       st.execute("CREATE TABLE IF NOT EXISTS e2_deadly_skill_state (character_id INTEGER PRIMARY KEY,"
           + "gauge_point INTEGER NOT NULL DEFAULT 0, max_point INTEGER NOT NULL DEFAULT 100,"
           + "mode_active INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL)");

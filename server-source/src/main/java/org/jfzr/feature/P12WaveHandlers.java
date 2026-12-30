@@ -65,7 +65,7 @@ public final class P12WaveHandlers {
     LinkedHashMap<String, Object> overrides = new LinkedHashMap<>();
     int characterId = Math.max(0, clientSession.characterId());
     populateCommonIdentity(overrides, clientSession);
-    if (routeContractAndLucky(stateDao, characterId, packet, overrides)) {
+    if (routeContractAndLucky(stateDao, characterId, clientSession, packet, overrides)) {
       return overrides;
     }
     switch (routeSchema.wave()) {
@@ -97,6 +97,7 @@ public final class P12WaveHandlers {
   private static boolean routeContractAndLucky(
       P12WaveStateDao stateDao,
       int characterId,
+      Session clientSession,
       Packet packet,
       Map<String, Object> overrides) {
     int opcode = packet.opcode();
@@ -104,28 +105,26 @@ public final class P12WaveHandlers {
         || opcode == ContractAndLuckyService.OP_DEADLY_MODE_CHANGE
         || opcode == ContractAndLuckyService.OP_SERVANT_RIDE
         || opcode == ContractAndLuckyService.OP_SERVANT_RIDE_VEHICLE
-        || opcode == ContractAndLuckyService.OP_DEADLY_FULL_GAUGE
-        || opcode == ContractAndLuckyService.OP_LUCKY_CHANGE_NUMBER
-        || opcode == ContractAndLuckyService.OP_LUCKY_DRAW
-        || opcode == ContractAndLuckyService.OP_LUCKY_DRAW_LANTERN
-        || opcode == ContractAndLuckyService.OP_LUCKY_EVENT_EXPIRED
-        || opcode == ContractAndLuckyService.OP_LUCKY_RANK_INFO
-        || opcode == ContractAndLuckyService.OP_LUCKY_FIX_AFFIX
-        || opcode == ContractAndLuckyService.OP_LUCKY_LANTERN_RANK
-        || opcode == ContractAndLuckyService.OP_LUCKY_REROLL_AFFIX
-        || opcode == ContractAndLuckyService.OP_SPECIAL_ACTIVATE
-        || opcode == ContractAndLuckyService.OP_SPECIAL_INACTIVATE
-        || opcode == ContractAndLuckyService.OP_SPECIAL_START) {
+        || opcode == ContractAndLuckyService.OP_DEADLY_FULL_GAUGE) {
       return false;
     }
     if (characterId <= 0 || stateDao == null) {
       overrides.put("Result", 1);
       return true;
     }
+    Packet dispatchPacket = packet;
+    if (P12EconomyService.isLuckyWriteOpcode(opcode)) {
+      byte[] stripped = P12EconomyService.verifyLuckyWriteEnvelope(clientSession, opcode, packet);
+      if (stripped == null) {
+        overrides.put("Result", 1);
+        return true;
+      }
+      dispatchPacket = new Packet(opcode, stripped);
+    }
     try {
       var res =
           ContractAndLuckyService.handlePacket(
-              stateDao.database(), characterId, packet, System.currentTimeMillis() / 1000L);
+              stateDao.database(), characterId, dispatchPacket, System.currentTimeMillis() / 1000L);
       overrides.put("Result", res.accepted() ? 0 : 1);
       overrides.putAll(res.fields());
       return true;
