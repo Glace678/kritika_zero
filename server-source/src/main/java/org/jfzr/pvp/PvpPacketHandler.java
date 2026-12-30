@@ -5,11 +5,14 @@
 package org.jfzr.pvp;
 
 import java.sql.PreparedStatement;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
+import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.session.Session;
 
@@ -25,6 +28,9 @@ final class PvpPacketHandler {
     int op = packet.opcode();
     String name = session != null && session.account() != null ? session.account() : "";
     if (handleRoomOps(dao, characterId, name, op, packet, overrides)) {
+      return;
+    }
+    if (handleWatchAndEntryOps(dao, characterId, name, op, packet, overrides)) {
       return;
     }
     if (handleMatchOps(dao, characterId, name, op, overrides)) {
@@ -157,13 +163,23 @@ final class PvpPacketHandler {
       P12WaveStateDao dao, int characterId, String name, int op, Packet packet,
       Map<String, Object> overrides) {
     if (op == PvpMatchService.OP_JOIN_SIEGE_ENTRY || op == PvpMatchService.OP_JOIN_SIEGE) {
-      upsertSiegeEntry(dao, 0, 0, characterId, name, "JOINED");
-      overrides.put("Result", 0);
+      handleJoinSiege(dao, characterId, name, op, packet, overrides);
       return;
     }
-    if (op == PvpMatchService.OP_LEAVE_SIEGE_ENTRY || op == PvpMatchService.OP_KICK_SIEGE_ENTRY) {
-      upsertSiegeEntry(dao, 0, 0, characterId, name, "LEFT");
-      overrides.put("Result", 0);
+    if (op == PvpMatchService.OP_KICK_SIEGE_ENTRY) {
+      handleKickSiege(dao, characterId, packet, overrides);
+      return;
+    }
+    if (op == PvpMatchService.OP_LEAVE_SIEGE_ENTRY) {
+      handleLeaveSiege(dao, characterId, packet, overrides);
+      return;
+    }
+    if (op == PvpMatchService.OP_SIEGE_RESULT) {
+      handleSiegeBattleResult(dao, packet, overrides);
+      return;
+    }
+    if (op == PvpMatchService.OP_REFRESH_SIEGE) {
+      handleRefreshSiege(dao, characterId, packet, overrides);
       return;
     }
     if (op == PvpMatchService.OP_JOIN_CHANNEL || op == PvpMatchService.OP_REQ_JOIN_CHANNEL
@@ -181,6 +197,200 @@ final class PvpPacketHandler {
       return;
     }
     overrides.put("Result", 0);
+  }
+
+  private static boolean handleWatchAndEntryOps(
+      P12WaveStateDao dao, int characterId, String name, int op, Packet packet,
+      Map<String, Object> overrides) {
+    if (op == PvpMatchService.OP_WATCH_ROOM_INFO) {
+      handleWatchRoomInfo(dao, characterId, packet, overrides);
+      return true;
+    }
+    if (op == PvpMatchService.OP_ENTRY_SHOW) {
+      boolean member = PvpMatchViews.hasActiveRoomMembership(dao, characterId);
+      overrides.put("Result", member ? 0 : 1);
+      return true;
+    }
+    if (op == PvpMatchService.OP_ENTRY_SELECT) {
+      handleEntrySelect(dao, characterId, name, packet, overrides);
+      return true;
+    }
+    if (op == PvpMatchService.OP_ENTRY_TIMEOUT) {
+      boolean ok = dao.runAtomic(true, conn -> {
+        PvpMatchService.ensureSchema(conn);
+        return PvpMatchStore.fillEntryOrderTimeout(conn, characterId);
+      });
+      overrides.put("Result", ok ? 0 : 1);
+      return true;
+    }
+    return false;
+  }
+
+  private static void handleJoinSiege(
+      P12WaveStateDao dao, int characterId, String name, int op, Packet packet,
+      Map<String, Object> overrides) {
+    long[] parsed = parseSiegeJoinArgs(packet.body());
+    int zoneIndex = (int) parsed[0];
+    long guildId = parsed[1];
+    boolean isWatch = parsed[2] != 0L;
+    PvpMatchStore.SiegeJoinOutcome outcome = dao.runAtomic(true, conn -> {
+      PvpMatchService.ensureSchema(conn);
+      return PvpMatchStore.joinSiegeEntry(
+          conn, zoneIndex, guildId, characterId, name, isWatch, System.currentTimeMillis());
+    });
+    overrides.put("Result", outcome.ok() ? 0 : 1);
+    if (op == PvpMatchService.OP_JOIN_SIEGE_ENTRY) {
+      overrides.put("RoomNumber", outcome.roomSerial());
+      overrides.put("IsWatch", isWatch ? 1 : 0);
+    } else {
+      overrides.put("Step", outcome.step());
+      overrides.put("ElapsedSecondsInCurrentStep", outcome.elapsedSeconds());
+    }
+  }
+
+  private static void handleKickSiege(
+      P12WaveStateDao dao, int characterId, Packet packet, Map<String, Object> overrides) {
+    byte[] body = packet.body();
+    int zoneIndex = -1;
+    long oidGuild = 0L;
+    String targetPlayerId = "";
+    if (body != null && body.length >= 12) {
+      PacketReader reader = new PacketReader(body);
+      zoneIndex = (int) reader.u32();
+      oidGuild = reader.u64();
+      targetPlayerId = tryReadWideString(body, 12);
+    }
+    int finalZone = zoneIndex;
+    long finalGuild = oidGuild;
+    String finalTarget = targetPlayerId;
+    PvpMatchStore.SiegeKickOutcome outcome = dao.runAtomic(true, conn -> {
+      PvpMatchService.ensureSchema(conn);
+      return PvpMatchStore.kickSiegeEntry(
+          conn, finalZone, finalGuild, characterId, finalTarget, System.currentTimeMillis());
+    });
+    overrides.put("Result", outcome.ok() ? 0 : 1);
+    overrides.put("OidGuild", outcome.guildId());
+    overrides.put("PlayerId", outcome.playerId());
+  }
+
+  private static void handleLeaveSiege(
+      P12WaveStateDao dao, int characterId, Packet packet, Map<String, Object> overrides) {
+    int zoneIndex = packet.bodyLength() >= 4 ? (int) new PacketReader(packet.body()).u32() : -1;
+    boolean ok = dao.runAtomic(true, conn -> {
+      PvpMatchService.ensureSchema(conn);
+      return PvpMatchStore.leaveSiegeEntry(conn, zoneIndex, characterId, System.currentTimeMillis());
+    });
+    overrides.put("Result", ok ? 0 : 1);
+  }
+
+  private static void handleSiegeBattleResult(
+      P12WaveStateDao dao, Packet packet, Map<String, Object> overrides) {
+    int zoneIndex = packet.bodyLength() >= 4 ? (int) new PacketReader(packet.body()).u32() : -1;
+    List<PvpMatchViews.SiegeResultRow> rows = PvpMatchViews.siegeBattleResults(dao, zoneIndex);
+    List<Map.Entry<byte[], byte[]>> entries = new ArrayList<>(rows.size());
+    for (PvpMatchViews.SiegeResultRow row : rows) {
+      byte[] key = new PacketWriter().u32(row.zoneIndex()).u64(row.guildId()).toByteArray();
+      byte[] val = new PacketWriter()
+          .u32(row.score())
+          .u8(row.winner() ? 1 : 0)
+          .bytes(RoleListBuilder.wstr(row.state()))
+          .toByteArray();
+      entries.add(Map.entry(key, val));
+    }
+    overrides.put("Result", ContainerPayload.mapOf(entries));
+  }
+
+  private static void handleRefreshSiege(
+      P12WaveStateDao dao, int characterId, Packet packet, Map<String, Object> overrides) {
+    byte[] body = packet.body();
+    int zoneIndex = -1;
+    long guildId = 0L;
+    int scoreDelta = 0;
+    int stepOverride = 0;
+    if (body != null && body.length >= 4) {
+      PacketReader reader = new PacketReader(body);
+      zoneIndex = (int) reader.u32();
+      if (reader.remaining() >= 8) {
+        guildId = reader.u64();
+      }
+      if (reader.remaining() >= 4) {
+        scoreDelta = (int) reader.u32();
+      }
+      if (reader.remaining() >= 4) {
+        stepOverride = (int) reader.u32();
+      }
+    }
+    int finalZone = zoneIndex;
+    long finalGuild = guildId;
+    int finalDelta = scoreDelta;
+    int finalStep = stepOverride;
+    boolean ok = dao.runAtomic(true, conn -> {
+      PvpMatchService.ensureSchema(conn);
+      return PvpMatchStore.refreshSiegeState(
+          conn, finalZone, finalGuild, finalDelta, finalStep, characterId, System.currentTimeMillis());
+    });
+    overrides.put("Result", ok ? 0 : 1);
+  }
+
+  private static void handleWatchRoomInfo(
+      P12WaveStateDao dao, int characterId, Packet packet, Map<String, Object> overrides) {
+    int requestedRoom = packet.bodyLength() >= 4 ? (int) new PacketReader(packet.body()).u32() : 0;
+    PvpMatchViews.WatchRoomSnapshot snap =
+        PvpMatchViews.watchRoomInfo(dao, characterId, requestedRoom);
+    if (!snap.ok()) {
+      overrides.put("Result", 1);
+      overrides.put("RoomNumber", 0L);
+      overrides.put("RedTeamActivePlayerId", "");
+      overrides.put("BlueTeamActivePlayerId", "");
+      overrides.put("RedTeamScore", 0L);
+      overrides.put("BlueTeamScore", 0L);
+      overrides.put("SectorTime", 0L);
+      overrides.put("PvpNpcHpInfos", ContainerPayload.arrayOf(List.of(), 0));
+      return;
+    }
+    overrides.put("Result", 0);
+    overrides.put("RoomNumber", (long) snap.roomSerial());
+    overrides.put("RedTeamActivePlayerId", snap.redActivePlayer());
+    overrides.put("BlueTeamActivePlayerId", snap.blueActivePlayer());
+    overrides.put("RedTeamScore", (long) snap.redScore());
+    overrides.put("BlueTeamScore", (long) snap.blueScore());
+    overrides.put("SectorTime", snap.sectorTime());
+    overrides.put("PvpNpcHpInfos", ContainerPayload.arrayOf(List.of(), 0));
+  }
+
+  private static void handleEntrySelect(
+      P12WaveStateDao dao, int characterId, String name, Packet packet,
+      Map<String, Object> overrides) {
+    int entryNumber = packet.bodyLength() >= 4 ? (int) new PacketReader(packet.body()).u32() : 0;
+    PvpMatchStore.EntrySelectOutcome outcome = dao.runAtomic(true, conn -> {
+      PvpMatchService.ensureSchema(conn);
+      return PvpMatchStore.selectEntryOrder(conn, characterId, entryNumber);
+    });
+    String playerId = outcome.playerId().isEmpty() ? name : outcome.playerId();
+    overrides.put("PlayerId", playerId);
+    overrides.put("EntryNumber", (long) outcome.entryNumber());
+    overrides.put("Team", outcome.team());
+    overrides.put("Result", outcome.ok() ? 0 : 1);
+  }
+
+  private static long[] parseSiegeJoinArgs(byte[] body) {
+    if (body == null || body.length < 8) {
+      return new long[] {-1L, 0L, 0L};
+    }
+    PacketReader reader = new PacketReader(body);
+    int zoneIndex = (int) reader.u32();
+    if (body.length >= 16) {
+      long guildId = reader.u64();
+      long isWatch = reader.u32() != 0L ? 1L : 0L;
+      return new long[] {zoneIndex, guildId, isWatch};
+    }
+    if (body.length >= 13) {
+      long guildId = reader.u64();
+      long isWatch = reader.u8() != 0 ? 1L : 0L;
+      return new long[] {zoneIndex, guildId, isWatch};
+    }
+    long guildId = body.length >= 12 ? reader.u64() : reader.u32();
+    return new long[] {zoneIndex, guildId, 0L};
   }
 
   private static boolean kickFromActiveRoom(P12WaveStateDao dao, int actorId, String targetName) {
@@ -315,25 +525,6 @@ final class PvpPacketHandler {
         ps.setString(3, name == null ? "" : name);
         ps.setString(4, state);
         ps.setLong(5, System.currentTimeMillis());
-        ps.executeUpdate();
-      }
-      return null;
-    });
-  }
-
-  private static void upsertSiegeEntry(
-      P12WaveStateDao dao, int zoneIndex, int guildId, int characterId, String name, String state) {
-    dao.runAtomic(true, conn -> {
-      PvpMatchService.ensureSchema(conn);
-      String sql = "INSERT INTO pvp_guild_siege_entry(zone_index,guild_id,character_id,player_name,state,updated_at) "
-          + "VALUES(?,?,?,?,?,?) ON CONFLICT(zone_index,character_id) DO UPDATE SET state=excluded.state,updated_at=excluded.updated_at";
-      try (PreparedStatement ps = conn.prepareStatement(sql)) {
-        ps.setInt(1, zoneIndex);
-        ps.setInt(2, guildId);
-        ps.setInt(3, characterId);
-        ps.setString(4, name == null ? "" : name);
-        ps.setString(5, state);
-        ps.setLong(6, System.currentTimeMillis());
         ps.executeUpdate();
       }
       return null;

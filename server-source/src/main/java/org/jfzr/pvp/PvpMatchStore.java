@@ -38,6 +38,7 @@ final class PvpMatchStore {
         + "player_name TEXT NOT NULL, team INTEGER NOT NULL, slot_index INTEGER NOT NULL, "
         + "is_ready INTEGER NOT NULL DEFAULT 0, score INTEGER NOT NULL DEFAULT 0, "
         + "kills INTEGER NOT NULL DEFAULT 0, deaths INTEGER NOT NULL DEFAULT 0, "
+        + "entry_order INTEGER NOT NULL DEFAULT 0, "
         + "PRIMARY KEY (room_serial, character_id))",
     "CREATE TABLE IF NOT EXISTS pvp_match_history ("
         + "match_id INTEGER PRIMARY KEY AUTOINCREMENT, room_serial INTEGER NOT NULL, "
@@ -54,8 +55,19 @@ final class PvpMatchStore {
         + "updated_at INTEGER NOT NULL, PRIMARY KEY (season_id, character_id))",
     "CREATE TABLE IF NOT EXISTS pvp_guild_siege_entry ("
         + "zone_index INTEGER NOT NULL, guild_id INTEGER NOT NULL, character_id INTEGER NOT NULL, "
-        + "player_name TEXT NOT NULL, state TEXT NOT NULL, updated_at INTEGER NOT NULL, "
-        + "PRIMARY KEY (zone_index, character_id))",
+        + "player_name TEXT NOT NULL, state TEXT NOT NULL, "
+        + "room_serial INTEGER NOT NULL DEFAULT 0, is_watch INTEGER NOT NULL DEFAULT 0, "
+        + "updated_at INTEGER NOT NULL, PRIMARY KEY (zone_index, character_id))",
+    "CREATE TABLE IF NOT EXISTS pvp_guild_siege_result ("
+        + "zone_index INTEGER NOT NULL, guild_id INTEGER NOT NULL, "
+        + "score INTEGER NOT NULL DEFAULT 0, is_winner INTEGER NOT NULL DEFAULT 0, "
+        + "state TEXT NOT NULL DEFAULT 'ACTIVE', step INTEGER NOT NULL DEFAULT 1, "
+        + "step_started_at INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL, "
+        + "PRIMARY KEY (zone_index, guild_id))",
+    "CREATE TABLE IF NOT EXISTS pvp_room_watcher ("
+        + "room_serial INTEGER NOT NULL, character_id INTEGER NOT NULL, "
+        + "player_name TEXT NOT NULL, joined_at INTEGER NOT NULL, "
+        + "PRIMARY KEY (room_serial, character_id))",
     "CREATE TABLE IF NOT EXISTS pvp_season_state ("
         + "season_id INTEGER PRIMARY KEY, is_ended INTEGER NOT NULL DEFAULT 0, "
         + "ended_at INTEGER NOT NULL DEFAULT 0)",
@@ -708,6 +720,491 @@ final class PvpMatchStore {
       }
       try (ResultSet rs = ps.executeQuery()) {
         return rs.next() ? new QueuedOpponent(rs.getInt(1), rs.getString(2)) : null;
+      }
+    }
+  }
+
+  record SiegeJoinOutcome(boolean ok, int roomSerial, int step, float elapsedSeconds) {}
+  record SiegeKickOutcome(boolean ok, long guildId, String playerId) {}
+  record EntrySelectOutcome(boolean ok, String playerId, int entryNumber, int team) {}
+  private record SiegeEntryRow(int zoneIndex, long guildId, int characterId, String playerName,
+      String state, int roomSerial) {}
+  private record MemberOrderRow(int characterId, int team, int slotIndex, int entryOrder) {}
+
+  static void ensureLegacyColumns(Connection conn) throws SQLException {
+    ensureColumn(conn, "pvp_room_member", "entry_order", "INTEGER NOT NULL DEFAULT 0");
+    ensureColumn(conn, "pvp_guild_siege_entry", "room_serial", "INTEGER NOT NULL DEFAULT 0");
+    ensureColumn(conn, "pvp_guild_siege_entry", "is_watch", "INTEGER NOT NULL DEFAULT 0");
+  }
+
+  static boolean hasColumn(Connection conn, String table, String column) throws SQLException {
+    if (!PvpMatchService.hasTable(conn, table)) {
+      return false;
+    }
+    try (Statement stmt = conn.createStatement();
+        ResultSet rs = stmt.executeQuery("PRAGMA table_info(" + table + ")")) {
+      while (rs.next()) {
+        if (column.equalsIgnoreCase(rs.getString("name"))) {
+          return true;
+        }
+      }
+      return false;
+    }
+  }
+
+  private static void ensureColumn(Connection conn, String table, String column, String definition)
+      throws SQLException {
+    if (!hasColumn(conn, table, column)) {
+      try (Statement stmt = conn.createStatement()) {
+        stmt.execute("ALTER TABLE " + table + " ADD COLUMN " + column + " " + definition);
+      }
+    }
+  }
+
+  static SiegeJoinOutcome joinSiegeEntry(
+      Connection conn, int zoneIndex, long guildId, int characterId, String playerName,
+      boolean isWatch, long now) throws SQLException {
+    if (zoneIndex < 0 || guildId <= 0L || characterId <= 0) {
+      return new SiegeJoinOutcome(false, 0, 0, 0.0f);
+    }
+    int roomSerial = findOrCreateSiegeRoom(conn, zoneIndex, characterId, now);
+    if (roomSerial <= 0) {
+      return new SiegeJoinOutcome(false, 0, 0, 0.0f);
+    }
+    String safeName = playerName == null ? "" : playerName;
+    if (isWatch) {
+      upsertWatcher(conn, roomSerial, characterId, safeName, now);
+    } else if (!joinSiegeRoomMember(conn, roomSerial, zoneIndex, guildId, characterId, safeName)) {
+      return new SiegeJoinOutcome(false, 0, 0, 0.0f);
+    }
+    upsertSiegeEntryRow(conn, zoneIndex, guildId, characterId, safeName, "JOINED",
+        roomSerial, isWatch ? 1 : 0, now);
+    ensureSiegeResultRow(conn, zoneIndex, guildId, now);
+    long[] stepInfo = loadSiegeStep(conn, zoneIndex, guildId);
+    float elapsed = stepInfo[1] > 0L ? Math.max(0.0f, (now - stepInfo[1]) / 1000.0f) : 0.0f;
+    return new SiegeJoinOutcome(true, roomSerial, (int) stepInfo[0], elapsed);
+  }
+
+  private static int findOrCreateSiegeRoom(
+      Connection conn, int zoneIndex, int hostId, long now) throws SQLException {
+    String battleType = "SIEGE_Z" + zoneIndex;
+    String findSql = "SELECT room_serial FROM pvp_room WHERE mode='GUILD_SIEGE' AND battle_type=? "
+        + "AND state NOT IN ('SETTLED','DISBANDED') ORDER BY room_serial DESC LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(findSql)) {
+      ps.setString(1, battleType);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (rs.next()) {
+          return rs.getInt(1);
+        }
+      }
+    }
+    return insertRoom(conn, "GuildSiege-" + zoneIndex, hostId, "GUILD_SIEGE",
+        battleType, "SiegeZone" + zoneIndex, 8, 3, false, false, now);
+  }
+
+  private static boolean joinSiegeRoomMember(
+      Connection conn, int roomSerial, int zoneIndex, long guildId,
+      int characterId, String playerName) throws SQLException {
+    int team = resolveSiegeTeam(conn, roomSerial, zoneIndex, guildId);
+    return joinRoom(conn, roomSerial, characterId, playerName, team);
+  }
+
+  private static int resolveSiegeTeam(
+      Connection conn, int roomSerial, int zoneIndex, long guildId) throws SQLException {
+    String sameGuildSql = "SELECT m.team FROM pvp_room_member m "
+        + "JOIN pvp_guild_siege_entry e ON e.character_id=m.character_id "
+        + "WHERE m.room_serial=? AND e.zone_index=? AND e.guild_id=? AND e.state='JOINED' LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sameGuildSql)) {
+      ps.setInt(1, roomSerial);
+      ps.setInt(2, zoneIndex);
+      ps.setLong(3, guildId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (rs.next()) {
+          return rs.getInt(1) == 2 ? 2 : 1;
+        }
+      }
+    }
+    String countSql = "SELECT COUNT(*) FROM pvp_room_member WHERE room_serial=? AND team=1";
+    try (PreparedStatement ps = conn.prepareStatement(countSql)) {
+      ps.setInt(1, roomSerial);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() && rs.getInt(1) > 0 ? 2 : 1;
+      }
+    }
+  }
+
+  private static void upsertSiegeEntryRow(
+      Connection conn, int zoneIndex, long guildId, int characterId, String name,
+      String state, int roomSerial, int isWatch, long now) throws SQLException {
+    String sql = "INSERT INTO pvp_guild_siege_entry("
+        + "zone_index,guild_id,character_id,player_name,state,room_serial,is_watch,updated_at) "
+        + "VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(zone_index,character_id) DO UPDATE SET "
+        + "guild_id=excluded.guild_id, player_name=excluded.player_name, state=excluded.state, "
+        + "room_serial=excluded.room_serial, is_watch=excluded.is_watch, updated_at=excluded.updated_at";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, zoneIndex);
+      ps.setLong(2, guildId);
+      ps.setInt(3, characterId);
+      ps.setString(4, name);
+      ps.setString(5, state);
+      ps.setInt(6, roomSerial);
+      ps.setInt(7, isWatch);
+      ps.setLong(8, now);
+      ps.executeUpdate();
+    }
+  }
+
+  private static void ensureSiegeResultRow(
+      Connection conn, int zoneIndex, long guildId, long now) throws SQLException {
+    String sql = "INSERT OR IGNORE INTO pvp_guild_siege_result("
+        + "zone_index,guild_id,score,is_winner,state,step,step_started_at,updated_at) "
+        + "VALUES(?,?,0,0,'ACTIVE',1,?,?)";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, zoneIndex);
+      ps.setLong(2, guildId);
+      ps.setLong(3, now);
+      ps.setLong(4, now);
+      ps.executeUpdate();
+    }
+  }
+
+  private static long[] loadSiegeStep(Connection conn, int zoneIndex, long guildId)
+      throws SQLException {
+    String sql = "SELECT step, step_started_at FROM pvp_guild_siege_result "
+        + "WHERE zone_index=? AND guild_id=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, zoneIndex);
+      ps.setLong(2, guildId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? new long[] {rs.getInt(1), rs.getLong(2)} : new long[] {1L, 0L};
+      }
+    }
+  }
+
+  static SiegeKickOutcome kickSiegeEntry(
+      Connection conn, int zoneIndex, long guildId, int actorId, String targetPlayerId, long now)
+      throws SQLException {
+    String safeTarget = targetPlayerId == null ? "" : targetPlayerId.trim();
+    if (zoneIndex < 0 || guildId <= 0L || actorId <= 0 || safeTarget.isEmpty()) {
+      return new SiegeKickOutcome(false, guildId, safeTarget);
+    }
+    if (!isJoinedSiegeMember(conn, zoneIndex, guildId, actorId)) {
+      return new SiegeKickOutcome(false, guildId, safeTarget);
+    }
+    SiegeEntryRow target = findSiegeEntryTarget(conn, zoneIndex, guildId, safeTarget);
+    if (target == null || target.characterId() == actorId || !"JOINED".equals(target.state())) {
+      return new SiegeKickOutcome(false, guildId, safeTarget);
+    }
+    String sql = "UPDATE pvp_guild_siege_entry SET state='KICKED', updated_at=? "
+        + "WHERE zone_index=? AND guild_id=? AND character_id=? AND state='JOINED'";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, now);
+      ps.setInt(2, zoneIndex);
+      ps.setLong(3, guildId);
+      ps.setInt(4, target.characterId());
+      if (ps.executeUpdate() <= 0) {
+        return new SiegeKickOutcome(false, guildId, safeTarget);
+      }
+    }
+    releaseSiegeRoomSeat(conn, target.roomSerial(), target.characterId(), now);
+    String kickedName = target.playerName().isEmpty() ? safeTarget : target.playerName();
+    return new SiegeKickOutcome(true, guildId, kickedName);
+  }
+
+  private static boolean isJoinedSiegeMember(
+      Connection conn, int zoneIndex, long guildId, int characterId) throws SQLException {
+    String sql = "SELECT 1 FROM pvp_guild_siege_entry "
+        + "WHERE zone_index=? AND guild_id=? AND character_id=? AND state='JOINED' LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, zoneIndex);
+      ps.setLong(2, guildId);
+      ps.setInt(3, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
+  }
+
+  private static SiegeEntryRow findSiegeEntryTarget(
+      Connection conn, int zoneIndex, long guildId, String targetPlayerId) throws SQLException {
+    String sql = "SELECT zone_index, guild_id, character_id, player_name, state, room_serial "
+        + "FROM pvp_guild_siege_entry WHERE zone_index=? AND guild_id=? "
+        + "AND (player_name=? OR CAST(character_id AS TEXT)=?) LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, zoneIndex);
+      ps.setLong(2, guildId);
+      ps.setString(3, targetPlayerId);
+      ps.setString(4, targetPlayerId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          return null;
+        }
+        return new SiegeEntryRow(rs.getInt(1), rs.getLong(2), rs.getInt(3),
+            rs.getString(4), rs.getString(5), rs.getInt(6));
+      }
+    }
+  }
+
+  static boolean leaveSiegeEntry(
+      Connection conn, int zoneIndexOrNegative, int characterId, long now) throws SQLException {
+    if (characterId <= 0) {
+      return false;
+    }
+    SiegeEntryRow entry = findActiveSiegeEntry(conn, zoneIndexOrNegative, characterId);
+    if (entry == null) {
+      return false;
+    }
+    String sql = "UPDATE pvp_guild_siege_entry SET state='LEFT', updated_at=? "
+        + "WHERE zone_index=? AND character_id=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, now);
+      ps.setInt(2, entry.zoneIndex());
+      ps.setInt(3, characterId);
+      ps.executeUpdate();
+    }
+    releaseSiegeRoomSeat(conn, entry.roomSerial(), characterId, now);
+    return true;
+  }
+
+  private static SiegeEntryRow findActiveSiegeEntry(
+      Connection conn, int zoneIndexOrNegative, int characterId) throws SQLException {
+    String sql = zoneIndexOrNegative >= 0
+        ? "SELECT zone_index, guild_id, character_id, player_name, state, room_serial "
+            + "FROM pvp_guild_siege_entry WHERE zone_index=? AND character_id=? AND state='JOINED' LIMIT 1"
+        : "SELECT zone_index, guild_id, character_id, player_name, state, room_serial "
+            + "FROM pvp_guild_siege_entry WHERE character_id=? AND state='JOINED' "
+            + "ORDER BY updated_at DESC LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      if (zoneIndexOrNegative >= 0) {
+        ps.setInt(1, zoneIndexOrNegative);
+        ps.setInt(2, characterId);
+      } else {
+        ps.setInt(1, characterId);
+      }
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          return null;
+        }
+        return new SiegeEntryRow(rs.getInt(1), rs.getLong(2), rs.getInt(3),
+            rs.getString(4), rs.getString(5), rs.getInt(6));
+      }
+    }
+  }
+
+  private static void releaseSiegeRoomSeat(
+      Connection conn, int roomSerial, int characterId, long now) throws SQLException {
+    if (roomSerial <= 0) {
+      return;
+    }
+    removeWatcher(conn, roomSerial, characterId);
+    removeRoomMember(conn, roomSerial, characterId);
+    ActiveRoomInfo room = loadActiveRoomInfo(conn, roomSerial);
+    if (room == null || "SETTLED".equals(room.state()) || "DISBANDED".equals(room.state())) {
+      return;
+    }
+    int nextHost = findNextHostInRoom(conn, roomSerial);
+    if (nextHost <= 0) {
+      markRoomSettled(conn, roomSerial, now);
+    } else if (room.hostId() == characterId) {
+      updateRoomHost(conn, roomSerial, nextHost, now);
+    }
+  }
+
+  static void upsertSiegeResult(
+      Connection conn, int zoneIndex, long guildId, int score, boolean winner,
+      String state, int step, long now) throws SQLException {
+    String safeState = state == null || state.isBlank() ? "ACTIVE" : state;
+    int safeStep = Math.max(1, step);
+    String sql = "INSERT INTO pvp_guild_siege_result("
+        + "zone_index,guild_id,score,is_winner,state,step,step_started_at,updated_at) "
+        + "VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(zone_index,guild_id) DO UPDATE SET "
+        + "score=excluded.score, is_winner=excluded.is_winner, state=excluded.state, "
+        + "step=excluded.step, updated_at=excluded.updated_at";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, zoneIndex);
+      ps.setLong(2, guildId);
+      ps.setInt(3, Math.max(0, score));
+      ps.setInt(4, winner ? 1 : 0);
+      ps.setString(5, safeState);
+      ps.setInt(6, safeStep);
+      ps.setLong(7, now);
+      ps.setLong(8, now);
+      ps.executeUpdate();
+    }
+  }
+
+  static boolean refreshSiegeState(
+      Connection conn, int zoneIndexOrNeg, long guildIdOrZero, int scoreDelta,
+      int stepOverride, int characterId, long now) throws SQLException {
+    int zone = zoneIndexOrNeg;
+    long guild = guildIdOrZero;
+    if (zone < 0 || guild <= 0L) {
+      SiegeEntryRow active = findActiveSiegeEntry(conn, zoneIndexOrNeg, characterId);
+      if (active == null) {
+        return false;
+      }
+      zone = active.zoneIndex();
+      guild = active.guildId();
+    }
+    ensureSiegeResultRow(conn, zone, guild, now);
+    int nextStep = stepOverride > 0 ? stepOverride : (int) loadSiegeStep(conn, zone, guild)[0];
+    String sql = "UPDATE pvp_guild_siege_result SET score=MAX(0, score + ?), step=?, updated_at=? "
+        + "WHERE zone_index=? AND guild_id=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, scoreDelta);
+      ps.setInt(2, nextStep);
+      ps.setLong(3, now);
+      ps.setInt(4, zone);
+      ps.setLong(5, guild);
+      return ps.executeUpdate() > 0;
+    }
+  }
+
+  static boolean joinWatchRoom(
+      Connection conn, int roomSerial, int characterId, String playerName, long now)
+      throws SQLException {
+    if (roomSerial <= 0 || characterId <= 0) {
+      return false;
+    }
+    ActiveRoomInfo room = loadActiveRoomInfo(conn, roomSerial);
+    if (room == null || "SETTLED".equals(room.state()) || "DISBANDED".equals(room.state())) {
+      return false;
+    }
+    upsertWatcher(conn, roomSerial, characterId, playerName == null ? "" : playerName, now);
+    return true;
+  }
+
+  private static void upsertWatcher(
+      Connection conn, int roomSerial, int characterId, String playerName, long now)
+      throws SQLException {
+    String sql = "INSERT INTO pvp_room_watcher(room_serial,character_id,player_name,joined_at) "
+        + "VALUES(?,?,?,?) ON CONFLICT(room_serial,character_id) DO UPDATE SET "
+        + "player_name=excluded.player_name, joined_at=excluded.joined_at";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, roomSerial);
+      ps.setInt(2, characterId);
+      ps.setString(3, playerName);
+      ps.setLong(4, now);
+      ps.executeUpdate();
+    }
+  }
+
+  static void removeWatcher(Connection conn, int roomSerial, int characterId) throws SQLException {
+    try (PreparedStatement ps = conn.prepareStatement(
+        "DELETE FROM pvp_room_watcher WHERE room_serial=? AND character_id=?")) {
+      ps.setInt(1, roomSerial);
+      ps.setInt(2, characterId);
+      ps.executeUpdate();
+    }
+  }
+
+  static void removeAllWatchersForCharacter(Connection conn, int characterId) throws SQLException {
+    try (PreparedStatement ps = conn.prepareStatement(
+        "DELETE FROM pvp_room_watcher WHERE character_id=?")) {
+      ps.setInt(1, characterId);
+      ps.executeUpdate();
+    }
+  }
+
+  static EntrySelectOutcome selectEntryOrder(Connection conn, int characterId, int entryNumber)
+      throws SQLException {
+    int roomSerial = findActiveRoom(conn, characterId);
+    if (roomSerial <= 0 || entryNumber <= 0) {
+      return new EntrySelectOutcome(false, "", 0, 0);
+    }
+    String memberSql = "SELECT player_name, team FROM pvp_room_member "
+        + "WHERE room_serial=? AND character_id=?";
+    String playerName;
+    int team;
+    try (PreparedStatement ps = conn.prepareStatement(memberSql)) {
+      ps.setInt(1, roomSerial);
+      ps.setInt(2, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          return new EntrySelectOutcome(false, "", 0, 0);
+        }
+        playerName = rs.getString(1);
+        team = rs.getInt(2);
+      }
+    }
+    if (entryNumber > countTeamMembers(conn, roomSerial, team)
+        || isEntryOrderTaken(conn, roomSerial, team, entryNumber, characterId)) {
+      return new EntrySelectOutcome(false, playerName, entryNumber, team);
+    }
+    try (PreparedStatement ps = conn.prepareStatement(
+        "UPDATE pvp_room_member SET entry_order=? WHERE room_serial=? AND character_id=?")) {
+      ps.setInt(1, entryNumber);
+      ps.setInt(2, roomSerial);
+      ps.setInt(3, characterId);
+      ps.executeUpdate();
+    }
+    return new EntrySelectOutcome(true, playerName, entryNumber, team);
+  }
+
+  private static int countTeamMembers(Connection conn, int roomSerial, int team) throws SQLException {
+    try (PreparedStatement ps = conn.prepareStatement(
+        "SELECT COUNT(*) FROM pvp_room_member WHERE room_serial=? AND team=?")) {
+      ps.setInt(1, roomSerial);
+      ps.setInt(2, team);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
+    }
+  }
+
+  private static boolean isEntryOrderTaken(
+      Connection conn, int roomSerial, int team, int entryOrder, int selfId) throws SQLException {
+    String sql = "SELECT 1 FROM pvp_room_member "
+        + "WHERE room_serial=? AND team=? AND entry_order=? AND character_id<>? LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, roomSerial);
+      ps.setInt(2, team);
+      ps.setInt(3, entryOrder);
+      ps.setInt(4, selfId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
+  }
+
+  static boolean fillEntryOrderTimeout(Connection conn, int characterId) throws SQLException {
+    int roomSerial = findActiveRoom(conn, characterId);
+    if (roomSerial <= 0) {
+      return false;
+    }
+    String sql = "SELECT character_id, team, slot_index, entry_order FROM pvp_room_member "
+        + "WHERE room_serial=? ORDER BY team ASC, slot_index ASC, character_id ASC";
+    List<MemberOrderRow> rows;
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, roomSerial);
+      rows = OrderedResults.read(ps, (rs, idx) ->
+          new MemberOrderRow(rs.getInt(1), rs.getInt(2), rs.getInt(3), rs.getInt(4)));
+    }
+    assignTeamMissingOrders(conn, roomSerial, rows, 1);
+    assignTeamMissingOrders(conn, roomSerial, rows, 2);
+    return true;
+  }
+
+  private static void assignTeamMissingOrders(
+      Connection conn, int roomSerial, List<MemberOrderRow> rows, int team) throws SQLException {
+    BitSet used = new BitSet();
+    for (MemberOrderRow row : rows) {
+      if (row.team() == team && row.entryOrder() > 0) {
+        used.set(row.entryOrder());
+      }
+    }
+    try (PreparedStatement ps = conn.prepareStatement(
+        "UPDATE pvp_room_member SET entry_order=? WHERE room_serial=? AND character_id=?")) {
+      for (MemberOrderRow row : rows) {
+        if (row.team() != team || row.entryOrder() > 0) {
+          continue;
+        }
+        int nextOrder = used.nextClearBit(1);
+        used.set(nextOrder);
+        ps.setInt(1, nextOrder);
+        ps.setInt(2, roomSerial);
+        ps.setInt(3, row.characterId());
+        ps.executeUpdate();
       }
     }
   }
