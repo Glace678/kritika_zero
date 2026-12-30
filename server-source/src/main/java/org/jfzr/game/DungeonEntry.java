@@ -411,7 +411,7 @@ public final class DungeonEntry {
         stats = game.playerStatuses().calculate(classCode, character.level(), snapshot).values();
       }
       float power = new StageCombatPowerCalculator(game.database())
-          .calculate(classCode, character.level(), stats);
+          .calculateAuthoritative(classCode, character.level(), stats);
       return Float.isFinite(power) && power >= 0.0F ? (long) power : 0L;
     } catch (RuntimeException failure) {
       log.warn("[dungeon-entry] combat power calculation failed char={}: {}", character.id(), failure.getMessage());
