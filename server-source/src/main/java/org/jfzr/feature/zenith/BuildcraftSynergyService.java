@@ -14,6 +14,11 @@ import java.util.Map;
 import java.util.Set;
 
 public final class BuildcraftSynergyService {
+  public static final double MAX_TOTAL_ATTACK_POWER = 1_000_000_000.0;
+  public static final double MAX_TOTAL_CRIT_DAMAGE = 100.0;
+  public static final double MAX_TOTAL_HP = 1_000_000_000.0;
+  public static final double MAX_CRIT_RATE = 1.0;
+
   public enum Dimension {
     EQUIPMENT(true),
     ENHANCE(true),
@@ -70,6 +75,14 @@ public final class BuildcraftSynergyService {
       }
       if (minRequiredSkills > requiredSkills.size()) {
         throw new IllegalArgumentException("minRequiredSkills exceeds deduplicated requiredSkills size");
+      }
+      if (activationBonus == null
+          || !isWithinBonusBound(activationBonus.attackPower(), MAX_TOTAL_ATTACK_POWER)
+          || !isWithinBonusBound(activationBonus.critRate(), MAX_CRIT_RATE)
+          || !isWithinBonusBound(activationBonus.critDamage(), MAX_TOTAL_CRIT_DAMAGE)
+          || !isWithinBonusBound(activationBonus.hp(), MAX_TOTAL_HP)) {
+        throw new IllegalArgumentException(
+            "ArchetypeRule activationBonus must be finite and non-negative within bounds");
       }
     }
   }
@@ -145,25 +158,24 @@ public final class BuildcraftSynergyService {
         if (!hasPositiveCombatStat(d)) {
           continue;
         }
-        atk += d.attackPower();
-        crit += d.critRate();
-        critDmg += d.critDamage();
-        hp += d.hp();
+        atk = boundedAdd(atk, d.attackPower(), MAX_TOTAL_ATTACK_POWER);
+        crit = boundedAdd(crit, d.critRate(), MAX_CRIT_RATE);
+        critDmg = boundedAdd(critDmg, d.critDamage(), MAX_TOTAL_CRIT_DAMAGE);
+        hp = boundedAdd(hp, d.hp(), MAX_TOTAL_HP);
         activeDims++;
       }
     }
     if (activations != null) {
       StatDelta b = sumActivatedBonuses(activations);
-      atk += b.attackPower();
-      crit += b.critRate();
-      critDmg += b.critDamage();
-      hp += b.hp();
+      atk = boundedAdd(atk, b.attackPower(), MAX_TOTAL_ATTACK_POWER);
+      crit = boundedAdd(crit, b.critRate(), MAX_CRIT_RATE);
+      critDmg = boundedAdd(critDmg, b.critDamage(), MAX_TOTAL_CRIT_DAMAGE);
+      hp = boundedAdd(hp, b.hp(), MAX_TOTAL_HP);
     }
-    double cappedCrit = Math.min(1.0, crit);
     boolean dyeValid = appearance == null
         || (appearance.primaryDye() != null && appearance.primaryDye().inSafeGamut()
             && appearance.accentDye() != null && appearance.accentDye().inSafeGamut());
-    return new BuildSnapshot(atk, cappedCrit, critDmg, hp, activeDims, true, dyeValid);
+    return new BuildSnapshot(atk, crit, critDmg, hp, activeDims, true, dyeValid);
   }
 
   private static StatDelta sumActivatedBonuses(List<ArchetypeActivation> activations) {
@@ -183,10 +195,10 @@ public final class BuildcraftSynergyService {
         continue;
       }
       StatDelta b = sanitizeDelta(act.appliedBonus());
-      atk += b.attackPower();
-      crit += b.critRate();
-      critDmg += b.critDamage();
-      hp += b.hp();
+      atk = boundedAdd(atk, b.attackPower(), MAX_TOTAL_ATTACK_POWER);
+      crit = boundedAdd(crit, b.critRate(), MAX_CRIT_RATE);
+      critDmg = boundedAdd(critDmg, b.critDamage(), MAX_TOTAL_CRIT_DAMAGE);
+      hp = boundedAdd(hp, b.hp(), MAX_TOTAL_HP);
     }
     return new StatDelta(atk, crit, critDmg, hp);
   }
@@ -238,5 +250,17 @@ public final class BuildcraftSynergyService {
 
   private static double nonNegativeFinite(double value) {
     return Double.isFinite(value) && value > 0.0 ? value : 0.0;
+  }
+
+  private static boolean isWithinBonusBound(double value, double max) {
+    return Double.isFinite(value) && value >= 0.0 && value <= max;
+  }
+
+  private static double boundedAdd(double current, double delta, double max) {
+    double sum = current + delta;
+    if (!Double.isFinite(sum) || sum > max) {
+      return max;
+    }
+    return sum < 0.0 ? 0.0 : sum;
   }
 }
