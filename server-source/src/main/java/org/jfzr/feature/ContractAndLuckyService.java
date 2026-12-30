@@ -14,7 +14,6 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -53,6 +52,10 @@ public final class ContractAndLuckyService {
       OP_DEADLY_FULL_GAUGE, OP_DEADLY_MODE_CHANGE, OP_SERVANT_RIDE, OP_SERVANT_RIDE_VEHICLE,
       OP_SPECIAL_ACTIVATE, OP_SPECIAL_INACTIVATE, OP_SPECIAL_START);
 
+  public static final int MAX_LUCKY_DRAWS = 100;
+  public static final int MAX_LANTERN_DRAWS = 100;
+  private static final int MAX_SCORE_HEADROOM = Integer.MAX_VALUE - 100;
+
   public record ActionResult(boolean accepted, String reason, Map<String, Object> fields) {}
   public record ContractRow(String contractId, String kind, String status, long expiresAt) {}
   public record LuckyRankRow(int rank, long characterId, int score, int drawCount, int lastNumber) {}
@@ -61,6 +64,9 @@ public final class ContractAndLuckyService {
   public record UserReportRow(long reportId, long reporterId, String targetName, int category, String status) {}
   public record CashInputRow(long inputId, long characterId, String productKey, String inputCode,
       int quantity, String status) {}
+  private record LuckyRow(int eventActive, int drawCount, int lanternDraws,
+      int score, int lanternScore, int affixFixed, int affixSeed) {}
+  private record SpecialRow(int active, int targetSerial, int triggerCount, long updatedAt) {}
 
   private ContractAndLuckyService() {}
 
@@ -124,6 +130,9 @@ public final class ContractAndLuckyService {
 
   public static ActionResult handleLuckyOp(
       Database db, long characterId, int opcode, int arg, long nowEpoch) throws SQLException {
+    if (characterId <= 0L) {
+      return new ActionResult(false, "invalid_character", Map.of());
+    }
     if (opcode == OP_LUCKY_RANK_INFO || opcode == OP_LUCKY_LANTERN_RANK) {
       List<LuckyRankRow> board = luckyLeaderboard(db, opcode == OP_LUCKY_LANTERN_RANK, 20);
       return new ActionResult(true, "rank", Map.of("Rows", board, "Count", board.size()));
@@ -132,47 +141,98 @@ public final class ContractAndLuckyService {
       ensureSchema(conn);
       exec(conn, "INSERT OR IGNORE INTO e2_lucky_state(character_id,updated_at) VALUES(?,?)",
           characterId, nowEpoch);
-      Map<String, Object> fields = applyLuckyTx(conn, characterId, opcode, arg, nowEpoch);
-      tx.commit();
-      return new ActionResult(true, "ok", fields);
+      ActionResult result = applyLuckyTx(conn, characterId, opcode, arg, nowEpoch);
+      if (result.accepted()) {
+        tx.commit();
+      }
+      return result;
     }
   }
 
-  private static Map<String, Object> applyLuckyTx(
+  private static ActionResult applyLuckyTx(
       Connection conn, long characterId, int op, int arg, long nowEpoch) throws SQLException {
-    Map<String, Object> out = new LinkedHashMap<>();
+    LuckyRow row = loadLuckyRow(conn, characterId);
+    if (op == OP_LUCKY_EVENT_EXPIRED) {
+      if (row.eventActive() != 1) {
+        return new ActionResult(true, "already_expired", Map.of("EventActive", false));
+      }
+      exec(conn, "UPDATE e2_lucky_state SET event_active=0,updated_at=? WHERE character_id=? AND event_active=1",
+          nowEpoch, characterId);
+      return new ActionResult(true, "ok", Map.of("EventActive", false));
+    }
+    if (row.eventActive() != 1) {
+      return new ActionResult(false, "event_inactive", Map.of("EventActive", false));
+    }
     if (op == OP_LUCKY_CHANGE_NUMBER) {
       int num = Math.max(1, Math.min(99, arg));
-      exec(conn, "UPDATE e2_lucky_state SET lucky_number=?,updated_at=? WHERE character_id=?",
+      int updated = exec(conn, "UPDATE e2_lucky_state SET lucky_number=?,updated_at=? WHERE character_id=? AND event_active=1",
           num, nowEpoch, characterId);
-      out.put("Number", num);
-      return out;
+      return updated == 1 ? new ActionResult(true, "ok", Map.of("Number", num))
+          : new ActionResult(false, "event_inactive", Map.of("EventActive", false));
     }
     if (op == OP_LUCKY_DRAW || op == OP_LUCKY_DRAW_LANTERN) {
-      int seed = readInt(conn, "SELECT draw_count + lantern_draws FROM e2_lucky_state WHERE character_id=?", characterId);
-      int gain = 10 + deterministicRoll(characterId, seed, op) % 90;
-      String sql = op == OP_LUCKY_DRAW
-          ? "UPDATE e2_lucky_state SET draw_count=draw_count+1,score=score+?,updated_at=? WHERE character_id=?"
-          : "UPDATE e2_lucky_state SET lantern_draws=lantern_draws+1,lantern_score=lantern_score+?,updated_at=? WHERE character_id=?";
-      exec(conn, sql, gain, nowEpoch, characterId);
-      out.put("Gain", gain);
-      out.put("Score", readInt(conn, op == OP_LUCKY_DRAW
-          ? "SELECT score FROM e2_lucky_state WHERE character_id=?"
-          : "SELECT lantern_score FROM e2_lucky_state WHERE character_id=?", characterId));
-      return out;
+      return applyLuckyDrawTx(conn, characterId, op, row, nowEpoch);
     }
     if (op == OP_LUCKY_FIX_AFFIX || op == OP_LUCKY_REROLL_AFFIX) {
-      int fixed = op == OP_LUCKY_FIX_AFFIX ? 1 : 0;
-      int nextSeed = op == OP_LUCKY_REROLL_AFFIX ? deterministicRoll(characterId, arg, op) : arg;
-      exec(conn, "UPDATE e2_lucky_state SET affix_fixed=?,affix_seed=?,updated_at=? WHERE character_id=?",
-          fixed, nextSeed, nowEpoch, characterId);
-      out.put("IsFixed", fixed == 1);
-      out.put("AffixSeed", nextSeed);
-      return out;
+      return applyLuckyAffixTx(conn, characterId, op, row, nowEpoch);
     }
-    exec(conn, "UPDATE e2_lucky_state SET event_active=0,updated_at=? WHERE character_id=?", nowEpoch, characterId);
-    out.put("EventActive", false);
-    return out;
+    return new ActionResult(false, "unsupported", Map.of());
+  }
+
+  private static ActionResult applyLuckyDrawTx(
+      Connection conn, long characterId, int op, LuckyRow row, long nowEpoch) throws SQLException {
+    boolean lantern = op == OP_LUCKY_DRAW_LANTERN;
+    int draws = lantern ? row.lanternDraws() : row.drawCount();
+    int maxDraws = lantern ? MAX_LANTERN_DRAWS : MAX_LUCKY_DRAWS;
+    if (draws >= maxDraws) {
+      return new ActionResult(false, "draw_limit_reached", Map.of("DrawCount", draws, "MaxDraws", maxDraws));
+    }
+    int score = lantern ? row.lanternScore() : row.score();
+    if (score > MAX_SCORE_HEADROOM) {
+      return new ActionResult(false, "score_overflow", Map.of());
+    }
+    int gain = 10 + deterministicRoll(characterId, row.drawCount() + row.lanternDraws(), op) % 90;
+    String sql = lantern
+        ? "UPDATE e2_lucky_state SET lantern_draws=lantern_draws+1,lantern_score=lantern_score+?,updated_at=? WHERE character_id=? AND event_active=1 AND lantern_draws<? AND lantern_score<=?"
+        : "UPDATE e2_lucky_state SET draw_count=draw_count+1,score=score+?,updated_at=? WHERE character_id=? AND event_active=1 AND draw_count<? AND score<=?";
+    if (exec(conn, sql, gain, nowEpoch, characterId, maxDraws, MAX_SCORE_HEADROOM) != 1) {
+      return new ActionResult(false, "draw_limit_reached", Map.of("DrawCount", draws, "MaxDraws", maxDraws));
+    }
+    return new ActionResult(true, "ok", Map.of("Gain", gain, "Score", score + gain));
+  }
+
+  private static ActionResult applyLuckyAffixTx(
+      Connection conn, long characterId, int op, LuckyRow row, long nowEpoch) throws SQLException {
+    if (op == OP_LUCKY_FIX_AFFIX) {
+      if (row.affixFixed() == 1) {
+        return new ActionResult(false, "affix_already_fixed", Map.of("IsFixed", true, "AffixSeed", row.affixSeed()));
+      }
+      int nextSeed = row.affixSeed() != 0 ? row.affixSeed()
+          : deterministicRoll(characterId, row.drawCount() + row.lanternDraws() + 1, op);
+      int updated = exec(conn, "UPDATE e2_lucky_state SET affix_fixed=1,affix_seed=?,updated_at=? WHERE character_id=? AND event_active=1 AND affix_fixed=0",
+          nextSeed, nowEpoch, characterId);
+      return updated == 1 ? new ActionResult(true, "ok", Map.of("IsFixed", true, "AffixSeed", nextSeed))
+          : new ActionResult(false, "affix_already_fixed", Map.of("IsFixed", true, "AffixSeed", row.affixSeed()));
+    }
+    int rollSeed = row.drawCount() + row.lanternDraws() + Math.abs(row.affixSeed() % 10000) + 1;
+    int nextSeed = deterministicRoll(characterId, rollSeed, op);
+    int updated = exec(conn, "UPDATE e2_lucky_state SET affix_fixed=0,affix_seed=?,updated_at=? WHERE character_id=? AND event_active=1",
+        nextSeed, nowEpoch, characterId);
+    return updated == 1 ? new ActionResult(true, "ok", Map.of("IsFixed", false, "AffixSeed", nextSeed))
+        : new ActionResult(false, "event_inactive", Map.of("EventActive", false));
+  }
+
+  private static LuckyRow loadLuckyRow(Connection conn, long characterId) throws SQLException {
+    String sql = "SELECT event_active,draw_count,lantern_draws,score,lantern_score,affix_fixed,affix_seed FROM e2_lucky_state WHERE character_id=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          throw new SQLException("Lucky state missing after insert");
+        }
+        return new LuckyRow(rs.getInt(1), rs.getInt(2), rs.getInt(3), rs.getInt(4), rs.getInt(5), rs.getInt(6), rs.getInt(7));
+      }
+    }
   }
 
   public static List<LuckyRankRow> luckyLeaderboard(Database db, boolean lantern, int limit)
@@ -229,10 +289,21 @@ public final class ContractAndLuckyService {
   public static ActionResult handleServantOp(
       Database db, long characterId, int opcode, int vehicleHash, boolean mount, long nowEpoch)
       throws SQLException {
-    if (mount && vehicleHash == 0) {
+    if (characterId <= 0L) {
+      return new ActionResult(false, "invalid_character", Map.of());
+    }
+    if (mount && vehicleHash <= 0) {
       return new ActionResult(false, "invalid_vehicle", Map.of());
     }
     try (Connection conn = db.open(); WriteTxn tx = new WriteTxn(conn)) {
+      if (!requireCharacterIfTablePresent(conn, characterId)) {
+        return new ActionResult(false, "unknown_character", Map.of());
+      }
+      if (mount && opcode == OP_SERVANT_RIDE
+          && TradeModels.tableExists(conn, "character_inventory")
+          && !hasServantOwnership(conn, characterId, vehicleHash)) {
+        return new ActionResult(false, "servant_not_owned", Map.of());
+      }
       ensureSchema(conn);
       int mounted = mount ? 1 : 0;
       int storedHash = mount ? vehicleHash : 0;
@@ -249,24 +320,88 @@ public final class ContractAndLuckyService {
   public static ActionResult handleSpecialAttackOp(
       Database db, long characterId, int opcode, int targetSerial, long nowEpoch)
       throws SQLException {
+    if (characterId <= 0L) {
+      return new ActionResult(false, "invalid_character", Map.of());
+    }
+    if (opcode != OP_SPECIAL_START && opcode != OP_SPECIAL_ACTIVATE && opcode != OP_SPECIAL_INACTIVATE) {
+      return new ActionResult(false, "unsupported", Map.of());
+    }
+    if (opcode == OP_SPECIAL_START && targetSerial <= 0) {
+      return new ActionResult(false, "invalid_target", Map.of());
+    }
     try (Connection conn = db.open(); WriteTxn tx = new WriteTxn(conn)) {
+      if (!requireCharacterIfTablePresent(conn, characterId)) {
+        return new ActionResult(false, "unknown_character", Map.of());
+      }
       ensureSchema(conn);
-      exec(conn, "INSERT OR IGNORE INTO e2_special_attack_state(character_id,updated_at) VALUES(?,?)",
-          characterId, nowEpoch);
-      if (opcode == OP_SPECIAL_ACTIVATE) {
-        exec(conn, "UPDATE e2_special_attack_state SET active=1,updated_at=? WHERE character_id=?",
-            nowEpoch, characterId);
-      } else if (opcode == OP_SPECIAL_INACTIVATE) {
-        exec(conn, "UPDATE e2_special_attack_state SET active=0,target_serial=0,updated_at=? WHERE character_id=?",
-            nowEpoch, characterId);
-      } else {
-        exec(conn, "UPDATE e2_special_attack_state SET active=1,target_serial=?,trigger_count=trigger_count+1,"
-            + "updated_at=? WHERE character_id=?", targetSerial, nowEpoch, characterId);
+      ActionResult gate = applySpecialAttackTx(conn, characterId, opcode, targetSerial, nowEpoch);
+      if (gate != null) {
+        return gate;
       }
       ActionResult result = specialAttackState(conn, characterId);
       tx.commit();
       return result;
     }
+  }
+
+  private static ActionResult applySpecialAttackTx(
+      Connection conn, long characterId, int opcode, int targetSerial, long nowEpoch) throws SQLException {
+    SpecialRow current = loadSpecialRow(conn, characterId);
+    if (opcode == OP_SPECIAL_ACTIVATE) {
+      if (current == null || (current.active() == 0 && current.targetSerial() <= 0)) {
+        return new ActionResult(false, "special_not_started", Map.of());
+      }
+      exec(conn, "UPDATE e2_special_attack_state SET active=1,updated_at=? WHERE character_id=?", nowEpoch, characterId);
+      return null;
+    }
+    if (opcode == OP_SPECIAL_START) {
+      if (current != null && current.triggerCount() >= Integer.MAX_VALUE) {
+        return new ActionResult(false, "trigger_limit_reached", Map.of());
+      }
+      if (current != null && current.active() == 1 && nowEpoch <= current.updatedAt()) {
+        return new ActionResult(false, "special_cooldown_active", Map.of());
+      }
+    }
+    exec(conn, "INSERT OR IGNORE INTO e2_special_attack_state(character_id,updated_at) VALUES(?,?)", characterId, nowEpoch);
+    if (opcode == OP_SPECIAL_INACTIVATE) {
+      exec(conn, "UPDATE e2_special_attack_state SET active=0,target_serial=0,updated_at=? WHERE character_id=?", nowEpoch, characterId);
+      return null;
+    }
+    exec(conn, "UPDATE e2_special_attack_state SET active=1,target_serial=?,trigger_count=trigger_count+1,updated_at=? WHERE character_id=? AND trigger_count<?",
+        targetSerial, nowEpoch, characterId, Integer.MAX_VALUE);
+    return null;
+  }
+
+  private static SpecialRow loadSpecialRow(Connection conn, long characterId) throws SQLException {
+    try (PreparedStatement ps = conn.prepareStatement(
+        "SELECT active,target_serial,trigger_count,updated_at FROM e2_special_attack_state WHERE character_id=?")) {
+      ps.setLong(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? new SpecialRow(rs.getInt(1), rs.getInt(2), rs.getInt(3), rs.getLong(4)) : null;
+      }
+    }
+  }
+
+  private static boolean requireCharacterIfTablePresent(Connection conn, long characterId) throws SQLException {
+    return !TradeModels.tableExists(conn, "game_character")
+        || queryExists(conn, "SELECT 1 FROM game_character WHERE id=? LIMIT 1", characterId);
+  }
+
+  private static boolean hasServantOwnership(Connection conn, long characterId, int vehicleHash)
+      throws SQLException {
+    boolean ownedPet = TradeModels.tableExists(conn, "p19_pet_instance")
+        && queryExists(conn, "SELECT 1 FROM p19_pet_instance WHERE character_id=? AND pet_serial=? LIMIT 1",
+            characterId, vehicleHash);
+    boolean ownedInv = queryExists(conn,
+        "SELECT 1 FROM character_inventory WHERE character_id=? AND (item_serial=? OR item_row_id=?) LIMIT 1",
+        characterId, vehicleHash, vehicleHash);
+    boolean ownedCol = TradeModels.tableExists(conn, "p4_account_collection")
+        && TradeModels.tableExists(conn, "game_character")
+        && queryExists(conn,
+            "SELECT 1 FROM p4_account_collection c JOIN game_character g ON g.account_id=c.account_id"
+                + " WHERE g.id=? AND c.category IN ('SERVANT','PET','VEHICLE') AND c.collection_id=? LIMIT 1",
+            characterId, String.valueOf(vehicleHash));
+    return ownedPet || ownedInv || ownedCol;
   }
 
   private static ActionResult specialAttackState(Connection conn, long characterId) throws SQLException {
@@ -317,23 +452,29 @@ public final class ContractAndLuckyService {
   }
 
   static int exec(Connection conn, String sql, Object... args) throws SQLException {
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      for (int index = 0; index < args.length; index++) {
-        ps.setObject(index + 1, args[index]);
-      }
+    try (PreparedStatement ps = bind(conn, sql, args)) {
       return ps.executeUpdate();
     }
   }
 
-  private static int readInt(Connection conn, String sql, Object... args) throws SQLException {
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      for (int index = 0; index < args.length; index++) {
-        ps.setObject(index + 1, args[index]);
-      }
-      try (ResultSet rows = ps.executeQuery()) {
-        return rows.next() ? rows.getInt(1) : 0;
-      }
+  private static boolean queryExists(Connection conn, String sql, Object... args) throws SQLException {
+    try (PreparedStatement ps = bind(conn, sql, args); ResultSet rows = ps.executeQuery()) {
+      return rows.next();
     }
+  }
+
+  private static int readInt(Connection conn, String sql, Object... args) throws SQLException {
+    try (PreparedStatement ps = bind(conn, sql, args); ResultSet rows = ps.executeQuery()) {
+      return rows.next() ? rows.getInt(1) : 0;
+    }
+  }
+
+  private static PreparedStatement bind(Connection conn, String sql, Object... args) throws SQLException {
+    PreparedStatement ps = conn.prepareStatement(sql);
+    for (int index = 0; index < args.length; index++) {
+      ps.setObject(index + 1, args[index]);
+    }
+    return ps;
   }
 
   private static int deterministicRoll(long characterId, int seed, int op) {

@@ -18,20 +18,27 @@ final class ContractAndLuckySchema {
           + "expires_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,"
           + "PRIMARY KEY(character_id, contract_id))");
       st.execute("CREATE TABLE IF NOT EXISTS e2_lucky_state (character_id INTEGER PRIMARY KEY,"
-          + "lucky_number INTEGER NOT NULL DEFAULT 7, score INTEGER NOT NULL DEFAULT 0,"
-          + "draw_count INTEGER NOT NULL DEFAULT 0, lantern_score INTEGER NOT NULL DEFAULT 0,"
-          + "lantern_draws INTEGER NOT NULL DEFAULT 0, affix_fixed INTEGER NOT NULL DEFAULT 0,"
-          + "affix_seed INTEGER NOT NULL DEFAULT 0, event_active INTEGER NOT NULL DEFAULT 1,"
+          + "lucky_number INTEGER NOT NULL DEFAULT 7 CHECK(lucky_number BETWEEN 1 AND 99),"
+          + "score INTEGER NOT NULL DEFAULT 0 CHECK(score >= 0),"
+          + "draw_count INTEGER NOT NULL DEFAULT 0 CHECK(draw_count >= 0),"
+          + "lantern_score INTEGER NOT NULL DEFAULT 0 CHECK(lantern_score >= 0),"
+          + "lantern_draws INTEGER NOT NULL DEFAULT 0 CHECK(lantern_draws >= 0),"
+          + "affix_fixed INTEGER NOT NULL DEFAULT 0 CHECK(affix_fixed IN (0, 1)),"
+          + "affix_seed INTEGER NOT NULL DEFAULT 0,"
+          + "event_active INTEGER NOT NULL DEFAULT 1 CHECK(event_active IN (0, 1)),"
           + "updated_at INTEGER NOT NULL)");
       st.execute("CREATE TABLE IF NOT EXISTS e2_deadly_skill_state (character_id INTEGER PRIMARY KEY,"
           + "gauge_point INTEGER NOT NULL DEFAULT 0, max_point INTEGER NOT NULL DEFAULT 100,"
           + "mode_active INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL)");
       st.execute("CREATE TABLE IF NOT EXISTS e2_servant_state (character_id INTEGER PRIMARY KEY,"
-          + "mounted INTEGER NOT NULL DEFAULT 0, vehicle_hash INTEGER NOT NULL DEFAULT 0,"
+          + "mounted INTEGER NOT NULL DEFAULT 0 CHECK(mounted IN (0, 1)),"
+          + "vehicle_hash INTEGER NOT NULL DEFAULT 0 CHECK(vehicle_hash >= 0),"
           + "updated_at INTEGER NOT NULL)");
       st.execute("CREATE TABLE IF NOT EXISTS e2_special_attack_state (character_id INTEGER PRIMARY KEY,"
-          + "active INTEGER NOT NULL DEFAULT 0, target_serial INTEGER NOT NULL DEFAULT 0,"
-          + "trigger_count INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL)");
+          + "active INTEGER NOT NULL DEFAULT 0 CHECK(active IN (0, 1)),"
+          + "target_serial INTEGER NOT NULL DEFAULT 0 CHECK(target_serial >= 0),"
+          + "trigger_count INTEGER NOT NULL DEFAULT 0 CHECK(trigger_count >= 0),"
+          + "updated_at INTEGER NOT NULL)");
       st.execute("CREATE TABLE IF NOT EXISTS e2_user_reports (report_id INTEGER PRIMARY KEY AUTOINCREMENT,"
           + "reporter_id INTEGER NOT NULL, target_name TEXT NOT NULL, category INTEGER NOT NULL,"
           + "reason TEXT NOT NULL, status TEXT NOT NULL, created_at INTEGER NOT NULL,"
