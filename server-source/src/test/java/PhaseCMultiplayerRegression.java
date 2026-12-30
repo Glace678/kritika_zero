@@ -60,6 +60,8 @@ import org.jfzr.protocol.RoleBusinessFrames;
 import org.jfzr.session.Session;
 import org.jfzr.session.SessionManager;
 import org.jfzr.session.Stage;
+import org.jfzr.world.stage.ParallelMazeRules;
+import org.jfzr.world.stage.StageReferences;
 
 public final class PhaseCMultiplayerRegression {
   private static void check(boolean cond, String msg) {
@@ -2361,6 +2363,7 @@ public final class PhaseCMultiplayerRegression {
     testRuntimeLootRuleAndConfigJoinGuards();
     testConcurrentEnterWaitingSingleRunId();
     testConcurrentMemberMutationWithDropsAndDamage();
+    testPartyParallelMazeAndReconnectLoop();
   }
 
   private static void testRuntimeLeaderTransferLeaveAndDropSync() {
@@ -2671,5 +2674,318 @@ public final class PhaseCMultiplayerRegression {
     check("v".equals(VillagePositionStream.decodeActionSync(bobPkts.get(2).body()).params().get("k")),
         "0x66DC params roundtrip");
     check(far.characterId() == 3 && otherTown.characterId() == 4, "far and otherTown untouched");
+  }
+
+  private static StageReferences.Maze makeSampleMazeConfig() {
+    Map<Integer, ParallelMazeRules.Step> levels = new java.util.LinkedHashMap<>();
+    levels.put(1, new ParallelMazeRules.Step(70, 1000, "Boss_1", 1000L, 0L, Map.of(), Map.of()));
+    levels.put(2, new ParallelMazeRules.Step(70, 2000, "Boss_2", 5000L, 0L, Map.of(), Map.of()));
+    levels.put(10, new ParallelMazeRules.Step(70, 10000, "Boss_10", 50000L, 0L, Map.of(), Map.of()));
+    Map<Integer, ParallelMazeRules.Kind> kinds = new java.util.LinkedHashMap<>();
+    kinds.put(1, new ParallelMazeRules.Kind(new ParallelMazeRules.Range(1, 2), 101));
+    kinds.put(2, new ParallelMazeRules.Kind(new ParallelMazeRules.Range(10, 10), 102));
+    Map<String, ParallelMazeRules.Rank> ranks = new java.util.LinkedHashMap<>();
+    ranks.put("NORMAL", new ParallelMazeRules.Rank(
+        "NORMAL", 10, 80, new ParallelMazeRules.Range(1, 1), 1.0, "Bundle_N", null, Map.of()));
+    ranks.put("ELITE", new ParallelMazeRules.Rank(
+        "ELITE", 20, 20, new ParallelMazeRules.Range(1, 2), 1.0, "Bundle_E", null, Map.of()));
+    ParallelMazeRules rules = new ParallelMazeRules(
+        levels, kinds, ranks,
+        new ParallelMazeRules.Range(20, 30),
+        new ParallelMazeRules.Range(1, 2),
+        5.0,
+        List.of("BUFF_ATK_UP", "BUFF_CRIT_UP", "BUFF_SPEED_UP"),
+        0.5, 1, 1, 50, 20, 500);
+    StageReferences.Branch branch = new StageReferences.Branch(
+        "MazeCandidate_A", "BossSector", List.of("Sector_A1", "Sector_A2"), Set.of("Excluded_S"));
+    return new StageReferences.Maze(
+        "ParallelMaze_Stage", 600, 100, List.of(branch), Set.of(1, 2, 10), rules);
+  }
+
+  private static Map<Integer, String> makeSampleStageHashMap() {
+    Map<Integer, String> map = new java.util.LinkedHashMap<>();
+    map.put(10001, "TownA");
+    map.put(20001, "NormalDungeon_01");
+    map.put(30001, "ParallelMaze_Stage");
+    map.put(30002, "MazeCandidate_A");
+    return map;
+  }
+
+  private static void testPartyParallelMazeAndReconnectLoop() {
+    testPartyDynamicStageIdResolution();
+    testPartyParallelMazeEntryGate();
+    testPartySharedMazeRouteProgression();
+    testPartyActiveRunDisconnectGraceAndRejoin();
+  }
+
+  private static void testPartyDynamicStageIdResolution() {
+    SessionManager sessions = new SessionManager();
+    Map<Integer, List<Packet>> rx = new HashMap<>();
+    StageReferences.Maze maze = makeSampleMazeConfig();
+    PartyRuntimeService parties = new PartyRuntimeService(
+        sessions, new RoomInviteLobbyService(), st -> true,
+        (peer, pkt) -> rx.computeIfAbsent(peer.characterId(), k -> new ArrayList<>()).add(pkt),
+        null, makeSampleStageHashMap(), maze, null,
+        s -> new PartyRuntimeService.MemberMazeEligibility(100_000L, 10),
+        PartyRuntimeService.DEFAULT_DISCONNECT_GRACE_MS, System::nanoTime, System::currentTimeMillis);
+    Session alice = makeSession(sessions, 1, "Alice", "TownA", "S1", 0f, 0f);
+    var created = parties.createParty(alice, "MazeParty", "TownA", 10001, "TownA", 1, 4, "", false);
+    int serial = created.party().partySerial();
+    check("TownA".equals(created.party().stageId()), "createParty resolved initial TownA stageId");
+
+    var changed = parties.changePartyInfo(alice, serial, "MazeRun", "TownA", 30001, 2, 4, "", false);
+    check(changed.status() == PartyModels.Status.OK, "changePartyInfo to valid maze hash ok");
+    check("ParallelMaze_Stage".equals(changed.party().stageId()) && changed.party().stageHash() == 30001,
+        "changePartyInfo dynamically updated stageId from TownA to ParallelMaze_Stage");
+
+    var unknown = parties.changePartyInfo(alice, serial, "BadStage", "TownA", 99999, 2, 4, "", false);
+    check(unknown.status() == PartyModels.Status.INVALID_STATE
+        && "UNKNOWN_STAGE_HASH".equals(unknown.message()),
+        "changePartyInfo rejected unknown stageHash");
+    check("ParallelMaze_Stage".equals(parties.getPartyInfo(serial).stageId()),
+        "stageId unchanged after rejected unknown stageHash");
+
+    var toNormal = parties.changePartyInfo(alice, serial, "NormRun", "TownA", 20001, 1, 4, "", false);
+    check(toNormal.status() == PartyModels.Status.OK
+        && "NormalDungeon_01".equals(toNormal.party().stageId()),
+        "changePartyInfo updated stageId to NormalDungeon_01");
+    parties.setReady(alice, true);
+    var started = parties.startEnterWaiting(alice, 0);
+    check(started.status() == PartyModels.Status.OK, "normal dungeon step=0 start ok");
+    var runSnap = parties.dungeonSync().snapshot(serial);
+    check(runSnap != null && "NormalDungeon_01".equals(runSnap.stageId()),
+        "RunSnapshot.stageId matches dynamically resolved NormalDungeon_01");
+  }
+
+  private static void testPartyParallelMazeEntryGate() {
+    SessionManager sessions = new SessionManager();
+    Map<Integer, List<Packet>> rx = new HashMap<>();
+    Map<Integer, PartyRuntimeService.MemberMazeEligibility> eligMap = new HashMap<>();
+    StageReferences.Maze maze = makeSampleMazeConfig();
+    PartyRuntimeService parties = new PartyRuntimeService(
+        sessions, new RoomInviteLobbyService(), st -> true,
+        (peer, pkt) -> rx.computeIfAbsent(peer.characterId(), k -> new ArrayList<>()).add(pkt),
+        null, makeSampleStageHashMap(), maze, null,
+        s -> eligMap.getOrDefault(s.characterId(), new PartyRuntimeService.MemberMazeEligibility(0L, 0)),
+        PartyRuntimeService.DEFAULT_DISCONNECT_GRACE_MS, System::nanoTime, System::currentTimeMillis);
+    Session alice = makeSession(sessions, 1, "Alice", "TownA", "S1", 0f, 0f);
+    Session bob = makeSession(sessions, 2, "Bob", "TownA", "S1", 5f, 0f);
+    eligMap.put(1, new PartyRuntimeService.MemberMazeEligibility(60_000L, 10));
+    eligMap.put(2, new PartyRuntimeService.MemberMazeEligibility(3_000L, 10));
+
+    int serial = parties.createParty(alice, "GateTest", "TownA", 20001, "TownA", 1, 4, "", false)
+        .party().partySerial();
+    parties.invite(alice, "Bob");
+    parties.respondInvite(bob, 0);
+    parties.setReady(alice, true);
+    parties.setReady(bob, true);
+    rx.clear();
+
+    // Non-maze stage with non-zero step must be rejected.
+    var nonMazeRes = parties.startEnterWaiting(alice, 1);
+    check(nonMazeRes.status() == PartyModels.Status.INVALID_STATE
+        && nonMazeRes.message().startsWith("MAZE_ENTRY_DENIED:"),
+        "non-maze stage rejected non-zero parallelMazeStep");
+    check(!parties.getPartyInfo(serial).enterWaiting(), "enterWaiting stayed false on non-maze rejection");
+    check(rx.getOrDefault(1, List.of()).stream()
+        .anyMatch(p -> p.opcode() == PartyModels.OP_S2C_START_ENTER_WAITING),
+        "leader received S2C rejection block on non-maze step");
+
+    // Switch to parallel maze stage.
+    check(parties.changePartyInfo(alice, serial, "MazeGate", "TownA", 30001, 1, 4, "", false)
+        .status() == PartyModels.Status.OK, "switched to ParallelMaze_Stage");
+    rx.clear();
+
+    // Out-of-bounds / unconfigured step (0, -1, gap step 5) must be rejected.
+    check(parties.startEnterWaiting(alice, 0).status() == PartyModels.Status.INVALID_STATE,
+        "maze stage rejected step=0");
+    check(parties.startEnterWaiting(alice, -1).status() == PartyModels.Status.INVALID_STATE,
+        "maze stage rejected negative step");
+    check(parties.startEnterWaiting(alice, 5).status() == PartyModels.Status.INVALID_STATE,
+        "maze stage rejected unconfigured gap step=5");
+
+    // Step 2 requires DPS 5000: Bob only has 3000 -> rejected with Bob identifier.
+    rx.clear();
+    var lowDps = parties.startEnterWaiting(alice, 2);
+    check(lowDps.status() == PartyModels.Status.INVALID_STATE
+        && lowDps.message().contains("Bob") && lowDps.message().contains("combat power"),
+        "low DPS member Bob rejected with clear reason: " + lowDps.message());
+    check(!parties.getPartyInfo(serial).enterWaiting(), "enterWaiting stayed false on low DPS");
+    List<Packet> leaderPkts = rx.getOrDefault(1, List.of());
+    check(!leaderPkts.isEmpty()
+        && leaderPkts.get(leaderPkts.size() - 1).opcode() == PartyModels.OP_S2C_START_ENTER_WAITING,
+        "leader received S2C error packet on low DPS");
+    PacketReader errReader = new PacketReader(leaderPkts.get(leaderPkts.size() - 1).body());
+    check(errReader.u32() == 9L && PartyModels.readWString(errReader).contains("Bob"),
+        "S2C error packet payload carries code=9 and failing member Bob");
+
+    // Step 10 requires unlock step 10: Bob has DPS 60000 but maxUnlockedStep=2 -> rejected.
+    eligMap.put(2, new PartyRuntimeService.MemberMazeEligibility(60_000L, 2));
+    var lockedRes = parties.startEnterWaiting(alice, 10);
+    check(lockedRes.status() == PartyModels.Status.INVALID_STATE
+        && lockedRes.message().startsWith("MAZE_STEP_LOCKED:Bob:"),
+        "locked step member Bob rejected: " + lockedRes.message());
+    check(!parties.getPartyInfo(serial).enterWaiting(), "enterWaiting stayed false on locked step");
+
+    // Valid step 2 with both Alice and Bob eligible -> allowed and starts run!
+    var okRes = parties.startEnterWaiting(alice, 2);
+    check(okRes.status() == PartyModels.Status.OK, "valid maze step=2 allowed for all eligible members");
+    var runSnap = parties.dungeonSync().snapshot(serial);
+    check(runSnap != null && "ParallelMaze_Stage".equals(runSnap.stageId())
+        && runSnap.parallelMazeStep() == 2, "maze dungeon run started with step=2");
+  }
+
+  private static void testPartySharedMazeRouteProgression() {
+    SessionManager sessions = new SessionManager();
+    AtomicLong clockMs = new AtomicLong(1_000_000L);
+    StageReferences.Maze maze = makeSampleMazeConfig();
+    PartyRuntimeService parties = new PartyRuntimeService(
+        sessions, new RoomInviteLobbyService(), st -> true, (peer, pkt) -> {},
+        null, makeSampleStageHashMap(), maze, null,
+        s -> new PartyRuntimeService.MemberMazeEligibility(60_000L, 10),
+        PartyRuntimeService.DEFAULT_DISCONNECT_GRACE_MS, System::nanoTime, clockMs::get);
+    Session alice = makeSession(sessions, 1, "Alice", "TownA", "S1", 0f, 0f);
+    Session bob = makeSession(sessions, 2, "Bob", "TownA", "S1", 5f, 0f);
+    int serial = parties.createParty(alice, "RouteRun", "TownA", 30001, "TownA", 1, 4, "", false)
+        .party().partySerial();
+    parties.invite(alice, "Bob");
+    parties.respondInvite(bob, 0);
+    parties.setReady(alice, true);
+    parties.setReady(bob, true);
+
+    List<Integer> advancedIndices = new ArrayList<>();
+    PartyDungeonSync ds = parties.dungeonSync();
+    ds.setListener(new PartyDungeonSync.DungeonEventListener() {
+      @Override public void onMazeStageAdvanced(
+          PartyDungeonSync.RunSnapshot run, PartyDungeonSync.MazeRunSnapshot m) {
+        advancedIndices.add(m.currentStageIndex());
+      }
+    });
+
+    check(parties.startEnterWaiting(alice, 2).status() == PartyModels.Status.OK, "maze route start ok");
+    var initAlice = ds.getMazeRunSnapshot(serial);
+    var initBob = ds.getMazeRunSnapshot(serial);
+    check(initAlice != null && initAlice.equals(initBob), "all members read identical MazeRunSnapshot");
+    check(initAlice.stageHashByParallelMaze() == 30002,
+        "initial stageHashByParallelMaze resolved non-zero candidate hash 30002");
+    check(initAlice.confirmedPoints() == 0 && !initAlice.bossUnlocked()
+        && !initAlice.selectedBuffs().isEmpty(), "initial route state populated with drawn buffs");
+
+    // Attempting to enter BossSector before openingPoints (100) must be rejected.
+    check(ds.advanceMazeStage(serial, "BossSector", 10, clockMs.get() + 5_000L) == null,
+        "boss sector rejected before openingPoints reached");
+
+    // Advance stage 1 (+60 points).
+    var step1 = ds.advanceMazeStage(serial, null, 60, clockMs.get() + 10_000L);
+    check(step1 != null && step1.currentStageIndex() == 1 && step1.confirmedPoints() == 60
+        && step1.stageHashByParallelMaze() == 30002 && !step1.bossUnlocked(),
+        "stage 1 advanced with non-zero hash and confirmedPoints=60");
+
+    // Advance stage 2 (+50 points -> 110 >= 100 openingPoints -> BossSector unlocked).
+    var step2 = ds.advanceMazeStage(serial, null, 50, clockMs.get() + 20_000L);
+    check(step2 != null && step2.currentStageIndex() == 2 && step2.confirmedPoints() == 110
+        && step2.bossUnlocked() && "BossSector".equals(step2.currentSectorId())
+        && step2.candidateNextSectors().equals(List.of("BossSector")),
+        "stage 2 unlocked BossSector at confirmedPoints=110");
+    check(advancedIndices.equals(List.of(1, 2)), "onMazeStageAdvanced fired for stages 1 and 2");
+
+    // Settle after timeout (700s > 600s limit) -> rewardRate=0.5, latePoints=20 added, RUN_IN_PROGRESS released.
+    var settled = ds.settleMazeRun(serial, true, clockMs.get() + 700_000L);
+    check(settled != null && settled.completed() && settled.cleared()
+        && settled.rewardRate() == 0.5 && settled.confirmedPoints() == 130,
+        "settleMazeRun applied original timeoutRate=0.5 and latePoints=20");
+    check(!ds.hasActiveRun(serial), "settleMazeRun released RUN_IN_PROGRESS lock");
+  }
+
+  private static void testPartyActiveRunDisconnectGraceAndRejoin() {
+    SessionManager sessions = new SessionManager();
+    Map<Integer, List<Integer>> rxOps = new HashMap<>();
+    AtomicLong clockMs = new AtomicLong(2_000_000L);
+    AtomicLong clockNs = new AtomicLong(2_000_000_000_000L);
+    StageReferences.Maze maze = makeSampleMazeConfig();
+    PartyRuntimeService parties = new PartyRuntimeService(
+        sessions, new RoomInviteLobbyService(), st -> true,
+        (peer, pkt) -> rxOps.computeIfAbsent(peer.characterId(), k -> new ArrayList<>()).add(pkt.opcode()),
+        null, makeSampleStageHashMap(), maze, null,
+        s -> new PartyRuntimeService.MemberMazeEligibility(60_000L, 10),
+        120_000L, clockNs::get, clockMs::get);
+    Session alice = makeSession(sessions, 1, "Alice", "TownA", "S1", 0f, 0f);
+    Session bob = makeSession(sessions, 2, "Bob", "TownA", "S1", 5f, 0f);
+    Session carol = makeSession(sessions, 3, "Carol", "TownA", "S1", 8f, 0f);
+    Session dave = makeSession(sessions, 4, "Dave", "TownA", "S1", 10f, 0f);
+    Session eve = makeSession(sessions, 5, "Eve", "TownA", "S1", 12f, 0f);
+
+    int serial = parties.createParty(alice, "RejoinRun", "TownA", 30001, "TownA", 1, 4, "", true)
+        .party().partySerial();
+    for (Session s : List.of(bob, carol, dave)) {
+      parties.invite(alice, s.account());
+      parties.respondInvite(s, 0);
+    }
+    for (Session s : List.of(alice, bob, carol, dave)) {
+      parties.setReady(s, true);
+    }
+    check(parties.startEnterWaiting(alice, 2).status() == PartyModels.Status.OK,
+        "4-player maze run started");
+    PartyDungeonSync ds = parties.dungeonSync();
+    ds.advanceMazeStage(serial, null, 40, clockMs.get() + 5_000L);
+    rxOps.values().forEach(List::clear);
+
+    // Bob disconnects during active run -> enters 120s grace period, slot preserved (4/4).
+    bob.revoke();
+    parties.onDisconnect(bob);
+    var duringGrace = parties.getPartyInfo(serial);
+    check(duringGrace != null && duringGrace.members().size() == 4,
+        "Bob slot preserved in 4-player party during active-run disconnect grace");
+    check(ds.disconnectedMembers(serial).containsKey(2),
+        "PartyDungeonSync recorded Bob in disconnectedMembers");
+    check(parties.requestJoinParty(eve, "Alice", "").message().equals("RUN_IN_PROGRESS"),
+        "outsider Eve still rejected with RUN_IN_PROGRESS during active run");
+    check(parties.invite(alice, "Eve").message().equals("RUN_IN_PROGRESS"),
+        "leader invite to outsider Eve still rejected with RUN_IN_PROGRESS");
+
+    // 60s later (within 120s TTL), Bob reconnects with new session and rejoins seamlessly.
+    clockMs.addAndGet(60_000L);
+    clockNs.addAndGet(60_000_000_000L);
+    Session bobReconnected = makeSession(sessions, 2, "Bob", "ParallelMaze_Stage", "Sector_A1", 1f, 1f);
+    var rejoin = parties.tryRejoinActiveRun(bobReconnected);
+    check(rejoin.rejoined() && rejoin.party() != null && rejoin.party().members().size() == 4,
+        "Bob rejoined active run within grace TTL");
+    check(rejoin.run() != null && rejoin.maze() != null && rejoin.maze().confirmedPoints() == 40,
+        "Bob recovered active RunSnapshot and MazeRunSnapshot with confirmedPoints=40");
+    check(ds.disconnectedMembers(serial).isEmpty(), "Bob cleared from disconnectedMembers after rejoin");
+    check(rxOps.getOrDefault(2, List.of()).contains(PartyModels.OP_S2C_PARTY_INFO_RESULT),
+        "Bob received party snapshot on rejoin");
+
+    // Leader Alice disconnects -> stays leader within grace, then expires after 120s -> Bob promoted.
+    rxOps.values().forEach(List::clear);
+    alice.revoke();
+    parties.onDisconnect(alice);
+    clockMs.addAndGet(30_000L);
+    clockNs.addAndGet(30_000_000_000L);
+    var beforeExpiry = parties.getPartyInfo(serial);
+    check(beforeExpiry != null && beforeExpiry.members().size() == 4 && beforeExpiry.leaderCharId() == 1,
+        "Alice retained slot and leadership within grace period");
+
+    clockMs.addAndGet(95_000L); // Total 125s > 120s grace TTL.
+    clockNs.addAndGet(95_000_000_000L);
+    var afterExpiry = parties.getPartyInfo(serial);
+    check(afterExpiry != null && afterExpiry.members().size() == 3 && afterExpiry.leaderCharId() == 2,
+        "expired leader Alice lazily purged and leadership transferred to Bob");
+    check(rxOps.getOrDefault(2, List.of()).contains(PartyModels.OP_S2C_LEAVE)
+        && rxOps.getOrDefault(2, List.of()).contains(PartyModels.OP_S2C_SET_LEADER),
+        "teammates received OP_S2C_LEAVE and OP_S2C_SET_LEADER on leader expiry");
+    Session aliceLate = makeSession(sessions, 1, "Alice", "TownA", "S1", 0f, 0f);
+    check(!parties.tryRejoinActiveRun(aliceLate).rejoined(),
+        "expired Alice cannot rejoin active run after TTL");
+
+    // Remaining members all disconnect -> party and run cleanly dismantled.
+    bobReconnected.revoke();
+    parties.onDisconnect(bobReconnected);
+    carol.revoke();
+    parties.onDisconnect(carol);
+    dave.revoke();
+    parties.onDisconnect(dave);
+    check(parties.getPartyInfo(serial) == null && !ds.hasActiveRun(serial),
+        "all-disconnected party and active run cleaned up");
   }
 }

@@ -10,6 +10,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.BiConsumer;
+import java.util.function.Function;
 import java.util.function.LongSupplier;
 import java.util.function.Predicate;
 import org.jfzr.feature.room.RoomInviteLobbyService;
@@ -24,6 +25,8 @@ import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
 import org.jfzr.session.SessionManager;
 import org.jfzr.session.Stage;
+import org.jfzr.world.stage.StageGraph;
+import org.jfzr.world.stage.StageReferences;
 
 final class PartyState {
   static final class MutableMember {
@@ -66,7 +69,7 @@ final class PartyState {
     String title;
     String region;
     int stageHash;
-    final String stageId;
+    String stageId;
     int difficulty;
     int maxMemberCount;
     String password;
@@ -76,6 +79,7 @@ final class PartyState {
     boolean enterWaiting;
     int parallelMazeStep;
     final LinkedHashMap<Integer, MutableMember> members = new LinkedHashMap<>();
+    final Map<Integer, Long> disconnectedMembers = new LinkedHashMap<>();
 
     MutableParty(int serial, String title, String region, int stageHash, String stageId,
         int difficulty, int maxMembers, String password, boolean autoAccept, MutableMember leader) {
@@ -113,6 +117,11 @@ final class PartyState {
   final Predicate<String> knownStage;
   final BiConsumer<Session, Packet> sink;
   final LongSupplier clockNs;
+  final LongSupplier clockMs;
+  final long disconnectGraceMs;
+  final Map<Integer, String> stageHashToId;
+  final Map<String, Integer> stageIdToHash;
+  final StageReferences.Maze maze;
   final PartyDungeonSync dungeonSync = new PartyDungeonSync();
   final Map<Integer, MutableParty> parties = new LinkedHashMap<>();
   final Map<Integer, MutableParty> byMember = new LinkedHashMap<>();
@@ -126,15 +135,55 @@ final class PartyState {
       Predicate<String> knownStage,
       BiConsumer<Session, Packet> sink,
       LongSupplier clockNs) {
+    this(sessions, roomInvites, knownStage, sink, clockNs, null,
+        PartyRuntimeService.DEFAULT_DISCONNECT_GRACE_MS, Map.of(), null, null);
+  }
+
+  PartyState(
+      SessionManager sessions,
+      RoomInviteLobbyService roomInvites,
+      Predicate<String> knownStage,
+      BiConsumer<Session, Packet> sink,
+      LongSupplier clockNs,
+      LongSupplier clockMs,
+      long disconnectGraceMs,
+      Map<Integer, String> stageHashToId,
+      StageReferences.Maze maze,
+      Function<String, StageGraph> stageGraphLookup) {
     this.sessions = sessions;
     this.roomInvites = roomInvites;
     this.knownStage = knownStage;
     this.sink = sink;
     this.clockNs = clockNs == null ? System::nanoTime : clockNs;
+    this.clockMs = clockMs != null ? clockMs
+        : (clockNs != null ? () -> this.clockNs.getAsLong() / 1_000_000L : System::currentTimeMillis);
+    this.disconnectGraceMs = disconnectGraceMs >= 0L
+        ? disconnectGraceMs : PartyRuntimeService.DEFAULT_DISCONNECT_GRACE_MS;
+    this.stageHashToId = stageHashToId == null ? Map.of() : Map.copyOf(stageHashToId);
+    Map<String, Integer> reverse = new LinkedHashMap<>();
+    for (var entry : this.stageHashToId.entrySet()) {
+      if (entry.getKey() != 0 && entry.getValue() != null && !entry.getValue().isBlank()) {
+        reverse.putIfAbsent(entry.getValue(), entry.getKey());
+      }
+    }
+    this.stageIdToHash = Map.copyOf(reverse);
+    this.maze = maze;
+    this.dungeonSync.configureMazeContext(maze, this.stageIdToHash, stageGraphLookup, this.clockMs);
   }
 
   long nowNs() {
     return clockNs.getAsLong();
+  }
+
+  long nowMs() {
+    return clockMs.getAsLong();
+  }
+
+  String resolveStageId(int stageHash) {
+    if (stageHash == 0 || stageHashToId.isEmpty()) {
+      return null;
+    }
+    return stageHashToId.get(stageHash);
   }
 
   static String inviteKey(Session session) {
@@ -323,10 +372,14 @@ final class PartyState {
 
   List<MemberSnapshot> pruneInactiveMembers(MutableParty p, int keepCharId) {
     List<MemberSnapshot> pruned = List.of();
+    boolean activeRun = dungeonSync.hasActiveRun(p.serial);
     var it = p.members.values().iterator();
     while (it.hasNext()) {
       MutableMember m = it.next();
       if (m.charId == keepCharId || findSessionByCharId(m.charId) != null) {
+        continue;
+      }
+      if (activeRun && p.disconnectedMembers.containsKey(m.charId)) {
         continue;
       }
       if (pruned.isEmpty()) {
@@ -334,10 +387,89 @@ final class PartyState {
       }
       pruned.add(m.snapshot());
       it.remove();
+      p.disconnectedMembers.remove(m.charId);
       byMember.remove(m.charId, p);
       bridgeLeaveRoom(m.charId);
+      dungeonSync.removeDisconnectedMember(p.serial, m.charId);
     }
     return pruned;
+  }
+
+  LeaderReconcile purgeExpiredDisconnectedLocked(MutableParty p, long nowMs) {
+    if (p == null || p.disconnectedMembers.isEmpty()) {
+      return LeaderReconcile.NONE;
+    }
+    boolean runEnded = !dungeonSync.hasActiveRun(p.serial);
+    List<MemberSnapshot> expired = List.of();
+    var it = p.disconnectedMembers.entrySet().iterator();
+    while (it.hasNext()) {
+      var entry = it.next();
+      if (!runEnded && nowMs < entry.getValue()) {
+        continue;
+      }
+      int charId = entry.getKey();
+      it.remove();
+      dungeonSync.removeDisconnectedMember(p.serial, charId);
+      MutableMember removed = p.members.remove(charId);
+      if (removed != null) {
+        if (expired.isEmpty()) {
+          expired = new ArrayList<>();
+        }
+        expired.add(removed.snapshot());
+        byMember.remove(charId, p);
+        clearPendingForMemberInParty(p.serial, charId);
+        bridgeLeaveRoom(charId);
+      }
+    }
+    if (expired.isEmpty()) {
+      return LeaderReconcile.NONE;
+    }
+    boolean allDisconnected = !p.members.isEmpty()
+        && p.members.keySet().stream().allMatch(p.disconnectedMembers::containsKey);
+    if (p.members.isEmpty() || allDisconnected) {
+      for (MutableMember rem : p.members.values()) {
+        byMember.remove(rem.charId, p);
+        bridgeLeaveRoom(rem.charId);
+      }
+      p.members.clear();
+      p.disconnectedMembers.clear();
+      parties.remove(p.serial);
+      clearPendingForParty(p.serial);
+      dungeonSync.endRun(p.serial);
+      return new LeaderReconcile(null, expired, false);
+    }
+    boolean leaderChanged = false;
+    if (!p.members.containsKey(p.leaderCharId)) {
+      int oldLeaderId = p.leaderCharId;
+      p.leaderCharId = pickNextLeaderLocked(p);
+      leaderChanged = p.leaderCharId != oldLeaderId;
+      clearPendingInvitesByInviter(p.serial, oldLeaderId);
+    }
+    PartySnapshot after = p.snapshot();
+    dungeonSync.syncPartyState(p.serial, after);
+    return new LeaderReconcile(after, expired, leaderChanged);
+  }
+
+  int pickNextLeaderLocked(MutableParty p) {
+    for (int charId : p.members.keySet()) {
+      if (!p.disconnectedMembers.containsKey(charId)) {
+        return charId;
+      }
+    }
+    return p.members.keySet().iterator().next();
+  }
+
+  static LeaderReconcile mergeReconcile(LeaderReconcile first, LeaderReconcile second) {
+    if (first == null || (first.after() == null && first.pruned().isEmpty())) {
+      return second == null ? LeaderReconcile.NONE : second;
+    }
+    if (second == null || (second.after() == null && second.pruned().isEmpty())) {
+      return first;
+    }
+    List<MemberSnapshot> pruned = new ArrayList<>(first.pruned().size() + second.pruned().size());
+    pruned.addAll(first.pruned());
+    pruned.addAll(second.pruned());
+    return new LeaderReconcile(second.after(), pruned, first.leaderChanged() || second.leaderChanged());
   }
 
   static MutableMember findMemberByName(MutableParty p, String name) {
