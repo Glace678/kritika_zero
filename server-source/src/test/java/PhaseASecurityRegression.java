@@ -3,6 +3,7 @@
 // 【线程模型与不变量】所有测试在隔离临时目录执行，绝不读取或修改真实存档数据库。
 // 【安全修改指南（供人类与轻量 AI 阅读）】新增安全修复时补充正反两例并保持临时库清理完整。
 
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import io.netty.channel.embedded.EmbeddedChannel;
 import java.lang.reflect.Constructor;
@@ -18,6 +19,7 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.SQLTimeoutException;
 import java.sql.Statement;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
@@ -42,6 +44,7 @@ import org.jfzr.data.DirectPurchaseMigration;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.fairplay.FairPlayBanStore;
 import org.jfzr.feature.AdminDbConsole;
+import org.jfzr.feature.P12CombatReports;
 import org.jfzr.feature.P12CombatStageService;
 import org.jfzr.feature.P12EconomyService;
 import org.jfzr.feature.Phase8GameplayRouter;
@@ -135,7 +138,7 @@ public final class PhaseASecurityRegression {
       st.execute(
           "CREATE TABLE game_character(id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL,"
               + " name TEXT NOT NULL, level INTEGER NOT NULL DEFAULT 1, gold INTEGER NOT NULL DEFAULT 0,"
-              + " delete_at TEXT)");
+              + " raw_blob BLOB, delete_at TEXT)");
       st.execute(
           "CREATE TABLE character_inventory(id INTEGER PRIMARY KEY AUTOINCREMENT,"
               + " character_id INTEGER NOT NULL, slot_key INTEGER NOT NULL,"
@@ -428,6 +431,209 @@ public final class PhaseASecurityRegression {
     long remaining = Phase8GameplayRouter.validateAndConsumeAwakeningGauge(101, true, 1000L, 0L, 1000L, 1000L);
     check(remaining == 0L && Phase8GameplayRouter.serverAwakeningGauge(101) == 0L,
         "valid full awakening activation consumes gauge to 0");
+    verifyAwakeningLifecycleAndBroadcast();
+  }
+
+  private static Packet buildDeadlyModePacket(
+      int serial, int activated, long fullGauge, long gaugeIndex, long point, long maxPoint) {
+    byte[] payload =
+        new PacketWriter()
+            .u32(serial)
+            .u8(activated)
+            .fieldTag("GaugeData")
+            .fieldTag("Apple::GaugeData")
+            .u32(fullGauge)
+            .u32(gaugeIndex)
+            .u32(point)
+            .u32(maxPoint)
+            .toByteArray();
+    byte[] body = new byte[payload.length + 3];
+    System.arraycopy(payload, 0, body, 0, payload.length);
+    int opcode = 0x4DF6;
+    int total = FrameCodec.HEADER_LEN + body.length;
+    int stream = FrameCodec.HASH_NETSTREAM;
+    int crc = 0;
+    int[] header = {
+      total & 0xFF, (total >>> 8) & 0xFF, stream & 0xFF, (stream >>> 8) & 0xFF,
+      opcode & 0xFF, (opcode >>> 8) & 0xFF
+    };
+    for (int b : header) {
+      int v = ((crc >>> 8) ^ b) << 8;
+      for (int bit = 0; bit < 8; bit++) {
+        v = ((v << 1) ^ ((v & 0x8000) != 0 ? 0x8005 : 0)) & 0xFFFF;
+      }
+      crc = ((crc << 8) & 0xFFFF) ^ v;
+    }
+    for (int i = 0; i < body.length - 2; i++) {
+      int v = ((crc >>> 8) ^ (body[i] & 0xFF)) << 8;
+      for (int bit = 0; bit < 8; bit++) {
+        v = ((v << 1) ^ ((v & 0x8000) != 0 ? 0x8005 : 0)) & 0xFFFF;
+      }
+      crc = ((crc << 8) & 0xFFFF) ^ v;
+    }
+    body[body.length - 2] = (byte) ((crc >>> 8) & 0xFF);
+    body[body.length - 1] = (byte) (crc & 0xFF);
+    return new Packet(opcode, body);
+  }
+
+  private static void verifyAwakeningLifecycleAndBroadcast() {
+    int charId = 1091;
+    Phase8GameplayRouter.clearAwakeningState(charId);
+    check(Phase8GameplayRouter.serverAwakeningGauge(charId) == 0L, "cleared awakening gauge is 0");
+
+    // 1) chargeServerAwakeningGauge accumulates and caps at 1000L
+    check(Phase8GameplayRouter.chargeServerAwakeningGauge(charId, 0L) == 0L, "zero delta ignored");
+    check(Phase8GameplayRouter.chargeServerAwakeningGauge(charId, -50L) == 0L, "negative delta ignored");
+    check(Phase8GameplayRouter.chargeServerAwakeningGauge(charId, 250L) == 250L, "charge accumulates");
+    check(Phase8GameplayRouter.chargeServerAwakeningGauge(charId, 900L) == 1000L, "charge caps at 1000");
+
+    // 2) applyAuthoritativeDeadlyGaugeReport rejects forged oldGauge and > 1000L
+    Phase8GameplayRouter.clearAwakeningState(charId);
+    check(
+        Phase8GameplayRouter.applyAuthoritativeDeadlyGaugeReport(charId, 900L, 950L, 100L) == -1L,
+        "forged oldGauge rejected when server gauge is 0");
+    check(
+        Phase8GameplayRouter.applyAuthoritativeDeadlyGaugeReport(charId, 0L, 1050L, 2000L) == -1L,
+        "deadly gauge above 1000 rejected");
+    check(
+        Phase8GameplayRouter.applyAuthoritativeDeadlyGaugeReport(charId, 0L, 80L, 100L) == 80L,
+        "valid authoritative deadly gauge step accepted");
+    check(Phase8GameplayRouter.serverAwakeningGauge(charId) == 80L, "server gauge updated to 80");
+
+    // P12CombatReports 0x7F54 delegates to authoritative check and counts spikes
+    Session reportSess = new Session("awk-report-" + charId, null, null);
+    reportSess.characterId(charId);
+    reportSess.playerSerial(8801);
+    P12CombatReports.handle(
+        reportSess,
+        new Packet(
+            P12CombatReports.OP_DEADLY_GAUGE,
+            new PacketWriter().u32(8801).u32(900).u32(950).toByteArray()),
+        null,
+        null);
+    check(
+        P12CombatReports.stateOf(reportSess).rejectedGaugeSpikes == 1,
+        "P12CombatReports 0x7F54 rejects forged oldGauge");
+    P12CombatReports.clearState(reportSess);
+
+    // 3) handleDeadlySkillMode room guard, broadcast to same-stage peer, deactivation, expiry
+    EmbeddedChannel senderCh = new EmbeddedChannel();
+    EmbeddedChannel samePeerCh = new EmbeddedChannel();
+    EmbeddedChannel otherPeerCh = new EmbeddedChannel();
+    try {
+      Path tmpDir = Files.createTempDirectory("jfzr-awk-mode-");
+      ServerConfig base = ServerConfig.load();
+      Path resDir = Files.isDirectory(Path.of("resource-minimal"))
+          ? Path.of("resource-minimal")
+          : Path.of("../resource-minimal");
+      ServerConfig cfg =
+          new ServerConfig(
+              base.bindAddress(), base.worldStatusPort(), base.gatewayPort(), base.gamePort(),
+              tmpDir.resolve("awk.db").toString(), resDir.toAbsolutePath().toString(),
+              base.frameMode(), base.frameDumpLimit(), base.worldName(), base.worldStatusText(),
+              base.advertiseHost(), base.logLevel(), base.worldStatusReplyEnabled(),
+              base.worldStatusReplyOp(), base.handshakeReplyEnabled(), base.loginBatchReplayEnabled(),
+              base.loginBatchReplyIndices(), base.autoAdvanceEnabled(), base.autoAdvanceSec(),
+              base.roleListFrom(), base.roleListTo(), base.keepAliveSec(), base.keepAliveEnabled(),
+              base.worldStatusPushHex(), base.soloBalance());
+      try (Database awkDb = new Database(tmpDir.resolve("awk.db").toString(), cfg.soloBalance())) {
+        awkDb.applySchema();
+        Constructor<GameContext> ctor =
+            GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
+        ctor.setAccessible(true);
+        try (GameContext ctx = ctor.newInstance(cfg, awkDb)) {
+          Session townSess = new Session("awk-town", senderCh, Stage.GAME);
+          townSess.characterId(charId);
+          townSess.playerSerial(0);
+          townSess.currentStage("Village_01");
+          Phase8GameplayRouter.setServerAwakeningGauge(charId, 1000L);
+          expectThrows(
+              () ->
+                  Phase8GameplayRouter.handleDeadlySkillMode(
+                      ctx, townSess, buildDeadlyModePacket(0, 1, 1000L, 0L, 1000L, 1000L), 1000L),
+              "town activation without bound combat room rejected");
+
+          Session combatSess = new Session("awk-combat", senderCh, Stage.GAME);
+          combatSess.characterId(charId);
+          combatSess.playerSerial(8801);
+          combatSess.currentStage("Dungeon_A");
+          combatSess.dungeonRunId("run-awk-1");
+          combatSess.stageRoom(); // bind combat room
+
+          Session samePeer = new Session("awk-peer-same", samePeerCh, Stage.GAME);
+          samePeer.characterId(charId + 1);
+          samePeer.currentStage("Dungeon_A");
+          samePeer.dungeonRunId("run-awk-1");
+
+          Session otherPeer = new Session("awk-peer-other", otherPeerCh, Stage.GAME);
+          otherPeer.characterId(charId + 2);
+          otherPeer.currentStage("Dungeon_B");
+          otherPeer.dungeonRunId("run-awk-2");
+
+          ctx.sessions().add(combatSess);
+          ctx.sessions().add(samePeer);
+          ctx.sessions().add(otherPeer);
+
+          long t0 = 10_000L;
+          Phase8GameplayRouter.handleDeadlySkillMode(
+              ctx, combatSess, buildDeadlyModePacket(8801, 1, 1000L, 1L, 1000L, 1000L), t0);
+          check(
+              Phase8GameplayRouter.isAwakeningModeActive(charId, t0 + 1000L),
+              "awakening mode active after combat activation");
+          check(Phase8GameplayRouter.serverAwakeningGauge(charId) == 0L, "gauge consumed to 0");
+          check(drainOpcodes(senderCh).contains(0x4DF6), "sender received 0x4DF6 activate");
+          check(drainOpcodes(samePeerCh).contains(0x4DF6), "same-stage peer received 0x4DF6 broadcast");
+          check(drainOpcodes(otherPeerCh).isEmpty(), "different-stage peer did not receive broadcast");
+
+          // Valid manual deactivation broadcasts close
+          Phase8GameplayRouter.handleDeadlySkillMode(
+              ctx, combatSess, buildDeadlyModePacket(8801, 0, 1000L, 1L, 0L, 1000L), t0 + 2000L);
+          check(
+              !Phase8GameplayRouter.isAwakeningModeActive(charId, t0 + 2000L),
+              "awakening mode inactive after manual deactivation");
+          check(drainOpcodes(senderCh).contains(0x4DF6), "sender received 0x4DF6 close");
+          check(drainOpcodes(samePeerCh).contains(0x4DF6), "same-stage peer received 0x4DF6 close");
+
+          // Duplicate deactivation when inactive rejected
+          expectThrows(
+              () ->
+                  Phase8GameplayRouter.handleDeadlySkillMode(
+                      ctx, combatSess, buildDeadlyModePacket(8801, 0, 1000L, 1L, 0L, 1000L),
+                      t0 + 2500L),
+              "duplicate deactivation rejected when inactive");
+
+          // Re-activate and verify expiry convergence + close broadcast
+          Phase8GameplayRouter.setServerAwakeningGauge(charId, 1000L);
+          Phase8GameplayRouter.handleDeadlySkillMode(
+              ctx, combatSess, buildDeadlyModePacket(8801, 1, 1000L, 2L, 1000L, 1000L), t0 + 3000L);
+          drainOpcodes(senderCh);
+          drainOpcodes(samePeerCh);
+          long tExpired = t0 + 3000L + Phase8GameplayRouter.AWAKENING_MODE_DURATION_MS;
+          check(
+              Phase8GameplayRouter.expireAwakeningModeIfNeeded(ctx, combatSess, tExpired),
+              "expireAwakeningModeIfNeeded converged expired mode");
+          check(
+              !Phase8GameplayRouter.isAwakeningModeActive(charId, tExpired),
+              "mode inactive after expiry");
+          check(drainOpcodes(senderCh).contains(0x4DF6), "sender received expiry close 0x4DF6");
+          check(drainOpcodes(samePeerCh).contains(0x4DF6), "same-stage peer received expiry close");
+
+          // 4) clearAwakeningState removes state cleanly
+          Phase8GameplayRouter.setServerAwakeningGauge(charId, 777L);
+          Phase8GameplayRouter.clearAwakeningState(charId);
+          check(
+              Phase8GameplayRouter.serverAwakeningGauge(charId) == 0L
+                  && !Phase8GameplayRouter.isAwakeningModeActive(charId, tExpired),
+              "clearAwakeningState resets gauge and mode");
+        }
+      }
+    } catch (Exception e) {
+      throw new AssertionError("verifyAwakeningLifecycleAndBroadcast failed", e);
+    } finally {
+      senderCh.finishAndReleaseAll();
+      samePeerCh.finishAndReleaseAll();
+      otherPeerCh.finishAndReleaseAll();
+    }
   }
 
   private static void testCombatCheatFlags(Database db) throws Exception {
@@ -489,12 +695,113 @@ public final class PhaseASecurityRegression {
     check(AdminDbConsole.execute(db, "SELECT id FROM account WHERE password_hash = 'x' LIMIT 5").startsWith("REJECT"),
         "WHERE password_hash filter rejected");
     check(queryInt(db, "SELECT COUNT(*) FROM account") >= 1, "account table intact after SQLi attempts");
+
+    // Verify game_character.raw_blob exclusion, duplicate/excess column rejection, and truncation.
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement("UPDATE game_character SET raw_blob = ? WHERE id = 101")) {
+      ps.setBytes(1, "RAW_BLOB_SECRET_BYTES_12345".getBytes(StandardCharsets.UTF_8));
+      ps.executeUpdate();
+    }
+    String charAll = AdminDbConsole.execute(db, "SELECT * FROM game_character LIMIT 5");
+    check(charAll.contains("OK rows=") && charAll.contains("name=Alice"), "SELECT * FROM game_character succeeded");
+    check(!charAll.toLowerCase(Locale.ROOT).contains("raw_blob"), "SELECT * FROM game_character excludes raw_blob");
+    check(!charAll.contains("RAW_BLOB_SECRET_BYTES_12345"), "SELECT * FROM game_character does not leak raw_blob bytes");
+    check(AdminDbConsole.execute(db, "SELECT raw_blob FROM game_character LIMIT 1").startsWith("REJECT"),
+        "explicit SELECT raw_blob rejected");
+    check(AdminDbConsole.execute(db, "SELECT id, RAW_BLOB FROM game_character LIMIT 1").startsWith("REJECT"),
+        "mixed-case SELECT RAW_BLOB rejected");
+    check(AdminDbConsole.execute(db, "SELECT id FROM game_character WHERE raw_blob = 'x' LIMIT 1").startsWith("REJECT"),
+        "WHERE raw_blob filter rejected");
+
+    StringBuilder dupCols = new StringBuilder();
+    for (int i = 0; i < 30; i++) {
+      if (i > 0) {
+        dupCols.append(", ");
+      }
+      dupCols.append("id");
+    }
+    check(AdminDbConsole.execute(db, "SELECT " + dupCols + " FROM account LIMIT 1").startsWith("REJECT"),
+        "30x duplicate column query rejected");
+    check(AdminDbConsole.execute(db, "SELECT name, NAME FROM game_character LIMIT 1").startsWith("REJECT"),
+        "case-insensitive duplicate column query rejected");
+    StringBuilder tooManyCols = new StringBuilder();
+    for (int i = 1; i <= AdminDbConsole.MAX_SELECTED_COLUMNS + 1; i++) {
+      if (i > 1) {
+        tooManyCols.append(", ");
+      }
+      tooManyCols.append("col_").append(i);
+    }
+    check(AdminDbConsole.execute(db, "SELECT " + tooManyCols + " FROM account LIMIT 1").startsWith("REJECT"),
+        "query with > 32 columns rejected");
+
+    testAdminDbConsoleTruncationAndBinaryRedaction(db);
+  }
+
+  private static void testAdminDbConsoleTruncationAndBinaryRedaction(Database db) throws Exception {
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement()) {
+      st.execute("CREATE TABLE IF NOT EXISTS feature_state(id INTEGER PRIMARY KEY,"
+          + " c1 TEXT, c2 TEXT, c3 TEXT, c4 TEXT, c5 TEXT, bin_col BLOB)");
+      String overlongCell = "A".repeat(AdminDbConsole.MAX_CELL_CHARS + 128);
+      try (PreparedStatement ps = conn.prepareStatement(
+          "INSERT INTO feature_state(id, c1, c2, c3, c4, c5, bin_col) VALUES(?,?,?,?,?,?,?)")) {
+        ps.setInt(1, 1);
+        ps.setString(2, overlongCell);
+        ps.setString(3, "short");
+        ps.setString(4, "short");
+        ps.setString(5, "short");
+        ps.setString(6, "short");
+        ps.setBytes(7, "BINARY_PAYLOAD_DO_NOT_LEAK".getBytes(StandardCharsets.UTF_8));
+        ps.executeUpdate();
+      }
+      String cellOut = AdminDbConsole.execute(db, "SELECT id, c1, bin_col FROM feature_state WHERE id = 1 LIMIT 5");
+      check(cellOut.contains("c1=" + "A".repeat(AdminDbConsole.MAX_CELL_CHARS - 3) + "..."),
+          "overlong cell truncated to MAX_CELL_CHARS with ellipsis");
+      check(!cellOut.contains("A".repeat(AdminDbConsole.MAX_CELL_CHARS + 1)),
+          "overlong cell does not exceed MAX_CELL_CHARS");
+      check(cellOut.contains("bin_col=<binary omitted>") && !cellOut.contains("BINARY_PAYLOAD_DO_NOT_LEAK"),
+          "defensive binary column redacted as <binary omitted>");
+      check(cellOut.contains("OK rows=1 truncated=true"), "truncated cell sets truncated=true marker");
+
+      String chunk = "B".repeat(500);
+      try (PreparedStatement ps = conn.prepareStatement(
+          "INSERT INTO feature_state(id, c1, c2, c3, c4, c5) VALUES(?,?,?,?,?,?)")) {
+        for (int i = 2; i <= 160; i++) {
+          ps.setInt(1, i);
+          ps.setString(2, chunk);
+          ps.setString(3, chunk);
+          ps.setString(4, chunk);
+          ps.setString(5, chunk);
+          ps.setString(6, chunk);
+          ps.addBatch();
+        }
+        ps.executeBatch();
+      }
+      String largeOut = AdminDbConsole.execute(db, "SELECT c1, c2, c3, c4, c5 FROM feature_state LIMIT 200");
+      check(largeOut.length() <= AdminDbConsole.MAX_OUTPUT_CHARS,
+          "large result output bounded by MAX_OUTPUT_CHARS, got " + largeOut.length());
+      check(largeOut.endsWith("truncated=true\n"), "large result output includes truncated=true marker");
+    } finally {
+      try (Connection conn = db.open();
+          Statement st = conn.createStatement()) {
+        st.execute("DROP TABLE IF EXISTS feature_state");
+      }
+    }
+  }
+
+  private static Path tryCreateSymbolicLink(Path link, Path target) throws IOException {
+    try {
+      return Files.createSymbolicLink(link, target);
+    } catch (UnsupportedOperationException | java.nio.file.FileSystemException unprivileged) {
+      return null;
+    }
   }
 
   private static void testAdminDbConsoleFileIo(Database db) throws Exception {
     Path workDir = Files.createTempDirectory("admin-db-console-io-");
     Path realSubdir = Files.createDirectory(workDir.resolve("real-dir"));
-    Path linkSubdir = Files.createSymbolicLink(workDir.resolve("link-dir"), realSubdir);
+    Path linkSubdir = tryCreateSymbolicLink(workDir.resolve("link-dir"), realSubdir);
+    boolean symlinksSupported = linkSubdir != null;
     Path sensitiveRead = workDir.resolve("sensitive-read.txt");
     Path sensitiveWrite = workDir.resolve("sensitive-write.txt");
     Files.writeString(sensitiveRead, "SELECT id, login FROM account LIMIT 1\n", StandardCharsets.UTF_8);
@@ -531,39 +838,70 @@ public final class PhaseASecurityRegression {
       check(Files.notExists(cmd, LinkOption.NOFOLLOW_LINKS), "oversized CMD safely cleaned up");
       check(Files.notExists(out, LinkOption.NOFOLLOW_LINKS), "OUT not created for oversized CMD");
 
-      // 4. Symlink CMD is rejected without tampering with target or writing OUT.
-      Path symlinkCmd = Files.createSymbolicLink(workDir.resolve("cmd_link.txt"), sensitiveRead);
-      check(!AdminDbConsole.processCommandFile(db, symlinkCmd, out), "symlink CMD rejected");
-      check(Files.isSymbolicLink(symlinkCmd), "symlink CMD left untouched");
-      check(Files.notExists(out, LinkOption.NOFOLLOW_LINKS), "OUT not created for symlink CMD");
-      check("SELECT id, login FROM account LIMIT 1\n".equals(Files.readString(sensitiveRead, StandardCharsets.UTF_8)),
-          "symlink CMD target untouched");
+      if (symlinksSupported) {
+        // 4. Symlink CMD is rejected without tampering with target or writing OUT.
+        Path symlinkCmd = Files.createSymbolicLink(workDir.resolve("cmd_link.txt"), sensitiveRead);
+        check(!AdminDbConsole.processCommandFile(db, symlinkCmd, out), "symlink CMD rejected");
+        check(Files.isSymbolicLink(symlinkCmd), "symlink CMD left untouched");
+        check(Files.notExists(out, LinkOption.NOFOLLOW_LINKS), "OUT not created for symlink CMD");
+        check("SELECT id, login FROM account LIMIT 1\n".equals(Files.readString(sensitiveRead, StandardCharsets.UTF_8)),
+            "symlink CMD target untouched");
 
-      // 5. Symlink OUT (existing target & dangling target) is rejected with zero target tampering.
-      Path symlinkOut = Files.createSymbolicLink(workDir.resolve("out_link.txt"), sensitiveWrite);
+        // 5. Symlink OUT (existing target & dangling target) is rejected with zero target tampering.
+        Path symlinkOut = Files.createSymbolicLink(workDir.resolve("out_link.txt"), sensitiveWrite);
+        Files.writeString(cmd, baseQuery, StandardCharsets.UTF_8);
+        check(!AdminDbConsole.processCommandFile(db, cmd, symlinkOut), "symlink OUT rejected");
+        check("SENTINEL_UNTOUCHED".equals(Files.readString(sensitiveWrite, StandardCharsets.UTF_8)),
+            "symlink OUT target untouched");
+        check(Files.isSymbolicLink(symlinkOut), "symlink OUT preserved");
+
+        Path danglingTarget = workDir.resolve("dangling-secret.txt");
+        Path danglingOut = Files.createSymbolicLink(workDir.resolve("dangling_out.txt"), danglingTarget);
+        Files.writeString(cmd, baseQuery, StandardCharsets.UTF_8);
+        check(!AdminDbConsole.processCommandFile(db, cmd, danglingOut), "dangling symlink OUT rejected");
+        check(Files.notExists(danglingTarget, LinkOption.NOFOLLOW_LINKS), "dangling symlink target not created");
+
+        // 6. Symlink parent directory for CMD or OUT is rejected.
+        Path linkedDirCmd = linkSubdir.resolve("admin_cmd.txt");
+        Path linkedDirOut = linkSubdir.resolve("admin_out.txt");
+        Files.writeString(realSubdir.resolve("admin_cmd.txt"), baseQuery, StandardCharsets.UTF_8);
+        check(!AdminDbConsole.processCommandFile(db, linkedDirCmd, out), "symlink parent CMD rejected");
+        Files.writeString(cmd, baseQuery, StandardCharsets.UTF_8);
+        check(!AdminDbConsole.processCommandFile(db, cmd, linkedDirOut), "symlink parent OUT rejected");
+        check(Files.notExists(realSubdir.resolve("admin_out.txt"), LinkOption.NOFOLLOW_LINKS),
+            "symlink parent OUT target not created");
+      }
+
+      // 7. Closed database failure writes sanitized error code without leaking exception details or paths.
+      Path closedDbPath = workDir.resolve("closed-secret-path.db");
+      Database closedDb = new Database(closedDbPath.toString());
+      closedDb.close();
       Files.writeString(cmd, baseQuery, StandardCharsets.UTF_8);
-      check(!AdminDbConsole.processCommandFile(db, cmd, symlinkOut), "symlink OUT rejected");
-      check("SENTINEL_UNTOUCHED".equals(Files.readString(sensitiveWrite, StandardCharsets.UTF_8)),
-          "symlink OUT target untouched");
-      check(Files.isSymbolicLink(symlinkOut), "symlink OUT preserved");
+      Exception caughtClosed = null;
+      try {
+        AdminDbConsole.processCommandFile(closedDb, cmd, out);
+      } catch (Exception ex) {
+        caughtClosed = ex;
+      }
+      check(caughtClosed instanceof SQLException, "closed DB throws SQLException");
+      AdminDbConsole.recordFailedCommand(out, caughtClosed);
+      String errOut = Files.readString(out, StandardCharsets.UTF_8);
+      check("ERROR query_failed\n".equals(errOut), "closed DB writes sanitized ERROR query_failed, got: " + errOut);
+      check(!errOut.contains("SQLException") && !errOut.contains("Database is closed")
+          && !errOut.contains(closedDbPath.toString()),
+          "error output does not leak exception class, message, or file path");
 
-      Path danglingTarget = workDir.resolve("dangling-secret.txt");
-      Path danglingOut = Files.createSymbolicLink(workDir.resolve("dangling_out.txt"), danglingTarget);
-      Files.writeString(cmd, baseQuery, StandardCharsets.UTF_8);
-      check(!AdminDbConsole.processCommandFile(db, cmd, danglingOut), "dangling symlink OUT rejected");
-      check(Files.notExists(danglingTarget, LinkOption.NOFOLLOW_LINKS), "dangling symlink target not created");
+      AdminDbConsole.recordFailedCommand(out, new SQLTimeoutException("slow query on /secret/path.db"));
+      check("ERROR query_timeout\n".equals(Files.readString(out, StandardCharsets.UTF_8)),
+          "SQLTimeoutException writes ERROR query_timeout");
+      AdminDbConsole.recordFailedCommand(out, new IOException("/etc/shadow permission denied"));
+      check("ERROR io_failed\n".equals(Files.readString(out, StandardCharsets.UTF_8)),
+          "IOException writes ERROR io_failed");
+      AdminDbConsole.recordFailedCommand(out, new RuntimeException("internal secret stack detail"));
+      check("ERROR command_failed\n".equals(Files.readString(out, StandardCharsets.UTF_8)),
+          "generic Exception writes ERROR command_failed");
 
-      // 6. Symlink parent directory for CMD or OUT is rejected.
-      Path linkedDirCmd = linkSubdir.resolve("admin_cmd.txt");
-      Path linkedDirOut = linkSubdir.resolve("admin_out.txt");
-      Files.writeString(realSubdir.resolve("admin_cmd.txt"), baseQuery, StandardCharsets.UTF_8);
-      check(!AdminDbConsole.processCommandFile(db, linkedDirCmd, out), "symlink parent CMD rejected");
-      Files.writeString(cmd, baseQuery, StandardCharsets.UTF_8);
-      check(!AdminDbConsole.processCommandFile(db, cmd, linkedDirOut), "symlink parent OUT rejected");
-      check(Files.notExists(realSubdir.resolve("admin_out.txt"), LinkOption.NOFOLLOW_LINKS),
-          "symlink parent OUT target not created");
-
-      // 7. Verify no leaked temporary output files remain.
+      // 8. Verify no leaked temporary output files remain.
       try (Stream<Path> entries = Files.list(workDir)) {
         long tempCount = entries.filter(p -> p.getFileName().toString().startsWith(".admin_out_")).count();
         check(tempCount == 0, "no leaked .admin_out_ temp files");

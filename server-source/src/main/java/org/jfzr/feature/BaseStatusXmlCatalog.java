@@ -52,11 +52,11 @@ final class BaseStatusXmlCatalog {
       long goldCost,
       int materialCount) {}
 
-  private record CachedBaseRules(String stamp, Map<String, BaseStatusRule> rules) {}
+  private record CachedBaseRules(String stamp, Map<String, Map<String, BaseStatusRule>> rules) {}
 
   private record CachedOverrideRules(String stamp, Map<String, OverrideRule> rules) {}
 
-  static Map<String, BaseStatusRule> loadBaseStatusRules(Database database) {
+  static Map<String, Map<String, BaseStatusRule>> loadBaseStatusRules(Database database) {
     Path file =
         resolveXmlFile(database, "Item/BaseStatusOptionInfo.xml", "item/BaseStatusOptionInfo.xml");
     if (file == null) {
@@ -69,7 +69,7 @@ final class BaseStatusXmlCatalog {
       if (cached != null && cached.stamp().equals(stamp)) {
         return cached.rules();
       }
-      Map<String, BaseStatusRule> parsed = parseBaseStatusFile(file);
+      Map<String, Map<String, BaseStatusRule>> parsed = parseBaseStatusFile(file);
       BASE_CACHE.put(key, new CachedBaseRules(stamp, parsed));
       return parsed;
     } catch (Exception failure) {
@@ -154,24 +154,32 @@ final class BaseStatusXmlCatalog {
     return factory;
   }
 
-  private static Map<String, BaseStatusRule> parseBaseStatusFile(Path file) throws Exception {
-    Map<String, BaseStatusRule> rules = new LinkedHashMap<>();
+  private static Map<String, Map<String, BaseStatusRule>> parseBaseStatusFile(Path file)
+      throws Exception {
+    Map<String, Map<String, BaseStatusRule>> mutableGroups = new LinkedHashMap<>();
     try (InputStream input = Files.newInputStream(file)) {
       XMLStreamReader xml = secureFactory().createXMLStreamReader(input);
       try {
         while (xml.hasNext()) {
           if (xml.next() == XMLStreamReader.START_ELEMENT && "item".equals(xml.getLocalName())) {
-            readBaseStatusItem(xml, rules);
+            readBaseStatusItem(xml, mutableGroups);
           }
         }
       } finally {
         xml.close();
       }
     }
-    return Collections.unmodifiableMap(rules);
+    Map<String, Map<String, BaseStatusRule>> frozen = new LinkedHashMap<>();
+    for (Map.Entry<String, Map<String, BaseStatusRule>> entry : mutableGroups.entrySet()) {
+      if (!entry.getValue().isEmpty()) {
+        frozen.put(entry.getKey(), Collections.unmodifiableMap(entry.getValue()));
+      }
+    }
+    return Collections.unmodifiableMap(frozen);
   }
 
-  private static void readBaseStatusItem(XMLStreamReader xml, Map<String, BaseStatusRule> rules)
+  private static void readBaseStatusItem(
+      XMLStreamReader xml, Map<String, Map<String, BaseStatusRule>> groups)
       throws XMLStreamException {
     String type = xml.getAttributeValue(null, "type");
     if (type != null && !type.isBlank() && !"Apple::Sdb::BaseStatusOptionDetail".equals(type)) {
@@ -191,7 +199,7 @@ final class BaseStatusXmlCatalog {
         }
       }
     }
-    registerBaseRules(fields, statusRanges, rules);
+    registerBaseRules(fields, statusRanges, groups);
   }
 
   private static void readStatusEntries(XMLStreamReader xml, Map<String, float[]> statusRanges)
@@ -218,59 +226,94 @@ final class BaseStatusXmlCatalog {
         range = value;
       }
     }
-    if (id != null && !id.isBlank() && range != null) {
-      float[] bounds = parseRange(range);
-      if (bounds != null) {
-        statusRanges.put(id.trim(), bounds);
-      }
+    if (id == null || id.isBlank() || range == null) {
+      return;
     }
+    float[] bounds = parseRange(range);
+    String trimmedId = id.trim();
+    if (bounds == null) {
+      return;
+    }
+    if (statusRanges.containsKey(trimmedId)) {
+      LOG.warn("Duplicate statusId '{}' within BaseStatusOptionDetail; refusing overwrite", trimmedId);
+      return;
+    }
+    statusRanges.put(trimmedId, bounds);
   }
 
   private static void registerBaseRules(
       Map<String, String> fields,
       Map<String, float[]> statusRanges,
-      Map<String, BaseStatusRule> out) {
+      Map<String, Map<String, BaseStatusRule>> out) {
+    String groupId = firstField(fields, "", "Id");
+    if (groupId.isBlank()) {
+      LOG.warn("Ignoring BaseStatusOptionDetail without outer Id");
+      return;
+    }
     if (statusRanges.isEmpty()) {
-      String directId = firstField(fields, "", "Id", "StatusId", "BaseStatusId");
+      String directStatusId = firstField(fields, "", "StatusId", "BaseStatusId");
       float[] bounds = parseRange(firstField(fields, "", "ValueRange"));
-      if (!directId.isBlank() && bounds != null) {
-        statusRanges.put(directId, bounds);
+      if (!directStatusId.isBlank() && bounds != null) {
+        statusRanges.put(directStatusId, bounds);
       }
     }
+    Map<String, BaseStatusRule> tierRules = out.computeIfAbsent(groupId, ignored -> new LinkedHashMap<>());
     for (Map.Entry<String, float[]> entry : statusRanges.entrySet()) {
       BaseStatusRule rule = buildBaseRule(entry.getKey(), entry.getValue(), fields);
-      if (rule != null) {
-        out.put(rule.statusId(), rule);
+      if (rule == null) {
+        continue;
       }
+      if (tierRules.containsKey(rule.statusId())) {
+        LOG.warn(
+            "Duplicate base status rule conflict for group={} statusId={}; refusing overwrite",
+            groupId, rule.statusId());
+        continue;
+      }
+      tierRules.put(rule.statusId(), rule);
     }
   }
 
   private static BaseStatusRule buildBaseRule(
       String statusId, float[] bounds, Map<String, String> fields) {
-    float explicitStep = parseFloatField(fields, -1f, "IncreaseStep", "StepValue", "AddValue");
-    float explicitMax = parseFloatField(fields, -1f, "MaxValue", "MaxStatusValue");
-    int maxSteps = (int) parseLongField(fields, 0L, "MaxSteps", "MaxIncreaseCount");
-    long incGold = parseLongField(fields, 0L, "IncreaseGoldCost", "GoldCost", "CostGold");
-    String incMat = firstField(fields, "", "IncreaseMaterialItemId", "MaterialItemId", "NeedItemId");
-    int incCount = (int) parseLongField(fields, 0L, "IncreaseMaterialCount", "MaterialCount", "NeedItemCount");
-    long chgGold = parseLongField(fields, incGold, "ChangeGoldCost", "GoldCost", "CostGold");
-    String chgMat = firstField(fields, incMat, "ChangeMaterialItemId", "ChangeItemId", "MaterialItemId");
-    int chgCount = (int) parseLongField(fields, incCount, "ChangeMaterialCount", "ChangeItemCount", "MaterialCount");
-    long cooldownMs = resolveCooldownMs(fields);
-    float initial = bounds[0];
-    float maxVal = explicitMax > 0f ? explicitMax : bounds[1];
-    float step = explicitStep <= 0f && maxSteps > 0 && maxVal > initial
-        ? (maxVal - initial) / maxSteps
-        : explicitStep;
-    boolean badVal = !Float.isFinite(initial) || !Float.isFinite(maxVal) || !Float.isFinite(step)
-        || initial < 0f || maxVal < initial || step <= 0f;
-    boolean badCost = incGold < 0L || incCount < 0 || chgGold < 0L || chgCount < 0 || cooldownMs < 0L;
-    if (badVal || badCost) {
+    boolean hasExplicitStep = !firstField(fields, "", "IncreaseStep", "StepValue", "AddValue").isEmpty();
+    Float explicitStep = parseFloatField(fields, 0f, "IncreaseStep", "StepValue", "AddValue");
+    Float explicitMax = parseFloatField(fields, bounds[1], "MaxValue", "MaxStatusValue");
+    Integer maxSteps = parseIntRangeField(fields, 0, 0, "MaxSteps", "MaxIncreaseCount");
+    Long incGold = parseLongField(fields, 0L, "IncreaseGoldCost", "GoldCost", "CostGold");
+    Integer incCount = parseIntRangeField(fields, 0, 0, "IncreaseMaterialCount", "MaterialCount", "NeedItemCount");
+    if (explicitStep == null || explicitMax == null || maxSteps == null || incGold == null || incCount == null) {
       return null;
     }
+    Long chgGold = parseLongField(fields, incGold, "ChangeGoldCost", "GoldCost", "CostGold");
+    Integer chgCount = parseIntRangeField(fields, incCount, 0, "ChangeMaterialCount", "ChangeItemCount", "MaterialCount");
+    long cooldownMs = resolveCooldownMs(fields);
+    if (chgGold == null || chgCount == null || cooldownMs < 0L) {
+      return null;
+    }
+    float initial = bounds[0];
+    float maxVal = explicitMax;
+    float step = resolveStep(hasExplicitStep, explicitStep, maxSteps, initial, maxVal);
+    boolean badVal = !Float.isFinite(initial) || !Float.isFinite(maxVal) || !Float.isFinite(step)
+        || initial < 0f || maxVal < initial || step <= 0f;
+    if (badVal || incGold < 0L || chgGold < 0L) {
+      return null;
+    }
+    String incMat = firstField(fields, "", "IncreaseMaterialItemId", "MaterialItemId", "NeedItemId");
+    String chgMat = firstField(fields, incMat, "ChangeMaterialItemId", "ChangeItemId", "MaterialItemId");
     return new BaseStatusRule(
-        statusId, initial, step, maxVal, Math.max(0, maxSteps),
+        statusId, initial, step, maxVal, maxSteps,
         incGold, incMat, incCount, chgGold, chgMat, chgCount, cooldownMs);
+  }
+
+  private static float resolveStep(
+      boolean hasExplicitStep, float explicitStep, int maxSteps, float initial, float maxVal) {
+    if (hasExplicitStep) {
+      return explicitStep;
+    }
+    if (maxSteps > 0 && maxVal > initial) {
+      return (maxVal - initial) / maxSteps;
+    }
+    return 0f;
   }
 
   private static Map<String, OverrideRule> parseOverrideFile(Path file) throws Exception {
@@ -313,29 +356,44 @@ final class BaseStatusXmlCatalog {
 
   private static OverrideRule buildOverrideRule(
       String stoneItemId, String statusId, Map<String, String> fields) {
-    float[] bounds = parseRange(firstField(fields, "", "ValueRange"));
-    float explicitVal = parseFloatField(fields, Float.NaN, "Value", "OverrideValue");
-    float minVal = bounds != null ? bounds[0] : parseFloatField(fields, explicitVal, "MinValue");
-    float maxVal = bounds != null ? bounds[1] : parseFloatField(fields, explicitVal, "MaxValue");
-    float resolved = Float.isFinite(explicitVal) ? explicitVal : maxVal;
-    long goldCost = parseLongField(fields, 0L, "GoldCost", "OverrideGoldCost", "CostGold");
-    int matCount = (int) parseLongField(fields, 1L, "MaterialCount", "NeedItemCount", "Count");
-    boolean bad = !Float.isFinite(minVal) || !Float.isFinite(maxVal) || !Float.isFinite(resolved)
-        || minVal < 0f || maxVal < minVal || resolved < minVal || resolved > maxVal
-        || goldCost < 0L || matCount <= 0;
-    if (bad) {
+    String rawRange = firstField(fields, "", "ValueRange");
+    float[] bounds = parseRange(rawRange);
+    if (!rawRange.isEmpty() && bounds == null) {
       return null;
     }
-    return new OverrideRule(stoneItemId, statusId, minVal, maxVal, resolved, goldCost, matCount);
+    Float explicitVal = parseFloatField(fields, Float.NaN, "Value", "OverrideValue");
+    if (explicitVal == null) {
+      return null;
+    }
+    Float minVal = bounds != null ? Float.valueOf(bounds[0]) : parseFloatField(fields, explicitVal, "MinValue");
+    Float maxVal = bounds != null ? Float.valueOf(bounds[1]) : parseFloatField(fields, explicitVal, "MaxValue");
+    Long goldCost = parseLongField(fields, 0L, "GoldCost", "OverrideGoldCost", "CostGold");
+    Integer matCount = parseIntRangeField(fields, 1, 1, "MaterialCount", "NeedItemCount", "Count");
+    if (minVal == null || maxVal == null || goldCost == null || matCount == null) {
+      return null;
+    }
+    float resolved = Float.isFinite(explicitVal) ? explicitVal : maxVal;
+    boolean bad = !Float.isFinite(minVal) || !Float.isFinite(maxVal) || !Float.isFinite(resolved)
+        || minVal < 0f || maxVal < minVal || resolved < minVal || resolved > maxVal
+        || goldCost < 0L;
+    return bad ? null : new OverrideRule(stoneItemId, statusId, minVal, maxVal, resolved, goldCost, matCount);
   }
 
   private static long resolveCooldownMs(Map<String, String> fields) {
-    long explicitMs = parseLongField(fields, -1L, "CooldownMs", "BlockDurationMs");
-    if (explicitMs >= 0L) {
-      return explicitMs;
+    String rawMs = firstField(fields, "", "CooldownMs", "BlockDurationMs");
+    if (!rawMs.isEmpty()) {
+      Long ms = parseLongStrict(rawMs);
+      return ms != null && ms >= 0L ? ms : -1L;
     }
-    long seconds = parseLongField(fields, 0L, "CooldownSeconds", "BlockDurationSec", "BlockSeconds");
-    return seconds > 0L ? seconds * 1000L : 0L;
+    String rawSec = firstField(fields, "", "CooldownSeconds", "BlockDurationSec", "BlockSeconds");
+    if (rawSec.isEmpty()) {
+      return 0L;
+    }
+    Long seconds = parseLongStrict(rawSec);
+    if (seconds == null || seconds < 0L || seconds > Long.MAX_VALUE / 1000L) {
+      return -1L;
+    }
+    return Math.multiplyExact(seconds, 1000L);
   }
 
   private static float[] parseRange(String raw) {
@@ -367,28 +425,43 @@ final class BaseStatusXmlCatalog {
     return fallback;
   }
 
-  private static float parseFloatField(Map<String, String> fields, float fallback, String... names) {
+  private static Float parseFloatField(
+      Map<String, String> fields, Float defaultVal, String... names) {
     String raw = firstField(fields, "", names);
-    if (raw.isBlank()) {
-      return fallback;
+    if (raw.isEmpty()) {
+      return defaultVal;
     }
     try {
-      return Float.parseFloat(raw);
-    } catch (NumberFormatException ignored) {
-      return fallback;
+      float value = Float.parseFloat(raw);
+      return Float.isFinite(value) ? value : null;
+    } catch (NumberFormatException failure) {
+      return null;
     }
   }
 
-  private static long parseLongField(Map<String, String> fields, long fallback, String... names) {
+  private static Long parseLongField(Map<String, String> fields, long defaultVal, String... names) {
     String raw = firstField(fields, "", names);
-    if (raw.isBlank()) {
-      return fallback;
+    if (raw.isEmpty()) {
+      return defaultVal;
     }
+    return parseLongStrict(raw);
+  }
+
+  private static Long parseLongStrict(String raw) {
     try {
       return Long.parseLong(raw);
-    } catch (NumberFormatException ignored) {
-      return fallback;
+    } catch (NumberFormatException failure) {
+      return null;
     }
+  }
+
+  private static Integer parseIntRangeField(
+      Map<String, String> fields, int defaultVal, int minVal, String... names) {
+    Long parsed = parseLongField(fields, defaultVal, names);
+    if (parsed == null || parsed < minVal || parsed > Integer.MAX_VALUE) {
+      return null;
+    }
+    return parsed.intValue();
   }
 
   private static String readScalarValue(XMLStreamReader xml) throws XMLStreamException {

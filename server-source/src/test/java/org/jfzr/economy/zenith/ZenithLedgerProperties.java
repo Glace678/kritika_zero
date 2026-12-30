@@ -211,9 +211,16 @@ public final class ZenithLedgerProperties {
     fx.check(fx.value("SELECT count(*) FROM character_inventory WHERE item_row_id=1") == 0, "double custody");
     int fault = random.nextInt(20) == 0 ? 2 : 0;
     if (measure("auction_buy", seed, fault, () -> fx.market(buyer, 0x3356, -order, 4) == 0)) {
-      long proceeds = seller == 1 ? unitPrice * 4 : -unitPrice * 4;
-      goldA += proceeds;
-      goldB -= proceeds;
+      long gross = unitPrice * 4;
+      long fee = org.jfzr.feature.Phase9Auction.calculateFee(gross, org.jfzr.feature.Phase9Auction.feeBps());
+      long net = gross - fee;
+      if (seller == 1) {
+        goldA += net;
+        goldB -= gross;
+      } else {
+        goldA -= gross;
+        goldB += net;
+      }
       seller = 3 - seller;
     } else {
       wallets();
