@@ -1493,7 +1493,7 @@ public final class LiveGmAndBanRegression {
       var fp = new FairPlayEnforcementEngine(FairPlayEnforcementEngine.Policy.standard());
       for (int i = 0; i < perThread; i++) {
         var sig = CombatConsistencyValidator.damage(60_000 + workerId * 100 + i, 1_000);
-        var dec = fp.assess(20_000L + workerId * 100L + i, 60_000L + workerId * 100L + i, sig);
+        var dec = fp.assess(20_000L + workerId * 100L + i, 60_000L, sig);
         long banId =
             FairPlayBanStore.enforceDecision(
                 db, sessions, dec, "conc_" + workerId + "_" + i, "10.0.1." + workerId, true);

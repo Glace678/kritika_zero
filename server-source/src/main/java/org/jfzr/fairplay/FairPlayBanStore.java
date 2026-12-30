@@ -42,6 +42,10 @@ public final class FairPlayBanStore {
       Collections.synchronizedMap(new WeakHashMap<>());
   private static final Map<Database, SessionManager> SESSIONS =
       Collections.synchronizedMap(new WeakHashMap<>());
+  private static final Map<Database, Boolean> JOURNAL_INTEGRITY =
+      Collections.synchronizedMap(new WeakHashMap<>());
+  private static final Map<Database, FairPlayEnforcementEngine.JournalHead> HEAD_ANCHORS =
+      Collections.synchronizedMap(new WeakHashMap<>());
 
   private FairPlayBanStore() {}
 
@@ -96,6 +100,23 @@ public final class FairPlayBanStore {
     FairPlayEnforcementEngine.createJournal(connection);
   }
 
+  public static boolean journalIntegrityOk(Database db) {
+    return db == null || !Boolean.FALSE.equals(JOURNAL_INTEGRITY.get(db));
+  }
+
+  public static boolean verifyJournalIntegrity(Database db) throws SQLException {
+    if (db == null) {
+      return true;
+    }
+    synchronized (writeLock(db)) {
+      initOnce(db);
+      try (var connection = db.open()) {
+        verifyJournalInConn(db, connection, false);
+      }
+      return journalIntegrityOk(db);
+    }
+  }
+
   private static void initOnce(Database db) throws SQLException {
     synchronized (INIT_LOCK) {
       if (INITIALIZED.contains(db)) {
@@ -103,9 +124,49 @@ public final class FairPlayBanStore {
       }
       try (var connection = db.open()) {
         ensureSchema(connection);
+        verifyJournalInConn(db, connection, true);
       }
       INITIALIZED.add(db);
       TABLE_PRESENT.add(db);
+    }
+  }
+
+  private static void verifyJournalInConn(Database db, Connection connection, boolean startup) {
+    try {
+      if (!startup) {
+        verifyAnchorInTxn(db, connection);
+      }
+      boolean intact = FairPlayEnforcementEngine.verifyJournal(connection);
+      if (startup) {
+        JOURNAL_INTEGRITY.put(db, intact);
+        var head = FairPlayEnforcementEngine.readHead(connection);
+        if (head != null) {
+          HEAD_ANCHORS.put(db, head);
+        }
+      } else if (!intact) {
+        JOURNAL_INTEGRITY.put(db, Boolean.FALSE);
+      }
+      if (!intact) {
+        log.error("[FairPlay] evidence journal verification FAILED startup={}", startup);
+      }
+    } catch (Exception failure) {
+      JOURNAL_INTEGRITY.put(db, Boolean.FALSE);
+      log.error("[FairPlay] evidence journal verification error startup={}", startup, failure);
+    }
+  }
+
+  private static void verifyAnchorInTxn(Database db, Connection connection) throws SQLException {
+    var anchor = HEAD_ANCHORS.get(db);
+    if (anchor == null) {
+      return;
+    }
+    var dbHead = FairPlayEnforcementEngine.readHead(connection);
+    if (!anchor.isConsistentWith(dbHead)) {
+      JOURNAL_INTEGRITY.put(db, Boolean.FALSE);
+      log.error(
+          "[FairPlay] evidence journal tail truncation/rollback anchorId={} dbHeadId={}",
+          anchor.id(),
+          dbHead == null ? 0L : dbHead.id());
     }
   }
 
@@ -415,9 +476,10 @@ public final class FairPlayBanStore {
     long banId = 0;
     synchronized (writeLock(db)) {
       initOnce(db);
+      FairPlayEnforcementEngine.JournalHead committedHead;
       try (var connection = db.open();
           var txn = WriteTxn.withFiveSecondWait(connection)) {
-        FairPlayEnforcementEngine.journalInTxn(connection, decision);
+        verifyAnchorInTxn(db, connection);
         if (shouldBan) {
           long duration =
               decision.grade() == FairPlayEnforcementEngine.Grade.AUTO_SUSPEND ? 0L : 1800L;
@@ -428,7 +490,14 @@ public final class FairPlayBanStore {
                   + String.format(Locale.ROOT, "%.1f", decision.score());
           banId = banInTxn(connection, targetType, targetVal, duration, reason, "fairplay-engine");
         }
+        var context =
+            new FairPlayEnforcementEngine.EvidenceContext(
+                account, normalizeIp(ip), banId, System.currentTimeMillis());
+        committedHead = FairPlayEnforcementEngine.journalInTxn(connection, decision, context);
         txn.commit();
+      }
+      if (committedHead != null) {
+        HEAD_ANCHORS.put(db, committedHead);
       }
     }
 

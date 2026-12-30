@@ -193,6 +193,31 @@ public final class FairPlayEnforcementEngine {
     }
   }
 
+  private static final int DEFERRED_BUSY_MAX_RETRIES = 3;
+  private static final long DEFERRED_BUSY_BASE_BACKOFF_MS = 50L;
+  private static final String GENESIS_DIGEST = "0".repeat(64);
+  private static final String JOURNAL_SAVEPOINT = "fp_journal_sp";
+
+  record EvidenceContext(String account, String ip, long banId, long recordedAtMs) {
+    static final EvidenceContext EMPTY = new EvidenceContext("", "", 0L, 0L);
+
+    EvidenceContext {
+      account = account == null ? "" : account.trim();
+      ip = ip == null ? "" : ip.trim();
+      banId = Math.max(0L, banId);
+      recordedAtMs = Math.max(0L, recordedAtMs);
+    }
+  }
+
+  record JournalHead(long id, String digest) {
+    boolean isConsistentWith(JournalHead dbHead) {
+      if (dbHead == null || dbHead.id < id) {
+        return false;
+      }
+      return dbHead.id > id || Objects.equals(digest, dbHead.digest);
+    }
+  }
+
   public static void journal(Connection inputConnection, Decision decision) throws Exception {
     if (decision.signal.allowedEvent()) {
       return;
@@ -205,37 +230,135 @@ public final class FairPlayEnforcementEngine {
       }
       return;
     }
-    journalInTxn(inputConnection, decision);
+    journalDeferredWithRetry(inputConnection, decision);
+  }
+
+  private static void journalDeferredWithRetry(Connection connection, Decision decision)
+      throws Exception {
+    executeSql(connection, "PRAGMA busy_timeout=5000");
+    SQLException lastBusy = null;
+    for (int attempt = 0; attempt <= DEFERRED_BUSY_MAX_RETRIES; attempt++) {
+      boolean savepointCreated = false;
+      try {
+        executeSql(connection, "SAVEPOINT " + JOURNAL_SAVEPOINT);
+        savepointCreated = true;
+        // Acquire RESERVED write lock while busy_timeout applies, before reading latest digest.
+        executeSql(connection, "UPDATE p9_fairplay_evidence SET id=id WHERE 0");
+        journalInTxn(connection, decision);
+        executeSql(connection, "RELEASE SAVEPOINT " + JOURNAL_SAVEPOINT);
+        return;
+      } catch (SQLException ex) {
+        rollbackSavepoint(connection, savepointCreated, ex);
+        if (!isSqliteBusy(ex)) {
+          throw ex;
+        }
+        lastBusy = ex;
+        if (attempt < DEFERRED_BUSY_MAX_RETRIES) {
+          sleepBusyBackoff(attempt, lastBusy);
+        }
+      } catch (Exception ex) {
+        rollbackSavepoint(connection, savepointCreated, ex);
+        throw ex;
+      }
+    }
+    throw new SQLException(
+        "FairPlay journal write failed after "
+            + DEFERRED_BUSY_MAX_RETRIES
+            + " retries due to SQLITE_BUSY (deferred/read-only outer transaction cannot upgrade "
+            + "to write lock; use BEGIN IMMEDIATE or autoCommit=true)",
+        lastBusy.getSQLState(),
+        lastBusy.getErrorCode(),
+        lastBusy);
+  }
+
+  private static void executeSql(Connection connection, String sql) throws SQLException {
+    try (var statement = connection.createStatement()) {
+      statement.execute(sql);
+    }
+  }
+
+  private static void rollbackSavepoint(
+      Connection connection, boolean savepointCreated, Exception primary) {
+    if (!savepointCreated) {
+      return;
+    }
+    try {
+      executeSql(connection, "ROLLBACK TO SAVEPOINT " + JOURNAL_SAVEPOINT);
+      executeSql(connection, "RELEASE SAVEPOINT " + JOURNAL_SAVEPOINT);
+    } catch (SQLException rollbackError) {
+      primary.addSuppressed(rollbackError);
+    }
+  }
+
+  private static boolean isSqliteBusy(SQLException ex) {
+    int code = ex.getErrorCode();
+    if (code == 5 || code == 517) {
+      return true;
+    }
+    String msg = ex.getMessage();
+    return msg != null && (msg.contains("SQLITE_BUSY") || msg.contains("database is locked"));
+  }
+
+  private static void sleepBusyBackoff(int attempt, SQLException lastBusy) throws SQLException {
+    try {
+      Thread.sleep(DEFERRED_BUSY_BASE_BACKOFF_MS << attempt);
+    } catch (InterruptedException interrupted) {
+      Thread.currentThread().interrupt();
+      throw new SQLException(
+          "FairPlay journal retry interrupted while waiting on SQLITE_BUSY",
+          lastBusy.getSQLState(),
+          lastBusy.getErrorCode(),
+          interrupted);
+    }
   }
 
   /** Appends an evidence record assuming the caller already holds an active transaction. */
   static void journalInTxn(Connection inputConnection, Decision decision) throws Exception {
+    journalInTxn(inputConnection, decision, EvidenceContext.EMPTY);
+  }
+
+  /** Appends a v2 evidence record with audit context inside an active transaction. */
+  static JournalHead journalInTxn(
+      Connection inputConnection, Decision decision, EvidenceContext context) throws Exception {
     if (decision.signal.allowedEvent()) {
-      return;
+      return null;
     }
 
+    EvidenceContext ctx = context == null ? EvidenceContext.EMPTY : context;
+    long recordedAtMs = ctx.recordedAtMs() > 0L ? ctx.recordedAtMs() : System.currentTimeMillis();
     var prev =
-        rows(inputConnection, "SELECT digest FROM p9_fairplay_evidence ORDER BY id DESC LIMIT 1");
-    String previous =
-        prev.isEmpty() ? "0".repeat(64) : String.valueOf(prev.getFirst().get("digest"));
-    String detail =
-        json(
-            List.of(decision.signal.observed(), decision.signal.allowed(), decision.signal.hard()));
+        rows(
+            inputConnection,
+            "SELECT id,at,digest FROM p9_fairplay_evidence ORDER BY id DESC LIMIT 1");
+    long prevId = 0L;
+    String previous = GENESIS_DIGEST;
+    if (!prev.isEmpty()) {
+      var last = prev.getFirst();
+      prevId = ((Number) last.get("id")).longValue();
+      long prevAt = ((Number) last.get("at")).longValue();
+      if (decision.at < prevAt) {
+        throw new IllegalArgumentException("evidence_timestamp_rollback");
+      }
+      previous = String.valueOf(last.get("digest"));
+    }
+
+    long expectedId = prevId + 1L;
+    String detail = v2DetailJson(decision.signal, ctx, recordedAtMs);
     String digest =
-        sha(
-            json(
-                List.of(
-                    decision.at,
-                    decision.owner,
-                    decision.signal.kind().name(),
-                    decision.score,
-                    decision.grade.name(),
-                    detail,
-                    previous)));
+        computeV2Digest(
+            expectedId,
+            decision.at,
+            decision.owner,
+            decision.signal.kind().name(),
+            decision.score,
+            decision.grade.name(),
+            detail,
+            previous);
     update(
         inputConnection,
-        "INSERT INTO p9_fairplay_evidence(at,owner,category,score,verdict,detail,previous,digest)"
-            + " VALUES(?,?,?,?,?,?,?,?)",
+        "INSERT INTO p9_fairplay_evidence(id,at,owner,category,score,verdict,detail,previous,digest)"
+            + " VALUES(?,?,?,?,?,?,?,?,?)",
+        expectedId,
         decision.at,
         decision.owner,
         decision.signal.kind().name(),
@@ -244,31 +367,99 @@ public final class FairPlayEnforcementEngine {
         detail,
         previous,
         digest);
+    return new JournalHead(expectedId, digest);
+  }
+
+  static JournalHead readHead(Connection connection) throws SQLException {
+    var latest =
+        rows(connection, "SELECT id,digest FROM p9_fairplay_evidence ORDER BY id DESC LIMIT 1");
+    if (latest.isEmpty()) {
+      return null;
+    }
+    var row = latest.getFirst();
+    return new JournalHead(((Number) row.get("id")).longValue(), String.valueOf(row.get("digest")));
+  }
+
+  private static String v2DetailJson(Signal signal, EvidenceContext ctx, long recordedAtMs) {
+    var payload = new LinkedHashMap<String, Object>();
+    payload.put("v", 2);
+    payload.put("observed", signal.observed());
+    payload.put("allowed", signal.allowed());
+    payload.put("hard", signal.hard());
+    payload.put("weight", signal.weight());
+    payload.put("account", ctx.account());
+    payload.put("ip", ctx.ip());
+    payload.put("banId", ctx.banId());
+    payload.put("recordedAt", recordedAtMs);
+    return json(payload);
+  }
+
+  private static boolean isV2Detail(String detail) {
+    return detail != null && detail.startsWith("{\"v\":2,");
+  }
+
+  private static String computeV1Digest(
+      long at,
+      long owner,
+      String category,
+      double score,
+      String verdict,
+      String detail,
+      String previous)
+      throws Exception {
+    return sha(json(List.of(at, owner, category, score, verdict, detail, previous)));
+  }
+
+  private static String computeV2Digest(
+      long id,
+      long at,
+      long owner,
+      String category,
+      double score,
+      String verdict,
+      String detail,
+      String previous)
+      throws Exception {
+    return sha(json(List.of(id, at, owner, category, score, verdict, detail, previous)));
   }
 
   public static boolean verifyJournal(Connection inputConnection) throws Exception {
-    String prev = "0".repeat(64);
+    String prevDigest = GENESIS_DIGEST;
+    long prevId = 0L;
+    long prevAt = Long.MIN_VALUE;
+    boolean hasPrev = false;
     try (var statement = inputConnection.createStatement();
-        var rows = statement.executeQuery("SELECT * FROM p9_fairplay_evidence ORDER BY id")) {
+        var rows =
+            statement.executeQuery(
+                "SELECT id,at,owner,category,score,verdict,detail,previous,digest"
+                    + " FROM p9_fairplay_evidence ORDER BY id")) {
       while (rows.next()) {
-        if (!prev.equals(rows.getString("previous"))) {
+        long id = rows.getLong("id");
+        long at = rows.getLong("at");
+        String category = rows.getString("category");
+        String verdict = rows.getString("verdict");
+        String detail = rows.getString("detail");
+        String previous = rows.getString("previous");
+        String digest = rows.getString("digest");
+        if (id <= prevId || (hasPrev && at < prevAt)) {
           return false;
         }
-
-        prev =
-            sha(
-                json(
-                    List.of(
-                        rows.getLong("at"),
-                        rows.getLong("owner"),
-                        rows.getString("category"),
-                        rows.getDouble("score"),
-                        rows.getString("verdict"),
-                        rows.getString("detail"),
-                        prev)));
-        if (!prev.equals(rows.getString("digest"))) {
+        if (category == null || verdict == null || detail == null || !prevDigest.equals(previous)) {
           return false;
         }
+        String expected =
+            isV2Detail(detail)
+                ? computeV2Digest(
+                    id, at, rows.getLong("owner"), category, rows.getDouble("score"), verdict, detail, prevDigest)
+                : computeV1Digest(
+                    at, rows.getLong("owner"), category, rows.getDouble("score"), verdict, detail, prevDigest);
+        if (!expected.equals(digest)) {
+          return false;
+        }
+        prevDigest = expected;
+        prevId = id;
+        prevAt = at;
+        hasPrev = true;
       }
     }
     return true;

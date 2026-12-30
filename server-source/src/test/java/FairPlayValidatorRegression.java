@@ -440,7 +440,7 @@ public final class FairPlayValidatorRegression {
       for (int i = 0; i < perThread; i++) {
         var signal = damage(50_000 + workerId * 100 + i, 1_000);
         var decision =
-            engine.assess(10_000L + workerId * 100L + i, 50_000L + workerId * 100L + i, signal);
+            engine.assess(10_000L + workerId * 100L + i, 50_000L, signal);
         try (var conn = db.open()) {
           journal(conn, decision);
         }
