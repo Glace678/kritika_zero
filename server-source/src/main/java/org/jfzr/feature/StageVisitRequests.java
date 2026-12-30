@@ -277,7 +277,8 @@ final class StageVisitRequests {
       return;
     }
     if (opcode == OP_NPC_HUNTING_END) {
-      StageEventLimitStore.handleNpcHuntingEnd(stateDao, characterId, packet, overrides);
+      StageEventLimitStore.handleNpcHuntingEnd(
+          stateDao, characterId, clientSession, packet, overrides);
       StageG12LifecycleBridge.closeWatchableRoom(stateDao, clientSession, characterId);
       return;
     }

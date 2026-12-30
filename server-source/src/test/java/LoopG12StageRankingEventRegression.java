@@ -640,7 +640,16 @@ public final class LoopG12StageRankingEventRegression {
           }
         }
 
-        // Valid EndType=0 closes active session on online connection
+        // Instant online EndType=0 without combat stage / min duration must be rejected
+        Map<String, Object> instantOnlineEnd = dispatchAndDecode(
+            db, onlineOwner, P12CombatStageService.OP_NPC_HUNTING_END, new PacketWriter().u32(0).toByteArray());
+        check(asInt(instantOnlineEnd, "EndType") == 1 && dao.loadProgressionLevel(410, "npc_hunting_clears", 0) == 0,
+            "online instant EndType=0 without combat stage/duration rejected");
+
+        // Valid EndType=0 closes active session on online connection once in combat stage & >= min duration
+        onlineOwner.currentStage("Event_Hardening");
+        StageEventLimitStore.useClock(
+            Clock.fixed(fixedNow.plusMillis(StageEventLimitStore.MIN_ONLINE_CLEAR_DURATION_MS), ZoneOffset.UTC));
         Map<String, Object> validEnd = dispatchAndDecode(
             db, onlineOwner, P12CombatStageService.OP_NPC_HUNTING_END, new PacketWriter().u32(0).toByteArray());
         check(asInt(validEnd, "EndType") == 0 && dao.loadProgressionLevel(410, "npc_hunting_clears", 0) == 1,
@@ -1237,6 +1246,193 @@ public final class LoopG12StageRankingEventRegression {
         "0xBDD4 increments stage_rechallenges in active dungeon");
   }
 
+  private static void verifyHuntingSessionTtlWhitelistAndAuthoritativeRewards() throws Exception {
+    Path dir = Files.createTempDirectory("jfzr-loop-g12-hunt-");
+    Path dbPath = dir.resolve("hunt.db");
+    Database huntDb = new Database(dbPath.toString());
+    Instant baseTime = Instant.parse("2026-12-28T15:00:00Z");
+    StageEventLimitStore.useClock(Clock.fixed(baseTime, ZoneOffset.UTC));
+    EmbeddedChannel onlineChannel = new EmbeddedChannel();
+    try {
+      P12WaveStateDao huntDao = new P12WaveStateDao(huntDb);
+      try (Connection conn = huntDb.open(); Statement st = conn.createStatement()) {
+        st.execute(
+            "CREATE TABLE IF NOT EXISTS game_character ("
+                + "id INTEGER PRIMARY KEY, account_id INTEGER, level INTEGER, "
+                + "exp INTEGER NOT NULL DEFAULT 0, gold INTEGER NOT NULL DEFAULT 0)");
+        st.execute(
+            "INSERT OR REPLACE INTO game_character(id, account_id, level, exp, gold) "
+                + "VALUES (801, 9801, 60, 1000, 2000), (802, 9802, 60, 500, 500)");
+        st.execute("CREATE TABLE IF NOT EXISTS StageInfo (Id TEXT PRIMARY KEY, StageType TEXT)");
+        st.execute(
+            "INSERT OR REPLACE INTO StageInfo(Id, StageType) "
+                + "VALUES ('Ep04Stage01', 'STAGE'), ('Ep01Village99', 'VILLAGE')");
+      }
+      StageEventLimitStore.configureStageLimitRule(huntDao, "Event_RewardTrial", 5, 10, true, 25);
+
+      Session onlineHero = new Session("g12-hunt-801", onlineChannel, null);
+      onlineHero.characterId(801);
+      onlineHero.accountId(9801L);
+      onlineHero.playerSerial(8010);
+      onlineHero.account("HuntOnline");
+
+      // 1. Whitelist: unconfigured fabricated stageKey and StageInfo VILLAGE rejected; real StageInfo STAGE allowed
+      byte[] fakeBody = RoleListBuilder.wstr("Event_Fabricated_999");
+      check(Boolean.FALSE.equals(
+          dispatchAndDecode(huntDb, onlineHero, P12CombatStageService.OP_START_EVENT_STAGE, fakeBody)
+              .get("IsValidationPass")),
+          "unconfigured fabricated stageKey rejected");
+      check(StageEventLimitStore.listAccountLimits(huntDao, 9801L, baseTime).dailyUsed().isEmpty(),
+          "rejected fabricated stageKey consumes no quota");
+
+      byte[] villageBody = RoleListBuilder.wstr("Ep01Village99");
+      check(Boolean.FALSE.equals(
+          dispatchAndDecode(huntDb, onlineHero, P12CombatStageService.OP_START_EVENT_STAGE, villageBody)
+              .get("IsValidationPass")),
+          "StageInfo VILLAGE rejected for event stage admission");
+
+      byte[] realStageBody = RoleListBuilder.wstr("Ep04Stage01");
+      check(Boolean.TRUE.equals(
+          dispatchAndDecode(huntDb, onlineHero, P12CombatStageService.OP_START_EVENT_STAGE, realStageBody)
+              .get("IsValidationPass")),
+          "real StageInfo STAGE admitted");
+      dispatchAndDecode(
+          huntDb, onlineHero, P12CombatStageService.OP_NPC_HUNTING_END, new PacketWriter().u32(2).toByteArray());
+
+      // 2. Online instant 0xEB76(0) right after 0x81A0 and from town both rejected; legitimate clear grants real rewards
+      byte[] rewardBody = RoleListBuilder.wstr("Event_RewardTrial");
+      check(Boolean.TRUE.equals(
+          dispatchAndDecode(huntDb, onlineHero, P12CombatStageService.OP_START_EVENT_STAGE, rewardBody)
+              .get("IsValidationPass")),
+          "online hero starts Event_RewardTrial");
+
+      onlineHero.currentStage("Event_RewardTrial");
+      Map<String, Object> instantClear = dispatchAndDecode(
+          huntDb, onlineHero, P12CombatStageService.OP_NPC_HUNTING_END, new PacketWriter().u32(0).toByteArray());
+      check(asInt(instantClear, "EndType") == 1
+          && huntDao.loadProgressionLevel(801, "npc_hunting_clears", 0) == 0,
+          "online instant 0xEB76(0) at 0ms elapsed rejected");
+
+      StageEventLimitStore.useClock(Clock.fixed(baseTime.plusSeconds(10), ZoneOffset.UTC));
+      onlineHero.currentStage("Ep01Village01");
+      Map<String, Object> townClear = dispatchAndDecode(
+          huntDb, onlineHero, P12CombatStageService.OP_NPC_HUNTING_END, new PacketWriter().u32(0).toByteArray());
+      check(asInt(townClear, "EndType") == 1
+          && huntDao.loadProgressionLevel(801, "npc_hunting_clears", 0) == 0,
+          "online 0xEB76(0) from town rejected");
+
+      onlineHero.currentStage("Event_RewardTrial");
+      Map<String, Object> validClear = dispatchAndDecode(
+          huntDb, onlineHero, P12CombatStageService.OP_NPC_HUNTING_END, new PacketWriter().u32(0).toByteArray());
+      check(asInt(validClear, "EndType") == 0
+          && huntDao.loadProgressionLevel(801, "npc_hunting_clears", 0) == 1,
+          "legitimate online 0xEB76(0) succeeds");
+
+      // minLevel=25 -> tier 3 -> exp=6000, gold=15000
+      long expectedExp = 1000L + StageEventLimitStore.BASE_HUNTING_CLEAR_EXP * 3L;
+      long expectedGold = 2000L + StageEventLimitStore.BASE_HUNTING_CLEAR_GOLD * 3L;
+      check(readCharacterLongColumn(huntDb, 801, "exp") == expectedExp
+          && readCharacterLongColumn(huntDb, 801, "gold") == expectedGold,
+          "legitimate hunting clear grants real exp and gold");
+      check(countHuntingRewardLedgerRows(huntDb, 801) == 1,
+          "legitimate hunting clear writes 1 idempotent ledger row");
+
+      Map<String, Object> dupClear = dispatchAndDecode(
+          huntDb, onlineHero, P12CombatStageService.OP_NPC_HUNTING_END, new PacketWriter().u32(0).toByteArray());
+      check(asInt(dupClear, "EndType") == 1
+          && readCharacterLongColumn(huntDb, 801, "exp") == expectedExp
+          && readCharacterLongColumn(huntDb, 801, "gold") == expectedGold
+          && countHuntingRewardLedgerRows(huntDb, 801) == 1,
+          "duplicate 0xEB76(0) rejected without duplicate reward");
+
+      // 3. Active hunting session TTL auto-expiration unlocks re-entry & blocks stale 0xEB76(0)
+      Session ttlHero = makeSession(802, 9802L, 8020, "TtlHero");
+      StageEventLimitStore.useClock(Clock.fixed(baseTime, ZoneOffset.UTC));
+      check(Boolean.TRUE.equals(
+          dispatchAndDecode(huntDb, ttlHero, P12CombatStageService.OP_START_EVENT_STAGE, rewardBody)
+              .get("IsValidationPass")),
+          "ttlHero starts Event_RewardTrial");
+      StageEventLimitStore.useClock(Clock.fixed(baseTime.plusSeconds(600), ZoneOffset.UTC));
+      check(Boolean.FALSE.equals(
+          dispatchAndDecode(huntDb, ttlHero, P12CombatStageService.OP_START_EVENT_STAGE, rewardBody)
+              .get("IsValidationPass")),
+          "re-entry still blocked before 30m TTL");
+
+      // Past 30m TTL: 0xEB76(0) expires session to EXPIRED and grants no reward
+      StageEventLimitStore.useClock(
+          Clock.fixed(baseTime.plusMillis(StageEventLimitStore.HUNTING_SESSION_TTL_MS), ZoneOffset.UTC));
+      Map<String, Object> expiredEnd = dispatchAndDecode(
+          huntDb, ttlHero, P12CombatStageService.OP_NPC_HUNTING_END, new PacketWriter().u32(0).toByteArray());
+      check(asInt(expiredEnd, "EndType") == 1
+          && "EXPIRED".equals(readHuntingSessionState(huntDb, 802))
+          && countHuntingRewardLedgerRows(huntDb, 802) == 0,
+          "TTL-expired session archived as EXPIRED on 0xEB76 without reward");
+
+      // Re-open and test direct 0x81A0 auto-reclaim after 30m TTL
+      Instant secondStart = baseTime.plusMillis(StageEventLimitStore.HUNTING_SESSION_TTL_MS + 1_000L);
+      StageEventLimitStore.useClock(Clock.fixed(secondStart, ZoneOffset.UTC));
+      check(Boolean.TRUE.equals(
+          dispatchAndDecode(huntDb, ttlHero, P12CombatStageService.OP_START_EVENT_STAGE, rewardBody)
+              .get("IsValidationPass")),
+          "ttlHero re-enters after EXPIRED");
+      StageEventLimitStore.useClock(
+          Clock.fixed(secondStart.plusMillis(StageEventLimitStore.HUNTING_SESSION_TTL_MS), ZoneOffset.UTC));
+      check(Boolean.TRUE.equals(
+          dispatchAndDecode(huntDb, ttlHero, P12CombatStageService.OP_START_EVENT_STAGE, rewardBody)
+              .get("IsValidationPass")),
+          "0x81A0 auto-expires stale ACTIVE session past TTL and unlocks re-entry");
+
+      // 4. Switching back to town auto-reclaims orphaned ACTIVE session on next 0x81A0
+      ttlHero.currentStage("Ep01Village01");
+      check(Boolean.TRUE.equals(
+          dispatchAndDecode(huntDb, ttlHero, P12CombatStageService.OP_START_EVENT_STAGE, rewardBody)
+              .get("IsValidationPass")),
+          "returning to town auto-expires orphaned ACTIVE session on next 0x81A0");
+    } finally {
+      StageEventLimitStore.resetClock();
+      onlineChannel.finishAndReleaseAll();
+      P12WaveRouter.shutdownBatchEngine(huntDb);
+      huntDb.close();
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(Path.of(dbPath + "-wal"));
+      Files.deleteIfExists(Path.of(dbPath + "-shm"));
+      Files.deleteIfExists(dir);
+    }
+  }
+
+  private static long readCharacterLongColumn(Database db, int characterId, String column)
+      throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement("SELECT " + column + " FROM game_character WHERE id = ?")) {
+      ps.setInt(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getLong(1) : -1L;
+      }
+    }
+  }
+
+  private static int countHuntingRewardLedgerRows(Database db, int characterId) throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement(
+            "SELECT COUNT(*) FROM g12_npc_hunting_reward_ledger WHERE character_id = ?")) {
+      ps.setInt(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
+    }
+  }
+
+  private static String readHuntingSessionState(Database db, int characterId) throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement(
+            "SELECT state FROM g12_npc_hunting_session WHERE character_id = ?")) {
+      ps.setInt(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getString(1) : "";
+      }
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path dir = Files.createTempDirectory("jfzr-loop-g12-");
     Path dbPath = dir.resolve("g12.db");
@@ -1251,6 +1447,7 @@ public final class LoopG12StageRankingEventRegression {
       verifyLifecycleBridgeEndToEnd();
       verifyDiceRoundAndVillageDpsGuards(db, dao);
       verifyTransformRechallengeAndLobbyReady(db, dao);
+      verifyHuntingSessionTtlWhitelistAndAuthoritativeRewards();
       System.out.println("{\"loopG12Assertions\":" + assertions + ",\"status\":\"PASS\"}");
     } finally {
       P12WaveRouter.shutdownBatchEngine(db);
