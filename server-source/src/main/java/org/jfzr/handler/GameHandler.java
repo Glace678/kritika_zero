@@ -510,25 +510,43 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
       return;
     }
     if (target.preparation() == Preparation.UNREGISTERED) {
+      if (blockNonOwner(session, packet, target) || blockDuringLoading(session, packet, target)) {
+        return;
+      }
       recordUnregisteredOpcode(session, packet, target);
       return;
     }
     dispatchTarget(session, packet, target, solo);
   }
 
+  private boolean blockNonOwner(Session session, Packet packet, Target<GameHandler> target) {
+    if (session != null
+        && !session.isRevoked()
+        && this.ctx.sessions().isActiveAccountOwner(session)) {
+      return false;
+    }
+    log.warn(
+        "[Game] blocked non-owner packet route={} op={} session={} account={}",
+        target.name(),
+        packet.opcodeHex(),
+        sessionId(session),
+        sessionAccount(session));
+    closeChannelQuietly(session);
+    return true;
+  }
+
+  private boolean blockDuringLoading(Session session, Packet packet, Target<GameHandler> target) {
+    if (session.gate() != null && session.gate().isOpen() && !target.allowDuringLoading()) {
+      recordLoadingGateBlocked(session, packet, target);
+      return true;
+    }
+    return false;
+  }
+
   void dispatchTarget(
       Session session, Packet packet, Target<GameHandler> target, boolean solo) {
     int op = packet.opcode();
-    if (session == null
-        || session.isRevoked()
-        || !this.ctx.sessions().isActiveAccountOwner(session)) {
-      log.warn(
-          "[Game] blocked non-owner packet route={} op={} session={} account={}",
-          target.name(),
-          packet.opcodeHex(),
-          sessionId(session),
-          sessionAccount(session));
-      closeChannelQuietly(session);
+    if (blockNonOwner(session, packet, target)) {
       return;
     }
     if (target.requiresCharacter() && session.characterId() <= 0) {
@@ -540,8 +558,7 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
           session.account());
       return;
     }
-    if (session.gate() != null && session.gate().isOpen() && !target.allowDuringLoading()) {
-      recordLoadingGateBlocked(session, packet, target);
+    if (blockDuringLoading(session, packet, target)) {
       return;
     }
     try {
