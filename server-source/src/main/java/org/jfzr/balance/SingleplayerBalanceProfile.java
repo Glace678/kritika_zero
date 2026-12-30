@@ -48,15 +48,21 @@ public final class SingleplayerBalanceProfile {
     }
 
     public long scaleFee(long nativeFee, int bps) {
+      if (bps < 0 || bps > 50_000) {
+        throw new IllegalArgumentException("Fee BPS out of bounds: " + bps);
+      }
       if (nativeFee <= 0 || bps == 0) {
         return 0L;
       }
-
       if (bps == 10_000) {
         return nativeFee;
       }
-
-      return Math.max(1L, Math.floorDiv(Math.multiplyExact(nativeFee, (long) bps), 10_000L));
+      long quotient = nativeFee / 10_000L;
+      long remainder = nativeFee % 10_000L;
+      long scaled =
+          Math.addExact(
+              Math.multiplyExact(quotient, (long) bps), (remainder * (long) bps) / 10_000L);
+      return Math.max(1L, scaled);
     }
   }
 
@@ -261,7 +267,7 @@ public final class SingleplayerBalanceProfile {
     this.critHardCap = critHardCap;
     this.backAttackMin = backAttackMin;
     this.backAttackMax = backAttackMax;
-    this.difficulties = Map.copyOf(Objects.requireNonNull(difficulties));
+    this.difficulties = BalanceProfileValidation.normalizeDifficulties(difficulties);
     this.fees = Objects.requireNonNull(fees);
     this.toughnessVulnerableMultiplier = toughnessVulnerableMultiplier;
     this.toughnessNormalHpShare = toughnessNormalHpShare;
@@ -337,16 +343,19 @@ public final class SingleplayerBalanceProfile {
    */
   public double armorReduction(
       int attackerLevel, double armor, double armorBasisK, double nativeReduction) {
+    double safeNative =
+        Double.isFinite(nativeReduction) ? Math.clamp(nativeReduction, 0.0, 1.0) : 0.0;
     if (!active || attackerLevel < armorCurveMinLevel) {
-      return nativeReduction;
+      return safeNative;
     }
-
+    if (!Double.isFinite(armor) || !Double.isFinite(armorBasisK)) {
+      return safeNative;
+    }
     double safeArmor = Math.max(0.0, armor);
     double denom = safeArmor + armorKMultiplier * Math.max(1.0, armorBasisK);
     if (!Double.isFinite(denom) || denom <= 0.0) {
-      return nativeReduction;
+      return safeNative;
     }
-
     return Math.min(armorReductionCap, safeArmor / denom);
   }
 
