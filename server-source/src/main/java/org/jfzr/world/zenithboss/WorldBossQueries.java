@@ -85,8 +85,7 @@ public final class WorldBossQueries {
               .fieldTag("EndTime").u16(Phase8EconomyCodec.DATETIME_TAG).u64(endTicks)
               .toByteArray());
     } catch (SQLException failure) {
-      LoggerFactory.getLogger(WorldBossQueries.class).warn("WorldBoss info query failed", failure);
-      return Phase8EconomyCodec.worldBossInfoEmpty();
+      throw new IllegalStateException("WorldBoss info query failed", failure);
     }
   }
 
@@ -110,8 +109,7 @@ public final class WorldBossQueries {
               .u8(claimed ? 1 : 0)
               .toByteArray());
     } catch (SQLException failure) {
-      LoggerFactory.getLogger(WorldBossQueries.class).warn("WorldBoss reward query failed", failure);
-      return Phase8EconomyCodec.worldBossRewardEmpty();
+      throw new IllegalStateException("WorldBoss reward query failed", failure);
     }
   }
 
