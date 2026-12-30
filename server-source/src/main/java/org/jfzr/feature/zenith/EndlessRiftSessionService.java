@@ -48,6 +48,7 @@ public final class EndlessRiftSessionService {
       OP_RIFT_ENTER, OP_RIFT_MOVE, OP_RIFT_PROGRESS,
       OP_RIFT_CLAIM_REWARD, OP_RIFT_STATUS, OP_RIFT_EXIT);
 
+  public static final int MAX_FLOOR = 1000;
   public static final int MAX_BLESSINGS = 6;
   public static final int BLESSING_OFFER_SIZE = 3;
 
@@ -122,7 +123,11 @@ public final class EndlessRiftSessionService {
     }
 
     void advanceFloorLocked() {
-      this.floor++;
+      int nextFloor = this.floor + 1;
+      if (nextFloor <= 0 || nextFloor > MAX_FLOOR) {
+        throw new IllegalStateException("Rift floor out of bounds: " + nextFloor);
+      }
+      this.floor = nextFloor;
       this.doorMasks = RiftPreview.generateTopology(floorRng.nextLong());
       this.currentCell = 0;
       this.bossCell = GRID * GRID - 1;
@@ -181,8 +186,8 @@ public final class EndlessRiftSessionService {
   }
 
   public static List<RiftAffix> resolveAffixes(long weekId, long runSeed, int floor) {
-    if (floor <= 0) {
-      throw new IllegalArgumentException("Rift floor must be positive: " + floor);
+    if (floor <= 0 || floor > MAX_FLOOR) {
+      throw new IllegalArgumentException("Rift floor must be within 1.." + MAX_FLOOR + ": " + floor);
     }
     int targetCount = 1;
     if (floor >= 6) {
@@ -255,8 +260,8 @@ public final class EndlessRiftSessionService {
   public RiftFloorState moveDirection(long characterId, int dir) {
     MutableSession s = require(characterId);
     synchronized (s) {
-      if (s.phase == FloorPhase.EXITED) {
-        throw new IllegalStateException("Rift session already exited");
+      if (s.phase == FloorPhase.EXITED || s.phase == FloorPhase.FLOOR_CLEARED) {
+        throw new IllegalStateException("Rift session cannot move in phase " + s.phase);
       }
       if (dir < 0 || dir > 3 || (s.doorMasks[s.currentCell] & (1 << dir)) == 0) {
         throw new IllegalArgumentException("Door closed in direction " + dir);
@@ -266,6 +271,8 @@ public final class EndlessRiftSessionService {
       s.currentCell = r * GRID + c;
       if (s.currentCell == s.bossCell) {
         s.phase = FloorPhase.BOSS_READY;
+      } else if (s.phase == FloorPhase.BOSS_READY) {
+        s.phase = FloorPhase.EXPLORING;
       }
       return s.snapshot();
     }
@@ -277,6 +284,10 @@ public final class EndlessRiftSessionService {
       if (s.phase == FloorPhase.EXITED) {
         throw new IllegalStateException("Rift session already exited");
       }
+      if (bossDefeated && (s.phase != FloorPhase.BOSS_READY || s.currentCell != s.bossCell)) {
+        throw new IllegalStateException(
+            "Cannot clear rift floor before reaching boss cell: phase=" + s.phase + ", cell=" + s.currentCell);
+      }
       FisherPolicy.Update u = s.bossPolicy.observe(dodgeLane);
       s.lastEntropy = u.entropy();
       if (bossDefeated) {
@@ -285,7 +296,9 @@ public final class EndlessRiftSessionService {
         s.phase = FloorPhase.FLOOR_CLEARED;
         s.maxClearedFloor = Math.max(s.maxClearedFloor, clearedFloor);
         s.pendingBlessings = rollBlessingChoices(s.seed, clearedFloor, s.ownedBlessings);
-        s.advanceFloorLocked();
+        if (clearedFloor < MAX_FLOOR) {
+          s.advanceFloorLocked();
+        }
       }
       return s.snapshot();
     }
@@ -407,18 +420,36 @@ public final class EndlessRiftSessionService {
   }
 
   public RiftReward claimReward(Database db, long characterId, int floor) {
+    if (floor < 1 || floor > MAX_FLOOR) {
+      return new RiftReward(false, false, floor, 0, 0);
+    }
     MutableSession s = sessions.get(characterId);
     if (s == null && db != null) {
       resumeRun(db, characterId);
       s = sessions.get(characterId);
     }
-    if (s == null || floor <= 0 || floor > s.maxClearedFloor) {
+    if (s == null) {
       return new RiftReward(false, false, floor, 0, 0);
     }
-    int gold = 100 * floor;
-    int shards = 2 + floor;
+    int maxCleared;
+    long seed;
+    synchronized (s) {
+      maxCleared = s.maxClearedFloor;
+      seed = s.seed;
+    }
+    if (floor > maxCleared) {
+      return new RiftReward(false, false, floor, 0, 0);
+    }
+    int gold;
+    int shards;
+    try {
+      gold = Math.multiplyExact(100, floor);
+      shards = Math.addExact(2, floor);
+    } catch (ArithmeticException overflow) {
+      return new RiftReward(false, false, floor, 0, 0);
+    }
     if (db != null) {
-      return claimRewardDb(db, characterId, s.seed, floor, gold, shards);
+      return claimRewardDb(db, characterId, seed, floor, gold, shards);
     }
     if (!s.claimedFloors.add(floor)) {
       return new RiftReward(false, true, floor, 0, 0);
@@ -688,13 +719,20 @@ public final class EndlessRiftSessionService {
         if (!rs.next()) {
           return null;
         }
+        int savedFloor = rs.getInt(3);
+        if (savedFloor <= 0 || savedFloor > MAX_FLOOR) {
+          throw new IllegalStateException("Invalid persisted rift floor: " + savedFloor);
+        }
+        int savedMaxCleared = rs.getInt(5);
+        if (savedMaxCleared < 0 || savedMaxCleared > MAX_FLOOR) {
+          throw new IllegalStateException("Invalid persisted max cleared rift floor: " + savedMaxCleared);
+        }
         MutableSession s = new MutableSession(characterId, rs.getLong(1), rs.getLong(2));
-        int savedFloor = Math.max(1, rs.getInt(3));
         while (s.floor < savedFloor) {
           s.advanceFloorLocked();
         }
         s.currentCell = Math.clamp(rs.getInt(4), 0, GRID * GRID - 1);
-        s.maxClearedFloor = Math.max(0, rs.getInt(5));
+        s.maxClearedFloor = savedMaxCleared;
         s.phase = parsePhase(rs.getString(6));
         s.pendingBlessings = parseCsv(rs.getString(7));
         return s;
