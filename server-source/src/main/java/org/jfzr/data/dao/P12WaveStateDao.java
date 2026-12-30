@@ -11,6 +11,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.Map;
+import java.util.Set;
 import org.jfzr.admin.SqliteWriteBatchEngine;
 import org.jfzr.data.Database;
 import org.jfzr.feature.WriteTxn;
@@ -360,11 +361,11 @@ public final class P12WaveStateDao {
     WaveSocialState.upsertFriendRelation(this, characterId, targetName, relationType, memo);
   }
 
-  public void deleteFriendRelation(int characterId, String targetName) {
-    WaveSocialState.deleteFriendRelation(this, characterId, targetName);
+  public void deleteFriendRelation(int characterId, String targetName, String relationType) {
+    WaveSocialState.deleteFriendRelation(this, characterId, targetName, relationType);
   }
 
-  public Map<String, String> loadFriendRelations(int characterId) {
+  public Map<String, Set<String>> loadFriendRelations(int characterId) {
     return WaveSocialState.loadFriendRelations(this, characterId);
   }
 

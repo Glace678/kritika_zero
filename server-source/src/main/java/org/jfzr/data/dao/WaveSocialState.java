@@ -7,7 +7,9 @@ package org.jfzr.data.dao;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.Map;
+import java.util.Set;
 import org.jfzr.pvp.arena.PracticeRating;
 
 final class WaveSocialState {
@@ -117,9 +119,8 @@ final class WaveSocialState {
         "INSERT INTO p12_friend_relation "
             + "(character_id, target_name, relation_type, memo, updated_at) "
             + "VALUES (?, ?, ?, ?, ?) "
-            + "ON CONFLICT(character_id, target_name) DO UPDATE SET "
-            + "relation_type = excluded.relation_type, memo = excluded.memo, "
-            + "updated_at = excluded.updated_at";
+            + "ON CONFLICT(character_id, relation_type, target_name) DO UPDATE SET "
+            + "memo = excluded.memo, updated_at = excluded.updated_at";
     storage.runWrite(
         true,
         connection -> {
@@ -135,33 +136,38 @@ final class WaveSocialState {
         });
   }
 
-  static void deleteFriendRelation(P12WaveStateDao storage, int characterId, String targetName) {
+  static void deleteFriendRelation(
+      P12WaveStateDao storage, int characterId, String targetName, String relationType) {
     String deleteSql =
-        "DELETE FROM p12_friend_relation WHERE character_id = ? AND target_name = ?";
+        "DELETE FROM p12_friend_relation "
+            + "WHERE character_id = ? AND target_name = ? AND relation_type = ?";
     storage.runWrite(
         true,
         connection -> {
           try (PreparedStatement statement = connection.prepareStatement(deleteSql)) {
             statement.setInt(1, characterId);
             statement.setString(2, targetName);
+            statement.setString(3, relationType);
             statement.executeUpdate();
           }
           return null;
         });
   }
 
-  static Map<String, String> loadFriendRelations(P12WaveStateDao storage, int characterId) {
+  static Map<String, Set<String>> loadFriendRelations(P12WaveStateDao storage, int characterId) {
     String selectSql =
         "SELECT target_name, relation_type FROM p12_friend_relation "
-            + "WHERE character_id = ? ORDER BY target_name";
+            + "WHERE character_id = ? ORDER BY target_name, relation_type";
     return storage.runRead(
         connection -> {
-          LinkedHashMap<String, String> relations = new LinkedHashMap<>();
+          LinkedHashMap<String, Set<String>> relations = new LinkedHashMap<>();
           try (PreparedStatement statement = connection.prepareStatement(selectSql)) {
             statement.setInt(1, characterId);
             try (ResultSet rows = statement.executeQuery()) {
               while (rows.next()) {
-                relations.put(rows.getString(1), rows.getString(2));
+                relations
+                    .computeIfAbsent(rows.getString(1), ignored -> new LinkedHashSet<>())
+                    .add(rows.getString(2));
               }
             }
           }

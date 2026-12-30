@@ -5,6 +5,7 @@
 package org.jfzr.data.dao;
 
 import java.sql.Connection;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.WeakHashMap;
@@ -59,7 +60,90 @@ final class WaveStateSchema {
       }
       ensureEscrowDiaColumns(connection, statement);
       ensureGuildCompetitionColumns(connection, statement);
+      ensureFriendRelationCompositePk(connection, statement);
     }
+  }
+
+  private static void ensureFriendRelationCompositePk(Connection connection, Statement statement)
+      throws SQLException {
+    if (!needsFriendRelationPkMigration(connection)) {
+      return;
+    }
+    statement.execute("SAVEPOINT p12_friend_relation_pk_migrate");
+    try {
+      rebuildFriendRelationTable(statement);
+      statement.execute("RELEASE SAVEPOINT p12_friend_relation_pk_migrate");
+    } catch (SQLException failure) {
+      try {
+        statement.execute("ROLLBACK TO SAVEPOINT p12_friend_relation_pk_migrate");
+        statement.execute("RELEASE SAVEPOINT p12_friend_relation_pk_migrate");
+      } catch (SQLException rollbackFailure) {
+        failure.addSuppressed(rollbackFailure);
+      }
+      throw failure;
+    }
+  }
+
+  private static boolean needsFriendRelationPkMigration(Connection connection) throws SQLException {
+    boolean hasCharId = false;
+    boolean hasTargetName = false;
+    boolean hasRelationType = false;
+    boolean hasMemo = false;
+    boolean hasUpdatedAt = false;
+    int pkCount = 0;
+    int charPk = 0;
+    int relPk = 0;
+    int targetPk = 0;
+    try (Statement pragma = connection.createStatement();
+        ResultSet rows = pragma.executeQuery("PRAGMA table_info(p12_friend_relation)")) {
+      while (rows.next()) {
+        String name = rows.getString("name");
+        int pk = rows.getInt("pk");
+        if (pk > 0) {
+          pkCount++;
+        }
+        switch (name) {
+          case "character_id" -> {
+            hasCharId = true;
+            charPk = pk;
+          }
+          case "target_name" -> {
+            hasTargetName = true;
+            targetPk = pk;
+          }
+          case "relation_type" -> {
+            hasRelationType = true;
+            relPk = pk;
+          }
+          case "memo" -> hasMemo = true;
+          case "updated_at" -> hasUpdatedAt = true;
+          default -> {}
+        }
+      }
+    }
+    boolean expectedColumns =
+        hasCharId && hasTargetName && hasRelationType && hasMemo && hasUpdatedAt;
+    boolean hasCompositePk = pkCount == 3 && charPk == 1 && relPk == 2 && targetPk == 3;
+    return expectedColumns && !hasCompositePk;
+  }
+
+  private static void rebuildFriendRelationTable(Statement statement) throws SQLException {
+    statement.execute("DROP TABLE IF EXISTS p12_friend_relation_v2");
+    statement.execute(
+        "CREATE TABLE p12_friend_relation_v2 ("
+            + "character_id INTEGER NOT NULL,"
+            + "target_name TEXT NOT NULL,"
+            + "relation_type TEXT NOT NULL,"
+            + "memo TEXT NOT NULL DEFAULT '',"
+            + "updated_at INTEGER NOT NULL,"
+            + "PRIMARY KEY (character_id, relation_type, target_name))");
+    statement.execute(
+        "INSERT INTO p12_friend_relation_v2 "
+            + "(character_id, target_name, relation_type, memo, updated_at) "
+            + "SELECT character_id, target_name, relation_type, memo, updated_at "
+            + "FROM p12_friend_relation");
+    statement.execute("DROP TABLE p12_friend_relation");
+    statement.execute("ALTER TABLE p12_friend_relation_v2 RENAME TO p12_friend_relation");
   }
 
   private static void ensureGuildCompetitionColumns(Connection connection, Statement statement)
@@ -108,7 +192,7 @@ final class WaveStateSchema {
         + "relation_type TEXT NOT NULL,"
         + "memo TEXT NOT NULL DEFAULT '',"
         + "updated_at INTEGER NOT NULL,"
-        + "PRIMARY KEY (character_id, target_name))",
+        + "PRIMARY KEY (character_id, relation_type, target_name))",
     "CREATE TABLE IF NOT EXISTS p12_cash_exchange_order ("
         + "order_id INTEGER PRIMARY KEY AUTOINCREMENT,"
         + "character_id INTEGER NOT NULL,"

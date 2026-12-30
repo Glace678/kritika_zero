@@ -18,6 +18,7 @@ import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -68,6 +69,10 @@ public final class ZenithSocialRegression {
     session.account(login);
     session.playerSerial(id + 800);
     return session;
+  }
+
+  private boolean hasRelation(int characterId, String targetName, String relationType) {
+    return dao.loadFriendRelations(characterId).getOrDefault(targetName, Set.of()).contains(relationType);
   }
 
   private void check(boolean condition, String context) {
@@ -265,13 +270,13 @@ public final class ZenithSocialRegression {
     ack(casey, 0x72DA, new byte[] {0});
 
     expect(bob, 0x0E4C, pair("Rain", "Snow"), true);
-    check("FRIEND".equals(dao.loadFriendRelations(102).get("Rain")), "pending friend row missing");
+    check(hasRelation(102, "Rain", "FRIEND"), "pending friend row missing");
     expect(casey, 0xED55, friendResp(0, "Snow", "Rain"), true);
     check(dao.loadFriendRelations(102).get("Rain") == null, "declined friend row not deleted");
     expect(casey, 0xED55, friendResp(0, "Snow", "Rain"), false);
 
     expect(bob, 0xD2A3, target("Casey", 1030L), true);
-    check("BEST_FRIEND".equals(dao.loadFriendRelations(102).get("Casey")), "pending best row missing");
+    check(hasRelation(102, "Casey", "BEST_FRIEND"), "pending best row missing");
     expect(casey, 0xA682, bestResp(0, SECOND, "Bob"), true);
     check(dao.loadFriendRelations(102).get("Casey") == null, "declined best row not deleted");
     expect(casey, 0xA682, bestResp(0, SECOND, "Bob"), false);
@@ -279,12 +284,12 @@ public final class ZenithSocialRegression {
     expect(bob, 0x0E4C, pair("Rain", "Snow"), true);
     expect(casey, 0xED55, friendResp(1, "Snow", "Rain"), true);
     expect(casey, 0xED55, friendResp(0, "Snow", "Rain"), false);
-    check("FRIEND".equals(dao.loadFriendRelations(102).get("Rain")), "established friend row deleted");
+    check(hasRelation(102, "Rain", "FRIEND"), "established friend row deleted");
 
     expect(bob, 0xD2A3, target("Casey", 1030L), true);
     expect(casey, 0xA682, bestResp(1, SECOND, "Bob"), true);
     expect(casey, 0xA682, bestResp(0, SECOND, "Bob"), false);
-    check("BEST_FRIEND".equals(dao.loadFriendRelations(102).get("Casey")), "established best row deleted");
+    check(hasRelation(102, "Casey", "BEST_FRIEND"), "established best row deleted");
 
     expect(bob, P12FriendMentorService.OP_DELETE_FRIEND, pair("Rain", "Snow"), true);
     check(dao.loadFriendRelations(103).get("Snow") == null, "casey friend row not cleared on bob delete");
@@ -362,7 +367,7 @@ public final class ZenithSocialRegression {
     expect(bob, 0xF391, wide("Wind"), true);
     check(dao.loadFriendRelations(101).isEmpty(), "alice friendly rows not cleared when bob blocked");
     var bobAfterBlock = dao.loadFriendRelations(102);
-    check(bobAfterBlock.size() == 1 && "BLOCKED".equals(bobAfterBlock.get("Wind")),
+    check(bobAfterBlock.size() == 1 && Set.of("BLOCKED").equals(bobAfterBlock.get("Wind")),
         "bob should keep only BLOCKED row after blocking");
     for (int mode : new int[] {1, 2}) {
       expect(alice, 0xED55, friendResp(mode, "Snow", "Wind"), false);
@@ -380,7 +385,7 @@ public final class ZenithSocialRegression {
       for (int mode : new int[] {1, 2}) {
         expect(alice, 0xED55, friendResp(mode, "Snow", "Wind"), false);
       }
-      check("BLOCKED".equals(dao.loadFriendRelations(101).get("Snow")),
+      check(hasRelation(101, "Snow", "BLOCKED"),
           "alice block row overwritten by friend accept");
     } finally {
       try (Connection conn = db.open(); Statement st = conn.createStatement()) {
@@ -475,13 +480,13 @@ public final class ZenithSocialRegression {
     expect(bob, 0xD2A3, target("Casey", 1030), true);
     byte[] caseyAccept = new PacketWriter().u32(2).u64(SECOND).bytes(wide("Bob")).toByteArray();
     expect(casey, 0xA682, caseyAccept, true);
-    check("BEST_FRIEND".equals(dao.loadFriendRelations(102).get("Casey")), "bob best friend Casey");
-    check("BEST_FRIEND".equals(dao.loadFriendRelations(103).get("Bob")), "casey best friend Bob");
+    check(hasRelation(102, "Casey", "BEST_FRIEND"), "bob best friend Casey");
+    check(hasRelation(103, "Bob", "BEST_FRIEND"), "casey best friend Bob");
     expect(casey, 0x5CC9, EMPTY, true);
 
     expect(bob, 0xF391, wide("Rain"), true);
     var bobRelations = dao.loadFriendRelations(102);
-    check("BLOCKED".equals(bobRelations.get("Rain")), "bob blocked Rain");
+    check(bobRelations.getOrDefault("Rain", Set.of()).contains("BLOCKED"), "bob blocked Rain");
     check(!bobRelations.containsKey("Casey"), "blocking cleared bob's BEST_FRIEND to Casey");
     expect(casey, 0x0E4C, pair("Snow", "Rain"), false);
     expect(casey, 0xD2A3, target("Bob", SECOND), false);
@@ -502,6 +507,29 @@ public final class ZenithSocialRegression {
     expect(bob, 0x2A79, wide("Rain"), true);
     expect(casey, 0x0E4C, pair("Snow", "Rain"), true);
     expect(casey, 0xD2A3, target("Bob", SECOND), true);
+  }
+
+  private void inv08SameNameBlockPreservesBestFriend() throws Exception {
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("INSERT INTO account(id,login) VALUES(1040,'Charlie')");
+      st.execute("INSERT INTO game_character(id,account_id,slot_index,name,level) VALUES(106,1040,0,'Bob',40)");
+    }
+    Session charlie = actor(106, 1040L, "Charlie");
+    expect(alice, 0xD2A3, target("Bob", SECOND), true);
+    expect(bob, 0xA682, bestResp(2, FIRST, "Alice"), true);
+    expect(alice, 0x0E4C, pair("Bob", "Wind"), true);
+    expect(charlie, 0xED55, friendResp(1, "Wind", "Bob"), true);
+    expect(alice, 0xF391, wide("Bob"), true);
+    var aliceRelations = dao.loadFriendRelations(101);
+    check(Set.of("BEST_FRIEND", "BLOCKED").equals(aliceRelations.get("Bob")),
+        "INV-08: alice must retain BEST_FRIEND(Bob) and BLOCKED(Bob) while dropping FRIEND(Bob)");
+    check(hasRelation(102, "Alice", "BEST_FRIEND"), "INV-08: bob best friend Alice preserved");
+    check(dao.loadFriendRelations(106).isEmpty(), "INV-08: charlie FRIEND(Wind) cleared");
+    expect(alice, 0x5CC9, EMPTY, true);
+    expect(bob, 0x4FB4, wide("Alice"), true);
+    expect(alice, 0x0E4C, pair("Bob", "Wind"), false);
+    expect(alice, 0x2A79, wide("Bob"), true);
+    expect(alice, 0x65EF, EMPTY, true);
   }
 
   private void mentorAccountBlocklistFlow() throws Exception {
@@ -671,7 +699,7 @@ public final class ZenithSocialRegression {
     check(number(application, "RequesterOidAccount") == 1L, "wrong sender directory");
     byte[] response = new PacketWriter().u32(2).u64(1L).bytes(wide("p14qa_north")).toByteArray();
     expect(south, 0xA682, response, true);
-    check("BEST_FRIEND".equals(dao.loadFriendRelations(2).get("p14qa_north")), "reciprocal row");
+    check(hasRelation(2, "p14qa_north", "BEST_FRIEND"), "reciprocal row");
     System.out.printf("{\"friend_business_sha256\":\"%s\",\"counts\":[%s,%s,%s]}%n", hash, before, denied, after);
     var firstVisit = expect(north, 0xD634, EMPTY, true);
     expect(north, 0xD634, EMPTY, false);
@@ -1005,6 +1033,7 @@ public final class ZenithSocialRegression {
     mentors();
 
     blockedSocialAndBestCleanup();
+    inv08SameNameBlockPreservesBestFriend();
     mentorAccountBlocklistFlow();
     tutorial();
     events();

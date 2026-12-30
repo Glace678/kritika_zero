@@ -66,6 +66,11 @@ public final class P12AllWavesRegression {
     }
   }
 
+  private static boolean hasRelation(
+      P12WaveStateDao stateDao, int characterId, String targetName, String relationType) {
+    return stateDao.loadFriendRelations(characterId).getOrDefault(targetName, Set.of()).contains(relationType);
+  }
+
   private static Session makeSession(int characterId, int serial, String accountName) {
     Session clientSession = new Session("p12-test-" + characterId, null, null);
     clientSession.characterId(characterId);
@@ -175,7 +180,7 @@ public final class P12AllWavesRegression {
             new PacketWriter().bytes(RoleListBuilder.wstr("SoulMate")).u64(998878L).toByteArray()),
         sink::add);
     check(
-        "BEST_FRIEND".equals(stateDao.loadFriendRelations(characterId).get("SoulMate")),
+        hasRelation(stateDao, characterId, "SoulMate", "BEST_FRIEND"),
         "Wave 3 BestFriend persisted");
 
     Session bestPal = makeSession(7002, 42002, "BestPal");
@@ -189,7 +194,7 @@ public final class P12AllWavesRegression {
             new PacketWriter().bytes(RoleListBuilder.wstr("AetherTester")).u64(42014002L).toByteArray()),
         sink::add);
     check(
-        "BEST_FRIEND".equals(stateDao.loadFriendRelations(7002).get("AetherTester")),
+        hasRelation(stateDao, 7002, "AetherTester", "BEST_FRIEND"),
         "BestPal incoming best-friend invite persisted");
 
     sink.clear();
@@ -252,7 +257,7 @@ public final class P12AllWavesRegression {
                 database, clientSession, P12FriendMentorService.OP_RESP_ADD_BEST_FRIEND, declineEstablishedBf)),
         "decline must reject established reciprocal best friend");
     check(
-        "BEST_FRIEND".equals(stateDao.loadFriendRelations(7002).get("AetherTester")),
+        hasRelation(stateDao, 7002, "AetherTester", "BEST_FRIEND"),
         "decline must not delete peer row of established best friend");
 
     check(
@@ -520,8 +525,8 @@ public final class P12AllWavesRegression {
                 P12FriendMentorService.OP_ADD_BLOCKING,
                 RoleListBuilder.wstr("BlockChar"))),
         "host blocks BlockChar");
-    Map<String, String> hostRelations = stateDao.loadFriendRelations(host.characterId());
-    check("BLOCKED".equals(hostRelations.get("BlockChar")), "BlockChar recorded as BLOCKED");
+    Map<String, Set<String>> hostRelations = stateDao.loadFriendRelations(host.characterId());
+    check(hostRelations.getOrDefault("BlockChar", Set.of()).contains("BLOCKED"), "BlockChar recorded as BLOCKED");
     check(!hostRelations.containsKey("BlockLogin"), "blocking cleared BEST_FRIEND to BlockLogin");
 
     byte[] addFriendBody =
@@ -629,8 +634,10 @@ public final class P12AllWavesRegression {
             database, peer, P12SocialService.OP_ADD_BLOCKING, RoleListBuilder.wstr("HostChar"))),
         "peer blocks host");
     check(stateDao.loadFriendRelations(7007).isEmpty(), "host friendly rows cleared on block");
-    Map<String, String> peerAfterBlock = stateDao.loadFriendRelations(7006);
-    check(peerAfterBlock.size() == 1 && "BLOCKED".equals(peerAfterBlock.get("HostChar")),
+    Map<String, Set<String>> peerAfterBlock = stateDao.loadFriendRelations(7006);
+    check(
+        peerAfterBlock.size() == 1
+            && Set.of("BLOCKED").equals(peerAfterBlock.get("HostChar")),
         "peer retains only BLOCKED row");
     for (int mode : new int[] {1, 2}) {
       byte[] forgedFriend = new PacketWriter()
@@ -1653,6 +1660,101 @@ public final class P12AllWavesRegression {
     check(P12WaveRouter.batchEngineFor(database) == null, "shutdownBatchEngine cleans registry");
   }
 
+  private static void verifyFriendRelationCompositePkAndMigration(Path path) throws Exception {
+    try (Database migDb = new Database(path.toString())) {
+      try {
+        migDb.applySchema();
+        try (Connection conn = migDb.open(); Statement st = conn.createStatement()) {
+          st.execute("CREATE TABLE p12_friend_relation("
+              + "character_id INTEGER NOT NULL, target_name TEXT NOT NULL, relation_type TEXT NOT NULL,"
+              + " memo TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL,"
+              + " PRIMARY KEY (character_id, target_name))");
+          st.execute("INSERT INTO account(id,login) VALUES(9001,'Alice'),(9002,'Bob'),(9003,'Charlie')");
+          st.execute("INSERT INTO game_character(id,account_id,slot_index,name,level) VALUES"
+              + "(8001,9001,0,'A1',50),(8002,9002,0,'B1',50),(8003,9003,0,'Bob',50)");
+          st.execute("INSERT INTO p12_friend_relation VALUES"
+              + "(8001,'Bob','BEST_FRIEND','bf-memo',111),"
+              + "(8002,'Alice','BEST_FRIEND','peer-memo',222),"
+              + "(8001,'OtherFriend','FRIEND','f-memo',333)");
+        }
+        P12WaveStateDao dao = new P12WaveStateDao(migDb, P12WaveRouter.batchEngineFor(migDb));
+        Map<String, Set<String>> migrated = dao.loadFriendRelations(8001);
+        check(Set.of("BEST_FRIEND").equals(migrated.get("Bob")), "legacy BEST_FRIEND preserved after PK migration");
+        check(Set.of("FRIEND").equals(migrated.get("OtherFriend")), "legacy FRIEND preserved after PK migration");
+        try (Connection conn = migDb.open();
+            Statement st = conn.createStatement();
+            var rs = st.executeQuery("PRAGMA table_info(p12_friend_relation)")) {
+          int charPk = 0;
+          int relPk = 0;
+          int targetPk = 0;
+          while (rs.next()) {
+            switch (rs.getString("name")) {
+              case "character_id" -> charPk = rs.getInt("pk");
+              case "relation_type" -> relPk = rs.getInt("pk");
+              case "target_name" -> targetPk = rs.getInt("pk");
+              default -> {}
+            }
+          }
+          check(charPk == 1 && relPk == 2 && targetPk == 3,
+              "migrated p12_friend_relation has 3-column PK (character_id, relation_type, target_name)");
+        }
+        try (Connection conn = migDb.open();
+            Statement st = conn.createStatement();
+            var rs = st.executeQuery("SELECT memo, updated_at FROM p12_friend_relation "
+                + "WHERE character_id=8001 AND target_name='Bob' AND relation_type='BEST_FRIEND'")) {
+          check(rs.next() && "bf-memo".equals(rs.getString(1)) && rs.getLong(2) == 111L,
+              "legacy memo and timestamp preserved after PK migration");
+        }
+        // DAO upsert/delete with coexisting relation types on same target_name
+        dao.upsertFriendRelation(8001, "Bob", "BLOCKED", "block-memo");
+        Map<String, Set<String>> coexisting = dao.loadFriendRelations(8001);
+        check(coexisting.get("Bob").contains("BEST_FRIEND") && coexisting.get("Bob").contains("BLOCKED"),
+            "DAO supports coexisting BEST_FRIEND and BLOCKED for same target_name");
+        dao.deleteFriendRelation(8001, "Bob", "BLOCKED");
+        check(Set.of("BEST_FRIEND").equals(dao.loadFriendRelations(8001).get("Bob")),
+            "deleteFriendRelation removes only specified relationType");
+
+        // INV-08: A1 adds C1 (char name 'Bob', account 'Charlie') as FRIEND, then blocks C1
+        Session a1 = makeSession(8001, 48001, "Alice");
+        a1.accountId(9001L);
+        Session b1 = makeSession(8002, 48002, "Bob");
+        b1.accountId(9002L);
+        Session c1 = makeSession(8003, 48003, "Charlie");
+        c1.accountId(9003L);
+        byte[] addC1Friend = new PacketWriter()
+            .bytes(RoleListBuilder.wstr("Bob")).bytes(RoleListBuilder.wstr("A1")).toByteArray();
+        byte[] acceptC1Friend = new PacketWriter().u32(1)
+            .bytes(RoleListBuilder.wstr("A1")).bytes(RoleListBuilder.wstr("Bob")).toByteArray();
+        check(replySucceeded(dispatchAndDecode(migDb, a1, P12SocialService.OP_ADD_FRIEND, addC1Friend)),
+            "INV-08: A1 adds C1(Bob) as FRIEND alongside BEST_FRIEND(Bob)");
+        check(replySucceeded(dispatchAndDecode(migDb, c1, P12SocialService.OP_RESPONSE_ADD_FRIEND, acceptC1Friend)),
+            "INV-08: C1 accepts A1 FRIEND");
+        check(replySucceeded(dispatchAndDecode(
+                migDb, a1, P12SocialService.OP_ADD_BLOCKING, RoleListBuilder.wstr("Bob"))),
+            "INV-08: A1 blocks C1(Bob)");
+        Map<String, Set<String>> a1After = dao.loadFriendRelations(8001);
+        check(Set.of("BEST_FRIEND", "BLOCKED").equals(a1After.get("Bob")),
+            "INV-08: A1 keeps both BEST_FRIEND(Bob) and BLOCKED(Bob) and drops FRIEND(Bob)");
+        check(Set.of("BEST_FRIEND").equals(dao.loadFriendRelations(8002).get("Alice")),
+            "INV-08: B1 reciprocal BEST_FRIEND(Alice) intact");
+        check(dao.loadFriendRelations(8003).isEmpty(), "INV-08: C1 FRIEND(A1) cleared on block");
+        check(replySucceeded(dispatchAndDecode(migDb, a1, P12FriendMentorService.OP_SEND_BEST_PRESENT, new byte[0])),
+            "INV-08: A1 can still send best friend present to B1");
+        check(replySucceeded(dispatchAndDecode(
+                migDb, b1, P12FriendMentorService.OP_RECV_BEST_PRESENT, RoleListBuilder.wstr("Alice"))),
+            "INV-08: B1 can still receive best friend present from A1");
+        check(!replySucceeded(dispatchAndDecode(migDb, a1, P12SocialService.OP_ADD_FRIEND, addC1Friend)),
+            "INV-08: A1 cannot re-add blocked C1(Bob) as FRIEND");
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(migDb);
+      }
+    } finally {
+      Files.deleteIfExists(path);
+      Files.deleteIfExists(Path.of(path + "-wal"));
+      Files.deleteIfExists(Path.of(path + "-shm"));
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path tempDir = Files.createTempDirectory("jfzr-p12-regression-");
     Path dbPath = tempDir.resolve("p12-isolated.db");
@@ -1660,6 +1762,7 @@ public final class P12AllWavesRegression {
     try {
       Session clientSession = makeSession(7001, 42001, "AetherTester");
       verifyFriendDirectory(tempDir.resolve("friends.db"));
+      verifyFriendRelationCompositePkAndMigration(tempDir.resolve("friend-pk-migrate.db"));
       verifySocialQuotasAndMentorLimits(tempDir.resolve("social-quotas.db"));
       verifyAll482Routes(database, clientSession);
       verifyAll904S2cCatalog();

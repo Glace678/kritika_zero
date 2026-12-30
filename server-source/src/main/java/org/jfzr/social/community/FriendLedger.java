@@ -119,16 +119,17 @@ public final class FriendLedger {
 
   long save(String name, String kind) throws SQLException {
     int limit = quotaLimit(kind);
+    if (FRIEND.equals(kind)) {
+      require(!hasRelation(name, BLOCKED), "conflicting relationship");
+    }
     if (!hasRelation(name, kind)) {
       require(countByKind(kind) < limit, "relation_limit_reached");
     }
     String sql = """
         INSERT INTO p12_friend_relation(character_id,target_name,relation_type,memo,updated_at)
         VALUES(?,?,?,'',?)
-        ON CONFLICT(character_id,target_name) DO UPDATE SET
-          relation_type=excluded.relation_type,updated_at=excluded.updated_at,
-          memo=CASE WHEN relation_type=excluded.relation_type THEN memo ELSE '' END
-        WHERE relation_type=excluded.relation_type OR excluded.relation_type='BLOCKED'
+        ON CONFLICT(character_id,relation_type,target_name) DO UPDATE SET
+          updated_at=excluded.updated_at
         RETURNING rowid
         """;
     try (PreparedStatement statement = connection.prepareStatement(sql)) {
@@ -222,6 +223,7 @@ public final class FriendLedger {
   void clearFriendlyRelationsOnBlock(CommunityIdentity target) throws SQLException {
     removeAccountRelations(actor.accountId(), target.login(), BEST);
     removeAccountRelations(target.accountId(), actor.login(), BEST);
+    removeCharacterRelationIfPresent(actor.characterId(), target.name(), FRIEND);
     removeCharacterRelationIfPresent(target.characterId(), actor.name(), FRIEND);
   }
 
