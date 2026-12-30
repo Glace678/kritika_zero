@@ -346,18 +346,6 @@ public final class P12InventoryTransformService {
     return false;
   }
 
-  private static void putOtherPlayerDetails(
-      Session clientSession, Packet packet, String account, Map<String, Object> overrides) {
-    String target = P12WireDecoders.tryReadWideString(packet.body());
-    overrides.put("PlayerId", target.isEmpty() ? account : target);
-    overrides.put("Serial", clientSession.playerSerial());
-    overrides.put("ClassType", "Warrior");
-    overrides.put("GameLevel", 60L);
-    overrides.put("TierAttackPower", 15000L);
-    overrides.put("AttackPowerForSecond", 25000.0F);
-    overrides.put("TotalAttackPower", 25000.0F);
-  }
-
   private static void selectAutoPetFood(P12WaveStateDao stateDao, int characterId,
       Session clientSession, Packet packet, Map<String, Object> overrides) {
     byte[] payload = EconomyEnvelope.body(clientSession, packet, 6, 516);
@@ -380,7 +368,8 @@ public final class P12InventoryTransformService {
       Map<String, Object> overrides) {
     String account = clientSession.account() == null ? "" : clientSession.account();
     if (opcode == OP_OTHER_PLAYER_DETAIL) {
-      putOtherPlayerDetails(clientSession, packet, account, overrides);
+      P12TownConvenienceService.handleOtherPlayerDetail(
+          stateDao, characterId, clientSession, packet, overrides);
       return true;
     }
     if (opcode == OP_PLAY_MINI_SLOT_GAME || opcode == OP_ANSWER_QUIZ || opcode == OP_OPEN_QUIZ_BOX) {
