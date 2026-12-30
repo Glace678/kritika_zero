@@ -101,11 +101,56 @@ public final class StageSettlementMultiBossRegression {
     }
   }
 
+  private static org.jfzr.world.stage.UniversalStageCatalog loadMinimalBossCatalog(
+      String stageId, String sectorId) {
+    try {
+      var dir = java.nio.file.Files.createTempDirectory("multi-boss-stage-");
+      try {
+        var dbDir = dir.resolve("Common/Database");
+        java.nio.file.Files.createDirectories(dbDir.resolve("Stage"));
+        java.nio.file.Files.writeString(
+            dbDir.resolve("Stage/" + stageId + ".xml"),
+            "<allm><Stage><item type=\"Apple::Sdb::StageInfo\">"
+                + "<Id value=\"" + stageId + "\"/><StageType value=\"Normal\"/>"
+                + "<StartingSectorId value=\"" + sectorId + "\"/><StartingPosition value=\"(0,0)\"/>"
+                + "<Level value=\"1\"/><Sectors><item type=\"Apple::Sdb::Sector\">"
+                + "<Id value=\"" + sectorId + "\"/><SectorPath value=\"/Test/S3\"/>"
+                + "<SectorCenterPosition value=\"(0,0,0)\"/><IsBossSector value=\"true\"/>"
+                + "</item></Sectors></item></Stage></allm>");
+        java.nio.file.Files.writeString(
+            dbDir.resolve("StageList.xml"),
+            "<allm><StageList><item type=\"resource\" value=\"/Database/Stage/"
+                + stageId + ".xml\"/></StageList></allm>");
+        return org.jfzr.world.stage.UniversalStageCatalog.load(dir);
+      } finally {
+        try (var walk = java.nio.file.Files.walk(dir)) {
+          walk.sorted(java.util.Comparator.reverseOrder()).forEach(path -> {
+            try {
+              java.nio.file.Files.deleteIfExists(path);
+            } catch (Exception ignored) {
+            }
+          });
+        }
+      }
+    } catch (Exception failure) {
+      throw new IllegalStateException("Failed to build minimal boss catalog", failure);
+    }
+  }
+
   private static void verifySameScreenDualBossRoom(Session owner) {
-    var combat = owner.stageRoom().combat();
+    var catalog = loadMinimalBossCatalog("MultiBossStage", "Sector03");
     owner.channel().eventLoop().submit(() -> {
+      owner.characterId(1);
+      owner.playerSerial(1001);
+      owner.villageEntry(false);
+      owner.currentStage("MultiBossStage");
+      owner.dungeonDifficulty(1);
+      owner.dungeonRunId("run-dual-boss");
+      var combat = owner.stageRoom().combat();
       combat.resetSectorClear();
+      owner.combatSector("Sector03");
       owner.combatBossSector(true);
+      owner.stageRoom().waves().bind(owner, catalog, System.nanoTime());
       combat.setBossSerial(101);
       combat.setBossSerial(102);
       need(StageSettlementCoordinator.isBossSerial(combat, 101), "coordinator must see boss 101");
@@ -125,10 +170,19 @@ public final class StageSettlementMultiBossRegression {
   }
 
   private static void verifyMultiWaveBossRoom(Session owner) {
-    var combat = owner.stageRoom().combat();
+    var catalog = loadMinimalBossCatalog("MultiBossStage", "Sector03");
     owner.channel().eventLoop().submit(() -> {
+      owner.characterId(1);
+      owner.playerSerial(1001);
+      owner.villageEntry(false);
+      owner.currentStage("MultiBossStage");
+      owner.dungeonDifficulty(1);
+      owner.dungeonRunId("run-wave-boss");
+      var combat = owner.stageRoom().combat();
       combat.resetSectorClear();
+      owner.combatSector("Sector03");
       owner.combatBossSector(true);
+      owner.stageRoom().waves().bind(owner, catalog, System.nanoTime());
       combat.setBossSerial(201);
       need(combat.settlement.markDead(201), "wave-1 boss markDead must return true");
       need(combat.settlement.read().bossDead(), "wave-1 bossDead should be true before wave 2");

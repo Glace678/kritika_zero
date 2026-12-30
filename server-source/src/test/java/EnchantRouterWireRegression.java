@@ -439,6 +439,15 @@ public final class EnchantRouterWireRegression {
               + "(3,'Enchant_Crit_High','CONSUME_TAB',10,'HIGH',0.0,'','40','ENCHANT'),"
               + "(4,'Enchant_Avatar_Wing','CONSUME_TAB',10,'RARE',0.0,'','40','ENCHANT_AVATAR')");
       st.execute(
+          "CREATE TABLE IF NOT EXISTS EnchantInfo(row_id INTEGER PRIMARY KEY, Id TEXT, "
+              + "AvailableEquipPartInfos TEXT, StatKey TEXT, IncreaseType TEXT, "
+              + "StatValue TEXT, RelativeRate TEXT)");
+      st.execute(
+          "INSERT INTO EnchantInfo VALUES"
+              + "(1,'Enchant_Attack_Rare','MAIN_WEAPON','AttackPower','ADD','50','0'),"
+              + "(2,'Enchant_Crit_High','MAIN_WEAPON','Critical','ADD','30','0'),"
+              + "(3,'Enchant_Avatar_Wing','AVATAR_WEAPON','AttackPower','ADD','20','0')");
+      st.execute(
           "INSERT INTO item_detail(equip_id,item_def_id,item_level,grade,equip_part,attack_power) "
               + "VALUES(1,'Sword_Enchant_Test',40,'RARE','MAIN_WEAPON',120.0)");
       st.execute(

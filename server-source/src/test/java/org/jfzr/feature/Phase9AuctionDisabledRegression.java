@@ -193,16 +193,16 @@ public final class Phase9AuctionDisabledRegression {
             + " item_id TEXT NOT NULL, item_row_id INTEGER DEFAULT 0,"
             + " grade TEXT DEFAULT 'Common', durability REAL DEFAULT 100,"
             + " stack_count INTEGER DEFAULT 1, equipped INTEGER DEFAULT 0,"
+            + " enhance_level INTEGER NOT NULL DEFAULT 0,"
             + " tab INTEGER NOT NULL DEFAULT 3, option_choice TEXT, expire_time TEXT)");
     exec(
         db,
         "CREATE TABLE IF NOT EXISTS ItemInfo ("
             + "row_id INTEGER PRIMARY KEY AUTOINCREMENT, Id TEXT, MarketCategory TEXT,"
-            + " ItemLevel INTEGER, Grade TEXT, InventoryTab TEXT DEFAULT 'MATERIAL_TAB',"
+            + " ItemLevel INTEGER, Grade TEXT, BindType TEXT DEFAULT 'NONE',"
+            + " InventoryTab TEXT DEFAULT 'MATERIAL_TAB',"
             + " MaxStackCount INTEGER DEFAULT 99, MaxPossessionLimit INTEGER DEFAULT 0,"
             + " EquipInfo_MaxDurability REAL DEFAULT 100)");
-            + "row_id INTEGER PRIMARY KEY, Id TEXT, MarketCategory TEXT, ItemLevel INTEGER,"
-            + " Grade TEXT, BindType TEXT, InventoryTab TEXT)");
     exec(
         db,
         "INSERT INTO ItemInfo(row_id,Id,MarketCategory,ItemLevel,Grade,BindType,InventoryTab) VALUES "
@@ -282,12 +282,12 @@ public final class Phase9AuctionDisabledRegression {
         scalar(db, "SELECT denied FROM p9_wire_statistics WHERE owner=1 AND op=?", 0xB1CA) == 1L,
         "0xB1CA denied stat incremented");
     Packet rB1caBot =
-        Phase9GameplayRouter.dispatch(sellerGame, wirePacket(0xB1CA, 101), null, 1, 13L);
+        Phase9GameplayRouter.dispatch(sellerGame, wirePacket(0xB1CA, 101L), null, 1, 13L);
     check(rB1caBot != null && rB1caBot.opcode() == 0x2FAA && statusAt(rB1caBot, 8) == 0L,
         "0xB1CA positive bot market OID succeeds when auction disabled");
 
     Packet rB1caPlayer =
-        Phase9GameplayRouter.dispatch(sellerGame, wirePacket(0xB1CA, -1), null, 1, 13L);
+        Phase9GameplayRouter.dispatch(sellerGame, wirePacket(0xB1CA, -1L), null, 1, 13L);
     check(rB1caPlayer != null && rB1caPlayer.opcode() == 0x2FAA && statusAt(rB1caPlayer, 8) == 1L,
         "0xB1CA negative player listing OID returns status=1 when auction disabled");
   }

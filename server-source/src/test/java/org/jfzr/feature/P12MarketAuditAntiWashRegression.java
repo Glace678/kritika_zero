@@ -179,12 +179,14 @@ public final class P12MarketAuditAntiWashRegression {
       P12WaveStateDao dao = new P12WaveStateDao(db);
       long t0 = 1_000_000L;
       check(P12MarketAudit.enforceRuntimeArbitrageGuard(dao, t0), "clean catalog allowed at t0");
+      check(P12MarketAudit.enforceRuntimeArbitrageGuard(dao, t0 + 1_000L),
+          "cached result still returned within TTL when catalog fingerprint unchanged");
 
-      // Inject arbitrage into catalog: buy 100, sell 500
+      // Inject arbitrage into catalog: buy 100, sell 500 -> fingerprint invalidates cache immediately
       exec(db, "UPDATE p12_content_shop_item SET price=100 WHERE shop_entry_id='shop_1'");
       exec(db, "UPDATE p12_content_item_price SET sell_price=500 WHERE item_id='Material_Ore_01'");
-      check(P12MarketAudit.enforceRuntimeArbitrageGuard(dao, t0 + 1_000L),
-          "cached result still returned within TTL");
+      check(!P12MarketAudit.enforceRuntimeArbitrageGuard(dao, t0 + 1_000L),
+          "catalog fingerprint change immediately invalidates cache and blocks arbitrage within TTL");
       check(!P12MarketAudit.enforceRuntimeArbitrageGuard(dao, t0 + 60_001L),
           "cache auto-refreshes after 60s TTL and blocks arbitrage");
 

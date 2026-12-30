@@ -132,6 +132,32 @@ public final class TutorialReturnVillageGateRegression {
     }
   }
 
+  private static void bindMinimalBossSector(Session session, String stageId, String sectorId)
+      throws Exception {
+    Path dir = Files.createTempDirectory("tutorial-gate-stage-");
+    try {
+      Path dbDir = dir.resolve("Common/Database");
+      Files.createDirectories(dbDir.resolve("Stage"));
+      Files.writeString(
+          dbDir.resolve("Stage/" + stageId + ".xml"),
+          "<allm><Stage><item type=\"Apple::Sdb::StageInfo\">"
+              + "<Id value=\"" + stageId + "\"/><StageType value=\"Normal\"/>"
+              + "<StartingSectorId value=\"" + sectorId + "\"/><StartingPosition value=\"(0,0)\"/>"
+              + "<Level value=\"1\"/><Sectors><item type=\"Apple::Sdb::Sector\">"
+              + "<Id value=\"" + sectorId + "\"/><SectorPath value=\"/Test/SBoss\"/>"
+              + "<SectorCenterPosition value=\"(0,0,0)\"/><IsBossSector value=\"true\"/>"
+              + "</item></Sectors></item></Stage></allm>");
+      Files.writeString(
+          dbDir.resolve("StageList.xml"),
+          "<allm><StageList><item type=\"resource\" value=\"/Database/Stage/"
+              + stageId + ".xml\"/></StageList></allm>");
+      var catalog = org.jfzr.world.stage.UniversalStageCatalog.load(dir);
+      session.stageRoom().waves().bind(session, catalog, System.nanoTime());
+    } finally {
+      deleteRecursive(dir);
+    }
+  }
+
   private static void verifySettledInSessionAllowed(GameContext ctx) throws Exception {
     long charId = 105L;
     seedProgress(ctx, charId, 0, 0, TUTORIAL_STAGE);
@@ -139,8 +165,11 @@ public final class TutorialReturnVillageGateRegression {
     EmbeddedChannel channel = new EmbeddedChannel();
     try {
       Session session = buildSession(channel, charId, TUTORIAL_STAGE, false);
+      session.playerSerial(1050);
+      session.dungeonRunId("run-tutorial-settled-105");
       session.stageRoom().combat().setCurrentSector(session, "Sector_Boss");
       session.combatBossSector(true);
+      bindMinimalBossSector(session, TUTORIAL_STAGE, "Sector_Boss");
       session.stageRoom().combat().setBossSerial(9001);
       session.stageRoom().combat().onMonsterDeath(session, 9001);
       check(

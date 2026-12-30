@@ -355,6 +355,9 @@ final class RoomSql {
   }
 
   private static long loadAccountId(Connection conn, int characterId) throws SQLException {
+    if (!org.jfzr.economy.TradeModels.columnExists(conn, "game_character", "account_id")) {
+      return 0L;
+    }
     try (PreparedStatement ps = conn.prepareStatement("SELECT account_id FROM game_character WHERE id=?")) {
       ps.setInt(1, characterId);
       try (ResultSet rs = ps.executeQuery()) {

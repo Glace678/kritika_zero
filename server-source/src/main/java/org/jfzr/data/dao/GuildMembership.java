@@ -94,16 +94,38 @@ final class GuildMembership {
     if (guildId <= 0L) {
       return;
     }
-    String[] statements = {
-      "DELETE FROM guild_member WHERE guild_id=? AND character_id NOT IN (SELECT id FROM game_character)",
-      "DELETE FROM guild_application WHERE guild_id=? AND character_id NOT IN (SELECT id FROM game_character)",
-      "DELETE FROM guild_invitation WHERE guild_id=? AND (character_id NOT IN (SELECT id FROM game_character)"
-          + " OR inviter_id NOT IN (SELECT id FROM game_character))"
+    String[][] tableStatements = {
+      {
+        "guild_member",
+        "DELETE FROM guild_member WHERE guild_id=? AND character_id NOT IN (SELECT id FROM game_character)"
+      },
+      {
+        "guild_application",
+        "DELETE FROM guild_application WHERE guild_id=? AND character_id NOT IN (SELECT id FROM game_character)"
+      },
+      {
+        "guild_invitation",
+        "DELETE FROM guild_invitation WHERE guild_id=? AND (character_id NOT IN (SELECT id FROM game_character)"
+            + " OR inviter_id NOT IN (SELECT id FROM game_character))"
+      }
     };
-    for (String sql : statements) {
-      try (PreparedStatement delete = connection.prepareStatement(sql)) {
+    for (String[] entry : tableStatements) {
+      if (!tableExists(connection, entry[0])) {
+        continue;
+      }
+      try (PreparedStatement delete = connection.prepareStatement(entry[1])) {
         delete.setLong(1, guildId);
         delete.executeUpdate();
+      }
+    }
+  }
+
+  private static boolean tableExists(Connection connection, String tableName) throws SQLException {
+    try (PreparedStatement query = connection.prepareStatement(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1")) {
+      query.setString(1, tableName);
+      try (ResultSet rows = query.executeQuery()) {
+        return rows.next();
       }
     }
   }

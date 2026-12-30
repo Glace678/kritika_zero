@@ -44,7 +44,6 @@ public final class GuildSkillAndRenameRegression {
 
   private static void verifyOpcodeRegistration() {
     check(GuildExpeditionService.SUPPORTED_OPCODES.size() == 6, "SUPPORTED_OPCODES must stay 6");
-    check(GuildExpeditionService.ADVANCED_GUILD_OPCODES.size() == 5, "ADVANCED_GUILD_OPCODES must be 5");
     int[] ops = {
       GuildExpeditionService.OP_LEARN_GUILD_SKILL,
       GuildExpeditionService.OP_EXTEND_GUILD_SKILL_EXPIRATION,
@@ -53,6 +52,8 @@ public final class GuildSkillAndRenameRegression {
       GuildExpeditionService.OP_CHANGE_GUILD_ID
     };
     for (int op : ops) {
+      check(GuildExpeditionService.ADVANCED_GUILD_OPCODES.contains(op),
+          "ADVANCED_GUILD_OPCODES must contain op: " + op);
       check(!GuildExpeditionService.SUPPORTED_OPCODES.contains(op), "not in SUPPORTED_OPCODES: " + op);
       check(GuildExpeditionService.supports(op), "supports(op) must be true: " + op);
     }

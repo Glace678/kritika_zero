@@ -147,7 +147,7 @@ public final class LiveGmAndBanRegression {
         verifySecurityDenialAndViewAudit(db, base);
       }
       verifyMutePersistenceAcrossRestart(db, sessions);
-      verifyMailIdempotencyAndRestart(db, sessions);
+      verifyMailIdempotencyAndRestart(dir, sessions);
       verifyGmRoleGrantAuditOfflineAndRestart(db, sessions);
       verifyLegacyGmRolesMigrationAndUniqueIndex(dir);
       verifyAdminBindHostIpRejection(dir);
@@ -3059,20 +3059,40 @@ public final class LiveGmAndBanRegression {
     }
 
     // 3. SUPER_ADMIN sliding-window edit quota rejections (zero DB mutation) under scoped caps
+    // Use a dedicated AdminControlPlane on the same DB/sessions so the sliding window starts fresh
+    // without carry-over deltas from earlier edit_character assertions in main().
     String prevReqCap = System.getProperty("jfzr.p9.gmEditSuperAdminMaxRequests");
     String prevGoldCap = System.getProperty("jfzr.p9.gmEditSuperAdminMaxGoldDelta");
     String prevCashCap = System.getProperty("jfzr.p9.gmEditSuperAdminMaxCashDelta");
     long goldBefore11th;
-    try {
+    try (var quotaPlane =
+        new AdminControlPlane(
+            db,
+            sessions,
+            0,
+            Map.of("admin", "Adm1n-Strong#2026!LiveGM".toCharArray()),
+            true)) {
+      String qBase = "http://127.0.0.1:" + quotaPlane.port();
+      var qClient = HttpClient.newHttpClient();
+      var qLogin =
+          post(
+              qClient,
+              qBase + "/api/login",
+              null,
+              null,
+              form("user", "admin", "password", "Adm1n-Strong#2026!LiveGM"));
+      ok(qLogin.statusCode() == 200, "quota plane admin login 200");
+      String qCookie = extractCookie(qLogin);
+      String qCsrf = extractJsonString(qLogin.body(), "csrf");
       System.setProperty("jfzr.p9.gmEditSuperAdminMaxRequests", "10");
       System.setProperty("jfzr.p9.gmEditSuperAdminMaxGoldDelta", "50000000");
       System.setProperty("jfzr.p9.gmEditSuperAdminMaxCashDelta", "100000");
       var overGoldSingle =
-          post(adminClient, base + "/api/gm", aCookie, aCsrf,
+          post(qClient, qBase + "/api/gm", qCookie, qCsrf,
               form("action", "edit_character", "id", "36", "gold", "50100001"));
       ok(overGoldSingle.statusCode() == 400, "single edit exceeding gold_delta rejected 400");
       var overCashSingle =
-          post(adminClient, base + "/api/gm", aCookie, aCsrf,
+          post(qClient, qBase + "/api/gm", qCookie, qCsrf,
               form("action", "edit_character", "id", "36", "cash_point", "101001"));
       ok(overCashSingle.statusCode() == 400, "single edit exceeding cash_delta rejected 400");
       try (var conn = db.open()) {
@@ -3082,25 +3102,25 @@ public final class LiveGmAndBanRegression {
             "quota-rejected single edits leave DB unchanged");
       }
       var edit1 =
-          post(adminClient, base + "/api/gm", aCookie, aCsrf,
+          post(qClient, qBase + "/api/gm", qCookie, qCsrf,
               form("action", "edit_character", "id", "36", "gold", "30100000"));
       ok(edit1.statusCode() == 200, "edit #1 within gold_delta ok");
       var overGoldCumulative =
-          post(adminClient, base + "/api/gm", aCookie, aCsrf,
+          post(qClient, qBase + "/api/gm", qCookie, qCsrf,
               form("action", "edit_character", "id", "36", "gold", "0"));
       ok(overGoldCumulative.statusCode() == 400, "cumulative gold_delta rejected 400");
       var edit2 =
-          post(adminClient, base + "/api/gm", aCookie, aCsrf,
+          post(qClient, qBase + "/api/gm", qCookie, qCsrf,
               form("action", "edit_character", "id", "36", "cash_point", "61000"));
       ok(edit2.statusCode() == 200, "edit #2 within cash_delta ok");
       var overCashCumulative =
-          post(adminClient, base + "/api/gm", aCookie, aCsrf,
+          post(qClient, qBase + "/api/gm", qCookie, qCsrf,
               form("action", "edit_character", "id", "36", "cash_point", "0"));
       ok(overCashCumulative.statusCode() == 400, "cumulative cash_delta rejected 400");
       for (int i = 3; i <= 10; i++) {
         long targetGold = 30100000L + (i * 100L);
         var reqRes =
-            post(adminClient, base + "/api/gm", aCookie, aCsrf,
+            post(qClient, qBase + "/api/gm", qCookie, qCsrf,
                 form("action", "edit_character", "id", "36", "gold", Long.toString(targetGold)));
         ok(reqRes.statusCode() == 200, "edit within 10-request quota ok at i=" + i);
       }
@@ -3108,7 +3128,7 @@ public final class LiveGmAndBanRegression {
         goldBefore11th = AdminSupport.scalar(conn, "SELECT gold FROM game_character WHERE id=36");
       }
       var overReq =
-          post(adminClient, base + "/api/gm", aCookie, aCsrf,
+          post(qClient, qBase + "/api/gm", qCookie, qCsrf,
               form("action", "edit_character", "id", "36", "gold", Long.toString(goldBefore11th + 100L)));
       ok(overReq.statusCode() == 400, "11th edit_character rejected 400 by requests cap");
       try (var conn = db.open()) {
@@ -3718,6 +3738,17 @@ public final class LiveGmAndBanRegression {
   }
 
   private static void verifyMailIdempotencyAndRestart(
+      Path dir, SessionManager sessions) throws Exception {
+    Path idemDbPath = dir.resolve("mail-idempotency.db");
+    try (Database db = new Database(idemDbPath.toString())) {
+      db.applySchema();
+      org.jfzr.data.EquipmentMigration.apply(db);
+      seedFixture(db);
+      verifyMailIdempotencyAndRestartOnDb(db, sessions);
+    }
+  }
+
+  private static void verifyMailIdempotencyAndRestartOnDb(
       Database db, SessionManager sessions) throws Exception {
     final String batchId1;
     final long auditId1;

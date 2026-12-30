@@ -307,7 +307,10 @@ public final class P12SessionSecurityAndLogoffRegression {
           String pushedKey = String.valueOf(pushedFields.get("Key"));
           check(!pushedKey.isEmpty(), "pushed 0x8A67 carries non-empty Key");
 
-          byte[] validateBody = new PacketWriter().bytes(RoleListBuilder.wstr(pushedKey)).toByteArray();
+          byte[] validateBody =
+              wrapNativeEnvelope(
+                  P12EventSessionService.OP_VALIDATE_CAPTCHA,
+                  new PacketWriter().bytes(RoleListBuilder.wstr(pushedKey)).toByteArray());
           handler.onPacket(
               liveSession, new Packet(P12EventSessionService.OP_VALIDATE_CAPTCHA, validateBody));
           Packet validateReply = readNextServerPacket(channel, ctx.frameCodec(), clientDec);
@@ -327,7 +330,10 @@ public final class P12SessionSecurityAndLogoffRegression {
           byte[] hudBytes = new byte[] {0x11, 0x22, 0x33, 0x44};
           handler.onPacket(
               liveSession,
-              new Packet(P12EventSessionService.OP_UPDATE_CUSTOM_HUD_OFFSET, hudBytes));
+              new Packet(
+                  P12EventSessionService.OP_UPDATE_CUSTOM_HUD_OFFSET,
+                  wrapNativeEnvelope(
+                      P12EventSessionService.OP_UPDATE_CUSTOM_HUD_OFFSET, hudBytes)));
 
           // Drain any earlier party-creation frames so the stream cipher stays synced for 0xD925.
           while (channel.outboundMessages().peek() != null) {
@@ -374,6 +380,23 @@ public final class P12SessionSecurityAndLogoffRegression {
         }
       }
     }
+  }
+
+  private static byte[] wrapNativeEnvelope(int opcode, byte[] payload) {
+    byte[] body = java.util.Arrays.copyOf(payload, payload.length + 3);
+    body[payload.length] = 0;
+    byte[] frame = FrameCodec.packetBuffer(FrameCodec.HASH_NETSTREAM, opcode, body);
+    int checksum = 0;
+    for (int offset = 0; offset < frame.length - 2; offset++) {
+      checksum ^= Byte.toUnsignedInt(frame[offset]) << 8;
+      for (int bit = 0; bit < Byte.SIZE; bit++) {
+        int poly = (checksum & 0x8000) == 0 ? 0 : 0x8005;
+        checksum = ((checksum << 1) ^ poly) & 0xFFFF;
+      }
+    }
+    body[payload.length + 1] = (byte) (checksum >>> 8);
+    body[payload.length + 2] = (byte) checksum;
+    return body;
   }
 
   private static void deleteTree(Path root) throws Exception {

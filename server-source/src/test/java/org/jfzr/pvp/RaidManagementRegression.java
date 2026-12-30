@@ -391,6 +391,10 @@ public final class RaidManagementRegression {
 
       String wk = RaidInstanceService.weekKey(Instant.now());
       check(RaidInstanceService.joinRaid(dao, raid, 7602, 76020L, "M7602", 2, wk), "7602 joined");
+      check(Integer.valueOf(0).equals(
+          dispatch(dao, 7602, RaidInstanceService.OP_CHANGE_READY, new byte[0]).get("Result")), "7602 ready");
+      check(Integer.valueOf(0).equals(
+          dispatch(dao, 7602, RaidInstanceService.OP_JOIN_WAITING, new byte[0]).get("Result")), "7602 waiting");
       Map<String, Object> startOv = dispatch(dao, 7601, RaidInstanceService.OP_START_RAID, new byte[0]);
       check(Integer.valueOf(0).equals(startOv.get("Result")), "0xC4F9 started raid");
 

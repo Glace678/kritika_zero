@@ -221,12 +221,6 @@ final class P12EntitlementCatalogGuard {
           return legacy;
         }
       }
-      if (TradeModels.tableExists(connection, "direct_purchase_product")) {
-        DirectLookupResult direct = lookupDirectOffer(connection, PERIOD_PKG_DEFAULT_OID);
-        if (direct.rowFound()) {
-          return direct.offer();
-        }
-      }
       return null;
     }
     if (opcode == OP_CASHSHOP_CONTRACT_EXTEND || opcode == OP_CASHSHOP_VIP_STEP_UP) {

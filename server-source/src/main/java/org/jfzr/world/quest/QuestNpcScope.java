@@ -235,6 +235,23 @@ public final class QuestNpcScope {
     return "ID".equals(type) || "Id".equals(type);
   }
 
+  private static boolean isNpcAttributeType(String type) {
+    if (type == null || type.isBlank()) {
+      return false;
+    }
+    String upper = type.toUpperCase(java.util.Locale.ROOT);
+    return !"ID".equals(upper) && QuestCompletionSupport.isSupportedNpcType(upper);
+  }
+
+  private static boolean permitsAttributeStage(Value goal, String stage) {
+    Value approved = goal.child(STAGE);
+    if (approved.name().isEmpty()) {
+      return true;
+    }
+    String configured = String.join("|", approved.strings());
+    return !configured.isEmpty() && containsStage(configured, stage);
+  }
+
   public static boolean containsStage(String approvedStages, String stage) {
     if (approvedStages == null || approvedStages.isBlank()
         || stage == null || stage.isBlank() || stage.indexOf('|') >= 0) {
@@ -317,8 +334,12 @@ public final class QuestNpcScope {
       return false;
     }
     for (Value goal : rule.complete().child("NpcConditions").children()) {
-      if (isNpcIdType(goal.value("Type")) && key.equals(goal.value("Key"))
+      String type = goal.value("Type");
+      if (isNpcIdType(type) && key.equals(goal.value("Key"))
           && containsStage(authoritativeStages(rule, goal), stage)) {
+        return true;
+      }
+      if (isNpcAttributeType(type) && permitsAttributeStage(goal, stage)) {
         return true;
       }
     }

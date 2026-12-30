@@ -382,7 +382,9 @@ final class CashCatalogQueries {
     String logProductKey() {
       if ("direct_purchase_product".equals(sourceTable)
           && (productId == null || productId.isBlank() || "#direct#".equals(productId))) {
-        return "direct:" + oidProduct;
+        return P12EntitlementCatalogGuard.isOfficialPeriodPackage(oidProduct)
+            ? "period_package:" + oidProduct
+            : "direct_" + oidProduct;
       }
       return productId == null ? "" : productId;
     }
@@ -474,6 +476,8 @@ final class CashCatalogQueries {
         + colOrDefault(cols, "min_level", "0") + ", "
         + colOrDefault(cols, "max_level", "0") + ", "
         + colOrDefault(cols, "is_buyable_vip", "0") + ", "
+        + colOrDefault(cols, "sale_period_start", "''") + ", "
+        + colOrDefault(cols, "sale_period_end", "''") + ", "
         + colOrDefault(cols, "sale_period_micros", "0") + ", "
         + colOrDefault(cols, "limit_week", "''") + ", "
         + colOrDefault(cols, "limit_time", "''") + ", "
@@ -508,16 +512,16 @@ final class CashCatalogQueries {
           rows.getInt(8),
           rows.getInt(9),
           rows.getInt(10),
-          "",
-          "",
-          rows.getLong(11),
+          rows.getString(11),
           rows.getString(12),
-          rows.getString(13),
-          rows.getInt(14),
-          rows.getInt(15),
+          rows.getLong(13),
+          rows.getString(14),
+          rows.getString(15),
           rows.getInt(16),
           rows.getInt(17),
           rows.getInt(18),
+          rows.getInt(19),
+          rows.getInt(20),
           cols.contains("sold_count"),
           cols.contains("limit_product_count"));
     }

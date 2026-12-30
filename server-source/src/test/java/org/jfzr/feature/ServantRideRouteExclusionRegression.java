@@ -65,7 +65,8 @@ public final class ServantRideRouteExclusionRegression {
               + "id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL, name TEXT NOT NULL, delete_at TEXT)");
       st.execute(
           "INSERT INTO game_character(id, account_id, name) VALUES ("
-              + UNOWNED_CHAR_ID + ", 1, 'NoMountHero')");
+              + UNOWNED_CHAR_ID + ", 1, 'NoMountHero'), ("
+              + (UNOWNED_CHAR_ID + 1) + ", 1, 'VehicleHero')");
     }
   }
 
@@ -114,8 +115,8 @@ public final class ServantRideRouteExclusionRegression {
   }
 
   private static void verifyRideVehicleCompatibility(Database db) throws Exception {
-    check(ContractAndLuckyService.SUPPORTED_OPCODES.size() == 19,
-        "SUPPORTED_OPCODES size remains 19");
+    check(ContractAndLuckyService.SUPPORTED_OPCODES.size() == 16,
+        "SUPPORTED_OPCODES size remains 16");
     var zeroRejected = ContractAndLuckyService.handleServantOp(
         db, UNOWNED_CHAR_ID + 1, ContractAndLuckyService.OP_SERVANT_RIDE_VEHICLE,
         0, true, NOW_EPOCH);

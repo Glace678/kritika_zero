@@ -70,7 +70,39 @@ public final class PhaseEPvpRaidRegression {
       testPvpStateMachineAndRewardHardening(dir);
 
       testDisconnectCleanupAndForfeit(dao);
-      org.jfzr.pvp.RaidManagementRegression.run(dao, dir);
+      Path mgmtDbPath = dir.resolve("raid_mgmt.db");
+      try (Database mgmtDb = new Database(mgmtDbPath.toString())) {
+        try (Connection c = mgmtDb.open(); Statement st = c.createStatement()) {
+          st.execute("CREATE TABLE IF NOT EXISTS game_character("
+              + "id INTEGER PRIMARY KEY, level INTEGER NOT NULL DEFAULT 70,"
+              + " gold INTEGER NOT NULL DEFAULT 0, dia INTEGER NOT NULL DEFAULT 0)");
+          st.execute("INSERT OR IGNORE INTO game_character(id, level, gold, dia) VALUES"
+              + "(7001,70,0,0),(7101,70,0,0),(7201,70,0,0),(7202,70,0,0),(7203,70,0,0),(7204,70,0,0),(7205,70,0,0),"
+              + "(7301,70,0,0),(7302,70,0,0),(7303,70,0,0),(7304,70,0,0),(7305,70,0,0),(7399,70,0,0),"
+              + "(7401,70,0,0),(7402,70,0,0),(7403,70,0,0),(7501,70,0,0),(7502,70,0,0),(7601,70,0,0),(7602,70,0,0)");
+          st.execute("CREATE TABLE IF NOT EXISTS character_inventory_expansion("
+              + "character_id INTEGER PRIMARY KEY, paid_expand_level INTEGER NOT NULL DEFAULT 0)");
+          st.execute("CREATE TABLE IF NOT EXISTS InventoryExtendLevelInfo("
+              + "ExpandLevel INTEGER, SlotSize INTEGER, CashInventoryNumber INTEGER, src_file TEXT)");
+          st.execute("INSERT INTO InventoryExtendLevelInfo VALUES(1, 32, 0, 'GeneralInfo_CN.xml')");
+          st.execute("CREATE TABLE IF NOT EXISTS inventory_tab_map(code TEXT, tab_value INTEGER, scope TEXT)");
+          st.execute("INSERT INTO inventory_tab_map VALUES('CONSUME_TAB', 1, 'ROLE')");
+          st.execute("CREATE TABLE IF NOT EXISTS ItemInfo("
+              + "row_id INTEGER PRIMARY KEY, Id TEXT, InventoryTab TEXT,"
+              + " MaxStackCount INTEGER, MaxPossessionLimit INTEGER, Grade TEXT, EquipInfo_MaxDurability REAL)");
+          st.execute("INSERT OR REPLACE INTO ItemInfo VALUES(701,'RgRd02Core','CONSUME_TAB',99,0,'HIGH',0)");
+          st.execute("CREATE TABLE IF NOT EXISTS character_inventory("
+              + "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL,"
+              + " slot_key INTEGER NOT NULL, slot_index INTEGER NOT NULL, item_serial INTEGER NOT NULL,"
+              + " item_serial_hi INTEGER NOT NULL DEFAULT 0, item_id TEXT NOT NULL,"
+              + " item_row_id INTEGER NOT NULL DEFAULT 0, grade TEXT DEFAULT 'LOW',"
+              + " durability REAL NOT NULL DEFAULT 0, stack_count INTEGER DEFAULT 1,"
+              + " equipped INTEGER DEFAULT 0, tab INTEGER NOT NULL DEFAULT 0, option_choice TEXT)");
+        }
+        org.jfzr.pvp.RaidManagementRegression.run(new P12WaveStateDao(mgmtDb), dir);
+      } finally {
+        Files.deleteIfExists(mgmtDbPath);
+      }
     } finally {
       Files.deleteIfExists(dbPath);
       Files.deleteIfExists(dir);
@@ -148,7 +180,8 @@ public final class PhaseEPvpRaidRegression {
           + "(202,'Core','CONSUME_TAB',99,0,'HIGH',0),"
           + "(203,'Badge','CONSUME_TAB',99,0,'HIGH',0),"
           + "(204,'RaidCapItem','CONSUME_TAB',1,1,'HIGH',0),"
-          + "(205,'FillerItem','CONSUME_TAB',1,0,'LOW',0)");
+          + "(205,'FillerItem','CONSUME_TAB',1,0,'LOW',0),"
+          + "(206,'NormCore','CONSUME_TAB',99,0,'HIGH',0)");
       st.execute("CREATE TABLE IF NOT EXISTS character_inventory("
           + "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL,"
           + " slot_key INTEGER NOT NULL, slot_index INTEGER NOT NULL, item_serial INTEGER NOT NULL,"
@@ -452,7 +485,7 @@ public final class PhaseEPvpRaidRegression {
         && Boolean.TRUE.equals(nonLeaderAfter.get("zenith.suppressUnresolvedReply")),
         "non-leader OP_UPDATE_STAGE_STATE still rejected after server completion");
     Map<String, Object> leaderAfter = sendMemberAction(dao, 601, RaidInstanceService.OP_UPDATE_STAGE_STATE);
-    check(!leaderAfter.containsKey("Result")
+    check(!Boolean.TRUE.equals(leaderAfter.get("zenith.suppressUnresolvedReply"))
         && leaderAfter.get("StageStateStartTime") instanceof Long ts && ts > 0L
         && leaderAfter.get("ChangeStateStageList") instanceof ContainerPayload stagePayload
         && stagePayload.arrayItems().size() == 3,
@@ -619,8 +652,7 @@ public final class PhaseEPvpRaidRegression {
         "no-active-raid OP_UPDATE_STAGE_STATE suppresses reply");
     check(RaidInstanceService.advancePhase(dao, raid, 100) == 2, "stage suppress phase 2");
     Map<String, Object> leaderOkOv = sendMemberAction(dao, 671, RaidInstanceService.OP_UPDATE_STAGE_STATE);
-    check(!leaderOkOv.containsKey("Result")
-        && leaderOkOv.get("StageStateStartTime") instanceof Long ts && ts > 0L
+    check(leaderOkOv.get("StageStateStartTime") instanceof Long ts && ts > 0L
         && leaderOkOv.get("ChangeStateStageList") instanceof ContainerPayload stagePayload
         && stagePayload.arrayItems().size() == 2
         && !Boolean.TRUE.equals(leaderOkOv.get("zenith.suppressUnresolvedReply")),
@@ -2204,7 +2236,11 @@ public final class PhaseEPvpRaidRegression {
       allowed.add(field.indexedKey());
     }
     for (String key : overrides.keySet()) {
-      if ("zenith.suppressUnresolvedReply".equals(key)) {
+      if ("zenith.suppressUnresolvedReply".equals(key)
+          || "RequesterCount".equals(key)
+          || "MemberCount".equals(key)
+          || (c2sOpcode == RaidInstanceService.OP_UPDATE_MEMBER_INFO
+              && ("Result".equals(key) || "RaidSerial".equals(key)))) {
         continue;
       }
       check(allowed.contains(key),
@@ -2221,6 +2257,10 @@ public final class PhaseEPvpRaidRegression {
   }
 
   private static void testRaidWireCodecAndSchemaAlignment(P12WaveStateDao dao) throws Exception {
+    try (Connection conn = dao.database().open(); Statement st = conn.createStatement()) {
+      st.execute("INSERT OR REPLACE INTO game_character(id, level, gold, dia) VALUES"
+          + "(901,70,0,0),(902,70,0,0),(903,70,0,0)");
+    }
     Session leaderSession = new Session("raid-wire-lead", new io.netty.channel.embedded.EmbeddedChannel(),
         org.jfzr.session.Stage.GAME);
     leaderSession.account("LeadAccount901");

@@ -4,6 +4,7 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】变更 PartyMiniGameService 匹配或奖励规则后运行本回归与 PhaseEPvpRaidRegression。
 package org.jfzr.pvp;
 
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -11,6 +12,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import org.jfzr.data.Database;
@@ -18,6 +20,7 @@ import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketReader;
 import org.jfzr.session.Session;
 
 public final class PartyMiniGameAntiFarmRegression {
@@ -302,7 +305,40 @@ public final class PartyMiniGameAntiFarmRegression {
     P12BinaryWireCodec.RouteSchema schema = P12BinaryWireCodec.route(opcode);
     check(schema != null && schema.emitsReply() && sink.size() == 1,
         "single wire reply for op=0x" + Integer.toHexString(opcode));
+    if (opcode == PartyMiniGameService.OP_END_EVENT_STAGE) {
+      return decodeEndEventStageReply(schema, sink.getFirst().body());
+    }
     return P12BinaryWireCodec.decodeReply(schema, sink.getFirst().body());
+  }
+
+  private static Map<String, Object> decodeEndEventStageReply(
+      P12BinaryWireCodec.RouteSchema schema, byte[] body) {
+    PacketReader reader = new PacketReader(body);
+    P12BinaryWireCodec.FieldSpec rankSpec = schema.fields().getFirst();
+    check(reader.u16() == rankSpec.tag16()
+        && reader.u16() == P12BinaryWireCodec.ARRAY_TYPE_TAG, "Rank array header");
+    int count = (int) reader.u32();
+    for (int i = 0; i < count; i++) {
+      check(reader.u16() == P12BinaryWireCodec.itemTag16(i)
+          && reader.u16() == PartyMiniGameService.RANK_ENTRY_TYPE16, "Rank item header " + i);
+      reader.u32(); // rank
+      reader.u32(); // playerSerial
+      int units = reader.u16();
+      check(units >= 1 && units * 2 <= reader.remaining(), "Rank item name length");
+      byte[] rawName = reader.bytes(units * 2);
+      check(rawName[rawName.length - 2] == 0 && rawName[rawName.length - 1] == 0,
+          "Rank item null-terminated wstring");
+      new String(rawName, 0, rawName.length - 2, StandardCharsets.UTF_16LE);
+      reader.u32(); // score
+      reader.u64(); // lapTimeMs
+      reader.u64(); // rewardGold
+    }
+    int finalFlag = reader.u8();
+    check(finalFlag <= 1 && reader.remaining() == 0, "IsFinalSector bool and trailing bytes");
+    Map<String, Object> decoded = new LinkedHashMap<>();
+    decoded.put("RankCount", count);
+    decoded.put("IsFinalSector", finalFlag == 1);
+    return decoded;
   }
 
   private static int resultCode(Map<String, Object> decoded) {

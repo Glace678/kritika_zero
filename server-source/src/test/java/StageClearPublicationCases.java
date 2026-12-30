@@ -70,6 +70,9 @@ final class StageClearPublicationCases {
   }
 
   private static void completeBossClear(Session session, int bossSerial) throws Exception {
+    if (session.playerSerial() == 0) {
+      session.playerSerial(1001);
+    }
     var combat = session.stageRoom().combat();
     combat.resetSectorClear();
     session.combatSector("Sector03");

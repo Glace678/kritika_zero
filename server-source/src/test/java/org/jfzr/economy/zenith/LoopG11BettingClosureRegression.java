@@ -424,7 +424,14 @@ public final class LoopG11BettingClosureRegression {
     try (Connection conn = db.open()) {
       var ledger = new UnifiedGameLedgerRepository(
           conn, P12EconomyService.OP_BETTING_REQUEST, "test:fund:" + roundId);
-      ledger.transfer("test:seed:" + roundId, "betting:round:" + roundId, "GOLD", 0L, amount, 0L, amount);
+      long remaining = amount;
+      long poolBalance = 0L;
+      while (remaining > 0L) {
+        long chunk = Math.min(remaining, (long) Integer.MAX_VALUE);
+        poolBalance += chunk;
+        ledger.transfer("test:seed:" + roundId, "betting:round:" + roundId, "GOLD", 0L, chunk, 0L, poolBalance);
+        remaining -= chunk;
+      }
     }
   }
 
@@ -516,7 +523,7 @@ public final class LoopG11BettingClosureRegression {
     long aliceStake = 1_000_000_000L;
     exec(db, "INSERT INTO p12_betting_ticket(character_id,round_id,option_id,stake,status,updated_at)"
         + " VALUES(101, 111, 1, " + aliceStake + ", 'PLACED', 1)");
-    seedBettingPoolFunding(db, 111, chunk * 10L + aliceStake);
+    seedBettingPoolFunding(db, 111, aliceStake);
     P12EconomyService.settleBettingRound(dao, 111, 1, "BigIntFullWallet");
     long totalPool = chunk * 10L + aliceStake;
     long expectedPayout = BigInteger.valueOf(aliceStake)
@@ -654,6 +661,7 @@ public final class LoopG11BettingClosureRegression {
     check(queryLong(db, "SELECT COUNT(*) FROM economy_double_entry_journal") == journalBefore,
         "奖池透支拒绝后复式账本不得写入截断分录");
     verifyJournalBalanced(db);
+    exec(db, "DELETE FROM p12_betting_ticket WHERE round_id = 203");
   }
 
   private static void verifyOnlineEnvelopeAndReplayProtection(Database db, P12WaveStateDao dao) throws Exception {
@@ -918,6 +926,9 @@ public final class LoopG11BettingClosureRegression {
     check(part1Id > 0L && part2Id > 0L && part1Gold == Integer.MAX_VALUE
         && part1Gold + part2Gold == 3_000_001_000L,
         "mega payout split into 2 mails summing to exact 3000001000");
+    Session carol = makeSession(103, 3L, "Carol");
+    check(Boolean.FALSE.equals(dispatch(db, carol, P12EconomyService.OP_BETTING_REWARD, new byte[0])
+        .get("IsSucceeded")), "losing Carol ticket in round 108 settles cleanly as LOST");
     verifyJournalBalanced(db);
   }
 
@@ -934,7 +945,7 @@ public final class LoopG11BettingClosureRegression {
         "round 101 remains SETTLED after rejected reopen");
 
     // Soft-deleted character cannot bet or claim
-    P12EconomyService.openBettingRound(dao, 109, System.currentTimeMillis() + 60_000L, 0);
+    P12EconomyService.openBettingRound(dao, 205, System.currentTimeMillis() + 60_000L, 0);
     Session carol = makeSession(103, 3L, "Carol");
     check(resultCode(dispatch(db, carol, P12EconomyService.OP_BETTING_REQUEST,
         new PacketWriter().u32(1).u32(500).toByteArray())) == 0, "active Carol places bet before soft-delete");
@@ -943,7 +954,7 @@ public final class LoopG11BettingClosureRegression {
     check(resultCode(dispatch(db, carol, P12EconomyService.OP_BETTING_REQUEST,
         new PacketWriter().u32(1).u32(500).toByteArray())) == 1, "soft-deleted Carol cannot place bet");
     check(goldOf(db, 103) == carolGoldDeleted, "soft-deleted Carol wallet untouched on rejected bet");
-    P12EconomyService.settleBettingRound(dao, 109, 1, "DeletedWinner");
+    P12EconomyService.settleBettingRound(dao, 205, 1, "DeletedWinner");
     check(Boolean.FALSE.equals(dispatch(db, carol, P12EconomyService.OP_BETTING_REWARD, new byte[0])
         .get("IsSucceeded")), "soft-deleted Carol cannot claim betting reward");
     check(goldOf(db, 103) == carolGoldDeleted, "soft-deleted Carol wallet untouched on rejected reward");

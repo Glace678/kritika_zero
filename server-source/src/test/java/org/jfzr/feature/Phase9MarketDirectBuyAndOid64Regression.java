@@ -20,6 +20,7 @@ import java.util.Properties;
 import java.util.UUID;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
+import org.jfzr.economy.MailService;
 import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
@@ -94,6 +95,7 @@ public final class Phase9MarketDirectBuyAndOid64Regression {
     Phase9Endgame.install(db);
     try (Connection conn = db.open()) {
       AuctionListingStore.ensureSchema(conn);
+      MailService.ensureSchema(conn);
     }
     exec(db, "INSERT INTO account(id,login,password_hash) VALUES (1,'seller',''),(2,'buyer','')");
     exec(
@@ -236,26 +238,33 @@ public final class Phase9MarketDirectBuyAndOid64Regression {
     long stockBeforeFull = scalar(db, "SELECT stock FROM p9_market WHERE oid=?", botOffer.id());
     long ordersBeforeFull = scalar(db, "SELECT count(*) FROM p9_orders WHERE owner=2");
 
-    // Buying 9 Material_Ore needs 8 to top up slot 0 (maxStack=10) + 1 new slot -> bag full!
+    // Buying 9 Material_Ore needs 8 to top up slot 0 (maxStack=10) + 1 new slot -> bag full -> mail fallback!
     Packet rFull =
         Phase9GameplayRouter.dispatch(buyer, wirePacket(0x3356, botOffer.id(), 9), null, 2, 5L);
     check(rFull != null && rFull.opcode() == 0x5380, "0x3356 full-bag returns 0x5380");
-    check(new PacketReader(rFull.body()).u32() == 1L, "0x3356 full-bag status=1");
+    check(new PacketReader(rFull.body()).u32() == 0L, "0x3356 full-bag succeeds via system mail fallback");
     check(
-        scalar(db, "SELECT gold FROM game_character WHERE id=2") == goldBeforeFull,
-        "0x3356 full-bag rolls back buyer gold");
+        scalar(db, "SELECT gold FROM game_character WHERE id=2") == goldBeforeFull - botOffer.price() * 9L,
+        "0x3356 full-bag deducts exact gold");
     check(
-        scalar(db, "SELECT stock FROM p9_market WHERE oid=?", botOffer.id()) == stockBeforeFull,
-        "0x3356 full-bag rolls back market stock");
+        scalar(db, "SELECT stock FROM p9_market WHERE oid=?", botOffer.id()) == stockBeforeFull - 9L,
+        "0x3356 full-bag decrements market stock");
     check(
-        scalar(db, "SELECT count(*) FROM p9_orders WHERE owner=2") == ordersBeforeFull,
-        "0x3356 full-bag rolls back p9_orders");
+        scalar(db, "SELECT count(*) FROM p9_orders WHERE owner=2") == ordersBeforeFull + 1L,
+        "0x3356 full-bag records deterministic p9_orders");
     check(
         scalar(
                 db,
                 "SELECT coalesce(sum(stack_count),0) FROM character_inventory WHERE character_id=2 AND item_id='Material_Ore'")
             == 2L,
-        "0x3356 full-bag rolls back partial stack top-up");
+        "0x3356 full-bag rolls back partial stack top-up before mail delivery");
+    check(
+        scalar(
+                db,
+                "SELECT coalesce(sum(stack_count),0) FROM mail_attachments a JOIN track2_mail m ON m.id=a.mail_id "
+                    + "WHERE m.owner=2 AND a.item_id='Material_Ore' AND a.state='HELD'")
+            == 9L,
+        "0x3356 full-bag delivers 9 Material_Ore to held mail attachment");
     check(buyer.count("Material_Ore") == 0L, "0x3356 full-bag does not touch p9_goods");
   }
 
@@ -279,26 +288,38 @@ public final class Phase9MarketDirectBuyAndOid64Regression {
     long expires = FIXED_EPOCH_SEC + 3600L;
     exec(
         db,
-        "INSERT INTO p9_trades(oid,owner,item,qty,price,expires) VALUES (55,1,'Material_Ore',10,100,"
-            + expires
-            + ")");
+        "INSERT INTO p9_trades(oid,owner,item,qty,price,expires) VALUES "
+            + "(55,1,'Material_Ore',15,100," + expires + "),"
+            + "(56,1,'Material_Ore',4,100," + expires + ")");
     long buyerGoldBefore = scalar(db, "SELECT gold FROM game_character WHERE id=2");
     long sellerGoldBefore = scalar(db, "SELECT gold FROM game_character WHERE id=1");
+    long buyerMailBefore =
+        scalar(
+            db,
+            "SELECT coalesce(sum(stack_count),0) FROM mail_attachments a JOIN track2_mail m ON m.id=a.mail_id "
+                + "WHERE m.owner=2 AND a.item_id='Material_Ore' AND a.state='HELD'");
 
-    // Buyer bag has 2/10 on slot 0 and blocker on slot 1 -> buying 9 overflows slot 0 and has no free slot
+    // Buyer bag has 2/10 on slot 0 and blocker on slot 1 -> buying 9 overflows slot 0 -> mail fallback
     Packet rFullBuy =
         Phase9GameplayRouter.dispatch(buyer, wirePacket(0x3356, -55L, 9), null, 2, 6L);
     check(rFullBuy != null && rFullBuy.opcode() == 0x5380, "non-stock 0x3356 full-bag returns 0x5380");
-    check(new PacketReader(rFullBuy.body()).u32() == 1L, "non-stock 0x3356 full-bag status=1");
+    check(new PacketReader(rFullBuy.body()).u32() == 0L, "non-stock 0x3356 full-bag falls back to mail");
     check(
-        scalar(db, "SELECT gold FROM game_character WHERE id=2") == buyerGoldBefore,
-        "non-stock full-bag rolls back buyer gold");
+        scalar(db, "SELECT gold FROM game_character WHERE id=2") == buyerGoldBefore - 900L,
+        "non-stock full-bag deducts buyer gold");
     check(
-        scalar(db, "SELECT gold FROM game_character WHERE id=1") == sellerGoldBefore,
-        "non-stock full-bag rolls back seller gold");
+        scalar(db, "SELECT gold FROM game_character WHERE id=1") == sellerGoldBefore + 900L,
+        "non-stock full-bag credits seller gold");
     check(
-        scalar(db, "SELECT qty FROM p9_trades WHERE oid=55") == 10L,
-        "non-stock full-bag rolls back p9_trades qty");
+        scalar(db, "SELECT qty FROM p9_trades WHERE oid=55") == 6L,
+        "non-stock full-bag decrements p9_trades qty");
+    check(
+        scalar(
+                db,
+                "SELECT coalesce(sum(stack_count),0) FROM mail_attachments a JOIN track2_mail m ON m.id=a.mail_id "
+                    + "WHERE m.owner=2 AND a.item_id='Material_Ore' AND a.state='HELD'")
+            == buyerMailBefore + 9L,
+        "non-stock full-bag delivers 9 Material_Ore to held mail attachment");
 
     // Buying 3 fits into slot 0 (2 + 3 = 5 <= 10) -> succeeds directly into inventory
     Packet rBuyOk =
@@ -313,7 +334,7 @@ public final class Phase9MarketDirectBuyAndOid64Regression {
         "non-stock 0x3356 adds directly to buyer inventory");
     check(buyer.count("Material_Ore") == 0L, "non-stock 0x3356 does not write p9_goods");
 
-    // Seller fills both MATERIAL_TAB slots so cancel 0x9E6C must roll back without deleting p9_trades
+    // Seller fills both MATERIAL_TAB slots -> cancel 0x9E6C falls back safely to mail without p9_goods
     exec(
         db,
         "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_id,item_row_id,stack_count,equipped,tab) "
@@ -323,46 +344,49 @@ public final class Phase9MarketDirectBuyAndOid64Regression {
     check(
         rCancelFull != null
             && rCancelFull.opcode() == 0xE8AD
-            && new PacketReader(rCancelFull.body()).u32() == 1L,
-        "non-stock 0x9E6C full-bag returns status=1");
+            && new PacketReader(rCancelFull.body()).u32() == 0L,
+        "non-stock 0x9E6C full-bag returns status=0 via mail fallback");
+    check(scalar(db, "SELECT count(*) FROM p9_trades WHERE oid=55") == 0L, "oid=55 removed on cancel");
     check(
-        scalar(db, "SELECT qty FROM p9_trades WHERE oid=55") == 7L,
-        "non-stock 0x9E6C full-bag preserves p9_trades row");
+        scalar(
+                db,
+                "SELECT coalesce(sum(stack_count),0) FROM mail_attachments a JOIN track2_mail m ON m.id=a.mail_id "
+                    + "WHERE m.owner=1 AND a.item_id='Material_Ore' AND a.state='HELD'")
+            == 3L,
+        "non-stock 0x9E6C full-bag delivers 3 Material_Ore to seller mail");
 
-    // Free one slot for seller -> cancel 0x9E6C succeeds directly into inventory
+    // Free one slot for seller -> cancel 0x9E6C (-56L, qty 4) succeeds directly into inventory
     exec(db, "DELETE FROM character_inventory WHERE character_id=1 AND slot_index=1");
     Packet rCancelOk =
-        Phase9GameplayRouter.dispatch(seller, wirePacket(0x9E6C, -55L), null, 1, 9L);
+        Phase9GameplayRouter.dispatch(seller, wirePacket(0x9E6C, -56L), null, 1, 9L);
     check(
         rCancelOk != null
             && rCancelOk.opcode() == 0xE8AD
             && new PacketReader(rCancelOk.body()).u32() == 0L,
         "non-stock 0x9E6C succeeds directly to seller inventory");
-    check(scalar(db, "SELECT count(*) FROM p9_trades WHERE oid=55") == 0L, "p9_trades removed");
+    check(scalar(db, "SELECT count(*) FROM p9_trades WHERE oid=56") == 0L, "p9_trades removed");
     check(
         scalar(
                 db,
                 "SELECT coalesce(sum(stack_count),0) FROM character_inventory WHERE character_id=1 AND item_id='Material_Ore'")
-            == 7L,
+            == 4L,
         "non-stock 0x9E6C returns items directly to seller inventory");
     check(seller.count("Material_Ore") == 0L, "non-stock 0x9E6C does not write p9_goods");
 
-    // Offline CLI compatibility: Phase9Endgame.buy() still credits p9_goods and redeem() transfers to bag
+    // Unified delivery: Phase9Endgame.buy() also delivers directly into character_inventory (no p9_goods)
     var botOffer =
         seller.market().stream()
             .filter(o -> "Material_Ore".equals(o.item()))
             .findFirst()
             .orElseThrow();
     seller.buy(botOffer.id(), 1, UUID.randomUUID());
-    check(seller.count("Material_Ore") == 1L, "offline CLI buy() still credits p9_goods");
-    seller.redeem("Material_Ore", 1);
-    check(seller.count("Material_Ore") == 0L, "offline CLI redeem() consumes p9_goods");
+    check(seller.count("Material_Ore") == 0L, "buy() no longer leaves items in p9_goods");
     check(
         scalar(
                 db,
                 "SELECT coalesce(sum(stack_count),0) FROM character_inventory WHERE character_id=1 AND item_id='Material_Ore'")
-            == 8L,
-        "offline CLI redeem() transfers to character_inventory");
+            == 5L,
+        "buy() delivers directly into character_inventory");
   }
 
   public static void main(String[] args) throws Exception {

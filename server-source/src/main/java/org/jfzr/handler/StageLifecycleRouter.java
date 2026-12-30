@@ -73,6 +73,9 @@ final class StageLifecycleRouter {
   private static final class EntryTxnState {
     boolean roomPrepared;
     boolean resetApplied;
+    boolean previousVillage;
+    boolean targetVillage;
+    String previousStage;
     String previousRunId;
     long previousCharacterId;
   }
@@ -242,6 +245,9 @@ final class StageLifecycleRouter {
     String previousStage = clientSession.currentStage();
     boolean leavingVillage = previousVillage && "STAGE".equals(currentStage.type());
     boolean targetVillage = "VILLAGE".equals(currentStage.type());
+    state.previousVillage = previousVillage;
+    state.previousStage = previousStage;
+    state.targetVillage = targetVillage;
     boolean dungeonReentry = !targetVillage && (!previousVillage || clientSession.dungeonDifficulty() != request.difficulty());
     if (!entryRecorded && !targetVillage
         && (leavingVillage || request.firstEntry() || request.restart()
@@ -271,6 +277,9 @@ final class StageLifecycleRouter {
     if (!state.roomPrepared) {
       state.previousRunId = clientSession.dungeonRunId();
       state.previousCharacterId = clientSession.characterId();
+      state.previousVillage = clientSession.villageEntry();
+      state.previousStage = clientSession.currentStage();
+      state.targetVillage = "VILLAGE".equals(accepted.stage().type());
       boolean reset = prepareStageEntry(game, clientSession, accepted.stage(), request, route, true);
       if (reset) {
         resetRunState(clientSession);
@@ -278,6 +287,7 @@ final class StageLifecycleRouter {
       configureStageSector(game, clientSession, clientSession.stageRoom().combat(), route, reset);
       state.resetApplied = reset;
     }
+    dismountVehicleAfterEntryCommit(game, clientSession, state);
     if (state.resetApplied) {
       MonsterLootSync.purgeRunIfChanged(
           game.ctx, state.previousCharacterId, state.previousRunId, clientSession.dungeonRunId());
@@ -307,6 +317,33 @@ final class StageLifecycleRouter {
           failure.getMessage(), failure);
       cleanupAfterSendFailure(clientSession);
       throw failure;
+    }
+  }
+
+  private static void dismountVehicleAfterEntryCommit(
+      GameHandler game, Session clientSession, EntryTxnState state) {
+    if (state.targetVillage
+        || !VehicleValidationService.clearRideStateOnSceneChange(
+            game.ctx.database(), clientSession.characterId(), false)) {
+      return;
+    }
+    int serial = clientSession.playerSerial();
+    if (serial <= 0) {
+      return;
+    }
+    Packet dismount =
+        VehicleValidationService.buildRidePacket(VehicleValidationService.RESULT_OK, serial, 0);
+    game.ctx.sendPacket(clientSession, dismount);
+    if (state.previousVillage && state.previousStage != null && !state.previousStage.isBlank()) {
+      for (Session peer : game.ctx.sessions().byStage(Stage.GAME)) {
+        if (peer != clientSession
+            && peer.villageEntry()
+            && state.previousStage.equals(peer.currentStage())
+            && peer.channel() != null
+            && peer.channel().isActive()) {
+          game.ctx.sendPacket(peer, dismount);
+        }
+      }
     }
   }
 
@@ -409,11 +446,6 @@ final class StageLifecycleRouter {
     StageLicenseDao.ReturnPoint returnPoint =
         leavingVillage ? VillageReturnSync.departure(clientSession) : null;
     boolean targetVillage = "VILLAGE".equals(currentStage.type());
-    VehicleValidationService.dismountOnSceneChange(
-        game.ctx,
-        clientSession,
-        targetVillage,
-        (sender, reply) -> Phase8GameplayRouter.broadcastToSameStage(game.ctx, sender, reply));
     resetEntryFlags(clientSession, currentStage, targetVillage);
 
     clientSession.dungeonDifficulty(request.difficulty());

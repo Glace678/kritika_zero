@@ -21,6 +21,7 @@ import org.jfzr.feature.P12StockSaveBridge;
 import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.session.Session;
 
@@ -79,7 +80,43 @@ public final class LoopG11EconomyRegression {
     if (sink.isEmpty()) {
       return Map.of();
     }
+    if (opcode == P12EconomyService.OP_BETTING_INFO) {
+      return decodeBettingInfoReply(sink.get(0).body());
+    }
     return P12BinaryWireCodec.decodeReply(P12BinaryWireCodec.route(opcode), sink.get(0).body());
+  }
+
+  private static Map<String, Object> decodeBettingInfoReply(byte[] body) {
+    PacketReader r = new PacketReader(body);
+    Map<String, Object> out = new LinkedHashMap<>();
+    out.put("Type", (int) r.u32());
+    out.put("TotalTicketCount", r.u32());
+    out.put("MyBettedTicketCount", r.u32());
+    out.put("MyBettableTicketCount", r.u32());
+    out.put("BettingState", (int) r.u32());
+    check(r.u16() == 38225 && r.u16() == P12BinaryWireCodec.ARRAY_TYPE_TAG, "BettingCaseList header");
+    int count = (int) r.u32();
+    for (int i = 0; i < count; i++) {
+      check(r.u16() == P12BinaryWireCodec.itemTag16(i)
+          && r.u16() == P12EconomyService.BETTING_CASE_ENTRY_TYPE16, "BettingCaseList elem#" + i);
+      r.u32();
+      r.u32();
+      r.u64();
+      r.u32();
+    }
+    out.put("WinCaseIndex", r.u64());
+    int w1 = r.u16();
+    r.bytes(w1 * 2);
+    int w2 = r.u16();
+    r.bytes(w2 * 2);
+    out.put("IsWin", r.u8() == 1);
+    out.put("MyBettingTicketCount", r.u32());
+    out.put("RewardRate", Double.longBitsToDouble(r.u64()));
+    out.put("RewardTicketCount", r.u32());
+    out.put("ReturnTicketCount", r.u32());
+    out.put("RewardTicketFeeCount", r.u32());
+    check(r.remaining() == 0, "0xBCE9 reply fully consumed");
+    return out;
   }
 
   private static void seedBaseSchema(Database db) throws Exception {
@@ -338,19 +375,33 @@ public final class LoopG11EconomyRegression {
         && P12EconomyService.loadCashShopQuotaUsed(dao, 101, "avatar_quickslot_expand") == 1,
         "expansion quotas persisted");
 
-    // PeriodPackage + 0x0353 CheckBuyable
-    Map<String, Object> beforeBuyable = dispatch(db, alice, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE, new byte[0]);
+    // PeriodPackage + 0x0353 CheckBuyable (official period package 121008436, 30 days)
+    exec(db, "CREATE TABLE IF NOT EXISTS direct_purchase_product(oid_product INTEGER PRIMARY KEY,"
+        + " product_id TEXT NOT NULL, product_name TEXT NOT NULL, item_count INTEGER NOT NULL DEFAULT 1,"
+        + " price INTEGER NOT NULL, discount_price INTEGER NOT NULL DEFAULT 0,"
+        + " category INTEGER NOT NULL DEFAULT 0, expire_product INTEGER NOT NULL DEFAULT 0,"
+        + " usable_class INTEGER NOT NULL DEFAULT 0, is_cash_usable INTEGER NOT NULL DEFAULT 1,"
+        + " is_gold_usable INTEGER NOT NULL DEFAULT 0, is_buyable_vip INTEGER NOT NULL DEFAULT 0,"
+        + " account_max_quantity INTEGER NOT NULL DEFAULT 0, purchase_interval INTEGER NOT NULL DEFAULT 0,"
+        + " limit_week TEXT NOT NULL DEFAULT '', limit_time TEXT NOT NULL DEFAULT '',"
+        + " sale_period_start TEXT NOT NULL DEFAULT '', sale_period_end TEXT NOT NULL DEFAULT '',"
+        + " limit_product_count INTEGER NOT NULL DEFAULT 0, sold_count INTEGER NOT NULL DEFAULT 0,"
+        + " enabled INTEGER NOT NULL DEFAULT 1)");
+    exec(db, "INSERT OR REPLACE INTO direct_purchase_product(oid_product,product_id,product_name,price,discount_price)"
+        + " VALUES(121008436,'period_pkg_fuse_sub','PeriodPkg30d',300,300)");
+    byte[] periodPkgBody = new PacketWriter().u32(121008436).toByteArray();
+    Map<String, Object> beforeBuyable = dispatch(db, alice, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE, periodPkgBody);
     check(((Number) beforeBuyable.get("Result")).intValue() == 0
         && ((Number) beforeBuyable.get("RemainDate")).longValue() == 0L,
         "0x0353 buyable before period package purchase");
-    check(((Number) dispatch(db, alice, P12EconomyService.OP_CASHSHOP_PERIOD_PKG, new byte[0]).get("Result")).intValue() == 0,
+    check(((Number) dispatch(db, alice, P12EconomyService.OP_CASHSHOP_PERIOD_PKG, periodPkgBody).get("Result")).intValue() == 0,
         "1st PeriodPackage purchase succeeds");
-    Map<String, Object> afterBuyable = dispatch(db, alice, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE, new byte[0]);
+    Map<String, Object> afterBuyable = dispatch(db, alice, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE, periodPkgBody);
     check(((Number) afterBuyable.get("Result")).intValue() == 1
         && ((Number) afterBuyable.get("RemainDate")).longValue() == 30L,
         "0x0353 reports active period package with RemainDate=30");
     long cashAfterPeriod = queryLong(db, "SELECT cash_point FROM account WHERE id=1");
-    check(((Number) dispatch(db, alice, P12EconomyService.OP_CASHSHOP_PERIOD_PKG, new byte[0]).get("Result")).intValue() == 1,
+    check(((Number) dispatch(db, alice, P12EconomyService.OP_CASHSHOP_PERIOD_PKG, periodPkgBody).get("Result")).intValue() == 1,
         "duplicate active PeriodPackage rejected");
     check(queryLong(db, "SELECT cash_point FROM account WHERE id=1") == cashAfterPeriod,
         "rejected PeriodPackage did not deduct cash");

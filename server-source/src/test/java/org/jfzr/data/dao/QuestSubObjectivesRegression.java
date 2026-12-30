@@ -108,7 +108,7 @@ public final class QuestSubObjectivesRegression {
     check(questDao.stateOf(OWNER, "Q_HIT_SPECIFIC") == null, "Rejected quest must not write character_quest");
 
     var unknownNpc = runtime.accept(OWNER, "Q_NPC_UNKNOWN");
-    check(!unknownNpc.ok() && "ACCEPT_CONDITION_UNSUPPORTED|NpcConditions".equals(unknownNpc.code()),
+    check(!unknownNpc.ok() && "ACCEPT_CONDITION_UNSUPPORTED|NpcConditionType".equals(unknownNpc.code()),
         "Unknown NpcConditions.Type must be rejected: " + unknownNpc.code());
     check(questDao.stateOf(OWNER, "Q_NPC_UNKNOWN") == null, "Unknown NPC quest must not persist");
 

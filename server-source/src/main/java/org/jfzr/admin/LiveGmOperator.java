@@ -37,6 +37,7 @@ public final class LiveGmOperator {
   private final Database db;
   private final SessionManager sessions;
   private final SqliteWriteBatchEngine sql;
+  private final LiveGmOperator previousActive;
   private final ServerTuning tuning = new ServerTuning();
   private final java.util.concurrent.atomic.AtomicLong mailSeq =
       new java.util.concurrent.atomic.AtomicLong();
@@ -100,14 +101,19 @@ public final class LiveGmOperator {
     this.records = new GmDataOperations(services);
     records.initSchemaAndLoadRates();
     ServerTuning.bind(db, tuning);
+    this.previousActive = activeInstance;
     activeInstance = this;
   }
 
   public void close() {
     if (activeInstance == this) {
-      activeInstance = null;
+      activeInstance = previousActive;
     }
-    ServerTuning.remove(db);
+    if (previousActive != null && previousActive.db == db) {
+      ServerTuning.bind(db, previousActive.tuning);
+    } else {
+      ServerTuning.remove(db);
+    }
   }
 
   public void setNoticeBroadcaster(BiConsumer<Session, Packet> broadcaster) {

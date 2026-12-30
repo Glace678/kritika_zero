@@ -182,7 +182,8 @@ public final class FriendGiftAndStackRegression {
       check(((Number) sent.get("GiftCount")).intValue() == i, "unexpected GiftCount=" + sent.get("GiftCount"));
     }
     expect(alice, P12FriendMentorService.OP_SEND_BEST_PRESENT, EMPTY, false);
-    check(dao.loadEventProgress(102, "best_friend_pending:101") == 5, "6th send mutated best_friend_pending");
+    check(dao.loadEventProgress(102, "best_friend_pending_acct:" + ACCT_A) == 5,
+        "6th send mutated best_friend_pending_acct");
     check(dao.loadEventProgress(101, "best_friend_stack:default") == 5, "6th send mutated best_friend_stack");
 
     // 2. Receive up to daily cap (5) succeeds and advances Bob's stack count

@@ -432,7 +432,7 @@ public final class PhaseEWorldBossEndgameRegression {
     var force = Phase9ForceActivities.querySnapshot(db, 101L, null);
     check(force.forces().size() == 1 && force.cubes().size() == 1, "force rows");
     check(Double.valueOf(25.0).equals(force.aggregatedStats().get("AttackPower")), "force stat agg");
-    check(Double.valueOf(4.0).equals(force.aggregatedStats().get("tolerance.0")), "tolerance agg");
+    check(Double.valueOf(4.0).equals(force.aggregatedStats().get("Resist_Fire")), "tolerance agg");
     Phase9Endgame endgame = new Phase9Endgame(db, 101L, resRoot.toString(), Clock.systemUTC());
     check(endgame.enhance(0) == 5, "force enhance persisted");
     check(Phase9ForceActivities.querySnapshot(db, 101L).toleranceLevels().get(0) == 5,
@@ -451,11 +451,48 @@ public final class PhaseEWorldBossEndgameRegression {
         "contract create");
     check("ACTIVE".equals(ContractAndLuckyService.listContracts(db, 101L, now).getFirst().status()),
         "contract active");
+    check(!ContractAndLuckyService.handleContractOp(db, 101L,
+        ContractAndLuckyService.OP_CONTRACT_EXPIRED, "VIP_30D", now).accepted(),
+        "premature contract expire rejected");
     check(ContractAndLuckyService.handleContractOp(db, 101L,
-        ContractAndLuckyService.OP_CONTRACT_EXPIRED, "VIP_30D", now).accepted(), "contract expire");
-    check("EXPIRED".equals(ContractAndLuckyService.listContracts(db, 101L, now).getFirst().status()),
+        ContractAndLuckyService.OP_CONTRACT_EXPIRED, "VIP_30D", now + 86400).accepted(),
+        "contract expire");
+    check("EXPIRED".equals(ContractAndLuckyService.listContracts(db, 101L, now + 86400).getFirst().status()),
         "contract expired");
     check(ContractAndLuckyService.luckyLeaderboard(db, false, 10).isEmpty(), "empty lucky rank");
+    org.jfzr.feature.P12EventConfigStore.configureWindow(
+        new P12WaveStateDao(db), ContractAndLuckyService.EVENT_KEY_LUCKY_NUMBERS,
+        true, (now - 3600L) * 1000L, (now + 86400L) * 1000L);
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("CREATE TABLE IF NOT EXISTS character_inventory_expansion("
+          + "character_id INTEGER PRIMARY KEY, paid_expand_level INTEGER NOT NULL DEFAULT 0)");
+      st.execute("CREATE TABLE IF NOT EXISTS InventoryExtendLevelInfo("
+          + "ExpandLevel INTEGER, SlotSize INTEGER, CashInventoryNumber INTEGER, src_file TEXT)");
+      st.execute("INSERT OR IGNORE INTO InventoryExtendLevelInfo VALUES(1, 32, 0, 'GeneralInfo_CN.xml')");
+      st.execute("CREATE TABLE IF NOT EXISTS inventory_tab_map(code TEXT, tab_value INTEGER, scope TEXT)");
+      st.execute("INSERT OR IGNORE INTO inventory_tab_map VALUES('CONSUME_TAB', 1, 'ROLE')");
+      st.execute("CREATE TABLE IF NOT EXISTS ItemInfo("
+          + "row_id INTEGER PRIMARY KEY, Id TEXT, InventoryTab TEXT,"
+          + " MaxStackCount INTEGER, MaxPossessionLimit INTEGER, Grade TEXT, EquipInfo_MaxDurability REAL)");
+      st.execute("INSERT OR REPLACE INTO ItemInfo VALUES"
+          + "(801,'" + ContractAndLuckyService.DEFAULT_DRAW_TOKEN_ID + "','CONSUME_TAB',99,0,'HIGH',0),"
+          + "(802,'" + ContractAndLuckyService.DEFAULT_LANTERN_TOKEN_ID + "','CONSUME_TAB',99,0,'HIGH',0),"
+          + "(803,'" + ContractAndLuckyService.DEFAULT_FIX_AFFIX_TOKEN_ID + "','CONSUME_TAB',99,0,'HIGH',0),"
+          + "(804,'" + ContractAndLuckyService.DEFAULT_REROLL_AFFIX_TOKEN_ID + "','CONSUME_TAB',99,0,'HIGH',0)");
+      st.execute("CREATE TABLE IF NOT EXISTS character_inventory("
+          + "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL,"
+          + " slot_key INTEGER NOT NULL DEFAULT 0, slot_index INTEGER NOT NULL,"
+          + " item_serial INTEGER NOT NULL DEFAULT 0, item_serial_hi INTEGER NOT NULL DEFAULT 0,"
+          + " item_id TEXT NOT NULL, item_row_id INTEGER NOT NULL DEFAULT 0, grade TEXT DEFAULT 'HIGH',"
+          + " durability REAL NOT NULL DEFAULT 0, stack_count INTEGER NOT NULL DEFAULT 1,"
+          + " equipped INTEGER NOT NULL DEFAULT 0, tab INTEGER NOT NULL DEFAULT 1,"
+          + " option_choice TEXT, expire_time TEXT NOT NULL DEFAULT '')");
+      st.execute("INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_id,item_row_id,stack_count,tab) VALUES"
+          + "(101,1001,0,1001,'" + ContractAndLuckyService.DEFAULT_DRAW_TOKEN_ID + "',801,5,1),"
+          + "(102,1002,0,1002,'" + ContractAndLuckyService.DEFAULT_LANTERN_TOKEN_ID + "',802,5,1),"
+          + "(101,1003,1,1003,'" + ContractAndLuckyService.DEFAULT_FIX_AFFIX_TOKEN_ID + "',803,5,1),"
+          + "(101,1004,2,1004,'" + ContractAndLuckyService.DEFAULT_REROLL_AFFIX_TOKEN_ID + "',804,5,1)");
+    }
     check(ContractAndLuckyService.handleLuckyOp(db, 101L,
         ContractAndLuckyService.OP_LUCKY_CHANGE_NUMBER, 23, now).accepted(), "lucky change num");
     check(ContractAndLuckyService.handleLuckyOp(db, 101L,

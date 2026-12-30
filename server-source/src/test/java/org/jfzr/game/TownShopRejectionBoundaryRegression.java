@@ -414,6 +414,9 @@ public final class TownShopRejectionBoundaryRegression {
         sql.execute("DELETE FROM ItemInfo WHERE row_id=104");
       }
       updateGold(db, INITIAL_GOLD);
+    }
+  }
+
   private static void verifyMultiSourceArbitragePenetrationAndHotReload(
       Database db, GameHandler handler, Session session, EmbeddedChannel channel) throws Exception {
     P12ContentCatalogDao.applyContentSchema(db);

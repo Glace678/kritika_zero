@@ -2035,9 +2035,18 @@ public final class P12CombatReportRegression {
       check(state.floorOpCount == 0, "OP_ADD_FLOOR < 12B ignored");
       byte[] addFloorBody =
           new PacketWriter()
+              .u32(0)
               .u32(777)
               .u32(88)
+              .u32(0)
               .bytes(RoleListBuilder.wstr("FLOOR_LAVA"))
+              .u32(0)
+              .u32(0)
+              .u32(0)
+              .bytes(new byte[24])
+              .f32(1.0F).f32(0.0F).f32(2.0F)
+              .f32(0.0F).f32(0.0F).f32(1.0F)
+              .bytes(new byte[13])
               .f32(30.0F)
               .toByteArray();
       P12CombatReports.handle(
@@ -2051,6 +2060,7 @@ public final class P12CombatReportRegression {
       check(state.floorOpCount == 1, "OP_CHANGE_FLOOR < 32B ignored");
       byte[] changeFloorBody =
           new PacketWriter()
+              .u32(0)
               .u32(777)
               .u32(88)
               .f32(15.5F)
@@ -2074,13 +2084,17 @@ public final class P12CombatReportRegression {
           session, new Packet(P12CombatReports.OP_REMOVE_FLOOR, new byte[7]), buffs, null);
       P12CombatReports.handle(
           session,
-          new Packet(P12CombatReports.OP_REMOVE_FLOOR, new PacketWriter().u32(777).u32(999).toByteArray()),
+          new Packet(
+              P12CombatReports.OP_REMOVE_FLOOR,
+              new PacketWriter().u32(0).u32(777).u32(999).toByteArray()),
           buffs,
           null);
       check(state.floorOpCount == 2, "OP_REMOVE_FLOOR short/unknown ignored");
       P12CombatReports.handle(
           session,
-          new Packet(P12CombatReports.OP_REMOVE_FLOOR, new PacketWriter().u32(777).u32(88).toByteArray()),
+          new Packet(
+              P12CombatReports.OP_REMOVE_FLOOR,
+              new PacketWriter().u32(0).u32(777).u32(88).toByteArray()),
           buffs,
           null);
       check(
@@ -2090,6 +2104,11 @@ public final class P12CombatReportRegression {
       // 5. Stage & UI: OP_LOCAL_DEAD, OP_RENEW_SECTOR, OP_STAGE_FAIL, OP_UPDATE_DPS, OP_STOP_POPUP_SCORE, OP_SWITCH_POPUP
       buffs.applyBuff(777, 777, localSpec, nowMs);
       buffs.applyBuff(777, 777, globalSpec, nowMs);
+      session.combatPlayerHp(500.0);
+      P12CombatReports.handle(
+          session, new Packet(P12CombatReports.OP_LOCAL_DEAD, new byte[0]), buffs, null);
+      check(!state.dead, "OP_LOCAL_DEAD ignored while authoritative player HP > 0");
+      session.combatPlayerHp(0.0);
       P12CombatReports.handle(
           session, new Packet(P12CombatReports.OP_LOCAL_DEAD, new byte[0]), buffs, null);
       check(state.dead, "OP_LOCAL_DEAD marks dead");
@@ -2103,7 +2122,7 @@ public final class P12CombatReportRegression {
       // Heal while dead is rejected
       P12CombatReports.handle(
           session, new Packet(P12CombatReports.OP_HEAL, healBody(777, 50L)), buffs, null);
-      check(session.combatPlayerHp() == 500.0 && state.healReportCount == 0, "dead actor heal ignored");
+      check(session.combatPlayerHp() == 0.0 && state.healReportCount == 0, "dead actor heal ignored");
 
       // OP_RENEW_SECTOR clears activeProjectiles, increments sectorRenewals, and prunes expired floors
       check(!state.activeProjectiles.isEmpty(), "projectiles present before OP_RENEW_SECTOR");
@@ -2328,6 +2347,9 @@ public final class P12CombatReportRegression {
             int.class,
             SkillCast.Contact.class,
             boolean.class,
+            boolean.class,
+            boolean.class,
+            boolean.class,
             long.class,
             double.class);
     finish.setAccessible(true);
@@ -2343,7 +2365,10 @@ public final class P12CombatReportRegression {
               fromPlayer,
               npcSerial,
               skill,
+              false,
               back,
+              false,
+              false,
               now,
               damage);
     }
@@ -3043,7 +3068,7 @@ public final class P12CombatReportRegression {
       session.identityFrameSent(true);
       session.playerSerial(playerSerial);
       session.combatPlayerHp(500.0);
-      session.scenePosition(new float[] {-50f, 0f, 0f});
+      session.scenePosition(new float[] {50f, 0f, 0f});
       session.sceneDirection(new float[] {1f, 0f, 0f});
 
       StageCombatState room = new StageCombatState();
@@ -3076,19 +3101,19 @@ public final class P12CombatReportRegression {
       Field geometryField = StageCombatState.class.getDeclaredField("geometry");
       geometryField.setAccessible(true);
       EncounterGeometry geometry = (EncounterGeometry) geometryField.get(room);
-      // NPC spawns at (0, 0) facing +X; dead NPC spawns at (10, 0) facing +X.
-      geometry.npc(npcSerial, new EncounterGeometry.Pose(0, 0, 1, 0));
-      geometry.npc(deadSerial, new EncounterGeometry.Pose(10, 0, 1, 0));
-      session.lootPosition(npcSerial, new float[] {0f, 0f, 0f});
-      session.lootPosition(deadSerial, new float[] {10f, 0f, 0f});
+      // NPC spawns at (100, 0) facing +X; dead NPC spawns at (110, 0) facing +X (non-zero coords).
+      geometry.npc(npcSerial, new EncounterGeometry.Pose(100, 0, 1, 0));
+      geometry.npc(deadSerial, new EncounterGeometry.Pose(110, 0, 1, 0));
+      session.lootPosition(npcSerial, new float[] {100f, 0f, 0f});
+      session.lootPosition(deadSerial, new float[] {110f, 0f, 0f});
 
-      // Anchor player at (-50, 0) and step to (-40, 0) facing +X -> behind spawn pose of npcSerial.
+      // Anchor player at (50, 0) and step to (60, 0) facing +X -> behind spawn pose of npcSerial.
       room.observeMotion(
           session,
-          new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(playerSerial, -50f, 0f, 0f, 1000)));
+          new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(playerSerial, 50f, 0f, 0f, 1000)));
       room.observeMotion(
           session,
-          new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(playerSerial, -40f, 0f, 0f, 1050)));
+          new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(playerSerial, 60f, 0f, 0f, 1050)));
       check(geometry.behind(npcSerial, System.nanoTime()), "player starts behind spawned NPC facing +X");
 
       // 1. 100% critical hit from behind (non-lethal) -> 0xCC65 critical=true, backAttack=true, hitFlags=0.
@@ -3110,10 +3135,10 @@ public final class P12CombatReportRegression {
       check(critHit.backAttack(), "0xCC65 HitInfoEntry.backAttack reflects initial behind=true");
       check(critHit.hitFlags() == 0, "non-lethal hit preserves hitFlags=0");
 
-      // 2. NPC moves toward -X (from x=0 to x=-20): facing flips to -X, so player at x=-80 is now in front.
+      // 2. NPC moves toward -X (from x=100 to x=80): facing flips to -X, so player at x=60 is now in front.
       room.observeMotion(
           session,
-          new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(npcSerial, -20f, 0f, 0f, 1100)));
+          new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(npcSerial, 80f, 0f, 0f, 1100)));
       check(
           !geometry.behind(npcSerial, System.nanoTime()),
           "NPC turning toward -X invalidates stale spawn-based behind check");
@@ -3121,7 +3146,7 @@ public final class P12CombatReportRegression {
       // Vertical-only movement (dx=0, dz=0) must preserve NPC's updated -X facing.
       room.observeMotion(
           session,
-          new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(npcSerial, -20f, 120f, 0f, 1120)));
+          new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(npcSerial, 80f, 120f, 0f, 1120)));
       check(
           !geometry.behind(npcSerial, System.nanoTime()),
           "vertical-only NPC sample preserves updated facing");
@@ -3129,13 +3154,13 @@ public final class P12CombatReportRegression {
       // Unknown, destroyed, and OP_REBIRTH_POS samples must not mutate NPC geometry.
       room.observeMotion(
           session,
-          new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(unknownSerial, -50f, 0f, 0f, 1130)));
+          new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(unknownSerial, 50f, 0f, 0f, 1130)));
       room.observeMotion(
           session,
-          new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(deadSerial, -20f, 0f, 0f, 1140)));
+          new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(deadSerial, 80f, 0f, 0f, 1140)));
       room.observeMotion(
           session,
-          new Packet(P12CombatReports.OP_REBIRTH_POS, rebirthPoseBody(npcSerial, 200f, 0f, 0f)));
+          new Packet(P12CombatReports.OP_REBIRTH_POS, rebirthPoseBody(npcSerial, 300f, 0f, 0f)));
       check(
           geometry.behind(deadSerial, System.nanoTime()),
           "destroyed NPC motion sample does not overwrite geometry");
@@ -3161,13 +3186,13 @@ public final class P12CombatReportRegression {
       check(!nonCritHit.backAttack(), "0xCC65 HitInfoEntry.backAttack reflects front hit after NPC turn");
       check((nonCritHit.hitFlags() & 1) == 0, "non-lethal front hit preserves bit0=0");
 
-      // 4. Player flanks behind turned NPC (NPC at x=-20 facing -X -> behind is +X side facing -X).
+      // 4. Player flanks behind turned NPC (NPC at x=80 facing -X -> behind is +X side facing -X).
       room.observeMotion(
           session,
-          new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(playerSerial, 0f, 0f, 0f, 1200)));
+          new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(playerSerial, 100f, 0f, 0f, 1200)));
       room.observeMotion(
           session,
-          new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(playerSerial, -5f, 0f, 0f, 1250)));
+          new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(playerSerial, 95f, 0f, 0f, 1250)));
       check(
           geometry.behind(npcSerial, System.nanoTime()),
           "flanking behind moved NPC facing -X restores behind=true");
@@ -3318,7 +3343,7 @@ public final class P12CombatReportRegression {
       session.playerSerial(playerSerial);
       session.identityFrameSent(true);
       session.villageEntry(false);
-      session.scenePosition(new float[] {0f, 0f, 30f});
+      session.scenePosition(new float[] {10f, 0f, 30f});
       session.sceneDirection(new float[] {0f, 0f, -1f});
       session.actorStatusValues(
           Map.of(
@@ -3328,19 +3353,19 @@ public final class P12CombatReportRegression {
               "CriticalDamageRate", 2.0));
       session.combatPlayerHp(10000.0);
 
-      // Register named NPC facing +Z at (0, 0)
+      // Register named NPC facing +Z at non-zero (10, 0, 0)
       byte[] spawnFrame =
           org.jfzr.protocol.NpcSpawnCodec.encode(
               org.jfzr.protocol.NpcSpawnCodec.wave(
-                  "TestGoblin", "", npcSerial, 0, 0f, 0f, 0f, 0f, 1f, 10000L, 1f, 1f, 1f));
+                  "TestGoblin", "", npcSerial, 0, 10f, 0f, 0f, 0f, 1f, 10000L, 1f, 1f, 1f));
       room.noteFrame(session, 1, org.jfzr.protocol.NpcSpawnCodec.CREATE_NPC, spawnFrame);
       bindTestOpponent(room, npcSerial, "TestGoblin", 10000L, Map.of("AttackPower", 100.0, "Armor", 0.0));
 
-      // Anchor and accept player pose at (0, 0, 30) -> (0, 0, 25) facing -Z (in front of NPC facing +Z)
+      // Anchor and accept player pose at (10, 0, 30) -> (10, 0, 25) facing -Z (in front of NPC facing +Z)
       room.observeMotion(
-          session, new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(playerSerial, 0f, 0f, 30f, 100)));
+          session, new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(playerSerial, 10f, 0f, 30f, 100)));
       room.observeMotion(
-          session, new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(playerSerial, 0f, 0f, 25f, 150)));
+          session, new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(playerSerial, 10f, 0f, 25f, 150)));
 
       // 2. Authoritative critical passthrough (guaranteed crit) + front hit (not backAttack)
       var critHit = dispatchAndDecodeHit(room, session, npcSerial, playerSerial);
@@ -3361,28 +3386,34 @@ public final class P12CombatReportRegression {
 
       // 3. Real-time NPC motion turns NPC from +Z to -Z -> player at z=25 becomes backAttack
       room.observeMotion(
-          session, new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(npcSerial, 0f, 0f, -20f, 200)));
+          session, new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(npcSerial, 10f, 0f, -20f, 200)));
       var turnedBackHit = dispatchAndDecodeHit(room, session, npcSerial, playerSerial);
       check(turnedBackHit.backAttack(), "NPC turning to -Z makes z=25 player hit a backAttack");
 
+      // Advance past 100ms unregistered melee rate window (3 hits/window) before next 3 hits.
+      Thread.sleep(110L);
+
       // Move player within credit budget to front of -Z NPC (z=-45 -> z=-40 facing +Z) -> no longer backAttack
       room.observeMotion(
-          session, new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(playerSerial, 0f, 0f, -45f, 250)));
+          session, new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(playerSerial, 10f, 0f, -45f, 250)));
       room.observeMotion(
-          session, new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(playerSerial, 0f, 0f, -40f, 300)));
+          session, new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(playerSerial, 10f, 0f, -40f, 300)));
       var turnedFrontHit = dispatchAndDecodeHit(room, session, npcSerial, playerSerial);
       check(!turnedFrontHit.backAttack(), "former rear side is no longer backAttack after NPC turns");
 
       // 4. Real-time airborne detection through StageProjectileContact
       room.observeMotion(
-          session, new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(npcSerial, 0f, 120f, -20f, 350)));
+          session, new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(npcSerial, 10f, 120f, -20f, 350)));
       var airHit = dispatchAndDecodeHit(room, session, npcSerial, playerSerial);
       check((airHit.hitFlags() & (1 << 2)) != 0, "lifted NPC sets FLAG_AIRBORNE in 0xCC65");
 
       room.observeMotion(
-          session, new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(npcSerial, 0f, 0f, -20f, 400)));
+          session, new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(npcSerial, 10f, 0f, -20f, 400)));
       var landedHit = dispatchAndDecodeHit(room, session, npcSerial, playerSerial);
       check((landedHit.hitFlags() & (1 << 2)) == 0, "landed NPC clears FLAG_AIRBORNE in 0xCC65");
+
+      // Advance past 100ms unregistered melee rate window before next 3 hits.
+      Thread.sleep(110L);
 
       // 5. Dynamic counter window active -> FLAG_COUNTER set, then expired -> cleared
       long now = System.nanoTime();
@@ -3415,6 +3446,7 @@ public final class P12CombatReportRegression {
       check(decayedSnap.maxCombo() == 8, "maxCombo preserved after decay");
 
       // Rebuild combo then player takes hit -> combo resets to 0
+      Thread.sleep(110L);
       room.monsterHp(npcSerial, 10000.0);
       dispatchAndDecodeHit(room, session, npcSerial, playerSerial);
       check(

@@ -80,6 +80,11 @@ public final class QuestAbandonAcceptItemRegression {
         + "PRIMARY KEY(character_id, quest_id, event, cycle))");
     sql.execute("CREATE TABLE IF NOT EXISTS character_quest_counter(character_id INTEGER, "
         + "quest_id TEXT, kind TEXT, target TEXT, required_count INTEGER, remaining_count INTEGER)");
+    sql.execute("CREATE TABLE IF NOT EXISTS character_stage_license(character_id INTEGER NOT NULL,"
+        + "stage_id TEXT NOT NULL,difficulty TEXT NOT NULL,oid INTEGER NOT NULL,"
+        + "license_type INTEGER NOT NULL DEFAULT 0,source TEXT NOT NULL,"
+        + "granted_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,"
+        + "PRIMARY KEY(character_id,stage_id,difficulty),UNIQUE(oid))");
     sql.execute("CREATE TABLE IF NOT EXISTS character_exp_curve(level INTEGER PRIMARY KEY, "
         + "required_exp INTEGER)");
     sql.execute("CREATE TABLE IF NOT EXISTS character_progression(character_id INTEGER PRIMARY KEY, "

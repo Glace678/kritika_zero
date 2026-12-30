@@ -723,14 +723,14 @@ public final class LoopG11CashExchangeClosureRegression {
     Database db = new Database(dbPath.toString());
     try {
       seedStockSchema(db);
-      exec(db, "CREATE TABLE track2_mail (id INTEGER PRIMARY KEY AUTOINCREMENT,"
+      exec(db, "CREATE TABLE IF NOT EXISTS track2_mail (id INTEGER PRIMARY KEY AUTOINCREMENT,"
           + " owner INTEGER NOT NULL REFERENCES game_character(id) ON DELETE CASCADE,"
           + " milestone INTEGER NOT NULL, title TEXT NOT NULL, message TEXT NOT NULL,"
           + " sent_at INTEGER NOT NULL, gold INTEGER NOT NULL CHECK(gold>=0),"
           + " item TEXT NOT NULL, quantity INTEGER NOT NULL CHECK(quantity>=0),"
           + " is_read INTEGER NOT NULL DEFAULT 0, claimed INTEGER NOT NULL DEFAULT 0,"
           + " deleted INTEGER NOT NULL DEFAULT 0, UNIQUE(owner,milestone))");
-      exec(db, "CREATE TABLE p4_mail_delivery (owner INTEGER NOT NULL, source_key TEXT NOT NULL,"
+      exec(db, "CREATE TABLE IF NOT EXISTS p4_mail_delivery (owner INTEGER NOT NULL, source_key TEXT NOT NULL,"
           + " mail_id INTEGER NOT NULL UNIQUE, PRIMARY KEY(owner,source_key))");
       exec(db, "UPDATE game_character SET gold=20000 WHERE id=201");
       P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));

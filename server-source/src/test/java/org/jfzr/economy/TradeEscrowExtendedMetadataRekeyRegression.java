@@ -82,8 +82,8 @@ public final class TradeEscrowExtendedMetadataRekeyRegression {
       trade.putItem(1L, sess.tradeId(), 0, 0, 1, origUid);
 
       long colliderRow = insertPlainItem(db, 2L, 0, origUid);
-      trade.firstConfirm(1L, sess.tradeId());
-      trade.secondConfirmAndSettle(2L, sess.tradeId());
+      var confirmed = trade.firstConfirm(1L, sess.tradeId(), trade.getSession(sess.tradeId()).version());
+      trade.secondConfirmAndSettle(2L, sess.tradeId(), confirmed.version());
 
       long settledRow = scalar(db,
           "SELECT id FROM character_inventory WHERE character_id=2 AND id<>" + colliderRow);

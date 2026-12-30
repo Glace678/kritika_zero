@@ -412,7 +412,7 @@ final class PvpPacketHandler {
 
   private static boolean handleTournamentOps(
       P12WaveStateDao dao, int characterId, String name, int op, Map<String, Object> overrides) {
-    int season = PvpMatchService.DEFAULT_SEASON_ID;
+    int season = PvpMatchService.activeSeasonId(dao);
     if (op == PvpMatchService.OP_APPLY_TOURN) {
       var res = PvpMatchService.applyTournament(dao, season, characterId, name);
       overrides.put("Result", res.resultCode());

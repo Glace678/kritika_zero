@@ -1475,6 +1475,7 @@ public final class LoopG12StageRankingEventRegression {
           "returning to town auto-expires orphaned ACTIVE session on next 0x81A0");
     } finally {
       StageEventLimitStore.resetClock();
+      StageLobbyStateStore.forgetSession(801);
       onlineChannel.finishAndReleaseAll();
       P12WaveRouter.shutdownBatchEngine(huntDb);
       huntDb.close();
@@ -1576,6 +1577,7 @@ public final class LoopG12StageRankingEventRegression {
       byte[] watchBody = new PacketWriter().u32((int) roomNo).toByteArray();
       Instant t0 = Instant.parse("2026-12-29T08:00:00Z");
       StageLobbyStateStore.useClock(Clock.fixed(t0, ZoneOffset.UTC));
+      StageLobbyStateStore.observeSession(host);
       StageLobbyStateStore.registerWatchableRoom(
           rdao, roomNo, 801, 0x55AA, "Sector01", 3, 0, false);
 

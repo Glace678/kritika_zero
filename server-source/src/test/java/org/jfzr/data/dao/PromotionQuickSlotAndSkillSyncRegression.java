@@ -77,11 +77,14 @@ public final class PromotionQuickSlotAndSkillSyncRegression {
         Statement sql = conn.createStatement()) {
       createBaseSchema(sql);
       sql.execute(
-          "INSERT INTO SkillPointInfo VALUES(1,'WARRIOR'),(2,'ROGUE')");
+          "INSERT INTO SkillPointInfo VALUES"
+              + "(1,'WARRIOR'),(2,'ROGUE'),(3,'WARRIOR_ADV'),(4,'ROGUE_EMPTY')");
       sql.execute(
           "INSERT INTO SkillPointPerLevelInfo VALUES"
               + "(1,'SkillPointInfo','1','(2,70)',1),"
-              + "(2,'SkillPointInfo','2','(2,70)',1)");
+              + "(2,'SkillPointInfo','2','(2,70)',1),"
+              + "(3,'SkillPointInfo','3','(2,70)',1),"
+              + "(4,'SkillPointInfo','4','(2,70)',1)");
       sql.execute(
           "INSERT INTO ClassInfo VALUES"
               + "(1,'WARRIOR','1','WARRIOR','true','OldBaseSkill'),"

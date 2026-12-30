@@ -79,9 +79,9 @@ public final class BuyBackExpiryAndLegacyRegression {
                 db, c -> BuyBackService.remember(c, OWNER, VENDOR, 102L, 1, 500L)),
         "Cannot sell or record expired item");
     expectIllegalArg(
-        () -> TownShopSync.sell(db, OWNER, VENDOR, 0, 1, 1), "Cannot sell or record expired item");
+        () -> TownShopSync.sell(db, OWNER, VENDOR, 0, 1, 1), "Item cannot be sold");
     expectIllegalArg(
-        () -> TownShopSync.sell(db, OWNER, VENDOR, 0, 2, 1), "Cannot sell or record expired item");
+        () -> TownShopSync.sell(db, OWNER, VENDOR, 0, 2, 1), "Item cannot be sold");
 
     need(readGold(db) == goldBefore, "gold must roll back on expired/malformed sale");
     try (Connection c = db.open()) {

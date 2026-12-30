@@ -420,9 +420,12 @@ public final class LoopG11CashShopClosureRegression {
 
   private static void verifyVipBoostStacking(Database db) throws Exception {
     Session bob = makeSession(102, 2L, "Bob");
+    byte[] heavenOidBody = new PacketWriter().u32((int) OID_HEAVEN_MEMORY).toByteArray();
     // Before 0x4977, Bob has no VIP -> VIP-only period package (0x0353) rejects.
-    exec(db, "UPDATE cash_product SET sold_count=0, limit_product_count=10 WHERE product_id='entitlement_40'");
-    check(((Number) dispatch(db, bob, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE, new byte[0])
+    exec(db, "UPDATE direct_purchase_product SET sold_count=0, limit_product_count=10,"
+        + " is_buyable_vip=1, usable_class=1, sale_period_start='', sale_period_end=''"
+        + " WHERE oid_product=" + OID_HEAVEN_MEMORY);
+    check(((Number) dispatch(db, bob, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE, heavenOidBody)
             .get("Result")).intValue() == 1,
         "non-VIP Bob fails VIP-gated 0x0353 before 0x4977");
 
@@ -444,7 +447,7 @@ public final class LoopG11CashShopClosureRegression {
     String bobVipExp = queryString(db, "SELECT membership_expire FROM account_vip WHERE account_id=2");
     check(bobVipExp != null && !bobVipExp.isBlank(),
         "1st VIP boost syncs account_vip.membership_expire on minimal schema");
-    check(((Number) dispatch(db, bob, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE, new byte[0])
+    check(((Number) dispatch(db, bob, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE, heavenOidBody)
             .get("Result")).intValue() == 0,
         "CashShopCatalogPolicy.hasActiveVip returns true immediately after 0x4977");
 
@@ -486,7 +489,7 @@ public final class LoopG11CashShopClosureRegression {
     // Expire both VIP columns -> hasActiveVip must fail-closed
     exec(db, "UPDATE account_vip SET membership_expire='2020-01-01 00:00:00',"
         + " noble_ticket_expire='2020-01-01 00:00:00' WHERE account_id=2");
-    check(((Number) dispatch(db, bob, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE, new byte[0])
+    check(((Number) dispatch(db, bob, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE, heavenOidBody)
             .get("Result")).intValue() == 1,
         "CashShopCatalogPolicy.hasActiveVip returns false after expiry (fail-closed)");
 
@@ -523,8 +526,8 @@ public final class LoopG11CashShopClosureRegression {
         + " WHERE sink_account='system:p12_cashshop' AND asset_type='CASH' AND side=1");
     long systemAccount = queryLong(db, "SELECT balance FROM economy_cash_system_account"
         + " WHERE account='system:p12_cashshop' AND asset='CASH'");
-    check(systemCredit == 2100L && systemAccount == systemCredit,
-        "p12_cashshop system account matches total cash debits (8*100 + 300 + 2*500 = 2100)");
+    check(systemCredit == 9100L && systemAccount == systemCredit,
+        "p12_cashshop system account matches total cash debits (8*100 + 5800 + 2*500 + 450 + 1050 = 9100)");
   }
 
   private static List<String> queryShelfSnapshot(Database db, int characterId) throws Exception {
@@ -891,25 +894,26 @@ public final class LoopG11CashShopClosureRegression {
     check(queryLong(db, "SELECT COUNT(*) FROM cash_purchase_log") == logCountBefore,
         "0x0353/0x279C do not insert cash_purchase_log rows");
 
-    // 4. Purchase interval cooldown (purchase_interval = 7 on entitlement_5d2 / oid 20005)
+    // 4. Purchase interval cooldown (purchase_interval = 7 on official direct product 104100301)
+    exec(db, "UPDATE direct_purchase_product SET purchase_interval=7 WHERE oid_product=104100301");
     Map<String, Object> firstBuy =
-        dispatch(db, highChar, P12EconomyService.OP_CASHSHOP_EXPAND_SOUL, new byte[0]);
+        dispatch(db, highChar, P12EconomyService.OP_CASHSHOP_ADD_PLAYER_SLOT, new byte[0]);
     check(((Number) firstBuy.get("Result")).intValue() == 0,
         "First purchase of purchase_interval=7 product succeeds");
     Map<String, Object> cooldownPrecheck =
         dispatch(db, highChar, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE,
-            new PacketWriter().u32(20005).toByteArray());
+            new PacketWriter().u32(104100301).toByteArray());
     check(((Number) cooldownPrecheck.get("Result")).intValue() == 1
             && ((Number) cooldownPrecheck.get("RemainDate")).longValue() == 7L,
         "Immediate 0x0353 after purchase returns cooldown rejection with RemainDate=7");
     Map<String, Object> cooldownRebuy =
-        dispatch(db, highChar, P12EconomyService.OP_CASHSHOP_EXPAND_SOUL, new byte[0]);
+        dispatch(db, highChar, P12EconomyService.OP_CASHSHOP_ADD_PLAYER_SLOT, new byte[0]);
     check(((Number) cooldownRebuy.get("Result")).intValue() == 1,
         "Immediate repurchase during purchase_interval cooldown is rejected");
     DecodedConstraintReply cooldownBatch =
         decodeConstraintReply(
             dispatchRaw(db, highChar, P12EconomyService.OP_CASHSHOP_CHECK_CONSTRAINT,
-                encodeAllmOidArray(20005L)));
+                encodeAllmOidArray(104100301L)));
     check(cooldownBatch.result() == 0
             && !cooldownBatch.entries().get(0).buyable()
             && cooldownBatch.entries().get(0).reasonCode() == 7
@@ -923,13 +927,13 @@ public final class LoopG11CashShopClosureRegression {
     try (Connection conn = db.open();
         PreparedStatement ps =
             conn.prepareStatement(
-                "UPDATE cash_purchase_log SET at=? WHERE character_id=202 AND product_id='entitlement_5d2'")) {
+                "UPDATE cash_purchase_log SET at=? WHERE character_id=202 AND product_id='direct_104100301'")) {
       ps.setString(1, eightDaysAgo);
       ps.executeUpdate();
     }
     Map<String, Object> afterCooldownCheck =
         dispatch(db, highChar, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE,
-            new PacketWriter().u32(20005).toByteArray());
+            new PacketWriter().u32(104100301).toByteArray());
     check(((Number) afterCooldownCheck.get("Result")).intValue() == 0
             && ((Number) afterCooldownCheck.get("RemainDate")).longValue() == 0L,
         "0x0353 returns buyable again after backdating purchase timestamp by 8 days");
@@ -985,7 +989,8 @@ public final class LoopG11CashShopClosureRegression {
           "0xA2CB deducts exact official price " + stepPrices[i]);
     }
     // Step-up does NOT forge membership_expire / noble_ticket_expire -> VIP remains fail-closed
-    check(((Number) dispatch(db, carol, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE, new byte[0])
+    byte[] heavenOidBody = new PacketWriter().u32((int) OID_HEAVEN_MEMORY).toByteArray();
+    check(((Number) dispatch(db, carol, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE, heavenOidBody)
             .get("Result")).intValue() == 1,
         "0xA2CB keeps VIP fail-closed when membership_expire is unset");
 
@@ -1011,7 +1016,7 @@ public final class LoopG11CashShopClosureRegression {
     String carolMemExp = queryString(db, "SELECT membership_expire FROM account_vip WHERE account_id=3");
     check(carolMemExp != null && !carolMemExp.isBlank(),
         "0x2263 noble membership syncs account_vip.membership_expire");
-    check(((Number) dispatch(db, carol, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE, new byte[0])
+    check(((Number) dispatch(db, carol, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE, heavenOidBody)
             .get("Result")).intValue() == 0,
         "0x2263 noble membership activates CashShopCatalogPolicy.hasActiveVip");
   }
@@ -1687,6 +1692,15 @@ public final class LoopG11CashShopClosureRegression {
       exec(db, "CREATE TABLE cash_purchase_log(id INTEGER PRIMARY KEY AUTOINCREMENT,"
           + " account_id INTEGER, character_id INTEGER, product_id TEXT,"
           + " price_point INTEGER, cash_point_after INTEGER, result TEXT)");
+      exec(db, "CREATE TABLE cash_product(product_id TEXT PRIMARY KEY, oid_product INTEGER,"
+          + " price_point INTEGER NOT NULL DEFAULT 0, discount_price INTEGER NOT NULL DEFAULT 0,"
+          + " is_cash_usable INTEGER NOT NULL DEFAULT 1, is_gold_usable INTEGER NOT NULL DEFAULT 0,"
+          + " on_shelf INTEGER NOT NULL DEFAULT 1)");
+      exec(db, "INSERT INTO cash_product(product_id,oid_product,price_point,on_shelf) VALUES"
+          + "('intrusion_cand_1',90001,500,1),('intrusion_cand_2',90002,600,1),"
+          + "('intrusion_cand_3',90003,700,1),('intrusion_cand_4',90004,800,1),"
+          + "('intrusion_cand_5',90005,900,1),('intrusion_cand_6',90006,1000,1),"
+          + "('intrusion_cand_7',90007,1100,1),('intrusion_cand_8',90008,1200,1)");
       exec(db, "INSERT INTO account VALUES(1,'DirectAlice',100000,0)");
       exec(db, "INSERT INTO game_character VALUES(201,1,'DirectAlice',1,10000,500,16,NULL,'now')");
       seedOfficialDirectCatalog(db);
@@ -1765,14 +1779,18 @@ public final class LoopG11CashShopClosureRegression {
           "direct 0xC6D4 multi pet debits 12800");
       check(((Number) dispatch(db, alice, P12EconomyService.OP_CASHSHOP_RENEW_INTRUSION, new byte[0])
               .get("Result")).intValue() == 0
-              && queryLong(db, "SELECT cash_point FROM account WHERE id=1") == 81762L,
-          "direct 0x2184 intrusion renew debits 100");
-      check(((Number) dispatch(db, alice, P12EconomyService.OP_CASHSHOP_PERIOD_PKG, new byte[0])
+              && queryLong(db, "SELECT cash_point FROM account WHERE id=1") == 81862L,
+          "direct 0x2184 intrusion renew #1 is official free tier (debits 0)");
+      check(((Number) dispatch(db, alice, P12EconomyService.OP_CASHSHOP_RENEW_INTRUSION, new byte[0])
               .get("Result")).intValue() == 0
-              && queryLong(db, "SELECT cash_point FROM account WHERE id=1") == 80262L,
-          "direct 0x0040 period package debits 1500");
+              && queryLong(db, "SELECT cash_point FROM account WHERE id=1") == 81762L,
+          "direct 0x2184 intrusion renew #2 debits 100");
+      check(((Number) dispatch(db, alice, P12EconomyService.OP_CASHSHOP_PERIOD_PKG,
+              new PacketWriter().u32((int) OID_HEAVEN_MEMORY).toByteArray()).get("Result")).intValue() == 0
+              && queryLong(db, "SELECT cash_point FROM account WHERE id=1") == 75962L,
+          "direct 0x0040 official period package 121008446 debits 5800");
       check("OK".equals(dispatch(db, alice, P12EconomyService.OP_CASHSHOP_BUY_CUSTOM, new byte[0]).get("Result"))
-              && queryLong(db, "SELECT cash_point FROM account WHERE id=1") == 66462L,
+              && queryLong(db, "SELECT cash_point FROM account WHERE id=1") == 62162L,
           "direct 0xE0E9 custom package debits discount 13800");
       check(((Number) dispatch(db, alice, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE,
               new PacketWriter().u32(104100301).toByteArray()).get("Result")).intValue() == 0,

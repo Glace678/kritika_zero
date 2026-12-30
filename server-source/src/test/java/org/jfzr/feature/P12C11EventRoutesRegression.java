@@ -18,11 +18,13 @@ import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZonedDateTime;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
@@ -163,6 +165,20 @@ public final class P12C11EventRoutesRegression {
     Instant afterCut = ZonedDateTime.of(2026, 6, 10, 6, 5, 0, 0, SHANGHAI).toInstant();
     MutableClock clock = new MutableClock(beforeCut);
     P12AttendanceRouletteService service = new P12AttendanceRouletteService(clock);
+
+    boolean inactiveRejected = false;
+    try {
+      service.handle(
+          dao, CHAR_HERO, P12EventSessionService.OP_EVENT_ATTENDANCE,
+          new Packet(P12EventSessionService.OP_EVENT_ATTENDANCE, EMPTY), new LinkedHashMap<>());
+    } catch (P12WaveStateDao.BusinessRejectionException expected) {
+      inactiveRejected = true;
+    }
+    check(inactiveRejected, "0x4D29 rejected when event window unconfigured");
+
+    P12AttendanceRouletteService.configureEventWindow(
+        dao, P12AttendanceRouletteService.REGULAR_EVENT_ID, true, 0L, 0L);
+    P12AttendanceRouletteService.configureEventWindow(dao, "EVT_JUNE", true, 0L, 0L);
 
     long goldBefore = readGold(database, CHAR_HERO);
     int itemsBefore = readItemCount(database, CHAR_HERO, "Event_Bind_EnhanceStone");
@@ -375,7 +391,7 @@ public final class P12C11EventRoutesRegression {
 
       List<Packet> inactiveSink = new ArrayList<>();
       P12WaveRouter.dispatch(
-          database, liveHero, new Packet(P12EventSessionService.OP_EVENT_LEVEL_RESERVE, u32Body(65)),
+          database, liveHero, signedOnlinePacket(P12EventSessionService.OP_EVENT_LEVEL_RESERVE, u32Body(65)),
           inactiveSink::add);
       check(inactiveSink.isEmpty(), "0x69A9 suppressed when event inactive");
 
@@ -383,7 +399,7 @@ public final class P12C11EventRoutesRegression {
           dao, P12SocialActivityEventService.EVENT_KEY_LEVEL_RESERVE, true, 0L, 0L);
       List<Packet> activeSink = new ArrayList<>();
       P12WaveRouter.dispatch(
-          database, liveHero, new Packet(P12EventSessionService.OP_EVENT_LEVEL_RESERVE, u32Body(65)),
+          database, liveHero, signedOnlinePacket(P12EventSessionService.OP_EVENT_LEVEL_RESERVE, u32Body(65)),
           activeSink::add);
       check(activeSink.size() == 1, "0x69A9 emits LevelReserveUserInfoChange without suppress=true");
       check(activeSink.get(0).opcode() == 533, "0x69A9 S2C opcode=533");
@@ -395,14 +411,14 @@ public final class P12C11EventRoutesRegression {
       // Duplicate target level must be rejected (suppressed on live channel)
       List<Packet> dupSink = new ArrayList<>();
       P12WaveRouter.dispatch(
-          database, liveHero, new Packet(P12EventSessionService.OP_EVENT_LEVEL_RESERVE, u32Body(65)),
+          database, liveHero, signedOnlinePacket(P12EventSessionService.OP_EVENT_LEVEL_RESERVE, u32Body(65)),
           dupSink::add);
       check(dupSink.isEmpty(), "0x69A9 duplicate level reservation rejected");
 
       // Reserving another level succeeds and returns both entries
       List<Packet> secondSink = new ArrayList<>();
       P12WaveRouter.dispatch(
-          database, liveHero, new Packet(P12EventSessionService.OP_EVENT_LEVEL_RESERVE, u32Body(70)),
+          database, liveHero, signedOnlinePacket(P12EventSessionService.OP_EVENT_LEVEL_RESERVE, u32Body(70)),
           secondSink::add);
       check(secondSink.size() == 1, "0x69A9 second distinct level reservation succeeds");
       List<byte[]> items2 = P12BinaryWireCodec.decodeFixedArrayS2c(533, secondSink.get(0).body(), 13, true);
@@ -410,6 +426,27 @@ public final class P12C11EventRoutesRegression {
     } finally {
       channel.finishAndReleaseAll();
     }
+  }
+
+  private static Packet signedOnlinePacket(int opcode, byte[] payload) {
+    byte[] body = Arrays.copyOf(payload, payload.length + 3);
+    int crc = 0;
+    byte[] frame = new PacketWriter()
+        .u16(FrameCodec.HEADER_LEN + body.length)
+        .u16(FrameCodec.HASH_NETSTREAM)
+        .u16(opcode)
+        .bytes(payload)
+        .u8(0)
+        .toByteArray();
+    for (byte b : frame) {
+      crc ^= (b & 0xFF) << 8;
+      for (int i = 0; i < 8; i++) {
+        crc = ((crc << 1) ^ ((crc & 0x8000) != 0 ? 0x8005 : 0)) & 0xFFFF;
+      }
+    }
+    body[body.length - 2] = (byte) ((crc >>> 8) & 0xFF);
+    body[body.length - 1] = (byte) (crc & 0xFF);
+    return new Packet(opcode, body);
   }
 
   private static void verifyParkingVillage0x1B0B(Database database) throws Exception {

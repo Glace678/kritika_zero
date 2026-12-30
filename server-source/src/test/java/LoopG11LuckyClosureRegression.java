@@ -80,8 +80,13 @@ public final class LoopG11LuckyClosureRegression {
     long updateTime = reader.u64();
     int rewardEntries = readU32MapSize(reader, 53179);
     check(reader.remaining() == 0, "0xCD42 reroll reply has 0 unread wire bytes");
-    check(boardEntries > 0 && rewardEntries > 0 && updateTime > 0L,
-        "0xCD42 populates BoardData, RewardData, and UpdateTime");
+    if (result == 0) {
+      check(boardEntries > 0 && rewardEntries > 0 && updateTime > 0L,
+          "0xCD42 populates BoardData, RewardData, and UpdateTime");
+    } else {
+      check(boardEntries == 0 && rewardEntries == 0 && updateTime == 0L,
+          "rejected 0xCD42 leaves BoardData, RewardData, and UpdateTime empty");
+    }
     return Map.of(
         "Result", result,
         "Type", type,
@@ -204,8 +209,20 @@ public final class LoopG11LuckyClosureRegression {
     return sink.get(0);
   }
 
+  private static Map<String, Object> decodeChangeNumberWireReply(Packet reply) {
+    PacketReader reader = new PacketReader(reply.body());
+    int result = (int) reader.u32();
+    long number = reader.u32();
+    List<WireRankRow> ranks = readRankArray(reader, TAG_LUCKY_NUMBERS_RANKS, P12EconomyService.LUCKY_RANK_ENTRY_TYPE16);
+    check(reader.remaining() == 0, "0x1D57 change number reply has 0 unread wire bytes");
+    return Map.of("Result", result, "Number", number, "Ranks", ranks);
+  }
+
   private static Map<String, Object> dispatchDecoded(Database db, Session actor, int opcode, byte[] body) {
     Packet reply = dispatchPacket(db, actor, opcode, body);
+    if (opcode == P12EconomyService.OP_LUCKY_CHANGE_NUMBER) {
+      return decodeChangeNumberWireReply(reply);
+    }
     if (opcode == P12EconomyService.OP_LUCKY_DRAW) {
       return decodeDrawWireReply(reply);
     }

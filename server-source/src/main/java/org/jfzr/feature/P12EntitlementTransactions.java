@@ -871,10 +871,11 @@ final class P12EntitlementTransactions {
       return CONSTRAINT_VIP_REQUIRED;
     }
     boolean windowOk =
-        "direct_purchase_product".equals(row.sourceTable())
-            ? CashShopCatalogPolicy.withinSalePeriodMicros(row.salePeriodMicros(), session.nowDateTime)
-            : CashShopCatalogPolicy.withinSalePeriod(
-                row.salePeriodStart(), row.salePeriodEnd(), session.nowDateTime);
+        CashShopCatalogPolicy.withinSalePeriod(
+                row.salePeriodStart(), row.salePeriodEnd(), session.nowDateTime)
+            && (!"direct_purchase_product".equals(row.sourceTable())
+                || CashShopCatalogPolicy.withinSalePeriodMicros(
+                    row.salePeriodMicros(), session.nowDateTime));
     if (!windowOk
         || !CashShopCatalogPolicy.withinLimitWeek(row.limitWeek(), session.nowDateTime.getDayOfWeek())
         || !CashShopCatalogPolicy.withinLimitTime(row.limitTime(), session.nowDateTime.toLocalTime())) {

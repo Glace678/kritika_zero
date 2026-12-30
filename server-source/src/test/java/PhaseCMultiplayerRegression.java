@@ -4113,8 +4113,10 @@ public final class PhaseCMultiplayerRegression {
         "outsider killer did not record drop or fire onDropAssigned");
 
     var valid = ds.assignDrop(f.partySerial(), "valid-1", "Sword", 1, 1);
-    var dup = ds.assignDrop(f.partySerial(), "valid-1", "Sword", 1, 999);
-    check(valid != null && valid.ownerCharId() == 1 && dup != null && dup.equals(valid)
+    var outsiderDup = ds.assignDrop(f.partySerial(), "valid-1", "Sword", 1, 999);
+    var memberDup = ds.assignDrop(f.partySerial(), "valid-1", "Sword", 1, 2);
+    check(valid != null && valid.ownerCharId() == 1 && outsiderDup == null
+        && memberDup != null && memberDup.equals(valid)
         && dropCallbacks.get() == 1, "active run valid drop and idempotent lookup preserved");
 
     check(ds.completeRun(f.partySerial()).completed(), "run completed");

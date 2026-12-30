@@ -16,6 +16,7 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.protocol.Packet;
 
 public final class ContractAndLuckyGuardRegression {
@@ -53,7 +54,7 @@ public final class ContractAndLuckyGuardRegression {
           + " tab INTEGER NOT NULL DEFAULT 0, slot_index INTEGER NOT NULL DEFAULT 0,"
           + " equipped INTEGER NOT NULL DEFAULT 0, item_serial INTEGER NOT NULL DEFAULT 0,"
           + " item_id TEXT NOT NULL, item_row_id INTEGER NOT NULL DEFAULT 0,"
-          + " stack_count INTEGER NOT NULL DEFAULT 1)");
+          + " stack_count INTEGER NOT NULL DEFAULT 1, option_choice TEXT NOT NULL DEFAULT '')");
       st.execute("INSERT INTO account(id,login,banned) VALUES (1,'alice',0),(2,'bob',0)");
       st.execute("INSERT INTO game_character(id,account_id,name) VALUES"
           + " (101,1,'HeroA'),(102,2,'HeroB'),(103,1,'HeroC'),(104,1,'HeroD'),(105,1,'HeroE')");
@@ -69,6 +70,8 @@ public final class ContractAndLuckyGuardRegression {
           + "(105,0,1,9008,'" + ContractAndLuckyService.DEFAULT_FIX_AFFIX_TOKEN_ID + "',9008,10),"
           + "(105,0,2,9009,'" + ContractAndLuckyService.DEFAULT_REROLL_AFFIX_TOKEN_ID + "',9009,10)");
     }
+    P12EventConfigStore.configureWindow(
+        new P12WaveStateDao(db), ContractAndLuckyService.EVENT_KEY_LUCKY_NUMBERS, true, 0L, 0L);
   }
 
   private static void testSupportedOpcodesAndPhaseECompatibility(Database db) throws SQLException {

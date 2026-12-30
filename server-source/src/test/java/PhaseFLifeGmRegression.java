@@ -193,8 +193,15 @@ public final class PhaseFLifeGmRegression {
 
   private static void testMentor(Database db) throws Exception {
     P12WaveStateDao dao = new P12WaveStateDao(db);
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("INSERT OR IGNORE INTO account(id,login,password_hash) VALUES(5,'mentor_five','')");
+      st.execute("INSERT OR IGNORE INTO game_character(id,account_id,slot_index,name,class_id,level,gold) "
+          + "VALUES(5,5,0,'MentorFive',1,70,5000)");
+    }
+    rejects(() -> P12FriendMentorService.registerMentor(dao, 2, "player_two", 2, "Helper", "Hi"),
+        "low-level character rejected as mentor");
     long r1 = P12FriendMentorService.registerMentor(dao, 1, "gm_user", 1, "Pro", "Carry");
-    long r2 = P12FriendMentorService.registerMentor(dao, 2, "player_two", 2, "Helper", "Hi");
+    long r2 = P12FriendMentorService.registerMentor(dao, 5, "mentor_five", 2, "Helper", "Hi");
     check(r1 > 0 && r2 > 0, "mentor registrations persisted");
     var page1 =
         P12FriendMentorService.listIds(
@@ -209,8 +216,8 @@ public final class PhaseFLifeGmRegression {
     rejects(() -> P12FriendMentorService.applyMentor(dao, r1, 1, 4), "soft-deleted apprentice rejected");
     rejects(() -> P12FriendMentorService.applyMentor(dao, r1, 999, 2), "missing mentor rejected");
     rejects(() -> P12FriendMentorService.applyMentor(dao, r2, 1, 2), "mismatched registId rejected");
-    P12FriendMentorService.breakOrDeleteMentor(dao, 2, true);
-    rejects(() -> P12FriendMentorService.applyMentor(dao, 0, 2, 1), "inactive mentor registration rejected");
+    P12FriendMentorService.breakOrDeleteMentor(dao, 5, true);
+    rejects(() -> P12FriendMentorService.applyMentor(dao, 0, 5, 2), "inactive mentor registration rejected");
 
     try (Connection conn = db.open(); Statement st = conn.createStatement()) {
       st.executeUpdate(
@@ -279,7 +286,13 @@ public final class PhaseFLifeGmRegression {
     check(P12FriendMentorService.replyMentor(dao, 204, mb3, true), "mentor active apprentice 3");
     check(!P12FriendMentorService.replyMentor(dao, 204, mb4, true), "mentor 4th active apprentice rejected");
     P12FriendMentorService.breakOrDeleteMentor(dao, 205, false);
-    check(P12FriendMentorService.replyMentor(dao, 204, mb4, true), "mentor 4th apprentice accepted after BROKEN");
+    rejects(() -> P12FriendMentorService.replyMentor(dao, 204, mb4, true),
+        "unbind cooldown blocks immediate 4th apprentice accept");
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.executeUpdate("UPDATE p12_mentor_cooldown SET cooldown_until=0 WHERE character_id IN (204,205)");
+    }
+    check(P12FriendMentorService.replyMentor(dao, 204, mb4, true),
+        "mentor 4th apprentice accepted after BROKEN and cooldown expiry");
   }
 
   private static void requireMentorGoldRoom(

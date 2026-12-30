@@ -567,7 +567,7 @@ public final class RankingPersistenceService {
       return;
     }
     int op = packet.opcode();
-    if (WorldBossQueries.supportsRankSystemOpcode(op)) {
+    if (op == OP_WB_RESULT || op == OP_WB_DMG_REWARD) {
       WorldBossQueries.handleRankSystemPacket(dao, characterId, session, packet, overrides);
       return;
     }
@@ -2001,16 +2001,18 @@ public final class RankingPersistenceService {
   private static List<WbGuildRankRow> queryWbGuildRanks(Connection conn, long instanceId)
       throws SQLException {
     boolean hasMembers = PvpMatchService.hasTable(conn, "guild_member");
-    String joinClause = hasMembers
-        ? "LEFT JOIN guild_member gm ON gm.character_id=d.character_id "
-            + "JOIN game_guild g ON g.id=COALESCE(gm.guild_id, d.guild_id)"
-        : "JOIN game_guild g ON g.id=d.guild_id";
-    String sql = "SELECT g.id, g.guild_id, g.level, SUM(d.total_damage) AS total_damage, "
-        + "COUNT(DISTINCT d.character_id) AS member_cnt "
+    boolean hasGuilds = PvpMatchService.hasTable(conn, "game_guild");
+    String guildExpr = hasMembers ? "COALESCE(gm.guild_id, d.guild_id)" : "d.guild_id";
+    String joinClause = (hasMembers ? "LEFT JOIN guild_member gm ON gm.character_id=d.character_id " : "")
+        + (hasGuilds ? "LEFT JOIN game_guild g ON g.id=" + guildExpr : "");
+    String nameExpr = hasGuilds ? "COALESCE(g.guild_id, '')" : "''";
+    String levelExpr = hasGuilds ? "COALESCE(g.level, 0)" : "0";
+    String sql = "SELECT " + guildExpr + " AS gid, " + nameExpr + ", " + levelExpr + ", "
+        + "SUM(d.total_damage) AS total_damage, COUNT(DISTINCT d.character_id) AS member_cnt "
         + "FROM wb_damage_log d " + joinClause + " "
-        + "WHERE d.instance_id=? AND d.total_damage>0 "
-        + "GROUP BY g.id, g.guild_id, g.level "
-        + "ORDER BY total_damage DESC, g.level DESC, g.id ASC";
+        + "WHERE d.instance_id=? AND d.total_damage>0 AND " + guildExpr + ">0 "
+        + "GROUP BY gid, " + nameExpr + ", " + levelExpr + " "
+        + "ORDER BY total_damage DESC, " + levelExpr + " DESC, gid ASC";
     List<WbGuildRankRow> out = new ArrayList<>();
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, instanceId);

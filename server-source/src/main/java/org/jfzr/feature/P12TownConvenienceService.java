@@ -389,16 +389,23 @@ public final class P12TownConvenienceService {
       Connection connection, SlotContext ctx, SellItemRequest req, Set<Long> touched)
       throws SQLException {
     boolean filterTab = ctx.hasTab() && req.tabCategory() >= 0;
+    boolean hasExpireTime = StockLedgerRows.hasColumn(connection, "character_inventory", "expire_time");
     String tabSelect = ctx.hasTab() ? ", tab" : ", 0";
     String rowIdSelect = ctx.hasItemRowId() ? ", COALESCE(item_row_id, 0)" : ", 0";
     String whereTab = filterTab ? " AND tab = ?" : "";
+    String expireFilter =
+        hasExpireTime
+            ? " AND (COALESCE(expire_time,'')='' OR julianday(expire_time)>julianday('now'))"
+            : "";
     String sql =
         "SELECT id, item_id, stack_count"
             + tabSelect
             + rowIdSelect
             + " FROM character_inventory WHERE character_id = ?"
             + whereTab
-            + " AND slot_index = ? AND equipped = 0 LIMIT 2";
+            + " AND slot_index = ? AND equipped = 0"
+            + expireFilter
+            + " LIMIT 2";
     try (PreparedStatement query = connection.prepareStatement(sql)) {
       query.setInt(1, ctx.characterId());
       if (filterTab) {
@@ -441,6 +448,10 @@ public final class P12TownConvenienceService {
       unitPrice = priceRec.get().sellPrice();
     }
     enforceAntiArbitrageCeiling(itemId, unitPrice);
+    var minUnitBuy = P12ContentCatalogDao.findMinUnitBuyGoldInConnection(connection, itemId);
+    if (minUnitBuy.isPresent() && unitPrice > minUnitBuy.getAsLong()) {
+      throw new BusinessRejectionException("Sell price exceeds shop buy price: " + itemId);
+    }
     return unitPrice;
   }
 

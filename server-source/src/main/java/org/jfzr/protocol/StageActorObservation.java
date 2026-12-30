@@ -97,14 +97,17 @@ final class StageActorObservation {
       float posZ = StageCombatWire.readF32(frameBody, npcOffset + 56);
       float dirX = StageCombatWire.readF32(frameBody, npcOffset + 60);
       float dirZ = StageCombatWire.readF32(frameBody, npcOffset + 68);
+      double knownY = StageCombatCoordinator.knownSessionHeight(clientSession, currentNpcSerial);
+      float posY = Double.isFinite(knownY) ? (float) knownY : 0.0f;
       room.geometry.npc(
           currentNpcSerial,
           new org.jfzr.combat.EncounterGeometry.Pose(posX, posZ, dirX, dirZ));
+      room.roster.recordValidPosition(currentNpcSerial, new float[] {posX, posY, posZ});
       StageCombatCoordinator.registerNpcPose(
           room,
           currentNpcSerial,
           posX,
-          StageCombatCoordinator.knownSessionHeight(clientSession, currentNpcSerial),
+          knownY,
           posZ,
           dirX,
           dirZ);

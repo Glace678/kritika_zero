@@ -687,11 +687,11 @@ public final class BaseStatusProgressionRegression {
         st.execute("CREATE TABLE character_inventory(id INTEGER PRIMARY KEY, character_id INTEGER NOT NULL, "
             + "slot_index INTEGER NOT NULL, item_id TEXT NOT NULL, item_row_id INTEGER DEFAULT 1, "
             + "stack_count INTEGER DEFAULT 1, equipped INTEGER DEFAULT 0)");
-        st.execute("CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT NOT NULL, InventoryTab TEXT, EquipInfo_EquipPart TEXT)");
+        st.execute("CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT NOT NULL, InventoryTab TEXT, EquipInfo_EquipPart TEXT, EquipInfo_BaseStatusId TEXT)");
         st.execute("CREATE TABLE equipment_instance_status(instance_id INTEGER NOT NULL, kind TEXT NOT NULL, "
             + "status_key TEXT NOT NULL, value REAL NOT NULL, source TEXT NOT NULL, PRIMARY KEY(instance_id, kind, status_key))");
         st.execute("INSERT INTO game_character(id, gold, dia) VALUES (1001, 50000, 0)");
-        st.execute("INSERT INTO ItemInfo(row_id, Id, InventoryTab, EquipInfo_EquipPart) VALUES (1, 'WEAPON_TEST_01', 'EQUIPMENT_TAB', 'MAIN_WEAPON')");
+        st.execute("INSERT INTO ItemInfo(row_id, Id, InventoryTab, EquipInfo_EquipPart, EquipInfo_BaseStatusId) VALUES (1, 'WEAPON_TEST_01', 'EQUIPMENT_TAB', 'MAIN_WEAPON', 'BASE_OPT_MAIN')");
         st.execute("INSERT INTO character_inventory(id, character_id, slot_index, item_id, item_row_id, stack_count, equipped) VALUES (5001, 1001, 0, 'WEAPON_TEST_01', 1, 1, 0)");
         st.execute("INSERT INTO character_inventory(id, character_id, slot_index, item_id, item_row_id, stack_count, equipped) VALUES (5002, 1001, 3, 'MAT_BASE_UP', 2, 2, 0)");
       }
@@ -780,6 +780,7 @@ public final class BaseStatusProgressionRegression {
         <?xml version="1.0" encoding="UTF-8"?>
         <allm>
           <item type="Apple::Sdb::BaseStatusOptionDetail">
+            <Id value="BASE_OPT_MAIN"/>
             <Statuses>
               <item><Id value="STR"/><ValueRange value="(10,50)"/></item>
               <item><Id value="AGI"/><ValueRange value="(12,60)"/></item>
@@ -830,7 +831,8 @@ public final class BaseStatusProgressionRegression {
               + "InventoryTab TEXT, MaxStackCount INTEGER DEFAULT 99, MaxPossessionLimit INTEGER DEFAULT 0, "
               + "Grade TEXT DEFAULT 'NORMAL', EquipInfo_EquipPart TEXT DEFAULT '', "
               + "EquipInfo_MaxDurability REAL DEFAULT 100, ItemLevel INTEGER DEFAULT 1, "
-              + "EquipInfo_Status_key TEXT DEFAULT '', EquipInfo_Status_value REAL DEFAULT 0)");
+              + "EquipInfo_Status_key TEXT DEFAULT '', EquipInfo_Status_value REAL DEFAULT 0, "
+              + "EquipInfo_BaseStatusId TEXT DEFAULT '')");
       st.execute(
           "CREATE TABLE IF NOT EXISTS item_detail(equip_id INTEGER PRIMARY KEY, item_def_id TEXT NOT NULL, "
               + "name_key TEXT, name_cn TEXT, icon_path TEXT, mesh_path TEXT, item_level INTEGER, grade TEXT, "
@@ -843,7 +845,7 @@ public final class BaseStatusProgressionRegression {
               + "status_key TEXT NOT NULL, value REAL NOT NULL, source TEXT NOT NULL, "
               + "PRIMARY KEY(instance_id, kind, status_key))");
       st.execute("UPDATE game_character SET gold = 50000, dia = 100 WHERE id = " + syncCharId);
-      st.execute("INSERT OR REPLACE INTO ItemInfo(row_id, Id, InventoryTab, EquipInfo_EquipPart, EquipInfo_MaxDurability) VALUES (1, 'WEAPON_TEST_01', 'EQUIPMENT_TAB', 'MAIN_WEAPON', 100)");
+      st.execute("INSERT OR REPLACE INTO ItemInfo(row_id, Id, InventoryTab, EquipInfo_EquipPart, EquipInfo_BaseStatusId, EquipInfo_MaxDurability) VALUES (1, 'WEAPON_TEST_01', 'EQUIPMENT_TAB', 'MAIN_WEAPON', 'BASE_OPT_MAIN', 100)");
       st.execute("INSERT OR REPLACE INTO character_inventory(id, character_id, slot_key, slot_index, item_serial, item_id, item_row_id, stack_count, equipped, tab) VALUES (5001, " + syncCharId + ", 0, 0, 10001, 'WEAPON_TEST_01', 1, 1, 0, 0)");
       st.execute("INSERT OR REPLACE INTO character_inventory(id, character_id, slot_key, slot_index, item_serial, item_id, stack_count, equipped, tab) VALUES (5002, " + syncCharId + ", 1, 4, 10002, 'MAT_BASE_UP', 1, 0, 1)");
       st.execute("INSERT OR REPLACE INTO character_inventory(id, character_id, slot_key, slot_index, item_serial, item_id, stack_count, equipped, tab) VALUES (5006, " + syncCharId + ", 1, 5, 10006, 'MAT_BASE_UP', 5, 0, 1)");

@@ -68,8 +68,18 @@ public final class GuildCompetitionAndRankRegression {
   private static void verifyOpcodeRegistration() {
     require(GuildExpeditionService.SUPPORTED_OPCODES.size() == 6,
         "SUPPORTED_OPCODES must remain 6");
-    require(GuildExpeditionService.ADVANCED_GUILD_OPCODES.size() == 9,
-        "ADVANCED_GUILD_OPCODES must contain 9 routes");
+    var compOps = java.util.Set.of(
+        GuildExpeditionService.OP_GUILD_COMP_RECORD,
+        GuildExpeditionService.OP_GUILD_COMP_STAGE_INFO,
+        GuildExpeditionService.OP_GUILD_COMP_BAN_SKILL,
+        GuildExpeditionService.OP_GUILD_COMP_APPLY,
+        GuildExpeditionService.OP_GUILD_COMP_MATCH_INFO,
+        GuildExpeditionService.OP_GUILD_COMP_START_STAGE,
+        GuildExpeditionService.OP_GUILD_STAGE_CLEAR_TOPS,
+        GuildExpeditionService.OP_GUILD_STAGE_CLEAR_RANK,
+        GuildExpeditionService.OP_GUILD_CONTRIB_RANK);
+    require(GuildExpeditionService.ADVANCED_GUILD_OPCODES.containsAll(compOps),
+        "ADVANCED_GUILD_OPCODES must contain all 9 competition/rank routes");
     for (int op : GuildExpeditionService.SUPPORTED_OPCODES) {
       require(GuildExpeditionService.supports(op), "supports expedition op=" + op);
     }

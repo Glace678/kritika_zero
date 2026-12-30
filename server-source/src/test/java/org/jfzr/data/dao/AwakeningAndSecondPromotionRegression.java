@@ -297,6 +297,7 @@ public final class AwakeningAndSecondPromotionRegression {
         CREATE TABLE character_promotion_skill_backup(character_id INT,quest_id TEXT,skill_id TEXT,level INT,source TEXT,slot_order INT);
         CREATE TABLE character_promotion_sp_backup(character_id INT,quest_id TEXT,old_sp INT,new_sp INT);
         CREATE TABLE promotion_default_quick_slot(class_id TEXT,skill_id TEXT,slot INT);
+        CREATE TABLE character_item_quick_slot(character_id INTEGER NOT NULL,skill_tab INTEGER NOT NULL DEFAULT 0,slot INTEGER NOT NULL,item_id TEXT NOT NULL,PRIMARY KEY(character_id,skill_tab,slot));
         CREATE TABLE character_class_change(character_id INT,quest_id TEXT,old_class TEXT,new_class TEXT);
         CREATE TABLE character_quest_permanent_stat(character_id INTEGER NOT NULL,status_key TEXT NOT NULL,value INTEGER NOT NULL,PRIMARY KEY(character_id,status_key));
         CREATE TABLE character_quest_title(character_id INTEGER,title_id TEXT,source_quest TEXT,PRIMARY KEY(character_id,title_id));

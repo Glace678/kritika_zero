@@ -71,22 +71,27 @@ public final class RaidAsyncBroadcastRegression {
       Map<String, Object> ov = new LinkedHashMap<>();
       RaidInstanceService.handlePacket(
           dao, 1001, sLead, new Packet(RaidInstanceService.OP_CREATE_RAID, new byte[0]), ov);
-      int raid = ((Number) ov.get("RaidSerial")).intValue();
+      int raid = ((Number) ov.get("Serial")).intValue();
       check(raid > 0 && RaidInstanceService.hasActiveSession(1001), "leader created & registered");
 
-      // Member A joins via OP_REQ_JOIN_RAID packet
+      // Member A requests join via OP_REQ_JOIN_RAID and leader approves via OP_ANSWER_JOIN
       byte[] joinBody = new PacketWriter().u32(raid).toByteArray();
       ov.clear();
       RaidInstanceService.handlePacket(
           dao, 1002, sA, new Packet(RaidInstanceService.OP_REQ_JOIN_RAID, joinBody), ov);
-      check(Integer.valueOf(0).equals(ov.get("Result")), "member A packet join succeeded");
+      check(Integer.valueOf(0).equals(ov.get("Result")), "member A packet join request succeeded");
+      byte[] approveA = new PacketWriter().u64(1002L).u32(1).toByteArray();
+      ov.clear();
+      RaidInstanceService.handlePacket(
+          dao, 1001, sLead, new Packet(RaidInstanceService.OP_ANSWER_JOIN, approveA), ov);
+      check(Integer.valueOf(0).equals(ov.get("Result")), "leader approved member A join");
       List<Packet> leadPkts = drainFrames(chLead, null);
       check(leadPkts.size() == 1 && leadPkts.get(0).opcode() == RaidInstanceService.S2C_SET_RAID_INFO,
           "leader received SetRaidInfo on A join");
       Map<String, Object> infoA = P12BinaryWireCodec.decodeS2c(
           RaidInstanceService.S2C_SET_RAID_INFO, leadPkts.get(0).body());
       check(Long.valueOf(raid).equals(infoA.get("Serial"))
-          && Long.valueOf(1L).equals(infoA.get("RaidState")), "SetRaidInfo serial & recruiting state");
+          && Long.valueOf(0L).equals(infoA.get("RaidState")), "SetRaidInfo serial & recruiting state");
       check(drainFrames(chA, null).isEmpty(), "joining actor excluded from self-broadcast");
 
       // Member B registers via list query then joins via service call
@@ -123,6 +128,20 @@ public final class RaidAsyncBroadcastRegression {
       check(drainFrames(chLead, null).size() == 1 && drainFrames(chB, null).size() == 1,
           "waiting village broadcasts SetRaidInfo");
 
+      // Member B also readies up and joins waiting village so StartRaidPolicy.STRICT succeeds
+      ov.clear();
+      RaidInstanceService.handlePacket(
+          dao, 1003, sB, new Packet(RaidInstanceService.OP_CHANGE_READY, new byte[0]), ov);
+      check(Integer.valueOf(0).equals(ov.get("Result")), "member B ready toggle succeeded");
+      check(drainFrames(chLead, null).size() == 1 && drainFrames(chA, null).size() == 1,
+          "leader and A received B ChangeRaidReadyState");
+      ov.clear();
+      RaidInstanceService.handlePacket(
+          dao, 1003, sB, new Packet(RaidInstanceService.OP_JOIN_WAITING, new byte[0]), ov);
+      check(Integer.valueOf(0).equals(ov.get("Result")), "member B join waiting succeeded");
+      check(drainFrames(chLead, null).size() == 1 && drainFrames(chA, null).size() == 1,
+          "leader and A received B SetRaidInfo");
+
       // Leader starts raid -> StartRaid + SetRaidInfo to A and B
       ov.clear();
       RaidInstanceService.handlePacket(
@@ -136,7 +155,7 @@ public final class RaidAsyncBroadcastRegression {
           "A and B received StartRaid + SetRaidInfo");
       Map<String, Object> startInfo = P12BinaryWireCodec.decodeS2c(
           RaidInstanceService.S2C_SET_RAID_INFO, aStart.get(1).body());
-      check(Long.valueOf(2L).equals(startInfo.get("RaidState"))
+      check(Long.valueOf(1L).equals(startInfo.get("RaidState"))
           && Long.valueOf(1L).equals(startInfo.get("StepNumber")), "IN_PROGRESS phase 1");
       check(drainFrames(chLead, null).isEmpty(), "leader excluded from start broadcast");
 
@@ -315,7 +334,7 @@ public final class RaidAsyncBroadcastRegression {
       Map<String, Object> ov = new LinkedHashMap<>();
       RaidInstanceService.handlePacket(
           dao, 2001, sLead, new Packet(RaidInstanceService.OP_CREATE_RAID, new byte[0]), ov);
-      int raid = ((Number) ov.get("RaidSerial")).intValue();
+      int raid = ((Number) ov.get("Serial")).intValue();
       check(raid > 0, "invite raid created");
 
       // Target touches raid routing once -> registered in ACTIVE_SESSIONS

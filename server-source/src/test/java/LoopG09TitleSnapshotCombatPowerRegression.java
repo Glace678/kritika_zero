@@ -1016,11 +1016,6 @@ public final class LoopG09TitleSnapshotCombatPowerRegression {
   private static void testRenewAtAdvancesStatusRevision(Path tempDir) throws Exception {
     Path dbPath = tempDir.resolve("title-renew-revision.db");
     long now = 1_765_000_000L;
-  private static void testBonusSummaryConcurrentReplaceAndRenew(Path tempDir) throws Exception {
-    Path dbPath = tempDir.resolve("title-bonus-summary-concurrent.db");
-    long baseNow = 1_765_000_000L;
-    long expiredAt = baseNow - 60L;
-
     try (Database db = openSoloDb(dbPath)) {
       seedTitleSchema(db);
       exec(
@@ -1035,15 +1030,6 @@ public final class LoopG09TitleSnapshotCombatPowerRegression {
               + "vip_point INTEGER,"
               + "membership_expire TEXT)");
       exec(db, "ALTER TABLE game_character ADD COLUMN account_id INTEGER DEFAULT 1");
-          "INSERT INTO quest_title_definition VALUES('Title_Timed_2',"
-              + "'<item><PeriodOption><Days value=\"3\"/>"
-              + "<Status type=\"associative_array\">"
-              + "<item type=\"pair\"><key value=\"AttackPower\"/><value value=\"40\"/></item>"
-              + "</Status></PeriodOption></item>')");
-      exec(
-          db,
-          "INSERT INTO character_quest_title(character_id, title_id, source_quest)"
-              + " VALUES(1, 'Title_Timed_2', 'Q7')");
       exec(
           db,
           "INSERT INTO character_quest_title_meta(character_id, title_id, event_options, expires_at)"
@@ -1084,6 +1070,30 @@ public final class LoopG09TitleSnapshotCombatPowerRegression {
           "rejected renewAt must not bump p3_status_revision");
     }
     System.out.println("PASS title renew revision: renewAt strictly increments p3_status_revision and Phase3Gear.revision()");
+  }
+
+  private static void testBonusSummaryConcurrentReplaceAndRenew(Path tempDir) throws Exception {
+    Path dbPath = tempDir.resolve("title-bonus-summary-concurrent.db");
+    long baseNow = 1_765_000_000L;
+    long expiredAt = baseNow - 60L;
+
+    try (Database db = openSoloDb(dbPath)) {
+      seedTitleSchema(db);
+      exec(
+          db,
+          "INSERT INTO quest_title_definition VALUES('Title_Timed_2',"
+              + "'<item><PeriodOption><Days value=\"3\"/>"
+              + "<Status type=\"associative_array\">"
+              + "<item type=\"pair\"><key value=\"AttackPower\"/><value value=\"40\"/></item>"
+              + "</Status></PeriodOption></item>')");
+      exec(
+          db,
+          "INSERT INTO character_quest_title(character_id, title_id, source_quest)"
+              + " VALUES(1, 'Title_Timed_2', 'Q7')");
+      exec(
+          db,
+          "INSERT INTO character_quest_title_meta(character_id, title_id, event_options, expires_at)"
+              + " VALUES(1, 'Title_Timed', 'Rare_Drop_05', "
               + (baseNow + 3600L)
               + "),(1, 'Title_Timed_2', '', "
               + (baseNow + 3600L)
@@ -1259,12 +1269,12 @@ public final class LoopG09TitleSnapshotCombatPowerRegression {
     try {
       testTitleLifecycleAndRenewal(tempDir);
       testRenewalGuardsAndMissingMetaTimedTitle(tempDir);
+      testRenewAtAdvancesStatusRevision(tempDir);
       testBonusSummaryConcurrentReplaceAndRenew(tempDir);
       testCombatPowerPrecisionAndBounds(tempDir);
       testSnapshotProjectionAndReloginParity(tempDir);
       testExpiryClampAndMissingMetaFallback(tempDir);
       testDailyTodoBusinessDayAndWeeklyRewardsProjection(tempDir);
-      testRenewAtAdvancesStatusRevision(tempDir);
       System.out.println("ALL LOOP G09 REGRESSION CHECKS PASSED");
     } finally {
       try (var stream = Files.walk(tempDir)) {

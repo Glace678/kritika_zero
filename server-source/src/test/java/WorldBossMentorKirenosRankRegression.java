@@ -45,11 +45,14 @@ public final class WorldBossMentorKirenosRankRegression {
     Path dir = Files.createTempDirectory("wb-mentor-kirenos-rank-");
     Path dbPath = dir.resolve("rank9.db");
     try (Database db = new Database(dbPath.toString())) {
-      verifyEmptyDatabaseSafety(db);
-      verifyWorldBossRoutesAndReward(db);
-      verifyMentorRankRoutes(db);
-      verifyKirenosRewardIdempotency(db);
-      P12WaveRouter.shutdownBatchEngine(db);
+      try {
+        verifyEmptyDatabaseSafety(db);
+        verifyWorldBossRoutesAndReward(db);
+        verifyMentorRankRoutes(db);
+        verifyKirenosRewardIdempotency(db);
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(db);
+      }
     } finally {
       Files.deleteIfExists(dbPath);
       Files.deleteIfExists(dir.resolve("rank9.db-wal"));

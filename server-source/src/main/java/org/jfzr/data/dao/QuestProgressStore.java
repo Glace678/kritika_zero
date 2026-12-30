@@ -284,8 +284,10 @@ final class QuestProgressStore {
       boolean changed = QuestActionCoordinator.resetAbandonedQuest(connection, character, quest) > 0;
       List<RewardInventory.Removed> removed = List.of();
       if (changed) {
-        removed = reclaimAcceptRewardItems(connection, character, rule);
-        clearAcceptRewardEvent(connection, character, rule);
+        if (shouldClearAcceptRewardEvent(rule)) {
+          removed = reclaimAcceptRewardItems(connection, character, rule);
+          clearAcceptRewardEvent(connection, character, rule);
+        }
         clearQuestProgressForAbandon(connection, character, quest);
       }
       tx.commit();
@@ -293,6 +295,26 @@ final class QuestProgressStore {
     } catch (Exception failure) {
       throw new IllegalStateException("Give up quest failed", failure);
     }
+  }
+
+  private static boolean shouldClearAcceptRewardEvent(QuestRulesDao.Rule rule) {
+    if (rule == null) {
+      return false;
+    }
+    QuestRulesDao.Value acceptReward = rule.reward("ACCEPT");
+    if (acceptReward.child("ItemsToGive").pairs().isEmpty()) {
+      return false;
+    }
+    for (QuestRulesDao.Value child : acceptReward.children()) {
+      String name = child.name();
+      if ("ItemsToGive".equals(name) || "LicensesToGive".equals(name)) {
+        continue;
+      }
+      if (QuestRuntimeDao.meaningful(child)) {
+        return false;
+      }
+    }
+    return true;
   }
 
   private static List<RewardInventory.Removed> reclaimAcceptRewardItems(

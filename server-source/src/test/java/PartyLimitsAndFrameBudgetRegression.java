@@ -272,8 +272,6 @@ public final class PartyLimitsAndFrameBudgetRegression {
   }
 
   private static void skipPartyInfoFields(PacketReader r) {
-    check(r.u16() == PartyModels.TAG_PARTY_INFO_FIELD, "party info field tag");
-    check(r.u16() == PartyModels.TAG_PARTY_INFO_TYPE, "party info type tag");
     r.u32(); // partySerial
     PartyModels.readWString(r); // title
     PartyModels.readWString(r); // region
@@ -287,7 +285,7 @@ public final class PartyLimitsAndFrameBudgetRegression {
     check((int) r.u32() == memberCount, "member array count matches");
     for (int m = 0; m < memberCount; m++) {
       check(r.u16() == OpcodeHash.hash16("item_" + m), "member item tag");
-      check(r.u16() == PartyModels.TAG_PARTY_INFO_TYPE, "member type tag");
+      check(r.u16() == PartyModels.TAG_PARTY_MEMBER_TYPE, "member type tag");
       r.u32(); // actorSerial
       PartyModels.readWString(r); // name
       r.u32(); // classType
@@ -301,7 +299,7 @@ public final class PartyLimitsAndFrameBudgetRegression {
       PartyModels.readWString(r); // villageId
     }
     r.u8(); // hasPassword
-    PartyModels.readWString(r); // lootRule
+    PartyModels.readWString(r); // benefitType
     r.u8(); // autoAccept
   }
 

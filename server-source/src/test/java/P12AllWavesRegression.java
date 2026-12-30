@@ -86,10 +86,10 @@ public final class P12AllWavesRegression {
           + "tutorial_id TEXT NOT NULL,PRIMARY KEY(character_id,tutorial_id))");
       statement.execute("INSERT INTO character_tutorial_state VALUES(7001,'TUT_COMBAT_01')");
       statement.execute("CREATE TABLE game_character(id INTEGER PRIMARY KEY,account_id INTEGER,"
-          + "name TEXT,level INTEGER,delete_at TEXT)");
+          + "name TEXT,level INTEGER,delete_at TEXT,class_id INTEGER NOT NULL DEFAULT 1)");
       statement.execute("INSERT INTO account(id,login) VALUES (42014002,'AetherTester'),(998877,'BestPal'),"
           + "(998878,'SoulMate'),(998879,'AetherAlly'),(998880,'Spammer'),(998881,'BlockLogin'),(998882,'HostLogin')");
-      statement.execute("INSERT INTO game_character VALUES (7001,42014002,'AetherTester',39,NULL),"
+      statement.execute("INSERT INTO game_character(id,account_id,name,level,delete_at) VALUES (7001,42014002,'AetherTester',39,NULL),"
           + "(7002,998877,'BestPal',33,NULL),(7003,998878,'SoulMate',34,NULL),"
           + "(7004,998879,'AetherAlly',65,NULL),(7005,998880,'Spammer',36,NULL),"
           + "(7006,998881,'BlockChar',37,NULL),(7007,998882,'HostChar',65,NULL)");
@@ -306,14 +306,17 @@ public final class P12AllWavesRegression {
 
   private static String queryFriendMemo(
       Database database, int characterId, String targetName, String relationType) throws Exception {
+    boolean best = "BEST_FRIEND".equals(relationType);
+    String sql = best
+        ? "SELECT memo FROM p12_best_friend_relation WHERE character_id=? AND target_login=?"
+        : "SELECT memo FROM p12_friend_relation WHERE character_id=? AND target_name=? AND relation_type=?";
     try (Connection conn = database.open();
-        PreparedStatement ps =
-            conn.prepareStatement(
-                "SELECT memo FROM p12_friend_relation "
-                    + "WHERE character_id=? AND target_name=? AND relation_type=?")) {
+        PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, characterId);
       ps.setString(2, targetName);
-      ps.setString(3, relationType);
+      if (!best) {
+        ps.setString(3, relationType);
+      }
       try (ResultSet rs = ps.executeQuery()) {
         check(rs.next(), "missing friend relation row for memo check: " + relationType);
         return rs.getString(1);
@@ -532,7 +535,7 @@ public final class P12AllWavesRegression {
   private static void verifyMentorSecurity(Database database, Session actor) throws Exception {
     try (Connection conn = database.open(); Statement st = conn.createStatement()) {
       st.execute("INSERT OR IGNORE INTO account(id,login,banned) VALUES (1,'MentorOneAcc',0),(998891,'BannedAcc',1)");
-      st.execute("INSERT OR IGNORE INTO game_character VALUES "
+      st.execute("INSERT OR IGNORE INTO game_character(id,account_id,name,level,delete_at) VALUES "
           + "(1,1,'MentorOne',70,NULL),(7016,42014002,'AetherAlt',65,NULL),"
           + "(7017,998879,'DeletedChar',35,'2026-01-01'),(7018,998891,'BannedChar',35,NULL)");
     }
@@ -541,7 +544,13 @@ public final class P12AllWavesRegression {
     Session aetherAlt = makeSession(7016, 42016, "AetherTester");
     Session aetherAlly = makeSession(7004, 42004, "AetherAlly");
 
-    Map<String, Object> reg1 = dispatchAndDecode(database, mentorOne, P12FriendMentorService.OP_REGIST_MENTOR, new byte[0]);
+    byte[] mentorOneRegBody =
+        new PacketWriter()
+            .u16(0)
+            .bytes(RoleListBuilder.wstr("M1"))
+            .bytes(RoleListBuilder.wstr("Hi"))
+            .toByteArray();
+    Map<String, Object> reg1 = dispatchAndDecode(database, mentorOne, P12FriendMentorService.OP_REGIST_MENTOR, mentorOneRegBody);
     check(((Number) reg1.get("Result")).intValue() == 0, "char 1 mentor regist ok");
     long char1RegistId = ((Number) reg1.get("OidRegist")).longValue();
     check(char1RegistId > 0 && "MentorOne".equals(reg1.get("CharacterName")), "char 1 regist authoritative name");
@@ -1041,6 +1050,10 @@ public final class P12AllWavesRegression {
             "S2C opcode matches schema for " + routeSchema.c2sMessage());
         if (routeSchema.c2sOpcode() == 34343) {
           verifySelectModeReplyWire(routeSchema, replyPacket.body());
+        } else if (routeSchema.c2sOpcode() == org.jfzr.pvp.RaidInstanceService.OP_CREATE_RAID) {
+          verifyCreateRaidReplyWire(replyPacket.body());
+        } else if (routeSchema.c2sOpcode() == org.jfzr.pvp.RaidInstanceService.OP_REQ_RAID_LIST) {
+          verifyRequestRaidListReplyWire(replyPacket.body());
         } else {
           Map<String, Object> decoded =
               org.jfzr.pvp.PvpMatchService.supports(routeSchema.c2sOpcode())
@@ -1075,6 +1088,68 @@ public final class P12AllWavesRegression {
       reader.u32();
     }
     check(reader.remaining() == 0, "SelectMode reply has no unread trailing bytes");
+  }
+
+  private static void verifyCreateRaidReplyWire(byte[] body) {
+    PacketReader r = new PacketReader(body);
+    r.u32(); // Result
+    r.u32(); // ConditionResult
+    check(r.u16() == 23418 && r.u16() == 801, "CreateRaid RaidInfo struct header");
+    r.u32(); // Serial
+    r.u64(); // LeaderOidAccount
+    check(r.u16() == 27739 && r.u16() == P12BinaryWireCodec.ARRAY_TYPE_TAG, "CreateRaid Members header");
+    int memberCount = (int) r.u32();
+    check(memberCount >= 1, "CreateRaid Members non-empty");
+    for (int i = 0; i < memberCount; i++) {
+      check(r.u16() == P12BinaryWireCodec.itemTag16(i)
+          && r.u16() == org.jfzr.pvp.RaidInstanceService.RaidWire.MEMBER_ELEM_TYPE16,
+          "CreateRaid Member item header");
+      r.u64(); r.u64();
+      check(org.jfzr.pvp.RaidInstanceService.RaidWire.readWideStringSafe(r) != null, "Member name");
+      r.u32(); r.u64(); r.u32(); r.u32(); r.u64(); r.u8(); r.u8(); r.u32(); r.u32(); r.u8();
+    }
+    check(org.jfzr.pvp.RaidInstanceService.RaidWire.readWideStringSafe(r) != null, "CreateRaid Title");
+    r.u32(); // RaidState
+    check(org.jfzr.pvp.RaidInstanceService.RaidWire.readWideStringSafe(r) != null, "CreateRaid RegionId");
+    check(org.jfzr.pvp.RaidInstanceService.RaidWire.readWideStringSafe(r) != null, "CreateRaid WaitingVillageId");
+    r.u8(); // IsRecruit
+    r.u32(); // StepNumber
+    check(r.u16() == 45820 && r.u16() == P12BinaryWireCodec.DATETIME_TYPE_TAG, "CreateRaid ClearLimitTime");
+    r.u64();
+    check(r.u16() == 2695 && r.u16() == P12BinaryWireCodec.MAP_TYPE_TAG, "CreateRaid StageInfos header");
+    int stageCount = (int) r.u32();
+    for (int i = 0; i < stageCount; i++) {
+      r.u32();
+      check(r.u16() == P12BinaryWireCodec.mapValueTag16(i)
+          && r.u16() == org.jfzr.pvp.RaidInstanceService.RaidWire.STAGE_INFO_VAL_TYPE16,
+          "CreateRaid StageInfo entry header");
+      r.u32(); r.u32();
+    }
+    r.u32(); // ProgressPoint
+    check(org.jfzr.pvp.RaidInstanceService.RaidWire.readWideStringSafe(r) != null, "CreateRaid AccountId");
+    check(org.jfzr.pvp.RaidInstanceService.RaidWire.readWideStringSafe(r) != null, "CreateRaid BlockReason");
+    check(r.u16() == 38047 && r.u16() == P12BinaryWireCodec.DATETIME_TYPE_TAG, "CreateRaid BlockExpiration");
+    r.u64();
+    check(r.remaining() == 0, "CreateRaid reply has no unread trailing bytes");
+  }
+
+  private static void verifyRequestRaidListReplyWire(byte[] body) {
+    PacketReader r = new PacketReader(body);
+    r.u8(); // IsSuccess
+    check(r.u16() == 37753 && r.u16() == P12BinaryWireCodec.ARRAY_TYPE_TAG, "RequestRaidList header");
+    int count = (int) r.u32();
+    for (int i = 0; i < count; i++) {
+      check(r.u16() == P12BinaryWireCodec.itemTag16(i)
+          && r.u16() == org.jfzr.pvp.RaidInstanceService.RaidWire.RAID_LIST_ELEM_TYPE16,
+          "RequestRaidList item header");
+      r.u32();
+      check(org.jfzr.pvp.RaidInstanceService.RaidWire.readWideStringSafe(r) != null, "RaidList Title");
+      check(org.jfzr.pvp.RaidInstanceService.RaidWire.readWideStringSafe(r) != null, "RaidList RegionId");
+      r.u64(); r.u32(); r.u32(); r.u32(); r.u32(); r.u8();
+    }
+    r.u32(); // CurrentPage
+    r.u32(); // TotalPage
+    check(r.remaining() == 0, "RequestRaidList reply has no unread trailing bytes");
   }
 
   private static void verifyAll904S2cCatalog() {
@@ -1434,6 +1509,17 @@ public final class P12AllWavesRegression {
     P12WaveRouter.dispatch(
         database,
         clientSession,
+        new Packet(P12SocialService.OP_TRADE_SECOND_CONFIRM, new byte[0]),
+        sink::add);
+    Map<String, Object> selfSecondReply =
+        P12BinaryWireCodec.decodeReply(
+            P12BinaryWireCodec.route(P12SocialService.OP_TRADE_SECOND_CONFIRM), sink.get(0).body());
+    check(((Number) selfSecondReply.get("Result")).intValue() == 1, "Same-party SecondConfirm rejected");
+    sink.clear();
+    Session partnerSession = makeSession(8001, 48001, "PartnerB");
+    P12WaveRouter.dispatch(
+        database,
+        partnerSession,
         new Packet(P12SocialService.OP_TRADE_SECOND_CONFIRM, new byte[0]),
         sink::add);
     Map<String, Object> commitReply =

@@ -30,6 +30,7 @@ import org.jfzr.progression.social.EventRewardLedger;
 import org.jfzr.protocol.OpcodeHash;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleCreatedProjection;
 import org.jfzr.protocol.RoleDynamicNativeCodec;
@@ -83,13 +84,38 @@ public final class P12SessionPrefsAndMiscEventRegression {
     return session;
   }
 
-  private static Map<String, Object> dispatchAndDecode(
-      Database db, Session session, int opcode, byte[] body) {
+  private static Packet dispatchRaw(Database db, Session session, int opcode, byte[] body) {
     List<Packet> sink = new ArrayList<>();
     boolean handled = P12WaveRouter.dispatch(db, session, new Packet(opcode, body), sink::add);
     check(handled, "route must be handled for 0x" + Integer.toHexString(opcode));
     check(sink.size() == 1, "expected 1 reply for 0x" + Integer.toHexString(opcode));
-    return P12BinaryWireCodec.decodeReply(P12BinaryWireCodec.route(opcode), sink.get(0).body());
+    return sink.get(0);
+  }
+
+  private static Map<String, Object> dispatchAndDecode(
+      Database db, Session session, int opcode, byte[] body) {
+    return P12BinaryWireCodec.decodeReply(
+        P12BinaryWireCodec.route(opcode), dispatchRaw(db, session, opcode, body).body());
+  }
+
+  private record LuckyDrawWireReply(int result, String eventId, List<Integer> rewardIndexes) {}
+
+  private static LuckyDrawWireReply dispatchLuckyDraw(Database db, Session session, byte[] body) {
+    Packet reply = dispatchRaw(db, session, P12EventSessionService.OP_EVENT_LUCKY_DRAW, body);
+    PacketReader reader = new PacketReader(reply.body());
+    int result = (int) reader.u32();
+    int codeUnits = reader.u16();
+    byte[] rawStr = reader.bytes(codeUnits * 2);
+    String eventId = new String(rawStr, 0, Math.max(0, rawStr.length - 2), StandardCharsets.UTF_16LE);
+    reader.u16();
+    check(reader.u16() == P12BinaryWireCodec.ARRAY_TYPE_TAG, "0x6008 RewardIndexes array type");
+    int count = (int) reader.u32();
+    List<Integer> indexes = new ArrayList<>(count);
+    for (int i = 0; i < count; i++) {
+      indexes.add((int) reader.u32());
+    }
+    check(reader.remaining() == 0, "0x6008 unread bytes=" + reader.remaining());
+    return new LuckyDrawWireReply(result, eventId, List.copyOf(indexes));
   }
 
   private static void testSessionPreferenceRawPayloads(Database db) throws Exception {
@@ -173,7 +199,7 @@ public final class P12SessionPrefsAndMiscEventRegression {
   }
 
   private static void testSessionPreferencesReadbackAndAnonymitySync(Database db) throws Exception {
-    exec(db, "CREATE TABLE IF NOT EXISTS account(id INTEGER PRIMARY KEY)");
+    exec(db, "CREATE TABLE IF NOT EXISTS account(id INTEGER PRIMARY KEY, login TEXT)");
     exec(
         db,
         "CREATE TABLE IF NOT EXISTS account_login_profile("
@@ -664,13 +690,13 @@ public final class P12SessionPrefsAndMiscEventRegression {
     Session alice = makeSession(101, "Alice");
     P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
 
-    // 0x6008 LuckyDraw: whitelisted eventId, server-fixed step=1 granted atomically.
+    // 0x6008 LuckyDraw: whitelisted eventId draws up to daily limit (3) atomically.
     byte[] drawReq = new PacketWriter().bytes(RoleListBuilder.wstr("record")).u32(3).toByteArray();
-    Map<String, Object> drawReply =
-        dispatchAndDecode(db, alice, P12EventSessionService.OP_EVENT_LUCKY_DRAW, drawReq);
-    check(((Number) drawReply.get("Result")).intValue() == 0, "0x6008 grant Result=0");
-    check("record".equals(drawReply.get("EventId")), "0x6008 EventId preserved");
-    check(dao.loadEventProgress(101, "lucky_draw:record") == 1, "0x6008 fixed progress=1");
+    LuckyDrawWireReply drawReply = dispatchLuckyDraw(db, alice, drawReq);
+    check(drawReply.result() == 0, "0x6008 grant Result=0");
+    check("record".equals(drawReply.eventId()), "0x6008 EventId preserved");
+    check(drawReply.rewardIndexes().size() == 3, "0x6008 RewardIndexes size=3");
+    check(dao.loadEventProgress(101, "lucky_draw:record") == 3, "0x6008 progress=3");
     check(
         queryLong(
                 db,
@@ -678,21 +704,20 @@ public final class P12SessionPrefsAndMiscEventRegression {
                     + "WHERE character_id=101 AND item_id='"
                     + EventRewardLedger.DEFAULT_REWARD_ITEM
                     + "'")
-            == 1,
-        "0x6008 real inventory granted 1 item");
+            == 3,
+        "0x6008 real inventory granted 3 items");
     check(
         queryLong(
                 db,
                 "SELECT count(*) FROM p12_event_reward_ledger "
-                    + "WHERE character_id=101 AND grant_status='GRANTED' AND reward_qty=1")
+                    + "WHERE character_id=101 AND grant_status='GRANTED' AND reward_qty=3")
             == 1,
         "0x6008 GRANTED ledger row recorded");
 
-    // 0x6008 same-day duplicate rejected cleanly.
-    Map<String, Object> dupReply =
-        dispatchAndDecode(db, alice, P12EventSessionService.OP_EVENT_LUCKY_DRAW, drawReq);
-    check(((Number) dupReply.get("Result")).intValue() != 0, "0x6008 duplicate rejected");
-    check(dao.loadEventProgress(101, "lucky_draw:record") == 1, "0x6008 duplicate kept progress=1");
+    // 0x6008 exhausted same-day quota rejected cleanly.
+    LuckyDrawWireReply dupReply = dispatchLuckyDraw(db, alice, drawReq);
+    check(dupReply.result() != 0 && dupReply.rewardIndexes().isEmpty(), "0x6008 exhausted rejected");
+    check(dao.loadEventProgress(101, "lucky_draw:record") == 3, "0x6008 exhausted kept progress=3");
 
     // 0x6008 rollback when RewardInventory.Full (char 103 already at MaxPossessionLimit 5).
     Session fullChar = makeSession(103, "Charlie");
@@ -703,9 +728,8 @@ public final class P12SessionPrefsAndMiscEventRegression {
             + "option_choice) VALUES(103,1,0,9001,0,'"
             + EventRewardLedger.DEFAULT_REWARD_ITEM
             + "',5,'MIDDLE',0.0,5,0,1,'')");
-    Map<String, Object> fullReply =
-        dispatchAndDecode(db, fullChar, P12EventSessionService.OP_EVENT_LUCKY_DRAW, drawReq);
-    check(((Number) fullReply.get("Result")).intValue() != 0, "0x6008 full inventory rejected");
+    LuckyDrawWireReply fullReply = dispatchLuckyDraw(db, fullChar, drawReq);
+    check(fullReply.result() != 0, "0x6008 full inventory rejected");
     check(
         dao.loadEventProgress(103, "lucky_draw:record") == 0,
         "0x6008 rollback kept progress at 0");
@@ -725,12 +749,11 @@ public final class P12SessionPrefsAndMiscEventRegression {
             .bytes(RoleListBuilder.wstr("record"))
             .u32(Integer.MAX_VALUE)
             .toByteArray();
-    Map<String, Object> overflowReply =
-        dispatchAndDecode(db, alice, P12EventSessionService.OP_EVENT_LUCKY_DRAW, overflow);
-    check(((Number) overflowReply.get("Result")).intValue() != 0, "0x6008 overflow rejected");
-    check(dao.loadEventProgress(101, "lucky_draw:record") == 1, "0x6008 overflow kept progress=1");
+    LuckyDrawWireReply overflowReply = dispatchLuckyDraw(db, alice, overflow);
+    check(overflowReply.result() != 0, "0x6008 overflow rejected");
+    check(dao.loadEventProgress(101, "lucky_draw:record") == 3, "0x6008 overflow kept progress=3");
 
-    // 0x1E9B PresentReady: grant server-fixed 1 item to recipient 102.
+    // 0x1E9B PresentReady: grant requested 2 items (within daily/tier cap 3) to recipient 102.
     byte[] present2 = new PacketWriter().u64(102L).u32(2).toByteArray();
     Map<String, Object> presentReply =
         dispatchAndDecode(db, alice, P12EventSessionService.OP_EVENT_PRESENT_READY, present2);
@@ -739,15 +762,15 @@ public final class P12SessionPrefsAndMiscEventRegression {
         ((Number) presentReply.get("TargetOidPlayer")).longValue() == 102L
             && ((Number) presentReply.get("ReceiveCount")).intValue() == 2,
         "0x1E9B TargetOidPlayer and ReceiveCount preserved");
-    check(dao.loadEventProgress(101, "event_present_ready") == 1, "0x1E9B fixed progress=1");
+    check(dao.loadEventProgress(101, "event_present_ready") == 2, "0x1E9B progress=2");
     check(
         queryLong(
                 db,
                 "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE character_id=102")
-            == 1,
-        "0x1E9B recipient 102 received 1 item");
+            == 2,
+        "0x1E9B recipient 102 received 2 items");
 
-    // 0x1E9B rollback when recipient 103 exceeds MaxPossessionLimit (5 + 1 > 5).
+    // 0x1E9B rollback when recipient 103 exceeds MaxPossessionLimit (5 + 2 > 5).
     Session bob = makeSession(102, "Bob");
     byte[] presentToFull = new PacketWriter().u64(103L).u32(2).toByteArray();
     Map<String, Object> presentFullReply =
@@ -766,19 +789,18 @@ public final class P12SessionPrefsAndMiscEventRegression {
     Session actor = makeSession(301, "MinimalHero");
     P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
 
+    // Minimal DB without stock inventory tables must fail closed on 0x6008 (no silent LEDGER_ONLY).
     byte[] draw3 = new PacketWriter().bytes(RoleListBuilder.wstr("record")).u32(3).toByteArray();
-    Map<String, Object> drawReply =
-        dispatchAndDecode(db, actor, P12EventSessionService.OP_EVENT_LUCKY_DRAW, draw3);
-    check(((Number) drawReply.get("Result")).intValue() == 0, "minimal 0x6008 Result=0");
-    check("record".equals(drawReply.get("EventId")), "minimal 0x6008 EventId");
-    check(dao.loadEventProgress(301, "lucky_draw:record") == 1, "minimal 0x6008 fixed progress=1");
+    LuckyDrawWireReply drawReply = dispatchLuckyDraw(db, actor, draw3);
+    check(drawReply.result() != 0 && drawReply.rewardIndexes().isEmpty(), "minimal 0x6008 fails closed");
+    check(dao.loadEventProgress(301, "lucky_draw:record") == 0, "minimal 0x6008 progress stays 0");
     check(
-        EventRewardLedger.STATUS_LEDGER_ONLY.equals(
-            queryString(
+        queryLong(
                 db,
-                "SELECT grant_status FROM p12_event_reward_ledger "
-                    + "WHERE character_id=301 AND event_key='lucky_draw:record'")),
-        "minimal 0x6008 degrades to LEDGER_ONLY");
+                "SELECT count(*) FROM p12_event_reward_ledger "
+                    + "WHERE character_id=301 AND event_key='lucky_draw:record'")
+            == 0,
+        "minimal 0x6008 writes no LEDGER_ONLY row");
 
     byte[] present = new PacketWriter().u64(556677L).u32(3).toByteArray();
     Map<String, Object> presentReply =
@@ -788,14 +810,15 @@ public final class P12SessionPrefsAndMiscEventRegression {
         ((Number) presentReply.get("TargetOidPlayer")).longValue() == 556677L
             && ((Number) presentReply.get("ReceiveCount")).intValue() == 3,
         "minimal 0x1E9B TargetOidPlayer=556677 & ReceiveCount=3");
-    check(dao.loadEventProgress(301, "event_present_ready") == 1, "minimal 0x1E9B fixed progress=1");
+    check(dao.loadEventProgress(301, "event_present_ready") == 3, "minimal 0x1E9B progress=3");
     check(
-        EventRewardLedger.STATUS_LEDGER_ONLY.equals(
-            queryString(
-                db,
-                "SELECT grant_status FROM p12_event_reward_ledger "
-                    + "WHERE character_id=301 AND event_key='event_present_ready'")),
-        "minimal 0x1E9B degrades to LEDGER_ONLY");
+        "CODEC_ONLY"
+            .equals(
+                queryString(
+                    db,
+                    "SELECT grant_status FROM p12_event_reward_ledger "
+                        + "WHERE character_id=301 AND event_key='event_present_ready'")),
+        "minimal 0x1E9B records CODEC_ONLY");
   }
 
   private static void testSessionBoundaryAndEventEnvelopes(Database db) throws Exception {
@@ -804,7 +827,8 @@ public final class P12SessionPrefsAndMiscEventRegression {
     byte[] beforeHud = P12EventSessionService.loadCustomHudOffset(dao, 201);
     check(beforeHud.length > 0, "victim 201 has baseline HUD payload");
 
-    // 1. Unselected character (characterId = 0) rejected on SessionSystem writes.
+    // 1. Unselected character (characterId = 0) rejected on character-scoped writes;
+    //    unauthenticated session (characterId = 0, accountId = 0, blank account) rejected on account-level 2nd pwd.
     Session noActor = makeSession(0, "NoActor");
     List<Packet> noActorSink = new ArrayList<>();
     P12WaveRouter.dispatch(
@@ -813,10 +837,14 @@ public final class P12SessionPrefsAndMiscEventRegression {
         new Packet(
             P12EventSessionService.OP_UPDATE_CUSTOM_HUD_OFFSET, new byte[] {0x77, 0x66, 0x55}),
         noActorSink::add);
+    Session unboundSession = new Session("p12-unbound", null, null);
+    unboundSession.characterId(0);
+    unboundSession.accountId(0L);
+    unboundSession.account("");
     Map<String, Object> noActorCreate =
         dispatchAndDecode(
-            db, noActor, P12EventSessionService.OP_CREATE_SECOND_PWD, RoleListBuilder.wstr("111111"));
-    check(((Number) noActorCreate.get("Result")).intValue() == 1, "characterId=0 create pwd rejected");
+            db, unboundSession, P12EventSessionService.OP_CREATE_SECOND_PWD, RoleListBuilder.wstr("111111"));
+    check(((Number) noActorCreate.get("Result")).intValue() == 1, "unbound characterId=0 create pwd rejected");
     check(
         dao.getPreference(0, "second_pwd_hash", "").isEmpty(),
         "characterId=0 must not write second_pwd_hash");
@@ -908,36 +936,42 @@ public final class P12SessionPrefsAndMiscEventRegression {
     Session actor = makeSession(401, "CaptchaHero");
     P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
 
-    // Without server-issued challenge, validation must fail closed and increment FailCount.
+    // Without server-issued challenge, validation must fail closed without creating state.
     Map<String, Object> noChallenge =
         dispatchAndDecode(
             db, actor, P12EventSessionService.OP_VALIDATE_CAPTCHA, RoleListBuilder.wstr("ANY123"));
     check(((Number) noChallenge.get("Result")).intValue() == 1, "0xABA7 without challenge Result=1");
-    check(((Number) noChallenge.get("FailCount")).intValue() == 1, "0xABA7 without challenge FailCount=1");
+    check(((Number) noChallenge.get("FailCount")).intValue() == 0, "0xABA7 without challenge FailCount=0");
     check(
         !"true".equals(dao.getPreference(401, "captcha_validated", "")),
         "0xABA7 without challenge must not set captcha_validated=true");
 
-    // Issue challenge, wrong answer and empty answer must fail and increment FailCount.
+    // Issue challenge; wrong answer and empty answer must fail, increment FailCount, and rotate key.
     P12EventSessionService.issueCaptchaChallenge(dao, 401, "K7M2P9");
     Map<String, Object> wrongReply =
         dispatchAndDecode(
             db, actor, P12EventSessionService.OP_VALIDATE_CAPTCHA, RoleListBuilder.wstr("WRONG1"));
     check(((Number) wrongReply.get("Result")).intValue() == 1, "0xABA7 wrong answer Result=1");
-    check(((Number) wrongReply.get("FailCount")).intValue() == 2, "0xABA7 wrong answer FailCount=2");
+    check(((Number) wrongReply.get("FailCount")).intValue() == 1, "0xABA7 wrong answer FailCount=1");
+    check(
+        !String.valueOf(wrongReply.get("NewCaptchaKey")).isEmpty(),
+        "0xABA7 wrong answer rotates NewCaptchaKey");
     check(
         !"true".equals(dao.getPreference(401, "captcha_validated", "")),
         "0xABA7 wrong answer must not set captcha_validated=true");
 
     Map<String, Object> emptyReply =
-        dispatchAndDecode(db, actor, P12EventSessionService.OP_VALIDATE_CAPTCHA, new byte[0]);
+        dispatchAndDecode(
+            db, actor, P12EventSessionService.OP_VALIDATE_CAPTCHA, new byte[0]);
     check(((Number) emptyReply.get("Result")).intValue() == 1, "0xABA7 empty answer Result=1");
-    check(((Number) emptyReply.get("FailCount")).intValue() == 3, "0xABA7 empty answer FailCount=3");
+    check(((Number) emptyReply.get("FailCount")).intValue() == 2, "0xABA7 empty answer FailCount=2");
+    String rotatedKey = String.valueOf(emptyReply.get("NewCaptchaKey"));
+    check(!rotatedKey.isEmpty(), "0xABA7 empty answer rotates NewCaptchaKey");
 
-    // Correct answer succeeds, resets FailCount, and consumes the one-time challenge.
+    // Correct rotated answer succeeds, resets FailCount, and consumes the one-time challenge.
     Map<String, Object> okReply =
         dispatchAndDecode(
-            db, actor, P12EventSessionService.OP_VALIDATE_CAPTCHA, RoleListBuilder.wstr("K7M2P9"));
+            db, actor, P12EventSessionService.OP_VALIDATE_CAPTCHA, RoleListBuilder.wstr(rotatedKey));
     check(((Number) okReply.get("Result")).intValue() == 0, "0xABA7 valid answer Result=0");
     check(((Number) okReply.get("FailCount")).intValue() == 0, "0xABA7 valid answer FailCount=0");
     check(
@@ -947,14 +981,14 @@ public final class P12SessionPrefsAndMiscEventRegression {
     // Replaying the same answer must be rejected because the challenge was consumed.
     Map<String, Object> replayReply =
         dispatchAndDecode(
-            db, actor, P12EventSessionService.OP_VALIDATE_CAPTCHA, RoleListBuilder.wstr("K7M2P9"));
+            db, actor, P12EventSessionService.OP_VALIDATE_CAPTCHA, RoleListBuilder.wstr(rotatedKey));
     check(((Number) replayReply.get("Result")).intValue() == 1, "0xABA7 replay rejected Result=1");
-    check(((Number) replayReply.get("FailCount")).intValue() == 1, "0xABA7 replay FailCount=1");
+    check(((Number) replayReply.get("FailCount")).intValue() == 0, "0xABA7 replay FailCount=0");
   }
 
-  private static void testSecondPasswordFailClosed(Database db) {
+  private static void testSecondPasswordFailClosed(Database db) throws Exception {
     Session actor = makeSession(402, "SecondPwdHero");
-    P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+    long accountId = actor.accountId();
 
     // Unset second password must fail closed on AUTH / DELETE / CHANGE.
     Map<String, Object> authUnset =
@@ -977,8 +1011,9 @@ public final class P12SessionPrefsAndMiscEventRegression {
         dispatchAndDecode(db, actor, P12EventSessionService.OP_CHANGE_SECOND_PWD, changeBody);
     check(((Number) changeUnset.get("Result")).intValue() == 1, "unset CHANGE Result=1");
     check(
-        dao.getPreference(402, "second_pwd_hash", "").isEmpty(),
-        "unset CHANGE must not create second_pwd_hash");
+        new SessionValuesDao(db).secondPasswordState(accountId)
+            == SessionValuesDao.SECOND_PASSWORD_STATE_NOT_CONFIGURED,
+        "unset CHANGE must not configure account secondary password");
 
     // Empty creation rejected; valid creation succeeds; duplicate creation cannot overwrite.
     Map<String, Object> createEmpty =
@@ -989,64 +1024,89 @@ public final class P12SessionPrefsAndMiscEventRegression {
         dispatchAndDecode(
             db, actor, P12EventSessionService.OP_CREATE_SECOND_PWD, RoleListBuilder.wstr("246810"));
     check(((Number) createOk.get("Result")).intValue() == 0, "valid CREATE Result=0");
-    String originalHash = dao.getPreference(402, "second_pwd_hash", "");
-    check(!originalHash.isEmpty(), "valid CREATE persisted second_pwd_hash");
+    String originalHash =
+        queryString(
+            db,
+            "SELECT password_hash FROM account_secondary_password_state WHERE account_id="
+                + accountId);
+    check(!originalHash.isEmpty(), "valid CREATE persisted account_secondary_password_state hash");
 
     Map<String, Object> createDup =
         dispatchAndDecode(
             db, actor, P12EventSessionService.OP_CREATE_SECOND_PWD, RoleListBuilder.wstr("999999"));
     check(((Number) createDup.get("Result")).intValue() == 1, "duplicate CREATE Result=1");
     check(
-        originalHash.equals(dao.getPreference(402, "second_pwd_hash", "")),
-        "duplicate CREATE preserved original second_pwd_hash");
+        originalHash.equals(
+            queryString(
+                db,
+                "SELECT password_hash FROM account_secondary_password_state WHERE account_id="
+                    + accountId)),
+        "duplicate CREATE preserved original password_hash");
 
-    // Unauthenticated reset (0x6995 & 0x3B22) must fail closed and preserve hash.
-    Map<String, Object> resetNoToken =
+    // Deleting via reset (0x3B22) without a pending matured reset must fail closed and preserve hash.
+    Map<String, Object> delResetBeforeReq =
         dispatchAndDecode(
-            db, actor, P12EventSessionService.OP_RESET_SECOND_PWD, RoleListBuilder.wstr("FAKE"));
-    check(Boolean.FALSE.equals(resetNoToken.get("IsSuccess")), "0x6995 without token IsSuccess=false");
+            db, actor, P12EventSessionService.OP_DELETE_SECOND_PWD_RESET, new byte[0]);
     check(
-        originalHash.equals(dao.getPreference(402, "second_pwd_hash", "")),
-        "0x6995 without token preserved second_pwd_hash");
+        Boolean.FALSE.equals(delResetBeforeReq.get("IsSuccess")),
+        "0x3B22 without reset request IsSuccess=false");
+    check(
+        ((Number) delResetBeforeReq.get("OldSecondPasswordState")).intValue()
+            == SessionValuesDao.SECOND_PASSWORD_STATE_CONFIGURED,
+        "0x3B22 reports OldSecondPasswordState=CONFIGURED when hash exists");
+    check(
+        originalHash.equals(
+            queryString(
+                db,
+                "SELECT password_hash FROM account_secondary_password_state WHERE account_id="
+                    + accountId)),
+        "0x3B22 without reset request preserved password_hash");
 
-    Map<String, Object> delResetNoToken =
+    // Requesting reset (0x6995) starts cooldown without clearing hash; immediate 0x3B22 fails closed.
+    Map<String, Object> resetReq =
+        dispatchAndDecode(db, actor, P12EventSessionService.OP_RESET_SECOND_PWD, new byte[0]);
+    check(Boolean.TRUE.equals(resetReq.get("IsSuccess")), "0x6995 schedules reset IsSuccess=true");
+    check(
+        ((Number) resetReq.get("ResetDateTime")).longValue() > 0L,
+        "0x6995 returns positive ResetDateTime");
+    Map<String, Object> delResetEarly =
         dispatchAndDecode(
-            db,
-            actor,
-            P12EventSessionService.OP_DELETE_SECOND_PWD_RESET,
-            RoleListBuilder.wstr("FAKE"));
+            db, actor, P12EventSessionService.OP_DELETE_SECOND_PWD_RESET, new byte[0]);
     check(
-        Boolean.FALSE.equals(delResetNoToken.get("IsSuccess")),
-        "0x3B22 without token IsSuccess=false");
+        Boolean.FALSE.equals(delResetEarly.get("IsSuccess")),
+        "0x3B22 before cooldown expiry fails closed");
     check(
-        ((Number) delResetNoToken.get("OldSecondPasswordState")).intValue() == 1,
-        "0x3B22 reports OldSecondPasswordState=1 when hash exists");
-    check(
-        originalHash.equals(dao.getPreference(402, "second_pwd_hash", "")),
-        "0x3B22 without token preserved second_pwd_hash");
+        originalHash.equals(
+            queryString(
+                db,
+                "SELECT password_hash FROM account_secondary_password_state WHERE account_id="
+                    + accountId)),
+        "0x3B22 before cooldown expiry preserved password_hash");
 
-    // Server-authorized one-time reset token succeeds once and rejects replay.
-    P12EventSessionService.issueSecondPasswordResetToken(dao, 402, "ADMIN-RESET-TOKEN");
+    // Once cooldown expires, 0x3B22 clears password once and subsequent replay fails closed.
+    exec(
+        db,
+        "UPDATE account_secondary_password_state SET reset_effective_at_ms="
+            + (System.currentTimeMillis() - 1_000L)
+            + " WHERE account_id="
+            + accountId);
     Map<String, Object> delResetOk =
         dispatchAndDecode(
-            db,
-            actor,
-            P12EventSessionService.OP_DELETE_SECOND_PWD_RESET,
-            RoleListBuilder.wstr("ADMIN-RESET-TOKEN"));
-    check(Boolean.TRUE.equals(delResetOk.get("IsSuccess")), "0x3B22 with valid token IsSuccess=true");
+            db, actor, P12EventSessionService.OP_DELETE_SECOND_PWD_RESET, new byte[0]);
+    check(Boolean.TRUE.equals(delResetOk.get("IsSuccess")), "0x3B22 after cooldown IsSuccess=true");
     check(
-        dao.getPreference(402, "second_pwd_hash", "").isEmpty(),
-        "0x3B22 with valid token cleared second_pwd_hash");
+        queryString(
+                db,
+                "SELECT password_hash FROM account_secondary_password_state WHERE account_id="
+                    + accountId)
+            .isEmpty(),
+        "0x3B22 after cooldown cleared password_hash");
 
     Map<String, Object> resetReplay =
-        dispatchAndDecode(
-            db,
-            actor,
-            P12EventSessionService.OP_RESET_SECOND_PWD,
-            RoleListBuilder.wstr("ADMIN-RESET-TOKEN"));
+        dispatchAndDecode(db, actor, P12EventSessionService.OP_RESET_SECOND_PWD, new byte[0]);
     check(
         Boolean.FALSE.equals(resetReplay.get("IsSuccess")),
-        "0x6995 replay after token consumption IsSuccess=false");
+        "0x6995 after password cleared IsSuccess=false");
   }
 
   private static void deleteTempDb(Path dir, Path dbPath) throws Exception {

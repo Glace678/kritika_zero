@@ -61,7 +61,15 @@ public final class GuildBossEndToEndRegression {
 
   private static void verifyOpcodeContracts() {
     check(GuildExpeditionService.SUPPORTED_OPCODES.size() == 6, "SUPPORTED_OPCODES must remain 6");
-    check(GuildExpeditionService.ADVANCED_GUILD_OPCODES.size() == 6, "ADVANCED_GUILD_OPCODES must be 6");
+    var bossOps = java.util.Set.of(
+        GuildExpeditionService.OP_SUMMON_GUILD_BOSS,
+        GuildExpeditionService.OP_START_BOSS_STAGE,
+        GuildExpeditionService.OP_REWARD_GUILD_BOSS,
+        GuildExpeditionService.OP_GET_GUILD_BOSS_INFOS,
+        GuildExpeditionService.OP_IS_BOSS_STAGE_STARTABLE,
+        GuildExpeditionService.OP_GET_GUILD_BOSS_REWARD_INFO);
+    check(GuildExpeditionService.ADVANCED_GUILD_OPCODES.containsAll(bossOps),
+        "ADVANCED_GUILD_OPCODES must contain all 6 guild boss opcodes");
     for (int op : GuildExpeditionService.ADVANCED_GUILD_OPCODES) {
       check(GuildExpeditionService.supports(op), "supports(0x" + Integer.toHexString(op) + ")");
     }
@@ -294,7 +302,8 @@ public final class GuildBossEndToEndRegression {
     check(guildDao.bossPoint(777L, 101L) == 150L, "GuildDao.bossPoint returns 150L for A");
     check(guildDao.bossPoint(777L, 102L) == 50L, "GuildDao.bossPoint returns 50L for B");
 
-    String resRoot = Path.of("resource-minimal").toAbsolutePath().toString();
+    Path resCandidate = Path.of("resource-minimal");
+    String resRoot = (Files.isDirectory(resCandidate) ? resCandidate : dir).toAbsolutePath().toString();
     ServerConfig config = new ServerConfig("127.0.0.1", 39138, 39136, 39135, db.file().toString(),
         resRoot, ServerConfig.FrameMode.FRAMED, 4096, "TestWorld", "OK",
         "127.0.0.1", "INFO", false, 0, false, false, "", false, 6, 8, 30, 15, false, "",

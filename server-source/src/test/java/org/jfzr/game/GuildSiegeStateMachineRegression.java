@@ -42,8 +42,15 @@ public final class GuildSiegeStateMachineRegression {
     Path tempDir = Files.createTempDirectory("guild-siege-regression-");
     check(GuildExpeditionService.SUPPORTED_OPCODES.size() == 6,
         "SUPPORTED_OPCODES must remain 6 expedition opcodes");
-    check(GuildExpeditionService.ADVANCED_GUILD_OPCODES.size() == 6,
-        "ADVANCED_GUILD_OPCODES must contain 6 siege opcodes");
+    var siegeOps = java.util.Set.of(
+        GuildExpeditionService.OP_GUILD_RECEIVE_SIEGE_REWARD,
+        GuildExpeditionService.OP_GUILD_WITHDRAW_SIEGE,
+        GuildExpeditionService.OP_GUILD_BID_SIEGE,
+        GuildExpeditionService.OP_GUILD_GET_SIEGE_ENTRY,
+        GuildExpeditionService.OP_GUILD_DONATE_SIEGE_POINT,
+        GuildExpeditionService.OP_GUILD_BAN_SIEGE_SKILLS);
+    check(GuildExpeditionService.ADVANCED_GUILD_OPCODES.containsAll(siegeOps),
+        "ADVANCED_GUILD_OPCODES must contain all 6 siege opcodes");
     for (int op : GuildExpeditionService.ADVANCED_GUILD_OPCODES) {
       check(GuildExpeditionService.supports(op), "supports() must accept 0x" + Integer.toHexString(op));
     }

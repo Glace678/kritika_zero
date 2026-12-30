@@ -352,6 +352,11 @@ public final class P12InventoryTransformService {
       return true;
     }
     if (opcode == OP_REGIST_AVATAR_QUICKSLOT) {
+      if (!isOnlineTownAlive(clientSession)) {
+        overrides.put("Result", 1);
+        overrides.put("Index", 0L);
+        return true;
+      }
       P12TownConvenienceService.handleRegistAvatarQuickSlot(
           stateDao, characterId, clientSession, packet, overrides);
       return true;

@@ -145,6 +145,43 @@ public final class VillageDpsAndMonsterWaveRegression {
     return ((Number) map.get(key)).intValue();
   }
 
+  private static void seedAuthoritativeCharacter(
+      Database db, int charId, String name, double weaponAtk) throws Exception {
+    db.applySchema();
+    try (java.sql.Connection conn = db.open();
+        java.sql.Statement st = conn.createStatement()) {
+      st.execute("CREATE TABLE IF NOT EXISTS ClassInfo(row_id INTEGER PRIMARY KEY, ClassType INTEGER, Id TEXT, BaseStatusId TEXT, ActionListId TEXT)");
+      st.execute("CREATE TABLE IF NOT EXISTS DefaultStatusData(row_id INTEGER PRIMARY KEY, Key TEXT, StatusType TEXT, Range TEXT)");
+      st.execute("CREATE TABLE IF NOT EXISTS ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT, src_file TEXT, EquipPosition TEXT, Grade TEXT, LimitLevel TEXT, EquipInfo_Status_key TEXT, EquipInfo_Status_value TEXT, EquipInfo_BaseStatusId TEXT, EquipInfo_MaxDurability TEXT)");
+      st.execute("CREATE TABLE IF NOT EXISTS item_detail(equip_id INTEGER PRIMARY KEY, item_def_id TEXT NOT NULL, item_level INTEGER, grade TEXT, equip_category TEXT, equip_part TEXT, base_status_id TEXT, attack_power REAL, src_file TEXT)");
+      st.execute("CREATE TABLE IF NOT EXISTS EquipSlotIndex(slot_name TEXT PRIMARY KEY, slot_index INTEGER NOT NULL)");
+      st.execute("CREATE TABLE IF NOT EXISTS character_equipment(character_id INTEGER NOT NULL, slot TEXT NOT NULL, equip_id INTEGER NOT NULL, instance_id INTEGER, PRIMARY KEY(character_id, slot))");
+      st.execute("CREATE TABLE IF NOT EXISTS character_inventory(id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL, slot_key INTEGER DEFAULT 0, slot_index INTEGER DEFAULT 0, item_serial INTEGER DEFAULT 1, item_serial_hi INTEGER DEFAULT 0, item_id TEXT NOT NULL, item_row_id INTEGER DEFAULT 0, grade TEXT DEFAULT 'LEGEND', durability REAL DEFAULT 100, stack_count INTEGER DEFAULT 1, equipped INTEGER DEFAULT 0, enhance_level INTEGER DEFAULT 0, tab INTEGER DEFAULT 0)");
+      st.execute("CREATE TABLE IF NOT EXISTS equipment_instance_status(instance_id INTEGER NOT NULL, kind TEXT NOT NULL, status_key TEXT NOT NULL, value REAL NOT NULL, source TEXT NOT NULL, PRIMARY KEY(instance_id, kind, status_key))");
+      st.execute("CREATE TABLE IF NOT EXISTS equipment_level_status(level INTEGER NOT NULL, status_key TEXT NOT NULL, factor REAL NOT NULL, source TEXT NOT NULL, PRIMARY KEY(level, status_key))");
+      st.execute("CREATE TABLE IF NOT EXISTS item_status_by_level(level INTEGER PRIMARY KEY, attack_power REAL)");
+      st.execute("CREATE TABLE IF NOT EXISTS weapon_display_config(equip_id INTEGER PRIMARY KEY, panel_attack_power REAL NOT NULL)");
+      st.execute("CREATE TABLE IF NOT EXISTS stage_combat_power_setting(key TEXT PRIMARY KEY, value REAL NOT NULL)");
+      st.execute("CREATE TABLE IF NOT EXISTS stage_combat_power_critical_requirement(level INTEGER PRIMARY KEY, required_rating REAL NOT NULL)");
+      st.execute("CREATE TABLE IF NOT EXISTS vip_level_rule(level INTEGER PRIMARY KEY, min_point INTEGER DEFAULT 0, tier TEXT DEFAULT 'BRONZE', sub INTEGER DEFAULT 1)");
+      st.execute("CREATE TABLE IF NOT EXISTS vip_effect_status(vip_step TEXT, step_level INTEGER, status_key TEXT, status_value REAL)");
+      st.execute("CREATE TABLE IF NOT EXISTS account_vip(account_id INTEGER PRIMARY KEY, vip_point INTEGER DEFAULT 0, membership_expire TEXT)");
+      st.execute("CREATE TABLE IF NOT EXISTS character_quest_permanent_stat(character_id INTEGER NOT NULL, status_key TEXT NOT NULL, value INTEGER DEFAULT 0, PRIMARY KEY(character_id, status_key))");
+      st.execute("INSERT OR REPLACE INTO ClassInfo(row_id, ClassType, Id, BaseStatusId) VALUES(1, 10, 'Warrior', 'Strength')");
+      st.execute("INSERT OR REPLACE INTO DefaultStatusData(row_id, Key, StatusType, Range) VALUES (1,'AttackPower','Int','(0, 999999999)'),(2,'AttackSpeed','Float','(0, 1000)'),(3,'Strength','Int','(0, 999999)'),(4,'CriticalRating','Int','(0, 999999)'),(5,'CriticalDamageRate','Float','(0, 100)'),(6,'CriticalDamageRatePlusToMonster','Float','(0, 100)'),(7,'CriticalBonusRate','Float','(0, 100)'),(8,'DamagePlusRate','Float','(0, 100)'),(9,'DamagePlus','Int','(0, 999999999)'),(10,'DamageMinusRate','Float','(0, 100)'),(11,'DamageMinus','Int','(0, 999999999)'),(12,'TierAttackPower','Int','(0, 999999999)'),(13,'MaxHp','Int','(1, 999999999)'),(14,'MaxMp','Int','(1, 999999999)')");
+      st.execute("INSERT OR REPLACE INTO stage_combat_power_setting(key, value) VALUES ('percent',100.0),('primary_step',20.0),('primary_linear',0.0005),('primary_step_bonus',0.03),('attack_factor',1.0),('critical_BaseProbability',1.0),('critical_DeltaPerValueDiff',1.0),('critical_Min',0.0),('critical_Max',6.0)");
+      st.execute("INSERT OR REPLACE INTO stage_combat_power_critical_requirement(level, required_rating) VALUES(60, 1791.95)");
+      st.execute("INSERT OR REPLACE INTO EquipSlotIndex(slot_name, slot_index) VALUES('MAIN_WEAPON', 0)");
+      st.execute("INSERT OR REPLACE INTO ItemInfo(row_id, Id, src_file, EquipPosition, Grade, LimitLevel, EquipInfo_Status_key, EquipInfo_Status_value, EquipInfo_BaseStatusId, EquipInfo_MaxDurability) VALUES(1001, 'Weapon_Vdps', 'w.xml', 'MAIN_WEAPON', 'LEGEND', '1', 'AttackPower', '" + weaponAtk + "', 'Strength', '100')");
+      st.execute("INSERT OR REPLACE INTO item_detail(equip_id, item_def_id, item_level, grade, equip_category, equip_part, base_status_id, attack_power, src_file) VALUES(1001, 'Weapon_Vdps', 60, 'LEGEND', 'WEAPON', 'MAIN_WEAPON', 'Strength', " + weaponAtk + ", 'w.xml')");
+      st.execute("INSERT OR REPLACE INTO account(id, login, password_hash) VALUES(" + charId + ", '" + name + "', 'h')");
+      st.execute("INSERT OR REPLACE INTO game_character(id, account_id, slot_index, name, class_id, level, gold) VALUES(" + charId + ", " + charId + ", 0, '" + name + "', 10, 60, 1000)");
+      st.execute("INSERT OR REPLACE INTO character_inventory(id, character_id, slot_key, slot_index, item_serial, item_id, item_row_id, equipped, tab) VALUES(1, " + charId + ", 0, 0, 1001, 'Weapon_Vdps', 1001, 1, 0)");
+      st.execute("INSERT OR REPLACE INTO character_equipment(character_id, slot, equip_id, instance_id) VALUES(" + charId + ", 'MAIN_WEAPON', 1001, 1)");
+      st.execute("INSERT OR REPLACE INTO equipment_instance_status(instance_id, kind, status_key, value, source) VALUES(1, 'STATUS', 'AttackPower', " + weaponAtk + ", 'test')");
+    }
+  }
+
   private static void verifyMultiDbIsolation() throws Exception {
     Path dir = Files.createTempDirectory("jfzr-vdps-iso-");
     Path pathA = dir.resolve("dbA.db");
@@ -152,26 +189,35 @@ public final class VillageDpsAndMonsterWaveRegression {
     Database dbA = new Database(pathA.toString());
     Database dbB = new Database(pathB.toString());
     try {
+      seedAuthoritativeCharacter(dbA, 801, "IsoHeroA", 8000.0);
+      seedAuthoritativeCharacter(dbB, 801, "IsoHeroB", 2000.0);
       P12WaveStateDao daoA = new P12WaveStateDao(dbA);
       P12WaveStateDao daoB = new P12WaveStateDao(dbB);
       Session heroA = makeOfflineSession(801, "IsoHeroA");
       Session heroB = makeOfflineSession(801, "IsoHeroB");
 
+      long expectedA = org.jfzr.protocol.TownCombatPowerSync
+          .computeAuthoritativeCombatPower(dbA, heroA, 801).orElseThrow();
+      long expectedB = org.jfzr.protocol.TownCombatPowerSync
+          .computeAuthoritativeCombatPower(dbB, heroB, 801).orElseThrow();
+      check(expectedA > 0L && expectedB > 0L && expectedA != expectedB,
+          "dbA 与 dbB 权威战力均有效且可区分: A=" + expectedA + " B=" + expectedB);
+
       dispatchAndDecode(
           dbA, heroA, P12CombatStageService.OP_CHANGE_VILLAGE_DPS, new PacketWriter().u64(77777L).toByteArray());
-      check(P12CombatStageService.peakVillageDps(daoA, 801) == 77777L, "dbA 峰值落库 77777");
-      check(P12CombatStageService.currentVillageDps(daoA, 801) == 77777L, "dbA 实时值落库 77777");
+      check(P12CombatStageService.peakVillageDps(daoA, 801) == expectedA, "dbA 峰值落库权威值并忽略伪造 77777");
+      check(P12CombatStageService.currentVillageDps(daoA, 801) == expectedA, "dbA 实时值落库权威值");
       check(P12CombatStageService.peakVillageDps(daoB, 801) == 0L, "dbB 同 characterId 不受 dbA 污染");
       check(P12CombatStageService.currentVillageDps(daoB, 801) == 0L, "dbB 实时值保持 0");
 
       dispatchAndDecode(
           dbB, heroB, P12CombatStageService.OP_CHANGE_VILLAGE_DPS, new PacketWriter().u64(33333L).toByteArray());
-      check(P12CombatStageService.peakVillageDps(801) == 33333L, "兼容静态 peakVillageDps 绑定最近活跃 dbB");
-      check(P12CombatStageService.peakVillageDps(daoA, 801) == 77777L, "dbA 峰值不受 dbB 覆盖");
-      check(P12CombatStageService.peakVillageDps(daoB, 801) == 33333L, "dbB 峰值独立为 33333");
+      check(P12CombatStageService.peakVillageDps(801) == expectedB, "兼容静态 peakVillageDps 绑定最近活跃 dbB");
+      check(P12CombatStageService.peakVillageDps(daoA, 801) == expectedA, "dbA 峰值不受 dbB 覆盖");
+      check(P12CombatStageService.peakVillageDps(daoB, 801) == expectedB, "dbB 峰值独立为权威值");
 
       P12CombatStageService.resetVillageDpsPeak(dbB);
-      check(P12CombatStageService.peakVillageDps(daoA, 801) == 77777L, "驱逐 dbB 缓存不影响 dbA");
+      check(P12CombatStageService.peakVillageDps(daoA, 801) == expectedA, "驱逐 dbB 缓存不影响 dbA");
       P12CombatStageService.resetVillageDpsPeak(daoA, 801);
       check(P12CombatStageService.peakVillageDps(daoA, 801) == 0L, "显式 resetVillageDpsPeak 清零 dbA 峰值");
       check(P12CombatStageService.currentVillageDps(daoA, 801) == 0L, "显式 resetVillageDpsPeak 同步清零实时值");
@@ -182,60 +228,62 @@ public final class VillageDpsAndMonsterWaveRegression {
     }
   }
 
-  private static void verifyVillageDpsResetAndOnlineGuards(Database db, P12WaveStateDao dao) {
+  private static void verifyVillageDpsResetAndOnlineGuards(Database db, P12WaveStateDao dao)
+      throws Exception {
+    seedAuthoritativeCharacter(db, 802, "TownDummyHero", 8000.0);
     EmbeddedChannel channel = new EmbeddedChannel();
     try {
       Session online = makeOnlineSession(channel, 802, "TownDummyHero");
       online.currentStage("Ep01Village01");
 
+      long highPower = org.jfzr.protocol.TownCombatPowerSync
+          .computeAuthoritativeCombatPower(db, online, 802).orElseThrow();
       Map<String, Object> first = dispatchAndDecode(
           db, online, P12CombatStageService.OP_CHANGE_VILLAGE_DPS, new PacketWriter().u64(50000L).toByteArray());
-      check(asLong(first, "Value") == 50000L
-          && P12CombatStageService.currentVillageDps(dao, 802) == 50000L
-          && P12CombatStageService.peakVillageDps(dao, 802) == 50000L,
-          "城镇木桩首次上报同时更新实时值与历史峰值");
+      check(asLong(first, "Value") == highPower
+          && P12CombatStageService.currentVillageDps(dao, 802) == highPower
+          && P12CombatStageService.peakVillageDps(dao, 802) == highPower,
+          "城镇木桩首次上报同时更新权威实时值与历史峰值");
+
+      try (java.sql.Connection conn = db.open();
+          java.sql.Statement st = conn.createStatement()) {
+        st.execute("UPDATE character_inventory SET equipped = 0 WHERE character_id = 802");
+        st.execute("DELETE FROM character_equipment WHERE character_id = 802");
+      }
+      long lowPower = org.jfzr.protocol.TownCombatPowerSync
+          .computeAuthoritativeCombatPower(db, online, 802).orElseThrow();
+      check(lowPower > 0L && lowPower < highPower,
+          "卸下武器后权威战力下降: low=" + lowPower + " high=" + highPower);
 
       Map<String, Object> lower = dispatchAndDecode(
           db, online, P12CombatStageService.OP_CHANGE_VILLAGE_DPS, new PacketWriter().u64(30000L).toByteArray());
-      check(asLong(lower, "Value") == 30000L
-          && P12CombatStageService.currentVillageDps(dao, 802) == 30000L
-          && P12CombatStageService.peakVillageDps(dao, 802) == 50000L,
-          "较低木桩实时值解耦落库且不降低历史峰值");
-
-      Map<String, Object> zeroReset = dispatchAndDecode(
-          db, online, P12CombatStageService.OP_CHANGE_VILLAGE_DPS, new PacketWriter().u64(0L).toByteArray());
-      check(asLong(zeroReset, "Value") == 0L
-          && P12CombatStageService.currentVillageDps(dao, 802) == 0L
-          && P12CombatStageService.peakVillageDps(dao, 802) == 50000L,
-          "发送 0L 安全清零当前会话木桩统计且保留历史峰值");
-
-      Map<String, Object> afterReset = dispatchAndDecode(
-          db, online, P12CombatStageService.OP_CHANGE_VILLAGE_DPS, new PacketWriter().u64(42000L).toByteArray());
-      check(asLong(afterReset, "Value") == 42000L
-          && P12CombatStageService.currentVillageDps(dao, 802) == 42000L
-          && P12CombatStageService.peakVillageDps(dao, 802) == 50000L,
-          "清零后可重新累计木桩会话 DPS");
+      check(asLong(lower, "Value") == lowPower
+          && P12CombatStageService.currentVillageDps(dao, 802) == lowPower
+          && P12CombatStageService.peakVillageDps(dao, 802) == highPower,
+          "较低权威值解耦落库且不降低历史峰值");
 
       P12CombatStageService.resetVillageDpsSession(dao, 802);
       check(P12CombatStageService.currentVillageDps(dao, 802) == 0L
-          && P12CombatStageService.peakVillageDps(dao, 802) == 50000L,
+          && P12CombatStageService.peakVillageDps(dao, 802) == highPower,
           "专用 resetVillageDpsSession 入口清零会话值且保留历史峰值");
 
       long spike = StageLobbyStateStore.MAX_ONLINE_VILLAGE_DPS_DELTA + 1L;
       Map<String, Object> spikeReply = dispatchAndDecode(
           db, online, P12CombatStageService.OP_CHANGE_VILLAGE_DPS, new PacketWriter().u64(spike).toByteArray());
-      check(asLong(spikeReply, "Value") == 50000L
-          && P12CombatStageService.currentVillageDps(dao, 802) == 0L
-          && P12CombatStageService.peakVillageDps(dao, 802) == 50000L,
-          "线上单步异常增量被拒且不污染峰值");
+      check(asLong(spikeReply, "Value") == lowPower
+          && P12CombatStageService.currentVillageDps(dao, 802) == lowPower
+          && P12CombatStageService.peakVillageDps(dao, 802) == highPower,
+          "客户端伪造异常增量被忽略且不污染峰值");
 
-      verifyNonTownRejection(db, dao, online);
+      P12CombatStageService.resetVillageDpsSession(dao, 802);
+      verifyNonTownRejection(db, dao, online, highPower);
     } finally {
       channel.finishAndReleaseAll();
     }
   }
 
-  private static void verifyNonTownRejection(Database db, P12WaveStateDao dao, Session online) {
+  private static void verifyNonTownRejection(
+      Database db, P12WaveStateDao dao, Session online, long expectedPeak) {
     String[] blockedScenes = {
       null, "", "   ", "Ep01Stage01", "Arena_Village01", "MonsterWave_Town01",
       "Pvp_Lobby01", "Raid_Town01", "ChaosTower_Lobby01", "Bad Town;drop"
@@ -244,15 +292,15 @@ public final class VillageDpsAndMonsterWaveRegression {
       online.currentStage(scene);
       Map<String, Object> reply = dispatchAndDecode(
           db, online, P12CombatStageService.OP_CHANGE_VILLAGE_DPS, new PacketWriter().u64(88000L).toByteArray());
-      check(asLong(reply, "Value") == 50000L
-          && P12CombatStageService.peakVillageDps(dao, 802) == 50000L
+      check(asLong(reply, "Value") == expectedPeak
+          && P12CombatStageService.peakVillageDps(dao, 802) == expectedPeak
           && P12CombatStageService.currentVillageDps(dao, 802) == 0L,
           "非城镇场景发送 0x140C 被拒: " + scene);
     }
     online.currentStage("Ep01Stage01");
     Map<String, Object> dungeonZero = dispatchAndDecode(
         db, online, P12CombatStageService.OP_CHANGE_VILLAGE_DPS, new PacketWriter().u64(0L).toByteArray());
-    check(asLong(dungeonZero, "Value") == 50000L, "副本内发送 0L 被拒并返回历史峰值");
+    check(asLong(dungeonZero, "Value") == expectedPeak, "副本内发送 0L 被拒并返回历史峰值");
   }
 
   private static void verifyMonsterWavePaginationAndSearch(Database db, P12WaveStateDao dao) {

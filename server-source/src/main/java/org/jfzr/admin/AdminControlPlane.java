@@ -224,7 +224,7 @@ public final class AdminControlPlane implements AutoCloseable {
     try {
       staticAssets = loadStaticAssets();
       configureHttpTimeouts();
-      server = HttpServer.create(new InetSocketAddress(bind, port), 24);
+      server = HttpServer.create(new InetSocketAddress(bind, port), 128);
       server.setExecutor(tasks);
       server.createContext("/", this::handle);
       server.start();

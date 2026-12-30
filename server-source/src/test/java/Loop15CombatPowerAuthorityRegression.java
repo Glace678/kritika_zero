@@ -540,6 +540,17 @@ public final class Loop15CombatPowerAuthorityRegression {
     execSql(
         ctx,
         "INSERT INTO ClassInfo(row_id, ClassType, Id, BaseStatusId) VALUES(1, 10, 'Warrior', 'Strength')",
+        "INSERT OR REPLACE INTO stage_combat_power_setting(key, value) VALUES"
+            + " ('percent', 100.0),"
+            + " ('primary_step', 20.0),"
+            + " ('primary_linear', 0.0005),"
+            + " ('primary_step_bonus', 0.03),"
+            + " ('attack_factor', 1.0),"
+            + " ('critical_BaseProbability', 1.0),"
+            + " ('critical_DeltaPerValueDiff', 1.0),"
+            + " ('critical_Min', 0.0),"
+            + " ('critical_Max', 6.0)",
+        "INSERT OR REPLACE INTO stage_combat_power_critical_requirement(level, required_rating) VALUES(60, 1791.95)",
         "INSERT INTO DefaultStatusData(row_id, Key, StatusType, Range) VALUES"
             + " (1,'AttackPower','Int','(0, 999999999)'),"
             + " (2,'AttackSpeed','Float','(0, 1000)'),"

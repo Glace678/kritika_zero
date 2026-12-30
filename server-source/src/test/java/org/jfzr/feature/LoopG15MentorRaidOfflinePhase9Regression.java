@@ -622,6 +622,10 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
         "solo clear blocks multiplayer joinRaid");
 
     // 2. Cross-mode lock (multi -> solo)
+    exec(db, "INSERT OR IGNORE INTO account(id,login,password_hash) VALUES(13,'multi13','')");
+    exec(db, "INSERT OR IGNORE INTO game_character(id,account_id,slot_index,name,class_id,level,gold) "
+        + "VALUES(13,13,0,'MultiLead',1,70,0)");
+    seedSoloRaidInventoryCatalog(db);
     String multiWeek = "2026-W20";
     int multiRaid = RaidInstanceService.createRaid(dao, 13, 13L, "MultiLead", "RgRd02Run", "RgRd02", 1);
     check(multiRaid > 0, "multi RgRd02 raid created");
@@ -717,31 +721,17 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
   }
 
   private static void seedSoloRaidInventoryCatalog(Database db) throws Exception {
-    exec(db, "CREATE TABLE IF NOT EXISTS character_inventory_expansion("
-        + "character_id INTEGER PRIMARY KEY, paid_expand_level INTEGER NOT NULL DEFAULT 0)");
-    exec(db, "CREATE TABLE IF NOT EXISTS InventoryExtendLevelInfo("
-        + "ExpandLevel INTEGER, SlotSize INTEGER, CashInventoryNumber INTEGER, src_file TEXT)");
+    seedRedeemCatalog(db);
     exec(db, "DELETE FROM InventoryExtendLevelInfo WHERE src_file='GeneralInfo_CN.xml'");
     exec(db, "INSERT INTO InventoryExtendLevelInfo VALUES(1, 32, 0, 'GeneralInfo_CN.xml')");
-    exec(db, "CREATE TABLE IF NOT EXISTS inventory_tab_map("
-        + "code TEXT, tab_value INTEGER, scope TEXT)");
-    exec(db, "DELETE FROM inventory_tab_map WHERE code='CONSUME_TAB'");
-    exec(db, "INSERT INTO inventory_tab_map VALUES('CONSUME_TAB', 1, 'ROLE')");
-    exec(db, "CREATE TABLE IF NOT EXISTS ItemInfo("
-        + "row_id INTEGER PRIMARY KEY, Id TEXT, InventoryTab TEXT,"
-        + " MaxStackCount INTEGER, MaxPossessionLimit INTEGER, Grade TEXT,"
-        + " EquipInfo_MaxDurability REAL)");
-    exec(db, "INSERT OR REPLACE INTO ItemInfo VALUES"
+    exec(db, "INSERT OR REPLACE INTO inventory_tab_map(tab_value,scope,code,name_cn,evidence) "
+        + "VALUES(1,'ROLE','CONSUME_TAB','消耗','')");
+    exec(db, "INSERT OR REPLACE INTO ItemInfo(row_id,Id,InventoryTab,MaxStackCount,"
+        + "MaxPossessionLimit,Grade,EquipInfo_MaxDurability) VALUES"
+        + "(900,'Core02','CONSUME_TAB',99,0,'HIGH',0),"
         + "(901,'SoloRaidCore','CONSUME_TAB',99,0,'HIGH',0),"
         + "(902,'SoloRaidRelic','CONSUME_TAB',1,0,'HIGH',0),"
         + "(903,'SoloFillerItem','CONSUME_TAB',1,0,'LOW',0)");
-    exec(db, "CREATE TABLE IF NOT EXISTS character_inventory("
-        + "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL,"
-        + " slot_key INTEGER NOT NULL, slot_index INTEGER NOT NULL, item_serial INTEGER NOT NULL,"
-        + " item_serial_hi INTEGER NOT NULL DEFAULT 0, item_id TEXT NOT NULL,"
-        + " item_row_id INTEGER NOT NULL DEFAULT 0, grade TEXT DEFAULT 'LOW',"
-        + " durability REAL NOT NULL DEFAULT 0, stack_count INTEGER DEFAULT 1,"
-        + " equipped INTEGER DEFAULT 0, tab INTEGER NOT NULL DEFAULT 0, option_choice TEXT)");
   }
 
   private static long countSoloItem(Database db, long characterId, String itemId) throws Exception {
@@ -1621,7 +1611,7 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
         "INSERT INTO account(id,login,password_hash) VALUES "
             + "(2001,'FacadeMentorAcc',''),(2002,'StagePupilAcc',''),(2003,'LevelPupilAcc',''),"
             + "(2004,'LazyPupilAcc',''),(2005,'RouterPupilAcc',''),(2006,'CapStagePupilAcc',''),"
-            + "(2007,'StrangerAcc','')");
+            + "(2007,'StrangerAcc',''),(2008,'FacadeMentor2Acc','')");
     exec(
         db,
         "INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,gold) VALUES "
@@ -1631,8 +1621,10 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
             + "(204,2004,0,'LazyPupil',2,59,5000),"
             + "(205,2005,0,'RouterPupil',2,59,5000),"
             + "(206,2006,0,'CapStagePupil',2,30,5000),"
-            + "(207,2007,0,'StrangerChar',2,30,5000)");
+            + "(207,2007,0,'StrangerChar',2,30,5000),"
+            + "(208,2008,0,'FacadeMentor2',1,70,10000)");
     long mentorReg = P12FriendMentorService.registerMentor(dao, 201, "FacadeMentor", 0, "Carry", "Hi");
+    long mentorReg2 = P12FriendMentorService.registerMentor(dao, 208, "FacadeMentor2", 0, "Carry2", "Hi");
 
     // 1. Party stage clear deduplication and auto-graduation
     check(
@@ -1690,6 +1682,7 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
     // 2. Level-up facade & wallet-cap isolation
     long levelBind = P12FriendMentorService.applyMentor(dao, mentorReg, 201, 203);
     check(P12FriendMentorService.replyMentor(dao, 201, levelBind, true), "bind LevelPupil");
+    P12FriendMentorService.recordMilestone(dao, levelBind, P12FriendMentorService.GRADUATION_POINTS);
     check(
         !P12SocialService.onApprenticeLevelUp(dao, 203, 59),
         "level 59 onApprenticeLevelUp returns false");
@@ -1716,8 +1709,9 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
         "level-up facade replay is idempotent");
 
     // 3. In-boundary lazy graduation fallback via P12WaveHandlers and P12WaveRouter
-    long lazyBind = P12FriendMentorService.applyMentor(dao, mentorReg, 201, 204);
-    check(P12FriendMentorService.replyMentor(dao, 201, lazyBind, true), "bind LazyPupil");
+    long lazyBind = P12FriendMentorService.applyMentor(dao, mentorReg2, 208, 204);
+    check(P12FriendMentorService.replyMentor(dao, 208, lazyBind, true), "bind LazyPupil");
+    P12FriendMentorService.recordMilestone(dao, lazyBind, P12FriendMentorService.GRADUATION_POINTS);
     Session lazySession = socialSession(204, 2004L, "LazyPupilAcc");
     var applyListRoute = P12BinaryWireCodec.route(P12FriendMentorService.OP_MENTOR_APPLY_LIST);
     check(applyListRoute != null, "OP_MENTOR_APPLY_LIST route exists");
@@ -1740,7 +1734,7 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
 
     // Clear wallet -> lazy fallback triggers graduation and marks STOCK_GOLD_SYNC_KEY
     exec(db, "UPDATE game_character SET gold=5000 WHERE id=204");
-    long mGoldLazy0 = scalar(db, "SELECT gold FROM game_character WHERE id=201");
+    long mGoldLazy0 = scalar(db, "SELECT gold FROM game_character WHERE id=208");
     Map<String, Object> lazyOverrides =
         P12WaveHandlers.applyBusinessLogic(
             dao,
@@ -1753,7 +1747,7 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
         "lazy fallback triggers graduation and sets STOCK_GOLD_SYNC_KEY");
     check(
         scalar(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='GRADUATED' AND graduation_claimed=1", lazyBind) == 1
-            && scalar(db, "SELECT gold FROM game_character WHERE id=201") == mGoldLazy0 + P12FriendMentorService.GRADUATION_GOLD
+            && scalar(db, "SELECT gold FROM game_character WHERE id=208") == mGoldLazy0 + P12FriendMentorService.GRADUATION_GOLD
             && scalar(db, "SELECT gold FROM game_character WHERE id=204") == 5000L + P12FriendMentorService.GRADUATION_GOLD,
         "lazy fallback graduates binding and credits gold");
     Map<String, Object> replayOverrides =
@@ -1767,8 +1761,9 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
         "lazy fallback does not re-trigger gold sync on subsequent requests");
 
     // End-to-end P12WaveRouter.dispatch check for level 60 apprentice
-    long routerBind = P12FriendMentorService.applyMentor(dao, mentorReg, 201, 205);
-    check(P12FriendMentorService.replyMentor(dao, 201, routerBind, true), "bind RouterPupil");
+    long routerBind = P12FriendMentorService.applyMentor(dao, mentorReg2, 208, 205);
+    check(P12FriendMentorService.replyMentor(dao, 208, routerBind, true), "bind RouterPupil");
+    P12FriendMentorService.recordMilestone(dao, routerBind, P12FriendMentorService.GRADUATION_POINTS);
     exec(db, "UPDATE game_character SET level=60 WHERE id=205");
     Session routerSession = socialSession(205, 2005L, "RouterPupilAcc");
     List<Packet> routerReplies = new ArrayList<>();

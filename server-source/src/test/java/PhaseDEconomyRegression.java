@@ -3168,8 +3168,8 @@ public final class PhaseDEconomyRegression {
             "putItem rejects is_bound=1 NONE");
         var esc = svc.putItem(1L, tid, 0, 10, 1, 3001L);
         check(esc.itemUid() == 3001L, "putItem allows is_bound=0 BOE");
-        svc.firstConfirm(1L, tid);
-        var settled = svc.secondConfirmAndSettle(2L, tid);
+        var confirmed = svc.firstConfirm(1L, tid, svc.getSession(tid).version());
+        var settled = svc.secondConfirmAndSettle(2L, tid, confirmed.version());
         check("COMMITTED".equals(settled.status()) && settled.itemsMovedToPartner() == 1,
             "is_bound=0 BOE settles in TradeTransactionService");
         check(scalar(db, "SELECT character_id FROM character_inventory WHERE item_serial=3001") == 2L,
@@ -3241,8 +3241,8 @@ public final class PhaseDEconomyRegression {
         String tidAfter = svc.beginOpenTrade(1L, 2L, "Bob").tradeId();
         check(svc.putItem(1L, tidAfter, 0, 10, 1, 4001L).itemUid() == 4001L,
             "clearing rejectModifiedBoe allows enhanced BOE in putItem");
-        svc.firstConfirm(1L, tidAfter);
-        check("COMMITTED".equals(svc.secondConfirmAndSettle(2L, tidAfter).status()),
+        var confirmedAfter = svc.firstConfirm(1L, tidAfter, svc.getSession(tidAfter).version());
+        check("COMMITTED".equals(svc.secondConfirmAndSettle(2L, tidAfter, confirmedAfter.version()).status()),
             "clearing rejectModifiedBoe settles enhanced BOE");
         check(commitSingleStockTrade(dao, "mod-boe-allow", 4004L, 100L, 50L)
             == P12StockSaveBridge.Outcome.COMMITTED,

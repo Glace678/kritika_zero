@@ -97,8 +97,8 @@ public final class RaidValidationRetryLeaveRegression {
     check(Integer.valueOf(1).equals(lowCpCreate.get("Result")), "low OverPower create rejected");
     check(Integer.valueOf(RaidInstanceService.COND_OVERPOWER_TOO_LOW).equals(
         lowCpCreate.get("ConditionResult")), "low OverPower condition code");
-    check(lowCpCreate.get("RaidSystemMessage") instanceof String s && s.contains("OverPower"),
-        "low OverPower system message returned");
+    check(lowCpCreate.get("BlockReason") instanceof String s && s.contains("OverPower"),
+        "low OverPower reason returned");
 
     // Missing combat_power row rejected on OP_CREATE_RAID
     Map<String, Object> noCpCreate = sendCreateRaid(dao, 104, "NoCpRoom", "ABYSS_RAID");
@@ -109,7 +109,7 @@ public final class RaidValidationRetryLeaveRegression {
     // Qualified leader creates raid via OP_CREATE_RAID
     Map<String, Object> okCreate = sendCreateRaid(dao, 101, "AbyssParty", "ABYSS_RAID");
     check(Integer.valueOf(0).equals(okCreate.get("Result")), "qualified create accepted");
-    int raidSerial = ((Number) okCreate.get("RaidSerial")).intValue();
+    int raidSerial = ((Number) okCreate.get("Serial")).intValue();
     check(raidSerial > 0, "valid raidSerial returned");
 
     // Low level / low OverPower rejected on OP_REQ_JOIN_RAID
@@ -125,9 +125,16 @@ public final class RaidValidationRetryLeaveRegression {
     check(queryInt(dao, "SELECT count(*) FROM raid_member WHERE raid_serial=" + raidSerial) == 1,
         "rejected joiners left no member records");
 
-    // Qualified mate joins via OP_REQ_JOIN_RAID
+    // Qualified mate requests join via OP_REQ_JOIN_RAID and leader approves via OP_ANSWER_JOIN
     Map<String, Object> okJoin = sendJoinRaid(dao, 105, raidSerial);
-    check(Integer.valueOf(0).equals(okJoin.get("Result")), "qualified join accepted");
+    check(Integer.valueOf(0).equals(okJoin.get("Result")), "qualified join request accepted");
+    Map<String, Object> approveMate = new LinkedHashMap<>();
+    RaidInstanceService.handlePacket(
+        dao, 101, null,
+        new Packet(RaidInstanceService.OP_ANSWER_JOIN,
+            new PacketWriter().u64(105L).u32(1).toByteArray()),
+        approveMate);
+    check(Integer.valueOf(0).equals(approveMate.get("Result")), "leader approved qualified mate");
     check(queryInt(dao, "SELECT count(*) FROM raid_member WHERE raid_serial=" + raidSerial) == 2,
         "qualified mate inserted");
 

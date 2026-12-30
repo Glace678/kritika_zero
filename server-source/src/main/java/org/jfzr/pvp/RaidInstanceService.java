@@ -1850,10 +1850,6 @@ public final class RaidInstanceService {
     overrides.put("ProgressPoint", 0L);
     overrides.put("AccountId", account);
     overrides.put("BlockReason", message == null ? "" : message);
-    if (message != null && !message.isEmpty()) {
-      overrides.put("Message", message);
-      overrides.put("RaidSystemMessage", message);
-    }
     overrides.put("BlockExpiration", 0L);
   }
 

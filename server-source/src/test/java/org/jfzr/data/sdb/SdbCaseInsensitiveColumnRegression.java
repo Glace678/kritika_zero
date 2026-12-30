@@ -101,9 +101,15 @@ public final class SdbCaseInsensitiveColumnRegression {
     try (Connection conn = db.open(); var stmt = conn.createStatement()) {
       stmt.execute(
           "CREATE TABLE ShopInfo ("
-              + "row_id INTEGER PRIMARY KEY, Id TEXT, src_file TEXT, region TEXT, iscanonical INTEGER)");
-      stmt.execute("INSERT INTO ShopInfo VALUES (1, 'SHOP_A', 'Shop_BASE.xml', NULL, NULL)");
-      stmt.execute("INSERT INTO ShopInfo VALUES (2, 'SHOP_A', 'Shop_CN.xml', NULL, NULL)");
+              + "row_id INTEGER PRIMARY KEY, Id TEXT, src_file TEXT, ShopType TEXT, "
+              + "TargetVillage TEXT, ArenaId TEXT, SellItems_Id TEXT, "
+              + "region TEXT, iscanonical INTEGER)");
+      stmt.execute(
+          "INSERT INTO ShopInfo VALUES "
+              + "(1, 'SHOP_A', 'Shop_BASE.xml', 'NORMAL', '', '', NULL, NULL, NULL)");
+      stmt.execute(
+          "INSERT INTO ShopInfo VALUES "
+              + "(2, 'SHOP_A', 'Shop_CN.xml', 'NORMAL', '', '', NULL, NULL, NULL)");
 
       stmt.execute(
           "CREATE TABLE LimitedNpcShopItemInfo "
@@ -112,18 +118,25 @@ public final class SdbCaseInsensitiveColumnRegression {
 
       stmt.execute(
           "CREATE TABLE SellItem ("
-              + "row_id INTEGER PRIMARY KEY, Id TEXT, SellItemId TEXT, "
-              + "_parent_type TEXT, _parent_row_id TEXT, _Parent_Table TEXT, "
+              + "row_id INTEGER PRIMARY KEY, Id TEXT, SellItemId TEXT, OutputItemId TEXT, "
+              + "Price_Gold INTEGER, OutputItemStackCount INTEGER, RequiredLevelRange TEXT, "
+              + "RequiredTierAttackPowerRange TEXT, Probability REAL, AppearStagesInfo_Stages TEXT, "
+              + "ItemCategory TEXT, VisibleClassType TEXT, LimitCount INTEGER, ResetDay INTEGER, "
+              + "IsAccount TEXT, _parent_type TEXT, _parent_row_id TEXT, _Parent_Table TEXT, "
               + "rowkind TEXT, shop_row_id INTEGER, sellitemref_row_id INTEGER, sellitemref_shop_id TEXT)");
       stmt.execute(
           "INSERT INTO SellItem VALUES "
-              + "(100, 'ITEM_1', NULL, 'Apple::Sdb::ShopInfo', '2', NULL, NULL, NULL, NULL, NULL)");
+              + "(100, 'ITEM_1', NULL, 'ITEM_OK', 100, 1, '', '', 1.0, '', '', '', 0, 0, 'false', "
+              + "'Apple::Sdb::ShopInfo', '2', NULL, NULL, NULL, NULL, NULL)");
       stmt.execute(
           "INSERT INTO SellItem VALUES "
-              + "(101, 'LIMIT_1', 'ITEM_1', 'Apple::Sdb::LimitedNpcShopItemInfo', '10', NULL, NULL, NULL, NULL, NULL)");
+              + "(101, 'LIMIT_1', 'ITEM_1', NULL, 0, 1, '', '', 1.0, '', '', '', 5, 1, 'false', "
+              + "'Apple::Sdb::LimitedNpcShopItemInfo', '10', NULL, NULL, NULL, NULL, NULL)");
 
-      stmt.execute("CREATE TABLE ItemInfo (row_id INTEGER PRIMARY KEY, Id TEXT)");
-      stmt.execute("INSERT INTO ItemInfo VALUES (10, 'ITEM_OK')");
+      stmt.execute(
+          "CREATE TABLE ItemInfo ("
+              + "row_id INTEGER PRIMARY KEY, Id TEXT, Name_cn TEXT, Grade TEXT, ItemLevel INTEGER)");
+      stmt.execute("INSERT INTO ItemInfo VALUES (10, 'ITEM_OK', '测试道具', 'RARE', 1)");
       stmt.execute(
           "CREATE TABLE ExchangeItem (row_id INTEGER PRIMARY KEY, ItemId TEXT, item_row_id INTEGER)");
       stmt.execute("INSERT INTO ExchangeItem VALUES (1, 'ITEM_OK', NULL)");

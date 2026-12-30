@@ -12,6 +12,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import org.jfzr.data.Database;
@@ -22,6 +23,7 @@ import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.feature.Phase9Auction;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketReader;
 import org.jfzr.session.Session;
 
 public final class CashExchangeExpiryIsolationRegression {
@@ -80,7 +82,37 @@ public final class CashExchangeExpiryIsolationRegression {
     if (sink.isEmpty()) {
       return Map.of();
     }
+    if (opcode == P12EconomyService.OP_CASH_EXCHANGE_GOLD_LIST) {
+      return decodeGoldListReply(sink.get(0).body());
+    }
     return P12BinaryWireCodec.decodeReply(P12BinaryWireCodec.route(opcode), sink.get(0).body());
+  }
+
+  private static Map<String, Object> decodeGoldListReply(byte[] body) {
+    PacketReader reader = new PacketReader(body);
+    Map<String, Object> out = new LinkedHashMap<>();
+    out.put("Result", (int) reader.u32());
+    out.put("TotalPage", (int) reader.u32());
+    out.put("MaxRate", Float.intBitsToFloat((int) reader.u32()));
+    out.put("MinRate", Float.intBitsToFloat((int) reader.u32()));
+    out.put("TotalGoldCount", (int) reader.u32());
+    check(reader.u16() == 20800 && reader.u16() == P12BinaryWireCodec.ARRAY_TYPE_TAG, "GoldList header");
+    int count = (int) reader.u32();
+    for (int i = 0; i < count; i++) {
+      check(reader.u16() == P12BinaryWireCodec.itemTag16(i) && reader.u16() == 36591, "GoldList elem#" + i);
+      reader.u64();
+      int codeUnits = reader.u16();
+      reader.bytes(codeUnits * 2);
+      reader.u32();
+      reader.u32();
+      check(reader.u16() == 52239 && reader.u16() == 24877, "GoldInfo Date header");
+      reader.u32();
+      reader.u32();
+      reader.u32();
+    }
+    check(reader.remaining() == 0, "GoldList reply fully consumed");
+    out.put("GoldListCount", count);
+    return out;
   }
 
   private static void seedSchema(Database db) throws Exception {

@@ -997,18 +997,51 @@ public final class StageClearRewardsRegression {
     }
   }
 
-  private static void prepareClearedBossRun(org.jfzr.session.Session session, String runId, int bossSerial) {
+  private static void prepareClearedBossRun(org.jfzr.session.Session session, String runId, int bossSerial)
+      throws Exception {
+    if (session.playerSerial() == 0) {
+      session.playerSerial(1007);
+    }
+    session.dungeonRunId(runId);
     var combat = session.stageRoom().combat();
     combat.resetSectorClear();
     session.combatSector("SectorBoss");
     session.combatBossSector(true);
+    var dir = java.nio.file.Files.createTempDirectory("clear-mono-stage-");
+    try {
+      var dbDir = dir.resolve("Common/Database");
+      java.nio.file.Files.createDirectories(dbDir.resolve("Stage"));
+      java.nio.file.Files.writeString(
+          dbDir.resolve("Stage/" + session.currentStage() + ".xml"),
+          "<allm><Stage><item type=\"Apple::Sdb::StageInfo\">"
+              + "<Id value=\"" + session.currentStage() + "\"/><StageType value=\"Normal\"/>"
+              + "<StartingSectorId value=\"SectorBoss\"/><StartingPosition value=\"(0,0)\"/>"
+              + "<Level value=\"1\"/><Sectors><item type=\"Apple::Sdb::Sector\">"
+              + "<Id value=\"SectorBoss\"/><SectorPath value=\"/Test/SB\"/>"
+              + "<SectorCenterPosition value=\"(0,0,0)\"/><IsBossSector value=\"true\"/>"
+              + "</item></Sectors></item></Stage></allm>");
+      java.nio.file.Files.writeString(
+          dbDir.resolve("StageList.xml"),
+          "<allm><StageList><item type=\"resource\" value=\"/Database/Stage/"
+              + session.currentStage() + ".xml\"/></StageList></allm>");
+      var catalog = org.jfzr.world.stage.UniversalStageCatalog.load(dir);
+      session.stageRoom().waves().bind(session, catalog, System.nanoTime());
+    } finally {
+      try (var walk = java.nio.file.Files.walk(dir)) {
+        walk.sorted(java.util.Comparator.reverseOrder()).forEach(path -> {
+          try {
+            java.nio.file.Files.deleteIfExists(path);
+          } catch (Exception ignored) {
+          }
+        });
+      }
+    }
     synchronized (combat) {
       combat.setBossSerial(bossSerial);
       if (!combat.onMonsterDeath(session, bossSerial) || !combat.settlementDone()) {
         throw new AssertionError("Failed to mark boss cleared for " + runId);
       }
     }
-    session.dungeonRunId(runId);
   }
 
   private static byte[] buildClearBody(float clientClearSec, int marker) {
@@ -1138,15 +1171,9 @@ public final class StageClearRewardsRegression {
       session.villageEntry(false);
       session.currentStage("StClock");
       session.dungeonDifficulty(1);
+      prepareClearedBossRun(session, "run-forged-fast", 888);
       session.combatSector("Sector02");
       session.combatBossSector(true);
-      var combat = session.stageRoom().combat();
-      synchronized (combat) {
-        combat.setBossSerial(888);
-        if (!combat.onMonsterDeath(session, 888) || !combat.settlementDone()) {
-          throw new AssertionError("Boss death did not mark settlementDone");
-        }
-      }
 
       // 1. Forged 0.001f with trailing bytes must be replaced by server elapsed time (~15s).
       byte[] forgedFast = clearPayload(0.001F, (byte) 0x11, (byte) 0x22, (byte) 0x33, (byte) 0x44);

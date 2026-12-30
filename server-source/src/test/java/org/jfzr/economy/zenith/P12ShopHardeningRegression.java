@@ -668,7 +668,7 @@ public final class P12ShopHardeningRegression {
                 ctx, online, LedgerFixture.signed(P12InventoryTransformService.OP_SHOP_SELL_ITEMS, sellOnePotion)),
             "Scenario C: legitimate 0xFA1F batch sell handled");
         drainPackets(ch);
-        fx.wallet(1, 1_000_250L, 10_000L);
+        fx.wallet(1, 1_000_050L, 10_000L);
         fx.check(fx.value("SELECT stack_count FROM character_inventory WHERE character_id=1 AND tab=1 AND slot_index=0") == 2,
             "Scenario C: legitimate 0xFA1F decremented stack");
 
@@ -678,7 +678,7 @@ public final class P12ShopHardeningRegression {
         fx.check(!P12EconomyService.enforceRuntimeArbitrageGuard(stateDao),
             "Scenario C: hot-inserted inverted row must invalidate cache immediately");
         assertOnlineRejected(fx, ctx, ch, online, P12InventoryTransformService.OP_SHOP_SELL_ITEMS, sellOnePotion);
-        fx.wallet(1, 1_000_250L, 10_000L);
+        fx.wallet(1, 1_000_050L, 10_000L);
         fx.check(fx.value("SELECT stack_count FROM character_inventory WHERE character_id=1 AND tab=1 AND slot_index=0") == 2,
             "Scenario C: post-hot-update rejected 0xFA1F must not mutate inventory");
         fx.audit();

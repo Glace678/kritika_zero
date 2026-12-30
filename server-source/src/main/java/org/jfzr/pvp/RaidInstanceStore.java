@@ -1182,7 +1182,8 @@ final class RaidInstanceStore {
 
   static LeaveOutcome leaveRaidWithOutcome(
       Connection conn, int raidSerial, int characterId, long now) throws SQLException {
-    boolean wasLeader = isLeader(conn, raidSerial, characterId);
+    RaidStateInfo stateInfo = loadRaidStateInfo(conn, raidSerial);
+    boolean wasLeader = stateInfo != null && stateInfo.leaderId() == characterId;
     int removed;
     try (PreparedStatement ps = conn.prepareStatement(
         "DELETE FROM raid_member WHERE raid_serial=? AND character_id=?")) {
@@ -1193,15 +1194,19 @@ final class RaidInstanceStore {
     if (removed == 0) {
       return new LeaveOutcome(false, 0L);
     }
-    if (!wasLeader) {
-      return new LeaveOutcome(true, 0L);
-    }
     NextLeader next = findNextMember(conn, raidSerial);
     if (next != null) {
-      transferLeader(conn, raidSerial, next, now);
-      return new LeaveOutcome(true, next.accountId());
+      if (wasLeader) {
+        transferLeader(conn, raidSerial, next, now);
+        return new LeaveOutcome(true, next.accountId());
+      }
+      return new LeaveOutcome(true, 0L);
     }
-    disbandRaid(conn, raidSerial, now);
+    if (stateInfo != null && "IN_PROGRESS".equals(stateInfo.state())) {
+      failRaidInTx(conn, raidSerial, now);
+    } else {
+      disbandRaid(conn, raidSerial, now);
+    }
     return new LeaveOutcome(true, 0L);
   }
 

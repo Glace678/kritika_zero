@@ -353,10 +353,16 @@ public final class P12LuckyNumbersC11Regression {
   private static void verifyUnsupportedAndPacketDispatch(Database db, long now) throws Exception {
     ActionResult unsupported = ContractAndLuckyService.handlePacket(db, 101L, new Packet(0xFFFF, new byte[0]), now);
     check(!unsupported.accepted() && "unsupported".equals(unsupported.reason()), "unsupported opcode rejected");
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("CREATE TABLE IF NOT EXISTS p12_lucky_config(round_id INTEGER PRIMARY KEY,"
+          + " min_number INTEGER, max_number INTEGER, draw_cost_gold INTEGER,"
+          + " fix_cost_gold INTEGER, active INTEGER)");
+      st.execute("INSERT OR REPLACE INTO p12_lucky_config VALUES(50, 1, 100, 100, 200, 1)");
+    }
     byte[] argBody = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(77).array();
     ActionResult viaPacket = ContractAndLuckyService.handlePacket(
         db, 102L, new Packet(ContractAndLuckyService.OP_LUCKY_CHANGE_NUMBER, argBody), now + 42);
-    check(viaPacket.accepted() && Integer.valueOf(77).equals(viaPacket.fields().get("Number")),
+    check(viaPacket.accepted() && Long.valueOf(77L).equals(viaPacket.fields().get("Number")),
         "handlePacket dispatches 0x1D57 cleanly");
   }
 

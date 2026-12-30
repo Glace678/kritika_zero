@@ -102,6 +102,8 @@ public final class QuestGiveUpGuardAndLicenseRevokeRegression {
     insertRule(conn, "Q_SIDE_CLASS", "SIDE", questXml("(1, 10)", "WARRIOR", "Ep01Stage03", null, 0));
     insertRule(conn, "Q_SIDE_REACCEPT", "SIDE",
         questXml("(1, 10)", "WARRIOR", "Ep01Stage04", "ITEM_ACCEPT_GIFT", 2));
+    insertRule(conn, "Q_SIDE_LICENSE_ONLY", "SIDE",
+        questXml("(1, 10)", "WARRIOR", "Ep01Stage06", null, 0));
   }
 
   private static void insertRule(Connection conn, String id, String category, String xml)
@@ -194,7 +196,10 @@ public final class QuestGiveUpGuardAndLicenseRevokeRegression {
       check(licenseCount(conn, OWNER, "stage:Ep01Stage04") == 1, "stage-sourced license untouched");
       check(licenseCount(conn, OWNER, "quest:Q_OTHER") == 1, "other quest license untouched");
       check(licenseCount(conn, OTHER_OWNER, "quest:Q_SIDE_REACCEPT") == 1, "other owner untouched");
-      check(acceptEventCount(conn, OWNER, "Q_SIDE_REACCEPT") == 1, "ACCEPT event must remain");
+      check(RewardInventory.count(conn, OWNER, "ITEM_ACCEPT_GIFT") == 0,
+          "reclaimable accept item must be reclaimed on abandon");
+      check(acceptEventCount(conn, OWNER, "Q_SIDE_REACCEPT") == 0,
+          "ACCEPT event must clear for reclaimable accept-item quest");
     }
 
     var reaccept = runtime.accept(OWNER, "Q_SIDE_REACCEPT");
@@ -205,6 +210,21 @@ public final class QuestGiveUpGuardAndLicenseRevokeRegression {
       check(RewardInventory.count(conn, OWNER, "ITEM_ACCEPT_GIFT") == 2,
           "one-time accept item must not be duplicated");
       check(goldOf(conn, OWNER) == 500L, "gold must not be duplicated on reaccept");
+    }
+
+    var licAccept = runtime.accept(OWNER, "Q_SIDE_LICENSE_ONLY");
+    check(licAccept.ok(), "license-only quest accept must succeed: " + licAccept.code());
+    check(runtime.giveUp(OWNER, "Q_SIDE_LICENSE_ONLY"), "license-only giveUp must succeed");
+    try (var conn = db.open()) {
+      check(licenseCount(conn, OWNER, "quest:Q_SIDE_LICENSE_ONLY") == 0, "license-only revoked");
+      check(acceptEventCount(conn, OWNER, "Q_SIDE_LICENSE_ONLY") == 1,
+          "ACCEPT event must remain when quest has no reclaimable accept items");
+    }
+    var licReaccept = runtime.accept(OWNER, "Q_SIDE_LICENSE_ONLY");
+    check(licReaccept.ok(), "license-only reaccept must succeed: " + licReaccept.code());
+    try (var conn = db.open()) {
+      check(licenseCount(conn, OWNER, "quest:Q_SIDE_LICENSE_ONLY") == 1,
+          "license-only quest license restored via idempotent ACCEPT path");
     }
   }
 

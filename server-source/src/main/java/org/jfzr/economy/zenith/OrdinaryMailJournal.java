@@ -21,6 +21,8 @@ public final class OrdinaryMailJournal {
   private static final int CLAIM = 0x3096;
   private static final int REFUND = 0x3097;
   private static final int EXCHANGE_CANCEL = 0x057A;
+  private static final int AUCTION_BUY = 0x3356;
+  private static final int BETTING_REWARD = 0xA89C;
 
   private static final String SEND_PROOF = """
       SELECT t.reason_opcode,j.source_account,j.sink_account,j.asset_type,j.item_uid,j.delta_amount,
@@ -125,7 +127,7 @@ public final class OrdinaryMailJournal {
     if (returnProof != null) {
       return returnProof;
     }
-    if (mail.gold() > 0 && hasValidSystemEscrowProof(connection, mail, sink)) {
+    if (mail.gold() > 0 && hasValidSystemEscrowProof(connection, recipient, mail, sink)) {
       return new BookedEscrow(sink, mail.gold(), 0L, List.of());
     }
     return null;
@@ -193,7 +195,7 @@ public final class OrdinaryMailJournal {
   }
 
   private static boolean hasValidSystemEscrowProof(
-      Connection connection, Message mail, String sink) throws SQLException {
+      Connection connection, long recipient, Message mail, String sink) throws SQLException {
     try (var query = connection.prepareStatement(SINK_PROOF)) {
       query.setString(1, sink);
       try (var rows = query.executeQuery()) {
@@ -204,7 +206,7 @@ public final class OrdinaryMailJournal {
         String source = rows.getString(2);
         int pairNo = rows.getInt(8);
         long txId = rows.getLong(10);
-        require(mail.gold() > 0 && pairNo > 0 && isTrustedSystemSource(opcode, source, sink));
+        require(mail.gold() > 0 && pairNo > 0 && isTrustedSystemSource(opcode, recipient, source, sink));
         verifyLeg(rows, opcode, source, sink, "GOLD", 0L, -mail.gold(), pairNo, -1);
         require(rows.next() && rows.getLong(10) == txId);
         verifyLeg(rows, opcode, source, sink, "GOLD", 0L, mail.gold(), pairNo, 1);
@@ -215,7 +217,7 @@ public final class OrdinaryMailJournal {
     return true;
   }
 
-  private static boolean isTrustedSystemSource(int opcode, String source, String sink) {
+  private static boolean isTrustedSystemSource(int opcode, long recipient, String source, String sink) {
     if (source == null || source.equals(sink)) {
       return false;
     }
@@ -224,6 +226,13 @@ public final class OrdinaryMailJournal {
     }
     if (opcode == REFUND) {
       return source.matches(ESCROW_PATTERN);
+    }
+    if (opcode == AUCTION_BUY) {
+      return source.matches("character:[1-9][0-9]{0,18}")
+          && !source.equals(UnifiedGameLedgerRepository.player(recipient));
+    }
+    if (opcode == BETTING_REWARD) {
+      return source.matches("betting:round:[1-9][0-9]{0,18}");
     }
     return false;
   }

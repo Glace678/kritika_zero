@@ -6,6 +6,7 @@
 package org.jfzr.feature;
 
 import io.netty.channel.embedded.EmbeddedChannel;
+import java.util.HashMap;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -13,7 +14,6 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
@@ -314,17 +314,32 @@ public final class JewelSocketServiceRegression {
   private static void verifyOnlineP12GuardsAndEmptyCc18Block() throws Exception {
     Path dir = Files.createTempDirectory("jfzr-p12-online-guards-");
     Path dbPath = dir.resolve("online-guards.db");
-  private static void verifyOnlineEnvelopeValidation() throws Exception {
-    Path dir = Files.createTempDirectory("jfzr-jewel-envelope-");
-    Path dbPath = dir.resolve("envelope.db");
     Path xmlRoot = writeXmlFixture(dir);
     JewelRuleCatalog.setTestOverride(JewelRuleCatalog.loadFromDirectory(xmlRoot));
     EmbeddedChannel channel = new EmbeddedChannel();
     try (Database db = new Database(dbPath.toString())) {
+      try {
       seedStockTables(db);
       insertCharacter(db, 501, "OnlineHero", 10_000L);
       insertItem(db, 501, JEWEL_TAB, 0, "Jewel_Ruby_Lv1", 2, 0);
       insertItem(db, 501, MATERIAL_TAB, 0, "Mat_Catalyst_01", 1, 0);
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute(
+            "CREATE TABLE IF NOT EXISTS ItemInfo("
+                + "row_id INTEGER PRIMARY KEY, Id TEXT NOT NULL, InventoryTab TEXT, EquipInfo_EquipPart TEXT)");
+        st.execute(
+            "INSERT OR REPLACE INTO ItemInfo(row_id, Id, InventoryTab, EquipInfo_EquipPart) "
+                + "VALUES (1, 'Avatar_Face_01', 'AVATAR_TAB', 'FACE')");
+      }
+      long avatarSerial = 501_401L;
+      try (Connection conn = db.open();
+          PreparedStatement ps = conn.prepareStatement(
+              "INSERT INTO character_inventory(character_id, slot_key, slot_index, item_serial, "
+                  + "item_serial_hi, item_id, item_row_id, stack_count, equipped, tab) "
+                  + "VALUES (501, 21346, 0, ?, 0, 'Avatar_Face_01', 1, 1, 0, 4)")) {
+        ps.setLong(1, avatarSerial);
+        ps.executeUpdate();
+      }
 
       Session online = makeOnlineSession(501, "OnlineHero", channel, true, 100.0);
 
@@ -336,11 +351,18 @@ public final class JewelSocketServiceRegression {
           "online empty 0xCC18 returns empty OutputJewelId and StackCount=0");
       check(queryGold(db, 501) == 10_000L, "online empty 0xCC18 leaves gold unchanged");
       check(queryStack(db, 501, "Jewel_Tier_1") == 0, "online empty 0xCC18 does not mint Jewel_Tier_1");
-      check(countInventoryRows(db, 501) == 2, "online empty 0xCC18 leaves inventory row count unchanged");
+      check(countInventoryRows(db, 501) == 3, "online empty 0xCC18 leaves inventory row count unchanged");
 
       // 2. Online non-town and dead states reject 0xCC18 (even valid payload) and 0x2483
       byte[] validCombine = JewelSocketService.encodeCombineRequest(JEWEL_TAB, 0, MATERIAL_TAB, 0);
-      byte[] slotZero = new PacketWriter().u32(0).toByteArray();
+      byte[] slotZero = new PacketWriter()
+          .u32(0)
+          .u16(org.jfzr.protocol.OpcodeHash.hash16("RegistSerialInfos"))
+          .u16(P12BinaryWireCodec.MAP_TYPE_TAG)
+          .u32(1)
+          .u32(0)
+          .u64(avatarSerial)
+          .toByteArray();
       online.villageEntry(false);
       Map<String, Object> nonTownCc18 =
           dispatchReply(db, online, P12InventoryTransformService.OP_UPGRADE_JEWEL_ITEM, validCombine);
@@ -414,15 +436,30 @@ public final class JewelSocketServiceRegression {
       check(countProgressionRows(db, 501) == 0,
           "rejected online 0x2483 wrote zero rows to p12_wave_progression_state");
 
-      // Valid slot 0 in town alive persists avatar_quickslot_last=0
-      Map<String, Object> validSlotReply =
-          dispatchReply(db, online, P12InventoryTransformService.OP_REGIST_AVATAR_QUICKSLOT, slotZero);
-      check(intVal(validSlotReply, "Result") == 0 && longVal(validSlotReply, "Index") == 0L,
+      // Valid slot 0 in town alive persists quickslot in p12_avatar_quickslot
+      List<Packet> validSlotSink = new ArrayList<>();
+      boolean validSlotHandled =
+          P12WaveRouter.dispatch(
+              db,
+              online,
+              new Packet(P12InventoryTransformService.OP_REGIST_AVATAR_QUICKSLOT, slotZero),
+              validSlotSink::add);
+      check(validSlotHandled && validSlotSink.size() == 1 && validSlotSink.get(0).bodyLength() >= 8,
+          "online 0x2483 emits reply for valid slot 0 in town alive");
+      org.jfzr.protocol.PacketReader validSlotReader =
+          new org.jfzr.protocol.PacketReader(validSlotSink.get(0).body());
+      long validSlotResult = validSlotReader.u32();
+      long validSlotIndex = validSlotReader.u32();
+      check(validSlotResult == 0L && validSlotIndex == 0L,
           "online 0x2483 accepts valid slot 0 in town alive");
       P12WaveRouter.flushBatchEngine(db);
       P12WaveStateDao dao = new P12WaveStateDao(db);
-      check(dao.loadProgressionLevel(501, "avatar_quickslot_last", -1) == 0,
-          "online 0x2483 persisted avatar_quickslot_last=0");
+      check(
+          Long.valueOf(avatarSerial).equals(
+              P12TownAvatarQuickSlotService.loadAvatarQuickSlots(db, 501)
+                  .getOrDefault(0, Map.of())
+                  .get(0)),
+          "online 0x2483 persisted avatar quickslot slot 0");
 
       // 5. Null clientSession fails closed without NPE across direct service calls
       Map<String, Object> nullCc18 = new HashMap<>();
@@ -439,69 +476,11 @@ public final class JewelSocketServiceRegression {
       P12InventoryTransformService.handle(dao, 501, null, "InventorySystem",
           new Packet(P12InventoryTransformService.OP_REGIST_AVATAR_QUICKSLOT, slotZero), nullQuickslot);
       check(intVal(nullQuickslot, "Result") == 1, "null session 0x2483 fails closed");
-      check(countProgressionRows(db, 501) == 1,
+      check(countProgressionRows(db, 501) == 0,
           "null session calls added zero rows to p12_wave_progression_state");
-      P12WaveRouter.shutdownBatchEngine(db);
-      insertCharacter(db, 501, "OnlineHero", 20_000L);
-      long equipRow = insertItem(db, 501, EQUIP_TAB, 0, "Weapon_Test_01", 1, 0);
-      insertItem(db, 501, MATERIAL_TAB, 0, "Mat_Drill_01", 3, 0);
-      insertItem(db, 501, MATERIAL_TAB, 1, "Mat_Polish_01", 2, 0);
-      insertItem(db, 501, MATERIAL_TAB, 2, "Mat_Catalyst_01", 2, 0);
-      insertItem(db, 501, JEWEL_TAB, 0, "Jewel_Ruby_Lv1", 2, 0);
-
-      Session online = new Session("jewel-online-501", channel, null);
-      online.characterId(501);
-      online.account("OnlineHero");
-
-      byte[] makeRaw = JewelSocketService.encodeSocketRequest(EQUIP_TAB, 0, 0, MATERIAL_TAB, 0);
-      byte[] upgradeRaw = JewelSocketService.encodeSocketRequest(EQUIP_TAB, 0, 0, MATERIAL_TAB, 1);
-      byte[] insertRaw = JewelSocketService.encodeInsertRequest(EQUIP_TAB, 0, 0, JEWEL_TAB, 0);
-      byte[] combineRaw = JewelSocketService.encodeCombineRequest(JEWEL_TAB, 0, MATERIAL_TAB, 2);
-
-      // Bare packets without NativeRequestEnvelope rejected on all 4 opcodes
-      check(intVal(dispatchReply(db, online, P12InventoryTransformService.OP_MAKE_JEWEL_SOCKET, makeRaw), "Result") == 1,
-          "online bare 0x0459 rejected");
-      check(intVal(dispatchReply(db, online, P12InventoryTransformService.OP_UPGRADE_JEWEL_SOCKET, upgradeRaw), "Result") == 1,
-          "online bare 0x8CA4 rejected");
-      check(intVal(dispatchReply(db, online, P12InventoryTransformService.OP_INSERT_JEWEL_ITEM, insertRaw), "Result") == 1,
-          "online bare 0xF1D8 rejected");
-      Map<String, Object> bareCombine = dispatchReply(
-          db, online, P12InventoryTransformService.OP_UPGRADE_JEWEL_ITEM, combineRaw);
-      check(intVal(bareCombine, "Result") == 1 && longVal(bareCombine, "StackCount") == 0L,
-          "online bare 0xCC18 rejected");
-      check(queryGold(db, 501) == 20_000L && countSocketRows(db) == 0,
-          "online bare rejections leave gold and sockets untouched");
-
-      // Blank account rejected even with valid NativeRequestEnvelope
-      Session blankAccount = new Session("jewel-online-blank", channel, null);
-      blankAccount.characterId(501);
-      blankAccount.account("   ");
-      check(intVal(dispatchReply(db, blankAccount, P12InventoryTransformService.OP_MAKE_JEWEL_SOCKET,
-          wrapNativeEnvelope(P12InventoryTransformService.OP_MAKE_JEWEL_SOCKET, makeRaw, 1)), "Result") == 1,
-          "online blank account rejected even with envelope");
-
-      // Valid enveloped packets succeed end-to-end on online session
-      check(intVal(dispatchReply(db, online, P12InventoryTransformService.OP_MAKE_JEWEL_SOCKET,
-          wrapNativeEnvelope(P12InventoryTransformService.OP_MAKE_JEWEL_SOCKET, makeRaw, 1)), "Result") == 0,
-          "online enveloped 0x0459 succeeds");
-      check(intVal(dispatchReply(db, online, P12InventoryTransformService.OP_UPGRADE_JEWEL_SOCKET,
-          wrapNativeEnvelope(P12InventoryTransformService.OP_UPGRADE_JEWEL_SOCKET, upgradeRaw, 2)), "Result") == 0,
-          "online enveloped 0x8CA4 succeeds");
-      Map<String, Object> envCombine = dispatchReply(db, online, P12InventoryTransformService.OP_UPGRADE_JEWEL_ITEM,
-          wrapNativeEnvelope(P12InventoryTransformService.OP_UPGRADE_JEWEL_ITEM, combineRaw, 3));
-      check(intVal(envCombine, "Result") == 0 && "Jewel_Ruby_Lv2".equals(envCombine.get("OutputJewelId")),
-          "online enveloped 0xCC18 succeeds");
-      int lv2Slot = findSlot(db, 501, JEWEL_TAB, "Jewel_Ruby_Lv2");
-      byte[] envInsert = wrapNativeEnvelope(P12InventoryTransformService.OP_INSERT_JEWEL_ITEM,
-          JewelSocketService.encodeInsertRequest(EQUIP_TAB, 0, 0, JEWEL_TAB, lv2Slot), 4);
-      check(intVal(dispatchReply(db, online, P12InventoryTransformService.OP_INSERT_JEWEL_ITEM, envInsert), "Result") == 0,
-          "online enveloped 0xF1D8 succeeds");
-
-      P12WaveRouter.flushBatchEngine(db);
-      JewelSocketService.ItemSocketState st =
-          JewelSocketService.loadItemSocketState(new P12WaveStateDao(db), 501, equipRow).orElseThrow();
-      check("Shape_Circle_Lv2".equals(st.primarySocketShapeId()) && "Jewel_Ruby_Lv2".equals(st.primaryJewelId()),
-          "online enveloped flow persisted upgraded shape and jewel");
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(db);
+      }
     } finally {
       channel.finishAndReleaseAll();
       JewelRuleCatalog.clearTestOverride();
@@ -544,6 +523,88 @@ public final class JewelSocketServiceRegression {
           return rs.next() ? rs.getInt(1) : -1;
         }
       }
+    }
+  }
+
+  private static void verifyOnlineEnvelopeValidation() throws Exception {
+    Path dir = Files.createTempDirectory("jfzr-jewel-envelope-");
+    Path dbPath = dir.resolve("envelope.db");
+    Path xmlRoot = writeXmlFixture(dir);
+    JewelRuleCatalog.setTestOverride(JewelRuleCatalog.loadFromDirectory(xmlRoot));
+    EmbeddedChannel channel = new EmbeddedChannel();
+    try (Database db = new Database(dbPath.toString())) {
+      seedStockTables(db);
+      insertCharacter(db, 501, "OnlineHero", 20_000L);
+      long equipRow = insertItem(db, 501, EQUIP_TAB, 0, "Weapon_Test_01", 1, 0);
+      insertItem(db, 501, MATERIAL_TAB, 0, "Mat_Drill_01", 3, 0);
+      insertItem(db, 501, MATERIAL_TAB, 1, "Mat_Polish_01", 2, 0);
+      insertItem(db, 501, MATERIAL_TAB, 2, "Mat_Catalyst_01", 2, 0);
+      insertItem(db, 501, JEWEL_TAB, 0, "Jewel_Ruby_Lv1", 2, 0);
+
+      Session online = new Session("jewel-online-501", channel, null);
+      online.characterId(501);
+      online.account("OnlineHero");
+      online.villageEntry(true);
+      online.combatPlayerHp(100.0);
+
+      byte[] makeRaw = JewelSocketService.encodeSocketRequest(EQUIP_TAB, 0, 0, MATERIAL_TAB, 0);
+      byte[] upgradeRaw = JewelSocketService.encodeSocketRequest(EQUIP_TAB, 0, 0, MATERIAL_TAB, 1);
+      byte[] insertRaw = JewelSocketService.encodeInsertRequest(EQUIP_TAB, 0, 0, JEWEL_TAB, 0);
+      byte[] combineRaw = JewelSocketService.encodeCombineRequest(JEWEL_TAB, 0, MATERIAL_TAB, 2);
+
+      // Bare packets without NativeRequestEnvelope rejected on all 4 opcodes
+      check(intVal(dispatchReply(db, online, P12InventoryTransformService.OP_MAKE_JEWEL_SOCKET, makeRaw), "Result") == 1,
+          "online bare 0x0459 rejected");
+      check(intVal(dispatchReply(db, online, P12InventoryTransformService.OP_UPGRADE_JEWEL_SOCKET, upgradeRaw), "Result") == 1,
+          "online bare 0x8CA4 rejected");
+      check(intVal(dispatchReply(db, online, P12InventoryTransformService.OP_INSERT_JEWEL_ITEM, insertRaw), "Result") == 1,
+          "online bare 0xF1D8 rejected");
+      Map<String, Object> bareCombine = dispatchReply(
+          db, online, P12InventoryTransformService.OP_UPGRADE_JEWEL_ITEM, combineRaw);
+      check(intVal(bareCombine, "Result") == 1 && longVal(bareCombine, "StackCount") == 0L,
+          "online bare 0xCC18 rejected");
+      check(queryGold(db, 501) == 20_000L && countSocketRows(db) == 0,
+          "online bare rejections leave gold and sockets untouched");
+
+      // Blank account rejected even with valid NativeRequestEnvelope
+      Session blankAccount = new Session("jewel-online-blank", channel, null);
+      blankAccount.characterId(501);
+      blankAccount.account("   ");
+      blankAccount.villageEntry(true);
+      blankAccount.combatPlayerHp(100.0);
+      check(intVal(dispatchReply(db, blankAccount, P12InventoryTransformService.OP_MAKE_JEWEL_SOCKET,
+          wrapNativeEnvelope(P12InventoryTransformService.OP_MAKE_JEWEL_SOCKET, makeRaw, 1)), "Result") == 1,
+          "online blank account rejected even with envelope");
+
+      // Valid enveloped packets succeed end-to-end on online session
+      check(intVal(dispatchReply(db, online, P12InventoryTransformService.OP_MAKE_JEWEL_SOCKET,
+          wrapNativeEnvelope(P12InventoryTransformService.OP_MAKE_JEWEL_SOCKET, makeRaw, 1)), "Result") == 0,
+          "online enveloped 0x0459 succeeds");
+      check(intVal(dispatchReply(db, online, P12InventoryTransformService.OP_UPGRADE_JEWEL_SOCKET,
+          wrapNativeEnvelope(P12InventoryTransformService.OP_UPGRADE_JEWEL_SOCKET, upgradeRaw, 2)), "Result") == 0,
+          "online enveloped 0x8CA4 succeeds");
+      Map<String, Object> envCombine = dispatchReply(db, online, P12InventoryTransformService.OP_UPGRADE_JEWEL_ITEM,
+          wrapNativeEnvelope(P12InventoryTransformService.OP_UPGRADE_JEWEL_ITEM, combineRaw, 3));
+      check(intVal(envCombine, "Result") == 0 && "Jewel_Ruby_Lv2".equals(envCombine.get("OutputJewelId")),
+          "online enveloped 0xCC18 succeeds");
+      int lv2Slot = findSlot(db, 501, JEWEL_TAB, "Jewel_Ruby_Lv2");
+      byte[] envInsert = wrapNativeEnvelope(P12InventoryTransformService.OP_INSERT_JEWEL_ITEM,
+          JewelSocketService.encodeInsertRequest(EQUIP_TAB, 0, 0, JEWEL_TAB, lv2Slot), 4);
+      check(intVal(dispatchReply(db, online, P12InventoryTransformService.OP_INSERT_JEWEL_ITEM, envInsert), "Result") == 0,
+          "online enveloped 0xF1D8 succeeds");
+
+      P12WaveRouter.flushBatchEngine(db);
+      JewelSocketService.ItemSocketState st =
+          JewelSocketService.loadItemSocketState(new P12WaveStateDao(db), 501, equipRow).orElseThrow();
+      check("Shape_Circle_Lv2".equals(st.primarySocketShapeId()) && "Jewel_Ruby_Lv2".equals(st.primaryJewelId()),
+          "online enveloped flow persisted upgraded shape and jewel");
+    } finally {
+      channel.finishAndReleaseAll();
+      JewelRuleCatalog.clearTestOverride();
+      cleanupDir(dir);
+    }
+  }
+
   private static void verifySingleStackOverwriteAndStrictOccupiedUpgrade() throws Exception {
     Path dir = Files.createTempDirectory("jfzr-jewel-strict-");
     Path dbPath = dir.resolve("strict.db");

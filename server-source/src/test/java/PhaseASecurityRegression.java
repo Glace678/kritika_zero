@@ -557,15 +557,18 @@ public final class PhaseASecurityRegression {
           combatSess.characterId(charId);
           combatSess.playerSerial(8801);
           combatSess.currentStage("Dungeon_A");
+          combatSess.dungeonRunId("run-awk-1");
           combatSess.stageRoom(); // bind combat room
 
           Session samePeer = new Session("awk-peer-same", samePeerCh, Stage.GAME);
           samePeer.characterId(charId + 1);
           samePeer.currentStage("Dungeon_A");
+          samePeer.dungeonRunId("run-awk-1");
 
           Session otherPeer = new Session("awk-peer-other", otherPeerCh, Stage.GAME);
           otherPeer.characterId(charId + 2);
           otherPeer.currentStage("Dungeon_B");
+          otherPeer.dungeonRunId("run-awk-2");
 
           ctx.sessions().add(combatSess);
           ctx.sessions().add(samePeer);
@@ -786,10 +789,19 @@ public final class PhaseASecurityRegression {
     }
   }
 
+  private static Path tryCreateSymbolicLink(Path link, Path target) throws IOException {
+    try {
+      return Files.createSymbolicLink(link, target);
+    } catch (UnsupportedOperationException | java.nio.file.FileSystemException unprivileged) {
+      return null;
+    }
+  }
+
   private static void testAdminDbConsoleFileIo(Database db) throws Exception {
     Path workDir = Files.createTempDirectory("admin-db-console-io-");
     Path realSubdir = Files.createDirectory(workDir.resolve("real-dir"));
-    Path linkSubdir = Files.createSymbolicLink(workDir.resolve("link-dir"), realSubdir);
+    Path linkSubdir = tryCreateSymbolicLink(workDir.resolve("link-dir"), realSubdir);
+    boolean symlinksSupported = linkSubdir != null;
     Path sensitiveRead = workDir.resolve("sensitive-read.txt");
     Path sensitiveWrite = workDir.resolve("sensitive-write.txt");
     Files.writeString(sensitiveRead, "SELECT id, login FROM account LIMIT 1\n", StandardCharsets.UTF_8);
@@ -826,37 +838,39 @@ public final class PhaseASecurityRegression {
       check(Files.notExists(cmd, LinkOption.NOFOLLOW_LINKS), "oversized CMD safely cleaned up");
       check(Files.notExists(out, LinkOption.NOFOLLOW_LINKS), "OUT not created for oversized CMD");
 
-      // 4. Symlink CMD is rejected without tampering with target or writing OUT.
-      Path symlinkCmd = Files.createSymbolicLink(workDir.resolve("cmd_link.txt"), sensitiveRead);
-      check(!AdminDbConsole.processCommandFile(db, symlinkCmd, out), "symlink CMD rejected");
-      check(Files.isSymbolicLink(symlinkCmd), "symlink CMD left untouched");
-      check(Files.notExists(out, LinkOption.NOFOLLOW_LINKS), "OUT not created for symlink CMD");
-      check("SELECT id, login FROM account LIMIT 1\n".equals(Files.readString(sensitiveRead, StandardCharsets.UTF_8)),
-          "symlink CMD target untouched");
+      if (symlinksSupported) {
+        // 4. Symlink CMD is rejected without tampering with target or writing OUT.
+        Path symlinkCmd = Files.createSymbolicLink(workDir.resolve("cmd_link.txt"), sensitiveRead);
+        check(!AdminDbConsole.processCommandFile(db, symlinkCmd, out), "symlink CMD rejected");
+        check(Files.isSymbolicLink(symlinkCmd), "symlink CMD left untouched");
+        check(Files.notExists(out, LinkOption.NOFOLLOW_LINKS), "OUT not created for symlink CMD");
+        check("SELECT id, login FROM account LIMIT 1\n".equals(Files.readString(sensitiveRead, StandardCharsets.UTF_8)),
+            "symlink CMD target untouched");
 
-      // 5. Symlink OUT (existing target & dangling target) is rejected with zero target tampering.
-      Path symlinkOut = Files.createSymbolicLink(workDir.resolve("out_link.txt"), sensitiveWrite);
-      Files.writeString(cmd, baseQuery, StandardCharsets.UTF_8);
-      check(!AdminDbConsole.processCommandFile(db, cmd, symlinkOut), "symlink OUT rejected");
-      check("SENTINEL_UNTOUCHED".equals(Files.readString(sensitiveWrite, StandardCharsets.UTF_8)),
-          "symlink OUT target untouched");
-      check(Files.isSymbolicLink(symlinkOut), "symlink OUT preserved");
+        // 5. Symlink OUT (existing target & dangling target) is rejected with zero target tampering.
+        Path symlinkOut = Files.createSymbolicLink(workDir.resolve("out_link.txt"), sensitiveWrite);
+        Files.writeString(cmd, baseQuery, StandardCharsets.UTF_8);
+        check(!AdminDbConsole.processCommandFile(db, cmd, symlinkOut), "symlink OUT rejected");
+        check("SENTINEL_UNTOUCHED".equals(Files.readString(sensitiveWrite, StandardCharsets.UTF_8)),
+            "symlink OUT target untouched");
+        check(Files.isSymbolicLink(symlinkOut), "symlink OUT preserved");
 
-      Path danglingTarget = workDir.resolve("dangling-secret.txt");
-      Path danglingOut = Files.createSymbolicLink(workDir.resolve("dangling_out.txt"), danglingTarget);
-      Files.writeString(cmd, baseQuery, StandardCharsets.UTF_8);
-      check(!AdminDbConsole.processCommandFile(db, cmd, danglingOut), "dangling symlink OUT rejected");
-      check(Files.notExists(danglingTarget, LinkOption.NOFOLLOW_LINKS), "dangling symlink target not created");
+        Path danglingTarget = workDir.resolve("dangling-secret.txt");
+        Path danglingOut = Files.createSymbolicLink(workDir.resolve("dangling_out.txt"), danglingTarget);
+        Files.writeString(cmd, baseQuery, StandardCharsets.UTF_8);
+        check(!AdminDbConsole.processCommandFile(db, cmd, danglingOut), "dangling symlink OUT rejected");
+        check(Files.notExists(danglingTarget, LinkOption.NOFOLLOW_LINKS), "dangling symlink target not created");
 
-      // 6. Symlink parent directory for CMD or OUT is rejected.
-      Path linkedDirCmd = linkSubdir.resolve("admin_cmd.txt");
-      Path linkedDirOut = linkSubdir.resolve("admin_out.txt");
-      Files.writeString(realSubdir.resolve("admin_cmd.txt"), baseQuery, StandardCharsets.UTF_8);
-      check(!AdminDbConsole.processCommandFile(db, linkedDirCmd, out), "symlink parent CMD rejected");
-      Files.writeString(cmd, baseQuery, StandardCharsets.UTF_8);
-      check(!AdminDbConsole.processCommandFile(db, cmd, linkedDirOut), "symlink parent OUT rejected");
-      check(Files.notExists(realSubdir.resolve("admin_out.txt"), LinkOption.NOFOLLOW_LINKS),
-          "symlink parent OUT target not created");
+        // 6. Symlink parent directory for CMD or OUT is rejected.
+        Path linkedDirCmd = linkSubdir.resolve("admin_cmd.txt");
+        Path linkedDirOut = linkSubdir.resolve("admin_out.txt");
+        Files.writeString(realSubdir.resolve("admin_cmd.txt"), baseQuery, StandardCharsets.UTF_8);
+        check(!AdminDbConsole.processCommandFile(db, linkedDirCmd, out), "symlink parent CMD rejected");
+        Files.writeString(cmd, baseQuery, StandardCharsets.UTF_8);
+        check(!AdminDbConsole.processCommandFile(db, cmd, linkedDirOut), "symlink parent OUT rejected");
+        check(Files.notExists(realSubdir.resolve("admin_out.txt"), LinkOption.NOFOLLOW_LINKS),
+            "symlink parent OUT target not created");
+      }
 
       // 7. Closed database failure writes sanitized error code without leaking exception details or paths.
       Path closedDbPath = workDir.resolve("closed-secret-path.db");

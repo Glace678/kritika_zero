@@ -619,8 +619,20 @@ public final class P12AttendanceRouletteRegression {
           "expired rejection does not create p12_attendance_roulette");
       assertStockUnchanged(db, actorId, 1000, 0, "expired window");
 
-      // 5. Inverted window (startAt > endAt) and in-tx check.
-      P12AttendanceRouletteService.configureEventWindow(dao, true, now + 60_000L, now - 60_000L);
+      // 5. Inverted window (startAt > endAt): rejected at configure time AND fail-closed in-tx if DB corrupted.
+      boolean invertedConfigRejected = false;
+      try {
+        P12AttendanceRouletteService.configureEventWindow(dao, true, now + 60_000L, now - 60_000L);
+      } catch (IllegalArgumentException expected) {
+        invertedConfigRejected = true;
+      }
+      check(invertedConfigRejected, "configureEventWindow rejects inverted window");
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute(
+            "INSERT OR REPLACE INTO p12_event_config(event_key, enabled, start_at, end_at, updated_at) "
+                + "VALUES ('" + P12AttendanceRouletteService.eventKey(null) + "', 1, "
+                + (now + 60_000L) + ", " + (now - 60_000L) + ", " + now + ")");
+      }
       assertSpinRejected(service, dao, actorId, "inverted window");
       try (Connection conn = db.open()) {
         check(

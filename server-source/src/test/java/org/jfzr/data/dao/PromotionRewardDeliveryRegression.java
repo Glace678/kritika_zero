@@ -127,6 +127,9 @@ public final class PromotionRewardDeliveryRegression {
     sql.execute("CREATE TABLE IF NOT EXISTS promotion_default_quick_slot("
         + "class_id TEXT NOT NULL,slot INTEGER NOT NULL,skill_id TEXT NOT NULL,"
         + "source TEXT NOT NULL,PRIMARY KEY(class_id,slot))");
+    sql.execute("CREATE TABLE IF NOT EXISTS character_item_quick_slot("
+        + "character_id INTEGER NOT NULL,skill_tab INTEGER NOT NULL DEFAULT 0,"
+        + "slot INTEGER NOT NULL,item_id TEXT NOT NULL,PRIMARY KEY(character_id,skill_tab,slot))");
     sql.execute("CREATE TABLE IF NOT EXISTS character_quest_title(oid INTEGER PRIMARY KEY AUTOINCREMENT,"
         + "character_id INTEGER NOT NULL,title_id TEXT NOT NULL,source_quest TEXT NOT NULL,"
         + "UNIQUE(character_id,title_id))");

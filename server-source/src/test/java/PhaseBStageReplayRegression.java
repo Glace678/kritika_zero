@@ -486,15 +486,62 @@ public final class PhaseBStageReplayRegression {
   private static void testDeathHpResetAndTownSelfHeal(
       GameContext ctx, GameHandler handler, Session session, EmbeddedChannel channel, Database db)
       throws Exception {
+    var ep01Graph = ctx.stageInfos().catalog().stage("Ep01Stage01");
+    if (ep01Graph != null && !ep01Graph.sectors().isEmpty()) {
+      try (Connection c = db.open()) {
+        int nextRowId = 100;
+        int ordinal = 0;
+        for (var entry : ep01Graph.sectors().entrySet()) {
+          String sectorId = entry.getKey();
+          var area = entry.getValue();
+          int rowId = "Sector01".equals(sectorId) ? 3 : ++nextRowId;
+          try (var upsert = c.prepareStatement(
+              "INSERT OR REPLACE INTO Sector(row_id,_parent_table,_parent_row_id,_ordinal,Id,"
+                  + "SectorCenterPosition,SectorPath,IsBossSector) "
+                  + "VALUES(?,'StageInfo','3',?,?,'(0,0,0)',?,?)")) {
+            upsert.setInt(1, rowId);
+            upsert.setString(2, Integer.toString(ordinal++));
+            upsert.setString(3, sectorId);
+            upsert.setString(4, area.map());
+            upsert.setString(5, Boolean.toString(area.boss()));
+            upsert.executeUpdate();
+          }
+          try (var del = c.prepareStatement(
+              "DELETE FROM PopInfo WHERE _parent_table='Sector' AND _parent_row_id=?")) {
+            del.setString(1, Integer.toString(rowId));
+            del.executeUpdate();
+          }
+          try (var ins = c.prepareStatement(
+              "INSERT INTO PopInfo(_parent_table,_parent_row_id,_parent_type,_ordinal,NpcId,"
+                  + "Position,Direction,LocationId,TeamId,DefaultActionId) "
+                  + "VALUES('Sector',?,'Apple::Sdb::Sector',?,?,?,?,?,?,?)")) {
+            for (var actor : area.initial()) {
+              ins.setString(1, Integer.toString(rowId));
+              ins.setString(2, Integer.toString(actor.ordinal()));
+              ins.setString(3, actor.npc());
+              ins.setString(4, actor.sourcePosition());
+              ins.setString(5, actor.sourceDirection());
+              ins.setString(6, actor.location());
+              ins.setString(7, actor.team());
+              ins.setString(8, actor.action());
+              ins.addBatch();
+            }
+            ins.executeBatch();
+          }
+        }
+      }
+    }
     session.equipmentSnapshot(new EquipmentSnapshot(1L, List.of(), "rev-b2-hp-test"));
     session.villageEntry(true);
     session.currentStage("Ep01Village01");
     session.combatSector("Sector01");
 
-    // Enter dungeon Ep01Stage01 and simulate death (combatPlayerHp=0.0, combatHits=21).
+    // Enter dungeon Ep01Stage01, complete stage load (0x9033), and simulate death.
     dispatch(handler, session, 0xD20F, buildStartStageBody("Ep01Stage01", 1, true, false));
     drainOpcodes(channel);
     check(!session.villageEntry(), "entered dungeon sets villageEntry=false");
+    dispatch(handler, session, 0x9033, new byte[0]);
+    drainOpcodes(channel);
     session.combatPlayerHp(0.0);
     session.combatHits(21);
 
@@ -511,6 +558,8 @@ public final class PhaseBStageReplayRegression {
     drainOpcodes(channel);
     check(session.combatPlayerHp() == -1.0, "death restart resets combatPlayerHp to -1.0");
     check(session.combatHits() == 0, "death restart resets combatHits to 0");
+    dispatch(handler, session, 0x9033, new byte[0]);
+    drainOpcodes(channel);
     session.actorStatusPublishedRevision(null);
     ActorEquipmentStatusSync.publish(ctx, session);
     drainOpcodes(channel);
@@ -520,6 +569,7 @@ public final class PhaseBStageReplayRegression {
     session.combatPlayerHp(0.0);
     session.combatHits(9);
     try (Connection c = db.open(); Statement s = c.createStatement()) {
+      s.execute("DELETE FROM character_stage_clear WHERE character_id=1 AND stage_id='Ep01Stage01'");
       s.execute("UPDATE character_progress SET tutorial_done=0, tutorial_stage='Ep01Stage01' WHERE character_id=1");
     }
     try {

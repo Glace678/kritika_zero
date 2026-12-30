@@ -536,19 +536,24 @@ public final class Phase19ProgressionProof {
           && count(store, "SELECT gold FROM game_character WHERE id=7") == 1000
           && count(store, "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE character_id=7") == 0,
           "rejected claims mutated DB");
-      org.jfzr.feature.BattlePassRewardService.configureSeason(dao, "S1", false, 100, 2);
+      org.jfzr.feature.BattlePassRewardService.configureSeason(
+          dao, "S1", false, org.jfzr.feature.BattlePassRewardService.MAX_STEP, 2);
       need(Integer.valueOf(org.jfzr.feature.BattlePassRewardService.RESULT_SEASON_INACTIVE)
           .equals(claimBp(dao, 7, 1, 1).get("Result")), "inactive season must fail");
-      org.jfzr.feature.BattlePassRewardService.configureSeason(dao, "S1", true, 100, 2);
+      org.jfzr.feature.BattlePassRewardService.configureSeason(
+          dao, "S1", true, org.jfzr.feature.BattlePassRewardService.MAX_STEP, 2);
       var ok = claimBp(dao, 7, 1, 2);
       need(Integer.valueOf(0).equals(ok.get("Result")) && Boolean.TRUE.equals(ok.get("RewardGranted"))
           && Boolean.TRUE.equals(ok.get(org.jfzr.feature.P12StockSaveBridge.STOCK_GOLD_SYNC_KEY))
           && ok.get(org.jfzr.feature.P12StockSaveBridge.STOCK_ITEMS_SYNC_KEY) instanceof List<?> items && !items.isEmpty(),
           "valid claim must grant and mark gold+item sync");
-      need(count(store, "SELECT gold FROM game_character WHERE id=7") == 2500
+      need(count(store, "SELECT gold FROM game_character WHERE id=7") == 1500
           && count(store, "SELECT SUM(stack_count) FROM character_inventory WHERE character_id=7") == 1,
           "valid claim DB balances mismatch");
       org.jfzr.feature.BattlePassRewardService.unlockGrade(dao, 7, "S1", 2, true);
+      setSql(store, "INSERT INTO p12_cashshop_entitlement"
+          + "(character_id,product_key,quantity,expires_at,updated_at) "
+          + "VALUES(7,'battle_pass:S1',1,0,unixepoch())");
       verifyBattlePassConcurrencyAndRollback(store, dao);
     }
     System.out.println("PASS battle-pass auth, step=0 block, season gate, concurrent dedup, rollback, and asset sync");
@@ -584,20 +589,20 @@ public final class Phase19ProgressionProof {
     } finally {
       pool.shutdownNow();
     }
-    need(count(store, "SELECT gold FROM game_character WHERE id=7") == 5250, "concurrent gold mismatch");
+    need(count(store, "SELECT gold FROM game_character WHERE id=7") == 3000, "concurrent gold mismatch");
     setSql(store, "UPDATE game_character SET gold=" + (Integer.MAX_VALUE - 10) + " WHERE id=7");
     var overflow = claimBp(dao, 7, 1, 3);
     need(Integer.valueOf(org.jfzr.feature.BattlePassRewardService.RESULT_DELIVERY_FAILED).equals(overflow.get("Result"))
         && !overflow.containsKey(org.jfzr.feature.P12StockSaveBridge.STOCK_GOLD_SYNC_KEY)
         && count(store, "SELECT COUNT(*) FROM progression_reward_claim WHERE reward_key='S1_g1_s3'") == 0,
         "gold overflow must roll back claim and item");
-    setSql(store, "UPDATE game_character SET gold=5250 WHERE id=7");
+    setSql(store, "UPDATE game_character SET gold=3000 WHERE id=7");
     setSql(store, "UPDATE ItemInfo SET MaxPossessionLimit=3 WHERE Id='Event_Bind_EnhanceStone'");
     var bagFull = claimBp(dao, 7, 1, 3);
     need(Integer.valueOf(org.jfzr.feature.BattlePassRewardService.RESULT_DELIVERY_FAILED).equals(bagFull.get("Result"))
         && !bagFull.containsKey(org.jfzr.feature.P12StockSaveBridge.STOCK_GOLD_SYNC_KEY)
         && count(store, "SELECT COUNT(*) FROM progression_reward_claim WHERE reward_key='S1_g1_s3'") == 0
-        && count(store, "SELECT gold FROM game_character WHERE id=7") == 5250,
+        && count(store, "SELECT gold FROM game_character WHERE id=7") == 3000,
         "full inventory must roll back claim and gold");
     setSql(store, "UPDATE ItemInfo SET MaxPossessionLimit=10 WHERE Id='Event_Bind_EnhanceStone'");
     setSql(store, "CREATE TRIGGER bp_fault BEFORE INSERT ON progression_reward_claim "
