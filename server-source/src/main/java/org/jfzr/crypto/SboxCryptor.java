@@ -5,22 +5,36 @@
 package org.jfzr.crypto;
 
 import java.io.InputStream;
+import java.util.Arrays;
+import java.util.Objects;
 
 public final class SboxCryptor implements ICryptor {
   public static final int TABLE_SIZE = 65536;
+  public static final int MAX_CHUNK_BYTES = 1048576;
   private static final int MULT = 73;
   private static volatile byte[] TABLE_ENCODE;
   private static volatile byte[] TABLE_DECODE;
   private final byte[] table;
   private final String label;
   private final int keyInit;
+  private final boolean decodeDirection;
+  private ReplayWindow replayWindow;
   private int counter;
+  private long frameCount;
 
-  private SboxCryptor(byte[] inputTable, String inputLabel, int inputKeyInit) {
+  private SboxCryptor(
+      byte[] inputTable,
+      String inputLabel,
+      int inputKeyInit,
+      boolean decodeDirection,
+      ReplayWindow replayWindow) {
     this.table = inputTable;
     this.label = inputLabel;
     this.keyInit = inputKeyInit;
+    this.decodeDirection = decodeDirection;
+    this.replayWindow = replayWindow;
     this.counter = inputKeyInit;
+    this.frameCount = 0L;
   }
 
   public static byte[] encodeTable() {
@@ -52,11 +66,22 @@ public final class SboxCryptor implements ICryptor {
   }
 
   public static SboxCryptor forClientUplink(int forClientUplinkIndex) {
-    return new SboxCryptor(decodeTable(), "DefaultCryptor/dec-uplink", forClientUplinkIndex);
+    return new SboxCryptor(
+        decodeTable(), "DefaultCryptor/dec-uplink", forClientUplinkIndex, true, null);
+  }
+
+  public static SboxCryptor forClientUplinkWithReplayWindow(int forClientUplinkIndex) {
+    return forClientUplink(forClientUplinkIndex, ReplayWindow.defaultWindow());
+  }
+
+  public static SboxCryptor forClientUplink(int forClientUplinkIndex, ReplayWindow window) {
+    return new SboxCryptor(
+        decodeTable(), "DefaultCryptor/dec-uplink", forClientUplinkIndex, true, window);
   }
 
   public static SboxCryptor forServerDownlink(int forServerDownlinkIndex) {
-    return new SboxCryptor(encodeTable(), "DefaultCryptor/enc-downlink", forServerDownlinkIndex);
+    return new SboxCryptor(
+        encodeTable(), "DefaultCryptor/enc-downlink", forServerDownlinkIndex, false, null);
   }
 
   private static byte[] load(String loadKey) {
@@ -110,15 +135,38 @@ public final class SboxCryptor implements ICryptor {
     return this.crypt(payload, decodeIndex, inputDecodeIndex);
   }
 
+  private static void checkBounds(byte[] data, int offset, int length) {
+    Objects.requireNonNull(data, "data");
+    Objects.checkFromIndexSize(offset, length, data.length);
+    if (length > MAX_CHUNK_BYTES) {
+      throw new IllegalArgumentException(
+          "chunk length exceeds MAX_CHUNK_BYTES (" + MAX_CHUNK_BYTES + "): " + length);
+    }
+  }
+
+  private ReplayWindow ensureReplayWindow() {
+    if (this.replayWindow == null) {
+      this.replayWindow = ReplayWindow.defaultWindow();
+    }
+    return this.replayWindow;
+  }
+
+  private void requireDecodeDirection(String opName) {
+    if (!this.decodeDirection) {
+      throw new IllegalStateException(
+          opName + " requires uplink decode cryptor, got " + this.label);
+    }
+  }
+
   private byte[] crypt(byte[] payload, int cryptIndex, int inputCryptIndex) {
-    java.util.Objects.checkFromIndexSize(cryptIndex, inputCryptIndex, payload.length);
-    byte[] result = java.util.Arrays.copyOfRange(payload, cryptIndex, cryptIndex + inputCryptIndex);
+    checkBounds(payload, cryptIndex, inputCryptIndex);
+    byte[] result = Arrays.copyOfRange(payload, cryptIndex, cryptIndex + inputCryptIndex);
     transform(result, 0, inputCryptIndex);
     return result;
   }
 
   private void transform(byte[] data, int offset, int length) {
-    java.util.Objects.checkFromIndexSize(offset, length, data.length);
+    checkBounds(data, offset, length);
     int k = counter;
     for (int i = offset, end = offset + length; i < end; ) {
       int span = Math.min(end - i, 256 - (k & 255)), row = rowOf(k);
@@ -127,6 +175,31 @@ public final class SboxCryptor implements ICryptor {
       }
     }
     counter = k;
+    frameCount++;
+  }
+
+  public byte[] decodeFrameChecked(byte[] payload, int offset, int length) {
+    requireDecodeDirection("decodeFrameChecked");
+    checkBounds(payload, offset, length);
+    ReplayWindow window = ensureReplayWindow();
+    int startRow = rowOf(this.counter);
+    if (!window.checkAndRecord(startRow, payload, offset, length)) {
+      throw new ReplayDetectedException(startRow, length, this.counter);
+    }
+    byte[] result = Arrays.copyOfRange(payload, offset, offset + length);
+    transform(result, 0, length);
+    return result;
+  }
+
+  public void decodeFrameCheckedInPlace(byte[] frame, int offset, int length) {
+    requireDecodeDirection("decodeFrameCheckedInPlace");
+    checkBounds(frame, offset, length);
+    ReplayWindow window = ensureReplayWindow();
+    int startRow = rowOf(this.counter);
+    if (!window.checkAndRecord(startRow, frame, offset, length)) {
+      throw new ReplayDetectedException(startRow, length, this.counter);
+    }
+    transform(frame, offset, length);
   }
 
   @Override
@@ -141,7 +214,8 @@ public final class SboxCryptor implements ICryptor {
 
   @Override
   public ICryptor fresh() {
-    return new SboxCryptor(this.table, this.label, this.keyInit);
+    ReplayWindow freshWindow = this.replayWindow == null ? null : this.replayWindow.fresh();
+    return new SboxCryptor(this.table, this.label, this.keyInit, this.decodeDirection, freshWindow);
   }
 
   public int counter() {
@@ -150,5 +224,17 @@ public final class SboxCryptor implements ICryptor {
 
   public int keyInit() {
     return this.keyInit;
+  }
+
+  public long frameCount() {
+    return this.frameCount;
+  }
+
+  public boolean isDecodeDirection() {
+    return this.decodeDirection;
+  }
+
+  public ReplayWindow replayWindow() {
+    return this.replayWindow;
   }
 }
