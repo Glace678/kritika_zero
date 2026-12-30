@@ -99,6 +99,18 @@ final class CashShopStore {
       insertLog.setInt(5, cashAfter);
       insertLog.executeUpdate();
     }
+    long purchaseLogId = P12EntitlementTransactions.readLastInsertRowId(connection);
+    if (purchaseLogId > 0L && price > 0) {
+      long oidProduct = P12EntitlementTransactions.lookupProductOid(connection, id);
+      P12EntitlementTransactions.recordPointRebateInTx(
+          connection,
+          purchaseLogId,
+          account,
+          (int) character,
+          oidProduct,
+          price,
+          System.currentTimeMillis());
+    }
   }
 
   static FeatureService.Result performSoloPurchase(
@@ -133,6 +145,7 @@ final class CashShopStore {
     if (!owner.db.solo().enabled()) {
       throw new IllegalStateException("Solo purchase requires the solo profile");
     }
+    P12EntitlementTransactions.ensurePointLedgerSchema(owner.db);
     try (var connection = owner.db.open()) {
       return SqliteTx.withTransaction(
           connection,
@@ -140,6 +153,23 @@ final class CashShopStore {
           FeatureService.Result::ok);
     } catch (Exception failure) {
       throw new IllegalStateException("Local-currency checkout failed", failure);
+    }
+  }
+
+  static P12EntitlementTransactions.PointRebateClaimResult claimPendingRebates(
+      FeatureDb owner, long account, long character) {
+    if (owner == null || owner.db == null || account <= 0L) {
+      return new P12EntitlementTransactions.PointRebateClaimResult(1, 0L, 0, 0L);
+    }
+    P12EntitlementTransactions.ensurePointLedgerSchema(owner.db);
+    long now = System.currentTimeMillis();
+    try (var connection = owner.db.open()) {
+      return SqliteTx.withTransaction(
+          connection,
+          c -> P12EntitlementTransactions.claimPendingRebatesInTx(c, account, (int) character, now),
+          result -> result.resultCode() == 0);
+    } catch (Exception failure) {
+      throw new IllegalStateException("Cashshop point rebate claim failed", failure);
     }
   }
 

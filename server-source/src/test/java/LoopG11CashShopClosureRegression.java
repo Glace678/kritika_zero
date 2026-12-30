@@ -12,12 +12,16 @@ import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Properties;
+import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.feature.FeatureDb;
 import org.jfzr.feature.P12EconomyService;
 import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.session.Session;
 
@@ -61,12 +65,17 @@ public final class LoopG11CashShopClosureRegression {
   }
 
   private static Map<String, Object> dispatch(Database db, Session actor, int opcode, byte[] body) {
-    List<Packet> sink = new ArrayList<>();
-    P12WaveRouter.dispatch(db, actor, new Packet(opcode, body), sink::add);
-    if (sink.isEmpty()) {
+    Packet reply = dispatchRaw(db, actor, opcode, body);
+    if (reply == null) {
       return Map.of();
     }
-    return P12BinaryWireCodec.decodeReply(P12BinaryWireCodec.route(opcode), sink.get(0).body());
+    return P12BinaryWireCodec.decodeReply(P12BinaryWireCodec.route(opcode), reply.body());
+  }
+
+  private static Packet dispatchRaw(Database db, Session actor, int opcode, byte[] body) {
+    List<Packet> sink = new ArrayList<>();
+    P12WaveRouter.dispatch(db, actor, new Packet(opcode, body), sink::add);
+    return sink.isEmpty() ? null : sink.get(0);
   }
 
   private static void seedSchema(Database db) throws Exception {
@@ -286,6 +295,352 @@ public final class LoopG11CashShopClosureRegression {
         "rejected VIP boost leaves entitlement expires_at untouched");
   }
 
+  private record DecodedChargedInfo(
+      long accountId,
+      long totalSpent,
+      long totalRebate,
+      long pendingRebate,
+      long claimedRebate,
+      long purchaseCount) {}
+
+  private record DecodedPointRefund(
+      long ledgerId,
+      long purchaseLogId,
+      long oidProduct,
+      long spentPoints,
+      long rebatePoints,
+      int statusCode,
+      long createdAt,
+      long claimedAt) {}
+
+  private record DecodedRefundReply(
+      int result, List<DecodedChargedInfo> chargedInfos, List<DecodedPointRefund> refunds) {}
+
+  private record DecodedPointEntry(
+      long entryId,
+      int entryType,
+      long oidProduct,
+      long spentPoints,
+      long deltaPoints,
+      int statusCode,
+      long eventTime) {}
+
+  private record DecodedPointListReply(int result, List<DecodedPointEntry> entries) {}
+
+  private static DecodedRefundReply decodePointRefundReply(Packet reply) {
+    check(reply != null && reply.opcode() == 0x3E6F, "0x1BAD reply opcode must be 0x3E6F");
+    PacketReader reader = new PacketReader(reply.body());
+    int result = (int) reader.u32();
+    check(reader.u16() == 57525 && reader.u16() == P12BinaryWireCodec.ARRAY_TYPE_TAG,
+        "ChargedInfos array header matches tag=57525 type=14652");
+    int chargedCount = (int) reader.u32();
+    List<DecodedChargedInfo> charged = new ArrayList<>(chargedCount);
+    for (int i = 0; i < chargedCount; i++) {
+      check(reader.u16() == P12BinaryWireCodec.itemTag16(i)
+              && reader.u16() == P12EconomyService.CHARGED_INFO_TYPE16,
+          "ChargedInfos element header matches item_" + i);
+      charged.add(
+          new DecodedChargedInfo(
+              reader.u64(),
+              reader.u64(),
+              reader.u64(),
+              reader.u64(),
+              reader.u64(),
+              reader.u32()));
+    }
+    check(reader.u16() == 14859 && reader.u16() == P12BinaryWireCodec.ARRAY_TYPE_TAG,
+        "PointRefunds array header matches tag=14859 type=14652");
+    int refundCount = (int) reader.u32();
+    List<DecodedPointRefund> refunds = new ArrayList<>(refundCount);
+    for (int i = 0; i < refundCount; i++) {
+      check(reader.u16() == P12BinaryWireCodec.itemTag16(i)
+              && reader.u16() == P12EconomyService.POINT_REFUND_INFO_TYPE16,
+          "PointRefunds element header matches item_" + i);
+      refunds.add(
+          new DecodedPointRefund(
+              reader.u64(),
+              reader.u64(),
+              reader.u32(),
+              reader.u32(),
+              reader.u32(),
+              reader.u8(),
+              reader.u64(),
+              reader.u64()));
+    }
+    check(reader.remaining() == 0, "0x3E6F reply fully consumed without trailing bytes");
+    return new DecodedRefundReply(result, charged, refunds);
+  }
+
+  private static DecodedPointListReply decodePointListReply(Packet reply) {
+    check(reply != null && reply.opcode() == 0x6F74, "0xC9FE reply opcode must be 0x6F74");
+    PacketReader reader = new PacketReader(reply.body());
+    int result = (int) reader.u32();
+    check(reader.u16() == 39153 && reader.u16() == P12BinaryWireCodec.ARRAY_TYPE_TAG,
+        "PointList array header matches tag=39153 type=14652");
+    int count = (int) reader.u32();
+    List<DecodedPointEntry> entries = new ArrayList<>(count);
+    for (int i = 0; i < count; i++) {
+      check(reader.u16() == P12BinaryWireCodec.itemTag16(i)
+              && reader.u16() == P12EconomyService.POINT_LIST_ENTRY_TYPE16,
+          "PointList element header matches item_" + i);
+      entries.add(
+          new DecodedPointEntry(
+              reader.u64(),
+              reader.u8(),
+              reader.u32(),
+              reader.u32(),
+              reader.u32(),
+              reader.u8(),
+              reader.u64()));
+    }
+    check(reader.remaining() == 0, "0x6F74 reply fully consumed without trailing bytes");
+    return new DecodedPointListReply(result, entries);
+  }
+
+  private static void seedRebateSchema(Database db) throws Exception {
+    exec(db, "CREATE TABLE account(id INTEGER PRIMARY KEY, login TEXT UNIQUE,"
+        + " cash_point INTEGER NOT NULL DEFAULT 0, bound_cash_point INTEGER NOT NULL DEFAULT 0,"
+        + " banned INTEGER NOT NULL DEFAULT 0)");
+    exec(db, "CREATE TABLE account_vip(account_id INTEGER PRIMARY KEY,"
+        + " vip_step INTEGER NOT NULL DEFAULT 0, membership_expire TEXT DEFAULT '')");
+    exec(db, "CREATE TABLE game_character(id INTEGER PRIMARY KEY, account_id INTEGER,"
+        + " name TEXT, class_id INTEGER NOT NULL DEFAULT 1, level INTEGER NOT NULL DEFAULT 30,"
+        + " gold INTEGER NOT NULL DEFAULT 0, dia INTEGER NOT NULL DEFAULT 0,"
+        + " delete_at TEXT, updated_at TEXT)");
+    exec(db, "CREATE TABLE cash_product(id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        + " product_id TEXT UNIQUE, oid_product INTEGER DEFAULT 0, item_row_id INTEGER DEFAULT 1,"
+        + " item_id TEXT DEFAULT 'item_rebate', category TEXT DEFAULT 'GEAR',"
+        + " sub_category TEXT DEFAULT '', item_count INTEGER DEFAULT 1,"
+        + " price_point INTEGER DEFAULT 0, discount_price INTEGER DEFAULT 0,"
+        + " on_shelf INTEGER DEFAULT 1, is_cash_usable INTEGER DEFAULT 1,"
+        + " is_gold_usable INTEGER DEFAULT 0, product_type INTEGER DEFAULT 1,"
+        + " usable_class INTEGER DEFAULT 0, is_buyable_vip INTEGER DEFAULT 0,"
+        + " purchase_interval INTEGER DEFAULT 0, sale_period_start TEXT DEFAULT '',"
+        + " sale_period_end TEXT DEFAULT '', limit_week TEXT DEFAULT '',"
+        + " limit_time TEXT DEFAULT '', purchase_limit INTEGER DEFAULT 0,"
+        + " account_max_quantity INTEGER DEFAULT 0, sold_count INTEGER DEFAULT 0,"
+        + " limit_product_count INTEGER DEFAULT 0, featured INTEGER DEFAULT 0,"
+        + " memo TEXT DEFAULT '', sort INTEGER DEFAULT 0, product_name TEXT DEFAULT '',"
+        + " category_id INTEGER DEFAULT 0, expire_product INTEGER DEFAULT 0,"
+        + " kpoint_limit INTEGER DEFAULT 0, is_refundable INTEGER DEFAULT 0,"
+        + " is_presentable INTEGER DEFAULT 0, is_kpoint_usable INTEGER DEFAULT 1,"
+        + " is_mileage_usable INTEGER DEFAULT 0, is_relation_sort_desc INTEGER DEFAULT 0,"
+        + " product_tag INTEGER DEFAULT 0, order_category INTEGER DEFAULT 0,"
+        + " is_new INTEGER DEFAULT 0)");
+    exec(db, "CREATE TABLE character_cash_storage(id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        + " character_id INTEGER NOT NULL, item_row_id INTEGER NOT NULL, item_id TEXT,"
+        + " product_id TEXT, status TEXT NOT NULL DEFAULT 'STORED',"
+        + " tab TEXT NOT NULL DEFAULT 'PURCHASE', slot_index INTEGER NOT NULL DEFAULT -1,"
+        + " stack_count INTEGER NOT NULL DEFAULT 1)");
+    exec(db, "CREATE TABLE inventory_tab_map(code TEXT)");
+    exec(db, "CREATE TABLE ItemInfo(row_id INTEGER, Id TEXT, InventoryTab TEXT,"
+        + " Name_cn TEXT, IconPath TEXT, IconPathByGrade_value TEXT, EquipInfo_EquipPart TEXT)");
+    exec(db, "CREATE TABLE cash_purchase_log(id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        + " account_id INTEGER, character_id INTEGER, product_id TEXT,"
+        + " price_point INTEGER, cash_point_after INTEGER, result TEXT)");
+    exec(db, "CREATE TRIGGER test_abort_solo_fail BEFORE INSERT ON cash_purchase_log"
+        + " WHEN NEW.product_id='solo_fail_item'"
+        + " BEGIN SELECT RAISE(ABORT, 'simulated purchase failure'); END");
+    exec(db, "INSERT INTO account VALUES"
+        + "(3,'Charlie',10000,0,0),(4,'Dave',5000,0,0),(5,'Eve',5000,0,0)");
+    exec(db, "INSERT INTO game_character VALUES"
+        + "(103,3,'Charlie',1,30,10000,0,NULL,'now'),"
+        + "(104,4,'Dave',1,30,10000,0,NULL,'now'),"
+        + "(105,5,'Eve',1,30,10000,0,NULL,'now')");
+    exec(db, "INSERT INTO cash_product(product_id,oid_product,item_row_id,item_id,category,"
+        + "item_count,price_point,on_shelf,is_cash_usable,product_type) VALUES"
+        + "('solo_rebate_item',2001,10,'rebate_gear','GEAR',1,400,1,1,1),"
+        + "('solo_fail_item',2002,11,'fail_gear','GEAR',1,400,1,1,1),"
+        + "('entitlement_4977',1008,12,'vip_boost','VIP',1,600,1,1,1)");
+    // Historical purchase log row for Eve with no point ledger row.
+    exec(db, "INSERT INTO cash_purchase_log(account_id,character_id,product_id,price_point,"
+        + "cash_point_after,result) VALUES(5,105,'legacy_item',300,4700,'OK')");
+  }
+
+  private static void verifyPointRebateLedgerClosure(Path dir) throws Exception {
+    Path rebateDbPath = dir.resolve("rebate-closure.db");
+    Properties props = new Properties();
+    props.setProperty("singleplayer.rebalance.enabled", "true");
+    Database db = new Database(rebateDbPath.toString(), SoloBalance.from(props));
+    try {
+      seedRebateSchema(db);
+      FeatureDb featureDb = new FeatureDb(db);
+      P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+      Session charlie = makeSession(103, 3L, "Charlie");
+      Session dave = makeSession(104, 4L, "Dave");
+      Session eve = makeSession(105, 5L, "Eve");
+
+      // 1. Empty account (Dave) returns Result=0 with empty arrays; claim rejected cleanly.
+      Map<String, Object> daveRefund =
+          dispatch(db, dave, P12EconomyService.OP_CASHSHOP_POINT_REFUND_LIST, new byte[0]);
+      check(((Number) daveRefund.get("Result")).intValue() == 0
+              && ((Number) daveRefund.get("ChargedInfos")).longValue() == 0L
+              && ((Number) daveRefund.get("PointRefunds")).longValue() == 0L,
+          "empty account 0x1BAD returns Result=0 and empty arrays");
+      Map<String, Object> davePoints =
+          dispatch(db, dave, P12EconomyService.OP_CASHSHOP_POINT_LIST, new byte[0]);
+      check(((Number) davePoints.get("Result")).intValue() == 0
+              && ((Number) davePoints.get("PointList")).longValue() == 0L,
+          "empty account 0xC9FE returns Result=0 and empty PointList");
+      var daveClaim = P12EconomyService.claimCashShopPointRebates(dao, 104);
+      check(daveClaim.resultCode() == 1 && daveClaim.claimedPoints() == 0L && daveClaim.claimedRows() == 0,
+          "empty account claim rejects with 0 points");
+
+      // 2. Historical purchase account (Eve) remains compatible with no ledger rows.
+      DecodedRefundReply eveReply =
+          decodePointRefundReply(
+              dispatchRaw(db, eve, P12EconomyService.OP_CASHSHOP_POINT_REFUND_LIST, new byte[0]));
+      check(eveReply.result() == 0 && eveReply.chargedInfos().size() == 1
+              && eveReply.chargedInfos().get(0).totalSpent() == 300L
+              && eveReply.chargedInfos().get(0).totalRebate() == 0L
+              && eveReply.refunds().isEmpty(),
+          "historical account 0x1BAD safely reports spent without ledger rows");
+
+      // 3. Normal CashShopStore purchase (400 pts -> 5% = 20 rebate) + failed purchase rollback.
+      var soloOk = featureDb.soloPurchase(3L, 103L, "solo_rebate_item");
+      check(soloOk.ok() && soloOk.cashAfter() == 9600, "soloPurchase succeeds and deducts 400");
+      check(queryLong(db, "SELECT COUNT(*) FROM p12_cashshop_point_ledger WHERE account_id=3 AND status='PENDING'") == 1L,
+          "soloPurchase writes 1 PENDING ledger row");
+      check(queryLong(db, "SELECT rebate_points FROM p12_cashshop_point_ledger WHERE account_id=3 AND oid_product=2001") == 20L,
+          "soloPurchase rebate_points matches 5% of 400 = 20");
+      boolean rollbackCaught = false;
+      try {
+        featureDb.soloPurchase(3L, 103L, "solo_fail_item");
+      } catch (IllegalStateException expected) {
+        rollbackCaught = true;
+      }
+      check(rollbackCaught, "failing soloPurchase triggers rollback");
+      check(queryLong(db, "SELECT COUNT(*) FROM p12_cashshop_point_ledger WHERE account_id=3") == 1L,
+          "rolled-back soloPurchase produces zero dirty ledger rows");
+
+      // 4. Direct entitlement purchase via 0x4977 (600 pts -> 5% = 30 rebate).
+      Map<String, Object> vipOk =
+          dispatch(db, charlie, P12EconomyService.OP_CASHSHOP_VIP_BOOST, new byte[0]);
+      check(((Number) vipOk.get("Result")).intValue() == 0, "entitlement 0x4977 purchase succeeds");
+      check(queryLong(db, "SELECT COUNT(*) FROM p12_cashshop_point_ledger WHERE account_id=3 AND status='PENDING'") == 2L,
+          "entitlement purchase adds 2nd PENDING ledger row");
+      check(queryLong(db, "SELECT SUM(rebate_points) FROM p12_cashshop_point_ledger WHERE account_id=3 AND status='PENDING'") == 50L,
+          "total pending rebate is 20 + 30 = 50");
+
+      // 5. Protocol query 0x1BAD -> 0x3E6F returns non-empty ChargedInfos & PointRefunds.
+      DecodedRefundReply beforeClaim =
+          decodePointRefundReply(
+              dispatchRaw(db, charlie, P12EconomyService.OP_CASHSHOP_POINT_REFUND_LIST, new byte[0]));
+      check(beforeClaim.result() == 0 && beforeClaim.chargedInfos().size() == 1,
+          "0x1BAD returns Result=0 and non-empty ChargedInfos");
+      DecodedChargedInfo summary = beforeClaim.chargedInfos().get(0);
+      check(summary.accountId() == 3L && summary.totalSpent() == 1000L
+              && summary.totalRebate() == 50L && summary.pendingRebate() == 50L
+              && summary.claimedRebate() == 0L && summary.purchaseCount() == 2L,
+          "ChargedInfos matches exact spent=1000, pendingRebate=50, purchases=2");
+      check(beforeClaim.refunds().size() == 2
+              && beforeClaim.refunds().get(0).oidProduct() == 1008L
+              && beforeClaim.refunds().get(0).rebatePoints() == 30L
+              && beforeClaim.refunds().get(0).statusCode() == 0
+              && beforeClaim.refunds().get(1).oidProduct() == 2001L
+              && beforeClaim.refunds().get(1).rebatePoints() == 20L
+              && beforeClaim.refunds().get(1).statusCode() == 0,
+          "PointRefunds lists both PENDING rebate rows with exact amounts");
+
+      // 6. Protocol query 0xC9FE -> 0x6F74 returns non-empty PointList + pagination check.
+      DecodedPointListReply listBefore =
+          decodePointListReply(
+              dispatchRaw(db, charlie, P12EconomyService.OP_CASHSHOP_POINT_LIST, new byte[0]));
+      check(listBefore.result() == 0 && listBefore.entries().size() == 2
+              && listBefore.entries().get(0).entryType() == 1
+              && listBefore.entries().get(0).statusCode() == 0
+              && listBefore.entries().get(1).entryType() == 1
+              && listBefore.entries().get(1).statusCode() == 0,
+          "0xC9FE returns both PENDING earned rebate entries");
+      DecodedPointListReply page0 =
+          decodePointListReply(
+              dispatchRaw(
+                  db,
+                  charlie,
+                  P12EconomyService.OP_CASHSHOP_POINT_LIST,
+                  new PacketWriter().u32(0).u32(1).toByteArray()));
+      DecodedPointListReply page1 =
+          decodePointListReply(
+              dispatchRaw(
+                  db,
+                  charlie,
+                  P12EconomyService.OP_CASHSHOP_POINT_LIST,
+                  new PacketWriter().u32(1).u32(1).toByteArray()));
+      check(page0.entries().size() == 1 && page1.entries().size() == 1
+              && page0.entries().get(0).entryId() != page1.entries().get(0).entryId(),
+          "0xC9FE pagination slices results cleanly");
+
+      // 7. Atomic idempotent claim via 0x1BAD claim trigger (u32(1)) + repeat claim rejection.
+      long cashBeforeClaim = queryLong(db, "SELECT cash_point FROM account WHERE id=3");
+      check(cashBeforeClaim == 9000L, "Charlie cash_point before claim is 9000");
+      DecodedRefundReply claimReply =
+          decodePointRefundReply(
+              dispatchRaw(
+                  db,
+                  charlie,
+                  P12EconomyService.OP_CASHSHOP_POINT_REFUND_LIST,
+                  new PacketWriter().u32(1).toByteArray()));
+      check(claimReply.result() == 0 && claimReply.chargedInfos().size() == 1
+              && claimReply.chargedInfos().get(0).pendingRebate() == 0L
+              && claimReply.chargedInfos().get(0).claimedRebate() == 50L,
+          "0x1BAD claim trigger succeeds and moves 50 rebate from pending to claimed");
+      check(queryLong(db, "SELECT cash_point FROM account WHERE id=3") == cashBeforeClaim + 50L,
+          "account cash_point increased by exact rebate_points (50)");
+      check(queryLong(db, "SELECT COUNT(*) FROM p12_cashshop_point_ledger WHERE account_id=3 AND status='CLAIMED' AND claimed_at>0") == 2L,
+          "both ledger rows marked CLAIMED with claimed_at > 0");
+
+      // Verify 0xC9FE reflects claimed settlement entry + CLAIMED status on ledger rows.
+      DecodedPointListReply listAfter =
+          decodePointListReply(
+              dispatchRaw(db, charlie, P12EconomyService.OP_CASHSHOP_POINT_LIST, new byte[0]));
+      check(listAfter.result() == 0 && listAfter.entries().size() == 3
+              && listAfter.entries().get(0).entryType() == 2
+              && listAfter.entries().get(0).deltaPoints() == 50L
+              && listAfter.entries().get(0).statusCode() == 1
+              && listAfter.entries().get(1).statusCode() == 1
+              && listAfter.entries().get(2).statusCode() == 1,
+          "0xC9FE reflects claimed settlement detail and CLAIMED status");
+
+      // Repeat claim immediately -> must be rejected with zero balance change.
+      DecodedRefundReply repeatReply =
+          decodePointRefundReply(
+              dispatchRaw(
+                  db,
+                  charlie,
+                  P12EconomyService.OP_CASHSHOP_POINT_REFUND_LIST,
+                  new PacketWriter().u32(1).toByteArray()));
+      check(repeatReply.result() == 1, "repeat 0x1BAD claim returns rejection Result=1");
+      var repeatApi = P12EconomyService.claimCashShopPointRebates(dao, 103);
+      check(repeatApi.resultCode() == 1 && repeatApi.claimedPoints() == 0L && repeatApi.claimedRows() == 0,
+          "repeat API claim returns rejection with 0 credited");
+      check(queryLong(db, "SELECT cash_point FROM account WHERE id=3") == cashBeforeClaim + 50L,
+          "repeat claim causes zero second balance increase");
+
+      // 8. Static 0% rebate rate produces zero new ledger rows.
+      String prevBps = System.getProperty("jfzr.cashshop.rebateBps");
+      try {
+        System.setProperty("jfzr.cashshop.rebateBps", "0");
+        check(P12EconomyService.cashShopRebateRateBps() == 0, "rebate rate config reflects 0 bps");
+        check(featureDb.soloPurchase(3L, 103L, "solo_rebate_item").ok(), "0-bps soloPurchase succeeds");
+        check(queryLong(db, "SELECT COUNT(*) FROM p12_cashshop_point_ledger WHERE account_id=3") == 2L,
+            "0-bps rebate rate does not insert spurious ledger rows");
+      } finally {
+        if (prevBps == null) {
+          System.clearProperty("jfzr.cashshop.rebateBps");
+        } else {
+          System.setProperty("jfzr.cashshop.rebateBps", prevBps);
+        }
+      }
+    } finally {
+      P12WaveRouter.shutdownBatchEngine(db);
+      P12EconomyService.clearArbitrageCache(db);
+      db.close();
+      Files.deleteIfExists(rebateDbPath);
+      Files.deleteIfExists(Path.of(rebateDbPath + "-wal"));
+      Files.deleteIfExists(Path.of(rebateDbPath + "-shm"));
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path dir = Files.createTempDirectory("jfzr-g11-cashshop-closure-");
     Path dbPath = dir.resolve("closure.db");
@@ -296,6 +651,7 @@ public final class LoopG11CashShopClosureRegression {
       verifySoulQuotaClosure(dbPath, db, dao);
       verifyCheckBuyableParity(db);
       verifyVipBoostStacking(db);
+      verifyPointRebateLedgerClosure(dir);
       System.out.printf("{\"loopG11CashShopClosureAssertions\":%d,\"status\":\"PASS\"}%n", assertions);
     } finally {
       P12WaveRouter.shutdownBatchEngine(db);
