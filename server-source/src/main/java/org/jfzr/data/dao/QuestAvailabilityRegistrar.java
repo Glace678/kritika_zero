@@ -11,6 +11,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import org.jfzr.feature.WriteTxn;
+import org.jfzr.world.quest.QuestCompletionSupport;
 import org.jfzr.world.quest.QuestNpcScope;
 
 final class QuestAvailabilityRegistrar {
@@ -60,7 +61,8 @@ final class QuestAvailabilityRegistrar {
   }
 
   static void initialize(Connection db, long owner, QuestRulesDao.Rule rule) throws Exception {
-    if (!QuestNpcScope.problem(db, owner, rule).isEmpty()) {
+    if (!QuestNpcScope.problem(db, owner, rule).isEmpty()
+        || !QuestCompletionSupport.unsupportedField(rule).isEmpty()) {
       return;
     }
     var complete = rule.complete();
@@ -69,8 +71,12 @@ final class QuestAvailabilityRegistrar {
       insertStageObjectives(db, owner, rule.id(), stage);
     }
     QuestStageObjectives.initializeChainCounters(db, owner, rule);
-    if (QuestEnhancementObjective.read(rule) != null) {
-      QuestStageObjectives.counter(db, owner, rule.id(), "ENHANCE", QuestEnhancementObjective.TARGET, 1);
+    var enhanceSpecs = QuestEnhancementObjective.read(rule);
+    if (enhanceSpecs != null && !enhanceSpecs.isEmpty()) {
+      for (int i = 0; i < enhanceSpecs.size(); i++) {
+        QuestStageObjectives.counter(db, owner, rule.id(), "ENHANCE",
+            QuestEnhancementObjective.targetFor(enhanceSpecs, i), 1);
+      }
     }
     long enters = complete.number("StageEnterCount", 0L);
     if (enters > 0) {
@@ -87,10 +93,13 @@ final class QuestAvailabilityRegistrar {
             + "WHERE character_id=? AND quest_id=? AND condition_type=? AND condition_key=?")) {
       for (var objective : complete.child("NpcConditions").children()) {
         String kind = objective.value("Type");
-        if (kind.isBlank() || kind.equals("NONE")) {
+        if (kind.isBlank() || kind.equalsIgnoreCase("NONE")) {
           continue;
         }
         kind = kind.toUpperCase(Locale.ROOT);
+        if (!QuestCompletionSupport.isSupportedNpcType(kind)) {
+          throw new SQLException("Unsupported quest NPC condition type: " + rule.id() + "/" + kind);
+        }
         String key = objective.value("Key");
         bindNpcObjective(insert, owner, rule.id(), kind, key);
         int amount = (int) objective.number("Value", 0L);

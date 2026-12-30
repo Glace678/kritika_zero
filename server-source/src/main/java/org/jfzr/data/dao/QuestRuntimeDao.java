@@ -133,8 +133,7 @@ public final class QuestRuntimeDao {
   }
 
   static boolean meaningful(QuestRulesDao.Value inputValue) {
-    return !inputValue.children().isEmpty()
-        || !Set.of("", "0", "false", "NONE", "(0, 0)", "(0,0)").contains(inputValue.text());
+    return org.jfzr.world.quest.QuestCompletionSupport.meaningful(inputValue);
   }
 
   public static record Outcome(String code, boolean changed, List<FeatureDb.InventoryChange> items,

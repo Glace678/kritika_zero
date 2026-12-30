@@ -11,6 +11,7 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
+import org.jfzr.world.quest.QuestCompletionSupport;
 import org.jfzr.world.quest.QuestDeadlockDoctor;
 import org.jfzr.world.quest.QuestNpcScope;
 import org.jfzr.world.quest.QuestSummonRequirement;
@@ -139,10 +140,21 @@ final class QuestActionCoordinator {
     return ids;
   }
 
+  private static String completionObstacle(
+      Connection connection, long characterId, QuestRulesDao.Rule rule) throws SQLException {
+    if (QuestSummonRequirement.unresolved(rule)) {
+      return QuestSummonRequirement.FIELD;
+    }
+    String scopeProblem = QuestNpcScope.problem(connection, characterId, rule);
+    if (!scopeProblem.isEmpty()) {
+      return scopeProblem;
+    }
+    return QuestCompletionSupport.unsupportedField(rule);
+  }
+
   static boolean refresh(Connection inputConnection, long refreshId, QuestRulesDao.Rule inputRule)
       throws Exception {
-    if (QuestSummonRequirement.unresolved(inputRule)
-        || !QuestNpcScope.problem(inputConnection, refreshId, inputRule).isEmpty()) {
+    if (!completionObstacle(inputConnection, refreshId, inputRule).isEmpty()) {
       return false;
     }
     boolean currentReady = QuestCollectionProgress.ready(inputConnection, refreshId, inputRule);
@@ -177,8 +189,7 @@ final class QuestActionCoordinator {
       boolean inputEnabled,
       String inputMutateKey)
       throws Exception {
-    String obstacle = QuestSummonRequirement.unresolved(currentRule)
-        ? QuestSummonRequirement.FIELD : QuestNpcScope.problem(currentConnection, mutateId, currentRule);
+    String obstacle = completionObstacle(currentConnection, mutateId, currentRule);
     if (!obstacle.isEmpty()) {
       currentStatement.execute("ROLLBACK");
       String refusal = inputEnabled ? "ACCEPT_CONDITION_UNSUPPORTED|" + obstacle : "NOT_COMPLETABLE";
