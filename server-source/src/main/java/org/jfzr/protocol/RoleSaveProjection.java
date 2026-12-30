@@ -154,6 +154,13 @@ final class RoleSaveProjection {
     Map<String, Object> lookup2 =
         RoleAppearanceValues.configured(
             connection, inputCharacter.id(), "Dynamic", RoleProtocolDefaults.dynamic());
+    lookup2.put(
+        "IsAllowDisplayPlayerInfo",
+        RoleProtocolDefaults.allowDisplayPlayerInfo(
+            new org.jfzr.data.dao.P12WaveStateDao(
+                this.ctx.database(),
+                org.jfzr.feature.P12WaveRouter.batchEngineFor(this.ctx.database())),
+            (int) inputCharacter.id()));
     lookup2.put("GameLv", (long) inputCharacter.level());
     lookup2.put("GameXp", inputCharacter.exp());
     lookup2.put("Gold", inputCharacter.gold());

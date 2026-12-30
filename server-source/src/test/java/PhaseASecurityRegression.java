@@ -44,6 +44,7 @@ import org.jfzr.data.DirectPurchaseMigration;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.fairplay.FairPlayBanStore;
 import org.jfzr.feature.AdminDbConsole;
+import org.jfzr.feature.P12CombatReports;
 import org.jfzr.feature.P12CombatStageService;
 import org.jfzr.feature.P12EconomyService;
 import org.jfzr.feature.Phase8GameplayRouter;
@@ -430,6 +431,206 @@ public final class PhaseASecurityRegression {
     long remaining = Phase8GameplayRouter.validateAndConsumeAwakeningGauge(101, true, 1000L, 0L, 1000L, 1000L);
     check(remaining == 0L && Phase8GameplayRouter.serverAwakeningGauge(101) == 0L,
         "valid full awakening activation consumes gauge to 0");
+    verifyAwakeningLifecycleAndBroadcast();
+  }
+
+  private static Packet buildDeadlyModePacket(
+      int serial, int activated, long fullGauge, long gaugeIndex, long point, long maxPoint) {
+    byte[] payload =
+        new PacketWriter()
+            .u32(serial)
+            .u8(activated)
+            .fieldTag("GaugeData")
+            .fieldTag("Apple::GaugeData")
+            .u32(fullGauge)
+            .u32(gaugeIndex)
+            .u32(point)
+            .u32(maxPoint)
+            .toByteArray();
+    byte[] body = new byte[payload.length + 3];
+    System.arraycopy(payload, 0, body, 0, payload.length);
+    int opcode = 0x4DF6;
+    int total = FrameCodec.HEADER_LEN + body.length;
+    int stream = FrameCodec.HASH_NETSTREAM;
+    int crc = 0;
+    int[] header = {
+      total & 0xFF, (total >>> 8) & 0xFF, stream & 0xFF, (stream >>> 8) & 0xFF,
+      opcode & 0xFF, (opcode >>> 8) & 0xFF
+    };
+    for (int b : header) {
+      int v = ((crc >>> 8) ^ b) << 8;
+      for (int bit = 0; bit < 8; bit++) {
+        v = ((v << 1) ^ ((v & 0x8000) != 0 ? 0x8005 : 0)) & 0xFFFF;
+      }
+      crc = ((crc << 8) & 0xFFFF) ^ v;
+    }
+    for (int i = 0; i < body.length - 2; i++) {
+      int v = ((crc >>> 8) ^ (body[i] & 0xFF)) << 8;
+      for (int bit = 0; bit < 8; bit++) {
+        v = ((v << 1) ^ ((v & 0x8000) != 0 ? 0x8005 : 0)) & 0xFFFF;
+      }
+      crc = ((crc << 8) & 0xFFFF) ^ v;
+    }
+    body[body.length - 2] = (byte) ((crc >>> 8) & 0xFF);
+    body[body.length - 1] = (byte) (crc & 0xFF);
+    return new Packet(opcode, body);
+  }
+
+  private static void verifyAwakeningLifecycleAndBroadcast() {
+    int charId = 1091;
+    Phase8GameplayRouter.clearAwakeningState(charId);
+    check(Phase8GameplayRouter.serverAwakeningGauge(charId) == 0L, "cleared awakening gauge is 0");
+
+    // 1) chargeServerAwakeningGauge accumulates and caps at 1000L
+    check(Phase8GameplayRouter.chargeServerAwakeningGauge(charId, 0L) == 0L, "zero delta ignored");
+    check(Phase8GameplayRouter.chargeServerAwakeningGauge(charId, -50L) == 0L, "negative delta ignored");
+    check(Phase8GameplayRouter.chargeServerAwakeningGauge(charId, 250L) == 250L, "charge accumulates");
+    check(Phase8GameplayRouter.chargeServerAwakeningGauge(charId, 900L) == 1000L, "charge caps at 1000");
+
+    // 2) applyAuthoritativeDeadlyGaugeReport rejects forged oldGauge and > 1000L
+    Phase8GameplayRouter.clearAwakeningState(charId);
+    check(
+        Phase8GameplayRouter.applyAuthoritativeDeadlyGaugeReport(charId, 900L, 950L, 100L) == -1L,
+        "forged oldGauge rejected when server gauge is 0");
+    check(
+        Phase8GameplayRouter.applyAuthoritativeDeadlyGaugeReport(charId, 0L, 1050L, 2000L) == -1L,
+        "deadly gauge above 1000 rejected");
+    check(
+        Phase8GameplayRouter.applyAuthoritativeDeadlyGaugeReport(charId, 0L, 80L, 100L) == 80L,
+        "valid authoritative deadly gauge step accepted");
+    check(Phase8GameplayRouter.serverAwakeningGauge(charId) == 80L, "server gauge updated to 80");
+
+    // P12CombatReports 0x7F54 delegates to authoritative check and counts spikes
+    Session reportSess = new Session("awk-report-" + charId, null, null);
+    reportSess.characterId(charId);
+    reportSess.playerSerial(8801);
+    P12CombatReports.handle(
+        reportSess,
+        new Packet(
+            P12CombatReports.OP_DEADLY_GAUGE,
+            new PacketWriter().u32(8801).u32(900).u32(950).toByteArray()),
+        null,
+        null);
+    check(
+        P12CombatReports.stateOf(reportSess).rejectedGaugeSpikes == 1,
+        "P12CombatReports 0x7F54 rejects forged oldGauge");
+    P12CombatReports.clearState(reportSess);
+
+    // 3) handleDeadlySkillMode room guard, broadcast to same-stage peer, deactivation, expiry
+    EmbeddedChannel senderCh = new EmbeddedChannel();
+    EmbeddedChannel samePeerCh = new EmbeddedChannel();
+    EmbeddedChannel otherPeerCh = new EmbeddedChannel();
+    try {
+      Path tmpDir = Files.createTempDirectory("jfzr-awk-mode-");
+      ServerConfig base = ServerConfig.load();
+      Path resDir = Files.isDirectory(Path.of("resource-minimal"))
+          ? Path.of("resource-minimal")
+          : Path.of("../resource-minimal");
+      ServerConfig cfg =
+          new ServerConfig(
+              base.bindAddress(), base.worldStatusPort(), base.gatewayPort(), base.gamePort(),
+              tmpDir.resolve("awk.db").toString(), resDir.toAbsolutePath().toString(),
+              base.frameMode(), base.frameDumpLimit(), base.worldName(), base.worldStatusText(),
+              base.advertiseHost(), base.logLevel(), base.worldStatusReplyEnabled(),
+              base.worldStatusReplyOp(), base.handshakeReplyEnabled(), base.loginBatchReplayEnabled(),
+              base.loginBatchReplyIndices(), base.autoAdvanceEnabled(), base.autoAdvanceSec(),
+              base.roleListFrom(), base.roleListTo(), base.keepAliveSec(), base.keepAliveEnabled(),
+              base.worldStatusPushHex(), base.soloBalance());
+      try (Database awkDb = new Database(tmpDir.resolve("awk.db").toString(), cfg.soloBalance())) {
+        awkDb.applySchema();
+        Constructor<GameContext> ctor =
+            GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
+        ctor.setAccessible(true);
+        try (GameContext ctx = ctor.newInstance(cfg, awkDb)) {
+          Session townSess = new Session("awk-town", senderCh, Stage.GAME);
+          townSess.characterId(charId);
+          townSess.playerSerial(0);
+          townSess.currentStage("Village_01");
+          Phase8GameplayRouter.setServerAwakeningGauge(charId, 1000L);
+          expectThrows(
+              () ->
+                  Phase8GameplayRouter.handleDeadlySkillMode(
+                      ctx, townSess, buildDeadlyModePacket(0, 1, 1000L, 0L, 1000L, 1000L), 1000L),
+              "town activation without bound combat room rejected");
+
+          Session combatSess = new Session("awk-combat", senderCh, Stage.GAME);
+          combatSess.characterId(charId);
+          combatSess.playerSerial(8801);
+          combatSess.currentStage("Dungeon_A");
+          combatSess.stageRoom(); // bind combat room
+
+          Session samePeer = new Session("awk-peer-same", samePeerCh, Stage.GAME);
+          samePeer.characterId(charId + 1);
+          samePeer.currentStage("Dungeon_A");
+
+          Session otherPeer = new Session("awk-peer-other", otherPeerCh, Stage.GAME);
+          otherPeer.characterId(charId + 2);
+          otherPeer.currentStage("Dungeon_B");
+
+          ctx.sessions().add(combatSess);
+          ctx.sessions().add(samePeer);
+          ctx.sessions().add(otherPeer);
+
+          long t0 = 10_000L;
+          Phase8GameplayRouter.handleDeadlySkillMode(
+              ctx, combatSess, buildDeadlyModePacket(8801, 1, 1000L, 1L, 1000L, 1000L), t0);
+          check(
+              Phase8GameplayRouter.isAwakeningModeActive(charId, t0 + 1000L),
+              "awakening mode active after combat activation");
+          check(Phase8GameplayRouter.serverAwakeningGauge(charId) == 0L, "gauge consumed to 0");
+          check(drainOpcodes(senderCh).contains(0x4DF6), "sender received 0x4DF6 activate");
+          check(drainOpcodes(samePeerCh).contains(0x4DF6), "same-stage peer received 0x4DF6 broadcast");
+          check(drainOpcodes(otherPeerCh).isEmpty(), "different-stage peer did not receive broadcast");
+
+          // Valid manual deactivation broadcasts close
+          Phase8GameplayRouter.handleDeadlySkillMode(
+              ctx, combatSess, buildDeadlyModePacket(8801, 0, 1000L, 1L, 0L, 1000L), t0 + 2000L);
+          check(
+              !Phase8GameplayRouter.isAwakeningModeActive(charId, t0 + 2000L),
+              "awakening mode inactive after manual deactivation");
+          check(drainOpcodes(senderCh).contains(0x4DF6), "sender received 0x4DF6 close");
+          check(drainOpcodes(samePeerCh).contains(0x4DF6), "same-stage peer received 0x4DF6 close");
+
+          // Duplicate deactivation when inactive rejected
+          expectThrows(
+              () ->
+                  Phase8GameplayRouter.handleDeadlySkillMode(
+                      ctx, combatSess, buildDeadlyModePacket(8801, 0, 1000L, 1L, 0L, 1000L),
+                      t0 + 2500L),
+              "duplicate deactivation rejected when inactive");
+
+          // Re-activate and verify expiry convergence + close broadcast
+          Phase8GameplayRouter.setServerAwakeningGauge(charId, 1000L);
+          Phase8GameplayRouter.handleDeadlySkillMode(
+              ctx, combatSess, buildDeadlyModePacket(8801, 1, 1000L, 2L, 1000L, 1000L), t0 + 3000L);
+          drainOpcodes(senderCh);
+          drainOpcodes(samePeerCh);
+          long tExpired = t0 + 3000L + Phase8GameplayRouter.AWAKENING_MODE_DURATION_MS;
+          check(
+              Phase8GameplayRouter.expireAwakeningModeIfNeeded(ctx, combatSess, tExpired),
+              "expireAwakeningModeIfNeeded converged expired mode");
+          check(
+              !Phase8GameplayRouter.isAwakeningModeActive(charId, tExpired),
+              "mode inactive after expiry");
+          check(drainOpcodes(senderCh).contains(0x4DF6), "sender received expiry close 0x4DF6");
+          check(drainOpcodes(samePeerCh).contains(0x4DF6), "same-stage peer received expiry close");
+
+          // 4) clearAwakeningState removes state cleanly
+          Phase8GameplayRouter.setServerAwakeningGauge(charId, 777L);
+          Phase8GameplayRouter.clearAwakeningState(charId);
+          check(
+              Phase8GameplayRouter.serverAwakeningGauge(charId) == 0L
+                  && !Phase8GameplayRouter.isAwakeningModeActive(charId, tExpired),
+              "clearAwakeningState resets gauge and mode");
+        }
+      }
+    } catch (Exception e) {
+      throw new AssertionError("verifyAwakeningLifecycleAndBroadcast failed", e);
+    } finally {
+      senderCh.finishAndReleaseAll();
+      samePeerCh.finishAndReleaseAll();
+      otherPeerCh.finishAndReleaseAll();
+    }
   }
 
   private static void testCombatCheatFlags(Database db) throws Exception {

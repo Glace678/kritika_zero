@@ -12,6 +12,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
@@ -22,6 +23,7 @@ import org.jfzr.progression.social.AbilityLedger;
 import org.jfzr.social.community.CommunityIdentity;
 import org.jfzr.social.community.SocialBody;
 import org.jfzr.session.Session;
+import org.jfzr.session.StageRoom;
 import org.jfzr.pvp.arena.autobattle.AutoBattleRooms;
 
 /**
@@ -42,26 +44,39 @@ public final class P12ProgressionMiscService {
 
   public static final int OP_PRESS_INTERACTIVE_NPC = 0x29DD;
   public static final int OP_EXPIRE_RETURN = 0x2DAA;
+  public static final int OP_CHANGE_OVER_CRITICAL = 0x315E;
   public static final int OP_RELEASE_INTERACTIVE_NPC = 0x3366;
   public static final int OP_UPGRADE_ABILITY = 0x3BAC;
   public static final int OP_SWAP_SELECT_SLOT = 0x3E07;
+  public static final int OP_OLD_SKILLS_AND_QUICK_SLOTS = 0x4009;
+  public static final int OP_SUMMON_PRACTICE_NPC = 0x4306;
+  public static final int OP_UPDATE_CHAIN_BY_STAGE_CLEAR = 0x7A82;
+  public static final int OP_REWARD_AUTO_HUNTING = 0x7AF6;
+  public static final int OP_RECOMMAND_SKILLS = 0x837F;
+  public static final int OP_CHANGE_SICKNESS_RATIO = 0x8A7B;
+  public static final int OP_REQUEST_LICENSES = 0xA84E;
+  public static final int OP_UNSUMMON_PRACTICE_NPC = 0xAD1D;
   public static final int OP_EQUIP_ABILITIES = 0xB95D;
   public static final int OP_SET_AGGRO_TARGET = 0xCD02;
   public static final int OP_ENTER_AUTO_HUNTING = 0xDA0D;
-  public static final int OP_REWARD_AUTO_HUNTING = 0x7AF6;
-  public static final int OP_CANCEL_AUTO_HUNTING = 0xEDBA;
+  public static final int OP_SORT_SELECT_SLOT = 0xE411;
   public static final int OP_CHANGE_SKILL_TAB = 0xE5F2;
+  public static final int OP_CANCEL_AUTO_HUNTING = 0xEDBA;
 
   public static final int OP_REWARD_BATTLE_PASS = 0x9ECF;
   public static final int OP_SELECT_BP_ROYAL = 0xF250;
   public static final int OP_AUTOBATTLE_SELECT_CARD = 0x034B;
   public static final int OP_AUTOBATTLE_FINISH = 0x3208;
   public static final int OP_AUTOBATTLE_ROOM_LIST = 0x4921;
+  public static final int OP_AUTOBATTLE_TELEPORT_VILLAGE = 0x6FF7;
   public static final int OP_AUTOBATTLE_LEAVE = 0x8EFD;
   public static final int OP_AUTOBATTLE_READY = 0xA3D6;
   public static final int OP_AUTOBATTLE_CREATE = 0xCE20;
+  public static final int OP_AUTOBATTLE_START_NEXT_ROUND = 0xD121;
+  public static final int OP_AUTOBATTLE_BATTLE_COUNTDOWN_ENDED = 0xD72B;
   public static final int OP_AUTOBATTLE_END = 0xDDCD;
   public static final int OP_AUTOBATTLE_JOIN = 0xEB2A;
+  public static final int OP_AUTOBATTLE_STARTING_COUNTDOWN_ENDED = 0xEB5B;
 
   public static final int OP_SPECIAL_ATTACK_START = 0x1B23;
   public static final int OP_SPECIAL_ATTACK_INACTIVATE = 0x421F;
@@ -92,6 +107,7 @@ public final class P12ProgressionMiscService {
   public static final int S2C_SUBMISSION_COMPLETE = 0x85F5;
   public static final int S2C_QUEST_ACCEPTING_ITEM_FAILED = 0x0CE1;
   public static final int S2C_QUEST_REGET_ACCEPT_REWARD_FAILED = 0x1860;
+  public static final int S2C_SYNC_BATTLE_PASS = BattlePassRewardService.S2C_SYNC_BATTLE_PASS;
 
   public static final String STATE_SKILL_TAB_INDEX = "skill_tab_index";
   public static final String STATE_EXTEND_SKILL_TAB = "extend_skill_tab";
@@ -102,6 +118,11 @@ public final class P12ProgressionMiscService {
 
   private static final ConcurrentHashMap<Integer, String> AUTOBATTLE_STATE =
       new ConcurrentHashMap<>();
+  private static final Map<StageRoom, AggroTargetState> ROOM_AGGRO_TARGETS =
+      new WeakHashMap<>();
+
+  public record AggroTargetState(
+      int playerSerial, String playerName, boolean isSet, long updatedAtMs) {}
 
   private P12ProgressionMiscService() {}
 
@@ -122,12 +143,28 @@ public final class P12ProgressionMiscService {
     return new SkillTabState(selected == 1 ? 1 : 0, true);
   }
 
+  public static AggroTargetState currentAggroTarget(StageRoom room) {
+    if (room == null) {
+      return null;
+    }
+    synchronized (ROOM_AGGRO_TARGETS) {
+      return ROOM_AGGRO_TARGETS.get(room);
+    }
+  }
   public static String currentAutoBattleState(int characterId) {
     return AUTOBATTLE_STATE.getOrDefault(characterId, "IDLE");
   }
 
   public static void clearAutoBattleState(int characterId) {
     AUTOBATTLE_STATE.remove(characterId);
+  }
+
+  public static boolean clearSpecialAttackSession(P12WaveStateDao stateDao, int characterId) {
+    if (stateDao == null || characterId <= 0) {
+      return false;
+    }
+    return SpecialAttackStateService.resetActiveSession(
+        stateDao, characterId, System.currentTimeMillis());
   }
 
   public static void handleWave1(
@@ -219,22 +256,12 @@ public final class P12ProgressionMiscService {
     if (opcode == OP_SET_AGGRO_TARGET
         || opcode == OP_UPGRADE_ABILITY
         || opcode == OP_EQUIP_ABILITIES
-        || opcode == OP_CHANGE_SKILL_TAB) {
+        || opcode == OP_CHANGE_SKILL_TAB
+        || opcode == OP_EXPIRE_RETURN) {
       packet = SocialBody.businessPacket(clientSession, packet);
     }
     if (opcode == OP_SET_AGGRO_TARGET) {
-      SocialBody body = new SocialBody(packet);
-      String target = body.id();
-      boolean isSet = body.bit();
-      body.done();
-      var combat = clientSession.stageRoom().combat();
-      SocialBody.require(clientSession.playerSerial() > 0, "no player in scene");
-      SocialBody.require(combat.playerSerial() == clientSession.playerSerial(), "outside bound room");
-      CommunityIdentity actor = stateDao.runAtomic(
-          true, connection -> CommunityIdentity.owner(connection, clientSession));
-      SocialBody.require(actor.characterId() == characterId && actor.name().equals(target), "unbound player");
-      overrides.put("PlayerId", actor.name());
-      overrides.put("IsSet", isSet);
+      handleSetAggroTarget(stateDao, characterId, clientSession, packet, overrides);
       return;
     }
     if (opcode == OP_UPGRADE_ABILITY) {
@@ -367,6 +394,34 @@ public final class P12ProgressionMiscService {
     }
   }
 
+  private static void handleSetAggroTarget(
+      P12WaveStateDao stateDao,
+      int characterId,
+      Session clientSession,
+      Packet packet,
+      Map<String, Object> overrides) {
+    SocialBody body = new SocialBody(packet);
+    String target = body.id();
+    boolean isSet = body.bit();
+    body.done();
+    StageRoom room = clientSession.stageRoom();
+    SocialBody.require(room != null, "missing stage room");
+    var combat = room.combat();
+    SocialBody.require(clientSession.playerSerial() > 0, "no player in scene");
+    SocialBody.require(combat.playerSerial() == clientSession.playerSerial(), "outside bound room");
+    CommunityIdentity actor =
+        stateDao.runAtomic(true, connection -> CommunityIdentity.owner(connection, clientSession));
+    SocialBody.require(
+        actor.characterId() == characterId && actor.name().equals(target), "unbound player");
+    AggroTargetState nextState =
+        new AggroTargetState(
+            clientSession.playerSerial(), actor.name(), isSet, System.currentTimeMillis());
+    synchronized (ROOM_AGGRO_TARGETS) {
+      ROOM_AGGRO_TARGETS.put(room, nextState);
+    }
+    overrides.put("PlayerId", actor.name());
+    overrides.put("IsSet", isSet);
+  }
   private static void handleActorInteractiveAndAutoHunt(
       P12WaveStateDao stateDao,
       int characterId,
@@ -394,8 +449,38 @@ public final class P12ProgressionMiscService {
       BattlePassRoyalAndReturnService.handleExpireReturn(stateDao, characterId, packet, overrides);
       return;
     }
-    stateDao.incrementProgressionLevel(
-        characterId, "actor_op_" + Integer.toHexString(opcode), "OK", 1);
+    handleActorExtendedRoutes(stateDao, characterId, clientSession, opcode, packet, overrides);
+  }
+
+  private static void handleActorExtendedRoutes(
+      P12WaveStateDao stateDao,
+      int characterId,
+      Session clientSession,
+      int opcode,
+      Packet packet,
+      Map<String, Object> overrides) {
+    switch (opcode) {
+      case OP_SWAP_SELECT_SLOT -> ActorSelectSlotService.swap(stateDao, clientSession, packet, overrides);
+      case OP_SORT_SELECT_SLOT -> ActorSelectSlotService.sort(stateDao, clientSession, packet, overrides);
+      case OP_REQUEST_LICENSES -> ActorQueryRoutesService.requestLicenses(
+          stateDao, characterId, clientSession, packet, overrides);
+      case OP_OLD_SKILLS_AND_QUICK_SLOTS -> ActorQueryRoutesService.oldSkillsAndQuickSlots(
+          stateDao, characterId, clientSession, packet, overrides);
+      case OP_RECOMMAND_SKILLS -> ActorQueryRoutesService.recommandSkills(
+          stateDao, characterId, clientSession, packet, overrides);
+      case OP_SUMMON_PRACTICE_NPC -> ActorPracticeAndCombatService.summonPracticeNpc(
+          stateDao, characterId, clientSession, packet, overrides);
+      case OP_UNSUMMON_PRACTICE_NPC -> ActorPracticeAndCombatService.unsummonPracticeNpc(
+          stateDao, characterId, clientSession, packet);
+      case OP_CHANGE_OVER_CRITICAL -> ActorPracticeAndCombatService.changeOverCritical(
+          characterId, clientSession, packet);
+      case OP_CHANGE_SICKNESS_RATIO -> ActorPracticeAndCombatService.changeSicknessRatio(
+          characterId, clientSession, packet);
+      case OP_UPDATE_CHAIN_BY_STAGE_CLEAR -> ActorPracticeAndCombatService.updateChainByStageClear(
+          stateDao, characterId, clientSession, packet);
+      default -> throw new BusinessRejectionException(
+          "unsupported actor opcode: 0x" + Integer.toHexString(opcode));
+    }
   }
 
   private static void handleDailyTodo(
@@ -486,4 +571,15 @@ public final class P12ProgressionMiscService {
     return QuestWave4AuxiliaryService.buildRegetAcceptRewardFailedPush();
   }
 
+  public static Packet buildSyncBattlePassPush(P12WaveStateDao stateDao, long characterId) {
+    return BattlePassRewardService.buildSyncBattlePassPush(stateDao, characterId);
+  }
+
+  public static Packet buildSyncBattlePassPush(
+      P12WaveStateDao stateDao,
+      long characterId,
+      BattlePassRewardService.SeasonConfig season,
+      int bpPoints) {
+    return BattlePassRewardService.buildSyncBattlePassPush(stateDao, characterId, season, bpPoints);
+  }
 }

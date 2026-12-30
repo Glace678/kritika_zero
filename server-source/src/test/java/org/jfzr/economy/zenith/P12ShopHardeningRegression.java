@@ -499,6 +499,7 @@ public final class P12ShopHardeningRegression {
   }
 
   private static int verifyScenarioGExpiredBatchSaleRejection() throws Exception {
+    int total = 0;
     try (var fx = new LedgerFixture()) {
       prepareOnlineSchema(fx);
       seedCanonicalShopCatalog(fx);
@@ -566,8 +567,9 @@ public final class P12ShopHardeningRegression {
         P12WaveRouter.shutdownBatchEngine(fx.db);
         ch.finishAndReleaseAll();
       }
-      return fx.checks();
+      total += fx.checks();
     }
+    return total;
   }
 
   private static int verifyScenarioGMultiSourceArbitrageAndHotReload() throws Exception {

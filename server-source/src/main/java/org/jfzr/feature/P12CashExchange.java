@@ -19,6 +19,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.WeakHashMap;
+import java.util.concurrent.ConcurrentHashMap;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
@@ -55,8 +56,17 @@ final class P12CashExchange {
   private static final int DATE_TAG16 = 52239;
   private static final int DATE_TYPE16 = 24877;
   private static final long MAX_U32 = 0xFFFFFFFFL;
+  private static final long PERIODIC_SWEEP_INTERVAL_MS = 5_000L;
+  private static final long FAILURE_BACKOFF_BASE_MS = 1_000L;
+  private static final long FAILURE_BACKOFF_MAX_MS = 60_000L;
+  private static final int MAX_EXPIRE_ATTEMPTS_PER_SWEEP = 64;
   private static final Map<Database, Boolean> META_SCHEMA_READY =
       Collections.synchronizedMap(new WeakHashMap<>());
+  private static final Map<Database, Long> LAST_PERIODIC_SWEEP_MS = new WeakHashMap<>();
+  private static final Map<Database, ConcurrentHashMap<Long, FailureState>> ORDER_FAILURE_BACKOFF =
+      new WeakHashMap<>();
+
+  private record FailureState(int failures, long retryAfterMillis) {}
 
   private P12CashExchange() {}
 
@@ -484,6 +494,8 @@ final class P12CashExchange {
     return true;
   }
 
+  private record SameAccountBlock(String channel, long orderId, long sellerId, long buyerId) {}
+
   private static P12StockSaveBridge.Outcome buyFullOrderAtomic(
       P12WaveStateDao stateDao,
       int buyerId,
@@ -496,14 +508,40 @@ final class P12CashExchange {
       return P12StockSaveBridge.Outcome.REJECTED;
     }
     ensureMetaSchema(stateDao);
+    SameAccountBlock[] sameAccount = new SameAccountBlock[1];
     try {
-      return stateDao.runAtomic(
+      P12StockSaveBridge.Outcome outcome = stateDao.runAtomic(
           true,
           connection ->
               executeFullBuyInTx(
-                  connection, buyerId, orderId, idemKey, declaredGold, declaredDiaCost, nowMillis));
+                  connection, buyerId, orderId, idemKey, declaredGold, declaredDiaCost, nowMillis, sameAccount));
+      if (outcome == P12StockSaveBridge.Outcome.COMMITTED) {
+        P12MarketAudit.clearArbitrageCache(stateDao.database());
+      }
+      return outcome;
     } catch (BusinessRejectionException rejected) {
+      if (sameAccount[0] != null) {
+        recordSameAccountRejection(stateDao, sameAccount[0]);
+      }
       return P12StockSaveBridge.Outcome.REJECTED;
+    }
+  }
+
+  private static void recordSameAccountRejection(
+      P12WaveStateDao stateDao, SameAccountBlock blocked) {
+    try {
+      stateDao.runAtomic(
+          true,
+          conn -> {
+            P12MarketAudit.recordAuditEventInTx(
+                conn, "SAME_ACCOUNT_BLOCK", blocked.channel(), blocked.orderId(),
+                blocked.sellerId(), blocked.buyerId(), "", 0L, 0L, 0.0, true,
+                "same-account cash exchange buy blocked", System.currentTimeMillis());
+            return null;
+          });
+    } catch (RuntimeException ignored) {
+      LOG.warn("[market-audit] Failed to persist cash exchange same-account audit: orderId={}",
+          blocked.orderId());
     }
   }
 
@@ -514,7 +552,8 @@ final class P12CashExchange {
       String idemKey,
       long declaredGold,
       long declaredDiaCost,
-      long nowMillis)
+      long nowMillis,
+      SameAccountBlock[] sameAccount)
       throws SQLException {
     if (P12StockSaveBridge.isEnabled() && TradeModels.tableExists(connection, "game_character")) {
       if (!hasActiveStockCharacter(connection, buyerId)) {
@@ -530,18 +569,35 @@ final class P12CashExchange {
       }
       var quote = CashEscrow.withdraw(connection, orderId, order.sellerCharacterId(), order.goldAmount());
       assertOrderNotExpiredInTx(connection, orderId, nowMillis);
+      if (P12MarketAudit.isSameAccount(connection, quote.seller(), buyerId)) {
+        P12MarketAudit.logSameAccountBlocked(connection, "CASH_EXCHANGE_FULL", quote.seller(), buyerId, orderId);
+        sameAccount[0] = new SameAccountBlock("CASH_EXCHANGE_FULL", orderId, quote.seller(), buyerId);
+        throw new BusinessRejectionException("Same-account cash exchange buy blocked");
+      }
       if (buyerId == quote.seller() || declaredDiaCost != quote.dia() || declaredGold != quote.gold()) {
         throw new BusinessRejectionException("Order terms do not match the seller quote");
       }
       if (!hasActiveStockCharacter(connection, quote.seller())) {
         throw new BusinessRejectionException("Seller character unavailable");
       }
+      long[] buyerBefore = StockLedgerRows.readCharacterWallet(connection, buyerId);
+      long[] sellerBefore = StockLedgerRows.readCharacterWallet(connection, quote.seller());
       long[] buyer = StockLedgerRows.adjustCharacterWallet(connection, buyerId, quote.gold(), -quote.dia());
-      long sellerCurrentDia = StockLedgerRows.readCharacterWallet(connection, quote.seller())[1];
+      long sellerCurrentDia = sellerBefore[1];
       if (quote.dia() <= (long) Integer.MAX_VALUE - sellerCurrentDia) {
         long[] seller = StockLedgerRows.adjustCharacterWallet(connection, quote.seller(), 0L, quote.dia());
+        if (!P12MarketAudit.verifyCashExchangeConservation(
+            sellerBefore[0], sellerBefore[1], buyerBefore[0], buyerBefore[1],
+            seller[0], seller[1], buyer[0], buyer[1], -quote.gold(), 0L)) {
+          throw new BusinessRejectionException("Cash exchange conservation check failed");
+        }
         quote.match(connection, buyerId, buyer, seller);
       } else {
+        if (!P12MarketAudit.verifyCashExchangeConservation(
+            sellerBefore[0], sellerBefore[1], buyerBefore[0], buyerBefore[1],
+            sellerBefore[0], sellerBefore[1], buyer[0], buyer[1], -quote.gold(), quote.dia())) {
+          throw new BusinessRejectionException("Cash exchange conservation check failed");
+        }
         settleBuySellerDiaToMailInTx(
             connection,
             orderId,
@@ -607,17 +663,26 @@ final class P12CashExchange {
       return P12StockSaveBridge.Outcome.NOT_APPLICABLE;
     }
     ensureMetaSchema(stateDao);
+    SameAccountBlock[] sameAccount = new SameAccountBlock[1];
     try {
-      return stateDao.runAtomic(
+      P12StockSaveBridge.Outcome outcome = stateDao.runAtomic(
           true,
-          connection -> executePartialBuyInTx(connection, buyerId, orderId, buyGold, buyDia, nowMillis));
+          connection -> executePartialBuyInTx(connection, buyerId, orderId, buyGold, buyDia, nowMillis, sameAccount));
+      if (outcome == P12StockSaveBridge.Outcome.COMMITTED) {
+        P12MarketAudit.clearArbitrageCache(stateDao.database());
+      }
+      return outcome;
     } catch (BusinessRejectionException rejected) {
+      if (sameAccount[0] != null) {
+        recordSameAccountRejection(stateDao, sameAccount[0]);
+      }
       return P12StockSaveBridge.Outcome.REJECTED;
     }
   }
 
   private static P12StockSaveBridge.Outcome executePartialBuyInTx(
-      Connection connection, int buyerId, long orderId, long buyGold, long buyDia, long nowMillis)
+      Connection connection, int buyerId, long orderId, long buyGold, long buyDia, long nowMillis,
+      SameAccountBlock[] sameAccount)
       throws SQLException {
     if (!TradeModels.tableExists(connection, "game_character")
         || !TradeModels.tableExists(connection, "economy_cash_escrow")) {
@@ -631,10 +696,15 @@ final class P12CashExchange {
     int sellerId = (int) escrow[0];
     long remGold = escrow[1];
     long remDia = escrow[2];
+    if (P12MarketAudit.isSameAccount(connection, sellerId, buyerId)) {
+      P12MarketAudit.logSameAccountBlocked(connection, "CASH_EXCHANGE_PARTIAL", sellerId, buyerId, orderId);
+      sameAccount[0] = new SameAccountBlock("CASH_EXCHANGE_PARTIAL", orderId, sellerId, buyerId);
+      throw new BusinessRejectionException("Same-account cash exchange buy blocked");
+    }
     if (buyGold >= remGold || buyDia >= remDia) {
       return P12StockSaveBridge.Outcome.NOT_APPLICABLE;
     }
-    if (buyerId == sellerId || !isExactRatio(buyGold, buyDia, remGold, remDia)) {
+    if (!isExactRatio(buyGold, buyDia, remGold, remDia)) {
       throw new BusinessRejectionException("Invalid partial quote");
     }
     if (!hasActiveStockCharacter(connection, buyerId)) {
@@ -644,13 +714,20 @@ final class P12CashExchange {
       throw new BusinessRejectionException("Seller character unavailable");
     }
     applyPartialEscrowUpdate(connection, orderId, sellerId, remGold, remDia, buyGold, buyDia, nowMillis);
+    long[] buyerBefore = StockLedgerRows.readCharacterWallet(connection, buyerId);
+    long[] sellerBefore = StockLedgerRows.readCharacterWallet(connection, sellerId);
     long[] buyer = StockLedgerRows.adjustCharacterWallet(connection, buyerId, buyGold, -buyDia);
     String escrowAcct = "exchange:" + orderId;
     long nextRemGold = remGold - buyGold;
     String partialKey = "partial:" + escrowAcct + ":" + buyerId + ":" + remGold + ":" + nextRemGold;
-    long sellerCurrentDia = StockLedgerRows.readCharacterWallet(connection, sellerId)[1];
+    long sellerCurrentDia = sellerBefore[1];
     if (buyDia <= (long) Integer.MAX_VALUE - sellerCurrentDia) {
       long[] seller = StockLedgerRows.adjustCharacterWallet(connection, sellerId, 0L, buyDia);
+      if (!P12MarketAudit.verifyCashExchangeConservation(
+          sellerBefore[0], sellerBefore[1], buyerBefore[0], buyerBefore[1],
+          seller[0], seller[1], buyer[0], buyer[1], -buyGold, 0L)) {
+        throw new BusinessRejectionException("Cash exchange partial conservation check failed");
+      }
       var journal = new UnifiedGameLedgerRepository(connection, OP_CASH_EXCHANGE_BUY_GOLD, partialKey);
       journal.transfer(
           escrowAcct, UnifiedGameLedgerRepository.player(buyerId), "GOLD", 0, buyGold, nextRemGold, buyer[0]);
@@ -663,6 +740,11 @@ final class P12CashExchange {
           buyer[1],
           seller[1]);
     } else {
+      if (!P12MarketAudit.verifyCashExchangeConservation(
+          sellerBefore[0], sellerBefore[1], buyerBefore[0], buyerBefore[1],
+          sellerBefore[0], sellerBefore[1], buyer[0], buyer[1], -buyGold, buyDia)) {
+        throw new BusinessRejectionException("Cash exchange partial conservation check failed");
+      }
       settleBuySellerDiaToMailInTx(
           connection,
           orderId,
@@ -760,32 +842,126 @@ final class P12CashExchange {
     }
   }
 
+  static int expireStaleOrdersIfDue(Database db, long nowMillis) {
+    if (db == null || !tryAcquirePeriodicSweepSlot(db, nowMillis) || !hasCashExchangeTables(db)) {
+      return 0;
+    }
+    P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+    return expireStaleOrders(dao, nowMillis);
+  }
+
+  private static boolean tryAcquirePeriodicSweepSlot(Database db, long nowMillis) {
+    synchronized (LAST_PERIODIC_SWEEP_MS) {
+      Long last = LAST_PERIODIC_SWEEP_MS.get(db);
+      if (last != null && nowMillis >= last && nowMillis - last < PERIODIC_SWEEP_INTERVAL_MS) {
+        return false;
+      }
+      LAST_PERIODIC_SWEEP_MS.put(db, nowMillis);
+      return true;
+    }
+  }
+
+  private static boolean hasCashExchangeTables(Database db) {
+    try (Connection conn = db.open()) {
+      return TradeModels.tableExists(conn, "p12_cash_exchange_meta")
+          && TradeModels.tableExists(conn, "p12_cash_exchange_order");
+    } catch (SQLException failure) {
+      LOG.warn("Cash exchange periodic schema check failed: {}", failure.getMessage(), failure);
+      return false;
+    }
+  }
+
+  private static boolean isStockEscrowMode(Connection connection) throws SQLException {
+    return P12StockSaveBridge.isEnabled()
+        && TradeModels.tableExists(connection, "game_character")
+        && TradeModels.tableExists(connection, "economy_cash_escrow");
+  }
+
+  private static List<Long> queryExpiredCandidateOrderIds(Connection connection, long nowMillis)
+      throws SQLException {
+    List<Long> list = new ArrayList<>();
+    String sql =
+        isStockEscrowMode(connection)
+            ? "SELECT m.order_id FROM p12_cash_exchange_meta m"
+                + " JOIN p12_cash_exchange_order o ON o.order_id = m.order_id"
+                + " JOIN economy_cash_escrow e ON e.order_id = m.order_id"
+                + " WHERE o.status = 'LISTED' AND m.status IN ('LISTED','PARTIAL')"
+                + " AND m.expires_at > 0 AND m.expires_at <= ? AND e.gold > 0"
+                + " ORDER BY m.expires_at ASC, m.order_id ASC"
+            : "SELECT m.order_id FROM p12_cash_exchange_meta m"
+                + " JOIN p12_cash_exchange_order o ON o.order_id = m.order_id"
+                + " WHERE o.status = 'LISTED' AND m.status IN ('LISTED','PARTIAL')"
+                + " AND m.expires_at > 0 AND m.expires_at <= ?"
+                + " ORDER BY m.expires_at ASC, m.order_id ASC";
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      stmt.setLong(1, nowMillis);
+      try (ResultSet rows = stmt.executeQuery()) {
+        while (rows.next()) {
+          list.add(rows.getLong(1));
+        }
+      }
+    }
+    return list;
+  }
+
+  private static ConcurrentHashMap<Long, FailureState> failureMap(Database db) {
+    synchronized (ORDER_FAILURE_BACKOFF) {
+      return ORDER_FAILURE_BACKOFF.computeIfAbsent(db, ignored -> new ConcurrentHashMap<>());
+    }
+  }
+
+  private static boolean isInFailureCooldown(Database db, long orderId, long nowMillis) {
+    FailureState state = failureMap(db).get(orderId);
+    return state != null && nowMillis >= 0L && nowMillis < state.retryAfterMillis();
+  }
+
+  private static int recordFailureCooldown(Database db, long orderId, long nowMillis) {
+    FailureState updated =
+        failureMap(db)
+            .compute(
+                orderId,
+                (ignored, prev) -> {
+                  int nextFailures = prev == null ? 1 : prev.failures() + 1;
+                  long backoffMs =
+                      Math.min(
+                          FAILURE_BACKOFF_MAX_MS,
+                          FAILURE_BACKOFF_BASE_MS << Math.min(6, nextFailures - 1));
+                  long retryAfter =
+                      nowMillis > Long.MAX_VALUE - backoffMs
+                          ? Long.MAX_VALUE
+                          : nowMillis + backoffMs;
+                  return new FailureState(nextFailures, retryAfter);
+                });
+    return updated.failures();
+  }
+
+  private static void clearFailureCooldown(Database db, long orderId) {
+    failureMap(db).remove(orderId);
+  }
+
   static int expireStaleOrders(P12WaveStateDao stateDao, long nowMillis) {
     if (stateDao == null || stateDao.database() == null) {
       return 0;
     }
     ensureMetaSchema(stateDao);
     List<Long> candidateOrderIds =
-        stateDao.runAtomic(
-            false,
-            connection -> {
-              List<Long> list = new ArrayList<>();
-              String sql =
-                  "SELECT order_id FROM p12_cash_exchange_meta"
-                      + " WHERE status IN ('LISTED','PARTIAL') AND expires_at > 0 AND expires_at <= ?";
-              try (PreparedStatement stmt = connection.prepareStatement(sql)) {
-                stmt.setLong(1, nowMillis);
-                try (ResultSet rows = stmt.executeQuery()) {
-                  while (rows.next()) {
-                    list.add(rows.getLong(1));
-                  }
-                }
-              }
-              return list;
-            });
+        stateDao.runRead(connection -> queryExpiredCandidateOrderIds(connection, nowMillis));
+    if (candidateOrderIds.isEmpty()) {
+      return 0;
+    }
+    Database db = stateDao.database();
     int expired = 0;
+    int attempts = 0;
     for (long orderId : candidateOrderIds) {
+      if (attempts >= MAX_EXPIRE_ATTEMPTS_PER_SWEEP) {
+        break;
+      }
+      if (isInFailureCooldown(db, orderId, nowMillis)) {
+        continue;
+      }
+      attempts++;
       if (expireSingleOrderAtomic(stateDao, orderId, nowMillis)) {
+        clearFailureCooldown(db, orderId);
         expired++;
       }
     }
@@ -794,14 +970,26 @@ final class P12CashExchange {
 
   private static boolean expireSingleOrderAtomic(
       P12WaveStateDao stateDao, long orderId, long nowMillis) {
+    Database db = stateDao.database();
     try {
       return stateDao.runAtomic(
           true, connection -> executeExpireSingleOrderInTx(connection, orderId, nowMillis));
     } catch (BusinessRejectionException rejected) {
+      int failures = recordFailureCooldown(db, orderId, nowMillis);
       LOG.warn(
-          "Cash exchange order expiry rejected: orderId={}, reason={}",
+          "Cash exchange order expiry rejected: orderId={}, failures={}, reason={}",
           orderId,
+          failures,
           rejected.getMessage());
+      return false;
+    } catch (RuntimeException failure) {
+      int failures = recordFailureCooldown(db, orderId, nowMillis);
+      LOG.warn(
+          "Cash exchange order expiry failed: orderId={}, failures={}, reason={}",
+          orderId,
+          failures,
+          failure.getMessage(),
+          failure);
       return false;
     }
   }
@@ -830,6 +1018,12 @@ final class P12CashExchange {
         if (!"LISTED".equals(orderStatus) || !activeMeta || expiresAt <= 0L || expiresAt > nowMillis) {
           return false;
         }
+      }
+    }
+    if (isStockEscrowMode(connection)) {
+      long[] escrow = readEscrowRow(connection, orderId);
+      if (escrow == null || escrow[1] <= 0L) {
+        return false;
       }
     }
     String orderSql =

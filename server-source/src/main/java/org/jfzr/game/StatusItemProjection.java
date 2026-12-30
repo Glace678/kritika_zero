@@ -61,28 +61,36 @@ final class StatusItemProjection {
 
   void apply(Map<String, Double> stats, Map<String, Metadata> fields, Map<String, String> types,
       EquipmentSnapshot.Item item, int rank) {
+    apply(0L, stats, fields, types, item, rank);
+  }
+
+  void apply(long characterId, Map<String, Double> stats, Map<String, Metadata> fields,
+      Map<String, String> types, EquipmentSnapshot.Item item, int rank) {
     if (item.maxDurability() > 0.0F && item.durability() <= 0.0F) {
       return;
     }
     for (var field : item.baseStatus().entrySet()) {
       String key = field.getKey();
-      if (usable(key, field.getValue(), fields, types)) {
-        double value = db.solo().equipment(key, ZenithWeaponCurve.statRank(item, key, rank), field.getValue());
+      float raw = field.getValue();
+      if (!usable(characterId, item, "BASE", key, raw, fields, types)) {
+        continue;
+      }
+      double value = db.solo().equipment(key, ZenithWeaponCurve.statRank(item, key, rank), raw);
+      if (usable(characterId, item, "BASE", key, value, fields, types)) {
         stats.merge(key, value, Double::sum);
       }
     }
-    Double panelAttackPower = item.panelAttackPower();
-    if (panelAttackPower != null) {
-      if (Double.isFinite(panelAttackPower) && panelAttackPower >= 0.0) {
-        stats.merge("AttackPower", db.solo().equipment("AttackPower", rank, panelAttackPower), Double::sum);
-      } else if (skipped.add("panelAttackPower:" + item.definitionId())) {
-        LOG.warn("Omitting invalid panelAttackPower={} for equipment {}", panelAttackPower, item.definitionId());
-      }
-    }
+    applyPanelAttackPower(characterId, stats, fields, types, item, rank);
     for (var field : item.status().entrySet()) {
       String key = field.getKey();
-      if (usesItemStatus(item, key) && usable(key, field.getValue(), fields, types)) {
-        stats.merge(key, effectiveItemStatus(db, item, rank, key, field.getValue()), Double::sum);
+      float raw = field.getValue();
+      if (!usesItemStatus(item, key)
+          || !usable(characterId, item, "STATUS", key, raw, fields, types)) {
+        continue;
+      }
+      double effective = effectiveItemStatus(db, item, rank, key, raw);
+      if (usable(characterId, item, "STATUS", key, effective, fields, types)) {
+        stats.merge(key, effective, Double::sum);
       }
     }
   }
@@ -129,15 +137,45 @@ final class StatusItemProjection {
     return Long.MAX_VALUE;
   }
 
-  private boolean usable(String key, float value, Map<String, Metadata> fields, Map<String, String> types) {
-    var known = fields.get(key);
-    String type = known == null ? types.get(key) : known.type();
-    if (Float.isFinite(value) && PlayerStatusCalculator.numeric(type)) {
+  private void applyPanelAttackPower(long characterId, Map<String, Double> stats,
+      Map<String, Metadata> fields, Map<String, String> types,
+      EquipmentSnapshot.Item item, int rank) {
+    Double rawPanel = item.panelAttackPower();
+    if (rawPanel == null) {
+      return;
+    }
+    if (!usable(characterId, item, "PANEL", "AttackPower", rawPanel, fields, types)) {
+      return;
+    }
+    if (rawPanel < 0.0) {
+      if (skipped.add("panelAttackPower:" + item.definitionId())) {
+        LOG.warn("Omitting invalid panelAttackPower={} for equipment {}", rawPanel, item.definitionId());
+      }
+      return;
+    }
+    double scaled = db.solo().equipment("AttackPower", rank, rawPanel);
+    if (usable(characterId, item, "PANEL", "AttackPower", scaled, fields, types)) {
+      stats.merge("AttackPower", scaled, Double::sum);
+    }
+  }
+
+  private boolean usable(long characterId, EquipmentSnapshot.Item item, String kind, String key,
+      double value, Map<String, Metadata> fields, Map<String, String> types) {
+    StatusStatBounds.CheckResult check =
+        StatusStatBounds.checkItemValue(key, value, fields.get(key), types.get(key), true);
+    if (check.ok()) {
       return true;
     }
-    if (skipped.add(key)) {
-      LOG.warn("Omitting unsupported optional equipment field: {}", key);
+    if (check.disposition() == StatusStatBounds.Disposition.REJECTED_UNSUPPORTED_TYPE) {
+      if (skipped.add(key)) {
+        LOG.warn("Omitting unsupported optional equipment field: {}", key);
+      }
+      return false;
     }
+    LOG.warn(
+        "[StatusItemProjection] characterId={} instanceId={} slot={} kind={} stat={} rawValue={} min={} max={} disposition={}",
+        characterId, item.inventoryId(), item.slot(), kind, key, value, check.min(), check.max(),
+        check.disposition());
     return false;
   }
 

@@ -60,6 +60,12 @@ public final class DungeonEntry {
     return receipt.consumption();
   }
 
+  public static void clearReceipt(Session session) {
+    if (session != null) {
+      RECEIPTS.remove(session);
+    }
+  }
+
   public static StageLicenseDao.Stage authorize(
       GameContext gameContext, Session clientSession, StartStagePacket.Result inputResult) {
     return authorize(gameContext, clientSession, inputResult, null);
@@ -82,6 +88,16 @@ public final class DungeonEntry {
       Session clientSession,
       StartStagePacket.Result inputResult,
       Runnable beforeDebit,
+      Consumer<FrameInput> accepted) {
+    return authorize(gameContext, clientSession, inputResult, beforeDebit, null, accepted);
+  }
+
+  public static StageLicenseDao.Stage authorize(
+      GameContext gameContext,
+      Session clientSession,
+      StartStagePacket.Result inputResult,
+      Runnable beforeDebit,
+      StageEntryResourceTxn.BeforeCommitHook beforeCommit,
       Consumer<FrameInput> accepted) {
     CharacterDao.Character character = clientSession.characterId() > 0
         ? gameContext.characters().findById(clientSession.characterId()) : null;
@@ -128,7 +144,8 @@ public final class DungeonEntry {
     StageLicenseDao.ReturnPoint returnPoint =
         clientSession.villageEntry() ? VillageReturnSync.departure(clientSession) : null;
     Consumption consumption = consumeResources(
-        gameContext, clientSession, character, stage.id(), difficulty, originVillage, returnPoint, mazeCheck, null);
+        gameContext, clientSession, character, stage.id(), difficulty, originVillage, returnPoint, mazeCheck,
+        beforeCommit);
     if (consumption == null) {
       return reject(gameContext, clientSession, character, 15, "insufficient entry resources");
     }
@@ -404,15 +421,9 @@ public final class DungeonEntry {
   private static long serverCombatPower(
       GameContext game, Session session, CharacterDao.Character character) {
     try {
-      Map<String, Double> stats = session.actorStatusValues();
-      String classCode = game.classCodeOf(character.classId());
-      if (stats == null || stats.isEmpty()) {
-        var snapshot = game.equipment().snapshot(character.id());
-        stats = game.playerStatuses().calculate(classCode, character.level(), snapshot).values();
-      }
-      float power = new StageCombatPowerCalculator(game.database())
-          .calculateAuthoritative(classCode, character.level(), stats);
-      return Float.isFinite(power) && power >= 0.0F ? (long) power : 0L;
+      return org.jfzr.protocol.TownCombatPowerSync
+          .computeAuthoritativeCombatPower(game, session, character)
+          .orElse(0L);
     } catch (RuntimeException failure) {
       log.warn("[dungeon-entry] combat power calculation failed char={}: {}", character.id(), failure.getMessage());
       return 0L;

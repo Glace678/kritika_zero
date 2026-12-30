@@ -76,7 +76,11 @@ public final class WorldBossService {
       long guildId,
       long totalDamage,
       int memberCount,
-      double sharePercent) {}
+      double sharePercent) {
+    public GuildDamageEntry(int rank, long guildId, long totalDamage, int memberCount) {
+      this(rank, guildId, totalDamage, memberCount, 0.0);
+    }
+  }
 
   public record PageResult<T>(
       List<T> items,
@@ -88,7 +92,6 @@ public final class WorldBossService {
       items = List.copyOf(items);
     }
   }
-
   public record DamageResult(
       boolean applied,
       String reason,
@@ -697,6 +700,106 @@ public final class WorldBossService {
       return res;
     } catch (RewardInventory.Full full) {
       return new RewardClaimResult(false, false, "inventory_full", 0, 0, 0, List.of());
+    }
+  }
+
+  static boolean hasOverdueActive(Connection conn, long epochSec) throws SQLException {
+    if (!hasSchema(conn)) {
+      return false;
+    }
+    String sql = "SELECT 1 FROM wb_instances WHERE status='ACTIVE' AND window_end<=? LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, epochSec);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
+  }
+
+  static long contributorCount(Connection conn, long instanceId) throws SQLException {
+    if (!hasSchema(conn)) {
+      return 0L;
+    }
+    String sql = "SELECT count(*) FROM wb_damage_log WHERE instance_id=? AND total_damage>0";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, instanceId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getLong(1) : 0L;
+      }
+    }
+  }
+
+  static long guildCount(Connection conn, long instanceId) throws SQLException {
+    if (!hasSchema(conn)) {
+      return 0L;
+    }
+    String sql =
+        "SELECT count(DISTINCT guild_id) FROM wb_damage_log"
+            + " WHERE instance_id=? AND guild_id>0 AND total_damage>0";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, instanceId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getLong(1) : 0L;
+      }
+    }
+  }
+
+  static List<GuildDamageEntry> guildLeaderboard(Connection conn, long instanceId, int limit)
+      throws SQLException {
+    if (!hasSchema(conn) || limit <= 0) {
+      return List.of();
+    }
+    String sql =
+        "SELECT guild_id, SUM(total_damage) AS guild_dmg, COUNT(*) AS members"
+            + " FROM wb_damage_log WHERE instance_id=? AND guild_id>0 AND total_damage>0"
+            + " GROUP BY guild_id ORDER BY guild_dmg DESC, MIN(updated_at) ASC, guild_id ASC LIMIT ?";
+    List<GuildDamageEntry> out = new ArrayList<>();
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, instanceId);
+      ps.setInt(2, limit);
+      try (ResultSet rs = ps.executeQuery()) {
+        int rank = 1;
+        while (rs.next()) {
+          out.add(new GuildDamageEntry(rank++, rs.getLong(1), rs.getLong(2), rs.getInt(3)));
+        }
+      }
+    }
+    return List.copyOf(out);
+  }
+
+  static GuildDamageEntry guildRankFor(Connection conn, long instanceId, long guildId)
+      throws SQLException {
+    if (!hasSchema(conn) || guildId <= 0L) {
+      return null;
+    }
+    for (GuildDamageEntry entry : guildLeaderboard(conn, instanceId, Integer.MAX_VALUE)) {
+      if (entry.guildId() == guildId) {
+        return entry;
+      }
+    }
+    return null;
+  }
+
+  static boolean hasSupersededUnclaimedContribution(
+      Connection conn, long latestInstanceId, long characterId, Instant now) throws SQLException {
+    if (!hasSchema(conn) || characterId <= 0L || latestInstanceId <= 0L) {
+      return false;
+    }
+    String sql =
+        "SELECT 1 FROM wb_damage_log d"
+            + " JOIN wb_instances i ON i.instance_id=d.instance_id"
+            + " LEFT JOIN wb_reward_claims c"
+            + " ON c.instance_id=d.instance_id AND c.character_id=d.character_id"
+            + " WHERE d.character_id=? AND d.total_damage>0 AND d.instance_id<?"
+            + " AND c.character_id IS NULL"
+            + " AND (i.status IN ('KILLED','EXPIRED') OR i.window_end<=?) LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, characterId);
+      ps.setLong(2, latestInstanceId);
+      ps.setLong(3, now.getEpochSecond());
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
     }
   }
 }

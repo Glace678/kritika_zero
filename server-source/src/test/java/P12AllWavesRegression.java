@@ -109,6 +109,7 @@ public final class P12AllWavesRegression {
         verifyBlocklistEnforcement(directory, actor);
         verifyBidirectionalCleanupAndBlockAccept(directory);
         verifyTutorialIdentity(directory, actor);
+        verifyAggroTargetRoomState(directory, actor);
       } finally {
         P12WaveRouter.shutdownBatchEngine(directory);
       }
@@ -132,6 +133,47 @@ public final class P12AllWavesRegression {
         P12BinaryWireCodec.decodeReply(
             P12BinaryWireCodec.route(P12EventSessionService.OP_REMOVE_TUTORIAL), sink.get(0).body());
     check("TUT_COMBAT_01".equals(decTut.get("TutorialId")), "0x136A RemoveTutorial second wstring decoded");
+  }
+
+  private static void verifyAggroTargetRoomState(Database database, Session actor) {
+    byte[] identityBody = new PacketWriter().u32(0).u32(actor.playerSerial()).toByteArray();
+    actor.stageRoom().combat().noteFrame(actor, 0, 0x1DD9, identityBody);
+    check(
+        P12ProgressionMiscService.currentAggroTarget(actor.stageRoom()) == null,
+        "room aggro target starts null");
+
+    byte[] setBody =
+        new PacketWriter().bytes(RoleListBuilder.wstr("AetherTester")).u8(1).toByteArray();
+    Map<String, Object> setReply =
+        dispatchAndDecode(database, actor, P12ProgressionMiscService.OP_SET_AGGRO_TARGET, setBody);
+    check("AetherTester".equals(setReply.get("PlayerId")), "0xCD02 set reply PlayerId");
+    check(Boolean.TRUE.equals(setReply.get("IsSet")), "0xCD02 set reply IsSet=true");
+    P12ProgressionMiscService.AggroTargetState active =
+        P12ProgressionMiscService.currentAggroTarget(actor.stageRoom());
+    check(
+        active != null
+            && active.isSet()
+            && active.playerSerial() == actor.playerSerial()
+            && "AetherTester".equals(active.playerName())
+            && active.updatedAtMs() > 0L,
+        "0xCD02 persists room-scoped aggro target state");
+
+    byte[] clearBody =
+        new PacketWriter().bytes(RoleListBuilder.wstr("AetherTester")).u8(0).toByteArray();
+    Map<String, Object> clearReply =
+        dispatchAndDecode(
+            database, actor, P12ProgressionMiscService.OP_SET_AGGRO_TARGET, clearBody);
+    check("AetherTester".equals(clearReply.get("PlayerId")), "0xCD02 clear reply PlayerId");
+    check(Boolean.FALSE.equals(clearReply.get("IsSet")), "0xCD02 clear reply IsSet=false");
+    P12ProgressionMiscService.AggroTargetState cleared =
+        P12ProgressionMiscService.currentAggroTarget(actor.stageRoom());
+    check(
+        cleared != null
+            && !cleared.isSet()
+            && cleared.playerSerial() == actor.playerSerial()
+            && "AetherTester".equals(cleared.playerName())
+            && cleared.updatedAtMs() >= active.updatedAtMs(),
+        "0xCD02 updates room-scoped aggro target state to cleared");
   }
 
   private static void verifyFriendIdentities(Database database, Session clientSession) {
@@ -1001,7 +1043,9 @@ public final class P12AllWavesRegression {
           verifySelectModeReplyWire(routeSchema, replyPacket.body());
         } else {
           Map<String, Object> decoded =
-              P12BinaryWireCodec.decodeReply(routeSchema, replyPacket.body());
+              org.jfzr.pvp.PvpMatchService.supports(routeSchema.c2sOpcode())
+                  ? org.jfzr.pvp.PvpMatchService.decodeRoomReply(routeSchema, replyPacket.body())
+                  : P12BinaryWireCodec.decodeReply(routeSchema, replyPacket.body());
           check(decoded != null, "round-trip decode succeeded for " + routeSchema.s2cMessage());
         }
       } else {
@@ -1496,7 +1540,9 @@ public final class P12AllWavesRegression {
         new Packet(
             P12CombatStageService.OP_CHANGE_VILLAGE_DPS, new PacketWriter().u64(88888L).toByteArray()),
         sink::add);
-    check(P12CombatStageService.peakVillageDps(characterId) == 88888L, "Wave 1 VillageDPS tracked");
+    check(
+        P12CombatStageService.peakVillageDps(characterId) == 0L,
+        "Wave 1 VillageDPS ignores spoofed client value when authoritative status unavailable");
 
     P12WaveRouter.dispatch(
         database,
@@ -1680,8 +1726,11 @@ public final class P12AllWavesRegression {
       Database database, Session clientSession, int c2sOp, byte[] body, String expectedResult) {
     List<Packet> sink = new ArrayList<>();
     P12WaveRouter.dispatch(database, clientSession, new Packet(c2sOp, body), sink::add);
+    P12BinaryWireCodec.RouteSchema route = P12BinaryWireCodec.route(c2sOp);
     Map<String, Object> decoded =
-        P12BinaryWireCodec.decodeReply(P12BinaryWireCodec.route(c2sOp), sink.get(0).body());
+        org.jfzr.pvp.PvpMatchService.supports(c2sOp)
+            ? org.jfzr.pvp.PvpMatchService.decodeRoomReply(route, sink.get(0).body())
+            : P12BinaryWireCodec.decodeReply(route, sink.get(0).body());
     check(expectedResult.equals(decoded.get("Result")), "enum Result=" + expectedResult + " op=" + c2sOp);
   }
 
@@ -1693,7 +1742,7 @@ public final class P12AllWavesRegression {
         new Packet(P12SocialService.OP_PVP_CREATE_ROOM, RoleListBuilder.wstr("RealArena")),
         sink::add);
     Map<String, Object> created =
-        P12BinaryWireCodec.decodeReply(
+        org.jfzr.pvp.PvpMatchService.decodeRoomReply(
             P12BinaryWireCodec.route(P12SocialService.OP_PVP_CREATE_ROOM), sink.get(0).body());
     check("SUCCESS".equals(created.get("Result")), "PvP room created");
     check("RealArena".equals(created.get("RoomName")), "PvP room name wstr decoded");

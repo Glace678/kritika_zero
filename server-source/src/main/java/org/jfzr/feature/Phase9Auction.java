@@ -8,11 +8,13 @@ package org.jfzr.feature;
 import static org.jfzr.feature.Phase9Endgame.*;
 import static org.jfzr.feature.AuctionListingStore.*;
 import java.sql.*;
+import java.time.Instant;
 import java.util.*;
 import org.jfzr.data.Database;
 import org.jfzr.economy.MailService;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.economy.TradeModels.EscrowedItemSpec;
+import org.jfzr.economy.zenith.AuctionEscrow;
 import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -28,6 +30,7 @@ public final class Phase9Auction {
   private static final int DEFAULT_FEE_BPS = 500;
   private static final int MAX_FEE_BPS = 5000;
   static final int MAX_ACTIVE_LISTINGS = 32;
+  private static final int MATERIAL_EXPIRY_BATCH_LIMIT = 100;
   private static final String AUCTION_SENDER = "拍卖行";
 
   public record Listing(
@@ -152,14 +155,23 @@ public final class Phase9Auction {
   }
 
   static long countActiveListingsAcrossTables(Connection conn, long sellerId) throws SQLException {
+    return countActiveListingsAcrossTables(conn, sellerId, Instant.now().getEpochSecond());
+  }
+
+  static long countActiveListingsAcrossTables(Connection conn, long sellerId, long nowSec)
+      throws SQLException {
     long active = 0L;
     if (TradeModels.tableExists(conn, "auction_listings")) {
       active += one(
-          conn, "SELECT count(*) FROM auction_listings WHERE seller_id=? AND status='ACTIVE'", sellerId);
+          conn,
+          "SELECT count(*) FROM auction_listings WHERE seller_id=? AND status='ACTIVE' AND expires_at>?",
+          sellerId, nowSec);
     }
     if (TradeModels.tableExists(conn, "p9_trades")) {
       active += one(
-          conn, "SELECT count(*) FROM p9_trades WHERE owner=? AND qty>0", sellerId);
+          conn,
+          "SELECT count(*) FROM p9_trades WHERE owner=? AND qty>0 AND expires>?",
+          sellerId, nowSec);
     }
     return active;
   }
@@ -171,7 +183,7 @@ public final class Phase9Auction {
     if (buyoutPrice > Integer.MAX_VALUE || startBid > Integer.MAX_VALUE) {
       throw new IllegalArgumentException("Auction price exceeds the supported wallet amount");
     }
-    require(countActiveListingsAcrossTables(conn, sellerId) < MAX_ACTIVE_LISTINGS);
+    require(countActiveListingsAcrossTables(conn, sellerId, nowSec) < MAX_ACTIVE_LISTINGS);
     EscrowedItemSpec spec =
         TradeModels.extractItemForEscrow(conn, sellerId, tab, slotIndex, count, 0L);
     var meta = readItemMarketMeta(conn, spec.itemRowId(), spec.itemId());
@@ -216,8 +228,16 @@ public final class Phase9Auction {
     if (bidderId <= 0L || listingId <= 0L || bidAmount <= 0L || bidAmount > Integer.MAX_VALUE) {
       throw new IllegalArgumentException("Invalid auction bid");
     }
-    return TradeModels.runImmediate(
-        db, conn -> executeBid(conn, bidderId, listingId, bidAmount, nowSec));
+    try {
+      return TradeModels.runImmediate(
+          db, conn -> executeBid(conn, bidderId, listingId, bidAmount, nowSec));
+    } catch (P12MarketAudit.SameAccountTradeException blocked) {
+      P12MarketAudit.recordAuditEvent(
+          db, "SAME_ACCOUNT_BLOCK", blocked.channel(), blocked.refId(),
+          blocked.sellerId(), blocked.buyerId(), "", 0L, 0L, 0.0, true,
+          "same-account auction bid blocked");
+      throw blocked;
+    }
   }
 
   private static Listing executeBid(
@@ -225,7 +245,12 @@ public final class Phase9Auction {
       throws SQLException {
     ensureSchema(conn);
     Listing listing = loadListing(conn, listingId);
-    require("ACTIVE".equals(listing.status()) && nowSec < listing.expiresAt() && bidderId != listing.sellerId());
+    require("ACTIVE".equals(listing.status()) && nowSec < listing.expiresAt());
+    if (AuctionListingStore.isSameAccount(conn, listing.sellerId(), bidderId)) {
+      P12MarketAudit.logSameAccountBlocked(conn, "AUCTION_BID", listing.sellerId(), bidderId, listingId);
+      throw new P12MarketAudit.SameAccountTradeException(
+          "AUCTION_BID", listingId, listing.sellerId(), bidderId);
+    }
     require(listing.buyoutPrice() == 0L || bidAmount < listing.buyoutPrice());
     long minBid = listing.currentBid() > 0L
         ? Math.addExact(listing.currentBid(), 1L)
@@ -285,8 +310,25 @@ public final class Phase9Auction {
     if (buyerId <= 0L || listingId <= 0L) {
       throw new IllegalArgumentException("Invalid auction buyout");
     }
-    return TradeModels.runImmediate(
-        db, conn -> executeBuyout(conn, buyerId, listingId, nowSec));
+    try {
+      Settlement settlement = TradeModels.runImmediate(
+          db, conn -> executeBuyout(conn, buyerId, listingId, nowSec));
+      P12MarketAudit.clearArbitrageCache(db);
+      return settlement;
+    } catch (P12MarketAudit.SameAccountTradeException blocked) {
+      P12MarketAudit.recordAuditEvent(
+          db, "SAME_ACCOUNT_BLOCK", blocked.channel(), blocked.refId(),
+          blocked.sellerId(), blocked.buyerId(), "", 0L, 0L, 0.0, true,
+          "same-account auction buyout blocked");
+      throw blocked;
+    } catch (P12MarketAudit.AbnormalPriceBlockedException blocked) {
+      P12MarketAudit.recordAuditEvent(
+          db, "ABNORMAL_PRICE", blocked.channel(), blocked.refId(),
+          blocked.sellerId(), blocked.buyerId(), blocked.itemId(),
+          blocked.unitPrice(), blocked.referencePrice(), blocked.deviationRatio(), true,
+          "hard-blocked by price deviation threshold");
+      throw blocked;
+    }
   }
 
   static Settlement executeBuyout(
@@ -294,8 +336,16 @@ public final class Phase9Auction {
     ensureSchema(conn);
     Listing listing = loadListing(conn, listingId);
     require("ACTIVE".equals(listing.status()) && nowSec < listing.expiresAt()
-        && buyerId != listing.sellerId() && listing.buyoutPrice() > 0L
+        && listing.buyoutPrice() > 0L
         && listing.buyoutPrice() <= Integer.MAX_VALUE);
+    if (AuctionListingStore.isSameAccount(conn, listing.sellerId(), buyerId)) {
+      P12MarketAudit.logSameAccountBlocked(conn, "AUCTION_BUYOUT", listing.sellerId(), buyerId, listingId);
+      throw new P12MarketAudit.SameAccountTradeException(
+          "AUCTION_BUYOUT", listingId, listing.sellerId(), buyerId);
+    }
+    P12MarketAudit.auditAuctionDealPrice(
+        conn, "AUCTION_BUYOUT", listingId, listing.sellerId(), buyerId,
+        listing.itemId(), listing.buyoutPrice(), listing.stackCount(), nowSec, true);
     require(exec(conn,
         "UPDATE auction_listings SET status='SOLD' WHERE listing_id=? AND status='ACTIVE'",
         listingId) == 1);
@@ -388,6 +438,11 @@ public final class Phase9Auction {
         page = expiredAfter(readConn, nowSec, cursor);
       }
       if (page.isEmpty()) {
+        returned += AuctionEscrow.expireListings(db, nowSec, MATERIAL_EXPIRY_BATCH_LIMIT);
+        sweepExpiredCashExchangeSafely(db, nowSec);
+        if (won > 0) {
+          P12MarketAudit.clearArbitrageCache(db);
+        }
         return new ExpiryReport(returned, won, fees);
       }
       for (Expiring candidate : page) {
@@ -397,6 +452,21 @@ public final class Phase9Auction {
         won += outcome.won();
         fees += outcome.fee();
       }
+    }
+  }
+
+  private static void sweepExpiredCashExchangeSafely(Database db, long nowSec) {
+    long nowMillis =
+        nowSec > 0L && nowSec <= Long.MAX_VALUE / 1_000L
+            ? nowSec * 1_000L
+            : System.currentTimeMillis();
+    try {
+      int expired = P12CashExchange.expireStaleOrdersIfDue(db, nowMillis);
+      if (expired > 0) {
+        log.info("Settled {} expired cash exchange orders during auction expiry tick", expired);
+      }
+    } catch (RuntimeException failure) {
+      log.warn("Cash exchange periodic expiry sweep failed: {}", failure.getMessage(), failure);
     }
   }
 
@@ -524,6 +594,10 @@ public final class Phase9Auction {
     exec(conn,
         "INSERT INTO auction_fee_ledger(listing_id,gross_price,fee_amount,net_proceeds,settled_at) VALUES(?,?,?,?,?)",
         listing.listingId(), listing.currentBid(), fee, net, nowSec);
+    P12MarketAudit.auditAuctionDealPrice(
+        conn, "AUCTION_BID_WIN", listing.listingId(), listing.sellerId(),
+        listing.currentBidderId(), spec.itemId(), listing.currentBid(), spec.stackCount(),
+        nowSec, false);
     return new SingleOutcome(0, 1, fee);
   }
 

@@ -168,6 +168,7 @@ public final class P12WaveRouter {
       P12StockSyncSender.PostCommitSync postSync) {
     boolean handled =
         dispatchInternal(
+            context,
             context.database(),
             batchEngine,
             clientSession,
@@ -189,10 +190,12 @@ public final class P12WaveRouter {
       Session clientSession,
       Packet packet,
       Consumer<Packet> replySink) {
-    return dispatchInternal(database, explicitBatchEngine, clientSession, packet, replySink, null);
+    return dispatchInternal(
+        null, database, explicitBatchEngine, clientSession, packet, replySink, null);
   }
 
   private static boolean dispatchInternal(
+      GameContext context,
       Database database,
       SqliteWriteBatchEngine explicitBatchEngine,
       Session clientSession,
@@ -218,7 +221,7 @@ public final class P12WaveRouter {
         resolveStateDao(database, explicitBatchEngine, clientSession.channel());
     int characterId = Math.max(0, clientSession.characterId());
     Map<String, Object> overrides =
-        P12WaveHandlers.applyBusinessLogic(stateDao, clientSession, routeSchema, packet);
+        P12WaveHandlers.applyBusinessLogic(context, stateDao, clientSession, routeSchema, packet);
     if (postSync != null) {
       postSync.collect(overrides);
     }
@@ -250,7 +253,23 @@ public final class P12WaveRouter {
             });
       }
     }
+    emitPushPackets(clientSession, overrides, replySink);
     return true;
+  }
+
+  private static void emitPushPackets(
+      Session clientSession, Map<String, Object> overrides, Consumer<Packet> replySink) {
+    if (replySink == null || clientSession.channel() == null) {
+      return;
+    }
+    Object raw = overrides.get(org.jfzr.world.zenithboss.WorldBossQueries.PUSH_PACKETS_KEY);
+    if (raw instanceof List<?> packets) {
+      for (Object item : packets) {
+        if (item instanceof Packet pushPacket) {
+          replySink.accept(pushPacket);
+        }
+      }
+    }
   }
 
   private static P12WaveStateDao resolveStateDao(

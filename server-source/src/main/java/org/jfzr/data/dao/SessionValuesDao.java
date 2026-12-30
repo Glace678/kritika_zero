@@ -6,23 +6,53 @@
 
 package org.jfzr.data.dao;
 
+import java.security.GeneralSecurityException;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Statement;
+import java.sql.Types;
 import java.time.DayOfWeek;
+import java.time.Instant;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.time.LocalTime;
+import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
+import java.time.temporal.ChronoUnit;
+import java.util.Base64;
 import java.util.EnumSet;
+import java.util.HashSet;
 import java.util.Locale;
 import java.util.Optional;
+import java.util.Set;
+import javax.crypto.SecretKeyFactory;
+import javax.crypto.spec.PBEKeySpec;
 import org.jfzr.data.Database;
 import org.jfzr.feature.DailyGrants;
 import org.jfzr.feature.WriteTxn;
+import org.jfzr.protocol.LoginProtocolCodec;
 
 public final class SessionValuesDao {
+  public static final int SECOND_PASSWORD_STATE_CONFIGURED = 0;
+  public static final int SECOND_PASSWORD_STATE_NOT_CONFIGURED = 3;
+  public static final int SECOND_PASSWORD_MAX_FAILURES = 5;
+  public static final long DEFAULT_SECOND_PASSWORD_LOCKOUT_MS = 30L * 60_000L;
+  public static final long DEFAULT_SECOND_PASSWORD_RESET_COOLDOWN_MS = 72L * 3600_000L;
+  public static final String PROP_SECOND_PASSWORD_LOCKOUT_MS = "jfzr.secondPassword.lockoutMs";
+  public static final String PROP_SECOND_PASSWORD_RESET_COOLDOWN_MS =
+      "jfzr.secondPassword.resetCooldownMs";
+
+  private static final String PBKDF2_ALGORITHM = "PBKDF2WithHmacSHA256";
+  private static final String HASH_PREFIX = "pbkdf2_sha256";
+  private static final int PBKDF2_ITERATIONS = 65_536;
+  private static final int PBKDF2_SALT_BYTES = 16;
+  private static final int PBKDF2_KEY_BITS = 256;
+  private static final SecureRandom SECURE_RANDOM = new SecureRandom();
   private static final DateTimeFormatter CLOCK_SEC = DateTimeFormatter.ofPattern("H:mm:ss");
   private static final DateTimeFormatter CLOCK_MIN = DateTimeFormatter.ofPattern("H:mm");
   private final Database db;
@@ -166,14 +196,21 @@ public final class SessionValuesDao {
   public int secondPasswordState(long secondPasswordStateId) {
     try {
       int number;
-      try (Connection connection = this.db.open();
-          PreparedStatement findAccountSecondaryPasswordState =
-              connection.prepareStatement(
-                  "SELECT is_configured FROM account_secondary_password_state WHERE account_id=?"); ) {
-        findAccountSecondaryPasswordState.setLong(1, secondPasswordStateId);
+      try (Connection connection = this.db.open()) {
+        if (!tableExists(connection, "account_secondary_password_state")) {
+          return SECOND_PASSWORD_STATE_NOT_CONFIGURED;
+        }
+        try (PreparedStatement findAccountSecondaryPasswordState =
+            connection.prepareStatement(
+                "SELECT is_configured FROM account_secondary_password_state WHERE account_id=?")) {
+          findAccountSecondaryPasswordState.setLong(1, secondPasswordStateId);
 
-        try (ResultSet rows = findAccountSecondaryPasswordState.executeQuery()) {
-          number = rows.next() && rows.getInt(1) != 0 ? 0 : 3;
+          try (ResultSet rows = findAccountSecondaryPasswordState.executeQuery()) {
+            number =
+                rows.next() && rows.getInt(1) != 0
+                    ? SECOND_PASSWORD_STATE_CONFIGURED
+                    : SECOND_PASSWORD_STATE_NOT_CONFIGURED;
+          }
         }
       }
 
@@ -183,14 +220,608 @@ public final class SessionValuesDao {
     }
   }
 
+  public boolean isAnonymity(long accountId) {
+    return WaveCharacterState.isAnonymity(this.db, accountId);
+  }
+
+  public static boolean updateAnonymity(Database db, long accountId, boolean anonymous) {
+    return WaveCharacterState.updateAnonymity(db, accountId, anonymous);
+  }
+
   public static void ensureSecurityOption(Connection connection, long ensureSecurityOptionId)
       throws SQLException {
-    try (PreparedStatement updateAccountProtocolOption =
+    boolean configured = false;
+    if (tableExists(connection, "account_secondary_password_state")) {
+      try (PreparedStatement query =
+          connection.prepareStatement(
+              "SELECT is_configured FROM account_secondary_password_state WHERE account_id=?")) {
+        query.setLong(1, ensureSecurityOptionId);
+        try (ResultSet rows = query.executeQuery()) {
+          configured = rows.next() && rows.getInt(1) != 0;
+        }
+      }
+    }
+    syncSecurityOption(connection, ensureSecurityOptionId, configured);
+  }
+
+  public record SecondPasswordOutcome(
+      boolean success,
+      int result,
+      int retryCount,
+      int authState,
+      int oldState,
+      long resetDateTimeMicros) {}
+
+  private record SecondPasswordRow(
+      boolean isConfigured,
+      String passwordHash,
+      int failCount,
+      long lockedUntilMs,
+      long resetRequestedAtMs,
+      long resetEffectiveAtMs) {}
+
+  public SecondPasswordOutcome createSecondPassword(long accountId, String rawPassword) {
+    return runSecondPasswordTxn(
+        connection -> createSecondPassword(connection, accountId, rawPassword, System.currentTimeMillis()));
+  }
+
+  public SecondPasswordOutcome authenticateSecondPassword(
+      long accountId, String rawPassword, long nowMs) {
+    return runSecondPasswordTxn(
+        connection -> authenticateSecondPassword(connection, accountId, rawPassword, nowMs));
+  }
+
+  public SecondPasswordOutcome changeSecondPassword(
+      long accountId, String oldPassword, String newPassword, long nowMs) {
+    return runSecondPasswordTxn(
+        connection -> changeSecondPassword(connection, accountId, oldPassword, newPassword, nowMs));
+  }
+
+  public SecondPasswordOutcome deleteSecondPassword(
+      long accountId, String rawPassword, long nowMs) {
+    return runSecondPasswordTxn(
+        connection -> deleteSecondPassword(connection, accountId, rawPassword, nowMs));
+  }
+
+  public SecondPasswordOutcome requestResetSecondPassword(long accountId, long nowMs) {
+    return runSecondPasswordTxn(
+        connection -> requestResetSecondPassword(connection, accountId, nowMs));
+  }
+
+  public SecondPasswordOutcome deleteSecondPasswordByReset(long accountId, long nowMs) {
+    return runSecondPasswordTxn(
+        connection -> deleteSecondPasswordByReset(connection, accountId, nowMs));
+  }
+
+  @FunctionalInterface
+  private interface SecondPasswordTxnWork {
+    SecondPasswordOutcome execute(Connection connection) throws SQLException;
+  }
+
+  private SecondPasswordOutcome runSecondPasswordTxn(SecondPasswordTxnWork work) {
+    try (Connection connection = this.db.open()) {
+      ensureSecondPasswordSchema(connection);
+      try (WriteTxn write = WriteTxn.withFiveSecondWait(connection)) {
+        SecondPasswordOutcome outcome = work.execute(connection);
+        write.commit();
+        return outcome;
+      }
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Account secondary-password update failed", failure);
+    }
+  }
+
+  public static void ensureSecondPasswordSchema(Connection connection) throws SQLException {
+    try (Statement statement = connection.createStatement()) {
+      statement.execute(
+          "CREATE TABLE IF NOT EXISTS account_secondary_password_state("
+              + "account_id INTEGER PRIMARY KEY,"
+              + "is_configured INTEGER NOT NULL DEFAULT 0 CHECK(is_configured IN(0,1)),"
+              + "password_hash TEXT NOT NULL DEFAULT '',"
+              + "fail_count INTEGER NOT NULL DEFAULT 0,"
+              + "locked_until_ms INTEGER NOT NULL DEFAULT 0,"
+              + "reset_requested_at_ms INTEGER NOT NULL DEFAULT 0,"
+              + "reset_effective_at_ms INTEGER NOT NULL DEFAULT 0,"
+              + "updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)");
+    }
+    Set<String> cols = tableColumns(connection, "account_secondary_password_state");
+    ensureColumn(connection, cols, "password_hash", "TEXT NOT NULL DEFAULT ''");
+    ensureColumn(connection, cols, "fail_count", "INTEGER NOT NULL DEFAULT 0");
+    ensureColumn(connection, cols, "locked_until_ms", "INTEGER NOT NULL DEFAULT 0");
+    ensureColumn(connection, cols, "reset_requested_at_ms", "INTEGER NOT NULL DEFAULT 0");
+    ensureColumn(connection, cols, "reset_effective_at_ms", "INTEGER NOT NULL DEFAULT 0");
+    ensureColumn(connection, cols, "updated_at", "TEXT NOT NULL DEFAULT ''");
+  }
+
+  public static SecondPasswordOutcome createSecondPassword(
+      Connection connection, long accountId, String rawPassword, long nowMs) throws SQLException {
+    if (accountId <= 0L || rawPassword == null || rawPassword.isEmpty()) {
+      return new SecondPasswordOutcome(
+          false, 1, 0, 0, SECOND_PASSWORD_STATE_NOT_CONFIGURED, 0L);
+    }
+    ensureSecondPasswordSchema(connection);
+    SecondPasswordRow existing = loadSecondPasswordRow(connection, accountId);
+    if (existing != null && existing.isConfigured() && !existing.passwordHash().isEmpty()) {
+      return new SecondPasswordOutcome(
+          false,
+          1,
+          existing.failCount(),
+          0,
+          SECOND_PASSWORD_STATE_CONFIGURED,
+          toAppleMicros(existing.resetEffectiveAtMs()));
+    }
+    String hashed = hashSecondPassword(rawPassword);
+    try (PreparedStatement upsert =
         connection.prepareStatement(
-            "UPDATE account_protocol_option SET json_value=json_insert(json_value,'$.OP[#]',json_object('Name','SecondPassword_NotUse','Value','true')),updated_at=CURRENT_TIMESTAMP WHERE account_id=? AND NOT EXISTS(SELECT 1 FROM account_secondary_password_state s WHERE s.account_id=? AND s.is_configured=1) AND NOT EXISTS(SELECT 1 FROM json_each(account_protocol_option.json_value,'$.OP') WHERE json_extract(value,'$.Name')='SecondPassword_NotUse')")) {
-      updateAccountProtocolOption.setLong(1, ensureSecurityOptionId);
-      updateAccountProtocolOption.setLong(2, ensureSecurityOptionId);
-      updateAccountProtocolOption.executeUpdate();
+            "INSERT INTO account_secondary_password_state("
+                + "account_id,is_configured,password_hash,fail_count,locked_until_ms,"
+                + "reset_requested_at_ms,reset_effective_at_ms,updated_at) "
+                + "VALUES(?,1,?,0,0,0,0,CURRENT_TIMESTAMP) "
+                + "ON CONFLICT(account_id) DO UPDATE SET "
+                + "is_configured=1,password_hash=excluded.password_hash,"
+                + "fail_count=0,locked_until_ms=0,reset_requested_at_ms=0,"
+                + "reset_effective_at_ms=0,updated_at=CURRENT_TIMESTAMP")) {
+      upsert.setLong(1, accountId);
+      upsert.setString(2, hashed);
+      upsert.executeUpdate();
+    }
+    syncSecurityOption(connection, accountId, true);
+    syncLoginProfileResetTime(connection, accountId, null);
+    return new SecondPasswordOutcome(true, 0, 0, 0, SECOND_PASSWORD_STATE_NOT_CONFIGURED, 0L);
+  }
+
+  public static SecondPasswordOutcome authenticateSecondPassword(
+      Connection connection, long accountId, String rawPassword, long nowMs) throws SQLException {
+    if (accountId <= 0L) {
+      return new SecondPasswordOutcome(
+          false, 1, 0, 0, SECOND_PASSWORD_STATE_NOT_CONFIGURED, 0L);
+    }
+    ensureSecondPasswordSchema(connection);
+    SecondPasswordRow row = loadSecondPasswordRow(connection, accountId);
+    if (row == null || !row.isConfigured() || row.passwordHash().isEmpty()) {
+      return new SecondPasswordOutcome(
+          false, 1, 0, 0, SECOND_PASSWORD_STATE_NOT_CONFIGURED, 0L);
+    }
+    long resetMicros = toAppleMicros(row.resetEffectiveAtMs());
+    if (row.lockedUntilMs() > nowMs) {
+      return new SecondPasswordOutcome(
+          false, 1, row.failCount(), 0, SECOND_PASSWORD_STATE_CONFIGURED, resetMicros);
+    }
+    int baseFailCount =
+        (row.lockedUntilMs() > 0L && row.lockedUntilMs() <= nowMs) ? 0 : row.failCount();
+    if (verifySecondPasswordHash(rawPassword, row.passwordHash())) {
+      updateFailState(connection, accountId, 0, 0L);
+      return new SecondPasswordOutcome(
+          true, 0, 0, 1, SECOND_PASSWORD_STATE_CONFIGURED, resetMicros);
+    }
+    int nextFail = baseFailCount + 1;
+    long nextLock = nextFail >= SECOND_PASSWORD_MAX_FAILURES ? nowMs + lockoutMillis() : 0L;
+    updateFailState(connection, accountId, nextFail, nextLock);
+    return new SecondPasswordOutcome(
+        false, 1, nextFail, 0, SECOND_PASSWORD_STATE_CONFIGURED, resetMicros);
+  }
+
+  public static SecondPasswordOutcome changeSecondPassword(
+      Connection connection,
+      long accountId,
+      String oldPassword,
+      String newPassword,
+      long nowMs)
+      throws SQLException {
+    if (accountId <= 0L) {
+      return new SecondPasswordOutcome(
+          false, 1, 0, 0, SECOND_PASSWORD_STATE_NOT_CONFIGURED, 0L);
+    }
+    ensureSecondPasswordSchema(connection);
+    SecondPasswordRow row = loadSecondPasswordRow(connection, accountId);
+    if (row == null || !row.isConfigured() || row.passwordHash().isEmpty()) {
+      return new SecondPasswordOutcome(
+          false, 1, 0, 0, SECOND_PASSWORD_STATE_NOT_CONFIGURED, 0L);
+    }
+    long resetMicros = toAppleMicros(row.resetEffectiveAtMs());
+    if (row.lockedUntilMs() > nowMs) {
+      return new SecondPasswordOutcome(
+          false, 1, row.failCount(), 0, SECOND_PASSWORD_STATE_CONFIGURED, resetMicros);
+    }
+    int baseFailCount =
+        (row.lockedUntilMs() > 0L && row.lockedUntilMs() <= nowMs) ? 0 : row.failCount();
+    if (newPassword == null || newPassword.isEmpty()) {
+      return new SecondPasswordOutcome(
+          false, 1, baseFailCount, 0, SECOND_PASSWORD_STATE_CONFIGURED, resetMicros);
+    }
+    if (!verifySecondPasswordHash(oldPassword, row.passwordHash())) {
+      int nextFail = baseFailCount + 1;
+      long nextLock = nextFail >= SECOND_PASSWORD_MAX_FAILURES ? nowMs + lockoutMillis() : 0L;
+      updateFailState(connection, accountId, nextFail, nextLock);
+      return new SecondPasswordOutcome(
+          false, 1, nextFail, 0, SECOND_PASSWORD_STATE_CONFIGURED, resetMicros);
+    }
+    String newHash = hashSecondPassword(newPassword);
+    try (PreparedStatement update =
+        connection.prepareStatement(
+            "UPDATE account_secondary_password_state "
+                + "SET password_hash=?,fail_count=0,locked_until_ms=0,"
+                + "reset_requested_at_ms=0,reset_effective_at_ms=0,updated_at=CURRENT_TIMESTAMP "
+                + "WHERE account_id=?")) {
+      update.setString(1, newHash);
+      update.setLong(2, accountId);
+      update.executeUpdate();
+    }
+    syncLoginProfileResetTime(connection, accountId, null);
+    return new SecondPasswordOutcome(true, 0, 0, 0, SECOND_PASSWORD_STATE_CONFIGURED, 0L);
+  }
+
+  public static SecondPasswordOutcome deleteSecondPassword(
+      Connection connection, long accountId, String rawPassword, long nowMs) throws SQLException {
+    if (accountId <= 0L) {
+      return new SecondPasswordOutcome(
+          false, 1, 0, 0, SECOND_PASSWORD_STATE_NOT_CONFIGURED, 0L);
+    }
+    ensureSecondPasswordSchema(connection);
+    SecondPasswordRow row = loadSecondPasswordRow(connection, accountId);
+    if (row == null || !row.isConfigured() || row.passwordHash().isEmpty()) {
+      return new SecondPasswordOutcome(
+          false, 1, 0, 0, SECOND_PASSWORD_STATE_NOT_CONFIGURED, 0L);
+    }
+    long resetMicros = toAppleMicros(row.resetEffectiveAtMs());
+    if (row.lockedUntilMs() > nowMs) {
+      return new SecondPasswordOutcome(
+          false, 1, row.failCount(), 0, SECOND_PASSWORD_STATE_CONFIGURED, resetMicros);
+    }
+    int baseFailCount =
+        (row.lockedUntilMs() > 0L && row.lockedUntilMs() <= nowMs) ? 0 : row.failCount();
+    if (!verifySecondPasswordHash(rawPassword, row.passwordHash())) {
+      int nextFail = baseFailCount + 1;
+      long nextLock = nextFail >= SECOND_PASSWORD_MAX_FAILURES ? nowMs + lockoutMillis() : 0L;
+      updateFailState(connection, accountId, nextFail, nextLock);
+      return new SecondPasswordOutcome(
+          false, 1, nextFail, 0, SECOND_PASSWORD_STATE_CONFIGURED, resetMicros);
+    }
+    clearSecondPasswordState(connection, accountId);
+    return new SecondPasswordOutcome(true, 0, 0, 0, SECOND_PASSWORD_STATE_CONFIGURED, 0L);
+  }
+
+  public static SecondPasswordOutcome requestResetSecondPassword(
+      Connection connection, long accountId, long nowMs) throws SQLException {
+    if (accountId <= 0L) {
+      return new SecondPasswordOutcome(
+          false, 1, 0, 0, SECOND_PASSWORD_STATE_NOT_CONFIGURED, 0L);
+    }
+    ensureSecondPasswordSchema(connection);
+    SecondPasswordRow row = loadSecondPasswordRow(connection, accountId);
+    if (row == null || !row.isConfigured() || row.passwordHash().isEmpty()) {
+      return new SecondPasswordOutcome(
+          false, 1, 0, 0, SECOND_PASSWORD_STATE_NOT_CONFIGURED, 0L);
+    }
+    if (row.resetEffectiveAtMs() > 0L) {
+      return new SecondPasswordOutcome(
+          false,
+          1,
+          row.failCount(),
+          0,
+          SECOND_PASSWORD_STATE_CONFIGURED,
+          toAppleMicros(row.resetEffectiveAtMs()));
+    }
+    long cooldownMs = resetCooldownMillis();
+    LocalDateTime effectiveUtc =
+        LocalDateTime.ofInstant(Instant.ofEpochMilli(nowMs + cooldownMs), ZoneOffset.UTC);
+    if (cooldownMs > 0L && effectiveUtc.getNano() > 0) {
+      effectiveUtc = effectiveUtc.truncatedTo(ChronoUnit.SECONDS).plusSeconds(1);
+    } else {
+      effectiveUtc = effectiveUtc.truncatedTo(ChronoUnit.SECONDS);
+    }
+    long effectiveMs = effectiveUtc.toInstant(ZoneOffset.UTC).toEpochMilli();
+    String resetIso = effectiveUtc.format(DateTimeFormatter.ISO_LOCAL_DATE_TIME);
+    long resetMicros = LoginProtocolCodec.appleMicroseconds(effectiveUtc);
+    try (PreparedStatement update =
+        connection.prepareStatement(
+            "UPDATE account_secondary_password_state "
+                + "SET reset_requested_at_ms=?,reset_effective_at_ms=?,updated_at=CURRENT_TIMESTAMP "
+                + "WHERE account_id=?")) {
+      update.setLong(1, nowMs);
+      update.setLong(2, effectiveMs);
+      update.setLong(3, accountId);
+      update.executeUpdate();
+    }
+    syncLoginProfileResetTime(connection, accountId, resetIso);
+    return new SecondPasswordOutcome(
+        true, 0, row.failCount(), 0, SECOND_PASSWORD_STATE_CONFIGURED, resetMicros);
+  }
+
+  public static SecondPasswordOutcome deleteSecondPasswordByReset(
+      Connection connection, long accountId, long nowMs) throws SQLException {
+    if (accountId <= 0L) {
+      return new SecondPasswordOutcome(
+          false, 1, 0, 0, SECOND_PASSWORD_STATE_NOT_CONFIGURED, 0L);
+    }
+    ensureSecondPasswordSchema(connection);
+    SecondPasswordRow row = loadSecondPasswordRow(connection, accountId);
+    if (row == null || !row.isConfigured() || row.passwordHash().isEmpty()) {
+      return new SecondPasswordOutcome(
+          false, 1, 0, 0, SECOND_PASSWORD_STATE_NOT_CONFIGURED, 0L);
+    }
+    long resetEffectiveAtMs = row.resetEffectiveAtMs();
+    long oldResetMicros = toAppleMicros(resetEffectiveAtMs);
+    if (resetEffectiveAtMs <= 0L || nowMs < resetEffectiveAtMs) {
+      return new SecondPasswordOutcome(
+          false, 1, row.failCount(), 0, SECOND_PASSWORD_STATE_CONFIGURED, oldResetMicros);
+    }
+    clearSecondPasswordState(connection, accountId);
+    return new SecondPasswordOutcome(
+        true, 0, 0, 0, SECOND_PASSWORD_STATE_CONFIGURED, oldResetMicros);
+  }
+
+  private static void clearSecondPasswordState(Connection connection, long accountId)
+      throws SQLException {
+    try (PreparedStatement update =
+        connection.prepareStatement(
+            "UPDATE account_secondary_password_state "
+                + "SET is_configured=0,password_hash='',fail_count=0,locked_until_ms=0,"
+                + "reset_requested_at_ms=0,reset_effective_at_ms=0,updated_at=CURRENT_TIMESTAMP "
+                + "WHERE account_id=?")) {
+      update.setLong(1, accountId);
+      update.executeUpdate();
+    }
+    syncSecurityOption(connection, accountId, false);
+    syncLoginProfileResetTime(connection, accountId, null);
+  }
+
+  private static void updateFailState(
+      Connection connection, long accountId, int failCount, long lockedUntilMs) throws SQLException {
+    try (PreparedStatement update =
+        connection.prepareStatement(
+            "UPDATE account_secondary_password_state "
+                + "SET fail_count=?,locked_until_ms=?,updated_at=CURRENT_TIMESTAMP "
+                + "WHERE account_id=?")) {
+      update.setInt(1, failCount);
+      update.setLong(2, lockedUntilMs);
+      update.setLong(3, accountId);
+      update.executeUpdate();
+    }
+  }
+
+  private static SecondPasswordRow loadSecondPasswordRow(Connection connection, long accountId)
+      throws SQLException {
+    try (PreparedStatement query =
+        connection.prepareStatement(
+            "SELECT is_configured,password_hash,fail_count,locked_until_ms,"
+                + "reset_requested_at_ms,reset_effective_at_ms "
+                + "FROM account_secondary_password_state WHERE account_id=?")) {
+      query.setLong(1, accountId);
+      try (ResultSet rows = query.executeQuery()) {
+        if (!rows.next()) {
+          return null;
+        }
+        String hash = rows.getString(2);
+        return new SecondPasswordRow(
+            rows.getInt(1) != 0,
+            hash == null ? "" : hash,
+            rows.getInt(3),
+            rows.getLong(4),
+            rows.getLong(5),
+            rows.getLong(6));
+      }
+    }
+  }
+
+  private static void syncSecurityOption(
+      Connection connection, long accountId, boolean configured) throws SQLException {
+    if (!tableExists(connection, "account_protocol_option")) {
+      return;
+    }
+    String existingPath = null;
+    boolean hasOpArray = false;
+    try (PreparedStatement check =
+        connection.prepareStatement(
+            "SELECT json_type(json_value,'$.OP') FROM account_protocol_option WHERE account_id=?")) {
+      check.setLong(1, accountId);
+      try (ResultSet rows = check.executeQuery()) {
+        if (!rows.next()) {
+          return;
+        }
+        hasOpArray = "array".equals(rows.getString(1));
+      }
+    }
+    if (!hasOpArray) {
+      return;
+    }
+    try (PreparedStatement find =
+        connection.prepareStatement(
+            "SELECT fullkey FROM json_each("
+                + "(SELECT json_value FROM account_protocol_option WHERE account_id=?),'$.OP') "
+                + "WHERE json_extract(value,'$.Name')='SecondPassword_NotUse' LIMIT 1")) {
+      find.setLong(1, accountId);
+      try (ResultSet rows = find.executeQuery()) {
+        if (rows.next()) {
+          existingPath = rows.getString(1);
+        }
+      }
+    }
+    String targetValue = configured ? "false" : "true";
+    if (existingPath != null) {
+      try (PreparedStatement update =
+          connection.prepareStatement(
+              "UPDATE account_protocol_option "
+                  + "SET json_value=json_set(json_value,?,?),updated_at=CURRENT_TIMESTAMP "
+                  + "WHERE account_id=?")) {
+        update.setString(1, existingPath + ".Value");
+        update.setString(2, targetValue);
+        update.setLong(3, accountId);
+        update.executeUpdate();
+      }
+    } else if (!configured) {
+      try (PreparedStatement insert =
+          connection.prepareStatement(
+              "UPDATE account_protocol_option "
+                  + "SET json_value=json_insert(json_value,'$.OP[#]',"
+                  + "json_object('Name','SecondPassword_NotUse','Value','true')),"
+                  + "updated_at=CURRENT_TIMESTAMP WHERE account_id=?")) {
+        insert.setLong(1, accountId);
+        insert.executeUpdate();
+      }
+    }
+  }
+
+  private static void syncLoginProfileResetTime(
+      Connection connection, long accountId, String resetIsoOrNull) throws SQLException {
+    if (!tableExists(connection, "account_login_profile")) {
+      return;
+    }
+    Set<String> cols = tableColumns(connection, "account_login_profile");
+    if (!cols.contains("second_password_reset")) {
+      return;
+    }
+    try (PreparedStatement update =
+        connection.prepareStatement(
+            "UPDATE account_login_profile SET second_password_reset=? WHERE account_id=?")) {
+      if (resetIsoOrNull == null) {
+        update.setNull(1, Types.VARCHAR);
+      } else {
+        update.setString(1, resetIsoOrNull);
+      }
+      update.setLong(2, accountId);
+      update.executeUpdate();
+    }
+  }
+
+  private static boolean tableExists(Connection connection, String tableName) throws SQLException {
+    try (PreparedStatement query =
+        connection.prepareStatement(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1")) {
+      query.setString(1, tableName);
+      try (ResultSet rows = query.executeQuery()) {
+        return rows.next();
+      }
+    }
+  }
+
+  private static Set<String> tableColumns(Connection connection, String tableName)
+      throws SQLException {
+    Set<String> cols = new HashSet<>();
+    try (Statement statement = connection.createStatement();
+        ResultSet rows = statement.executeQuery("PRAGMA table_info(" + tableName + ")")) {
+      while (rows.next()) {
+        cols.add(rows.getString("name"));
+      }
+    }
+    return cols;
+  }
+
+  private static void ensureColumn(
+      Connection connection, Set<String> existingColumns, String columnName, String columnDef)
+      throws SQLException {
+    if (!existingColumns.contains(columnName)) {
+      try (Statement statement = connection.createStatement()) {
+        statement.execute(
+            "ALTER TABLE account_secondary_password_state ADD COLUMN "
+                + columnName
+                + " "
+                + columnDef);
+      }
+      existingColumns.add(columnName);
+    }
+  }
+
+  private static long toAppleMicros(long epochMillis) {
+    if (epochMillis <= 0L) {
+      return 0L;
+    }
+    LocalDateTime utc =
+        LocalDateTime.ofInstant(Instant.ofEpochMilli(epochMillis), ZoneOffset.UTC)
+            .truncatedTo(ChronoUnit.SECONDS);
+    return LoginProtocolCodec.appleMicroseconds(utc);
+  }
+
+  private static long lockoutMillis() {
+    return parsePositiveLongProperty(
+        PROP_SECOND_PASSWORD_LOCKOUT_MS, DEFAULT_SECOND_PASSWORD_LOCKOUT_MS);
+  }
+
+  private static long resetCooldownMillis() {
+    return parseNonNegativeLongProperty(
+        PROP_SECOND_PASSWORD_RESET_COOLDOWN_MS, DEFAULT_SECOND_PASSWORD_RESET_COOLDOWN_MS);
+  }
+
+  private static long parsePositiveLongProperty(String key, long fallback) {
+    String raw = System.getProperty(key);
+    if (raw == null || raw.isBlank()) {
+      return fallback;
+    }
+    try {
+      long parsed = Long.parseLong(raw.trim());
+      return parsed > 0L ? parsed : fallback;
+    } catch (NumberFormatException ignored) {
+      return fallback;
+    }
+  }
+
+  private static long parseNonNegativeLongProperty(String key, long fallback) {
+    String raw = System.getProperty(key);
+    if (raw == null || raw.isBlank()) {
+      return fallback;
+    }
+    try {
+      long parsed = Long.parseLong(raw.trim());
+      return parsed >= 0L ? parsed : fallback;
+    } catch (NumberFormatException ignored) {
+      return fallback;
+    }
+  }
+
+  public static String hashSecondPassword(String rawPassword) {
+    if (rawPassword == null || rawPassword.isEmpty()) {
+      throw new IllegalArgumentException("Second password must not be empty");
+    }
+    byte[] salt = new byte[PBKDF2_SALT_BYTES];
+    SECURE_RANDOM.nextBytes(salt);
+    byte[] derived = derivePbkdf2(rawPassword, salt, PBKDF2_ITERATIONS, PBKDF2_KEY_BITS);
+    return HASH_PREFIX
+        + "$"
+        + PBKDF2_ITERATIONS
+        + "$"
+        + Base64.getEncoder().encodeToString(salt)
+        + "$"
+        + Base64.getEncoder().encodeToString(derived);
+  }
+
+  public static boolean verifySecondPasswordHash(String rawPassword, String storedHash) {
+    if (rawPassword == null || rawPassword.isEmpty() || storedHash == null || storedHash.isEmpty()) {
+      return false;
+    }
+    String[] parts = storedHash.split("\\$");
+    if (parts.length != 4 || !HASH_PREFIX.equals(parts[0])) {
+      return false;
+    }
+    int iterations;
+    byte[] salt;
+    byte[] expected;
+    try {
+      iterations = Integer.parseInt(parts[1]);
+      if (iterations <= 0) {
+        return false;
+      }
+      salt = Base64.getDecoder().decode(parts[2]);
+      expected = Base64.getDecoder().decode(parts[3]);
+    } catch (IllegalArgumentException malformed) {
+      return false;
+    }
+    if (salt.length == 0 || expected.length == 0) {
+      return false;
+    }
+    byte[] actual = derivePbkdf2(rawPassword, salt, iterations, expected.length * 8);
+    return MessageDigest.isEqual(expected, actual);
+  }
+
+  private static byte[] derivePbkdf2(
+      String rawPassword, byte[] salt, int iterations, int keyBits) {
+    PBEKeySpec spec = new PBEKeySpec(rawPassword.toCharArray(), salt, iterations, keyBits);
+    try {
+      SecretKeyFactory factory = SecretKeyFactory.getInstance(PBKDF2_ALGORITHM);
+      return factory.generateSecret(spec).getEncoded();
+    } catch (GeneralSecurityException failure) {
+      throw new IllegalStateException("PBKDF2WithHmacSHA256 unavailable", failure);
+    } finally {
+      spec.clearPassword();
     }
   }
 
@@ -285,10 +916,11 @@ public final class SessionValuesDao {
       }
       int price = offer.policy.effectivePrice();
       int after = Math.addExact(before, offer.points);
-      debitDyeCurrency(connection, account, price, after);
+      int cashAfter = cash - price;
+      debitDyeCurrency(connection, account, price, cashAfter, after);
       recordDyePurchase(connection, account, product, offer.points, price, before, after);
       write.commit();
-      return new DyePurchase(true, before, after, price, cash - price);
+      return new DyePurchase(true, before, after, price, cashAfter);
     } catch (SQLException failure) {
       throw new IllegalStateException("Purchase dye points failed", failure);
     }
@@ -327,7 +959,8 @@ public final class SessionValuesDao {
     }
   }
 
-  private static void debitDyeCurrency(Connection connection, long account, int price, int after)
+  private static void debitDyeCurrency(
+      Connection connection, long account, int price, int cashAfter, int after)
       throws SQLException {
     String debit = "UPDATE account SET cash_point=cash_point-? WHERE id=? AND cash_point>=?";
     try (var update = connection.prepareStatement(debit)) {
@@ -338,6 +971,8 @@ public final class SessionValuesDao {
         throw new IllegalStateException("Dye purchase cash changed");
       }
     }
+    org.jfzr.economy.zenith.CashPointJournal.consume(
+        connection, 0xE036, null, account, "dye_point", price, 0L, cashAfter, 0L);
     String credit = "INSERT INTO account_dye_point VALUES(?,?) "
         + "ON CONFLICT(account_id) DO UPDATE SET points=excluded.points";
     try (var update = connection.prepareStatement(credit)) {
