@@ -22,6 +22,7 @@ import static org.jfzr.economy.BankItemTransfers.readDestinationBag;
 import static org.jfzr.economy.BankItemTransfers.requireAffected;
 import static org.jfzr.economy.BankItemTransfers.requireBankableItem;
 import static org.jfzr.economy.BankItemTransfers.requireBankablePity;
+import static org.jfzr.economy.BankItemTransfers.requireMoveWithinPossessionLimit;
 import static org.jfzr.economy.BankItemTransfers.requireSharedBankable;
 import static org.jfzr.economy.BankItemTransfers.requireWithdrawWithinPossessionLimit;
 import static org.jfzr.economy.BankItemTransfers.swapBankSlots;
@@ -241,7 +242,7 @@ public final class BankService {
           }
           long resolvedItemRowId =
               validateWithdrawDestination(connection, characterId, src, toTab, toSlot);
-          requireWithdrawWithinPossessionLimit(connection, characterId, src, count);
+          requireWithdrawWithinPossessionLimit(connection, characterId, fromCategory, src, count);
 
           DepositSource destExisting =
               readDestinationBag(connection, characterId, toTab, toSlot);
@@ -358,8 +359,14 @@ public final class BankService {
       }
       if (fromCat == 0 && toCat >= 1) {
         requireSharedBankable(connection, source);
-      } else if (fromCat >= 1 && toCat == 0 && target != null) {
-        requireSharedBankable(connection, target);
+      } else if (fromCat >= 1 && toCat == 0) {
+        if (target != null) {
+          requireSharedBankable(connection, target);
+          if (count != source.stackCount()) {
+            throw new IllegalArgumentException("Partial swap unsupported");
+          }
+        }
+        requireMoveWithinPossessionLimit(connection, characterId, source, target, count);
       }
       if (target == null) {
         return moveToEmptySlot(connection, from, to, source, count);
