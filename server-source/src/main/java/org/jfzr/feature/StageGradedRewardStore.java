@@ -11,6 +11,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import org.jfzr.data.dao.CharacterProgressionDao;
 import org.jfzr.data.dao.P12WaveStateDao;
@@ -163,7 +164,10 @@ public final class StageGradedRewardStore {
         || clearTimeMs < 0L) {
       return;
     }
-    String safeStage = normalizeStageId(stageId, DEFAULT_GRADED_STAGE);
+    String safeStage = canonicalizeGradedStageId(stageId);
+    if (safeStage == null) {
+      return;
+    }
     int safeClass = Math.max(1, mvpClassType);
     long now = StageEventLimitStore.currentMillis();
     ensureSchemaCommitted(dao);
@@ -196,7 +200,13 @@ public final class StageGradedRewardStore {
     if (dao == null || characterId <= 0) {
       return 0;
     }
-    String safeStage = normalizeStageId(stageId, DEFAULT_GRADED_STAGE);
+    String safeStage =
+        stageId == null || stageId.isBlank()
+            ? DEFAULT_GRADED_STAGE
+            : canonicalizeGradedStageId(stageId);
+    if (safeStage == null) {
+      return 0;
+    }
     try (Connection conn = dao.database().open()) {
       if (!StageEventLimitStore.tableExists(conn, "g12_graded_reward_claim")) {
         return 0;
@@ -230,6 +240,10 @@ public final class StageGradedRewardStore {
     String parsedStage = P12WireDecoders.tryReadWideStringAt(body, 0).trim();
     int requestedTier = parseGradedTier(body, parsedStage);
     String stageId = resolveGradedStageId(parsedStage, clientSession);
+    if (stageId == null) {
+      rejectGradedReward(overrides);
+      return;
+    }
     long now = StageEventLimitStore.currentMillis();
     ensureSchemaCommitted(dao);
     GradedClaimOutcome outcome;
@@ -278,6 +292,9 @@ public final class StageGradedRewardStore {
   private static GradedClaimOutcome claimGradedRewardAtomic(
       Connection conn, int characterId, String stageId, int requestedTier, long now)
       throws SQLException {
+    if (!DEFAULT_GRADED_STAGE.equals(stageId)) {
+      return GradedClaimOutcome.rejected();
+    }
     int[] progress = loadGradedProgress(conn, characterId, stageId);
     int clearedSectors = progress[0];
     int mvpClass = progress[1];
@@ -388,14 +405,35 @@ public final class StageGradedRewardStore {
 
   private static String resolveGradedStageId(String parsedStage, Session session) {
     if (!parsedStage.isEmpty()) {
-      return parsedStage;
+      return canonicalizeGradedStageId(parsedStage);
     }
     String sessionStage = session == null ? null : session.currentStage();
-    return normalizeStageId(sessionStage, DEFAULT_GRADED_STAGE);
+    String canonicalSessionStage = canonicalizeGradedStageId(sessionStage);
+    return canonicalSessionStage != null ? canonicalSessionStage : DEFAULT_GRADED_STAGE;
   }
 
-  private static String normalizeStageId(String candidate, String fallback) {
-    return candidate == null || candidate.isBlank() ? fallback : candidate.trim();
+  private static String canonicalizeGradedStageId(String rawStageId) {
+    if (rawStageId == null || rawStageId.isBlank()) {
+      return null;
+    }
+    String upper = rawStageId.trim().toUpperCase(Locale.ROOT);
+    if (DEFAULT_GRADED_STAGE.equals(upper)) {
+      return DEFAULT_GRADED_STAGE;
+    }
+    if (upper.contains("MONSTERWAVE")
+        || upper.contains("MONSTER_WAVE")
+        || upper.startsWith("WAVE")
+        || upper.contains("_WAVE")) {
+      return null;
+    }
+    if (upper.contains("ARENA")
+        || upper.contains("CHAOS")
+        || upper.contains("TOWER")
+        || upper.contains("GRADED")
+        || upper.contains("INFINITE")) {
+      return DEFAULT_GRADED_STAGE;
+    }
+    return null;
   }
 
   private static void rejectGradedReward(Map<String, Object> overrides) {
