@@ -12,8 +12,12 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.Collectors;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.protocol.Packet;
@@ -22,12 +26,16 @@ import org.jfzr.social.community.CommunityIdentity;
 import org.jfzr.social.community.FriendLedger;
 import org.jfzr.social.community.FriendRequests;
 import org.jfzr.social.community.SocialBody;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Wave 3 FriendSystem domain logic covering Friend, Blocking, BestFriend, Present, and Mentor
  * lifecycles (all 31 P12 FriendSystem routes).
  */
 public final class P12FriendMentorService {
+  private static final Logger log = LoggerFactory.getLogger(P12FriendMentorService.class);
+
   public static final int OP_ADD_FRIEND = 0x0E4C;
   public static final int OP_DELETE_FRIEND = 0xD891;
   public static final int OP_CANCEL_ADD_FRIEND = 0xE61C;
@@ -127,6 +135,16 @@ public final class P12FriendMentorService {
             created_at INTEGER NOT NULL
           )
           """);
+      st.execute(
+          """
+          CREATE TABLE IF NOT EXISTS p12_mentor_milestone_log (
+            binding_id INTEGER NOT NULL,
+            clear_key TEXT NOT NULL,
+            points_delta INTEGER NOT NULL,
+            created_at INTEGER NOT NULL,
+            PRIMARY KEY (binding_id, clear_key)
+          )
+          """);
     }
   }
 
@@ -176,6 +194,7 @@ public final class P12FriendMentorService {
     }
     CommunityIdentity actor = resolveMentorActor(stateDao, characterId, clientSession);
     long oid = actor.characterId();
+    tryLazyAutoGraduation(stateDao, actor, overrides);
     String actorName = actor.name();
     byte[] body = packet.body() == null ? new byte[0] : packet.body();
     if (opcode == OP_REGIST_MENTOR) {
@@ -481,6 +500,169 @@ public final class P12FriendMentorService {
 
   public static boolean claimGraduation(P12WaveStateDao stateDao, long bindingId) {
     return MentorGraduation.claim(stateDao, bindingId);
+  }
+
+  public static boolean onApprenticeLevelUp(
+      P12WaveStateDao stateDao, long apprenticeId, int currentLevel) {
+    if (stateDao == null || apprenticeId <= 0 || currentLevel < MentorGraduation.GRADUATION_LEVEL) {
+      return false;
+    }
+    try {
+      return MentorGraduation.autoGraduateOnLevelUp(stateDao, apprenticeId, currentLevel);
+    } catch (BusinessRejectionException rejected) {
+      log.warn(
+          "[mentor] auto-graduation deferred on level up apprentice={} level={} reason={}",
+          apprenticeId,
+          currentLevel,
+          rejected.getMessage());
+      return false;
+    }
+  }
+
+  public static int onPartyStageCleared(
+      P12WaveStateDao stateDao,
+      Collection<Long> memberCharacterIds,
+      int pointsDelta,
+      String clearKey) {
+    if (stateDao == null || memberCharacterIds == null || pointsDelta <= 0
+        || clearKey == null || clearKey.isBlank()) {
+      return 0;
+    }
+    List<Long> members = collectValidMembers(memberCharacterIds);
+    if (members.size() < 2) {
+      return 0;
+    }
+    String normalizedKey = clearKey.trim();
+    return stateDao.runAtomic(
+        true, conn -> advancePartyMilestones(conn, members, pointsDelta, normalizedKey));
+  }
+
+  private static void tryLazyAutoGraduation(
+      P12WaveStateDao stateDao, CommunityIdentity actor, Map<String, Object> overrides) {
+    if (actor.level() < MentorGraduation.GRADUATION_LEVEL) {
+      return;
+    }
+    try {
+      if (MentorGraduation.checkAutoGraduation(stateDao, actor.characterId())) {
+        overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
+      }
+    } catch (BusinessRejectionException rejected) {
+      log.warn(
+          "[mentor] lazy auto-graduation deferred char={} level={} reason={}",
+          actor.characterId(),
+          actor.level(),
+          rejected.getMessage());
+    }
+  }
+
+  private static List<Long> collectValidMembers(Collection<Long> memberCharacterIds) {
+    LinkedHashSet<Long> unique = new LinkedHashSet<>();
+    for (Long id : memberCharacterIds) {
+      if (id != null && id > 0) {
+        unique.add(id);
+      }
+    }
+    return new ArrayList<>(unique);
+  }
+
+  private static int advancePartyMilestones(
+      Connection conn, List<Long> members, int pointsDelta, String clearKey) throws SQLException {
+    ensureMentorSchema(conn);
+    MentorGraduation.ensureClaimSchema(conn);
+    List<MentorBinding> bindings = queryActivePartyBindings(conn, members);
+    if (bindings.isEmpty()) {
+      return 0;
+    }
+    long now = Instant.now().getEpochSecond();
+    int advanced = 0;
+    for (MentorBinding binding : bindings) {
+      int logged =
+          exec(
+              conn,
+              "INSERT OR IGNORE INTO p12_mentor_milestone_log("
+                  + "binding_id,clear_key,points_delta,created_at) VALUES(?,?,?,?)",
+              binding.bindingId(),
+              clearKey,
+              pointsDelta,
+              now);
+      if (logged != 1) {
+        continue;
+      }
+      int updated =
+          exec(
+              conn,
+              "UPDATE p12_mentor_binding SET milestone_points=milestone_points+?,updated_at=? "
+                  + "WHERE id=? AND status='ACTIVE'",
+              pointsDelta,
+              now,
+              binding.bindingId());
+      if (updated != 1) {
+        continue;
+      }
+      advanced++;
+      if ((long) binding.milestonePoints() + pointsDelta >= GRADUATION_POINTS) {
+        tryGraduateWithSavepoint(conn, binding.bindingId(), clearKey);
+      }
+    }
+    return advanced;
+  }
+
+  private static List<MentorBinding> queryActivePartyBindings(Connection conn, List<Long> members)
+      throws SQLException {
+    String placeholders = members.stream().map(id -> "?").collect(Collectors.joining(","));
+    String sql =
+        "SELECT id,mentor_id,apprentice_id,status,milestone_points,graduation_claimed,updated_at "
+            + "FROM p12_mentor_binding WHERE status='ACTIVE' "
+            + "AND mentor_id IN (" + placeholders + ") "
+            + "AND apprentice_id IN (" + placeholders + ") ORDER BY id ASC";
+    List<MentorBinding> out = new ArrayList<>();
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      int idx = 1;
+      for (Long id : members) {
+        ps.setLong(idx++, id);
+      }
+      for (Long id : members) {
+        ps.setLong(idx++, id);
+      }
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          out.add(
+              new MentorBinding(
+                  rs.getLong(1),
+                  rs.getLong(2),
+                  rs.getLong(3),
+                  rs.getString(4),
+                  rs.getInt(5),
+                  rs.getInt(6) == 1,
+                  rs.getLong(7)));
+        }
+      }
+    }
+    return out;
+  }
+
+  private static void tryGraduateWithSavepoint(Connection conn, long bindingId, String clearKey)
+      throws SQLException {
+    String savepoint = "mentor_grad_" + bindingId;
+    try (Statement st = conn.createStatement()) {
+      st.execute("SAVEPOINT " + savepoint);
+    }
+    try {
+      MentorGraduation.graduateInTransaction(conn, bindingId);
+      try (Statement st = conn.createStatement()) {
+        st.execute("RELEASE SAVEPOINT " + savepoint);
+      }
+    } catch (BusinessRejectionException rejected) {
+      try (Statement st = conn.createStatement()) {
+        st.execute("ROLLBACK TO SAVEPOINT " + savepoint);
+        st.execute("RELEASE SAVEPOINT " + savepoint);
+      }
+      log.warn(
+          "[mentor] graduation deferred after stage clear binding={} clearKey={} reason={}",
+          bindingId,
+          clearKey,
+          rejected.getMessage());
+    }
   }
 
   public static long postBoard(

@@ -16,6 +16,7 @@ import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
@@ -27,6 +28,7 @@ import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.protocol.FrameCodec;
+import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.Phase9Wire;
@@ -1037,6 +1039,180 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
         "unblocking restores normal mentor apply and accept");
   }
 
+  private static void testMentorLifecycleFacadesAndLazyFallback(Database db) throws Exception {
+    P12WaveStateDao dao = new P12WaveStateDao(db);
+    exec(
+        db,
+        "INSERT INTO account(id,login,password_hash) VALUES "
+            + "(2001,'FacadeMentorAcc',''),(2002,'StagePupilAcc',''),(2003,'LevelPupilAcc',''),"
+            + "(2004,'LazyPupilAcc',''),(2005,'RouterPupilAcc',''),(2006,'CapStagePupilAcc',''),"
+            + "(2007,'StrangerAcc','')");
+    exec(
+        db,
+        "INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,gold) VALUES "
+            + "(201,2001,0,'FacadeMentor',1,70,10000),"
+            + "(202,2002,0,'StagePupil',2,25,5000),"
+            + "(203,2003,0,'LevelPupil',2,59,5000),"
+            + "(204,2004,0,'LazyPupil',2,59,5000),"
+            + "(205,2005,0,'RouterPupil',2,59,5000),"
+            + "(206,2006,0,'CapStagePupil',2,30,5000),"
+            + "(207,2007,0,'StrangerChar',2,30,5000)");
+    long mentorReg = P12FriendMentorService.registerMentor(dao, 201, "FacadeMentor", 0, "Carry", "Hi");
+
+    // 1. Party stage clear deduplication and auto-graduation
+    check(
+        P12SocialService.onPartyStageCleared(dao, List.of(201L, 207L), 50, "no-pair-clear") == 0,
+        "non-mentor party returns 0 without error");
+    check(
+        P12SocialService.onPartyStageCleared(dao, List.of(201L), 50, "solo-clear") == 0,
+        "single-member party returns 0");
+    long stageBind = P12FriendMentorService.applyMentor(dao, mentorReg, 201, 202);
+    check(P12FriendMentorService.replyMentor(dao, 201, stageBind, true), "bind StagePupil");
+    long mGold0 = scalar(db, "SELECT gold FROM game_character WHERE id=201");
+    long pGold0 = scalar(db, "SELECT gold FROM game_character WHERE id=202");
+    check(
+        P12SocialService.onPartyStageCleared(dao, List.of(201L, 202L), 50, "stage-inst-1") == 1,
+        "first stage-inst-1 advances 1 mentor pair");
+    check(
+        P12SocialService.onPartyStageCleared(dao, List.of(201L, 202L), 50, "stage-inst-1") == 0,
+        "duplicate stage-inst-1 is idempotent and returns 0");
+    check(
+        scalar(db, "SELECT milestone_points FROM p12_mentor_binding WHERE id=?", stageBind) == 50L,
+        "milestone_points incremented once to 50");
+    check(
+        P12SocialService.onPartyStageCleared(dao, List.of(201L, 202L), 50, "stage-inst-2") == 1,
+        "second stage-inst-2 advances pair to 100 and auto-graduates");
+    check(
+        scalar(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='GRADUATED' AND graduation_claimed=1", stageBind) == 1,
+        "stage clear auto-graduation transitioned binding to GRADUATED");
+    check(
+        scalar(db, "SELECT gold FROM game_character WHERE id=201") == mGold0 + P12FriendMentorService.GRADUATION_GOLD
+            && scalar(db, "SELECT gold FROM game_character WHERE id=202") == pGold0 + P12FriendMentorService.GRADUATION_GOLD,
+        "stage clear auto-graduation credited 10000 gold to both");
+    check(
+        scalar(db, "SELECT n FROM p9_goods WHERE owner=201 AND item='P9_Essence'") == P12FriendMentorService.GRADUATION_ESSENCE
+            && scalar(db, "SELECT n FROM p9_goods WHERE owner=202 AND item='P9_Essence'") == P12FriendMentorService.GRADUATION_ESSENCE,
+        "stage clear auto-graduation credited 5 P9_Essence to both");
+
+    // Stage clear graduation wallet-cap isolation: points persist, graduation rolls back cleanly
+    long capStageBind = P12FriendMentorService.applyMentor(dao, mentorReg, 201, 206);
+    check(P12FriendMentorService.replyMentor(dao, 201, capStageBind, true), "bind CapStagePupil");
+    long mGoldCap0 = scalar(db, "SELECT gold FROM game_character WHERE id=201");
+    exec(db, "UPDATE game_character SET gold=" + Integer.MAX_VALUE + " WHERE id=206");
+    check(
+        P12SocialService.onPartyStageCleared(dao, List.of(201L, 206L), 100, "stage-cap-1") == 1,
+        "stage clear with full wallet does not throw and still records milestone");
+    check(
+        scalar(db, "SELECT milestone_points FROM p12_mentor_binding WHERE id=?", capStageBind) == 100L
+            && scalar(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='ACTIVE' AND graduation_claimed=0", capStageBind) == 1,
+        "stage clear graduation rolled back via savepoint while preserving 100 points");
+    check(
+        scalar(db, "SELECT gold FROM game_character WHERE id=201") == mGoldCap0,
+        "mentor gold unchanged when stage clear graduation hits wallet cap");
+    exec(db, "UPDATE game_character SET gold=5000 WHERE id=206");
+    check(P12FriendMentorService.claimGraduation(dao, capStageBind), "graduation succeeds after freeing wallet");
+
+    // 2. Level-up facade & wallet-cap isolation
+    long levelBind = P12FriendMentorService.applyMentor(dao, mentorReg, 201, 203);
+    check(P12FriendMentorService.replyMentor(dao, 201, levelBind, true), "bind LevelPupil");
+    check(
+        !P12SocialService.onApprenticeLevelUp(dao, 203, 59),
+        "level 59 onApprenticeLevelUp returns false");
+    exec(db, "UPDATE game_character SET level=60, gold=" + Integer.MAX_VALUE + " WHERE id=203");
+    long mGoldLvl0 = scalar(db, "SELECT gold FROM game_character WHERE id=201");
+    check(
+        !P12SocialService.onApprenticeLevelUp(dao, 203, 60),
+        "level 60 with full wallet returns false without throwing");
+    check(
+        scalar(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='ACTIVE' AND graduation_claimed=0", levelBind) == 1
+            && scalar(db, "SELECT gold FROM game_character WHERE id=201") == mGoldLvl0,
+        "wallet cap preserves ACTIVE state and rolls back mentor gold");
+    exec(db, "UPDATE game_character SET gold=5000 WHERE id=203");
+    check(
+        P12SocialService.onApprenticeLevelUp(dao, 203, 60),
+        "level 60 succeeds after clearing wallet space");
+    check(
+        scalar(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='GRADUATED' AND graduation_claimed=1", levelBind) == 1
+            && scalar(db, "SELECT gold FROM game_character WHERE id=201") == mGoldLvl0 + P12FriendMentorService.GRADUATION_GOLD
+            && scalar(db, "SELECT gold FROM game_character WHERE id=203") == 5000L + P12FriendMentorService.GRADUATION_GOLD,
+        "level-up facade graduates binding and credits both");
+    check(
+        !P12SocialService.onApprenticeLevelUp(dao, 203, 60),
+        "level-up facade replay is idempotent");
+
+    // 3. In-boundary lazy graduation fallback via P12WaveHandlers and P12WaveRouter
+    long lazyBind = P12FriendMentorService.applyMentor(dao, mentorReg, 201, 204);
+    check(P12FriendMentorService.replyMentor(dao, 201, lazyBind, true), "bind LazyPupil");
+    Session lazySession = socialSession(204, 2004L, "LazyPupilAcc");
+    var applyListRoute = P12BinaryWireCodec.route(P12FriendMentorService.OP_MENTOR_APPLY_LIST);
+    check(applyListRoute != null, "OP_MENTOR_APPLY_LIST route exists");
+
+    // Full wallet during lazy fallback must not block query or set gold sync key
+    exec(db, "UPDATE game_character SET level=60, gold=" + Integer.MAX_VALUE + " WHERE id=204");
+    Map<String, Object> blockedOverrides =
+        P12WaveHandlers.applyBusinessLogic(
+            dao,
+            lazySession,
+            applyListRoute,
+            new Packet(P12FriendMentorService.OP_MENTOR_APPLY_LIST, new byte[0]));
+    check(
+        Integer.valueOf(0).equals(blockedOverrides.get("Result"))
+            && !Boolean.TRUE.equals(blockedOverrides.get(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY)),
+        "lazy fallback with full wallet does not block query or mark gold sync");
+    check(
+        scalar(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='ACTIVE'", lazyBind) == 1,
+        "lazy fallback with full wallet keeps binding ACTIVE");
+
+    // Clear wallet -> lazy fallback triggers graduation and marks STOCK_GOLD_SYNC_KEY
+    exec(db, "UPDATE game_character SET gold=5000 WHERE id=204");
+    long mGoldLazy0 = scalar(db, "SELECT gold FROM game_character WHERE id=201");
+    Map<String, Object> lazyOverrides =
+        P12WaveHandlers.applyBusinessLogic(
+            dao,
+            lazySession,
+            applyListRoute,
+            new Packet(P12FriendMentorService.OP_MENTOR_APPLY_LIST, new byte[0]));
+    check(
+        Integer.valueOf(0).equals(lazyOverrides.get("Result"))
+            && Boolean.TRUE.equals(lazyOverrides.get(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY)),
+        "lazy fallback triggers graduation and sets STOCK_GOLD_SYNC_KEY");
+    check(
+        scalar(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='GRADUATED' AND graduation_claimed=1", lazyBind) == 1
+            && scalar(db, "SELECT gold FROM game_character WHERE id=201") == mGoldLazy0 + P12FriendMentorService.GRADUATION_GOLD
+            && scalar(db, "SELECT gold FROM game_character WHERE id=204") == 5000L + P12FriendMentorService.GRADUATION_GOLD,
+        "lazy fallback graduates binding and credits gold");
+    Map<String, Object> replayOverrides =
+        P12WaveHandlers.applyBusinessLogic(
+            dao,
+            lazySession,
+            applyListRoute,
+            new Packet(P12FriendMentorService.OP_MENTOR_APPLY_LIST, new byte[0]));
+    check(
+        !Boolean.TRUE.equals(replayOverrides.get(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY)),
+        "lazy fallback does not re-trigger gold sync on subsequent requests");
+
+    // End-to-end P12WaveRouter.dispatch check for level 60 apprentice
+    long routerBind = P12FriendMentorService.applyMentor(dao, mentorReg, 201, 205);
+    check(P12FriendMentorService.replyMentor(dao, 201, routerBind, true), "bind RouterPupil");
+    exec(db, "UPDATE game_character SET level=60 WHERE id=205");
+    Session routerSession = socialSession(205, 2005L, "RouterPupilAcc");
+    List<Packet> routerReplies = new ArrayList<>();
+    try {
+      boolean dispatched =
+          P12WaveRouter.dispatch(
+              db,
+              routerSession,
+              new Packet(P12FriendMentorService.OP_MENTOR_APPLY_LIST, new byte[0]),
+              routerReplies::add);
+      check(dispatched && !routerReplies.isEmpty(), "P12WaveRouter dispatched OP_MENTOR_APPLY_LIST");
+      check(
+          scalar(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='GRADUATED' AND graduation_claimed=1", routerBind) == 1,
+          "P12WaveRouter lazy fallback auto-graduated level-60 apprentice");
+    } finally {
+      P12WaveRouter.shutdownBatchEngine(db);
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path dir = Files.createTempDirectory("loop-g15-reg-");
     Properties props = new Properties();
@@ -1045,6 +1221,7 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
       seedCharacters(db);
       testMentorGraduationAndReadModel(db);
       testMentorAccountBlocklistFlow(db);
+      testMentorLifecycleFacadesAndLazyFallback(db);
       testSoloRaidAndActivityRank(db);
       testOfflineAndPhase9Wiring(dir, db);
     }
