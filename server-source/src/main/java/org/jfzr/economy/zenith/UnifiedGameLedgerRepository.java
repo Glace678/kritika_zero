@@ -97,9 +97,14 @@ public final class UnifiedGameLedgerRepository {
   }
 
   public void forfeitToOrphanEscrow(String escrow, String asset, long units) throws SQLException {
+    forfeitToOrphanEscrow(escrow, asset, 0L, units);
+  }
+
+  public void forfeitToOrphanEscrow(String escrow, String asset, long itemUid, long units)
+      throws SQLException {
     String account = "system:orphan_escrow";
     long total = scalar(connection, SYSTEM_BALANCE, account, asset, units);
-    transfer(escrow, account, asset, 0, units, 0, total);
+    transfer(escrow, account, asset, itemUid, units, 0, total);
   }
 
   long split(long parent, int units) throws SQLException {

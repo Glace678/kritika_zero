@@ -1,18 +1,67 @@
-/* 【模块职责】在 P12 股票写事务提交后向在线会话推送金币余额与 60812 背包槽位更新。
- * 【上游入口与下游输出】由 P12WaveRouter.tryHandle 调用，读取最新库存并通过 BackpackSender 与 GoldSender 发包。
+/* 【模块职责】在 P12 写事务提交后向在线会话推送金币、60812 背包槽位与角色经验等级更新。
+ * 【上游入口与下游输出】由 P12WaveRouter.tryHandle 调用，读取最新库存并通过 BackpackSender、GoldSender 与 ProgressionSync 发包。
  * 【线程模型与不变量】仅在写事务提交后执行只读查询并下发协议帧，不修改数据库状态。
- * 【安全修改指南（供人类与轻量 AI 阅读）】调整 60812 包编码时对照 TownShopSync.sendSoldSlot 并运行回归。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】调整 60812 或 9317 同步时对照 TownShopSync、ProgressionSync 并运行回归。
  */
 
 package org.jfzr.feature;
 
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import org.jfzr.data.dao.CharacterProgressionDao;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.ProgressionSync;
 import org.jfzr.session.Session;
 
 final class P12StockSyncSender {
   private P12StockSyncSender() {}
+
+  static final class PostCommitSync {
+    private boolean walletDirty;
+    private final List<P12StockSaveBridge.InventorySlotSync> syncedSlots = new ArrayList<>();
+    private final List<FeatureDb.InventoryChange> acquiredItems = new ArrayList<>();
+    private CharacterProgressionDao.Change progressionChange;
+
+    void collect(Map<String, Object> overrides) {
+      if (overrides == null) {
+        return;
+      }
+      if (Boolean.TRUE.equals(overrides.get(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY))) {
+        walletDirty = true;
+      }
+      if (overrides.get(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY) instanceof List<?> slots) {
+        for (Object entry : slots) {
+          if (entry instanceof P12StockSaveBridge.InventorySlotSync slotSync) {
+            syncedSlots.add(slotSync);
+          }
+        }
+      }
+      if (overrides.get(P12StockSaveBridge.STOCK_ITEMS_SYNC_KEY) instanceof List<?> items) {
+        for (Object entry : items) {
+          if (entry instanceof FeatureDb.InventoryChange change) {
+            acquiredItems.add(change);
+          }
+        }
+      }
+      if (overrides.get(P12StockSaveBridge.PROGRESSION_SYNC_KEY)
+          instanceof CharacterProgressionDao.Change change
+          && change.applied()) {
+        progressionChange = change;
+      }
+    }
+
+    void flush(GameContext context, Session clientSession) {
+      syncAfterCommit(context, clientSession, walletDirty, syncedSlots);
+      if (!acquiredItems.isEmpty()) {
+        P12WaveHandlers.syncStockAssets(context, clientSession, false, acquiredItems);
+      }
+      if (progressionChange != null && clientSession.characterId() > 0) {
+        ProgressionSync.publish(context, clientSession, progressionChange);
+      }
+    }
+  }
 
   static void syncAfterCommit(
       GameContext context,

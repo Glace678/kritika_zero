@@ -28,10 +28,15 @@ public final class Phase9ForceActivities {
   public static final int MAX_TOLERANCE_LEVEL = 15;
   private static final int BPS_SCALE = 10_000;
   private static final String PITY_KEY_PREFIX = "force_pity:";
+  /** CUSTOM：耐受强化类型 0..3 对应的 DefaultStatusData 原生标准属性键名。 */
+  private static final List<String> TOLERANCE_STATUS_KEYS =
+      List.of("Resist_Fire", "Resist_Ice", "Resist_Elec", "Resist_Dark");
 
   public record ForceEntryState(int key, int opt, int saved, int cube) {}
 
   public record CubeState(int slot, int grade, int locked, String statName, float statValue) {}
+
+  public record EnhanceOutcome(int level, boolean upgraded) {}
 
   public record ForceSnapshot(List<ForceEntryState> forces, List<CubeState> cubes,
       Map<Integer, Integer> toleranceLevels, Map<String, Double> aggregatedStats) {}
@@ -105,20 +110,39 @@ public final class Phase9ForceActivities {
     Phase9Endgame.require(cube >= 0 && cube < catalog.maxCubeCount());
     int key = catalog.resolve(hash).key();
     ctx.write(connection -> {
-      Phase9Endgame.require(
-          one(connection, "SELECT count(*) FROM p9_force WHERE owner=? AND k=?", ctx.who, key)
-              == 1);
-      Integer displacedKey = findDisplacedForce(connection, ctx.who, cube, key);
-      if (displacedKey != null) {
-        exec(connection, "UPDATE p9_force SET cube=-1,opt=0 WHERE owner=? AND k=?", ctx.who,
-            displacedKey);
-        clearPendingStats(connection, ctx.who, displacedKey);
-      }
-      Phase9Endgame.require(
-          exec(connection, "UPDATE p9_force SET cube=? WHERE owner=? AND k=?", cube, ctx.who, key)
-              == 1);
+      bindCubeInTxn(connection, ctx.who, key, cube);
       return true;
     });
+  }
+
+  static void bindCubeInTxn(Connection connection, long owner, int key, int cube)
+      throws SQLException {
+    Phase9Endgame.require(
+        one(connection, "SELECT count(*) FROM p9_force WHERE owner=? AND k=?", owner, key) == 1);
+    Integer displacedKey = findDisplacedForce(connection, owner, cube, key);
+    if (displacedKey != null) {
+      exec(connection, "UPDATE p9_force SET cube=-1,opt=0 WHERE owner=? AND k=?", owner,
+          displacedKey);
+      clearPendingStats(connection, owner, displacedKey);
+    }
+    Phase9Endgame.require(
+        exec(connection, "UPDATE p9_force SET cube=? WHERE owner=? AND k=?", cube, owner, key)
+            == 1);
+  }
+
+  static void ensureCubeBoundInTxn(Connection connection, long owner, int cube)
+      throws SQLException {
+    if (one(connection, "SELECT count(*) FROM p9_force WHERE owner=? AND cube=?", owner, cube)
+        > 0) {
+      return;
+    }
+    int idleKey =
+        (int)
+            one(
+                connection,
+                "SELECT k FROM p9_force WHERE owner=? AND cube<0 ORDER BY k LIMIT 1",
+                owner);
+    bindCubeInTxn(connection, owner, idleKey, cube);
   }
 
   public static void change(Phase9Endgame ctx, int hash, int opt) throws Exception {
@@ -199,11 +223,20 @@ public final class Phase9ForceActivities {
   }
 
   public static int enhance(Phase9Endgame ctx, int type) throws Exception {
-    return enhance(ctx, type, () -> ThreadLocalRandom.current().nextInt(BPS_SCALE));
+    return enhanceDetail(ctx, type).level();
   }
 
   /** 支持确定性随机数注入的强化入口，便于回归测试覆盖成功、失败保底累计与保底触发路径。 */
   public static int enhance(Phase9Endgame ctx, int type, IntSupplier rollBps) throws Exception {
+    return enhanceDetail(ctx, type, rollBps).level();
+  }
+
+  public static EnhanceOutcome enhanceDetail(Phase9Endgame ctx, int type) throws Exception {
+    return enhanceDetail(ctx, type, () -> ThreadLocalRandom.current().nextInt(BPS_SCALE));
+  }
+
+  public static EnhanceOutcome enhanceDetail(Phase9Endgame ctx, int type, IntSupplier rollBps)
+      throws Exception {
     Phase9Endgame.require(type >= 0 && type < TOLERANCE_TYPE_COUNT && rollBps != null);
     return ctx.write(connection -> {
       Phase9Endgame.require(Phase9Endgame.one(connection,
@@ -218,7 +251,7 @@ public final class Phase9ForceActivities {
     });
   }
 
-  private static int applyEnhanceOutcome(
+  private static EnhanceOutcome applyEnhanceOutcome(
       Connection connection, long owner, int type, int lvl, IntSupplier rollBps) throws SQLException {
     String pityKey = PITY_KEY_PREFIX + type;
     int pity = readPity(connection, owner, pityKey);
@@ -231,10 +264,10 @@ public final class Phase9ForceActivities {
       if (pity > 0) {
         writePity(connection, owner, pityKey, 0);
       }
-      return lvl + 1;
+      return new EnhanceOutcome(lvl + 1, true);
     }
     writePity(connection, owner, pityKey, pity + 1);
-    return lvl;
+    return new EnhanceOutcome(lvl, false);
   }
 
   private static int readPity(Connection connection, long owner, String pityKey) throws SQLException {
@@ -311,10 +344,29 @@ public final class Phase9ForceActivities {
     return querySnapshot(db, characterId).aggregatedStats();
   }
 
-  /** 聚合查询角色所有已激活力量方块的总属性加成（严格基于静态目录、强化等级与当前已确认词条）。 */
+  /** 聚合查询角色所有已激活力量方块的总属性加成（严格基于静态目录、强化等级与当前已确认词条，输出 DefaultStatusData 标准键名）。 */
   public static Map<String, Double> aggregateActiveStats(
       Database db, long characterId, String resourceRoot) throws SQLException {
     return querySnapshot(db, characterId, resourceRoot).aggregatedStats();
+  }
+
+  /** 旧键兼容入口（保留 cube.* 与 tolerance.* 前缀，供历史测试或外部工具对照）。 */
+  public static Map<String, Double> aggregateActiveStatsLegacy(Database db, long characterId)
+      throws SQLException {
+    return aggregateActiveStatsLegacy(db, characterId, System.getProperty("jfzr.resourceRoot"));
+  }
+
+  /** 旧键兼容入口（保留 cube.* 与 tolerance.* 前缀）。 */
+  public static Map<String, Double> aggregateActiveStatsLegacy(
+      Database db, long characterId, String resourceRoot) throws SQLException {
+    Phase9ForceCatalog catalog =
+        (resourceRoot == null || resourceRoot.isBlank()) ? null : Phase9ForceCatalog.from(resourceRoot);
+    try (Connection conn = db.open()) {
+      List<ForceEntryState> forces = readForces(conn, characterId);
+      List<CubeState> cubes = readCubes(conn, characterId);
+      Map<Integer, Integer> tol = readTolerance(conn, characterId);
+      return aggregateStats(conn, characterId, forces, cubes, tol, catalog, true);
+    }
   }
 
   /** 查询角色各耐受强化类型的当前保底累计次数。 */
@@ -398,6 +450,18 @@ public final class Phase9ForceActivities {
       Map<Integer, Integer> tol,
       Phase9ForceCatalog catalog)
       throws SQLException {
+    return aggregateStats(conn, owner, forces, cubes, tol, catalog, false);
+  }
+
+  private static Map<String, Double> aggregateStats(
+      Connection conn,
+      long owner,
+      List<ForceEntryState> forces,
+      List<CubeState> cubes,
+      Map<Integer, Integer> tol,
+      Phase9ForceCatalog catalog,
+      boolean legacyKeys)
+      throws SQLException {
     Map<String, Double> totals = new TreeMap<>();
     Set<Integer> activeCubes = new HashSet<>();
     for (ForceEntryState force : forces) {
@@ -413,15 +477,29 @@ public final class Phase9ForceActivities {
       if (activeCubes.contains(cube.slot())
           && !cube.statName().isBlank()
           && cube.statValue() != 0.0f) {
-        totals.merge("cube." + cube.statName(), (double) cube.statValue(), Double::sum);
+        String key = legacyKeys ? ("cube." + cube.statName()) : normalizeCubeStatKey(cube.statName());
+        totals.merge(key, (double) cube.statValue(), Double::sum);
       }
     }
     tol.forEach((type, lvl) -> {
       if (lvl > 0) {
-        totals.merge("tolerance." + type, (double) lvl, Double::sum);
+        String key = legacyKeys ? ("tolerance." + type) : toleranceStatusKey(type);
+        if (key != null) {
+          totals.merge(key, (double) lvl, Double::sum);
+        }
       }
     });
     return Map.copyOf(totals);
+  }
+
+  static String normalizeCubeStatKey(String statName) {
+    return statName.startsWith("cube.") ? statName.substring(5) : statName;
+  }
+
+  static String toleranceStatusKey(int type) {
+    return (type >= 0 && type < TOLERANCE_STATUS_KEYS.size())
+        ? TOLERANCE_STATUS_KEYS.get(type)
+        : null;
   }
 
   private static void addActiveForceStats(

@@ -1,0 +1,463 @@
+/* 【模块职责】验证 RefreshWorldBoss (0x1ABF) 闭环推送与 6 条 RankSystem 世界领主装配及反假成功契约。
+ * 【上游入口与下游输出】调用 RaidInstanceService.handlePacket、WorldBossQueries.handleRankSystemPacket 与 P12BinaryWireCodec。
+ * 【线程模型与不变量】隔离临时 SQLite 库与 Netty EmbeddedChannel；空库零建表，0x7C2B 失败全返回非零错误码。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】改动世界领主刷新、排行装配或领奖映射后重跑本测试与全部既有 WorldBoss 回归。
+ */
+
+package org.jfzr.world.zenithboss;
+
+import io.netty.buffer.ByteBuf;
+import io.netty.channel.embedded.EmbeddedChannel;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.SQLException;
+import java.time.Instant;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import org.jfzr.balance.SoloBalance;
+import org.jfzr.crypto.CryptorFactory;
+import org.jfzr.crypto.ICryptor;
+import org.jfzr.data.Database;
+import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.protocol.FrameCodec;
+import org.jfzr.protocol.NativeStructuredCodec;
+import org.jfzr.protocol.P12BinaryWireCodec;
+import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketWriter;
+import org.jfzr.pvp.RaidInstanceService;
+import org.jfzr.session.Session;
+import org.jfzr.session.Stage;
+import org.jfzr.util.SlotKey;
+
+public final class WorldBossRefreshAndRankRegression {
+  private WorldBossRefreshAndRankRegression() {}
+
+  public static void main(String[] args) throws Exception {
+    verifyRefreshWorldBossEmptyActiveAndOverdue();
+    verifyRefreshWorldBossEncryptedAndNullChannel();
+    verifyRankSystemPaginationAndResultIsolation();
+    verifyDamageRewardAntiFakeSuccessAndAuthoritativeClaim();
+    System.out.println("PASS WorldBossRefreshAndRankRegression: all 4 suites passed");
+  }
+
+  private static void verifyRefreshWorldBossEmptyActiveAndOverdue() throws Exception {
+    Path tmpDir = Files.createTempDirectory("wb-refresh-1abf-");
+    try (Database db = openDb(tmpDir)) {
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      EmbeddedChannel channel = new EmbeddedChannel();
+      Session session = new Session("wb-test", channel, Stage.GAME);
+      Packet req = new Packet(RaidInstanceService.OP_REFRESH_WORLD_BOSS, new byte[0]);
+
+      // 1. Empty DB: Result=0, INACTIVE, no table created, 0xD479 & 0x9ED3 pushed.
+      Map<String, Object> emptyOv = new LinkedHashMap<>();
+      RaidInstanceService.handlePacket(dao, 101, session, req, emptyOv);
+      check(Integer.valueOf(0).equals(emptyOv.get("Result")), "empty 0x1ABF Result=0");
+      check("INACTIVE".equals(emptyOv.get("WindowStatus")), "empty WindowStatus=INACTIVE");
+      check(Long.valueOf(0L).equals(emptyOv.get("RemainingSeconds")), "empty RemainingSeconds=0");
+      check(Long.valueOf(0L).equals(emptyOv.get("Hp")), "empty Hp=0");
+      try (Connection conn = db.open()) {
+        check(!WorldBossService.hasSchema(conn), "empty 0x1ABF must not create wb_instances");
+      }
+      Packet[] emptyFrames = readTwoFrames(channel);
+      check(emptyFrames[0].opcode() == 0xD479 && emptyFrames[1].opcode() == 0x9ED3,
+          "empty 0x1ABF must push 0xD479 then 0x9ED3");
+      var emptyInfo = NativeStructuredCodec.decode(0xD479, emptyFrames[0].body());
+      var emptyRew = NativeStructuredCodec.decode(0x9ED3, emptyFrames[1].body());
+      check(Long.valueOf(0L).equals(emptyInfo.values().get("Hp")), "empty 0xD479 Hp=0");
+      check(Long.valueOf(0L).equals(emptyRew.values().get("IsReceivable")), "empty 0x9ED3 not receivable");
+
+      // 2. Active instance: live Hp, RemainingSeconds > 0, WindowStatus=ACTIVE.
+      Instant now = Instant.now();
+      var active = WorldBossService.spawnInstance(
+          db, 2, 70, "StageWB", "NpcWB", 10_000L,
+          now.minusSeconds(30), now.plusSeconds(600), now);
+      WorldBossService.recordDamage(
+          db, active.instanceId(), 101L, "Hero101", 500L, 3, 2_500L, now);
+
+      Map<String, Object> activeOv = new LinkedHashMap<>();
+      RaidInstanceService.handlePacket(dao, 101, session, req, activeOv);
+      check(Integer.valueOf(0).equals(activeOv.get("Result")), "active 0x1ABF Result=0");
+      check(Integer.valueOf(2).equals(activeOv.get("BossIndex")), "active BossIndex=2");
+      check(Integer.valueOf(70).equals(activeOv.get("BossLevel")), "active BossLevel=70");
+      check(Long.valueOf(7_500L).equals(activeOv.get("Hp")), "active Hp=7500");
+      check("ACTIVE".equals(activeOv.get("WindowStatus")), "active WindowStatus=ACTIVE");
+      long rem = ((Number) activeOv.get("RemainingSeconds")).longValue();
+      check(rem > 500L && rem <= 600L, "active RemainingSeconds in (500,600], got " + rem);
+
+      Packet[] activeFrames = readTwoFrames(channel);
+      check(activeFrames[0].opcode() == 0xD479 && activeFrames[1].opcode() == 0x9ED3,
+          "active 0x1ABF pushes 0xD479 & 0x9ED3");
+      var activeInfo = NativeStructuredCodec.decode(0xD479, activeFrames[0].body());
+      check(Long.valueOf(7_500L).equals(activeInfo.values().get("Hp")), "0xD479 Hp=7500");
+      check(Long.valueOf(2_500L).equals(activeInfo.values().get("DealtDamage")),
+          "0xD479 DealtDamage=2500");
+
+      // 3. Overdue active instance: lazily transitions to EXPIRED and pushes receivable 0x9ED3.
+      Instant pastStart = now.minusSeconds(1200);
+      Instant pastEnd = now.minusSeconds(60);
+      var overdue = WorldBossService.spawnInstance(
+          db, 3, 75, "StageOld", "NpcOld", 5_000L, pastStart, pastEnd, pastStart.plusSeconds(10));
+      // Expire active first so latestInstance sees overdue after we clear active.
+      try (Connection conn = db.open(); var st = conn.createStatement()) {
+        st.executeUpdate("DELETE FROM wb_instances WHERE instance_id=" + active.instanceId());
+      }
+      WorldBossService.recordDamage(
+          db, overdue.instanceId(), 101L, "Hero101", 500L, 3, 1_200L, pastStart.plusSeconds(20));
+
+      Map<String, Object> expOv = new LinkedHashMap<>();
+      RaidInstanceService.handlePacket(dao, 101, session, req, expOv);
+      check(Integer.valueOf(0).equals(expOv.get("Result")), "overdue 0x1ABF Result=0");
+      check("EXPIRED".equals(expOv.get("WindowStatus")), "overdue WindowStatus=EXPIRED");
+      check(Long.valueOf(0L).equals(expOv.get("RemainingSeconds")), "overdue RemainingSeconds=0");
+      try (Connection conn = db.open()) {
+        var reloaded = WorldBossService.findById(conn, overdue.instanceId()).orElseThrow();
+        check("EXPIRED".equals(reloaded.status()), "wb_instances lazily updated to EXPIRED");
+      }
+      Packet[] expFrames = readTwoFrames(channel);
+      var expRew = NativeStructuredCodec.decode(0x9ED3, expFrames[1].body());
+      check(Long.valueOf(1L).equals(expRew.values().get("IsReceivable")),
+          "overdue 0x9ED3 must be receivable for contributor");
+      channel.close();
+      System.out.println("Suite 1 (0x1ABF empty/active/overdue closure): PASS");
+    } finally {
+      deleteTree(tmpDir);
+    }
+  }
+
+  private static void verifyRefreshWorldBossEncryptedAndNullChannel() throws Exception {
+    Path tmpDir = Files.createTempDirectory("wb-refresh-crypt-");
+    try (Database db = openDb(tmpDir)) {
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      Packet req = new Packet(RaidInstanceService.OP_REFRESH_WORLD_BOSS, new byte[0]);
+
+      // Null session and null channel must not throw NPE.
+      Map<String, Object> noChanOv = new LinkedHashMap<>();
+      RaidInstanceService.handlePacket(dao, 101, null, req, noChanOv);
+      check(Integer.valueOf(0).equals(noChanOv.get("Result")), "null session safe");
+      Session nullChanSession = new Session("no-chan", null, Stage.GAME);
+      Map<String, Object> noChanOv2 = new LinkedHashMap<>();
+      RaidInstanceService.handlePacket(dao, 101, nullChanSession, req, noChanOv2);
+      check(Integer.valueOf(0).equals(noChanOv2.get("Result")), "null channel safe");
+
+      // Encrypted channel: verify frames are encrypted at CRYPT_OFFSET and decrypt cleanly.
+      EmbeddedChannel channel = new EmbeddedChannel();
+      Session encSession = new Session("wb-crypt", channel, Stage.GAME);
+      encSession.enableCrypt(12345, 67890);
+      ICryptor clientDec = CryptorFactory.clientUplink(67890);
+
+      Map<String, Object> encOv = new LinkedHashMap<>();
+      RaidInstanceService.handlePacket(dao, 101, encSession, req, encOv);
+      check(Integer.valueOf(0).equals(encOv.get("Result")), "encrypted 0x1ABF Result=0");
+      for (int expectedOp : new int[] {0xD479, 0x9ED3}) {
+        ByteBuf buf = channel.readOutbound();
+        check(buf != null, "expected encrypted frame for 0x" + Integer.toHexString(expectedOp));
+        byte[] raw = new byte[buf.readableBytes()];
+        buf.readBytes(raw);
+        buf.release();
+        clientDec.decodeInPlace(raw, FrameCodec.CRYPT_OFFSET, raw.length - FrameCodec.CRYPT_OFFSET);
+        check(FrameCodec.peekOpcode(raw) == expectedOp,
+            "decrypted opcode must match 0x" + Integer.toHexString(expectedOp));
+      }
+      channel.close();
+      System.out.println("Suite 2 (0x1ABF encrypted & null-channel safety): PASS");
+    } finally {
+      deleteTree(tmpDir);
+    }
+  }
+
+  private static void verifyRankSystemPaginationAndResultIsolation() throws Exception {
+    for (int op : WorldBossQueries.RANK_SYSTEM_OPCODES) {
+      check(WorldBossQueries.supportsRankSystemOpcode(op), "supports 0x" + Integer.toHexString(op));
+    }
+    check(!WorldBossQueries.supportsRankSystemOpcode(0x0492), "must not claim non-WB opcode");
+
+    Path tmpDir = Files.createTempDirectory("wb-rank-pack-");
+    try (Database db = openDb(tmpDir)) {
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      Instant t0 = Instant.parse("2026-12-22T12:00:00Z");
+      var inst = WorldBossService.spawnInstance(
+          db, 4, 65, "StageR", "NpcR", 100_000L, t0, t0.plusSeconds(600), t0);
+
+      // Seed 12 players across 3 guilds; char 102 is individual rank #2 (dmg 9000) in guild 200
+      // whose guild total is #1 (25000 = 8000+9000+8000), while guild 100 has 10000 (#2)
+      // and guild 300 has 5000 (#3).
+      WorldBossService.recordDamage(db, inst.instanceId(), 101L, "P1", 100L, 1, 10_000L, t0.plusSeconds(1));
+      WorldBossService.recordDamage(db, inst.instanceId(), 102L, "P2", 200L, 2, 9_000L, t0.plusSeconds(2));
+      WorldBossService.recordDamage(db, inst.instanceId(), 103L, "P3", 200L, 3, 8_000L, t0.plusSeconds(3));
+      WorldBossService.recordDamage(db, inst.instanceId(), 104L, "P4", 200L, 4, 8_000L, t0.plusSeconds(4));
+      WorldBossService.recordDamage(db, inst.instanceId(), 105L, "P5", 300L, 5, 5_000L, t0.plusSeconds(5));
+      for (int i = 6; i <= 11; i++) {
+        WorldBossService.recordDamage(
+            db, inst.instanceId(), 100L + i, "P" + i, 0L, 1, 1_000L - i * 10L, t0.plusSeconds(i));
+      }
+      // Finisher char 112 kills the boss (remaining HP = 54,490 -> deals 54,490 and becomes rank #1).
+      var kill = WorldBossService.recordDamage(
+          db, inst.instanceId(), 112L, "Finisher", 0L, 7, 100_000L, t0.plusSeconds(20));
+      check(kill.killedNow(), "boss killed by char 112");
+
+      // 0x0547 Individual rank page 2 of 2 (12 total).
+      Map<String, Object> indivOv = new LinkedHashMap<>();
+      Packet indivReq = new Packet(WorldBossQueries.OP_WB_INDIV_RANK, new PacketWriter().u32(2).toByteArray());
+      WorldBossQueries.handleRankSystemPacket(dao, 102, null, indivReq, indivOv, null, t0.plusSeconds(30));
+      var indivDec = roundTrip(WorldBossQueries.OP_WB_INDIV_RANK, indivOv);
+      check(Long.valueOf(0L).equals(indivDec.get("Result")), "0x0547 Result=0");
+      check(Long.valueOf(2L).equals(indivDec.get("PageIndex")), "0x0547 PageIndex=2");
+      check(Long.valueOf(2L).equals(indivDec.get("PageCount")), "0x0547 PageCount=2");
+      check(Long.valueOf(12L).equals(indivDec.get("TotalCount")), "0x0547 TotalCount=12");
+
+      // 0x0806 Guild rank (3 guilds -> 1 page).
+      Map<String, Object> guildOv = new LinkedHashMap<>();
+      Packet guildReq = new Packet(WorldBossQueries.OP_WB_GUILD_RANK, new PacketWriter().u32(1).toByteArray());
+      WorldBossQueries.handleRankSystemPacket(dao, 102, null, guildReq, guildOv, null, t0.plusSeconds(30));
+      var guildDec = roundTrip(WorldBossQueries.OP_WB_GUILD_RANK, guildOv);
+      check(Long.valueOf(0L).equals(guildDec.get("Result")), "0x0806 Result=0");
+      check(Long.valueOf(1L).equals(guildDec.get("PageIndex")), "0x0806 PageIndex=1");
+      check(Long.valueOf(1L).equals(guildDec.get("PageCount")), "0x0806 PageCount=1");
+      check(Long.valueOf(3L).equals(guildDec.get("TotalCount")), "0x0806 TotalCount=3");
+
+      // 0x1032 Individual my rank (char 111 is rank #12 -> page 2).
+      Map<String, Object> myOv = new LinkedHashMap<>();
+      Packet myReq = new Packet(WorldBossQueries.OP_WB_INDIV_MY, new byte[0]);
+      WorldBossQueries.handleRankSystemPacket(dao, 111, null, myReq, myOv, null, t0.plusSeconds(30));
+      var myDec = roundTrip(WorldBossQueries.OP_WB_INDIV_MY, myOv);
+      check(Long.valueOf(0L).equals(myDec.get("Result")), "0x1032 Result=0");
+      check(Long.valueOf(2L).equals(myDec.get("PageIndex")), "0x1032 PageIndex=2 for rank #12");
+      check(Long.valueOf(12L).equals(myDec.get("TotalCount")), "0x1032 TotalCount=12");
+
+      // 0x8C25 Contribution list.
+      Map<String, Object> contribOv = new LinkedHashMap<>();
+      Packet contribReq = new Packet(WorldBossQueries.OP_WB_CONTRIB, new PacketWriter().u32(1).toByteArray());
+      WorldBossQueries.handleRankSystemPacket(dao, 102, null, contribReq, contribOv, null, t0.plusSeconds(30));
+      var contribDec = roundTrip(WorldBossQueries.OP_WB_CONTRIB, contribOv);
+      check(Long.valueOf(1L).equals(contribDec.get("Type")), "0x8C25 Type=1");
+      check(Long.valueOf(0L).equals(contribDec.get("PlayerRank")), "0x8C25 empty PlayerRank");
+      check(Long.valueOf(0L).equals(contribDec.get("GuildRank")), "0x8C25 empty GuildRank");
+
+      // 0xB010 GetWorldBossResult: Individual (rank 3, total 12, dmg 9000) vs Guild (rank 1, total 3, dmg 25000).
+      Map<String, Object> resOv = new LinkedHashMap<>();
+      Packet resReq = new Packet(WorldBossQueries.OP_WB_RESULT, new byte[0]);
+      WorldBossQueries.handleRankSystemPacket(dao, 102, null, resReq, resOv, null, t0.plusSeconds(30));
+      var resDec = roundTrip(WorldBossQueries.OP_WB_RESULT, resOv);
+      check(Long.valueOf(4L).equals(resDec.get("Index")), "0xB010 Index=4");
+      check(Long.valueOf(65L).equals(resDec.get("Level")), "0xB010 Level=65");
+      check(Long.valueOf(0L).equals(resDec.get("HpPercent")), "0xB010 HpPercent=0");
+      check("Finisher".equals(resDec.get("PlayerName")), "0xB010 FinishData.PlayerName=Finisher");
+      check(Long.valueOf(7L).equals(resDec.get("ClassType")), "0xB010 ClassType=7");
+      check(Boolean.TRUE.equals(resDec.get("IsOvercome")), "0xB010 IsOvercome=true");
+      // Individual fields (indices 10,11,12 -> first occurrence uses base name in decodeFields)
+      check(Long.valueOf(3L).equals(resDec.get("Rank")), "0xB010 Individual.Rank=3");
+      check(Long.valueOf(12L).equals(resDec.get("TotalRank")), "0xB010 Individual.TotalRank=12");
+      check(Long.valueOf(9_000L).equals(resDec.get("Contribute")), "0xB010 Individual.Contribute=9000");
+      // Guild fields (indices 14,15,16 -> duplicate names use indexedKey in decodeFields)
+      check(Long.valueOf(1L).equals(resDec.get("Rank_14")), "0xB010 Guild.Rank=1 (no collision)");
+      check(Long.valueOf(3L).equals(resDec.get("TotalRank_15")), "0xB010 Guild.TotalRank=3");
+      check(Long.valueOf(25_000L).equals(resDec.get("Contribute_16")), "0xB010 Guild.Contribute=25000");
+      System.out.println("Suite 3 (RankSystem 0x0547/0x0806/0x1032/0x8C25/0xB010 wire): PASS");
+    } finally {
+      deleteTree(tmpDir);
+    }
+  }
+
+  private static void verifyDamageRewardAntiFakeSuccessAndAuthoritativeClaim() throws Exception {
+    WorldBossCatalog catalog = singleItemCatalog("Item_WB_Reward", 2);
+    Path tmpDir = Files.createTempDirectory("wb-claim-7c2b-");
+    try (Database db = openDb(tmpDir)) {
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      Instant t0 = Instant.parse("2026-12-22T14:00:00Z");
+      Packet claimReq = new Packet(WorldBossQueries.OP_WB_DMG_REWARD, new byte[0]);
+
+      // 1. Invalid character -> non-zero.
+      assertClaimCode(dao, 0, claimReq, catalog, t0, WorldBossQueries.ERR_INVALID_CHARACTER);
+      // 2. Missing catalog -> non-zero (never fake success!).
+      assertClaimCode(dao, 101, claimReq, null, t0, WorldBossQueries.ERR_CATALOG_UNAVAILABLE);
+      // 3. Empty DB -> ERR_NOT_FOUND and no schema created.
+      assertClaimCode(dao, 101, claimReq, catalog, t0, WorldBossQueries.ERR_NOT_FOUND);
+      try (Connection conn = db.open()) {
+        check(!WorldBossService.hasSchema(conn), "empty 0x7C2B must not create schema");
+      }
+
+      // 4. Active boss -> ERR_NOT_FINISHED.
+      var wb1 = WorldBossService.spawnInstance(
+          db, 0, 1, "S1", "N1", 1000L, t0, t0.plusSeconds(300), t0);
+      WorldBossService.recordDamage(db, wb1.instanceId(), 101L, "Hero101", 0L, 1, 400L, t0.plusSeconds(5));
+      WorldBossService.recordDamage(db, wb1.instanceId(), 102L, "Hero102", 0L, 1, 200L, t0.plusSeconds(6));
+      assertClaimCode(dao, 101, claimReq, catalog, t0.plusSeconds(10), WorldBossQueries.ERR_NOT_FINISHED);
+
+      // Kill wb1.
+      WorldBossService.recordDamage(db, wb1.instanceId(), 101L, "Hero101", 0L, 1, 400L, t0.plusSeconds(20));
+
+      // 5. Non-contributor -> ERR_NO_CONTRIBUTION.
+      assertClaimCode(dao, 999, claimReq, catalog, t0.plusSeconds(25), WorldBossQueries.ERR_NO_CONTRIBUTION);
+
+      // 6. Inventory full -> ERR_INVENTORY_FULL + atomic rollback.
+      seedInventory(db, 101L, 1);
+      seedItem(db, 5101L, "Item_WB_Reward", "CONSUME_TAB", 99);
+      try (Connection conn = db.open(); var st = conn.createStatement()) {
+        st.execute("INSERT INTO character_inventory("
+            + "character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,"
+            + "grade,durability,stack_count,equipped,tab) VALUES(101,"
+            + SlotKey.of(0) + ",0,10,0,'Filler',9001,'LOW',0,1,0,1)");
+      }
+      assertClaimCode(dao, 101, claimReq, catalog, t0.plusSeconds(30), WorldBossQueries.ERR_INVENTORY_FULL);
+      check(inventoryCount(db, 101L, "Item_WB_Reward") == 0, "no item granted on inventory_full");
+
+      // 7. Free slot -> normal claim succeeds with Result=0 and item granted in character_inventory.
+      try (Connection conn = db.open(); var st = conn.createStatement()) {
+        st.executeUpdate("DELETE FROM character_inventory WHERE character_id=101 AND slot_index=0");
+      }
+      assertClaimCode(dao, 101, claimReq, catalog, t0.plusSeconds(35), WorldBossQueries.RESULT_OK);
+      check(inventoryCount(db, 101L, "Item_WB_Reward") == 1, "reward item granted via RewardInventory");
+
+      // 8. Duplicate claim -> ERR_ALREADY_CLAIMED, item not duplicated.
+      assertClaimCode(dao, 101, claimReq, catalog, t0.plusSeconds(40), WorldBossQueries.ERR_ALREADY_CLAIMED);
+      check(inventoryCount(db, 101L, "Item_WB_Reward") == 1, "duplicate claim must not add items");
+
+      // 9. Superseded window: char 102 did not claim wb1, then wb2 spawns -> ERR_WINDOW_SUPERSEDED.
+      Instant t2 = t0.plusSeconds(600);
+      WorldBossService.spawnInstance(db, 0, 1, "S2", "N2", 1000L, t2, t2.plusSeconds(300), t2);
+      assertClaimCode(dao, 102, claimReq, catalog, t2.plusSeconds(10), WorldBossQueries.ERR_WINDOW_SUPERSEDED);
+      System.out.println("Suite 4 (0x7C2B anti-fake-success & authoritative claim): PASS");
+    } finally {
+      deleteTree(tmpDir);
+    }
+  }
+
+  private static void assertClaimCode(
+      P12WaveStateDao dao, int characterId, Packet req,
+      WorldBossCatalog catalog, Instant now, int expectedCode) {
+    Map<String, Object> ov = new LinkedHashMap<>();
+    WorldBossQueries.handleRankSystemPacket(dao, characterId, null, req, ov, catalog, now);
+    var dec = roundTrip(WorldBossQueries.OP_WB_DMG_REWARD, ov);
+    long actual = ((Number) dec.get("Result")).longValue();
+    check(actual == expectedCode,
+        "0x7C2B expected Result=" + expectedCode + ", got " + actual + " (ov=" + ov + ")");
+  }
+
+  private static Map<String, Object> roundTrip(int c2sOpcode, Map<String, Object> overrides) {
+    var schema = P12BinaryWireCodec.route(c2sOpcode);
+    check(schema != null && schema.emitsReply(), "schema must exist for 0x" + Integer.toHexString(c2sOpcode));
+    Packet encoded = P12BinaryWireCodec.encodeReply(schema, overrides);
+    return P12BinaryWireCodec.decodeReply(schema, encoded.body());
+  }
+
+  private static Packet[] readTwoFrames(EmbeddedChannel channel) {
+    Packet[] out = new Packet[2];
+    for (int i = 0; i < 2; i++) {
+      ByteBuf buf = channel.readOutbound();
+      check(buf != null, "expected outbound frame #" + i);
+      byte[] raw = new byte[buf.readableBytes()];
+      buf.readBytes(raw);
+      buf.release();
+      int op = FrameCodec.peekOpcode(raw);
+      byte[] body = new byte[raw.length - FrameCodec.HEADER_LEN];
+      System.arraycopy(raw, FrameCodec.HEADER_LEN, body, 0, body.length);
+      out[i] = new Packet(op, body);
+    }
+    check(channel.readOutbound() == null, "expected exactly 2 frames");
+    return out;
+  }
+
+  private static Database openDb(Path tmpDir) {
+    return new Database(tmpDir.resolve("wb.db").toString(),
+        new SoloBalance(true, 0, 0, 0, 1, 150, 0));
+  }
+
+  private static void seedInventory(Database db, long characterId, int slotSize) throws SQLException {
+    try (Connection conn = db.open(); var st = conn.createStatement()) {
+      st.execute("CREATE TABLE game_character(id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL,"
+          + " name TEXT NOT NULL, level INTEGER NOT NULL DEFAULT 60)");
+      st.execute("INSERT INTO game_character VALUES(" + characterId + ", 1, 'Hero', 60)");
+      st.execute("CREATE TABLE character_inventory_expansion("
+          + "character_id INTEGER PRIMARY KEY, paid_expand_level INTEGER NOT NULL DEFAULT 0)");
+      st.execute("CREATE TABLE InventoryExtendLevelInfo("
+          + "ExpandLevel INTEGER, SlotSize INTEGER, CashInventoryNumber INTEGER, src_file TEXT)");
+      st.execute("INSERT INTO InventoryExtendLevelInfo VALUES(1, " + slotSize
+          + ", 0, 'GeneralInfo_CN.xml')");
+      st.execute("CREATE TABLE inventory_tab_map(code TEXT, tab_value INTEGER, scope TEXT)");
+      st.execute("INSERT INTO inventory_tab_map VALUES('CONSUME_TAB', 1, 'ROLE')");
+      st.execute("CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT, InventoryTab TEXT,"
+          + " MaxStackCount INTEGER, MaxPossessionLimit INTEGER, Grade TEXT,"
+          + " EquipInfo_MaxDurability REAL)");
+      st.execute("CREATE TABLE character_inventory("
+          + "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL,"
+          + " slot_key INTEGER NOT NULL, slot_index INTEGER NOT NULL, item_serial INTEGER NOT NULL,"
+          + " item_serial_hi INTEGER NOT NULL DEFAULT 0, item_id TEXT NOT NULL,"
+          + " item_row_id INTEGER NOT NULL DEFAULT 0, grade TEXT DEFAULT 'LOW',"
+          + " durability REAL NOT NULL DEFAULT 0, stack_count INTEGER NOT NULL DEFAULT 1,"
+          + " equipped INTEGER NOT NULL DEFAULT 0, tab INTEGER NOT NULL DEFAULT 0,"
+          + " option_choice TEXT)");
+    }
+  }
+
+  private static void seedItem(Database db, long rowId, String id, String tabCode, int maxStack)
+      throws SQLException {
+    try (Connection conn = db.open();
+        var ps = conn.prepareStatement("INSERT INTO ItemInfo VALUES(?,?,?,?,0,'HIGH',0)")) {
+      ps.setLong(1, rowId);
+      ps.setString(2, id);
+      ps.setString(3, tabCode);
+      ps.setInt(4, maxStack);
+      ps.executeUpdate();
+    }
+  }
+
+  private static int inventoryCount(Database db, long characterId, String itemId) throws SQLException {
+    try (Connection conn = db.open();
+        var ps = conn.prepareStatement(
+            "SELECT count(*) FROM character_inventory WHERE character_id=? AND item_id=?")) {
+      ps.setLong(1, characterId);
+      ps.setString(2, itemId);
+      try (var rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
+    }
+  }
+
+  private static WorldBossCatalog singleItemCatalog(String itemId, int qty) {
+    String xml = """
+        <allm><WorldBossInfo>
+          <Enable value='true'/>
+          <Schedules>
+            <item><key value='Monday'/><value/></item><item><key value='Tuesday'/><value/></item>
+            <item><key value='Wednesday'/><value/></item><item><key value='Thursday'/><value/></item>
+            <item><key value='Friday'/><value/></item><item><key value='Sunday'/><value/></item>
+            <item><key value='Saturday'/><value><item><StartHourMinute value='(21,45)'/>
+              <PlayTime value='300'/><NeedMembers value='1'/></item></value></item>
+          </Schedules>
+          <BossList><item><key value='0'/><value>
+            <Name value='s'/><Cautions value='s'/><StageId value='S'/><NpcId value='N'/>
+            <BackImagePath value=''/><BossImagePath value=''/>
+          </value></item></BossList>
+          <HpPerLevel><item><key value='1'/><value value='1000'/></item></HpPerLevel>
+          <DamageDivideFactor value='200'/><ElementalBonusRate value='1'/><PhysicalBonusRate value='1'/>
+          <UpdateInterval value='1'/>
+          <RewardPerLevel><item>
+            <Range value='(1,1)'/><FinishRewardId value='FinishR'/>
+            <DamageRewards><item><key value='0'/><value value='NoneR'/></item></DamageRewards>
+            <GuildRankRewards><item><key value='1'/><value value='FinishR'/></item></GuildRankRewards>
+            <PlayerRankRewards><item><ConditionRange value='(1,10)'/><RewardId value='NoneR'/></item></PlayerRankRewards>
+            <PlayerRankPercentRewards><item><ConditionRange value='(0,100)'/><RewardId value='NoneR'/></item></PlayerRankPercentRewards>
+          </item></RewardPerLevel>
+          <RewardItems>
+            <item><key value='FinishR'/><value><key value='%s'/><value value='%d'/></value></item>
+            <item><key value='NoneR'/><value><key value='%s'/><value value='%d'/></value></item>
+          </RewardItems>
+        </WorldBossInfo></allm>
+        """.formatted(itemId, qty, itemId, qty);
+    return WorldBossXml.read(xml.getBytes(StandardCharsets.UTF_8));
+  }
+
+  private static void check(boolean ok, String msg) {
+    if (!ok) {
+      throw new AssertionError("FAIL: " + msg);
+    }
+  }
+
+  private static void deleteTree(Path root) throws Exception {
+    try (var stream = Files.walk(root)) {
+      stream.sorted((a, b) -> b.compareTo(a)).forEach(p -> p.toFile().delete());
+    }
+  }
+}

@@ -17,6 +17,7 @@ final class StageMonsterRoster {
   final Map<Integer, String> pendingAlive = new ConcurrentHashMap<>();
   final Map<Integer, Integer> registryIndex = new ConcurrentHashMap<>();
   final Map<Integer, Boolean> destroyed = new ConcurrentHashMap<>();
+  final Map<Integer, float[]> lastValidPositions = new ConcurrentHashMap<>();
   final Map<Integer, Opponent> opponents = new java.util.HashMap<>();
   final Map<Integer, Integer> baseSerials = new java.util.HashMap<>();
   int nextBaseSerial = Integer.getInteger("jfzr.baseNpcSerialStart", 900000);
@@ -26,6 +27,9 @@ final class StageMonsterRoster {
    * phase.
    */
   final java.util.Set<Integer> phaseStarted = new java.util.HashSet<>();
+  final Map<Integer, String> summonedStages = new ConcurrentHashMap<>();
+  final java.util.Set<Integer> summonedDeadSerials = new java.util.HashSet<>();
+  final java.util.List<String> summonedDeaths = new java.util.ArrayList<>();
 
   StageMonsterRoster(StageCombatState room) {
     this.room = room;
@@ -183,6 +187,7 @@ final class StageMonsterRoster {
     }
     namesBySerial.remove(serial);
     registryIndex.remove(serial);
+    lastValidPositions.remove(serial);
     room.monsterHealth.retire(serial);
     room.toughness.remove(serial);
     room.physics.remove(serial);
@@ -330,10 +335,27 @@ final class StageMonsterRoster {
     }
   }
 
+  void recordValidPosition(int serial, float[] pos) {
+    if (pos == null || pos.length < 3
+        || !Float.isFinite(pos[0]) || !Float.isFinite(pos[1]) || !Float.isFinite(pos[2])) {
+      return;
+    }
+    if (pos[0] == 0.0f && pos[1] == 0.0f && pos[2] == 0.0f) {
+      return;
+    }
+    lastValidPositions.put(serial, new float[] {pos[0], pos[1], pos[2]});
+  }
+
+  float[] lastValidPosition(int serial) {
+    float[] saved = lastValidPositions.get(serial);
+    return saved == null ? null : new float[] {saved[0], saved[1], saved[2]};
+  }
+
   void markVisualCleanup(int[] actorSerials) {
     if (actorSerials != null) {
       for (int actorSerial : actorSerials) {
         room.sectors.alive.remove(actorSerial);
+        lastValidPositions.remove(actorSerial);
         destroyed.put(actorSerial, Boolean.TRUE);
       }
     }
@@ -367,5 +389,55 @@ final class StageMonsterRoster {
         return;
       }
     }
+  }
+
+  void registerSummonedNpc(int serial, String stageId) {
+    if (serial == 0 || stageId == null || stageId.isBlank()) {
+      return;
+    }
+    if (!room.detached) {
+      room.monsterHealth.requireOwner();
+      summonedStages.put(serial, stageId);
+      return;
+    }
+    synchronized (room) {
+      summonedStages.put(serial, stageId);
+    }
+  }
+
+  boolean isSummonedNpc(int serial) {
+    if (!room.detached) {
+      room.monsterHealth.requireOwner();
+      return summonedStages.containsKey(serial);
+    }
+    synchronized (room) {
+      return summonedStages.containsKey(serial);
+    }
+  }
+
+  void noteSummonedDeath(int serial) {
+    String stageId = summonedStages.remove(serial);
+    if (stageId != null && summonedDeadSerials.add(serial)) {
+      summonedDeaths.add(stageId);
+    }
+  }
+
+  List<String> takeSummonedDeaths() {
+    if (!room.detached) {
+      room.monsterHealth.requireOwner();
+      return drainSummonedDeaths();
+    }
+    synchronized (room) {
+      return drainSummonedDeaths();
+    }
+  }
+
+  private List<String> drainSummonedDeaths() {
+    if (summonedDeaths.isEmpty()) {
+      return List.of();
+    }
+    var batch = List.copyOf(summonedDeaths);
+    summonedDeaths.clear();
+    return batch;
   }
 }
