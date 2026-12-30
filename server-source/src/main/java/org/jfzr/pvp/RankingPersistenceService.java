@@ -102,6 +102,9 @@ public final class RankingPersistenceService {
       int rank, int guildId, String guildName, int guildLevel,
       String masterName, long totalScore, int memberCount) {}
 
+  public record VipRankEntry(
+      int rank, int characterId, String playerName, long useCashAmount, long requestTime) {}
+
   private record DpsSelfRank(DpsRankEntry entry, long totalCount) {}
 
   public static boolean supports(int opcode) {
@@ -315,16 +318,21 @@ public final class RankingPersistenceService {
     int op = packet.opcode();
     if (op == OP_GUILD_COMP_RANK || op == OP_GUILD_BOSS_RANK) {
       String mode = op == OP_GUILD_BOSS_RANK ? MODE_GUILD_BOSS : MODE_GUILD_COMPETITION;
-      fillGuildOverrides(dao, characterId, mode, overrides);
+      fillGuildOverrides(dao, characterId, op, mode, overrides);
       return;
     }
     if (op == OP_TOP100_DPS || op == OP_MY_DPS || op == OP_TOP100_DPS_STAGE
         || op == OP_MY_DPS_STAGE || op == OP_PAST_DPS || op == OP_WEEKLY_DPS_NAMES
         || op == OP_KIRENOS_TOP100 || op == OP_KIRENOS_MY || op == OP_KIRENOS_PAST) {
-      fillDpsOverrides(dao, characterId, overrides);
+      fillDpsOverrides(dao, characterId, op, overrides);
+      return;
+    }
+    if (op == OP_VIP_RANK) {
+      fillVipOverrides(dao, characterId, overrides);
       return;
     }
     fillZeroRankOverrides(overrides);
+    RankSystemContainerCodec.putEmptyArraysForOpcode(op, overrides);
     if (op == OP_WB_RESULT) {
       overrides.put("Index", 0L);
       overrides.put("HpPercent", 0L);
@@ -357,10 +365,11 @@ public final class RankingPersistenceService {
   }
 
   private static void fillDpsOverrides(
-      P12WaveStateDao dao, int characterId, Map<String, Object> overrides) {
+      P12WaveStateDao dao, int characterId, int opcode, Map<String, Object> overrides) {
     DpsSelfRank selfRank = findDpsRankAndTotal(dao, "GLOBAL", characterId);
     DpsRankEntry mine = selfRank.entry();
     long total = selfRank.totalCount();
+    List<DpsRankEntry> topEntries = total > 0L ? dpsLeaderboard(dao, "GLOBAL", 100) : List.of();
     overrides.put("Result", 0);
     overrides.put("TotalCount", total);
     overrides.put("TotalRankCount", total);
@@ -374,32 +383,42 @@ public final class RankingPersistenceService {
     overrides.put("PlayerId", mine == null ? "" : mine.playerName());
     overrides.put("PlayerName", mine == null ? "" : mine.playerName());
     overrides.put("PlayerLevel", mine == null ? 0L : (long) mine.level());
+    overrides.put("KnightsLevel", mine == null ? 0L : (long) mine.level());
     overrides.put("Level", mine == null ? 0L : (long) mine.level());
+    overrides.put("ClassType", mine == null ? 0 : mine.classType());
     overrides.put("Dps", mine == null ? 0L : mine.dps());
+    overrides.put("DpsInStage", mine == null ? 0L : mine.dps());
+    overrides.put("KnightsDps", mine == null ? 0L : mine.dps());
     overrides.put("Contribute", mine == null ? 0L : mine.dps());
+    overrides.put("StageGroupId", mine == null ? "" : mine.stageGroupId());
     overrides.put("GuildName", mine == null ? "" : mine.guildName());
+    overrides.put("IsOvercome", mine != null && mine.overcome());
+    RankSystemContainerCodec.putDpsArray(opcode, topEntries, overrides);
   }
 
   private static void fillGuildOverrides(
-      P12WaveStateDao dao, int characterId, String mode, Map<String, Object> overrides) {
+      P12WaveStateDao dao, int characterId, int opcode, String mode,
+      Map<String, Object> overrides) {
     long totalCount = 0L;
     GuildRankEntry target = null;
+    List<GuildRankEntry> topEntries = List.of();
     try (Connection conn = dao.database().open()) {
       if (PvpMatchService.hasTable(conn, "game_guild")) {
         totalCount = queryGuildTotal(conn);
         if (totalCount > 0L) {
+          topEntries = queryGuildLeaderboard(conn, mode, DEFAULT_SEASON_KEY, 100);
           target = querySelfGuildRank(conn, characterId, mode, DEFAULT_SEASON_KEY);
-          if (target == null) {
-            List<GuildRankEntry> top = queryGuildLeaderboard(conn, mode, DEFAULT_SEASON_KEY, 1);
-            target = top.isEmpty() ? null : top.get(0);
+          if (target == null && !topEntries.isEmpty()) {
+            target = topEntries.get(0);
           }
         }
       }
     } catch (SQLException failure) {
       throw new IllegalStateException("Failed to query guild overrides", failure);
     }
+    int encodedCount = RankSystemContainerCodec.putGuildArray(opcode, topEntries, overrides);
     overrides.put("Result", 0);
-    overrides.put("RankListCount", Math.min(100L, totalCount));
+    overrides.put("RankListCount", (long) encodedCount);
     overrides.put("TotalCount", totalCount);
     overrides.put("Rank", target == null ? 0L : (long) target.rank());
     overrides.put("GuildLevel", target == null ? 0L : (long) target.guildLevel());
@@ -407,6 +426,52 @@ public final class RankingPersistenceService {
     overrides.put("GuildMasterName", target == null ? "" : target.masterName());
     overrides.put("RatingPoint", target == null ? 0L : target.totalScore());
     overrides.put("WarPoint", target == null ? 0L : target.totalScore());
+  }
+
+  private static void fillVipOverrides(
+      P12WaveStateDao dao, int characterId, Map<String, Object> overrides) {
+    fillZeroRankOverrides(overrides);
+    List<VipRankEntry> topEntries = queryVipLeaderboard(dao, 100);
+    RankSystemContainerCodec.putVipArray(topEntries, overrides);
+    VipRankEntry mine = findVipSelf(topEntries, characterId);
+    overrides.put("RankNumber", mine == null ? 0L : (long) mine.rank());
+    overrides.put("PlayerName", mine == null ? "" : mine.playerName());
+    overrides.put("UseCashAmount", mine == null ? 0L : mine.useCashAmount());
+    overrides.put("RequestTime", 0L);
+  }
+
+  private static List<VipRankEntry> queryVipLeaderboard(P12WaveStateDao dao, int limit) {
+    if (dao == null || limit <= 0) {
+      return List.of();
+    }
+    try (Connection conn = dao.database().open()) {
+      if (!PvpMatchService.hasTable(conn, "character_vip")
+          || !PvpMatchService.hasTable(conn, "game_character")) {
+        return List.of();
+      }
+      String sql = "SELECT v.character_id, COALESCE(c.name, ''), v.vip_point "
+          + "FROM character_vip v JOIN game_character c ON c.id = v.character_id "
+          + "WHERE v.vip_point > 0 ORDER BY v.vip_point DESC, v.character_id ASC LIMIT ?";
+      try (PreparedStatement ps = conn.prepareStatement(sql)) {
+        ps.setInt(1, Math.min(100, limit));
+        return OrderedResults.read(ps, (row, rank) -> new VipRankEntry(
+            rank, row.getInt(1), row.getString(2), row.getLong(3), 0L));
+      }
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Failed to query VIP leaderboard", failure);
+    }
+  }
+
+  private static VipRankEntry findVipSelf(List<VipRankEntry> entries, int characterId) {
+    if (characterId <= 0) {
+      return null;
+    }
+    for (VipRankEntry entry : entries) {
+      if (entry.characterId() == characterId) {
+        return entry;
+      }
+    }
+    return null;
   }
 
   private static long queryGuildTotal(Connection conn) throws SQLException {

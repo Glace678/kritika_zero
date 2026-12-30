@@ -401,6 +401,8 @@ public final class StageRankingHardeningRegression {
         new Packet(RankingPersistenceService.OP_GUILD_COMP_RANK, new byte[0]), compOv);
     check(Long.valueOf(120L).equals(compOv.get("TotalCount")), "0x5D80 TotalCount == 120");
     check(Long.valueOf(100L).equals(compOv.get("RankListCount")), "0x5D80 RankListCount == 100");
+    check(compOv.get("Infos") instanceof P12BinaryWireCodec.ContainerPayload infosPayload
+        && infosPayload.arrayItems().size() == 100, "0x5D80 Infos ContainerPayload size == 100");
     check(Long.valueOf(115L).equals(compOv.get("Rank")), "0x5D80 guild 115 real rank == 115");
     check(Long.valueOf(600L).equals(compOv.get("RatingPoint")), "0x5D80 guild 115 score == 600");
     check("Guild_115".equals(compOv.get("GuildName")), "0x5D80 guild 115 name");
@@ -421,6 +423,231 @@ public final class StageRankingHardeningRegression {
         RankingPersistenceService.DEFAULT_SEASON_KEY, 5);
     check(bossTop.size() == 5 && "Guild_120".equals(bossTop.get(0).guildName())
         && bossTop.get(0).totalScore() == 12_000L, "GUILD_BOSS top excludes S0 and COMPETITION");
+  }
+
+  private static String readWide(org.jfzr.protocol.PacketReader reader) {
+    int units = reader.u16();
+    byte[] raw = reader.bytes(units * 2);
+    return new String(raw, 0, Math.max(0, raw.length - 2), java.nio.charset.StandardCharsets.UTF_16LE);
+  }
+
+  private static Map<String, Object> dispatchAndDecodeRankSystem(
+      Database db, Session session, int opcode, int expectedElemType16, int expectedDateTag16) {
+    List<Packet> sink = new ArrayList<>();
+    boolean handled = P12WaveRouter.dispatch(db, session, new Packet(opcode, new byte[0]), sink::add);
+    check(handled, "rank dispatched op=0x" + Integer.toHexString(opcode));
+    check(sink.size() == 1, "rank single reply op=0x" + Integer.toHexString(opcode));
+    P12BinaryWireCodec.RouteSchema schema = P12BinaryWireCodec.route(opcode);
+    var reader = new org.jfzr.protocol.PacketReader(sink.get(0).body());
+    var decoded = new LinkedHashMap<String, Object>();
+    for (P12BinaryWireCodec.FieldSpec field : schema.fields()) {
+      Object value = switch (field.type()) {
+        case "bool" -> reader.u8() != 0;
+        case "u8", "i8" -> reader.u8();
+        case "u16", "i16" -> reader.u16();
+        case "u32", "i32" -> reader.u32();
+        case "u64", "i64" -> reader.u64();
+        case "wstring" -> readWide(reader);
+        case "date_time" -> {
+          check(reader.u16() == field.tag16(), "date tag " + field.name());
+          check(reader.u16() == P12BinaryWireCodec.DATETIME_TYPE_TAG, "date type " + field.name());
+          yield reader.u64();
+        }
+        case "struct_hdr" -> {
+          check(reader.u16() == field.tag16(), "struct tag " + field.name());
+          check(reader.u16() == field.type16(), "struct type " + field.name());
+          yield field.type16();
+        }
+        case "array" -> {
+          check(reader.u16() == field.tag16(), "array tag " + field.name());
+          check(reader.u16() == P12BinaryWireCodec.ARRAY_TYPE_TAG, "array type " + field.name());
+          int count = (int) reader.u32();
+          List<Map<String, Object>> items = new ArrayList<>(count);
+          for (int i = 0; i < count; i++) {
+            check(reader.u16() == P12BinaryWireCodec.itemTag16(i), "item tag " + i);
+            check(reader.u16() == expectedElemType16, "elem type16 op=0x" + Integer.toHexString(opcode));
+            items.add(readRankArrayElement(reader, expectedElemType16, expectedDateTag16));
+          }
+          yield items;
+        }
+        default -> throw new IllegalArgumentException("Unsupported rank wire type: " + field.type());
+      };
+      String key = decoded.containsKey(field.name()) ? field.indexedKey() : field.name();
+      decoded.put(key, value);
+    }
+    check(reader.remaining() == 0, "rank trailing bytes == 0 for op=0x" + Integer.toHexString(opcode));
+    return decoded;
+  }
+
+  private static Map<String, Object> readRankArrayElement(
+      org.jfzr.protocol.PacketReader reader, int elemType16, int dateTag16) {
+    Map<String, Object> row = new LinkedHashMap<>();
+    if (elemType16 == 26202) {
+      row.put("RankNumber", reader.u32());
+      row.put("OidPlayer", reader.u64());
+      row.put("PlayerId", readWide(reader));
+      row.put("PlayerLevel", reader.u32());
+      row.put("ClassType", reader.u32());
+      row.put("Dps", reader.u64());
+      row.put("GuildName", readWide(reader));
+      check(reader.u16() == dateTag16, "dps elem date tag");
+      check(reader.u16() == P12BinaryWireCodec.DATETIME_TYPE_TAG, "dps elem date type");
+      row.put("DateTime", reader.u64());
+      row.put("IsOvercome", reader.u8() != 0);
+      return row;
+    }
+    if (elemType16 == 21824) {
+      row.put("RankNumber", reader.u32());
+      row.put("OidPlayer", reader.u64());
+      row.put("PlayerId", readWide(reader));
+      row.put("PlayerLevel", reader.u32());
+      row.put("StageGroupId", readWide(reader));
+      row.put("ClassType", reader.u32());
+      row.put("DpsInStage", reader.u64());
+      row.put("IsOvercome", reader.u8() != 0);
+      return row;
+    }
+    if (elemType16 == 5252) {
+      row.put("Rank", reader.u32());
+      row.put("GuildLevel", reader.u32());
+      row.put("GuildName", readWide(reader));
+      row.put("GuildMasterName", readWide(reader));
+      row.put("RatingPoint", reader.u32());
+      row.put("WarPoint", reader.u32());
+      return row;
+    }
+    if (elemType16 == 18207) {
+      row.put("RankNumber", reader.u32());
+      row.put("PlayerName", readWide(reader));
+      row.put("UseCashAmount", reader.u32());
+      check(reader.u16() == dateTag16, "vip elem date tag");
+      check(reader.u16() == P12BinaryWireCodec.DATETIME_TYPE_TAG, "vip elem date type");
+      row.put("RequestTime", reader.u64());
+      return row;
+    }
+    throw new IllegalArgumentException("Unexpected elemType16: " + elemType16);
+  }
+
+  private static void verifyRankSystemContainerEncodingAndCounts(Path dir) throws Exception {
+    int[] allArrayRankOpcodes = {
+        RankingPersistenceService.OP_MY_DPS,
+        RankingPersistenceService.OP_WB_INDIV_RANK,
+        RankingPersistenceService.OP_WB_GUILD_RANK,
+        RankingPersistenceService.OP_WB_INDIV_MY,
+        RankingPersistenceService.OP_MY_DPS_STAGE,
+        RankingPersistenceService.OP_MENTOR_TOP100,
+        RankingPersistenceService.OP_TOP100_DPS_STAGE,
+        RankingPersistenceService.OP_VIP_RANK,
+        RankingPersistenceService.OP_GUILD_COMP_RANK,
+        RankingPersistenceService.OP_CHAOS_TOP100,
+        RankingPersistenceService.OP_MENTOR_MY,
+        RankingPersistenceService.OP_CHAOS_MY,
+        RankingPersistenceService.OP_WB_CONTRIB,
+        RankingPersistenceService.OP_KIRENOS_TOP100,
+        RankingPersistenceService.OP_KIRENOS_MY,
+        RankingPersistenceService.OP_KIRENOS_PAST,
+        RankingPersistenceService.OP_GUILD_BOSS_RANK,
+        RankingPersistenceService.OP_TOP100_DPS,
+        RankingPersistenceService.OP_PAST_DPS
+    };
+    Path emptyDbPath = dir.resolve("rank_empty_containers.db");
+    try (Database emptyDb = new Database(emptyDbPath.toString())) {
+      Session session = makeSession(7001, "EmptyRankTester");
+      for (int op : allArrayRankOpcodes) {
+        List<Packet> sink = new ArrayList<>();
+        boolean handled = P12WaveRouter.dispatch(emptyDb, session, new Packet(op, new byte[0]), sink::add);
+        check(handled && sink.size() == 1, "empty db rank reply op=0x" + Integer.toHexString(op));
+        var decoded = P12BinaryWireCodec.decodeReply(P12BinaryWireCodec.route(op), sink.get(0).body());
+        if (op == RankingPersistenceService.OP_GUILD_COMP_RANK) {
+          check(asLong(decoded, "RankListCount") == 0L && asLong(decoded, "Infos") == 0L,
+              "empty db 0x5D80 RankListCount == 0 && Infos == 0");
+        }
+      }
+    } finally {
+      Files.deleteIfExists(emptyDbPath);
+    }
+
+    Path popDbPath = dir.resolve("rank_populated_containers.db");
+    try (Database popDb = new Database(popDbPath.toString())) {
+      P12WaveStateDao popDao = new P12WaveStateDao(popDb);
+      RankingPersistenceService.recordDps(popDao, 7101, "DpsHeroA", 2, 70, "GLOBAL", "SkyGuild", 95_000L, 18_000L, true);
+      RankingPersistenceService.recordDps(popDao, 7102, "DpsHeroB", 3, 68, "GLOBAL", "SunGuild", 82_000L, 21_000L, false);
+      RankingPersistenceService.recordDps(popDao, 7103, "DpsHeroC", 1, 65, "GLOBAL", "MoonGuild", 70_000L, 25_000L, false);
+      try (Connection conn = popDb.open(); Statement st = conn.createStatement()) {
+        st.execute("CREATE TABLE IF NOT EXISTS game_guild ("
+            + "id INTEGER PRIMARY KEY, guild_id TEXT, level INTEGER, notice_writer TEXT)");
+        st.execute("CREATE TABLE IF NOT EXISTS guild_member (character_id INTEGER PRIMARY KEY, guild_id INTEGER)");
+        st.execute("INSERT INTO game_guild VALUES (1,'SkyGuild',12,'SkyLead'),(2,'SunGuild',10,'SunLead'),(3,'MoonGuild',8,'MoonLead')");
+        st.execute("INSERT INTO guild_member VALUES (7101,1),(7102,2),(7103,3)");
+        st.execute("CREATE TABLE IF NOT EXISTS game_character (id INTEGER PRIMARY KEY, name TEXT NOT NULL)");
+        st.execute("CREATE TABLE IF NOT EXISTS character_vip (character_id INTEGER PRIMARY KEY, vip_point INTEGER NOT NULL)");
+        st.execute("INSERT INTO game_character VALUES (7101,'DpsHeroA'),(7102,'DpsHeroB')");
+        st.execute("INSERT INTO character_vip VALUES (7101,5000),(7102,2500)");
+      }
+      popDao.upsertGuildCompetition(7101, RankingPersistenceService.MODE_GUILD_COMPETITION, 3000, 3);
+      popDao.upsertGuildCompetition(7102, RankingPersistenceService.MODE_GUILD_COMPETITION, 2000, 2);
+      popDao.upsertGuildCompetition(7103, RankingPersistenceService.MODE_GUILD_COMPETITION, 1000, 1);
+
+      Session hero = makeSession(7102, "DpsHeroB");
+      @SuppressWarnings("unchecked")
+      List<Map<String, Object>> topDps = (List<Map<String, Object>>)
+          dispatchAndDecodeRankSystem(popDb, hero, RankingPersistenceService.OP_TOP100_DPS, 26202, 58343).get("RankList");
+      check(topDps.size() == 3 && "DpsHeroA".equals(topDps.get(0).get("PlayerId"))
+          && ((Number) topDps.get(0).get("Dps")).longValue() == 95_000L, "0xDBB2 decoded 3 DPS rows");
+
+      @SuppressWarnings("unchecked")
+      List<Map<String, Object>> myDps = (List<Map<String, Object>>)
+          dispatchAndDecodeRankSystem(popDb, hero, RankingPersistenceService.OP_MY_DPS, 26202, 58343).get("RankList");
+      check(myDps.size() == 3, "0x0492 decoded 3 DPS rows");
+
+      @SuppressWarnings("unchecked")
+      List<Map<String, Object>> pastDps = (List<Map<String, Object>>)
+          dispatchAndDecodeRankSystem(popDb, hero, RankingPersistenceService.OP_PAST_DPS, 26202, 58343).get("Ranks");
+      check(pastDps.size() == 3, "0xEDAE decoded 3 past DPS rows");
+
+      @SuppressWarnings("unchecked")
+      List<Map<String, Object>> stageDps = (List<Map<String, Object>>)
+          dispatchAndDecodeRankSystem(popDb, hero, RankingPersistenceService.OP_TOP100_DPS_STAGE, 21824, 0).get("RankList");
+      check(stageDps.size() == 3 && "GLOBAL".equals(stageDps.get(0).get("StageGroupId")), "0x26F3 decoded 3 stage DPS rows");
+
+      @SuppressWarnings("unchecked")
+      List<Map<String, Object>> myStageDps = (List<Map<String, Object>>)
+          dispatchAndDecodeRankSystem(popDb, hero, RankingPersistenceService.OP_MY_DPS_STAGE, 21824, 0).get("RankList");
+      check(myStageDps.size() == 3, "0x21C4 decoded 3 stage DPS rows");
+
+      @SuppressWarnings("unchecked")
+      List<Map<String, Object>> kirenosTop = (List<Map<String, Object>>)
+          dispatchAndDecodeRankSystem(popDb, hero, RankingPersistenceService.OP_KIRENOS_TOP100, 26202, 64177).get("RankList");
+      check(kirenosTop.size() == 3, "0x9F43 decoded 3 Kirenos rows");
+
+      @SuppressWarnings("unchecked")
+      List<Map<String, Object>> kirenosMy = (List<Map<String, Object>>)
+          dispatchAndDecodeRankSystem(popDb, hero, RankingPersistenceService.OP_KIRENOS_MY, 26202, 64177).get("RankList");
+      check(kirenosMy.size() == 3, "0xA521 decoded 3 Kirenos my rows");
+
+      @SuppressWarnings("unchecked")
+      List<Map<String, Object>> kirenosPast = (List<Map<String, Object>>)
+          dispatchAndDecodeRankSystem(popDb, hero, RankingPersistenceService.OP_KIRENOS_PAST, 26202, 64177).get("Ranks");
+      check(kirenosPast.size() == 3, "0xB8FA decoded 3 Kirenos past rows");
+
+      Map<String, Object> guildComp = dispatchAndDecodeRankSystem(
+          popDb, hero, RankingPersistenceService.OP_GUILD_COMP_RANK, 5252, 0);
+      @SuppressWarnings("unchecked")
+      List<Map<String, Object>> guildInfos = (List<Map<String, Object>>) guildComp.get("Infos");
+      check(guildInfos.size() == 3 && asLong(guildComp, "RankListCount") == 3L
+          && "SkyGuild".equals(guildInfos.get(0).get("GuildName"))
+          && ((Number) guildInfos.get(0).get("RatingPoint")).longValue() == 3000L,
+          "0x5D80 RankListCount == Infos.size() == 3");
+
+      @SuppressWarnings("unchecked")
+      List<Map<String, Object>> vipRanks = (List<Map<String, Object>>)
+          dispatchAndDecodeRankSystem(popDb, hero, RankingPersistenceService.OP_VIP_RANK, 18207, 46207).get("TopRanks");
+      check(vipRanks.size() == 2 && "DpsHeroA".equals(vipRanks.get(0).get("PlayerName"))
+          && ((Number) vipRanks.get(0).get("UseCashAmount")).longValue() == 5000L,
+          "0x3E93 decoded 2 VIP rows");
+    } finally {
+      Files.deleteIfExists(popDbPath);
+    }
   }
 
   private static void verifyLegacyGuildCompetitionSchemaMigration(Path dir) throws Exception {
@@ -456,6 +683,7 @@ public final class StageRankingHardeningRegression {
       verifyRecordClearBoundsAndClearTimeSemantics(dao);
       verifyGradedRewardBlocksDirtyOverboundSectors(db);
       verifyGuildLeaderboardModesSeasonsAndOver100(db, dao);
+      verifyRankSystemContainerEncodingAndCounts(dir);
       verifyLegacyGuildCompetitionSchemaMigration(dir);
     } finally {
       Files.deleteIfExists(dbPath);
