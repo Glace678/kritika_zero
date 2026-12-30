@@ -77,11 +77,10 @@ final class GroundLootClaims {
       grantGold(connection, owner, afterGold);
     } else {
       try {
-        entries = RewardInventory.give(connection, owner, ground.item().id(), ground.item().count());
+        entries = grantGroundItem(connection, owner, ground);
       } catch (RewardInventory.Full full) {
         return new MonsterLootDao.Claim(3, false, ground, List.of(), gold, gold);
       }
-      applyGroundItemMetadata(connection, owner, ground, entries);
     }
 
     markGroundItemPicked(connection, ground, entries);
@@ -143,11 +142,39 @@ final class GroundLootClaims {
     }
   }
 
+  private static List<FeatureDb.InventoryChange> grantGroundItem(
+      Connection connection, long owner, MonsterLootDao.Ground ground) throws Exception {
+    var item = ground.item();
+    boolean isolateStack = hasInstanceMetadata(connection, item);
+    var outcome =
+        RewardInventory.giveWithOutcome(connection, owner, item.id(), item.count(), !isolateStack);
+    if (!outcome.created().isEmpty()) {
+      applyGroundItemMetadata(connection, owner, ground, outcome.created());
+    }
+    return outcome.all();
+  }
+
+  private static boolean hasInstanceMetadata(Connection connection, MonsterLootDao.Item item)
+      throws Exception {
+    if (item.enhanceLevel() != 0 || !item.status().isEmpty()) {
+      return true;
+    }
+    String rawGrade = item.grade();
+    if (rawGrade == null || rawGrade.isBlank()) {
+      return false;
+    }
+    String defaultGrade = RewardInventory.defaultGrade(connection, item.id());
+    return !RewardInventory.normalizeGrade(rawGrade, defaultGrade)
+        .equalsIgnoreCase(RewardInventory.normalizeGrade(defaultGrade, ""));
+  }
+
   private static void applyGroundItemMetadata(Connection db, long owner, MonsterLootDao.Ground ground,
       List<FeatureDb.InventoryChange> entries) throws SQLException {
     var item = ground.item();
-    if (!item.grade().isBlank()) {
+    if (item.grade() != null && !item.grade().isBlank()) {
       applyGrade(db, owner, item, entries);
+    } else if (item.enhanceLevel() != 0) {
+      applyEnhanceLevel(db, owner, item.enhanceLevel(), entries);
     }
     if (!item.status().isEmpty()) {
       applyStatus(db, item.status(), entries);
@@ -165,6 +192,21 @@ final class GroundLootClaims {
         update.setLong(4, change.item().id());
         if (update.executeUpdate() != 1) {
           throw new SQLException("Ground item grade was not persisted");
+        }
+      }
+    }
+  }
+
+  private static void applyEnhanceLevel(Connection db, long owner, int enhanceLevel,
+      List<FeatureDb.InventoryChange> entries) throws SQLException {
+    try (var update = db.prepareStatement(
+        "UPDATE character_inventory SET enhance_level=? WHERE character_id=? AND id=?")) {
+      update.setInt(1, enhanceLevel);
+      update.setLong(2, owner);
+      for (var change : entries) {
+        update.setLong(3, change.item().id());
+        if (update.executeUpdate() != 1) {
+          throw new SQLException("Ground item enhance level was not persisted");
         }
       }
     }

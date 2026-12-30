@@ -26,6 +26,18 @@ public final class RewardInventory {
 
   public static List<FeatureDb.InventoryChange> give(
       Connection connection, long owner, String item, int quantity) throws Exception {
+    return give(connection, owner, item, quantity, true);
+  }
+
+  public static List<FeatureDb.InventoryChange> give(
+      Connection connection, long owner, String item, int quantity, boolean allowTopUp)
+      throws Exception {
+    return giveWithOutcome(connection, owner, item, quantity, allowTopUp).all();
+  }
+
+  static GiveOutcome giveWithOutcome(
+      Connection connection, long owner, String item, int quantity, boolean allowTopUp)
+      throws Exception {
     if (quantity <= 0) {
       throw new IllegalArgumentException("Nonpositive item reward");
     }
@@ -35,12 +47,35 @@ public final class RewardInventory {
       throw new Full();
     }
     int capacity = InventoryCapacityDao.capacity(connection, owner, reward.tab());
-    var changes = new ArrayList<FeatureDb.InventoryChange>();
-    int remaining = fillRewardStacks(connection, owner, item, quantity, reward, capacity, changes);
+    var all = new ArrayList<FeatureDb.InventoryChange>();
+    var created = new ArrayList<FeatureDb.InventoryChange>();
+    int remaining = allowTopUp
+        ? fillRewardStacks(connection, owner, item, quantity, reward, capacity, all)
+        : quantity;
     if (remaining > 0) {
-      allocateRewardStacks(connection, owner, item, remaining, reward, capacity, changes);
+      allocateRewardStacks(connection, owner, item, remaining, reward, capacity, created);
+      all.addAll(created);
     }
-    return changes;
+    return new GiveOutcome(all, created);
+  }
+
+  static String defaultGrade(Connection connection, String item) throws Exception {
+    String sql =
+        "SELECT i.Grade FROM ItemInfo i JOIN inventory_tab_map m ON m.code=i.InventoryTab"
+            + " AND m.code<>'PENDING' WHERE i.Id=? ORDER BY i.row_id LIMIT 1";
+    try (PreparedStatement findItem = connection.prepareStatement(sql)) {
+      findItem.setString(1, item);
+      try (ResultSet rows = findItem.executeQuery()) {
+        return rows.next() ? rows.getString(1) : null;
+      }
+    }
+  }
+
+  static String normalizeGrade(String grade, String defaultGrade) {
+    if (grade == null || grade.isBlank()) {
+      return defaultGrade == null ? "" : defaultGrade.trim();
+    }
+    return grade.trim();
   }
 
   public static List<Removed> remove(Connection connection, long owner, String item, int quantity)
@@ -217,6 +252,12 @@ public final class RewardInventory {
 
   public static record Removed(FeatureDb.InvRow before, FeatureDb.InvRow after) {}
 
+  record GiveOutcome(
+      List<FeatureDb.InventoryChange> all, List<FeatureDb.InventoryChange> created) {}
+
+  private record StackCandidate(
+      FeatureDb.InvRow row, String grade, int enhanceLevel, boolean hasInstanceStatus) {}
+
   private record RewardDefinition(
       long rowId, int tab, int maxStack, int maxPossession, String grade, double durability) {}
 
@@ -250,15 +291,51 @@ public final class RewardInventory {
     return new RewardDefinition(identifier, number, currentNumber, localNumber, text, amount);
   }
 
+  private static List<StackCandidate> topUpCandidates(
+      Connection connection, long owner, String item, String expiryPredicate) throws Exception {
+    String gradeExpr =
+        TradeModels.columnExists(connection, "character_inventory", "grade") ? "grade" : "''";
+    String enhanceExpr =
+        TradeModels.columnExists(connection, "character_inventory", "enhance_level")
+            ? "COALESCE(enhance_level,0)"
+            : "0";
+    String statusExpr =
+        tableExists(connection, "equipment_instance_status")
+            ? "EXISTS(SELECT 1 FROM equipment_instance_status eis"
+                + " WHERE eis.instance_id=character_inventory.id)"
+            : "0";
+    String sql =
+        "SELECT id,slot_index,tab,item_row_id,item_id,stack_count,equipped,option_choice,"
+            + gradeExpr + "," + enhanceExpr + "," + statusExpr
+            + " FROM character_inventory WHERE character_id=? AND item_id=? AND "
+            + expiryPredicate + " ORDER BY tab,slot_index,id";
+    var candidates = new ArrayList<StackCandidate>();
+    try (PreparedStatement find = connection.prepareStatement(sql)) {
+      find.setLong(1, owner);
+      find.setString(2, item);
+      try (ResultSet rows = find.executeQuery()) {
+        while (rows.next()) {
+          var invRow = new FeatureDb.InvRow(
+              rows.getLong(1), rows.getInt(2), rows.getInt(3), rows.getLong(4),
+              rows.getString(5), rows.getInt(6), rows.getInt(7) != 0, rows.getString(8));
+          candidates.add(new StackCandidate(
+              invRow, rows.getString(9), rows.getInt(10), rows.getInt(11) != 0));
+        }
+      }
+    }
+    return candidates;
+  }
+
   private static int fillRewardStacks(Connection connection, long owner, String item, int remaining,
       RewardDefinition reward, int capacity, List<FeatureDb.InventoryChange> changes) throws Exception {
-    for (var row : rows(connection, owner, item, expiryFilter(connection, false))) {
+    for (var candidate : topUpCandidates(connection, owner, item, expiryFilter(connection, false))) {
       if (remaining == 0) {
         break;
       }
-      if (!canTopUp(row, reward, capacity)) {
+      if (!canTopUp(candidate, reward, capacity)) {
         continue;
       }
+      var row = candidate.row();
       int added = Math.min(remaining, reward.maxStack() - row.count());
       try (var update = connection.prepareStatement("UPDATE character_inventory SET stack_count=stack_count+? WHERE id=?")) {
         update.setInt(1, added);
@@ -275,9 +352,19 @@ public final class RewardInventory {
     return remaining;
   }
 
-  private static boolean canTopUp(FeatureDb.InvRow row, RewardDefinition reward, int capacity) {
-    return !row.equipped() && row.tab() == reward.tab() && row.slot() >= 0 && row.slot() < capacity
-        && row.count() < reward.maxStack() && (row.optionChoice() == null || row.optionChoice().isBlank());
+  private static boolean canTopUp(StackCandidate candidate, RewardDefinition reward, int capacity) {
+    var row = candidate.row();
+    String expectedGrade = normalizeGrade(reward.grade(), "");
+    String actualGrade = normalizeGrade(candidate.grade(), reward.grade());
+    return !row.equipped()
+        && row.tab() == reward.tab()
+        && row.slot() >= 0
+        && row.slot() < capacity
+        && row.count() < reward.maxStack()
+        && (row.optionChoice() == null || row.optionChoice().isBlank())
+        && candidate.enhanceLevel() == 0
+        && !candidate.hasInstanceStatus()
+        && actualGrade.equalsIgnoreCase(expectedGrade);
   }
 
   private static HashSet<Integer> occupiedSlots(Connection connection, long owner, int tab) throws Exception {
