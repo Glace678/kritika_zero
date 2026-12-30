@@ -36,7 +36,7 @@ public final class RuntimePoolWitness {
     if (b1 == null || b2 == null || b1 == b2) {
       throw new AssertionError("distinct slots expected");
     }
-    expectThrows(IllegalArgumentException.class, () -> p.release(null));
+    expectThrows(IllegalArgumentException.class, () -> p.release((int[][]) null));
     expectThrows(IllegalArgumentException.class, () -> p.release(new int[1][1]));
     expectThrows(IllegalArgumentException.class, () -> p.release(new int[2][11]));
 
@@ -85,6 +85,182 @@ public final class RuntimePoolWitness {
     if (succeeded.get() != 1 || rejected.get() != 1) {
       throw new AssertionError("concurrent double release must succeed exactly once");
     }
+  }
+
+  private static void verifyLeaseAbaAndOwnership() {
+    var p = new ArenaPacketPool(1, 2, 11);
+    var l1 = p.tryBorrowLease();
+    if (l1 == null || l1.buffer() == null) {
+      throw new AssertionError("initial lease expected");
+    }
+    l1.close();
+    var l2 = p.tryBorrowLease();
+    if (l2 == null || l2.buffer() != l1.buffer()) {
+      throw new AssertionError("single slot should be reused after close");
+    }
+    l1.close();
+    if (p.tryBorrowLease() != null) {
+      throw new AssertionError("ABA alias observed after repeated l1.close()");
+    }
+    expectThrows(IllegalStateException.class, () -> p.release(l1));
+    if (p.tryBorrowLease() != null) {
+      throw new AssertionError("ABA alias observed after stale release(l1)");
+    }
+    l2.close();
+    try (var l3 = p.tryBorrowLease()) {
+      if (l3 == null) {
+        throw new AssertionError("slot should be available after l2.close()");
+      }
+    }
+    verifyLeaseStaleGenerationAndOwnership(p);
+  }
+
+  private static void verifyLeaseStaleGenerationAndOwnership(ArenaPacketPool p) {
+    var l4 = p.tryBorrowLease();
+    p.release(l4.buffer());
+    var l5 = p.tryBorrowLease();
+    if (l5 == null) {
+      throw new AssertionError("slot should be re-borrowed after raw release");
+    }
+    expectThrows(IllegalStateException.class, () -> p.release(l4));
+    if (p.tryBorrowLease() != null) {
+      throw new AssertionError("stale release(l4) must not free active l5 slot");
+    }
+    l5.close();
+
+    var l6 = p.tryBorrowLease();
+    p.release(l6.buffer());
+    var l7 = p.tryBorrowLease();
+    l6.close();
+    if (p.tryBorrowLease() != null) {
+      throw new AssertionError("stale l6.close() must not free active l7 slot");
+    }
+    l7.close();
+
+    expectThrows(IllegalArgumentException.class, () -> p.release((ArenaPacketPool.Lease) null));
+    var other = new ArenaPacketPool(1, 2, 11);
+    var otherLease = other.tryBorrowLease();
+    expectThrows(IllegalArgumentException.class, () -> p.release(otherLease));
+    other.release(otherLease);
+    expectThrows(IllegalStateException.class, () -> other.release(otherLease));
+  }
+
+  private static void verifyConcurrentLeaseClose() throws Exception {
+    var p = new ArenaPacketPool(1, 2, 11);
+    var lease = p.tryBorrowLease();
+    var gate = new CountDownLatch(1);
+    try (var exec = Executors.newFixedThreadPool(2)) {
+      Runnable closeTask =
+          () -> {
+            try {
+              gate.await();
+              lease.close();
+            } catch (InterruptedException e) {
+              Thread.currentThread().interrupt();
+            }
+          };
+      Future<?> f1 = exec.submit(closeTask);
+      Future<?> f2 = exec.submit(closeTask);
+      gate.countDown();
+      f1.get();
+      f2.get();
+    }
+    var reborrowed = p.tryBorrowLease();
+    if (reborrowed == null || p.tryBorrowLease() != null) {
+      throw new AssertionError("concurrent lease.close() must return slot exactly once");
+    }
+    reborrowed.close();
+  }
+
+  private static void runLeaseIteration(
+      ArenaPacketPool p,
+      ConcurrentHashMap<int[][], Boolean> active,
+      AtomicInteger aliases,
+      AtomicInteger errors,
+      int workerId,
+      int iter) {
+    try (var lease = p.tryBorrowLease()) {
+      if (lease == null) {
+        Thread.onSpinWait();
+        return;
+      }
+      int[][] buf = lease.buffer();
+      if (active.putIfAbsent(buf, Boolean.TRUE) != null) {
+        aliases.incrementAndGet();
+        return;
+      }
+      try {
+        int token = (workerId << 16) ^ iter;
+        buf[0][0] = token;
+        Thread.onSpinWait();
+        if (buf[0][0] != token) {
+          aliases.incrementAndGet();
+        }
+        if (iter % 3 == 0) {
+          throw new IllegalStateException("simulated exception path");
+        }
+      } finally {
+        active.remove(buf);
+      }
+      if (iter % 5 == 0) {
+        lease.close();
+      }
+    } catch (IllegalStateException expected) {
+      if (!"simulated exception path".equals(expected.getMessage())) {
+        errors.incrementAndGet();
+      }
+    } catch (Throwable unexpected) {
+      errors.incrementAndGet();
+    }
+  }
+
+  private static void runLeaseWorker(
+      ArenaPacketPool p,
+      ConcurrentHashMap<int[][], Boolean> active,
+      AtomicInteger aliases,
+      AtomicInteger errors,
+      int workerId,
+      int iterations) {
+    for (int i = 0; i < iterations; i++) {
+      runLeaseIteration(p, active, aliases, errors, workerId, i);
+    }
+  }
+
+  private static void verifyConcurrentLeaseStressAndExceptionClose() throws Exception {
+    verifyConcurrentLeaseClose();
+    int slots = 4;
+    var p = new ArenaPacketPool(slots, 2, 11);
+    var active = new ConcurrentHashMap<int[][], Boolean>();
+    var aliases = new AtomicInteger();
+    var errors = new AtomicInteger();
+    int threads = 8;
+    var futures = new ArrayList<Future<?>>();
+    try (var exec = Executors.newFixedThreadPool(threads)) {
+      for (int t = 0; t < threads; t++) {
+        int workerId = t;
+        futures.add(exec.submit(() -> runLeaseWorker(p, active, aliases, errors, workerId, 2000)));
+      }
+      for (var f : futures) {
+        f.get();
+      }
+    }
+    if (aliases.get() != 0 || errors.get() != 0) {
+      throw new AssertionError(
+          "concurrent lease stress failed: aliases=" + aliases.get() + " errors=" + errors.get());
+    }
+    var drained = new ArrayList<ArenaPacketPool.Lease>();
+    var seen = new IdentityHashMap<int[][], Boolean>();
+    for (int i = 0; i < slots; i++) {
+      var lease = p.tryBorrowLease();
+      if (lease == null || seen.put(lease.buffer(), Boolean.TRUE) != null) {
+        throw new AssertionError("slot leak or alias detected after concurrent stress");
+      }
+      drained.add(lease);
+    }
+    if (p.tryBorrowLease() != null) {
+      throw new AssertionError("pool capacity exceeded after concurrent stress");
+    }
+    drained.forEach(ArenaPacketPool.Lease::close);
   }
 
   private static void verifyTelemetryFailureClose() {
@@ -159,6 +335,8 @@ public final class RuntimePoolWitness {
 
   public static void main(String[] a) throws Exception {
     verifyPoolOwnershipAndDoubleRelease();
+    verifyLeaseAbaAndOwnership();
+    verifyConcurrentLeaseStressAndExceptionClose();
     verifyTelemetryFailureClose();
     long bytes = measureZeroAllocRecycle();
     if (!RuntimeTelemetry.startIfRequested()) {
