@@ -104,6 +104,7 @@ public final class PhaseDEconomyRegression {
       testCrossChannelUidCollisionSnapshotRekey();
       testEscrowExtendedMetadataRoundTrip();
       testWalletCapCurrencyRefundFallback();
+      testEscrowGuardCoverage(db);
     }
     testVanillaMailProtocolLoop();
     System.out.println("PASS PhaseDEconomyRegression checks=" + checks);
@@ -2467,6 +2468,9 @@ public final class PhaseDEconomyRegression {
 
   private static void testUnclaimedMailCascadeProtectionAndReturnLiquidation(Database db)
       throws Exception {
+    try (Connection conn = db.open()) {
+      EnchantService.ensureSchema(conn);
+    }
     exec(db, "INSERT OR REPLACE INTO game_character(id,name,gold,dia,level) VALUES "
         + "(25,'Sender25',10000,500,60),(26,'Recip26',2000,100,60)");
     var mail = new MailService(db);
@@ -2575,6 +2579,59 @@ public final class PhaseDEconomyRegression {
     tradeSvc.cancelTrade(27L, session.tradeId());
     try (Connection conn = db.open()) {
       check(!EscrowGuard.hasActiveEscrow(conn, 27L), "EscrowGuard clears after trade cancel");
+    }
+
+    // 3b. PENDING trade invitee detection (partner_id=0, matched by target_name)
+    var pendingSession = tradeSvc.beginTrade(27L, "Guard28");
+    try (Connection conn = db.open()) {
+      check(EscrowGuard.hasActiveEscrow(conn, 27L)
+          && EscrowGuard.listActiveEscrowSources(conn, 27L).contains("trade_sessions"),
+          "EscrowGuard detects PENDING trade initiator");
+      check(EscrowGuard.hasActiveEscrow(conn, 28L)
+          && EscrowGuard.listActiveEscrowSources(conn, 28L).contains("trade_sessions"),
+          "EscrowGuard detects PENDING trade invitee");
+    }
+    tradeSvc.cancelTrade(27L, pendingSession.tradeId());
+    try (Connection conn = db.open()) {
+      check(!EscrowGuard.hasActiveEscrow(conn, 27L)
+          && EscrowGuard.listActiveEscrowSources(conn, 27L).isEmpty(),
+          "EscrowGuard clears initiator after PENDING trade cancel");
+      check(!EscrowGuard.hasActiveEscrow(conn, 28L)
+          && EscrowGuard.listActiveEscrowSources(conn, 28L).isEmpty(),
+          "EscrowGuard clears invitee after PENDING trade cancel");
+    }
+
+    // 3c. Orphaned HELD record in trade_escrow_items under terminal ROLLED_BACK session
+    exec(db, "INSERT INTO trade_escrow_items(trade_id,owner_id,item_uid,origin_uid,item_id,"
+        + "item_row_id,grade,durability,stack_count,enhance_level,tab,origin_slot,state) VALUES('"
+        + pendingSession.tradeId() + "',27,27999,27999,'Equip_Blade_01',10,'RARE',95.0,1,0,0,0,'HELD')");
+    try (Connection conn = db.open()) {
+      var sources = EscrowGuard.listActiveEscrowSources(conn, 27L);
+      check(EscrowGuard.hasActiveEscrow(conn, 27L) && sources.contains("trade_escrow_items"),
+          "EscrowGuard detects orphaned HELD trade_escrow_items");
+    }
+    exec(db, "UPDATE trade_escrow_items SET state='RETURNED' WHERE trade_id='"
+        + pendingSession.tradeId() + "' AND owner_id=27");
+    try (Connection conn = db.open()) {
+      check(!EscrowGuard.hasActiveEscrow(conn, 27L)
+          && EscrowGuard.listActiveEscrowSources(conn, 27L).isEmpty(),
+          "EscrowGuard clears after trade_escrow_items marked RETURNED");
+    }
+
+    // 3d. Orphaned HELD record in trade_escrow_currency under terminal ROLLED_BACK session
+    exec(db, "INSERT INTO trade_escrow_currency(trade_id,owner_id,asset,amount,state) VALUES('"
+        + pendingSession.tradeId() + "',27,'GOLD',250,'HELD')");
+    try (Connection conn = db.open()) {
+      var sources = EscrowGuard.listActiveEscrowSources(conn, 27L);
+      check(EscrowGuard.hasActiveEscrow(conn, 27L) && sources.contains("trade_escrow_currency"),
+          "EscrowGuard detects orphaned HELD trade_escrow_currency");
+    }
+    exec(db, "UPDATE trade_escrow_currency SET state='RETURNED' WHERE trade_id='"
+        + pendingSession.tradeId() + "' AND owner_id=27");
+    try (Connection conn = db.open()) {
+      check(!EscrowGuard.hasActiveEscrow(conn, 27L)
+          && EscrowGuard.listActiveEscrowSources(conn, 27L).isEmpty(),
+          "EscrowGuard clears after trade_escrow_currency marked RETURNED");
     }
 
     // 4. Unclaimed asset mail
