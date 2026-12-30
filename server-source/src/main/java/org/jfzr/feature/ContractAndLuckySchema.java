@@ -14,8 +14,9 @@ final class ContractAndLuckySchema {
   static void ensure(Connection conn) throws SQLException {
     try (Statement st = conn.createStatement()) {
       st.execute("CREATE TABLE IF NOT EXISTS e2_contracts (character_id INTEGER NOT NULL,"
-          + "contract_id TEXT NOT NULL, kind TEXT NOT NULL, status TEXT NOT NULL,"
-          + "expires_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,"
+          + "contract_id TEXT NOT NULL, kind TEXT NOT NULL,"
+          + "status TEXT NOT NULL CHECK(status IN ('ACTIVE','EXPIRED','REMOVED')),"
+          + "expires_at INTEGER NOT NULL CHECK(expires_at > 0), updated_at INTEGER NOT NULL,"
           + "PRIMARY KEY(character_id, contract_id))");
       st.execute("CREATE TABLE IF NOT EXISTS e2_lucky_state (character_id INTEGER PRIMARY KEY,"
           + "lucky_number INTEGER NOT NULL DEFAULT 7, score INTEGER NOT NULL DEFAULT 0,"

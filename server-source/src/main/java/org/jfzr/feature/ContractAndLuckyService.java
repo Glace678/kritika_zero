@@ -85,7 +85,13 @@ public final class ContractAndLuckyService {
     int op = packet.opcode();
     if (op == OP_CONTRACT_EXPIRED || op == OP_CONTRACT_REMOVE
         || op == OP_ITEM_PERIOD_EXPIRED || op == OP_ITEM_PERIOD_REMOVE) {
-      String id = r.remaining() > 0 ? readBoundedText(r) : "default";
+      if (r.remaining() == 0) {
+        return new ActionResult(false, "invalid_contract", Map.of());
+      }
+      String id = readBoundedText(r);
+      if (id.isEmpty()) {
+        return new ActionResult(false, "invalid_contract", Map.of());
+      }
       return handleContractOp(db, characterId, op, id, nowEpoch);
     }
     if (op == OP_LUCKY_CHANGE_NUMBER || op == OP_LUCKY_DRAW || op == OP_LUCKY_DRAW_LANTERN
@@ -347,8 +353,11 @@ public final class ContractAndLuckyService {
   }
 
   private static String readBoundedText(PacketReader r) {
-    int len = Math.min(r.remaining(), 128);
-    byte[] buf = r.bytes(len);
+    int remaining = r.remaining();
+    if (remaining <= 0 || remaining > 128) {
+      return "";
+    }
+    byte[] buf = r.bytes(remaining);
     return new String(buf, StandardCharsets.UTF_8).replace("\0", "").trim();
   }
 }
