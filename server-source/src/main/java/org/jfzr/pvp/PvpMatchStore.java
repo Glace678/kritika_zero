@@ -171,7 +171,12 @@ final class PvpMatchStore {
     }
   }
 
-  private record Seat(int owner, int slot) {}
+  private record Seat(int owner, int slot, int team) {}
+
+  static boolean joinRoomAutoBalance(Connection conn, int room, int owner, String name)
+      throws SQLException {
+    return joinRoom(conn, room, owner, name, 0);
+  }
 
   static boolean joinRoom(Connection conn, int room, int owner, String name, int team) throws SQLException {
     int capacity = joinCapacity(conn, room);
@@ -180,11 +185,18 @@ final class PvpMatchStore {
     }
     var members = roomSeats(conn, room);
     var occupied = new BitSet();
+    int team1Count = 0;
+    int team2Count = 0;
     for (Seat seat : members) {
       if (seat.owner() == owner) {
         return true; // a repeated join preserves the original team, seat, score and readiness
       }
       occupied.set(seat.slot());
+      if (seat.team() == 1) {
+        team1Count++;
+      } else if (seat.team() == 2) {
+        team2Count++;
+      }
     }
     if (hasActiveRoomOtherThan(conn, owner, room) || isQueued(conn, owner)) {
       return false;
@@ -196,7 +208,11 @@ final class PvpMatchStore {
     if (members.size() >= capacity) {
       return false;
     }
-    upsertRoomMember(conn, room, owner, name, team, occupied.nextClearBit(0), false);
+    int assignedTeam = team;
+    if (assignedTeam <= 0) {
+      assignedTeam = team1Count <= team2Count ? 1 : 2;
+    }
+    upsertRoomMember(conn, room, owner, name, assignedTeam, occupied.nextClearBit(0), false);
     return true;
   }
 
@@ -235,10 +251,11 @@ final class PvpMatchStore {
   }
 
   private static List<Seat> roomSeats(Connection conn, int room) throws SQLException {
-    String sql = "SELECT character_id,slot_index FROM pvp_room_member WHERE room_serial=?";
+    String sql = "SELECT character_id,slot_index,team FROM pvp_room_member WHERE room_serial=?";
     try (PreparedStatement query = conn.prepareStatement(sql)) {
       query.setInt(1, room);
-      return OrderedResults.read(query, (row, position) -> new Seat(row.getInt(1), row.getInt(2)));
+      return OrderedResults.read(
+          query, (row, position) -> new Seat(row.getInt(1), row.getInt(2), row.getInt(3)));
     }
   }
 
@@ -425,6 +442,25 @@ final class PvpMatchStore {
       ps.setInt(1, newHostId);
       ps.setLong(2, now);
       ps.setInt(3, roomSerial);
+      ps.executeUpdate();
+    }
+  }
+
+  static void ensureTeam1PresentForHost(Connection conn, int roomSerial, int newHostId)
+      throws SQLException {
+    String countSql = "SELECT COUNT(*) FROM pvp_room_member WHERE room_serial=? AND team=1";
+    try (PreparedStatement ps = conn.prepareStatement(countSql)) {
+      ps.setInt(1, roomSerial);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (rs.next() && rs.getInt(1) > 0) {
+          return;
+        }
+      }
+    }
+    String updateSql = "UPDATE pvp_room_member SET team=1 WHERE room_serial=? AND character_id=?";
+    try (PreparedStatement ps = conn.prepareStatement(updateSql)) {
+      ps.setInt(1, roomSerial);
+      ps.setInt(2, newHostId);
       ps.executeUpdate();
     }
   }

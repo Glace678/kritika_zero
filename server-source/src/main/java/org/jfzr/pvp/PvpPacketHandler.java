@@ -57,7 +57,7 @@ final class PvpPacketHandler {
     }
     if (op == PvpMatchService.OP_JOIN_ROOM) {
       long roomNo = packet.bodyLength() >= 4 ? new PacketReader(packet.body()).u32() : 0L;
-      boolean ok = PvpMatchService.joinRoom(dao, (int) roomNo, characterId, name, 2);
+      boolean ok = PvpMatchService.joinRoom(dao, (int) roomNo, characterId, name);
       overrides.put("RoomNumber", roomNo);
       overrides.put("Result", ok ? "OK" : "FAIL");
       return true;

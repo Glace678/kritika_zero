@@ -29,11 +29,13 @@ public final class PvpLeaveRoomRegression {
       testWaitingHostLeaveTransfersHost(dao);
       testWaitingLastMemberLeaveSettlesRoom(dao);
       testLeaveRoomDoesNotDeleteMatchQueue(dao);
+      testWaitingHostTransferAutoBalancesNewJoinerAndCanStart(dao);
+      testWaitingPartyHostLeavePromotesNewHostToTeam1WithoutNewJoiner(dao);
     } finally {
       Files.deleteIfExists(dbPath);
       Files.deleteIfExists(dir);
     }
-    System.out.println("PASS: PvpLeaveRoomRegression (all 5 suites passed)");
+    System.out.println("PASS: PvpLeaveRoomRegression (all 7 suites passed)");
   }
 
   private static void testRankedPlayingLeaveForfeitsAndUnblocks(P12WaveStateDao dao) throws Exception {
@@ -177,13 +179,93 @@ public final class PvpLeaveRoomRegression {
     PvpMatchService.dequeue(dao, queued);
   }
 
+  private static void testWaitingHostTransferAutoBalancesNewJoinerAndCanStart(P12WaveStateDao dao)
+      throws Exception {
+    int hostA = 9601;
+    int playerB = 9602;
+    int playerC = 9603;
+
+    Map<String, Object> createOut = sendMap(
+        dao, hostA, "HostA9601", PvpMatchService.OP_CREATE_ROOM, writeWstr("AutoBal1v1"));
+    check("SUCCESS".equals(createOut.get("Result")), "A created room via OP_CREATE_ROOM");
+    int room = ((Number) createOut.get("RoomSerial")).intValue();
+    check(room > 0, "valid room serial created");
+    check(queryInt(dao, "SELECT team FROM pvp_room_member WHERE room_serial=" + room
+        + " AND character_id=" + hostA) == 1, "hostA placed in team=1");
+
+    byte[] joinBody = new PacketWriter().u32(room).toByteArray();
+    check("OK".equals(send(dao, playerB, "PlayerB9602", PvpMatchService.OP_JOIN_ROOM, joinBody)),
+        "B joined room via OP_JOIN_ROOM");
+    check(queryInt(dao, "SELECT team FROM pvp_room_member WHERE room_serial=" + room
+        + " AND character_id=" + playerB) == 2, "playerB auto-balanced to team=2");
+
+    check(Integer.valueOf(0).equals(send(dao, hostA, "HostA9601", PvpMatchService.OP_LEAVE_ROOM, new byte[0])),
+        "hostA left WAITING room");
+    check(queryInt(dao, "SELECT host_id FROM pvp_room WHERE room_serial=" + room) == playerB,
+        "host transferred to playerB");
+    check(queryInt(dao, "SELECT team FROM pvp_room_member WHERE room_serial=" + room
+        + " AND character_id=" + playerB) == 1, "new host playerB promoted to team=1");
+
+    check("OK".equals(send(dao, playerC, "PlayerC9603", PvpMatchService.OP_JOIN_ROOM, joinBody)),
+        "C joined room via OP_JOIN_ROOM");
+    check(queryInt(dao, "SELECT team FROM pvp_room_member WHERE room_serial=" + room
+        + " AND character_id=" + playerC) == 2, "playerC auto-balanced to team=2");
+
+    check(Integer.valueOf(0).equals(send(dao, playerC, "PlayerC9603", PvpMatchService.OP_READY, new byte[0])),
+        "playerC ready");
+    // Repeated OP_JOIN_ROOM must remain idempotent and keep original team and readiness.
+    check("OK".equals(send(dao, playerC, "PlayerC9603", PvpMatchService.OP_JOIN_ROOM, joinBody)),
+        "repeated OP_JOIN_ROOM by playerC returns OK");
+    check(queryInt(dao, "SELECT team FROM pvp_room_member WHERE room_serial=" + room
+        + " AND character_id=" + playerC) == 2, "repeated join preserved playerC team=2");
+    check(queryInt(dao, "SELECT is_ready FROM pvp_room_member WHERE room_serial=" + room
+        + " AND character_id=" + playerC) == 1, "repeated join preserved playerC is_ready=1");
+
+    check(Integer.valueOf(0).equals(send(dao, playerB, "PlayerB9602", PvpMatchService.OP_START_PVP, new byte[0])),
+        "new host playerB started pvp with Result=0");
+    check("PLAYING".equals(queryStr(dao, "SELECT state FROM pvp_room WHERE room_serial=" + room)),
+        "room transitioned to PLAYING after host transfer and auto-balance");
+  }
+
+  private static void testWaitingPartyHostLeavePromotesNewHostToTeam1WithoutNewJoiner(
+      P12WaveStateDao dao) throws Exception {
+    int hostA = 9701;
+    int playerB = 9702;
+    int playerC = 9703;
+    int room = PvpMatchService.createRoom(dao, hostA, "HostA9701", "PartyFallback", "PARTY", "Arena01", 4, 3, false);
+    check(room > 0, "party waiting room created");
+    check(PvpMatchService.joinRoom(dao, room, playerB, "PlayerB9702", 2), "playerB joined team=2");
+    check(PvpMatchService.joinRoom(dao, room, playerC, "PlayerC9703", 2), "playerC joined team=2");
+
+    check(Integer.valueOf(0).equals(send(dao, hostA, "HostA9701", PvpMatchService.OP_LEAVE_ROOM, new byte[0])),
+        "hostA left party waiting room");
+    check(queryInt(dao, "SELECT host_id FROM pvp_room WHERE room_serial=" + room) == playerB,
+        "host transferred to playerB");
+    check(queryInt(dao, "SELECT team FROM pvp_room_member WHERE room_serial=" + room
+        + " AND character_id=" + playerB) == 1, "new host playerB moved to team=1 when team=1 became empty");
+    check(queryInt(dao, "SELECT team FROM pvp_room_member WHERE room_serial=" + room
+        + " AND character_id=" + playerC) == 2, "playerC remained on team=2");
+
+    check(Integer.valueOf(0).equals(send(dao, playerC, "PlayerC9703", PvpMatchService.OP_READY, new byte[0])),
+        "playerC ready");
+    check(Integer.valueOf(0).equals(send(dao, playerB, "PlayerB9702", PvpMatchService.OP_START_PVP, new byte[0])),
+        "new host playerB started party room without new joiner");
+    check("PLAYING".equals(queryStr(dao, "SELECT state FROM pvp_room WHERE room_serial=" + room)),
+        "party room transitioned to PLAYING");
+  }
+
   private static Object send(P12WaveStateDao dao, int id, String account, int op, byte[] body) {
+    return sendMap(dao, id, account, op, body).get("Result");
+  }
+
+  private static Map<String, Object> sendMap(
+      P12WaveStateDao dao, int id, String account, int op, byte[] body) {
     Session session = new Session("leave-test-" + id, null, null);
     session.characterId(id);
     session.account(account);
     Map<String, Object> out = new LinkedHashMap<>();
     PvpMatchService.handlePacket(dao, id, session, new Packet(op, body), out);
-    return out.get("Result");
+    return out;
   }
 
   private static byte[] writeWstr(String text) {
