@@ -9,36 +9,65 @@ package org.jfzr.protocol;
 import java.util.Arrays;
 
 public final class ActorClassCodec {
+  private static final int MIN_PAYLOAD_LEN = 8;
+  private static final int MAX_CLASS_CODE_LENGTH = 64;
+  private static final int MAX_ACTOR_LEVEL = 100;
+  private static final int ACTOR_SCALAR_OFFSET = 44;
+  private static final int COLLISION_GROUP_TAG = OpcodeHash.hash16("CollisionGroup");
+
   private ActorClassCodec() {}
 
+  private static void requirePayload(byte[] payload) {
+    if (payload == null || payload.length < MIN_PAYLOAD_LEN) {
+      throw new IllegalArgumentException("Invalid actor payload");
+    }
+  }
+
+  private static void requireClassCode(String classCode) {
+    if (classCode == null
+        || classCode.isBlank()
+        || classCode.indexOf('\u0000') >= 0
+        || classCode.length() > MAX_CLASS_CODE_LENGTH) {
+      throw new IllegalArgumentException("Invalid actor ClassType");
+    }
+  }
+
+  private static boolean hasActorScalarAnchor(byte[] payload, int classOffset, int identityEnd) {
+    int levelPos = classOffset - ACTOR_SCALAR_OFFSET;
+    if (levelPos < identityEnd || classOffset > payload.length) {
+      return false;
+    }
+    PacketReader packetReader = new PacketReader(payload, levelPos + 4);
+    return packetReader.u16() == COLLISION_GROUP_TAG
+        && (payload[levelPos + 10] & 0xFF) <= 1
+        && (payload[levelPos + 27] & 0xFF) <= 1;
+  }
+
   private static int afterActorIdentity(byte[] payload) {
-    PacketReader packetReader = new PacketReader(payload, 8);
+    PacketReader packetReader = new PacketReader(payload, MIN_PAYLOAD_LEN);
     QuestCodec.readString(packetReader);
     QuestCodec.readString(packetReader);
     return packetReader.position();
   }
 
   public static int classTypeOffset(byte[] index, String classTypeOffsetKey) {
+    requirePayload(index);
+    requireClassCode(classTypeOffsetKey);
     byte[] wstr = RoleListBuilder.wstr(classTypeOffsetKey);
+    int identityEnd = afterActorIdentity(index);
     int number = -1;
 
-    for (int currentAfterActorIdentity = afterActorIdentity(index);
-        currentAfterActorIdentity + wstr.length <= index.length;
-        currentAfterActorIdentity++) {
-      if (Arrays.equals(
-          index,
-          currentAfterActorIdentity,
-          currentAfterActorIdentity + wstr.length,
-          wstr,
-          0,
-          wstr.length)) {
-        if (number >= 0) {
-          throw new IllegalArgumentException("Ambiguous actor ClassType: " + classTypeOffsetKey);
-        }
-
-        number = currentAfterActorIdentity;
-        currentAfterActorIdentity += wstr.length - 1;
+    for (int pos = identityEnd; pos + wstr.length <= index.length; pos++) {
+      if (!Arrays.equals(index, pos, pos + wstr.length, wstr, 0, wstr.length)
+          || !hasActorScalarAnchor(index, pos, identityEnd)) {
+        continue;
       }
+      if (number >= 0) {
+        throw new IllegalArgumentException("Ambiguous actor ClassType: " + classTypeOffsetKey);
+      }
+
+      number = pos;
+      pos += wstr.length - 1;
     }
 
     return number;
@@ -46,61 +75,57 @@ public final class ActorClassCodec {
 
   public static byte[] promotedClass(
       byte[] payload, String promotedClassKey, String inputPromotedClassKey) {
+    requirePayload(payload);
+    requireClassCode(promotedClassKey);
+    requireClassCode(inputPromotedClassKey);
     if (promotedClassKey.equals(inputPromotedClassKey)) {
       return payload;
-    } else {
-      int currentClassTypeOffset = classTypeOffset(payload, promotedClassKey);
-      if (currentClassTypeOffset < 0) {
-        if (classTypeOffset(payload, inputPromotedClassKey) >= 0) {
-          return payload;
-        } else {
-          throw new IllegalArgumentException("Missing actor runtime ClassType");
-        }
-      } else if (currentClassTypeOffset < 8) {
-        throw new IllegalArgumentException("Missing PlayerSerial before ClassType");
-      } else {
-        return new PacketWriter()
-            .bytes(Arrays.copyOfRange(payload, 0, currentClassTypeOffset))
-            .bytes(RoleListBuilder.wstr(inputPromotedClassKey))
-            .bytes(
-                Arrays.copyOfRange(
-                    payload,
-                    currentClassTypeOffset + RoleListBuilder.wstr(promotedClassKey).length,
-                    payload.length))
-            .toByteArray();
-      }
     }
+    int currentClassTypeOffset = classTypeOffset(payload, promotedClassKey);
+    if (currentClassTypeOffset < 0) {
+      if (classTypeOffset(payload, inputPromotedClassKey) >= 0) {
+        return payload;
+      }
+      throw new IllegalArgumentException("Missing actor runtime ClassType");
+    }
+    if (currentClassTypeOffset < MIN_PAYLOAD_LEN) {
+      throw new IllegalArgumentException("Missing PlayerSerial before ClassType");
+    }
+    byte[] oldWstr = RoleListBuilder.wstr(promotedClassKey);
+    return new PacketWriter()
+        .bytes(Arrays.copyOfRange(payload, 0, currentClassTypeOffset))
+        .bytes(RoleListBuilder.wstr(inputPromotedClassKey))
+        .bytes(Arrays.copyOfRange(payload, currentClassTypeOffset + oldWstr.length, payload.length))
+        .toByteArray();
   }
 
   public static int levelOffset(byte[] payload, String levelOffsetKey) {
+    requirePayload(payload);
+    requireClassCode(levelOffsetKey);
     int currentClassTypeOffset = classTypeOffset(payload, levelOffsetKey);
-    int number = currentClassTypeOffset - 44;
-    if (number < afterActorIdentity(payload)) {
+    if (currentClassTypeOffset < 0) {
       throw new IllegalArgumentException("Missing actor Level");
-    } else {
-      PacketReader packetReader = new PacketReader(payload, number + 4);
-      if (packetReader.u16() == OpcodeHash.hash16("CollisionGroup")
-          && (payload[number + 10] & 255) <= 1
-          && (payload[number + 27] & 255) <= 1) {
-        return number;
-      } else {
-        throw new IllegalArgumentException("Unexpected native Actor scalar tail");
-      }
     }
+    int number = currentClassTypeOffset - ACTOR_SCALAR_OFFSET;
+    if (!hasActorScalarAnchor(payload, currentClassTypeOffset, afterActorIdentity(payload))) {
+      throw new IllegalArgumentException("Unexpected native Actor scalar tail");
+    }
+    return number;
   }
 
   public static byte[] withLevel(byte[] payload, String withLevelKey, int withLevelIndex) {
-    if (withLevelIndex < 1) {
-      throw new IllegalArgumentException("Invalid actor level");
-    } else {
-      int currentLevelOffset = levelOffset(payload, withLevelKey);
-      byte[] clone = (byte[]) payload.clone();
-
-      for (int index = 0; index < 4; index++) {
-        clone[currentLevelOffset + index] = (byte) (withLevelIndex >>> 8 * index);
-      }
-
-      return clone;
+    requirePayload(payload);
+    requireClassCode(withLevelKey);
+    if (withLevelIndex < 1 || withLevelIndex > MAX_ACTOR_LEVEL) {
+      throw new IllegalArgumentException("Invalid actor level: " + withLevelIndex);
     }
+    int currentLevelOffset = levelOffset(payload, withLevelKey);
+    byte[] clone = payload.clone();
+
+    for (int index = 0; index < 4; index++) {
+      clone[currentLevelOffset + index] = (byte) (withLevelIndex >>> 8 * index);
+    }
+
+    return clone;
   }
 }
