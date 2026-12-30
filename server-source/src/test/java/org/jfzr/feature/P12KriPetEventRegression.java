@@ -644,6 +644,147 @@ public final class P12KriPetEventRegression {
     }
   }
 
+  private static void verifySlotExpireAndExpeditionHardening(Path tempDir) throws Exception {
+    Path hardenedDbPath = tempDir.resolve("kripet-hardened.db");
+    try (Database database = new Database(hardenedDbPath.toString())) {
+      try {
+        try (Connection connection = database.open();
+            Statement statement = connection.createStatement()) {
+          statement.execute(
+              "CREATE TABLE IF NOT EXISTS character_inventory ("
+                  + "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                  + "character_id INTEGER NOT NULL,"
+                  + "slot_index INTEGER NOT NULL DEFAULT 0,"
+                  + "item_id TEXT NOT NULL,"
+                  + "stack_count INTEGER NOT NULL,"
+                  + "equipped INTEGER NOT NULL DEFAULT 0,"
+                  + "expire_time TEXT)");
+          statement.execute(
+              "CREATE TABLE IF NOT EXISTS p9_explore_pet_binding ("
+                  + "owner INTEGER NOT NULL,"
+                  + "slot INTEGER NOT NULL,"
+                  + "pet_id TEXT NOT NULL,"
+                  + "pet_serial INTEGER NOT NULL,"
+                  + "repeat_count INTEGER NOT NULL DEFAULT 0,"
+                  + "PRIMARY KEY(owner, slot))");
+        }
+        Session eve = makeSession(205, "KriPetEve");
+        P12WaveStateDao dao =
+            new P12WaveStateDao(database, P12WaveRouter.batchEngineFor(database));
+        P12EventConfigStore.configureWindow(dao, P12KriPetEventService.EVENT_KEY, true, 0L, 0L);
+
+        // Seed only invalid stacks: expired, negative slot, expired+negative slot, and equipped
+        try (Connection connection = database.open();
+            PreparedStatement ps =
+                connection.prepareStatement(
+                    "INSERT INTO character_inventory"
+                        + "(character_id, slot_index, item_id, stack_count, equipped, expire_time) "
+                        + "VALUES (?, ?, ?, ?, ?, ?)")) {
+          // 1) Expired card in normal slot
+          ps.setInt(1, eve.characterId());
+          ps.setInt(2, 0);
+          ps.setString(3, P12KriPetEventService.DEFAULT_EXP_CARD_ITEM_ID);
+          ps.setInt(4, 5);
+          ps.setInt(5, 0);
+          ps.setString(6, "2020-01-01 00:00:00");
+          ps.executeUpdate();
+          // 2) Negative slot card (permanent)
+          ps.setInt(2, -1);
+          ps.setInt(4, 5);
+          ps.setInt(5, 0);
+          ps.setString(6, null);
+          ps.executeUpdate();
+          // 3) Expired + negative slot card (V1_EXPIRED_NEG_SLOT_KRIPET_FEED)
+          ps.setInt(2, -2);
+          ps.setInt(4, 5);
+          ps.setInt(5, 0);
+          ps.setString(6, "2020-01-01 00:00:00");
+          ps.executeUpdate();
+          // 4) Equipped card in normal slot
+          ps.setInt(2, 1);
+          ps.setInt(4, 5);
+          ps.setInt(5, 1);
+          ps.setString(6, null);
+          ps.executeUpdate();
+        }
+
+        Map<String, Object> rejectInvalid =
+            dispatchAndDecode(database, eve, OP_FEED, feedBody(1, 1));
+        check(
+            asInt(rejectInvalid, "Result") == P12KriPetEventService.RESULT_INSUFFICIENT_EXP_CARD,
+            "expired/neg-slot/equipped kripet exp cards rejected");
+        check(asInt(rejectInvalid, "ResultExp") == 0, "exp gain is 0 on invalid cards");
+        check(countExpCards(database, eve.characterId()) == 20, "invalid stacks untouched");
+
+        // Add valid stacks: NULL, empty string, and future expire_time
+        try (Connection connection = database.open();
+            PreparedStatement ps =
+                connection.prepareStatement(
+                    "INSERT INTO character_inventory"
+                        + "(character_id, slot_index, item_id, stack_count, equipped, expire_time) "
+                        + "VALUES (?, ?, ?, ?, 0, ?)")) {
+          ps.setInt(1, eve.characterId());
+          ps.setInt(2, 2);
+          ps.setString(3, P12KriPetEventService.DEFAULT_EXP_CARD_ITEM_ID);
+          ps.setInt(4, 1);
+          ps.setString(5, null);
+          ps.executeUpdate();
+          ps.setInt(2, 3);
+          ps.setInt(4, 1);
+          ps.setString(5, "");
+          ps.executeUpdate();
+          ps.setInt(2, 4);
+          ps.setInt(4, 1);
+          ps.setString(5, "2099-12-31 23:59:59");
+          ps.executeUpdate();
+        }
+
+        Map<String, Object> feedNullAndEmpty =
+            dispatchAndDecode(database, eve, OP_FEED, feedBody(1, 2));
+        check(
+            asInt(feedNullAndEmpty, "Result") == P12KriPetEventService.RESULT_OK,
+            "valid NULL/empty expire_time kripet exp cards succeed");
+        check(asInt(feedNullAndEmpty, "ResultExp") == 100, "pet 1 reaches 100 exp");
+        check(countExpCards(database, eve.characterId()) == 21, "only 2 valid cards consumed");
+
+        // Bind pet 1 to expedition -> both feed (pet 2 unaffected) and evolve (pet 1) must reject
+        try (Connection connection = database.open();
+            PreparedStatement ps =
+                connection.prepareStatement(
+                    "INSERT INTO p9_explore_pet_binding(owner, slot, pet_id, pet_serial, repeat_count) "
+                        + "VALUES (?, 0, 'Pet_Kri_1', ?, 0)")) {
+          ps.setInt(1, eve.characterId());
+          ps.setInt(2, 1);
+          ps.executeUpdate();
+        }
+        Map<String, Object> evolveOnExpedition =
+            dispatchAndDecode(database, eve, OP_EVOLVE, evolveBody(1));
+        check(
+            asInt(evolveOnExpedition, "Result") == P12KriPetEventService.RESULT_PET_ON_EXPEDITION,
+            "evolve rejected while pet on expedition");
+        Map<String, Object> feedOnExpedition =
+            dispatchAndDecode(database, eve, OP_FEED, feedBody(1, 1));
+        check(
+            asInt(feedOnExpedition, "Result") == P12KriPetEventService.RESULT_PET_ON_EXPEDITION,
+            "feed rejected while pet on expedition");
+        // Pet 2 is not on expedition -> future expire_time card succeeds
+        Map<String, Object> feedFuture =
+            dispatchAndDecode(database, eve, OP_FEED, feedBody(2, 1));
+        check(
+            asInt(feedFuture, "Result") == P12KriPetEventService.RESULT_OK,
+            "valid future expire_time kripet exp card succeeds");
+        check(asInt(feedFuture, "ResultExp") == 50, "pet 2 reaches 50 exp");
+        check(countExpCards(database, eve.characterId()) == 20, "invalid stacks still untouched");
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(database);
+      }
+    } finally {
+      Files.deleteIfExists(hardenedDbPath);
+      Files.deleteIfExists(Path.of(hardenedDbPath + "-wal"));
+      Files.deleteIfExists(Path.of(hardenedDbPath + "-shm"));
+    }
+  }
+
   private static void seedFullRewardSchema(Database database, int characterId) throws Exception {
     try (Connection conn = database.open();
         Statement st = conn.createStatement()) {
@@ -716,6 +857,7 @@ public final class P12KriPetEventRegression {
       }
       verifyReloginAndRollback(dbPath);
       verifyRealEvolutionRewardAndFullBagRollback(tempDir);
+      verifySlotExpireAndExpeditionHardening(tempDir);
       System.out.println("{\"p12KriPetAssertions\":" + assertions.get() + ",\"status\":\"PASS\"}");
     } finally {
       Files.deleteIfExists(dbPath);
