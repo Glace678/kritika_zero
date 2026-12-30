@@ -82,12 +82,136 @@ public final class StockBuildCatalog implements AutoCloseable {
     return (String) rows.get(0).get("card");
   }
 
+  private static boolean isValidId(String id) {
+    return id != null && id.matches("[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}");
+  }
+
+  private void requireValidRole(String role) throws SQLException {
+    GuideDocument.safeId(role);
+    GuideDocument.require(
+        AdminSupport.scalar(db, "SELECT count(*) FROM native_class WHERE id=?", role) == 1,
+        "unknown or ambiguous original class");
+  }
+
+  public boolean isClassRegistered(String role) throws SQLException {
+    if (!isValidId(role)) {
+      return false;
+    }
+    return AdminSupport.scalar(db, "SELECT count(*) FROM native_class WHERE id=?", role) == 1;
+  }
+
+  public boolean isSkillUsableByClass(String role, String skillId) throws SQLException {
+    requireValidRole(role);
+    return isSkillUsableVerified(role, skillId);
+  }
+
+  private boolean isSkillUsableVerified(String role, String skillId) throws SQLException {
+    if (!isValidId(skillId)) {
+      return false;
+    }
+    var rows = AdminSupport.rows(db, "SELECT src FROM skill WHERE id=?", skillId);
+    if (rows.size() != 1) {
+      return false;
+    }
+    return AdminSupport.scalar(
+            db,
+            "SELECT count(*) FROM usable WHERE id=? AND src=? AND class_id=?",
+            skillId,
+            rows.getFirst().get("src"),
+            role)
+        > 0;
+  }
+
+  public Optional<String> resolveEquipSlotForClass(String role, String itemId, int level)
+      throws SQLException {
+    requireValidRole(role);
+    GuideDocument.require(level >= 1 && level <= 150, "invalid character level");
+    return resolveEquipSlotVerified(role, itemId, level);
+  }
+
+  private Optional<String> resolveEquipSlotVerified(String role, String itemId, int level)
+      throws SQLException {
+    if (!isValidId(itemId)) {
+      return Optional.empty();
+    }
+    var rows =
+        AdminSupport.rows(
+            db, "SELECT part,category,min_level,max_level FROM item WHERE id=?", itemId);
+    if (rows.size() != 1) {
+      return Optional.empty();
+    }
+    var row = rows.getFirst();
+    if (!(row.get("part") instanceof String part) || part.isBlank()) {
+      return Optional.empty();
+    }
+    if (!(row.get("min_level") instanceof Number minN)
+        || !(row.get("max_level") instanceof Number maxN)) {
+      return Optional.empty();
+    }
+    if (level < minN.intValue() || level > maxN.intValue()) {
+      return Optional.empty();
+    }
+    long linked =
+        AdminSupport.scalar(
+            db,
+            "SELECT count(*) FROM class_link WHERE class_id=? AND kind='category' AND target=?",
+            role,
+            row.get("category"));
+    return linked > 0 ? Optional.of(part) : Optional.empty();
+  }
+
+  public Set<String> filterAuthoritativeItemsForClass(String role, int level, Set<String> itemIds)
+      throws SQLException {
+    requireValidRole(role);
+    GuideDocument.require(level >= 1 && level <= 150, "invalid character level");
+    List<String> candidates = normalizedSortedIds(itemIds);
+    if (candidates.isEmpty()) {
+      return Set.of();
+    }
+    Set<String> occupiedSlots = new HashSet<>();
+    Set<String> accepted = new LinkedHashSet<>();
+    for (String id : candidates) {
+      Optional<String> slot = resolveEquipSlotVerified(role, id, level);
+      if (slot.isPresent() && occupiedSlots.add(slot.get())) {
+        accepted.add(id);
+      }
+    }
+    return accepted.isEmpty() ? Set.of() : Collections.unmodifiableSet(accepted);
+  }
+
+  public Set<String> filterAuthoritativeSkillsForClass(String role, Set<String> skillIds)
+      throws SQLException {
+    requireValidRole(role);
+    List<String> candidates = normalizedSortedIds(skillIds);
+    if (candidates.isEmpty()) {
+      return Set.of();
+    }
+    Set<String> accepted = new LinkedHashSet<>();
+    for (String id : candidates) {
+      if (isSkillUsableVerified(role, id)) {
+        accepted.add(id);
+      }
+    }
+    return accepted.isEmpty() ? Set.of() : Collections.unmodifiableSet(accepted);
+  }
+
+  private static List<String> normalizedSortedIds(Set<String> raw) {
+    if (raw == null || raw.isEmpty()) {
+      return List.of();
+    }
+    Set<String> unique = new TreeSet<>();
+    for (String id : raw) {
+      if (id != null && !id.isBlank()) {
+        unique.add(id.strip());
+      }
+    }
+    return unique.isEmpty() ? List.of() : List.copyOf(unique);
+  }
+
   public GuideDocument verify(String selectedRole, String source) throws SQLException {
     var g = GuideDocument.parse(db, source);
     GuideDocument.require(g.role().equals(selectedRole), "guide belongs to a different class");
-    GuideDocument.require(
-        AdminSupport.scalar(db, "SELECT count(*) FROM native_class WHERE id=?", g.role()) == 1,
-        "unknown or ambiguous original class");
+    requireValidRole(g.role());
     new NativeGuideVerifier(db, g.role()).verify(g.stages());
     return g;
   }
