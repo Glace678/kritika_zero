@@ -69,7 +69,30 @@ final class SalvageVaultSnapshot {
             PRIMARY KEY(ticket,item_id)
           ) STRICT, WITHOUT ROWID
           """);
+      makeExtensionTables(sql);
     }
+  }
+
+  private static void makeExtensionTables(java.sql.Statement sql) throws SQLException {
+    sql.execute("""
+        CREATE TABLE IF NOT EXISTS p14_salvage_recovery_enchants (
+          ticket INTEGER NOT NULL REFERENCES p14_salvage_recovery(ticket) ON DELETE CASCADE,
+          slot_index INTEGER NOT NULL, enchant_id TEXT NOT NULL, scroll_item_id TEXT NOT NULL,
+          grade TEXT NOT NULL, stat_key TEXT NOT NULL, increase_type TEXT NOT NULL,
+          stat_value REAL NOT NULL, relative_rate REAL NOT NULL, market_product_id INTEGER NOT NULL,
+          applied_at INTEGER NOT NULL,
+          PRIMARY KEY(ticket,slot_index)
+        ) STRICT, WITHOUT ROWID
+        """);
+    sql.execute("""
+        CREATE TABLE IF NOT EXISTS p14_salvage_recovery_jewels (
+          ticket INTEGER PRIMARY KEY REFERENCES p14_salvage_recovery(ticket) ON DELETE CASCADE,
+          socket_count INTEGER NOT NULL CHECK(socket_count BETWEEN 0 AND 2),
+          primary_socket_shape_id TEXT NOT NULL, secondary_socket_shape_id TEXT NOT NULL,
+          primary_jewel_id TEXT NOT NULL, secondary_jewel_id TEXT NOT NULL,
+          updated_at INTEGER NOT NULL
+        ) STRICT
+        """);
   }
 
   static void verifySchema(Connection connection) throws SQLException {
@@ -160,6 +183,46 @@ final class SalvageVaultSnapshot {
         FROM character_inventory c LEFT JOIN economy_enhance_pity p ON c.id=p.instance_id
         WHERE c.id=? AND c.character_id=?
         """, ticket, instance, owner));
+    saveEnchants(connection, ticket, owner, instance);
+    saveJewels(connection, ticket, owner, instance);
+  }
+
+  private static void saveEnchants(Connection connection, long ticket, long owner, long instance)
+      throws SQLException {
+    if (!StockIdentity.table(connection, "character_item_enchants")) {
+      return;
+    }
+    String wrongOwner = "SELECT count(*) FROM character_item_enchants WHERE inventory_id=? AND character_id<>?";
+    if (count(connection, wrongOwner, instance, owner) != 0) {
+      throw new IllegalArgumentException("Unknown enchant identity");
+    }
+    EconomyTransaction.change(connection, """
+        INSERT INTO p14_salvage_recovery_enchants(
+          ticket,slot_index,enchant_id,scroll_item_id,grade,stat_key,increase_type,
+          stat_value,relative_rate,market_product_id,applied_at)
+        SELECT ?,slot_index,enchant_id,scroll_item_id,grade,stat_key,increase_type,
+          stat_value,relative_rate,market_product_id,applied_at
+        FROM character_item_enchants WHERE inventory_id=? AND character_id=?
+        """, ticket, instance, owner);
+  }
+
+  private static void saveJewels(Connection connection, long ticket, long owner, long instance)
+      throws SQLException {
+    if (!StockIdentity.table(connection, "p12_item_jewel_sockets")) {
+      return;
+    }
+    String wrongOwner = "SELECT count(*) FROM p12_item_jewel_sockets WHERE item_row_id=? AND character_id<>?";
+    if (count(connection, wrongOwner, instance, owner) != 0) {
+      throw new IllegalArgumentException("Unknown jewel socket identity");
+    }
+    EconomyTransaction.change(connection, """
+        INSERT INTO p14_salvage_recovery_jewels(
+          ticket,socket_count,primary_socket_shape_id,secondary_socket_shape_id,
+          primary_jewel_id,secondary_jewel_id,updated_at)
+        SELECT ?,socket_count,primary_socket_shape_id,secondary_socket_shape_id,
+          primary_jewel_id,secondary_jewel_id,updated_at
+        FROM p12_item_jewel_sockets WHERE character_id=? AND item_row_id=?
+        """, ticket, owner, instance);
   }
 
   static Ticket stored(Connection connection, long owner, long ticket) throws SQLException {
@@ -209,10 +272,57 @@ final class SalvageVaultSnapshot {
         SELECT ?,kind,status_key,value,source FROM p14_salvage_recovery_status WHERE ticket=?
         """, stored.item().id(), stored.id());
     restorePity(connection, stored);
+    restoreEnchants(connection, stored);
+    restoreJewels(connection, stored);
     StockIdentity.assertStack(connection, stored.owner(), stored.uid(), stored.item().itemId(), 1);
     if (!Arrays.equals(stored.nativeBytes(), nativeEncoding(connection, stored.item()))) {
       throw new IllegalArgumentException("Native inventory encoding changed; restore rolled back");
     }
+  }
+
+  private static void restoreEnchants(Connection connection, Ticket stored) throws SQLException {
+    if (!StockIdentity.table(connection, "p14_salvage_recovery_enchants")) {
+      return;
+    }
+    long archived = count(connection, "SELECT count(*) FROM p14_salvage_recovery_enchants WHERE ticket=?", stored.id());
+    if (archived == 0) {
+      return;
+    }
+    if (!StockIdentity.table(connection, "character_item_enchants")) {
+      throw new SQLException("Missing character_item_enchants table for recovery");
+    }
+    int restored = EconomyTransaction.change(connection, """
+        INSERT INTO character_item_enchants(
+          character_id,inventory_id,slot_index,enchant_id,scroll_item_id,grade,stat_key,
+          increase_type,stat_value,relative_rate,market_product_id,applied_at)
+        SELECT ?,?,slot_index,enchant_id,scroll_item_id,grade,stat_key,
+          increase_type,stat_value,relative_rate,market_product_id,applied_at
+        FROM p14_salvage_recovery_enchants WHERE ticket=?
+        """, stored.owner(), stored.item().id(), stored.id());
+    if (restored != archived) {
+      throw new SQLException("Recovery enchant record not restored completely");
+    }
+  }
+
+  private static void restoreJewels(Connection connection, Ticket stored) throws SQLException {
+    if (!StockIdentity.table(connection, "p14_salvage_recovery_jewels")) {
+      return;
+    }
+    long archived = count(connection, "SELECT count(*) FROM p14_salvage_recovery_jewels WHERE ticket=?", stored.id());
+    if (archived == 0) {
+      return;
+    }
+    if (!StockIdentity.table(connection, "p12_item_jewel_sockets")) {
+      throw new SQLException("Missing p12_item_jewel_sockets table for recovery");
+    }
+    requireOne(EconomyTransaction.change(connection, """
+        INSERT INTO p12_item_jewel_sockets(
+          character_id,item_row_id,socket_count,primary_socket_shape_id,secondary_socket_shape_id,
+          primary_jewel_id,secondary_jewel_id,updated_at)
+        SELECT ?,?,socket_count,primary_socket_shape_id,secondary_socket_shape_id,
+          primary_jewel_id,secondary_jewel_id,updated_at
+        FROM p14_salvage_recovery_jewels WHERE ticket=?
+        """, stored.owner(), stored.item().id(), stored.id()));
   }
 
   private static void restorePity(Connection connection, Ticket stored) throws SQLException {

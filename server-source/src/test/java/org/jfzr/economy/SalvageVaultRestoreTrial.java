@@ -49,6 +49,13 @@ public final class SalvageVaultRestoreTrial {
   private SalvageVaultRestoreTrial() {}
 
   public static void main(String[] args) throws Exception {
+    if (args.length == 0 || (args.length <= 2 && args[0].equals("--enchant-jewel-regression"))) {
+      Path resource = args.length == 2
+          ? Path.of(args[1]).toAbsolutePath().normalize()
+          : Path.of("resource-minimal").toAbsolutePath().normalize();
+      runEnchantAndJewelRegression(resource);
+      return;
+    }
     if (args.length == 5 && args[0].equals("--identify-write-fault")) {
       Path resource = Path.of(args[3]).toRealPath();
       Path file = copyPinnedSeed(Path.of(args[1]), Path.of(args[2]), resource,
@@ -446,6 +453,273 @@ public final class SalvageVaultRestoreTrial {
   private static void require(boolean condition, String message) throws IOException {
     if (!condition) {
       throw new IOException(message);
+    }
+  }
+
+  private static void runEnchantAndJewelRegression(Path resource) throws Exception {
+    String prevVault = System.getProperty("jfzr.p14.salvageRecoveryVault");
+    System.setProperty("jfzr.p14.salvageRecoveryVault", "true");
+    Path tempDir = Files.createTempDirectory("jfzr-salvage-enchant-jewel-");
+    try {
+      verifyEnchantedGearRestore(tempDir.resolve("enchant.db"), resource);
+      verifyJewelSocketedGearRestore(tempDir.resolve("jewel.db"), resource);
+      verifyMinimalDbWithoutExtTables(tempDir.resolve("minimal.db"), resource);
+      verifyLegacyStuckEnchantTicketFailClosed(tempDir.resolve("legacy-stuck.db"), resource);
+      System.out.println("PASS SalvageVaultRestoreTrial enchantRestore=true jewelRestore=true "
+          + "minimalSchema=true legacyFailClosed=true");
+    } finally {
+      if (prevVault == null) {
+        System.clearProperty("jfzr.p14.salvageRecoveryVault");
+      } else {
+        System.setProperty("jfzr.p14.salvageRecoveryVault", prevVault);
+      }
+      deleteTree(tempDir);
+    }
+  }
+
+  private static void verifyEnchantedGearRestore(Path dbFile, Path resource) throws Exception {
+    try (var database = new Database(dbFile.toString(), SoloBalance.from(new Properties()));
+        var connection = database.open();
+        var statement = connection.createStatement()) {
+      seedStandaloneDb(database, connection, statement, resource, true, false);
+      statement.executeUpdate("""
+          INSERT INTO character_item_enchants(
+            character_id,inventory_id,slot_index,enchant_id,scroll_item_id,grade,stat_key,
+            increase_type,stat_value,relative_rate,market_product_id,applied_at)
+          VALUES
+            (1,1,0,'Enchant_Attack_01','Scroll_Attack_01','RARE','AttackPower','PLUS',145.5,0.025,0,1700000001),
+            (1,1,1,'Enchant_Crit_02','Scroll_Crit_02','LEGENDARY','CriticalRate','RATE',12.25,0.075,0,1700000002)
+          """);
+      List<String> enchantsBefore = readEnchants(statement, 1L);
+      require(enchantsBefore.size() == 2, "expected 2 seeded enchants");
+      byte[] wireBefore = item(connection);
+
+      var disassembler = new DisassembleService(database, new SalvageFormulas(resource), new SplittableRandom(0));
+      disassembler.execute(OWNER, List.of(new DisassembleService.Slot(0, 5)));
+      require(readEnchants(statement, 1L).isEmpty(), "live enchants should be deleted on disassemble");
+      require(number(statement, "SELECT count(*) FROM p14_salvage_recovery_enchants") == 2,
+          "expected 2 archived enchant rows in snapshot table");
+
+      var vault = new SalvageRecoveryVault(database);
+      var offers = vault.offers(OWNER);
+      require(offers.size() == 1, "expected 1 enchant recovery offer");
+      var recovered = vault.restore(OWNER, offers.getFirst().ticket());
+      require(recovered.item().id() == 1L, "expected original inventory id restored");
+      require(Arrays.equals(wireBefore, item(connection)), "native wire bytes changed after enchant restore");
+      require(enchantsBefore.equals(readEnchants(statement, 1L)),
+          "enchant columns not identically restored: " + readEnchants(statement, 1L));
+      require(number(statement, "SELECT count(*) FROM p14_salvage_recovery") == 0, "ticket not cleaned up");
+      require(number(statement, "SELECT count(*) FROM p14_salvage_recovery_enchants") == 0,
+          "enchant snapshot rows leaked after ticket cleanup");
+    }
+  }
+
+  private static void verifyJewelSocketedGearRestore(Path dbFile, Path resource) throws Exception {
+    try (var database = new Database(dbFile.toString(), SoloBalance.from(new Properties()));
+        var connection = database.open();
+        var statement = connection.createStatement()) {
+      seedStandaloneDb(database, connection, statement, resource, false, true);
+      statement.executeUpdate("""
+          INSERT INTO p12_item_jewel_sockets(
+            character_id,item_row_id,socket_count,primary_socket_shape_id,secondary_socket_shape_id,
+            primary_jewel_id,secondary_jewel_id,updated_at)
+          VALUES(1,1,2,'SHAPE_CIRCLE','SHAPE_SQUARE','Jewel_Ruby_05','Jewel_Sapphire_03',1700001234567)
+          """);
+      List<String> jewelsBefore = readJewelSockets(statement, OWNER, 1L);
+      require(jewelsBefore.size() == 1, "expected 1 seeded jewel socket row");
+      byte[] wireBefore = item(connection);
+
+      var disassembler = new DisassembleService(database, new SalvageFormulas(resource), new SplittableRandom(0));
+      disassembler.execute(OWNER, List.of(new DisassembleService.Slot(0, 5)));
+      require(readJewelSockets(statement, OWNER, 1L).isEmpty(),
+          "live jewel socket row should be deleted on disassemble");
+      require(number(statement, "SELECT count(*) FROM p14_salvage_recovery_jewels") == 1,
+          "expected 1 archived jewel socket row in snapshot table");
+
+      var vault = new SalvageRecoveryVault(database);
+      var offers = vault.offers(OWNER);
+      require(offers.size() == 1, "expected 1 jewel recovery offer");
+      var recovered = vault.restore(OWNER, offers.getFirst().ticket());
+      require(recovered.item().id() == 1L, "expected original inventory id restored");
+      require(Arrays.equals(wireBefore, item(connection)), "native wire bytes changed after jewel restore");
+      require(jewelsBefore.equals(readJewelSockets(statement, OWNER, 1L)),
+          "jewel socket columns not identically restored: " + readJewelSockets(statement, OWNER, 1L));
+      require(number(statement, "SELECT count(*) FROM p14_salvage_recovery") == 0, "ticket not cleaned up");
+      require(number(statement, "SELECT count(*) FROM p14_salvage_recovery_jewels") == 0,
+          "jewel snapshot rows leaked after ticket cleanup");
+    }
+  }
+
+  private static void verifyMinimalDbWithoutExtTables(Path dbFile, Path resource) throws Exception {
+    try (var database = new Database(dbFile.toString(), SoloBalance.from(new Properties()));
+        var connection = database.open();
+        var statement = connection.createStatement()) {
+      seedStandaloneDb(database, connection, statement, resource, false, false);
+      byte[] wireBefore = item(connection);
+
+      var disassembler = new DisassembleService(database, new SalvageFormulas(resource), new SplittableRandom(0));
+      disassembler.execute(OWNER, List.of(new DisassembleService.Slot(0, 5)));
+
+      var vault = new SalvageRecoveryVault(database);
+      var offers = vault.offers(OWNER);
+      require(offers.size() == 1, "expected 1 minimal-schema offer");
+      vault.restore(OWNER, offers.getFirst().ticket());
+      require(Arrays.equals(wireBefore, item(connection)), "minimal-schema restore bytes mismatch");
+      require(number(statement, "SELECT count(*) FROM p14_salvage_recovery") == 0, "minimal ticket not cleaned");
+    }
+  }
+
+  private static void verifyLegacyStuckEnchantTicketFailClosed(Path dbFile, Path resource) throws Exception {
+    try (var database = new Database(dbFile.toString(), SoloBalance.from(new Properties()));
+        var connection = database.open();
+        var statement = connection.createStatement()) {
+      seedStandaloneDb(database, connection, statement, resource, true, false);
+      statement.executeUpdate("""
+          INSERT INTO character_item_enchants(
+            character_id,inventory_id,slot_index,enchant_id,scroll_item_id,grade,stat_key,
+            increase_type,stat_value,relative_rate,market_product_id,applied_at)
+          VALUES(1,1,0,'Enchant_Attack_01','Scroll_Attack_01','RARE','AttackPower','PLUS',99.0,0.0,0,1700000010)
+          """);
+      var disassembler = new DisassembleService(database, new SalvageFormulas(resource), new SplittableRandom(0));
+      disassembler.execute(OWNER, List.of(new DisassembleService.Slot(0, 5)));
+
+      // Simulate a pre-fix ticket that captured enchants in native_bytes without snapshot table rows.
+      statement.executeUpdate("DELETE FROM p14_salvage_recovery_enchants");
+      var vault = new SalvageRecoveryVault(database);
+      long ticket = vault.offers(OWNER).getFirst().ticket();
+      requireRefusal(vault, ticket, "Native inventory encoding changed; restore rolled back");
+      require(number(statement, "SELECT count(*) FROM character_inventory WHERE id=1") == 0,
+          "legacy stuck ticket must not restore item without enchants");
+      require(number(statement, "SELECT count(*) FROM p14_salvage_recovery WHERE ticket=" + ticket) == 1,
+          "legacy stuck ticket must remain retained on rollback");
+    }
+  }
+
+  private static void seedStandaloneDb(
+      Database database, Connection connection, Statement statement, Path resource,
+      boolean withEnchants, boolean withJewels) throws Exception {
+    database.applySchema();
+    EquipmentMigration.apply(database, resource.toString());
+    bind(database, resource);
+    statement.executeUpdate("INSERT INTO account(id,login,password_hash) VALUES(1,'isolated-proof','')");
+    statement.executeUpdate("""
+        INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,gold)
+        VALUES(1,1,0,'ProofOnly',0,75,50000)
+        """);
+    statement.execute("CREATE TABLE IF NOT EXISTS inventory_tab_map(code TEXT,tab_value INTEGER,scope TEXT)");
+    statement.execute("""
+        INSERT INTO inventory_tab_map(code,tab_value,scope)
+        VALUES('EQUIPMENT_TAB',0,'ROLE'),('CONSUME_TAB',1,'ROLE'),('MATERIAL_TAB',3,'ROLE')
+        """);
+    statement.execute("""
+        CREATE TABLE IF NOT EXISTS character_inventory_expansion(
+          character_id INTEGER PRIMARY KEY, paid_expand_level INTEGER
+        )
+        """);
+    statement.execute("""
+        CREATE TABLE IF NOT EXISTS InventoryExtendLevelInfo(
+          ExpandLevel INT, SlotSize INT, CashInventoryNumber INT, src_file TEXT
+        )
+        """);
+    statement.execute("INSERT INTO InventoryExtendLevelInfo VALUES(1,24,0,'GeneralInfo_CN.xml')");
+    statement.execute("""
+        CREATE TABLE IF NOT EXISTS ItemInfo(
+          row_id INTEGER PRIMARY KEY, Id TEXT, ItemLevel INTEGER, Grade TEXT,
+          InventoryTab TEXT, EquipInfo_EquipPart TEXT, Disassemblable TEXT,
+          MaxStackCount INTEGER, MaxPossessionLimit INTEGER, EquipInfo_MaxDurability REAL,
+          src_file TEXT, EquipInfo_Status_key TEXT, EquipInfo_Status_value TEXT
+        )
+        """);
+    statement.execute("""
+        INSERT INTO ItemInfo VALUES
+          (1,'EQ_BlueSpring_75_01_Sword_00',75,'RARE','EQUIPMENT_TAB','MAIN_WEAPON','true',1,0,100.0,'Item/Weapon.xml','AttackPower','120'),
+          (2,'material_Lapisium_Shard',1,'LOW','MATERIAL_TAB','','false',999,0,100.0,'Item/Material.xml',NULL,NULL),
+          (3,'Event_Bind_EnhanceStone',1,'LOW','CONSUME_TAB','','false',999,0,100.0,'Item/Consume.xml',NULL,NULL)
+        """);
+    statement.execute("""
+        CREATE TABLE IF NOT EXISTS ItemDisassemblyInfo(row_id INTEGER PRIMARY KEY, Id TEXT, src_file TEXT)
+        """);
+    statement.execute("""
+        CREATE TABLE IF NOT EXISTS DisassemblyOutput(
+          row_id INTEGER PRIMARY KEY, _parent_table TEXT, _parent_row_id TEXT,
+          _ordinal TEXT, ItemId TEXT, QuantityRange TEXT
+        )
+        """);
+    var quote = new SalvageFormulas(resource)
+        .quote(GEAR, 75, "RARE", "EQUIPMENT_TAB", "MAIN_WEAPON", new SplittableRandom(0));
+    try (var ps = connection.prepareStatement("INSERT INTO ItemDisassemblyInfo VALUES(1,?,?)")) {
+      ps.setString(1, quote.outputKey());
+      ps.setString(2, "ItemDisassemblyInfo.xml");
+      ps.executeUpdate();
+    }
+    statement.execute("INSERT INTO DisassemblyOutput VALUES(1,'ItemDisassemblyInfo','1','0','" + SHARD + "','(2,2)')");
+    statement.execute("""
+        CREATE TABLE IF NOT EXISTS solo_enhance_blessing(
+          instance_id INTEGER PRIMARY KEY, character_id INTEGER NOT NULL, misses INTEGER NOT NULL DEFAULT 0
+        )
+        """);
+    if (withEnchants) {
+      EnchantService.ensureSchema(connection);
+    }
+    if (withJewels) {
+      statement.execute("""
+          CREATE TABLE IF NOT EXISTS p12_item_jewel_sockets (
+            character_id INTEGER NOT NULL,
+            item_row_id INTEGER NOT NULL,
+            socket_count INTEGER NOT NULL DEFAULT 0 CHECK(socket_count BETWEEN 0 AND 2),
+            primary_socket_shape_id TEXT NOT NULL DEFAULT '',
+            secondary_socket_shape_id TEXT NOT NULL DEFAULT '',
+            primary_jewel_id TEXT NOT NULL DEFAULT '',
+            secondary_jewel_id TEXT NOT NULL DEFAULT '',
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (character_id, item_row_id)
+          )
+          """);
+    }
+    seedItem(statement, GEAR, 0, 5, 1, 13);
+  }
+
+  private static List<String> readEnchants(Statement statement, long inventoryId) throws Exception {
+    var records = new ArrayList<String>();
+    try (var rows = statement.executeQuery("""
+        SELECT character_id,inventory_id,slot_index,enchant_id,scroll_item_id,grade,stat_key,
+          increase_type,stat_value,relative_rate,market_product_id,applied_at
+        FROM character_item_enchants WHERE inventory_id=""" + inventoryId + " ORDER BY slot_index")) {
+      while (rows.next()) {
+        records.add(rows.getLong(1) + "|" + rows.getLong(2) + "|" + rows.getInt(3) + "|"
+            + rows.getString(4) + "|" + rows.getString(5) + "|" + rows.getString(6) + "|"
+            + rows.getString(7) + "|" + rows.getString(8) + "|"
+            + Double.doubleToLongBits(rows.getDouble(9)) + "|"
+            + Double.doubleToLongBits(rows.getDouble(10)) + "|"
+            + rows.getLong(11) + "|" + rows.getLong(12));
+      }
+    }
+    return List.copyOf(records);
+  }
+
+  private static List<String> readJewelSockets(Statement statement, long owner, long itemRowId) throws Exception {
+    var records = new ArrayList<String>();
+    try (var rows = statement.executeQuery("""
+        SELECT character_id,item_row_id,socket_count,primary_socket_shape_id,secondary_socket_shape_id,
+          primary_jewel_id,secondary_jewel_id,updated_at
+        FROM p12_item_jewel_sockets WHERE character_id=""" + owner + " AND item_row_id=" + itemRowId)) {
+      while (rows.next()) {
+        records.add(rows.getLong(1) + "|" + rows.getLong(2) + "|" + rows.getInt(3) + "|"
+            + rows.getString(4) + "|" + rows.getString(5) + "|" + rows.getString(6) + "|"
+            + rows.getString(7) + "|" + rows.getLong(8));
+      }
+    }
+    return List.copyOf(records);
+  }
+
+  private static void deleteTree(Path root) throws IOException {
+    if (!Files.exists(root)) {
+      return;
+    }
+    try (var stream = Files.walk(root)) {
+      for (Path p : stream.sorted(java.util.Comparator.reverseOrder()).toList()) {
+        Files.deleteIfExists(p);
+      }
     }
   }
 }
