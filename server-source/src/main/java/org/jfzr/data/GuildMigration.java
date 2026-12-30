@@ -190,6 +190,16 @@ public final class GuildMigration {
     }
   }
 
+  private static final String ELIGIBLE_NOVICES = """
+      FROM game_character ch JOIN game_guild g ON g.novice=1
+       AND g.guild_id=(SELECT value FROM guild_rule WHERE key='novice_id')
+      WHERE ch.level>=CAST((SELECT value FROM guild_rule WHERE key='novice_join_level') AS INTEGER)
+       AND ch.level<CAST((SELECT value FROM guild_rule WHERE key='novice_leave_level') AS INTEGER)
+       AND NOT EXISTS(SELECT 1 FROM guild_member m WHERE m.character_id=ch.id)
+       AND NOT EXISTS(SELECT 1 FROM character_novice_guild n
+                      WHERE n.character_id=ch.id AND n.state='LEAVED')
+      """;
+
   private static void reconcileNoviceGuild(Statement statement) throws SQLException {
     // A conflicting INSERT still advances SQLite AUTOINCREMENT. Select no row when the guild exists.
     statement.executeUpdate("""
@@ -205,31 +215,92 @@ public final class GuildMigration {
         )
         """);
     requireNoviceGuild(statement);
-    statement.execute(
-        "DELETE FROM guild_application WHERE guild_id IN (SELECT id FROM game_guild WHERE"
-            + " novice=1)");
-    statement.execute(
-        "DELETE FROM guild_invitation WHERE guild_id IN (SELECT id FROM game_guild WHERE"
-            + " novice=1)");
-    statement.execute(
-        "INSERT OR IGNORE INTO character_novice_guild(character_id,state,updated_at) SELECT"
-            + " id,'LEAVED',strftime('%s','now') FROM game_character WHERE level>=CAST((SELECT"
-            + " value FROM guild_rule WHERE key='novice_leave_level') AS INTEGER)");
-    statement.execute(
-        "DELETE FROM guild_member WHERE guild_id IN (SELECT id FROM game_guild WHERE novice=1)"
-            + " AND character_id IN (SELECT id FROM game_character WHERE level>=CAST((SELECT"
-            + " value FROM guild_rule WHERE key='novice_leave_level') AS INTEGER))");
-    statement.execute(
-        "INSERT OR IGNORE INTO guild_member(character_id,guild_id,grade,joined_at) SELECT"
-            + " ch.id,g.id,'NORMAL',strftime('%s','now') FROM game_character ch JOIN game_guild"
-            + " g ON g.novice=1 WHERE ch.level>=CAST((SELECT value FROM guild_rule WHERE"
-            + " key='novice_join_level') AS INTEGER) AND ch.level<CAST((SELECT value FROM"
-            + " guild_rule WHERE key='novice_leave_level') AS INTEGER) AND NOT EXISTS(SELECT 1"
-            + " FROM character_novice_guild n WHERE n.character_id=ch.id AND"
-            + " n.state='LEAVED')");
-    statement.execute(
-        "INSERT OR IGNORE INTO character_novice_guild(character_id,state,updated_at) SELECT"
-            + " m.character_id,'JOINED',strftime('%s','now') FROM guild_member m JOIN"
-            + " game_guild g ON g.id=m.guild_id AND g.novice=1");
+    clearNoviceRequests(statement);
+    graduateNovices(statement);
+    enrollNovices(statement);
   }
+
+  private static void clearNoviceRequests(Statement statement) throws SQLException {
+    for (String table : List.of("guild_application", "guild_invitation")) {
+      String pending = table + " WHERE guild_id IN (SELECT id FROM game_guild WHERE novice=1)";
+      statement.executeUpdate("DELETE FROM " + pending);
+      requireNoRows(statement, "SELECT 1 FROM " + pending + " LIMIT 1", "Novice requests remain: " + table);
+    }
+  }
+
+  private static void graduateNovices(Statement statement) throws SQLException {
+    // Match the ordinary runtime transition: JOINED becomes LEAVED, while an old LEAVED timestamp stays.
+    statement.executeUpdate("""
+        INSERT INTO character_novice_guild(character_id,state,updated_at)
+        SELECT id,'LEAVED',strftime('%s','now') FROM game_character
+        WHERE level>=CAST((SELECT value FROM guild_rule WHERE key='novice_leave_level') AS INTEGER)
+        ON CONFLICT(character_id) DO UPDATE SET state=excluded.state,updated_at=excluded.updated_at
+        WHERE character_novice_guild.state<>'LEAVED'
+        """);
+    statement.executeUpdate("""
+        DELETE FROM guild_member WHERE guild_id IN (SELECT id FROM game_guild WHERE novice=1)
+         AND character_id IN (SELECT id FROM game_character WHERE
+          level>=CAST((SELECT value FROM guild_rule WHERE key='novice_leave_level') AS INTEGER))
+        """);
+    requireNoRows(statement, """
+        SELECT 1 FROM game_character ch
+        WHERE ch.level>=CAST((SELECT value FROM guild_rule WHERE key='novice_leave_level') AS INTEGER)
+          AND (NOT EXISTS(SELECT 1 FROM character_novice_guild n
+                          WHERE n.character_id=ch.id AND n.state='LEAVED')
+            OR EXISTS(SELECT 1 FROM guild_member m JOIN game_guild g ON g.id=m.guild_id
+                      WHERE m.character_id=ch.id AND g.novice=1)) LIMIT 1
+        """, "Novice graduation was not persisted");
+  }
+
+  private static void enrollNovices(Statement statement) throws SQLException {
+    var expected = new HashSet<Long>();
+    try (var rows = statement.executeQuery("SELECT ch.id " + ELIGIBLE_NOVICES)) {
+      while (rows.next()) {
+        expected.add(rows.getLong(1));
+      }
+    }
+    if (!expected.isEmpty()) {
+      statement.executeUpdate("INSERT OR IGNORE INTO guild_member(character_id,guild_id,grade,joined_at) "
+          + "SELECT ch.id,g.id,'NORMAL',strftime('%s','now') " + ELIGIBLE_NOVICES);
+    }
+    statement.executeUpdate("""
+        INSERT OR IGNORE INTO character_novice_guild(character_id,state,updated_at)
+        SELECT m.character_id,'JOINED',strftime('%s','now') FROM guild_member m
+        JOIN game_guild g ON g.id=m.guild_id AND g.novice=1
+        """);
+    requireNoRows(statement, """
+        SELECT 1 FROM guild_member m JOIN game_guild g ON g.id=m.guild_id AND g.novice=1
+        WHERE NOT EXISTS(SELECT 1 FROM character_novice_guild n WHERE n.character_id=m.character_id)
+        LIMIT 1
+        """, "Novice membership state was not persisted");
+    verifyEnrollment(statement, expected);
+  }
+
+  private static void verifyEnrollment(Statement statement, HashSet<Long> expected) throws SQLException {
+    if (expected.isEmpty()) {
+      return;
+    }
+    try (var rows = statement.executeQuery("""
+        SELECT m.character_id FROM guild_member m JOIN game_guild g ON g.id=m.guild_id
+        JOIN character_novice_guild n ON n.character_id=m.character_id
+        WHERE g.novice=1 AND g.guild_id=(SELECT value FROM guild_rule WHERE key='novice_id')
+          AND m.grade='NORMAL' AND n.state='JOINED'
+        """)) {
+      while (rows.next()) {
+        expected.remove(rows.getLong(1));
+      }
+    }
+    if (!expected.isEmpty()) {
+      throw new SQLException("New novice memberships were not persisted");
+    }
+  }
+
+  private static void requireNoRows(Statement statement, String sql, String reason) throws SQLException {
+    try (var rows = statement.executeQuery(sql)) {
+      if (rows.next()) {
+        throw new SQLException(reason);
+      }
+    }
+  }
+
 }

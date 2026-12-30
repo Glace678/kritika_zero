@@ -145,6 +145,111 @@ public final class GuildMigrationStorageCases {
     }
   }
 
+  private static final List<String> RECONCILE_CASES = List.of("reconcile-graduate",
+      "reconcile-application-ignore", "reconcile-invitation-ignore", "reconcile-graduate-ignore",
+      "reconcile-member-delete", "reconcile-member-ignore", "reconcile-member-rewrite",
+      "reconcile-joined-ignore", "reconcile-configured");
+
+  private static void prepareReconciliation(Database db, boolean configuredOnly) throws Exception {
+    sql(db, "INSERT INTO game_character VALUES(30,5),(40,5)",
+        "INSERT INTO game_guild(guild_id,capacity) VALUES('ordinary_fixture',10)",
+        "INSERT INTO guild_member(character_id,guild_id,grade,joined_at)"
+            + " SELECT 40,id,'NORMAL',1 FROM game_guild WHERE guild_id='ordinary_fixture'",
+        "INSERT INTO guild_application(guild_id,character_id,memo,created_at)"
+            + " SELECT id,90,'ordinary',1 FROM game_guild",
+        "INSERT INTO guild_invitation(guild_id,character_id,inviter_id,created_at)"
+            + " SELECT id,90,40,1 FROM game_guild");
+    if (!configuredOnly) {
+      sql(db, "UPDATE game_character SET level=70 WHERE id=10");
+    } else {
+      sql(db, "INSERT INTO game_guild(id,guild_id,capacity,novice,hidden)"
+          + " VALUES(0,'other_training_fixture',10,1,1)");
+    }
+  }
+
+  private static String reconciliationFault(String mode) {
+    return switch (mode) {
+      case "reconcile-application-ignore" -> "BEFORE DELETE ON guild_application "
+          + "WHEN OLD.guild_id=(SELECT id FROM game_guild WHERE novice=1) BEGIN SELECT RAISE(IGNORE); END";
+      case "reconcile-invitation-ignore" -> "BEFORE DELETE ON guild_invitation "
+          + "WHEN OLD.guild_id=(SELECT id FROM game_guild WHERE novice=1) BEGIN SELECT RAISE(IGNORE); END";
+      case "reconcile-graduate-ignore" -> "BEFORE UPDATE ON character_novice_guild "
+          + "WHEN NEW.character_id=10 AND NEW.state='LEAVED' BEGIN SELECT RAISE(IGNORE); END";
+      case "reconcile-member-delete" -> "BEFORE DELETE ON guild_member WHEN OLD.character_id=10 "
+          + "BEGIN SELECT RAISE(IGNORE); END";
+      case "reconcile-member-ignore" -> "BEFORE INSERT ON guild_member WHEN NEW.character_id=30 "
+          + "BEGIN SELECT RAISE(IGNORE); END";
+      case "reconcile-member-rewrite" -> "AFTER INSERT ON guild_member WHEN NEW.character_id=30 "
+          + "BEGIN UPDATE guild_member SET grade='BAD' WHERE character_id=30; END";
+      case "reconcile-joined-ignore" -> "BEFORE INSERT ON character_novice_guild WHEN NEW.character_id=30 "
+          + "BEGIN SELECT RAISE(IGNORE); END";
+      default -> throw new IllegalArgumentException(mode);
+    };
+  }
+
+  private static List<Integer> reconciliationSnapshot(Database db) throws Exception {
+    return List.of(count(db, "SELECT count(*) FROM guild_application"),
+        count(db, "SELECT count(*) FROM guild_invitation"),
+        count(db, "SELECT count(*) FROM guild_member"),
+        count(db, "SELECT count(*) FROM character_novice_guild"),
+        count(db, "SELECT count(*) FROM character_novice_guild WHERE character_id=10 AND state='JOINED'"),
+        count(db, "SELECT count(*) FROM guild_member WHERE character_id=10"),
+        count(db, "SELECT count(*) FROM guild_member WHERE character_id=30"));
+  }
+
+  private static void expectReconciliationRollback(Database db, Path config, String mode) throws Exception {
+    sql(db, "CREATE TRIGGER fixture_reconcile_fault " + reconciliationFault(mode));
+    var before = reconciliationSnapshot(db);
+    boolean rejected = false;
+    try {
+      GuildMigration.apply(db, config.toString());
+    } catch (IllegalStateException failure) {
+      rejected = failure.getCause() instanceof SQLException;
+    }
+    check(rejected, "ordinary novice reconciliation reported success: " + mode);
+    check(reconciliationSnapshot(db).equals(before), "partial novice reconciliation escaped rollback");
+    sql(db, "DROP TRIGGER fixture_reconcile_fault");
+  }
+
+  private static void verifyReconciliation(Database db, boolean configuredOnly) throws Exception {
+    if (!configuredOnly) {
+      check(count(db, "SELECT count(*) FROM character_novice_guild "
+          + "WHERE character_id=10 AND state='LEAVED'") == 1,
+          "graduated novice state not LEAVED");
+      check(count(db, "SELECT count(*) FROM guild_member WHERE character_id=10") == 0,
+          "graduated novice still a member");
+    }
+    check(count(db, "SELECT count(*) FROM guild_member m JOIN game_guild g ON g.id=m.guild_id"
+        + " WHERE m.character_id=30 AND m.grade='NORMAL' AND g.guild_id='owned_training_guild'") == 1,
+        "new novice did not join configured guild");
+    check(count(db, "SELECT count(*) FROM character_novice_guild WHERE character_id=30 AND state='JOINED'") == 1,
+        "new novice missing joined state");
+    check(count(db, "SELECT count(*) FROM guild_member m JOIN game_guild g ON g.id=m.guild_id"
+        + " WHERE m.character_id=40 AND g.guild_id='ordinary_fixture'") == 1,
+        "ordinary member changed");
+    check(count(db, "SELECT count(*) FROM guild_application") == 1
+        && count(db, "SELECT count(*) FROM guild_invitation") == 1, "wrong pending-request cleanup");
+  }
+
+  private static void reconciliation(Path path, Path config, String mode) throws Exception {
+    try (var db = new Database(path.toString())) {
+      seed(db);
+      GuildMigration.apply(db, config.toString());
+      boolean configuredOnly = mode.equals("reconcile-configured");
+      prepareReconciliation(db, configuredOnly);
+      if (!mode.equals("reconcile-graduate") && !configuredOnly) {
+        expectReconciliationRollback(db, config, mode);
+      }
+      GuildMigration.apply(db, config.toString());
+      verifyReconciliation(db, configuredOnly);
+      var after = reconciliationSnapshot(db);
+      GuildMigration.apply(db, config.toString());
+      verifyReconciliation(db, configuredOnly);
+      check(reconciliationSnapshot(db).equals(after), "repeated novice reconciliation changed state");
+      System.out.println("GUILD_BOOT_NOVICE " + mode + " durable transition/retry PASS");
+    }
+  }
+
   public static void dungeon(Path path) throws Exception {
     try (var db = new Database(path.toString())) {
       boolean missing = false;
@@ -175,12 +280,19 @@ public final class GuildMigrationStorageCases {
     for (String mode : CASES) {
       fault(root.resolve(mode + ".sqlite"), config, mode);
     }
+    for (String mode : RECONCILE_CASES) {
+      reconciliation(root.resolve(mode + ".sqlite"), config, mode);
+    }
   }
 
   public static void main(String[] args) throws Exception {
     Path root = Files.createDirectory(Path.of(args[0]));
     if (args[1].equals("dungeon")) {
       dungeon(root.resolve("owned.sqlite"));
+      return;
+    }
+    if (RECONCILE_CASES.contains(args[1])) {
+      reconciliation(root.resolve("owned.sqlite"), resources(root), args[1]);
       return;
     }
     fault(root.resolve("owned.sqlite"), resources(root), args[1]);
