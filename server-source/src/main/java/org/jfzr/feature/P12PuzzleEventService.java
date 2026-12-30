@@ -25,6 +25,7 @@ import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.economy.TradeModels;
+import org.jfzr.feature.P12StockSaveBridge.InventorySlotSync;
 import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
@@ -98,7 +99,8 @@ public final class P12PuzzleEventService {
   private record UseRequest(String eventId, int boardNumber, String itemId) {}
 
   private record UseOutcome(
-      int boardNumber, int selectedPiece, String rewardItemId, int rewardItemCount) {}
+      int boardNumber, int selectedPiece, String rewardItemId, int rewardItemCount,
+      List<InventorySlotSync> syncedSlots) {}
 
   /** Idempotently creates {@code p12_puzzle_board} on an open SQLite connection. */
   public static void ensureSchema(Connection connection) throws SQLException {
@@ -189,6 +191,7 @@ public final class P12PuzzleEventService {
     overrides.put("SelectedPieceNumber", outcome.selectedPiece());
     overrides.put("RewardItemId", outcome.rewardItemId());
     overrides.put("RewardItemCount", outcome.rewardItemCount());
+    P12EventRewardBridge.markInventorySync(overrides, outcome.syncedSlots());
   }
 
   /** Handles {@code 0xA5C7} ({@code RequestActivePuzzleAttendanceEvent}) with 06:00 CST dedup. */
@@ -298,21 +301,24 @@ public final class P12PuzzleEventService {
       Connection connection, int characterId, UseRequest request) throws SQLException {
     BoardState current = loadSingleBoardInTx(connection, characterId, request);
     SocialBody.require(current.pieceMask() != FULL_BOARD_MASK, "puzzle board already completed");
-    consumePuzzleItemInTx(connection, characterId, request.itemId());
+    List<InventorySlotSync> synced = new ArrayList<>();
+    synced.add(consumePuzzleItemInTx(connection, characterId, request.itemId()));
     int selectedPiece = pickUnlitPiece(current.pieceMask());
     int newMask = current.pieceMask() | (1 << selectedPiece);
     boolean completedNow = newMask == FULL_BOARD_MASK && !current.completionRewarded();
     int nextRewarded = (current.completionRewarded() || completedNow) ? 1 : 0;
     long nowEpoch = System.currentTimeMillis() / 1000L;
     upsertBoardInTx(connection, characterId, request, newMask, nextRewarded, nowEpoch);
-    grantRewardInTx(connection, characterId, PIECE_REWARD_ITEM_ID, PIECE_REWARD_COUNT);
+    synced.addAll(grantRewardInTx(connection, characterId, PIECE_REWARD_ITEM_ID, PIECE_REWARD_COUNT));
     if (completedNow) {
-      grantRewardInTx(connection, characterId, COMPLETE_REWARD_ITEM_ID, COMPLETE_REWARD_COUNT);
+      synced.addAll(
+          grantRewardInTx(connection, characterId, COMPLETE_REWARD_ITEM_ID, COMPLETE_REWARD_COUNT));
       return new UseOutcome(
-          request.boardNumber(), selectedPiece, COMPLETE_REWARD_ITEM_ID, COMPLETE_REWARD_COUNT);
+          request.boardNumber(), selectedPiece, COMPLETE_REWARD_ITEM_ID, COMPLETE_REWARD_COUNT,
+          synced);
     }
     return new UseOutcome(
-        request.boardNumber(), selectedPiece, PIECE_REWARD_ITEM_ID, PIECE_REWARD_COUNT);
+        request.boardNumber(), selectedPiece, PIECE_REWARD_ITEM_ID, PIECE_REWARD_COUNT, synced);
   }
 
   private static BoardState loadSingleBoardInTx(
@@ -398,15 +404,17 @@ public final class P12PuzzleEventService {
     }
   }
 
-  private static void consumePuzzleItemInTx(
+  private static InventorySlotSync consumePuzzleItemInTx(
       Connection connection, int characterId, String itemId) throws SQLException {
     if (!TradeModels.tableExists(connection, "character_inventory")) {
       throw new BusinessRejectionException("Inventory table unavailable");
     }
     long rowId;
     int stackCount;
+    int tab;
+    int slotIndex;
     String selectSql =
-        "SELECT id, stack_count FROM character_inventory "
+        "SELECT id, stack_count, tab, slot_index FROM character_inventory "
             + "WHERE character_id = ? AND item_id = ? AND equipped = 0 AND slot_index >= 0 "
             + "AND stack_count > 0 ORDER BY tab, slot_index, id LIMIT 1";
     try (PreparedStatement query = connection.prepareStatement(selectSql)) {
@@ -418,13 +426,16 @@ public final class P12PuzzleEventService {
         }
         rowId = rows.getLong(1);
         stackCount = rows.getInt(2);
+        tab = rows.getInt(3);
+        slotIndex = rows.getInt(4);
       }
     }
     if (stackCount == 1) {
       deleteInventoryRowInTx(connection, rowId, characterId);
-      return;
+    } else {
+      decrementInventoryRowInTx(connection, rowId, characterId, stackCount);
     }
-    decrementInventoryRowInTx(connection, rowId, characterId, stackCount);
+    return new InventorySlotSync(tab, slotIndex, 0);
   }
 
   private static void deleteInventoryRowInTx(Connection connection, long rowId, int characterId)
@@ -454,12 +465,12 @@ public final class P12PuzzleEventService {
     }
   }
 
-  private static void grantRewardInTx(
+  private static List<InventorySlotSync> grantRewardInTx(
       Connection connection, int characterId, String itemId, int quantity) throws SQLException {
     if (hasItemDefinitionInTx(connection, itemId)) {
       try {
-        RewardInventory.give(connection, characterId, itemId, quantity);
-        return;
+        return P12EventRewardBridge.toAcquiredSlots(
+            RewardInventory.give(connection, characterId, itemId, quantity));
       } catch (RewardInventory.Full full) {
         throw new BusinessRejectionException("Inventory full for puzzle reward");
       } catch (SQLException sqlFailure) {
@@ -468,10 +479,11 @@ public final class P12PuzzleEventService {
         throw new BusinessRejectionException("Reward grant rejected: " + failure.getMessage());
       }
     }
-    if (stackExistingRewardInTx(connection, characterId, itemId, quantity)) {
-      return;
+    InventorySlotSync stacked = stackExistingRewardInTx(connection, characterId, itemId, quantity);
+    if (stacked != null) {
+      return List.of(stacked);
     }
-    insertNewRewardStackInTx(connection, characterId, itemId, quantity);
+    return List.of(insertNewRewardStackInTx(connection, characterId, itemId, quantity));
   }
 
   private static boolean hasItemDefinitionInTx(Connection connection, String itemId)
@@ -491,24 +503,28 @@ public final class P12PuzzleEventService {
     }
   }
 
-  private static boolean stackExistingRewardInTx(
+  private static InventorySlotSync stackExistingRewardInTx(
       Connection connection, int characterId, String itemId, int quantity) throws SQLException {
     String findSql =
-        "SELECT id FROM character_inventory "
+        "SELECT id, tab, slot_index FROM character_inventory "
             + "WHERE character_id = ? AND item_id = ? AND equipped = 0 AND slot_index >= 0 "
             + "ORDER BY tab, slot_index, id LIMIT 1";
     long rowId = -1L;
+    int tab = 0;
+    int slotIndex = -1;
     try (PreparedStatement query = connection.prepareStatement(findSql)) {
       query.setInt(1, characterId);
       query.setString(2, itemId);
       try (ResultSet rows = query.executeQuery()) {
         if (rows.next()) {
           rowId = rows.getLong(1);
+          tab = rows.getInt(2);
+          slotIndex = rows.getInt(3);
         }
       }
     }
     if (rowId < 0L) {
-      return false;
+      return null;
     }
     String updateSql =
         "UPDATE character_inventory SET stack_count = stack_count + ? "
@@ -517,11 +533,11 @@ public final class P12PuzzleEventService {
       update.setInt(1, quantity);
       update.setLong(2, rowId);
       update.setInt(3, characterId);
-      return update.executeUpdate() == 1;
+      return update.executeUpdate() == 1 ? new InventorySlotSync(tab, slotIndex, quantity) : null;
     }
   }
 
-  private static void insertNewRewardStackInTx(
+  private static InventorySlotSync insertNewRewardStackInTx(
       Connection connection, int characterId, String itemId, int quantity) throws SQLException {
     Set<Integer> used = loadUsedSlotsInTx(connection, characterId, 0);
     int freeSlot = -1;
@@ -551,6 +567,7 @@ public final class P12PuzzleEventService {
         throw new BusinessRejectionException("Failed to insert puzzle reward item");
       }
     }
+    return new InventorySlotSync(0, freeSlot, quantity);
   }
 
   private static Set<Integer> loadUsedSlotsInTx(Connection connection, int characterId, int tab)

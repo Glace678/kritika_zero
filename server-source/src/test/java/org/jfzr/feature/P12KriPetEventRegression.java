@@ -13,6 +13,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
@@ -24,7 +25,9 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.jfzr.admin.SqliteWriteBatchEngine;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.feature.P12KriPetEventService.GrowthState;
+import org.jfzr.feature.P12StockSaveBridge.InventorySlotSync;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
@@ -515,6 +518,179 @@ public final class P12KriPetEventRegression {
     check(countEventProgressRows(database, charId, rewardKey) == 1, "single milestone reward row");
   }
 
+  private static void verifyEventWindowGate(
+      Database database, P12WaveStateDao dao, Session alice) throws Exception {
+    addExpCards(database, alice.characterId(), 2);
+    Map<String, Object> feedInactive = new LinkedHashMap<>();
+    P12KriPetEventService.useExpCard(
+        dao, alice.characterId(), new Packet(OP_FEED, feedBody(1, 1)), feedInactive);
+    check(
+        asInt(feedInactive, "Result") == P12KriPetEventService.RESULT_EVENT_INACTIVE,
+        "0xF695 rejected when kripet event is inactive");
+    check(
+        !feedInactive.containsKey(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY),
+        "inactive 0xF695 must not emit STOCK_INVENTORY_SYNC_KEY");
+    check(countExpCards(database, alice.characterId()) == 2, "inactive 0xF695 keeps exp cards");
+
+    Map<String, Object> evolveInactive = new LinkedHashMap<>();
+    P12KriPetEventService.evolvePet(
+        dao, alice.characterId(), new Packet(OP_EVOLVE, evolveBody(1)), evolveInactive);
+    check(
+        asInt(evolveInactive, "Result") == P12KriPetEventService.RESULT_EVENT_INACTIVE,
+        "0xA5C1 rejected when kripet event is inactive");
+    check(
+        !evolveInactive.containsKey(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY),
+        "inactive 0xA5C1 must not emit STOCK_INVENTORY_SYNC_KEY");
+
+    P12EventConfigStore.configureWindow(dao, P12KriPetEventService.EVENT_KEY, false, 0L, 0L);
+    Map<String, Object> feedDisabled = dispatchAndDecode(database, alice, OP_FEED, feedBody(1, 1));
+    check(
+        asInt(feedDisabled, "Result") == P12KriPetEventService.RESULT_EVENT_INACTIVE,
+        "explicitly disabled kripet event rejects 0xF695");
+    Map<String, Object> evolveDisabled = dispatchAndDecode(database, alice, OP_EVOLVE, evolveBody(1));
+    check(
+        asInt(evolveDisabled, "Result") == P12KriPetEventService.RESULT_EVENT_INACTIVE,
+        "explicitly disabled kripet event rejects 0xA5C1");
+    check(countExpCards(database, alice.characterId()) == 2, "disabled event keeps exp cards");
+
+    try (Connection connection = database.open();
+        PreparedStatement delete =
+            connection.prepareStatement("DELETE FROM character_inventory WHERE character_id = ?")) {
+      delete.setInt(1, alice.characterId());
+      delete.executeUpdate();
+    }
+    P12EventConfigStore.configureWindow(dao, P12KriPetEventService.EVENT_KEY, true, 0L, 0L);
+  }
+
+  private static void verifyRealEvolutionRewardAndFullBagRollback(Path tempDir) throws Exception {
+    Path stockDbPath = tempDir.resolve("kripet-stock-reward.db");
+    try (Database database = new Database(stockDbPath.toString())) {
+      try {
+        seedFullRewardSchema(database, 301);
+        P12WaveStateDao dao =
+            new P12WaveStateDao(database, P12WaveRouter.batchEngineFor(database));
+        P12EventConfigStore.configureWindow(dao, P12KriPetEventService.EVENT_KEY, true, 0L, 0L);
+
+        // 喂养 2 张经验卡至 100/100，校验扣卡后 overrides 含 STOCK_INVENTORY_SYNC_KEY
+        Map<String, Object> feedOv = new LinkedHashMap<>();
+        P12KriPetEventService.useExpCard(dao, 301, new Packet(OP_FEED, feedBody(1, 2)), feedOv);
+        check(asInt(feedOv, "Result") == P12KriPetEventService.RESULT_OK, "stock feed succeeds");
+        check(
+            feedOv.get(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY) instanceof List<?> slots
+                && !slots.isEmpty()
+                && slots.get(0) instanceof InventorySlotSync,
+            "stock 0xF695 writes STOCK_INVENTORY_SYNC_KEY");
+
+        // 0 -> 1 进化发放 1 个 Event_Bind_EnhanceStone，且 overrides 含同步槽位
+        Map<String, Object> evo1Ov = new LinkedHashMap<>();
+        P12KriPetEventService.evolvePet(dao, 301, new Packet(OP_EVOLVE, evolveBody(1)), evo1Ov);
+        check(asInt(evo1Ov, "Result") == P12KriPetEventService.RESULT_OK, "stock evolve 0->1 ok");
+        check(
+            evo1Ov.get(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY) instanceof List<?> evoSlots
+                && !evoSlots.isEmpty()
+                && evoSlots.get(0) instanceof InventorySlotSync sync
+                && sync.acquiredDelta() == P12KriPetEventService.evolutionRewardCountForStage(1),
+            "stock 0xA5C1 writes STOCK_INVENTORY_SYNC_KEY with acquiredDelta=1");
+        try (Connection conn = database.open()) {
+          check(
+              RewardInventory.count(conn, 301, P12KriPetEventService.EVOLUTION_REWARD_ITEM_ID) == 1L,
+              "stage 1 evolution grants 1 real item via RewardInventory");
+        }
+
+        // 1 -> 2 进化需要 2 个（上限为 3，刚好成功，总数 1 + 2 = 3）
+        Map<String, Object> feed2Ov = new LinkedHashMap<>();
+        P12KriPetEventService.useExpCard(dao, 301, new Packet(OP_FEED, feedBody(1, 5)), feed2Ov);
+        check(asInt(feed2Ov, "ResultExp") == 250, "stage 1 filled to 250");
+        Map<String, Object> evo2Ov = new LinkedHashMap<>();
+        P12KriPetEventService.evolvePet(dao, 301, new Packet(OP_EVOLVE, evolveBody(1)), evo2Ov);
+        check(asInt(evo2Ov, "Result") == P12KriPetEventService.RESULT_OK, "stock evolve 1->2 ok");
+        try (Connection conn = database.open()) {
+          check(
+              RewardInventory.count(conn, 301, P12KriPetEventService.EVOLUTION_REWARD_ITEM_ID) == 3L,
+              "stage 2 evolution grants 2 real items (total=3)");
+        }
+
+        // 2 -> 3 进化发放 3 个，超过 MaxPossessionLimit=3 触发 RewardInventory.Full 整单回滚
+        Map<String, Object> feed3Ov = new LinkedHashMap<>();
+        P12KriPetEventService.useExpCard(dao, 301, new Packet(OP_FEED, feedBody(1, 10)), feed3Ov);
+        check(asInt(feed3Ov, "ResultExp") == 500, "stage 2 filled to 500");
+        Map<String, Object> evoFullOv = new LinkedHashMap<>();
+        P12KriPetEventService.evolvePet(dao, 301, new Packet(OP_EVOLVE, evolveBody(1)), evoFullOv);
+        check(
+            asInt(evoFullOv, "Result") == P12KriPetEventService.RESULT_INVENTORY_FULL,
+            "full bag 0xA5C1 rejected with RESULT_INVENTORY_FULL");
+        check(
+            !evoFullOv.containsKey(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY),
+            "full bag 0xA5C1 must not emit STOCK_INVENTORY_SYNC_KEY");
+        GrowthState rolledBack = P12KriPetEventService.loadGrowthState(dao, 301, 1);
+        check(
+            rolledBack.stage() == 2 && rolledBack.exp() == 500 && rolledBack.maxExp() == 500,
+            "full bag 0xA5C1 rolls back stage transition");
+        check(
+            countEventProgressRows(database, 301, "kripet_evolve_reward:pet_1:stage_3") == 0,
+            "full bag 0xA5C1 rolls back p12_event_progress row");
+        try (Connection conn = database.open()) {
+          check(
+              RewardInventory.count(conn, 301, P12KriPetEventService.EVOLUTION_REWARD_ITEM_ID) == 3L,
+              "full bag 0xA5C1 leaves inventory count unchanged");
+        }
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(database);
+      }
+    } finally {
+      Files.deleteIfExists(stockDbPath);
+      Files.deleteIfExists(Path.of(stockDbPath + "-wal"));
+      Files.deleteIfExists(Path.of(stockDbPath + "-shm"));
+    }
+  }
+
+  private static void seedFullRewardSchema(Database database, int characterId) throws Exception {
+    try (Connection conn = database.open();
+        Statement st = conn.createStatement()) {
+      st.execute(
+          "CREATE TABLE game_character("
+              + "id INTEGER PRIMARY KEY, name TEXT NOT NULL, level INTEGER NOT NULL DEFAULT 60, "
+              + "gold INTEGER NOT NULL DEFAULT 0, dia INTEGER NOT NULL DEFAULT 0)");
+      st.execute("INSERT INTO game_character(id, name, level, gold, dia) VALUES (" + characterId + ", 'PetHero', 60, 0, 0)");
+      st.execute(
+          "CREATE TABLE character_inventory("
+              + "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL, "
+              + "slot_key INTEGER NOT NULL DEFAULT 0, slot_index INTEGER NOT NULL, "
+              + "item_serial INTEGER NOT NULL DEFAULT 0, item_serial_hi INTEGER NOT NULL DEFAULT 0, "
+              + "tab INTEGER NOT NULL, item_row_id INTEGER NOT NULL, "
+              + "item_id TEXT NOT NULL, stack_count INTEGER NOT NULL, equipped INTEGER NOT NULL DEFAULT 0, "
+              + "enhance_level INTEGER NOT NULL DEFAULT 0, durability REAL NOT NULL DEFAULT 100, "
+              + "grade TEXT NOT NULL DEFAULT 'NORMAL', option_choice TEXT NOT NULL DEFAULT '')");
+      st.execute(
+          "CREATE TABLE character_inventory_expansion("
+              + "character_id INTEGER PRIMARY KEY, paid_expand_level INTEGER NOT NULL DEFAULT 0)");
+      st.execute(
+          "CREATE TABLE InventoryExtendLevelInfo("
+              + "src_file TEXT, ExpandLevel INTEGER, SlotSize INTEGER, CashInventoryNumber INTEGER)");
+      st.execute("INSERT INTO InventoryExtendLevelInfo VALUES ('GeneralInfo_CN.xml', 1, 24, 0)");
+      st.execute(
+          "CREATE TABLE inventory_tab_map("
+              + "code TEXT PRIMARY KEY, tab_value INTEGER NOT NULL, scope TEXT NOT NULL)");
+      st.execute("INSERT INTO inventory_tab_map VALUES ('MATERIAL', 2, 'ROLE')");
+      st.execute(
+          "CREATE TABLE ItemInfo("
+              + "row_id INTEGER PRIMARY KEY, Id TEXT NOT NULL, InventoryTab TEXT NOT NULL, "
+              + "MaxStackCount INTEGER NOT NULL, MaxPossessionLimit INTEGER NOT NULL, "
+              + "Grade TEXT NOT NULL, EquipInfo_MaxDurability REAL NOT NULL)");
+      st.execute(
+          "INSERT INTO ItemInfo VALUES (101, '"
+              + P12KriPetEventService.EVOLUTION_REWARD_ITEM_ID
+              + "', 'MATERIAL', 99, 3, 'RARE', 100.0)");
+      st.execute(
+          "INSERT INTO character_inventory(character_id, slot_key, slot_index, item_serial, tab, "
+              + "item_row_id, item_id, stack_count, equipped) VALUES ("
+              + characterId
+              + ", 100, 0, 1, 2, 201, '"
+              + P12KriPetEventService.DEFAULT_EXP_CARD_ITEM_ID
+              + "', 30, 0)");
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path tempDir = Files.createTempDirectory("jfzr-p12-kripet-regression-");
     Path dbPath = tempDir.resolve("kripet.db");
@@ -527,6 +703,7 @@ public final class P12KriPetEventRegression {
           verifyMalformedInputs(database, alice);
           P12WaveStateDao dao =
               new P12WaveStateDao(database, P12WaveRouter.batchEngineFor(database));
+          verifyEventWindowGate(database, dao, alice);
           verifyFeedIsolationAndCapping(database, dao, alice, bob);
           verifyEvolutionCurveAndMaxStage(database, dao, alice);
           verifyExpCardWhitelistAndLegalVariants(database, dao);
@@ -538,6 +715,7 @@ public final class P12KriPetEventRegression {
         }
       }
       verifyReloginAndRollback(dbPath);
+      verifyRealEvolutionRewardAndFullBagRollback(tempDir);
       System.out.println("{\"p12KriPetAssertions\":" + assertions.get() + ",\"status\":\"PASS\"}");
     } finally {
       Files.deleteIfExists(dbPath);

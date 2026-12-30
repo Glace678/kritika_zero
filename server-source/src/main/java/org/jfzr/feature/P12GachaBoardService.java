@@ -24,6 +24,7 @@ import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.feature.P12GachaBoardCodec.EventRequest;
 import org.jfzr.feature.P12GachaBoardCodec.PickRequest;
+import org.jfzr.feature.P12StockSaveBridge.InventorySlotSync;
 import org.jfzr.protocol.OpcodeHash;
 import org.jfzr.protocol.Packet;
 
@@ -77,6 +78,8 @@ public final class P12GachaBoardService {
   public record RewardTier(int rewardLevel, String itemId, int stackCount, int cellCount) {}
 
   public record CellEntry(int index, int rewardLevel, String itemId, int stackCount) {}
+
+  private record PickOutcome(CellEntry cell, List<InventorySlotSync> syncedSlots) {}
 
   public record BoardState(
       int characterId,
@@ -171,14 +174,16 @@ public final class P12GachaBoardService {
     ensureSchema(stateDao);
     int[] rejection = {ERR_OK};
     try {
-      CellEntry opened = stateDao.runAtomic(true, conn ->
+      PickOutcome outcome = stateDao.runAtomic(true, conn ->
           pickCellInTx(conn, characterId, req.eventId(), req.requestedIndex(), rejection));
+      CellEntry opened = outcome.cell();
       overrides.put("Result", ERR_OK);
       overrides.put("Index", opened.index());
       overrides.put("RewardLevel", opened.rewardLevel());
       overrides.put("IsOpened", true);
       overrides.put("ItemId", opened.itemId());
       overrides.put("ItemStackCount", opened.stackCount());
+      P12EventRewardBridge.markInventorySync(overrides, outcome.syncedSlots());
     } catch (BusinessRejectionException rejected) {
       int code = rejection[0] != ERR_OK ? rejection[0] : ERR_INVALID_REQUEST;
       rejectPick(overrides, code);
@@ -211,7 +216,7 @@ public final class P12GachaBoardService {
     }
   }
 
-  private static CellEntry pickCellInTx(
+  private static PickOutcome pickCellInTx(
       Connection conn, int characterId, String eventId, int requestedIndex, int[] rejection)
       throws SQLException {
     long now = System.currentTimeMillis();
@@ -224,14 +229,15 @@ public final class P12GachaBoardService {
     int chosenIndex = selectUnopenedIndex(board, requestedIndex, rejection);
     CellEntry cell = board.cells().get(chosenIndex);
     boolean hasStockInv = hasFullInventoryTable(conn);
+    List<InventorySlotSync> synced = new ArrayList<>();
     if (hasStockInv) {
-      deductTicketInTx(conn, characterId, rejection);
+      synced.addAll(deductTicketInTx(conn, characterId, rejection));
     }
     int nextMask = board.openedMask() | (1 << chosenIndex);
     updateOpenedMaskInTx(conn, characterId, eventId, nextMask, now);
-    String grantMode = grantRewardInTx(conn, characterId, cell, hasStockInv, rejection);
+    String grantMode = grantRewardInTx(conn, characterId, cell, hasStockInv, rejection, synced);
     recordRewardLedgerInTx(conn, characterId, eventId, board.resetCount(), cell, grantMode, now, rejection);
-    return cell;
+    return new PickOutcome(cell, synced);
   }
 
   private static BoardState resetBoardInTx(
@@ -288,13 +294,15 @@ public final class P12GachaBoardService {
     return unopened.get(ThreadLocalRandom.current().nextInt(unopened.size()));
   }
 
-  private static void deductTicketInTx(Connection conn, int characterId, int[] rejection) {
+  private static List<InventorySlotSync> deductTicketInTx(
+      Connection conn, int characterId, int[] rejection) {
     try {
       if (RewardInventory.count(conn, characterId, COST_ITEM_ID) < 1L) {
         rejection[0] = ERR_INSUFFICIENT_COST_ITEM;
         throw new BusinessRejectionException("insufficient gacha board ticket");
       }
-      RewardInventory.remove(conn, characterId, COST_ITEM_ID, 1);
+      return P12EventRewardBridge.toRemovedSlots(
+          RewardInventory.remove(conn, characterId, COST_ITEM_ID, 1));
     } catch (BusinessRejectionException rejected) {
       throw rejected;
     } catch (Exception failure) {
@@ -304,18 +312,22 @@ public final class P12GachaBoardService {
   }
 
   private static String grantRewardInTx(
-      Connection conn, int characterId, CellEntry cell, boolean hasStockInv, int[] rejection) {
+      Connection conn, int characterId, CellEntry cell, boolean hasStockInv,
+      int[] rejection, List<InventorySlotSync> synced) {
     if (!hasStockInv) {
       return "LEDGER_ONLY";
     }
     try {
       if (hasItemDefinition(conn, cell.itemId())) {
-        RewardInventory.give(conn, characterId, cell.itemId(), cell.stackCount());
+        synced.addAll(P12EventRewardBridge.toAcquiredSlots(
+            RewardInventory.give(conn, characterId, cell.itemId(), cell.stackCount())));
         return "REWARD_INVENTORY";
       }
-      StockInventoryTransactions.grantInventoryItemInTx(
-          conn, characterId, cell.itemId(), cell.rewardLevel(),
-          P12GachaBoardCodec.gradeForLevel(cell.rewardLevel()), cell.stackCount());
+      StockInventoryTransactions.GrantedItem granted =
+          StockInventoryTransactions.grantInventoryItemWithSlotInTx(
+              conn, characterId, cell.itemId(), cell.rewardLevel(),
+              P12GachaBoardCodec.gradeForLevel(cell.rewardLevel()), cell.stackCount());
+      synced.add(new InventorySlotSync(granted.tab(), granted.slot(), cell.stackCount()));
       return "STOCK_INVENTORY";
     } catch (RewardInventory.Full full) {
       rejection[0] = ERR_INVENTORY_FULL;
