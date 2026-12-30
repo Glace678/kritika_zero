@@ -16,6 +16,7 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.jfzr.crypto.CryptorFactory;
 import org.jfzr.crypto.ICryptor;
@@ -48,12 +49,10 @@ public final class Session {
   private final Object detachLock = new Object();
   private final AtomicBoolean characterDetachClaimed = new AtomicBoolean(true);
   private volatile double combatPlayerMp = -1.0;
-  // One authenticated selection per connection. Slots come from CharacterDao, not client payloads.
-  private record ManaSeat(int character, double balance) {}
-
-  private final ManaSeat[] roleMana = new ManaSeat[CharacterDao.MAX_ROLE_PER_ACCOUNT];
-  private long manaOwnerId = -1L;
-  private int selectedManaSlot = -1;
+  // One authenticated selection per connection. Mana cache is keyed by immutable characterId.
+  private final Map<Long, Double> roleMana = new ConcurrentHashMap<>();
+  private volatile long manaOwnerId = -1L;
+  private volatile long selectedManaCharacterId = -1L;
 
   public double combatPlayerMp() {
     return combatPlayerMp;
@@ -320,7 +319,7 @@ public final class Session {
   public void selectCharacter(CharacterDao.Character role) {
     if (account.isBlank() || role == null || role.accountId() <= 0
         || role.id() <= 0 || role.id() > Integer.MAX_VALUE
-        || role.slot() < 0 || role.slot() >= roleMana.length) {
+        || role.slot() < 0 || role.slot() >= CharacterDao.MAX_ROLE_PER_ACCOUNT) {
       throw new IllegalArgumentException("Invalid character seat");
     }
     if (this.accountId > 0L && role.accountId() != this.accountId) {
@@ -330,31 +329,20 @@ public final class Session {
       throw new IllegalStateException("Character account changed without a new login");
     }
     int id = Math.toIntExact(role.id());
-    if (selectedManaSlot >= 0 && characterId == id) {
-      if (role.slot() != selectedManaSlot) {
-        throw new IllegalStateException("Selected character changed slot");
-      }
+    if (selectedManaCharacterId == role.id() && characterId == id) {
       return;
-    }
-    for (int index = 0; index < roleMana.length; index++) {
-      ManaSeat old = roleMana[index];
-      if (old != null && old.character() == id && index != role.slot()) {
-        throw new IllegalStateException("Inconsistent character slot");
-      }
     }
     characterId(id);
     this.accountId = role.accountId();
     manaOwnerId = role.accountId();
-    selectedManaSlot = role.slot();
-    ManaSeat seat = roleMana[selectedManaSlot];
-    // A different character occupying a recycled slot must not inherit the previous balance.
-    combatPlayerMp = seat != null && seat.character() == id ? seat.balance() : -1.0;
+    selectedManaCharacterId = role.id();
+    combatPlayerMp = roleMana.getOrDefault(selectedManaCharacterId, -1.0);
   }
 
   /** Read-only projection: a newly registered actor has no combat balance until the first cast. */
   public double sceneMp(String login, CharacterDao.Character role, int serial) {
-    if (role == null || !account.equals(login) || selectedManaSlot < 0
-        || role.slot() != selectedManaSlot || role.id() != characterId
+    if (role == null || !account.equals(login) || selectedManaCharacterId <= 0L
+        || role.id() != selectedManaCharacterId || role.id() != characterId
         || role.accountId() != manaOwnerId || serial <= 0 || serial != village.playerSerial()) {
       throw new IllegalArgumentException("Unbound scene actor");
     }
@@ -362,17 +350,17 @@ public final class Session {
   }
 
   private void rememberSelectedMana() {
-    if (selectedManaSlot >= 0 && characterId > 0) {
-      roleMana[selectedManaSlot] = new ManaSeat(characterId, combatPlayerMp);
+    if (selectedManaCharacterId > 0L && characterId > 0) {
+      roleMana.put(selectedManaCharacterId, combatPlayerMp);
     }
-    selectedManaSlot = -1;
+    selectedManaCharacterId = -1L;
     combatPlayerMp = -1.0;
   }
 
   private void discardAccountMana() {
-    java.util.Arrays.fill(roleMana, null);
+    roleMana.clear();
     manaOwnerId = -1L;
-    selectedManaSlot = -1;
+    selectedManaCharacterId = -1L;
     combatPlayerMp = -1.0;
   }
 
@@ -442,6 +430,7 @@ public final class Session {
   public void revoke() {
     this.revoked = true;
     this.secondPasswordAuthenticated = false;
+    discardAccountMana();
   }
 
   public boolean isRevoked() {

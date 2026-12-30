@@ -116,6 +116,8 @@ final class OpcodeCatalog {
   static final int OP_CHANGE_SECOND_PWD = 0x85BE;
   static final int OP_AUTH_SECOND_PWD = 0x9E2C;
   static final int OP_DELETE_SECOND_PWD = 0xD30B;
+  static final int OP_SWAP_SELECT_SLOT = 0x3E07;
+  static final int OP_SORT_SELECT_SLOT = 0xE411;
 
   static boolean isPreCharacterSecondPassword(int opcode) {
     return switch (opcode) {
@@ -127,6 +129,14 @@ final class OpcodeCatalog {
           OP_DELETE_SECOND_PWD -> true;
       default -> false;
     };
+  }
+
+  static boolean isPreCharacterSelectSlot(int opcode) {
+    return opcode == OP_SWAP_SELECT_SLOT || opcode == OP_SORT_SELECT_SLOT;
+  }
+
+  static boolean isPreCharacterBinary(int opcode) {
+    return isPreCharacterSecondPassword(opcode) || isPreCharacterSelectSlot(opcode);
   }
 
   static boolean isPreCharacterAllowed(int opcode) {
@@ -148,6 +158,8 @@ final class OpcodeCatalog {
           OP_CHANGE_SECOND_PWD,
           OP_AUTH_SECOND_PWD,
           OP_DELETE_SECOND_PWD,
+          OP_SWAP_SELECT_SLOT,
+          OP_SORT_SELECT_SLOT,
           OP_GATEWAY_COMMAND,
           OP_LOGOFF,
           OP_CASH_PRODUCT_LIST,
