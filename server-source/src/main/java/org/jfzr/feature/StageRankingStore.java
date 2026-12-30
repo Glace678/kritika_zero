@@ -27,6 +27,7 @@ public final class StageRankingStore {
   public static final int MAX_PAGE_SIZE = 100;
   public static final int MAX_CLEAR_SECTORS = 10_000;
   public static final int MAX_SCORE_POINT = 1_000_000_000;
+  public static final long MIN_VALID_CLEAR_TIME_MS = 1_000L;
   public static final long MAX_CLEAR_TIME_MS = 86_400_000L;
   public static final long MAX_DPS = 1_000_000_000_000L;
   public static final int MAX_LEVEL = 200;
@@ -136,7 +137,9 @@ public final class StageRankingStore {
     if (dao == null || characterId <= 0
         || clearSectorCount < 0 || clearSectorCount > MAX_CLEAR_SECTORS
         || scorePoint < 0 || scorePoint > MAX_SCORE_POINT
-        || clearTimeMs < 0L || clearTimeMs > MAX_CLEAR_TIME_MS
+        || clearTimeMs < 0L
+        || (clearTimeMs > 0L && clearTimeMs < MIN_VALID_CLEAR_TIME_MS)
+        || clearTimeMs > MAX_CLEAR_TIME_MS
         || dps < 0L || dps > MAX_DPS
         || level < 1 || level > MAX_LEVEL
         || classType < 0 || classType > MAX_CLASS_TYPE) {
