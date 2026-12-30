@@ -10,6 +10,7 @@ import static org.jfzr.feature.TradeEscrowBook.QUANTITIES;
 
 import static org.jfzr.feature.TradeEscrowBook.TRADES_BY_ID;
 
+import java.util.Collection;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -193,6 +194,37 @@ public final class P12SocialService {
     } catch (Exception failure) {
       log.warn("[trade] disconnect cancel failed char={}: {}", characterId, failure.getMessage());
     }
+  }
+
+  /**
+   * Idempotent mentor auto-graduation hook for character level-up.
+   *
+   * <p>External integration point (outside FriendSystem boundary): invoke from
+   * {@code CharacterProgressionDao} (after committing {@code game_character.level} update) or its
+   * level-up caller ({@code MonsterExperienceSync} / progression service) when
+   * {@code newLevel >= 60}.
+   */
+  public static boolean onApprenticeLevelUp(
+      P12WaveStateDao stateDao, long apprenticeId, int currentLevel) {
+    return P12FriendMentorService.onApprenticeLevelUp(stateDao, apprenticeId, currentLevel);
+  }
+
+  /**
+   * Idempotent mentor milestone and auto-graduation hook for party stage clears.
+   *
+   * <p>External integration point (outside FriendSystem boundary): invoke from stage clear
+   * settlement ({@code StageWaveRuntime} / {@code P12CombatStageService}) after committing clear
+   * results, passing online party character IDs and a unique stage instance {@code clearKey}.
+   *
+   * @return number of active mentor-apprentice pairs actually advanced for this {@code clearKey}
+   */
+  public static int onPartyStageCleared(
+      P12WaveStateDao stateDao,
+      Collection<Long> memberCharacterIds,
+      int pointsDelta,
+      String clearKey) {
+    return P12FriendMentorService.onPartyStageCleared(
+        stateDao, memberCharacterIds, pointsDelta, clearKey);
   }
 
   // Normal currency/item business starts after the transport decoded its request.

@@ -50,15 +50,15 @@ final class MentorGraduation {
     if (stateDao == null || bindingId <= 0) {
       return false;
     }
-    return stateDao.runAtomic(
-        true,
-        conn -> {
-          ensureMentorSchema(conn);
-          ensureClaimSchema(conn);
-          MentorBinding b = MentorReadModel.queryBinding(conn, bindingId);
-          int apprenticeLevel = queryCharacterLevel(conn, b.apprenticeId());
-          return graduateBinding(conn, b, apprenticeLevel);
-        });
+    return stateDao.runAtomic(true, conn -> graduateInTransaction(conn, bindingId));
+  }
+
+  static boolean graduateInTransaction(Connection conn, long bindingId) throws SQLException {
+    ensureMentorSchema(conn);
+    ensureClaimSchema(conn);
+    MentorBinding b = MentorReadModel.queryBinding(conn, bindingId);
+    int apprenticeLevel = queryCharacterLevel(conn, b.apprenticeId());
+    return graduateBinding(conn, b, apprenticeLevel);
   }
 
   static boolean autoGraduateOnLevelUp(
