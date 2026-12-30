@@ -10,19 +10,40 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import java.util.function.IntPredicate;
+import java.util.function.LongSupplier;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
+import org.jfzr.data.dao.RewardInventory;
+import org.jfzr.feature.FeatureDb;
+import org.jfzr.feature.GoldSender;
+import org.jfzr.feature.P12StockSaveBridge;
+import org.jfzr.feature.PartyAndRankActivity;
+import org.jfzr.game.GameContext;
+import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 public final class PartyMiniGameService {
+  private static final Logger log = LoggerFactory.getLogger(PartyMiniGameService.class);
   public static final int BOARD_TILES = 24;
   public static final int DEFAULT_TIME_LIMIT_SEC = 180;
+  public static final int DEFAULT_TURN_TIMEOUT_SEC = 15;
+  public static final int DEFAULT_LOBBY_READY_TIMEOUT_SEC = 60;
   public static final int MIN_PLAYERS = 2;
   public static final int MAX_PLAYERS = 4;
+  public static final String ACTIVITY_RANK_ID = "PARTY_MINIGAME";
+  public static final String TIMEOUT_SCHEDULER_FLAG = "jfzr.minigame.timeoutScheduler.enabled";
+  public static final int S2C_TILE_REWARD = 30382;
   public static final int OP_START = 0x029F;
   public static final int OP_ACTION = 0x63BE;
   public static final int OP_GOAL_EVENT_STAGE = 0x7391;
@@ -35,12 +56,42 @@ public final class PartyMiniGameService {
       OP_START, OP_ACTION, OP_GOAL_EVENT_STAGE, OP_AUTO_MATCHING,
       OP_READY, OP_SELECT_MODE, OP_END_EVENT_STAGE);
 
+  private record TileRewardSpec(String itemId, int count) {}
+
+  private static final Map<Integer, TileRewardSpec> TILE_REWARD_TABLE = Map.of(
+      0, new TileRewardSpec("Event_Bind_EnhanceStone", 1),
+      6, new TileRewardSpec("Event_Bind_EnhanceStone", 1),
+      12, new TileRewardSpec("Event_Bind_EnhanceStone", 1),
+      18, new TileRewardSpec("Event_Bind_EnhanceStone", 1));
+
+  @FunctionalInterface
+  public interface RoomWalletSyncHook {
+    void syncWallet(long matchId, int characterId, long rewardGold);
+  }
+
+  @FunctionalInterface
+  public interface TileRewardPushHook {
+    void pushTileReward(long matchId, int characterId, TileRewardGrant grant, Packet packet);
+  }
+
+  public record TileRewardGrant(int actorSerial, String itemId, int count, int tilePosition) {}
+
+  public record TimeoutSweepResult(int lobbiesCleaned, int turnsAdvanced, int matchesSettled) {}
+
+  private static volatile LongSupplier clockMillis = System::currentTimeMillis;
+  private static volatile RoomWalletSyncHook roomWalletSyncHook;
+  private static volatile TileRewardPushHook tileRewardPushHook;
+  private static volatile IntPredicate onlineSessionChecker;
+  private static final Object SCHEDULER_LOCK = new Object();
+  private static ScheduledExecutorService timeoutScheduler;
+
   private static final String[] SCHEMA_DDL = {
     "CREATE TABLE IF NOT EXISTS minigame_match (match_id INTEGER PRIMARY KEY AUTOINCREMENT,"
         + "party_id TEXT NOT NULL,mode_type INTEGER NOT NULL,board_index INTEGER NOT NULL,"
         + "state TEXT NOT NULL,host_id INTEGER NOT NULL DEFAULT 0,"
         + "current_turn INTEGER NOT NULL DEFAULT 0,"
         + "max_rounds INTEGER NOT NULL DEFAULT 10,active_actor_id INTEGER NOT NULL DEFAULT 0,"
+        + "created_at INTEGER NOT NULL DEFAULT 0,turn_started_at INTEGER NOT NULL DEFAULT 0,"
         + "started_at INTEGER NOT NULL DEFAULT 0,time_limit_sec INTEGER NOT NULL DEFAULT 180,"
         + "ended_at INTEGER NOT NULL DEFAULT 0,reward_granted INTEGER NOT NULL DEFAULT 0)",
     "CREATE TABLE IF NOT EXISTS minigame_player (match_id INTEGER NOT NULL,"
@@ -61,7 +112,15 @@ public final class PartyMiniGameService {
 
   public record ActionResult(
       long matchId, int turnNumber, int diceRoll, int prevPos, int newPos,
-      int deltaScore, int totalScore, int timeOverCount, int nextActorId) {}
+      int deltaScore, int totalScore, int timeOverCount, int nextActorId,
+      TileRewardGrant tileReward, List<P12StockSaveBridge.InventorySlotSync> syncedSlots) {
+    public ActionResult(
+        long matchId, int turnNumber, int diceRoll, int prevPos, int newPos,
+        int deltaScore, int totalScore, int timeOverCount, int nextActorId) {
+      this(matchId, turnNumber, diceRoll, prevPos, newPos,
+          deltaScore, totalScore, timeOverCount, nextActorId, null, List.of());
+    }
+  }
 
   public record PlayerFinalRow(
       int rank, int characterId, String playerName, int score, long lapTimeMs, long rewardGold) {}
@@ -72,6 +131,75 @@ public final class PartyMiniGameService {
     return SUPPORTED_OPCODES.contains(opcode);
   }
 
+  public static void setClock(LongSupplier clock) {
+    clockMillis = clock != null ? clock : System::currentTimeMillis;
+  }
+
+  public static void resetClock() {
+    clockMillis = System::currentTimeMillis;
+  }
+
+  private static long nowMillis() {
+    return clockMillis.getAsLong();
+  }
+
+  public static void setRoomWalletSyncHook(RoomWalletSyncHook hook) {
+    roomWalletSyncHook = hook;
+  }
+
+  public static void setTileRewardPushHook(TileRewardPushHook hook) {
+    tileRewardPushHook = hook;
+  }
+
+  public static void setOnlineSessionChecker(IntPredicate checker) {
+    onlineSessionChecker = checker;
+  }
+
+  public static void bindSessionWalletSync(GameContext context) {
+    if (context == null) {
+      roomWalletSyncHook = null;
+      return;
+    }
+    roomWalletSyncHook = (matchId, characterId, rewardGold) -> {
+      Session target = findOnlineSession(context, characterId);
+      if (target != null) {
+        GoldSender.sendVerbatim(context, target);
+      }
+    };
+  }
+
+  public static void bindOnlineSessionChecker(GameContext context) {
+    if (context == null) {
+      onlineSessionChecker = null;
+      return;
+    }
+    onlineSessionChecker = characterId -> findOnlineSession(context, characterId) != null;
+  }
+
+  private static Session findOnlineSession(GameContext context, int characterId) {
+    if (context == null || context.sessions() == null || characterId <= 0) {
+      return null;
+    }
+    for (Session session : context.sessions().all()) {
+      if (session != null && !session.isRevoked() && session.characterId() == characterId) {
+        return session;
+      }
+    }
+    return null;
+  }
+
+  public static Packet buildTileRewardPacket(TileRewardGrant grant) {
+    if (grant == null || !P12BinaryWireCodec.supportsS2c(S2C_TILE_REWARD)) {
+      return null;
+    }
+    Map<String, Object> fields = new LinkedHashMap<>();
+    fields.put("ActorSerial", grant.actorSerial());
+    fields.put("ItemId", grant.itemId());
+    fields.put("Count", (long) grant.count());
+    fields.put("TilePosition", (long) grant.tilePosition());
+    return P12BinaryWireCodec.encodeS2c(S2C_TILE_REWARD, fields);
+  }
+
   public static void ensureSchema(Connection conn) throws SQLException {
     try (Statement stmt = conn.createStatement()) {
       for (String ddl : SCHEMA_DDL) {
@@ -79,6 +207,8 @@ public final class PartyMiniGameService {
       }
     }
     ensureColumn(conn, "minigame_match", "host_id", "INTEGER NOT NULL DEFAULT 0");
+    ensureColumn(conn, "minigame_match", "created_at", "INTEGER NOT NULL DEFAULT 0");
+    ensureColumn(conn, "minigame_match", "turn_started_at", "INTEGER NOT NULL DEFAULT 0");
     ensureColumn(conn, "minigame_player", "laps_completed", "INTEGER NOT NULL DEFAULT 0");
   }
 
@@ -108,36 +238,56 @@ public final class PartyMiniGameService {
       if (activeMatch > 0L) {
         return activeMatch;
       }
+      long now = nowMillis();
       long matchId = findOpenLobby(conn, modeType);
       if (matchId <= 0L) {
-        matchId = createLobby(conn, characterId, modeType);
+        matchId = createLobby(conn, characterId, modeType, now);
       }
-      upsertPlayer(conn, matchId, characterId, playerName, System.currentTimeMillis());
+      upsertPlayer(conn, matchId, characterId, playerName, now);
       return matchId;
     });
   }
 
   private static long findOpenLobby(Connection conn, int modeType) throws SQLException {
+    IntPredicate checker = onlineSessionChecker;
     String sql = "SELECT m.match_id FROM minigame_match m WHERE m.state='LOBBY' AND m.mode_type=? "
         + "AND (SELECT COUNT(*) FROM minigame_player p WHERE p.match_id=m.match_id) < ? "
-        + "ORDER BY m.match_id ASC LIMIT 1";
+        + "ORDER BY m.match_id ASC";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, modeType);
       ps.setInt(2, MAX_PLAYERS);
       try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() ? rs.getLong(1) : 0L;
+        while (rs.next()) {
+          long candidateId = rs.getLong(1);
+          if (checker == null || hasOnlineMember(conn, candidateId, checker)) {
+            return candidateId;
+          }
+        }
+        return 0L;
       }
     }
   }
 
-  private static long createLobby(Connection conn, int hostId, int modeType) throws SQLException {
-    String sql = "INSERT INTO minigame_match(party_id,mode_type,board_index,state,host_id,time_limit_sec) "
-        + "VALUES(?,?,1,'LOBBY',?,?)";
+  private static boolean hasOnlineMember(
+      Connection conn, long matchId, IntPredicate checker) throws SQLException {
+    for (int memberId : loadRemainingPlayerIds(conn, matchId)) {
+      if (checker.test(memberId)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static long createLobby(
+      Connection conn, int hostId, int modeType, long now) throws SQLException {
+    String sql = "INSERT INTO minigame_match(party_id,mode_type,board_index,state,host_id,"
+        + "created_at,time_limit_sec) VALUES(?,?,1,'LOBBY',?,?,?)";
     try (PreparedStatement ps = conn.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS)) {
       ps.setString(1, "mg-" + hostId);
       ps.setInt(2, modeType);
       ps.setInt(3, hostId);
-      ps.setInt(4, DEFAULT_TIME_LIMIT_SEC);
+      ps.setLong(4, now);
+      ps.setInt(5, DEFAULT_TIME_LIMIT_SEC);
       ps.executeUpdate();
       try (ResultSet keys = ps.getGeneratedKeys()) {
         return keys.next() ? keys.getLong(1) : 0L;
@@ -171,7 +321,7 @@ public final class PartyMiniGameService {
           "UPDATE minigame_player SET is_ready=?, updated_at=? WHERE match_id=? AND character_id=? "
               + "AND EXISTS (SELECT 1 FROM minigame_match WHERE match_id=? AND state='LOBBY')")) {
         ps.setInt(1, ready ? 1 : 0);
-        ps.setLong(2, System.currentTimeMillis());
+        ps.setLong(2, nowMillis());
         ps.setLong(3, matchId);
         ps.setInt(4, characterId);
         ps.setLong(5, matchId);
@@ -220,11 +370,12 @@ public final class PartyMiniGameService {
       return false;
     }
     try (PreparedStatement ps = conn.prepareStatement(
-        "UPDATE minigame_match SET state='PLAYING', active_actor_id=?, started_at=?, current_turn=0 "
-            + "WHERE match_id=? AND state='LOBBY'")) {
+        "UPDATE minigame_match SET state='PLAYING', active_actor_id=?, started_at=?, "
+            + "turn_started_at=?, current_turn=0 WHERE match_id=? AND state='LOBBY'")) {
       ps.setInt(1, firstActorId);
       ps.setLong(2, nowMillis);
-      ps.setLong(3, matchId);
+      ps.setLong(3, nowMillis);
+      ps.setLong(4, matchId);
       return ps.executeUpdate() == 1;
     }
   }
@@ -279,9 +430,66 @@ public final class PartyMiniGameService {
     int nextActorId = findNextActorId(conn, matchId, characterId);
     recordActionRows(conn, matchId, turn, characterId, nextActorId, dice,
         player.prevPos(), newPos, passedLap, deltaScore, totalScore, player.timeOvers(), nowMillis);
+    TileRewardOutcome tileOutcome = timedOut
+        ? TileRewardOutcome.NONE
+        : tryGrantTileReward(conn, characterId, newPos);
     return new ActionResult(
         matchId, turn, dice, player.prevPos(), newPos, deltaScore, totalScore,
-        player.timeOvers(), nextActorId);
+        player.timeOvers(), nextActorId, tileOutcome.grant(), tileOutcome.syncedSlots());
+  }
+
+  private record TileRewardOutcome(
+      TileRewardGrant grant, List<P12StockSaveBridge.InventorySlotSync> syncedSlots) {
+    private static final TileRewardOutcome NONE = new TileRewardOutcome(null, List.of());
+  }
+
+  private static TileRewardOutcome tryGrantTileReward(
+      Connection conn, int characterId, int tilePosition) throws SQLException {
+    TileRewardSpec spec = TILE_REWARD_TABLE.get(tilePosition);
+    if (spec == null || !isTileRewardItemUsable(conn, spec.itemId())) {
+      return TileRewardOutcome.NONE;
+    }
+    try {
+      List<FeatureDb.InventoryChange> changes =
+          RewardInventory.give(conn, characterId, spec.itemId(), spec.count());
+      if (changes.isEmpty()) {
+        return TileRewardOutcome.NONE;
+      }
+      List<P12StockSaveBridge.InventorySlotSync> slots = new ArrayList<>(changes.size());
+      for (FeatureDb.InventoryChange change : changes) {
+        slots.add(new P12StockSaveBridge.InventorySlotSync(
+            change.item().tab(), change.item().slot(), change.added()));
+      }
+      TileRewardGrant grant = new TileRewardGrant(
+          characterId, spec.itemId(), spec.count(), tilePosition);
+      return new TileRewardOutcome(grant, List.copyOf(slots));
+    } catch (RewardInventory.Full full) {
+      log.warn("[minigame] tile reward skipped (inventory full) char={} tile={} item={}",
+          characterId, tilePosition, spec.itemId());
+      return TileRewardOutcome.NONE;
+    } catch (SQLException sqlEx) {
+      throw sqlEx;
+    } catch (Exception ex) {
+      log.warn("[minigame] tile reward skipped char={} tile={} item={}: {}",
+          characterId, tilePosition, spec.itemId(), ex.getMessage());
+      return TileRewardOutcome.NONE;
+    }
+  }
+
+  private static boolean isTileRewardItemUsable(Connection conn, String itemId) throws SQLException {
+    if (!PvpMatchService.hasTable(conn, "ItemInfo")
+        || !PvpMatchService.hasTable(conn, "inventory_tab_map")
+        || !PvpMatchService.hasTable(conn, "character_inventory")) {
+      return false;
+    }
+    String sql = "SELECT 1 FROM ItemInfo i JOIN inventory_tab_map m "
+        + "ON m.code=i.InventoryTab AND m.code<>'PENDING' WHERE i.Id=? LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, itemId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
   }
 
   private static PlayerActionState loadPlayerActionState(
@@ -394,7 +602,9 @@ public final class PartyMiniGameService {
     if (dao == null || matchId <= 0L || actorId < 0) {
       throw new BusinessRejectionException("Invalid minigame end request");
     }
-    return dao.runAtomic(true, conn -> endStageAtomic(conn, matchId, actorId, nowMillis));
+    EndStageResult result = dao.runAtomic(true, conn -> endStageAtomic(conn, matchId, actorId, nowMillis));
+    afterMatchSettled(dao, result);
+    return result;
   }
 
   private static EndStageResult endActiveEventStage(
@@ -413,7 +623,42 @@ public final class PartyMiniGameService {
     if (result == null) {
       throw new BusinessRejectionException("No active minigame match: " + actorId);
     }
+    afterMatchSettled(dao, result);
     return result;
+  }
+
+  private static void afterMatchSettled(P12WaveStateDao dao, EndStageResult result) {
+    if (result == null || !result.newlySettled()) {
+      return;
+    }
+    for (PlayerFinalRow row : result.rankings()) {
+      if (row.score() > 0 && row.rewardGold() > 0L) {
+        PartyAndRankActivity.addActivityScore(
+            dao, ACTIVITY_RANK_ID, row.characterId(), row.playerName(), row.score());
+      }
+    }
+    RoomWalletSyncHook hook = roomWalletSyncHook;
+    if (hook == null) {
+      return;
+    }
+    IntPredicate onlineChecker = onlineSessionChecker;
+    for (PlayerFinalRow row : result.rankings()) {
+      if (row.rewardGold() > 0L && (onlineChecker == null || onlineChecker.test(row.characterId()))) {
+        hook.syncWallet(result.matchId(), row.characterId(), row.rewardGold());
+      }
+    }
+  }
+
+  private static boolean hasPositiveReward(EndStageResult result) {
+    if (result == null || result.rankings() == null) {
+      return false;
+    }
+    for (PlayerFinalRow row : result.rankings()) {
+      if (row.rewardGold() > 0L) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private record MatchEndSnapshot(
@@ -566,7 +811,7 @@ public final class PartyMiniGameService {
       return;
     }
     int op = packet.opcode();
-    long now = System.currentTimeMillis();
+    long now = nowMillis();
     String name = session != null && session.account() != null ? session.account() : "";
     int serial = session != null ? session.playerSerial() : characterId;
     overrides.put("ActorSerial", serial);
@@ -591,8 +836,11 @@ public final class PartyMiniGameService {
       return;
     }
     if (op == OP_END_EVENT_STAGE) {
-      endActiveEventStage(dao, characterId, now);
+      EndStageResult result = endActiveEventStage(dao, characterId, now);
       overrides.put("IsFinalSector", true);
+      if (result.newlySettled() && hasPositiveReward(result)) {
+        overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
+      }
       return;
     }
     long matchId = findActiveMatchId(dao, characterId);
@@ -622,6 +870,12 @@ public final class PartyMiniGameService {
       overrides.put("NewPosition", (long) res.newPos());
       overrides.put("TimeOverCount", (long) res.timeOverCount());
       overrides.put("NextActorSerial", res.nextActorId());
+      if (!res.syncedSlots().isEmpty()) {
+        overrides.put(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY, res.syncedSlots());
+      }
+      if (res.tileReward() != null) {
+        notifyTileReward(matchId, characterId, serial, res.tileReward());
+      }
     } else if (op == OP_GOAL_EVENT_STAGE) {
       long lapMs = goalEventStage(dao, matchId, characterId, now);
       overrides.put("PlayerSerial", serial);
@@ -670,27 +924,249 @@ public final class PartyMiniGameService {
       del.executeUpdate();
     }
     List<Integer> remaining = loadRemainingPlayerIds(conn, matchId);
-    long now = System.currentTimeMillis();
+    long now = nowMillis();
     if ("LOBBY".equals(state)) {
       if (remaining.isEmpty()) {
         closeMatchWithoutReward(conn, matchId, now);
       } else if (hostId == characterId) {
-        transferLobbyHost(conn, matchId, remaining.getFirst());
+        transferMatchHost(conn, matchId, remaining.getFirst());
       }
       return;
     }
     if ("PLAYING".equals(state)) {
       if (remaining.size() < 2) {
         closeMatchWithoutReward(conn, matchId, now);
-      } else if (activeActorId == characterId) {
-        int nextActor = selectNextActor(remaining, characterId);
+      } else {
+        if (hostId == characterId) {
+          transferMatchHost(conn, matchId, remaining.getFirst());
+        }
+        if (activeActorId == characterId) {
+          int nextActor = selectNextActor(remaining, characterId);
+          try (PreparedStatement up = conn.prepareStatement(
+              "UPDATE minigame_match SET active_actor_id=?, turn_started_at=? WHERE match_id=?")) {
+            up.setInt(1, nextActor);
+            up.setLong(2, now);
+            up.setLong(3, matchId);
+            up.executeUpdate();
+          }
+        }
+      }
+    }
+  }
+
+  private static void notifyTileReward(
+      long matchId, int characterId, int serial, TileRewardGrant rawGrant) {
+    TileRewardPushHook hook = tileRewardPushHook;
+    if (hook == null) {
+      return;
+    }
+    TileRewardGrant grant = new TileRewardGrant(
+        serial, rawGrant.itemId(), rawGrant.count(), rawGrant.tilePosition());
+    hook.pushTileReward(matchId, characterId, grant, buildTileRewardPacket(grant));
+  }
+
+  public static int cleanupStaleMatchesOnStartup(P12WaveStateDao dao, long nowMillis) {
+    if (dao == null) {
+      return 0;
+    }
+    return dao.runAtomic(true, conn -> {
+      ensureSchema(conn);
+      try (PreparedStatement ps = conn.prepareStatement(
+          "UPDATE minigame_match SET state='ENDED', reward_granted=1, ended_at=? "
+              + "WHERE state IN ('LOBBY','PLAYING')")) {
+        ps.setLong(1, nowMillis);
+        return ps.executeUpdate();
+      }
+    });
+  }
+
+  public static TimeoutSweepResult processTimeouts(P12WaveStateDao dao) {
+    return processTimeouts(dao, nowMillis());
+  }
+
+  public static TimeoutSweepResult processTimeouts(P12WaveStateDao dao, long nowMillis) {
+    if (dao == null) {
+      return new TimeoutSweepResult(0, 0, 0);
+    }
+    List<EndStageResult> newlySettledMatches = new ArrayList<>();
+    TimeoutSweepResult sweep = dao.runAtomic(true, conn -> {
+      ensureSchema(conn);
+      int lobbiesCleaned = sweepExpiredLobbies(conn, nowMillis);
+      int[] playingCounts = sweepPlayingTimeouts(conn, nowMillis, newlySettledMatches);
+      return new TimeoutSweepResult(lobbiesCleaned, playingCounts[0], playingCounts[1]);
+    });
+    for (EndStageResult settled : newlySettledMatches) {
+      afterMatchSettled(dao, settled);
+    }
+    return sweep;
+  }
+
+  private static int sweepExpiredLobbies(Connection conn, long nowMillis) throws SQLException {
+    long cutoff = nowMillis - DEFAULT_LOBBY_READY_TIMEOUT_SEC * 1000L;
+    List<long[]> expiredLobbies = new ArrayList<>();
+    try (PreparedStatement ps = conn.prepareStatement(
+        "SELECT match_id, host_id FROM minigame_match "
+            + "WHERE state='LOBBY' AND created_at > 0 AND created_at <= ?")) {
+      ps.setLong(1, cutoff);
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          expiredLobbies.add(new long[] {rs.getLong(1), rs.getInt(2)});
+        }
+      }
+    }
+    int cleaned = 0;
+    for (long[] lobby : expiredLobbies) {
+      long matchId = lobby[0];
+      int hostId = (int) lobby[1];
+      try (PreparedStatement del = conn.prepareStatement(
+          "DELETE FROM minigame_player WHERE match_id=? AND is_ready=0")) {
+        del.setLong(1, matchId);
+        del.executeUpdate();
+      }
+      List<Integer> remaining = loadRemainingPlayerIds(conn, matchId);
+      if (remaining.isEmpty()) {
+        closeMatchWithoutReward(conn, matchId, nowMillis);
+      } else {
+        if (!remaining.contains(hostId)) {
+          transferMatchHost(conn, matchId, remaining.getFirst());
+        }
         try (PreparedStatement up = conn.prepareStatement(
-            "UPDATE minigame_match SET active_actor_id=? WHERE match_id=?")) {
-          up.setInt(1, nextActor);
+            "UPDATE minigame_match SET created_at=? WHERE match_id=? AND state='LOBBY'")) {
+          up.setLong(1, nowMillis);
           up.setLong(2, matchId);
           up.executeUpdate();
         }
       }
+      cleaned++;
+    }
+    return cleaned;
+  }
+
+  private record PlayingMatchRow(
+      long matchId, int currentTurn, int maxRounds, int activeActorId,
+      long startedAt, long turnStartedAt, int limitSec) {}
+
+  private static int[] sweepPlayingTimeouts(
+      Connection conn, long nowMillis, List<EndStageResult> newlySettledMatches)
+      throws SQLException {
+    List<PlayingMatchRow> rows = new ArrayList<>();
+    try (PreparedStatement ps = conn.prepareStatement(
+        "SELECT match_id, current_turn, max_rounds, active_actor_id, started_at, "
+            + "turn_started_at, time_limit_sec FROM minigame_match WHERE state='PLAYING'")) {
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          rows.add(new PlayingMatchRow(
+              rs.getLong(1), rs.getInt(2), rs.getInt(3), rs.getInt(4),
+              rs.getLong(5), rs.getLong(6), rs.getInt(7)));
+        }
+      }
+    }
+    int turnsAdvanced = 0;
+    int matchesSettled = 0;
+    long turnTimeoutMs = DEFAULT_TURN_TIMEOUT_SEC * 1000L;
+    for (PlayingMatchRow row : rows) {
+      boolean matchTimedOut = row.startedAt() > 0L
+          && (nowMillis - row.startedAt()) >= row.limitSec() * 1000L;
+      if (row.currentTurn() >= row.maxRounds() || matchTimedOut) {
+        EndStageResult settled = endStageAtomic(conn, row.matchId(), 0, nowMillis);
+        if (settled.newlySettled()) {
+          newlySettledMatches.add(settled);
+          matchesSettled++;
+        }
+        continue;
+      }
+      long turnAnchor = row.turnStartedAt() > 0L ? row.turnStartedAt() : row.startedAt();
+      if (turnAnchor > 0L && (nowMillis - turnAnchor) >= turnTimeoutMs && row.activeActorId() > 0) {
+        if (advanceTimedOutTurn(conn, row, nowMillis)) {
+          turnsAdvanced++;
+        }
+      }
+    }
+    return new int[] {turnsAdvanced, matchesSettled};
+  }
+
+  private static boolean advanceTimedOutTurn(
+      Connection conn, PlayingMatchRow row, long nowMillis) throws SQLException {
+    int actorId = row.activeActorId();
+    int nextActorId = findNextActorId(conn, row.matchId(), actorId);
+    int nextTurn = row.currentTurn() + 1;
+    try (PreparedStatement guard = conn.prepareStatement(
+        "UPDATE minigame_match SET current_turn=?, active_actor_id=?, turn_started_at=? "
+            + "WHERE match_id=? AND state='PLAYING' AND active_actor_id=? AND current_turn=?")) {
+      guard.setInt(1, nextTurn);
+      guard.setInt(2, nextActorId);
+      guard.setLong(3, nowMillis);
+      guard.setLong(4, row.matchId());
+      guard.setInt(5, actorId);
+      guard.setInt(6, row.currentTurn());
+      if (guard.executeUpdate() != 1) {
+        return false;
+      }
+    }
+    PlayerActionState player = loadPlayerActionState(conn, row.matchId(), actorId, true);
+    int dice = 1 + (int) (Math.abs((nowMillis ^ (actorId * 31L)) % 6L));
+    int rawNext = player.prevPos() + dice;
+    boolean passedLap = rawNext >= BOARD_TILES;
+    int newPos = rawNext % BOARD_TILES;
+    try (PreparedStatement ps = conn.prepareStatement(
+        "UPDATE minigame_player SET board_position=?, time_over_count=?, "
+            + "laps_completed=laps_completed+?, updated_at=? WHERE match_id=? AND character_id=?")) {
+      ps.setInt(1, newPos);
+      ps.setInt(2, player.timeOvers());
+      ps.setInt(3, passedLap ? 1 : 0);
+      ps.setLong(4, nowMillis);
+      ps.setLong(5, row.matchId());
+      ps.setInt(6, actorId);
+      ps.executeUpdate();
+    }
+    try (PreparedStatement ps = conn.prepareStatement(
+        "INSERT INTO minigame_round_log(match_id,round_number,character_id,dice_roll,"
+            + "prev_position,new_position,delta_score,created_at) VALUES(?,?,?,?,?,?,0,?)")) {
+      ps.setLong(1, row.matchId());
+      ps.setInt(2, nextTurn);
+      ps.setInt(3, actorId);
+      ps.setInt(4, dice);
+      ps.setInt(5, player.prevPos());
+      ps.setInt(6, newPos);
+      ps.setLong(7, nowMillis);
+      ps.executeUpdate();
+    }
+    return true;
+  }
+
+  public static void startTimeoutScheduler(P12WaveStateDao dao, long intervalMillis) {
+    if (dao == null || !Boolean.parseBoolean(System.getProperty(TIMEOUT_SCHEDULER_FLAG, "true"))) {
+      return;
+    }
+    long safeInterval = Math.max(250L, intervalMillis);
+    synchronized (SCHEDULER_LOCK) {
+      stopTimeoutSchedulerLocked();
+      ScheduledExecutorService exec = Executors.newSingleThreadScheduledExecutor(runnable -> {
+        Thread thread = new Thread(runnable, "minigame-timeout-scheduler");
+        thread.setDaemon(true);
+        return thread;
+      });
+      exec.scheduleWithFixedDelay(() -> {
+        try {
+          processTimeouts(dao);
+        } catch (RuntimeException ex) {
+          log.warn("[minigame] timeout sweep failed: {}", ex.getMessage(), ex);
+        }
+      }, safeInterval, safeInterval, TimeUnit.MILLISECONDS);
+      timeoutScheduler = exec;
+    }
+  }
+
+  public static void stopTimeoutScheduler() {
+    synchronized (SCHEDULER_LOCK) {
+      stopTimeoutSchedulerLocked();
+    }
+  }
+
+  private static void stopTimeoutSchedulerLocked() {
+    if (timeoutScheduler != null) {
+      timeoutScheduler.shutdownNow();
+      timeoutScheduler = null;
     }
   }
 
@@ -708,10 +1184,10 @@ public final class PartyMiniGameService {
     return ids;
   }
 
-  private static void transferLobbyHost(Connection conn, long matchId, int newHostId)
+  private static void transferMatchHost(Connection conn, long matchId, int newHostId)
       throws SQLException {
     try (PreparedStatement up = conn.prepareStatement(
-        "UPDATE minigame_match SET host_id=? WHERE match_id=? AND state='LOBBY'")) {
+        "UPDATE minigame_match SET host_id=? WHERE match_id=? AND state IN ('LOBBY','PLAYING')")) {
       up.setInt(1, newHostId);
       up.setLong(2, matchId);
       up.executeUpdate();
@@ -790,10 +1266,11 @@ public final class PartyMiniGameService {
       ps.executeUpdate();
     }
     try (PreparedStatement ps = conn.prepareStatement(
-        "UPDATE minigame_match SET current_turn=?, active_actor_id=? WHERE match_id=?")) {
+        "UPDATE minigame_match SET current_turn=?, active_actor_id=?, turn_started_at=? WHERE match_id=?")) {
       ps.setInt(1, turn);
       ps.setInt(2, nextActorId);
-      ps.setLong(3, matchId);
+      ps.setLong(3, now);
+      ps.setLong(4, matchId);
       ps.executeUpdate();
     }
     try (PreparedStatement ps = conn.prepareStatement(
