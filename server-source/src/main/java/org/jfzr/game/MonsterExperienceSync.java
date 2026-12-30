@@ -11,9 +11,12 @@ import org.jfzr.data.dao.MonsterExperienceDao;
 import org.jfzr.protocol.NpcClassifier;
 import org.jfzr.protocol.ProgressionSync;
 import org.jfzr.session.Session;
+import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 public final class MonsterExperienceSync {
+  private static final Logger log = LoggerFactory.getLogger(MonsterExperienceSync.class);
+
   private MonsterExperienceSync() {}
 
   public static void drain(GameContext gameContext, Session clientSession) {
@@ -76,35 +79,32 @@ public final class MonsterExperienceSync {
     }
 
     publishProgression(gameContext, clientSession, reward, actorSerial, questNpcId);
-    LoggerFactory.getLogger(MonsterExperienceSync.class)
-        .info(
-            "[monster-xp] char={} run={} stage={}/{} npc={} serial={} amount={} reason={}",
-            new Object[] {
-              character.id(),
-              clientSession.dungeonRunId(),
-              clientSession.currentStage(),
-              clientSession.combatSector(),
-              questNpcId,
-              actorSerial,
-              reward.amount(),
-              reward.reason()
-            });
+    log.info(
+        "[monster-xp] char={} run={} stage={}/{} npc={} serial={} amount={} reason={}",
+        new Object[] {
+          character.id(),
+          clientSession.dungeonRunId(),
+          clientSession.currentStage(),
+          clientSession.combatSector(),
+          questNpcId,
+          actorSerial,
+          reward.amount(),
+          reward.reason()
+        });
   }
 
   private static void handleGrantFailure(
       Session clientSession, int actorSerial, String questNpcId, Exception failure) {
     if (isInvalidArgumentFailure(failure)) {
-      LoggerFactory.getLogger(MonsterExperienceSync.class)
-          .warn(
-              "[monster-xp] Dropping non-retryable XP death for actor {} {}",
-              new Object[] {actorSerial, questNpcId, failure});
+      log.warn(
+          "[monster-xp] Dropping non-retryable XP death for actor {} {}",
+          new Object[] {actorSerial, questNpcId, failure});
       return;
     }
     clientSession.retryExperienceDeath(actorSerial);
-    LoggerFactory.getLogger(MonsterExperienceSync.class)
-        .error(
-            "[monster-xp] XP transaction failed for actor {} {}; queued for retry",
-            new Object[] {actorSerial, questNpcId, failure});
+    log.error(
+        "[monster-xp] XP transaction failed for actor {} {}; queued for retry",
+        new Object[] {actorSerial, questNpcId, failure});
   }
 
   private static boolean isInvalidArgumentFailure(Throwable failure) {
@@ -130,10 +130,9 @@ public final class MonsterExperienceSync {
     try {
       ProgressionSync.publish(gameContext, clientSession, reward.progression(), 1);
     } catch (Exception failure) {
-      LoggerFactory.getLogger(MonsterExperienceSync.class)
-          .warn(
-              "[monster-xp] XP persisted but publish failed for actor {} {}",
-              new Object[] {actorSerial, questNpcId, failure});
+      log.warn(
+          "[monster-xp] XP persisted but progression publication failed for actor {} {}",
+          new Object[] {actorSerial, questNpcId, failure});
     }
   }
 }
