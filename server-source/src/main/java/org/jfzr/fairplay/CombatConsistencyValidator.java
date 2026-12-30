@@ -13,6 +13,8 @@ import static org.jfzr.fairplay.Signal.Kind.*;
 
 /** No client-provided modifiers. Roll both extrema to preserve critical/back/guard semantics. */
 public final class CombatConsistencyValidator {
+  private static final long DEFAULT_COOLDOWN_JITTER_MS = 80L;
+
   private final Map<Integer, Long> ready = new HashMap<>();
   private long energy;
 
@@ -77,8 +79,14 @@ public final class CombatConsistencyValidator {
     }
 
     long expected = ready.getOrDefault(skill, 0L);
-    if (at < expected) {
+    long tolerance = Math.min(DEFAULT_COOLDOWN_JITTER_MS, cooldown / 10L);
+    if (at + tolerance < expected) {
       return issue(COOLDOWN, 60, expected - at, 0);
+    }
+
+    long anchor = Math.max(at, expected);
+    if (anchor > Long.MAX_VALUE - cooldown) {
+      return issue(RESOURCE, 65, cost, energy);
     }
 
     ready.values().removeIf(end -> end <= at);
@@ -86,7 +94,7 @@ public final class CombatConsistencyValidator {
       return issue(RESOURCE, 60, ready.size(), 255);
     }
 
-    ready.put(skill, at + cooldown);
+    ready.put(skill, anchor + cooldown);
     energy -= cost;
     return Signal.OK;
   }

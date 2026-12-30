@@ -37,6 +37,10 @@ public final class FairPlayEnforcementEngine {
   public static final int DEFAULT_QUARANTINE_VIOLATION_CAP = 6;
   public static final int DEFAULT_SUSPEND_VIOLATION_CAP = 12;
   private static final int MIN_WINDOW_HISTORY_CAPACITY = 256;
+  private static final long LONG_WINDOW_MS = 60L * 60L * 1000L;
+  private static final double LONG_WINDOW_QUARANTINE_WEIGHT = 480.0;
+  private static final double LONG_WINDOW_SUSPEND_WEIGHT = 900.0;
+  private static final int MIN_LONG_WINDOW_HISTORY_CAPACITY = 512;
 
   public record Policy(
       double watch,
@@ -103,9 +107,12 @@ public final class FairPlayEnforcementEngine {
   public record Decision(
       long at, long owner, Signal signal, double score, Grade grade, boolean accept) {}
 
+  private record WeightedViolation(long atMs, double weight) {}
+
   private long at = -1;
   private double score;
   private final ArrayDeque<Long> violationWindow = new ArrayDeque<>();
+  private final ArrayDeque<WeightedViolation> longViolationWindow = new ArrayDeque<>();
   private volatile Policy policy;
 
   public FairPlayEnforcementEngine(Policy inputPolicy) {
@@ -154,6 +161,10 @@ public final class FairPlayEnforcementEngine {
     while (!violationWindow.isEmpty() && now - violationWindow.peekFirst() > windowMs) {
       violationWindow.removeFirst();
     }
+    while (!longViolationWindow.isEmpty()
+        && now - longViolationWindow.peekFirst().atMs() > LONG_WINDOW_MS) {
+      longViolationWindow.removeFirst();
+    }
   }
 
   private double applyViolationFloors(
@@ -163,10 +174,23 @@ public final class FairPlayEnforcementEngine {
     while (violationWindow.size() > maxHistory) {
       violationWindow.removeFirst();
     }
+    longViolationWindow.addLast(new WeightedViolation(now, inputSignal.weight()));
+    int maxLongHistory =
+        Math.max(MIN_LONG_WINDOW_HISTORY_CAPACITY, currentPolicy.suspendViolationCap * 4);
+    while (longViolationWindow.size() > maxLongHistory) {
+      longViolationWindow.removeFirst();
+    }
+    double longWeightSum = 0.0;
+    for (WeightedViolation entry : longViolationWindow) {
+      longWeightSum += entry.weight();
+    }
     double lifted = currentScore;
-    if (inputSignal.hard() || violationWindow.size() >= currentPolicy.suspendViolationCap) {
+    if (inputSignal.hard()
+        || violationWindow.size() >= currentPolicy.suspendViolationCap
+        || longWeightSum >= LONG_WINDOW_SUSPEND_WEIGHT) {
       lifted = Math.max(lifted, currentPolicy.suspend);
-    } else if (violationWindow.size() >= currentPolicy.quarantineViolationCap) {
+    } else if (violationWindow.size() >= currentPolicy.quarantineViolationCap
+        || longWeightSum >= LONG_WINDOW_QUARANTINE_WEIGHT) {
       lifted = Math.max(lifted, currentPolicy.quarantine);
     }
     return lifted;

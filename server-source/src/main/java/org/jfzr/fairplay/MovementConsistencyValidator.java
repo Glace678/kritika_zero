@@ -65,13 +65,16 @@ public final class MovementConsistencyValidator {
   private static final long MAX_CLOCK_ROLLBACK_MS = 1000L;
   private static final long U32_WRAP_MOD = 1L << 32;
   private static final long U32_WRAP_MARGIN_MS = 60_000L;
+  private static final double CLOCK_EXCESS_THRESHOLD_MS = 2500.0;
+  private static final double CLOCK_DEBT_DECAY_RATE = 0.15;
+  private static final int CLEAN_WINDOWS_FOR_DRIFT_DECAY = 2;
 
   private final ServerPhysicsWorld world;
   private final Bounds bounds;
   private Vec accepted;
   private long last = -1, lastClient = -1, start, clientStart, airStart = -1;
-  private double airFloor, budget;
-  private int drift;
+  private double airFloor, budget, clockExcessMs;
+  private int drift, cleanClockWindows;
 
   public MovementConsistencyValidator(ServerPhysicsWorld world, Bounds bounds) {
     this.world = world;
@@ -121,8 +124,19 @@ public final class MovementConsistencyValidator {
                   : client - clientStart);
       start = at;
       clientStart = client;
-      drift = advanced > 1.06 * dt + 300 ? drift + 1 : Math.max(0, drift - 1);
-      if (drift >= 2) {
+      double excess = advanced - (1.06 * dt + 300.0);
+      if (excess > 0.0) {
+        drift++;
+        cleanClockWindows = 0;
+        clockExcessMs += excess;
+      } else {
+        cleanClockWindows++;
+        clockExcessMs = Math.max(0.0, clockExcessMs - CLOCK_DEBT_DECAY_RATE * dt);
+        if (cleanClockWindows >= CLEAN_WINDOWS_FOR_DRIFT_DECAY && clockExcessMs <= 0.0) {
+          drift = Math.max(0, drift - 1);
+        }
+      }
+      if (drift >= 2 || clockExcessMs >= CLOCK_EXCESS_THRESHOLD_MS) {
         return critical(CLOCK, (double) advanced / dt, 1.06);
       }
     }
@@ -172,6 +186,8 @@ public final class MovementConsistencyValidator {
         start = at;
         clientStart = client;
         drift = 0;
+        clockExcessMs = 0.0;
+        cleanClockWindows = 0;
       }
       last = at;
       lastClient = client;

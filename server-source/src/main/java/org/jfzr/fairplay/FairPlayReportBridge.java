@@ -7,6 +7,7 @@ package org.jfzr.fairplay;
 
 import java.net.InetSocketAddress;
 import java.sql.Connection;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
@@ -38,6 +39,10 @@ public final class FairPlayReportBridge {
   private static volatile SplitCalibration defaultTelemetryCalibration;
   private static final double MAX_SINGLE_HEAL_RATIO = 0.50;
   private static final double MAX_SINGLE_MP_RATIO = 0.50;
+  private static final long RESOURCE_WINDOW_MS = 3_000L;
+  private static final double MAX_WINDOW_HEAL_RATIO = 0.65;
+  private static final double MAX_WINDOW_MP_RATIO = 0.65;
+  private static final int MAX_RESOURCE_WINDOW_SAMPLES = 128;
   private static final long INITIAL_CAST_ENERGY = 1_000_000_000L;
   private static final MovementConsistencyValidator.Bounds SAFE_BOUNDS =
       new MovementConsistencyValidator.Bounds(
@@ -51,6 +56,8 @@ public final class FairPlayReportBridge {
   private static final double GROUND_CONTACT_EPSILON = 0.3;
   private static final double MAX_SLOPE_STEP_Y = 2.0;
 
+  private record ResourceSample(long atMs, long delta) {}
+
   private static final class SessionState {
     MovementConsistencyValidator movement;
     ServerPhysicsWorld physicsWorld;
@@ -58,6 +65,8 @@ public final class FairPlayReportBridge {
     final EconomyAndProtocolValidator economy = new EconomyAndProtocolValidator();
     final FairPlayEnforcementEngine scorer =
         new FairPlayEnforcementEngine(FairPlayEnforcementEngine.Policy.standard());
+    final ArrayDeque<ResourceSample> healWindow = new ArrayDeque<>();
+    final ArrayDeque<ResourceSample> mpWindow = new ArrayDeque<>();
     ObservationStream telemetry;
     long telemetrySeq;
     long telemetryLastEventNanos;
@@ -216,9 +225,17 @@ public final class FairPlayReportBridge {
       return Signal.OK;
     }
     try {
-      Signal signal = evaluateHeal(session, deltaHp, dead);
       SessionState state = stateOf(session);
-      state.lastSignal = signal;
+      Signal signal;
+      synchronized (state) {
+        long nowMs = nextServerMs(state);
+        long windowSum = pruneAndSumResourceWindow(state.healWindow, nowMs);
+        signal = evaluateHeal(session, deltaHp, dead, windowSum);
+        if (signal.allowedEvent() && deltaHp > 0L) {
+          recordResourceSample(state.healWindow, nowMs, deltaHp);
+        }
+        state.lastSignal = signal;
+      }
       if (!signal.allowedEvent()) {
         recordSignal(db, session, state, signal);
       }
@@ -234,9 +251,17 @@ public final class FairPlayReportBridge {
       return Signal.OK;
     }
     try {
-      Signal signal = evaluateMp(session, deltaMp);
       SessionState state = stateOf(session);
-      state.lastSignal = signal;
+      Signal signal;
+      synchronized (state) {
+        long nowMs = nextServerMs(state);
+        long windowSum = pruneAndSumResourceWindow(state.mpWindow, nowMs);
+        signal = evaluateMp(session, deltaMp, windowSum);
+        if (signal.allowedEvent()) {
+          recordResourceSample(state.mpWindow, nowMs, deltaMp);
+        }
+        state.lastSignal = signal;
+      }
       if (!signal.allowedEvent()) {
         recordSignal(db, session, state, signal);
       }
@@ -481,7 +506,8 @@ public final class FairPlayReportBridge {
     return FairPlayEnforcementEngine.reviewTelemetry(monitors);
   }
 
-  private static Signal evaluateHeal(Session session, long deltaHp, boolean dead) {
+  private static Signal evaluateHeal(
+      Session session, long deltaHp, boolean dead, long windowSum) {
     if (dead || deltaHp <= 0L) {
       return CombatConsistencyValidator.health(0L, Math.max(1L, deltaHp), 0L, 0L, 0L, 0L, 0L);
     }
@@ -497,13 +523,22 @@ public final class FairPlayReportBridge {
       return CombatConsistencyValidator.health(0L, deltaHp, 0L, 0L, 0L, 0L, 0L);
     }
     long maxAllowed = Math.max(1L, Math.round(maxHp * MAX_SINGLE_HEAL_RATIO));
+    long maxWindowAllowed = Math.max(maxAllowed, Math.round(maxHp * MAX_WINDOW_HEAL_RATIO));
     long cur = Math.round(curHp);
-    long expected = Math.min(Math.round(maxHp), cur + Math.min(deltaHp, maxAllowed));
-    long after = deltaHp > maxAllowed ? expected + (deltaHp - maxAllowed) : expected;
-    return CombatConsistencyValidator.health(expected, after, 0L, 0L, 0L, 0L, 0L);
+    if (deltaHp > maxAllowed) {
+      long expected = Math.min(Math.round(maxHp), saturateAdd(cur, maxAllowed));
+      return CombatConsistencyValidator.health(
+          expected, saturateAdd(expected, deltaHp - maxAllowed), 0L, 0L, 0L, 0L, 0L);
+    }
+    long totalHeal = saturateAdd(windowSum, deltaHp);
+    if (totalHeal > maxWindowAllowed) {
+      return CombatConsistencyValidator.health(maxWindowAllowed, totalHeal, 0L, 0L, 0L, 0L, 0L);
+    }
+    long expected = Math.min(Math.round(maxHp), saturateAdd(cur, deltaHp));
+    return CombatConsistencyValidator.health(expected, expected, 0L, 0L, 0L, 0L, 0L);
   }
 
-  private static Signal evaluateMp(Session session, int deltaMp) {
+  private static Signal evaluateMp(Session session, int deltaMp, long windowSum) {
     double maxMp = session.actorStatusValues().getOrDefault("MaxMp", 0.0);
     double curMp = session.combatPlayerMp();
     if (!Double.isFinite(maxMp) || !Double.isFinite(curMp)) {
@@ -519,7 +554,38 @@ public final class FairPlayReportBridge {
     if (deltaMp > maxAllowed) {
       return Signal.issue(Signal.Kind.RESOURCE, 65, deltaMp, maxAllowed);
     }
+    long maxWindowAllowed = Math.max(maxAllowed, Math.round(maxMp * MAX_WINDOW_MP_RATIO));
+    long totalMp = saturateAdd(windowSum, deltaMp);
+    if (totalMp > maxWindowAllowed) {
+      return Signal.issue(Signal.Kind.RESOURCE, 65, totalMp, maxWindowAllowed);
+    }
     return Signal.OK;
+  }
+
+  private static long pruneAndSumResourceWindow(ArrayDeque<ResourceSample> window, long nowMs) {
+    while (!window.isEmpty() && nowMs - window.peekFirst().atMs() > RESOURCE_WINDOW_MS) {
+      window.removeFirst();
+    }
+    long sum = 0L;
+    for (ResourceSample sample : window) {
+      sum = saturateAdd(sum, sample.delta());
+    }
+    return sum;
+  }
+
+  private static void recordResourceSample(
+      ArrayDeque<ResourceSample> window, long nowMs, long delta) {
+    window.addLast(new ResourceSample(nowMs, delta));
+    while (window.size() > MAX_RESOURCE_WINDOW_SAMPLES) {
+      window.removeFirst();
+    }
+  }
+
+  private static long saturateAdd(long a, long b) {
+    if (b > Long.MAX_VALUE - a) {
+      return Long.MAX_VALUE;
+    }
+    return a + b;
   }
 
   private static void recordSignal(

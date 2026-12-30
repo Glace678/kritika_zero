@@ -159,7 +159,7 @@ public final class FairPlayValidatorRegression {
     record(connection, damage(maximum * 10, maximum), DAMAGE, Grade.AUTO_SUSPEND);
     var combatConsistencyValidator = new CombatConsistencyValidator(50);
     check(combatConsistencyValidator.cast(1, 40, 600, 10).allowedEvent(), "cast");
-    record(connection, combatConsistencyValidator.cast(1, 600, 600, 10), COOLDOWN, Grade.CORRECT);
+    record(connection, combatConsistencyValidator.cast(1, 500, 600, 10), COOLDOWN, Grade.CORRECT);
     check(combatConsistencyValidator.energy() == 40, "no double debit");
     check(
         combatConsistencyValidator.cast(1, 640, 450, 5).allowedEvent()
@@ -291,6 +291,7 @@ public final class FairPlayValidatorRegression {
     verifyNullSignalAtomicity();
     verifyCadenceWindowCap();
     verifyMonotonicEpochAndJournal();
+    verifyAdversarialBypassesAndCooldownJitter();
     int[] values = normal(damageFormulaEngine, actor, npc, atk, cap);
     verifyBridgeAndNoCeilingSelfCheck();
     var out = new LinkedHashMap<String, Object>();
@@ -559,5 +560,113 @@ public final class FairPlayValidatorRegression {
           src.contains("CombatConsistencyValidator.range("),
           "StageProjectileContact keeps real range check");
     }
+  }
+
+  private static void verifyAdversarialBypassesAndCooldownJitter() throws Exception {
+    verifyAlternatingClockBypass();
+    verifyResourceSlidingWindowBypass();
+    verifyLongWindowWeightedFloor();
+    verifyCooldownJitterTolerance();
+  }
+
+  private static void verifyAlternatingClockBypass() {
+    check(
+        runAlternatingClockCycles(12000L, 6000L, 10) > 0,
+        "INV-4 alternating 2x speedhack triggers CLOCK");
+    check(
+        runAlternatingClockCycles(7500L, 6000L, 10) > 0,
+        "INV-4 alternating 1.25x speedhack triggers CLOCK");
+  }
+
+  private static int runAlternatingClockCycles(long fastStepMs, long normalStepMs, int cycles) {
+    var validator = motion(false);
+    long serverMs = 0L;
+    long clientMs = 0L;
+    int clockSignals = 0;
+    for (int cycle = 0; cycle < cycles; cycle++) {
+      serverMs += 6000L;
+      clientMs += fastStepMs;
+      if (validator.observe(serverMs, clientMs, Vec.ZERO, 0, SPEEDS, Transition.NONE).kind()
+          == CLOCK) {
+        clockSignals++;
+      }
+      serverMs += 6000L;
+      clientMs += normalStepMs;
+      if (validator.observe(serverMs, clientMs, Vec.ZERO, 0, SPEEDS, Transition.NONE).kind()
+          == CLOCK) {
+        clockSignals++;
+      }
+    }
+    return clockSignals;
+  }
+
+  private static void verifyResourceSlidingWindowBypass() throws Exception {
+    Session session = new Session("fp-inv5-window", null, null);
+    session.characterId(303);
+    session.account("inv5_tester");
+    session.playerSerial(3001);
+    session.actorStatusValues(Map.of("MaxHp", 1000.0, "MaxMp", 1000.0));
+    session.combatPlayerHp(100.0);
+    session.combatPlayerMp(100.0);
+    try {
+      Signal h1 = FairPlayReportBridge.checkHeal(null, session, 3001L, 490L, false);
+      Signal h2 = FairPlayReportBridge.checkHeal(null, session, 3001L, 490L, false);
+      Signal m1 = FairPlayReportBridge.checkMpDelta(null, session, 3001, 490);
+      Signal m2 = FairPlayReportBridge.checkMpDelta(null, session, 3001, 490);
+      check(h1 == Signal.OK, "INV-5 first 49% heal allowed");
+      check(h2.kind() == HP, "INV-5 second 49% heal within 3s triggers HP");
+      check(m1 == Signal.OK, "INV-5 first 49% mp allowed");
+      check(m2.kind() == RESOURCE, "INV-5 second 49% mp within 3s triggers RESOURCE");
+      Thread.sleep(3_050L);
+      Signal h3 = FairPlayReportBridge.checkHeal(null, session, 3001L, 490L, false);
+      Signal m3 = FairPlayReportBridge.checkMpDelta(null, session, 3001, 490);
+      check(h3 == Signal.OK, "INV-5 single 49% heal allowed after 3s window expires");
+      check(m3 == Signal.OK, "INV-5 single 49% mp allowed after 3s window expires");
+    } finally {
+      FairPlayReportBridge.clear(session);
+    }
+  }
+
+  private static void verifyLongWindowWeightedFloor() {
+    var slowEngine = fresh();
+    var cooldownSignal = new Signal(COOLDOWN, 60, 200, 0, false);
+    Decision eighth = null;
+    Decision fifteenth = null;
+    Grade maxGrade = Grade.PASS;
+    for (int step = 0; step < 20; step++) {
+      Decision d = slowEngine.assess(404L, step * 181_000L, cooldownSignal);
+      if (d.grade().ordinal() > maxGrade.ordinal()) {
+        maxGrade = d.grade();
+      }
+      if (step == 7) {
+        eighth = d;
+      } else if (step == 14) {
+        fifteenth = d;
+      }
+    }
+    check(
+        eighth != null && eighth.grade() == Grade.QUARANTINE && eighth.score() >= 85.0,
+        "INV-6 8th slow COOLDOWN reaches QUARANTINE");
+    check(
+        fifteenth != null && fifteenth.grade() == Grade.AUTO_SUSPEND && fifteenth.score() >= 100.0,
+        "INV-6 15th slow COOLDOWN reaches AUTO_SUSPEND");
+    check(
+        maxGrade.ordinal() >= Grade.QUARANTINE.ordinal(),
+        "INV-6 maxGrade reaches at least QUARANTINE");
+  }
+
+  private static void verifyCooldownJitterTolerance() {
+    var jitterValidator = new CombatConsistencyValidator(500);
+    check(jitterValidator.cast(7, 10_000L, 1000L, 10L).allowedEvent(), "FP-2 first cast ok");
+    check(
+        jitterValidator.cast(7, 10_950L, 1000L, 10L).allowedEvent(),
+        "FP-2 50ms early jitter cast allowed");
+    Signal stacked = jitterValidator.cast(7, 11_900L, 1000L, 10L);
+    check(
+        stacked.kind() == COOLDOWN,
+        "FP-2 stacked early cast (100ms early vs anchor) triggers COOLDOWN");
+    check(
+        jitterValidator.cast(7, 12_000L, 1000L, 10L).allowedEvent(),
+        "FP-2 cast at anchored ready time succeeds");
   }
 }
