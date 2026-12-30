@@ -295,6 +295,7 @@ public final class WaterPhysicsBoundaryRegressionTest {
     degenerateGridSpacingValidation();
     multiWindowThrashingProtected();
     singleActorEdgeReentryThrottled();
+    verticalDropDoesNotEvictOrBlockSubsequentWade();
     System.out.println("WaterPhysicsBoundaryRegressionTest PASS assertions=" + assertions);
   }
 
@@ -394,6 +395,55 @@ public final class WaterPhysicsBoundaryRegressionTest {
           check(
               service.drainContacts().size() == 1,
               "forget clears per-actor fluid contact cooldown");
+        });
+  }
+
+  private static void verticalDropDoesNotEvictOrBlockSubsequentWade() {
+    withFluidEnabled(
+        () -> {
+          var zones = new ArrayList<Zone>();
+          for (int w = 0; w < 5; w++) {
+            zones.add(unitTile("vdrop", w * 64, 0, 0.5));
+          }
+          var service = new WaterZoneInteractionService(zones, true, event -> {});
+          long now = 3_000_000_000L;
+          for (int actor = 0; actor < 4; actor++) {
+            double baseX = actor * 64.0;
+            service.update(actor + 1, "vdrop", new Vec(baseX - 0.5, 1.0, 0.5), now);
+            now += 20_000_000L;
+            service.update(actor + 1, "vdrop", new Vec(baseX + 0.5, 1.0, 0.5), now);
+            now += 20_000_000L;
+          }
+          service.drainContacts();
+          now += 300_000_000L;
+
+          double fifthX = 4 * 64.0 + 0.5;
+          service.update(5, "vdrop", new Vec(fifthX, 1.8, 0.5), now);
+          for (int i = 0; i < 3; i++) {
+            now += 400_000_000L;
+            service.update(5, "vdrop", new Vec(fifthX, 1.8, 0.5), now);
+            now += 20_000_000L;
+            service.update(5, "vdrop", new Vec(fifthX, 1.0, 0.5), now);
+          }
+          var afterDrop = service.fluidStats().orElseThrow();
+          check(afterDrop.evictions() == 0, "vertical drop on 5th window must not evict");
+          check(afterDrop.residentPatches() == 4, "all four original patches remain resident");
+          check(service.drainContacts().isEmpty(), "vertical drop produces no fluid contact");
+
+          now += 20_000_000L;
+          service.update(5, "vdrop", new Vec(fifthX - 1.0, 1.0, 0.5), now);
+          now += 20_000_000L;
+          service.update(5, "vdrop", new Vec(fifthX, 1.0, 0.5), now);
+          var afterHoriz = service.fluidStats().orElseThrow();
+          check(service.drainContacts().size() == 1, "subsequent horizontal wade produces impulse");
+          check(afterHoriz.evictions() == 1, "horizontal wade admits 5th window after residency");
+          check(afterHoriz.residentPatches() == 4, "resident capacity stays bounded at 4");
+
+          now += 20_000_000L;
+          service.update(5, "vdrop", new Vec(fifthX - 1.0, 1.0, 0.5), now);
+          now += 20_000_000L;
+          service.update(5, "vdrop", new Vec(fifthX, 1.0, 0.5), now);
+          check(service.drainContacts().isEmpty(), "horizontal wade records actor cooldown");
         });
   }
 }
