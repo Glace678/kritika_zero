@@ -11,6 +11,7 @@ import java.sql.Statement;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.EquipmentDao;
 import org.jfzr.data.dao.EquipmentSnapshot;
@@ -213,19 +214,58 @@ public final class EnchantIsolationRegression {
     System.out.println("PASS EARRING/NECKLACE + expiry/tab validation + market bind isolation");
   }
 
+  private static void testReadOnlySnapshotQueries(Path emptyDbPath, Path populatedDbPath)
+      throws Exception {
+    try (Database emptyRo = Database.readOnlySnapshot(emptyDbPath, SoloBalance.VANILLA)) {
+      EnchantService.installDefaultDatabase(emptyRo);
+      EnchantService roSvc = new EnchantService(emptyRo);
+      check(roSvc.queryEnchants(1L, 100L).isEmpty(),
+          "read-only snapshot without character_item_enchants must return empty queryEnchants");
+      check(EnchantService.loadMarketEnchantIds(-88L).isEmpty(),
+          "read-only snapshot without character_item_enchants must return empty market enchants");
+    } finally {
+      EnchantService.clearDefaultDatabase();
+    }
+
+    try (Database populatedRo = Database.readOnlySnapshot(populatedDbPath, SoloBalance.VANILLA)) {
+      EnchantService.installDefaultDatabase(populatedRo);
+      EnchantService roSvc = new EnchantService(populatedRo);
+      var enchants = roSvc.queryEnchants(1L, 100L);
+      check(enchants.size() == 1 && "Enchant_Attack_Rare".equals(enchants.get(0).enchantId()),
+          "read-only snapshot with table must return persisted enchant via queryEnchants");
+      var marketEnchants = EnchantService.loadMarketEnchantIds(-88L);
+      check(marketEnchants.size() == 1
+              && "Enchant_Attack_Rare".equals(marketEnchants.get(0)),
+          "read-only snapshot with table must return persisted market enchant IDs");
+    } finally {
+      EnchantService.clearDefaultDatabase();
+    }
+    System.out.println("PASS read-only snapshot queries (missing table + populated table)");
+  }
+
   public static void main(String[] args) throws Exception {
     Path dir = Files.createTempDirectory("enchant-isolation-reg-");
     Path dbPath = dir.resolve("test.db");
-    try (Database db = new Database(dbPath.toString())) {
-      seedSchema(db);
-      EnchantService.installDefaultDatabase(db);
-      InventoryItemBusiness.bind(db, new EquipmentDao(db));
-      EnchantService svc = new EnchantService(db);
-      testCrossCharAndHighSerialIsolation(db, svc);
-      testAccessoriesExpiryTabsAndMarketBind(db, svc);
+    Path emptyDbPath = dir.resolve("empty.db");
+    try {
+      try (Database emptyDb = new Database(emptyDbPath.toString())) {
+        seedSchema(emptyDb);
+      }
+      try (Database db = new Database(dbPath.toString())) {
+        seedSchema(db);
+        EnchantService.installDefaultDatabase(db);
+        InventoryItemBusiness.bind(db, new EquipmentDao(db));
+        EnchantService svc = new EnchantService(db);
+        testCrossCharAndHighSerialIsolation(db, svc);
+        testAccessoriesExpiryTabsAndMarketBind(db, svc);
+      } finally {
+        EnchantService.clearDefaultDatabase();
+      }
+      testReadOnlySnapshotQueries(emptyDbPath, dbPath);
       System.out.println("ALL ENCHANT ISOLATION REGRESSION CHECKS PASSED");
     } finally {
       EnchantService.clearDefaultDatabase();
+      Files.deleteIfExists(emptyDbPath);
       Files.deleteIfExists(dbPath);
       Files.deleteIfExists(dir);
     }
