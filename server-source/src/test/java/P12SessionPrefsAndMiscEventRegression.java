@@ -4,6 +4,7 @@
  * 【安全修改指南（供人类与轻量 AI 阅读）】修改会话偏好、活动窗口或活动发奖台账后运行本类 main。
  */
 
+import io.netty.channel.embedded.EmbeddedChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -12,6 +13,7 @@ import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -541,6 +543,257 @@ public final class P12SessionPrefsAndMiscEventRegression {
         "minimal 0x1E9B degrades to LEDGER_ONLY");
   }
 
+  private static void testSessionBoundaryAndEventEnvelopes(Database db) throws Exception {
+    P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+    Session victim = makeSession(201, "PrefHero");
+    byte[] beforeHud = P12EventSessionService.loadCustomHudOffset(dao, 201);
+    check(beforeHud.length > 0, "victim 201 has baseline HUD payload");
+
+    // 1. Unselected character (characterId = 0) rejected on SessionSystem writes.
+    Session noActor = makeSession(0, "NoActor");
+    List<Packet> noActorSink = new ArrayList<>();
+    P12WaveRouter.dispatch(
+        db,
+        noActor,
+        new Packet(
+            P12EventSessionService.OP_UPDATE_CUSTOM_HUD_OFFSET, new byte[] {0x77, 0x66, 0x55}),
+        noActorSink::add);
+    Map<String, Object> noActorCreate =
+        dispatchAndDecode(
+            db, noActor, P12EventSessionService.OP_CREATE_SECOND_PWD, RoleListBuilder.wstr("111111"));
+    check(((Number) noActorCreate.get("Result")).intValue() == 1, "characterId=0 create pwd rejected");
+    check(
+        dao.getPreference(0, "second_pwd_hash", "").isEmpty(),
+        "characterId=0 must not write second_pwd_hash");
+
+    // 2. Cross-character SessionSystem write rejected with zero mutation on target 201.
+    Session attacker = makeSession(299, "Attacker");
+    Map<String, Object> crossHudOverrides = new LinkedHashMap<>();
+    P12EventSessionService.handleWave5(
+        dao,
+        201,
+        attacker,
+        "SessionSystem",
+        new Packet(
+            P12EventSessionService.OP_UPDATE_CUSTOM_HUD_OFFSET, new byte[] {0x09, 0x08, 0x07}),
+        crossHudOverrides);
+    check(
+        Integer.valueOf(1).equals(crossHudOverrides.get("Result")),
+        "cross-character 0xDEDD rejected");
+    P12WaveRouter.flushBatchEngine(db);
+    check(
+        Arrays.equals(beforeHud, P12EventSessionService.loadCustomHudOffset(dao, 201)),
+        "cross-character 0xDEDD left target 201 HUD untouched");
+
+    Map<String, Object> crossPwdOverrides = new LinkedHashMap<>();
+    P12EventSessionService.handleWave5(
+        dao,
+        201,
+        attacker,
+        "SessionSystem",
+        new Packet(P12EventSessionService.OP_CREATE_SECOND_PWD, RoleListBuilder.wstr("888888")),
+        crossPwdOverrides);
+    check(
+        Integer.valueOf(1).equals(crossPwdOverrides.get("Result")),
+        "cross-character 0x22E7 rejected");
+    check(
+        dao.getPreference(201, "second_pwd_hash", "").isEmpty(),
+        "cross-character 0x22E7 left target 201 second_pwd_hash untouched");
+
+    // 3. All 12 previously bypassed EventSystem opcodes rejected on unauthenticated live Channel.
+    int[] previouslyBypassedOpcodes = {
+      P12EventSessionService.OP_BINGO_DATA,
+      P12EventSessionService.OP_EVENT_BINGO_USE,
+      P12EventSessionService.OP_EVENT_RESET_BOARD,
+      P12EventSessionService.OP_EVENT_BINGO_STACK_REWARD,
+      P12EventSessionService.OP_EVENT_GACHA_GET,
+      P12EventSessionService.OP_EVENT_GACHA_PICK,
+      P12EventSessionService.OP_EVENT_GACHA_RESET,
+      P12EventSessionService.OP_EVENT_PAPER_AIRPLANE,
+      P12EventSessionService.OP_EVENT_KEYPUSH_START,
+      P12EventSessionService.OP_EVENT_KEYPUSH_REWARD,
+      P12EventSessionService.OP_EVENT_BUILDING,
+      P12EventSessionService.OP_EVENT_FATIGUE
+    };
+    EmbeddedChannel channel = new EmbeddedChannel();
+    try {
+      Session unauthLive = new Session("live-unauth-201", channel, null);
+      unauthLive.characterId(201);
+      unauthLive.account("");
+      for (int op : previouslyBypassedOpcodes) {
+        Map<String, Object> overrides = new LinkedHashMap<>();
+        P12EventSessionService.handleWave5(
+            dao, 201, unauthLive, "EventSystem", new Packet(op, new byte[0]), overrides);
+        check(
+            Integer.valueOf(1).equals(overrides.get("Result")),
+            "unauthenticated live EventSystem 0x" + Integer.toHexString(op) + " rejected");
+      }
+      // Also verify SessionSystem over unauthenticated live Channel is rejected.
+      Map<String, Object> unauthSessOverrides = new LinkedHashMap<>();
+      P12EventSessionService.handleWave5(
+          dao,
+          201,
+          unauthLive,
+          "SessionSystem",
+          new Packet(P12EventSessionService.OP_VALIDATE_CAPTCHA, RoleListBuilder.wstr("ANY")),
+          unauthSessOverrides);
+      check(
+          Integer.valueOf(1).equals(unauthSessOverrides.get("Result")),
+          "unauthenticated live SessionSystem 0xABA7 rejected");
+      check(
+          !"true".equals(dao.getPreference(201, "captcha_validated", "")),
+          "unauthenticated live 0xABA7 must not mark captcha_validated");
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+    check(victim.characterId() == 201, "victim session unchanged");
+  }
+
+  private static void testCaptchaFailClosed(Database db) {
+    Session actor = makeSession(401, "CaptchaHero");
+    P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+
+    // Without server-issued challenge, validation must fail closed and increment FailCount.
+    Map<String, Object> noChallenge =
+        dispatchAndDecode(
+            db, actor, P12EventSessionService.OP_VALIDATE_CAPTCHA, RoleListBuilder.wstr("ANY123"));
+    check(((Number) noChallenge.get("Result")).intValue() == 1, "0xABA7 without challenge Result=1");
+    check(((Number) noChallenge.get("FailCount")).intValue() == 1, "0xABA7 without challenge FailCount=1");
+    check(
+        !"true".equals(dao.getPreference(401, "captcha_validated", "")),
+        "0xABA7 without challenge must not set captcha_validated=true");
+
+    // Issue challenge, wrong answer and empty answer must fail and increment FailCount.
+    P12EventSessionService.issueCaptchaChallenge(dao, 401, "K7M2P9");
+    Map<String, Object> wrongReply =
+        dispatchAndDecode(
+            db, actor, P12EventSessionService.OP_VALIDATE_CAPTCHA, RoleListBuilder.wstr("WRONG1"));
+    check(((Number) wrongReply.get("Result")).intValue() == 1, "0xABA7 wrong answer Result=1");
+    check(((Number) wrongReply.get("FailCount")).intValue() == 2, "0xABA7 wrong answer FailCount=2");
+    check(
+        !"true".equals(dao.getPreference(401, "captcha_validated", "")),
+        "0xABA7 wrong answer must not set captcha_validated=true");
+
+    Map<String, Object> emptyReply =
+        dispatchAndDecode(db, actor, P12EventSessionService.OP_VALIDATE_CAPTCHA, new byte[0]);
+    check(((Number) emptyReply.get("Result")).intValue() == 1, "0xABA7 empty answer Result=1");
+    check(((Number) emptyReply.get("FailCount")).intValue() == 3, "0xABA7 empty answer FailCount=3");
+
+    // Correct answer succeeds, resets FailCount, and consumes the one-time challenge.
+    Map<String, Object> okReply =
+        dispatchAndDecode(
+            db, actor, P12EventSessionService.OP_VALIDATE_CAPTCHA, RoleListBuilder.wstr("K7M2P9"));
+    check(((Number) okReply.get("Result")).intValue() == 0, "0xABA7 valid answer Result=0");
+    check(((Number) okReply.get("FailCount")).intValue() == 0, "0xABA7 valid answer FailCount=0");
+    check(
+        "true".equals(dao.getPreference(401, "captcha_validated", "")),
+        "0xABA7 valid answer sets captcha_validated=true");
+
+    // Replaying the same answer must be rejected because the challenge was consumed.
+    Map<String, Object> replayReply =
+        dispatchAndDecode(
+            db, actor, P12EventSessionService.OP_VALIDATE_CAPTCHA, RoleListBuilder.wstr("K7M2P9"));
+    check(((Number) replayReply.get("Result")).intValue() == 1, "0xABA7 replay rejected Result=1");
+    check(((Number) replayReply.get("FailCount")).intValue() == 1, "0xABA7 replay FailCount=1");
+  }
+
+  private static void testSecondPasswordFailClosed(Database db) {
+    Session actor = makeSession(402, "SecondPwdHero");
+    P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+
+    // Unset second password must fail closed on AUTH / DELETE / CHANGE.
+    Map<String, Object> authUnset =
+        dispatchAndDecode(
+            db, actor, P12EventSessionService.OP_AUTH_SECOND_PWD, RoleListBuilder.wstr("123456"));
+    check(((Number) authUnset.get("Result")).intValue() == 1, "unset AUTH Result=1");
+    check(((Number) authUnset.get("AuthState")).intValue() == 0, "unset AUTH AuthState=0");
+
+    Map<String, Object> delUnset =
+        dispatchAndDecode(
+            db, actor, P12EventSessionService.OP_DELETE_SECOND_PWD, RoleListBuilder.wstr("123456"));
+    check(((Number) delUnset.get("Result")).intValue() == 1, "unset DELETE Result=1");
+
+    byte[] changeBody =
+        new PacketWriter()
+            .bytes(RoleListBuilder.wstr("123456"))
+            .bytes(RoleListBuilder.wstr("654321"))
+            .toByteArray();
+    Map<String, Object> changeUnset =
+        dispatchAndDecode(db, actor, P12EventSessionService.OP_CHANGE_SECOND_PWD, changeBody);
+    check(((Number) changeUnset.get("Result")).intValue() == 1, "unset CHANGE Result=1");
+    check(
+        dao.getPreference(402, "second_pwd_hash", "").isEmpty(),
+        "unset CHANGE must not create second_pwd_hash");
+
+    // Empty creation rejected; valid creation succeeds; duplicate creation cannot overwrite.
+    Map<String, Object> createEmpty =
+        dispatchAndDecode(db, actor, P12EventSessionService.OP_CREATE_SECOND_PWD, new byte[0]);
+    check(((Number) createEmpty.get("Result")).intValue() == 1, "empty CREATE Result=1");
+
+    Map<String, Object> createOk =
+        dispatchAndDecode(
+            db, actor, P12EventSessionService.OP_CREATE_SECOND_PWD, RoleListBuilder.wstr("246810"));
+    check(((Number) createOk.get("Result")).intValue() == 0, "valid CREATE Result=0");
+    String originalHash = dao.getPreference(402, "second_pwd_hash", "");
+    check(!originalHash.isEmpty(), "valid CREATE persisted second_pwd_hash");
+
+    Map<String, Object> createDup =
+        dispatchAndDecode(
+            db, actor, P12EventSessionService.OP_CREATE_SECOND_PWD, RoleListBuilder.wstr("999999"));
+    check(((Number) createDup.get("Result")).intValue() == 1, "duplicate CREATE Result=1");
+    check(
+        originalHash.equals(dao.getPreference(402, "second_pwd_hash", "")),
+        "duplicate CREATE preserved original second_pwd_hash");
+
+    // Unauthenticated reset (0x6995 & 0x3B22) must fail closed and preserve hash.
+    Map<String, Object> resetNoToken =
+        dispatchAndDecode(
+            db, actor, P12EventSessionService.OP_RESET_SECOND_PWD, RoleListBuilder.wstr("FAKE"));
+    check(Boolean.FALSE.equals(resetNoToken.get("IsSuccess")), "0x6995 without token IsSuccess=false");
+    check(
+        originalHash.equals(dao.getPreference(402, "second_pwd_hash", "")),
+        "0x6995 without token preserved second_pwd_hash");
+
+    Map<String, Object> delResetNoToken =
+        dispatchAndDecode(
+            db,
+            actor,
+            P12EventSessionService.OP_DELETE_SECOND_PWD_RESET,
+            RoleListBuilder.wstr("FAKE"));
+    check(
+        Boolean.FALSE.equals(delResetNoToken.get("IsSuccess")),
+        "0x3B22 without token IsSuccess=false");
+    check(
+        ((Number) delResetNoToken.get("OldSecondPasswordState")).intValue() == 1,
+        "0x3B22 reports OldSecondPasswordState=1 when hash exists");
+    check(
+        originalHash.equals(dao.getPreference(402, "second_pwd_hash", "")),
+        "0x3B22 without token preserved second_pwd_hash");
+
+    // Server-authorized one-time reset token succeeds once and rejects replay.
+    P12EventSessionService.issueSecondPasswordResetToken(dao, 402, "ADMIN-RESET-TOKEN");
+    Map<String, Object> delResetOk =
+        dispatchAndDecode(
+            db,
+            actor,
+            P12EventSessionService.OP_DELETE_SECOND_PWD_RESET,
+            RoleListBuilder.wstr("ADMIN-RESET-TOKEN"));
+    check(Boolean.TRUE.equals(delResetOk.get("IsSuccess")), "0x3B22 with valid token IsSuccess=true");
+    check(
+        dao.getPreference(402, "second_pwd_hash", "").isEmpty(),
+        "0x3B22 with valid token cleared second_pwd_hash");
+
+    Map<String, Object> resetReplay =
+        dispatchAndDecode(
+            db,
+            actor,
+            P12EventSessionService.OP_RESET_SECOND_PWD,
+            RoleListBuilder.wstr("ADMIN-RESET-TOKEN"));
+    check(
+        Boolean.FALSE.equals(resetReplay.get("IsSuccess")),
+        "0x6995 replay after token consumption IsSuccess=false");
+  }
+
   private static void deleteTempDb(Path dir, Path dbPath) throws Exception {
     Files.deleteIfExists(dbPath);
     Files.deleteIfExists(Path.of(dbPath + "-wal"));
@@ -558,6 +811,9 @@ public final class P12SessionPrefsAndMiscEventRegression {
       try {
         testSessionPreferenceRawPayloads(fullDb);
         testSessionPreferencesReadbackAndAnonymitySync(fullDb);
+        testSessionBoundaryAndEventEnvelopes(fullDb);
+        testCaptchaFailClosed(fullDb);
+        testSecondPasswordFailClosed(fullDb);
         testFatigueEventWindow(fullDb);
         testEventRewardsFullDb(fullDb);
         P12WaveRouter.flushBatchEngine(fullDb);
