@@ -177,6 +177,11 @@ public final class MatchReplayArchiveService implements AutoCloseable {
     Files.deleteIfExists(scratch);
   }
 
+  public static ReplayBlockDecoder.DecodedReplay readArchive(Path archive, Path compressor)
+      throws IOException {
+    return ReplayBlockDecoder.decode(archive, compressor);
+  }
+
   @Override
   public void close() throws IOException {
     if (closed) {
