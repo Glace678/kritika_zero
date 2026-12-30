@@ -47,6 +47,8 @@ public final class MonsterLootLifecycleRegression {
       verifyForgedMonsterPositionAndAnchorDriftBlocked(tempDir.resolve("case10_forged_monster"));
       verifyPlayerTeleportPickupBlocked(tempDir.resolve("case11_player_teleport"));
       verifyLegitimateComboPushAndWalkPickup(tempDir.resolve("case12_legit_flow"));
+      verifyGroundLootStackGradeEnhanceAndStatusIsolation(
+          tempDir.resolve("case13_stack_isolation.db"));
       System.out.println("PASS: MonsterLootLifecycleRegression all checks passed");
     } finally {
       NpcClassifier.bindDatabase(null);
@@ -1111,5 +1113,68 @@ public final class MonsterLootLifecycleRegression {
     check(actual != null && actual.length >= 3
         && actual[0] == x && actual[1] == y && actual[2] == z,
         message + " (got " + Arrays.toString(actual) + ")");
+  }
+
+  private static void verifyGroundLootStackGradeEnhanceAndStatusIsolation(Path dbPath)
+      throws Exception {
+    try (var db = new Database(dbPath.toString())) {
+      seedRuntimeSchema(db);
+      exec(db,
+          "INSERT INTO game_character VALUES(11, 100)",
+          "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+              + "item_id,item_row_id,grade,durability,stack_count,equipped,tab,option_choice,enhance_level)"
+              + " VALUES(11,1,0,1001,0,'TestGem',1,'LOW',100,5,0,1,'',0)");
+      var drops = persistDropsAt(db, 11L, "run-iso", "sec1", 501, 10f, 0f, 10f, List.of(
+          new MonsterLootDao.Item("TestGem", 1, 0L, "LEGEND", Map.of(), 9),
+          new MonsterLootDao.Item("TestGem", 2, 0L, "LEGEND", Map.of(), 9),
+          new MonsterLootDao.Item("TestGem", 1, 0L, "LOW", Map.of("atk", 15.0), 0),
+          new MonsterLootDao.Item("TestGem", 1, 0L, "LOW", Map.of(), 0)));
+      var dao = new MonsterLootDao(db, new Random(37));
+      for (var drop : drops) {
+        check(dao.claim(11L, "run-iso", "sec1", drop.serial()).result() == 0,
+            "stack isolation claim failed for drop " + drop.id());
+      }
+      assertSlotState(db, 11L, 0, "LOW", 0, 6, 0);
+      assertSlotState(db, 11L, 1, "LEGEND", 9, 3, 0);
+      assertSlotState(db, 11L, 2, "LOW", 0, 1, 1);
+
+      exec(db,
+          "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+              + "item_id,item_row_id,grade,durability,stack_count,equipped,tab,option_choice,enhance_level)"
+              + " VALUES(11,4,3,2001,0,'TestGem',1,NULL,100,2,0,1,'',0)");
+      var legacyDrop = persistDropsAt(db, 11L, "run-iso-legacy", "sec1", 502, 10f, 0f, 10f, List.of(
+          new MonsterLootDao.Item("TestGem", 3, 0L, "HIGH", Map.of(), 0)));
+      check(dao.claim(11L, "run-iso-legacy", "sec1", legacyDrop.get(0).serial()).result() == 0,
+          "legacy null-grade merge claim failed");
+      check(scalar(db, "SELECT stack_count FROM character_inventory WHERE character_id=11 AND slot_index=3") == 5,
+          "legacy NULL grade row must normalize to template default HIGH and merge");
+      check(scalar(db, "SELECT count(*) FROM character_inventory WHERE character_id=11") == 4,
+          "expected exactly 4 isolated inventory slots");
+      System.out.println("  [OK] Case 10: ground loot isolates grade/enhance/status and merges matching & legacy-null stacks");
+    }
+  }
+
+  private static void assertSlotState(
+      Database db, long charId, int slot, String expectedGrade, int expectedEnhance,
+      int expectedCount, int expectedStatusCount) throws Exception {
+    try (var conn = db.open();
+        var ps = conn.prepareStatement(
+            "SELECT id,grade,enhance_level,stack_count FROM character_inventory"
+                + " WHERE character_id=? AND slot_index=?")) {
+      ps.setLong(1, charId);
+      ps.setInt(2, slot);
+      try (var rs = ps.executeQuery()) {
+        check(rs.next(), "missing inventory row at slot " + slot);
+        long id = rs.getLong(1);
+        check(expectedGrade.equals(rs.getString(2)),
+            "slot " + slot + " grade mismatch: " + rs.getString(2));
+        check(rs.getInt(3) == expectedEnhance,
+            "slot " + slot + " enhance_level mismatch: " + rs.getInt(3));
+        check(rs.getInt(4) == expectedCount,
+            "slot " + slot + " stack_count mismatch: " + rs.getInt(4));
+        check(scalar(db, "SELECT count(*) FROM equipment_instance_status WHERE instance_id=" + id)
+            == expectedStatusCount, "slot " + slot + " status count mismatch");
+      }
+    }
   }
 }
