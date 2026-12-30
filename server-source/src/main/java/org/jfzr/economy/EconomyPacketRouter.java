@@ -92,12 +92,12 @@ public final class EconomyPacketRouter {
         | ArithmeticException
         | RewardInventory.Full invalid) {
       if (clientSession != null && clientSession.characterId() > 0) {
-        sendFailureReply(ctx, clientSession, op, REJECT);
+        sendFailureReply(ctx, clientSession, op, packet, REJECT);
       }
     } catch (SQLException failure) {
       logSqlFailure(op, clientSession != null ? clientSession.characterId() : 0L, failure, failure);
       if (clientSession != null && clientSession.characterId() > 0) {
-        sendFailureReply(ctx, clientSession, op, TRANSIENT_FAILURE);
+        sendFailureReply(ctx, clientSession, op, packet, TRANSIENT_FAILURE);
       }
     } catch (Exception failure) {
       SQLException sqlCause = findSqlCause(failure);
@@ -112,14 +112,14 @@ public final class EconomyPacketRouter {
             failure);
       }
       if (clientSession != null && clientSession.characterId() > 0) {
-        sendFailureReply(ctx, clientSession, op, TRANSIENT_FAILURE);
+        sendFailureReply(ctx, clientSession, op, packet, TRANSIENT_FAILURE);
       }
     }
     return true;
   }
 
   private static void sendFailureReply(
-      GameContext ctx, Session clientSession, int op, String fallbackMessage) {
+      GameContext ctx, Session clientSession, int op, Packet packet, String fallbackMessage) {
     if (op == 0x6F6B) {
       ctx.sendPacket(
           clientSession,
@@ -129,9 +129,39 @@ public final class EconomyPacketRouter {
       ctx.sendPacket(clientSession, Phase8EconomyCodec.reassignOptionResult(1));
     } else if (op == 0xDAFF) {
       ctx.sendPacket(clientSession, Phase8EconomyCodec.reidentifyResult(1, 0, null, 0));
+    } else if (op == 0x2845) {
+      ctx.sendPacket(clientSession, identifyResultPacket(1));
+      ctx.sendPacket(clientSession, new Packet(3695, RoleListBuilder.wstr(fallbackMessage)));
+    } else if (op == REPAIR) {
+      ctx.sendPacket(clientSession, new Packet(0x176E, new PacketWriter().u32(1).toByteArray()));
+      ctx.sendPacket(clientSession, new Packet(3695, RoleListBuilder.wstr(fallbackMessage)));
+    } else if (op == 0xBF00) {
+      ctx.sendPacket(
+          clientSession,
+          new Packet(
+              0xBF00, new PacketWriter().u32(extractRebuyIndex(packet)).u32(1).toByteArray()));
+      ctx.sendPacket(clientSession, new Packet(3695, RoleListBuilder.wstr(fallbackMessage)));
     } else {
       ctx.sendPacket(clientSession, new Packet(3695, RoleListBuilder.wstr(fallbackMessage)));
     }
+  }
+
+  private static Packet identifyResultPacket(int result) {
+    return new Packet(
+        0x9B5E,
+        new PacketWriter()
+            .u32(result)
+            .fieldTag("BlockExpiration")
+            .u16(30425)
+            .u64(0)
+            .toByteArray());
+  }
+
+  private static long extractRebuyIndex(Packet packet) {
+    if (packet == null || packet.bodyLength() < 4) {
+      return 0L;
+    }
+    return new PacketReader(packet.body()).u32();
   }
 
 
@@ -233,22 +263,13 @@ public final class EconomyPacketRouter {
     long tab = packetReader.u32();
     int slot = packetReader.u16(), old = packetReader.u8();
     end(packetReader);
-    if (tab > Integer.MAX_VALUE || old > 1) {
+    if (tab > Integer.MAX_VALUE || old != 0) {
       throw new IllegalArgumentException("Invalid identification request");
     }
 
     CraftingSync.identifyBag(ctx, clientSession, (int) tab, slot);
     if (EconomySession.same(clientSession, owner)) {
-      ctx.sendPacket(
-          clientSession,
-          new Packet(
-              0x9B5E,
-              new PacketWriter()
-                  .u32(0)
-                  .fieldTag("BlockExpiration")
-                  .u16(30425)
-                  .u64(0)
-                  .toByteArray()));
+      ctx.sendPacket(clientSession, identifyResultPacket(0));
     }
   }
 
