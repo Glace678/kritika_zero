@@ -43,6 +43,7 @@ public final class BankService {
   public static final int MAX_CAPACITY = 288; // 6 pages * 48 slots
   public static final int EXPAND_STEP = 48;
   public static final int EXPAND_GOLD_COST = 10000;
+  public static final long MAX_BANK_GOLD = 0xFFFFFFFFL;
 
   public record BankItem(
       long id,
@@ -130,6 +131,9 @@ public final class BankService {
         throw new IllegalArgumentException("Insufficient bank gold");
       }
       long bank = Math.addExact(state.gold(), bankDelta);
+      if (bankDelta > 0 && bank > MAX_BANK_GOLD) {
+        throw new IllegalArgumentException("Bank gold limit exceeded");
+      }
       long wallet = EconomyTransaction.gold(connection, characterId, -bankDelta);
       BankLedgerRows.storeGold(connection, owner, category, bank);
       var balances = new GoldTransfer(wallet, bank);

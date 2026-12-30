@@ -41,15 +41,19 @@ public final class BankWithdrawAndDmlRegression {
   public static void main(String[] args) throws Exception {
     Path work = Files.createTempDirectory("bank-withdraw-dml-regression-");
     Path dbPath = work.resolve("bank-regression.db");
+    Path goldLimitDb = work.resolve("bank-gold-u32-limit.db");
     try {
       verifyWithdrawColumns(dbPath);
       verifyBankSyncSqlErrorReply(work.resolve("bank-sync-error.db"));
       verifyAllTenDmlChecks(work.resolve("bank-dml-10.db"));
-      System.out.println("PASS: BankWithdrawAndDmlRegression (columns + BankSync 0x6E24 + 10 DMLs)");
+      verifyGoldU32Limit(goldLimitDb);
+      System.out.println(
+          "PASS: BankWithdrawAndDmlRegression (columns + BankSync 0x6E24 + 10 DMLs + gold u32 limit)");
     } finally {
       Files.deleteIfExists(dbPath);
       Files.deleteIfExists(work.resolve("bank-sync-error.db"));
       Files.deleteIfExists(work.resolve("bank-dml-10.db"));
+      Files.deleteIfExists(goldLimitDb);
       Files.deleteIfExists(work);
     }
   }
@@ -73,7 +77,7 @@ public final class BankWithdrawAndDmlRegression {
       require(second.bankAfter() == null && second.bagAfter().count() == 3, "second withdraw full");
       long serial2 = assertInventoryRow(db, second.bagAfter().id(), 7, 3, 7, "RARE", 82.5, "optA");
       require(serial2 == serial1 + 1, "item_serial must increment strictly");
-      System.out.printf("PASS [1/3]: withdraw columns verified serial1=%d serial2=%d%n", serial1, serial2);
+      System.out.printf("PASS [1/4]: withdraw columns verified serial1=%d serial2=%d%n", serial1, serial2);
     }
   }
 
@@ -131,7 +135,7 @@ public final class BankWithdrawAndDmlRegression {
       } finally {
         channel.finishAndReleaseAll();
       }
-      System.out.println("PASS [2/3]: BankSync.handle SQLException emits 0x6E24 result=1 and rolls back");
+      System.out.println("PASS [2/4]: BankSync.handle SQLException emits 0x6E24 result=1 and rolls back");
     }
   }
 
@@ -161,7 +165,92 @@ public final class BankWithdrawAndDmlRegression {
           () -> bank.removeItem(CHAR_ID, CAT, 0, 0, 6), "9/10 removeItem DELETE");
       assertTriggerRollback(db, "BEFORE UPDATE OF stack_count ON p8_bank_item",
           () -> bank.removeItem(CHAR_ID, CAT, 0, 0, 2), "10/10 removeItem UPDATE");
-      System.out.println("PASS [3/3]: all 10 single-row DML sites throw SQLException and roll back");
+      System.out.println("PASS [3/4]: all 10 single-row DML sites throw SQLException and roll back");
+    }
+  }
+
+  private static void verifyGoldU32Limit(Path dbPath) throws Exception {
+    System.setProperty("jfzr.db.path", dbPath.toString());
+    System.setProperty("jfzr.frame.mode", "framed");
+    System.setProperty("singleplayer.rebalance.enabled", "true");
+    var config = ServerConfig.load();
+    var db = openIsolatedDb(dbPath);
+    try (var ctx = newGameContext(config, db)) {
+      var bank = new BankService(db);
+      bank.initialize(CHAR_ID, CAT);
+      exec(db, "UPDATE p8_bank_account SET gold=" + (BankService.MAX_BANK_GOLD - 100L)
+          + " WHERE owner_id=" + CHAR_ID + " AND category=" + CAT);
+
+      // 1. 刚好达到 u32 上限的存入应成功，且 OP_SET_GOLD 无截断
+      var exact = bank.putGold(CHAR_ID, CAT, 100L);
+      require(exact.bankGold() == BankService.MAX_BANK_GOLD && exact.walletGold() == 49900L,
+          "exact MAX_BANK_GOLD deposit failed");
+      var syncPacket = new PacketReader(BankSync.setBankGold(CAT, exact.bankGold()).body());
+      require(syncPacket.u32() == CAT && syncPacket.u32() == BankService.MAX_BANK_GOLD,
+          "OP_SET_GOLD must preserve MAX_BANK_GOLD without truncation");
+
+      // 2. 超出上限 1 金币的存入必须抛出 IllegalArgumentException 且钱包与银行余额不变
+      assertPutGoldLimitRejected(bank, db, 49900L, BankService.MAX_BANK_GOLD);
+      assertBankSyncPutGoldRejected(ctx, db, 49900L, BankService.MAX_BANK_GOLD);
+
+      // 3. 历史旧库若已存在超限银行余额，执行取款仍必须正常成功（不锁死资金）
+      long legacyGold = BankService.MAX_BANK_GOLD + 5000L;
+      exec(db, "UPDATE p8_bank_account SET gold=" + legacyGold
+          + " WHERE owner_id=" + CHAR_ID + " AND category=" + CAT);
+      var taken = bank.takeGold(CHAR_ID, CAT, 1000L);
+      require(taken.bankGold() == legacyGold - 1000L && taken.walletGold() == 50900L,
+          "legacy over-limit takeGold must succeed");
+      require(queryGold(db, "SELECT gold FROM game_character WHERE id=" + CHAR_ID) == 50900L
+          && queryGold(db, "SELECT gold FROM p8_bank_account WHERE owner_id=" + CHAR_ID + " AND category=" + CAT)
+              == legacyGold - 1000L,
+          "legacy over-limit takeGold persistence mismatch");
+      System.out.println("PASS [4/4]: bank gold u32 limit enforced on deposit while legacy withdraw succeeds");
+    }
+  }
+
+  private static void assertPutGoldLimitRejected(
+      BankService bank, Database db, long expectedWallet, long expectedBank) throws Exception {
+    boolean rejected = false;
+    try {
+      bank.putGold(CHAR_ID, CAT, 1L);
+    } catch (IllegalArgumentException expected) {
+      rejected = "Bank gold limit exceeded".equals(expected.getMessage());
+    }
+    require(rejected, "putGold exceeding MAX_BANK_GOLD must throw IllegalArgumentException");
+    require(queryGold(db, "SELECT gold FROM game_character WHERE id=" + CHAR_ID) == expectedWallet,
+        "wallet gold must roll back on over-limit deposit");
+    require(queryGold(db, "SELECT gold FROM p8_bank_account WHERE owner_id=" + CHAR_ID + " AND category=" + CAT)
+        == expectedBank, "bank gold must roll back on over-limit deposit");
+  }
+
+  private static void assertBankSyncPutGoldRejected(
+      GameContext ctx, Database db, long expectedWallet, long expectedBank) throws Exception {
+    var channel = new EmbeddedChannel();
+    try {
+      var session = bindSession(ctx, channel);
+      byte[] payload = new PacketWriter().u32(CAT).u32(1L).toByteArray();
+      require(BankSync.handle(ctx, session, checkedPacket(0xA1F5, payload, 2)),
+          "BankSync.handle must handle over-limit OP_PUT_GOLD_C2S");
+      var packets = drainPackets(channel);
+      require(packets.size() == 1 && packets.getFirst().opcode() == 0x36F4,
+          "expected single 0x36F4 error reply on over-limit deposit");
+      require(new PacketReader(packets.getFirst().body()).u32() == 1,
+          "expected 0x36F4 error result code 1");
+      require(queryGold(db, "SELECT gold FROM game_character WHERE id=" + CHAR_ID) == expectedWallet
+          && queryGold(db, "SELECT gold FROM p8_bank_account WHERE owner_id=" + CHAR_ID + " AND category=" + CAT)
+              == expectedBank,
+          "BankSync over-limit deposit must leave wallet and bank balances unchanged");
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  private static long queryGold(Database db, String sql) throws Exception {
+    try (var conn = db.open();
+        var st = conn.createStatement();
+        var rs = st.executeQuery(sql)) {
+      require(rs.next(), "missing gold row for: " + sql);
+      return rs.getLong(1);
     }
   }
 
