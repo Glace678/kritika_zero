@@ -94,6 +94,7 @@ public final class PhaseDEconomyRegression {
       testEscrowEnchantAndPityPreservation(db);
       testFallbackTradeTradabilityAndEscrowDia();
       testFallbackAuthCooldownLockAndDisconnect();
+      testFallbackTradeStateMachineHardening();
       AuctionExpiryAndPriceRegression.wireStackAndUnifiedLimit();
       testTradeDisconnectAutoCancel(db);
       testTradeConcurrentInviteAntiOverwrite(db);
@@ -1145,6 +1146,204 @@ public final class PhaseDEconomyRegression {
             "reconnected player can immediately start a new fallback trade");
         dispatchFallback(db, alice, P12SocialService.OP_TRADE_CANCEL, new byte[0]);
         check(P12SocialService.currentTrade(1) == null, "cleanup fallback trade cancelled");
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(db);
+      }
+    }
+  }
+
+  @SuppressWarnings("unchecked")
+  private static void testFallbackTradeStateMachineHardening() throws Exception {
+    Path dir = Files.createTempDirectory("jfzr-phase-d-fallback-harden-");
+    try (Database db = new Database(dir.resolve("harden.db").toString(), SoloBalance.VANILLA)) {
+      try {
+        initSchema(db);
+        exec(db, "ALTER TABLE game_character ADD COLUMN updated_at TEXT");
+        Session alice = fallbackSession(1, "Alice");
+        Session bob = fallbackSession(2, "Bob");
+        Session carol = fallbackSession(3, "Carol");
+        var dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+        var pendingField = Class.forName("org.jfzr.feature.TradeEscrowBook")
+            .getDeclaredField("PENDING_BY_TARGET");
+        pendingField.setAccessible(true);
+        Map<String, String> pendingByTarget = (Map<String, String>) pendingField.get(null);
+
+        // 1. Self-trade rejected; invite enters PENDING; concurrent invite does not overwrite; disconnect persists ROLLED_BACK.
+        Map<String, Object> selfBeginOut = new HashMap<>();
+        P12SocialService.handleWave3(dao, 1, alice, "TradeSystem",
+            new Packet(P12SocialService.OP_TRADE_BEGIN, RoleListBuilder.wstr("Alice")), selfBeginOut);
+        check(Integer.valueOf(1).equals(selfBeginOut.get("Result")), "回退发起拒绝自交易");
+        check(P12SocialService.currentTrade(1) == null, "自交易拒绝后不建单");
+
+        dispatchFallback(db, alice, P12SocialService.OP_TRADE_BEGIN, RoleListBuilder.wstr("Dave"));
+        String replacedTradeId = P12SocialService.currentTrade(1).tradeId();
+        check("PENDING".equals(P12SocialService.currentTrade(1).status()), "新建回退交易初始状态为 PENDING");
+
+        dispatchFallback(db, alice, P12SocialService.OP_TRADE_BEGIN, RoleListBuilder.wstr("Bob"));
+        String aliceTradeId = P12SocialService.currentTrade(1).tradeId();
+        check("ROLLED_BACK".equals(dao.loadTradeEscrowState(replacedTradeId)),
+            "发起方重发交易时旧单在 p12_trade_escrow 落库 ROLLED_BACK");
+        check("PENDING".equals(P12SocialService.currentTrade(1).status())
+            && aliceTradeId.equals(pendingByTarget.get("Bob")),
+            "Alice 建单为 PENDING 且占用 PENDING_BY_TARGET");
+
+        Map<String, Object> carolBeginOut = new HashMap<>();
+        P12SocialService.handleWave3(dao, 3, carol, "TradeSystem",
+            new Packet(P12SocialService.OP_TRADE_BEGIN, RoleListBuilder.wstr("Bob")), carolBeginOut);
+        check(Integer.valueOf(1).equals(carolBeginOut.get("Result")), "Carol 并发邀请 Bob 被拒绝");
+        check(aliceTradeId.equals(pendingByTarget.get("Bob")) && P12SocialService.currentTrade(3) == null,
+            "Carol 并发邀请未覆盖 Alice 的 PENDING_BY_TARGET");
+
+        P12SocialService.onCharacterDisconnect(db, 1L);
+        check(P12SocialService.currentTrade(1) == null && pendingByTarget.get("Bob") == null,
+            "断线清空内存交易与 PENDING_BY_TARGET");
+        check("ROLLED_BACK".equals(dao.loadTradeEscrowState(aliceTradeId)),
+            "断线清理同步将 p12_trade_escrow 落库为 ROLLED_BACK");
+
+        // 2. No solo trade fabrication; PENDING rejects putGold/confirm; ESCROW ignores ANSWER; strict=false forbids solo confirm.
+        check(dispatchResult(db, carol, P12SocialService.OP_TRADE_PUT_GOLD, u32s(50, 0)) == 1
+            && P12SocialService.currentTrade(3) == null,
+            "无活跃会话直接放币返回 Result=1 且不凭空构造单人交易");
+        check(dispatchResult(db, carol, P12SocialService.OP_TRADE_FIRST_CONFIRM, new byte[0]) == 1
+            && P12SocialService.currentTrade(3) == null,
+            "无活跃会话直接一确返回 Result=1 且不凭空构造单人交易");
+
+        check(dispatchResult(db, alice, P12SocialService.OP_TRADE_BEGIN, RoleListBuilder.wstr("Bob")) == 0,
+            "Alice 再次发起向 Bob 的邀请");
+        String pendingTid = P12SocialService.currentTrade(1).tradeId();
+        check(dispatchResult(db, alice, P12SocialService.OP_TRADE_PUT_GOLD, u32s(10, 0)) == 1
+            && "PENDING".equals(P12SocialService.currentTrade(1).status()),
+            "PENDING 未应答前拒绝放币");
+        check(dispatchResult(db, alice, P12SocialService.OP_TRADE_FIRST_CONFIRM, new byte[0]) == 1
+            && "PENDING".equals(P12SocialService.currentTrade(1).status()),
+            "PENDING 未应答前拒绝一确");
+        dispatchFallback(db, alice, P12SocialService.OP_TRADE_ANSWER, u32s(0));
+        check("PENDING".equals(P12SocialService.currentTrade(1).status()),
+            "无被邀方绑定时发起方自应答不会打开交易");
+
+        // Non-strict mode (strict=false) must reject solo first confirm when partnerId == 0.
+        Class<?> settlementsClass = Class.forName("org.jfzr.feature.TradeSettlements");
+        Method confirmOrCancel = settlementsClass.getDeclaredMethod("handleTradeConfirmOrCancel",
+            P12WaveStateDao.class, String.class, String.class, int.class, int.class, boolean.class, Map.class);
+        confirmOrCancel.setAccessible(true);
+        Map<String, Object> nonStrictSoloFirst = new HashMap<>();
+        confirmOrCancel.invoke(null, dao, "Alice", pendingTid,
+            P12SocialService.OP_TRADE_FIRST_CONFIRM, 1, false, nonStrictSoloFirst);
+        check(Integer.valueOf(1).equals(nonStrictSoloFirst.get("Result"))
+            && "PENDING".equals(P12SocialService.currentTrade(1).status()),
+            "非严格模式 partnerId=0 时拒绝单人一确");
+
+        dispatchFallback(db, bob, P12SocialService.OP_TRADE_ANSWER, u32s(0));
+        check("OPEN".equals(P12SocialService.currentTrade(1).status()), "Bob 应答后状态转为 OPEN");
+        check(dispatchResult(db, alice, P12SocialService.OP_TRADE_PUT_GOLD, u32s(100, 0)) == 0
+            && "ESCROW".equals(P12SocialService.currentTrade(1).status()),
+            "Alice 放币后状态转为 ESCROW");
+        dispatchFallback(db, bob, P12SocialService.OP_TRADE_ANSWER, u32s(0));
+        check("ESCROW".equals(P12SocialService.currentTrade(1).status()),
+            "ESCROW 状态收到 OP_TRADE_ANSWER(0) 不会回退为 OPEN");
+
+        // Non-strict mode (strict=false) must reject same-party second confirm and LOCKED re-begin.
+        System.setProperty(TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP, "0");
+        try {
+          check(dispatchResult(db, alice, P12SocialService.OP_TRADE_FIRST_CONFIRM, new byte[0]) == 0
+              && "LOCKED".equals(P12SocialService.currentTrade(1).status()),
+              "Alice 完成一确进入 LOCKED");
+        } finally {
+          System.clearProperty(TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP);
+        }
+        Map<String, Object> lockedRebeginOut = new HashMap<>();
+        P12SocialService.handleWave3(dao, 1, alice, "TradeSystem",
+            new Packet(P12SocialService.OP_TRADE_BEGIN, RoleListBuilder.wstr("Carol")), lockedRebeginOut);
+        check(Integer.valueOf(1).equals(lockedRebeginOut.get("Result"))
+            && "LOCKED".equals(P12SocialService.currentTrade(1).status()),
+            "LOCKED 状态下重发 OP_TRADE_BEGIN 被拒绝且原会话保持 LOCKED");
+        Map<String, Object> nonStrictSoloSecond = new HashMap<>();
+        confirmOrCancel.invoke(null, dao, "Alice", pendingTid,
+            P12SocialService.OP_TRADE_SECOND_CONFIRM, 1, false, nonStrictSoloSecond);
+        check(Integer.valueOf(1).equals(nonStrictSoloSecond.get("Result"))
+            && "LOCKED".equals(P12SocialService.currentTrade(1).status())
+            && "LOCKED".equals(dao.loadTradeEscrowState(pendingTid)),
+            "非严格模式同一人发二确被拒绝且不写 COMMITTED");
+        dispatchFallback(db, alice, P12SocialService.OP_TRADE_CANCEL, new byte[0]);
+        check(P12SocialService.currentTrade(1) == null, "清理测试会话完成");
+
+        // 3. Cooldown atomicity under concurrent handleTradePutGold and handleFirstConfirm.
+        Class<?> editsClass = Class.forName("org.jfzr.feature.TradeOfferEdits");
+        Method putGoldMethod = editsClass.getDeclaredMethod("handleTradePutGold",
+            P12WaveStateDao.class, int.class, String.class, byte[].class, Map.class);
+        putGoldMethod.setAccessible(true);
+        var pool = Executors.newFixedThreadPool(2);
+        System.setProperty(TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP, "5000");
+        try {
+          for (int round = 0; round < 30; round++) {
+            dispatchFallback(db, alice, P12SocialService.OP_TRADE_BEGIN, RoleListBuilder.wstr("Bob"));
+            dispatchFallback(db, bob, P12SocialService.OP_TRADE_ANSWER, u32s(0));
+            String raceTid = P12SocialService.currentTrade(1).tradeId();
+            long targetGold = 200L + round;
+            byte[] goldBody = u32s((int) targetGold, 0);
+            CountDownLatch ready = new CountDownLatch(2);
+            CountDownLatch go = new CountDownLatch(1);
+            var fPut = pool.submit(() -> {
+              ready.countDown();
+              go.await();
+              putGoldMethod.invoke(null, dao, 1, raceTid, goldBody, new HashMap<>());
+              return null;
+            });
+            var fConfirm = pool.submit(() -> {
+              ready.countDown();
+              go.await();
+              Map<String, Object> out = new HashMap<>();
+              confirmOrCancel.invoke(null, dao, "Alice", raceTid,
+                  P12SocialService.OP_TRADE_FIRST_CONFIRM, 1, true, out);
+              return out;
+            });
+            ready.await();
+            go.countDown();
+            fPut.get();
+            Map<String, Object> confirmOut = fConfirm.get();
+            var cur = P12SocialService.currentTrade(1);
+            if ("LOCKED".equals(cur.status())) {
+              check(cur.gold() == 0L,
+                  "并发锁单仅允许发生在 putGold 改价之前，禁止改价后冷却时间戳未写入间隙锁单");
+            } else {
+              check(Integer.valueOf(1).equals(confirmOut.get("Result")),
+                  "并发改价后一确必须被冷却窗口拒绝");
+            }
+            dispatchFallback(db, alice, P12SocialService.OP_TRADE_CANCEL, new byte[0]);
+          }
+        } finally {
+          System.clearProperty(TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP);
+          pool.shutdownNow();
+        }
+
+        // 4. Bilateral diamond tax echo matches StockTradeSettlement (diaA=200, diaB=40 -> DiaFee=12, DiaToGive=228).
+        long dA0 = scalar(db, "SELECT dia FROM game_character WHERE id=1");
+        long dB0 = scalar(db, "SELECT dia FROM game_character WHERE id=2");
+        dispatchFallback(db, alice, P12SocialService.OP_TRADE_BEGIN, RoleListBuilder.wstr("Bob"));
+        dispatchFallback(db, bob, P12SocialService.OP_TRADE_ANSWER, u32s(0));
+        check(dispatchResult(db, alice, P12SocialService.OP_TRADE_PUT_GOLD, u32s(0, 200)) == 0,
+            "Alice 放入 200 钻石");
+        check(dispatchResult(db, bob, P12SocialService.OP_TRADE_PUT_GOLD, u32s(0, 40)) == 0,
+            "Bob 放入 40 钻石");
+        System.setProperty(TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP, "0");
+        try {
+          check(dispatchResult(db, alice, P12SocialService.OP_TRADE_FIRST_CONFIRM, new byte[0]) == 0,
+              "双边放钻后 Alice 一确成功");
+        } finally {
+          System.clearProperty(TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP);
+        }
+        Map<String, Object> commitReply = dispatchFallback(
+            db, bob, P12SocialService.OP_TRADE_SECOND_CONFIRM, new byte[0]);
+        check(((Number) commitReply.get("Result")).intValue() == 0, "双边放钻二确结算成功");
+        check(((Number) commitReply.get("DiaFee")).intValue() == 12,
+            "双边放钻回显 DiaFee == 12 (200/20 + 40/20)");
+        check(((Number) commitReply.get("DiaToGive")).intValue() == 228,
+            "双边放钻回显 DiaToGive == 228 (240 - 12)");
+        long dA1 = scalar(db, "SELECT dia FROM game_character WHERE id=1");
+        long dB1 = scalar(db, "SELECT dia FROM game_character WHERE id=2");
+        check(dA1 == dA0 - 200L + 38L && dB1 == dB0 - 40L + 190L
+            && (dA0 + dB0) - (dA1 + dB1) == 12L,
+            "回显 DiaFee 与 StockTradeSettlement 数据库实际双边扣税完全一致");
       } finally {
         P12WaveRouter.shutdownBatchEngine(db);
       }
