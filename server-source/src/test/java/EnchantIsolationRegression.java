@@ -4,6 +4,7 @@
  * 【安全修改指南（供人类与轻量 AI 阅读）】变更附魔查询或物品编解码后独立运行本回归与 PhaseDProgressionRegression。
  */
 
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -11,6 +12,7 @@ import java.sql.Statement;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.EquipmentDao;
 import org.jfzr.data.dao.EquipmentSnapshot;
@@ -47,7 +49,8 @@ public final class EnchantIsolationRegression {
     exec(db, "CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT, InventoryTab TEXT, "
         + "MaxStackCount INT, Grade TEXT, EquipInfo_MaxDurability REAL, EquipInfo_EquipPart TEXT, "
         + "ItemLevel TEXT, UsableInfo_UseEffect TEXT, src_file TEXT, "
-        + "EquipInfo_Status_key TEXT, EquipInfo_Status_value TEXT)");
+        + "EquipInfo_Status_key TEXT, EquipInfo_Status_value TEXT, "
+        + "UsableInfo_Params_key TEXT, UsableInfo_Params_value TEXT)");
     exec(db, "CREATE TABLE item_detail(equip_id INT, attack_power REAL)");
     exec(db, "CREATE TABLE equipment_level_status(level INT, status_key TEXT, factor REAL)");
     exec(db, "INSERT INTO equipment_level_status VALUES(40,'AttackPower',1.0)");
@@ -61,13 +64,16 @@ public final class EnchantIsolationRegression {
     exec(db, "INSERT INTO inventory_tab_map VALUES"
         + "('EQUIPMENT_TAB',0,'ROLE'),('CONSUME_TAB',1,'ROLE'),('MATERIAL_TAB',3,'ROLE')");
     exec(db, "INSERT INTO ItemInfo(row_id,Id,InventoryTab,MaxStackCount,Grade,"
-        + "EquipInfo_MaxDurability,EquipInfo_EquipPart,ItemLevel,UsableInfo_UseEffect) VALUES"
-        + "(1,'Sword_A','EQUIPMENT_TAB',1,'RARE',100.0,'MAIN_WEAPON','40',''),"
-        + "(2,'Enchant_Attack_Rare','CONSUME_TAB',10,'RARE',0.0,'','40','ENCHANT'),"
-        + "(3,'Enchant_Crit_High','CONSUME_TAB',10,'HIGH',0.0,'','40','ENCHANT'),"
-        + "(4,'Earring_Test','EQUIPMENT_TAB',1,'RARE',100.0,'EARRING','40',''),"
-        + "(5,'Necklace_Test','EQUIPMENT_TAB',1,'RARE',100.0,'NECKLACE','40',''),"
-        + "(6,'Quest_Relic','QUEST_TAB',1,'RARE',100.0,'MAIN_WEAPON','40','')");
+        + "EquipInfo_MaxDurability,EquipInfo_EquipPart,ItemLevel,UsableInfo_UseEffect,"
+        + "EquipInfo_Status_key,EquipInfo_Status_value,UsableInfo_Params_key,UsableInfo_Params_value) VALUES"
+        + "(1,'Sword_A','EQUIPMENT_TAB',1,'RARE',100.0,'MAIN_WEAPON','40','',NULL,NULL,NULL,NULL),"
+        + "(2,'Enchant_Attack_Rare','CONSUME_TAB',10,'RARE',0.0,'','40','ENCHANT',"
+        + "'AttackPower','120.0','TargetEquipPart|IncreaseType','MAIN_WEAPON,EAR,NECK|ADD'),"
+        + "(3,'Enchant_Crit_High','CONSUME_TAB',10,'HIGH',0.0,'','40','ENCHANT',"
+        + "'CriticalRating','45.0','TargetEquipPart|IncreaseType','MAIN_WEAPON|ADD'),"
+        + "(4,'Earring_Test','EQUIPMENT_TAB',1,'RARE',100.0,'EARRING','40','',NULL,NULL,NULL,NULL),"
+        + "(5,'Necklace_Test','EQUIPMENT_TAB',1,'RARE',100.0,'NECKLACE','40','',NULL,NULL,NULL,NULL),"
+        + "(6,'Quest_Relic','QUEST_TAB',1,'RARE',100.0,'MAIN_WEAPON','40','',NULL,NULL,NULL,NULL)");
     // Char A (id=1): inv 100 has serial=50,hi=0; inv 101 has serial=50,hi=1 (equipped).
     // Char B (id=2): inv 50 has serial=999,hi=0 (id collides numerically with Char A's serial=50!).
     exec(db, "INSERT INTO character_inventory("
@@ -89,8 +95,23 @@ public final class EnchantIsolationRegression {
 
   private static void testCrossCharAndHighSerialIsolation(Database db, EnchantService svc)
       throws Exception {
-    svc.applyEnchant(1L, 100L, 200L, 0, new Random(11));
-    svc.applyEnchant(1L, 101L, 201L, 0, new Random(22));
+    var r100 = svc.applyEnchant(1L, 100L, 200L, 0, new Random(11));
+    var r101 = svc.applyEnchant(1L, 101L, 201L, 0, new Random(22));
+    check(!r100.targetEquipped() && r101.targetEquipped(),
+        "ApplyResult.targetEquipped must reflect backpack(false) vs equipped(true)");
+    check("AttackPower".equals(r100.entry().statKey())
+        && "ADD".equals(r100.entry().increaseType())
+        && r100.entry().statValue() == 120.0f,
+        "SDB exact stat must be persisted for Enchant_Attack_Rare");
+    check("CriticalRating".equals(r101.entry().statKey())
+        && "ADD".equals(r101.entry().increaseType())
+        && r101.entry().statValue() == 45.0f,
+        "SDB exact stat must be persisted for Enchant_Crit_High");
+    var batch = svc.queryEnchantsByInstanceIds(1L, List.of(100L, 101L, 9999L));
+    check(batch.size() == 2 && batch.get(100L).size() == 1 && batch.get(101L).size() == 1,
+        "queryEnchantsByInstanceIds must return grouped entries for owner");
+    check(svc.queryEnchantsByInstanceIds(2L, List.of(100L, 101L)).isEmpty(),
+        "queryEnchantsByInstanceIds must enforce character isolation");
 
     // Char B's unenchanted backpack item (id=50, serial=999) must NOT receive Char A's enchant.
     FeatureDb.InvRow charBItem = new FeatureDb.InvRow(50L, 0, 0, 1L, "Sword_A", 1, false, null);
@@ -213,6 +234,97 @@ public final class EnchantIsolationRegression {
     System.out.println("PASS EARRING/NECKLACE + expiry/tab validation + market bind isolation");
   }
 
+  private static void testSdbPartValidationStatsAndReadOnlyAggregation(
+      Path dir, Database db, EnchantService svc) throws Exception {
+    exec(db, "CREATE TABLE EnchantInfo(row_id INTEGER PRIMARY KEY, Id TEXT, AvailableEquipPartInfos TEXT)");
+    exec(db, "CREATE TABLE IncreaseStatus(row_id INTEGER PRIMARY KEY, _parent_table TEXT, "
+        + "_parent_row_id TEXT, _ordinal TEXT, Id TEXT, IncreaseType TEXT, Value TEXT)");
+    exec(db, "INSERT INTO EnchantInfo VALUES(10,'Elemental_SoulFire','MAIN_WEAPON')");
+    exec(db, "INSERT INTO IncreaseStatus VALUES(1,'EnchantInfo','10','0','WeaponElemental_Fire','ADD','1')");
+    exec(db, "INSERT INTO ItemInfo(row_id,Id,InventoryTab,MaxStackCount,Grade,"
+        + "EquipInfo_MaxDurability,EquipInfo_EquipPart,ItemLevel,UsableInfo_UseEffect,"
+        + "EquipInfo_Status_key,EquipInfo_Status_value,UsableInfo_Params_key,UsableInfo_Params_value) VALUES"
+        + "(20,'Boots_Test','EQUIPMENT_TAB',1,'RARE',100.0,'FOOT','40','',NULL,NULL,NULL,NULL),"
+        + "(21,'Orb_WeaponFire','CONSUME_TAB',10,'RARE',0.0,'','40','ENCHANT',NULL,NULL,'EnchantId','Elemental_SoulFire'),"
+        + "(22,'Orb_MissingSdb','CONSUME_TAB',10,'RARE',0.0,'','40','ENCHANT',NULL,NULL,NULL,NULL),"
+        + "(23,'Orb_BootSpeedRate','CONSUME_TAB',10,'RARE',0.0,'','40','ENCHANT',NULL,NULL,"
+        + "'TargetEquipPart|StatKey|IncreaseType|ValueRange|RelativeRate','FOOT|MoveSpeed|RATE|(0.02, 0.05)|0.25'),"
+        + "(24,'Orb_XmlTailFire','CONSUME_TAB',10,'RARE',0.0,'','40','ENCHANT',NULL,NULL,'EnchantId','XmlTail_Fire')");
+    exec(db, "INSERT INTO character_inventory("
+        + "id,character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,"
+        + "grade,durability,stack_count,equipped,tab,enhance_level,expire_time) VALUES"
+        + "(400,1,10,10,8001,0,'Boots_Test',20,'RARE',100.0,1,0,0,0,NULL),"
+        + "(401,1,11,11,8002,0,'Orb_WeaponFire',21,'RARE',0.0,3,0,1,0,NULL),"
+        + "(402,1,12,12,8003,0,'Orb_MissingSdb',22,'RARE',0.0,2,0,1,0,NULL),"
+        + "(403,1,13,13,8004,0,'Orb_BootSpeedRate',23,'RARE',0.0,2,0,1,0,NULL),"
+        + "(404,1,14,14,8005,0,'Orb_XmlTailFire',24,'RARE',0.0,2,0,1,0,NULL)");
+
+    // Weapon-only fire orb must be strictly rejected on FOOT without consuming scroll.
+    assertApplyRejected(db, svc, 1L, 400L, 401L,
+        "weapon-only fire enchant orb must be rejected on FOOT without consuming");
+    check(svc.queryEnchants(1L, 400L).isEmpty(), "rejected FOOT target must have 0 enchants");
+
+    // Missing SDB definition scroll must be strictly rejected (no AttackPower fallback).
+    assertApplyRejected(db, svc, 1L, 100L, 402L,
+        "scroll missing SDB enchant definition must be rejected without AttackPower fallback");
+
+    // Weapon-only fire orb succeeds on MAIN_WEAPON with exact SDB fields.
+    var fireRes = svc.applyEnchant(1L, 100L, 401L, 1, new Random(77));
+    check("Elemental_SoulFire".equals(fireRes.entry().enchantId())
+        && "WeaponElemental_Fire".equals(fireRes.entry().statKey())
+        && "ADD".equals(fireRes.entry().increaseType())
+        && fireRes.entry().statValue() == 1.0f
+        && fireRes.entry().relativeRate() == 0.0f,
+        "weapon fire orb must persist exact SDB WeaponElemental_Fire/ADD/1.0");
+
+    // RATE + (min, max) range + RelativeRate on FOOT.
+    var bootRes = svc.applyEnchant(1L, 400L, 403L, 0, new Random(88));
+    check("MoveSpeed".equals(bootRes.entry().statKey())
+        && "RATE".equals(bootRes.entry().increaseType())
+        && bootRes.entry().statValue() >= 0.02f && bootRes.entry().statValue() <= 0.05f
+        && bootRes.entry().relativeRate() == 0.25f,
+        "FOOT speed orb must persist RATE, range value, and RelativeRate");
+
+    // SDB XML EnchantInfoList.xml + trailing fragment after </allm>.
+    Path xmlRoot = dir.resolve("res");
+    Path itemDir = xmlRoot.resolve("Common/Database/Item");
+    Files.createDirectories(itemDir);
+    Files.writeString(xmlRoot.resolve("Common/Database/EnchantInfoList.xml"),
+        "<allm><EnchantInfoList><item type=\"resource\" value=\"/Database/Item/EnchantInfo.xml\"/></EnchantInfoList></allm>",
+        StandardCharsets.UTF_8);
+    Files.writeString(itemDir.resolve("EnchantInfo.xml"),
+        "<allm><EnchantInfo><item type=\"Apple::Sdb::EnchantInfo\"><Id value=\"XmlHead_Test\"/>"
+            + "<Statuses><item type=\"Apple::IncreaseStatus\"><Id value=\"AttackPower\"/><IncreaseType value=\"ADD\"/><Value value=\"50\"/></item></Statuses>"
+            + "<AvailableEquipPartInfos><item type=\"array\"><item type=\"wstring\" value=\"MAIN_WEAPON\"/></item></AvailableEquipPartInfos>"
+            + "</item></EnchantInfo></allm>"
+            + "<item type=\"Apple::Sdb::EnchantInfo\"><Id value=\"XmlTail_Fire\"/>"
+            + "<Statuses><item type=\"Apple::IncreaseStatus\"><Id value=\"ElementalEnchantFire\"/><IncreaseType value=\"ADD\"/><Value value=\"18\"/></item></Statuses>"
+            + "<AvailableEquipPartInfos><item type=\"array\"><item type=\"wstring\" value=\"MAIN_WEAPON\"/></item></AvailableEquipPartInfos>"
+            + "</item>",
+        StandardCharsets.UTF_8);
+    EnchantService xmlSvc = new EnchantService(db, xmlRoot);
+    assertApplyRejected(db, xmlSvc, 1L, 400L, 404L,
+        "XML weapon-only fire orb must be rejected on FOOT");
+    var xmlRes = xmlSvc.applyEnchant(1L, 100L, 404L, 2, new Random(99));
+    check("XmlTail_Fire".equals(xmlRes.entry().enchantId())
+        && "ElementalEnchantFire".equals(xmlRes.entry().statKey())
+        && "ADD".equals(xmlRes.entry().increaseType())
+        && xmlRes.entry().statValue() == 18.0f,
+        "XML trailing-fragment EnchantInfo must resolve exact SDB stat");
+
+    // Read-only connection on empty DB without character_item_enchants must not write DDL.
+    Path roDbPath = dir.resolve("ro-empty.db");
+    try (Database initRo = new Database(roDbPath.toString())) {
+      exec(initRo, "CREATE TABLE dummy(id INT)");
+    }
+    try (Database roDb = Database.readOnlySnapshot(roDbPath, SoloBalance.VANILLA);
+        Connection roConn = roDb.open()) {
+      check(EnchantService.loadEnchantsByInstanceIds(roConn, 1L, List.of(100L)).isEmpty(),
+          "read-only loadEnchantsByInstanceIds must return empty without DDL");
+    }
+    System.out.println("PASS SDB stats + weapon-vs-FOOT rejection + XML fallback + read-only aggregation");
+  }
+
   public static void main(String[] args) throws Exception {
     Path dir = Files.createTempDirectory("enchant-isolation-reg-");
     Path dbPath = dir.resolve("test.db");
@@ -223,11 +335,18 @@ public final class EnchantIsolationRegression {
       EnchantService svc = new EnchantService(db);
       testCrossCharAndHighSerialIsolation(db, svc);
       testAccessoriesExpiryTabsAndMarketBind(db, svc);
+      testSdbPartValidationStatsAndReadOnlyAggregation(dir, db, svc);
       System.out.println("ALL ENCHANT ISOLATION REGRESSION CHECKS PASSED");
     } finally {
       EnchantService.clearDefaultDatabase();
-      Files.deleteIfExists(dbPath);
-      Files.deleteIfExists(dir);
+      try (var walk = Files.walk(dir)) {
+        walk.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
+          try {
+            Files.deleteIfExists(p);
+          } catch (Exception ignored) {
+          }
+        });
+      }
     }
   }
 }
