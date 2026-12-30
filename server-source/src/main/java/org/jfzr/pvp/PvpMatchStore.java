@@ -592,15 +592,22 @@ final class PvpMatchStore {
   private record Seat(int owner, int team, int slot, int listType) {}
 
   private record JoinRoomRow(
-      String state, int maxPlayers, String password, boolean isSecret, int closedMask) {}
+      String state, int maxPlayers, String password, boolean isSecret, int closedMask,
+      String mode, boolean isRanked) {}
 
   static boolean joinRoom(Connection conn, int room, int owner, String name, int team) throws SQLException {
-    return joinRoomDetailed(conn, room, owner, name, "", false, team).joined();
+    return joinRoomInternal(conn, room, owner, name, "", false, team, true).joined();
   }
 
   static JoinOutcome joinRoomDetailed(
       Connection conn, int room, int owner, String name, String password,
       boolean watch, int preferredTeam) throws SQLException {
+    return joinRoomInternal(conn, room, owner, name, password, watch, preferredTeam, false);
+  }
+
+  private static JoinOutcome joinRoomInternal(
+      Connection conn, int room, int owner, String name, String password,
+      boolean watch, int preferredTeam, boolean allowSystemRoom) throws SQLException {
     JoinRoomRow row = loadJoinRoomRow(conn, room);
     if (row == null || "SETTLED".equals(row.state())) {
       return new JoinOutcome(false, "FAIL", false);
@@ -610,6 +617,9 @@ final class PvpMatchStore {
       if (seat.owner() == owner) {
         return new JoinOutcome(true, "OK", "PLAYING".equals(row.state()) && seat.listType() == 1);
       }
+    }
+    if (!allowSystemRoom && isSystemManagedRoom(row)) {
+      return new JoinOutcome(false, "FAIL", false);
     }
     boolean playing = "PLAYING".equals(row.state());
     if (playing && !watch) {
@@ -638,8 +648,18 @@ final class PvpMatchStore {
     return new JoinOutcome(true, "OK", false);
   }
 
+  private static boolean isSystemManagedRoom(JoinRoomRow row) {
+    if (row.isRanked()) {
+      return true;
+    }
+    String mode = row.mode();
+    return PvpMatchService.MODE_TOURN_PRELIM.equals(mode)
+        || PvpMatchService.MODE_TOURN_FINALS.equals(mode)
+        || "GUILD_SIEGE".equals(mode);
+  }
+
   private static JoinRoomRow loadJoinRoomRow(Connection conn, int room) throws SQLException {
-    String sql = "SELECT state, max_players, password, is_secret, closed_slots_mask "
+    String sql = "SELECT state, max_players, password, is_secret, closed_slots_mask, mode, is_ranked "
         + "FROM pvp_room WHERE room_serial=?";
     try (PreparedStatement query = conn.prepareStatement(sql)) {
       query.setInt(1, room);
@@ -648,7 +668,7 @@ final class PvpMatchStore {
           return null;
         }
         return new JoinRoomRow(row.getString(1), row.getInt(2), row.getString(3),
-            row.getInt(4) != 0, row.getInt(5));
+            row.getInt(4) != 0, row.getInt(5), row.getString(6), row.getInt(7) != 0);
       }
     }
   }
@@ -814,7 +834,7 @@ final class PvpMatchStore {
         + "FROM pvp_room_member m "
         + "LEFT JOIN pvp_room_countdown c ON c.room_serial=m.room_serial "
         + "AND c.round_number=? AND c.character_id=m.character_id "
-        + "WHERE m.room_serial=?";
+        + "WHERE m.room_serial=? AND m.list_type=0";
     int activeCount = 0;
     int doneCount = 0;
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
@@ -863,12 +883,23 @@ final class PvpMatchStore {
   static int countRemainingTeamsExcluding(
       Connection conn, int roomSerial, int excludeCharacterId) throws SQLException {
     String sql = "SELECT COUNT(DISTINCT team) FROM pvp_room_member "
-        + "WHERE room_serial=? AND character_id<>?";
+        + "WHERE room_serial=? AND character_id<>? AND list_type=0";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, roomSerial);
       ps.setInt(2, excludeCharacterId);
       try (ResultSet rs = ps.executeQuery()) {
         return rs.next() ? rs.getInt(1) : 0;
+      }
+    }
+  }
+
+  static int findMemberListType(Connection conn, int roomSerial, int characterId) throws SQLException {
+    String sql = "SELECT list_type FROM pvp_room_member WHERE room_serial=? AND character_id=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, roomSerial);
+      ps.setInt(2, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : -1;
       }
     }
   }

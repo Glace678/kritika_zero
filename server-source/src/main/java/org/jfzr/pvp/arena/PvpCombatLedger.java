@@ -278,7 +278,7 @@ public final class PvpCombatLedger {
 
   private static int findOpponent(Connection conn, int roomSerial, int myTeam) throws SQLException {
     String sql = "SELECT character_id FROM pvp_room_member WHERE room_serial=? AND team<>? "
-        + "ORDER BY character_id ASC LIMIT 1";
+        + "AND list_type=0 ORDER BY character_id ASC LIMIT 1";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, roomSerial);
       ps.setInt(2, myTeam);

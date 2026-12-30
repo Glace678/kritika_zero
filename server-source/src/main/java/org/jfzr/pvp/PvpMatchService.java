@@ -895,6 +895,10 @@ public final class PvpMatchService {
     if (room == null) {
       return;
     }
+    if (PvpMatchStore.findMemberListType(conn, roomSerial, characterId) == 1) {
+      PvpMatchStore.removeRoomMember(conn, roomSerial, characterId);
+      return;
+    }
     long now = System.currentTimeMillis();
     if ("PLAYING".equals(room.state())) {
       int remainingTeams = PvpMatchStore.countRemainingTeamsExcluding(conn, roomSerial, characterId);
