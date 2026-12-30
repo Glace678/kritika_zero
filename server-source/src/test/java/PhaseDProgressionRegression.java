@@ -129,6 +129,7 @@ public final class PhaseDProgressionRegression {
     }
     check("Enchant_Attack_Rare".equals(EnchantService.loadMarketEnchantIds(-77L).get(0)),
         "market enchant live lookup");
+    exec(db, "UPDATE character_item_enchants SET market_product_id=0 WHERE inventory_id=10");
     var replaced = svc.replaceEnchant(1, 10, 12, 0, new Random(9));
     check("Enchant_Attack_Rare".equals(replaced.replacedEnchantId()) && replaced.remainingScrolls() == 0,
         "replace enchant");
@@ -1270,6 +1271,8 @@ public final class PhaseDProgressionRegression {
           + "item_id,item_row_id,grade,durability,stack_count,equipped,tab,option_choice,expire_time) VALUES"
           + "(10,1,0,0,6101,1,'Sword_Reforge',1,'RARE',100.0,1,0,0,'p3:SDB-identify',NULL),"
           + "(11,1,1,1,6102,1,'Sword_Unid',3,'RARE',100.0,1,0,0,NULL,NULL),"
+          + "(12,1,2,2,6103,1,'Sword_Unid',3,'RARE',50.0,1,0,0,NULL,'2020-01-01 00:00:00'),"
+          + "(13,1,3,3,6104,1,'Sword_Reforge',1,'RARE',50.0,1,0,0,'p3:SDB-identify','2099-01-01 00:00:00'),"
           + "(20,1,0,0,7101,1,'Catalyst_Reforge',2,'RARE',0.0,2,0,1,NULL,'2020-01-01 00:00:00'),"
           + "(21,1,1,1,7102,1,'Catalyst_Reforge',2,'RARE',0.0,2,0,1,NULL,'2099-01-01 00:00:00'),"
           + "(30,1,0,0,7103,1,'Material_Ore',4,'LOW',0.0,3,0,3,NULL,'2020-01-01 00:00:00')");
@@ -1301,6 +1304,36 @@ public final class PhaseDProgressionRegression {
       check(queryLong(db, "SELECT count(*) FROM character_inventory WHERE id=31") == 0
           && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=30") == 3,
           "unexpired identify material must be consumed while expired stack stays untouched");
+      long goldBeforeRepair = queryLong(db, "SELECT gold FROM game_character WHERE id=1");
+      expectIllegalArg(() -> {
+        try { service.repair(1L, 12L); }
+        catch (IllegalArgumentException ex) { throw ex; }
+        catch (Exception ex) { throw new AssertionError(ex); }
+      }, "expired damaged equipment must be rejected by repair");
+      check(queryLong(db, "SELECT gold FROM game_character WHERE id=1") == goldBeforeRepair
+          && queryLong(db, "SELECT CAST(durability AS INTEGER) FROM character_inventory WHERE id=12") == 50,
+          "rejected expired repair must preserve gold and durability");
+      var mixedRepair = service.repairAll(1L);
+      check(mixedRepair.repaired().size() == 1 && mixedRepair.repaired().get(0).id() == 13L
+          && queryLong(db, "SELECT CAST(durability AS INTEGER) FROM character_inventory WHERE id=13") == 100
+          && queryLong(db, "SELECT CAST(durability AS INTEGER) FROM character_inventory WHERE id=12") == 50,
+          "repairAll must repair unexpired damaged gear and skip expired gear");
+      long goldAfterMixed = queryLong(db, "SELECT gold FROM game_character WHERE id=1");
+      var onlyExpiredRepair = service.repairAll(1L);
+      check(onlyExpiredRepair.repaired().isEmpty() && onlyExpiredRepair.fee() == 0
+          && queryLong(db, "SELECT gold FROM game_character WHERE id=1") == goldAfterMixed
+          && queryLong(db, "SELECT CAST(durability AS INTEGER) FROM character_inventory WHERE id=12") == 50,
+          "repairAll with only expired damaged gear must charge 0 gold and leave durability unchanged");
+      exec(db, "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+          + "item_id,item_row_id,grade,durability,stack_count,equipped,tab,option_choice,expire_time) VALUES"
+          + "(32,1,2,2,7105,1,'Material_Ore',4,'LOW',0.0,1,0,3,NULL,'2099-01-01 00:00:00')");
+      expectIllegalArg(() -> {
+        try { service.identifyBag(1L, 0, 2, 105L); }
+        catch (IllegalArgumentException ex) { throw ex; }
+        catch (Exception ex) { throw new AssertionError(ex); }
+      }, "expired equipment must be rejected by identifyBag");
+      check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=32") == 1,
+          "expired identifyBag rejection must preserve valid identify material");
     } finally {
       Files.deleteIfExists(dbPath);
     }

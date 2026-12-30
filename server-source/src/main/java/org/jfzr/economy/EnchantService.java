@@ -21,6 +21,7 @@ import java.util.concurrent.ThreadLocalRandom;
 import java.util.random.RandomGenerator;
 import org.jfzr.data.Database;
 import org.jfzr.feature.WriteTxn;
+import org.jfzr.util.InventoryTabIndex;
 
 /** Persistent enchant service backed by SQLite character_item_enchants. */
 public final class EnchantService {
@@ -184,7 +185,8 @@ public final class EnchantService {
         throw new IllegalArgumentException("Enchant target and scroll cannot be the same item");
       }
       ApplyResult applied =
-          commitEnchant(conn, characterId, target.inventoryId(), scrollId, enchantSlot, false, rng);
+          commitEnchant(
+              conn, characterId, target.inventoryId(), scrollId, enchantSlot, false, rng, resourceRoot);
       tx.commit();
       return new SlotApplyResult(applied, target.inventoryId(), target.wornSlot(), scrollTab, scrollSlot);
     }
@@ -276,6 +278,7 @@ public final class EnchantService {
     }
     try (Connection conn = db.open(); var tx = new WriteTxn(conn)) {
       ensureSchema(conn);
+      EnchantWireQueries.readOwnedItem(conn, characterId, targetInventoryId);
       boolean removed = deleteOwnedEnchant(conn, characterId, targetInventoryId, slotIndex);
       tx.commit();
       return removed;
@@ -435,7 +438,8 @@ public final class EnchantService {
             + "scroll_item_id=excluded.scroll_item_id,grade=excluded.grade,"
             + "stat_key=excluded.stat_key,increase_type=excluded.increase_type,"
             + "stat_value=excluded.stat_value,relative_rate=excluded.relative_rate,"
-            + "applied_at=excluded.applied_at";
+            + "applied_at=excluded.applied_at"
+            + " WHERE character_item_enchants.market_product_id=0";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, characterId);
       ps.setLong(2, entry.inventoryId());
@@ -456,7 +460,9 @@ public final class EnchantService {
 
   private static boolean deleteOwnedEnchant(Connection conn, long characterId, long inventoryId, int slotIndex)
       throws SQLException {
-    String sql = "DELETE FROM character_item_enchants WHERE character_id=? AND inventory_id=? AND slot_index=?";
+    String sql =
+        "DELETE FROM character_item_enchants "
+            + "WHERE character_id=? AND inventory_id=? AND slot_index=? AND market_product_id=0";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, characterId);
       ps.setLong(2, inventoryId);
