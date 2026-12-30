@@ -831,7 +831,9 @@ public final class P12AllWavesRegression {
             replyPacket.opcode() == routeSchema.s2cOpcode(),
             "S2C opcode matches schema for " + routeSchema.c2sMessage());
         Map<String, Object> decoded =
-            P12BinaryWireCodec.decodeReply(routeSchema, replyPacket.body());
+            org.jfzr.pvp.PvpMatchService.supports(routeSchema.c2sOpcode())
+                ? org.jfzr.pvp.PvpMatchService.decodeRoomReply(routeSchema, replyPacket.body())
+                : P12BinaryWireCodec.decodeReply(routeSchema, replyPacket.body());
         check(decoded != null, "round-trip decode succeeded for " + routeSchema.s2cMessage());
       } else {
         statefulCount++;
@@ -1492,8 +1494,11 @@ public final class P12AllWavesRegression {
       Database database, Session clientSession, int c2sOp, byte[] body, String expectedResult) {
     List<Packet> sink = new ArrayList<>();
     P12WaveRouter.dispatch(database, clientSession, new Packet(c2sOp, body), sink::add);
+    P12BinaryWireCodec.RouteSchema route = P12BinaryWireCodec.route(c2sOp);
     Map<String, Object> decoded =
-        P12BinaryWireCodec.decodeReply(P12BinaryWireCodec.route(c2sOp), sink.get(0).body());
+        org.jfzr.pvp.PvpMatchService.supports(c2sOp)
+            ? org.jfzr.pvp.PvpMatchService.decodeRoomReply(route, sink.get(0).body())
+            : P12BinaryWireCodec.decodeReply(route, sink.get(0).body());
     check(expectedResult.equals(decoded.get("Result")), "enum Result=" + expectedResult + " op=" + c2sOp);
   }
 
@@ -1505,7 +1510,7 @@ public final class P12AllWavesRegression {
         new Packet(P12SocialService.OP_PVP_CREATE_ROOM, RoleListBuilder.wstr("RealArena")),
         sink::add);
     Map<String, Object> created =
-        P12BinaryWireCodec.decodeReply(
+        org.jfzr.pvp.PvpMatchService.decodeRoomReply(
             P12BinaryWireCodec.route(P12SocialService.OP_PVP_CREATE_ROOM), sink.get(0).body());
     check("SUCCESS".equals(created.get("Result")), "PvP room created");
     check("RealArena".equals(created.get("RoomName")), "PvP room name wstr decoded");
