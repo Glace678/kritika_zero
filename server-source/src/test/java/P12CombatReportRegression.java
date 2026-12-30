@@ -4,14 +4,20 @@ import java.lang.reflect.Method;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeMap;
 import org.jfzr.admin.AdminSupport;
+import org.jfzr.combat.BuffTickScheduler;
+import org.jfzr.combat.DamageFormulaEngine;
 import org.jfzr.combat.EncounterGeometry;
+import org.jfzr.combat.FormulaTables;
 import org.jfzr.combat.HitFeedbackValidator;
+import org.jfzr.combat.NpcCombatStatsResolver;
 import org.jfzr.combat.SkillCast;
 import org.jfzr.combat.ToughnessEngine;
 import org.jfzr.combat.ai.MonsterAiBrain;
@@ -29,13 +35,25 @@ import org.jfzr.fairplay.telemetry.ObservationStream;
 import org.jfzr.fairplay.telemetry.ReviewFamily;
 import org.jfzr.fairplay.telemetry.SequentialMonitor;
 import org.jfzr.fairplay.telemetry.SplitCalibration;
+import org.jfzr.feature.CombatReportValues;
 import org.jfzr.feature.P12CombatReports;
 import org.jfzr.gateway.UnifiedOpcodeDispatcher;
 import org.jfzr.handler.CombatActionRouter;
 import org.jfzr.handler.GameHandler;
 import org.jfzr.physics.Vec;
+import org.jfzr.protocol.EquipmentCodec;
+import org.jfzr.protocol.GroundLootCodec;
+import org.jfzr.protocol.ItemHash;
+import org.jfzr.protocol.P12BinaryWireCodec;
+import org.jfzr.protocol.P12ConditionalS2cCodec;
+import org.jfzr.protocol.P12ItemWireHelper;
+import org.jfzr.protocol.P12ConditionalS2cCodec;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketReader;
+import org.jfzr.protocol.PacketWriter;
+import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.protocol.StageCombatState;
+import org.jfzr.protocol.StageSettlementCodec;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
 import org.jfzr.fairplay.MovementConsistencyValidator;
@@ -220,7 +238,7 @@ public final class P12CombatReportRegression {
       // OP_REBIRTH_POS warp resets baseline -> no false positive on subsequent valid sync
       P12CombatReports.authorizeRebirth(session);
       P12CombatReports.handle(
-          db, session, new Packet(P12CombatReports.OP_REBIRTH_POS, rebirthPoseBody(500f, 0f, 500f)),
+          db, session, new Packet(P12CombatReports.OP_REBIRTH_POS, rebirthPoseBody(700, 500f, 0f, 500f)),
           null, null);
       check(session.scenePosition()[0] == 500f, "rebirth warp updated scenePosition");
       P12CombatReports.handle(
@@ -1149,6 +1167,21 @@ public final class P12CombatReportRegression {
     verifyTelemetryBudgetAndEconomyProtocolHooks();
     verifyMotionOnlyTelemetryLifecycleAndArchive();
     verifyProjectileHitDropAudit();
+    verifyHitRateLimitEvictionAndRangeFailClosed();
+    verifyDeathRebirthOwnershipAndRadiusHardening();
+    verifySectorRenewAndCrossPlayerBuffFloorIsolation();
+    verifyDeadlyGaugeAndCombatReportValuesHardening();
+    verifyNativeFloorWireDecodingAndValidation();
+    verifyLethalBreakEmitsToughnessBeforeRemove();
+    verifyTransientBreakThenRecoveryPreservesOrder();
+    verifyCombatFeedbackSyncScheduleIsolatesRuntimeException();
+    verifyStageWaveRepliesResetAndDeterministicOrder();
+    verifyAll29UplinkOpcodesCoverage();
+    verifyCatalogWireFormatContracts();
+    verifyS2cPresentationEncoders();
+    verifyCombatReportValuesBoundaries();
+    verifyAuthoritativeCriticalAndLiveNpcBackAttack();
+    verifyCombatFeedbackCritPoseAirborneCombo();
 
     System.out.println("{\"assertions\":" + checks + "}");
   }
@@ -1324,7 +1357,7 @@ public final class P12CombatReportRegression {
     try (Database db = new Database(dbPath.toString())) {
       // INV-2: Alive actor sending forged OP_REBIRTH_POS is rejected even with enforceReports=false
       P12CombatReports.handle(
-          db, session, new Packet(P12CombatReports.OP_REBIRTH_POS, rebirthPoseBody(9000f, 0f, 9000f)),
+          db, session, new Packet(P12CombatReports.OP_REBIRTH_POS, rebirthPoseBody(900, 9000f, 0f, 9000f)),
           null, null);
       check(session.scenePosition()[0] == 10f, "INV-2 alive forged rebirth leaves x unchanged");
       check(
@@ -1334,13 +1367,13 @@ public final class P12CombatReportRegression {
       // Server-authorized rebirth with out-of-bounds or NaN coords is rejected
       P12CombatReports.authorizeRebirth(session);
       P12CombatReports.handle(
-          db, session, new Packet(P12CombatReports.OP_REBIRTH_POS, rebirthPoseBody(Float.NaN, 0f, 0f)),
+          db, session, new Packet(P12CombatReports.OP_REBIRTH_POS, rebirthPoseBody(900, Float.NaN, 0f, 0f)),
           null, null);
       check(session.scenePosition()[0] == 10f, "NaN rebirth rejected");
       check(FairPlayReportBridge.lastSignal(session).kind() == Signal.Kind.GEOMETRY, "NaN rebirth records GEOMETRY");
 
       P12CombatReports.handle(
-          db, session, new Packet(P12CombatReports.OP_REBIRTH_POS, rebirthPoseBody(250_000f, 0f, 0f)),
+          db, session, new Packet(P12CombatReports.OP_REBIRTH_POS, rebirthPoseBody(900, 250_000f, 0f, 0f)),
           null, null);
       check(session.scenePosition()[0] == 10f, "out-of-bounds rebirth rejected");
       check(
@@ -1349,7 +1382,7 @@ public final class P12CombatReportRegression {
 
       // Valid authorized rebirth succeeds and consumes token
       P12CombatReports.handle(
-          db, session, new Packet(P12CombatReports.OP_REBIRTH_POS, rebirthPoseBody(20f, 0f, 20f)),
+          db, session, new Packet(P12CombatReports.OP_REBIRTH_POS, rebirthPoseBody(900, 20f, 0f, 20f)),
           null, null);
       check(session.scenePosition()[0] == 20f, "authorized rebirth updates position");
       check(!P12CombatReports.stateOf(session).rebirthAuthorized, "rebirth authorization consumed");
@@ -1491,6 +1524,2041 @@ public final class P12CombatReportRegression {
       P12CombatReports.clearState(session);
       Files.deleteIfExists(dbPath);
       Files.deleteIfExists(dir);
+    }
+  }
+
+  private static void verifyHitRateLimitEvictionAndRangeFailClosed() throws Exception {
+    // 1. HitFeedbackValidator.claimPair rejects non-positive & self-attack serials
+    var validator = new HitFeedbackValidator();
+    long t0 = 10_000_000_000L;
+    check(!validator.claimPair(0, 2001, t0), "claimPair rejects attacker == 0");
+    check(!validator.claimPair(-1, 2001, t0), "claimPair rejects attacker < 0");
+    check(!validator.claimPair(1001, 0, t0), "claimPair rejects target == 0");
+    check(!validator.claimPair(1001, -5, t0), "claimPair rejects target < 0");
+    check(!validator.claimPair(1001, 1001, t0), "claimPair rejects self-attack attacker == target");
+    check(!validator.claimPair(1001, 2001, t0, 0L), "claimPair rejects non-positive window");
+
+    // 2. Active-window full-capacity protection for claimPair (8192 limit)
+    check(validator.claimPair(1001, 2001, t0), "real pair (1001, 2001) claimed");
+    long withinWindow = t0 + 50_000_000L;
+    for (int i = 0; i < 8191; i++) {
+      check(
+          validator.claimPair(5000 + i, 90000 + i, withinWindow),
+          "fill pair capacity slot " + i);
+    }
+    check(
+        !validator.claimPair(99999, 88888, withinWindow),
+        "8193rd pair within active window rejected fail-closed");
+    check(
+        !validator.claimPair(1001, 2001, withinWindow),
+        "real pair (1001, 2001) not evicted and still rate-limited within 100ms");
+    long afterRealWindow = t0 + HitFeedbackValidator.BASIC_MIN_INTERVAL_NANOS;
+    check(
+        validator.claimPair(99999, 88888, afterRealWindow),
+        "after oldest entry expires, new pair can evict oldest and succeed");
+    check(
+        validator.claimPair(1001, 2001, afterRealWindow + 50_000_000L),
+        "real pair can be claimed again after window expires");
+
+    // 2b. Same active-window full-capacity protection for claimBasic
+    var basicValidator = new HitFeedbackValidator();
+    check(basicValidator.claimBasic(2001, t0), "real basic target 2001 claimed");
+    for (int i = 0; i < 8191; i++) {
+      check(
+          basicValidator.claimBasic(10000 + i, withinWindow),
+          "fill basic capacity slot " + i);
+    }
+    check(
+        !basicValidator.claimBasic(99999, withinWindow),
+        "8193rd basic target within active window rejected fail-closed");
+    check(
+        !basicValidator.claimBasic(2001, withinWindow),
+        "real basic target 2001 not evicted within 100ms");
+    check(
+        basicValidator.claimBasic(99999, afterRealWindow),
+        "after oldest basic entry expires, new target can evict and succeed");
+
+    // 3. StageProjectileContact.projectileContactAllowed & verifyHitRange fail-closed checks
+    StageCombatState room = new StageCombatState();
+    check(!room.verifyHitRange(null, new Vec(0, 0, 0), 250.0, 100L), "verifyHitRange null origin fails closed");
+    check(!room.verifyHitRange(new Vec(0, 0, 0), null, 250.0, 100L), "verifyHitRange null target fails closed");
+
+    Field geometryField = StageCombatState.class.getDeclaredField("geometry");
+    geometryField.setAccessible(true);
+    EncounterGeometry geometry = (EncounterGeometry) geometryField.get(room);
+    Method contactAllowed =
+        Class.forName("org.jfzr.protocol.StageProjectileContact")
+            .getDeclaredMethod(
+                "projectileContactAllowed",
+                StageCombatState.class,
+                Session.class,
+                boolean.class,
+                int.class,
+                double.class,
+                long.class);
+    contactAllowed.setAccessible(true);
+
+    String prevReportEnforce = System.getProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP);
+    try {
+      System.setProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP, "false");
+      check(!FairPlayReportBridge.enforceReportsEnabled(), "enforceReports is false for range fail-closed check");
+
+      Session session = new Session("p12-range-fc", null, Stage.GAME);
+      session.villageEntry(false);
+      session.identityFrameSent(true);
+      session.playerSerial(707);
+      // Even if client scenePosition is set, unanchored EncounterGeometry must fail closed
+      session.scenePosition(new float[] {0f, 0f, 0f});
+      session.sceneDirection(new float[] {1f, 0f, 0f});
+      session.lootPosition(9001, new float[] {50f, 0f, 0f});
+      check(
+          !(boolean) contactAllowed.invoke(null, room, session, true, 9001, 100.0, t0),
+          "unanchored player position fails closed");
+
+      // Anchor and move to exact world origin (0, 0, 0)
+      geometry.observe(
+          session, new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(707, 0f, 0f, 0f, 1000)), t0);
+      long t1 = t0 + 100_000_000L;
+      geometry.observe(
+          session, new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(707, 0f, 0f, 0f, 1100)), t1);
+      check(
+          geometry.latestAcceptedPosition(t1, 2_000_000_000L) != null,
+          "player anchored at world origin (0, 0, 0)");
+
+      // Target at world origin (0, 0, 0) is valid (not treated as null)
+      session.lootPosition(9001, new float[] {0f, 0f, 0f});
+      check(
+          (boolean) contactAllowed.invoke(null, room, session, true, 9001, 100.0, t1),
+          "world origin (0, 0, 0) target allowed in range");
+
+      // Out-of-range target from world origin (0, 0, 0) blocked even when enforceReports=false
+      session.lootPosition(9002, new float[] {5000f, 0f, 0f});
+      check(
+          !(boolean) contactAllowed.invoke(null, room, session, true, 9002, 100.0, t1),
+          "out-of-range from origin rejected even when enforceReports=false");
+
+      // Missing / non-finite target coordinates fail closed
+      check(
+          !(boolean) contactAllowed.invoke(null, room, session, true, 9999, 100.0, t1),
+          "missing npc lootPosition fails closed");
+      session.lootPosition(9003, new float[] {Float.NaN, 0f, 0f});
+      check(
+          !(boolean) contactAllowed.invoke(null, room, session, true, 9003, 100.0, t1),
+          "NaN npc lootPosition fails closed");
+    } finally {
+      if (prevReportEnforce == null) {
+        System.clearProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP);
+      } else {
+        System.setProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP, prevReportEnforce);
+      }
+    }
+
+    // 4. recordIntegrityViolation isolates fallback DB write failure without throwing
+    Path dir = Files.createTempDirectory("p12-faulty-db-");
+    Path dbPath = dir.resolve("faulty.sqlite");
+    Session faultySession = new Session("p12-faulty-db-session", null, Stage.GAME);
+    faultySession.account("faulty_db_acct");
+    faultySession.characterId(777);
+    try {
+      Database db = new Database(dbPath.toString());
+      // Pre-warm scorer cache so decision != null before closing DB
+      var warmupPolicy = new org.jfzr.fairplay.FairPlayEnforcementEngine.Policy(10, 30, 60, 100, 30000);
+      FairPlayRiskRegistry.engineFor(db, faultySession.account(), faultySession.characterId(), warmupPolicy);
+      // Drop both ban and observation tables so both enforceDecision and fallback SessionObservations.add fail
+      try (var conn = db.open(); var st = conn.createStatement()) {
+        st.execute("DROP TABLE IF EXISTS p9_fairplay_bans");
+        st.execute("DROP TABLE IF EXISTS p9_fairplay_evidence");
+        st.execute("DROP TABLE IF EXISTS p9_fairplay_observations");
+      }
+      db.close();
+
+      Field combatDbField = StageCombatState.class.getDeclaredField("combatDb");
+      combatDbField.setAccessible(true);
+      combatDbField.set(room, db);
+      Method recordViolation =
+          Class.forName("org.jfzr.protocol.StageProjectileContact")
+              .getDeclaredMethod(
+                  "recordIntegrityViolation", StageCombatState.class, Session.class, Signal.class);
+      recordViolation.setAccessible(true);
+      recordViolation.invoke(null, room, faultySession, new Signal(Signal.Kind.RANGE, 50, 9000, 4000, false));
+      check(
+          !SessionObservations.list(db).isEmpty(),
+          "recordIntegrityViolation fell back to SessionObservations without throwing on faulty combatDb");
+    } finally {
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(dir);
+    }
+  }
+
+  private static byte[] addFloorNativeBody(
+      int creator, int serial, String infoId, int floorPointCount,
+      float px, float py, float pz, float dx, float dy, float dz, float duration) {
+    PacketWriter w =
+        new PacketWriter()
+            .u16(12769).u16(54659) // Key struct_hdr
+            .u32(creator).u32(serial)
+            .u16(54126).u16(28574) // Floor struct_hdr
+            .bytes(RoleListBuilder.wstr(infoId))
+            .u32(0x1234) // InfoHash
+            .u16(29266).u16(14652).u32(floorPointCount); // FloorPoints array
+    for (int i = 0; i < floorPointCount; i++) {
+      w.f32(1.0F).f32(2.0F);
+    }
+    return w.f32(0.0F).f32(10.0F) // HeightRange
+        .f32(px).f32(pz) // Center
+        .f32(5.0F) // Radius
+        .u16(17938).u16(7199) // Effect struct_hdr
+        .f32(px).f32(py).f32(pz) // Position
+        .f32(dx).f32(dy).f32(dz) // Direction
+        .f32(1.0F).f32(1.0F).f32(1.0F) // Scale
+        .u8(0) // Following
+        .f32(duration) // Duration
+        .toByteArray();
+  }
+
+  private static byte[] changeFloorNativeBody(
+      int creator, int serial, float px, float py, float pz, float dx, float dy, float dz) {
+    return new PacketWriter()
+        .u16(12769).u16(54659)
+        .u32(creator).u32(serial)
+        .f32(px).f32(py).f32(pz)
+        .f32(dx).f32(dy).f32(dz)
+        .toByteArray();
+  }
+
+  private static byte[] removeFloorNativeBody(int creator, int serial) {
+    return new PacketWriter().u16(12769).u16(54659).u32(creator).u32(serial).toByteArray();
+  }
+
+  private static void verifyDeathRebirthOwnershipAndRadiusHardening() throws Exception {
+    Path dir = Files.createTempDirectory("p12-death-rebirth-hardening-");
+    Path dbPath = dir.resolve("death.sqlite");
+    String prevRequireToken = System.getProperty(P12CombatReports.REBIRTH_REQUIRE_TOKEN_PROP);
+    Session session = new Session("p12-death-hardening", null, Stage.GAME);
+    session.characterId(501);
+    session.account("death_tester");
+    session.playerSerial(1100);
+    session.combatPlayerHp(500.0);
+    session.scenePosition(new float[] {100.0F, 0.0F, 100.0F});
+    try (Database db = new Database(dbPath.toString());
+        BuffTickScheduler buffs = new BuffTickScheduler(null, null)) {
+      BuffTickScheduler.BuffSpec nonGlobal =
+          new BuffTickScheduler.BuffSpec("B_Atk", "ATK", 1, 1, 60_000L, 0L, 0, 0, Map.of(), true, false);
+      buffs.applyBuff(1100, 1100, nonGlobal, System.currentTimeMillis());
+
+      // Alive player forging OP_LOCAL_DEAD is rejected and buffs remain intact
+      P12CombatReports.handle(db, session, new Packet(P12CombatReports.OP_LOCAL_DEAD, new byte[0]), buffs, null);
+      check(!P12CombatReports.stateOf(session).dead, "alive OP_LOCAL_DEAD keeps dead=false");
+      check(P12CombatReports.stateOf(session).deathPosition == null, "alive OP_LOCAL_DEAD leaves deathPosition null");
+      check(buffs.activeBuffs(1100, System.currentTimeMillis()).size() == 1, "alive OP_LOCAL_DEAD keeps non-global buff");
+
+      // Subsequent OP_REBIRTH_POS while alive is rejected with DISCONTINUITY
+      P12CombatReports.handle(
+          db, session, new Packet(P12CombatReports.OP_REBIRTH_POS, rebirthPoseBody(1100, 5000f, 0f, 5000f)),
+          buffs, null);
+      check(session.scenePosition()[0] == 100.0F, "alive OP_REBIRTH_POS after forged death rejected");
+      check(
+          FairPlayReportBridge.lastSignal(session).kind() == Signal.Kind.DISCONTINUITY,
+          "alive OP_REBIRTH_POS after forged death records DISCONTINUITY");
+
+      // Zero HP allows OP_LOCAL_DEAD
+      session.combatPlayerHp(0.0);
+      P12CombatReports.handle(db, session, new Packet(P12CombatReports.OP_LOCAL_DEAD, new byte[0]), buffs, null);
+      check(P12CombatReports.stateOf(session).dead, "zero-HP OP_LOCAL_DEAD sets dead=true");
+      check(buffs.activeBuffs(1100, System.currentTimeMillis()).isEmpty(), "zero-HP OP_LOCAL_DEAD detaches non-global buff");
+
+      // Mismatched serial in OP_REBIRTH_POS rejected
+      P12CombatReports.handle(
+          db, session, new Packet(P12CombatReports.OP_REBIRTH_POS, rebirthPoseBody(2200, 110f, 0f, 100f)),
+          buffs, null);
+      check(P12CombatReports.stateOf(session).dead, "foreign serial OP_REBIRTH_POS rejected");
+      check(
+          FairPlayReportBridge.lastSignal(session).kind() == Signal.Kind.DISCONTINUITY,
+          "foreign serial OP_REBIRTH_POS records DISCONTINUITY");
+
+      // Dead without token cannot teleport far from deathPosition
+      P12CombatReports.handle(
+          db, session, new Packet(P12CombatReports.OP_REBIRTH_POS, rebirthPoseBody(1100, 5000f, 0f, 100f)),
+          buffs, null);
+      check(P12CombatReports.stateOf(session).dead, "far unauthorized OP_REBIRTH_POS rejected");
+      check(session.scenePosition()[0] == 100.0F, "far unauthorized OP_REBIRTH_POS keeps position");
+
+      // Strict token mode blocks even in-place rebirth without token
+      System.setProperty(P12CombatReports.REBIRTH_REQUIRE_TOKEN_PROP, "true");
+      P12CombatReports.handle(
+          db, session, new Packet(P12CombatReports.OP_REBIRTH_POS, rebirthPoseBody(1100, 110f, 0f, 100f)),
+          buffs, null);
+      check(P12CombatReports.stateOf(session).dead, "token-required mode blocks local radius rebirth");
+      System.clearProperty(P12CombatReports.REBIRTH_REQUIRE_TOKEN_PROP);
+
+      // Default transitional mode allows local rebirth within 150 radius
+      P12CombatReports.handle(
+          db, session, new Packet(P12CombatReports.OP_REBIRTH_POS, rebirthPoseBody(1100, 150f, 0f, 100f)),
+          buffs, null);
+      check(!P12CombatReports.stateOf(session).dead, "in-place local rebirth clears dead");
+      check(session.scenePosition()[0] == 150.0F, "in-place local rebirth updates position");
+
+      // Server-authorized rebirth allows distant legal coordinates
+      P12CombatReports.authorizeRebirth(session);
+      P12CombatReports.handle(
+          db, session, new Packet(P12CombatReports.OP_REBIRTH_POS, rebirthPoseBody(1100, 3000f, 0f, 2000f)),
+          buffs, null);
+      check(session.scenePosition()[0] == 3000.0F, "authorized rebirth allows distant legal coord");
+      check(!P12CombatReports.stateOf(session).rebirthAuthorized, "authorized rebirth consumes token");
+    } finally {
+      if (prevRequireToken == null) {
+        System.clearProperty(P12CombatReports.REBIRTH_REQUIRE_TOKEN_PROP);
+      } else {
+        System.setProperty(P12CombatReports.REBIRTH_REQUIRE_TOKEN_PROP, prevRequireToken);
+      }
+      P12CombatReports.clearState(session);
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(dir);
+    }
+  }
+
+  private static void verifySectorRenewAndCrossPlayerBuffFloorIsolation() {
+    Session playerA = new Session("p12-iso-a", null, Stage.GAME);
+    playerA.playerSerial(2001);
+    Session playerB = new Session("p12-iso-b", null, Stage.GAME);
+    playerB.playerSerial(2002);
+    try (BuffTickScheduler buffs = new BuffTickScheduler(null, null)) {
+      long now = System.currentTimeMillis();
+      BuffTickScheduler.BuffSpec spec =
+          new BuffTickScheduler.BuffSpec("B_Fire", "ELEMENT", 1, 2, 60_000L, 0L, 0, 0, Map.of(), true, false);
+      int bBuffSerial = buffs.applyBuff(2002, 2002, spec, now).buffSerial();
+
+      // Both players add floors on shared scheduler
+      P12CombatReports.handle(
+          playerA,
+          new Packet(P12CombatReports.OP_ADD_FLOOR, addFloorNativeBody(2001, 10, "Floor_A", 0, 10f, 0f, 20f, 0f, 0f, 1f, 30f)),
+          buffs, null);
+      P12CombatReports.handle(
+          playerB,
+          new Packet(P12CombatReports.OP_ADD_FLOOR, addFloorNativeBody(2002, 20, "Floor_B", 0, 30f, 0f, 40f, 0f, 0f, 1f, 30f)),
+          buffs, null);
+      check(buffs.activeFloors(now).size() == 2, "both players added floors");
+
+      // Player A renews sector -> only player A's floor is removed, player B's floor remains intact
+      P12CombatReports.handle(playerA, new Packet(P12CombatReports.OP_RENEW_SECTOR, new byte[0]), buffs, null);
+      List<BuffTickScheduler.FloorEffect> afterRenew = buffs.activeFloors(now);
+      check(afterRenew.size() == 1, "OP_RENEW_SECTOR removes only renewing player's floors");
+      check(afterRenew.get(0).ownerSerial() == 2002 && afterRenew.get(0).floorSerial() == 20,
+          "player B floor preserved after player A OP_RENEW_SECTOR");
+
+      // Player A attempts all 7 Buff/Floor opcodes targeting player B -> all rejected
+      P12CombatReports.handle(
+          playerA,
+          new Packet(P12CombatReports.OP_DETACH_ALL, new PacketWriter().u32(2002).u8(1).toByteArray()),
+          buffs, null);
+      P12CombatReports.handle(
+          playerA,
+          new Packet(P12CombatReports.OP_DETACH_BY_ID,
+              new PacketWriter().u32(2002).bytes(RoleListBuilder.wstr("B_Fire")).u16(1).toByteArray()),
+          buffs, null);
+      P12CombatReports.handle(
+          playerA,
+          new Packet(P12CombatReports.OP_DETACH, new PacketWriter().u32(2002).u32(bBuffSerial).toByteArray()),
+          buffs, null);
+      P12CombatReports.handle(
+          playerA,
+          new Packet(P12CombatReports.OP_DETACH_BY_CAT,
+              new PacketWriter().u32(2002).bytes(RoleListBuilder.wstr("ELEMENT")).toByteArray()),
+          buffs, null);
+      P12CombatReports.handle(
+          playerA,
+          new Packet(P12CombatReports.OP_ADD_FLOOR, addFloorNativeBody(2002, 99, "Spoof", 0, 1f, 2f, 3f, 0f, 0f, 1f, 30f)),
+          buffs, null);
+      P12CombatReports.handle(
+          playerA,
+          new Packet(P12CombatReports.OP_CHANGE_FLOOR, changeFloorNativeBody(2002, 20, 999f, 999f, 999f, 0f, 0f, 1f)),
+          buffs, null);
+      P12CombatReports.handle(
+          playerA,
+          new Packet(P12CombatReports.OP_REMOVE_FLOOR, removeFloorNativeBody(2002, 20)),
+          buffs, null);
+
+      check(buffs.activeBuffs(2002, now).size() == 1, "cross-player buff detach attempts rejected");
+      List<BuffTickScheduler.FloorEffect> bFloors = buffs.activeFloors(now);
+      check(bFloors.size() == 1 && bFloors.get(0).floorSerial() == 20, "cross-player floor add/remove rejected");
+      check(bFloors.get(0).posX() == 30.0F, "cross-player floor update rejected");
+    } finally {
+      P12CombatReports.clearState(playerA);
+      P12CombatReports.clearState(playerB);
+    }
+  }
+
+  private static void verifyDeadlyGaugeAndCombatReportValuesHardening() {
+    Session session = new Session("p12-gauge-values", null, Stage.GAME);
+    session.playerSerial(3001);
+    try {
+      // Foreign serial deadly gauge rejected without changing state or spikes
+      P12CombatReports.handle(
+          session,
+          new Packet(P12CombatReports.OP_DEADLY_GAUGE, new PacketWriter().u32(9999).u32(0).u32(50).toByteArray()),
+          null, null);
+      check(P12CombatReports.stateOf(session).deadlyGauge == 0, "foreign serial deadly gauge ignored");
+      check(P12CombatReports.stateOf(session).rejectedGaugeSpikes == 0, "foreign serial does not count as self spike");
+
+      // High client-reported oldGauge ignored (server prev=0, new=500 -> rejected)
+      P12CombatReports.handle(
+          session,
+          new Packet(P12CombatReports.OP_DEADLY_GAUGE, new PacketWriter().u32(3001).u32(450).u32(500).toByteArray()),
+          null, null);
+      check(P12CombatReports.stateOf(session).deadlyGauge == 0, "forged oldGauge spike rejected");
+      check(P12CombatReports.stateOf(session).rejectedGaugeSpikes == 1, "forged oldGauge increments rejectedGaugeSpikes");
+
+      // Integer.MIN_VALUE (0x80000000) subtraction overflow rejected
+      P12CombatReports.handle(
+          session,
+          new Packet(P12CombatReports.OP_DEADLY_GAUGE,
+              new PacketWriter().u32(3001).u32(0).u32(0x80000000).toByteArray()),
+          null, null);
+      check(P12CombatReports.stateOf(session).deadlyGauge == 0, "0x80000000 deadly gauge rejected");
+      check(P12CombatReports.stateOf(session).rejectedGaugeSpikes == 2, "0x80000000 increments rejectedGaugeSpikes");
+
+      // Step up to MAX_GAUGE (1000), then > 1000 rejected
+      for (int target = 100; target <= 1000; target += 100) {
+        P12CombatReports.handle(
+            session,
+            new Packet(P12CombatReports.OP_DEADLY_GAUGE, new PacketWriter().u32(3001).u32(0).u32(target).toByteArray()),
+            null, null);
+      }
+      check(P12CombatReports.stateOf(session).deadlyGauge == 1000, "valid stepped deadly gauge reaches 1000");
+      P12CombatReports.handle(
+          session,
+          new Packet(P12CombatReports.OP_DEADLY_GAUGE, new PacketWriter().u32(3001).u32(1000).u32(1001).toByteArray()),
+          null, null);
+      check(P12CombatReports.stateOf(session).deadlyGauge == 1000, "deadly gauge above MAX_GAUGE rejected");
+      check(P12CombatReports.stateOf(session).rejectedGaugeSpikes == 3, "MAX_GAUGE overflow increments rejectedGaugeSpikes");
+
+      // CombatReportValues.readTrailingCount null and 0x80000000 protection
+      check(CombatReportValues.readTrailingCount(null) == 0, "readTrailingCount(null) returns 0");
+      byte[] hugeTrailing = new PacketWriter().u32(1).u32(0x80000000).toByteArray();
+      check(CombatReportValues.readTrailingCount(hugeTrailing) == Integer.MAX_VALUE,
+          "readTrailingCount(0x80000000) clamps to Integer.MAX_VALUE");
+      P12CombatReports.handle(
+          session, new Packet(P12CombatReports.OP_CHANGE_HP_RESULTS, hugeTrailing), null, null);
+      check(P12CombatReports.stateOf(session).hpBatchCount == 256,
+          "OP_CHANGE_HP_RESULTS with 0x80000000 adds positive capped batch count");
+
+      // CombatReportValues.readWstrStrict returns null on truncated/overlong UTF-16LE length
+      byte[] overlongWstr = new PacketWriter().u16(20).u16('A').toByteArray();
+      check(CombatReportValues.readWstrStrict(new PacketReader(overlongWstr)) == null,
+          "readWstrStrict returns null on overlong string");
+      check("".equals(CombatReportValues.readWstrStrict(new PacketReader(new PacketWriter().u16(0).toByteArray()))),
+          "readWstrStrict returns empty string when units==0");
+    } finally {
+      P12CombatReports.clearState(session);
+    }
+  }
+
+  private static byte[] projectileSerialListBody(int... serials) {
+    PacketWriter w = new PacketWriter().u32(0x12340001L).u32(serials.length);
+    for (int serial : serials) {
+      w.u32(Integer.toUnsignedLong(serial));
+    }
+    return w.toByteArray();
+  }
+
+  private static void verifyAll29UplinkOpcodesCoverage() throws Exception {
+    check(P12CombatReports.ALL_STATUS_BUFF_ACTION_OPCODES.size() == 29, "all 29 opcodes declared");
+    for (int op : P12CombatReports.ALL_STATUS_BUFF_ACTION_OPCODES) {
+      check(P12CombatReports.supports(op), "supports declared opcode " + op);
+    }
+    Session session = new Session("p12-all29-session", null, Stage.GAME);
+    session.playerSerial(777);
+    session.scenePosition(new float[] {12.5F, 1.0F, -8.5F});
+    session.actorStatusValues(Map.of("MaxHp", 1000.0, "MaxMp", 500.0));
+    session.combatPlayerHp(500.0);
+    session.combatPlayerMp(250.0);
+    try (BuffTickScheduler buffs = new BuffTickScheduler(null, null)) {
+      check(!P12CombatReports.handle(session, null, buffs, null), "null packet returns false");
+      check(
+          !P12CombatReports.handle(session, new Packet(0xDEAD, new byte[0]), buffs, null),
+          "unsupported opcode returns false");
+
+      P12CombatReports.ActorReportState state = P12CombatReports.stateOf(session);
+
+      // 1. Air sync: OP_START_AIR, OP_RESERVE_AIR, OP_CANCEL_AIR
+      check(
+          P12CombatReports.handle(session, new Packet(P12CombatReports.OP_START_AIR, new byte[0]), buffs, null),
+          "OP_START_AIR handled");
+      check(state.airActive, "OP_START_AIR sets airActive");
+      check(
+          P12CombatReports.handle(session, new Packet(P12CombatReports.OP_RESERVE_AIR, new byte[0]), buffs, null),
+          "OP_RESERVE_AIR handled");
+      check(state.airReserved, "OP_RESERVE_AIR sets airReserved");
+      check(
+          P12CombatReports.handle(session, new Packet(P12CombatReports.OP_CANCEL_AIR, new byte[0]), buffs, null),
+          "OP_CANCEL_AIR handled");
+      check(!state.airActive && !state.airReserved, "OP_CANCEL_AIR clears air flags");
+
+      // 2. Village / Event / Falling: OP_VILLAGE_ACTION, OP_HIT_EVENT_OPT, OP_EVENT_OPT, OP_FALLING_ACTORS
+      check(
+          P12CombatReports.handle(session, new Packet(P12CombatReports.OP_VILLAGE_ACTION, new byte[4]), buffs, null),
+          "OP_VILLAGE_ACTION handled");
+      check(state.villageActionCount == 1, "OP_VILLAGE_ACTION increments counter");
+      check(
+          P12CombatReports.handle(session, new Packet(P12CombatReports.OP_HIT_EVENT_OPT, new byte[4]), buffs, null),
+          "OP_HIT_EVENT_OPT handled");
+      check(state.hitEventOptionCount == 1, "OP_HIT_EVENT_OPT increments counter");
+      check(
+          P12CombatReports.handle(session, new Packet(P12CombatReports.OP_EVENT_OPT, new byte[4]), buffs, null),
+          "OP_EVENT_OPT handled");
+      check(state.eventOptionCount == 1, "OP_EVENT_OPT increments counter");
+      check(
+          P12CombatReports.handle(session, new Packet(P12CombatReports.OP_FALLING_ACTORS, new byte[4]), buffs, null),
+          "OP_FALLING_ACTORS handled");
+      check(state.fallingActorCount == 1, "OP_FALLING_ACTORS increments counter");
+
+      // 3. Projectile bound & destroy: OP_PROJ_BOUND, OP_DESTROY_PROJ (valid + truncated + cap)
+      P12CombatReports.handle(
+          session, new Packet(P12CombatReports.OP_PROJ_BOUND, new byte[7]), buffs, null);
+      check(state.activeProjectiles.isEmpty(), "OP_PROJ_BOUND < 8B ignored");
+      P12CombatReports.handle(
+          session,
+          new Packet(P12CombatReports.OP_PROJ_BOUND, projectileSerialListBody(5001, 5002, 5003)),
+          buffs,
+          null);
+      check(
+          state.activeProjectiles.size() == 3 && state.activeProjectiles.contains(5002),
+          "OP_PROJ_BOUND tracks serials");
+      P12CombatReports.handle(
+          session, new Packet(P12CombatReports.OP_DESTROY_PROJ, new byte[7]), buffs, null);
+      check(state.activeProjectiles.size() == 3, "OP_DESTROY_PROJ < 8B ignored");
+      P12CombatReports.handle(
+          session,
+          new Packet(P12CombatReports.OP_DESTROY_PROJ, projectileSerialListBody(5002, 9999)),
+          buffs,
+          null);
+      check(
+          state.activeProjectiles.size() == 2 && !state.activeProjectiles.contains(5002),
+          "OP_DESTROY_PROJ removes matching serial and ignores missing");
+
+      // 4. Buff & Floor uplinks (all 7): DETACH_ALL, DETACH_BY_ID, DETACH, DETACH_BY_CAT, ADD/CHANGE/REMOVE_FLOOR
+      long nowMs = System.currentTimeMillis();
+      var localSpec =
+          new BuffTickScheduler.BuffSpec(
+              "BUFF_FIRE", "BURN", 1, 3, 60_000L, 1000L, 0.0, 0.0, Map.of(), true, false);
+      var catSpec =
+          new BuffTickScheduler.BuffSpec(
+              "BUFF_POISON", "DEBUFF", 1, 1, 60_000L, 1000L, 0.0, 0.0, Map.of(), true, false);
+      var serialSpec =
+          new BuffTickScheduler.BuffSpec(
+              "BUFF_SHIELD", "DEF", 1, 1, 60_000L, 1000L, 0.0, 0.0, Map.of(), true, false);
+      var globalSpec =
+          new BuffTickScheduler.BuffSpec(
+              "BUFF_GLOBAL", "AURA", 1, 1, 60_000L, 1000L, 0.0, 0.0, Map.of(), true, true);
+      buffs.applyBuff(777, 777, localSpec, nowMs);
+      buffs.applyBuff(777, 777, catSpec, nowMs);
+      int shieldSerial = buffs.applyBuff(777, 777, serialSpec, nowMs).buffSerial();
+      buffs.applyBuff(777, 777, globalSpec, nowMs);
+
+      // OP_DETACH_BY_ID: truncated < 6B ignored, valid detaches BUFF_FIRE
+      P12CombatReports.handle(
+          session, new Packet(P12CombatReports.OP_DETACH_BY_ID, new byte[5]), buffs, null);
+      check(state.buffDetachCount == 0, "OP_DETACH_BY_ID < 6B ignored");
+      byte[] detachByIdBody =
+          new PacketWriter().u32(777).bytes(RoleListBuilder.wstr("BUFF_FIRE")).u16(1).toByteArray();
+      P12CombatReports.handle(
+          session, new Packet(P12CombatReports.OP_DETACH_BY_ID, detachByIdBody), buffs, null);
+      check(state.buffDetachCount == 1, "OP_DETACH_BY_ID detached matching buff");
+
+      // OP_DETACH_BY_CAT: truncated < 6B ignored, valid detaches DEBUFF category
+      P12CombatReports.handle(
+          session, new Packet(P12CombatReports.OP_DETACH_BY_CAT, new byte[5]), buffs, null);
+      check(state.buffDetachCount == 1, "OP_DETACH_BY_CAT < 6B ignored");
+      byte[] detachByCatBody =
+          new PacketWriter().u32(777).bytes(RoleListBuilder.wstr("DEBUFF")).toByteArray();
+      P12CombatReports.handle(
+          session, new Packet(P12CombatReports.OP_DETACH_BY_CAT, detachByCatBody), buffs, null);
+      check(state.buffDetachCount == 2, "OP_DETACH_BY_CAT detached matching category");
+
+      // OP_DETACH: truncated < 8B & unknown serial ignored, valid serial detaches shield
+      P12CombatReports.handle(
+          session, new Packet(P12CombatReports.OP_DETACH, new byte[7]), buffs, null);
+      P12CombatReports.handle(
+          session,
+          new Packet(P12CombatReports.OP_DETACH, new PacketWriter().u32(777).u32(999999).toByteArray()),
+          buffs,
+          null);
+      check(state.buffDetachCount == 2, "OP_DETACH short/unknown ignored");
+      P12CombatReports.handle(
+          session,
+          new Packet(P12CombatReports.OP_DETACH, new PacketWriter().u32(777).u32(shieldSerial).toByteArray()),
+          buffs,
+          null);
+      check(state.buffDetachCount == 3, "OP_DETACH detached specific buffSerial");
+
+      // OP_DETACH_ALL: truncated < 5B ignored, non-global keeps global, global removes remaining
+      buffs.applyBuff(777, 777, localSpec, nowMs);
+      P12CombatReports.handle(
+          session, new Packet(P12CombatReports.OP_DETACH_ALL, new byte[4]), buffs, null);
+      check(state.buffDetachCount == 3, "OP_DETACH_ALL < 5B ignored");
+      P12CombatReports.handle(
+          session,
+          new Packet(P12CombatReports.OP_DETACH_ALL, new PacketWriter().u32(777).u8(0).toByteArray()),
+          buffs,
+          null);
+      check(
+          state.buffDetachCount == 4 && buffs.activeBuffs(777, nowMs).size() == 1,
+          "OP_DETACH_ALL non-global preserves global buff");
+      P12CombatReports.handle(
+          session,
+          new Packet(P12CombatReports.OP_DETACH_ALL, new PacketWriter().u32(777).u8(1).toByteArray()),
+          buffs,
+          null);
+      check(
+          state.buffDetachCount == 5 && buffs.activeBuffs(777, nowMs).isEmpty(),
+          "OP_DETACH_ALL global clears all buffs");
+
+      // OP_ADD_FLOOR, OP_CHANGE_FLOOR, OP_REMOVE_FLOOR
+      P12CombatReports.handle(
+          session, new Packet(P12CombatReports.OP_ADD_FLOOR, new byte[11]), buffs, null);
+      check(state.floorOpCount == 0, "OP_ADD_FLOOR < 12B ignored");
+      byte[] addFloorBody =
+          new PacketWriter()
+              .u32(0)
+              .u32(777)
+              .u32(88)
+              .u32(0)
+              .bytes(RoleListBuilder.wstr("FLOOR_LAVA"))
+              .u32(0)
+              .u32(0)
+              .u32(0)
+              .bytes(new byte[24])
+              .f32(1.0F).f32(0.0F).f32(2.0F)
+              .f32(0.0F).f32(0.0F).f32(1.0F)
+              .bytes(new byte[13])
+              .f32(30.0F)
+              .toByteArray();
+      P12CombatReports.handle(
+          session, new Packet(P12CombatReports.OP_ADD_FLOOR, addFloorBody), buffs, null);
+      check(
+          state.floorOpCount == 1 && buffs.activeFloors(nowMs).size() == 1,
+          "OP_ADD_FLOOR registers active floor");
+
+      P12CombatReports.handle(
+          session, new Packet(P12CombatReports.OP_CHANGE_FLOOR, new byte[31]), buffs, null);
+      check(state.floorOpCount == 1, "OP_CHANGE_FLOOR < 32B ignored");
+      byte[] changeFloorBody =
+          new PacketWriter()
+              .u32(0)
+              .u32(777)
+              .u32(88)
+              .f32(15.5F)
+              .f32(0.0F)
+              .f32(-22.25F)
+              .f32(1.0F)
+              .f32(0.0F)
+              .f32(0.0F)
+              .toByteArray();
+      P12CombatReports.handle(
+          session, new Packet(P12CombatReports.OP_CHANGE_FLOOR, changeFloorBody), buffs, null);
+      var updatedFloor = buffs.activeFloors(nowMs).getFirst();
+      check(
+          state.floorOpCount == 2
+              && updatedFloor.posX() == 15.5F
+              && updatedFloor.posZ() == -22.25F
+              && updatedFloor.dirX() == 1.0F,
+          "OP_CHANGE_FLOOR updates floor coordinates and direction");
+
+      P12CombatReports.handle(
+          session, new Packet(P12CombatReports.OP_REMOVE_FLOOR, new byte[7]), buffs, null);
+      P12CombatReports.handle(
+          session,
+          new Packet(
+              P12CombatReports.OP_REMOVE_FLOOR,
+              new PacketWriter().u32(0).u32(777).u32(999).toByteArray()),
+          buffs,
+          null);
+      check(state.floorOpCount == 2, "OP_REMOVE_FLOOR short/unknown ignored");
+      P12CombatReports.handle(
+          session,
+          new Packet(
+              P12CombatReports.OP_REMOVE_FLOOR,
+              new PacketWriter().u32(0).u32(777).u32(88).toByteArray()),
+          buffs,
+          null);
+      check(
+          state.floorOpCount == 3 && buffs.activeFloors(nowMs).isEmpty(),
+          "OP_REMOVE_FLOOR removes active floor");
+
+      // 5. Stage & UI: OP_LOCAL_DEAD, OP_RENEW_SECTOR, OP_STAGE_FAIL, OP_UPDATE_DPS, OP_STOP_POPUP_SCORE, OP_SWITCH_POPUP
+      buffs.applyBuff(777, 777, localSpec, nowMs);
+      buffs.applyBuff(777, 777, globalSpec, nowMs);
+      session.combatPlayerHp(500.0);
+      P12CombatReports.handle(
+          session, new Packet(P12CombatReports.OP_LOCAL_DEAD, new byte[0]), buffs, null);
+      check(!state.dead, "OP_LOCAL_DEAD ignored while authoritative player HP > 0");
+      session.combatPlayerHp(0.0);
+      P12CombatReports.handle(
+          session, new Packet(P12CombatReports.OP_LOCAL_DEAD, new byte[0]), buffs, null);
+      check(state.dead, "OP_LOCAL_DEAD marks dead");
+      check(
+          state.deathPosition != null
+              && state.deathPosition[0] == 12.5F
+              && state.deathPosition[2] == -8.5F,
+          "OP_LOCAL_DEAD captures deathPosition");
+      check(buffs.activeBuffs(777, nowMs).size() == 1, "OP_LOCAL_DEAD detaches non-global buffs");
+
+      // Heal while dead is rejected
+      P12CombatReports.handle(
+          session, new Packet(P12CombatReports.OP_HEAL, healBody(777, 50L)), buffs, null);
+      check(session.combatPlayerHp() == 0.0 && state.healReportCount == 0, "dead actor heal ignored");
+
+      // OP_RENEW_SECTOR clears activeProjectiles, increments sectorRenewals, and prunes expired floors
+      check(!state.activeProjectiles.isEmpty(), "projectiles present before OP_RENEW_SECTOR");
+      buffs.addFloor(
+          new BuffTickScheduler.FloorEffect(
+              777, 99, "FLOOR_EXPIRED", 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 1.0F, 1L, true));
+      P12CombatReports.handle(
+          session, new Packet(P12CombatReports.OP_RENEW_SECTOR, new byte[0]), buffs, null);
+      check(
+          state.sectorRenewals == 1
+              && state.activeProjectiles.isEmpty()
+              && buffs.activeFloors(nowMs).isEmpty(),
+          "OP_RENEW_SECTOR increments renewals, clears projectiles, and prunes expired floors");
+
+      P12CombatReports.handle(
+          session, new Packet(P12CombatReports.OP_STAGE_FAIL, new byte[0]), buffs, null);
+      check(state.stageFailed, "OP_STAGE_FAIL sets stageFailed");
+      P12CombatReports.handle(
+          session, new Packet(P12CombatReports.OP_UPDATE_DPS, new byte[0]), buffs, null);
+      check(state.dpsUpdates == 1, "OP_UPDATE_DPS increments dpsUpdates");
+      P12CombatReports.handle(
+          session, new Packet(P12CombatReports.OP_STOP_POPUP_SCORE, new byte[0]), buffs, null);
+      check(!state.popupScoreActive, "OP_STOP_POPUP_SCORE disables popupScoreActive");
+      P12CombatReports.handle(
+          session, new Packet(P12CombatReports.OP_SWITCH_POPUP, new byte[0]), buffs, null);
+      check(state.popupSwitchOn, "OP_SWITCH_POPUP enables popupSwitchOn");
+
+      // 6. Deadly gauge: OP_DEADLY_GAUGE (valid, spike > 100, negative, truncated < 12B)
+      P12CombatReports.handle(
+          session, new Packet(P12CombatReports.OP_DEADLY_GAUGE, new byte[11]), buffs, null);
+      check(state.deadlyGauge == 0 && state.rejectedGaugeSpikes == 0, "OP_DEADLY_GAUGE < 12B ignored");
+      P12CombatReports.handle(
+          session,
+          new Packet(
+              P12CombatReports.OP_DEADLY_GAUGE,
+              new PacketWriter().u32(777).u32(0).u32(80).toByteArray()),
+          buffs,
+          null);
+      check(state.deadlyGauge == 80, "OP_DEADLY_GAUGE accepts valid step <= 100");
+      P12CombatReports.handle(
+          session,
+          new Packet(
+              P12CombatReports.OP_DEADLY_GAUGE,
+              new PacketWriter().u32(777).u32(80).u32(250).toByteArray()),
+          buffs,
+          null);
+      check(
+          state.deadlyGauge == 80 && state.rejectedGaugeSpikes == 1,
+          "OP_DEADLY_GAUGE rejects spike > 100");
+      P12CombatReports.handle(
+          session,
+          new Packet(
+              P12CombatReports.OP_DEADLY_GAUGE,
+              new PacketWriter().u32(777).u32(0).u32(0xFFFFFFFFL).toByteArray()),
+          buffs,
+          null);
+      check(
+          state.deadlyGauge == 80 && state.rejectedGaugeSpikes == 2,
+          "OP_DEADLY_GAUGE rejects negative gauge");
+
+      // 7. HP batch & Damage self-hit vs distinct hit
+      P12CombatReports.handle(
+          session, new Packet(P12CombatReports.OP_CHANGE_HP_RESULTS, new byte[7]), buffs, null);
+      check(state.hpBatchCount == 0, "OP_CHANGE_HP_RESULTS < 8B adds 0");
+      P12CombatReports.handle(
+          session,
+          new Packet(
+              P12CombatReports.OP_CHANGE_HP_RESULTS,
+              new PacketWriter().u32(0x1111).u32(5).toByteArray()),
+          buffs,
+          null);
+      check(state.hpBatchCount == 5, "OP_CHANGE_HP_RESULTS accumulates count");
+      P12CombatReports.handle(
+          session,
+          new Packet(
+              P12CombatReports.OP_CHANGE_HP_RESULTS,
+              new PacketWriter().u32(0x1111).u32(1000).toByteArray()),
+          buffs,
+          null);
+      check(state.hpBatchCount == 261, "OP_CHANGE_HP_RESULTS caps single batch at 256");
+
+      byte[] selfDamage = damageBody();
+      put32(selfDamage, 0, 777);
+      put32(selfDamage, 4, 777);
+      P12CombatReports.handle(
+          session, new Packet(P12CombatReports.OP_DAMAGE, selfDamage), buffs, null);
+      check(state.damageReportCount == 0, "OP_DAMAGE self-hit not counted");
+      P12CombatReports.handle(
+          session, new Packet(P12CombatReports.OP_DAMAGE, damageBody()), buffs, null);
+      check(state.damageReportCount == 1, "OP_DAMAGE distinct attacker/target counted");
+    } finally {
+      P12CombatReports.clearState(session);
+    }
+  }
+
+  private static void verifyNativeFloorWireDecodingAndValidation() {
+    Session session = new Session("p12-floor-wire", null, Stage.GAME);
+    session.playerSerial(4001);
+    try (BuffTickScheduler buffs = new BuffTickScheduler(null, null)) {
+      long now = System.currentTimeMillis();
+
+      // Valid native OP_ADD_FLOOR writes real non-origin coordinates
+      P12CombatReports.handle(
+          session,
+          new Packet(P12CombatReports.OP_ADD_FLOOR,
+              addFloorNativeBody(4001, 77, "Floor_Ice", 0, 123.5F, 4.5F, -67.25F, 0.0F, 1.0F, 0.0F, 15.0F)),
+          buffs, null);
+      List<BuffTickScheduler.FloorEffect> floors = buffs.activeFloors(now);
+      check(floors.size() == 1, "native OP_ADD_FLOOR added floor");
+      BuffTickScheduler.FloorEffect added = floors.get(0);
+      check("Floor_Ice".equals(added.floorId()), "native OP_ADD_FLOOR decoded InfoId");
+      check(added.posX() == 123.5F && added.posY() == 4.5F && added.posZ() == -67.25F,
+          "native OP_ADD_FLOOR wrote real non-origin position");
+      check(added.dirY() == 1.0F, "native OP_ADD_FLOOR wrote real direction");
+
+      // Invalid durations (NaN, +Infinity, negative) and non-empty FloorPoints rejected
+      P12CombatReports.handle(
+          session,
+          new Packet(P12CombatReports.OP_ADD_FLOOR,
+              addFloorNativeBody(4001, 78, "Floor_NaN", 0, 1f, 2f, 3f, 0f, 0f, 1f, Float.NaN)),
+          buffs, null);
+      P12CombatReports.handle(
+          session,
+          new Packet(P12CombatReports.OP_ADD_FLOOR,
+              addFloorNativeBody(4001, 79, "Floor_Inf", 0, 1f, 2f, 3f, 0f, 0f, 1f, Float.POSITIVE_INFINITY)),
+          buffs, null);
+      P12CombatReports.handle(
+          session,
+          new Packet(P12CombatReports.OP_ADD_FLOOR,
+              addFloorNativeBody(4001, 80, "Floor_Neg", 0, 1f, 2f, 3f, 0f, 0f, 1f, -5.0F)),
+          buffs, null);
+      P12CombatReports.handle(
+          session,
+          new Packet(P12CombatReports.OP_ADD_FLOOR,
+              addFloorNativeBody(4001, 81, "Floor_Pts", 2, 1f, 2f, 3f, 0f, 0f, 1f, 10.0F)),
+          buffs, null);
+      check(buffs.activeFloors(now).size() == 1, "NaN/Infinity/negative duration and non-empty FloorPoints rejected");
+
+      // Valid native OP_CHANGE_FLOOR updates coordinates; NaN rejected
+      P12CombatReports.handle(
+          session,
+          new Packet(P12CombatReports.OP_CHANGE_FLOOR,
+              changeFloorNativeBody(4001, 77, Float.NaN, 0f, 0f, 0f, 0f, 1f)),
+          buffs, null);
+      check(buffs.activeFloors(now).get(0).posX() == 123.5F, "NaN OP_CHANGE_FLOOR rejected");
+
+      P12CombatReports.handle(
+          session,
+          new Packet(P12CombatReports.OP_CHANGE_FLOOR,
+              changeFloorNativeBody(4001, 77, 250.0F, 9.0F, -10.0F, 1.0F, 0.0F, 0.0F)),
+          buffs, null);
+      BuffTickScheduler.FloorEffect updated = buffs.activeFloors(now).get(0);
+      check(updated.posX() == 250.0F && updated.posY() == 9.0F && updated.posZ() == -10.0F,
+          "native OP_CHANGE_FLOOR updated coordinates");
+
+      // Valid native OP_REMOVE_FLOOR removes floor
+      P12CombatReports.handle(
+          session,
+          new Packet(P12CombatReports.OP_REMOVE_FLOOR, removeFloorNativeBody(4001, 77)),
+          buffs, null);
+      check(buffs.activeFloors(now).isEmpty(), "native OP_REMOVE_FLOOR removed floor");
+    } finally {
+      P12CombatReports.clearState(session);
+    }
+  }
+
+  private static void configureFixtureToughnessTarget(
+      ToughnessEngine engine, int serial, double maxGauge, Map<String, String> fields, long now)
+      throws Exception {
+    Field policyField = ToughnessEngine.class.getDeclaredField("policy");
+    policyField.setAccessible(true);
+    policyField.set(
+        engine,
+        new ToughnessEngine.Policy(true, 1.25, 0.25, 0.35, 0.5, 5_000_000_000L, 0L));
+    Method addMethod =
+        ToughnessEngine.class.getDeclaredMethod(
+            "add", int.class, double.class, boolean.class, Map.class, long.class);
+    addMethod.setAccessible(true);
+    addMethod.invoke(engine, serial, maxGauge, false, fields, now);
+  }
+
+  private static void setFixtureMonsterHp(StageCombatState room, int serial, double hp)
+      throws Exception {
+    synchronized (room) {
+      Field monsterHealthField = StageCombatState.class.getDeclaredField("monsterHealth");
+      monsterHealthField.setAccessible(true);
+      Object monsterHealth = monsterHealthField.get(room);
+      Method setMax =
+          monsterHealth.getClass().getDeclaredMethod("setMaximum", int.class, double.class);
+      setMax.setAccessible(true);
+      setMax.invoke(monsterHealth, serial, hp);
+      Method setRem =
+          monsterHealth.getClass().getDeclaredMethod("setRemaining", int.class, double.class);
+      setRem.setAccessible(true);
+      setRem.invoke(monsterHealth, serial, hp);
+    }
+  }
+
+  private static boolean invokeFinishProjectileContact(
+      StageCombatState room,
+      Session session,
+      java.util.function.BiConsumer<Integer, byte[]> sendPacket,
+      int targetSerial,
+      int attackerSerial,
+      boolean fromPlayer,
+      int npcSerial,
+      SkillCast.Contact skill,
+      boolean back,
+      long now,
+      double damage)
+      throws Exception {
+    Class<?> contactClass = Class.forName("org.jfzr.protocol.StageProjectileContact");
+    Method finish =
+        contactClass.getDeclaredMethod(
+            "finishProjectileContact",
+            StageCombatState.class,
+            Session.class,
+            java.util.function.BiConsumer.class,
+            int.class,
+            int.class,
+            boolean.class,
+            int.class,
+            SkillCast.Contact.class,
+            boolean.class,
+            boolean.class,
+            boolean.class,
+            boolean.class,
+            long.class,
+            double.class);
+    finish.setAccessible(true);
+    synchronized (room) {
+      return (boolean)
+          finish.invoke(
+              null,
+              room,
+              session,
+              sendPacket,
+              targetSerial,
+              attackerSerial,
+              fromPlayer,
+              npcSerial,
+              skill,
+              false,
+              back,
+              false,
+              false,
+              now,
+              damage);
+    }
+  }
+
+  private static Object findStatusEntry(Map<String, Object> decoded, String keyName) {
+    long targetKey = Integer.toUnsignedLong(org.jfzr.protocol.ItemHash.of(keyName));
+    @SuppressWarnings("unchecked")
+    List<Map<String, Object>> bundle = (List<Map<String, Object>>) decoded.get("StatusBundle");
+    for (Map<String, Object> entry : bundle) {
+      if (Long.valueOf(targetKey).equals(entry.get("Key"))) {
+        return entry.get("Value");
+      }
+    }
+    return null;
+  }
+
+  private static void verifyLethalBreakEmitsToughnessBeforeRemove() throws Exception {
+    StageCombatState room = new StageCombatState();
+    Session session = new Session("p12-lethal-break", null, Stage.GAME);
+    session.playerSerial(100);
+    int npcSerial = 7001;
+    long now = 1_000_000_000L;
+    setFixtureMonsterHp(room, npcSerial, 500.0);
+    configureFixtureToughnessTarget(
+        room.toughness(), npcSerial, 100.0, Map.of("TG_Off_ResetTime", "5", "TG_UnhitableTime", "0"), now);
+    room.toughness().drain(now);
+
+    List<Packet> sent = new ArrayList<>();
+    boolean applied =
+        invokeFinishProjectileContact(
+            room,
+            session,
+            (opcode, body) -> sent.add(new Packet(opcode, body)),
+            npcSerial,
+            100,
+            true,
+            npcSerial,
+            null,
+            false,
+            now + 10_000_000L,
+            500.0);
+    check(applied, "lethal toughness break contact applied");
+    check(sent.size() >= 3, "lethal break emits 0x221A, 0x6AAD, and 0xE776");
+    check(sent.get(0).opcode() == 8730, "first packet is 0x221A gauge before HP/remove");
+    check(sent.get(1).opcode() == 27309, "second packet is 0x6AAD status flags before HP/remove");
+    check(sent.get(2).opcode() == 59254, "third packet is 0xE776 ChangeHpResult");
+
+    var gaugeDecoded = org.jfzr.protocol.NativeStructuredCodec.decode(8730, sent.get(0).body()).values();
+    check(Long.valueOf(npcSerial).equals(gaugeDecoded.get("ActorSerial")), "0x221A actor serial matches");
+    check(
+        Double.valueOf(0.0).equals(findStatusEntry(gaugeDecoded, "CurrentToughnessGauge")),
+        "0x221A current toughness gauge is 0 on lethal break");
+
+    var flagDecoded = org.jfzr.protocol.NativeStructuredCodec.decode(27309, sent.get(1).body()).values();
+    check(Long.valueOf(npcSerial).equals(flagDecoded.get("ActorSerial")), "0x6AAD actor serial matches");
+    check(
+        "true".equals(findStatusEntry(flagDecoded, "AiAttackedBySuperArmorCrash")),
+        "0x6AAD AiAttackedBySuperArmorCrash=true on lethal break");
+    check(
+        "false".equals(findStatusEntry(flagDecoded, "SuperArmor")),
+        "0x6AAD SuperArmor=false on lethal break");
+    check(
+        room.toughness().snapshot(npcSerial, now + 10_000_000L) == null,
+        "toughness target removed after emitting lethal break frames");
+  }
+
+  private static void verifyTransientBreakThenRecoveryPreservesOrder() throws Exception {
+    StageCombatState room = new StageCombatState();
+    Session session = new Session("p12-transient-break", null, Stage.GAME);
+    session.playerSerial(101);
+    int npcSerial = 7002;
+    long now = 2_000_000_000L;
+    setFixtureMonsterHp(room, npcSerial, 10_000.0);
+    configureFixtureToughnessTarget(
+        room.toughness(),
+        npcSerial,
+        100.0,
+        Map.of("TG_Off_ResetTime", "0.01", "TG_UnhitableTime", "0"),
+        now);
+    room.toughness().drain(now);
+
+    List<Packet> timeline = new ArrayList<>();
+    boolean applied =
+        invokeFinishProjectileContact(
+            room,
+            session,
+            (opcode, body) -> timeline.add(new Packet(opcode, body)),
+            npcSerial,
+            101,
+            true,
+            npcSerial,
+            null,
+            false,
+            now + 1_000_000L,
+            500.0);
+    check(applied, "non-lethal break hit applied");
+
+    long afterRecovery = now + 30_000_000L;
+    for (var snap : room.toughness().drain(afterRecovery)) {
+      timeline.addAll(org.jfzr.combat.CombatFeedbackSync.frames(snap));
+    }
+
+    List<String> crashSequence = new ArrayList<>();
+    for (Packet pkt : timeline) {
+      if (pkt.opcode() == 27309) {
+        var decoded = org.jfzr.protocol.NativeStructuredCodec.decode(27309, pkt.body()).values();
+        crashSequence.add(String.valueOf(findStatusEntry(decoded, "AiAttackedBySuperArmorCrash")));
+      }
+    }
+    check(crashSequence.size() == 2, "transient break + recovery emits two 0x6AAD frames");
+    check("true".equals(crashSequence.get(0)), "break edge frame arrives first (crash=true)");
+    check("false".equals(crashSequence.get(1)), "recovery frame arrives second (crash=false)");
+
+    int ordinarySerial = 7003;
+    setFixtureMonsterHp(room, ordinarySerial, 10_000.0);
+    configureFixtureToughnessTarget(
+        room.toughness(),
+        ordinarySerial,
+        10_000.0,
+        Map.of("TG_Off_ResetTime", "5", "TG_UnhitableTime", "0"),
+        now);
+    room.toughness().drain(now);
+    List<Packet> ordinarySent = new ArrayList<>();
+    invokeFinishProjectileContact(
+        room,
+        session,
+        (opcode, body) -> ordinarySent.add(new Packet(opcode, body)),
+        ordinarySerial,
+        101,
+        true,
+        ordinarySerial,
+        null,
+        false,
+        now + 40_000_000L,
+        10.0);
+    boolean ordinaryEmittedToughness =
+        ordinarySent.stream().anyMatch(p -> p.opcode() == 8730 || p.opcode() == 27309);
+    check(
+        !ordinaryEmittedToughness,
+        "ordinary non-break surviving hit remains throttled for outer flush");
+  }
+
+  private static void verifyCombatFeedbackSyncScheduleIsolatesRuntimeException() throws Exception {
+    Method scheduleMethod =
+        org.jfzr.combat.CombatFeedbackSync.class.getDeclaredMethod(
+            "schedule",
+            io.netty.util.concurrent.EventExecutor.class,
+            java.util.function.BooleanSupplier.class,
+            Runnable.class,
+            Runnable.class,
+            int.class);
+    scheduleMethod.setAccessible(true);
+
+    EmbeddedChannel channel = new EmbeddedChannel();
+    try {
+      channel.freezeTime();
+      var active = new java.util.concurrent.atomic.AtomicBoolean(true);
+      var attempts = new java.util.concurrent.atomic.AtomicInteger();
+      var successes = new java.util.concurrent.atomic.AtomicInteger();
+      var stopped = new java.util.concurrent.atomic.AtomicBoolean();
+
+      Runnable flakyPublish =
+          () -> {
+            int n = attempts.incrementAndGet();
+            if (n <= 2) {
+              throw new IllegalStateException("synthetic transient flush error #" + n);
+            }
+            successes.incrementAndGet();
+            if (n >= 4) {
+              active.set(false);
+            }
+          };
+
+      scheduleMethod.invoke(
+          null,
+          channel.eventLoop(),
+          (java.util.function.BooleanSupplier) active::get,
+          flakyPublish,
+          (Runnable) () -> stopped.set(true),
+          50);
+
+      channel.runPendingTasks();
+      channel.runScheduledPendingTasks();
+      check(attempts.get() == 1 && !stopped.get(), "first RuntimeException does not stop schedule");
+
+      channel.advanceTimeBy(50, java.util.concurrent.TimeUnit.MILLISECONDS);
+      channel.runScheduledPendingTasks();
+      check(attempts.get() == 2 && !stopped.get(), "second RuntimeException does not stop schedule");
+
+      channel.advanceTimeBy(50, java.util.concurrent.TimeUnit.MILLISECONDS);
+      channel.runScheduledPendingTasks();
+      check(
+          attempts.get() == 3 && successes.get() == 1 && !stopped.get(),
+          "third tick succeeds after transient failures");
+
+      channel.advanceTimeBy(50, java.util.concurrent.TimeUnit.MILLISECONDS);
+      channel.runScheduledPendingTasks();
+      check(attempts.get() == 4 && successes.get() == 2, "fourth tick runs and deactivates");
+
+      channel.advanceTimeBy(50, java.util.concurrent.TimeUnit.MILLISECONDS);
+      channel.runScheduledPendingTasks();
+      check(stopped.get(), "schedule stops cleanly once active returns false");
+
+      // Persistent failures cancel at MAX_CONSECUTIVE_FAILURES (5)
+      var persistentAttempts = new java.util.concurrent.atomic.AtomicInteger();
+      var persistentStopped = new java.util.concurrent.atomic.AtomicBoolean();
+      scheduleMethod.invoke(
+          null,
+          channel.eventLoop(),
+          (java.util.function.BooleanSupplier) () -> true,
+          (Runnable)
+              () -> {
+                persistentAttempts.incrementAndGet();
+                throw new IllegalStateException("persistent failure");
+              },
+          (Runnable) () -> persistentStopped.set(true),
+          50);
+
+      channel.runPendingTasks();
+      channel.runScheduledPendingTasks();
+      for (int i = 0; i < 6; i++) {
+        channel.advanceTimeBy(50, java.util.concurrent.TimeUnit.MILLISECONDS);
+        channel.runScheduledPendingTasks();
+      }
+      check(
+          persistentAttempts.get() == 5 && persistentStopped.get(),
+          "schedule cancels after 5 consecutive RuntimeExceptions");
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  private static void verifyStageWaveRepliesResetAndDeterministicOrder() throws Exception {
+    StageCombatState room = new StageCombatState();
+    room.setWavePlayer(4242);
+    check(room.wavePlayerSerial() == 4242, "wave player serial recorded");
+
+    Field repliesField = StageCombatState.class.getDeclaredField("detachedWaveReplies");
+    repliesField.setAccessible(true);
+    Object replies = repliesField.get(room);
+    Field bodiesField = replies.getClass().getDeclaredField("bodies");
+    bodiesField.setAccessible(true);
+    @SuppressWarnings("unchecked")
+    Map<Integer, byte[]> bodies = (Map<Integer, byte[]>) bodiesField.get(replies);
+    Field ackField = replies.getClass().getDeclaredField("ack");
+    ackField.setAccessible(true);
+
+    int[] insertionOrder = {3003, 1001, 2002, 4004, 1500, 999};
+    for (int serial : insertionOrder) {
+      bodies.put(serial, new byte[] {(byte) (serial & 0xFF)});
+    }
+    ackField.set(replies, new byte[] {1, 2, 3});
+
+    Map<Integer, byte[]> taken = room.takeWaveBodies();
+    List<Integer> actualKeys = new ArrayList<>(taken.keySet());
+    List<Integer> expectedKeys = new ArrayList<>();
+    for (int serial : insertionOrder) {
+      expectedKeys.add(serial);
+    }
+    check(expectedKeys.equals(actualKeys), "takeWaveBodies preserves deterministic insertion order");
+    check(room.takeWaveBodies().isEmpty(), "takeWaveBodies clears bodies after take");
+
+    bodies.put(5005, new byte[] {9});
+    ackField.set(replies, new byte[] {4, 5});
+    room.resetSectorClear();
+    check(room.wavePlayerSerial() == 0, "resetSectorClear clears detachedWaveReplies.owner to 0");
+    check(room.takeWaveBodies().isEmpty(), "resetSectorClear clears detachedWaveReplies.bodies");
+    check(room.takeF8ec() == null, "resetSectorClear clears detachedWaveReplies.ack");
+  }
+
+  private static void verifyCatalogWireFormatContracts() throws Exception {
+    // 1. Verify p12_s2c_catalog.tsv schema presence and real wire round-trip for catalog-backed combat opcodes
+    int[] catalogOpcodes = {
+      P12CombatReports.OP_DAMAGE,
+      P12CombatReports.OP_HEAL,
+      P12CombatReports.OP_CHANGE_HP_RESULTS,
+      P12CombatReports.OP_CHANGE_MP_RESULTS,
+      P12CombatReports.OP_REBIRTH_POS,
+      P12CombatReports.OP_START_AIR,
+      P12CombatReports.OP_RESERVE_AIR,
+      P12CombatReports.OP_CANCEL_AIR,
+      P12CombatReports.OP_POSITION_SYNC,
+      P12CombatReports.OP_HIT_EVENT_OPT,
+      P12CombatReports.OP_EVENT_OPT,
+      P12CombatReports.OP_FALLING_ACTORS,
+      P12CombatReports.OP_PROJ_BOUND,
+      P12CombatReports.OP_DESTROY_PROJ,
+      P12CombatReports.OP_DETACH_ALL,
+      P12CombatReports.OP_DETACH_BY_ID,
+      P12CombatReports.OP_DETACH,
+      P12CombatReports.OP_DETACH_BY_CAT,
+      P12CombatReports.OP_REMOVE_FLOOR,
+      P12CombatReports.OP_ADD_FLOOR,
+      P12CombatReports.OP_CHANGE_FLOOR,
+      P12CombatReports.OP_DEADLY_GAUGE
+    };
+    for (int op : catalogOpcodes) {
+      check(P12BinaryWireCodec.s2cSchema(op) != null, "catalog contains schema for op=" + op);
+    }
+
+    // 2. Real catalog-encoded Damage & Heal packets decode through P12CombatReports decoders
+    Packet wireDamage =
+        P12BinaryWireCodec.encodeS2c(
+            P12CombatReports.OP_DAMAGE,
+            Map.of(
+                "TargetSerial", 9001,
+                "AttackerSerial", 700,
+                "ChangeHpInfoHash", 0x10203040,
+                "CallType", 2,
+                "CallSerial", 55,
+                "ShowUi", true));
+    P12CombatReports.DamageReport dmgDec = P12CombatReports.decodeDamage(wireDamage.body());
+    check(
+        dmgDec != null
+            && dmgDec.targetSerial() == 9001
+            && dmgDec.attackerSerial() == 700
+            && dmgDec.changeHpInfoHash() == 0x10203040
+            && dmgDec.callType() == 2
+            && dmgDec.callSerial() == 55
+            && dmgDec.showUi()
+            && dmgDec.tailBytes() == 8,
+        "catalog-encoded OP_DAMAGE decodes cleanly with 8B empty array tail");
+
+    Packet wireHeal =
+        P12BinaryWireCodec.encodeS2c(
+            P12CombatReports.OP_HEAL, Map.of("Serial", 700, "DeltaHp", 450L, "ShowUi", true));
+    P12CombatReports.HealReport healDec = P12CombatReports.decodeHeal(wireHeal.body());
+    check(
+        healDec != null
+            && healDec.serial() == 700L
+            && healDec.deltaHp() == 450L
+            && healDec.showUi()
+            && healDec.tailBytes() == 0,
+        "catalog-encoded OP_HEAL decodes cleanly with 0B tail");
+
+    // 3. Real catalog-encoded RebirthPositionSync, PositionSync, DeadlyGauge, DetachAll/ById/ByCat
+    Session wireSession = new Session("p12-wire-catalog", null, Stage.GAME);
+    wireSession.playerSerial(808);
+    try (BuffTickScheduler buffs = new BuffTickScheduler(null, null)) {
+      Packet wirePos =
+          P12BinaryWireCodec.encodeS2c(
+              P12CombatReports.OP_POSITION_SYNC,
+              Map.of("Serial", 808, "Position", new float[] {30.5F, 1.5F, -12.0F}, "TimeStamp", 2000));
+      check(wirePos.body().length == 20, "catalog PositionSyncPacket is 20 bytes");
+      check(P12CombatReports.handle(wireSession, wirePos, buffs, null), "catalog PositionSync handled");
+      check(
+          P12CombatReports.stateOf(wireSession).lastPosition[0] == 30.5F
+              && P12CombatReports.stateOf(wireSession).lastPositionTimestamp == 2000,
+          "catalog PositionSync updates lastPosition and timestamp");
+
+      P12CombatReports.authorizeRebirth(wireSession);
+      Packet wireRebirth =
+          P12BinaryWireCodec.encodeS2c(
+              P12CombatReports.OP_REBIRTH_POS,
+              Map.of(
+                  "Serial", 808,
+                  "Position", new float[] {40.0F, 0.0F, 50.0F},
+                  "Direction", new float[] {0.0F, 0.0F, 1.0F}));
+      check(wireRebirth.body().length == 28, "catalog RebirthPositionSyncPacket is 28 bytes");
+      check(P12CombatReports.handle(wireSession, wireRebirth, buffs, null), "catalog RebirthPos handled");
+      check(
+          P12CombatReports.stateOf(wireSession).lastPosition[0] == 40.0F
+              && P12CombatReports.stateOf(wireSession).lastDirection[2] == 1.0F,
+          "catalog RebirthPos updates pose");
+
+      Packet wireGauge =
+          P12BinaryWireCodec.encodeS2c(
+              P12CombatReports.OP_DEADLY_GAUGE,
+              Map.of("Serial", 808, "OldFullGauge", 10, "NewFullGauge", 65));
+      check(wireGauge.body().length == 12, "catalog DeadlySkillFullGaugeChanged is 12 bytes");
+      check(P12CombatReports.handle(wireSession, wireGauge, buffs, null), "catalog DeadlyGauge handled");
+      check(P12CombatReports.stateOf(wireSession).deadlyGauge == 65, "catalog DeadlyGauge updates value");
+
+      // 4. Floor opcodes with 4-byte Key struct_hdr (tag16=12769, type16=54659) from p12_s2c_catalog.tsv
+      int[] floorOps = {
+        P12CombatReports.OP_REMOVE_FLOOR,
+        P12CombatReports.OP_ADD_FLOOR,
+        P12CombatReports.OP_CHANGE_FLOOR
+      };
+      for (int floorOp : floorOps) {
+        var schema = P12BinaryWireCodec.s2cSchema(floorOp);
+        var keyField = schema.fields().getFirst();
+        check(
+            "Key".equals(keyField.name())
+                && "struct_hdr".equals(keyField.type())
+                && keyField.tag16() == 12769
+                && keyField.type16() == 54659,
+            "catalog floor op " + floorOp + " begins with 4-byte Key struct_hdr(12769, 54659)");
+      }
+
+      Packet wireRemoveFloor =
+          P12BinaryWireCodec.encodeS2c(
+              P12CombatReports.OP_REMOVE_FLOOR, Map.of("Creator", 808, "Serial", 44));
+      check(wireRemoveFloor.body().length == 12, "catalog RemoveBuffFloor is 4B Key + 8B Creator/Serial");
+      PacketReader rmReader = new PacketReader(wireRemoveFloor.body());
+      check(
+          rmReader.u16() == 12769 && rmReader.u16() == 54659 && rmReader.u32() == 808L && rmReader.u32() == 44L,
+          "catalog RemoveBuffFloor wire bytes match Key struct_hdr + Creator + Serial");
+      Map<String, Object> rmDecoded =
+          P12BinaryWireCodec.decodeS2c(P12CombatReports.OP_REMOVE_FLOOR, wireRemoveFloor.body());
+      check(
+          ((Number) rmDecoded.get("Creator")).intValue() == 808
+              && ((Number) rmDecoded.get("Serial")).intValue() == 44,
+          "catalog RemoveBuffFloor decodeS2c round-trip");
+      check(P12CombatReports.handle(wireSession, wireRemoveFloor, buffs, null), "catalog RemoveBuffFloor handled");
+
+      Packet wireChangeFloor =
+          P12BinaryWireCodec.encodeS2c(
+              P12CombatReports.OP_CHANGE_FLOOR,
+              Map.of(
+                  "Creator", 808,
+                  "Serial", 44,
+                  "Position", new float[] {10.0F, 2.0F, -5.0F},
+                  "Direction", new float[] {0.0F, 0.0F, 1.0F}));
+      check(wireChangeFloor.body().length == 36, "catalog ChangeBuffFloorEffect is 4B Key + 32B payload");
+      Map<String, Object> chDecoded =
+          P12BinaryWireCodec.decodeS2c(P12CombatReports.OP_CHANGE_FLOOR, wireChangeFloor.body());
+      check(
+          ((Number) chDecoded.get("Creator")).intValue() == 808
+              && ((Number) chDecoded.get("Serial")).intValue() == 44,
+          "catalog ChangeBuffFloorEffect decodeS2c round-trip");
+      check(P12CombatReports.handle(wireSession, wireChangeFloor, buffs, null), "catalog ChangeBuffFloor handled");
+
+      Packet wireAddFloor =
+          P12BinaryWireCodec.encodeS2c(
+              P12CombatReports.OP_ADD_FLOOR,
+              Map.of("Creator", 808, "Serial", 44, "InfoId", "FL_ICE", "Duration", 15.0F));
+      PacketReader addReader = new PacketReader(wireAddFloor.body());
+      check(
+          addReader.u16() == 12769 && addReader.u16() == 54659,
+          "catalog _AddBuffFloor begins with 4B Key struct_hdr");
+      Map<String, Object> addDecoded =
+          P12BinaryWireCodec.decodeS2c(P12CombatReports.OP_ADD_FLOOR, wireAddFloor.body());
+      check(
+          "FL_ICE".equals(addDecoded.get("InfoId"))
+              && ((Number) addDecoded.get("Duration")).floatValue() == 15.0F,
+          "catalog _AddBuffFloor decodeS2c round-trip");
+      check(P12CombatReports.handle(wireSession, wireAddFloor, buffs, null), "catalog _AddBuffFloor handled");
+    } finally {
+      P12CombatReports.clearState(wireSession);
+    }
+  }
+
+  @SuppressWarnings("deprecation")
+  private static void verifyS2cPresentationEncoders() {
+    // 1. encodeDropItemPacket (10-arg real coordinates) aligned with GroundLootCodec contract
+    P12ItemWireHelper.ItemData item = P12ItemWireHelper.ItemData.empty();
+    Packet dropPkt =
+        P12CombatReports.encodeDropItemPacket(
+            444, 700, item, 3, 215.25F, 4.5F, -88.75F, 0.6F, 0.0F, 0.8F);
+    check(dropPkt.opcode() == P12ConditionalS2cCodec.OP_DROP_ITEM, "0x927A opcode");
+    P12ConditionalS2cCodec.DropItemData dropDec =
+        P12ConditionalS2cCodec.decodeDropItem(dropPkt.body());
+    check(dropDec.itemExists(), "non-null item sets itemExists=true");
+    check(dropDec.ownerSerial() == 700 && dropDec.dropNpcRankType() == 3, "owner & rank preserved");
+    P12ConditionalS2cCodec.ActorData actor = dropDec.actor();
+    check(actor.serial() == 444, "drop actor serial preserved");
+    check(actor.actorId().isEmpty(), "drop actorId empty matching GroundLootCodec");
+    check(actor.actionListId().isEmpty(), "drop actionListId empty matching GroundLootCodec");
+    check(
+        actor.posX() == 215.25F && actor.posY() == 4.5F && actor.posZ() == -88.75F,
+        "drop real world position preserved");
+    check(
+        actor.dirX() == 0.6F && actor.dirY() == 0.0F && actor.dirZ() == 0.8F,
+        "drop real direction preserved");
+    check(
+        actor.scaleX() == 1.0F && actor.scaleY() == 1.0F && actor.scaleZ() == 1.0F,
+        "drop scale (1,1,1) matching GroundLootCodec");
+    check(
+        actor.objectType() == 4
+            && "UNKNOWN".equals(actor.team())
+            && actor.collisionGroup() == 214780095
+            && actor.level() == 1
+            && !actor.controllable(),
+        "drop actor metadata matches GroundLootCodec.drops contract");
+
+    // Cross-check parity against GroundLootCodec.drops / GroundLootCodec.readDrops
+    var weapon =
+        new EquipmentCodec.Weapon(
+            ItemHash.of("Ore"), 444, 1, "Common", 0.0F, 0.0F, 0, new TreeMap<>(), Map.of());
+    byte[] groundBytes =
+        GroundLootCodec.drops(
+            List.of(
+                new GroundLootCodec.Drop(
+                    444, 215.25F, 4.5F, -88.75F, 0.6F, 0.0F, 0.8F, 700, 3,
+                    StageSettlementCodec.item(weapon, 0L))));
+    GroundLootCodec.Drop groundDec = GroundLootCodec.readDrops(groundBytes).getFirst();
+    check(
+        groundDec.serial() == actor.serial()
+            && groundDec.x() == actor.posX()
+            && groundDec.y() == actor.posY()
+            && groundDec.z() == actor.posZ()
+            && groundDec.dx() == actor.dirX()
+            && groundDec.dy() == actor.dirY()
+            && groundDec.dz() == actor.dirZ()
+            && groundDec.owner() == dropDec.ownerSerial()
+            && groundDec.rank() == dropDec.dropNpcRankType(),
+        "0x927A real-coordinate drop aligns with GroundLootCodec 0x75A0 contract");
+
+    // 2. encodeDropItemPacket with item == null preserves legal empty drop branch (itemExists=false)
+    Packet emptyDropPkt =
+        P12CombatReports.encodeDropItemPacket(
+            445, 700, null, 1, 10.0F, 0.0F, 20.0F, 0.0F, 0.0F, 1.0F);
+    P12ConditionalS2cCodec.DropItemData emptyDropDec =
+        P12ConditionalS2cCodec.decodeDropItem(emptyDropPkt.body());
+    check(
+        !emptyDropDec.itemExists()
+            && emptyDropDec.itemInstance() == null
+            && emptyDropDec.actor().actorId().isEmpty()
+            && emptyDropDec.actor().posX() == 10.0F
+            && emptyDropDec.actor().posZ() == 20.0F,
+        "null item preserves itemExists=false with real coordinates");
+
+    // 3. Non-finite coordinates/direction throw IllegalArgumentException for all 6 components
+    float[][] nonFiniteCases = {
+      {Float.NaN, 0.0F, 0.0F, 0.0F, 0.0F, 1.0F},
+      {0.0F, Float.POSITIVE_INFINITY, 0.0F, 0.0F, 0.0F, 1.0F},
+      {0.0F, 0.0F, Float.NEGATIVE_INFINITY, 0.0F, 0.0F, 1.0F},
+      {0.0F, 0.0F, 0.0F, Float.NaN, 0.0F, 1.0F},
+      {0.0F, 0.0F, 0.0F, 0.0F, Float.POSITIVE_INFINITY, 1.0F},
+      {0.0F, 0.0F, 0.0F, 0.0F, 0.0F, Float.NEGATIVE_INFINITY}
+    };
+    for (int i = 0; i < nonFiniteCases.length; i++) {
+      float[] c = nonFiniteCases[i];
+      boolean rejected = false;
+      try {
+        P12CombatReports.encodeDropItemPacket(446, 700, item, 1, c[0], c[1], c[2], c[3], c[4], c[5]);
+      } catch (IllegalArgumentException expected) {
+        rejected = true;
+      }
+      check(rejected, "encodeDropItemPacket rejects non-finite component index=" + i);
+    }
+
+    // 4. Legacy 4-arg @Deprecated overload forwards to origin with empty actorId (no "DropActor")
+    Packet legacyDrop = P12CombatReports.encodeDropItemPacket(447, 700, item, 1);
+    P12ConditionalS2cCodec.DropItemData legacyDec =
+        P12ConditionalS2cCodec.decodeDropItem(legacyDrop.body());
+    check(
+        legacyDec.actor().actorId().isEmpty()
+            && legacyDec.actor().posX() == 0.0F
+            && legacyDec.actor().posY() == 0.0F
+            && legacyDec.actor().posZ() == 0.0F
+            && legacyDec.actor().dirZ() == 1.0F,
+        "legacy 4-arg encodeDropItemPacket forwards with empty actorId and origin fallback");
+
+    // 5. encodeActionSyncPacket round-trip
+    var syncInput =
+        P12ConditionalS2cCodec.ActionSyncData.passive(700, 12, 0xABCD, Map.of("Mode", "Dash"));
+    Packet actionPkt = P12CombatReports.encodeActionSyncPacket(syncInput);
+    check(actionPkt.opcode() == P12ConditionalS2cCodec.OP_ACTION_SYNC, "0x66DC opcode");
+    P12ConditionalS2cCodec.ActionSyncData syncDec =
+        P12ConditionalS2cCodec.decodeActionSync(P12ConditionalS2cCodec.OP_ACTION_SYNC, actionPkt.body());
+    check(
+        syncDec.serial() == 700
+            && syncDec.actionSerial() == 12
+            && syncDec.actionHash() == 0xABCD
+            && "Dash".equals(syncDec.params().get("Mode")),
+        "encodeActionSyncPacket round-trip");
+
+    // 6. encodeProjectileHitPacket (@Deprecated 22-byte private-server test boundary)
+    Packet hitPkt =
+        P12CombatReports.encodeProjectileHitPacket(
+            new P12ConditionalS2cCodec.ProjectileHitData(
+                List.of(new P12ConditionalS2cCodec.HitInfoEntry(9001, 700, 4321L, true, true, 3))));
+    check(hitPkt.opcode() == P12ConditionalS2cCodec.OP_PROJECTILE_HIT, "0xCC65 opcode");
+    P12ConditionalS2cCodec.ProjectileHitData hitDec =
+        P12ConditionalS2cCodec.decodeProjectileHit(hitPkt.body());
+    check(
+        hitDec.hits().size() == 1
+            && hitDec.hits().getFirst().targetSerial() == 9001
+            && hitDec.hits().getFirst().damage() == 4321L
+            && hitDec.hits().getFirst().critical()
+            && hitDec.hits().getFirst().backAttack(),
+        "encodeProjectileHitPacket 22B private-server round-trip");
+    Packet emptyHitPkt =
+        P12CombatReports.encodeProjectileHitPacket(
+            new P12ConditionalS2cCodec.ProjectileHitData(List.of()));
+    check(
+        P12ConditionalS2cCodec.decodeProjectileHit(emptyHitPkt.body()).hits().isEmpty(),
+        "encodeProjectileHitPacket empty hits round-trip");
+  }
+
+  private static void verifyCombatReportValuesBoundaries() throws Exception {
+    Class<?> valuesClass = Class.forName("org.jfzr.feature.CombatReportValues");
+    Method readTrailingCount = valuesClass.getDeclaredMethod("readTrailingCount", byte[].class);
+    Method readWstr = valuesClass.getDeclaredMethod("readWstr", PacketReader.class);
+    Method readF32 = valuesClass.getDeclaredMethod("readF32", PacketReader.class);
+    readTrailingCount.setAccessible(true);
+    readWstr.setAccessible(true);
+    readF32.setAccessible(true);
+
+    // 1. readTrailingCount boundaries
+    check(((int) readTrailingCount.invoke(null, (Object) new byte[0])) == 0, "readTrailingCount 0B -> 0");
+    check(((int) readTrailingCount.invoke(null, (Object) new byte[7])) == 0, "readTrailingCount 7B -> 0");
+    byte[] countBody = new PacketWriter().u32(0x1234).u32(19).toByteArray();
+    check(((int) readTrailingCount.invoke(null, (Object) countBody)) == 19, "readTrailingCount normal");
+    byte[] zeroCount = new PacketWriter().u32(0x1234).u32(0).toByteArray();
+    check(((int) readTrailingCount.invoke(null, (Object) zeroCount)) == 0, "readTrailingCount zero");
+
+    // 2. readWstr boundaries: < 2B, 0 units, overflow units, ASCII with/without NUL, Chinese UTF-16LE
+    check("".equals(readWstr.invoke(null, new PacketReader(new byte[1]))), "readWstr < 2B -> empty");
+    check(
+        "".equals(readWstr.invoke(null, new PacketReader(new PacketWriter().u16(0).toByteArray()))),
+        "readWstr 0 units -> empty");
+    check(
+        "".equals(
+            readWstr.invoke(null, new PacketReader(new PacketWriter().u16(10).u16(0x41).toByteArray()))),
+        "readWstr truncated units -> empty");
+    check(
+        "BUFF_OK".equals(readWstr.invoke(null, new PacketReader(RoleListBuilder.wstr("BUFF_OK")))),
+        "readWstr strips trailing UTF-16LE NUL");
+    byte[] rawNoNull = "RAW".getBytes(StandardCharsets.UTF_16LE);
+    byte[] noNullWstr = new PacketWriter().u16(3).bytes(rawNoNull).toByteArray();
+    check("RAW".equals(readWstr.invoke(null, new PacketReader(noNullWstr))), "readWstr without NUL");
+    check(
+        "火焰地面".equals(readWstr.invoke(null, new PacketReader(RoleListBuilder.wstr("火焰地面")))),
+        "readWstr decodes Chinese UTF-16LE");
+
+    // 3. readF32 boundaries: zero, negative, positive, NaN, +Infinity
+    byte[] floats =
+        new PacketWriter()
+            .f32(0.0F)
+            .f32(-45.25F)
+            .f32(120.5F)
+            .f32(Float.NaN)
+            .f32(Float.POSITIVE_INFINITY)
+            .toByteArray();
+    PacketReader fr = new PacketReader(floats);
+    check(((float) readF32.invoke(null, fr)) == 0.0F, "readF32 0.0F");
+    check(((float) readF32.invoke(null, fr)) == -45.25F, "readF32 -45.25F");
+    check(((float) readF32.invoke(null, fr)) == 120.5F, "readF32 120.5F");
+    check(Float.isNaN((float) readF32.invoke(null, fr)), "readF32 NaN");
+    check(Float.isInfinite((float) readF32.invoke(null, fr)), "readF32 +Infinity");
+  }
+  private static Path createMinimalFormulaResourceRoot() throws Exception {
+    Path root = Files.createTempDirectory("p12-crit-back-res-");
+    Path formulaDir = root.resolve("Common/Script/Formula");
+    Path stageDir = root.resolve("Common/Database/Stage");
+    Files.createDirectories(formulaDir);
+    Files.createDirectories(stageDir);
+    Files.writeString(
+        formulaDir.resolve("NpcStatus.lua"),
+        "NpcStatus[\"MaxHp\"][1].Basis = 1000;\n");
+    Files.writeString(
+        formulaDir.resolve("RequiredValueTable.lua"),
+        """
+        RequiredArmorList[1] = 100;
+        Armor_BaseProbability = 0.0;
+        Armor_DeltaPerValueDiff = 0.0;
+        Armor_Min = 0.0;
+        Armor_Max = 0.0;
+        RequiredCriticalRatingList[1] = 100;
+        CriticalRating_BaseProbability = 0.0;
+        CriticalRating_DeltaPerValueDiff = 0.0;
+        CriticalRating_Min = 0.0;
+        CriticalRating_Max = 0.0;
+        RequiredEvadeCriticalRatingList[1] = 100;
+        EvadeCriticalRating_BaseProbability = 0.0;
+        EvadeCriticalRating_DeltaPerValueDiff = 0.0;
+        EvadeCriticalRating_Min = 0.0;
+        EvadeCriticalRating_Max = 0.0;
+        """);
+    Files.writeString(
+        stageDir.resolve("StageDifficultySettings.xml"),
+        "<Root><StageDifficultySettings><item><Id value=\"NORMAL\"/>"
+            + "<StatusIncreaseRate><item><key value=\"MaxHp\"/><value value=\"1.0\"/></item>"
+            + "</StatusIncreaseRate></item></StageDifficultySettings></Root>");
+    return root;
+  }
+
+  private static void deleteTree(Path root) throws Exception {
+    if (root == null || !Files.exists(root)) {
+      return;
+    }
+    try (var walk = Files.walk(root)) {
+      for (Path path : walk.sorted(java.util.Comparator.reverseOrder()).toList()) {
+        Files.deleteIfExists(path);
+      }
+    }
+  }
+
+  @SuppressWarnings("unchecked")
+  private static void verifyAuthoritativeCriticalAndLiveNpcBackAttack() throws Exception {
+    Path resourceRoot = createMinimalFormulaResourceRoot();
+    try {
+      FormulaTables tables = FormulaTables.load(resourceRoot);
+      DamageFormulaEngine damageEngine = new DamageFormulaEngine(tables);
+
+      int playerSerial = 777;
+      int npcSerial = 9777;
+      int unknownSerial = 9888;
+      int deadSerial = 9999;
+
+      Session session = new Session("p12-crit-back-session", null, Stage.GAME);
+      session.villageEntry(false);
+      session.identityFrameSent(true);
+      session.playerSerial(playerSerial);
+      session.combatPlayerHp(500.0);
+      session.scenePosition(new float[] {50f, 0f, 0f});
+      session.sceneDirection(new float[] {1f, 0f, 0f});
+
+      StageCombatState room = new StageCombatState();
+      Field engineField = StageCombatState.class.getDeclaredField("damageEngine");
+      engineField.setAccessible(true);
+      engineField.set(room, damageEngine);
+      Field levelField = StageCombatState.class.getDeclaredField("roleLevel");
+      levelField.setAccessible(true);
+      levelField.setInt(room, 1);
+
+      Field rosterField = StageCombatState.class.getDeclaredField("roster");
+      rosterField.setAccessible(true);
+      Object roster = rosterField.get(room);
+      Field opponentsField = roster.getClass().getDeclaredField("opponents");
+      opponentsField.setAccessible(true);
+      Map<Integer, Object> opponents = (Map<Integer, Object>) opponentsField.get(roster);
+      Class<?> opponentClass = Class.forName("org.jfzr.protocol.StageMonsterRoster$Opponent");
+      var opponentCtor =
+          opponentClass.getDeclaredConstructor(String.class, NpcCombatStatsResolver.Stats.class);
+      opponentCtor.setAccessible(true);
+
+      var npcActor = new DamageFormulaEngine.Actor(1, false, "NORMAL", Map.of("Armor", 0.0));
+      var npcStats = new NpcCombatStatsResolver.Stats(1000L, npcActor);
+      opponents.put(npcSerial, opponentCtor.newInstance("GoblinWarrior", npcStats));
+      opponents.put(deadSerial, opponentCtor.newInstance("GoblinDead", npcStats));
+      room.monsterHp(npcSerial, 1000.0);
+      room.monsterHp(deadSerial, 0.0);
+      room.markDestroyed(new int[] {deadSerial});
+
+      Field geometryField = StageCombatState.class.getDeclaredField("geometry");
+      geometryField.setAccessible(true);
+      EncounterGeometry geometry = (EncounterGeometry) geometryField.get(room);
+      // NPC spawns at (100, 0) facing +X; dead NPC spawns at (110, 0) facing +X (non-zero coords).
+      geometry.npc(npcSerial, new EncounterGeometry.Pose(100, 0, 1, 0));
+      geometry.npc(deadSerial, new EncounterGeometry.Pose(110, 0, 1, 0));
+      session.lootPosition(npcSerial, new float[] {100f, 0f, 0f});
+      session.lootPosition(deadSerial, new float[] {110f, 0f, 0f});
+
+      // Anchor player at (50, 0) and step to (60, 0) facing +X -> behind spawn pose of npcSerial.
+      room.observeMotion(
+          session,
+          new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(playerSerial, 50f, 0f, 0f, 1000)));
+      room.observeMotion(
+          session,
+          new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(playerSerial, 60f, 0f, 0f, 1050)));
+      check(geometry.behind(npcSerial, System.nanoTime()), "player starts behind spawned NPC facing +X");
+
+      // 1. 100% critical hit from behind (non-lethal) -> 0xCC65 critical=true, backAttack=true, hitFlags=0.
+      session.actorStatusValues(Map.of("AttackPower", 100.0, "CriticalBonusRate", 1.0));
+      List<Packet> critBackPackets = new ArrayList<>();
+      byte[] hitPayload = projectileHitEntriesBody(new int[][] {{npcSerial, playerSerial}});
+      int applied =
+          room.onHitReport(
+              session, hitPayload, (op, body) -> critBackPackets.add(new Packet(op, body)));
+      check(applied == 1, "guaranteed crit hit applied");
+      Packet critHitPkt =
+          critBackPackets.stream()
+              .filter(p -> p.opcode() == P12ConditionalS2cCodec.OP_PROJECTILE_HIT)
+              .findFirst()
+              .orElse(null);
+      check(critHitPkt != null, "0xCC65 emitted for critical hit");
+      var critHit = P12ConditionalS2cCodec.decodeProjectileHit(critHitPkt.body()).hits().getFirst();
+      check(critHit.critical(), "0xCC65 HitInfoEntry.critical reflects authoritative critical=true");
+      check(critHit.backAttack(), "0xCC65 HitInfoEntry.backAttack reflects initial behind=true");
+      check(critHit.hitFlags() == 0, "non-lethal hit preserves hitFlags=0");
+
+      // 2. NPC moves toward -X (from x=100 to x=80): facing flips to -X, so player at x=60 is now in front.
+      room.observeMotion(
+          session,
+          new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(npcSerial, 80f, 0f, 0f, 1100)));
+      check(
+          !geometry.behind(npcSerial, System.nanoTime()),
+          "NPC turning toward -X invalidates stale spawn-based behind check");
+
+      // Vertical-only movement (dx=0, dz=0) must preserve NPC's updated -X facing.
+      room.observeMotion(
+          session,
+          new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(npcSerial, 80f, 120f, 0f, 1120)));
+      check(
+          !geometry.behind(npcSerial, System.nanoTime()),
+          "vertical-only NPC sample preserves updated facing");
+
+      // Unknown, destroyed, and OP_REBIRTH_POS samples must not mutate NPC geometry.
+      room.observeMotion(
+          session,
+          new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(unknownSerial, 50f, 0f, 0f, 1130)));
+      room.observeMotion(
+          session,
+          new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(deadSerial, 80f, 0f, 0f, 1140)));
+      room.observeMotion(
+          session,
+          new Packet(P12CombatReports.OP_REBIRTH_POS, rebirthPoseBody(npcSerial, 300f, 0f, 0f)));
+      check(
+          geometry.behind(deadSerial, System.nanoTime()),
+          "destroyed NPC motion sample does not overwrite geometry");
+      check(
+          !geometry.behind(npcSerial, System.nanoTime()),
+          "OP_REBIRTH_POS does not overwrite NPC geometry");
+
+      // 3. 0% critical hit from in front of turned NPC -> critical=false, backAttack=false.
+      session.actorStatusValues(Map.of("AttackPower", 100.0, "CriticalBonusRate", 0.0));
+      List<Packet> nonCritFrontPackets = new ArrayList<>();
+      int appliedNonCrit =
+          room.onHitReport(
+              session, hitPayload, (op, body) -> nonCritFrontPackets.add(new Packet(op, body)));
+      check(appliedNonCrit == 1, "non-crit front hit applied");
+      Packet nonCritPkt =
+          nonCritFrontPackets.stream()
+              .filter(p -> p.opcode() == P12ConditionalS2cCodec.OP_PROJECTILE_HIT)
+              .findFirst()
+              .orElse(null);
+      check(nonCritPkt != null, "0xCC65 emitted for non-crit front hit");
+      var nonCritHit = P12ConditionalS2cCodec.decodeProjectileHit(nonCritPkt.body()).hits().getFirst();
+      check(!nonCritHit.critical(), "0xCC65 HitInfoEntry.critical reflects authoritative critical=false");
+      check(!nonCritHit.backAttack(), "0xCC65 HitInfoEntry.backAttack reflects front hit after NPC turn");
+      check((nonCritHit.hitFlags() & 1) == 0, "non-lethal front hit preserves bit0=0");
+
+      // 4. Player flanks behind turned NPC (NPC at x=80 facing -X -> behind is +X side facing -X).
+      room.observeMotion(
+          session,
+          new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(playerSerial, 100f, 0f, 0f, 1200)));
+      room.observeMotion(
+          session,
+          new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(playerSerial, 95f, 0f, 0f, 1250)));
+      check(
+          geometry.behind(npcSerial, System.nanoTime()),
+          "flanking behind moved NPC facing -X restores behind=true");
+
+      // Lethal guaranteed critical back-attack -> critical=true, backAttack=true, hitFlags=1.
+      session.actorStatusValues(Map.of("AttackPower", 5000.0, "CriticalBonusRate", 1.0));
+      List<Packet> lethalPackets = new ArrayList<>();
+      int appliedLethal =
+          room.onHitReport(
+              session, hitPayload, (op, body) -> lethalPackets.add(new Packet(op, body)));
+      check(appliedLethal == 1, "lethal crit back-attack applied");
+      Packet lethalPkt =
+          lethalPackets.stream()
+              .filter(p -> p.opcode() == P12ConditionalS2cCodec.OP_PROJECTILE_HIT)
+              .findFirst()
+              .orElse(null);
+      check(lethalPkt != null, "0xCC65 emitted for lethal crit back-attack");
+      var lethalHit = P12ConditionalS2cCodec.decodeProjectileHit(lethalPkt.body()).hits().getFirst();
+      check(lethalHit.critical(), "lethal 0xCC65 HitInfoEntry.critical is true");
+      check(lethalHit.backAttack(), "lethal 0xCC65 HitInfoEntry.backAttack is true");
+      check((lethalHit.hitFlags() & 1) == 1, "lethal hit preserves bit0=1");
+    } finally {
+      deleteTree(resourceRoot);
+    }
+  }
+
+  private static byte[] buildSingleHitReport(int targetSerial, int attackerSerial) {
+    byte[] payload = new byte[8 + 109 + 3];
+    put32(payload, 0, StageCombatState.HIT_MAGIC);
+    put32(payload, 4, 1);
+    put32(payload, 8 + 8, targetSerial);
+    put32(payload, 8 + 12, attackerSerial);
+    return payload;
+  }
+
+  private static Path writeMinimalFormulaFixture() throws Exception {
+    Path root = Files.createTempDirectory("p12-combat-feedback-formula-");
+    Path formulaDir = root.resolve("Common/Script/Formula");
+    Path stageDir = root.resolve("Common/Database/Stage");
+    Files.createDirectories(formulaDir);
+    Files.createDirectories(stageDir);
+    Files.writeString(formulaDir.resolve("NpcStatus.lua"), "NpcStatus[\"MaxHp\"][1].Basis = 1000;\n");
+    Files.writeString(
+        formulaDir.resolve("RequiredValueTable.lua"),
+        String.join(
+            "\n",
+            "RequiredArmorList[1] = 100;",
+            "Armor_BaseProbability = 0.0;",
+            "Armor_DeltaPerValueDiff = 0.0;",
+            "Armor_Min = 0.0;",
+            "Armor_Max = 0.75;",
+            "RequiredCriticalRatingList[1] = 100;",
+            "CriticalRating_BaseProbability = 0.0;",
+            "CriticalRating_DeltaPerValueDiff = 0.5;",
+            "CriticalRating_Min = 0.0;",
+            "CriticalRating_Max = 1.0;",
+            "RequiredHitRatingList[1] = 100;",
+            "HitRating_BaseProbability = 1.0;",
+            "HitRating_DeltaPerValueDiff = 0.0;",
+            "HitRating_Min = 0.0;",
+            "HitRating_Max = 1.0;",
+            "RequiredEvadeRatingList[1] = 100;",
+            "EvadeRating_BaseProbability = 0.0;",
+            "EvadeRating_DeltaPerValueDiff = 0.0;",
+            "EvadeRating_Min = 0.0;",
+            "EvadeRating_Max = 1.0;",
+            "RequiredEvadeCriticalRatingList[1] = 100;",
+            "EvadeCriticalRating_BaseProbability = 0.0;",
+            "EvadeCriticalRating_DeltaPerValueDiff = 0.0;",
+            "EvadeCriticalRating_Min = 0.0;",
+            "EvadeCriticalRating_Max = 1.0;\n"));
+    Files.writeString(
+        stageDir.resolve("StageDifficultySettings.xml"),
+        "<Root><StageDifficultySettings><item><Id value=\"NORMAL\"/>"
+            + "<StatusIncreaseRate/></item></StageDifficultySettings></Root>");
+    return root;
+  }
+
+  @SuppressWarnings("unchecked")
+  private static void bindTestOpponent(
+      StageCombatState room, int npcSerial, String npcId, long maxHp, Map<String, Double> stats)
+      throws Exception {
+    Field rosterField = StageCombatState.class.getDeclaredField("roster");
+    rosterField.setAccessible(true);
+    Object roster = rosterField.get(room);
+    Field opponentsField = roster.getClass().getDeclaredField("opponents");
+    opponentsField.setAccessible(true);
+    Map<Integer, Object> opponents = (Map<Integer, Object>) opponentsField.get(roster);
+    Class<?> opponentClass = Class.forName("org.jfzr.protocol.StageMonsterRoster$Opponent");
+    var opponentCtor =
+        opponentClass.getDeclaredConstructor(
+            String.class, org.jfzr.combat.NpcCombatStatsResolver.Stats.class);
+    opponentCtor.setAccessible(true);
+    var actor = new org.jfzr.combat.DamageFormulaEngine.Actor(1, false, "NORMAL", stats);
+    var npcStats = new org.jfzr.combat.NpcCombatStatsResolver.Stats(maxHp, actor);
+    opponents.put(npcSerial, opponentCtor.newInstance(npcId, npcStats));
+    room.monsterHp(npcSerial, (double) maxHp);
+  }
+
+  private static org.jfzr.protocol.P12ConditionalS2cCodec.HitInfoEntry dispatchAndDecodeHit(
+      StageCombatState room, Session session, int targetSerial, int attackerSerial) {
+    List<Packet> sent = new ArrayList<>();
+    int applied =
+        room.onHitReport(
+            session,
+            buildSingleHitReport(targetSerial, attackerSerial),
+            (op, body) -> sent.add(new Packet(op, body)));
+    check(applied == 1, "hit report applies single contact");
+    Packet hitPacket = null;
+    for (Packet pkt : sent) {
+      if (pkt.opcode() == org.jfzr.protocol.P12ConditionalS2cCodec.OP_PROJECTILE_HIT) {
+        hitPacket = pkt;
+      }
+    }
+    check(hitPacket != null, "0xCC65 ProjectileHit emitted");
+    var decoded = org.jfzr.protocol.P12ConditionalS2cCodec.decodeProjectileHit(hitPacket.body());
+    check(decoded.hits().size() == 1, "0xCC65 contains single HitInfoEntry");
+    return decoded.hits().get(0);
+  }
+
+  private static void verifyCombatFeedbackCritPoseAirborneCombo() throws Exception {
+    check(HitFeedbackValidator.airborne(1, 1.5, 1), "legacy airborne preserved for valid reach");
+    check(!HitFeedbackValidator.airborne(Double.NaN, 1, 2), "legacy airborne rejects NaN");
+    check(!HitFeedbackValidator.airborneAboveGround(0, 0, 0, 20, 400), "target at groundY not airborne");
+    check(!HitFeedbackValidator.airborneAboveGround(0, 19.9, 0, 20, 400), "target below minLift not airborne");
+    check(!HitFeedbackValidator.airborneAboveGround(0, 100, 0, 20, 50), "target beyond reach not airborne");
+    check(!HitFeedbackValidator.airborneAboveGround(Double.NaN, 100, 0, 20, 400), "NaN playerY rejected");
+    check(!HitFeedbackValidator.airborneAboveGround(0, Double.NaN, 0, 20, 400), "NaN targetY rejected");
+    check(!HitFeedbackValidator.airborneAboveGround(0, 100, Double.NaN, 20, 400), "NaN groundY rejected");
+    check(!HitFeedbackValidator.airborneAboveGround(0, 100, 0, 0, 400), "non-positive minLift rejected");
+    check(!HitFeedbackValidator.airborneAboveGround(0, 100, 0, 20, -1), "negative reach rejected");
+    check(HitFeedbackValidator.airborneAboveGround(0, 120, 0, 20, 400), "lifted target is airborne");
+
+    Path formulaRoot = writeMinimalFormulaFixture();
+    try {
+      var tables = org.jfzr.combat.FormulaTables.load(formulaRoot);
+      var engine = new org.jfzr.combat.DamageFormulaEngine(tables);
+      StageCombatState room = new StageCombatState();
+      Field engineField = StageCombatState.class.getDeclaredField("damageEngine");
+      engineField.setAccessible(true);
+      engineField.set(room, engine);
+      Field levelField = StageCombatState.class.getDeclaredField("roleLevel");
+      levelField.setAccessible(true);
+      levelField.setInt(room, 1);
+      int playerSerial = 700;
+      int npcSerial = 800;
+      Session session = new Session("p12-feedback-session", null, Stage.GAME);
+      session.playerSerial(playerSerial);
+      session.identityFrameSent(true);
+      session.villageEntry(false);
+      session.scenePosition(new float[] {10f, 0f, 30f});
+      session.sceneDirection(new float[] {0f, 0f, -1f});
+      session.actorStatusValues(
+          Map.of(
+              "MaxHp", 10000.0,
+              "AttackPower", 1000.0,
+              "CriticalBonusRate", 2.0,
+              "CriticalDamageRate", 2.0));
+      session.combatPlayerHp(10000.0);
+
+      // Register named NPC facing +Z at non-zero (10, 0, 0)
+      byte[] spawnFrame =
+          org.jfzr.protocol.NpcSpawnCodec.encode(
+              org.jfzr.protocol.NpcSpawnCodec.wave(
+                  "TestGoblin", "", npcSerial, 0, 10f, 0f, 0f, 0f, 1f, 10000L, 1f, 1f, 1f));
+      room.noteFrame(session, 1, org.jfzr.protocol.NpcSpawnCodec.CREATE_NPC, spawnFrame);
+      bindTestOpponent(room, npcSerial, "TestGoblin", 10000L, Map.of("AttackPower", 100.0, "Armor", 0.0));
+
+      // Anchor and accept player pose at (10, 0, 30) -> (10, 0, 25) facing -Z (in front of NPC facing +Z)
+      room.observeMotion(
+          session, new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(playerSerial, 10f, 0f, 30f, 100)));
+      room.observeMotion(
+          session, new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(playerSerial, 10f, 0f, 25f, 150)));
+
+      // 2. Authoritative critical passthrough (guaranteed crit) + front hit (not backAttack)
+      var critHit = dispatchAndDecodeHit(room, session, npcSerial, playerSerial);
+      check(critHit.critical(), "authoritative critical=true propagated to 0xCC65");
+      check(!critHit.backAttack(), "front attack against +Z NPC is not backAttack");
+      check((critHit.hitFlags() & 1) == 0, "non-kill hit has bit0=0");
+      check((critHit.hitFlags() & (1 << 2)) == 0, "grounded NPC has FLAG_AIRBORNE=0");
+
+      // Non-crit scenario
+      session.actorStatusValues(
+          Map.of(
+              "MaxHp", 10000.0,
+              "AttackPower", 1000.0,
+              "CriticalBonusRate", -10.0,
+              "CriticalDamageRate", 2.0));
+      var nonCritHit = dispatchAndDecodeHit(room, session, npcSerial, playerSerial);
+      check(!nonCritHit.critical(), "authoritative critical=false propagated to 0xCC65");
+
+      // 3. Real-time NPC motion turns NPC from +Z to -Z -> player at z=25 becomes backAttack
+      room.observeMotion(
+          session, new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(npcSerial, 10f, 0f, -20f, 200)));
+      var turnedBackHit = dispatchAndDecodeHit(room, session, npcSerial, playerSerial);
+      check(turnedBackHit.backAttack(), "NPC turning to -Z makes z=25 player hit a backAttack");
+
+      // Advance past 100ms unregistered melee rate window (3 hits/window) before next 3 hits.
+      Thread.sleep(110L);
+
+      // Move player within credit budget to front of -Z NPC (z=-45 -> z=-40 facing +Z) -> no longer backAttack
+      room.observeMotion(
+          session, new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(playerSerial, 10f, 0f, -45f, 250)));
+      room.observeMotion(
+          session, new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(playerSerial, 10f, 0f, -40f, 300)));
+      var turnedFrontHit = dispatchAndDecodeHit(room, session, npcSerial, playerSerial);
+      check(!turnedFrontHit.backAttack(), "former rear side is no longer backAttack after NPC turns");
+
+      // 4. Real-time airborne detection through StageProjectileContact
+      room.observeMotion(
+          session, new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(npcSerial, 10f, 120f, -20f, 350)));
+      var airHit = dispatchAndDecodeHit(room, session, npcSerial, playerSerial);
+      check((airHit.hitFlags() & (1 << 2)) != 0, "lifted NPC sets FLAG_AIRBORNE in 0xCC65");
+
+      room.observeMotion(
+          session, new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(npcSerial, 10f, 0f, -20f, 400)));
+      var landedHit = dispatchAndDecodeHit(room, session, npcSerial, playerSerial);
+      check((landedHit.hitFlags() & (1 << 2)) == 0, "landed NPC clears FLAG_AIRBORNE in 0xCC65");
+
+      // Advance past 100ms unregistered melee rate window before next 3 hits.
+      Thread.sleep(110L);
+
+      // 5. Dynamic counter window active -> FLAG_COUNTER set, then expired -> cleared
+      long now = System.nanoTime();
+      org.jfzr.protocol.StageCombatCoordinator.updateNpcCounterWindow(
+          room, npcSerial, true, now + 5_000_000_000L);
+      check(
+          org.jfzr.protocol.StageCombatCoordinator.isNpcCounterWindowActive(room, npcSerial, now),
+          "active counter window queries true");
+      var counterHit = dispatchAndDecodeHit(room, session, npcSerial, playerSerial);
+      check((counterHit.hitFlags() & (1 << 1)) != 0, "active counter window sets FLAG_COUNTER");
+
+      org.jfzr.protocol.StageCombatCoordinator.updateNpcCounterWindow(room, npcSerial, true, now - 1L);
+      check(
+          !org.jfzr.protocol.StageCombatCoordinator.isNpcCounterWindowActive(room, npcSerial, System.nanoTime()),
+          "expired counter window queries false");
+      var nonCounterHit = dispatchAndDecodeHit(room, session, npcSerial, playerSerial);
+      check((nonCounterHit.hitFlags() & (1 << 1)) == 0, "expired counter window clears FLAG_COUNTER");
+
+      // 6. Server-authoritative combo count, timeout decay, player-damaged reset, and kill bit0
+      var snapAfterHits =
+          org.jfzr.protocol.StageCombatCoordinator.comboSnapshot(room, System.nanoTime());
+      check(snapAfterHits.comboCount() == 8, "8 consecutive player hits yield comboCount=8");
+      check(snapAfterHits.maxCombo() == 8, "maxCombo tracks peak 8");
+
+      // Timeout decay
+      var decayedSnap =
+          org.jfzr.protocol.StageCombatCoordinator.comboSnapshot(
+              room, snapAfterHits.lastHitNanos() + org.jfzr.protocol.StageCombatCoordinator.COMBO_DECAY_NANOS);
+      check(decayedSnap.comboCount() == 0, "comboCount decays to 0 after COMBO_DECAY_NANOS");
+      check(decayedSnap.maxCombo() == 8, "maxCombo preserved after decay");
+
+      // Rebuild combo then player takes hit -> combo resets to 0
+      Thread.sleep(110L);
+      room.monsterHp(npcSerial, 10000.0);
+      dispatchAndDecodeHit(room, session, npcSerial, playerSerial);
+      check(
+          org.jfzr.protocol.StageCombatCoordinator.comboSnapshot(room, System.nanoTime()).comboCount() == 1,
+          "combo rebuilds to 1 after decay");
+      dispatchAndDecodeHit(room, session, playerSerial, npcSerial);
+      check(
+          org.jfzr.protocol.StageCombatCoordinator.comboSnapshot(room, System.nanoTime()).comboCount() == 0,
+          "player taking hit resets comboCount to 0");
+
+      // Kill blow sets FLAG_KILL (bit 0) and clears active counter window
+      org.jfzr.protocol.StageCombatCoordinator.updateNpcCounterWindow(
+          room, npcSerial, true, System.nanoTime() + 5_000_000_000L);
+      room.monsterHp(npcSerial, 1.0);
+      var killHit = dispatchAndDecodeHit(room, session, npcSerial, playerSerial);
+      check((killHit.hitFlags() & 1) != 0, "killing blow preserves bit0 FLAG_KILL");
+      check((killHit.hitFlags() & (1 << 1)) != 0, "killing blow during counter window preserves FLAG_COUNTER");
+      check(
+          !org.jfzr.protocol.StageCombatCoordinator.isNpcCounterWindowActive(room, npcSerial, System.nanoTime()),
+          "dead NPC counter window auto-clears");
+
+      // Sector reset clears comboCount
+      room.resetSectorClear();
+      check(
+          org.jfzr.protocol.StageCombatCoordinator.comboSnapshot(room, System.nanoTime()).comboCount() == 0,
+          "sector reset clears comboCount");
+    } finally {
+      deleteTree(formulaRoot);
     }
   }
 }

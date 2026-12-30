@@ -19,6 +19,10 @@ import org.w3c.dom.Element;
 /** A template is a source of geometry and NPCs, never the role's licensed or rewarded stage. */
 public final class ChaosTower {
   public static final String ID = "ChaosTower_Rank";
+  public static final int OP_SYNC_CHAOS_TOWER = 0x73D2;
+  public static final int SYNC_ENTER = 0;
+  public static final int SYNC_BUFF = 1;
+  public static final int SYNC_CLEAR = 2;
 
   public record Source(String stage, String sector) {}
 
@@ -44,7 +48,8 @@ public final class ChaosTower {
   private final List<Floor> floors;
   private final List<Room> itinerary;
   private final int level;
-  private int index, wave;
+  private int difficulty, index, wave;
+  private long lastFloorClearTimeMillis;
   private boolean delivered, servicePublished;
   private final TowerBuffs buffs;
   private final Map<String, List<TowerSettlement.Reward>> rewards;
@@ -53,6 +58,43 @@ public final class ChaosTower {
   public boolean claim(CombatModifiers combatModifiers, long now) {
     return buffs.claim(
         number(), claimed, combatModifiers, now, java.util.concurrent.ThreadLocalRandom.current());
+  }
+
+  public int difficulty() {
+    return difficulty;
+  }
+
+  public int claimedBuffCount() {
+    return claimed.size();
+  }
+
+  public void markFloorCleared(long clearTimeMillis) {
+    if (clearTimeMillis > 0L) {
+      lastFloorClearTimeMillis = clearTimeMillis;
+    }
+  }
+
+  public Packet syncPacket(Session clientSession, int changeType) {
+    int tier = difficulty;
+    if (tier <= 0 && clientSession != null) {
+      tier = clientSession.dungeonDifficulty();
+    }
+    long started = clientSession != null ? clientSession.dungeonRunStartedAtMillis() : 0L;
+    long playSeconds =
+        started > 0L ? Math.max(0L, (System.currentTimeMillis() - started) / 1000L) : 0L;
+    int bossHp = changeType == SYNC_CLEAR ? 0 : 100;
+    return ChaosTowerPlanFiles.buildSyncPacket(
+        changeType, tier, number(), playSeconds, bossHp, claimed.size(), lastFloorClearTimeMillis);
+  }
+
+  public Packet syncSnapshot(Session clientSession) {
+    return syncSnapshot(clientSession, SYNC_ENTER);
+  }
+
+  public Packet syncSnapshot(Session clientSession, int changeType) {
+    Packet packet = syncPacket(clientSession, changeType);
+    ChaosTowerPlanFiles.deliverSyncPacket(clientSession, packet);
+    return packet;
   }
 
   private ChaosTower(List<Floor> floors, List<Room> route, int level, Plan plan) {
@@ -66,12 +108,15 @@ public final class ChaosTower {
   public void prepareSettlement(GameContext ctx, Session clientSession) {
     if (last()) {
       TowerSettlement.prepare(
-          ctx, clientSession, rule().reward(), rewards.get(rule().reward()), level);
+          ctx, clientSession, rule().reward(), rewards.get(rule().reward()), level, difficulty);
+      markFloorCleared(System.currentTimeMillis());
+      ctx.sendPacket(clientSession, syncPacket(clientSession, SYNC_CLEAR));
     }
   }
 
   public Packet geometry(Session clientSession) {
     float[] pos = center();
+    syncSnapshot(clientSession, SYNC_ENTER);
     return NativeScalarCodec.encode(
         39432,
         Map.of(
@@ -267,8 +312,14 @@ public final class ChaosTower {
   }
 
   public static ChaosTower create(Database db, Path root, int difficulty, RandomGenerator rng) {
+    return create(db, root, 0, difficulty, rng);
+  }
+
+  public static ChaosTower create(
+      Database db, Path root, int characterId, int difficulty, RandomGenerator rng) {
     var currentPlan = plan(root);
-    var fs = currentPlan.floors.get(difficulty);
+    int resolvedDifficulty = resolveDifficulty(db, currentPlan, characterId, difficulty);
+    var fs = currentPlan.floors.get(resolvedDifficulty);
     if (fs == null) {
       throw new IllegalArgumentException("tower tier");
     }
@@ -297,7 +348,20 @@ public final class ChaosTower {
       route.add(bag.remove(rng.nextInt(bag.size())));
     }
     route.add(all.get(rng.nextInt(all.size())));
-    return new ChaosTower(fs, route, currentPlan.level, currentPlan);
+    ChaosTower tower = new ChaosTower(fs, route, currentPlan.level, currentPlan);
+    tower.difficulty = resolvedDifficulty;
+    return tower;
+  }
+
+  private static int resolveDifficulty(Database db, Plan plan, int characterId, int requested) {
+    if (characterId <= 0) {
+      return requested;
+    }
+    int persisted = ChaosTowerPlanFiles.loadSelectedDifficulty(db, characterId);
+    if ((requested <= 0 || requested == 1) && persisted > 0 && plan.floors.containsKey(persisted)) {
+      return persisted;
+    }
+    return requested;
   }
 
   private static void collectRooms(

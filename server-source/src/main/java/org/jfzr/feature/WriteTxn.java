@@ -45,8 +45,11 @@ public final class WriteTxn implements AutoCloseable {
 
   public void rollback() throws SQLException {
     if (active) {
-      execute("ROLLBACK");
-      active = false;
+      try {
+        execute("ROLLBACK");
+      } finally {
+        active = false;
+      }
     }
   }
 

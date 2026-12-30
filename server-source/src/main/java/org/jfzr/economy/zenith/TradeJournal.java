@@ -104,6 +104,7 @@ public final class TradeJournal {
       {"p12_item_star_engrave", "item_row_id"},
       {"p12_item_star_engrave_pieces", "item_row_id"},
       {"p12_base_status_state", "instance_id"},
+      {"p12_dice_reforge_state", "instance_id"},
   };
 
   public void move(Connection connection, long from, long to, long row, long uid) throws SQLException {
