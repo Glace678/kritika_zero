@@ -228,11 +228,19 @@ public final class PetAndServantLifecycleRegression {
           service.getActivePet(CHAR_A).orElseThrow().petSerial() == PET_SERIAL_2,
           "active pet is now pet2");
 
-      // Expedition binding mutex: bind pet1 in p9_explore_pet_binding -> cannot summon pet1, pet2 stays summoned
+      // Expedition binding mutex: bind pet1 in p9_explore_pet_binding -> cannot summon, feed, or evolve pet1
       bindPetToExpedition(db, CHAR_A, 0, PET_SERIAL_1);
       require(
           !service.canDispatchToExpedition(CHAR_A, PET_SERIAL_1),
           "already-bound pet cannot be dispatched again");
+      expectFailure(
+          () -> service.feedPet(CHAR_A, PET_SERIAL_1, FOOD_ITEM_ID, 1, 10, 10L),
+          Reason.PET_ON_EXPEDITION,
+          "expedition pet cannot be fed");
+      expectFailure(
+          () -> service.evolvePet(CHAR_A, PET_SERIAL_1),
+          Reason.PET_ON_EXPEDITION,
+          "expedition pet cannot be evolved");
       expectFailure(
           () -> service.setSummoned(CHAR_A, PET_SERIAL_1, true),
           Reason.PET_ON_EXPEDITION,
@@ -334,9 +342,126 @@ public final class PetAndServantLifecycleRegression {
       require(recoveredRide.get().servantSerial() == 888001L, "servant serial recovered");
     }
 
+    verifyHardenedItemPredicates(rules, clock);
+
     System.out.println(
         "PetAndServantLifecycleRegression PASS: hatch, feed, rollback, evolve, summon/expedition"
-            + " mutex, servant mount, and SQLite reopen recovery verified");
+            + " mutex, servant mount, item validation hardening, and SQLite reopen recovery verified");
+  }
+
+  private static void verifyHardenedItemPredicates(LifecycleRules rules, MutableClock clock)
+      throws Exception {
+    Path hardenedDb = Files.createTempFile("p19-pet-item-hardening-", ".db");
+    try (Database db = new Database(hardenedDb.toString(), SoloBalance.VANILLA)) {
+      bootstrapSupportingTables(db);
+      try (Connection conn = db.open();
+          Statement st = conn.createStatement()) {
+        st.execute("ALTER TABLE character_inventory ADD COLUMN expire_time TEXT");
+        st.execute(
+            """
+            CREATE TABLE ItemInfo (
+              row_id INTEGER PRIMARY KEY,
+              Id TEXT NOT NULL,
+              InventoryTab TEXT,
+              UsableInfo_CooldownCategory TEXT,
+              UsableInfo_UseEffect TEXT
+            )
+            """);
+        st.execute(
+            """
+            INSERT INTO ItemInfo(row_id, Id, InventoryTab, UsableInfo_CooldownCategory, UsableInfo_UseEffect)
+            VALUES
+              (1, 'Pet_Food_Basic', 'PET_CONSUME_TAB', 'PET_Food', 'RESTORE_DURABILITY'),
+              (2, 'Blade', 'EQUIPMENT_TAB', NULL, NULL),
+              (3, 'Pet_Evolve_Stone_T1', 'PET_MATERIAL_TAB', NULL, NULL)
+            """);
+      }
+      PetAndServantLifecycleService service = new PetAndServantLifecycleService(db, rules, clock,
+          (conn, cid, sid, serial) -> false);
+      service.hatchOrAdoptPet(CHAR_A, PET_SERIAL_1, "Pet_Wolf_Alpha");
+
+      // Non-food templates rejected by ItemInfo whitelist
+      insertInventoryStackWithMeta(db, CHAR_A, 0, "Blade", 5, 0, null);
+      insertInventoryStackWithMeta(db, CHAR_A, 1, EVOLVE_MAT_1, 5, 0, null);
+      expectFailure(
+          () -> service.feedPet(CHAR_A, PET_SERIAL_1, "Blade", 1, 10, 10L),
+          Reason.INVALID_ARGUMENT,
+          "non-food equipment template rejected in feedPet");
+      expectFailure(
+          () -> service.feedPet(CHAR_A, PET_SERIAL_1, EVOLVE_MAT_1, 1, 10, 10L),
+          Reason.INVALID_ARGUMENT,
+          "evolve material rejected as food in feedPet");
+      expectFailure(
+          () -> service.feedPet(CHAR_A, PET_SERIAL_1, "Pet_Food_Fake", 1, 10, 10L),
+          Reason.INVALID_ARGUMENT,
+          "unregistered food template rejected when ItemInfo exists");
+
+      // Expired, negative-slot, and equipped food rejected in feedPet
+      insertInventoryStackWithMeta(db, CHAR_A, 2, FOOD_ITEM_ID, 3, 0, "2020-01-01 00:00:00");
+      insertInventoryStackWithMeta(db, CHAR_A, -1, FOOD_ITEM_ID, 3, 0, null);
+      insertInventoryStackWithMeta(db, CHAR_A, 3, FOOD_ITEM_ID, 3, 1, null);
+      expectFailure(
+          () -> service.feedPet(CHAR_A, PET_SERIAL_1, FOOD_ITEM_ID, 1, 10, 10L),
+          Reason.INSUFFICIENT_ITEM,
+          "expired, negative-slot, and equipped food stacks ignored in feedPet");
+
+      // Valid NULL, empty string, and future expire_time food succeed
+      insertInventoryStackWithMeta(db, CHAR_A, 4, FOOD_ITEM_ID, 1, 0, null);
+      insertInventoryStackWithMeta(db, CHAR_A, 5, FOOD_ITEM_ID, 1, 0, "");
+      insertInventoryStackWithMeta(db, CHAR_A, 6, FOOD_ITEM_ID, 1, 0, "2099-12-31 23:59:59");
+      PetInstance fed = service.feedPet(CHAR_A, PET_SERIAL_1, FOOD_ITEM_ID, 3, 40, 120L);
+      require(fed.level() == 2 && fed.exp() == 20L, "valid unexpired food leveled pet to 2");
+
+      // Evolve: clear valid evolve mat from slot 1, seed only invalid stacks -> rejected
+      try (Connection conn = db.open();
+          Statement st = conn.createStatement()) {
+        st.execute("DELETE FROM character_inventory WHERE item_id = '" + EVOLVE_MAT_1 + "'");
+      }
+      insertInventoryStackWithMeta(db, CHAR_A, 10, EVOLVE_MAT_1, 3, 0, "2020-01-01 00:00:00");
+      insertInventoryStackWithMeta(db, CHAR_A, -2, EVOLVE_MAT_1, 3, 0, null);
+      insertInventoryStackWithMeta(db, CHAR_A, 11, EVOLVE_MAT_1, 3, 1, null);
+      expectFailure(
+          () -> service.evolvePet(CHAR_A, PET_SERIAL_1),
+          Reason.INSUFFICIENT_ITEM,
+          "expired, negative-slot, and equipped evolve material rejected");
+
+      // Seed valid future-expiring evolve material -> succeeds
+      insertInventoryStackWithMeta(db, CHAR_A, 12, EVOLVE_MAT_1, 3, 0, "2099-12-31 23:59:59");
+      PetInstance evolved = service.evolvePet(CHAR_A, PET_SERIAL_1);
+      require(evolved.evolveStage() == 1, "valid unexpired evolve material succeeded");
+    } finally {
+      Files.deleteIfExists(hardenedDb);
+      Files.deleteIfExists(Path.of(hardenedDb + "-wal"));
+      Files.deleteIfExists(Path.of(hardenedDb + "-shm"));
+    }
+  }
+
+  private static void insertInventoryStackWithMeta(
+      Database db,
+      long characterId,
+      int slotIndex,
+      String itemId,
+      int stackCount,
+      int equipped,
+      String expireTime)
+      throws Exception {
+    String sql =
+        """
+        INSERT INTO character_inventory (
+          character_id, slot_index, item_id, stack_count, equipped, tab, expire_time
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        """;
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, characterId);
+      ps.setInt(2, slotIndex);
+      ps.setString(3, itemId);
+      ps.setInt(4, stackCount);
+      ps.setInt(5, equipped);
+      ps.setInt(6, PetAndServantLifecycleService.PET_MATERIAL_TAB);
+      ps.setString(7, expireTime);
+      ps.executeUpdate();
+    }
   }
 
   private static void verifyMidTxRollbackOnPetUpdateFailure(

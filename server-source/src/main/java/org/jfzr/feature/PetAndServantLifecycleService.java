@@ -14,10 +14,13 @@ import java.time.Clock;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.regex.Pattern;
 import org.jfzr.data.Database;
+import org.jfzr.economy.TradeModels;
 
 /**
  * Standalone transactional domain service for pet lifecycle progression and servant riding state.
@@ -35,6 +38,10 @@ public final class PetAndServantLifecycleService {
   private static final String TABLE_PET_INSTANCE = "p19_pet_instance";
   private static final String TABLE_SERVANT_RIDE_STATE = "p19_servant_ride_state";
   private static final String TABLE_EXPLORE_PET_BINDING = "p9_explore_pet_binding";
+  private static final Pattern SAFE_ITEM_ID_PATTERN =
+      Pattern.compile("^[A-Z0-9](?:[A-Z0-9_-]*[A-Z0-9])?$");
+  private static final Pattern ALLOWED_PET_FOOD_PATTERN =
+      Pattern.compile("^[A-Z0-9_-]*PET[A-Z0-9_-]*FOOD[A-Z0-9_-]*$");
 
   private final Database db;
   private final LifecycleRules rules;
@@ -359,6 +366,12 @@ public final class PetAndServantLifecycleService {
     return inWriteTxn(
         connection -> {
           PetInstance current = loadOwnedPetOrThrow(connection, characterId, petSerial);
+          if (isPetInExpedition(connection, petSerial)) {
+            throw new LifecycleException(
+                Reason.PET_ON_EXPEDITION,
+                "Pet is currently bound to an active expedition: " + petSerial);
+          }
+          validatePetFoodItemInTx(connection, foodItemId);
           deductInventoryItemInTx(connection, characterId, foodItemId, foodCount);
           long nextSatietyLong = (long) current.satiety() + (long) satietyGain;
           int nextSatiety = (int) Math.min((long) current.maxSatiety(), nextSatietyLong);
@@ -450,6 +463,11 @@ public final class PetAndServantLifecycleService {
     return inWriteTxn(
         connection -> {
           PetInstance current = loadOwnedPetOrThrow(connection, characterId, petSerial);
+          if (isPetInExpedition(connection, petSerial)) {
+            throw new LifecycleException(
+                Reason.PET_ON_EXPEDITION,
+                "Pet is currently bound to an active expedition: " + petSerial);
+          }
           int nextStage = current.evolveStage() + 1;
           if (nextStage > rules.maxEvolveStage()) {
             throw new LifecycleException(
@@ -798,15 +816,63 @@ public final class PetAndServantLifecycleService {
 
   private record InventoryStack(long rowId, int stackCount) {}
 
+  private static void validatePetFoodItemInTx(Connection connection, String foodItemId)
+      throws SQLException {
+    if (tableExists(connection, "ItemInfo") && hasPetFoodCatalogColumns(connection)) {
+      String sql =
+          """
+          SELECT 1
+            FROM ItemInfo
+           WHERE Id = ?
+             AND InventoryTab = 'PET_CONSUME_TAB'
+             AND UsableInfo_CooldownCategory = 'PET_Food'
+             AND UsableInfo_UseEffect = 'RESTORE_DURABILITY'
+           LIMIT 1
+          """;
+      try (PreparedStatement ps = connection.prepareStatement(sql)) {
+        ps.setString(1, foodItemId);
+        try (ResultSet rs = ps.executeQuery()) {
+          if (rs.next()) {
+            return;
+          }
+        }
+      }
+      throw new LifecycleException(
+          Reason.INVALID_ARGUMENT, "Item is not an allowed pet food template: " + foodItemId);
+    }
+    String normalized = foodItemId.trim().toUpperCase(Locale.ROOT);
+    if (!SAFE_ITEM_ID_PATTERN.matcher(normalized).matches()
+        || !ALLOWED_PET_FOOD_PATTERN.matcher(normalized).matches()) {
+      throw new LifecycleException(
+          Reason.INVALID_ARGUMENT, "Item is not an allowed pet food template: " + foodItemId);
+    }
+  }
+
+  private static boolean hasPetFoodCatalogColumns(Connection connection) throws SQLException {
+    String sql =
+        """
+        SELECT count(*)
+          FROM pragma_table_info('ItemInfo')
+         WHERE name IN ('Id', 'InventoryTab', 'UsableInfo_CooldownCategory', 'UsableInfo_UseEffect')
+        """;
+    try (PreparedStatement ps = connection.prepareStatement(sql);
+        ResultSet rs = ps.executeQuery()) {
+      return rs.next() && rs.getInt(1) == 4;
+    }
+  }
+
   private static void deductInventoryItemInTx(
       Connection connection, long characterId, String itemId, int requiredCount) throws SQLException {
+    String expireClause =
+        TradeModels.columnExists(connection, "character_inventory", "expire_time")
+            ? " AND (COALESCE(expire_time, '') = '' OR julianday(expire_time) > julianday('now'))"
+            : "";
     String querySql =
-        """
-        SELECT id, stack_count
-          FROM character_inventory
-         WHERE character_id = ? AND item_id = ? AND equipped = 0 AND stack_count > 0
-         ORDER BY slot_index ASC, id ASC
-        """;
+        "SELECT id, stack_count FROM character_inventory"
+            + " WHERE character_id = ? AND item_id = ? AND equipped = 0 AND slot_index >= 0"
+            + " AND stack_count > 0"
+            + expireClause
+            + " ORDER BY slot_index ASC, id ASC";
     List<InventoryStack> stacks = new ArrayList<>();
     long totalAvailable = 0L;
     try (PreparedStatement ps = connection.prepareStatement(querySql)) {
@@ -832,10 +898,10 @@ public final class PetAndServantLifecycleService {
       }
       if (stack.stackCount() <= remaining) {
         String deleteSql =
-            """
-            DELETE FROM character_inventory
-             WHERE id = ? AND character_id = ? AND equipped = 0 AND stack_count = ?
-            """;
+            "DELETE FROM character_inventory"
+                + " WHERE id = ? AND character_id = ? AND equipped = 0 AND slot_index >= 0"
+                + " AND stack_count = ?"
+                + expireClause;
         try (PreparedStatement delete = connection.prepareStatement(deleteSql)) {
           delete.setLong(1, stack.rowId());
           delete.setLong(2, characterId);
@@ -849,11 +915,10 @@ public final class PetAndServantLifecycleService {
         remaining -= stack.stackCount();
       } else {
         String updateSql =
-            """
-            UPDATE character_inventory
-               SET stack_count = stack_count - ?
-             WHERE id = ? AND character_id = ? AND equipped = 0 AND stack_count >= ?
-            """;
+            "UPDATE character_inventory SET stack_count = stack_count - ?"
+                + " WHERE id = ? AND character_id = ? AND equipped = 0 AND slot_index >= 0"
+                + " AND stack_count >= ?"
+                + expireClause;
         try (PreparedStatement update = connection.prepareStatement(updateSql)) {
           update.setInt(1, remaining);
           update.setLong(2, stack.rowId());

@@ -34,6 +34,7 @@ public final class P12KriPetEventService {
   public static final int RESULT_INSUFFICIENT_EXP_CARD = 3;
   public static final int RESULT_EXP_NOT_FULL = 4;
   public static final int RESULT_MAX_STAGE_REACHED = 5;
+  public static final int RESULT_PET_ON_EXPEDITION = 6;
 
   public static final int[] STAGE_MAX_EXP = {100, 250, 500, 1000};
   public static final int MAX_STAGE = STAGE_MAX_EXP.length - 1;
@@ -183,6 +184,10 @@ public final class P12KriPetEventService {
       throws SQLException {
     GrowthState current = loadGrowthInTx(connection, characterId, request.petIndex());
     snapshot.set(current);
+    if (isPetInExpedition(connection, characterId, request.petIndex())) {
+      rejectCode.set(RESULT_PET_ON_EXPEDITION);
+      throw new BusinessRejectionException("kripet is currently on expedition");
+    }
     if (current.exp() >= current.maxExp()) {
       rejectCode.set(RESULT_EXP_ALREADY_FULL);
       throw new BusinessRejectionException("kripet exp already at stage cap");
@@ -202,6 +207,10 @@ public final class P12KriPetEventService {
       Connection connection, int characterId, int petIndex, AtomicInteger rejectCode)
       throws SQLException {
     GrowthState current = loadGrowthInTx(connection, characterId, petIndex);
+    if (isPetInExpedition(connection, characterId, petIndex)) {
+      rejectCode.set(RESULT_PET_ON_EXPEDITION);
+      throw new BusinessRejectionException("kripet is currently on expedition");
+    }
     if (current.stage() >= MAX_STAGE) {
       rejectCode.set(RESULT_MAX_STAGE_REACHED);
       throw new BusinessRejectionException("kripet already at max stage");
@@ -308,15 +317,24 @@ public final class P12KriPetEventService {
       throw new BusinessRejectionException("disallowed kripet exp card item_id");
     }
     boolean hasEquipped = StockLedgerRows.hasColumn(connection, "character_inventory", "equipped");
+    boolean hasSlotIndex = StockLedgerRows.hasColumn(connection, "character_inventory", "slot_index");
+    boolean hasExpireTime = StockLedgerRows.hasColumn(connection, "character_inventory", "expire_time");
     String itemClause =
         exactItem
             ? "AND UPPER(item_id) = ? "
             : "AND (item_id = ? OR UPPER(item_id) LIKE '%KRIPET%EXP%CARD%') ";
     String equippedClause = hasEquipped ? "AND equipped = 0 " : "";
+    String slotClause = hasSlotIndex ? "AND slot_index >= 0 " : "";
+    String expireClause =
+        hasExpireTime
+            ? "AND (COALESCE(expire_time, '') = '' OR julianday(expire_time) > julianday('now')) "
+            : "";
     String sql =
         "SELECT id, stack_count, item_id FROM character_inventory WHERE character_id = ? "
             + itemClause
             + equippedClause
+            + slotClause
+            + expireClause
             + "AND stack_count > 0 ORDER BY id ASC";
     try (PreparedStatement statement = connection.prepareStatement(sql)) {
       statement.setInt(1, characterId);
@@ -403,6 +421,34 @@ public final class P12KriPetEventService {
     }
     int petIndex = P12WireDecoders.readIntAt(body, 0);
     return isValidPetIndex(petIndex) ? petIndex : null;
+  }
+
+  private static boolean isPetInExpedition(
+      Connection connection, int characterId, int petIndex) throws SQLException {
+    if (!TradeModels.tableExists(connection, "p9_explore_pet_binding")) {
+      return false;
+    }
+    String ownerCol = null;
+    if (TradeModels.columnExists(connection, "p9_explore_pet_binding", "owner")) {
+      ownerCol = "owner";
+    } else if (TradeModels.columnExists(connection, "p9_explore_pet_binding", "character_id")) {
+      ownerCol = "character_id";
+    }
+    String sql =
+        ownerCol != null
+            ? "SELECT 1 FROM p9_explore_pet_binding WHERE " + ownerCol + " = ? AND pet_serial = ? LIMIT 1"
+            : "SELECT 1 FROM p9_explore_pet_binding WHERE pet_serial = ? LIMIT 1";
+    try (PreparedStatement statement = connection.prepareStatement(sql)) {
+      if (ownerCol != null) {
+        statement.setInt(1, characterId);
+        statement.setInt(2, petIndex);
+      } else {
+        statement.setInt(1, petIndex);
+      }
+      try (ResultSet rows = statement.executeQuery()) {
+        return rows.next();
+      }
+    }
   }
 
   private static boolean isValidPetIndex(int petIndex) {

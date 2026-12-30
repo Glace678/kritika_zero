@@ -552,6 +552,18 @@ public final class ZenithLedgerRegression {
     fx.insert(1, 9, 2, 903, 5, 1);
     fx.check(fx.result(fx.alice, 0xC452, ints()) == 1, "absent food");
     fx.check(fx.result(fx.bob, 0xC452, RoleListBuilder.wstr(LedgerFixture.FOOD)) == 1, "wrong owner");
+    long bobExpiredFood = fx.insert(2, 9, 2, 904, 5, 1);
+    fx.exec("UPDATE character_inventory SET expire_time='2020-01-01 00:00:00' WHERE id=?", bobExpiredFood);
+    fx.check(fx.result(fx.bob, 0xC452, RoleListBuilder.wstr(LedgerFixture.FOOD)) == 1, "expired food rejected");
+    fx.check(fx.value("SELECT count(*) FROM p12_progression_state WHERE state_key='auto_pet_food' AND character_id=2") == 0,
+        "expired food not persisted");
+    fx.exec("UPDATE character_inventory SET expire_time='' WHERE id=?", bobExpiredFood);
+    fx.check(fx.result(fx.bob, 0xC452, RoleListBuilder.wstr(LedgerFixture.FOOD)) == 0, "empty expire_time food allowed");
+    fx.exec("DELETE FROM p12_progression_state WHERE state_key='auto_pet_food' AND character_id=2");
+    fx.exec("UPDATE character_inventory SET expire_time='2099-12-31 23:59:59' WHERE id=?", bobExpiredFood);
+    fx.check(fx.result(fx.bob, 0xC452, RoleListBuilder.wstr(LedgerFixture.FOOD)) == 0, "future expire_time food allowed");
+    fx.exec("DELETE FROM p12_progression_state WHERE state_key='auto_pet_food' AND character_id=2");
+    fx.exec("DELETE FROM character_inventory WHERE id=?", bobExpiredFood);
     fx.check(fx.result(fx.alice, 0xC452, RoleListBuilder.wstr("Blade")) == 1, "wrong class");
     fx.check(fx.result(fx.alice, 0xC452, RoleListBuilder.wstr(LedgerFixture.FOOD)) == 0, "owned food");
     fx.check(fx.value("""
