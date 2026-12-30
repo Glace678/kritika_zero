@@ -24,6 +24,7 @@ import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
+import org.jfzr.redteam.guards.L069_BattlePassGuard;
 
 /** Server-authoritative battle-pass progress, tier entitlement, and 0x9ECF reward claim service. */
 public final class BattlePassRewardService {
@@ -435,28 +436,8 @@ public final class BattlePassRewardService {
   }
 
   static SeasonConfig resolveActiveSeason(Connection conn) throws SQLException {
-    if (!TradeModels.tableExists(conn, "battle_pass_season")) {
-      return new SeasonConfig(DEFAULT_SEASON, MAX_STEP, MAX_GRADE);
-    }
-    try (PreparedStatement countStmt =
-            conn.prepareStatement("SELECT COUNT(*) FROM battle_pass_season");
-        ResultSet countRs = countStmt.executeQuery()) {
-      if (countRs.next() && countRs.getInt(1) == 0) {
-        return new SeasonConfig(DEFAULT_SEASON, MAX_STEP, MAX_GRADE);
-      }
-    }
-    String sql =
-        "SELECT season_id, max_step, max_grade FROM battle_pass_season "
-            + "WHERE active = 1 ORDER BY updated_at DESC, season_id DESC LIMIT 1";
-    try (PreparedStatement ps = conn.prepareStatement(sql);
-        ResultSet rs = ps.executeQuery()) {
-      if (!rs.next()) {
-        return null;
-      }
-      int maxStep = Math.max(1, Math.min(rs.getInt(2), MAX_STEP));
-      int maxGrade = Math.max(FREE_GRADE, Math.min(rs.getInt(3), MAX_GRADE));
-      return new SeasonConfig(rs.getString(1), maxStep, maxGrade);
-    }
+    return L069_BattlePassGuard.resolveActiveUnexpiredSeason(
+        conn, System.currentTimeMillis() / 1000L);
   }
 
   private static int readClaimedDailyPoints(Connection conn, long characterId) throws SQLException {

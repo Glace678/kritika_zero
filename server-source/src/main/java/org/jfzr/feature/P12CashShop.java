@@ -30,6 +30,7 @@ import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleProtocolDefaults;
+import org.jfzr.redteam.guards.L069_BattlePassGuard;
 import org.jfzr.session.Session;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -897,10 +898,13 @@ final class P12CashShop {
             P12EntitlementTransactions.PreferenceWrite.fixed("battle_pass_purchased", "true"),
             null,
             connection -> {
+              BattlePassRewardService.SeasonConfig activeSeason =
+                  L069_BattlePassGuard.requireActiveUnexpiredSeason(
+                      connection, System.currentTimeMillis() / 1000L);
               BattlePassRewardService.unlockGrade(
                   connection,
                   characterId,
-                  BattlePassRewardService.DEFAULT_SEASON,
+                  activeSeason.seasonId(),
                   BattlePassRewardService.PAID_GRADE,
                   true);
               return null;
