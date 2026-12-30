@@ -149,6 +149,7 @@ public final class LiveGmAndBanRegression {
       verifyAdminBindHostIpRejection(dir);
       verifyFairPlayThresholdSnapshotAndConcurrency(dir, sessions);
       verifyAuditBeforeSideEffectsOnClosedEngine(db, sessions);
+      verifyLoginAuditFailureRollsBackSessionAndOmitsCookie(dir, sessions);
     } finally {
       cleanFixture(dir);
     }
@@ -3383,6 +3384,91 @@ public final class LiveGmAndBanRegression {
     } finally {
       sessions.remove(victimSession);
       victimChannel.finishAndReleaseAll();
+    }
+  }
+
+  private static void verifyLoginAuditFailureRollsBackSessionAndOmitsCookie(
+      Path dir, SessionManager sessions) throws Exception {
+    Path failDbFile = dir.resolve("login-audit-fail.db");
+    var secrets = Map.of("admin", "Adm1n-Strong#2026!LiveGM".toCharArray());
+    try (Database failDb = new Database(failDbFile.toString())) {
+      failDb.applySchema();
+      try (var plane = new AdminControlPlane(failDb, sessions, 0, secrets, true)) {
+        var authField = AdminControlPlane.class.getDeclaredField("auth");
+        authField.setAccessible(true);
+        Object authObj = authField.get(plane);
+        var activeField = authObj.getClass().getDeclaredField("active");
+        activeField.setAccessible(true);
+        var issuedOrderField = authObj.getClass().getDeclaredField("issuedOrder");
+        issuedOrderField.setAccessible(true);
+        Map<?, ?> activeSessions = (Map<?, ?>) activeField.get(authObj);
+        Map<?, ?> issuedOrder = (Map<?, ?>) issuedOrderField.get(authObj);
+
+        try (var conn = failDb.open()) {
+          AdminSupport.update(
+              conn,
+              "CREATE TRIGGER p9_fail_login_audit BEFORE INSERT ON p9_admin_audit_log "
+                  + "BEGIN SELECT RAISE(ABORT, 'simulated_login_audit_failure'); END");
+        }
+
+        String base = "http://127.0.0.1:" + plane.port();
+        var client = HttpClient.newHttpClient();
+        var failedLogin =
+            post(
+                client,
+                base + "/api/login",
+                null,
+                null,
+                form("user", "admin", "password", "Adm1n-Strong#2026!LiveGM"));
+        ok(
+            failedLogin.statusCode() == 500,
+            "login audit failure returns 500 got=" + failedLogin.statusCode());
+        ok(
+            failedLogin.body().contains("\"error\":\"unavailable\""),
+            "login audit failure body reports unavailable");
+        ok(
+            failedLogin.headers().allValues("Set-Cookie").isEmpty(),
+            "login audit failure omits Set-Cookie header");
+        ok(
+            activeSessions.isEmpty(),
+            "login audit failure rolls back active session size=" + activeSessions.size());
+        ok(
+            issuedOrder.isEmpty(),
+            "login audit failure rolls back issuedOrder size=" + issuedOrder.size());
+        ok(
+            get(client, base + "/api/session", null).statusCode() == 401,
+            "unauthenticated /api/session returns 401 after failed login");
+
+        try (var conn = failDb.open()) {
+          AdminSupport.update(conn, "DROP TRIGGER p9_fail_login_audit");
+        }
+
+        var recoveredLogin =
+            post(
+                client,
+                base + "/api/login",
+                null,
+                null,
+                form("user", "admin", "password", "Adm1n-Strong#2026!LiveGM"));
+        ok(
+            recoveredLogin.statusCode() == 200,
+            "login succeeds after audit DB recovery got=" + recoveredLogin.statusCode());
+        String cookie = extractCookie(recoveredLogin);
+        ok(cookie != null && cookie.startsWith("P9="), "recovered login issues P9 cookie");
+        ok(activeSessions.size() == 1, "recovered login retains 1 active session");
+        ok(
+            get(client, base + "/api/session", cookie).statusCode() == 200,
+            "recovered session accesses /api/session 200");
+        try (var conn = failDb.open()) {
+          ok(
+              AdminSupport.scalar(
+                      conn,
+                      "SELECT COUNT(*) FROM p9_admin_audit_log WHERE action='login' AND actor='admin'")
+                  == 1,
+              "recovered login recorded exactly 1 login audit row");
+          ok(LiveGmOperator.verifyAuditChain(conn), "audit chain valid after recovery");
+        }
+      }
     }
   }
 }

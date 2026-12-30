@@ -392,6 +392,7 @@ public final class AdminControlPlane implements AutoCloseable {
         reply(httpExchange, 400, Map.of("error", "invalid_request"));
       } catch (Exception ex) {
         log.warn("[admin-http] internal request failure path={}", httpExchange.getRequestURI().getRawPath(), ex);
+        httpExchange.getResponseHeaders().remove("Set-Cookie");
         reply(httpExchange, 500, Map.of("error", "unavailable"));
       } finally {
         inFlight.release();
@@ -532,8 +533,13 @@ public final class AdminControlPlane implements AutoCloseable {
       recordDenial(addr, rawUser, AdminAuth.Role.VIEWER, "login", ex.status);
       throw ex;
     }
+    try {
+      data.record(id.profile().user(), id.profile().role(), "login");
+    } catch (Exception ex) {
+      auth.logout(id.token());
+      throw ex;
+    }
     httpExchange.getResponseHeaders().set("Set-Cookie", sessionCookie(id.token(), 1800));
-    data.record(id.profile().user(), id.profile().role(), "login");
     profile(httpExchange, id.profile());
   }
 
