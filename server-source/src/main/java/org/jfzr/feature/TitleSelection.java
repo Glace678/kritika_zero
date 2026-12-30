@@ -240,11 +240,25 @@ public final class TitleSelection {
           TitleLifecycle.stackedExpiry(owned.expiresAt(), durationSeconds, nowEpochSec);
       List<String> events = TitleLifecycle.resolveEventOptions(owned.meta(), owned.definition());
       TitleLifecycle.upsertMeta(connection, owner, titleId, events, nextExpiry);
+      bumpStatusRevision(connection, owner);
       txn.commit();
       return nextExpiry;
     } catch (SQLException failure) {
       throw new IllegalStateException("Cannot renew local title", failure);
     }
+  }
+
+  private static void bumpStatusRevision(Connection connection, long owner) throws SQLException {
+    if (!org.jfzr.economy.TradeModels.tableExists(connection, "p3_status_revision")) {
+      return;
+    }
+    DailyMissionService.change(
+        connection,
+        """
+        INSERT INTO p3_status_revision(character_id,revision) VALUES(?,1)
+        ON CONFLICT(character_id) DO UPDATE SET revision=revision+1
+        """,
+        owner);
   }
 
   public static Map<String, Double> bonuses(Database db, long owner) {
