@@ -214,60 +214,83 @@ final class GmCharacterOperations {
       throws Exception {
     long charId = number(args, "id", 1, Integer.MAX_VALUE);
     String tok = "rb_char_" + AdminAuth.random(12);
-    return services.sql().write(
-        true,
-        connection -> {
-          GmDataOperations.ensureSchema(connection);
-          var snapshot = characterSnapshot(connection, charId);
-          var before = snapshot.fields();
-          boolean hasVipTable = snapshot.hasVipTable();
-          long vipBefore = snapshot.vipBefore();
-          var values = requestedFields(args, before, vipBefore);
-          long level = values.level();
-          long exp = values.exp();
-          long gold = values.gold();
-          long cash = values.cash();
-          long vip = values.vip();
-          check(
-              update(
-                      connection,
-                      "UPDATE game_character SET level=?,exp=?,gold=? WHERE id=?",
-                      level,
-                      exp,
-                      gold,
-                      charId)
-                  == 1,
-              "character_update_failed");
-          long accId = ((Number) before.get("account_id")).longValue();
-          update(connection, "UPDATE account SET cash_point=? WHERE id=?", cash, accId);
-          if (hasVipTable && args.containsKey("vip_step") && !args.get("vip_step").isBlank()) {
-            if (update(
+    Map<String, Object> result =
+        services.sql().write(
+            true,
+            connection -> {
+              GmDataOperations.ensureSchema(connection);
+              if (user.role() != AdminAuth.Role.SUPER_ADMIN
+                  && GmEnforcementGuards.isProtectedCharacter(
+                      connection, services.sessions(), charId)) {
+                services.audit().append(
                     connection,
-                    "UPDATE character_vip SET vip_step=? WHERE character_id=?",
-                    vip,
-                    charId)
-                == 0) {
-              update(
-                  connection,
-                  "INSERT INTO character_vip(character_id,vip_step) VALUES(?,?)",
-                  charId,
-                  vip);
-            }
-          }
-          var after = new LinkedHashMap<String, Object>();
-          after.put("id", charId);
-          after.put("account_id", accId);
-          after.put("level", level);
-          after.put("exp", exp);
-          after.put("gold", gold);
-          after.put("cash_point", cash);
-          if (hasVipTable) {
-            after.put("vip_step", vip);
-          }
+                    user,
+                    "edit_character_denied",
+                    "char:" + charId,
+                    Map.of(),
+                    Map.of("denied", true, "reason", "protected_super_admin_target"),
+                    null);
+                return null;
+              }
+              return applyCharacterEdit(connection, user, charId, args, tok);
+            });
+    if (result == null) {
+      throw new AdminAuth.Denied(403);
+    }
+    return result;
+  }
 
-          long auditId =
-              services.audit().append(connection, user, "edit_character", "char:" + charId, before, after, tok);
-          return characterResponse(after, auditId, tok);
-        });
+  private Map<String, Object> applyCharacterEdit(
+      Connection connection,
+      AdminAuth.Login user,
+      long charId,
+      Map<String, String> args,
+      String tok)
+      throws Exception {
+    var snapshot = characterSnapshot(connection, charId);
+    var before = snapshot.fields();
+    boolean hasVipTable = snapshot.hasVipTable();
+    var values = requestedFields(args, before, snapshot.vipBefore());
+    check(
+        update(
+                connection,
+                "UPDATE game_character SET level=?,exp=?,gold=? WHERE id=?",
+                values.level(),
+                values.exp(),
+                values.gold(),
+                charId)
+            == 1,
+        "character_update_failed");
+    long accId = ((Number) before.get("account_id")).longValue();
+    update(connection, "UPDATE account SET cash_point=? WHERE id=?", values.cash(), accId);
+    if (hasVipTable && args.containsKey("vip_step") && !args.get("vip_step").isBlank()) {
+      if (update(
+              connection,
+              "UPDATE character_vip SET vip_step=? WHERE character_id=?",
+              values.vip(),
+              charId)
+          == 0) {
+        update(
+            connection,
+            "INSERT INTO character_vip(character_id,vip_step) VALUES(?,?)",
+            charId,
+            values.vip());
+      }
+    }
+    var after = new LinkedHashMap<String, Object>();
+    after.put("id", charId);
+    after.put("account_id", accId);
+    after.put("level", values.level());
+    after.put("exp", values.exp());
+    after.put("gold", values.gold());
+    after.put("cash_point", values.cash());
+    if (hasVipTable) {
+      after.put("vip_step", values.vip());
+    }
+
+    long auditId =
+        services.audit().append(
+            connection, user, "edit_character", "char:" + charId, before, after, tok);
+    return characterResponse(after, auditId, tok);
   }
 }

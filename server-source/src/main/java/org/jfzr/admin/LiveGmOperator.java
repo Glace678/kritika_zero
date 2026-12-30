@@ -244,7 +244,14 @@ public final class LiveGmOperator {
     String action = text(args, "action", 32);
     return switch (action) {
       case "rates" -> characters.updateRate(user, args);
-      case "edit_character" -> characters.editCharacter(user, args);
+      case "edit_character" -> {
+        if (user.role() != AdminAuth.Role.SUPER_ADMIN) {
+          recordSecurityDenial(user.address(), user.user(), user.role(), "edit_character", 403);
+          throw new AdminAuth.Denied(403);
+        }
+
+        yield characters.editCharacter(user, args);
+      }
       case "send_mail" -> mail.sendMail(user, args);
       case "recall_mail" -> mail.recallMail(user, args);
       case "kick" -> community.kickSession(user, args);

@@ -119,7 +119,7 @@ public final class LiveGmAndBanRegression {
         String csrf = extractJsonString(loginRes.body(), "csrf");
         ok(csrf != null && csrf.length() >= 16 && aCookie != null, "csrf & cookie issued");
 
-        verifyViewerWriteDenied(viewerClient, base);
+        verifyViewerWriteDenied(db, viewerClient, base);
         verifyMissingCsrf(adminClient, base, aCookie);
         verifyRates(db, adminClient, base, aCookie, csrf);
         verifyFairPlayPolicyRateRbac(db, adminClient, base, aCookie, csrf);
@@ -218,7 +218,7 @@ public final class LiveGmAndBanRegression {
     }
   }
 
-  private static void verifyViewerWriteDenied(HttpClient viewerClient, String base)
+  private static void verifyViewerWriteDenied(Database db, HttpClient viewerClient, String base)
       throws Exception {
     // 2. Viewer login cannot call POST /api/gm (RBAC 403)
     var vLogin =
@@ -241,6 +241,51 @@ public final class LiveGmAndBanRegression {
     ok(
         vWrite.statusCode() == 403,
         "viewer blocked 403 on /api/gm got=" + vWrite.statusCode() + " body=" + vWrite.body());
+
+    var vEditChar =
+        post(
+            viewerClient,
+            base + "/api/gm",
+            vCookie,
+            vCsrf,
+            form(
+                "action",
+                "edit_character",
+                "id",
+                "10",
+                "level",
+                "99",
+                "gold",
+                "8888888",
+                "cash_point",
+                "77777",
+                "vip_step",
+                "12"));
+    ok(
+        vEditChar.statusCode() == 403,
+        "viewer blocked 403 on edit_character got=" + vEditChar.statusCode());
+    try (var conn = db.open()) {
+      ok(
+          AdminSupport.scalar(conn, "SELECT level FROM game_character WHERE id=10") == 30,
+          "viewer edit_character denied leaves level unchanged");
+      ok(
+          AdminSupport.scalar(conn, "SELECT gold FROM game_character WHERE id=10") == 5000,
+          "viewer edit_character denied leaves gold unchanged");
+      ok(
+          AdminSupport.scalar(conn, "SELECT cash_point FROM account WHERE id=1") == 500,
+          "viewer edit_character denied leaves cash_point unchanged");
+      ok(
+          AdminSupport.scalar(conn, "SELECT vip_step FROM character_vip WHERE character_id=10")
+              == 2,
+          "viewer edit_character denied leaves vip_step unchanged");
+      ok(
+          AdminSupport.scalar(
+                  conn,
+                  "SELECT COUNT(*) FROM p9_admin_audit_log "
+                      + "WHERE action='access_denied' AND target='edit_character:403' AND actor='viewer'")
+              >= 1,
+          "viewer 403 edit_character persisted in p9_admin_audit_log");
+    }
   }
 
   private static void verifyMissingCsrf(HttpClient adminClient, String base, String aCookie)
@@ -2661,6 +2706,121 @@ public final class LiveGmAndBanRegression {
             opCsrf,
             form("action", "mute", "id", "20", "seconds", "0"));
     ok(regUnmute.statusCode() == 200 && !ServerTuning.silenced(db, 20L), "GM_OPERATOR can unmute regular char");
+
+    // GM_OPERATOR cannot call edit_character on SUPER_ADMIN or regular player characters
+    verifyOperatorCannotEditCharacter(db, opClient, base, opCookie, opCsrf);
+  }
+
+  private static void verifyOperatorCannotEditCharacter(
+      Database db, HttpClient opClient, String base, String opCookie, String opCsrf)
+      throws Exception {
+    long deniedBefore;
+    long rootLevelBefore;
+    long rootGoldBefore;
+    long rootCashBefore;
+    long playerLevelBefore;
+    long playerGoldBefore;
+    long playerCashBefore;
+    long playerVipBefore;
+    try (var conn = db.open()) {
+      deniedBefore =
+          AdminSupport.scalar(
+              conn,
+              "SELECT COUNT(*) FROM p9_admin_audit_log "
+                  + "WHERE action='access_denied' AND target='edit_character:403' AND actor='operator'");
+      rootLevelBefore = AdminSupport.scalar(conn, "SELECT level FROM game_character WHERE id=35");
+      rootGoldBefore = AdminSupport.scalar(conn, "SELECT gold FROM game_character WHERE id=35");
+      rootCashBefore = AdminSupport.scalar(conn, "SELECT cash_point FROM account WHERE id=3");
+      playerLevelBefore = AdminSupport.scalar(conn, "SELECT level FROM game_character WHERE id=10");
+      playerGoldBefore = AdminSupport.scalar(conn, "SELECT gold FROM game_character WHERE id=10");
+      playerCashBefore = AdminSupport.scalar(conn, "SELECT cash_point FROM account WHERE id=1");
+      playerVipBefore =
+          AdminSupport.scalar(conn, "SELECT vip_step FROM character_vip WHERE character_id=10");
+    }
+
+    var editRootRes =
+        post(
+            opClient,
+            base + "/api/gm",
+            opCookie,
+            opCsrf,
+            form(
+                "action",
+                "edit_character",
+                "id",
+                "35",
+                "level",
+                "1",
+                "gold",
+                "0",
+                "cash_point",
+                "0"));
+    ok(
+        editRootRes.statusCode() == 403,
+        "GM_OPERATOR edit_character on SUPER_ADMIN char rejected 403 got="
+            + editRootRes.statusCode());
+
+    var editPlayerRes =
+        post(
+            opClient,
+            base + "/api/gm",
+            opCookie,
+            opCsrf,
+            form(
+                "action",
+                "edit_character",
+                "id",
+                "10",
+                "level",
+                "99",
+                "gold",
+                "99999999",
+                "cash_point",
+                "888888",
+                "vip_step",
+                "15"));
+    ok(
+        editPlayerRes.statusCode() == 403,
+        "GM_OPERATOR edit_character on regular player char rejected 403 got="
+            + editPlayerRes.statusCode());
+
+    try (var conn = db.open()) {
+      ok(
+          AdminSupport.scalar(conn, "SELECT level FROM game_character WHERE id=35")
+              == rootLevelBefore,
+          "SUPER_ADMIN char level unchanged after denied edit_character");
+      ok(
+          AdminSupport.scalar(conn, "SELECT gold FROM game_character WHERE id=35")
+              == rootGoldBefore,
+          "SUPER_ADMIN char gold unchanged after denied edit_character");
+      ok(
+          AdminSupport.scalar(conn, "SELECT cash_point FROM account WHERE id=3") == rootCashBefore,
+          "SUPER_ADMIN account cash_point unchanged after denied edit_character");
+      ok(
+          AdminSupport.scalar(conn, "SELECT level FROM game_character WHERE id=10")
+              == playerLevelBefore,
+          "regular player char level unchanged after denied edit_character");
+      ok(
+          AdminSupport.scalar(conn, "SELECT gold FROM game_character WHERE id=10")
+              == playerGoldBefore,
+          "regular player char gold unchanged after denied edit_character");
+      ok(
+          AdminSupport.scalar(conn, "SELECT cash_point FROM account WHERE id=1")
+              == playerCashBefore,
+          "regular player account cash_point unchanged after denied edit_character");
+      ok(
+          AdminSupport.scalar(conn, "SELECT vip_step FROM character_vip WHERE character_id=10")
+              == playerVipBefore,
+          "regular player vip_step unchanged after denied edit_character");
+      long deniedAfter =
+          AdminSupport.scalar(
+              conn,
+              "SELECT COUNT(*) FROM p9_admin_audit_log "
+                  + "WHERE action='access_denied' AND target='edit_character:403' AND actor='operator'");
+      ok(
+          deniedAfter >= deniedBefore + 1,
+          "GM_OPERATOR 403 edit_character persisted as access_denied in p9_admin_audit_log");
+    }
   }
 
   private static void verifyReservedIpBanBlacklist(
