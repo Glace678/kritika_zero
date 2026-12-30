@@ -8,6 +8,7 @@ package org.jfzr.feature;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.protocol.P12BinaryWireCodec;
@@ -19,6 +20,7 @@ import org.jfzr.social.community.CommunityIdentity;
 import org.jfzr.social.community.SocialBody;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.session.Session;
+import org.jfzr.session.StageRoom;
 import org.jfzr.pvp.arena.autobattle.AutoBattleRooms;
 
 /**
@@ -85,8 +87,22 @@ public final class P12ProgressionMiscService {
 
   private static final ConcurrentHashMap<Integer, String> AUTOBATTLE_STATE =
       new ConcurrentHashMap<>();
+  private static final Map<StageRoom, AggroTargetState> ROOM_AGGRO_TARGETS =
+      new WeakHashMap<>();
+
+  public record AggroTargetState(
+      int playerSerial, String playerName, boolean isSet, long updatedAtMs) {}
 
   private P12ProgressionMiscService() {}
+
+  public static AggroTargetState currentAggroTarget(StageRoom room) {
+    if (room == null) {
+      return null;
+    }
+    synchronized (ROOM_AGGRO_TARGETS) {
+      return ROOM_AGGRO_TARGETS.get(room);
+    }
+  }
 
   public static String currentAutoBattleState(int characterId) {
     return AUTOBATTLE_STATE.getOrDefault(characterId, "IDLE");
@@ -177,22 +193,12 @@ public final class P12ProgressionMiscService {
     if (opcode == OP_SET_AGGRO_TARGET
         || opcode == OP_UPGRADE_ABILITY
         || opcode == OP_EQUIP_ABILITIES
-        || opcode == OP_CHANGE_SKILL_TAB) {
+        || opcode == OP_CHANGE_SKILL_TAB
+        || opcode == OP_EXPIRE_RETURN) {
       packet = SocialBody.businessPacket(clientSession, packet);
     }
     if (opcode == OP_SET_AGGRO_TARGET) {
-      SocialBody body = new SocialBody(packet);
-      String target = body.id();
-      boolean isSet = body.bit();
-      body.done();
-      var combat = clientSession.stageRoom().combat();
-      SocialBody.require(clientSession.playerSerial() > 0, "no player in scene");
-      SocialBody.require(combat.playerSerial() == clientSession.playerSerial(), "outside bound room");
-      CommunityIdentity actor = stateDao.runAtomic(
-          true, connection -> CommunityIdentity.owner(connection, clientSession));
-      SocialBody.require(actor.characterId() == characterId && actor.name().equals(target), "unbound player");
-      overrides.put("PlayerId", actor.name());
-      overrides.put("IsSet", isSet);
+      handleSetAggroTarget(stateDao, characterId, clientSession, packet, overrides);
       return;
     }
     if (opcode == OP_UPGRADE_ABILITY) {
@@ -213,6 +219,35 @@ public final class P12ProgressionMiscService {
       return;
     }
     handleActorInteractiveAndAutoHunt(stateDao, characterId, clientSession, opcode, packet, overrides);
+  }
+
+  private static void handleSetAggroTarget(
+      P12WaveStateDao stateDao,
+      int characterId,
+      Session clientSession,
+      Packet packet,
+      Map<String, Object> overrides) {
+    SocialBody body = new SocialBody(packet);
+    String target = body.id();
+    boolean isSet = body.bit();
+    body.done();
+    StageRoom room = clientSession.stageRoom();
+    SocialBody.require(room != null, "missing stage room");
+    var combat = room.combat();
+    SocialBody.require(clientSession.playerSerial() > 0, "no player in scene");
+    SocialBody.require(combat.playerSerial() == clientSession.playerSerial(), "outside bound room");
+    CommunityIdentity actor =
+        stateDao.runAtomic(true, connection -> CommunityIdentity.owner(connection, clientSession));
+    SocialBody.require(
+        actor.characterId() == characterId && actor.name().equals(target), "unbound player");
+    AggroTargetState nextState =
+        new AggroTargetState(
+            clientSession.playerSerial(), actor.name(), isSet, System.currentTimeMillis());
+    synchronized (ROOM_AGGRO_TARGETS) {
+      ROOM_AGGRO_TARGETS.put(room, nextState);
+    }
+    overrides.put("PlayerId", actor.name());
+    overrides.put("IsSet", isSet);
   }
 
   private static void handleActorInteractiveAndAutoHunt(

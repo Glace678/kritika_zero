@@ -14,11 +14,13 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
@@ -315,7 +317,7 @@ public final class BattlePassRoyalAndReturnRegression {
     EmbeddedChannel live = new EmbeddedChannel();
     try {
       Session online = onlineSession(101, 1101, live);
-      List<Packet> onlineAbsent = dispatch(online, OP_EXPIRE, EMPTY);
+      List<Packet> onlineAbsent = dispatch(online, OP_EXPIRE, wrapNativeEnvelope(OP_EXPIRE, EMPTY, 1));
       check(onlineAbsent.isEmpty(), "online 0x2DAA without return_benefit must suppress reply");
       check(
           countRows(
@@ -326,7 +328,7 @@ public final class BattlePassRoyalAndReturnRegression {
 
       int futureExpiry = (int) (System.currentTimeMillis() / 1000L + 3600L);
       dao.upsertProgressionState(101, "return_benefit", "RETURN_USER", futureExpiry);
-      List<Packet> onlineNotDue = dispatch(online, OP_EXPIRE, EMPTY);
+      List<Packet> onlineNotDue = dispatch(online, OP_EXPIRE, wrapNativeEnvelope(OP_EXPIRE, EMPTY, 2));
       check(onlineNotDue.isEmpty(), "online 0x2DAA before expiry must suppress reply");
       check(
           "RETURN_USER".equals(dao.loadProgressionValue(101, "return_benefit", ""))
@@ -358,7 +360,7 @@ public final class BattlePassRoyalAndReturnRegression {
     EmbeddedChannel live = new EmbeddedChannel();
     try {
       Session online = onlineSession(102, 1102, live);
-      List<Packet> replay = dispatch(online, OP_EXPIRE, EMPTY);
+      List<Packet> replay = dispatch(online, OP_EXPIRE, wrapNativeEnvelope(OP_EXPIRE, EMPTY, 3));
       check(replay.isEmpty(), "second 0x2DAA after EXPIRED must be rejected/suppressed");
     } finally {
       live.finishAndReleaseAll();
@@ -371,34 +373,56 @@ public final class BattlePassRoyalAndReturnRegression {
     EmbeddedChannel live = new EmbeddedChannel();
     try {
       Session online = onlineSession(103, 1103, live);
+      byte[] rawExactWithoutEnvelope = RoleListBuilder.wstr("RETURN_USER");
+      check(
+          dispatch(online, OP_EXPIRE, rawExactWithoutEnvelope).isEmpty(),
+          "online 0x2DAA raw payload without 3B native envelope must be rejected");
+      check(
+          "RETURN_USER".equals(dao.loadProgressionValue(103, "return_benefit", ""))
+              && dao.loadProgressionLevel(103, "return_benefit", 0) == pastExpiry,
+          "raw payload rejection must keep return_benefit unchanged");
+
       byte[] trailing =
-          new PacketWriter()
-              .bytes(RoleListBuilder.wstr("RETURN_USER"))
-              .u32(0x1234)
-              .toByteArray();
+          wrapNativeEnvelope(
+              OP_EXPIRE,
+              new PacketWriter()
+                  .bytes(RoleListBuilder.wstr("RETURN_USER"))
+                  .u32(0x1234)
+                  .toByteArray(),
+              4);
       check(
           dispatch(online, OP_EXPIRE, trailing).isEmpty(),
-          "0x2DAA with trailing bytes must be rejected");
+          "online enveloped 0x2DAA with trailing bytes must be rejected");
       check(
           "RETURN_USER".equals(dao.loadProgressionValue(103, "return_benefit", ""))
               && dao.loadProgressionLevel(103, "return_benefit", 0) == pastExpiry,
           "trailing bytes rejection must keep return_benefit unchanged");
 
-      byte[] mismatched = RoleListBuilder.wstr("OTHER_RETURN_TYPE");
+      byte[] mismatched =
+          wrapNativeEnvelope(OP_EXPIRE, RoleListBuilder.wstr("OTHER_RETURN_TYPE"), 5);
       check(
           dispatch(online, OP_EXPIRE, mismatched).isEmpty(),
-          "0x2DAA with mismatched BenefitType must be rejected");
+          "online enveloped 0x2DAA with mismatched BenefitType must be rejected");
       check(
           "RETURN_USER".equals(dao.loadProgressionValue(103, "return_benefit", ""))
               && dao.loadProgressionLevel(103, "return_benefit", 0) == pastExpiry,
           "mismatched BenefitType must keep return_benefit unchanged");
 
-      byte[] exact = RoleListBuilder.wstr("RETURN_USER");
+      byte[] exact = wrapNativeEnvelope(OP_EXPIRE, RoleListBuilder.wstr("RETURN_USER"), 6);
       Map<String, Object> ok = decodeSingleReply(online, OP_EXPIRE, exact);
-      check("RETURN_USER".equals(ok.get("BenefitType")), "matching wstring 0x2DAA succeeds");
+      check("RETURN_USER".equals(ok.get("BenefitType")), "online enveloped matching wstring 0x2DAA succeeds");
       check(
           "EXPIRED".equals(dao.loadProgressionValue(103, "return_benefit", "")),
-          "matching wstring 0x2DAA marks EXPIRED");
+          "online enveloped matching wstring 0x2DAA marks EXPIRED");
+
+      dao.upsertProgressionState(104, "return_benefit", "RETURN_USER", pastExpiry);
+      Session onlineEmpty = onlineSession(104, 1104, live);
+      Map<String, Object> emptyOk =
+          decodeSingleReply(onlineEmpty, OP_EXPIRE, wrapNativeEnvelope(OP_EXPIRE, EMPTY, 7));
+      check("RETURN_USER".equals(emptyOk.get("BenefitType")), "online enveloped empty 0x2DAA succeeds");
+      check(
+          "EXPIRED".equals(dao.loadProgressionValue(104, "return_benefit", "")),
+          "online enveloped empty 0x2DAA marks EXPIRED");
     } finally {
       live.finishAndReleaseAll();
     }
@@ -417,6 +441,23 @@ public final class BattlePassRoyalAndReturnRegression {
     check(
         countRows("SELECT count(*) FROM p12_progression_state WHERE character_id=108") == 0,
         "empty probe writes zero progression_state rows");
+  }
+
+  private static byte[] wrapNativeEnvelope(int opcode, byte[] payload, int sequence) {
+    byte[] body = Arrays.copyOf(payload, payload.length + 3);
+    body[payload.length] = (byte) sequence;
+    byte[] frame = FrameCodec.packetBuffer(FrameCodec.HASH_NETSTREAM, opcode, body);
+    int checksum = 0;
+    for (int offset = 0; offset < frame.length - 2; offset++) {
+      checksum ^= Byte.toUnsignedInt(frame[offset]) << 8;
+      for (int bit = 0; bit < Byte.SIZE; bit++) {
+        int polynomial = (checksum & 32768) == 0 ? 0 : 0x8005;
+        checksum = (checksum << 1 ^ polynomial) & 65535;
+      }
+    }
+    body[payload.length + 1] = (byte) (checksum >>> 8);
+    body[payload.length + 2] = (byte) checksum;
+    return body;
   }
 
   private Session offlineSession(int characterId, int serial) {
