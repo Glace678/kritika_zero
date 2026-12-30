@@ -247,6 +247,13 @@ public final class GuildSync {
     }
   }
 
+  public static void syncExpeditionState(GameContext gameContext, long guildOid) {
+    if (gameContext == null || guildOid <= 0L) {
+      return;
+    }
+    refreshGuild(gameContext, guildOid);
+  }
+
   public static void refreshGuild(GameContext gameContext, long refreshGuildId) {
     var dao = new GuildDao(gameContext.database());
     for (Session member : gameContext.sessions().all()) {

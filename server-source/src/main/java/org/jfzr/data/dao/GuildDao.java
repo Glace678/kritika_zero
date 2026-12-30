@@ -141,6 +141,37 @@ public final class GuildDao {
         this, delegateId, delegateKey, inputDelegateKey, localDelegateKey);
   }
 
+  public GuildDao.ExpeditionEligibility expeditionEligibility(long characterId, int minLevel) {
+    GuildDao.Guild guild = current(characterId);
+    if (guild == null) {
+      return new GuildDao.ExpeditionEligibility(null, "", false, 1);
+    }
+    String grade = "";
+    try (var connection = db.open();
+        var ps = connection.prepareStatement(
+            "SELECT grade FROM guild_member WHERE character_id=? AND guild_id=?")) {
+      ps.setLong(1, characterId);
+      ps.setLong(2, guild.oid());
+      try (var rs = ps.executeQuery()) {
+        if (rs.next()) {
+          grade = rs.getString(1) == null ? "" : rs.getString(1);
+        }
+      }
+    } catch (java.sql.SQLException failure) {
+      throw new IllegalStateException("Cannot read guild member grade", failure);
+    }
+    if (guild.novice()) {
+      return new GuildDao.ExpeditionEligibility(guild, grade, false, 2);
+    }
+    if (guild.level() < minLevel) {
+      return new GuildDao.ExpeditionEligibility(guild, grade, false, 3);
+    }
+    return new GuildDao.ExpeditionEligibility(guild, grade, true, 0);
+  }
+
+  public static record ExpeditionEligibility(
+      GuildDao.Guild guild, String grade, boolean eligible, int resultCode) {}
+
   public static record Applicant(
       long character, String name, String classCode, int level, String memo, long oidPlayer) {}
 
