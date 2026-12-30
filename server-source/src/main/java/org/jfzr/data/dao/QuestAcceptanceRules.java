@@ -9,6 +9,7 @@ import java.sql.PreparedStatement;
 import java.sql.Statement;
 import java.util.List;
 import java.util.Set;
+import org.jfzr.world.quest.QuestCompletionSupport;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -74,6 +75,12 @@ final class QuestAcceptanceRules {
       currentStatement.execute("ROLLBACK");
       return new QuestRuntimeDao.Outcome(
           "OK", false, List.of(), List.of(), null, currentRole.gold(), currentRole.gold(), null);
+    }
+
+    String unsupportedField = QuestCompletionSupport.unsupportedField(currentRule);
+    if (!unsupportedField.isEmpty()) {
+      currentStatement.execute("ROLLBACK");
+      return QuestRuntimeDao.Outcome.fail("ACCEPT_CONDITION_UNSUPPORTED|" + unsupportedField);
     }
 
     String currentEligibilityFailure =

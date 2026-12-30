@@ -7,10 +7,13 @@ package org.jfzr.data.dao;
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import org.jfzr.feature.WriteTxn;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Optional;
+import java.util.Set;
+import org.jfzr.feature.WriteTxn;
 import org.jfzr.world.quest.QuestNpcScope;
 import org.jfzr.world.quest.QuestSummonRequirement;
 
@@ -248,6 +251,8 @@ final class QuestObjectiveStore {
     }
   }
 
+  private record NpcAttributes(String rank, String race, String group) {}
+
   static int decrementKill(Connection connection, long owner, String quest, String stage,
       String target, QuestNpcScope.Alternative alternative) throws SQLException {
     String sql = """
@@ -259,6 +264,7 @@ final class QuestObjectiveStore {
           AND EXISTS(SELECT 1 FROM character_quest q
               WHERE q.character_id=? AND q.quest_id=? AND q.state='ACCEPTED')
         """;
+    int updated;
     try (var update = connection.prepareStatement(sql)) {
       update.setLong(1, owner);
       update.setString(2, quest);
@@ -268,7 +274,138 @@ final class QuestObjectiveStore {
       update.setString(6, alternative.stages());
       update.setLong(7, owner);
       update.setString(8, quest);
+      updated = update.executeUpdate();
+    }
+    return updated + decrementAttributeKills(connection, owner, quest, stage, target);
+  }
+
+  private static int decrementAttributeKills(Connection connection, long owner, String quest,
+      String stage, String target) throws SQLException {
+    if (target == null || target.isBlank() || !hasPendingAttributeObjectives(connection, owner, quest)) {
+      return 0;
+    }
+    NpcAttributes attrs = readNpcAttributes(connection, target);
+    if (attrs == null) {
+      return 0;
+    }
+    String safeStage = stage == null ? "" : stage;
+    int updated = 0;
+    updated += decrementAttributeObjective(connection, owner, quest, safeStage, "RANK", attrs.rank());
+    updated += decrementAttributeObjective(connection, owner, quest, safeStage, "RACE", attrs.race());
+    updated += decrementAttributeObjective(connection, owner, quest, safeStage, "GROUP", attrs.group());
+    return updated;
+  }
+
+  private static boolean hasPendingAttributeObjectives(Connection connection, long owner, String quest)
+      throws SQLException {
+    String sql = """
+        SELECT 1 FROM character_quest_objective
+        WHERE character_id=? AND quest_id=? AND condition_type IN ('RANK','RACE','GROUP')
+          AND remaining_count>0
+        LIMIT 1
+        """;
+    try (var query = connection.prepareStatement(sql)) {
+      query.setLong(1, owner);
+      query.setString(2, quest);
+      try (var rows = query.executeQuery()) {
+        return rows.next();
+      }
+    }
+  }
+
+  private static int decrementAttributeObjective(Connection connection, long owner, String quest,
+      String stage, String type, String value) throws SQLException {
+    if (value == null || value.isBlank()) {
+      return 0;
+    }
+    String sql = """
+        UPDATE character_quest_objective SET remaining_count=remaining_count-1
+        WHERE character_id=? AND quest_id=? AND condition_type=? AND upper(condition_key)=upper(?)
+          AND remaining_count>0
+          AND (COALESCE(approved_stages,'')=''
+               OR (?<>'' AND instr('|' || approved_stages || '|','|' || ? || '|')>0))
+          AND EXISTS(SELECT 1 FROM character_quest q
+              WHERE q.character_id=? AND q.quest_id=? AND q.state='ACCEPTED')
+        """;
+    try (var update = connection.prepareStatement(sql)) {
+      update.setLong(1, owner);
+      update.setString(2, quest);
+      update.setString(3, type);
+      update.setString(4, value);
+      update.setString(5, stage);
+      update.setString(6, stage);
+      update.setLong(7, owner);
+      update.setString(8, quest);
       return update.executeUpdate();
     }
+  }
+
+  private static NpcAttributes readNpcAttributes(Connection connection, String npcId)
+      throws SQLException {
+    Set<String> npcCols = tableColumns(connection, "Npc");
+    if (npcCols.isEmpty() || !npcCols.contains("id")) {
+      return null;
+    }
+    String rankCol = npcCols.contains("rank") ? "n.Rank" : "''";
+    String raceCol = npcCols.contains("raceid") ? "n.RaceId" : "''";
+    String groupCol = resolveGroupColumn(npcCols, "n.");
+    String directSql = "SELECT " + rankCol + "," + raceCol + "," + groupCol
+        + " FROM Npc n WHERE n.Id=? ORDER BY n.rowid LIMIT 1";
+    NpcAttributes direct = queryNpcAttributes(connection, directSql, npcId);
+    if (direct != null) {
+      return direct;
+    }
+    Set<String> namedCols = tableColumns(connection, "NamedNpc");
+    if (!namedCols.contains("id") || !namedCols.contains("basenpcid")) {
+      return null;
+    }
+    String namedRank = namedCols.contains("rank")
+        ? "COALESCE(NULLIF(a.Rank,'')," + rankCol + ")" : rankCol;
+    String namedSql = "SELECT " + namedRank + "," + raceCol + "," + groupCol
+        + " FROM NamedNpc a JOIN Npc n ON n.Id=a.BaseNpcId WHERE a.Id=? ORDER BY n.rowid LIMIT 1";
+    return queryNpcAttributes(connection, namedSql, npcId);
+  }
+
+  private static NpcAttributes queryNpcAttributes(Connection connection, String sql, String npcId)
+      throws SQLException {
+    try (var query = connection.prepareStatement(sql)) {
+      query.setString(1, npcId);
+      try (var rows = query.executeQuery()) {
+        if (!rows.next()) {
+          return null;
+        }
+        return new NpcAttributes(rows.getString(1), rows.getString(2), rows.getString(3));
+      }
+    }
+  }
+
+  private static Set<String> tableColumns(Connection connection, String table) throws SQLException {
+    var columns = new HashSet<String>();
+    try (var stmt = connection.createStatement();
+        var rows = stmt.executeQuery("PRAGMA table_info(" + table + ")")) {
+      while (rows.next()) {
+        String name = rows.getString("name");
+        if (name != null) {
+          columns.add(name.toLowerCase(Locale.ROOT));
+        }
+      }
+    }
+    return columns;
+  }
+
+  private static String resolveGroupColumn(Set<String> columns, String alias) {
+    if (columns.contains("groupid")) {
+      return alias + "GroupId";
+    }
+    if (columns.contains("npcgroup")) {
+      return alias + "NpcGroup";
+    }
+    if (columns.contains("groupname")) {
+      return alias + "GroupName";
+    }
+    if (columns.contains("group")) {
+      return alias + "\"Group\"";
+    }
+    return "''";
   }
 }
