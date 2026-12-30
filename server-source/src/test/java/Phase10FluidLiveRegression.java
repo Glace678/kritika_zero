@@ -21,6 +21,9 @@ public final class Phase10FluidLiveRegression {
         testContactAndSamples(live, zones);
         testCapacityAndClock(live, zones);
         testMinimumResidencyProtection(zones);
+        testSampleDoesNotPerturbEviction(zones);
+        testZeroSpeedAndDryCellDoNotEvict(zones);
+        testOverflowSafeImpulseClamping(zones);
         System.out.println("{\"case\":\"live_patch_adapter\",\"passed\":true,\"patch_cap\":2,"
                 + "\"max_substeps_per_patch_per_advance\":4,\"snapshot_sample_cap\":256}");
     }
@@ -38,7 +41,10 @@ public final class Phase10FluidLiveRegression {
     }
 
     private static Zone zone(String map, int x, int y) {
-        double depth = 0.4;
+        return zone(map, x, y, 0.4);
+    }
+
+    private static Zone zone(String map, int x, int y, double depth) {
         return new Zone(map, List.of(new Vec(x, depth, y), new Vec(x + 1, depth, y),
                 new Vec(x + 1, depth, y + 1), new Vec(x, depth, y + 1)), 0.0, 1.2, 0.3);
     }
@@ -135,6 +141,105 @@ public final class Phase10FluidLiveRegression {
                 .isPresent(), "new window admits immediately after idle expiry");
         check(guarded.stats().evictions() == 3 && guarded.stats().residentPatches() == 1,
                 "no eviction needed when capacity is available");
+    }
+
+    private static void testSampleDoesNotPerturbEviction(List<Zone> zones) {
+        NavTerrain terrain = NavTerrain.fromZones(zones);
+        LiveWaterPatches guarded = new LiveWaterPatches(terrain, 2, 250_000_000L);
+        Zone first = zones.get(0);
+        Zone second = zones.get(9);
+        Zone third = zones.get(18);
+        Vec velocity = new Vec(3.0, 0.0, 0.0);
+
+        check(guarded.contact(first, point(first), velocity, WaterInteraction.Action.STEP, START).isPresent(),
+                "first window admitted");
+        check(guarded.contact(second, point(second), velocity, WaterInteraction.Action.STEP, START + 100_000_000L)
+                .isPresent(), "second window admitted");
+        check(guarded.sample(first, point(first)).isPresent(),
+                "sampling oldest resident must succeed");
+        check(guarded.contact(second, point(second), velocity, WaterInteraction.Action.STEP, START + 50_000_000L)
+                .isPresent(), "non-monotonic contact timestamp still interacts");
+
+        check(guarded.contact(third, point(third), velocity, WaterInteraction.Action.STEP, START + 250_000_000L)
+                .isPresent(), "sample() on oldest patch must not block admission once minResidencyNanos elapses");
+        check(guarded.stats().evictions() == 1 && guarded.stats().residentPatches() == 2,
+                "exactly one eviction after residency elapses");
+        check(guarded.sample(first, point(first)).isEmpty(),
+                "true oldest lastContact patch must be evicted despite prior sample()");
+        check(guarded.sample(second, point(second)).isPresent() && guarded.sample(third, point(third)).isPresent(),
+                "newer resident and newly admitted patch must remain");
+    }
+
+    private static void testZeroSpeedAndDryCellDoNotEvict(List<Zone> zones) {
+        List<Zone> withDry = new ArrayList<>(zones);
+        Zone dry = zone("real-release-shape-fixture", 192, 0, 0.0);
+        withDry.add(dry);
+        LiveWaterPatches live = new LiveWaterPatches(NavTerrain.fromZones(withDry), 2);
+        Zone first = withDry.get(0);
+        Zone second = withDry.get(9);
+        Zone third = withDry.get(18);
+
+        check(live.contact(first, point(first), Vec.ZERO, WaterInteraction.Action.STEP, START).isEmpty(),
+                "zero velocity must return empty");
+        check(live.stats().residentPatches() == 0 && live.stats().evictions() == 0,
+                "zero velocity must not allocate a resident patch");
+        check(live.contact(dry, point(dry), new Vec(3.0, 0.0, 0.0), WaterInteraction.Action.STEP, START).isEmpty(),
+                "dry cell must return empty");
+        check(live.stats().residentPatches() == 0 && live.stats().evictions() == 0,
+                "dry cell must not allocate a resident patch");
+
+        Vec velocity = new Vec(3.0, 0.0, 0.0);
+        check(live.contact(first, point(first), velocity, WaterInteraction.Action.STEP, START).isPresent(),
+                "admit first wet patch");
+        check(live.contact(second, point(second), velocity, WaterInteraction.Action.STEP, START + 10_000_000L)
+                .isPresent(), "admit second wet patch");
+
+        check(live.contact(third, point(third), Vec.ZERO, WaterInteraction.Action.STEP, START + 20_000_000L)
+                .isEmpty(), "zero velocity on third window must return empty");
+        check(live.contact(third, point(third), new Vec(0.0, 5.0, 0.0), WaterInteraction.Action.STEP,
+                START + 25_000_000L).isEmpty(), "vertical-only velocity must return empty");
+        check(live.contact(dry, point(dry), velocity, WaterInteraction.Action.STEP, START + 30_000_000L)
+                .isEmpty(), "dry window contact must return empty");
+        check(live.stats().residentPatches() == 2 && live.stats().evictions() == 0,
+                "zero-speed and dry-cell contacts must not evict active residents");
+        check(live.sample(first, point(first)).isPresent() && live.sample(second, point(second)).isPresent(),
+                "both active wet patches remain resident");
+    }
+
+    private static void testOverflowSafeImpulseClamping(List<Zone> zones) {
+        NavTerrain terrain = NavTerrain.fromZones(zones);
+        Zone start = zones.get(0);
+        Vec point = point(start);
+
+        LiveWaterPatches overflowPatches = new LiveWaterPatches(terrain, 2);
+        LiveWaterPatches.ContactResult extreme = overflowPatches.contact(start, point,
+                new Vec(Double.MAX_VALUE, 0.0, Double.MAX_VALUE), WaterInteraction.Action.SLIDE, START)
+                .orElseThrow();
+        double extremeWork = extreme.exchange().fluidWorkJoules();
+        check(Double.isFinite(extremeWork) && extremeWork > 0.0,
+                "Double.MAX_VALUE diagonal impulse must produce finite positive fluid work");
+
+        LiveWaterPatches referencePatches = new LiveWaterPatches(terrain, 2);
+        double diag = 12.0 / Math.sqrt(2.0);
+        LiveWaterPatches.ContactResult reference = referencePatches.contact(start, point,
+                new Vec(diag, 0.0, diag), WaterInteraction.Action.SLIDE, START)
+                .orElseThrow();
+        double refWork = reference.exchange().fluidWorkJoules();
+        check(Math.abs(extremeWork - refWork) <= 1e-9 * Math.max(1.0, refWork),
+                "Double.MAX_VALUE diagonal impulse must match 12.0 m/s diagonal fluid work");
+        check(Math.abs(extreme.exchange().reactionX() - reference.exchange().reactionX()) <= 1e-9,
+                "Double.MAX_VALUE diagonal reactionX must match 12.0 m/s diagonal reactionX");
+        check(Math.abs(extreme.exchange().reactionY() - reference.exchange().reactionY()) <= 1e-9,
+                "Double.MAX_VALUE diagonal reactionY must match 12.0 m/s diagonal reactionY");
+
+        LiveWaterPatches normalPatches = new LiveWaterPatches(terrain, 2);
+        LiveWaterPatches.ContactResult normalStep = normalPatches.contact(start, point,
+                new Vec(3.0, 0.0, 0.0), WaterInteraction.Action.STEP, START)
+                .orElseThrow();
+        check(Double.isFinite(normalStep.exchange().fluidWorkJoules())
+                && normalStep.exchange().fluidWorkJoules() > 0.0
+                && normalStep.exchange().reactionX() < 0.0,
+                "normal 3.0 m/s step must produce positive work and opposite reaction");
     }
 
     private static Vec point(Zone zone) {
