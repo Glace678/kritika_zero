@@ -13,6 +13,9 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Instant;
+import java.time.LocalDate;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
 
 public final class FriendLedger {
   static final String BEST = "BEST_FRIEND";
@@ -21,6 +24,11 @@ public final class FriendLedger {
   static final int MAX_BEST_FRIENDS = 1;
   static final int MAX_FRIENDS = 100;
   static final int MAX_BLOCKED = 100;
+  static final int MAX_FRIEND_SEND_PER_PAIR_DAILY = 1;
+  static final int MAX_FRIEND_SEND_TOTAL_DAILY = 50;
+  static final int MAX_FRIEND_RECV_TOTAL_DAILY = 50;
+  static final int MAX_BEST_SEND_DAILY = 5;
+  static final int MAX_BEST_RECV_DAILY = 5;
 
   private final Connection connection;
   private final CommunityIdentity actor;
@@ -424,37 +432,76 @@ public final class FriendLedger {
     }
   }
 
+  static String utcDay() {
+    return LocalDate.now(ZoneOffset.UTC).format(DateTimeFormatter.BASIC_ISO_DATE);
+  }
+
+  boolean canSendPresentToday(int peerCharacterId) throws SQLException {
+    String day = utcDay();
+    return readProgress(actor.characterId(), "friend_sent_pair:" + day + ":" + peerCharacterId)
+        < MAX_FRIEND_SEND_PER_PAIR_DAILY
+        && readProgress(actor.characterId(), "friend_sent_total:" + day)
+        < MAX_FRIEND_SEND_TOTAL_DAILY;
+  }
+
   int gift(String target, long account, int targetCharacter, boolean receive) throws SQLException {
     boolean best = targetCharacter == 0;
     int peer = reciprocal(best ? BEST : FRIEND, target, account, targetCharacter);
     String prefix = best ? "best_friend_pending:" : "friend_pending:";
+    String day = utcDay();
     if (receive) {
-      String update = """
-          UPDATE p12_event_progress SET progress_value=progress_value-1,updated_at=?
-          WHERE character_id=? AND event_key=? AND progress_value>0
-          """;
+      String update = "UPDATE p12_event_progress SET progress_value=progress_value-1,updated_at=?"
+          + " WHERE character_id=? AND event_key=? AND progress_value>0";
       change(update, System.currentTimeMillis(), actor.characterId(), prefix + peer);
+      String recvKey = best ? "best_recv_day:" + day : "friend_recv_total:" + day;
+      int recvCap = best ? MAX_BEST_RECV_DAILY : MAX_FRIEND_RECV_TOTAL_DAILY;
+      incrementCapped(actor.characterId(), recvKey, recvCap, "daily_present_recv_limit");
+    } else if (best) {
+      incrementCapped(actor.characterId(), "best_sent_day:" + day + ":" + account,
+          MAX_BEST_SEND_DAILY, "daily_present_send_limit");
+      increment(peer, prefix + actor.characterId());
     } else {
+      incrementCapped(actor.characterId(), "friend_sent_pair:" + day + ":" + peer,
+          MAX_FRIEND_SEND_PER_PAIR_DAILY, "daily_present_send_limit");
+      incrementCapped(actor.characterId(), "friend_sent_total:" + day,
+          MAX_FRIEND_SEND_TOTAL_DAILY, "daily_present_send_limit");
       increment(peer, prefix + actor.characterId());
     }
     return increment(actor.characterId(), best ? "best_friend_gifts" : "friend_presents");
   }
 
-  private int increment(int characterId, String key) throws SQLException {
+  int readProgress(int characterId, String key) throws SQLException {
+    String sql = "SELECT progress_value FROM p12_event_progress WHERE character_id=? AND event_key=?";
+    try (PreparedStatement statement = connection.prepareStatement(sql)) {
+      statement.setInt(1, characterId);
+      statement.setString(2, key);
+      try (ResultSet rows = statement.executeQuery()) {
+        return rows.next() ? rows.getInt(1) : 0;
+      }
+    }
+  }
+
+  int increment(int characterId, String key) throws SQLException {
+    return incrementCapped(characterId, key, Integer.MAX_VALUE, "gift count overflow");
+  }
+
+  private int incrementCapped(int characterId, String key, int maxInclusive, String reason)
+      throws SQLException {
     String sql = """
         INSERT INTO p12_event_progress(character_id,event_key,progress_value,updated_at)
         VALUES(?,?,1,?)
         ON CONFLICT(character_id,event_key) DO UPDATE SET
           progress_value=progress_value+1,updated_at=excluded.updated_at
-        WHERE progress_value>=0 AND progress_value<2147483647
+        WHERE progress_value>=0 AND progress_value<?
         RETURNING progress_value
         """;
     try (PreparedStatement statement = connection.prepareStatement(sql)) {
       statement.setInt(1, characterId);
       statement.setString(2, key);
       statement.setLong(3, System.currentTimeMillis());
+      statement.setInt(4, maxInclusive);
       try (ResultSet rows = statement.executeQuery()) {
-        require(rows.next(), "gift count overflow");
+        require(rows.next(), reason);
         return rows.getInt(1);
       }
     }
