@@ -6,6 +6,7 @@ package org.jfzr.session;
 
 import java.util.Collection;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
@@ -23,6 +24,13 @@ public final class SessionManager {
 
   public SessionManager() {
     this(499_999);
+  }
+
+  public static String accountKey(String account) {
+    if (account == null) {
+      return "";
+    }
+    return account.trim().toLowerCase(Locale.ROOT);
   }
 
   SessionManager(int maxSceneSerial) {
@@ -71,41 +79,52 @@ public final class SessionManager {
   }
 
   public Session claimAccountOwnership(Session incoming) {
-    if (incoming == null
-        || incoming.isRevoked()
-        || incoming.stage() != Stage.GAME
-        || incoming.account().isBlank()) {
+    if (incoming == null || incoming.isRevoked() || incoming.stage() != Stage.GAME) {
       return null;
     }
-    Session previous = this.activeGameByAccount.put(incoming.account(), incoming);
+    String key = accountKey(incoming.account());
+    if (key.isEmpty()) {
+      return null;
+    }
+    Session previous = this.activeGameByAccount.put(key, incoming);
     return previous != null && previous != incoming ? previous : null;
   }
 
   public Session activeAccountOwner(String account) {
-    if (account == null || account.isBlank()) {
+    String key = accountKey(account);
+    if (key.isEmpty()) {
       return null;
     }
-    return this.activeGameByAccount.get(account);
+    return this.activeGameByAccount.get(key);
   }
 
   public boolean isActiveAccountOwner(Session session) {
-    if (session == null || session.account().isBlank()) {
+    if (session == null) {
       return false;
     }
-    return this.activeGameByAccount.get(session.account()) == session;
+    String key = accountKey(session.account());
+    if (key.isEmpty()) {
+      return false;
+    }
+    return this.activeGameByAccount.get(key) == session;
   }
 
   public boolean releaseAccountOwnership(Session closing) {
-    if (closing == null || closing.account().isBlank()) {
+    if (closing == null) {
       return false;
     }
-    return this.activeGameByAccount.remove(closing.account(), closing);
+    String key = accountKey(closing.account());
+    if (key.isEmpty()) {
+      return false;
+    }
+    return this.activeGameByAccount.remove(key, closing);
   }
 
   public void remove(Session clientSession) {
     this.sessions.remove(clientSession.id());
-    if (!clientSession.account().isBlank()) {
-      this.activeGameByAccount.remove(clientSession.account(), clientSession);
+    String key = accountKey(clientSession.account());
+    if (!key.isEmpty()) {
+      this.activeGameByAccount.remove(key, clientSession);
     }
     log.info(
         "\u8fde\u63a5\u5173\u95ed {} {} (\u5269\u4f59 {} \u6761)",

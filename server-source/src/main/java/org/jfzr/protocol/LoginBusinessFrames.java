@@ -279,7 +279,7 @@ public final class LoginBusinessFrames {
     // Resolve the active non-banned database key from the bound login, never from request bytes.
     try (var connection = this.db.open();
         var query =
-            connection.prepareStatement("SELECT id FROM account WHERE login=? AND banned=0")) {
+            connection.prepareStatement("SELECT id FROM account WHERE LOWER(login)=LOWER(?) AND banned=0")) {
       query.setString(1, session.account());
       try (var rows = query.executeQuery()) {
         if (!rows.next()) {
@@ -386,7 +386,7 @@ public final class LoginBusinessFrames {
         return false;
       }
 
-      session.account(account);
+      session.account(row.login());
       session.accountId(row.id());
       return true;
     } catch (IllegalArgumentException ex) {

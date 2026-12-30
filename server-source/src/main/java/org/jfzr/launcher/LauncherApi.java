@@ -24,7 +24,9 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import org.jfzr.data.dao.AccountDao;
 import org.jfzr.game.GameContext;
+import org.jfzr.session.SessionManager;
 import org.slf4j.LoggerFactory;
 
 public final class LauncherApi implements AutoCloseable {
@@ -62,15 +64,17 @@ public final class LauncherApi implements AutoCloseable {
       return !Boolean.getBoolean("jfzr.launcher.enabled");
     } else {
       String key = inputAcceptKey.replace("\u0000", "");
+      String acceptAccountKey = SessionManager.accountKey(acceptKey);
       LauncherApi.Credential credential = launcherApi.tickets.get(key);
       if (credential != null
+          && !acceptAccountKey.isEmpty()
           && credential.expires() > System.currentTimeMillis()
-          && credential.account().equals(acceptKey)
+          && SessionManager.accountKey(credential.account()).equals(acceptAccountKey)
           && launcherApi.tickets.remove(key, credential)) {
-        launcherApi.localLaunches.remove(acceptKey, key);
+        launcherApi.localLaunches.remove(acceptAccountKey, key);
 
         try {
-          return launcherApi.accountsEnabled(acceptKey);
+          return launcherApi.accountsEnabled(credential.account());
         } catch (Exception failure) {
           return false;
         }
@@ -90,7 +94,8 @@ public final class LauncherApi implements AutoCloseable {
     } else if (!enabled) {
       return false;
     } else {
-      String text = launcherApi.localLaunches.remove(acceptNativeLogonKey);
+      String accountKey = SessionManager.accountKey(acceptNativeLogonKey);
+      String text = accountKey.isEmpty() ? null : launcherApi.localLaunches.remove(accountKey);
       return text != null && accept(acceptNativeLogonKey, text);
     }
   }
@@ -196,13 +201,19 @@ public final class LauncherApi implements AutoCloseable {
       case "/api/login":
         String currentAccount = lookup.getOrDefault("account", "");
         if (launcherAccounts.authenticate(currentAccount, lookup.getOrDefault("password", ""))) {
+          AccountDao.Account canonical = this.ctx.accounts().findByLogin(currentAccount);
+          if (canonical == null || canonical.banned()) {
+            reply(httpExchange, 401, "error", "账号或密码错误，或账号已停用");
+            return;
+          }
+          String canonicalLogin = canonical.login();
           reply(
               httpExchange,
               200,
               "session",
-              this.issue(this.sessions, currentAccount, 86400000L),
+              this.issue(this.sessions, canonicalLogin, 86400000L),
               "account",
-              currentAccount);
+              canonicalLogin);
           return;
         }
 
@@ -246,7 +257,8 @@ public final class LauncherApi implements AutoCloseable {
         && this.accountsEnabled(credential.account())) {
       String currentIssue = this.issue(this.tickets, credential.account(), 300000L);
       this.localLaunches.entrySet().removeIf(entry -> !this.tickets.containsKey(entry.getValue()));
-      String currentText = this.localLaunches.put(credential.account(), currentIssue);
+      String currentText =
+          this.localLaunches.put(SessionManager.accountKey(credential.account()), currentIssue);
       if (currentText != null) {
         this.tickets.remove(currentText);
       }
@@ -263,7 +275,7 @@ public final class LauncherApi implements AutoCloseable {
     boolean enabled;
     try (Connection connection = this.ctx.database().open();
         PreparedStatement findAccount =
-            connection.prepareStatement("SELECT banned FROM account WHERE login=?"); ) {
+            connection.prepareStatement("SELECT banned FROM account WHERE LOWER(login) = LOWER(?)"); ) {
       findAccount.setString(1, accountsEnabledKey);
 
       try (ResultSet rows = findAccount.executeQuery()) {

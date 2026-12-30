@@ -37,6 +37,7 @@ import org.jfzr.pvp.PvpMatchService;
 import org.jfzr.pvp.RaidInstanceService;
 import org.jfzr.pvp.arena.autobattle.AutoBattleRooms;
 import org.jfzr.session.Session;
+import org.jfzr.session.SessionManager;
 import org.jfzr.session.Stage;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -200,34 +201,37 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
   }
 
   private Object accountLock(String account) {
-    return this.accountLocks[Math.floorMod(account.hashCode(), this.accountLocks.length)];
+    String key = SessionManager.accountKey(account);
+    return this.accountLocks[Math.floorMod(key.hashCode(), this.accountLocks.length)];
   }
 
   Session activeGameSession(String account) {
-    if (account == null || account.isEmpty()) {
+    String key = SessionManager.accountKey(account);
+    if (key.isEmpty()) {
       return null;
     }
-    return this.activeGameSessions.get(account);
+    return this.activeGameSessions.get(key);
   }
 
   private boolean claimAccountSession(Session clientSession) {
     String account = clientSession.account();
-    if (account == null || account.isEmpty()) {
+    String accountKey = SessionManager.accountKey(account);
+    if (accountKey.isEmpty()) {
       return true;
     }
     Set<Session> evicted;
-    synchronized (accountLock(account)) {
+    synchronized (accountLock(accountKey)) {
       if (clientSession.isRevoked()) {
         closeChannelQuietly(clientSession);
         return false;
       }
-      evicted = collectDuplicateSessions(account, clientSession);
-      evictAndCleanSessions(account, evicted);
+      evicted = collectDuplicateSessions(accountKey, clientSession);
+      evictAndCleanSessions(accountKey, evicted);
       if (clientSession.isRevoked()) {
         closeChannelQuietly(clientSession);
         return false;
       }
-      this.activeGameSessions.put(account, clientSession);
+      this.activeGameSessions.put(accountKey, clientSession);
       Session displaced = this.ctx.sessions().claimAccountOwnership(clientSession);
       if (displaced != null && displaced != clientSession && evicted.add(displaced)) {
         displaced.revoke();
@@ -245,28 +249,28 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
     return true;
   }
 
-  private Set<Session> collectDuplicateSessions(String account, Session clientSession) {
+  private Set<Session> collectDuplicateSessions(String accountKey, Session clientSession) {
     Set<Session> evicted = new LinkedHashSet<>();
-    Session tracked = this.activeGameSessions.get(account);
+    Session tracked = this.activeGameSessions.get(accountKey);
     if (tracked != null && tracked != clientSession) {
       evicted.add(tracked);
     }
-    Session owned = this.ctx.sessions().activeAccountOwner(account);
+    Session owned = this.ctx.sessions().activeAccountOwner(accountKey);
     if (owned != null && owned != clientSession) {
       evicted.add(owned);
     }
     for (Session other : this.ctx.sessions().byStage(Stage.GAME)) {
-      if (other != clientSession && account.equals(other.account())) {
+      if (other != clientSession && accountKey.equals(SessionManager.accountKey(other.account()))) {
         evicted.add(other);
       }
     }
     return evicted;
   }
 
-  private void evictAndCleanSessions(String account, Set<Session> evicted) {
+  private void evictAndCleanSessions(String accountKey, Set<Session> evicted) {
     for (Session oldSession : evicted) {
       oldSession.revoke();
-      this.activeGameSessions.remove(account, oldSession);
+      this.activeGameSessions.remove(accountKey, oldSession);
       this.ctx.sessions().releaseAccountOwnership(oldSession);
       cleanEvictedSharedState(oldSession);
     }
@@ -685,14 +689,14 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
       SessionGatewayRouter.onDisconnect(this, null, false);
       return;
     }
-    String account = session.account();
-    if (account == null || account.isEmpty()) {
+    String accountKey = SessionManager.accountKey(session.account());
+    if (accountKey.isEmpty()) {
       boolean owned = this.ctx.sessions().releaseAccountOwnership(session);
       SessionGatewayRouter.onDisconnect(this, session, owned);
       return;
     }
-    synchronized (accountLock(account)) {
-      this.activeGameSessions.remove(account, session);
+    synchronized (accountLock(accountKey)) {
+      this.activeGameSessions.remove(accountKey, session);
       boolean owned = this.ctx.sessions().releaseAccountOwnership(session);
       boolean shouldCleanSharedState = owned && session.tryMarkSharedStateCleaned();
       if (shouldCleanSharedState) {
