@@ -5,15 +5,21 @@
 // Initial inventory, progression and mission fields of a new role.
 package org.jfzr.protocol;
 
+import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import org.jfzr.data.Database;
+import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.QuestDao;
+import org.jfzr.feature.P12EventSessionService;
+import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.RoleBusinessFrames.Snapshot;
 
-final class RoleCreatedProjection {
+public final class RoleCreatedProjection {
   private final GameContext ctx;
   private final RolePanelValues panels;
 
@@ -193,7 +199,7 @@ final class RoleCreatedProjection {
             "CrestInfos",
             List.of(),
             "CustomHudOffsets",
-            List.of(),
+            customHudOffsets(this.ctx.database(), inputSnapshot.character().id()),
             "EquipSouls",
             List.of(),
             "AffixBoard",
@@ -294,5 +300,66 @@ final class RoleCreatedProjection {
         0L,
         "ExpiredTime",
         micros);
+  }
+
+  static List<Map<String, Object>> customHudOffsets(Database db, long characterId) {
+    if (db == null || characterId <= 0L) {
+      return List.of();
+    }
+    P12WaveStateDao stateDao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+    return decodeCustomHudOffsets(
+        P12EventSessionService.loadCustomHudOffset(stateDao, (int) characterId));
+  }
+
+  public static List<Map<String, Object>> decodeCustomHudOffsets(byte[] rawPayload) {
+    if (rawPayload == null || rawPayload.length < 10) {
+      return List.of();
+    }
+    int offset = 0;
+    int mapTag = NativeWireCodec.hash("CustomHudOffsets");
+    if (readU16(rawPayload, 0) == mapTag && readU16(rawPayload, 2) == 52878) {
+      long count = readU32(rawPayload, 4);
+      if (count != 1L) {
+        return List.of();
+      }
+      offset = 8;
+    }
+    return decodeSingleHudOffsetEntry(rawPayload, offset);
+  }
+
+  private static List<Map<String, Object>> decodeSingleHudOffsetEntry(byte[] raw, int offset) {
+    if (offset + 6 > raw.length) {
+      return List.of();
+    }
+    int codeUnits = readU16(raw, offset);
+    int keyEnd = offset + 2 + codeUnits * 2;
+    if (codeUnits < 1 || keyEnd + 5 > raw.length) {
+      return List.of();
+    }
+    if (raw[keyEnd - 2] != 0 || raw[keyEnd - 1] != 0) {
+      return List.of();
+    }
+    String key = new String(raw, offset + 2, (codeUnits - 1) * 2, StandardCharsets.UTF_16LE);
+    if (key.indexOf(0) >= 0) {
+      return List.of();
+    }
+    int expectedItemTag = NativeWireCodec.hash("item_second_0");
+    int expectedValueType = NativeWireCodec.hash("Apple::CustomHudOffset");
+    if (readU16(raw, keyEnd) != expectedItemTag || readU16(raw, keyEnd + 2) != expectedValueType) {
+      return List.of();
+    }
+    byte[] valueBytes = Arrays.copyOfRange(raw, keyEnd + 4, raw.length);
+    return List.of(RoleAppearanceValues.m("Key", key, "RawValue", valueBytes));
+  }
+
+  private static int readU16(byte[] buf, int off) {
+    return (buf[off] & 0xFF) | ((buf[off + 1] & 0xFF) << 8);
+  }
+
+  private static long readU32(byte[] buf, int off) {
+    return (buf[off] & 0xFFL)
+        | ((buf[off + 1] & 0xFFL) << 8)
+        | ((buf[off + 2] & 0xFFL) << 16)
+        | ((buf[off + 3] & 0xFFL) << 24);
   }
 }

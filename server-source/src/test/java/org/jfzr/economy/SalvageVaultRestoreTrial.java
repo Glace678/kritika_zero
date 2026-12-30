@@ -497,7 +497,7 @@ public final class SalvageVaultRestoreTrial {
       var disassembler = new DisassembleService(database, new SalvageFormulas(resource), new SplittableRandom(0));
       disassembler.execute(OWNER, List.of(new DisassembleService.Slot(0, 5)));
       require(readEnchants(statement, 1L).isEmpty(), "live enchants should be deleted on disassemble");
-      require(number(statement, "SELECT count(*) FROM p14_salvage_recovery_enchants") == 2,
+      require(number(statement, "SELECT count(*) FROM p14_salvage_recovery_enchant") == 2,
           "expected 2 archived enchant rows in snapshot table");
 
       var vault = new SalvageRecoveryVault(database);
@@ -509,7 +509,7 @@ public final class SalvageVaultRestoreTrial {
       require(enchantsBefore.equals(readEnchants(statement, 1L)),
           "enchant columns not identically restored: " + readEnchants(statement, 1L));
       require(number(statement, "SELECT count(*) FROM p14_salvage_recovery") == 0, "ticket not cleaned up");
-      require(number(statement, "SELECT count(*) FROM p14_salvage_recovery_enchants") == 0,
+      require(number(statement, "SELECT count(*) FROM p14_salvage_recovery_enchant") == 0,
           "enchant snapshot rows leaked after ticket cleanup");
     }
   }
@@ -533,7 +533,7 @@ public final class SalvageVaultRestoreTrial {
       disassembler.execute(OWNER, List.of(new DisassembleService.Slot(0, 5)));
       require(readJewelSockets(statement, OWNER, 1L).isEmpty(),
           "live jewel socket row should be deleted on disassemble");
-      require(number(statement, "SELECT count(*) FROM p14_salvage_recovery_jewels") == 1,
+      require(number(statement, "SELECT count(*) FROM p14_salvage_recovery_socket") == 1,
           "expected 1 archived jewel socket row in snapshot table");
 
       var vault = new SalvageRecoveryVault(database);
@@ -545,7 +545,7 @@ public final class SalvageVaultRestoreTrial {
       require(jewelsBefore.equals(readJewelSockets(statement, OWNER, 1L)),
           "jewel socket columns not identically restored: " + readJewelSockets(statement, OWNER, 1L));
       require(number(statement, "SELECT count(*) FROM p14_salvage_recovery") == 0, "ticket not cleaned up");
-      require(number(statement, "SELECT count(*) FROM p14_salvage_recovery_jewels") == 0,
+      require(number(statement, "SELECT count(*) FROM p14_salvage_recovery_socket") == 0,
           "jewel snapshot rows leaked after ticket cleanup");
     }
   }
@@ -584,7 +584,7 @@ public final class SalvageVaultRestoreTrial {
       disassembler.execute(OWNER, List.of(new DisassembleService.Slot(0, 5)));
 
       // Simulate a pre-fix ticket that captured enchants in native_bytes without snapshot table rows.
-      statement.executeUpdate("DELETE FROM p14_salvage_recovery_enchants");
+      statement.executeUpdate("DELETE FROM p14_salvage_recovery_enchant");
       var vault = new SalvageRecoveryVault(database);
       long ticket = vault.offers(OWNER).getFirst().ticket();
       requireRefusal(vault, ticket, "Native inventory encoding changed; restore rolled back");
