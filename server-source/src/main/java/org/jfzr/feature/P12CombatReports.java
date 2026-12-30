@@ -5,6 +5,7 @@
 
 package org.jfzr.feature;
 
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -168,18 +169,101 @@ public final class P12CombatReports {
     return ALL_STATUS_BUFF_ACTION_OPCODES.contains(opcode);
   }
 
+  /**
+   * 编码单件地面掉落表现帧（{@code 0x927A}），写入真实世界坐标与朝向并对齐
+   * {@code GroundLootCodec.drops} 契约（空 {@code actorId}、{@code objectType=4}、
+   * {@code team="UNKNOWN"}、{@code collisionGroup=214780095}）。
+   *
+   * <p>{@code item == null} 时保留合法空掉落分支（{@code itemExists=false}）。
+   *
+   * @throws IllegalArgumentException 当任意坐标或朝向分量为非有限值（NaN/Infinity）时抛出
+   */
+  public static Packet encodeDropItemPacket(
+      int dropSerial,
+      int ownerSerial,
+      P12ItemWireHelper.ItemData item,
+      int npcRankType,
+      float posX,
+      float posY,
+      float posZ,
+      float dirX,
+      float dirY,
+      float dirZ) {
+    if (!Float.isFinite(posX)
+        || !Float.isFinite(posY)
+        || !Float.isFinite(posZ)
+        || !Float.isFinite(dirX)
+        || !Float.isFinite(dirY)
+        || !Float.isFinite(dirZ)) {
+      throw new IllegalArgumentException(
+          "Drop item position and direction components must be finite");
+    }
+    P12ConditionalS2cCodec.ActorData actor =
+        new P12ConditionalS2cCodec.ActorData(
+            dropSerial,
+            "",
+            "",
+            posX,
+            posY,
+            posZ,
+            dirX,
+            dirY,
+            dirZ,
+            1.0F,
+            1.0F,
+            1.0F,
+            4,
+            List.of(),
+            0,
+            "",
+            0,
+            "UNKNOWN",
+            1,
+            214780095,
+            false,
+            0L,
+            0L,
+            false,
+            0,
+            0);
+    return P12ConditionalS2cCodec.encodeDropItem(
+        new P12ConditionalS2cCodec.DropItemData(
+            actor, item != null, ownerSerial, item, npcRankType));
+  }
+
+  /**
+   * 旧 4 参原点占位掉落编码接口，仅保留用于二进制兼容。
+   *
+   * @deprecated 固定使用原点 {@code (0, 0, 0)} 与默认朝向 {@code (0, 0, 1)}，禁止新业务调用；
+   *     请改用携带真实世界坐标与朝向的 10 参 {@link #encodeDropItemPacket(int, int,
+   *     P12ItemWireHelper.ItemData, int, float, float, float, float, float, float)}。
+   */
+  @Deprecated
   public static Packet encodeDropItemPacket(
       int dropSerial, int ownerSerial, P12ItemWireHelper.ItemData item, int npcRankType) {
-    P12ConditionalS2cCodec.ActorData actor =
-        P12ConditionalS2cCodec.ActorData.minimal(dropSerial, "DropActor", 4);
-    return P12ConditionalS2cCodec.encodeDropItem(
-        new P12ConditionalS2cCodec.DropItemData(actor, item != null, ownerSerial, item, npcRankType));
+    return encodeDropItemPacket(
+        dropSerial, ownerSerial, item, npcRankType, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 1.0F);
   }
 
   public static Packet encodeActionSyncPacket(P12ConditionalS2cCodec.ActionSyncData sync) {
     return P12ConditionalS2cCodec.encodeActionSync(P12ConditionalS2cCodec.OP_ACTION_SYNC, sync);
   }
 
+  /**
+   * 编码 {@code 0xCC65 ProjectileHit} 私服自定义 22 字节测试载荷。
+   *
+   * <p><b>隔离警示：</b>底层委托 {@link P12ConditionalS2cCodec#encodeProjectileHit}（22 字节私服自定义
+   * {@code HitInfoEntry}，非原版 109 字节 {@code Apple::Serializable::HitInfo}），<b>严禁直接向原版客户端发送</b>，
+   * 否则会导致客户端反序列化错位。
+   *
+   * <p><b>跨边界协作契约：</b>须由协议编解码组修改 {@code P12ConditionalS2cCodec.java}、
+   * {@code ConditionalEffectMessages.java}（并同步升级生产调用方
+   * {@code StageProjectileContact.java:L351}）至原版 109 字节 {@code Apple::Serializable::HitInfo}
+   * 线格式后，方可解除本方法隔离。
+   *
+   * @deprecated 仅限 22 字节私服回环测试边界，严禁向原版客户端下发。
+   */
+  @Deprecated
   public static Packet encodeProjectileHitPacket(P12ConditionalS2cCodec.ProjectileHitData data) {
     return P12ConditionalS2cCodec.encodeProjectileHit(data);
   }
