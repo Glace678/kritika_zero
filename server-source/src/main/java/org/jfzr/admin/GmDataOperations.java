@@ -314,19 +314,38 @@ final class GmDataOperations {
     }
   }
 
+  static String sanitizeDenialAction(String actionName) {
+    String safeAction = sanitizeLabel(actionName, 40);
+    return safeAction.isEmpty() ? "unknown" : safeAction;
+  }
+
+  static String denialThrottleKey(
+      String safeIp, String safeActor, String safeAction, int status, boolean authenticated) {
+    if (!authenticated && "login".equals(safeAction)) {
+      return safeIp + ":login:" + status;
+    }
+    return safeIp + ":" + safeActor + ":" + safeAction + ":" + status;
+  }
+
   static final class DeniedAuditThrottle {
+    static final int DEFAULT_PER_KEY_LIMIT = 3;
+    static final int DEFAULT_GLOBAL_LIMIT = 30;
     private static final long WINDOW_NS = 60_000_000_000L;
-    private static final int PER_KEY_LIMIT = 3;
-    private static final int GLOBAL_LIMIT = 30;
     private static final int MAX_KEYS = 4096;
 
     private static final class SubjectWindow {
-      final ArrayDeque<Long> times = new ArrayDeque<>(PER_KEY_LIMIT);
+      final ArrayDeque<Long> times;
       long suppressed;
+
+      SubjectWindow(int perKeyLimit) {
+        this.times = new ArrayDeque<>(perKeyLimit);
+      }
     }
 
+    private final int perKeyLimit;
+    private final int globalLimit;
     private final Object lock = new Object();
-    private final ArrayDeque<Long> globalTimes = new ArrayDeque<>(GLOBAL_LIMIT);
+    private final ArrayDeque<Long> globalTimes;
     private final Map<String, SubjectWindow> bySubject =
         new LinkedHashMap<>(64, 0.75f, true) {
           @Override
@@ -335,12 +354,24 @@ final class GmDataOperations {
           }
         };
 
+    DeniedAuditThrottle() {
+      this(DEFAULT_PER_KEY_LIMIT, DEFAULT_GLOBAL_LIMIT);
+    }
+
+    DeniedAuditThrottle(int perKeyLimit, int globalLimit) {
+      check(perKeyLimit > 0 && globalLimit >= perKeyLimit, "throttle_limits");
+      this.perKeyLimit = perKeyLimit;
+      this.globalLimit = globalLimit;
+      this.globalTimes = new ArrayDeque<>(globalLimit);
+    }
+
     long acquire(String subjectKey, long nowNs) {
       synchronized (lock) {
         pruneExpired(globalTimes, nowNs);
-        SubjectWindow window = bySubject.computeIfAbsent(subjectKey, ignored -> new SubjectWindow());
+        SubjectWindow window =
+            bySubject.computeIfAbsent(subjectKey, ignored -> new SubjectWindow(perKeyLimit));
         pruneExpired(window.times, nowNs);
-        if (window.times.size() >= PER_KEY_LIMIT || globalTimes.size() >= GLOBAL_LIMIT) {
+        if (window.times.size() >= perKeyLimit || globalTimes.size() >= globalLimit) {
           window.suppressed++;
           return -1L;
         }

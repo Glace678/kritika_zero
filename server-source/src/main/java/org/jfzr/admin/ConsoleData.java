@@ -23,7 +23,9 @@ final class ConsoleData {
   private final SessionManager sessions;
   private final SqliteWriteBatchEngine sql, observed;
   private final LiveGmOperator gm;
-  private final GmDataOperations.DeniedAuditThrottle readOnlyDeniedThrottle =
+  private final GmDataOperations.DeniedAuditThrottle readOnlyUnauthenticatedDeniedThrottle =
+      new GmDataOperations.DeniedAuditThrottle();
+  private final GmDataOperations.DeniedAuditThrottle readOnlyAuthenticatedDeniedThrottle =
       new GmDataOperations.DeniedAuditThrottle();
   private final Semaphore verifying = new Semaphore(1);
   private final Object backupsLock = new Object();
@@ -65,20 +67,27 @@ final class ConsoleData {
   }
 
   void recordSecurityDenial(
-      String ip, String actor, AdminAuth.Role role, String actionName, int status)
+      String ip,
+      String actor,
+      AdminAuth.Role role,
+      String actionName,
+      int status,
+      boolean authenticated)
       throws Exception {
     if (gm != null) {
-      gm.recordSecurityDenial(ip, actor, role, actionName, status);
+      gm.recordSecurityDenial(ip, actor, role, actionName, status, authenticated);
       return;
     }
     String safeIp = GmDataOperations.sanitizeLabel(ip, 45);
     String safeActor = GmDataOperations.sanitizeActor(actor);
-    String safeAction = GmDataOperations.sanitizeLabel(actionName, 40);
-    if (safeAction.isEmpty()) {
-      safeAction = "unknown";
-    }
-    String key = safeIp + ":" + safeActor + ":" + safeAction + ":" + status;
-    if (readOnlyDeniedThrottle.acquire(key, System.nanoTime()) < 0L) {
+    String safeAction = GmDataOperations.sanitizeDenialAction(actionName);
+    String key =
+        GmDataOperations.denialThrottleKey(safeIp, safeActor, safeAction, status, authenticated);
+    var throttle =
+        authenticated
+            ? readOnlyAuthenticatedDeniedThrottle
+            : readOnlyUnauthenticatedDeniedThrottle;
+    if (throttle.acquire(key, System.nanoTime()) < 0L) {
       return;
     }
     String event = status == 403 ? "access_denied" : "auth_denied";

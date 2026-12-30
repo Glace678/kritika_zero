@@ -306,6 +306,7 @@ public final class AdminControlPlaneRegression {
           verifySlowPostAndUnauthIpLimits(db, sessions);
           verifyEntryCidrRejectionChildProcess();
           verifyStaticQuotaIsolationAndCache(db, sessions);
+          verifyReadOnlyUnauthFloodDoesNotBlindAuthDenial(db, sessions);
         }
         try (var currentConnection = db.open()) {
           check(
@@ -1200,6 +1201,38 @@ public final class AdminControlPlaneRegression {
       check(refreshedRows.contains(probeName), "backups cache refreshes after 5s TTL");
     } finally {
       Files.deleteIfExists(probeFile);
+    }
+  }
+
+  private static void verifyReadOnlyUnauthFloodDoesNotBlindAuthDenial(
+      Database db, SessionManager sessions) throws Exception {
+    var secrets = new HashMap<String, char[]>();
+    for (var name : List.of("admin", "operator", "viewer")) {
+      secrets.put(name, TEST_PASSWORD.toCharArray());
+    }
+    URI savedBase = base;
+    try (var plane = new AdminControlPlane(db, sessions, 0, secrets)) {
+      base = URI.create("http://127.0.0.1:" + plane.port());
+      for (int i = 1; i <= 35; i++) {
+        get("/ro-probe-" + i, null, 401);
+      }
+      var operator = login("operator", "GM_OPERATOR");
+      var admin = login("admin", "SUPER_ADMIN");
+      post("/api/action", operator, "action=readonly", 403);
+
+      String auditBody = get("/api/view?view=audit", admin, 200).body();
+      int unauthRouteCount = countOccurrences(auditBody, "\"target\":\"unauthenticated_route:401\"");
+      check(
+          unauthRouteCount == 3,
+          "read-only 35 unknown unauth paths capped at 3, got=" + unauthRouteCount);
+      check(!auditBody.contains("/ro-probe-"), "read-only unknown paths normalized");
+      check(
+          auditBody.contains("\"event\":\"access_denied\"")
+              && auditBody.contains("\"target\":\"/api/action:403\"")
+              && auditBody.contains("\"actor\":\"operator\""),
+          "read-only authenticated POST 403 preserved after unauth 401 flood");
+    } finally {
+      base = savedBase;
     }
   }
 }

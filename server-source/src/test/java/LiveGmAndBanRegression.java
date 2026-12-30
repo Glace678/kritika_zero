@@ -156,6 +156,7 @@ public final class LiveGmAndBanRegression {
       verifyLoginAuditFailureRollsBackSessionAndOmitsCookie(dir, sessions);
       verifyConcurrentMuteAndReloadConsistency(dir, sessions);
       verifyMailQuotaRestartAndRollbackConsistency(dir, sessions);
+      verifyUnauthFloodDoesNotBlindAuthenticatedDenialAudit(dir, sessions);
     } finally {
       cleanFixture(dir);
     }
@@ -4807,6 +4808,118 @@ public final class LiveGmAndBanRegression {
                 csrf,
                 form("action", "send_mail", "owner", "10", "title", "满额超限", "gold", "10"));
         ok(eleventhRes.statusCode() == 400, "11th send_mail rejected 400 after full 10 succeeded");
+      }
+    }
+  }
+
+  private static void verifyUnauthFloodDoesNotBlindAuthenticatedDenialAudit(
+      Path dir, SessionManager sessions) throws Exception {
+    Path floodDbFile = dir.resolve("n05-throttle-split.db");
+    try (Database floodDb = new Database(floodDbFile.toString())) {
+      floodDb.applySchema();
+      var secrets =
+          Map.of(
+              "admin", "Adm1n-Strong#2026!LiveGM".toCharArray(),
+              "operator", "Oper-Strong#2026!LiveGM".toCharArray(),
+              "viewer", "View-Strong#2026!LiveGM".toCharArray());
+      try (var plane = new AdminControlPlane(floodDb, sessions, 0, secrets, true)) {
+        String base = "http://127.0.0.1:" + plane.port();
+        var client = HttpClient.newHttpClient();
+
+        // 1. 发送 35 个不同未知路径的未鉴权请求（均返回 401）
+        for (int i = 1; i <= 35; i++) {
+          var res = get(client, base + "/probe-" + i, null);
+          ok(res.statusCode() == 401, "unauth unknown path /probe-" + i + " returns 401");
+        }
+
+        // 2. 合法登录 GM_OPERATOR（在登录爆破退避前获取有效会话）
+        var opLogin =
+            post(
+                client,
+                base + "/api/login",
+                null,
+                null,
+                form("user", "operator", "password", "Oper-Strong#2026!LiveGM"));
+        ok(opLogin.statusCode() == 200, "operator login 200 after unauth flood");
+        String opCookie = extractCookie(opLogin);
+        String opCsrf = extractJsonString(opLogin.body(), "csrf");
+
+        // 3. 使用 10 个随机不存在用户名触发登录失败，验证节流键收敛到 safeIp:login:status
+        int loginFail401 = 0;
+        int loginFail429 = 0;
+        for (int i = 1; i <= 10; i++) {
+          var fail =
+              post(
+                  client,
+                  base + "/api/login",
+                  null,
+                  null,
+                  form("user", "rand_user_" + i, "password", "WrongPassFlood#2026"));
+          ok(
+              fail.statusCode() == 401 || fail.statusCode() == 429,
+              "random-user login failure returns 401 or 429 got=" + fail.statusCode());
+          if (fail.statusCode() == 401) {
+            loginFail401++;
+          } else {
+            loginFail429++;
+          }
+        }
+        ok(loginFail401 >= 1 && loginFail429 >= 4, "random-user login burst produced 401 and 429");
+
+        // 4. GM_OPERATOR 越权调用 backup（返回 403），验证已鉴权桶不受未鉴权噪声挤压
+        var opBackup =
+            post(client, base + "/api/gm", opCookie, opCsrf, form("action", "backup"));
+        ok(opBackup.statusCode() == 403, "operator backup denied 403");
+
+        try (var conn = floodDb.open()) {
+          long backupDeniedCount =
+              AdminSupport.scalar(
+                  conn,
+                  "SELECT COUNT(*) FROM p9_admin_audit_log "
+                      + "WHERE actor='operator' AND action='access_denied' AND target='backup:403'");
+          ok(
+              backupDeniedCount == 1,
+              "operator backup 403 must be audited once even after unauth flood, got="
+                  + backupDeniedCount);
+
+          long unauthRouteCount =
+              AdminSupport.scalar(
+                  conn,
+                  "SELECT COUNT(*) FROM p9_admin_audit_log "
+                      + "WHERE action='auth_denied' AND target='unauthenticated_route:401'");
+          ok(
+              unauthRouteCount == 3,
+              "35 unknown unauth paths must be throttled to PER_KEY_LIMIT=3, got="
+                  + unauthRouteCount);
+
+          long rawProbeLeaked =
+              AdminSupport.scalar(
+                  conn,
+                  "SELECT COUNT(*) FROM p9_admin_audit_log WHERE instr(target,'/probe-')>0");
+          ok(rawProbeLeaked == 0, "raw unknown paths must not bypass normalization");
+
+          long login429Count =
+              AdminSupport.scalar(
+                  conn,
+                  "SELECT COUNT(*) FROM p9_admin_audit_log "
+                      + "WHERE action='auth_denied' AND target='login:429'");
+          ok(
+              login429Count <= 3,
+              "random-user login 429 must be capped at PER_KEY_LIMIT=3, got=" + login429Count);
+
+          var login401Rows =
+              AdminSupport.rows(
+                  conn,
+                  "SELECT after_json FROM p9_admin_audit_log "
+                      + "WHERE action='auth_denied' AND target='login:401' ORDER BY id ASC LIMIT 1");
+          ok(
+              !login401Rows.isEmpty()
+                  && String.valueOf(login401Rows.getFirst().get("after_json"))
+                      .contains("\"attemptedUser\":\"rand_user_1\""),
+              "login failure after_json retains sanitized attemptedUser");
+
+          ok(LiveGmOperator.verifyAuditChain(conn), "audit chain valid after N05 throttle split");
+        }
       }
     }
   }

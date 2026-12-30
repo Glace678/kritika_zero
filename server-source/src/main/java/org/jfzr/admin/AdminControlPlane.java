@@ -28,6 +28,9 @@ public final class AdminControlPlane implements AutoCloseable {
   private static final long BODY_READ_TIMEOUT_MS = 2000L;
   private static final org.slf4j.Logger log =
       org.slf4j.LoggerFactory.getLogger(AdminControlPlane.class);
+  private static final String UNAUTHENTICATED_ROUTE = "unauthenticated_route";
+  private static final Set<String> KNOWN_AUTH_ROUTES =
+      Set.of("/api/gm", "/api/view", "/api/session", "/api/events", "/api/logout", "/api/lab");
   private static final Map<String, String> CONTENT =
       Map.of(
           "/", "text/html; charset=utf-8",
@@ -416,7 +419,7 @@ public final class AdminControlPlane implements AutoCloseable {
       String addr = httpExchange.getRemoteAddress().getAddress().getHostAddress();
       if (!allowed.contains(addr)) {
         currentHeaders.set("Connection", "close");
-        recordDenial(addr, "anonymous", AdminAuth.Role.VIEWER, "cidr_denied", 403);
+        recordDenial(addr, "anonymous", AdminAuth.Role.VIEWER, "cidr_denied", 403, false);
         reply(httpExchange, 403, Map.of("error", "access_denied"));
         return;
       }
@@ -505,7 +508,7 @@ public final class AdminControlPlane implements AutoCloseable {
     String origin = headers.getFirst("Origin");
     boolean hostOk = isAllowedHost(host);
     if (!hostOk || !isAllowedOrigin(origin, host)) {
-      recordDenial(addr, "anonymous", AdminAuth.Role.VIEWER, "origin_or_host", 403);
+      recordDenial(addr, "anonymous", AdminAuth.Role.VIEWER, "origin_or_host", 403, false);
       throw new AdminAuth.Denied(403);
     }
 
@@ -528,7 +531,13 @@ public final class AdminControlPlane implements AutoCloseable {
     try {
       user = auth.validate(token, addr, headers.getFirst("X-P9-CSRF"), post);
     } catch (AdminAuth.Denied ex) {
-      recordDenial(addr, "anonymous", AdminAuth.Role.VIEWER, path, ex.status);
+      recordDenial(
+          addr,
+          "anonymous",
+          AdminAuth.Role.VIEWER,
+          normalizeUnauthenticatedPath(path),
+          ex.status,
+          false);
       throw ex;
     }
     if (post && path.equals("/api/logout")) {
@@ -550,20 +559,32 @@ public final class AdminControlPlane implements AutoCloseable {
       return;
     }
     if (post) {
-      recordDenial(addr, user.user(), user.role(), path, 403);
+      recordDenial(addr, user.user(), user.role(), path, 403, true);
       throw new AdminAuth.Denied(403);
     }
 
     renderAuthenticatedView(httpExchange, path, token, addr, user);
   }
 
+  private static String normalizeUnauthenticatedPath(String path) {
+    if (path != null && KNOWN_AUTH_ROUTES.contains(path)) {
+      return path;
+    }
+    return UNAUTHENTICATED_ROUTE;
+  }
+
   private void recordDenial(
-      String addr, String actor, AdminAuth.Role role, String action, int status) {
+      String addr,
+      String actor,
+      AdminAuth.Role role,
+      String action,
+      int status,
+      boolean authenticated) {
     if (status != 401 && status != 403 && status != 429) {
       return;
     }
     try {
-      data.recordSecurityDenial(addr, actor, role, action, status);
+      data.recordSecurityDenial(addr, actor, role, action, status, authenticated);
     } catch (Exception err) {
       log.warn("Failed to record security denial status={} action={}", status, action, err);
     }
@@ -576,7 +597,7 @@ public final class AdminControlPlane implements AutoCloseable {
     try {
       id = auth.login(addr, rawUser, input.getOrDefault("password", "").toCharArray());
     } catch (AdminAuth.Denied ex) {
-      recordDenial(addr, rawUser, AdminAuth.Role.VIEWER, "login", ex.status);
+      recordDenial(addr, rawUser, AdminAuth.Role.VIEWER, "login", ex.status, false);
       throw ex;
     }
     try {
@@ -602,7 +623,7 @@ public final class AdminControlPlane implements AutoCloseable {
         try {
           out = data.view(key, lookup, user.role());
         } catch (AdminAuth.Denied ex) {
-          recordDenial(addr, user.user(), user.role(), "view:" + key, ex.status);
+          recordDenial(addr, user.user(), user.role(), "view:" + key, ex.status, true);
           throw ex;
         }
         boolean shouldAudit =

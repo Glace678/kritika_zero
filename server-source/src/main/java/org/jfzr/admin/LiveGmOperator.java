@@ -46,7 +46,9 @@ public final class LiveGmOperator {
   private final GmDataOperations.DeniedAuditThrottle deniedThrottle =
       new GmDataOperations.DeniedAuditThrottle();
   private volatile Set<String> protectedBindHosts = defaultProtectedBindHosts();
-  private final GmDataOperations.DeniedAuditThrottle webDeniedThrottle =
+  private final GmDataOperations.DeniedAuditThrottle unauthenticatedDeniedThrottle =
+      new GmDataOperations.DeniedAuditThrottle();
+  private final GmDataOperations.DeniedAuditThrottle authenticatedDeniedThrottle =
       new GmDataOperations.DeniedAuditThrottle();
   private volatile BiConsumer<Session, Packet> noticeBroadcaster;
 
@@ -243,7 +245,7 @@ public final class LiveGmOperator {
   Map<String, Object> execute(AdminAuth.Login user, Map<String, String> args) throws Exception {
     if (user.role() == AdminAuth.Role.VIEWER) {
       String attempted = args == null ? "gm" : args.getOrDefault("action", "gm");
-      recordSecurityDenial(user.address(), user.user(), user.role(), attempted, 403);
+      recordSecurityDenial(user.address(), user.user(), user.role(), attempted, 403, true);
       throw new AdminAuth.Denied(403);
     }
 
@@ -252,7 +254,8 @@ public final class LiveGmOperator {
       case "rates" -> characters.updateRate(user, args);
       case "edit_character" -> {
         if (user.role() != AdminAuth.Role.SUPER_ADMIN) {
-          recordSecurityDenial(user.address(), user.user(), user.role(), "edit_character", 403);
+          recordSecurityDenial(
+              user.address(), user.user(), user.role(), "edit_character", 403, true);
           throw new AdminAuth.Denied(403);
         }
 
@@ -267,7 +270,7 @@ public final class LiveGmOperator {
       case "broadcast" -> community.broadcastNotice(user, args);
       case "backup" -> {
         if (user.role() != AdminAuth.Role.SUPER_ADMIN) {
-          recordSecurityDenial(user.address(), user.user(), user.role(), "backup", 403);
+          recordSecurityDenial(user.address(), user.user(), user.role(), "backup", 403, true);
           throw new AdminAuth.Denied(403);
         }
 
@@ -275,7 +278,7 @@ public final class LiveGmOperator {
       }
       case "rollback" -> {
         if (user.role() != AdminAuth.Role.SUPER_ADMIN) {
-          recordSecurityDenial(user.address(), user.user(), user.role(), "rollback", 403);
+          recordSecurityDenial(user.address(), user.user(), user.role(), "rollback", 403, true);
           throw new AdminAuth.Denied(403);
         }
 
@@ -527,15 +530,19 @@ public final class LiveGmOperator {
   }
 
   void recordSecurityDenial(
-      String ip, String actor, AdminAuth.Role role, String actionName, int status) {
+      String ip,
+      String actor,
+      AdminAuth.Role role,
+      String actionName,
+      int status,
+      boolean authenticated) {
     String safeIp = GmDataOperations.sanitizeLabel(ip, 45);
     String safeActor = GmDataOperations.sanitizeActor(actor);
-    String safeAction = GmDataOperations.sanitizeLabel(actionName, 40);
-    if (safeAction.isEmpty()) {
-      safeAction = "unknown";
-    }
-    String throttleKey = safeIp + ":" + safeActor + ":" + safeAction + ":" + status;
-    long suppressed = webDeniedThrottle.acquire(throttleKey, System.nanoTime());
+    String safeAction = GmDataOperations.sanitizeDenialAction(actionName);
+    String throttleKey =
+        GmDataOperations.denialThrottleKey(safeIp, safeActor, safeAction, status, authenticated);
+    var throttle = authenticated ? authenticatedDeniedThrottle : unauthenticatedDeniedThrottle;
+    long suppressed = throttle.acquire(throttleKey, System.nanoTime());
     if (suppressed < 0L) {
       return;
     }
@@ -547,6 +554,9 @@ public final class LiveGmOperator {
     after.put("ip", safeIp);
     after.put("action", safeAction);
     after.put("status", status);
+    if (!authenticated && "login".equals(safeAction)) {
+      after.put("attemptedUser", safeActor);
+    }
     if (suppressed > 0L) {
       after.put("suppressed", suppressed);
     }
