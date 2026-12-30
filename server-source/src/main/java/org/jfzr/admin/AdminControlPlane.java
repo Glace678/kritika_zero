@@ -438,15 +438,24 @@ public final class AdminControlPlane implements AutoCloseable {
     return base;
   }
 
+  private boolean isAllowedOrigin(String origin, String host) {
+    if (origin == null) {
+      return true;
+    }
+    if (host == null) {
+      return false;
+    }
+    String expectedScheme = secureCookie ? "https://" : "http://";
+    return origin.equals(expectedScheme + host);
+  }
+
   private void dispatch(HttpExchange httpExchange) throws Exception {
     String addr = httpExchange.getRemoteAddress().getAddress().getHostAddress();
     var headers = httpExchange.getRequestHeaders();
     String host = headers.getFirst("Host");
     String origin = headers.getFirst("Origin");
     boolean hostOk = isAllowedHost(host);
-    if (!allowed.contains(addr)
-        || !hostOk
-        || (origin != null && !origin.equals("http://" + host))) {
+    if (!allowed.contains(addr) || !hostOk || !isAllowedOrigin(origin, host)) {
       recordDenial(addr, "anonymous", AdminAuth.Role.VIEWER, "origin_or_host", 403);
       throw new AdminAuth.Denied(403);
     }
