@@ -5,6 +5,7 @@
 
 package org.jfzr.feature;
 
+import io.netty.channel.embedded.EmbeddedChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -12,6 +13,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -22,6 +24,7 @@ import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.session.Session;
+import org.jfzr.session.Stage;
 import org.jfzr.util.InventoryTabIndex;
 
 public final class JewelSocketServiceRegression {
@@ -38,6 +41,7 @@ public final class JewelSocketServiceRegression {
       verifyFirstRejectionPreservesIndependentDdl();
       verifyFullLifecycleAndRelogPersistence();
       verifyNegativeAndAtomicRollbackCases();
+      verifyOnlineP12GuardsAndEmptyCc18Block();
       System.out.println("PASS JewelSocketServiceRegression assertions=" + assertions);
     } finally {
       JewelRuleCatalog.clearTestOverride();
@@ -298,6 +302,179 @@ public final class JewelSocketServiceRegression {
     } finally {
       JewelRuleCatalog.clearTestOverride();
       cleanupDir(dir);
+    }
+  }
+
+  private static void verifyOnlineP12GuardsAndEmptyCc18Block() throws Exception {
+    Path dir = Files.createTempDirectory("jfzr-p12-online-guards-");
+    Path dbPath = dir.resolve("online-guards.db");
+    Path xmlRoot = writeXmlFixture(dir);
+    JewelRuleCatalog.setTestOverride(JewelRuleCatalog.loadFromDirectory(xmlRoot));
+    EmbeddedChannel channel = new EmbeddedChannel();
+    try (Database db = new Database(dbPath.toString())) {
+      seedStockTables(db);
+      insertCharacter(db, 501, "OnlineHero", 10_000L);
+      insertItem(db, 501, JEWEL_TAB, 0, "Jewel_Ruby_Lv1", 2, 0);
+      insertItem(db, 501, MATERIAL_TAB, 0, "Mat_Catalyst_01", 1, 0);
+
+      Session online = makeOnlineSession(501, "OnlineHero", channel, true, 100.0);
+
+      // 1. Online empty-body 0xCC18 must fail closed with Result=1, OutputJewelId="", StackCount=0
+      Map<String, Object> emptyCc18 =
+          dispatchReply(db, online, P12InventoryTransformService.OP_UPGRADE_JEWEL_ITEM, new byte[0]);
+      check(intVal(emptyCc18, "Result") == 1, "online empty 0xCC18 returns Result=1");
+      check("".equals(emptyCc18.get("OutputJewelId")) && longVal(emptyCc18, "StackCount") == 0L,
+          "online empty 0xCC18 returns empty OutputJewelId and StackCount=0");
+      check(queryGold(db, 501) == 10_000L, "online empty 0xCC18 leaves gold unchanged");
+      check(queryStack(db, 501, "Jewel_Tier_1") == 0, "online empty 0xCC18 does not mint Jewel_Tier_1");
+      check(countInventoryRows(db, 501) == 2, "online empty 0xCC18 leaves inventory row count unchanged");
+
+      // 2. Online non-town and dead states reject 0xCC18 (even valid payload) and 0x2483
+      byte[] validCombine = JewelSocketService.encodeCombineRequest(JEWEL_TAB, 0, MATERIAL_TAB, 0);
+      byte[] slotZero = new PacketWriter().u32(0).toByteArray();
+      online.villageEntry(false);
+      Map<String, Object> nonTownCc18 =
+          dispatchReply(db, online, P12InventoryTransformService.OP_UPGRADE_JEWEL_ITEM, validCombine);
+      check(intVal(nonTownCc18, "Result") == 1 && "".equals(nonTownCc18.get("OutputJewelId"))
+              && longVal(nonTownCc18, "StackCount") == 0L,
+          "online non-town 0xCC18 rejected");
+      check(intVal(dispatchReply(db, online, P12InventoryTransformService.OP_REGIST_AVATAR_QUICKSLOT, slotZero),
+              "Result") == 1,
+          "online non-town 0x2483 rejected");
+
+      online.villageEntry(true);
+      online.combatPlayerHp(0.0);
+      Map<String, Object> deadCc18 =
+          dispatchReply(db, online, P12InventoryTransformService.OP_UPGRADE_JEWEL_ITEM, validCombine);
+      check(intVal(deadCc18, "Result") == 1 && "".equals(deadCc18.get("OutputJewelId"))
+              && longVal(deadCc18, "StackCount") == 0L,
+          "online dead 0xCC18 rejected");
+      check(intVal(dispatchReply(db, online, P12InventoryTransformService.OP_REGIST_AVATAR_QUICKSLOT, slotZero),
+              "Result") == 1,
+          "online dead 0x2483 rejected");
+      check(queryGold(db, 501) == 10_000L, "non-town/dead 0xCC18 leaves gold unchanged");
+
+      // 3. Alive in town: unvalidated write routes fail closed with zero progression writes
+      online.combatPlayerHp(100.0);
+      int[] blockedOpcodes = {
+        P12InventoryTransformService.OP_CHANGE_PET_STAT_PCT,
+        P12InventoryTransformService.OP_UNLOCK_BANK_EXPIRED,
+        P12InventoryTransformService.OP_SHOP_TELEPORT_VILLAGE,
+        P12InventoryTransformService.OP_EVOLVE_PET,
+        P12InventoryTransformService.OP_TRANSFER_PET_TALENT,
+        P12InventoryTransformService.OP_PLAY_MINI_SLOT_GAME,
+        P12InventoryTransformService.OP_REQUEST_RENAME,
+        P12InventoryTransformService.OP_SEND_PARCEL_BOX
+      };
+      for (int opcode : blockedOpcodes) {
+        var route = P12BinaryWireCodec.route(opcode);
+        List<Packet> sink = new ArrayList<>();
+        boolean handled = P12WaveRouter.dispatch(db, online, new Packet(opcode, new byte[0]), sink::add);
+        check(handled, "online unvalidated route 0x" + Integer.toHexString(opcode) + " handled");
+        if (!sink.isEmpty()) {
+          Map<String, Object> reply = P12BinaryWireCodec.decodeReply(route, sink.get(0).body());
+          check(intVal(reply, "Result") == 1,
+              "online unvalidated route 0x" + Integer.toHexString(opcode) + " rejected");
+        } else {
+          Map<String, Object> ov =
+              P12WaveHandlers.applyBusinessLogic(
+                  new P12WaveStateDao(db), online, route, new Packet(opcode, new byte[0]));
+          check(intVal(ov, "Result") == 1,
+              "online fire-and-forget route 0x" + Integer.toHexString(opcode) + " rejected");
+        }
+      }
+      check(countProgressionRows(db, 501) == 0,
+          "blocked online write routes wrote zero rows to p12_wave_progression_state");
+
+      // 4. Online 0x2483 rejects negative (-999), >= capacity (8), empty, and oversized (>4) payloads
+      byte[] negSlot = new PacketWriter().u32(-999).toByteArray();
+      byte[] oobSlot = new PacketWriter().u32(8).toByteArray();
+      byte[] oversized = new PacketWriter().u32(0).u32(1).toByteArray();
+      check(intVal(dispatchReply(db, online, P12InventoryTransformService.OP_REGIST_AVATAR_QUICKSLOT, negSlot),
+              "Result") == 1,
+          "online 0x2483 rejects negative slot -999");
+      check(intVal(dispatchReply(db, online, P12InventoryTransformService.OP_REGIST_AVATAR_QUICKSLOT, oobSlot),
+              "Result") == 1,
+          "online 0x2483 rejects slot >= capacity (8)");
+      check(intVal(dispatchReply(db, online, P12InventoryTransformService.OP_REGIST_AVATAR_QUICKSLOT, new byte[0]),
+              "Result") == 1,
+          "online 0x2483 rejects empty payload");
+      check(intVal(dispatchReply(db, online, P12InventoryTransformService.OP_REGIST_AVATAR_QUICKSLOT, oversized),
+              "Result") == 1,
+          "online 0x2483 rejects oversized payload");
+      check(countProgressionRows(db, 501) == 0,
+          "rejected online 0x2483 wrote zero rows to p12_wave_progression_state");
+
+      // Valid slot 0 in town alive persists avatar_quickslot_last=0
+      Map<String, Object> validSlotReply =
+          dispatchReply(db, online, P12InventoryTransformService.OP_REGIST_AVATAR_QUICKSLOT, slotZero);
+      check(intVal(validSlotReply, "Result") == 0 && longVal(validSlotReply, "Index") == 0L,
+          "online 0x2483 accepts valid slot 0 in town alive");
+      P12WaveRouter.flushBatchEngine(db);
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      check(dao.loadProgressionLevel(501, "avatar_quickslot_last", -1) == 0,
+          "online 0x2483 persisted avatar_quickslot_last=0");
+
+      // 5. Null clientSession fails closed without NPE across direct service calls
+      Map<String, Object> nullCc18 = new HashMap<>();
+      P12InventoryTransformService.handle(dao, 501, null, "ItemTransformSystem",
+          new Packet(P12InventoryTransformService.OP_UPGRADE_JEWEL_ITEM, new byte[0]), nullCc18);
+      check(intVal(nullCc18, "Result") == 1 && "".equals(nullCc18.get("OutputJewelId"))
+              && longVal(nullCc18, "StackCount") == 0L,
+          "null session 0xCC18 fails closed");
+      Map<String, Object> nullBank = new HashMap<>();
+      P12InventoryTransformService.handle(dao, 501, null, "BankSystem",
+          new Packet(P12InventoryTransformService.OP_UNLOCK_BANK_EXPIRED, new byte[0]), nullBank);
+      check(intVal(nullBank, "Result") == 1, "null session BankSystem fails closed");
+      Map<String, Object> nullQuickslot = new HashMap<>();
+      P12InventoryTransformService.handle(dao, 501, null, "InventorySystem",
+          new Packet(P12InventoryTransformService.OP_REGIST_AVATAR_QUICKSLOT, slotZero), nullQuickslot);
+      check(intVal(nullQuickslot, "Result") == 1, "null session 0x2483 fails closed");
+      check(countProgressionRows(db, 501) == 1,
+          "null session calls added zero rows to p12_wave_progression_state");
+      P12WaveRouter.shutdownBatchEngine(db);
+    } finally {
+      channel.finishAndReleaseAll();
+      JewelRuleCatalog.clearTestOverride();
+      cleanupDir(dir);
+    }
+  }
+
+  private static Session makeOnlineSession(
+      int charId, String account, EmbeddedChannel channel, boolean inVillage, double hp) {
+    Session s = new Session("jewel-online-" + charId, channel, Stage.GAME);
+    s.characterId(charId);
+    s.account(account);
+    s.villageEntry(inVillage);
+    s.combatPlayerHp(hp);
+    return s;
+  }
+
+  private static int countInventoryRows(Database db, int charId) throws Exception {
+    P12WaveRouter.flushBatchEngine(db);
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement(
+            "SELECT COUNT(*) FROM character_inventory WHERE character_id = ?")) {
+      ps.setInt(1, charId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : -1;
+      }
+    }
+  }
+
+  private static int countProgressionRows(Database db, int charId) throws Exception {
+    P12WaveRouter.flushBatchEngine(db);
+    try (Connection conn = db.open()) {
+      if (!TradeModels.tableExists(conn, "p12_progression_state")) {
+        return 0;
+      }
+      try (PreparedStatement ps = conn.prepareStatement(
+          "SELECT COUNT(*) FROM p12_progression_state WHERE character_id = ?")) {
+        ps.setInt(1, charId);
+        try (ResultSet rs = ps.executeQuery()) {
+          return rs.next() ? rs.getInt(1) : -1;
+        }
+      }
     }
   }
 

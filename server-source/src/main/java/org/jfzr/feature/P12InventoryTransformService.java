@@ -76,6 +76,10 @@ public final class P12InventoryTransformService {
       Packet packet,
       Map<String, Object> overrides) {
     if ("BankSystem".equals(systemName)) {
+      if (isOnlineOrMissing(clientSession)) {
+        overrides.put("Result", 1);
+        return true;
+      }
       stateDao.upsertProgressionState(characterId, "bank_lock_expired_cleared", "CLEARED", 1);
       return true;
     }
@@ -112,6 +116,10 @@ public final class P12InventoryTransformService {
       return;
     }
     if (opcode == OP_SHOP_TELEPORT_VILLAGE) {
+      if (isOnlineOrMissing(clientSession)) {
+        overrides.put("Result", 1);
+        return;
+      }
       stateDao.upsertProgressionState(characterId, "shop_last_teleport", "VILLAGE", 1);
     }
   }
@@ -205,7 +213,14 @@ public final class P12InventoryTransformService {
     }
   }
 
+  private static boolean isOnlineOrMissing(Session session) {
+    return session == null || session.channel() != null;
+  }
+
   private static boolean isOnlineTownAlive(Session session) {
+    if (session == null) {
+      return false;
+    }
     if (session.channel() == null) {
       return true;
     }
@@ -247,25 +262,11 @@ public final class P12InventoryTransformService {
       return;
     }
     if (opcode == OP_UPGRADE_JEWEL_ITEM) {
-      if (packet.bodyLength() > 0) {
-        JewelSocketService.upgradeJewelItem(stateDao, characterId, clientSession, packet, overrides);
-        return;
-      }
-      P12StockSaveBridge.StockActionResult stock =
-          P12StockSaveBridge.upgradeJewelItemAtomic(stateDao, characterId);
-      if (cannotDeliverLiveGrant(clientSession, stock)) {
-        overrides.put("Result", 1);
-        return;
-      }
-      if (stock.applied()) {
-        overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
-      }
-      int tier =
-          stock.applied()
-              ? (int) stock.secondaryValue()
-              : stateDao.incrementProgressionLevel(characterId, "jewel_upgrade_count", "UP", 1);
-      overrides.put("OutputJewelId", "Jewel_Tier_" + Math.min(10, tier));
-      overrides.put("StackCount", 1L);
+      handleUpgradeJewelItem(stateDao, characterId, clientSession, packet, overrides);
+      return;
+    }
+    if (isOnlineOrMissing(clientSession)) {
+      overrides.put("Result", 1);
       return;
     }
     if (opcode == OP_EVOLVE_PET) {
@@ -282,6 +283,37 @@ public final class P12InventoryTransformService {
     }
     String key = "item_transform_" + Integer.toHexString(opcode);
     stateDao.incrementProgressionLevel(characterId, key, "APPLIED", 1);
+  }
+
+  private static void handleUpgradeJewelItem(
+      P12WaveStateDao stateDao, int characterId, Session clientSession,
+      Packet packet, Map<String, Object> overrides) {
+    if (isOnlineOrMissing(clientSession)
+        && (!isOnlineTownAlive(clientSession) || packet.bodyLength() <= 0)) {
+      overrides.put("Result", 1);
+      overrides.put("OutputJewelId", "");
+      overrides.put("StackCount", 0L);
+      return;
+    }
+    if (packet.bodyLength() > 0) {
+      JewelSocketService.upgradeJewelItem(stateDao, characterId, clientSession, packet, overrides);
+      return;
+    }
+    P12StockSaveBridge.StockActionResult stock =
+        P12StockSaveBridge.upgradeJewelItemAtomic(stateDao, characterId);
+    if (cannotDeliverLiveGrant(clientSession, stock)) {
+      overrides.put("Result", 1);
+      return;
+    }
+    if (stock.applied()) {
+      overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
+    }
+    int tier =
+        stock.applied()
+            ? (int) stock.secondaryValue()
+            : stateDao.incrementProgressionLevel(characterId, "jewel_upgrade_count", "UP", 1);
+    overrides.put("OutputJewelId", "Jewel_Tier_" + Math.min(10, tier));
+    overrides.put("StackCount", 1L);
   }
 
   private static void handleInventory(
@@ -318,9 +350,7 @@ public final class P12InventoryTransformService {
       return true;
     }
     if (opcode == OP_REGIST_AVATAR_QUICKSLOT) {
-      int slotIdx = packet.bodyLength() >= 4 ? (int) new PacketReader(packet.body()).u32() : 0;
-      overrides.put("Index", (long) Math.max(0, slotIdx));
-      stateDao.upsertProgressionState(characterId, "avatar_quickslot_last", "REG", slotIdx);
+      handleRegistAvatarQuickslot(stateDao, characterId, clientSession, packet, overrides);
       return true;
     }
     if (opcode == OP_INCREASE_BASE_STATUS) {
@@ -346,11 +376,30 @@ public final class P12InventoryTransformService {
     return false;
   }
 
+  private static void handleRegistAvatarQuickslot(
+      P12WaveStateDao stateDao, int characterId, Session clientSession,
+      Packet packet, Map<String, Object> overrides) {
+    if (isOnlineOrMissing(clientSession)
+        && (!isOnlineTownAlive(clientSession) || packet.bodyLength() != 4)) {
+      overrides.put("Result", 1);
+      return;
+    }
+    int slotIdx = packet.bodyLength() >= 4 ? (int) new PacketReader(packet.body()).u32() : 0;
+    int capacity =
+        Math.max(8, stateDao.loadProgressionLevel(characterId, "avatar_quickslot_capacity", 8));
+    if (slotIdx < 0 || slotIdx >= capacity) {
+      overrides.put("Result", 1);
+      return;
+    }
+    overrides.put("Index", (long) slotIdx);
+    stateDao.upsertProgressionState(characterId, "avatar_quickslot_last", "REG", slotIdx);
+  }
+
   private static void putOtherPlayerDetails(
       Session clientSession, Packet packet, String account, Map<String, Object> overrides) {
     String target = P12WireDecoders.tryReadWideString(packet.body());
     overrides.put("PlayerId", target.isEmpty() ? account : target);
-    overrides.put("Serial", clientSession.playerSerial());
+    overrides.put("Serial", clientSession == null ? 0 : clientSession.playerSerial());
     overrides.put("ClassType", "Warrior");
     overrides.put("GameLevel", 60L);
     overrides.put("TierAttackPower", 15000L);
@@ -378,9 +427,18 @@ public final class P12InventoryTransformService {
       int opcode,
       Packet packet,
       Map<String, Object> overrides) {
-    String account = clientSession.account() == null ? "" : clientSession.account();
+    String account =
+        clientSession == null || clientSession.account() == null ? "" : clientSession.account();
     if (opcode == OP_OTHER_PLAYER_DETAIL) {
       putOtherPlayerDetails(clientSession, packet, account, overrides);
+      return true;
+    }
+    if (opcode == OP_SET_AUTO_PET_FOOD) {
+      selectAutoPetFood(stateDao, characterId, clientSession, packet, overrides);
+      return true;
+    }
+    if (isOnlineOrMissing(clientSession)) {
+      overrides.put("Result", 1);
       return true;
     }
     if (opcode == OP_PLAY_MINI_SLOT_GAME || opcode == OP_ANSWER_QUIZ || opcode == OP_OPEN_QUIZ_BOX) {
@@ -402,10 +460,6 @@ public final class P12InventoryTransformService {
     if (opcode == OP_CHANGE_PET_STAT_PCT) {
       overrides.put("NewPercentage", 100);
       stateDao.upsertProgressionState(characterId, "pet_stat_percentage", "UPDATED", 100);
-      return true;
-    }
-    if (opcode == OP_SET_AUTO_PET_FOOD) {
-      selectAutoPetFood(stateDao, characterId, clientSession, packet, overrides);
       return true;
     }
     if (opcode == OP_SEND_PARCEL_BOX || opcode == OP_SUMMON_NPC_PREPARE || opcode == OP_EXP_SUPPORT_ITEM) {
