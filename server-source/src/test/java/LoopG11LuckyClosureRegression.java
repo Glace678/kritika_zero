@@ -3,6 +3,7 @@
 // 【线程模型与不变量】单测独占隔离临时 SQLite 库，校验重复锁零扣费、复式借贷平衡与协议榜单非空零残留字节。
 // 【安全修改指南】以 java -ea LoopG11LuckyClosureRegression 运行，不得修改正式玩家存档或原版经济费率。
 
+import io.netty.channel.embedded.EmbeddedChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -11,17 +12,20 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.feature.P12EconomyService;
 import org.jfzr.feature.P12WaveRouter;
+import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.session.Session;
+import org.jfzr.session.Stage;
 
 public final class LoopG11LuckyClosureRegression {
   private static final int TAG_LUCKY_NUMBERS_RANKS = 10855;
@@ -48,6 +52,32 @@ public final class LoopG11LuckyClosureRegression {
     s.playerSerial(charId * 10);
     s.account(name);
     return s;
+  }
+
+  private static Session makeOnlineSession(EmbeddedChannel ch, int charId, long accountId, String name) {
+    Session s = new Session("lucky-closure-online-" + charId, ch, Stage.GAME);
+    s.characterId(charId);
+    s.accountId(accountId);
+    s.playerSerial(charId * 10);
+    s.account(name);
+    return s;
+  }
+
+  private static byte[] wrapNativeEnvelope(int opcode, byte[] payload, int sequence) {
+    byte[] body = Arrays.copyOf(payload, payload.length + 3);
+    body[payload.length] = (byte) sequence;
+    byte[] frame = FrameCodec.packetBuffer(FrameCodec.HASH_NETSTREAM, opcode, body);
+    int checksum = 0;
+    for (int offset = 0; offset < frame.length - 2; offset++) {
+      checksum ^= Byte.toUnsignedInt(frame[offset]) << 8;
+      for (int bit = 0; bit < Byte.SIZE; bit++) {
+        int poly = (checksum & 0x8000) == 0 ? 0 : 0x8005;
+        checksum = ((checksum << 1) ^ poly) & 0xFFFF;
+      }
+    }
+    body[payload.length + 1] = (byte) (checksum >>> 8);
+    body[payload.length + 2] = (byte) checksum;
+    return body;
   }
 
   private static void exec(Database db, String sql) throws Exception {
@@ -280,11 +310,81 @@ public final class LoopG11LuckyClosureRegression {
           + " AND reason_opcode IN (9292,17099,49502,52546)") == 14L,
           "all 14 journal sides recorded with expected lucky opcodes and system:sink:lucky");
 
+      // 6. Online EmbeddedChannel EconomyEnvelope & replay checks for Lucky Numbers write operations
+      verifyOnlineLuckyEnvelopeAndReplay(db);
+
       System.out.println("{\"loopG11LuckyClosureAssertions\":" + assertions + ",\"status\":\"PASS\"}");
     } finally {
       try (var walk = Files.walk(tempDir)) {
         walk.sorted((a, b) -> b.compareTo(a)).forEach(p -> p.toFile().delete());
       }
+    }
+  }
+
+  private static void verifyOnlineLuckyEnvelopeAndReplay(Database db) throws Exception {
+    EmbeddedChannel ch = new EmbeddedChannel();
+    try {
+      Session onlineBob = makeOnlineSession(ch, 102, 2L, "Bob");
+      long bobGold = queryLong(db, "SELECT gold FROM game_character WHERE id=102");
+
+      // Bare packets on online channel must be rejected with 0 gold deducted
+      byte[] rawPick4 = new PacketWriter().u32(42).toByteArray();
+      check(((Number) dispatchDecoded(db, onlineBob, P12EconomyService.OP_LUCKY_CHANGE_NUMBER, rawPick4)
+          .get("Result")).intValue() == 1, "bare 0x1D57 rejected on online channel");
+      check(((Number) dispatchDecoded(db, onlineBob, P12EconomyService.OP_LUCKY_DRAW, new byte[0])
+          .get("Result")).intValue() == 1, "bare 0x244C rejected on online channel");
+      check(((Number) dispatchDecoded(db, onlineBob, P12EconomyService.OP_LUCKY_FIX_AFFIX,
+          new PacketWriter().u32(1).toByteArray()).get("Result")).intValue() == 1,
+          "bare 0xC15E rejected on online channel");
+      check(((Number) dispatchDecoded(db, onlineBob, P12EconomyService.OP_LUCKY_REROLL_AFFIX, new byte[0])
+          .get("Result")).intValue() == 1, "bare 0xCD42 rejected on online channel");
+      check(queryLong(db, "SELECT gold FROM game_character WHERE id=102") == bobGold,
+          "bare online lucky writes leave Bob gold untouched");
+
+      // Tampered checksum rejected
+      byte[] badPick7 = wrapNativeEnvelope(P12EconomyService.OP_LUCKY_CHANGE_NUMBER, rawPick4, 1);
+      badPick7[badPick7.length - 1] ^= 0x0F;
+      check(((Number) dispatchDecoded(db, onlineBob, P12EconomyService.OP_LUCKY_CHANGE_NUMBER, badPick7)
+          .get("Result")).intValue() == 1, "tampered CRC16 0x1D57 rejected on online channel");
+
+      // Valid enveloped 0x1D57 (seq=1) succeeds; replayed seq=1 rejected
+      byte[] okPick7 = wrapNativeEnvelope(P12EconomyService.OP_LUCKY_CHANGE_NUMBER, rawPick4, 1);
+      Map<String, Object> pickRes = dispatchDecoded(db, onlineBob, P12EconomyService.OP_LUCKY_CHANGE_NUMBER, okPick7);
+      check(((Number) pickRes.get("Result")).intValue() == 0 && Long.valueOf(42L).equals(pickRes.get("Number")),
+          "valid 7-byte online 0x1D57 accepted");
+      check(((Number) dispatchDecoded(db, onlineBob, P12EconomyService.OP_LUCKY_CHANGE_NUMBER, okPick7)
+          .get("Result")).intValue() == 1, "replayed seq=1 online 0x1D57 rejected");
+
+      // Valid enveloped 0x244C (seq=2), 0xC15E (seq=3), 0xCD42 (seq=4), 0x42CB (seq=5)
+      byte[] okDraw = wrapNativeEnvelope(P12EconomyService.OP_LUCKY_DRAW, new byte[0], 2);
+      check(((Number) dispatchDecoded(db, onlineBob, P12EconomyService.OP_LUCKY_DRAW, okDraw)
+          .get("Result")).intValue() == 0, "valid 3-byte online 0x244C accepted");
+      check(((Number) dispatchDecoded(db, onlineBob, P12EconomyService.OP_LUCKY_DRAW, okDraw)
+          .get("Result")).intValue() == 1, "replayed seq=2 online 0x244C rejected");
+      check(queryLong(db, "SELECT gold FROM game_character WHERE id=102") == bobGold - 100L,
+          "online 0x244C deducted 100 gold once");
+
+      byte[] okFix = wrapNativeEnvelope(P12EconomyService.OP_LUCKY_FIX_AFFIX,
+          new PacketWriter().u32(1).toByteArray(), 3);
+      check(((Number) dispatchDecoded(db, onlineBob, P12EconomyService.OP_LUCKY_FIX_AFFIX, okFix)
+          .get("Result")).intValue() == 0, "valid 7-byte online 0xC15E accepted");
+      check(queryLong(db, "SELECT gold FROM game_character WHERE id=102") == bobGold - 300L,
+          "online 0xC15E deducted 200 gold");
+
+      byte[] okReroll = wrapNativeEnvelope(P12EconomyService.OP_LUCKY_REROLL_AFFIX, new byte[0], 4);
+      check(((Number) dispatchDecoded(db, onlineBob, P12EconomyService.OP_LUCKY_REROLL_AFFIX, okReroll)
+          .get("Result")).intValue() == 0, "valid 3-byte online 0xCD42 accepted");
+      check(queryLong(db, "SELECT gold FROM game_character WHERE id=102") == bobGold - 400L,
+          "online 0xCD42 deducted 100 gold");
+
+      byte[] okLantern = wrapNativeEnvelope(P12EconomyService.OP_LUCKY_DRAW_LANTERN, new byte[0], 5);
+      check(((Number) dispatchDecoded(db, onlineBob, P12EconomyService.OP_LUCKY_DRAW_LANTERN, okLantern)
+          .get("Result")).intValue() == 0, "valid 3-byte online 0x42CB accepted");
+      check(queryLong(db, "SELECT gold FROM game_character WHERE id=102") == bobGold - 500L,
+          "online 0x42CB deducted 100 gold");
+      verifyJournalBalanced(db, 11L, 1400L);
+    } finally {
+      ch.finishAndReleaseAll();
     }
   }
 }
