@@ -358,7 +358,7 @@ public final class Phase9RoundTwoRegression {
       world.observe(1, zone.map(), p, nanos++);
       maps.add(zone.map());
       send(0x5A69);
-      send(0x3C1B, List.of(), 0, 0);
+      send(0x3C1B, List.of(9), 0, 0);
       timer.sec += 4;
       nanos += 4_000_000_000L;
       var reply = send(0x1893);

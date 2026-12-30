@@ -391,7 +391,11 @@ public final class Phase9GameplayRouter {
     if (op == 0x402B || op == 0xCB98) {
       int replyOp = op == 0x402B ? 0x4F35 : 0x5D21;
       try {
-        game.cancel();
+        if (op == 0x402B) {
+          game.cancel();
+        } else {
+          Phase9HomesteadActivities.cancelPrepare(game);
+        }
         return result(replyOp, 0);
       } catch (IllegalArgumentException
           | ArithmeticException
@@ -409,28 +413,17 @@ public final class Phase9GameplayRouter {
         return result(0x99D6, 1, 0);
       }
     }
-    int gold = 0;
-    int fishHash = 0;
-    int quantity = 0;
-    try {
-      Phase9Endgame.FishCatch caught = game.catchFishDetail(world, actor, nanos);
-      gold = caught.gold();
-      quantity = caught.quantity();
-      fishHash = (int) OpcodeHash.hash(caught.itemId());
-    } catch (IllegalArgumentException
-        | ArithmeticException
-        | P12WaveStateDao.BusinessRejectionException invalid) {
-      LOG.debug("Fishing catch rejected: {}", invalid.getMessage());
+    Phase9HomesteadActivities.FishCatchSessionResult outcome =
+        Phase9HomesteadActivities.catchFishForSession(game, world, actor, nanos);
+    if (!outcome.success()) {
+      LOG.debug("Fishing catch rejected: inventoryFull={}", outcome.inventoryFull());
     }
-    return new Packet(
-        0x92AD,
-        new PacketWriter()
-            .u32(gold > 0 ? 0 : 1)
-            .u32(fishHash)
-            .u16(Math.max(1, quantity))
-            .u16(0)
-            .u8(0)
-            .u32(gold)
-            .toByteArray());
+    PacketWriter writer = new PacketWriter();
+    writer.u32(outcome.success() ? 0 : 1).u32(outcome.feverPoint());
+    Phase9Wire.wide(writer, outcome.rewardItemId());
+    writer
+        .u8(outcome.inventoryFull() ? 1 : 0)
+        .u32(Float.floatToIntBits(outcome.waitingSeconds()));
+    return new Packet(0x92AD, writer.toByteArray());
   }
 }
