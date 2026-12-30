@@ -26,6 +26,7 @@ import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.sql.Types;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -45,6 +46,8 @@ public final class AdminDbConsole {
   private static final Path CMD = Paths.get("data", "admin_cmd.txt");
   private static final Path OUT = Paths.get("data", "admin_out.txt");
   public static final int MAX_CMD_BYTES = 65_536;
+  public static final int MAX_CELL_CHARS = 512;
+  public static final int MAX_OUTPUT_BYTES = 262_144;
   private static final Set<PosixFilePermission> OWNER_READ_WRITE =
       PosixFilePermissions.fromString("rw-------");
   private static final int MAX_ROWS = 200;
@@ -252,8 +255,12 @@ public final class AdminDbConsole {
   }
 
   private static void recordFailedCommand(Throwable failure) {
+    recordFailedCommand(failure, OUT);
+  }
+
+  private static void recordFailedCommand(Throwable failure, Path outPath) {
     try {
-      writeOutputSafely(OUT, "ERROR " + failure);
+      writeOutputSafely(outPath, "ERROR " + failure.getClass().getSimpleName() + "\n");
     } catch (IOException ioException) {
       log.warn("[admin] 写入错误结果失败: {}", ioException.toString());
     }
@@ -281,20 +288,77 @@ public final class AdminDbConsole {
     try (ResultSet currentRows = statement.executeQuery()) {
       ResultSetMetaData metadata = currentRows.getMetaData();
       int columnCount = metadata.getColumnCount();
-      int index;
-      for (index = 0; currentRows.next() && index < MAX_ROWS; index++) {
-        for (int currentIndex = 1; currentIndex <= columnCount; currentIndex++) {
-          textBuilder
-              .append(metadata.getColumnLabel(currentIndex))
-              .append('=')
-              .append(currentRows.getString(currentIndex))
-              .append(currentIndex < columnCount ? " | " : "");
+      int index = 0;
+      int totalBytes = 0;
+      boolean truncated = false;
+      while (currentRows.next() && index < MAX_ROWS) {
+        String rowLine = formatResultRow(currentRows, metadata, columnCount);
+        int rowBytes = rowLine.getBytes(StandardCharsets.UTF_8).length;
+        if (totalBytes + rowBytes > MAX_OUTPUT_BYTES) {
+          truncated = true;
+          break;
         }
-        textBuilder.append('\n');
+        textBuilder.append(rowLine);
+        totalBytes += rowBytes;
+        index++;
+      }
+      if (truncated) {
+        textBuilder.append("TRUNCATED max_bytes=").append(MAX_OUTPUT_BYTES).append('\n');
       }
       textBuilder.append("OK rows=").append(index).append('\n');
       return index;
     }
+  }
+
+  private static String formatResultRow(
+      ResultSet currentRows, ResultSetMetaData metadata, int columnCount) throws SQLException {
+    StringBuilder row = new StringBuilder();
+    for (int currentIndex = 1; currentIndex <= columnCount; currentIndex++) {
+      if (currentIndex > 1) {
+        row.append(" | ");
+      }
+      row.append(metadata.getColumnLabel(currentIndex))
+          .append('=')
+          .append(formatResultCell(currentRows, metadata, currentIndex));
+    }
+    row.append('\n');
+    return row.toString();
+  }
+
+  private static String formatResultCell(
+      ResultSet currentRows, ResultSetMetaData metadata, int columnIndex) throws SQLException {
+    Object raw = currentRows.getObject(columnIndex);
+    if (raw == null) {
+      return "null";
+    }
+    if (raw instanceof byte[] bytes) {
+      return "<BLOB:" + bytes.length + " bytes>";
+    }
+    if (metadata.getColumnType(columnIndex) == Types.BLOB
+        && !(raw instanceof CharSequence)
+        && !(raw instanceof Number)) {
+      byte[] bytes = currentRows.getBytes(columnIndex);
+      return bytes == null ? "null" : "<BLOB:" + bytes.length + " bytes>";
+    }
+    return formatCellValue(raw);
+  }
+
+  private static String formatCellValue(Object raw) {
+    String text = String.valueOf(raw);
+    boolean truncated = text.length() > MAX_CELL_CHARS;
+    int limit = truncated ? MAX_CELL_CHARS : text.length();
+    if (truncated && Character.isHighSurrogate(text.charAt(limit - 1))) {
+      limit--;
+    }
+    StringBuilder clean = new StringBuilder(limit + (truncated ? 14 : 0));
+    for (int i = 0; i < limit; i++) {
+      char ch = text.charAt(i);
+      clean.append(Character.isISOControl(ch) ? ' ' : ch);
+    }
+    if (truncated) {
+      clean.append("...(truncated)");
+    }
+    return clean.toString();
   }
 
   public static String execute(Database database, String rawCommand) throws Exception {
@@ -341,6 +405,14 @@ public final class AdminDbConsole {
             formatColumnSummary(query, validColumns),
             rowCount);
       }
+    } catch (SQLException failure) {
+      log.info(
+          "[admin-audit] source={} operator={} status=ERROR table={} error={}",
+          source,
+          operator,
+          query.table(),
+          failure.getClass().getSimpleName());
+      throw failure;
     }
     return out.toString();
   }
