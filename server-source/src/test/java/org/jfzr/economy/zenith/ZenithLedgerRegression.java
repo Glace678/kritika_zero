@@ -584,8 +584,10 @@ public final class ZenithLedgerRegression {
     fx.check(fx.market(fx.marketA, 0x3356, -order, 1) == 1, "self purchase");
     fx.check(fx.market(fx.marketB, 0x9E6C, -order) == 1, "wrong owner cancellation");
     fx.check(fx.market(fx.marketB, 0x3356, -order, 2) == 0, "material purchase");
-    fx.wallet(1, 1000045, 9927);
+    fx.wallet(1, 1000036, 9927);
     fx.wallet(2, 1000455, 10067);
+    fx.check(fx.value("SELECT balance FROM economy_system_account WHERE account='system:auction_fee' AND asset='GOLD'") == 9,
+        "material auction 5% fee booked");
     fx.check(fx.value("SELECT qty FROM p9_trades WHERE oid=?", order) == 3, "remaining order");
     fx.check(fx.value("SELECT sum(stack_count) FROM character_inventory WHERE character_id=2 AND tab=3") == 2,
         "buyer receives stock");
@@ -597,6 +599,8 @@ public final class ZenithLedgerRegression {
     fx.check(fx.market(fx.marketA, 0x7373, "ignored", 3, 8, 75L, 0, 3) == 0, "whole listing");
     long entire = fx.value("SELECT oid FROM p9_trades");
     fx.check(fx.market(fx.marketB, 0x3356, -entire, 3) == 0, "whole sale");
+    fx.check(fx.value("SELECT balance FROM economy_system_account WHERE account='system:auction_fee' AND asset='GOLD'") == 20,
+        "cumulative material auction 5% fee booked");
     StockIdentity.assertStack(fx.observer, 2, 1042, LedgerFixture.MATERIAL, 3);
     fx.check(fx.value("SELECT sum(stack_count) FROM character_inventory WHERE item_row_id=1") == 8,
         "conserved units");
