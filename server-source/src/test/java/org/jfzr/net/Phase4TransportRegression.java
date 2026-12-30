@@ -671,6 +671,98 @@ public final class Phase4TransportRegression {
     }
   }
 
+  private static void unwritableGraceClosesWithoutKeepaliveOrFurtherWrites() {
+    var sessions = new SessionManager();
+    var codec = new FrameCodec(FrameCodec.Mode.FRAMED, 4096);
+    var probe = new CountingStageHandler(Stage.GAME, "player_slow");
+    var now = new AtomicLong(1_000L);
+    var gate = new FlushGate();
+    var conn = new ConnectionHandler(sessions, codec, null, Stage.GAME, probe, now::get);
+    var pipe = new EmbeddedChannel();
+    pipe.freezeTime();
+    pipe.config().setWriteBufferWaterMark(new WriteBufferWaterMark(32 * 1024, 128 * 1024));
+    pipe.pipeline().addLast("flushGate", gate);
+    pipe.pipeline().addLast("readIdle", new ReadIdleHandler(TimeUnit.SECONDS.toNanos(45), now::get));
+    pipe.pipeline().addLast("connection", conn);
+    pipe.pipeline().fireChannelActive();
+    WriteBatchScope.useClock(pipe, now::get);
+    try {
+      require(sessions.size() == 1, "session should activate before backpressure stall");
+      byte[] chunk = new byte[16 * 1024];
+      for (int i = 0; i < 10; i++) {
+        WriteBatchScope.write(pipe, chunk);
+      }
+      require(!pipe.isWritable() && pipe.isActive(), "channel should become unwritable and stay active");
+
+      advance(pipe, now, 4);
+      require(pipe.isActive() && sessions.size() == 1, "channel must remain active at 4s");
+
+      advance(pipe, now, 1);
+      pipe.runPendingTasks();
+      require(!pipe.isActive(), "unwritable channel must close at 5s without keepalive or further writes");
+      require(
+          WriteBatchScope.pendingOutboundBytes(pipe) == 0L,
+          "pending outbound bytes must be released after grace timeout close");
+      require(sessions.size() == 0, "session must be removed after grace timeout close");
+      System.out.println("unwritable_grace_no_keepalive_closed=true pending_bytes=0 sessions=0");
+    } finally {
+      pipe.finishAndReleaseAll();
+    }
+  }
+
+  private static void writabilityRecoveryCancelsGraceTimerAndRearmsOnNextStall() {
+    var sessions = new SessionManager();
+    var codec = new FrameCodec(FrameCodec.Mode.FRAMED, 4096);
+    var probe = new CountingStageHandler(Stage.GAME, "player_recover");
+    var now = new AtomicLong(1_000L);
+    var gate = new FlushGate();
+    var conn = new ConnectionHandler(sessions, codec, null, Stage.GAME, probe, now::get);
+    var pipe = new EmbeddedChannel();
+    pipe.freezeTime();
+    pipe.config().setWriteBufferWaterMark(new WriteBufferWaterMark(32 * 1024, 128 * 1024));
+    pipe.pipeline().addLast("flushGate", gate);
+    pipe.pipeline().addLast("connection", conn);
+    pipe.pipeline().fireChannelActive();
+    WriteBatchScope.useClock(pipe, now::get);
+    try {
+      byte[] chunk = new byte[16 * 1024];
+      for (int i = 0; i < 10; i++) {
+        WriteBatchScope.write(pipe, chunk);
+      }
+      require(!pipe.isWritable() && pipe.isActive(), "initial stall should mark channel unwritable");
+
+      advance(pipe, now, 4);
+      require(pipe.isActive(), "channel must remain active at 4s before recovery");
+
+      gate.unblockAndFlush();
+      drain(pipe);
+      require(pipe.isWritable(), "unblocking flush gate should restore writability");
+
+      advance(pipe, now, 10);
+      pipe.runPendingTasks();
+      require(pipe.isActive() && sessions.size() == 1, "recovered channel must not be closed by cancelled grace timer");
+
+      gate.blocked = true;
+      for (int i = 0; i < 10; i++) {
+        WriteBatchScope.write(pipe, chunk);
+      }
+      require(!pipe.isWritable() && pipe.isActive(), "second stall should arm a fresh grace timer");
+
+      advance(pipe, now, 4);
+      require(pipe.isActive(), "second stall must remain active at 4s");
+
+      advance(pipe, now, 1);
+      pipe.runPendingTasks();
+      require(!pipe.isActive(), "second stall must close channel at 5s");
+      require(
+          WriteBatchScope.pendingOutboundBytes(pipe) == 0L && sessions.size() == 0,
+          "second stall close must release pending bytes and session");
+      System.out.println("writability_recovery_cancels_timer=true rearmed_grace_closed=true");
+    } finally {
+      pipe.finishAndReleaseAll();
+    }
+  }
+
   private static ByteBuf coalescedFrames(int count, int bodyLen) {
     var payload = new byte[bodyLen];
     var buf = Unpooled.buffer(count * (6 + bodyLen));
@@ -1068,6 +1160,8 @@ public final class Phase4TransportRegression {
     slowConsumerHardLimitClosesChannel();
     unwritableGraceTimeoutClosesChannel();
     writabilityRecoveryResetsGraceTimerAndHandlerTracksState();
+    unwritableGraceClosesWithoutKeepaliveOrFurtherWrites();
+    writabilityRecoveryCancelsGraceTimerAndRearmsOnNextStall();
     postCloseStopsPumpAndReleasesBuffer();
     perConnectionPpsLimitAndWindowReset();
     perReadFrameBudgetDisconnectsBurst();
