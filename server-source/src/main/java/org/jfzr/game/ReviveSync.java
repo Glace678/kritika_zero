@@ -8,6 +8,7 @@ package org.jfzr.game;
 import org.jfzr.data.dao.ConsumableUseDao$Resources;
 import org.jfzr.data.dao.ReviveDao;
 import org.jfzr.feature.GoldSender;
+import org.jfzr.feature.P12CombatReports;
 import org.jfzr.protocol.*;
 import org.jfzr.session.Session;
 
@@ -19,7 +20,9 @@ public final class ReviveSync {
         || clientSession.villageEntry()
         || clientSession.dungeonRunId() == null
         || clientSession.playerSerial() == 0
-        || clientSession.combatPlayerHp() != 0) {
+        || clientSession.combatPlayerHp() != 0
+        || clientSession.stageRoom().combat().settlementDone()
+        || P12CombatReports.stateOf(clientSession).stageFailed) {
       return;
     }
 
@@ -48,6 +51,7 @@ public final class ReviveSync {
       return;
     }
     long remaining = (long) receipt.freeLeft() + receipt.daily() + receipt.owned();
+    P12CombatReports.authorizeRebirth(clientSession);
     ctx.sendRaw(
         clientSession,
         new Packet(

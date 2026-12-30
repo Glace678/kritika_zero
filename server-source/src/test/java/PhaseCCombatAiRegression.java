@@ -823,6 +823,7 @@ public final class PhaseCCombatAiRegression {
       P12CombatReports.handle(s, new Packet(P12CombatReports.OP_HEAL,
           new PacketWriter().u32(700).u64(250).u8(1).toByteArray()), buffs, null);
       check(s.combatPlayerHp() == 750.0, "heal updated player HP");
+      s.combatPlayerHp(0.0);
       P12CombatReports.handle(s, new Packet(P12CombatReports.OP_LOCAL_DEAD, new byte[0]), buffs, null);
       check(P12CombatReports.stateOf(s).dead, "LocalPlayerDead marks dead");
       check(buffs.activeBuffs(700, 100L).size() == 1, "death detached non-global buffs only");

@@ -82,6 +82,8 @@ public final class P12CombatReports {
   private static final int HEAL_PREFIX_BYTES = 13;
   private static final int MAX_GAUGE_STEP = 100;
   private static final int MAX_BATCH_ENTRIES = 256;
+  private static final double MAX_REBIRTH_HORIZONTAL_RADIUS = 500.0;
+  private static final double MAX_REBIRTH_VERTICAL_DELTA = 300.0;
   private static final ConcurrentHashMap<String, ActorReportState> STATES = new ConcurrentHashMap<>();
   private static volatile BuffTickScheduler defaultBuffScheduler = new BuffTickScheduler(null, null);
 
@@ -140,7 +142,15 @@ public final class P12CombatReports {
   }
 
   public static void authorizeRebirth(Session session) {
-    stateOf(session).rebirthAuthorized = true;
+    ActorReportState state = stateOf(session);
+    state.rebirthAuthorized = true;
+    state.dead = false;
+    float[] anchor = session != null ? session.scenePosition() : null;
+    if (isFiniteVec3(anchor)) {
+      state.deathPosition = anchor.clone();
+    } else if (state.deathPosition == null && isFiniteVec3(state.lastPosition)) {
+      state.deathPosition = state.lastPosition.clone();
+    }
   }
 
   public static void recordVerifiedPositionSync(Session session, float[] pos, long clientTs) {
@@ -295,14 +305,17 @@ public final class P12CombatReports {
       long nowMs) {
     switch (opcode) {
       case OP_LOCAL_DEAD -> {
+        if (session == null || session.villageEntry() || session.combatPlayerHp() != 0.0) {
+          return true;
+        }
         state.dead = true;
-        float[] currentPos = session != null ? session.scenePosition() : null;
-        if (currentPos != null && currentPos.length >= 3) {
+        float[] currentPos = session.scenePosition();
+        if (isFiniteVec3(currentPos)) {
           state.deathPosition = currentPos.clone();
-        } else if (state.lastPosition != null && state.lastPosition.length >= 3) {
+        } else if (isFiniteVec3(state.lastPosition)) {
           state.deathPosition = state.lastPosition.clone();
         }
-        if (session != null && session.playerSerial() > 0) {
+        if (session.playerSerial() > 0) {
           buffs.detachAll(session.playerSerial(), false, nowMs);
         }
       }
@@ -434,17 +447,16 @@ public final class P12CombatReports {
       return;
     }
     PacketReader r = new PacketReader(body);
-    r.u32();
+    int actorSerial = (int) r.u32();
     float[] pos = new float[] {
         CombatReportValues.readF32(r), CombatReportValues.readF32(r), CombatReportValues.readF32(r)};
     float[] dir = new float[] {
         CombatReportValues.readF32(r), CombatReportValues.readF32(r), CombatReportValues.readF32(r)};
-    if (!Float.isFinite(pos[0]) || !Float.isFinite(pos[1]) || !Float.isFinite(pos[2])
-        || !Float.isFinite(dir[0]) || !Float.isFinite(dir[1]) || !Float.isFinite(dir[2])) {
+    if (!isFiniteVec3(pos) || !isFiniteVec3(dir)) {
       FairPlayReportBridge.recordGeometryViolation(db, session);
       return;
     }
-    if (!state.dead && !state.rebirthAuthorized) {
+    if (!state.rebirthAuthorized) {
       FairPlayReportBridge.recordUnauthorizedRebirth(db, session, pos);
       return;
     }
@@ -452,16 +464,47 @@ public final class P12CombatReports {
       FairPlayReportBridge.recordGeometryViolation(db, session);
       return;
     }
+    if (session == null || session.playerSerial() <= 0 || actorSerial != session.playerSerial()) {
+      FairPlayReportBridge.recordUnauthorizedRebirth(db, session, pos);
+      return;
+    }
+    float[] anchor = resolveRebirthAnchor(session, state);
+    if (anchor == null || !isWithinRebirthRadius(anchor, pos)) {
+      FairPlayReportBridge.recordUnauthorizedRebirth(db, session, pos);
+      return;
+    }
     state.lastPosition = pos;
     state.lastDirection = dir;
     state.dead = false;
     state.rebirthAuthorized = false;
     state.deathPosition = null;
-    if (session != null) {
-      session.scenePosition(pos);
-      session.sceneDirection(dir);
-      FairPlayReportBridge.recordWarp(session, pos);
+    session.scenePosition(pos);
+    session.sceneDirection(dir);
+    FairPlayReportBridge.recordWarp(session, pos);
+  }
+
+  private static float[] resolveRebirthAnchor(Session session, ActorReportState state) {
+    if (isFiniteVec3(state.deathPosition)) {
+      return state.deathPosition;
     }
+    float[] scenePos = session.scenePosition();
+    return isFiniteVec3(scenePos) ? scenePos : null;
+  }
+
+  private static boolean isWithinRebirthRadius(float[] anchor, float[] target) {
+    double dx = (double) target[0] - anchor[0];
+    double dy = Math.abs((double) target[1] - anchor[1]);
+    double dz = (double) target[2] - anchor[2];
+    return Math.hypot(dx, dz) <= MAX_REBIRTH_HORIZONTAL_RADIUS
+        && dy <= MAX_REBIRTH_VERTICAL_DELTA;
+  }
+
+  private static boolean isFiniteVec3(float[] vec) {
+    return vec != null
+        && vec.length >= 3
+        && Float.isFinite(vec[0])
+        && Float.isFinite(vec[1])
+        && Float.isFinite(vec[2]);
   }
 
   private static void applyPositionSync(
