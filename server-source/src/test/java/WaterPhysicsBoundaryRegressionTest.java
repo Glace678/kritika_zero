@@ -295,6 +295,7 @@ public final class WaterPhysicsBoundaryRegressionTest {
     degenerateGridSpacingValidation();
     multiWindowThrashingProtected();
     singleActorEdgeReentryThrottled();
+    multiActorOutOfOrderTimestampDoesNotRollbackKeepAlive();
     System.out.println("WaterPhysicsBoundaryRegressionTest PASS assertions=" + assertions);
   }
 
@@ -394,6 +395,26 @@ public final class WaterPhysicsBoundaryRegressionTest {
           check(
               service.drainContacts().size() == 1,
               "forget clears per-actor fluid contact cooldown");
+        });
+  }
+
+  private static void multiActorOutOfOrderTimestampDoesNotRollbackKeepAlive() {
+    withFluidEnabled(
+        () -> {
+          var zones = List.of(rectZone("multi", 0.5));
+          var service = new WaterZoneInteractionService(zones, true, event -> {});
+          service.update(1, "multi", new Vec(2.0, 1.0, 2.0), 10_000_000_000L);
+          service.update(1, "multi", new Vec(2.5, 1.0, 2.0), 10_100_000_000L);
+          service.update(2, "multi", new Vec(3.0, 1.0, 3.0), 6_100_000_000L);
+          service.update(1, "multi", new Vec(3.0, 1.0, 2.0), 10_200_000_000L);
+
+          var stats = service.fluidStats().orElseThrow();
+          check(
+              stats.residentPatches() == 1,
+              "out-of-order new actor timestamp must not roll back keep-alive and evict active patch");
+          check(
+              stats.evictions() == 0,
+              "out-of-order new actor timestamp must cause zero evictions");
         });
   }
 }

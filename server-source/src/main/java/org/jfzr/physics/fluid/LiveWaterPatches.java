@@ -37,9 +37,10 @@ public final class LiveWaterPatches {
     private final NavTerrain terrain;
     private final int capacity;
     private final long minResidencyNanos;
-    private final Map<NavTerrain.Window, Resident> residents = new LinkedHashMap<>(MAX_PATCHES, 0.75f, true);
+    private final Map<NavTerrain.Window, Resident> residents = new LinkedHashMap<>(MAX_PATCHES, 0.75f, false);
     private boolean clockInitialized;
     private long lastAdvance;
+    private long contactSequence;
     private long totalSubsteps;
     private long evictions;
     private double discardedSeconds;
@@ -48,11 +49,13 @@ public final class LiveWaterPatches {
         final NavTerrain.Patch patch;
         final double drag;
         long lastContact;
+        long lastContactSeq;
 
-        Resident(NavTerrain.Patch patch, double drag, long nowNanos) {
+        Resident(NavTerrain.Patch patch, double drag, long nowNanos, long contactSeq) {
             this.patch = patch;
             this.drag = drag;
             lastContact = nowNanos;
+            lastContactSeq = contactSeq;
         }
     }
 
@@ -160,10 +163,18 @@ public final class LiveWaterPatches {
             if (isEvictionProtected(nowNanos)) {
                 return Optional.empty();
             }
-            resident = new Resident(terrain.open(window), zone.drag(), nowNanos);
+            long initialContact = (clockInitialized && nowNanos - lastAdvance < 0L) ? lastAdvance : nowNanos;
+            resident = new Resident(terrain.open(window), zone.drag(), initialContact, ++contactSequence);
             admit(window, resident);
+        } else {
+            long delta = nowNanos - resident.lastContact;
+            if (delta > 0L) {
+                resident.lastContact = nowNanos;
+            }
+            if (delta >= 0L) {
+                resident.lastContactSeq = ++contactSequence;
+            }
         }
-        resident.lastContact = nowNanos;
         CellAddress address = new CellAddress(located.get().localX(), located.get().localY());
         double speed = Math.hypot(velocity.x(), velocity.z());
         if (speed == 0.0 || !wet(resident.patch.water(), address)) {
@@ -183,18 +194,37 @@ public final class LiveWaterPatches {
         if (minResidencyNanos <= 0L || residents.size() < capacity) {
             return false;
         }
-        Resident oldest = residents.values().iterator().next();
-        return nowNanos - oldest.lastContact < minResidencyNanos;
+        Map.Entry<NavTerrain.Window, Resident> oldest = findOldestResidentEntry();
+        return oldest != null && nowNanos - oldest.getValue().lastContact < minResidencyNanos;
     }
 
     private void admit(NavTerrain.Window window, Resident resident) {
         if (residents.size() == capacity) {
-            Iterator<NavTerrain.Window> leastRecentlyUsed = residents.keySet().iterator();
-            leastRecentlyUsed.next();
-            leastRecentlyUsed.remove();
-            evictions++;
+            Map.Entry<NavTerrain.Window, Resident> oldest = findOldestResidentEntry();
+            if (oldest != null) {
+                residents.remove(oldest.getKey());
+                evictions++;
+            }
         }
         residents.put(window, resident);
+    }
+
+    private Map.Entry<NavTerrain.Window, Resident> findOldestResidentEntry() {
+        Map.Entry<NavTerrain.Window, Resident> oldest = null;
+        for (Map.Entry<NavTerrain.Window, Resident> entry : residents.entrySet()) {
+            if (oldest == null || isOlder(entry.getValue(), oldest.getValue())) {
+                oldest = entry;
+            }
+        }
+        return oldest;
+    }
+
+    private static boolean isOlder(Resident candidate, Resident currentOldest) {
+        long diff = candidate.lastContact - currentOldest.lastContact;
+        if (diff != 0L) {
+            return diff < 0L;
+        }
+        return candidate.lastContactSeq < currentOldest.lastContactSeq;
     }
 
     private static WaterInteraction.Splash translate(WaterInteraction.Splash splash, NavTerrain.Patch patch) {
@@ -263,6 +293,7 @@ public final class LiveWaterPatches {
     public void clear() {
         residents.clear();
         clockInitialized = false;
+        contactSequence = 0;
         totalSubsteps = 0;
         evictions = 0;
         discardedSeconds = 0.0;

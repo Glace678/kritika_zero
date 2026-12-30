@@ -21,6 +21,8 @@ public final class Phase10FluidLiveRegression {
         testContactAndSamples(live, zones);
         testCapacityAndClock(live, zones);
         testMinimumResidencyProtection(zones);
+        testSampleDoesNotAffectResidencyOrEviction(zones);
+        testWraparoundMonotonicContactAndEviction(zones);
         System.out.println("{\"case\":\"live_patch_adapter\",\"passed\":true,\"patch_cap\":2,"
                 + "\"max_substeps_per_patch_per_advance\":4,\"snapshot_sample_cap\":256}");
     }
@@ -135,6 +137,69 @@ public final class Phase10FluidLiveRegression {
                 .isPresent(), "new window admits immediately after idle expiry");
         check(guarded.stats().evictions() == 3 && guarded.stats().residentPatches() == 1,
                 "no eviction needed when capacity is available");
+    }
+
+    private static void testSampleDoesNotAffectResidencyOrEviction(List<Zone> zones) {
+        NavTerrain terrain = NavTerrain.fromZones(zones);
+        LiveWaterPatches live = new LiveWaterPatches(terrain, 2, 250_000_000L);
+        Zone zA = zones.get(0);
+        Zone zB = zones.get(9);
+        Zone zC = zones.get(18);
+        Vec pA = point(zA);
+        Vec pB = point(zB);
+        Vec pC = point(zC);
+        Vec velocity = new Vec(8.0, 0.0, -1.0);
+
+        check(live.contact(zA, pA, velocity, WaterInteraction.Action.STEP, 0L).isPresent(),
+                "zA admitted at t=0ms");
+        check(live.contact(zB, pB, velocity, WaterInteraction.Action.STEP, 200_000_000L).isPresent(),
+                "zB admitted at t=200ms");
+        check(live.sample(zA, pA).isPresent(), "read-only sample of zA succeeds");
+
+        check(live.contact(zC, pC, velocity, WaterInteraction.Action.STEP, 300_000_000L).isPresent(),
+                "zC admitted at t=300ms without being blocked by sampled zA");
+        check(live.sample(zA, pA).isEmpty(), "oldest patch zA evicted despite prior sample");
+        check(live.sample(zB, pB).isPresent(), "newer patch zB remains resident");
+        check(live.sample(zC, pC).isPresent(), "newly admitted patch zC is resident");
+        check(live.stats().evictions() == 1, "exactly one eviction occurred");
+    }
+
+    private static void testWraparoundMonotonicContactAndEviction(List<Zone> zones) {
+        NavTerrain terrain = NavTerrain.fromZones(zones);
+        LiveWaterPatches live = new LiveWaterPatches(terrain, 2, 250_000_000L);
+        Zone zA = zones.get(0);
+        Zone zB = zones.get(9);
+        Zone zC = zones.get(18);
+        Vec pA = point(zA);
+        Vec pB = point(zB);
+        Vec pC = point(zC);
+        Vec velocity = new Vec(8.0, 0.0, -1.0);
+
+        long beforeWrap = Long.MAX_VALUE - 500_000_000L;
+        long afterWrap = Long.MIN_VALUE + 500_000_000L;
+        live.advance(beforeWrap);
+        check(live.contact(zA, pA, velocity, WaterInteraction.Action.STEP, beforeWrap).isPresent(),
+                "zA admitted before wraparound");
+
+        live.advance(afterWrap);
+        check(live.stats().residentPatches() == 1 && live.stats().evictions() == 0,
+                "zA survives 1s advance across Long.MAX_VALUE wraparound");
+        check(live.contact(zB, pB, velocity, WaterInteraction.Action.STEP, afterWrap).isPresent(),
+                "zB admitted after wraparound");
+        check(live.contact(zA, pA, velocity, WaterInteraction.Action.STEP, afterWrap).isPresent(),
+                "zA re-contacted after wraparound advances lastContact and sequence");
+
+        long evictTime = afterWrap + 300_000_000L;
+        check(live.contact(zC, pC, velocity, WaterInteraction.Action.STEP, evictTime).isPresent(),
+                "zC admitted after residency window across wraparound");
+        check(live.sample(zB, pB).isEmpty(), "zB evicted because zA was refreshed after zB");
+        check(live.sample(zA, pA).isPresent(), "refreshed zA remains resident");
+        check(live.sample(zC, pC).isPresent(), "zC remains resident");
+        check(live.stats().evictions() == 1, "exactly one wraparound eviction");
+
+        live.advance(evictTime + 1_000_000_000L);
+        check(live.stats().residentPatches() == 2 && live.stats().evictions() == 1,
+                "keep-alive advance preserves active patches after wraparound");
     }
 
     private static Vec point(Zone zone) {
