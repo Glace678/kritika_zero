@@ -93,9 +93,9 @@ public final class StageProjectileContactAuthorityRegression {
   private static void testMovingProjectileMinFlightTime(Path root, DamageFormulaEngine engine)
       throws Exception {
     StageCombatState room = createRoom(root, engine);
-    Session session = createSession(new float[] {0.0f, 0.0f, 0.0f});
-    registerMonster(room, session, 4001, new float[] {50.0f, 0.0f, 0.0f});
-    registerMonster(room, session, 4002, new float[] {1550.0f, 0.0f, 0.0f});
+    Session session = createSession(new float[] {100.0f, 0.0f, 0.0f});
+    registerMonster(room, session, 4001, new float[] {150.0f, 0.0f, 0.0f});
+    registerMonster(room, session, 4002, new float[] {1650.0f, 0.0f, 0.0f});
     installCastWindow(room.casts, "MOVING_SHOT", 202L, 4);
 
     long t0 = System.nanoTime();

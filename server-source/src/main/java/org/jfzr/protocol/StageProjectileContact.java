@@ -14,6 +14,8 @@ import org.jfzr.combat.NativeShotProfile;
 import org.jfzr.combat.NpcCombatStatsResolver;
 import org.jfzr.combat.RegisteredProjectileCatalog;
 import org.jfzr.combat.SkillCast;
+import org.jfzr.fairplay.CombatConsistencyValidator;
+import org.jfzr.fairplay.FairPlayReportBridge;
 import org.jfzr.fairplay.Signal;
 import org.jfzr.physics.Vec;
 import org.jfzr.session.Session;
@@ -196,6 +198,16 @@ final class StageProjectileContact {
   static boolean applyValidatedProjectileContact(StageCombatState room, Session clientSession,
       BiConsumer<Integer, byte[]> sendPacket, int targetSerial, int attackerSerial,
       boolean fromPlayer, int npcSerial, NpcCombatStatsResolver.Stats npc,
+      DamageFormulaEngine.Actor player, DamageFormulaEngine.Actor target,
+      ThreadLocalRandom rng, long now) {
+    boolean airborne = isTargetAirborne(room, fromPlayer, npcSerial, target, now);
+    return applyValidatedProjectileContact(room, clientSession, sendPacket, targetSerial,
+        attackerSerial, fromPlayer, npcSerial, npc, player, airborne, rng, now);
+  }
+
+  static boolean applyValidatedProjectileContact(StageCombatState room, Session clientSession,
+      BiConsumer<Integer, byte[]> sendPacket, int targetSerial, int attackerSerial,
+      boolean fromPlayer, int npcSerial, NpcCombatStatsResolver.Stats npc,
       DamageFormulaEngine.Actor player, boolean airborne, ThreadLocalRandom rng, long now) {
     var skill = fromPlayer ? room.casts.take(now) : null;
     boolean back = fromPlayer && room.geometry.behind(npcSerial, now);
@@ -228,8 +240,9 @@ final class StageProjectileContact {
       authoritativeDamage *= bonus;
       adjustment *= bonus;
     }
+    String skillId = skill == null ? null : skill.skillId();
     if (!projectileContactAllowed(
-            room, clientSession, fromPlayer, npcSerial, authoritativeDamage, now)
+            room, clientSession, fromPlayer, npcSerial, authoritativeDamage, skillId)
         || !verifyProjectileAuthority(
             room, clientSession, fromPlayer, targetSerial, npcSerial, skill, now)) {
       emitCorrectiveHp(room, clientSession, targetSerial, attackerSerial, sendPacket);
@@ -263,6 +276,8 @@ final class StageProjectileContact {
   }
 
   private static final double MAX_PROJECTILE_RANGE = 4000.0;
+  private static final double DEFAULT_PROJECTILE_RANGE = 1500.0;
+  private static final String RANGE_FAIL_CLOSED_PROP = "jfzr.l14.projectileRangeFailClosed";
 
   static boolean projectileContactAllowed(
       StageCombatState room,
@@ -277,17 +292,55 @@ final class StageProjectileContact {
     if (!StageCombatState.CHECK_DAMAGE || !fromPlayer || clientSession == null) {
       return true;
     }
-    org.jfzr.physics.Vec origin = room.geometry.latestAcceptedPosition(now, 2_000_000_000L);
-    org.jfzr.physics.Vec targetPos = finitePosition(clientSession.lootPosition(npcSerial));
+    Vec origin = room.geometry.latestAcceptedPosition(now, POSITION_MAX_AGE_NANOS);
+    Vec targetPos = rawPosition(clientSession.lootPosition(npcSerial));
     if (origin == null || targetPos == null) {
       return false;
     }
     var rangeSignal =
-        org.jfzr.fairplay.CombatConsistencyValidator.range(
+        CombatConsistencyValidator.range(
             origin, targetPos, 0, 0, MAX_PROJECTILE_RANGE, 1200.0, 300L);
     if (!rangeSignal.allowedEvent()) {
       recordIntegrityViolation(room, clientSession, rangeSignal);
       return false;
+    }
+    return true;
+  }
+
+  static boolean projectileContactAllowed(
+      StageCombatState room, Session clientSession, boolean fromPlayer, int npcSerial, double authoritativeDamage) {
+    return projectileContactAllowed(room, clientSession, fromPlayer, npcSerial, authoritativeDamage, (String) null);
+  }
+
+  static boolean projectileContactAllowed(
+      StageCombatState room, Session clientSession, boolean fromPlayer, int npcSerial,
+      double authoritativeDamage, String skillId) {
+    if (!Double.isFinite(authoritativeDamage) || authoritativeDamage < 0.0) {
+      return false;
+    }
+    if (!StageCombatState.CHECK_DAMAGE || !fromPlayer || clientSession == null) {
+      return true;
+    }
+    Vec origin = finitePosition(clientSession.scenePosition());
+    if (origin == null) {
+      return rejectGeometry(room, clientSession, npcSerial, 50, 0.0, 1.0);
+    }
+    Vec targetPos = resolveTargetPosition(room, clientSession, npcSerial);
+    if (targetPos == null) {
+      return false;
+    }
+    double maxRange = resolveMaxProjectileRange(room, skillId);
+    var rangeSignal = CombatConsistencyValidator.range(origin, targetPos, 0, 0, maxRange, 1200.0, 300L);
+    if (!rangeSignal.allowedEvent()) {
+      if (room != null) {
+        room.rejectedTamperCount.merge(npcSerial, 1L, Long::sum);
+      }
+      recordIntegrityViolation(room, clientSession, rangeSignal);
+      boolean failClosed = Boolean.parseBoolean(System.getProperty(RANGE_FAIL_CLOSED_PROP, "true"));
+      return !failClosed && !FairPlayReportBridge.enforceReportsEnabled();
+    }
+    if (room != null && room.physics != null && room.physics.enabled() && room.physics.blocked(origin, targetPos)) {
+      return rejectGeometry(room, clientSession, npcSerial, 60, 1.0, 0.0);
     }
     return true;
   }
@@ -448,17 +501,64 @@ final class StageProjectileContact {
     return Math.sqrt(dx * dx + dy * dy + dz * dz);
   }
 
-  private static org.jfzr.physics.Vec finitePosition(float[] pos) {
-    if (pos == null || pos.length < 3
+  private static Vec resolveTargetPosition(StageCombatState room, Session clientSession, int npcSerial) {
+    float[] rawTarget = clientSession.lootPosition(npcSerial);
+    if (isZeroPosition(rawTarget)) {
+      rejectGeometry(room, clientSession, npcSerial, 60, 0.0, 1.0);
+      return null;
+    }
+    if (rawTarget != null) {
+      Vec targetPos = finitePosition(rawTarget);
+      if (targetPos == null) {
+        rejectGeometry(room, clientSession, npcSerial, 50, 0.0, 1.0);
+        return null;
+      }
+      if (room != null) {
+        room.roster.recordValidPosition(npcSerial, rawTarget);
+      }
+      return targetPos;
+    }
+    Vec cached = room == null ? null : finitePosition(room.roster.lastValidPosition(npcSerial));
+    if (cached == null) {
+      rejectGeometry(room, clientSession, npcSerial, 40, 0.0, 1.0);
+    }
+    return cached;
+  }
+
+  private static double resolveMaxProjectileRange(StageCombatState room, String skillId) {
+    if (room != null && room.combatResources != null && skillId != null && !skillId.isBlank()) {
+      double configured = RegisteredProjectileCatalog.maxRange(room.combatResources, skillId);
+      if (Double.isFinite(configured) && configured > 0.0) {
+        return Math.min(MAX_PROJECTILE_RANGE, configured);
+      }
+    }
+    return DEFAULT_PROJECTILE_RANGE;
+  }
+
+  private static boolean rejectGeometry(
+      StageCombatState room, Session clientSession, int npcSerial, int weight, double observed, double allowed) {
+    if (room != null) {
+      room.rejectedTamperCount.merge(npcSerial, 1L, Long::sum);
+    }
+    recordIntegrityViolation(room, clientSession, new Signal(Signal.Kind.GEOMETRY, weight, observed, allowed, false));
+    return false;
+  }
+
+  private static boolean isZeroPosition(float[] pos) {
+    return pos != null && pos.length >= 3 && pos[0] == 0.0f && pos[1] == 0.0f && pos[2] == 0.0f;
+  }
+
+  private static Vec finitePosition(float[] pos) {
+    if (pos == null || pos.length < 3 || isZeroPosition(pos)
         || !Float.isFinite(pos[0]) || !Float.isFinite(pos[1]) || !Float.isFinite(pos[2])) {
       return null;
     }
-    return new org.jfzr.physics.Vec(pos[0], pos[1], pos[2]);
+    return new Vec(pos[0], pos[1], pos[2]);
   }
 
   private static void recordIntegrityViolation(
-      StageCombatState room, Session clientSession, org.jfzr.fairplay.Signal event) {
-    if (room.combatDb == null || clientSession == null || clientSession.characterId() <= 0) {
+      StageCombatState room, Session clientSession, Signal event) {
+    if (room == null || room.combatDb == null || clientSession == null || clientSession.characterId() <= 0) {
       return;
     }
     long owner = clientSession.characterId();
