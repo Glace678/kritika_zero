@@ -11,9 +11,12 @@ import org.jfzr.data.dao.MonsterExperienceDao;
 import org.jfzr.protocol.NpcClassifier;
 import org.jfzr.protocol.ProgressionSync;
 import org.jfzr.session.Session;
+import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 public final class MonsterExperienceSync {
+  private static final Logger log = LoggerFactory.getLogger(MonsterExperienceSync.class);
+
   private MonsterExperienceSync() {}
 
   public static void drain(GameContext gameContext, Session clientSession) {
@@ -44,9 +47,10 @@ public final class MonsterExperienceSync {
       MonsterExperienceDao monsterExperienceDao,
       int actorSerial,
       String questNpcId) {
+    CharacterDao.Character character;
+    MonsterExperienceDao.Reward reward;
     try {
-      CharacterDao.Character character =
-          gameContext.characters().findById((long) clientSession.characterId());
+      character = gameContext.characters().findById((long) clientSession.characterId());
       if (character == null) {
         return;
       }
@@ -59,7 +63,7 @@ public final class MonsterExperienceSync {
                   gameContext.equipment().snapshot(character.id()))
               .values()
               .getOrDefault("MonsterKillExpBonusRate", 0.0);
-      MonsterExperienceDao.Reward reward =
+      reward =
           monsterExperienceDao.death(
               character.id(),
               clientSession.dungeonRunId(),
@@ -69,29 +73,54 @@ public final class MonsterExperienceSync {
               questNpcId,
               monsterKillExpBonusRate,
               clientSession.combatPlayerHp() == 0.0);
-      if (reward.progression() != null && reward.progression().applied()) {
-        ProgressionSync.publish(gameContext, clientSession, reward.progression(), 1);
-      }
-
-      LoggerFactory.getLogger(MonsterExperienceSync.class)
-          .info(
-              "[monster-xp] char={} run={} stage={}/{} npc={} serial={} amount={} reason={}",
-              new Object[] {
-                character.id(),
-                clientSession.dungeonRunId(),
-                clientSession.currentStage(),
-                clientSession.combatSector(),
-                questNpcId,
-                actorSerial,
-                reward.amount(),
-                reward.reason()
-              });
     } catch (Exception failure) {
+      if (isInvalidArgument(failure)) {
+        log.warn(
+            "[monster-xp] Dropping non-retryable XP death for actor {} {}",
+            new Object[] {actorSerial, questNpcId, failure});
+        return;
+      }
       clientSession.retryExperienceDeath(actorSerial);
-      LoggerFactory.getLogger(MonsterExperienceSync.class)
-          .error(
-              "[monster-xp] XP transaction/publication failed for actor {} {}",
-              new Object[] {actorSerial, questNpcId, failure});
+      log.error(
+          "[monster-xp] XP transaction failed for actor {} {}",
+          new Object[] {actorSerial, questNpcId, failure});
+      return;
     }
+    publishProgression(gameContext, clientSession, reward, actorSerial, questNpcId);
+    log.info(
+        "[monster-xp] char={} run={} stage={}/{} npc={} serial={} amount={} reason={}",
+        new Object[] {
+          character.id(),
+          clientSession.dungeonRunId(),
+          clientSession.currentStage(),
+          clientSession.combatSector(),
+          questNpcId,
+          actorSerial,
+          reward.amount(),
+          reward.reason()
+        });
+  }
+
+  private static void publishProgression(
+      GameContext gameContext,
+      Session clientSession,
+      MonsterExperienceDao.Reward reward,
+      int actorSerial,
+      String questNpcId) {
+    if (reward.progression() == null || !reward.progression().applied()) {
+      return;
+    }
+    try {
+      ProgressionSync.publish(gameContext, clientSession, reward.progression(), 1);
+    } catch (Exception failure) {
+      log.warn(
+          "[monster-xp] XP persisted but progression publication failed for actor {} {}",
+          new Object[] {actorSerial, questNpcId, failure});
+    }
+  }
+
+  private static boolean isInvalidArgument(Throwable failure) {
+    return failure instanceof IllegalArgumentException
+        || failure.getCause() instanceof IllegalArgumentException;
   }
 }
