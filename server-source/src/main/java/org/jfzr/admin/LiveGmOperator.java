@@ -371,10 +371,12 @@ public final class LiveGmOperator {
         });
   }
 
+  private record UnbanOutcome(Map<String, Object> response, FairPlayBanStore.BanTarget target) {}
+
   private Map<String, Object> unbanTarget(AdminAuth.Login user, Map<String, String> args)
       throws Exception {
     long banId = number(args, "ban_id", 1, Integer.MAX_VALUE);
-    Map<String, Object> result =
+    UnbanOutcome outcome =
         sql.write(
             true,
             connection -> {
@@ -384,6 +386,8 @@ public final class LiveGmOperator {
                   && denyUnbanIfProtectedIssuer(connection, user, banId)) {
                 return null;
               }
+              FairPlayBanStore.BanTarget target =
+                  FairPlayBanStore.readActiveBanTarget(connection, banId);
               boolean ok = FairPlayBanStore.unban(connection, banId, user.user());
               check(ok, "ban_not_active");
               long auditId =
@@ -395,18 +399,24 @@ public final class LiveGmOperator {
                       Map.of("active", 1),
                       Map.of("active", 0),
                       null);
-              return Map.of("ok", true, "action", "unban", "banId", banId, "auditId", auditId);
+              return new UnbanOutcome(
+                  Map.of("ok", true, "action", "unban", "banId", banId, "auditId", auditId),
+                  target);
             });
-    if (result == null) {
+    if (outcome == null) {
       throw new AdminAuth.Denied(403);
     }
-    return result;
+    FairPlayBanStore.resetRiskForTarget(db, outcome.target());
+    return outcome.response();
   }
 
   private static boolean denyUnbanIfProtectedIssuer(
       Connection connection, AdminAuth.Login user, long banId) throws Exception {
     var existing =
-        rows(connection, "SELECT actor, active FROM p9_fairplay_bans WHERE id=?", banId);
+        rows(
+            connection,
+            "SELECT target_type, target_value, actor, active FROM p9_fairplay_bans WHERE id=?",
+            banId);
     if (existing.isEmpty()) {
       return false;
     }
@@ -415,9 +425,24 @@ public final class LiveGmOperator {
       return false;
     }
     String issuer = row.get("actor") == null ? "" : String.valueOf(row.get("actor")).trim();
-    if (GmEnforcementGuards.canOperatorUnban(connection, user, issuer)) {
-      return false;
+    if (!GmEnforcementGuards.canOperatorUnban(connection, user, issuer)) {
+      appendUnbanDeniedAudit(connection, user, banId, issuer);
+      return true;
     }
+    String targetType = String.valueOf(row.get("target_type"));
+    String targetValue = String.valueOf(row.get("target_value"));
+    for (String siblingIssuer :
+        FairPlayBanStore.activeActorsForTarget(connection, targetType, targetValue)) {
+      if (!GmEnforcementGuards.canOperatorUnban(connection, user, siblingIssuer)) {
+        appendUnbanDeniedAudit(connection, user, banId, siblingIssuer);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static void appendUnbanDeniedAudit(
+      Connection connection, AdminAuth.Login user, long banId, String issuer) throws Exception {
     appendAudit(
         connection,
         user,
@@ -426,7 +451,6 @@ public final class LiveGmOperator {
         Map.of("active", 1),
         Map.of("denied", true, "reason", "protected_ban_issuer", "issuer", issuer),
         null);
-    return true;
   }
 
   static String normalizeGmAccount(String account) {

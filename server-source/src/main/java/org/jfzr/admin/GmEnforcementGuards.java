@@ -15,7 +15,7 @@ import java.util.Set;
 import org.jfzr.session.Session;
 import org.jfzr.session.SessionManager;
 
-final class GmEnforcementGuards {
+public final class GmEnforcementGuards {
   private static final String TABLE_EXISTS_SQL =
       "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?";
 
@@ -122,40 +122,147 @@ final class GmEnforcementGuards {
     return null;
   }
 
-  static InetAddress parseIpLiteral(String raw) {
+  public static InetAddress parseIpLiteral(String raw) {
     if (raw == null || raw.isBlank()) {
       return null;
     }
     String candidate = stripBracketsAndZone(raw.trim());
-    if (isValidIpv4(candidate)) {
-      int bits = Cidr.bits(candidate);
-      byte[] bytes =
-          new byte[] {
-            (byte) (bits >>> 24), (byte) (bits >>> 16), (byte) (bits >>> 8), (byte) bits
-          };
-      try {
-        return InetAddress.getByAddress(bytes);
-      } catch (UnknownHostException ex) {
-        return null;
-      }
+    if (candidate.isEmpty()) {
+      return null;
     }
-    if (!candidate.contains(":") || !candidate.matches("[0-9a-fA-F:.]+")) {
+    if (isValidIpv4(candidate)) {
+      return ipv4FromBits(Cidr.bits(candidate));
+    }
+    byte[] ipv6Bytes = parseIpv6Bytes(candidate);
+    if (ipv6Bytes == null) {
       return null;
     }
     try {
-      return InetAddress.getByName(candidate);
+      return InetAddress.getByAddress(ipv6Bytes);
     } catch (UnknownHostException ex) {
       return null;
     }
   }
 
+  private static InetAddress ipv4FromBits(int bits) {
+    byte[] bytes =
+        new byte[] {
+          (byte) (bits >>> 24), (byte) (bits >>> 16), (byte) (bits >>> 8), (byte) bits
+        };
+    try {
+      return InetAddress.getByAddress(bytes);
+    } catch (UnknownHostException ex) {
+      return null;
+    }
+  }
+
+  private static byte[] parseIpv6Bytes(String candidate) {
+    if (!candidate.contains(":")) {
+      return null;
+    }
+    int[] groups = new int[8];
+    int expectedHexGroups = 8;
+    String hexPart = candidate;
+    if (candidate.indexOf('.') >= 0) {
+      int lastColon = candidate.lastIndexOf(':');
+      if (lastColon <= 0) {
+        return null;
+      }
+      String ipv4Tail = candidate.substring(lastColon + 1);
+      if (!isValidIpv4(ipv4Tail)) {
+        return null;
+      }
+      int bits = Cidr.bits(ipv4Tail);
+      groups[6] = (bits >>> 16) & 0xFFFF;
+      groups[7] = bits & 0xFFFF;
+      expectedHexGroups = 6;
+      hexPart =
+          candidate.charAt(lastColon - 1) == ':'
+              ? candidate.substring(0, lastColon + 1)
+              : candidate.substring(0, lastColon);
+    }
+    if (!parseHextetGroups(hexPart, expectedHexGroups, groups)) {
+      return null;
+    }
+    byte[] bytes = new byte[16];
+    for (int i = 0; i < 8; i++) {
+      bytes[i * 2] = (byte) ((groups[i] >>> 8) & 0xFF);
+      bytes[i * 2 + 1] = (byte) (groups[i] & 0xFF);
+    }
+    if (isIpv4Mapped(bytes)) {
+      return Arrays.copyOfRange(bytes, 12, 16);
+    }
+    return bytes;
+  }
+
+  private static boolean parseHextetGroups(String hexPart, int expectedGroups, int[] outGroups) {
+    int doubleColon = hexPart.indexOf("::");
+    if (doubleColon < 0) {
+      String[] parts = hexPart.split(":", -1);
+      if (parts.length != expectedGroups) {
+        return false;
+      }
+      return fillHextets(parts, 0, outGroups);
+    }
+    if (hexPart.indexOf("::", doubleColon + 2) >= 0) {
+      return false;
+    }
+    String left = hexPart.substring(0, doubleColon);
+    String right = hexPart.substring(doubleColon + 2);
+    String[] leftParts = left.isEmpty() ? new String[0] : left.split(":", -1);
+    String[] rightParts = right.isEmpty() ? new String[0] : right.split(":", -1);
+    if (leftParts.length + rightParts.length >= expectedGroups) {
+      return false;
+    }
+    if (!fillHextets(leftParts, 0, outGroups)) {
+      return false;
+    }
+    return fillHextets(rightParts, expectedGroups - rightParts.length, outGroups);
+  }
+
+  private static boolean fillHextets(String[] parts, int offset, int[] outGroups) {
+    for (int i = 0; i < parts.length; i++) {
+      int value = parseHextet(parts[i]);
+      if (value < 0) {
+        return false;
+      }
+      outGroups[offset + i] = value;
+    }
+    return true;
+  }
+
+  private static int parseHextet(String token) {
+    int len = token.length();
+    if (len < 1 || len > 4) {
+      return -1;
+    }
+    int value = 0;
+    for (int i = 0; i < len; i++) {
+      int digit = Character.digit(token.charAt(i), 16);
+      if (digit < 0) {
+        return -1;
+      }
+      value = (value << 4) | digit;
+    }
+    return value;
+  }
+
+  private static boolean isIpv4Mapped(byte[] addr16) {
+    for (int i = 0; i < 10; i++) {
+      if (addr16[i] != 0) {
+        return false;
+      }
+    }
+    return (addr16[10] & 0xFF) == 0xFF && (addr16[11] & 0xFF) == 0xFF;
+  }
+
   private static String stripBracketsAndZone(String text) {
     String value = text;
     if (value.startsWith("[") && value.endsWith("]") && value.length() >= 2) {
-      value = value.substring(1, value.length() - 1);
+      value = value.substring(1, value.length() - 1).trim();
     }
     int zone = value.indexOf('%');
-    return zone >= 0 ? value.substring(0, zone) : value;
+    return zone >= 0 ? value.substring(0, zone).trim() : value;
   }
 
   private static boolean matchesAnyBindHost(InetAddress target, Set<String> bindHosts) {

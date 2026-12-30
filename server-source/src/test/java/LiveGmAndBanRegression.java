@@ -136,6 +136,7 @@ public final class LiveGmAndBanRegression {
         verifyBanDimensionsNormalizationAndFailClosed(dir);
         verifyGatewayAndRoleSelectionBanRevocation(dir);
         verifyCrossRoomRiskRegistryAndEpoch(db, sessions, dir);
+        verifyActiveBanMergeAndUnbanRiskReset(db, sessions, adminClient, base, aCookie, csrf, dir);
         verifyInGameGmAuthBoundaryAndAuditFlood(db, sessions, adminClient, base, aCookie, csrf);
         verifySaveBackup(adminClient, base, aCookie, csrf);
         verifyKickMuteAndRollbackGuards(db, adminClient, base, aCookie, csrf);
@@ -1926,6 +1927,46 @@ public final class LiveGmAndBanRegression {
           hitIpv6 != null && ((Number) hitIpv6.get("id")).longValue() == ipv6BanId,
           "native IPv6 ban matched without stripping valid prefix");
 
+      Map<String, Object> hitIpv6Expanded =
+          FairPlayBanStore.activeBan(isolatedDb, "", 0L, "2001:db8:0:0:0:0:0:1");
+      Map<String, Object> hitIpv6LeadingZero =
+          FairPlayBanStore.activeBan(
+              isolatedDb, "", 0L, "2001:0db8:0000:0000:0000:0000:0000:0001");
+      ok(
+          hitIpv6Expanded != null
+              && ((Number) hitIpv6Expanded.get("id")).longValue() == ipv6BanId
+              && hitIpv6LeadingZero != null
+              && ((Number) hitIpv6LeadingZero.get("id")).longValue() == ipv6BanId,
+          "RFC 5952 IPv6 ban matches zero-expanded and leading-zero representations");
+
+      long rfcIpv4BanId;
+      try (var conn = isolatedDb.open()) {
+        rfcIpv4BanId = FairPlayBanStore.ban(conn, "IP", "192.0.2.1", 3600, "rfc_v4", "gm");
+        AdminSupport.update(
+            conn,
+            "INSERT INTO p9_fairplay_bans(created_at,expires_at,target_type,target_value,reason,actor,active)"
+                + " VALUES(?,0,'IP','2001:db8:0:0:0:0:0:2','legacy_expanded_v6','gm',1)",
+            AdminSupport.now());
+      }
+      Map<String, Object> hitMappedFull =
+          FairPlayBanStore.activeBan(isolatedDb, "", 0L, "0:0:0:0:0:ffff:192.0.2.1");
+      Map<String, Object> hitMappedHex =
+          FairPlayBanStore.activeBan(isolatedDb, "", 0L, "::ffff:c000:0201");
+      ok(
+          hitMappedFull != null
+              && ((Number) hitMappedFull.get("id")).longValue() == rfcIpv4BanId
+              && hitMappedHex != null
+              && ((Number) hitMappedHex.get("id")).longValue() == rfcIpv4BanId,
+          "IPv4 ban matches 0:0:0:0:0:ffff:192.0.2.1 and ::ffff:c000:0201");
+      ok(
+          FairPlayBanStore.activeBan(isolatedDb, "", 0L, "2001:db8::2") != null,
+          "legacy zero-expanded IPv6 row matched by RFC 5952 compressed query");
+      ok(
+          GmEnforcementGuards.parseIpLiteral(":::") == null
+              && GmEnforcementGuards.parseIpLiteral("a:b") == null
+              && GmEnforcementGuards.parseIpLiteral("2001::db8::1") == null,
+          "malformed colon literals rejected without DNS lookup");
+
       ok(
           FairPlayBanStore.activeBan(isolatedDb, "", 0L, "   ") == null
               && FairPlayBanStore.activeBan(isolatedDb, "", 0L, "[]") == null
@@ -1980,11 +2021,19 @@ public final class LiveGmAndBanRegression {
             new InetSocketAddress(InetAddress.getByAddress(new byte[] {(byte) 192, (byte) 168, 1, 50}), 40001));
     EmbeddedChannel chMapped =
         channelWithRemote(InetSocketAddress.createUnresolved("::FFFF:192.168.1.60", 40002));
+    EmbeddedChannel chIpv6 =
+        channelWithRemote(
+            new InetSocketAddress(
+                InetAddress.getByAddress(
+                    new byte[] {0x20, 0x01, 0x0d, (byte) 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}),
+                40003));
     try {
       Session sIpv4 = new Session("ip-kick-1", chIpv4, Stage.GAME);
       Session sMapped = new Session("ip-kick-2", chMapped, Stage.GAME);
+      Session sIpv6 = new Session("ip-kick-3", chIpv6, Stage.GAME);
       sm.add(sIpv4);
       sm.add(sMapped);
+      sm.add(sIpv6);
 
       int kicked1 = FairPlayBanStore.kickMatching(sm, "IP", "::ffff:192.168.1.50");
       ok(kicked1 == 1 && sIpv4.isRevoked() && !chIpv4.isOpen(),
@@ -1994,9 +2043,14 @@ public final class LiveGmAndBanRegression {
       int kicked2 = FairPlayBanStore.kickMatching(sm, "IP", "192.168.1.60");
       ok(kicked2 == 1 && sMapped.isRevoked() && !chMapped.isOpen(),
           "kickMatching(192.168.1.60) kicks IPv4-mapped IPv6 session");
+
+      int kicked3 = FairPlayBanStore.kickMatching(sm, "IP", "2001:db8::1");
+      ok(kicked3 == 1 && sIpv6.isRevoked() && !chIpv6.isOpen(),
+          "kickMatching(2001:db8::1) kicks real IPv6 InetSocketAddress session");
     } finally {
       chIpv4.finishAndReleaseAll();
       chMapped.finishAndReleaseAll();
+      chIpv6.finishAndReleaseAll();
     }
   }
 
@@ -2209,6 +2263,197 @@ public final class LiveGmAndBanRegression {
       ok(freshDec.grade() == FairPlayEnforcementEngine.Grade.OBSERVE,
           "isolated Database starts with clean score");
     }
+  }
+
+  private static void verifyActiveBanMergeAndUnbanRiskReset(
+      Database db,
+      SessionManager sessions,
+      HttpClient adminClient,
+      String base,
+      String aCookie,
+      String csrf,
+      Path dir)
+      throws Exception {
+    var policy = FairPlayEnforcementEngine.Policy.standard();
+    var soft = new Signal(Signal.Kind.DAMAGE, 40, 1300, 1000, false);
+    var mild = new Signal(Signal.Kind.DAMAGE, 1, 1010, 1000, false);
+
+    // 1. 205 repeated enforceDecision calls merge into 1 active row, preserving old_banned_user
+    // in list(conn, true), preserving expiry/protected actor, and single unban clears all rows.
+    Path mergeDbPath = dir.resolve("ban-merge-and-reset.db");
+    try (Database mergeDb = new Database(mergeDbPath.toString())) {
+      long oldBanId;
+      try (var conn = mergeDb.open()) {
+        oldBanId = FairPlayBanStore.ban(conn, "ACCOUNT", "old_banned_user", 3600, "old", "admin");
+      }
+      ok(oldBanId > 0, "old_banned_user banned first");
+
+      long firstRepeatId = 0;
+      long lastRepeatId = 0;
+      var fp = new FairPlayEnforcementEngine(policy);
+      long baseMs = System.currentTimeMillis();
+      var qDec = fp.assess(301L, baseMs, new Signal(Signal.Kind.DAMAGE, 90, 2000, 1000, false));
+      for (int i = 0; i < 205; i++) {
+        long id =
+            FairPlayBanStore.enforceDecision(
+                mergeDb, sessions, qDec, "repeat_cheater", "10.9.0.1", true);
+        if (i == 0) {
+          firstRepeatId = id;
+        }
+        lastRepeatId = id;
+      }
+      ok(
+          firstRepeatId > 0 && firstRepeatId == lastRepeatId,
+          "205 repeated enforceDecision calls reuse single active ban row");
+
+      try (var conn = mergeDb.open()) {
+        long activeCount =
+            AdminSupport.scalar(
+                conn,
+                "SELECT COUNT(*) FROM p9_fairplay_bans WHERE active=1 "
+                    + "AND target_type='ACCOUNT' AND target_value='repeat_cheater'");
+        ok(activeCount == 1, "only 1 active ban row retained for repeat_cheater");
+
+        var activeList = FairPlayBanStore.list(conn, true);
+        boolean hasOld =
+            activeList.stream().anyMatch(r -> "old_banned_user".equals(r.get("target_value")));
+        boolean hasRepeat =
+            activeList.stream().anyMatch(r -> "repeat_cheater".equals(r.get("target_value")));
+        ok(hasOld && hasRepeat, "list(conn, true) retains old_banned_user alongside repeat_cheater");
+
+        // Short ban from lower-privilege actor must not downgrade expiry or protected actor
+        var beforeMerge =
+            AdminSupport.rows(
+                    conn, "SELECT expires_at, actor FROM p9_fairplay_bans WHERE id=?", firstRepeatId)
+                .getFirst();
+        long origExpires = ((Number) beforeMerge.get("expires_at")).longValue();
+        long mergedId =
+            FairPlayBanStore.ban(conn, "ACCOUNT", "repeat_cheater", 60, "short_gm", "gm_op");
+        ok(mergedId == firstRepeatId, "short gm ban merges into existing active row");
+        var afterShort =
+            AdminSupport.rows(
+                    conn, "SELECT expires_at, actor FROM p9_fairplay_bans WHERE id=?", firstRepeatId)
+                .getFirst();
+        ok(
+            ((Number) afterShort.get("expires_at")).longValue() >= origExpires
+                && "fairplay-engine".equals(afterShort.get("actor")),
+            "merge preserves longer expiry and protected fairplay-engine actor");
+
+        // Permanent ban (duration=0) wins over timed ban in both directions
+        FairPlayBanStore.ban(conn, "ACCOUNT", "repeat_cheater", 0, "perm", "admin");
+        FairPlayBanStore.ban(conn, "ACCOUNT", "repeat_cheater", 120, "timed_after_perm", "admin");
+        var afterPerm =
+            AdminSupport.rows(
+                    conn, "SELECT expires_at FROM p9_fairplay_bans WHERE id=?", firstRepeatId)
+                .getFirst();
+        ok(
+            ((Number) afterPerm.get("expires_at")).longValue() == 0L,
+            "permanent ban expiry=0 is never overwritten by timed ban");
+
+        // Direct-insert a legacy duplicate active row; single unban clears both
+        AdminSupport.update(
+            conn,
+            "INSERT INTO p9_fairplay_bans(created_at,expires_at,target_type,target_value,reason,actor,active)"
+                + " VALUES(?,0,'ACCOUNT','repeat_cheater','legacy_dup','fairplay-engine',1)",
+            AdminSupport.now());
+        ok(
+            FairPlayBanStore.unban(conn, firstRepeatId, "admin"),
+            "single unban succeeds on merged ban");
+      }
+      ok(
+          FairPlayBanStore.activeBan(mergeDb, "repeat_cheater", 0L, "") == null,
+          "single unban clears all duplicate active rows immediately");
+
+      // 2. FairPlayBanStore.unban(db, conn, ...) resets FairPlayRiskRegistry so mild signal 10m later stays PASS
+      long t0 = System.currentTimeMillis();
+      FairPlayEnforcementEngine.Decision trig = null;
+      for (int i = 0; i < 6; i++) {
+        var eng = FairPlayRiskRegistry.engineFor(mergeDb, "unban_direct_user", 401L, policy);
+        trig = eng.assessMonotonic(401L, t0 + i * 30_000L, soft);
+      }
+      ok(
+          trig != null && trig.grade() == FairPlayEnforcementEngine.Grade.QUARANTINE,
+          "6 soft signals reach QUARANTINE before direct unban");
+      long directBanId =
+          FairPlayBanStore.enforceDecision(
+              mergeDb, sessions, trig, "unban_direct_user", "10.9.0.2", true);
+      try (var conn = mergeDb.open()) {
+        ok(
+            FairPlayBanStore.unban(mergeDb, conn, directBanId, "admin"),
+            "FairPlayBanStore.unban(db, conn, ...) returns true");
+      }
+      var postDirectEng = FairPlayRiskRegistry.engineFor(mergeDb, "unban_direct_user", 401L, policy);
+      var postDirectDec = postDirectEng.assessMonotonic(401L, t0 + 10L * 60_000L, mild);
+      ok(
+          postDirectDec.grade() == FairPlayEnforcementEngine.Grade.PASS,
+          "mild signal 10m after FairPlayBanStore.unban(db, ...) stays PASS");
+    }
+
+    // 3. LiveGmOperator unban resets FairPlayRiskRegistry for ACCOUNT and CHARACTER (-> linked account)
+    long t1 = System.currentTimeMillis();
+    FairPlayEnforcementEngine.Decision gmTrig = null;
+    for (int i = 0; i < 6; i++) {
+      var eng = FairPlayRiskRegistry.engineFor(db, "player1", 10L, policy);
+      gmTrig = eng.assessMonotonic(10L, t1 + i * 30_000L, soft);
+    }
+    ok(
+        gmTrig != null && gmTrig.grade() == FairPlayEnforcementEngine.Grade.QUARANTINE,
+        "player1 reaches QUARANTINE prior to GM unban");
+    long gmBanId =
+        FairPlayBanStore.enforceDecision(db, sessions, gmTrig, "player1", "10.9.0.3", true);
+    var gmUnbanRes =
+        post(
+            adminClient,
+            base + "/api/gm",
+            aCookie,
+            csrf,
+            form("action", "unban", "ban_id", Long.toString(gmBanId)));
+    ok(gmUnbanRes.statusCode() == 200, "SUPER_ADMIN unban of fairplay ban returns 200");
+    var postGmEng = FairPlayRiskRegistry.engineFor(db, "player1", 10L, policy);
+    var postGmDec = postGmEng.assessMonotonic(10L, t1 + 10L * 60_000L, mild);
+    ok(
+        postGmDec.grade() == FairPlayEnforcementEngine.Grade.PASS,
+        "mild signal 10m after LiveGmOperator unban stays PASS");
+
+    // CHARACTER unban resets both char:10 and linked account player1
+    for (int i = 0; i < 6; i++) {
+      FairPlayRiskRegistry.engineFor(db, "player1", 10L, policy)
+          .assessMonotonic(10L, t1 + 20L * 60_000L + i * 30_000L, soft);
+      FairPlayRiskRegistry.engineFor(db, null, 10L, policy)
+          .assessMonotonic(10L, t1 + 20L * 60_000L + i * 30_000L, soft);
+    }
+    var charBanRes =
+        post(
+            adminClient,
+            base + "/api/gm",
+            aCookie,
+            csrf,
+            form(
+                "action", "ban",
+                "target_type", "CHARACTER",
+                "target_value", "10",
+                "duration", "1800",
+                "reason", "char_unban_reset_test"));
+    ok(charBanRes.statusCode() == 200, "CHARACTER ban created for risk reset test");
+    long charBanId = extractJsonLong(charBanRes.body(), "banId");
+    var charUnbanRes =
+        post(
+            adminClient,
+            base + "/api/gm",
+            aCookie,
+            csrf,
+            form("action", "unban", "ban_id", Long.toString(charBanId)));
+    ok(charUnbanRes.statusCode() == 200, "CHARACTER unban returns 200");
+    var afterCharAcct =
+        FairPlayRiskRegistry.engineFor(db, "player1", 10L, policy)
+            .assessMonotonic(10L, t1 + 30L * 60_000L, mild);
+    var afterCharFallback =
+        FairPlayRiskRegistry.engineFor(db, null, 10L, policy)
+            .assessMonotonic(10L, t1 + 30L * 60_000L, mild);
+    ok(
+        afterCharAcct.grade() == FairPlayEnforcementEngine.Grade.PASS
+            && afterCharFallback.grade() == FairPlayEnforcementEngine.Grade.PASS,
+        "CHARACTER unban resets both char:<id> and linked account risk engines");
   }
 
   private static void verifyInGameGmAuthBoundaryAndAuditFlood(

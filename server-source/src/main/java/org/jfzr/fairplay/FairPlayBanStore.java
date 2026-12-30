@@ -6,9 +6,11 @@
 package org.jfzr.fairplay;
 
 import static org.jfzr.admin.AdminSupport.*;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.sql.*;
 import java.util.*;
+import org.jfzr.admin.GmEnforcementGuards;
 import org.jfzr.data.Database;
 import org.jfzr.fairplay.telemetry.ReviewFamily;
 import org.jfzr.feature.WriteTxn;
@@ -166,6 +168,10 @@ public final class FairPlayBanStore {
     String who = (actor == null || actor.isBlank()) ? "system" : actor.trim();
     long at = now();
     long expires = durationSeconds == 0 ? 0L : at + durationSeconds;
+    List<Map<String, Object>> activeRows = findUnexpiredActiveRows(connection, type, val, at);
+    if (!activeRows.isEmpty()) {
+      return mergeActiveBan(connection, activeRows, type, val, at, expires, why, who);
+    }
     update(
         connection,
         "INSERT INTO p9_fairplay_bans(created_at,expires_at,target_type,target_value,reason,actor,active)"
@@ -179,16 +185,325 @@ public final class FairPlayBanStore {
     return scalar(connection, "SELECT last_insert_rowid()");
   }
 
+  private static List<Map<String, Object>> findUnexpiredActiveRows(
+      Connection connection, String type, String val, long at) throws SQLException {
+    if ("ACCOUNT".equals(type)) {
+      return rows(
+          connection,
+          "SELECT id,expires_at,actor FROM p9_fairplay_bans "
+              + "WHERE active=1 AND target_type='ACCOUNT' AND LOWER(target_value)=? "
+              + "AND (expires_at=0 OR expires_at>?) ORDER BY id DESC",
+          val,
+          at);
+    }
+    if ("IP".equals(type)) {
+      String altIp = alternateIpCandidate(val);
+      return rows(
+          connection,
+          "SELECT id,expires_at,actor FROM p9_fairplay_bans "
+              + "WHERE active=1 AND target_type='IP' "
+              + "AND (LOWER(target_value)=? OR LOWER(target_value)=?) "
+              + "AND (expires_at=0 OR expires_at>?) ORDER BY id DESC",
+          val,
+          altIp,
+          at);
+    }
+    return rows(
+        connection,
+        "SELECT id,expires_at,actor FROM p9_fairplay_bans "
+            + "WHERE active=1 AND target_type='CHARACTER' AND target_value=? "
+            + "AND (expires_at=0 OR expires_at>?) ORDER BY id DESC",
+        val,
+        at);
+  }
+
+  private static long mergeActiveBan(
+      Connection connection,
+      List<Map<String, Object>> activeRows,
+      String type,
+      String val,
+      long at,
+      long newExpires,
+      String why,
+      String newActor)
+      throws SQLException {
+    long existingId = ((Number) activeRows.getFirst().get("id")).longValue();
+    long mergedExpires = newExpires;
+    String mergedActor = newActor;
+    boolean newActorProtected = isProtectedBanActor(newActor);
+    for (var row : activeRows) {
+      long rowExpires = ((Number) row.get("expires_at")).longValue();
+      mergedExpires = mergeExpiry(mergedExpires, rowExpires);
+      if (!newActorProtected && !isProtectedBanActor(mergedActor)) {
+        String rowActor = row.get("actor") == null ? "" : String.valueOf(row.get("actor")).trim();
+        if (isProtectedBanActor(rowActor)) {
+          mergedActor = rowActor;
+        }
+      }
+    }
+    update(
+        connection,
+        "UPDATE p9_fairplay_bans SET created_at=?,expires_at=?,target_value=?,reason=?,actor=? "
+            + "WHERE id=?",
+        at,
+        mergedExpires,
+        val,
+        why,
+        mergedActor,
+        existingId);
+    deactivateOtherActiveRows(connection, type, val, existingId, null, null);
+    return existingId;
+  }
+
+  private static long mergeExpiry(long a, long b) {
+    if (a == 0L || b == 0L) {
+      return 0L;
+    }
+    return Math.max(a, b);
+  }
+
+  private static boolean isProtectedBanActor(String actor) {
+    if (actor == null || actor.isBlank()) {
+      return false;
+    }
+    String who = actor.trim();
+    return "fairplay-engine".equalsIgnoreCase(who)
+        || "system".equalsIgnoreCase(who)
+        || "admin".equalsIgnoreCase(who);
+  }
+
+  private static void deactivateOtherActiveRows(
+      Connection connection,
+      String type,
+      String val,
+      long excludeId,
+      Long unbannedAt,
+      String unbannedBy)
+      throws SQLException {
+    String setClause =
+        unbannedAt == null
+            ? "UPDATE p9_fairplay_bans SET active=0 WHERE active=1 AND id<>? AND target_type=?"
+            : "UPDATE p9_fairplay_bans SET active=0,unbanned_at=?,unbanned_by=? "
+                + "WHERE active=1 AND id<>? AND target_type=?";
+    if ("ACCOUNT".equals(type)) {
+      String lower = val.trim().toLowerCase(Locale.ROOT);
+      if (unbannedAt == null) {
+        update(connection, setClause + " AND LOWER(target_value)=?", excludeId, type, lower);
+      } else {
+        update(
+            connection,
+            setClause + " AND LOWER(target_value)=?",
+            unbannedAt,
+            unbannedBy,
+            excludeId,
+            type,
+            lower);
+      }
+      return;
+    }
+    if ("IP".equals(type)) {
+      String norm = normalizeIp(val);
+      String alt = alternateIpCandidate(norm);
+      if (unbannedAt == null) {
+        update(
+            connection,
+            setClause + " AND (LOWER(target_value)=? OR LOWER(target_value)=?)",
+            excludeId,
+            type,
+            norm,
+            alt);
+      } else {
+        update(
+            connection,
+            setClause + " AND (LOWER(target_value)=? OR LOWER(target_value)=?)",
+            unbannedAt,
+            unbannedBy,
+            excludeId,
+            type,
+            norm,
+            alt);
+      }
+      return;
+    }
+    if (unbannedAt == null) {
+      update(connection, setClause + " AND target_value=?", excludeId, type, val.trim());
+    } else {
+      update(
+          connection,
+          setClause + " AND target_value=?",
+          unbannedAt,
+          unbannedBy,
+          excludeId,
+          type,
+          val.trim());
+    }
+  }
+
+  public record BanTarget(String targetType, String targetValue, String linkedAccount) {}
+
+  public static BanTarget readActiveBanTarget(Connection connection, long banId)
+      throws SQLException {
+    ensureSchema(connection);
+    var found =
+        rows(
+            connection,
+            "SELECT target_type,target_value,active FROM p9_fairplay_bans WHERE id=?",
+            banId);
+    if (found.isEmpty()) {
+      return null;
+    }
+    var row = found.getFirst();
+    if (((Number) row.get("active")).intValue() != 1) {
+      return null;
+    }
+    String targetType = String.valueOf(row.get("target_type")).trim().toUpperCase(Locale.ROOT);
+    String targetValue = String.valueOf(row.get("target_value")).trim();
+    String linkedAccount =
+        "CHARACTER".equals(targetType) ? lookupCharacterAccount(connection, targetValue) : null;
+    return new BanTarget(targetType, targetValue, linkedAccount);
+  }
+
+  public static List<String> activeActorsForTarget(
+      Connection connection, String targetType, String targetValue) throws SQLException {
+    if (targetType == null || targetValue == null || targetValue.isBlank()) {
+      return List.of();
+    }
+    String type = targetType.trim().toUpperCase(Locale.ROOT);
+    List<Map<String, Object>> found;
+    if ("ACCOUNT".equals(type)) {
+      found =
+          rows(
+              connection,
+              "SELECT actor FROM p9_fairplay_bans "
+                  + "WHERE active=1 AND target_type='ACCOUNT' AND LOWER(target_value)=? ORDER BY id DESC",
+              targetValue.trim().toLowerCase(Locale.ROOT));
+    } else if ("IP".equals(type)) {
+      String norm = normalizeIp(targetValue);
+      String alt = alternateIpCandidate(norm);
+      found =
+          rows(
+              connection,
+              "SELECT actor FROM p9_fairplay_bans "
+                  + "WHERE active=1 AND target_type='IP' "
+                  + "AND (LOWER(target_value)=? OR LOWER(target_value)=?) ORDER BY id DESC",
+              norm,
+              alt);
+    } else {
+      found =
+          rows(
+              connection,
+              "SELECT actor FROM p9_fairplay_bans "
+                  + "WHERE active=1 AND target_type=? AND target_value=? ORDER BY id DESC",
+              type,
+              targetValue.trim());
+    }
+    List<String> actors = new ArrayList<>(found.size());
+    for (var row : found) {
+      actors.add(row.get("actor") == null ? "" : String.valueOf(row.get("actor")).trim());
+    }
+    return actors;
+  }
+
+  public static void resetRiskForTarget(Database db, BanTarget target) {
+    if (db == null || target == null) {
+      return;
+    }
+    if ("ACCOUNT".equals(target.targetType())) {
+      FairPlayRiskRegistry.reset(db, target.targetValue(), 0L);
+      return;
+    }
+    if ("CHARACTER".equals(target.targetType())) {
+      long charId = parsePositiveLong(target.targetValue());
+      if (charId > 0) {
+        FairPlayRiskRegistry.reset(db, null, charId);
+      }
+      if (target.linkedAccount() != null && !target.linkedAccount().isBlank()) {
+        FairPlayRiskRegistry.reset(db, target.linkedAccount(), 0L);
+      }
+    }
+  }
+
+  private static String lookupCharacterAccount(Connection connection, String targetValue)
+      throws SQLException {
+    long charId = parsePositiveLong(targetValue);
+    if (charId <= 0) {
+      return null;
+    }
+    long tables =
+        scalar(
+            connection,
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('game_character','account')");
+    if (tables < 2) {
+      return null;
+    }
+    var found =
+        rows(
+            connection,
+            "SELECT a.login FROM game_character gc JOIN account a ON a.id = gc.account_id "
+                + "WHERE gc.id = ? LIMIT 1",
+            charId);
+    if (found.isEmpty() || found.getFirst().get("login") == null) {
+      return null;
+    }
+    return String.valueOf(found.getFirst().get("login")).trim();
+  }
+
+  private static long parsePositiveLong(String raw) {
+    if (raw == null || raw.isBlank()) {
+      return 0L;
+    }
+    try {
+      long parsed = Long.parseLong(raw.trim());
+      return parsed > 0 ? parsed : 0L;
+    } catch (NumberFormatException ex) {
+      return 0L;
+    }
+  }
+
   public static boolean unban(Connection connection, long banId, String actor) throws SQLException {
     ensureSchema(connection);
+    var found =
+        rows(
+            connection,
+            "SELECT target_type,target_value,active FROM p9_fairplay_bans WHERE id=?",
+            banId);
+    if (found.isEmpty()) {
+      return false;
+    }
+    var row = found.getFirst();
+    if (((Number) row.get("active")).intValue() != 1) {
+      return false;
+    }
     String who = (actor == null || actor.isBlank()) ? "system" : actor.trim();
-    return update(
+    long at = now();
+    int updated =
+        update(
             connection,
             "UPDATE p9_fairplay_bans SET active=0,unbanned_at=?,unbanned_by=? WHERE id=? AND active=1",
-            now(),
+            at,
             who,
-            banId)
-        == 1;
+            banId);
+    if (updated != 1) {
+      return false;
+    }
+    String targetType = String.valueOf(row.get("target_type")).trim().toUpperCase(Locale.ROOT);
+    String targetValue = String.valueOf(row.get("target_value")).trim();
+    deactivateOtherActiveRows(connection, targetType, targetValue, banId, at, who);
+    return true;
+  }
+
+  public static boolean unban(Database db, Connection connection, long banId, String actor)
+      throws SQLException {
+    ensureSchema(connection);
+    BanTarget target = readActiveBanTarget(connection, banId);
+    if (target == null) {
+      return false;
+    }
+    boolean ok = unban(connection, banId, actor);
+    if (ok) {
+      resetRiskForTarget(db, target);
+    }
+    return ok;
   }
 
   public static Map<String, Object> activeBan(
@@ -246,7 +561,7 @@ public final class FairPlayBanStore {
     }
     String normalizedIp = normalizeIp(ip);
     if (!normalizedIp.isEmpty()) {
-      String mappedIp = isIpv4Literal(normalizedIp) ? "::ffff:" + normalizedIp : normalizedIp;
+      String alternateIp = alternateIpCandidate(normalizedIp);
       var hit =
           rows(
               connection,
@@ -255,7 +570,7 @@ public final class FairPlayBanStore {
                   + "AND (LOWER(target_value)=? OR LOWER(target_value)=?) "
                   + "AND (expires_at=0 OR expires_at>?) ORDER BY id DESC LIMIT 1",
               normalizedIp,
-              mappedIp,
+              alternateIp,
               now);
       if (!hit.isEmpty()) {
         return hit.getFirst();
@@ -264,9 +579,36 @@ public final class FairPlayBanStore {
     return null;
   }
 
+  private static String alternateIpCandidate(String normalizedIp) {
+    if (isIpv4Literal(normalizedIp)) {
+      return "::ffff:" + normalizedIp;
+    }
+    InetAddress parsed = GmEnforcementGuards.parseIpLiteral(normalizedIp);
+    if (parsed != null && parsed.getAddress().length == 16) {
+      return parsed.getHostAddress().toLowerCase(Locale.ROOT);
+    }
+    return normalizedIp;
+  }
+
   static String normalizeIp(String raw) {
     if (raw == null) {
       return "";
+    }
+    InetAddress parsed = GmEnforcementGuards.parseIpLiteral(raw);
+    if (parsed != null) {
+      byte[] bytes = parsed.getAddress();
+      if (bytes.length == 4) {
+        return (bytes[0] & 0xFF)
+            + "."
+            + (bytes[1] & 0xFF)
+            + "."
+            + (bytes[2] & 0xFF)
+            + "."
+            + (bytes[3] & 0xFF);
+      }
+      if (bytes.length == 16) {
+        return formatIpv6Rfc5952(bytes);
+      }
     }
     String text = raw.trim();
     if (text.startsWith("[") && text.endsWith("]") && text.length() >= 2) {
@@ -279,14 +621,53 @@ public final class FairPlayBanStore {
     if (text.isEmpty()) {
       return "";
     }
-    String lower = text.toLowerCase(Locale.ROOT);
-    if (lower.startsWith("::ffff:")) {
-      String suffix = lower.substring(7);
-      if (isIpv4Literal(suffix)) {
-        return suffix;
+    return text.toLowerCase(Locale.ROOT);
+  }
+
+  private static String formatIpv6Rfc5952(byte[] bytes) {
+    int[] groups = new int[8];
+    for (int i = 0; i < 8; i++) {
+      groups[i] = ((bytes[i * 2] & 0xFF) << 8) | (bytes[i * 2 + 1] & 0xFF);
+    }
+    int bestStart = -1;
+    int bestLen = 0;
+    int curStart = -1;
+    int curLen = 0;
+    for (int i = 0; i < 8; i++) {
+      if (groups[i] == 0) {
+        if (curStart < 0) {
+          curStart = i;
+          curLen = 1;
+        } else {
+          curLen++;
+        }
+        if (curLen > bestLen) {
+          bestStart = curStart;
+          bestLen = curLen;
+        }
+      } else {
+        curStart = -1;
+        curLen = 0;
       }
     }
-    return lower;
+    if (bestLen < 2) {
+      bestStart = -1;
+      bestLen = 0;
+    }
+    StringBuilder out = new StringBuilder(39);
+    for (int i = 0; i < 8; ) {
+      if (i == bestStart) {
+        out.append("::");
+        i += bestLen;
+        continue;
+      }
+      if (out.length() > 0 && out.charAt(out.length() - 1) != ':') {
+        out.append(':');
+      }
+      out.append(Integer.toHexString(groups[i]));
+      i++;
+    }
+    return out.toString();
   }
 
   private static boolean isIpv4Literal(String text) {

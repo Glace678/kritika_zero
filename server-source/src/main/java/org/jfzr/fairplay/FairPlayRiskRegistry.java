@@ -90,6 +90,27 @@ public final class FairPlayRiskRegistry {
     }
   }
 
+  public static boolean reset(Database db, String account, long characterId) {
+    if (db == null) {
+      return false;
+    }
+    boolean hasAccount = account != null && !account.isBlank();
+    if (!hasAccount && characterId <= 0) {
+      return false;
+    }
+    String key = identityKey(account, characterId);
+    Bucket bucket;
+    synchronized (TABLE) {
+      bucket = TABLE.get(db);
+    }
+    if (bucket == null) {
+      return false;
+    }
+    synchronized (bucket) {
+      return bucket.entries.remove(key) != null;
+    }
+  }
+
   public static int size(Database db) {
     Objects.requireNonNull(db, "db");
     Bucket bucket;
