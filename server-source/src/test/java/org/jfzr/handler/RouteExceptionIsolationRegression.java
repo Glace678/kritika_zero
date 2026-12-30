@@ -68,10 +68,12 @@ public final class RouteExceptionIsolationRegression {
       verifyRouteRuntimeIsolation(handler, actor);
       verifyErrorPropagates(handler, actor);
       verifyPreCharacterUnregisteredAndDisabledProtocolGating(ctx, handler, actor);
+      verifyNonOwnerUnregisteredAndIsolatedBlocked(ctx, handler, actor);
+      verifySlashAndGmCommandStateMachineGuards(ctx, handler, actor);
       verifyLoadingGateDefaultDeny(ctx, handler, actor);
       verifyEconomyTransientFailureReplies(ctx, handler, actor);
     }
-    System.out.println("ROUTE_EXCEPTION_ISOLATION PASS scenarios=A,B,C,D");
+    System.out.println("ROUTE_EXCEPTION_ISOLATION PASS scenarios=A,B,C,D,E");
   }
 
   private static Path prepareMinimalResources(Path work) throws Exception {
@@ -206,9 +208,11 @@ public final class RouteExceptionIsolationRegression {
 
   private static void verifyPreCharacterUnregisteredOpcode(GameContext ctx, GameHandler handler) {
     EmbeddedChannel preCharChannel = new EmbeddedChannel();
+    Session preCharSession = new Session("route-iso-prechar", preCharChannel, Stage.GAME);
     try {
-      Session preCharSession = new Session("route-iso-prechar", preCharChannel, Stage.GAME);
       preCharSession.account("route_iso_fixture");
+      ctx.sessions().add(preCharSession);
+      ctx.sessions().claimAccountOwnership(preCharSession);
       long hitsBefore = handler.unregisteredOpcodeHits();
       ctx.unhandledOpcodes().clear();
 
@@ -219,8 +223,123 @@ public final class RouteExceptionIsolationRegression {
       require(
           handler.unregisteredOpcodeHits() == hitsBefore + 1,
           "pre-character unregistered opcode must increment unregisteredOpcodeHits");
+      require(
+          preCharChannel.isOpen() && !preCharSession.isRevoked(),
+          "active owner pre-character session must remain open on unregistered opcode");
     } finally {
+      ctx.sessions().remove(preCharSession);
       preCharChannel.finishAndReleaseAll();
+    }
+  }
+
+  private static void verifyNonOwnerUnregisteredAndIsolatedBlocked(
+      GameContext ctx, GameHandler handler, CharacterDao.Character actor) {
+    int[] blockedOpcodes = new int[] {0xBEEF, 0x0019};
+    EmbeddedChannel ownerChannel = new EmbeddedChannel();
+    Session owner = createSession(ctx, ownerChannel, actor);
+    try {
+      for (int op : blockedOpcodes) {
+        EmbeddedChannel staleChannel = new EmbeddedChannel();
+        Session stale = new Session("route-iso-stale-" + op, staleChannel, Stage.GAME);
+        try {
+          stale.account("route_iso_fixture");
+          stale.selectCharacter(actor);
+          ctx.sessions().add(stale);
+          ctx.unhandledOpcodes().clear();
+          long unregBefore = handler.unregisteredOpcodeHits();
+          long isoBefore = handler.isolatedOpcodeHits();
+
+          handler.onPacket(stale, new Packet(op, new byte[0]));
+
+          require(stale.isRevoked(), "non-owner must be revoked for op 0x" + Integer.toHexString(op));
+          require(!staleChannel.isOpen(), "non-owner channel must close for op 0x" + Integer.toHexString(op));
+          require(ctx.unhandledOpcodes().isEmpty(), "non-owner must not pollute unhandledOpcodes");
+          require(handler.unregisteredOpcodeHits() == unregBefore, "non-owner must not bump unregistered hits");
+          require(handler.isolatedOpcodeHits() == isoBefore, "non-owner must not bump isolated hits");
+          require(drain(staleChannel).isEmpty(), "non-owner must receive zero outbound frames");
+        } finally {
+          ctx.sessions().remove(stale);
+          staleChannel.finishAndReleaseAll();
+        }
+      }
+      require(ownerChannel.isOpen() && !owner.isRevoked(), "active owner must remain unaffected");
+    } finally {
+      ctx.sessions().remove(owner);
+      ownerChannel.finishAndReleaseAll();
+    }
+  }
+
+  private record CommandGuardCase(
+      String name,
+      boolean claimOwner,
+      boolean revokeBefore,
+      boolean selectChar,
+      boolean openGate,
+      boolean expectDisconnect,
+      boolean expectAllow) {}
+
+  private static void verifySlashAndGmCommandStateMachineGuards(
+      GameContext ctx, GameHandler handler, CharacterDao.Character actor) {
+    List<CommandGuardCase> cases = List.of(
+        new CommandGuardCase("revoked", true, true, true, false, true, false),
+        new CommandGuardCase("non-owner", false, false, true, false, true, false),
+        new CommandGuardCase("pre-character", true, false, false, false, false, false),
+        new CommandGuardCase("loading-gate-open", true, false, true, true, false, false),
+        new CommandGuardCase("valid-active-owner", true, false, true, false, false, true));
+    for (CommandGuardCase tc : cases) {
+      String[] commands = tc.expectAllow() ? new String[] {"/s guard_ok"} : new String[] {"/s guard_deny", "/gm status"};
+      for (String cmd : commands) {
+        runCommandGuardCase(ctx, handler, actor, tc, cmd);
+      }
+    }
+  }
+
+  private static void runCommandGuardCase(
+      GameContext ctx,
+      GameHandler handler,
+      CharacterDao.Character actor,
+      CommandGuardCase tc,
+      String command) {
+    EmbeddedChannel ownerCh = new EmbeddedChannel();
+    Session owner = createSession(ctx, ownerCh, actor);
+    EmbeddedChannel testCh = new EmbeddedChannel();
+    Session target = new Session("cmd-guard-" + tc.name(), testCh, Stage.GAME);
+    try {
+      target.account("route_iso_fixture");
+      if (tc.selectChar()) {
+        target.selectCharacter(actor);
+      }
+      target.playerSerial(101);
+      target.currentStage("RouteIsoTown");
+      target.villageEntry(true);
+      ctx.sessions().add(target);
+      if (tc.claimOwner()) {
+        ctx.sessions().claimAccountOwnership(target);
+      }
+      if (tc.openGate()) {
+        require(target.gate().open("cmd_guard_test"), "loading gate must open for " + tc.name());
+      }
+      if (tc.revokeBefore()) {
+        target.revoke();
+      }
+      handler.handleSlashOrGmCommand(target, command);
+      List<Packet> replies = drain(testCh);
+      if (tc.expectAllow()) {
+        require(!replies.isEmpty(), tc.name() + " must execute slash command " + command);
+        require(testCh.isOpen() && !target.isRevoked(), tc.name() + " must stay open");
+      } else {
+        require(replies.isEmpty(), tc.name() + " must block command " + command);
+        if (tc.expectDisconnect()) {
+          require(target.isRevoked() && !testCh.isOpen(), tc.name() + " must revoke and close for " + command);
+        } else {
+          require(!target.isRevoked() && testCh.isOpen(), tc.name() + " must reject without disconnect");
+        }
+      }
+    } finally {
+      ctx.sessions().remove(target);
+      ctx.sessions().remove(owner);
+      testCh.finishAndReleaseAll();
+      ownerCh.finishAndReleaseAll();
     }
   }
 
