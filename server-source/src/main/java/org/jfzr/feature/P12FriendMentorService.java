@@ -11,6 +11,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.time.Clock;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
@@ -111,6 +112,13 @@ public final class P12FriendMentorService {
   public static final int MAX_ACTIVE_APPRENTICES_PER_MENTOR = 3;
   public static final int MAX_ACTIVE_MENTORS_PER_APPRENTICE = 1;
   public static final int MAX_PENDING_MENTOR_APPLICATIONS = 10;
+  public static final long UNBIND_COOLDOWN_SECONDS = 86_400L;
+
+  static volatile Clock clock = Clock.systemUTC();
+
+  private record ActiveCharacter(long accountId, int level) {}
+
+  private record BreakTarget(long mentorId, long apprenticeId, String status) {}
 
   public static final int BREAK_REQUEST_NEGOTIATE = 1;
   public static final int BREAK_REQUEST_FORCE = 2;
@@ -140,6 +148,10 @@ public final class P12FriendMentorService {
   }
 
   private P12FriendMentorService() {}
+
+  static long nowEpochSecond() {
+    return clock.instant().getEpochSecond();
+  }
 
   public static void ensureMentorSchema(Connection conn) throws SQLException {
     try (Statement st = conn.createStatement()) {
@@ -209,6 +221,13 @@ public final class P12FriendMentorService {
             penalty_expire_at INTEGER NOT NULL DEFAULT 0,
             reason TEXT NOT NULL DEFAULT '',
             updated_at INTEGER NOT NULL
+          )
+          """);
+      st.execute(
+          """
+          CREATE TABLE IF NOT EXISTS p12_mentor_cooldown (
+            character_id INTEGER PRIMARY KEY,
+            cooldown_until INTEGER NOT NULL
           )
           """);
     }
@@ -365,7 +384,7 @@ public final class P12FriendMentorService {
         validateText(body.text(), MAX_MENTOR_MESSAGE_LENGTH, false, "invalid_mentor_message");
     body.done();
 
-    long now = Instant.now().getEpochSecond();
+    long now = nowEpochSecond();
     long registId = registerMentor(stateDao, oid, actorName, timeType, title, message);
     CharacterMentorProfile profile =
         stateDao.runAtomic(false, conn -> MentorReadModel.queryCharacterProfile(conn, oid));
@@ -452,7 +471,7 @@ public final class P12FriendMentorService {
             true,
             conn -> {
               ensureMentorSchema(conn);
-              long now = Instant.now().getEpochSecond();
+              long now = nowEpochSecond();
               long deletedRegist = 0L;
               long deletedApply = 0L;
               if (oidRegist > 0) {
@@ -500,7 +519,7 @@ public final class P12FriendMentorService {
             true,
             conn -> {
               ensureMentorSchema(conn);
-              long now = Instant.now().getEpochSecond();
+              long now = nowEpochSecond();
               ActiveBreakTarget target = findActiveBreakTarget(conn, oid, targetId);
               SocialBody.require(target != null, "active_binding_not_found");
               if (requestType == BREAK_REQUEST_NEGOTIATE) {
@@ -542,6 +561,9 @@ public final class P12FriendMentorService {
                   penaltyExpireAt,
                   "FORCE_BREAK",
                   now);
+              long cooldownUntil = now + UNBIND_COOLDOWN_SECONDS;
+              recordUnbindCooldown(conn, target.mentorId(), cooldownUntil);
+              recordUnbindCooldown(conn, target.apprenticeId(), cooldownUntil);
               return toAppleMicros(penaltyExpireAt);
             });
     overrides.put("RequestType", requestType);
@@ -560,7 +582,7 @@ public final class P12FriendMentorService {
             true,
             conn -> {
               ensureMentorSchema(conn);
-              long now = Instant.now().getEpochSecond();
+              long now = nowEpochSecond();
               ActiveBreakTarget target = findActiveBindingById(conn, oid, bindingId);
               SocialBody.require(target != null, "active_binding_not_found");
               SocialBody.require(
@@ -646,7 +668,8 @@ public final class P12FriendMentorService {
 
   private record DeleteOutcome(long oidRegist, long oidApply) {}
 
-  private record ActiveBreakTarget(long bindingId, long breakRequesterId, long breakExpiresAt) {}
+  private record ActiveBreakTarget(
+      long bindingId, long mentorId, long apprenticeId, long breakRequesterId, long breakExpiresAt) {}
 
   private static long readNonNegativeLong(SocialBody body, String reason) {
     long lo = Integer.toUnsignedLong(body.number());
@@ -688,7 +711,7 @@ public final class P12FriendMentorService {
       return byBindingId;
     }
     String sql =
-        "SELECT id, break_requester_id, break_expires_at FROM p12_mentor_binding "
+        "SELECT id, mentor_id, apprentice_id, break_requester_id, break_expires_at FROM p12_mentor_binding "
             + "WHERE status='ACTIVE' AND ((mentor_id=? AND apprentice_id=?) OR (apprentice_id=? AND mentor_id=?)) "
             + "ORDER BY id DESC LIMIT 1";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
@@ -698,7 +721,8 @@ public final class P12FriendMentorService {
       ps.setLong(4, targetId);
       try (ResultSet rs = ps.executeQuery()) {
         return rs.next()
-            ? new ActiveBreakTarget(rs.getLong(1), rs.getLong(2), rs.getLong(3))
+            ? new ActiveBreakTarget(
+                rs.getLong(1), rs.getLong(2), rs.getLong(3), rs.getLong(4), rs.getLong(5))
             : null;
       }
     }
@@ -707,7 +731,7 @@ public final class P12FriendMentorService {
   private static ActiveBreakTarget findActiveBindingById(
       Connection conn, long actorId, long bindingId) throws SQLException {
     String sql =
-        "SELECT id, break_requester_id, break_expires_at FROM p12_mentor_binding "
+        "SELECT id, mentor_id, apprentice_id, break_requester_id, break_expires_at FROM p12_mentor_binding "
             + "WHERE id=? AND status='ACTIVE' AND (mentor_id=? OR apprentice_id=?)";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, bindingId);
@@ -715,7 +739,8 @@ public final class P12FriendMentorService {
       ps.setLong(3, actorId);
       try (ResultSet rs = ps.executeQuery()) {
         return rs.next()
-            ? new ActiveBreakTarget(rs.getLong(1), rs.getLong(2), rs.getLong(3))
+            ? new ActiveBreakTarget(
+                rs.getLong(1), rs.getLong(2), rs.getLong(3), rs.getLong(4), rs.getLong(5))
             : null;
       }
     }
@@ -727,8 +752,11 @@ public final class P12FriendMentorService {
         true,
         conn -> {
           ensureMentorSchema(conn);
-          long now = Instant.now().getEpochSecond();
+          long now = nowEpochSecond();
           requireNotInPenalty(conn, mentorId, now);
+          CommunityIdentity.requireDirectory(conn);
+          ActiveCharacter mentor = activeCharacter(conn, mentorId);
+          SocialBody.require(mentor.level() >= MentorGraduation.GRADUATION_LEVEL, "mentor_level_too_low");
           exec(conn, "UPDATE p12_mentor_registration SET active=0 WHERE character_id=?", mentorId);
           exec(
               conn,
@@ -764,20 +792,19 @@ public final class P12FriendMentorService {
         true,
         conn -> {
           ensureMentorSchema(conn);
-          long now = Instant.now().getEpochSecond();
-          requireNotInPenalty(conn, apprenticeId, now);
-          requireNotInPenalty(conn, mentorId, now);
+          long now = nowEpochSecond();
           CommunityIdentity.requireDirectory(conn);
-          long mentorAccountId = activeCharacterAccount(conn, mentorId);
-          long apprenticeAccountId = activeCharacterAccount(conn, apprenticeId);
-          SocialBody.require(mentorAccountId != apprenticeAccountId, "same_account_mentor_apply");
+          ActiveCharacter mentor = activeCharacter(conn, mentorId);
+          ActiveCharacter apprentice = activeCharacter(conn, apprenticeId);
+          SocialBody.require(mentor.accountId() != apprentice.accountId(), "same_account_mentor_apply");
+          requireMentorAndApprenticeLevels(mentor.level(), apprentice.level());
           requireActiveMentorRegistration(conn, registId, mentorId);
           long effectiveRegistId =
               registId > 0 ? registId : MentorReadModel.queryActiveRegistrationId(conn, mentorId);
-
-          requireNotBlockedByMentor(conn, mentorAccountId, apprenticeAccountId);
-
+          requireNotBlockedByMentor(conn, mentor.accountId(), apprentice.accountId());
           validateMentorApplication(conn, mentorId, apprenticeId);
+          requireNotInPenalty(conn, apprenticeId, now);
+          requireNotInPenalty(conn, mentorId, now);
           exec(
               conn,
               "INSERT INTO p12_mentor_binding(regist_id,mentor_id,apprentice_id,status,milestone_points,"
@@ -795,18 +822,71 @@ public final class P12FriendMentorService {
         });
   }
 
-  private static long activeCharacterAccount(Connection conn, long characterId) throws SQLException {
-    String sql = "SELECT ch.account_id FROM game_character ch JOIN account a ON a.id=ch.account_id "
+  private static ActiveCharacter activeCharacter(Connection conn, long characterId)
+      throws SQLException {
+    String sql = "SELECT ch.account_id, ch.level FROM game_character ch JOIN account a ON a.id=ch.account_id "
         + "WHERE ch.id=? AND ch.delete_at IS NULL AND a.banned=0";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, characterId);
       try (ResultSet rs = ps.executeQuery()) {
         SocialBody.require(rs.next(), "mentor_character_unavailable");
         long accountId = rs.getLong(1);
+        int level = rs.getInt(2);
         SocialBody.require(accountId > 0, "mentor_character_unavailable");
-        return accountId;
+        return new ActiveCharacter(accountId, level);
       }
     }
+  }
+
+  private static void requireMentorAndApprenticeLevels(int mentorLevel, int apprenticeLevel) {
+    SocialBody.require(mentorLevel >= MentorGraduation.GRADUATION_LEVEL, "mentor_level_too_low");
+    SocialBody.require(apprenticeLevel < MentorGraduation.GRADUATION_LEVEL, "apprentice_level_too_high");
+  }
+
+  private static void requireApprenticeNotGraduated(Connection conn, long apprenticeId)
+      throws SQLException {
+    long graduatedBinding =
+        scalar(
+            conn,
+            "SELECT COUNT(*) FROM p12_mentor_binding WHERE apprentice_id=? AND status='GRADUATED'",
+            apprenticeId);
+    if (graduatedBinding > 0) {
+      throw new BusinessRejectionException("apprentice_already_graduated");
+    }
+    MentorGraduation.ensureClaimSchema(conn);
+    long graduatedClaim =
+        scalar(
+            conn,
+            "SELECT COUNT(*) FROM p12_mentor_reward_claim WHERE apprentice_id=? AND UPPER(milestone_id)=?",
+            apprenticeId,
+            MentorGraduation.GRADUATION_MILESTONE_ID);
+    if (graduatedClaim > 0) {
+      throw new BusinessRejectionException("apprentice_already_graduated");
+    }
+  }
+
+  private static void requireNotOnUnbindCooldown(
+      Connection conn, long mentorId, long apprenticeId, long now) throws SQLException {
+    long activeCooldowns =
+        scalar(
+            conn,
+            "SELECT COUNT(*) FROM p12_mentor_cooldown WHERE character_id IN (?,?) AND cooldown_until>?",
+            mentorId,
+            apprenticeId,
+            now);
+    if (activeCooldowns > 0) {
+      throw new BusinessRejectionException("mentor_unbind_cooldown_active");
+    }
+  }
+
+  private static void recordUnbindCooldown(Connection conn, long characterId, long cooldownUntil)
+      throws SQLException {
+    exec(
+        conn,
+        "INSERT INTO p12_mentor_cooldown(character_id,cooldown_until) VALUES(?,?) "
+            + "ON CONFLICT(character_id) DO UPDATE SET cooldown_until=MAX(cooldown_until,excluded.cooldown_until)",
+        characterId,
+        cooldownUntil);
   }
 
   private static void requireActiveMentorRegistration(
@@ -833,22 +913,27 @@ public final class P12FriendMentorService {
             true,
             conn -> {
               ensureMentorSchema(conn);
-              long now = Instant.now().getEpochSecond();
+              long now = nowEpochSecond();
               long apprenticeId = 0L;
               if (accept) {
                 apprenticeId = findPendingApprenticeId(conn, applyId, mentorId);
                 if (apprenticeId <= 0 || !hasActiveMentorRoom(conn, mentorId, apprenticeId)) {
                   return -1L;
                 }
-                if (MentorReadModel.queryPenaltyExpireAt(conn, mentorId) > now
-                    || MentorReadModel.queryPenaltyExpireAt(conn, apprenticeId) > now) {
+                CommunityIdentity.requireDirectory(conn);
+                ActiveCharacter mentor = activeCharacter(conn, mentorId);
+                ActiveCharacter apprentice = activeCharacter(conn, apprenticeId);
+                SocialBody.require(
+                    mentor.accountId() != apprentice.accountId(), "same_account_mentor_apply");
+                requireMentorAndApprenticeLevels(mentor.level(), apprentice.level());
+                if (FriendLedger.isBlockedBetweenAccounts(
+                    conn, mentor.accountId(), apprentice.accountId())) {
                   return -1L;
                 }
-                CommunityIdentity.requireDirectory(conn);
-                long mentorAccountId = activeCharacterAccount(conn, mentorId);
-                long apprenticeAccountId = activeCharacterAccount(conn, apprenticeId);
-                if (FriendLedger.isBlockedBetweenAccounts(
-                    conn, mentorAccountId, apprenticeAccountId)) {
+                requireApprenticeNotGraduated(conn, apprenticeId);
+                requireNotOnUnbindCooldown(conn, mentorId, apprenticeId, now);
+                if (MentorReadModel.queryPenaltyExpireAt(conn, mentorId) > now
+                    || MentorReadModel.queryPenaltyExpireAt(conn, apprenticeId) > now) {
                   return -1L;
                 }
               }
@@ -875,9 +960,14 @@ public final class P12FriendMentorService {
 
   private static void validateMentorApplication(Connection conn, long mentorId, long apprenticeId)
       throws SQLException {
-    if (loadActiveAccountId(conn, mentorId) == loadActiveAccountId(conn, apprenticeId)) {
+    ActiveCharacter mentor = activeCharacter(conn, mentorId);
+    ActiveCharacter apprentice = activeCharacter(conn, apprenticeId);
+    if (mentor.accountId() == apprentice.accountId()) {
       throw new BusinessRejectionException("same_account_mentor_forbidden");
     }
+    requireMentorAndApprenticeLevels(mentor.level(), apprentice.level());
+    requireApprenticeNotGraduated(conn, apprenticeId);
+    requireNotOnUnbindCooldown(conn, mentorId, apprenticeId, nowEpochSecond());
     long existingPair =
         scalar(
             conn,
@@ -896,19 +986,6 @@ public final class P12FriendMentorService {
     }
     if (!hasActiveMentorRoom(conn, mentorId, apprenticeId)) {
       throw new BusinessRejectionException("mentor_active_limit_reached");
-    }
-  }
-
-  private static long loadActiveAccountId(Connection conn, long characterId) throws SQLException {
-    String sql = "SELECT account_id FROM game_character WHERE id=? AND delete_at IS NULL";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setLong(1, characterId);
-      try (ResultSet rs = ps.executeQuery()) {
-        if (!rs.next()) {
-          throw new BusinessRejectionException("mentor_character_not_found");
-        }
-        return rs.getLong(1);
-      }
     }
   }
 
@@ -934,24 +1011,96 @@ public final class P12FriendMentorService {
         && apprenticeActive < MAX_ACTIVE_MENTORS_PER_APPRENTICE;
   }
 
-  public static void breakOrDeleteMentor(P12WaveStateDao stateDao, long actorId, boolean deleteRegist) {
+  public static void deleteMentorRegistration(P12WaveStateDao stateDao, long mentorId) {
+    SocialBody.require(mentorId > 0, "invalid_mentor_actor");
     stateDao.runAtomic(
         true,
         conn -> {
           ensureMentorSchema(conn);
-          if (deleteRegist) {
-            exec(conn, "UPDATE p12_mentor_registration SET active=0,updated_at=? WHERE character_id=?",
-                Instant.now().getEpochSecond(), actorId);
-          }
           exec(
               conn,
-              "UPDATE p12_mentor_binding SET status='BROKEN',updated_at=? "
-                  + "WHERE (mentor_id=? OR apprentice_id=?) AND status IN ('PENDING','ACTIVE')",
-              Instant.now().getEpochSecond(),
-              actorId,
-              actorId);
+              "UPDATE p12_mentor_registration SET active=0,updated_at=? WHERE character_id=?",
+              nowEpochSecond(),
+              mentorId);
           return null;
         });
+  }
+
+  public static void breakMentorBinding(P12WaveStateDao stateDao, long actorId, long bindingId) {
+    SocialBody.require(actorId > 0 && bindingId > 0, "invalid_mentor_break_target");
+    stateDao.runAtomic(
+        true,
+        conn -> {
+          ensureMentorSchema(conn);
+          BreakTarget target = findBreakTarget(conn, actorId, bindingId);
+          long now = nowEpochSecond();
+          int updated =
+              exec(
+                  conn,
+                  "UPDATE p12_mentor_binding SET status='BROKEN',updated_at=? "
+                      + "WHERE id=? AND (mentor_id=? OR apprentice_id=?) AND status IN ('PENDING','ACTIVE')",
+                  now,
+                  bindingId,
+                  actorId,
+                  actorId);
+          SocialBody.require(updated == 1, "mentor_binding_not_found");
+          if ("ACTIVE".equals(target.status())) {
+            long cooldownUntil = now + UNBIND_COOLDOWN_SECONDS;
+            recordUnbindCooldown(conn, target.mentorId(), cooldownUntil);
+            recordUnbindCooldown(conn, target.apprenticeId(), cooldownUntil);
+          }
+          return null;
+        });
+  }
+
+  private static BreakTarget findBreakTarget(Connection conn, long actorId, long bindingId)
+      throws SQLException {
+    String sql =
+        "SELECT mentor_id, apprentice_id, status FROM p12_mentor_binding "
+            + "WHERE id=? AND (mentor_id=? OR apprentice_id=?) AND status IN ('PENDING','ACTIVE')";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, bindingId);
+      ps.setLong(2, actorId);
+      ps.setLong(3, actorId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          throw new BusinessRejectionException("mentor_binding_not_found");
+        }
+        return new BreakTarget(rs.getLong(1), rs.getLong(2), rs.getString(3));
+      }
+    }
+  }
+
+  public static void breakOrDeleteMentor(P12WaveStateDao stateDao, long actorId, boolean deleteRegist) {
+    if (deleteRegist) {
+      deleteMentorRegistration(stateDao, actorId);
+      return;
+    }
+    SocialBody.require(actorId > 0, "invalid_mentor_break_target");
+    long singleBindingId =
+        stateDao.runAtomic(
+            false,
+            conn -> {
+              ensureMentorSchema(conn);
+              String sql =
+                  "SELECT id FROM p12_mentor_binding "
+                      + "WHERE (mentor_id=? OR apprentice_id=?) AND status IN ('PENDING','ACTIVE') LIMIT 2";
+              try (PreparedStatement ps = conn.prepareStatement(sql)) {
+                ps.setLong(1, actorId);
+                ps.setLong(2, actorId);
+                try (ResultSet rs = ps.executeQuery()) {
+                  if (!rs.next()) {
+                    throw new BusinessRejectionException("mentor_binding_not_found");
+                  }
+                  long id = rs.getLong(1);
+                  if (rs.next()) {
+                    throw new BusinessRejectionException("ambiguous_mentor_break_target");
+                  }
+                  return id;
+                }
+              }
+            });
+    breakMentorBinding(stateDao, actorId, singleBindingId);
   }
 
   public static MentorBinding recordMilestone(
@@ -969,7 +1118,7 @@ public final class P12FriendMentorService {
                   "UPDATE p12_mentor_binding SET milestone_points=milestone_points+?,updated_at=? "
                       + "WHERE id=? AND status='ACTIVE'",
                   pointsDelta,
-                  Instant.now().getEpochSecond(),
+                  nowEpochSecond(),
                   bindingId);
           if (updated != 1) {
             throw new BusinessRejectionException("binding_not_active");
@@ -1169,7 +1318,7 @@ public final class P12FriendMentorService {
               parentId,
               title == null ? "" : title,
               content == null ? "" : content,
-              Instant.now().getEpochSecond());
+              nowEpochSecond());
           return scalar(conn, "SELECT last_insert_rowid()");
         });
   }

@@ -91,8 +91,8 @@ public final class P12AllWavesRegression {
           + "(998878,'SoulMate'),(998879,'AetherAlly'),(998880,'Spammer'),(998881,'BlockLogin'),(998882,'HostLogin')");
       statement.execute("INSERT INTO game_character VALUES (7001,42014002,'AetherTester',39,NULL),"
           + "(7002,998877,'BestPal',33,NULL),(7003,998878,'SoulMate',34,NULL),"
-          + "(7004,998879,'AetherAlly',35,NULL),(7005,998880,'Spammer',36,NULL),"
-          + "(7006,998881,'BlockChar',37,NULL),(7007,998882,'HostChar',38,NULL)");
+          + "(7004,998879,'AetherAlly',65,NULL),(7005,998880,'Spammer',36,NULL),"
+          + "(7006,998881,'BlockChar',37,NULL),(7007,998882,'HostChar',65,NULL)");
     }
   }
 
@@ -491,7 +491,7 @@ public final class P12AllWavesRegression {
     try (Connection conn = database.open(); Statement st = conn.createStatement()) {
       st.execute("INSERT OR IGNORE INTO account(id,login,banned) VALUES (1,'MentorOneAcc',0),(998891,'BannedAcc',1)");
       st.execute("INSERT OR IGNORE INTO game_character VALUES "
-          + "(1,1,'MentorOne',70,NULL),(7016,42014002,'AetherAlt',30,NULL),"
+          + "(1,1,'MentorOne',70,NULL),(7016,42014002,'AetherAlt',65,NULL),"
           + "(7017,998879,'DeletedChar',35,'2026-01-01'),(7018,998891,'BannedChar',35,NULL)");
     }
     Session mentorOne = makeSession(1, 42000, "MentorOneAcc");
@@ -541,11 +541,17 @@ public final class P12AllWavesRegression {
       netAlly.characterId(7004);
       netAlly.playerSerial(42004);
       netAlly.account("AetherAlly");
-      Map<String, Object> bareDenied = dispatchAndDecode(database, netAlly, P12FriendMentorService.OP_REGIST_MENTOR, new byte[0]);
+      byte[] validRegistBody =
+          new PacketWriter()
+              .u16(0)
+              .bytes(RoleListBuilder.wstr("M"))
+              .bytes(RoleListBuilder.wstr("Hi"))
+              .toByteArray();
+      Map<String, Object> bareDenied = dispatchAndDecode(database, netAlly, P12FriendMentorService.OP_REGIST_MENTOR, validRegistBody);
       check(((Number) bareDenied.get("Result")).intValue() != 0, "bare mentor packet rejected on real channel");
       check(queryCount(database, "SELECT COUNT(*) FROM p12_mentor_registration WHERE character_id=7004 AND active=1") == 0,
           "bare packet did not persist registration");
-      byte[] wrapped = wrapNativeEnvelope(P12FriendMentorService.OP_REGIST_MENTOR, new byte[0], 1);
+      byte[] wrapped = wrapNativeEnvelope(P12FriendMentorService.OP_REGIST_MENTOR, validRegistBody, 1);
       Map<String, Object> envOk = dispatchAndDecode(database, netAlly, P12FriendMentorService.OP_REGIST_MENTOR, wrapped);
       check(((Number) envOk.get("Result")).intValue() == 0, "enveloped mentor packet accepted on real channel");
       allyRegistId = ((Number) envOk.get("OidRegist")).longValue();
@@ -554,7 +560,13 @@ public final class P12AllWavesRegression {
     }
 
     // 3. Invalid OP_APPLY_MENTOR payloads rejected without clamping to 1L or fallback registerMentor
-    Map<String, Object> altReg = dispatchAndDecode(database, aetherAlt, P12FriendMentorService.OP_REGIST_MENTOR, new byte[0]);
+    byte[] altRegistBody =
+        new PacketWriter()
+            .u16(0)
+            .bytes(RoleListBuilder.wstr("Alt"))
+            .bytes(RoleListBuilder.wstr("Hi"))
+            .toByteArray();
+    Map<String, Object> altReg = dispatchAndDecode(database, aetherAlt, P12FriendMentorService.OP_REGIST_MENTOR, altRegistBody);
     check(((Number) altReg.get("Result")).intValue() == 0, "alt mentor regist ok");
     long altRegistId = ((Number) altReg.get("OidRegist")).longValue();
     long regCountBefore = queryCount(database, "SELECT COUNT(*) FROM p12_mentor_registration");
@@ -582,12 +594,12 @@ public final class P12AllWavesRegression {
         "invalid OP_APPLY_MENTOR did not insert binding");
 
     // 4. Unauthorized / invalid OP_REPLY_MENTOR rejected
-    byte[] replyChar1 = new PacketWriter().u64(char1ApplyId).toByteArray();
+    byte[] replyChar1 = new PacketWriter().u64(char1ApplyId).u8(1).toByteArray();
     check(((Number) dispatchAndDecode(database, actor, P12FriendMentorService.OP_REPLY_MENTOR, replyChar1).get("Result")).intValue() != 0,
         "third-party OP_REPLY_MENTOR rejected");
     check(((Number) dispatchAndDecode(database, mentorOne, P12FriendMentorService.OP_REPLY_MENTOR, new byte[4]).get("Result")).intValue() != 0,
         "short OP_REPLY_MENTOR rejected");
-    check(((Number) dispatchAndDecode(database, mentorOne, P12FriendMentorService.OP_REPLY_MENTOR, new PacketWriter().u64(999999L).toByteArray()).get("Result")).intValue() != 0,
+    check(((Number) dispatchAndDecode(database, mentorOne, P12FriendMentorService.OP_REPLY_MENTOR, new PacketWriter().u64(999999L).u8(1).toByteArray()).get("Result")).intValue() != 0,
         "missing applyId OP_REPLY_MENTOR rejected");
     check(queryCount(database, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=" + char1ApplyId + " AND status='PENDING'") == 1,
         "binding remains PENDING after unauthorized reply");
@@ -602,15 +614,21 @@ public final class P12AllWavesRegression {
     check(((Number) allyApp.get("Result")).intValue() == 0, "valid cross-account OP_APPLY_MENTOR ok");
     long allyApplyId = ((Number) allyApp.get("OidApply")).longValue();
     check(((Number) dispatchAndDecode(database, aetherAlly, P12FriendMentorService.OP_REPLY_MENTOR,
-        new PacketWriter().u64(allyApplyId).toByteArray()).get("Result")).intValue() == 0,
+        new PacketWriter().u64(allyApplyId).u8(1).toByteArray()).get("Result")).intValue() == 0,
         "mentor reply accept ok");
-    check(((Number) dispatchAndDecode(database, actor, P12FriendMentorService.OP_MENTOR_APPLY_LIST, new byte[0]).get("Result")).intValue() == 0,
+    List<Packet> applyListFrames = new ArrayList<>();
+    check(P12WaveRouter.dispatch(database, actor, new Packet(P12FriendMentorService.OP_MENTOR_APPLY_LIST, new byte[0]), applyListFrames::add)
+        && applyListFrames.size() == 1 && new PacketReader(applyListFrames.getFirst().body()).u32() == 0L,
         "OP_MENTOR_APPLY_LIST ok");
-    check(((Number) dispatchAndDecode(database, actor, P12FriendMentorService.OP_BREAK_MENTOR, new byte[0]).get("Result")).intValue() == 0,
-        "OP_BREAK_MENTOR ok");
+    check(((Number) dispatchAndDecode(database, actor, P12FriendMentorService.OP_BREAK_MENTOR, new byte[0]).get("Result")).intValue() != 0,
+        "OP_BREAK_MENTOR with empty body rejected");
+    check(((Number) dispatchAndDecode(database, actor, P12FriendMentorService.OP_BREAK_MENTOR,
+        new PacketWriter().u32(P12FriendMentorService.BREAK_REQUEST_FORCE).u64(allyApplyId).toByteArray()).get("Result")).intValue() == 0,
+        "OP_BREAK_MENTOR with targeted bindingId ok");
     check(queryCount(database, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=" + allyApplyId + " AND status='BROKEN'") == 1,
         "binding transitioned to BROKEN");
-    check(((Number) dispatchAndDecode(database, aetherAlly, P12FriendMentorService.OP_DELETE_MENTOR, new byte[0]).get("Result")).intValue() == 0,
+    check(((Number) dispatchAndDecode(database, aetherAlly, P12FriendMentorService.OP_DELETE_MENTOR,
+        new PacketWriter().u64(allyRegistId).u64(0L).toByteArray()).get("Result")).intValue() == 0,
         "OP_DELETE_MENTOR ok");
     check(queryCount(database, "SELECT COUNT(*) FROM p12_mentor_registration WHERE id=" + allyRegistId + " AND active=0") == 1,
         "registration deactivated after OP_DELETE_MENTOR");
@@ -817,13 +835,14 @@ public final class P12AllWavesRegression {
           + "level INTEGER NOT NULL DEFAULT 1, gold INTEGER NOT NULL DEFAULT 5000, delete_at TEXT)");
       st.execute("INSERT INTO account(id,login) VALUES(420001,'QuotaActor'),(420002,'SameAcctPeer')");
       st.execute("INSERT INTO game_character(id,account_id,name,level,gold,delete_at) VALUES"
-          + "(7001,420001,'QuotaActor',50,5000,NULL),(7002,420001,'QuotaAlt',50,5000,NULL)");
+          + "(7001,420001,'QuotaActor',65,5000,NULL),(7002,420001,'QuotaAlt',50,5000,NULL)");
       for (int i = 1; i <= 105; i++) {
         long accId = 500000L + i;
         int charId = 8000 + i;
+        int level = (i >= 11 && i <= 21) || i == 30 || i == 31 || i == 40 ? 65 : 30;
         st.execute("INSERT INTO account(id,login) VALUES(" + accId + ",'Peer" + i + "')");
         st.execute("INSERT INTO game_character(id,account_id,name,level,gold,delete_at) VALUES("
-            + charId + "," + accId + ",'Peer" + i + "',30,5000,NULL)");
+            + charId + "," + accId + ",'Peer" + i + "'," + level + ",5000,NULL)");
       }
       for (int i = 1; i <= 105; i++) {
         long accId = 600000L + i;
@@ -900,18 +919,20 @@ public final class P12AllWavesRegression {
   private static void verifyMentorQuotasAndDedup(Database db) throws Exception {
     P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
     long r7001 = P12FriendMentorService.registerMentor(dao, 7001L, "QuotaActor", 1, "M7001", "Help");
-    long r8001 = P12FriendMentorService.registerMentor(dao, 8001L, "Peer1", 1, "M8001", "Help");
+    expectBusinessRejection(
+        () -> P12FriendMentorService.registerMentor(dao, 8001L, "Peer1", 1, "M8001", "Help"),
+        "low-level character cannot register as mentor");
     expectBusinessRejection(() -> P12FriendMentorService.applyMentor(dao, r7001, 7001L, 7002L), "same account mentor");
 
     long b1 = P12FriendMentorService.applyMentor(dao, r7001, 7001L, 8001L);
     expectBusinessRejection(() -> P12FriendMentorService.applyMentor(dao, r7001, 7001L, 8001L), "duplicate pending pair");
-    expectBusinessRejection(() -> P12FriendMentorService.applyMentor(dao, r8001, 8001L, 7001L), "reverse pending pair");
+    expectBusinessRejection(() -> P12FriendMentorService.applyMentor(dao, 0L, 8001L, 7001L), "reverse pending pair");
     check(P12FriendMentorService.replyMentor(dao, 7001L, b1, true), "accept first mentor binding");
     expectBusinessRejection(() -> P12FriendMentorService.applyMentor(dao, r7001, 7001L, 8001L), "duplicate active pair");
     P12FriendMentorService.recordMilestone(dao, b1, P12FriendMentorService.GRADUATION_POINTS);
     check(P12FriendMentorService.claimGraduation(dao, b1), "graduate pair once");
     expectBusinessRejection(() -> P12FriendMentorService.applyMentor(dao, r7001, 7001L, 8001L), "rebind graduated pair");
-    expectBusinessRejection(() -> P12FriendMentorService.applyMentor(dao, r8001, 8001L, 7001L), "reverse graduated pair");
+    expectBusinessRejection(() -> P12FriendMentorService.applyMentor(dao, 0L, 8001L, 7001L), "reverse graduated pair");
 
     // Partial unique index enforces pair uniqueness at SQLite level
     boolean indexBlocked = false;
@@ -950,8 +971,14 @@ public final class P12AllWavesRegression {
     check(P12FriendMentorService.replyMentor(dao, 8040L, m3, true), "mentor active slot 3");
     check(!P12FriendMentorService.replyMentor(dao, 8040L, m4, true), "mentor 4th active reply rejected");
     expectBusinessRejection(() -> P12FriendMentorService.applyMentor(dao, r8040, 8040L, 8045L), "mentor full on apply");
-    P12FriendMentorService.breakOrDeleteMentor(dao, 8041L, false);
-    check(P12FriendMentorService.replyMentor(dao, 8040L, m4, true), "mentor 4th reply succeeds after BROKEN frees slot");
+    P12FriendMentorService.breakMentorBinding(dao, 8041L, m1);
+    expectBusinessRejection(
+        () -> P12FriendMentorService.replyMentor(dao, 8040L, m4, true),
+        "mentor reply blocked during unbind cooldown");
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("UPDATE p12_mentor_cooldown SET cooldown_until=0 WHERE character_id IN (8040,8041)");
+    }
+    check(P12FriendMentorService.replyMentor(dao, 8040L, m4, true), "mentor 4th reply succeeds after BROKEN frees slot and cooldown expires");
   }
 
   private static void verifyAll482Routes(Database database, Session clientSession) {
