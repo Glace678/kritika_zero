@@ -16,6 +16,7 @@ import org.jfzr.feature.FeatureDb;
 import org.jfzr.feature.FeaturePackets;
 import org.jfzr.feature.P12SocialService;
 import org.jfzr.feature.P12CombatReports;
+import org.jfzr.feature.Phase8GameplayRouter;
 import org.jfzr.game.MonsterExperienceSync;
 import org.jfzr.game.SessionSelectionSync;
 import org.jfzr.game.StageBusinessFrames;
@@ -356,6 +357,7 @@ final class SessionGatewayRouter {
       }
       session.leaveStageRoom();
       P12CombatReports.clearState(session);
+      Phase8GameplayRouter.clearAwakeningState(session.characterId());
     }
   }
 
