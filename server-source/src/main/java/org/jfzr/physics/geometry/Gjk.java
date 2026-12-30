@@ -62,11 +62,15 @@ public final class Gjk {
             SimplexProjection.Result projected = SimplexProjection.closest(candidates);
             Vec3 point = projected.point();
             double upper = point.norm();
+            if (!Double.isFinite(upper)) {
+                return new Result(State.UNRESOLVED, upper, bestLower,
+                        bestNormal, projected.feature(), iteration);
+            }
             if (upper <= tolerance) {
                 return new Result(State.NEAR_OR_INTERSECTING, upper, 0,
                         Vec3.ZERO, projected.feature(), iteration);
             }
-            Vec3 normal = point.times(1 / upper);
+            Vec3 normal = point.normalized();
             Vec3 next = support.sample(normal.times(-1));
             double gap = normal.dot(next);
             if (gap > bestLower) {

@@ -40,16 +40,34 @@ public record Vec3(double x, double y, double z) {
         return dot(this);
     }
 
+    private double maxAbs() {
+        return Math.max(Math.abs(x), Math.max(Math.abs(y), Math.abs(z)));
+    }
+
     public double norm() {
-        return Math.sqrt(normSquared());
+        double maxAbs = maxAbs();
+        if (maxAbs == 0) {
+            return 0.0;
+        }
+        int shift = -Math.getExponent(maxAbs);
+        double sx = Math.scalb(x, shift);
+        double sy = Math.scalb(y, shift);
+        double sz = Math.scalb(z, shift);
+        double scaledNorm = Math.sqrt((sx * sx + sy * sy) + sz * sz);
+        return Math.scalb(scaledNorm, -shift);
     }
 
     public Vec3 normalized() {
-        double length = norm();
-        if (!(length > 0)) {
+        double maxAbs = maxAbs();
+        if (maxAbs == 0) {
             throw new IllegalArgumentException("zero direction");
         }
-        return times(1 / length);
+        int shift = -Math.getExponent(maxAbs);
+        double sx = Math.scalb(x, shift);
+        double sy = Math.scalb(y, shift);
+        double sz = Math.scalb(z, shift);
+        double scaledNorm = Math.sqrt((sx * sx + sy * sy) + sz * sz);
+        return new Vec3(sx / scaledNorm, sy / scaledNorm, sz / scaledNorm);
     }
 
     public double coordinate(int axis) {
