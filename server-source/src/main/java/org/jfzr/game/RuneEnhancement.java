@@ -55,6 +55,7 @@ final class RuneEnhancement {
       RandomGenerator rng,
       List<String> grades)
       throws SQLException {
+    EnhanceService.assertNoActiveTradeEscrow(conn, owner);
     Target target = readEnhanceTarget(conn, owner, tab, slot, worn);
     int curEnh = target.level();
     if (curEnh < 0 || curEnh >= 20) {
