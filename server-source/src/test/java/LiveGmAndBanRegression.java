@@ -17,6 +17,7 @@ import org.jfzr.fairplay.*;
 import org.jfzr.game.GameContext;
 import org.jfzr.handler.GameHandler;
 import org.jfzr.handler.GatewayHandler;
+import org.jfzr.launcher.LauncherApi;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
@@ -156,6 +157,7 @@ public final class LiveGmAndBanRegression {
       verifyLoginAuditFailureRollsBackSessionAndOmitsCookie(dir, sessions);
       verifyConcurrentMuteAndReloadConsistency(dir, sessions);
       verifyMailQuotaRestartAndRollbackConsistency(dir, sessions);
+      verifyLauncherFairPlayBanSingleActiveAndLogout(dir);
     } finally {
       cleanFixture(dir);
     }
@@ -4808,6 +4810,398 @@ public final class LiveGmAndBanRegression {
                 form("action", "send_mail", "owner", "10", "title", "满额超限", "gold", "10"));
         ok(eleventhRes.statusCode() == 400, "11th send_mail rejected 400 after full 10 succeeded");
       }
+    }
+  }
+
+  private static HttpResponse<String> postLauncher(
+      HttpClient httpClient, String url, String controlKey, String origin, String body)
+      throws Exception {
+    var builder =
+        HttpRequest.newBuilder(URI.create(url))
+            .header("Content-Type", "application/x-www-form-urlencoded");
+    if (controlKey != null) {
+      builder.header("X-JFZR-Control", controlKey);
+    }
+    if (origin != null) {
+      builder.header("Origin", origin);
+    }
+    return httpClient.send(
+        builder.POST(HttpRequest.BodyPublishers.ofString(body)).build(),
+        HttpResponse.BodyHandlers.ofString());
+  }
+
+  private static String buildSaltedSha256(String password) throws Exception {
+    byte[] salt = "launcher-test-salt".getBytes(StandardCharsets.UTF_8);
+    var sha = java.security.MessageDigest.getInstance("SHA-256");
+    sha.update(salt);
+    sha.update(password.getBytes(StandardCharsets.UTF_8));
+    return "sha256$"
+        + Base64.getEncoder().encodeToString(salt)
+        + "$"
+        + HexFormat.of().formatHex(sha.digest());
+  }
+
+  @SuppressWarnings("unchecked")
+  private static Map<String, ?> inspectLauncherMap(LauncherApi launcher, String fieldName)
+      throws Exception {
+    var field = LauncherApi.class.getDeclaredField(fieldName);
+    field.setAccessible(true);
+    return (Map<String, ?>) field.get(launcher);
+  }
+
+  private static void verifyLauncherFairPlayBanSingleActiveAndLogout(Path dir) throws Exception {
+    Path dbFile = dir.resolve("launcher-fairplay-ban.db");
+    Path keyFile = dir.resolve("launcher-test.key");
+    String controlKey = "0123456789abcdef0123456789abcdef0123456789abcdef";
+    Files.writeString(keyFile, controlKey, StandardCharsets.UTF_8);
+
+    int port;
+    try (ServerSocket ss = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
+      port = ss.getLocalPort();
+    }
+
+    String prevKey = System.getProperty("jfzr.launcher.key");
+    String prevPort = System.getProperty("jfzr.launcher.port");
+    String prevEnabled = System.getProperty("jfzr.launcher.enabled");
+    System.setProperty("jfzr.launcher.key", keyFile.toString());
+    System.setProperty("jfzr.launcher.port", Integer.toString(port));
+    System.setProperty("jfzr.launcher.enabled", "true");
+
+    GameContext ctx = null;
+    try (Database launcherDb = new Database(dbFile.toString())) {
+      launcherDb.applySchema();
+      ServerConfig config = ServerConfig.load();
+      Constructor<GameContext> ctor =
+          GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
+      ctor.setAccessible(true);
+      ctx = ctor.newInstance(config, launcherDb);
+
+      try (LauncherApi launcher = new LauncherApi(ctx)) {
+        String base = "http://127.0.0.1:" + port;
+        var client = HttpClient.newHttpClient();
+        var sessionsMap = inspectLauncherMap(launcher, "sessions");
+        var ticketsMap = inspectLauncherMap(launcher, "tickets");
+        var localLaunchesMap = inspectLauncherMap(launcher, "localLaunches");
+
+        // 1a. FairPlayBanStore.ban() revokes active 24h session & ticket while account.banned stays 0
+        ok(
+            postLauncher(
+                        client,
+                        base + "/api/register",
+                        controlKey,
+                        null,
+                        form("account", "launcher_ban_user", "password", "Pass#2026"))
+                    .statusCode()
+                == 200,
+            "launcher_ban_user register 200");
+        var loginBanUser =
+            postLauncher(
+                client,
+                base + "/api/login",
+                controlKey,
+                null,
+                form("account", "launcher_ban_user", "password", "Pass#2026"));
+        ok(loginBanUser.statusCode() == 200, "launcher_ban_user login 200");
+        String banSession = extractJsonString(loginBanUser.body(), "session");
+        ok(banSession != null && sessionsMap.containsKey(banSession), "banSession stored in memory");
+
+        var ticketBeforeBan =
+            postLauncher(
+                client, base + "/api/ticket", controlKey, null, form("session", banSession));
+        ok(ticketBeforeBan.statusCode() == 200, "ticket issued before FairPlay ban");
+        String banTicket = extractJsonString(ticketBeforeBan.body(), "ticket");
+        ok(banTicket != null && ticketsMap.containsKey(banTicket), "banTicket stored in memory");
+
+        try (var conn = launcherDb.open()) {
+          FairPlayBanStore.ban(
+              conn, "ACCOUNT", "launcher_ban_user", 3600, "fairplay_launcher_gap", "gm");
+          ok(
+              AdminSupport.scalar(
+                      conn, "SELECT banned FROM account WHERE LOWER(login)='launcher_ban_user'")
+                  == 0,
+              "account.banned remains 0 after FairPlayBanStore.ban");
+        }
+
+        ok(!sessionsMap.containsKey(banSession), "FairPlay ban listener evicted session");
+        ok(!ticketsMap.containsKey(banTicket), "FairPlay ban listener evicted ticket");
+        ok(
+            !localLaunchesMap.containsKey("launcher_ban_user"),
+            "FairPlay ban listener evicted localLaunches");
+        var ticketAfterBan =
+            postLauncher(
+                client, base + "/api/ticket", controlKey, null, form("session", banSession));
+        ok(ticketAfterBan.statusCode() == 401, "/api/ticket returns 401 after FairPlay ban");
+        ok(
+            !LauncherApi.accept("launcher_ban_user", banTicket),
+            "LauncherApi.accept rejects ticket after FairPlay ban");
+
+        // 1b. Direct p9_fairplay_bans SQL insert (without callback) caught by accountsEnabled()
+        ok(
+            postLauncher(
+                        client,
+                        base + "/api/register",
+                        controlKey,
+                        null,
+                        form("account", "launcher_sql_ban", "password", "Pass#2026"))
+                    .statusCode()
+                == 200,
+            "launcher_sql_ban register 200");
+        var loginSqlBan =
+            postLauncher(
+                client,
+                base + "/api/login",
+                controlKey,
+                null,
+                form("account", "launcher_sql_ban", "password", "Pass#2026"));
+        ok(loginSqlBan.statusCode() == 200, "launcher_sql_ban login 200");
+        String sqlBanSession = extractJsonString(loginSqlBan.body(), "session");
+        var ticketSqlBefore =
+            postLauncher(
+                client, base + "/api/ticket", controlKey, null, form("session", sqlBanSession));
+        ok(ticketSqlBefore.statusCode() == 200, "launcher_sql_ban ticket issued before SQL ban");
+        String sqlBanTicket = extractJsonString(ticketSqlBefore.body(), "ticket");
+
+        try (var conn = launcherDb.open()) {
+          AdminSupport.update(
+              conn,
+              "INSERT INTO p9_fairplay_bans(created_at,expires_at,target_type,target_value,reason,actor,active) "
+                  + "VALUES(1,0,'ACCOUNT','launcher_sql_ban','direct_sql_ban','gm',1)");
+        }
+        ok(sessionsMap.containsKey(sqlBanSession), "session still present before accountsEnabled check");
+        var ticketSqlAfter =
+            postLauncher(
+                client, base + "/api/ticket", controlKey, null, form("session", sqlBanSession));
+        ok(ticketSqlAfter.statusCode() == 401, "/api/ticket returns 401 on direct p9_fairplay_bans row");
+        ok(
+            !sessionsMap.containsKey(sqlBanSession) && !ticketsMap.containsKey(sqlBanTicket),
+            "accountsEnabled evicted session and ticket on FairPlay ban");
+        ok(
+            !LauncherApi.accept("launcher_sql_ban", sqlBanTicket),
+            "LauncherApi.accept returns false for direct p9_fairplay_bans row");
+
+        // 1c. LauncherApi.accept() directly rejects & evicts when p9_fairplay_bans row appears post-ticket
+        ok(
+            postLauncher(
+                        client,
+                        base + "/api/register",
+                        controlKey,
+                        null,
+                        form("account", "launcher_accept_ban", "password", "Pass#2026"))
+                    .statusCode()
+                == 200,
+            "launcher_accept_ban register 200");
+        var loginAcceptBan =
+            postLauncher(
+                client,
+                base + "/api/login",
+                controlKey,
+                null,
+                form("account", "launcher_accept_ban", "password", "Pass#2026"));
+        String acceptBanSession = extractJsonString(loginAcceptBan.body(), "session");
+        String acceptBanTicket =
+            extractJsonString(
+                postLauncher(
+                        client,
+                        base + "/api/ticket",
+                        controlKey,
+                        null,
+                        form("session", acceptBanSession))
+                    .body(),
+                "ticket");
+        try (var conn = launcherDb.open()) {
+          AdminSupport.update(
+              conn,
+              "INSERT INTO p9_fairplay_bans(created_at,expires_at,target_type,target_value,reason,actor,active) "
+                  + "VALUES(1,0,'ACCOUNT','launcher_accept_ban','direct_accept_ban','gm',1)");
+        }
+        ok(
+            !LauncherApi.accept("launcher_accept_ban", acceptBanTicket),
+            "LauncherApi.accept returns false when p9_fairplay_bans active");
+        ok(
+            !sessionsMap.containsKey(acceptBanSession),
+            "LauncherApi.accept evicted active session on FairPlay ban");
+
+        // 2. Single account 5000 consecutive /api/login calls occupy exactly 1 session slot
+        try (var conn = launcherDb.open()) {
+          AdminSupport.update(
+              conn,
+              "INSERT INTO account(login,password_hash,publisher) VALUES(?,?,'tencent')",
+              "launcher_flood",
+              buildSaltedSha256("FloodPass#2026"));
+        }
+        int totalLogins = 5000;
+        int workers = 4;
+        ExecutorService loginPool = Executors.newFixedThreadPool(workers);
+        try {
+          List<Future<?>> futures = new ArrayList<>();
+          int perWorker = (totalLogins - 2) / workers;
+          for (int w = 0; w < workers; w++) {
+            final int workerId = w;
+            final int count =
+                (w == workers - 1) ? (totalLogins - 2 - perWorker * (workers - 1)) : perWorker;
+            futures.add(
+                loginPool.submit(
+                    () -> {
+                      var workerClient = HttpClient.newHttpClient();
+                      for (int i = 0; i < count; i++) {
+                        String acctName =
+                            ((i + workerId) % 2 == 0) ? "launcher_flood" : "Launcher_Flood";
+                        var res =
+                            postLauncher(
+                                workerClient,
+                                base + "/api/login",
+                                controlKey,
+                                null,
+                                form("account", acctName, "password", "FloodPass#2026"));
+                        if (res.statusCode() != 200) {
+                          throw new AssertionError(
+                              "5000-login failed worker="
+                                  + workerId
+                                  + " i="
+                                  + i
+                                  + " status="
+                                  + res.statusCode());
+                        }
+                      }
+                      return null;
+                    }));
+          }
+          for (Future<?> f : futures) {
+            f.get();
+          }
+        } finally {
+          loginPool.shutdownNow();
+        }
+        var penultimateLogin =
+            postLauncher(
+                client,
+                base + "/api/login",
+                controlKey,
+                null,
+                form("account", "launcher_flood", "password", "FloodPass#2026"));
+        ok(penultimateLogin.statusCode() == 200, "4999th login returns 200");
+        String previousSession = extractJsonString(penultimateLogin.body(), "session");
+        var finalLogin =
+            postLauncher(
+                client,
+                base + "/api/login",
+                controlKey,
+                null,
+                form("account", "Launcher_Flood", "password", "FloodPass#2026"));
+        ok(finalLogin.statusCode() == 200, "5000th login returns 200");
+        String latestSession = extractJsonString(finalLogin.body(), "session");
+        ok(sessionsMap.size() == 1, "5000 logins for one account occupy exactly 1 session slot");
+        ok(
+            previousSession != null
+                && postLauncher(
+                            client,
+                            base + "/api/ticket",
+                            controlKey,
+                            null,
+                            form("session", previousSession))
+                        .statusCode()
+                    == 401,
+            "previous replaced session rejected with 401");
+        ok(
+            latestSession != null
+                && postLauncher(
+                            client,
+                            base + "/api/ticket",
+                            controlKey,
+                            null,
+                            form("session", latestSession))
+                        .statusCode()
+                    == 200,
+            "latest session succeeds with 200");
+
+        // Second account still logs in and issues ticket normally
+        ok(
+            postLauncher(
+                        client,
+                        base + "/api/register",
+                        controlKey,
+                        null,
+                        form("account", "launcher_second", "password", "Second#2026"))
+                    .statusCode()
+                == 200,
+            "launcher_second register 200");
+        var secondLogin =
+            postLauncher(
+                client,
+                base + "/api/login",
+                controlKey,
+                null,
+                form("account", "launcher_second", "password", "Second#2026"));
+        ok(secondLogin.statusCode() == 200, "launcher_second login 200");
+        String secondSession = extractJsonString(secondLogin.body(), "session");
+        var secondTicketRes =
+            postLauncher(
+                client, base + "/api/ticket", controlKey, null, form("session", secondSession));
+        ok(secondTicketRes.statusCode() == 200, "launcher_second ticket 200");
+        String secondTicket = extractJsonString(secondTicketRes.body(), "ticket");
+        ok(sessionsMap.size() == 2, "two active accounts occupy 2 session slots");
+
+        // 3. /api/logout security guards, idempotency, and credential revocation
+        ok(
+            postLauncher(
+                        client,
+                        base + "/api/logout",
+                        "wrong-control-key",
+                        null,
+                        form("session", secondSession))
+                    .statusCode()
+                == 403,
+            "/api/logout rejects invalid X-JFZR-Control with 403");
+        ok(
+            postLauncher(
+                        client,
+                        base + "/api/logout",
+                        controlKey,
+                        "https://evil.example",
+                        form("session", secondSession))
+                    .statusCode()
+                == 403,
+            "/api/logout rejects Origin header with 403");
+        var logoutRes =
+            postLauncher(
+                client, base + "/api/logout", controlKey, null, form("session", secondSession));
+        ok(logoutRes.statusCode() == 200, "/api/logout returns 200");
+        var logoutAgain =
+            postLauncher(
+                client, base + "/api/logout", controlKey, null, form("session", secondSession));
+        ok(logoutAgain.statusCode() == 200, "repeated /api/logout is idempotent 200");
+        ok(
+            !sessionsMap.containsKey(secondSession) && !ticketsMap.containsKey(secondTicket),
+            "/api/logout removed session and associated ticket");
+        ok(
+            postLauncher(
+                        client,
+                        base + "/api/ticket",
+                        controlKey,
+                        null,
+                        form("session", secondSession))
+                    .statusCode()
+                == 401,
+            "/api/ticket returns 401 after /api/logout");
+        ok(
+            !LauncherApi.accept("launcher_second", secondTicket),
+            "LauncherApi.accept rejects ticket after /api/logout");
+      }
+    } finally {
+      if (ctx != null) {
+        ctx.close();
+      }
+      restoreProperty("jfzr.launcher.key", prevKey);
+      restoreProperty("jfzr.launcher.port", prevPort);
+      restoreProperty("jfzr.launcher.enabled", prevEnabled);
+    }
+  }
+
+  private static void restoreProperty(String key, String value) {
+    if (value == null) {
+      System.clearProperty(key);
+    } else {
+      System.setProperty(key, value);
     }
   }
 }

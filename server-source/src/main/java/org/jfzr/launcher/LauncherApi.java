@@ -18,24 +18,32 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.util.HashMap;
 import java.util.HexFormat;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.StringJoiner;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.function.Consumer;
+import org.jfzr.fairplay.FairPlayBanStore;
 import org.jfzr.game.GameContext;
 import org.slf4j.LoggerFactory;
 
 public final class LauncherApi implements AutoCloseable {
+  private static final int MAX_CREDENTIALS = 4096;
   private static volatile LauncherApi active;
   private final HttpServer server;
   private final ExecutorService executor = Executors.newFixedThreadPool(4);
   private final GameContext ctx;
   private final String secret;
+  private final SecureRandom random = new SecureRandom();
+  private final Object credentialLock = new Object();
   private final ConcurrentMap<String, LauncherApi.Credential> sessions = new ConcurrentHashMap<>();
+  private final ConcurrentMap<String, String> accountSessions = new ConcurrentHashMap<>();
   private final ConcurrentMap<String, LauncherApi.Credential> tickets = new ConcurrentHashMap<>();
   private final ConcurrentMap<String, String> localLaunches = new ConcurrentHashMap<>();
+  private final Consumer<String> banListener = this::revokeAccountCredentials;
 
   public LauncherApi(GameContext inputCtx) throws Exception {
     this.ctx = inputCtx;
@@ -51,6 +59,7 @@ public final class LauncherApi implements AutoCloseable {
               8);
       this.server.setExecutor(this.executor);
       this.server.createContext("/api/", this::handle);
+      FairPlayBanStore.addAccountBanListener(this.banListener);
       active = this;
       this.server.start();
     }
@@ -60,23 +69,26 @@ public final class LauncherApi implements AutoCloseable {
     LauncherApi launcherApi = active;
     if (launcherApi == null) {
       return !Boolean.getBoolean("jfzr.launcher.enabled");
-    } else {
-      String key = inputAcceptKey.replace("\u0000", "");
-      LauncherApi.Credential credential = launcherApi.tickets.get(key);
-      if (credential != null
-          && credential.expires() > System.currentTimeMillis()
-          && credential.account().equals(acceptKey)
-          && launcherApi.tickets.remove(key, credential)) {
-        launcherApi.localLaunches.remove(acceptKey, key);
-
-        try {
-          return launcherApi.accountsEnabled(acceptKey);
-        } catch (Exception failure) {
-          return false;
-        }
-      } else {
-        return false;
-      }
+    }
+    if (acceptKey == null || inputAcceptKey == null) {
+      return false;
+    }
+    String key = inputAcceptKey.replace("\u0000", "");
+    String canonical = normalizeAccount(acceptKey);
+    LauncherApi.Credential credential = launcherApi.tickets.get(key);
+    if (credential == null
+        || credential.expires() <= System.currentTimeMillis()
+        || !normalizeAccount(credential.account()).equals(canonical)
+        || !launcherApi.tickets.remove(key, credential)) {
+      return false;
+    }
+    launcherApi.localLaunches.remove(canonical, key);
+    try {
+      return launcherApi.accountsEnabled(acceptKey);
+    } catch (Exception failure) {
+      LoggerFactory.getLogger(LauncherApi.class)
+          .warn("Failed to verify launcher account during ticket accept", failure);
+      return false;
     }
   }
 
@@ -85,32 +97,108 @@ public final class LauncherApi implements AutoCloseable {
     LauncherApi launcherApi = active;
     if (launcherApi == null) {
       return !Boolean.getBoolean("jfzr.launcher.enabled");
-    } else if (!inputAcceptNativeLogonKey.isEmpty()) {
-      return accept(acceptNativeLogonKey, inputAcceptNativeLogonKey);
-    } else if (!enabled) {
+    }
+    if (acceptNativeLogonKey == null || inputAcceptNativeLogonKey == null) {
       return false;
-    } else {
-      String text = launcherApi.localLaunches.remove(acceptNativeLogonKey);
-      return text != null && accept(acceptNativeLogonKey, text);
+    }
+    if (!inputAcceptNativeLogonKey.isEmpty()) {
+      return accept(acceptNativeLogonKey, inputAcceptNativeLogonKey);
+    }
+    if (!enabled) {
+      return false;
+    }
+    String text = launcherApi.localLaunches.remove(normalizeAccount(acceptNativeLogonKey));
+    return text != null && accept(acceptNativeLogonKey, text);
+  }
+
+  public void revokeAccountCredentials(String account) {
+    String canonical = normalizeAccount(account);
+    if (canonical.isEmpty()) {
+      return;
+    }
+    synchronized (this.credentialLock) {
+      String oldSession = this.accountSessions.remove(canonical);
+      if (oldSession != null) {
+        this.sessions.remove(oldSession);
+      }
+      String oldTicket = this.localLaunches.remove(canonical);
+      if (oldTicket != null) {
+        this.tickets.remove(oldTicket);
+      }
+      this.sessions
+          .entrySet()
+          .removeIf(entry -> normalizeAccount(entry.getValue().account()).equals(canonical));
+      this.tickets
+          .entrySet()
+          .removeIf(entry -> normalizeAccount(entry.getValue().account()).equals(canonical));
     }
   }
 
-  private String issue(
-      ConcurrentMap<String, LauncherApi.Credential> concurrentMap, String issueKey, long issueId) {
-    long currentTimeMillis = System.currentTimeMillis();
-    concurrentMap
-        .entrySet()
-        .removeIf(
-            entry -> ((LauncherApi.Credential) entry.getValue()).expires() < currentTimeMillis);
-    if (concurrentMap.size() > 4096) {
-      throw new IllegalArgumentException("登录请求过多，请稍后重试");
-    } else {
-      byte[] buffer = new byte[32];
-      new SecureRandom().nextBytes(buffer);
-      String formatHex = HexFormat.of().formatHex(buffer);
-      concurrentMap.put(
-          formatHex, new LauncherApi.Credential(issueKey, currentTimeMillis + issueId));
-      return formatHex;
+  private static String normalizeAccount(String account) {
+    return account == null ? "" : account.trim().toLowerCase(Locale.ROOT);
+  }
+
+  private String generateToken() {
+    byte[] buffer = new byte[32];
+    this.random.nextBytes(buffer);
+    return HexFormat.of().formatHex(buffer);
+  }
+
+  private String issueSession(String account) {
+    String canonical = normalizeAccount(account);
+    synchronized (this.credentialLock) {
+      String previousToken = this.accountSessions.remove(canonical);
+      if (previousToken != null) {
+        this.sessions.remove(previousToken);
+      }
+      long now = System.currentTimeMillis();
+      this.sessions.entrySet().removeIf(entry -> entry.getValue().expires() < now);
+      this.accountSessions.entrySet().removeIf(entry -> !this.sessions.containsKey(entry.getValue()));
+      if (this.sessions.size() >= MAX_CREDENTIALS) {
+        throw new IllegalArgumentException("登录请求过多，请稍后重试");
+      }
+      String token = generateToken();
+      this.sessions.put(token, new LauncherApi.Credential(account, now + 86400000L));
+      this.accountSessions.put(canonical, token);
+      return token;
+    }
+  }
+
+  private String issueTicket(String account) {
+    String canonical = normalizeAccount(account);
+    synchronized (this.credentialLock) {
+      String previousTicket = this.localLaunches.remove(canonical);
+      if (previousTicket != null) {
+        this.tickets.remove(previousTicket);
+      }
+      long now = System.currentTimeMillis();
+      this.tickets.entrySet().removeIf(entry -> entry.getValue().expires() < now);
+      this.localLaunches.entrySet().removeIf(entry -> !this.tickets.containsKey(entry.getValue()));
+      if (this.tickets.size() >= MAX_CREDENTIALS) {
+        throw new IllegalArgumentException("登录请求过多，请稍后重试");
+      }
+      String ticket = generateToken();
+      this.tickets.put(ticket, new LauncherApi.Credential(account, now + 300000L));
+      this.localLaunches.put(canonical, ticket);
+      return ticket;
+    }
+  }
+
+  private void logoutSession(String sessionToken) {
+    if (sessionToken == null || sessionToken.isEmpty()) {
+      return;
+    }
+    synchronized (this.credentialLock) {
+      LauncherApi.Credential removed = this.sessions.remove(sessionToken);
+      if (removed == null) {
+        return;
+      }
+      String canonical = normalizeAccount(removed.account());
+      this.accountSessions.remove(canonical, sessionToken);
+      String oldTicket = this.localLaunches.remove(canonical);
+      if (oldTicket != null) {
+        this.tickets.remove(oldTicket);
+      }
     }
   }
 
@@ -200,13 +288,17 @@ public final class LauncherApi implements AutoCloseable {
               httpExchange,
               200,
               "session",
-              this.issue(this.sessions, currentAccount, 86400000L),
+              this.issueSession(currentAccount),
               "account",
               currentAccount);
           return;
         }
 
         reply(httpExchange, 401, "error", "账号或密码错误，或账号已停用");
+        return;
+      case "/api/logout":
+        this.logoutSession(lookup.getOrDefault("session", ""));
+        reply(httpExchange, 200, "message", "已退出登录");
         return;
       case "/api/ticket":
         replyWithTicket(httpExchange, lookup);
@@ -244,13 +336,7 @@ public final class LauncherApi implements AutoCloseable {
     if (credential != null
         && credential.expires() >= System.currentTimeMillis()
         && this.accountsEnabled(credential.account())) {
-      String currentIssue = this.issue(this.tickets, credential.account(), 300000L);
-      this.localLaunches.entrySet().removeIf(entry -> !this.tickets.containsKey(entry.getValue()));
-      String currentText = this.localLaunches.put(credential.account(), currentIssue);
-      if (currentText != null) {
-        this.tickets.remove(currentText);
-      }
-
+      String currentIssue = this.issueTicket(credential.account());
       reply(httpExchange, 200, "ticket", currentIssue);
       return;
     }
@@ -260,18 +346,27 @@ public final class LauncherApi implements AutoCloseable {
   }
 
   private boolean accountsEnabled(String accountsEnabledKey) throws Exception {
+    String canonicalAccount = normalizeAccount(accountsEnabledKey);
+    if (canonicalAccount.isEmpty()) {
+      return false;
+    }
     boolean enabled;
     try (Connection connection = this.ctx.database().open();
         PreparedStatement findAccount =
-            connection.prepareStatement("SELECT banned FROM account WHERE login=?"); ) {
-      findAccount.setString(1, accountsEnabledKey);
+            connection.prepareStatement("SELECT banned FROM account WHERE LOWER(login)=?")) {
+      findAccount.setString(1, canonicalAccount);
 
       try (ResultSet rows = findAccount.executeQuery()) {
         enabled = rows.next() && rows.getInt(1) == 0;
       }
     }
 
-    return enabled;
+    if (!enabled
+        || FairPlayBanStore.activeBan(this.ctx.database(), canonicalAccount, 0L, "") != null) {
+      this.revokeAccountCredentials(canonicalAccount);
+      return false;
+    }
+    return true;
   }
 
   private static String quote(String quoteKey) {
@@ -336,12 +431,18 @@ public final class LauncherApi implements AutoCloseable {
 
   @Override
   public void close() {
-    active = null;
+    FairPlayBanStore.removeAccountBanListener(this.banListener);
+    if (active == this) {
+      active = null;
+    }
     this.server.stop(0);
     this.executor.shutdownNow();
-    this.sessions.clear();
-    this.tickets.clear();
-    this.localLaunches.clear();
+    synchronized (this.credentialLock) {
+      this.sessions.clear();
+      this.accountSessions.clear();
+      this.tickets.clear();
+      this.localLaunches.clear();
+    }
   }
 
   private static record Credential(String account, long expires) {}
