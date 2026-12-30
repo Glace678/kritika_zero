@@ -27,6 +27,7 @@ import org.jfzr.fairplay.Signal;
 import org.jfzr.fairplay.telemetry.MotionFilter;
 import org.jfzr.fairplay.telemetry.ObservationStream;
 import org.jfzr.fairplay.telemetry.ReviewFamily;
+import org.jfzr.fairplay.telemetry.SequentialMonitor;
 import org.jfzr.fairplay.telemetry.SplitCalibration;
 import org.jfzr.feature.P12CombatReports;
 import org.jfzr.gateway.UnifiedOpcodeDispatcher;
@@ -919,6 +920,88 @@ public final class P12CombatReportRegression {
     }
   }
 
+  private static void verifyMotionOnlyTelemetryLifecycleAndArchive() throws Exception {
+    // 1. ObservationStream.addMotion & resyncFilter preserve monitor and leave DPS/YIELD untouched
+    SplitCalibration.Trainer trainer = new SplitCalibration.Trainer("default");
+    for (int i = 0; i < SplitCalibration.SIZE; i++) {
+      double u = (i + 1.0) / (SplitCalibration.SIZE + 1.0);
+      double motion = i < SplitCalibration.TAIL_RANK ? 0.0 : u * 10.0;
+      double interval = i < SplitCalibration.TAIL_RANK ? 0.004 : 0.016 + u * 2.0;
+      trainer.add(new SplitCalibration.Reading(motion, interval, u * 5000.0, u * 1000.0));
+    }
+    ObservationStream motionStream =
+        new ObservationStream(
+            trainer.freeze(), new MotionFilter.Dynamics(32.0, 0.002, 1.0), Vec.ZERO, Vec.ZERO, 0L);
+    for (int i = 1; i <= 25; i++) {
+      MotionFilter.Frame f =
+          new MotionFilter.Frame(i, i * 16_666_667L, i * 16_666_667L, 20.0, Vec.ZERO, Vec.ZERO);
+      check(motionStream.addMotion(f, 0.016667).isPresent(), "motion-only normal frame accepted");
+    }
+    check(!motionStream.monitor().review(), "motion-only normal stream has review=false");
+    int obsBeforeResync = motionStream.monitor().observations();
+    motionStream.resyncFilter(new Vec(50, 0, 0), Vec.ZERO, 10_000_000_000L);
+    check(
+        motionStream.monitor().observations() == obsBeforeResync,
+        "resyncFilter preserves monitor observation count");
+
+    // 2. FairPlayReportBridge: normal players 0% false positive; reviewed stream survives clear/reconnect/rollover
+    String prevSampling = System.getProperty(FairPlayReportBridge.TELEMETRY_SAMPLING_PROP);
+    Session normal = new Session("p12-motion-normal", null, null);
+    normal.account("p12_motion_normal_acct");
+    normal.characterId(9101);
+    Session cheater1 = new Session("p12-motion-cheater-1", null, null);
+    cheater1.account("p12_motion_cheater_acct");
+    cheater1.characterId(9102);
+    Session cheater2 = new Session("p12-motion-cheater-2", null, null);
+    cheater2.account("P12_MOTION_CHEATER_ACCT");
+    cheater2.characterId(9103);
+    try {
+      System.setProperty(FairPlayReportBridge.TELEMETRY_SAMPLING_PROP, "true");
+      for (int i = 0; i < 30; i++) {
+        FairPlayReportBridge.checkPosition(
+            null, normal, new float[] {i * 0.01f, 0f, 0f}, 1000L + i * 50L);
+      }
+      ReviewFamily.Report normalReport = FairPlayReportBridge.reviewActiveTelemetry();
+      check(normalReport.reviewStreams() == 0, "normal movement produces 0 reviewStreams");
+
+      for (int i = 0; i < 15; i++) {
+        float x = (i % 2 == 0) ? 0f : 500f;
+        FairPlayReportBridge.checkPosition(
+            null, cheater1, new float[] {x, 0f, 0f}, 1000L + i * 50L);
+      }
+      FairPlayReportBridge.recordWarp(cheater1, new float[] {10f, 0f, 0f});
+      check(
+          FairPlayReportBridge.reviewActiveTelemetry().reviewStreams() >= 1,
+          "reviewed stream preserved across recordWarp");
+
+      FairPlayReportBridge.clear(cheater1);
+      check(
+          FairPlayReportBridge.reviewActiveTelemetry().reviewStreams() >= 1,
+          "reviewed stream preserved after clear(session)");
+
+      FairPlayReportBridge.checkPosition(null, cheater2, new float[] {10f, 0f, 0f}, 5000L);
+      check(
+          FairPlayReportBridge.reviewActiveTelemetry().reviewStreams() >= 1,
+          "reviewed stream preserved after same-account reconnect");
+
+      for (int i = 0; i < SequentialMonitor.HORIZON + 2; i++) {
+        FairPlayReportBridge.checkPosition(null, cheater2, new float[] {10f, 0f, 0f}, 6000L + i * 20L);
+      }
+      check(
+          FairPlayReportBridge.reviewActiveTelemetry().reviewStreams() >= 1,
+          "reviewed stream preserved in archive across HORIZON rollover");
+    } finally {
+      FairPlayReportBridge.clear(normal);
+      FairPlayReportBridge.clear(cheater1);
+      FairPlayReportBridge.clear(cheater2);
+      if (prevSampling == null) {
+        System.clearProperty(FairPlayReportBridge.TELEMETRY_SAMPLING_PROP);
+      } else {
+        System.setProperty(FairPlayReportBridge.TELEMETRY_SAMPLING_PROP, prevSampling);
+      }
+    }
+  }
+
   private static byte[] projectileHitEntriesBody(int[][] targetAttackerPairs) {
     byte[] body = projectileHitBody(targetAttackerPairs.length, targetAttackerPairs.length);
     for (int i = 0; i < targetAttackerPairs.length; i++) {
@@ -1064,6 +1147,7 @@ public final class P12CombatReportRegression {
     verifyEncounterGeometryLegitMovementAndTeleport();
     verifyRebirthGateFlightPhysicsAndClockJitter();
     verifyTelemetryBudgetAndEconomyProtocolHooks();
+    verifyMotionOnlyTelemetryLifecycleAndArchive();
     verifyProjectileHitDropAudit();
 
     System.out.println("{\"assertions\":" + checks + "}");

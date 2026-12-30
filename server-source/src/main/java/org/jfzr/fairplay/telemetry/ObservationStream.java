@@ -27,7 +27,8 @@ public final class ObservationStream {
     }
   }
 
-  private final MotionFilter filter;
+  private final MotionFilter.Dynamics dynamics;
+  private MotionFilter filter;
   private final SequentialMonitor monitor;
   private final String profession;
   private long droppedFrames;
@@ -41,6 +42,7 @@ public final class ObservationStream {
     profession = calibration.profession();
     monitor = new SequentialMonitor(calibration);
     filter = new MotionFilter(dynamics, origin, velocity, epochNanos);
+    this.dynamics = dynamics;
   }
 
   public Optional<Innovation> add(Frame frame, Window sample) {
@@ -59,6 +61,26 @@ public final class ObservationStream {
       droppedFrames++;
     }
     return update;
+  }
+
+  public Optional<Innovation> addMotion(Frame frame, double interval) {
+    if (monitor.observations() >= SequentialMonitor.HORIZON) {
+      throw new IllegalStateException("Exhausted error budget");
+    }
+    if (frame == null || !(interval >= 0.0) || !Double.isFinite(interval)) {
+      throw new IllegalArgumentException("Invalid motion frame or interval");
+    }
+    Optional<Innovation> update = filter.observe(frame);
+    if (update.isPresent()) {
+      monitor.addMotionOnly(profession, update.get().squaredDistance(), interval);
+    } else {
+      droppedFrames++;
+    }
+    return update;
+  }
+
+  public void resyncFilter(Vec origin, Vec velocity, long epochNanos) {
+    filter = new MotionFilter(dynamics, origin, velocity, epochNanos);
   }
 
   public long droppedFrames() {
