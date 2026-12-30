@@ -430,6 +430,17 @@ public final class AdminControlPlane implements AutoCloseable {
     return host.equals(bindHost + suffix);
   }
 
+  private boolean isAllowedOrigin(String origin, String host) {
+    if (origin == null) {
+      return true;
+    }
+    if (host == null) {
+      return false;
+    }
+    String expectedScheme = secureCookie ? "https://" : "http://";
+    return origin.equals(expectedScheme + host);
+  }
+
   private String sessionCookie(String value, int maxAge) {
     String base = "P9=" + value + "; Path=/; SameSite=Strict; HttpOnly; Max-Age=" + maxAge;
     if (secureCookie) {
@@ -446,7 +457,7 @@ public final class AdminControlPlane implements AutoCloseable {
     boolean hostOk = isAllowedHost(host);
     if (!allowed.contains(addr)
         || !hostOk
-        || (origin != null && !origin.equals("http://" + host))) {
+        || !isAllowedOrigin(origin, host)) {
       recordDenial(addr, "anonymous", AdminAuth.Role.VIEWER, "origin_or_host", 403);
       throw new AdminAuth.Denied(403);
     }

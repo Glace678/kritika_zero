@@ -55,10 +55,18 @@ public final class AdminControlPlaneRegression {
 
   private static HttpResponse<String> post(String path, Account account, String body, int status)
       throws Exception {
+    return post(path, account, body, null, status);
+  }
+
+  private static HttpResponse<String> post(
+      String path, Account account, String body, String origin, int status) throws Exception {
     var builder =
         request(path, account).header("Content-Type", "application/x-www-form-urlencoded");
     if (account != null) {
       builder.header("X-P9-CSRF", account.csrf);
+    }
+    if (origin != null) {
+      builder.header("Origin", origin);
     }
 
     var resp =
@@ -595,11 +603,31 @@ public final class AdminControlPlaneRegression {
     System.clearProperty("jfzr.p9.adminSecureCookie");
     try (var plain = new AdminControlPlane(db, sessions, 0, copy)) {
       URI savedBase = base;
-      base = URI.create("http://127.0.0.1:" + plain.port());
+      int port = plain.port();
+      base = URI.create("http://127.0.0.1:" + port);
       try {
         var res = post("/api/login", null, "user=admin&password=" + TEST_PASSWORD, 200);
         String cookie = res.headers().firstValue("Set-Cookie").orElseThrow();
         check(!cookie.contains("Secure"), "default login cookie omits Secure");
+
+        String httpOrigin = "http://127.0.0.1:" + port;
+        String httpsOrigin = "https://127.0.0.1:" + port;
+        var httpOriginLogin =
+            post("/api/login", null, "user=admin&password=" + TEST_PASSWORD, httpOrigin, 200);
+        String httpOriginCookie = httpOriginLogin.headers().firstValue("Set-Cookie").orElseThrow();
+        check(!httpOriginCookie.contains("Secure"), "http origin login cookie omits Secure");
+        Matcher csrf = Pattern.compile("\"csrf\":\"([^\"]+)\"").matcher(httpOriginLogin.body());
+        check(csrf.find(), "default http origin csrf");
+        post(
+            "/api/logout",
+            new Account(httpOriginCookie.split(";")[0], csrf.group(1)),
+            "",
+            httpOrigin,
+            200);
+
+        post("/api/login", null, "user=admin&password=" + TEST_PASSWORD, httpsOrigin, 403);
+        String httpsGet = rawHttpGet(port, "127.0.0.1:" + port, httpsOrigin);
+        check(httpsGet.startsWith("HTTP/1.1 403"), "default secureCookie=false rejects https origin");
       } finally {
         base = savedBase;
       }
@@ -763,10 +791,35 @@ public final class AdminControlPlaneRegression {
           rawHttpGet(
               boundPort, "127.0.0.1:" + boundPort, "http://evil.attacker.example:" + boundPort);
       check(badOrigin.startsWith("HTTP/1.1 403"), "spoofed origin 403");
+      String httpsOrigin = "https://127.0.0.1:" + boundPort;
+      String httpOrigin = "http://127.0.0.1:" + boundPort;
+      String evilHttpsOrigin = "https://evil.attacker.example:" + boundPort;
+      String badHttpOrigin = rawHttpGet(boundPort, "127.0.0.1:" + boundPort, httpOrigin);
+      check(badHttpOrigin.startsWith("HTTP/1.1 403"), "secureCookie rejects http origin GET");
+      String badEvilHttpsOrigin = rawHttpGet(boundPort, "127.0.0.1:" + boundPort, evilHttpsOrigin);
+      check(badEvilHttpsOrigin.startsWith("HTTP/1.1 403"), "secureCookie rejects evil https origin");
       String valid = rawHttpGet(boundPort, "127.0.0.1:" + boundPort, null);
       check(valid.startsWith("HTTP/1.1 200"), "valid host 200");
 
       base = URI.create("http://127.0.0.1:" + boundPort);
+      post("/api/login", null, "user=admin&password=" + password, httpOrigin, 403);
+      post("/api/login", null, "user=admin&password=" + password, evilHttpsOrigin, 403);
+      var httpsLoginResp =
+          post("/api/login", null, "user=admin&password=" + password, httpsOrigin, 200);
+      String httpsLoginCookie = httpsLoginResp.headers().firstValue("Set-Cookie").orElseThrow();
+      check(httpsLoginCookie.contains("; Secure"), "secure cookie on https origin login");
+      Matcher httpsCsrf = Pattern.compile("\"csrf\":\"([^\"]+)\"").matcher(httpsLoginResp.body());
+      check(httpsCsrf.find(), "child https origin csrf");
+      var httpsLogoutResp =
+          post(
+              "/api/logout",
+              new Account(httpsLoginCookie.split(";")[0], httpsCsrf.group(1)),
+              "",
+              httpsOrigin,
+              200);
+      String httpsLogoutCookie = httpsLogoutResp.headers().firstValue("Set-Cookie").orElseThrow();
+      check(httpsLogoutCookie.contains("; Secure"), "secure cookie on https origin logout");
+
       var loginResp = post("/api/login", null, "user=admin&password=" + password, 200);
       String loginCookie = loginResp.headers().firstValue("Set-Cookie").orElseThrow();
       check(loginCookie.contains("; Secure"), "secure cookie on login");
