@@ -57,7 +57,8 @@ final class CashShopStore {
       int price,
       int cashCost,
       int boundCost,
-      int cashAfter)
+      int cashAfter,
+      int boundAfter)
       throws java.sql.SQLException {
     int slot = InventoryStorageStore.nextSlotIndex(connection, character, "PURCHASE");
     try (var insertStorage =
@@ -99,6 +100,8 @@ final class CashShopStore {
       insertLog.setInt(5, cashAfter);
       insertLog.executeUpdate();
     }
+    org.jfzr.economy.zenith.CashPointJournal.consume(
+        connection, 0xC30D, null, account, "cash_shop", cashCost, boundCost, cashAfter, boundAfter);
   }
 
   static FeatureService.Result performSoloPurchase(
@@ -124,7 +127,9 @@ final class CashShopStore {
       return new FeatureService.Result(false, "LIMIT", "保存箱已满或超出购买限额。", cash);
     }
     int cashAfter = cash - cashCost;
-    deliverAndDebit(connection, account, character, id, offer, price, cashCost, boundCost, cashAfter);
+    int boundAfter = buyer.bound() - boundCost;
+    deliverAndDebit(
+        connection, account, character, id, offer, price, cashCost, boundCost, cashAfter, boundAfter);
     return new FeatureService.Result(true, "OK", "购买成功", cashAfter);
   }
 

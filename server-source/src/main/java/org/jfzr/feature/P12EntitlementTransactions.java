@@ -585,7 +585,7 @@ final class P12EntitlementTransactions {
     enforceQuotaInTx(connection, characterId, offer, quotaRule, now);
     P12EntitlementCatalogGuard.consumeGlobalStockInTx(connection, offer);
     long balanceAfter = deductCurrency(connection, buyer.accountId(), characterId, offer.base());
-    recordGoldLedgerInTx(connection, characterId, opcode, offer.base(), balanceAfter);
+    recordGoldLedgerInTx(connection, buyer.accountId(), characterId, opcode, offer.base(), balanceAfter);
     long effectiveExpiresAt =
         resolveEffectiveExpiresAt(
             connection, characterId, entitlementKey, quotaRule, expiresAt, durationMs, now);
@@ -619,9 +619,19 @@ final class P12EntitlementTransactions {
   }
 
   private static void recordGoldLedgerInTx(
-      Connection connection, int characterId, int opcode, EntitlementOffer offer, long balanceAfter)
+      Connection connection,
+      long accountId,
+      int characterId,
+      int opcode,
+      EntitlementOffer offer,
+      long balanceAfter)
       throws SQLException {
-    if (offer.cashCurrency() || !UnifiedGameLedgerRepository.enabled()) {
+    if (!UnifiedGameLedgerRepository.enabled()) {
+      return;
+    }
+    if (offer.cashCurrency()) {
+      org.jfzr.economy.zenith.CashPointJournal.consume(
+          connection, opcode, null, accountId, "p12_cashshop", offer.price(), 0L, balanceAfter, 0L);
       return;
     }
     UnifiedGameLedgerRepository ledger = new UnifiedGameLedgerRepository(connection, opcode, null);

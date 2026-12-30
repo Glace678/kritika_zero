@@ -233,10 +233,11 @@ public final class SessionValuesDao {
       }
       int price = offer.policy.effectivePrice();
       int after = Math.addExact(before, offer.points);
-      debitDyeCurrency(connection, account, price, after);
+      int cashAfter = cash - price;
+      debitDyeCurrency(connection, account, price, cashAfter, after);
       recordDyePurchase(connection, account, product, offer.points, price, before, after);
       write.commit();
-      return new DyePurchase(true, before, after, price, cash - price);
+      return new DyePurchase(true, before, after, price, cashAfter);
     } catch (SQLException failure) {
       throw new IllegalStateException("Purchase dye points failed", failure);
     }
@@ -275,7 +276,8 @@ public final class SessionValuesDao {
     }
   }
 
-  private static void debitDyeCurrency(Connection connection, long account, int price, int after)
+  private static void debitDyeCurrency(
+      Connection connection, long account, int price, int cashAfter, int after)
       throws SQLException {
     String debit = "UPDATE account SET cash_point=cash_point-? WHERE id=? AND cash_point>=?";
     try (var update = connection.prepareStatement(debit)) {
@@ -286,6 +288,8 @@ public final class SessionValuesDao {
         throw new IllegalStateException("Dye purchase cash changed");
       }
     }
+    org.jfzr.economy.zenith.CashPointJournal.consume(
+        connection, 0xE036, null, account, "dye_point", price, 0L, cashAfter, 0L);
     String credit = "INSERT INTO account_dye_point VALUES(?,?) "
         + "ON CONFLICT(account_id) DO UPDATE SET points=excluded.points";
     try (var update = connection.prepareStatement(credit)) {

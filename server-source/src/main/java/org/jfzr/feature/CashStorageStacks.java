@@ -12,13 +12,17 @@ import org.jfzr.data.dao.InventoryCapacityDao;
 import org.jfzr.util.SlotKey;
 
 final class CashStorageStacks {
-  private record PartialStack(int slot, int count) {}
+  record StorageGrant(FeatureDb.InventoryChange change, long itemSerial) {}
+
+  private record PartialStack(long id, int slot, int count, long serial) {}
 
   private static List<PartialStack> partialStacks(
       Connection db, long characterId, int tab, long itemRow, String itemId, int capacity, int cap)
       throws Exception {
     String sql = """
-        SELECT slot_index,stack_count FROM character_inventory WHERE character_id=?
+        SELECT id,slot_index,stack_count,
+               ((coalesce(item_serial_hi,0)<<32)|(item_serial&4294967295))
+        FROM character_inventory WHERE character_id=?
         AND tab=? AND equipped=0 AND item_row_id=? AND item_id=? AND slot_index>=0
         AND slot_index<? AND stack_count<? ORDER BY slot_index
         """;
@@ -32,7 +36,7 @@ final class CashStorageStacks {
       List<PartialStack> stacks = new ArrayList<>();
       try (var rows = query.executeQuery()) {
         while (rows.next()) {
-          stacks.add(new PartialStack(rows.getInt(1), rows.getInt(2)));
+          stacks.add(new PartialStack(rows.getLong(1), rows.getInt(2), rows.getInt(3), rows.getLong(4)));
         }
       }
       return stacks;
@@ -41,30 +45,40 @@ final class CashStorageStacks {
 
   static int mergeCashStorageStacks(
       Connection db, long characterId, int tab, long itemRow, String itemId, int capacity,
-      int cap, int remaining, List<FeatureDb.InventoryChange> changes) throws Exception {
+      int cap, int remaining, List<StorageGrant> grants) throws Exception {
     var partial = partialStacks(db, characterId, tab, itemRow, itemId, capacity, cap);
     if (remaining == 0 || partial.isEmpty()) {
       return remaining;
     }
-    try (var update = db.prepareStatement("UPDATE character_inventory SET stack_count=? WHERE id=?")) {
+    try (var update = db.prepareStatement("UPDATE character_inventory SET stack_count=? WHERE id=?");
+        var backfill = db.prepareStatement(
+            "UPDATE character_inventory SET stack_count=?,item_serial=? WHERE id=?")) {
       for (var stack : partial) {
         if (remaining == 0) {
           break;
         }
         int added = Math.min(remaining, cap - stack.count());
-        var previous = InventoryBagStore.inventoryAt(db, characterId, tab, stack.slot());
-        update.setInt(1, stack.count() + added);
-        update.setLong(2, previous.id());
-        update.executeUpdate();
+        long serial = stack.serial();
+        if (serial == 0L) {
+          serial = InventoryBagStore.nextSerial(db);
+          backfill.setInt(1, stack.count() + added);
+          backfill.setLong(2, serial);
+          backfill.setLong(3, stack.id());
+          backfill.executeUpdate();
+        } else {
+          update.setInt(1, stack.count() + added);
+          update.setLong(2, stack.id());
+          update.executeUpdate();
+        }
         var current = InventoryBagStore.inventoryAt(db, characterId, tab, stack.slot());
-        changes.add(new FeatureDb.InventoryChange(current, added));
+        grants.add(new StorageGrant(new FeatureDb.InventoryChange(current, added), serial));
         remaining -= added;
       }
     }
     return remaining;
   }
 
-  static void insertCashStorageStack(Connection connection,
+  static long insertCashStorageStack(Connection connection,
       long claimToInventoryId,
       int currentItemInventoryTab,
       long identifier,
@@ -72,6 +86,7 @@ final class CashStorageStacks {
       int number2,
       int number3)
       throws Exception {
+    long serial = InventoryBagStore.nextSerial(connection);
     try (PreparedStatement insertCharacterInventory =
         connection.prepareStatement(
             "INSERT INTO"
@@ -85,7 +100,7 @@ final class CashStorageStacks {
       insertCharacterInventory.setLong(1, claimToInventoryId);
       insertCharacterInventory.setInt(2, SlotKey.of(number2));
       insertCharacterInventory.setInt(3, number2);
-      insertCharacterInventory.setLong(4, InventoryBagStore.nextSerial(connection));
+      insertCharacterInventory.setLong(4, serial);
       insertCharacterInventory.setInt(5, number3);
       insertCharacterInventory.setInt(6, currentItemInventoryTab);
       insertCharacterInventory.setLong(7, identifier);
@@ -94,6 +109,7 @@ final class CashStorageStacks {
         throw new IllegalStateException("Unresolved cash item definition");
       }
     }
+    return serial;
   }
 
   private static int firstEmptyStorageSlot(Connection db, long characterId, int tab, int capacity)
@@ -108,35 +124,43 @@ final class CashStorageStacks {
 
   static boolean insertRemainingCashStorage(
       Connection db, long characterId, int tab, long itemRow, String itemId,
-      int capacity, int cap, int remaining, List<FeatureDb.InventoryChange> changes) throws Exception {
+      int capacity, int cap, int remaining, List<StorageGrant> grants) throws Exception {
     while (remaining > 0) {
       int slot = firstEmptyStorageSlot(db, characterId, tab, capacity);
       if (slot < 0) {
         return false;
       }
       int added = Math.min(remaining, cap);
-      insertCashStorageStack(db, characterId, tab, itemRow, itemId, slot, added);
+      long serial = insertCashStorageStack(db, characterId, tab, itemRow, itemId, slot, added);
       var current = InventoryBagStore.inventoryAt(db, characterId, tab, slot);
-      changes.add(new FeatureDb.InventoryChange(current, added));
+      grants.add(new StorageGrant(new FeatureDb.InventoryChange(current, added), serial));
       remaining -= added;
     }
     return true;
   }
 
-  static List<FeatureDb.InventoryChange> transferStorageStacks(FeatureDb owner,
+  static List<StorageGrant> transferStorageStacksWithSerials(FeatureDb owner,
       Connection connection, long claimToInventoryId, long identifier, String text, int number)
       throws Exception {
     var item = InventoryBagStore.itemForCredit(connection, identifier);
     int tab = item.tab();
     int capacity = InventoryCapacityDao.capacity(connection, claimToInventoryId, tab);
     int cap = item.stackCap();
-    var entries = new ArrayList<FeatureDb.InventoryChange>();
+    var grants = new ArrayList<StorageGrant>();
     int remaining = mergeCashStorageStacks(
-        connection, claimToInventoryId, tab, identifier, text, capacity, cap, number, entries);
+        connection, claimToInventoryId, tab, identifier, text, capacity, cap, number, grants);
     if (!insertRemainingCashStorage(
-        connection, claimToInventoryId, tab, identifier, text, capacity, cap, remaining, entries)) {
+        connection, claimToInventoryId, tab, identifier, text, capacity, cap, remaining, grants)) {
       return null;
     }
-    return entries;
+    return grants;
+  }
+
+  static List<FeatureDb.InventoryChange> transferStorageStacks(FeatureDb owner,
+      Connection connection, long claimToInventoryId, long identifier, String text, int number)
+      throws Exception {
+    var grants = transferStorageStacksWithSerials(
+        owner, connection, claimToInventoryId, identifier, text, number);
+    return grants == null ? null : grants.stream().map(StorageGrant::change).toList();
   }
 }
