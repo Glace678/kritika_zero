@@ -295,6 +295,13 @@ public final class ZenithLedgerRegression {
             block_expiration_ms INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL,
             PRIMARY KEY (character_id, instance_id))
           """);
+      fx.exec("""
+          CREATE TABLE IF NOT EXISTS p12_dice_reforge_state (
+            character_id INTEGER NOT NULL, instance_id INTEGER NOT NULL,
+            option_slot INTEGER NOT NULL, event_option_id TEXT NOT NULL,
+            reforge_count INTEGER NOT NULL DEFAULT 1, updated_at INTEGER NOT NULL,
+            PRIMARY KEY (character_id, instance_id, option_slot))
+          """);
       long gearRow = fx.insert(1, 5, 2, 9201L, 3, 1);
       fx.exec("INSERT INTO solo_enhance_blessing(instance_id,character_id,misses) VALUES (?,1,4)", gearRow);
       fx.exec("INSERT INTO character_item_enchants(character_id,inventory_id,slot_index,enchant_id,scroll_item_id,applied_at) "
@@ -309,6 +316,9 @@ public final class ZenithLedgerRegression {
       fx.exec("INSERT INTO p12_base_status_state(character_id,instance_id,base_status_id,current_value,"
           + "increase_steps,override_count,block_expiration_ms,updated_at) VALUES (1,?,'ATK_BASE',125.5,3,1,0,1000)",
           gearRow);
+      fx.exec("INSERT INTO p12_dice_reforge_state(character_id,instance_id,option_slot,event_option_id,"
+          + "reforge_count,updated_at) VALUES (1,?,0,'EVT_OPT_CRIT_DMG',3,1001),(1,?,1,'EVT_OPT_ATK_SPEED',5,1002)",
+          gearRow, gearRow);
       long goldA0 = fx.value("SELECT gold FROM game_character WHERE id=1");
       long goldB0 = fx.value("SELECT gold FROM game_character WHERE id=2");
       long invCount0 = fx.value("SELECT count(*) FROM character_inventory");
@@ -335,6 +345,7 @@ public final class ZenithLedgerRegression {
           {"p12_item_star_engrave", "item_row_id", "1"},
           {"p12_item_star_engrave_pieces", "item_row_id", "2"},
           {"p12_base_status_state", "instance_id", "1"},
+          {"p12_dice_reforge_state", "instance_id", "2"},
       };
       for (String[] c : checks) {
         long buyerRows = fx.value("SELECT count(*) FROM " + c[0] + " WHERE " + c[1] + "=? AND character_id=2", gearRow);
@@ -342,6 +353,10 @@ public final class ZenithLedgerRegression {
         fx.check(buyerRows == Long.parseLong(c[2]) && sellerRows == 0L,
             "metadata migrated for " + c[0] + " buyer=" + buyerRows + " seller=" + sellerRows);
       }
+      fx.check(fx.value("SELECT count(*) FROM p12_dice_reforge_state WHERE instance_id=? AND character_id=2 "
+          + "AND ((option_slot=0 AND event_option_id='EVT_OPT_CRIT_DMG' AND reforge_count=3 AND updated_at=1001) "
+          + "OR (option_slot=1 AND event_option_id='EVT_OPT_ATK_SPEED' AND reforge_count=5 AND updated_at=1002))",
+          gearRow) == 2L, "p12_dice_reforge_state exact values preserved on fallback transfer");
       fx.audit();
       return fx.checks();
     }
