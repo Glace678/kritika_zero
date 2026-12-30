@@ -6,26 +6,49 @@ package org.jfzr.economy;
 
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.time.LocalDateTime;
+import java.time.temporal.ChronoUnit;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 import org.jfzr.data.dao.InventoryCapacityDao;
 import org.jfzr.economy.zenith.StockIdentity;
 import org.jfzr.feature.FeatureDb;
 import org.jfzr.protocol.InventoryItemBusiness;
+import org.jfzr.protocol.ItemHash;
 import org.jfzr.protocol.NativeItemCodec;
 
 final class SalvageVaultSnapshot {
   static final int CAPACITY = 64;
   private static final int MAX_NATIVE_BYTES = 16384;
+  private static final LocalDateTime EPOCH = LocalDateTime.of(1400, 1, 1, 0, 0);
+  private static final long LEGACY_NO_LOCK =
+      ChronoUnit.MICROS.between(EPOCH, LocalDateTime.of(1900, 1, 1, 0, 0));
+  private static final long LEGACY_NO_EXPIRATION =
+      ChronoUnit.MICROS.between(EPOCH, LocalDateTime.of(9999, 12, 31, 0, 0));
+  private static final String LEGACY_FIELDS = "id,character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+      + "item_id,item_row_id,grade,durability,stack_count,equipped,enhance_level,"
+      + "created_at,option_choice,tab";
+  private static final String LEGACY_SELECT_FIELDS = "id,character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+      + "item_id,item_row_id,grade,durability,stack_count,equipped,enhance_level,"
+      + "created_at,option_choice,'',tab";
   private static final String FIELDS = "id,character_id,slot_key,slot_index,item_serial,item_serial_hi,"
       + "item_id,item_row_id,grade,durability,stack_count,equipped,enhance_level,"
       + "created_at,option_choice,expire_time,tab";
   private static final Set<String> COLUMNS = Set.of(FIELDS.split(","));
+  private static final Set<String> LEGACY_COLUMNS = Set.of(LEGACY_FIELDS.split(","));
   private static final Set<String> KNOWN_CASCADE =
       Set.of("solo_enhance_blessing", "economy_enhance_pity", "p3_worn", "p3_dye");
+  private static final List<TableRef> UNSUPPORTED_EXTENSION_TABLES = List.of(
+      new TableRef("p12_item_star_engrave", "item_row_id"),
+      new TableRef("p12_item_star_engrave_pieces", "item_row_id"),
+      new TableRef("p12_base_status_state", "instance_id"),
+      new TableRef("p12_dice_reforge_state", "instance_id"));
 
+  private record TableRef(String table, String idColumn) {}
   record Ticket(long id, long owner, long uid, int fee, FeatureDb.InvRow item, byte[] nativeBytes) {}
 
   private SalvageVaultSnapshot() {}
@@ -69,7 +92,38 @@ final class SalvageVaultSnapshot {
             PRIMARY KEY(ticket,item_id)
           ) STRICT, WITHOUT ROWID
           """);
+      makeExtendedTables(sql);
     }
+  }
+
+  private static void makeExtendedTables(java.sql.Statement sql) throws SQLException {
+    sql.execute("""
+        CREATE TABLE IF NOT EXISTS p14_salvage_recovery_enchant (
+          ticket INTEGER NOT NULL REFERENCES p14_salvage_recovery(ticket) ON DELETE CASCADE,
+          slot_index INTEGER NOT NULL,
+          enchant_id TEXT NOT NULL,
+          scroll_item_id TEXT NOT NULL,
+          grade TEXT NOT NULL,
+          stat_key TEXT NOT NULL,
+          increase_type TEXT NOT NULL,
+          stat_value REAL NOT NULL,
+          relative_rate REAL NOT NULL,
+          market_product_id INTEGER NOT NULL,
+          applied_at INTEGER NOT NULL,
+          PRIMARY KEY(ticket,slot_index)
+        ) STRICT, WITHOUT ROWID
+        """);
+    sql.execute("""
+        CREATE TABLE IF NOT EXISTS p14_salvage_recovery_socket (
+          ticket INTEGER PRIMARY KEY REFERENCES p14_salvage_recovery(ticket) ON DELETE CASCADE,
+          socket_count INTEGER NOT NULL CHECK(socket_count BETWEEN 0 AND 2),
+          primary_socket_shape_id TEXT NOT NULL,
+          secondary_socket_shape_id TEXT NOT NULL,
+          primary_jewel_id TEXT NOT NULL,
+          secondary_jewel_id TEXT NOT NULL,
+          updated_at INTEGER NOT NULL
+        ) STRICT
+        """);
   }
 
   static void verifySchema(Connection connection) throws SQLException {
@@ -85,7 +139,8 @@ final class SalvageVaultSnapshot {
         }
       }
     }
-    if (!COLUMNS.equals(columns)) {
+    Set<String> expectedColumns = hasExpireTime(connection) ? COLUMNS : LEGACY_COLUMNS;
+    if (!expectedColumns.equals(columns)) {
       throw new IllegalArgumentException("Inventory fields not yet certified for recovery");
     }
     String links = """
@@ -109,12 +164,14 @@ final class SalvageVaultSnapshot {
   }
 
   static long capture(Connection connection, long owner, long instance, int fee) throws SQLException {
-    FeatureDb.InvRow item = inventoryRow(connection, owner, instance);
+    boolean hasExpireTime = hasExpireTime(connection);
+    FeatureDb.InvRow item = inventoryRow(connection, owner, instance, hasExpireTime);
     long uid = StockIdentity.owned(connection, owner, instance);
-    byte[] nativeBytes = nativeEncoding(connection, item);
+    byte[] nativeBytes = nativeEncoding(connection, item, hasExpireTime);
     rejectReferenced(connection, instance, uid);
+    String selectFields = hasExpireTime ? FIELDS : LEGACY_SELECT_FIELDS;
     String insert = "INSERT INTO p14_salvage_recovery(uid,fee,native_bytes," + FIELDS
-        + ") SELECT ?,?,?," + FIELDS + " FROM character_inventory WHERE id=? AND character_id=? AND "
+        + ") SELECT ?,?,?," + selectFields + " FROM character_inventory WHERE id=? AND character_id=? AND "
         + "((COALESCE(item_serial_hi,0)<<32) | (item_serial & 4294967295))=?";
     requireOne(EconomyTransaction.change(connection, insert, uid, fee, nativeBytes, instance, owner, uid));
     long ticket = EconomyTransaction.lastId(connection);
@@ -131,6 +188,13 @@ final class SalvageVaultSnapshot {
       String reference = "SELECT count(*) FROM " + related + " WHERE instance=?";
       if (StockIdentity.table(connection, related) && count(connection, reference, id) != 0) {
         throw new IllegalArgumentException("Dye or wear relations are not recoverable yet");
+      }
+    }
+    for (TableRef ref : UNSUPPORTED_EXTENSION_TABLES) {
+      String reference = "SELECT count(*) FROM " + ref.table() + " WHERE " + ref.idColumn() + "=?";
+      if (StockIdentity.table(connection, ref.table()) && count(connection, reference, id) != 0) {
+        throw new IllegalArgumentException(
+            "Extended progression state (" + ref.table() + ") is not recoverable yet");
       }
     }
   }
@@ -160,6 +224,48 @@ final class SalvageVaultSnapshot {
         FROM character_inventory c LEFT JOIN economy_enhance_pity p ON c.id=p.instance_id
         WHERE c.id=? AND c.character_id=?
         """, ticket, instance, owner));
+    saveEnchants(connection, ticket, owner, instance);
+    saveSockets(connection, ticket, owner, instance);
+  }
+
+  private static void saveEnchants(Connection connection, long ticket, long owner, long instance)
+      throws SQLException {
+    if (!TradeModels.tableExists(connection, "character_item_enchants")) {
+      return;
+    }
+    String wrongOwner =
+        "SELECT count(*) FROM character_item_enchants WHERE inventory_id=? AND character_id<>?";
+    if (count(connection, wrongOwner, instance, owner) != 0) {
+      throw new IllegalArgumentException("Unknown enchant identity");
+    }
+    EconomyTransaction.change(connection, """
+        INSERT INTO p14_salvage_recovery_enchant(
+          ticket,slot_index,enchant_id,scroll_item_id,grade,stat_key,
+          increase_type,stat_value,relative_rate,market_product_id,applied_at)
+        SELECT ?,slot_index,enchant_id,scroll_item_id,grade,stat_key,
+          increase_type,stat_value,relative_rate,market_product_id,applied_at
+        FROM character_item_enchants WHERE inventory_id=? AND character_id=?
+        """, ticket, instance, owner);
+  }
+
+  private static void saveSockets(Connection connection, long ticket, long owner, long instance)
+      throws SQLException {
+    if (!TradeModels.tableExists(connection, "p12_item_jewel_sockets")) {
+      return;
+    }
+    String wrongOwner =
+        "SELECT count(*) FROM p12_item_jewel_sockets WHERE item_row_id=? AND character_id<>?";
+    if (count(connection, wrongOwner, instance, owner) != 0) {
+      throw new IllegalArgumentException("Unknown jewel socket identity");
+    }
+    EconomyTransaction.change(connection, """
+        INSERT INTO p14_salvage_recovery_socket(
+          ticket,socket_count,primary_socket_shape_id,secondary_socket_shape_id,
+          primary_jewel_id,secondary_jewel_id,updated_at)
+        SELECT ?,socket_count,primary_socket_shape_id,secondary_socket_shape_id,
+          primary_jewel_id,secondary_jewel_id,updated_at
+        FROM p12_item_jewel_sockets WHERE item_row_id=? AND character_id=?
+        """, ticket, instance, owner);
   }
 
   static Ticket stored(Connection connection, long owner, long ticket) throws SQLException {
@@ -201,7 +307,9 @@ final class SalvageVaultSnapshot {
   }
 
   static void restore(Connection connection, Ticket stored) throws SQLException {
-    String insert = "INSERT INTO character_inventory(" + FIELDS + ") SELECT " + FIELDS
+    boolean hasExpireTime = hasExpireTime(connection);
+    String restoreFields = hasExpireTime ? FIELDS : LEGACY_FIELDS;
+    String insert = "INSERT INTO character_inventory(" + restoreFields + ") SELECT " + restoreFields
         + " FROM p14_salvage_recovery WHERE ticket=? AND character_id=?";
     requireOne(EconomyTransaction.change(connection, insert, stored.id(), stored.owner()));
     EconomyTransaction.change(connection, """
@@ -209,9 +317,61 @@ final class SalvageVaultSnapshot {
         SELECT ?,kind,status_key,value,source FROM p14_salvage_recovery_status WHERE ticket=?
         """, stored.item().id(), stored.id());
     restorePity(connection, stored);
+    restoreEnchants(connection, stored);
+    restoreSockets(connection, stored);
     StockIdentity.assertStack(connection, stored.owner(), stored.uid(), stored.item().itemId(), 1);
-    if (!Arrays.equals(stored.nativeBytes(), nativeEncoding(connection, stored.item()))) {
+    if (!Arrays.equals(stored.nativeBytes(), nativeEncoding(connection, stored.item(), hasExpireTime))) {
       throw new IllegalArgumentException("Native inventory encoding changed; restore rolled back");
+    }
+  }
+
+  private static void restoreEnchants(Connection connection, Ticket stored) throws SQLException {
+    if (!TradeModels.tableExists(connection, "p14_salvage_recovery_enchant")) {
+      return;
+    }
+    long expected = count(connection,
+        "SELECT count(*) FROM p14_salvage_recovery_enchant WHERE ticket=?", stored.id());
+    if (expected == 0) {
+      return;
+    }
+    if (!TradeModels.tableExists(connection, "character_item_enchants")) {
+      throw new SQLException("Missing character_item_enchants table for recovery");
+    }
+    int restored = EconomyTransaction.change(connection, """
+        INSERT INTO character_item_enchants(
+          character_id,inventory_id,slot_index,enchant_id,scroll_item_id,grade,stat_key,
+          increase_type,stat_value,relative_rate,market_product_id,applied_at)
+        SELECT ?,?,slot_index,enchant_id,scroll_item_id,grade,stat_key,
+          increase_type,stat_value,relative_rate,market_product_id,applied_at
+        FROM p14_salvage_recovery_enchant WHERE ticket=?
+        """, stored.owner(), stored.item().id(), stored.id());
+    if (restored != expected) {
+      throw new SQLException("Recovery enchant record not restored completely");
+    }
+  }
+
+  private static void restoreSockets(Connection connection, Ticket stored) throws SQLException {
+    if (!TradeModels.tableExists(connection, "p14_salvage_recovery_socket")) {
+      return;
+    }
+    long expected = count(connection,
+        "SELECT count(*) FROM p14_salvage_recovery_socket WHERE ticket=?", stored.id());
+    if (expected == 0) {
+      return;
+    }
+    if (!TradeModels.tableExists(connection, "p12_item_jewel_sockets")) {
+      throw new SQLException("Missing p12_item_jewel_sockets table for recovery");
+    }
+    int restored = EconomyTransaction.change(connection, """
+        INSERT INTO p12_item_jewel_sockets(
+          character_id,item_row_id,socket_count,primary_socket_shape_id,
+          secondary_socket_shape_id,primary_jewel_id,secondary_jewel_id,updated_at)
+        SELECT ?,?,socket_count,primary_socket_shape_id,
+          secondary_socket_shape_id,primary_jewel_id,secondary_jewel_id,updated_at
+        FROM p14_salvage_recovery_socket WHERE ticket=?
+        """, stored.owner(), stored.item().id(), stored.id());
+    if (restored != expected) {
+      throw new SQLException("Recovery socket record not restored completely");
     }
   }
 
@@ -237,14 +397,16 @@ final class SalvageVaultSnapshot {
     }
   }
 
-  private static FeatureDb.InvRow inventoryRow(Connection connection, long owner, long id) throws SQLException {
-    String sql = """
+  private static FeatureDb.InvRow inventoryRow(
+      Connection connection, long owner, long id, boolean hasExpireTime) throws SQLException {
+    StringBuilder sql = new StringBuilder("""
         SELECT v.slot_index,v.tab,v.item_row_id,v.item_id,v.option_choice
         FROM character_inventory v JOIN ItemInfo info ON v.item_row_id=info.row_id AND v.item_id=info.Id
-        WHERE v.id=? AND v.character_id=? AND v.stack_count=1 AND v.equipped=0 AND
-              v.slot_index>=0 AND (v.expire_time IS NULL OR v.expire_time='')
-        """;
-    try (var read = connection.prepareStatement(sql)) {
+        WHERE v.id=? AND v.character_id=? AND v.stack_count=1 AND v.equipped=0 AND v.slot_index>=0""");
+    if (hasExpireTime) {
+      sql.append(" AND (v.expire_time IS NULL OR v.expire_time='')");
+    }
+    try (var read = connection.prepareStatement(sql.toString())) {
       read.setLong(1, id);
       read.setLong(2, owner);
       try (var row = read.executeQuery()) {
@@ -257,8 +419,11 @@ final class SalvageVaultSnapshot {
     }
   }
 
-  private static byte[] nativeEncoding(Connection connection, FeatureDb.InvRow row) {
-    var props = InventoryItemBusiness.inventory(connection, row, 1);
+  private static byte[] nativeEncoding(
+      Connection connection, FeatureDb.InvRow row, boolean hasExpireTime) throws SQLException {
+    var props = hasExpireTime
+        ? InventoryItemBusiness.inventory(connection, row, 1)
+        : legacyInventoryProps(connection, row);
     if (!"".equals(props.get("PrimaryJewelId")) || !"".equals(props.get("SecondaryJewelId"))
         || !List.of().equals(props.get("IdentifiedOptions"))) {
       throw new IllegalArgumentException("Uncertified native jewel/identify payload");
@@ -268,6 +433,82 @@ final class SalvageVaultSnapshot {
       throw new IllegalArgumentException("Invalid recovery wire witness");
     }
     return bytes;
+  }
+
+  private static Map<String, Object> legacyInventoryProps(
+      Connection connection, FeatureDb.InvRow row) throws SQLException {
+    String sql = """
+        SELECT v.character_id,v.item_id,v.tab,v.grade,v.durability,v.enhance_level,
+               i.EquipInfo_MaxDurability
+        FROM character_inventory v
+        LEFT JOIN ItemInfo i ON i.row_id=(SELECT MIN(j.row_id) FROM ItemInfo j WHERE j.Id=v.item_id)
+        WHERE v.id=?""";
+    try (var query = connection.prepareStatement(sql)) {
+      query.setLong(1, row.id());
+      try (var rows = query.executeQuery()) {
+        if (!rows.next()) {
+          throw new IllegalStateException("Missing legacy inventory row: " + row.id());
+        }
+        if (!row.itemId().equals(rows.getString("item_id")) || row.tab() != rows.getInt("tab")) {
+          throw new IllegalStateException("Inventory identity changed: " + row.id());
+        }
+        String grade = rows.getString("grade");
+        if (grade == null || grade.isBlank()) {
+          throw new IllegalStateException("Missing persisted inventory grade: " + row.id());
+        }
+        float durability = rows.getFloat("durability");
+        float maxDurability = parseMaxDurability(rows.getString("EquipInfo_MaxDurability"), durability);
+        long characterId = rows.getLong("character_id");
+        Map<String, Float> status = readInstanceValues(connection, row.id(), "STATUS");
+        Map<String, Float> enhance = readInstanceValues(connection, row.id(), "ENHANCE");
+        var enchants = EnchantService.loadWireEnchants(connection, characterId, row.id());
+        var props = NativeItemCodec.basic(
+            ItemHash.of(row.itemId()), row.id(), 1, grade, durability, maxDurability,
+            status, LEGACY_NO_LOCK, LEGACY_NO_EXPIRATION, enchants);
+        props.put("EnhanceLevel", (long) rows.getInt("enhance_level"));
+        props.put("EnhanceFactors", enhance.entrySet().stream()
+            .map(e -> Map.<String, Object>of("Key", e.getKey(), "Value", e.getValue()))
+            .toList());
+        return props;
+      }
+    }
+  }
+
+  private static float parseMaxDurability(String value, float fallback) {
+    float parsed = value != null && !value.isBlank() ? Float.parseFloat(value) : fallback;
+    if (!Float.isFinite(parsed) || parsed < 0.0F) {
+      throw new IllegalArgumentException("Invalid database maximum durability");
+    }
+    return parsed;
+  }
+
+  private static Map<String, Float> readInstanceValues(
+      Connection connection, long instance, String kind) throws SQLException {
+    var values = new TreeMap<String, Float>();
+    String sql = "SELECT status_key,value FROM equipment_instance_status "
+        + "WHERE instance_id=? AND kind=? ORDER BY status_key";
+    try (var query = connection.prepareStatement(sql)) {
+      query.setLong(1, instance);
+      query.setString(2, kind);
+      try (var rows = query.executeQuery()) {
+        while (rows.next()) {
+          values.put(rows.getString(1), rows.getFloat(2));
+        }
+      }
+    }
+    return values;
+  }
+
+  private static boolean hasExpireTime(Connection connection) throws SQLException {
+    try (var statement = connection.createStatement();
+        var rows = statement.executeQuery("PRAGMA table_info(character_inventory)")) {
+      while (rows.next()) {
+        if ("expire_time".equalsIgnoreCase(rows.getString("name"))) {
+          return true;
+        }
+      }
+    }
+    return false;
   }
 
   static long count(Connection connection, String sql, Object... args) throws SQLException {

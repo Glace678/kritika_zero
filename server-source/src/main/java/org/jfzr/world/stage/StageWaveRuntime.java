@@ -33,22 +33,36 @@ public final class StageWaveRuntime {
   private StageWaveEngine engine;
   private StageObjectTimeline objects;
 
-  public boolean needsClearCheck(Session session) {
+  private ClearSnapshot matchedSnapshot(Session session) {
     var current = snapshot;
-    return current != null && current.guarded() && session != null
-        && session.stageRoom().waves() == this && current.binding().matches(session);
+    return current != null && session != null && session.stageRoom().waves() == this
+        && current.binding().matches(session) ? current : null;
+  }
+
+  public boolean isBound(Session session) {
+    return matchedSnapshot(session) != null;
+  }
+
+  public boolean needsClearCheck(Session session) {
+    if (session == null || session.villageEntry() || session.stageRoom().combat().hasTower()) {
+      return false;
+    }
+    var current = matchedSnapshot(session);
+    return current == null || current.guarded();
   }
 
   public boolean blocksClear(Session session, Map<String, Integer> deaths) {
-    var current = snapshot;
-    if (current == null || session == null || session.stageRoom().waves() != this
-        || !current.binding().matches(session)) {
+    if (session == null || session.villageEntry() || session.stageRoom().combat().hasTower()) {
       return false;
+    }
+    var current = matchedSnapshot(session);
+    if (current == null) {
+      return true;
     }
     var bound = current.binding();
     var failure = StageWaveEngine.failure(bound.definition(), bound.sector(), System.nanoTime() - bound.started(),
         session.stageRoom().metrics().deathCount(), deaths);
-    if (failure != StageWaveEngine.Reason.READY || current.waiting()) {
+    if (failure != StageWaveEngine.Reason.READY || current.waiting() || current.remainingLocations() > 0) {
       return true;
     }
     for (var front : current.fronts()) {
@@ -153,7 +167,9 @@ public final class StageWaveRuntime {
   private void refresh(Binding bound) {
     Set<String> retired = objects == null ? Set.of() : objects.scripted();
     var fronts = engine.fronts();
-    snapshot = new ClearSnapshot(bound, fronts, retired, objects != null && objects.waiting(fronts));
+    int totalLocations = bound.definition().sectors().get(bound.sector()).locations().size();
+    int remaining = Math.max(0, totalLocations - emittedLocations.size());
+    snapshot = new ClearSnapshot(bound, fronts, retired, objects != null && objects.waiting(fronts), remaining);
   }
 
   /** 只登记实际生成的原生对象，按索引生成后又被任务场景替代的对象不获得许可。 */
@@ -323,6 +339,7 @@ public final class StageWaveRuntime {
       for (var actor : actors) {
         emit(context, bound, actor, null);
       }
+      refresh(bound);
       return actors.size();
     } catch (RuntimeException failure) {
       invalidate();
