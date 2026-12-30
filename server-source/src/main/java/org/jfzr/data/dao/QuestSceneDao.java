@@ -10,7 +10,6 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -18,6 +17,7 @@ import java.util.Objects;
 import java.util.Set;
 import org.jfzr.data.Database;
 import org.jfzr.protocol.SdbSectorReader;
+import org.jfzr.world.quest.QuestNpcScope;
 
 public final class QuestSceneDao {
   private final Database db;
@@ -34,18 +34,14 @@ public final class QuestSceneDao {
       int inputSceneryIndex) {
     QuestDao.Snapshot snapshot = new QuestDao(this.db).snapshot(sceneryId);
     QuestRuntimeDao questRuntimeDao = new QuestRuntimeDao(this.db);
+    QuestRulesDao questRulesDao = new QuestRulesDao(this.db);
     Set<String> members = new HashSet<>();
     for (QuestDao.Active active : snapshot.active()) {
       if (!"ACCEPTED".equals(active.state())
           || !questRuntimeDao.allowsDifficulty(active.questId(), inputSceneryIndex)) {
         continue;
       }
-      for (QuestDao.Objective objective : active.objectives()) {
-        if ("ID".equals(objective.type()) && objective.remaining() > 0
-            && approved(objective.approvedStages(), sceneryKey)) {
-          members.add(objective.key());
-        }
-      }
+      collectApprovedSceneryMembers(members, active, questRulesDao, sceneryKey);
     }
     if (members.isEmpty()) {
       return null;
@@ -189,10 +185,43 @@ public final class QuestSceneDao {
     }
   }
 
-  private static boolean approved(String approvedKey, String inputApprovedKey) {
-    return approvedKey == null
-        || approvedKey.isBlank()
-        || Arrays.asList(approvedKey.split("\\|", -1)).contains(inputApprovedKey);
+  static boolean approved(String approvedKey, String inputApprovedKey) {
+    return QuestNpcScope.containsStage(approvedKey, inputApprovedKey);
+  }
+
+  private static void collectApprovedSceneryMembers(
+      Set<String> members,
+      QuestDao.Active active,
+      QuestRulesDao questRulesDao,
+      String stage) {
+    QuestRulesDao.Rule rule = null;
+    boolean ruleLoaded = false;
+    for (QuestDao.Objective objective : active.objectives()) {
+      if (!"ID".equals(objective.type()) || objective.remaining() <= 0) {
+        continue;
+      }
+      if (isBlank(objective.approvedStages()) && !ruleLoaded) {
+        rule = questRulesDao.find(active.questId());
+        ruleLoaded = true;
+      }
+      if (objectiveApproved(objective, rule, stage)) {
+        members.add(objective.key());
+      }
+    }
+  }
+
+  private static boolean objectiveApproved(
+      QuestDao.Objective objective, QuestRulesDao.Rule rule, String stage) {
+    if (!isBlank(objective.approvedStages())) {
+      return approved(objective.approvedStages(), stage);
+    }
+    String authoritative =
+        QuestNpcScope.authoritativeStages(rule, objective.key(), objective.required(), stage);
+    return approved(authoritative, stage);
+  }
+
+  private static boolean isBlank(String value) {
+    return value == null || value.isBlank();
   }
 
   private static void markNpc(
@@ -320,8 +349,8 @@ public final class QuestSceneDao {
       throws Exception {
     for (QuestDao.Objective objective : active.objectives()) {
       if (objective.remaining() > 0
-          && approved(objective.approvedStages(), targetSectorsKey)
-          && "ID".equals(objective.type())) {
+          && "ID".equals(objective.type())
+          && objectiveApproved(objective, rule, targetSectorsKey)) {
         markNpc(members, localEntries, objective.key());
 
         markConfiguredSectors(
