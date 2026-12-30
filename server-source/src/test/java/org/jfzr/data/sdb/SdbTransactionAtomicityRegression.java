@@ -235,9 +235,19 @@ public final class SdbTransactionAtomicityRegression {
 
   private static void seedShopTables(Database db) throws SQLException {
     try (Connection conn = db.open(); var stmt = conn.createStatement()) {
-      stmt.execute("CREATE TABLE ShopInfo (row_id INTEGER PRIMARY KEY, Id TEXT, src_file TEXT)");
-      stmt.execute("INSERT INTO ShopInfo VALUES (1, 'SHOP_A', 'Shop_BASE.xml')");
-      stmt.execute("INSERT INTO ShopInfo VALUES (2, 'SHOP_A', 'Shop_CN.xml')");
+      stmt.execute(
+          "CREATE TABLE ShopInfo ("
+              + "row_id INTEGER PRIMARY KEY, "
+              + "Id TEXT, "
+              + "src_file TEXT, "
+              + "ShopType TEXT, "
+              + "TargetVillage TEXT, "
+              + "ArenaId TEXT, "
+              + "SellItems_Id TEXT)");
+      stmt.execute(
+          "INSERT INTO ShopInfo VALUES (1, 'SHOP_A', 'Shop_BASE.xml', 'NORMAL', 'V1', '', '')");
+      stmt.execute(
+          "INSERT INTO ShopInfo VALUES (2, 'SHOP_A', 'Shop_CN.xml', 'NORMAL', 'V1', '', '')");
 
       stmt.execute(
           "CREATE TABLE LimitedNpcShopItemInfo "
