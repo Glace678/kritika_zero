@@ -100,7 +100,8 @@ public final class P12EventSessionService {
         return;
       }
       if ("PreventLeavingSystem".equals(systemName)) {
-        EventRequests.timeAttack(stateDao, characterId, packet);
+        P12PreventLeavingTimeAttackService.handle(
+            stateDao, characterId, clientSession, packet, overrides);
         return;
       }
       if ("EventSystem".equals(systemName)) {
