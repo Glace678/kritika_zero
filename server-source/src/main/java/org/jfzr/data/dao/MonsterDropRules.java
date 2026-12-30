@@ -5,8 +5,6 @@
 package org.jfzr.data.dao;
 
 import java.sql.Connection;
-import java.sql.PreparedStatement;
-import java.sql.ResultSet;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -132,29 +130,5 @@ final class MonsterDropRules {
       throw new IllegalArgumentException("Missing NPC Gold scalar: " + requiredKey);
     }
     return doubleValue;
-  }
-
-  static QuestRulesDao.Value readConfiguredDropRule(
-      Connection connection, String text, String localDeathKey, String localValue)
-      throws Exception {
-    QuestRulesDao.Value value5;
-    try (PreparedStatement findMonsterLootRule =
-        connection.prepareStatement(
-            "SELECT definition_xml FROM monster_loot_rule WHERE rule_id=? AND difficulty=? AND rank=?")) {
-      findMonsterLootRule.setString(1, text);
-      findMonsterLootRule.setString(2, localDeathKey);
-      findMonsterLootRule.setString(3, localValue);
-
-      try (ResultSet rows2 = findMonsterLootRule.executeQuery()) {
-        if (!rows2.next()) {
-          throw new IllegalArgumentException(
-              "Missing enabled CN loot rule: " + text + "/" + localDeathKey + "/" + localValue);
-        }
-
-        value5 = QuestRulesDao.parse(rows2.getString(1));
-      }
-    }
-
-    return value5;
   }
 }
