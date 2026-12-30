@@ -54,6 +54,37 @@ final class TradeEscrowStore {
     return session;
   }
 
+  static TradeSession requireCancelParticipant(Connection conn, long actorId, String tradeId)
+      throws SQLException {
+    TradeSession session = loadSession(conn, tradeId);
+    if (session.initiatorId() == actorId || session.partnerId() == actorId) {
+      return session;
+    }
+    if ("PENDING".equals(session.status()) && isActivePendingTarget(conn, actorId, session)) {
+      return session;
+    }
+    throw new IllegalArgumentException("Caller is not a trade participant");
+  }
+
+  private static boolean isActivePendingTarget(
+      Connection conn, long actorId, TradeSession session) throws SQLException {
+    String expectedTarget = session.targetName() == null ? "" : session.targetName().trim();
+    if (expectedTarget.isEmpty()) {
+      return false;
+    }
+    String sql = "SELECT name FROM game_character WHERE id=? AND delete_at IS NULL LIMIT 1";
+    try (PreparedStatement stmt = conn.prepareStatement(sql)) {
+      stmt.setLong(1, actorId);
+      try (ResultSet rows = stmt.executeQuery()) {
+        if (!rows.next()) {
+          return false;
+        }
+        String actorName = rows.getString(1);
+        return actorName != null && expectedTarget.equals(actorName.trim());
+      }
+    }
+  }
+
   static TradeSession requireOpenParticipant(Connection conn, long actorId, String tradeId)
       throws SQLException {
     TradeSession session = requireParticipant(conn, actorId, tradeId);

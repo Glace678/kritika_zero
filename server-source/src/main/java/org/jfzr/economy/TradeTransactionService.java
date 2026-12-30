@@ -147,7 +147,7 @@ public final class TradeTransactionService {
           long now = nowMillis() / 1000L;
           expireStalePendingInTx(connection, now - pendingTtlSec());
           requireNoActiveTrade(connection, initiatorId);
-          requireTargetAvailable(connection, safeTarget);
+          requireTargetAvailable(connection, initiatorId, safeTarget);
           String tradeId = "tr-" + initiatorId + "-" + UUID.randomUUID();
           EconomyTransaction.change(
               connection,
@@ -165,20 +165,30 @@ public final class TradeTransactionService {
     }
   }
 
-  private static void requireTargetAvailable(Connection conn, String safeTarget)
+  private static void requireTargetAvailable(Connection conn, long initiatorId, String safeTarget)
       throws SQLException {
+    long targetId = resolveActiveTargetId(conn, safeTarget);
+    if (targetId == initiatorId) {
+      throw new IllegalArgumentException("Cannot initiate trade with self");
+    }
     String pendingSql =
         "SELECT trade_id FROM trade_sessions WHERE target_name=? AND status='PENDING' LIMIT 1";
     if (!queryStringColumn(conn, pendingSql, safeTarget).isEmpty()) {
       throw new IllegalArgumentException("Target already has pending trade invite: " + safeTarget);
     }
+    requireNoActiveTrade(conn, targetId);
+  }
+
+  private static long resolveActiveTargetId(Connection conn, String safeTarget)
+      throws SQLException {
     String targetSql = "SELECT id FROM game_character WHERE name=? AND delete_at IS NULL LIMIT 1";
     try (PreparedStatement stmt = conn.prepareStatement(targetSql)) {
       stmt.setString(1, safeTarget);
       try (ResultSet rows = stmt.executeQuery()) {
-        if (rows.next()) {
-          requireNoActiveTrade(conn, rows.getLong(1));
+        if (!rows.next()) {
+          throw new IllegalArgumentException("Inactive or unknown target character: " + safeTarget);
         }
+        return rows.getLong(1);
       }
     }
   }
@@ -444,7 +454,7 @@ public final class TradeTransactionService {
         db,
         connection -> {
           ensureSchema(connection);
-          TradeSession session = requireParticipant(connection, actorId, tradeId);
+          TradeSession session = requireCancelParticipant(connection, actorId, tradeId);
           if ("COMMITTED".equals(session.status()) || "ROLLED_BACK".equals(session.status())) {
             throw new IllegalArgumentException("Trade already finalized");
           }
@@ -595,7 +605,23 @@ public final class TradeTransactionService {
     String sql = "SELECT trade_id FROM trade_sessions WHERE (initiator_id=? OR partner_id=?) "
         + "AND status IN ('PENDING','OPEN','FIRST_CONFIRMED') LIMIT 1";
     List<String> ids = queryStringColumn(conn, sql, characterId, characterId);
-    return ids.isEmpty() ? null : ids.getFirst();
+    if (!ids.isEmpty()) {
+      return ids.getFirst();
+    }
+    return findPendingInviteIdForCharacter(conn, characterId);
+  }
+
+  private static String findPendingInviteIdForCharacter(Connection conn, long characterId)
+      throws SQLException {
+    String nameSql = "SELECT name FROM game_character WHERE id=? AND delete_at IS NULL LIMIT 1";
+    List<String> names = queryStringColumn(conn, nameSql, characterId);
+    if (names.isEmpty() || names.getFirst() == null || names.getFirst().isBlank()) {
+      return null;
+    }
+    String pendingSql = "SELECT trade_id FROM trade_sessions WHERE target_name=? "
+        + "AND status='PENDING' ORDER BY created_at DESC LIMIT 1";
+    List<String> pending = queryStringColumn(conn, pendingSql, names.getFirst().trim());
+    return pending.isEmpty() ? null : pending.getFirst();
   }
 
   public List<EscrowedItem> listEscrowedItems(String tradeId) throws Exception {
