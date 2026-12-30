@@ -204,9 +204,12 @@ public final class WorldBossService {
       ensureSchema(conn);
       expireOverdueTx(conn, nowSec);
       Optional<BossInstance> existing = findByWindow(conn, bossIndex, ws);
-      if (existing.isPresent() && existing.get().windowEndEpoch() == we) {
-        tx.commit();
-        return existing.get();
+      if (existing.isPresent()) {
+        if (existing.get().windowEndEpoch() == we) {
+          tx.commit();
+          return existing.get();
+        }
+        throw new IllegalStateException("Conflicting world boss window for same start time");
       }
       if (hasOverlappingActive(conn, ws, we)) {
         throw new IllegalStateException("Overlapping active world boss window");
@@ -229,7 +232,7 @@ public final class WorldBossService {
       long we)
       throws SQLException {
     String ins =
-        "INSERT OR IGNORE INTO wb_instances"
+        "INSERT INTO wb_instances"
             + "(boss_index,boss_level,stage_id,npc_id,max_hp,current_hp,status,window_start,window_end)"
             + " VALUES(?,?,?,?,?,?,'ACTIVE',?,?)";
     try (PreparedStatement ps = conn.prepareStatement(ins)) {
@@ -241,7 +244,9 @@ public final class WorldBossService {
       ps.setLong(6, maxHp);
       ps.setLong(7, ws);
       ps.setLong(8, we);
-      ps.executeUpdate();
+      if (ps.executeUpdate() != 1) {
+        throw new IllegalStateException("Failed to insert world boss instance");
+      }
     }
   }
 
