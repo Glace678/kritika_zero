@@ -69,15 +69,49 @@ final class StageClearPublicationCases {
     return PhaseBStageReplayRegression.queryInt(db, "SELECT COUNT(*) FROM " + table);
   }
 
-  private static void completeBossClear(Session session, int bossSerial) {
+  private static void completeBossClear(Session session, int bossSerial) throws Exception {
     var combat = session.stageRoom().combat();
     combat.resetSectorClear();
     session.combatSector("Sector03");
     session.combatBossSector(true);
+    bindMinimalBossSector(session, session.currentStage(), "Sector03");
     combat.setBossSerial(bossSerial);
     boolean cleared = combat.onMonsterDeath(session, bossSerial);
     PhaseBStageReplayRegression.check(cleared && combat.settlementDone(),
         "authoritative boss death published settlementDone");
+  }
+
+  private static void bindMinimalBossSector(Session session, String stageId, String sectorId)
+      throws Exception {
+    var dir = java.nio.file.Files.createTempDirectory("clear-pub-stage-");
+    try {
+      var dbDir = dir.resolve("Common/Database");
+      java.nio.file.Files.createDirectories(dbDir.resolve("Stage"));
+      java.nio.file.Files.writeString(
+          dbDir.resolve("Stage/" + stageId + ".xml"),
+          "<allm><Stage><item type=\"Apple::Sdb::StageInfo\">"
+              + "<Id value=\"" + stageId + "\"/><StageType value=\"Normal\"/>"
+              + "<StartingSectorId value=\"" + sectorId + "\"/><StartingPosition value=\"(0,0)\"/>"
+              + "<Level value=\"1\"/><Sectors><item type=\"Apple::Sdb::Sector\">"
+              + "<Id value=\"" + sectorId + "\"/><SectorPath value=\"/Test/S3\"/>"
+              + "<SectorCenterPosition value=\"(0,0,0)\"/><IsBossSector value=\"true\"/>"
+              + "</item></Sectors></item></Stage></allm>");
+      java.nio.file.Files.writeString(
+          dbDir.resolve("StageList.xml"),
+          "<allm><StageList><item type=\"resource\" value=\"/Database/Stage/"
+              + stageId + ".xml\"/></StageList></allm>");
+      var catalog = org.jfzr.world.stage.UniversalStageCatalog.load(dir);
+      session.stageRoom().waves().bind(session, catalog, System.nanoTime());
+    } finally {
+      try (var walk = java.nio.file.Files.walk(dir)) {
+        walk.sorted(java.util.Comparator.reverseOrder()).forEach(path -> {
+          try {
+            java.nio.file.Files.deleteIfExists(path);
+          } catch (Exception ignored) {
+          }
+        });
+      }
+    }
   }
 
   static void verify(

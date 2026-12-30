@@ -125,7 +125,11 @@ public final class StageSameStageReentryRegression {
     require(!combat.settlementDone(), "new room settlementDone must be false");
     require(session.stageRoom().transfers().confirmedTarget(session) == null,
         "transfer history must be reset");
-    require(!session.stageRoom().waves().needsClearCheck(session), "wave runtime must be reset");
+    require(!session.stageRoom().waves().isBound(session), "wave runtime must be reset");
+    require(session.stageRoom().waves().needsClearCheck(session),
+        "unbound dungeon room must fail-closed on needsClearCheck");
+    require(session.stageRoom().waves().blocksClear(session, Map.of()),
+        "unbound dungeon room must fail-closed on blocksClear");
     require(countDungeonEntries(db, 1L, STAGE, "CHALLENGE") == entriesBefore + 1,
         "recordEntry must record high-difficulty re-entry");
 
