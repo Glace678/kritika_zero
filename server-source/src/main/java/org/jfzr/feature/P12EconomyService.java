@@ -117,7 +117,9 @@ public final class P12EconomyService {
     if (handleBettingAndLucky(stateDao, characterId, packet, overrides)) {
       return;
     }
-    P12CashShop.handleCashShop(stateDao, characterId, packet.opcode(), packet, overrides);
+    if ("CashShopSystem".equals(systemName)) {
+      P12CashShop.handleCashShop(stateDao, characterId, packet.opcode(), packet, overrides);
+    }
   }
 
   public static void clearArbitrageCache(Database database) { P12MarketAudit.clearArbitrageCache(database); }

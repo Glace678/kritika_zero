@@ -128,7 +128,9 @@ final class P12CashShop {
               stateDao, characterId, targetOpcode, oidProduct, PERIOD_PKG_QUOTA);
       overrides.put("Result", status.buyable() ? 0 : 1);
       overrides.put("RemainDate", status.remainDays());
+      return;
     }
+    overrides.put("Result", 1);
   }
 
   private static boolean handleCashShopEntitlements(
