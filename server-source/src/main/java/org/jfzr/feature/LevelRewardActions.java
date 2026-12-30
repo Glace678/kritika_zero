@@ -24,6 +24,8 @@ import org.jfzr.session.Session;
 public final class LevelRewardActions {
   private static final int RESULT_OK = 0;
   private static final int RESULT_DUPLICATE = 1;
+  private static final int MIN_CLAIMABLE_LEVEL = 2;
+  private static final int MAX_CLAIMABLE_LEVEL = 100;
 
   public record DailyClaim(
       int resultCode, long ticks, String businessDay, ProgressionRewardGrantor.GrantResult grant) {}
@@ -79,7 +81,7 @@ public final class LevelRewardActions {
       throws Exception {
     var packetReader = new PacketReader(NativeRequestEnvelope.payload(packet, 4, 4));
     int level = (int) packetReader.u32();
-    if (level < 1 || level > 100) {
+    if (level < MIN_CLAIMABLE_LEVEL || level > MAX_CLAIMABLE_LEVEL) {
       throw new IllegalArgumentException("Invalid reward level");
     }
 
@@ -99,7 +101,7 @@ public final class LevelRewardActions {
 
   public static LevelClaim claimLevelRewardAtomic(Database db, long owner, int level)
       throws Exception {
-    if (owner <= 0 || level < 1 || level > 100) {
+    if (owner <= 0 || level < MIN_CLAIMABLE_LEVEL || level > MAX_CLAIMABLE_LEVEL) {
       throw new IllegalArgumentException("Invalid reward level");
     }
     try (var connection = db.open();

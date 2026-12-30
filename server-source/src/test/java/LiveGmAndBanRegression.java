@@ -119,12 +119,13 @@ public final class LiveGmAndBanRegression {
         String csrf = extractJsonString(loginRes.body(), "csrf");
         ok(csrf != null && csrf.length() >= 16 && aCookie != null, "csrf & cookie issued");
 
-        verifyViewerWriteDenied(viewerClient, base);
+        verifyViewerWriteDenied(db, viewerClient, base);
         verifyMissingCsrf(adminClient, base, aCookie);
         verifyRates(db, adminClient, base, aCookie, csrf);
         verifyFairPlayPolicyRateRbac(db, adminClient, base, aCookie, csrf);
         String charRb = verifyCharacterEdit(db, adminClient, base, aCookie, csrf);
         verifyCharacterRollback(db, adminClient, base, aCookie, csrf, charRb);
+        verifyCharacterLevelValidation(db, adminClient, base, aCookie, csrf);
 
         verifyMailLifecycle(db, adminClient, base, aCookie, csrf);
         verifyMuteAndBroadcast(db, adminClient, base, aCookie, csrf);
@@ -140,15 +141,21 @@ public final class LiveGmAndBanRegression {
         verifyKickMuteAndRollbackGuards(db, adminClient, base, aCookie, csrf);
         verifyRoleHierarchyReservedIpAndUnbanGuards(db, sessions, adminClient, base, aCookie, csrf);
         verifyGmRoleGrantAuditActive(db);
+        verifyGmRoleCaseNormalizationAndRevocation(db, sessions, base);
         verifyHealthAndAudit(db, adminClient, base, aCookie);
         verifyConsoleSessionAudit(db, adminClient, base, aCookie, csrf);
         verifySecurityDenialAndViewAudit(db, base);
       }
       verifyMutePersistenceAcrossRestart(db, sessions);
+      verifyMailIdempotencyAndRestart(dir, sessions);
       verifyGmRoleGrantAuditOfflineAndRestart(db, sessions);
+      verifyLegacyGmRolesMigrationAndUniqueIndex(dir);
       verifyAdminBindHostIpRejection(dir);
       verifyFairPlayThresholdSnapshotAndConcurrency(dir, sessions);
       verifyAuditBeforeSideEffectsOnClosedEngine(db, sessions);
+      verifyLoginAuditFailureRollsBackSessionAndOmitsCookie(dir, sessions);
+      verifyConcurrentMuteAndReloadConsistency(dir, sessions);
+      verifyMailQuotaRestartAndRollbackConsistency(dir, sessions);
     } finally {
       cleanFixture(dir);
     }
@@ -215,10 +222,29 @@ public final class LiveGmAndBanRegression {
               + " MaxPossessionLimit INTEGER DEFAULT 0, EquipInfo_MaxDurability REAL DEFAULT 100)");
       AdminSupport.update(
           connection, "INSERT OR IGNORE INTO ItemInfo(Id) VALUES('Event_Bind_EnhanceStone')");
+      AdminSupport.update(
+          connection,
+          "CREATE TABLE IF NOT EXISTS gameplay_setting("
+              + "key TEXT PRIMARY KEY,value TEXT NOT NULL,source TEXT NOT NULL)");
+      AdminSupport.update(
+          connection,
+          "INSERT OR REPLACE INTO gameplay_setting(key,value,source) VALUES('progression.max_level','70','test')");
+      AdminSupport.update(
+          connection,
+          "CREATE TABLE IF NOT EXISTS character_exp_curve("
+              + "level INTEGER PRIMARY KEY,required_exp INTEGER NOT NULL CHECK(required_exp>0),source TEXT NOT NULL)");
+      for (int lv = 1; lv <= 70; lv++) {
+        AdminSupport.update(
+            connection,
+            "INSERT OR REPLACE INTO character_exp_curve(level,required_exp,source) VALUES(?,?,?)",
+            lv,
+            lv * 1000L,
+            "test");
+      }
     }
   }
 
-  private static void verifyViewerWriteDenied(HttpClient viewerClient, String base)
+  private static void verifyViewerWriteDenied(Database db, HttpClient viewerClient, String base)
       throws Exception {
     // 2. Viewer login cannot call POST /api/gm (RBAC 403)
     var vLogin =
@@ -241,6 +267,51 @@ public final class LiveGmAndBanRegression {
     ok(
         vWrite.statusCode() == 403,
         "viewer blocked 403 on /api/gm got=" + vWrite.statusCode() + " body=" + vWrite.body());
+
+    var vEditChar =
+        post(
+            viewerClient,
+            base + "/api/gm",
+            vCookie,
+            vCsrf,
+            form(
+                "action",
+                "edit_character",
+                "id",
+                "10",
+                "level",
+                "99",
+                "gold",
+                "8888888",
+                "cash_point",
+                "77777",
+                "vip_step",
+                "12"));
+    ok(
+        vEditChar.statusCode() == 403,
+        "viewer blocked 403 on edit_character got=" + vEditChar.statusCode());
+    try (var conn = db.open()) {
+      ok(
+          AdminSupport.scalar(conn, "SELECT level FROM game_character WHERE id=10") == 30,
+          "viewer edit_character denied leaves level unchanged");
+      ok(
+          AdminSupport.scalar(conn, "SELECT gold FROM game_character WHERE id=10") == 5000,
+          "viewer edit_character denied leaves gold unchanged");
+      ok(
+          AdminSupport.scalar(conn, "SELECT cash_point FROM account WHERE id=1") == 500,
+          "viewer edit_character denied leaves cash_point unchanged");
+      ok(
+          AdminSupport.scalar(conn, "SELECT vip_step FROM character_vip WHERE character_id=10")
+              == 2,
+          "viewer edit_character denied leaves vip_step unchanged");
+      ok(
+          AdminSupport.scalar(
+                  conn,
+                  "SELECT COUNT(*) FROM p9_admin_audit_log "
+                      + "WHERE action='access_denied' AND target='edit_character:403' AND actor='viewer'")
+              >= 1,
+          "viewer 403 edit_character persisted in p9_admin_audit_log");
+    }
   }
 
   private static void verifyMissingCsrf(HttpClient adminClient, String base, String aCookie)
@@ -520,6 +591,9 @@ public final class LiveGmAndBanRegression {
                   currentConnection, "SELECT vip_step FROM character_vip WHERE character_id=10")
               == 9,
           "vip updated");
+      ok(
+          org.jfzr.data.dao.CharacterProgressionDao.required(currentConnection, 70) > 0L,
+          "downstream progression curve available for level 70");
     }
     return charRb;
   }
@@ -552,6 +626,174 @@ public final class LiveGmAndBanRegression {
                   localConnection, "SELECT vip_step FROM character_vip WHERE character_id=10")
               == 2,
           "vip rolled back");
+    }
+  }
+
+  private static void verifyCharacterLevelValidation(
+      Database db, HttpClient adminClient, String base, String aCookie, String csrf)
+      throws Exception {
+    long auditBefore = countRowsIfTableExists(db, "p9_admin_audit_log");
+    var overCapRes =
+        post(
+            adminClient,
+            base + "/api/gm",
+            aCookie,
+            csrf,
+            form("action", "edit_character", "id", "10", "level", "100"));
+    ok(overCapRes.statusCode() == 400, "level=100 over max_level=70 rejected 400");
+    try (var conn = db.open()) {
+      ok(
+          AdminSupport.scalar(conn, "SELECT level FROM game_character WHERE id=10") == 30,
+          "over-cap level leaves game_character.level unchanged");
+      ok(
+          countRowsIfTableExists(db, "p9_admin_audit_log") == auditBefore,
+          "over-cap level writes no audit row");
+    }
+
+    try {
+      try (var conn = db.open()) {
+        AdminSupport.update(conn, "DELETE FROM character_exp_curve WHERE level=65");
+      }
+      var missingCurveRes =
+          post(
+              adminClient,
+              base + "/api/gm",
+              aCookie,
+              csrf,
+              form("action", "edit_character", "id", "10", "level", "65"));
+      ok(missingCurveRes.statusCode() == 400, "missing curve row rejected 400");
+      try (var conn = db.open()) {
+        ok(
+            AdminSupport.scalar(conn, "SELECT level FROM game_character WHERE id=10") == 30,
+            "missing curve leaves game_character.level unchanged");
+        ok(
+            countRowsIfTableExists(db, "p9_admin_audit_log") == auditBefore,
+            "missing curve writes no audit row");
+      }
+    } finally {
+      try (var conn = db.open()) {
+        AdminSupport.update(
+            conn,
+            "INSERT OR REPLACE INTO character_exp_curve(level,required_exp,source) VALUES(65,65000,'test')");
+      }
+    }
+
+    try {
+      try (var conn = db.open()) {
+        AdminSupport.update(
+            conn, "DELETE FROM gameplay_setting WHERE key='progression.max_level'");
+      }
+      var missingMaxRes =
+          post(
+              adminClient,
+              base + "/api/gm",
+              aCookie,
+              csrf,
+              form("action", "edit_character", "id", "10", "level", "50"));
+      ok(missingMaxRes.statusCode() == 400, "missing progression.max_level rejected 400");
+      try (var conn = db.open()) {
+        AdminSupport.update(
+            conn,
+            "INSERT OR REPLACE INTO gameplay_setting(key,value,source) VALUES('progression.max_level','not_a_number','test')");
+      }
+      var invalidMaxRes =
+          post(
+              adminClient,
+              base + "/api/gm",
+              aCookie,
+              csrf,
+              form("action", "edit_character", "id", "10", "level", "50"));
+      ok(invalidMaxRes.statusCode() == 400, "non-numeric progression.max_level rejected 400");
+      try (var conn = db.open()) {
+        ok(
+            AdminSupport.scalar(conn, "SELECT level FROM game_character WHERE id=10") == 30,
+            "missing/invalid max_level leaves game_character.level unchanged");
+        ok(
+            countRowsIfTableExists(db, "p9_admin_audit_log") == auditBefore,
+            "missing/invalid max_level writes no audit row");
+      }
+    } finally {
+      try (var conn = db.open()) {
+        AdminSupport.update(
+            conn,
+            "INSERT OR REPLACE INTO gameplay_setting(key,value,source) VALUES('progression.max_level','70','test')");
+      }
+    }
+
+    // Omitting level still allows editing gold without triggering level validation
+    var goldOnlyRes =
+        post(
+            adminClient,
+            base + "/api/gm",
+            aCookie,
+            csrf,
+            form("action", "edit_character", "id", "10", "gold", "5555"));
+    ok(
+        goldOnlyRes.statusCode() == 200 && goldOnlyRes.body().contains("\"ok\":true"),
+        "gold-only edit without level succeeds 200");
+    String goldOnlyRb = extractJsonString(goldOnlyRes.body(), "rollbackToken");
+    try (var conn = db.open()) {
+      ok(
+          AdminSupport.scalar(conn, "SELECT level FROM game_character WHERE id=10") == 30
+              && AdminSupport.scalar(conn, "SELECT gold FROM game_character WHERE id=10") == 5555,
+          "gold-only edit updates gold and preserves level");
+    }
+    var rbGoldOnly =
+        post(
+            adminClient,
+            base + "/api/gm",
+            aCookie,
+            csrf,
+            form("action", "rollback", "token", goldOnlyRb));
+    ok(rbGoldOnly.statusCode() == 200, "gold-only edit rolled back");
+
+    // Pre-existing over-cap character can still be edited for gold-only or corrected down to level=70
+    try {
+      try (var conn = db.open()) {
+        AdminSupport.update(conn, "UPDATE game_character SET level=100 WHERE id=10");
+      }
+      var legacyGoldRes =
+          post(
+              adminClient,
+              base + "/api/gm",
+              aCookie,
+              csrf,
+              form("action", "edit_character", "id", "10", "gold", "5100"));
+      ok(
+          legacyGoldRes.statusCode() == 200,
+          "pre-existing level=100 character can still edit gold without level");
+      String legacyGoldRb = extractJsonString(legacyGoldRes.body(), "rollbackToken");
+      ok(
+          post(
+                      adminClient,
+                      base + "/api/gm",
+                      aCookie,
+                      csrf,
+                      form("action", "rollback", "token", legacyGoldRb))
+                  .statusCode()
+              == 200,
+          "legacy gold edit rolled back");
+
+      var repairLevelRes =
+          post(
+              adminClient,
+              base + "/api/gm",
+              aCookie,
+              csrf,
+              form("action", "edit_character", "id", "10", "level", "70"));
+      ok(repairLevelRes.statusCode() == 200, "repairing level=100 down to level=70 succeeds 200");
+      try (var conn = db.open()) {
+        ok(
+            AdminSupport.scalar(conn, "SELECT level FROM game_character WHERE id=10") == 70,
+            "repaired level persisted as 70");
+        ok(
+            org.jfzr.data.dao.CharacterProgressionDao.required(conn, 70) > 0L,
+            "CharacterProgressionDao.required succeeds for repaired level 70");
+      }
+    } finally {
+      try (var conn = db.open()) {
+        AdminSupport.update(conn, "UPDATE game_character SET level=30, gold=5000 WHERE id=10");
+      }
     }
   }
 
@@ -2185,6 +2427,212 @@ public final class LiveGmAndBanRegression {
     }
   }
 
+  private static void verifyGmRoleCaseNormalizationAndRevocation(
+      Database db, SessionManager sessions, String base) throws Exception {
+    Class<?> guardsClass = Class.forName("org.jfzr.admin.GmEnforcementGuards");
+    var isProtectedMethod =
+        guardsClass.getDeclaredMethod("isProtectedAccount", java.sql.Connection.class, String.class);
+    isProtectedMethod.setAccessible(true);
+
+    LiveGmOperator.grantGmRole(db, "SuperAlice", "SUPER_ADMIN", "admin");
+    var aliceChannel = new EmbeddedChannel();
+    var aliceSession = new Session(sessions.nextId(), aliceChannel, Stage.GAME);
+    aliceSession.account("SuperAlice");
+    aliceSession.characterId(9101);
+    sessions.add(aliceSession);
+    try {
+      var statusBefore = LiveGmOperator.dispatchInGameGmCommand(aliceSession, "/gm status");
+      ok(
+          Boolean.TRUE.equals(statusBefore.get("ok")),
+          "SuperAlice granted SUPER_ADMIN can run /gm status");
+      try (var conn = db.open()) {
+        ok(
+            Boolean.TRUE.equals(isProtectedMethod.invoke(null, conn, "SuperAlice")),
+            "SuperAlice is protected while SUPER_ADMIN");
+        ok(
+            Boolean.TRUE.equals(isProtectedMethod.invoke(null, conn, "superalice")),
+            "superalice is protected while SUPER_ADMIN");
+      }
+
+      // Demote using different casing
+      LiveGmOperator.grantGmRole(db, "superalice", "VIEWER", "admin");
+      try (var conn = db.open()) {
+        var roleRows =
+            AdminSupport.rows(
+                conn,
+                "SELECT account, role FROM p9_gm_roles WHERE LOWER(account)='superalice'");
+        ok(roleRows.size() == 1, "p9_gm_roles has exactly 1 row for superalice after demotion");
+        ok(
+            "superalice".equals(roleRows.get(0).get("account"))
+                && "VIEWER".equals(roleRows.get(0).get("role")),
+            "p9_gm_roles stores normalized lowercase account with VIEWER role");
+        ok(
+            Boolean.FALSE.equals(isProtectedMethod.invoke(null, conn, "SuperAlice")),
+            "SuperAlice no longer protected after lowercase demotion");
+        ok(
+            Boolean.FALSE.equals(isProtectedMethod.invoke(null, conn, "superalice")),
+            "superalice no longer protected after lowercase demotion");
+        var auditRows =
+            AdminSupport.rows(
+                conn,
+                "SELECT before_json, after_json FROM p9_admin_audit_log "
+                    + "WHERE action='grant_gm_role' AND target='account:superalice' ORDER BY id");
+        ok(auditRows.size() == 2, "case-normalized grant and demotion wrote 2 audit rows");
+        ok(
+            String.valueOf(auditRows.get(1).get("before_json")).contains("\"role\":\"SUPER_ADMIN\"")
+                && String.valueOf(auditRows.get(1).get("after_json")).contains("\"role\":\"VIEWER\""),
+            "demotion audit accurately records SUPER_ADMIN -> VIEWER");
+        ok(LiveGmOperator.verifyAuditChain(conn), "audit chain valid after case-normalized demotion");
+      }
+
+      var statusAfter = LiveGmOperator.dispatchInGameGmCommand(aliceSession, "/gm status");
+      ok(
+          Boolean.FALSE.equals(statusAfter.get("ok"))
+              && "access_denied".equals(statusAfter.get("error")),
+          "demoted SuperAlice denied on /gm status");
+
+      var opClient = HttpClient.newHttpClient();
+      var opLogin =
+          post(
+              opClient,
+              base + "/api/login",
+              null,
+              null,
+              form("user", "operator", "password", "Oper-Strong#2026!LiveGM"));
+      ok(opLogin.statusCode() == 200, "operator login 200 for demoted SuperAlice enforcement");
+      String opCookie = extractCookie(opLogin);
+      String opCsrf = extractJsonString(opLogin.body(), "csrf");
+
+      var kickRes =
+          post(
+              opClient,
+              base + "/api/gm",
+              opCookie,
+              opCsrf,
+              form("action", "kick", "target_type", "ACCOUNT", "target_value", "SuperAlice"));
+      ok(
+          kickRes.statusCode() == 200 && kickRes.body().contains("\"ok\":true"),
+          "GM_OPERATOR can kick demoted SuperAlice got=" + kickRes.statusCode());
+      ok(aliceSession.isRevoked(), "demoted SuperAlice session revoked by GM_OPERATOR kick");
+
+      var banRes =
+          post(
+              opClient,
+              base + "/api/gm",
+              opCookie,
+              opCsrf,
+              form(
+                  "action",
+                  "ban",
+                  "target_type",
+                  "ACCOUNT",
+                  "target_value",
+                  "SuperAlice",
+                  "duration",
+                  "600",
+                  "reason",
+                  "post_demotion_enforcement"));
+      ok(
+          banRes.statusCode() == 200 && banRes.body().contains("\"ok\":true"),
+          "GM_OPERATOR can ban demoted SuperAlice got=" + banRes.statusCode());
+      ok(FairPlayBanStore.isBanned(db, "SuperAlice", 9101L, ""), "demoted SuperAlice is banned");
+    } finally {
+      sessions.remove(aliceSession);
+      aliceChannel.finishAndReleaseAll();
+    }
+  }
+
+  private static void verifyLegacyGmRolesMigrationAndUniqueIndex(Path dir) throws Exception {
+    Class<?> dataOpsClass = Class.forName("org.jfzr.admin.GmDataOperations");
+    var ensureSchemaMethod =
+        dataOpsClass.getDeclaredMethod("ensureSchema", java.sql.Connection.class);
+    ensureSchemaMethod.setAccessible(true);
+
+    Path legacyDbPath = dir.resolve("legacy-gm-roles.db");
+    try (Database legacyDb = new Database(legacyDbPath.toString());
+        var conn = legacyDb.open()) {
+      AdminSupport.update(
+          conn,
+          "CREATE TABLE p9_gm_roles("
+              + "account TEXT PRIMARY KEY, "
+              + "role TEXT NOT NULL CHECK(role IN ('SUPER_ADMIN','GM_OPERATOR','VIEWER')), "
+              + "granted_at INTEGER NOT NULL, granted_by TEXT NOT NULL)");
+      // Equal timestamp: revocation safety keeps lowest privilege (VIEWER)
+      AdminSupport.update(
+          conn,
+          "INSERT INTO p9_gm_roles(account,role,granted_at,granted_by) "
+              + "VALUES('SuperAlice','SUPER_ADMIN',1000,'admin')");
+      AdminSupport.update(
+          conn,
+          "INSERT INTO p9_gm_roles(account,role,granted_at,granted_by) "
+              + "VALUES('superalice','VIEWER',1000,'admin')");
+      // Newer timestamp wins regardless of casing
+      AdminSupport.update(
+          conn,
+          "INSERT INTO p9_gm_roles(account,role,granted_at,granted_by) "
+              + "VALUES('MixedBob','SUPER_ADMIN',1000,'admin')");
+      AdminSupport.update(
+          conn,
+          "INSERT INTO p9_gm_roles(account,role,granted_at,granted_by) "
+              + "VALUES('MIXEDBOB','GM_OPERATOR',2000,'admin')");
+      // Single non-lowercase row normalized to lowercase
+      AdminSupport.update(
+          conn,
+          "INSERT INTO p9_gm_roles(account,role,granted_at,granted_by) "
+              + "VALUES('OnlyUpper','GM_OPERATOR',1500,'admin')");
+
+      ensureSchemaMethod.invoke(null, conn);
+
+      var aliceRows =
+          AdminSupport.rows(
+              conn, "SELECT account, role FROM p9_gm_roles WHERE LOWER(account)='superalice'");
+      ok(
+          aliceRows.size() == 1
+              && "superalice".equals(aliceRows.get(0).get("account"))
+              && "VIEWER".equals(aliceRows.get(0).get("role")),
+          "legacy duplicate superalice collapsed to single lowercase VIEWER row");
+
+      var bobRows =
+          AdminSupport.rows(
+              conn,
+              "SELECT account, role, granted_at FROM p9_gm_roles WHERE LOWER(account)='mixedbob'");
+      ok(
+          bobRows.size() == 1
+              && "mixedbob".equals(bobRows.get(0).get("account"))
+              && "GM_OPERATOR".equals(bobRows.get(0).get("role"))
+              && ((Number) bobRows.get(0).get("granted_at")).longValue() == 2000L,
+          "legacy duplicate mixedbob collapsed to latest timestamp lowercase row");
+
+      var upperRows =
+          AdminSupport.rows(
+              conn, "SELECT account, role FROM p9_gm_roles WHERE LOWER(account)='onlyupper'");
+      ok(
+          upperRows.size() == 1
+              && "onlyupper".equals(upperRows.get(0).get("account"))
+              && "GM_OPERATOR".equals(upperRows.get(0).get("role")),
+          "legacy single mixed-case row normalized to lowercase");
+
+      ok(
+          AdminSupport.scalar(
+                  conn,
+                  "SELECT COUNT(*) FROM sqlite_master WHERE type='index' "
+                      + "AND name='idx_p9_gm_roles_account_lower'")
+              == 1,
+          "unique expression index idx_p9_gm_roles_account_lower created");
+
+      boolean uniqueEnforced = false;
+      try {
+        AdminSupport.update(
+            conn,
+            "INSERT INTO p9_gm_roles(account,role,granted_at,granted_by) "
+                + "VALUES('SUPERALICE','SUPER_ADMIN',3000,'raw')");
+      } catch (java.sql.SQLException expected) {
+        uniqueEnforced = true;
+      }
+      ok(uniqueEnforced, "unique expression index rejects raw mixed-case duplicate insert");
+    }
+  }
+
   private static void verifyConsoleSessionAudit(
       Database db, HttpClient adminClient, String base, String aCookie, String csrf)
       throws Exception {
@@ -2518,6 +2966,8 @@ public final class LiveGmAndBanRegression {
     String opCsrf = extractJsonString(opLogin.body(), "csrf");
 
     verifyOperatorCannotTargetSuperAdmin(db, sessions, opClient, base, opCookie, opCsrf);
+    verifyEditCharacterSuperAdminGuardAndQuota(
+        db, sessions, adminClient, base, aCookie, aCsrf, opClient, opCookie, opCsrf);
     verifyReservedIpBanBlacklist(db, adminClient, base, aCookie, aCsrf, opClient, opCookie, opCsrf);
     verifyUnbanIssuerHierarchy(db, adminClient, base, aCookie, aCsrf, opClient, opCookie, opCsrf);
 
@@ -2527,7 +2977,7 @@ public final class LiveGmAndBanRegression {
           AdminSupport.rows(
               conn,
               "SELECT action, after_json FROM p9_admin_audit_log "
-                  + "WHERE action IN ('ban_denied','unban_denied','kick_denied','mute_denied')");
+                  + "WHERE action IN ('ban_denied','unban_denied','kick_denied','mute_denied','edit_character_denied')");
       ok(deniedRows.size() >= 10, "all denied branches recorded in audit log");
       for (var row : deniedRows) {
         String after = String.valueOf(row.get("after_json"));
@@ -2637,6 +3087,206 @@ public final class LiveGmAndBanRegression {
     ok(hasRates, "recentAudit still retains real rates record after enforcement flood");
     try (var conn = db.open()) {
       ok(LiveGmOperator.verifyAuditChain(conn), "audit chain valid after enforcement flood");
+    }
+  }
+
+  private static void verifyEditCharacterSuperAdminGuardAndQuota(
+      Database db,
+      SessionManager sessions,
+      HttpClient adminClient,
+      String base,
+      String aCookie,
+      String aCsrf,
+      HttpClient opClient,
+      String opCookie,
+      String opCsrf)
+      throws Exception {
+    // 1. GM_OPERATOR cannot edit offline SUPER_ADMIN character (char 35 owned by root_gm)
+    var offlineDenied =
+        post(
+            opClient,
+            base + "/api/gm",
+            opCookie,
+            opCsrf,
+            form(
+                "action", "edit_character",
+                "id", "35",
+                "gold", "0",
+                "cash_point", "0",
+                "level", "1"));
+    ok(
+        offlineDenied.statusCode() == 403,
+        "GM_OPERATOR edit_character on offline SUPER_ADMIN rejected 403 got="
+            + offlineDenied.statusCode());
+    try (var conn = db.open()) {
+      ok(
+          AdminSupport.scalar(conn, "SELECT gold FROM game_character WHERE id=35") == 10000
+              && AdminSupport.scalar(conn, "SELECT level FROM game_character WHERE id=35") == 70
+              && AdminSupport.scalar(conn, "SELECT cash_point FROM account WHERE id=3") == 9999,
+          "offline SUPER_ADMIN character and account unchanged after 403");
+    }
+
+    // 2. GM_OPERATOR cannot edit online SUPER_ADMIN session character (built-in admin session)
+    try (var conn = db.open()) {
+      AdminSupport.update(
+          conn, "INSERT OR IGNORE INTO account(id,login,cash_point) VALUES(4,'quota_player',1000)");
+      AdminSupport.update(
+          conn,
+          "INSERT OR IGNORE INTO game_character(id,account_id,slot_index,name,level,class_id,exp,gold) "
+              + "VALUES(36,4,0,'QuotaHero',25,1,0,100000)");
+    }
+    var adminChannel = new EmbeddedChannel();
+    var adminSession = new Session(sessions.nextId(), adminChannel, Stage.GAME);
+    adminSession.account("admin");
+    adminSession.characterId(36);
+    sessions.add(adminSession);
+    try {
+      var onlineDenied =
+          post(
+              opClient,
+              base + "/api/gm",
+              opCookie,
+              opCsrf,
+              form("action", "edit_character", "id", "36", "gold", "0"));
+      ok(
+          onlineDenied.statusCode() == 403,
+          "GM_OPERATOR edit_character on online admin session rejected 403 got="
+              + onlineDenied.statusCode());
+      try (var conn = db.open()) {
+        ok(
+            AdminSupport.scalar(conn, "SELECT gold FROM game_character WHERE id=36") == 100000,
+            "online SUPER_ADMIN session character gold unchanged after 403");
+      }
+    } finally {
+      sessions.remove(adminSession);
+      adminChannel.finishAndReleaseAll();
+    }
+
+    // 3. SUPER_ADMIN sliding-window edit quota rejections (zero DB mutation) under scoped caps
+    // Use a dedicated AdminControlPlane on the same DB/sessions so the sliding window starts fresh
+    // without carry-over deltas from earlier edit_character assertions in main().
+    String prevReqCap = System.getProperty("jfzr.p9.gmEditSuperAdminMaxRequests");
+    String prevGoldCap = System.getProperty("jfzr.p9.gmEditSuperAdminMaxGoldDelta");
+    String prevCashCap = System.getProperty("jfzr.p9.gmEditSuperAdminMaxCashDelta");
+    long goldBefore11th;
+    try (var quotaPlane =
+        new AdminControlPlane(
+            db,
+            sessions,
+            0,
+            Map.of("admin", "Adm1n-Strong#2026!LiveGM".toCharArray()),
+            true)) {
+      String qBase = "http://127.0.0.1:" + quotaPlane.port();
+      var qClient = HttpClient.newHttpClient();
+      var qLogin =
+          post(
+              qClient,
+              qBase + "/api/login",
+              null,
+              null,
+              form("user", "admin", "password", "Adm1n-Strong#2026!LiveGM"));
+      ok(qLogin.statusCode() == 200, "quota plane admin login 200");
+      String qCookie = extractCookie(qLogin);
+      String qCsrf = extractJsonString(qLogin.body(), "csrf");
+      System.setProperty("jfzr.p9.gmEditSuperAdminMaxRequests", "10");
+      System.setProperty("jfzr.p9.gmEditSuperAdminMaxGoldDelta", "50000000");
+      System.setProperty("jfzr.p9.gmEditSuperAdminMaxCashDelta", "100000");
+      var overGoldSingle =
+          post(qClient, qBase + "/api/gm", qCookie, qCsrf,
+              form("action", "edit_character", "id", "36", "gold", "50100001"));
+      ok(overGoldSingle.statusCode() == 400, "single edit exceeding gold_delta rejected 400");
+      var overCashSingle =
+          post(qClient, qBase + "/api/gm", qCookie, qCsrf,
+              form("action", "edit_character", "id", "36", "cash_point", "101001"));
+      ok(overCashSingle.statusCode() == 400, "single edit exceeding cash_delta rejected 400");
+      try (var conn = db.open()) {
+        ok(
+            AdminSupport.scalar(conn, "SELECT gold FROM game_character WHERE id=36") == 100000
+                && AdminSupport.scalar(conn, "SELECT cash_point FROM account WHERE id=4") == 1000,
+            "quota-rejected single edits leave DB unchanged");
+      }
+      var edit1 =
+          post(qClient, qBase + "/api/gm", qCookie, qCsrf,
+              form("action", "edit_character", "id", "36", "gold", "30100000"));
+      ok(edit1.statusCode() == 200, "edit #1 within gold_delta ok");
+      var overGoldCumulative =
+          post(qClient, qBase + "/api/gm", qCookie, qCsrf,
+              form("action", "edit_character", "id", "36", "gold", "0"));
+      ok(overGoldCumulative.statusCode() == 400, "cumulative gold_delta rejected 400");
+      var edit2 =
+          post(qClient, qBase + "/api/gm", qCookie, qCsrf,
+              form("action", "edit_character", "id", "36", "cash_point", "61000"));
+      ok(edit2.statusCode() == 200, "edit #2 within cash_delta ok");
+      var overCashCumulative =
+          post(qClient, qBase + "/api/gm", qCookie, qCsrf,
+              form("action", "edit_character", "id", "36", "cash_point", "0"));
+      ok(overCashCumulative.statusCode() == 400, "cumulative cash_delta rejected 400");
+      for (int i = 3; i <= 10; i++) {
+        long targetGold = 30100000L + (i * 100L);
+        var reqRes =
+            post(qClient, qBase + "/api/gm", qCookie, qCsrf,
+                form("action", "edit_character", "id", "36", "gold", Long.toString(targetGold)));
+        ok(reqRes.statusCode() == 200, "edit within 10-request quota ok at i=" + i);
+      }
+      try (var conn = db.open()) {
+        goldBefore11th = AdminSupport.scalar(conn, "SELECT gold FROM game_character WHERE id=36");
+      }
+      var overReq =
+          post(qClient, qBase + "/api/gm", qCookie, qCsrf,
+              form("action", "edit_character", "id", "36", "gold", Long.toString(goldBefore11th + 100L)));
+      ok(overReq.statusCode() == 400, "11th edit_character rejected 400 by requests cap");
+      try (var conn = db.open()) {
+        ok(AdminSupport.scalar(conn, "SELECT gold FROM game_character WHERE id=36") == goldBefore11th,
+            "11th quota-rejected edit leaves gold unchanged");
+        var reqDenied =
+            AdminSupport.rows(conn,
+                "SELECT actor,after_json FROM p9_admin_audit_log "
+                    + "WHERE action='edit_character_denied' ORDER BY id DESC LIMIT 1");
+        ok(!reqDenied.isEmpty()
+                && String.valueOf(reqDenied.getFirst().get("after_json")).contains("edit_quota_exceeded")
+                && String.valueOf(reqDenied.getFirst().get("after_json")).contains("\"requests\""),
+            "11th edit rejection audited with reason=requests");
+      }
+    } finally {
+      if (prevReqCap == null) System.clearProperty("jfzr.p9.gmEditSuperAdminMaxRequests");
+      else System.setProperty("jfzr.p9.gmEditSuperAdminMaxRequests", prevReqCap);
+      if (prevGoldCap == null) System.clearProperty("jfzr.p9.gmEditSuperAdminMaxGoldDelta");
+      else System.setProperty("jfzr.p9.gmEditSuperAdminMaxGoldDelta", prevGoldCap);
+      if (prevCashCap == null) System.clearProperty("jfzr.p9.gmEditSuperAdminMaxCashDelta");
+      else System.setProperty("jfzr.p9.gmEditSuperAdminMaxCashDelta", prevCashCap);
+    }
+
+    // 5. SUPER_ADMIN remains isolated from operator quota and can edit + rollback normally
+    var adminEdit =
+        post(
+            adminClient,
+            base + "/api/gm",
+            aCookie,
+            aCsrf,
+            form(
+                "action", "edit_character",
+                "id", "36",
+                "gold", "1234567",
+                "cash_point", "7777"));
+    ok(
+        adminEdit.statusCode() == 200 && adminEdit.body().contains("\"ok\":true"),
+        "SUPER_ADMIN edit_character isolated from exhausted GM_OPERATOR quota");
+    String adminEditRb = extractJsonString(adminEdit.body(), "rollbackToken");
+    var adminRb =
+        post(
+            adminClient,
+            base + "/api/gm",
+            aCookie,
+            aCsrf,
+            form("action", "rollback", "token", adminEditRb));
+    ok(adminRb.statusCode() == 200, "SUPER_ADMIN rollback after edit_character ok");
+    try (var conn = db.open()) {
+      ok(
+          AdminSupport.scalar(conn, "SELECT gold FROM game_character WHERE id=36")
+                  == goldBefore11th
+              && AdminSupport.scalar(conn, "SELECT cash_point FROM account WHERE id=4") == 61000,
+          "SUPER_ADMIN rollback restored char 36 gold and cash_point");
+      ok(LiveGmOperator.verifyAuditChain(conn), "audit chain valid after SUPER_ADMIN edit+rollback");
     }
   }
 
@@ -2765,6 +3415,121 @@ public final class LiveGmAndBanRegression {
             opCsrf,
             form("action", "mute", "id", "20", "seconds", "0"));
     ok(regUnmute.statusCode() == 200 && !ServerTuning.silenced(db, 20L), "GM_OPERATOR can unmute regular char");
+
+    // GM_OPERATOR cannot call edit_character on SUPER_ADMIN or regular player characters
+    verifyOperatorCannotEditCharacter(db, opClient, base, opCookie, opCsrf);
+  }
+
+  private static void verifyOperatorCannotEditCharacter(
+      Database db, HttpClient opClient, String base, String opCookie, String opCsrf)
+      throws Exception {
+    long deniedBefore;
+    long rootLevelBefore;
+    long rootGoldBefore;
+    long rootCashBefore;
+    long playerLevelBefore;
+    long playerGoldBefore;
+    long playerCashBefore;
+    long playerVipBefore;
+    try (var conn = db.open()) {
+      deniedBefore =
+          AdminSupport.scalar(
+              conn,
+              "SELECT COUNT(*) FROM p9_admin_audit_log "
+                  + "WHERE action='access_denied' AND target='edit_character:403' AND actor='operator'");
+      rootLevelBefore = AdminSupport.scalar(conn, "SELECT level FROM game_character WHERE id=35");
+      rootGoldBefore = AdminSupport.scalar(conn, "SELECT gold FROM game_character WHERE id=35");
+      rootCashBefore = AdminSupport.scalar(conn, "SELECT cash_point FROM account WHERE id=3");
+      playerLevelBefore = AdminSupport.scalar(conn, "SELECT level FROM game_character WHERE id=10");
+      playerGoldBefore = AdminSupport.scalar(conn, "SELECT gold FROM game_character WHERE id=10");
+      playerCashBefore = AdminSupport.scalar(conn, "SELECT cash_point FROM account WHERE id=1");
+      playerVipBefore =
+          AdminSupport.scalar(conn, "SELECT vip_step FROM character_vip WHERE character_id=10");
+    }
+
+    var editRootRes =
+        post(
+            opClient,
+            base + "/api/gm",
+            opCookie,
+            opCsrf,
+            form(
+                "action",
+                "edit_character",
+                "id",
+                "35",
+                "level",
+                "1",
+                "gold",
+                "0",
+                "cash_point",
+                "0"));
+    ok(
+        editRootRes.statusCode() == 403,
+        "GM_OPERATOR edit_character on SUPER_ADMIN char rejected 403 got="
+            + editRootRes.statusCode());
+
+    var editPlayerRes =
+        post(
+            opClient,
+            base + "/api/gm",
+            opCookie,
+            opCsrf,
+            form(
+                "action",
+                "edit_character",
+                "id",
+                "10",
+                "level",
+                "99",
+                "gold",
+                "99999999",
+                "cash_point",
+                "888888",
+                "vip_step",
+                "15"));
+    ok(
+        editPlayerRes.statusCode() == 403,
+        "GM_OPERATOR edit_character on regular player char rejected 403 got="
+            + editPlayerRes.statusCode());
+
+    try (var conn = db.open()) {
+      ok(
+          AdminSupport.scalar(conn, "SELECT level FROM game_character WHERE id=35")
+              == rootLevelBefore,
+          "SUPER_ADMIN char level unchanged after denied edit_character");
+      ok(
+          AdminSupport.scalar(conn, "SELECT gold FROM game_character WHERE id=35")
+              == rootGoldBefore,
+          "SUPER_ADMIN char gold unchanged after denied edit_character");
+      ok(
+          AdminSupport.scalar(conn, "SELECT cash_point FROM account WHERE id=3") == rootCashBefore,
+          "SUPER_ADMIN account cash_point unchanged after denied edit_character");
+      ok(
+          AdminSupport.scalar(conn, "SELECT level FROM game_character WHERE id=10")
+              == playerLevelBefore,
+          "regular player char level unchanged after denied edit_character");
+      ok(
+          AdminSupport.scalar(conn, "SELECT gold FROM game_character WHERE id=10")
+              == playerGoldBefore,
+          "regular player char gold unchanged after denied edit_character");
+      ok(
+          AdminSupport.scalar(conn, "SELECT cash_point FROM account WHERE id=1")
+              == playerCashBefore,
+          "regular player account cash_point unchanged after denied edit_character");
+      ok(
+          AdminSupport.scalar(conn, "SELECT vip_step FROM character_vip WHERE character_id=10")
+              == playerVipBefore,
+          "regular player vip_step unchanged after denied edit_character");
+      long deniedAfter =
+          AdminSupport.scalar(
+              conn,
+              "SELECT COUNT(*) FROM p9_admin_audit_log "
+                  + "WHERE action='access_denied' AND target='edit_character:403' AND actor='operator'");
+      ok(
+          deniedAfter >= deniedBefore + 1,
+          "GM_OPERATOR 403 edit_character persisted as access_denied in p9_admin_audit_log");
+    }
   }
 
   private static void verifyReservedIpBanBlacklist(
@@ -3059,6 +3824,320 @@ public final class LiveGmAndBanRegression {
         Map.of("admin", "Adm1n-Strong#2026!LiveGM".toCharArray());
     try (var restartedAgain = new AdminControlPlane(db, sessions, 0, freshSecrets2, true)) {
       ok(!ServerTuning.silenced(db, 10), "unmute persists across subsequent restart");
+    }
+  }
+
+  private static String extractJsonArray(String json, String key) {
+    String pat = "\"" + key + "\":[";
+    int idx = json.indexOf(pat);
+    if (idx < 0) {
+      throw new AssertionError("Missing array key " + key + " in " + json);
+    }
+    int start = idx + pat.length() - 1;
+    int end = json.indexOf(']', start);
+    if (end < 0) {
+      throw new AssertionError("Unterminated array key " + key + " in " + json);
+    }
+    return json.substring(start, end + 1);
+  }
+
+  private static void verifyMailIdempotencyAndRestart(
+      Path dir, SessionManager sessions) throws Exception {
+    Path idemDbPath = dir.resolve("mail-idempotency.db");
+    try (Database db = new Database(idemDbPath.toString())) {
+      db.applySchema();
+      org.jfzr.data.EquipmentMigration.apply(db);
+      seedFixture(db);
+      verifyMailIdempotencyAndRestartOnDb(db, sessions);
+    }
+  }
+
+  private static void verifyMailIdempotencyAndRestartOnDb(
+      Database db, SessionManager sessions) throws Exception {
+    final String batchId1;
+    final long auditId1;
+    final String mailIds1;
+    final long mailCountBeforeRestart;
+
+    Map<String, char[]> secrets1 =
+        Map.of(
+            "admin", "Adm1n-Strong#2026!LiveGM".toCharArray(),
+            "operator", "Oper-Strong#2026!LiveGM".toCharArray());
+    try (var plane1 = new AdminControlPlane(db, sessions, 0, secrets1, true)) {
+      String base = "http://127.0.0.1:" + plane1.port();
+      var adminClient = HttpClient.newHttpClient();
+      var opClient = HttpClient.newHttpClient();
+
+      var aLogin =
+          post(
+              adminClient,
+              base + "/api/login",
+              null,
+              null,
+              form("user", "admin", "password", "Adm1n-Strong#2026!LiveGM"));
+      ok(aLogin.statusCode() == 200, "idempotency test admin login 200");
+      String aCookie = extractCookie(aLogin);
+      String aCsrf = extractJsonString(aLogin.body(), "csrf");
+
+      var opLogin =
+          post(
+              opClient,
+              base + "/api/login",
+              null,
+              null,
+              form("user", "operator", "password", "Oper-Strong#2026!LiveGM"));
+      ok(opLogin.statusCode() == 200, "idempotency test operator login 200");
+      String opCookie = extractCookie(opLogin);
+      String opCsrf = extractJsonString(opLogin.body(), "csrf");
+
+      long mailBefore = countRowsIfTableExists(db, "track2_mail");
+      long dispatchBefore = countRowsIfTableExists(db, "p9_gm_mail_dispatches");
+      long sendAuditBefore = countAuditByAction(db, "send_mail");
+
+      String firstBody =
+          form(
+              "action", "send_mail",
+              "owner", "10",
+              "title", "幂等测试奖励",
+              "message", "首笔发放内容",
+              "gold", "500",
+              "item", "Event_Bind_EnhanceStone",
+              "qty", "3",
+              "idempotency_key", "idem-mail-001");
+      var firstRes = post(adminClient, base + "/api/gm", aCookie, aCsrf, firstBody);
+      ok(
+          firstRes.statusCode() == 200
+              && firstRes.body().contains("\"sentCount\":1")
+              && !firstRes.body().contains("\"idempotentReplay\":true"),
+          "first idempotent send_mail succeeds got=" + firstRes.body());
+      batchId1 = extractJsonString(firstRes.body(), "batchId");
+      auditId1 = extractJsonLong(firstRes.body(), "auditId");
+      mailIds1 = extractJsonArray(firstRes.body(), "mailIds");
+      ok(
+          countRowsIfTableExists(db, "track2_mail") == mailBefore + 1
+              && countRowsIfTableExists(db, "p9_gm_mail_dispatches") == dispatchBefore + 1
+              && countAuditByAction(db, "send_mail") == sendAuditBefore + 1,
+          "first idempotent send_mail writes single mail, dispatch, and audit row");
+
+      // Replay exact same key & payload
+      var replayRes = post(adminClient, base + "/api/gm", aCookie, aCsrf, firstBody);
+      ok(
+          replayRes.statusCode() == 200
+              && replayRes.body().contains("\"idempotentReplay\":true")
+              && replayRes.body().contains("\"sentCount\":1")
+              && batchId1.equals(extractJsonString(replayRes.body(), "batchId"))
+              && auditId1 == extractJsonLong(replayRes.body(), "auditId")
+              && mailIds1.equals(extractJsonArray(replayRes.body(), "mailIds")),
+          "idempotent replay returns identical batchId/mailIds/auditId got=" + replayRes.body());
+      ok(
+          countRowsIfTableExists(db, "track2_mail") == mailBefore + 1
+              && countRowsIfTableExists(db, "p9_gm_mail_dispatches") == dispatchBefore + 1
+              && countAuditByAction(db, "send_mail") == sendAuditBefore + 1,
+          "idempotent replay writes zero duplicate mail, dispatch, or audit rows");
+
+      // Same key with modified gold / owner / title / actor -> 400 conflict, zero writes
+      var conflictGold =
+          post(
+              adminClient,
+              base + "/api/gm",
+              aCookie,
+              aCsrf,
+              form(
+                  "action", "send_mail",
+                  "owner", "10",
+                  "title", "幂等测试奖励",
+                  "message", "首笔发放内容",
+                  "gold", "501",
+                  "item", "Event_Bind_EnhanceStone",
+                  "qty", "3",
+                  "idempotency_key", "idem-mail-001"));
+      ok(
+          conflictGold.statusCode() == 400 && conflictGold.body().contains("invalid_request"),
+          "idempotency conflict on gold rejected 400 got=" + conflictGold.statusCode());
+
+      var conflictOwner =
+          post(
+              adminClient,
+              base + "/api/gm",
+              aCookie,
+              aCsrf,
+              form(
+                  "action", "send_mail",
+                  "owner", "20",
+                  "title", "幂等测试奖励",
+                  "message", "首笔发放内容",
+                  "gold", "500",
+                  "item", "Event_Bind_EnhanceStone",
+                  "qty", "3",
+                  "idempotency_key", "idem-mail-001"));
+      ok(
+          conflictOwner.statusCode() == 400 && conflictOwner.body().contains("invalid_request"),
+          "idempotency conflict on owner rejected 400 got=" + conflictOwner.statusCode());
+
+      var conflictActor = post(opClient, base + "/api/gm", opCookie, opCsrf, firstBody);
+      ok(
+          conflictActor.statusCode() == 400 && conflictActor.body().contains("invalid_request"),
+          "idempotency conflict on different actor rejected 400 got=" + conflictActor.statusCode());
+
+      // Invalid idempotency_key formats rejected 400
+      for (String badKey : List.of("bad key", "k".repeat(65), "bad\nkey")) {
+        var badKeyRes =
+            post(
+                adminClient,
+                base + "/api/gm",
+                aCookie,
+                aCsrf,
+                form(
+                    "action", "send_mail",
+                    "owner", "10",
+                    "gold", "10",
+                    "idempotency_key", badKey));
+        ok(badKeyRes.statusCode() == 400, "invalid idempotency_key rejected 400");
+      }
+      ok(
+          countRowsIfTableExists(db, "track2_mail") == mailBefore + 1,
+          "conflicts and invalid keys write zero track2_mail rows");
+
+      // Quota non-consumption on replay & quota failure does not occupy key
+      String opFirstBody =
+          form(
+              "action", "send_mail",
+              "owner", "10",
+              "title", "配额幂等首笔",
+              "gold", "10",
+              "idempotency_key", "idem-op-quota-1");
+      var opFirst = post(opClient, base + "/api/gm", opCookie, opCsrf, opFirstBody);
+      ok(opFirst.statusCode() == 200, "operator first idempotent send ok");
+      long mailAfterOpFirst = countRowsIfTableExists(db, "track2_mail");
+      for (int i = 0; i < 11; i++) {
+        var opReplay = post(opClient, base + "/api/gm", opCookie, opCsrf, opFirstBody);
+        ok(
+            opReplay.statusCode() == 200
+                && opReplay.body().contains("\"idempotentReplay\":true"),
+            "operator replay does not consume quota at i=" + i);
+      }
+      ok(
+          countRowsIfTableExists(db, "track2_mail") == mailAfterOpFirst,
+          "11 operator replays write zero extra mail rows");
+      for (int i = 2; i <= 10; i++) {
+        var opNext =
+            post(
+                opClient,
+                base + "/api/gm",
+                opCookie,
+                opCsrf,
+                form(
+                    "action", "send_mail",
+                    "owner", "10",
+                    "title", "配额幂等" + i,
+                    "gold", "10",
+                    "idempotency_key", "idem-op-quota-" + i));
+        ok(opNext.statusCode() == 200, "operator distinct send within quota ok at i=" + i);
+      }
+      var opOverQuota =
+          post(
+              opClient,
+              base + "/api/gm",
+              opCookie,
+              opCsrf,
+              form(
+                  "action", "send_mail",
+                  "owner", "10",
+                  "title", "配额超限不占键",
+                  "gold", "10",
+                  "idempotency_key", "idem-op-quota-exceeded"));
+      ok(opOverQuota.statusCode() == 400, "operator 11th distinct send rejected 400 by quota");
+      try (var conn = db.open()) {
+        ok(
+            AdminSupport.scalar(
+                    conn,
+                    "SELECT COUNT(*) FROM p9_gm_mail_idempotency WHERE idempotency_key=?",
+                    "idem-op-quota-exceeded")
+                == 0,
+            "quota-rejected send_mail does not occupy idempotency ledger");
+      }
+
+      // System property jfzr.p9.requireMailIdempotencyKey=true
+      System.setProperty("jfzr.p9.requireMailIdempotencyKey", "true");
+      try {
+        var missingKeyRes =
+            post(
+                adminClient,
+                base + "/api/gm",
+                aCookie,
+                aCsrf,
+                form("action", "send_mail", "owner", "10", "title", "缺键校验", "gold", "10"));
+        ok(
+            missingKeyRes.statusCode() == 400,
+            "requireMailIdempotencyKey=true rejects missing key 400 got="
+                + missingKeyRes.statusCode());
+        var withKeyRes =
+            post(
+                adminClient,
+                base + "/api/gm",
+                aCookie,
+                aCsrf,
+                form(
+                    "action", "send_mail",
+                    "owner", "10",
+                    "title", "带键校验",
+                    "gold", "10",
+                    "idempotency_key", "idem-required-ok-1"));
+        ok(
+            withKeyRes.statusCode() == 200,
+            "requireMailIdempotencyKey=true accepts valid key 200");
+      } finally {
+        System.clearProperty("jfzr.p9.requireMailIdempotencyKey");
+      }
+
+      mailCountBeforeRestart = countRowsIfTableExists(db, "track2_mail");
+    }
+
+    // Restart AdminControlPlane and replay persisted idempotency key
+    Map<String, char[]> secrets2 = Map.of("admin", "Adm1n-Strong#2026!LiveGM".toCharArray());
+    try (var plane2 = new AdminControlPlane(db, sessions, 0, secrets2, true)) {
+      String base2 = "http://127.0.0.1:" + plane2.port();
+      var adminClient2 = HttpClient.newHttpClient();
+      var aLogin2 =
+          post(
+              adminClient2,
+              base2 + "/api/login",
+              null,
+              null,
+              form("user", "admin", "password", "Adm1n-Strong#2026!LiveGM"));
+      ok(aLogin2.statusCode() == 200, "restarted idempotency admin login 200");
+      String aCookie2 = extractCookie(aLogin2);
+      String aCsrf2 = extractJsonString(aLogin2.body(), "csrf");
+
+      var restartReplay =
+          post(
+              adminClient2,
+              base2 + "/api/gm",
+              aCookie2,
+              aCsrf2,
+              form(
+                  "action", "send_mail",
+                  "owner", "10",
+                  "title", "幂等测试奖励",
+                  "message", "首笔发放内容",
+                  "gold", "500",
+                  "item", "Event_Bind_EnhanceStone",
+                  "qty", "3",
+                  "idempotency_key", "idem-mail-001"));
+      ok(
+          restartReplay.statusCode() == 200
+              && restartReplay.body().contains("\"idempotentReplay\":true")
+              && batchId1.equals(extractJsonString(restartReplay.body(), "batchId"))
+              && auditId1 == extractJsonLong(restartReplay.body(), "auditId")
+              && mailIds1.equals(extractJsonArray(restartReplay.body(), "mailIds")),
+          "replayed key after restart returns original batchId/mailIds/auditId got="
+              + restartReplay.body());
+      ok(
+          countRowsIfTableExists(db, "track2_mail") == mailCountBeforeRestart,
+          "replayed key after restart writes zero track2_mail rows");
+      try (var conn = db.open()) {
+        ok(LiveGmOperator.verifyAuditChain(conn), "audit chain valid after mail idempotency tests");
+      }
     }
   }
 
@@ -3487,6 +4566,352 @@ public final class LiveGmAndBanRegression {
     } finally {
       sessions.remove(victimSession);
       victimChannel.finishAndReleaseAll();
+    }
+  }
+
+  private static void verifyLoginAuditFailureRollsBackSessionAndOmitsCookie(
+      Path dir, SessionManager sessions) throws Exception {
+    Path failDbFile = dir.resolve("login-audit-fail.db");
+    var secrets = Map.of("admin", "Adm1n-Strong#2026!LiveGM".toCharArray());
+    try (Database failDb = new Database(failDbFile.toString())) {
+      failDb.applySchema();
+      try (var plane = new AdminControlPlane(failDb, sessions, 0, secrets, true)) {
+        var authField = AdminControlPlane.class.getDeclaredField("auth");
+        authField.setAccessible(true);
+        Object authObj = authField.get(plane);
+        var activeField = authObj.getClass().getDeclaredField("active");
+        activeField.setAccessible(true);
+        var issuedOrderField = authObj.getClass().getDeclaredField("issuedOrder");
+        issuedOrderField.setAccessible(true);
+        Map<?, ?> activeSessions = (Map<?, ?>) activeField.get(authObj);
+        Map<?, ?> issuedOrder = (Map<?, ?>) issuedOrderField.get(authObj);
+
+        try (var conn = failDb.open()) {
+          AdminSupport.update(
+              conn,
+              "CREATE TRIGGER p9_fail_login_audit BEFORE INSERT ON p9_admin_audit_log "
+                  + "BEGIN SELECT RAISE(ABORT, 'simulated_login_audit_failure'); END");
+        }
+
+        String base = "http://127.0.0.1:" + plane.port();
+        var client = HttpClient.newHttpClient();
+        var failedLogin =
+            post(
+                client,
+                base + "/api/login",
+                null,
+                null,
+                form("user", "admin", "password", "Adm1n-Strong#2026!LiveGM"));
+        ok(
+            failedLogin.statusCode() == 500,
+            "login audit failure returns 500 got=" + failedLogin.statusCode());
+        ok(
+            failedLogin.body().contains("\"error\":\"unavailable\""),
+            "login audit failure body reports unavailable");
+        ok(
+            failedLogin.headers().allValues("Set-Cookie").isEmpty(),
+            "login audit failure omits Set-Cookie header");
+        ok(
+            activeSessions.isEmpty(),
+            "login audit failure rolls back active session size=" + activeSessions.size());
+        ok(
+            issuedOrder.isEmpty(),
+            "login audit failure rolls back issuedOrder size=" + issuedOrder.size());
+        ok(
+            get(client, base + "/api/session", null).statusCode() == 401,
+            "unauthenticated /api/session returns 401 after failed login");
+
+        try (var conn = failDb.open()) {
+          AdminSupport.update(conn, "DROP TRIGGER p9_fail_login_audit");
+        }
+
+        var recoveredLogin =
+            post(
+                client,
+                base + "/api/login",
+                null,
+                null,
+                form("user", "admin", "password", "Adm1n-Strong#2026!LiveGM"));
+        ok(
+            recoveredLogin.statusCode() == 200,
+            "login succeeds after audit DB recovery got=" + recoveredLogin.statusCode());
+        String cookie = extractCookie(recoveredLogin);
+        ok(cookie != null && cookie.startsWith("P9="), "recovered login issues P9 cookie");
+        ok(activeSessions.size() == 1, "recovered login retains 1 active session");
+        ok(
+            get(client, base + "/api/session", cookie).statusCode() == 200,
+            "recovered session accesses /api/session 200");
+        try (var conn = failDb.open()) {
+          ok(
+              AdminSupport.scalar(
+                      conn,
+                      "SELECT COUNT(*) FROM p9_admin_audit_log WHERE action='login' AND actor='admin'")
+                  == 1,
+              "recovered login recorded exactly 1 login audit row");
+          ok(LiveGmOperator.verifyAuditChain(conn), "audit chain valid after recovery");
+        }
+      }
+    }
+  }
+
+  private static void verifyConcurrentMuteAndReloadConsistency(Path dir, SessionManager sessions)
+      throws Exception {
+    Path dbFile = dir.resolve("mute-concurrency-reload.db");
+    var secrets = Map.of("admin", "Adm1n-Strong#2026!LiveGM".toCharArray());
+    try (Database muteDb = new Database(dbFile.toString())) {
+      muteDb.applySchema();
+      org.jfzr.data.EquipmentMigration.apply(muteDb);
+      seedFixture(muteDb);
+      LiveGmOperator.grantGmRole(muteDb, "mute_gm", "SUPER_ADMIN", "bootstrap");
+      Session gmSession = new Session(sessions.nextId(), null, Stage.GAME);
+      gmSession.account("mute_gm");
+      var client = HttpClient.newHttpClient();
+      try (var plane = new AdminControlPlane(muteDb, sessions, 0, secrets, true)) {
+        String base = "http://127.0.0.1:" + plane.port();
+        var loginRes =
+            post(
+                client,
+                base + "/api/login",
+                null,
+                null,
+                form("user", "admin", "password", "Adm1n-Strong#2026!LiveGM"));
+        ok(loginRes.statusCode() == 200, "mute concurrency admin login 200");
+        String cookie = extractCookie(loginRes);
+        String csrf = extractJsonString(loginRes.body(), "csrf");
+
+        int threads = 8;
+        int rounds = 10;
+        var startGate = new CountDownLatch(1);
+        ExecutorService pool = Executors.newFixedThreadPool(threads);
+        try {
+          List<Future<?>> futures = new ArrayList<>();
+          for (int t = 0; t < threads; t++) {
+            final int worker = t;
+            futures.add(
+                pool.submit(
+                    () -> {
+                      try {
+                        startGate.await(5, TimeUnit.SECONDS);
+                        for (int r = 0; r < rounds; r++) {
+                          String secs = ((worker + r) % 2 == 0) ? "120" : "0";
+                          var res =
+                              post(
+                                  client,
+                                  base + "/api/gm",
+                                  cookie,
+                                  csrf,
+                                  form("action", "mute", "id", "10", "seconds", secs));
+                          ok(res.statusCode() == 200, "concurrent mute/unmute 200");
+                        }
+                      } catch (Exception ex) {
+                        throw new RuntimeException(ex);
+                      }
+                    }));
+          }
+          startGate.countDown();
+          for (Future<?> f : futures) {
+            f.get(30, TimeUnit.SECONDS);
+          }
+        } finally {
+          pool.shutdownNow();
+        }
+
+        try (var conn = muteDb.open()) {
+          var rows =
+              AdminSupport.rows(
+                  conn, "SELECT mute_until FROM p9_character_mutes WHERE character_id=10");
+          boolean dbMuted =
+              !rows.isEmpty()
+                  && ((Number) rows.getFirst().get("mute_until")).longValue() > AdminSupport.now();
+          ok(
+              ServerTuning.silenced(muteDb, 10L) == dbMuted,
+              "concurrent mute/unmute memory matches DB (dbMuted=" + dbMuted + ")");
+          ok(LiveGmOperator.verifyAuditChain(conn), "audit chain valid after concurrent mutes");
+        }
+
+        // Verify gm_reload syncs manually inserted and manually deleted mutes
+        ok(!ServerTuning.silenced(muteDb, 20L), "char 20 initially not silenced");
+        long nowTs = AdminSupport.now();
+        try (var conn = muteDb.open()) {
+          AdminSupport.update(
+              conn,
+              "INSERT OR REPLACE INTO p9_character_mutes(character_id,mute_until,updated_at,updated_by) "
+                  + "VALUES(20,?,?,?)",
+              nowTs + 600L,
+              nowTs,
+              "manual_ops");
+        }
+        var reloadAdd = LiveGmOperator.dispatchInGameGmCommand(gmSession, "/gm reload");
+        ok(Boolean.TRUE.equals(reloadAdd.get("ok")), "/gm reload ok after manual mute insert");
+        ok(ServerTuning.silenced(muteDb, 20L), "gm_reload loaded manually inserted mute");
+
+        try (var conn = muteDb.open()) {
+          AdminSupport.update(conn, "DELETE FROM p9_character_mutes WHERE character_id=20");
+        }
+        var reloadDel = LiveGmOperator.dispatchInGameGmCommand(gmSession, "/gm reload");
+        ok(Boolean.TRUE.equals(reloadDel.get("ok")), "/gm reload ok after manual mute delete");
+        ok(!ServerTuning.silenced(muteDb, 20L), "gm_reload cleared manually deleted mute");
+      }
+    }
+  }
+
+  private static void verifyMailQuotaRestartAndRollbackConsistency(
+      Path dir, SessionManager sessions) throws Exception {
+    var client = HttpClient.newHttpClient();
+
+    // 1. Quota persists across AdminControlPlane restart
+    Path restartDbFile = dir.resolve("mail-quota-restart.db");
+    try (Database quotaDb = new Database(restartDbFile.toString())) {
+      quotaDb.applySchema();
+      org.jfzr.data.EquipmentMigration.apply(quotaDb);
+      seedFixture(quotaDb);
+
+      try (var plane1 =
+          new AdminControlPlane(
+              quotaDb,
+              sessions,
+              0,
+              Map.of("operator", "Oper-Strong#2026!LiveGM".toCharArray()),
+              true)) {
+        String base = "http://127.0.0.1:" + plane1.port();
+        var loginRes =
+            post(
+                client,
+                base + "/api/login",
+                null,
+                null,
+                form("user", "operator", "password", "Oper-Strong#2026!LiveGM"));
+        ok(loginRes.statusCode() == 200, "quota restart operator login #1 200");
+        String cookie = extractCookie(loginRes);
+        String csrf = extractJsonString(loginRes.body(), "csrf");
+        for (int i = 1; i <= 10; i++) {
+          var res =
+              post(
+                  client,
+                  base + "/api/gm",
+                  cookie,
+                  csrf,
+                  form("action", "send_mail", "owner", "10", "title", "重启配额" + i, "gold", "10"));
+          ok(res.statusCode() == 200, "pre-restart operator send_mail ok at i=" + i);
+        }
+      }
+
+      try (var plane2 =
+          new AdminControlPlane(
+              quotaDb,
+              sessions,
+              0,
+              Map.of("operator", "Oper-Strong#2026!LiveGM".toCharArray()),
+              true)) {
+        String base = "http://127.0.0.1:" + plane2.port();
+        var loginRes =
+            post(
+                client,
+                base + "/api/login",
+                null,
+                null,
+                form("user", "operator", "password", "Oper-Strong#2026!LiveGM"));
+        ok(loginRes.statusCode() == 200, "quota restart operator login #2 200");
+        String cookie = extractCookie(loginRes);
+        String csrf = extractJsonString(loginRes.body(), "csrf");
+        var deniedRes =
+            post(
+                client,
+                base + "/api/gm",
+                cookie,
+                csrf,
+                form("action", "send_mail", "owner", "10", "title", "重启超额", "gold", "10"));
+        ok(deniedRes.statusCode() == 400, "post-restart 11th send_mail rejected 400 by quota");
+        try (var conn = quotaDb.open()) {
+          var deniedRows =
+              AdminSupport.rows(
+                  conn,
+                  "SELECT actor,after_json FROM p9_admin_audit_log "
+                      + "WHERE action='send_mail_denied' ORDER BY id DESC LIMIT 1");
+          ok(
+              !deniedRows.isEmpty()
+                  && "operator".equals(deniedRows.getFirst().get("actor"))
+                  && String.valueOf(deniedRows.getFirst().get("after_json"))
+                      .contains("mail_quota_exceeded"),
+              "post-restart quota denial wrote send_mail_denied audit");
+          ok(LiveGmOperator.verifyAuditChain(conn), "audit chain valid after restart quota denial");
+        }
+      }
+    }
+
+    // 2. Rolled-back send_mail transactions must not deduct operator quota
+    Path rollbackDbFile = dir.resolve("mail-quota-rollback.db");
+    try (Database rbDb = new Database(rollbackDbFile.toString())) {
+      rbDb.applySchema();
+      org.jfzr.data.EquipmentMigration.apply(rbDb);
+      seedFixture(rbDb);
+
+      try (var plane =
+          new AdminControlPlane(
+              rbDb,
+              sessions,
+              0,
+              Map.of("operator", "Oper-Strong#2026!LiveGM".toCharArray()),
+              true)) {
+        String base = "http://127.0.0.1:" + plane.port();
+        var loginRes =
+            post(
+                client,
+                base + "/api/login",
+                null,
+                null,
+                form("user", "operator", "password", "Oper-Strong#2026!LiveGM"));
+        ok(loginRes.statusCode() == 200, "quota rollback operator login 200");
+        String cookie = extractCookie(loginRes);
+        String csrf = extractJsonString(loginRes.body(), "csrf");
+
+        try (var conn = rbDb.open()) {
+          AdminSupport.update(
+              conn,
+              "CREATE TRIGGER test_fail_send_mail_audit "
+                  + "BEFORE INSERT ON p9_admin_audit_log "
+                  + "WHEN NEW.action = 'send_mail' "
+                  + "BEGIN SELECT RAISE(ABORT, 'injected_mail_commit_failure'); END");
+        }
+        try {
+          for (int i = 1; i <= 3; i++) {
+            var failRes =
+                post(
+                    client,
+                    base + "/api/gm",
+                    cookie,
+                    csrf,
+                    form("action", "send_mail", "owner", "10", "title", "回滚测试" + i, "gold", "10"));
+            ok(failRes.statusCode() >= 500, "triggered rollback send_mail fails at i=" + i);
+          }
+          ok(
+              countRowsIfTableExists(rbDb, "p9_gm_mail_dispatches") == 0,
+              "rolled-back send_mail leaves zero dispatch rows");
+        } finally {
+          try (var conn = rbDb.open()) {
+            AdminSupport.update(conn, "DROP TRIGGER IF EXISTS test_fail_send_mail_audit");
+          }
+        }
+
+        for (int i = 1; i <= 10; i++) {
+          var okRes =
+              post(
+                  client,
+                  base + "/api/gm",
+                  cookie,
+                  csrf,
+                  form("action", "send_mail", "owner", "10", "title", "正常配额" + i, "gold", "10"));
+          ok(okRes.statusCode() == 200, "full quota still available after rollbacks at i=" + i);
+        }
+        var eleventhRes =
+            post(
+                client,
+                base + "/api/gm",
+                cookie,
+                csrf,
+                form("action", "send_mail", "owner", "10", "title", "满额超限", "gold", "10"));
+        ok(eleventhRes.statusCode() == 400, "11th send_mail rejected 400 after full 10 succeeded");
+      }
     }
   }
 }

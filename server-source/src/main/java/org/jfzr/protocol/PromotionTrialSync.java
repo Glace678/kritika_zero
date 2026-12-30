@@ -87,6 +87,10 @@ public final class PromotionTrialSync {
       // Register this trainer only after the stage/mentor allow-list succeeds, so ordinary
       // quest acceptance and delivery can both resolve the actor actually sent to this role.
       clientSession.questNpc(nextWaveSerial, currentRequest.npc());
+      if (NpcClassifier.kindOf(currentRequest.npc()) == NpcClassifier.Kind.HOSTILE) {
+        clientSession.stageRoom().combat()
+            .registerSummonedNpc(nextWaveSerial, clientSession.currentStage());
+      }
       clientSession.trialSummon(currentMaster, nextWaveSerial);
       logger.info(
           "[promotion] Phase2 trainer created stage={} mentor={} npc={} serial={}",
