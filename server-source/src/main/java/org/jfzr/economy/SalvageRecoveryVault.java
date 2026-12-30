@@ -21,6 +21,8 @@ public final class SalvageRecoveryVault {
   private static final String ENABLED = "jfzr.p14.salvageRecoveryVault";
   private static final int ORIGINAL_SALVAGE_REASON = 0x6F6B;
   private static final String LEDGER_ACCOUNT = "salvage";
+  private static final String NOT_EXPIRED =
+      "(coalesce(expire_time,'')='' OR julianday(expire_time)>julianday('now'))";
   private final Database db;
 
   public record Offer(long ticket, String item, int plus, int originalFee) {}
@@ -172,11 +174,13 @@ public final class SalvageRecoveryVault {
   private static Map<Long, Long> boundMaterialUids(Connection connection, long owner, String key, int requested)
       throws SQLException {
     var known = new HashMap<Long, Long>();
-    String sql = """
-        SELECT id,stack_count FROM character_inventory
-        WHERE character_id=? AND item_id=? AND equipped=0 AND slot_index>=0
-        ORDER BY tab,slot_index,id
-        """;
+    String expiryFilter = TradeModels.columnExists(connection, "character_inventory", "expire_time")
+        ? " AND " + NOT_EXPIRED
+        : "";
+    String sql = "SELECT id,stack_count FROM character_inventory"
+        + " WHERE character_id=? AND item_id=? AND equipped=0 AND slot_index>=0"
+        + expiryFilter
+        + " ORDER BY tab,slot_index,id";
     int left = requested;
     try (var scan = connection.prepareStatement(sql)) {
       scan.setLong(1, owner);
