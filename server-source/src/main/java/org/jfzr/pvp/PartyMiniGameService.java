@@ -10,6 +10,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -23,6 +24,10 @@ public final class PartyMiniGameService {
   public static final int DEFAULT_TIME_LIMIT_SEC = 180;
   public static final int MIN_PLAYERS = 2;
   public static final int MAX_PLAYERS = 4;
+  public static final long MINIGAME_REWARD_COOLDOWN_MS = 60_000L;
+  public static final int DAILY_REWARD_MATCH_LIMIT = 10;
+  public static final long MIN_REWARD_DURATION_MS = 10_000L;
+  private static final long DAY_MS = 86_400_000L;
   public static final int OP_START = 0x029F;
   public static final int OP_ACTION = 0x63BE;
   public static final int OP_GOAL_EVENT_STAGE = 0x7391;
@@ -108,7 +113,11 @@ public final class PartyMiniGameService {
       if (activeMatch > 0L) {
         return activeMatch;
       }
-      long matchId = findOpenLobby(conn, modeType);
+      long accountId = PvpMatchStore.resolveAccountId(conn, characterId);
+      if (accountId > 0L && hasSameAccountActiveMatch(conn, characterId, accountId)) {
+        return 0L;
+      }
+      long matchId = findOpenLobby(conn, modeType, accountId);
       if (matchId <= 0L) {
         matchId = createLobby(conn, characterId, modeType);
       }
@@ -117,13 +126,39 @@ public final class PartyMiniGameService {
     });
   }
 
-  private static long findOpenLobby(Connection conn, int modeType) throws SQLException {
-    String sql = "SELECT m.match_id FROM minigame_match m WHERE m.state='LOBBY' AND m.mode_type=? "
-        + "AND (SELECT COUNT(*) FROM minigame_player p WHERE p.match_id=m.match_id) < ? "
-        + "ORDER BY m.match_id ASC LIMIT 1";
+  private static boolean hasSameAccountActiveMatch(
+      Connection conn, int characterId, long accountId) throws SQLException {
+    String sql = "SELECT 1 FROM minigame_match m "
+        + "JOIN minigame_player p ON p.match_id=m.match_id "
+        + "JOIN game_character gc ON gc.id=p.character_id "
+        + "WHERE m.state<>'ENDED' AND p.character_id<>? AND gc.account_id=? LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, characterId);
+      ps.setLong(2, accountId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
+  }
+
+  private static long findOpenLobby(Connection conn, int modeType, long accountId)
+      throws SQLException {
+    String sql = accountId > 0L
+        ? "SELECT m.match_id FROM minigame_match m WHERE m.state='LOBBY' AND m.mode_type=? "
+            + "AND (SELECT COUNT(*) FROM minigame_player p WHERE p.match_id=m.match_id) < ? "
+            + "AND NOT EXISTS (SELECT 1 FROM minigame_player p "
+            + "JOIN game_character gc ON gc.id=p.character_id "
+            + "WHERE p.match_id=m.match_id AND gc.account_id=?) "
+            + "ORDER BY m.match_id ASC LIMIT 1"
+        : "SELECT m.match_id FROM minigame_match m WHERE m.state='LOBBY' AND m.mode_type=? "
+            + "AND (SELECT COUNT(*) FROM minigame_player p WHERE p.match_id=m.match_id) < ? "
+            + "ORDER BY m.match_id ASC LIMIT 1";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, modeType);
       ps.setInt(2, MAX_PLAYERS);
+      if (accountId > 0L) {
+        ps.setLong(3, accountId);
+      }
       try (ResultSet rs = ps.executeQuery()) {
         return rs.next() ? rs.getLong(1) : 0L;
       }
@@ -484,8 +519,99 @@ public final class PartyMiniGameService {
       closeMatchWithoutReward(conn, matchId, nowMillis);
       return new EndStageResult(matchId, true, zeroRows);
     }
-    settleMatchRows(conn, matchId, ordered, nowMillis);
-    return new EndStageResult(matchId, true, ordered);
+    List<PlayerFinalRow> settledRows = applyRewardCaps(conn, ordered, snap.startedAt(), nowMillis);
+    settleMatchRows(conn, matchId, settledRows, nowMillis);
+    return new EndStageResult(matchId, true, settledRows);
+  }
+
+  private static List<PlayerFinalRow> applyRewardCaps(
+      Connection conn, List<PlayerFinalRow> ordered, long startedAt, long nowMillis)
+      throws SQLException {
+    long[] accountIds = new long[ordered.size()];
+    Set<Long> seenAccounts = new HashSet<>();
+    boolean hasSameAccountPlayers = false;
+    for (int i = 0; i < ordered.size(); i++) {
+      long accountId = PvpMatchStore.resolveAccountId(conn, ordered.get(i).characterId());
+      accountIds[i] = accountId;
+      if (accountId > 0L && !seenAccounts.add(accountId)) {
+        hasSameAccountPlayers = true;
+      }
+    }
+    long matchDurationMs = startedAt > 0L ? nowMillis - startedAt : MIN_REWARD_DURATION_MS;
+    List<PlayerFinalRow> capped = new ArrayList<>(ordered.size());
+    for (int i = 0; i < ordered.size(); i++) {
+      PlayerFinalRow row = ordered.get(i);
+      long gold = hasSameAccountPlayers
+          ? 0L
+          : cappedRewardGold(conn, row.characterId(), accountIds[i],
+              row.rewardGold(), matchDurationMs, nowMillis);
+      capped.add(new PlayerFinalRow(
+          row.rank(), row.characterId(), row.playerName(), row.score(), row.lapTimeMs(), gold));
+    }
+    return capped;
+  }
+
+  private static long cappedRewardGold(
+      Connection conn, int characterId, long accountId, long baseGold,
+      long matchDurationMs, long nowMillis) throws SQLException {
+    if (baseGold <= 0L || matchDurationMs < MIN_REWARD_DURATION_MS) {
+      return 0L;
+    }
+    long lastEndedAt = queryLastRewardedMatchEndedAt(conn, characterId, accountId);
+    if (lastEndedAt > 0L && nowMillis - lastEndedAt < MINIGAME_REWARD_COOLDOWN_MS) {
+      return 0L;
+    }
+    long dayStart = nowMillis - Math.floorMod(nowMillis, DAY_MS);
+    if (queryDailyRewardedMatchCount(conn, characterId, accountId, dayStart)
+        >= DAILY_REWARD_MATCH_LIMIT) {
+      return 0L;
+    }
+    return baseGold;
+  }
+
+  private static long queryLastRewardedMatchEndedAt(
+      Connection conn, int characterId, long accountId) throws SQLException {
+    String sql = accountId > 0L
+        ? "SELECT COALESCE(MAX(m.ended_at), 0) FROM minigame_player p "
+            + "JOIN minigame_match m ON m.match_id=p.match_id "
+            + "JOIN game_character gc ON gc.id=p.character_id "
+            + "WHERE m.state='ENDED' AND p.reward_gold>0 AND gc.account_id=?"
+        : "SELECT COALESCE(MAX(m.ended_at), 0) FROM minigame_player p "
+            + "JOIN minigame_match m ON m.match_id=p.match_id "
+            + "WHERE m.state='ENDED' AND p.reward_gold>0 AND p.character_id=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      if (accountId > 0L) {
+        ps.setLong(1, accountId);
+      } else {
+        ps.setInt(1, characterId);
+      }
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getLong(1) : 0L;
+      }
+    }
+  }
+
+  private static int queryDailyRewardedMatchCount(
+      Connection conn, int characterId, long accountId, long dayStart) throws SQLException {
+    String sql = accountId > 0L
+        ? "SELECT COUNT(*) FROM minigame_player p "
+            + "JOIN minigame_match m ON m.match_id=p.match_id "
+            + "JOIN game_character gc ON gc.id=p.character_id "
+            + "WHERE m.state='ENDED' AND p.reward_gold>0 AND m.ended_at>=? AND gc.account_id=?"
+        : "SELECT COUNT(*) FROM minigame_player p "
+            + "JOIN minigame_match m ON m.match_id=p.match_id "
+            + "WHERE m.state='ENDED' AND p.reward_gold>0 AND m.ended_at>=? AND p.character_id=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, dayStart);
+      if (accountId > 0L) {
+        ps.setLong(2, accountId);
+      } else {
+        ps.setInt(2, characterId);
+      }
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
+    }
   }
 
   private static void settleMatchRows(
