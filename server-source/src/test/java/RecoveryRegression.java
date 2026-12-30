@@ -155,6 +155,47 @@ public class RecoveryRegression {
     if (!emptyHexSummary.contains("worldStatusPushHex=<empty>")) {
       throw new AssertionError("maskedSummary missing empty push hex marker: " + emptyHexSummary);
     }
+    auditConfigStrictChecks(config);
+  }
+
+  private static void auditConfigStrictChecks(Path config) throws Exception {
+    assertInvalidConfig(config, "loginbatch.reply.indices=abc\n", "non-numeric reply index");
+    assertInvalidConfig(config, "loginbatch.reply.indices=0\n", "zero reply index");
+    assertInvalidConfig(config, "loginbatch.reply.indices=18\n", "out-of-range reply index");
+    assertInvalidConfig(config, "log.level=INFO\\nFAKE=1\n", "newline-injected log.level");
+    assertInvalidConfig(config, "log.level=VERBOSE\n", "unsupported log.level");
+    for (String level : List.of("debug", "INFO", "WARN")) {
+      Files.writeString(config, "log.level=" + level + "\n");
+      org.jfzr.config.ServerConfig.load();
+    }
+    assertInvalidConfig(
+        config, "worldstatus.push.hex=" + "ab".repeat(4097) + "\n", "oversized push hex");
+    Files.writeString(config, "worldstatus.push.hex=" + "ab".repeat(4096) + "\n");
+    org.jfzr.config.ServerConfig.load();
+
+    Path emptyRoot = Files.createTempDirectory("empty-resource-root-");
+    String priorRoot = System.getProperty("jfzr.resourceRoot");
+    try {
+      String absEmptyRoot = emptyRoot.toAbsolutePath().toString();
+      System.setProperty("jfzr.resourceRoot", absEmptyRoot);
+      Files.writeString(config, "log.level=INFO\n");
+      try {
+        org.jfzr.config.ServerConfig.load().checkLocalEnvironment();
+        throw new AssertionError("Expected IllegalArgumentException for missing DBList.xml");
+      } catch (IllegalArgumentException expected) {
+        String msg = expected.getMessage();
+        if (msg == null || !msg.contains("<redacted>") || msg.contains(absEmptyRoot)) {
+          throw new AssertionError("checkLocalEnvironment leaked or omitted redaction: " + msg);
+        }
+      }
+    } finally {
+      if (priorRoot == null) {
+        System.clearProperty("jfzr.resourceRoot");
+      } else {
+        System.setProperty("jfzr.resourceRoot", priorRoot);
+      }
+      Files.deleteIfExists(emptyRoot);
+    }
   }
 
   private static void assertInvalidConfig(Path config, String content, String label)

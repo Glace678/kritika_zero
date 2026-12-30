@@ -11,7 +11,9 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Properties;
+import java.util.Set;
 
 public record ServerConfig(
     String bindAddress,
@@ -39,6 +41,10 @@ public record ServerConfig(
     boolean keepAliveEnabled,
     String worldStatusPushHex,
     org.jfzr.balance.SoloBalance soloBalance) {
+  private static final Set<String> VALID_LOG_LEVELS =
+      Set.of("TRACE", "DEBUG", "INFO", "WARN", "ERROR", "OFF");
+  private static final int MAX_HEX_PAYLOAD_CHARS = 8192;
+
   public ServerConfig {
     validatePorts(worldStatusPort, gatewayPort, gamePort);
     requireRange("frame.dump.limit", frameDumpLimit, 0, 16_777_216);
@@ -48,6 +54,8 @@ public record ServerConfig(
     requireRange("worldstatus.reply.op", worldStatusReplyOp, 0, 0xFFFF);
     validateHostToken("bind.address", bindAddress);
     validateHostToken("gateway.advertise.host", advertiseHost);
+    validateLogLevel(logLevel);
+    parseReplyIndices(loginBatchReplyIndices);
     validateHexPayload("worldstatus.push.hex", worldStatusPushHex);
   }
 
@@ -120,12 +128,16 @@ public record ServerConfig(
   }
 
   public List<Integer> replyIndices() {
+    return parseReplyIndices(loginBatchReplyIndices);
+  }
+
+  private static List<Integer> parseReplyIndices(String raw) {
     ArrayList<Integer> indices = new ArrayList<>();
-    if (loginBatchReplyIndices == null || loginBatchReplyIndices.isBlank()) {
+    if (raw == null || raw.isBlank()) {
       return indices;
     }
 
-    for (String entry : loginBatchReplyIndices.split(",")) {
+    for (String entry : raw.split(",")) {
       if (entry.isBlank()) {
         continue;
       }
@@ -292,9 +304,27 @@ public record ServerConfig(
     }
   }
 
+  private static void validateLogLevel(String value) {
+    if (value == null || value.isBlank()) {
+      throw new IllegalArgumentException("Invalid log.level");
+    }
+    for (int i = 0; i < value.length(); i++) {
+      if (Character.isISOControl(value.charAt(i))) {
+        throw new IllegalArgumentException("Invalid log.level");
+      }
+    }
+    if (!VALID_LOG_LEVELS.contains(value.strip().toUpperCase(Locale.ROOT))) {
+      throw new IllegalArgumentException("Invalid log.level");
+    }
+  }
+
   private static void validateHexPayload(String name, String hex) {
     if (hex == null || hex.isEmpty()) {
       return;
+    }
+    if (hex.length() > MAX_HEX_PAYLOAD_CHARS) {
+      throw new IllegalArgumentException(
+          name + " exceeds max length " + MAX_HEX_PAYLOAD_CHARS);
     }
     if ((hex.length() % 2) != 0) {
       throw new IllegalArgumentException(name + " must have even length");
@@ -317,7 +347,7 @@ public record ServerConfig(
     if (!java.nio.file.Files.isRegularFile(
         java.nio.file.Path.of(resourceRoot(), "Common", "Database", "DBList.xml"))) {
       throw new IllegalArgumentException(
-          "Resource root does not contain Common/Database/DBList.xml: " + resourceRoot());
+          "Resource root (<redacted>) does not contain Common/Database/DBList.xml");
     }
     for (int port : servicePorts()) {
       try (java.net.ServerSocket socket = new java.net.ServerSocket()) {
