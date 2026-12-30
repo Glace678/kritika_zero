@@ -40,6 +40,8 @@ public final class P12MinigameEventRegression {
   private static final int CHAR_RACE = 9004;
   private static final int CHAR_CLOCK = 9005;
   private static final int CHAR_OVERFLOW = 9006;
+  private static final int CHAR_CHALLENGE = 9007;
+  private static final int CHAR_TICKET_BUILD = 9008;
   private static final byte[] EMPTY = new byte[0];
   private static final ZoneId SHANGHAI = ZoneId.of("Asia/Shanghai");
   private static int assertions;
@@ -81,6 +83,20 @@ public final class P12MinigameEventRegression {
 
   private static int intField(Map<String, Object> map, String key) {
     return ((Number) map.get(key)).intValue();
+  }
+
+  private static long longField(Map<String, Object> map, String key) {
+    return ((Number) map.get(key)).longValue();
+  }
+
+  private static byte[] keypushPayloadForHits(
+      long seed, int seqLength, int validHits, long intervalMs) {
+    int[] expected = P12KeypushChallenge.expectedSequenceForSeed(seed, seqLength);
+    List<P12KeypushChallenge.Sample> samples = new ArrayList<>(validHits);
+    for (int i = 0; i < validHits; i++) {
+      samples.add(new P12KeypushChallenge.Sample(100L + i * intervalMs, expected[i % expected.length]));
+    }
+    return P12KeypushChallenge.encodeSubmission(seed, samples);
   }
 
   private static long readGold(Database database, int characterId) throws Exception {
@@ -137,7 +153,8 @@ public final class P12MinigameEventRegression {
       st.execute(
           "INSERT INTO account(id, login) VALUES "
               + "(109001, 'MiniMain'), (109002, 'MiniBroke'), (109003, 'MiniLimit'), "
-              + "(109004, 'MiniRace'), (109005, 'MiniClock'), (109006, 'MiniOverflow')");
+              + "(109004, 'MiniRace'), (109005, 'MiniClock'), (109006, 'MiniOverflow'), "
+              + "(109007, 'MiniChallenge'), (109008, 'MiniTicketBuild')");
       st.execute(
           "INSERT INTO game_character(id, account_id, slot_index, name, level, gold) VALUES "
               + "(9001, 109001, 0, 'PilotMain', 60, 50000), "
@@ -145,7 +162,9 @@ public final class P12MinigameEventRegression {
               + "(9003, 109003, 0, 'PilotLimit', 60, 100000), "
               + "(9004, 109004, 0, 'PilotRace', 60, 100000), "
               + "(9005, 109005, 0, 'PilotClock', 60, 100000), "
-              + "(9006, 109006, 0, 'PilotOverflow', 60, " + Integer.MAX_VALUE + ")");
+              + "(9006, 109006, 0, 'PilotOverflow', 60, " + Integer.MAX_VALUE + "), "
+              + "(9007, 109007, 0, 'PilotChallenge', 60, 100000), "
+              + "(9008, 109008, 0, 'PilotTicketBuild', 60, 100000)");
     }
   }
 
@@ -295,49 +314,78 @@ public final class P12MinigameEventRegression {
         P12MinigameEventService.loadState(dao, CHAR_MAIN, P12MinigameEventService.GAME_KEYPUSH) == null,
         "rejected 0x9734 writes no KEYPUSH state");
 
-    // Round 1: start -> duplicate start rejected -> immediate elapsedMs=1 / rate cheat rejected -> valid 5000.
+    // Round 1: start -> quota claimed at start -> duplicate start rejected -> elapsedMs=1 / interval cheat / legacy u32 rejected -> valid 5000.
     long startTime = System.currentTimeMillis();
+    String today = DailyGrants.businessDay().toString();
     Map<String, Object> s1 = new LinkedHashMap<>();
     P12MinigameEventService.handleKeypushStart(
         dao, CHAR_MAIN, new Packet(P12EventSessionService.OP_EVENT_KEYPUSH_START, EMPTY), s1, startTime);
-    check(intField(s1, "Result") == 0 && intField(s1, "PlayCount") == 1, "0x4B53 round 1 started");
+    long seed1 = longField(s1, "ChallengeSeed");
+    long expires1 = longField(s1, "ExpiresAt");
+    int seqLen1 = intField(s1, "SequenceLength");
+    check(
+        intField(s1, "Result") == 0
+            && intField(s1, "PlayCount") == 1
+            && seed1 != 0L
+            && expires1 == startTime + P12KeypushChallenge.CHALLENGE_TTL_MS
+            && seqLen1 == P12KeypushChallenge.SEQUENCE_LENGTH,
+        "0x4B53 round 1 started with challenge seed and 60s expiry");
+    check(
+        readDailyPlayCount(database, CHAR_MAIN, P12MinigameEventService.EVENT_KEY_KEYPUSH, today) == 1,
+        "0x4B53 claims daily quota at start before reward");
 
     Map<String, Object> dupStart =
         dispatchReply(database, main, P12EventSessionService.OP_EVENT_KEYPUSH_START, EMPTY);
     check(intField(dupStart, "Result") != 0, "0x4B53 duplicate start rejected while active");
 
+    // Legacy 4-byte u32 Score payload must be rejected even while session is active.
+    boolean legacyRejected = false;
+    try {
+      P12MinigameEventService.handleKeypushReward(
+          dao,
+          CHAR_MAIN,
+          new Packet(P12EventSessionService.OP_EVENT_KEYPUSH_REWARD, u32Body(8000)),
+          new LinkedHashMap<>(),
+          startTime + 10_000L);
+    } catch (BusinessRejectionException expected) {
+      legacyRejected = true;
+    }
+    check(legacyRejected, "0x9734 legacy raw u32 score payload rejected");
+
+    byte[] round1Payload = keypushPayloadForHits(seed1, seqLen1, 50, 100L);
     boolean tooFastRejected = false;
     try {
       P12MinigameEventService.handleKeypushReward(
           dao,
           CHAR_MAIN,
-          new Packet(P12EventSessionService.OP_EVENT_KEYPUSH_REWARD, u32Body(100_000)),
+          new Packet(P12EventSessionService.OP_EVENT_KEYPUSH_REWARD, round1Payload),
           new LinkedHashMap<>(),
           startTime + 1L);
     } catch (BusinessRejectionException expected) {
       tooFastRejected = true;
     }
-    check(tooFastRejected, "0x9734 elapsedMs=1 score=100000 rejected");
+    check(tooFastRejected, "0x9734 elapsedMs=1 rejected");
 
+    byte[] rateCheatPayload = keypushPayloadForHits(seed1, seqLen1, 10, 10L);
     boolean rateCheatRejected = false;
     try {
       P12MinigameEventService.handleKeypushReward(
           dao,
           CHAR_MAIN,
-          new Packet(P12EventSessionService.OP_EVENT_KEYPUSH_REWARD, u32Body(10_000)),
+          new Packet(P12EventSessionService.OP_EVENT_KEYPUSH_REWARD, rateCheatPayload),
           new LinkedHashMap<>(),
           startTime + 1_000L);
     } catch (BusinessRejectionException expected) {
       rateCheatRejected = true;
     }
-    check(rateCheatRejected, "0x9734 score/elapsedMs rate cheat rejected");
+    check(rateCheatRejected, "0x9734 sub-50ms sample interval cheat rejected");
 
     long goldBeforeClaim = readGold(database, CHAR_MAIN);
     Map<String, Object> c1 = new LinkedHashMap<>();
     P12MinigameEventService.handleKeypushReward(
         dao,
         CHAR_MAIN,
-        new Packet(P12EventSessionService.OP_EVENT_KEYPUSH_REWARD, u32Body(5000)),
+        new Packet(P12EventSessionService.OP_EVENT_KEYPUSH_REWARD, round1Payload),
         c1,
         startTime + 10_000L);
     check(intField(c1, "Result") == 0 && intField(c1, "HighestScore") == 5000, "0x9734 round 1=5000");
@@ -347,24 +395,27 @@ public final class P12MinigameEventRegression {
         "0x9734 gold reward capped at KEYPUSH_MAX_GOLD_REWARD");
 
     Map<String, Object> dupClaim =
-        dispatchReply(database, main, P12EventSessionService.OP_EVENT_KEYPUSH_REWARD, u32Body(5000));
-    check(intField(dupClaim, "Result") != 0, "0x9734 duplicate claim rejected");
+        dispatchReply(database, main, P12EventSessionService.OP_EVENT_KEYPUSH_REWARD, round1Payload);
+    check(intField(dupClaim, "Result") != 0, "0x9734 duplicate claim replay rejected");
     check(readGold(database, CHAR_MAIN) == goldAfterC1, "duplicate 0x9734 grants no gold");
 
-    // Alternating low / high / low scores keep HighestScore monotonically non-decreasing.
-    int[] scores = {1200, 8500, 3000};
+    // Alternating low / high / low valid hit counts keep HighestScore monotonically non-decreasing.
+    int[] hitCounts = {12, 85, 30};
     int[] expectedBest = {5000, 8500, 8500};
     long t = startTime + 20_000L;
-    for (int i = 0; i < scores.length; i++) {
+    for (int i = 0; i < hitCounts.length; i++) {
       Map<String, Object> start = new LinkedHashMap<>();
       P12MinigameEventService.handleKeypushStart(
           dao, CHAR_MAIN, new Packet(P12EventSessionService.OP_EVENT_KEYPUSH_START, EMPTY), start, t);
       check(intField(start, "Result") == 0 && intField(start, "PlayCount") == i + 2, "0x4B53 start");
+      long roundSeed = longField(start, "ChallengeSeed");
+      int roundSeqLen = intField(start, "SequenceLength");
+      byte[] payload = keypushPayloadForHits(roundSeed, roundSeqLen, hitCounts[i], 100L);
       Map<String, Object> claim = new LinkedHashMap<>();
       P12MinigameEventService.handleKeypushReward(
           dao,
           CHAR_MAIN,
-          new Packet(P12EventSessionService.OP_EVENT_KEYPUSH_REWARD, u32Body(scores[i])),
+          new Packet(P12EventSessionService.OP_EVENT_KEYPUSH_REWARD, payload),
           claim,
           t + 10_000L);
       check(
@@ -471,16 +522,21 @@ public final class P12MinigameEventRegression {
     // 3. Keypush: N plays succeed, N+1 rejected with gold & play_count unchanged.
     long t = System.currentTimeMillis();
     for (int i = 0; i < P12MinigameEventService.KEYPUSH_DAILY_LIMIT; i++) {
+      Map<String, Object> start = new LinkedHashMap<>();
       P12MinigameEventService.handleKeypushStart(
           dao,
           CHAR_LIMIT,
           new Packet(P12EventSessionService.OP_EVENT_KEYPUSH_START, EMPTY),
-          new LinkedHashMap<>(),
+          start,
           t);
+      long roundSeed = longField(start, "ChallengeSeed");
+      int roundSeqLen = intField(start, "SequenceLength");
       P12MinigameEventService.handleKeypushReward(
           dao,
           CHAR_LIMIT,
-          new Packet(P12EventSessionService.OP_EVENT_KEYPUSH_REWARD, u32Body(1000)),
+          new Packet(
+              P12EventSessionService.OP_EVENT_KEYPUSH_REWARD,
+              keypushPayloadForHits(roundSeed, roundSeqLen, 10, 100L)),
           new LinkedHashMap<>(),
           t + 5_000L);
       t += 10_000L;
@@ -816,6 +872,213 @@ public final class P12MinigameEventRegression {
     }
   }
 
+  private static void verifyBuildingPerFloorTickets(
+      Database database, P12WaveStateDao dao) throws Exception {
+    Session builder = makeSession(CHAR_TICKET_BUILD, "MiniTicketBuild");
+    // 1. Exact step=5 tickets: consumes 5 tickets and deducts 0 gold.
+    dao.incrementEventProgress(CHAR_TICKET_BUILD, P12MinigameEventService.TICKET_BUILDING, 5);
+    long goldBeforeExact = readGold(database, CHAR_TICKET_BUILD);
+    Map<String, Object> exact =
+        dispatchReply(database, builder, P12EventSessionService.OP_EVENT_BUILDING, u32Body(5));
+    check(
+        intField(exact, "Result") == 0 && intField(exact, "BuildingFloorCount") == 5,
+        "0xA3D1 step=5 with 5 tickets succeeds");
+    check(
+        readEventToken(database, CHAR_TICKET_BUILD, P12MinigameEventService.TICKET_BUILDING) == 0,
+        "0xA3D1 step=5 consumes all 5 tickets");
+    // Floor 5 => tier = 1 + 5/5 = 2 => reward = 300 + 50*2 = 400 gold, 0 gold cost.
+    check(
+        readGold(database, CHAR_TICKET_BUILD) == goldBeforeExact + 400L,
+        "0xA3D1 step=5 with tickets skips gold deduction");
+
+    // 2. Partial tickets (2 < step=5): must NOT partially deduct tickets; deducts 5 * 1000 gold.
+    dao.incrementEventProgress(CHAR_TICKET_BUILD, P12MinigameEventService.TICKET_BUILDING, 2);
+    long goldBeforeFallback = readGold(database, CHAR_TICKET_BUILD);
+    Map<String, Object> fallback =
+        dispatchReply(database, builder, P12EventSessionService.OP_EVENT_BUILDING, u32Body(5));
+    check(
+        intField(fallback, "Result") == 0 && intField(fallback, "BuildingFloorCount") == 10,
+        "0xA3D1 step=5 with 2 tickets falls back to gold");
+    check(
+        readEventToken(database, CHAR_TICKET_BUILD, P12MinigameEventService.TICKET_BUILDING) == 2,
+        "0xA3D1 insufficient tickets must not partially consume tickets");
+    // Floor 10 => tier = 1 + 10/5 = 3 => reward = 300 + 50*3 = 450; cost = 5 * 1000 = 5000.
+    check(
+        readGold(database, CHAR_TICKET_BUILD)
+            == goldBeforeFallback - (5L * P12MinigameEventService.BUILDING_GOLD_COST) + 450L,
+        "0xA3D1 fallback charges full step*BUILDING_GOLD_COST");
+
+    // 3. Insufficient tickets + 0 gold must fail closed without partial ticket deduction or quota leak.
+    Session broke = makeSession(CHAR_BROKE, "MiniBroke");
+    String today = DailyGrants.businessDay().toString();
+    dao.incrementEventProgress(CHAR_BROKE, P12MinigameEventService.TICKET_BUILDING, 2);
+    Map<String, Object> brokeStep5 =
+        dispatchReply(database, broke, P12EventSessionService.OP_EVENT_BUILDING, u32Body(5));
+    check(intField(brokeStep5, "Result") != 0, "0xA3D1 step=5 rejected when 2 tickets and 0 gold");
+    check(
+        readEventToken(database, CHAR_BROKE, P12MinigameEventService.TICKET_BUILDING) == 2,
+        "rejected 0xA3D1 leaves 2 tickets intact");
+    check(
+        readDailyPlayCount(database, CHAR_BROKE, P12MinigameEventService.EVENT_KEY_BUILDING, today)
+            == 0,
+        "rejected 0xA3D1 rolls back daily quota");
+  }
+
+  private static void verifyKeypushChallengeSecurity(
+      Database database, P12WaveStateDao dao) throws Exception {
+    Session challenger = makeSession(CHAR_CHALLENGE, "MiniChallenge");
+    // 1. Wire round-trip via P12WaveRouter verifies ChallengeSeed, ExpiresAt, SequenceLength fields.
+    Map<String, Object> wireStart =
+        dispatchReply(database, challenger, P12EventSessionService.OP_EVENT_KEYPUSH_START, EMPTY);
+    long wireSeed = longField(wireStart, "ChallengeSeed");
+    long wireExpires = longField(wireStart, "ExpiresAt");
+    int wireSeqLen = intField(wireStart, "SequenceLength");
+    check(
+        intField(wireStart, "Result") == 0
+            && intField(wireStart, "PlayCount") == 1
+            && wireSeed != 0L
+            && wireExpires > 0L
+            && wireSeqLen == P12KeypushChallenge.SEQUENCE_LENGTH,
+        "0x4B53 wire reply decodes ChallengeSeed, ExpiresAt, SequenceLength");
+
+    MinigameState activeState =
+        P12MinigameEventService.loadState(dao, CHAR_CHALLENGE, P12MinigameEventService.GAME_KEYPUSH);
+    check(
+        activeState != null
+            && activeState.activeSession()
+            && activeState.challengeNonce() == wireSeed
+            && activeState.challengeExpiresAt() == wireExpires
+            && !activeState.challengeParams().isEmpty(),
+        "p12_minigame_state persists challenge_nonce, expires_at, challenge_params");
+
+    long t0 = activeState.updatedAt();
+    long goldBeforeAttacks = readGold(database, CHAR_CHALLENGE);
+
+    // 2. Tampered challenge nonce rejected without reward.
+    byte[] badNonce = keypushPayloadForHits(wireSeed ^ 1L, wireSeqLen, 20, 100L);
+    boolean badNonceRejected = false;
+    try {
+      P12MinigameEventService.handleKeypushReward(
+          dao,
+          CHAR_CHALLENGE,
+          new Packet(P12EventSessionService.OP_EVENT_KEYPUSH_REWARD, badNonce),
+          new LinkedHashMap<>(),
+          t0 + 5_000L);
+    } catch (BusinessRejectionException expected) {
+      badNonceRejected = true;
+    }
+    check(badNonceRejected, "0x9734 tampered challenge nonce rejected");
+
+    // 3. Tampered digest byte rejected without reward.
+    byte[] tamperedDigest = keypushPayloadForHits(wireSeed, wireSeqLen, 20, 100L);
+    tamperedDigest[tamperedDigest.length - 1] ^= 0x5A;
+    boolean tamperedDigestRejected = false;
+    try {
+      P12MinigameEventService.handleKeypushReward(
+          dao,
+          CHAR_CHALLENGE,
+          new Packet(P12EventSessionService.OP_EVENT_KEYPUSH_REWARD, tamperedDigest),
+          new LinkedHashMap<>(),
+          t0 + 5_000L);
+    } catch (BusinessRejectionException expected) {
+      tamperedDigestRejected = true;
+    }
+    check(tamperedDigestRejected, "0x9734 tampered digest rejected");
+
+    // 4. Sample timestamp outside elapsedMs rejected without reward.
+    byte[] futureSample = keypushPayloadForHits(wireSeed, wireSeqLen, 10, 500L);
+    boolean futureSampleRejected = false;
+    try {
+      P12MinigameEventService.handleKeypushReward(
+          dao,
+          CHAR_CHALLENGE,
+          new Packet(P12EventSessionService.OP_EVENT_KEYPUSH_REWARD, futureSample),
+          new LinkedHashMap<>(),
+          t0 + 2_000L);
+    } catch (BusinessRejectionException expected) {
+      futureSampleRejected = true;
+    }
+    check(futureSampleRejected, "0x9734 sample timestamp beyond elapsedMs rejected");
+    check(readGold(database, CHAR_CHALLENGE) == goldBeforeAttacks, "rejected attacks grant no gold");
+
+    // 5. Wrong keys mixed with valid keys: server counts only valid sequence hits (3 hits => 300 score).
+    int[] expectedSeq = P12KeypushChallenge.expectedSequenceForSeed(wireSeed, wireSeqLen);
+    List<P12KeypushChallenge.Sample> mixed = List.of(
+        new P12KeypushChallenge.Sample(200L, expectedSeq[0]),
+        new P12KeypushChallenge.Sample(400L, (expectedSeq[1] + 1) % P12KeypushChallenge.KEY_ALPHABET_SIZE),
+        new P12KeypushChallenge.Sample(600L, expectedSeq[1]),
+        new P12KeypushChallenge.Sample(800L, expectedSeq[2]));
+    byte[] settledPayload1 = P12KeypushChallenge.encodeSubmission(wireSeed, mixed);
+    Map<String, Object> mixedReply = new LinkedHashMap<>();
+    P12MinigameEventService.handleKeypushReward(
+        dao,
+        CHAR_CHALLENGE,
+        new Packet(P12EventSessionService.OP_EVENT_KEYPUSH_REWARD, settledPayload1),
+        mixedReply,
+        t0 + 5_000L);
+    check(
+        intField(mixedReply, "Result") == 0 && intField(mixedReply, "HighestScore") == 300,
+        "0x9734 authoritative score ignores wrong keys and computes 300");
+
+    // 6. Start session 2 -> replay session 1 payload rejected -> expire session 2 (>60s) -> timeout rejected.
+    long t2 = t0 + 10_000L;
+    Map<String, Object> s2 = new LinkedHashMap<>();
+    P12MinigameEventService.handleKeypushStart(
+        dao, CHAR_CHALLENGE, new Packet(P12EventSessionService.OP_EVENT_KEYPUSH_START, EMPTY), s2, t2);
+    long seed2 = longField(s2, "ChallengeSeed");
+    int seqLen2 = intField(s2, "SequenceLength");
+    check(seed2 != wireSeed, "new session issues fresh challenge seed");
+
+    long goldBeforeReplay = readGold(database, CHAR_CHALLENGE);
+    boolean crossSessionReplayRejected = false;
+    try {
+      P12MinigameEventService.handleKeypushReward(
+          dao,
+          CHAR_CHALLENGE,
+          new Packet(P12EventSessionService.OP_EVENT_KEYPUSH_REWARD, settledPayload1),
+          new LinkedHashMap<>(),
+          t2 + 5_000L);
+    } catch (BusinessRejectionException expected) {
+      crossSessionReplayRejected = true;
+    }
+    check(crossSessionReplayRejected, "0x9734 historical session replay rejected");
+
+    byte[] validForS2 = keypushPayloadForHits(seed2, seqLen2, 15, 100L);
+    boolean timeoutRejected = false;
+    try {
+      P12MinigameEventService.handleKeypushReward(
+          dao,
+          CHAR_CHALLENGE,
+          new Packet(P12EventSessionService.OP_EVENT_KEYPUSH_REWARD, validForS2),
+          new LinkedHashMap<>(),
+          t2 + P12KeypushChallenge.CHALLENGE_TTL_MS + 1L);
+    } catch (BusinessRejectionException expected) {
+      timeoutRejected = true;
+    }
+    check(timeoutRejected, "0x9734 submission after 60s timeout rejected");
+    check(readGold(database, CHAR_CHALLENGE) == goldBeforeReplay, "replay and timeout grant no gold");
+
+    // 7. After timeout (>60s), player can start a fresh session 3 and settle it normally.
+    long t3 = t2 + P12KeypushChallenge.CHALLENGE_TTL_MS + 5_000L;
+    Map<String, Object> s3 = new LinkedHashMap<>();
+    P12MinigameEventService.handleKeypushStart(
+        dao, CHAR_CHALLENGE, new Packet(P12EventSessionService.OP_EVENT_KEYPUSH_START, EMPTY), s3, t3);
+    long seed3 = longField(s3, "ChallengeSeed");
+    int seqLen3 = intField(s3, "SequenceLength");
+    Map<String, Object> r3 = new LinkedHashMap<>();
+    P12MinigameEventService.handleKeypushReward(
+        dao,
+        CHAR_CHALLENGE,
+        new Packet(
+            P12EventSessionService.OP_EVENT_KEYPUSH_REWARD,
+            keypushPayloadForHits(seed3, seqLen3, 20, 100L)),
+        r3,
+        t3 + 5_000L);
+    check(
+        intField(r3, "Result") == 0 && intField(r3, "HighestScore") == 2000,
+        "0x4B53 allows fresh session after previous timeout and settles 2000");
+  }
+
   public static void main(String[] args) throws Exception {
     Path tempDir = Files.createTempDirectory("jfzr-p12-minigame-");
     Path dbPath = tempDir.resolve("minigame.db");
@@ -830,10 +1093,12 @@ public final class P12MinigameEventRegression {
           verifyPaperAirplaneAndIsolation(database, dao, main);
           verifyKeypushTwoPhaseAndMonotonicBest(database, dao, main);
           verifyBuildingAndIsolation(database, dao, main);
+          verifyKeypushChallengeSecurity(database, dao);
           verifyDailyLimitsExhaustion(database, dao);
           verifyConcurrentLastQuotaSlot(database);
           verifyBusinessDayRolloverAndClockRollback(database, dao);
           verifyAtomicRollbackAndOverflow(database, dao);
+          verifyBuildingPerFloorTickets(database, dao);
 
           SqliteWriteBatchEngine engine = P12WaveRouter.batchEngineFor(database);
           check(engine != null && engine.errors() == 0L, "shared batch engine has 0 WAL errors");
