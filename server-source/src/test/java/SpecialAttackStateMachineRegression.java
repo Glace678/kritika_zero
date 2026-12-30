@@ -1,17 +1,28 @@
+import io.netty.channel.embedded.EmbeddedChannel;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
+import org.jfzr.feature.ContractAndLuckyService;
 import org.jfzr.feature.P12ProgressionMiscService;
+import org.jfzr.feature.P12WaveHandlers;
+import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.feature.SpecialAttackStateService;
 import org.jfzr.feature.SpecialAttackStateService.SessionSnapshot;
 import org.jfzr.feature.SpecialAttackStateService.State;
+import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
@@ -38,10 +49,18 @@ public final class SpecialAttackStateMachineRegression {
     db.applySchema();
     P12WaveStateDao stateDao = new P12WaveStateDao(db);
 
-    verifyPreCommittedDdlAcrossRejection(stateDao);
-    verifyNormalLifecycleViaWave4(stateDao);
-    verifyNegativeTransitionsAndExpiry(stateDao);
-    verifyRoomTargetAndEmptyProbeGuards(stateDao);
+    try {
+      verifyPreCommittedDdlAcrossRejection(stateDao);
+      verifyNormalLifecycleViaWave4(stateDao);
+      verifyNegativeTransitionsAndExpiry(stateDao);
+      verifyRoomTargetAndEmptyProbeGuards(stateDao);
+      verifyLiveRouterRejections(db, stateDao);
+      verifyLiveRouterLifecycleAndCooldown(db, stateDao);
+      verifyOfflineEmptyProbeViaRouter(db);
+      verifyLegacyContractDirectCallCompat(db);
+    } finally {
+      P12WaveRouter.shutdownBatchEngine(db);
+    }
 
     System.out.println("SpecialAttackStateMachineRegression PASS (" + CHECKS.get() + " checks)");
   }
@@ -337,12 +356,256 @@ public final class SpecialAttackStateMachineRegression {
     return decoded;
   }
 
+  private static void verifyLiveRouterRejections(Database db, P12WaveStateDao stateDao)
+      throws Exception {
+    int charId = 201;
+    EmbeddedChannel channel = new EmbeddedChannel();
+    try {
+      Session live = boundOnlineSession(channel, charId, PLAYER_SERIAL, MONSTER_SERIAL);
+      // 1) 未觉醒在线会话经真实路由发送三条协议均被抑制且不写新旧表
+      assertLiveRouterSuppressed(
+          db, stateDao, live, P12ProgressionMiscService.OP_SPECIAL_ATTACK_ACTIVATE,
+          u32(MONSTER_SERIAL), "unawakened 0x6AB1");
+      assertLiveRouterSuppressed(
+          db, stateDao, live, P12ProgressionMiscService.OP_SPECIAL_ATTACK_START,
+          u32(MONSTER_SERIAL), "unawakened 0x1B23");
+      assertLiveRouterSuppressed(
+          db, stateDao, live, P12ProgressionMiscService.OP_SPECIAL_ATTACK_INACTIVATE,
+          u32(MONSTER_SERIAL), "unawakened 0x421F");
+
+      // 2) 觉醒但能量不足
+      SpecialAttackStateService.setAwakened(stateDao, charId, true);
+      SpecialAttackStateService.chargeGauge(stateDao, charId, 50, System.currentTimeMillis());
+      assertLiveRouterSuppressed(
+          db, stateDao, live, P12ProgressionMiscService.OP_SPECIAL_ATTACK_ACTIVATE,
+          u32(MONSTER_SERIAL), "low-gauge 0x6AB1");
+
+      // 3) 充能充足但目标怪物伪造，以及空包体探测
+      SpecialAttackStateService.chargeGauge(stateDao, charId, 200, System.currentTimeMillis());
+      assertLiveRouterSuppressed(
+          db, stateDao, live, P12ProgressionMiscService.OP_SPECIAL_ATTACK_ACTIVATE,
+          u32(FORGED_MONSTER_SERIAL), "forged-target 0x6AB1");
+      assertLiveRouterSuppressed(
+          db, stateDao, live, P12ProgressionMiscService.OP_SPECIAL_ATTACK_ACTIVATE,
+          new byte[0], "empty-body 0x6AB1");
+
+      SessionSnapshot snap = SpecialAttackStateService.loadSnapshot(stateDao, charId);
+      check(
+          snap.state() == State.IDLE && snap.triggerCount() == 0,
+          "live rejections keep p12_special_attack_session IDLE with 0 triggers");
+      check(
+          countLegacySpecialAttackRows(db, charId) == 0,
+          "live rejections do not write e2_special_attack_state");
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  private static void verifyLiveRouterLifecycleAndCooldown(Database db, P12WaveStateDao stateDao)
+      throws Exception {
+    int charId = 202;
+    SpecialAttackStateService.setAwakened(stateDao, charId, true);
+    SpecialAttackStateService.chargeGauge(stateDao, charId, 250, System.currentTimeMillis());
+
+    EmbeddedChannel channel = new EmbeddedChannel();
+    try {
+      Session live = boundOnlineSession(channel, charId, PLAYER_SERIAL, MONSTER_SERIAL);
+      // 1) 0x6AB1 -> 0xDF38
+      assertLiveWireReply(
+          db, live, P12ProgressionMiscService.OP_SPECIAL_ATTACK_ACTIVATE, 1, "live 0xDF38");
+
+      // 2) 0x1B23 -> stateful_ack (0 replies), deducts 100 gauge & sets 30s cooldown
+      Packet startPacket =
+          livePacket(P12ProgressionMiscService.OP_SPECIAL_ATTACK_START, u32(MONSTER_SERIAL), 2);
+      check(dispatchViaRouter(db, live, startPacket).isEmpty(), "live 0x1B23 emits 0 replies");
+      SessionSnapshot afterStart = SpecialAttackStateService.loadSnapshot(stateDao, charId);
+      check(
+          afterStart.state() == State.STARTED
+              && afterStart.gaugeValue() == 150
+              && afterStart.triggerCount() == 1
+              && afterStart.cooldownUntilMs() > System.currentTimeMillis(),
+          "live 0x1B23 deducted gauge and armed 30s cooldown");
+
+      // 3) 0x421F -> 0xACEE
+      assertLiveWireReply(
+          db, live, P12ProgressionMiscService.OP_SPECIAL_ATTACK_INACTIVATE, 3, "live 0xACEE");
+      SessionSnapshot afterInact = SpecialAttackStateService.loadSnapshot(stateDao, charId);
+      check(
+          afterInact.state() == State.IDLE && afterInact.targetSerial() == 0,
+          "live 0x421F returned state to IDLE");
+
+      // 4) 冷却期内再次经真实路由发送 0x6AB1 被拒绝并抑制回包
+      assertLiveRouterSuppressed(
+          db, stateDao, live, P12ProgressionMiscService.OP_SPECIAL_ATTACK_ACTIVATE,
+          u32(MONSTER_SERIAL), "cooldown 0x6AB1");
+      check(
+          countLegacySpecialAttackRows(db, charId) == 0,
+          "live lifecycle never touched e2_special_attack_state");
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  private static void assertLiveWireReply(
+      Database db, Session live, int c2sOpcode, int sequence, String label) {
+    Packet req = livePacket(c2sOpcode, u32(MONSTER_SERIAL), sequence);
+    List<Packet> replies = dispatchViaRouter(db, live, req);
+    check(replies.size() == 1, label + " emits 1 reply frame");
+    P12BinaryWireCodec.RouteSchema schema = P12BinaryWireCodec.route(c2sOpcode);
+    check(replies.get(0).opcode() == schema.s2cOpcode(), label + " reply opcode matches schema");
+    Map<String, Object> decoded = P12BinaryWireCodec.decodeReply(schema, replies.get(0).body());
+    check(
+        decoded != null
+            && ((Number) decoded.get("Serial")).intValue() == PLAYER_SERIAL
+            && ((Number) decoded.get("TargetSerial")).intValue() == MONSTER_SERIAL,
+        label + " decoded Serial == PLAYER_SERIAL and TargetSerial == MONSTER_SERIAL");
+  }
+
+  private static void verifyOfflineEmptyProbeViaRouter(Database db) {
+    Session offline = boundSession(203, PLAYER_SERIAL, MONSTER_SERIAL);
+    for (int opcode :
+        new int[] {
+          P12ProgressionMiscService.OP_SPECIAL_ATTACK_ACTIVATE,
+          P12ProgressionMiscService.OP_SPECIAL_ATTACK_INACTIVATE,
+          P12ProgressionMiscService.OP_SPECIAL_ATTACK_START
+        }) {
+      P12BinaryWireCodec.RouteSchema schema = P12BinaryWireCodec.route(opcode);
+      List<Packet> emitted = dispatchViaRouter(db, offline, new Packet(opcode, new byte[0]));
+      if (schema.emitsReply()) {
+        check(emitted.size() == 1, "offline empty probe emits 1 frame for 0x" + Integer.toHexString(opcode));
+        check(emitted.get(0).opcode() == schema.s2cOpcode(), "offline empty probe reply opcode matches");
+        Map<String, Object> decoded =
+            P12BinaryWireCodec.decodeReply(schema, emitted.get(0).body());
+        check(decoded != null, "offline empty probe decoded with 0 unread bytes");
+      } else {
+        check(emitted.isEmpty(), "offline empty probe emits 0 frames for stateful_ack 0x" + Integer.toHexString(opcode));
+      }
+    }
+  }
+
+  private static void verifyLegacyContractDirectCallCompat(Database db) throws Exception {
+    long now = 1_700_000_200L;
+    var direct =
+        ContractAndLuckyService.handleSpecialAttackOp(
+            db, 301L, ContractAndLuckyService.OP_SPECIAL_START, 55, now);
+    check(direct.accepted(), "legacy handleSpecialAttackOp still accepted");
+    check(
+        Integer.valueOf(1).equals(direct.fields().get("TriggerCount"))
+            && Integer.valueOf(55).equals(direct.fields().get("TargetSerial")),
+        "legacy handleSpecialAttackOp persists TargetSerial and TriggerCount");
+
+    var start =
+        ContractAndLuckyService.handlePacket(
+            db, 302L, new Packet(ContractAndLuckyService.OP_SPECIAL_START, u32(781)), now);
+    var activate =
+        ContractAndLuckyService.handlePacket(
+            db, 302L, new Packet(ContractAndLuckyService.OP_SPECIAL_ACTIVATE, u32(0)), now + 1);
+    var stop =
+        ContractAndLuckyService.handlePacket(
+            db, 302L, new Packet(ContractAndLuckyService.OP_SPECIAL_INACTIVATE, u32(781)), now + 2);
+    check(
+        start.accepted() && activate.accepted() && stop.accepted(),
+        "legacy handlePacket direct calls remain accepted");
+    check(
+        Integer.valueOf(781).equals(start.fields().get("TargetSerial"))
+            && Integer.valueOf(781).equals(activate.fields().get("TargetSerial"))
+            && Integer.valueOf(0).equals(stop.fields().get("TargetSerial")),
+        "legacy handlePacket target persistence unchanged");
+    check(
+        Integer.valueOf(1).equals(start.fields().get("TriggerCount"))
+            && Integer.valueOf(1).equals(activate.fields().get("TriggerCount"))
+            && Integer.valueOf(1).equals(stop.fields().get("TriggerCount")),
+        "legacy handlePacket trigger count unchanged");
+  }
+
+  private static void assertLiveRouterSuppressed(
+      Database db,
+      P12WaveStateDao stateDao,
+      Session liveSession,
+      int opcode,
+      byte[] rawPayload,
+      String label) {
+    Packet packet = livePacket(opcode, rawPayload, 1);
+    P12BinaryWireCodec.RouteSchema schema = P12BinaryWireCodec.route(opcode);
+    Map<String, Object> overrides =
+        P12WaveHandlers.applyBusinessLogic(stateDao, liveSession, schema, packet);
+    if (schema.emitsReply()) {
+      check(
+          Boolean.TRUE.equals(overrides.get("zenith.suppressUnresolvedReply")),
+          "applyBusinessLogic sets suppressUnresolvedReply for " + label);
+    } else {
+      check(
+          Integer.valueOf(1).equals(overrides.get("Result")),
+          "applyBusinessLogic sets Result=1 for " + label);
+    }
+    List<Packet> replies = dispatchViaRouter(db, liveSession, packet);
+    check(replies.isEmpty(), "P12WaveRouter.dispatch suppressed reply for " + label);
+  }
+
+  private static List<Packet> dispatchViaRouter(Database db, Session session, Packet packet) {
+    List<Packet> emitted = new ArrayList<>();
+    boolean handled = P12WaveRouter.dispatch(db, session, packet, emitted::add);
+    check(handled, "P12WaveRouter.dispatch handled 0x" + Integer.toHexString(packet.opcode()));
+    return emitted;
+  }
+
+  private static int countLegacySpecialAttackRows(Database db, int characterId) throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement tableCheck =
+            conn.prepareStatement(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='e2_special_attack_state'");
+        ResultSet trs = tableCheck.executeQuery()) {
+      if (!trs.next()) {
+        return 0;
+      }
+      try (PreparedStatement countPs =
+          conn.prepareStatement(
+              "SELECT count(*) FROM e2_special_attack_state WHERE character_id=?")) {
+        countPs.setInt(1, characterId);
+        try (ResultSet crs = countPs.executeQuery()) {
+          return crs.next() ? crs.getInt(1) : 0;
+        }
+      }
+    }
+  }
+
+  private static Session boundOnlineSession(
+      EmbeddedChannel channel, int characterId, int playerSerial, int monsterSerial) {
+    Session session = new Session("special-attack-live-" + characterId, channel, null);
+    session.characterId(characterId);
+    session.account("LivePlayer" + characterId);
+    session.playerSerial(playerSerial);
+    bindCombatRoom(session, playerSerial, monsterSerial);
+    return session;
+  }
+
+  private static Packet livePacket(int opcode, byte[] payload, int sequence) {
+    byte[] body = Arrays.copyOf(payload, payload.length + 3);
+    body[payload.length] = (byte) sequence;
+    byte[] frame = FrameCodec.packetBuffer(FrameCodec.HASH_NETSTREAM, opcode, body);
+    int checksum = 0;
+    for (int offset = 0; offset < frame.length - 2; offset++) {
+      checksum ^= Byte.toUnsignedInt(frame[offset]) << 8;
+      for (int bit = 0; bit < Byte.SIZE; bit++) {
+        int poly = (checksum & 0x8000) == 0 ? 0 : 0x8005;
+        checksum = ((checksum << 1) ^ poly) & 0xFFFF;
+      }
+    }
+    body[payload.length + 1] = (byte) (checksum >>> 8);
+    body[payload.length + 2] = (byte) checksum;
+    return new Packet(opcode, body);
+  }
+
   private static Session boundSession(int characterId, int playerSerial, int monsterSerial) {
     Session session = new Session("special-attack-" + characterId, null, null);
     session.characterId(characterId);
     session.account("TestPlayer" + characterId);
     session.playerSerial(playerSerial);
+    bindCombatRoom(session, playerSerial, monsterSerial);
+    return session;
+  }
 
+  private static void bindCombatRoom(Session session, int playerSerial, int monsterSerial) {
     byte[] identityFrame =
         ByteBuffer.allocate(8)
             .order(ByteOrder.LITTLE_ENDIAN)
@@ -360,7 +623,6 @@ public final class SpecialAttackStateMachineRegression {
         session.stageRoom().combat().playerSerial() == playerSerial
             && session.stageRoom().combat().monsterSerials().containsKey(monsterSerial),
         "combat room bound with player and monster serial");
-    return session;
   }
 
   private static byte[] u32(int value) {
