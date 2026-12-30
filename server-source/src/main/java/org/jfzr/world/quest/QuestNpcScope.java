@@ -51,14 +51,33 @@ public final class QuestNpcScope {
   public static String problem(Connection db, long owner, Rule rule) throws SQLException {
     for (Value goal : rule.complete().child("NpcConditions").children()) {
       String type = goal.value("Type");
+      if (type.isBlank() || type.equals("NONE")) {
+        continue;
+      }
       if (type.equals("ID") && goal.child(STAGE).strings().isEmpty() && stages(rule, goal, "").isEmpty()) {
         return STAGE;
       }
       if (type.equals("Id") && (!verifiedAlias(db, rule, goal) || storedAlias(db, owner, rule, goal))) {
         return TYPE;
       }
+      if (!type.equals("Id") && !QuestCompletionSupport.isSupportedNpcType(type)) {
+        return TYPE;
+      }
     }
     return "";
+  }
+
+  public static boolean hasUnsupportedType(Value complete) {
+    for (Value goal : complete.child("NpcConditions").children()) {
+      String type = goal.value("Type");
+      if (!type.isBlank()
+          && !type.equalsIgnoreCase("NONE")
+          && !type.equals("Id")
+          && !QuestCompletionSupport.isSupportedNpcType(type)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private static boolean verifiedAlias(Connection db, Rule rule, Value goal) throws SQLException {
@@ -208,21 +227,123 @@ public final class QuestNpcScope {
     return value != null && NPC_ID.matcher(value).matches();
   }
 
+  public record Backfill(String stages, int requiredCount) {
+    public static final Backfill NONE = new Backfill("", 0);
+  }
+
+  private static boolean isNpcIdType(String type) {
+    return "ID".equals(type) || "Id".equals(type);
+  }
+
+  private static boolean isNpcAttributeType(String type) {
+    if (type == null || type.isBlank()) {
+      return false;
+    }
+    String upper = type.toUpperCase(java.util.Locale.ROOT);
+    return !"ID".equals(upper) && QuestCompletionSupport.isSupportedNpcType(upper);
+  }
+
+  private static boolean permitsAttributeStage(Value goal, String stage) {
+    Value approved = goal.child(STAGE);
+    if (approved.name().isEmpty()) {
+      return true;
+    }
+    String configured = String.join("|", approved.strings());
+    return !configured.isEmpty() && containsStage(configured, stage);
+  }
+
+  public static boolean containsStage(String approvedStages, String stage) {
+    if (approvedStages == null || approvedStages.isBlank()
+        || stage == null || stage.isBlank() || stage.indexOf('|') >= 0) {
+      return false;
+    }
+    for (String item : approvedStages.split("\\|", -1)) {
+      if (!item.isBlank() && item.equals(stage)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  public static String authoritativeStages(Rule rule, Value goal) {
+    if (rule == null || goal == null || !isNpcIdType(goal.value("Type"))) {
+      return "";
+    }
+    return stages(rule, goal, String.join("|", goal.child(STAGE).strings()));
+  }
+
+  public static String authoritativeStages(Rule rule, String key, int required, String stage) {
+    if (rule == null || key == null || key.isBlank() || stage == null || stage.isBlank()) {
+      return "";
+    }
+    for (Value goal : matchingGoals(rule, key, required)) {
+      String resolved = authoritativeStages(rule, goal);
+      if (containsStage(resolved, stage)) {
+        return resolved;
+      }
+    }
+    return "";
+  }
+
+  public static Backfill backfillForKill(Rule rule, String stage, String key) {
+    if (rule == null || key == null || key.isBlank() || stage == null || stage.isBlank()) {
+      return Backfill.NONE;
+    }
+    var byKey = matchingGoals(rule, key, 0);
+    boolean multiKey = byKey.size() > 1;
+    String matchedStages = "";
+    int matchedRequired = 0;
+    for (Value goal : byKey) {
+      String resolved = authoritativeStages(rule, goal);
+      if (!containsStage(resolved, stage)) {
+        continue;
+      }
+      int goalRequired = multiKey ? parsePositiveInt(goal.value("Value")) : 0;
+      if ((multiKey && goalRequired <= 0)
+          || (!matchedStages.isEmpty()
+              && (!matchedStages.equals(resolved) || matchedRequired != goalRequired))) {
+        return Backfill.NONE;
+      }
+      matchedStages = resolved;
+      matchedRequired = goalRequired;
+    }
+    return matchedStages.isEmpty() ? Backfill.NONE : new Backfill(matchedStages, matchedRequired);
+  }
+
+  private static java.util.List<Value> matchingGoals(Rule rule, String key, int required) {
+    var byKey = rule.complete().child("NpcConditions").children().stream()
+        .filter(goal -> isNpcIdType(goal.value("Type")) && key.equals(goal.value("Key"))).toList();
+    if (byKey.size() <= 1 || required <= 0) {
+      return byKey;
+    }
+    String requiredText = Integer.toString(required);
+    return byKey.stream().filter(goal -> requiredText.equals(goal.value("Value"))).toList();
+  }
+
+  private static int parsePositiveInt(String text) {
+    return text != null && text.matches("[1-9][0-9]*") ? Integer.parseInt(text) : 0;
+  }
+
   public static boolean permits(Connection db, long owner, Rule rule, String stage, String key)
       throws SQLException {
+    if (rule == null || stage == null || stage.isBlank() || stage.indexOf('|') >= 0
+        || key == null || key.isBlank()) {
+      return false;
+    }
     if (!problem(db, owner, rule).isEmpty()) {
       return false;
     }
     for (Value goal : rule.complete().child("NpcConditions").children()) {
-      if (!goal.value("Key").equals(key)) {
-        continue;
+      String type = goal.value("Type");
+      if (isNpcIdType(type) && key.equals(goal.value("Key"))
+          && containsStage(authoritativeStages(rule, goal), stage)) {
+        return true;
       }
-      String inherited = stages(rule, goal, "");
-      if (!inherited.isEmpty() && !inherited.equals(stage)) {
-        return false;
+      if (isNpcAttributeType(type) && permitsAttributeStage(goal, stage)) {
+        return true;
       }
     }
-    return true;
+    return alternative(rule, stage, key).key() != null;
   }
 
   static int repairUntouchedStages(Connection db, long owner, Rule rule) throws SQLException {

@@ -1,7 +1,7 @@
 // 【模块职责】解析称号原版属性、校验限时/活动到期状态并计算续期叠加时间。
 // 【上游入口与下游输出】TitleSelection 与 TitleSelectionSync 调用；读写 character_quest_title_meta。
-// 【线程模型与不变量】永久称号 expires_at==0 永不降级为限时；缺元数据的相对时长限时称号按已到期处理。
-// 【安全修改指南（供人类与轻量 AI 阅读）】变更后运行 LoopG09TitleSnapshotCombatPowerRegression 核验到期与续期。
+// 【线程模型与不变量】永久称号 expires_at==0 永不降级为限时；负值时间戳与缺元数据的非空 PeriodOption 限时称号均按已到期 fail-closed 处理。
+// 【安全修改指南（供人类与轻量 AI 阅读）】变更后运行 LoopG09TitleSnapshotCombatPowerRegression 与 TitleLifecycleFailClosedRegression 核验到期与续期。
 
 package org.jfzr.feature;
 
@@ -26,9 +26,10 @@ final class TitleLifecycle {
       Map<String, Double> periodStatus,
       List<String> eventOptions,
       long periodDurationSeconds,
-      long fixedExpiryEpochSec) {
+      long fixedExpiryEpochSec,
+      boolean hasNonEmptyPeriodOption) {
     boolean isTimedDefinition() {
-      return periodDurationSeconds > 0L || fixedExpiryEpochSec > 0L;
+      return hasNonEmptyPeriodOption || periodDurationSeconds > 0L || fixedExpiryEpochSec > 0L;
     }
   }
 
@@ -42,11 +43,17 @@ final class TitleLifecycle {
       Map<String, Double> baseStatus = parseStatusMap(title.child("Status"));
       List<String> eventOptions = List.copyOf(title.child("EventOptionList").strings());
       QuestRulesDao.Value periodNode = title.child("PeriodOption");
+      boolean hasNonEmptyPeriodOption = !periodNode.empty();
       Map<String, Double> periodStatus =
-          periodNode.empty() ? Map.of() : parseStatusMap(periodNode.child("Status"));
+          hasNonEmptyPeriodOption ? parseStatusMap(periodNode.child("Status")) : Map.of();
       long[] periodSpec = parsePeriodSpec(periodNode);
       return new ParsedDefinition(
-          baseStatus, periodStatus, eventOptions, periodSpec[0], periodSpec[1]);
+          baseStatus,
+          periodStatus,
+          eventOptions,
+          periodSpec[0],
+          periodSpec[1],
+          hasNonEmptyPeriodOption);
     } catch (Exception failure) {
       throw new IllegalArgumentException("Invalid title definition", failure);
     }
@@ -97,7 +104,7 @@ final class TitleLifecycle {
 
   static long resolveExpiresAt(MetaRow meta, ParsedDefinition definition) {
     if (meta.present()) {
-      return Math.max(0L, meta.expiresAt());
+      return meta.expiresAt() < 0L ? MISSING_TIMED_EXPIRY : meta.expiresAt();
     }
     if (definition.fixedExpiryEpochSec() > 0L) {
       return definition.fixedExpiryEpochSec();
@@ -178,6 +185,9 @@ final class TitleLifecycle {
   static void upsertMeta(
       Connection connection, long owner, String titleId, List<String> eventOptions, long expiresAt)
       throws SQLException {
+    if (expiresAt < 0L) {
+      throw new IllegalArgumentException("Invalid title expiry: " + expiresAt);
+    }
     QuestAuxiliaryDao.ensureExtSchema(connection);
     String sql =
         "INSERT INTO character_quest_title_meta(character_id,title_id,event_options,expires_at)"
@@ -187,7 +197,7 @@ final class TitleLifecycle {
       statement.setLong(1, owner);
       statement.setString(2, titleId);
       statement.setString(3, String.join("|", eventOptions));
-      statement.setLong(4, Math.max(0L, expiresAt));
+      statement.setLong(4, expiresAt);
       statement.executeUpdate();
     }
   }

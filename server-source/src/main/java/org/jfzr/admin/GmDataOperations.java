@@ -55,6 +55,8 @@ final class GmDataOperations {
     }
   }
 
+  private record StartupState(Map<String, Double> snapshot, Map<Long, Long> activeMutes) {}
+
   void initSchemaAndLoadRates() throws Exception {
     services.sql().write(
         true,
@@ -62,13 +64,14 @@ final class GmDataOperations {
           ensureSchema(connection);
           FairPlayBanStore.ensureSchema(connection);
           Map<String, Double> snapshot = loadStartupSnapshot(connection);
-          loadActiveMutes(connection);
-          return snapshot;
+          Map<Long, Long> activeMutes = loadActiveMutes(connection);
+          return new StartupState(snapshot, activeMutes);
         },
-        snapshot -> {
-          if (snapshot != null) {
-            services.tuning().replaceSnapshot(snapshot);
+        state -> {
+          if (state.snapshot() != null) {
+            services.tuning().replaceSnapshot(state.snapshot());
           }
+          services.tuning().replaceMutes(state.activeMutes());
         });
   }
 
@@ -90,7 +93,8 @@ final class GmDataOperations {
     }
   }
 
-  private void loadActiveMutes(Connection connection) throws SQLException {
+  static Map<Long, Long> loadActiveMutes(Connection connection) throws SQLException {
+    Map<Long, Long> activeMutes = new HashMap<>();
     for (var row :
         rows(
             connection,
@@ -98,8 +102,9 @@ final class GmDataOperations {
             now())) {
       long charId = ((Number) row.get("character_id")).longValue();
       long muteUntil = ((Number) row.get("mute_until")).longValue();
-      services.tuning().mutes.put(charId, muteUntil);
+      activeMutes.put(charId, muteUntil);
     }
+    return activeMutes;
   }
 
   static void ensureSchema(Connection connection) throws SQLException {
@@ -135,11 +140,20 @@ final class GmDataOperations {
             + "account TEXT PRIMARY KEY, "
             + "role TEXT NOT NULL CHECK(role IN ('SUPER_ADMIN','GM_OPERATOR','VIEWER')), "
             + "granted_at INTEGER NOT NULL, granted_by TEXT NOT NULL)");
+    normalizeLegacyGmRoles(connection);
+    update(
+        connection,
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_p9_gm_roles_account_lower "
+            + "ON p9_gm_roles(LOWER(account))");
     update(
         connection,
         "CREATE TABLE IF NOT EXISTS p9_gm_mail_dispatches("
             + "mail_id INTEGER PRIMARY KEY, owner INTEGER NOT NULL, actor TEXT NOT NULL, "
             + "batch_milestone INTEGER NOT NULL, sent_at INTEGER NOT NULL, recalled_at INTEGER)");
+    update(
+        connection,
+        "CREATE INDEX IF NOT EXISTS idx_p9_gm_mail_dispatches_actor_sent "
+            + "ON p9_gm_mail_dispatches(lower(actor), sent_at)");
     update(
         connection,
         "CREATE TABLE IF NOT EXISTS p9_character_mutes("
@@ -157,14 +171,56 @@ final class GmDataOperations {
     update(
         connection,
         "CREATE TABLE IF NOT EXISTS p9_gm_mail_idempotency("
-            + "request_key TEXT PRIMARY KEY, "
+            + "idempotency_key TEXT PRIMARY KEY, "
             + "actor TEXT NOT NULL, "
             + "payload_hash TEXT NOT NULL, "
             + "batch_id TEXT NOT NULL, "
+            + "batch_milestone INTEGER NOT NULL, "
             + "audit_id INTEGER NOT NULL, "
             + "sent_count INTEGER NOT NULL, "
-            + "mail_ids TEXT NOT NULL, "
             + "created_at INTEGER NOT NULL)");
+  }
+
+  private static void normalizeLegacyGmRoles(Connection connection) throws SQLException {
+    long dirtyCount =
+        scalar(
+            connection,
+            "SELECT COUNT(*) FROM ("
+                + "SELECT 1 FROM p9_gm_roles WHERE account <> LOWER(account) "
+                + "UNION ALL "
+                + "SELECT 1 FROM p9_gm_roles GROUP BY LOWER(account) HAVING COUNT(*) > 1)");
+    if (dirtyCount == 0L) {
+      return;
+    }
+    var allRows =
+        rows(
+            connection,
+            "SELECT LOWER(account) AS lower_account, account, role, granted_at, granted_by "
+                + "FROM p9_gm_roles "
+                + "ORDER BY LOWER(account) ASC, granted_at DESC, "
+                + "CASE role WHEN 'VIEWER' THEN 0 WHEN 'GM_OPERATOR' THEN 1 "
+                + "WHEN 'SUPER_ADMIN' THEN 2 ELSE 3 END ASC, rowid DESC");
+    Set<String> processed = new HashSet<>();
+    for (var row : allRows) {
+      String lowerAccount = String.valueOf(row.get("lower_account"));
+      if (!processed.add(lowerAccount)) {
+        continue;
+      }
+      update(
+          connection,
+          "DELETE FROM p9_gm_roles WHERE LOWER(account)=? AND account<>?",
+          lowerAccount,
+          lowerAccount);
+      update(
+          connection,
+          "INSERT INTO p9_gm_roles(account,role,granted_at,granted_by) VALUES(?,?,?,?) "
+              + "ON CONFLICT(account) DO UPDATE SET role=excluded.role,"
+              + "granted_at=excluded.granted_at,granted_by=excluded.granted_by",
+          lowerAccount,
+          String.valueOf(row.get("role")),
+          ((Number) row.get("granted_at")).longValue(),
+          String.valueOf(row.get("granted_by")));
+    }
   }
 
   private static final String RECENT_AUDIT_COLUMNS =
