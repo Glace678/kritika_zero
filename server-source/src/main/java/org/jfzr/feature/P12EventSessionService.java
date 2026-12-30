@@ -48,17 +48,26 @@ public final class P12EventSessionService {
   public static final int OP_EVENT_CONTINUOUS_ATTEND = 0x1725;
   public static final int OP_EVENT_ATTEND_COUNT = 0x175A;
   public static final int OP_EVENT_BINGO_USE = 0x1A4A;
+  public static final int OP_EVENT_PARKING_VILLAGE = 0x1B0B;
   public static final int OP_EVENT_PRESENT_READY = 0x1E9B;
   public static final int OP_EVENT_BINGO_STACK_REWARD = 0x20C3;
+  public static final int OP_EVENT_MINIGAME_REWARD = 0x3458;
   public static final int OP_EVENT_KEYPUSH_START = 0x4B53;
+  public static final int OP_EVENT_ATTENDANCE = 0x4D29;
   public static final int OP_EVENT_GACHA_GET = 0xE93B;
   public static final int OP_EVENT_GACHA_RESET = 0x5F92;
   public static final int OP_EVENT_LUCKY_DRAW = 0x6008;
+  public static final int OP_EVENT_RECOMMEND_FRIEND = 0x6326;
+  public static final int OP_EVENT_LEVEL_RESERVE = 0x69A9;
   public static final int OP_EVENT_GACHA_PICK = 0x8001;
   public static final int OP_SCHOOL_ATTENDANCE_V2 = 0x8E56;
   public static final int OP_EVENT_KEYPUSH_REWARD = 0x9734;
   public static final int OP_EVENT_BUILDING = 0xA3D1;
   public static final int OP_EVENT_EVOLVE_KRIPET = 0xA5C1;
+  public static final int OP_EVENT_PUZZLE_ATTENDANCE = 0xA5C7;
+  public static final int OP_EVENT_BUILDING_REWARD = 0xBF01;
+  public static final int OP_EVENT_MINIGAME_PLAY = 0xBFD4;
+  public static final int OP_EVENT_POWER_RANKING = 0xD347;
   public static final int OP_SCHOOL_ATTENDANCE_V1 = 0xD634;
   public static final int OP_EVENT_PUZZLE_INFO = 0xF069;
   public static final int OP_EVENT_KRIPET_EXP = 0xF695;
@@ -167,7 +176,10 @@ public final class P12EventSessionService {
   private static boolean needsEventBody(int opcode) {
     return switch (opcode) {
       case OP_SCHOOL_ATTENDANCE_V1, OP_SCHOOL_ATTENDANCE_V2,
-          OP_EVENT_CONTINUOUS_ATTEND, OP_EVENT_ATTEND_COUNT, OP_EVENT_LUCKY_DRAW, OP_EVENT_PRESENT_READY, OP_EVENT_EVOLVE_KRIPET, OP_EVENT_KRIPET_EXP, OP_EVENT_PUZZLE_INFO, OP_EVENT_PUZZLE_USE, OP_EVENT_ATTEND_ROULETTE -> true;
+          OP_EVENT_CONTINUOUS_ATTEND, OP_EVENT_ATTEND_COUNT, OP_EVENT_LUCKY_DRAW,
+          OP_EVENT_PRESENT_READY, OP_EVENT_EVOLVE_KRIPET, OP_EVENT_KRIPET_EXP,
+          OP_EVENT_PUZZLE_INFO, OP_EVENT_PUZZLE_USE, OP_EVENT_ATTEND_ROULETTE,
+          OP_EVENT_ATTENDANCE, OP_EVENT_PUZZLE_ATTENDANCE, OP_EVENT_RECOMMEND_FRIEND -> true;
       default -> false;
     };
   }
@@ -348,7 +360,7 @@ public final class P12EventSessionService {
           .handleFatigueEvent(stateDao, characterId, overrides);
       return true;
     }
-    return false;
+    return P12SocialActivityEventService.handle(stateDao, characterId, opcode, packet, overrides);
   }
 
   private static boolean handleEventGachaAndMinigames(
@@ -377,6 +389,10 @@ public final class P12EventSessionService {
       P12PuzzleEventService.handleUsePuzzleItem(stateDao, characterId, packet, overrides);
       return true;
     }
+    if (opcode == OP_EVENT_PUZZLE_ATTENDANCE) {
+      P12PuzzleEventService.handleActivePuzzleAttendance(stateDao, characterId, packet, overrides);
+      return true;
+    }
     if (opcode == OP_EVENT_PAPER_AIRPLANE) {
       P12MinigameEventService.handlePaperAirplane(stateDao, characterId, packet, overrides);
       return true;
@@ -391,6 +407,18 @@ public final class P12EventSessionService {
     }
     if (opcode == OP_EVENT_BUILDING) {
       P12MinigameEventService.handleBuilding(stateDao, characterId, packet, overrides);
+      return true;
+    }
+    if (opcode == OP_EVENT_BUILDING_REWARD) {
+      P12MinigameEventService.handleBuildingEventReward(stateDao, characterId, packet, overrides);
+      return true;
+    }
+    if (opcode == OP_EVENT_MINIGAME_PLAY) {
+      P12MinigameEventService.handleMiniGamePlay(stateDao, characterId, packet, overrides);
+      return true;
+    }
+    if (opcode == OP_EVENT_MINIGAME_REWARD) {
+      P12MinigameEventService.handleMiniGameReward(stateDao, characterId, packet, overrides);
       return true;
     }
     if (opcode == OP_EVENT_KRIPET_EXP) {

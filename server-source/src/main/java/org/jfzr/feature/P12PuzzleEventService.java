@@ -11,6 +11,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -44,6 +45,7 @@ public final class P12PuzzleEventService {
   public static final int PIECE_REWARD_COUNT = 1;
   public static final String COMPLETE_REWARD_ITEM_ID = "P12_PUZZLE_COMPLETE_REWARD";
   public static final int COMPLETE_REWARD_COUNT = 1;
+  public static final String ATTENDANCE_REWARD_ITEM_ID = "Event_Puzzle_Piece";
 
   private static final String BOARD_TABLE = "p12_puzzle_board";
   private static final String SCHEMA_SQL =
@@ -55,6 +57,15 @@ public final class P12PuzzleEventService {
           + "completion_rewarded INTEGER NOT NULL DEFAULT 0 CHECK(completion_rewarded IN (0, 1)),"
           + "last_update_epoch INTEGER NOT NULL DEFAULT 0,"
           + "PRIMARY KEY (character_id, event_id, board_number))";
+  private static final String ATTENDANCE_SCHEMA_SQL =
+      "CREATE TABLE IF NOT EXISTS p12_puzzle_attendance ("
+          + "character_id INTEGER NOT NULL,"
+          + "event_id TEXT NOT NULL,"
+          + "business_day TEXT NOT NULL,"
+          + "reward_item_id TEXT NOT NULL,"
+          + "reward_count INTEGER NOT NULL CHECK(reward_count > 0),"
+          + "claimed_at INTEGER NOT NULL,"
+          + "PRIMARY KEY (character_id, event_id, business_day))";
 
   private static final WeakHashMap<Database, Boolean> SCHEMA_READY = new WeakHashMap<>();
 
@@ -72,6 +83,7 @@ public final class P12PuzzleEventService {
   public static void ensureSchema(Connection connection) throws SQLException {
     try (Statement statement = connection.createStatement()) {
       statement.execute(SCHEMA_SQL);
+      statement.execute(ATTENDANCE_SCHEMA_SQL);
     }
   }
 
@@ -155,6 +167,58 @@ public final class P12PuzzleEventService {
     overrides.put("SelectedPieceNumber", outcome.selectedPiece());
     overrides.put("RewardItemId", outcome.rewardItemId());
     overrides.put("RewardItemCount", outcome.rewardItemCount());
+  }
+
+  /** Handles {@code 0xA5C7} ({@code RequestActivePuzzleAttendanceEvent}) with 06:00 CST dedup. */
+  public static void handleActivePuzzleAttendance(
+      P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides) {
+    handleActivePuzzleAttendance(
+        stateDao, characterId, packet, overrides, System.currentTimeMillis());
+  }
+
+  static void handleActivePuzzleAttendance(
+      P12WaveStateDao stateDao,
+      int characterId,
+      Packet packet,
+      Map<String, Object> overrides,
+      long nowMillis) {
+    SocialBody.require(stateDao != null && stateDao.database() != null, "missing database");
+    SocialBody.require(characterId > 0 && packet != null, "missing character");
+    String eventId = parseInfoEventId(packet);
+    SocialBody.require(
+        P12EventConfigStore.isEventActive(stateDao, eventId, nowMillis),
+        "inactive puzzle attendance event: " + eventId);
+    ensureSchema(stateDao);
+    String businessDay = DailyGrants.businessDay(Instant.ofEpochMilli(nowMillis)).toString();
+    stateDao.runAtomic(
+        true,
+        connection -> {
+          claimPuzzleAttendanceInTx(connection, characterId, eventId, businessDay, nowMillis);
+          return Boolean.TRUE;
+        });
+    overrides.put("Result", 0);
+  }
+
+  private static void claimPuzzleAttendanceInTx(
+      Connection connection, int characterId, String eventId, String businessDay, long nowMillis)
+      throws SQLException {
+    String sql =
+        "INSERT OR IGNORE INTO p12_puzzle_attendance "
+            + "(character_id, event_id, business_day, reward_item_id, reward_count, claimed_at) "
+            + "VALUES (?, ?, ?, ?, 1, ?)";
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      stmt.setInt(1, characterId);
+      stmt.setString(2, eventId);
+      stmt.setString(3, businessDay);
+      stmt.setString(4, ATTENDANCE_REWARD_ITEM_ID);
+      stmt.setLong(5, nowMillis);
+      if (stmt.executeUpdate() != 1) {
+        throw new BusinessRejectionException("puzzle attendance already claimed today");
+      }
+    }
+    if (TradeModels.tableExists(connection, "character_inventory")) {
+      grantRewardInTx(connection, characterId, ATTENDANCE_REWARD_ITEM_ID, 1);
+    }
   }
 
   private static String parseInfoEventId(Packet packet) {
