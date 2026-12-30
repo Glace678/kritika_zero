@@ -8,6 +8,7 @@ package org.jfzr.feature;
 import java.sql.*;
 import java.util.*;
 import org.jfzr.data.Database;
+import org.jfzr.economy.TradeModels;
 
 /**
  * Dye charges and all selected channels commit together. Replaying a chosen color costs nothing.
@@ -175,11 +176,17 @@ public final class AvatarDyes {
       throws SQLException {
     int cost = 0;
     var touched = new HashSet<String>();
+    String expireFilter =
+        TradeModels.columnExists(connection, "character_inventory", "expire_time")
+            ? " AND (coalesce(v.expire_time,'')='' OR julianday(v.expire_time)>julianday('now'))"
+            : "";
     try (var findP =
             connection.prepareStatement(
                 "SELECT v.id,i.Id,i.Grade,i.Dyeable,i.EquipInfo_EquipPart FROM p3_worn w JOIN"
                     + " character_inventory v ON v.id=w.instance AND v.character_id=w.character_id"
-                    + " AND v.equipped=1 JOIN ItemInfo i ON i.row_id=v.item_row_id AND"
+                    + " AND v.equipped=1"
+                    + expireFilter
+                    + " JOIN ItemInfo i ON i.row_id=v.item_row_id AND"
                     + " i.Id=v.item_id WHERE w.character_id=? AND w.tab=? AND w.slot=?");
         var old =
             connection.prepareStatement("SELECT color FROM p3_dye WHERE instance=? AND channel=?");
