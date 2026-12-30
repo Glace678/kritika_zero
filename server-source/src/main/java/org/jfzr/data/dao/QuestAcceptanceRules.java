@@ -24,13 +24,17 @@ final class QuestAcceptanceRules {
           "Overcome", "IsOvercome", "AwakeningPoint", "AwakeningPoints");
   static void grantLicenses(Connection connection, long owner,
       QuestRulesDao.Rule rule, String event) throws Exception {
-    var reward = rule.reward(event);
-    var additions = reward.child("LicensesToGive").pairs();
+    grantLicensesToGive(connection, owner, rule, event);
+    for (String stage : rule.reward(event).child("LicensesToRemove").strings()) {
+      removeLicenses(connection, owner, stage);
+    }
+  }
+
+  static void grantLicensesToGive(Connection connection, long owner,
+      QuestRulesDao.Rule rule, String event) throws Exception {
+    var additions = rule.reward(event).child("LicensesToGive").pairs();
     if (!additions.isEmpty()) {
       saveLicenses(connection, owner, rule.id(), additions);
-    }
-    for (String stage : reward.child("LicensesToRemove").strings()) {
-      removeLicenses(connection, owner, stage);
     }
   }
 
