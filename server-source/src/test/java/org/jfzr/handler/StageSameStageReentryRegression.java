@@ -20,9 +20,11 @@ import org.jfzr.balance.SoloBalance;
 import org.jfzr.combat.SkillBlessings;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.EquipmentSnapshot;
 import org.jfzr.data.dao.StageInfoDao;
 import org.jfzr.game.GameContext;
 import org.jfzr.game.VerifiedPracticeEntry;
+import org.jfzr.protocol.ActorEquipmentStatusSync;
 import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.ItemHash;
 import org.jfzr.protocol.NpcClassifier;
@@ -74,6 +76,8 @@ public final class StageSameStageReentryRegression {
       verifyVillageEntryViaD20FClearsRunIdAndGroundLoot(handler, session, channel, db);
       runDeadHpAndHitsResetScenarios(resources);
       System.out.println("PASS StageSameStageReentryRegression all 10 scenarios verified");
+      verifyDeathHpResetAndTownSelfHealBoundaries(ctx, handler, session, channel, db);
+      System.out.println("PASS StageSameStageReentryRegression all 8 scenarios verified");
     } finally {
       channel.finishAndReleaseAll();
       if (ctx != null) {
@@ -467,6 +471,41 @@ public final class StageSameStageReentryRegression {
     // 场景 C（被拒回城不白嫖复活）：未完成教程关时死亡尝试 0x943F 回城，回城被拒且血量与连击保持不变。
     dispatch(handler, session, channel, startStage(STAGE, DIFF_NORMAL, true, false));
     require(!session.villageEntry(), "场景 C 前置：需处于副本态");
+  private static void verifyDeathHpResetAndTownSelfHealBoundaries(
+      GameContext ctx, GameHandler handler, Session session, EmbeddedChannel channel, Database db)
+      throws Exception {
+    session.equipmentSnapshot(new EquipmentSnapshot(1L, List.of(), "rev-death-hp-test"));
+
+    // Enter dungeon first and simulate player death (combatPlayerHp == 0.0, combatHits > 0).
+    dispatch(handler, session, channel, startStage(STAGE, DIFF_NORMAL, true, false));
+    require(!session.villageEntry(), "precondition: must be in dungeon");
+    session.combatPlayerHp(0.0);
+    session.combatHits(17);
+
+    // Scenario 8a: In-dungeon 0.0 HP must NOT be healed to MaxHp by ActorEquipmentStatusSync.publish.
+    session.actorStatusPublishedRevision(null);
+    ActorEquipmentStatusSync.publish(ctx, session);
+    Double expectedMaxHp = session.actorStatusValues().get("MaxHp");
+    require(expectedMaxHp != null && Double.isFinite(expectedMaxHp) && expectedMaxHp > 0.0,
+        "ActorEquipmentStatusSync.publish must compute positive MaxHp, got " + expectedMaxHp);
+    require(session.combatPlayerHp() == 0.0,
+        "in-dungeon 0.0 HP must remain 0.0 after ActorEquipmentStatusSync.publish, got "
+            + session.combatPlayerHp());
+
+    // Scenario 8b: Death restart (0xD20F restart=true) resets HP to -1.0 & hits to 0, then publish refills MaxHp.
+    dispatch(handler, session, channel, startStage(STAGE, DIFF_NORMAL, false, true));
+    require(session.combatPlayerHp() == -1.0,
+        "death restart must reset combatPlayerHp to -1.0, got " + session.combatPlayerHp());
+    require(session.combatHits() == 0,
+        "death restart must reset combatHits to 0, got " + session.combatHits());
+    session.actorStatusPublishedRevision(null);
+    ActorEquipmentStatusSync.publish(ctx, session);
+    require(session.combatPlayerHp() == expectedMaxHp,
+        "publish after death restart must refill MaxHp=" + expectedMaxHp + ", got " + session.combatPlayerHp());
+
+    // Scenario 8c: Rejected ReturnVillage (0x943F) must preserve 0.0 HP and combatHits.
+    session.combatPlayerHp(0.0);
+    session.combatHits(13);
     try (Connection c = db.open(); Statement s = c.createStatement()) {
       s.execute("UPDATE character_progress SET tutorial_done=0, tutorial_stage='" + STAGE + "' WHERE character_id=1");
     }
@@ -481,11 +520,40 @@ public final class StageSameStageReentryRegression {
           "场景 C：被拒回城后 combatPlayerHp 应保持 0.0，实际=" + session.combatPlayerHp());
       require(session.combatHits() == 4,
           "场景 C：被拒回城后 combatHits 应保持 4，实际=" + session.combatHits());
+      List<Integer> rejectedOps =
+          dispatchAndCollectOpcodes(handler, session, channel, new Packet(0x943F, new byte[0]));
+      require(rejectedOps.contains(3695), "rejected ReturnVillage must emit notice 3695: " + rejectedOps);
+      require(!rejectedOps.contains(11111), "rejected ReturnVillage must not emit 0x2B67 ack: " + rejectedOps);
+      require(!session.villageEntry(), "rejected ReturnVillage must keep villageEntry=false");
+      require(session.combatPlayerHp() == 0.0,
+          "rejected ReturnVillage must keep combatPlayerHp=0.0, got " + session.combatPlayerHp());
+      require(session.combatHits() == 13,
+          "rejected ReturnVillage must keep combatHits=13, got " + session.combatHits());
     } finally {
       try (Connection c = db.open(); Statement s = c.createStatement()) {
         s.execute("UPDATE character_progress SET tutorial_done=1, tutorial_stage=NULL WHERE character_id=1");
       }
     }
+
+    // Scenario 8d: Allowed ReturnVillage (0x943F) resets HP to -1.0 & hits to 0; legacy village 0.0 HP self-heals.
+    List<Integer> allowedOps =
+        dispatchAndCollectOpcodes(handler, session, channel, new Packet(0x943F, new byte[0]));
+    require(allowedOps.contains(11111), "allowed ReturnVillage must emit 0x2B67 ack: " + allowedOps);
+    require(session.villageEntry(), "allowed ReturnVillage must set villageEntry=true");
+    require(session.combatPlayerHp() == -1.0,
+        "allowed ReturnVillage must reset combatPlayerHp to -1.0, got " + session.combatPlayerHp());
+    require(session.combatHits() == 0,
+        "allowed ReturnVillage must reset combatHits to 0, got " + session.combatHits());
+    session.actorStatusPublishedRevision(null);
+    ActorEquipmentStatusSync.publish(ctx, session);
+    require(session.combatPlayerHp() == expectedMaxHp,
+        "publish after death return-village must refill MaxHp=" + expectedMaxHp + ", got " + session.combatPlayerHp());
+
+    session.combatPlayerHp(0.0);
+    session.actorStatusPublishedRevision(null);
+    ActorEquipmentStatusSync.publish(ctx, session);
+    require(session.combatPlayerHp() == expectedMaxHp,
+        "village 0.0 HP must self-heal to MaxHp=" + expectedMaxHp + ", got " + session.combatPlayerHp());
   }
 
   @SuppressWarnings("unchecked")
@@ -740,7 +808,7 @@ public final class StageSameStageReentryRegression {
     s.execute("CREATE TABLE IF NOT EXISTS sector_frame_segment(stage_id TEXT, sector_id TEXT, kind TEXT, lo INTEGER, hi INTEGER, PRIMARY KEY(stage_id, sector_id, kind))");
     s.execute("CREATE TABLE IF NOT EXISTS protocol_frame_sequence(name TEXT, ordinal INTEGER, frame_index INTEGER, PRIMARY KEY(name, ordinal))");
     s.execute("CREATE TABLE IF NOT EXISTS character_equipment(character_id INTEGER, slot TEXT, item_id TEXT, enhance INTEGER DEFAULT 0, PRIMARY KEY(character_id, slot))");
-    s.execute("CREATE TABLE IF NOT EXISTS ClassInfo(row_id INTEGER PRIMARY KEY, Id TEXT, ClassType TEXT)");
+    s.execute("CREATE TABLE IF NOT EXISTS ClassInfo(row_id INTEGER PRIMARY KEY, Id TEXT, ClassType TEXT, BaseStatusId TEXT)");
     s.execute("CREATE TABLE IF NOT EXISTS stage_default_license(class_code TEXT, stage_id TEXT, difficulty TEXT, source TEXT)");
     s.execute("CREATE TABLE IF NOT EXISTS quest_stage_license_reward(stage_id TEXT, difficulty TEXT, quest_id TEXT, event TEXT)");
     s.execute("CREATE TABLE IF NOT EXISTS character_quest_history(character_id INTEGER, quest_id TEXT)");
@@ -757,6 +825,11 @@ public final class StageSameStageReentryRegression {
     s.execute("CREATE TABLE IF NOT EXISTS monster_loot_death(character_id INTEGER NOT NULL, run_id TEXT NOT NULL, sector_id TEXT NOT NULL, npc_serial INTEGER NOT NULL, npc_id TEXT NOT NULL, PRIMARY KEY(character_id, run_id, sector_id, npc_serial))");
     s.execute("CREATE TABLE IF NOT EXISTS monster_ground_loot(id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL, run_id TEXT NOT NULL, sector_id TEXT NOT NULL, npc_serial INTEGER NOT NULL, ordinal INTEGER NOT NULL, run_serial INTEGER, item_id TEXT NOT NULL, quantity INTEGER NOT NULL, gold INTEGER NOT NULL, grade TEXT NOT NULL, status_xml TEXT NOT NULL, x REAL NOT NULL, y REAL NOT NULL, z REAL NOT NULL, npc_rank INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'GROUND', inventory_id INTEGER, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)");
     s.execute("CREATE TABLE IF NOT EXISTS monster_ground_status(loot_id INTEGER NOT NULL, status_key TEXT NOT NULL, value REAL NOT NULL, PRIMARY KEY(loot_id, status_key))");
+    s.execute("CREATE TABLE IF NOT EXISTS DefaultStatusData(row_id INTEGER PRIMARY KEY, Key TEXT, StatusType TEXT, Range TEXT)");
+    s.execute("CREATE TABLE IF NOT EXISTS vip_effect_status(vip_step TEXT, step_level INTEGER, status_key TEXT, status_value REAL)");
+    s.execute("CREATE TABLE IF NOT EXISTS vip_level_rule(level INTEGER, min_point INTEGER, tier TEXT, sub INTEGER)");
+    s.execute("CREATE TABLE IF NOT EXISTS account_vip(account_id INTEGER PRIMARY KEY, membership_expire TEXT, vip_point INTEGER)");
+    s.execute("CREATE TABLE IF NOT EXISTS character_quest_permanent_stat(character_id INTEGER, status_key TEXT, value REAL)");
   }
 
   private static void seedDataRows(Statement s) throws Exception {
@@ -773,7 +846,7 @@ public final class StageSameStageReentryRegression {
     s.execute("INSERT OR IGNORE INTO WarpGateLinkInfo VALUES(1,'StageInfo','2','0')");
     s.execute("INSERT OR IGNORE INTO WarpGate VALUES(1,'WarpGateLinkInfo','1','0','WarpGate01','(5,0)','(0,0,1)','ReentryStage01','Sector01','WarpGate01')");
     s.execute("INSERT OR IGNORE INTO WarpGate VALUES(2,'WarpGateLinkInfo','1','1','WarpGate01','(18,0)','(0,0,1)','ReentryStage01','Sector02','WarpGate01')");
-    s.execute("INSERT OR IGNORE INTO ClassInfo VALUES(1,'WARRIOR','1')");
+    s.execute("INSERT OR IGNORE INTO ClassInfo(row_id, Id, ClassType, BaseStatusId) VALUES(1,'WARRIOR','1','')");
     s.execute("INSERT OR IGNORE INTO Npc VALUES(1,'','TestMob','MONSTER','WARRIOR','NORMAL','false','0','1','AI_Mob','','','false')");
     s.execute("INSERT OR IGNORE INTO npc_vital_default VALUES('TestMob',0,100,1.0,0.0)");
     s.execute("INSERT OR IGNORE INTO stage_difficulty_rule VALUES('ReentryStage01','NORMAL'),('ReentryStage01','CHALLENGE')");
