@@ -218,6 +218,10 @@ public final class FeatureDb {
     return InventoryBagStore.inventory(this, inventoryId);
   }
 
+  List<FeatureDb.InvRow> inventory(Connection snapshot, long character) throws java.sql.SQLException {
+    return InventoryBagStore.inventory(snapshot, character);
+  }
+
   public int usedSlots(long usedSlotsId) {
     return InventoryBagStore.usedSlots(this, usedSlotsId);
   }

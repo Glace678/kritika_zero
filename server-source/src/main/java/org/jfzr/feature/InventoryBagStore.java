@@ -115,8 +115,16 @@ final class InventoryBagStore {
   }
 
   static List<FeatureDb.InvRow> inventory(FeatureDb owner, long character) {
+    try (var connection = owner.db.open()) {
+      return inventory(connection, character);
+    } catch (java.sql.SQLException failure) {
+      throw new IllegalStateException("读取背包失败", failure);
+    }
+  }
+
+  static List<FeatureDb.InvRow> inventory(Connection snapshot, long character) throws java.sql.SQLException {
     String sql = BAG_ROWS + " WHERE character_id=? ORDER BY slot_index";
-    try (var connection = owner.db.open(); var query = connection.prepareStatement(sql)) {
+    try (var query = snapshot.prepareStatement(sql)) {
       query.setLong(1, character);
       try (var rows = query.executeQuery()) {
         var items = new ArrayList<FeatureDb.InvRow>();
@@ -125,8 +133,6 @@ final class InventoryBagStore {
         }
         return items;
       }
-    } catch (java.sql.SQLException failure) {
-      throw new IllegalStateException("读取背包失败", failure);
     }
   }
 
