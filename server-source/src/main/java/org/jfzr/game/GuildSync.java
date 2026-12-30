@@ -140,7 +140,19 @@ public final class GuildSync {
   }
 
   public static Map<String, Object> member(GameContext context, GuildDao.Member member) {
-    return GuildMemberProjection.fields(context, member);
+    Map<String, Object> fields =
+        new java.util.LinkedHashMap<>(GuildMemberProjection.fields(context, member));
+    if (context != null && member != null) {
+      long bossPoint = new GuildDao(context.database()).bossPoint(member.guild(), member.character());
+      fields.put("BossPoint", bossPoint);
+    }
+    return fields;
+  }
+
+  public static void refreshAfterBossPointChange(GameContext gameContext, long guildId) {
+    if (gameContext != null && guildId > 0L) {
+      refreshGuild(gameContext, guildId);
+    }
   }
 
   public static Packet info(GameContext gameContext, Session clientSession) {
