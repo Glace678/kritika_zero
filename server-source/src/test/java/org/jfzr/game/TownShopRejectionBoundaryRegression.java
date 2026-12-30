@@ -11,7 +11,9 @@ import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.Properties;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
@@ -23,10 +25,14 @@ import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.BuyBackService;
 import org.jfzr.feature.P12EconomyService;
+import org.jfzr.feature.P12InventoryTransformService;
+import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.handler.GameHandler;
 import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.ItemHash;
+import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.WaveSpawner;
 import org.jfzr.session.Session;
@@ -73,7 +79,10 @@ public final class TownShopRejectionBoundaryRegression {
           verifyMultiSourceArbitragePenetrationAndHotReload(db, handler, session, channel);
           verifyConcurrentSellAndRepurchase(db);
           verifyLedgerInsertFailureRollsBack(ctx, db, session, channel);
+          verifyPetAdoptBankPossessionLimit(ctx, db, session, channel);
+          verifyBuyBackBankPossessionLimit(db, handler, session, channel);
         } finally {
+          P12WaveRouter.shutdownBatchEngine(db);
           channel.finishAndReleaseAll();
         }
       }
@@ -629,6 +638,204 @@ public final class TownShopRejectionBoundaryRegression {
     need(txCount(db, 0xBF00) == rebuyTxBefore + 1,
         "concurrent repurchase must record exactly 1 ledger tx");
     assertBalancedJournal(db);
+  }
+
+  private static void verifyPetAdoptBankPossessionLimit(
+      GameContext ctx, Database db, Session session, EmbeddedChannel channel) throws Exception {
+    final String uniquePet = "Boundary_Unique_Pet";
+    try (var connection = db.open(); var sql = connection.createStatement()) {
+      sql.execute("INSERT OR IGNORE INTO inventory_tab_map VALUES(6,'ROLE','PET_TAB','宠物','')");
+      sql.execute("INSERT INTO ItemInfo(row_id, Id, SellPrice, PriceCategory, Grade, ItemLevel, "
+          + "CanSellTotheShop, MaxStackCount, InventoryTab, MaxPossessionLimit) VALUES"
+          + "(105, '" + uniquePet + "', 100, 'NORMAL', 'RARE', 1, 'true', 1, 'PET_TAB', 1)");
+      sql.execute("INSERT INTO SellItem(row_id, RowKind, Shop_row_id, Id, OutputItemId, "
+          + "Price_Gold, OutputItemStackCount) VALUES"
+          + "(4, 'GOODS', 10, '9004', '" + uniquePet + "', 500, 1)");
+      createPersonalBankTable(connection);
+      sql.execute("INSERT INTO p8_bank_item(owner_id, category, page, slot, item_row_id, item_id, stack_count) "
+          + "VALUES(1, 0, 0, 0, 105, '" + uniquePet + "', 1)");
+    }
+    P12EconomyService.clearArbitrageCache(db);
+    byte[] adoptPayload = new PacketWriter().u32(Integer.toUnsignedLong(ItemHash.of(uniquePet))).toByteArray();
+    var route = P12BinaryWireCodec.route(P12InventoryTransformService.OP_SHOP_ADOPT_PET);
+    try {
+      // 个人仓库(category=0)已持有 1 只限持宠物 -> 0xAFE6 领养必须拒绝且无副作用
+      String before = snapshot(db);
+      long journalBefore = journalCount(db);
+      drain(channel);
+      need(
+          P12WaveRouter.tryHandle(
+              ctx, session, signedPacket(P12InventoryTransformService.OP_SHOP_ADOPT_PET, adoptPayload)),
+          "0xAFE6 宠物领养路由应被处理");
+      List<Packet> rejectedFrames = drain(channel);
+      need(rejectedFrames.size() == 1,
+          "个人仓库限持拒绝的 0xAFE6 应仅回发 1 个结果包，实际=" + rejectedFrames.size());
+      Map<String, Object> rejectedReply = P12BinaryWireCodec.decodeReply(route, rejectedFrames.get(0).body());
+      need(((Number) rejectedReply.get("Result")).intValue() == 1,
+          "个人仓库已有 MaxPossessionLimit=1 宠物时 0xAFE6 应返回 Result=1");
+      need(before.equals(snapshot(db)), "个人仓库限持拒绝的 0xAFE6 不得修改金币或背包");
+      need(journalCount(db) == journalBefore, "个人仓库限持拒绝的 0xAFE6 不得写入账本");
+
+      // 改为 category=1（非个人仓库）-> 0xAFE6 领养应正常放行
+      try (var connection = db.open(); var sql = connection.createStatement()) {
+        sql.execute("UPDATE p8_bank_item SET category=1 WHERE owner_id=1 AND item_id='" + uniquePet + "'");
+      }
+      long goldBeforeAllow = scalar(db, "SELECT gold FROM game_character WHERE id=1");
+      need(
+          P12WaveRouter.tryHandle(
+              ctx, session, signedPacket(P12InventoryTransformService.OP_SHOP_ADOPT_PET, adoptPayload)),
+          "非个人仓库条目不应阻断 0xAFE6 宠物领养");
+      List<Packet> allowedFrames = drain(channel);
+      need(!allowedFrames.isEmpty(), "放行的 0xAFE6 宠物领养应返回响应包");
+      Map<String, Object> allowedReply = P12BinaryWireCodec.decodeReply(route, allowedFrames.get(0).body());
+      need(((Number) allowedReply.get("Result")).intValue() == 0,
+          "仅存在 category!=0 仓库条目时 0xAFE6 应返回 Result=0");
+      need(scalar(db, "SELECT gold FROM game_character WHERE id=1") == goldBeforeAllow - 500L,
+          "放行的 0xAFE6 宠物领养应扣除 500 金币");
+      need(scalar(db, "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE character_id=1 AND item_id='"
+          + uniquePet + "'") == 1L, "放行的 0xAFE6 宠物领养应发放 1 只宠物");
+      assertBalancedJournal(db);
+    } finally {
+      try (var connection = db.open(); var sql = connection.createStatement()) {
+        sql.execute("DELETE FROM character_inventory WHERE character_id=1 AND item_id='" + uniquePet + "'");
+        sql.execute("DROP TABLE IF EXISTS p8_bank_item");
+        sql.execute("DELETE FROM SellItem WHERE row_id=4");
+        sql.execute("DELETE FROM ItemInfo WHERE row_id=105");
+      }
+      updateGold(db, INITIAL_GOLD);
+      P12EconomyService.clearArbitrageCache(db);
+    }
+  }
+
+  private static void verifyBuyBackBankPossessionLimit(
+      Database db, GameHandler handler, Session session, EmbeddedChannel channel) throws Exception {
+    final String uniqueItem = "Boundary_Unique_BuyBack";
+    try (var connection = db.open(); var sql = connection.createStatement()) {
+      sql.execute("INSERT INTO ItemInfo(row_id, Id, SellPrice, PriceCategory, Grade, ItemLevel, "
+          + "CanSellTotheShop, MaxStackCount, InventoryTab, MaxPossessionLimit) VALUES"
+          + "(106, '" + uniqueItem + "', 100, 'NORMAL', 'RARE', 1, 'true', 1, 'MATERIAL', 1)");
+      sql.execute("INSERT INTO character_inventory(id, character_id, item_row_id, item_id, tab, "
+          + "slot_key, slot_index, item_serial, item_serial_hi, stack_count, grade, durability, "
+          + "enhance_level, equipped) VALUES"
+          + "(11, 1, 106, '" + uniqueItem + "', 3, 196617, 9, 9011, 1, 1, 'RARE', 100.0, 0, 0)");
+    }
+    try {
+      // 1. 先出售限持道具，生成回购票据并发布 0x1561 回购列表
+      drain(channel);
+      handler.onPacket(session, sellPacket(3, 9, 1));
+      List<Packet> soldFrames = drain(channel);
+      need(soldFrames.stream().anyMatch(p -> p.opcode() == 0x8A17), "限持道具出售 0xBE87 应成功");
+      var buyBack = new BuyBackService(db);
+      var offers = buyBack.list(1, VENDOR);
+      need(!offers.isEmpty() && uniqueItem.equals(offers.get(0).item()), "出售后应生成目标限持道具的回购票据");
+      long ticket = offers.get(0).ticket();
+      long rebuyIndex =
+          scalar(
+              db,
+              "SELECT count(*) FROM track2_merchant_sale s JOIN track2_merchant_preview p ON p.sale=s.id "
+                  + "WHERE s.owner=1 AND s.vendor='" + VENDOR + "' AND s.id<" + ticket);
+
+      // 2. 将同款道具存入个人仓库(category=0) -> 0xBF00 与 BuyBackService.restore 均应拒绝且无副作用
+      try (var connection = db.open(); var sql = connection.createStatement()) {
+        createPersonalBankTable(connection);
+        sql.execute("INSERT INTO p8_bank_item(owner_id, category, page, slot, item_row_id, item_id, stack_count) "
+            + "VALUES(1, 0, 0, 1, 106, '" + uniqueItem + "', 1)");
+      }
+      String before = snapshot(db);
+      long journalBefore = journalCount(db);
+      handler.onPacket(session, rebuyPacket(rebuyIndex));
+      List<Packet> rejectedFrames = drain(channel);
+      need(hasRebuyResult(rejectedFrames, rebuyIndex, 1L)
+          && rejectedFrames.stream().anyMatch(p -> p.opcode() == 3695),
+          "个人仓库已有 MaxPossessionLimit=1 道具时 0xBF00 应返回失败结果(result=1)与 3695");
+      expectDirectFailure(IllegalArgumentException.class,
+          () -> buyBack.restore(1, VENDOR, ticket),
+          "个人仓库已有 MaxPossessionLimit=1 道具时 BuyBackService.restore 应抛出 IllegalArgumentException");
+      need(before.equals(snapshot(db)), "个人仓库限持拒绝的 0xBF00 不得修改金币或背包");
+      need(scalar(db, "SELECT count(*) FROM track2_merchant_sale WHERE id=" + ticket) == 1L,
+          "个人仓库限持拒绝的 0xBF00 不得消耗回购票据");
+      need(journalCount(db) == journalBefore, "个人仓库限持拒绝的 0xBF00 不得写入账本");
+
+      // 3. 将仓库条目改为 category=1（非个人仓库）-> 0xBF00 回购应正常放行
+      try (var connection = db.open(); var sql = connection.createStatement()) {
+        sql.execute("UPDATE p8_bank_item SET category=1 WHERE owner_id=1 AND item_id='" + uniqueItem + "'");
+      }
+      handler.onPacket(session, rebuyPacket(rebuyIndex));
+      List<Packet> allowedFrames = drain(channel);
+      need(hasRebuyResult(allowedFrames, rebuyIndex, 0L), "仅存在 category!=0 仓库条目时 0xBF00 回购应返回 result=0");
+      need(scalar(db, "SELECT gold FROM game_character WHERE id=1") == INITIAL_GOLD,
+          "0xBF00 回购成功后金币应恢复为初始值");
+      need(scalar(db, "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE character_id=1 AND item_id='"
+          + uniqueItem + "'") == 1L, "0xBF00 回购成功后背包应恢复 1 件道具");
+      need(scalar(db, "SELECT count(*) FROM track2_merchant_sale WHERE id=" + ticket) == 0L,
+          "0xBF00 回购成功后回购票据应已核销");
+      assertBalancedJournal(db);
+    } finally {
+      try (var connection = db.open(); var sql = connection.createStatement()) {
+        sql.execute("DELETE FROM track2_merchant_sale WHERE owner=1 AND item_id='" + uniqueItem + "'");
+        sql.execute("DELETE FROM character_inventory WHERE character_id=1 AND item_id='" + uniqueItem + "'");
+        sql.execute("DROP TABLE IF EXISTS p8_bank_item");
+        sql.execute("DELETE FROM ItemInfo WHERE row_id=106");
+      }
+      updateGold(db, INITIAL_GOLD);
+    }
+  }
+
+  private static void createPersonalBankTable(Connection connection) throws SQLException {
+    try (var sql = connection.createStatement()) {
+      sql.execute(
+          "CREATE TABLE IF NOT EXISTS p8_bank_item ("
+              + "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+              + "owner_id INTEGER NOT NULL, "
+              + "category INTEGER NOT NULL, "
+              + "page INTEGER NOT NULL, "
+              + "slot INTEGER NOT NULL, "
+              + "item_row_id INTEGER NOT NULL, "
+              + "item_id TEXT NOT NULL, "
+              + "stack_count INTEGER NOT NULL, "
+              + "enhance_level INTEGER NOT NULL DEFAULT 0, "
+              + "grade TEXT NOT NULL DEFAULT '', "
+              + "durability REAL NOT NULL DEFAULT 0, "
+              + "option_choice TEXT NOT NULL DEFAULT '')");
+    }
+  }
+
+  private static Packet rebuyPacket(long index) {
+    return new Packet(0xBF00, new PacketWriter().u32(index).u32(0).toByteArray());
+  }
+
+  private static boolean hasRebuyResult(List<Packet> packets, long expectedIndex, long expectedResult) {
+    for (Packet packet : packets) {
+      if (packet.opcode() == 0xBF00 && packet.bodyLength() >= 8) {
+        var reader = new PacketReader(packet.body());
+        if (reader.u32() == expectedIndex && reader.u32() == expectedResult) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  private static Packet signedPacket(int opcode, byte[] payload) {
+    byte[] wire = Arrays.copyOf(payload, payload.length + 3);
+    byte[] frame =
+        new PacketWriter()
+            .u16(FrameCodec.HEADER_LEN + wire.length)
+            .u16(FrameCodec.HASH_NETSTREAM)
+            .u16(opcode)
+            .bytes(payload)
+            .u8(0)
+            .toByteArray();
+    int crc = 0;
+    for (byte part : frame) {
+      crc ^= (part & 255) << 8;
+      for (int i = 0; i < 8; i++) {
+        crc = ((crc << 1) ^ ((crc & 32768) == 0 ? 0 : 0x8005)) & 65535;
+      }
+    }
+    wire[wire.length - 2] = (byte) (crc >>> 8);
+    wire[wire.length - 1] = (byte) crc;
+    return new Packet(opcode, wire);
   }
 
   private static void verifyNonSoloTownShopLedger(Path work, Path resourceRoot) throws Exception {

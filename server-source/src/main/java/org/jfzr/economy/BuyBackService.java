@@ -199,22 +199,60 @@ public final class BuyBackService {
 
   private static void checkLimits(Connection connection, long owner, long ticket, int count)
       throws SQLException {
+    long maxPossessionLimit;
+    int maxStackCount;
+    long bagCount;
+    String itemId;
     try (var findCharacterInventory =
         connection.prepareStatement(
             """
           SELECT CAST(i.MaxPossessionLimit AS INTEGER),CAST(i.MaxStackCount AS INTEGER),
-              (SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE character_id=? AND item_id=i.Id)
+              (SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE character_id=? AND item_id=i.Id),
+              i.Id
           FROM track2_merchant_sale s JOIN ItemInfo i ON i.row_id=s.item_row_id AND i.Id=s.item_id
           WHERE s.id=?""")) {
       findCharacterInventory.setLong(1, owner);
       findCharacterInventory.setLong(2, ticket);
       try (var currentRows = findCharacterInventory.executeQuery()) {
-        if (!currentRows.next()
-            || count > Math.max(1, currentRows.getInt(2))
-            || (currentRows.getLong(1) > 0
-                && Math.addExact(currentRows.getLong(3), count) > currentRows.getLong(1))) {
+        if (!currentRows.next()) {
           throw new IllegalArgumentException("Item definition or quantity limit changed");
         }
+        maxPossessionLimit = currentRows.getLong(1);
+        maxStackCount = currentRows.getInt(2);
+        bagCount = currentRows.getLong(3);
+        itemId = currentRows.getString(4);
+      }
+    }
+    if (count > Math.max(1, maxStackCount)) {
+      throw new IllegalArgumentException("Item definition or quantity limit changed");
+    }
+    if (maxPossessionLimit <= 0L) {
+      return;
+    }
+    long bankCount =
+        TradeModels.tableExists(connection, "p8_bank_item")
+            ? countPersonalBank(connection, owner, itemId)
+            : 0L;
+    long nextOwned;
+    try {
+      nextOwned = Math.addExact(Math.addExact(bagCount, bankCount), count);
+    } catch (ArithmeticException overflow) {
+      throw new IllegalArgumentException("Item definition or quantity limit changed", overflow);
+    }
+    if (nextOwned > maxPossessionLimit) {
+      throw new IllegalArgumentException("Item definition or quantity limit changed");
+    }
+  }
+
+  private static long countPersonalBank(Connection connection, long owner, String itemId)
+      throws SQLException {
+    try (var findPersonalBank =
+        connection.prepareStatement(
+            "SELECT COALESCE(SUM(stack_count),0) FROM p8_bank_item WHERE owner_id=? AND category=0 AND item_id=?")) {
+      findPersonalBank.setLong(1, owner);
+      findPersonalBank.setString(2, itemId);
+      try (var rows = findPersonalBank.executeQuery()) {
+        return rows.next() ? rows.getLong(1) : 0L;
       }
     }
   }

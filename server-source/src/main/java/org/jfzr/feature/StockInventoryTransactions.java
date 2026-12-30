@@ -453,9 +453,37 @@ final class StockInventoryTransactions {
 
   private static long countOwnedItemInTx(Connection connection, int characterId, String itemId)
       throws SQLException {
+    long bagCount = countBagItemInTx(connection, characterId, itemId);
+    if (!TradeModels.tableExists(connection, "p8_bank_item")) {
+      return bagCount;
+    }
+    long bankCount = countPersonalBankItemInTx(connection, characterId, itemId);
+    try {
+      return Math.addExact(bagCount, bankCount);
+    } catch (ArithmeticException overflow) {
+      throw new BusinessRejectionException("Possession limit arithmetic overflow");
+    }
+  }
+
+  private static long countBagItemInTx(Connection connection, int characterId, String itemId)
+      throws SQLException {
     String sql =
         "SELECT COALESCE(SUM(stack_count), 0) FROM character_inventory "
             + "WHERE character_id = ? AND item_id = ?";
+    try (PreparedStatement query = connection.prepareStatement(sql)) {
+      query.setInt(1, characterId);
+      query.setString(2, itemId);
+      try (ResultSet rows = query.executeQuery()) {
+        return rows.next() ? rows.getLong(1) : 0L;
+      }
+    }
+  }
+
+  private static long countPersonalBankItemInTx(
+      Connection connection, int characterId, String itemId) throws SQLException {
+    String sql =
+        "SELECT COALESCE(SUM(stack_count), 0) FROM p8_bank_item "
+            + "WHERE owner_id = ? AND category = 0 AND item_id = ?";
     try (PreparedStatement query = connection.prepareStatement(sql)) {
       query.setInt(1, characterId);
       query.setString(2, itemId);
