@@ -567,6 +567,10 @@ public final class RankingPersistenceService {
       return;
     }
     int op = packet.opcode();
+    if (WorldBossQueries.supportsRankSystemOpcode(op)) {
+      WorldBossQueries.handleRankSystemPacket(dao, characterId, session, packet, overrides);
+      return;
+    }
     if (op == OP_GUILD_COMP_RANK) {
       fillGuildCompetitionOverrides(dao, characterId, overrides);
       return;

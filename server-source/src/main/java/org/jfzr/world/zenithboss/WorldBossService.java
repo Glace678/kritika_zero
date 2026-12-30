@@ -767,20 +767,6 @@ public final class WorldBossService {
     return List.copyOf(out);
   }
 
-  static long playerGuildId(Connection conn, long instanceId, long characterId) throws SQLException {
-    if (!hasSchema(conn) || characterId <= 0L) {
-      return 0L;
-    }
-    String sql = "SELECT guild_id FROM wb_damage_log WHERE instance_id=? AND character_id=?";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setLong(1, instanceId);
-      ps.setLong(2, characterId);
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() ? rs.getLong(1) : 0L;
-      }
-    }
-  }
-
   static GuildDamageEntry guildRankFor(Connection conn, long instanceId, long guildId)
       throws SQLException {
     if (!hasSchema(conn) || guildId <= 0L) {

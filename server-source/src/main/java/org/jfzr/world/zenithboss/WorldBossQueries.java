@@ -34,6 +34,7 @@ import org.slf4j.LoggerFactory;
 public final class WorldBossQueries {
   public static final int INFO = 0xc356;
   public static final int REWARD = 0x4bb9;
+  public static final String PUSH_PACKETS_KEY = "zenith.pushPackets";
   public static final int OP_WB_INDIV_RANK = 0x0547;
   public static final int OP_WB_GUILD_RANK = 0x0806;
   public static final int OP_WB_INDIV_MY = 0x1032;
@@ -218,24 +219,19 @@ public final class WorldBossQueries {
     pushRefreshFrames(session, infoPkt, rewardPkt);
   }
 
+  public static void handleRefreshWorldBoss(
+      P12WaveStateDao dao, int characterId, Session session, Map<String, Object> overrides) {
+    WorldBossRankRoutes.handleRefreshWorldBoss(dao, characterId, session, overrides);
+  }
+
   public static boolean supportsRankSystemOpcode(int opcode) {
     return RANK_SYSTEM_OPCODES.contains(opcode);
   }
 
-  /**
-   * Thin-delegation target for {@code RankingPersistenceService.handlePacket} (after L315):
-   * <pre>{@code
-   * if (WorldBossQueries.supportsRankSystemOpcode(op)) {
-   *   WorldBossQueries.handleRankSystemPacket(dao, characterId, session, packet, overrides);
-   *   return;
-   * }
-   * }</pre>
-   */
   public static void handleRankSystemPacket(
       P12WaveStateDao dao, int characterId, Session session,
       Packet packet, Map<String, Object> overrides) {
-    WorldBossCatalog catalog = loadDefaultCatalog();
-    handleRankSystemPacket(dao, characterId, session, packet, overrides, catalog, Instant.now());
+    WorldBossRankRoutes.handleRankSystemPacket(dao, characterId, session, packet, overrides);
   }
 
   public static void handleRankSystemPacket(
