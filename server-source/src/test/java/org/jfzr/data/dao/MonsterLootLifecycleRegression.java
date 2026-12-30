@@ -41,6 +41,7 @@ public final class MonsterLootLifecycleRegression {
       verifyOverflowAndFullBagRollbackRetry(tempDir.resolve("case8_rollback.db"));
       verifyPickupEntryVisibilityAndPosition(tempDir.resolve("case9_entry"));
       verifyPersonalBankPossessionLimitBlocksGroundClaim(tempDir.resolve("case5_bank_limit.db"));
+      verifyForgedPositionCannotPoisonLootSpawnAnchor(tempDir.resolve("case10_spawn_anchor"));
       System.out.println("PASS: MonsterLootLifecycleRegression all checks passed");
     } finally {
       NpcClassifier.bindDatabase(null);
@@ -615,5 +616,181 @@ public final class MonsterLootLifecycleRegression {
           "rejected ground claim must not mutate gold");
       System.out.println("  [OK] Case 5: personal bank stock blocks ground loot claim via MaxPossessionLimit");
     }
+  }
+
+  private static void verifyForgedPositionCannotPoisonLootSpawnAnchor(Path dir) throws Exception {
+    Files.createDirectories(dir);
+    Path dbPath = dir.resolve("spawn_anchor.db");
+    Path resDir = Files.createDirectories(dir.resolve("res"));
+    var config = new org.jfzr.config.ServerConfig(
+        "127.0.0.1", 23333, 23332, 23331,
+        dbPath.toString(), resDir.toString(), org.jfzr.config.ServerConfig.FrameMode.FRAMED, 4096,
+        "TestWorld", "COMFORTABLE", "127.0.0.1", "INFO",
+        false, 65389, false, false, "13", false, 6, 8, 30, 15, false, "",
+        org.jfzr.balance.SoloBalance.VANILLA);
+    var db = new Database(dbPath.toString(), org.jfzr.balance.SoloBalance.VANILLA);
+    var channel = new io.netty.channel.embedded.EmbeddedChannel();
+    org.jfzr.game.GameContext ctx = null;
+    try {
+      seedSpawnAnchorSchema(db);
+      NpcClassifier.bindDatabase(db);
+      var ctor = org.jfzr.game.GameContext.class.getDeclaredConstructor(
+          org.jfzr.config.ServerConfig.class, Database.class);
+      ctor.setAccessible(true);
+      ctx = ctor.newInstance(config, db);
+      var quests = new org.jfzr.game.QuestSync(ctx);
+      var session = new org.jfzr.session.Session("loot-anchor", channel, org.jfzr.session.Stage.GAME);
+      session.characterId(11);
+      session.villageEntry(false);
+      session.dungeonRunId("run-anchor");
+      session.currentStage("St1");
+      session.combatSector("sec1");
+      session.combatPlayerHp(100.0);
+      session.scenePosition(new float[] {100f, 15f, 100f});
+
+      verifyForged0xA8B2Blocked(db, ctx, quests, session, channel);
+      verifyUnspawnedMonsterNeverFallsBackToPlayer(db, ctx, session);
+      System.out.println("  [OK] Case 10: forged 0xA8B2 cannot poison spawn anchor; remote pickup rejected with code 2");
+    } finally {
+      channel.finishAndReleaseAll();
+      if (ctx != null) {
+        ctx.close();
+      } else {
+        db.close();
+      }
+    }
+  }
+
+  private static void verifyForged0xA8B2Blocked(
+      Database db, org.jfzr.game.GameContext ctx, org.jfzr.game.QuestSync quests,
+      org.jfzr.session.Session session, io.netty.channel.embedded.EmbeddedChannel channel) throws Exception {
+    int npcSerial = 501;
+    session.questNpc(npcSerial, "Mob1");
+    byte[] spawnBody = new PacketWriter().u32(0).u32(npcSerial).toByteArray();
+    org.jfzr.game.MonsterLootSync.noteSpawn(ctx, session, new org.jfzr.protocol.Packet(63236, spawnBody));
+    float[] anchor = session.lootPosition(npcSerial);
+    check(anchor != null && anchor[0] == 2000f && anchor[1] == 15f && anchor[2] == 3000f,
+        "spawn anchor mismatch: " + Arrays.toString(anchor));
+
+    byte[] forgedBody = build0xA8B2(npcSerial, 100f, 15f, 100f);
+    check(org.jfzr.protocol.LootPositionCodec.read(0xA8B2, forgedBody).size() == 1,
+        "forged 0xA8B2 packet must be valid wire format");
+    org.jfzr.game.MonsterLootSync.notePosition(session, new org.jfzr.protocol.Packet(0xA8B2, forgedBody));
+    float[] afterForge = session.lootPosition(npcSerial);
+    check(Arrays.equals(anchor, afterForge),
+        "forged 0xA8B2 must not mutate lootPosition, got " + Arrays.toString(afterForge));
+
+    session.noteQuestDeath(npcSerial);
+    org.jfzr.game.MonsterLootSync.drain(ctx, session);
+    drainOpcodes(channel);
+
+    var drops = new MonsterLootDao(db).ground(11L, "run-anchor", "sec1");
+    check(drops.size() == 1, "expected 1 ground drop from Mob1, got " + drops.size());
+    var drop = drops.get(0);
+    check(drop.x() == 2000f && drop.y() == 15f && drop.z() == 3000f,
+        "persisted drop must stay at spawn anchor, got (" + drop.x() + "," + drop.y() + "," + drop.z() + ")");
+
+    byte[] pickupReq = new PacketWriter().u32(drop.serial()).toByteArray();
+    org.jfzr.game.MonsterLootSync.pickup(ctx, quests, session, pickupReq);
+    checkRejectedFrame(channel, drop.serial(), "forged 0xA8B2 remote pickup");
+    check(scalar(db, "SELECT count(*) FROM monster_ground_loot WHERE state='GROUND'") == 1,
+        "remote pickup reject must keep drop in GROUND state");
+    check(scalar(db, "SELECT gold FROM game_character WHERE id=11") == 100L,
+        "remote pickup reject must not mutate gold");
+
+    session.scenePosition(new float[] {2050f, 15f, 3000f});
+    org.jfzr.game.MonsterLootSync.pickup(ctx, quests, session, pickupReq);
+    var opcodes = drainOpcodes(channel);
+    check(opcodes.contains(51373) && opcodes.contains(63424),
+        "in-range spawn anchor pickup must succeed, got " + opcodes);
+    check(scalar(db, "SELECT count(*) FROM monster_ground_loot WHERE state='PICKED'") == 1,
+        "in-range spawn anchor pickup must mark drop PICKED");
+    check(scalar(db, "SELECT gold FROM game_character WHERE id=11") > 100L,
+        "in-range spawn anchor pickup must grant gold");
+  }
+
+  private static void verifyUnspawnedMonsterNeverFallsBackToPlayer(
+      Database db, org.jfzr.game.GameContext ctx, org.jfzr.session.Session session) throws Exception {
+    int unspawnedSerial = 502;
+    session.questNpc(unspawnedSerial, "Mob1");
+    byte[] forgedBody = build0xA8B2(unspawnedSerial, 100f, 15f, 100f);
+    org.jfzr.game.MonsterLootSync.notePosition(session, new org.jfzr.protocol.Packet(0xA8B2, forgedBody));
+    check(session.lootPosition(unspawnedSerial) == null,
+        "forged 0xA8B2 must not populate missing spawn position");
+    session.noteQuestDeath(unspawnedSerial);
+    org.jfzr.game.MonsterLootSync.drain(ctx, session);
+    check(scalar(db, "SELECT count(*) FROM monster_ground_loot WHERE npc_serial=502") == 0,
+        "missing spawn position must not fall back to player coordinates");
+  }
+
+  private static byte[] build0xA8B2(int serial, float x, float y, float z) {
+    return new PacketWriter()
+        .u32(serial)
+        .u32(Float.floatToRawIntBits(x))
+        .u32(Float.floatToRawIntBits(y))
+        .u32(Float.floatToRawIntBits(z))
+        .u32(0)
+        .toByteArray();
+  }
+
+  private static void seedSpawnAnchorSchema(Database db) throws Exception {
+    String npcXml = "<item><Rank value=\"NORMAL\"/><ClassType value=\"WARRIOR\"/><Level value=\"10\"/>"
+        + "<DropItemWhenDie value=\"true\"/><ItemDropInfo><DropByType value=\"BY_NPC_ITEM_LIST\"/>"
+        + "<ItemDropCount value=\"1\"/><DropNothingProbability value=\"0\"/><Items>"
+        + "<item><Id value=\"Gold\"/><Probability value=\"100\"/></item></Items></ItemDropInfo></item>";
+    db.applySchema();
+    exec(db,
+        "INSERT INTO account(id,login,password_hash) VALUES(1,'loot_anchor','x')",
+        "INSERT INTO game_character(id,account_id,slot_index,name,gold) VALUES(11,1,0,'loot_anchor',100)",
+        "CREATE TABLE IF NOT EXISTS ItemInfo(row_id INTEGER PRIMARY KEY,Id TEXT,MaxStackCount INTEGER,"
+            + "MaxPossessionLimit INTEGER,Grade TEXT,InventoryTab TEXT,EquipInfo_MaxDurability INTEGER)",
+        "CREATE TABLE IF NOT EXISTS inventory_tab_map(code TEXT,tab_value INTEGER,scope TEXT)",
+        "INSERT INTO inventory_tab_map VALUES('BAG',1,'ACCOUNT')",
+        "INSERT INTO ItemInfo VALUES(1,'TestGem',10,0,'HIGH','BAG',100)",
+        "CREATE TABLE IF NOT EXISTS character_inventory(id INTEGER PRIMARY KEY AUTOINCREMENT,character_id INTEGER,"
+            + "slot_key INTEGER,slot_index INTEGER,item_serial INTEGER,item_serial_hi INTEGER,"
+            + "item_id TEXT,item_row_id INTEGER,grade TEXT,durability INTEGER,stack_count INTEGER,"
+            + "equipped INTEGER,tab INTEGER,option_choice TEXT,enhance_level INTEGER DEFAULT 0,expire_time TEXT)",
+        "CREATE TABLE IF NOT EXISTS equipment_instance_status(instance_id INTEGER,kind TEXT,status_key TEXT,"
+            + "value REAL,source TEXT,PRIMARY KEY(instance_id,kind,status_key))",
+        "CREATE TABLE IF NOT EXISTS StageInfo(row_id INTEGER PRIMARY KEY,Id TEXT,Level INTEGER,"
+            + "ItemDropRule_Id TEXT,ItemDropRule_EquipableItemLevelRange TEXT)",
+        "INSERT INTO StageInfo VALUES(1,'St1',10,'R1','(1,10)')",
+        "CREATE TABLE IF NOT EXISTS stage_difficulty_enum(wire_value INTEGER PRIMARY KEY,name TEXT)",
+        "INSERT INTO stage_difficulty_enum VALUES(0,'NORMAL')",
+        "CREATE TABLE IF NOT EXISTS quest_rule_definition(quest_id TEXT,category TEXT,level INTEGER,definition_xml TEXT)",
+        "CREATE TABLE IF NOT EXISTS Sector(row_id INTEGER PRIMARY KEY,_parent_table TEXT,"
+            + "_parent_row_id TEXT,Id TEXT,SectorCenterPosition TEXT)",
+        "INSERT INTO Sector VALUES(10,'StageInfo','1','sec1','(1500, 15, 2500)')",
+        "CREATE TABLE IF NOT EXISTS PopInfo(_ordinal INTEGER,_parent_row_id TEXT,_parent_table TEXT,"
+            + "_parent_type TEXT,NpcId TEXT,Position TEXT,Direction TEXT,LocationId TEXT,TeamId TEXT)",
+        "INSERT INTO PopInfo VALUES(0,'10','Sector','Apple::Sdb::Sector','Mob1','(2000, 3000)','0','','')",
+        "CREATE TABLE IF NOT EXISTS Npc(row_id INTEGER PRIMARY KEY,Id TEXT,RaceId TEXT,Ignorable TEXT,"
+            + "AiScript TEXT,HpGaugeLine TEXT)",
+        "INSERT INTO Npc VALUES(1,'Mob1','Goblin','false','AI_Normal','1')",
+        "CREATE TABLE IF NOT EXISTS monster_loot_rank(rank TEXT PRIMARY KEY,wire_rank INTEGER)",
+        "INSERT INTO monster_loot_rank VALUES('NORMAL',0)",
+        "CREATE TABLE IF NOT EXISTS monster_loot_gold(key TEXT PRIMARY KEY,value REAL)",
+        "INSERT INTO monster_loot_gold VALUES('Basis',10),('Increment',5),('WARRIOR',1)",
+        "CREATE TABLE IF NOT EXISTS monster_loot_rule(rule_id TEXT,difficulty TEXT,rank TEXT,definition_xml TEXT)",
+        "CREATE TABLE IF NOT EXISTS monster_loot_npc_definition(npc_id TEXT PRIMARY KEY,definition_xml TEXT)",
+        "CREATE TABLE IF NOT EXISTS monster_loot_npc(npc_id TEXT PRIMARY KEY,definition_xml TEXT)",
+        "INSERT INTO monster_loot_npc_definition VALUES('Mob1','" + npcXml + "')",
+        "INSERT INTO monster_loot_npc VALUES('Mob1','" + npcXml + "')",
+        "CREATE TABLE IF NOT EXISTS monster_loot_death(character_id INTEGER NOT NULL,run_id TEXT NOT NULL,"
+            + "sector_id TEXT NOT NULL,npc_serial INTEGER NOT NULL,npc_id TEXT NOT NULL,"
+            + "PRIMARY KEY(character_id,run_id,sector_id,npc_serial))",
+        "CREATE TABLE IF NOT EXISTS monster_ground_loot(id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            + "character_id INTEGER NOT NULL,run_id TEXT NOT NULL,sector_id TEXT NOT NULL,"
+            + "npc_serial INTEGER NOT NULL,ordinal INTEGER NOT NULL,run_serial INTEGER,"
+            + "item_id TEXT NOT NULL,quantity INTEGER NOT NULL,gold INTEGER NOT NULL,"
+            + "grade TEXT NOT NULL,status_xml TEXT NOT NULL,x REAL NOT NULL,y REAL NOT NULL,"
+            + "z REAL NOT NULL,npc_rank INTEGER NOT NULL,enhance_level INTEGER NOT NULL DEFAULT 0,"
+            + "state TEXT NOT NULL DEFAULT 'GROUND',inventory_id INTEGER,"
+            + "UNIQUE(character_id,run_id,sector_id,npc_serial,ordinal),"
+            + "UNIQUE(character_id,run_id,run_serial))",
+        "CREATE TABLE IF NOT EXISTS monster_ground_status(loot_id INTEGER NOT NULL REFERENCES"
+            + " monster_ground_loot(id) ON DELETE CASCADE,status_key TEXT NOT NULL,"
+            + "value REAL NOT NULL,PRIMARY KEY(loot_id,status_key))");
   }
 }

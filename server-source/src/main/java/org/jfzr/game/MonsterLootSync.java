@@ -32,25 +32,18 @@ public final class MonsterLootSync {
   private MonsterLootSync() {}
 
   public static void notePosition(Session clientSession, Packet packet) {
-    if (clientSession != null
-        && !clientSession.villageEntry()
-        && LootPositionCodec.supports(packet.opcode())) {
-      try {
-        for (LootPositionCodec.Position currentPosition :
-            LootPositionCodec.read(packet.opcode(), packet.body())) {
-          if (clientSession.questNpcId(currentPosition.serial()) != null) {
-            clientSession.lootPosition(currentPosition.serial(), currentPosition.vector());
-          }
-        }
-      } catch (IllegalArgumentException illegalArgumentException) {
-        log.warn(
-                "[loot-position] Ignored invalid native report op={} length={}: {}",
-                new Object[] {
-                  Integer.toHexString(packet.opcode()),
-                  packet.bodyLength(),
-                  illegalArgumentException.getMessage()
-                });
-      }
+    if (clientSession == null
+        || clientSession.villageEntry()
+        || packet == null
+        || !LootPositionCodec.supports(packet.opcode())) {
+      return;
+    }
+    // Client monster position reports are untrusted; loot anchors come solely from server spawns.
+    if (log.isDebugEnabled()) {
+      log.debug(
+          "[loot-position] Ignored client position report op={} length={}",
+          Integer.toHexString(packet.opcode()),
+          packet.bodyLength());
     }
   }
 
@@ -84,8 +77,8 @@ public final class MonsterLootSync {
         continue;
       }
       float[] position = clientSession.lootPosition(serial);
-      if (position == null) {
-        log.warn("[loot] No verified position for dead actor {} {}", serial, npc);
+      if (!hasValidPosition(position)) {
+        log.warn("[loot] No verified spawn position for dead actor {} {}", serial, npc);
         continue;
       }
       publishLootDeath(gameContext, clientSession, loot, serial, npc, position);
@@ -102,13 +95,15 @@ public final class MonsterLootSync {
 
     int currentPosition = packetReader.position();
     ByteBuffer buffer = ByteBuffer.wrap(packet.body()).order(ByteOrder.LITTLE_ENDIAN);
-    clientSession.lootPosition(
-        buffer.getInt(currentPosition),
+    float[] position =
         new float[] {
           buffer.getFloat(currentPosition + 52),
           height(gameContext, clientSession),
           buffer.getFloat(currentPosition + 56)
-        });
+        };
+    if (hasValidPosition(position)) {
+      clientSession.lootPosition(buffer.getInt(currentPosition), position);
+    }
   }
 
   private static void notePopLootPosition(
@@ -145,11 +140,13 @@ public final class MonsterLootSync {
 
       double[] amounts = SdbSectorReader.parseVec(text);
       if (amounts != null && amounts.length == 2) {
-        clientSession.lootPosition(
-            currentU32,
+        float[] position =
             new float[] {
               (float) amounts[0], height(gameContext, clientSession), (float) amounts[1]
-            });
+            };
+        if (hasValidPosition(position)) {
+          clientSession.lootPosition(currentU32, position);
+        }
       }
 
       return;
@@ -283,7 +280,7 @@ public final class MonsterLootSync {
       return;
     }
     float[] position = clientSession.scenePosition();
-    if (!hasValidScenePosition(position)) {
+    if (!hasValidPosition(position)) {
       log.warn("[loot] pickup rejected invalid scene position character={} serial={}", owner, number);
       rejectPickup(gameContext, clientSession, number, 2);
       return;
@@ -304,7 +301,7 @@ public final class MonsterLootSync {
     publishPickupResult(gameContext, quests, clientSession, owner, number, claim);
   }
 
-  private static boolean hasValidScenePosition(float[] position) {
+  private static boolean hasValidPosition(float[] position) {
     return position != null
         && position.length >= 3
         && Float.isFinite(position[0])
@@ -363,11 +360,6 @@ public final class MonsterLootSync {
           }
         }
       }
-    }
-    // Only the cosmetic vertical drop location falls back, never loot, owner, or pickup permission.
-    float[] position = session.scenePosition();
-    if (position != null && position.length >= 2 && Float.isFinite(position[1])) {
-      return position[1];
     }
     return 0.0F;
   }
