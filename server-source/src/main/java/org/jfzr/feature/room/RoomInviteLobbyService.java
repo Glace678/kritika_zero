@@ -135,7 +135,10 @@ public final class RoomInviteLobbyService {
       return View.empty("USAGE");
     }
     String arg = a.length == 3 ? a[2] : "";
-    if (a[1].equals("create") && (!arg.matches("[A-Za-z0-9_./-]{1,80}") || !knownStage.test(arg))) {
+    if (a[1].equals("create")
+        && (knownStage == null
+            || !arg.matches("[A-Za-z0-9_./-]{1,80}")
+            || !knownStage.test(arg))) {
       return View.empty("UNKNOWN_STAGE");
     }
     return locked(actor, a[1], arg, now);
@@ -152,12 +155,13 @@ public final class RoomInviteLobbyService {
     if (own == null) {
       return View.empty("NO_ROOM");
     }
-    own.touched = now;
     return switch (command) {
-      case "status" -> arg.isEmpty() ? own.view("STATUS") : View.empty("USAGE");
-      case "ready" -> ready(own, actor, arg);
+      case "status" -> status(own, arg, now);
+      case "ready" -> ready(own, actor, arg, now);
       case "leave" -> arg.isEmpty() ? leave(own, actor) : View.empty("USAGE");
-      case "launch" -> arg.isEmpty() ? proposal(own, actor) : View.empty("USAGE");
+      case "launch" -> arg.isEmpty() ? proposal(own, actor, now) : View.empty("USAGE");
+      case "kick" -> kick(own, actor, arg, now);
+      case "transfer" -> transfer(own, actor, arg, now);
       default -> View.empty("USAGE");
     };
   }
@@ -222,7 +226,15 @@ public final class RoomInviteLobbyService {
     return View.empty("LEFT");
   }
 
-  private static View ready(Room r, int id, String arg) {
+  private static View status(Room r, String arg, long now) {
+    if (!arg.isEmpty()) {
+      return View.empty("USAGE");
+    }
+    r.touched = now;
+    return r.view("STATUS");
+  }
+
+  private static View ready(Room r, int id, String arg, long now) {
     if (!arg.equals("on") && !arg.equals("off")) {
       return View.empty("USAGE");
     }
@@ -232,17 +244,67 @@ public final class RoomInviteLobbyService {
       m.ready = on;
       r.revision++;
     }
+    r.touched = now;
     return r.view("READY_STATE");
   }
 
-  private static View proposal(Room r, int actor) {
+  private static View proposal(Room r, int actor, long now) {
     if (actor != r.leader) {
       return View.empty("LEADER_ONLY");
     }
+    r.touched = now;
     if (r.members.size() < 2 || r.members.values().stream().anyMatch(m -> !m.ready)) {
       return r.view("NOT_READY");
     }
     return r.view("READY_FOR_NATIVE_ENTRY_NOT_STARTED");
+  }
+
+  private static int memberIdBySeat(Room r, String arg) {
+    if (arg.length() != 1 || arg.charAt(0) < '1' || arg.charAt(0) > '4') {
+      return 0;
+    }
+    int seat = arg.charAt(0) - '0';
+    for (var e : r.members.entrySet()) {
+      if (e.getValue().number == seat) {
+        return e.getKey();
+      }
+    }
+    return 0;
+  }
+
+  private View kick(Room r, int actor, String arg, long now) {
+    if (actor != r.leader) {
+      return View.empty("LEADER_ONLY");
+    }
+    if (arg.isEmpty()) {
+      return View.empty("USAGE");
+    }
+    int target = memberIdBySeat(r, arg);
+    if (target == 0 || target == actor || !r.members.containsKey(target)) {
+      return View.empty("INVALID_TARGET");
+    }
+    r.members.remove(target);
+    membership.remove(target, r);
+    r.touched = now;
+    r.revision++;
+    return r.view("KICKED");
+  }
+
+  private static View transfer(Room r, int actor, String arg, long now) {
+    if (actor != r.leader) {
+      return View.empty("LEADER_ONLY");
+    }
+    if (arg.isEmpty()) {
+      return View.empty("USAGE");
+    }
+    int target = memberIdBySeat(r, arg);
+    if (target == 0 || target == actor || !r.members.containsKey(target)) {
+      return View.empty("INVALID_TARGET");
+    }
+    r.leader = target;
+    r.touched = now;
+    r.revision++;
+    return r.view("TRANSFERRED");
   }
 
   /**
