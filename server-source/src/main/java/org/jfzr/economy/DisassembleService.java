@@ -182,7 +182,7 @@ public final class DisassembleService {
     }
   }
 
-  private static void cleanupExtendedAttributes(Connection connection, long owner, long instanceId)
+  static void cleanupExtendedAttributes(Connection connection, long owner, long instanceId)
       throws SQLException {
     if (TradeModels.tableExists(connection, "character_item_enchants")) {
       EconomyTransaction.change(
