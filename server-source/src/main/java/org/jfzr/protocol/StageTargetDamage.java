@@ -4,10 +4,17 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】变更须核对房间所有权、重复帧与重置代次，不能预判玩家输入。
 package org.jfzr.protocol;
 
+import org.jfzr.fairplay.CombatConsistencyValidator;
+import org.jfzr.physics.Vec;
 import org.jfzr.session.Session;
 import static org.jfzr.protocol.CombatHandler.log;
 
 final class StageTargetDamage {
+  private static final double MAX_ATTACK_RANGE = 4000.0;
+  private static final double MAX_MOVE_SPEED = 1200.0;
+  private static final long RANGE_LATENCY_MS = 300L;
+  private static final long MAX_PLAYER_POSE_AGE_NANOS = 30_000_000_000L;
+
   static double damageTarget(
       StageCombatState room, Session session, int targetSerial, int attackerSerial, double damage) {
     if (targetSerial == 0 || !Double.isFinite(damage) || damage <= 0) {
@@ -47,6 +54,9 @@ final class StageTargetDamage {
 
   private static double damageMonster(
       StageCombatState room, Session session, int target, int attacker, double damage) {
+    if (!withinAuthoritativeRange(room, session, target, attacker)) {
+      return -1.0;
+    }
     double previous = room.roster.monsterHp(target);
     if (previous < 0.0) {
       previous = room.roster.monsterMaxHp(target);
@@ -67,5 +77,73 @@ final class StageTargetDamage {
       session.monsterDeathOpenedDoor(true);
     }
     return remaining;
+  }
+
+  private static boolean withinAuthoritativeRange(
+      StageCombatState room, Session session, int target, int attacker) {
+    if (!StageCombatState.checkDamageEnabled()
+        || room == null
+        || session == null
+        || attacker != session.playerSerial()) {
+      return true;
+    }
+    float[] targetRaw = session.lootPosition(target);
+    if (hasNonFinite(targetRaw)) {
+      log.warn("[combat] 拒绝非有限目标坐标 target={} attacker={}", target, attacker);
+      return false;
+    }
+    Vec authoritativeOrigin =
+        room.geometry.latestAcceptedPosition(System.nanoTime(), MAX_PLAYER_POSE_AGE_NANOS);
+    Vec origin = authoritativeOrigin;
+    if (origin == null) {
+      float[] sceneRaw = session.scenePosition();
+      if (hasNonFinite(sceneRaw)) {
+        log.warn("[combat] 拒绝非有限玩家坐标 target={} attacker={}", target, attacker);
+        return false;
+      }
+      origin = toFiniteVec(sceneRaw, false);
+    }
+    Vec targetPos = toFiniteVec(targetRaw, authoritativeOrigin != null);
+    if (origin == null || targetPos == null) {
+      return true;
+    }
+    var rangeSignal =
+        CombatConsistencyValidator.range(
+            origin, targetPos, 0, 0, MAX_ATTACK_RANGE, MAX_MOVE_SPEED, RANGE_LATENCY_MS);
+    if (!rangeSignal.allowedEvent()) {
+      String source = authoritativeOrigin != null ? "geometry" : "scene";
+      log.warn(
+          "[combat] 拒绝超距命中 target={} attacker={} distance={} maxRange={} source={}",
+          target,
+          attacker,
+          Math.round(rangeSignal.observed()),
+          Math.round(rangeSignal.allowed()),
+          source);
+      return false;
+    }
+    return true;
+  }
+
+  private static boolean hasNonFinite(float[] pos) {
+    if (pos == null) {
+      return false;
+    }
+    int limit = Math.min(pos.length, 3);
+    for (int i = 0; i < limit; i++) {
+      if (!Float.isFinite(pos[i])) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static Vec toFiniteVec(float[] pos, boolean allowZero) {
+    if (pos == null || pos.length < 3) {
+      return null;
+    }
+    if (!allowZero && pos[0] == 0.0f && pos[1] == 0.0f && pos[2] == 0.0f) {
+      return null;
+    }
+    return new Vec(pos[0], pos[1], pos[2]);
   }
 }
