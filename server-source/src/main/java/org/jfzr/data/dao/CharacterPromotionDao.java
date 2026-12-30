@@ -9,12 +9,14 @@ package org.jfzr.data.dao;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
 import org.jfzr.data.Database;
+import org.jfzr.protocol.SdbSectorReader;
 
 public final class CharacterPromotionDao {
   private final Database db;
@@ -30,8 +32,7 @@ public final class CharacterPromotionDao {
     }
     var transition = readPromotionTransition(db, characterId, nextClass, rule);
     var state = CharacterProgressionDao.state(db, characterId);
-    int skillPoints = Math.max(state.skillPoints(),
-        CharacterProgressionDao.initialSp(db, characterId, state.level()));
+    int skillPoints = computePromotionSp(db, characterId, transition.previousId(), nextClass, state);
     var removedSkills = new ArrayList<String>();
     var oldSlots = new ArrayList<Integer>();
     capturePromotionSkillBackup(db, characterId, rule, state, skillPoints, removedSkills, oldSlots);
@@ -250,7 +251,7 @@ public final class CharacterPromotionDao {
       throws java.sql.SQLException {
     try (PreparedStatement findGameCharacter =
         connection.prepareStatement(
-            "SELECT old.Id,old.ClassType,old.ActionListId,old.IsCreateableClass,next.ClassType,next.ActionListId,next.DefaultSkills FROM game_character ch JOIN ClassInfo old ON CAST(old.ClassType AS INTEGER)=ch.class_id JOIN ClassInfo next ON next.Id=? WHERE ch.id=? ORDER BY old.row_id,next.row_id LIMIT 1")) {
+            "SELECT old.Id,old.ClassType,old.ActionListId,old.IsCreateableClass,next.ClassType,next.ActionListId,next.DefaultSkills,next.IsCreateableClass FROM game_character ch JOIN ClassInfo old ON CAST(old.ClassType AS INTEGER)=ch.class_id JOIN ClassInfo next ON next.Id=? WHERE ch.id=? ORDER BY old.row_id,next.row_id LIMIT 1")) {
       findGameCharacter.setString(1, currentValue);
       findGameCharacter.setLong(2, grantId);
 
@@ -263,10 +264,14 @@ public final class CharacterPromotionDao {
         int number = rows.getInt(2);
         String localText = rows.getString(3);
         int currentNumber = rows.getInt(5);
+        String nextActionList = rows.getString(6);
         String currentText = rows.getString(7);
-        if (!"true".equalsIgnoreCase(rows.getString(4))
-            || !Objects.equals(localText, rows.getString(6))
+        String nextCreatable = rows.getString(8);
+        if (localText == null
+            || localText.isBlank()
+            || !Objects.equals(localText, nextActionList)
             || number == currentNumber
+            || "true".equalsIgnoreCase(nextCreatable)
             || !rule.accept().child("Classes").strings().contains(text)) {
           throw new IllegalArgumentException("Invalid promotion class transition");
         }
@@ -330,6 +335,7 @@ public final class CharacterPromotionDao {
       updateCharacterSkill.setString(3, "promotion:" + rule.id());
       updateCharacterSkill.executeUpdate();
     }
+    clearConflictingItemQuickSlots(connection, grantId, currentValue);
 
     try (PreparedStatement insertCharacterProgression =
         connection.prepareStatement(
@@ -360,6 +366,138 @@ public final class CharacterPromotionDao {
       insertCharacterClassChange.setString(3, text);
       insertCharacterClassChange.setString(4, currentValue);
       insertCharacterClassChange.executeUpdate();
+    }
+  }
+
+  private record GrowthBand(String configured, int points) {
+    boolean covers(int level) {
+      double[] range = SdbSectorReader.parseVec(configured);
+      return range != null && range.length == 2 && level >= range[0] && level <= range[1];
+    }
+  }
+
+  private static int computePromotionSp(
+      Connection db, long characterId, String oldClass, String nextClass,
+      CharacterProgressionDao.State state) throws SQLException {
+    int targetCurveSp = initialSpForClass(db, nextClass, state.level());
+    int refundedSpentSp = refundedSpentSp(db, characterId);
+    int totalBefore = Math.addExact(state.skillPoints(), refundedSpentSp);
+    int oldCoveredSp = coveredBaseSp(db, oldClass, state.level());
+    int bonusSp = Math.max(0, totalBefore - oldCoveredSp);
+    return Math.max(Math.addExact(targetCurveSp, bonusSp), totalBefore);
+  }
+
+  private static int initialSpForClass(Connection db, String classCode, int level) throws SQLException {
+    if (level < 2) {
+      return 0;
+    }
+    List<GrowthBand> rules = growthBandsForClass(db, classCode);
+    int skillPoints = 0;
+    for (int reached = 2; reached <= level; reached++) {
+      Integer points = bandPoints(rules, reached);
+      if (points == null) {
+        throw new IllegalStateException("No configured SP growth for class " + classCode + " level " + reached);
+      }
+      skillPoints = Math.addExact(skillPoints, points);
+    }
+    return skillPoints;
+  }
+
+  private static int coveredBaseSp(Connection db, String oldClassCode, int level) throws SQLException {
+    if (level < 2) {
+      return 0;
+    }
+    List<GrowthBand> rules = growthBandsForClass(db, oldClassCode);
+    int skillPoints = 0;
+    for (int reached = 2; reached <= level; reached++) {
+      Integer points = bandPoints(rules, reached);
+      if (points != null) {
+        skillPoints = Math.addExact(skillPoints, points);
+      }
+    }
+    return skillPoints;
+  }
+
+  private static List<GrowthBand> growthBandsForClass(Connection db, String classCode) throws SQLException {
+    String sql = "SELECT p.LevelRange,p.GainSkillPoint FROM SkillPointPerLevelInfo p"
+        + " JOIN SkillPointInfo owner ON p._parent_table='SkillPointInfo'"
+        + " AND p._parent_row_id=CAST(owner.row_id AS TEXT)"
+        + " JOIN ClassInfo ci ON ci.Id=owner.Id WHERE ci.Id=? ORDER BY p.row_id";
+    try (var query = db.prepareStatement(sql)) {
+      query.setString(1, classCode);
+      try (var rows = query.executeQuery()) {
+        var bands = new ArrayList<GrowthBand>();
+        while (rows.next()) {
+          bands.add(new GrowthBand(rows.getString(1), rows.getInt(2)));
+        }
+        return bands;
+      }
+    }
+  }
+
+  private static Integer bandPoints(List<GrowthBand> rules, int level) {
+    for (GrowthBand rule : rules) {
+      if (rule.covers(level)) {
+        return rule.points();
+      }
+    }
+    return null;
+  }
+
+  private static int refundedSpentSp(Connection db, long characterId) throws SQLException {
+    if (!tableExists(db, "character_skill_spending")) {
+      return 0;
+    }
+    boolean withCursor = tableExists(db, "character_skill_reset_mark")
+        && hasSpendingIdColumn(db);
+    String sql = withCursor
+        ? "SELECT COALESCE(SUM(sp_cost),0) FROM character_skill_spending"
+            + " WHERE character_id=? AND skill_id NOT LIKE 'RoleSkill_%'"
+            + " AND id>COALESCE((SELECT last_id FROM character_skill_reset_mark WHERE character_id=?),0)"
+        : "SELECT COALESCE(SUM(sp_cost),0) FROM character_skill_spending"
+            + " WHERE character_id=? AND skill_id NOT LIKE 'RoleSkill_%'";
+    try (var query = db.prepareStatement(sql)) {
+      query.setLong(1, characterId);
+      if (withCursor) {
+        query.setLong(2, characterId);
+      }
+      try (var rows = query.executeQuery()) {
+        return rows.next() ? Math.toIntExact(Math.max(0L, rows.getLong(1))) : 0;
+      }
+    }
+  }
+
+  private static boolean tableExists(Connection db, String name) throws SQLException {
+    String sql = "SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?";
+    try (var query = db.prepareStatement(sql)) {
+      query.setString(1, name);
+      try (var rows = query.executeQuery()) {
+        return rows.next();
+      }
+    }
+  }
+
+  private static boolean hasSpendingIdColumn(Connection db) throws SQLException {
+    try (var query = db.prepareStatement("PRAGMA table_info(character_skill_spending)");
+        var rows = query.executeQuery()) {
+      while (rows.next()) {
+        if ("id".equalsIgnoreCase(rows.getString(2))) {
+          return true;
+        }
+      }
+      return false;
+    }
+  }
+
+  private static void clearConflictingItemQuickSlots(
+      Connection connection, long characterId, String classId) throws java.sql.SQLException {
+    try (PreparedStatement clearItems =
+        connection.prepareStatement(
+            "DELETE FROM character_item_quick_slot WHERE character_id=? AND skill_tab=0"
+                + " AND slot IN (SELECT slot FROM promotion_default_quick_slot WHERE class_id=?)")) {
+      clearItems.setLong(1, characterId);
+      clearItems.setString(2, classId);
+      clearItems.executeUpdate();
     }
   }
 }

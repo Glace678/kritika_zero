@@ -16,6 +16,9 @@ final class AiRoomDrainRegression {
     removedMembershipCannotDeliver(true);
     preservesLatestObservation();
     wallClockEventsDoNotFreezeMonotonicTicks();
+    forwardSkewExternalEventsDoNotFreezeManualTicks();
+    scheduledTicksAlignToMonotonicHighWaterMark();
+    rollbackEventTimestampsPreserveHoldAndCounterWindows();
     terminalActorsDoNotPoll();
     var observed = new AtomicReference<CountDownLatch>();
     var existing = workers();
@@ -145,6 +148,123 @@ final class AiRoomDrainRegression {
           "boss remained frozen in RECOVER after wall-clock interrupt: " + boss.state());
     }
     System.out.println("AI_CLOCK_DOMAIN wall-clock damage and interrupt do not freeze monotonic ticks");
+  }
+
+  static void forwardSkewExternalEventsDoNotFreezeManualTicks() {
+    try (var room = new MonsterAiScheduler(
+        () -> new MonsterAiScheduler.TargetSnapshot(7, 100, 0, true), null, null)) {
+      var mob = new MonsterAiBrain(763, MonsterAiBrain.Tier.NORMAL, 0, 0, 500, 0L);
+      room.register(mob);
+      var aggro = room.applyDamage(763, 10.0, 600_000L);
+      require(aggro != null && aggro.toState() == MonsterAiBrain.State.AGGRO,
+          "forward-skew applyDamage did not enter AGGRO");
+      var approach = room.tickOnce(500L);
+      require(!approach.isEmpty() && mob.state() == MonsterAiBrain.State.APPROACH,
+          "forward-skew applyDamage froze manual tickOnce: " + mob.state());
+    }
+    try (var room = new MonsterAiScheduler(
+        () -> new MonsterAiScheduler.TargetSnapshot(7, 180, 0, true), null, null)) {
+      var boss = new MonsterAiBrain(764, MonsterAiBrain.Tier.BOSS, 0, 0, 2000, 0L);
+      room.register(boss);
+      room.tickOnce(100L);
+      room.tickOnce(400L);
+      room.tickOnce(500L);
+      require(boss.isInterruptWindow(), "boss did not open interrupt window for forward-skew test");
+      var interrupted = room.tryInterrupt(764, 600_000L);
+      require(interrupted != null && interrupted.toState() == MonsterAiBrain.State.RECOVER
+          && boss.isCounterWindow(), "forward-skew tryInterrupt did not enter RECOVER");
+      var recovered = room.tickOnce(2000L);
+      require(!recovered.isEmpty() && boss.state() == MonsterAiBrain.State.APPROACH,
+          "forward-skew tryInterrupt froze manual tickOnce: " + boss.state());
+    }
+    try (var room = new MonsterAiScheduler(
+        () -> new MonsterAiScheduler.TargetSnapshot(7, 100, 0, true), null, null)) {
+      var skewed = new MonsterAiBrain(765, MonsterAiBrain.Tier.NORMAL, 0, 0, 500, 600_000L);
+      room.register(skewed);
+      var aggro = room.tickOnce(100L);
+      require(!aggro.isEmpty() && skewed.state() == MonsterAiBrain.State.AGGRO,
+          "forward-skew register froze manual tickOnce: " + skewed.state());
+    }
+    System.out.println("AI_CLOCK_SKEW non-wall-clock forward skew does not freeze manual ticks");
+  }
+
+  static void scheduledTicksAlignToMonotonicHighWaterMark() throws InterruptedException {
+    var target = new AtomicReference<>(MonsterAiScheduler.TargetSnapshot.NONE);
+    var approached = new CountDownLatch(1);
+    try (var room = new MonsterAiScheduler(
+        20L,
+        1,
+        target::get,
+        event -> {
+          if (event.serial() == 766 && event.toState() == MonsterAiBrain.State.APPROACH) {
+            approached.countDown();
+          }
+        },
+        null)) {
+      var mob = new MonsterAiBrain(766, MonsterAiBrain.Tier.NORMAL, 0, 0, 500, 0L);
+      room.start();
+      room.register(mob);
+      room.tickOnce(50_000L);
+      target.set(new MonsterAiScheduler.TargetSnapshot(7, 100, 0, true));
+      require(approached.await(500L, TimeUnit.MILLISECONDS),
+          "scheduled ticks stalled after high-water tickOnce(50_000L): state=" + mob.state());
+    }
+    System.out.println("AI_CLOCK_HIGHWATER scheduled ticks aligned to monotonic high-water mark");
+  }
+
+  static void rollbackEventTimestampsPreserveHoldAndCounterWindows() {
+    var normal = new MonsterAiBrain(767, MonsterAiBrain.Tier.NORMAL, 0, 0, 500, 0L);
+    normal.tick(1000L, 600.0, 0.0, true);
+    var aggro = normal.applyDamage(10.0, 500L);
+    require(aggro != null && aggro.toState() == MonsterAiBrain.State.AGGRO,
+        "rollback applyDamage did not enter AGGRO");
+    require(normal.tick(1050L, 50.0, 0.0, true) == null
+        && normal.state() == MonsterAiBrain.State.AGGRO,
+        "rollback applyDamage skipped AGGRO_HOLD_MS window");
+    var approach = normal.tick(1250L, 50.0, 0.0, true);
+    require(approach != null && approach.toState() == MonsterAiBrain.State.APPROACH,
+        "normal mob did not enter APPROACH after full AGGRO_HOLD_MS");
+
+    var bossSetHp = new MonsterAiBrain(768, MonsterAiBrain.Tier.BOSS, 0, 0, 1000, 0L);
+    bossSetHp.tick(1000L, 1200.0, 0.0, true);
+    bossSetHp.setHp(400.0, 1000.0, 200L);
+    require(bossSetHp.state() == MonsterAiBrain.State.ENRAGE, "rollback setHp did not enter ENRAGE");
+    require(bossSetHp.tick(1599L, 180.0, 0.0, true) == null
+        && bossSetHp.state() == MonsterAiBrain.State.ENRAGE,
+        "rollback setHp skipped ENRAGE_HOLD_MS window");
+    var exitSetHp = bossSetHp.tick(1600L, 180.0, 0.0, true);
+    require(exitSetHp != null && exitSetHp.toState() == MonsterAiBrain.State.APPROACH,
+        "boss setHp did not exit ENRAGE at 600ms");
+
+    var bossDmg = new MonsterAiBrain(769, MonsterAiBrain.Tier.BOSS, 0, 0, 1000, 0L);
+    bossDmg.tick(1000L, 1200.0, 0.0, true);
+    var enrage = bossDmg.applyDamage(600.0, 200L);
+    require(enrage != null && enrage.toState() == MonsterAiBrain.State.ENRAGE,
+        "rollback applyDamage did not trigger boss ENRAGE");
+    require(bossDmg.tick(1599L, 180.0, 0.0, true) == null
+        && bossDmg.state() == MonsterAiBrain.State.ENRAGE,
+        "rollback applyDamage skipped boss ENRAGE_HOLD_MS window");
+    var exitDmg = bossDmg.tick(1600L, 180.0, 0.0, true);
+    require(exitDmg != null && exitDmg.toState() == MonsterAiBrain.State.APPROACH,
+        "boss applyDamage did not exit ENRAGE at 600ms");
+
+    var bossInt = new MonsterAiBrain(770, MonsterAiBrain.Tier.BOSS, 0, 0, 2000, 0L);
+    bossInt.tick(100L, 180.0, 0.0, true);
+    bossInt.tick(400L, 180.0, 0.0, true);
+    bossInt.tick(500L, 180.0, 0.0, true);
+    bossInt.tick(900L, 180.0, 0.0, true);
+    require(bossInt.isInterruptWindow(), "boss did not keep interrupt window at 900ms");
+    var interrupted = bossInt.tryInterrupt(100L);
+    require(interrupted != null && interrupted.toState() == MonsterAiBrain.State.RECOVER
+        && bossInt.isCounterWindow(), "rollback tryInterrupt did not enter RECOVER with counter window");
+    require(bossInt.tick(2049L, 180.0, 0.0, true) == null
+        && bossInt.state() == MonsterAiBrain.State.RECOVER && bossInt.isCounterWindow(),
+        "rollback tryInterrupt skipped RECOVER + 500ms counter window");
+    var recovered = bossInt.tick(2050L, 180.0, 0.0, true);
+    require(recovered != null && recovered.toState() == MonsterAiBrain.State.APPROACH
+        && !bossInt.isCounterWindow(),
+        "boss did not exit RECOVER after full counter window");
+    System.out.println("AI_CLOCK_ROLLBACK rollback timestamps preserve AGGRO/ENRAGE/RECOVER windows");
   }
 
   static void terminalActorsDoNotPoll() throws InterruptedException {

@@ -12,6 +12,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.LinkedHashSet;
 import java.util.List;
 import org.jfzr.feature.WriteTxn;
@@ -101,13 +102,58 @@ final class SdbRelationSql {
     return "\"" + name.replace("\"", "\"\"") + "\"";
   }
 
+  static boolean hasColumn(Collection<String> columns, String target) {
+    if (columns == null || target == null) {
+      return false;
+    }
+    for (String column : columns) {
+      if (asciiEquals(column, target)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  static boolean hasColumn(Connection connection, String table, String column) throws SQLException {
+    return hasColumn(columnsOf(connection, table), column);
+  }
+
+  static boolean asciiEndsWith(String text, String suffix) {
+    if (text == null || suffix == null || text.length() < suffix.length()) {
+      return false;
+    }
+    int offset = text.length() - suffix.length();
+    for (int index = 0; index < suffix.length(); index++) {
+      if (asciiLower(text.charAt(offset + index)) != asciiLower(suffix.charAt(index))) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private static boolean asciiEquals(String left, String right) {
+    if (left == null || right == null || left.length() != right.length()) {
+      return false;
+    }
+    for (int index = 0; index < left.length(); index++) {
+      if (asciiLower(left.charAt(index)) != asciiLower(right.charAt(index))) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private static char asciiLower(char ch) {
+    return ch >= 'A' && ch <= 'Z' ? (char) (ch + ('a' - 'A')) : ch;
+  }
+
   static void addColumn(
       Connection connection,
       String addColumnKey,
       String inputAddColumnKey,
       String localAddColumnKey)
       throws Exception {
-    if (!columnsOf(connection, addColumnKey).contains(inputAddColumnKey)) {
+    if (!hasColumn(connection, addColumnKey, inputAddColumnKey)) {
       try (Statement statement = connection.createStatement()) {
         statement.executeUpdate(
             "ALTER TABLE "

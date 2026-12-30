@@ -12,6 +12,9 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -26,6 +29,7 @@ import org.jfzr.economy.TradeModels;
 import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
+import org.jfzr.protocol.RoleProtocolDefaults;
 import org.jfzr.session.Session;
 import org.jfzr.social.community.SocialBody;
 
@@ -45,10 +49,11 @@ public final class AutoHuntingService {
   public static final long GOLD_PER_MINUTE_STEP = 25L;
 
   private static final int MAX_REGION_ID_LENGTH = 64;
+  private static final Pattern REGION_ID_PATTERN =
+      Pattern.compile("^[A-Za-z0-9_-]{1," + MAX_REGION_ID_LENGTH + "}$");
   private static final long MIN_REWARD_SECONDS = 60L;
   private static final int MAX_REWARD_STONES = 10;
   private static final String REWARD_ITEM_ID = "Event_Bind_EnhanceStone";
-  private static final Pattern REGION_PATTERN = Pattern.compile("[A-Za-z0-9_-]{1," + MAX_REGION_ID_LENGTH + "}");
   private static final Pattern STAGE_PATTERN = Pattern.compile("[A-Za-z0-9_.-]{1," + MAX_REGION_ID_LENGTH + "}");
   private static final Set<String> DEFAULT_ALLOWED_REGIONS =
       Set.of(
@@ -109,7 +114,8 @@ public final class AutoHuntingService {
     int stepLevel = body.positive();
     body.done();
     requireValidHuntingSession(characterId, clientSession);
-    requireValidRegion(regionId);
+    SocialBody.require(
+        regionId != null && REGION_ID_PATTERN.matcher(regionId).matches(), "invalid regionId");
     SocialBody.require(stepLevel <= MAX_STEP_LEVEL, "stepLevel out of range");
 
     ensureSchemaCommitted(stateDao);
@@ -118,6 +124,7 @@ public final class AutoHuntingService {
     stateDao.runAtomic(true, conn -> {
       int level = requireCharacterLevel(conn, characterId);
       SocialBody.require(level >= stepLevel, "character level below step requirement");
+      verifyRegionAllowed(conn, regionId);
       SessionRow existing = readSession(conn, characterId);
       SocialBody.require(
           existing == null || !STATUS_ACTIVE.equals(existing.status()),
@@ -151,14 +158,15 @@ public final class AutoHuntingService {
     ensureSchemaCommitted(stateDao);
     long nowEpoch = Instant.now().getEpochSecond();
     String dayKey = businessDayKey(nowEpoch);
-    stateDao.runAtomic(true, conn -> {
-      settleActiveSession(conn, characterId, nowEpoch, dayKey);
-      return null;
-    });
+    List<FeatureDb.InventoryChange> grantedItems =
+        stateDao.runAtomic(true, conn -> settleActiveSession(conn, characterId, nowEpoch, dayKey));
 
     byte[] resultEntry = new PacketWriter().u32(0).toByteArray();
     overrides.put("Results", ContainerPayload.arrayOf(List.of(resultEntry), 0));
     overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, true);
+    if (grantedItems != null && !grantedItems.isEmpty()) {
+      overrides.put(P12StockSaveBridge.STOCK_ITEMS_SYNC_KEY, grantedItems);
+    }
   }
 
   public static void cancel(
@@ -215,6 +223,52 @@ public final class AutoHuntingService {
     }
   }
 
+  public static Map<String, Object> toDynamicAutoHunting(AutoHuntingSnapshot snapshot) {
+    AutoHuntingSnapshot safe = snapshot == null ? IDLE_SNAPSHOT : snapshot;
+    long startMicros = safe.startedAt() > 0L
+        ? RoleProtocolDefaults.micros(
+            LocalDateTime.ofInstant(Instant.ofEpochSecond(safe.startedAt()), ZoneOffset.UTC))
+        : 0L;
+    Map<String, Object> out = new LinkedHashMap<>();
+    out.put("RegionId", safe.regionId() == null ? "" : safe.regionId());
+    out.put("HuntingTimeMin", (long) Math.max(0, safe.huntingTimeMin()));
+    out.put("StartTime", startMicros);
+    out.put("StepLevel", (long) Math.max(0, safe.stepLevel()));
+    return out;
+  }
+
+  public static long toIsTodayAutoHuntingFlag(AutoHuntingSnapshot snapshot) {
+    return snapshot != null && snapshot.isTodayAutoHunting() ? 1L : 0L;
+  }
+
+  private static void verifyRegionAllowed(Connection conn, String regionId) throws SQLException {
+    SocialBody.require(
+        regionId != null && REGION_ID_PATTERN.matcher(regionId).matches(), "invalid regionId");
+    boolean hasRegionTable =
+        TradeModels.tableExists(conn, "RegionInfo")
+            && TradeModels.columnExists(conn, "RegionInfo", "Id");
+    boolean hasStageTable =
+        TradeModels.tableExists(conn, "StageInfo")
+            && TradeModels.columnExists(conn, "StageInfo", "Id");
+    if (!hasRegionTable && !hasStageTable) {
+      SocialBody.require(allowedRegions.contains(regionId), "unregistered auto hunting region");
+      return;
+    }
+    boolean allowed = (hasRegionTable && regionExistsInTable(conn, "RegionInfo", regionId))
+        || (hasStageTable && regionExistsInTable(conn, "StageInfo", regionId));
+    SocialBody.require(allowed, "unknown auto hunting region");
+  }
+
+  private static boolean regionExistsInTable(Connection conn, String table, String regionId)
+      throws SQLException {
+    try (PreparedStatement ps = conn.prepareStatement("SELECT 1 FROM " + table + " WHERE Id=? LIMIT 1")) {
+      ps.setString(1, regionId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
+  }
+
   private static void ensureSchemaCommitted(P12WaveStateDao stateDao) {
     Database db = stateDao.database();
     synchronized (SCHEMA_COMMITTED) {
@@ -243,14 +297,14 @@ public final class AutoHuntingService {
     }
   }
 
-  private static void settleActiveSession(
+  private static List<FeatureDb.InventoryChange> settleActiveSession(
       Connection conn, int characterId, long nowEpoch, String dayKey) throws SQLException {
     requireCharacterLevel(conn, characterId);
     SessionRow session = readSession(conn, characterId);
     SocialBody.require(
         session != null && STATUS_ACTIVE.equals(session.status()) && session.startedAt() > 0L,
         "no active auto hunting session");
-    requireValidRegion(session.regionId());
+    verifyRegionAllowed(conn, session.regionId());
     long elapsedSeconds = nowEpoch - session.startedAt();
     SocialBody.require(elapsedSeconds >= MIN_REWARD_SECONDS, "hunting duration below minimum");
     boolean sameDay = dayKey.equals(session.dailyDayKey());
@@ -265,7 +319,8 @@ public final class AutoHuntingService {
         (long) cappedMinutes
             * (GOLD_PER_MINUTE_BASE + (long) session.stepLevel() * GOLD_PER_MINUTE_STEP);
     String claimKey = "ah_" + characterId + "_" + session.startedAt();
-    int stoneCount = grantOptionalItem(conn, characterId, cappedMinutes);
+    List<FeatureDb.InventoryChange> grantedItems = grantOptionalItem(conn, characterId, cappedMinutes);
+    int stoneCount = grantedItems.stream().mapToInt(FeatureDb.InventoryChange::added).sum();
     String itemsSummary = stoneCount > 0 ? REWARD_ITEM_ID + "=" + stoneCount : "";
     recordIdempotentClaim(conn, characterId, claimKey, itemsSummary, goldReward, nowEpoch);
     addGoldAtomic(conn, characterId, goldReward);
@@ -273,6 +328,7 @@ public final class AutoHuntingService {
         conn, characterId, nowEpoch, cappedMinutes, claimKey, dayKey,
         usedMinutes + cappedMinutes, rewardCount + 1, nowEpoch + REENTRY_COOLDOWN_SECONDS);
     syncProgressionState(conn, characterId, STATUS_REWARDED, cappedMinutes, nowEpoch * 1000L);
+    return grantedItems;
   }
 
   private static int requireCharacterLevel(Connection conn, int characterId) throws SQLException {
@@ -359,13 +415,11 @@ public final class AutoHuntingService {
   }
 
   private static void recordIdempotentClaim(
-      Connection conn, int characterId, String claimKey,
-      String itemsSummary, long goldGranted, long nowEpoch)
-      throws SQLException {
-    String sql =
-        "INSERT OR IGNORE INTO progression_reward_claim "
-            + "(character_id, reward_scope, reward_key, items_summary, gold_granted, claimed_at) "
-            + "VALUES (?, ?, ?, ?, ?, ?)";
+      Connection conn, int characterId, String claimKey, String itemsSummary,
+      long goldGranted, long nowEpoch) throws SQLException {
+    String sql = "INSERT OR IGNORE INTO progression_reward_claim "
+        + "(character_id, reward_scope, reward_key, items_summary, gold_granted, claimed_at) "
+        + "VALUES (?, ?, ?, ?, ?, ?)";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, characterId);
       ps.setString(2, REWARD_SCOPE);
@@ -377,17 +431,18 @@ public final class AutoHuntingService {
     }
   }
 
-  private static int grantOptionalItem(Connection conn, int characterId, int cappedMinutes)
-      throws SQLException {
+  private static List<FeatureDb.InventoryChange> grantOptionalItem(
+      Connection conn, int characterId, int cappedMinutes) throws SQLException {
     int count = Math.min(MAX_REWARD_STONES, cappedMinutes / 30);
     if (count <= 0
         || !itemUsable(conn, REWARD_ITEM_ID)
         || !TradeModels.tableExists(conn, "character_inventory")) {
-      return 0;
+      return List.of();
     }
     try {
-      RewardInventory.give(conn, characterId, REWARD_ITEM_ID, count);
-      return count;
+      List<FeatureDb.InventoryChange> changes =
+          RewardInventory.give(conn, characterId, REWARD_ITEM_ID, count);
+      return changes == null ? List.of() : List.copyOf(changes);
     } catch (RewardInventory.Full full) {
       throw new BusinessRejectionException("inventory full for auto hunting reward");
     } catch (SQLException ex) {
@@ -476,12 +531,6 @@ public final class AutoHuntingService {
     String lower = stage.toLowerCase(Locale.ROOT);
     return FORBIDDEN_STAGE_TOKENS.stream().noneMatch(lower::contains)
         && ALLOWED_STAGE_PREFIXES.stream().anyMatch(lower::startsWith);
-  }
-
-  private static void requireValidRegion(String regionId) {
-    SocialBody.require(
-        regionId != null && REGION_PATTERN.matcher(regionId).matches(), "invalid regionId format");
-    SocialBody.require(allowedRegions.contains(regionId), "unregistered auto hunting region");
   }
 
   public static String businessDayKey(long epochSeconds) {

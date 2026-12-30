@@ -8,20 +8,20 @@ package org.jfzr.feature;
 import java.nio.charset.StandardCharsets;
 import org.jfzr.protocol.PacketReader;
 
-final class CombatReportValues {
+public final class CombatReportValues {
   private CombatReportValues() {}
 
-  static int readTrailingCount(byte[] body) {
-    if (body.length < 8) {
+  public static int readTrailingCount(byte[] body) {
+    if (body == null || body.length < 8) {
       return 0;
     }
     PacketReader r = new PacketReader(body);
     r.u32();
-    return (int) Math.max(0L, r.u32());
+    return (int) Math.min(Integer.MAX_VALUE, r.u32());
   }
 
-  static String readWstr(PacketReader r) {
-    if (r.remaining() < 2) {
+  public static String readWstr(PacketReader r) {
+    if (r == null || r.remaining() < 2) {
       return "";
     }
     int units = r.u16();
@@ -29,12 +29,51 @@ final class CombatReportValues {
       return "";
     }
     byte[] raw = r.bytes(units * 2);
-    int len = raw.length >= 2 && raw[raw.length - 1] == 0 && raw[raw.length - 2] == 0
-        ? raw.length - 2 : raw.length;
-    return new String(raw, 0, len, StandardCharsets.UTF_16LE);
+    return decodeUtf16LeTrimmed(raw);
   }
 
-  static float readF32(PacketReader r) {
+  public static String readWstrStrict(PacketReader r) {
+    if (r == null || r.remaining() < 2) {
+      return null;
+    }
+    int units = r.u16();
+    if (units == 0) {
+      return "";
+    }
+    if (units * 2 > r.remaining()) {
+      return null;
+    }
+    return decodeUtf16LeTrimmed(r.bytes(units * 2));
+  }
+
+  public static float readF32(PacketReader r) {
+    if (r == null || r.remaining() < 4) {
+      return Float.NaN;
+    }
     return Float.intBitsToFloat((int) r.u32());
+  }
+
+  public static float readFiniteF32(PacketReader r) {
+    float value = readF32(r);
+    if (!Float.isFinite(value)) {
+      return Float.NaN;
+    }
+    return value;
+  }
+
+  public static boolean isFiniteVec3(float[] v) {
+    return v != null
+        && v.length >= 3
+        && Float.isFinite(v[0])
+        && Float.isFinite(v[1])
+        && Float.isFinite(v[2]);
+  }
+
+  private static String decodeUtf16LeTrimmed(byte[] raw) {
+    int len = raw.length;
+    if (len >= 2 && raw[len - 1] == 0 && raw[len - 2] == 0) {
+      len -= 2;
+    }
+    return new String(raw, 0, len, StandardCharsets.UTF_16LE);
   }
 }

@@ -7,14 +7,17 @@
 package org.jfzr.data.dao;
 
 import java.sql.Connection;
+import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import org.jfzr.feature.WriteTxn;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
+import org.jfzr.economy.TradeModels;
 import org.jfzr.feature.FeatureDb;
+import org.jfzr.feature.WriteTxn;
 import org.jfzr.protocol.InventoryActionCodec;
 import org.jfzr.util.SlotKey;
 
@@ -208,10 +211,280 @@ public final class InventoryActionDao {
     }
   }
 
+  /**
+   * Deletes all auxiliary item-instance rows for a full-stack removal inside an active transaction,
+   * guarding each table with {@link TradeModels#tableExists} for minimal SQLite fixtures.
+   */
+  public static void deleteItemAuxRowsInTx(Connection connection, long characterId, long rowId)
+      throws SQLException {
+    deleteAuxRowByKey(
+        connection,
+        "equipment_instance_status",
+        "DELETE FROM equipment_instance_status WHERE instance_id = ?",
+        rowId);
+    deleteBlessingRow(connection, characterId, rowId);
+    deleteAuxRowByKey(
+        connection,
+        "economy_enhance_pity",
+        "DELETE FROM economy_enhance_pity WHERE instance_id = ?",
+        rowId);
+    deleteAuxRowByKey(
+        connection, "p3_dye", "DELETE FROM p3_dye WHERE instance = ?", rowId);
+  }
+
+  private static void deleteAuxRowByKey(
+      Connection connection, String table, String sql, long rowId) throws SQLException {
+    if (!TradeModels.tableExists(connection, table)) {
+      return;
+    }
+    try (var clean = connection.prepareStatement(sql)) {
+      clean.setLong(1, rowId);
+      clean.executeUpdate();
+    }
+  }
+
+  private static void deleteBlessingRow(Connection connection, long characterId, long rowId)
+      throws SQLException {
+    if (!TradeModels.tableExists(connection, "solo_enhance_blessing")) {
+      return;
+    }
+    String sql = "DELETE FROM solo_enhance_blessing WHERE instance_id = ? AND character_id = ?";
+    try (var clean = connection.prepareStatement(sql)) {
+      clean.setLong(1, rowId);
+      clean.setLong(2, characterId);
+      clean.executeUpdate();
+    }
+  }
+
   private record DiscardableSlot(FeatureDb.InvRow row, String discardable, String inventoryTab) {
     boolean permitsDiscard() {
       return discardable == null || discardable.isBlank()
           || "true".equalsIgnoreCase(discardable.trim()) || "1".equals(discardable.trim());
+    }
+  }
+
+  public static final String CASH_OPTION_STATUS_SOURCE = "p12:cash_option";
+  private static final String[][] AUX_BY_ID = {
+    {"equipment_instance_status", "DELETE FROM equipment_instance_status WHERE instance_id = ?"},
+    {"economy_enhance_pity", "DELETE FROM economy_enhance_pity WHERE instance_id = ?"},
+    {"p3_dye", "DELETE FROM p3_dye WHERE instance = ?"},
+    {"character_item_enchants", "DELETE FROM character_item_enchants WHERE inventory_id = ?"}
+  };
+  private static final String[][] AUX_BY_OWNER = {
+    {"solo_enhance_blessing", "DELETE FROM solo_enhance_blessing WHERE character_id = ? AND instance_id = ?"},
+    {"p12_item_jewel_sockets", "DELETE FROM p12_item_jewel_sockets WHERE character_id = ? AND item_row_id = ?"},
+    {"p12_item_star_engrave", "DELETE FROM p12_item_star_engrave WHERE character_id = ? AND item_row_id = ?"},
+    {"p12_item_star_engrave_pieces", "DELETE FROM p12_item_star_engrave_pieces WHERE character_id = ? AND item_row_id = ?"},
+    {"p12_base_status_state", "DELETE FROM p12_base_status_state WHERE character_id = ? AND instance_id = ?"},
+    {"p12_dice_reforge_state", "DELETE FROM p12_dice_reforge_state WHERE character_id = ? AND instance_id = ?"}
+  };
+
+  public record ConsumedItem(long rowId, String itemId, int tab, int slot, int remaining) {}
+
+  public record CashOptionTarget(
+      long instanceId, String itemId, int tab, int slot, boolean equipped) {}
+
+  public static void ensureBankItemLockSchema(Connection connection) throws SQLException {
+    try (var st = connection.createStatement()) {
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS p12_bank_item_lock ("
+              + "bank_item_id INTEGER PRIMARY KEY, owner_id INTEGER NOT NULL, "
+              + "category INTEGER NOT NULL, unlock_at_ms INTEGER NOT NULL)");
+    }
+  }
+
+  public static long unlockExpiredBankItemInTx(
+      Connection connection, int characterId, int category, int page, int slot, long nowMillis)
+      throws SQLException {
+    if (characterId <= 0 || page < 0 || page >= 6 || slot < 0 || slot >= 48) {
+      throw new BusinessRejectionException("Invalid bank slot coordinates");
+    }
+    if (!TradeModels.tableExists(connection, "p8_bank_item")
+        || !TradeModels.tableExists(connection, "p12_bank_item_lock")) {
+      throw new BusinessRejectionException("Bank lock tables unavailable");
+    }
+    long ownerId = resolveBankOwner(connection, characterId, category);
+    long[] itemAndExpiry = findLockedBankItem(connection, ownerId, category, page, slot);
+    if (itemAndExpiry[1] > nowMillis) {
+      throw new BusinessRejectionException("Bank item lock has not expired");
+    }
+    execSingleUpdate(
+        connection,
+        "DELETE FROM p12_bank_item_lock "
+            + "WHERE bank_item_id = ? AND owner_id = ? AND category = ? AND unlock_at_ms <= ?",
+        "Bank item lock state changed concurrently",
+        itemAndExpiry[0], ownerId, category, nowMillis);
+    return itemAndExpiry[0];
+  }
+
+  private static long resolveBankOwner(Connection connection, int characterId, int category)
+      throws SQLException {
+    if (category < 0 || category > 4) {
+      throw new BusinessRejectionException("Invalid bank category: " + category);
+    }
+    if (category == 0) {
+      return characterId;
+    }
+    String sql = "SELECT account_id FROM game_character WHERE id = ? AND delete_at IS NULL";
+    try (PreparedStatement query = connection.prepareStatement(sql)) {
+      query.setInt(1, characterId);
+      try (ResultSet rows = query.executeQuery()) {
+        if (!rows.next()) {
+          throw new BusinessRejectionException("Unknown bank character: " + characterId);
+        }
+        return rows.getLong(1);
+      }
+    }
+  }
+
+  private static long[] findLockedBankItem(
+      Connection connection, long ownerId, int category, int page, int slot) throws SQLException {
+    String sql =
+        "SELECT b.id, l.unlock_at_ms FROM p8_bank_item b "
+            + "JOIN p12_bank_item_lock l ON l.bank_item_id = b.id "
+            + "AND l.owner_id = b.owner_id AND l.category = b.category "
+            + "WHERE b.owner_id = ? AND b.category = ? AND b.page = ? AND b.slot = ?";
+    try (PreparedStatement query = connection.prepareStatement(sql)) {
+      query.setLong(1, ownerId);
+      query.setInt(2, category);
+      query.setInt(3, page);
+      query.setInt(4, slot);
+      try (ResultSet rows = query.executeQuery()) {
+        if (!rows.next()) {
+          throw new BusinessRejectionException("Locked bank item not found");
+        }
+        return new long[] {rows.getLong(1), rows.getLong(2)};
+      }
+    }
+  }
+
+  public static ConsumedItem consumeInventoryStackInTx(
+      Connection connection, int characterId, int tab, int slot, int quantity) throws SQLException {
+    if (characterId <= 0 || tab < 0 || slot < 0 || quantity <= 0
+        || !TradeModels.tableExists(connection, "character_inventory")) {
+      throw new BusinessRejectionException("Invalid inventory consumption state");
+    }
+    String sql =
+        "SELECT id, item_id, stack_count FROM character_inventory "
+            + "WHERE character_id = ? AND tab = ? AND slot_index = ? AND equipped = 0 LIMIT 2";
+    long rowId;
+    String itemId;
+    int currentCount;
+    try (PreparedStatement query = connection.prepareStatement(sql)) {
+      query.setInt(1, characterId);
+      query.setInt(2, tab);
+      query.setInt(3, slot);
+      try (ResultSet rows = query.executeQuery()) {
+        if (!rows.next()) {
+          throw new BusinessRejectionException("Consumed item slot is empty");
+        }
+        rowId = rows.getLong(1);
+        itemId = rows.getString(2);
+        currentCount = rows.getInt(3);
+        if (rows.next() || currentCount < quantity) {
+          throw new BusinessRejectionException("Insufficient item stack or ambiguous slot");
+        }
+      }
+    }
+    int remaining = currentCount - quantity;
+    if (remaining > 0) {
+      execSingleUpdate(
+          connection,
+          "UPDATE character_inventory SET stack_count = stack_count - ? "
+              + "WHERE id = ? AND character_id = ? AND equipped = 0 AND stack_count >= ?",
+          "Concurrent stack mutation on row " + rowId,
+          quantity, rowId, characterId, quantity);
+    } else {
+      cleanupInventoryAuxTablesInTx(connection, characterId, rowId);
+      execSingleUpdate(
+          connection,
+          "DELETE FROM character_inventory WHERE id = ? AND character_id = ? AND equipped = 0",
+          "Depleted inventory row changed concurrently",
+          rowId, characterId);
+    }
+    return new ConsumedItem(rowId, itemId, tab, slot, remaining);
+  }
+
+  private static void cleanupInventoryAuxTablesInTx(
+      Connection connection, int characterId, long rowId) throws SQLException {
+    for (String[] spec : AUX_BY_ID) {
+      if (TradeModels.tableExists(connection, spec[0])) {
+        execUpdate(connection, spec[1], rowId);
+      }
+    }
+    for (String[] spec : AUX_BY_OWNER) {
+      if (TradeModels.tableExists(connection, spec[0])) {
+        execUpdate(connection, spec[1], characterId, rowId);
+      }
+    }
+  }
+
+  public static CashOptionTarget applyCashOptionStatusInTx(
+      Connection connection,
+      int characterId,
+      long targetInstanceId,
+      String cashOptionId,
+      String statusKey,
+      double statusValue)
+      throws SQLException {
+    if (characterId <= 0 || targetInstanceId <= 0L || cashOptionId == null || cashOptionId.isBlank()
+        || statusKey == null || statusKey.isBlank() || !Double.isFinite(statusValue)
+        || !TradeModels.tableExists(connection, "character_inventory")
+        || !TradeModels.tableExists(connection, "equipment_instance_status")) {
+      throw new BusinessRejectionException("Invalid cash option persistence state");
+    }
+    CashOptionTarget target = loadOwnedInventoryTarget(connection, characterId, targetInstanceId);
+    execSingleUpdate(
+        connection,
+        "UPDATE character_inventory SET option_choice = ? WHERE id = ? AND character_id = ?",
+        "Cash option target changed concurrently",
+        cashOptionId, targetInstanceId, characterId);
+    execUpdate(
+        connection,
+        "DELETE FROM equipment_instance_status WHERE instance_id = ? AND kind = 'STATUS' AND source = ?",
+        targetInstanceId, CASH_OPTION_STATUS_SOURCE);
+    execSingleUpdate(
+        connection,
+        "INSERT INTO equipment_instance_status(instance_id, kind, status_key, value, source) "
+            + "VALUES (?, 'STATUS', ?, ?, ?)",
+        "Cash option status failed to persist",
+        targetInstanceId, statusKey, statusValue, CASH_OPTION_STATUS_SOURCE);
+    return target;
+  }
+
+  private static CashOptionTarget loadOwnedInventoryTarget(
+      Connection connection, int characterId, long instanceId) throws SQLException {
+    String sql =
+        "SELECT id, item_id, tab, slot_index, equipped FROM character_inventory "
+            + "WHERE id = ? AND character_id = ? LIMIT 1";
+    try (PreparedStatement query = connection.prepareStatement(sql)) {
+      query.setLong(1, instanceId);
+      query.setInt(2, characterId);
+      try (ResultSet rows = query.executeQuery()) {
+        if (!rows.next()) {
+          throw new BusinessRejectionException("Target equipment not owned by character");
+        }
+        return new CashOptionTarget(
+            rows.getLong(1), rows.getString(2), rows.getInt(3), rows.getInt(4), rows.getInt(5) != 0);
+      }
+    }
+  }
+
+  private static void execSingleUpdate(
+      Connection connection, String sql, String rejectionMessage, Object... params)
+      throws SQLException {
+    if (execUpdate(connection, sql, params) != 1) {
+      throw new BusinessRejectionException(rejectionMessage);
+    }
+  }
+
+  private static int execUpdate(Connection connection, String sql, Object... params)
+      throws SQLException {
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      for (int i = 0; i < params.length; i++) {
+        stmt.setObject(i + 1, params[i]);
+      }
+      return stmt.executeUpdate();
     }
   }
 }
