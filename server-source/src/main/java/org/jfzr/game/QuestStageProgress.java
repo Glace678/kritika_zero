@@ -5,6 +5,7 @@
 
 package org.jfzr.game;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -109,30 +110,31 @@ final class QuestStageProgress {
   }
 
   void drainDeaths(Session clientSession) {
-    List<String> entries = clientSession.takeQuestDeaths();
+    List<String> entries = clientSession.pendingQuestDeaths();
     CharacterDao.Character currentCharacter = QuestSync.currentCharacter(context, clientSession);
-    if (currentCharacter == null || entries.isEmpty() || clientSession.villageEntry()) {
+    if (currentCharacter == null || clientSession.villageEntry()) {
+      clientSession.takeQuestDeaths();
       return;
     }
-    Set<String> members = new LinkedHashSet<>();
+    if (entries.isEmpty()) {
+      return;
+    }
+    var eligible = new ArrayList<String>();
     Map<String, List<QuestDao.Objective>> lookup = new HashMap<>();
 
     for (QuestDao.Active active : context.quests().snapshot(currentCharacter.id()).active()) {
-      if ("ACCEPTED".equals(active.state())
-          && runtime.allowsDifficulty(active.questId(), clientSession.dungeonDifficulty())) {
-        lookup.put(active.questId(), active.objectives());
-        context.quests().initializeObjectives(currentCharacter.id(), active.questId());
-
-        for (String text : entries) {
-          if (this.context
-              .quests()
-              .recordKill(
-                  currentCharacter.id(), active.questId(), clientSession.currentStage(), text)) {
-            members.add(active.questId());
-          }
-        }
+      if (!"ACCEPTED".equals(active.state())
+          || !runtime.allowsDifficulty(active.questId(), clientSession.dungeonDifficulty())) {
+        continue;
       }
+      eligible.add(active.questId());
+      lookup.put(active.questId(), active.objectives());
     }
+    Set<String> members = context.quests().recordDeathBatch(
+        currentCharacter.id(), eligible, clientSession.currentStage(), entries);
+    // The owning session loop cannot enqueue another death during this synchronous transaction.
+    // A failed write leaves the original queue untouched for the next ordinary drain.
+    clientSession.takeQuestDeaths();
 
     runtime.refresh(currentCharacter.id());
     if (!members.isEmpty()) {

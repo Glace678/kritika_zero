@@ -91,20 +91,26 @@ final class QuestObjectiveStore {
   }
 
   static List<QuestDao.Objective> killConditions(QuestDao owner, QuestDao.Def def) {
+    try (var connection = owner.db.open()) {
+      return killConditions(connection, def);
+    } catch (Exception failure) {
+      throw new IllegalStateException("Read quest objectives: " + def.questId(), failure);
+    }
+  }
+
+  static List<QuestDao.Objective> killConditions(Connection connection, QuestDao.Def def) throws SQLException {
     var entries = new ArrayList<QuestDao.Objective>();
     String sql = "SELECT Type, Key, Value, ApprovedStages, row_id FROM NpcCondition WHERE"
         + " _parent_table='Quest' AND _parent_row_id=? ORDER BY CAST(_ordinal AS INTEGER), row_id";
-    try (var connection = owner.db.open(); var query = connection.prepareStatement(sql)) {
+    try (var query = connection.prepareStatement(sql)) {
       query.setString(1, Long.toString(def.rowId()));
       try (var rows = query.executeQuery()) {
         while (rows.next()) {
           entries.add(readObjective(connection, def, rows));
         }
       }
-      return List.copyOf(entries);
-    } catch (Exception failure) {
-      throw new IllegalStateException("Read quest objectives: " + def.questId(), failure);
     }
+    return List.copyOf(entries);
   }
 
   private static QuestDao.Objective readObjective(Connection connection, QuestDao.Def def,
@@ -272,14 +278,30 @@ final class QuestObjectiveStore {
       return;
     }
     try (var connection = owner.db.open(); var transaction = new WriteTxn(connection)) {
-      String state = QuestProgressStore.readState(connection, character, quest, null);
-      boolean completed = "COMPLETABLE".equals(state);
-      if ((completed || "ACCEPTED".equals(state)) && !unsafeAlias(connection, character, quest, objectives)) {
-        insertObjectives(connection, character, quest, objectives, completed);
-      }
+      initializeGoals(connection, character, quest, objectives);
       transaction.commit();
     } catch (Exception failure) {
       throw new IllegalStateException("Initialize quest objectives failed", failure);
+    }
+  }
+
+  static void initializeLocked(Connection connection, long character, String quest) throws Exception {
+    var definition = QuestDefinitionStore.definition(connection, quest);
+    if (definition == null) {
+      return;
+    }
+    var objectives = killConditions(connection, definition);
+    if (!unresolved(objectives)) {
+      initializeGoals(connection, character, quest, objectives);
+    }
+  }
+
+  private static void initializeGoals(Connection connection, long character, String quest,
+      List<QuestDao.Objective> objectives) throws Exception {
+    String state = QuestProgressStore.readState(connection, character, quest, null);
+    boolean completed = "COMPLETABLE".equals(state);
+    if ((completed || "ACCEPTED".equals(state)) && !unsafeAlias(connection, character, quest, objectives)) {
+      insertObjectives(connection, character, quest, objectives, completed);
     }
   }
 
@@ -290,8 +312,7 @@ final class QuestObjectiveStore {
       if (rule != null && !QuestNpcScope.permits(connection, character, rule, stage, target)) {
         return false;
       }
-      var alternative = QuestNpcScope.alternative(rule, stage, target);
-      int number = decrementKill(connection, character, quest, stage, target, alternative);
+      int number = decrementForRule(connection, character, quest, stage, target, rule);
       if (number > 0 && rule != null) {
         // Publish completability only when the simultaneous objectives agree.
         if (QuestSummonRequirement.unresolved(rule)) {
@@ -304,6 +325,12 @@ final class QuestObjectiveStore {
     } catch (Exception failure) {
       throw new IllegalStateException("Record quest kill failed", failure);
     }
+  }
+
+  static int decrementForRule(Connection connection, long character, String quest, String stage,
+      String target, QuestRulesDao.Rule rule) throws SQLException {
+    return decrementKill(connection, character, quest, stage, target,
+        QuestNpcScope.alternative(rule, stage, target));
   }
 
   private static final String MATCH_KILL = OWNER_QUEST + """

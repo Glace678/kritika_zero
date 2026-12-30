@@ -79,6 +79,12 @@ public final class PhaseBStageReplayRegression {
 
   private static boolean runTargeted(String mode, GameContext ctx, GameHandler handler,
       Session session, EmbeddedChannel channel, Database db) throws Exception {
+    if ("--ordinary-quest-death-batch".equals(mode)) {
+      copyStaticTables(db, List.of("NpcCondition", "quest_category_zh", "character_quest_counter",
+          "AdditionalNpcPopInfosType", "AdditionalNpcPopInfo", "PopGroupInfo"), false);
+      org.jfzr.game.QuestDeathBatchRegression.run(ctx, session, db);
+      return true;
+    }
     if (mode.startsWith("--ordinary-wardrobe-")) {
       org.jfzr.feature.WardrobeCommitRegression.run(mode, ctx, session, channel, db);
       return true;

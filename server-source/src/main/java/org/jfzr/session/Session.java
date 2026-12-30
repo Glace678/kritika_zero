@@ -108,7 +108,6 @@ public final class Session {
   public void identityFrameSent(boolean inputIdentityFrameSent) {
     village.identityFrameSent(inputIdentityFrameSent);
   }
-
   // Room-scoped actors, combat health, drop positions and award queues.
   public void trialMentor(int mentorSerial) { actors.trialMentor(mentorSerial); }
   public boolean isTrialMentor(int mentorSerial) { return actors.isTrialMentor(mentorSerial); }
@@ -131,6 +130,7 @@ public final class Session {
   public String visibleNpc(int hash) { return actors.visibleNpc(hash); }
   public boolean hasQuestNpc(String npcId) { return actors.hasQuestNpc(npcId); }
   public void noteQuestDeath(int defeatedSerial) { actors.noteQuestDeath(defeatedSerial); }
+  public List<String> pendingQuestDeaths() { return actors.pendingQuestDeaths(); }
   public List<String> takeQuestDeaths() { return actors.takeQuestDeaths(); }
   public void resetQuestActors() { actors.resetQuestActors(); }
   public StageRoom stageRoom() { return actors.stageRoom(); }

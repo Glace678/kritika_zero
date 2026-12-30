@@ -150,6 +150,10 @@ final class SessionEncounterActors {
     experienceDeaths.add(defeatedSerial);
   }
 
+  List<String> pendingQuestDeaths() {
+    return List.copyOf(questDeaths);
+  }
+
   List<String> takeQuestDeaths() {
     return drain(questDeaths);
   }
