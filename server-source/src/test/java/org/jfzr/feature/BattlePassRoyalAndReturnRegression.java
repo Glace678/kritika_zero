@@ -66,7 +66,7 @@ public final class BattlePassRoyalAndReturnRegression {
       st.execute(
           "INSERT OR IGNORE INTO ItemInfo VALUES("
               + "1,'Event_Bind_EnhanceStone','MATERIAL_TAB',999,999,'NORMAL',0,'','1','','','')");
-      for (int id = 101; id <= 109; id++) {
+      for (int id = 101; id <= 113; id++) {
         st.execute(
             "INSERT INTO account(id,login,cash_point) VALUES(" + id + ",'bp_user_" + id + "',2000)");
         st.execute(
@@ -101,9 +101,13 @@ public final class BattlePassRoyalAndReturnRegression {
     testUnpaidRoyalRejected();
     testActiveEntitlementRoyalAccepted();
     testExpiredEntitlementRoyalRejected();
-    testPreferenceFallbackRoyalAccepted();
+    testPreferenceFallbackWithoutEntitlementRejected();
     testBattlePassPurchaseUnlocksPaidAndRoyalInSingleTx();
     testBattlePassFreeAndPaidTierGating();
+    testExpiredEntitlementWithPreferenceRejectedForRoyalAndPaidClaim();
+    testUnboundRoyalPaidClaimRejectedFreeAllowed();
+    testFiniteTrackBoundsAndDeadCodeRemoved();
+    testNonS1ActiveSeasonEndToEnd();
     testExpireReturnAbsentAndNotDueRejected();
     testExpireReturnDueTransitionAndIdempotency();
     testExpireReturnMalformedAndMismatchRejected();
@@ -156,14 +160,18 @@ public final class BattlePassRoyalAndReturnRegression {
         "expired entitlement must not write battle_pass_royal");
   }
 
-  private void testPreferenceFallbackRoyalAccepted() throws Exception {
+  private void testPreferenceFallbackWithoutEntitlementRejected() throws Exception {
     Session prefOnly = offlineSession(105, 1005);
     dao.putPreference(105, "battle_pass_purchased", "true");
     Map<String, Object> reply = decodeSingleReply(prefOnly, OP_ROYAL, EMPTY);
-    check(intVal(reply, "Result") == 0, "preference fallback 0xF250 Result=0");
+    check(intVal(reply, "Result") == 1, "preference-only without entitlement must return Result=1");
+    check(longVal(reply, "RoyalPlayerSerial") == 0L, "preference-only RoyalPlayerSerial=0");
     check(
-        "SELECTED".equals(dao.loadProgressionValue(105, "battle_pass_royal", "")),
-        "preference fallback writes battle_pass_royal=SELECTED");
+        countRows(
+                "SELECT count(*) FROM p12_progression_state "
+                    + "WHERE character_id=105 AND state_key='battle_pass_royal'")
+            == 0,
+        "preference-only must not write battle_pass_royal");
   }
 
   private void testBattlePassPurchaseUnlocksPaidAndRoyalInSingleTx() throws Exception {
@@ -284,13 +292,15 @@ public final class BattlePassRoyalAndReturnRegression {
             && longVal(paidClaim, "GoldGranted") > 0L,
         "purchased + royal grade=2 claim succeeds");
     long gold107After = queryGold(107);
-    check(gold107After > gold107Before, "paid claim credits real gold");
+    check(
+        gold107After == gold107Before + 3000L,
+        "paid claim credits static track gold (grade=2, step=5 -> 3000)");
     check(
         countRows(
                 "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory "
                     + "WHERE character_id=107 AND item_id='Event_Bind_EnhanceStone'")
-            == 3,
-        "paid claim credits Event_Bind_EnhanceStone (grade=2, step=5 -> 3 stones)");
+            == 4,
+        "paid claim credits static track Event_Bind_EnhanceStone (grade=2, step=5 -> 4 stones)");
     check(
         countRows(
                 "SELECT count(*) FROM progression_reward_claim "
@@ -307,8 +317,148 @@ public final class BattlePassRoyalAndReturnRegression {
         countRows(
                 "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory "
                     + "WHERE character_id=107 AND item_id='Event_Bind_EnhanceStone'")
-            == 3,
+            == 4,
         "paid duplicate credits no extra Event_Bind_EnhanceStone");
+  }
+
+  private void testExpiredEntitlementWithPreferenceRejectedForRoyalAndPaidClaim() throws Exception {
+    Session expired = offlineSession(110, 1010);
+    dao.grantEntitlement(110, "battle_pass:4001", 1, System.currentTimeMillis() - 60_000L);
+    dao.putPreference(110, "battle_pass_purchased", "true");
+    BattlePassRewardService.unlockGrade(dao, 110, BattlePassRewardService.DEFAULT_SEASON, 2, true);
+    BattlePassRewardService.advanceProgress(dao, 110, BattlePassRewardService.DEFAULT_SEASON, 5);
+    long goldBefore = queryGold(110);
+
+    Map<String, Object> royalReply = decodeSingleReply(expired, OP_ROYAL, EMPTY);
+    check(intVal(royalReply, "Result") == 1, "expired entitlement + pref 0xF250 must return 1");
+    check(longVal(royalReply, "RoyalPlayerSerial") == 0L, "expired 0xF250 RoyalPlayerSerial=0");
+
+    byte[] paidReq = new PacketWriter().u32(2).u32(5).toByteArray();
+    Map<String, Object> paidReply = invokeDirect(expired, 110, OP_REWARD, paidReq);
+    check(
+        intVal(paidReply, "Result") == BattlePassRewardService.RESULT_GRADE_LOCKED
+            && Boolean.FALSE.equals(paidReply.get("RewardGranted")),
+        "expired entitlement + pref 0x9ECF grade=2 must return RESULT_GRADE_LOCKED");
+    check(queryGold(110) == goldBefore, "expired paid claim must not add gold");
+    check(
+        countRows(
+                "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE character_id=110")
+            == 0,
+        "expired paid claim must not grant items");
+    check(
+        countRows("SELECT count(*) FROM progression_reward_claim WHERE character_id=110") == 0,
+        "expired paid claim must not insert claim row");
+  }
+
+  private void testUnboundRoyalPaidClaimRejectedFreeAllowed() throws Exception {
+    Session unbound = offlineSession(111, 1011);
+    dao.grantEntitlement(111, "battle_pass:4002", 1, System.currentTimeMillis() + 3_600_000L);
+    BattlePassRewardService.unlockGrade(dao, 111, BattlePassRewardService.DEFAULT_SEASON, 2, false);
+    BattlePassRewardService.advanceProgress(dao, 111, BattlePassRewardService.DEFAULT_SEASON, 5);
+    long goldBefore = queryGold(111);
+
+    byte[] paidReq = new PacketWriter().u32(2).u32(5).toByteArray();
+    Map<String, Object> paidReply = invokeDirect(unbound, 111, OP_REWARD, paidReq);
+    check(
+        intVal(paidReply, "Result") == BattlePassRewardService.RESULT_GRADE_LOCKED
+            && Boolean.FALSE.equals(paidReply.get("RewardGranted")),
+        "active entitlement with royal_unlocked=0 must reject grade=2");
+    check(queryGold(111) == goldBefore, "unbound royal paid rejection leaves gold unchanged");
+
+    byte[] freeReq = new PacketWriter().u32(1).u32(1).toByteArray();
+    Map<String, Object> freeReply = invokeDirect(unbound, 111, OP_REWARD, freeReq);
+    check(
+        intVal(freeReply, "Result") == 0
+            && Boolean.TRUE.equals(freeReply.get("RewardGranted"))
+            && longVal(freeReply, "GoldGranted") == 500L,
+        "unbound royal still allows free track grade=1 claim with static track gold=500");
+    check(queryGold(111) == goldBefore + 500L, "free track gold credited");
+  }
+
+  private void testFiniteTrackBoundsAndDeadCodeRemoved() throws Exception {
+    Session actor = offlineSession(112, 1012);
+    dao.grantEntitlement(112, "battle_pass:4003", 1, 0L);
+    BattlePassRewardService.unlockGrade(dao, 112, BattlePassRewardService.DEFAULT_SEASON, 2, true);
+    BattlePassRewardService.advanceProgress(dao, 112, BattlePassRewardService.DEFAULT_SEASON, 50);
+
+    byte[] badGrade = new PacketWriter().u32(5).u32(1).toByteArray();
+    Map<String, Object> badGradeReply = invokeDirect(actor, 112, OP_REWARD, badGrade);
+    check(
+        intVal(badGradeReply, "Result") == BattlePassRewardService.RESULT_INVALID_REQUEST
+            && Boolean.FALSE.equals(badGradeReply.get("RewardGranted")),
+        "out-of-bounds grade=5 rejected with RESULT_INVALID_REQUEST");
+
+    byte[] badStep = new PacketWriter().u32(1).u32(100).toByteArray();
+    Map<String, Object> badStepReply = invokeDirect(actor, 112, OP_REWARD, badStep);
+    check(
+        intVal(badStepReply, "Result") == BattlePassRewardService.RESULT_INVALID_REQUEST
+            && Boolean.FALSE.equals(badStepReply.get("RewardGranted")),
+        "out-of-bounds step=100 rejected with RESULT_INVALID_REQUEST");
+
+    check(BattlePassRewardService.MAX_GRADE == 2 && BattlePassRewardService.MAX_STEP == 50,
+        "finite default limits MAX_GRADE=2, MAX_STEP=50");
+    check(BattlePassTrackTable.lookup(1, 5).gold() != BattlePassTrackTable.lookup(2, 5).gold(),
+        "free and paid tracks define distinct rewards");
+    check(BattlePassTrackTable.lookup(2, 51) == null && BattlePassTrackTable.lookup(3, 1) == null,
+        "track table returns null outside finite bounds");
+
+    for (var m : BattlePassRoyalAndReturnService.class.getDeclaredMethods()) {
+      String name = m.getName();
+      check(
+          !name.equals("handleBattlePassReward")
+              && !name.equals("claimBattlePassAtomic")
+              && !name.equals("hasPaidRoyalAccess")
+              && !name.equals("nextBattlePassStep")
+              && !name.equals("recordBattlePassProgress")
+              && !name.equals("markBattlePassRejected"),
+          "dead method must be removed from BattlePassRoyalAndReturnService: " + name);
+    }
+  }
+
+  private void testNonS1ActiveSeasonEndToEnd() throws Exception {
+    BattlePassRewardService.configureSeason(dao, "S1", false, 50, 2);
+    BattlePassRewardService.configureSeason(dao, "S2", true, 50, 2);
+
+    Session actor = offlineSession(113, 1013);
+    dao.grantEntitlement(113, "battle_pass:5001", 1, System.currentTimeMillis() + 3_600_000L);
+    // Simulate external P12CashShop callback passing DEFAULT_SEASON ("S1") while "S2" is active.
+    BattlePassRewardService.unlockGrade(dao, 113, BattlePassRewardService.DEFAULT_SEASON, 2, true);
+    check(
+        countRows(
+                "SELECT max_unlocked_grade FROM battle_pass_progress "
+                    + "WHERE character_id=113 AND season_id='S2'")
+            == 2,
+        "unlockGrade with DEFAULT_SEASON syncs to active season S2");
+
+    Map<String, Object> royalReply = decodeSingleReply(actor, OP_ROYAL, EMPTY);
+    check(intVal(royalReply, "Result") == 0, "0xF250 succeeds on active season S2");
+    check(
+        countRows(
+                "SELECT royal_unlocked FROM battle_pass_progress "
+                    + "WHERE character_id=113 AND season_id='S2'")
+            == 1,
+        "0xF250 sets royal_unlocked=1 on active season S2");
+
+    BattlePassRewardService.advanceProgress(dao, 113, "S2", 10);
+    byte[] paidReq = new PacketWriter().u32(2).u32(10).toByteArray();
+    Map<String, Object> first = invokeDirect(actor, 113, OP_REWARD, paidReq);
+    check(
+        intVal(first, "Result") == 0
+            && Boolean.TRUE.equals(first.get("RewardGranted"))
+            && longVal(first, "GoldGranted") == 5000L,
+        "0x9ECF paid claim on S2 step=10 succeeds with static track gold=5000");
+    check(
+        countRows(
+                "SELECT count(*) FROM progression_reward_claim "
+                    + "WHERE character_id=113 AND reward_key='S2_g2_s10'")
+            == 1,
+        "0x9ECF records S2_g2_s10 claim");
+    Map<String, Object> dup = invokeDirect(actor, 113, OP_REWARD, paidReq);
+    check(
+        intVal(dup, "Result") == BattlePassRewardService.RESULT_ALREADY_CLAIMED
+            && Boolean.FALSE.equals(dup.get("RewardGranted"))
+            && Boolean.TRUE.equals(dup.get("DuplicateClaim")),
+        "0x9ECF S2 duplicate claim is idempotently rejected");
   }
 
   private void testExpireReturnAbsentAndNotDueRejected() throws Exception {
