@@ -35,6 +35,8 @@ public final class TcpEventLoopOwnershipRegression {
       checkReadIdleAndHeartbeatLoopback();
       checkSlowDripLoopback();
       checkUnauthenticatedControlFramesLoopback();
+      checkWorldStatusQuotaIsolationLoopback();
+      checkWorldStatusMaxLifetimeLoopback();
       return;
     }
     boolean boss = args[0].equals("boss");
@@ -363,6 +365,159 @@ public final class TcpEventLoopOwnershipRegression {
       }
     }
     System.out.println("LOOPBACK probe2_unauth_hb_and_fcaa_closed=true sessions=0 quota=0");
+  }
+
+  private static void checkWorldStatusQuotaIsolationLoopback() throws Exception {
+    String prevWsGlobal = System.getProperty(ConnectionQuota.PROP_WORLD_STATUS_MAX_GLOBAL);
+    String prevWsPerIp = System.getProperty(ConnectionQuota.PROP_WORLD_STATUS_MAX_PER_IP);
+    System.setProperty(ConnectionQuota.PROP_WORLD_STATUS_MAX_GLOBAL, "2");
+    System.setProperty(ConnectionQuota.PROP_WORLD_STATUS_MAX_PER_IP, "2");
+    try {
+      var wsSessions = new SessionManager();
+      var gwSessions = new SessionManager();
+      var codec = new FrameCodec(FrameCodec.Mode.FRAMED, 4096);
+      var wsHandler = new CountingHandler(Stage.WORLD_STATUS);
+      var gwHandler = new CountingHandler(Stage.GATEWAY);
+      var defaultWsProbe = new TcpService("127.0.0.1", 0, Stage.WORLD_STATUS, null, null);
+      var defaultGwProbe = new TcpService("127.0.0.1", 0, Stage.GATEWAY, null, null);
+      var defaultGameProbe = new TcpService("127.0.0.1", 0, Stage.GAME, null, null);
+      require(defaultWsProbe.quota() == ConnectionQuota.worldStatus(), "public WORLD_STATUS ctor must use worldStatus quota");
+      require(defaultGwProbe.quota() == ConnectionQuota.shared(), "public GATEWAY ctor must use shared quota");
+      require(defaultGameProbe.quota() == ConnectionQuota.shared(), "public GAME ctor must use shared quota");
+
+      try (var wsService =
+              new TcpService(
+                  "127.0.0.1",
+                  0,
+                  Stage.WORLD_STATUS,
+                  wsHandler,
+                  null,
+                  null,
+                  null,
+                  null,
+                  TimeUnit.SECONDS.toMillis(10),
+                  () -> new ConnectionHandler(wsSessions, codec, null, Stage.WORLD_STATUS, wsHandler));
+          var gwService =
+              new TcpService(
+                  "127.0.0.1",
+                  0,
+                  Stage.GATEWAY,
+                  gwHandler,
+                  null,
+                  null,
+                  null,
+                  null,
+                  TimeUnit.SECONDS.toMillis(10),
+                  () -> new ConnectionHandler(gwSessions, codec, null, Stage.GATEWAY, gwHandler))) {
+        wsService.start();
+        gwService.start();
+        try (var ws1 = connect(wsService.port());
+            var ws2 = connect(wsService.port())) {
+          await(
+              () ->
+                  wsSessions.size() == 2
+                      && ConnectionQuota.worldStatus().activeGlobal() == 2
+                      && wsHandler.connects.get() == 2,
+              "WORLD_STATUS independent quota saturated");
+          try (var wsRejected = connect(wsService.port())) {
+            wsRejected.setSoTimeout(2000);
+            require(wsRejected.getInputStream().read() == -1, "3rd WORLD_STATUS socket was not rejected");
+          }
+          require(wsHandler.connects.get() == 2, "rejected WORLD_STATUS socket reached onConnect");
+
+          try (var gwClient = connect(gwService.port())) {
+            await(
+                () ->
+                    gwSessions.size() == 1
+                        && ConnectionQuota.shared().activeGlobal() == 1
+                        && gwHandler.connects.get() == 1,
+                "GATEWAY client connected while WORLD_STATUS quota full");
+          }
+        }
+        await(
+            () ->
+                wsSessions.size() == 0
+                    && gwSessions.size() == 0
+                    && ConnectionQuota.worldStatus().activeGlobal() == 0
+                    && ConnectionQuota.shared().activeGlobal() == 0,
+            "isolated quota pools released");
+      }
+      System.out.println("LOOPBACK world_status_quota_isolated=true gateway_unblocked=true released=0");
+    } finally {
+      if (prevWsGlobal == null) {
+        System.clearProperty(ConnectionQuota.PROP_WORLD_STATUS_MAX_GLOBAL);
+      } else {
+        System.setProperty(ConnectionQuota.PROP_WORLD_STATUS_MAX_GLOBAL, prevWsGlobal);
+      }
+      if (prevWsPerIp == null) {
+        System.clearProperty(ConnectionQuota.PROP_WORLD_STATUS_MAX_PER_IP);
+      } else {
+        System.setProperty(ConnectionQuota.PROP_WORLD_STATUS_MAX_PER_IP, prevWsPerIp);
+      }
+    }
+  }
+
+  private static void checkWorldStatusMaxLifetimeLoopback() throws Exception {
+    byte[] hb = FrameCodec.packetBuffer(FrameCodec.HASH_COMPRESSED, FrameCodec.OP_HEARTBEAT, new byte[0]);
+    var sessions = new SessionManager();
+    var codec = new FrameCodec(FrameCodec.Mode.FRAMED, 4096);
+    var handler = new CountingHandler(Stage.WORLD_STATUS);
+    var quota = new ConnectionQuota(10, 10);
+    try (var service =
+        new TcpService(
+            "127.0.0.1",
+            0,
+            Stage.WORLD_STATUS,
+            handler,
+            null,
+            null,
+            null,
+            quota,
+            250L,
+            () ->
+                new ConnectionHandler(
+                    sessions, codec, null, Stage.WORLD_STATUS, handler, System::nanoTime, 500L))) {
+      service.start();
+      boolean closedByServer = false;
+      try (var sock = connect(service.port())) {
+        await(() -> sessions.size() == 1 && quota.activeGlobal() == 1, "WORLD_STATUS max-lifetime socket connected");
+        sock.setSoTimeout(50);
+        OutputStream out = sock.getOutputStream();
+        InputStream in = sock.getInputStream();
+        for (int i = 0; i < 20; i++) {
+          Thread.sleep(80);
+          try {
+            out.write(hb);
+            out.flush();
+          } catch (java.io.IOException closed) {
+            closedByServer = true;
+            break;
+          }
+          try {
+            if (in.read() == -1) {
+              closedByServer = true;
+              break;
+            }
+          } catch (java.net.SocketTimeoutException ignored) {
+            // Still open; continue sending heartbeats until max lifetime expires.
+          } catch (java.io.IOException closed) {
+            closedByServer = true;
+            break;
+          }
+        }
+        if (!closedByServer) {
+          sock.setSoTimeout(1000);
+          try {
+            closedByServer = in.read() == -1;
+          } catch (java.io.IOException closed) {
+            closedByServer = true;
+          }
+        }
+      }
+      require(closedByServer, "WORLD_STATUS heartbeat socket was not closed on max lifetime");
+      await(() -> sessions.size() == 0 && quota.activeGlobal() == 0, "WORLD_STATUS max-lifetime resources released");
+      System.out.println("LOOPBACK world_status_max_lifetime_closed=true sessions=0 quota=0");
+    }
   }
 
   private static Socket connect(int port) throws Exception {

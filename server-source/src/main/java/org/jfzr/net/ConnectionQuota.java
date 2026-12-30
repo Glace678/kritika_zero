@@ -10,32 +10,76 @@ import java.net.SocketAddress;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
+import org.jfzr.session.Stage;
 
 final class ConnectionQuota {
   static final String PROP_MAX_GLOBAL = "jfzr.net.maxConnections";
   static final String PROP_MAX_PER_IP = "jfzr.net.maxConnectionsPerIp";
+  static final String PROP_WORLD_STATUS_MAX_GLOBAL = "jfzr.net.worldStatusMaxConnections";
+  static final String PROP_WORLD_STATUS_MAX_PER_IP = "jfzr.net.worldStatusMaxConnectionsPerIp";
   static final int DEFAULT_MAX_GLOBAL = 2048;
   static final int DEFAULT_MAX_PER_IP = 32;
+  static final int DEFAULT_WORLD_STATUS_MAX_GLOBAL = 512;
+  static final int DEFAULT_WORLD_STATUS_MAX_PER_IP = 8;
 
-  private static final ConnectionQuota SHARED = new ConnectionQuota(true, 0, 0);
+  private static final ConnectionQuota SHARED =
+      new ConnectionQuota(
+          PROP_MAX_GLOBAL, DEFAULT_MAX_GLOBAL, PROP_MAX_PER_IP, DEFAULT_MAX_PER_IP);
+  private static final ConnectionQuota WORLD_STATUS_SHARED =
+      new ConnectionQuota(
+          PROP_WORLD_STATUS_MAX_GLOBAL,
+          DEFAULT_WORLD_STATUS_MAX_GLOBAL,
+          PROP_WORLD_STATUS_MAX_PER_IP,
+          DEFAULT_WORLD_STATUS_MAX_PER_IP);
 
   private final boolean dynamicLimits;
   private final int fixedMaxGlobal;
   private final int fixedMaxPerIp;
+  private final String maxGlobalProp;
+  private final int defaultMaxGlobal;
+  private final String maxPerIpProp;
+  private final int defaultMaxPerIp;
   private final Map<String, Integer> activeByIp = new HashMap<>();
   private int activeGlobal;
 
   ConnectionQuota(int maxGlobal, int maxPerIp) {
-    this(false, maxGlobal, maxPerIp);
+    this(false, maxGlobal, maxPerIp, null, 0, null, 0);
   }
 
-  private ConnectionQuota(boolean dynamicLimits, int fixedMaxGlobal, int fixedMaxPerIp) {
+  private ConnectionQuota(
+      String maxGlobalProp, int defaultMaxGlobal, String maxPerIpProp, int defaultMaxPerIp) {
+    this(true, 0, 0, maxGlobalProp, defaultMaxGlobal, maxPerIpProp, defaultMaxPerIp);
+  }
+
+  private ConnectionQuota(
+      boolean dynamicLimits,
+      int fixedMaxGlobal,
+      int fixedMaxPerIp,
+      String maxGlobalProp,
+      int defaultMaxGlobal,
+      String maxPerIpProp,
+      int defaultMaxPerIp) {
     this.dynamicLimits = dynamicLimits;
     this.fixedMaxGlobal = fixedMaxGlobal;
     this.fixedMaxPerIp = fixedMaxPerIp;
+    this.maxGlobalProp = maxGlobalProp;
+    this.defaultMaxGlobal = defaultMaxGlobal;
+    this.maxPerIpProp = maxPerIpProp;
+    this.defaultMaxPerIp = defaultMaxPerIp;
   }
 
   static ConnectionQuota shared() {
+    return SHARED;
+  }
+
+  static ConnectionQuota worldStatus() {
+    return WORLD_STATUS_SHARED;
+  }
+
+  static ConnectionQuota defaultFor(Stage stage) {
+    if (stage == Stage.WORLD_STATUS) {
+      return WORLD_STATUS_SHARED;
+    }
     return SHARED;
   }
 
@@ -86,14 +130,30 @@ final class ConnectionQuota {
     if (!dynamicLimits) {
       return fixedMaxGlobal;
     }
-    return Integer.getInteger(PROP_MAX_GLOBAL, DEFAULT_MAX_GLOBAL);
+    return readPositiveInt(maxGlobalProp, defaultMaxGlobal);
   }
 
   private int currentMaxPerIp() {
     if (!dynamicLimits) {
       return fixedMaxPerIp;
     }
-    return Integer.getInteger(PROP_MAX_PER_IP, DEFAULT_MAX_PER_IP);
+    return readPositiveInt(maxPerIpProp, defaultMaxPerIp);
+  }
+
+  private static int readPositiveInt(String property, int fallback) {
+    String raw = System.getProperty(property);
+    if (raw == null || raw.isBlank()) {
+      return fallback;
+    }
+    try {
+      int parsed = Integer.parseInt(raw.trim());
+      if (parsed > 0) {
+        return parsed;
+      }
+    } catch (NumberFormatException ignored) {
+      return fallback;
+    }
+    return fallback;
   }
 
   static String extractRemoteIp(SocketAddress remoteAddress) {
