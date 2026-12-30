@@ -60,6 +60,7 @@ public final class P12EconomyService {
   public static final int OP_CASHSHOP_PERIOD_PKG_REWARD = 0x3287;
   public static final int OP_CASHSHOP_CHECK_BUYABLE = 0x0353;
   public static final int OP_CASHSHOP_EXPAND_SOUL = 0x05D2;
+  public static final int OP_CASHSHOP_POINT_REFUND_LIST = 0x1BAD;
   public static final int OP_CASHSHOP_RENEW_INTRUSION = 0x2184;
   public static final int OP_CASHSHOP_CONTRACT_EXTEND = 0x2263;
   public static final int OP_CASHSHOP_CHECK_CONSTRAINT = 0x279C;
@@ -72,6 +73,7 @@ public final class P12EconomyService {
   public static final int OP_CASHSHOP_BOOKMARK_FONT = 0xA99D;
   public static final int OP_CASHSHOP_PLANT_SLOT = 0xC6C4;
   public static final int OP_CASHSHOP_MULTI_PET = 0xC6D4;
+  public static final int OP_CASHSHOP_POINT_LIST = 0xC9FE;
   public static final int OP_CASHSHOP_BUY_CUSTOM = 0xE0E9;
   public static final int OP_CASHSHOP_ADD_PLAYER_SLOT = 0xE2C7;
   public static final int OP_CASHSHOP_BUY_BATTLE_PASS = 0xE58D;
@@ -89,6 +91,9 @@ public final class P12EconomyService {
   public static final int LUCKY_LANTERN_RANK_ENTRY_TYPE16 = OpcodeHash.hash16("Apple::LuckyLanternRankInfo");
   public static final int CASHSHOP_CONSTRAINT_ENTRY_TYPE16 =
       OpcodeHash.hash16("Apple::CashShopPurchaseConstraintInfo");
+  public static final int CHARGED_INFO_ENTRY_TYPE16 = OpcodeHash.hash16("Apple::CashShopChargedInfo");
+  public static final int POINT_REFUND_ENTRY_TYPE16 = OpcodeHash.hash16("Apple::CashShopPointRefundInfo");
+  public static final int POINT_LIST_ENTRY_TYPE16 = OpcodeHash.hash16("Apple::CashShopPointInfo");
 
   private static final String LUCKY_LEDGER_SINK = "sink:lucky";
   private static final AtomicLong LUCKY_LEDGER_SEQ = new AtomicLong();
@@ -118,6 +123,9 @@ public final class P12EconomyService {
       int winningOption, String winPlayerName, double rewardRate) {}
 
   public record LuckyRankEntry(int rank, int characterId, String characterName, int drawCount, long bestNumber) {}
+
+  public record RebateClaimResult(
+      boolean claimed, int resultCode, int claimedCount, long claimedPoints, long cashPointAfter) {}
 
   private P12EconomyService() {}
 
@@ -169,6 +177,15 @@ public final class P12EconomyService {
 
   public static int loadCashShopQuotaUsed(P12WaveStateDao stateDao, int characterId, String quotaKey) {
     return P12EntitlementTransactions.loadQuotaState(stateDao, characterId, quotaKey).usedCount();
+  }
+
+  public static RebateClaimResult claimCashShopPointRebates(P12WaveStateDao stateDao, int characterId) {
+    return P12EntitlementTransactions.claimPendingRebatesAtomic(stateDao, characterId, 0L);
+  }
+
+  public static RebateClaimResult claimCashShopPointRebates(
+      P12WaveStateDao stateDao, int characterId, long ledgerId) {
+    return P12EntitlementTransactions.claimPendingRebatesAtomic(stateDao, characterId, ledgerId);
   }
 
   public static boolean verifyUidConservation(

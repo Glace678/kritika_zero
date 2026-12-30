@@ -33,6 +33,7 @@ import org.jfzr.protocol.RoleProtocolDefaults;
 import org.jfzr.session.Session;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import static org.jfzr.feature.P12EconomyService.CHARGED_INFO_ENTRY_TYPE16;
 import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_ADD_PLAYER_SLOT;
 import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_BANK_EXPAND;
 import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_BOOKMARK_FONT;
@@ -50,10 +51,14 @@ import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_MULTI_PET;
 import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_PERIOD_PKG;
 import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_PERIOD_PKG_REWARD;
 import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_PLANT_SLOT;
+import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_POINT_LIST;
+import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_POINT_REFUND_LIST;
 import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_RENEW_INTRUSION;
 import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_USE_COUPON;
 import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_VIP_BOOST;
 import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_VIP_STEP_UP;
+import static org.jfzr.feature.P12EconomyService.POINT_LIST_ENTRY_TYPE16;
+import static org.jfzr.feature.P12EconomyService.POINT_REFUND_ENTRY_TYPE16;
 
 final class P12CashShop {
   private static final Logger log = LoggerFactory.getLogger(P12CashShop.class);
@@ -153,6 +158,14 @@ final class P12CashShop {
     }
     if (opcode == OP_CASHSHOP_HOT_LIST || opcode == OP_CASHSHOP_MAIN_HOT_LIST) {
       overrides.put("OnPageProductCount", 0);
+      return;
+    }
+    if (opcode == OP_CASHSHOP_POINT_REFUND_LIST) {
+      handlePointRefundList(stateDao, characterId, packet, overrides);
+      return;
+    }
+    if (opcode == OP_CASHSHOP_POINT_LIST) {
+      handlePointList(stateDao, characterId, packet, overrides);
       return;
     }
     if (opcode == OP_CASHSHOP_CHECK_BUYABLE) {
@@ -724,5 +737,115 @@ final class P12CashShop {
     overrides.put("Result", 0);
     overrides.put("BlockExpiration", blockExpiration);
     return true;
+  }
+
+  private static void handlePointRefundList(
+      P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides) {
+    int resultCode = 0;
+    if (packet != null && packet.bodyLength() >= 4) {
+      PacketReader reader = new PacketReader(packet.body());
+      long action = reader.u32();
+      if (action == 1L) {
+        long targetLedgerId = 0L;
+        if (reader.remaining() >= 8) {
+          targetLedgerId = reader.u64();
+        } else if (reader.remaining() >= 4) {
+          targetLedgerId = reader.u32();
+        }
+        P12EconomyService.RebateClaimResult claim =
+            P12EntitlementTransactions.claimPendingRebatesAtomic(stateDao, characterId, targetLedgerId);
+        resultCode = claim.resultCode();
+      }
+    }
+    P12EntitlementTransactions.PointRefundSnapshot snapshot =
+        P12EntitlementTransactions.loadPointRefundSnapshot(stateDao, characterId);
+    overrides.put("Result", resultCode);
+    overrides.put("ChargedInfos", encodeChargedInfosPayload(snapshot.chargedInfos()));
+    overrides.put("PointRefunds", encodePointRefundsPayload(snapshot.pointRefunds()));
+  }
+
+  private static void handlePointList(
+      P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides) {
+    int offset = 0;
+    int limit = P12EntitlementTransactions.MAX_POINT_LIST_ROWS;
+    if (packet != null && packet.bodyLength() >= 8) {
+      PacketReader reader = new PacketReader(packet.body());
+      offset = (int) Math.min(Integer.MAX_VALUE, reader.u32());
+      limit = (int) Math.min(P12EntitlementTransactions.MAX_POINT_LIST_ROWS, Math.max(1L, reader.u32()));
+    } else if (packet != null && packet.bodyLength() >= 4) {
+      PacketReader reader = new PacketReader(packet.body());
+      limit = (int) Math.min(P12EntitlementTransactions.MAX_POINT_LIST_ROWS, Math.max(1L, reader.u32()));
+    }
+    List<P12EntitlementTransactions.PointListRow> rows =
+        P12EntitlementTransactions.loadPointListEntries(stateDao, characterId, offset, limit);
+    overrides.put("Result", 0);
+    overrides.put("PointList", encodePointListPayload(rows));
+  }
+
+  private static ContainerPayload encodeChargedInfosPayload(
+      List<P12EntitlementTransactions.ChargedInfoRow> rows) {
+    if (rows.isEmpty()) {
+      return ContainerPayload.arrayOf(List.of(), 0);
+    }
+    List<byte[]> items = new ArrayList<>(rows.size());
+    for (P12EntitlementTransactions.ChargedInfoRow row : rows) {
+      byte[] encoded =
+          new PacketWriter()
+              .u64(row.accountId())
+              .u64(row.totalSpentPoints())
+              .u64(row.totalRebatePoints())
+              .u64(row.pendingRebatePoints())
+              .u64(row.claimedRebatePoints())
+              .u32(row.purchaseCount())
+              .u64(row.latestTimestamp())
+              .toByteArray();
+      items.add(encoded);
+    }
+    return ContainerPayload.arrayOf(items, CHARGED_INFO_ENTRY_TYPE16);
+  }
+
+  private static ContainerPayload encodePointRefundsPayload(
+      List<P12EntitlementTransactions.PointRefundRow> rows) {
+    if (rows.isEmpty()) {
+      return ContainerPayload.arrayOf(List.of(), 0);
+    }
+    List<byte[]> items = new ArrayList<>(rows.size());
+    for (P12EntitlementTransactions.PointRefundRow row : rows) {
+      byte[] encoded =
+          new PacketWriter()
+              .u64(row.ledgerId())
+              .u64(row.purchaseLogId())
+              .u32(row.oidProduct())
+              .u32(row.spentPoints())
+              .u32(row.rebatePoints())
+              .u8(row.statusCode())
+              .u64(row.createdAt())
+              .u64(row.claimedAt())
+              .toByteArray();
+      items.add(encoded);
+    }
+    return ContainerPayload.arrayOf(items, POINT_REFUND_ENTRY_TYPE16);
+  }
+
+  private static ContainerPayload encodePointListPayload(
+      List<P12EntitlementTransactions.PointListRow> rows) {
+    if (rows.isEmpty()) {
+      return ContainerPayload.arrayOf(List.of(), 0);
+    }
+    List<byte[]> items = new ArrayList<>(rows.size());
+    for (P12EntitlementTransactions.PointListRow row : rows) {
+      byte[] encoded =
+          new PacketWriter()
+              .u64(row.entryId())
+              .u32(row.oidProduct())
+              .u32(row.spentPoints())
+              .u32(row.rebatePoints())
+              .u8(row.statusCode())
+              .u64(row.timestamp())
+              .u64(row.balanceAfter())
+              .toByteArray();
+      items.add(encoded);
+    }
+    return ContainerPayload.arrayOf(items, POINT_LIST_ENTRY_TYPE16);
   }
 }

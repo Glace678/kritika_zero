@@ -168,6 +168,18 @@ final class CashShopStore {
       insertLog.setInt(5, cashAfter);
       insertLog.executeUpdate();
     }
+    long purchaseLogId = P12EntitlementTransactions.lastInsertRowId(connection);
+    if (purchaseLogId > 0L && cashCost > 0) {
+      long oidProduct = P12EntitlementTransactions.resolveOidProduct(connection, id);
+      P12EntitlementTransactions.recordPointRebateInTx(
+          connection,
+          purchaseLogId,
+          account,
+          (int) character,
+          oidProduct,
+          cashCost,
+          System.currentTimeMillis());
+    }
   }
 
   static FeatureService.Result performSoloPurchase(
@@ -202,6 +214,7 @@ final class CashShopStore {
     if (!owner.db.solo().enabled()) {
       throw new IllegalStateException("Solo purchase requires the solo profile");
     }
+    P12EntitlementTransactions.ensurePointLedgerSchema(owner.db);
     try (var connection = owner.db.open()) {
       return SqliteTx.withTransaction(
           connection,
@@ -220,18 +233,41 @@ final class CashShopStore {
       int logPurchaseIndex,
       int inputLogPurchaseIndex,
       String inputLogPurchaseKey) {
-    try (Connection connection = owner.db.open();
-        PreparedStatement insertCashPurchaseLog =
-            connection.prepareStatement(
-                "INSERT INTO cash_purchase_log(account_id, character_id, product_id, price_point,"
-                    + " cash_point_after, result) VALUES(?,?,?,?,?,?)"); ) {
-      insertCashPurchaseLog.setLong(1, logPurchaseId);
-      insertCashPurchaseLog.setLong(2, inputLogPurchaseId);
-      insertCashPurchaseLog.setString(3, logPurchaseKey);
-      insertCashPurchaseLog.setInt(4, logPurchaseIndex);
-      insertCashPurchaseLog.setInt(5, inputLogPurchaseIndex);
-      insertCashPurchaseLog.setString(6, inputLogPurchaseKey);
-      insertCashPurchaseLog.executeUpdate();
+    boolean recordRebate = "OK".equals(inputLogPurchaseKey) && logPurchaseIndex > 0;
+    if (recordRebate) {
+      P12EntitlementTransactions.ensurePointLedgerSchema(owner.db);
+    }
+    try (Connection connection = owner.db.open()) {
+      SqliteTx.withTransaction(
+          connection,
+          txConn -> {
+            try (PreparedStatement insertCashPurchaseLog =
+                txConn.prepareStatement(
+                    "INSERT INTO cash_purchase_log(account_id, character_id, product_id, price_point,"
+                        + " cash_point_after, result) VALUES(?,?,?,?,?,?)")) {
+              insertCashPurchaseLog.setLong(1, logPurchaseId);
+              insertCashPurchaseLog.setLong(2, inputLogPurchaseId);
+              insertCashPurchaseLog.setString(3, logPurchaseKey);
+              insertCashPurchaseLog.setInt(4, logPurchaseIndex);
+              insertCashPurchaseLog.setInt(5, inputLogPurchaseIndex);
+              insertCashPurchaseLog.setString(6, inputLogPurchaseKey);
+              insertCashPurchaseLog.executeUpdate();
+            }
+            if (recordRebate) {
+              long purchaseLogId = P12EntitlementTransactions.lastInsertRowId(txConn);
+              long oidProduct = P12EntitlementTransactions.resolveOidProduct(txConn, logPurchaseKey);
+              P12EntitlementTransactions.recordPointRebateInTx(
+                  txConn,
+                  purchaseLogId,
+                  logPurchaseId,
+                  (int) inputLogPurchaseId,
+                  oidProduct,
+                  logPurchaseIndex,
+                  System.currentTimeMillis());
+            }
+            return Boolean.TRUE;
+          },
+          Boolean::booleanValue);
     } catch (Exception currentFailure) {
       FeatureDb.log.warn(
           "[feature] \u8d2d\u4e70\u65e5\u5fd7\u5199\u5165\u5931\u8d25: {}",
