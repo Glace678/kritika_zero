@@ -1065,6 +1065,10 @@ public final class P12CombatReportRegression {
     verifyRebirthGateFlightPhysicsAndClockJitter();
     verifyTelemetryBudgetAndEconomyProtocolHooks();
     verifyProjectileHitDropAudit();
+    verifyLethalBreakEmitsToughnessBeforeRemove();
+    verifyTransientBreakThenRecoveryPreservesOrder();
+    verifyCombatFeedbackSyncScheduleIsolatesRuntimeException();
+    verifyStageWaveRepliesResetAndDeterministicOrder();
 
     System.out.println("{\"assertions\":" + checks + "}");
   }
@@ -1408,5 +1412,350 @@ public final class P12CombatReportRegression {
       Files.deleteIfExists(dbPath);
       Files.deleteIfExists(dir);
     }
+  }
+
+  private static void configureFixtureToughnessTarget(
+      ToughnessEngine engine, int serial, double maxGauge, Map<String, String> fields, long now)
+      throws Exception {
+    Field policyField = ToughnessEngine.class.getDeclaredField("policy");
+    policyField.setAccessible(true);
+    policyField.set(
+        engine,
+        new ToughnessEngine.Policy(true, 1.25, 0.25, 0.35, 0.5, 5_000_000_000L, 0L));
+    Method addMethod =
+        ToughnessEngine.class.getDeclaredMethod(
+            "add", int.class, double.class, boolean.class, Map.class, long.class);
+    addMethod.setAccessible(true);
+    addMethod.invoke(engine, serial, maxGauge, false, fields, now);
+  }
+
+  private static void setFixtureMonsterHp(StageCombatState room, int serial, double hp)
+      throws Exception {
+    synchronized (room) {
+      Field monsterHealthField = StageCombatState.class.getDeclaredField("monsterHealth");
+      monsterHealthField.setAccessible(true);
+      Object monsterHealth = monsterHealthField.get(room);
+      Method setMax =
+          monsterHealth.getClass().getDeclaredMethod("setMaximum", int.class, double.class);
+      setMax.setAccessible(true);
+      setMax.invoke(monsterHealth, serial, hp);
+      Method setRem =
+          monsterHealth.getClass().getDeclaredMethod("setRemaining", int.class, double.class);
+      setRem.setAccessible(true);
+      setRem.invoke(monsterHealth, serial, hp);
+    }
+  }
+
+  private static boolean invokeFinishProjectileContact(
+      StageCombatState room,
+      Session session,
+      java.util.function.BiConsumer<Integer, byte[]> sendPacket,
+      int targetSerial,
+      int attackerSerial,
+      boolean fromPlayer,
+      int npcSerial,
+      SkillCast.Contact skill,
+      boolean back,
+      long now,
+      double damage)
+      throws Exception {
+    Class<?> contactClass = Class.forName("org.jfzr.protocol.StageProjectileContact");
+    Method finish =
+        contactClass.getDeclaredMethod(
+            "finishProjectileContact",
+            StageCombatState.class,
+            Session.class,
+            java.util.function.BiConsumer.class,
+            int.class,
+            int.class,
+            boolean.class,
+            int.class,
+            SkillCast.Contact.class,
+            boolean.class,
+            long.class,
+            double.class);
+    finish.setAccessible(true);
+    synchronized (room) {
+      return (boolean)
+          finish.invoke(
+              null,
+              room,
+              session,
+              sendPacket,
+              targetSerial,
+              attackerSerial,
+              fromPlayer,
+              npcSerial,
+              skill,
+              back,
+              now,
+              damage);
+    }
+  }
+
+  private static Object findStatusEntry(Map<String, Object> decoded, String keyName) {
+    long targetKey = Integer.toUnsignedLong(org.jfzr.protocol.ItemHash.of(keyName));
+    @SuppressWarnings("unchecked")
+    List<Map<String, Object>> bundle = (List<Map<String, Object>>) decoded.get("StatusBundle");
+    for (Map<String, Object> entry : bundle) {
+      if (Long.valueOf(targetKey).equals(entry.get("Key"))) {
+        return entry.get("Value");
+      }
+    }
+    return null;
+  }
+
+  private static void verifyLethalBreakEmitsToughnessBeforeRemove() throws Exception {
+    StageCombatState room = new StageCombatState();
+    Session session = new Session("p12-lethal-break", null, Stage.GAME);
+    session.playerSerial(100);
+    int npcSerial = 7001;
+    long now = 1_000_000_000L;
+    setFixtureMonsterHp(room, npcSerial, 500.0);
+    configureFixtureToughnessTarget(
+        room.toughness(), npcSerial, 100.0, Map.of("TG_Off_ResetTime", "5", "TG_UnhitableTime", "0"), now);
+    room.toughness().drain(now);
+
+    List<Packet> sent = new ArrayList<>();
+    boolean applied =
+        invokeFinishProjectileContact(
+            room,
+            session,
+            (opcode, body) -> sent.add(new Packet(opcode, body)),
+            npcSerial,
+            100,
+            true,
+            npcSerial,
+            null,
+            false,
+            now + 10_000_000L,
+            500.0);
+    check(applied, "lethal toughness break contact applied");
+    check(sent.size() >= 3, "lethal break emits 0x221A, 0x6AAD, and 0xE776");
+    check(sent.get(0).opcode() == 8730, "first packet is 0x221A gauge before HP/remove");
+    check(sent.get(1).opcode() == 27309, "second packet is 0x6AAD status flags before HP/remove");
+    check(sent.get(2).opcode() == 59254, "third packet is 0xE776 ChangeHpResult");
+
+    var gaugeDecoded = org.jfzr.protocol.NativeStructuredCodec.decode(8730, sent.get(0).body()).values();
+    check(Long.valueOf(npcSerial).equals(gaugeDecoded.get("ActorSerial")), "0x221A actor serial matches");
+    check(
+        Double.valueOf(0.0).equals(findStatusEntry(gaugeDecoded, "CurrentToughnessGauge")),
+        "0x221A current toughness gauge is 0 on lethal break");
+
+    var flagDecoded = org.jfzr.protocol.NativeStructuredCodec.decode(27309, sent.get(1).body()).values();
+    check(Long.valueOf(npcSerial).equals(flagDecoded.get("ActorSerial")), "0x6AAD actor serial matches");
+    check(
+        "true".equals(findStatusEntry(flagDecoded, "AiAttackedBySuperArmorCrash")),
+        "0x6AAD AiAttackedBySuperArmorCrash=true on lethal break");
+    check(
+        "false".equals(findStatusEntry(flagDecoded, "SuperArmor")),
+        "0x6AAD SuperArmor=false on lethal break");
+    check(
+        room.toughness().snapshot(npcSerial, now + 10_000_000L) == null,
+        "toughness target removed after emitting lethal break frames");
+  }
+
+  private static void verifyTransientBreakThenRecoveryPreservesOrder() throws Exception {
+    StageCombatState room = new StageCombatState();
+    Session session = new Session("p12-transient-break", null, Stage.GAME);
+    session.playerSerial(101);
+    int npcSerial = 7002;
+    long now = 2_000_000_000L;
+    setFixtureMonsterHp(room, npcSerial, 10_000.0);
+    configureFixtureToughnessTarget(
+        room.toughness(),
+        npcSerial,
+        100.0,
+        Map.of("TG_Off_ResetTime", "0.01", "TG_UnhitableTime", "0"),
+        now);
+    room.toughness().drain(now);
+
+    List<Packet> timeline = new ArrayList<>();
+    boolean applied =
+        invokeFinishProjectileContact(
+            room,
+            session,
+            (opcode, body) -> timeline.add(new Packet(opcode, body)),
+            npcSerial,
+            101,
+            true,
+            npcSerial,
+            null,
+            false,
+            now + 1_000_000L,
+            500.0);
+    check(applied, "non-lethal break hit applied");
+
+    long afterRecovery = now + 30_000_000L;
+    for (var snap : room.toughness().drain(afterRecovery)) {
+      timeline.addAll(org.jfzr.combat.CombatFeedbackSync.frames(snap));
+    }
+
+    List<String> crashSequence = new ArrayList<>();
+    for (Packet pkt : timeline) {
+      if (pkt.opcode() == 27309) {
+        var decoded = org.jfzr.protocol.NativeStructuredCodec.decode(27309, pkt.body()).values();
+        crashSequence.add(String.valueOf(findStatusEntry(decoded, "AiAttackedBySuperArmorCrash")));
+      }
+    }
+    check(crashSequence.size() == 2, "transient break + recovery emits two 0x6AAD frames");
+    check("true".equals(crashSequence.get(0)), "break edge frame arrives first (crash=true)");
+    check("false".equals(crashSequence.get(1)), "recovery frame arrives second (crash=false)");
+
+    int ordinarySerial = 7003;
+    setFixtureMonsterHp(room, ordinarySerial, 10_000.0);
+    configureFixtureToughnessTarget(
+        room.toughness(),
+        ordinarySerial,
+        10_000.0,
+        Map.of("TG_Off_ResetTime", "5", "TG_UnhitableTime", "0"),
+        now);
+    room.toughness().drain(now);
+    List<Packet> ordinarySent = new ArrayList<>();
+    invokeFinishProjectileContact(
+        room,
+        session,
+        (opcode, body) -> ordinarySent.add(new Packet(opcode, body)),
+        ordinarySerial,
+        101,
+        true,
+        ordinarySerial,
+        null,
+        false,
+        now + 40_000_000L,
+        10.0);
+    boolean ordinaryEmittedToughness =
+        ordinarySent.stream().anyMatch(p -> p.opcode() == 8730 || p.opcode() == 27309);
+    check(
+        !ordinaryEmittedToughness,
+        "ordinary non-break surviving hit remains throttled for outer flush");
+  }
+
+  private static void verifyCombatFeedbackSyncScheduleIsolatesRuntimeException() throws Exception {
+    Method scheduleMethod =
+        org.jfzr.combat.CombatFeedbackSync.class.getDeclaredMethod(
+            "schedule",
+            io.netty.util.concurrent.EventExecutor.class,
+            java.util.function.BooleanSupplier.class,
+            Runnable.class,
+            Runnable.class,
+            int.class);
+    scheduleMethod.setAccessible(true);
+
+    EmbeddedChannel channel = new EmbeddedChannel();
+    try {
+      channel.freezeTime();
+      var active = new java.util.concurrent.atomic.AtomicBoolean(true);
+      var attempts = new java.util.concurrent.atomic.AtomicInteger();
+      var successes = new java.util.concurrent.atomic.AtomicInteger();
+      var stopped = new java.util.concurrent.atomic.AtomicBoolean();
+
+      Runnable flakyPublish =
+          () -> {
+            int n = attempts.incrementAndGet();
+            if (n <= 2) {
+              throw new IllegalStateException("synthetic transient flush error #" + n);
+            }
+            successes.incrementAndGet();
+            if (n >= 4) {
+              active.set(false);
+            }
+          };
+
+      scheduleMethod.invoke(
+          null,
+          channel.eventLoop(),
+          (java.util.function.BooleanSupplier) active::get,
+          flakyPublish,
+          (Runnable) () -> stopped.set(true),
+          50);
+
+      channel.runPendingTasks();
+      channel.runScheduledPendingTasks();
+      check(attempts.get() == 1 && !stopped.get(), "first RuntimeException does not stop schedule");
+
+      channel.advanceTimeBy(50, java.util.concurrent.TimeUnit.MILLISECONDS);
+      channel.runScheduledPendingTasks();
+      check(attempts.get() == 2 && !stopped.get(), "second RuntimeException does not stop schedule");
+
+      channel.advanceTimeBy(50, java.util.concurrent.TimeUnit.MILLISECONDS);
+      channel.runScheduledPendingTasks();
+      check(
+          attempts.get() == 3 && successes.get() == 1 && !stopped.get(),
+          "third tick succeeds after transient failures");
+
+      channel.advanceTimeBy(50, java.util.concurrent.TimeUnit.MILLISECONDS);
+      channel.runScheduledPendingTasks();
+      check(attempts.get() == 4 && successes.get() == 2, "fourth tick runs and deactivates");
+
+      channel.advanceTimeBy(50, java.util.concurrent.TimeUnit.MILLISECONDS);
+      channel.runScheduledPendingTasks();
+      check(stopped.get(), "schedule stops cleanly once active returns false");
+
+      // Persistent failures cancel at MAX_CONSECUTIVE_FAILURES (5)
+      var persistentAttempts = new java.util.concurrent.atomic.AtomicInteger();
+      var persistentStopped = new java.util.concurrent.atomic.AtomicBoolean();
+      scheduleMethod.invoke(
+          null,
+          channel.eventLoop(),
+          (java.util.function.BooleanSupplier) () -> true,
+          (Runnable)
+              () -> {
+                persistentAttempts.incrementAndGet();
+                throw new IllegalStateException("persistent failure");
+              },
+          (Runnable) () -> persistentStopped.set(true),
+          50);
+
+      channel.runPendingTasks();
+      channel.runScheduledPendingTasks();
+      for (int i = 0; i < 6; i++) {
+        channel.advanceTimeBy(50, java.util.concurrent.TimeUnit.MILLISECONDS);
+        channel.runScheduledPendingTasks();
+      }
+      check(
+          persistentAttempts.get() == 5 && persistentStopped.get(),
+          "schedule cancels after 5 consecutive RuntimeExceptions");
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  private static void verifyStageWaveRepliesResetAndDeterministicOrder() throws Exception {
+    StageCombatState room = new StageCombatState();
+    room.setWavePlayer(4242);
+    check(room.wavePlayerSerial() == 4242, "wave player serial recorded");
+
+    Field repliesField = StageCombatState.class.getDeclaredField("detachedWaveReplies");
+    repliesField.setAccessible(true);
+    Object replies = repliesField.get(room);
+    Field bodiesField = replies.getClass().getDeclaredField("bodies");
+    bodiesField.setAccessible(true);
+    @SuppressWarnings("unchecked")
+    Map<Integer, byte[]> bodies = (Map<Integer, byte[]>) bodiesField.get(replies);
+    Field ackField = replies.getClass().getDeclaredField("ack");
+    ackField.setAccessible(true);
+
+    int[] insertionOrder = {3003, 1001, 2002, 4004, 1500, 999};
+    for (int serial : insertionOrder) {
+      bodies.put(serial, new byte[] {(byte) (serial & 0xFF)});
+    }
+    ackField.set(replies, new byte[] {1, 2, 3});
+
+    Map<Integer, byte[]> taken = room.takeWaveBodies();
+    List<Integer> actualKeys = new ArrayList<>(taken.keySet());
+    List<Integer> expectedKeys = new ArrayList<>();
+    for (int serial : insertionOrder) {
+      expectedKeys.add(serial);
+    }
+    check(expectedKeys.equals(actualKeys), "takeWaveBodies preserves deterministic insertion order");
+    check(room.takeWaveBodies().isEmpty(), "takeWaveBodies clears bodies after take");
+
+    bodies.put(5005, new byte[] {9});
+    ackField.set(replies, new byte[] {4, 5});
+    room.resetSectorClear();
+    check(room.wavePlayerSerial() == 0, "resetSectorClear clears detachedWaveReplies.owner to 0");
+    check(room.takeWaveBodies().isEmpty(), "resetSectorClear clears detachedWaveReplies.bodies");
+    check(room.takeF8ec() == null, "resetSectorClear clears detachedWaveReplies.ack");
   }
 }
