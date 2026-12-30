@@ -58,6 +58,7 @@ public final class DisconnectCleanupLifecycleRegression {
       testLateDisconnectDoesNotAffectNewSession(ctx, handler, dao);
       testConcurrentDisconnectVsTakeoverRace(ctx, handler, dao);
       testMiniGameThreePlayerDisconnectBroadcasts(dao);
+      testThreePlayerMiniGameHostDisconnectHandover(ctx, handler, dao);
       System.out.println("PASS DisconnectCleanupLifecycleRegression checks=" + checks);
     } finally {
       if (ctx != null) {
@@ -265,6 +266,55 @@ public final class DisconnectCleanupLifecycleRegression {
       ctx.sessions().remove(s2);
       ch1.finishAndReleaseAll();
       ch2.finishAndReleaseAll();
+    }
+  }
+
+  private static void testThreePlayerMiniGameHostDisconnectHandover(
+      GameContext ctx, GameHandler handler, P12WaveStateDao dao) throws Exception {
+    String account = "acct_mg_3p_host_dc";
+    var ch = new EmbeddedChannel();
+    Session hostSession = registerGameSession(ctx, "mg3p", ch);
+    try {
+      handler.onPacket(hostSession, issueSwitchPacket(ctx, account));
+      int hostId = 1501;
+      int memberB = 1502;
+      int memberC = 1503;
+      hostSession.characterId(hostId);
+
+      long matchId = PartyMiniGameService.autoMatch(dao, hostId, "MGHost", 41);
+      PartyMiniGameService.autoMatch(dao, memberB, "MGB", 41);
+      PartyMiniGameService.autoMatch(dao, memberC, "MGC", 41);
+      PartyMiniGameService.setReady(dao, matchId, hostId, true);
+      PartyMiniGameService.setReady(dao, matchId, memberB, true);
+      PartyMiniGameService.setReady(dao, matchId, memberC, true);
+      long startAt = 50_000L;
+      check(PartyMiniGameService.startMatch(dao, matchId, hostId, startAt), "3p minigame started");
+
+      handler.onDisconnect(hostSession);
+      check("PLAYING".equals(queryStr(dao, "SELECT state FROM minigame_match WHERE match_id=" + matchId)),
+          "3p minigame stays PLAYING after host disconnect");
+      check(queryInt(dao, "SELECT host_id FROM minigame_match WHERE match_id=" + matchId) == memberB,
+          "3p minigame host_id transferred to memberB on disconnect");
+      check(queryInt(dao, "SELECT active_actor_id FROM minigame_match WHERE match_id=" + matchId) == memberB,
+          "3p minigame active_actor_id transferred to memberB on disconnect");
+
+      PartyMiniGameService.performAction(dao, matchId, memberB, 1, startAt + 1_000L);
+      PartyMiniGameService.performAction(dao, matchId, memberC, 6, startAt + 2_000L);
+      PartyMiniGameService.performAction(dao, matchId, memberB, 1, startAt + 3_000L);
+      PartyMiniGameService.performAction(dao, matchId, memberC, 6, startAt + 4_000L);
+      PartyMiniGameService.performAction(dao, matchId, memberB, 1, startAt + 5_000L);
+      PartyMiniGameService.performAction(dao, matchId, memberC, 6, startAt + 6_000L);
+      PartyMiniGameService.performAction(dao, matchId, memberB, 1, startAt + 7_000L);
+      PartyMiniGameService.performAction(dao, matchId, memberC, 6, startAt + 8_000L);
+      check(PartyMiniGameService.goalEventStage(dao, matchId, memberC, startAt + 9_000L) > 0L,
+          "memberC goal recorded after host handover");
+      var settled = PartyMiniGameService.endEventStage(dao, matchId, memberB, startAt + 10_000L);
+      check(settled.newlySettled(), "new host memberB settles 3p match early");
+      check("ENDED".equals(queryStr(dao, "SELECT state FROM minigame_match WHERE match_id=" + matchId)),
+          "3p minigame ENDED after new host settlement");
+    } finally {
+      ctx.sessions().remove(hostSession);
+      ch.finishAndReleaseAll();
     }
   }
 
