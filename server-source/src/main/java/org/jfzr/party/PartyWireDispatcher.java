@@ -91,8 +91,10 @@ final class PartyWireDispatcher {
 
   private static void onPartyList(
       PartyRuntimeService service, Session sender, PacketReader r, BiConsumer<Session, Packet> sink) {
-    int perPage = r.remaining() >= 4 ? Math.max(1, (int) r.u32()) : 10;
-    int pageIdx = r.remaining() >= 4 ? Math.max(0, (int) r.u32()) : 0;
+    int rawPerPage = r.remaining() >= 4 ? (int) r.u32() : 10;
+    int perPage = PartyModels.clampListPerPage(rawPerPage);
+    int rawPageIdx = r.remaining() >= 4 ? (int) r.u32() : 0;
+    int pageIdx = Math.max(0, rawPageIdx);
     if (r.remaining() >= 1) {
       r.u8();
     }

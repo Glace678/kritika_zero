@@ -6,6 +6,7 @@
 package org.jfzr.party;
 
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 import org.jfzr.protocol.OpcodeHash;
@@ -17,6 +18,12 @@ import org.jfzr.protocol.PacketWriter;
 public final class PartyModels {
   public static final int MAX_PARTY_SIZE = 4;
   public static final int MAX_WARP_GATE_ID_LENGTH = 64;
+  public static final int MAX_TITLE_LENGTH = 64;
+  public static final int MAX_REGION_LENGTH = 64;
+  public static final int MAX_PASSWORD_LENGTH = 32;
+  public static final int MAX_WSTRING_CHARS = 512;
+  public static final int MAX_LIST_PER_PAGE = 20;
+  public static final int MAX_LIST_FRAME_BYTES = 60_000;
   public static final long INVITE_TTL_NS = 60_000_000_000L;
   public static final long JOIN_REQUEST_TTL_NS = 60_000_000_000L;
   public static final long ENTER_WAITING_TTL_NS = 60_000_000_000L;
@@ -179,9 +186,41 @@ public final class PartyModels {
     return true;
   }
 
+  public static int clampListPerPage(int perPage) {
+    return Math.max(1, Math.min(MAX_LIST_PER_PAGE, perPage));
+  }
+
+  public static boolean containsForbiddenControlChar(String text) {
+    if (text == null) {
+      return false;
+    }
+    for (int i = 0; i < text.length(); i++) {
+      char c = text.charAt(i);
+      if (c <= 0x1F || c == 0x7F
+          || (c >= '\u202A' && c <= '\u202E')
+          || (c >= '\u2066' && c <= '\u2069')
+          || c == '\u200E' || c == '\u200F') {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  public static boolean isValidPartyText(String text, int maxLength) {
+    return text == null || (text.length() <= maxLength && !containsForbiddenControlChar(text));
+  }
+
+  public static boolean isValidPartyInfo(
+      String title, String region, String password, int difficulty) {
+    return difficulty >= 0
+        && isValidPartyText(title, MAX_TITLE_LENGTH)
+        && isValidPartyText(region, MAX_REGION_LENGTH)
+        && isValidPartyText(password, MAX_PASSWORD_LENGTH);
+  }
+
   public static String readWString(PacketReader r) {
     int count = r.u16();
-    if (count == 0 || r.remaining() < count * 2) {
+    if (count == 0 || count > MAX_WSTRING_CHARS + 1 || r.remaining() < count * 2) {
       throw new IllegalArgumentException("Invalid UTF-16LE wstring length");
     }
     byte[] raw = r.bytes(count * 2);
@@ -193,6 +232,13 @@ public final class PartyModels {
 
   public static void writeWString(PacketWriter w, String text) {
     String safe = text == null ? "" : text;
+    if (safe.length() > MAX_WSTRING_CHARS) {
+      int end = MAX_WSTRING_CHARS;
+      if (Character.isHighSurrogate(safe.charAt(end - 1))) {
+        end--;
+      }
+      safe = safe.substring(0, end);
+    }
     w.u16(safe.length() + 1);
     w.bytes(safe.getBytes(StandardCharsets.UTF_16LE));
     w.u16(0);
@@ -342,16 +388,32 @@ public final class PartyModels {
 
   public static Packet encodePartyInfoListResult(List<PartySnapshot> page, int totalCount,
       int viewerCharId) {
+    List<PartySnapshot> safePage = page == null ? List.of() : page;
+    List<byte[]> encodedItems = new ArrayList<>(safePage.size());
+    int usedBytes = 12;
+    for (int i = 0; i < safePage.size(); i++) {
+      byte[] itemBytes = encodePartyListEntry(i, safePage.get(i), viewerCharId);
+      if (usedBytes + itemBytes.length > MAX_LIST_FRAME_BYTES) {
+        break;
+      }
+      encodedItems.add(itemBytes);
+      usedBytes += itemBytes.length;
+    }
     PacketWriter w = new PacketWriter();
-    w.u16(TAG_PARTY_LIST_FIELD).u16(TAG_ARRAY_TYPE).u32(page.size());
-    for (int i = 0; i < page.size(); i++) {
-      PartySnapshot p = page.get(i);
-      boolean mine = p.members().stream().anyMatch(m -> m.characterId() == viewerCharId);
-      w.u16(OpcodeHash.hash16("item_" + i)).u16(TAG_PARTY_INFO_TYPE);
-      writePartyInfoFields(w, p, mine);
+    w.u16(TAG_PARTY_LIST_FIELD).u16(TAG_ARRAY_TYPE).u32(encodedItems.size());
+    for (byte[] itemBytes : encodedItems) {
+      w.bytes(itemBytes);
     }
     w.u32(totalCount);
     return new Packet(OP_S2C_PARTY_INFO_LIST_RESULT, w.toByteArray());
+  }
+
+  private static byte[] encodePartyListEntry(int index, PartySnapshot p, int viewerCharId) {
+    boolean mine = p.members().stream().anyMatch(m -> m.characterId() == viewerCharId);
+    PacketWriter item = new PacketWriter();
+    item.u16(OpcodeHash.hash16("item_" + index)).u16(TAG_PARTY_INFO_TYPE);
+    writePartyInfoFields(item, p, mine);
+    return item.toByteArray();
   }
 
   public static Packet encodePlayerListForInviteResult(List<MemberSnapshot> candidates) {
