@@ -10,6 +10,7 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -19,8 +20,11 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import org.jfzr.data.Database;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 public final class QuestAuxiliaryDao {
+  private static final Logger log = LoggerFactory.getLogger(QuestAuxiliaryDao.class);
   private static final Set<String> CORE_REWARD_KEYS =
       Set.of(
           "ItemsToGive", "ItemsToRemove", "SelectableItems", "LicensesToGive", "LicensesToRemove",
@@ -59,6 +63,13 @@ public final class QuestAuxiliaryDao {
 
   public static void ensureExtSchema(Connection conn) throws SQLException {
     QuestBuffStore.ensureSchema(conn);
+    try (Statement st = conn.createStatement()) {
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS character_quest_tier_power_grant ("
+              + "character_id INTEGER NOT NULL, quest_id TEXT NOT NULL,"
+              + " value INTEGER NOT NULL, granted_at INTEGER NOT NULL,"
+              + " PRIMARY KEY (character_id, quest_id))");
+    }
   }
 
   public static void grant(
@@ -66,7 +77,7 @@ public final class QuestAuxiliaryDao {
       throws Exception {
     ensureExtSchema(connection);
     grantTitle(connection, grantId, grantKey, inputValue.value("Title"));
-    grantTierAttackPower(connection, grantId, inputValue.number("TierAttackPower", 0L));
+    grantTierAttackPower(connection, grantId, grantKey, inputValue.number("TierAttackPower", 0L));
     AwakeningProgressionDao.grantQuestRewards(connection, grantId, inputValue);
     grantEquipUnlocks(connection, grantId, grantKey, inputValue.child("UnlockBasicEquipSlots").strings());
     QuestBuffStore.grantBuffs(connection, grantId, grantKey, inputValue);
@@ -90,13 +101,28 @@ public final class QuestAuxiliaryDao {
     saveTitleMeta(conn, owner, titleId, def);
   }
 
-  private static void grantTierAttackPower(Connection conn, long owner, long value)
-      throws SQLException {
-    if (value < 0L || value > 2147483647L) {
+  private static void grantTierAttackPower(
+      Connection conn, long owner, String sourceQuest, long value) throws SQLException {
+    if (value < 0L || value > Integer.MAX_VALUE) {
       throw new IllegalArgumentException("Invalid quest TierAttackPower");
     }
     if (value == 0L) {
       return;
+    }
+    if (sourceQuest == null || sourceQuest.isBlank()) {
+      throw new IllegalArgumentException("Missing questId for TierAttackPower");
+    }
+    try (PreparedStatement ledger =
+        conn.prepareStatement(
+            "INSERT OR IGNORE INTO character_quest_tier_power_grant"
+                + "(character_id,quest_id,value,granted_at) VALUES(?,?,?,?)")) {
+      ledger.setLong(1, owner);
+      ledger.setString(2, sourceQuest);
+      ledger.setLong(3, value);
+      ledger.setLong(4, System.currentTimeMillis() / 1000L);
+      if (ledger.executeUpdate() == 0) {
+        return;
+      }
     }
     long current = currentTierAttackPower(conn, owner);
     long total = Math.addExact(current, value);
@@ -174,14 +200,14 @@ public final class QuestAuxiliaryDao {
   private static void saveTitleMeta(
       Connection conn, long owner, String titleId, QuestRulesDao.Value def) throws SQLException {
     List<String> events = def.child("EventOptionList").strings();
-    long expiresAt = parsePeriodExpiry(def.child("PeriodOption"));
-    if (events.isEmpty() && expiresAt <= 0L) {
-      return;
-    }
+    long expiresAt = Math.max(0L, parsePeriodExpiry(def.child("PeriodOption")));
     String sql =
         "INSERT INTO character_quest_title_meta(character_id,title_id,event_options,expires_at) "
             + "VALUES(?,?,?,?) ON CONFLICT(character_id,title_id) DO UPDATE SET "
-            + "event_options=excluded.event_options,expires_at=excluded.expires_at";
+            + "event_options=CASE WHEN excluded.event_options='' "
+            + "THEN character_quest_title_meta.event_options ELSE excluded.event_options END,"
+            + "expires_at=CASE WHEN character_quest_title_meta.expires_at<=0 OR excluded.expires_at<=0 "
+            + "THEN 0 ELSE MAX(character_quest_title_meta.expires_at,excluded.expires_at) END";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, owner);
       ps.setString(2, titleId);
@@ -269,35 +295,67 @@ public final class QuestAuxiliaryDao {
       query.setString(2, sourceQuest);
       query.setString(3, sourceQuest);
       try (ResultSet rows = query.executeQuery()) {
-        return readTitles(db, rows);
+        return readTitles(db, characterId, rows);
       }
     } catch (Exception failure) {
       throw new IllegalStateException("Read character quest titles failed", failure);
     }
   }
 
-  private static List<Title> readTitles(Connection db, ResultSet rows) throws Exception {
+  private static List<Title> readTitles(Connection db, long characterId, ResultSet rows)
+      throws SQLException {
     List<Title> titles = new ArrayList<>();
     // This cursor holds one SQLite read snapshot. Never reuse group membership on later requests.
     Map<String, String> groupBySubgroup = new HashMap<>();
     while (rows.next()) {
-      String id = rows.getString(2);
+      Title title = readTitle(db, characterId, rows.getLong(1), rows.getString(2), groupBySubgroup);
+      if (title != null) {
+        titles.add(title);
+      }
+    }
+    return List.copyOf(titles);
+  }
+
+  private static Title readTitle(
+      Connection db, long characterId, long oid, String id, Map<String, String> groupBySubgroup)
+      throws SQLException {
+    Map<String, Float> status = readTitleStatus(db, characterId, id);
+    if (status == null) {
+      return null;
+    }
+    String subgroup = matchingTitleGroup(db, TITLE_SUBGROUP, id);
+    if (subgroup.isBlank()) {
+      log.warn("[quest-aux] skipping title without subgroup: characterId={} titleId={}", characterId, id);
+      return null;
+    }
+    String group = groupBySubgroup.get(subgroup);
+    if (group == null) {
+      group = matchingTitleGroup(db, TITLE_GROUP, subgroup);
+      groupBySubgroup.put(subgroup, group);
+    }
+    if (group.isBlank()) {
+      log.warn("[quest-aux] skipping title without group: characterId={} titleId={} subgroup={}",
+          characterId, id, subgroup);
+      return null;
+    }
+    return new Title(oid, id, group, subgroup, status);
+  }
+
+  private static Map<String, Float> readTitleStatus(Connection db, long characterId, String id)
+      throws SQLException {
+    try {
       Map<String, Float> status = new TreeMap<>();
       for (var field : definition(db, id).child("Status").pairs().entrySet()) {
         status.put(field.getKey(), Float.parseFloat(field.getValue()));
       }
-      String subgroup = matchingTitleGroup(db, TITLE_SUBGROUP, id);
-      String group = groupBySubgroup.get(subgroup);
-      if (group == null) {
-        group = matchingTitleGroup(db, TITLE_GROUP, subgroup);
-        groupBySubgroup.put(subgroup, group);
-      }
-      if (group.isBlank() || subgroup.isBlank()) {
-        throw new IllegalStateException("Missing title group membership: " + id);
-      }
-      titles.add(new Title(rows.getLong(1), id, group, subgroup, Map.copyOf(status)));
+      return Map.copyOf(status);
+    } catch (SQLException failure) {
+      throw failure;
+    } catch (Exception failure) {
+      log.warn("[quest-aux] skipping title with invalid definition: characterId={} titleId={} reason={}",
+          characterId, id, failure.toString());
+      return null;
     }
-    return List.copyOf(titles);
   }
 
   private static String matchingTitleGroup(Connection db, String sql, String member) throws SQLException {
