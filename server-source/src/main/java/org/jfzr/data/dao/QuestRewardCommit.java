@@ -95,7 +95,12 @@ final class QuestRewardCommit {
     QuestRulesDao.Value currentValue = currentRule.reward(currentText);
     var lookup = currentValue.child("SelectableItems").pairs();
     inputMutateKey = inputMutateKey == null ? "" : inputMutateKey;
-    if (isInvalidSelection(currentConnection, currentRole, lookup, inputMutateKey)) {
+    QuestRuntimeDao.Role effectiveRole =
+        inputEnabled
+            ? currentRole
+            : QuestEligibilityRules.roleForTargetClass(
+                currentConnection, currentRole, currentValue.value("ChangeClass"));
+    if (isInvalidSelection(currentConnection, effectiveRole, lookup, inputMutateKey)) {
       currentStatement.execute("ROLLBACK");
       return QuestRuntimeDao.Outcome.fail("INVALID_SELECTION");
     }

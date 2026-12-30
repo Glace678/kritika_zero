@@ -10,7 +10,6 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -26,7 +25,7 @@ public final class QuestAuxiliaryDao {
       Set.of(
           "ItemsToGive", "ItemsToRemove", "SelectableItems", "LicensesToGive", "LicensesToRemove",
           "BonusExp", "Gold", "ExpRate", "Title", "TierAttackPower", "UnlockBasicEquipSlots",
-          "ChangeClass");
+          "ChangeClass", "ItemsToGiveMail", "BuffsToGive");
   private static final Map<String, Integer> EXTENDED_EQUIP_PARTS =
       Map.ofEntries(
           Map.entry("MAIN_WEAPON", 1),
@@ -58,23 +57,7 @@ public final class QuestAuxiliaryDao {
   }
 
   public static void ensureExtSchema(Connection conn) throws SQLException {
-    try (Statement st = conn.createStatement()) {
-      st.execute(
-          "CREATE TABLE IF NOT EXISTS character_quest_title_meta ("
-              + "character_id INTEGER NOT NULL,"
-              + "title_id TEXT NOT NULL,"
-              + "event_options TEXT NOT NULL DEFAULT '',"
-              + "expires_at INTEGER NOT NULL DEFAULT 0,"
-              + "PRIMARY KEY (character_id, title_id))");
-      st.execute(
-          "CREATE TABLE IF NOT EXISTS character_quest_reward_ext ("
-              + "character_id INTEGER NOT NULL,"
-              + "quest_id TEXT NOT NULL,"
-              + "reward_key TEXT NOT NULL,"
-              + "reward_payload TEXT NOT NULL,"
-              + "granted_at INTEGER NOT NULL,"
-              + "PRIMARY KEY (character_id, quest_id, reward_key))");
-    }
+    QuestBuffStore.ensureSchema(conn);
   }
 
   public static void grant(
@@ -84,6 +67,7 @@ public final class QuestAuxiliaryDao {
     grantTitle(connection, grantId, grantKey, inputValue.value("Title"));
     grantTierAttackPower(connection, grantId, inputValue.number("TierAttackPower", 0L));
     grantEquipUnlocks(connection, grantId, grantKey, inputValue.child("UnlockBasicEquipSlots").strings());
+    QuestBuffStore.grantBuffs(connection, grantId, grantKey, inputValue);
     grantExtendedRewards(connection, grantId, grantKey, inputValue);
   }
 
@@ -362,20 +346,10 @@ public final class QuestAuxiliaryDao {
     }
   }
 
-  private static boolean hasOptionalRelation(Connection conn, String name) throws SQLException {
-    String sql = "SELECT 1 FROM sqlite_schema WHERE name=? COLLATE NOCASE AND type IN ('table','view')";
-    try (var query = conn.prepareStatement(sql)) {
-      query.setString(1, name);
-      try (var rows = query.executeQuery()) {
-        return rows.next();
-      }
-    }
-  }
-
   // Querying a fresh role's panel must not create either of the optional reward tables.
   public TitleMeta titleMeta(long characterId, String titleId) {
     try (Connection conn = db.open()) {
-      if (!hasOptionalRelation(conn, "character_quest_title_meta")) {
+      if (!QuestBuffStore.hasRelation(conn, "character_quest_title_meta")) {
         return new TitleMeta(titleId, List.of(), 0L);
       }
       String sql = "SELECT event_options,expires_at FROM character_quest_title_meta "
@@ -403,7 +377,7 @@ public final class QuestAuxiliaryDao {
 
   public Map<String, String> extendedRewards(long characterId, String questId) {
     try (Connection conn = db.open()) {
-      if (!hasOptionalRelation(conn, "character_quest_reward_ext")) {
+      if (!QuestBuffStore.hasRelation(conn, "character_quest_reward_ext")) {
         return Map.of();
       }
       String sql = "SELECT reward_key,reward_payload FROM character_quest_reward_ext "
@@ -426,6 +400,32 @@ public final class QuestAuxiliaryDao {
       rewards.put(rows.getString(1), rows.getString(2));
     }
     return Map.copyOf(rewards);
+  }
+
+  public List<Buff> activeBuffs(long characterId) {
+    return activeBuffs(characterId, System.currentTimeMillis() / 1000L);
+  }
+
+  public List<Buff> activeBuffs(long characterId, long nowEpochSec) {
+    try (Connection conn = db.open()) {
+      return QuestBuffStore.activeBuffs(conn, characterId, nowEpochSec);
+    } catch (SQLException | RuntimeException failure) {
+      throw new IllegalStateException("Read quest buffs failed", failure);
+    }
+  }
+
+  public long latestUnreadMailId(long characterId) {
+    try (Connection conn = db.open()) {
+      return QuestBuffStore.latestUnreadMailId(conn, characterId);
+    } catch (SQLException | RuntimeException failure) {
+      throw new IllegalStateException("Read unread mail watermark failed", failure);
+    }
+  }
+
+  public static record Buff(String questId, String buffId, int level, long expiresAt) {
+    public boolean activeAt(long epochSec) {
+      return expiresAt <= 0L || epochSec < expiresAt;
+    }
   }
 
   public static record TitleMeta(String titleId, List<String> eventOptions, long expiresAt) {

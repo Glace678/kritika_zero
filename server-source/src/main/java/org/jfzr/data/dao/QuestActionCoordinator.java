@@ -205,8 +205,12 @@ final class QuestActionCoordinator {
               currentRole,
               currentState);
       if (preparationFailure == null && (inputMutateKey == null || inputMutateKey.isBlank())) {
+        QuestRulesDao.Value rewardValue = currentRule.reward(currentText);
+        QuestRuntimeDao.Role effectiveRole =
+            QuestEligibilityRules.roleForTargetClass(
+                currentConnection, currentRole, rewardValue.value("ChangeClass"));
         inputMutateKey =
-            QuestRewardGrantor.selectReward(currentConnection, currentRule.reward(currentText), currentRole);
+            QuestRewardGrantor.selectReward(currentConnection, rewardValue, effectiveRole);
       }
     } else {
       preparationFailure =

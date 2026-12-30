@@ -77,6 +77,57 @@ public final class QuestAuxiliarySync {
           ActorEquipmentStatusSync.publish(gameContext, clientSession);
         }
       }
+
+      publishBuffs(gameContext, clientSession, questAuxiliaryDao, members);
+      publishMailArrival(gameContext, clientSession, questAuxiliaryDao, members);
+    }
+  }
+
+  private static void publishBuffs(
+      GameContext gameContext,
+      Session clientSession,
+      QuestAuxiliaryDao questAuxiliaryDao,
+      Set<String> members) {
+    int actorSerial =
+        clientSession.playerSerial() > 0 ? clientSession.playerSerial() : clientSession.characterId();
+    long serial = Integer.toUnsignedLong(actorSerial);
+    for (QuestAuxiliaryDao.Buff buff : questAuxiliaryDao.activeBuffs(clientSession.characterId())) {
+      String buffKey =
+          clientSession.characterId()
+              + ":buff:"
+              + buff.questId()
+              + ":"
+              + buff.buffId()
+              + ":"
+              + buff.expiresAt();
+      if (members.add(buffKey)) {
+        long hash = Integer.toUnsignedLong(ItemHash.of(buff.buffId()));
+        long level = Math.max(1, buff.level());
+        byte[] body =
+            NativeStructuredCodec.encode(
+                6758,
+                Map.of(
+                    "TargetSerial", serial,
+                    "CasterSerial", serial,
+                    "Hash", hash,
+                    "Level", level));
+        gameContext.sendPacket(clientSession, new Packet(6758, body));
+      }
+    }
+  }
+
+  private static void publishMailArrival(
+      GameContext gameContext,
+      Session clientSession,
+      QuestAuxiliaryDao questAuxiliaryDao,
+      Set<String> members) {
+    long latestUnread = questAuxiliaryDao.latestUnreadMailId(clientSession.characterId());
+    if (latestUnread <= 0L) {
+      return;
+    }
+    String mailKey = clientSession.characterId() + ":mail:" + latestUnread;
+    if (members.add(mailKey)) {
+      gameContext.sendPacket(clientSession, new Packet(49492, new byte[0]));
     }
   }
 }
