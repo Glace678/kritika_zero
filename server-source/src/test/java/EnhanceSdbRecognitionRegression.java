@@ -44,6 +44,7 @@ public final class EnhanceSdbRecognitionRegression {
     Path dir = Files.createTempDirectory("enhance-sdb-reg-");
     try {
       testFullSdbRecognition(dir);
+      testFailClosedCatalogGuards(dir);
       testMinimalSchemaFallback(dir);
       testStaticFallbackClassification();
       System.out.println("ALL ENHANCE SDB RECOGNITION REGRESSION CHECKS PASSED");
@@ -194,6 +195,148 @@ public final class EnhanceSdbRecognitionRegression {
     check(
         queryLong(db, "SELECT gold FROM game_character WHERE id=1") == goldBefore,
         "all rejected attempts leave character gold untouched");
+  }
+
+  private static void testFailClosedCatalogGuards(Path dir) throws Exception {
+    Path dbPath = dir.resolve("fail-closed.db");
+    Database db = new Database(dbPath.toString(), SoloBalance.from(new Properties()));
+    try {
+      seedFullSdbSchema(db);
+      seedFailClosedFixtures(db);
+      verifyZeroRowIdGuards(db);
+      verifyMalformedRangeAndPartGuards(db);
+      verifyNoneEffectAndMaterialTabRunes(db);
+      System.out.println("PASS fail-closed catalog guards (row_id=0, ranges, part, NONE rune, MATERIAL_TAB)");
+    } finally {
+      db.close();
+    }
+  }
+
+  private static void seedFailClosedFixtures(Database db) throws Exception {
+    exec(
+        db,
+        "INSERT INTO ItemInfo VALUES"
+            + "(40,'Sword_Lv70','EQUIPMENT_TAB','MAIN_WEAPON','true','70','','','',''),"
+            + "(41,'EnhanceStone_Bracket_30_44','CONSUME_TAB','','','30','ENHANCE','','','[30,44]'),"
+            + "(42,'EnhanceStone_BracketSpace_30_44','CONSUME_TAB','','','30','ENHANCE','','','[30, 44]'),"
+            + "(43,'EnhanceStone_BadAlpha','CONSUME_TAB','','','30','ENHANCE','','','(abc,def)'),"
+            + "(44,'EnhanceStone_SingleVal','CONSUME_TAB','','','30','ENHANCE','','','10'),"
+            + "(45,'EnhanceStone_Inverted','CONSUME_TAB','','','30','ENHANCE','','','(50, 30)'),"
+            + "(46,'EnhanceStone_Unlimited','CONSUME_TAB','','','30','ENHANCE','','','(0, 0)'),"
+            + "(47,'RubyRune_BadEnhRange','CONSUME_TAB','','','65','ENHANCE_ADD_RATE',"
+            + "'AddSuccessRate|EnhanceLevelRange','0.10|(bad,range)','(0, 0)'),"
+            + "(48,'RubyRune_BadMinMax','CONSUME_TAB','','','65','ENHANCE_ADD_RATE',"
+            + "'AddSuccessRate|MinEnhanceLevel|MaxEnhanceLevel','0.10|abc|15','(0, 0)'),"
+            + "(49,'RubyRune_InvertedMinMax','CONSUME_TAB','','','65','ENHANCE_ADD_RATE',"
+            + "'AddSuccessRate|MinEnhanceLevel|MaxEnhanceLevel','0.10|16|10','(0, 0)'),"
+            + "(50,'Craft_Potion_Luck','CONSUME_TAB','','','40','NONE',"
+            + "'SuccessRate','0.20','(0, 0)'),"
+            + "(51,'CN_Cash_RubyRune_MatTab','MATERIAL_TAB','','','65','ENHANCE_ADD_RATE',"
+            + "'AddSuccessRate','0.15','(0, 0)')");
+    exec(
+        db,
+        "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,"
+            + "item_serial_hi,item_id,item_row_id,stack_count,equipped,tab,enhance_level,expire_time)"
+            + " VALUES"
+            + "(40,1,3,3,9100,0,'Sword_Lv70',40,1,0,0,10,''),"
+            + "(41,1,20,20,9101,0,'EnhanceStone_2',0,5,0,1,0,''),"
+            + "(42,1,21,21,9102,0,'Unique_Sub_EnhanceStone_ACBind',0,5,0,1,0,''),"
+            + "(43,1,22,22,9103,0,'Craft_Potion_Luck',50,5,0,1,0,''),"
+            + "(44,1,23,23,9104,0,'CN_Cash_RubyRune_MatTab',51,5,0,3,0,'')");
+  }
+
+  private static void verifyZeroRowIdGuards(Database db) throws Exception {
+    long goldBefore = queryLong(db, "SELECT gold FROM game_character WHERE id=1");
+    long stackBefore = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=41");
+    var svc = new EnhanceService(db, new FixedRng(0));
+
+    expectIllegalArg(
+        () -> applyNormal(svc, 1, 0, 3, 20, "EnhanceStone_2"),
+        "item_row_id=0 EnhanceStone_2 (30,44) must reject Lv70 weapon");
+    check(
+        queryLong(db, "SELECT gold FROM game_character WHERE id=1") == goldBefore,
+        "rejected item_row_id=0 EnhanceStone_2 must not deduct gold");
+    check(
+        queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=41") == stackBefore,
+        "rejected item_row_id=0 EnhanceStone_2 must not deduct stack");
+
+    expectIllegalArg(
+        () -> applyNormal(svc, 1, 0, 0, 21, "Unique_Sub_EnhanceStone_ACBind"),
+        "item_row_id=0 SUB_WEAPON stone must reject MAIN_WEAPON");
+
+    var okLv40 = svc.apply(1, 0, 0, 20, "EnhanceStone_2");
+    check(
+        okLv40.improved() && okLv40.level() == 11,
+        "item_row_id=0 EnhanceStone_2 still upgrades Lv40 weapon");
+    check(
+        queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=41") == stackBefore - 1,
+        "valid item_row_id=0 EnhanceStone_2 decrements stack by 1");
+  }
+
+  private static void verifyMalformedRangeAndPartGuards(Database db) throws Exception {
+    try (Connection conn = db.open()) {
+      check(
+          !EnhanceService.isEnhanceStone(conn, 41, "EnhanceStone_Bracket_30_44", 70, "MAIN_WEAPON"),
+          "[30,44] stone must reject Lv70 weapon");
+      check(
+          EnhanceService.isEnhanceStone(conn, 42, "EnhanceStone_BracketSpace_30_44", 40, "MAIN_WEAPON"),
+          "[30, 44] stone must accept Lv40 weapon");
+      check(
+          EnhanceService.isEnhanceStone(conn, 20, "EnhanceStone_2", 40, "MAIN_WEAPON"),
+          "(30, 44) stone must accept Lv40 weapon");
+      check(
+          EnhanceService.isEnhanceStone(conn, 46, "EnhanceStone_Unlimited", 70, "MAIN_WEAPON"),
+          "(0, 0) stone must accept Lv70 weapon");
+      check(
+          !EnhanceService.isEnhanceStone(conn, 43, "EnhanceStone_BadAlpha", 40, "MAIN_WEAPON"),
+          "(abc,def) range must fail closed");
+      check(
+          !EnhanceService.isEnhanceStone(conn, 44, "EnhanceStone_SingleVal", 40, "MAIN_WEAPON"),
+          "single-value '10' range must fail closed");
+      check(
+          !EnhanceService.isEnhanceStone(conn, 45, "EnhanceStone_Inverted", 40, "MAIN_WEAPON"),
+          "inverted (50, 30) range must fail closed");
+      check(
+          !EnhanceService.isEnhanceStone(conn, 22, "Unique_Sub_EnhanceStone_ACBind", 65, ""),
+          "blank targetEquipPart must fail closed for part-restricted stone");
+      check(
+          !EnhanceService.isEnhanceStone(conn, 22, "Unique_Sub_EnhanceStone_ACBind", 65, null),
+          "null targetEquipPart must fail closed for part-restricted stone");
+      check(
+          !EnhanceService.isEnhanceStone(conn, -5L, "EnhanceStone_2", 70, "MAIN_WEAPON")
+              && EnhanceService.isEnhanceStone(conn, -5L, "EnhanceStone_2", 40, "MAIN_WEAPON"),
+          "negative itemRowId safely falls back by Id without parameter binding error");
+      check(
+          EnhanceSync.runeBonusBps(conn, 47, "RubyRune_BadEnhRange", 65, 10, "MAIN_WEAPON") == 0,
+          "malformed EnhanceLevelRange must fail closed");
+      check(
+          EnhanceSync.runeBonusBps(conn, 48, "RubyRune_BadMinMax", 65, 10, "MAIN_WEAPON") == 0,
+          "malformed MinEnhanceLevel must fail closed");
+      check(
+          EnhanceSync.runeBonusBps(conn, 49, "RubyRune_InvertedMinMax", 65, 12, "MAIN_WEAPON") == 0,
+          "inverted MinEnhanceLevel/MaxEnhanceLevel must fail closed");
+    }
+  }
+
+  private static void verifyNoneEffectAndMaterialTabRunes(Database db) throws Exception {
+    try (Connection conn = db.open()) {
+      check(
+          EnhanceSync.runeBonusBps(conn, 50, "Craft_Potion_Luck", 40, 10, "MAIN_WEAPON") == 0,
+          "NONE-effect non-rune consumable with SuccessRate=0.20 must return 0 bps");
+      check(
+          EnhanceSync.runeBonusBps(conn, 51, "CN_Cash_RubyRune_MatTab", 65, 15, "MAIN_WEAPON") == 1500,
+          "MATERIAL_TAB valid rune must be recognized with 1500 bps");
+    }
+    expectIllegalArg(
+        () -> applyRune(db, 0, 0, 1, "EnhanceStone_2", Map.of(22, 1), false),
+        "NONE-effect non-rune consumable must be rejected by EnhanceSync.applyWithRunes");
+
+    var matTabRes =
+        EnhanceSync.applyWithRunes(
+            db, 1, 0, 1, 2, "EnhanceStone_66_70", Map.of(23, 1), false, new FixedRng(0), List.of());
+    check(
+        matTabRes.bonusBps() == 1500 && matTabRes.attempt().improved(),
+        "MATERIAL_TAB valid rune applies 1500 bps in EnhanceSync.applyWithRunes");
   }
 
   private static void testMinimalSchemaFallback(Path dir) throws Exception {
