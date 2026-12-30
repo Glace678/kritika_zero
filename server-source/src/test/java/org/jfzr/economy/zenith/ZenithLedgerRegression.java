@@ -81,8 +81,10 @@ public final class ZenithLedgerRegression {
       int metadataChecks = fallbackMetadataMigration();
       int exchangeChecks = cashExchangePartialExpiryAndAtomicity();
       int hardeningChecks = P12ShopHardeningRegression.verifyAll();
+      int cashStorageChecks = cashShopAndStorageLedger();
       System.out.printf("{\"assertions\":%d,\"journalRows\":%d,\"source\":\"isolated_p9_p12\"}%n",
-          fx.checks() + metadataChecks + exchangeChecks + hardeningChecks, fx.value(JOURNAL));
+          fx.checks() + metadataChecks + exchangeChecks + hardeningChecks + cashStorageChecks,
+          fx.value(JOURNAL));
     }
   }
 
@@ -295,6 +297,13 @@ public final class ZenithLedgerRegression {
             block_expiration_ms INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL,
             PRIMARY KEY (character_id, instance_id))
           """);
+      fx.exec("""
+          CREATE TABLE IF NOT EXISTS p12_dice_reforge_state (
+            character_id INTEGER NOT NULL, instance_id INTEGER NOT NULL,
+            option_slot INTEGER NOT NULL, event_option_id TEXT NOT NULL,
+            reforge_count INTEGER NOT NULL DEFAULT 1, updated_at INTEGER NOT NULL,
+            PRIMARY KEY (character_id, instance_id, option_slot))
+          """);
       long gearRow = fx.insert(1, 5, 2, 9201L, 3, 1);
       fx.exec("INSERT INTO solo_enhance_blessing(instance_id,character_id,misses) VALUES (?,1,4)", gearRow);
       fx.exec("INSERT INTO character_item_enchants(character_id,inventory_id,slot_index,enchant_id,scroll_item_id,applied_at) "
@@ -309,6 +318,9 @@ public final class ZenithLedgerRegression {
       fx.exec("INSERT INTO p12_base_status_state(character_id,instance_id,base_status_id,current_value,"
           + "increase_steps,override_count,block_expiration_ms,updated_at) VALUES (1,?,'ATK_BASE',125.5,3,1,0,1000)",
           gearRow);
+      fx.exec("INSERT INTO p12_dice_reforge_state(character_id,instance_id,option_slot,event_option_id,"
+          + "reforge_count,updated_at) VALUES (1,?,0,'EVT_OPT_CRIT_DMG',3,1001),(1,?,1,'EVT_OPT_ATK_SPEED',5,1002)",
+          gearRow, gearRow);
       long goldA0 = fx.value("SELECT gold FROM game_character WHERE id=1");
       long goldB0 = fx.value("SELECT gold FROM game_character WHERE id=2");
       long invCount0 = fx.value("SELECT count(*) FROM character_inventory");
@@ -335,6 +347,7 @@ public final class ZenithLedgerRegression {
           {"p12_item_star_engrave", "item_row_id", "1"},
           {"p12_item_star_engrave_pieces", "item_row_id", "2"},
           {"p12_base_status_state", "instance_id", "1"},
+          {"p12_dice_reforge_state", "instance_id", "2"},
       };
       for (String[] c : checks) {
         long buyerRows = fx.value("SELECT count(*) FROM " + c[0] + " WHERE " + c[1] + "=? AND character_id=2", gearRow);
@@ -342,6 +355,10 @@ public final class ZenithLedgerRegression {
         fx.check(buyerRows == Long.parseLong(c[2]) && sellerRows == 0L,
             "metadata migrated for " + c[0] + " buyer=" + buyerRows + " seller=" + sellerRows);
       }
+      fx.check(fx.value("SELECT count(*) FROM p12_dice_reforge_state WHERE instance_id=? AND character_id=2 "
+          + "AND ((option_slot=0 AND event_option_id='EVT_OPT_CRIT_DMG' AND reforge_count=3 AND updated_at=1001) "
+          + "OR (option_slot=1 AND event_option_id='EVT_OPT_ATK_SPEED' AND reforge_count=5 AND updated_at=1002))",
+          gearRow) == 2L, "p12_dice_reforge_state exact values preserved on fallback transfer");
       fx.audit();
       return fx.checks();
     }
@@ -552,6 +569,18 @@ public final class ZenithLedgerRegression {
     fx.insert(1, 9, 2, 903, 5, 1);
     fx.check(fx.result(fx.alice, 0xC452, ints()) == 1, "absent food");
     fx.check(fx.result(fx.bob, 0xC452, RoleListBuilder.wstr(LedgerFixture.FOOD)) == 1, "wrong owner");
+    long bobExpiredFood = fx.insert(2, 9, 2, 904, 5, 1);
+    fx.exec("UPDATE character_inventory SET expire_time='2020-01-01 00:00:00' WHERE id=?", bobExpiredFood);
+    fx.check(fx.result(fx.bob, 0xC452, RoleListBuilder.wstr(LedgerFixture.FOOD)) == 1, "expired food rejected");
+    fx.check(fx.value("SELECT count(*) FROM p12_progression_state WHERE state_key='auto_pet_food' AND character_id=2") == 0,
+        "expired food not persisted");
+    fx.exec("UPDATE character_inventory SET expire_time='' WHERE id=?", bobExpiredFood);
+    fx.check(fx.result(fx.bob, 0xC452, RoleListBuilder.wstr(LedgerFixture.FOOD)) == 0, "empty expire_time food allowed");
+    fx.exec("DELETE FROM p12_progression_state WHERE state_key='auto_pet_food' AND character_id=2");
+    fx.exec("UPDATE character_inventory SET expire_time='2099-12-31 23:59:59' WHERE id=?", bobExpiredFood);
+    fx.check(fx.result(fx.bob, 0xC452, RoleListBuilder.wstr(LedgerFixture.FOOD)) == 0, "future expire_time food allowed");
+    fx.exec("DELETE FROM p12_progression_state WHERE state_key='auto_pet_food' AND character_id=2");
+    fx.exec("DELETE FROM character_inventory WHERE id=?", bobExpiredFood);
     fx.check(fx.result(fx.alice, 0xC452, RoleListBuilder.wstr("Blade")) == 1, "wrong class");
     fx.check(fx.result(fx.alice, 0xC452, RoleListBuilder.wstr(LedgerFixture.FOOD)) == 0, "owned food");
     fx.check(fx.value("""
@@ -569,8 +598,10 @@ public final class ZenithLedgerRegression {
     fx.check(fx.market(fx.marketA, 0x3356, -order, 1) == 1, "self purchase");
     fx.check(fx.market(fx.marketB, 0x9E6C, -order) == 1, "wrong owner cancellation");
     fx.check(fx.market(fx.marketB, 0x3356, -order, 2) == 0, "material purchase");
-    fx.wallet(1, 1000045, 9927);
+    fx.wallet(1, 1000036, 9927);
     fx.wallet(2, 1000455, 10067);
+    fx.check(fx.value("SELECT balance FROM economy_system_account WHERE account='system:auction_fee' AND asset='GOLD'") == 9,
+        "material auction 5% fee booked");
     fx.check(fx.value("SELECT qty FROM p9_trades WHERE oid=?", order) == 3, "remaining order");
     fx.check(fx.value("SELECT sum(stack_count) FROM character_inventory WHERE character_id=2 AND tab=3") == 2,
         "buyer receives stock");
@@ -582,6 +613,8 @@ public final class ZenithLedgerRegression {
     fx.check(fx.market(fx.marketA, 0x7373, "ignored", 3, 8, 75L, 0, 3) == 0, "whole listing");
     long entire = fx.value("SELECT oid FROM p9_trades");
     fx.check(fx.market(fx.marketB, 0x3356, -entire, 3) == 0, "whole sale");
+    fx.check(fx.value("SELECT balance FROM economy_system_account WHERE account='system:auction_fee' AND asset='GOLD'") == 20,
+        "cumulative material auction 5% fee booked");
     StockIdentity.assertStack(fx.observer, 2, 1042, LedgerFixture.MATERIAL, 3);
     fx.check(fx.value("SELECT sum(stack_count) FROM character_inventory WHERE item_row_id=1") == 8,
         "conserved units");
@@ -672,12 +705,14 @@ public final class ZenithLedgerRegression {
     long goldCurr = mail.sendMail(1L, "LedgerBob", "GoldCurr", "400g+50d+30q", 400L, 50L, 30L, List.of()).mailId();
     long pureItem = mail.sendMail(1L, "LedgerBob", "PureItem", "0g+1i", 0L, 0L, 0L,
         List.of(new AttachmentSpec(1, 11, 1))).mailId();
-    for (long id : new long[] {pureGold, goldItem, goldCurr}) {
-      mail.claimDetailed(2L, id);
-      assertMailLedger(fx, 2L, id, 2L, 4L, 0L);
-    }
+    mail.claimDetailed(2L, pureGold);
+    assertMailLedger(fx, 2L, pureGold, 2L, 4L, 0L);
+    mail.claimDetailed(2L, goldItem);
+    assertMailLedger(fx, 2L, goldItem, 2L, 8L, 0L);
+    mail.claimDetailed(2L, goldCurr);
+    assertMailLedger(fx, 2L, goldCurr, 2L, 8L, 0L);
     mail.claimDetailed(2L, pureItem);
-    assertMailLedger(fx, 2L, pureItem, 0L, 0L, 0L);
+    assertMailLedger(fx, 2L, pureItem, 2L, 4L, 0L);
     ordinaryMailLegacyEdgeCases(fx, mail);
     fx.check(fx.value("SELECT sum(gold) FROM game_character WHERE id IN (1,2)") == totalGold0, "mail gold conserved");
     fx.check(fx.value("SELECT sum(dia) FROM game_character WHERE id IN (1,2)") == totalDia0, "mail dia conserved");
@@ -707,7 +742,7 @@ public final class ZenithLedgerRegression {
     } finally {
       System.clearProperty("jfzr.ledger.legacyFallback");
     }
-    assertMailLedger(fx, 2L, booked, 2L, 4L, 0L);
+    assertMailLedger(fx, 2L, booked, 2L, 12L, 0L);
   }
 
   private static void assertMailLedger(
@@ -983,11 +1018,12 @@ public final class ZenithLedgerRegression {
       Session onlineBob = new Session("wire-b", chB, null);
       onlineBob.account("LedgerBob");
       onlineBob.characterId(2);
+      // 1. Default strict mode: 0-byte confirm rejected, 4-byte valid version allowed.
       for (int op : new int[] {0xD57C, 0x5005}) {
-        Packet emptyLocal = TradeWire.decode(fx.alice, new Packet(op, new byte[0]));
-        fx.check(emptyLocal != null && emptyLocal.bodyLength() == 0, "local 0-byte confirm allowed");
-        Packet emptyOnline = TradeWire.decode(onlineAlice, LedgerFixture.signed(op, new byte[0]));
-        fx.check(emptyOnline != null && emptyOnline.bodyLength() == 0, "online 0-byte confirm allowed");
+        fx.check(TradeWire.decode(fx.alice, new Packet(op, new byte[0])) == null,
+            "local 0-byte confirm rejected by default");
+        fx.check(TradeWire.decode(onlineAlice, LedgerFixture.signed(op, new byte[0])) == null,
+            "online 0-byte confirm rejected by default");
         for (int ver : new int[] {0, 1, Integer.MAX_VALUE}) {
           byte[] payload = new PacketWriter().u32(ver).toByteArray();
           Packet okLocal = TradeWire.decode(fx.alice, new Packet(op, payload));
@@ -1036,6 +1072,13 @@ public final class ZenithLedgerRegression {
         fx.check(Integer.valueOf(100).equals(putRes.get("Gold")), "online putGold escrowed");
         var active = svc.getActiveTradeForCharacter(1L);
         int ver = active.version();
+        var zeroFirst = new HashMap<String, Object>();
+        P12SocialService.handleWave3(dao, 1, onlineAlice, "TradeSystem",
+            LedgerFixture.signed(0xD57C, new byte[0]), zeroFirst);
+        fx.check(Integer.valueOf(1).equals(zeroFirst.get("Result")),
+            "online 0-byte firstConfirm rejected in default strict mode");
+        fx.exec("UPDATE trade_sessions SET offer_updated_ms = offer_updated_ms - 1500 WHERE trade_id=?",
+            active.tradeId());
         var staleFirst = new HashMap<String, Object>();
         P12SocialService.handleWave3(dao, 1, onlineAlice, "TradeSystem",
             LedgerFixture.signed(0xD57C, ints(ver - 1)), staleFirst);
@@ -1057,7 +1100,62 @@ public final class ZenithLedgerRegression {
         fx.check(fx.value("SELECT gold FROM game_character WHERE id=1") == goldA0 - 100L
             && fx.value("SELECT gold FROM game_character WHERE id=2") == goldB0 + 100L,
             "online versioned trade gold conserved");
+
+        // 2. Controlled legacy compat mode: 0-byte allowed with non-zeroable 3000ms cooldown.
+        System.setProperty(TradeTransactionService.ALLOW_LEGACY_ZERO_BYTE_CONFIRM_PROP, "true");
+        for (int op : new int[] {0xD57C, 0x5005}) {
+          Packet emptyLocal = TradeWire.decode(fx.alice, new Packet(op, new byte[0]));
+          fx.check(emptyLocal != null && emptyLocal.bodyLength() == 0,
+              "local 0-byte confirm allowed in compat mode");
+          Packet emptyOnline = TradeWire.decode(onlineAlice, LedgerFixture.signed(op, new byte[0]));
+          fx.check(emptyOnline != null && emptyOnline.bodyLength() == 0,
+              "online 0-byte confirm allowed in compat mode");
+          byte[] payload = new PacketWriter().u32(1).toByteArray();
+          Packet okOnline = TradeWire.decode(onlineAlice, LedgerFixture.signed(op, payload));
+          fx.check(okOnline != null && okOnline.bodyLength() == 4,
+              "online 4-byte confirm still allowed in compat mode");
+        }
+        var openLegacy = new HashMap<String, Object>();
+        P12SocialService.handleWave3(dao, 1, onlineAlice, "TradeSystem",
+            LedgerFixture.signed(0xFDC8, RoleListBuilder.wstr("LedgerBob")), openLegacy);
+        var ansLegacy = new HashMap<String, Object>();
+        P12SocialService.handleWave3(dao, 2, onlineBob, "TradeSystem",
+            LedgerFixture.signed(0xA631, ints(0)), ansLegacy);
+        var putLegacy = new HashMap<String, Object>();
+        P12SocialService.handleWave3(dao, 1, onlineAlice, "TradeSystem",
+            LedgerFixture.signed(0x410E, ints(50, 0)), putLegacy);
+        var legacyActive = svc.getActiveTradeForCharacter(1L);
+        int legacyVer = legacyActive.version();
+        fx.exec("UPDATE trade_sessions SET offer_updated_ms = ? WHERE trade_id=?",
+            System.currentTimeMillis() - 1500L, legacyActive.tradeId());
+        var cooledLegacy = new HashMap<String, Object>();
+        P12SocialService.handleWave3(dao, 2, onlineBob, "TradeSystem",
+            LedgerFixture.signed(0xD57C, new byte[0]), cooledLegacy);
+        fx.check(Integer.valueOf(1).equals(cooledLegacy.get("Result")),
+            "compat 0-byte confirm blocked during 3000ms non-zeroable cooldown");
+        fx.check("OPEN".equals(svc.getSession(legacyActive.tradeId()).status()),
+            "compat session stays OPEN during cooldown");
+        fx.exec("UPDATE trade_sessions SET offer_updated_ms = ? WHERE trade_id=?",
+            System.currentTimeMillis() - 3500L, legacyActive.tradeId());
+        var staleCompat = new HashMap<String, Object>();
+        P12SocialService.handleWave3(dao, 2, onlineBob, "TradeSystem",
+            LedgerFixture.signed(0xD57C, ints(legacyVer - 1)), staleCompat);
+        fx.check(Integer.valueOf(1).equals(staleCompat.get("Result")),
+            "compat 4-byte stale version still rejected");
+        var okLegacyFirst = new HashMap<String, Object>();
+        P12SocialService.handleWave3(dao, 2, onlineBob, "TradeSystem",
+            LedgerFixture.signed(0xD57C, new byte[0]), okLegacyFirst);
+        fx.check("LedgerBob".equals(okLegacyFirst.get("Confirmer")),
+            "compat 0-byte firstConfirm succeeds after 3000ms");
+        var okLegacySecond = new HashMap<String, Object>();
+        P12SocialService.handleWave3(dao, 1, onlineAlice, "TradeSystem",
+            LedgerFixture.signed(0x5005, new byte[0]), okLegacySecond);
+        fx.check(Integer.valueOf(0).equals(okLegacySecond.get("Result")),
+            "compat 0-byte secondConfirm settles after 3000ms");
+        fx.check("COMMITTED".equals(svc.getSession(legacyActive.tradeId()).status()),
+            "compat trade committed");
       } finally {
+        System.clearProperty(TradeTransactionService.ALLOW_LEGACY_ZERO_BYTE_CONFIRM_PROP);
         System.clearProperty(TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP);
       }
     } finally {
@@ -1296,6 +1394,11 @@ public final class ZenithLedgerRegression {
       long aliceStake = 1_000_000_000L;
       fx.exec("INSERT INTO p12_betting_ticket(character_id,round_id,option_id,stake,status,updated_at)"
           + " VALUES(1, 601, 1, ?, 'PLACED', 1)", aliceStake);
+      dao.runAtomic(true, conn -> {
+        var ledger = new UnifiedGameLedgerRepository(conn, P12EconomyService.OP_BETTING_REQUEST, "test:bet:stake:601:1");
+        ledger.transfer(UnifiedGameLedgerRepository.player(1), "betting:round:601", "GOLD", 0L, aliceStake, 0L, aliceStake);
+        return null;
+      });
       P12EconomyService.settleBettingRound(dao, 601, 1, "BigPoolWinner");
       long totalPool = chunk * 10L + aliceStake;
       long expectedPayout = BigInteger.valueOf(aliceStake)
@@ -1524,5 +1627,336 @@ public final class ZenithLedgerRegression {
         "cash escrow rolled back on meta failure");
     iso.check(iso.value("SELECT count(*) FROM p12_cash_exchange_meta") == metaBefore,
         "exchange meta rolled back on meta failure");
+  }
+
+  private static int cashShopAndStorageLedger() throws Exception {
+    int[] checks = {0};
+    verifySoloCashShopAndStorageLedger(checks);
+    verifyVanillaCashShopDirectPurchasesAndImmutability(checks);
+    return checks[0];
+  }
+
+  private static void assertCashCheck(int[] checks, boolean condition, String label) {
+    checks[0]++;
+    if (!condition) {
+      throw new AssertionError("ZenithLedgerRegression cash/storage failed: " + label);
+    }
+  }
+
+  private static void seedCashAndStorageSchema(Database db) throws Exception {
+    db.applySchema();
+    try (var conn = db.open(); var st = conn.createStatement()) {
+      st.execute("""
+          CREATE TABLE IF NOT EXISTS character_inventory(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL,
+            slot_key INTEGER NOT NULL, slot_index INTEGER NOT NULL,
+            item_serial INTEGER NOT NULL, item_serial_hi INTEGER DEFAULT 0,
+            item_id TEXT NOT NULL, item_row_id INTEGER DEFAULT 0,
+            grade TEXT DEFAULT 'LOW', durability REAL DEFAULT 100,
+            stack_count INTEGER DEFAULT 1, equipped INTEGER DEFAULT 0,
+            enhance_level INTEGER NOT NULL DEFAULT 0, created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+            option_choice TEXT, expire_time TEXT, tab INTEGER NOT NULL DEFAULT 0
+          )""");
+      var layout = Class.forName("org.jfzr.feature.FeatureStorageLayout");
+      var createTables = layout.getDeclaredMethod("createTables", java.sql.Connection.class);
+      createTables.setAccessible(true);
+      createTables.invoke(null, conn);
+      var addColumns = layout.getDeclaredMethod("addColumns", java.sql.Connection.class);
+      addColumns.setAccessible(true);
+      addColumns.invoke(null, conn);
+      st.execute("""
+          CREATE TABLE IF NOT EXISTS ItemInfo (
+            row_id INTEGER PRIMARY KEY, Id TEXT NOT NULL, Name_cn TEXT DEFAULT '',
+            IconPath TEXT DEFAULT '', IconPathByGrade_value TEXT DEFAULT '',
+            EquipInfo_EquipPart TEXT DEFAULT '',
+            InventoryTab TEXT NOT NULL, MaxStackCount INTEGER NOT NULL DEFAULT 1,
+            Grade TEXT DEFAULT 'NORMAL', EquipInfo_MaxDurability REAL DEFAULT 100
+          )""");
+      st.execute("""
+          CREATE TABLE IF NOT EXISTS InventoryExtendLevelInfo (
+            ExpandLevel INTEGER NOT NULL, SlotSize INTEGER NOT NULL,
+            CashInventoryNumber INTEGER NOT NULL, src_file TEXT NOT NULL
+          )""");
+      st.execute("""
+          CREATE TABLE IF NOT EXISTS character_inventory_expansion (
+            character_id INTEGER PRIMARY KEY, paid_expand_level INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+          )""");
+      st.execute("""
+          CREATE TABLE IF NOT EXISTS direct_purchase_product (
+            oid_product INTEGER PRIMARY KEY, price INTEGER NOT NULL,
+            discount_price INTEGER NOT NULL DEFAULT 0, product_type INTEGER NOT NULL DEFAULT 5,
+            enabled INTEGER NOT NULL DEFAULT 1, is_cash_usable INTEGER NOT NULL DEFAULT 1,
+            sold_count INTEGER NOT NULL DEFAULT 0, limit_product_count INTEGER NOT NULL DEFAULT 0
+          )""");
+      st.execute("""
+          CREATE TABLE IF NOT EXISTS inventory_expansion_product (
+            expand_level INTEGER PRIMARY KEY, oid_product INTEGER NOT NULL
+          )""");
+      st.execute("""
+          CREATE TABLE IF NOT EXISTS inventory_expansion_purchase (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL,
+            expand_level INTEGER NOT NULL, oid_product INTEGER NOT NULL, cash_price INTEGER NOT NULL
+          )""");
+      st.execute("""
+          CREATE TABLE IF NOT EXISTS inventory_expansion_request (
+            character_id INTEGER NOT NULL, request_key TEXT NOT NULL, expand_level INTEGER NOT NULL,
+            PRIMARY KEY(character_id, request_key)
+          )""");
+      st.execute("""
+          CREATE TABLE IF NOT EXISTS dye_point_product (
+            oid_product INTEGER PRIMARY KEY, points INTEGER NOT NULL
+          )""");
+      st.execute("""
+          CREATE TABLE IF NOT EXISTS account_dye_point (
+            account_id INTEGER PRIMARY KEY, points INTEGER NOT NULL
+          )""");
+      st.execute("""
+          CREATE TABLE IF NOT EXISTS dye_point_purchase (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL,
+            oid_product INTEGER NOT NULL, cash_cost INTEGER NOT NULL,
+            points_added INTEGER NOT NULL, old_points INTEGER NOT NULL, new_points INTEGER NOT NULL
+          )""");
+      st.execute("INSERT INTO InventoryExtendLevelInfo VALUES"
+          + " (1, 40, 0, 'GeneralInfo_CN.xml'),"
+          + " (1001, 48, 1, 'GeneralInfo_CN.xml'),"
+          + " (1002, 56, 2, 'GeneralInfo_CN.xml'),"
+          + " (1003, 64, 3, 'GeneralInfo_CN.xml')");
+      st.execute("INSERT OR REPLACE INTO ItemInfo VALUES (10, 'Cash_Potion', 'CashPotion', 'icon/potion', '', '', 'CONSUME_TAB', 5, 'RARE', 100)");
+      st.execute("INSERT INTO account(id,login,password_hash,cash_point,bound_cash_point) VALUES (1, 'ShopAlice', 'h', 1000, 40)");
+      st.execute("INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,gold,dia) VALUES (101, 1, 0, 'ShopAlice', 1, 60, 0, 0)");
+      st.execute("""
+          INSERT OR REPLACE INTO cash_product(product_id,oid_product,product_name,category,price_point,on_shelf,
+            product_type,is_cash_usable,is_kpoint_usable,item_row_id,item_id,item_count)
+          VALUES ('prod_solo_mix', 2001, 'CashPotionPack', 'PACKAGE', 300, 0, 1, 1, 1, 10, 'Cash_Potion', 3),
+                 ('prod_vanilla_300', 2002, 'CashPotionPackVanilla', 'PACKAGE', 300, 1, 1, 1, 0, 10, 'Cash_Potion', 3)
+          """);
+      st.execute("INSERT OR REPLACE INTO direct_purchase_product(oid_product,price,discount_price,product_type,enabled,is_cash_usable) VALUES (3001, 150, 0, 5, 1, 1)");
+      st.execute("INSERT OR REPLACE INTO inventory_expansion_product(expand_level,oid_product) VALUES (1003, 3001)");
+      st.execute("INSERT OR REPLACE INTO direct_purchase_product(oid_product,price,discount_price,product_type,enabled,is_cash_usable) VALUES (5001, 80, 0, 7, 1, 1)");
+      st.execute("INSERT OR REPLACE INTO dye_point_product(oid_product,points) VALUES (5001, 10)");
+    }
+  }
+
+  private static void verifySoloCashShopAndStorageLedger(int[] checks) throws Exception {
+    Path dir = Files.createTempDirectory("zenith-cash-solo-");
+    Path dbPath = dir.resolve("solo.db");
+    try (var db = new Database(dbPath.toString(), SoloBalance.from(new Properties()))) {
+      seedCashAndStorageSchema(db);
+      var featureDb = new org.jfzr.feature.FeatureDb(db);
+      var service = new org.jfzr.feature.FeatureService(featureDb);
+
+      // Scenario A: mixed bound_cash_point (40) + cash_point (68) solo PACKAGE purchase = 108
+      var mixed = service.purchase(1L, 101L, "prod_solo_mix");
+      assertCashCheck(checks, mixed.ok() && mixed.cashAfter() == 932, "mixed 108 purchase ok");
+      try (var conn = db.open()) {
+        assertCashCheck(checks, UnifiedGameLedgerRepository.scalar(conn,
+            "SELECT cash_point FROM account WHERE id=1") == 932L, "account cash_point=932");
+        assertCashCheck(checks, UnifiedGameLedgerRepository.scalar(conn,
+            "SELECT bound_cash_point FROM account WHERE id=1") == 0L, "account bound_cash_point=0");
+        assertCashCheck(checks, UnifiedGameLedgerRepository.scalar(conn,
+            "SELECT count(*) FROM cash_purchase_log WHERE account_id=1 AND result='OK'") == 1L,
+            "cash_purchase_log preserved");
+        assertCashCheck(checks, UnifiedGameLedgerRepository.scalar(conn,
+            "SELECT count(*) FROM economy_cash_double_entry_journal") == 4L,
+            "mixed purchase wrote 4 rows (CASH + BOUND_CASH pairs)");
+        assertCashCheck(checks, UnifiedGameLedgerRepository.scalar(conn, """
+            SELECT count(*) FROM economy_cash_double_entry_journal
+            WHERE source_account='account:1' AND sink_account='system:cash_shop'
+              AND asset_type='CASH' AND side=-1 AND delta_amount=-68 AND balance_after=932
+            """) == 1L, "CASH debit leg exact");
+        assertCashCheck(checks, UnifiedGameLedgerRepository.scalar(conn, """
+            SELECT count(*) FROM economy_cash_double_entry_journal
+            WHERE source_account='account:1' AND sink_account='system:cash_shop'
+              AND asset_type='BOUND_CASH' AND side=-1 AND delta_amount=-40 AND balance_after=0
+            """) == 1L, "BOUND_CASH debit leg exact");
+
+        // Claim 1: new slot (3 units of Cash_Potion)
+        long order1 = UnifiedGameLedgerRepository.scalar(conn,
+            "SELECT id FROM character_cash_storage WHERE character_id=101 AND status='STORED'");
+        var claim1 = featureDb.claimToInventory(101L, order1, 1);
+        assertCashCheck(checks, "OK".equals(claim1.code()) && claim1.changes().size() == 1,
+            "claim1 into new slot ok");
+        long serial1 = UnifiedGameLedgerRepository.scalar(conn,
+            "SELECT item_serial FROM character_inventory WHERE id=?", claim1.changes().get(0).item().id());
+        assertCashCheck(checks, serial1 > 0L, "claim1 allocated non-zero item_serial");
+        assertCashCheck(checks, UnifiedGameLedgerRepository.scalar(conn, """
+            SELECT count(*) FROM economy_double_entry_journal j
+            JOIN economy_ledger_tx t ON t.tx_id=j.tx_id
+            WHERE t.request_key=? AND j.source_account='system:cash_storage'
+              AND j.sink_account='character:101' AND j.asset_type='ITEM:Cash_Potion'
+              AND j.item_uid=? AND j.side=1 AND j.delta_amount=3 AND j.balance_after=3
+            """, "cash-storage:claim:101:" + order1, serial1) == 1L,
+            "claim1 recorded ITEM:Cash_Potion grant in main ledger");
+
+        // Second purchase (pure CASH 108) + Claim 2 (merges 2 into slot 0 -> 5, inserts 1 into slot 1)
+        var second = service.purchase(1L, 101L, "prod_solo_mix");
+        assertCashCheck(checks, second.ok() && second.cashAfter() == 824, "second 108 CASH purchase ok");
+        long order2 = UnifiedGameLedgerRepository.scalar(conn,
+            "SELECT id FROM character_cash_storage WHERE character_id=101 AND status='STORED'");
+        var claim2 = featureDb.claimToInventory(101L, order2, 1);
+        assertCashCheck(checks, "OK".equals(claim2.code()) && claim2.changes().size() == 2,
+            "claim2 merged into existing stack and overflowed to new slot");
+        long serial2 = UnifiedGameLedgerRepository.scalar(conn,
+            "SELECT item_serial FROM character_inventory WHERE id=?", claim2.changes().get(1).item().id());
+        assertCashCheck(checks, serial2 > 0L && serial2 != serial1, "claim2 new stack has distinct serial");
+        assertCashCheck(checks, UnifiedGameLedgerRepository.scalar(conn, """
+            SELECT count(*) FROM economy_double_entry_journal j
+            JOIN economy_ledger_tx t ON t.tx_id=j.tx_id
+            WHERE t.request_key=? AND j.source_account='system:cash_storage'
+              AND j.sink_account='character:101' AND j.asset_type='ITEM:Cash_Potion'
+              AND j.item_uid=? AND j.side=1 AND j.delta_amount=2 AND j.balance_after=5
+            """, "cash-storage:claim:101:" + order2, serial1) == 1L,
+            "claim2 merge leg recorded with existing serial1 and afterStackCount=5");
+        assertCashCheck(checks, UnifiedGameLedgerRepository.scalar(conn, """
+            SELECT count(*) FROM economy_double_entry_journal j
+            JOIN economy_ledger_tx t ON t.tx_id=j.tx_id
+            WHERE t.request_key=? AND j.source_account='system:cash_storage'
+              AND j.sink_account='character:101' AND j.asset_type='ITEM:Cash_Potion'
+              AND j.item_uid=? AND j.side=1 AND j.delta_amount=1 AND j.balance_after=1
+            """, "cash-storage:claim:101:" + order2, serial2) == 1L,
+            "claim2 overflow leg recorded with new serial2 and afterStackCount=1");
+
+        // Legacy dirty item_serial=0 partial stack merge backfill
+        try (var st = conn.createStatement()) {
+          st.execute("UPDATE character_inventory SET stack_count=5 WHERE id=" + claim2.changes().get(1).item().id());
+          st.execute("""
+              INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,
+                item_id,item_row_id,grade,durability,stack_count,equipped,tab)
+              VALUES (101, 2, 2, 0, 0, 'Cash_Potion', 10, 'RARE', 100, 1, 0, 1)
+              """);
+          st.execute("""
+              INSERT INTO character_cash_storage(character_id,item_row_id,item_id,product_id,status,tab,slot_index,stack_count)
+              VALUES (101, 10, 'Cash_Potion', 'prod_mix_300', 'STORED', 'PURCHASE', 0, 2)
+              """);
+        }
+        long dirtyOrder = UnifiedGameLedgerRepository.scalar(conn,
+            "SELECT id FROM character_cash_storage WHERE character_id=101 AND status='STORED'");
+        var dirtyClaim = featureDb.claimToInventory(101L, dirtyOrder, 1);
+        assertCashCheck(checks, "OK".equals(dirtyClaim.code()), "dirty serial=0 merge claim succeeded");
+        long backfilledSerial = UnifiedGameLedgerRepository.scalar(conn,
+            "SELECT item_serial FROM character_inventory WHERE character_id=101 AND tab=1 AND slot_index=2");
+        assertCashCheck(checks, backfilledSerial > 0L, "dirty row item_serial backfilled to non-zero");
+        assertCashCheck(checks, UnifiedGameLedgerRepository.scalar(conn, """
+            SELECT count(*) FROM economy_double_entry_journal j
+            JOIN economy_ledger_tx t ON t.tx_id=j.tx_id
+            WHERE t.request_key=? AND j.item_uid=? AND j.side=1 AND j.delta_amount=2 AND j.balance_after=3
+            """, "cash-storage:claim:101:" + dirtyOrder, backfilledSerial) == 1L,
+            "dirty merge recorded with backfilled non-zero item_uid");
+
+        // Insufficient cash rejection writes 0 rows
+        long rowsBeforeFail = UnifiedGameLedgerRepository.scalar(conn,
+            "SELECT count(*) FROM economy_cash_double_entry_journal");
+        try (var st = conn.createStatement()) {
+          st.execute("UPDATE account SET cash_point=50 WHERE id=1");
+        }
+        var poor = service.purchase(1L, 101L, "prod_solo_mix");
+        assertCashCheck(checks, !poor.ok() && "NO_CASH".equals(poor.code()), "insufficient cash rejected");
+        assertCashCheck(checks, UnifiedGameLedgerRepository.scalar(conn,
+            "SELECT count(*) FROM economy_cash_double_entry_journal") == rowsBeforeFail,
+            "insufficient cash wrote 0 cash journal rows");
+      }
+    }
+  }
+
+  private static void verifyVanillaCashShopDirectPurchasesAndImmutability(int[] checks) throws Exception {
+    Path dir = Files.createTempDirectory("zenith-cash-direct-");
+    Path dbPath = dir.resolve("direct.db");
+    try (var db = new Database(dbPath.toString(), SoloBalance.VANILLA)) {
+      seedCashAndStorageSchema(db);
+      var service = new org.jfzr.feature.FeatureService(new org.jfzr.feature.FeatureDb(db));
+
+      // Non-solo FeatureLedger.purchase (300 CASH)
+      var vanillaBuy = service.purchase(1L, 101L, "prod_vanilla_300");
+      assertCashCheck(checks, vanillaBuy.ok() && vanillaBuy.cashAfter() == 700, "vanilla FeatureLedger purchase ok");
+
+      // Scenario B: InventoryCapacityDao.purchase (150 CASH) + SessionValuesDao.buyDye (80 CASH)
+      var capDao = new org.jfzr.data.dao.InventoryCapacityDao(db);
+      var expOk = capDao.purchase(101L, 1L, "expand-key-1");
+      assertCashCheck(checks, expOk.ok() && expOk.changed() && expOk.cash() == 550, "inventory expand purchase ok");
+
+      var sessionDao = new org.jfzr.data.dao.SessionValuesDao(db);
+      var dyeOk = sessionDao.buyDye(1L, 101L, 5001L);
+      assertCashCheck(checks, dyeOk.success() && dyeOk.cash() == 470, "dye point purchase ok");
+
+      try (var conn = db.open()) {
+        assertCashCheck(checks, UnifiedGameLedgerRepository.scalar(conn, """
+            SELECT count(*) FROM economy_cash_double_entry_journal
+            WHERE source_account='account:1' AND sink_account='system:cash_shop'
+              AND asset_type='CASH' AND side=-1 AND delta_amount=-300 AND balance_after=700
+            """) == 1L, "vanilla FeatureLedger CASH debit recorded");
+        assertCashCheck(checks, UnifiedGameLedgerRepository.scalar(conn, """
+            SELECT count(*) FROM economy_cash_double_entry_journal j
+            JOIN economy_cash_ledger_tx t ON t.tx_id=j.tx_id
+            WHERE t.request_key='inventory-expand:101:expand-key-1'
+              AND j.source_account='account:1' AND j.sink_account='system:inventory_expand'
+              AND j.asset_type='CASH' AND j.side=-1 AND j.delta_amount=-150 AND j.balance_after=550
+            """) == 1L, "InventoryCapacityDao CASH debit recorded with request_key");
+        assertCashCheck(checks, UnifiedGameLedgerRepository.scalar(conn, """
+            SELECT count(*) FROM economy_cash_double_entry_journal
+            WHERE source_account='account:1' AND sink_account='system:dye_point'
+              AND asset_type='CASH' AND side=-1 AND delta_amount=-80 AND balance_after=470
+            """) == 1L, "SessionValuesDao dye CASH debit recorded");
+
+        // Insufficient cash rejects direct purchases with 0 new rows
+        long beforePoor = UnifiedGameLedgerRepository.scalar(conn,
+            "SELECT count(*) FROM economy_cash_double_entry_journal");
+        try (var st = conn.createStatement()) {
+          st.execute("UPDATE account SET cash_point=10 WHERE id=1");
+          st.execute("INSERT INTO direct_purchase_product VALUES (3002, 200, 0, 6, 1, 1, 0, 0)");
+          st.execute("INSERT INTO inventory_expansion_product VALUES (1004, 3002)");
+        }
+        var expPoor = capDao.purchase(101L, 1L, "expand-key-poor");
+        var dyePoor = sessionDao.buyDye(1L, 101L, 5001L);
+        assertCashCheck(checks, !expPoor.ok() && "NO_CASH".equals(expPoor.code()), "poor expand rejected");
+        assertCashCheck(checks, !dyePoor.success(), "poor dye purchase rejected");
+        assertCashCheck(checks, UnifiedGameLedgerRepository.scalar(conn,
+            "SELECT count(*) FROM economy_cash_double_entry_journal") == beforePoor,
+            "poor direct purchases wrote 0 cash journal rows");
+
+        // Scenario C: Immutability triggers and deferred FK on economy_cash_double_entry_journal
+        String[] tamperSql = {
+            "DELETE FROM economy_cash_double_entry_journal",
+            "UPDATE economy_cash_double_entry_journal SET balance_after=0",
+            """
+            INSERT OR REPLACE INTO economy_cash_double_entry_journal
+            SELECT tx_id,timestamp_ms,source_account,sink_account,asset_type,delta_amount,
+                   reason_opcode,balance_after+1,pair_no,side
+            FROM economy_cash_double_entry_journal LIMIT 1
+            """,
+            "UPDATE economy_cash_ledger_tx SET timestamp_ms=0",
+            "DELETE FROM economy_cash_ledger_tx"
+        };
+        for (String sql : tamperSql) {
+          try (var st = conn.createStatement()) {
+            st.execute(sql);
+            throw new AssertionError("Cash journal tamper unexpectedly succeeded: " + sql);
+          } catch (SQLException expected) {
+            assertCashCheck(checks, expected.getMessage().contains("Immutable economy record"),
+                "cash immutability trigger blocked tamper: " + expected.getMessage());
+          }
+        }
+        try (var tx = new WriteTxn(conn); var st = conn.createStatement()) {
+          st.execute("""
+              INSERT INTO economy_cash_double_entry_journal
+              SELECT tx_id,timestamp_ms,source_account,sink_account,asset_type,delta_amount,
+                     reason_opcode,balance_after,9999,side
+              FROM economy_cash_double_entry_journal WHERE side=-1 LIMIT 1
+              """);
+          tx.commit();
+          throw new AssertionError("Single-sided cash journal insert unexpectedly committed");
+        } catch (SQLException expected) {
+          assertCashCheck(checks, expected.getMessage().contains("FOREIGN KEY"),
+              "cash deferred FK blocked single-sided insert");
+        }
+        assertCashCheck(checks, UnifiedGameLedgerRepository.scalar(conn,
+            "SELECT count(*) FROM (SELECT tx_id,pair_no FROM economy_cash_double_entry_journal"
+                + " GROUP BY tx_id,pair_no HAVING count(*)<>2 OR sum(delta_amount)<>0)") == 0L,
+            "all cash double-entry pairs strictly balanced");
+        assertCashCheck(checks, UnifiedGameLedgerRepository.scalar(conn,
+            "SELECT count(*) FROM pragma_foreign_key_check") == 0L,
+            "clean foreign keys after cash journal checks");
+      }
+    }
   }
 }

@@ -217,7 +217,8 @@ public final class MailService {
       throw new IllegalArgumentException("Mail is no longer claimable");
     }
     long[] meta = readMetaCurrencies(conn, id);
-    String escrow = OrdinaryMailJournal.bookedEscrow(conn, owner, mail);
+    List<EscrowedItemSpec> heldItems = loadHeldAttachments(conn, id);
+    var escrow = OrdinaryMailJournal.bookedEscrow(conn, owner, mail, meta[0], heldItems);
     boolean milestone = db.solo().enabled() && UnifiedGameLedgerRepository.enabled()
         && mail.gold() > 0 && matchesMilestone(conn, owner, mail);
     long before = milestone ? EconomyTransaction.wallet(conn, owner) : 0L;
@@ -225,11 +226,10 @@ public final class MailService {
     long goldAfter = EconomyTransaction.gold(conn, owner, mail.gold());
     long diaAfter = TradeModels.adjustCharacterCurrency(conn, owner, "dia", meta[0]);
     long quartzAfter = adjustQuartz(conn, owner, meta[1]);
-    List<EscrowedItemSpec> heldItems = loadHeldAttachments(conn, id);
     List<FeatureDb.InventoryChange> grants = heldItems.isEmpty()
         ? grantLegacyItem(conn, owner, mail)
         : restoreEscrowedItems(conn, owner, id, heldItems);
-    recordClaimJournals(conn, owner, mail, before, goldAfter, heldCount, milestone, escrow, grants);
+    recordClaimJournals(conn, owner, mail, before, goldAfter, diaAfter, heldCount, milestone, escrow, grants);
     EconomyTransaction.change(
         conn, "UPDATE mail_currency_meta SET claimed_at=unixepoch() WHERE mail_id=?", id);
     return new ClaimDetail(goldAfter, diaAfter, quartzAfter, List.copyOf(grants));

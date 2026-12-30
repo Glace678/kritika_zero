@@ -13,7 +13,25 @@ final class Phase9ResponseData {
 
   record Cube(int index, int grade, String stat, float value) {}
 
-  record Pet(long serial, String id, int level, long ready, boolean repeat) {}
+  record RewardItem(String itemId, int quantity, long serial, String grade) {}
+
+  record Pet(
+      long serial,
+      String id,
+      int level,
+      long ready,
+      boolean repeat,
+      List<RewardItem> rewards,
+      List<RewardItem> specialRewards) {
+    Pet {
+      rewards = rewards == null ? List.of() : List.copyOf(rewards);
+      specialRewards = specialRewards == null ? List.of() : List.copyOf(specialRewards);
+    }
+
+    Pet(long serial, String id, int level, long ready, boolean repeat) {
+      this(serial, id, level, ready, repeat, List.of(), List.of());
+    }
+  }
 
   String crest = "";
   int points, group;
@@ -25,4 +43,19 @@ final class Phase9ResponseData {
   boolean forceSaved;
   Phase9Auction.View market = Phase9Auction.View.none();
   Pet pet;
+  private final List<Pet> petSlots = new ArrayList<>();
+
+  void recordPet(Pet slotState) {
+    pet = slotState;
+    if (slotState != null) {
+      petSlots.add(slotState);
+    }
+  }
+
+  List<Pet> petSlots() {
+    if (!petSlots.isEmpty()) {
+      return List.copyOf(petSlots);
+    }
+    return pet == null ? List.of() : List.of(pet);
+  }
 }
