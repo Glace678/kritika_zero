@@ -14,8 +14,16 @@ final class GmMailOperations {
   static final long MAX_BATCH_GOLD = 10_000_000_000L;
   static final long MAX_BATCH_ITEM_QTY = 100_000L;
   private static final String BATCH_ID_PREFIX = "mail_batch_";
+  private static final long IDEMPOTENCY_TTL_SECONDS = 2_592_000L;
 
-  private record SendOutcome(Map<String, Object> response, String quotaError) {}
+  private record SendOutcome(
+      Map<String, Object> response,
+      String quotaError,
+      int recipients,
+      long totalGold,
+      long totalQty,
+      long nowNs,
+      boolean replayed) {}
 
   private final GmOperationServices services;
   private final GmMailQuota mailQuota = new GmMailQuota();
@@ -233,6 +241,88 @@ final class GmMailOperations {
     return value;
   }
 
+  private static String parseRequestKey(Map<String, String> args) {
+    String raw = args.get("request_key");
+    if (raw == null) {
+      return null;
+    }
+    check(!hasControlChars(raw, false), "request_key");
+    String key = raw.strip();
+    check(!key.isEmpty() && key.length() <= 64 && key.matches("[A-Za-z0-9_.:-]+"), "request_key");
+    return key;
+  }
+
+  private static String joinMailIds(List<Long> mailIds) {
+    StringJoiner joiner = new StringJoiner(",");
+    for (Long id : mailIds) {
+      joiner.add(Long.toString(id));
+    }
+    return joiner.toString();
+  }
+
+  private static List<Long> parseMailIds(String raw) {
+    if (raw == null || raw.isBlank()) {
+      return List.of();
+    }
+    String[] parts = raw.split(",");
+    List<Long> mailIds = new ArrayList<>(parts.length);
+    for (String part : parts) {
+      mailIds.add(Long.parseLong(part.strip()));
+    }
+    return mailIds;
+  }
+
+  private static SendOutcome lookupIdempotency(
+      Connection connection, AdminAuth.Login user, String requestKey, String payloadHash)
+      throws SQLException {
+    var existingRows =
+        rows(
+            connection,
+            "SELECT actor, payload_hash, batch_id, audit_id, sent_count, mail_ids "
+                + "FROM p9_gm_mail_idempotency WHERE request_key=?",
+            requestKey);
+    if (existingRows.isEmpty()) {
+      return null;
+    }
+    var row = existingRows.getFirst();
+    String actor = String.valueOf(row.get("actor"));
+    String storedHash = String.valueOf(row.get("payload_hash"));
+    check(user.user().equals(actor) && payloadHash.equals(storedHash), "idempotency_key_conflict");
+    List<Long> mailIds = parseMailIds(String.valueOf(row.get("mail_ids")));
+    long auditId = ((Number) row.get("audit_id")).longValue();
+    String batchId = String.valueOf(row.get("batch_id"));
+    return new SendOutcome(mailResponse(mailIds, auditId, batchId), null, 0, 0L, 0L, 0L, true);
+  }
+
+  private static void recordIdempotency(
+      Connection connection,
+      String requestKey,
+      String actor,
+      String payloadHash,
+      String batchId,
+      long auditId,
+      List<Long> mailIds,
+      long at)
+      throws SQLException {
+    update(
+        connection,
+        "DELETE FROM p9_gm_mail_idempotency WHERE created_at < ?",
+        at - IDEMPOTENCY_TTL_SECONDS);
+    update(
+        connection,
+        "INSERT INTO p9_gm_mail_idempotency("
+            + "request_key, actor, payload_hash, batch_id, audit_id, sent_count, mail_ids, created_at)"
+            + " VALUES(?,?,?,?,?,?,?,?)",
+        requestKey,
+        actor,
+        payloadHash,
+        batchId,
+        auditId,
+        mailIds.size(),
+        joinMailIds(mailIds),
+        at);
+  }
+
   private SendOutcome commitSendMail(
       Connection connection,
       AdminAuth.Login user,
@@ -241,9 +331,32 @@ final class GmMailOperations {
       String message,
       long gold,
       String item,
-      long qty)
+      long qty,
+      String requestKey)
       throws Exception {
     GmDataOperations.ensureSchema(connection);
+    String payloadHash = null;
+    if (requestKey != null) {
+      payloadHash =
+          sha(
+              user.user()
+                  + "|"
+                  + owner
+                  + "|"
+                  + title
+                  + "|"
+                  + message
+                  + "|"
+                  + gold
+                  + "|"
+                  + item
+                  + "|"
+                  + qty);
+      SendOutcome replayed = lookupIdempotency(connection, user, requestKey, payloadHash);
+      if (replayed != null) {
+        return replayed;
+      }
+    }
     requireKnownItem(connection, item);
     ensureMailTable(connection);
     List<Long> recipients = mailRecipients(connection, owner);
@@ -268,7 +381,7 @@ final class GmMailOperations {
               "totalGold", totalGold,
               "totalQty", totalQty),
           null);
-      return new SendOutcome(null, "mail_quota_exceeded");
+      return new SendOutcome(null, "mail_quota_exceeded", 0, 0L, 0L, 0L, false);
     }
     long at = now();
     long minExisting = scalar(connection, "SELECT COALESCE(MIN(milestone), 0) FROM track2_mail");
@@ -298,8 +411,18 @@ final class GmMailOperations {
             Map.of("recipients", recipients.size()),
             after,
             batchId);
-    mailQuota.record(user, recipients.size(), totalGold, totalQty, nowNs);
-    return new SendOutcome(mailResponse(mailIds, auditId, batchId), null);
+    if (requestKey != null) {
+      recordIdempotency(
+          connection, requestKey, user.user(), payloadHash, batchId, auditId, mailIds, at);
+    }
+    return new SendOutcome(
+        mailResponse(mailIds, auditId, batchId),
+        null,
+        recipients.size(),
+        totalGold,
+        totalQty,
+        nowNs,
+        false);
   }
 
   Map<String, Object> sendMail(AdminAuth.Login user, Map<String, String> args)
@@ -311,12 +434,24 @@ final class GmMailOperations {
     final String item = mailField(args, "item", "", 80, false);
     long qty = item.isEmpty() ? 0 : number(args, "qty", 1, 9999);
     check(gold > 0 || !item.isEmpty(), "empty_mail_attachment");
+    final String requestKey = parseRequestKey(args);
 
     SendOutcome outcome =
         services.sql().write(
             true,
             connection ->
-                commitSendMail(connection, user, owner, title, message, gold, item, qty));
+                commitSendMail(
+                    connection, user, owner, title, message, gold, item, qty, requestKey),
+            committed -> {
+              if (committed.quotaError() == null && !committed.replayed()) {
+                mailQuota.record(
+                    user,
+                    committed.recipients(),
+                    committed.totalGold(),
+                    committed.totalQty(),
+                    committed.nowNs());
+              }
+            });
     if (outcome.quotaError() != null) {
       throw new IllegalArgumentException(outcome.quotaError());
     }
@@ -345,6 +480,7 @@ final class GmMailOperations {
         true,
         connection -> {
           GmDataOperations.ensureSchema(connection);
+          check(tableExists(connection, "track2_mail"), "mail_not_recallable");
           int recalledCount =
               update(
                   connection,
@@ -435,8 +571,9 @@ final class GmMailOperations {
 
   Map<String, Object> recallMail(AdminAuth.Login user, Map<String, String> args)
       throws Exception {
-    if (args.containsKey("batch_id")) {
-      return recallMailBatch(user, args.get("batch_id"));
+    String rawBatchId = args.get("batch_id");
+    if (rawBatchId != null && !rawBatchId.isBlank()) {
+      return recallMailBatch(user, rawBatchId);
     }
     long mailId = number(args, "mail_id", 1, Integer.MAX_VALUE);
     return services.sql().write(
