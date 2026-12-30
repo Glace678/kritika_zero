@@ -127,8 +127,8 @@ public final class PhaseDEconomyRegression {
     service.putCurrency(2L, tradeId, "DIA", 40L);
     service.putCurrency(2L, tradeId, "GOLD", 125L);
     check(service.listEscrowedCurrency(tradeId).size() == 4, "editing an offer replaces its amount");
-    service.firstConfirm(1L, tradeId);
-    var result = service.secondConfirmAndSettle(2L, tradeId);
+    var confirmed = service.firstConfirm(1L, tradeId, service.getSession(tradeId).version());
+    var result = service.secondConfirmAndSettle(2L, tradeId, confirmed.version());
     check(result.itemsMovedToInitiator() == 1 && result.itemsMovedToPartner() == 1, "both items moved");
     check(result.initiatorGoldAfter() == 4825 && result.partnerGoldAfter() == 5175, "cash balances");
     check(result.initiatorDiaAfter() == 838 && result.partnerDiaAfter() == 1150, "diamond balances");
@@ -307,10 +307,11 @@ public final class PhaseDEconomyRegression {
     svc.putCurrency(1L, tid, "GOLD", 300L);
     svc.putCurrency(1L, tid, "DIA", 200L);
     svc.putCurrency(2L, tid, "GOLD", 100L);
-    s = svc.firstConfirm(1L, tid);
+    s = svc.firstConfirm(1L, tid, svc.getSession(tid).version());
     check("FIRST_CONFIRMED".equals(s.status()), "first confirm");
-    expectFail(() -> svc.secondConfirmAndSettle(1L, tid), "same party double confirm rejected");
-    var res = svc.secondConfirmAndSettle(2L, tid);
+    int confirmedVersion = s.version();
+    expectFail(() -> svc.secondConfirmAndSettle(1L, tid, confirmedVersion), "same party double confirm rejected");
+    var res = svc.secondConfirmAndSettle(2L, tid, confirmedVersion);
     check("COMMITTED".equals(res.status()) && res.itemsMovedToInitiator() == 1
         && res.itemsMovedToPartner() == 1, "settled");
     check(res.diaFee() == 10L && res.initiatorGoldAfter() == 4800L
@@ -369,8 +370,8 @@ public final class PhaseDEconomyRegression {
       svc.putItem(2L, tid, 0, 0, 1, 2001L);
       svc.putCurrencyOffer(1L, tid, 200L, 40L);
       svc.putCurrencyOffer(2L, tid, 50L, 20L);
-      svc.firstConfirm(1L, tid);
-      var res = svc.secondConfirmAndSettle(2L, tid);
+      var confirmed = svc.firstConfirm(1L, tid, svc.getSession(tid).version());
+      var res = svc.secondConfirmAndSettle(2L, tid, confirmed.version());
       check("COMMITTED".equals(res.status()) && res.itemsMovedToInitiator() == 1
           && res.itemsMovedToPartner() == 1, "authorized trade settled");
       check(res.diaFee() == 3L, "authorized trade dia fee=3");
@@ -398,14 +399,15 @@ public final class PhaseDEconomyRegression {
     var s = svc.beginOpenTrade(1L, 2L, "Bob");
     svc.putItem(1L, s.tradeId(), 3, 0, 3, 0L);
     svc.putCurrency(1L, s.tradeId(), "GOLD", 200L);
-    svc.firstConfirm(1L, s.tradeId());
+    var confirmed = svc.firstConfirm(1L, s.tradeId(), svc.getSession(s.tradeId()).version());
     var gate = new CountDownLatch(1);
     var wins = new AtomicInteger();
     var losses = new AtomicInteger();
     try (var pool = Executors.newFixedThreadPool(2)) {
       String tid = s.tradeId();
-      var f1 = pool.submit(() -> raceSettle(svc, tid, gate, wins, losses));
-      var f2 = pool.submit(() -> raceSettle(svc, tid, gate, wins, losses));
+      int confirmedVer = confirmed.version();
+      var f1 = pool.submit(() -> raceSettle(svc, tid, confirmedVer, gate, wins, losses));
+      var f2 = pool.submit(() -> raceSettle(svc, tid, confirmedVer, gate, wins, losses));
       gate.countDown();
       f1.get();
       f2.get();
@@ -429,10 +431,11 @@ public final class PhaseDEconomyRegression {
   }
 
   private static void raceSettle(
-      TradeTransactionService svc, String tid, CountDownLatch gate, AtomicInteger wins, AtomicInteger losses) {
+      TradeTransactionService svc, String tid, int expectedVersion,
+      CountDownLatch gate, AtomicInteger wins, AtomicInteger losses) {
     try {
       gate.await();
-      svc.secondConfirmAndSettle(2L, tid);
+      svc.secondConfirmAndSettle(2L, tid, expectedVersion);
       wins.incrementAndGet();
     } catch (Exception ex) {
       losses.incrementAndGet();
@@ -647,8 +650,8 @@ public final class PhaseDEconomyRegression {
       var svc = new TradeTransactionService(db);
       String tradeId = setupProbe2Collision(db, svc);
       exec(db, "UPDATE trade_sessions SET offer_updated_ms = 0 WHERE trade_id='" + tradeId + "'");
-      svc.firstConfirm(1L, tradeId);
-      var res = svc.secondConfirmAndSettle(2L, tradeId);
+      var confirmed = svc.firstConfirm(1L, tradeId, svc.getSession(tradeId).version());
+      var res = svc.secondConfirmAndSettle(2L, tradeId, confirmed.version());
       check("COMMITTED".equals(res.status()) && res.itemsMovedToPartner() == 1, "probe2 collision settle committed");
       check(res.initiatorGoldAfter() == 4500L && res.partnerGoldAfter() == 5500L, "probe2 settle gold moved");
       check(scalar(db, "SELECT item_serial_hi FROM character_inventory WHERE character_id=2 AND item_id='Equip_Blade_01'") == 0x50000000L,
@@ -860,8 +863,9 @@ public final class PhaseDEconomyRegression {
     trade.putCurrency(1L, settleSession.tradeId(), "GOLD", 50L);
     assertSnapshotHeld(db, uid, "trade settle escrow");
     exec(db, "UPDATE trade_sessions SET offer_updated_ms = 0 WHERE trade_id='" + settleSession.tradeId() + "'");
-    trade.firstConfirm(2L, settleSession.tradeId());
-    trade.secondConfirmAndSettle(1L, settleSession.tradeId());
+    var confirmed = trade.firstConfirm(2L, settleSession.tradeId(),
+        trade.getSession(settleSession.tradeId()).version());
+    trade.secondConfirmAndSettle(1L, settleSession.tradeId(), confirmed.version());
     long aliceInvId = assertEquipmentPreserved(db, uid, 1L, bobReturnedId, "trade settle");
     check(totalGold(db) == goldBeforeTrade, "trade settle gold conserved");
 
@@ -2107,8 +2111,8 @@ public final class PhaseDEconomyRegression {
           + ",'Equip_Blade_01',10,'010101','RARE',100.0,60,1,0,NULL,0,0,500,0,0,0,500,1000,99999,'ACTIVE')");
       exec(db, "INSERT INTO economy_escrow_pity(item_uid,old_misses,ledger_level,ledger_misses) "
           + "VALUES(" + (seqBase + 2L) + ",1,1,1)");
-      trade.firstConfirm(1L, t1.tradeId());
-      trade.secondConfirmAndSettle(2L, t1.tradeId());
+      var confirmed1 = trade.firstConfirm(1L, t1.tradeId(), trade.getSession(t1.tradeId()).version());
+      trade.secondConfirmAndSettle(2L, t1.tradeId(), confirmed1.version());
       long newUid1 = assertRekeyedEquipIntact(db, 2L, uid1, 3L, "CAROL_T1", "trade commit collision");
       check(newUid1 == seqBase + 3L, "reallocation skipped held mail/auction/snapshot UIDs");
       exec(db, "DELETE FROM economy_escrow_pity WHERE item_uid=" + (seqBase + 2L));
@@ -2438,8 +2442,9 @@ public final class PhaseDEconomyRegression {
       var settleSess = trade.beginOpenTrade(1L, 2L, "Bob");
       trade.putItem(1L, settleSess.tradeId(), 0, slot1, 1, tradeUid);
       assertExtendedSnapshotHeld(db, tradeUid, tradeRow1, "trade settle escrow");
-      trade.firstConfirm(1L, settleSess.tradeId());
-      trade.secondConfirmAndSettle(2L, settleSess.tradeId());
+      var confirmedSettle = trade.firstConfirm(1L, settleSess.tradeId(),
+          trade.getSession(settleSess.tradeId()).version());
+      trade.secondConfirmAndSettle(2L, settleSess.tradeId(), confirmedSettle.version());
       assertExtendedMetadataRestored(db, tradeUid, 2L, tradeRow1, "trade settle");
 
       // 2. Ordinary mail: send & claim (Alice -> Bob).

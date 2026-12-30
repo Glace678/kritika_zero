@@ -25,7 +25,10 @@ import org.slf4j.LoggerFactory;
 public final class TradeTransactionService {
   private static final Logger log = LoggerFactory.getLogger(TradeTransactionService.class);
   public static final String CONFIRM_COOLDOWN_MS_PROP = "jfzr.trade.confirmCooldownMs";
+  public static final String ALLOW_LEGACY_ZERO_BYTE_CONFIRM_PROP =
+      "jfzr.trade.allowLegacyZeroByteConfirm";
   public static final long DEFAULT_CONFIRM_COOLDOWN_MS = 3000L;
+  public static final long MIN_CONFIRM_COOLDOWN_MS = 1000L;
   private static final int DIA_FEE_DIVISOR = 20;
   public static final long DEFAULT_PENDING_TTL_SEC = 60L;
   public static final long DEFAULT_OPEN_TTL_SEC = 300L;
@@ -58,13 +61,17 @@ public final class TradeTransactionService {
     return clock.millis();
   }
 
+  public static boolean allowLegacyZeroByteConfirm() {
+    return "true".equals(System.getProperty(ALLOW_LEGACY_ZERO_BYTE_CONFIRM_PROP));
+  }
+
   private static long resolveConfirmCooldownMs() {
     String raw = System.getProperty(CONFIRM_COOLDOWN_MS_PROP);
     if (raw == null || raw.isBlank()) {
       return DEFAULT_CONFIRM_COOLDOWN_MS;
     }
     try {
-      return Math.max(0L, Long.parseLong(raw.trim()));
+      return Math.max(MIN_CONFIRM_COOLDOWN_MS, Long.parseLong(raw.trim()));
     } catch (NumberFormatException ignored) {
       return DEFAULT_CONFIRM_COOLDOWN_MS;
     }
@@ -357,6 +364,9 @@ public final class TradeTransactionService {
   }
 
   public TradeSession firstConfirm(long actorId, String tradeId) throws Exception {
+    if (!allowLegacyZeroByteConfirm()) {
+      throw new IllegalArgumentException("Expected trade version is required");
+    }
     return firstConfirmInternal(actorId, tradeId, null);
   }
 
@@ -373,6 +383,7 @@ public final class TradeTransactionService {
     if (actorId <= 0L || tradeId == null || tradeId.isBlank()) {
       throw new IllegalArgumentException("Invalid first confirmation");
     }
+    boolean legacyUnversioned = expectedVersion == null;
     return TradeModels.runImmediate(
         db,
         connection -> {
@@ -382,20 +393,28 @@ public final class TradeTransactionService {
             throw new IllegalArgumentException("Trade is not open for confirmation");
           }
           long nowMs = nowMillis();
-          requireCooldownElapsed(session, nowMs);
-          int updated =
-              updateFirstConfirm(connection, actorId, tradeId, nowMs / 1000L, expectedVersion);
+          requireCooldownElapsed(session, nowMs, legacyUnversioned);
+          int updated = legacyUnversioned
+              ? updateFirstConfirmLegacyUnversioned(connection, actorId, tradeId, nowMs / 1000L)
+              : updateFirstConfirm(connection, actorId, tradeId, nowMs / 1000L, expectedVersion);
           if (updated != 1) {
             throw new IllegalStateException(
-                expectedVersion != null
-                    ? "Trade version mismatch"
-                    : "Trade confirmation raced concurrently");
+                legacyUnversioned
+                    ? "Trade confirmation raced concurrently"
+                    : "Trade version mismatch");
+          }
+          if (legacyUnversioned) {
+            log.warn("[trade] legacy unversioned confirm used: tradeId={} actorId={}",
+                tradeId, actorId);
           }
           return loadSession(connection, tradeId);
         });
   }
 
   public SettlementResult secondConfirmAndSettle(long actorId, String tradeId) throws Exception {
+    if (!allowLegacyZeroByteConfirm()) {
+      throw new IllegalArgumentException("Expected trade version is required");
+    }
     return secondConfirmInternal(actorId, tradeId, null);
   }
 
@@ -412,6 +431,7 @@ public final class TradeTransactionService {
     if (actorId <= 0L || tradeId == null || tradeId.isBlank()) {
       throw new IllegalArgumentException("Invalid final confirmation");
     }
+    boolean legacyUnversioned = expectedVersion == null;
     return TradeModels.runImmediate(
         db,
         connection -> {
@@ -423,21 +443,29 @@ public final class TradeTransactionService {
             throw new IllegalArgumentException("Trade requires counterparty confirmation");
           }
           long nowMs = nowMillis();
-          requireCooldownElapsed(session, nowMs);
-          int claimed =
-              updateSecondConfirm(connection, actorId, tradeId, nowMs / 1000L, expectedVersion);
+          requireCooldownElapsed(session, nowMs, legacyUnversioned);
+          int claimed = legacyUnversioned
+              ? updateSecondConfirmLegacyUnversioned(connection, actorId, tradeId, nowMs / 1000L)
+              : updateSecondConfirm(connection, actorId, tradeId, nowMs / 1000L, expectedVersion);
           if (claimed != 1) {
             throw new IllegalStateException(
-                expectedVersion != null
-                    ? "Trade version mismatch"
-                    : "Trade settlement already claimed");
+                legacyUnversioned
+                    ? "Trade settlement already claimed"
+                    : "Trade version mismatch");
+          }
+          if (legacyUnversioned) {
+            log.warn("[trade] legacy unversioned confirm used: tradeId={} actorId={}",
+                tradeId, actorId);
           }
           return TradeSettlement.commit(connection, session);
         });
   }
 
-  private void requireCooldownElapsed(TradeSession session, long nowMs) {
-    long cooldownMs = confirmCooldownMs();
+  private void requireCooldownElapsed(
+      TradeSession session, long nowMs, boolean legacyUnversioned) {
+    long cooldownMs = legacyUnversioned
+        ? Math.max(confirmCooldownMs(), DEFAULT_CONFIRM_COOLDOWN_MS)
+        : confirmCooldownMs();
     if (cooldownMs <= 0L || session.offerUpdatedMs() <= 0L) {
       return;
     }

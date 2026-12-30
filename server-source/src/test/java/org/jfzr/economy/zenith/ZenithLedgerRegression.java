@@ -1002,11 +1002,12 @@ public final class ZenithLedgerRegression {
       Session onlineBob = new Session("wire-b", chB, null);
       onlineBob.account("LedgerBob");
       onlineBob.characterId(2);
+      // 1. Default strict mode: 0-byte confirm rejected, 4-byte valid version allowed.
       for (int op : new int[] {0xD57C, 0x5005}) {
-        Packet emptyLocal = TradeWire.decode(fx.alice, new Packet(op, new byte[0]));
-        fx.check(emptyLocal != null && emptyLocal.bodyLength() == 0, "local 0-byte confirm allowed");
-        Packet emptyOnline = TradeWire.decode(onlineAlice, LedgerFixture.signed(op, new byte[0]));
-        fx.check(emptyOnline != null && emptyOnline.bodyLength() == 0, "online 0-byte confirm allowed");
+        fx.check(TradeWire.decode(fx.alice, new Packet(op, new byte[0])) == null,
+            "local 0-byte confirm rejected by default");
+        fx.check(TradeWire.decode(onlineAlice, LedgerFixture.signed(op, new byte[0])) == null,
+            "online 0-byte confirm rejected by default");
         for (int ver : new int[] {0, 1, Integer.MAX_VALUE}) {
           byte[] payload = new PacketWriter().u32(ver).toByteArray();
           Packet okLocal = TradeWire.decode(fx.alice, new Packet(op, payload));
@@ -1055,6 +1056,13 @@ public final class ZenithLedgerRegression {
         fx.check(Integer.valueOf(100).equals(putRes.get("Gold")), "online putGold escrowed");
         var active = svc.getActiveTradeForCharacter(1L);
         int ver = active.version();
+        var zeroFirst = new HashMap<String, Object>();
+        P12SocialService.handleWave3(dao, 1, onlineAlice, "TradeSystem",
+            LedgerFixture.signed(0xD57C, new byte[0]), zeroFirst);
+        fx.check(Integer.valueOf(1).equals(zeroFirst.get("Result")),
+            "online 0-byte firstConfirm rejected in default strict mode");
+        fx.exec("UPDATE trade_sessions SET offer_updated_ms = offer_updated_ms - 1500 WHERE trade_id=?",
+            active.tradeId());
         var staleFirst = new HashMap<String, Object>();
         P12SocialService.handleWave3(dao, 1, onlineAlice, "TradeSystem",
             LedgerFixture.signed(0xD57C, ints(ver - 1)), staleFirst);
@@ -1076,7 +1084,62 @@ public final class ZenithLedgerRegression {
         fx.check(fx.value("SELECT gold FROM game_character WHERE id=1") == goldA0 - 100L
             && fx.value("SELECT gold FROM game_character WHERE id=2") == goldB0 + 100L,
             "online versioned trade gold conserved");
+
+        // 2. Controlled legacy compat mode: 0-byte allowed with non-zeroable 3000ms cooldown.
+        System.setProperty(TradeTransactionService.ALLOW_LEGACY_ZERO_BYTE_CONFIRM_PROP, "true");
+        for (int op : new int[] {0xD57C, 0x5005}) {
+          Packet emptyLocal = TradeWire.decode(fx.alice, new Packet(op, new byte[0]));
+          fx.check(emptyLocal != null && emptyLocal.bodyLength() == 0,
+              "local 0-byte confirm allowed in compat mode");
+          Packet emptyOnline = TradeWire.decode(onlineAlice, LedgerFixture.signed(op, new byte[0]));
+          fx.check(emptyOnline != null && emptyOnline.bodyLength() == 0,
+              "online 0-byte confirm allowed in compat mode");
+          byte[] payload = new PacketWriter().u32(1).toByteArray();
+          Packet okOnline = TradeWire.decode(onlineAlice, LedgerFixture.signed(op, payload));
+          fx.check(okOnline != null && okOnline.bodyLength() == 4,
+              "online 4-byte confirm still allowed in compat mode");
+        }
+        var openLegacy = new HashMap<String, Object>();
+        P12SocialService.handleWave3(dao, 1, onlineAlice, "TradeSystem",
+            LedgerFixture.signed(0xFDC8, RoleListBuilder.wstr("LedgerBob")), openLegacy);
+        var ansLegacy = new HashMap<String, Object>();
+        P12SocialService.handleWave3(dao, 2, onlineBob, "TradeSystem",
+            LedgerFixture.signed(0xA631, ints(0)), ansLegacy);
+        var putLegacy = new HashMap<String, Object>();
+        P12SocialService.handleWave3(dao, 1, onlineAlice, "TradeSystem",
+            LedgerFixture.signed(0x410E, ints(50, 0)), putLegacy);
+        var legacyActive = svc.getActiveTradeForCharacter(1L);
+        int legacyVer = legacyActive.version();
+        fx.exec("UPDATE trade_sessions SET offer_updated_ms = ? WHERE trade_id=?",
+            System.currentTimeMillis() - 1500L, legacyActive.tradeId());
+        var cooledLegacy = new HashMap<String, Object>();
+        P12SocialService.handleWave3(dao, 2, onlineBob, "TradeSystem",
+            LedgerFixture.signed(0xD57C, new byte[0]), cooledLegacy);
+        fx.check(Integer.valueOf(1).equals(cooledLegacy.get("Result")),
+            "compat 0-byte confirm blocked during 3000ms non-zeroable cooldown");
+        fx.check("OPEN".equals(svc.getSession(legacyActive.tradeId()).status()),
+            "compat session stays OPEN during cooldown");
+        fx.exec("UPDATE trade_sessions SET offer_updated_ms = ? WHERE trade_id=?",
+            System.currentTimeMillis() - 3500L, legacyActive.tradeId());
+        var staleCompat = new HashMap<String, Object>();
+        P12SocialService.handleWave3(dao, 2, onlineBob, "TradeSystem",
+            LedgerFixture.signed(0xD57C, ints(legacyVer - 1)), staleCompat);
+        fx.check(Integer.valueOf(1).equals(staleCompat.get("Result")),
+            "compat 4-byte stale version still rejected");
+        var okLegacyFirst = new HashMap<String, Object>();
+        P12SocialService.handleWave3(dao, 2, onlineBob, "TradeSystem",
+            LedgerFixture.signed(0xD57C, new byte[0]), okLegacyFirst);
+        fx.check("LedgerBob".equals(okLegacyFirst.get("Confirmer")),
+            "compat 0-byte firstConfirm succeeds after 3000ms");
+        var okLegacySecond = new HashMap<String, Object>();
+        P12SocialService.handleWave3(dao, 1, onlineAlice, "TradeSystem",
+            LedgerFixture.signed(0x5005, new byte[0]), okLegacySecond);
+        fx.check(Integer.valueOf(0).equals(okLegacySecond.get("Result")),
+            "compat 0-byte secondConfirm settles after 3000ms");
+        fx.check("COMMITTED".equals(svc.getSession(legacyActive.tradeId()).status()),
+            "compat trade committed");
       } finally {
+        System.clearProperty(TradeTransactionService.ALLOW_LEGACY_ZERO_BYTE_CONFIRM_PROP);
         System.clearProperty(TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP);
       }
     } finally {
