@@ -263,6 +263,64 @@ public final class QuestSceneDao {
     return entries;
   }
 
+  public List<DynamicSpawn> dynamicSpawns(
+      long characterId, String stageId, String sectorId, int difficulty) {
+    if (characterId <= 0L || stageId == null || stageId.isBlank()
+        || sectorId == null || sectorId.isBlank()) {
+      return List.of();
+    }
+    QuestDao.Snapshot snapshot = new QuestDao(this.db).snapshot(characterId);
+    QuestRulesDao questRulesDao = new QuestRulesDao(this.db);
+    QuestRuntimeDao questRuntimeDao = new QuestRuntimeDao(this.db);
+    List<DynamicSpawn> spawns = new ArrayList<>();
+    try (Connection connection = this.db.open()) {
+      for (QuestDao.Active active : snapshot.active()) {
+        if (!"ACCEPTED".equals(active.state()) || !hasOutstandingObjective(active, stageId)) {
+          continue;
+        }
+        QuestRulesDao.Rule rule = questRulesDao.find(active.questId());
+        if (rule == null || !questRuntimeDao.allowsDifficulty(active.questId(), difficulty)) {
+          continue;
+        }
+        spawns.addAll(configuredSpawns(connection, rule, stageId, sectorId, difficulty));
+      }
+      return List.copyOf(spawns);
+    } catch (Exception failure) {
+      throw new IllegalStateException("Resolve quest dynamic spawns failed", failure);
+    }
+  }
+
+  public static Set<String> regularSpawnNpcs(Connection connection, String stageId)
+      throws Exception {
+    if (stageId == null || stageId.isBlank()) {
+      return Set.of();
+    }
+    Set<String> npcs = new HashSet<>();
+    for (Placement placement : placements(connection, stageId)) {
+      if (placement.npc() != null && !placement.npc().isBlank()) {
+        npcs.add(placement.npc());
+      }
+    }
+    return Set.copyOf(npcs);
+  }
+
+  private static boolean hasOutstandingObjective(QuestDao.Active active, String stageId) {
+    if (active.objectives().isEmpty() && active.stages().isEmpty()) {
+      return true;
+    }
+    for (QuestDao.Objective objective : active.objectives()) {
+      if (objective.remaining() > 0 && approved(objective.approvedStages(), stageId)) {
+        return true;
+      }
+    }
+    for (QuestDao.StageObjective stage : active.stages()) {
+      if ((stage.clear() > 0 || stage.enter() > 0) && stageId.equals(stage.stage())) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   private static record Placement(String npc, String sector) {}
 
   public static record Scenery(
@@ -279,6 +337,78 @@ public final class QuestSceneDao {
       float sy,
       float sz) {}
 
+  public static record DynamicSpawn(
+      String questId, String kind, String npcId, String stageId, String sectorId,
+      float x, float y, float z, float dx, float dy, float dz, float sx, float sy, float sz) {}
+
+  private static List<DynamicSpawn> configuredSpawns(
+      Connection connection, QuestRulesDao.Rule rule, String stageId, String sectorId,
+      int difficulty) throws Exception {
+    List<DynamicSpawn> spawns = new ArrayList<>();
+    for (QuestRulesDao.Value value : rule.root().child("CreateNpcInfos").children()) {
+      QuestRulesDao.Value info = value.child("SectorInfo");
+      String infoSector = info.value("SectorId");
+      if (!stageId.equals(info.value("StageId")) || infoSector.isBlank()
+          || (sectorId != null && !sectorId.equals(infoSector))
+          || !allowsDifficulty(connection, info.value("Difficulty"), difficulty)) {
+        continue;
+      }
+      appendSpawnGroup(spawns, rule.id(), "NPC", stageId, infoSector, value.child("CreateNpcs"));
+      appendSpawnGroup(spawns, rule.id(), "MISC", stageId, infoSector, value.child("CreateMiscs"));
+    }
+    return spawns;
+  }
+
+  private static void appendSpawnGroup(
+      List<DynamicSpawn> target, String questId, String kind, String stageId, String sectorId,
+      QuestRulesDao.Value group) {
+    for (QuestRulesDao.Value row : group.children()) {
+      String npcId = row.value("NpcId");
+      float[] pos = parsePosition(row.value("Position"));
+      float[] dir = parseOptionalVec3(row.value("Direction"), 0f, 0f, 1f);
+      float[] scale = parseOptionalVec3(row.value("Scale"), 1f, 1f, 1f);
+      if (npcId.isBlank() || pos == null || dir == null || scale == null) {
+        continue;
+      }
+      target.add(new DynamicSpawn(questId, kind, npcId, stageId, sectorId,
+          pos[0], pos[1], pos[2], dir[0], dir[1], dir[2], scale[0], scale[1], scale[2]));
+    }
+  }
+
+  private static float[] parsePosition(String raw) {
+    double[] amounts = SdbSectorReader.parseVec(raw);
+    if (amounts == null || (amounts.length != 2 && amounts.length != 3)) {
+      return null;
+    }
+    double y = amounts.length == 3 ? amounts[1] : 0.0;
+    double z = amounts.length == 3 ? amounts[2] : amounts[1];
+    return finiteFloat3(amounts[0], y, z);
+  }
+
+  private static float[] parseOptionalVec3(String raw, float defX, float defY, float defZ) {
+    if (raw == null || raw.isBlank()) {
+      return new float[] {defX, defY, defZ};
+    }
+    double[] amounts = SdbSectorReader.parseVec(raw);
+    if (amounts == null || (amounts.length != 2 && amounts.length != 3)) {
+      return null;
+    }
+    double y = amounts.length == 3 ? amounts[1] : 0.0;
+    double z = amounts.length == 3 ? amounts[2] : amounts[1];
+    return finiteFloat3(amounts[0], y, z);
+  }
+
+  private static float[] finiteFloat3(double x, double y, double z) {
+    if (!Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z)) {
+      return null;
+    }
+    float fx = (float) x;
+    float fy = (float) y;
+    float fz = (float) z;
+    return Float.isFinite(fx) && Float.isFinite(fy) && Float.isFinite(fz)
+        ? new float[] {fx, fy, fz} : null;
+  }
+
   private static void markConfiguredSectors(
       Connection connection,
       Set<String> members,
@@ -287,26 +417,12 @@ public final class QuestSceneDao {
       String targetSectorsKey,
       int targetSectorsIndex)
       throws Exception {
-    for (QuestRulesDao.Value value : rule.root().child("CreateNpcInfos").children()) {
-      QuestRulesDao.Value currentValue = value.child("SectorInfo");
-      if (!targetSectorsKey.equals(currentValue.value("StageId"))
-          || !allowsDifficulty(connection, currentValue.value("Difficulty"), targetSectorsIndex)) {
-        continue;
-      }
-      if (hasNpc(value.child("CreateNpcs"), objective.key())
-          || hasNpc(value.child("CreateMiscs"), objective.key())) {
-        members.add(currentValue.value("SectorId"));
+    for (DynamicSpawn spawn : configuredSpawns(
+        connection, rule, targetSectorsKey, null, targetSectorsIndex)) {
+      if (objective.key().equals(spawn.npcId())) {
+        members.add(spawn.sectorId());
       }
     }
-  }
-
-  private static boolean hasNpc(QuestRulesDao.Value group, String id) {
-    for (var row : group.children()) {
-      if (id.equals(row.value("NpcId"))) {
-        return true;
-      }
-    }
-    return false;
   }
 
   private static void markOutstandingObjectives(

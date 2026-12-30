@@ -51,6 +51,19 @@ public final class QuestSceneSync {
     }
   }
 
+  public static List<QuestSceneDao.DynamicSpawn> dynamicSpawns(
+      GameContext gameContext, Session clientSession) {
+    if (clientSession.characterId() <= 0 || clientSession.villageEntry()) {
+      return List.of();
+    }
+    return new QuestSceneDao(gameContext.database())
+        .dynamicSpawns(
+            (long) clientSession.characterId(),
+            clientSession.currentStage(),
+            clientSession.combatSector(),
+            clientSession.dungeonDifficulty());
+  }
+
   public static void publish(GameContext gameContext, Session clientSession) {
     if (clientSession.characterId() > 0) {
       CharacterDao.Character character =

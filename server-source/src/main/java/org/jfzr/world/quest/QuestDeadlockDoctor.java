@@ -29,7 +29,8 @@ public final class QuestDeadlockDoctor {
     UNKNOWN_RULE, UNKNOWN_HISTORY, BLOCKED_DEFINITION, MISSING_ALL, MISSING_ANY,
     EXCLUSIVE_HISTORY, EXCLUSIVE_ACTIVE, COMPLETED_ONCE, CLASS_CHANGED, LEVEL_OUTSIDE_ACCEPTANCE,
     COLLECTION_PENDING, COMPLETABLE_ITEM_SHORTFALL, UNSUPPORTED_SUMMON_OBJECTIVE,
-    UNSUPPORTED_NPC_STAGE, UNVERIFIED_NPC_TYPE, LEGACY_EMPTY_NPC_STAGE
+    UNSUPPORTED_NPC_STAGE, UNVERIFIED_NPC_TYPE, LEGACY_EMPTY_NPC_STAGE,
+    UNSPAWNED_CREATE_NPC_OBJECTIVE
   }
 
   public record Finding(Code code, String quest, String requirement, long shortage) {}
@@ -63,6 +64,7 @@ public final class QuestDeadlockDoctor {
       var graph = UniversalQuestUniverse.read(connection);
       var findings = new ArrayList<>(diagnose(graph, state).findings());
       inspectNpcScope(connection, character, graph, state, findings);
+      inspectCreateNpcSpawns(connection, graph, state, findings);
       var result = new Report(state.active().size(), state.history().size(), findings);
       connection.rollback();
       return result;
@@ -89,6 +91,23 @@ public final class QuestDeadlockDoctor {
       } else if (QuestNpcScope.hasBlankLegacyStage(db, owner, node.rule())) {
         String root = node.rule().root().child("StageIds").strings().getFirst();
         findings.add(new Finding(Code.LEGACY_EMPTY_NPC_STAGE, id, root, 0));
+      }
+    }
+  }
+
+  private static void inspectCreateNpcSpawns(
+      Connection db, UniversalQuestUniverse graph, State state, List<Finding> findings)
+      throws Exception {
+    if (QuestCreateNpcGuard.spawnerEnabled()) {
+      return;
+    }
+    for (String id : new TreeSet<>(state.active().keySet())) {
+      var node = graph.nodes().get(id);
+      if (node == null) {
+        continue;
+      }
+      for (var unspawned : QuestCreateNpcGuard.findUnspawned(db, node.rule())) {
+        findings.add(new Finding(Code.UNSPAWNED_CREATE_NPC_OBJECTIVE, id, unspawned.detail(), 0));
       }
     }
   }

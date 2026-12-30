@@ -11,6 +11,7 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
+import org.jfzr.world.quest.QuestCreateNpcGuard;
 import org.jfzr.world.quest.QuestDeadlockDoctor;
 import org.jfzr.world.quest.QuestNpcScope;
 import org.jfzr.world.quest.QuestSummonRequirement;
@@ -177,8 +178,7 @@ final class QuestActionCoordinator {
       boolean inputEnabled,
       String inputMutateKey)
       throws Exception {
-    String obstacle = QuestSummonRequirement.unresolved(currentRule)
-        ? QuestSummonRequirement.FIELD : QuestNpcScope.problem(currentConnection, mutateId, currentRule);
+    String obstacle = unsupportedObstacle(currentConnection, mutateId, currentRule, inputEnabled);
     if (!obstacle.isEmpty()) {
       currentStatement.execute("ROLLBACK");
       String refusal = inputEnabled ? "ACCEPT_CONDITION_UNSUPPORTED|" + obstacle : "NOT_COMPLETABLE";
@@ -214,6 +214,21 @@ final class QuestActionCoordinator {
               currentConnection, currentStatement, mutateId, currentRule, currentState);
     }
     return new QuestRuntimeDao.QuestPreparation(preparationFailure, inputMutateKey);
+  }
+
+  private static String unsupportedObstacle(
+      Connection connection, long owner, QuestRulesDao.Rule rule, boolean accept) throws Exception {
+    if (QuestSummonRequirement.unresolved(rule)) {
+      return QuestSummonRequirement.FIELD;
+    }
+    String scopeProblem = QuestNpcScope.problem(connection, owner, rule);
+    if (!scopeProblem.isEmpty()) {
+      return scopeProblem;
+    }
+    if (accept && QuestCreateNpcGuard.blocksAcceptance(connection, rule)) {
+      return QuestCreateNpcGuard.FIELD;
+    }
+    return "";
   }
 
   static int resetAbandonedQuest(
