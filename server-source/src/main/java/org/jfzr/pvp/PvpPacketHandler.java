@@ -126,8 +126,7 @@ final class PvpPacketHandler {
     c.nextBool(false); // Custom/trial rooms are always forced unranked for ranked integrity.
 
     String finalName = roomName.isEmpty() ? "ArenaRoom" : roomName;
-    String defaultType = isTrial ? "TRIAL" : "1V1";
-    String finalType = battleType.isEmpty() ? defaultType : battleType;
+    String finalType = PvpMatchService.normalizeCustomRoomMode(battleType, isTrial);
     String finalMap = mapId.isEmpty() ? "Arena01" : mapId;
     int cap = Math.max(2, Math.min(8, maxPlayers));
     int targetScore = Math.max(1, Math.min(99, fightEndScore));
