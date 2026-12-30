@@ -173,6 +173,7 @@ public final class Phase9Endgame {
 
       Phase9HomesteadActivities.ensureFishingBaitColumn(connection);
       Phase9Expansion.install(statement);
+      Phase9Offline.ensureOfflineSchema(connection);
       tx.commit();
     }
   }
