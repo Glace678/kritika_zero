@@ -21,25 +21,60 @@ CLIENT_ORIGINS = {
 }
 
 
+GIT_SAFE_FLAGS = (
+    "-c", "core.fsmonitor=false",
+    "-c", "core.hooksPath=/dev/null",
+    "-c", "protocol.ext.allow=never",
+)
+
+
 def git(root, *args):
-    return subprocess.check_output(["git", "-C", str(root), *args], text=True).strip()
+    return subprocess.check_output(
+        ["git", *GIT_SAFE_FLAGS, "-C", str(root), *args], text=True
+    ).strip()
+
+
+def check_path_trust(path, label):
+    if not hasattr(os, "getuid"):
+        return
+    meta = path.lstat()
+    if meta.st_uid != os.getuid():
+        raise ValueError(f"{label} must be owned by the current user")
+    if meta.st_mode & 0o022:
+        raise ValueError(f"{label} must not be group- or world-writable")
 
 
 def checked_entry(root, expected):
+    root = Path(root)
+    if not root.exists() or root.is_symlink() or not root.is_dir() or root.resolve(strict=True) != root:
+        raise ValueError("paired client root must be a canonical directory without symlinks")
+    check_path_trust(root, "client root")
+    toplevel = Path(git(root, "rev-parse", "--show-toplevel")).resolve(strict=True)
+    if toplevel != root:
+        raise ValueError("paired client root is not a git repository top-level")
+    try:
+        git(root, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
+    except subprocess.CalledProcessError as error:
+        raise ValueError("paired client repository has no commits") from error
     if git(root, "branch", "--show-current") != expected:
         raise ValueError("paired client is not on " + expected)
     if git(root, "remote", "get-url", "origin").removesuffix(".git") not in CLIENT_ORIGINS:
         raise ValueError("the configured client origin is not the registered Kritika repository")
     entry = root / "tools" / "kritika_ctl.py"
-    if entry.is_symlink() or entry.resolve() != entry or not entry.is_file():
+    if not entry.exists() or entry.is_symlink() or entry.resolve(strict=True) != entry or not entry.is_file():
         raise ValueError("canonical client controller is unavailable")
+    check_path_trust(entry, "client controller")
     return entry
 
 
 def paired_root(server):
     override = os.environ.get("KRITIKA_CLIENT_ROOT") or os.environ.get("P18_CLIENT_ROOT")
     if override:
-        return Path(override).resolve(strict=True)
+        candidate = Path(os.path.abspath(override))
+        resolved = candidate.resolve(strict=True)
+        if candidate != resolved:
+            raise ValueError("client root override must not contain symlink components")
+        return resolved
     modern = server.parent / "kritika123"
     if modern.is_dir():
         return modern.resolve(strict=True)

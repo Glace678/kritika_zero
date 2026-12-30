@@ -5,14 +5,48 @@
 
 import contextlib
 import hashlib
-import zipfile
+import importlib.util
 import io
+import os
 from pathlib import Path
+import subprocess
+import tempfile
 from types import SimpleNamespace
 import unittest
-import tempfile
+from unittest import mock
+import zipfile
 
 import local_service as service
+
+
+def load_kritika_ctl():
+    path = Path(__file__).resolve().parents[2] / "tools" / "kritika_ctl.py"
+    spec = importlib.util.spec_from_file_location("kritika_ctl", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def init_fake_client_repo(root, branch, commit=True):
+    root.mkdir(mode=0o700)
+    root.chmod(0o700)
+    subprocess.run(["git", "init", "-b", branch, str(root)], check=True, stdout=subprocess.DEVNULL)
+    subprocess.run(
+        ["git", "-C", str(root), "remote", "add", "origin", "https://github.com/Glace678/kritika123.git"],
+        check=True,
+    )
+    tools_dir = root / "tools"
+    tools_dir.mkdir(mode=0o700)
+    entry = tools_dir / "kritika_ctl.py"
+    entry.write_text("# test stub\n", encoding="utf-8")
+    entry.chmod(0o600)
+    if commit:
+        env = {**os.environ, "GIT_AUTHOR_NAME": "test", "GIT_AUTHOR_EMAIL": "test@example.com",
+               "GIT_COMMITTER_NAME": "test", "GIT_COMMITTER_EMAIL": "test@example.com"}
+        subprocess.run(["git", "-C", str(root), "add", "tools/kritika_ctl.py"], check=True)
+        subprocess.run(["git", "-C", str(root), "commit", "-m", "init"], check=True,
+                       env=env, stdout=subprocess.DEVNULL)
+    return entry
 
 
 class PlanTests(unittest.TestCase):
@@ -142,6 +176,100 @@ class PlanTests(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 service.write_catalog(source, destination, len(expected), digest)
             self.assertEqual(destination.read_bytes(), expected)
+
+    def test_launch_rolls_back_work_dir_on_seed_failure(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch).resolve()
+            work = root / "work-run"
+            plan = (
+                Path("/jdk/bin/java"), Path("/dist"), Path("/artifact/build/server.jar"),
+                work, (21200, 21201, 21202), Path("/fixture/static-only.db"), Path("/fixture/Resource"),
+            )
+            with mock.patch.object(service, "install_seed", side_effect=OSError("disk full")):
+                with self.assertRaisesRegex(OSError, "disk full"):
+                    service.launch("serve", plan)
+            self.assertFalse(work.exists())
+
+    def test_unit_restart_on_failure_options_and_bounds(self):
+        base = dict(bundle="/distribution", java_home="/jdk", work_root="/local/work",
+                    worldstatus_port=21200, gateway_port=21201, game_port=21202,
+                    jar="/fixture/build/server.jar", jar_sha256="a" * 64,
+                    seed="/fixture/static-only.db", resources="/fixture/Resource")
+        default_unit = service.unit(SimpleNamespace(**base, restart_on_failure=False))
+        self.assertIn("Restart=no", default_unit)
+        self.assertNotIn("StartLimitBurst=", default_unit)
+
+        enabled = service.unit(SimpleNamespace(
+            **base, restart_on_failure=True, restart_sec=10,
+            start_limit_burst=4, start_limit_interval_sec=120,
+        ))
+        self.assertIn("StartLimitIntervalSec=120", enabled)
+        self.assertIn("StartLimitBurst=4", enabled)
+        self.assertIn("Restart=on-failure", enabled)
+        self.assertIn("RestartSec=10", enabled)
+
+        for bad in ({"restart_sec": 0}, {"restart_sec": 61}, {"start_limit_burst": 0},
+                    {"start_limit_burst": 21}, {"start_limit_interval_sec": 29},
+                    {"start_limit_interval_sec": 3601}):
+            with self.assertRaises(ValueError):
+                service.unit(SimpleNamespace(**base, restart_on_failure=True, **bad))
+
+
+class KritikaCtlTests(unittest.TestCase):
+    def test_git_uses_safe_config_isolation_without_safe_directory_wildcard(self):
+        ctl = load_kritika_ctl()
+        with mock.patch.object(ctl.subprocess, "check_output", return_value="ok\n") as mocked:
+            ctl.git(Path("/tmp/repo"), "branch", "--show-current")
+        cmd = mocked.call_args[0][0]
+        joined = " ".join(cmd)
+        self.assertIn("-c core.fsmonitor=false", joined)
+        self.assertIn("-c core.hooksPath=/dev/null", joined)
+        self.assertIn("-c protocol.ext.allow=never", joined)
+        self.assertNotIn("safe.directory=*", joined)
+
+    def test_checked_entry_rejects_uncommitted_writable_and_nested_dirs(self):
+        ctl = load_kritika_ctl()
+        branch = "feat/p18-aether-immersion-client"
+        with tempfile.TemporaryDirectory() as scratch:
+            base = Path(scratch).resolve()
+            empty_repo = base / "empty"
+            init_fake_client_repo(empty_repo, branch, commit=False)
+            with self.assertRaisesRegex(ValueError, "no commits"):
+                ctl.checked_entry(empty_repo, branch)
+
+            valid_repo = base / "valid"
+            entry = init_fake_client_repo(valid_repo, branch, commit=True)
+            self.assertEqual(ctl.checked_entry(valid_repo, branch), entry)
+
+            nested = valid_repo / "sub"
+            nested.mkdir(mode=0o700)
+            with self.assertRaisesRegex(ValueError, "top-level"):
+                ctl.checked_entry(nested, branch)
+
+            valid_repo.chmod(0o770)
+            with self.assertRaisesRegex(ValueError, "writable"):
+                ctl.checked_entry(valid_repo, branch)
+            valid_repo.chmod(0o777)
+            with self.assertRaisesRegex(ValueError, "writable"):
+                ctl.checked_entry(valid_repo, branch)
+            valid_repo.chmod(0o700)
+
+            entry.chmod(0o664)
+            with self.assertRaisesRegex(ValueError, "writable"):
+                ctl.checked_entry(valid_repo, branch)
+            entry.chmod(0o600)
+
+    def test_client_root_override_rejects_symlink_path(self):
+        ctl = load_kritika_ctl()
+        with tempfile.TemporaryDirectory() as scratch:
+            base = Path(scratch).resolve()
+            real_dir = base / "real"
+            real_dir.mkdir(mode=0o700)
+            link_dir = base / "link"
+            link_dir.symlink_to(real_dir)
+            with mock.patch.dict(os.environ, {"KRITIKA_CLIENT_ROOT": str(link_dir)}, clear=False):
+                with self.assertRaisesRegex(ValueError, "symlink"):
+                    ctl.paired_root(base / "server")
 
 
 if __name__ == "__main__":
