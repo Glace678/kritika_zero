@@ -99,20 +99,35 @@ public final class WorldBossQueries {
       WorldBossService.BossInstance inst = opt.get();
       int rank = WorldBossRewards.contributionRank(conn, inst.instanceId(), characterId);
       boolean claimed = WorldBossService.hasClaimed(conn, inst.instanceId(), characterId);
-      boolean receivable = inst.claimableAt(now) && rank > 0 && !claimed;
+      boolean receivable =
+          inst.claimableAt(now)
+              && !WorldBossRewards.isSuperseded(conn, inst, now)
+              && rank > 0
+              && !claimed;
       boolean isFinisher = characterId > 0L && inst.finishCharacterId() == characterId;
       int points = WorldBossRewards.computePoints(rank, isFinisher);
-      long bossHpClamped = Math.min(inst.currentHp(), 0xFFFF_FFFFL);
+      long bossHpScaled = encodeBossHpU32(inst.currentHp(), inst.maxHp());
       return new Packet(
           0x9ED3,
           new PacketWriter()
-              .u32(0).u32(bossHpClamped).u32(inst.bossLevel()).u32(points)
+              .u32(0).u32(bossHpScaled).u32(inst.bossLevel()).u32(points)
               .u8(receivable ? 1 : 0).u8(claimed ? 1 : 0)
               .toByteArray());
     } catch (SQLException failure) {
       LoggerFactory.getLogger(WorldBossQueries.class).warn("WorldBoss reward query failed", failure);
       return Phase8EconomyCodec.worldBossRewardEmpty();
     }
+  }
+
+  public static long encodeBossHpU32(long currentHp, long maxHp) {
+    if (currentHp <= 0L || maxHp <= 0L) {
+      return 0L;
+    }
+    if (currentHp >= maxHp) {
+      return 10_000L;
+    }
+    long scaled = (long) (((double) currentHp * 10_000.0) / maxHp);
+    return Math.max(1L, Math.min(9_999L, scaled));
   }
 
   public static WorldBossService.DamageResult recordDamage(
