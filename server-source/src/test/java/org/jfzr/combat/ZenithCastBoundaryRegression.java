@@ -306,7 +306,17 @@ public final class ZenithCastBoundaryRegression {
     }
   }
 
+  private static void clearPersistedSkillState(Database db) {
+    try (var conn = db.open(); var st = conn.createStatement()) {
+      st.execute("DELETE FROM character_skill_cooldown");
+      st.execute("DELETE FROM character_combat_mp");
+    } catch (Exception ignored) {
+      // Tables are lazily initialized on first SkillCast invocation.
+    }
+  }
+
   private static void assertRatesAndPulse(Database db, Path root, double... expectedPerHit) {
+    clearPersistedSkillState(db);
     Session session = actor();
     SkillCast caster = new SkillCast();
     long now = 1_000_000_000L;
@@ -533,6 +543,7 @@ public final class ZenithCastBoundaryRegression {
     require(sentinelCast.start(db, root, sentinel, warriorBody, now), "uninitialized -1.0 HP allowed");
     require(sentinel.combatPlayerMp() == 480.0, "sentinel HP cast debits MP");
 
+    clearPersistedSkillState(db);
     Session alive = makeSession(channel, 1, 250.0);
     SkillCast aliveCast = new SkillCast();
     require(aliveCast.start(db, root, alive, warriorBody, now), "positive HP allowed");
@@ -580,6 +591,7 @@ public final class ZenithCastBoundaryRegression {
 
   private static void checkGlobalCooldownGuard(
       Database db, Path root, EmbeddedChannel channel) {
+    clearPersistedSkillState(db);
     byte[] warriorBody = castBody(WARRIOR_SKILL);
     byte[] genericBody = castBody(GENERIC_SKILL);
     long now = 3_000_000_000L;
@@ -617,6 +629,7 @@ public final class ZenithCastBoundaryRegression {
         "second skill opens its own window after GCD");
 
     cast.reset();
+    clearPersistedSkillState(db);
     long nearWrap = Long.MAX_VALUE - 50_000_000L;
     require(cast.start(db, root, actor, warriorBody, nearWrap), "wrap-around first cast succeeds");
     require(
