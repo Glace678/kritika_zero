@@ -10,6 +10,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.sql.Types;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -30,13 +31,27 @@ final class ImprintingInventory {
           item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level)
       VALUES(?,?,?,?,0,?,?,?,?,?,?,?,?)
       """;
+  private static final String INSERT_INVENTORY_ROW_WITH_EXPIRE = """
+      INSERT INTO character_inventory(
+          character_id,slot_key,slot_index,item_serial,item_serial_hi,
+          item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level,expire_time)
+      VALUES(?,?,?,?,0,?,?,?,?,?,?,?,?,?)
+      """;
+
+  enum EquippedState { VALID, EXPIRED, MISSING }
 
   private record ItemMeta(long rowId, int maxStack, String grade, double durability) {}
 
   private record StackRow(long id, int stackCount) {}
 
   private record SourceStack(
-      long id, int stackCount, long itemRowId, String grade, double durability) {}
+      long id, int stackCount, long itemRowId, String grade, double durability, String expireTime) {}
+
+  private record EquippedInstance(String expireTime, boolean expired) {
+    boolean isTimed() {
+      return expireTime != null && !expireTime.isBlank();
+    }
+  }
 
   private ImprintingInventory() {}
 
@@ -63,52 +78,47 @@ final class ImprintingInventory {
     return instanceId;
   }
 
-  static boolean hasValidEquippedInstance(
+  static EquippedState inspectEquippedInstance(
       Connection connection, long owner, long instanceId, String id, int grade) throws SQLException {
-    String sql =
-        "SELECT 1 FROM character_inventory"
-            + " WHERE id=? AND character_id=? AND item_id=? AND enhance_level=?"
-            + " AND tab=? AND equipped=1 AND stack_count=1" + expireFilter(connection);
-    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
-      stmt.setLong(1, instanceId);
-      stmt.setLong(2, owner);
-      stmt.setString(3, id);
-      stmt.setInt(4, grade);
-      stmt.setInt(5, IMPRINTING_TAB);
-      try (ResultSet rows = stmt.executeQuery()) {
-        return rows.next();
-      }
+    EquippedInstance instance = findEquippedInstance(connection, owner, instanceId, id, grade);
+    if (instance == null) {
+      return EquippedState.MISSING;
     }
+    return instance.expired() ? EquippedState.EXPIRED : EquippedState.VALID;
   }
 
   static void returnEquippedInstanceToBag(
       Connection connection, long owner, long instanceId, String id, int grade) throws Exception {
-    if (!hasValidEquippedInstance(connection, owner, instanceId, id, grade)) {
+    EquippedInstance instance = findEquippedInstance(connection, owner, instanceId, id, grade);
+    if (instance == null) {
       throw new SQLException("Imprinting equipped instance was not found");
     }
-    int maxStack = resolveMaxStack(connection, id);
-    int capacity = resolveTabCapacity(connection, owner);
-    if (tryMergeIntoExistingStack(connection, owner, instanceId, id, grade, maxStack, capacity)) {
+    if (instance.expired()) {
+      deleteEquippedInstance(connection, owner, instanceId);
       return;
+    }
+    int capacity = resolveTabCapacity(connection, owner);
+    if (!instance.isTimed()) {
+      int maxStack = resolveMaxStack(connection, id);
+      if (tryMergeIntoExistingStack(connection, owner, instanceId, id, grade, maxStack, capacity)) {
+        return;
+      }
     }
     int freeSlot = findFreeBagSlot(connection, owner, capacity);
     int changed = ProgressionSchema.exec(
         connection,
         "UPDATE character_inventory SET equipped=0, slot_index=?, slot_key=?"
             + " WHERE id=? AND character_id=? AND tab=? AND equipped=1 AND stack_count=1",
-        freeSlot,
-        SlotKey.of(freeSlot),
-        instanceId,
-        owner,
-        IMPRINTING_TAB);
+        freeSlot, SlotKey.of(freeSlot), instanceId, owner, IMPRINTING_TAB);
     if (changed != 1) {
       throw new SQLException("Imprinting instance was not returned to bag");
     }
   }
 
   static void consumeUnequippedItems(
-      Connection connection, long owner, String id, int grade, int count) throws SQLException {
-    long owned = sumUnequippedStock(connection, owner, id, grade);
+      Connection connection, long owner, String id, int grade, int count, boolean permanentOnly)
+      throws SQLException {
+    long owned = sumUnequippedStock(connection, owner, id, grade, permanentOnly);
     if (owned < count) {
       throw new IllegalArgumentException("Insufficient unequipped imprinting items");
     }
@@ -116,7 +126,7 @@ final class ImprintingInventory {
     String selectSql =
         "SELECT id, stack_count FROM character_inventory"
             + " WHERE character_id=? AND item_id=? AND tab=? AND enhance_level=? AND equipped=0"
-            + expireFilter(connection) + " ORDER BY id ASC";
+            + " AND stack_count>0" + stockFilter(connection, permanentOnly) + " ORDER BY id ASC";
     try (PreparedStatement stmt = connection.prepareStatement(selectSql)) {
       stmt.setLong(1, owner);
       stmt.setString(2, id);
@@ -124,10 +134,9 @@ final class ImprintingInventory {
       stmt.setInt(4, grade);
       try (ResultSet rows = stmt.executeQuery()) {
         while (rows.next() && remaining > 0) {
-          long rowId = rows.getLong(1);
           int stack = rows.getInt(2);
           int take = Math.min(remaining, stack);
-          consumeStack(connection, owner, rowId, stack, take);
+          consumeStack(connection, owner, rows.getLong(1), stack, take);
           remaining -= take;
         }
       }
@@ -148,10 +157,46 @@ final class ImprintingInventory {
     }
   }
 
+  private static EquippedInstance findEquippedInstance(
+      Connection connection, long owner, long instanceId, String id, int grade) throws SQLException {
+    boolean hasExpire = hasExpireColumn(connection);
+    String cols = hasExpire
+        ? "expire_time, CASE WHEN expire_time IS NULL OR trim(expire_time)=''"
+            + " OR datetime(expire_time) > datetime('now') THEN 0 ELSE 1 END"
+        : "NULL, 0";
+    String sql = "SELECT " + cols + " FROM character_inventory"
+        + " WHERE id=? AND character_id=? AND item_id=? AND enhance_level=?"
+        + " AND tab=? AND equipped=1 AND stack_count=1";
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      stmt.setLong(1, instanceId);
+      stmt.setLong(2, owner);
+      stmt.setString(3, id);
+      stmt.setInt(4, grade);
+      stmt.setInt(5, IMPRINTING_TAB);
+      try (ResultSet rows = stmt.executeQuery()) {
+        return rows.next() ? new EquippedInstance(rows.getString(1), rows.getInt(2) != 0) : null;
+      }
+    }
+  }
+
+  private static void deleteEquippedInstance(Connection connection, long owner, long instanceId)
+      throws SQLException {
+    int deleted = ProgressionSchema.exec(
+        connection,
+        "DELETE FROM character_inventory"
+            + " WHERE id=? AND character_id=? AND tab=? AND equipped=1 AND stack_count=1",
+        instanceId, owner, IMPRINTING_TAB);
+    if (deleted != 1) {
+      throw new SQLException("Expired imprinting equipped instance was not deleted");
+    }
+  }
+
   private static SourceStack findFirstUnequippedStack(
       Connection connection, long owner, String id, int grade) throws SQLException {
+    boolean hasExpire = hasExpireColumn(connection);
     String sql =
-        "SELECT id, stack_count, item_row_id, grade, durability FROM character_inventory"
+        "SELECT id, stack_count, item_row_id, grade, durability"
+            + (hasExpire ? ", expire_time" : "") + " FROM character_inventory"
             + " WHERE character_id=? AND item_id=? AND enhance_level=? AND tab=?"
             + " AND equipped=0 AND stack_count>=1" + expireFilter(connection) + " ORDER BY id ASC LIMIT 1";
     try (PreparedStatement stmt = connection.prepareStatement(sql)) {
@@ -165,8 +210,10 @@ final class ImprintingInventory {
         }
         String rawGrade = rows.getString(4);
         String itemGrade = (rawGrade == null || rawGrade.isBlank()) ? DEFAULT_GRADE : rawGrade;
+        String expireTime = hasExpire ? rows.getString(6) : null;
         return new SourceStack(
-            rows.getLong(1), rows.getInt(2), rows.getLong(3), itemGrade, rows.getDouble(5));
+            rows.getLong(1), rows.getInt(2), rows.getLong(3), itemGrade, rows.getDouble(5),
+            expireTime);
       }
     }
   }
@@ -199,11 +246,20 @@ final class ImprintingInventory {
       Connection connection, long owner, String id, int grade, SourceStack source)
       throws SQLException {
     long serial = InventorySerialAllocator.nextLowSerial(connection);
+    boolean hasExpire = hasExpireColumn(connection);
+    String sql = hasExpire ? INSERT_INVENTORY_ROW_WITH_EXPIRE : INSERT_INVENTORY_ROW;
     try (PreparedStatement insert =
-        connection.prepareStatement(INSERT_INVENTORY_ROW, Statement.RETURN_GENERATED_KEYS)) {
+        connection.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS)) {
       bindInventoryRow(
           insert, owner, 0, -1, serial, id, source.itemRowId(), source.grade(),
           source.durability(), 1, 1, grade);
+      if (hasExpire) {
+        if (source.expireTime() == null) {
+          insert.setNull(13, Types.VARCHAR);
+        } else {
+          insert.setString(13, source.expireTime());
+        }
+      }
       if (insert.executeUpdate() != 1) {
         throw new SQLException("Imprinting equipped instance was not inserted");
       }
@@ -256,10 +312,12 @@ final class ImprintingInventory {
   }
 
   private static long sumUnequippedStock(
-      Connection connection, long owner, String id, int grade) throws SQLException {
+      Connection connection, long owner, String id, int grade, boolean permanentOnly)
+      throws SQLException {
     String sql =
         "SELECT COALESCE(SUM(stack_count), 0) FROM character_inventory"
-            + " WHERE character_id=? AND item_id=? AND enhance_level=? AND tab=? AND equipped=0";
+            + " WHERE character_id=? AND item_id=? AND enhance_level=? AND tab=? AND equipped=0"
+            + " AND stack_count>0" + stockFilter(connection, permanentOnly);
     try (PreparedStatement stmt = connection.prepareStatement(sql)) {
       stmt.setLong(1, owner);
       stmt.setString(2, id);
@@ -458,15 +516,21 @@ final class ImprintingInventory {
     insert.setInt(12, grade);
   }
 
+  private static boolean hasExpireColumn(Connection connection) throws SQLException {
+    return TradeModels.columnExists(connection, "character_inventory", "expire_time");
+  }
+
+  private static String stockFilter(Connection connection, boolean permanentOnly)
+      throws SQLException {
+    return expireFilter(connection) + (permanentOnly ? permanentFilter(connection) : "");
+  }
+
   private static String permanentFilter(Connection connection) throws SQLException {
-    if (!TradeModels.columnExists(connection, "character_inventory", "expire_time")) {
-      return "";
-    }
-    return " AND COALESCE(expire_time,'')=''";
+    return hasExpireColumn(connection) ? " AND COALESCE(expire_time,'')=''" : "";
   }
 
   private static String expireFilter(Connection connection) throws SQLException {
-    if (!TradeModels.columnExists(connection, "character_inventory", "expire_time")) {
+    if (!hasExpireColumn(connection)) {
       return "";
     }
     return " AND (expire_time IS NULL OR trim(expire_time)='' OR datetime(expire_time) > datetime('now'))";

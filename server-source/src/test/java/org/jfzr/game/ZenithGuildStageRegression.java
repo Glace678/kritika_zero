@@ -788,6 +788,18 @@ public final class ZenithGuildStageRegression {
         .orElse(null);
   }
 
+  private static String memberField(
+      org.jfzr.data.Database db, long characterId, String column) throws Exception {
+    try (var connection = db.open();
+        var query = connection.prepareStatement(
+            "SELECT " + column + " FROM guild_member WHERE character_id=?")) {
+      query.setLong(1, characterId);
+      try (var rows = query.executeQuery()) {
+        return rows.next() ? rows.getString(1) : null;
+      }
+    }
+  }
+
   private static void verifySoftDeletedNameShadowingDao() throws Exception {
     var directory = java.nio.file.Files.createTempDirectory("guild-soft-delete-dao-");
     try (var db = new org.jfzr.data.Database(directory.resolve("shadow.db").toString())) {
@@ -824,12 +836,14 @@ public final class ZenithGuildStageRegression {
       var memoEdit = store.edit(10, "Practice", "SharedMember", "memo", "ActiveMemo", "");
       require(memoEdit.result() == 0 && memoEdit.changed() && memoEdit.target() == 60L
           && "ActiveMemo".equals(findMember(store, 1, 60).memo())
-          && "".equals(findMember(store, 1, 6).memo()),
+          && findMember(store, 1, 6) == null
+          && "".equals(memberField(db, 6, "memo")),
           "memo edit must update only active member");
       var gradeEdit = store.edit(10, "Practice", "SharedMember", "grade", "MANAGER", "ActiveOfficer");
       require(gradeEdit.result() == 0 && gradeEdit.changed() && gradeEdit.target() == 60L
           && "MANAGER".equals(findMember(store, 1, 60).grade())
-          && "NORMAL".equals(findMember(store, 1, 6).grade()),
+          && findMember(store, 1, 6) == null
+          && "NORMAL".equals(memberField(db, 6, "grade")),
           "grade edit must update only active member");
 
       var kicked = store.kick(10, "Practice", "SharedMember");
@@ -891,8 +905,8 @@ public final class ZenithGuildStageRegression {
             "reject 2091 must forward to active inviter despite soft-deleted namesake");
 
         answerInvite(handler, ghostInvitee, "InviteDemo", 701L, "GhostInviter", 5L, "GhostInvitee", 8L);
-        require(replyResult(drainFrames(ghostInvitee)) == 8L && drainFrames(activeNamesake).isEmpty(),
-            "soft-deleted inviter reply must not leak 2091 to newer active namesake");
+        require(replyResult(drainFrames(ghostInvitee)) == 5L && drainFrames(activeNamesake).isEmpty(),
+            "soft-deleted inviter reply must reject stale invite and not leak 2091 to newer active namesake");
         System.out.println("PASS guild soft-deleted name shadowing 2091 forwarding: active routed, ghost isolated");
       }
     }

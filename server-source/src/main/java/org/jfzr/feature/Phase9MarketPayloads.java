@@ -32,7 +32,7 @@ final class Phase9MarketPayloads {
         }
       }
       case 0xB1CA ->
-          object(packetWriter.u64(request.i(0)).u32(status), "Product", "BuyProductStatistics")
+          object(packetWriter.u64(request.oid(0)).u32(status), "Product", "BuyProductStatistics")
               .u64(Math.max(0L, safeView.price()))
               .u32(Math.max(0, safeView.quantity()))
               .f64(Double.isFinite(safeView.mean()) ? safeView.mean() : 0.0)
@@ -67,6 +67,26 @@ final class Phase9MarketPayloads {
     return value == null ? "" : value;
   }
 
+  private static float safeDurability(double raw) {
+    float value = (float) raw;
+    return Float.isFinite(value) && value > 0f ? value : 0f;
+  }
+
+  private static String[] optionSlots(String raw) {
+    String[] slots = {"", "", ""};
+    if (raw == null || raw.isBlank()) {
+      return slots;
+    }
+    int idx = 0;
+    for (String part : raw.split("[|,;]")) {
+      String trimmed = part.trim();
+      if (!trimmed.isEmpty() && idx < slots.length) {
+        slots[idx++] = trimmed;
+      }
+    }
+    return slots;
+  }
+
   private static void product(
       PacketWriter packetWriter, int i, Phase9Auction.Product inputProduct) {
     // One binary serializer pass, not the joined 67-row writer + reader + request dump.
@@ -77,13 +97,17 @@ final class Phase9MarketPayloads {
     wide(packetWriter, item);
     wide(packetWriter.u32(inputProduct.level()).u32(inputProduct.level()), item)
         .u32(Math.max(0, inputProduct.stock()))
-        .f32(0)
+        .f32(safeDurability(inputProduct.durability()))
         .u32(inputProduct.grade())
-        .u32(0);
-    wide(packetWriter, "");
-    wide(packetWriter, "");
-    wide(packetWriter, "");
-    Map<Integer, String> enchants = EnchantService.loadMarketEnchantIds(inputProduct.id());
+        .u32(Math.max(0, inputProduct.enhanceLevel()));
+    String[] options = optionSlots(inputProduct.optionChoice());
+    wide(packetWriter, options[0]);
+    wide(packetWriter, options[1]);
+    wide(packetWriter, options[2]);
+    Map<Integer, String> enchants =
+        inputProduct.enchants().isEmpty()
+            ? EnchantService.loadMarketEnchantIds(inputProduct.id())
+            : inputProduct.enchants();
     if (enchants == null || enchants.isEmpty()) {
       group(packetWriter, "EnchantIds", true, 0);
     } else {

@@ -6,8 +6,10 @@ package org.jfzr.game;
 
 import static org.jfzr.game.GuildSync.number;
 import static org.jfzr.game.GuildSync.text;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import org.jfzr.data.dao.CharacterDao;
@@ -16,8 +18,15 @@ import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
 
 final class GuildApplications {
+  static final long APPLY_NOTIFY_COOLDOWN_NANOS = Duration.ofSeconds(5).toNanos();
+  static final int MAX_NOTIFY_TRACKED = 4096;
+
+  private record ApplyNotifyKey(long guildOid, long characterId) {}
+
   private final GameContext ctx;
   private final GuildDao dao;
+  private final LinkedHashMap<ApplyNotifyKey, Long> applyNotifyStamps =
+      new LinkedHashMap<>(64, 0.75f, true);
 
   GuildApplications(GameContext ctx, GuildDao dao) {
     this.ctx = ctx;
@@ -184,8 +193,37 @@ final class GuildApplications {
             application.guild() == null ? text(lookup, "TargetGuildID") : application.guild().id(),
             "BlockExpiration",
             0L));
-    if (application.changed()) {
+    if (application.changed()
+        && allowApplyNotify(application.guild().oid(), characterId, System.nanoTime())) {
       this.notifyApplicants(application.guild());
+    }
+  }
+
+  boolean allowApplyNotify(long guildOid, long characterId, long now) {
+    var key = new ApplyNotifyKey(guildOid, characterId);
+    synchronized (applyNotifyStamps) {
+      Long last = applyNotifyStamps.get(key);
+      if (last != null && now - last < APPLY_NOTIFY_COOLDOWN_NANOS) {
+        return false;
+      }
+      evictExpiredOrOldest(now);
+      applyNotifyStamps.put(key, now);
+      return true;
+    }
+  }
+
+  private void evictExpiredOrOldest(long now) {
+    if (applyNotifyStamps.size() < MAX_NOTIFY_TRACKED) {
+      return;
+    }
+    applyNotifyStamps.entrySet().removeIf(e -> now - e.getValue() >= APPLY_NOTIFY_COOLDOWN_NANOS);
+    if (applyNotifyStamps.size() < MAX_NOTIFY_TRACKED) {
+      return;
+    }
+    var oldest = applyNotifyStamps.entrySet().iterator();
+    if (oldest.hasNext()) {
+      oldest.next();
+      oldest.remove();
     }
   }
 

@@ -26,6 +26,11 @@ final class GuildInvitations {
               && !currentGuild.novice())) {
             return new GuildDao.Change(3, currentGuild, 0L, false);
           }
+          GuildMembership.pruneOrphanRows(connection, currentGuild.oid());
+          currentGuild = GuildGovernance.healMasterIfMissing(connection, currentGuild);
+          if (currentGuild == null) {
+            return new GuildDao.Change(3, null, 0L, false);
+          }
 
           if (!List.of("MASTER", "MANAGER")
               .contains(GuildMembership.grade(connection, inviteId, currentGuild.oid()))) {
@@ -35,7 +40,9 @@ final class GuildInvitations {
 
           try (PreparedStatement findGameCharacter =
               connection.prepareStatement(
-                  "SELECT id FROM game_character WHERE name=? AND (delete_at IS NULL OR trim(delete_at) = '') ORDER BY id DESC LIMIT 1")) {
+                  "SELECT id FROM game_character WHERE name=? AND "
+                      + GuildDao.alivePredicate(connection, "")
+                      + " ORDER BY id DESC LIMIT 1")) {
             findGameCharacter.setString(1, localInviteKey);
 
             try (ResultSet rows = findGameCharacter.executeQuery()) {
@@ -91,6 +98,7 @@ final class GuildInvitations {
               || !currentGuild.id().equals(acceptInviteKey)) {
             return new GuildDao.Change(1, currentGuild, acceptInviteId, false);
           }
+          GuildMembership.pruneOrphanRows(connection, currentGuild.oid());
 
           long inviterId =
               findMatchingInviter(
@@ -146,9 +154,15 @@ final class GuildInvitations {
       long localAcceptInviteId,
       String localAcceptInviteKey)
       throws Exception {
+    String aliveCh = GuildDao.alivePredicate(connection, "ch");
+    String aliveInv = GuildDao.alivePredicate(connection, "inv");
     try (PreparedStatement findGameCharacter =
         connection.prepareStatement(
-            "SELECT ch.name,i.inviter_id,(SELECT name FROM game_character WHERE id=i.inviter_id) AS inviter FROM guild_invitation i JOIN game_character ch ON ch.id=i.character_id WHERE i.guild_id=? AND i.character_id=?")) {
+            "SELECT ch.name,i.inviter_id,"
+                + "(SELECT inv.name FROM game_character inv WHERE inv.id=i.inviter_id AND "
+                + aliveInv + ") AS inviter"
+                + " FROM guild_invitation i JOIN game_character ch ON ch.id=i.character_id"
+                + " WHERE i.guild_id=? AND i.character_id=? AND " + aliveCh)) {
       findGameCharacter.setLong(1, guildId);
       findGameCharacter.setLong(2, acceptInviteId);
 
@@ -156,9 +170,14 @@ final class GuildInvitations {
         if (!rows.next()) {
           return 0L;
         }
+        String inviterName = rows.getString(3);
+        if (inviterName == null) {
+          deleteInvitation(connection, guildId, acceptInviteId);
+          return 0L;
+        }
         long inviterId = rows.getLong(2);
         if (!Objects.equals(rows.getString(1), localAcceptInviteKey)
-            || !Objects.equals(rows.getString(3), inputAcceptInviteKey)
+            || !Objects.equals(inviterName, inputAcceptInviteKey)
             || GuildDirectory.identity(connection, inviterId) != localAcceptInviteId) {
           return 0L;
         }
@@ -181,7 +200,9 @@ final class GuildInvitations {
   static boolean matchesInviterName(Connection connection, long inviteId, String inputInviteKey)
       throws java.sql.SQLException {
     try (PreparedStatement currentFindGameCharacter =
-        connection.prepareStatement("SELECT name FROM game_character WHERE id=?")) {
+        connection.prepareStatement(
+            "SELECT name FROM game_character WHERE id=? AND "
+                + GuildDao.alivePredicate(connection, ""))) {
       currentFindGameCharacter.setLong(1, inviteId);
 
       try (ResultSet currentRows = currentFindGameCharacter.executeQuery()) {

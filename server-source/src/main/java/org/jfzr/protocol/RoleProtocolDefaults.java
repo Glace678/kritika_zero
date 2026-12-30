@@ -12,6 +12,8 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.feature.P12EventSessionService;
 
 public final class RoleProtocolDefaults {
   private RoleProtocolDefaults() {}
@@ -72,6 +74,16 @@ public final class RoleProtocolDefaults {
 
   private static List<Map<String, Object>> twoZeroes() {
     return List.of(map("Value", 0L), map("Value", 0L));
+  }
+
+  public static long allowDisplayPlayerInfo(P12WaveStateDao stateDao, int characterId) {
+    return P12EventSessionService.loadAllowDisplayPlayerInfo(stateDao, characterId) ? 1L : 0L;
+  }
+
+  public static Map<String, Object> dynamic(P12WaveStateDao stateDao, int characterId) {
+    Map<String, Object> lookup = dynamic();
+    lookup.put("IsAllowDisplayPlayerInfo", allowDisplayPlayerInfo(stateDao, characterId));
+    return lookup;
   }
 
   public static Map<String, Object> dynamic() {

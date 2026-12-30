@@ -8,6 +8,7 @@ import static org.jfzr.feature.Phase9Endgame.*;
 
 import java.sql.*;
 import java.util.*;
+import org.jfzr.economy.TradeModels;
 import org.jfzr.physics.ServerPhysicsWorld;
 import org.jfzr.protocol.*;
 
@@ -47,13 +48,85 @@ final class Phase9Expansion {
             "p9_pet_storage(oid INTEGER PRIMARY KEY,owner INTEGER,kind TEXT,n INTEGER)",
             "p9_selection(owner INTEGER PRIMARY KEY,kind INTEGER,id TEXT,active INTEGER,expires"
                 + " INTEGER)",
+            "p9_card_deck_summary(account_id INTEGER NOT NULL,stat_key TEXT NOT NULL,stat_value"
+                + " REAL NOT NULL,is_static_stat INTEGER NOT NULL DEFAULT 0 CHECK(is_static_stat IN"
+                + " (0,1)),PRIMARY KEY(account_id,stat_key))",
             "p9_wire_statistics(owner INTEGER,op INTEGER,accepted INTEGER,denied INTEGER,last_at"
-                + " INTEGER,PRIMARY KEY(owner,op))")) {
+                + " INTEGER,PRIMARY KEY(owner,op))",
+            "p9_collection_milestone_claim(account_id INTEGER NOT NULL,category TEXT NOT NULL,"
+                + "milestone_key TEXT NOT NULL,threshold_percent INTEGER NOT NULL"
+                + " CHECK(threshold_percent BETWEEN 1 AND 100),reward_item TEXT NOT NULL,"
+                + "reward_count INTEGER NOT NULL CHECK(reward_count>0),claimed_at INTEGER NOT NULL"
+                + " DEFAULT 0,PRIMARY KEY(account_id,category,milestone_key))")) {
       statement.execute("CREATE TABLE IF NOT EXISTS " + sql);
     }
 
+    statement.execute(Phase9Plants.HARVEST_TABLE_DDL);
+    statement.execute(Phase9Plants.COLLECTION_REWARD_TABLE_DDL);
     statement.execute("CREATE INDEX IF NOT EXISTS p9_soul_owner ON p9_souls(owner)");
     statement.execute("CREATE INDEX IF NOT EXISTS p9_product_owner ON p9_trades(owner,expires)");
+  }
+
+  static void installRevisionTriggers(Connection connection) throws SQLException {
+    if (!TradeModels.tableExists(connection, "p3_status_revision")) {
+      return;
+    }
+    try (Statement statement = connection.createStatement()) {
+      for (String table :
+          List.of(
+              "p9_force",
+              "p9_force_stats",
+              "p9_cubes",
+              "p9_cube_roll",
+              "p9_tolerance",
+              "p9_souls")) {
+        installOwnerRevisionTrigger(statement, table);
+      }
+      if (TradeModels.tableExists(connection, "p9_card_deck_summary")) {
+        installAccountRevisionTrigger(statement, "p9_card_deck_summary");
+      }
+    }
+  }
+
+  private static void installOwnerRevisionTrigger(Statement statement, String table)
+      throws SQLException {
+    for (String op : List.of("INSERT", "UPDATE", "DELETE")) {
+      String ref = op.equals("DELETE") ? "OLD" : "NEW";
+      statement.execute(
+          "CREATE TRIGGER IF NOT EXISTS p9_rev_"
+              + table
+              + "_"
+              + op
+              + " AFTER "
+              + op
+              + " ON "
+              + table
+              + " BEGIN INSERT INTO p3_status_revision SELECT "
+              + ref
+              + ".owner,1 WHERE EXISTS(SELECT 1 FROM game_character WHERE id="
+              + ref
+              + ".owner) ON CONFLICT(character_id) DO UPDATE SET revision=revision+1; END");
+    }
+  }
+
+  private static void installAccountRevisionTrigger(Statement statement, String table)
+      throws SQLException {
+    for (String op : List.of("INSERT", "UPDATE", "DELETE")) {
+      String ref = op.equals("DELETE") ? "OLD" : "NEW";
+      statement.execute(
+          "CREATE TRIGGER IF NOT EXISTS p9_rev_"
+              + table
+              + "_"
+              + op
+              + " AFTER "
+              + op
+              + " ON "
+              + table
+              + " BEGIN INSERT INTO p3_status_revision SELECT ch.id,1 FROM game_character ch"
+              + " WHERE ch.account_id="
+              + ref
+              + ".account_id ON CONFLICT(character_id) DO UPDATE SET revision=revision+1; END");
+    }
   }
 
   static void observe(Phase9Endgame phase9Endgame, int opcode, boolean success) throws Exception {
@@ -173,27 +246,36 @@ final class Phase9Expansion {
     return total;
   }
 
+  private String resolveBaitItemAtSlots(Connection connection, List<Integer> slots)
+      throws SQLException {
+    int consumeTab = HomesteadInventoryBridge.resolveTabValue(connection, "CONSUME_TAB");
+    String sql =
+        "SELECT item_id FROM character_inventory WHERE character_id=? AND slot_index=?"
+            + " AND tab=? AND equipped=0 AND item_id LIKE '%Bait%' AND stack_count>=1"
+            + " ORDER BY rowid LIMIT 1";
+    for (int slot : slots) {
+      require(slot >= 0 && slot < 4096);
+      try (var statement = connection.prepareStatement(sql)) {
+        statement.setLong(1, owner);
+        statement.setInt(2, slot);
+        statement.setInt(3, consumeTab);
+        try (var rows = statement.executeQuery()) {
+          if (rows.next()) {
+            String itemId = rows.getString(1);
+            if (itemId != null && !itemId.isBlank()) {
+              return itemId;
+            }
+          }
+        }
+      }
+    }
+    throw new IllegalArgumentException("No valid fishing bait at requested slots");
+  }
+
   private int fishBait(Phase9Wire.Request request, ServerPhysicsWorld world, int actor, long nanos)
       throws Exception {
-    require(world != null && world.canFish(actor, nanos));
-    return game.write(
-        connection -> {
-          long t =
-              one(connection, "SELECT at FROM p9_fishing WHERE owner=? AND actor=?", owner, actor);
-          require(now >= t && now - t <= 20 && request.i(1) >= 0);
-          for (int slot : request.<Integer>list(0)) {
-            require(
-                one(
-                        connection,
-                        "SELECT count(*) FROM character_inventory WHERE character_id=?"
-                            + " AND slot_index=? AND item_id LIKE '%Bait%' AND stack_count>0",
-                        owner,
-                        slot)
-                    > 0);
-          }
-
-          return 1;
-        });
+    return Phase9HomesteadActivities.startFishingWithBait(
+        game, world, actor, nanos, request.list(0), request.i(1));
   }
 
   int execute(Phase9Wire.Request request, ServerPhysicsWorld world, int actor, long nanos)
@@ -225,15 +307,15 @@ final class Phase9Expansion {
             localConnection -> Phase9WirePetGarden.explore(this, localConnection, request));
       case 0x3356:
         if (request.oid(0) > 0) {
-          game.buy(request.oid(0), request.i(1), UUID.randomUUID());
+          Phase9MarketActivities.buyOnline(game, request.oid(0), request.i(1));
           return request.i(1);
         }
         break;
       case 0x4498, 0x5D37, 0xB1CA, 0x3894:
         data.market = new AuctionMarket(game).lookup(request);
         return data.market.rows().size();
-      default:
-        break;
+      case 0x38E8:
+        return claimNpcSummonReward(request);
     }
     return game.write(
         connection2 ->
@@ -266,19 +348,8 @@ final class Phase9Expansion {
       throws Exception {
     int cube = request.i(0), lockedSlot = request.i(1), locked = request.i(2);
     require(one(connection, "SELECT count(*) FROM p9_force WHERE owner=?", owner) > 0);
-    // CLEAN_ROOM_XML/CUSTOM：每个已激活魔方槽绑定一个已解锁力量方块，未绑定时自动分配首个闲置方块。
-    if (one(connection, "SELECT count(*) FROM p9_force WHERE owner=? AND cube=?", owner, cube)
-        == 0) {
-      require(
-          exec(
-                  connection,
-                  "UPDATE p9_force SET cube=? WHERE owner=? AND k=(SELECT k FROM p9_force"
-                      + " WHERE owner=? AND cube<0 ORDER BY k LIMIT 1)",
-                  cube,
-                  owner,
-                  owner)
-              == 1);
-    }
+    // CLEAN_ROOM_XML/CUSTOM：复用 Phase9ForceActivities 绑定规则，未绑定槽位自动分配首个闲置力量方块。
+    Phase9ForceActivities.ensureCubeBoundInTxn(connection, owner, cube);
     if (locked != 0 && lockedSlot != cube) {
       require(
           one(connection, "SELECT count(*) FROM p9_cubes WHERE owner=? AND slot=?", owner, lockedSlot)
@@ -319,20 +390,64 @@ final class Phase9Expansion {
           Phase9WireEquipmentCollections.crest(this, connection, request);
       case 0xE292, 0x70F6, 0xE9F1, 0x31E4, 0x9631 ->
           Phase9WireEquipmentCollections.appearance(this, connection, request, acct);
-      case 0x38E8 -> {
-        require(
-            one(
-                    connection,
-                    "SELECT count(*) FROM p4_account_collection WHERE account_id=? AND"
-                        + " collection_id=? AND category='NPC_SUMMON'",
-                    acct,
-                    request.text(1))
-                == 1);
-        Phase9WirePetGarden.claim(this, connection, "npc:" + request.text(1));
-        yield 1;
-      }
       default -> Phase9WireCardCollection.cards(this, connection, request, acct);
     };
+  }
+
+  private int claimNpcSummonReward(Phase9Wire.Request request) throws Exception {
+    String collectionId = request.text(1);
+    require(collectionId != null && !collectionId.isBlank());
+    String milestoneKey = "npc:" + collectionId;
+    String legacyKey = "claim:" + milestoneKey;
+    boolean granted =
+        game.write(
+            connection -> {
+              long acct = one(connection, "SELECT account_id FROM game_character WHERE id=?", owner);
+              require(
+                  one(
+                          connection,
+                          "SELECT count(*) FROM p4_account_collection WHERE account_id=? AND"
+                              + " collection_id=? AND category='NPC_SUMMON'",
+                          acct,
+                          collectionId)
+                      == 1);
+              EquipmentCollectionSupport.ensureMilestoneSchema(connection);
+              if (hasLegacyNpcClaim(connection, acct, legacyKey)) {
+                insertNpcClaim(connection, acct, milestoneKey);
+                return false;
+              }
+              if (insertNpcClaim(connection, acct, milestoneKey) != 1) {
+                return false;
+              }
+              game.credit(connection, "P9_Essence", 1);
+              return true;
+            });
+    require(granted);
+    return 1;
+  }
+
+  private static boolean hasLegacyNpcClaim(Connection connection, long acct, String legacyKey)
+      throws SQLException {
+    return one(
+            connection,
+            "SELECT count(*) FROM p9_traits t JOIN game_character c ON c.id=t.owner"
+                + " WHERE c.account_id=? AND t.k=? AND t.v>0",
+            acct,
+            legacyKey)
+        > 0;
+  }
+
+  private int insertNpcClaim(Connection connection, long acct, String milestoneKey)
+      throws SQLException {
+    return exec(
+        connection,
+        "INSERT OR IGNORE INTO p9_collection_milestone_claim("
+            + "account_id,category,milestone_key,threshold_percent,"
+            + "reward_item,reward_count,claimed_at)"
+            + " VALUES(?,'NPC_SUMMON',?,100,'P9_Essence',1,?)",
+        acct,
+        milestoneKey,
+        now);
   }
 
   String fromItem(Connection connection, String item, String key) throws SQLException {
