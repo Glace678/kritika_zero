@@ -863,9 +863,13 @@ public final class P12AllWavesRegression {
         check(
             replyPacket.opcode() == routeSchema.s2cOpcode(),
             "S2C opcode matches schema for " + routeSchema.c2sMessage());
-        Map<String, Object> decoded =
-            P12BinaryWireCodec.decodeReply(routeSchema, replyPacket.body());
-        check(decoded != null, "round-trip decode succeeded for " + routeSchema.s2cMessage());
+        if (routeSchema.c2sOpcode() == 34343) {
+          verifySelectModeReplyWire(routeSchema, replyPacket.body());
+        } else {
+          Map<String, Object> decoded =
+              P12BinaryWireCodec.decodeReply(routeSchema, replyPacket.body());
+          check(decoded != null, "round-trip decode succeeded for " + routeSchema.s2cMessage());
+        }
       } else {
         statefulCount++;
         check(emitted.isEmpty(), "no reply emitted for stateful op=" + routeSchema.c2sOpcode());
@@ -876,6 +880,23 @@ public final class P12AllWavesRegression {
     SqliteWriteBatchEngine shared = P12WaveRouter.batchEngineFor(database);
     check(shared != null, "P12WaveRouter wired live shared SqliteWriteBatchEngine");
     check(shared.commits() >= 1L && shared.errors() == 0L, "shared batch engine 0 errors");
+  }
+
+  private static void verifySelectModeReplyWire(
+      P12BinaryWireCodec.RouteSchema routeSchema, byte[] body) {
+    org.jfzr.protocol.PacketReader reader = new org.jfzr.protocol.PacketReader(body);
+    reader.u32(); // Result
+    reader.u32(); // ActorSerial
+    reader.u32(); // Type
+    var listField = routeSchema.fields().get(3);
+    check(reader.u16() == listField.tag16(), "SelectMode PlayerSerialList tag16");
+    check(reader.u16() == P12BinaryWireCodec.ARRAY_TYPE_TAG, "SelectMode PlayerSerialList array tag");
+    int count = (int) reader.u32();
+    check(count >= 1, "SelectMode PlayerSerialList non-empty after AutoMatching");
+    for (int i = 0; i < count; i++) {
+      reader.u32();
+    }
+    check(reader.remaining() == 0, "SelectMode reply has no unread trailing bytes");
   }
 
   private static void verifyAll904S2cCatalog() {
