@@ -1,6 +1,6 @@
 // 【模块职责】记录角色进入副本时已知的村庄扇区并恢复最近返回点。
 // 【上游入口与下游输出】StageLicenseDao 保留原 API；本类只读写真实进入记录。
-// 【线程模型与不变量】每次访问有独立连接，未注册扇区不能成为返回点。
+// 【线程模型与不变量】常规入口独立事务，跨图与调用方事务同提交；未注册扇区不是返回点。
 // 【安全修改指南】修改时覆盖可用和未知村庄、重复进入及角色隔离。
 package org.jfzr.data.dao;
 
@@ -31,6 +31,16 @@ final class StageEntryHistory {
 
   public void recordEntry(long character, String stage, String difficulty, String village,
       StageLicenseDao.ReturnPoint point) {
+    try (var connection = database.open(); var txn = new WriteTxn(connection)) {
+      recordEntry(connection, character, stage, difficulty, village, point);
+      txn.commit();
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Record dungeon entry failed", failure);
+    }
+  }
+
+  void recordEntry(Connection connection, long character, String stage, String difficulty, String village,
+      StageLicenseDao.ReturnPoint point) throws SQLException {
     if (point != null && (point.characterId() != character || !point.village().equals(village))) {
       throw new IllegalArgumentException("Departure point belongs to another character or village");
     }
@@ -39,9 +49,7 @@ final class StageEntryHistory {
             character_id,stage_id,difficulty,origin_village,origin_sector,origin_x,origin_y,origin_z)
         VALUES(?,?,?,?,?,?,?,?)
         """;
-    try (var connection = database.open();
-        var txn = new WriteTxn(connection);
-        var add = connection.prepareStatement(sql)) {
+    try (var add = connection.prepareStatement(sql)) {
       add.setLong(1, character);
       add.setString(2, stage);
       add.setString(3, difficulty);
@@ -50,9 +58,6 @@ final class StageEntryHistory {
       if (add.executeUpdate() != 1) {
         throw new SQLException("Dungeon departure was not recorded");
       }
-      txn.commit();
-    } catch (SQLException failure) {
-      throw new IllegalStateException("Record dungeon entry failed", failure);
     }
   }
 

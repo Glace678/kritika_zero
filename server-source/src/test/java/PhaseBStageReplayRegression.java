@@ -55,7 +55,7 @@ public final class PhaseBStageReplayRegression {
       var role = ctx.characters().findById(1L);
       check(role != null, "seeded character exists");
       session.selectCharacter(role);
-      if (args.length == 1 && runTargeted(args[0], ctx, handler, session, channel, db)) {
+      if (args.length == 1 && PhaseBOrdinaryCases.runTargeted(args[0], ctx, handler, session, channel, db)) {
         return;
       }
       testDynamicFrames(handler, session, channel);
@@ -77,44 +77,8 @@ public final class PhaseBStageReplayRegression {
     }
   }
 
-  private static boolean runTargeted(String mode, GameContext ctx, GameHandler handler,
-      Session session, EmbeddedChannel channel, Database db) throws Exception {
-    if ("--ordinary-quest-death-batch".equals(mode)) {
-      copyStaticTables(db, List.of("NpcCondition", "quest_category_zh", "character_quest_counter",
-          "AdditionalNpcPopInfosType", "AdditionalNpcPopInfo", "PopGroupInfo"), false);
-      org.jfzr.game.QuestDeathBatchRegression.run(ctx, session, db);
-      return true;
-    }
-    if (mode.startsWith("--ordinary-wardrobe-")) {
-      org.jfzr.feature.WardrobeCommitRegression.run(mode, ctx, session, channel, db);
-      return true;
-    }
-    if ("--ordinary-guild-application".equals(mode)) {
-      copyStaticTables(db, List.of("guild_application", "guild_invitation"), false);
-      org.jfzr.game.ZenithGuildStageRegression.applicationRoute(
-          ctx, handler, session, db, () -> drainOpcodes(channel));
-      return true;
-    }
-    if ("--ordinary-clear-read-retry".equals(mode)) {
-      StageClearPublicationCases.verify(handler, session, channel, db);
-      System.out.println("PASS ordinary role-read failure, credit, and replay; checks=" + checks);
-      return true;
-    }
-    if (mode.startsWith("--ordinary-warp-")) {
-      StageWarpPresenceCases.testStepInWarpGate(handler, session, channel, db);
-      if ("--ordinary-warp-order".equals(mode)) {
-        StageWarpPresenceCases.gateExitOrder(handler, session, channel);
-      } else if ("--ordinary-warp-retry".equals(mode)) {
-        StageWarpPresenceCases.gatePersistenceRetry(handler, session, channel, db);
-      } else if ("--ordinary-warp-cross".equals(mode)) {
-        testCrossMapWarpGate(handler, session, channel, db);
-      } else {
-        throw new IllegalArgumentException("unknown ordinary gate check");
-      }
-      System.out.println("PASS ordinary warp state checks=" + checks);
-      return true;
-    }
-    return false;
+  static int checkCount() {
+    return checks;
   }
 
   private static String resolveResourceRoot() {
@@ -246,7 +210,7 @@ public final class PhaseBStageReplayRegression {
     }
   }
 
-  private static void copyStaticTables(Database target, List<String> tables, boolean copyRows) throws Exception {
+  static void copyStaticTables(Database target, List<String> tables, boolean copyRows) throws Exception {
     String explicit = System.getProperty("jfzr.test.staticDb");
     Path srcPath = Path.of(explicit == null ? "E:/疾风之刃/kritika_test/ser/data/jfzr.db" : explicit);
     if (!Files.isRegularFile(srcPath)) {
@@ -368,7 +332,7 @@ public final class PhaseBStageReplayRegression {
     check(dataSeg.length == 3 && actorSeg.length == 4, "dynamic synthesized stage segments returned");
   }
 
-  private static void testCrossMapWarpGate(
+  static void testCrossMapWarpGate(
       GameHandler handler, Session session, EmbeddedChannel channel, Database db) throws Exception {
     session.currentStage("Ep01Village01");
     session.combatSector("Sector01");
@@ -409,7 +373,7 @@ public final class PhaseBStageReplayRegression {
     handler.onPacket(session, new Packet(opcode, body));
   }
 
-  private static byte[] buildChangeSectorBody(String gateId) {
+  static byte[] buildChangeSectorBody(String gateId) {
     byte[] payload = RoleListBuilder.wstr(gateId);
     byte[] body = new byte[payload.length + 3];
     System.arraycopy(payload, 0, body, 0, payload.length);

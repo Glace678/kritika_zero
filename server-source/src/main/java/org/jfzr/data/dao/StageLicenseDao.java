@@ -224,6 +224,11 @@ public final class StageLicenseDao {
     entries.recordEntry(character, stage, difficulty, village, point);
   }
 
+  public void recordEntry(Connection connection, long character, String stage, String difficulty,
+      String village, ReturnPoint point) throws SQLException {
+    entries.recordEntry(connection, character, stage, difficulty, village, point);
+  }
+
   public ReturnPoint latestOriginPoint(long character, String village) {
     return entries.latestOriginPoint(character, village);
   }

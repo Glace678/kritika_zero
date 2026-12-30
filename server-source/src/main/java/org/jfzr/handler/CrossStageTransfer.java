@@ -12,6 +12,7 @@ import java.sql.Statement;
 import java.util.UUID;
 import org.jfzr.data.dao.StageInfoDao;
 import org.jfzr.data.dao.StageLicenseDao;
+import org.jfzr.feature.WriteTxn;
 import org.jfzr.game.StageBusinessFrames;
 import org.jfzr.game.VillageReturnSync;
 import org.jfzr.protocol.CombatHandler;
@@ -23,6 +24,9 @@ final class CrossStageTransfer {
   private CrossStageTransfer() {}
 
   private record CrossStageTarget(String stageType, float[] spawn) {}
+
+  private record Transition(long characterId, String fromStage, String fromSector, String fromGate,
+      String toStage, String toSector, String toGate, String type, long at) {}
 
   static StageInfoDao.Destination findCrossStageWarpGate(
       GameHandler game, String stage, String sector, String gate) {
@@ -37,29 +41,36 @@ final class CrossStageTransfer {
             + " AND origin.StageId<>target.StageId"
             + " ORDER BY target.StageId, target.SectorId, target.WarpGateId LIMIT 2";
     try (Connection conn = game.ctx.database().open()) {
-      if (!StageSectorRouter.tableExists(conn, "WarpGate") || !StageSectorRouter.tableExists(conn, "WarpGateLinkInfo")) {
+      if (!StageSectorRouter.tableExists(conn, "WarpGate")
+          || !StageSectorRouter.tableExists(conn, "WarpGateLinkInfo")) {
         return null;
       }
-      try (PreparedStatement ps = conn.prepareStatement(sql)) {
-        ps.setString(1, stage);
-        ps.setString(2, sector);
-        ps.setString(3, gate);
-        try (ResultSet rs = ps.executeQuery()) {
-          if (!rs.next()) {
-            return null;
-          }
-          StageInfoDao.Destination dest =
-              new StageInfoDao.Destination(rs.getString(1), rs.getString(2), rs.getString(3));
-          if (rs.next()) {
-            log.warn("[Game] Ambiguous cross-stage portal link: {}/{}/{}", stage, sector, gate);
-            return null;
-          }
-          return dest;
-        }
-      }
+      return uniqueCrossStageLink(conn, sql, stage, sector, gate);
     } catch (SQLException ex) {
-      log.warn("[Game] cross-stage portal query failed {}/{}/{}: {}", stage, sector, gate, ex.getMessage());
+      log.warn("[Game] cross-stage portal query failed {}/{}/{}: {}",
+          stage, sector, gate, ex.getMessage());
       return null;
+    }
+  }
+
+  private static StageInfoDao.Destination uniqueCrossStageLink(
+      Connection connection, String sql, String stage, String sector, String gate)
+      throws SQLException {
+    try (PreparedStatement ps = connection.prepareStatement(sql)) {
+      ps.setString(1, stage);
+      ps.setString(2, sector);
+      ps.setString(3, gate);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          return null;
+        }
+        var destination = new StageInfoDao.Destination(rs.getString(1), rs.getString(2), rs.getString(3));
+        if (rs.next()) {
+          log.warn("[Game] Ambiguous cross-stage portal link: {}/{}/{}", stage, sector, gate);
+          return null;
+        }
+        return destination;
+      }
     }
   }
 
@@ -83,7 +94,8 @@ final class CrossStageTransfer {
           session.characterId(), destination.stageId(), difficulty);
       return;
     }
-    if (!persistCrossStageTransition(game, session, fromStage, fromSector, fromGate, destination, toVillage, difficulty)) {
+    if (!persistCrossStageTransition(game, session, fromStage, fromSector, fromGate,
+        destination, toVillage, difficulty)) {
       return;
     }
     applyCrossStageSessionState(game, session, destination, target, toVillage);
@@ -91,7 +103,8 @@ final class CrossStageTransfer {
   }
 
   private static CrossStageTarget resolveCrossStageTarget(GameHandler game, StageInfoDao.Destination dest) {
-    if (dest.stageId() == null || dest.stageId().isBlank() || dest.sectorId() == null || dest.sectorId().isBlank()) {
+    if (dest.stageId() == null || dest.stageId().isBlank()
+        || dest.sectorId() == null || dest.sectorId().isBlank()) {
       return null;
     }
     String stageType = null;
@@ -99,7 +112,8 @@ final class CrossStageTransfer {
         "SELECT t.StageType FROM StageInfo t"
             + " JOIN Sector s ON s._parent_table='StageInfo' AND s._parent_row_id=CAST(t.row_id AS TEXT)"
             + " WHERE t.Id=? AND s.Id=? ORDER BY t.row_id LIMIT 1";
-    try (Connection conn = game.ctx.database().open(); PreparedStatement ps = conn.prepareStatement(sql)) {
+    try (Connection conn = game.ctx.database().open();
+        PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setString(1, dest.stageId());
       ps.setString(2, dest.sectorId());
       try (ResultSet rs = ps.executeQuery()) {
@@ -146,42 +160,85 @@ final class CrossStageTransfer {
     if (charId <= 0L) {
       return true;
     }
-    try (Connection conn = game.ctx.database().open(); Statement stmt = conn.createStatement()) {
-      stmt.execute(
-          "CREATE TABLE IF NOT EXISTS character_warp_transition("
-              + "character_id INTEGER PRIMARY KEY, from_stage TEXT NOT NULL, from_sector TEXT NOT NULL,"
-              + "from_gate TEXT NOT NULL, to_stage TEXT NOT NULL, to_sector TEXT NOT NULL,"
-              + "to_gate TEXT NOT NULL, transition_type TEXT NOT NULL, transitioned_at INTEGER NOT NULL)");
-      String sql =
-          "INSERT INTO character_warp_transition VALUES(?,?,?,?,?,?,?,?,?)"
-              + " ON CONFLICT(character_id) DO UPDATE SET"
-              + " from_stage=excluded.from_stage, from_sector=excluded.from_sector, from_gate=excluded.from_gate,"
-              + " to_stage=excluded.to_stage, to_sector=excluded.to_sector, to_gate=excluded.to_gate,"
-              + " transition_type=excluded.transition_type, transitioned_at=excluded.transitioned_at";
-      try (PreparedStatement ps = conn.prepareStatement(sql)) {
-        ps.setLong(1, charId);
-        ps.setString(2, fromStage);
-        ps.setString(3, fromSector);
-        ps.setString(4, fromGate);
-        ps.setString(5, dest.stageId());
-        ps.setString(6, dest.sectorId());
-        ps.setString(7, dest.gateId() == null ? "" : dest.gateId());
-        ps.setString(8, toVillage ? "VILLAGE" : "STAGE");
-        ps.setLong(9, System.currentTimeMillis());
-        ps.executeUpdate();
-      }
+    var transition = new Transition(charId, fromStage, fromSector, fromGate, dest.stageId(),
+        dest.sectorId(), dest.gateId() == null ? "" : dest.gateId(),
+        toVillage ? "VILLAGE" : "STAGE", System.currentTimeMillis());
+    try (Connection connection = game.ctx.database().open(); var txn = new WriteTxn(connection)) {
+      storeTransition(connection, transition);
       if (toVillage) {
-        game.ctx.progress().recordVillageEnter(charId, dest.stageId());
+        game.ctx.progress().recordVillageEnter(connection, charId, dest.stageId());
       } else {
-        StageLicenseDao.ReturnPoint returnPoint = session.villageEntry() ? VillageReturnSync.departure(session) : null;
+        StageLicenseDao.ReturnPoint returnPoint =
+            session.villageEntry() ? VillageReturnSync.departure(session) : null;
         String originVillage = session.villageEntry() ? fromStage : null;
-        game.ctx.stageLicenses().recordEntry(charId, dest.stageId(), difficulty, originVillage, returnPoint);
+        game.ctx.stageLicenses().recordEntry(
+            connection, charId, dest.stageId(), difficulty, originVillage, returnPoint);
       }
+      requireTransition(connection, transition);
+      txn.commit();
       return true;
     } catch (SQLException | RuntimeException ex) {
-      log.warn("[Game] persist cross-stage warp failed char={} -> {}: {}", charId, dest.stageId(), ex.getMessage());
+      log.warn("[Game] persist cross-stage warp failed char={} -> {}: {}",
+          charId, dest.stageId(), ex.getMessage());
       return false;
     }
+  }
+
+  private static void storeTransition(Connection connection, Transition transition) throws SQLException {
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("""
+          CREATE TABLE IF NOT EXISTS character_warp_transition(
+            character_id INTEGER PRIMARY KEY, from_stage TEXT NOT NULL, from_sector TEXT NOT NULL,
+            from_gate TEXT NOT NULL, to_stage TEXT NOT NULL, to_sector TEXT NOT NULL,
+            to_gate TEXT NOT NULL, transition_type TEXT NOT NULL, transitioned_at INTEGER NOT NULL)
+          """);
+    }
+    String sql = """
+        INSERT INTO character_warp_transition(
+          character_id,from_stage,from_sector,from_gate,to_stage,to_sector,
+          to_gate,transition_type,transitioned_at)
+        VALUES(?,?,?,?,?,?,?,?,?)
+        ON CONFLICT(character_id) DO UPDATE SET
+          from_stage=excluded.from_stage, from_sector=excluded.from_sector,
+          from_gate=excluded.from_gate, to_stage=excluded.to_stage,
+          to_sector=excluded.to_sector, to_gate=excluded.to_gate,
+          transition_type=excluded.transition_type, transitioned_at=excluded.transitioned_at
+        """;
+    try (PreparedStatement add = connection.prepareStatement(sql)) {
+      bindTransition(add, transition);
+      if (add.executeUpdate() != 1) {
+        throw new SQLException("Cross-stage transition was not recorded: " + transition.characterId());
+      }
+    }
+  }
+
+  private static void requireTransition(Connection connection, Transition transition) throws SQLException {
+    String sql = """
+        SELECT 1 FROM character_warp_transition
+        WHERE character_id=? AND from_stage=? AND from_sector=? AND from_gate=?
+          AND to_stage=? AND to_sector=? AND to_gate=? AND transition_type=? AND transitioned_at=?
+        """;
+    try (PreparedStatement find = connection.prepareStatement(sql)) {
+      bindTransition(find, transition);
+      try (ResultSet row = find.executeQuery()) {
+        if (!row.next()) {
+          throw new SQLException("Stored cross-stage transition differs: " + transition.characterId());
+        }
+      }
+    }
+  }
+
+  private static void bindTransition(PreparedStatement statement, Transition transition)
+      throws SQLException {
+    statement.setLong(1, transition.characterId());
+    statement.setString(2, transition.fromStage());
+    statement.setString(3, transition.fromSector());
+    statement.setString(4, transition.fromGate());
+    statement.setString(5, transition.toStage());
+    statement.setString(6, transition.toSector());
+    statement.setString(7, transition.toGate());
+    statement.setString(8, transition.type());
+    statement.setLong(9, transition.at());
   }
 
   private static void applyCrossStageSessionState(
@@ -228,7 +285,8 @@ final class CrossStageTransfer {
       CrossStageTarget target, boolean toVillage) {
     StageBusinessFrames frames = new StageBusinessFrames(game.ctx);
     if (toVillage) {
-      game.ctx.sendPacket(session, frames.joinVillage(session, dest.stageId(), dest.sectorId(), false, false, false));
+      game.ctx.sendPacket(session,
+          frames.joinVillage(session, dest.stageId(), dest.sectorId(), false, false, false));
       game.ctx.sendPacket(session, frames.clock());
     } else {
       for (Packet entryFrame : frames.entryData(session)) {

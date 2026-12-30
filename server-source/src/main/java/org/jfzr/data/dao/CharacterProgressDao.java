@@ -1,6 +1,6 @@
 /* 【模块职责】读写角色村庄出入与教程推进记录。
  * 【上游入口与下游输出】GameContext 和 RoleBusinessFrames 通过 character_progress 读取进度和所在村。
- * 【线程模型与不变量】每个入口独立取连接，村庄进入用原子 UPSERT 递增计数。
+ * 【线程模型与不变量】普通入口独立连接，跨图持有调用方事务；入村 UPSERT 原子递增。
  * 【安全修改指南（供人类与轻量 AI 阅读）】验证首次入村、重复进入和没有进度行，区别静默更新与增量。
  */
 
@@ -85,7 +85,16 @@ public final class CharacterProgressDao {
   }
 
   public void recordVillageEnter(long characterId, String village) {
-    // 一次入村同时推进教程和次数；任一写入失败时不能留下半次行程。
+    try (var connection = db.open()) {
+      recordVillageEnter(connection, characterId, village);
+    } catch (java.sql.SQLException failure) {
+      throw new IllegalStateException("记录进村失败: " + characterId, failure);
+    }
+  }
+
+  public void recordVillageEnter(Connection connection, long characterId, String village)
+      throws java.sql.SQLException {
+    // 一次入村同时推进教程和次数；调用方可将它与跨图记录一起提交。
     String visit = """
         INSERT INTO character_progress
           (character_id, enter_count, current_village, last_enter_at, tutorial_done, tutorial_end_at)
@@ -99,14 +108,12 @@ public final class CharacterProgressDao {
           tutorial_end_at = CASE WHEN tutorial_done=0 AND tutorial_end_at IS NULL
                                  THEN excluded.tutorial_end_at ELSE tutorial_end_at END
         """;
-    try (var connection = db.open(); var update = connection.prepareStatement(visit)) {
+    try (var update = connection.prepareStatement(visit)) {
       update.setLong(1, characterId);
       update.setString(2, village == null || village.isBlank() ? "Ep01Village01" : village);
       if (update.executeUpdate() != 1) {
         throw new IllegalStateException("Village visit not recorded: " + characterId);
       }
-    } catch (java.sql.SQLException failure) {
-      throw new IllegalStateException("记录进村失败: " + characterId, failure);
     }
   }
 
