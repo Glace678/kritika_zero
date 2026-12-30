@@ -4,14 +4,24 @@
 // 【复核】Phase19StatusProjectionProof，现有 WornOptionAudit 共享同一条装备贡献定义。
 package org.jfzr.game;
 
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.time.LocalDateTime;
+import java.time.ZoneId;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.EquipmentSnapshot;
 import org.jfzr.data.dao.VipEffectsDao;
+import org.jfzr.economy.TradeModels;
+import org.jfzr.feature.FeaturePackets;
+import org.jfzr.feature.Phase3Gear;
+import org.jfzr.feature.TitleSelection;
 import org.jfzr.game.PlayerStatusCalculator.Metadata;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -51,6 +61,9 @@ final class StatusItemProjection {
 
   void apply(Map<String, Double> stats, Map<String, Metadata> fields, Map<String, String> types,
       EquipmentSnapshot.Item item, int rank) {
+    if (item.maxDurability() > 0.0F && item.durability() <= 0.0F) {
+      return;
+    }
     for (var field : item.baseStatus().entrySet()) {
       String key = field.getKey();
       if (usable(key, field.getValue(), fields, types)) {
@@ -72,6 +85,48 @@ final class StatusItemProjection {
         stats.merge(key, effectiveItemStatus(db, item, rank, key, field.getValue()), Double::sum);
       }
     }
+  }
+
+  static long nextExpiryEpochMs(Database db, long characterId, Phase3Gear.Revision rev,
+      List<TitleSelection.SelectedDetail> titles) throws Exception {
+    long earliest = earliestEquippedExpiryMs(db, characterId);
+    for (TitleSelection.SelectedDetail detail : titles) {
+      if (detail.expiresAt() > 0L) {
+        earliest = Math.min(earliest, detail.expiresAt() * 1000L);
+      }
+    }
+    if (rev != null && rev.active() && rev.expiry() != null) {
+      LocalDateTime vipExpire = FeaturePackets.parseExpire(rev.expiry());
+      if (vipExpire != null) {
+        long vipMs = vipExpire.atZone(ZoneId.systemDefault()).toInstant().toEpochMilli();
+        earliest = Math.min(earliest, vipMs);
+      }
+    }
+    return earliest;
+  }
+
+  private static long earliestEquippedExpiryMs(Database db, long characterId) throws Exception {
+    try (Connection conn = db.open()) {
+      if (!TradeModels.tableExists(conn, "character_equipment")
+          || !TradeModels.tableExists(conn, "character_inventory")
+          || !TradeModels.columnExists(conn, "character_inventory", "expire_time")) {
+        return Long.MAX_VALUE;
+      }
+      String sql = "SELECT MIN(CAST((julianday(v.expire_time) - 2440587.5) * 86400000.0 AS"
+          + " INTEGER)) FROM character_equipment e JOIN character_inventory v ON"
+          + " v.id=e.instance_id AND v.character_id=e.character_id WHERE e.character_id=? AND"
+          + " v.equipped=1 AND coalesce(v.expire_time,'')<>'' AND"
+          + " julianday(v.expire_time)>julianday('now')";
+      try (PreparedStatement ps = conn.prepareStatement(sql)) {
+        ps.setLong(1, characterId);
+        try (ResultSet rows = ps.executeQuery()) {
+          if (rows.next() && rows.getObject(1) != null) {
+            return rows.getLong(1);
+          }
+        }
+      }
+    }
+    return Long.MAX_VALUE;
   }
 
   private boolean usable(String key, float value, Map<String, Metadata> fields, Map<String, String> types) {

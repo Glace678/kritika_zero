@@ -10,21 +10,35 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import org.jfzr.economy.TradeModels;
 import org.jfzr.protocol.ItemHash;
 
 final class EquipmentLoadoutSnapshot {
+  private static final Pattern LEVEL_RANGE = Pattern.compile("\\(\\s*(\\d+)\\s*,\\s*(\\d+)\\s*\\)");
+  private static final Pattern LEVEL_MIN = Pattern.compile("\\d+");
+
+  private record CharacterClassInfo(int level, Set<String> allowedCategories) {}
+
   static EquipmentSnapshot snapshot(EquipmentDao owner, long snapshotId) {
     try {
       EquipmentSnapshot equipmentSnapshot;
+      long nextExpireEpochMs = Long.MAX_VALUE;
       var stamp = org.jfzr.feature.SoloGuildProgress.catalog(owner.db) == null
           ? null
           : org.jfzr.feature.Phase3Gear.revision(owner.db, snapshotId);
       var cached = owner.snapshots.get(snapshotId);
-      if (stamp != null && cached != null && cached.revision() == stamp.sequence()) {
+      if (stamp != null
+          && cached != null
+          && cached.revision() == stamp.sequence()
+          && System.currentTimeMillis() < cached.nextExpireEpochMs()) {
         return cached.snapshot();
       }
 
@@ -45,7 +59,8 @@ final class EquipmentLoadoutSnapshot {
         Map lookup = EquipmentSlots.readSlotIndices(connection);
         StringBuilder textBuilder = new StringBuilder().append(snapshotId);
 
-        readEquippedSnapshotRows(owner, connection, snapshotId, currentEntries, textBuilder);
+        nextExpireEpochMs =
+            readEquippedSnapshotRows(owner, connection, snapshotId, currentEntries, textBuilder);
         connection.commit();
         byte[] digest = MessageDigest.getInstance("SHA-256").digest(
             textBuilder.toString().getBytes(StandardCharsets.UTF_8));
@@ -55,7 +70,8 @@ final class EquipmentLoadoutSnapshot {
 
       if (stamp != null && stamp.equals(org.jfzr.feature.Phase3Gear.revision(owner.db, snapshotId))) {
         owner.snapshots.put(
-            snapshotId, new EquipmentDao.CachedGear(stamp.sequence(), equipmentSnapshot));
+            snapshotId,
+            new EquipmentDao.CachedGear(stamp.sequence(), equipmentSnapshot, nextExpireEpochMs));
         if (owner.snapshots.size() > 256) {
           owner.snapshots.remove(owner.snapshots.keySet().iterator().next());
         }
@@ -111,27 +127,180 @@ final class EquipmentLoadoutSnapshot {
     }
   }
 
-  static void readEquippedSnapshotRows(EquipmentDao owner, Connection connection, long snapshotId,
+  static long readEquippedSnapshotRows(EquipmentDao owner, Connection connection, long snapshotId,
       List<EquipmentSnapshot.Item> currentEntries, StringBuilder textBuilder) throws Exception {
-    try (PreparedStatement statement = connection.prepareStatement(
-             "SELECT e.slot,e.equip_id,e.instance_id,d.item_def_id,d.item_level,d.grade AS"
-             + " definition_grade,d.attack_power,w.panel_attack_power,COALESCE(i.src_file,d.src_file)"
-             + (" AS src_file,i.EquipInfo_Status_key,i.EquipInfo_Status_value,i.EquipInf"
-                 + "o_BaseStatusId,i.EquipInfo_MaxDurability,v.item_serial,v.item_serial_hi"
-                 + ",v.grade,v.durability,v.stack_count,v.enhance_level")
-             + " FROM character_equipment e JOIN item_detail d ON d.equip_id=e.equip_id LEFT"
-             + " JOIN weapon_display_config w ON w.equip_id=e.equip_id JOIN ItemInfo i ON"
-             + " i.row_id=(SELECT MIN(j.row_id) FROM ItemInfo j WHERE j.Id=d.item_def_id)"
-             + " JOIN character_inventory v ON v.id=e.instance_id WHERE e.character_id=?"
-             + " ORDER BY e.slot")) {
-      statement.setLong(1, snapshotId);
+    boolean hasExpireTime = TradeModels.columnExists(connection, "character_inventory", "expire_time");
+    boolean hasSlotMap = EquipmentDefinitionStatus.hasTable(connection, "equipment_slot_map");
+    boolean hasUnlockCheck = hasSlotMap
+        && TradeModels.columnExists(connection, "equipment_slot_map", "required_unlock")
+        && EquipmentDefinitionStatus.hasTable(connection, "character_quest_equip_unlock");
+    boolean hasCategoryCol =
+        TradeModels.columnExists(connection, "ItemInfo", "EquipInfo_EquipCategory");
+    boolean hasLimitLevelCol =
+        TradeModels.columnExists(connection, "ItemInfo", "EquipInfo_LimitLevel");
+    CharacterClassInfo classInfo = readCharacterClassInfo(connection, snapshotId);
+    String sql = buildSnapshotSql(
+        hasExpireTime, hasSlotMap, hasUnlockCheck, hasCategoryCol, hasLimitLevelCol);
 
+    long nextExpireEpochMs = Long.MAX_VALUE;
+    Set<Long> seenInstanceIds = new HashSet<>();
+    Set<Long> seenSerials = new HashSet<>();
+    try (PreparedStatement statement = connection.prepareStatement(sql)) {
+      statement.setLong(1, snapshotId);
       try (ResultSet localRows = statement.executeQuery()) {
         while (localRows.next()) {
-          recordEquippedSnapshotRow(owner, connection, localRows, currentEntries, textBuilder);
+          long rowExpiry = acceptSnapshotRow(owner, connection, snapshotId, localRows, classInfo,
+              hasExpireTime, seenInstanceIds, seenSerials, currentEntries, textBuilder);
+          if (rowExpiry < nextExpireEpochMs) {
+            nextExpireEpochMs = rowExpiry;
+          }
         }
       }
     }
+    return nextExpireEpochMs;
+  }
+
+  private static long acceptSnapshotRow(EquipmentDao owner, Connection connection, long snapshotId,
+      ResultSet localRows, CharacterClassInfo classInfo, boolean hasExpireTime,
+      Set<Long> seenInstanceIds, Set<Long> seenSerials,
+      List<EquipmentSnapshot.Item> currentEntries, StringBuilder textBuilder) throws Exception {
+    String slot = localRows.getString("slot");
+    long instanceId = localRows.getLong("instance_id");
+    if (!isCompatible(localRows, classInfo)) {
+      EquipmentDao.log.warn(
+          "Skipping incompatible equipped item: character={} slot={} instance={}",
+          snapshotId, slot, instanceId);
+      return Long.MAX_VALUE;
+    }
+    long itemSerial =
+        localRows.getLong("item_serial_hi") << 32 | localRows.getLong("item_serial") & 4294967295L;
+    if (!seenInstanceIds.add(instanceId)) {
+      EquipmentDao.log.warn(
+          "Skipping duplicate equipped instance_id: character={} slot={} instance={}",
+          snapshotId, slot, instanceId);
+      return Long.MAX_VALUE;
+    }
+    if (itemSerial != 0L && !seenSerials.add(itemSerial)) {
+      EquipmentDao.log.warn(
+          "Skipping duplicate equipped itemSerial: character={} slot={} instance={} serial={}",
+          snapshotId, slot, instanceId, itemSerial);
+      return Long.MAX_VALUE;
+    }
+    recordEquippedSnapshotRow(owner, connection, localRows, currentEntries, textBuilder);
+    if (!hasExpireTime || localRows.getObject("expire_epoch_ms") == null) {
+      return Long.MAX_VALUE;
+    }
+    return localRows.getLong("expire_epoch_ms");
+  }
+
+  private static String buildSnapshotSql(boolean hasExpireTime, boolean hasSlotMap,
+      boolean hasUnlockCheck, boolean hasCategoryCol, boolean hasLimitLevelCol) {
+    StringBuilder sql = new StringBuilder();
+    sql.append("SELECT e.slot,e.equip_id,e.instance_id,d.item_def_id,d.item_level,d.grade AS ")
+        .append("definition_grade,d.attack_power,w.panel_attack_power,")
+        .append("COALESCE(i.src_file,d.src_file) AS src_file,i.EquipInfo_Status_key,")
+        .append("i.EquipInfo_Status_value,i.EquipInfo_BaseStatusId,i.EquipInfo_MaxDurability,")
+        .append("v.item_serial,v.item_serial_hi,v.grade,v.durability,v.stack_count,v.enhance_level");
+    sql.append(hasCategoryCol
+        ? ",i.EquipInfo_EquipCategory AS equip_category"
+        : ",NULL AS equip_category");
+    sql.append(hasLimitLevelCol
+        ? ",i.EquipInfo_LimitLevel AS limit_level"
+        : ",NULL AS limit_level");
+    sql.append(hasExpireTime
+        ? ",CASE WHEN coalesce(v.expire_time,'')='' THEN NULL ELSE CAST((julianday(v.expire_time)"
+            + " - 2440587.5) * 86400000.0 AS INTEGER) END AS expire_epoch_ms"
+        : ",NULL AS expire_epoch_ms");
+    sql.append(" FROM character_equipment e JOIN item_detail d ON d.equip_id=e.equip_id")
+        .append(" LEFT JOIN weapon_display_config w ON w.equip_id=e.equip_id")
+        .append(" JOIN ItemInfo i ON i.row_id=(SELECT MIN(j.row_id) FROM ItemInfo j WHERE")
+        .append(" j.Id=d.item_def_id)")
+        .append(" JOIN character_inventory v ON v.id=e.instance_id AND v.character_id=e.character_id")
+        .append(" AND v.equipped=1");
+    if (hasSlotMap) {
+      sql.append(" JOIN equipment_slot_map m ON m.slot=e.slot AND m.enabled=1");
+    }
+    sql.append(" WHERE e.character_id=?");
+    if (hasExpireTime) {
+      sql.append(" AND (coalesce(v.expire_time,'')='' OR julianday(v.expire_time)>julianday('now'))");
+    }
+    if (hasUnlockCheck) {
+      sql.append(" AND (coalesce(m.required_unlock,'')='' OR EXISTS(SELECT 1 FROM")
+          .append(" character_quest_equip_unlock u WHERE u.character_id=e.character_id")
+          .append(" AND u.equip_part=m.required_unlock))");
+    }
+    sql.append(" ORDER BY e.slot");
+    return sql.toString();
+  }
+
+  private static CharacterClassInfo readCharacterClassInfo(Connection connection, long characterId)
+      throws Exception {
+    if (!EquipmentDefinitionStatus.hasTable(connection, "game_character")
+        || !EquipmentDefinitionStatus.hasTable(connection, "ClassInfo")) {
+      return null;
+    }
+    if (!TradeModels.columnExists(connection, "game_character", "class_id")
+        || !TradeModels.columnExists(connection, "game_character", "level")
+        || !TradeModels.columnExists(connection, "ClassInfo", "ClassType")
+        || !TradeModels.columnExists(connection, "ClassInfo", "EquipCategories")) {
+      return null;
+    }
+    String sql = "SELECT ch.level,ci.EquipCategories FROM game_character ch"
+        + " LEFT JOIN ClassInfo ci ON CAST(ci.ClassType AS INTEGER)=ch.class_id WHERE ch.id=?";
+    try (PreparedStatement ps = connection.prepareStatement(sql)) {
+      ps.setLong(1, characterId);
+      try (ResultSet rows = ps.executeQuery()) {
+        if (!rows.next()) {
+          return null;
+        }
+        return new CharacterClassInfo(rows.getInt(1), parseAllowedCategories(rows.getString(2)));
+      }
+    }
+  }
+
+  private static Set<String> parseAllowedCategories(String raw) {
+    if (raw == null || raw.isBlank()) {
+      return Set.of();
+    }
+    Set<String> allowed = new HashSet<>();
+    for (String token : raw.split("\\|")) {
+      String trimmed = token.trim();
+      if (!trimmed.isEmpty()) {
+        allowed.add(trimmed);
+      }
+    }
+    return allowed;
+  }
+
+  private static boolean isCompatible(ResultSet rows, CharacterClassInfo classInfo)
+      throws Exception {
+    if (classInfo == null) {
+      return true;
+    }
+    String category = rows.getString("equip_category");
+    if (category != null && !category.isBlank()
+        && !classInfo.allowedCategories().contains(category.trim())) {
+      return false;
+    }
+    String limitLevel = rows.getString("limit_level");
+    return matchesLevelLimit(limitLevel, classInfo.level());
+  }
+
+  private static boolean matchesLevelLimit(String rawLimit, int characterLevel) {
+    if (rawLimit == null || rawLimit.isBlank()) {
+      return true;
+    }
+    String trimmed = rawLimit.trim();
+    Matcher range = LEVEL_RANGE.matcher(trimmed);
+    if (range.matches()) {
+      int min = Integer.parseInt(range.group(1));
+      int max = Integer.parseInt(range.group(2));
+      return characterLevel >= min && characterLevel <= max;
+    }
+    if (LEVEL_MIN.matcher(trimmed).matches()) {
+      return characterLevel >= Integer.parseInt(trimmed);
+    }
+    return false;
   }
 
   static void recordEquippedSnapshotRow(EquipmentDao owner, Connection connection,
