@@ -196,6 +196,27 @@ public final class PartyDungeonSync {
     run.roundRobinCursor = Math.floorMod(run.roundRobinCursor, run.memberOrder.size());
   }
 
+  synchronized boolean removeMemberFromActiveRun(int partySerial, int charId) {
+    MutableRun run = runs.get(partySerial);
+    if (run == null || run.completed) {
+      return false;
+    }
+    boolean removed = run.memberOrder.remove(Integer.valueOf(charId));
+    run.vitals.remove(charId);
+    if (!removed) {
+      return false;
+    }
+    if (run.memberOrder.isEmpty()) {
+      runs.remove(partySerial);
+      return true;
+    }
+    if (run.leaderCharId == charId) {
+      run.leaderCharId = run.memberOrder.get(0);
+    }
+    run.roundRobinCursor = Math.floorMod(run.roundRobinCursor, run.memberOrder.size());
+    return true;
+  }
+
   public RunSnapshot advanceWave(
       int partySerial, int newWaveIndex, Map<Integer, Long> monsterMaxHp) {
     if (newWaveIndex <= 0) {
@@ -286,12 +307,15 @@ public final class PartyDungeonSync {
     boolean fresh;
     synchronized (this) {
       MutableRun run = runs.get(partySerial);
-      if (run == null || run.memberOrder.isEmpty()) {
+      if (run == null || run.completed || run.memberOrder.isEmpty()) {
         return null;
       }
       DropAssignment existing = run.drops.get(dropId);
       if (existing != null) {
         return existing;
+      }
+      if (!run.memberOrder.contains(killerCharId)) {
+        return null;
       }
       int owner = resolveDropOwner(run, killerCharId);
       boolean ffa = run.lootRule == LootRule.FREE_FOR_ALL;
@@ -400,7 +424,7 @@ public final class PartyDungeonSync {
       BiConsumer<Session, Packet> sink) {
     int count = 0;
     for (Session peer : sessions.byStage(Stage.GAME)) {
-      if (peer.characterId() == excludeCharId || !peer.channel().isActive()) {
+      if (!PartyState.isActiveGameSession(peer) || peer.characterId() == excludeCharId) {
         continue;
       }
       if (memberName(party, peer.characterId()) != null) {
