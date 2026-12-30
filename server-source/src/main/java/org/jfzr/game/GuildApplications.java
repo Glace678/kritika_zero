@@ -136,11 +136,12 @@ final class GuildApplications {
     if (!invitation.changed()) {
       return;
     }
-    long character2 = this.dao.character(text(lookup, "InviterId"));
-
-    for (Session inviterSession : this.ctx.sessions().all()) {
-      if ((long) inviterSession.characterId() == character2) {
-        this.ctx.sendRaw(inviterSession, localPacket);
+    long inviterId = invitation.target();
+    if (inviterId > 0L) {
+      for (Session inviterSession : this.ctx.sessions().all()) {
+        if ((long) inviterSession.characterId() == inviterId) {
+          this.ctx.sendRaw(inviterSession, localPacket);
+        }
       }
     }
 

@@ -187,7 +187,7 @@ public final class ZenithGuildStageRegression {
           "CREATE TABLE guild_application(guild_id INTEGER,character_id INTEGER)",
           "CREATE TABLE guild_invitation(guild_id INTEGER,character_id INTEGER,inviter_id INTEGER,"
               + "created_at INTEGER,PRIMARY KEY(guild_id,character_id))",
-          "CREATE TABLE game_character(id INTEGER PRIMARY KEY,name,level,class_id)",
+          "CREATE TABLE game_character(id INTEGER PRIMARY KEY,name,level,class_id,delete_at TEXT)",
           "CREATE TABLE ClassInfo(ClassType INTEGER,Id TEXT)",
           "CREATE TABLE character_protocol_identity(character_id INTEGER,player_serial INTEGER)",
           "CREATE TABLE character_novice_guild(character_id INTEGER PRIMARY KEY,state,updated_at)",
@@ -198,7 +198,7 @@ public final class ZenithGuildStageRegression {
               + "(20,2,'MASTER','','',0,0,0),(40,1,'NORMAL','','',0,0,0)",
           "INSERT INTO guild_application VALUES(1,12),(2,22)",
           "INSERT INTO guild_invitation VALUES(1,13,10,0),(2,23,20,0)",
-          "INSERT INTO game_character VALUES(10,'Owner',99,1),(11,'Member',99,1),(20,'Other',99,1)",
+          "INSERT INTO game_character(id,name,level,class_id) VALUES(10,'Owner',99,1),(11,'Member',99,1),(20,'Other',99,1)",
           "INSERT INTO guild_rule VALUES('novice_leave_level','20'),('novice_join_level','1')")) {
         statement.execute(sql);
       }
@@ -333,7 +333,7 @@ public final class ZenithGuildStageRegression {
       org.jfzr.data.dao.GuildDao store) throws Exception {
     commandSql(db, "INSERT INTO game_guild VALUES(3,'Novice','',50,1,8,1,0,'','','',0)");
     commandSql(db, "INSERT INTO guild_rule VALUES('novice_id','Novice')");
-    commandSql(db, "INSERT INTO game_character VALUES(50,'Newbie',10,1)");
+    commandSql(db, "INSERT INTO game_character(id,name,level,class_id) VALUES(50,'Newbie',10,1)");
     require(store.current(50) == null && store.reconcile(50).changed(), "ordinary novice joins");
     require(store.current(50).oid() == 3 && !store.reconcile(50).changed(), "repeat novice join");
     commandSql(db, "UPDATE game_character SET level=20 WHERE id=50");
@@ -455,7 +455,7 @@ public final class ZenithGuildStageRegression {
 
   private static void verifyInviteRevocation(org.jfzr.data.Database db,
       org.jfzr.data.dao.GuildDao store) throws Exception {
-    commandSql(db, "INSERT INTO game_character VALUES(14,'ManagerB',99,1),(15,'Successor',99,1),"
+    commandSql(db, "INSERT INTO game_character(id,name,level,class_id) VALUES(14,'ManagerB',99,1),(15,'Successor',99,1),"
         + "(31,'InviteeA',99,1),(32,'InviteeB',99,1),(33,'InviteeC',99,1),(34,'InviteeD',99,1),"
         + "(35,'InviteeE',99,1),(36,'InviteeF',99,1),(37,'InviteeG',99,1),(38,'InviteeH',99,1),"
         + "(39,'InviteeI',99,1)");
@@ -521,8 +521,13 @@ public final class ZenithGuildStageRegression {
 
   private static void answerInvite(GuildHandler handler, Session session, String guild, long oid,
       String inviter, String invitee, long result) {
+    answerInvite(handler, session, guild, oid, inviter, 10L, invitee, result);
+  }
+
+  private static void answerInvite(GuildHandler handler, Session session, String guild, long oid,
+      String inviter, long oidInviter, String invitee, long result) {
     byte[] encoded = org.jfzr.protocol.GuildCodec.encode(30322, GuildSync.m("GuildId", guild,
-        "OidGuild", oid, "InviterId", inviter, "OidInviter", 10L, "InviteeId", invitee, "Result", result));
+        "OidGuild", oid, "InviterId", inviter, "OidInviter", oidInviter, "InviteeId", invitee, "Result", result));
     require(handler.handle(session, 30322, java.util.Arrays.copyOf(encoded, encoded.length + 3)), "handled 30322");
   }
 
@@ -775,6 +780,124 @@ public final class ZenithGuildStageRegression {
     }
   }
 
+  private static org.jfzr.data.dao.GuildDao.Member findMember(
+      org.jfzr.data.dao.GuildDao store, long guildOid, long characterId) {
+    return store.members(guildOid).stream()
+        .filter(member -> member.character() == characterId)
+        .findFirst()
+        .orElse(null);
+  }
+
+  private static void verifySoftDeletedNameShadowingDao() throws Exception {
+    var directory = java.nio.file.Files.createTempDirectory("guild-soft-delete-dao-");
+    try (var db = new org.jfzr.data.Database(directory.resolve("shadow.db").toString())) {
+      seedGovernance(db);
+      commandSql(db, "UPDATE game_guild SET capacity=20 WHERE id=1");
+      commandSql(db, "INSERT INTO game_character(id,name,level,class_id,delete_at) VALUES"
+          + "(5,'Hero',99,1,'2026-12-31T00:00:00'),(50,'Hero',99,1,NULL),"
+          + "(6,'SharedMember',99,1,'2026-12-31T00:00:00'),(60,'SharedMember',99,1,NULL),"
+          + "(7,'Heir',99,1,'2026-12-31T00:00:00'),(70,'Heir',99,1,NULL),"
+          + "(8,'OnlyDeleted',99,1,'2026-12-31T00:00:00')");
+      commandSql(db, "INSERT INTO guild_member VALUES"
+          + "(5,2,'NORMAL','OldTitle','',0,0,0),"
+          + "(6,1,'NORMAL','','',0,0,0),(60,1,'NORMAL','','',0,0,0),"
+          + "(7,1,'NORMAL','','',0,0,0),(70,1,'NORMAL','','',0,0,0),"
+          + "(8,1,'NORMAL','','',0,0,0)");
+      var store = new org.jfzr.data.dao.GuildDao(db);
+
+      var invited = store.invite(10, "Practice", "Owner", "Hero");
+      require(invited.result() == 0 && invited.changed() && invited.target() == 50L
+          && invitationCount(db, 1, 50) == 1 && invitationCount(db, 1, 5) == 0,
+          "invite must target active character rather than soft-deleted namesake");
+
+      require(store.character("Hero") == 50L, "character(name) must resolve active character");
+      var guildlessLabels = store.floatingLabels(java.util.List.of("Hero"));
+      require(guildlessLabels.size() == 1 && "".equals(guildlessLabels.getFirst().guild())
+          && "".equals(guildlessLabels.getFirst().nickname()),
+          "floatingLabels must return empty guild/title for guildless active character");
+      commandSql(db, "INSERT INTO guild_member VALUES(50,1,'NORMAL','ActiveTitle','',0,0,0)");
+      var activeLabels = store.floatingLabels(java.util.List.of("Hero"));
+      require(activeLabels.size() == 1 && "Practice".equals(activeLabels.getFirst().guild())
+          && "ActiveTitle".equals(activeLabels.getFirst().nickname()),
+          "floatingLabels must return active character guild and title");
+
+      var memoEdit = store.edit(10, "Practice", "SharedMember", "memo", "ActiveMemo", "");
+      require(memoEdit.result() == 0 && memoEdit.changed() && memoEdit.target() == 60L
+          && "ActiveMemo".equals(findMember(store, 1, 60).memo())
+          && "".equals(findMember(store, 1, 6).memo()),
+          "memo edit must update only active member");
+      var gradeEdit = store.edit(10, "Practice", "SharedMember", "grade", "MANAGER", "ActiveOfficer");
+      require(gradeEdit.result() == 0 && gradeEdit.changed() && gradeEdit.target() == 60L
+          && "MANAGER".equals(findMember(store, 1, 60).grade())
+          && "NORMAL".equals(findMember(store, 1, 6).grade()),
+          "grade edit must update only active member");
+
+      var kicked = store.kick(10, "Practice", "SharedMember");
+      require(kicked.result() == 0 && kicked.changed() && kicked.target() == 60L
+          && store.current(60) == null && store.current(6) != null,
+          "kick must remove only active member");
+
+      var delegated = store.delegate(10, "Practice", "Owner", "Heir");
+      require(delegated.result() == 0 && delegated.changed() && delegated.target() == 70L
+          && store.current(70).master() == 70L,
+          "delegate must promote active member");
+      var deletedOnlyDelegate = store.delegate(70, "Practice", "Heir", "OnlyDeleted");
+      require(deletedOnlyDelegate.result() == 1 && !deletedOnlyDelegate.changed()
+          && store.current(70).master() == 70L,
+          "delegate to soft-deleted-only member must be rejected");
+      System.out.println("PASS guild soft-deleted name shadowing DAO: invite, labels, edit, kick and delegate");
+    }
+  }
+
+  private static void verifySoftDeletedNameShadowingReplyForwarding() throws Exception {
+    var dir = java.nio.file.Files.createTempDirectory("guild-soft-delete-reply-");
+    var cfg = new org.jfzr.config.ServerConfig("127.0.0.1", 39138, 39136, 39135, dir.resolve("t.db").toString(),
+        dir.toString(), org.jfzr.config.ServerConfig.FrameMode.FRAMED, 4096, "TestWorld", "OK",
+        "127.0.0.1", "INFO", false, 0, false, false, "", false, 6, 8, 30, 15, false, "",
+        org.jfzr.balance.SoloBalance.VANILLA);
+    try (var db = new org.jfzr.data.Database(cfg.databasePath())) {
+      seedInvitationFixture(dir, db);
+      commandSql(db, "INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,exp,gold,delete_at) VALUES"
+          + "(4,1,4,'ShadowInviter',1,99,0,100,'2026-12-31T00:00:00'),"
+          + "(5,1,5,'GhostInviter',1,99,0,100,'2026-12-31T00:00:00'),"
+          + "(20,1,6,'ShadowInviter',1,99,0,100,NULL),"
+          + "(21,1,7,'ShadowAccepter',1,99,0,100,NULL),"
+          + "(22,1,8,'ShadowRejecter',1,99,0,100,NULL),"
+          + "(23,1,9,'DirectAccepter',1,99,0,100,NULL),"
+          + "(25,1,10,'GhostInvitee',1,99,0,100,NULL),"
+          + "(26,1,11,'GhostInviter',1,99,0,100,NULL)");
+      commandSql(db, "INSERT INTO game_guild VALUES(702,'ShadowGuild','',20,1,20,0,0,'','','',0)");
+      commandSql(db, "INSERT INTO guild_member VALUES(20,702,'MASTER','','',0,0,0),(5,701,'MANAGER','','',0,0,0)");
+      commandSql(db, "INSERT INTO guild_invitation VALUES(701,25,5,0),(702,21,20,0),(702,22,20,0),(702,23,20,0)");
+      try (var ctx = new GameContext(cfg, db, org.jfzr.protocol.WaveSpawner.prepareResourceRoot(dir.toString()))) {
+        var handler = new GuildHandler(ctx);
+        var dao = new org.jfzr.data.dao.GuildDao(db);
+
+        var directAccept = dao.acceptInvite(23, "ShadowGuild", 702L, "ShadowInviter", 20L, "DirectAccepter", true);
+        require(directAccept.result() == 0 && directAccept.changed() && directAccept.target() == 20L,
+            "acceptInvite must return validated active inviterId");
+
+        Session activeInviter = onlineSession(ctx, "active-inviter", 20);
+        Session accepter = onlineSession(ctx, "shadow-accepter", 21);
+        Session rejecter = onlineSession(ctx, "shadow-rejecter", 22);
+        Session ghostInvitee = onlineSession(ctx, "ghost-invitee", 25);
+        Session activeNamesake = onlineSession(ctx, "ghost-namesake", 26);
+
+        answerInvite(handler, accepter, "ShadowGuild", 702L, "ShadowInviter", 20L, "ShadowAccepter", 7L);
+        require(replyResult(drainFrames(accepter)) == 0L && replyResult(drainFrames(activeInviter)) == 0L,
+            "accept 2091 must forward to active inviter despite soft-deleted namesake");
+        answerInvite(handler, rejecter, "ShadowGuild", 702L, "ShadowInviter", 20L, "ShadowRejecter", 8L);
+        require(replyResult(drainFrames(rejecter)) == 8L && replyResult(drainFrames(activeInviter)) == 8L,
+            "reject 2091 must forward to active inviter despite soft-deleted namesake");
+
+        answerInvite(handler, ghostInvitee, "InviteDemo", 701L, "GhostInviter", 5L, "GhostInvitee", 8L);
+        require(replyResult(drainFrames(ghostInvitee)) == 8L && drainFrames(activeNamesake).isEmpty(),
+            "soft-deleted inviter reply must not leak 2091 to newer active namesake");
+        System.out.println("PASS guild soft-deleted name shadowing 2091 forwarding: active routed, ghost isolated");
+      }
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     if (args.length == 2 && "--ordinary-governance".equals(args[0])) {
       governanceFixture(args[1]);
@@ -790,6 +913,8 @@ public final class ZenithGuildStageRegression {
     verifyInvitationReplyBroadcast();
     verifyCancelApplicationValidationAndNotify();
     verifyAttendanceBusinessDay();
+    verifySoftDeletedNameShadowingDao();
+    verifySoftDeletedNameShadowingReplyForwarding();
     System.out.println("PASS ZenithGuildStageRegression: absent, selecting, 200 ordered transitions");
   }
 }

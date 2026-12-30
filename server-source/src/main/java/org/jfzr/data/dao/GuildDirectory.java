@@ -175,11 +175,11 @@ final class GuildDirectory {
     for (int index = 0; index < names.size(); index++) {
       values.add("(" + index + ",?)");
     }
-    // Name is not unique in the schema. Keep the same first match as character(name).
+    // Name is not unique in the schema. Resolve the latest active (non-deleted) match like character(name).
     String sql = "WITH requested(seq,name) AS (VALUES " + values + ") " + """
         SELECT r.name, g.id, g.guild_id, g.novice, m.title
         FROM requested r JOIN game_character c ON c.id=(
-          SELECT id FROM game_character WHERE name=r.name LIMIT 1)
+          SELECT id FROM game_character WHERE name=r.name AND (delete_at IS NULL OR trim(delete_at) = '') ORDER BY id DESC LIMIT 1)
         LEFT JOIN guild_member m ON m.character_id=c.id
         LEFT JOIN game_guild g ON g.id=m.guild_id
         WHERE c.id>0 ORDER BY r.seq
@@ -290,7 +290,8 @@ final class GuildDirectory {
   static long character(GuildDao owner, String characterKey) {
     try (Connection connection = owner.db.open();
         PreparedStatement findGameCharacter =
-            connection.prepareStatement("SELECT id FROM game_character WHERE name=?"); ) {
+            connection.prepareStatement(
+                "SELECT id FROM game_character WHERE name=? AND (delete_at IS NULL OR trim(delete_at) = '') ORDER BY id DESC LIMIT 1"); ) {
       findGameCharacter.setString(1, characterKey);
 
       try (ResultSet rows = findGameCharacter.executeQuery()) {

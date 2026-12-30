@@ -34,7 +34,8 @@ final class GuildInvitations {
           long identifier = 0L;
 
           try (PreparedStatement findGameCharacter =
-              connection.prepareStatement("SELECT id FROM game_character WHERE name=?")) {
+              connection.prepareStatement(
+                  "SELECT id FROM game_character WHERE name=? AND (delete_at IS NULL OR trim(delete_at) = '') ORDER BY id DESC LIMIT 1")) {
             findGameCharacter.setString(1, localInviteKey);
 
             try (ResultSet rows = findGameCharacter.executeQuery()) {
@@ -122,7 +123,7 @@ final class GuildInvitations {
             deleteInvitation(connection, currentGuild.oid(), acceptInviteId);
           }
 
-          return new GuildDao.Change(enabled ? 0 : 8, currentGuild, acceptInviteId, true);
+          return new GuildDao.Change(enabled ? 0 : 8, currentGuild, inviterId, true);
         });
   }
 

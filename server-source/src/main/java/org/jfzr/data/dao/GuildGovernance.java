@@ -106,7 +106,7 @@ final class GuildGovernance {
 
             try (PreparedStatement findGuildMember =
                 connection.prepareStatement(
-                    "SELECT m.character_id,m.grade FROM guild_member m JOIN game_character ch ON ch.id=m.character_id WHERE m.guild_id=? AND ch.name=?")) {
+                    "SELECT m.character_id,m.grade FROM guild_member m JOIN game_character ch ON ch.id=m.character_id WHERE m.guild_id=? AND ch.name=? AND (ch.delete_at IS NULL OR trim(ch.delete_at) = '') ORDER BY ch.id DESC LIMIT 1")) {
               findGuildMember.setLong(1, currentGuild.oid());
               findGuildMember.setString(2, inputKickKey);
 
@@ -246,7 +246,7 @@ final class GuildGovernance {
 
             try (PreparedStatement findGuildMember =
                 connection.prepareStatement(
-                    "SELECT ch.id FROM guild_member m JOIN game_character ch ON ch.id=m.character_id WHERE m.guild_id=? AND ch.name=?")) {
+                    "SELECT ch.id FROM guild_member m JOIN game_character ch ON ch.id=m.character_id WHERE m.guild_id=? AND ch.name=? AND (ch.delete_at IS NULL OR trim(ch.delete_at) = '') ORDER BY ch.id DESC LIMIT 1")) {
               findGuildMember.setLong(1, currentGuild.oid());
               findGuildMember.setString(2, localDelegateKey);
 
@@ -367,7 +367,7 @@ final class GuildGovernance {
 
     try (PreparedStatement findGuildMember =
         connection.prepareStatement(
-            "SELECT ch.id,m.grade FROM guild_member m JOIN game_character ch ON ch.id=m.character_id WHERE m.guild_id=? AND ch.name=?")) {
+            "SELECT ch.id,m.grade FROM guild_member m JOIN game_character ch ON ch.id=m.character_id WHERE m.guild_id=? AND ch.name=? AND (ch.delete_at IS NULL OR trim(ch.delete_at) = '') ORDER BY ch.id DESC LIMIT 1")) {
       findGuildMember.setLong(1, currentGuild.oid());
       findGuildMember.setString(2, inputEditKey);
 
