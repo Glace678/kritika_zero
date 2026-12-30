@@ -19,6 +19,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.WeakHashMap;
+import java.util.concurrent.ConcurrentHashMap;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
@@ -55,8 +56,17 @@ final class P12CashExchange {
   private static final int DATE_TAG16 = 52239;
   private static final int DATE_TYPE16 = 24877;
   private static final long MAX_U32 = 0xFFFFFFFFL;
+  private static final long PERIODIC_SWEEP_INTERVAL_MS = 5_000L;
+  private static final long FAILURE_BACKOFF_BASE_MS = 1_000L;
+  private static final long FAILURE_BACKOFF_MAX_MS = 60_000L;
+  private static final int MAX_EXPIRE_ATTEMPTS_PER_SWEEP = 64;
   private static final Map<Database, Boolean> META_SCHEMA_READY =
       Collections.synchronizedMap(new WeakHashMap<>());
+  private static final Map<Database, Long> LAST_PERIODIC_SWEEP_MS = new WeakHashMap<>();
+  private static final Map<Database, ConcurrentHashMap<Long, FailureState>> ORDER_FAILURE_BACKOFF =
+      new WeakHashMap<>();
+
+  private record FailureState(int failures, long retryAfterMillis) {}
 
   private P12CashExchange() {}
 
@@ -760,32 +770,126 @@ final class P12CashExchange {
     }
   }
 
+  static int expireStaleOrdersIfDue(Database db, long nowMillis) {
+    if (db == null || !tryAcquirePeriodicSweepSlot(db, nowMillis) || !hasCashExchangeTables(db)) {
+      return 0;
+    }
+    P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+    return expireStaleOrders(dao, nowMillis);
+  }
+
+  private static boolean tryAcquirePeriodicSweepSlot(Database db, long nowMillis) {
+    synchronized (LAST_PERIODIC_SWEEP_MS) {
+      Long last = LAST_PERIODIC_SWEEP_MS.get(db);
+      if (last != null && nowMillis >= last && nowMillis - last < PERIODIC_SWEEP_INTERVAL_MS) {
+        return false;
+      }
+      LAST_PERIODIC_SWEEP_MS.put(db, nowMillis);
+      return true;
+    }
+  }
+
+  private static boolean hasCashExchangeTables(Database db) {
+    try (Connection conn = db.open()) {
+      return TradeModels.tableExists(conn, "p12_cash_exchange_meta")
+          && TradeModels.tableExists(conn, "p12_cash_exchange_order");
+    } catch (SQLException failure) {
+      LOG.warn("Cash exchange periodic schema check failed: {}", failure.getMessage(), failure);
+      return false;
+    }
+  }
+
+  private static boolean isStockEscrowMode(Connection connection) throws SQLException {
+    return P12StockSaveBridge.isEnabled()
+        && TradeModels.tableExists(connection, "game_character")
+        && TradeModels.tableExists(connection, "economy_cash_escrow");
+  }
+
+  private static List<Long> queryExpiredCandidateOrderIds(Connection connection, long nowMillis)
+      throws SQLException {
+    List<Long> list = new ArrayList<>();
+    String sql =
+        isStockEscrowMode(connection)
+            ? "SELECT m.order_id FROM p12_cash_exchange_meta m"
+                + " JOIN p12_cash_exchange_order o ON o.order_id = m.order_id"
+                + " JOIN economy_cash_escrow e ON e.order_id = m.order_id"
+                + " WHERE o.status = 'LISTED' AND m.status IN ('LISTED','PARTIAL')"
+                + " AND m.expires_at > 0 AND m.expires_at <= ? AND e.gold > 0"
+                + " ORDER BY m.expires_at ASC, m.order_id ASC"
+            : "SELECT m.order_id FROM p12_cash_exchange_meta m"
+                + " JOIN p12_cash_exchange_order o ON o.order_id = m.order_id"
+                + " WHERE o.status = 'LISTED' AND m.status IN ('LISTED','PARTIAL')"
+                + " AND m.expires_at > 0 AND m.expires_at <= ?"
+                + " ORDER BY m.expires_at ASC, m.order_id ASC";
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      stmt.setLong(1, nowMillis);
+      try (ResultSet rows = stmt.executeQuery()) {
+        while (rows.next()) {
+          list.add(rows.getLong(1));
+        }
+      }
+    }
+    return list;
+  }
+
+  private static ConcurrentHashMap<Long, FailureState> failureMap(Database db) {
+    synchronized (ORDER_FAILURE_BACKOFF) {
+      return ORDER_FAILURE_BACKOFF.computeIfAbsent(db, ignored -> new ConcurrentHashMap<>());
+    }
+  }
+
+  private static boolean isInFailureCooldown(Database db, long orderId, long nowMillis) {
+    FailureState state = failureMap(db).get(orderId);
+    return state != null && nowMillis >= 0L && nowMillis < state.retryAfterMillis();
+  }
+
+  private static int recordFailureCooldown(Database db, long orderId, long nowMillis) {
+    FailureState updated =
+        failureMap(db)
+            .compute(
+                orderId,
+                (ignored, prev) -> {
+                  int nextFailures = prev == null ? 1 : prev.failures() + 1;
+                  long backoffMs =
+                      Math.min(
+                          FAILURE_BACKOFF_MAX_MS,
+                          FAILURE_BACKOFF_BASE_MS << Math.min(6, nextFailures - 1));
+                  long retryAfter =
+                      nowMillis > Long.MAX_VALUE - backoffMs
+                          ? Long.MAX_VALUE
+                          : nowMillis + backoffMs;
+                  return new FailureState(nextFailures, retryAfter);
+                });
+    return updated.failures();
+  }
+
+  private static void clearFailureCooldown(Database db, long orderId) {
+    failureMap(db).remove(orderId);
+  }
+
   static int expireStaleOrders(P12WaveStateDao stateDao, long nowMillis) {
     if (stateDao == null || stateDao.database() == null) {
       return 0;
     }
     ensureMetaSchema(stateDao);
     List<Long> candidateOrderIds =
-        stateDao.runAtomic(
-            false,
-            connection -> {
-              List<Long> list = new ArrayList<>();
-              String sql =
-                  "SELECT order_id FROM p12_cash_exchange_meta"
-                      + " WHERE status IN ('LISTED','PARTIAL') AND expires_at > 0 AND expires_at <= ?";
-              try (PreparedStatement stmt = connection.prepareStatement(sql)) {
-                stmt.setLong(1, nowMillis);
-                try (ResultSet rows = stmt.executeQuery()) {
-                  while (rows.next()) {
-                    list.add(rows.getLong(1));
-                  }
-                }
-              }
-              return list;
-            });
+        stateDao.runRead(connection -> queryExpiredCandidateOrderIds(connection, nowMillis));
+    if (candidateOrderIds.isEmpty()) {
+      return 0;
+    }
+    Database db = stateDao.database();
     int expired = 0;
+    int attempts = 0;
     for (long orderId : candidateOrderIds) {
+      if (attempts >= MAX_EXPIRE_ATTEMPTS_PER_SWEEP) {
+        break;
+      }
+      if (isInFailureCooldown(db, orderId, nowMillis)) {
+        continue;
+      }
+      attempts++;
       if (expireSingleOrderAtomic(stateDao, orderId, nowMillis)) {
+        clearFailureCooldown(db, orderId);
         expired++;
       }
     }
@@ -794,14 +898,26 @@ final class P12CashExchange {
 
   private static boolean expireSingleOrderAtomic(
       P12WaveStateDao stateDao, long orderId, long nowMillis) {
+    Database db = stateDao.database();
     try {
       return stateDao.runAtomic(
           true, connection -> executeExpireSingleOrderInTx(connection, orderId, nowMillis));
     } catch (BusinessRejectionException rejected) {
+      int failures = recordFailureCooldown(db, orderId, nowMillis);
       LOG.warn(
-          "Cash exchange order expiry rejected: orderId={}, reason={}",
+          "Cash exchange order expiry rejected: orderId={}, failures={}, reason={}",
           orderId,
+          failures,
           rejected.getMessage());
+      return false;
+    } catch (RuntimeException failure) {
+      int failures = recordFailureCooldown(db, orderId, nowMillis);
+      LOG.warn(
+          "Cash exchange order expiry failed: orderId={}, failures={}, reason={}",
+          orderId,
+          failures,
+          failure.getMessage(),
+          failure);
       return false;
     }
   }
@@ -830,6 +946,12 @@ final class P12CashExchange {
         if (!"LISTED".equals(orderStatus) || !activeMeta || expiresAt <= 0L || expiresAt > nowMillis) {
           return false;
         }
+      }
+    }
+    if (isStockEscrowMode(connection)) {
+      long[] escrow = readEscrowRow(connection, orderId);
+      if (escrow == null || escrow[1] <= 0L) {
+        return false;
       }
     }
     String orderSql =
