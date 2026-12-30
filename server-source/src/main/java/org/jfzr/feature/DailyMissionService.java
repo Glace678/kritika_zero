@@ -303,7 +303,11 @@ public final class DailyMissionService {
   }
 
   public Map<String, Integer> points(long owner) throws SQLException {
-    LocalDate day = currentDay();
+    return pointsAt(db, owner, clock.instant());
+  }
+
+  public static Map<String, Integer> pointsAt(Database db, long owner, Instant now) throws SQLException {
+    LocalDate day = businessDay(now);
     LocalDate week =
         day.with(java.time.temporal.TemporalAdjusters.previousOrSame(java.time.DayOfWeek.THURSDAY));
     try (var connection = db.open();
