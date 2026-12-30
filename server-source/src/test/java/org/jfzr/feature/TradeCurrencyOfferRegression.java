@@ -20,7 +20,10 @@ import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.economy.TradeTransactionService;
+import org.jfzr.economy.zenith.TradeWire;
+import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
+import org.jfzr.session.Session;
 
 public final class TradeCurrencyOfferRegression {
   private TradeCurrencyOfferRegression() {}
@@ -154,6 +157,7 @@ public final class TradeCurrencyOfferRegression {
     System.out.println("two-currency offer rollback/retry/cancel: " + before + " -> " + after + " -> " + retry);
 
     verifyProbe3CooldownBlocksBaitAndSwitch(db);
+    verifyProbe4EnforcedConfirmVersionAndCooldownFloor(db);
     verifyVersionedOptimisticLock(db);
     verifySocialServiceRoutingAndCooldown(db);
     verifyAnswerTradeTargetAuthorization(db);
@@ -168,12 +172,13 @@ public final class TradeCurrencyOfferRegression {
     svc.putItem(2L, tradeId, 0, 0, 1, 2001L);
     clock.advanceMillis(100L);
     svc.putCurrency(1L, tradeId, "GOLD", 0L);
+    int ver = svc.getSession(tradeId).version();
     check(svc.getSession(tradeId).offerUpdatedMs() == 1_700_000_000_100L, "offer_updated_ms updated");
     clock.advanceMillis(200L);
-    expectThrows(IllegalStateException.class, () -> svc.firstConfirm(2L, tradeId),
+    expectThrows(IllegalStateException.class, () -> svc.firstConfirm(2L, tradeId, ver),
         "PROBE 3: firstConfirm during cooldown must reject");
     check("OPEN".equals(svc.getSession(tradeId).status()), "session remains OPEN after cooldown reject");
-    expectThrows(IllegalArgumentException.class, () -> svc.secondConfirmAndSettle(1L, tradeId),
+    expectThrows(IllegalArgumentException.class, () -> svc.secondConfirmAndSettle(1L, tradeId, ver),
         "PROBE 3: secondConfirmAndSettle rejected while OPEN");
     assertGoldDiaConserved(db, tradeId, 10000L, 2000L);
     check(scalar(db, "SELECT count(*) FROM trade_escrow_items WHERE item_uid=2001 AND owner_id=2 AND state='HELD'") == 1L,
@@ -187,6 +192,80 @@ public final class TradeCurrencyOfferRegression {
     check(scalar(db, "SELECT dia FROM game_character WHERE id=2") == 1000L, "Bob dia conserved");
     check(scalar(db, "SELECT character_id FROM character_inventory WHERE item_serial=2001") == 2L,
         "Equip_Blade_01 returned to Bob");
+  }
+
+  private static void verifyProbe4EnforcedConfirmVersionAndCooldownFloor(Database db) throws Exception {
+    Session localBob = new Session("probe4-bob", null, null);
+    localBob.characterId(2);
+    check(TradeWire.decode(localBob, new Packet(0xD57C, new byte[0])) == null,
+        "PROBE 4: 0-byte 0xD57C rejected by TradeWire.decode");
+    check(TradeWire.decode(localBob, new Packet(0x5005, new byte[0])) == null,
+        "PROBE 4: 0-byte 0x5005 rejected by TradeWire.decode");
+    check(TradeWire.decode(localBob, new Packet(0x91E0, new byte[0])) != null,
+        "PROBE 4: 0-byte 0x91E0 cancel remains allowed");
+
+    var clock = new MutableClock(1_700_000_005_000L);
+    var svc = new TradeTransactionService(db, clock, TradeTransactionService.DEFAULT_CONFIRM_COOLDOWN_MS);
+    String tradeId = svc.beginOpenTrade(1L, 2L, "Bob").tradeId();
+    svc.putCurrency(1L, tradeId, "GOLD", 5000L);
+    svc.putItem(2L, tradeId, 0, 0, 1, 2001L);
+    int staleVersion = svc.getSession(tradeId).version();
+    svc.putCurrency(1L, tradeId, "GOLD", 1L);
+    check(svc.getSession(tradeId).version() == staleVersion + 1, "PROBE 4: bait-and-switch bumped version");
+
+    expectThrows(IllegalArgumentException.class, () -> svc.firstConfirm(2L, tradeId),
+        "PROBE 4: versionless firstConfirm overload must throw IllegalArgumentException");
+    expectThrows(IllegalArgumentException.class, () -> svc.secondConfirmAndSettle(1L, tradeId),
+        "PROBE 4: versionless secondConfirmAndSettle overload must throw IllegalArgumentException");
+    check("OPEN".equals(svc.getSession(tradeId).status()), "PROBE 4: status stays OPEN after versionless call");
+
+    clock.advanceMillis(5000L);
+    try {
+      svc.firstConfirm(2L, tradeId, staleVersion);
+      throw new AssertionError("PROBE 4: expected stale version rejection");
+    } catch (IllegalStateException expected) {
+      check(expected.getMessage() != null && expected.getMessage().contains("Trade version mismatch"),
+          "PROBE 4: stale version error message: " + expected.getMessage());
+    }
+    check("OPEN".equals(svc.getSession(tradeId).status()), "PROBE 4: session remains OPEN on stale version");
+    assertGoldDiaConserved(db, tradeId, 10000L, 2000L);
+    check(scalar(db, "SELECT count(*) FROM trade_escrow_items WHERE item_uid=2001 AND owner_id=2 AND state='HELD'") == 1L,
+        "PROBE 4: Equip_Blade_01 remains HELD for Bob");
+
+    verifyProbe4RuntimeCooldownFloor(db, tradeId);
+    svc.cancelTrade(2L, tradeId);
+    check(scalar(db, "SELECT gold FROM game_character WHERE id=1") == 5000L, "PROBE 4: Alice gold restored");
+    check(scalar(db, "SELECT gold FROM game_character WHERE id=2") == 5000L, "PROBE 4: Bob gold restored");
+    check(scalar(db, "SELECT character_id FROM character_inventory WHERE item_serial=2001") == 2L,
+        "PROBE 4: Equip_Blade_01 returned to Bob");
+  }
+
+  private static void verifyProbe4RuntimeCooldownFloor(Database db, String tradeId) throws Exception {
+    for (String badValue : new String[] {"0", "-500"}) {
+      System.setProperty(TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP, badValue);
+      try {
+        var runtimeSvc = new TradeTransactionService(db);
+        check(runtimeSvc.confirmCooldownMs() >= TradeTransactionService.MIN_RUNTIME_CONFIRM_COOLDOWN_MS,
+            "PROBE 4: confirmCooldownMs=" + badValue + " clamped to >= 1000ms, got " + runtimeSvc.confirmCooldownMs());
+      } finally {
+        System.clearProperty(TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP);
+      }
+    }
+    System.setProperty(TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP, "0");
+    try {
+      var runtimeSvc = new TradeTransactionService(db);
+      runtimeSvc.putCurrency(1L, tradeId, "GOLD", 2L);
+      int freshVer = runtimeSvc.getSession(tradeId).version();
+      try {
+        runtimeSvc.firstConfirm(2L, tradeId, freshVer);
+        throw new AssertionError("PROBE 4: expected cooldown rejection even with confirmCooldownMs=0");
+      } catch (IllegalStateException expected) {
+        check(expected.getMessage() != null && expected.getMessage().contains("Trade offer recently modified"),
+            "PROBE 4: cooldown floor message: " + expected.getMessage());
+      }
+    } finally {
+      System.clearProperty(TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP);
+    }
   }
 
   private static void verifyVersionedOptimisticLock(Database db) throws Exception {
@@ -223,23 +302,33 @@ public final class TradeCurrencyOfferRegression {
     check(offer(dao, 1, "Alice", 100, 0), "Alice live gold offer");
     check(offer(dao, 2, "Bob", 100, 0), "Bob live gold offer");
     var cooled = sendLive(dao, 2, "Bob", P12SocialService.OP_TRADE_FIRST_CONFIRM, new byte[0]);
-    check(Integer.valueOf(1).equals(cooled.get("Result")), "0-byte firstConfirm blocked by default 3000ms cooldown");
-    check("OPEN".equals(svc.getSession(tradeId).status()), "live session stays OPEN during cooldown");
+    check(Integer.valueOf(1).equals(cooled.get("Result")), "0-byte firstConfirm rejected");
+    check("OPEN".equals(svc.getSession(tradeId).status()), "live session stays OPEN on 0-byte confirm");
     var badLen = sendLive(dao, 2, "Bob", P12SocialService.OP_TRADE_FIRST_CONFIRM, new byte[2]);
     check(Integer.valueOf(1).equals(badLen.get("Result")), "malformed confirm payload length rejected");
     System.setProperty(TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP, "0");
     try {
+      check(svc.confirmCooldownMs() >= TradeTransactionService.MIN_RUNTIME_CONFIRM_COOLDOWN_MS,
+          "runtime cooldown floor enforced even when property is 0");
       int ver = svc.getSession(tradeId).version();
+      byte[] okVer = new PacketWriter().u32(ver).toByteArray();
+      var floorBlocked = sendLive(dao, 2, "Bob", P12SocialService.OP_TRADE_FIRST_CONFIRM, okVer);
+      check(Integer.valueOf(1).equals(floorBlocked.get("Result")),
+          "4-byte firstConfirm still blocked by >=1000ms cooldown floor");
+      execute(db, "UPDATE trade_sessions SET offer_updated_ms = offer_updated_ms - 1500 WHERE trade_id='"
+          + tradeId + "'");
       byte[] stale = new PacketWriter().u32(ver - 1).toByteArray();
       var staleRes = sendLive(dao, 2, "Bob", P12SocialService.OP_TRADE_FIRST_CONFIRM, stale);
       check(Integer.valueOf(1).equals(staleRes.get("Result")), "4-byte stale version rejected");
-      byte[] okVer = new PacketWriter().u32(ver).toByteArray();
       var okRes = sendLive(dao, 2, "Bob", P12SocialService.OP_TRADE_FIRST_CONFIRM, okVer);
       check("Bob".equals(okRes.get("Confirmer")), "4-byte matching version accepted");
+      var emptySecond = sendLive(dao, 1, "Alice", P12SocialService.OP_TRADE_SECOND_CONFIRM, new byte[0]);
+      check(Integer.valueOf(1).equals(emptySecond.get("Result")), "0-byte secondConfirm rejected");
       var staleSecond = sendLive(dao, 1, "Alice", P12SocialService.OP_TRADE_SECOND_CONFIRM, okVer);
       check(Integer.valueOf(1).equals(staleSecond.get("Result")), "4-byte stale secondConfirm rejected");
-      var settled = sendLive(dao, 1, "Alice", P12SocialService.OP_TRADE_SECOND_CONFIRM, new byte[0]);
-      check(Integer.valueOf(0).equals(settled.get("Result")), "0-byte secondConfirm settles after cooldown");
+      byte[] nextVer = new PacketWriter().u32(ver + 1).toByteArray();
+      var settled = sendLive(dao, 1, "Alice", P12SocialService.OP_TRADE_SECOND_CONFIRM, nextVer);
+      check(Integer.valueOf(0).equals(settled.get("Result")), "4-byte matching secondConfirm settles after cooldown");
     } finally {
       System.clearProperty(TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP);
     }
@@ -268,8 +357,8 @@ public final class TradeCurrencyOfferRegression {
     check("OPEN".equals(opened.status()) && opened.partnerId() == 2L, "Bob accepts trimmed target invite");
     svc.putCurrencyOffer(1L, tradeId, 100L, 0L);
     svc.putCurrencyOffer(2L, tradeId, 100L, 0L);
-    svc.firstConfirm(1L, tradeId);
-    var settled = svc.secondConfirmAndSettle(2L, tradeId);
+    var locked = svc.firstConfirm(1L, tradeId, svc.getSession(tradeId).version());
+    var settled = svc.secondConfirmAndSettle(2L, tradeId, locked.version());
     check("COMMITTED".equals(settled.status()), "Bob trade commits cleanly");
     check(scalar(db, "SELECT gold FROM game_character WHERE id=1") == g1
         && scalar(db, "SELECT gold FROM game_character WHERE id=2") == g2

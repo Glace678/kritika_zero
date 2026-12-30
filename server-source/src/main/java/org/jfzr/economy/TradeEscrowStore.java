@@ -83,38 +83,24 @@ final class TradeEscrowStore {
   }
 
   static int updateFirstConfirm(
-      Connection conn, long actorId, String tradeId, long nowSec, Integer expectedVersion)
+      Connection conn, long actorId, String tradeId, long nowSec, int expectedVersion)
       throws SQLException {
-    if (expectedVersion != null) {
-      return EconomyTransaction.change(
-          conn,
-          "UPDATE trade_sessions SET status='FIRST_CONFIRMED',first_confirmer_id=?,"
-              + "version=version+1,updated_at=? "
-              + "WHERE trade_id=? AND status='OPEN' AND partner_id>0 AND version=?",
-          actorId, nowSec, tradeId, expectedVersion);
-    }
     return EconomyTransaction.change(
         conn,
         "UPDATE trade_sessions SET status='FIRST_CONFIRMED',first_confirmer_id=?,"
-            + "version=version+1,updated_at=? WHERE trade_id=? AND status='OPEN' AND partner_id>0",
-        actorId, nowSec, tradeId);
+            + "version=version+1,updated_at=? "
+            + "WHERE trade_id=? AND status='OPEN' AND partner_id>0 AND version=?",
+        actorId, nowSec, tradeId, expectedVersion);
   }
 
   static int updateSecondConfirm(
-      Connection conn, long actorId, String tradeId, long nowSec, Integer expectedVersion)
+      Connection conn, long actorId, String tradeId, long nowSec, int expectedVersion)
       throws SQLException {
-    if (expectedVersion != null) {
-      return EconomyTransaction.change(
-          conn,
-          "UPDATE trade_sessions SET status='COMMITTED',version=version+1,updated_at=? "
-              + "WHERE trade_id=? AND status='FIRST_CONFIRMED' AND first_confirmer_id<>? AND version=?",
-          nowSec, tradeId, actorId, expectedVersion);
-    }
     return EconomyTransaction.change(
         conn,
         "UPDATE trade_sessions SET status='COMMITTED',version=version+1,updated_at=? "
-            + "WHERE trade_id=? AND status='FIRST_CONFIRMED' AND first_confirmer_id<>?",
-        nowSec, tradeId, actorId);
+            + "WHERE trade_id=? AND status='FIRST_CONFIRMED' AND first_confirmer_id<>? AND version=?",
+        nowSec, tradeId, actorId, expectedVersion);
   }
 
   static List<TradeCurrency> loadCurrencies(Connection conn, String tradeId, boolean heldOnly)

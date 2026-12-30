@@ -26,6 +26,7 @@ public final class TradeTransactionService {
   private static final Logger log = LoggerFactory.getLogger(TradeTransactionService.class);
   public static final String CONFIRM_COOLDOWN_MS_PROP = "jfzr.trade.confirmCooldownMs";
   public static final long DEFAULT_CONFIRM_COOLDOWN_MS = 3000L;
+  public static final long MIN_RUNTIME_CONFIRM_COOLDOWN_MS = 1000L;
   private static final int DIA_FEE_DIVISOR = 20;
   public static final long DEFAULT_PENDING_TTL_SEC = 60L;
   public static final long DEFAULT_OPEN_TTL_SEC = 300L;
@@ -64,7 +65,14 @@ public final class TradeTransactionService {
       return DEFAULT_CONFIRM_COOLDOWN_MS;
     }
     try {
-      return Math.max(0L, Long.parseLong(raw.trim()));
+      long configured = Long.parseLong(raw.trim());
+      if (configured < MIN_RUNTIME_CONFIRM_COOLDOWN_MS) {
+        log.warn("[trade] {}={} below minimum {}ms; clamping to {}ms",
+            CONFIRM_COOLDOWN_MS_PROP, configured,
+            MIN_RUNTIME_CONFIRM_COOLDOWN_MS, MIN_RUNTIME_CONFIRM_COOLDOWN_MS);
+        return MIN_RUNTIME_CONFIRM_COOLDOWN_MS;
+      }
+      return configured;
     } catch (NumberFormatException ignored) {
       return DEFAULT_CONFIRM_COOLDOWN_MS;
     }
@@ -346,8 +354,9 @@ public final class TradeTransactionService {
     return new TradeCurrency(tradeId, owner, asset, amount, "HELD");
   }
 
+  @Deprecated
   public TradeSession firstConfirm(long actorId, String tradeId) throws Exception {
-    return firstConfirmInternal(actorId, tradeId, null);
+    throw new IllegalArgumentException("Expected trade version is required");
   }
 
   public TradeSession firstConfirm(long actorId, String tradeId, int expectedVersion)
@@ -359,7 +368,7 @@ public final class TradeTransactionService {
   }
 
   private TradeSession firstConfirmInternal(
-      long actorId, String tradeId, Integer expectedVersion) throws Exception {
+      long actorId, String tradeId, int expectedVersion) throws Exception {
     if (actorId <= 0L || tradeId == null || tradeId.isBlank()) {
       throw new IllegalArgumentException("Invalid first confirmation");
     }
@@ -376,17 +385,15 @@ public final class TradeTransactionService {
           int updated =
               updateFirstConfirm(connection, actorId, tradeId, nowMs / 1000L, expectedVersion);
           if (updated != 1) {
-            throw new IllegalStateException(
-                expectedVersion != null
-                    ? "Trade version mismatch"
-                    : "Trade confirmation raced concurrently");
+            throw new IllegalStateException("Trade version mismatch");
           }
           return loadSession(connection, tradeId);
         });
   }
 
+  @Deprecated
   public SettlementResult secondConfirmAndSettle(long actorId, String tradeId) throws Exception {
-    return secondConfirmInternal(actorId, tradeId, null);
+    throw new IllegalArgumentException("Expected trade version is required");
   }
 
   public SettlementResult secondConfirmAndSettle(
@@ -398,7 +405,7 @@ public final class TradeTransactionService {
   }
 
   private SettlementResult secondConfirmInternal(
-      long actorId, String tradeId, Integer expectedVersion) throws Exception {
+      long actorId, String tradeId, int expectedVersion) throws Exception {
     if (actorId <= 0L || tradeId == null || tradeId.isBlank()) {
       throw new IllegalArgumentException("Invalid final confirmation");
     }
@@ -417,10 +424,7 @@ public final class TradeTransactionService {
           int claimed =
               updateSecondConfirm(connection, actorId, tradeId, nowMs / 1000L, expectedVersion);
           if (claimed != 1) {
-            throw new IllegalStateException(
-                expectedVersion != null
-                    ? "Trade version mismatch"
-                    : "Trade settlement already claimed");
+            throw new IllegalStateException("Trade version mismatch");
           }
           return TradeSettlement.commit(connection, session);
         });

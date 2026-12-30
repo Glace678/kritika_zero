@@ -984,10 +984,10 @@ public final class ZenithLedgerRegression {
       onlineBob.account("LedgerBob");
       onlineBob.characterId(2);
       for (int op : new int[] {0xD57C, 0x5005}) {
-        Packet emptyLocal = TradeWire.decode(fx.alice, new Packet(op, new byte[0]));
-        fx.check(emptyLocal != null && emptyLocal.bodyLength() == 0, "local 0-byte confirm allowed");
-        Packet emptyOnline = TradeWire.decode(onlineAlice, LedgerFixture.signed(op, new byte[0]));
-        fx.check(emptyOnline != null && emptyOnline.bodyLength() == 0, "online 0-byte confirm allowed");
+        fx.check(TradeWire.decode(fx.alice, new Packet(op, new byte[0])) == null,
+            "local 0-byte confirm rejected");
+        fx.check(TradeWire.decode(onlineAlice, LedgerFixture.signed(op, new byte[0])) == null,
+            "online 0-byte confirm rejected");
         for (int ver : new int[] {0, 1, Integer.MAX_VALUE}) {
           byte[] payload = new PacketWriter().u32(ver).toByteArray();
           Packet okLocal = TradeWire.decode(fx.alice, new Packet(op, payload));
@@ -1036,6 +1036,19 @@ public final class ZenithLedgerRegression {
         fx.check(Integer.valueOf(100).equals(putRes.get("Gold")), "online putGold escrowed");
         var active = svc.getActiveTradeForCharacter(1L);
         int ver = active.version();
+        fx.check(svc.confirmCooldownMs() >= TradeTransactionService.MIN_RUNTIME_CONFIRM_COOLDOWN_MS,
+            "online runtime cooldown floor enforced when property is 0");
+        var emptyFirst = new HashMap<String, Object>();
+        P12SocialService.handleWave3(dao, 1, onlineAlice, "TradeSystem",
+            LedgerFixture.signed(0xD57C, new byte[0]), emptyFirst);
+        fx.check(Integer.valueOf(1).equals(emptyFirst.get("Result")), "online 0-byte firstConfirm rejected");
+        var cooldownFirst = new HashMap<String, Object>();
+        P12SocialService.handleWave3(dao, 1, onlineAlice, "TradeSystem",
+            LedgerFixture.signed(0xD57C, ints(ver)), cooldownFirst);
+        fx.check(Integer.valueOf(1).equals(cooldownFirst.get("Result")),
+            "online immediate 4-byte firstConfirm blocked by cooldown floor");
+        fx.exec("UPDATE trade_sessions SET offer_updated_ms = offer_updated_ms - 1500 WHERE trade_id=?",
+            active.tradeId());
         var staleFirst = new HashMap<String, Object>();
         P12SocialService.handleWave3(dao, 1, onlineAlice, "TradeSystem",
             LedgerFixture.signed(0xD57C, ints(ver - 1)), staleFirst);
@@ -1045,6 +1058,10 @@ public final class ZenithLedgerRegression {
         P12SocialService.handleWave3(dao, 1, onlineAlice, "TradeSystem",
             LedgerFixture.signed(0xD57C, ints(ver)), okFirst);
         fx.check("LedgerAlice".equals(okFirst.get("Confirmer")), "online 4-byte matching firstConfirm accepted");
+        var emptySecond = new HashMap<String, Object>();
+        P12SocialService.handleWave3(dao, 2, onlineBob, "TradeSystem",
+            LedgerFixture.signed(0x5005, new byte[0]), emptySecond);
+        fx.check(Integer.valueOf(1).equals(emptySecond.get("Result")), "online 0-byte secondConfirm rejected");
         var staleSecond = new HashMap<String, Object>();
         P12SocialService.handleWave3(dao, 2, onlineBob, "TradeSystem",
             LedgerFixture.signed(0x5005, ints(ver)), staleSecond);

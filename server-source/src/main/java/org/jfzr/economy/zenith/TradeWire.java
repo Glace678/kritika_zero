@@ -20,7 +20,8 @@ public final class TradeWire {
       case 0xA631 -> 4;
       case 0x7FAB -> 16;
       case 0x410E -> 8;
-      case 0xD57C, 0x5005, 0x91E0 -> 0;
+      case 0xD57C, 0x5005 -> 4;
+      case 0x91E0 -> 0;
       default -> -1;
     };
     if (size < 0) {
@@ -37,10 +38,7 @@ public final class TradeWire {
     }
     var reader = new PacketReader(body);
     if (opcode == 0xD57C || opcode == 0x5005) {
-      if (body.length != 0 && body.length != 4) {
-        return null;
-      }
-      if (body.length == 4 && reader.u32() > Integer.MAX_VALUE) {
+      if (body.length != 4 || reader.u32() > Integer.MAX_VALUE) {
         return null;
       }
     }
