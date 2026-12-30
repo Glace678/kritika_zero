@@ -300,6 +300,58 @@ public final class StageRankingHardeningRegression {
         dao, 30_009, "A".repeat(StageRankingStore.MAX_PLAYER_NAME_LEN + 1), 1, 70, 5, 100,
         1000L, 1000L, false), "reject oversized player name");
 
+    // Reject sub-second positive clearTimeMs (1ms and MIN_VALID_CLEAR_TIME_MS - 1) on both boards
+    long subSecondMax = StageRankingStore.MIN_VALID_CLEAR_TIME_MS - 1L;
+    check(!StageRankingStore.recordArenaClear(
+        dao, 30_010, "SubSecArena1", 1, 70, 15, 5000, 1L, 10_000L, false),
+        "reject arena clearTimeMs=1");
+    check(!StageRankingStore.recordArenaClear(
+        dao, 30_011, "SubSecArena999", 1, 70, 15, 5000, subSecondMax, 10_000L, false),
+        "reject arena clearTimeMs=999");
+    check(!StageRankingStore.recordMonsterWaveClear(
+        dao, 30_012, "SubSecWave1", 1, 70, 15, 5000, 1L, 10_000L, false),
+        "reject wave clearTimeMs=1");
+    check(!StageRankingStore.recordMonsterWaveClear(
+        dao, 30_013, "SubSecWave999", 1, 70, 15, 5000, subSecondMax, 10_000L, false),
+        "reject wave clearTimeMs=999");
+    check(StageRankingStore.searchPlayer(
+        dao, StageRankingStore.BOARD_ARENA, 30_010, "SubSecArena1", 10).targetEntry() == null,
+        "sub-second arena entry not inserted");
+    check(StageRankingStore.searchPlayer(
+        dao, StageRankingStore.BOARD_MONSTER_WAVE, 30_012, "SubSecWave1", 10).targetEntry() == null,
+        "sub-second wave entry not inserted");
+
+    // Sub-second positive clearTimeMs must not overwrite existing 60_000ms records
+    check(StageRankingStore.recordArenaClear(
+        dao, 30_102, "ArenaGuard", 1, 70, 15, 5000, 60_000L, 10_000L, false),
+        "seed arena 60000ms record");
+    check(!StageRankingStore.recordArenaClear(
+        dao, 30_102, "ArenaGuard", 1, 70, 15, 5000, 1L, 10_000L, false),
+        "arena 1ms cannot overwrite 60000ms");
+    check(!StageRankingStore.recordArenaClear(
+        dao, 30_102, "ArenaGuard", 1, 70, 15, 5000, subSecondMax, 10_000L, false),
+        "arena 999ms cannot overwrite 60000ms");
+    StageRankingStore.StageRankPage arenaGuardPage = StageRankingStore.searchPlayer(
+        dao, StageRankingStore.BOARD_ARENA, 30_102, "ArenaGuard", 10);
+    check(arenaGuardPage.targetEntry() != null
+        && arenaGuardPage.targetEntry().clearTimeMs() == 60_000L,
+        "arena 60000ms record preserved after sub-second attempts");
+
+    check(StageRankingStore.recordMonsterWaveClear(
+        dao, 30_103, "WaveGuard", 1, 70, 15, 5000, 60_000L, 10_000L, false),
+        "seed wave 60000ms record");
+    check(!StageRankingStore.recordMonsterWaveClear(
+        dao, 30_103, "WaveGuard", 1, 70, 15, 5000, 1L, 10_000L, false),
+        "wave 1ms cannot overwrite 60000ms");
+    check(!StageRankingStore.recordMonsterWaveClear(
+        dao, 30_103, "WaveGuard", 1, 70, 15, 5000, subSecondMax, 10_000L, false),
+        "wave 999ms cannot overwrite 60000ms");
+    StageRankingStore.StageRankPage waveGuardPage = StageRankingStore.searchPlayer(
+        dao, StageRankingStore.BOARD_MONSTER_WAVE, 30_103, "WaveGuard", 10);
+    check(waveGuardPage.targetEntry() != null
+        && waveGuardPage.targetEntry().clearTimeMs() == 60_000L,
+        "wave 60000ms record preserved after sub-second attempts");
+
     // Verify clearTimeMs=1000 strictly beats clearTimeMs=0
     check(StageRankingStore.recordMonsterWaveClear(
         dao, 30_100, "ZeroTimePlayer", 1, 70, 15, 5000, 0L, 10_000L, false), "accept time=0");

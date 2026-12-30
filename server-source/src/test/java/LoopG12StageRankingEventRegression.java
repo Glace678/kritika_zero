@@ -894,6 +894,35 @@ public final class LoopG12StageRankingEventRegression {
       check(asLong(betaWaveSearch, "RankNumber") == 1L && "SyncBeta".equals(betaWaveSearch.get("PlayerId")),
           "bridge monster wave search finds SyncBeta at rank 1");
 
+      // Forged sub-second clear_time_sec (0.0001 -> 1ms) must not enter either board or displace rank 1
+      try (Connection conn = bridgeDb.open(); Statement st = conn.createStatement()) {
+        st.execute("INSERT INTO game_character VALUES (704, 9704, 'SpeedCheater', 3, 70)");
+        st.execute(
+            "INSERT INTO stage_clear_commit "
+                + "(character_id, run_id, stage_id, difficulty, clear_time_sec, clear_exp, clear_gold, body_hash) VALUES "
+                + "(704, 'run-a-cheat', 'Arena_Stage01', 'INFINITE_5', 0.0001, 4000, 3000, 'h-cheat-a'), "
+                + "(704, 'run-mw-cheat', 'MonsterWave_Stage01', 'INFINITE_8', 0.0001, 6000, 5000, 'h-cheat-mw')");
+      }
+      Map<String, Object> alphaArenaAfterCheat =
+          dispatchAndDecode(bridgeDb, alpha, P12CombatStageService.OP_REQUEST_ARENA_RANK, new byte[0]);
+      check(asLong(alphaArenaAfterCheat, "RankNumber") == 1L
+          && asLong(alphaArenaAfterCheat, "TotalRankCount") == 2L,
+          "bridge arena rank 1 and total count unaffected by 0.0001s forged clear");
+      Map<String, Object> cheaterArenaSearch = dispatchAndDecode(
+          bridgeDb, alpha, P12CombatStageService.OP_SEARCH_ARENA_RANK, RoleListBuilder.wstr("SpeedCheater"));
+      check(asInt(cheaterArenaSearch, "Result") == 1 && asLong(cheaterArenaSearch, "RankNumber") == 0L,
+          "bridge forged 0.0001s arena clear excluded from arena ranking");
+
+      Map<String, Object> betaWaveAfterCheat =
+          dispatchAndDecode(bridgeDb, beta, P12CombatStageService.OP_MONSTER_WAVE_RANK, new byte[0]);
+      check(asLong(betaWaveAfterCheat, "RankNumber") == 1L
+          && asLong(betaWaveAfterCheat, "TotalRankCount") == 2L,
+          "bridge monster wave rank 1 and total count unaffected by 0.0001s forged clear");
+      Map<String, Object> cheaterWaveSearch = dispatchAndDecode(
+          bridgeDb, alpha, P12CombatStageService.OP_SEARCH_MONSTER_WAVE_RANK, RoleListBuilder.wstr("SpeedCheater"));
+      check(asInt(cheaterWaveSearch, "Result") == 1 && asLong(cheaterWaveSearch, "RankNumber") == 0L,
+          "bridge forged 0.0001s monster wave clear excluded from monster wave ranking");
+
       // Graded reward unlocked by synced clear, then duplicate blocked
       Map<String, Object> gradedClaim = dispatchAndDecode(
           bridgeDb, alpha, P12CombatStageService.OP_REQUEST_GRADED_REWARD, new PacketWriter().u32(5).toByteArray());
