@@ -9,7 +9,6 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import org.jfzr.data.dao.P12WaveStateDao;
@@ -120,6 +119,10 @@ public final class P12CombatStageService {
     try {
       NativeRequestEnvelope.payload(packet, 0, 0);
     } catch (IllegalArgumentException malformed) {
+      log.debug(
+          "[Practice] ignored malformed OP_RESET_COOLDOWN account='{}': {}",
+          safeAccount(session),
+          malformed.getMessage());
       return;
     }
     // The route is one-way. The shared P12 audit counts arrivals, not successful resets.
@@ -146,7 +149,8 @@ public final class P12CombatStageService {
       return;
     }
     if (opcode == OP_VERIFY_EVENT_OPTION) {
-      stateDao.incrementProgressionLevel(characterId, "action_verify_options", "OK", 1);
+      StagePracticeHandlers.handleVerifyEventOption(
+          stateDao, characterId, clientSession, packet, overrides);
       return;
     }
     handleCooldownControls(stateDao, characterId, clientSession, opcode, packet, overrides);
@@ -160,7 +164,7 @@ public final class P12CombatStageService {
       Packet packet,
       Map<String, Object> overrides) {
     if (opcode == OP_REDUCE_COOLDOWNS) {
-      stateDao.incrementProgressionLevel(characterId, "cooldown_reduces", "REDUCED", 1);
+      StagePracticeHandlers.handleReduceCooldowns(stateDao, clientSession, packet);
       return;
     }
     if (opcode != OP_SET_SKILL_INFINITE && opcode != OP_IGNORE_COOLDOWN) {
@@ -267,24 +271,12 @@ public final class P12CombatStageService {
       Packet packet,
       Map<String, Object> overrides) {
     int opcode = packet.opcode();
-    byte[] body = packet.body();
-    int playerSerial = clientSession.playerSerial();
     if (opcode == OP_BUFF_ADD) {
       processBadge(stateDao, clientSession, packet, overrides);
       return;
     }
     if (opcode == OP_BUFF_IMMUNE) {
-      int target = body.length >= 4 ? P12WireDecoders.readIntAt(body, 0) : playerSerial;
-      int caster = body.length >= 8 ? P12WireDecoders.readIntAt(body, 4) : playerSerial;
-      int hash = body.length >= 12 ? P12WireDecoders.readIntAt(body, 8) : 1;
-      int level = body.length >= 16 ? P12WireDecoders.readIntAt(body, 12) : 1;
-      int dupCount = body.length >= 20 ? P12WireDecoders.readIntAt(body, 16) : 1;
-      overrides.put("TargetSerial", target);
-      overrides.put("CasterSerial", caster);
-      overrides.put("Hash", hash);
-      overrides.put("Level", level);
-      overrides.put("DuplicationCount", dupCount);
-      stateDao.incrementProgressionLevel(characterId, "buff_immune_hits", Integer.toString(hash), 1);
+      StagePracticeHandlers.handleBuffImmune(clientSession, packet, overrides);
     }
   }
 
@@ -326,12 +318,11 @@ public final class P12CombatStageService {
       return;
     }
     if (opcode == OP_APPLY_PRACTICE_STATUS) {
-      stateDao.incrementProgressionLevel(characterId, "practice_status_applies", "APPLIED", 1);
+      StagePracticeHandlers.handleApplyPracticeStatus(stateDao, clientSession, packet, overrides);
       return;
     }
     if (opcode == OP_REQUEST_CHANGE_MP) {
-      overrides.put("ShowUi", true);
-      stateDao.incrementProgressionLevel(characterId, "mp_delta_requests", "OK", 1);
+      StagePracticeHandlers.handleRequestChangeMp(stateDao, clientSession, packet, overrides);
     }
   }
 
