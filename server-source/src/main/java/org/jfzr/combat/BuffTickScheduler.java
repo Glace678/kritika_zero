@@ -102,8 +102,18 @@ public final class BuffTickScheduler implements AutoCloseable {
           spec.tickIntervalMs() > 0L ? saturatingAdd(nowMs, spec.tickIntervalMs()) : Long.MAX_VALUE;
     }
 
+    boolean isPermanent() {
+      return spec.durationMs() == 0L;
+    }
+
+    boolean isExpired(long nowMs) {
+      return !isPermanent() && nowMs >= endTimeMs;
+    }
+
     private float remainingSeconds(long nowMs) {
-      return endTimeMs == Long.MAX_VALUE ? 0.0F : Math.max(0.0F, (endTimeMs - nowMs) / 1000.0F);
+      return isPermanent() || endTimeMs == Long.MAX_VALUE
+          ? 0.0F
+          : Math.max(0.0F, (endTimeMs - nowMs) / 1000.0F);
     }
 
     BuffSnapshot snapshot(long nowMs) {
@@ -166,20 +176,24 @@ public final class BuffTickScheduler implements AutoCloseable {
     this.executor = pool;
     this.task =
         pool.scheduleAtFixedRate(
-            this::safeScheduledTick, tickIntervalMs, tickIntervalMs, TimeUnit.MILLISECONDS);
+            () -> safeScheduledTick(pool), tickIntervalMs, tickIntervalMs, TimeUnit.MILLISECONDS);
   }
 
-  public synchronized void stop() {
-    if (!running.compareAndSet(true, false)) {
-      return;
+  public void stop() {
+    ScheduledFuture<?> currentTask;
+    ScheduledExecutorService pool;
+    synchronized (this) {
+      if (!running.compareAndSet(true, false)) {
+        return;
+      }
+      currentTask = this.task;
+      this.task = null;
+      pool = this.executor;
+      this.executor = null;
     }
-    ScheduledFuture<?> currentTask = this.task;
-    this.task = null;
     if (currentTask != null) {
       currentTask.cancel(false);
     }
-    ScheduledExecutorService pool = this.executor;
-    this.executor = null;
     if (pool == null) {
       return;
     }
@@ -201,7 +215,7 @@ public final class BuffTickScheduler implements AutoCloseable {
     return running.get();
   }
 
-  public void setActorHp(int actorSerial, double hp, double maxHp) {
+  public synchronized void setActorHp(int actorSerial, double hp, double maxHp) {
     if (!Double.isFinite(maxHp) || maxHp <= 0.0) {
       return;
     }
@@ -226,7 +240,7 @@ public final class BuffTickScheduler implements AutoCloseable {
       Map<Integer, ActiveBuff> map =
           actorBuffs.computeIfAbsent(actorSerial, ignored -> new LinkedHashMap<>());
       ActiveBuff existing = findById(map, spec.buffId());
-      if (existing != null && nowMs >= existing.endTimeMs) {
+      if (existing != null && existing.isExpired(nowMs)) {
         map.remove(existing.buffSerial);
         existing = null;
       }
@@ -413,7 +427,7 @@ public final class BuffTickScheduler implements AutoCloseable {
     }
     List<BuffSnapshot> out = new ArrayList<>(map.size());
     for (ActiveBuff buff : map.values()) {
-      if (nowMs < buff.endTimeMs) {
+      if (!buff.isExpired(nowMs)) {
         out.add(buff.snapshot(nowMs));
       }
     }
@@ -433,7 +447,7 @@ public final class BuffTickScheduler implements AutoCloseable {
     }
     Map<String, Double> totals = new HashMap<>();
     for (ActiveBuff buff : map.values()) {
-      if (nowMs >= buff.endTimeMs) {
+      if (buff.isExpired(nowMs)) {
         continue;
       }
       int stacks = buff.stacks;
@@ -449,9 +463,16 @@ public final class BuffTickScheduler implements AutoCloseable {
   }
 
   public List<TickEffect> tickOnce(long nowMs) {
+    return tickOnceInternal(nowMs, null);
+  }
+
+  private List<TickEffect> tickOnceInternal(long nowMs, ScheduledExecutorService scheduledPool) {
     List<TickEffect> effects = new ArrayList<>();
     List<PendingActorDispatch> dispatches = new ArrayList<>();
     synchronized (this) {
+      if (isStoppedScheduledTick(scheduledPool)) {
+        return List.of();
+      }
       observeNow(nowMs);
       pruneExpiredFloors(nowMs);
       for (Map.Entry<Integer, Map<Integer, ActiveBuff>> entry : actorBuffs.entrySet()) {
@@ -462,6 +483,18 @@ public final class BuffTickScheduler implements AutoCloseable {
         }
       }
     }
+    if (isStoppedScheduledTick(scheduledPool)) {
+      return List.of();
+    }
+    dispatchPendingEffects(dispatches);
+    return List.copyOf(effects);
+  }
+
+  private boolean isStoppedScheduledTick(ScheduledExecutorService scheduledPool) {
+    return scheduledPool != null && (!running.get() || this.executor != scheduledPool);
+  }
+
+  private void dispatchPendingEffects(List<PendingActorDispatch> dispatches) {
     for (PendingActorDispatch dispatch : dispatches) {
       for (TickEffect effect : dispatch.effects()) {
         notifyHpDelta(effect);
@@ -470,7 +503,6 @@ public final class BuffTickScheduler implements AutoCloseable {
         emitBuffChanges(dispatch.actorSerial(), dispatch.wireUpdates());
       }
     }
-    return List.copyOf(effects);
   }
 
   private PendingActorDispatch tickActor(
@@ -481,7 +513,7 @@ public final class BuffTickScheduler implements AutoCloseable {
     while (it.hasNext()) {
       ActiveBuff buff = it.next();
       double delta = effectivePeriodicDelta(actorSerial, buff, nowMs);
-      boolean expired = nowMs >= buff.endTimeMs;
+      boolean expired = buff.isExpired(nowMs);
       double newHp = delta == 0.0 ? actorHp(actorSerial) : applyActorHpDelta(actorSerial, delta);
       if (expired) {
         wireUpdates.add(buff.wireEntry(nowMs, true));
@@ -535,9 +567,12 @@ public final class BuffTickScheduler implements AutoCloseable {
     return updated;
   }
 
-  private void safeScheduledTick() {
+  private void safeScheduledTick(ScheduledExecutorService scheduledPool) {
+    if (isStoppedScheduledTick(scheduledPool)) {
+      return;
+    }
     try {
-      tickOnce(System.currentTimeMillis());
+      tickOnceInternal(System.currentTimeMillis(), scheduledPool);
     } catch (RuntimeException failure) {
       log.warn("[buff] Tick failed: {}", failure.getMessage());
     }
@@ -604,6 +639,9 @@ public final class BuffTickScheduler implements AutoCloseable {
   }
 
   private void observeNow(long nowMs) {
+    if (nowMs >= Long.MAX_VALUE - MAX_FLOOR_DURATION_MS) {
+      return;
+    }
     if (nowMs > lastObservedNowMs) {
       lastObservedNowMs = nowMs;
     }
