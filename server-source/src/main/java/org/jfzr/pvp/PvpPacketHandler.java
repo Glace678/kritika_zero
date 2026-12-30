@@ -5,11 +5,14 @@
 package org.jfzr.pvp;
 
 import java.sql.PreparedStatement;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
+import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.session.Session;
 
@@ -27,7 +30,7 @@ final class PvpPacketHandler {
     if (handleRoomOps(dao, characterId, name, op, packet, overrides)) {
       return;
     }
-    if (handleMatchOps(dao, characterId, name, op, overrides)) {
+    if (handleMatchOps(dao, characterId, name, op, packet, overrides)) {
       return;
     }
     if (handleTournamentOps(dao, characterId, name, op, overrides)) {
@@ -78,15 +81,10 @@ final class PvpPacketHandler {
   }
 
   private static boolean handleMatchOps(
-      P12WaveStateDao dao, int characterId, String name, int op, Map<String, Object> overrides) {
+      P12WaveStateDao dao, int characterId, String name, int op, Packet packet,
+      Map<String, Object> overrides) {
     if (op == PvpMatchService.OP_RANK_LIST) {
-      var summary = PvpMatchViews.summary(dao, characterId);
-      long battlePoint = Math.max(0L, (long) summary.rating());
-      overrides.put("ListCount", (long) summary.shown());
-      overrides.put("PvpGradeNumber", (long) summary.grade());
-      overrides.put("BattlePoint", battlePoint);
-      overrides.put("BattlePointOnline", battlePoint);
-      overrides.put("Result", 0);
+      fillRankListOverrides(dao, characterId, packet, overrides);
       return true;
     }
     if (op == PvpMatchService.OP_READY || op == PvpMatchService.OP_SET_AWAITING) {
@@ -109,12 +107,121 @@ final class PvpPacketHandler {
       overrides.put("Result", settled ? 0 : 1);
       return true;
     }
-    if (op == PvpMatchService.OP_MVP || op == PvpMatchService.OP_SCORE_BOARD
-        || op == PvpMatchService.OP_REVIVE || op == PvpMatchService.OP_RETURN_ROOM) {
+    if (op == PvpMatchService.OP_SCORE_BOARD) {
+      fillScoreBoardOverrides(dao, characterId, overrides);
+      return true;
+    }
+    if (op == PvpMatchService.OP_MVP) {
+      fillMvpOverrides(dao, characterId, name, overrides);
+      return true;
+    }
+    if (op == PvpMatchService.OP_REVIVE) {
+      fillReviveOverrides(dao, characterId, name, overrides);
+      return true;
+    }
+    if (op == PvpMatchService.OP_RETURN_ROOM) {
       overrides.put("Result", 0);
       return true;
     }
     return false;
+  }
+
+  private static void fillRankListOverrides(
+      P12WaveStateDao dao, int characterId, Packet packet, Map<String, Object> overrides) {
+    int page = 1;
+    int pageSize = PvpMatchViews.PACKET_PAGE_SIZE;
+    if (packet.bodyLength() >= 4) {
+      PacketReader reader = new PacketReader(packet.body());
+      page = Math.max(1, (int) reader.u32());
+      if (packet.bodyLength() >= 8) {
+        pageSize = (int) reader.u32();
+      }
+    }
+    PvpMatchViews.RankListView view = PvpMatchViews.rankList(dao, characterId, page, pageSize);
+    long battlePoint = Math.max(0L, (long) view.rating());
+    overrides.put("Result", 0);
+    overrides.put("TopRankList", encodeRankRows(view.topRankList()));
+    overrides.put("MyRankList", encodeRankRows(view.myRankList()));
+    overrides.put("ListCount", (long) view.listCount());
+    overrides.put("PvpRecordInfos", encodeRecordInfos(view.wins(), view.losses()));
+    overrides.put("PvpGradeNumber", (long) view.grade());
+    overrides.put("BattlePoint", battlePoint);
+    overrides.put("BattlePointOnline", battlePoint);
+    overrides.put("PvpRankUpdataTime", view.updatedAt());
+  }
+
+  private static void fillScoreBoardOverrides(
+      P12WaveStateDao dao, int characterId, Map<String, Object> overrides) {
+    List<PvpMatchViews.ScoreBoardEntry> entries = PvpMatchViews.scoreBoard(dao, characterId);
+    List<byte[]> items = new ArrayList<>(entries.size());
+    for (PvpMatchViews.ScoreBoardEntry entry : entries) {
+      byte[] encoded = new PacketWriter()
+          .u64(entry.characterId())
+          .bytes(RoleListBuilder.wstr(entry.playerName()))
+          .u32(entry.team())
+          .u32(entry.slotIndex())
+          .u32(entry.kills())
+          .u32(entry.deaths())
+          .u32(entry.score())
+          .u64(0L)
+          .toByteArray();
+      items.add(encoded);
+    }
+    overrides.put("Players", ContainerPayload.arrayOf(items, PvpMatchService.SCORE_BOARD_PLAYER_TYPE16));
+    overrides.put("Result", entries.isEmpty() ? 1 : 0);
+  }
+
+  private static void fillMvpOverrides(
+      P12WaveStateDao dao, int characterId, String name, Map<String, Object> overrides) {
+    PvpMatchViews.MvpView view = PvpMatchViews.latestMvp(dao, characterId, name);
+    overrides.put("MvpId", view.mvpName());
+    overrides.put("ClassId", view.classId());
+    overrides.put("Result", view.found() ? 0 : 1);
+    overrides.put("MvpComment", "");
+    overrides.put("WinningStreak", view.winningStreak());
+    overrides.put("WinCount", (long) Math.max(0, view.winCount()));
+    overrides.put("DeltaPoint", (long) Math.max(0, view.deltaPoint()));
+    overrides.put("IsRankedGame", view.ranked());
+  }
+
+  private static void fillReviveOverrides(
+      P12WaveStateDao dao, int characterId, String name, Map<String, Object> overrides) {
+    PvpMatchViews.ReviveView view = PvpMatchViews.reviveState(dao, characterId, name);
+    overrides.put("Result", view.allowed() ? 0 : 1);
+    overrides.put("RevivePlayerId", view.playerName());
+    overrides.put("RevivePositionIndex", (long) Math.max(0, view.positionIndex()));
+  }
+
+  private static ContainerPayload encodeRankRows(List<PvpMatchService.PvpRankRow> rows) {
+    if (rows.isEmpty()) {
+      return ContainerPayload.arrayOf(List.of(), PvpMatchService.PVP_RANK_INFO_TYPE16);
+    }
+    List<byte[]> items = new ArrayList<>(rows.size());
+    for (PvpMatchService.PvpRankRow row : rows) {
+      byte[] encoded = new PacketWriter()
+          .u32(row.rank())
+          .u64(row.characterId())
+          .bytes(RoleListBuilder.wstr(row.playerName()))
+          .u32(row.gradeNumber())
+          .u32(row.rating())
+          .u32(row.wins())
+          .u32(row.losses())
+          .u32(row.draws())
+          .u32(row.streak())
+          .toByteArray();
+      items.add(encoded);
+    }
+    return ContainerPayload.arrayOf(items, PvpMatchService.PVP_RANK_INFO_TYPE16);
+  }
+
+  private static ContainerPayload encodeRecordInfos(int wins, int losses) {
+    if (wins <= 0 && losses <= 0) {
+      return ContainerPayload.mapOf(List.of(), 0, PvpMatchService.PVP_RECORD_INFO_TYPE16);
+    }
+    byte[] key = new PacketWriter().u32(0L).toByteArray();
+    byte[] value = new PacketWriter().u32(Math.max(0, wins)).u32(Math.max(0, losses)).toByteArray();
+    return ContainerPayload.mapOf(
+        List.of(Map.entry(key, value)), 0, PvpMatchService.PVP_RECORD_INFO_TYPE16);
   }
 
   private static boolean handleTournamentOps(

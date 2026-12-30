@@ -13,6 +13,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import org.jfzr.data.Database;
@@ -20,6 +21,7 @@ import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketReader;
 import org.jfzr.session.Session;
 
 public final class PvpRatingClampRegression {
@@ -48,7 +50,65 @@ public final class PvpRatingClampRegression {
     P12WaveRouter.flushBatchEngine(db);
     var route = P12BinaryWireCodec.route(opcode);
     check(replies.size() == 1, "expected single reply for opcode: " + opcode);
+    if (opcode == PvpMatchService.OP_RANK_LIST) {
+      return decodeRankListReply(replies.getFirst().body());
+    }
     return P12BinaryWireCodec.decodeReply(route, replies.getFirst().body());
+  }
+
+  private static Map<String, Object> decodeRankListReply(byte[] body) {
+    PacketReader reader = new PacketReader(body);
+    Map<String, Object> out = new LinkedHashMap<>();
+    out.put("Result", reader.u32());
+    out.put("TopRankList", readRankArray(reader, 21731));
+    out.put("MyRankList", readRankArray(reader, 15353));
+    out.put("ListCount", reader.u32());
+    out.put("PvpRecordInfos", readRecordMap(reader, 53545));
+    check(reader.u16() == 22172 && reader.u16() == 21432, "PvpGradeInfo header mismatch");
+    out.put("PvpGradeNumber", reader.u32());
+    out.put("BattlePoint", reader.u32());
+    out.put("BattlePointOnline", reader.u32());
+    check(reader.u16() == 18285 && reader.u16() == P12BinaryWireCodec.DATETIME_TYPE_TAG,
+        "PvpRankUpdataTime header mismatch");
+    out.put("PvpRankUpdataTime", reader.u64());
+    check(reader.remaining() == 0, "unread bytes in PvpRankListResult: " + reader.remaining());
+    return out;
+  }
+
+  private static long readRankArray(PacketReader reader, int expectedTag) {
+    check(reader.u16() == expectedTag && reader.u16() == P12BinaryWireCodec.ARRAY_TYPE_TAG,
+        "rank array header mismatch");
+    long count = reader.u32();
+    for (int i = 0; i < count; i++) {
+      check(reader.u16() == P12BinaryWireCodec.itemTag16(i)
+          && reader.u16() == PvpMatchService.PVP_RANK_INFO_TYPE16, "rank item header mismatch");
+      reader.u32();
+      reader.u64();
+      int codeUnits = reader.u16();
+      check(codeUnits >= 1 && codeUnits * 2 <= reader.remaining(), "invalid wide string");
+      reader.bytes(codeUnits * 2);
+      reader.u32();
+      reader.u32();
+      reader.u32();
+      reader.u32();
+      reader.u32();
+      reader.u32();
+    }
+    return count;
+  }
+
+  private static long readRecordMap(PacketReader reader, int expectedTag) {
+    check(reader.u16() == expectedTag && reader.u16() == P12BinaryWireCodec.MAP_TYPE_TAG,
+        "record map header mismatch");
+    long count = reader.u32();
+    for (int i = 0; i < count; i++) {
+      reader.u32();
+      check(reader.u16() == P12BinaryWireCodec.mapValueTag16(i)
+          && reader.u16() == PvpMatchService.PVP_RECORD_INFO_TYPE16, "record value header mismatch");
+      reader.u32();
+      reader.u32();
+    }
+    return count;
   }
 
   private static int readDbRating(Database db, int characterId) throws SQLException {

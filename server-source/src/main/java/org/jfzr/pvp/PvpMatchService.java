@@ -20,6 +20,10 @@ import org.jfzr.session.Session;
 
 public final class PvpMatchService {
   public static final int DEFAULT_SEASON_ID = 1;
+  public static final int PVP_RANK_INFO_TYPE16 = org.jfzr.protocol.OpcodeHash.hash16("Apple::PvpRankInfo");
+  public static final int PVP_RECORD_INFO_TYPE16 = org.jfzr.protocol.OpcodeHash.hash16("Apple::PvpRecordInfo");
+  public static final int SCORE_BOARD_PLAYER_TYPE16 =
+      org.jfzr.protocol.OpcodeHash.hash16("Apple::Protocol::FromServer::PvpSystem::ScoreBoard::Player");
   public static final int OP_CANCEL_PRELIM = 0x035B;
   public static final int OP_ENTRY_SELECT = 0x059E;
   public static final int OP_ENTRY_TIMEOUT = 0x081C;
