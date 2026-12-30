@@ -346,6 +346,8 @@ final class P12CashExchange {
     return true;
   }
 
+  private record SameAccountBlock(String channel, long orderId, long sellerId, long buyerId) {}
+
   private static P12StockSaveBridge.Outcome buyFullOrderAtomic(
       P12WaveStateDao stateDao,
       int buyerId,
@@ -358,14 +360,40 @@ final class P12CashExchange {
       return P12StockSaveBridge.Outcome.REJECTED;
     }
     ensureMetaSchema(stateDao);
+    SameAccountBlock[] sameAccount = new SameAccountBlock[1];
     try {
-      return stateDao.runAtomic(
+      P12StockSaveBridge.Outcome outcome = stateDao.runAtomic(
           true,
           connection ->
               executeFullBuyInTx(
-                  connection, buyerId, orderId, idemKey, declaredGold, declaredDiaCost, nowMillis));
+                  connection, buyerId, orderId, idemKey, declaredGold, declaredDiaCost, nowMillis, sameAccount));
+      if (outcome == P12StockSaveBridge.Outcome.COMMITTED) {
+        P12MarketAudit.clearArbitrageCache(stateDao.database());
+      }
+      return outcome;
     } catch (BusinessRejectionException rejected) {
+      if (sameAccount[0] != null) {
+        recordSameAccountRejection(stateDao, sameAccount[0]);
+      }
       return P12StockSaveBridge.Outcome.REJECTED;
+    }
+  }
+
+  private static void recordSameAccountRejection(
+      P12WaveStateDao stateDao, SameAccountBlock blocked) {
+    try {
+      stateDao.runAtomic(
+          true,
+          conn -> {
+            P12MarketAudit.recordAuditEventInTx(
+                conn, "SAME_ACCOUNT_BLOCK", blocked.channel(), blocked.orderId(),
+                blocked.sellerId(), blocked.buyerId(), "", 0L, 0L, 0.0, true,
+                "same-account cash exchange buy blocked", System.currentTimeMillis());
+            return null;
+          });
+    } catch (RuntimeException ignored) {
+      LOG.warn("[market-audit] Failed to persist cash exchange same-account audit: orderId={}",
+          blocked.orderId());
     }
   }
 
@@ -376,7 +404,8 @@ final class P12CashExchange {
       String idemKey,
       long declaredGold,
       long declaredDiaCost,
-      long nowMillis)
+      long nowMillis,
+      SameAccountBlock[] sameAccount)
       throws SQLException {
     if (P12StockSaveBridge.isEnabled() && TradeModels.tableExists(connection, "game_character")) {
       if (!StockLedgerRows.hasStockCharacter(connection, buyerId)) {
@@ -391,11 +420,23 @@ final class P12CashExchange {
         throw new BusinessRejectionException("Exchange order unavailable");
       }
       var quote = CashEscrow.withdraw(connection, orderId, order.sellerCharacterId(), order.goldAmount());
-      if (buyerId == quote.seller() || declaredDiaCost != quote.dia() || declaredGold != quote.gold()) {
+      if (P12MarketAudit.isSameAccount(connection, quote.seller(), buyerId)) {
+        P12MarketAudit.logSameAccountBlocked(connection, "CASH_EXCHANGE_FULL", quote.seller(), buyerId, orderId);
+        sameAccount[0] = new SameAccountBlock("CASH_EXCHANGE_FULL", orderId, quote.seller(), buyerId);
+        throw new BusinessRejectionException("Same-account cash exchange buy blocked");
+      }
+      if (declaredDiaCost != quote.dia() || declaredGold != quote.gold()) {
         throw new BusinessRejectionException("Order terms do not match the seller quote");
       }
+      long[] buyerBefore = StockLedgerRows.readCharacterWallet(connection, buyerId);
+      long[] sellerBefore = StockLedgerRows.readCharacterWallet(connection, quote.seller());
       long[] buyer = StockLedgerRows.adjustCharacterWallet(connection, buyerId, quote.gold(), -quote.dia());
       long[] seller = StockLedgerRows.adjustCharacterWallet(connection, quote.seller(), 0L, quote.dia());
+      if (!P12MarketAudit.verifyCashExchangeConservation(
+          sellerBefore[0], sellerBefore[1], buyerBefore[0], buyerBefore[1],
+          seller[0], seller[1], buyer[0], buyer[1], -quote.gold(), 0L)) {
+        throw new BusinessRejectionException("Cash exchange conservation check failed");
+      }
       quote.match(connection, buyerId, buyer, seller);
       markMetaTerminalInTx(connection, orderId, "MATCHED", nowMillis);
       return P12StockSaveBridge.Outcome.COMMITTED;
@@ -449,17 +490,26 @@ final class P12CashExchange {
       return P12StockSaveBridge.Outcome.NOT_APPLICABLE;
     }
     ensureMetaSchema(stateDao);
+    SameAccountBlock[] sameAccount = new SameAccountBlock[1];
     try {
-      return stateDao.runAtomic(
+      P12StockSaveBridge.Outcome outcome = stateDao.runAtomic(
           true,
-          connection -> executePartialBuyInTx(connection, buyerId, orderId, buyGold, buyDia, nowMillis));
+          connection -> executePartialBuyInTx(connection, buyerId, orderId, buyGold, buyDia, nowMillis, sameAccount));
+      if (outcome == P12StockSaveBridge.Outcome.COMMITTED) {
+        P12MarketAudit.clearArbitrageCache(stateDao.database());
+      }
+      return outcome;
     } catch (BusinessRejectionException rejected) {
+      if (sameAccount[0] != null) {
+        recordSameAccountRejection(stateDao, sameAccount[0]);
+      }
       return P12StockSaveBridge.Outcome.REJECTED;
     }
   }
 
   private static P12StockSaveBridge.Outcome executePartialBuyInTx(
-      Connection connection, int buyerId, long orderId, long buyGold, long buyDia, long nowMillis)
+      Connection connection, int buyerId, long orderId, long buyGold, long buyDia, long nowMillis,
+      SameAccountBlock[] sameAccount)
       throws SQLException {
     if (!TradeModels.tableExists(connection, "game_character")
         || !TradeModels.tableExists(connection, "economy_cash_escrow")) {
@@ -473,18 +523,30 @@ final class P12CashExchange {
     int sellerId = (int) escrow[0];
     long remGold = escrow[1];
     long remDia = escrow[2];
+    if (P12MarketAudit.isSameAccount(connection, sellerId, buyerId)) {
+      P12MarketAudit.logSameAccountBlocked(connection, "CASH_EXCHANGE_PARTIAL", sellerId, buyerId, orderId);
+      sameAccount[0] = new SameAccountBlock("CASH_EXCHANGE_PARTIAL", orderId, sellerId, buyerId);
+      throw new BusinessRejectionException("Same-account cash exchange buy blocked");
+    }
     if (buyGold >= remGold || buyDia >= remDia) {
       return P12StockSaveBridge.Outcome.NOT_APPLICABLE;
     }
-    if (buyerId == sellerId || !isExactRatio(buyGold, buyDia, remGold, remDia)) {
+    if (!isExactRatio(buyGold, buyDia, remGold, remDia)) {
       throw new BusinessRejectionException("Invalid partial quote");
     }
     if (!StockLedgerRows.hasStockCharacter(connection, buyerId)) {
       throw new BusinessRejectionException("Unknown buyer");
     }
     applyPartialEscrowUpdate(connection, orderId, sellerId, remGold, remDia, buyGold, buyDia, nowMillis);
+    long[] buyerBefore = StockLedgerRows.readCharacterWallet(connection, buyerId);
+    long[] sellerBefore = StockLedgerRows.readCharacterWallet(connection, sellerId);
     long[] buyer = StockLedgerRows.adjustCharacterWallet(connection, buyerId, buyGold, -buyDia);
     long[] seller = StockLedgerRows.adjustCharacterWallet(connection, sellerId, 0L, buyDia);
+    if (!P12MarketAudit.verifyCashExchangeConservation(
+        sellerBefore[0], sellerBefore[1], buyerBefore[0], buyerBefore[1],
+        seller[0], seller[1], buyer[0], buyer[1], -buyGold, 0L)) {
+      throw new BusinessRejectionException("Cash exchange partial conservation check failed");
+    }
     String escrowAcct = "exchange:" + orderId;
     long nextRemGold = remGold - buyGold;
     String partialKey = "partial:" + escrowAcct + ":" + buyerId + ":" + remGold + ":" + nextRemGold;
