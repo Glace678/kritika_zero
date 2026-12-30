@@ -295,6 +295,7 @@ public final class LiveGmOperator {
       reason = "GM 停权处理";
     }
     check(reason.length() <= 200, "reason");
+    check(reason.codePoints().noneMatch(Character::isISOControl), "reason");
     if ("IP".equals(targetType)) {
       String ipRejection = GmEnforcementGuards.validateBanIp(targetValue, protectedBindHosts);
       if (ipRejection != null) {
