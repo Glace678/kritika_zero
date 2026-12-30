@@ -9,11 +9,24 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 final class MonsterDropRules {
+  private static final Logger log = LoggerFactory.getLogger(MonsterDropRules.class);
+
   private static void addWeights(List<Double> weights, List<QuestRulesDao.Value> rows) {
     for (var row : rows) {
-      weights.add(RewardInputs.number(row.value("Probability"), 0.0));
+      weights.add(Math.max(0.0, MonsterCategoryDrops.parseLooseNumber(row.value("Probability"), 0.0)));
+    }
+  }
+
+  private static void addEquipment(MonsterLootDao owner, Connection db,
+      QuestRulesDao.Value equipment, String levelRange, List<MonsterLootDao.Item> drops)
+      throws Exception {
+    MonsterLootDao.Item rolled = MonsterLootEquipment.equipment(owner, db, equipment, levelRange);
+    if (rolled != null) {
+      drops.add(rolled);
     }
   }
 
@@ -39,19 +52,22 @@ final class MonsterDropRules {
     var gold = rule.child("Gold");
     var equipment = rule.child("Equipable");
     var weights = new ArrayList<Double>();
-    weights.add(RewardInputs.number(rule.value("DropNothingProbability"), 0.0));
-    weights.add(RewardInputs.number(gold.value("Probability"), 0.0));
-    weights.add(RewardInputs.number(equipment.value("Probability"), 0.0));
+    weights.add(Math.max(0.0, MonsterCategoryDrops.parseLooseNumber(rule.value("DropNothingProbability"), 0.0)));
+    weights.add(Math.max(0.0, MonsterCategoryDrops.parseLooseNumber(gold.value("Probability"), 0.0)));
+    weights.add(Math.max(0.0, MonsterCategoryDrops.parseLooseNumber(equipment.value("Probability"), 0.0)));
     addWeights(weights, choices);
-    int rolls = drawCount(owner, RewardInputs.number(rule.value("DropCount"), 0.0));
+    int rolls = drawCount(owner, MonsterCategoryDrops.parseLooseNumber(rule.value("DropCount"), 0.0));
     for (int roll = 0; roll < rolls; roll++) {
-      int index = owner.choose(weights);
+      int index = MonsterCategoryDrops.chooseWeighted(owner.random, weights);
+      if (index < 0) {
+        return;
+      }
       if (index == 0) {
         continue;
       }
       switch (index) {
         case 1 -> addGold(owner, db, gold, drops, level, npc, 1);
-        case 2 -> drops.add(MonsterLootEquipment.equipment(owner, db, equipment, levelRange));
+        case 2 -> addEquipment(owner, db, equipment, levelRange, drops);
         default -> addSpecific(owner, db, choices.get(index - 3), drops, stage, level);
       }
     }
@@ -64,7 +80,7 @@ final class MonsterDropRules {
     var equipment = rule.child("Equipable");
     int count = between(owner, equipment.value("DropCount"), 0);
     for (int index = 0; index < count; index++) {
-      drops.add(MonsterLootEquipment.equipment(owner, db, equipment, levelRange));
+      addEquipment(owner, db, equipment, levelRange, drops);
     }
     var specific = rule.child("Specific");
     var choices = specific.child("DropInfos").children();
@@ -78,7 +94,11 @@ final class MonsterDropRules {
     var weights = new ArrayList<Double>();
     addWeights(weights, choices);
     for (int roll = 0; roll < rolls; roll++) {
-      addSpecific(owner, db, choices.get(owner.choose(weights)), drops, stage, level);
+      int pick = MonsterCategoryDrops.chooseWeighted(owner.random, weights);
+      if (pick < 0) {
+        return;
+      }
+      addSpecific(owner, db, choices.get(pick), drops, stage, level);
     }
   }
 
@@ -104,9 +124,14 @@ final class MonsterDropRules {
     if (id.isBlank()) {
       id = rule.value("ItemId");
     }
-    if (!"DropNothing".equals(id)) {
-      drops.add(specificItem(owner, db, rule, id));
+    if (id.isBlank() || "DropNothing".equals(id)) {
+      return;
     }
+    if (!MonsterCategoryDrops.itemExists(db, id)) {
+      log.warn("[monster-loot] skipping missing ItemInfo in drop rule: {}", id);
+      return;
+    }
+    drops.add(specificItem(owner, db, rule, id));
   }
 
   static int drawCount(MonsterLootDao owner, double amount) {
