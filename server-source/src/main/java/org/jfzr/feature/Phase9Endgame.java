@@ -172,6 +172,7 @@ public final class Phase9Endgame {
       }
 
       Phase9Expansion.install(statement);
+      Phase9Offline.ensureOfflineSchema(connection);
       tx.commit();
     }
   }

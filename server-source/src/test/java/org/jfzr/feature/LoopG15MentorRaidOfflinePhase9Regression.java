@@ -23,17 +23,21 @@ import java.util.Map;
 import java.util.Properties;
 import java.util.UUID;
 import org.jfzr.balance.SoloBalance;
+import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.InventoryCapacityDao;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
+import org.jfzr.game.GameContext;
 import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.Phase9Wire;
+import org.jfzr.protocol.RoleListBuilder;
+import org.jfzr.protocol.WaveSpawner;
+import org.jfzr.social.community.FriendLedger;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
-import org.jfzr.protocol.RoleListBuilder;
-import org.jfzr.social.community.FriendLedger;
 
 public final class LoopG15MentorRaidOfflinePhase9Regression {
   private static int assertions;
@@ -146,6 +150,12 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
   private static void seedCharacters(Database db) throws Exception {
     db.applySchema();
     Phase9Endgame.install(db);
+    check(
+        scalar(
+                db,
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='p9_offline_settlement'")
+            == 1L,
+        "Phase9Endgame.install creates p9_offline_settlement table");
     exec(
         db,
         "INSERT INTO account(id,login,password_hash) VALUES "
@@ -743,6 +753,8 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
     PacketWriter pw = new PacketWriter();
     Phase9MarketPayloads.write(pw, new Phase9Wire.Request(listShape, List.of()), 1, null, -5L);
     check(pw.size() > 0, "null market view and negative timestamp serialize safely");
+
+    testOnlineSessionOfflineSettlementAndLegacyGoods(dir, db);
   }
 
   private static void testOfflineZeroTimestampAndWatermarks(Path dir, Database db) throws Exception {
@@ -902,6 +914,290 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
         scalar(db, "SELECT gold FROM game_character WHERE id=5") == 2147483647L
             && scalar(db, "SELECT COUNT(*) FROM p9_offline_settlement WHERE owner=5") == 0L,
         "gold cap overflow rolls back settlement watermark write");
+  }
+
+  private static ServerConfig testRouterConfig(Path dbPath, Path resourceRoot, SoloBalance solo) {
+    return new ServerConfig(
+        "127.0.0.1",
+        39138,
+        39136,
+        39135,
+        dbPath.toString(),
+        resourceRoot.toString(),
+        ServerConfig.FrameMode.FRAMED,
+        4096,
+        "test",
+        "COMFORTABLE",
+        "127.0.0.1",
+        "WARN",
+        false,
+        65389,
+        false,
+        false,
+        "13",
+        false,
+        1,
+        1,
+        1,
+        60,
+        false,
+        "",
+        solo);
+  }
+
+  private static void seedRedeemCatalog(Database db) throws Exception {
+    exec(
+        db,
+        "CREATE TABLE IF NOT EXISTS ItemInfo("
+            + "row_id INTEGER PRIMARY KEY, Id TEXT, SellPrice INTEGER, PriceCategory TEXT, "
+            + "Grade TEXT, ItemLevel INTEGER, CanSellTotheShop TEXT, MaxStackCount INTEGER, "
+            + "InventoryTab TEXT DEFAULT 'MATERIAL', MaxPossessionLimit INTEGER DEFAULT 0, "
+            + "EquipInfo_MaxDurability REAL DEFAULT 100.0)");
+    exec(
+        db,
+        "CREATE TABLE IF NOT EXISTS InventoryExtendLevelInfo("
+            + "ExpandLevel INTEGER, SlotSize INTEGER, CashInventoryNumber INTEGER, src_file TEXT)");
+    exec(
+        db,
+        "INSERT INTO InventoryExtendLevelInfo VALUES(1,24,0,'GeneralInfo_CN.xml')");
+    exec(
+        db,
+        "CREATE TABLE IF NOT EXISTS character_inventory_expansion("
+            + "character_id INTEGER PRIMARY KEY, paid_expand_level INTEGER NOT NULL DEFAULT 0, "
+            + "updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)");
+    exec(
+        db,
+        "CREATE TABLE IF NOT EXISTS character_inventory("
+            + "id INTEGER PRIMARY KEY, character_id INTEGER, item_row_id INTEGER, item_id TEXT, "
+            + "tab INTEGER NOT NULL DEFAULT 0, slot_key INTEGER, slot_index INTEGER, "
+            + "item_serial INTEGER, item_serial_hi INTEGER DEFAULT 0, stack_count INTEGER, "
+            + "grade TEXT, durability REAL, enhance_level INTEGER DEFAULT 0, "
+            + "equipped INTEGER NOT NULL DEFAULT 0, option_choice TEXT, expire_time TEXT, "
+            + "created_at INTEGER DEFAULT 0)");
+    exec(
+        db,
+        "CREATE TABLE IF NOT EXISTS inventory_tab_map("
+            + "tab_value INTEGER PRIMARY KEY, scope TEXT NOT NULL, code TEXT NOT NULL, "
+            + "name_cn TEXT NOT NULL, evidence TEXT)");
+    exec(
+        db,
+        "INSERT OR IGNORE INTO inventory_tab_map VALUES "
+            + "(0,'ROLE','EQUIP','装备',''),(3,'ROLE','MATERIAL','材料','')");
+    exec(
+        db,
+        "CREATE TABLE IF NOT EXISTS locale_text (key TEXT PRIMARY KEY, zh TEXT)");
+    exec(db, "INSERT OR IGNORE INTO locale_text(key, zh) VALUES ('test_key', 'test_zh')");
+    exec(
+        db,
+        "INSERT OR IGNORE INTO ItemInfo(row_id,Id,SellPrice,PriceCategory,Grade,ItemLevel,"
+            + "CanSellTotheShop,MaxStackCount,InventoryTab,MaxPossessionLimit,EquipInfo_MaxDurability) "
+            + "VALUES (9001,'Material_LegacyGem',10,'GOLD','NORMAL',1,'YES',10,'MATERIAL',0,100.0),"
+            + "(9002,'Equip_SingleSlot',10,'GOLD','NORMAL',1,'YES',1,'EQUIP',0,100.0)");
+  }
+
+  private static Path resolveResourceRoot() {
+    for (Path candidate :
+        List.of(
+            Path.of("resource-minimal").toAbsolutePath().normalize(),
+            Path.of("../resource-minimal").toAbsolutePath().normalize())) {
+      if (Files.isDirectory(candidate)) {
+        return candidate;
+      }
+    }
+    return Path.of("resource-minimal").toAbsolutePath().normalize();
+  }
+
+  private static GameContext openTestGameContext(ServerConfig config, Database db, Path resourceRoot)
+      throws Exception {
+    var ctor =
+        GameContext.class.getDeclaredConstructor(
+            ServerConfig.class, Database.class, WaveSpawner.View.class);
+    ctor.setAccessible(true);
+    return ctor.newInstance(config, db, WaveSpawner.prepareResourceRoot(resourceRoot.toString()));
+  }
+
+  private static void testOnlineSessionOfflineSettlementAndLegacyGoods(Path dir, Database db)
+      throws Exception {
+    seedRedeemCatalog(db);
+    MutableClock clock = new MutableClock();
+    long t0 = clock.epochSec;
+    Path resourceRoot = resolveResourceRoot();
+    ServerConfig config = testRouterConfig(dir.resolve("g15.db"), resourceRoot, db.solo());
+    try (GameContext ctx = openTestGameContext(config, db, resourceRoot)) {
+      // 1. First-time character (char 6) initializes watermark without phantom gold
+      long char6Gold0 = scalar(db, "SELECT gold FROM game_character WHERE id=6");
+      EmbeddedChannel ch1 = new EmbeddedChannel();
+      try {
+        Session s1 = new Session("g15-p9-s1", ch1, Stage.GAME);
+        s1.accountId(6L);
+        s1.account("pupil5");
+        s1.characterId(6);
+        s1.playerSerial(601);
+        check(
+            Phase9GameplayRouter.handle(ctx, s1, wirePacket(0x402B), null, clock),
+            "first session handle accepted");
+        check(
+            scalar(db, "SELECT gold FROM game_character WHERE id=6") == char6Gold0,
+            "first-time character receives 0 phantom offline gold");
+        check(
+            scalar(db, "SELECT last_settle_at FROM p9_offline_settlement WHERE owner=6") == t0
+                && scalar(db, "SELECT high_water_at FROM p9_offline_settlement WHERE owner=6")
+                    == t0,
+            "first-time character initializes last_settle_at and high_water_at");
+        var initSummary = Phase9GameplayRouter.sessionActiveSummary(s1, 6);
+        check(
+            initSummary != null
+                && initSummary.initializedWatermark()
+                && initSummary.settlement().goldGranted() == 0L,
+            "first-time session summary records initialization");
+      } finally {
+        ch1.finishAndReleaseAll();
+      }
+
+      // 2. Offline 30 min -> new session settles 300 gold, redeems legacy p9_goods, counts ready state
+      exec(db, "INSERT INTO p9_goods(owner,item,n) VALUES(6,'Material_LegacyGem',5)");
+      exec(db, "INSERT INTO p9_goods(owner,item,n) VALUES(6,'P9_Essence',4)");
+      exec(
+          db,
+          "INSERT INTO p9_explore(owner,slot,tier,ready) VALUES(6,0,1,"
+              + (t0 + 1000L)
+              + "),(6,1,1,"
+              + (t0 + 3600L)
+              + ")");
+      exec(
+          db,
+          "INSERT INTO p9_garden(owner,slot,kind,ready) VALUES(6,0,'Herb',"
+              + (t0 + 1200L)
+              + "),(6,1,'Herb',"
+              + (t0 + 3600L)
+              + ")");
+      clock.epochSec = t0 + 1800L;
+      EmbeddedChannel ch2 = new EmbeddedChannel();
+      try {
+        Session s2 = new Session("g15-p9-s2", ch2, Stage.GAME);
+        s2.accountId(6L);
+        s2.account("pupil5");
+        s2.characterId(6);
+        s2.playerSerial(602);
+        check(
+            Phase9GameplayRouter.handle(ctx, s2, wirePacket(0x402B), null, clock),
+            "relog session handle accepted");
+        check(
+            scalar(db, "SELECT gold FROM game_character WHERE id=6") == char6Gold0 + 300L,
+            "30-minute offline auto-settles 300 gold");
+        check(
+            scalar(db, "SELECT last_settle_at FROM p9_offline_settlement WHERE owner=6")
+                == t0 + 1800L,
+            "last_settle_at updated to t0 + 1800");
+        check(
+            scalar(
+                    db,
+                    "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory "
+                        + "WHERE character_id=6 AND item_id='Material_LegacyGem'")
+                == 5L,
+            "legacy p9_goods item auto-redeemed into character_inventory");
+        check(
+            scalar(db, "SELECT n FROM p9_goods WHERE owner=6 AND item='Material_LegacyGem'") == 0L
+                && scalar(db, "SELECT n FROM p9_goods WHERE owner=6 AND item='P9_Essence'") == 4L,
+            "redeemed item decremented to 0 while P9_Essence preserved");
+        var relogSummary = Phase9GameplayRouter.sessionActiveSummary(s2, 6);
+        check(
+            relogSummary != null
+                && !relogSummary.initializedWatermark()
+                && relogSummary.settlement().goldGranted() == 300L
+                && relogSummary.redeemedGoodsCount() == 5
+                && relogSummary.readyExpeditionCount() == 1
+                && relogSummary.matureGardenCount() == 1,
+            "session summary reports gold, redeemed goods, ready expeditions, and mature gardens");
+
+        // 3. Same-session subsequent request is deduplicated (even if clock advances 10 minutes)
+        clock.epochSec = t0 + 2400L;
+        check(
+            Phase9GameplayRouter.handle(ctx, s2, wirePacket(0x402B), null, clock),
+            "same-session second request accepted");
+        check(
+            scalar(db, "SELECT gold FROM game_character WHERE id=6") == char6Gold0 + 300L,
+            "same-session subsequent request is idempotent and grants no duplicate gold");
+      } finally {
+        ch2.finishAndReleaseAll();
+      }
+
+      // 4. Full bag preserves legacy p9_goods without blocking offline gold settlement (char 7)
+      long char7Gold0 = scalar(db, "SELECT gold FROM game_character WHERE id=7");
+      clock.epochSec = t0;
+      try (Connection conn = db.open()) {
+        var init7 = Phase9Offline.touchAndSettleOnSessionActive(conn, 7L, t0);
+        check(init7.initializedWatermark(), "char 7 watermark initialized via connection entry");
+        int cap = InventoryCapacityDao.capacity(conn, 7L, 0);
+        for (int slot = 0; slot < cap; slot++) {
+          exec(
+              db,
+              "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,"
+                  + "item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab) "
+                  + "VALUES(7,"
+                  + slot
+                  + ","
+                  + slot
+                  + ","
+                  + (7000 + slot)
+                  + ",0,'Equip_SingleSlot',9002,'NORMAL',100.0,1,0,0)");
+        }
+      }
+      exec(db, "INSERT INTO p9_goods(owner,item,n) VALUES(7,'Equip_SingleSlot',2)");
+      clock.epochSec = t0 + 1800L;
+      EmbeddedChannel ch3 = new EmbeddedChannel();
+      try {
+        Session s3 = new Session("g15-p9-s3", ch3, Stage.GAME);
+        s3.accountId(7L);
+        s3.account("pupil6");
+        s3.characterId(7);
+        s3.playerSerial(701);
+        check(
+            Phase9GameplayRouter.handle(ctx, s3, wirePacket(0x402B), null, clock),
+            "full-bag session handle accepted");
+        check(
+            scalar(db, "SELECT gold FROM game_character WHERE id=7") == char7Gold0 + 300L,
+            "full bag does not block 300 offline gold settlement");
+        check(
+            scalar(db, "SELECT n FROM p9_goods WHERE owner=7 AND item='Equip_SingleSlot'") == 2L,
+            "full bag preserves legacy p9_goods without data loss");
+        var fullBagSummary = Phase9GameplayRouter.sessionActiveSummary(s3, 7);
+        check(
+            fullBagSummary != null
+                && fullBagSummary.settlement().goldGranted() == 300L
+                && fullBagSummary.redeemedGoodsCount() == 0,
+            "full-bag summary reports 300 gold and 0 redeemed items");
+      } finally {
+        ch3.finishAndReleaseAll();
+      }
+
+      // 5. MAX_GOLD rollback on touchAndSettleOnSessionActive + CLI offline dispatch compatibility
+      exec(db, "UPDATE game_character SET gold=2147483647 WHERE id=7");
+      clock.epochSec = t0 + 2400L;
+      Phase9Endgame char7Game = new Phase9Endgame(db, 7, dir.toString(), clock);
+      expectReject(
+          () -> {
+            try {
+              Phase9Offline.touchAndSettleOnSessionActive(char7Game);
+            } catch (IllegalArgumentException e) {
+              throw e;
+            } catch (Exception e) {
+              throw new RuntimeException(e);
+            }
+          },
+          "MAX_GOLD overflow rolls back touchAndSettleOnSessionActive");
+      check(
+          scalar(db, "SELECT last_settle_at FROM p9_offline_settlement WHERE owner=7")
+              == t0 + 1800L,
+          "MAX_GOLD rollback preserves previous last_settle_at");
+
+      exec(db, "UPDATE game_character SET gold=5000 WHERE id=7");
+      Phase9Offline.dispatch(
+          char7Game, new String[] {"7", "offline", Long.toString(t0 + 1800L)});
+      check(
+          scalar(db, "SELECT gold FROM game_character WHERE id=7") == 5100L,
+          "CLI offline subcommand remains compatible and grants 100 gold for 10 minutes");
+    }
   }
 
   private static Session socialSession(int characterId, long accountId, String login) {

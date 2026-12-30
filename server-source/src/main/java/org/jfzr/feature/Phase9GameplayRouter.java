@@ -6,7 +6,9 @@
 package org.jfzr.feature;
 
 import java.time.Clock;
+import java.util.Map;
 import java.util.Set;
+import java.util.WeakHashMap;
 import java.util.stream.Collectors;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.game.GameContext;
@@ -26,8 +28,22 @@ public final class Phase9GameplayRouter {
   private static final boolean SAMPLE = Boolean.getBoolean("jfzr.p9.dispatchTiming");
   private static final org.slf4j.Logger LOG =
       org.slf4j.LoggerFactory.getLogger(Phase9GameplayRouter.class);
+  private static final Map<Session, SessionOfflineState> SESSION_SETTLEMENT = new WeakHashMap<>();
+
+  private record SessionOfflineState(long owner, Phase9Offline.SessionActiveSummary summary) {}
 
   private Phase9GameplayRouter() {}
+
+  public static Phase9Offline.SessionActiveSummary sessionActiveSummary(
+      Session clientSession, long owner) {
+    if (clientSession == null || owner <= 0) {
+      return null;
+    }
+    synchronized (SESSION_SETTLEMENT) {
+      SessionOfflineState state = SESSION_SETTLEMENT.get(clientSession);
+      return state != null && state.owner() == owner ? state.summary() : null;
+    }
+  }
 
   public static boolean isEnabled() {
     String raw = System.getProperty("jfzr.p9.endgame");
@@ -41,7 +57,7 @@ public final class Phase9GameplayRouter {
   }
 
   public static boolean handle(GameContext ctx, Session clientSession, Packet inputPacket) {
-    return handle(ctx, clientSession, inputPacket, null);
+    return handle(ctx, clientSession, inputPacket, null, Clock.systemUTC());
   }
 
   public static boolean handle(
@@ -49,6 +65,15 @@ public final class Phase9GameplayRouter {
       Session clientSession,
       Packet inputPacket,
       org.jfzr.admin.SqliteWriteBatchEngine lane) {
+    return handle(ctx, clientSession, inputPacket, lane, Clock.systemUTC());
+  }
+
+  static boolean handle(
+      GameContext ctx,
+      Session clientSession,
+      Packet inputPacket,
+      org.jfzr.admin.SqliteWriteBatchEngine lane,
+      Clock clock) {
     if (ctx == null
         || clientSession == null
         || inputPacket == null
@@ -68,9 +93,10 @@ public final class Phase9GameplayRouter {
               ctx.database(),
               clientSession.characterId(),
               ctx.config().resourceRoot(),
-              Clock.systemUTC(),
+              clock == null ? Clock.systemUTC() : clock,
               lane,
               PlantViewSession.forSession(clientSession, clientSession.characterId()));
+      settleSessionIfNeeded(clientSession, game);
       var world =
           clientSession.stageRoom() == null ? null : clientSession.stageRoom().combat().physics();
       long started = System.nanoTime();
@@ -97,6 +123,26 @@ public final class Phase9GameplayRouter {
       LOG.error("P9 transaction failed for opcode 0x{}", Integer.toHexString(inputPacket.opcode()), internal);
     }
     return true;
+  }
+
+  private static void settleSessionIfNeeded(Session clientSession, Phase9Endgame game) {
+    synchronized (SESSION_SETTLEMENT) {
+      SessionOfflineState existing = SESSION_SETTLEMENT.get(clientSession);
+      if (existing != null && existing.owner() == game.who) {
+        return;
+      }
+    }
+    try {
+      Phase9Offline.SessionActiveSummary summary =
+          Phase9Offline.touchAndSettleOnSessionActive(game);
+      synchronized (SESSION_SETTLEMENT) {
+        SESSION_SETTLEMENT.put(clientSession, new SessionOfflineState(game.who, summary));
+      }
+    } catch (IllegalArgumentException | ArithmeticException rejected) {
+      LOG.debug("Skipped P9 session offline settlement for owner={}: {}", game.who, rejected.getMessage());
+    } catch (Exception internal) {
+      LOG.error("P9 session offline settlement failed for owner={}", game.who, internal);
+    }
   }
 
   private static boolean isSuccessReply(Packet reply) {
