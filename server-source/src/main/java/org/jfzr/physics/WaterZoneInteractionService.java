@@ -27,6 +27,7 @@ public final class WaterZoneInteractionService {
   private static final double MIN_VELOCITY_DT_SECONDS = 0.016;
   private static final double MAX_OBSERVED_SPEED = 64.0;
   private static final long MIN_PATCH_RESIDENCY_NANOS = 250_000_000L;
+  private static final long AREA_CONTACT_COOLDOWN_NANOS = 175_000_000L;
 
   public record Zone(String map, List<Vec> vertices, double y, double limit, double drag) {
     public Zone {
@@ -177,6 +178,7 @@ public final class WaterZoneInteractionService {
   private final Grid grid;
   private final Map<Integer, Sample> observations = new HashMap<>();
   private final Map<Integer, Long> lastFluidContactNanos = new HashMap<>();
+  private final Map<Integer, Long> lastAreaContactNanos = new HashMap<>();
   private final Consumer<Event> publish;
   private final boolean drag;
   private final LiveWaterPatches waves;
@@ -218,11 +220,18 @@ public final class WaterZoneInteractionService {
     if (elapsed < 0L || elapsed > 500_000_000L) {
       return Optional.empty();
     }
+    Long lastArea = lastAreaContactNanos.get(actor);
+    if (lastArea != null && now - lastArea < AREA_CONTACT_COOLDOWN_NANOS) {
+      return Optional.empty();
+    }
     waves.advance(now);
     var result =
         waves.contact(
             current.zone, current.point, impulseVelocity, WaterInteraction.Action.AREA_SKILL, now);
-    result.ifPresent(contact -> remember(actor, contact));
+    if (result.isPresent()) {
+      lastAreaContactNanos.put(actor, now);
+      remember(actor, result.get());
+    }
     return result;
   }
 
@@ -364,12 +373,14 @@ public final class WaterZoneInteractionService {
   public void forget(int actor) {
     observations.remove(actor);
     lastFluidContactNanos.remove(actor);
+    lastAreaContactNanos.remove(actor);
     contacts.removeIf(contact -> contact.actor() == actor);
   }
 
   public void clear() {
     observations.clear();
     lastFluidContactNanos.clear();
+    lastAreaContactNanos.clear();
     contacts.clear();
     if (waves != null) {
       waves.clear();
