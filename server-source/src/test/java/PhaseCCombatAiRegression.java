@@ -64,6 +64,7 @@ public final class PhaseCCombatAiRegression {
     verifyUnavailableObserver();
     verifyBoundaryAndOutboxRecovery();
     verifyAttackHitWindowSignals();
+    verifyRetiredRoomSnapshotAndClockAlignment();
     verifyDamagedPursuitAndHomeLeash();
     if (args.length == 1 && "--ordinary-ai".equals(args[0])) {
       System.out.println("PASS ordinary tiered AI, lifecycle and event order: " + assertions);
@@ -463,6 +464,91 @@ public final class PhaseCCombatAiRegression {
     }
     check(MonsterAiScheduler.latestAttackWindowSnapshot(playerSerial).hitWindowCount() == 0L,
         "stop/close clears attack windows and detaches scheduler");
+  }
+
+  private static void verifyRetiredRoomSnapshotAndClockAlignment() throws Exception {
+    int playerSerial = 778;
+    var target = new MonsterAiScheduler.TargetSnapshot(playerSerial, 100.0, 0.0, true);
+    var beforeWorkers = aiWorkers();
+    try (var s1 = new MonsterAiScheduler(20L, 1, () -> target, null, null);
+        var s2 = new MonsterAiScheduler(() -> target, null, null);
+        var s3 = new MonsterAiScheduler(() -> target, null, null)) {
+      s1.register(new MonsterAiBrain(952, MonsterAiBrain.Tier.NORMAL, 0, 0, 500, 0));
+      long s1Now = advanceAttackWindows(s1, playerSerial, 4L, 0L);
+      check(s1.attackWindowSnapshot(playerSerial).hitWindowCount() == 4L,
+          "s1 accumulated 4 attack windows");
+
+      s1.start();
+      var armed = aiWorkers();
+      armed.removeAll(beforeWorkers);
+      s1.applyDamage(952, 5000.0, s1Now + 100L);
+      for (Thread thread : Thread.getAllStackTraces().keySet()) {
+        if (armed.contains(thread.threadId())) {
+          thread.join(3000L);
+        }
+      }
+      check(s1.attackWindowSnapshot(playerSerial).hitWindowCount() == 4L,
+          "retired s1 retains instance attackWindowSnapshot for same-frame reads");
+
+      s2.register(new MonsterAiBrain(953, MonsterAiBrain.Tier.NORMAL, 0, 0, 500, 0));
+      long s2Now = advanceAttackWindows(s2, playerSerial, 1L, 0L);
+      var latestAfterS2 = MonsterAiScheduler.latestAttackWindowSnapshot(playerSerial);
+      check(latestAfterS2.equals(s2.attackWindowSnapshot(playerSerial))
+          && latestAfterS2.hitWindowCount() == 1L,
+          "retired s1 must not shadow live s2 snapshot (got=" + latestAfterS2.hitWindowCount() + ")");
+
+      // Non-started room cleared of all living mobs must also not shadow a newer live room
+      s2Now = advanceAttackWindows(s2, playerSerial, 2L, s2Now);
+      s2.applyDamage(953, 5000.0, s2Now + 100L);
+      s3.register(new MonsterAiBrain(954, MonsterAiBrain.Tier.NORMAL, 0, 0, 500, 0));
+      advanceAttackWindows(s3, playerSerial, 1L, 0L);
+      var latestAfterS3 = MonsterAiScheduler.latestAttackWindowSnapshot(playerSerial);
+      check(latestAfterS3.equals(s3.attackWindowSnapshot(playerSerial))
+          && latestAfterS3.hitWindowCount() == 1L,
+          "dead non-started s2 must not shadow live s3 snapshot");
+
+      // Re-registering a living mob in retired s1 re-attaches it without overriding newer s3 until s1 updates
+      s1.register(new MonsterAiBrain(955, MonsterAiBrain.Tier.NORMAL, 0, 0, 500, 0));
+      check(MonsterAiScheduler.latestAttackWindowSnapshot(playerSerial).hitWindowCount() == 1L,
+          "re-registered s1 with older sequence does not override newer active s3");
+      advanceAttackWindows(s1, playerSerial, 5L, s1Now + 200L);
+      check(MonsterAiScheduler.latestAttackWindowSnapshot(playerSerial).hitWindowCount() == 5L,
+          "re-registered s1 becomes latest again after producing a newer attack window");
+    }
+
+    // Verify tickOnce(future) followed by start() does not stall background scheduled ticks
+    var clockTarget = new AtomicReference<>(MonsterAiScheduler.TargetSnapshot.NONE);
+    var approached = new java.util.concurrent.CountDownLatch(1);
+    try (var futureRoom = new MonsterAiScheduler(
+        20L,
+        1,
+        clockTarget::get,
+        event -> {
+          if (event.serial() == 956 && event.toState() == MonsterAiBrain.State.APPROACH) {
+            approached.countDown();
+          }
+        },
+        null)) {
+      var mob = new MonsterAiBrain(956, MonsterAiBrain.Tier.NORMAL, 0, 0, 500, 0L);
+      futureRoom.register(mob);
+      futureRoom.tickOnce(50_000L);
+      clockTarget.set(target);
+      futureRoom.start();
+      check(approached.await(1500L, java.util.concurrent.TimeUnit.MILLISECONDS),
+          "start() after tickOnce(50_000L) must advance scheduled clock without stalling (state="
+              + mob.state() + ")");
+    }
+  }
+
+  private static long advanceAttackWindows(
+      MonsterAiScheduler room, int playerSerial, long targetCount, long startMs) {
+    long nowMs = startMs;
+    long limitMs = startMs + 60_000L;
+    while (room.attackWindowSnapshot(playerSerial).hitWindowCount() < targetCount && nowMs < limitMs) {
+      nowMs += 100L;
+      room.tickOnce(nowMs);
+    }
+    return nowMs;
   }
 
   private static void verifyDamagedPursuitAndHomeLeash() {
