@@ -379,6 +379,7 @@ public final class Phase9Auction {
         page = expiredAfter(readConn, nowSec, cursor);
       }
       if (page.isEmpty()) {
+        sweepExpiredCashExchangeSafely(db, nowSec);
         return new ExpiryReport(returned, won, fees);
       }
       for (Expiring candidate : page) {
@@ -388,6 +389,21 @@ public final class Phase9Auction {
         won += outcome.won();
         fees += outcome.fee();
       }
+    }
+  }
+
+  private static void sweepExpiredCashExchangeSafely(Database db, long nowSec) {
+    long nowMillis =
+        nowSec > 0L && nowSec <= Long.MAX_VALUE / 1_000L
+            ? nowSec * 1_000L
+            : System.currentTimeMillis();
+    try {
+      int expired = P12CashExchange.expireStaleOrdersIfDue(db, nowMillis);
+      if (expired > 0) {
+        log.info("Settled {} expired cash exchange orders during auction expiry tick", expired);
+      }
+    } catch (RuntimeException failure) {
+      log.warn("Cash exchange periodic expiry sweep failed: {}", failure.getMessage(), failure);
     }
   }
 
