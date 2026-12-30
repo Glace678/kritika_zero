@@ -68,10 +68,13 @@ final class QuestObjectiveStore {
 
   static boolean unresolved(List<QuestDao.Objective> goals) {
     for (var goal : goals) {
-      if (goal.summon() != null) {
+      if ("ID".equals(goal.type()) && (goal.approvedStages() == null || goal.approvedStages().isBlank())) {
         return true;
       }
-      if ("ID".equals(goal.type()) && (goal.approvedStages() == null || goal.approvedStages().isBlank())) {
+      if (goal.type() != null && !goal.type().isBlank()
+          && !"NONE".equalsIgnoreCase(goal.type())
+          && !"Id".equals(goal.type())
+          && !org.jfzr.world.quest.QuestCompletionSupport.isSupportedNpcType(goal.type())) {
         return true;
       }
     }
@@ -133,7 +136,7 @@ final class QuestObjectiveStore {
       boolean accepted = markAccepted(connection, character, quest);
       if (accepted) {
         clearObjectives(connection, character, quest);
-        insertObjectives(connection, character, quest, objectives, false);
+        insertObjectives(owner, connection, character, quest, objectives, false);
         addQuestNotice(connection, character, quest);
       }
       transaction.commit();
@@ -169,6 +172,13 @@ final class QuestObjectiveStore {
       update.setString(2, quest);
       update.executeUpdate();
     }
+    String counterSql =
+        "DELETE FROM character_quest_counter WHERE character_id=? AND quest_id=? AND kind='SUMMON'";
+    try (var update = connection.prepareStatement(counterSql)) {
+      update.setLong(1, character);
+      update.setString(2, quest);
+      update.executeUpdate();
+    }
   }
 
   private static void addQuestNotice(Connection connection, long character, String quest) throws SQLException {
@@ -186,7 +196,7 @@ final class QuestObjectiveStore {
     }
   }
 
-  private static void insertObjectives(Connection connection, long character, String quest,
+  private static void insertObjectives(QuestDao owner, Connection connection, long character, String quest,
       List<QuestDao.Objective> objectives, boolean completed) throws SQLException {
     if (objectives.isEmpty()) {
       return;
@@ -195,6 +205,10 @@ final class QuestObjectiveStore {
                   + "ON CONFLICT(character_id,quest_id,condition_type,condition_key) DO NOTHING";
     try (var insert = connection.prepareStatement(sql)) {
       for (var objective : objectives) {
+        if (objective.summon() != null) {
+          insertSummonCounter(connection, character, quest, objective.summon(), completed);
+          continue;
+        }
         insert.setLong(1, character);
         insert.setString(2, quest);
         insert.setString(3, "Id".equals(objective.type()) ? "ID" : objective.type());
@@ -204,6 +218,22 @@ final class QuestObjectiveStore {
         insert.setString(7, objective.approvedStages());
         insert.executeUpdate();
       }
+    }
+  }
+
+  private static void insertSummonCounter(
+      Connection connection, long character, String quest,
+      QuestSummonRequirement target, boolean completed) throws SQLException {
+    String sql = "INSERT INTO character_quest_counter VALUES(?,?,?,?,?,?)"
+        + " ON CONFLICT(character_id,quest_id,kind,target) DO NOTHING";
+    try (var insert = connection.prepareStatement(sql)) {
+      insert.setLong(1, character);
+      insert.setString(2, quest);
+      insert.setString(3, QuestStageObjectives.SUMMON);
+      insert.setString(4, target.approvedStage());
+      insert.setInt(5, target.count());
+      insert.setInt(6, completed ? 0 : target.count());
+      insert.executeUpdate();
     }
   }
 
@@ -220,7 +250,7 @@ final class QuestObjectiveStore {
       String state = QuestProgressStore.readState(connection, character, quest, null);
       boolean completed = "COMPLETABLE".equals(state);
       if ((completed || "ACCEPTED".equals(state)) && !unsafeAlias(connection, character, quest, objectives)) {
-        insertObjectives(connection, character, quest, objectives, completed);
+        insertObjectives(owner, connection, character, quest, objectives, completed);
       }
       transaction.commit();
     } catch (Exception failure) {
@@ -230,18 +260,19 @@ final class QuestObjectiveStore {
 
 
   static boolean recordKill(QuestDao owner, long character, String quest, String stage, String target) {
+    if (stage == null || stage.isBlank() || stage.indexOf('|') >= 0
+        || target == null || target.isBlank()) {
+      return false;
+    }
     try (var connection = owner.db.open(); var tx = new WriteTxn(connection)) {
       var rule = QuestRulesDao.find(connection, quest);
       if (rule != null && !QuestNpcScope.permits(connection, character, rule, stage, target)) {
         return false;
       }
       var alternative = QuestNpcScope.alternative(rule, stage, target);
-      int number = decrementKill(connection, character, quest, stage, target, alternative);
+      var backfill = QuestNpcScope.backfillForKill(rule, stage, target);
+      int number = decrementKill(connection, character, quest, stage, target, alternative, backfill);
       if (number > 0 && rule != null) {
-        // Publish completability only when the simultaneous objectives agree.
-        if (QuestSummonRequirement.unresolved(rule)) {
-          return false;
-        }
         QuestRuntimeDao.refresh(connection, character, rule);
       }
       tx.commit();
@@ -253,27 +284,107 @@ final class QuestObjectiveStore {
 
   private record NpcAttributes(String rank, String race, String group) {}
 
-  static int decrementKill(Connection connection, long owner, String quest, String stage,
-      String target, QuestNpcScope.Alternative alternative) throws SQLException {
+  static List<String> recordSummonKill(
+      QuestDao owner, long character, String stage, int wireDifficulty) {
+    if (character <= 0L || stage == null || stage.isBlank()) {
+      return List.of();
+    }
+    try (var connection = owner.db.open(); var tx = new WriteTxn(connection)) {
+      var changed = new ArrayList<String>();
+      var accepted = new ArrayList<String>();
+      QuestActionCoordinator.readAcceptedStageQuests(connection, character, accepted);
+      for (String quest : accepted) {
+        var rule = QuestRulesDao.find(connection, quest);
+        if (rule == null || !matchesSummonKill(connection, rule, stage, wireDifficulty)) {
+          continue;
+        }
+        QuestAvailabilityRegistrar.initialize(connection, character, rule);
+        if (decrementSummon(connection, character, quest, stage) > 0) {
+          QuestRuntimeDao.refresh(connection, character, rule);
+          changed.add(quest);
+        }
+      }
+      tx.commit();
+      return List.copyOf(changed);
+    } catch (Exception failure) {
+      throw new IllegalStateException("Record summon quest kill failed", failure);
+    }
+  }
+
+  private static boolean matchesSummonKill(
+      Connection connection, QuestRulesDao.Rule rule, String stage, int wireDifficulty)
+      throws Exception {
+    var summon = QuestSummonRequirement.find(rule);
+    if (summon.isEmpty() || !stage.equals(summon.get().approvedStage())) {
+      return false;
+    }
+    return wireDifficulty < 0 || QuestStageObjectives.difficulty(connection, rule, wireDifficulty);
+  }
+
+  private static int decrementSummon(
+      Connection connection, long owner, String quest, String stage) throws SQLException {
     String sql = """
-        UPDATE character_quest_objective SET remaining_count=remaining_count-1
+        UPDATE character_quest_counter SET remaining_count=remaining_count-1
+        WHERE character_id=? AND quest_id=? AND kind='SUMMON' AND target=? AND remaining_count>0
+          AND EXISTS(SELECT 1 FROM character_quest q
+              WHERE q.character_id=? AND q.quest_id=? AND q.state='ACCEPTED')
+        """;
+    try (var update = connection.prepareStatement(sql)) {
+      update.setLong(1, owner);
+      update.setString(2, quest);
+      update.setString(3, stage);
+      update.setLong(4, owner);
+      update.setString(5, quest);
+      return update.executeUpdate();
+    }
+  }
+
+  static int decrementKill(Connection connection, long owner, String quest, String stage,
+      String target, QuestNpcScope.Alternative alternative, QuestNpcScope.Backfill backfill)
+      throws SQLException {
+    String altKey = alternative.key();
+    String altStages = alternative.stages() == null ? "" : alternative.stages();
+    String backfillStages = backfill.stages();
+    String sql = """
+        UPDATE character_quest_objective
+        SET remaining_count=remaining_count-1,
+            approved_stages=CASE
+              WHEN TRIM(COALESCE(approved_stages,''))='' AND condition_key=? AND ?<>'' THEN ?
+              WHEN TRIM(COALESCE(approved_stages,''))='' AND condition_key=? AND ?<>'' THEN ?
+              ELSE approved_stages
+            END
         WHERE character_id=? AND quest_id=? AND condition_type='ID' AND remaining_count>0
-          AND ((condition_key=? AND (COALESCE(approved_stages,'')=''
-                    OR instr('|' || approved_stages || '|','|' || ? || '|')>0))
-               OR (condition_key=? AND required_count=1 AND approved_stages=?))
+          AND ((condition_key=? AND (
+                (TRIM(COALESCE(approved_stages,''))<>''
+                 AND instr('|' || approved_stages || '|','|' || ? || '|')>0)
+                OR (TRIM(COALESCE(approved_stages,''))='' AND ?<>''
+                    AND (?<=0 OR required_count=?))))
+               OR (condition_key=? AND required_count=1 AND (
+                approved_stages=?
+                OR (TRIM(COALESCE(approved_stages,''))='' AND ?<>''))))
           AND EXISTS(SELECT 1 FROM character_quest q
               WHERE q.character_id=? AND q.quest_id=? AND q.state='ACCEPTED')
         """;
     int updated;
     try (var update = connection.prepareStatement(sql)) {
-      update.setLong(1, owner);
-      update.setString(2, quest);
-      update.setString(3, target);
-      update.setString(4, stage);
-      update.setString(5, alternative.key());
-      update.setString(6, alternative.stages());
+      update.setString(1, target);
+      update.setString(2, backfillStages);
+      update.setString(3, backfillStages);
+      update.setString(4, altKey);
+      update.setString(5, altStages);
+      update.setString(6, altStages);
       update.setLong(7, owner);
       update.setString(8, quest);
+      update.setString(9, target);
+      update.setString(10, stage);
+      update.setString(11, backfillStages);
+      update.setInt(12, backfill.requiredCount());
+      update.setInt(13, backfill.requiredCount());
+      update.setString(14, altKey);
+      update.setString(15, altStages);
+      update.setString(16, altStages);
+      update.setLong(17, owner);
+      update.setString(18, quest);
       updated = update.executeUpdate();
     }
     return updated + decrementAttributeKills(connection, owner, quest, stage, target);

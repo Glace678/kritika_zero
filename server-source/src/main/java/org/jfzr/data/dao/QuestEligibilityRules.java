@@ -11,6 +11,7 @@ import java.time.DayOfWeek;
 import java.time.LocalDate;
 import java.util.List;
 import org.jfzr.feature.DailyGrants;
+import org.jfzr.world.quest.QuestNpcScope;
 
 final class QuestEligibilityRules {
   static QuestRuntimeDao.Role role(Connection inputConnection, long roleId)
@@ -37,6 +38,24 @@ final class QuestEligibilityRules {
     }
 
     return currentRole;
+  }
+
+  static QuestRuntimeDao.Role roleForTargetClass(
+      Connection db, QuestRuntimeDao.Role currentRole, String targetClassCode) throws Exception {
+    if (targetClassCode == null || targetClassCode.isBlank()) {
+      return currentRole;
+    }
+    String sql = "SELECT Id,EquipCategories FROM ClassInfo WHERE Id=? ORDER BY row_id LIMIT 1";
+    try (PreparedStatement query = db.prepareStatement(sql)) {
+      query.setString(1, targetClassCode.trim());
+      try (ResultSet rows = query.executeQuery()) {
+        if (!rows.next()) {
+          throw new IllegalArgumentException("Unknown promotion target class: " + targetClassCode);
+        }
+        return new QuestRuntimeDao.Role(
+            currentRole.level(), rows.getString(1), rows.getString(2), currentRole.gold());
+      }
+    }
   }
 
   static boolean hasHistory(
@@ -86,13 +105,13 @@ final class QuestEligibilityRules {
     return eligibilityFailure(inputConnection, eligibleId, inputRule, enabled).isEmpty();
   }
 
-  static String eligibilityFailure(Connection db, long owner, QuestRulesDao.Rule rule,
-      boolean allowAboveMaximum) throws Exception {
-    return eligibilityFailure(db, owner, rule, allowAboveMaximum, DailyGrants.businessDay());
+  static boolean eligible(Connection inputConnection, long eligibleId, QuestRulesDao.Rule inputRule,
+      boolean enabled, String cycle) throws Exception {
+    return eligibilityFailure(inputConnection, eligibleId, inputRule, enabled, cycle).isEmpty();
   }
 
-  static String eligibilityFailure(Connection db, long owner, QuestRulesDao.Rule rule,
-      boolean allowAboveMaximum, LocalDate day) throws Exception {
+  static String roleConditionFailure(Connection db, long owner, QuestRulesDao.Rule rule,
+      boolean allowAboveMaximum) throws Exception {
     if (rule == null) {
       return "UNKNOWN_QUEST";
     }
@@ -112,11 +131,49 @@ final class QuestEligibilityRules {
         return "ACCEPT_LEVEL_REQUIRED|" + actor.level() + "|" + range;
       }
     }
-    String cycle = cycle(db, owner, rule, day);
+    return "";
+  }
+
+  static String eligibilityFailure(Connection db, long owner, QuestRulesDao.Rule rule,
+      boolean allowAboveMaximum) throws Exception {
+    return eligibilityFailure(db, owner, rule, allowAboveMaximum, DailyGrants.businessDay());
+  }
+
+  static String eligibilityFailure(Connection db, long owner, QuestRulesDao.Rule rule,
+      boolean allowAboveMaximum, LocalDate day) throws Exception {
+    if (rule == null) {
+      return "UNKNOWN_QUEST";
+    }
+    return eligibilityFailure(
+        db, owner, rule, allowAboveMaximum, cycle(db, owner, rule, day), day);
+  }
+
+  static String eligibilityFailure(Connection db, long owner, QuestRulesDao.Rule rule,
+      boolean allowAboveMaximum, String cycle) throws Exception {
+    return eligibilityFailure(db, owner, rule, allowAboveMaximum, cycle, DailyGrants.businessDay());
+  }
+
+  private static String eligibilityFailure(Connection db, long owner, QuestRulesDao.Rule rule,
+      boolean allowAboveMaximum, String cycle, LocalDate day) throws Exception {
+    if (rule == null) {
+      return "UNKNOWN_QUEST";
+    }
+    String npcProblem = QuestNpcScope.problem(db, owner, rule);
+    if (!npcProblem.isEmpty()) {
+      return "ACCEPT_CONDITION_UNSUPPORTED|" + npcProblem;
+    }
+    if (QuestCollectionProgress.hasUnsupportedHitCondition(rule.complete())) {
+      return "ACCEPT_CONDITION_UNSUPPORTED|GotHitBySpecificNpcs";
+    }
+    String roleFailure = roleConditionFailure(db, owner, rule, allowAboveMaximum);
+    if (!roleFailure.isEmpty()) {
+      return roleFailure;
+    }
     String cycleFailure = cycleHistoryFailure(db, owner, rule, cycle, day);
     if (!cycleFailure.isEmpty()) {
       return cycleFailure;
     }
+    var accept = rule.accept();
     String preceding = questHistoryFailure(db, owner, accept);
     return preceding.isEmpty() ? questRequirementsFailure(db, owner, accept) : preceding;
   }

@@ -23,8 +23,8 @@ final class QuestCollectionProgress {
       + " WHERE character_id=? AND quest_id=? AND remaining_count>0)";
 
   static boolean ready(Connection db, long role, QuestRulesDao.Rule rule) throws Exception {
-    if (QuestSummonRequirement.unresolved(rule)
-        || !QuestNpcScope.problem(db, role, rule).isEmpty()
+    if (!QuestNpcScope.problem(db, role, rule).isEmpty()
+        || hasUnsupportedHitCondition(rule.complete())
         || !QuestCompletionSupport.unsupportedField(rule).isEmpty()) {
       return false;
     }
@@ -38,6 +38,11 @@ final class QuestCollectionProgress {
         || QuestEligibilityRules.number(db, PENDING_COUNTER, role, rule.id()) != 0) {
       return false;
     }
+    var summon = QuestSummonRequirement.find(rule);
+    if (summon.isPresent()
+        && !QuestStageObjectives.summonCounterCompleted(db, role, rule.id(), summon.get())) {
+      return false;
+    }
     return ownsCollectedItems(db, role, complete)
         && completionFieldsSupported(db, role, rule, complete)
         && stageConditionsReady(db, role, rule);
@@ -46,6 +51,24 @@ final class QuestCollectionProgress {
   static boolean matchesCompleteClasses(QuestRulesDao.Rule rule, String classCode) {
     var classes = rule.complete().child("Classes").strings();
     return classes.isEmpty() || (classCode != null && classes.contains(classCode));
+  }
+
+  static boolean hasUnsupportedHitCondition(QuestRulesDao.Value complete) {
+    for (var stage : complete.child("StageConditions").children()) {
+      if (hasUnsupportedStageHit(stage.child("value"))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static boolean hasUnsupportedStageHit(QuestRulesDao.Value stageValue) {
+    for (var condition : stageValue.child("GotHitBySpecificNpcs").children()) {
+      if (!condition.value("Type").equalsIgnoreCase("NONE") || !condition.value("Key").isBlank()) {
+        return true;
+      }
+    }
+    return false;
   }
 
   static boolean allowsExpirableItems(QuestRulesDao.Rule rule) {

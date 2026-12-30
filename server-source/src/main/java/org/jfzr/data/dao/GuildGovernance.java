@@ -78,9 +78,14 @@ final class GuildGovernance {
             }
             GuildMembership.clearPending(connection, leaveId);
             return new GuildDao.Change(0, currentGuild, leaveId, true);
-          } else if (currentGuild.master() == leaveId) {
-            return new GuildDao.Change(3, currentGuild, leaveId, false);
           } else {
+            currentGuild = prepareOrdinary(connection, currentGuild);
+            if (currentGuild == null) {
+              return new GuildDao.Change(2, null, leaveId, false);
+            }
+            if (currentGuild.master() == leaveId) {
+              return new GuildDao.Change(3, currentGuild, leaveId, false);
+            }
             GuildMembership.remove(connection, leaveId);
             GuildMembership.clearPending(connection, leaveId);
             GuildInvitations.revokeByInviter(connection, currentGuild.oid(), leaveId);
@@ -95,21 +100,57 @@ final class GuildGovernance {
       if (guild == null || !guild.id().equals(guildKey)) {
         return new GuildDao.Change(1, guild, role, false);
       }
-      if (guild.novice() || guild.master() != role) {
+      if (guild.novice()) {
         return new GuildDao.Change(2, guild, role, false);
       }
-      for (String table : List.of("guild_member", "guild_application", "guild_invitation")) {
-        deleteGuildRows(connection, table, "guild_id", guild.oid());
+      guild = prepareOrdinary(connection, guild);
+      if (guild == null) {
+        return new GuildDao.Change(1, null, role, false);
       }
-      for (String optionalTable : List.of("guild_skill_state", "guild_rename_cooldown")) {
-        if (GuildDao.hasTable(connection, optionalTable)) {
-          deleteGuildRows(connection, optionalTable, "guild_id", guild.oid());
-        }
+      if (guild.master() != role) {
+        return new GuildDao.Change(2, guild, role, false);
       }
-      deleteGuildRows(connection, "game_guild", "id", guild.oid());
-      requireDissolved(connection, guild.oid());
+      dissolveGuild(connection, guild.oid());
       return new GuildDao.Change(0, guild, role, true);
     });
+  }
+
+  private static GuildDao.Guild prepareOrdinary(Connection connection, GuildDao.Guild guild)
+      throws Exception {
+    GuildMembership.pruneOrphanRows(connection, guild.oid());
+    return healMasterIfMissing(connection, guild);
+  }
+
+  static GuildDao.Guild healMasterIfMissing(Connection connection, GuildDao.Guild guild)
+      throws Exception {
+    if (guild == null || guild.novice()
+        || GuildDao.hasValidMaster(connection, guild.oid(), guild.master())) {
+      return guild;
+    }
+    GuildMembership.pruneOrphanRows(connection, guild.oid());
+    long successor = GuildDao.findSuccessor(connection, guild.oid());
+    if (successor > 0L) {
+      GuildDao.promoteSuccessor(connection, guild.oid(), successor, guild.master());
+      return GuildDirectory.find(connection, guild.oid(), "");
+    }
+    if (GuildDao.hasAnyMember(connection, guild.oid())) {
+      return guild;
+    }
+    dissolveGuild(connection, guild.oid());
+    return null;
+  }
+
+  private static void dissolveGuild(Connection connection, long guildId) throws SQLException {
+    for (String table : List.of("guild_member", "guild_application", "guild_invitation")) {
+      deleteGuildRows(connection, table, "guild_id", guildId);
+    }
+    for (String optionalTable : List.of("guild_skill_state", "guild_rename_cooldown")) {
+      if (GuildDao.hasTable(connection, optionalTable)) {
+        deleteGuildRows(connection, optionalTable, "guild_id", guildId);
+      }
+    }
+    deleteGuildRows(connection, "game_guild", "id", guildId);
+    requireDissolved(connection, guildId);
   }
 
   private static void deleteGuildRows(Connection connection, String table, String column, long id)
@@ -161,15 +202,22 @@ final class GuildGovernance {
             return new GuildDao.Change(1, currentGuild, 0L, false);
           }
 
+          if (!currentGuild.novice()) {
+            currentGuild = prepareOrdinary(connection, currentGuild);
+            if (currentGuild == null) {
+              return new GuildDao.Change(1, null, 0L, false);
+            }
+          }
+          String actorGrade = GuildMembership.grade(connection, kickId, currentGuild.oid());
           if (!currentGuild.novice()
-              && List.of("MASTER", "MANAGER")
-                  .contains(GuildMembership.grade(connection, kickId, currentGuild.oid()))) {
+              && hasAuthority(connection, currentGuild.oid(), actorGrade, "KICK", true)) {
             long identifier = 0L;
             String currentKey = "";
 
             try (PreparedStatement findGuildMember =
                 connection.prepareStatement(
-                    "SELECT m.character_id,m.grade FROM guild_member m JOIN game_character ch ON ch.id=m.character_id WHERE m.guild_id=? AND ch.name=?")) {
+                    "SELECT m.character_id,m.grade FROM guild_member m JOIN game_character ch ON ch.id=m.character_id WHERE m.guild_id=? AND ch.name=? AND "
+                        + GuildDao.alivePredicate(connection, "ch"))) {
               findGuildMember.setLong(1, currentGuild.oid());
               findGuildMember.setString(2, inputKickKey);
 
@@ -185,8 +233,7 @@ final class GuildGovernance {
               return new GuildDao.Change(2, currentGuild, 0L, false);
             } else if (identifier != kickId
                 && !currentKey.equals("MASTER")
-                && (!GuildMembership.grade(connection, kickId, currentGuild.oid()).equals("MANAGER")
-                    || !currentKey.equals("MANAGER"))) {
+                && ("MASTER".equals(actorGrade) || !currentKey.equals("MANAGER"))) {
               GuildMembership.remove(connection, identifier);
               GuildInvitations.revokeByInviter(connection, currentGuild.oid(), identifier);
               return new GuildDao.Change(0, currentGuild, identifier, true);
@@ -267,18 +314,27 @@ final class GuildGovernance {
               && !currentGuild.novice())) {
             return new GuildDao.Change(3, currentGuild, 0L, false);
           }
+          currentGuild = prepareOrdinary(connection, currentGuild);
+          if (currentGuild == null) {
+            return new GuildDao.Change(3, null, 0L, false);
+          }
 
           String currentGrade = GuildMembership.grade(connection, editId, currentGuild.oid());
           boolean enabled = currentGrade.equals("MASTER");
-          boolean currentEnabled = enabled || currentGrade.equals("MANAGER");
           if (inputKey.equals("notice")) {
+            boolean canNotice =
+                hasAuthority(connection, currentGuild.oid(), currentGrade, "NOTICE", true);
             return editGuildNotice(
-                connection, editId, currentGuild, currentEnabled, localEditKey, editKey2);
+                connection, editId, currentGuild, canNotice, localEditKey, editKey2);
           }
           if (inputKey.equals("promotion")) {
+            boolean canPromotion =
+                hasAuthority(connection, currentGuild.oid(), currentGrade, "PROMOTION", true);
             return editGuildPromotion(
-                connection, editId, currentGuild, currentEnabled, localEditKey);
+                connection, editId, currentGuild, canPromotion, localEditKey);
           }
+          boolean canMemo =
+              hasAuthority(connection, currentGuild.oid(), currentGrade, "MEMO", true);
           return editGuildMember(
               connection,
               editId,
@@ -288,7 +344,7 @@ final class GuildGovernance {
               editKey2,
               currentGuild,
               enabled,
-              currentEnabled);
+              canMemo);
         });
   }
 
@@ -301,6 +357,9 @@ final class GuildGovernance {
     return owner.transaction(
         connection -> {
           GuildDao.Guild currentGuild = GuildDirectory.current(connection, delegateId);
+          if (currentGuild != null && !currentGuild.novice() && currentGuild.id().equals(delegateKey)) {
+            currentGuild = prepareOrdinary(connection, currentGuild);
+          }
           if (currentGuild != null
               && !currentGuild.novice()
               && currentGuild.id().equals(delegateKey)
@@ -309,7 +368,8 @@ final class GuildGovernance {
 
             try (PreparedStatement findGuildMember =
                 connection.prepareStatement(
-                    "SELECT ch.id FROM guild_member m JOIN game_character ch ON ch.id=m.character_id WHERE m.guild_id=? AND ch.name=?")) {
+                    "SELECT ch.id FROM guild_member m JOIN game_character ch ON ch.id=m.character_id WHERE m.guild_id=? AND ch.name=? AND "
+                        + GuildDao.alivePredicate(connection, "ch"))) {
               findGuildMember.setLong(1, currentGuild.oid());
               findGuildMember.setString(2, localDelegateKey);
 
@@ -321,7 +381,9 @@ final class GuildGovernance {
             }
 
             try (PreparedStatement findGameCharacter =
-                connection.prepareStatement("SELECT name FROM game_character WHERE id=?")) {
+                connection.prepareStatement(
+                    "SELECT name FROM game_character WHERE id=? AND "
+                        + GuildDao.alivePredicate(connection, ""))) {
               findGameCharacter.setLong(1, delegateId);
 
               try (ResultSet currentRows = findGameCharacter.executeQuery()) {
@@ -436,7 +498,8 @@ final class GuildGovernance {
 
     try (PreparedStatement findGuildMember =
         connection.prepareStatement(
-            "SELECT ch.id,m.grade,m.memo FROM guild_member m JOIN game_character ch ON ch.id=m.character_id WHERE m.guild_id=? AND ch.name=?")) {
+            "SELECT ch.id,m.grade,m.memo FROM guild_member m JOIN game_character ch ON ch.id=m.character_id WHERE m.guild_id=? AND ch.name=? AND "
+                + GuildDao.alivePredicate(connection, "ch"))) {
       findGuildMember.setLong(1, currentGuild.oid());
       findGuildMember.setString(2, inputEditKey);
 
@@ -526,5 +589,53 @@ final class GuildGovernance {
       GuildInvitations.revokeByInviter(connection, currentGuild.oid(), identifier);
     }
     return new GuildDao.Change(0, currentGuild, identifier, true);
+  }
+
+  static boolean hasAuthority(
+      Connection connection,
+      long guildId,
+      String grade,
+      String authorityKey,
+      boolean defaultManagerAllowed)
+      throws SQLException {
+    if ("MASTER".equals(grade)) {
+      return true;
+    }
+    if (!hasAuthorityTable(connection)) {
+      return defaultManagerAllowed && "MANAGER".equals(grade);
+    }
+    String sql =
+        "SELECT granted_mask FROM guild_management_authority WHERE guild_id=? AND authority_key=?";
+    try (PreparedStatement query = connection.prepareStatement(sql)) {
+      query.setLong(1, guildId);
+      query.setString(2, authorityKey);
+      try (ResultSet rows = query.executeQuery()) {
+        if (!rows.next()) {
+          return defaultManagerAllowed && "MANAGER".equals(grade);
+        }
+        int mask = rows.getInt(1);
+        int bit = gradeBit(grade);
+        return bit != 0 && (mask & bit) != 0;
+      }
+    }
+  }
+
+  private static boolean hasAuthorityTable(Connection connection) throws SQLException {
+    String sql =
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='guild_management_authority'";
+    try (PreparedStatement query = connection.prepareStatement(sql);
+        ResultSet rows = query.executeQuery()) {
+      return rows.next();
+    }
+  }
+
+  private static int gradeBit(String grade) {
+    if ("MANAGER".equals(grade)) {
+      return 2;
+    }
+    if ("NORMAL".equals(grade)) {
+      return 4;
+    }
+    return 0;
   }
 }

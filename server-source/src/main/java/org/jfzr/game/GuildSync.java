@@ -4,11 +4,17 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】修改线字段后复跑 ZenithGuildStageRegression 和并行选角进图回归。
 package org.jfzr.game;
 
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import org.jfzr.data.Database;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.GuildDao;
 import org.jfzr.protocol.GuildCodec;
@@ -17,6 +23,7 @@ import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.QuestCodec;
 import org.jfzr.protocol.RoleBusinessFrames;
+import org.jfzr.pvp.GuildRankStore;
 import org.jfzr.session.Session;
 
 public final class GuildSync {
@@ -48,6 +55,14 @@ public final class GuildSync {
       GuildDao guildDao = new GuildDao(gameContext.database());
       CharacterDao.Character character =
           inputGuild.master() > 0L ? gameContext.characters().findById(inputGuild.master()) : null;
+      String masterName;
+      if (character != null) {
+        masterName = character.name();
+      } else if (inputGuild.novice()) {
+        masterName = guildDao.rule("novice_master");
+      } else {
+        masterName = "";
+      }
       return m(
           "OidGuild",
           inputGuild.oid(),
@@ -56,7 +71,7 @@ public final class GuildSync {
           "Promotion",
           inputGuild.promotion(),
           "GuildMasterId",
-          character == null ? guildDao.rule("novice_master") : character.name(),
+          masterName,
           "NumberOfGuildMember",
           (long) guildDao.memberCount(inputGuild.oid()),
           "MaxNumberOfGuildMember",
@@ -84,6 +99,8 @@ public final class GuildSync {
             gameContext.database(),
             inputGuild == null ? 0L : inputGuild.oid(),
             System.currentTimeMillis());
+    GuildSiegeView siege =
+        loadGuildSiege(gameContext.database(), inputGuild == null ? 0L : inputGuild.oid());
     return m(
         "PublicData",
         publicData(gameContext, inputGuild),
@@ -98,7 +115,8 @@ public final class GuildSync {
         "MemberList",
         rows,
         "StageClearRecords",
-        List.of(),
+        GuildRankStore.readStageClearRecords(
+            gameContext.database(), inputGuild == null ? 0L : inputGuild.oid()),
         "Skills",
         snapshot.skills(),
         "UsedSp",
@@ -106,31 +124,28 @@ public final class GuildSync {
         "Xp",
         snapshot.xp(),
         "Dia",
-        0L,
+        inputGuild == null
+            ? 0L
+            : org.jfzr.pvp.GuildExpeditionService.readGuildTreasuryDia(
+                gameContext.database(), inputGuild.oid()),
         "SkillExpirationTime",
         org.jfzr.feature.SoloGuildProgress.toAppleMicros(snapshot.skillExpirationTimeMs()),
         "IsNoviceGuild",
         inputGuild != null && inputGuild.novice() ? 1L : 0L,
         "GuildCompetition",
-        m("RatingPoint", 0L, "WarPoint", 0L),
+        GuildRankStore.readGuildCompetitionPoints(
+            gameContext.database(), inputGuild == null ? 0L : inputGuild.oid()),
         "Siege",
-        m(
-            "Point",
-            0L,
-            "AttackWinCount",
-            0L,
-            "DefenceWinCount",
-            0L,
-            "WeeklyDonateWarPoint",
-            0L,
-            "WeeklyDonateWarPointTime",
-            0L),
+        siege.stats(),
         "GuildManagementAuthorityList",
-        List.of(),
+        inputGuild == null
+            ? List.of()
+            : org.jfzr.pvp.GuildExpeditionService.readGuildManagementAuthorityWire(
+                gameContext.database(), inputGuild.oid()),
         "Buffs",
         snapshot.buffs(),
         "HasSiegeZones",
-        List.of());
+        siege.hasSiegeZones());
   }
 
   static String memberStage(Session clientSession) {
@@ -142,7 +157,26 @@ public final class GuildSync {
   }
 
   public static Map<String, Object> member(GameContext context, GuildDao.Member member) {
-    return GuildMemberProjection.fields(context, member);
+    Map<String, Object> fields = new LinkedHashMap<>(GuildMemberProjection.fields(context, member));
+    if (context != null && member != null) {
+      long receivedDia = org.jfzr.pvp.GuildExpeditionService.readMemberReceivedDia(
+          context.database(), member.guild(), member.character());
+      fields.put("ReceivedDia", receivedDia);
+      overlayMemberSiege(context.database(), member.guild(), member.character(), fields);
+      fields.put(
+          "WeeklyContributionWarPoint",
+          GuildRankStore.readMemberWeeklyWarPoint(
+              context.database(), member.guild(), member.character()));
+      long bossPoint = new GuildDao(context.database()).bossPoint(member.guild(), member.character());
+      fields.put("BossPoint", bossPoint);
+    }
+    return fields;
+  }
+
+  public static void refreshAfterBossPointChange(GameContext gameContext, long guildId) {
+    if (gameContext != null && guildId > 0L) {
+      refreshGuild(gameContext, guildId);
+    }
   }
 
   public static Packet info(GameContext gameContext, Session clientSession) {
@@ -249,6 +283,13 @@ public final class GuildSync {
     }
   }
 
+  public static void syncExpeditionState(GameContext gameContext, long guildOid) {
+    if (gameContext == null || guildOid <= 0L) {
+      return;
+    }
+    refreshGuild(gameContext, guildOid);
+  }
+
   public static void refreshGuild(GameContext gameContext, long refreshGuildId) {
     var dao = new GuildDao(gameContext.database());
     for (Session member : gameContext.sessions().all()) {
@@ -347,5 +388,171 @@ public final class GuildSync {
         ? 0L
         : LoginProtocolCodec.appleMicroseconds(
             LocalDateTime.ofEpochSecond(timeId, 0, ZoneOffset.UTC));
+  }
+
+  private record GuildSiegeView(
+      Map<String, Object> stats, List<Map<String, Object>> hasSiegeZones) {}
+
+  private static GuildSiegeView loadGuildSiege(Database database, long guildId) {
+    long point = 0L;
+    long attackWins = 0L;
+    long defenceWins = 0L;
+    long weeklyDonateWarPoint = 0L;
+    long weeklyDonateWarPointTime = 0L;
+    List<Map<String, Object>> zones = List.of();
+    if (database != null && guildId > 0L) {
+      try (Connection conn = database.open()) {
+        if (hasTable(conn, "guild_siege_stats")) {
+          String sql =
+              "SELECT point, attack_win_count, defence_win_count, "
+                  + "weekly_donate_war_point, weekly_donate_war_point_time "
+                  + "FROM guild_siege_stats WHERE guild_id=?";
+          try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setLong(1, guildId);
+            try (ResultSet rs = ps.executeQuery()) {
+              if (rs.next()) {
+                point = clampI32(rs.getLong(1));
+                attackWins = clampI32(rs.getLong(2));
+                defenceWins = clampI32(rs.getLong(3));
+                weeklyDonateWarPoint = clampI32(rs.getLong(4));
+                weeklyDonateWarPointTime = normalizeEpochSeconds(rs.getLong(5));
+              }
+            }
+          }
+        }
+        if (hasTable(conn, "guild_siege_zone")) {
+          List<Map<String, Object>> occupied = new ArrayList<>();
+          String sql =
+              "SELECT zone_id FROM guild_siege_zone "
+                  + "WHERE owner_guild_id=? AND state='OCCUPIED' ORDER BY zone_id ASC";
+          try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setLong(1, guildId);
+            try (ResultSet rs = ps.executeQuery()) {
+              while (rs.next()) {
+                occupied.add(m("Value", String.valueOf(rs.getInt(1))));
+              }
+            }
+          }
+          zones = occupied;
+        }
+      } catch (SQLException failure) {
+        throw new IllegalStateException("Failed to read guild siege snapshot", failure);
+      }
+    }
+    return new GuildSiegeView(
+        m(
+            "Point",
+            point,
+            "AttackWinCount",
+            attackWins,
+            "DefenceWinCount",
+            defenceWins,
+            "WeeklyDonateWarPoint",
+            weeklyDonateWarPoint,
+            "WeeklyDonateWarPointTime",
+            time(weeklyDonateWarPointTime)),
+        zones);
+  }
+
+  private static void overlayMemberSiege(
+      Database database, long guildId, long characterId, Map<String, Object> fields) {
+    if (database == null || guildId <= 0L || characterId <= 0L || fields == null) {
+      return;
+    }
+    try (Connection conn = database.open()) {
+      if (hasTable(conn, "guild_siege_member_progress")) {
+        String sql =
+            "SELECT siege_coin, total_siege_point, weekly_siege_point, "
+                + "weekly_donate_coin, attended_zones "
+                + "FROM guild_siege_member_progress WHERE guild_id=? AND character_id=?";
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+          ps.setLong(1, guildId);
+          ps.setLong(2, characterId);
+          try (ResultSet rs = ps.executeQuery()) {
+            if (rs.next()) {
+              fields.put("SiegeCoin", clampI32(rs.getLong(1)));
+              fields.put("TotalSiegePoint", clampI32(rs.getLong(2)));
+              fields.put("WeeklySiegePoint", clampI32(rs.getLong(3)));
+              fields.put("WeeklyDonateCoinForSiege", clampI32(rs.getLong(4)));
+              fields.put("AttendedSiege", parseAttendedSiege(rs.getString(5)));
+            }
+          }
+        }
+      }
+      if (hasTable(conn, "guild_siege_reward_claim")) {
+        List<Map<String, Object>> claims = new ArrayList<>();
+        String sql =
+            "SELECT zone_id, MAX(claimed_at) FROM guild_siege_reward_claim "
+                + "WHERE character_id=? AND guild_id=? GROUP BY zone_id ORDER BY zone_id ASC";
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+          ps.setLong(1, characterId);
+          ps.setLong(2, guildId);
+          try (ResultSet rs = ps.executeQuery()) {
+            while (rs.next()) {
+              claims.add(
+                  m(
+                      "Key",
+                      (long) rs.getInt(1),
+                      "Value",
+                      time(normalizeEpochSeconds(rs.getLong(2)))));
+            }
+          }
+        }
+        if (!claims.isEmpty()) {
+          fields.put("ReceivedSiegeReward", claims);
+        }
+      }
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Failed to read guild member siege snapshot", failure);
+    }
+  }
+
+  private static List<Map<String, Object>> parseAttendedSiege(String attendedZones) {
+    if (attendedZones == null || attendedZones.isBlank()) {
+      return List.of();
+    }
+    List<Map<String, Object>> rows = new ArrayList<>();
+    for (String token : attendedZones.split(",")) {
+      String trimmed = token.trim();
+      if (trimmed.isEmpty()) {
+        continue;
+      }
+      String[] parts = trimmed.split(":", 2);
+      try {
+        int zoneId = Integer.parseInt(parts[0].trim());
+        long ts = parts.length > 1 ? normalizeEpochSeconds(Long.parseLong(parts[1].trim())) : 0L;
+        if (zoneId > 0) {
+          rows.add(m("Key", (long) zoneId, "Value", time(ts)));
+        }
+      } catch (NumberFormatException ignored) {
+        // ignore malformed token
+      }
+    }
+    return rows;
+  }
+
+  private static boolean hasTable(Connection conn, String tableName) throws SQLException {
+    try (PreparedStatement ps =
+        conn.prepareStatement(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1")) {
+      ps.setString(1, tableName);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
+  }
+
+  private static long clampI32(long value) {
+    if (value < 0L) {
+      return 0L;
+    }
+    return Math.min(value, Integer.MAX_VALUE);
+  }
+
+  private static long normalizeEpochSeconds(long raw) {
+    if (raw <= 0L) {
+      return 0L;
+    }
+    return raw > 10_000_000_000L ? raw / 1000L : raw;
   }
 }

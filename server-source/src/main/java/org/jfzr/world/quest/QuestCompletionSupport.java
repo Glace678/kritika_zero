@@ -63,12 +63,9 @@ public final class QuestCompletionSupport {
   }
 
   private static String unsupportedNpcConditions(QuestRulesDao.Rule rule, QuestRulesDao.Value field) {
-    if (QuestSummonRequirement.unresolved(rule)) {
-      return QuestSummonRequirement.FIELD;
-    }
     for (QuestRulesDao.Value objective : field.children()) {
       if (objective.number(QuestSummonRequirement.FIELD, 0L) > 0) {
-        return QuestSummonRequirement.FIELD;
+        continue;
       }
       String rawType = objective.value("Type");
       if (rawType.isBlank() || rawType.equalsIgnoreCase("NONE")) {

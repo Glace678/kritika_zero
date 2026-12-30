@@ -14,7 +14,6 @@ import java.util.List;
 import org.jfzr.world.quest.QuestCompletionSupport;
 import org.jfzr.world.quest.QuestDeadlockDoctor;
 import org.jfzr.world.quest.QuestNpcScope;
-import org.jfzr.world.quest.QuestSummonRequirement;
 
 final class QuestActionCoordinator {
   static QuestRuntimeDao.Outcome accept(QuestRuntimeDao owner, long acceptId, String acceptKey) {
@@ -142,12 +141,12 @@ final class QuestActionCoordinator {
 
   private static String completionObstacle(
       Connection connection, long characterId, QuestRulesDao.Rule rule) throws SQLException {
-    if (QuestSummonRequirement.unresolved(rule)) {
-      return QuestSummonRequirement.FIELD;
-    }
     String scopeProblem = QuestNpcScope.problem(connection, characterId, rule);
     if (!scopeProblem.isEmpty()) {
       return scopeProblem;
+    }
+    if (QuestCollectionProgress.hasUnsupportedHitCondition(rule.complete())) {
+      return "GotHitBySpecificNpcs";
     }
     return QuestCompletionSupport.unsupportedField(rule);
   }
@@ -178,15 +177,9 @@ final class QuestActionCoordinator {
   }
 
   static QuestRuntimeDao.QuestPreparation prepareCurrentQuestAction(
-      Connection currentConnection,
-      Statement currentStatement,
-      long mutateId,
-      QuestRulesDao.Rule currentRule,
-      QuestRuntimeDao.Role currentRole,
-      String currentState,
-      String currentText,
-      boolean enabled,
-      boolean inputEnabled,
+      Connection currentConnection, Statement currentStatement, long mutateId,
+      QuestRulesDao.Rule currentRule, QuestRuntimeDao.Role currentRole, String currentState,
+      String currentText, String currentCycle, boolean enabled, boolean inputEnabled,
       String inputMutateKey)
       throws Exception {
     String obstacle = completionObstacle(currentConnection, mutateId, currentRule);
@@ -200,29 +193,25 @@ final class QuestActionCoordinator {
     if (inputEnabled) {
       preparationFailure =
           QuestAcceptanceRules.prepareQuestAcceptance(
-              currentConnection,
-              currentStatement,
-              mutateId,
-              currentRule,
-              currentRole,
-              currentState);
+              currentConnection, currentStatement, mutateId, currentRule, currentRole,
+              currentState, currentCycle);
     } else if (enabled) {
       preparationFailure =
           QuestAcceptanceRules.prepareBatchCompletion(
-              currentConnection,
-              currentStatement,
-              mutateId,
-              currentRule,
-              currentRole,
-              currentState);
+              currentConnection, currentStatement, mutateId, currentRule, currentRole,
+              currentState, currentCycle);
       if (preparationFailure == null && (inputMutateKey == null || inputMutateKey.isBlank())) {
+        QuestRulesDao.Value rewardValue = currentRule.reward(currentText);
+        QuestRuntimeDao.Role effectiveRole =
+            QuestEligibilityRules.roleForTargetClass(
+                currentConnection, currentRole, rewardValue.value("ChangeClass"));
         inputMutateKey =
-            QuestRewardGrantor.selectReward(currentConnection, currentRule.reward(currentText), currentRole);
+            QuestRewardGrantor.selectReward(currentConnection, rewardValue, effectiveRole);
       }
     } else {
       preparationFailure =
           QuestAcceptanceRules.prepareNormalCompletion(
-              currentConnection, currentStatement, mutateId, currentRule, currentState);
+              currentConnection, currentStatement, mutateId, currentRule, currentState, currentCycle);
     }
     return new QuestRuntimeDao.QuestPreparation(preparationFailure, inputMutateKey);
   }
@@ -271,7 +260,7 @@ final class QuestActionCoordinator {
       String action = accept ? "ACCEPT" : "COMPLETE";
       String cycle = QuestEligibilityRules.cycle(db, character, rule);
       var prepared = prepareCurrentQuestAction(
-          db, tx, character, rule, role, state, action, batch, accept, selection);
+          db, tx, character, rule, role, state, action, cycle, batch, accept, selection);
       if (prepared.failure() != null) {
         return prepared.failure();
       }

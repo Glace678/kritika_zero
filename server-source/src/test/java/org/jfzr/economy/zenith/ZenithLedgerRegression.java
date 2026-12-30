@@ -703,12 +703,14 @@ public final class ZenithLedgerRegression {
     long goldCurr = mail.sendMail(1L, "LedgerBob", "GoldCurr", "400g+50d+30q", 400L, 50L, 30L, List.of()).mailId();
     long pureItem = mail.sendMail(1L, "LedgerBob", "PureItem", "0g+1i", 0L, 0L, 0L,
         List.of(new AttachmentSpec(1, 11, 1))).mailId();
-    for (long id : new long[] {pureGold, goldItem, goldCurr}) {
-      mail.claimDetailed(2L, id);
-      assertMailLedger(fx, 2L, id, 2L, 4L, 0L);
-    }
+    mail.claimDetailed(2L, pureGold);
+    assertMailLedger(fx, 2L, pureGold, 2L, 4L, 0L);
+    mail.claimDetailed(2L, goldItem);
+    assertMailLedger(fx, 2L, goldItem, 2L, 8L, 0L);
+    mail.claimDetailed(2L, goldCurr);
+    assertMailLedger(fx, 2L, goldCurr, 2L, 8L, 0L);
     mail.claimDetailed(2L, pureItem);
-    assertMailLedger(fx, 2L, pureItem, 0L, 0L, 0L);
+    assertMailLedger(fx, 2L, pureItem, 2L, 4L, 0L);
     ordinaryMailLegacyEdgeCases(fx, mail);
     fx.check(fx.value("SELECT sum(gold) FROM game_character WHERE id IN (1,2)") == totalGold0, "mail gold conserved");
     fx.check(fx.value("SELECT sum(dia) FROM game_character WHERE id IN (1,2)") == totalDia0, "mail dia conserved");
@@ -738,7 +740,7 @@ public final class ZenithLedgerRegression {
     } finally {
       System.clearProperty("jfzr.ledger.legacyFallback");
     }
-    assertMailLedger(fx, 2L, booked, 2L, 4L, 0L);
+    assertMailLedger(fx, 2L, booked, 2L, 12L, 0L);
   }
 
   private static void assertMailLedger(

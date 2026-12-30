@@ -186,17 +186,9 @@ public final class QuestDeadlockDoctor {
       inspectPrerequisites(node, state, findings);
       inspectRole(node, state, findings);
       inspectInventory(node, state, findings);
-      var summon = QuestSummonRequirement.find(node.rule());
-      if (summon.isPresent()) {
-        var target = summon.get();
-        String detail = QuestSummonRequirement.FIELD + "=" + target.count()
-            + ";ApprovedStages=" + target.approvedStage();
-        findings.add(new Finding(Code.UNSUPPORTED_SUMMON_OBJECTIVE, id, detail, 0));
-      } else {
-        String unsupported = QuestCompletionSupport.unsupportedField(node.rule());
-        if (!unsupported.isEmpty()) {
-          findings.add(new Finding(Code.UNSUPPORTED_COMPLETION_CONDITION, id, unsupported, 0));
-        }
+      String unsupported = QuestCompletionSupport.unsupportedField(node.rule());
+      if (!unsupported.isEmpty()) {
+        findings.add(new Finding(Code.UNSUPPORTED_COMPLETION_CONDITION, id, unsupported, 0));
       }
     }
     return new Report(state.active().size(), state.history().size(), findings);
