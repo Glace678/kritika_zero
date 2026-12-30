@@ -5,27 +5,184 @@
 
 package org.jfzr.combat;
 
+import io.netty.buffer.Unpooled;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.NavigableSet;
+import java.util.TreeSet;
+import java.util.concurrent.ConcurrentHashMap;
 import org.jfzr.combat.ChaosTower.Floor;
 import org.jfzr.combat.ChaosTower.Plan;
 import org.jfzr.combat.ChaosTower.Source;
+import org.jfzr.config.ServerConfig;
+import org.jfzr.data.Database;
+import org.jfzr.protocol.FrameCodec;
+import org.jfzr.protocol.NativeStructuredCodec;
+import org.jfzr.protocol.Packet;
+import org.jfzr.session.Session;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.w3c.dom.Element;
 import static org.jfzr.combat.ChaosTower.ID;
 
-final class ChaosTowerPlanFiles {
+public final class ChaosTowerPlanFiles {
+  private static final Logger log = LoggerFactory.getLogger(ChaosTowerPlanFiles.class);
+  private static final Map<Path, NavigableSet<Integer>> DIFFICULTY_CACHE = new ConcurrentHashMap<>();
+  private static volatile NavigableSet<Integer> lastLoadedDifficulties =
+      Collections.emptyNavigableSet();
+
   private ChaosTowerPlanFiles() {}
 
-  static Plan readPlan(Path path) {
+  public static NavigableSet<Integer> validDifficulties() {
+    Path root = resolveConfiguredRoot();
+    if (root != null) {
+      return validDifficulties(root);
+    }
+    return lastLoadedDifficulties;
+  }
+
+  public static NavigableSet<Integer> validDifficulties(Path root) {
+    if (root == null) {
+      return Collections.emptyNavigableSet();
+    }
+    Path normalized = root.toAbsolutePath().normalize();
+    NavigableSet<Integer> cached = DIFFICULTY_CACHE.get(normalized);
+    if (cached != null) {
+      return cached;
+    }
+    Path xmlPath = normalized.resolve("Common/Database/ChaosTowerInfo_CN.xml");
+    if (!Files.isRegularFile(xmlPath)) {
+      log.warn("[chaos-tower] Missing ChaosTowerInfo_CN.xml at {}; valid difficulties unavailable", xmlPath);
+      return Collections.emptyNavigableSet();
+    }
     try {
-      Element cfg =
-          CombatXml.child(
-              CombatXml.load(path.resolve("Common/Database/ChaosTowerInfo_CN.xml")),
-              "ChaosTowerInfo");
+      Plan plan = ChaosTower.plan(normalized);
+      NavigableSet<Integer> tiers =
+          Collections.unmodifiableNavigableSet(new TreeSet<>(plan.floors().keySet()));
+      DIFFICULTY_CACHE.put(normalized, tiers);
+      lastLoadedDifficulties = tiers;
+      return tiers;
+    } catch (RuntimeException failure) {
+      log.warn(
+          "[chaos-tower] Unable to load ChaosTowerInfo_CN.xml difficulties from {}: {}",
+          xmlPath,
+          failure.getMessage());
+      return Collections.emptyNavigableSet();
+    }
+  }
+
+  private static Path resolveConfiguredRoot() {
+    String prop = System.getProperty("jfzr.resourceRoot");
+    if (prop == null || prop.isBlank()) {
+      prop = System.getProperty("jfzr.resource.root");
+    }
+    if (prop != null && !prop.isBlank()) {
+      return Path.of(prop);
+    }
+    try {
+      String configured = ServerConfig.load().effectiveResourceRoot();
+      return configured == null || configured.isBlank() ? null : Path.of(configured);
+    } catch (RuntimeException failure) {
+      log.warn("[chaos-tower] Failed to resolve resource root from ServerConfig: {}", failure.getMessage());
+      return null;
+    }
+  }
+
+  static int loadSelectedDifficulty(Database db, int characterId) {
+    if (db == null || characterId <= 0) {
+      return 0;
+    }
+    String sql =
+        "SELECT level_value FROM p12_progression_state "
+            + "WHERE character_id = ? AND state_key = 'chaos_tower_difficulty' LIMIT 1";
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
+    } catch (SQLException failure) {
+      log.warn(
+          "[chaos-tower] Could not read persisted chaos_tower_difficulty for character {}: {}",
+          characterId,
+          failure.getMessage());
+      return 0;
+    }
+  }
+
+  static Packet buildSyncPacket(
+      int changeType,
+      int difficulty,
+      int floor,
+      long playSeconds,
+      int bossHp,
+      int claimedBuffCount,
+      long lastFloorClearTime) {
+    Map<String, Object> info = new LinkedHashMap<>();
+    info.put("Season", 1L);
+    info.put("BossType", 0L);
+    info.put("Difficulty", Integer.toUnsignedLong(Math.max(0, difficulty)));
+    info.put("Floor", (long) Math.max(1, floor));
+    info.put("PlaySeconds", Math.min((long) Integer.MAX_VALUE, Math.max(0L, playSeconds)));
+    info.put("BossHp", (long) Math.clamp(bossHp, 0, Short.MAX_VALUE));
+    info.put("Buffs", (long) Math.clamp(claimedBuffCount, 0, Short.MAX_VALUE));
+    info.put("LastFloorClearTime", Math.max(0L, lastFloorClearTime));
+    info.put("Players", List.of());
+    Map<String, Object> payload = new LinkedHashMap<>();
+    payload.put("ChangeType", Integer.toUnsignedLong(Math.max(0, changeType)));
+    payload.put("Info", info);
+    byte[] encoded = NativeStructuredCodec.encode(ChaosTower.OP_SYNC_CHAOS_TOWER, payload);
+    return new Packet(ChaosTower.OP_SYNC_CHAOS_TOWER, encoded);
+  }
+
+  static void deliverSyncPacket(Session clientSession, Packet packet) {
+    if (clientSession == null || clientSession.channel() == null || !clientSession.channel().isActive()) {
+      return;
+    }
+    Runnable send = () -> writeSyncFrame(clientSession, packet);
+    if (clientSession.channel().eventLoop().inEventLoop()) {
+      send.run();
+    } else {
+      clientSession.channel().eventLoop().execute(send);
+    }
+  }
+
+  private static void writeSyncFrame(Session clientSession, Packet packet) {
+    if (!clientSession.channel().isActive()) {
+      return;
+    }
+    byte[] body = packet.body();
+    if (clientSession.gate() != null && clientSession.gate().intercept(packet.opcode(), body)) {
+      return;
+    }
+    byte[] frame = FrameCodec.packetBuffer(21984, packet.opcode(), body);
+    if (clientSession.cryptEnabled()) {
+      clientSession.enc().encodeInPlace(frame, 4, frame.length - 4);
+    }
+    clientSession.countTx(frame.length);
+    clientSession.countTxFrame();
+    clientSession.channel().writeAndFlush(Unpooled.wrappedBuffer(frame));
+  }
+
+  static Plan readPlan(Path path) {
+    Path normalized = path.toAbsolutePath().normalize();
+    Path xmlPath = normalized.resolve("Common/Database/ChaosTowerInfo_CN.xml");
+    try {
+      if (!Files.isRegularFile(xmlPath)) {
+        log.warn("[chaos-tower] Missing ChaosTowerInfo_CN.xml at {}", xmlPath);
+      }
+      Element cfg = CombatXml.child(CombatXml.load(xmlPath), "ChaosTowerInfo");
       if (!ID.equals(CombatXml.val(cfg, "StageId"))
           || !Boolean.parseBoolean(CombatXml.val(cfg, "Enable"))) {
         throw new IllegalArgumentException("disabled tower");
@@ -47,6 +204,10 @@ final class ChaosTowerPlanFiles {
         throw new IllegalArgumentException("Incomplete CN tower reward or geometry data");
       }
 
+      NavigableSet<Integer> tiers =
+          Collections.unmodifiableNavigableSet(new TreeSet<>(routes.keySet()));
+      DIFFICULTY_CACHE.put(normalized, tiers);
+      lastLoadedDifficulties = tiers;
       return new Plan(
           level,
           List.copyOf(pool),
@@ -54,6 +215,10 @@ final class ChaosTowerPlanFiles {
           new TowerBuffs(path, cfg),
           Map.copyOf(rewards));
     } catch (Exception failure) {
+      log.warn(
+          "[chaos-tower] Failed to load ChaosTowerInfo_CN.xml at {}: {}",
+          xmlPath,
+          failure.getMessage());
       throw new IllegalStateException("Invalid ChaosTowerInfo_CN.xml", failure);
     }
   }

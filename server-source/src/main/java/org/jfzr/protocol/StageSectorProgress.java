@@ -158,6 +158,7 @@ final class StageSectorProgress {
     if (clientSession != null) {
       clientSession.noteQuestDeath(inputNpcSerial);
     }
+    room.roster.noteSummonedDeath(inputNpcSerial);
 
     alive.remove(inputNpcSerial);
     room.roster.destroyed.put(inputNpcSerial, Boolean.TRUE);
@@ -176,6 +177,7 @@ final class StageSectorProgress {
     if (clientSession != null) {
       clientSession.noteQuestDeath(actorSerial);
     }
+    room.roster.noteSummonedDeath(actorSerial);
 
     alive.remove(actorSerial);
     room.roster.destroyed.put(actorSerial, Boolean.TRUE);
@@ -296,6 +298,8 @@ final class StageSectorProgress {
     room.monsterHealth.clearSector();
     room.roster.opponents.clear();
     room.roster.phaseStarted.clear();
+    room.roster.summonedStages.clear();
+    room.roster.summonedDeadSerials.clear();
     room.roster.baseSerials.clear();
     room.casts.clearWindow();
     room.geometry.reset();

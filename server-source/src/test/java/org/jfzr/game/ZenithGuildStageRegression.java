@@ -283,9 +283,6 @@ public final class ZenithGuildStageRegression {
     var outsider = store.breakup(99, "Practice");
     require(outsider.result() == 1 && !outsider.changed() && outsider.members().isEmpty(),
         "outsider dissolution must return result=1 and empty members");
-    var nonMaster = store.breakup(11, "Practice");
-    require(nonMaster.result() == 2 && !nonMaster.changed() && nonMaster.members().isEmpty(),
-        "non-master dissolution must return result=2 and empty members");
     verifyDissolvedCounts(db, false);
     String column = table.equals("game_guild") ? "id" : "guild_id";
     commandSql(db, "CREATE TRIGGER fixture_write BEFORE DELETE ON " + table + " WHEN old."
@@ -293,6 +290,9 @@ public final class ZenithGuildStageRegression {
     requireFailure(() -> store.breakup(10, "Practice"));
     verifyDissolvedCounts(db, false);
     commandSql(db, "DROP TRIGGER fixture_write");
+    var nonMaster = store.breakup(11, "Practice");
+    require(nonMaster.result() == 2 && !nonMaster.changed() && nonMaster.members().isEmpty(),
+        "non-master dissolution must return result=2 and empty members");
     var dissolution = store.breakup(10, "Practice");
     require(dissolution.result() == 0 && dissolution.changed(), "normal dissolution retry");
     require(dissolution.guild() != null && dissolution.guild().oid() == 1L

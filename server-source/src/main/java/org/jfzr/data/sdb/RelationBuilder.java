@@ -17,6 +17,7 @@ import static org.jfzr.data.sdb.SdbRelationSql.*;
 import static org.jfzr.data.sdb.SdbRelationLayout.POINTERS;
 import static org.jfzr.data.sdb.SdbRelationLayout.VIEWS;
 import org.jfzr.data.sdb.SdbRelationLayout.Pointer;
+import org.jfzr.data.sdb.SdbRelationLayout.ViewSpec;
 import java.util.LinkedHashSet;
 import java.util.List;
 import org.jfzr.data.Database;
@@ -120,29 +121,58 @@ public final class RelationBuilder {
     }
   }
 
+  private enum ViewOutcome {
+    COMMITTED,
+    SKIPPED,
+    FAILED
+  }
+
   private ViewCounts rebuildViews() {
     int committed = 0;
+    boolean viewFailed = false;
     try (Connection connection = db.open()) {
-      for (String[] view : VIEWS) {
-        if (rebuildView(connection, view[0], view[1])) {
+      for (ViewSpec view : VIEWS) {
+        ViewOutcome outcome = rebuildView(connection, view);
+        if (outcome == ViewOutcome.COMMITTED) {
           committed++;
+        } else if (outcome == ViewOutcome.FAILED) {
+          viewFailed = true;
         }
       }
-      return new ViewCounts(committed, 0);
+      return new ViewCounts(committed, viewFailed ? 1 : 0);
     } catch (Exception failure) {
       log.warn("重建视图失败: {}", failure.toString());
       return new ViewCounts(committed, 1);
     }
   }
 
-  private static boolean rebuildView(Connection connection, String name, String sql) {
+  private static ViewOutcome rebuildView(Connection connection, ViewSpec spec) {
     try {
-      replaceView(connection, name, sql);
-      return true;
+      List<String> missingTables = missingRequiredTables(connection, spec.requiredTables());
+      if (!missingTables.isEmpty()) {
+        log.debug(
+            "视图 {} 跳过重建（缺少依赖表: {}）",
+            spec.name(),
+            String.join(", ", missingTables));
+        return ViewOutcome.SKIPPED;
+      }
+      replaceView(connection, spec.name(), spec.sql());
+      return ViewOutcome.COMMITTED;
     } catch (Exception failure) {
-      log.warn("视图 {} 创建失败: {}", name, failure.toString());
-      return false;
+      log.warn("视图 {} 创建失败: {}", spec.name(), failure.toString());
+      return ViewOutcome.FAILED;
     }
+  }
+
+  private static List<String> missingRequiredTables(
+      Connection connection, List<String> requiredTables) throws SQLException {
+    var missing = new ArrayList<String>();
+    for (String table : requiredTables) {
+      if (!tableExists(connection, table)) {
+        missing.add(table);
+      }
+    }
+    return missing;
   }
 
   private static void replaceView(Connection connection, String name, String definition)
@@ -208,7 +238,7 @@ public final class RelationBuilder {
   }
 
   private static boolean addParentColumn(Connection connection, String table) throws SQLException {
-    if (columnsOf(connection, table).contains("_parent_table")) {
+    if (hasColumn(connection, table, "_parent_table")) {
       return false;
     }
     try (var ddl = connection.createStatement()) {
