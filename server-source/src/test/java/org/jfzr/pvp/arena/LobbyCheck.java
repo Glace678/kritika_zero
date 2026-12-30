@@ -80,7 +80,70 @@ public final class LobbyCheck {
       return Map.of();
     }
     check(replies.size() == 1, "expected one response");
+    if (operation == PvpMatchService.OP_RANK_LIST) {
+      return decodePvpRankList(route, replies.getFirst().body());
+    }
     return P12BinaryWireCodec.decodeReply(route, replies.getFirst().body());
+  }
+
+  private static Map<String, Object> decodePvpRankList(
+      P12BinaryWireCodec.RouteSchema route, byte[] body) {
+    var reader = new org.jfzr.protocol.PacketReader(body);
+    var decoded = new java.util.LinkedHashMap<String, Object>();
+    for (var field : route.fields()) {
+      Object val = switch (field.type()) {
+        case "i32", "u32" -> reader.u32();
+        case "struct_hdr" -> {
+          check(reader.u16() == field.tag16() && reader.u16() == field.type16(), "struct hdr");
+          yield field.tag16() + ":" + field.type16();
+        }
+        case "date_time" -> {
+          check(reader.u16() == field.tag16() && reader.u16() == P12BinaryWireCodec.DATETIME_TYPE_TAG, "dt");
+          yield reader.u64();
+        }
+        case "array" -> readPvpRankArray(reader, field);
+        case "map" -> readPvpRecordMap(reader, field);
+        default -> throw new IllegalArgumentException("Unexpected field: " + field.type());
+      };
+      decoded.put(field.name(), val);
+    }
+    check(reader.remaining() == 0, "unread bytes in 0x180A: " + reader.remaining());
+    return decoded;
+  }
+
+  private static int readPvpRankArray(
+      org.jfzr.protocol.PacketReader reader, P12BinaryWireCodec.FieldSpec field) {
+    check(reader.u16() == field.tag16() && reader.u16() == P12BinaryWireCodec.ARRAY_TYPE_TAG, "arr hdr");
+    int count = (int) reader.u32();
+    for (int i = 0; i < count; i++) {
+      check(reader.u16() == P12BinaryWireCodec.itemTag16(i), "item tag");
+      check(reader.u16() == org.jfzr.pvp.RankingWireEncoder.PVP_RANK_TYPE16, "item type16");
+      reader.u32();
+      reader.u64();
+      int units = reader.u16();
+      reader.bytes(units * 2);
+      reader.u32();
+      reader.u32();
+      reader.u32();
+      reader.u32();
+      reader.u32();
+      reader.u32();
+    }
+    return count;
+  }
+
+  private static int readPvpRecordMap(
+      org.jfzr.protocol.PacketReader reader, P12BinaryWireCodec.FieldSpec field) {
+    check(reader.u16() == field.tag16() && reader.u16() == P12BinaryWireCodec.MAP_TYPE_TAG, "map hdr");
+    int count = (int) reader.u32();
+    for (int i = 0; i < count; i++) {
+      reader.u32();
+      check(reader.u16() == P12BinaryWireCodec.mapValueTag16(i), "val tag");
+      check(reader.u16() == org.jfzr.pvp.RankingWireEncoder.PVP_RECORD_VALUE_TYPE16, "val type16");
+      reader.u32();
+      reader.u32();
+    }
+    return count;
   }
 
   private static void observe(Database db, Session session, int rating) throws Exception {

@@ -80,12 +80,22 @@ final class PvpPacketHandler {
   private static boolean handleMatchOps(
       P12WaveStateDao dao, int characterId, String name, int op, Map<String, Object> overrides) {
     if (op == PvpMatchService.OP_RANK_LIST) {
+      List<PvpMatchService.PvpRankRow> topList = PvpMatchViews.leaderboard(dao, 100);
       var summary = PvpMatchViews.summary(dao, characterId);
       long battlePoint = Math.max(0L, (long) summary.rating());
-      overrides.put("ListCount", (long) summary.shown());
+      if (!topList.isEmpty()) {
+        overrides.put("TopRankList", RankingWireEncoder.encodePvpRanks(topList));
+      }
+      PvpMatchService.PvpRankRow selfRow = findSelfPvpRow(topList, characterId);
+      if (selfRow != null) {
+        overrides.put("MyRankList", RankingWireEncoder.encodePvpRanks(List.of(selfRow)));
+        overrides.put("PvpRecordInfos", RankingWireEncoder.encodePvpRecordInfos(selfRow));
+      }
+      overrides.put("ListCount", (long) topList.size());
       overrides.put("PvpGradeNumber", (long) summary.grade());
       overrides.put("BattlePoint", battlePoint);
       overrides.put("BattlePointOnline", battlePoint);
+      overrides.put("PvpRankUpdataTime", RankingWireEncoder.appleMicrosNow());
       overrides.put("Result", 0);
       return true;
     }
@@ -311,6 +321,16 @@ final class PvpPacketHandler {
       }
       return null;
     });
+  }
+
+  private static PvpMatchService.PvpRankRow findSelfPvpRow(
+      List<PvpMatchService.PvpRankRow> rows, int characterId) {
+    for (PvpMatchService.PvpRankRow row : rows) {
+      if (row.characterId() == characterId) {
+        return row;
+      }
+    }
+    return null;
   }
 
   static String tryReadWideString(byte[] body, int offset) {

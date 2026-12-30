@@ -315,16 +315,33 @@ public final class RankingPersistenceService {
     int op = packet.opcode();
     if (op == OP_GUILD_COMP_RANK || op == OP_GUILD_BOSS_RANK) {
       String mode = op == OP_GUILD_BOSS_RANK ? MODE_GUILD_BOSS : MODE_GUILD_COMPETITION;
-      fillGuildOverrides(dao, characterId, mode, overrides);
+      fillGuildOverrides(dao, characterId, op, mode, overrides);
       return;
     }
     if (op == OP_TOP100_DPS || op == OP_MY_DPS || op == OP_TOP100_DPS_STAGE
         || op == OP_MY_DPS_STAGE || op == OP_PAST_DPS || op == OP_WEEKLY_DPS_NAMES
         || op == OP_KIRENOS_TOP100 || op == OP_KIRENOS_MY || op == OP_KIRENOS_PAST) {
-      fillDpsOverrides(dao, characterId, overrides);
+      fillDpsOverrides(dao, characterId, op, overrides);
       return;
     }
     fillZeroRankOverrides(overrides);
+    if (op == OP_VIP_RANK) {
+      fillVipOverrides(dao, characterId, overrides);
+      return;
+    }
+    if (op == OP_WB_INDIV_RANK || op == OP_WB_GUILD_RANK
+        || op == OP_WB_INDIV_MY || op == OP_WB_CONTRIB) {
+      fillWorldBossOverrides(dao, characterId, op, overrides);
+      return;
+    }
+    if (op == OP_MENTOR_TOP100 || op == OP_MENTOR_MY) {
+      fillMentorOverrides(dao, characterId, op, overrides);
+      return;
+    }
+    if (op == OP_CHAOS_TOP100 || op == OP_CHAOS_MY) {
+      fillChaosOverrides(dao, characterId, op, overrides);
+      return;
+    }
     if (op == OP_WB_RESULT) {
       overrides.put("Index", 0L);
       overrides.put("HpPercent", 0L);
@@ -357,10 +374,11 @@ public final class RankingPersistenceService {
   }
 
   private static void fillDpsOverrides(
-      P12WaveStateDao dao, int characterId, Map<String, Object> overrides) {
+      P12WaveStateDao dao, int characterId, int op, Map<String, Object> overrides) {
     DpsSelfRank selfRank = findDpsRankAndTotal(dao, "GLOBAL", characterId);
     DpsRankEntry mine = selfRank.entry();
     long total = selfRank.totalCount();
+    long nowTicks = RankingWireEncoder.appleMicrosNow();
     overrides.put("Result", 0);
     overrides.put("TotalCount", total);
     overrides.put("TotalRankCount", total);
@@ -374,24 +392,81 @@ public final class RankingPersistenceService {
     overrides.put("PlayerId", mine == null ? "" : mine.playerName());
     overrides.put("PlayerName", mine == null ? "" : mine.playerName());
     overrides.put("PlayerLevel", mine == null ? 0L : (long) mine.level());
+    overrides.put("KnightsLevel", mine == null ? 0L : (long) mine.level());
     overrides.put("Level", mine == null ? 0L : (long) mine.level());
+    overrides.put("ClassType", mine == null ? 0 : mine.classType());
     overrides.put("Dps", mine == null ? 0L : mine.dps());
+    overrides.put("DpsInStage", mine == null ? 0L : mine.dps());
+    overrides.put("KnightsDps", mine == null ? 0L : mine.dps());
     overrides.put("Contribute", mine == null ? 0L : mine.dps());
     overrides.put("GuildName", mine == null ? "" : mine.guildName());
+    overrides.put("StageGroupId", mine == null ? "GLOBAL" : mine.stageGroupId());
+    overrides.put("IsOvercome", mine != null && mine.overcome());
+    overrides.put("CreatedDateTime", nowTicks);
+    overrides.put("DpsUpdatedDateTime", nowTicks);
+    overrides.put("UpdateDateTime", nowTicks);
+    fillDpsListContainer(dao, characterId, op, nowTicks, overrides);
+  }
+
+  private static void fillDpsListContainer(
+      P12WaveStateDao dao, int characterId, int op, long nowTicks, Map<String, Object> overrides) {
+    if (op == OP_PAST_DPS || op == OP_KIRENOS_PAST) {
+      List<DpsRankEntry> past = RankingBoardQueries.pastDpsLeaderboard(dao, "GLOBAL", 100);
+      if (!past.isEmpty()) {
+        overrides.put("Ranks", RankingWireEncoder.encodeDpsRanks(
+            past, RankingWireEncoder.CREATED_DATE_TAG16, nowTicks));
+        overrides.put("MaxPage", 1L);
+      }
+      return;
+    }
+    if (op == OP_TOP100_DPS_STAGE || op == OP_MY_DPS_STAGE) {
+      List<DpsRankEntry> rows = dpsLeaderboard(dao, "GLOBAL", 100);
+      List<DpsRankEntry> selected = op == OP_MY_DPS_STAGE ? sliceAroundDps(rows, characterId) : rows;
+      if (!selected.isEmpty()) {
+        overrides.put("RankList", RankingWireEncoder.encodeDpsStageRanks(selected));
+      }
+      return;
+    }
+    boolean isKirenos = op == OP_KIRENOS_TOP100 || op == OP_KIRENOS_MY;
+    String stage = isKirenos ? "KIRENOS" : "GLOBAL";
+    List<DpsRankEntry> rows = RankingBoardQueries.stageOrGlobalDps(dao, stage, 100);
+    boolean isSelfView = op == OP_MY_DPS || op == OP_KIRENOS_MY;
+    List<DpsRankEntry> selected = isSelfView ? sliceAroundDps(rows, characterId) : rows;
+    if (!selected.isEmpty()) {
+      int dateTag = isKirenos
+          ? RankingWireEncoder.DPS_UPDATED_DATE_TAG16
+          : RankingWireEncoder.CREATED_DATE_TAG16;
+      overrides.put("RankList", RankingWireEncoder.encodeDpsRanks(selected, dateTag, nowTicks));
+    }
+  }
+
+  private static List<DpsRankEntry> sliceAroundDps(List<DpsRankEntry> rows, int characterId) {
+    if (rows.isEmpty()) {
+      return List.of();
+    }
+    for (int i = 0; i < rows.size(); i++) {
+      if (rows.get(i).characterId() == characterId) {
+        int start = Math.max(0, i - 4);
+        int end = Math.min(rows.size(), i + 6);
+        return rows.subList(start, end);
+      }
+    }
+    return rows.subList(0, Math.min(10, rows.size()));
   }
 
   private static void fillGuildOverrides(
-      P12WaveStateDao dao, int characterId, String mode, Map<String, Object> overrides) {
+      P12WaveStateDao dao, int characterId, int op, String mode, Map<String, Object> overrides) {
     long totalCount = 0L;
     GuildRankEntry target = null;
+    List<GuildRankEntry> entries = List.of();
     try (Connection conn = dao.database().open()) {
       if (PvpMatchService.hasTable(conn, "game_guild")) {
         totalCount = queryGuildTotal(conn);
         if (totalCount > 0L) {
+          entries = queryGuildLeaderboard(conn, mode, DEFAULT_SEASON_KEY, 100);
           target = querySelfGuildRank(conn, characterId, mode, DEFAULT_SEASON_KEY);
-          if (target == null) {
-            List<GuildRankEntry> top = queryGuildLeaderboard(conn, mode, DEFAULT_SEASON_KEY, 1);
-            target = top.isEmpty() ? null : top.get(0);
+          if (target == null && !entries.isEmpty()) {
+            target = entries.get(0);
           }
         }
       }
@@ -399,7 +474,7 @@ public final class RankingPersistenceService {
       throw new IllegalStateException("Failed to query guild overrides", failure);
     }
     overrides.put("Result", 0);
-    overrides.put("RankListCount", Math.min(100L, totalCount));
+    overrides.put("RankListCount", (long) entries.size());
     overrides.put("TotalCount", totalCount);
     overrides.put("Rank", target == null ? 0L : (long) target.rank());
     overrides.put("GuildLevel", target == null ? 0L : (long) target.guildLevel());
@@ -407,6 +482,129 @@ public final class RankingPersistenceService {
     overrides.put("GuildMasterName", target == null ? "" : target.masterName());
     overrides.put("RatingPoint", target == null ? 0L : target.totalScore());
     overrides.put("WarPoint", target == null ? 0L : target.totalScore());
+    if (op == OP_GUILD_COMP_RANK && !entries.isEmpty()) {
+      overrides.put("Infos", RankingWireEncoder.encodeGuildCompRanks(entries));
+      return;
+    }
+    if (op == OP_GUILD_BOSS_RANK) {
+      if (!entries.isEmpty()) {
+        overrides.put("GuildRanks", RankingWireEncoder.encodeGuildCompRanks(entries));
+      }
+      List<DpsRankEntry> members =
+          RankingBoardQueries.guildBossMemberLeaderboard(dao, DEFAULT_SEASON_KEY, 100);
+      if (!members.isEmpty()) {
+        overrides.put("MemberRanks", RankingWireEncoder.encodeDpsRanks(
+            members, RankingWireEncoder.CREATED_DATE_TAG16, RankingWireEncoder.appleMicrosNow()));
+      }
+    }
+  }
+
+  private static void fillVipOverrides(
+      P12WaveStateDao dao, int characterId, Map<String, Object> overrides) {
+    List<RankingBoardQueries.VipRankRow> rows = RankingBoardQueries.vipLeaderboard(dao, 100);
+    overrides.put("RequestTime", RankingWireEncoder.appleMicrosNow());
+    if (rows.isEmpty()) {
+      return;
+    }
+    overrides.put("TopRanks", RankingWireEncoder.encodeVipRanks(rows));
+    for (RankingBoardQueries.VipRankRow row : rows) {
+      if (row.characterId() == characterId) {
+        overrides.put("RankNumber", (long) row.rank());
+        overrides.put("PlayerName", row.playerName());
+        overrides.put("UseCashAmount", row.useCashAmount());
+        return;
+      }
+    }
+  }
+
+  private static void fillWorldBossOverrides(
+      P12WaveStateDao dao, int characterId, int op, Map<String, Object> overrides) {
+    if (op == OP_WB_GUILD_RANK) {
+      List<RankingBoardQueries.WorldBossGuildRow> guilds =
+          RankingBoardQueries.worldBossGuildLeaderboard(dao, 100);
+      applyPageCounts(overrides, guilds.size());
+      if (!guilds.isEmpty()) {
+        overrides.put("Ranks", RankingWireEncoder.encodeWorldBossGuildRanks(guilds));
+      }
+      return;
+    }
+    List<RankingBoardQueries.WorldBossIndivRow> indiv =
+        RankingBoardQueries.worldBossIndivLeaderboard(dao, 100);
+    if (op == OP_WB_CONTRIB) {
+      if (!indiv.isEmpty()) {
+        overrides.put("PlayerRank", RankingWireEncoder.encodeWorldBossIndivRanks(indiv));
+      }
+      List<RankingBoardQueries.WorldBossGuildRow> guilds =
+          RankingBoardQueries.worldBossGuildLeaderboard(dao, 100);
+      if (!guilds.isEmpty()) {
+        overrides.put("GuildRank", RankingWireEncoder.encodeWorldBossGuildRanks(guilds));
+      }
+      return;
+    }
+    applyPageCounts(overrides, indiv.size());
+    if (!indiv.isEmpty()) {
+      List<RankingBoardQueries.WorldBossIndivRow> selected =
+          op == OP_WB_INDIV_MY ? sliceAroundWb(indiv, characterId) : indiv;
+      overrides.put("Ranks", RankingWireEncoder.encodeWorldBossIndivRanks(selected));
+    }
+  }
+
+  private static List<RankingBoardQueries.WorldBossIndivRow> sliceAroundWb(
+      List<RankingBoardQueries.WorldBossIndivRow> rows, int characterId) {
+    for (int i = 0; i < rows.size(); i++) {
+      if (rows.get(i).characterId() == characterId) {
+        int start = Math.max(0, i - 4);
+        int end = Math.min(rows.size(), i + 6);
+        return rows.subList(start, end);
+      }
+    }
+    return rows.subList(0, Math.min(10, rows.size()));
+  }
+
+  private static void fillMentorOverrides(
+      P12WaveStateDao dao, int characterId, int op, Map<String, Object> overrides) {
+    List<RankingBoardQueries.MentorRankRow> rows = RankingBoardQueries.mentorLeaderboard(dao, 100);
+    if (rows.isEmpty()) {
+      return;
+    }
+    if (op == OP_MENTOR_TOP100) {
+      overrides.put("Top100Rank", RankingWireEncoder.encodeMentorRanks(rows));
+      return;
+    }
+    List<RankingBoardQueries.MentorRankRow> selected = sliceAroundMentor(rows, characterId);
+    overrides.put("Rank", RankingWireEncoder.encodeMentorRanks(selected));
+  }
+
+  private static List<RankingBoardQueries.MentorRankRow> sliceAroundMentor(
+      List<RankingBoardQueries.MentorRankRow> rows, int characterId) {
+    for (int i = 0; i < rows.size(); i++) {
+      if (rows.get(i).characterId() == characterId) {
+        int start = Math.max(0, i - 4);
+        int end = Math.min(rows.size(), i + 6);
+        return rows.subList(start, end);
+      }
+    }
+    return rows.subList(0, Math.min(10, rows.size()));
+  }
+
+  private static void fillChaosOverrides(
+      P12WaveStateDao dao, int characterId, int op, Map<String, Object> overrides) {
+    List<DpsRankEntry> rows = RankingBoardQueries.stageOrGlobalDps(dao, "CHAOS_TOWER", 100);
+    if (rows.isEmpty()) {
+      return;
+    }
+    if (op == OP_CHAOS_TOP100) {
+      overrides.put("Ranks", RankingWireEncoder.encodeChaosRanks(rows));
+      return;
+    }
+    List<DpsRankEntry> selected = sliceAroundDps(rows, characterId);
+    overrides.put("Rank", RankingWireEncoder.encodeChaosRanks(selected));
+  }
+
+  private static void applyPageCounts(Map<String, Object> overrides, int total) {
+    overrides.put("TotalCount", (long) total);
+    overrides.put("PageIndex", total == 0 ? 0L : 1L);
+    overrides.put("PageCount", total == 0 ? 0L : 1L);
   }
 
   private static long queryGuildTotal(Connection conn) throws SQLException {
