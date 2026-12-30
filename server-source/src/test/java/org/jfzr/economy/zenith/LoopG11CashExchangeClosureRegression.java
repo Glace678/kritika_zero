@@ -5,6 +5,7 @@
 
 package org.jfzr.economy.zenith;
 
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -21,6 +22,7 @@ import org.jfzr.feature.P12StockSaveBridge;
 import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.session.Session;
 
@@ -85,12 +87,82 @@ public final class LoopG11CashExchangeClosureRegression {
   }
 
   private static Map<String, Object> dispatch(Database db, Session actor, int opcode, byte[] body) {
-    List<Packet> sink = new ArrayList<>();
-    P12WaveRouter.dispatch(db, actor, new Packet(opcode, body), sink::add);
-    if (sink.isEmpty()) {
+    Packet reply = dispatchRaw(db, actor, opcode, body);
+    if (reply == null) {
       return Map.of();
     }
-    return P12BinaryWireCodec.decodeReply(P12BinaryWireCodec.route(opcode), sink.get(0).body());
+    return P12BinaryWireCodec.decodeReply(P12BinaryWireCodec.route(opcode), reply.body());
+  }
+
+  private static Packet dispatchRaw(Database db, Session actor, int opcode, byte[] body) {
+    List<Packet> sink = new ArrayList<>();
+    P12WaveRouter.dispatch(db, actor, new Packet(opcode, body), sink::add);
+    return sink.isEmpty() ? null : sink.get(0);
+  }
+
+  private record GoldInfoItem(
+      long serial, String sellerId, long cash, long gold, long day, long time, float rate) {}
+
+  private record GoldListReply(
+      int result,
+      int totalPage,
+      float maxRate,
+      float minRate,
+      int totalGoldCount,
+      List<GoldInfoItem> items) {}
+
+  private record MyGoldListReply(
+      int result, float maxRate, float minRate, float avgRate, List<GoldInfoItem> items) {}
+
+  private static String readWideString(PacketReader reader) {
+    int codeUnits = reader.u16();
+    byte[] raw = reader.bytes(codeUnits * 2);
+    return new String(raw, 0, raw.length - 2, StandardCharsets.UTF_16LE);
+  }
+
+  private static List<GoldInfoItem> readGoldListArray(PacketReader reader) {
+    check(reader.u16() == 20800, "GoldList array tag16 == 20800");
+    check(reader.u16() == P12BinaryWireCodec.ARRAY_TYPE_TAG, "GoldList array type16 == 14652");
+    int count = (int) reader.u32();
+    List<GoldInfoItem> items = new ArrayList<>(count);
+    for (int i = 0; i < count; i++) {
+      check(reader.u16() == P12BinaryWireCodec.itemTag16(i), "GoldList item tag matches index " + i);
+      check(reader.u16() == 36591, "GoldList item type16 == 36591 (GoldInfo)");
+      long serial = reader.u64();
+      String sellerId = readWideString(reader);
+      long cash = reader.u32();
+      long gold = reader.u32();
+      check(reader.u16() == 52239 && reader.u16() == 24877, "GoldInfo Date struct_hdr == 52239:24877");
+      long day = reader.u32();
+      long time = reader.u32();
+      float rate = Float.intBitsToFloat((int) reader.u32());
+      items.add(new GoldInfoItem(serial, sellerId, cash, gold, day, time, rate));
+    }
+    check(reader.remaining() == 0, "GoldList reply has no trailing unread bytes");
+    return items;
+  }
+
+  private static GoldListReply decodeGoldListReply(Packet reply) {
+    check(reply != null && reply.opcode() == 2032, "0xE583 replies with S2C 2032");
+    PacketReader reader = new PacketReader(reply.body());
+    int result = (int) reader.u32();
+    int totalPage = (int) reader.u32();
+    float maxRate = Float.intBitsToFloat((int) reader.u32());
+    float minRate = Float.intBitsToFloat((int) reader.u32());
+    int totalGoldCount = (int) reader.u32();
+    List<GoldInfoItem> items = readGoldListArray(reader);
+    return new GoldListReply(result, totalPage, maxRate, minRate, totalGoldCount, items);
+  }
+
+  private static MyGoldListReply decodeMyGoldListReply(Packet reply) {
+    check(reply != null && reply.opcode() == 28948, "0xB13B replies with S2C 28948");
+    PacketReader reader = new PacketReader(reply.body());
+    int result = (int) reader.u32();
+    float maxRate = Float.intBitsToFloat((int) reader.u32());
+    float minRate = Float.intBitsToFloat((int) reader.u32());
+    float avgRate = Float.intBitsToFloat((int) reader.u32());
+    List<GoldInfoItem> items = readGoldListArray(reader);
+    return new MyGoldListReply(result, maxRate, minRate, avgRate, items);
   }
 
   private static void seedStockSchema(Database db) throws Exception {
@@ -261,6 +333,138 @@ public final class LoopG11CashExchangeClosureRegression {
     }
   }
 
+  private static void verifyListDateBoundsAndClamping() throws Exception {
+    Path dir = Files.createTempDirectory("jfzr-g11-list-stats-");
+    Path dbPath = dir.resolve("list-stats.db");
+    Database db = new Database(dbPath.toString());
+    try {
+      seedStockSchema(db);
+      exec(db, "UPDATE game_character SET gold = 100000 WHERE id IN (201, 202)");
+      Session seller = makeSession(201, 1L, "Seller");
+      Session buyerA = makeSession(202, 2L, "BuyerA");
+
+      // 1. Empty book returns 0.0f rates on 0xE583, 0xB13B, and 0xC843
+      GoldListReply emptyAll = decodeGoldListReply(
+          dispatchRaw(db, seller, P12EconomyService.OP_CASH_EXCHANGE_GOLD_LIST, new byte[0]));
+      check(emptyAll.result() == 0 && emptyAll.totalPage() == 1 && emptyAll.items().isEmpty(),
+          "empty 0xE583 returns TotalPage=1 and empty GoldList");
+      check(emptyAll.minRate() == 0.0F && emptyAll.maxRate() == 0.0F && emptyAll.totalGoldCount() == 0,
+          "empty 0xE583 returns 0.0f rates and 0 total gold");
+      MyGoldListReply emptyMine = decodeMyGoldListReply(
+          dispatchRaw(db, seller, P12EconomyService.OP_CASH_EXCHANGE_MY_LIST, new byte[0]));
+      check(emptyMine.result() == 0 && emptyMine.items().isEmpty()
+          && emptyMine.minRate() == 0.0F && emptyMine.maxRate() == 0.0F && emptyMine.avgRate() == 0.0F,
+          "empty 0xB13B returns 0.0f rates and empty GoldList");
+      Map<String, Object> emptyBuyInfo = dispatch(
+          db, seller, P12EconomyService.OP_CASH_EXCHANGE_BUY_INFO, new byte[0]);
+      check(((Number) emptyBuyInfo.get("Rate")).floatValue() == 0.0F
+          && ((Number) emptyBuyInfo.get("AverageRate")).floatValue() == 0.0F
+          && ((Number) emptyBuyInfo.get("Gold")).longValue() == 0L
+          && ((Number) emptyBuyInfo.get("SalePrice")).longValue() == 0L,
+          "empty 0xC843 returns 0.0f rates and zero totals");
+
+      // 2. RegisterGold Day/Time populated and rawHours > 168 rejected without deduction
+      long sellerGoldBefore = wallet(db, 201)[0];
+      Map<String, Object> tooLong169 = dispatch(db, seller, P12EconomyService.OP_CASH_EXCHANGE_REGISTER,
+          new PacketWriter().u32(500).u32(50).u32(169).toByteArray());
+      check(((Number) tooLong169.get("Result")).intValue() == 1, "rawHours=169 rejected with Result=1");
+      check(wallet(db, 201)[0] == sellerGoldBefore, "rawHours=169 does not deduct seller gold");
+      Map<String, Object> tooLongMax = dispatch(db, seller, P12EconomyService.OP_CASH_EXCHANGE_REGISTER,
+          new PacketWriter().u32(500).u32(50).u32(Integer.MAX_VALUE).toByteArray());
+      check(((Number) tooLongMax.get("Result")).intValue() == 1, "rawHours=Integer.MAX_VALUE rejected");
+      check(wallet(db, 201)[0] == sellerGoldBefore, "rawHours=Integer.MAX_VALUE does not deduct gold");
+
+      Map<String, Object> regZeroHours = dispatch(db, seller, P12EconomyService.OP_CASH_EXCHANGE_REGISTER,
+          new PacketWriter().u32(1000).u32(100).u32(0).toByteArray());
+      check(((Number) regZeroHours.get("Result")).intValue() == 0, "rawHours=0 defaults to 24h and succeeds");
+      long regDay = ((Number) regZeroHours.get("Day")).longValue();
+      long regTime = ((Number) regZeroHours.get("Time")).longValue();
+      check(regDay > 0L && regTime >= 0L, "0xBB33 populates Day > 0 and Time >= 0");
+      long firstOrderId = ((Number) regZeroHours.get("CashExchangeSerial")).longValue();
+
+      // 3. Register 11 more orders (10 more from Seller, 1 from BuyerA) -> 12 total orders
+      for (int i = 1; i <= 10; i++) {
+        Map<String, Object> reg = dispatch(db, seller, P12EconomyService.OP_CASH_EXCHANGE_REGISTER,
+            new PacketWriter().u32(1000 + i * 100).u32(100).u32(168).toByteArray());
+        check(((Number) reg.get("Result")).intValue() == 0, "seller order " + i + " (168h) succeeds");
+      }
+      Map<String, Object> buyerAReg = dispatch(db, buyerA, P12EconomyService.OP_CASH_EXCHANGE_REGISTER,
+          new PacketWriter().u32(5000).u32(100).u32(24).toByteArray());
+      long buyerAOrderId = ((Number) buyerAReg.get("CashExchangeSerial")).longValue();
+      check(((Number) buyerAReg.get("Result")).intValue() == 0 && buyerAOrderId > 0L,
+          "BuyerA highest-rate order registered");
+
+      // 4. Verify 0xE583 full-book list, GoldInfo encoding, trailer tolerance, and pagination
+      GoldListReply page0 = decodeGoldListReply(
+          dispatchRaw(db, seller, P12EconomyService.OP_CASH_EXCHANGE_GOLD_LIST, new byte[0]));
+      check(page0.totalPage() == 2 && page0.items().size() == 10,
+          "0xE583 page 0 returns TotalPage=2 and 10 items");
+      GoldInfoItem top = page0.items().get(0);
+      check(top.serial() == buyerAOrderId && "BuyerA".equals(top.sellerId())
+          && top.gold() == 5000L && top.cash() == 100L && Math.abs(top.rate() - 50.0F) < 0.001F
+          && top.day() > 0L && top.time() >= 0L,
+          "0xE583 top GoldInfo matches serial, seller name, gold, cash, rate, and date");
+      GoldListReply trailerFallback = decodeGoldListReply(
+          dispatchRaw(db, seller, P12EconomyService.OP_CASH_EXCHANGE_GOLD_LIST, new byte[] {1, 2, 3}));
+      check(trailerFallback.items().size() == 10 && trailerFallback.items().get(0).serial() == buyerAOrderId,
+          "0xE583 3-byte trailer falls back to page 0");
+      GoldListReply page1 = decodeGoldListReply(
+          dispatchRaw(db, seller, P12EconomyService.OP_CASH_EXCHANGE_GOLD_LIST,
+              new PacketWriter().u32(1).toByteArray()));
+      check(page1.totalPage() == 2 && page1.items().size() == 2,
+          "0xE583 page 1 returns remaining 2 items");
+      check(page1.items().get(1).serial() == firstOrderId && "Seller".equals(page1.items().get(1).sellerId()),
+          "0xE583 page 1 contains lowest-rate Seller order");
+      GoldListReply pageClamped = decodeGoldListReply(
+          dispatchRaw(db, seller, P12EconomyService.OP_CASH_EXCHANGE_GOLD_LIST,
+              new PacketWriter().u32(99).toByteArray()));
+      check(pageClamped.items().size() == 2 && pageClamped.items().get(1).serial() == firstOrderId,
+          "0xE583 out-of-bounds page clamps to last page");
+
+      // 5. Verify 0xB13B personal list encoding and pagination
+      MyGoldListReply buyerAMine = decodeMyGoldListReply(
+          dispatchRaw(db, buyerA, P12EconomyService.OP_CASH_EXCHANGE_MY_LIST, new byte[0]));
+      check(buyerAMine.items().size() == 1 && buyerAMine.items().get(0).serial() == buyerAOrderId
+          && "BuyerA".equals(buyerAMine.items().get(0).sellerId())
+          && buyerAMine.items().get(0).gold() == 5000L && buyerAMine.items().get(0).cash() == 100L,
+          "0xB13B returns BuyerA's own active order with accurate fields");
+      MyGoldListReply sellerMinePage1 = decodeMyGoldListReply(
+          dispatchRaw(db, seller, P12EconomyService.OP_CASH_EXCHANGE_MY_LIST,
+              new PacketWriter().u32(1).toByteArray()));
+      check(sellerMinePage1.items().size() == 1, "0xB13B Seller page 1 returns 11th order");
+
+      // 6. Verify 32-bit saturation clamping for TotalGoldCount (i32) and BuyInfo Gold/SalePrice (u32)
+      long now = System.currentTimeMillis();
+      long future = now + 86_400_000L;
+      exec(db, "INSERT INTO p12_cash_exchange_order(order_id,character_id,gold_amount,exchange_rate,status,updated_at)"
+          + " VALUES(9001,201,2000000000,1.0,'LISTED'," + now + "),"
+          + "(9002,201,2000000000,1.0,'LISTED'," + now + "),"
+          + "(9003,201,2000000000,1.0,'LISTED'," + now + ")");
+      exec(db, "INSERT INTO p12_cash_exchange_meta(order_id,seller_id,initial_gold,remaining_gold,"
+          + "initial_dia,remaining_dia,expires_at,status,updated_at)"
+          + " VALUES(9001,201,2000000000,2000000000,2000000000,2000000000," + future + ",'LISTED'," + now + "),"
+          + "(9002,201,2000000000,2000000000,2000000000,2000000000," + future + ",'LISTED'," + now + "),"
+          + "(9003,201,2000000000,2000000000,2000000000,2000000000," + future + ",'LISTED'," + now + ")");
+      GoldListReply clampedList = decodeGoldListReply(
+          dispatchRaw(db, seller, P12EconomyService.OP_CASH_EXCHANGE_GOLD_LIST, new byte[0]));
+      check(clampedList.totalGoldCount() == Integer.MAX_VALUE,
+          "TotalGoldCount saturates at Integer.MAX_VALUE instead of wrapping negative");
+      Map<String, Object> clampedBuyInfo = dispatch(
+          db, seller, P12EconomyService.OP_CASH_EXCHANGE_BUY_INFO, new byte[0]);
+      check(((Number) clampedBuyInfo.get("Gold")).longValue() == 0xFFFFFFFFL
+          && ((Number) clampedBuyInfo.get("SalePrice")).longValue() == 0xFFFFFFFFL,
+          "0xC843 Gold and SalePrice saturate at 0xFFFFFFFFL");
+    } finally {
+      P12WaveRouter.shutdownBatchEngine(db);
+      P12EconomyService.clearArbitrageCache(db);
+      db.close();
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(Path.of(dbPath + "-wal"));
+      Files.deleteIfExists(Path.of(dbPath + "-shm"));
+      Files.deleteIfExists(dir);
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     String prevStockSync = System.getProperty(P12StockSaveBridge.STOCK_SYNC_FLAG);
     System.setProperty(P12StockSaveBridge.STOCK_SYNC_FLAG, "true");
@@ -273,6 +477,7 @@ public final class LoopG11CashExchangeClosureRegression {
       verifyMultiPartialFillsToCompletion(db, dao);
       verifyPartialThenCancelAndExpirySafety(db, dao);
       verifyFallbackUnregisterRejectsMissingOrder();
+      verifyListDateBoundsAndClamping();
       System.out.printf("{\"loopG11CashExchangeClosureAssertions\":%d,\"status\":\"PASS\"}%n", assertions);
     } finally {
       if (prevStockSync == null) {
