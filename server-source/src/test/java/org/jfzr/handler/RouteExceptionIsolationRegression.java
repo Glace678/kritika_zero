@@ -19,7 +19,9 @@ import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.AccountDao;
 import org.jfzr.data.dao.CharacterDao;
+import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.economy.EconomyPacketRouter;
+import org.jfzr.feature.P12AttendanceRouletteService;
 import org.jfzr.feature.P12EventSessionService;
 import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.feature.Phase9GameplayRouter;
@@ -44,6 +46,7 @@ public final class RouteExceptionIsolationRegression {
   private static final int REPLY_DISASSEMBLY = 0x4BD5;
   private static final int REPLY_REASSIGN = 0x6A3B;
   private static final int REPLY_REIDENTIFY = 0x3234;
+  private static final int REPLY_REPAIR = 0x176E;
   private static final int REPLY_NOTICE = 3695;
   private static final String REJECT = "本地交易未执行，请检查物品、条件及背包空间。";
   private static final String TRANSIENT_FAILURE = "本地交易暂时失败，请稍后重试。";
@@ -368,10 +371,13 @@ public final class RouteExceptionIsolationRegression {
       handler.onPacket(session, new Packet(OP_REPAIR, new byte[] {2}));
       List<Packet> replies = drain(channel);
       require(
-          replies.size() == 1 && replies.get(0).opcode() == REPLY_NOTICE,
+          replies.size() == 2
+              && replies.get(0).opcode() == REPLY_REPAIR
+              && new PacketReader(replies.get(0).body()).u32() == 1L
+              && replies.get(1).opcode() == REPLY_NOTICE,
           "0xD1E1 must execute normally after LoadingGate closes");
       require(
-          Arrays.equals(replies.get(0).body(), RoleListBuilder.wstr(REJECT)),
+          Arrays.equals(replies.get(1).body(), RoleListBuilder.wstr(REJECT)),
           "expected REJECT message payload after LoadingGate closes");
     } finally {
       logger.detachAppender(appender);
@@ -586,6 +592,9 @@ public final class RouteExceptionIsolationRegression {
                 + "updated_at TEXT)");
         stmt.execute("INSERT INTO game_character(id, gold, dia) VALUES(" + actor.id() + ", 0, 0)");
       }
+      long now = System.currentTimeMillis();
+      P12AttendanceRouletteService.configureEventWindow(
+          new P12WaveStateDao(ctx.database()), true, now - 60_000L, now + 60_000L);
 
       Packet roulettePacket =
           signedNativePacket(P12EventSessionService.OP_EVENT_ATTEND_ROULETTE, new byte[0]);
@@ -676,9 +685,12 @@ public final class RouteExceptionIsolationRegression {
     boolean handled = EconomyPacketRouter.tryHandle(ctx, session, new Packet(OP_REPAIR, new byte[] {2}));
     require(handled, "invalid repair packet should be handled");
     List<Packet> replies = drain(channel);
-    require(replies.size() == 1 && replies.get(0).opcode() == REPLY_NOTICE, "expected REJECT notice");
+    require(replies.size() == 2, "expected 0x176E failure result and REJECT notice for repair");
+    require(replies.get(0).opcode() == REPLY_REPAIR, "expected native repair reply 0x176E");
+    require(new PacketReader(replies.get(0).body()).u32() == 1L, "expected repair failure status 1");
+    require(replies.get(1).opcode() == REPLY_NOTICE, "expected REJECT notice");
     require(
-        Arrays.equals(replies.get(0).body(), RoleListBuilder.wstr(REJECT)),
+        Arrays.equals(replies.get(1).body(), RoleListBuilder.wstr(REJECT)),
         "expected REJECT message payload");
   }
 
@@ -707,8 +719,10 @@ public final class RouteExceptionIsolationRegression {
     handler.onPacket(session, new Packet(requestOp, new byte[] {0}));
     require(channel.isOpen() && channel.isActive(), "channel closed on transient repair failure");
     List<Packet> replies = drain(channel);
-    require(replies.size() == 1, "expected 1 notice reply for repair");
-    Packet reply = replies.get(0);
+    require(replies.size() == 2, "expected 0x176E failure result and notice reply for repair");
+    require(replies.get(0).opcode() == REPLY_REPAIR, "expected native repair reply 0x176E");
+    require(new PacketReader(replies.get(0).body()).u32() == 1L, "expected repair failure status 1");
+    Packet reply = replies.get(1);
     require(reply.opcode() == REPLY_NOTICE, "expected notice opcode 3695");
     require(
         Arrays.equals(reply.body(), RoleListBuilder.wstr(expectedMessage)),

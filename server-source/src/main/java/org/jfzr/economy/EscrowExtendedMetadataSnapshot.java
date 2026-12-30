@@ -1,7 +1,7 @@
-// 【模块职责】按 item_uid 原子快照并重绑定恢复染色、实例属性、宝石孔位、星蚀与基础属性养成 6 张表。
-// 【上游入口与下游输出】供 EscrowMetadataSnapshot 调用；读写 6 张 economy_escrow_* STRICT 快照表与对应源表。
+// 【模块职责】按 item_uid 原子快照并重绑定恢复染色、实例属性、宝石孔位、星蚀、基础属性与骰子重铸养成 7 张表。
+// 【上游入口与下游输出】供 EscrowMetadataSnapshot 调用；读写 7 张 economy_escrow_* STRICT 快照表与对应源表。
 // 【线程模型与不变量】所有读写均在调用方 BEGIN IMMEDIATE 事务内执行；同 UID 冲突、归属错配或恢复缺表均直接失败回滚。
-// 【安全修改指南（供人类与轻量 AI 阅读）】变更 6 张源表列结构后同步更新本类并运行 PhaseDEconomyRegression 与 ZenithLedgerRegression。
+// 【安全修改指南（供人类与轻量 AI 阅读）】变更 7 张源表列结构后同步更新本类并运行 PhaseDEconomyRegression 与 ZenithLedgerRegression。
 
 package org.jfzr.economy;
 
@@ -51,7 +51,13 @@ final class EscrowExtendedMetadataSnapshot {
           "instance_id",
           true,
           "base_status_id,current_value,increase_steps,override_count,"
-              + "block_expiration_ms,updated_at"));
+              + "block_expiration_ms,updated_at"),
+      new TableSpec(
+          "economy_escrow_dice_reforge",
+          "p12_dice_reforge_state",
+          "instance_id",
+          true,
+          "option_slot,event_option_id,reforge_count,updated_at"));
 
   private EscrowExtendedMetadataSnapshot() {}
 
@@ -123,18 +129,66 @@ final class EscrowExtendedMetadataSnapshot {
           updated_at INTEGER NOT NULL
         ) STRICT
         """);
+    ensureP12ReforgeTables(stmt);
+  }
+
+  private static void ensureP12ReforgeTables(Statement stmt) throws SQLException {
+    stmt.execute("""
+        CREATE TABLE IF NOT EXISTS economy_escrow_dice_reforge (
+          item_uid INTEGER NOT NULL,
+          option_slot INTEGER NOT NULL,
+          event_option_id TEXT NOT NULL,
+          reforge_count INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL,
+          PRIMARY KEY(item_uid, option_slot)
+        ) STRICT
+        """);
+  }
+
+  static boolean hasSnapshot(Connection connection, long itemUid) throws SQLException {
+    for (TableSpec spec : SPECS) {
+      if (TradeModels.tableExists(connection, spec.snapshotTable())
+          && EscrowMetadataSnapshot.count(
+                  connection,
+                  "SELECT count(*) FROM " + spec.snapshotTable() + " WHERE item_uid=?",
+                  itemUid)
+              != 0L) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  static void rekey(Connection connection, long oldUid, long newUid) throws SQLException {
+    if (oldUid == newUid) {
+      return;
+    }
+    for (TableSpec spec : SPECS) {
+      if (TradeModels.tableExists(connection, spec.snapshotTable())) {
+        EconomyTransaction.change(
+            connection,
+            "UPDATE " + spec.snapshotTable() + " SET item_uid=? WHERE item_uid=?",
+            newUid,
+            oldUid);
+      }
+    }
+  }
+
+  static void discard(Connection connection, long itemUid) throws SQLException {
+    for (TableSpec spec : SPECS) {
+      if (TradeModels.tableExists(connection, spec.snapshotTable())) {
+        EconomyTransaction.change(
+            connection,
+            "DELETE FROM " + spec.snapshotTable() + " WHERE item_uid=?",
+            itemUid);
+      }
+    }
   }
 
   static void rejectExistingSnapshots(Connection connection, long itemUid) throws SQLException {
-    for (TableSpec spec : SPECS) {
-      long existing = EscrowMetadataSnapshot.count(
-          connection,
-          "SELECT count(*) FROM " + spec.snapshotTable() + " WHERE item_uid=?",
-          itemUid);
-      if (existing != 0L) {
-        throw new IllegalStateException(
-            "Escrow metadata snapshot already exists for UID: " + itemUid);
-      }
+    if (hasSnapshot(connection, itemUid)) {
+      throw new IllegalStateException(
+          "Escrow metadata snapshot already exists for UID: " + itemUid);
     }
   }
 

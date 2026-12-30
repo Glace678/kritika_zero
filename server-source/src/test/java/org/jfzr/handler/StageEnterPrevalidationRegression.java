@@ -159,6 +159,11 @@ public final class StageEnterPrevalidationRegression {
       stmt.execute("CREATE TABLE IF NOT EXISTS character_dungeon_entry(character_id INTEGER,"
           + " stage_id TEXT, difficulty TEXT, origin_village TEXT, origin_sector TEXT,"
           + " origin_x REAL, origin_y REAL, origin_z REAL, entered_at INTEGER)");
+      stmt.execute("CREATE TABLE IF NOT EXISTS fatigue_rule(id INTEGER PRIMARY KEY, base_max INTEGER NOT NULL)");
+      stmt.execute("INSERT OR IGNORE INTO fatigue_rule(id, base_max) VALUES(1, 70)");
+      stmt.execute("CREATE TABLE IF NOT EXISTS character_fatigue(character_id INTEGER PRIMARY KEY,"
+          + " business_day TEXT NOT NULL, base_spent INTEGER NOT NULL DEFAULT 0,"
+          + " membership_spent INTEGER NOT NULL DEFAULT 0)");
     }
   }
 

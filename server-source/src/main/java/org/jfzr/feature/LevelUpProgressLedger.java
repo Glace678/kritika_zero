@@ -46,19 +46,96 @@ final class LevelUpProgressLedger {
     }
     ensureSchema(conn);
     int pointsDelta = Math.multiplyExact(levelsGained, POINTS_PER_LEVEL);
+    int initialPoints =
+        hasLedgerRow(conn, characterId)
+            ? pointsDelta
+            : computeInitialPoints(conn, characterId, levelsGained, pointsDelta, businessDay);
     String sql =
         "INSERT INTO progression_levelup_state(character_id,last_levelup_day,levelup_points,updated_at) "
             + "VALUES(?,?,?,?) ON CONFLICT(character_id) DO UPDATE SET "
             + "last_levelup_day=CASE WHEN excluded.last_levelup_day > progression_levelup_state.last_levelup_day "
             + "THEN excluded.last_levelup_day ELSE progression_levelup_state.last_levelup_day END,"
-            + "levelup_points=progression_levelup_state.levelup_points + excluded.levelup_points,"
+            + "levelup_points=progression_levelup_state.levelup_points + ?,"
             + "updated_at=excluded.updated_at";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, characterId);
       ps.setString(2, businessDay.toString());
-      ps.setInt(3, pointsDelta);
+      ps.setInt(3, initialPoints);
       ps.setLong(4, System.currentTimeMillis() / 1000L);
+      ps.setInt(5, pointsDelta);
       ps.executeUpdate();
+    }
+  }
+
+  private static boolean hasLedgerRow(Connection conn, long characterId) throws SQLException {
+    String sql = "SELECT 1 FROM progression_levelup_state WHERE character_id=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
+  }
+
+  private static int computeInitialPoints(
+      Connection conn, long characterId, int levelsGained, int pointsDelta, LocalDate businessDay)
+      throws SQLException {
+    int expEventPoints = readExpEventPoints(conn, characterId);
+    if (expEventPoints <= 0) {
+      return pointsDelta;
+    }
+    if (latestExpEventMatchesCurrent(conn, characterId, levelsGained, businessDay)) {
+      return Math.max(expEventPoints, pointsDelta);
+    }
+    return Math.addExact(expEventPoints, pointsDelta);
+  }
+
+  private static boolean latestExpEventMatchesCurrent(
+      Connection conn, long characterId, int levelsGained, LocalDate businessDay)
+      throws SQLException {
+    boolean hasCreatedAt = hasColumn(conn, "character_exp_event", "created_at");
+    String sql =
+        hasCreatedAt
+            ? "SELECT old_level, new_level, created_at FROM character_exp_event "
+                + "WHERE character_id=? AND new_level > old_level ORDER BY rowid DESC LIMIT 1"
+            : "SELECT old_level, new_level FROM character_exp_event "
+                + "WHERE character_id=? AND new_level > old_level ORDER BY rowid DESC LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          return false;
+        }
+        int newLevel = rs.getInt(2);
+        if (newLevel - rs.getInt(1) != levelsGained) {
+          return false;
+        }
+        if (hasCreatedAt && !matchesOptionalBusinessDay(rs.getString(3), businessDay)) {
+          return false;
+        }
+        return !isBehindCharacterLevel(conn, characterId, newLevel);
+      }
+    }
+  }
+
+  private static boolean matchesOptionalBusinessDay(String createdAt, LocalDate businessDay) {
+    if (createdAt == null || createdAt.isBlank()) {
+      return true;
+    }
+    return matchesBusinessDay(createdAt, businessDay.toString());
+  }
+
+  private static boolean isBehindCharacterLevel(
+      Connection conn, long characterId, int eventNewLevel) throws SQLException {
+    if (!hasColumn(conn, "game_character", "level")) {
+      return false;
+    }
+    String sql = "SELECT level FROM game_character WHERE id=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() && eventNewLevel < rs.getInt(1);
+      }
     }
   }
 

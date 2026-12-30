@@ -65,7 +65,7 @@ public final class ServerEntry {
     importFresh(ServerConfig.load());
   }
 
-  private static void importFresh(ServerConfig config) throws Exception {
+  static void importFresh(ServerConfig config) throws Exception {
     Path root = Path.of(config.effectiveResourceRoot()).toAbsolutePath().normalize();
     Path catalog = root.resolve("Common/Database");
     if (!Files.isDirectory(catalog)) {
