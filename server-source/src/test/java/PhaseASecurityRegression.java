@@ -1252,7 +1252,9 @@ public final class PhaseASecurityRegression {
     handler.onPacket(lobby, new Packet(43611, new byte[0]));
     check(drainOpcodes(channel).contains(60229), "unselected OP_REQUEST_SERVER_TIME allowed");
     handler.onPacket(lobby, new Packet(30099, new byte[0]));
-    check(drainOpcodes(channel).contains(46965), "unselected OP_CASH_PRODUCT_LIST allowed");
+    check(drainOpcodes(channel).isEmpty(), "unselected OP_CASH_PRODUCT_LIST blocked");
+    handler.onPacket(lobby, new Packet(0x97DB, new byte[0]));
+    check(drainOpcodes(channel).isEmpty(), "unselected OP_GATEWAY_COMMAND blocked");
     handler.onPacket(lobby, new Packet(0x80EA, signedEmptyEnvelope(0x80EA)));
     check(!drainOpcodes(channel).isEmpty(), "unselected gateway.settings 0x80EA allowed");
   }
