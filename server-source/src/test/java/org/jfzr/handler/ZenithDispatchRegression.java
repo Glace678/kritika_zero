@@ -46,7 +46,9 @@ public final class ZenithDispatchRegression {
   private static final BitSet DENY = codes(
       0x0019, 0x764e, 0xa528, 0x35df, 0x38f0, 0xa14c, 0xd9d9, 0xdce6);
   private static final BitSet PRE_CHARACTER = codes(
-      4761, 0xD102, 0xF707, 46725, 58300, 52247, 36015, 27262, 14686, 43611, 48859, 0x97DB, 30099, 0x80EA);
+      4761, 0xD102, 0xF707, 46725, 58300, 52247, 36015, 27262, 14686, 43611, 48859,
+      0x22E7, 0x3B22, 0x6995, 0x85BE, 0x9E2C, 0xD30B,
+      0x97DB, 30099, 0x80EA);
   private static final BitSet LOADING_ALLOWED = codes(
       65175, 36188, 36915, 2828, 53775, 37951, 43611, 4761, 0xD102, 0xF707, 46725, 58300, 0x97DB);
   private static final int SPACE = 65536;
@@ -193,7 +195,9 @@ public final class ZenithDispatchRegression {
         throw new AssertionError("wrong requiresCharacter gate: " + op + " " + target.name());
       }
       if (allowPreChar) {
-        if (!"direct".equals(kind)) {
+        boolean allowedBinary =
+            "binary".equals(kind) && OpcodeCatalog.isPreCharacterSecondPassword(op);
+        if (!"direct".equals(kind) && !allowedBinary) {
           throw new AssertionError("pre-character opcode is not direct: " + op);
         }
         preCharacter++;
