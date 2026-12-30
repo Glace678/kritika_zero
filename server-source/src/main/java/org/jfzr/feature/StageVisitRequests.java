@@ -77,6 +77,7 @@ final class StageVisitRequests {
       int opcode,
       Packet packet,
       Map<String, Object> overrides) {
+    StageLobbyStateStore.observeSession(clientSession);
     int serial = clientSession.playerSerial();
     if (opcode == OP_AVAILABLE_START_STAGE) {
       handleAvailableStartStage(stateDao, characterId, clientSession, overrides);
@@ -88,7 +89,11 @@ final class StageVisitRequests {
     }
     if (opcode == OP_STAGE_RESTART_READY) {
       handleStageRestartReady(stateDao, characterId, clientSession, serial, packet, overrides);
-      if (Integer.valueOf(0).equals(overrides.get("Result"))) {
+      boolean confirmedReady =
+          Integer.valueOf(0).equals(overrides.get("Result"))
+              && overrides.get("ReadyState") instanceof Number readyState
+              && readyState.intValue() > 0;
+      if (confirmedReady) {
         StageG12LifecycleBridge.closeWatchableRoom(stateDao, clientSession, characterId);
       }
       return true;
@@ -198,6 +203,7 @@ final class StageVisitRequests {
       int opcode,
       Packet packet,
       Map<String, Object> overrides) {
+    StageLobbyStateStore.observeSession(clientSession);
     if (opcode == OP_SELECT_CHAOS_DIFFICULTY) {
       StageLobbyStateStore.handleSelectChaosDifficulty(stateDao, characterId, packet);
       return;
@@ -221,7 +227,7 @@ final class StageVisitRequests {
       return;
     }
     if (opcode == OP_WATCH_STAGE) {
-      StageLobbyStateStore.handleWatchStage(stateDao, characterId, packet, overrides);
+      StageLobbyStateStore.handleWatchStage(stateDao, characterId, clientSession, packet, overrides);
       return;
     }
     if (opcode == OP_TRANSFORM_MONSTER) {
@@ -258,8 +264,7 @@ final class StageVisitRequests {
       return;
     }
     if (opcode == OP_TELEPORT_GUIDE_POPUP) {
-      stateDao.incrementProgressionLevel(characterId, "teleport_guide_popups", "OK", 1);
-      overrides.put("Result", 0);
+      handleTeleportGuidePopup(stateDao, characterId, clientSession, overrides);
       return;
     }
     if (opcode == OP_REQUEST_RECHALLENGE) {
@@ -287,6 +292,24 @@ final class StageVisitRequests {
       stateDao.incrementProgressionLevel(
           characterId, "stage_event_" + Integer.toHexString(opcode), "OK", 1);
     }
+  }
+
+  private static void handleTeleportGuidePopup(
+      P12WaveStateDao stateDao,
+      int characterId,
+      Session clientSession,
+      Map<String, Object> overrides) {
+    if (stateDao == null || characterId <= 0 || !StageLobbyStateStore.canShowTeleportGuidePopup(clientSession)) {
+      overrides.put("Result", 1);
+      return;
+    }
+    if (stateDao.loadProgressionLevel(characterId, "role_change_ready", 0) != 0) {
+      overrides.put("Result", 1);
+      return;
+    }
+    String guideContext = StageLobbyStateStore.resolveTeleportGuideContext(clientSession);
+    stateDao.upsertProgressionState(characterId, "teleport_guide_popups", guideContext, 1);
+    overrides.put("Result", 0);
   }
 
   static Packet buildSectorEventPush(int eventHash, int state) {
