@@ -463,9 +463,16 @@ public final class P12EventSessionService {
             });
 
     switch (opcode) {
-      case OP_CREATE_SECOND_PWD -> overrides.put("Result", outcome.result());
+      case OP_CREATE_SECOND_PWD -> {
+        if (outcome.success() && clientSession != null) {
+          clientSession.secondPasswordRequired(true);
+          clientSession.secondPasswordAuthenticated(false);
+        }
+        overrides.put("Result", outcome.result());
+      }
       case OP_AUTH_SECOND_PWD -> {
         if (outcome.success() && clientSession != null) {
+          clientSession.secondPasswordRequired(true);
           clientSession.secondPasswordAuthenticated(true);
         }
         overrides.put("RetryCount", outcome.retryCount());
@@ -474,21 +481,30 @@ public final class P12EventSessionService {
       }
       case OP_DELETE_SECOND_PWD -> {
         if (outcome.success() && clientSession != null) {
+          clientSession.secondPasswordRequired(false);
           clientSession.secondPasswordAuthenticated(false);
         }
         overrides.put("RetryCount", outcome.retryCount());
         overrides.put("Result", outcome.result());
       }
       case OP_CHANGE_SECOND_PWD -> {
+        if (outcome.success() && clientSession != null) {
+          clientSession.secondPasswordRequired(true);
+          clientSession.secondPasswordAuthenticated(true);
+        }
         overrides.put("RetryCount", outcome.retryCount());
         overrides.put("Result", outcome.result());
       }
       case OP_RESET_SECOND_PWD -> {
+        if (outcome.success() && clientSession != null) {
+          clientSession.secondPasswordRequired(true);
+        }
         overrides.put("ResetDateTime", outcome.resetDateTimeMicros());
         overrides.put("IsSuccess", outcome.success());
       }
       case OP_DELETE_SECOND_PWD_RESET -> {
         if (outcome.success() && clientSession != null) {
+          clientSession.secondPasswordRequired(false);
           clientSession.secondPasswordAuthenticated(false);
         }
         overrides.put("IsSuccess", outcome.success());

@@ -42,6 +42,7 @@ public final class Session {
   private volatile boolean handshakeDone;
   private volatile boolean cryptEnabled;
   private volatile boolean loginBatchSent;
+  private volatile boolean secondPasswordRequired;
   private volatile boolean secondPasswordAuthenticated;
   private volatile boolean revoked;
   private final AtomicBoolean sharedStateCleaned = new AtomicBoolean(false);
@@ -295,6 +296,7 @@ public final class Session {
   public void accountId(long inputAccountId) {
     if (this.accountId != inputAccountId) {
       discardAccountMana();
+      this.secondPasswordRequired = false;
       this.secondPasswordAuthenticated = false;
     }
     this.accountId = inputAccountId;
@@ -308,6 +310,7 @@ public final class Session {
     String next = accountName == null ? "" : accountName;
     if (!this.account.equals(next)) {
       discardAccountMana();
+      this.secondPasswordRequired = false;
       this.secondPasswordAuthenticated = false;
       if (!this.account.isEmpty() || next.isEmpty()) {
         this.accountId = -1L;
@@ -431,6 +434,14 @@ public final class Session {
     this.loginBatchSent = inputLoginBatchSent;
   }
 
+  public boolean secondPasswordRequired() {
+    return this.secondPasswordRequired;
+  }
+
+  public void secondPasswordRequired(boolean required) {
+    this.secondPasswordRequired = required;
+  }
+
   public boolean secondPasswordAuthenticated() {
     return this.secondPasswordAuthenticated;
   }
@@ -441,6 +452,7 @@ public final class Session {
 
   public void revoke() {
     this.revoked = true;
+    this.secondPasswordRequired = false;
     this.secondPasswordAuthenticated = false;
   }
 

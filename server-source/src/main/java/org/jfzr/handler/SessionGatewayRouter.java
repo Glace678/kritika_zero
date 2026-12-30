@@ -95,6 +95,7 @@ final class SessionGatewayRouter {
 
   static void onSwitchChannel(GameHandler game, Session clientSession, Packet packet) {
     log.info("[Game] Accepted channel handoff");
+    syncSecondPasswordRequirement(game, clientSession);
     if (!StagePresentationFrames.legacyReplayFallback()) {
       sendDynamicChannelHandoff(game, clientSession);
       FeatureCommandRouter.registerAvailableQuests(game, clientSession, false);
@@ -149,8 +150,21 @@ final class SessionGatewayRouter {
     }
     long accountId = StagePresentationFrames.resolveDbAccountId(game, clientSession);
     int state = accountId > 0L ? new SessionValuesDao(game.ctx.database()).secondPasswordState(accountId) : 3;
+    clientSession.secondPasswordRequired(state == SessionValuesDao.SECOND_PASSWORD_STATE_CONFIGURED);
     Packet reply = NativeScalarCodec.encode(61336, Map.of("SecondPasswordState", state));
     game.ctx.sendPacket(clientSession, reply);
+  }
+
+  static void syncSecondPasswordRequirement(GameHandler game, Session clientSession) {
+    if (clientSession == null) {
+      return;
+    }
+    long accountId = StagePresentationFrames.resolveDbAccountId(game, clientSession);
+    boolean required =
+        accountId > 0L
+            && new SessionValuesDao(game.ctx.database()).secondPasswordState(accountId)
+                == SessionValuesDao.SECOND_PASSWORD_STATE_CONFIGURED;
+    clientSession.secondPasswordRequired(required);
   }
 
   private static Packet legacyFramePacket(GameHandler game, Session session, int frameIndex) {

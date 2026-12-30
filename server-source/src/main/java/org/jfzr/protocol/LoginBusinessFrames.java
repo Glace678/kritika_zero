@@ -388,6 +388,9 @@ public final class LoginBusinessFrames {
 
       session.account(account);
       session.accountId(row.id());
+      int secondPasswordState = new SessionValuesDao(this.db).secondPasswordState(row.id());
+      session.secondPasswordRequired(
+          secondPasswordState == SessionValuesDao.SECOND_PASSWORD_STATE_CONFIGURED);
       return true;
     } catch (IllegalArgumentException ex) {
       return false;

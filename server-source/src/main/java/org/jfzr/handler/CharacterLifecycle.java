@@ -19,6 +19,10 @@ import static org.jfzr.handler.GameHandler.log;
 
 final class CharacterLifecycle {
   static void onCreatePlayer(GameHandler game, Session clientSession, Packet packet) {
+    if (GameHandler.rejectIfSecondPasswordRequired(
+        game, clientSession, OpcodeCatalog.OP_CREATE_PLAYER, packet)) {
+      return;
+    }
     String loginName = clientSession.account();
     byte[] creationBytes = packet.body();
     String requestedName = PlayerManagement.readLeadingWString(creationBytes);
@@ -220,6 +224,10 @@ final class CharacterLifecycle {
   }
 
   static void onDeletePlayer(GameHandler game, Session clientSession, Packet packet) {
+    if (GameHandler.rejectIfSecondPasswordRequired(
+        game, clientSession, OpcodeCatalog.OP_DELETE_PLAYER, packet)) {
+      return;
+    }
     String currentAccount = clientSession.account();
     String leadingWString = PlayerManagement.readLeadingWString(packet.body());
     log.info(
@@ -327,6 +335,10 @@ final class CharacterLifecycle {
   }
 
   static void onRestorePlayer(GameHandler game, Session clientSession, Packet packet) {
+    if (GameHandler.rejectIfSecondPasswordRequired(
+        game, clientSession, OpcodeCatalog.OP_RESTORE_PLAYER, packet)) {
+      return;
+    }
     String currentAccount = clientSession.account();
     String leadingWString = PlayerManagement.readLeadingWString(packet.body());
     log.info(
