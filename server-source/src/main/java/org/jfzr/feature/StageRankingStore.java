@@ -14,6 +14,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.protocol.OpcodeHash;
 import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
@@ -23,6 +24,7 @@ import org.jfzr.session.Session;
 public final class StageRankingStore {
   public static final String BOARD_ARENA = "ARENA";
   public static final String BOARD_MONSTER_WAVE = "MONSTER_WAVE";
+  public static final String BOARD_CHAOS_TOWER = "CHAOS_TOWER";
   public static final int DEFAULT_PAGE_SIZE = 10;
   public static final int MAX_PAGE_SIZE = 100;
   public static final int MAX_CLEAR_SECTORS = 10_000;
@@ -49,6 +51,8 @@ public final class StageRankingStore {
           + "ORDER BY " + PERFORMANCE_ORDER_SQL + ", character_id ASC LIMIT ? OFFSET ?";
   public static final int ARENA_RANK_ELEM_TYPE16 = 26330;
   public static final int MONSTER_WAVE_RANK_ELEM_TYPE16 = 12713;
+  public static final int CHAOS_TOWER_RANK_ELEM_TYPE16 =
+      OpcodeHash.hash16("Apple::ChaosTowerRankInfo");
 
   private static final String CREATE_TABLE_SQL =
       "CREATE TABLE IF NOT EXISTS g12_stage_wave_rank ("
@@ -129,6 +133,26 @@ public final class StageRankingStore {
     return recordClear(
         dao, BOARD_MONSTER_WAVE, characterId, playerName, classType, level,
         waveCount, scorePoint, clearTimeMs, dps, overcome);
+  }
+
+  public static boolean recordChaosTowerClear(
+      P12WaveStateDao dao, int characterId, String playerName, int classType, int level,
+      int highestFloor, int scorePoint, long clearTimeMs, long dps, boolean overcome) {
+    return recordClear(
+        dao, BOARD_CHAOS_TOWER, characterId, playerName, classType, level,
+        highestFloor, scorePoint, clearTimeMs, dps, overcome);
+  }
+
+  public static byte[] encodeChaosTowerEntry(StageRankEntry entry) {
+    return new PacketWriter()
+        .u32(entry.rank())
+        .u64(entry.characterId())
+        .bytes(RoleListBuilder.wstr(entry.playerName()))
+        .u32(entry.classType())
+        .u32(entry.level())
+        .u32(entry.clearSectorCount())
+        .u64(entry.clearTimeMs())
+        .toByteArray();
   }
 
   private static boolean recordClear(
