@@ -1,0 +1,324 @@
+import io.netty.channel.embedded.EmbeddedChannel;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import org.jfzr.feature.room.RoomInviteLobbyService;
+import org.jfzr.party.PartyModels;
+import org.jfzr.party.PartyModels.LootRule;
+import org.jfzr.party.PartyModels.MemberSnapshot;
+import org.jfzr.party.PartyModels.PartySnapshot;
+import org.jfzr.party.PartyModels.Status;
+import org.jfzr.party.PartyRuntimeService;
+import org.jfzr.protocol.FrameCodec;
+import org.jfzr.protocol.OpcodeHash;
+import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketReader;
+import org.jfzr.protocol.PacketWriter;
+import org.jfzr.protocol.RoleBusinessFrames;
+import org.jfzr.session.Session;
+import org.jfzr.session.SessionManager;
+import org.jfzr.session.Stage;
+
+public final class PartyLimitsAndFrameBudgetRegression {
+  public static void main(String[] args) {
+    testCreateAndChangeRejectInvalidInputs();
+    testWStringReadAndWriteBounds();
+    testPaginationClampingAndOverflowSafety();
+    testEncodePartyInfoListResultFrameBudget();
+    System.out.println("PASS: PartyLimitsAndFrameBudgetRegression");
+  }
+
+  private static Session makeSession(SessionManager sm, int charId, String name) {
+    var ch = new EmbeddedChannel();
+    var s = new Session("s-" + charId, ch, Stage.GAME);
+    s.account(name);
+    s.characterId(charId);
+    s.playerSerial(100 + charId);
+    s.villageEntry(true);
+    s.currentStage("TownA");
+    s.combatSector("S1");
+    s.identityFrameSent(true);
+    s.villageASent(true);
+    s.sceneIdentity(new RoleBusinessFrames.Scene(
+        100 + charId, 1, 1, "town", 0f, 0f, 0f, 0f, 0f, 1f, 1f, 1f, 1f, charId, false, true));
+    sm.add(s);
+    return s;
+  }
+
+  private static void testCreateAndChangeRejectInvalidInputs() {
+    SessionManager sessions = new SessionManager();
+    Map<Integer, List<Packet>> rx = new HashMap<>();
+    PartyRuntimeService parties = new PartyRuntimeService(
+        sessions,
+        new RoomInviteLobbyService(),
+        st -> true,
+        (peer, pkt) -> rx.computeIfAbsent(peer.characterId(), k -> new ArrayList<>()).add(pkt));
+    Session alice = makeSession(sessions, 1, "Alice");
+
+    List<String> badTexts = List.of(
+        "A".repeat(17_000),
+        "A".repeat(PartyModels.MAX_TITLE_LENGTH + 1),
+        "Hello\r\nWorld",
+        "Bad\u0000Null",
+        "Bad\u001FCtrl",
+        "Bad\u007FDel",
+        "Spoof\u202ERLO",
+        "Spoof\u202ALRE",
+        "Spoof\u2066LRI",
+        "Spoof\u2069PDI",
+        "Spoof\u200ELRM",
+        "Spoof\u200FRLM");
+
+    for (String bad : badTexts) {
+      rx.clear();
+      var res = parties.createParty(alice, bad, "TownA", 101, "TownA", 1, 4, "", false);
+      check(res.status() == Status.INVALID_STATE && res.code() == 9,
+          "createParty must reject bad title: len=" + bad.length());
+      check(parties.getMyPartyInfo(1) == null, "rejected createParty must not mutate PartyState");
+      assertResultBlock(rx.get(1), PartyModels.OP_S2C_CREATE_PARTY_RESULT, 9, "INVALID_PARTY_INFO");
+    }
+
+    rx.clear();
+    var badRegion = parties.createParty(
+        alice, "Valid", "R".repeat(PartyModels.MAX_REGION_LENGTH + 1), 101, "TownA", 1, 4, "", false);
+    check(badRegion.status() == Status.INVALID_STATE, "oversized region rejected");
+    assertResultBlock(rx.get(1), PartyModels.OP_S2C_CREATE_PARTY_RESULT, 9, "INVALID_PARTY_INFO");
+
+    rx.clear();
+    var badPassword = parties.createParty(
+        alice, "Valid", "TownA", 101, "TownA", 1, 4, "P".repeat(PartyModels.MAX_PASSWORD_LENGTH + 1), false);
+    check(badPassword.status() == Status.INVALID_STATE, "oversized password rejected");
+    assertResultBlock(rx.get(1), PartyModels.OP_S2C_CREATE_PARTY_RESULT, 9, "INVALID_PARTY_INFO");
+
+    rx.clear();
+    var badDiff = parties.createParty(alice, "Valid", "TownA", 101, "TownA", -1, 4, "", false);
+    check(badDiff.status() == Status.INVALID_STATE, "negative difficulty rejected");
+    assertResultBlock(rx.get(1), PartyModels.OP_S2C_CREATE_PARTY_RESULT, 9, "INVALID_PARTY_INFO");
+
+    // Valid null/empty fields and CJK/ASCII boundary values must succeed.
+    var nullOk = parties.createParty(alice, null, null, 101, "TownA", 0, 4, null, false);
+    check(nullOk.status() == Status.OK, "null title/region/password and difficulty=0 must succeed");
+    int serial = nullOk.party().partySerial();
+
+    String maxTitle = "队伍".repeat(32); // 64 UTF-16 chars
+    String maxRegion = "R".repeat(PartyModels.MAX_REGION_LENGTH);
+    String maxPass = "P".repeat(PartyModels.MAX_PASSWORD_LENGTH);
+    var validEdit = parties.changePartyInfo(alice, serial, maxTitle, maxRegion, 101, 2, 4, maxPass, true);
+    check(validEdit.status() == Status.OK, "boundary valid changePartyInfo must succeed");
+    check(maxTitle.equals(parties.getPartyInfo(serial).title()), "title updated to boundary value");
+
+    for (String bad : List.of("X".repeat(17_000), "Line\r\nBreak", "Bidi\u202EAttack")) {
+      rx.clear();
+      var editBad = parties.changePartyInfo(alice, serial, bad, "TownA", 101, 2, 4, "", false);
+      check(editBad.status() == Status.INVALID_STATE && editBad.code() == 9,
+          "changePartyInfo must reject bad title: len=" + bad.length());
+      assertResultBlock(
+          rx.get(1), PartyModels.OP_S2C_CHANGE_PARTY_INFO_RESULT, 9, "INVALID_PARTY_INFO");
+      check(maxTitle.equals(parties.getPartyInfo(serial).title()),
+          "rejected changePartyInfo must preserve existing title");
+    }
+
+    rx.clear();
+    var editNegDiff = parties.changePartyInfo(alice, serial, "Ok", "TownA", 101, -5, 4, "", false);
+    check(editNegDiff.status() == Status.INVALID_STATE, "changePartyInfo rejects negative difficulty");
+    assertResultBlock(
+        rx.get(1), PartyModels.OP_S2C_CHANGE_PARTY_INFO_RESULT, 9, "INVALID_PARTY_INFO");
+  }
+
+  private static void testWStringReadAndWriteBounds() {
+    PacketWriter exactW = new PacketWriter();
+    String exact512 = "K".repeat(PartyModels.MAX_WSTRING_CHARS);
+    PartyModels.writeWString(exactW, exact512);
+    check(exact512.equals(PartyModels.readWString(new PacketReader(exactW.toByteArray()))),
+        "512-char wstring round-trips cleanly");
+
+    // Raw oversized wire wstring (513 chars and 17000 chars) must fail readWString.
+    for (int len : new int[] {PartyModels.MAX_WSTRING_CHARS + 1, 17_000}) {
+      PacketWriter raw = new PacketWriter();
+      raw.u16(len + 1);
+      raw.bytes("A".repeat(len).getBytes(StandardCharsets.UTF_16LE));
+      raw.u16(0);
+      boolean threw = false;
+      try {
+        PartyModels.readWString(new PacketReader(raw.toByteArray()));
+      } catch (IllegalArgumentException expected) {
+        threw = true;
+      }
+      check(threw, "readWString must throw on oversized length " + len);
+    }
+
+    // writeWString must prevent u16 wraparound (> 0xFFFF) and truncate safely to MAX_WSTRING_CHARS.
+    PacketWriter hugeW = new PacketWriter();
+    PartyModels.writeWString(hugeW, "Z".repeat(70_000));
+    String decodedHuge = PartyModels.readWString(new PacketReader(hugeW.toByteArray()));
+    check(decodedHuge.length() == PartyModels.MAX_WSTRING_CHARS,
+        "70000-char writeWString must truncate to MAX_WSTRING_CHARS without u16 wraparound");
+
+    // Surrogate pair straddling MAX_WSTRING_CHARS must not leave a dangling high surrogate.
+    String emoji = "\uD83D\uDE80";
+    String boundarySurrogate = "A".repeat(PartyModels.MAX_WSTRING_CHARS - 1) + emoji;
+    PacketWriter surrW = new PacketWriter();
+    PartyModels.writeWString(surrW, boundarySurrogate);
+    String decodedSurr = PartyModels.readWString(new PacketReader(surrW.toByteArray()));
+    check(decodedSurr.length() == PartyModels.MAX_WSTRING_CHARS - 1
+            && !Character.isHighSurrogate(decodedSurr.charAt(decodedSurr.length() - 1)),
+        "writeWString must not split a UTF-16 surrogate pair");
+  }
+
+  private static void testPaginationClampingAndOverflowSafety() {
+    SessionManager sessions = new SessionManager();
+    Map<Integer, List<Packet>> rx = new HashMap<>();
+    PartyRuntimeService parties = new PartyRuntimeService(
+        sessions,
+        new RoomInviteLobbyService(),
+        st -> true,
+        (peer, pkt) -> rx.computeIfAbsent(peer.characterId(), k -> new ArrayList<>()).add(pkt));
+
+    int totalParties = 35;
+    for (int i = 1; i <= totalParties; i++) {
+      Session leader = makeSession(sessions, i, "Leader" + i);
+      var res = parties.createParty(
+          leader, "Party-" + i, "TownA", 101, "TownA", 1, 4, "", false);
+      check(res.status() == Status.OK, "party " + i + " created");
+    }
+
+    var directClamped = parties.listParties("TownA", 101, 0, 10_000);
+    check(directClamped.size() == PartyModels.MAX_LIST_PER_PAGE,
+        "direct listParties perPage=10000 must clamp to " + PartyModels.MAX_LIST_PER_PAGE
+            + ", got " + directClamped.size());
+    check(parties.listParties("TownA", 101, 0, 0).size() == 1, "perPage=0 clamps to 1");
+    check(parties.listParties("TownA", 101, -5, 10).size() == 10, "negative pageIdx clamps to 0");
+    check(parties.listParties("TownA", 101, Integer.MAX_VALUE, 10_000).isEmpty(),
+        "extreme pageIdx must not overflow");
+
+    Session viewer = makeSession(sessions, 999, "Viewer");
+    rx.clear();
+    PacketWriter listW = new PacketWriter().u32(10_000).u32(0).u8(0);
+    PartyModels.writeWString(listW, "");
+    listW.u32(0);
+    PartyModels.writeWString(listW, "TownA");
+    listW.u32(101);
+    check(parties.handle(viewer, new Packet(PartyModels.OP_C2S_REQUEST_PARTY_INFO_LIST, listW.toByteArray())),
+        "wire list request handled");
+
+    List<Packet> viewerPackets = rx.getOrDefault(999, List.of());
+    check(viewerPackets.size() == 1
+            && viewerPackets.get(0).opcode() == PartyModels.OP_S2C_PARTY_INFO_LIST_RESULT,
+        "expected single 0x1691 packet");
+    Packet listPkt = viewerPackets.get(0);
+    byte[] framed = FrameCodec.packetBuffer(FrameCodec.HASH_NETSTREAM, listPkt.opcode(), listPkt.body());
+    check(listPkt.body().length <= 65529 && framed.length == listPkt.body().length + 6,
+        "wire list packet must fit FrameCodec limit");
+
+    DecodedList decoded = decodePartyList(listPkt.body());
+    check(decoded.entryCount == PartyModels.MAX_LIST_PER_PAGE && decoded.totalCount == totalParties,
+        "wire perPage=10000 clamped to " + PartyModels.MAX_LIST_PER_PAGE
+            + " while preserving totalCount=" + totalParties);
+  }
+
+  private static void testEncodePartyInfoListResultFrameBudget() {
+    List<PartySnapshot> massivePage = new ArrayList<>();
+    String title = "T".repeat(PartyModels.MAX_TITLE_LENGTH);
+    String region = "R".repeat(PartyModels.MAX_REGION_LENGTH);
+    String longStage = "Stage_".repeat(20);
+    String longMember = "MemberName_".repeat(12);
+    String longVillage = "Village_".repeat(15);
+
+    for (int i = 0; i < 120; i++) {
+      List<MemberSnapshot> members = new ArrayList<>();
+      for (int m = 0; m < 4; m++) {
+        int charId = i * 4 + m + 1;
+        members.add(new MemberSnapshot(
+            charId, 1000 + charId, longMember + charId, 1, 70, 5000L, 5000L, 1000, 1000,
+            longVillage, false, false, "", 12345L, 999, 100));
+      }
+      massivePage.add(new PartySnapshot(
+          i + 1, "RM" + i, title, region, 101, longStage, 3, 4, true, false,
+          LootRule.FREE_FOR_ALL, members.get(0).characterId(), members.get(0).name(),
+          false, 0, List.copyOf(members)));
+    }
+
+    Packet pkt = PartyModels.encodePartyInfoListResult(massivePage, massivePage.size(), 1);
+    check(pkt.body().length <= PartyModels.MAX_LIST_FRAME_BYTES && pkt.body().length <= 65529,
+        "encoded list body must stay within MAX_LIST_FRAME_BYTES, got " + pkt.body().length);
+
+    byte[] wireFrame = FrameCodec.packetBuffer(FrameCodec.HASH_NETSTREAM, pkt.opcode(), pkt.body());
+    check(wireFrame.length == pkt.body().length + 6, "FrameCodec.packetBuffer must succeed");
+
+    DecodedList decoded = decodePartyList(pkt.body());
+    check(decoded.entryCount > 0 && decoded.entryCount < massivePage.size(),
+        "frame budget must truncate oversized page cleanly, entryCount=" + decoded.entryCount);
+    check(decoded.totalCount == massivePage.size(),
+        "totalCount must remain unchanged after frame-budget truncation");
+  }
+
+  private record DecodedList(int entryCount, int totalCount) {}
+
+  private static DecodedList decodePartyList(byte[] body) {
+    PacketReader r = new PacketReader(body);
+    check(r.u16() == PartyModels.TAG_PARTY_LIST_FIELD, "list field tag");
+    check(r.u16() == PartyModels.TAG_ARRAY_TYPE, "list array type");
+    int count = (int) r.u32();
+    for (int i = 0; i < count; i++) {
+      check(r.u16() == OpcodeHash.hash16("item_" + i), "sequential item_" + i + " tag");
+      check(r.u16() == PartyModels.TAG_PARTY_INFO_TYPE, "party info item type");
+      skipPartyInfoFields(r);
+    }
+    int totalCount = (int) r.u32();
+    check(r.remaining() == 0, "no trailing unread bytes in party list packet");
+    return new DecodedList(count, totalCount);
+  }
+
+  private static void skipPartyInfoFields(PacketReader r) {
+    r.u32(); // partySerial
+    PartyModels.readWString(r); // title
+    PartyModels.readWString(r); // region
+    PartyModels.readWString(r); // stageId
+    PartyModels.readWString(r); // difficulty
+    int memberCount = (int) r.u32();
+    r.u32(); // maxMemberCount
+    r.u8();  // isMyParty
+    check(r.u16() == PartyModels.TAG_PARTY_MEMBERS_FIELD, "members field tag");
+    check(r.u16() == PartyModels.TAG_ARRAY_TYPE, "members array type");
+    check((int) r.u32() == memberCount, "member array count matches");
+    for (int m = 0; m < memberCount; m++) {
+      check(r.u16() == OpcodeHash.hash16("item_" + m), "member item tag");
+      check(r.u16() == PartyModels.TAG_PARTY_MEMBER_TYPE, "member type tag");
+      r.u32(); // actorSerial
+      PartyModels.readWString(r); // name
+      r.u32(); // classType
+      r.u32(); // level
+      r.u64(); // hp
+      r.u64(); // maxHp
+      r.u32(); // mp
+      r.u32(); // maxMp
+      r.u8();  // isLeader
+      r.u8();  // ready
+      PartyModels.readWString(r); // villageId
+    }
+    r.u8(); // hasPassword
+    PartyModels.readWString(r); // benefitType
+    r.u8(); // autoAccept
+  }
+
+  private static void assertResultBlock(
+      List<Packet> packets, int expectedOpcode, int expectedCode, String expectedReason) {
+    check(packets != null && packets.size() == 1, "expected 1 rejection packet");
+    Packet pkt = packets.get(0);
+    check(pkt.opcode() == expectedOpcode, "unexpected opcode: 0x" + Integer.toHexString(pkt.opcode()));
+    PacketReader r = new PacketReader(pkt.body());
+    int code = (int) r.u32();
+    String reason = PartyModels.readWString(r);
+    check(code == expectedCode && expectedReason.equals(reason),
+        "expected code=" + expectedCode + " reason=" + expectedReason
+            + ", got code=" + code + " reason=" + reason);
+  }
+
+  private static void check(boolean cond, String msg) {
+    if (!cond) {
+      throw new AssertionError("FAIL: " + msg);
+    }
+  }
+}

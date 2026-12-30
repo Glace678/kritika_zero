@@ -82,12 +82,23 @@ final class RoomWire {
 
   private static byte[] encode(RoomSql.Room room) {
     PacketWriter writer = new PacketWriter();
-    // 此处只存在公开备战房间；完成摆位并不等于战斗已开始。
-    writer.u8(0).u8(0).u32(room.number()).u32(room.cost());
+    writer.u8(0).u8(isPlaying(room) ? 1 : 0).u32(room.number()).u32(room.cost());
     writer.bytes(RoleListBuilder.wstr(room.title())).bytes(RoleListBuilder.wstr(room.stage()));
     player(writer, "RedTeam", room.seats().getFirst());
     player(writer, "BlueTeam", room.seats().size() == 2 ? room.guest() : null);
     return writer.toByteArray();
+  }
+
+  private static boolean isPlaying(RoomSql.Room room) {
+    if (room.phase() != null && !RoomSql.PHASE_LOBBY.equals(room.phase())) {
+      return true;
+    }
+    for (RoomSql.Seat seat : room.seats()) {
+      if ("LOCKED".equals(seat.state()) || "POSITIONED".equals(seat.state())) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private static void player(PacketWriter writer, String team, RoomSql.Seat seat) {

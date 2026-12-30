@@ -12,27 +12,25 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import org.jfzr.world.quest.QuestCompletionSupport;
 import org.jfzr.world.quest.QuestNpcScope;
 import org.jfzr.world.quest.QuestSummonRequirement;
 
 final class QuestCollectionProgress {
-  private static final Set<String> COMPLETION_FIELDS = Set.of(
-      "MinimumDifficulty", "Classes", "Items", "NpcConditions", "StageConditions",
-      "StageEnterCount", "IsAllowExpirableItems");
-  private static final Set<String> STAGE_FIELDS = Set.of(
-      "EnterCount", "ClearCount", "ClearAllSector", "Multikills", "Chains", "GotHitBySpecificNpcs");
   private static final String PENDING_OBJECTIVE = "SELECT EXISTS(SELECT 1 FROM character_quest_objective"
       + " WHERE character_id=? AND quest_id=? AND remaining_count>0)";
   private static final String PENDING_COUNTER = "SELECT EXISTS(SELECT 1 FROM character_quest_counter"
       + " WHERE character_id=? AND quest_id=? AND remaining_count>0)";
 
   static boolean ready(Connection db, long role, QuestRulesDao.Rule rule) throws Exception {
-    if (QuestSummonRequirement.unresolved(rule) || !QuestNpcScope.problem(db, role, rule).isEmpty()) {
+    if (!QuestNpcScope.problem(db, role, rule).isEmpty()
+        || hasUnsupportedHitCondition(rule.complete())
+        || !QuestCompletionSupport.unsupportedField(rule).isEmpty()) {
       return false;
     }
     var complete = rule.complete();
-    var classes = complete.child("Classes").strings();
-    if (!classes.isEmpty() && !classes.contains(QuestEligibilityRules.role(db, role).classCode())) {
+    if (!complete.child("Classes").strings().isEmpty()
+        && !matchesCompleteClasses(rule, QuestEligibilityRules.role(db, role).classCode())) {
       return false;
     }
     // Keep the objective-before-counter short circuit; an unfinished objective settles this question.
@@ -40,9 +38,37 @@ final class QuestCollectionProgress {
         || QuestEligibilityRules.number(db, PENDING_COUNTER, role, rule.id()) != 0) {
       return false;
     }
+    var summon = QuestSummonRequirement.find(rule);
+    if (summon.isPresent()
+        && !QuestStageObjectives.summonCounterCompleted(db, role, rule.id(), summon.get())) {
+      return false;
+    }
     return ownsCollectedItems(db, role, complete)
         && completionFieldsSupported(db, role, rule, complete)
         && stageConditionsReady(db, role, rule);
+  }
+
+  static boolean matchesCompleteClasses(QuestRulesDao.Rule rule, String classCode) {
+    var classes = rule.complete().child("Classes").strings();
+    return classes.isEmpty() || (classCode != null && classes.contains(classCode));
+  }
+
+  static boolean hasUnsupportedHitCondition(QuestRulesDao.Value complete) {
+    for (var stage : complete.child("StageConditions").children()) {
+      if (hasUnsupportedStageHit(stage.child("value"))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static boolean hasUnsupportedStageHit(QuestRulesDao.Value stageValue) {
+    for (var condition : stageValue.child("GotHitBySpecificNpcs").children()) {
+      if (!condition.value("Type").equalsIgnoreCase("NONE") || !condition.value("Key").isBlank()) {
+        return true;
+      }
+    }
+    return false;
   }
 
   static boolean allowsExpirableItems(QuestRulesDao.Rule rule) {
@@ -69,10 +95,15 @@ final class QuestCollectionProgress {
   private static boolean completionFieldsSupported(Connection db, long role, QuestRulesDao.Rule rule,
       QuestRulesDao.Value complete) throws Exception {
     for (var field : complete.children()) {
-      if (field.name().equals("EnhanceItems") && QuestEnhancementObjective.recorded(db, role, rule)) {
+      if (field.name().equals("EnhanceItems")) {
+        if (QuestCompletionSupport.meaningful(field)
+            && !QuestEnhancementObjective.recorded(db, role, rule)) {
+          return false;
+        }
         continue;
       }
-      if (!COMPLETION_FIELDS.contains(field.name()) && QuestRuntimeDao.meaningful(field)) {
+      if (!QuestCompletionSupport.COMPLETION_FIELDS.contains(field.name())
+          && QuestCompletionSupport.meaningful(field)) {
         return false;
       }
     }
@@ -86,7 +117,8 @@ final class QuestCollectionProgress {
         return false;
       }
       for (var field : stage.child("value").children()) {
-        if (!STAGE_FIELDS.contains(field.name()) && QuestRuntimeDao.meaningful(field)) {
+        if (!QuestCompletionSupport.STAGE_FIELDS.contains(field.name())
+            && QuestCompletionSupport.meaningful(field)) {
           return false;
         }
       }

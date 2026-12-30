@@ -6,19 +6,24 @@
 
 package org.jfzr.feature;
 
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
+import org.jfzr.economy.TradeModels;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
-import org.jfzr.protocol.PacketReader;
-import org.jfzr.protocol.RoleProtocolDefaults;
 import org.jfzr.progression.social.AbilityLedger;
 import org.jfzr.social.community.CommunityIdentity;
 import org.jfzr.social.community.SocialBody;
-import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.session.Session;
+import org.jfzr.session.StageRoom;
 import org.jfzr.pvp.arena.autobattle.AutoBattleRooms;
 
 /**
@@ -39,32 +44,50 @@ public final class P12ProgressionMiscService {
 
   public static final int OP_PRESS_INTERACTIVE_NPC = 0x29DD;
   public static final int OP_EXPIRE_RETURN = 0x2DAA;
+  public static final int OP_CHANGE_OVER_CRITICAL = 0x315E;
   public static final int OP_RELEASE_INTERACTIVE_NPC = 0x3366;
   public static final int OP_UPGRADE_ABILITY = 0x3BAC;
   public static final int OP_SWAP_SELECT_SLOT = 0x3E07;
+  public static final int OP_OLD_SKILLS_AND_QUICK_SLOTS = 0x4009;
+  public static final int OP_SUMMON_PRACTICE_NPC = 0x4306;
+  public static final int OP_UPDATE_CHAIN_BY_STAGE_CLEAR = 0x7A82;
+  public static final int OP_REWARD_AUTO_HUNTING = 0x7AF6;
+  public static final int OP_RECOMMAND_SKILLS = 0x837F;
+  public static final int OP_CHANGE_SICKNESS_RATIO = 0x8A7B;
+  public static final int OP_REQUEST_LICENSES = 0xA84E;
+  public static final int OP_UNSUMMON_PRACTICE_NPC = 0xAD1D;
   public static final int OP_EQUIP_ABILITIES = 0xB95D;
   public static final int OP_SET_AGGRO_TARGET = 0xCD02;
   public static final int OP_ENTER_AUTO_HUNTING = 0xDA0D;
-  public static final int OP_REWARD_AUTO_HUNTING = 0x7AF6;
-  public static final int OP_CANCEL_AUTO_HUNTING = 0xEDBA;
+  public static final int OP_SORT_SELECT_SLOT = 0xE411;
   public static final int OP_CHANGE_SKILL_TAB = 0xE5F2;
+  public static final int OP_CANCEL_AUTO_HUNTING = 0xEDBA;
 
   public static final int OP_REWARD_BATTLE_PASS = 0x9ECF;
   public static final int OP_SELECT_BP_ROYAL = 0xF250;
   public static final int OP_AUTOBATTLE_SELECT_CARD = 0x034B;
   public static final int OP_AUTOBATTLE_FINISH = 0x3208;
   public static final int OP_AUTOBATTLE_ROOM_LIST = 0x4921;
+  public static final int OP_AUTOBATTLE_TELEPORT_VILLAGE = 0x6FF7;
   public static final int OP_AUTOBATTLE_LEAVE = 0x8EFD;
   public static final int OP_AUTOBATTLE_READY = 0xA3D6;
   public static final int OP_AUTOBATTLE_CREATE = 0xCE20;
+  public static final int OP_AUTOBATTLE_START_NEXT_ROUND = 0xD121;
+  public static final int OP_AUTOBATTLE_BATTLE_COUNTDOWN_ENDED = 0xD72B;
   public static final int OP_AUTOBATTLE_END = 0xDDCD;
   public static final int OP_AUTOBATTLE_JOIN = 0xEB2A;
+  public static final int OP_AUTOBATTLE_STARTING_COUNTDOWN_ENDED = 0xEB5B;
 
   public static final int OP_SPECIAL_ATTACK_START = 0x1B23;
   public static final int OP_SPECIAL_ATTACK_INACTIVATE = 0x421F;
   public static final int OP_SPECIAL_ATTACK_ACTIVATE = 0x6AB1;
   public static final int OP_SERVANT_RIDE = 0xA027;
   public static final int OP_TITLE_EXPIRED = 0x9484;
+  public static final int OP_QUEST_EVENT_ACTIVATED = 0x1B6D;
+  public static final int OP_QUEST_REGET_ACCEPT_REWARD = 0x32B1;
+  public static final int OP_QUEST_REQUEST_ACCEPTING_ITEM = 0x64AD;
+  public static final int OP_QUEST_TELEPORT_VILLAGE = 0x90A7;
+  public static final int OP_QUEST_DAILY_PVP_REWARD = 0xB46D;
 
   public static final int OP_SET_ALLOW_DISPLAY_INFO =
       P12EventSessionService.OP_SET_ALLOW_DISPLAY_INFO;
@@ -82,18 +105,66 @@ public final class P12ProgressionMiscService {
   public static final int S2C_AAS_NOTIFY_STATE = 0x1B4D;
   public static final int S2C_CUSTOMIZING_CHANGE = 0x66AA;
   public static final int S2C_SUBMISSION_COMPLETE = 0x85F5;
+  public static final int S2C_QUEST_ACCEPTING_ITEM_FAILED = 0x0CE1;
+  public static final int S2C_QUEST_REGET_ACCEPT_REWARD_FAILED = 0x1860;
+  public static final int S2C_SYNC_BATTLE_PASS = BattlePassRewardService.S2C_SYNC_BATTLE_PASS;
+
+  public static final String STATE_SKILL_TAB_INDEX = "skill_tab_index";
+  public static final String STATE_EXTEND_SKILL_TAB = "extend_skill_tab";
+  private static final String ENTITLEMENT_EXTEND_SKILL_TAB_PREFIX = "extend_skill_tab:%";
+
+  /** 角色技能方案页的只读状态快照，供跨边界登录投影无副作用回读。 */
+  public record SkillTabState(int selectedTabIndex, boolean extendSkillTab) {}
 
   private static final ConcurrentHashMap<Integer, String> AUTOBATTLE_STATE =
       new ConcurrentHashMap<>();
+  private static final Map<StageRoom, AggroTargetState> ROOM_AGGRO_TARGETS =
+      new WeakHashMap<>();
+
+  public record AggroTargetState(
+      int playerSerial, String playerName, boolean isSet, long updatedAtMs) {}
 
   private P12ProgressionMiscService() {}
 
+  /**
+   * 无副作用只读查询角色当前技能页与扩展页解锁状态。
+   * 未解锁或历史脏值不在 {0, 1} 内时一律安全钳制返回 selectedTabIndex = 0。
+   */
+  public static SkillTabState loadSkillTabState(Connection conn, int characterId)
+      throws SQLException {
+    if (conn == null || characterId <= 0 || !TradeModels.tableExists(conn, "p12_progression_state")) {
+      return new SkillTabState(0, false);
+    }
+    boolean extendUnlocked = hasExtendSkillTab(conn, characterId, System.currentTimeMillis());
+    if (!extendUnlocked) {
+      return new SkillTabState(0, false);
+    }
+    int selected = querySkillTabIndex(conn, characterId);
+    return new SkillTabState(selected == 1 ? 1 : 0, true);
+  }
+
+  public static AggroTargetState currentAggroTarget(StageRoom room) {
+    if (room == null) {
+      return null;
+    }
+    synchronized (ROOM_AGGRO_TARGETS) {
+      return ROOM_AGGRO_TARGETS.get(room);
+    }
+  }
   public static String currentAutoBattleState(int characterId) {
     return AUTOBATTLE_STATE.getOrDefault(characterId, "IDLE");
   }
 
   public static void clearAutoBattleState(int characterId) {
     AUTOBATTLE_STATE.remove(characterId);
+  }
+
+  public static boolean clearSpecialAttackSession(P12WaveStateDao stateDao, int characterId) {
+    if (stateDao == null || characterId <= 0) {
+      return false;
+    }
+    return SpecialAttackStateService.resetActiveSession(
+        stateDao, characterId, System.currentTimeMillis());
   }
 
   public static void handleWave1(
@@ -161,7 +232,15 @@ public final class P12ProgressionMiscService {
     try {
       Packet decoded = SocialBody.businessPacket(clientSession, packet);
       // 兼容旧诊断查询；所有可变状态与判定只读取当前 DAO 的事务快照。
-      AUTOBATTLE_STATE.putAll(AutoBattleRooms.apply(stateDao, characterId, clientSession, decoded, overrides));
+      Map<Integer, String> changes =
+          AutoBattleRooms.apply(stateDao, characterId, clientSession, decoded, overrides);
+      for (Map.Entry<Integer, String> entry : changes.entrySet()) {
+        if ("LEFT".equals(entry.getValue())) {
+          clearAutoBattleState(entry.getKey());
+        } else {
+          AUTOBATTLE_STATE.put(entry.getKey(), entry.getValue());
+        }
+      }
     } catch (BusinessRejectionException rejected) {
       SocialBody.reject(packet, overrides);
     }
@@ -177,22 +256,12 @@ public final class P12ProgressionMiscService {
     if (opcode == OP_SET_AGGRO_TARGET
         || opcode == OP_UPGRADE_ABILITY
         || opcode == OP_EQUIP_ABILITIES
-        || opcode == OP_CHANGE_SKILL_TAB) {
+        || opcode == OP_CHANGE_SKILL_TAB
+        || opcode == OP_EXPIRE_RETURN) {
       packet = SocialBody.businessPacket(clientSession, packet);
     }
     if (opcode == OP_SET_AGGRO_TARGET) {
-      SocialBody body = new SocialBody(packet);
-      String target = body.id();
-      boolean isSet = body.bit();
-      body.done();
-      var combat = clientSession.stageRoom().combat();
-      SocialBody.require(clientSession.playerSerial() > 0, "no player in scene");
-      SocialBody.require(combat.playerSerial() == clientSession.playerSerial(), "outside bound room");
-      CommunityIdentity actor = stateDao.runAtomic(
-          true, connection -> CommunityIdentity.owner(connection, clientSession));
-      SocialBody.require(actor.characterId() == characterId && actor.name().equals(target), "unbound player");
-      overrides.put("PlayerId", actor.name());
-      overrides.put("IsSet", isSet);
+      handleSetAggroTarget(stateDao, characterId, clientSession, packet, overrides);
       return;
     }
     if (opcode == OP_UPGRADE_ABILITY) {
@@ -204,17 +273,155 @@ public final class P12ProgressionMiscService {
       return;
     }
     if (opcode == OP_CHANGE_SKILL_TAB) {
-      SocialBody body = new SocialBody(packet);
-      int tabIndex = body.u16();
-      body.done();
-      SocialBody.require(characterId > 0 && RoleProtocolDefaults.skillSetKeys().contains(tabIndex),
-          "unknown skill tab");
-      stateDao.upsertProgressionState(characterId, "skill_tab_index", "TAB", tabIndex);
+      changeSkillTab(stateDao, characterId, clientSession, packet);
       return;
     }
     handleActorInteractiveAndAutoHunt(stateDao, characterId, clientSession, opcode, packet, overrides);
   }
 
+  private static void changeSkillTab(
+      P12WaveStateDao stateDao, int characterId, Session clientSession, Packet packet) {
+    SocialBody body = new SocialBody(packet);
+    int tabIndex = body.u16();
+    body.done();
+    SocialBody.require(
+        characterId > 0
+            && clientSession != null
+            && characterId == clientSession.characterId()
+            && clientSession.accountId() > 0,
+        "unbound skill tab session");
+    SocialBody.require(tabIndex == 0 || tabIndex == 1, "unsupported skill tab");
+    long ownerAccountId = clientSession.accountId();
+    stateDao.runAtomic(
+        true,
+        connection -> {
+          verifyCharacterOwner(connection, characterId, ownerAccountId);
+          long nowMillis = System.currentTimeMillis();
+          if (tabIndex == 1) {
+            SocialBody.require(
+                hasExtendSkillTab(connection, characterId, nowMillis),
+                "extend skill tab not unlocked");
+          }
+          upsertSkillTabIndex(connection, characterId, tabIndex, nowMillis);
+          return null;
+        });
+  }
+
+  private static void verifyCharacterOwner(Connection connection, int characterId, long accountId)
+      throws SQLException {
+    String available = "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='game_character'";
+    try (PreparedStatement statement = connection.prepareStatement(available);
+        ResultSet rows = statement.executeQuery()) {
+      SocialBody.require(rows.next(), "missing character directory");
+    }
+    String ownerSql = "SELECT 1 FROM game_character WHERE id=? AND account_id=?";
+    try (PreparedStatement statement = connection.prepareStatement(ownerSql)) {
+      statement.setInt(1, characterId);
+      statement.setLong(2, accountId);
+      try (ResultSet rows = statement.executeQuery()) {
+        SocialBody.require(rows.next(), "character not owned by session");
+      }
+    }
+  }
+
+  private static boolean hasExtendSkillTab(
+      Connection connection, int characterId, long nowMillis) throws SQLException {
+    String stateSql =
+        "SELECT 1 FROM p12_progression_state "
+            + "WHERE character_id = ? AND state_key = ? "
+            + "AND typeof(level_value) = 'integer' AND level_value > 0 LIMIT 1";
+    try (PreparedStatement statement = connection.prepareStatement(stateSql)) {
+      statement.setInt(1, characterId);
+      statement.setString(2, STATE_EXTEND_SKILL_TAB);
+      try (ResultSet rows = statement.executeQuery()) {
+        if (rows.next()) {
+          return true;
+        }
+      }
+    }
+    return hasExtendSkillTabEntitlement(connection, characterId, nowMillis);
+  }
+
+  private static boolean hasExtendSkillTabEntitlement(
+      Connection connection, int characterId, long nowMillis) throws SQLException {
+    if (!TradeModels.tableExists(connection, "p12_cashshop_entitlement")) {
+      return false;
+    }
+    String entitlementSql =
+        "SELECT 1 FROM p12_cashshop_entitlement "
+            + "WHERE character_id = ? AND (product_key = ? OR product_key LIKE ?) "
+            + "AND quantity > 0 AND (expires_at = 0 OR expires_at > ?) LIMIT 1";
+    try (PreparedStatement statement = connection.prepareStatement(entitlementSql)) {
+      statement.setInt(1, characterId);
+      statement.setString(2, STATE_EXTEND_SKILL_TAB);
+      statement.setString(3, ENTITLEMENT_EXTEND_SKILL_TAB_PREFIX);
+      statement.setLong(4, nowMillis);
+      try (ResultSet rows = statement.executeQuery()) {
+        return rows.next();
+      }
+    }
+  }
+
+  private static int querySkillTabIndex(Connection connection, int characterId) throws SQLException {
+    String sql =
+        "SELECT level_value FROM p12_progression_state "
+            + "WHERE character_id = ? AND state_key = ? "
+            + "AND typeof(level_value) = 'integer' LIMIT 1";
+    try (PreparedStatement statement = connection.prepareStatement(sql)) {
+      statement.setInt(1, characterId);
+      statement.setString(2, STATE_SKILL_TAB_INDEX);
+      try (ResultSet rows = statement.executeQuery()) {
+        return rows.next() ? rows.getInt(1) : 0;
+      }
+    }
+  }
+
+  private static void upsertSkillTabIndex(
+      Connection connection, int characterId, int tabIndex, long nowMillis) throws SQLException {
+    String upsertSql =
+        "INSERT INTO p12_progression_state "
+            + "(character_id, state_key, state_value, level_value, updated_at) "
+            + "VALUES (?, ?, 'TAB', ?, ?) "
+            + "ON CONFLICT(character_id, state_key) DO UPDATE SET "
+            + "state_value = excluded.state_value, level_value = excluded.level_value, "
+            + "updated_at = excluded.updated_at";
+    try (PreparedStatement statement = connection.prepareStatement(upsertSql)) {
+      statement.setInt(1, characterId);
+      statement.setString(2, STATE_SKILL_TAB_INDEX);
+      statement.setInt(3, tabIndex);
+      statement.setLong(4, nowMillis);
+      statement.executeUpdate();
+    }
+  }
+
+  private static void handleSetAggroTarget(
+      P12WaveStateDao stateDao,
+      int characterId,
+      Session clientSession,
+      Packet packet,
+      Map<String, Object> overrides) {
+    SocialBody body = new SocialBody(packet);
+    String target = body.id();
+    boolean isSet = body.bit();
+    body.done();
+    StageRoom room = clientSession.stageRoom();
+    SocialBody.require(room != null, "missing stage room");
+    var combat = room.combat();
+    SocialBody.require(clientSession.playerSerial() > 0, "no player in scene");
+    SocialBody.require(combat.playerSerial() == clientSession.playerSerial(), "outside bound room");
+    CommunityIdentity actor =
+        stateDao.runAtomic(true, connection -> CommunityIdentity.owner(connection, clientSession));
+    SocialBody.require(
+        actor.characterId() == characterId && actor.name().equals(target), "unbound player");
+    AggroTargetState nextState =
+        new AggroTargetState(
+            clientSession.playerSerial(), actor.name(), isSet, System.currentTimeMillis());
+    synchronized (ROOM_AGGRO_TARGETS) {
+      ROOM_AGGRO_TARGETS.put(room, nextState);
+    }
+    overrides.put("PlayerId", actor.name());
+    overrides.put("IsSet", isSet);
+  }
   private static void handleActorInteractiveAndAutoHunt(
       P12WaveStateDao stateDao,
       int characterId,
@@ -242,8 +449,38 @@ public final class P12ProgressionMiscService {
       BattlePassRoyalAndReturnService.handleExpireReturn(stateDao, characterId, packet, overrides);
       return;
     }
-    stateDao.incrementProgressionLevel(
-        characterId, "actor_op_" + Integer.toHexString(opcode), "OK", 1);
+    handleActorExtendedRoutes(stateDao, characterId, clientSession, opcode, packet, overrides);
+  }
+
+  private static void handleActorExtendedRoutes(
+      P12WaveStateDao stateDao,
+      int characterId,
+      Session clientSession,
+      int opcode,
+      Packet packet,
+      Map<String, Object> overrides) {
+    switch (opcode) {
+      case OP_SWAP_SELECT_SLOT -> ActorSelectSlotService.swap(stateDao, clientSession, packet, overrides);
+      case OP_SORT_SELECT_SLOT -> ActorSelectSlotService.sort(stateDao, clientSession, packet, overrides);
+      case OP_REQUEST_LICENSES -> ActorQueryRoutesService.requestLicenses(
+          stateDao, characterId, clientSession, packet, overrides);
+      case OP_OLD_SKILLS_AND_QUICK_SLOTS -> ActorQueryRoutesService.oldSkillsAndQuickSlots(
+          stateDao, characterId, clientSession, packet, overrides);
+      case OP_RECOMMAND_SKILLS -> ActorQueryRoutesService.recommandSkills(
+          stateDao, characterId, clientSession, packet, overrides);
+      case OP_SUMMON_PRACTICE_NPC -> ActorPracticeAndCombatService.summonPracticeNpc(
+          stateDao, characterId, clientSession, packet, overrides);
+      case OP_UNSUMMON_PRACTICE_NPC -> ActorPracticeAndCombatService.unsummonPracticeNpc(
+          stateDao, characterId, clientSession, packet);
+      case OP_CHANGE_OVER_CRITICAL -> ActorPracticeAndCombatService.changeOverCritical(
+          characterId, clientSession, packet);
+      case OP_CHANGE_SICKNESS_RATIO -> ActorPracticeAndCombatService.changeSicknessRatio(
+          characterId, clientSession, packet);
+      case OP_UPDATE_CHAIN_BY_STAGE_CLEAR -> ActorPracticeAndCombatService.updateChainByStageClear(
+          stateDao, characterId, clientSession, packet);
+      default -> throw new BusinessRejectionException(
+          "unsupported actor opcode: 0x" + Integer.toHexString(opcode));
+    }
   }
 
   private static void handleDailyTodo(
@@ -281,8 +518,7 @@ public final class P12ProgressionMiscService {
       return;
     }
     if ("QuestSystem".equals(systemName)) {
-      stateDao.incrementProgressionLevel(
-          characterId, "quest_aux_" + Integer.toHexString(opcode), "DONE", 1);
+      QuestWave4AuxiliaryService.handle(stateDao, characterId, clientSession, packet, overrides);
       return;
     }
     if ("ServantSystem".equals(systemName)) {
@@ -293,8 +529,8 @@ public final class P12ProgressionMiscService {
       stateDao.upsertProgressionState(characterId, "title_expired_checked", "CHECKED", 1);
       return;
     }
-    stateDao.incrementProgressionLevel(
-        characterId, "w4_" + systemName + "_" + Integer.toHexString(opcode), "OK", 1);
+    throw new BusinessRejectionException(
+        "unsupported wave4 auxiliary system: " + systemName + " op=0x" + Integer.toHexString(opcode));
   }
 
   public static Packet buildAnnoncePush(String playerName, int level, String itemName) {
@@ -327,4 +563,23 @@ public final class P12ProgressionMiscService {
     return P12BinaryWireCodec.encodeS2c(S2C_SUBMISSION_COMPLETE, values);
   }
 
+  public static Packet buildRequestQuestAcceptingItemFailedPush(int resultType) {
+    return QuestWave4AuxiliaryService.buildRequestQuestAcceptingItemFailedPush(resultType);
+  }
+
+  public static Packet buildRegetAcceptRewardFailedPush() {
+    return QuestWave4AuxiliaryService.buildRegetAcceptRewardFailedPush();
+  }
+
+  public static Packet buildSyncBattlePassPush(P12WaveStateDao stateDao, long characterId) {
+    return BattlePassRewardService.buildSyncBattlePassPush(stateDao, characterId);
+  }
+
+  public static Packet buildSyncBattlePassPush(
+      P12WaveStateDao stateDao,
+      long characterId,
+      BattlePassRewardService.SeasonConfig season,
+      int bpPoints) {
+    return BattlePassRewardService.buildSyncBattlePassPush(stateDao, characterId, season, bpPoints);
+  }
 }

@@ -39,14 +39,18 @@ final class TradeSettlements {
 
   private static void handleFirstConfirm(P12WaveStateDao stateDao, String actorName,
       String tradeId, int partyId, boolean strict, Map<String, Object> overrides) {
+    if (tradeId == null || tradeId.isEmpty()) {
+      overrides.put("Result", 1);
+      return;
+    }
     TradeEscrowState[] locked = new TradeEscrowState[1];
     TRADES_BY_ID.computeIfPresent(tradeId, (id, existing) -> {
       if (!isParticipant(existing, partyId)) {
         overrides.put("Result", 1);
         return existing;
       }
-      if ("LOCKED".equals(existing.status()) || "COMMITTED".equals(existing.status())
-          || (strict && existing.partnerId() < 1)) {
+      boolean confirmable = "OPEN".equals(existing.status()) || "ESCROW".equals(existing.status());
+      if (!confirmable || existing.partnerId() < 1) {
         overrides.put("Result", 1);
         return existing;
       }
@@ -60,14 +64,20 @@ final class TradeSettlements {
       locked[0] = TradeEscrowBook.withStatus(existing, "LOCKED");
       return locked[0];
     });
-    if (locked[0] != null) {
-      TradeEscrowBook.persistEscrow(stateDao, locked[0]);
-      overrides.put("Confirmer", actorName);
+    if (locked[0] == null) {
+      overrides.putIfAbsent("Result", 1);
+      return;
     }
+    TradeEscrowBook.persistEscrow(stateDao, locked[0]);
+    overrides.put("Confirmer", actorName);
   }
 
   private static void handleCancel(P12WaveStateDao stateDao, String tradeId,
       int partyId, Map<String, Object> overrides) {
+    if (tradeId == null || tradeId.isEmpty()) {
+      overrides.put("Result", 1);
+      return;
+    }
     TradeEscrowState[] cancelled = new TradeEscrowState[1];
     TRADES_BY_ID.computeIfPresent(tradeId, (id, existing) -> {
       if (!isParticipant(existing, partyId)) {
@@ -82,9 +92,11 @@ final class TradeSettlements {
           conserved ? "ROLLED_BACK" : "CONSERVATION_ERROR");
       return null;
     });
-    if (cancelled[0] != null) {
-      TradeEscrowBook.persistEscrow(stateDao, cancelled[0]);
+    if (cancelled[0] == null) {
+      overrides.putIfAbsent("Result", 1);
+      return;
     }
+    TradeEscrowBook.persistEscrow(stateDao, cancelled[0]);
   }
 
   private static boolean isParticipant(TradeEscrowState existing, int partyId) {
@@ -120,15 +132,17 @@ final class TradeSettlements {
   private static void commitAtomicTrade(P12WaveStateDao stateDao, String actorName, String tradeId,
       int partyId, boolean strict, Map<String, Object> overrides) {
     overrides.put("Confirmer", actorName);
+    if (tradeId == null || tradeId.isEmpty()) {
+      overrides.put("Result", 1);
+      return;
+    }
     Map<Long, Integer> quantities = QUANTITIES.get(tradeId);
     TradeEscrowState[] beforeSnap = new TradeEscrowState[1];
     TradeEscrowState[] outcome = new TradeEscrowState[1];
     int[] resultCode = {1};
     TRADES_BY_ID.computeIfPresent(tradeId, (id, existing) -> {
       Integer first = FIRST_APPROVER.get(id);
-      if (strict
-          && (first == null || first == partyId
-              || partyId != existing.partnerId() && partyId != existing.initiatorId())) {
+      if (first == null || first == partyId || !isParticipant(existing, partyId)) {
         return existing;
       }
       return evaluateTradeCommit(existing, beforeSnap, outcome, resultCode);
@@ -183,10 +197,12 @@ final class TradeSettlements {
     } else {
       TradeEscrowBook.persistEscrow(stateDao, outcome);
     }
-    long exchangedDia = Math.max(beforeSnap.dia(), beforeSnap.partnerDia());
-    int diaFee = (int) Math.min(Integer.MAX_VALUE, exchangedDia / 20L);
-    overrides.put("DiaToGive", (int) Math.max(0L, exchangedDia - diaFee));
-    overrides.put("DiaFee", diaFee);
+    long diaFeeA = beforeSnap.dia() / 20L;
+    long diaFeeB = beforeSnap.partnerDia() / 20L;
+    long totalDiaFee = diaFeeA + diaFeeB;
+    long totalGrossDia = beforeSnap.dia() + beforeSnap.partnerDia();
+    overrides.put("DiaFee", (int) Math.min(Integer.MAX_VALUE, totalDiaFee));
+    overrides.put("DiaToGive", (int) Math.min(Integer.MAX_VALUE, Math.max(0L, totalGrossDia - totalDiaFee)));
     overrides.put("Result", 0);
   }
 }

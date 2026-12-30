@@ -19,6 +19,8 @@ import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.session.Session;
 import org.jfzr.session.SessionManager;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Live session-aware chat service supporting GLOBAL, VILLAGE, PARTY, GUILD, WHISPER, and MEGAPHONE.
@@ -26,6 +28,7 @@ import org.jfzr.session.SessionManager;
  * (BroadcastToWorld) exist on the native Apple::Protocol wire. See docs/CHAT_PARTY_AOI_ROUTING.md.
  */
 public final class ChatSync {
+  private static final Logger log = LoggerFactory.getLogger(ChatSync.class);
   public static final int OP_USE_MEGAPHONE = 0xFE79;
   public static final int OP_BROADCAST_TO_WORLD = 0x4E4A;
   public static final int MAX_RAW_LENGTH = 480;
@@ -151,70 +154,78 @@ public final class ChatSync {
   }
 
   private static Result privateGuide(GameContext ctx, Session sender, String raw, ChannelDelivery out) {
-    if (scope(sender) == null) {
-      return new Result(Status.INVALID_SENDER, 0, "", "");
-    }
-    String message;
     try {
-      message = plain(raw);
-    } catch (IllegalArgumentException invalid) {
-      return new Result(Status.INVALID_TEXT, 0, "", "");
-    }
-    int owner = sender.characterId();
-    var character = selectedCharacter(ctx, ctx.database(), sender, owner);
-    if (character == null) {
-      return new Result(Status.INVALID_SENDER, 0, "", "");
-    }
-    if (!ChatMessagePolicy.allow(ctx.sessions(), sender.account(), Channel.VILLAGE, System.nanoTime())) {
-      return new Result(Status.RATE_LIMITED, 0, "", "");
-    }
-    boolean queued = ctx.characterGuides().submit(character, sender.equipmentSnapshot(), message,
-        lines -> runOnPeer(sender, () -> {
-          if (sender.characterId() == owner && scope(sender) != null) {
-            for (String line : lines) {
-              out.send(sender, Channel.VILLAGE, "GUIDE", plain(line), "");
+      if (scope(sender) == null) {
+        return new Result(Status.INVALID_SENDER, 0, "", "");
+      }
+      String message;
+      try {
+        message = plain(raw);
+      } catch (IllegalArgumentException invalid) {
+        return new Result(Status.INVALID_TEXT, 0, "", "");
+      }
+      int owner = sender.characterId();
+      var character = selectedCharacter(ctx, ctx.database(), sender, owner);
+      if (character == null) {
+        return new Result(Status.INVALID_SENDER, 0, "", "");
+      }
+      if (!ChatMessagePolicy.allow(ctx.sessions(), sender.account(), Channel.VILLAGE, System.nanoTime())) {
+        return new Result(Status.RATE_LIMITED, 0, "", "");
+      }
+      boolean queued = ctx.characterGuides().submit(character, sender.equipmentSnapshot(), message,
+          lines -> runOnPeer(sender, () -> {
+            if (sender.characterId() == owner && scope(sender) != null) {
+              for (String line : lines) {
+                out.send(sender, Channel.VILLAGE, "GUIDE", plain(line), "");
+              }
             }
-          }
-        }));
-    if (!queued) {
-      return new Result(Status.RATE_LIMITED, 0, "GUIDE", "");
+          }));
+      if (!queued) {
+        return new Result(Status.RATE_LIMITED, 0, "GUIDE", "");
+      }
+      return new Result(Status.OK, 1, "GUIDE", "");
+    } catch (RuntimeException ex) {
+      return failUnexpected("privateGuide", Channel.VILLAGE, sender, ex);
     }
-    return new Result(Status.OK, 1, "GUIDE", "");
   }
 
   private static Result handleSlashMeta(
       GameContext ctx, Session sender, String raw, ChannelDelivery out) {
-    if (raw == null || scope(sender) == null) {
-      return null;
-    }
-    String message = raw.strip();
-    boolean isPerf = message.equals("/perf") || message.equals("/perf report");
-    boolean isRoom = message.equals("/room") || message.startsWith("/room ");
-    if (!isPerf && !isRoom) {
-      return null;
-    }
-    if (!ChatMessagePolicy.allow(ctx.sessions(), sender.account(), Channel.VILLAGE, System.nanoTime())) {
-      return new Result(Status.RATE_LIMITED, 0, "", "");
-    }
-    if (isPerf) {
-      String text =
-          "本会话：收帧 " + sender.receivedFrames()
-              + "；收字节 " + sender.receivedBytes()
-              + "；发字节 " + sender.sentBytes();
-      runOnPeer(sender, () -> out.send(sender, Channel.VILLAGE, "PERF", text, ""));
+    try {
+      if (raw == null || scope(sender) == null) {
+        return null;
+      }
+      String message = raw.strip();
+      boolean isPerf = message.equals("/perf") || message.equals("/perf report");
+      boolean isRoom = message.equals("/room") || message.startsWith("/room ");
+      if (!isPerf && !isRoom) {
+        return null;
+      }
+      if (!ChatMessagePolicy.allow(ctx.sessions(), sender.account(), Channel.VILLAGE, System.nanoTime())) {
+        return new Result(Status.RATE_LIMITED, 0, "", "");
+      }
+      if (isPerf) {
+        String text =
+            "本会话：收帧 " + sender.receivedFrames()
+                + "；收字节 " + sender.receivedBytes()
+                + "；发字节 " + sender.sentBytes();
+        runOnPeer(sender, () -> out.send(sender, Channel.VILLAGE, "PERF", text, ""));
+        return new Result(Status.OK, 1, "SYSTEM", "");
+      }
+      var view =
+          ctx.roomInvites()
+              .act(sender.characterId(), message, s -> !ctx.stageInfos().sectors(s).isEmpty(), System.nanoTime());
+      runOnPeer(
+          sender,
+          () -> {
+            for (String row : view.chatLines()) {
+              out.send(sender, Channel.VILLAGE, "ROOM", plain(row), "");
+            }
+          });
       return new Result(Status.OK, 1, "SYSTEM", "");
+    } catch (RuntimeException ex) {
+      return failUnexpected("handleSlashMeta", Channel.VILLAGE, sender, ex);
     }
-    var view =
-        ctx.roomInvites()
-            .act(sender.characterId(), message, s -> !ctx.stageInfos().sectors(s).isEmpty(), System.nanoTime());
-    runOnPeer(
-        sender,
-        () -> {
-          for (String row : view.chatLines()) {
-            out.send(sender, Channel.VILLAGE, "ROOM", plain(row), "");
-          }
-        });
-    return new Result(Status.OK, 1, "SYSTEM", "");
   }
 
   public static Result dispatchSlashCommand(
@@ -263,45 +274,48 @@ public final class ChatSync {
       Session sender,
       ChatRequest req,
       ChannelDelivery out) {
-    if (req.channel() == Channel.MEGAPHONE) {
-      return new Result(Status.ITEM_REJECTED, 0, "", "");
-    }
-    ScopeKey expected = scope(sender);
-    if (expected == null) {
-      return new Result(Status.INVALID_SENDER, 0, "", "");
-    }
-    String message;
-    String design;
     try {
-      message = plain(req.rawText());
-      design = ChatMessagePolicy.plainDesignType(req.designType());
-    } catch (IllegalArgumentException badText) {
-      return new Result(Status.INVALID_TEXT, 0, "", "");
+      if (req.channel() == Channel.MEGAPHONE) {
+        return new Result(Status.ITEM_REJECTED, 0, "", "");
+      }
+      ScopeKey expected = scope(sender);
+      if (expected == null) {
+        return new Result(Status.INVALID_SENDER, 0, "", "");
+      }
+      String message;
+      try {
+        message = plain(req.rawText());
+        ChatMessagePolicy.plainDesignType(req.designType());
+      } catch (IllegalArgumentException badText) {
+        return new Result(Status.INVALID_TEXT, 0, "", "");
+      }
+      int owner = sender.characterId();
+      String senderName = resolveSenderName(ctx, db, sender, owner);
+      if (senderName == null) {
+        return new Result(Status.INVALID_SENDER, 0, "", message);
+      }
+      if (isAccountSilenced(db, owner)) {
+        return new Result(Status.MUTED, 0, senderName, "");
+      }
+      org.jfzr.fairplay.EconomyAndProtocolValidator.Scene scene =
+          sender.stageRoom() != null
+              ? org.jfzr.fairplay.EconomyAndProtocolValidator.Scene.STAGE
+              : org.jfzr.fairplay.EconomyAndProtocolValidator.Scene.TOWN;
+      org.jfzr.fairplay.FairPlayReportBridge.checkProtocolMessage(
+          db,
+          sender,
+          scene,
+          org.jfzr.fairplay.EconomyAndProtocolValidator.Scene.ANY,
+          message.length(),
+          MAX_RAW_LENGTH);
+      if (!ChatMessagePolicy.allow(sessions, rateAccount(sender, owner), req.channel(), System.nanoTime())) {
+        return new Result(Status.RATE_LIMITED, 0, "", message);
+      }
+      return dispatchToAudience(
+          db, sessions, sender, expected, owner, senderName, req, message, "", out);
+    } catch (RuntimeException ex) {
+      return failUnexpected("route", req.channel(), sender, ex);
     }
-    int owner = sender.characterId();
-    String senderName = resolveSenderName(ctx, db, sender, owner);
-    if (senderName == null) {
-      return new Result(Status.INVALID_SENDER, 0, "", message);
-    }
-    if (isAccountSilenced(db, owner)) {
-      return new Result(Status.MUTED, 0, senderName, "");
-    }
-    org.jfzr.fairplay.EconomyAndProtocolValidator.Scene scene =
-        sender.stageRoom() != null
-            ? org.jfzr.fairplay.EconomyAndProtocolValidator.Scene.STAGE
-            : org.jfzr.fairplay.EconomyAndProtocolValidator.Scene.TOWN;
-    org.jfzr.fairplay.FairPlayReportBridge.checkProtocolMessage(
-        db,
-        sender,
-        scene,
-        org.jfzr.fairplay.EconomyAndProtocolValidator.Scene.ANY,
-        message.length(),
-        MAX_RAW_LENGTH);
-    if (!ChatMessagePolicy.allow(sessions, rateAccount(sender, owner), req.channel(), System.nanoTime())) {
-      return new Result(Status.RATE_LIMITED, 0, "", message);
-    }
-    return dispatchToAudience(
-        db, sessions, sender, expected, owner, senderName, req, message, design, out);
   }
 
   public static MegaphoneRequest decodeUseMegaphone(byte[] body) {
@@ -363,33 +377,52 @@ public final class ChatSync {
       java.util.function.BiConsumer<Session, Packet> packetSink) {
     Objects.requireNonNull(sessions);
     Objects.requireNonNull(packetSink);
-    ScopeKey expected = scope(sender);
-    if (packet == null || packet.opcode() != OP_USE_MEGAPHONE || expected == null) {
-      return new Result(Status.INVALID_SENDER, 0, "", "");
-    }
+    ScopeKey expected;
     MegaphoneRequest req;
     String message;
     String sanitizedDesign;
+    int owner;
+    String senderName;
+    String accountKey;
+    long reserveStamp;
     try {
-      req = decodeUseMegaphone(packet.body());
-      message = plain(req.message());
-      sanitizedDesign = ChatMessagePolicy.plainDesignType(req.designType());
-    } catch (IllegalArgumentException badInput) {
-      return new Result(Status.INVALID_TEXT, 0, "", "");
+      expected = scope(sender);
+      if (packet == null || packet.opcode() != OP_USE_MEGAPHONE || expected == null) {
+        return new Result(Status.INVALID_SENDER, 0, "", "");
+      }
+      try {
+        req = decodeUseMegaphone(packet.body());
+        message = plain(req.message());
+        sanitizedDesign = ChatMessagePolicy.plainDesignType(req.designType());
+      } catch (IllegalArgumentException badInput) {
+        return new Result(Status.INVALID_TEXT, 0, "", "");
+      }
+      owner = sender.characterId();
+      senderName = resolveSenderName(ctx, db, sender, owner);
+      if (senderName == null) {
+        return new Result(Status.INVALID_SENDER, 0, "", message);
+      }
+      if (isAccountSilenced(db, owner)) {
+        return new Result(Status.MUTED, 0, senderName, "");
+      }
+      accountKey = rateAccount(sender, owner);
+      reserveStamp = System.nanoTime();
+      if (!ChatMessagePolicy.tryReserveMegaphone(sessions, accountKey, reserveStamp)) {
+        return new Result(Status.RATE_LIMITED, 0, "", message);
+      }
+    } catch (RuntimeException ex) {
+      return failUnexpected("handleUseMegaphone", Channel.MEGAPHONE, sender, ex);
     }
-    int owner = sender.characterId();
-    String senderName = resolveSenderName(ctx, db, sender, owner);
-    if (senderName == null) {
-      return new Result(Status.INVALID_SENDER, 0, "", message);
-    }
-    if (isAccountSilenced(db, owner)) {
-      return new Result(Status.MUTED, 0, senderName, "");
-    }
-    String accountKey = rateAccount(sender, owner);
-    long reserveStamp = System.nanoTime();
-    if (!ChatMessagePolicy.tryReserveMegaphone(sessions, accountKey, reserveStamp)) {
-      return new Result(Status.RATE_LIMITED, 0, "", message);
-    }
+    return consumeAndBroadcastMegaphone(
+        db, sessions, sender, expected, owner, senderName, req, message, sanitizedDesign,
+        accountKey, reserveStamp, verifier, packetSink);
+  }
+
+  private static Result consumeAndBroadcastMegaphone(
+      Database db, SessionManager sessions, Session sender, ScopeKey expected, int owner,
+      String senderName, MegaphoneRequest req, String message, String sanitizedDesign,
+      String accountKey, long reserveStamp, MegaphoneItemVerifier verifier,
+      java.util.function.BiConsumer<Session, Packet> packetSink) {
     boolean consumed = false;
     try {
       consumed = verifier != null && verifier.consume(sender, req.tabCategory(), req.slotIndex());
@@ -402,11 +435,24 @@ public final class ChatSync {
     if (!consumed) {
       return new Result(Status.ITEM_REJECTED, 0, "", "");
     }
-    ChatRequest chat = new ChatRequest(Channel.MEGAPHONE, "", req.message(), sanitizedDesign);
-    return dispatchToAudience(
-        db, sessions, sender, expected, owner, senderName, chat, message, sanitizedDesign,
-        (peer, ch, name, text, design) ->
-            packetSink.accept(peer, encodeBroadcastToWorld("WORLD", name, text, design, 0)));
+    try {
+      ChatRequest chat = new ChatRequest(Channel.MEGAPHONE, "", req.message(), sanitizedDesign);
+      return dispatchToAudience(
+          db, sessions, sender, expected, owner, senderName, chat, message, sanitizedDesign,
+          (peer, ch, name, text, design) ->
+              packetSink.accept(peer, encodeBroadcastToWorld("WORLD", name, text, design, 0)));
+    } catch (RuntimeException ex) {
+      return failUnexpected("handleUseMegaphone", Channel.MEGAPHONE, sender, ex);
+    }
+  }
+
+  private static Result failUnexpected(
+      String operation, Channel channel, Session sender, RuntimeException ex) {
+    int charId = sender == null ? -1 : sender.characterId();
+    log.warn(
+        "[Chat] Unexpected runtime error in {} (channel={}, characterId={}, errorType={}): {}",
+        operation, channel, charId, ex.getClass().getSimpleName(), ex.getMessage());
+    return new Result(Status.INVALID_SENDER, 0, "", "");
   }
 
   private static String readWString(PacketReader r) {

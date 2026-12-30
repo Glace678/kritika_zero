@@ -4,8 +4,14 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】新增交易必须登记编号并验证失败回滚、满包和重复请求。
 package org.jfzr.economy;
 
+import java.nio.file.Path;
 import java.sql.SQLException;
+import java.util.*;
+import java.util.concurrent.ThreadLocalRandom;
 import org.jfzr.data.dao.RewardInventory;
+import org.jfzr.feature.BackpackSender;
+import org.jfzr.feature.FeatureDb;
+import org.jfzr.feature.GoldSender;
 import org.jfzr.game.GameContext;
 import org.jfzr.gateway.RequestGroup;
 import org.jfzr.gateway.UnifiedOpcodeDispatcher.Scope;
@@ -21,6 +27,7 @@ import org.slf4j.LoggerFactory;
 public final class EconomyPacketRouter {
   private static final Logger log = LoggerFactory.getLogger(EconomyPacketRouter.class);
   private static final int CRAFT = 0xE4E4, REPAIR = 0xD1E1, CLAIM = 0x3096, DELETE = 0x28F6;
+  private static final int ENCHANT = 0x9F50, ENCHANT_RESULT = 0x48DF;
 
   private static void end(PacketReader packetReader) {
     if (packetReader.remaining() == 0) {
@@ -38,10 +45,21 @@ public final class EconomyPacketRouter {
 
   private static final String REJECT = "本地交易未执行，请检查物品、条件及背包空间。";
   private static final String TRANSIENT_FAILURE = "本地交易暂时失败，请稍后重试。";
-  private static final String REIDENTIFY_MODIFIER_REJECT =
-      "当前版本暂不支持锁定词条、保护石或鉴定卷重鉴定，请仅使用普通重鉴定道具。";
   private static final String REIDENTIFY_CANCEL_REJECT =
       "当前版本无待确认的重鉴定暂存记录，无法取消或回滚原属性。";
+  private static final Map<GameContext, RepairAndOptionService> OPTION_SERVICES =
+      new WeakHashMap<>();
+
+  private static synchronized RepairAndOptionService optionService(GameContext ctx)
+      throws Exception {
+    var service = OPTION_SERVICES.get(ctx);
+    if (service == null) {
+      service = new RepairAndOptionService(
+          ctx.database(), Path.of(ctx.config().effectiveResourceRoot()));
+      OPTION_SERVICES.put(ctx, service);
+    }
+    return service;
+  }
 
   private static final class Local {
     private static final RequestGroup.Compatibility INDEX = new RequestGroup.Compatibility();
@@ -57,7 +75,7 @@ public final class EconomyPacketRouter {
     target.bind("character.bank", Scope.SOLO, BankSync::handle,
         0xe8df, 0xa1f5, 0xbd4d, 0x8d61, 0x6258, 0x61e5, 0xc9d5, 0xe2a8, 0xe060, 0x1996);
     target.bind("economy.order", Scope.SOLO, EconomyPacketRouter::transaction,
-        CRAFT, REPAIR, 0xbf00, 0x6f6b, 0x2845, 0xca0c, 0xdaff, 0x39ca, 0x328c);
+        CRAFT, REPAIR, ENCHANT, 0xbf00, 0x6f6b, 0x2845, 0xca0c, 0xdaff, 0xd73c, 0x9f4c, 0x328c);
   }
 
   public static void beforeStage(Session session) {
@@ -92,12 +110,12 @@ public final class EconomyPacketRouter {
         | ArithmeticException
         | RewardInventory.Full invalid) {
       if (clientSession != null && clientSession.characterId() > 0) {
-        sendFailureReply(ctx, clientSession, op, REJECT);
+        sendFailureReply(ctx, clientSession, op, packet, REJECT);
       }
     } catch (SQLException failure) {
       logSqlFailure(op, clientSession != null ? clientSession.characterId() : 0L, failure, failure);
       if (clientSession != null && clientSession.characterId() > 0) {
-        sendFailureReply(ctx, clientSession, op, TRANSIENT_FAILURE);
+        sendFailureReply(ctx, clientSession, op, packet, TRANSIENT_FAILURE);
       }
     } catch (Exception failure) {
       SQLException sqlCause = findSqlCause(failure);
@@ -112,14 +130,14 @@ public final class EconomyPacketRouter {
             failure);
       }
       if (clientSession != null && clientSession.characterId() > 0) {
-        sendFailureReply(ctx, clientSession, op, TRANSIENT_FAILURE);
+        sendFailureReply(ctx, clientSession, op, packet, TRANSIENT_FAILURE);
       }
     }
     return true;
   }
 
   private static void sendFailureReply(
-      GameContext ctx, Session clientSession, int op, String fallbackMessage) {
+      GameContext ctx, Session clientSession, int op, Packet packet, String fallbackMessage) {
     if (op == 0x6F6B) {
       ctx.sendPacket(
           clientSession,
@@ -127,11 +145,44 @@ public final class EconomyPacketRouter {
               1, java.util.List.of(), java.util.List.of(), 0, java.util.List.of()));
     } else if (op == 0xCA0C) {
       ctx.sendPacket(clientSession, Phase8EconomyCodec.reassignOptionResult(1));
-    } else if (op == 0xDAFF) {
+    } else if (op == 0xDAFF || op == 0xD73C) {
       ctx.sendPacket(clientSession, Phase8EconomyCodec.reidentifyResult(1, 0, null, 0));
+    } else if (op == 0x2845) {
+      ctx.sendPacket(clientSession, identifyResultPacket(1));
+      ctx.sendPacket(clientSession, new Packet(3695, RoleListBuilder.wstr(fallbackMessage)));
+    } else if (op == REPAIR) {
+      ctx.sendPacket(clientSession, new Packet(0x176E, new PacketWriter().u32(1).toByteArray()));
+      ctx.sendPacket(clientSession, new Packet(3695, RoleListBuilder.wstr(fallbackMessage)));
+    } else if (op == 0xBF00) {
+      ctx.sendPacket(
+          clientSession,
+          new Packet(
+              0xBF00, new PacketWriter().u32(extractRebuyIndex(packet)).u32(1).toByteArray()));
+      ctx.sendPacket(clientSession, new Packet(3695, RoleListBuilder.wstr(fallbackMessage)));
+    } else if (op == ENCHANT) {
+      ctx.sendPacket(
+          clientSession, new Packet(ENCHANT_RESULT, new PacketWriter().u32(1).toByteArray()));
     } else {
       ctx.sendPacket(clientSession, new Packet(3695, RoleListBuilder.wstr(fallbackMessage)));
     }
+  }
+
+  private static Packet identifyResultPacket(int result) {
+    return new Packet(
+        0x9B5E,
+        new PacketWriter()
+            .u32(result)
+            .fieldTag("BlockExpiration")
+            .u16(30425)
+            .u64(0)
+            .toByteArray());
+  }
+
+  private static long extractRebuyIndex(Packet packet) {
+    if (packet == null || packet.bodyLength() < 4) {
+      return 0L;
+    }
+    return new PacketReader(packet.body()).u32();
   }
 
 
@@ -172,14 +223,15 @@ public final class EconomyPacketRouter {
         DisassembleSync.applyNative(ctx, clientSession, req);
       }
       case 0xCA0C -> handleReassign(ctx, clientSession, owner, packet);
-      case 0xDAFF -> handleReidentify(ctx, clientSession, owner, packet);
-      case 0x39CA, 0x328C -> handleReidentifyConfirm(ctx, clientSession, owner, packet);
+      case 0xDAFF, 0xD73C -> handleReidentify(ctx, clientSession, owner, packet);
+      case 0x9F4C, 0x328C -> handleReidentifyConfirm(ctx, clientSession, owner, packet);
       case 0xBF00 -> {
         long index = packetReader.u32(), result = packetReader.u32();
         end(packetReader);
         RebuyWire.restore(ctx, clientSession, index, result);
       }
       case REPAIR -> handleRepair(ctx, clientSession, owner, packetReader);
+      case ENCHANT -> handleEnchant(ctx, clientSession, owner, packet);
       default -> throw new IllegalArgumentException("Unverified transaction variant");
     }
   }
@@ -233,22 +285,13 @@ public final class EconomyPacketRouter {
     long tab = packetReader.u32();
     int slot = packetReader.u16(), old = packetReader.u8();
     end(packetReader);
-    if (tab > Integer.MAX_VALUE || old > 1) {
+    if (tab > Integer.MAX_VALUE || old != 0) {
       throw new IllegalArgumentException("Invalid identification request");
     }
 
     CraftingSync.identifyBag(ctx, clientSession, (int) tab, slot);
     if (EconomySession.same(clientSession, owner)) {
-      ctx.sendPacket(
-          clientSession,
-          new Packet(
-              0x9B5E,
-              new PacketWriter()
-                  .u32(0)
-                  .fieldTag("BlockExpiration")
-                  .u16(30425)
-                  .u64(0)
-                  .toByteArray()));
+      ctx.sendPacket(clientSession, identifyResultPacket(0));
     }
   }
 
@@ -263,36 +306,169 @@ public final class EconomyPacketRouter {
 
   private static void handleReidentify(
       GameContext ctx, Session clientSession, int owner, Packet packet) throws Exception {
-    var req = Phase8EconomyCodec.readReidentify(packet);
-    if (!req.protectorItemId().isBlank()
-        || !req.evaluationItemId().isBlank()
-        || !req.changeOptions().isEmpty()) {
+    var req = packet.opcode() == 0xD73C
+        ? readReidentifyAllInOne(packet)
+        : Phase8EconomyCodec.readReidentify(packet);
+    boolean hasModifiers =
+        !req.protectorItemId().isBlank()
+            || !req.evaluationItemId().isBlank()
+            || !req.changeOptions().isEmpty();
+    if (packet.opcode() == 0xDAFF && !hasModifiers) {
+      var result =
+          optionService(ctx)
+              .reidentifyBag(
+                  owner,
+                  req.inventoryTabIndex(),
+                  req.inventorySlotIndex(),
+                  req.reidentifyItemId(),
+                  ThreadLocalRandom.current().nextLong());
+      optionService(ctx).clearPendingIfExists(owner, result.instance());
       if (EconomySession.same(clientSession, owner)) {
-        ctx.sendPacket(
-            clientSession, new Packet(3695, RoleListBuilder.wstr(REIDENTIFY_MODIFIER_REJECT)));
+        publishReidentifyResult(ctx, clientSession, owner, result);
       }
-      throw new IllegalArgumentException("Unsupported reidentify lock/protector/evaluation options");
+      return;
     }
-    var updated =
-        CraftingSync.reidentifyBag(
-            ctx,
-            clientSession,
-            req.inventoryTabIndex(),
-            req.inventorySlotIndex(),
-            null,
-            req.reidentifyItemId());
+    var modifiers =
+        new RepairAndOptionService.ReidentifyModifiers(
+            req.protectorItemId(), req.evaluationItemId(), req.changeOptions());
+    var staged =
+        optionService(ctx)
+            .reidentifyWithModifiers(
+                owner, req.inventoryTabIndex(), req.inventorySlotIndex(),
+                req.reidentifyItemId(), modifiers, ThreadLocalRandom.current().nextLong());
     if (EconomySession.same(clientSession, owner)) {
-      var itemMap = InventoryItemBusiness.inventory(updated, updated.count());
+      publishConsumedRows(ctx, clientSession, staged.consumed());
+      GoldSender.send(ctx, clientSession, staged.wallet());
+      var itemMap = previewCandidateItem(ctx, owner, staged.instance(), staged.candidateOptions());
       ctx.sendPacket(clientSession, Phase8EconomyCodec.reidentifyResult(0, 0, itemMap, 0));
     }
   }
 
-  private static void handleReidentifyConfirm(
-      GameContext ctx, Session clientSession, int owner, Packet packet) {
-    if (!Phase8EconomyCodec.readConfirmFlag(packet) && EconomySession.same(clientSession, owner)) {
-      ctx.sendPacket(
-          clientSession, new Packet(3695, RoleListBuilder.wstr(REIDENTIFY_CANCEL_REJECT)));
+  private static void publishReidentifyResult(
+      GameContext ctx,
+      Session clientSession,
+      int owner,
+      RepairAndOptionService.Identification result)
+      throws Exception {
+    publishConsumedRows(ctx, clientSession, result.consumed());
+    var updated =
+        new FeatureDb(ctx.database())
+            .inventory(owner).stream()
+            .filter(row -> row.id() == result.instance() && !row.equipped())
+            .findFirst()
+            .orElseThrow(() -> new IllegalArgumentException("Updated equipment not found in bag"));
+    ctx.sendPacket(
+        clientSession,
+        new Packet(60812, BackpackSender.buildDefinition(updated, updated.count())));
+    GoldSender.send(ctx, clientSession, result.wallet());
+    var itemMap = InventoryItemBusiness.inventory(updated, updated.count());
+    ctx.sendPacket(clientSession, Phase8EconomyCodec.reidentifyResult(0, 0, itemMap, 0));
+  }
+
+  private static Phase8EconomyCodec.ReidentifyRequest readReidentifyAllInOne(Packet packet) {
+    var pr = new PacketReader(NativeRequestEnvelope.payload(packet, 18, 4096));
+    String itemId = QuestCodec.readString(pr);
+    String protectorId = QuestCodec.readString(pr);
+    int tab = (int) pr.u32();
+    int slot = pr.u16();
+    String evalId = QuestCodec.readString(pr);
+    if (itemId.isBlank() || tab < 0) {
+      throw new IllegalArgumentException("Invalid ReidentifyAllInOne item or tab");
     }
+    if (pr.u16() != OpcodeHash.hash16("ChangeOptions") || pr.u16() != Phase8EconomyCodec.MAP_TAG) {
+      throw new IllegalArgumentException("Invalid ChangeOptions map header");
+    }
+    long count = pr.u32();
+    if (count > 32) {
+      throw new IllegalArgumentException("Too many ChangeOptions");
+    }
+    var opts = new LinkedHashMap<Integer, String>();
+    for (int i = 0; i < count; i++) {
+      int key = (int) pr.u32();
+      String val = QuestCodec.readString(pr);
+      if (key < 0 || val.isBlank() || opts.putIfAbsent(key, val) != null) {
+        throw new IllegalArgumentException("Invalid ChangeOptions entry");
+      }
+    }
+    if (pr.remaining() != 0) {
+      throw new IllegalArgumentException("Trailing ReidentifyAllInOne payload");
+    }
+    return new Phase8EconomyCodec.ReidentifyRequest(
+        itemId, protectorId, tab, slot, evalId, Map.copyOf(opts));
+  }
+
+  private static void handleReidentifyConfirm(
+      GameContext ctx, Session clientSession, int owner, Packet packet) throws Exception {
+    boolean confirm = Phase8EconomyCodec.readConfirmFlag(packet);
+    var result = optionService(ctx).confirmPendingReidentify(owner, null, confirm);
+    if (result == null) {
+      if (!confirm && EconomySession.same(clientSession, owner)) {
+        ctx.sendPacket(
+            clientSession, new Packet(3695, RoleListBuilder.wstr(REIDENTIFY_CANCEL_REJECT)));
+        return;
+      }
+      throw new IllegalArgumentException("No pending reidentify record");
+    }
+    if (EconomySession.same(clientSession, owner)) {
+      publishEquipmentChange(ctx, clientSession, owner, result.instance(), result.worn());
+    }
+  }
+
+  private static void publishConsumedRows(
+      GameContext ctx, Session clientSession, List<RewardInventory.Removed> rows) {
+    for (var removed : rows) {
+      byte[] payload =
+          removed.after() == null
+              ? BackpackSender.buildEmpty(removed.before().tab(), removed.before().slot())
+              : BackpackSender.buildDefinition(removed.after(), removed.after().count());
+      ctx.sendPacket(clientSession, new Packet(60812, payload));
+    }
+  }
+
+  private static Map<String, Object> previewCandidateItem(
+      GameContext ctx, int owner, long instanceId, Map<String, Double> candidateOptions)
+      throws Exception {
+    var row =
+        new FeatureDb(ctx.database()).inventory(owner).stream()
+            .filter(invRow -> invRow.id() == instanceId)
+            .findFirst()
+            .orElseThrow(() -> new IllegalArgumentException("Staged equipment not found"));
+    var itemMap = new LinkedHashMap<>(InventoryItemBusiness.inventory(row, row.count()));
+    var statusEntries = new ArrayList<Map<String, Object>>();
+    for (var entry : candidateOptions.entrySet()) {
+      statusEntries.add(Map.of("Key", entry.getKey(), "Value", entry.getValue().floatValue()));
+    }
+    itemMap.put("Status", statusEntries);
+    return itemMap;
+  }
+
+  private static void publishEquipmentChange(
+      GameContext ctx, Session clientSession, int owner, long instanceId, String worn)
+      throws Exception {
+    if (worn == null) {
+      var row =
+          new FeatureDb(ctx.database()).inventory(owner).stream()
+              .filter(invRow -> invRow.id() == instanceId && !invRow.equipped())
+              .findFirst();
+      if (row.isPresent()) {
+        ctx.sendPacket(
+            clientSession,
+            new Packet(60812, BackpackSender.buildDefinition(row.get(), row.get().count())));
+      }
+      return;
+    }
+    var snap = ctx.equipment().snapshot(owner);
+    var current = snap.item(worn);
+    var role = ctx.characters().findById(owner);
+    if (role == null || current == null || current.inventoryId() != instanceId) {
+      return;
+    }
+    clientSession.equipmentSnapshot(snap);
+    ctx.sendPacket(
+        clientSession,
+        EquipmentSync.delta(snap, role.name(), clientSession.playerSerial(), worn, true));
+    clientSession.equipmentPublishedRevision(snap.revision());
+    ActorEquipmentStatusSync.publish(ctx, clientSession);
   }
 
   private static void handleRepair(
@@ -316,6 +492,102 @@ public final class EconomyPacketRouter {
     if (EconomySession.same(clientSession, owner)) {
       ctx.sendPacket(clientSession, new Packet(0x176E, new PacketWriter().u32(0).toByteArray()));
     }
+  }
+
+  private static void handleEnchant(
+      GameContext ctx, Session clientSession, int owner, Packet packet) throws Exception {
+    var reader = new PacketReader(NativeRequestEnvelope.payload(packet, 13, 14));
+    long targetTab = reader.u32();
+    int targetSlot = reader.u16();
+    int wornFlag = reader.u8();
+    long scrollTab = reader.u32();
+    int scrollSlot = reader.u16();
+    int enchantSlot = reader.remaining() == 1 ? reader.u8() : 0;
+    if (reader.remaining() != 0
+        || targetTab > Integer.MAX_VALUE
+        || scrollTab > Integer.MAX_VALUE
+        || wornFlag > 1
+        || enchantSlot >= EnchantService.MAX_ENCHANT_SLOTS) {
+      throw new IllegalArgumentException("Invalid enchant request payload");
+    }
+    var result =
+        new EnchantService(ctx.database())
+            .applyEnchantAtSlot(
+                owner,
+                (int) targetTab,
+                targetSlot,
+                wornFlag == 1,
+                (int) scrollTab,
+                scrollSlot,
+                enchantSlot);
+    if (EconomySession.same(clientSession, owner)) {
+      publishEnchantUpdates(ctx, clientSession, owner, result);
+      ctx.sendPacket(
+          clientSession, new Packet(ENCHANT_RESULT, new PacketWriter().u32(0).toByteArray()));
+    }
+  }
+
+  private static void publishEnchantUpdates(
+      GameContext ctx, Session clientSession, int owner, EnchantService.SlotApplyResult result) {
+    int remaining = result.applyResult().remainingScrolls();
+    List<FeatureDb.InvRow> inv =
+        remaining > 0 || result.wornSlot() == null
+            ? new FeatureDb(ctx.database()).inventory(owner)
+            : List.of();
+    publishEnchantScroll(ctx, clientSession, inv, result);
+    publishEnchantTarget(ctx, clientSession, owner, inv, result);
+  }
+
+  private static void publishEnchantScroll(
+      GameContext ctx,
+      Session clientSession,
+      List<FeatureDb.InvRow> inv,
+      EnchantService.SlotApplyResult result) {
+    if (result.applyResult().remainingScrolls() == 0) {
+      ctx.sendPacket(
+          clientSession,
+          new Packet(60812, BackpackSender.buildEmpty(result.scrollTab(), result.scrollSlot())));
+      return;
+    }
+    long scrollId = result.applyResult().scrollInventoryId();
+    inv.stream()
+        .filter(row -> row.id() == scrollId && !row.equipped())
+        .findFirst()
+        .ifPresent(
+            row ->
+                ctx.sendPacket(
+                    clientSession,
+                    new Packet(60812, BackpackSender.buildDefinition(row, row.count()))));
+  }
+
+  private static void publishEnchantTarget(
+      GameContext ctx,
+      Session clientSession,
+      int owner,
+      List<FeatureDb.InvRow> inv,
+      EnchantService.SlotApplyResult result) {
+    if (result.wornSlot() == null) {
+      inv.stream()
+          .filter(row -> row.id() == result.targetInventoryId() && !row.equipped())
+          .findFirst()
+          .ifPresent(
+              row ->
+                  ctx.sendPacket(
+                      clientSession,
+                      new Packet(60812, BackpackSender.buildDefinition(row, row.count()))));
+      return;
+    }
+    var snap = ctx.equipment().snapshot(owner);
+    var current = snap.item(result.wornSlot());
+    var role = ctx.characters().findById(owner);
+    if (role == null || current == null || current.inventoryId() != result.targetInventoryId()) {
+      return;
+    }
+    clientSession.equipmentSnapshot(snap);
+    ctx.sendPacket(
+        clientSession,
+        EquipmentSync.delta(snap, role.name(), clientSession.playerSerial(), result.wornSlot(), true));
+    clientSession.equipmentPublishedRevision(snap.revision());
   }
 
   private EconomyPacketRouter() {}
