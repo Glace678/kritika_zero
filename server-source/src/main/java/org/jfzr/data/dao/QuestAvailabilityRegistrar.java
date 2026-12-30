@@ -60,7 +60,8 @@ final class QuestAvailabilityRegistrar {
   }
 
   static void initialize(Connection db, long owner, QuestRulesDao.Rule rule) throws Exception {
-    if (!QuestNpcScope.problem(db, owner, rule).isEmpty()) {
+    if (!QuestNpcScope.problem(db, owner, rule).isEmpty()
+        || QuestCollectionProgress.hasUnsupportedHitCondition(rule.complete())) {
       return;
     }
     var complete = rule.complete();

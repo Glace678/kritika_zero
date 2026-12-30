@@ -51,14 +51,30 @@ public final class QuestNpcScope {
   public static String problem(Connection db, long owner, Rule rule) throws SQLException {
     for (Value goal : rule.complete().child("NpcConditions").children()) {
       String type = goal.value("Type");
+      if (type.isBlank() || type.equals("NONE")) {
+        continue;
+      }
       if (type.equals("ID") && goal.child(STAGE).strings().isEmpty() && stages(rule, goal, "").isEmpty()) {
         return STAGE;
       }
       if (type.equals("Id") && (!verifiedAlias(db, rule, goal) || storedAlias(db, owner, rule, goal))) {
         return TYPE;
       }
+      if (!type.equals("ID") && !type.equals("Id")) {
+        return TYPE;
+      }
     }
     return "";
+  }
+
+  public static boolean hasUnsupportedType(Value complete) {
+    for (Value goal : complete.child("NpcConditions").children()) {
+      String type = goal.value("Type");
+      if (!type.isBlank() && !type.equals("NONE") && !type.equals("ID") && !type.equals("Id")) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private static boolean verifiedAlias(Connection db, Rule rule, Value goal) throws SQLException {

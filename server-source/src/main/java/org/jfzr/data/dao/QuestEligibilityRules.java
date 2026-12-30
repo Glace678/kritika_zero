@@ -10,6 +10,7 @@ import java.sql.ResultSet;
 import java.time.DayOfWeek;
 import java.util.List;
 import org.jfzr.feature.DailyGrants;
+import org.jfzr.world.quest.QuestNpcScope;
 
 final class QuestEligibilityRules {
   static QuestRuntimeDao.Role role(Connection inputConnection, long roleId)
@@ -73,6 +74,13 @@ final class QuestEligibilityRules {
       boolean allowAboveMaximum) throws Exception {
     if (rule == null) {
       return "UNKNOWN_QUEST";
+    }
+    String npcProblem = QuestNpcScope.problem(db, owner, rule);
+    if (!npcProblem.isEmpty()) {
+      return "ACCEPT_CONDITION_UNSUPPORTED|" + npcProblem;
+    }
+    if (QuestCollectionProgress.hasUnsupportedHitCondition(rule.complete())) {
+      return "ACCEPT_CONDITION_UNSUPPORTED|GotHitBySpecificNpcs";
     }
     var actor = role(db, owner);
     var accept = rule.accept();

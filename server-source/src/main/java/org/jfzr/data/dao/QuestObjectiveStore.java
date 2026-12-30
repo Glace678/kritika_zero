@@ -71,6 +71,10 @@ final class QuestObjectiveStore {
       if ("ID".equals(goal.type()) && (goal.approvedStages() == null || goal.approvedStages().isBlank())) {
         return true;
       }
+      if (goal.type() != null && !goal.type().isBlank()
+          && !"NONE".equals(goal.type()) && !"ID".equals(goal.type()) && !"Id".equals(goal.type())) {
+        return true;
+      }
     }
     return false;
   }

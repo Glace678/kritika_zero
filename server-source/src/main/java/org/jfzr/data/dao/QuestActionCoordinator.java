@@ -141,8 +141,7 @@ final class QuestActionCoordinator {
 
   static boolean refresh(Connection inputConnection, long refreshId, QuestRulesDao.Rule inputRule)
       throws Exception {
-    if (QuestSummonRequirement.unresolved(inputRule)
-        || !QuestNpcScope.problem(inputConnection, refreshId, inputRule).isEmpty()) {
+    if (!unsupportedObstacle(inputConnection, refreshId, inputRule).isEmpty()) {
       return false;
     }
     boolean currentReady = QuestCollectionProgress.ready(inputConnection, refreshId, inputRule);
@@ -177,8 +176,7 @@ final class QuestActionCoordinator {
       boolean inputEnabled,
       String inputMutateKey)
       throws Exception {
-    String obstacle = QuestSummonRequirement.unresolved(currentRule)
-        ? QuestSummonRequirement.FIELD : QuestNpcScope.problem(currentConnection, mutateId, currentRule);
+    String obstacle = unsupportedObstacle(currentConnection, mutateId, currentRule);
     if (!obstacle.isEmpty()) {
       currentStatement.execute("ROLLBACK");
       String refusal = inputEnabled ? "ACCEPT_CONDITION_UNSUPPORTED|" + obstacle : "NOT_COMPLETABLE";
@@ -214,6 +212,19 @@ final class QuestActionCoordinator {
               currentConnection, currentStatement, mutateId, currentRule, currentState);
     }
     return new QuestRuntimeDao.QuestPreparation(preparationFailure, inputMutateKey);
+  }
+
+  private static String unsupportedObstacle(
+      Connection connection, long owner, QuestRulesDao.Rule rule) throws SQLException {
+    if (QuestSummonRequirement.unresolved(rule)) {
+      return QuestSummonRequirement.FIELD;
+    }
+    String npcProblem = QuestNpcScope.problem(connection, owner, rule);
+    if (!npcProblem.isEmpty()) {
+      return npcProblem;
+    }
+    return QuestCollectionProgress.hasUnsupportedHitCondition(rule.complete())
+        ? "GotHitBySpecificNpcs" : "";
   }
 
   static int resetAbandonedQuest(

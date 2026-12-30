@@ -18,6 +18,7 @@ import java.util.Map;
 import java.util.Set;
 import org.jfzr.data.Database;
 import org.jfzr.feature.DailyGrants;
+import org.jfzr.world.quest.QuestNpcScope;
 
 final class QuestAvailabilityIndex {
   /**
@@ -226,9 +227,9 @@ final class QuestAvailabilityIndex {
       try (var rows = query.executeQuery(sql)) {
         while (rows.next()) {
           String id = rows.getString(1);
-          var acceptance = QuestRulesDao.parseAcceptance(rows.getString(3));
+          var root = QuestRulesDao.parse(rows.getString(3));
           listed.set(rules.size(), rows.getBoolean(4));
-          rules.add(AcceptRule.from(id, rows.getString(2), acceptance));
+          rules.add(AcceptRule.from(id, rows.getString(2), root));
         }
       }
       return new AvailabilityIndex(rules, listed);
@@ -239,9 +240,17 @@ final class QuestAvailabilityIndex {
       double max, List<String> all, List<String> any, List<String> exclusiveActive,
       boolean inacceptableWhenCompleted, Map<String, String> items, Map<String, String> licenses,
       boolean supported) {
-    static AcceptRule from(String id, String category, QuestRulesDao.Value accept) {
+    static AcceptRule from(String id, String category, QuestRulesDao.Value root) {
+      var accept = root.child("AcceptCondition");
+      var complete = root.child("CompleteCondition");
       var bounds = QuestRuntimeDao.questLevelBounds(accept.value("Level"));
       boolean validLevel = bounds == null || bounds.length == 2;
+      boolean supported = validLevel
+          && accept.children().stream().noneMatch(field
+              -> !QuestRuntimeDao.KNOWN_ACCEPT_FIELDS.contains(field.name())
+                  && QuestRuntimeDao.meaningful(field))
+          && !QuestNpcScope.hasUnsupportedType(complete)
+          && !QuestCollectionProgress.hasUnsupportedHitCondition(complete);
       return new AcceptRule(id, category, QuestRulesDao.repeatCount(accept),
           Set.copyOf(accept.child("Classes").strings()),
           bounds == null || !validLevel ? Double.NEGATIVE_INFINITY : bounds[0],
@@ -251,10 +260,7 @@ final class QuestAvailabilityIndex {
           QuestEligibilityRules.truth(accept.value("InacceptableWhenCompleted")),
           java.util.Collections.unmodifiableMap(accept.child("Items").pairs()),
           java.util.Collections.unmodifiableMap(accept.child("Licenses").pairs()),
-          validLevel
-              && accept.children().stream().noneMatch(field
-                  -> !QuestRuntimeDao.KNOWN_ACCEPT_FIELDS.contains(field.name())
-                      && QuestRuntimeDao.meaningful(field)));
+          supported);
     }
 
     boolean acceptsRole(QuestRuntimeDao.Role role) {
