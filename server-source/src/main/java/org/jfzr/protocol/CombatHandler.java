@@ -71,14 +71,19 @@ public final class CombatHandler {
   public static int onHitReport(
       Session clientSession, byte[] payload, BiConsumer<Integer, byte[]> emit) {
     StageCombatState combat = state(clientSession);
-    long exBefore = combat.casts.exContactsTaken();
-    int appliedHits = combat.onHitReport(clientSession, payload, emit);
-    if (appliedHits > 0 && clientSession != null && clientSession.characterId() > 0) {
-      long exHits = Math.max(0L, combat.casts.exContactsTaken() - exBefore);
-      int nonExHits = (int) Math.max(0L, appliedHits - exHits);
-      combat.casts.recordAuthoritativeHits(clientSession.characterId(), nonExHits);
+    synchronized (combat) {
+      return combat.onHitReport(clientSession, payload, emit);
     }
-    return appliedHits;
+  }
+
+  public static double exGauge(Session clientSession) {
+    if (clientSession == null || clientSession.characterId() <= 0) {
+      return 0.0;
+    }
+    StageCombatState combat = state(clientSession);
+    synchronized (combat) {
+      return combat.casts.exGauge(clientSession.characterId());
+    }
   }
 
   public static int onPlayerStatusDelta(

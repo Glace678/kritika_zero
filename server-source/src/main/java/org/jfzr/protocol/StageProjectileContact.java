@@ -139,7 +139,9 @@ final class StageProjectileContact {
       DamageFormulaEngine.Actor target,
       ThreadLocalRandom rng,
       long now) {
+    long exBefore = room.casts.exContactsTaken();
     var skill = fromPlayer ? room.casts.take(now) : null;
+    boolean exHit = fromPlayer && room.casts.exContactsTaken() > exBefore;
     boolean back = fromPlayer && room.geometry.behind(npcSerial, now);
     var attack = projectileAttack(room, npcSerial, npc, skill, back, now);
     double authoritativeDamage =
@@ -179,6 +181,7 @@ final class StageProjectileContact {
         targetSerial,
         attackerSerial,
         fromPlayer,
+        exHit,
         npcSerial,
         skill,
         back,
@@ -326,6 +329,7 @@ final class StageProjectileContact {
       int targetSerial,
       int attackerSerial,
       boolean fromPlayer,
+      boolean exHit,
       int npcSerial,
       org.jfzr.combat.SkillCast.Contact skill,
       boolean back,
@@ -337,6 +341,9 @@ final class StageProjectileContact {
     if (!(remainingHealth < 0.0)) {
       if (fromPlayer) {
         room.toughness.accepted(npcSerial, skill, authoritativeDamage, back, now);
+      }
+      if (fromPlayer && !exHit && clientSession.characterId() > 0) {
+        room.casts.recordAuthoritativeHits(clientSession.characterId(), 1);
       }
 
       if (fromPlayer && remainingHealth == 0) {
