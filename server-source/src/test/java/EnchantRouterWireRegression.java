@@ -6,6 +6,7 @@
 
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.embedded.EmbeddedChannel;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -63,6 +64,7 @@ public final class EnchantRouterWireRegression {
       try (GameContext ctx = ctor.newInstance(ServerConfig.load(), db)) {
         runWireScenarios(db, ctx);
       }
+      testResourceRootXmlFallbackViaRouter(dir);
       System.out.println("ALL 0x9F50 ENCHANT ROUTER WIRE REGRESSION CHECKS PASSED");
     } finally {
       EnchantService.clearDefaultDatabase();
@@ -88,7 +90,7 @@ public final class EnchantRouterWireRegression {
     check(
         endgameTarget != null && "economy.order".equals(endgameTarget.name()),
         "0x9F50 in ENDGAME must route to economy.order, got: " + (endgameTarget == null ? "null" : endgameTarget.name()));
-    System.out.println("PASS [1/6]: 0x9F50 routes to economy.order instead of P12 binary stub");
+    System.out.println("PASS [1/8]: 0x9F50 routes to economy.order instead of P12 binary stub");
   }
 
   private static void runWireScenarios(Database db, GameContext ctx) throws Exception {
@@ -103,6 +105,7 @@ public final class EnchantRouterWireRegression {
       testExpiredAndIncompatibleRejections(db, ctx, sessionA, channelA);
       testCrossCharacterIsolation(db, ctx, sessionB, channelB);
       testMalformedFramesRejected(db, ctx, sessionA, channelA);
+      testNonZeroEnchantSlotsRejected(db, ctx, sessionA, channelA);
     } finally {
       channelA.finishAndReleaseAll();
       channelB.finishAndReleaseAll();
@@ -141,7 +144,7 @@ public final class EnchantRouterWireRegression {
         "character_item_enchants must overwrite slot 0 with Enchant_Crit_High");
     check(hasEncodedBagEnchant(replaceReplies, 0, 0, "Enchant_Crit_High"),
         "0xED8C target frame must carry overwritten Enchant_Crit_High");
-    System.out.println("PASS [2/6]: bag first enchant + overwrite replace + 0xED8C/0x48DF");
+    System.out.println("PASS [2/8]: bag first enchant + overwrite replace + 0xED8C/0x48DF");
   }
 
   private static void testWornEnchantAndExhaustedReplay(
@@ -168,7 +171,7 @@ public final class EnchantRouterWireRegression {
         "rejected replay must not push 0xED8C or 0x4BE3");
     check(queryLong(db, "SELECT COUNT(*) FROM character_item_enchants") == beforeEnchants,
         "rejected replay must not mutate character_item_enchants");
-    System.out.println("PASS [3/6]: worn enchant (0x4BE3 + empty scroll 0xED8C) & exhausted replay rejection");
+    System.out.println("PASS [3/8]: worn enchant (0x4BE3 + empty scroll 0xED8C) & exhausted replay rejection");
   }
 
   private static void testExpiredAndIncompatibleRejections(
@@ -195,11 +198,11 @@ public final class EnchantRouterWireRegression {
 
     // Incompatible avatar scroll (tab=1, slot=3, id=5104) on MAIN_WEAPON
     List<Packet> incompatReplies = dispatchAndDrain(
-        ctx, session, channel, nativePacket(OP_ENCHANT, buildEnchantPayload(0, 0, false, 1, 3, 1)));
+        ctx, session, channel, nativePacket(OP_ENCHANT, buildEnchantPayload(0, 0, false, 1, 3, 0)));
     check(findEnchantResult(incompatReplies) == 1, "incompatible avatar scroll must return 0x48DF Result=1");
     check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=5104") == avatarScrollBefore,
         "incompatible scroll must not be consumed");
-    System.out.println("PASS [4/6]: expired scroll, expired target, and incompatible part rejections");
+    System.out.println("PASS [4/8]: expired scroll, expired target, and incompatible part rejections");
   }
 
   private static void testCrossCharacterIsolation(
@@ -213,7 +216,7 @@ public final class EnchantRouterWireRegression {
         "Alice's scroll must remain untouched");
     check(queryLong(db, "SELECT COUNT(*) FROM character_item_enchants WHERE character_id=102") == 0,
         "Bob must have zero enchant rows");
-    System.out.println("PASS [5/6]: cross-character isolation enforced");
+    System.out.println("PASS [5/8]: cross-character isolation enforced");
   }
 
   private static void testMalformedFramesRejected(
@@ -221,14 +224,14 @@ public final class EnchantRouterWireRegression {
     long scrollBefore = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=5101");
 
     // 1. Trailing redundant byte (15B payload + 3B trailer -> exceeds 14B max)
-    byte[] valid14 = buildEnchantPayload(0, 0, false, 1, 0, 1);
+    byte[] valid14 = buildEnchantPayload(0, 0, false, 1, 0, 0);
     byte[] redundant15 = new byte[valid14.length + 1];
     System.arraycopy(valid14, 0, redundant15, 0, valid14.length);
     List<Packet> redundantReplies = dispatchAndDrain(ctx, session, channel, nativePacket(OP_ENCHANT, redundant15));
     check(findEnchantResult(redundantReplies) == 1, "redundant trailing byte must return 0x48DF Result=1");
 
     // 2. Corrupted CRC-16 checksum
-    Packet good = nativePacket(OP_ENCHANT, buildEnchantPayload(0, 0, false, 1, 0, 1));
+    Packet good = nativePacket(OP_ENCHANT, buildEnchantPayload(0, 0, false, 1, 0, 0));
     byte[] badBody = good.body();
     badBody[badBody.length - 1] ^= 0xFF;
     List<Packet> badCrcReplies = dispatchAndDrain(ctx, session, channel, new Packet(OP_ENCHANT, badBody));
@@ -242,7 +245,115 @@ public final class EnchantRouterWireRegression {
 
     check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=5101") == scrollBefore,
         "malformed frames must not consume scroll");
-    System.out.println("PASS [6/6]: malformed frames (redundant tail, bad CRC, invalid flag) rejected");
+    System.out.println("PASS [6/8]: malformed frames (redundant tail, bad CRC, invalid flag) rejected");
+  }
+
+  private static void testNonZeroEnchantSlotsRejected(
+      Database db, GameContext ctx, Session session, EmbeddedChannel channel) throws Exception {
+    long scrollBefore = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=5101");
+    long enchantsBefore = queryLong(db, "SELECT COUNT(*) FROM character_item_enchants");
+    for (int slot = 1; slot < EnchantService.MAX_ENCHANT_SLOTS; slot++) {
+      Packet req = nativePacket(OP_ENCHANT, buildEnchantPayload(0, 0, false, 1, 0, slot));
+      List<Packet> replies = dispatchAndDrain(ctx, session, channel, req);
+      check(findEnchantResult(replies) == 1,
+          "non-zero enchantSlot=" + slot + " must return 0x48DF Result=1");
+      check(
+          countOpcode(replies, OP_SET_ITEM) == 0
+              && countOpcode(replies, OP_SET_EQUIPMENT_SLOTS) == 0,
+          "rejected enchantSlot=" + slot + " must not emit 0xED8C or 0x4BE3");
+    }
+    check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=5101") == scrollBefore,
+        "rejected non-zero enchantSlot must not consume scroll");
+    check(queryLong(db, "SELECT COUNT(*) FROM character_item_enchants") == enchantsBefore,
+        "rejected non-zero enchantSlot must not insert rows into character_item_enchants");
+    System.out.println("PASS [7/8]: 14-byte non-zero enchantSlot (1..3) rejected with zero mutation");
+  }
+
+  private static void testResourceRootXmlFallbackViaRouter(Path dir) throws Exception {
+    Path xmlRoot = dir.resolve("custom-resource-root");
+    Path itemDir = xmlRoot.resolve("Common/Database/Item");
+    Files.createDirectories(itemDir);
+    Files.writeString(
+        xmlRoot.resolve("Common/Database/EnchantInfoList.xml"),
+        "<allm><EnchantInfoList><item type=\"resource\" value=\"/Database/Item/EnchantInfo.xml\"/></EnchantInfoList></allm>",
+        StandardCharsets.UTF_8);
+    Files.writeString(
+        itemDir.resolve("EnchantInfo.xml"),
+        "<allm><EnchantInfo><item type=\"Apple::Sdb::EnchantInfo\"><Id value=\"XmlRouter_Fire\"/>"
+            + "<Statuses><item type=\"Apple::IncreaseStatus\"><Id value=\"WeaponElemental_Fire\"/>"
+            + "<IncreaseType value=\"ADD\"/><Value value=\"25\"/></item></Statuses>"
+            + "<AvailableEquipPartInfos><item type=\"array\"><item type=\"wstring\" value=\"MAIN_WEAPON\"/></item></AvailableEquipPartInfos>"
+            + "</item></EnchantInfo></allm>",
+        StandardCharsets.UTF_8);
+
+    Path xmlDbPath = dir.resolve("xml-fallback.db");
+    String prevTestRes = System.getProperty("jfzr.test.resources");
+    System.clearProperty("jfzr.test.resources");
+    EnchantService.clearDefaultResourceRoot();
+    System.setProperty("jfzr.resourceRoot", xmlRoot.toAbsolutePath().toString());
+    Properties props = new Properties();
+    props.setProperty("singleplayer.rebalance.enabled", "true");
+    try (Database xmlDb = new Database(xmlDbPath.toString(), SoloBalance.from(props))) {
+      xmlDb.applySchema();
+      EquipmentMigration.apply(xmlDb);
+      EquipmentActionMigration.apply(xmlDb);
+      seedDatabase(xmlDb);
+      try (Connection conn = xmlDb.open(); var st = conn.createStatement()) {
+        st.execute("DROP TABLE IF EXISTS EnchantInfo");
+        st.execute("ALTER TABLE ItemInfo ADD COLUMN UsableInfo_Params_key TEXT DEFAULT ''");
+        st.execute("ALTER TABLE ItemInfo ADD COLUMN UsableInfo_Params_value TEXT DEFAULT ''");
+        st.execute(
+            "INSERT INTO ItemInfo(row_id,Id,InventoryTab,MaxStackCount,Grade,"
+                + "EquipInfo_MaxDurability,EquipInfo_EquipPart,ItemLevel,UsableInfo_UseEffect,"
+                + "UsableInfo_Params_key,UsableInfo_Params_value) VALUES"
+                + "(5,'Scroll_XmlRouter_Fire','CONSUME_TAB',10,'RARE',0.0,'','40','ENCHANT','EnchantId','XmlRouter_Fire')");
+        st.execute(
+            "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+                + "item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level,expire_time) VALUES"
+                + "(5105,101,4,4,9105,0,'Scroll_XmlRouter_Fire',5,'RARE',0.0,2,0,1,0,'')");
+      }
+      EnchantService.installDefaultDatabase(xmlDb);
+      var ctor = GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
+      ctor.setAccessible(true);
+      var channel = new EmbeddedChannel();
+      try (GameContext xmlCtx = ctor.newInstance(ServerConfig.load(), xmlDb)) {
+        Session session = createSession(xmlCtx, channel, "ench_alice", 10L, 101);
+        Packet req = nativePacket(OP_ENCHANT, buildEnchantPayload(0, 0, false, 1, 4, 0));
+        List<Packet> replies = dispatchAndDrain(xmlCtx, session, channel, req);
+        check(findEnchantResult(replies) == 0,
+            "XML-only scroll via jfzr.resourceRoot must return 0x48DF Result=0");
+        check(countOpcode(replies, OP_SET_ITEM) == 2,
+            "XML-only scroll enchant must emit 2 0xED8C frames");
+        check(queryLong(xmlDb, "SELECT stack_count FROM character_inventory WHERE id=5105") == 1,
+            "XML-only scroll stack must decrement 2 -> 1");
+        check("XmlRouter_Fire".equals(queryString(xmlDb,
+            "SELECT enchant_id FROM character_item_enchants WHERE character_id=101 AND inventory_id=5001 AND slot_index=0")),
+            "character_item_enchants must persist XmlRouter_Fire");
+        check("WeaponElemental_Fire".equals(queryString(xmlDb,
+            "SELECT stat_key FROM character_item_enchants WHERE character_id=101 AND inventory_id=5001 AND slot_index=0")),
+            "character_item_enchants must persist XML stat_key WeaponElemental_Fire");
+        check(hasEncodedBagEnchant(replies, 0, 0, "XmlRouter_Fire"),
+            "0xED8C target frame must carry XmlRouter_Fire");
+        EnchantService.installDefaultResourceRoot(xmlRoot);
+        try {
+          var defaultRootSvc = new EnchantService(xmlDb);
+          var applied = defaultRootSvc.applyEnchant(101L, 5001L, 5105L, 0, new java.util.Random(123));
+          check("XmlRouter_Fire".equals(applied.entry().enchantId()),
+              "single-arg EnchantService must resolve XML-only scroll after installDefaultResourceRoot");
+        } finally {
+          EnchantService.clearDefaultResourceRoot();
+        }
+      } finally {
+        channel.finishAndReleaseAll();
+      }
+      System.out.println("PASS [8/8]: custom jfzr.resourceRoot XML-only enchant resolved via 0x9F50 router");
+    } finally {
+      if (prevTestRes == null) {
+        System.clearProperty("jfzr.test.resources");
+      } else {
+        System.setProperty("jfzr.test.resources", prevTestRes);
+      }
+    }
   }
 
   private static Session createSession(

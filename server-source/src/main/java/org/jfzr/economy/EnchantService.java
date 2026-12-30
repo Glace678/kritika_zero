@@ -26,6 +26,7 @@ import org.jfzr.util.InventoryTabIndex;
 /** Persistent enchant service backed by SQLite character_item_enchants. */
 public final class EnchantService {
   public static final int MAX_ENCHANT_SLOTS = 4;
+  private static final int ALLOWED_EQUIP_ENCHANT_SLOTS = 1;
 
   private static final Set<String> AVATAR_ONLY_PARTS =
       Set.of("AVATAR", "COSTUME", "AVATAR_WEAPON", "AVATAR_HEAD", "AVATAR_UPPER",
@@ -208,7 +209,7 @@ public final class EnchantService {
         || scrollTab < 0 || scrollTab >= InventoryTabIndex.TAB_COUNT) {
       throw new IllegalArgumentException("Invalid enchant inventory tab");
     }
-    if (enchantSlot < 0 || enchantSlot >= MAX_ENCHANT_SLOTS) {
+    if (enchantSlot < 0 || enchantSlot >= ALLOWED_EQUIP_ENCHANT_SLOTS) {
       throw new IllegalArgumentException("Invalid enchant slot index: " + enchantSlot);
     }
     if (!worn && targetTab == scrollTab && targetSlot == scrollSlot) {
@@ -320,7 +321,7 @@ public final class EnchantService {
     if (characterId <= 0 || targetId <= 0 || scrollId <= 0 || targetId == scrollId) {
       throw new IllegalArgumentException("Invalid enchant item identifiers");
     }
-    if (slotIndex < 0 || slotIndex >= MAX_ENCHANT_SLOTS || rng == null) {
+    if (slotIndex < 0 || slotIndex >= ALLOWED_EQUIP_ENCHANT_SLOTS || rng == null) {
       throw new IllegalArgumentException("Invalid enchant slot index: " + slotIndex);
     }
     try (Connection conn = db.open(); var tx = new WriteTxn(conn)) {
@@ -342,7 +343,7 @@ public final class EnchantService {
         EnchantSdbResolver.resolve(
             conn, scroll.itemId(), scroll.paramsKey(), scroll.paramsVal(),
             scroll.statusKey(), scroll.statusVal(), resourceRoot);
-    validateCompatibility(target, scroll, spec);
+    validateCompatibility(target, scroll, spec, slotIndex);
     String previous = findExistingEnchantId(conn, target.id(), slotIndex);
     if (requireExisting && previous == null) {
       throw new IllegalArgumentException("No existing enchant to replace at slot " + slotIndex);
@@ -360,10 +361,18 @@ public final class EnchantService {
     return new ApplyResult(entry, previous, scroll.id(), remaining, target.equipped());
   }
 
+  private static int allowedEnchantSlots(EnchantWireQueries.ItemSnap target) {
+    return ALLOWED_EQUIP_ENCHANT_SLOTS;
+  }
+
   private static void validateCompatibility(
       EnchantWireQueries.ItemSnap target,
       EnchantWireQueries.ItemSnap scroll,
-      EnchantSdbResolver.EnchantSpec spec) {
+      EnchantSdbResolver.EnchantSpec spec,
+      int slotIndex) {
+    if (slotIndex < 0 || slotIndex >= allowedEnchantSlots(target)) {
+      throw new IllegalArgumentException("Invalid enchant slot index: " + slotIndex);
+    }
     if (target.stackCount() != 1) {
       throw new IllegalArgumentException("Enchant target must be a single equipment instance");
     }
