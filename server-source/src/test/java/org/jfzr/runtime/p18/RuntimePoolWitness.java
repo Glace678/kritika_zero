@@ -89,19 +89,151 @@ public final class RuntimePoolWitness {
 
   private static void verifyTelemetryFailureClose() {
     var closed = new AtomicBoolean();
+    var heldLockOnClose = new AtomicBoolean();
     expectThrows(
         IllegalStateException.class,
         () ->
             RuntimeTelemetry.startIfRequested(
                 r -> {
-                  r.onClose(() -> closed.set(true));
+                  if (Thread.holdsLock(RuntimeTelemetry.class)) {
+                    throw new AssertionError("starter must not hold RuntimeTelemetry.class");
+                  }
+                  r.onClose(
+                      () -> {
+                        boolean held = Thread.holdsLock(RuntimeTelemetry.class);
+                        heldLockOnClose.set(held);
+                        closed.set(true);
+                        if (held) {
+                          throw new AssertionError("onClose must not hold RuntimeTelemetry.class");
+                        }
+                      });
                   throw new IllegalStateException("simulated jfr start failure");
                 }));
     if (!closed.get()) {
       throw new AssertionError("failed RecordingStream was not closed");
     }
+    if (heldLockOnClose.get()) {
+      throw new AssertionError("closeQuietly held RuntimeTelemetry.class during onClose");
+    }
+    if (!RuntimeTelemetry.isShutdownHookRegistered()) {
+      throw new AssertionError("shutdown hook should be registered before starting stream");
+    }
     if (Boolean.TRUE.equals(RuntimeTelemetry.snapshot().get("gc_stream_started"))) {
       throw new AssertionError("stream should remain unstarted after failure");
+    }
+  }
+
+  private static void verifyTelemetryFailureAfterStartAsync() {
+    var closed = new AtomicBoolean();
+    var heldLockOnClose = new AtomicBoolean();
+    expectThrows(
+        IllegalStateException.class,
+        () ->
+            RuntimeTelemetry.startIfRequested(
+                r -> {
+                  r.onClose(
+                      () -> {
+                        boolean held = Thread.holdsLock(RuntimeTelemetry.class);
+                        heldLockOnClose.set(held);
+                        closed.set(true);
+                        if (held) {
+                          throw new AssertionError("onClose must not hold RuntimeTelemetry.class");
+                        }
+                      });
+                  r.startAsync();
+                  throw new IllegalStateException("simulated failure after startAsync");
+                }));
+    if (!closed.get()) {
+      throw new AssertionError("started RecordingStream was not closed on failure");
+    }
+    if (heldLockOnClose.get()) {
+      throw new AssertionError("closeQuietly held RuntimeTelemetry.class after startAsync");
+    }
+    if (Boolean.TRUE.equals(RuntimeTelemetry.snapshot().get("gc_stream_started"))) {
+      throw new AssertionError("gc_stream_started should remain false after startAsync failure");
+    }
+    if (!RuntimeTelemetry.startIfRequested()) {
+      throw new AssertionError("stream should start cleanly after previous failure");
+    }
+    if (!Boolean.TRUE.equals(RuntimeTelemetry.snapshot().get("gc_stream_started"))) {
+      throw new AssertionError("gc_stream_started should be true after restart");
+    }
+    RuntimeTelemetry.stop();
+  }
+
+  private static void verifyTelemetryConcurrentStopDuringStart() throws Exception {
+    var enteredStarter = new CountDownLatch(1);
+    var stopCompleted = new CountDownLatch(1);
+    var closed = new AtomicBoolean();
+    var heldLockOnClose = new AtomicBoolean();
+    try (var exec = Executors.newSingleThreadExecutor()) {
+      Future<Boolean> startFuture =
+          exec.submit(
+              () ->
+                  RuntimeTelemetry.startIfRequested(
+                      r -> {
+                        r.onClose(
+                            () -> {
+                              boolean held = Thread.holdsLock(RuntimeTelemetry.class);
+                              heldLockOnClose.set(held);
+                              closed.set(true);
+                            });
+                        r.startAsync();
+                        enteredStarter.countDown();
+                        awaitLatch(stopCompleted);
+                      }));
+      if (!enteredStarter.await(5, TimeUnit.SECONDS)) {
+        throw new AssertionError("starter did not run in time");
+      }
+      RuntimeTelemetry.stop();
+      stopCompleted.countDown();
+      if (startFuture.get(5, TimeUnit.SECONDS)) {
+        throw new AssertionError("startIfRequested should return false when cancelled by stop()");
+      }
+    }
+    if (!closed.get() || heldLockOnClose.get()) {
+      throw new AssertionError("cancelled stream must close outside RuntimeTelemetry.class lock");
+    }
+    if (Boolean.TRUE.equals(RuntimeTelemetry.snapshot().get("gc_stream_started"))) {
+      throw new AssertionError("gc_stream_started should be false after concurrent stop");
+    }
+  }
+
+  private static void verifyTelemetryConcurrentStart() throws Exception {
+    var gate = new CountDownLatch(1);
+    var starterCalls = new AtomicInteger();
+    try (var exec = Executors.newFixedThreadPool(2)) {
+      Callable<Boolean> task =
+          () -> {
+            gate.await();
+            return RuntimeTelemetry.startIfRequested(
+                r -> {
+                  starterCalls.incrementAndGet();
+                  r.startAsync();
+                });
+          };
+      Future<Boolean> f1 = exec.submit(task);
+      Future<Boolean> f2 = exec.submit(task);
+      gate.countDown();
+      if (!f1.get(5, TimeUnit.SECONDS) || !f2.get(5, TimeUnit.SECONDS)) {
+        throw new AssertionError("both concurrent startIfRequested calls should return true");
+      }
+    } finally {
+      RuntimeTelemetry.stop();
+    }
+    if (starterCalls.get() != 1) {
+      throw new AssertionError("expected exactly 1 stream start, got " + starterCalls.get());
+    }
+  }
+
+  private static void awaitLatch(CountDownLatch latch) {
+    try {
+      if (!latch.await(5, TimeUnit.SECONDS)) {
+        throw new AssertionError("timed out waiting for latch");
+      }
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new AssertionError("interrupted waiting for latch", e);
     }
   }
 
@@ -192,5 +324,8 @@ public final class RuntimePoolWitness {
         ManagementFactory.getGarbageCollectorMXBeans().stream().map(c -> c.getName()).toList());
     System.out.println(AdminSupport.json(metrics));
     verifyTelemetryIdempotentStop();
+    verifyTelemetryFailureAfterStartAsync();
+    verifyTelemetryConcurrentStopDuringStart();
+    verifyTelemetryConcurrentStart();
   }
 }
