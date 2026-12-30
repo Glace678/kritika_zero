@@ -19,9 +19,11 @@ import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.feature.*;
 import org.jfzr.protocol.*;
 import org.jfzr.session.Session;
+import org.jfzr.util.InventoryTabIndex;
 
 public final class EnhanceSync {
   private static final int MAX_RUNE_ENTRIES = 8;
+  private static final int EQUIPMENT_TAB = InventoryTabIndex.of("EQUIPMENT_TAB");
 
   public record ConsumedRune(long inventoryId, int tab, int slot, String itemId, int usedCount, int remaining) {}
 
@@ -268,7 +270,7 @@ public final class EnhanceSync {
     if (db == null
         || !db.solo().enabled()
         || characterId <= 0
-        || tab < 0
+        || tab != EQUIPMENT_TAB
         || slot < 0
         || stoneSlot < 0
         || !EnhanceService.MATERIAL.equals(stoneId)) {

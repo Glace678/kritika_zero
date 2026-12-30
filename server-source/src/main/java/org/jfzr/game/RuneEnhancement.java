@@ -34,6 +34,7 @@ final class RuneEnhancement {
   static final int MAX_TOTAL_RUNES_PER_ATTEMPT =
       MAX_BONUS_RUNES_PER_ATTEMPT + MAX_PROTECTION_RUNES_PER_ATTEMPT;
 
+  private static final int EQUIPMENT_TAB = InventoryTabIndex.of("EQUIPMENT_TAB");
   private static final int CONSUME_TAB = InventoryTabIndex.of("CONSUME_TAB");
   private static final int MATERIAL_TAB = InventoryTabIndex.of("MATERIAL_TAB");
 
@@ -151,16 +152,20 @@ final class RuneEnhancement {
   }
 
   private static Target readEnhanceTarget(Connection conn, long owner, int tab, int slot) throws SQLException {
+    if (tab != EQUIPMENT_TAB) {
+      throw new IllegalArgumentException("Unsupported enhance target tab: " + tab);
+    }
     String sql =
         "SELECT v.id,v.enhance_level,CAST(COALESCE(NULLIF(i.ItemLevel,''),'1') AS INTEGER),"
             + "i.EquipInfo_EquipPart,i.EnhanceInfo_Enable,ch.gold "
             + "FROM character_inventory v JOIN game_character ch ON ch.id=v.character_id "
             + "JOIN ItemInfo i ON i.row_id=v.item_row_id AND i.Id=v.item_id "
-            + "WHERE v.character_id=? AND v.tab=? AND v.slot_index=? AND v.equipped=0 AND v.stack_count=1"
+            + "WHERE v.character_id=? AND v.tab=? AND v.slot_index=? AND v.equipped=0"
+            + " AND i.InventoryTab='EQUIPMENT_TAB' AND v.stack_count=1"
             + expireFilter(conn, "v.");
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, owner);
-      ps.setInt(2, tab);
+      ps.setInt(2, EQUIPMENT_TAB);
       ps.setInt(3, slot);
       try (ResultSet rs = ps.executeQuery()) {
         if (!rs.next()) {

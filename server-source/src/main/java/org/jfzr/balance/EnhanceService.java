@@ -16,6 +16,7 @@ import org.jfzr.economy.zenith.EnhancementJournal;
 import org.jfzr.economy.zenith.EnhancementPrd;
 import org.jfzr.economy.zenith.StockIdentity;
 import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
+import org.jfzr.util.InventoryTabIndex;
 
 /**
  * Solo normal weapon/armor only; no destruction, hidden level loss, or cash catalysts. A complete
@@ -24,6 +25,9 @@ import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
  */
 public final class EnhanceService {
   public static final String MATERIAL = "Event_Bind_EnhanceStone";
+  private static final int EQUIPMENT_TAB = InventoryTabIndex.of("EQUIPMENT_TAB");
+  private static final int CONSUME_TAB = InventoryTabIndex.of("CONSUME_TAB");
+  private static final int MATERIAL_TAB = InventoryTabIndex.of("MATERIAL_TAB");
 
   public record Attempt(
       long item,
@@ -82,6 +86,7 @@ public final class EnhanceService {
     if (!db.solo().enabled()
         || id < 1
         || tab < 0
+        || (!worn && tab != EQUIPMENT_TAB)
         || slot < 0
         || stoneSlot < 0
         || !MATERIAL.equals(stoneId)) {
@@ -178,10 +183,10 @@ public final class EnhanceService {
                 + " FROM character_inventory v JOIN game_character ch ON ch.id=v.character_id"
                 + " JOIN ItemInfo i ON i.row_id=v.item_row_id AND i.Id=v.item_id"
                 + target
-                + " AND v.stack_count=1"
+                + " AND i.InventoryTab='EQUIPMENT_TAB' AND v.stack_count=1"
                 + expireFilter)) {
       findCharacterInventory.setLong(1, id);
-      findCharacterInventory.setInt(2, tab);
+      findCharacterInventory.setInt(2, worn ? tab : EQUIPMENT_TAB);
       findCharacterInventory.setInt(3, slot);
       try (var rows = findCharacterInventory.executeQuery()) {
         if (!rows.next()) {
@@ -236,11 +241,13 @@ public final class EnhanceService {
     String expireFilter = expireFilter(connection, "");
     try (var currentFindCharacterInventory =
         connection.prepareStatement(
-            "SELECT id,stack_count,tab FROM character_inventory WHERE character_id=? AND item_id=? AND slot_index=? AND equipped=0"
+            "SELECT id,stack_count,tab FROM character_inventory WHERE character_id=? AND tab IN (?,?) AND item_id=? AND slot_index=? AND equipped=0"
                 + expireFilter)) {
       currentFindCharacterInventory.setLong(1, id);
-      currentFindCharacterInventory.setString(2, MATERIAL);
-      currentFindCharacterInventory.setInt(3, stoneSlot);
+      currentFindCharacterInventory.setInt(2, CONSUME_TAB);
+      currentFindCharacterInventory.setInt(3, MATERIAL_TAB);
+      currentFindCharacterInventory.setString(4, MATERIAL);
+      currentFindCharacterInventory.setInt(5, stoneSlot);
       try (var currentRows = currentFindCharacterInventory.executeQuery()) {
         if (!currentRows.next()) {
           throw new IllegalArgumentException("No earned material");
