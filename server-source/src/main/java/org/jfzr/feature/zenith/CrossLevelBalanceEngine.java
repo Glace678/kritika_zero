@@ -8,6 +8,7 @@ package org.jfzr.feature.zenith;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -20,6 +21,7 @@ import org.w3c.dom.Node;
 public final class CrossLevelBalanceEngine {
   public static final int MIN_LEVEL = 15;
   public static final int MAX_LEVEL = 75;
+  public static final int DROP_PROTECTION_LEVEL_GAP = 5;
 
   public record LevelCurve(
       int level,
@@ -50,6 +52,60 @@ public final class CrossLevelBalanceEngine {
       double moveSpeed,
       double contributionWeight,
       boolean dropProtected) {}
+
+  public record PartyMemberInput(
+      long characterId,
+      int originalLevel,
+      double baseAtk,
+      double baseArmor,
+      double baseHp,
+      double baseMp,
+      double baseCrit,
+      double baseAtkSpd,
+      double baseMoveSpd) {
+    public PartyMemberInput {
+      validateMemberInput(
+          characterId,
+          originalLevel,
+          baseAtk,
+          baseArmor,
+          baseHp,
+          baseMp,
+          baseCrit,
+          baseAtkSpd,
+          baseMoveSpd);
+    }
+  }
+
+  public record PartyBalanceSnapshot(
+      long revision,
+      int anchorLevel,
+      boolean crossLevelActive,
+      Map<Long, PartyMemberInput> activeMembers,
+      Map<Long, ScaledCombatStats> scaledStats) {
+    public PartyBalanceSnapshot {
+      if (revision < 1L) {
+        throw new IllegalArgumentException("revision must be >= 1: " + revision);
+      }
+      if (activeMembers == null || scaledStats == null) {
+        throw new IllegalArgumentException("snapshot maps must not be null");
+      }
+      activeMembers = Collections.unmodifiableMap(new LinkedHashMap<>(activeMembers));
+      scaledStats = Collections.unmodifiableMap(new LinkedHashMap<>(scaledStats));
+    }
+
+    public ScaledCombatStats statsFor(long characterId) {
+      return scaledStats.get(characterId);
+    }
+
+    public int memberCount() {
+      return activeMembers.size();
+    }
+
+    public boolean isEmpty() {
+      return activeMembers.isEmpty();
+    }
+  }
 
   private final Map<Integer, LevelCurve> curves;
 
@@ -190,6 +246,136 @@ public final class CrossLevelBalanceEngine {
         sanitizeNonNegative(baseMoveSpd) * moveSpdRatio,
         weight,
         dropProtected);
+  }
+
+  /** Evaluates an immutable party-wide balance snapshot solely from active members. */
+  public PartyBalanceSnapshot evaluateParty(Collection<PartyMemberInput> activeMembers) {
+    if (activeMembers == null) {
+      throw new IllegalArgumentException("activeMembers must not be null");
+    }
+    Map<Long, PartyMemberInput> indexed = new LinkedHashMap<>();
+    for (PartyMemberInput member : activeMembers) {
+      if (member == null) {
+        throw new IllegalArgumentException("activeMembers must not contain null");
+      }
+      if (indexed.putIfAbsent(member.characterId(), member) != null) {
+        throw new IllegalArgumentException("Duplicate characterId: " + member.characterId());
+      }
+    }
+    return buildSnapshot(1L, indexed);
+  }
+
+  /** Atomically removes a departed member and recalculates anchor/stats for surviving members. */
+  public PartyBalanceSnapshot recalculateAfterDeparture(
+      PartyBalanceSnapshot current, long departedCharacterId) {
+    if (current == null) {
+      throw new IllegalArgumentException("current snapshot must not be null");
+    }
+    if (departedCharacterId <= 0L) {
+      throw new IllegalArgumentException(
+          "departedCharacterId must be positive: " + departedCharacterId);
+    }
+    if (!current.activeMembers().containsKey(departedCharacterId)) {
+      return current;
+    }
+    Map<Long, PartyMemberInput> remaining = new LinkedHashMap<>(current.activeMembers());
+    remaining.remove(departedCharacterId);
+    return buildSnapshot(Math.addExact(current.revision(), 1L), remaining);
+  }
+
+  public PartyBalanceSnapshot removeMember(
+      PartyBalanceSnapshot current, long departedCharacterId) {
+    return recalculateAfterDeparture(current, departedCharacterId);
+  }
+
+  public PartyBalanceSnapshot onMemberDisconnected(
+      PartyBalanceSnapshot current, long disconnectedCharacterId) {
+    return recalculateAfterDeparture(current, disconnectedCharacterId);
+  }
+
+  private PartyBalanceSnapshot buildSnapshot(
+      long revision, Map<Long, PartyMemberInput> members) {
+    if (members.isEmpty()) {
+      return new PartyBalanceSnapshot(revision, 0, false, Map.of(), Map.of());
+    }
+    int minEffective = MAX_LEVEL;
+    int maxEffective = MIN_LEVEL;
+    for (PartyMemberInput member : members.values()) {
+      int effective = Math.clamp(member.originalLevel(), MIN_LEVEL, MAX_LEVEL);
+      minEffective = Math.min(minEffective, effective);
+      maxEffective = Math.max(maxEffective, effective);
+    }
+    boolean crossLevelActive =
+        members.size() > 1 && (maxEffective - minEffective) >= DROP_PROTECTION_LEVEL_GAP;
+    Map<Long, ScaledCombatStats> stats = new LinkedHashMap<>();
+    for (PartyMemberInput member : members.values()) {
+      ScaledCombatStats computed =
+          crossLevelActive ? scalePartyMember(member, maxEffective) : unscaledStats(member);
+      stats.put(member.characterId(), computed);
+    }
+    return new PartyBalanceSnapshot(revision, maxEffective, crossLevelActive, members, stats);
+  }
+
+  private ScaledCombatStats scalePartyMember(PartyMemberInput m, int anchorLevel) {
+    return scaleMember(
+        m.characterId(),
+        m.originalLevel(),
+        anchorLevel,
+        m.baseAtk(),
+        m.baseArmor(),
+        m.baseHp(),
+        m.baseMp(),
+        m.baseCrit(),
+        m.baseAtkSpd(),
+        m.baseMoveSpd());
+  }
+
+  private static ScaledCombatStats unscaledStats(PartyMemberInput member) {
+    int effective = Math.clamp(member.originalLevel(), MIN_LEVEL, MAX_LEVEL);
+    return new ScaledCombatStats(
+        member.characterId(),
+        member.originalLevel(),
+        effective,
+        member.baseAtk(),
+        member.baseArmor(),
+        member.baseHp(),
+        member.baseMp(),
+        member.baseCrit(),
+        member.baseAtkSpd(),
+        member.baseMoveSpd(),
+        1.0,
+        false);
+  }
+
+  private static void validateMemberInput(
+      long characterId,
+      int originalLevel,
+      double baseAtk,
+      double baseArmor,
+      double baseHp,
+      double baseMp,
+      double baseCrit,
+      double baseAtkSpd,
+      double baseMoveSpd) {
+    if (characterId <= 0L) {
+      throw new IllegalArgumentException("characterId must be positive: " + characterId);
+    }
+    if (originalLevel < 1) {
+      throw new IllegalArgumentException("originalLevel must be >= 1: " + originalLevel);
+    }
+    requirePositiveFinite(baseAtk, "baseAtk");
+    requirePositiveFinite(baseArmor, "baseArmor");
+    requirePositiveFinite(baseHp, "baseHp");
+    requirePositiveFinite(baseMp, "baseMp");
+    requirePositiveFinite(baseCrit, "baseCrit");
+    requirePositiveFinite(baseAtkSpd, "baseAtkSpd");
+    requirePositiveFinite(baseMoveSpd, "baseMoveSpd");
+  }
+
+  private static void requirePositiveFinite(double value, String fieldName) {
+    if (!Double.isFinite(value) || value <= 0.0) {
+      throw new IllegalArgumentException(fieldName + " must be finite and positive: " + value);
+    }
   }
 
   public static double safeRatio(double dst, double src, double minRatio, double maxRatio) {
