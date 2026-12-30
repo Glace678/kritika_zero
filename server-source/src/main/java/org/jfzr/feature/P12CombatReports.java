@@ -845,17 +845,25 @@ public final class P12CombatReports {
     }
     boolean enforce = FairPlayReportBridge.enforceReportsEnabled();
     long totalPlayerDelta = 0L;
+    long totalPlayerPositiveDelta = 0L;
     boolean hasPlayerEntry = false;
+    int playerSerial = session.playerSerial();
     for (int i = 0; i < count; i++) {
       int serial = (int) r.u32();
       int deltaMp = (int) r.u32();
-      Signal signal = FairPlayReportBridge.checkMpDelta(db, session, serial, deltaMp);
+      if (serial == playerSerial) {
+        totalPlayerDelta += deltaMp;
+        if (deltaMp > 0) {
+          totalPlayerPositiveDelta += deltaMp;
+        }
+        hasPlayerEntry = true;
+      }
+    }
+    if (totalPlayerPositiveDelta > 0L) {
+      int checkedDelta = (int) Math.min(Integer.MAX_VALUE, totalPlayerPositiveDelta);
+      Signal signal = FairPlayReportBridge.checkMpDelta(db, session, playerSerial, checkedDelta);
       if (!signal.allowedEvent() && enforce) {
         return;
-      }
-      if (serial == session.playerSerial()) {
-        totalPlayerDelta += deltaMp;
-        hasPlayerEntry = true;
       }
     }
     double maxMp = session.actorStatusValues().getOrDefault("MaxMp", 0.0);

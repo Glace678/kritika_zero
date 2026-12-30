@@ -12,7 +12,9 @@ import org.jfzr.admin.AdminSupport;
 import org.jfzr.combat.*;
 import org.jfzr.data.Database;
 import org.jfzr.fairplay.*;
+import org.jfzr.feature.P12CombatReports;
 import org.jfzr.physics.*;
+import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.StageCombatState;
 import org.jfzr.session.Session;
 
@@ -293,6 +295,7 @@ public final class FairPlayValidatorRegression {
     verifyMonotonicEpochAndJournal();
     int[] values = normal(damageFormulaEngine, actor, npc, atk, cap);
     verifyBridgeAndNoCeilingSelfCheck();
+    verifyHardeningBypassAndJitterRegressions();
     var out = new LinkedHashMap<String, Object>();
     out.put("scope", "in-process policy recommendations; no account action");
     out.put("cases", categories);
@@ -559,5 +562,263 @@ public final class FairPlayValidatorRegression {
           src.contains("CombatConsistencyValidator.range("),
           "StageProjectileContact keeps real range check");
     }
+  }
+
+  private static void verifyHardeningBypassAndJitterRegressions() throws Exception {
+    verifyClockRollbackAndAlternatingBypass();
+    verifyGravityAndStationaryClimbHardening();
+    verifyRecoverySplitAndMpBatchHardening();
+    verifyCooldownJitterToleranceNoFalseBan();
+  }
+
+  private static void verifyClockRollbackAndAlternatingBypass() {
+    // Case 2A：前跳 +600s 后在 6s 漂移窗发送 1ms 回滚不再跳过漂移检查
+    var rollbackSingle = motion(false);
+    check(
+        rollbackSingle.observe(100, 600_100, Vec.ZERO, 0, SPEEDS, Transition.NONE).allowedEvent(),
+        "Case 2A 单包前跳基线");
+    Signal rollbackDrift =
+        rollbackSingle.observe(6100, 600_099, Vec.ZERO, 0, SPEEDS, Transition.NONE);
+    check(rollbackDrift.kind() == CLOCK, "Case 2A 1ms 回滚跨 6s 窗触发 CLOCK");
+
+    // Case 2A：同窗高频 1ms 回滚触发 CLOCK，正常 10ms/100ms 乱序仍放行
+    var rollbackBurst = motion(false);
+    check(
+        rollbackBurst.observe(100, 5000, Vec.ZERO, 0, SPEEDS, Transition.NONE).allowedEvent(),
+        "Case 2A 乱序基线");
+    check(
+        rollbackBurst.observe(150, 4990, Vec.ZERO, 0, SPEEDS, Transition.NONE).allowedEvent(),
+        "Case 2A 正常 10ms 乱序放行");
+    check(
+        rollbackBurst.observe(200, 4900, Vec.ZERO, 0, SPEEDS, Transition.NONE).allowedEvent(),
+        "Case 2A 正常 100ms 乱序放行");
+    Signal burstResult = Signal.OK;
+    for (int step = 0; step < 10; step++) {
+      burstResult =
+          rollbackBurst.observe(250 + step * 50L, 4999, Vec.ZERO, 0, SPEEDS, Transition.NONE);
+      if (!burstResult.allowedEvent()) {
+        break;
+      }
+    }
+    check(burstResult.kind() == CLOCK, "Case 2A 连续 1ms 回滚触发 CLOCK");
+
+    // Case 2B：10x/1x 交替窗口首窗即被极端倍速直判拦截
+    var extremeAlt = motion(false);
+    Signal first10x = extremeAlt.observe(6000, 60_000, Vec.ZERO, 0, SPEEDS, Transition.NONE);
+    check(first10x.kind() == CLOCK && first10x.hard(), "Case 2B 首窗 10x 加速直判 CLOCK");
+
+    // Case 2B：1.8x/1.0x 低幅交替（低于 2x 单窗直判且每双窗衰减 drift）被 30s 长窗拦截
+    var subtleAlt = motion(false);
+    long serverMs = 0L;
+    long clientMs = 0L;
+    Signal longWindowHit = Signal.OK;
+    for (int win = 0; win < 6; win++) {
+      serverMs += 6000L;
+      clientMs += (win % 2 == 0) ? 10_800L : 6000L;
+      longWindowHit = subtleAlt.observe(serverMs, clientMs, Vec.ZERO, 0, SPEEDS, Transition.NONE);
+      if (!longWindowHit.allowedEvent()) {
+        break;
+      }
+    }
+    check(longWindowHit.kind() == CLOCK && longWindowHit.hard(), "Case 2B 1.8x/1x 交替触发 30s 长窗 CLOCK");
+  }
+
+  private static void verifyGravityAndStationaryClimbHardening() {
+    // Case 2C：原地 dx=0, dz=0 连续 dy=+0.29 垂直升空不再抬升 lastGroundedY 并触发 FLIGHT
+    Session climbSession = new Session("fp-case2c-climb", null, null);
+    climbSession.characterId(9001);
+    climbSession.account("climb_tester");
+    climbSession.playerSerial(9001);
+    try {
+      check(
+          FairPlayReportBridge.checkPosition(null, climbSession, new float[] {0f, 0f, 0f}, 1000L)
+              .allowedEvent(),
+          "Case 2C 基线位置通过");
+      Signal climbSignal = Signal.OK;
+      for (int i = 1; i <= 700; i++) {
+        climbSignal =
+            FairPlayReportBridge.checkPosition(
+                null, climbSession, new float[] {0f, i * 0.29f, 0f}, 1000L + i * 20L);
+        if (!climbSignal.allowedEvent()) {
+          break;
+        }
+      }
+      check(climbSignal.kind() == FLIGHT, "Case 2C 原地 dy=+0.29 垂直升空触发 FLIGHT");
+    } finally {
+      FairPlayReportBridge.clear(climbSession);
+    }
+
+    // Case 2C 对照：满足 planar >= dy * 2.0 的正常斜坡行走不误报
+    Session slopeSession = new Session("fp-case2c-slope", null, null);
+    slopeSession.characterId(9002);
+    slopeSession.account("slope_tester");
+    slopeSession.playerSerial(9002);
+    try {
+      check(
+          FairPlayReportBridge.checkPosition(null, slopeSession, new float[] {0f, 0f, 0f}, 1000L)
+              .allowedEvent(),
+          "Case 2C 斜坡基线通过");
+      for (int i = 1; i <= 200; i++) {
+        Signal step =
+            FairPlayReportBridge.checkPosition(
+                null, slopeSession, new float[] {i * 1.0f, i * 0.29f, 0f}, 1000L + i * 20L);
+        check(step.allowedEvent(), "Case 2C 正常斜坡行走不应误报 step=" + i);
+      }
+    } finally {
+      FairPlayReportBridge.clear(slopeSession);
+    }
+
+    // Case 2D：世界单位重力下 y=5000 悬停首包即触发 FLIGHT
+    Session hoverSession = new Session("fp-case2d-hover", null, null);
+    hoverSession.characterId(9003);
+    hoverSession.account("hover_tester");
+    hoverSession.playerSerial(9003);
+    try {
+      check(
+          FairPlayReportBridge.checkPosition(null, hoverSession, new float[] {0f, 0f, 0f}, 1000L)
+              .allowedEvent(),
+          "Case 2D 悬停基线通过");
+      Signal hover =
+          FairPlayReportBridge.checkPosition(null, hoverSession, new float[] {0f, 5000f, 0f}, 1050L);
+      check(hover.kind() == FLIGHT, "Case 2D y=5000 悬停首包即触发 FLIGHT");
+    } finally {
+      FairPlayReportBridge.clear(hoverSession);
+    }
+
+    // Case 2D 低空滞空上限（<=3s）与 Case 2E（2000 u/s 平面加速触发 SPEED）对照
+    var worldBounds =
+        new Bounds(new Vec(-100_000, -10_000, -100_000), new Vec(100_000, 10_000, 100_000));
+    var worldAuth = new Authority(600.0, 1.5, 1.2, 200.0, 600.0, 1000L, 981.0);
+    var hoverValidator = new MovementConsistencyValidator(physics(false), worldBounds);
+    check(
+        hoverValidator.observe(0, 0, Vec.ZERO, 0, worldAuth, Transition.STAGE_ENTRY).allowedEvent(),
+        "Case 2D 低空基线");
+    check(
+        hoverValidator.observe(100, 100, new Vec(0, 100, 0), 0, worldAuth, Transition.NONE).allowedEvent(),
+        "Case 2D 合法起跳高度");
+    Signal airTimeout =
+        hoverValidator.observe(2800, 2800, new Vec(0, 100, 0), 0, worldAuth, Transition.NONE);
+    check(airTimeout.kind() == FLIGHT, "Case 2D 世界单位重力 <=3s 滞空触发 FLIGHT");
+
+    var speedValidator = new MovementConsistencyValidator(physics(false), worldBounds);
+    check(
+        speedValidator.observe(0, 0, Vec.ZERO, 0, worldAuth, Transition.STAGE_ENTRY).allowedEvent(),
+        "Case 2E 平面加速基线");
+    Signal speedSignal = Signal.OK;
+    for (int step = 1; step <= 10; step++) {
+      speedSignal =
+          speedValidator.observe(
+              step * 100L, step * 100L, new Vec(step * 200.0, 0, 0), 0, worldAuth, Transition.NONE);
+      if (!speedSignal.allowedEvent()) {
+        break;
+      }
+    }
+    check(speedSignal.kind() == SPEED, "Case 2E 2000 u/s 平面加速持续触发 SPEED");
+  }
+
+  private static void verifyRecoverySplitAndMpBatchHardening() throws Exception {
+    String prevEnforce = System.getProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP);
+    Session session = new Session("fp-case3ab-recovery", null, null);
+    session.characterId(9004);
+    session.account("recovery_tester");
+    session.playerSerial(9004);
+    session.actorStatusValues(Map.of("MaxHp", 10_000.0, "MaxMp", 1_000.0));
+    session.combatPlayerHp(1_000.0);
+    session.combatPlayerMp(100.0);
+    try {
+      System.setProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP, "true");
+      // Case 3A：0ms 双包各 5000 回血，第二包触发 HP 滑动窗信号
+      Signal heal1 = FairPlayReportBridge.checkHeal(null, session, 9004L, 5000L, false);
+      check(heal1.allowedEvent(), "Case 3A 第一包 50% 回血通过");
+      Signal heal2 = FairPlayReportBridge.checkHeal(null, session, 9004L, 5000L, false);
+      check(heal2.kind() == HP, "Case 3A 0ms 第二包 50% 回血触发 HP 滑动窗拦截");
+
+      // Case 3B：单包 OP_CHANGE_MP_RESULTS 含 4 条 500 MP（合计 200% MaxMp），汇总后触发 RESOURCE 并阻断写回
+      byte[] mpBody = new byte[8 + 4 * 8];
+      putLe32(mpBody, 0, 1);
+      putLe32(mpBody, 4, 4);
+      for (int i = 0; i < 4; i++) {
+        putLe32(mpBody, 8 + i * 8, 9004);
+        putLe32(mpBody, 12 + i * 8, 500);
+      }
+      P12CombatReports.handle(
+          null, session, new Packet(P12CombatReports.OP_CHANGE_MP_RESULTS, mpBody), null, null);
+      check(
+          FairPlayReportBridge.lastSignal(session).kind() == RESOURCE,
+          "Case 3B 单包 4x500 MP 汇总触发 RESOURCE");
+      check(session.combatPlayerMp() == 100.0, "Case 3B enforceReports=true 阻断 combatPlayerMp 越界写回");
+    } finally {
+      P12CombatReports.clearState(session);
+      if (prevEnforce == null) {
+        System.clearProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP);
+      } else {
+        System.setProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP, prevEnforce);
+      }
+    }
+  }
+
+  private static void verifyCooldownJitterToleranceNoFalseBan() throws Exception {
+    // 确定性验证 5 参 cast 的抖动容差与防漂移锚定
+    var cdValidator = new CombatConsistencyValidator(500L);
+    check(cdValidator.cast(1, 1000L, 500L, 10L, 80L).allowedEvent(), "Case 3C 首次施法通过");
+    check(cdValidator.cast(1, 1480L, 500L, 10L, 80L).allowedEvent(), "Case 3C 提前 20ms 抖动通过");
+    check(cdValidator.cast(1, 1981L, 500L, 10L, 80L).allowedEvent(), "Case 3C 提前 19ms 抖动通过");
+    check(
+        cdValidator.cast(1, 2400L, 500L, 10L, 80L).kind() == COOLDOWN,
+        "Case 3C 提前 100ms 突破 80ms 容差触发 COOLDOWN");
+
+    // 防止持续吃满 80ms 容差实现施法加速
+    check(cdValidator.cast(2, 1000L, 500L, 10L, 80L).allowedEvent(), "Case 3C 防漂移首次施法");
+    check(cdValidator.cast(2, 1420L, 500L, 10L, 80L).allowedEvent(), "Case 3C 防漂移单次边界 80ms 通过");
+    check(
+        cdValidator.cast(2, 1840L, 500L, 10L, 80L).kind() == COOLDOWN,
+        "Case 3C 连续提前 80ms 被锚定就绪时间拦截");
+
+    // 端到端验证：开启 -Djfzr.p9.fairplayEnforce=true 下，500ms 冷却两次提前 ~20ms 到达不触发封禁
+    Path dir = Files.createTempDirectory("p9-case3c-jitter-");
+    Path dbPath = dir.resolve("jitter.sqlite");
+    String prevFairplayEnforce = System.getProperty("jfzr.p9.fairplayEnforce");
+    Session session = new Session("fp-case3c-session", null, null);
+    session.characterId(9005);
+    session.account("jitter_normal_player");
+    session.playerSerial(9005);
+    try (Database db = new Database(dbPath.toString())) {
+      System.setProperty("jfzr.p9.fairplayEnforce", "true");
+      check(
+          FairPlayReportBridge.checkSkillCast(db, session, 0x7777, 500L, 10L).allowedEvent(),
+          "Case 3C 桥接首次施法通过");
+      Thread.sleep(480L);
+      check(
+          FairPlayReportBridge.checkSkillCast(db, session, 0x7777, 500L, 10L).allowedEvent(),
+          "Case 3C 桥接第一次 ~20ms 早到通过");
+      Thread.sleep(480L);
+      check(
+          FairPlayReportBridge.checkSkillCast(db, session, 0x7777, 500L, 10L).allowedEvent(),
+          "Case 3C 桥接第二次 ~20ms 早到通过");
+      check(!session.isRevoked(), "Case 3C 正常网络抖动不触发账号封禁");
+      check(
+          SessionObservations.list(db).stream().noneMatch(r -> COOLDOWN.equals(r.get("category"))),
+          "Case 3C 正常网络抖动不产生 COOLDOWN 观测记录");
+
+      // 对照：0ms 连续重复施法仍触发 COOLDOWN
+      Signal rapid = FairPlayReportBridge.checkSkillCast(db, session, 0x7777, 500L, 10L);
+      check(rapid.kind() == COOLDOWN, "Case 3C 0ms 连发对照仍触发 COOLDOWN");
+    } finally {
+      FairPlayReportBridge.clear(session);
+      if (prevFairplayEnforce == null) {
+        System.clearProperty("jfzr.p9.fairplayEnforce");
+      } else {
+        System.setProperty("jfzr.p9.fairplayEnforce", prevFairplayEnforce);
+      }
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(dir);
+    }
+  }
+
+  private static void putLe32(byte[] buf, int offset, int value) {
+    buf[offset] = (byte) (value & 0xFF);
+    buf[offset + 1] = (byte) ((value >>> 8) & 0xFF);
+    buf[offset + 2] = (byte) ((value >>> 16) & 0xFF);
+    buf[offset + 3] = (byte) ((value >>> 24) & 0xFF);
   }
 }
