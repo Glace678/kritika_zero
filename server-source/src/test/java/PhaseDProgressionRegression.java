@@ -75,6 +75,10 @@ public final class PhaseDProgressionRegression {
   }
 
   static void seedItemsAndInventory(Database db) throws Exception {
+    exec(db, "CREATE TABLE IF NOT EXISTS EnchantInfo(row_id INTEGER PRIMARY KEY, Id TEXT, AvailableEquipPartInfos TEXT)");
+    exec(db, "CREATE TABLE IF NOT EXISTS IncreaseStatus(row_id INTEGER PRIMARY KEY, _parent_table TEXT, _parent_row_id TEXT, _ordinal TEXT, Id TEXT, IncreaseType TEXT, Value TEXT)");
+    exec(db, "INSERT INTO EnchantInfo VALUES(1,'Enchant_Attack_Rare','MAIN_WEAPON'),(2,'Enchant_Critical_High','MAIN_WEAPON'),(3,'Avatar_Enchant_01','HEAD')");
+    exec(db, "INSERT INTO IncreaseStatus VALUES(1,'EnchantInfo','1','0','AttackPower','ADD','120.0'),(2,'EnchantInfo','2','0','CriticalRating','ADD','45.0'),(3,'EnchantInfo','3','0','AttackPower','ADD','50.0')");
     exec(db, "INSERT INTO ItemInfo VALUES"
         + "(1,'Sword_Test','EQUIPMENT_TAB',1,0,'RARE',100.0,'MAIN_WEAPON','40','','0','0','true'),"
         + "(2,'Enchant_Attack_Rare','CONSUME_TAB',10,0,'RARE',0.0,'','40','ENCHANT','0','0',''),"
