@@ -10,13 +10,16 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.BiConsumer;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.protocol.OpcodeHash;
+import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
@@ -89,10 +92,13 @@ public final class PartyMiniGameService {
       return characterId;
     }
     ConcurrentHashMap<Integer, Integer> roomSerials = MATCH_PLAYER_SERIALS.get(matchId);
-    if (roomSerials == null) {
-      return characterId;
+    if (roomSerials != null) {
+      Integer serial = roomSerials.get(characterId);
+      if (serial != null && serial > 0) {
+        return serial;
+      }
     }
-    return roomSerials.getOrDefault(characterId, characterId);
+    return PartyMiniGameBroadcaster.resolveSerial(matchId, characterId);
   }
 
   private static void registerPlayerSerial(long matchId, int characterId, Session session) {
@@ -623,6 +629,29 @@ public final class PartyMiniGameService {
     return base + Math.max(0L, score);
   }
 
+  public static void setPacketSender(BiConsumer<Session, Packet> sender) {
+    PartyMiniGameBroadcaster.setPacketSender(sender);
+  }
+
+  public static void resetPacketSender() {
+    PartyMiniGameBroadcaster.resetPacketSender();
+  }
+
+  public static int roomSessionCount(long matchId) {
+    return PartyMiniGameBroadcaster.roomSessionCount(matchId);
+  }
+
+  public static boolean hasRoom(long matchId) {
+    return PartyMiniGameBroadcaster.hasRoom(matchId);
+  }
+
+  private record DispatchOutcome(
+      long matchId, int s2cOpcode, ActionResult actionResult, EndStageResult endResult,
+      boolean pointsChanged) {}
+
+  private record DisconnectOutcome(
+      long matchId, String state, String playerName, int nextActorId, boolean closedEarly) {}
+
   public static void handlePacket(
       P12WaveStateDao dao, int characterId, Session session, Packet packet,
       Map<String, Object> overrides) {
@@ -632,13 +661,13 @@ public final class PartyMiniGameService {
     int op = packet.opcode();
     long now = System.currentTimeMillis();
     String name = session != null && session.account() != null ? session.account() : "";
-    int serial = session != null && session.playerSerial() > 0
-        ? session.playerSerial()
-        : characterId;
+    int serial = PartyMiniGameBroadcaster.resolveSerialFromSession(session, characterId);
     overrides.put("ActorSerial", serial);
     try {
-      dispatchPacket(dao, characterId, session, name, op, packet.body(), now, overrides);
+      DispatchOutcome outcome =
+          dispatchPacket(dao, characterId, session, name, serial, op, packet.body(), now, overrides);
       overrides.put("Result", 0);
+      publishAfterDispatch(dao, outcome, characterId, serial, session, overrides);
     } catch (BusinessRejectionException rejected) {
       overrides.put("Result", 1);
       if (op == OP_GOAL_EVENT_STAGE || op == OP_END_EVENT_STAGE) {
@@ -647,8 +676,8 @@ public final class PartyMiniGameService {
     }
   }
 
-  private static void dispatchPacket(
-      P12WaveStateDao dao, int characterId, Session session, String name, int op,
+  private static DispatchOutcome dispatchPacket(
+      P12WaveStateDao dao, int characterId, Session session, String name, int serial, int op,
       byte[] body, long now, Map<String, Object> overrides) {
     if (op == OP_AUTO_MATCHING) {
       int modeType = decodeModeType(body, "AutoMatching");
@@ -657,26 +686,27 @@ public final class PartyMiniGameService {
         throw new BusinessRejectionException("Auto match failed: " + characterId);
       }
       registerPlayerSerial(matchedId, characterId, session);
-      return;
+      return new DispatchOutcome(matchedId, 0, null, null, false);
     }
     if (op == OP_END_EVENT_STAGE) {
       validateEndEventStageBody(body);
-      EndStageResult result = endActiveEventStage(dao, characterId, now);
-      registerPlayerSerial(result.matchId(), characterId, session);
-      overrides.put("Rank", encodeRankPayload(result.matchId(), result.rankings()));
+      EndStageResult endResult = endActiveEventStage(dao, characterId, now);
+      registerPlayerSerial(endResult.matchId(), characterId, session);
+      overrides.put("Rank", encodeRankPayload(endResult.matchId(), endResult.rankings()));
       overrides.put("IsFinalSector", true);
-      return;
+      return new DispatchOutcome(
+          endResult.matchId(), PartyMiniGameBroadcaster.S2C_END_EVENT_STAGE, null, endResult, false);
     }
     long matchId = findActiveMatchId(dao, characterId);
     if (matchId <= 0L) {
       throw new BusinessRejectionException("No active minigame match: " + characterId);
     }
     registerPlayerSerial(matchId, characterId, session);
-    dispatchActiveMatchPacket(dao, matchId, characterId, op, body, now, overrides);
+    return dispatchActiveMatchPacket(dao, matchId, characterId, serial, op, body, now, overrides);
   }
 
-  private static void dispatchActiveMatchPacket(
-      P12WaveStateDao dao, long matchId, int characterId, int op,
+  private static DispatchOutcome dispatchActiveMatchPacket(
+      P12WaveStateDao dao, long matchId, int characterId, int serial, int op,
       byte[] body, long now, Map<String, Object> overrides) {
     if (op == OP_START) {
       validateStartBody(body);
@@ -687,13 +717,17 @@ public final class PartyMiniGameService {
       overrides.put("FirstPlayerIndex", (long) started.firstPlayerIndex());
       overrides.put("MarbleBoardIndex", (long) started.boardIndex());
       overrides.put("ActorSerial", resolvePlayerSerial(matchId, started.firstActorId()));
-    } else if (op == OP_READY) {
+      return new DispatchOutcome(matchId, PartyMiniGameBroadcaster.S2C_START, null, null, false);
+    }
+    if (op == OP_READY) {
       boolean isReady = decodeReadyFlag(body);
       if (!setReady(dao, matchId, characterId, isReady)) {
         throw new BusinessRejectionException("Ready rejected: " + matchId);
       }
       overrides.put("IsReady", isReady);
-    } else if (op == OP_SELECT_MODE) {
+      return new DispatchOutcome(matchId, PartyMiniGameBroadcaster.S2C_READY, null, null, false);
+    }
+    if (op == OP_SELECT_MODE) {
       int modeType = decodeModeType(body, "SelectMode");
       if (!selectMode(dao, matchId, characterId, modeType)) {
         throw new BusinessRejectionException("Select mode rejected: " + matchId);
@@ -701,7 +735,10 @@ public final class PartyMiniGameService {
       List<Integer> memberIds = loadOrderedMatchPlayers(dao, matchId);
       overrides.put("Type", modeType);
       overrides.put("PlayerSerialList", encodePlayerSerialList(matchId, memberIds));
-    } else if (op == OP_ACTION) {
+      return new DispatchOutcome(
+          matchId, PartyMiniGameBroadcaster.S2C_SELECT_MODE, null, null, false);
+    }
+    if (op == OP_ACTION) {
       validateActionBody(body);
       ActionResult res = performAction(dao, matchId, characterId, 0, now);
       overrides.put("TotalTurnCount", (long) res.turnNumber());
@@ -709,12 +746,111 @@ public final class PartyMiniGameService {
       overrides.put("NewPosition", (long) res.newPos());
       overrides.put("TimeOverCount", (long) res.timeOverCount());
       overrides.put("NextActorSerial", resolvePlayerSerial(matchId, res.nextActorId()));
-    } else if (op == OP_GOAL_EVENT_STAGE) {
+      return new DispatchOutcome(
+          matchId, PartyMiniGameBroadcaster.S2C_ACTION, res, null, res.deltaScore() > 0);
+    }
+    if (op == OP_GOAL_EVENT_STAGE) {
       validateGoalEventStageBody(body);
       long lapMs = goalEventStage(dao, matchId, characterId, now);
       overrides.put("PlayerSerial", resolvePlayerSerial(matchId, characterId));
       overrides.put("LapTime", lapMs / 1000.0f);
+      return new DispatchOutcome(matchId, PartyMiniGameBroadcaster.S2C_GOAL_EVENT_STAGE, null, null, true);
     }
+    return new DispatchOutcome(matchId, 0, null, null, false);
+  }
+
+  private static void publishAfterDispatch(
+      P12WaveStateDao dao, DispatchOutcome outcome, int characterId, int serial, Session session,
+      Map<String, Object> overrides) {
+    if (outcome == null || outcome.matchId() <= 0L) {
+      return;
+    }
+    if (outcome.endResult() != null) {
+      publishEndStage(outcome.matchId(), characterId, session, outcome.endResult(), overrides);
+      return;
+    }
+    PartyMiniGameBroadcaster.register(outcome.matchId(), characterId, session);
+    if (outcome.s2cOpcode() > 0) {
+      PartyMiniGameBroadcaster.broadcastReplyToOthers(
+          outcome.matchId(), characterId, outcome.s2cOpcode(), overrides);
+    }
+    if (outcome.actionResult() != null) {
+      publishTileRewardIfEarned(outcome.matchId(), serial, outcome.actionResult());
+    }
+    if (outcome.pointsChanged()) {
+      publishChangedEventPoints(dao, outcome.matchId());
+    }
+  }
+
+  private static void publishEndStage(
+      long matchId, int actorId, Session session, EndStageResult endResult,
+      Map<String, Object> overrides) {
+    if (!endResult.newlySettled()) {
+      PartyMiniGameBroadcaster.broadcastReplyToOthers(
+          matchId, actorId, PartyMiniGameBroadcaster.S2C_END_EVENT_STAGE, overrides);
+      return;
+    }
+    PartyMiniGameBroadcaster.register(matchId, actorId, session);
+    Map<Integer, Session> members = PartyMiniGameBroadcaster.clearRoom(matchId);
+    if (members.isEmpty()) {
+      return;
+    }
+    Packet stageReply =
+        P12BinaryWireCodec.encodeS2c(PartyMiniGameBroadcaster.S2C_END_EVENT_STAGE, overrides);
+    PartyMiniGameBroadcaster.deliverToMap(members, actorId, stageReply);
+    Packet endPush = PartyMiniGameBroadcaster.encodeEnd(PartyMiniGameBroadcaster.END_TYPE_NORMAL);
+    PartyMiniGameBroadcaster.deliverToMap(members, 0, endPush);
+  }
+
+  private static void publishTileRewardIfEarned(long matchId, int serial, ActionResult action) {
+    if (action.deltaScore() <= 0 || action.newPos() % 3 != 0) {
+      return;
+    }
+    long count = action.newPos() % 6 == 0 ? 45L : 20L;
+    Packet rewardPush =
+        PartyMiniGameBroadcaster.encodeTileReward(serial, "Gold", count, action.newPos());
+    PartyMiniGameBroadcaster.broadcastToAll(matchId, rewardPush);
+  }
+
+  private static void publishChangedEventPoints(P12WaveStateDao dao, long matchId) {
+    if (!PartyMiniGameBroadcaster.hasRoom(matchId)) {
+      return;
+    }
+    Map<Integer, Integer> scores = loadMatchScores(dao, matchId);
+    if (scores.isEmpty()) {
+      return;
+    }
+    Packet pointPush = PartyMiniGameBroadcaster.encodeChangedEventPoint(matchId, scores);
+    PartyMiniGameBroadcaster.broadcastToAll(matchId, pointPush);
+  }
+
+  private static Map<Integer, Integer> loadMatchScores(P12WaveStateDao dao, long matchId) {
+    return dao.runAtomic(false, conn -> {
+      Map<Integer, Integer> scores = new LinkedHashMap<>();
+      String sql = "SELECT character_id, score FROM minigame_player WHERE match_id=? ORDER BY character_id ASC";
+      try (PreparedStatement ps = conn.prepareStatement(sql)) {
+        ps.setLong(1, matchId);
+        try (ResultSet rs = ps.executeQuery()) {
+          while (rs.next()) {
+            scores.put(rs.getInt(1), rs.getInt(2));
+          }
+        }
+      }
+      return scores;
+    });
+  }
+
+  public static boolean kickPlayer(P12WaveStateDao dao, long matchId, int targetCharacterId) {
+    if (dao == null || targetCharacterId <= 0) {
+      return false;
+    }
+    DisconnectOutcome outcome =
+        dao.runAtomic(true, conn -> removePlayerAtomic(conn, matchId, targetCharacterId));
+    if (outcome == null) {
+      return false;
+    }
+    publishPlayerRemoved(outcome, targetCharacterId, true);
+    return true;
   }
 
   private static int decodeModeType(byte[] body, String opName) {
@@ -839,34 +975,43 @@ public final class PartyMiniGameService {
     if (dao == null || characterId <= 0) {
       return;
     }
-    dao.runAtomic(true, conn -> {
-      onDisconnectAtomic(conn, characterId);
-      return null;
-    });
+    DisconnectOutcome outcome =
+        dao.runAtomic(true, conn -> removePlayerAtomic(conn, 0L, characterId));
+    publishPlayerRemoved(outcome, characterId, false);
   }
 
-  private static void onDisconnectAtomic(Connection conn, int characterId) throws SQLException {
+  private static DisconnectOutcome removePlayerAtomic(
+      Connection conn, long requiredMatchId, int characterId) throws SQLException {
     if (!PvpMatchService.hasTable(conn, "minigame_match")
         || !PvpMatchService.hasTable(conn, "minigame_player")) {
-      return;
+      return null;
     }
     long matchId = 0L;
     String state = "";
     int activeActorId = 0;
     int hostId = 0;
-    try (PreparedStatement ps = conn.prepareStatement(
-        "SELECT m.match_id, m.state, m.active_actor_id, m.host_id FROM minigame_match m "
-            + "JOIN minigame_player p ON p.match_id=m.match_id "
-            + "WHERE p.character_id=? AND m.state<>'ENDED' ORDER BY m.match_id DESC LIMIT 1")) {
+    String playerName = "";
+    String sql = requiredMatchId > 0L
+        ? "SELECT m.match_id, m.state, m.active_actor_id, m.host_id, p.player_name "
+            + "FROM minigame_match m JOIN minigame_player p ON p.match_id=m.match_id "
+            + "WHERE p.character_id=? AND m.match_id=? AND m.state<>'ENDED' LIMIT 1"
+        : "SELECT m.match_id, m.state, m.active_actor_id, m.host_id, p.player_name "
+            + "FROM minigame_match m JOIN minigame_player p ON p.match_id=m.match_id "
+            + "WHERE p.character_id=? AND m.state<>'ENDED' ORDER BY m.match_id DESC LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, characterId);
+      if (requiredMatchId > 0L) {
+        ps.setLong(2, requiredMatchId);
+      }
       try (ResultSet rs = ps.executeQuery()) {
         if (!rs.next()) {
-          return;
+          return null;
         }
         matchId = rs.getLong(1);
         state = rs.getString(2);
         activeActorId = rs.getInt(3);
         hostId = rs.getInt(4);
+        playerName = rs.getString(5);
       }
     }
     try (PreparedStatement del = conn.prepareStatement(
@@ -875,37 +1020,75 @@ public final class PartyMiniGameService {
       del.setInt(2, characterId);
       del.executeUpdate();
     }
+    return finalizePlayerRemovalAtomic(
+        conn, matchId, state, activeActorId, hostId, characterId, playerName);
+  }
+
+  private static DisconnectOutcome finalizePlayerRemovalAtomic(
+      Connection conn, long matchId, String state, int activeActorId, int hostId,
+      int characterId, String playerName) throws SQLException {
     List<Integer> remaining = loadRemainingPlayerIds(conn, matchId);
     long now = System.currentTimeMillis();
     if ("LOBBY".equals(state)) {
       if (remaining.isEmpty()) {
         closeMatchWithoutReward(conn, matchId, now);
         unregisterPlayerSerial(matchId, characterId, true);
-      } else {
-        unregisterPlayerSerial(matchId, characterId, false);
-        if (hostId == characterId) {
-          transferLobbyHost(conn, matchId, remaining.getFirst());
-        }
+        return new DisconnectOutcome(matchId, state, playerName, 0, true);
       }
-      return;
+      unregisterPlayerSerial(matchId, characterId, false);
+      if (hostId == characterId) {
+        transferLobbyHost(conn, matchId, remaining.getFirst());
+      }
+      return new DisconnectOutcome(matchId, state, playerName, 0, false);
     }
     if ("PLAYING".equals(state)) {
       if (remaining.size() < 2) {
         closeMatchWithoutReward(conn, matchId, now);
         unregisterPlayerSerial(matchId, characterId, true);
-      } else {
-        unregisterPlayerSerial(matchId, characterId, false);
-        if (activeActorId == characterId) {
-          int nextActor = selectNextActor(remaining, characterId);
-          try (PreparedStatement up = conn.prepareStatement(
-              "UPDATE minigame_match SET active_actor_id=? WHERE match_id=?")) {
-            up.setInt(1, nextActor);
-            up.setLong(2, matchId);
-            up.executeUpdate();
-          }
+        return new DisconnectOutcome(matchId, state, playerName, 0, true);
+      }
+      unregisterPlayerSerial(matchId, characterId, false);
+      int nextActor = activeActorId;
+      if (activeActorId == characterId) {
+        nextActor = selectNextActor(remaining, characterId);
+        try (PreparedStatement up = conn.prepareStatement(
+            "UPDATE minigame_match SET active_actor_id=? WHERE match_id=?")) {
+          up.setInt(1, nextActor);
+          up.setLong(2, matchId);
+          up.executeUpdate();
         }
       }
+      return new DisconnectOutcome(matchId, state, playerName, nextActor, false);
     }
+    return new DisconnectOutcome(matchId, state, playerName, 0, false);
+  }
+
+  private static void publishPlayerRemoved(
+      DisconnectOutcome outcome, int characterId, boolean sendKick) {
+    if (outcome == null) {
+      return;
+    }
+    Session removedSession = PartyMiniGameBroadcaster.unregister(outcome.matchId(), characterId);
+    if (sendKick && removedSession != null) {
+      PartyMiniGameBroadcaster.sendSafe(removedSession, PartyMiniGameBroadcaster.encodeKick());
+    }
+    int departedSerial = PartyMiniGameBroadcaster.resolveSerialFromSession(removedSession, characterId);
+    int nextActorSerial = outcome.nextActorId() > 0
+        ? PartyMiniGameBroadcaster.resolveSerial(outcome.matchId(), outcome.nextActorId())
+        : 0;
+    Packet leavePush =
+        PartyMiniGameBroadcaster.encodeLeave(outcome.playerName(), departedSerial, nextActorSerial);
+    if (outcome.closedEarly()) {
+      Map<Integer, Session> remaining = PartyMiniGameBroadcaster.clearRoom(outcome.matchId());
+      PartyMiniGameBroadcaster.deliverToMap(remaining, 0, leavePush);
+      if ("PLAYING".equals(outcome.state()) && !remaining.isEmpty()) {
+        Packet endPush =
+            PartyMiniGameBroadcaster.encodeEnd(PartyMiniGameBroadcaster.END_TYPE_EARLY_CLOSE);
+        PartyMiniGameBroadcaster.deliverToMap(remaining, 0, endPush);
+      }
+      return;
+    }
+    PartyMiniGameBroadcaster.broadcastToAll(outcome.matchId(), leavePush);
   }
 
   private static List<Integer> loadRemainingPlayerIds(Connection conn, long matchId) throws SQLException {
