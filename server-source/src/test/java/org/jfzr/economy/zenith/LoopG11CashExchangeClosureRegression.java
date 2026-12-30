@@ -12,12 +12,15 @@ import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.economy.MailService;
+import org.jfzr.economy.TradeModels;
 import org.jfzr.feature.P12EconomyService;
 import org.jfzr.feature.P12StockSaveBridge;
 import org.jfzr.feature.P12WaveRouter;
@@ -706,6 +709,137 @@ public final class LoopG11CashExchangeClosureRegression {
     }
   }
 
+  private static long accountGoldNet(Database db, String account) throws Exception {
+    return queryLong(db,
+        "SELECT COALESCE(SUM(CASE WHEN sink_account=? AND side=1 THEN delta_amount"
+            + " WHEN source_account=? AND side=-1 THEN delta_amount ELSE 0 END), 0)"
+            + " FROM economy_double_entry_journal WHERE asset_type='GOLD' AND item_uid=0",
+        account, account);
+  }
+
+  private static void verifyExpiryMailEscrowSettlement() throws Exception {
+    Path dir = Files.createTempDirectory("jfzr-g11-mail-escrow-");
+    Path dbPath = dir.resolve("mail-escrow.db");
+    Database db = new Database(dbPath.toString());
+    try {
+      seedStockSchema(db);
+      exec(db, "CREATE TABLE track2_mail (id INTEGER PRIMARY KEY AUTOINCREMENT,"
+          + " owner INTEGER NOT NULL REFERENCES game_character(id) ON DELETE CASCADE,"
+          + " milestone INTEGER NOT NULL, title TEXT NOT NULL, message TEXT NOT NULL,"
+          + " sent_at INTEGER NOT NULL, gold INTEGER NOT NULL CHECK(gold>=0),"
+          + " item TEXT NOT NULL, quantity INTEGER NOT NULL CHECK(quantity>=0),"
+          + " is_read INTEGER NOT NULL DEFAULT 0, claimed INTEGER NOT NULL DEFAULT 0,"
+          + " deleted INTEGER NOT NULL DEFAULT 0, UNIQUE(owner,milestone))");
+      exec(db, "CREATE TABLE p4_mail_delivery (owner INTEGER NOT NULL, source_key TEXT NOT NULL,"
+          + " mail_id INTEGER NOT NULL UNIQUE, PRIMARY KEY(owner,source_key))");
+      exec(db, "UPDATE game_character SET gold=20000 WHERE id=201");
+      P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+      MailService mail = new MailService(db);
+      Session seller = makeSession(201, 1L, "Seller");
+      long futureMs = System.currentTimeMillis() + 100_000_000L;
+
+      // Case A: expired order overflows to mail -> seller makes room and claims -> escrow & seller ledger balanced
+      Map<String, Object> regA = dispatch(db, seller, P12EconomyService.OP_CASH_EXCHANGE_REGISTER,
+          new PacketWriter().u32(5000).u32(500).u32(1).toByteArray());
+      long orderA = ((Number) regA.get("CashExchangeSerial")).longValue();
+      check(orderA > 0L && wallet(db, 201)[0] == 15000L, "case A: seller escrowed 5000 gold");
+      exec(db, "UPDATE game_character SET gold=" + (Integer.MAX_VALUE - 1000) + " WHERE id=201");
+      check(P12EconomyService.expireCashExchangeOrders(dao, futureMs) == 1,
+          "case A: expired order routed to mail on wallet overflow");
+      long mailA = queryLong(db,
+          "SELECT mail_id FROM p4_mail_delivery WHERE owner=201 AND source_key=?",
+          "cash_exchange:expire:" + orderA);
+      check(mailA > 0L, "case A: expiry mail delivered");
+      check(accountGoldNet(db, "escrow:mail:201:" + mailA) == 5000L,
+          "case A: mail escrow holds +5000 before claim");
+      exec(db, "UPDATE game_character SET gold=15000 WHERE id=201");
+      mail.claimDetailed(201L, mailA);
+      long walletNetA = wallet(db, 201)[0] - 20000L;
+      long ledgerNetA = accountGoldNet(db, "character:201");
+      check(walletNetA == 0L && ledgerNetA == walletNetA,
+          "case A: seller wallet net change equals character:201 ledger net change (0)");
+      check(accountGoldNet(db, "escrow:mail:201:" + mailA) == 0L,
+          "case A: escrow:mail:<seller>:<mailId> net zeroed after claim");
+      check(queryLong(db, "SELECT COUNT(*) FROM economy_ledger_tx WHERE request_key=?",
+          "ordinary-mail:claim:201:" + mailA) == 1L,
+          "case A: ordinary-mail:claim ledger tx recorded");
+
+      // Case B: expired order overflows to mail -> unclaimed liquidation forfeits real escrow to orphan_escrow
+      Map<String, Object> regB = dispatch(db, seller, P12EconomyService.OP_CASH_EXCHANGE_REGISTER,
+          new PacketWriter().u32(5000).u32(500).u32(1).toByteArray());
+      long orderB = ((Number) regB.get("CashExchangeSerial")).longValue();
+      check(orderB > 0L, "case B: seller escrowed 5000 gold");
+      exec(db, "UPDATE game_character SET gold=" + (Integer.MAX_VALUE - 1000) + " WHERE id=201");
+      check(P12EconomyService.expireCashExchangeOrders(dao, futureMs) == 1,
+          "case B: expired order routed to mail on wallet overflow");
+      long mailB = queryLong(db,
+          "SELECT mail_id FROM p4_mail_delivery WHERE owner=201 AND source_key=?",
+          "cash_exchange:expire:" + orderB);
+      check(mailB > 0L && accountGoldNet(db, "escrow:mail:201:" + mailB) == 5000L,
+          "case B: mail escrow holds +5000 before liquidation");
+      long orphanBefore = accountGoldNet(db, "system:orphan_escrow");
+      int liquidated = TradeModels.runImmediate(
+          db, conn -> MailService.returnUnclaimedPlayerMailForCharacter(conn, 201L));
+      check(liquidated == 1, "case B: liquidated 1 unclaimed exchange expiry mail");
+      check(accountGoldNet(db, "escrow:mail:201:" + mailB) == 0L,
+          "case B: escrow:mail:<seller>:<mailId> net zeroed after liquidation");
+      check(accountGoldNet(db, "system:orphan_escrow") - orphanBefore == 5000L,
+          "case B: system:orphan_escrow increased by +5000");
+      check(queryLong(db,
+          "SELECT COUNT(*) FROM economy_double_entry_journal WHERE source_account=?",
+          "escrow:mail:orphan:201:" + mailB) == 0L,
+          "case B: did not use mismatched escrow:mail:orphan account");
+
+      // Case C: unbooked normal system gold mail claims without error and without escrow journal
+      exec(db, "UPDATE game_character SET gold=10000 WHERE id=201");
+      long journalBeforeC = queryLong(db, "SELECT COUNT(*) FROM economy_double_entry_journal");
+      long sysMailId = mail.deliver(201L, "sys:reward:plain-1", "SystemReward", "Plain gold", 777, "", 0);
+      mail.claimDetailed(201L, sysMailId);
+      check(wallet(db, 201)[0] == 10777L, "case C: unbooked system mail credited wallet");
+      check(queryLong(db, "SELECT COUNT(*) FROM economy_double_entry_journal") == journalBeforeC,
+          "case C: unbooked system mail wrote no spurious escrow settlement");
+
+      // Case D: already-settled or untrusted-opcode escrow proof is rejected
+      try (Connection conn = db.open()) {
+        MailService.Message alreadyClaimed = new MailService.Message(
+            mailA, "t", "c", 0L, 5000, "", 0, true, true);
+        boolean rejectedSettled = false;
+        try {
+          OrdinaryMailJournal.bookedEscrow(conn, 201L, alreadyClaimed);
+        } catch (SQLException expected) {
+          rejectedSettled = "Invalid booked ordinary mail settlement".equals(expected.getMessage());
+        }
+        check(rejectedSettled, "case D: already-settled system escrow rejected by bookedEscrow");
+      }
+      long badMailId = mail.deliver(201L, "sys:bad-escrow:1", "BadEscrow", "Untrusted opcode", 300, "", 0);
+      TradeModels.runImmediate(db, conn -> {
+        var ledger = new UnifiedGameLedgerRepository(conn, 0x1234, "bad:escrow:" + badMailId);
+        ledger.transfer("exchange:99999", "escrow:mail:201:" + badMailId, "GOLD", 0, 300, 0, 300);
+        return null;
+      });
+      long walletBeforeBad = wallet(db, 201)[0];
+      boolean rejectedBad = false;
+      try {
+        mail.claimDetailed(201L, badMailId);
+      } catch (SQLException expected) {
+        rejectedBad = "Invalid booked ordinary mail settlement".equals(expected.getMessage());
+      }
+      check(rejectedBad, "case D: untrusted-opcode escrow proof blocks claim");
+      check(wallet(db, 201)[0] == walletBeforeBad, "case D: blocked claim rolled back wallet");
+      check(queryLong(db, "SELECT COUNT(*) FROM (SELECT tx_id,pair_no FROM economy_double_entry_journal"
+          + " GROUP BY tx_id,pair_no HAVING count(*)<>2 OR sum(delta_amount)<>0)") == 0L,
+          "all mail-escrow journal pairs strictly balanced");
+    } finally {
+      P12WaveRouter.shutdownBatchEngine(db);
+      P12EconomyService.clearArbitrageCache(db);
+      db.close();
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(Path.of(dbPath + "-wal"));
+      Files.deleteIfExists(Path.of(dbPath + "-shm"));
+      Files.deleteIfExists(dir);
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     String prevStockSync = System.getProperty(P12StockSaveBridge.STOCK_SYNC_FLAG);
     System.setProperty(P12StockSaveBridge.STOCK_SYNC_FLAG, "true");
@@ -723,6 +857,7 @@ public final class LoopG11CashExchangeClosureRegression {
       verifySoftDeletedSellerForfeitAndBuyRejection();
       verifyExpiredFullBuyDirectTxRejection();
       verifySellerDiaOverflowBuyFallsBackToMail();
+      verifyExpiryMailEscrowSettlement();
       System.out.printf("{\"loopG11CashExchangeClosureAssertions\":%d,\"status\":\"PASS\"}%n", assertions);
     } finally {
       if (prevStockSync == null) {
