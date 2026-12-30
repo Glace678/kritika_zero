@@ -49,6 +49,15 @@ public final class Phase8GameplayRouter {
   private Phase8GameplayRouter() {}
 
   static boolean handle(GameContext ctx, Session clientSession, Packet packet) {
+    if (ctx == null
+        || clientSession == null
+        || packet == null
+        || clientSession.isRevoked()
+        || !ctx.sessions().isActiveAccountOwner(clientSession)
+        || (clientSession.gate() != null && clientSession.gate().isOpen())
+        || clientSession.characterId() <= 0) {
+      return false;
+    }
     int op = packet.opcode();
     if (op != OP_RIDE_VEHICLE
         && op != OP_DEADLY_SKILL_MODE
@@ -99,13 +108,27 @@ public final class Phase8GameplayRouter {
   }
 
   private static void broadcastToSameStage(GameContext ctx, Session sender, Packet reply) {
-    String stage = sender.currentStage();
     for (Session peer : ctx.sessions().byStage(org.jfzr.session.Stage.GAME)) {
-      if (peer.channel() != null && peer.channel().isActive()
-          && (peer == sender || (stage != null && stage.equals(peer.currentStage())))) {
+      if (peer.channel() != null
+          && peer.channel().isActive()
+          && !peer.isRevoked()
+          && isSameBroadcastAudience(sender, peer)) {
         ctx.sendPacket(peer, reply);
       }
     }
+  }
+
+  private static boolean isSameBroadcastAudience(Session sender, Session peer) {
+    if (peer == sender) {
+      return true;
+    }
+    if (sender.villageEntry()) {
+      String stage = sender.currentStage();
+      return peer.villageEntry() && stage != null && stage.equals(peer.currentStage());
+    }
+    return !peer.villageEntry()
+        && sender.stageRoom() != null
+        && peer.stageRoom() == sender.stageRoom();
   }
 
   public static Packet rideVehicleReply(int result, int playerSerial, int vehicleHash) {

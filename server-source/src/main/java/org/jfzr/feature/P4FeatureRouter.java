@@ -17,6 +17,8 @@ import org.slf4j.LoggerFactory;
 public final class P4FeatureRouter {
   private static final Logger LOG = LoggerFactory.getLogger(P4FeatureRouter.class);
 
+  private static final int OP_GET_ACCOUNT_OPTION = 0x80ea;
+
   private P4FeatureRouter() {}
 
   private static final class Local {
@@ -28,6 +30,9 @@ public final class P4FeatureRouter {
   }
 
   public static boolean handle(GameContext context, Session session, Packet packet) {
+    if (packet == null || !isAuthorizedSession(context, session, packet.opcode())) {
+      return false;
+    }
     return Local.INDEX.run(context, session, packet);
   }
 
@@ -44,8 +49,24 @@ public final class P4FeatureRouter {
         P4ReadOnlyQueries.verifiedOpcodes());
   }
 
+  private static boolean isAuthorizedSession(GameContext context, Session session, int opcode) {
+    if (context == null
+        || session == null
+        || session.isRevoked()
+        || !context.sessions().isActiveAccountOwner(session)) {
+      return false;
+    }
+    if (session.gate() != null && session.gate().isOpen()) {
+      return false;
+    }
+    return opcode == OP_GET_ACCOUNT_OPTION || session.characterId() > 0;
+  }
+
   private static RequestGroup.Request guarded(RequestGroup.Request request) {
     return (context, session, packet) -> {
+      if (packet == null || !isAuthorizedSession(context, session, packet.opcode())) {
+        return false;
+      }
       try {
         return request.handle(context, session, packet);
       } catch (IllegalArgumentException | IndexOutOfBoundsException denied) {

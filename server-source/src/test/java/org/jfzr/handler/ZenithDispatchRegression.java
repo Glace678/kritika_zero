@@ -9,10 +9,12 @@ import java.lang.management.ManagementFactory;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.BitSet;
+import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.gateway.UnifiedOpcodeDispatcher;
 import org.jfzr.gateway.UnifiedOpcodeDispatcher.Preparation;
 import org.jfzr.gateway.UnifiedOpcodeDispatcher.Scope;
 import org.jfzr.gateway.UnifiedOpcodeDispatcher.Target;
+import org.jfzr.protocol.ClientUplinkTable;
 import org.jfzr.protocol.P12BinaryWireCodec;
 
 public final class ZenithDispatchRegression {
@@ -278,8 +280,60 @@ public final class ZenithDispatchRegression {
     }
   }
 
+  private static final int[] DIRECT_OWNED_OVERLAP = {
+      0x082F, 0x22E3, 0x327F, 0x4063, 0x4247, 0x4350, 0x6ED8, 0x6FCB,
+      0x77D2, 0x8192, 0x8674, 0x8712, 0xA12B, 0xC01A, 0xC3A1, 0xEA01,
+      0xF0B6, 0x67B6, 0xA84E, 0xFE79
+  };
+
+  private static void verifyP12DirectOwnedOverlap() {
+    int count = 0;
+    for (int op : DIRECT_OWNED_OVERLAP) {
+      if (!P12WaveRouter.isDirectOwnedOverlap(op)) {
+        throw new AssertionError("missing P12 DIRECT_OWNED_OVERLAP entry: 0x" + Integer.toHexString(op));
+      }
+      if (P12WaveRouter.isRedlineOpcode(op)) {
+        throw new AssertionError("direct-owned overlap must not be redlined: 0x" + Integer.toHexString(op));
+      }
+      var target = INDEX.resolve(op, true, true);
+      if (!"direct".equals(actual(target))) {
+        throw new AssertionError("overlap opcode must resolve to direct route: 0x" + Integer.toHexString(op));
+      }
+      count++;
+    }
+    if (count != 20) {
+      throw new AssertionError("expected 20 direct-owned overlap opcodes, got " + count);
+    }
+  }
+
+  private static void verifyClientUplinkTableAlignment() {
+    var all = ClientUplinkTable.all();
+    for (var entry : all.entrySet()) {
+      int op = entry.getKey();
+      int disposition = (Integer) entry.getValue()[0];
+      var target = INDEX.resolve(op, true, true);
+      boolean routed =
+          target.preparation() != Preparation.UNREGISTERED
+              && target.preparation() != Preparation.ISOLATED;
+      int expectedDisposition = routed ? ClientUplinkTable.REPLY : ClientUplinkTable.RECORD;
+      if (disposition != expectedDisposition) {
+        throw new AssertionError(
+            "ClientUplinkTable mismatch op=0x"
+                + Integer.toHexString(op)
+                + " route="
+                + target.name()
+                + " disposition="
+                + disposition
+                + " expected="
+                + expectedDisposition);
+      }
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     checkBuilder();
+    verifyP12DirectOwnedOverlap();
+    verifyClientUplinkTableAlignment();
     if (args.length != 1) {
       throw new IllegalArgumentException("provide a new report path");
     }

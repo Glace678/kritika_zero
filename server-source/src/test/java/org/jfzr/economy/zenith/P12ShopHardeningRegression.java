@@ -87,6 +87,7 @@ public final class P12ShopHardeningRegression {
       try (var ctx = openGameContext(fx.directory, fx.db)) {
         Session online = new Session("online-a", ch, Stage.GAME);
         online.account("LedgerAlice");
+        ctx.sessions().claimAccountOwnership(online);
         online.accountId(101L);
         online.characterId(1);
         online.playerSerial(501);
@@ -259,6 +260,7 @@ public final class P12ShopHardeningRegression {
       try (var ctx = openGameContext(fx.directory, fx.db)) {
         Session online = new Session("online-d", ch, Stage.GAME);
         online.account("LedgerAlice");
+        ctx.sessions().claimAccountOwnership(online);
         online.accountId(101L);
         online.characterId(1);
         online.playerSerial(501);
@@ -283,6 +285,7 @@ public final class P12ShopHardeningRegression {
         // 2. Visible non-shop NPC (not in FixedNpcInfo) -> reject both 0xAFE6 and 0xFA1F
         Session nonShopSession = new Session("online-d-nonshop", ch, Stage.GAME);
         nonShopSession.account("LedgerAlice");
+        ctx.sessions().claimAccountOwnership(nonShopSession);
         nonShopSession.accountId(101L);
         nonShopSession.characterId(1);
         nonShopSession.playerSerial(501);
@@ -305,6 +308,7 @@ public final class P12ShopHardeningRegression {
         // 3. Visible non-canonical shop NPC (ShopInfo.IsCanonical=0) -> reject both 0xAFE6 and 0xFA1F
         Session nonCanonicalSession = new Session("online-d-noncanon", ch, Stage.GAME);
         nonCanonicalSession.account("LedgerAlice");
+        ctx.sessions().claimAccountOwnership(nonCanonicalSession);
         nonCanonicalSession.accountId(101L);
         nonCanonicalSession.characterId(1);
         nonCanonicalSession.playerSerial(501);
@@ -346,6 +350,7 @@ public final class P12ShopHardeningRegression {
       try (var ctx = openGameContext(fx.directory, fx.db)) {
         Session online = new Session("online-e", ch, Stage.GAME);
         online.account("LedgerAlice");
+        ctx.sessions().claimAccountOwnership(online);
         online.accountId(101L);
         online.characterId(1);
         online.playerSerial(501);
@@ -415,6 +420,7 @@ public final class P12ShopHardeningRegression {
       try (var ctx = openGameContext(fx.directory, fx.db)) {
         Session online = new Session("online-f", ch, Stage.GAME);
         online.account("LedgerAlice");
+        ctx.sessions().claimAccountOwnership(online);
         online.accountId(101L);
         online.characterId(1);
         online.playerSerial(501);

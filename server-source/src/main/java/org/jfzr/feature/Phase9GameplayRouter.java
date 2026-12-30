@@ -52,6 +52,10 @@ public final class Phase9GameplayRouter {
     if (ctx == null
         || clientSession == null
         || inputPacket == null
+        || clientSession.isRevoked()
+        || !ctx.sessions().isActiveAccountOwner(clientSession)
+        || (clientSession.gate() != null && clientSession.gate().isOpen())
+        || clientSession.characterId() <= 0
         || !isEnabled()
         || !Phase9Wire.supports(inputPacket.opcode())
         || !ctx.database().solo().enabled()) {
