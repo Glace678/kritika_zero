@@ -8,7 +8,6 @@ package org.jfzr.admin;
 import static org.jfzr.admin.AdminSupport.*;
 import java.sql.*;
 import java.util.*;
-import org.jfzr.data.SaveGuardianService;
 import org.jfzr.fairplay.FairPlayBanStore;
 
 final class GmDataOperations {
@@ -373,10 +372,9 @@ final class GmDataOperations {
   }
 
   Map<String, Object> triggerBackup(AdminAuth.Login user) throws Exception {
-    String manifest;
-    try (var guard = new SaveGuardianService(services.db().file(), Integer.getInteger("jfzr.p9.keep", 5))) {
-      manifest = guard.snapshot().getFileName().toString();
-    }
+    var result = GmManualBackupStore.runBackup(services.db().file());
+    String manifest = result.manifest();
+    String channel = result.channel();
     long auditId =
         services.sql().write(
             true,
@@ -388,7 +386,7 @@ final class GmDataOperations {
                   "backup",
                   manifest,
                   Map.of(),
-                  Map.of("manifest", manifest),
+                  Map.of("manifest", manifest, "channel", channel),
                   null);
             });
     return Map.of("ok", true, "action", "backup", "manifest", manifest, "auditId", auditId);

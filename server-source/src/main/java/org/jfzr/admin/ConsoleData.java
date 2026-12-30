@@ -231,44 +231,14 @@ final class ConsoleData {
     }
   }
 
+  void invalidateBackupsCache() {
+    synchronized (backupsLock) {
+      backupsCache = null;
+    }
+  }
+
   private List<Map<String, Object>> scanBackups() throws Exception {
-    var dir = db.file().resolveSibling(db.file().getFileName() + ".guard");
-    if (!Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS)) {
-      return List.of();
-    }
-
-    try (var files = Files.list(dir)) {
-      var out = new ArrayList<Map<String, Object>>();
-      for (var path :
-          files
-              .filter(inputPath -> inputPath.toString().endsWith(".idx"))
-              .sorted(Comparator.reverseOrder())
-              .limit(256)
-              .toList()) {
-        if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)
-            || Files.size(path) > 16_777_216) {
-          continue;
-        }
-
-        var name = path.getFileName().toString();
-        if (!name.matches("\\d{16}-[0-9a-f]{64}\\.idx")) {
-          continue;
-        }
-
-        String hash =
-            HexFormat.of()
-                .formatHex(MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(path)));
-        out.add(
-            Map.of(
-                "manifest",
-                name,
-                "indexVerified",
-                name.endsWith(hash + ".idx"),
-                "size",
-                Files.size(path)));
-      }
-      return out;
-    }
+    return GmManualBackupStore.scanAllBackups(db.file());
   }
 
   List<?> view(String key, Map<String, String> query, AdminAuth.Role role) throws Exception {
@@ -369,7 +339,7 @@ final class ConsoleData {
 
     try {
       String name = text(query, "manifest", 96);
-      var pass = org.jfzr.data.SaveGuardianService.inspect(db.file(), name);
+      var pass = inspectAcrossChannels(name);
       return List.of(
           Map.of(
               "sha256",
@@ -384,6 +354,19 @@ final class ConsoleData {
       throw new IllegalArgumentException("snapshot_unavailable");
     } finally {
       verifying.release();
+    }
+  }
+
+  private org.jfzr.data.SaveGuardianService.Inspection inspectAcrossChannels(String name)
+      throws Exception {
+    try {
+      return org.jfzr.data.SaveGuardianService.inspect(db.file(), name);
+    } catch (IllegalArgumentException ex) {
+      String reason = ex.getMessage();
+      if ("snapshot_root".equals(reason) || "missing_chunk".equals(reason)) {
+        return GmManualBackupStore.inspect(db.file(), name);
+      }
+      throw ex;
     }
   }
 
