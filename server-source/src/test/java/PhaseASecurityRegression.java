@@ -3,6 +3,7 @@
 // 【线程模型与不变量】所有测试在隔离临时目录执行，绝不读取或修改真实存档数据库。
 // 【安全修改指南（供人类与轻量 AI 阅读）】新增安全修复时补充正反两例并保持临时库清理完整。
 
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import io.netty.channel.embedded.EmbeddedChannel;
 import java.lang.reflect.Constructor;
@@ -18,6 +19,7 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.SQLTimeoutException;
 import java.sql.Statement;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
@@ -135,7 +137,7 @@ public final class PhaseASecurityRegression {
       st.execute(
           "CREATE TABLE game_character(id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL,"
               + " name TEXT NOT NULL, level INTEGER NOT NULL DEFAULT 1, gold INTEGER NOT NULL DEFAULT 0,"
-              + " delete_at TEXT)");
+              + " raw_blob BLOB, delete_at TEXT)");
       st.execute(
           "CREATE TABLE character_inventory(id INTEGER PRIMARY KEY AUTOINCREMENT,"
               + " character_id INTEGER NOT NULL, slot_key INTEGER NOT NULL,"
@@ -489,6 +491,98 @@ public final class PhaseASecurityRegression {
     check(AdminDbConsole.execute(db, "SELECT id FROM account WHERE password_hash = 'x' LIMIT 5").startsWith("REJECT"),
         "WHERE password_hash filter rejected");
     check(queryInt(db, "SELECT COUNT(*) FROM account") >= 1, "account table intact after SQLi attempts");
+
+    // Verify game_character.raw_blob exclusion, duplicate/excess column rejection, and truncation.
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement("UPDATE game_character SET raw_blob = ? WHERE id = 101")) {
+      ps.setBytes(1, "RAW_BLOB_SECRET_BYTES_12345".getBytes(StandardCharsets.UTF_8));
+      ps.executeUpdate();
+    }
+    String charAll = AdminDbConsole.execute(db, "SELECT * FROM game_character LIMIT 5");
+    check(charAll.contains("OK rows=") && charAll.contains("name=Alice"), "SELECT * FROM game_character succeeded");
+    check(!charAll.toLowerCase(Locale.ROOT).contains("raw_blob"), "SELECT * FROM game_character excludes raw_blob");
+    check(!charAll.contains("RAW_BLOB_SECRET_BYTES_12345"), "SELECT * FROM game_character does not leak raw_blob bytes");
+    check(AdminDbConsole.execute(db, "SELECT raw_blob FROM game_character LIMIT 1").startsWith("REJECT"),
+        "explicit SELECT raw_blob rejected");
+    check(AdminDbConsole.execute(db, "SELECT id, RAW_BLOB FROM game_character LIMIT 1").startsWith("REJECT"),
+        "mixed-case SELECT RAW_BLOB rejected");
+    check(AdminDbConsole.execute(db, "SELECT id FROM game_character WHERE raw_blob = 'x' LIMIT 1").startsWith("REJECT"),
+        "WHERE raw_blob filter rejected");
+
+    StringBuilder dupCols = new StringBuilder();
+    for (int i = 0; i < 30; i++) {
+      if (i > 0) {
+        dupCols.append(", ");
+      }
+      dupCols.append("id");
+    }
+    check(AdminDbConsole.execute(db, "SELECT " + dupCols + " FROM account LIMIT 1").startsWith("REJECT"),
+        "30x duplicate column query rejected");
+    check(AdminDbConsole.execute(db, "SELECT name, NAME FROM game_character LIMIT 1").startsWith("REJECT"),
+        "case-insensitive duplicate column query rejected");
+    StringBuilder tooManyCols = new StringBuilder();
+    for (int i = 1; i <= AdminDbConsole.MAX_SELECTED_COLUMNS + 1; i++) {
+      if (i > 1) {
+        tooManyCols.append(", ");
+      }
+      tooManyCols.append("col_").append(i);
+    }
+    check(AdminDbConsole.execute(db, "SELECT " + tooManyCols + " FROM account LIMIT 1").startsWith("REJECT"),
+        "query with > 32 columns rejected");
+
+    testAdminDbConsoleTruncationAndBinaryRedaction(db);
+  }
+
+  private static void testAdminDbConsoleTruncationAndBinaryRedaction(Database db) throws Exception {
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement()) {
+      st.execute("CREATE TABLE IF NOT EXISTS feature_state(id INTEGER PRIMARY KEY,"
+          + " c1 TEXT, c2 TEXT, c3 TEXT, c4 TEXT, c5 TEXT, bin_col BLOB)");
+      String overlongCell = "A".repeat(AdminDbConsole.MAX_CELL_CHARS + 128);
+      try (PreparedStatement ps = conn.prepareStatement(
+          "INSERT INTO feature_state(id, c1, c2, c3, c4, c5, bin_col) VALUES(?,?,?,?,?,?,?)")) {
+        ps.setInt(1, 1);
+        ps.setString(2, overlongCell);
+        ps.setString(3, "short");
+        ps.setString(4, "short");
+        ps.setString(5, "short");
+        ps.setString(6, "short");
+        ps.setBytes(7, "BINARY_PAYLOAD_DO_NOT_LEAK".getBytes(StandardCharsets.UTF_8));
+        ps.executeUpdate();
+      }
+      String cellOut = AdminDbConsole.execute(db, "SELECT id, c1, bin_col FROM feature_state WHERE id = 1 LIMIT 5");
+      check(cellOut.contains("c1=" + "A".repeat(AdminDbConsole.MAX_CELL_CHARS - 3) + "..."),
+          "overlong cell truncated to MAX_CELL_CHARS with ellipsis");
+      check(!cellOut.contains("A".repeat(AdminDbConsole.MAX_CELL_CHARS + 1)),
+          "overlong cell does not exceed MAX_CELL_CHARS");
+      check(cellOut.contains("bin_col=<binary omitted>") && !cellOut.contains("BINARY_PAYLOAD_DO_NOT_LEAK"),
+          "defensive binary column redacted as <binary omitted>");
+      check(cellOut.contains("OK rows=1 truncated=true"), "truncated cell sets truncated=true marker");
+
+      String chunk = "B".repeat(500);
+      try (PreparedStatement ps = conn.prepareStatement(
+          "INSERT INTO feature_state(id, c1, c2, c3, c4, c5) VALUES(?,?,?,?,?,?)")) {
+        for (int i = 2; i <= 160; i++) {
+          ps.setInt(1, i);
+          ps.setString(2, chunk);
+          ps.setString(3, chunk);
+          ps.setString(4, chunk);
+          ps.setString(5, chunk);
+          ps.setString(6, chunk);
+          ps.addBatch();
+        }
+        ps.executeBatch();
+      }
+      String largeOut = AdminDbConsole.execute(db, "SELECT c1, c2, c3, c4, c5 FROM feature_state LIMIT 200");
+      check(largeOut.length() <= AdminDbConsole.MAX_OUTPUT_CHARS,
+          "large result output bounded by MAX_OUTPUT_CHARS, got " + largeOut.length());
+      check(largeOut.endsWith("truncated=true\n"), "large result output includes truncated=true marker");
+    } finally {
+      try (Connection conn = db.open();
+          Statement st = conn.createStatement()) {
+        st.execute("DROP TABLE IF EXISTS feature_state");
+      }
+    }
   }
 
   private static void testAdminDbConsoleFileIo(Database db) throws Exception {
@@ -563,7 +657,36 @@ public final class PhaseASecurityRegression {
       check(Files.notExists(realSubdir.resolve("admin_out.txt"), LinkOption.NOFOLLOW_LINKS),
           "symlink parent OUT target not created");
 
-      // 7. Verify no leaked temporary output files remain.
+      // 7. Closed database failure writes sanitized error code without leaking exception details or paths.
+      Path closedDbPath = workDir.resolve("closed-secret-path.db");
+      Database closedDb = new Database(closedDbPath.toString());
+      closedDb.close();
+      Files.writeString(cmd, baseQuery, StandardCharsets.UTF_8);
+      Exception caughtClosed = null;
+      try {
+        AdminDbConsole.processCommandFile(closedDb, cmd, out);
+      } catch (Exception ex) {
+        caughtClosed = ex;
+      }
+      check(caughtClosed instanceof SQLException, "closed DB throws SQLException");
+      AdminDbConsole.recordFailedCommand(out, caughtClosed);
+      String errOut = Files.readString(out, StandardCharsets.UTF_8);
+      check("ERROR query_failed\n".equals(errOut), "closed DB writes sanitized ERROR query_failed, got: " + errOut);
+      check(!errOut.contains("SQLException") && !errOut.contains("Database is closed")
+          && !errOut.contains(closedDbPath.toString()),
+          "error output does not leak exception class, message, or file path");
+
+      AdminDbConsole.recordFailedCommand(out, new SQLTimeoutException("slow query on /secret/path.db"));
+      check("ERROR query_timeout\n".equals(Files.readString(out, StandardCharsets.UTF_8)),
+          "SQLTimeoutException writes ERROR query_timeout");
+      AdminDbConsole.recordFailedCommand(out, new IOException("/etc/shadow permission denied"));
+      check("ERROR io_failed\n".equals(Files.readString(out, StandardCharsets.UTF_8)),
+          "IOException writes ERROR io_failed");
+      AdminDbConsole.recordFailedCommand(out, new RuntimeException("internal secret stack detail"));
+      check("ERROR command_failed\n".equals(Files.readString(out, StandardCharsets.UTF_8)),
+          "generic Exception writes ERROR command_failed");
+
+      // 8. Verify no leaked temporary output files remain.
       try (Stream<Path> entries = Files.list(workDir)) {
         long tempCount = entries.filter(p -> p.getFileName().toString().startsWith(".admin_out_")).count();
         check(tempCount == 0, "no leaked .admin_out_ temp files");
