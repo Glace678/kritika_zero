@@ -12,7 +12,6 @@ import java.util.Map;
 import java.util.function.Predicate;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.economy.zenith.EconomyEnvelope;
-import org.jfzr.economy.zenith.PetFoodSelection;
 import org.jfzr.protocol.OpcodeHash;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
@@ -360,15 +359,8 @@ public final class P12InventoryTransformService {
 
   private static void selectAutoPetFood(P12WaveStateDao stateDao, int characterId,
       Session clientSession, Packet packet, Map<String, Object> overrides) {
-    byte[] payload = EconomyEnvelope.body(clientSession, packet, 6, 516);
-    String foodId = P12WireDecoders.tryReadWideStringAt(payload, 0);
-    if (foodId.isEmpty() || payload.length != foodId.length() * 2 + 4
-        || readI16(payload, payload.length - 2) != 0 || !PetFoodSelection.select(stateDao, characterId, foodId)) {
-      overrides.put("Result", 1);
-      overrides.put("PetFoodItemId", "");
-    } else {
-      overrides.put("PetFoodItemId", foodId);
-    }
+    P12PetTransformBridge.handleSetAutoPetFood(
+        stateDao, characterId, clientSession, packet, overrides);
   }
 
   private static boolean handleInventorySocialAndPet(
@@ -464,9 +456,5 @@ public final class P12InventoryTransformService {
       requests.add(new P12StockSaveBridge.SellItemRequest(tab, slot, qty));
     }
     return new DecodedSellItems(fixedNpcHash, List.copyOf(requests));
-  }
-
-  private static int readI16(byte[] body, int offset) {
-    return (short) ((body[offset] & 0xFF) | ((body[offset + 1] & 0xFF) << 8));
   }
 }

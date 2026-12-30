@@ -18,6 +18,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import org.jfzr.data.Database;
+import org.jfzr.economy.zenith.PetFoodSelection;
 
 /**
  * Standalone transactional domain service for pet lifecycle progression and servant riding state.
@@ -31,6 +32,11 @@ import org.jfzr.data.Database;
 public final class PetAndServantLifecycleService {
   public static final int PET_TAB = 6;
   public static final int PET_MATERIAL_TAB = 8;
+  /**
+   * Default satiety percentage threshold below which auto-feeding triggers.
+   * Repository {@code resource-minimal/} lacks static XML for this threshold.
+   */
+  public static final int DEFAULT_AUTO_FEED_SATIETY_PERCENT = 50;
 
   private static final String TABLE_PET_INSTANCE = "p19_pet_instance";
   private static final String TABLE_SERVANT_RIDE_STATE = "p19_servant_ride_state";
@@ -86,6 +92,17 @@ public final class PetAndServantLifecycleService {
   public record ServantRideState(
       long characterId, String servantId, long servantSerial, boolean riding, long updatedAt) {}
 
+  public enum AutoFeedStatus {
+    FED,
+    NOT_CONFIGURED,
+    NO_ACTIVE_PET,
+    ABOVE_THRESHOLD,
+    INSUFFICIENT_FOOD
+  }
+
+  public record AutoFeedResult(
+      AutoFeedStatus status, Optional<String> foodItemId, Optional<PetInstance> pet) {}
+
   public record MountStatus(
       Optional<ServantRideState> servantRide, boolean ridingServant, boolean townVehicleOwned) {}
 
@@ -120,7 +137,25 @@ public final class PetAndServantLifecycleService {
       int defaultMaxSatiety,
       int defaultInitialSatiety,
       int maxEvolveStage,
-      Map<Integer, EvolveRule> evolveRules) {
+      Map<Integer, EvolveRule> evolveRules,
+      int autoFeedSatietyPercent) {
+    public LifecycleRules(
+        int maxLevel,
+        List<Long> levelExpThresholds,
+        int defaultMaxSatiety,
+        int defaultInitialSatiety,
+        int maxEvolveStage,
+        Map<Integer, EvolveRule> evolveRules) {
+      this(
+          maxLevel,
+          levelExpThresholds,
+          defaultMaxSatiety,
+          defaultInitialSatiety,
+          maxEvolveStage,
+          evolveRules,
+          DEFAULT_AUTO_FEED_SATIETY_PERCENT);
+    }
+
     public LifecycleRules {
       if (maxLevel < 1) {
         throw new IllegalArgumentException("maxLevel must be at least 1");
@@ -133,6 +168,9 @@ public final class PetAndServantLifecycleService {
       }
       if (maxEvolveStage < 0) {
         throw new IllegalArgumentException("maxEvolveStage must be non-negative");
+      }
+      if (autoFeedSatietyPercent < 1 || autoFeedSatietyPercent > 100) {
+        throw new IllegalArgumentException("autoFeedSatietyPercent must be between 1 and 100");
       }
       Objects.requireNonNull(levelExpThresholds, "levelExpThresholds");
       Objects.requireNonNull(evolveRules, "evolveRules");
@@ -182,7 +220,8 @@ public final class PetAndServantLifecycleService {
       Map<Integer, EvolveRule> stages = new LinkedHashMap<>();
       stages.put(1, new EvolveRule(1, 5, "Pet_Evolve_Stone_T1", 1));
       stages.put(2, new EvolveRule(2, 10, "Pet_Evolve_Stone_T2", 2));
-      return new LifecycleRules(10, thresholds, 100, 100, 2, stages);
+      return new LifecycleRules(
+          10, thresholds, 100, 100, 2, stages, DEFAULT_AUTO_FEED_SATIETY_PERCENT);
     }
   }
 
@@ -345,48 +384,95 @@ public final class PetAndServantLifecycleService {
       int foodCount,
       int satietyGain,
       long expGain) {
+    validateFeedArgs(characterId, petSerial, foodItemId, foodCount, satietyGain, expGain);
+    return inWriteTxn(
+        connection ->
+            feedPetInTx(
+                connection, characterId, petSerial, foodItemId, foodCount, satietyGain, expGain));
+  }
+
+  public PetInstance feedPetInTx(
+      Connection connection,
+      long characterId,
+      long petSerial,
+      String foodItemId,
+      int foodCount,
+      int satietyGain,
+      long expGain)
+      throws SQLException {
+    Objects.requireNonNull(connection, "connection");
+    validateFeedArgs(characterId, petSerial, foodItemId, foodCount, satietyGain, expGain);
+    long now = nowEpochSeconds();
+    PetInstance current = loadOwnedPetOrThrow(connection, characterId, petSerial);
+    deductInventoryItemInTx(connection, characterId, foodItemId, foodCount);
+    long nextSatietyLong = (long) current.satiety() + (long) satietyGain;
+    int nextSatiety = (int) Math.min((long) current.maxSatiety(), nextSatietyLong);
+    LevelProgress progress = applyExperience(current.level(), current.exp(), expGain);
+    String sql =
+        """
+        UPDATE p19_pet_instance
+           SET level = ?, exp = ?, satiety = ?, updated_at = ?
+         WHERE pet_serial = ? AND character_id = ?
+        """;
+    try (PreparedStatement ps = connection.prepareStatement(sql)) {
+      ps.setInt(1, progress.level());
+      ps.setLong(2, progress.exp());
+      ps.setInt(3, nextSatiety);
+      ps.setLong(4, now);
+      ps.setLong(5, petSerial);
+      ps.setLong(6, characterId);
+      if (ps.executeUpdate() != 1) {
+        throw new LifecycleException(
+            Reason.DATABASE_ERROR, "Failed to update fed pet: " + petSerial);
+      }
+    }
+    return new PetInstance(
+        current.petSerial(),
+        current.characterId(),
+        current.petId(),
+        progress.level(),
+        progress.exp(),
+        nextSatiety,
+        current.maxSatiety(),
+        current.evolveStage(),
+        current.summoned(),
+        current.shapeId(),
+        now);
+  }
+
+  public PetInstance consumeSatiety(long characterId, long petSerial, int delta) {
     requirePositive(characterId, "characterId");
     requirePositive(petSerial, "petSerial");
-    requireNonBlank(foodItemId, "foodItemId");
-    if (foodCount <= 0) {
-      throw new LifecycleException(Reason.INVALID_ARGUMENT, "foodCount must be positive");
-    }
-    if (satietyGain < 0 || expGain < 0 || (satietyGain == 0 && expGain == 0L)) {
-      throw new LifecycleException(
-          Reason.INVALID_ARGUMENT, "Feeding must provide positive satietyGain or expGain");
+    if (delta <= 0) {
+      throw new LifecycleException(Reason.INVALID_ARGUMENT, "delta must be positive");
     }
     long now = nowEpochSeconds();
     return inWriteTxn(
         connection -> {
           PetInstance current = loadOwnedPetOrThrow(connection, characterId, petSerial);
-          deductInventoryItemInTx(connection, characterId, foodItemId, foodCount);
-          long nextSatietyLong = (long) current.satiety() + (long) satietyGain;
-          int nextSatiety = (int) Math.min((long) current.maxSatiety(), nextSatietyLong);
-          LevelProgress progress = applyExperience(current.level(), current.exp(), expGain);
+          int nextSatiety = Math.max(0, current.satiety() - delta);
           String sql =
               """
               UPDATE p19_pet_instance
-                 SET level = ?, exp = ?, satiety = ?, updated_at = ?
+                 SET satiety = ?, updated_at = ?
                WHERE pet_serial = ? AND character_id = ?
               """;
           try (PreparedStatement ps = connection.prepareStatement(sql)) {
-            ps.setInt(1, progress.level());
-            ps.setLong(2, progress.exp());
-            ps.setInt(3, nextSatiety);
-            ps.setLong(4, now);
-            ps.setLong(5, petSerial);
-            ps.setLong(6, characterId);
+            ps.setInt(1, nextSatiety);
+            ps.setLong(2, now);
+            ps.setLong(3, petSerial);
+            ps.setLong(4, characterId);
             if (ps.executeUpdate() != 1) {
               throw new LifecycleException(
-                  Reason.DATABASE_ERROR, "Failed to update fed pet: " + petSerial);
+                  Reason.DATABASE_ERROR, "Failed to update pet satiety: " + petSerial);
             }
           }
           return new PetInstance(
               current.petSerial(),
               current.characterId(),
               current.petId(),
-              progress.level(),
-              progress.exp(),
+              current.level(),
+              current.exp(),
               nextSatiety,
               current.maxSatiety(),
               current.evolveStage(),
@@ -394,6 +480,95 @@ public final class PetAndServantLifecycleService {
               current.shapeId(),
               now);
         });
+  }
+
+  public AutoFeedResult tryAutoFeedSummonedPet(long characterId, int satietyGain, long expGain) {
+    requirePositive(characterId, "characterId");
+    validateGainArgs(satietyGain, expGain);
+    return inWriteTxn(
+        connection ->
+            tryAutoFeedSummonedPetInTx(connection, characterId, null, satietyGain, expGain));
+  }
+
+  public AutoFeedResult tryAutoFeedSummonedPetInTx(
+      Connection connection, long characterId, int satietyGain, long expGain) throws SQLException {
+    return tryAutoFeedSummonedPetInTx(connection, characterId, null, satietyGain, expGain);
+  }
+
+  public AutoFeedResult tryAutoFeedSummonedPetInTx(
+      Connection connection,
+      long characterId,
+      String explicitFoodItemId,
+      int satietyGain,
+      long expGain)
+      throws SQLException {
+    Objects.requireNonNull(connection, "connection");
+    requirePositive(characterId, "characterId");
+    validateGainArgs(satietyGain, expGain);
+    Optional<String> configuredFood = resolveAutoFeedItemInTx(connection, characterId, explicitFoodItemId);
+    if (configuredFood.isEmpty()) {
+      return new AutoFeedResult(AutoFeedStatus.NOT_CONFIGURED, Optional.empty(), Optional.empty());
+    }
+    String foodItemId = configuredFood.get();
+    if (!tableExists(connection, TABLE_PET_INSTANCE)) {
+      return new AutoFeedResult(AutoFeedStatus.NO_ACTIVE_PET, Optional.of(foodItemId), Optional.empty());
+    }
+    Optional<PetInstance> activePet = findActivePet(connection, characterId);
+    if (activePet.isEmpty()) {
+      return new AutoFeedResult(AutoFeedStatus.NO_ACTIVE_PET, Optional.of(foodItemId), Optional.empty());
+    }
+    PetInstance active = activePet.get();
+    if (!isBelowAutoFeedThreshold(active)) {
+      return new AutoFeedResult(
+          AutoFeedStatus.ABOVE_THRESHOLD, Optional.of(foodItemId), Optional.of(active));
+    }
+    if (!tableExists(connection, "character_inventory")
+        || countAvailableInventoryInTx(connection, characterId, foodItemId) < 1L) {
+      return new AutoFeedResult(
+          AutoFeedStatus.INSUFFICIENT_FOOD, Optional.of(foodItemId), Optional.of(active));
+    }
+    PetInstance fed =
+        feedPetInTx(connection, characterId, active.petSerial(), foodItemId, 1, satietyGain, expGain);
+    return new AutoFeedResult(AutoFeedStatus.FED, Optional.of(foodItemId), Optional.of(fed));
+  }
+
+  private Optional<String> resolveAutoFeedItemInTx(
+      Connection connection, long characterId, String explicitFoodItemId) throws SQLException {
+    if (explicitFoodItemId != null && !explicitFoodItemId.isBlank()) {
+      return Optional.of(explicitFoodItemId);
+    }
+    if (characterId > Integer.MAX_VALUE) {
+      return Optional.empty();
+    }
+    return PetFoodSelection.loadSelectedFoodInTx(connection, (int) characterId);
+  }
+
+  private boolean isBelowAutoFeedThreshold(PetInstance pet) {
+    return (long) pet.satiety() * 100L
+        < (long) pet.maxSatiety() * (long) rules.autoFeedSatietyPercent();
+  }
+
+  private static void validateFeedArgs(
+      long characterId,
+      long petSerial,
+      String foodItemId,
+      int foodCount,
+      int satietyGain,
+      long expGain) {
+    requirePositive(characterId, "characterId");
+    requirePositive(petSerial, "petSerial");
+    requireNonBlank(foodItemId, "foodItemId");
+    if (foodCount <= 0) {
+      throw new LifecycleException(Reason.INVALID_ARGUMENT, "foodCount must be positive");
+    }
+    validateGainArgs(satietyGain, expGain);
+  }
+
+  private static void validateGainArgs(int satietyGain, long expGain) {
+    if (satietyGain < 0 || expGain < 0 || (satietyGain == 0 && expGain == 0L)) {
+      throw new LifecycleException(
+          Reason.INVALID_ARGUMENT, "Feeding must provide positive satietyGain or expGain");
+    }
   }
 
   public PetInstance addExperience(long characterId, long petSerial, long expGain) {
@@ -797,6 +972,44 @@ public final class PetAndServantLifecycleService {
   }
 
   private record InventoryStack(long rowId, int stackCount) {}
+
+  private static long countAvailableInventoryInTx(
+      Connection connection, long characterId, String itemId) throws SQLException {
+    String sql =
+        """
+        SELECT COALESCE(SUM(stack_count), 0)
+          FROM character_inventory
+         WHERE character_id = ? AND item_id = ? AND equipped = 0 AND stack_count > 0
+        """;
+    try (PreparedStatement ps = connection.prepareStatement(sql)) {
+      ps.setLong(1, characterId);
+      ps.setString(2, itemId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getLong(1) : 0L;
+      }
+    }
+  }
+
+  private static Optional<PetInstance> findActivePet(Connection connection, long characterId)
+      throws SQLException {
+    String sql =
+        """
+        SELECT pet_serial, character_id, pet_id, level, exp, satiety, max_satiety,
+               evolve_stage, summoned, shape_id, updated_at
+          FROM p19_pet_instance
+         WHERE character_id = ? AND summoned = 1
+         LIMIT 1
+        """;
+    try (PreparedStatement ps = connection.prepareStatement(sql)) {
+      ps.setLong(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          return Optional.empty();
+        }
+        return Optional.of(readPetRow(rs));
+      }
+    }
+  }
 
   private static void deductInventoryItemInTx(
       Connection connection, long characterId, String itemId, int requiredCount) throws SQLException {

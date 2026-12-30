@@ -7,21 +7,31 @@
 package org.jfzr.economy.zenith;
 
 import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.Optional;
 import org.jfzr.data.dao.P12WaveStateDao;
 
 public final class PetFoodSelection {
+  public static final String STATE_KEY = "auto_pet_food";
+
   private PetFoodSelection() {}
 
   public static boolean select(P12WaveStateDao dao, int owner, String item) {
-    if (owner <= 0 || item == null || item.isBlank() || item.length() > 256 || item.indexOf(0) >= 0) {
+    if (dao == null || !isValidSelectionInput(owner, item)) {
       return false;
     }
-    return dao.runAtomic(true, connection -> saveOwnedFood(connection, owner, item));
+    return dao.runAtomic(true, connection -> selectInTx(connection, owner, item));
   }
 
-  private static boolean saveOwnedFood(Connection connection, int owner, String item) throws SQLException {
-    if (!StockIdentity.table(connection, "character_inventory") || !StockIdentity.table(connection, "ItemInfo")) {
+  public static boolean selectInTx(Connection connection, int owner, String item) throws SQLException {
+    if (connection == null || !isValidSelectionInput(owner, item)) {
+      return false;
+    }
+    if (!StockIdentity.table(connection, "p12_progression_state")
+        || !StockIdentity.table(connection, "character_inventory")
+        || !StockIdentity.table(connection, "ItemInfo")) {
       return false;
     }
     String fields = """
@@ -44,5 +54,58 @@ public final class PetFoodSelection {
           state_value=excluded.state_value,level_value=1,updated_at=excluded.updated_at
         """;
     return UnifiedGameLedgerRepository.update(connection, sql, owner, item, System.currentTimeMillis()) == 1;
+  }
+
+  public static Optional<String> loadSelectedFood(P12WaveStateDao dao, int owner) {
+    if (dao == null || owner <= 0) {
+      return Optional.empty();
+    }
+    return dao.runRead(connection -> loadSelectedFoodInTx(connection, owner));
+  }
+
+  public static Optional<String> loadSelectedFoodInTx(Connection connection, int owner)
+      throws SQLException {
+    if (connection == null || owner <= 0 || !StockIdentity.table(connection, "p12_progression_state")) {
+      return Optional.empty();
+    }
+    String sql = """
+        SELECT state_value FROM p12_progression_state
+        WHERE character_id=? AND state_key=? AND level_value>0
+        LIMIT 1
+        """;
+    try (PreparedStatement ps = connection.prepareStatement(sql)) {
+      ps.setInt(1, owner);
+      ps.setString(2, STATE_KEY);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          return Optional.empty();
+        }
+        String value = rs.getString(1);
+        if (value == null || value.isBlank()) {
+          return Optional.empty();
+        }
+        return Optional.of(value);
+      }
+    }
+  }
+
+  public static boolean clear(P12WaveStateDao dao, int owner) {
+    if (dao == null || owner <= 0) {
+      return false;
+    }
+    return dao.runAtomic(true, connection -> clearInTx(connection, owner));
+  }
+
+  public static boolean clearInTx(Connection connection, int owner) throws SQLException {
+    if (connection == null || owner <= 0 || !StockIdentity.table(connection, "p12_progression_state")) {
+      return false;
+    }
+    String sql = "DELETE FROM p12_progression_state WHERE character_id=? AND state_key=?";
+    UnifiedGameLedgerRepository.update(connection, sql, owner, STATE_KEY);
+    return true;
+  }
+
+  private static boolean isValidSelectionInput(int owner, String item) {
+    return owner > 0 && item != null && !item.isBlank() && item.length() <= 256 && item.indexOf(0) < 0;
   }
 }
