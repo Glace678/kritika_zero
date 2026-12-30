@@ -797,37 +797,18 @@ public final class SpecialAttackStateMachineRegression {
 
   private static void verifyLegacyContractDirectCallCompat(Database db) throws Exception {
     long now = 1_700_000_200L;
-    var direct =
-        ContractAndLuckyService.handleSpecialAttackOp(
-            db, 301L, ContractAndLuckyService.OP_SPECIAL_START, 55, now);
-    check(direct.accepted(), "legacy handleSpecialAttackOp still accepted");
-    check(
-        Integer.valueOf(1).equals(direct.fields().get("TriggerCount"))
-            && Integer.valueOf(55).equals(direct.fields().get("TargetSerial")),
-        "legacy handleSpecialAttackOp persists TargetSerial and TriggerCount");
-
     var start =
         ContractAndLuckyService.handlePacket(
-            db, 302L, new Packet(ContractAndLuckyService.OP_SPECIAL_START, u32(781)), now);
+            db, 302L, new Packet(P12ProgressionMiscService.OP_SPECIAL_ATTACK_START, u32(781)), now);
     var activate =
         ContractAndLuckyService.handlePacket(
-            db, 302L, new Packet(ContractAndLuckyService.OP_SPECIAL_ACTIVATE, u32(0)), now + 1);
+            db, 302L, new Packet(P12ProgressionMiscService.OP_SPECIAL_ATTACK_ACTIVATE, u32(0)), now + 1);
     var stop =
         ContractAndLuckyService.handlePacket(
-            db, 302L, new Packet(ContractAndLuckyService.OP_SPECIAL_INACTIVATE, u32(781)), now + 2);
+            db, 302L, new Packet(P12ProgressionMiscService.OP_SPECIAL_ATTACK_INACTIVATE, u32(781)), now + 2);
     check(
-        start.accepted() && activate.accepted() && stop.accepted(),
-        "legacy handlePacket direct calls remain accepted");
-    check(
-        Integer.valueOf(781).equals(start.fields().get("TargetSerial"))
-            && Integer.valueOf(781).equals(activate.fields().get("TargetSerial"))
-            && Integer.valueOf(0).equals(stop.fields().get("TargetSerial")),
-        "legacy handlePacket target persistence unchanged");
-    check(
-        Integer.valueOf(1).equals(start.fields().get("TriggerCount"))
-            && Integer.valueOf(1).equals(activate.fields().get("TriggerCount"))
-            && Integer.valueOf(1).equals(stop.fields().get("TriggerCount")),
-        "legacy handlePacket trigger count unchanged");
+        !start.accepted() && !activate.accepted() && !stop.accepted(),
+        "ContractAndLuckyService rejects legacy special-attack bypass opcodes");
   }
 
   private static void assertLiveRouterSuppressed(
@@ -879,16 +860,6 @@ public final class SpecialAttackStateMachineRegression {
         }
       }
     }
-  }
-
-  private static Session boundOnlineSession(
-      EmbeddedChannel channel, int characterId, int playerSerial, int monsterSerial) {
-    Session session = new Session("special-attack-live-" + characterId, channel, null);
-    session.characterId(characterId);
-    session.account("LivePlayer" + characterId);
-    session.playerSerial(playerSerial);
-    bindCombatRoom(session, playerSerial, monsterSerial);
-    return session;
   }
 
   private static Packet livePacket(int opcode, byte[] payload, int sequence) {
