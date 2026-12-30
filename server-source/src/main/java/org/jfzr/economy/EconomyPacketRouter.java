@@ -4,8 +4,15 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】新增交易必须登记编号并验证失败回滚、满包和重复请求。
 package org.jfzr.economy;
 
+import java.nio.file.Path;
 import java.sql.SQLException;
+import java.util.Map;
+import java.util.WeakHashMap;
+import java.util.concurrent.ThreadLocalRandom;
 import org.jfzr.data.dao.RewardInventory;
+import org.jfzr.feature.BackpackSender;
+import org.jfzr.feature.FeatureDb;
+import org.jfzr.feature.GoldSender;
 import org.jfzr.game.GameContext;
 import org.jfzr.gateway.RequestGroup;
 import org.jfzr.gateway.UnifiedOpcodeDispatcher.Scope;
@@ -21,6 +28,18 @@ import org.slf4j.LoggerFactory;
 public final class EconomyPacketRouter {
   private static final Logger log = LoggerFactory.getLogger(EconomyPacketRouter.class);
   private static final int CRAFT = 0xE4E4, REPAIR = 0xD1E1, CLAIM = 0x3096, DELETE = 0x28F6;
+  private static final Map<GameContext, RepairAndOptionService> REFORGE = new WeakHashMap<>();
+
+  private static synchronized RepairAndOptionService reforgeService(GameContext ctx)
+      throws Exception {
+    var service = REFORGE.get(ctx);
+    if (service == null) {
+      service = new RepairAndOptionService(
+          ctx.database(), Path.of(ctx.config().effectiveResourceRoot()));
+      REFORGE.put(ctx, service);
+    }
+    return service;
+  }
 
   private static void end(PacketReader packetReader) {
     if (packetReader.remaining() == 0) {
@@ -273,18 +292,44 @@ public final class EconomyPacketRouter {
       }
       throw new IllegalArgumentException("Unsupported reidentify lock/protector/evaluation options");
     }
-    var updated =
-        CraftingSync.reidentifyBag(
-            ctx,
-            clientSession,
-            req.inventoryTabIndex(),
-            req.inventorySlotIndex(),
-            null,
-            req.reidentifyItemId());
+    var result =
+        reforgeService(ctx)
+            .reidentifyBag(
+                owner,
+                req.inventoryTabIndex(),
+                req.inventorySlotIndex(),
+                req.reidentifyItemId(),
+                ThreadLocalRandom.current().nextLong());
     if (EconomySession.same(clientSession, owner)) {
-      var itemMap = InventoryItemBusiness.inventory(updated, updated.count());
-      ctx.sendPacket(clientSession, Phase8EconomyCodec.reidentifyResult(0, 0, itemMap, 0));
+      publishReidentifyResult(ctx, clientSession, owner, result);
     }
+  }
+
+  private static void publishReidentifyResult(
+      GameContext ctx,
+      Session clientSession,
+      int owner,
+      RepairAndOptionService.Identification result)
+      throws Exception {
+    for (var removed : result.consumed()) {
+      byte[] payload =
+          removed.after() == null
+              ? BackpackSender.buildEmpty(removed.before().tab(), removed.before().slot())
+              : BackpackSender.buildDefinition(removed.after(), removed.after().count());
+      ctx.sendPacket(clientSession, new Packet(60812, payload));
+    }
+    var updated =
+        new FeatureDb(ctx.database())
+            .inventory(owner).stream()
+            .filter(row -> row.id() == result.instance() && !row.equipped())
+            .findFirst()
+            .orElseThrow(() -> new IllegalArgumentException("Updated equipment not found in bag"));
+    ctx.sendPacket(
+        clientSession,
+        new Packet(60812, BackpackSender.buildDefinition(updated, updated.count())));
+    GoldSender.send(ctx, clientSession, result.wallet());
+    var itemMap = InventoryItemBusiness.inventory(updated, updated.count());
+    ctx.sendPacket(clientSession, Phase8EconomyCodec.reidentifyResult(0, 0, itemMap, 0));
   }
 
   private static void handleReidentifyConfirm(

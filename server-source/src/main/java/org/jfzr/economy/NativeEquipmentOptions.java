@@ -10,13 +10,17 @@ import java.util.*;
 import org.w3c.dom.Element;
 
 final class NativeEquipmentOptions {
-  private record Stat(String id, double lo, double hi, double weight) {}
+  record RolledOption(String id, String increaseType, double value) {}
 
-  private record Pool(Range level, Range slots, List<Stat> stats, boolean extraTypes) {}
+  private record Stat(String id, String increaseType, double lo, double hi, double weight) {}
+
+  private record Pool(Range level, Range slots, List<Stat> stats) {}
 
   record Cost(Range level, int gold, Map<String, Integer> mats) {}
 
-  private final Map<String, List<Pool>> pools = new HashMap<>();
+  private final Map<String, List<Pool>> genericPools = new HashMap<>();
+  private final Map<String, List<Pool>> categoryPools = new HashMap<>();
+  private final Map<String, List<Pool>> specificPools = new HashMap<>();
   private final Map<String, List<Cost>> costs = new HashMap<>();
 
   NativeEquipmentOptions(Path root) throws Exception {
@@ -24,11 +28,55 @@ final class NativeEquipmentOptions {
     loadIdentifyCosts(root);
   }
 
-  Map<String, Double> roll(String part, String grade, int level, boolean good, long seed) {
+  List<RolledOption> roll(
+      String part,
+      String grade,
+      int level,
+      String equipCategory,
+      String specificTableId,
+      boolean good,
+      long seed) {
     String kind = good ? "GoodOptionDetails" : "OptionDetails";
-    var entries = pools.getOrDefault(part + "|" + grade + "|" + kind, List.of());
-    var pool = unique(entries.stream().filter(candidate -> candidate.level.has(level)).toList());
+    Pool pool = selectPool(part, grade, level, equipCategory, specificTableId, kind);
     return roll(pool, seed);
+  }
+
+  private Pool selectPool(
+      String part,
+      String grade,
+      int level,
+      String equipCategory,
+      String specificTableId,
+      String kind) {
+    if (specificTableId != null && !specificTableId.isBlank()) {
+      var entries = specificPools.getOrDefault(specificTableId.trim() + "|" + kind, List.of());
+      return unique(matchingLevel(entries, level));
+    }
+    if (equipCategory != null && !equipCategory.isBlank()) {
+      String cat = equipCategory.trim();
+      var byPart = matchingLevel(
+          categoryPools.getOrDefault(cat + "|" + part + "|" + grade + "|" + kind, List.of()), level);
+      if (!byPart.isEmpty()) {
+        return unique(byPart);
+      }
+      var anyPart = matchingLevel(
+          categoryPools.getOrDefault(cat + "||" + grade + "|" + kind, List.of()), level);
+      if (!anyPart.isEmpty()) {
+        return unique(anyPart);
+      }
+    }
+    var generic = genericPools.getOrDefault(part + "|" + grade + "|" + kind, List.of());
+    return unique(matchingLevel(generic, level));
+  }
+
+  private static List<Pool> matchingLevel(List<Pool> entries, int level) {
+    return entries.stream()
+        .filter(candidate -> matchesLevel(candidate.level, level))
+        .toList();
+  }
+
+  private static boolean matchesLevel(Range range, int level) {
+    return (range.lo() == 0 && range.hi() == 0) || range.has(level);
   }
 
   Cost price(String grade, int level) {
@@ -45,55 +93,51 @@ final class NativeEquipmentOptions {
   }
 
   private void addOptionFamilies(Element part) {
+    String id = value(part, "Id");
+    String category = value(part, "EquipCategory");
+    String equipPart = value(part, "EquipPart");
+    String grade = value(part, "Grade");
     for (String kind : List.of("OptionDetails", "GoodOptionDetails")) {
-      String key = value(part, "EquipPart") + "|" + value(part, "Grade") + "|" + kind;
-      // Specialized equipment/categories must never accidentally select the generic pool.
-      if (!value(part, "EquipCategory").isBlank() || !value(part, "Id").isBlank()) {
-        continue;
+      Map<String, List<Pool>> target;
+      String key;
+      if (!id.isBlank()) {
+        target = specificPools;
+        key = id + "|" + kind;
+      } else if (!category.isBlank()) {
+        target = categoryPools;
+        key = category + "|" + equipPart + "|" + grade + "|" + kind;
+      } else {
+        target = genericPools;
+        key = equipPart + "|" + grade + "|" + kind;
       }
-
       for (var detail : kids(child(part, kind), "item")) {
-        addOptionPool(key, detail);
+        addOptionPool(target, key, detail);
       }
     }
   }
 
-  private void addOptionPool(String key, Element detail) {
+  private void addOptionPool(Map<String, List<Pool>> target, String key, Element detail) {
     var stats = new ArrayList<Stat>();
-    boolean special = false;
-    var keys = new HashSet<String>();
+    var seen = new HashSet<String>();
     for (var currentElement : kids(child(detail, "Statuses"), "item")) {
-      if (!"ADD".equals(value(currentElement, "IncreaseType"))) {
-        special = true;
-        continue;
-      }
+      String increaseType = value(currentElement, "IncreaseType").toUpperCase(Locale.ROOT);
       String id = value(currentElement, "Id");
-      if (id.isBlank() || !keys.add(id)) {
-        special = true;
+      if (increaseType.isBlank() || id.isBlank() || !seen.add(id + "|" + increaseType)) {
         continue;
       }
       var pair = pair(value(currentElement, "ValueRange"));
       double weight = Double.parseDouble(value(currentElement, "Probability"));
       if (weight > 0 && Double.isFinite(weight)) {
-        stats.add(new Stat(id, pair[0], pair[1], weight));
+        stats.add(new Stat(id, increaseType, pair[0], pair[1], weight));
       } else if (weight != 0) {
         throw new IllegalArgumentException("Invalid option weight");
       }
     }
-    for (String field : List.of("EventOptionCountRange", "MasteryStatusCountRange")) {
-      String currentValue = value(detail, field);
-      if (!currentValue.isBlank() && ints(currentValue).hi() > 0) {
-        special = true;
-      }
-    }
-    pools
+    String levelText = value(detail, "LevelRange");
+    Range levelRange = levelText.isBlank() ? new Range(0, 0) : ints(levelText);
+    target
         .computeIfAbsent(key, text -> new ArrayList<>())
-        .add(
-            new Pool(
-                ints(value(detail, "LevelRange")),
-                ints(value(detail, "StatusCountRange")),
-                List.copyOf(stats),
-                special));
+        .add(new Pool(levelRange, ints(value(detail, "StatusCountRange")), List.copyOf(stats)));
   }
 
   private void loadIdentifyCosts(Path root) throws Exception {
@@ -123,37 +167,49 @@ final class NativeEquipmentOptions {
    * Only the server selects the seed. Stable list order and SplittableRandom make a saved seed
    * reproducible.
    */
-  private static Map<String, Double> roll(Pool inputPool, long seed) {
-    if (inputPool.extraTypes || inputPool.slots.hi() > inputPool.stats.size()) {
-      throw new IllegalArgumentException("Unverified non-status option family");
+  private static List<RolledOption> roll(Pool inputPool, long seed) {
+    long uniqueIds = inputPool.stats.stream().map(Stat::id).distinct().count();
+    if (inputPool.stats.isEmpty() || inputPool.slots.hi() <= 0 || inputPool.slots.hi() > uniqueIds) {
+      throw new IllegalArgumentException("Empty or insufficient option pool");
     }
 
     var rng = new SplittableRandom(seed);
     int slots = rng.nextInt(inputPool.slots.lo(), inputPool.slots.hi() + 1);
+    if (slots <= 0) {
+      throw new IllegalArgumentException("Empty option roll count");
+    }
     var remaining = new ArrayList<>(inputPool.stats);
-    var roll = new LinkedHashMap<String, Double>();
+    var roll = new ArrayList<RolledOption>(slots);
     for (int slot = 0; slot < slots; slot++) {
-      double total = 0;
-      for (var stat : remaining) {
-        total += stat.weight;
-      }
-      double draw = rng.nextDouble(total);
-      int pick = remaining.size() - 1;
-      for (int index = 0; index < remaining.size(); index++) {
-        draw -= remaining.get(index).weight;
-        if (draw < 0) {
-          pick = index;
-          break;
-        }
-      }
-      var currentStat = remaining.remove(pick);
+      var currentStat = drawStat(remaining, rng);
       double value =
           currentStat.lo == currentStat.hi
               ? currentStat.lo
               : rng.nextDouble(currentStat.lo, currentStat.hi);
-      roll.put(currentStat.id, value);
+      roll.add(new RolledOption(currentStat.id, currentStat.increaseType, value));
+      remaining.removeIf(candidate -> candidate.id.equals(currentStat.id));
     }
-    return Collections.unmodifiableMap(roll);
+    return List.copyOf(roll);
+  }
+
+  private static Stat drawStat(List<Stat> remaining, SplittableRandom rng) {
+    double total = 0;
+    for (var stat : remaining) {
+      total += stat.weight;
+    }
+    if (!(total > 0) || !Double.isFinite(total)) {
+      throw new IllegalArgumentException("Invalid option pool weight");
+    }
+    double draw = rng.nextDouble(total);
+    int pick = remaining.size() - 1;
+    for (int index = 0; index < remaining.size(); index++) {
+      draw -= remaining.get(index).weight;
+      if (draw < 0) {
+        pick = index;
+        break;
+      }
+    }
+    return remaining.remove(pick);
   }
 
   private static <T> T unique(List<T> values) {
