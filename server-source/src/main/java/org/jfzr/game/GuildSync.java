@@ -17,6 +17,7 @@ import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.QuestCodec;
 import org.jfzr.protocol.RoleBusinessFrames;
+import org.jfzr.pvp.GuildExpeditionService;
 import org.jfzr.session.Session;
 
 public final class GuildSync {
@@ -82,6 +83,11 @@ public final class GuildSync {
     var progress =
         org.jfzr.feature.SoloGuildProgress.get(
             gameContext.database(), inputGuild == null ? 0 : inputGuild.oid());
+    GuildExpeditionService.GuildSiegeSnapshot siege =
+        GuildExpeditionService.readGuildSiegeSnapshot(
+            gameContext.database(), inputGuild == null ? 0L : inputGuild.oid());
+    List<Map<String, Object>> occupiedZones =
+        siege.occupiedZones().stream().map(zone -> m("Value", zone)).toList();
     return m(
         "PublicData",
         publicData(gameContext, inputGuild),
@@ -114,21 +120,21 @@ public final class GuildSync {
         "Siege",
         m(
             "Point",
-            0L,
+            siege.point(),
             "AttackWinCount",
-            0L,
+            siege.attackWinCount(),
             "DefenceWinCount",
-            0L,
+            siege.defenceWinCount(),
             "WeeklyDonateWarPoint",
-            0L,
+            siege.weeklyDonateWarPoint(),
             "WeeklyDonateWarPointTime",
-            0L),
+            time(siege.weeklyDonateWarPointTime())),
         "GuildManagementAuthorityList",
         List.of(),
         "Buffs",
         List.of(),
         "HasSiegeZones",
-        List.of());
+        occupiedZones);
   }
 
   static String memberStage(Session clientSession) {
@@ -140,7 +146,25 @@ public final class GuildSync {
   }
 
   public static Map<String, Object> member(GameContext context, GuildDao.Member member) {
-    return GuildMemberProjection.fields(context, member);
+    Map<String, Object> fields = GuildMemberProjection.fields(context, member);
+    GuildExpeditionService.MemberSiegeSnapshot siege =
+        GuildExpeditionService.readMemberSiegeSnapshot(
+            context.database(), member.guild(), member.character());
+    fields.put(
+        "ReceivedSiegeReward",
+        siege.receivedRewards().stream()
+            .map(entry -> m("Key", (long) entry.zoneId(), "Value", time(entry.timestampSec())))
+            .toList());
+    fields.put(
+        "AttendedSiege",
+        siege.attendedZones().stream()
+            .map(entry -> m("Key", (long) entry.zoneId(), "Value", time(entry.timestampSec())))
+            .toList());
+    fields.put("SiegeCoin", siege.siegeCoin());
+    fields.put("TotalSiegePoint", siege.totalSiegePoint());
+    fields.put("WeeklySiegePoint", siege.weeklySiegePoint());
+    fields.put("WeeklyDonateCoinForSiege", siege.weeklyDonateCoin());
+    return fields;
   }
 
   public static Packet info(GameContext gameContext, Session clientSession) {
