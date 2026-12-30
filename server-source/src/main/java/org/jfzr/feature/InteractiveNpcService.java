@@ -6,16 +6,21 @@
 
 package org.jfzr.feature;
 
+import io.netty.channel.Channel;
+import java.lang.ref.WeakReference;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.LongSupplier;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.protocol.Packet;
-import org.jfzr.protocol.PacketReader;
 import org.jfzr.session.Session;
 import org.jfzr.session.StageRoom;
+import org.jfzr.social.community.SocialBody;
 
 /**
  * Room-scoped in-memory mutex and server-authoritative hold-duration verifier for interactive NPC
@@ -34,7 +39,17 @@ public final class InteractiveNpcService {
       int ownerCharacterId,
       int ownerSerial,
       long pressedAtMs,
-      long expiresAtMs) {}
+      long expiresAtMs,
+      WeakReference<Session> ownerSessionRef) {
+    public LockEntry(
+        int npcSerial,
+        int ownerCharacterId,
+        int ownerSerial,
+        long pressedAtMs,
+        long expiresAtMs) {
+      this(npcSerial, ownerCharacterId, ownerSerial, pressedAtMs, expiresAtMs, null);
+    }
+  }
 
   public record PressOutcome(boolean accepted, int npcSerial, int activateOwner) {}
 
@@ -68,7 +83,13 @@ public final class InteractiveNpcService {
       Packet packet,
       Map<String, Object> overrides,
       LongSupplier clockMs) {
-    int npcSerial = parseNpcSerial(packet);
+    int npcSerial;
+    try {
+      npcSerial = parseNpcSerial(clientSession, packet);
+    } catch (BusinessRejectionException rejected) {
+      reject(overrides, 0);
+      return;
+    }
     if (npcSerial <= 0) {
       reject(overrides, 0);
       return;
@@ -80,7 +101,8 @@ public final class InteractiveNpcService {
     }
     int ownerSerial = clientSession.playerSerial();
     if (opcode == P12ProgressionMiscService.OP_PRESS_INTERACTIVE_NPC) {
-      PressOutcome outcome = press(room, characterId, ownerSerial, npcSerial, clockMs);
+      PressOutcome outcome =
+          press(room, characterId, ownerSerial, npcSerial, clockMs, clientSession);
       overrides.put("Result", outcome.accepted() ? 0 : 1);
       overrides.put("NpcSerial", outcome.npcSerial());
       overrides.put("ActivateOwner", outcome.activateOwner());
@@ -100,6 +122,16 @@ public final class InteractiveNpcService {
 
   public static PressOutcome press(
       StageRoom room, int characterId, int ownerSerial, int npcSerial, LongSupplier clockMs) {
+    return press(room, characterId, ownerSerial, npcSerial, clockMs, null);
+  }
+
+  public static PressOutcome press(
+      StageRoom room,
+      int characterId,
+      int ownerSerial,
+      int npcSerial,
+      LongSupplier clockMs,
+      Session ownerSession) {
     Objects.requireNonNull(room, "room");
     Objects.requireNonNull(clockMs, "clockMs");
     if (characterId <= 0 || ownerSerial <= 0 || npcSerial <= 0) {
@@ -107,14 +139,16 @@ public final class InteractiveNpcService {
     }
     long nowMs = clockMs.getAsLong();
     ConcurrentHashMap<Integer, LockEntry> locks = roomLocks(room, true);
+    WeakReference<Session> sessionRef =
+        ownerSession == null ? null : new WeakReference<>(ownerSession);
     PressOutcome[] result = new PressOutcome[1];
     locks.compute(
         npcSerial,
         (serial, existing) -> {
-          if (existing == null || nowMs >= existing.expiresAtMs()) {
+          if (isLockStale(room, existing, nowMs)) {
             long expiresAtMs = nowMs + DEFAULT_LOCK_TTL_MS;
             result[0] = new PressOutcome(true, serial, ownerSerial);
-            return new LockEntry(serial, characterId, ownerSerial, nowMs, expiresAtMs);
+            return new LockEntry(serial, characterId, ownerSerial, nowMs, expiresAtMs, sessionRef);
           }
           result[0] = new PressOutcome(false, serial, existing.ownerSerial());
           return existing;
@@ -148,7 +182,7 @@ public final class InteractiveNpcService {
             result[0] = new ReleaseOutcome(false, 0, serial, 0);
             return null;
           }
-          if (nowMs >= existing.expiresAtMs()) {
+          if (isLockStale(room, existing, nowMs)) {
             result[0] = new ReleaseOutcome(false, 0, serial, 0);
             return null;
           }
@@ -199,15 +233,74 @@ public final class InteractiveNpcService {
     return removed[0];
   }
 
-  private static int parseNpcSerial(Packet packet) {
-    if (packet == null) {
+  /**
+   * Releases all interactive NPC locks held by a disconnecting session.
+   *
+   * <p>Cross-boundary coordination item: {@code GameHandler.cleanupOnlineModesOnDisconnect} should
+   * invoke {@code InteractiveNpcService.onDisconnect(session)} in a single line.
+   */
+  public static int onDisconnect(Session session) {
+    if (session == null) {
       return 0;
     }
-    byte[] body = packet.body();
-    if (body == null || body.length < 4) {
-      return 0;
+    int removed = 0;
+    int ownerSerial = session.playerSerial();
+    if (ownerSerial > 0) {
+      removed += releaseOwner(session.stageRoom(), ownerSerial);
     }
-    return (int) new PacketReader(body).u32();
+    removed += releaseBySessionRef(session);
+    return removed;
+  }
+
+  private static int releaseBySessionRef(Session session) {
+    List<ConcurrentHashMap<Integer, LockEntry>> snapshot;
+    synchronized (ROOM_LOCKS) {
+      snapshot = new ArrayList<>(ROOM_LOCKS.values());
+    }
+    int[] removed = new int[1];
+    for (ConcurrentHashMap<Integer, LockEntry> locks : snapshot) {
+      for (Integer npcSerial : locks.keySet()) {
+        locks.computeIfPresent(
+            npcSerial,
+            (serial, entry) -> {
+              WeakReference<Session> ref = entry.ownerSessionRef();
+              if (ref != null && ref.get() == session) {
+                removed[0]++;
+                return null;
+              }
+              return entry;
+            });
+      }
+    }
+    return removed[0];
+  }
+
+  private static boolean isLockStale(StageRoom room, LockEntry existing, long nowMs) {
+    if (existing == null || nowMs >= existing.expiresAtMs()) {
+      return true;
+    }
+    WeakReference<Session> ref = existing.ownerSessionRef();
+    if (ref == null) {
+      return false;
+    }
+    Session owner = ref.get();
+    if (owner == null) {
+      return true;
+    }
+    Channel channel = owner.channel();
+    if (channel != null && !channel.isActive()) {
+      return true;
+    }
+    return owner.stageRoom() != room;
+  }
+
+  private static int parseNpcSerial(Session clientSession, Packet packet) {
+    SocialBody.require(packet != null, "missing interactive npc packet");
+    Packet business = SocialBody.businessPacket(clientSession, packet);
+    SocialBody body = new SocialBody(business);
+    int npcSerial = body.number();
+    body.done();
+    return npcSerial;
   }
 
   private static StageRoom resolveBoundRoom(int characterId, Session clientSession) {

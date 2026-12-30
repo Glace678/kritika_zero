@@ -10,13 +10,22 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
+import java.util.concurrent.ConcurrentHashMap;
 import org.jfzr.data.Database;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 public final class StageCombatPowerCalculator {
+  private static final Logger LOG = LoggerFactory.getLogger(StageCombatPowerCalculator.class);
+  private static final int MAX_WARNED_DIMENSIONS = 256;
+  private static final Set<String> WARNED_FALLBACKS = ConcurrentHashMap.newKeySet();
   private static final int FALLBACK_CRIT_MIN_LEVEL = 1;
   private static final int FALLBACK_CRIT_MAX_LEVEL = 150;
   private static final double FALLBACK_CRIT_MIN_RATING = 1000.0;
@@ -51,25 +60,110 @@ public final class StageCombatPowerCalculator {
       boolean usedFallback,
       boolean clamped) {}
 
-  private record LookupValue<T>(T value, boolean fallback) {}
+  private record LookupValue<T>(T value, boolean fallback, String reason) {
+    static <T> LookupValue<T> exact(T value) {
+      return new LookupValue<>(value, false, null);
+    }
+
+    static <T> LookupValue<T> fallback(T value, String reason) {
+      return new LookupValue<>(value, true, reason);
+    }
+  }
+
+  private record Evaluation(Breakdown breakdown, List<String> fallbackReasons) {}
 
   public float calculate(String classId, int characterLevel, Map<String, Double> characterStats) {
-    return calculateBreakdown(classId, characterLevel, characterStats).totalCombatPower();
+    Evaluation evaluation = evaluate(classId, characterLevel, characterStats);
+    Breakdown breakdown = evaluation.breakdown();
+    if (breakdown.usedFallback()) {
+      warnFallbackOnce(
+          classId, characterLevel, evaluation.fallbackReasons(), breakdown.totalCombatPower());
+    }
+    return breakdown.totalCombatPower();
+  }
+
+  public float calculateAuthoritative(
+      String classId, int characterLevel, Map<String, Double> characterStats) {
+    Evaluation evaluation = evaluate(classId, characterLevel, characterStats);
+    Breakdown breakdown = evaluation.breakdown();
+    if (breakdown.usedFallback()) {
+      warnFallbackOnce(
+          classId, characterLevel, evaluation.fallbackReasons(), breakdown.totalCombatPower());
+      throw new IllegalStateException(
+          "Authoritative combat power requires complete native tables (classId="
+              + classId
+              + ", level="
+              + characterLevel
+              + ", fallbackReasons="
+              + evaluation.fallbackReasons()
+              + ")");
+    }
+    float total = breakdown.totalCombatPower();
+    if (!Float.isFinite(total) || total < 0.0F) {
+      throw new IllegalStateException(
+          "Authoritative combat power produced invalid value: "
+              + total
+              + " (classId="
+              + classId
+              + ", level="
+              + characterLevel
+              + ")");
+    }
+    return total;
   }
 
   public Breakdown calculateBreakdown(
+      String classId, int characterLevel, Map<String, Double> characterStats) {
+    return evaluate(classId, characterLevel, characterStats).breakdown();
+  }
+
+  private Evaluation evaluate(
       String classId, int characterLevel, Map<String, Double> characterStats) {
     Map<String, Double> safeStats = characterStats == null ? Map.of() : characterStats;
     try (Connection connection = db.open()) {
       LookupValue<Map<String, Double>> settings = loadSettings(connection);
       LookupValue<String> primaryStatusId = loadPrimaryStatusId(connection, classId);
       LookupValue<Double> requiredCritical = loadRequiredCriticalRating(connection, characterLevel);
-      boolean fallback =
-          settings.fallback() || primaryStatusId.fallback() || requiredCritical.fallback();
-      return combineCombatFactors(
-          settings.value(), safeStats, primaryStatusId.value(), requiredCritical.value(), fallback);
+      List<String> reasons = collectFallbackReasons(settings, primaryStatusId, requiredCritical);
+      Breakdown breakdown =
+          combineCombatFactors(
+              settings.value(),
+              safeStats,
+              primaryStatusId.value(),
+              requiredCritical.value(),
+              !reasons.isEmpty());
+      return new Evaluation(breakdown, reasons);
     } catch (Exception failure) {
       throw new IllegalStateException("Calculate native combat power failed", failure);
+    }
+  }
+
+  private static List<String> collectFallbackReasons(
+      LookupValue<?> settings, LookupValue<?> primaryStatusId, LookupValue<?> requiredCritical) {
+    List<String> reasons = new ArrayList<>(3);
+    if (settings.fallback() && settings.reason() != null) {
+      reasons.add(settings.reason());
+    }
+    if (primaryStatusId.fallback() && primaryStatusId.reason() != null) {
+      reasons.add(primaryStatusId.reason());
+    }
+    if (requiredCritical.fallback() && requiredCritical.reason() != null) {
+      reasons.add(requiredCritical.reason());
+    }
+    return List.copyOf(reasons);
+  }
+
+  private static void warnFallbackOnce(
+      String classId, int characterLevel, List<String> reasons, float fallbackPower) {
+    for (String reason : reasons) {
+      if (WARNED_FALLBACKS.size() < MAX_WARNED_DIMENSIONS && WARNED_FALLBACKS.add(reason)) {
+        LOG.warn(
+            "StageCombatPowerCalculator fallback triggered: reason={}, classId={}, level={}, fallbackPower={}",
+            reason,
+            classId,
+            characterLevel,
+            fallbackPower);
+      }
     }
   }
 
@@ -88,7 +182,7 @@ public final class StageCombatPowerCalculator {
       throws SQLException {
     Map<String, Double> settings = new HashMap<>(NATIVE_DEFAULTS);
     if (!hasRelation(connection, "stage_combat_power_setting")) {
-      return new LookupValue<>(settings, true);
+      return LookupValue.fallback(settings, "missing_table:stage_combat_power_setting");
     }
     Set<String> matchedRequiredKeys = new HashSet<>();
     try (Statement statement = connection.createStatement();
@@ -106,13 +200,22 @@ public final class StageCombatPowerCalculator {
         }
       }
     }
-    return new LookupValue<>(settings, matchedRequiredKeys.size() < NATIVE_DEFAULTS.size());
+    if (matchedRequiredKeys.size() < NATIVE_DEFAULTS.size()) {
+      Set<String> missingKeys = new TreeSet<>(NATIVE_DEFAULTS.keySet());
+      missingKeys.removeAll(matchedRequiredKeys);
+      return LookupValue.fallback(
+          settings, "missing_setting_keys:" + String.join(",", missingKeys));
+    }
+    return LookupValue.exact(settings);
   }
 
   private static LookupValue<String> loadPrimaryStatusId(Connection connection, String classId)
       throws SQLException {
-    if (classId == null || classId.isBlank() || !hasRelation(connection, "ClassInfo")) {
-      return new LookupValue<>("", true);
+    if (classId == null || classId.isBlank()) {
+      return LookupValue.fallback("", "blank_class_id");
+    }
+    if (!hasRelation(connection, "ClassInfo")) {
+      return LookupValue.fallback("", "missing_table:ClassInfo");
     }
     try (PreparedStatement findClassInfo =
         connection.prepareStatement(
@@ -120,10 +223,10 @@ public final class StageCombatPowerCalculator {
       findClassInfo.setString(1, classId);
       try (ResultSet currentRows = findClassInfo.executeQuery()) {
         if (!currentRows.next()) {
-          return new LookupValue<>("", true);
+          return LookupValue.fallback("", "missing_class_info:" + classId);
         }
         String baseStatusId = currentRows.getString(1);
-        return new LookupValue<>(baseStatusId == null ? "" : baseStatusId, false);
+        return LookupValue.exact(baseStatusId == null ? "" : baseStatusId);
       }
     }
   }
@@ -131,7 +234,9 @@ public final class StageCombatPowerCalculator {
   private static LookupValue<Double> loadRequiredCriticalRating(
       Connection connection, int characterLevel) throws SQLException {
     if (!hasRelation(connection, "stage_combat_power_critical_requirement")) {
-      return new LookupValue<>(fallbackRequiredCriticalRating(characterLevel), true);
+      return LookupValue.fallback(
+          fallbackRequiredCriticalRating(characterLevel),
+          "missing_table:stage_combat_power_critical_requirement");
     }
     try (PreparedStatement exact =
         connection.prepareStatement(
@@ -141,7 +246,7 @@ public final class StageCombatPowerCalculator {
         if (rows.next()) {
           double value = rows.getDouble(1);
           if (!rows.wasNull() && Double.isFinite(value) && value > 0.0) {
-            return new LookupValue<>(value, false);
+            return LookupValue.exact(value);
           }
         }
       }
@@ -155,12 +260,15 @@ public final class StageCombatPowerCalculator {
         if (rows.next()) {
           double value = rows.getDouble(1);
           if (!rows.wasNull() && Double.isFinite(value) && value > 0.0) {
-            return new LookupValue<>(value, true);
+            return LookupValue.fallback(
+                value, "nearest_critical_requirement:level=" + characterLevel);
           }
         }
       }
     }
-    return new LookupValue<>(fallbackRequiredCriticalRating(characterLevel), true);
+    return LookupValue.fallback(
+        fallbackRequiredCriticalRating(characterLevel),
+        "missing_critical_requirement:level=" + characterLevel);
   }
 
   private static double fallbackRequiredCriticalRating(int characterLevel) {

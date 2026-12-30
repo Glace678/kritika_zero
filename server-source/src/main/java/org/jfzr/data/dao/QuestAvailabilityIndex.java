@@ -6,7 +6,6 @@ package org.jfzr.data.dao;
 
 import java.sql.Connection;
 import java.sql.PreparedStatement;
-import java.time.DayOfWeek;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.BitSet;
@@ -18,6 +17,7 @@ import java.util.Map;
 import java.util.Set;
 import org.jfzr.data.Database;
 import org.jfzr.feature.DailyGrants;
+import org.jfzr.world.quest.QuestNpcScope;
 
 final class QuestAvailabilityIndex {
   /**
@@ -226,9 +226,9 @@ final class QuestAvailabilityIndex {
       try (var rows = query.executeQuery(sql)) {
         while (rows.next()) {
           String id = rows.getString(1);
-          var acceptance = QuestRulesDao.parseAcceptance(rows.getString(3));
+          var root = QuestRulesDao.parse(rows.getString(3));
           listed.set(rules.size(), rows.getBoolean(4));
-          rules.add(AcceptRule.from(id, rows.getString(2), acceptance));
+          rules.add(AcceptRule.from(id, rows.getString(2), root));
         }
       }
       return new AvailabilityIndex(rules, listed);
@@ -239,9 +239,17 @@ final class QuestAvailabilityIndex {
       double max, List<String> all, List<String> any, List<String> exclusiveActive,
       boolean inacceptableWhenCompleted, Map<String, String> items, Map<String, String> licenses,
       boolean supported) {
-    static AcceptRule from(String id, String category, QuestRulesDao.Value accept) {
+    static AcceptRule from(String id, String category, QuestRulesDao.Value root) {
+      var accept = root.child("AcceptCondition");
+      var complete = root.child("CompleteCondition");
       var bounds = QuestRuntimeDao.questLevelBounds(accept.value("Level"));
       boolean validLevel = bounds == null || bounds.length == 2;
+      boolean supported = validLevel
+          && accept.children().stream().noneMatch(field
+              -> !QuestRuntimeDao.KNOWN_ACCEPT_FIELDS.contains(field.name())
+                  && QuestRuntimeDao.meaningful(field))
+          && !QuestNpcScope.hasUnsupportedType(complete)
+          && !QuestCollectionProgress.hasUnsupportedHitCondition(complete);
       return new AcceptRule(id, category, QuestRulesDao.repeatCount(accept),
           Set.copyOf(accept.child("Classes").strings()),
           bounds == null || !validLevel ? Double.NEGATIVE_INFINITY : bounds[0],
@@ -251,10 +259,7 @@ final class QuestAvailabilityIndex {
           QuestEligibilityRules.truth(accept.value("InacceptableWhenCompleted")),
           java.util.Collections.unmodifiableMap(accept.child("Items").pairs()),
           java.util.Collections.unmodifiableMap(accept.child("Licenses").pairs()),
-          validLevel
-              && accept.children().stream().noneMatch(field
-                  -> !QuestRuntimeDao.KNOWN_ACCEPT_FIELDS.contains(field.name())
-                      && QuestRuntimeDao.meaningful(field)));
+          supported);
     }
 
     boolean acceptsRole(QuestRuntimeDao.Role role) {
@@ -270,7 +275,7 @@ final class QuestAvailabilityIndex {
   static final class AvailabilityState {
     private final Connection connection;
     private final long owner;
-    private final LocalDate day = DailyGrants.businessDay();
+    private final LocalDate day;
     private final Set<String> history = new HashSet<>();
     private final Set<String> existing = new HashSet<>();
     private final Set<String> active = new HashSet<>();
@@ -280,8 +285,13 @@ final class QuestAvailabilityIndex {
     private final Set<LicenseKey> licenses = new HashSet<>();
 
     private AvailabilityState(Connection inputConnection, long owner) throws Exception {
+      this(inputConnection, owner, DailyGrants.businessDay());
+    }
+
+    AvailabilityState(Connection inputConnection, long owner, LocalDate day) throws Exception {
       this.connection = inputConnection;
       this.owner = owner;
+      this.day = day;
       this.loadQuests();
       this.loadRewards();
       this.loadLicenses();
@@ -337,7 +347,7 @@ final class QuestAvailabilityIndex {
       }
     }
 
-    private boolean eligible(AcceptRule rule) throws Exception {
+    boolean eligible(AcceptRule rule) throws Exception {
       if (!rule.supported() || !cycleEligible(rule)) {
         return false;
       }
@@ -380,7 +390,7 @@ final class QuestAvailabilityIndex {
       long repeatCompleted = this.cycleCount.getOrDefault(rule.id(), 0L);
       String cycle = switch (rule.category()) {
         case "DAILY", "LIMIT_DAILY" -> this.day.toString();
-        case "WEEKLY" -> this.day.with(DayOfWeek.MONDAY).toString();
+        case "WEEKLY" -> QuestEligibilityRules.weeklyCycle(this.day);
         case "REPEAT" -> Long.toString(repeatCompleted);
         default -> "once";
       };
@@ -392,7 +402,17 @@ final class QuestAvailabilityIndex {
           && repeatCompleted >= rule.repeatCount()) {
         return false;
       }
-      return !this.cycles.getOrDefault(rule.id(), Set.of()).contains(cycle);
+      Set<String> completedCycles = this.cycles.getOrDefault(rule.id(), Set.of());
+      if (completedCycles.contains(cycle)) {
+        return false;
+      }
+      if ("WEEKLY".equals(rule.category())) {
+        String legacyCycle = QuestEligibilityRules.legacyWeeklyCycle(this.day);
+        if (legacyCycle != null && completedCycles.contains(legacyCycle)) {
+          return false;
+        }
+      }
+      return true;
     }
   }
 

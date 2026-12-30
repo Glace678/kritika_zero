@@ -138,7 +138,13 @@ public final class RevisedSimplex {
             }
             values[row] = Math.max(0.0, values[row]);
         }
-        return new BasisState(factor, values, new DenseLu(transpose).solve(basicCosts));
+        double[] dual = new DenseLu(transpose).solve(basicCosts);
+        for (double dualValue : dual) {
+            if (!Double.isFinite(dualValue)) {
+                throw new ArithmeticException("Basis lost numerical dual feasibility");
+            }
+        }
+        return new BasisState(factor, values, dual);
     }
 
     private static boolean[] membership(StandardForm form, int columns) {
@@ -152,7 +158,14 @@ public final class RevisedSimplex {
     private static int entering(StandardForm form, double[] cost, double[] dual, int enteringLimit) {
         boolean[] basic = membership(form, cost.length);
         for (int column = 0; column < enteringLimit; column++) {
-            if (!basic[column] && cost[column] - dot(dual, column(form.matrix(), column)) > TOLERANCE) {
+            if (basic[column]) {
+                continue;
+            }
+            double reducedCost = cost[column] - dot(dual, column(form.matrix(), column));
+            if (!Double.isFinite(reducedCost)) {
+                throw new ArithmeticException("Non-finite reduced cost");
+            }
+            if (reducedCost > TOLERANCE) {
                 return column;
             }
         }
@@ -163,10 +176,16 @@ public final class RevisedSimplex {
         int selected = -1;
         double smallestRatio = Double.POSITIVE_INFINITY;
         for (int row = 0; row < basis.length; row++) {
+            if (!Double.isFinite(direction[row])) {
+                throw new ArithmeticException("Non-finite pivot direction");
+            }
             if (direction[row] <= TOLERANCE) {
                 continue;
             }
             double ratio = values[row] / direction[row];
+            if (!Double.isFinite(ratio)) {
+                throw new ArithmeticException("Non-finite ratio test");
+            }
             boolean tied = Math.abs(ratio - smallestRatio) <= TOLERANCE;
             if (selected < 0 || ratio < smallestRatio - TOLERANCE || (tied && basis[row] < basis[selected])) {
                 smallestRatio = ratio;
@@ -198,6 +217,9 @@ public final class RevisedSimplex {
         for (int row = 0; row < form.basis().length; row++) {
             if (form.basis()[row] >= form.ordinaryColumns()) {
                 mass += state.values()[row];
+                if (!Double.isFinite(mass)) {
+                    throw new ArithmeticException("Non-finite artificial mass");
+                }
             }
         }
         return mass;
@@ -223,11 +245,15 @@ public final class RevisedSimplex {
 
     private static int redundantRowReplacement(StandardForm form, BasisState state, boolean[] basic, int row) {
         for (int column = 0; column < form.ordinaryColumns(); column++) {
-            if (!basic[column]) {
-                double[] direction = state.factor().solve(column(form.matrix(), column));
-                if (Math.abs(direction[row]) > TOLERANCE) {
-                    return column;
-                }
+            if (basic[column]) {
+                continue;
+            }
+            double[] direction = state.factor().solve(column(form.matrix(), column));
+            if (!Double.isFinite(direction[row])) {
+                throw new ArithmeticException("Non-finite redundant row replacement direction");
+            }
+            if (Math.abs(direction[row]) > TOLERANCE) {
+                return column;
             }
         }
         return -1;
@@ -261,8 +287,28 @@ public final class RevisedSimplex {
         }
         double value = dot(primal, objective);
         double gap = Math.abs(dot(dual, rhs) - value);
+        requireFiniteCertificate(primal, dual, value, primalResidual, dualResidual, complementarity, gap);
         return new Solution(Status.OPTIMAL, primal, dual, value, primalResidual, dualResidual,
             complementarity, gap, phaseOnePivots, result.pivots());
+    }
+
+    private static void requireFiniteCertificate(double[] primal, double[] dual, double value,
+                                                 double primalResidual, double dualResidual,
+                                                 double complementarity, double dualityGap) {
+        if (!Double.isFinite(value) || !Double.isFinite(primalResidual) || !Double.isFinite(dualResidual)
+            || !Double.isFinite(complementarity) || !Double.isFinite(dualityGap)) {
+            throw new ArithmeticException("Non-finite KKT certificate");
+        }
+        for (double coordinate : primal) {
+            if (!Double.isFinite(coordinate)) {
+                throw new ArithmeticException("Non-finite KKT certificate");
+            }
+        }
+        for (double coordinate : dual) {
+            if (!Double.isFinite(coordinate)) {
+                throw new ArithmeticException("Non-finite KKT certificate");
+            }
+        }
     }
 
     private static Solution terminal(Status status, int phaseOnePivots, int phaseTwoPivots) {

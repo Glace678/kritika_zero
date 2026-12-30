@@ -8,6 +8,7 @@ package org.jfzr.game;
 import java.util.Map;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
+import org.jfzr.protocol.QuestAuxiliarySync;
 import org.jfzr.session.Session;
 
 public final class SessionSelectionSync {
@@ -74,5 +75,6 @@ public final class SessionSelectionSync {
     clientSession.actorStatusPublishedRevision(null);
     clientSession.actorStatusValues(Map.of());
     clientSession.equipmentListRevisions().clear();
+    QuestAuxiliarySync.clear(clientSession);
   }
 }

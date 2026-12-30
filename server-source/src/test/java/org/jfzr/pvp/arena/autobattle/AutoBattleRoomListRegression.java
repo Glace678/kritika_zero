@@ -47,7 +47,8 @@ public final class AutoBattleRoomListRegression {
       testSoftDeletedGuestZeroDelete(work.resolve("soft-delete.db"));
       testPageSizeLimit(work.resolve("page-limit.db"));
       testBatchPaginationAndFrameBreak(work.resolve("pagination.db"));
-      System.out.println("AutoBattleRoomListRegression passed=true cases=5");
+      testLegacySchemaWithoutPhaseColumnsZeroDdl(work.resolve("legacy-schema.db"));
+      System.out.println("AutoBattleRoomListRegression passed=true cases=6");
     } finally {
       try (var paths = Files.walk(work)) {
         for (Path path : paths.sorted(Comparator.reverseOrder()).toList()) {
@@ -194,6 +195,36 @@ public final class AutoBattleRoomListRegression {
       check(isRejected(list(dao, session, 4, 50, true)), "page=4 out of bounds must be rejected");
 
       verifyFrameLimitBreak(db);
+    }
+  }
+
+  private static void testLegacySchemaWithoutPhaseColumnsZeroDdl(Path dbPath) throws Exception {
+    try (Database db = new Database(dbPath.toString())) {
+      initIdentityTables(db);
+      seedCharacter(db, 101, 1001, "acc101", "LegacyHost", 45);
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute("CREATE TABLE p14_auto_room("
+            + "id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, stage_id TEXT NOT NULL,"
+            + " owner_id INTEGER NOT NULL UNIQUE, cost INTEGER NOT NULL CHECK(cost=0))");
+        st.execute("CREATE TABLE p14_auto_seat("
+            + "character_id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL,"
+            + " room_id INTEGER NOT NULL REFERENCES p14_auto_room(id) ON DELETE CASCADE,"
+            + " seat INTEGER NOT NULL CHECK(seat IN(0,1)), state TEXT NOT NULL,"
+            + " UNIQUE(room_id,seat), UNIQUE(room_id,account_id))");
+        st.execute("INSERT INTO p14_auto_room(id,title,stage_id,owner_id,cost) VALUES(1,'LegacyRoom','RgCd01_St01',101,0)");
+        st.execute("INSERT INTO p14_auto_seat(character_id,account_id,room_id,seat,state) VALUES(101,1001,1,0,'WAITING')");
+      }
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      Session session = sessionFor(101, "acc101");
+      Map<String, Object> reply = list(dao, session, 1, 20, true);
+      check(!isRejected(reply), "legacy schema read should succeed");
+      List<DecodedRoom> rooms = decodeRooms(reply);
+      check(rooms.size() == 1 && "LegacyRoom".equals(rooms.getFirst().title()),
+          "legacy schema room decode mismatch");
+      try (Connection conn = db.open()) {
+        check(!RoomSql.hasRoomColumn(conn, "phase"), "read path must not ALTER legacy table to add phase");
+        check(!RoomSql.hasRoomColumn(conn, "round_no"), "read path must not ALTER legacy table to add round_no");
+      }
     }
   }
 

@@ -1,0 +1,470 @@
+// 【模块职责】端到端回归测试：角色改名(0x9479->0x36FF)扣卡、社交表同步与回滚，以及装备刻名(0xF0A6->0x12A8)持久化与外观复读。
+// 【上游入口与下游输出】在隔离临时 SQLite 库中通过 P12WaveRouter 派发真实二进制包并校验数据库持久化、重登复读与 CharacterAppearanceService 外观快照。
+// 【线程模型与不变量】每次运行使用独占临时目录与 Database，所有失败/非法路径必须原子回滚且零脏写。
+// 【安全修改指南（供人类与轻量 AI 阅读）】调整改名校验、扣卡顺序或刻名协议偏移后必须运行本回归测试与 P12AllWavesRegression。
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import org.jfzr.data.Database;
+import org.jfzr.data.dao.CharacterDao;
+import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.feature.CharacterAppearanceService;
+import org.jfzr.feature.P12FriendMentorService;
+import org.jfzr.feature.P12InventoryTransformService;
+import org.jfzr.feature.P12TownConvenienceService;
+import org.jfzr.feature.P12WaveRouter;
+import org.jfzr.protocol.P12BinaryWireCodec;
+import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketWriter;
+import org.jfzr.protocol.RoleListBuilder;
+import org.jfzr.session.Session;
+import org.jfzr.session.Stage;
+
+public final class TownRenameAndEquipGivenNameRegression {
+  private static int assertions;
+
+  private TownRenameAndEquipGivenNameRegression() {}
+
+  public static void main(String[] args) throws Exception {
+    Path tmpDir = Files.createTempDirectory("jfzr-town-rename-given-");
+    try {
+      Path dbPath = tmpDir.resolve("town.db");
+      try (Database db = new Database(dbPath.toString())) {
+        seedSchemaAndFixtures(db);
+        testBindAndUnbindRenameWithRelogin(db);
+        testRenameRejectionsAndAtomicRollback(db);
+        testEquipGivenNamePersistenceAndAppearance(db);
+        testEquipGivenNameRejectionsAndRollback(db);
+        P12WaveRouter.shutdownBatchEngine(db);
+      }
+      System.out.println(
+          "{\"townRenameAndEquipGivenNameAssertions\":" + assertions + ",\"status\":\"PASS\"}");
+    } finally {
+      deleteTree(tmpDir);
+    }
+  }
+
+  private static void testBindAndUnbindRenameWithRelogin(Database db) throws Exception {
+    // Character 1 ("OldHeroA") holds 1 Bind ticket + 2 Unbind tickets.
+    // Bind ticket must be consumed first and deleted when stack_count reaches 0.
+    Session sessionA = newSession("accA", 1);
+    Map<String, Object> res1 =
+        dispatchDecode(db, sessionA, P12InventoryTransformService.OP_REQUEST_RENAME,
+            renamePacketBody("NewHero01"));
+    check(((Number) res1.get("Result")).intValue() == 0, "bind rename Result == 0");
+    check("NewHero01".equals(res1.get("AlterationName")), "bind rename AlterationName == NewHero01");
+
+    // Verify bind ticket deleted, unbind ticket still 2, and all name tables updated.
+    check(ticketCount(db, 1, P12TownConvenienceService.RENAME_TICKET_BIND) == 0,
+        "bind ticket consumed and deleted");
+    check(ticketCount(db, 1, P12TownConvenienceService.RENAME_TICKET_UNBIND) == 2,
+        "unbind ticket untouched when bind ticket existed");
+    check("NewHero01".equals(queryString(db, "SELECT name FROM game_character WHERE id=1")),
+        "game_character.name updated to NewHero01");
+    check("NewHero01".equals(queryString(db,
+        "SELECT target_name FROM p12_friend_relation WHERE character_id=2")),
+        "p12_friend_relation.target_name synced to NewHero01");
+    check("NewHero01".equals(queryString(db,
+        "SELECT actor_name FROM p12_mentor_registration WHERE character_id=1")),
+        "p12_mentor_registration.actor_name synced to NewHero01");
+    check("NewHero01".equals(queryString(db,
+        "SELECT player_name FROM rank_dps_record WHERE character_id=1")),
+        "rank_dps_record.player_name synced to NewHero01");
+    check("NewHero01".equals(queryString(db,
+        "SELECT actor_name FROM p12_activity_rank WHERE character_id=1")),
+        "p12_activity_rank.actor_name synced to NewHero01");
+
+    // Re-login with fresh Session + fresh DAO and verify consistency.
+    CharacterDao freshCharDao = new CharacterDao(db);
+    CharacterDao.Character reloaded = freshCharDao.findById(1);
+    check(reloaded != null && "NewHero01".equals(reloaded.name()),
+        "fresh CharacterDao re-reads NewHero01");
+    P12WaveStateDao freshWaveDao = new P12WaveStateDao(db);
+    String friendAfterRelogin =
+        freshWaveDao.runRead(
+            conn -> {
+              try (PreparedStatement ps =
+                  conn.prepareStatement(
+                      "SELECT target_name FROM p12_friend_relation WHERE character_id=2")) {
+                try (ResultSet rs = ps.executeQuery()) {
+                  return rs.next() ? rs.getString(1) : "";
+                }
+              }
+            });
+    check("NewHero01".equals(friendAfterRelogin), "fresh DAO re-reads friend target_name NewHero01");
+
+    // Second rename using stacked unbind ticket (2 -> 1), Chinese + digits.
+    Session reloginSessionA = newSession("accA", 1);
+    Map<String, Object> res2 =
+        dispatchDecode(db, reloginSessionA, P12InventoryTransformService.OP_REQUEST_RENAME,
+            renamePacketBody("剑魔02"));
+    check(((Number) res2.get("Result")).intValue() == 0, "unbind stacked rename Result == 0");
+    check("剑魔02".equals(res2.get("AlterationName")), "unbind rename AlterationName == 剑魔02");
+    check(ticketCount(db, 1, P12TownConvenienceService.RENAME_TICKET_UNBIND) == 1,
+        "unbind ticket decremented from 2 to 1");
+    check("剑魔02".equals(queryString(db, "SELECT name FROM game_character WHERE id=1")),
+        "game_character.name updated to 剑魔02");
+    check("剑魔02".equals(queryString(db,
+        "SELECT target_name FROM p12_friend_relation WHERE character_id=2")),
+        "p12_friend_relation.target_name synced to 剑魔02");
+  }
+
+  private static void testRenameRejectionsAndAtomicRollback(Database db) throws Exception {
+    // 1. Character 2 ("HeroB") has NO rename ticket -> BladeKing must echo AlterationName with Result != 0
+    Session sessionB = newSession("accB", 2);
+    Map<String, Object> noTicketRes =
+        dispatchDecode(db, sessionB, P12InventoryTransformService.OP_REQUEST_RENAME,
+            renamePacketBody("BladeKing"));
+    check(((Number) noTicketRes.get("Result")).intValue() != 0, "no ticket rejected (Result != 0)");
+    check("BladeKing".equals(noTicketRes.get("AlterationName")),
+        "no ticket still echoes AlterationName == BladeKing");
+    check("HeroB".equals(queryString(db, "SELECT name FROM game_character WHERE id=2")),
+        "HeroB name unchanged after no-ticket rejection");
+
+    // 2. Empty packet -> Result != 0, AlterationName == ""
+    Map<String, Object> emptyRes =
+        dispatchDecode(db, newSession("accA", 1), P12InventoryTransformService.OP_REQUEST_RENAME,
+            new byte[0]);
+    check(((Number) emptyRes.get("Result")).intValue() != 0, "empty rename packet rejected");
+    check("".equals(emptyRes.get("AlterationName")), "empty rename packet returns empty name");
+    check(ticketCount(db, 1, P12TownConvenienceService.RENAME_TICKET_UNBIND) == 1,
+        "empty rename packet does not consume ticket");
+
+    // 3. Duplicate active name ("HeroB") -> rejected, ticket untouched
+    Map<String, Object> dupRes =
+        dispatchDecode(db, newSession("accA", 1), P12InventoryTransformService.OP_REQUEST_RENAME,
+            renamePacketBody("HeroB"));
+    check(((Number) dupRes.get("Result")).intValue() != 0, "duplicate name rejected");
+    check("HeroB".equals(dupRes.get("AlterationName")), "duplicate name echoes requested name");
+    check(ticketCount(db, 1, P12TownConvenienceService.RENAME_TICKET_UNBIND) == 1,
+        "duplicate name does not consume ticket");
+    check("剑魔02".equals(queryString(db, "SELECT name FROM game_character WHERE id=1")),
+        "character 1 name unchanged after duplicate rejection");
+
+    // 4. Invalid chars / spaces / punctuation / too short -> rejected, ticket untouched
+    for (String bad : List.of("Bad Name!", "A", "Bad_Name", "AdminHero", "TooLongCharacterName123")) {
+      Map<String, Object> badRes =
+          dispatchDecode(db, newSession("accA", 1), P12InventoryTransformService.OP_REQUEST_RENAME,
+              renamePacketBody(bad));
+      check(((Number) badRes.get("Result")).intValue() != 0, "invalid name rejected: " + bad);
+      check(bad.equals(badRes.get("AlterationName")), "invalid name echoes requested: " + bad);
+    }
+    check(ticketCount(db, 1, P12TownConvenienceService.RENAME_TICKET_UNBIND) == 1,
+        "invalid names do not consume ticket");
+
+    // 5. NPC name collision -> rejected, ticket untouched
+    Map<String, Object> npcRes =
+        dispatchDecode(db, newSession("accA", 1), P12InventoryTransformService.OP_REQUEST_RENAME,
+            renamePacketBody("风狐导师"));
+    check(((Number) npcRes.get("Result")).intValue() != 0, "NPC name collision rejected");
+    check(ticketCount(db, 1, P12TownConvenienceService.RENAME_TICKET_UNBIND) == 1,
+        "NPC collision does not consume ticket");
+
+    // 6. Pending trade session -> rejected, ticket & names untouched
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute(
+          "INSERT INTO trade_sessions(trade_id,initiator_id,partner_id,target_name,status,"
+              + "first_confirmer_id,version,created_at,updated_at,offer_updated_ms) "
+              + "VALUES('tr-pending-1', 1, 2, 'HeroB', 'PENDING', 0, 1, 1000, 1000, 1000)");
+    }
+    Map<String, Object> tradeRes =
+        dispatchDecode(db, newSession("accA", 1), P12InventoryTransformService.OP_REQUEST_RENAME,
+            renamePacketBody("BlockedByTrade"));
+    check(((Number) tradeRes.get("Result")).intValue() != 0, "pending trade blocks rename");
+    check(ticketCount(db, 1, P12TownConvenienceService.RENAME_TICKET_UNBIND) == 1,
+        "pending trade does not consume ticket");
+    check("剑魔02".equals(queryString(db, "SELECT name FROM game_character WHERE id=1")),
+        "character 1 name unchanged during pending trade");
+    check("剑魔02".equals(queryString(db,
+        "SELECT target_name FROM p12_friend_relation WHERE character_id=2")),
+        "friend target_name unchanged during pending trade");
+  }
+
+  private static void testEquipGivenNamePersistenceAndAppearance(Database db) throws Exception {
+    // Character 1 owns bag item serial 7701 (equipped=0) and worn avatar item serial 7702 (equipped=1, in p3_worn).
+    Session sessionA = newSession("accA", 1);
+
+    // 1. Engrave bag item serial 7701
+    Map<String, Object> bagRes =
+        dispatchDecode(db, sessionA, P12InventoryTransformService.OP_CHANGE_EQUIP_NAME,
+            equipGivenNameBody(7701, "破晓之刃"));
+    check(((Number) bagRes.get("Result")).intValue() == 0, "bag equip given name Result == 0");
+    check(((Number) bagRes.get("Serial")).intValue() == 7701, "bag equip Serial == 7701 (not characterId)");
+    check("破晓之刃".equals(bagRes.get("GivenName")), "bag equip GivenName == 破晓之刃");
+
+    // 2. Engrave worn avatar item serial 7702
+    Map<String, Object> wornRes =
+        dispatchDecode(db, sessionA, P12InventoryTransformService.OP_CHANGE_EQUIP_NAME,
+            equipGivenNameBody(7702, "星耀皇冠"));
+    check(((Number) wornRes.get("Result")).intValue() == 0, "worn equip given name Result == 0");
+    check(((Number) wornRes.get("Serial")).intValue() == 7702, "worn equip Serial == 7702");
+    check("星耀皇冠".equals(wornRes.get("GivenName")), "worn equip GivenName == 星耀皇冠");
+
+    // 3. Re-read from p12_equipment_given_name via fresh connection and verify CharacterAppearanceService.snapshot
+    try (Connection conn = db.open()) {
+      Map<Long, String> loaded = P12TownConvenienceService.loadEquipGivenNames(conn, 1L);
+      check("破晓之刃".equals(loaded.get(7701L)), "persisted bag given name reloaded");
+      check("星耀皇冠".equals(loaded.get(7702L)), "persisted worn given name reloaded");
+    }
+
+    CharacterAppearanceService appearance = new CharacterAppearanceService();
+    CharacterAppearanceService.AppearanceSnapshot snap = appearance.snapshot(db, 1L);
+    check(snap.displayedParts().size() == 1, "appearance snapshot contains 1 worn part");
+    CharacterAppearanceService.DisplayedPart part = snap.displayedParts().get(0);
+    check("星耀皇冠".equals(part.givenName()), "DisplayedPart.givenName == 星耀皇冠");
+    @SuppressWarnings("unchecked")
+    Map<String, Object> renderVal = (Map<String, Object>) part.toRenderInfoEntry().get("Value");
+    check("星耀皇冠".equals(renderVal.get("GivenName")),
+        "DisplayedPart.toRenderInfoEntry().Value.GivenName == 星耀皇冠");
+  }
+
+  private static void testEquipGivenNameRejectionsAndRollback(Database db) throws Exception {
+    Session sessionA = newSession("accA", 1);
+    int rowsBefore = queryInt(db, "SELECT COUNT(*) FROM p12_equipment_given_name");
+
+    // 1. Empty packet
+    Map<String, Object> emptyRes =
+        dispatchDecode(db, sessionA, P12InventoryTransformService.OP_CHANGE_EQUIP_NAME, new byte[0]);
+    check(((Number) emptyRes.get("Result")).intValue() != 0, "empty 0xF0A6 rejected");
+    check(((Number) emptyRes.get("Serial")).intValue() == 0, "empty 0xF0A6 Serial == 0");
+    check("".equals(emptyRes.get("GivenName")), "empty 0xF0A6 GivenName == empty");
+
+    // 2. Foreign character's item serial (8801 belongs to character 2)
+    Map<String, Object> foreignRes =
+        dispatchDecode(db, sessionA, P12InventoryTransformService.OP_CHANGE_EQUIP_NAME,
+            equipGivenNameBody(8801, "偷刻装备"));
+    check(((Number) foreignRes.get("Result")).intValue() != 0, "foreign equip serial rejected");
+
+    // 3. Non-existent serial
+    Map<String, Object> missingRes =
+        dispatchDecode(db, sessionA, P12InventoryTransformService.OP_CHANGE_EQUIP_NAME,
+            equipGivenNameBody(99999, "不存在装备"));
+    check(((Number) missingRes.get("Result")).intValue() != 0, "non-existent equip serial rejected");
+
+    // 4. Invalid given name characters (spaces/punctuation)
+    Map<String, Object> badNameRes =
+        dispatchDecode(db, sessionA, P12InventoryTransformService.OP_CHANGE_EQUIP_NAME,
+            equipGivenNameBody(7701, "Bad Name!"));
+    check(((Number) badNameRes.get("Result")).intValue() != 0, "invalid equip given name rejected");
+
+    // 5. Malformed truncated packet
+    Map<String, Object> malformedRes =
+        dispatchDecode(db, sessionA, P12InventoryTransformService.OP_CHANGE_EQUIP_NAME,
+            new byte[] {1, 2, 3, 4, 5});
+    check(((Number) malformedRes.get("Result")).intValue() != 0, "malformed 0xF0A6 rejected");
+
+    int rowsAfter = queryInt(db, "SELECT COUNT(*) FROM p12_equipment_given_name");
+    check(rowsAfter == rowsBefore, "rejected 0xF0A6 calls wrote zero dirty rows");
+    check("破晓之刃".equals(queryString(db,
+        "SELECT given_name FROM p12_equipment_given_name WHERE character_id=1 AND item_serial=7701")),
+        "existing given name intact after rejected calls");
+  }
+
+  private static void seedSchemaAndFixtures(Database db) throws Exception {
+    P12WaveStateDao dao = new P12WaveStateDao(db);
+    dao.runAtomic(
+        true,
+        conn -> {
+          P12FriendMentorService.ensureMentorSchema(conn);
+          try (Statement st = conn.createStatement()) {
+            st.execute(
+                "CREATE TABLE IF NOT EXISTS account ("
+                    + "id INTEGER PRIMARY KEY AUTOINCREMENT, login TEXT NOT NULL UNIQUE, "
+                    + "password_hash TEXT NOT NULL)");
+            st.execute(
+                "CREATE TABLE IF NOT EXISTS game_character ("
+                    + "id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL, "
+                    + "slot_index INTEGER NOT NULL, name TEXT NOT NULL, class_id INTEGER NOT NULL, "
+                    + "level INTEGER NOT NULL DEFAULT 1, exp INTEGER NOT NULL DEFAULT 0, "
+                    + "gold INTEGER NOT NULL DEFAULT 0, dia INTEGER NOT NULL DEFAULT 0, "
+                    + "part_head INTEGER DEFAULT 0, part_upper INTEGER DEFAULT 0, part_lower INTEGER DEFAULT 0, "
+                    + "part_hand INTEGER DEFAULT 0, part_foot INTEGER DEFAULT 0, part_face INTEGER DEFAULT 0, "
+                    + "part_eye INTEGER DEFAULT 0, color_head INTEGER DEFAULT 0, color_upper INTEGER DEFAULT 0, "
+                    + "color_lower INTEGER DEFAULT 0, color_hand INTEGER DEFAULT 0, color_foot INTEGER DEFAULT 0, "
+                    + "color_face INTEGER DEFAULT 0, color_eye INTEGER DEFAULT 0, "
+                    + "created_at TEXT DEFAULT CURRENT_TIMESTAMP, updated_at TEXT DEFAULT CURRENT_TIMESTAMP, "
+                    + "delete_at TEXT DEFAULT NULL)");
+            st.execute(
+                "CREATE TABLE IF NOT EXISTS character_inventory ("
+                    + "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL, "
+                    + "slot_key INTEGER NOT NULL, slot_index INTEGER NOT NULL, "
+                    + "item_serial INTEGER NOT NULL, item_serial_hi INTEGER DEFAULT 0, "
+                    + "item_id TEXT NOT NULL, item_row_id INTEGER DEFAULT 0, "
+                    + "grade TEXT DEFAULT 'LOW', durability REAL DEFAULT 100, "
+                    + "stack_count INTEGER DEFAULT 1, equipped INTEGER DEFAULT 0, "
+                    + "enhance_level INTEGER NOT NULL DEFAULT 0, tab INTEGER NOT NULL DEFAULT 0)");
+            st.execute(
+                "CREATE TABLE IF NOT EXISTS trade_sessions ("
+                    + "trade_id TEXT PRIMARY KEY, initiator_id INTEGER NOT NULL, "
+                    + "partner_id INTEGER NOT NULL, target_name TEXT NOT NULL, "
+                    + "status TEXT NOT NULL, first_confirmer_id INTEGER NOT NULL DEFAULT 0, "
+                    + "version INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL, "
+                    + "updated_at INTEGER NOT NULL, offer_updated_ms INTEGER NOT NULL DEFAULT 0)");
+            st.execute(
+                "CREATE TABLE IF NOT EXISTS FixedNpcInfo (row_id INTEGER PRIMARY KEY, Id TEXT, Name_cn TEXT)");
+            st.execute(
+                "CREATE TABLE IF NOT EXISTS rank_dps_record ("
+                    + "character_id INTEGER PRIMARY KEY, player_name TEXT NOT NULL)");
+            st.execute(
+                "CREATE TABLE IF NOT EXISTS p12_activity_rank ("
+                    + "activity_id INTEGER NOT NULL, character_id INTEGER NOT NULL, "
+                    + "actor_name TEXT NOT NULL, score INTEGER NOT NULL DEFAULT 0, "
+                    + "updated_at INTEGER NOT NULL, PRIMARY KEY(activity_id, character_id))");
+            st.execute(
+                "CREATE TABLE IF NOT EXISTS ItemInfo ("
+                    + "row_id INTEGER PRIMARY KEY, Id TEXT NOT NULL, "
+                    + "EquipInfo_PetInfoId TEXT DEFAULT '', "
+                    + "EquipInfo_EquipmentSetInfoId TEXT DEFAULT '', "
+                    + "EquipInfo_Status_key TEXT DEFAULT '', "
+                    + "EquipInfo_Status_value TEXT DEFAULT '')");
+            st.execute(
+                "CREATE TABLE IF NOT EXISTS p3_worn ("
+                    + "character_id INTEGER NOT NULL, tab INTEGER NOT NULL, slot INTEGER NOT NULL, "
+                    + "instance INTEGER NOT NULL, visible INTEGER NOT NULL DEFAULT 1, "
+                    + "PRIMARY KEY(character_id, tab, slot))");
+            st.execute(
+                "CREATE TABLE IF NOT EXISTS p3_dye ("
+                    + "instance INTEGER NOT NULL, channel INTEGER NOT NULL, color INTEGER NOT NULL, "
+                    + "PRIMARY KEY(instance, channel))");
+            st.execute(
+                "CREATE TABLE IF NOT EXISTS p4_avatar_visibility ("
+                    + "character_id INTEGER NOT NULL, tab INTEGER NOT NULL, slot INTEGER NOT NULL, "
+                    + "visible INTEGER NOT NULL, PRIMARY KEY(character_id, tab, slot))");
+            st.execute(
+                "CREATE TABLE IF NOT EXISTS p4_hidden_equipment ("
+                    + "character_id INTEGER NOT NULL, selector INTEGER NOT NULL, hidden INTEGER NOT NULL, "
+                    + "PRIMARY KEY(character_id, selector))");
+
+            st.execute("INSERT INTO account(id, login, password_hash) VALUES(1, 'accA', 'h1')");
+            st.execute("INSERT INTO account(id, login, password_hash) VALUES(2, 'accB', 'h2')");
+            st.execute(
+                "INSERT INTO game_character(id, account_id, slot_index, name, class_id, level, exp, gold, dia) "
+                    + "VALUES(1, 1, 0, 'OldHeroA', 1, 60, 0, 1000, 0)");
+            st.execute(
+                "INSERT INTO game_character(id, account_id, slot_index, name, class_id, level, exp, gold, dia) "
+                    + "VALUES(2, 2, 0, 'HeroB', 1, 60, 0, 1000, 0)");
+            st.execute("INSERT INTO FixedNpcInfo(row_id, Id, Name_cn) VALUES(1, 'NPC_FOX', '风狐导师')");
+
+            // Friend relation pointing from character 2 -> OldHeroA
+            st.execute(
+                "INSERT INTO p12_friend_relation(character_id, target_name, relation_type, memo, updated_at) "
+                    + "VALUES(2, 'OldHeroA', 'FRIEND', 'buddy', 1000)");
+            // Mentor registration for character 1
+            st.execute(
+                "INSERT INTO p12_mentor_registration(character_id, actor_name, time_type, title, message, active, updated_at) "
+                    + "VALUES(1, 'OldHeroA', 0, 'Mentor', 'hi', 1, 1000)");
+            st.execute("INSERT INTO rank_dps_record(character_id, player_name) VALUES(1, 'OldHeroA')");
+            st.execute(
+                "INSERT INTO p12_activity_rank(activity_id, character_id, actor_name, score, updated_at) "
+                    + "VALUES(10, 1, 'OldHeroA', 999, 1000)");
+
+            // Rename tickets for character 1: 1 Bind + 2 Unbind
+            st.execute(
+                "INSERT INTO character_inventory(id, character_id, slot_key, slot_index, item_serial, item_serial_hi, item_id, item_row_id, stack_count, equipped, tab) "
+                    + "VALUES(101, 1, 10, 0, 5001, 0, 'CN_Ticket_Rename_Character_01_Bind', 1, 1, 0, 0)");
+            st.execute(
+                "INSERT INTO character_inventory(id, character_id, slot_key, slot_index, item_serial, item_serial_hi, item_id, item_row_id, stack_count, equipped, tab) "
+                    + "VALUES(102, 1, 11, 1, 5002, 0, 'CN_Ticket_Rename_Character_01', 2, 2, 0, 0)");
+
+            // Equipment items: bag serial 7701 (char 1), worn avatar serial 7702 (char 1), foreign serial 8801 (char 2)
+            st.execute("INSERT INTO ItemInfo(row_id, Id) VALUES(201, 'Wpn_DawnBlade')");
+            st.execute("INSERT INTO ItemInfo(row_id, Id) VALUES(202, 'Av_StarCrown')");
+            st.execute(
+                "INSERT INTO character_inventory(id, character_id, slot_key, slot_index, item_serial, item_serial_hi, item_id, item_row_id, grade, durability, stack_count, equipped, tab) "
+                    + "VALUES(201, 1, 20, 2, 7701, 0, 'Wpn_DawnBlade', 201, 'LEGEND', 100.0, 1, 0, 0)");
+            st.execute(
+                "INSERT INTO character_inventory(id, character_id, slot_key, slot_index, item_serial, item_serial_hi, item_id, item_row_id, grade, durability, stack_count, equipped, tab) "
+                    + "VALUES(202, 1, 0, -1, 7702, 0, 'Av_StarCrown', 202, 'RARE', 100.0, 1, 1, 1)");
+            st.execute(
+                "INSERT INTO p3_worn(character_id, tab, slot, instance, visible) VALUES(1, 1, 1, 202, 1)");
+            st.execute(
+                "INSERT INTO character_inventory(id, character_id, slot_key, slot_index, item_serial, item_serial_hi, item_id, item_row_id, grade, durability, stack_count, equipped, tab) "
+                    + "VALUES(203, 2, 20, 0, 8801, 0, 'Wpn_DawnBlade', 201, 'LEGEND', 100.0, 1, 0, 0)");
+          }
+          return null;
+        });
+  }
+
+  private static Session newSession(String account, int characterId) {
+    Session s = new Session("reg-" + account + "-" + characterId, null, Stage.GAME);
+    s.account(account);
+    s.characterId(characterId);
+    s.playerSerial(1000 + characterId);
+    return s;
+  }
+
+  private static byte[] renamePacketBody(String targetName) {
+    return new PacketWriter()
+        .u32(0)
+        .u16(0)
+        .bytes(RoleListBuilder.wstr(targetName))
+        .u8(1)
+        .toByteArray();
+  }
+
+  private static byte[] equipGivenNameBody(int serial, String givenName) {
+    return new PacketWriter()
+        .u32(serial)
+        .bytes(RoleListBuilder.wstr(givenName))
+        .toByteArray();
+  }
+
+  private static Map<String, Object> dispatchDecode(
+      Database db, Session session, int opcode, byte[] body) {
+    List<Packet> sink = new ArrayList<>();
+    boolean handled = P12WaveRouter.dispatch(db, session, new Packet(opcode, body), sink::add);
+    check(handled && sink.size() == 1, "dispatch produced 1 S2C reply for op=0x" + Integer.toHexString(opcode));
+    return P12BinaryWireCodec.decodeReply(P12BinaryWireCodec.route(opcode), sink.get(0).body());
+  }
+
+  private static int ticketCount(Database db, int characterId, String itemId) throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement ps =
+            conn.prepareStatement(
+                "SELECT COALESCE(SUM(stack_count), 0) FROM character_inventory "
+                    + "WHERE character_id=? AND equipped=0 AND item_id=?")) {
+      ps.setInt(1, characterId);
+      ps.setString(2, itemId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
+    }
+  }
+
+  private static String queryString(Database db, String sql) throws Exception {
+    try (Connection conn = db.open(); Statement st = conn.createStatement(); ResultSet rs = st.executeQuery(sql)) {
+      return rs.next() ? rs.getString(1) : "";
+    }
+  }
+
+  private static int queryInt(Database db, String sql) throws Exception {
+    try (Connection conn = db.open(); Statement st = conn.createStatement(); ResultSet rs = st.executeQuery(sql)) {
+      return rs.next() ? rs.getInt(1) : 0;
+    }
+  }
+
+  private static void check(boolean condition, String message) {
+    if (!condition) {
+      throw new AssertionError("FAILED: " + message);
+    }
+    assertions++;
+  }
+
+  private static void deleteTree(Path root) throws Exception {
+    if (Files.notExists(root)) {
+      return;
+    }
+    try (var walk = Files.walk(root)) {
+      for (Path p : walk.sorted((a, b) -> b.compareTo(a)).toList()) {
+        Files.deleteIfExists(p);
+      }
+    }
+  }
+}

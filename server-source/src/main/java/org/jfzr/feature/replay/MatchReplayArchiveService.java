@@ -29,6 +29,7 @@ public final class MatchReplayArchiveService implements AutoCloseable {
   private final int span;
   private int frames;
   private boolean closed;
+  private boolean failed;
 
   public MatchReplayArchiveService(
       Path target, Path compressor, Source source, int rate, int actors) throws IOException {
@@ -82,28 +83,38 @@ public final class MatchReplayArchiveService implements AutoCloseable {
     }
     encoder.add(sample);
     frames++;
-    if (encoder.count() == span) {
+    if (encoder.count() >= span) {
       writeBlock();
     }
   }
 
   private void writeBlock() throws IOException {
-    byte[] raw = encoder.bytes();
-    byte[] compressed = zstd.compress(raw);
-    CRC32 crc = new CRC32();
-    crc.update(raw);
-    if (file.length() + compressed.length > 128L * 1024 * 1024) {
-      throw new IOException("replay size limit reached");
+    try {
+      int count = encoder.count();
+      if (count < 1 || count > 0xFFFF) {
+        throw new IOException("replay block frame count out of range");
+      }
+      byte[] raw = encoder.bytes();
+      byte[] compressed = zstd.compress(raw);
+      CRC32 crc = new CRC32();
+      crc.update(raw);
+      if (file.length() + compressed.length > 128L * 1024 * 1024) {
+        throw new IOException("replay size limit reached");
+      }
+      index.add(
+          new Block(
+              file.getFilePointer(),
+              compressed.length,
+              raw.length,
+              (int) crc.getValue(),
+              count));
+      file.write(compressed);
+      encoder.reset();
+    } catch (IOException | RuntimeException e) {
+      failed = true;
+      encoder.reset();
+      throw e;
     }
-    index.add(
-        new Block(
-            file.getFilePointer(),
-            compressed.length,
-            raw.length,
-            (int) crc.getValue(),
-            encoder.count()));
-    file.write(compressed);
-    encoder.reset();
   }
 
   public Path seal() throws IOException {
@@ -111,29 +122,37 @@ public final class MatchReplayArchiveService implements AutoCloseable {
     if (frames == 0) {
       throw new IllegalStateException("empty replay cannot be published");
     }
-    if (encoder.count() > 0) {
-      writeBlock();
-    }
-    long offset = file.getFilePointer();
-    file.writeInt(0x49445831);
-    for (var row : index) {
-      writeEntry(row);
-    }
-    file.seek(16);
-    file.writeInt(frames);
-    file.writeInt(index.size());
-    file.writeLong(offset);
-    file.getFD().sync();
-    file.close();
-    closed = true;
     try {
-      return Files.move(stage, destination);
-    } finally {
-      cleanup();
+      if (encoder.count() > 0) {
+        writeBlock();
+      }
+      long offset = file.getFilePointer();
+      file.writeInt(0x49445831);
+      for (var row : index) {
+        writeEntry(row);
+      }
+      file.seek(16);
+      file.writeInt(frames);
+      file.writeInt(index.size());
+      file.writeLong(offset);
+      file.getFD().sync();
+      file.close();
+      closed = true;
+      try {
+        return Files.move(stage, destination);
+      } finally {
+        cleanup();
+      }
+    } catch (IOException | RuntimeException e) {
+      failed = true;
+      throw e;
     }
   }
 
   private void writeEntry(Block row) throws IOException {
+    if (row.frames() < 1 || row.frames() > 0xFFFF) {
+      throw new IOException("replay block frame count out of range");
+    }
     file.writeLong(row.offset());
     file.writeInt(row.compressed());
     file.writeInt(row.raw());
@@ -145,6 +164,9 @@ public final class MatchReplayArchiveService implements AutoCloseable {
   private void requireOpen() {
     if (closed) {
       throw new IllegalStateException("replay is closed");
+    }
+    if (failed) {
+      throw new IllegalStateException("replay has failed");
     }
   }
 
