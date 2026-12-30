@@ -104,16 +104,25 @@ final class WaveCharacterState {
       if (!org.jfzr.economy.TradeModels.tableExists(connection, "account_login_profile")) {
         return false;
       }
+      boolean hasAccountTable = org.jfzr.economy.TradeModels.tableExists(connection, "account");
       String sql =
-          "INSERT INTO account_login_profile(account_id,is_anonymity) SELECT ?,? WHERE "
-              + "(NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='account') "
-              + "OR EXISTS(SELECT 1 FROM account WHERE id=?)) "
-              + "ON CONFLICT(account_id) DO UPDATE SET is_anonymity=excluded.is_anonymity";
+          hasAccountTable
+              ? "INSERT INTO account_login_profile(account_id,is_anonymity) SELECT ?,? WHERE "
+                  + "EXISTS(SELECT 1 FROM account WHERE id=?) "
+                  + "ON CONFLICT(account_id) DO UPDATE SET is_anonymity=excluded.is_anonymity"
+              : "INSERT INTO account_login_profile(account_id,is_anonymity) VALUES(?,?) "
+                  + "ON CONFLICT(account_id) DO UPDATE SET is_anonymity=excluded.is_anonymity";
+      int updated;
       try (PreparedStatement upsert = connection.prepareStatement(sql)) {
         upsert.setLong(1, accountId);
         upsert.setInt(2, anonymous ? 1 : 0);
-        upsert.setLong(3, accountId);
-        upsert.executeUpdate();
+        if (hasAccountTable) {
+          upsert.setLong(3, accountId);
+        }
+        updated = upsert.executeUpdate();
+      }
+      if (updated <= 0) {
+        return false;
       }
       write.commit();
       return true;
