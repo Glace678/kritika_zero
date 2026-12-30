@@ -715,3 +715,8 @@ CP324真实冷Locale失败根因在locale_text已有空Schema被当成已装。C
 
  原01–10、30、G01–G60/W01–W10四级证据不变，现有失败门诚实保留，无原版W10，无最终结项。
 CP333当前服务端与实际CP332正常JDK21全源码构建之间仅架构文档变化；2168 class，实际jarSHAd9a82ea51b6347800aa813bcac614476d85aca9e73f4c7755b79bca2bda9f638；源一致后定向编译，不将诊断替代整机。 四生产源SoloGuildProgress、InventoryActions、DisassembleSync、CashProductCodec明确规则落盘、选中背包删除/错误回执、分解原标签+产出帧顺序及商城字段分段。真实SQLite五类规则和等级INSERT/UPDATE与后写跨表重写旧静默成功→新完整事务回滚、删除故障后正常一次回读；同原静态公会表的warm11行UPDATE→0、逐项相等。非整机门。固定AST长函数3→0，其余0→0，四生产+两个普通回归均≤450物理行。实际JDK21 -Xlint:all -Werror生产编译exit0、未改变JAR成员逐字节等；128自造商城完整字节/偏移/无符号ID实际SHA相同，现有到期值/库存/装备事务旧新实际等；原W03 12/12各，隔离普通组件不冒称原版或全TCP。
+
+### CP335 原冻结完整阶段总验与固定整仓扫描
+
+ 原01–10、30、G01–G60/W01–W10四级证据不变，现有失败门诚实保留，无原版W10，无最终结项。
+CP335 正式原冻结CP334双仓、quick=false，已完成23步/22 exit0、总exit2，W10用户跳过。实际原JDK编译和业务fixture结果0/0，当前JAR SHAa86fbafa1bd371f232f78e5d0cf7c534f1b7d6c3e5b88f23ff7f31fa9a2fd81e；同一目录environment/verification与逐文件持久证据全部同SHA。 固定同P21扫描生产Java937，物理>450=0，服务端572（另历史缺件1），长函数81、深度164；保留其余未清零。 CP334真实5公会事务改写修复、暖11 UPDATE→0及其它普通展示变更已入本冻结实际测试；组件暖写不冒称热启<2.5s或降内存。CP333 NPC原整机候选CPU门不足未发布。W03隔离回执非原版全18 TCP。
