@@ -13,9 +13,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import org.jfzr.feature.WriteTxn;
+import org.jfzr.world.quest.QuestSummonRequirement;
 
 final class QuestStageObjectives {
   static final String CLEAR_ALL_SECTOR = "CLEAR_ALL_SECTOR";
+  static final String SUMMON = "SUMMON";
 
   static Set<String> recordSuccessfulEnhancement(Connection connection, long owner, long item,
       int oldLevel, int newLevel, List<String> grades) throws SQLException {
@@ -261,6 +263,17 @@ final class QuestStageObjectives {
         + " WHERE character_id=? AND quest_id=? AND kind='CHAINS'"
         + " AND target=? AND required_count=1 AND remaining_count=0";
     return QuestEligibilityRules.number(connection, sql, owner, quest, stage.value("key")) == 1L;
+  }
+
+  static boolean summonCounterCompleted(
+      Connection connection, long owner, String quest, QuestSummonRequirement target)
+      throws Exception {
+    String sql = "SELECT COUNT(*) FROM character_quest_counter"
+        + " WHERE character_id=? AND quest_id=? AND kind='SUMMON'"
+        + " AND target=? AND required_count=? AND remaining_count=0";
+    return QuestEligibilityRules.number(
+            connection, sql, owner, quest, target.approvedStage(), (long) target.count())
+        == 1L;
   }
 
   static boolean matchesChains(

@@ -757,7 +757,7 @@ public final class InventoryCreditRegression {
             "sold_count did not increment");
 
         // Global limit exhausted blocks another account (character 3, account 8, class 3, active VIP).
-        sql.execute("INSERT INTO account_vip VALUES(8,2,'','')");
+        sql.execute("INSERT INTO account_vip VALUES(8,1,'" + futureTs + "','')");
         require(capacity.purchase(3, 8, "sold-out").code().equals("UNAVAILABLE"),
             "global limit_product_count exceeded");
 
@@ -800,7 +800,10 @@ public final class InventoryCreditRegression {
         require(!store.buyDye(7, 2, 201).success(), "dye missing account_vip accepted");
 
         sql.execute("CREATE TABLE account_vip(account_id INTEGER PRIMARY KEY,vip_step INT,membership_expire TEXT,noble_ticket_expire TEXT)");
+        String futureTs = now.plusDays(1).format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss"));
         sql.execute("INSERT INTO account_vip VALUES(7,2,'',''),(8,2,'','')");
+        require(!store.buyDye(7, 2, 201).success(), "dye vip_step=2 without expiry accepted");
+        sql.execute("UPDATE account_vip SET vip_step=1,membership_expire='" + futureTs + "'");
         sql.execute("UPDATE direct_purchase_product SET usable_class=3 WHERE oid_product=201");
         require(!store.buyDye(7, 201).success(), "legacy 2-arg buyDye must fail-closed when usable_class!=0");
         require(!store.buyDye(7, 1, 201).success(), "wrong class dye accepted");

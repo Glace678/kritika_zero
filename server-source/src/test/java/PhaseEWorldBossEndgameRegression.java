@@ -5,12 +5,15 @@
  */
 
 import io.netty.channel.embedded.EmbeddedChannel;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.Statement;
 import java.time.Clock;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
@@ -19,16 +22,21 @@ import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.feature.P12EconomyService;
+import org.jfzr.feature.P12ProgressionMiscService;
 import org.jfzr.feature.P12StockSaveBridge;
+import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.feature.ContractAndLuckyService;
 import org.jfzr.feature.Phase9CollectionActivities;
 import org.jfzr.feature.Phase9Endgame;
 import org.jfzr.feature.Phase9ForceActivities;
+import org.jfzr.feature.SpecialAttackStateService;
 import org.jfzr.feature.zenith.EndlessRiftSessionService;
+import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.Phase8EconomyCodec;
+import org.jfzr.protocol.WaveSpawner;
 import org.jfzr.pvp.arena.autobattle.AutoBattleRooms;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
@@ -51,16 +59,20 @@ public final class PhaseEWorldBossEndgameRegression {
       org.jfzr.feature.CrestSlotWitness.collectionPanel(tmpDir.resolve("collection-panel"));
       String dbPath = tmpDir.resolve("e2_test.db").toString();
       try (Database db = new Database(dbPath, new SoloBalance(true, 0, 0, 0, 1, 150, 0))) {
-        seedBaseSchema(db);
-        testWorldBoss(db, resRoot);
-        testAutoBattle(db);
-        testEndlessRift(db);
-        testCollectionAndForce(db, resRoot);
-        testContractLuckyAndUi2(db);
-        verifyNumberBoardCharges(db);
-        org.jfzr.feature.ContractLifecycleRegression.run(db);
-        ordinaryReceipts(db);
-        org.jfzr.world.zenithboss.WorldBossBoardRegression.concurrentContribution(db);
+        try {
+          seedBaseSchema(db);
+          testWorldBoss(db, resRoot);
+          testAutoBattle(db);
+          testEndlessRift(db);
+          testCollectionAndForce(db, resRoot);
+          testContractLuckyAndUi2(db);
+          verifyNumberBoardCharges(db);
+          org.jfzr.feature.ContractLifecycleRegression.run(db);
+          ordinaryReceipts(db);
+          org.jfzr.world.zenithboss.WorldBossBoardRegression.concurrentContribution(db);
+        } finally {
+          P12WaveRouter.shutdownBatchEngine(db);
+        }
       }
       System.out.println("PASS PhaseEWorldBossEndgameRegression: worldboss=OK autobattle=OK rift=OK"
           + " collection=29 force=5 contract_lucky_ui2=OK");
@@ -233,6 +245,7 @@ public final class PhaseEWorldBossEndgameRegression {
     int idB = sB.characterId();
     AutoBattleRooms.apply(dao, idA, sA, new Packet(0xA3D6, new byte[] {1}), new HashMap<>());
     AutoBattleRooms.apply(dao, idB, sB, new Packet(0xA3D6, new byte[] {1}), new HashMap<>());
+    AutoBattleRooms.apply(dao, idA, sA, new Packet(0xEB5B, new byte[0]), new HashMap<>());
     AutoBattleRooms.apply(dao, idA, sA, new Packet(0x034B,
         new PacketWriter().bytes(wstr("Card_Growth_Ep03_DeadWalker")).u8(1).toByteArray()), new HashMap<>());
     AutoBattleRooms.apply(dao, idB, sB, new Packet(0x034B,
@@ -241,6 +254,7 @@ public final class PhaseEWorldBossEndgameRegression {
     AutoBattleRooms.apply(dao, idB, sB, new Packet(0x3208, new byte[0]), new HashMap<>());
     AutoBattleRooms.apply(dao, idA, sA, new Packet(0x2EC2, new byte[0]), new HashMap<>());
     AutoBattleRooms.apply(dao, idB, sB, new Packet(0x2EC2, new byte[0]), new HashMap<>());
+    AutoBattleRooms.apply(dao, idA, sA, new Packet(0xD72B, new byte[0]), new HashMap<>());
   }
 
   private static void verifyAutoBattleHardening(
@@ -418,7 +432,7 @@ public final class PhaseEWorldBossEndgameRegression {
     var force = Phase9ForceActivities.querySnapshot(db, 101L, null);
     check(force.forces().size() == 1 && force.cubes().size() == 1, "force rows");
     check(Double.valueOf(25.0).equals(force.aggregatedStats().get("AttackPower")), "force stat agg");
-    check(Double.valueOf(4.0).equals(force.aggregatedStats().get("tolerance.0")), "tolerance agg");
+    check(Double.valueOf(4.0).equals(force.aggregatedStats().get("Resist_Fire")), "tolerance agg");
     Phase9Endgame endgame = new Phase9Endgame(db, 101L, resRoot.toString(), Clock.systemUTC());
     check(endgame.enhance(0) == 5, "force enhance persisted");
     check(Phase9ForceActivities.querySnapshot(db, 101L).toleranceLevels().get(0) == 5,
@@ -426,18 +440,59 @@ public final class PhaseEWorldBossEndgameRegression {
   }
 
   private static void testContractLuckyAndUi2(Database db) throws Exception {
-    check(ContractAndLuckyService.SUPPORTED_OPCODES.size() == 19,
-        "Contract/Lucky/Deadly/Servant/Special 19 ops");
+    check(ContractAndLuckyService.SUPPORTED_OPCODES.size() == 16,
+        "Contract/Lucky/Deadly/Servant 16 ops");
+    check(!ContractAndLuckyService.supports(P12ProgressionMiscService.OP_SPECIAL_ATTACK_ACTIVATE)
+        && !ContractAndLuckyService.supports(P12ProgressionMiscService.OP_SPECIAL_ATTACK_START)
+        && !ContractAndLuckyService.supports(P12ProgressionMiscService.OP_SPECIAL_ATTACK_INACTIVATE),
+        "ContractAndLuckyService no longer supports special attack ops");
     long now = 1_700_000_000L;
     check(ContractAndLuckyService.createContract(db, 101L, "VIP_30D", "VIP", now + 86400, now),
         "contract create");
     check("ACTIVE".equals(ContractAndLuckyService.listContracts(db, 101L, now).getFirst().status()),
         "contract active");
+    check(!ContractAndLuckyService.handleContractOp(db, 101L,
+        ContractAndLuckyService.OP_CONTRACT_EXPIRED, "VIP_30D", now).accepted(),
+        "premature contract expire rejected");
     check(ContractAndLuckyService.handleContractOp(db, 101L,
-        ContractAndLuckyService.OP_CONTRACT_EXPIRED, "VIP_30D", now).accepted(), "contract expire");
-    check("EXPIRED".equals(ContractAndLuckyService.listContracts(db, 101L, now).getFirst().status()),
+        ContractAndLuckyService.OP_CONTRACT_EXPIRED, "VIP_30D", now + 86400).accepted(),
+        "contract expire");
+    check("EXPIRED".equals(ContractAndLuckyService.listContracts(db, 101L, now + 86400).getFirst().status()),
         "contract expired");
     check(ContractAndLuckyService.luckyLeaderboard(db, false, 10).isEmpty(), "empty lucky rank");
+    org.jfzr.feature.P12EventConfigStore.configureWindow(
+        new P12WaveStateDao(db), ContractAndLuckyService.EVENT_KEY_LUCKY_NUMBERS,
+        true, (now - 3600L) * 1000L, (now + 86400L) * 1000L);
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("CREATE TABLE IF NOT EXISTS character_inventory_expansion("
+          + "character_id INTEGER PRIMARY KEY, paid_expand_level INTEGER NOT NULL DEFAULT 0)");
+      st.execute("CREATE TABLE IF NOT EXISTS InventoryExtendLevelInfo("
+          + "ExpandLevel INTEGER, SlotSize INTEGER, CashInventoryNumber INTEGER, src_file TEXT)");
+      st.execute("INSERT OR IGNORE INTO InventoryExtendLevelInfo VALUES(1, 32, 0, 'GeneralInfo_CN.xml')");
+      st.execute("CREATE TABLE IF NOT EXISTS inventory_tab_map(code TEXT, tab_value INTEGER, scope TEXT)");
+      st.execute("INSERT OR IGNORE INTO inventory_tab_map VALUES('CONSUME_TAB', 1, 'ROLE')");
+      st.execute("CREATE TABLE IF NOT EXISTS ItemInfo("
+          + "row_id INTEGER PRIMARY KEY, Id TEXT, InventoryTab TEXT,"
+          + " MaxStackCount INTEGER, MaxPossessionLimit INTEGER, Grade TEXT, EquipInfo_MaxDurability REAL)");
+      st.execute("INSERT OR REPLACE INTO ItemInfo VALUES"
+          + "(801,'" + ContractAndLuckyService.DEFAULT_DRAW_TOKEN_ID + "','CONSUME_TAB',99,0,'HIGH',0),"
+          + "(802,'" + ContractAndLuckyService.DEFAULT_LANTERN_TOKEN_ID + "','CONSUME_TAB',99,0,'HIGH',0),"
+          + "(803,'" + ContractAndLuckyService.DEFAULT_FIX_AFFIX_TOKEN_ID + "','CONSUME_TAB',99,0,'HIGH',0),"
+          + "(804,'" + ContractAndLuckyService.DEFAULT_REROLL_AFFIX_TOKEN_ID + "','CONSUME_TAB',99,0,'HIGH',0)");
+      st.execute("CREATE TABLE IF NOT EXISTS character_inventory("
+          + "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL,"
+          + " slot_key INTEGER NOT NULL DEFAULT 0, slot_index INTEGER NOT NULL,"
+          + " item_serial INTEGER NOT NULL DEFAULT 0, item_serial_hi INTEGER NOT NULL DEFAULT 0,"
+          + " item_id TEXT NOT NULL, item_row_id INTEGER NOT NULL DEFAULT 0, grade TEXT DEFAULT 'HIGH',"
+          + " durability REAL NOT NULL DEFAULT 0, stack_count INTEGER NOT NULL DEFAULT 1,"
+          + " equipped INTEGER NOT NULL DEFAULT 0, tab INTEGER NOT NULL DEFAULT 1,"
+          + " option_choice TEXT, expire_time TEXT NOT NULL DEFAULT '')");
+      st.execute("INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_id,item_row_id,stack_count,tab) VALUES"
+          + "(101,1001,0,1001,'" + ContractAndLuckyService.DEFAULT_DRAW_TOKEN_ID + "',801,5,1),"
+          + "(102,1002,0,1002,'" + ContractAndLuckyService.DEFAULT_LANTERN_TOKEN_ID + "',802,5,1),"
+          + "(101,1003,1,1003,'" + ContractAndLuckyService.DEFAULT_FIX_AFFIX_TOKEN_ID + "',803,5,1),"
+          + "(101,1004,2,1004,'" + ContractAndLuckyService.DEFAULT_REROLL_AFFIX_TOKEN_ID + "',804,5,1)");
+    }
     check(ContractAndLuckyService.handleLuckyOp(db, 101L,
         ContractAndLuckyService.OP_LUCKY_CHANGE_NUMBER, 23, now).accepted(), "lucky change num");
     check(ContractAndLuckyService.handleLuckyOp(db, 101L,
@@ -457,9 +512,8 @@ public final class PhaseEWorldBossEndgameRegression {
         ContractAndLuckyService.OP_SERVANT_RIDE_VEHICLE, 0, true, now).accepted(), "zero vehicle rejected");
     check(ContractAndLuckyService.handleServantOp(db, 101L,
         ContractAndLuckyService.OP_SERVANT_RIDE_VEHICLE, 777, true, now).accepted(), "vehicle mounted");
-    var sp = ContractAndLuckyService.handleSpecialAttackOp(db, 101L,
-        ContractAndLuckyService.OP_SPECIAL_START, 55, now);
-    check(Integer.valueOf(1).equals(sp.fields().get("TriggerCount")), "special attack persisted");
+    var sp = runAuthoritativeSpecialAttackCycle(db, "alice", 1L, 101, 7101, 55);
+    check(sp.triggerCount() == 1 && sp.targetSerial() == 0, "special attack persisted via Wave 4");
     var cardPanel = ContractAndLuckyService.queryCardPanels(db, 1L);
     check(cardPanel.totalTypes() == 1 && cardPanel.totalCards() == 3 && cardPanel.pendingRedraws() == 1,
         "card UI2 state");
@@ -477,13 +531,9 @@ public final class PhaseEWorldBossEndgameRegression {
 
   private static void ordinaryReceipts(Database db) throws Exception {
     long now = 1_700_000_100L;
-    var start = action(db, ContractAndLuckyService.OP_SPECIAL_START, 781, now);
-    var activate = action(db, ContractAndLuckyService.OP_SPECIAL_ACTIVATE, 0, now + 1);
-    var stop = action(db, ContractAndLuckyService.OP_SPECIAL_INACTIVATE, 781, now + 2);
-    boolean targets = start.fields().get("TargetSerial").equals(781)
-        && activate.fields().get("TargetSerial").equals(781) && stop.fields().get("TargetSerial").equals(0);
-    boolean counts = start.fields().get("TriggerCount").equals(1)
-        && activate.fields().get("TriggerCount").equals(1) && stop.fields().get("TriggerCount").equals(1);
+    var snap = runAuthoritativeSpecialAttackCycle(db, "bob", 2L, 102, 7102, 781);
+    boolean targets = snap.targetSerial() == 0 && snap.state() == SpecialAttackStateService.State.IDLE;
+    boolean counts = snap.triggerCount() == 1;
     boolean text = reportText(db, 1, "中".repeat(511) + "🌱尾", "中".repeat(511), now)
         && reportText(db, 2, "中".repeat(510) + "🌱尾", "中".repeat(510) + "🌱", now);
     boolean board = tiedRanks(db, now);
@@ -492,13 +542,83 @@ public final class PhaseEWorldBossEndgameRegression {
     check(targets && counts && text && board, "ordinary target, report and tie receipt coherence");
   }
 
-  private static ContractAndLuckyService.ActionResult action(Database db, int op, int target, long now)
-      throws Exception {
-    byte[] body = java.nio.ByteBuffer.allocate(4).order(
-        java.nio.ByteOrder.LITTLE_ENDIAN).putInt(target).array();
-    var receipt = ContractAndLuckyService.handlePacket(db, 102L, new Packet(op, body), now);
-    check(receipt.accepted(), "normal game action");
-    return receipt;
+  private static SpecialAttackStateService.SessionSnapshot runAuthoritativeSpecialAttackCycle(
+      Database db, String login, long accountId, int charId, int playerSerial, int monsterSerial) {
+    P12WaveStateDao dao = new P12WaveStateDao(db);
+    SpecialAttackStateService.setAwakened(dao, charId, true);
+    SpecialAttackStateService.chargeGauge(dao, charId, 200, System.currentTimeMillis());
+    EmbeddedChannel channel = new EmbeddedChannel();
+    try {
+      Session player = boundCombatSession(channel, login, accountId, charId, playerSerial, monsterSerial);
+      byte[] targetBody = new PacketWriter().u32(monsterSerial).toByteArray();
+
+      List<Packet> actReplies = new ArrayList<>();
+      check(P12WaveRouter.dispatch(db, player,
+          nativeEnvelope(P12ProgressionMiscService.OP_SPECIAL_ATTACK_ACTIVATE, targetBody),
+          actReplies::add), "special attack activate routed");
+      check(actReplies.size() == 1, "0x6AB1 emits 0xDF38");
+      var actDecoded = P12BinaryWireCodec.decodeReply(
+          P12BinaryWireCodec.route(P12ProgressionMiscService.OP_SPECIAL_ATTACK_ACTIVATE),
+          actReplies.get(0).body());
+      check(((Number) actDecoded.get("Serial")).intValue() == playerSerial
+          && ((Number) actDecoded.get("TargetSerial")).intValue() == monsterSerial,
+          "0xDF38 authoritative Serial and TargetSerial");
+
+      List<Packet> startReplies = new ArrayList<>();
+      check(P12WaveRouter.dispatch(db, player,
+          nativeEnvelope(P12ProgressionMiscService.OP_SPECIAL_ATTACK_START, targetBody),
+          startReplies::add), "special attack start routed");
+      check(startReplies.isEmpty(), "0x1B23 emits no reply");
+      var afterStart = SpecialAttackStateService.loadSnapshot(dao, charId);
+      check(afterStart.targetSerial() == monsterSerial && afterStart.triggerCount() == 1,
+          "0x1B23 persisted target and trigger_count");
+
+      List<Packet> inactReplies = new ArrayList<>();
+      check(P12WaveRouter.dispatch(db, player,
+          nativeEnvelope(P12ProgressionMiscService.OP_SPECIAL_ATTACK_INACTIVATE, targetBody),
+          inactReplies::add), "special attack inactivate routed");
+      check(inactReplies.size() == 1, "0x421F emits 0xACEE");
+      var inactDecoded = P12BinaryWireCodec.decodeReply(
+          P12BinaryWireCodec.route(P12ProgressionMiscService.OP_SPECIAL_ATTACK_INACTIVATE),
+          inactReplies.get(0).body());
+      check(((Number) inactDecoded.get("Serial")).intValue() == playerSerial
+          && ((Number) inactDecoded.get("TargetSerial")).intValue() == monsterSerial,
+          "0xACEE authoritative Serial and TargetSerial");
+      return SpecialAttackStateService.loadSnapshot(dao, charId);
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  private static Session boundCombatSession(
+      EmbeddedChannel channel, String login, long accountId, int charId,
+      int playerSerial, int monsterSerial) {
+    Session player = session(channel, login, accountId, charId);
+    player.playerSerial(playerSerial);
+    byte[] identity = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN)
+        .putInt(0).putInt(playerSerial).array();
+    player.stageRoom().combat().noteFrame(player, 0, 0x1DD9, identity);
+    var npc = new WaveSpawner.WaveNpc(
+        "GoblinFrontier_Soldier", 1, 0, 0, 0, 1, 1, "", 1, 1, 1, 10_000L);
+    byte[] spawn = WaveSpawner.buildCreateNpc(npc, monsterSerial, playerSerial);
+    player.stageRoom().combat().noteFrame(player, 1, 0x6D54, spawn);
+    return player;
+  }
+
+  private static Packet nativeEnvelope(int opcode, byte[] payload) {
+    byte[] body = Arrays.copyOf(payload, payload.length + 3);
+    byte[] frame = FrameCodec.packetBuffer(FrameCodec.HASH_NETSTREAM, opcode, body);
+    int checksum = 0;
+    for (int offset = 0; offset < frame.length - 2; offset++) {
+      checksum ^= Byte.toUnsignedInt(frame[offset]) << 8;
+      for (int bit = 0; bit < Byte.SIZE; bit++) {
+        int poly = (checksum & 0x8000) == 0 ? 0 : 0x8005;
+        checksum = ((checksum << 1) ^ poly) & 0xFFFF;
+      }
+    }
+    body[payload.length + 1] = (byte) (checksum >>> 8);
+    body[payload.length + 2] = (byte) checksum;
+    return new Packet(opcode, body);
   }
 
   private static boolean reportText(Database db, int category, String input, String expected, long now)
@@ -560,14 +680,33 @@ public final class PhaseEWorldBossEndgameRegression {
       int[] paid = {100, 100, 200, 300};
       for (int index = 0; index < actions.length; index++) {
         var response = new HashMap<String, Object>();
+        byte[] body = wrapLuckyEnvelope(actions[index], new byte[0], index + 1);
         P12EconomyService.handleWave2(dao, 101, player, "LuckyNumbersSystem",
-            new Packet(actions[index], new byte[0]), response);
+            new Packet(actions[index], body), response);
         check(!Integer.valueOf(1).equals(response.get("Result")), "normal number board action");
         check(riftValue(db, wallet) == before - paid[index], "draw/fix/reroll wallet agrees");
       }
     } finally {
       channel.finishAndReleaseAll();
     }
+  }
+
+  private static byte[] wrapLuckyEnvelope(int opcode, byte[] payload, int sequence) {
+    byte[] body = java.util.Arrays.copyOf(payload, payload.length + 3);
+    body[payload.length] = (byte) sequence;
+    byte[] frame = org.jfzr.protocol.FrameCodec.packetBuffer(
+        org.jfzr.protocol.FrameCodec.HASH_NETSTREAM, opcode, body);
+    int checksum = 0;
+    for (int offset = 0; offset < frame.length - 2; offset++) {
+      checksum ^= Byte.toUnsignedInt(frame[offset]) << 8;
+      for (int bit = 0; bit < Byte.SIZE; bit++) {
+        int poly = (checksum & 0x8000) == 0 ? 0 : 0x8005;
+        checksum = ((checksum << 1) ^ poly) & 0xFFFF;
+      }
+    }
+    body[payload.length + 1] = (byte) (checksum >>> 8);
+    body[payload.length + 2] = (byte) checksum;
+    return body;
   }
 
   private static Session session(EmbeddedChannel ch, String login, long acctId, int charId) {

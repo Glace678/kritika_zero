@@ -33,7 +33,7 @@ import org.xml.sax.SAXException;
 
 record AutoBattleRules(
     Map<String, Card> cards, List<String> stages, String randomStage,
-    int budget, int maxCards, int maxFirstCost, int width, int height) {
+    int budget, int maxCards, Map<Integer, Integer> maxCardCostByRound, int width, int height) {
   private static final Logger LOG = LoggerFactory.getLogger(AutoBattleRules.class);
   private record Source(String root, String config) {}
   private record Loaded(Source source, Path file, AutoBattleRules rules) {}
@@ -130,20 +130,38 @@ record AutoBattleRules(
       only(value, "BlueTeam");
       require(stages.add(field(entry, "key")), "duplicate stage");
     }
-    int firstCost = 0;
+    Map<Integer, Integer> maxCostByRound = new LinkedHashMap<>();
     for (Element entry : items(only(source, "MaxCardCostInRounds"))) {
-      if (positive(entry, "key") == 1) {
-        require(firstCost == 0, "duplicate first round rule");
-        firstCost = positive(entry, "value");
-      }
+      int round = positive(entry, "key");
+      int maxCost = positive(entry, "value");
+      require(maxCostByRound.putIfAbsent(round, maxCost) == null, "duplicate round cost rule");
     }
     int width = positive(source, "PositionTableWidth");
     int height = positive(source, "PositionTableHeight");
     int maxCards = positive(source, "MaxSelectableCardsCount");
-    require(!stages.isEmpty() && !cards.isEmpty() && firstCost > 0, "incomplete catalog");
+    require(!stages.isEmpty() && !cards.isEmpty() && maxCostByRound.containsKey(1), "incomplete catalog");
     require((long) width * height >= maxCards, "deck does not fit board");
     return new AutoBattleRules(Map.copyOf(cards), List.copyOf(stages), field(source, "RandomStageId"),
-        positive(source, "StartingBattleCost"), maxCards, firstCost, width, height);
+        positive(source, "StartingBattleCost"), maxCards, Map.copyOf(maxCostByRound), width, height);
+  }
+
+  int maxCardCostForRound(int round) {
+    require(round >= 1, "invalid round");
+    Integer exact = maxCardCostByRound.get(round);
+    if (exact != null) {
+      return exact;
+    }
+    int bestRound = 0;
+    int bestCost = 0;
+    for (Map.Entry<Integer, Integer> entry : maxCardCostByRound.entrySet()) {
+      int key = entry.getKey();
+      if (key <= round && key > bestRound) {
+        bestRound = key;
+        bestCost = entry.getValue();
+      }
+    }
+    require(bestCost > 0, "missing round cost rule");
+    return bestCost;
   }
 
   String stage(String requested) {
