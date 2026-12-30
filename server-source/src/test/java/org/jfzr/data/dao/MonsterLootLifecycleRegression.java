@@ -41,6 +41,9 @@ public final class MonsterLootLifecycleRegression {
       verifyOverflowAndFullBagRollbackRetry(tempDir.resolve("case8_rollback.db"));
       verifyPickupEntryVisibilityAndPosition(tempDir.resolve("case9_entry"));
       verifyPersonalBankPossessionLimitBlocksGroundClaim(tempDir.resolve("case5_bank_limit.db"));
+      verifyAttributedDropIsolatesFromPlainStack(tempDir.resolve("case10_attributed_drop.db"));
+      verifyPlainDropIsolatesFromAttributedStacks(tempDir.resolve("case11_plain_drop.db"));
+      verifyAttributedAndIsolatedFullBagRollbackRetry(tempDir.resolve("case12_fullbag_isolated.db"));
       System.out.println("PASS: MonsterLootLifecycleRegression all checks passed");
     } finally {
       NpcClassifier.bindDatabase(null);
@@ -614,6 +617,177 @@ public final class MonsterLootLifecycleRegression {
       check(scalar(db, "SELECT gold FROM game_character WHERE id=11") == 100L,
           "rejected ground claim must not mutate gold");
       System.out.println("  [OK] Case 5: personal bank stock blocks ground loot claim via MaxPossessionLimit");
+    }
+  }
+
+  private static String scalarText(Database db, String sql) throws Exception {
+    try (var conn = db.open(); var stmt = conn.createStatement(); var rows = stmt.executeQuery(sql)) {
+      check(rows.next(), "missing text row for: " + sql);
+      return rows.getString(1);
+    }
+  }
+
+  private static void verifyAttributedDropIsolatesFromPlainStack(Path dbPath) throws Exception {
+    try (var db = new Database(dbPath.toString())) {
+      seedRuntimeSchema(db);
+      exec(db,
+          "INSERT INTO game_character VALUES(11, 100)",
+          "INSERT INTO ItemInfo VALUES(3,'StackHerb',10,0,'LOW','BAG',100)",
+          "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+              + "item_id,item_row_id,grade,durability,stack_count,equipped,tab,option_choice,enhance_level)"
+              + " VALUES(11,1,0,2001,0,'StackHerb',3,'LOW',100,5,0,1,'',0)");
+      long existingId = scalar(db, "SELECT id FROM character_inventory WHERE character_id=11 AND slot_index=0");
+
+      var highDrop = new MonsterLootDao.Item("StackHerb", 1, 0L, "LEGEND", Map.of("atk", 77.0), 9);
+      var drops = persistSampleRun(db, 11L, "run-iso-pos", "sec1", 501, highDrop);
+      var dao = new MonsterLootDao(db, new Random(41));
+      var claim = dao.claim(11L, "run-iso-pos", "sec1", drops.get(0).serial());
+      check(claim.result() == 0 && !claim.replay(), "attributed drop claim should succeed");
+      check(scalar(db, "SELECT count(*) FROM character_inventory WHERE character_id=11 AND item_id='StackHerb'") == 2,
+          "attributed drop must allocate a separate slot instead of merging into plain stack");
+
+      check(scalar(db, "SELECT stack_count FROM character_inventory WHERE id=" + existingId) == 5,
+          "existing plain stack count must remain 5");
+      check("LOW".equals(scalarText(db, "SELECT grade FROM character_inventory WHERE id=" + existingId)),
+          "existing plain stack grade must remain LOW");
+      check(scalar(db, "SELECT enhance_level FROM character_inventory WHERE id=" + existingId) == 0,
+          "existing plain stack enhance_level must remain 0");
+      check(scalar(db, "SELECT count(*) FROM equipment_instance_status WHERE instance_id=" + existingId) == 0,
+          "existing plain stack must not receive ground instance status");
+
+      long newId = scalar(db,
+          "SELECT id FROM character_inventory WHERE character_id=11 AND item_id='StackHerb' AND id<>" + existingId);
+      check(scalar(db, "SELECT stack_count FROM character_inventory WHERE id=" + newId) == 1,
+          "new attributed slot count must be 1");
+      check("LEGEND".equals(scalarText(db, "SELECT grade FROM character_inventory WHERE id=" + newId)),
+          "new attributed slot grade must be LEGEND");
+      check(scalar(db, "SELECT enhance_level FROM character_inventory WHERE id=" + newId) == 9,
+          "new attributed slot enhance_level must be 9");
+      check(scalar(db, "SELECT count(*) FROM equipment_instance_status WHERE instance_id=" + newId
+          + " AND status_key='atk'") == 1, "new attributed slot must persist instance status");
+      System.out.println("  [OK] Case 10: (+9, LEGEND) drop isolates into new slot and preserves existing (+0, LOW) stack");
+    }
+  }
+
+  private static void verifyPlainDropIsolatesFromAttributedStacks(Path dbPath) throws Exception {
+    try (var db = new Database(dbPath.toString())) {
+      seedRuntimeSchema(db);
+      exec(db,
+          "INSERT INTO game_character VALUES(11, 100)",
+          "INSERT INTO ItemInfo VALUES(3,'StackHerb',10,0,'LOW','BAG',100)",
+          "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+              + "item_id,item_row_id,grade,durability,stack_count,equipped,tab,option_choice,enhance_level)"
+              + " VALUES"
+              + "(11,1,0,3001,0,'StackHerb',3,'LOW',100,5,0,1,'',5),"
+              + "(11,2,1,3002,0,'StackHerb',3,'LOW',100,3,0,1,'',0),"
+              + "(11,3,2,3003,0,'StackHerb',3,'EPIC',100,2,0,1,'',0)");
+      long enhancedId = scalar(db, "SELECT id FROM character_inventory WHERE character_id=11 AND slot_index=0");
+      long statusId = scalar(db, "SELECT id FROM character_inventory WHERE character_id=11 AND slot_index=1");
+      long epicId = scalar(db, "SELECT id FROM character_inventory WHERE character_id=11 AND slot_index=2");
+      exec(db,
+          "INSERT INTO equipment_instance_status(instance_id,kind,status_key,value,source)"
+              + " VALUES(" + statusId + ",'STATUS','crit',12.5,'monster-loot')");
+
+      var plainDrop = new MonsterLootDao.Item("StackHerb", 1, 0L, "LOW", Map.of(), 0);
+      var drops = persistSampleRun(db, 11L, "run-iso-rev", "sec1", 502, plainDrop);
+      var dao = new MonsterLootDao(db, new Random(43));
+      var claim = dao.claim(11L, "run-iso-rev", "sec1", drops.get(0).serial());
+      check(claim.result() == 0 && !claim.replay(), "plain drop claim should succeed");
+      check(scalar(db, "SELECT count(*) FROM character_inventory WHERE character_id=11 AND item_id='StackHerb'") == 4,
+          "plain drop must allocate a new slot rather than merging into enhanced/status/non-default grade stacks");
+
+      check(scalar(db, "SELECT stack_count FROM character_inventory WHERE id=" + enhancedId) == 5
+          && scalar(db, "SELECT enhance_level FROM character_inventory WHERE id=" + enhancedId) == 5,
+          "existing (+5) stack must remain 5 (+5)");
+      check(scalar(db, "SELECT stack_count FROM character_inventory WHERE id=" + statusId) == 3,
+          "existing status-bearing stack must remain 3");
+      check(scalar(db, "SELECT stack_count FROM character_inventory WHERE id=" + epicId) == 2
+          && "EPIC".equals(scalarText(db, "SELECT grade FROM character_inventory WHERE id=" + epicId)),
+          "existing EPIC stack must remain 2 (EPIC)");
+
+      long newPlainId = scalar(db, "SELECT id FROM character_inventory WHERE character_id=11 AND slot_index=3");
+      check(scalar(db, "SELECT stack_count FROM character_inventory WHERE id=" + newPlainId) == 1
+          && scalar(db, "SELECT enhance_level FROM character_inventory WHERE id=" + newPlainId) == 0
+          && "LOW".equals(scalarText(db, "SELECT grade FROM character_inventory WHERE id=" + newPlainId)),
+          "new plain slot must be 1 (+0, LOW)");
+
+      // Legacy DB compatibility: NULL or blank grade on a plain (+0) stack should still merge normally.
+      exec(db, "UPDATE character_inventory SET grade=NULL WHERE id=" + newPlainId);
+      var secondPlain = persistSampleRun(db, 11L, "run-iso-legacy", "sec1", 503, plainDrop);
+      var legacyClaim = dao.claim(11L, "run-iso-legacy", "sec1", secondPlain.get(0).serial());
+      check(legacyClaim.result() == 0 && !legacyClaim.replay(), "legacy null-grade merge claim should succeed");
+      check(scalar(db, "SELECT count(*) FROM character_inventory WHERE character_id=11 AND item_id='StackHerb'") == 4,
+          "legacy null-grade plain stack must merge without splitting");
+      check(scalar(db, "SELECT stack_count FROM character_inventory WHERE id=" + newPlainId) == 2,
+          "legacy null-grade plain stack must top up to 2");
+      check(scalar(db, "SELECT grade IS NULL FROM character_inventory WHERE id=" + newPlainId) == 1,
+          "topped-up existing slot must not be overwritten by applyGroundItemMetadata");
+      System.out.println("  [OK] Case 11: plain (+0) drop isolates from (+5)/status/EPIC stacks & merges with legacy NULL-grade stack");
+    }
+  }
+
+  private static void verifyAttributedAndIsolatedFullBagRollbackRetry(Path dbPath) throws Exception {
+    try (var db = new Database(dbPath.toString())) {
+      seedRuntimeSchema(db);
+      int cap = org.jfzr.feature.FeatureConfig.INVENTORY_CAP;
+      exec(db,
+          "INSERT INTO game_character VALUES(11, 100)",
+          "INSERT INTO ItemInfo VALUES(3,'StackHerb',10,0,'LOW','BAG',100)",
+          "INSERT INTO ItemInfo VALUES(4,'FillerRock',1,0,'LOW','BAG',100)",
+          "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+              + "item_id,item_row_id,grade,durability,stack_count,equipped,tab,option_choice,enhance_level)"
+              + " VALUES(11,1,0,4001,0,'StackHerb',3,'LOW',100,5,0,1,'',0)");
+      for (int slot = 1; slot < cap; slot++) {
+        exec(db,
+            "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+                + "item_id,item_row_id,grade,durability,stack_count,equipped,tab,option_choice,enhance_level)"
+                + " VALUES(11," + (slot + 1) + "," + slot + "," + (4100 + slot)
+                + ",0,'FillerRock',4,'LOW',100,1,0,1,'',0)");
+      }
+
+      var highDrop = new MonsterLootDao.Item("StackHerb", 1, 0L, "LEGEND", Map.of(), 9);
+      var dropsHigh = persistSampleRun(db, 11L, "run-full-high", "sec1", 601, highDrop);
+      var dao = new MonsterLootDao(db, new Random(47));
+      var fullHigh = dao.claim(11L, "run-full-high", "sec1", dropsHigh.get(0).serial());
+      check(fullHigh.result() == 3 && !fullHigh.replay() && fullHigh.changes().isEmpty(),
+          "full bag attributed drop must return result=3, got " + fullHigh.result());
+      check(scalar(db, "SELECT count(*) FROM monster_ground_loot WHERE id=" + dropsHigh.get(0).id()
+          + " AND state='GROUND'") == 1, "full bag attributed drop must stay GROUND");
+      check(scalar(db, "SELECT stack_count FROM character_inventory WHERE character_id=11 AND slot_index=0") == 5
+          && scalar(db, "SELECT enhance_level FROM character_inventory WHERE character_id=11 AND slot_index=0") == 0,
+          "full bag rollback must leave existing (+0, LOW) stack untouched");
+
+      // Switch slot 0 to (+5, LOW) so plain (+0) drop cannot top up and must also roll back on full bag.
+      exec(db, "UPDATE character_inventory SET enhance_level=5 WHERE character_id=11 AND slot_index=0");
+      var plainDrop = new MonsterLootDao.Item("StackHerb", 1, 0L, "LOW", Map.of(), 0);
+      var dropsPlain = persistSampleRun(db, 11L, "run-full-plain", "sec1", 602, plainDrop);
+      var fullPlain = dao.claim(11L, "run-full-plain", "sec1", dropsPlain.get(0).serial());
+      check(fullPlain.result() == 3 && !fullPlain.replay() && fullPlain.changes().isEmpty(),
+          "full bag plain drop against (+5) stack must return result=3, got " + fullPlain.result());
+      check(scalar(db, "SELECT count(*) FROM monster_ground_loot WHERE id=" + dropsPlain.get(0).id()
+          + " AND state='GROUND'") == 1, "full bag plain drop must stay GROUND");
+      check(scalar(db, "SELECT stack_count FROM character_inventory WHERE character_id=11 AND slot_index=0") == 5
+          && scalar(db, "SELECT enhance_level FROM character_inventory WHERE character_id=11 AND slot_index=0") == 5,
+          "full bag rollback must leave existing (+5) stack untouched");
+
+      // Free two filler slots and verify both drops succeed cleanly on retry.
+      exec(db, "DELETE FROM character_inventory WHERE character_id=11 AND slot_index IN (1,2)");
+      var retryHigh = dao.claim(11L, "run-full-high", "sec1", dropsHigh.get(0).serial());
+      var retryPlain = dao.claim(11L, "run-full-plain", "sec1", dropsPlain.get(0).serial());
+      check(retryHigh.result() == 0 && retryPlain.result() == 0,
+          "both isolated drops must succeed after freeing bag slots");
+      check(scalar(db, "SELECT count(*) FROM monster_ground_loot WHERE state='PICKED'") == 2,
+          "both drops must transition to PICKED on retry");
+      check(scalar(db, "SELECT stack_count FROM character_inventory WHERE character_id=11 AND slot_index=0") == 5
+          && scalar(db, "SELECT enhance_level FROM character_inventory WHERE character_id=11 AND slot_index=0") == 5,
+          "original (+5) stack must remain intact after retries");
+      check(scalar(db, "SELECT count(*) FROM character_inventory WHERE character_id=11 AND item_id='StackHerb'"
+          + " AND grade='LEGEND' AND enhance_level=9 AND stack_count=1") == 1,
+          "retried (+9, LEGEND) drop must persist in dedicated slot");
+      check(scalar(db, "SELECT count(*) FROM character_inventory WHERE character_id=11 AND item_id='StackHerb'"
+          + " AND grade='LOW' AND enhance_level=0 AND stack_count=1") == 1,
+          "retried (+0, LOW) drop must persist in dedicated slot");
+      System.out.println("  [OK] Case 12: full-bag rollback preserves GROUND for both isolation paths & retries cleanly");
     }
   }
 }
