@@ -68,6 +68,11 @@ public final class P12ProgressionMiscService {
   public static final int OP_SPECIAL_ATTACK_ACTIVATE = 0x6AB1;
   public static final int OP_SERVANT_RIDE = 0xA027;
   public static final int OP_TITLE_EXPIRED = 0x9484;
+  public static final int OP_QUEST_EVENT_ACTIVATED = 0x1B6D;
+  public static final int OP_QUEST_REGET_ACCEPT_REWARD = 0x32B1;
+  public static final int OP_QUEST_REQUEST_ACCEPTING_ITEM = 0x64AD;
+  public static final int OP_QUEST_TELEPORT_VILLAGE = 0x90A7;
+  public static final int OP_QUEST_DAILY_PVP_REWARD = 0xB46D;
 
   public static final int OP_SET_ALLOW_DISPLAY_INFO =
       P12EventSessionService.OP_SET_ALLOW_DISPLAY_INFO;
@@ -85,6 +90,8 @@ public final class P12ProgressionMiscService {
   public static final int S2C_AAS_NOTIFY_STATE = 0x1B4D;
   public static final int S2C_CUSTOMIZING_CHANGE = 0x66AA;
   public static final int S2C_SUBMISSION_COMPLETE = 0x85F5;
+  public static final int S2C_QUEST_ACCEPTING_ITEM_FAILED = 0x0CE1;
+  public static final int S2C_QUEST_REGET_ACCEPT_REWARD_FAILED = 0x1860;
 
   public static final String STATE_SKILL_TAB_INDEX = "skill_tab_index";
   public static final String STATE_EXTEND_SKILL_TAB = "extend_skill_tab";
@@ -426,8 +433,7 @@ public final class P12ProgressionMiscService {
       return;
     }
     if ("QuestSystem".equals(systemName)) {
-      stateDao.incrementProgressionLevel(
-          characterId, "quest_aux_" + Integer.toHexString(opcode), "DONE", 1);
+      QuestWave4AuxiliaryService.handle(stateDao, characterId, clientSession, packet, overrides);
       return;
     }
     if ("ServantSystem".equals(systemName)) {
@@ -438,8 +444,8 @@ public final class P12ProgressionMiscService {
       stateDao.upsertProgressionState(characterId, "title_expired_checked", "CHECKED", 1);
       return;
     }
-    stateDao.incrementProgressionLevel(
-        characterId, "w4_" + systemName + "_" + Integer.toHexString(opcode), "OK", 1);
+    throw new BusinessRejectionException(
+        "unsupported wave4 auxiliary system: " + systemName + " op=0x" + Integer.toHexString(opcode));
   }
 
   public static Packet buildAnnoncePush(String playerName, int level, String itemName) {
@@ -470,6 +476,14 @@ public final class P12ProgressionMiscService {
     values.put("TotalPoint", Math.max(0L, totalPoint));
     values.put("CompleteMissionId", missionId == null ? "" : missionId);
     return P12BinaryWireCodec.encodeS2c(S2C_SUBMISSION_COMPLETE, values);
+  }
+
+  public static Packet buildRequestQuestAcceptingItemFailedPush(int resultType) {
+    return QuestWave4AuxiliaryService.buildRequestQuestAcceptingItemFailedPush(resultType);
+  }
+
+  public static Packet buildRegetAcceptRewardFailedPush() {
+    return QuestWave4AuxiliaryService.buildRegetAcceptRewardFailedPush();
   }
 
 }
