@@ -131,7 +131,7 @@ public final class AdminControlPlane implements AutoCloseable {
     check(port >= 1024 && port <= 65535, "port_range");
     check(isValidIpv4(bind), "bind_host");
     String allowCidr = resolveAllowCidr(bind);
-    String adminHost = resolveAdminHost(bind);
+    String adminHost = resolveAdminHost(bind, secureCookie);
     var secrets = new HashMap<String, char[]>();
     for (String name : List.of("admin", "operator", "viewer")) {
       var value = System.getenv("P9_" + name.toUpperCase(Locale.ROOT) + "_PASSWORD");
@@ -164,15 +164,20 @@ public final class AdminControlPlane implements AutoCloseable {
     return rawAllow.strip();
   }
 
-  private static String resolveAdminHost(String bind) {
-    if (!"0.0.0.0".equals(bind)) {
-      return null;
-    }
+  private static String resolveAdminHost(String bind, boolean secureCookie) {
     String rawHost = System.getProperty("jfzr.p9.adminHost");
-    check(rawHost != null && !rawHost.isBlank(), "admin_host_required");
-    String host = rawHost.strip();
-    check(isValidHost(host), "admin_host");
-    return host;
+    if ("0.0.0.0".equals(bind)) {
+      check(rawHost != null && !rawHost.isBlank(), "admin_host_required");
+      String host = rawHost.strip();
+      check(isValidHost(host), "admin_host");
+      return host;
+    }
+    if ("127.0.0.1".equals(bind) && secureCookie && rawHost != null && !rawHost.isBlank()) {
+      String host = rawHost.strip();
+      check(isValidHost(host), "admin_host");
+      return host;
+    }
+    return null;
   }
 
   public AdminControlPlane(
@@ -465,18 +470,31 @@ public final class AdminControlPlane implements AutoCloseable {
     httpExchange.getResponseBody().write(bytes);
   }
 
+  private boolean matchesAllowedHost(String host, String candidate, String suffix) {
+    if (candidate == null) {
+      return false;
+    }
+    if (host.equals(candidate + suffix)) {
+      return true;
+    }
+    return secureCookie && (host.equals(candidate) || host.equals(candidate + ":443"));
+  }
+
   private boolean isAllowedHost(String host) {
     if (host == null) {
       return false;
     }
     String suffix = ":" + port();
     if ("127.0.0.1".equals(bindHost)) {
-      return host.equals("127.0.0.1" + suffix) || host.equals("localhost" + suffix);
+      return matchesAllowedHost(host, "127.0.0.1", suffix)
+          || matchesAllowedHost(host, "localhost", suffix)
+          || matchesAllowedHost(host, adminHost, suffix);
     }
     if ("0.0.0.0".equals(bindHost)) {
-      return host.equals(adminHost + suffix) || host.equals("127.0.0.1" + suffix);
+      return matchesAllowedHost(host, adminHost, suffix)
+          || matchesAllowedHost(host, "127.0.0.1", suffix);
     }
-    return host.equals(bindHost + suffix);
+    return matchesAllowedHost(host, bindHost, suffix);
   }
 
   private boolean isAllowedOrigin(String origin, String host) {
@@ -487,7 +505,9 @@ public final class AdminControlPlane implements AutoCloseable {
       return false;
     }
     String expectedScheme = secureCookie ? "https://" : "http://";
-    return origin.equals(expectedScheme + host);
+    String normalizedHost =
+        secureCookie && host.endsWith(":443") ? host.substring(0, host.length() - 4) : host;
+    return origin.equals(expectedScheme + normalizedHost);
   }
 
   private String sessionCookie(String value, int maxAge) {

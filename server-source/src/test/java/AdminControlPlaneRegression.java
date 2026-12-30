@@ -248,6 +248,10 @@ public final class AdminControlPlaneRegression {
       verifyEntryCidrRejectionChild();
       return;
     }
+    if (args.length > 0 && args[0].equals("--reverse-proxy-443-child")) {
+      verifyStandard443ReverseProxyChild();
+      return;
+    }
     var dir = Files.createTempDirectory("p9-console-");
     try (var db = new Database(dir.resolve("fixture.db").toString())) {
       try (var connection = db.open();
@@ -303,6 +307,7 @@ public final class AdminControlPlaneRegression {
           verifyDefaultCookieWithoutSecure(secrets, db, sessions);
           verifyFailClosedConfig(db, sessions);
           verifyNonLoopbackChildProcess();
+          verifyStandard443ReverseProxyChildProcess();
           verifySlowPostAndUnauthIpLimits(db, sessions);
           verifyEntryCidrRejectionChildProcess();
           verifyStaticQuotaIsolationAndCache(db, sessions);
@@ -635,6 +640,15 @@ public final class AdminControlPlaneRegression {
         post("/api/login", null, "user=admin&password=" + TEST_PASSWORD, httpsOrigin, 403);
         String httpsGet = rawHttpGet(port, "127.0.0.1:" + port, httpsOrigin);
         check(httpsGet.startsWith("HTTP/1.1 403"), "default secureCookie=false rejects https origin");
+        check(
+            rawHttpGet(port, "127.0.0.1", null).startsWith("HTTP/1.1 403"),
+            "default secureCookie=false rejects portless 127.0.0.1 host");
+        check(
+            rawHttpGet(port, "127.0.0.1:443", null).startsWith("HTTP/1.1 403"),
+            "default secureCookie=false rejects 127.0.0.1:443 host");
+        check(
+            rawHttpGet(port, "localhost", null).startsWith("HTTP/1.1 403"),
+            "default secureCookie=false rejects portless localhost host");
       } finally {
         base = savedBase;
       }
@@ -737,6 +751,19 @@ public final class AdminControlPlaneRegression {
               "jfzr.p9.adminHost",
               badHost),
           "admin_host");
+      expectConfiguredFailure(
+          db,
+          sessions,
+          Map.of(
+              "jfzr.p9.adminPort",
+              "18080",
+              "jfzr.p9.adminBind",
+              "127.0.0.1",
+              "jfzr.p9.adminSecureCookie",
+              "true",
+              "jfzr.p9.adminHost",
+              badHost),
+          "admin_host");
     }
   }
 
@@ -760,13 +787,22 @@ public final class AdminControlPlaneRegression {
 
   private static String rawHttpGet(int port, String hostHeader, String originHeader)
       throws Exception {
+    return rawHttpGet(port, "/", hostHeader, originHeader, null);
+  }
+
+  private static String rawHttpGet(
+      int port, String path, String hostHeader, String originHeader, String cookieHeader)
+      throws Exception {
     try (var sock = new Socket("127.0.0.1", port)) {
       sock.setSoTimeout(3000);
       var req = new StringBuilder();
-      req.append("GET / HTTP/1.1\r\n");
+      req.append("GET ").append(path).append(" HTTP/1.1\r\n");
       req.append("Host: ").append(hostHeader).append("\r\n");
       if (originHeader != null) {
         req.append("Origin: ").append(originHeader).append("\r\n");
+      }
+      if (cookieHeader != null) {
+        req.append("Cookie: ").append(cookieHeader).append("\r\n");
       }
       req.append("Connection: close\r\n\r\n");
       sock.getOutputStream().write(req.toString().getBytes());
@@ -777,12 +813,20 @@ public final class AdminControlPlaneRegression {
 
   private static String rawHttpPost(int port, String hostHeader, String path, String body)
       throws Exception {
+    return rawHttpPost(port, hostHeader, null, path, body);
+  }
+
+  private static String rawHttpPost(
+      int port, String hostHeader, String originHeader, String path, String body) throws Exception {
     byte[] payload = body.getBytes(java.nio.charset.StandardCharsets.UTF_8);
     try (var sock = new Socket("127.0.0.1", port)) {
       sock.setSoTimeout(3000);
       var req = new StringBuilder();
       req.append("POST ").append(path).append(" HTTP/1.1\r\n");
       req.append("Host: ").append(hostHeader).append("\r\n");
+      if (originHeader != null) {
+        req.append("Origin: ").append(originHeader).append("\r\n");
+      }
       req.append("Content-Type: application/x-www-form-urlencoded\r\n");
       req.append("Content-Length: ").append(payload.length).append("\r\n");
       req.append("Connection: close\r\n\r\n");
@@ -1086,6 +1130,177 @@ public final class AdminControlPlaneRegression {
           post("/api/logout", new Account(loginCookie.split(";")[0], csrf.group(1)), "", 200);
       String logoutCookie = logoutResp.headers().firstValue("Set-Cookie").orElseThrow();
       check(logoutCookie.contains("; Secure"), "secure cookie on logout");
+    }
+  }
+
+  private static void verifyStandard443ReverseProxyChildProcess() throws Exception {
+    String javaBin = Path.of(System.getProperty("java.home"), "bin", "java").toString();
+    var pb =
+        new ProcessBuilder(
+            javaBin,
+            "-Xmx256m",
+            "-cp",
+            System.getProperty("java.class.path"),
+            "AdminControlPlaneRegression",
+            "--reverse-proxy-443-child");
+    pb.environment().put("P9_ADMIN_PASSWORD", TEST_PASSWORD);
+    pb.redirectErrorStream(true);
+    Process child = pb.start();
+    String output = new String(child.getInputStream().readAllBytes());
+    int code = child.waitFor();
+    check(code == 0, "reverse-proxy-443 child failed (" + code + "): " + output);
+  }
+
+  private static String extractSessionCookiePair(String rawResponse) {
+    Matcher matcher = Pattern.compile("(?im)^set-cookie:\\s*(P9=[^;\\r\\n]+)").matcher(rawResponse);
+    check(matcher.find(), "set-cookie P9 token present");
+    return matcher.group(1);
+  }
+
+  private static void verifyStandard443ReverseProxyChild() throws Exception {
+    String password = System.getenv("P9_ADMIN_PASSWORD");
+    check(password != null && password.length() >= 18, "reverse proxy child password env");
+    String loginBody = "user=admin&password=" + password;
+
+    // 1. Loopback bind + adminSecureCookie=true + adminHost=admin.example.com
+    int port1;
+    try (var probe = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
+      port1 = probe.getLocalPort();
+    }
+    System.setProperty("jfzr.p9.adminPort", Integer.toString(port1));
+    System.setProperty("jfzr.p9.adminBind", "127.0.0.1");
+    System.clearProperty("jfzr.p9.adminAllow");
+    System.setProperty("jfzr.p9.adminHost", "admin.example.com");
+    System.setProperty("jfzr.p9.adminSecureCookie", "true");
+    var dir1 = Files.createTempDirectory("p9-proxy443-loopback-");
+    try (var db = new Database(dir1.resolve("fixture.db").toString());
+        var api = AdminControlPlane.configured(db, new SessionManager())) {
+      check(api != null, "loopback 443 control plane started");
+      int boundPort = api.port();
+
+      String unauthSession = rawHttpGet(boundPort, "/api/session", "127.0.0.1", null, null);
+      check(
+          unauthSession.startsWith("HTTP/1.1 401"),
+          "secureCookie GET /api/session with Host: 127.0.0.1 passes host check (401, not 403)");
+      for (String allowedHost :
+          List.of(
+              "127.0.0.1",
+              "127.0.0.1:443",
+              "localhost",
+              "localhost:443",
+              "admin.example.com",
+              "admin.example.com:443")) {
+        check(
+            rawHttpGet(boundPort, allowedHost, null).startsWith("HTTP/1.1 200"),
+            "loopback secureCookie accepts Host: " + allowedHost);
+      }
+      check(
+          rawHttpGet(boundPort, "evil.example.com", null).startsWith("HTTP/1.1 403"),
+          "loopback secureCookie rejects unauthorized Host");
+
+      String ipLogin =
+          rawHttpPost(boundPort, "127.0.0.1", "https://127.0.0.1", "/api/login", loginBody);
+      check(
+          ipLogin.startsWith("HTTP/1.1 200") && hasHeaderIgnoreCase(ipLogin, "; secure"),
+          "POST /api/login with Host: 127.0.0.1 + Origin: https://127.0.0.1 succeeds with Secure cookie");
+
+      String hostLogin =
+          rawHttpPost(
+              boundPort, "admin.example.com", "https://admin.example.com", "/api/login", loginBody);
+      check(
+          hostLogin.startsWith("HTTP/1.1 200") && hasHeaderIgnoreCase(hostLogin, "; secure"),
+          "POST /api/login with Host: admin.example.com + Origin: https://admin.example.com succeeds");
+      String cookiePair = extractSessionCookiePair(hostLogin);
+      String authSession =
+          rawHttpGet(boundPort, "/api/session", "admin.example.com", null, cookiePair);
+      check(
+          authSession.startsWith("HTTP/1.1 200") && authSession.contains("SUPER_ADMIN"),
+          "authenticated GET /api/session with Host: admin.example.com succeeds");
+
+      String host443Login =
+          rawHttpPost(
+              boundPort,
+              "admin.example.com:443",
+              "https://admin.example.com",
+              "/api/login",
+              loginBody);
+      check(
+          host443Login.startsWith("HTTP/1.1 200") && hasHeaderIgnoreCase(host443Login, "; secure"),
+          "POST /api/login with Host: admin.example.com:443 + Origin: https://admin.example.com succeeds");
+
+      check(
+          rawHttpPost(
+                  boundPort, "127.0.0.1", "https://evil.example.com", "/api/login", loginBody)
+              .startsWith("HTTP/1.1 403"),
+          "cross-origin https://evil.example.com rejected with 403");
+      check(
+          rawHttpPost(
+                  boundPort,
+                  "admin.example.com",
+                  "http://admin.example.com",
+                  "/api/login",
+                  loginBody)
+              .startsWith("HTTP/1.1 403"),
+          "plaintext http origin rejected with 403");
+      check(
+          rawHttpPost(
+                  boundPort,
+                  "admin.example.com:443",
+                  "https://admin.example.com:443",
+                  "/api/login",
+                  loginBody)
+              .startsWith("HTTP/1.1 403"),
+          "explicit :443 in Origin rejected with 403 after normalization");
+    }
+
+    // 2. Loopback bind + adminSecureCookie=true without adminHost
+    int port2;
+    try (var probe = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
+      port2 = probe.getLocalPort();
+    }
+    System.setProperty("jfzr.p9.adminPort", Integer.toString(port2));
+    System.setProperty("jfzr.p9.adminBind", "127.0.0.1");
+    System.clearProperty("jfzr.p9.adminHost");
+    System.setProperty("jfzr.p9.adminSecureCookie", "true");
+    var dir2 = Files.createTempDirectory("p9-proxy443-nohost-");
+    try (var db = new Database(dir2.resolve("fixture.db").toString());
+        var api = AdminControlPlane.configured(db, new SessionManager())) {
+      check(api != null, "loopback 443 control plane without adminHost started");
+      int boundPort = api.port();
+      check(
+          rawHttpGet(boundPort, "127.0.0.1", null).startsWith("HTTP/1.1 200"),
+          "loopback without adminHost still allows Host: 127.0.0.1");
+      check(
+          rawHttpGet(boundPort, "admin.example.com", null).startsWith("HTTP/1.1 403"),
+          "loopback without adminHost rejects unconfigured admin.example.com");
+    }
+
+    // 3. 0.0.0.0 bind + adminSecureCookie=true + adminHost=admin.example.com
+    int port3;
+    try (var probe = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
+      port3 = probe.getLocalPort();
+    }
+    System.setProperty("jfzr.p9.adminPort", Integer.toString(port3));
+    System.setProperty("jfzr.p9.adminBind", "0.0.0.0");
+    System.setProperty("jfzr.p9.adminAllow", "127.0.0.1/32");
+    System.setProperty("jfzr.p9.adminHost", "admin.example.com");
+    System.setProperty("jfzr.p9.adminSecureCookie", "true");
+    var dir3 = Files.createTempDirectory("p9-proxy443-wildcard-");
+    try (var db = new Database(dir3.resolve("fixture.db").toString());
+        var api = AdminControlPlane.configured(db, new SessionManager())) {
+      check(api != null, "wildcard 443 control plane started");
+      int boundPort = api.port();
+      check(
+          rawHttpGet(boundPort, "admin.example.com", null).startsWith("HTTP/1.1 200"),
+          "0.0.0.0 secureCookie accepts portless adminHost");
+      check(
+          rawHttpPost(
+                  boundPort, "127.0.0.1:443", "https://127.0.0.1", "/api/login", loginBody)
+              .startsWith("HTTP/1.1 200"),
+          "0.0.0.0 secureCookie accepts 127.0.0.1:443 + https://127.0.0.1");
+      check(
+          rawHttpGet(boundPort, "localhost", null).startsWith("HTTP/1.1 403"),
+          "0.0.0.0 secureCookie rejects localhost");
     }
   }
 
