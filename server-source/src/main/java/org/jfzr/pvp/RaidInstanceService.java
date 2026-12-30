@@ -20,6 +20,7 @@ import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
+import org.jfzr.world.zenithboss.WorldBossQueries;
 
 public final class RaidInstanceService {
   public static final int OP_REFRESH_WORLD_BOSS = 0x1ABF;
@@ -362,6 +363,10 @@ public final class RaidInstanceService {
       return;
     }
     int op = packet.opcode();
+    if (op == OP_REFRESH_WORLD_BOSS) {
+      WorldBossQueries.handleRefreshWorldBoss(dao, characterId, session, overrides);
+      return;
+    }
     String account = session != null && session.account() != null ? session.account() : "";
     long accountId = Math.max(0L, characterId);
     if (op == OP_REQ_RAID_LIST || op == OP_REQ_JOIN_LIST || op == OP_REG_JOIN_LIST) {

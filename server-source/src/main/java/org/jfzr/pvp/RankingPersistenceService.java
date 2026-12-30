@@ -17,6 +17,7 @@ import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
+import org.jfzr.world.zenithboss.WorldBossQueries;
 
 public final class RankingPersistenceService {
   public static final int OP_MY_DPS = 0x0492;
@@ -313,6 +314,10 @@ public final class RankingPersistenceService {
       return;
     }
     int op = packet.opcode();
+    if (WorldBossQueries.supportsRankSystemOpcode(op)) {
+      WorldBossQueries.handleRankSystemPacket(dao, characterId, session, packet, overrides);
+      return;
+    }
     if (op == OP_GUILD_COMP_RANK || op == OP_GUILD_BOSS_RANK) {
       String mode = op == OP_GUILD_BOSS_RANK ? MODE_GUILD_BOSS : MODE_GUILD_COMPETITION;
       fillGuildOverrides(dao, characterId, mode, overrides);
@@ -325,11 +330,6 @@ public final class RankingPersistenceService {
       return;
     }
     fillZeroRankOverrides(overrides);
-    if (op == OP_WB_RESULT) {
-      overrides.put("Index", 0L);
-      overrides.put("HpPercent", 0L);
-      overrides.put("ClassType", 0);
-    }
   }
 
   public static void handleStageRank(

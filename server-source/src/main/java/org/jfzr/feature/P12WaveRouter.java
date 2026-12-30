@@ -271,7 +271,23 @@ public final class P12WaveRouter {
             });
       }
     }
+    emitPushPackets(clientSession, overrides, replySink);
     return true;
+  }
+
+  private static void emitPushPackets(
+      Session clientSession, Map<String, Object> overrides, Consumer<Packet> replySink) {
+    if (replySink == null || clientSession.channel() == null) {
+      return;
+    }
+    Object raw = overrides.get(org.jfzr.world.zenithboss.WorldBossQueries.PUSH_PACKETS_KEY);
+    if (raw instanceof List<?> packets) {
+      for (Object item : packets) {
+        if (item instanceof Packet pushPacket) {
+          replySink.accept(pushPacket);
+        }
+      }
+    }
   }
 
   private static P12WaveStateDao resolveStateDao(

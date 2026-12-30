@@ -12,21 +12,25 @@ import java.sql.SQLException;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.WeakHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.Phase8EconomyCodec;
 import org.jfzr.protocol.RoleListBuilder;
+import org.jfzr.session.Session;
 import org.slf4j.LoggerFactory;
 
 public final class WorldBossQueries {
   public static final int INFO = 0xc356;
   public static final int REWARD = 0x4bb9;
+  public static final String PUSH_PACKETS_KEY = "zenith.pushPackets";
   private static final long DOTNET_EPOCH_OFFSET_SECONDS = 62_135_596_800L;
   private static final ZoneOffset SERVER_CALENDAR = ZoneOffset.ofHours(8);
   private static final WeakHashMap<GameContext, Source> SOURCES = new WeakHashMap<>();
@@ -138,7 +142,22 @@ public final class WorldBossQueries {
     return WorldBossService.spawnForWindow(db, catalog, now, bossIndex, bossLevel);
   }
 
-  private static long toDotNetTicks(long epochSeconds) {
+  public static boolean supportsRankSystemOpcode(int opcode) {
+    return WorldBossRankRoutes.supportsRankSystemOpcode(opcode);
+  }
+
+  public static void handleRankSystemPacket(
+      P12WaveStateDao dao, int characterId, Session session, Packet packet,
+      Map<String, Object> overrides) {
+    WorldBossRankRoutes.handleRankSystemPacket(dao, characterId, session, packet, overrides);
+  }
+
+  public static void handleRefreshWorldBoss(
+      P12WaveStateDao dao, int characterId, Session session, Map<String, Object> overrides) {
+    WorldBossRankRoutes.handleRefreshWorldBoss(dao, characterId, session, overrides);
+  }
+
+  static long toDotNetTicks(long epochSeconds) {
     return (epochSeconds + DOTNET_EPOCH_OFFSET_SECONDS) * 10_000_000L;
   }
 
