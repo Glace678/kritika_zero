@@ -72,6 +72,8 @@ final class OpcodeCatalog {
   static final int OP_GATEWAY_SELECTION_D102 = 0xD102;
   static final int OP_GATEWAY_SELECTION_F707 = 0xF707;
   static final int OP_GATEWAY_COMMAND = 0x97DB;
+  static final int OP_LOGOFF = 0x7B9C;
+  static final int F_LOGOFF = 0xD925;
   static final int OP_QUEST_ABANDON = 0x008D;
   static final int OP_QUEST_COMPLETE = 0x0138;
   static final int OP_QUEST_NPC = 0xBB91;
@@ -108,6 +110,24 @@ final class OpcodeCatalog {
   static final int OP_INVENTORY_CHANGE_C89D = 0xC89D;
   static final int OP_INVENTORY_CHANGE_E4DA = 0xE4DA;
   static final int OP_ECONOMY_DYE = 0xE036;
+  static final int OP_CREATE_SECOND_PWD = 0x22E7;
+  static final int OP_DELETE_SECOND_PWD_RESET = 0x3B22;
+  static final int OP_RESET_SECOND_PWD = 0x6995;
+  static final int OP_CHANGE_SECOND_PWD = 0x85BE;
+  static final int OP_AUTH_SECOND_PWD = 0x9E2C;
+  static final int OP_DELETE_SECOND_PWD = 0xD30B;
+
+  static boolean isPreCharacterSecondPassword(int opcode) {
+    return switch (opcode) {
+      case OP_CREATE_SECOND_PWD,
+          OP_DELETE_SECOND_PWD_RESET,
+          OP_RESET_SECOND_PWD,
+          OP_CHANGE_SECOND_PWD,
+          OP_AUTH_SECOND_PWD,
+          OP_DELETE_SECOND_PWD -> true;
+      default -> false;
+    };
+  }
 
   static boolean isPreCharacterAllowed(int opcode) {
     return switch (opcode) {
@@ -122,7 +142,14 @@ final class OpcodeCatalog {
           OP_DELETE_PLAYER,
           OP_REQUEST_SERVER_TIME,
           OP_SECOND_PASSWORD,
+          OP_CREATE_SECOND_PWD,
+          OP_DELETE_SECOND_PWD_RESET,
+          OP_RESET_SECOND_PWD,
+          OP_CHANGE_SECOND_PWD,
+          OP_AUTH_SECOND_PWD,
+          OP_DELETE_SECOND_PWD,
           OP_GATEWAY_COMMAND,
+          OP_LOGOFF,
           OP_CASH_PRODUCT_LIST,
           0x80EA -> true;
       default -> false;
@@ -143,7 +170,8 @@ final class OpcodeCatalog {
           OP_GATEWAY_SELECTION_F707,
           OP_SWITCH_CHANNEL,
           OP_LIST_PLAYERS,
-          OP_GATEWAY_COMMAND -> true;
+          OP_GATEWAY_COMMAND,
+          OP_LOGOFF -> true;
       default -> false;
     };
   }
