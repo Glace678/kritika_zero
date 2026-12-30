@@ -304,7 +304,14 @@ public final class ZenithLedgerRegression {
             reforge_count INTEGER NOT NULL DEFAULT 1, updated_at INTEGER NOT NULL,
             PRIMARY KEY (character_id, instance_id, option_slot))
           """);
+      fx.exec("""
+          CREATE TABLE IF NOT EXISTS p12_equipment_given_name (
+            character_id INTEGER NOT NULL, item_serial INTEGER NOT NULL,
+            given_name TEXT NOT NULL, updated_at INTEGER NOT NULL,
+            PRIMARY KEY (character_id, item_serial))
+          """);
       long gearRow = fx.insert(1, 5, 2, 9201L, 3, 1);
+      fx.check(gearRow != 9201L, "fallback metadata test requires gearRow != item_serial");
       fx.exec("INSERT INTO solo_enhance_blessing(instance_id,character_id,misses) VALUES (?,1,4)", gearRow);
       fx.exec("INSERT INTO character_item_enchants(character_id,inventory_id,slot_index,enchant_id,scroll_item_id,applied_at) "
           + "VALUES (1,?,0,'ENCH_ATK_1','SCROLL_1',1000)", gearRow);
@@ -321,6 +328,8 @@ public final class ZenithLedgerRegression {
       fx.exec("INSERT INTO p12_dice_reforge_state(character_id,instance_id,option_slot,event_option_id,"
           + "reforge_count,updated_at) VALUES (1,?,0,'EVT_OPT_CRIT_DMG',3,1001),(1,?,1,'EVT_OPT_ATK_SPEED',5,1002)",
           gearRow, gearRow);
+      fx.exec("INSERT INTO p12_equipment_given_name(character_id,item_serial,given_name,updated_at) "
+          + "VALUES (1,9201,'Excalibur',1003)");
       long goldA0 = fx.value("SELECT gold FROM game_character WHERE id=1");
       long goldB0 = fx.value("SELECT gold FROM game_character WHERE id=2");
       long invCount0 = fx.value("SELECT count(*) FROM character_inventory");
@@ -359,6 +368,11 @@ public final class ZenithLedgerRegression {
           + "AND ((option_slot=0 AND event_option_id='EVT_OPT_CRIT_DMG' AND reforge_count=3 AND updated_at=1001) "
           + "OR (option_slot=1 AND event_option_id='EVT_OPT_ATK_SPEED' AND reforge_count=5 AND updated_at=1002))",
           gearRow) == 2L, "p12_dice_reforge_state exact values preserved on fallback transfer");
+      fx.check(fx.value("SELECT count(*) FROM p12_equipment_given_name WHERE character_id=2 "
+          + "AND item_serial=9201 AND given_name='Excalibur' AND updated_at=1003") == 1L
+          && fx.value("SELECT count(*) FROM p12_equipment_given_name WHERE character_id=1 "
+          + "AND item_serial=9201") == 0L,
+          "p12_equipment_given_name migrated by item_serial with zero seller orphan");
       fx.audit();
       return fx.checks();
     }

@@ -125,17 +125,23 @@ public final class TradeJournal {
         ledger.transfer(player(from), player(to), UnifiedGameLedgerRepository.item(definition), uid, qty, 0, qty);
       }
     }
-    migrateItemMetadata(connection, from, to, row);
+    migrateItemMetadata(connection, from, to, row, uid);
   }
 
-  private static void migrateItemMetadata(Connection connection, long from, long to, long row)
-      throws SQLException {
+  private static void migrateItemMetadata(
+      Connection connection, long from, long to, long row, long uid) throws SQLException {
     for (String[] entry : ITEM_METADATA_TABLES) {
       if (StockIdentity.table(connection, entry[0])) {
         String sql = "UPDATE " + entry[0] + " SET character_id=? WHERE " + entry[1]
             + "=? AND character_id=?";
         UnifiedGameLedgerRepository.update(connection, sql, to, row, from);
       }
+    }
+    if (StockIdentity.table(connection, "p12_equipment_given_name")) {
+      UnifiedGameLedgerRepository.update(
+          connection,
+          "UPDATE p12_equipment_given_name SET character_id=? WHERE item_serial=? AND character_id=?",
+          to, uid, from);
     }
   }
 }
