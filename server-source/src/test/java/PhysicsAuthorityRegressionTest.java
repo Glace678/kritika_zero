@@ -91,6 +91,16 @@ public final class PhysicsAuthorityRegressionTest {
     check(laterHit.hit() == 9 && laterHit.position().x() > 1.2, "subsequent move clipped");
   }
 
+  static void expectIllegalArgument(Runnable action, String expectedMessage, String label) {
+    try {
+      action.run();
+    } catch (IllegalArgumentException e) {
+      check(expectedMessage.equals(e.getMessage()), label + " message=" + e.getMessage());
+      return;
+    }
+    check(false, label + " should throw IllegalArgumentException");
+  }
+
   static void knockback() {
     for (double mass : new double[] {1, 35, 70, 120}) {
       for (boolean broken : new boolean[] {true, false}) {
@@ -99,6 +109,48 @@ public final class PhysicsAuthorityRegressionTest {
         close(h.deltaVelocity().x(), 35 * (broken ? 1 : .12) / mass);
       }
     }
+
+    expectIllegalArgument(
+        () -> new KnockbackLaunchSolver.Motion(Vec.ZERO, v(1, 0, 0), -10.0, false),
+        "motion",
+        "negative hold");
+    expectIllegalArgument(
+        () ->
+            new KnockbackLaunchSolver.Motion(
+                Vec.ZERO, v(1, 0, 0), Double.POSITIVE_INFINITY, false),
+        "motion",
+        "infinite hold");
+    expectIllegalArgument(
+        () -> new KnockbackLaunchSolver.Motion(Vec.ZERO, v(1, 0, 0), Double.NaN, false),
+        "motion",
+        "NaN hold");
+    expectIllegalArgument(
+        () -> new KnockbackLaunchSolver.Motion(null, v(1, 0, 0), 0.0, false),
+        "motion",
+        "null position");
+    expectIllegalArgument(
+        () -> new KnockbackLaunchSolver.Motion(Vec.ZERO, null, 0.0, false),
+        "motion",
+        "null velocity");
+    expectIllegalArgument(
+        () -> KnockbackLaunchSolver.tick(null, .01), "motion", "null motion tick");
+    expectIllegalArgument(
+        () -> KnockbackLaunchSolver.impact(v(35, 70, 0), Double.MIN_VALUE, false, false),
+        "mass",
+        "tiny mass MIN_VALUE");
+    expectIllegalArgument(
+        () -> KnockbackLaunchSolver.impact(v(35, 70, 0), 1e-320, true, false),
+        "mass",
+        "tiny mass 1e-320 armored");
+    expectIllegalArgument(
+        () -> KnockbackLaunchSolver.impact(null, 70, false, false),
+        "momentum",
+        "null momentum");
+
+    var negZeroHold =
+        KnockbackLaunchSolver.tick(
+            new KnockbackLaunchSolver.Motion(Vec.ZERO, v(6, 3, 0), -0.0, false), .01);
+    check(negZeroHold.hold() >= 0.0, "negative zero hold accepted");
 
     var m = new KnockbackLaunchSolver.Motion(Vec.ZERO, v(6, 3, 0), 0, false);
     int held = 0;

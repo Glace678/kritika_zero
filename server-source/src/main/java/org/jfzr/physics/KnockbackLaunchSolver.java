@@ -6,14 +6,23 @@
 package org.jfzr.physics;
 
 public final class KnockbackLaunchSolver {
-  public record Motion(Vec position, Vec velocity, double hold, boolean apexReached) {}
+  public record Motion(Vec position, Vec velocity, double hold, boolean apexReached) {
+    public Motion {
+      if (position == null || velocity == null || !Double.isFinite(hold) || hold < 0.0) {
+        throw new IllegalArgumentException("motion");
+      }
+    }
+  }
 
   public record Exchange(Vec deltaVelocity, Vec absorbed) {}
 
   private KnockbackLaunchSolver() {}
 
   public static Exchange impact(Vec momentum, double mass, boolean armored, boolean broken) {
-    if (!(mass > 0) || !Double.isFinite(mass)) {
+    if (momentum == null) {
+      throw new IllegalArgumentException("momentum");
+    }
+    if (!(mass > 0.0) || !Double.isFinite(mass) || !Double.isFinite(1.0 / mass)) {
       throw new IllegalArgumentException("mass");
     }
 
@@ -22,8 +31,8 @@ public final class KnockbackLaunchSolver {
   }
 
   public static Motion tick(Motion motion, double dt) {
-    if (!(dt > 0 && dt <= .1)) {
-      throw new IllegalArgumentException("physics step");
+    if (motion == null || !(dt > 0 && dt <= .1)) {
+      throw new IllegalArgumentException(motion == null ? "motion" : "physics step");
     }
 
     Vec v = motion.velocity;
