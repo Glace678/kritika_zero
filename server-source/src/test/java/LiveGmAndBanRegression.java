@@ -1337,6 +1337,7 @@ public final class LiveGmAndBanRegression {
             csrf,
             form("action", "mute", "id", "10", "seconds", "0"));
     ok(unmuteRes.statusCode() == 200 && !ServerTuning.silenced(db, 10), "unmute active");
+    verifyMuteColdCacheAuditAndConcurrency(db, adminClient, base, aCookie, csrf);
     var bcRes =
         post(
             adminClient,
@@ -1345,6 +1346,95 @@ public final class LiveGmAndBanRegression {
             csrf,
             form("action", "broadcast", "message", "服务器将在 5 分钟后维护"));
     ok(bcRes.statusCode() == 200, "broadcast ok");
+  }
+
+  private static void verifyMuteColdCacheAuditAndConcurrency(
+      Database db, HttpClient adminClient, String base, String aCookie, String csrf)
+      throws Exception {
+    long presetUntil = 9999999999L;
+    try (var conn = db.open()) {
+      AdminSupport.update(
+          conn,
+          "INSERT INTO p9_character_mutes(character_id,mute_until,updated_at,updated_by) "
+              + "VALUES(?,?,?,?) ON CONFLICT(character_id) DO UPDATE SET "
+              + "mute_until=excluded.mute_until,updated_at=excluded.updated_at,"
+              + "updated_by=excluded.updated_by",
+          10L,
+          presetUntil,
+          AdminSupport.now(),
+          "external_seed");
+    }
+    ok(!ServerTuning.silenced(db, 10), "cold cache does not contain seeded mute");
+    var clearColdRes =
+        post(
+            adminClient,
+            base + "/api/gm",
+            aCookie,
+            csrf,
+            form("action", "mute", "id", "10", "seconds", "0"));
+    ok(clearColdRes.statusCode() == 200 && !ServerTuning.silenced(db, 10), "clear cold mute ok");
+    try (var conn = db.open()) {
+      var auditRows =
+          AdminSupport.rows(
+              conn,
+              "SELECT before_json, after_json FROM p9_admin_audit_log "
+                  + "WHERE action='mute' AND target='char:10' ORDER BY id DESC LIMIT 1");
+      ok(auditRows.size() == 1, "cold mute audit row exists");
+      ok(
+          ("{\"mute_until\":" + presetUntil + "}").equals(auditRows.get(0).get("before_json")),
+          "cold cache mute audit before_json matches DB preset");
+      ok(
+          "{\"mute_until\":0}".equals(auditRows.get(0).get("after_json")),
+          "cold cache mute audit after_json is 0");
+    }
+
+    ExecutorService pool = Executors.newFixedThreadPool(8);
+    try {
+      for (int round = 0; round < 12; round++) {
+        CountDownLatch start = new CountDownLatch(1);
+        List<Future<HttpResponse<String>>> futures = new ArrayList<>();
+        for (int i = 0; i < 8; i++) {
+          String secs = (i % 2 == 0) ? "300" : "0";
+          futures.add(
+              pool.submit(
+                  () -> {
+                    start.await();
+                    return post(
+                        adminClient,
+                        base + "/api/gm",
+                        aCookie,
+                        csrf,
+                        form("action", "mute", "id", "10", "seconds", secs));
+                  }));
+        }
+        start.countDown();
+        for (var f : futures) {
+          ok(f.get().statusCode() == 200, "concurrent mute/unmute 200");
+        }
+        boolean dbSilenced;
+        try (var conn = db.open()) {
+          var muteRows =
+              AdminSupport.rows(
+                  conn, "SELECT mute_until FROM p9_character_mutes WHERE character_id=?", 10L);
+          dbSilenced =
+              !muteRows.isEmpty()
+                  && ((Number) muteRows.get(0).get("mute_until")).longValue() > AdminSupport.now();
+        }
+        ok(
+            ServerTuning.silenced(db, 10) == dbSilenced,
+            "concurrent mute/unmute cache matches DB on round " + round);
+      }
+    } finally {
+      pool.shutdownNow();
+    }
+    var cleanupRes =
+        post(
+            adminClient,
+            base + "/api/gm",
+            aCookie,
+            csrf,
+            form("action", "mute", "id", "10", "seconds", "0"));
+    ok(cleanupRes.statusCode() == 200 && !ServerTuning.silenced(db, 10), "cleanup unmute ok");
   }
 
   private static void verifyTemporaryBanLifecycle(

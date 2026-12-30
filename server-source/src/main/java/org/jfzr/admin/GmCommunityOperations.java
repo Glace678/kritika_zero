@@ -105,19 +105,41 @@ final class GmCommunityOperations {
         actor);
   }
 
+  private record MuteOutcome(long auditId, long until) {}
+
+  private static long readMuteUntil(Connection connection, long charId) throws SQLException {
+    try (var statement =
+            prepare(
+                connection,
+                "SELECT mute_until FROM p9_character_mutes WHERE character_id=?",
+                charId);
+        var rs = statement.executeQuery()) {
+      return rs.next() ? rs.getLong(1) : 0L;
+    }
+  }
+
+  private void applyMuteCache(long charId, MuteOutcome committed) {
+    if (committed.auditId() < 0L) {
+      return;
+    }
+    if (committed.until() == 0L) {
+      services.tuning().mutes.remove(charId);
+    } else {
+      services.tuning().mutes.put(charId, committed.until());
+    }
+  }
+
   Map<String, Object> muteCharacter(AdminAuth.Login user, Map<String, String> args)
       throws Exception {
     long charId = number(args, "id", 1, Integer.MAX_VALUE);
     long seconds = number(args, "seconds", 0, 86400 * 30);
-    long prev = services.tuning().mutes.getOrDefault(charId, 0L);
-    long nowTs = now();
-    long until = seconds == 0 ? 0L : nowTs + seconds;
 
-    long auditId =
+    MuteOutcome outcome =
         services.sql().write(
             true,
             connection -> {
               GmDataOperations.ensureSchema(connection);
+              long prev = readMuteUntil(connection, charId);
               if (user.role() != AdminAuth.Role.SUPER_ADMIN
                   && GmEnforcementGuards.isProtectedCharacter(
                       connection, services.sessions(), charId)) {
@@ -129,25 +151,25 @@ final class GmCommunityOperations {
                     Map.of("mute_until", prev),
                     Map.of("denied", true, "reason", "protected_super_admin_target"),
                     null);
-                return -1L;
+                return new MuteOutcome(-1L, 0L);
               }
+              long nowTs = now();
+              long until = seconds == 0 ? 0L : nowTs + seconds;
               persistMute(connection, charId, until, nowTs, user.user());
-              return services.audit().append(
-                  connection,
-                  user,
-                  "mute",
-                  "char:" + charId,
-                  Map.of("mute_until", prev),
-                  Map.of("mute_until", until),
-                  null);
-            });
-    if (auditId < 0) {
+              long auditId =
+                  services.audit().append(
+                      connection,
+                      user,
+                      "mute",
+                      "char:" + charId,
+                      Map.of("mute_until", prev),
+                      Map.of("mute_until", until),
+                      null);
+              return new MuteOutcome(auditId, until);
+            },
+            committed -> applyMuteCache(charId, committed));
+    if (outcome.auditId() < 0) {
       throw new AdminAuth.Denied(403);
-    }
-    if (until == 0) {
-      services.tuning().mutes.remove(charId);
-    } else {
-      services.tuning().mutes.put(charId, until);
     }
     return Map.of(
         "ok",
@@ -157,9 +179,9 @@ final class GmCommunityOperations {
         "characterId",
         charId,
         "muteUntil",
-        until,
+        outcome.until(),
         "auditId",
-        auditId);
+        outcome.auditId());
   }
 
   static Packet buildNoticePacket(String actor, String message) {
