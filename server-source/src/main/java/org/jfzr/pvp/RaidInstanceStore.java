@@ -394,11 +394,423 @@ final class RaidInstanceStore {
 
   record NextLeader(int characterId, long accountId) {}
 
+  record RaidDetail(
+      int raidSerial,
+      String title,
+      String regionId,
+      int leaderId,
+      long leaderAccountId,
+      String state,
+      int currentPhase,
+      int maxPhases,
+      boolean isRecruit,
+      int progressPoint,
+      long createdAt,
+      long updatedAt,
+      int memberCount) {}
+
+  record MemberRow(
+      int raidSerial,
+      int characterId,
+      long accountId,
+      String playerName,
+      int classType,
+      int level,
+      int partyIndex,
+      boolean isReady,
+      boolean inWaitingVillage,
+      int memberState,
+      long damageDealt,
+      long joinedAt) {
+    int wireMemberState() {
+      if (memberState <= 0) {
+        return 0;
+      }
+      return isReady ? 2 : 1;
+    }
+  }
+
+  record RequesterRow(
+      int raidSerial,
+      int characterId,
+      long accountId,
+      String playerName,
+      String regionId,
+      int level,
+      int classType,
+      long requestedAt) {}
+
+  record LeaveOutcome(boolean removed, long newLeaderAccountId) {}
+
   static void deleteJoinRequester(Connection conn, int characterId) throws SQLException {
     try (PreparedStatement ps = conn.prepareStatement("DELETE FROM raid_join_requester WHERE character_id=?")) {
       ps.setInt(1, characterId);
       ps.executeUpdate();
     }
+  }
+
+  static int deleteJoinRequester(Connection conn, int characterId, int raidSerial, String regionId)
+      throws SQLException {
+    if (raidSerial > 0) {
+      try (PreparedStatement ps = conn.prepareStatement(
+          "DELETE FROM raid_join_requester WHERE character_id=? AND raid_serial=?")) {
+        ps.setInt(1, characterId);
+        ps.setInt(2, raidSerial);
+        return ps.executeUpdate();
+      }
+    }
+    if (regionId != null && !regionId.isBlank()) {
+      try (PreparedStatement ps = conn.prepareStatement(
+          "DELETE FROM raid_join_requester WHERE character_id=? AND region_id=?")) {
+        ps.setInt(1, characterId);
+        ps.setString(2, regionId);
+        return ps.executeUpdate();
+      }
+    }
+    try (PreparedStatement ps = conn.prepareStatement("DELETE FROM raid_join_requester WHERE character_id=?")) {
+      ps.setInt(1, characterId);
+      return ps.executeUpdate();
+    }
+  }
+
+  static void upsertJoinRequester(
+      Connection conn, int raidSerial, int characterId, long accountId, String playerName,
+      String regionId, int level, int classType, long now) throws SQLException {
+    String sql = "INSERT INTO raid_join_requester(raid_serial,character_id,account_id,"
+        + "player_name,region_id,level,class_type,requested_at) VALUES(?,?,?,?,?,?,?,?) "
+        + "ON CONFLICT(raid_serial,character_id) DO UPDATE SET "
+        + "account_id=excluded.account_id, player_name=excluded.player_name, "
+        + "region_id=excluded.region_id, level=excluded.level, class_type=excluded.class_type, "
+        + "requested_at=excluded.requested_at";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, Math.max(0, raidSerial));
+      ps.setInt(2, characterId);
+      ps.setLong(3, accountId);
+      ps.setString(4, playerName == null ? "" : playerName);
+      ps.setString(5, regionId == null ? "" : regionId);
+      ps.setInt(6, Math.max(1, level));
+      ps.setInt(7, classType);
+      ps.setLong(8, now);
+      ps.executeUpdate();
+    }
+  }
+
+  static RequesterRow loadRequester(Connection conn, int raidSerial, int characterId) throws SQLException {
+    String sql = raidSerial > 0
+        ? "SELECT raid_serial,character_id,account_id,player_name,region_id,level,class_type,requested_at "
+            + "FROM raid_join_requester WHERE character_id=? AND (raid_serial=? OR raid_serial=0) "
+            + "ORDER BY raid_serial DESC LIMIT 1"
+        : "SELECT raid_serial,character_id,account_id,player_name,region_id,level,class_type,requested_at "
+            + "FROM raid_join_requester WHERE character_id=? ORDER BY requested_at DESC LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, characterId);
+      if (raidSerial > 0) {
+        ps.setInt(2, raidSerial);
+      }
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? readRequesterRow(rs) : null;
+      }
+    }
+  }
+
+  static int countRequestersReadOnly(Connection conn, int raidSerial, String regionId) throws SQLException {
+    if (!PvpMatchService.hasTable(conn, "raid_join_requester")) {
+      return 0;
+    }
+    boolean hasRegion = regionId != null && !regionId.isBlank();
+    StringBuilder sql = new StringBuilder("SELECT COUNT(*) FROM raid_join_requester WHERE 1=1");
+    if (raidSerial > 0) {
+      sql.append(" AND raid_serial=?");
+    }
+    if (hasRegion) {
+      sql.append(" AND region_id=?");
+    }
+    try (PreparedStatement ps = conn.prepareStatement(sql.toString())) {
+      int idx = 1;
+      if (raidSerial > 0) {
+        ps.setInt(idx++, raidSerial);
+      }
+      if (hasRegion) {
+        ps.setString(idx, regionId);
+      }
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
+    }
+  }
+
+  static List<RequesterRow> listRequestersReadOnly(
+      Connection conn, int raidSerial, String regionId, int offset, int limit) throws SQLException {
+    if (!PvpMatchService.hasTable(conn, "raid_join_requester") || limit <= 0) {
+      return List.of();
+    }
+    boolean hasRegion = regionId != null && !regionId.isBlank();
+    StringBuilder sql = new StringBuilder(
+        "SELECT raid_serial,character_id,account_id,player_name,region_id,level,class_type,requested_at "
+            + "FROM raid_join_requester WHERE 1=1");
+    if (raidSerial > 0) {
+      sql.append(" AND raid_serial=?");
+    }
+    if (hasRegion) {
+      sql.append(" AND region_id=?");
+    }
+    sql.append(" ORDER BY requested_at ASC, character_id ASC LIMIT ? OFFSET ?");
+    List<RequesterRow> rows = new ArrayList<>();
+    try (PreparedStatement ps = conn.prepareStatement(sql.toString())) {
+      int idx = 1;
+      if (raidSerial > 0) {
+        ps.setInt(idx++, raidSerial);
+      }
+      if (hasRegion) {
+        ps.setString(idx++, regionId);
+      }
+      ps.setInt(idx++, Math.min(100, limit));
+      ps.setInt(idx, Math.max(0, offset));
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          rows.add(readRequesterRow(rs));
+        }
+      }
+    }
+    return rows;
+  }
+
+  private static RequesterRow readRequesterRow(ResultSet rs) throws SQLException {
+    return new RequesterRow(
+        rs.getInt(1), rs.getInt(2), rs.getLong(3), rs.getString(4),
+        rs.getString(5), rs.getInt(6), rs.getInt(7), rs.getLong(8));
+  }
+
+  static RaidDetail loadRaidDetail(Connection conn, int raidSerial) throws SQLException {
+    String sql = "SELECT r.raid_serial, r.title, r.region_id, r.leader_id, r.leader_account_id, "
+        + "r.state, r.current_phase, r.max_phases, r.is_recruit, r.progress_point, "
+        + "r.created_at, r.updated_at, "
+        + "(SELECT COUNT(*) FROM raid_member m WHERE m.raid_serial=r.raid_serial) "
+        + "FROM raid_instance r WHERE r.raid_serial=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, raidSerial);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? readRaidDetail(rs) : null;
+      }
+    }
+  }
+
+  static int countRaidsReadOnly(Connection conn, String regionId) throws SQLException {
+    boolean hasRegion = regionId != null && !regionId.isBlank();
+    String sql = hasRegion
+        ? "SELECT COUNT(*) FROM raid_instance WHERE state NOT IN ('DISBANDED') AND region_id=?"
+        : "SELECT COUNT(*) FROM raid_instance WHERE state NOT IN ('DISBANDED')";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      if (hasRegion) {
+        ps.setString(1, regionId);
+      }
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
+    }
+  }
+
+  static List<RaidDetail> listRaidDetailsReadOnly(
+      Connection conn, String regionId, int offset, int limit) throws SQLException {
+    if (limit <= 0) {
+      return List.of();
+    }
+    boolean hasRegion = regionId != null && !regionId.isBlank();
+    String sql = "SELECT r.raid_serial, r.title, r.region_id, r.leader_id, r.leader_account_id, "
+        + "r.state, r.current_phase, r.max_phases, r.is_recruit, r.progress_point, "
+        + "r.created_at, r.updated_at, "
+        + "(SELECT COUNT(*) FROM raid_member m WHERE m.raid_serial=r.raid_serial) "
+        + "FROM raid_instance r WHERE r.state NOT IN ('DISBANDED')"
+        + (hasRegion ? " AND r.region_id=?" : "")
+        + " ORDER BY r.raid_serial DESC LIMIT ? OFFSET ?";
+    List<RaidDetail> rows = new ArrayList<>();
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      int idx = 1;
+      if (hasRegion) {
+        ps.setString(idx++, regionId);
+      }
+      ps.setInt(idx++, Math.min(100, limit));
+      ps.setInt(idx, Math.max(0, offset));
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          rows.add(readRaidDetail(rs));
+        }
+      }
+    }
+    return rows;
+  }
+
+  private static RaidDetail readRaidDetail(ResultSet rs) throws SQLException {
+    return new RaidDetail(
+        rs.getInt(1), rs.getString(2), rs.getString(3), rs.getInt(4), rs.getLong(5),
+        rs.getString(6), rs.getInt(7), rs.getInt(8), rs.getInt(9) != 0, rs.getInt(10),
+        rs.getLong(11), rs.getLong(12), rs.getInt(13));
+  }
+
+  static List<MemberRow> loadMembers(Connection conn, int raidSerial) throws SQLException {
+    String sql = "SELECT raid_serial,character_id,account_id,player_name,class_type,level,"
+        + "party_index,is_ready,in_waiting_village,member_state,damage_dealt,joined_at "
+        + "FROM raid_member WHERE raid_serial=? ORDER BY joined_at ASC, character_id ASC";
+    List<MemberRow> members = new ArrayList<>();
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, raidSerial);
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          members.add(readMemberRow(rs));
+        }
+      }
+    }
+    return members;
+  }
+
+  static MemberRow loadMember(Connection conn, int raidSerial, int characterId) throws SQLException {
+    String sql = "SELECT raid_serial,character_id,account_id,player_name,class_type,level,"
+        + "party_index,is_ready,in_waiting_village,member_state,damage_dealt,joined_at "
+        + "FROM raid_member WHERE raid_serial=? AND character_id=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, raidSerial);
+      ps.setInt(2, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? readMemberRow(rs) : null;
+      }
+    }
+  }
+
+  private static MemberRow readMemberRow(ResultSet rs) throws SQLException {
+    return new MemberRow(
+        rs.getInt(1), rs.getInt(2), rs.getLong(3), rs.getString(4), rs.getInt(5), rs.getInt(6),
+        rs.getInt(7), rs.getInt(8) != 0, rs.getInt(9) != 0, rs.getInt(10), rs.getLong(11),
+        rs.getLong(12));
+  }
+
+  static boolean updateRaidMeta(
+      Connection conn, int raidSerial, int leaderId, String title, boolean isRecruit, long now)
+      throws SQLException {
+    String sql = "UPDATE raid_instance SET title=?, is_recruit=?, updated_at=? "
+        + "WHERE raid_serial=? AND leader_id=? AND state IN ('RECRUITING','IN_PROGRESS')";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, title);
+      ps.setInt(2, isRecruit ? 1 : 0);
+      ps.setLong(3, now);
+      ps.setInt(4, raidSerial);
+      ps.setInt(5, leaderId);
+      return ps.executeUpdate() == 1;
+    }
+  }
+
+  static boolean updateMemberParty(Connection conn, int raidSerial, int targetId, int partyIndex)
+      throws SQLException {
+    try (PreparedStatement ps = conn.prepareStatement(
+        "UPDATE raid_member SET party_index=? WHERE raid_serial=? AND character_id=?")) {
+      ps.setInt(1, partyIndex);
+      ps.setInt(2, raidSerial);
+      ps.setInt(3, targetId);
+      return ps.executeUpdate() == 1;
+    }
+  }
+
+  static boolean setMemberActive(Connection conn, int raidSerial, int characterId) throws SQLException {
+    try (PreparedStatement ps = conn.prepareStatement(
+        "UPDATE raid_member SET member_state=1 WHERE raid_serial=? AND character_id=?")) {
+      ps.setInt(1, raidSerial);
+      ps.setInt(2, characterId);
+      return ps.executeUpdate() == 1;
+    }
+  }
+
+  static long changeLeaderByTarget(
+      Connection conn, int raidSerial, int actorLeaderId, long targetIdOrAccount, long now)
+      throws SQLException {
+    if (!isLeader(conn, raidSerial, actorLeaderId)) {
+      return 0L;
+    }
+    String sql = "SELECT character_id, account_id FROM raid_member WHERE raid_serial=? "
+        + "AND (account_id=? OR character_id=?) AND character_id<>? LIMIT 1";
+    int nextChar = 0;
+    long nextAcc = 0L;
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, raidSerial);
+      ps.setLong(2, targetIdOrAccount);
+      ps.setLong(3, targetIdOrAccount);
+      ps.setInt(4, actorLeaderId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (rs.next()) {
+          nextChar = rs.getInt(1);
+          nextAcc = rs.getLong(2);
+        }
+      }
+    }
+    if (nextChar <= 0) {
+      return 0L;
+    }
+    transferLeader(conn, raidSerial, new NextLeader(nextChar, nextAcc), now);
+    return nextAcc;
+  }
+
+  static boolean kickMember(Connection conn, int raidSerial, int actorLeaderId, int targetId)
+      throws SQLException {
+    if (targetId <= 0 || targetId == actorLeaderId || !isLeader(conn, raidSerial, actorLeaderId)) {
+      return false;
+    }
+    try (PreparedStatement ps = conn.prepareStatement(
+        "DELETE FROM raid_member WHERE raid_serial=? AND character_id=?")) {
+      ps.setInt(1, raidSerial);
+      ps.setInt(2, targetId);
+      return ps.executeUpdate() == 1;
+    }
+  }
+
+  static List<Integer> removeTimeoutMembers(Connection conn, int raidSerial, long now)
+      throws SQLException {
+    List<Integer> removed = new ArrayList<>();
+    try (PreparedStatement ps = conn.prepareStatement(
+        "SELECT character_id FROM raid_member WHERE raid_serial=? AND member_state=0 ORDER BY character_id ASC")) {
+      ps.setInt(1, raidSerial);
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          removed.add(rs.getInt(1));
+        }
+      }
+    }
+    if (removed.isEmpty()) {
+      return removed;
+    }
+    RaidStateInfo info = loadRaidStateInfo(conn, raidSerial);
+    boolean leaderRemoved = info != null && removed.contains(info.leaderId());
+    try (PreparedStatement del = conn.prepareStatement(
+        "DELETE FROM raid_member WHERE raid_serial=? AND member_state=0")) {
+      del.setInt(1, raidSerial);
+      del.executeUpdate();
+    }
+    if (leaderRemoved) {
+      transferLeaderOrDisband(conn, raidSerial, now);
+    }
+    return removed;
+  }
+
+  static LeaveOutcome leaveRaidWithOutcome(
+      Connection conn, int raidSerial, int characterId, long now) throws SQLException {
+    boolean wasLeader = isLeader(conn, raidSerial, characterId);
+    int removed;
+    try (PreparedStatement ps = conn.prepareStatement(
+        "DELETE FROM raid_member WHERE raid_serial=? AND character_id=?")) {
+      ps.setInt(1, raidSerial);
+      ps.setInt(2, characterId);
+      removed = ps.executeUpdate();
+    }
+    if (removed == 0) {
+      return new LeaveOutcome(false, 0L);
+    }
+    if (!wasLeader) {
+      return new LeaveOutcome(true, 0L);
+    }
+    NextLeader next = findNextMember(conn, raidSerial);
+    if (next != null) {
+      transferLeader(conn, raidSerial, next, now);
+      return new LeaveOutcome(true, next.accountId());
+    }
+    disbandRaid(conn, raidSerial, now);
+    return new LeaveOutcome(true, 0L);
   }
 
   static RaidStateInfo loadRaidStateInfo(Connection conn, int raidSerial) throws SQLException {

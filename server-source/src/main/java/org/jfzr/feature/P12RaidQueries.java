@@ -6,7 +6,6 @@ package org.jfzr.feature;
 
 import java.sql.Connection;
 import java.sql.SQLException;
-import java.util.List;
 import java.util.Map;
 import java.util.function.Consumer;
 import org.jfzr.data.dao.P12WaveStateDao;
@@ -36,6 +35,12 @@ public final class P12RaidQueries {
 
   public static void respond(
       P12WaveStateDao stateDao, P12BinaryWireCodec.RouteSchema schema, Consumer<Packet> sink) {
+    respond(stateDao, schema, null, sink);
+  }
+
+  public static void respond(
+      P12WaveStateDao stateDao, P12BinaryWireCodec.RouteSchema schema, Packet request,
+      Consumer<Packet> sink) {
     if (sink == null || schema == null) {
       return;
     }
@@ -43,11 +48,9 @@ public final class P12RaidQueries {
       respond(schema, sink);
       return;
     }
-    List<RaidInstanceService.RaidSummary> raids = RaidInstanceService.listRaidsReadOnly(stateDao, 50);
-    sink.accept(P12BinaryWireCodec.encodeReply(schema, Map.of(
-        "IsSuccess", true,
-        "CurrentPage", 1L,
-        "TotalPage", raids.isEmpty() ? 0 : 1)));
+    byte[] body = request == null ? null : request.body();
+    Map<String, Object> overrides = RaidInstanceService.queryRaidListOverridesReadOnly(stateDao, body);
+    sink.accept(P12BinaryWireCodec.encodeReply(schema, overrides));
   }
 
   private static boolean hasAuthoritativeRaidTable(P12WaveStateDao stateDao) {
