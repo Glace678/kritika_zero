@@ -156,6 +156,8 @@ public final class LiveGmAndBanRegression {
       verifyLoginAuditFailureRollsBackSessionAndOmitsCookie(dir, sessions);
       verifyConcurrentMuteAndReloadConsistency(dir, sessions);
       verifyMailQuotaRestartAndRollbackConsistency(dir, sessions);
+      verifyAtomicPolicySnapshotConcurrency(dir, sessions);
+      verifyReadOnlyDbFailSafeKick(dir, sessions);
     } finally {
       cleanFixture(dir);
     }
@@ -4807,6 +4809,184 @@ public final class LiveGmAndBanRegression {
                 csrf,
                 form("action", "send_mail", "owner", "10", "title", "满额超限", "gold", "10"));
         ok(eleventhRes.statusCode() == 400, "11th send_mail rejected 400 after full 10 succeeded");
+      }
+    }
+  }
+
+  private static void verifyAtomicPolicySnapshotConcurrency(Path dir, SessionManager sessions)
+      throws Exception {
+    Path dbFile = dir.resolve("atomic-policy-snapshot.db");
+    var bindMethod = ServerTuning.class.getDeclaredMethod("bind", Database.class, ServerTuning.class);
+    bindMethod.setAccessible(true);
+    var removeMethod = ServerTuning.class.getDeclaredMethod("remove", Database.class);
+    removeMethod.setAccessible(true);
+    var replaceMethod = ServerTuning.class.getDeclaredMethod("replaceSnapshot", Map.class);
+    replaceMethod.setAccessible(true);
+
+    Map<String, Double> lowThresholds =
+        Map.of(
+            "observe", 10.0,
+            "correct", 20.0,
+            "quarantine", 30.0,
+            "suspend", 40.0,
+            "enforce", 0.0);
+    Map<String, Double> highThresholds =
+        Map.of(
+            "observe", 100.0,
+            "correct", 200.0,
+            "quarantine", 300.0,
+            "suspend", 400.0,
+            "enforce", 0.0);
+
+    try (Database snapDb = new Database(dbFile.toString())) {
+      snapDb.applySchema();
+      var tuning = new ServerTuning();
+      replaceMethod.invoke(tuning, lowThresholds);
+      bindMethod.invoke(null, snapDb, tuning);
+      var stop = new java.util.concurrent.atomic.AtomicBoolean(false);
+      var writerErrors = new ConcurrentLinkedQueue<Throwable>();
+      Thread writer =
+          new Thread(
+              () -> {
+                boolean flip = false;
+                while (!stop.get()) {
+                  try {
+                    replaceMethod.invoke(tuning, flip ? highThresholds : lowThresholds);
+                    flip = !flip;
+                  } catch (Throwable ex) {
+                    writerErrors.add(ex);
+                    break;
+                  }
+                }
+              });
+      writer.start();
+
+      Session geoSession = new Session(sessions.nextId(), null, Stage.GAME);
+      geoSession.account("atomic_geo_tester");
+      geoSession.characterId(7001);
+      int tornPolicyCount = 0;
+      int silentBypassCount = 0;
+      try {
+        for (int i = 0; i < 40_000; i++) {
+          try {
+            FairPlayEnforcementEngine.Policy p = FairPlayReportBridge.policyFor(snapDb);
+            boolean matchesLow =
+                p.watch() == 10.0
+                    && p.correct() == 20.0
+                    && p.quarantine() == 30.0
+                    && p.suspend() == 40.0;
+            boolean matchesHigh =
+                p.watch() == 100.0
+                    && p.correct() == 200.0
+                    && p.quarantine() == 300.0
+                    && p.suspend() == 400.0;
+            if (!matchesLow && !matchesHigh) {
+              tornPolicyCount++;
+            }
+          } catch (IllegalArgumentException ex) {
+            tornPolicyCount++;
+          }
+        }
+        for (int i = 0; i < 1_000; i++) {
+          Signal sig = FairPlayReportBridge.recordGeometryViolation(snapDb, geoSession);
+          if (sig == null || sig.allowedEvent()) {
+            silentBypassCount++;
+          }
+        }
+      } finally {
+        stop.set(true);
+        writer.join(5_000);
+        FairPlayReportBridge.clear(geoSession);
+        removeMethod.invoke(null, snapDb);
+      }
+      ok(writerErrors.isEmpty(), "snapshot writer had zero errors: " + writerErrors);
+      ok(tornPolicyCount == 0, "atomic policyFor observed zero torn snapshots got=" + tornPolicyCount);
+      ok(
+          silentBypassCount == 0,
+          "recordGeometryViolation observed zero Signal.OK silent bypasses got=" + silentBypassCount);
+    }
+  }
+
+  private static void verifyReadOnlyDbFailSafeKick(Path dir, SessionManager sessions)
+      throws Exception {
+    Path dbFile = dir.resolve("readonly-kick.db");
+    try (Database seedDb = new Database(dbFile.toString())) {
+      seedDb.applySchema();
+      try (var conn = seedDb.open()) {
+        FairPlayBanStore.ensureSchema(conn);
+        FairPlayEnforcementEngine.createJournal(conn);
+      }
+    }
+    String prevEnforce = System.getProperty("jfzr.p9.fairplayEnforce");
+    try (Database roDb = Database.readOnlySnapshot(dbFile, SoloBalance.VANILLA)) {
+      ok(roDb.isReadOnlySnapshot(), "opened true read-only snapshot database");
+
+      // 1. FairPlayReportBridge: enforce=true + QUARANTINE on read-only DB kicks & records observation
+      System.setProperty("jfzr.p9.fairplayEnforce", "true");
+      EmbeddedChannel bridgeChannel = new EmbeddedChannel();
+      Session bridgeSession = new Session(sessions.nextId(), bridgeChannel, Stage.GAME);
+      bridgeSession.account("ro_bridge_cheater");
+      bridgeSession.characterId(8101);
+      long obsBefore = SessionObservations.revision(roDb);
+      Signal geoSig = FairPlayReportBridge.recordGeometryViolation(roDb, bridgeSession);
+      ok(
+          geoSig != null && !geoSig.allowedEvent(),
+          "read-only DB geometry violation returns non-OK signal");
+      ok(
+          SessionObservations.revision(roDb) > obsBefore,
+          "read-only DB failure still increments SessionObservations");
+      ok(
+          !FairPlayBanStore.isBanned(roDb, "ro_bridge_cheater", 8101L, ""),
+          "read-only DB write failed as expected (no ban persisted)");
+      ok(bridgeSession.isRevoked(), "read-only DB QUARANTINE revokes bridge session");
+      ok(!bridgeChannel.isOpen(), "read-only DB QUARANTINE closes bridge channel");
+      FairPlayReportBridge.clear(bridgeSession);
+
+      // 2. StageProjectileContact: enforce=true + AUTO_SUSPEND on read-only DB kicks & records observation
+      EmbeddedChannel contactChannel = new EmbeddedChannel();
+      Session contactSession = new Session(sessions.nextId(), contactChannel, Stage.GAME);
+      contactSession.account("ro_contact_cheater");
+      contactSession.characterId(8102);
+      contactSession.playerSerial(1000);
+      var room = new org.jfzr.protocol.StageCombatState();
+      var combatDbField = org.jfzr.protocol.StageCombatState.class.getDeclaredField("combatDb");
+      combatDbField.setAccessible(true);
+      combatDbField.set(room, roDb);
+      room.monsterHp(9001, 1000.0);
+      long contactObsBefore = SessionObservations.revision(roDb);
+      boolean accepted =
+          room.validateClientDamageClaim(
+              contactSession, 9001, 1000, 99_999.0, false, 600.0, (op, body) -> {});
+      ok(!accepted, "read-only DB tampered damage claim rejected");
+      ok(
+          SessionObservations.revision(roDb) > contactObsBefore,
+          "read-only DB StageProjectileContact increments SessionObservations");
+      ok(
+          !FairPlayBanStore.isBanned(roDb, "ro_contact_cheater", 8102L, ""),
+          "read-only DB contact write failed as expected (no ban persisted)");
+      ok(contactSession.isRevoked(), "read-only DB AUTO_SUSPEND revokes contact session");
+      ok(!contactChannel.isOpen(), "read-only DB AUTO_SUSPEND closes contact channel");
+
+      // 3. Negative guard: enforce=false must NOT kick session on read-only DB
+      System.setProperty("jfzr.p9.fairplayEnforce", "false");
+      EmbeddedChannel observeChannel = new EmbeddedChannel();
+      Session observeSession = new Session(sessions.nextId(), observeChannel, Stage.GAME);
+      observeSession.account("ro_observe_only");
+      observeSession.characterId(8103);
+      long obsOnlyBefore = SessionObservations.revision(roDb);
+      FairPlayReportBridge.recordGeometryViolation(roDb, observeSession);
+      ok(
+          SessionObservations.revision(roDb) > obsOnlyBefore,
+          "enforce=false still records observation on read-only DB");
+      ok(!observeSession.isRevoked(), "enforce=false does not revoke session");
+      ok(observeChannel.isOpen(), "enforce=false does not close channel");
+      observeChannel.close();
+      FairPlayReportBridge.clear(observeSession);
+    } finally {
+      if (prevEnforce == null) {
+        System.clearProperty("jfzr.p9.fairplayEnforce");
+      } else {
+        System.setProperty("jfzr.p9.fairplayEnforce", prevEnforce);
       }
     }
   }

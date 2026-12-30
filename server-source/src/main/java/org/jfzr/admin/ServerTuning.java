@@ -63,11 +63,13 @@ public final class ServerTuning {
     mutes.keySet().removeIf(id -> !activeMutes.containsKey(id));
   }
 
-  public static double factor(Database db, String name) {
+  public static Map<String, Double> snapshot(Database db) {
     var serverTuning = ACTIVE.get(db);
-    return serverTuning == null
-        ? DEFAULT.getOrDefault(name, 1.)
-        : serverTuning.values.getOrDefault(name, 1.);
+    return serverTuning == null ? DEFAULT : serverTuning.values;
+  }
+
+  public static double factor(Database db, String name) {
+    return snapshot(db).getOrDefault(name, 1.);
   }
 
   static void bind(Database db, ServerTuning tuning) {

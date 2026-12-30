@@ -10,6 +10,7 @@ import java.sql.Connection;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
@@ -572,27 +573,44 @@ public final class FairPlayReportBridge {
       SessionObservations.add(null, decision);
       return;
     }
-    var engine = FairPlayRiskRegistry.engineFor(db, session.account(), owner, policyFor(db));
+    Map<String, Double> tuningSnapshot = ServerTuning.snapshot(db);
+    var engine =
+        FairPlayRiskRegistry.engineFor(
+            db, session.account(), owner, policyFromSnapshot(tuningSnapshot));
     FairPlayEnforcementEngine.Decision decision = engine.assessMonotonic(owner, nowMs, signal);
     boolean enforceBan =
         Boolean.getBoolean("jfzr.p9.fairplayEnforce")
-            && ServerTuning.factor(db, "enforce") >= 0.5;
+            && tuningSnapshot.getOrDefault("enforce", 1.0) >= 0.5;
+    boolean shouldKick =
+        enforceBan
+            && (decision.grade() == FairPlayEnforcementEngine.Grade.QUARANTINE
+                || decision.grade() == FairPlayEnforcementEngine.Grade.AUTO_SUSPEND);
     String remoteIp = extractRemoteIp(session);
     try {
       long banId =
           FairPlayBanStore.enforceDecision(
               db, null, decision, session.account(), remoteIp, enforceBan);
-      if (banId > 0) {
-        session.revoke();
-        if (session.channel() != null) {
-          session.channel().close();
-        }
+      if (banId > 0 || shouldKick) {
+        kickSession(session);
       } else {
         maybeIssueCaptcha(db, session, decision);
       }
     } catch (Exception failure) {
       log.warn("[fairplay] report enforcement fallback to observation: {}", failure.getMessage());
       SessionObservations.add(db, decision);
+      if (shouldKick) {
+        kickSession(session);
+      }
+    }
+  }
+
+  private static void kickSession(Session session) {
+    if (session == null) {
+      return;
+    }
+    session.revoke();
+    if (session.channel() != null) {
+      session.channel().close();
     }
   }
 
@@ -715,12 +733,16 @@ public final class FairPlayReportBridge {
     return session == null || session.account() == null ? "" : session.account();
   }
 
-  private static FairPlayEnforcementEngine.Policy policyFor(Database db) {
+  public static FairPlayEnforcementEngine.Policy policyFor(Database db) {
+    return policyFromSnapshot(ServerTuning.snapshot(db));
+  }
+
+  public static FairPlayEnforcementEngine.Policy policyFromSnapshot(Map<String, Double> snapshot) {
     return new FairPlayEnforcementEngine.Policy(
-        ServerTuning.factor(db, "observe"),
-        ServerTuning.factor(db, "correct"),
-        ServerTuning.factor(db, "quarantine"),
-        ServerTuning.factor(db, "suspend"),
+        snapshot.getOrDefault("observe", 30.0),
+        snapshot.getOrDefault("correct", 60.0),
+        snapshot.getOrDefault("quarantine", 85.0),
+        snapshot.getOrDefault("suspend", 100.0),
         30000);
   }
 

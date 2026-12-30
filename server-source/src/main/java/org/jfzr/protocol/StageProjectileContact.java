@@ -562,29 +562,26 @@ final class StageProjectileContact {
       return;
     }
     long owner = clientSession.characterId();
-    var policy =
-        new org.jfzr.fairplay.FairPlayEnforcementEngine.Policy(
-            org.jfzr.admin.ServerTuning.factor(room.combatDb, "observe"),
-            org.jfzr.admin.ServerTuning.factor(room.combatDb, "correct"),
-            org.jfzr.admin.ServerTuning.factor(room.combatDb, "quarantine"),
-            org.jfzr.admin.ServerTuning.factor(room.combatDb, "suspend"),
-            30000);
+    Map<String, Double> tuningSnapshot = org.jfzr.admin.ServerTuning.snapshot(room.combatDb);
+    var policy = FairPlayReportBridge.policyFromSnapshot(tuningSnapshot);
     String remoteIp = extractRemoteIp(clientSession);
     org.jfzr.fairplay.FairPlayEnforcementEngine.Decision decision = null;
+    boolean shouldKick = false;
     try {
       var scorer =
           org.jfzr.fairplay.FairPlayRiskRegistry.engineFor(
               room.combatDb, clientSession.account(), owner, policy);
       decision = scorer.assessMonotonic(owner, System.currentTimeMillis(), event);
-      boolean enforce = resolveEnforcement(room, decision, owner);
+      boolean enforce = resolveEnforcement(tuningSnapshot, decision, owner);
+      shouldKick =
+          enforce
+              && (decision.grade() == org.jfzr.fairplay.FairPlayEnforcementEngine.Grade.QUARANTINE
+                  || decision.grade() == org.jfzr.fairplay.FairPlayEnforcementEngine.Grade.AUTO_SUSPEND);
       long banId =
           org.jfzr.fairplay.FairPlayBanStore.enforceDecision(
               room.combatDb, null, decision, clientSession.account(), remoteIp, enforce);
-      if (banId > 0) {
-        clientSession.revoke();
-        if (clientSession.channel() != null) {
-          clientSession.channel().close();
-        }
+      if (banId > 0 || shouldKick) {
+        kickSession(clientSession);
       }
     } catch (Exception failure) {
       // enforceDecision records SessionObservations only after WriteTxn commits, so this
@@ -599,13 +596,25 @@ final class StageProjectileContact {
               fallbackFailure.getMessage());
         }
       }
+      if (shouldKick) {
+        kickSession(clientSession);
+      }
+    }
+  }
+
+  private static void kickSession(Session clientSession) {
+    clientSession.revoke();
+    if (clientSession.channel() != null) {
+      clientSession.channel().close();
     }
   }
 
   private static boolean resolveEnforcement(
-      StageCombatState room, org.jfzr.fairplay.FairPlayEnforcementEngine.Decision decision, long owner) {
+      Map<String, Double> tuningSnapshot,
+      org.jfzr.fairplay.FairPlayEnforcementEngine.Decision decision,
+      long owner) {
     String enforceProp = System.getProperty("jfzr.p9.fairplayEnforce");
-    boolean tuningEnforce = org.jfzr.admin.ServerTuning.factor(room.combatDb, "enforce") >= 0.5;
+    boolean tuningEnforce = tuningSnapshot.getOrDefault("enforce", 1.0) >= 0.5;
     if (enforceProp != null) {
       return Boolean.parseBoolean(enforceProp) && tuningEnforce;
     }

@@ -293,6 +293,7 @@ public final class FairPlayValidatorRegression {
     verifyMonotonicEpochAndJournal();
     int[] values = normal(damageFormulaEngine, actor, npc, atk, cap);
     verifyBridgeAndNoCeilingSelfCheck();
+    verifyRiskAwareRegistryEviction();
     var out = new LinkedHashMap<String, Object>();
     out.put("scope", "in-process policy recommendations; no account action");
     out.put("cases", categories);
@@ -558,6 +559,106 @@ public final class FairPlayValidatorRegression {
       check(
           src.contains("CombatConsistencyValidator.range("),
           "StageProjectileContact keeps real range check");
+    }
+  }
+
+  private static void verifyRiskAwareRegistryEviction() throws Exception {
+    var engineForMethod =
+        FairPlayRiskRegistry.class.getDeclaredMethod(
+            "engineFor",
+            Database.class,
+            String.class,
+            long.class,
+            Policy.class,
+            long.class,
+            int.class,
+            long.class);
+    engineForMethod.setAccessible(true);
+
+    Path dir = Files.createTempDirectory("p9-risk-evict-");
+    Path dbPath = dir.resolve("risk-evict.sqlite");
+    Path dbAllRiskPath = dir.resolve("risk-all-active.sqlite");
+    Policy policy = Policy.standard();
+    long baseMs = 1_750_000_000_000L;
+    long ttlMs = 60L * 60L * 1000L;
+
+    try (Database db = new Database(dbPath.toString());
+        Database allRiskDb = new Database(dbAllRiskPath.toString())) {
+      FairPlayEnforcementEngine cheater =
+          (FairPlayEnforcementEngine)
+              engineForMethod.invoke(null, db, "cheater_acct", 9001L, policy, baseMs, 100, ttlMs);
+      cheater.assessMonotonic(9001L, baseMs, new Signal(DAMAGE, 40, 1400, 1000, false));
+      var beforeFlood =
+          cheater.assessMonotonic(9001L, baseMs + 100L, new Signal(DAMAGE, 40, 1500, 1000, false));
+      check(
+          beforeFlood.score() >= 75.0 && beforeFlood.grade() == Grade.CORRECT,
+          "cheater accumulated high risk score before normal traffic flood");
+
+      for (int i = 0; i < 100; i++) {
+        FairPlayEnforcementEngine normalEngine =
+            (FairPlayEnforcementEngine)
+                engineForMethod.invoke(
+                    null,
+                    db,
+                    "normal_acct_" + i,
+                    10_000L + i,
+                    policy,
+                    baseMs + 1_000L + i,
+                    100,
+                    ttlMs);
+        normalEngine.assessMonotonic(10_000L + i, baseMs + 1_000L + i, Signal.OK);
+      }
+      check(FairPlayRiskRegistry.size(db) == 100, "registry enforces maxEntries=100 cap");
+
+      FairPlayEnforcementEngine cheaterAfterFlood =
+          (FairPlayEnforcementEngine)
+              engineForMethod.invoke(
+                  null, db, "cheater_acct", 9001L, policy, baseMs + 2_000L, 100, ttlMs);
+      check(
+          cheaterAfterFlood == cheater,
+          "high-risk cheater engine preserved across 100 zero-risk normal accounts");
+      var escalated =
+          cheaterAfterFlood.assessMonotonic(
+              9001L, baseMs + 2_000L, new Signal(DAMAGE, 20, 1300, 1000, false));
+      check(
+          escalated.grade() == Grade.QUARANTINE && escalated.score() >= 85.0,
+          "preserved cheater reaches QUARANTINE on subsequent violation");
+
+      // All-active-risk fallback: lowest decayed score is evicted while keeping maxEntries bound
+      FairPlayEnforcementEngine high =
+          (FairPlayEnforcementEngine)
+              engineForMethod.invoke(null, allRiskDb, "risk_high", 1L, policy, baseMs, 3, ttlMs);
+      high.assessMonotonic(1L, baseMs, new Signal(DAMAGE, 80, 2000, 1000, false));
+      FairPlayEnforcementEngine low =
+          (FairPlayEnforcementEngine)
+              engineForMethod.invoke(
+                  null, allRiskDb, "risk_low", 2L, policy, baseMs + 10L, 3, ttlMs);
+      low.assessMonotonic(2L, baseMs + 10L, new Signal(DAMAGE, 30, 1200, 1000, false));
+      FairPlayEnforcementEngine mid =
+          (FairPlayEnforcementEngine)
+              engineForMethod.invoke(
+                  null, allRiskDb, "risk_mid", 3L, policy, baseMs + 20L, 3, ttlMs);
+      mid.assessMonotonic(3L, baseMs + 20L, new Signal(DAMAGE, 60, 1600, 1000, false));
+      engineForMethod.invoke(null, allRiskDb, "risk_new", 4L, policy, baseMs + 30L, 3, ttlMs);
+      check(FairPlayRiskRegistry.size(allRiskDb) == 3, "all-active bucket keeps maxEntries=3");
+      FairPlayEnforcementEngine highCheck =
+          (FairPlayEnforcementEngine)
+              engineForMethod.invoke(
+                  null, allRiskDb, "risk_high", 1L, policy, baseMs + 40L, 3, ttlMs);
+      FairPlayEnforcementEngine midCheck =
+          (FairPlayEnforcementEngine)
+              engineForMethod.invoke(
+                  null, allRiskDb, "risk_mid", 3L, policy, baseMs + 40L, 3, ttlMs);
+      FairPlayEnforcementEngine lowCheck =
+          (FairPlayEnforcementEngine)
+              engineForMethod.invoke(
+                  null, allRiskDb, "risk_low", 2L, policy, baseMs + 40L, 3, ttlMs);
+      check(highCheck == high && midCheck == mid, "higher-risk engines retained on all-active overflow");
+      check(lowCheck != low, "lowest-risk engine evicted on all-active overflow");
+    } finally {
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(dbAllRiskPath);
+      Files.deleteIfExists(dir);
     }
   }
 }
