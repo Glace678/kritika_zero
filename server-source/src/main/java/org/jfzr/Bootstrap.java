@@ -7,6 +7,8 @@ package org.jfzr;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Function;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Locale;
 import org.jfzr.data.dao.AccountDao;
@@ -39,17 +41,30 @@ public final class Bootstrap {
         });
     log.info("Source build: TCP framing, Sbox encryption, SQLite and gameplay modules enabled");
     boolean protect = options.isEmpty() && Boolean.getBoolean("jfzr.p9.guardian");
-    try (var guard =
+    var rawGuard =
         protect
             ? new org.jfzr.data.SaveGuardianService(
                 Path.of(serverConfig.databasePath()), Integer.getInteger("jfzr.p9.keep", 5))
-            : null) {
-      if (guard != null && guard.recoverIfNeeded()) {
+            : null;
+    try (AutoCloseable guardClose = idempotentClose(rawGuard)) {
+      if (rawGuard != null && rawGuard.recoverIfNeeded()) {
         log.warn("Recovered a verified offline snapshot");
       }
 
-      run(serverConfig, options, guard);
+      run(serverConfig, options, rawGuard, guardClose);
     }
+  }
+
+  static AutoCloseable idempotentClose(AutoCloseable resource) {
+    if (resource == null) {
+      return null;
+    }
+    AtomicBoolean closed = new AtomicBoolean();
+    return () -> {
+      if (closed.compareAndSet(false, true)) {
+        resource.close();
+      }
+    };
   }
 
   private static boolean endgameEnabled() {
@@ -60,41 +75,73 @@ public final class Bootstrap {
     return Boolean.parseBoolean(System.getProperty(key, String.valueOf(fallback)));
   }
 
-  private static void run(
+  static void run(
       ServerConfig serverConfig, List<String> options, org.jfzr.data.SaveGuardianService guard)
       throws Exception {
-    GameContext gameContext = GameContext.create(serverConfig);
-    installCoreServices(gameContext);
-    if (options.isEmpty()
-        && endgameEnabled()
-        && gameContext.database().solo().enabled()) {
-      org.jfzr.feature.Phase9Endgame.install(gameContext.database());
+    try (AutoCloseable guardClose = idempotentClose(guard)) {
+      run(serverConfig, options, guard, guardClose);
     }
-    if (guard != null) {
-      guard.start();
-    }
+  }
 
+  static void run(
+      ServerConfig serverConfig,
+      List<String> options,
+      org.jfzr.data.SaveGuardianService guard,
+      AutoCloseable guardianClose)
+      throws Exception {
+    run(serverConfig, options, guard, guardianClose, GameContext::create);
+  }
+
+  static void run(
+      ServerConfig serverConfig,
+      List<String> options,
+      org.jfzr.data.SaveGuardianService guard,
+      AutoCloseable guardianClose,
+      Function<ServerConfig, GameContext> contextFactory)
+      throws Exception {
+    try (GameContext gameContext = contextFactory.apply(serverConfig)) {
+      try {
+        installCoreServices(gameContext);
+        if (options.isEmpty()
+            && endgameEnabled()
+            && gameContext.database().solo().enabled()) {
+          org.jfzr.feature.Phase9Endgame.install(gameContext.database());
+        }
+        if (guard != null) {
+          guard.start();
+        }
+        dispatchMode(serverConfig, options, gameContext, guardianClose);
+      } finally {
+        org.jfzr.admin.LiveGmOperator.setGlobalNoticeBroadcaster(null);
+        org.jfzr.handler.CombatActionRouter.clearCombatReportListener();
+      }
+    }
+  }
+
+  private static void dispatchMode(
+      ServerConfig serverConfig,
+      List<String> options,
+      GameContext gameContext,
+      AutoCloseable guardianClose)
+      throws Exception {
     if (options.contains("--schema-only")) {
       log.info("--schema-only 完成，退出");
-      gameContext.close();
     } else if (options.contains("--cn-name") || options.contains("--localize")) {
       Locale.load(serverConfig.resourceRoot());
       log.info("开始中文对齐（为每张表的 Name/Desc 等列补 *_cn），本地化条目 {} 条", Locale.size());
       LocalizeImporter.Report importReport =
           new LocalizeImporter(gameContext.database()).localizeAll();
       log.info("中文对齐结果：{}", importReport);
-      gameContext.close();
     } else if (options.contains("--relink")) {
       log.info("开始重建表间关系（父键解析 / 外键指针 / 索引 / 视图）...");
       log.info("关系重建结果：{}", new RelationBuilder(gameContext.database()).build());
       log.info("提示：需要完整的关系普查表 sdb_relation（340 条引用 + 解析率）时，运行 node tools/relink_db.mjs");
-      gameContext.close();
     } else if (options.contains("--seed-characters")) {
       seedCharacters(gameContext, options);
     } else if (options.contains("--import-sdb")) {
       importData(serverConfig, gameContext);
     } else {
-      startListeners(serverConfig, gameContext);
+      startListeners(serverConfig, gameContext, guardianClose);
     }
   }
 
@@ -164,7 +211,6 @@ public final class Bootstrap {
         "--seed-characters 完成：账号 {} 现有 {} 个角色",
         seedAccount.login(),
         gameContext.characters().listByLogin(seedAccount.login()).size());
-    gameContext.close();
   }
 
   private static void importData(ServerConfig serverConfig, GameContext gameContext)
@@ -188,7 +234,6 @@ public final class Bootstrap {
     log.info("SDB 导入后自动重建表间关系 ...");
     log.info("关系重建结果：{}", new RelationBuilder(gameContext.database()).build());
     log.info("提示：完整关系登记表见 node tools/relink_db.mjs（写入 sdb_relation）");
-    gameContext.close();
   }
 
   private static void installCoreServices(GameContext gameContext) throws Exception {
@@ -221,10 +266,11 @@ public final class Bootstrap {
         || opcode == org.jfzr.feature.P12CombatReports.OP_CHANGE_MP_RESULTS;
   }
 
-  private static void startListeners(ServerConfig config, GameContext context) throws Exception {
+  private static void startListeners(
+      ServerConfig config, GameContext context, AutoCloseable guardianClose) throws Exception {
     ServerListenerRun.run(config, context, endgameEnabled(),
         boolProp("jfzr.combat.buffScheduler", true), boolProp("jfzr.combat.aiScheduler", true),
         boolProp(ServerListenerRun.AUCTION_EXPIRY_SCHEDULER_PROP, true),
-        ServerListenerRun.auctionExpiryIntervalSec());
+        ServerListenerRun.auctionExpiryIntervalSec(), guardianClose);
   }
 }
