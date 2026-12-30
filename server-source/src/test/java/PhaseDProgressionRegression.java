@@ -295,7 +295,98 @@ public final class PhaseDProgressionRegression {
         && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=120") == 1
         && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=121") == 4,
         "official Cash_Enhance_DestroyShiled_Rune in tab=1 protects without touching tab=3 same slot");
+    testAvatarAndQuestStoneAndStackBounds(db);
     exec(db, "DELETE FROM character_inventory WHERE id IN (118,119,120,121,122,123)");
+  }
+
+  private static void testAvatarAndQuestStoneAndStackBounds(Database db) throws Exception {
+    exec(db, "INSERT INTO ItemInfo VALUES"
+        + "(11,'Avatar_Helm_Test','AVATAR_TAB',1,0,'RARE',100.0,'HEAD','40','','0','0','')");
+    exec(db, "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level) VALUES"
+        + "(133,1,0,0,5026,0,'Avatar_Helm_Test',11,'RARE',100.0,1,0,6,0),"
+        + "(124,1,12,12,5027,0,'Avatar_Helm_Test',11,'RARE',100.0,1,0,0,0),"
+        + "(126,1,13,13,5029,0,'Sword_Test',1,'RARE',100.0,1,0,0,0)");
+    var normalSvc = new org.jfzr.balance.EnhanceService(db, new FixedRng(0));
+    try {
+      long goldBefore = queryLong(db, "SELECT gold FROM game_character WHERE id=1");
+      long stoneBefore = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=14");
+      long runeBefore = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=15");
+      // (1) AVATAR_TAB fashion with EquipInfo_EquipPart='HEAD' and empty EnhanceInfo_Enable rejected in both paths.
+      expectIllegalArg(() -> applyNormalUnchecked(normalSvc, 6, 0, 4),
+          "normal enhance must reject AVATAR_TAB fashion item in tab=6");
+      expectIllegalArg(() -> applyNormalUnchecked(normalSvc, 0, 12, 4),
+          "normal enhance must reject AVATAR_TAB catalog item even in tab=0");
+      expectIllegalArg(() -> applyRuneTargetUnchecked(db, 6, 0, 4, Map.of(5, 1)),
+          "rune enhance must reject AVATAR_TAB fashion item in tab=6");
+      expectIllegalArg(() -> applyRuneTargetUnchecked(db, 0, 12, 4, Map.of(5, 1)),
+          "rune enhance must reject AVATAR_TAB catalog item even in tab=0");
+      check(queryLong(db, "SELECT enhance_level FROM character_inventory WHERE id=133") == 0
+          && queryLong(db, "SELECT enhance_level FROM character_inventory WHERE id=124") == 0
+          && queryLong(db, "SELECT gold FROM game_character WHERE id=1") == goldBefore
+          && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=14") == stoneBefore
+          && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=15") == runeBefore,
+          "rejected AVATAR_TAB enhancement must leave enhance_level, gold, stones, and runes untouched");
+
+      // (2) Normal enhance must reject stone located only in QUEST_TAB (tab=4, slot=10, id=122).
+      expectIllegalArg(() -> applyNormalUnchecked(normalSvc, 0, 13, 10),
+          "normal enhance must reject stone located only in QUEST_TAB");
+      check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=122") == 5
+          && queryLong(db, "SELECT enhance_level FROM character_inventory WHERE id=126") == 0
+          && queryLong(db, "SELECT gold FROM game_character WHERE id=1") == goldBefore,
+          "rejected QUEST_TAB stone attempt must leave quest stone, gear, and gold untouched");
+
+      // (3) Same slot_index in QUEST_TAB (tab=4) and MATERIAL_TAB (tab=3): normal enhance hits MATERIAL_TAB.
+      exec(db, "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level) VALUES"
+          + "(125,1,10,10,5028,0,'Event_Bind_EnhanceStone',5,'MIDDLE',0.0,5,0,3,0)");
+      var matHit = normalSvc.apply(1, 0, 13, 10, org.jfzr.balance.EnhanceService.MATERIAL);
+      check(matHit.improved() && matHit.level() == 1 && matHit.materialTab() == 3
+          && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=125") == 4
+          && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=122") == 5,
+          "same-slot QUEST_TAB + MATERIAL_TAB stones must hit MATERIAL_TAB and leave QUEST_TAB untouched");
+
+      // (4) EnhanceInventoryWrites.decrementStack must reject used <= 0 or used > stack.
+      var decrementStack = Class.forName("org.jfzr.game.EnhanceInventoryWrites")
+          .getDeclaredMethod("decrementStack", Connection.class, long.class, long.class, int.class, int.class);
+      decrementStack.setAccessible(true);
+      long stackBefore = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=14");
+      try (Connection conn = db.open()) {
+        for (int[] pair : new int[][] {{(int) stackBefore, 0}, {(int) stackBefore, -1},
+            {(int) stackBefore, (int) stackBefore + 1}, {0, 1}}) {
+          boolean rejected = false;
+          try {
+            decrementStack.invoke(null, conn, 1L, 14L, pair[0], pair[1]);
+          } catch (java.lang.reflect.InvocationTargetException expected) {
+            rejected = expected.getCause() instanceof IllegalArgumentException;
+          }
+          check(rejected, "decrementStack must throw IllegalArgumentException for stack="
+              + pair[0] + ", used=" + pair[1]);
+        }
+      }
+      check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=14") == stackBefore,
+          "rejected decrementStack calls must not alter stack_count");
+    } finally {
+      exec(db, "DELETE FROM solo_enhance_blessing WHERE instance_id=126");
+      exec(db, "DELETE FROM character_inventory WHERE id IN (133,124,125,126)");
+      exec(db, "DELETE FROM ItemInfo WHERE row_id=11");
+    }
+  }
+
+  private static void applyNormalUnchecked(org.jfzr.balance.EnhanceService svc, int tab, int slot, int stoneSlot) {
+    try {
+      svc.apply(1, tab, slot, stoneSlot, org.jfzr.balance.EnhanceService.MATERIAL);
+    } catch (java.sql.SQLException ex) {
+      throw new AssertionError("Unexpected SQLException: " + ex.getMessage(), ex);
+    }
+  }
+
+  private static void applyRuneTargetUnchecked(
+      Database db, int tab, int slot, int stoneSlot, Map<Integer, Integer> runes) {
+    try {
+      EnhanceSync.applyWithRunes(db, 1, tab, slot, stoneSlot, org.jfzr.balance.EnhanceService.MATERIAL,
+          runes, false, new FixedRng(0), List.of());
+    } catch (java.sql.SQLException ex) {
+      throw new AssertionError("Unexpected SQLException: " + ex.getMessage(), ex);
+    }
   }
 
   private static void testRuneCapAndProtectLimit(Database db) throws Exception {
@@ -459,15 +550,15 @@ public final class PhaseDProgressionRegression {
 
   private static void seedAlternatingSchema(Database db) throws Exception {
     exec(db, "CREATE TABLE game_character(id INTEGER PRIMARY KEY, gold INTEGER NOT NULL)");
-    exec(db, "CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT, EquipInfo_EquipPart TEXT, EnhanceInfo_Enable TEXT, ItemLevel TEXT)");
+    exec(db, "CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT, InventoryTab TEXT, EquipInfo_EquipPart TEXT, EnhanceInfo_Enable TEXT, ItemLevel TEXT)");
     exec(db, "CREATE TABLE character_inventory(id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INT, slot_key INT, slot_index INT, item_serial INT, item_serial_hi INT, item_id TEXT, item_row_id INT, stack_count INT, equipped INT, tab INT, enhance_level INT DEFAULT 0)");
     exec(db, "CREATE TABLE solo_enhance_blessing(instance_id INT PRIMARY KEY, character_id INT, misses INT)");
     exec(db, "INSERT INTO game_character VALUES(1, 5000000), (2, 1000)");
     exec(db, "INSERT INTO ItemInfo VALUES"
-        + "(1,'Sword_Test','MAIN_WEAPON','true','40'),"
-        + "(5,'Event_Bind_EnhanceStone','','','18'),"
-        + "(6,'Event_Bind_GoldRune','','','49'),"
-        + "(7,'Event_Bind_ProtectScroll','','','40')");
+        + "(1,'Sword_Test','EQUIPMENT_TAB','MAIN_WEAPON','true','40'),"
+        + "(5,'Event_Bind_EnhanceStone','CONSUME_TAB','','','18'),"
+        + "(6,'Event_Bind_GoldRune','CONSUME_TAB','','','49'),"
+        + "(7,'Event_Bind_ProtectScroll','CONSUME_TAB','','','40')");
     exec(db, "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,stack_count,equipped,tab,enhance_level) VALUES"
         + "(10,1,0,0,7001,0,'Sword_Test',1,1,0,0,11),"
         + "(14,1,4,4,7005,0,'Event_Bind_EnhanceStone',5,50,0,1,0),"
@@ -1039,15 +1130,15 @@ public final class PhaseDProgressionRegression {
     Path dbPath = tempDir.resolve("enhance-expiry.db");
     try (Database db = new Database(dbPath.toString(), SoloBalance.from(new Properties()))) {
       exec(db, "CREATE TABLE game_character(id INTEGER PRIMARY KEY, gold INT)");
-      exec(db, "CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT, EquipInfo_EquipPart TEXT, EnhanceInfo_Enable TEXT, ItemLevel TEXT)");
+      exec(db, "CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT, InventoryTab TEXT, EquipInfo_EquipPart TEXT, EnhanceInfo_Enable TEXT, ItemLevel TEXT)");
       exec(db, "CREATE TABLE character_inventory(id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INT, slot_key INT, slot_index INT, item_serial INT, item_serial_hi INT, item_id TEXT, item_row_id INT, stack_count INT, equipped INT, tab INT, enhance_level INT DEFAULT 0, expire_time TEXT)");
       exec(db, "CREATE TABLE solo_enhance_blessing(instance_id INT PRIMARY KEY, character_id INT, misses INT)");
       exec(db, "INSERT INTO game_character VALUES(1, 500000)");
       exec(db, "INSERT INTO ItemInfo VALUES"
-          + "(1,'Sword_Perm','MAIN_WEAPON','true','40'),"
-          + "(2,'Sword_Timed','MAIN_WEAPON','true','40'),"
-          + "(5,'Event_Bind_EnhanceStone','','','18'),"
-          + "(7,'Enhance_DestroyShiled_All_7Days_Bind','','','40')");
+          + "(1,'Sword_Perm','EQUIPMENT_TAB','MAIN_WEAPON','true','40'),"
+          + "(2,'Sword_Timed','EQUIPMENT_TAB','MAIN_WEAPON','true','40'),"
+          + "(5,'Event_Bind_EnhanceStone','CONSUME_TAB','','','18'),"
+          + "(7,'Enhance_DestroyShiled_All_7Days_Bind','CONSUME_TAB','','','40')");
       exec(db, "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,stack_count,equipped,tab,enhance_level,expire_time) VALUES"
           + "(10,1,0,0,8001,0,'Sword_Perm',1,1,0,0,12,NULL),"
           + "(11,1,1,1,8002,0,'Sword_Timed',2,1,0,0,12,'2020-01-01 00:00:00'),"

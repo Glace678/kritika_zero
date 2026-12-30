@@ -34,6 +34,7 @@ final class RuneEnhancement {
   static final int MAX_TOTAL_RUNES_PER_ATTEMPT =
       MAX_BONUS_RUNES_PER_ATTEMPT + MAX_PROTECTION_RUNES_PER_ATTEMPT;
 
+  private static final int EQUIPMENT_TAB = InventoryTabIndex.of("EQUIPMENT_TAB");
   private static final int CONSUME_TAB = InventoryTabIndex.of("CONSUME_TAB");
   private static final int MATERIAL_TAB = InventoryTabIndex.of("MATERIAL_TAB");
 
@@ -162,12 +163,19 @@ final class RuneEnhancement {
 
   private static Target readEnhanceTarget(
       Connection conn, long owner, int tab, int slot, boolean worn) throws SQLException {
+    if (!worn && tab != EQUIPMENT_TAB) {
+      throw new IllegalArgumentException("Unsupported enhance target tab: " + tab);
+    }
     String targetClause =
         worn
             ? " JOIN character_equipment e ON e.character_id=v.character_id AND e.instance_id=v.id"
                 + " JOIN equipment_slot_map m ON m.slot=e.slot AND m.enabled=1 AND m.equip_tab='BASIC'"
                 + " WHERE v.character_id=? AND m.tab_index=? AND m.slot_index=? AND v.equipped=1"
             : " WHERE v.character_id=? AND v.tab=? AND v.slot_index=? AND v.equipped=0";
+    String inventoryTabFilter =
+        TradeModels.columnExists(conn, "ItemInfo", "InventoryTab")
+            ? " AND i.InventoryTab='EQUIPMENT_TAB'"
+            : "";
     String sql =
         "SELECT v.id,v.enhance_level,CAST(COALESCE(NULLIF(i.ItemLevel,''),'1') AS INTEGER),"
             + "i.EquipInfo_EquipPart,i.EnhanceInfo_Enable,ch.gold,"
@@ -176,11 +184,12 @@ final class RuneEnhancement {
             + " FROM character_inventory v JOIN game_character ch ON ch.id=v.character_id "
             + "JOIN ItemInfo i ON i.row_id=v.item_row_id AND i.Id=v.item_id"
             + targetClause
+            + inventoryTabFilter
             + " AND v.stack_count=1"
             + expireFilter(conn, "v.");
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, owner);
-      ps.setInt(2, tab);
+      ps.setInt(2, worn ? tab : EQUIPMENT_TAB);
       ps.setInt(3, slot);
       try (ResultSet rs = ps.executeQuery()) {
         if (!rs.next()) {

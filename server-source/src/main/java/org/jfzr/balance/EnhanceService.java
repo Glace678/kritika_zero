@@ -27,6 +27,7 @@ import org.jfzr.util.InventoryTabIndex;
  */
 public final class EnhanceService {
   public static final String MATERIAL = "Event_Bind_EnhanceStone";
+  private static final int EQUIPMENT_TAB = InventoryTabIndex.of("EQUIPMENT_TAB");
   private static final int CONSUME_TAB = InventoryTabIndex.of("CONSUME_TAB");
   private static final int MATERIAL_TAB = InventoryTabIndex.of("MATERIAL_TAB");
   private static final Set<String> ENHANCEABLE_PARTS = Set.of(
@@ -192,6 +193,7 @@ public final class EnhanceService {
       throws SQLException {
     if (id < 1
         || tab < 0
+        || (!worn && tab != EQUIPMENT_TAB)
         || slot < 0
         || stoneSlot < 0
         || stoneId == null
@@ -314,6 +316,10 @@ public final class EnhanceService {
             + "i.EquipInfo_EquipPart,i.EnhanceInfo_Enable,ch.gold,"
             + (worn ? "m.slot," : "NULL,")
             + gradeColumnExpr(connection);
+    String inventoryTabFilter =
+        TradeModels.columnExists(connection, "ItemInfo", "InventoryTab")
+            ? " AND i.InventoryTab='EQUIPMENT_TAB'"
+            : "";
     String expireFilter = expireFilter(connection, "v.");
     try (var findCharacterInventory =
         connection.prepareStatement(
@@ -321,10 +327,11 @@ public final class EnhanceService {
                 + " FROM character_inventory v JOIN game_character ch ON ch.id=v.character_id"
                 + " JOIN ItemInfo i ON i.row_id=v.item_row_id AND i.Id=v.item_id"
                 + target
+                + inventoryTabFilter
                 + " AND v.stack_count=1"
                 + expireFilter)) {
       findCharacterInventory.setLong(1, id);
-      findCharacterInventory.setInt(2, tab);
+      findCharacterInventory.setInt(2, worn ? tab : EQUIPMENT_TAB);
       findCharacterInventory.setInt(3, slot);
       try (var rows = findCharacterInventory.executeQuery()) {
         if (!rows.next()) {

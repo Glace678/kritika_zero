@@ -23,6 +23,7 @@ import org.jfzr.util.InventoryTabIndex;
 
 public final class EnhanceSync {
   private static final int MAX_RUNE_ENTRIES = 8;
+  private static final int EQUIPMENT_TAB = InventoryTabIndex.of("EQUIPMENT_TAB");
 
   public record ConsumedRune(long inventoryId, int tab, int slot, String itemId, int usedCount, int remaining) {}
 
@@ -304,6 +305,7 @@ public final class EnhanceSync {
     if (db == null
         || characterId <= 0
         || tab < 0
+        || (!worn && tab != EQUIPMENT_TAB)
         || slot < 0
         || stoneSlot < 0
         || stoneId == null
