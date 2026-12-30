@@ -17,6 +17,7 @@ import java.time.LocalDateTime;
 import java.util.Base64;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Locale;
 import java.util.regex.Pattern;
 import javax.crypto.SecretKeyFactory;
 import javax.crypto.spec.PBEKeySpec;
@@ -47,7 +48,11 @@ public final class GatewayHandler implements StageHandler.RawObserver, StageHand
   private static final SecureRandom SECURE_RANDOM = new SecureRandom();
   private static final int OP_LOGON = 28971;
   private static final int OP_LOGON_RESULT = 22454;
+  private static final AuthenticatedAccount NOT_FOUND = new AuthenticatedAccount(0L, "");
+  private static final AuthenticatedAccount REJECTED = new AuthenticatedAccount(-1L, "");
   private final GameContext ctx;
+
+  record AuthenticatedAccount(long id, String login) {}
   private final LoginBusinessFrames loginFrames;
   private final GatewayBusinessRequests requests;
 
@@ -135,18 +140,20 @@ public final class GatewayHandler implements StageHandler.RawObserver, StageHand
         rejectLogOn(clientSession, account, "missing/expired launcher authorization");
         return;
       }
-      long accountId = resolveAuthenticatedAccountId(account, loginKey);
-      if (accountId <= 0L) {
+      AuthenticatedAccount auth = resolveAuthenticatedAccount(account, loginKey);
+      if (auth.id() <= 0L || auth.login() == null || auth.login().isBlank()) {
         rejectLogOn(clientSession, account, "invalid credentials or unknown account");
         return;
       }
+      String canonicalLogin = auth.login();
       String remoteIp = extractRemoteIp(clientSession);
       var activeBan =
-          org.jfzr.fairplay.FairPlayBanStore.activeBan(this.ctx.database(), account, 0L, remoteIp);
+          org.jfzr.fairplay.FairPlayBanStore.activeBan(
+              this.ctx.database(), canonicalLogin, 0L, remoteIp);
       if (activeBan != null) {
         log.warn(
             "[FairPlay] rejected suspended login account={} ip={} banId={} reason={}",
-            account,
+            canonicalLogin,
             remoteIp,
             activeBan.get("id"),
             activeBan.get("reason"));
@@ -154,13 +161,16 @@ public final class GatewayHandler implements StageHandler.RawObserver, StageHand
         closeChannelQuietly(clientSession);
         return;
       }
-      clientSession.account(account);
-      clientSession.accountId(accountId);
-      log.info("[Gateway] ★ LogOn: account='{}' accountId={} credential=redacted", account, accountId);
+      clientSession.account(canonicalLogin);
+      clientSession.accountId(auth.id());
+      log.info(
+          "[Gateway] ★ LogOn: account='{}' accountId={} credential=redacted",
+          canonicalLogin,
+          auth.id());
       this.ctx.observeReturneeLogin(clientSession);
       if (this.ctx.config().loginBatchReplayEnabled()) {
         this.replayLoginBatch(clientSession);
-        publishLoginMembership(clientSession, account);
+        publishLoginMembership(clientSession, canonicalLogin);
       } else {
         log.info("[Gateway] 响应模式（loginbatch.replay.enabled=false）—— 不回放登录批，等待客户端自主推进");
       }
@@ -170,11 +180,11 @@ public final class GatewayHandler implements StageHandler.RawObserver, StageHand
     }
   }
 
-  private long resolveAuthenticatedAccountId(String account, String loginKey) {
+  private AuthenticatedAccount resolveAuthenticatedAccount(String account, String loginKey) {
     if (Boolean.getBoolean("jfzr.launcher.enabled")) {
-      return lookupExistingAccountId(this.ctx.database(), account);
+      return lookupExistingAccount(this.ctx.database(), account);
     }
-    return authenticateOrCreateAccount(this.ctx.database(), account, loginKey);
+    return authenticateOrCreateAccountRecord(this.ctx.database(), account, loginKey);
   }
 
   private void publishLoginMembership(Session clientSession, String accountName) {
@@ -299,65 +309,78 @@ public final class GatewayHandler implements StageHandler.RawObserver, StageHand
   }
 
   public static long lookupExistingAccountId(Database database, String account) {
+    return lookupExistingAccount(database, account).id();
+  }
+
+  static AuthenticatedAccount lookupExistingAccount(Database database, String account) {
     if (database == null || !isValidAccountName(account)) {
-      return -1L;
+      return REJECTED;
     }
     try (Connection connection = database.open();
         PreparedStatement select =
-            connection.prepareStatement("SELECT id, banned FROM account WHERE LOWER(login) = ?")) {
-      select.setString(1, account.toLowerCase(java.util.Locale.ROOT));
+            connection.prepareStatement(
+                "SELECT id, login, banned FROM account WHERE LOWER(login) = ?")) {
+      select.setString(1, account.toLowerCase(Locale.ROOT));
       try (ResultSet rows = select.executeQuery()) {
-        if (!rows.next() || rows.getInt(2) != 0) {
-          return -1L;
+        if (!rows.next() || rows.getInt(3) != 0) {
+          return REJECTED;
         }
-        return rows.getLong(1);
+        return new AuthenticatedAccount(rows.getLong(1), rows.getString(2));
       }
     } catch (SQLException failure) {
       log.warn("[Gateway] account lookup failed account='{}': {}", account, failure.getMessage());
-      return -1L;
+      return REJECTED;
     }
   }
 
   public static long authenticateOrCreateAccount(Database database, String account, String password) {
+    return authenticateOrCreateAccountRecord(database, account, password).id();
+  }
+
+  static AuthenticatedAccount authenticateOrCreateAccountRecord(
+      Database database, String account, String password) {
     if (database == null || !isValidAccountName(account) || password == null || password.isEmpty()) {
-      return -1L;
+      return REJECTED;
     }
     if (password.length() > MAX_PASSWORD_LEN) {
-      return -1L;
+      return REJECTED;
     }
     try (Connection connection = database.open()) {
-      long existing = verifyExistingAccount(connection, account, password);
-      if (existing != 0L) {
+      AuthenticatedAccount existing = verifyExistingAccount(connection, account, password);
+      if (existing.id() != 0L) {
         return existing;
       }
       if (!allowTestAutoCreate() || password.length() < MIN_PASSWORD_LEN) {
-        return -1L;
+        return REJECTED;
       }
       return createTestAccount(connection, account, password);
     } catch (SQLException | GeneralSecurityException failure) {
       log.warn("[Gateway] account auth failed account='{}': {}", account, failure.getMessage());
-      return -1L;
+      return REJECTED;
     }
   }
 
-  private static long verifyExistingAccount(Connection connection, String account, String password)
+  private static AuthenticatedAccount verifyExistingAccount(
+      Connection connection, String account, String password)
       throws SQLException, GeneralSecurityException {
     try (PreparedStatement select =
-        connection.prepareStatement("SELECT id, password_hash, banned FROM account WHERE LOWER(login) = ?")) {
-      select.setString(1, account.toLowerCase(java.util.Locale.ROOT));
+        connection.prepareStatement(
+            "SELECT id, login, password_hash, banned FROM account WHERE LOWER(login) = ?")) {
+      select.setString(1, account.toLowerCase(Locale.ROOT));
       try (ResultSet rows = select.executeQuery()) {
         if (!rows.next()) {
-          return 0L;
+          return NOT_FOUND;
         }
-        if (rows.getInt(3) != 0 || !verifySaltedPassword(password, rows.getString(2))) {
-          return -1L;
+        if (rows.getInt(4) != 0 || !verifySaltedPassword(password, rows.getString(3))) {
+          return REJECTED;
         }
-        return rows.getLong(1);
+        return new AuthenticatedAccount(rows.getLong(1), rows.getString(2));
       }
     }
   }
 
-  private static long createTestAccount(Connection connection, String account, String password)
+  private static AuthenticatedAccount createTestAccount(
+      Connection connection, String account, String password)
       throws SQLException, GeneralSecurityException {
     String saltedHash = hashSaltedPassword(password);
     try (PreparedStatement insert =

@@ -18,6 +18,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.util.HashMap;
 import java.util.HexFormat;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.StringJoiner;
 import java.util.concurrent.ConcurrentHashMap;
@@ -56,21 +57,28 @@ public final class LauncherApi implements AutoCloseable {
     }
   }
 
+  private static String accountKey(String account) {
+    return account.trim().toLowerCase(Locale.ROOT);
+  }
+
   public static boolean accept(String acceptKey, String inputAcceptKey) {
     LauncherApi launcherApi = active;
     if (launcherApi == null) {
       return !Boolean.getBoolean("jfzr.launcher.enabled");
+    } else if (acceptKey == null || acceptKey.isBlank() || inputAcceptKey == null) {
+      return false;
     } else {
       String key = inputAcceptKey.replace("\u0000", "");
+      String normalizedAccount = accountKey(acceptKey);
       LauncherApi.Credential credential = launcherApi.tickets.get(key);
       if (credential != null
           && credential.expires() > System.currentTimeMillis()
-          && credential.account().equals(acceptKey)
+          && accountKey(credential.account()).equals(normalizedAccount)
           && launcherApi.tickets.remove(key, credential)) {
-        launcherApi.localLaunches.remove(acceptKey, key);
+        launcherApi.localLaunches.remove(normalizedAccount, key);
 
         try {
-          return launcherApi.accountsEnabled(acceptKey);
+          return launcherApi.accountsEnabled(credential.account());
         } catch (Exception failure) {
           return false;
         }
@@ -85,12 +93,14 @@ public final class LauncherApi implements AutoCloseable {
     LauncherApi launcherApi = active;
     if (launcherApi == null) {
       return !Boolean.getBoolean("jfzr.launcher.enabled");
-    } else if (!inputAcceptNativeLogonKey.isEmpty()) {
+    } else if (acceptNativeLogonKey == null || acceptNativeLogonKey.isBlank()) {
+      return false;
+    } else if (inputAcceptNativeLogonKey != null && !inputAcceptNativeLogonKey.isEmpty()) {
       return accept(acceptNativeLogonKey, inputAcceptNativeLogonKey);
     } else if (!enabled) {
       return false;
     } else {
-      String text = launcherApi.localLaunches.remove(acceptNativeLogonKey);
+      String text = launcherApi.localLaunches.remove(accountKey(acceptNativeLogonKey));
       return text != null && accept(acceptNativeLogonKey, text);
     }
   }
@@ -195,14 +205,17 @@ public final class LauncherApi implements AutoCloseable {
         return;
       case "/api/login":
         String currentAccount = lookup.getOrDefault("account", "");
-        if (launcherAccounts.authenticate(currentAccount, lookup.getOrDefault("password", ""))) {
+        String canonicalAccount =
+            launcherAccounts.authenticateCanonical(
+                currentAccount, lookup.getOrDefault("password", ""));
+        if (canonicalAccount != null) {
           reply(
               httpExchange,
               200,
               "session",
-              this.issue(this.sessions, currentAccount, 86400000L),
+              this.issue(this.sessions, canonicalAccount, 86400000L),
               "account",
-              currentAccount);
+              canonicalAccount);
           return;
         }
 
@@ -246,7 +259,8 @@ public final class LauncherApi implements AutoCloseable {
         && this.accountsEnabled(credential.account())) {
       String currentIssue = this.issue(this.tickets, credential.account(), 300000L);
       this.localLaunches.entrySet().removeIf(entry -> !this.tickets.containsKey(entry.getValue()));
-      String currentText = this.localLaunches.put(credential.account(), currentIssue);
+      String currentText =
+          this.localLaunches.put(accountKey(credential.account()), currentIssue);
       if (currentText != null) {
         this.tickets.remove(currentText);
       }
@@ -260,11 +274,14 @@ public final class LauncherApi implements AutoCloseable {
   }
 
   private boolean accountsEnabled(String accountsEnabledKey) throws Exception {
+    if (accountsEnabledKey == null || accountsEnabledKey.isBlank()) {
+      return false;
+    }
     boolean enabled;
     try (Connection connection = this.ctx.database().open();
         PreparedStatement findAccount =
-            connection.prepareStatement("SELECT banned FROM account WHERE login=?"); ) {
-      findAccount.setString(1, accountsEnabledKey);
+            connection.prepareStatement("SELECT banned FROM account WHERE LOWER(login)=?"); ) {
+      findAccount.setString(1, accountKey(accountsEnabledKey));
 
       try (ResultSet rows = findAccount.executeQuery()) {
         enabled = rows.next() && rows.getInt(1) == 0;

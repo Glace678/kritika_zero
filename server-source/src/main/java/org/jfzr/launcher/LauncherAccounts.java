@@ -48,29 +48,41 @@ public final class LauncherAccounts {
     }
   }
 
-  public boolean authenticate(String authenticateKey, String inputAuthenticateKey)
+  public String authenticateCanonical(String authenticateKey, String inputAuthenticateKey)
       throws Exception {
     if (!GatewayHandler.isValidAccountName(authenticateKey)
         || inputAuthenticateKey == null
         || inputAuthenticateKey.isEmpty()
         || inputAuthenticateKey.length() > 128) {
-      return false;
+      return null;
     }
-    if (FairPlayBanStore.activeBan(this.db, authenticateKey, 0L, "") != null) {
-      return false;
-    }
+    String canonicalLogin;
     try (Connection connection = this.db.open();
         PreparedStatement findAccount =
             connection.prepareStatement(
-                "SELECT password_hash,banned FROM account WHERE LOWER(login)=?")) {
+                "SELECT login,password_hash,banned FROM account WHERE LOWER(login)=?")) {
       findAccount.setString(1, authenticateKey.toLowerCase(Locale.ROOT));
 
       try (ResultSet rows = findAccount.executeQuery()) {
-        return rows.next()
-            && rows.getInt(2) == 0
-            && GatewayHandler.verifySaltedPassword(inputAuthenticateKey, rows.getString(1));
+        if (!rows.next()
+            || rows.getInt(3) != 0
+            || !GatewayHandler.verifySaltedPassword(inputAuthenticateKey, rows.getString(2))) {
+          return null;
+        }
+        canonicalLogin = rows.getString(1);
       }
     }
+    if (canonicalLogin == null
+        || canonicalLogin.isBlank()
+        || FairPlayBanStore.activeBan(this.db, canonicalLogin, 0L, "") != null) {
+      return null;
+    }
+    return canonicalLogin;
+  }
+
+  public boolean authenticate(String authenticateKey, String inputAuthenticateKey)
+      throws Exception {
+    return authenticateCanonical(authenticateKey, inputAuthenticateKey) != null;
   }
 
   private static boolean existsByLowerLogin(Connection connection, String login)

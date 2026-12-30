@@ -6,6 +6,7 @@ package org.jfzr.session;
 
 import java.time.Duration;
 import java.util.LinkedHashMap;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import java.util.function.LongSupplier;
@@ -53,17 +54,21 @@ public final class AccountRegistry {
     }
   }
 
-  private void release(String account) {
-    outstanding.computeIfPresent(account, (key, n) -> n <= 1 ? null : n - 1);
+  private static String canonicalKey(String account) {
+    return account.trim().toLowerCase(Locale.ROOT);
   }
 
-  private boolean evictOldest(String account) {
+  private void release(String accountKey) {
+    outstanding.computeIfPresent(accountKey, (key, n) -> n <= 1 ? null : n - 1);
+  }
+
+  private boolean evictOldest(String accountKey) {
     var it = awaiting.entrySet().iterator();
     while (it.hasNext()) {
       var entry = it.next();
-      if (entry.getValue().account().equals(account)) {
+      if (entry.getValue().account().equals(accountKey)) {
         it.remove();
-        release(account);
+        release(accountKey);
         return true;
       }
     }
@@ -75,10 +80,11 @@ public final class AccountRegistry {
       throw new IllegalStateException("Cannot transfer an unauthenticated session");
     }
 
+    String accountKey = canonicalKey(account);
     long now = clock.getAsLong();
     expire(now);
-    while (outstanding.getOrDefault(account, 0) >= perAccount) {
-      if (!evictOldest(account)) {
+    while (outstanding.getOrDefault(accountKey, 0) >= perAccount) {
+      if (!evictOldest(accountKey)) {
         break;
       }
     }
@@ -88,19 +94,24 @@ public final class AccountRegistry {
     }
 
     String token = UUID.randomUUID().toString();
-    awaiting.put(token, new Grant(channel, account, now));
-    outstanding.merge(account, 1, Integer::sum);
+    awaiting.put(token, new Grant(channel, accountKey, now));
+    outstanding.merge(accountKey, 1, Integer::sum);
     return token;
   }
 
   public synchronized boolean claim(String channel, String account, String token) {
-    if (token == null || token.length() != 36) {
+    if (token == null
+        || token.length() != 36
+        || channel == null
+        || account == null
+        || account.isBlank()) {
       return false;
     }
 
+    String accountKey = canonicalKey(account);
     expire(clock.getAsLong());
     Grant grant = awaiting.get(token);
-    if (grant == null || !grant.channel().equals(channel) || !grant.account().equals(account)) {
+    if (grant == null || !grant.channel().equals(channel) || !grant.account().equals(accountKey)) {
       return false;
     }
 

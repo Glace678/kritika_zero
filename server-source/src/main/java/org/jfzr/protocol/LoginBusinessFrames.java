@@ -14,6 +14,7 @@ import java.sql.SQLException;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.function.IntSupplier;
@@ -279,8 +280,9 @@ public final class LoginBusinessFrames {
     // Resolve the active non-banned database key from the bound login, never from request bytes.
     try (var connection = this.db.open();
         var query =
-            connection.prepareStatement("SELECT id FROM account WHERE login=? AND banned=0")) {
-      query.setString(1, session.account());
+            connection.prepareStatement(
+                "SELECT id FROM account WHERE LOWER(login)=? AND banned=0")) {
+      query.setString(1, session.account().trim().toLowerCase(Locale.ROOT));
       try (var rows = query.executeQuery()) {
         if (!rows.next()) {
           throw new IllegalArgumentException("Authenticated account no longer exists");
@@ -382,11 +384,11 @@ public final class LoginBusinessFrames {
       }
 
       AccountDao.Account row = this.accounts.findByLogin(account);
-      if (row == null || row.id() <= 0L || row.banned()) {
+      if (row == null || row.id() <= 0L || row.banned() || row.login() == null || row.login().isBlank()) {
         return false;
       }
 
-      session.account(account);
+      session.account(row.login());
       session.accountId(row.id());
       return true;
     } catch (IllegalArgumentException ex) {

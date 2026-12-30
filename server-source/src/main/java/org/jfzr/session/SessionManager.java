@@ -6,6 +6,7 @@ package org.jfzr.session;
 
 import java.util.Collection;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
@@ -70,14 +71,19 @@ public final class SessionManager {
         this.sessions.size());
   }
 
+  private static String accountKey(String account) {
+    return account.trim().toLowerCase(Locale.ROOT);
+  }
+
   public Session claimAccountOwnership(Session incoming) {
     if (incoming == null
         || incoming.isRevoked()
         || incoming.stage() != Stage.GAME
+        || incoming.account() == null
         || incoming.account().isBlank()) {
       return null;
     }
-    Session previous = this.activeGameByAccount.put(incoming.account(), incoming);
+    Session previous = this.activeGameByAccount.put(accountKey(incoming.account()), incoming);
     return previous != null && previous != incoming ? previous : null;
   }
 
@@ -85,27 +91,27 @@ public final class SessionManager {
     if (account == null || account.isBlank()) {
       return null;
     }
-    return this.activeGameByAccount.get(account);
+    return this.activeGameByAccount.get(accountKey(account));
   }
 
   public boolean isActiveAccountOwner(Session session) {
-    if (session == null || session.account().isBlank()) {
+    if (session == null || session.account() == null || session.account().isBlank()) {
       return false;
     }
-    return this.activeGameByAccount.get(session.account()) == session;
+    return this.activeGameByAccount.get(accountKey(session.account())) == session;
   }
 
   public boolean releaseAccountOwnership(Session closing) {
-    if (closing == null || closing.account().isBlank()) {
+    if (closing == null || closing.account() == null || closing.account().isBlank()) {
       return false;
     }
-    return this.activeGameByAccount.remove(closing.account(), closing);
+    return this.activeGameByAccount.remove(accountKey(closing.account()), closing);
   }
 
   public void remove(Session clientSession) {
     this.sessions.remove(clientSession.id());
-    if (!clientSession.account().isBlank()) {
-      this.activeGameByAccount.remove(clientSession.account(), clientSession);
+    if (clientSession.account() != null && !clientSession.account().isBlank()) {
+      this.activeGameByAccount.remove(accountKey(clientSession.account()), clientSession);
     }
     log.info(
         "\u8fde\u63a5\u5173\u95ed {} {} (\u5269\u4f59 {} \u6761)",
