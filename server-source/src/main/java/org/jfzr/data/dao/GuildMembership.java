@@ -405,8 +405,9 @@ final class GuildMembership {
             return new GuildDao.Change(1, null, 0L, false);
           }
 
-          if (!List.of("MASTER", "MANAGER")
-              .contains(grade(connection, approveId, currentGuild.oid()))) {
+          String approverGrade = grade(connection, approveId, currentGuild.oid());
+          if (!GuildGovernance.hasAuthority(
+              connection, currentGuild.oid(), approverGrade, "RECRUIT", true)) {
             return new GuildDao.Change(5, currentGuild, 0L, false);
           }
           long identifier = 0L;
