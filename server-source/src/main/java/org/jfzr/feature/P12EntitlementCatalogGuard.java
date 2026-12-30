@@ -240,7 +240,7 @@ final class P12EntitlementCatalogGuard {
     if (TradeModels.tableExists(connection, "direct_purchase_product")) {
       long directOid = resolveDirectOid(connection, characterId, opcode, oidProduct);
       if (directOid > 0L) {
-        DirectLookupResult direct = lookupDirectOffer(connection, directOid);
+        DirectLookupResult direct = lookupDirectOffer(connection, opcode, directOid);
         if (direct.rowFound()) {
           return direct.offer();
         }
@@ -667,8 +667,8 @@ final class P12EntitlementCatalogGuard {
     return step;
   }
 
-  private static DirectLookupResult lookupDirectOffer(Connection connection, long oidProduct)
-      throws SQLException {
+  private static DirectLookupResult lookupDirectOffer(
+      Connection connection, int opcode, long oidProduct) throws SQLException {
     Set<String> cols = loadColumns(connection, "direct_purchase_product");
     String sql = "SELECT product_id, price, COALESCE(discount_price, 0), is_cash_usable, is_gold_usable, "
         + directPolicyColumns(cols, "")
@@ -677,15 +677,15 @@ final class P12EntitlementCatalogGuard {
       stmt.setLong(1, oidProduct);
       try (ResultSet rows = stmt.executeQuery()) {
         if (!rows.next()) {
-          return lookupDirectRelationOffer(connection, oidProduct, cols);
+          return lookupDirectRelationOffer(connection, opcode, oidProduct, cols);
         }
-        return new DirectLookupResult(true, parseDirectOffer(rows, oidProduct, cols));
+        return new DirectLookupResult(true, parseDirectOffer(rows, opcode, oidProduct, cols));
       }
     }
   }
 
   private static DirectLookupResult lookupDirectRelationOffer(
-      Connection connection, long oidProduct, Set<String> cols) throws SQLException {
+      Connection connection, int opcode, long oidProduct, Set<String> cols) throws SQLException {
     if ((oidProduct != 104100402L && oidProduct != 104100403L)
         || !TradeModels.tableExists(connection, "direct_purchase_relation")) {
       return new DirectLookupResult(false, null);
@@ -698,7 +698,7 @@ final class P12EntitlementCatalogGuard {
       stmt.setLong(1, oidProduct);
       try (ResultSet rows = stmt.executeQuery()) {
         return rows.next()
-            ? new DirectLookupResult(true, parseDirectOffer(rows, VIP_BOOST_OID, cols))
+            ? new DirectLookupResult(true, parseDirectOffer(rows, opcode, VIP_BOOST_OID, cols))
             : new DirectLookupResult(false, null);
       }
     }
@@ -720,8 +720,8 @@ final class P12EntitlementCatalogGuard {
         + colOrDefault(cols, "enabled", "1", p);
   }
 
-  private static CatalogOffer parseDirectOffer(ResultSet rows, long oidProduct, Set<String> cols)
-      throws SQLException {
+  private static CatalogOffer parseDirectOffer(
+      ResultSet rows, int opcode, long oidProduct, Set<String> cols) throws SQLException {
     if (rows.getInt(18) != 1) {
       return null;
     }
@@ -734,9 +734,15 @@ final class P12EntitlementCatalogGuard {
     String rawPid = rows.getString(1);
     String productId = (rawPid == null || rawPid.isBlank() || "#direct#".equals(rawPid))
         ? "direct_" + oidProduct : rawPid;
+    String category = rows.getString(6);
+    // 战令直购路径必须按协议白名单校验，命中非战令直购行时由上层按 fail-closed 直接拒绝。
+    if (opcode == OP_CASHSHOP_BUY_BATTLE_PASS
+        && !matchesOpcodeWhitelist(opcode, productId, category)) {
+      return null;
+    }
     return new CatalogOffer(
         new EntitlementOffer(productId, effective, cashUsable),
-        rows.getString(6), rows.getInt(7), 0, 0, rows.getInt(8), rows.getString(9), rows.getString(10),
+        category, rows.getInt(7), 0, 0, rows.getInt(8), rows.getString(9), rows.getString(10),
         rows.getLong(11), rows.getString(12), rows.getString(13), rows.getInt(14), rows.getInt(15),
         rows.getInt(16), rows.getInt(17), cols.contains("sold_count"),
         cols.contains("limit_product_count"), true, oidProduct);
