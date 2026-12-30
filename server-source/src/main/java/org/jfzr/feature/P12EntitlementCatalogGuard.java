@@ -449,6 +449,12 @@ final class P12EntitlementCatalogGuard {
     if (!offer.hasSoldCount()) {
       return;
     }
+    if (!offer.fromDirectCatalog() && offer.hasLimitProductCount()) {
+      if (!CashShopCatalogPolicy.reserveGlobalStock(connection, offer.base().productId())) {
+        throw new BusinessRejectionException("Product sold out");
+      }
+      return;
+    }
     String table = offer.fromDirectCatalog() ? "direct_purchase_product" : "cash_product";
     String keyCol = offer.fromDirectCatalog() ? "oid_product" : "product_id";
     String sql = offer.hasLimitProductCount()
