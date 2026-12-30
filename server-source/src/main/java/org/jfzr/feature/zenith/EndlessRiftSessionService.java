@@ -50,6 +50,7 @@ public final class EndlessRiftSessionService {
 
   public static final int MAX_BLESSINGS = 6;
   public static final int BLESSING_OFFER_SIZE = 3;
+  public static final int MAX_FLOOR = RiftPreview.MAX_FLOOR;
 
   private static final List<String> BLESSING_POOL = List.of(
       "BLESS_CRIT_SURGE", "BLESS_ARMOR_PIERCE", "BLESS_HASTE_STEP",
@@ -98,7 +99,6 @@ public final class EndlessRiftSessionService {
     final long characterId;
     final long seed;
     final long weekId;
-    final SplittableRandom floorRng;
     final FisherPolicy bossPolicy = new FisherPolicy();
     int floor;
     int currentCell;
@@ -114,21 +114,32 @@ public final class EndlessRiftSessionService {
     final Set<Integer> claimedFloors = ConcurrentHashMap.newKeySet();
 
     MutableSession(long characterId, long seed, long weekId) {
+      this(characterId, seed, weekId, RiftPreview.MIN_FLOOR);
+    }
+
+    MutableSession(long characterId, long seed, long weekId, int initialFloor) {
       this.characterId = characterId;
       this.seed = seed;
       this.weekId = weekId;
-      this.floorRng = new SplittableRandom(seed);
-      advanceFloorLocked();
+      loadFloorLocked(initialFloor);
     }
 
     void advanceFloorLocked() {
-      this.floor++;
-      this.doorMasks = RiftPreview.generateTopology(floorRng.nextLong());
+      if (this.floor >= MAX_FLOOR) {
+        throw new IllegalStateException("Rift floor cap reached: " + MAX_FLOOR);
+      }
+      loadFloorLocked(this.floor + 1);
+    }
+
+    void loadFloorLocked(int targetFloor) {
+      long floorSeed = RiftPreview.deriveFloorSeed(seed, targetFloor);
+      this.floor = targetFloor;
+      this.doorMasks = RiftPreview.generateTopology(floorSeed);
       this.currentCell = 0;
       this.bossCell = GRID * GRID - 1;
       this.cleared = false;
       this.phase = FloorPhase.EXPLORING;
-      this.affixes = resolveAffixes(weekId, seed, floor);
+      this.affixes = resolveAffixes(weekId, seed, targetFloor);
     }
 
     RiftFloorState snapshot() {
@@ -228,6 +239,17 @@ public final class EndlessRiftSessionService {
     MutableSession s = require(characterId);
     synchronized (s) {
       return s.phase;
+    }
+  }
+
+  public static RiftPreview.FloorScaling floorScaling(int floor) {
+    return RiftPreview.floorScaling(floor);
+  }
+
+  public RiftPreview.FloorScaling currentFloorScaling(long characterId) {
+    MutableSession s = require(characterId);
+    synchronized (s) {
+      return RiftPreview.floorScaling(s.floor);
     }
   }
 
@@ -688,13 +710,10 @@ public final class EndlessRiftSessionService {
         if (!rs.next()) {
           return null;
         }
-        MutableSession s = new MutableSession(characterId, rs.getLong(1), rs.getLong(2));
-        int savedFloor = Math.max(1, rs.getInt(3));
-        while (s.floor < savedFloor) {
-          s.advanceFloorLocked();
-        }
+        int savedFloor = Math.clamp(rs.getInt(3), RiftPreview.MIN_FLOOR, MAX_FLOOR);
+        MutableSession s = new MutableSession(characterId, rs.getLong(1), rs.getLong(2), savedFloor);
         s.currentCell = Math.clamp(rs.getInt(4), 0, GRID * GRID - 1);
-        s.maxClearedFloor = Math.max(0, rs.getInt(5));
+        s.maxClearedFloor = Math.clamp(rs.getInt(5), 0, MAX_FLOOR);
         s.phase = parsePhase(rs.getString(6));
         s.pendingBlessings = parseCsv(rs.getString(7));
         return s;
