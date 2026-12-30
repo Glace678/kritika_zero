@@ -350,6 +350,97 @@ public final class VillageFanoutTest {
     }
   }
 
+  private static void testGatewayDisconnectOffsetByNewGameSession() {
+    SessionManager sm = new SessionManager();
+    AtomicLong clock = new AtomicLong(0L);
+    List<Session> all = new ArrayList<>();
+    Map<Integer, Integer> rxCounts = new HashMap<>();
+    VillagePositionStream stream =
+        new VillagePositionStream(
+            sm,
+            (peer, pkt) -> rxCounts.merge(peer.characterId(), 1, Integer::sum),
+            clock::get,
+            10.0);
+    try {
+      Session alice = makeSession(sm, 1, "V01", "Square", 0f, 0f, true);
+      Session gateway = new Session("gw-1", new EmbeddedChannel(), Stage.GATEWAY);
+      sm.add(gateway);
+      all.add(alice);
+      all.add(gateway);
+
+      Packet warmup = VillagePositionStream.encodePositionSync(
+          alice.playerSerial(), new float[] {1f, 0f, 0f}, 1);
+      require(stream.onMovementUplink(alice, warmup) == 0, "warmup with only gateway peer delivers 0");
+      require(sm.size() == 2, "expected total session count 2 before churn");
+
+      // CASE-2A: GATEWAY disconnects and stationary GAME viewer connects (total sm.size() stays 2)
+      sm.remove(gateway);
+      Session viewer = makeSession(sm, 2, "V01", "Square", 20f, 0f, true);
+      all.add(viewer);
+      require(sm.size() == 2, "total session count must remain 2 after GATEWAY/GAME offset");
+
+      clock.addAndGet(60L * MS);
+      Packet move = VillagePositionStream.encodePositionSync(
+          alice.playerSerial(), new float[] {2f, 0f, 0f}, 2);
+      int delivered = stream.onMovementUplink(alice, move);
+      int viewerReceived = rxCounts.getOrDefault(2, 0);
+      require(
+          delivered == 1 && viewerReceived == 1,
+          "CASE-2A failed: delivered=" + delivered + " viewerReceived=" + viewerReceived);
+      System.out.println("PASS: CASE-2A GATEWAY disconnect + new GAME connect delivered=1 viewerReceived=1");
+    } finally {
+      closeAll(all);
+    }
+  }
+
+  private static void testTownSwitchWithoutMoveReindexesMovementGrid() {
+    SessionManager sm = new SessionManager();
+    AtomicLong clock = new AtomicLong(0L);
+    List<Session> all = new ArrayList<>();
+    Map<Integer, Integer> rxCounts = new HashMap<>();
+    VillagePositionStream stream =
+        new VillagePositionStream(
+            sm,
+            (peer, pkt) -> rxCounts.merge(peer.characterId(), 1, Integer::sum),
+            clock::get,
+            10.0);
+    try {
+      Session v01Mover = makeSession(sm, 1, "V01", "Square", 0f, 0f, true);
+      Session viewer = makeSession(sm, 2, "V01", "Square", 15f, 0f, true);
+      Session v02Mover = makeSession(sm, 3, "V02", "Square", 10f, 0f, true);
+      all.add(v01Mover);
+      all.add(viewer);
+      all.add(v02Mover);
+
+      // Warm up movementGrid so all three sessions are indexed in their initial towns
+      Packet v01Warm = VillagePositionStream.encodePositionSync(
+          v01Mover.playerSerial(), new float[] {1f, 0f, 0f}, 1);
+      require(stream.onMovementUplink(v01Mover, v01Warm) == 1, "initial V01 move must reach viewer");
+      require(rxCounts.getOrDefault(2, 0) == 1, "viewer must receive initial V01 move");
+      rxCounts.clear();
+
+      // CASE-2C: viewer switches from V01 to V02 without moving or calling changed/forget
+      viewer.currentStage("V02");
+
+      clock.addAndGet(60L * MS);
+      Packet v02Move = VillagePositionStream.encodePositionSync(
+          v02Mover.playerSerial(), new float[] {11f, 0f, 0f}, 1);
+      int deliveredV02 = stream.onMovementUplink(v02Mover, v02Move);
+      int viewerReceived = rxCounts.getOrDefault(2, 0);
+      require(
+          deliveredV02 == 1 && viewerReceived == 1,
+          "CASE-2C failed: delivered=" + deliveredV02 + " viewerReceived=" + viewerReceived);
+
+      Packet v01After = VillagePositionStream.encodePositionSync(
+          v01Mover.playerSerial(), new float[] {2f, 0f, 0f}, 2);
+      int deliveredV01 = stream.onMovementUplink(v01Mover, v01After);
+      require(deliveredV01 == 0, "old town V01 mover must no longer reach switched viewer, got " + deliveredV01);
+      System.out.println("PASS: CASE-2C V01->V02 switch without move delivered=1 viewerReceived=1");
+    } finally {
+      closeAll(all);
+    }
+  }
+
   public static void main(String[] args) {
     testSpatialGridRadiusAndContains();
     test200CrowdFanoutCap();
@@ -359,6 +450,8 @@ public final class VillageFanoutTest {
     testPropertyOverrides();
     testUnreadySessionsDoNotThrashColdSyncAndPromoteWhenReady();
     testZeroIntervalActionSyncBurstThrottle();
+    testGatewayDisconnectOffsetByNewGameSession();
+    testTownSwitchWithoutMoveReindexesMovementGrid();
     System.out.println("PASS: VillageFanoutTest all assertions verified");
   }
 

@@ -171,12 +171,82 @@ public final class SpatialAoiGridUnitTest {
     }
   }
 
+  private static void verifyMatchesSpaceContract() {
+    var grid = new SpatialAoiGrid<String>(24);
+    require(!grid.matchesSpace("missing", "V01", "S1"), "unknown id must not match space");
+    grid.put("p1", "V01", "S1", 0.0, 0.0);
+    require(grid.matchesSpace("p1", "V01", "S1"), "indexed id must match its current space");
+    require(!grid.matchesSpace("p1", "V02", "S1"), "wrong region must not match space");
+    require(!grid.matchesSpace("p1", "V01", "S2"), "wrong room must not match space");
+    require(!grid.matchesSpace("p1", null, "S1"), "null region must not match space");
+    grid.put("p2", "V01", null, 5.0, 0.0);
+    require(grid.matchesSpace("p2", "V01", null), "null room must match null room");
+    require(!grid.matchesSpace("p2", "V01", "S1"), "null room must not match non-null room");
+    grid.remove("p1");
+    require(!grid.matchesSpace("p1", "V01", "S1"), "removed id must not match space");
+  }
+
+  private static void verifyCrossTownSpaceDriftFilteredAndSwept() {
+    var manager = new SessionManager();
+    var scenes = new SpatialAoiGrid.Scenes();
+    Session v01Viewer = villageSession(manager, 31, 0f, 0f);
+    Session mover = villageSession(manager, 32, 50f, 0f);
+    Session v02Viewer = villageSession(manager, 33, 40f, 0f);
+    Session farDrifted = villageSession(manager, 34, 1000f, 1000f);
+    v01Viewer.currentStage("V01");
+    mover.currentStage("V01");
+    v02Viewer.currentStage("V02");
+    farDrifted.currentStage("V01");
+    try {
+      scenes.update(v01Viewer);
+      scenes.update(mover);
+      scenes.update(v02Viewer);
+      scenes.update(farDrifted);
+      require(scenes.candidates(v01Viewer, manager).contains(mover), "same-town peer must be returned initially");
+
+      // CASE-2B: mover switches V01 -> V02 without calling scenes.update(mover)
+      mover.currentStage("V02");
+      Collection<Session> v01AfterSwitch = scenes.candidates(v01Viewer, manager);
+      require(
+          v01AfterSwitch.isEmpty(),
+          "CASE-2B: cross-town drifted peer must not be returned in V01, got " + v01AfterSwitch.size());
+
+      Collection<Session> v02Candidates = scenes.candidates(v02Viewer, manager);
+      require(
+          v02Candidates.size() == 1 && v02Candidates.contains(mover),
+          "drifted peer must be migrated to V02 on detection");
+
+      // Sector drift inside V02 must also be filtered and migrated
+      mover.combatSector("East");
+      require(
+          scenes.candidates(v02Viewer, manager).isEmpty(),
+          "cross-sector drifted peer must not be returned in old sector");
+
+      // Periodic sweep must remove far-cell drifted peer whose matchesSpace is false
+      farDrifted.currentStage("V02");
+      int sizeBeforeSweep = scenes.size();
+      for (int i = 0; i < 64; i++) {
+        scenes.candidates(v01Viewer, manager);
+      }
+      require(
+          scenes.size() < sizeBeforeSweep,
+          "periodic sweep must evict far-cell drifted entry, before="
+              + sizeBeforeSweep
+              + " after="
+              + scenes.size());
+    } finally {
+      closeAll(v01Viewer, mover, v02Viewer, farDrifted);
+    }
+  }
+
   public static void main(String[] args) {
     verifyDefaultScaleRecallAndFiltering();
     verifyExplicitOneToOneScale();
     verifyInvalidScaleRejected();
     verifySystemPropertyScale();
     verifyInvalidPositionAndNonVillageRemoval();
+    verifyMatchesSpaceContract();
+    verifyCrossTownSpaceDriftFilteredAndSwept();
     System.out.println("SpatialAoiGridUnitTest OK");
   }
 }
