@@ -18,7 +18,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 final class MonsterCategoryDrops {
-  private static final Logger log = LoggerFactory.getLogger(MonsterDropGeneration.class);
+  private static final Logger log = LoggerFactory.getLogger(MonsterCategoryDrops.class);
 
   private MonsterCategoryDrops() {}
 
@@ -167,9 +167,15 @@ final class MonsterCategoryDrops {
     if (!tableExists(connection, "CategoryDropInfo")) {
       return QuestRulesDao.EMPTY;
     }
+    boolean hasGoldAmountRange = hasCategoryDropColumn(connection, "Gold_AmountRange");
     String sql =
-        "SELECT row_id,RandomEnhanceInfoId,DropCount,DropProbability,Gold_DropCount,Gold_Probability "
-            + "FROM CategoryDropInfo WHERE Id=? ORDER BY row_id LIMIT 1";
+        hasGoldAmountRange
+            ? "SELECT row_id,RandomEnhanceInfoId,DropCount,DropProbability,"
+                + "Gold_DropCount,Gold_Probability,Gold_AmountRange "
+                + "FROM CategoryDropInfo WHERE Id=? ORDER BY row_id LIMIT 1"
+            : "SELECT row_id,RandomEnhanceInfoId,DropCount,DropProbability,"
+                + "Gold_DropCount,Gold_Probability "
+                + "FROM CategoryDropInfo WHERE Id=? ORDER BY row_id LIMIT 1";
     try (PreparedStatement ps = connection.prepareStatement(sql)) {
       ps.setString(1, categoryId);
       try (ResultSet rs = ps.executeQuery()) {
@@ -177,6 +183,7 @@ final class MonsterCategoryDrops {
           return QuestRulesDao.EMPTY;
         }
         String rowId = Long.toString(rs.getLong(1));
+        String goldAmountRange = hasGoldAmountRange ? rs.getString(7) : "";
         List<QuestRulesDao.Value> dropInfos = loadCategoryDropItems(connection, rowId);
         List<QuestRulesDao.Value> children = new ArrayList<>();
         children.add(scalar("Id", categoryId));
@@ -191,10 +198,24 @@ final class MonsterCategoryDrops {
                 "",
                 List.of(
                     scalar("DropCount", Objects.requireNonNullElse(rs.getString(5), "(0,0)")),
-                    scalar("Probability", Objects.requireNonNullElse(rs.getString(6), "0")))));
+                    scalar("Probability", Objects.requireNonNullElse(rs.getString(6), "0")),
+                    scalar("AmountRange", Objects.requireNonNullElse(goldAmountRange, "")))));
         children.add(new QuestRulesDao.Value("DropInfos", "Array", "", dropInfos));
         return new QuestRulesDao.Value("item", "Apple::Sdb::CategoryDropInfo", "", children);
       }
+    }
+  }
+
+  private static boolean hasCategoryDropColumn(Connection connection, String columnName)
+      throws Exception {
+    try (PreparedStatement ps = connection.prepareStatement("PRAGMA table_info(CategoryDropInfo)");
+        ResultSet rs = ps.executeQuery()) {
+      while (rs.next()) {
+        if (columnName.equalsIgnoreCase(rs.getString("name"))) {
+          return true;
+        }
+      }
+      return false;
     }
   }
 
