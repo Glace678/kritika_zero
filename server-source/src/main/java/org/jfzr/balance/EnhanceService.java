@@ -103,8 +103,7 @@ public final class EnhanceService {
           if (rs.next()) {
             double raw = rs.getDouble(1);
             if (!rs.wasNull() && Double.isFinite(raw) && raw > 0.0) {
-              int bps = raw <= 1.0 ? (int) Math.round(raw * 10000.0) : (int) Math.round(raw);
-              return Math.clamp(bps, 1, 10000);
+              return Math.max(1, EnhanceItemCatalog.rateToBps(col, raw));
             }
           }
         }
