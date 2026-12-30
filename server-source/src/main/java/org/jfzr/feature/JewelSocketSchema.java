@@ -13,6 +13,9 @@ import java.sql.Statement;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.WeakHashMap;
@@ -21,6 +24,7 @@ import org.jfzr.data.Database;
 import org.jfzr.data.dao.InventoryDao;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
+import org.jfzr.economy.TradeModels;
 
 final class JewelSocketSchema {
   private static final int MAX_STACK_COUNT = 9999;
@@ -96,6 +100,57 @@ final class JewelSocketSchema {
                 characterId, itemRowId, rows.getInt(1),
                 rows.getString(2), rows.getString(3),
                 rows.getString(4), rows.getString(5), rows.getLong(6)));
+      }
+    }
+  }
+
+  static Map<Long, JewelSocketService.ItemSocketState> readAllSocketStates(
+      Connection conn, int characterId) throws SQLException {
+    if (conn == null || characterId <= 0 || !TradeModels.tableExists(conn, "p12_item_jewel_sockets")) {
+      return Map.of();
+    }
+    String sql =
+        "SELECT item_row_id, socket_count, primary_socket_shape_id, secondary_socket_shape_id, "
+            + "primary_jewel_id, secondary_jewel_id, updated_at "
+            + "FROM p12_item_jewel_sockets WHERE character_id = ? ORDER BY item_row_id ASC";
+    LinkedHashMap<Long, JewelSocketService.ItemSocketState> result = new LinkedHashMap<>();
+    try (PreparedStatement query = conn.prepareStatement(sql)) {
+      query.setInt(1, characterId);
+      try (ResultSet rows = query.executeQuery()) {
+        while (rows.next()) {
+          long rowId = rows.getLong(1);
+          result.put(
+              rowId,
+              new JewelSocketService.ItemSocketState(
+                  characterId, rowId, rows.getInt(2),
+                  rows.getString(3), rows.getString(4),
+                  rows.getString(5), rows.getString(6), rows.getLong(7)));
+        }
+      }
+    }
+    return Collections.unmodifiableMap(result);
+  }
+
+  static Optional<JewelSocketService.ItemSocketState> readSocketStateByRowId(
+      Connection conn, long itemRowId) throws SQLException {
+    if (conn == null || itemRowId <= 0L || !TradeModels.tableExists(conn, "p12_item_jewel_sockets")) {
+      return Optional.empty();
+    }
+    String sql =
+        "SELECT character_id, socket_count, primary_socket_shape_id, secondary_socket_shape_id, "
+            + "primary_jewel_id, secondary_jewel_id, updated_at "
+            + "FROM p12_item_jewel_sockets WHERE item_row_id = ? LIMIT 1";
+    try (PreparedStatement query = conn.prepareStatement(sql)) {
+      query.setLong(1, itemRowId);
+      try (ResultSet rows = query.executeQuery()) {
+        if (!rows.next()) {
+          return Optional.empty();
+        }
+        return Optional.of(
+            new JewelSocketService.ItemSocketState(
+                rows.getInt(1), itemRowId, rows.getInt(2),
+                rows.getString(3), rows.getString(4),
+                rows.getString(5), rows.getString(6), rows.getLong(7)));
       }
     }
   }
@@ -253,6 +308,15 @@ final class JewelSocketSchema {
       update.setInt(4, count);
       update.setInt(5, MAX_STACK_COUNT);
       return update.executeUpdate() == 1;
+    }
+  }
+
+  static boolean hasStockTables(P12WaveStateDao stateDao) {
+    try (Connection connection = stateDao.database().open()) {
+      return TradeModels.tableExists(connection, "game_character")
+          && TradeModels.tableExists(connection, "character_inventory");
+    } catch (SQLException failure) {
+      return false;
     }
   }
 

@@ -123,13 +123,38 @@ public final class StarEngraveService {
           || !TradeModels.tableExists(connection, "p12_item_star_engrave_pieces")) {
         return new P12ItemWireHelper.StarEngraveData(0, Map.of());
       }
-      int level = loadStarLevelInTx(connection, characterId, itemRowId);
+      int level = StarEngraveSchema.loadStarLevel(connection, characterId, itemRowId);
       Map<Integer, P12ItemWireHelper.PieceInfo> pieces =
-          loadAllPiecesInTx(connection, characterId, itemRowId);
+          StarEngraveSchema.loadAllPieces(connection, characterId, itemRowId);
       return new P12ItemWireHelper.StarEngraveData(level, pieces);
     } catch (SQLException failure) {
       throw new IllegalStateException("Failed to load StarEngraveData", failure);
     }
+  }
+
+  public static Map<Long, P12ItemWireHelper.StarEngraveData> loadCharacterStarEngraveData(
+      Connection connection, int characterId) throws SQLException {
+    return StarEngraveSchema.loadAllStarEngraveData(connection, characterId);
+  }
+
+  public static Map<Long, P12ItemWireHelper.StarEngraveData> loadCharacterStarEngraveData(
+      P12WaveStateDao stateDao, int characterId) {
+    if (stateDao == null || stateDao.database() == null || characterId <= 0) {
+      return Map.of();
+    }
+    if (stateDao.usesBatchEngine()) {
+      stateDao.flush();
+    }
+    try (Connection connection = stateDao.database().open()) {
+      return StarEngraveSchema.loadAllStarEngraveData(connection, characterId);
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Failed to batch load StarEngraveData", failure);
+    }
+  }
+
+  public static Optional<P12ItemWireHelper.StarEngraveData> loadStarEngraveDataByRowId(
+      Connection connection, long itemRowId) throws SQLException {
+    return StarEngraveSchema.loadStarEngraveDataByRowId(connection, itemRowId);
   }
 
   private static MakePieceOutcome executeMakePieceTx(
@@ -150,7 +175,7 @@ public final class StarEngraveService {
     }
     StarEngraveRuleCatalog.RuleSet ruleSet = requireRuleSet();
     assertOwnsItemInTx(conn, characterId, request.itemRowId());
-    int currentLevel = loadStarLevelInTx(conn, characterId, request.itemRowId());
+    int currentLevel = StarEngraveSchema.loadStarLevel(conn, characterId, request.itemRowId());
     StarEngraveRuleCatalog.PieceRule pieceRule = requireLevelRule(ruleSet, currentLevel).pieceRule();
     if (request.pieceSlot() < 0 || request.pieceSlot() >= pieceRule.requiredPieces()) {
       throw new BusinessRejectionException("StarEngrave piece slot out of range");
@@ -187,7 +212,7 @@ public final class StarEngraveService {
     }
     StarEngraveRuleCatalog.RuleSet ruleSet = requireRuleSet();
     assertOwnsItemInTx(conn, characterId, request.itemRowId());
-    int currentLevel = loadStarLevelInTx(conn, characterId, request.itemRowId());
+    int currentLevel = StarEngraveSchema.loadStarLevel(conn, characterId, request.itemRowId());
     StarEngraveRuleCatalog.LevelRule levelRule = requireLevelRule(ruleSet, currentLevel);
     assertAllPiecesActiveInTx(
         conn, characterId, request.itemRowId(), levelRule.pieceRule().requiredPieces());
@@ -195,7 +220,7 @@ public final class StarEngraveService {
     consumeMaterialsInTx(conn, characterId, request.itemRowId(), levelUpRule.materials());
     boolean goldDeducted = deductGoldIfNeededInTx(conn, characterId, levelUpRule.goldCost());
     upsertStarLevelInTx(conn, characterId, request.itemRowId(), currentLevel + 1, nowMillis);
-    resetPiecesInTx(conn, characterId, request.itemRowId());
+    StarEngraveSchema.resetPieces(conn, characterId, request.itemRowId());
     return new LevelUpOutcome(0, goldDeducted);
   }
 
@@ -255,19 +280,6 @@ public final class StarEngraveService {
     }
   }
 
-  private static int loadStarLevelInTx(Connection conn, int characterId, long itemRowId)
-      throws SQLException {
-    String sql =
-        "SELECT star_level FROM p12_item_star_engrave WHERE character_id = ? AND item_row_id = ?";
-    try (PreparedStatement query = conn.prepareStatement(sql)) {
-      query.setInt(1, characterId);
-      query.setLong(2, itemRowId);
-      try (ResultSet rows = query.executeQuery()) {
-        return rows.next() ? rows.getInt(1) : 0;
-      }
-    }
-  }
-
   private static PieceState loadPieceStateInTx(
       Connection conn, int characterId, long itemRowId, int pieceSlot) throws SQLException {
     String sql =
@@ -281,24 +293,6 @@ public final class StarEngraveService {
         return rows.next() ? new PieceState(rows.getInt(1) == 1, rows.getInt(2)) : new PieceState(false, 0);
       }
     }
-  }
-
-  private static Map<Integer, P12ItemWireHelper.PieceInfo> loadAllPiecesInTx(
-      Connection conn, int characterId, long itemRowId) throws SQLException {
-    String sql =
-        "SELECT piece_slot, active, attempt_count FROM p12_item_star_engrave_pieces "
-            + "WHERE character_id = ? AND item_row_id = ? ORDER BY piece_slot ASC";
-    Map<Integer, P12ItemWireHelper.PieceInfo> pieces = new LinkedHashMap<>();
-    try (PreparedStatement query = conn.prepareStatement(sql)) {
-      query.setInt(1, characterId);
-      query.setLong(2, itemRowId);
-      try (ResultSet rows = query.executeQuery()) {
-        while (rows.next()) {
-          pieces.put(rows.getInt(1), new P12ItemWireHelper.PieceInfo(rows.getInt(2) == 1, rows.getInt(3)));
-        }
-      }
-    }
-    return Map.copyOf(pieces);
   }
 
   private static void assertAllPiecesActiveInTx(
@@ -443,17 +437,6 @@ public final class StarEngraveService {
       if (statement.executeUpdate() != 1) {
         throw new BusinessRejectionException("Failed to upsert p12_item_star_engrave_pieces");
       }
-    }
-  }
-
-  private static void resetPiecesInTx(Connection conn, int characterId, long itemRowId)
-      throws SQLException {
-    String sql =
-        "DELETE FROM p12_item_star_engrave_pieces WHERE character_id = ? AND item_row_id = ?";
-    try (PreparedStatement statement = conn.prepareStatement(sql)) {
-      statement.setInt(1, characterId);
-      statement.setLong(2, itemRowId);
-      statement.executeUpdate();
     }
   }
 

@@ -320,13 +320,15 @@ final class RolePanelValues {
     }
 
     if (number == 0) {
+      InventoryItemBusiness.P12Batch batch =
+          InventoryItemBusiness.loadBatch(equipmentSnapshot.characterId());
       for (EquipmentSnapshot.Item item : equipmentSnapshot.items()) {
         int slotIndex = equipmentSnapshot.slotIndex(item.slot());
         if (slotIndex >= currentNumber) {
           throw new IllegalStateException("Equipment group lacks slot " + slotIndex);
         }
 
-        currentEntries.set(slotIndex, RoleAppearanceValues.m("Item", InventoryItemBusiness.equipped(item)));
+        currentEntries.set(slotIndex, RoleAppearanceValues.m("Item", InventoryItemBusiness.equipped(item, batch)));
       }
     }
 

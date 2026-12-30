@@ -1,7 +1,7 @@
-// 【模块职责】按 item_uid 原子快照并重绑定恢复染色、实例属性、宝石孔位、星蚀与基础属性养成 6 张表。
-// 【上游入口与下游输出】供 EscrowMetadataSnapshot 调用；读写 6 张 economy_escrow_* STRICT 快照表与对应源表。
+// 【模块职责】按 item_uid 原子快照并重绑定恢复染色、实例属性、宝石孔位、星蚀、基础属性与骰子洗练 7 张表。
+// 【上游入口与下游输出】供 EscrowMetadataSnapshot 调用；读写 7 张 economy_escrow_* STRICT 快照表与对应源表。
 // 【线程模型与不变量】所有读写均在调用方 BEGIN IMMEDIATE 事务内执行；同 UID 冲突、归属错配或恢复缺表均直接失败回滚。
-// 【安全修改指南（供人类与轻量 AI 阅读）】变更 6 张源表列结构后同步更新本类并运行 PhaseDEconomyRegression 与 ZenithLedgerRegression。
+// 【安全修改指南（供人类与轻量 AI 阅读）】变更 7 张源表列结构后同步更新本类并运行 PhaseDEconomyRegression 与 ZenithLedgerRegression。
 
 package org.jfzr.economy;
 
@@ -51,7 +51,13 @@ final class EscrowExtendedMetadataSnapshot {
           "instance_id",
           true,
           "base_status_id,current_value,increase_steps,override_count,"
-              + "block_expiration_ms,updated_at"));
+              + "block_expiration_ms,updated_at"),
+      new TableSpec(
+          "economy_escrow_dice_reforge",
+          "p12_dice_reforge_state",
+          "instance_id",
+          true,
+          "option_slot,event_option_id,reforge_count,updated_at"));
 
   private EscrowExtendedMetadataSnapshot() {}
 
@@ -121,6 +127,16 @@ final class EscrowExtendedMetadataSnapshot {
           override_count INTEGER NOT NULL,
           block_expiration_ms INTEGER NOT NULL,
           updated_at INTEGER NOT NULL
+        ) STRICT
+        """);
+    stmt.execute("""
+        CREATE TABLE IF NOT EXISTS economy_escrow_dice_reforge (
+          item_uid INTEGER NOT NULL,
+          option_slot INTEGER NOT NULL,
+          event_option_id TEXT NOT NULL,
+          reforge_count INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL,
+          PRIMARY KEY(item_uid, option_slot)
         ) STRICT
         """);
   }

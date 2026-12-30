@@ -55,7 +55,8 @@ public final class PlayerStatusCalculator {
       String formula,
       int honorSteps,
       boolean zenithGrowth,
-      org.jfzr.feature.Phase3Gear.Revision state) {}
+      org.jfzr.feature.Phase3Gear.Revision state,
+      String p12Revision) {}
 
   private record Cached(CacheKey key, Result result) {}
 
@@ -116,15 +117,9 @@ public final class PlayerStatusCalculator {
               : null;
       int honorSteps = ZenithWeaponCurve.steps(db.solo(), equipmentSnapshot);
       boolean growth = ZenithGrowth.enabled(db.solo());
-      var ck =
-          new CacheKey(
-              calculateKey,
-              calculateIndex,
-              equipmentSnapshot.revision(),
-              currentFormula.version(),
-              honorSteps,
-              growth,
-              rev);
+      String p12Rev = gear.p12Revision(equipmentSnapshot.characterId());
+      var ck = new CacheKey(calculateKey, calculateIndex, equipmentSnapshot.revision(),
+          currentFormula.version(), honorSteps, growth, rev, p12Rev);
       var last = cached.get(equipmentSnapshot.characterId());
       if (rev != null && last != null && last.key.equals(ck)) {
         return last.result;
@@ -133,8 +128,8 @@ public final class PlayerStatusCalculator {
           assembleStatus(
               calculateKey, calculateIndex, equipmentSnapshot, currentFormula, available, honorSteps, growth);
       if (rev != null
-          && rev.equals(
-              org.jfzr.feature.Phase3Gear.revision(db, equipmentSnapshot.characterId()))) {
+          && rev.equals(org.jfzr.feature.Phase3Gear.revision(db, equipmentSnapshot.characterId()))
+          && p12Rev.equals(gear.p12Revision(equipmentSnapshot.characterId()))) {
         cached.put(equipmentSnapshot.characterId(), new Cached(ck, answer));
         if (cached.size() > 256) {
           cached.remove(cached.keySet().iterator().next());
@@ -172,9 +167,10 @@ public final class PlayerStatusCalculator {
 
     HashMap localLookup = new HashMap<>(currentFormula.types());
     VipEffectsDao vipEffectsDao = new VipEffectsDao(this.db);
+    var p12 = gear.loadP12Context(equipmentSnapshot.characterId());
 
     Set members =
-        gear.initializeStatusKeys(sortedLookup, lookup, localLookup, vipEffectsDao, equipmentSnapshot);
+        gear.initializeStatusKeys(sortedLookup, lookup, localLookup, vipEffectsDao, equipmentSnapshot, p12);
 
     applyFormulaDefaults(sortedLookup, currentFormula);
     if (zenithGrowth) {
@@ -183,7 +179,7 @@ public final class PlayerStatusCalculator {
 
     for (EquipmentSnapshot.Item currentItem : equipmentSnapshot.items()) {
       int primaryRank = ZenithWeaponCurve.primaryRank(currentItem, honorSteps);
-      gear.apply(sortedLookup, lookup, localLookup, currentItem, primaryRank);
+      gear.apply(sortedLookup, lookup, localLookup, currentItem, primaryRank, p12);
     }
 
     applyCharacterBonuses(
