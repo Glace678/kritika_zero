@@ -106,6 +106,7 @@ public final class P12AllWavesRegression {
         verifyBlocklistEnforcement(directory, actor);
         verifyBidirectionalCleanupAndBlockAccept(directory);
         verifyTutorialIdentity(directory, actor);
+        verifyAggroTargetRoomState(directory, actor);
       } finally {
         P12WaveRouter.shutdownBatchEngine(directory);
       }
@@ -129,6 +130,47 @@ public final class P12AllWavesRegression {
         P12BinaryWireCodec.decodeReply(
             P12BinaryWireCodec.route(P12EventSessionService.OP_REMOVE_TUTORIAL), sink.get(0).body());
     check("TUT_COMBAT_01".equals(decTut.get("TutorialId")), "0x136A RemoveTutorial second wstring decoded");
+  }
+
+  private static void verifyAggroTargetRoomState(Database database, Session actor) {
+    byte[] identityBody = new PacketWriter().u32(0).u32(actor.playerSerial()).toByteArray();
+    actor.stageRoom().combat().noteFrame(actor, 0, 0x1DD9, identityBody);
+    check(
+        P12ProgressionMiscService.currentAggroTarget(actor.stageRoom()) == null,
+        "room aggro target starts null");
+
+    byte[] setBody =
+        new PacketWriter().bytes(RoleListBuilder.wstr("AetherTester")).u8(1).toByteArray();
+    Map<String, Object> setReply =
+        dispatchAndDecode(database, actor, P12ProgressionMiscService.OP_SET_AGGRO_TARGET, setBody);
+    check("AetherTester".equals(setReply.get("PlayerId")), "0xCD02 set reply PlayerId");
+    check(Boolean.TRUE.equals(setReply.get("IsSet")), "0xCD02 set reply IsSet=true");
+    P12ProgressionMiscService.AggroTargetState active =
+        P12ProgressionMiscService.currentAggroTarget(actor.stageRoom());
+    check(
+        active != null
+            && active.isSet()
+            && active.playerSerial() == actor.playerSerial()
+            && "AetherTester".equals(active.playerName())
+            && active.updatedAtMs() > 0L,
+        "0xCD02 persists room-scoped aggro target state");
+
+    byte[] clearBody =
+        new PacketWriter().bytes(RoleListBuilder.wstr("AetherTester")).u8(0).toByteArray();
+    Map<String, Object> clearReply =
+        dispatchAndDecode(
+            database, actor, P12ProgressionMiscService.OP_SET_AGGRO_TARGET, clearBody);
+    check("AetherTester".equals(clearReply.get("PlayerId")), "0xCD02 clear reply PlayerId");
+    check(Boolean.FALSE.equals(clearReply.get("IsSet")), "0xCD02 clear reply IsSet=false");
+    P12ProgressionMiscService.AggroTargetState cleared =
+        P12ProgressionMiscService.currentAggroTarget(actor.stageRoom());
+    check(
+        cleared != null
+            && !cleared.isSet()
+            && cleared.playerSerial() == actor.playerSerial()
+            && "AetherTester".equals(cleared.playerName())
+            && cleared.updatedAtMs() >= active.updatedAtMs(),
+        "0xCD02 updates room-scoped aggro target state to cleared");
   }
 
   private static void verifyFriendIdentities(Database database, Session clientSession) {
