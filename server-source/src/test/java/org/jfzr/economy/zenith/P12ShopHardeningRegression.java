@@ -56,6 +56,7 @@ public final class P12ShopHardeningRegression {
     total += verifyScenarioDEnvelopeShortPacketAndNonCanonicalNpc();
     total += verifyScenarioESellItemFiltersAndPetTabMapping();
     total += verifyScenarioFMaxPossessionLimitAndConcurrency();
+    total += verifyScenarioGCanonicalPriorityAndContentShopBypassBlocked();
     return total;
   }
 
@@ -76,6 +77,21 @@ public final class P12ShopHardeningRegression {
       fx.exec("CREATE TABLE IF NOT EXISTS item_detail(equip_id INTEGER PRIMARY KEY, attack_power REAL DEFAULT 0)");
       fx.exec("CREATE TABLE IF NOT EXISTS equipment_instance_status(instance_id INTEGER, kind TEXT, status_key TEXT, value REAL, source TEXT)");
       seedCanonicalShopCatalog(fx);
+      seedSellItemPetCatalog(fx);
+      fx.exec("""
+          INSERT INTO ItemInfo(row_id, Id, InventoryTab, Grade, MaxStackCount, MaxPossessionLimit)
+          VALUES (47, 'P12_Pet_47', 'PET_TAB', 'RARE', 1, 0)
+          """);
+      fx.exec("""
+          INSERT INTO SellItem(
+            row_id, Shop_row_id, RowKind, SellItemRef_row_id, OutputItemId, Price_Gold,
+            RegisterTime, UnRegisterTime, RequiredGuildLevelRange, RequiredKirenosLevel,
+            RequiredLevelRange, RequiredTierAttackPowerRange, VisibleClassType,
+            Price_FriendPoint, Price_GuildCoin, Price_ImprintingCoin, Price_WarPoint,
+            Price_MemberSiegeCoin, Price_DestinyPoint, Price_MentorPoint, Price_MenteePoint, Price_Mileage
+          ) VALUES
+            (1010, 10, 'GOODS', NULL, 'P12_Pet_47', '500', '', '', '', '0', '(1,70)', '', 'WARRIOR', '0', '0', '0', '0', '0', '0', '0', '0', '0')
+          """);
       fx.insert(1, 1, 0, 5001L, 2, 3);
       fx.insert(1, 1, 1, 5002L, 2, 5);
       int vendorHash = ItemHash.of(VENDOR);
@@ -493,6 +509,121 @@ public final class P12ShopHardeningRegression {
       total += fx.checks();
     }
     return total;
+  }
+
+  private static int verifyScenarioGCanonicalPriorityAndContentShopBypassBlocked() throws Exception {
+    try (var fx = new LedgerFixture()) {
+      prepareOnlineSchema(fx);
+      seedCanonicalShopCatalog(fx);
+      seedSellItemPetCatalog(fx);
+      try (var tx = new WriteTxn(fx.observer)) {
+        LedgerSchema.install(fx.observer);
+        tx.commit();
+      }
+      fx.exec("INSERT INTO ShopInfo(row_id, Id, IsCanonical) VALUES (11, 'CanonGeneralShop', 1)");
+      fx.exec("INSERT INTO FixedNpcInfo(row_id, Id, Shop_table, Shop_row_id) VALUES (3, 'Blacksmith', 'ShopInfo', 11)");
+      fx.exec("""
+          INSERT INTO ItemInfo(row_id, Id, InventoryTab, Grade, MaxStackCount, MaxPossessionLimit)
+          VALUES (209, 'Pet_GatedApex', 'PET_TAB', 'LEGEND', 1, 0)
+          """);
+      fx.exec("""
+          INSERT INTO SellItem(
+            row_id, Shop_row_id, RowKind, SellItemRef_row_id, OutputItemId, Price_Gold,
+            RegisterTime, UnRegisterTime, RequiredGuildLevelRange, RequiredKirenosLevel,
+            RequiredLevelRange, RequiredTierAttackPowerRange, VisibleClassType,
+            Price_FriendPoint, Price_GuildCoin, Price_ImprintingCoin, Price_WarPoint,
+            Price_MemberSiegeCoin, Price_DestinyPoint, Price_MentorPoint, Price_MenteePoint, Price_Mileage
+          ) VALUES
+            (1011, 10, 'GOODS', NULL, 'Pet_GatedApex', '700', '', '', '', '0', '(60,70)', '(500,1000)', 'WARRIOR', '0', '0', '0', '0', '0', '0', '0', '0', '0')
+          """);
+      // Mirror Pet_GatedApex with cheaper price and add a content-only PET entry in p12_content_shop_item
+      fx.exec("""
+          INSERT INTO p12_content_shop_item(shop_entry_id,shop_id,output_item_id,category,price,stack_count,source_xml)
+          VALUES ('pet:gated','fixture','Pet_GatedApex','PET',100,1,'fixture.xml'),
+                 ('pet:content_only','fixture','Pet_ContentOnly','PET',200,1,'fixture.xml')
+          """);
+      byte[] adoptGated = ints(ItemHash.of("Pet_GatedApex"));
+      byte[] adoptValidGold = ints(ItemHash.of("Pet_ValidGold"));
+      byte[] adoptContentOnly = ints(ItemHash.of("Pet_ContentOnly"));
+
+      var ch = new EmbeddedChannel();
+      try (var ctx = openGameContext(fx.directory, fx.db)) {
+        // 1. Standing next to canonical non-pet shop NPC (Blacksmith, Shop 11) -> reject all 0xAFE6
+        Session nonPetVendor = new Session("online-g-blacksmith", ch, Stage.GAME);
+        nonPetVendor.account("LedgerAlice");
+        nonPetVendor.accountId(101L);
+        nonPetVendor.characterId(1);
+        nonPetVendor.playerSerial(501);
+        nonPetVendor.villageEntry(true);
+        nonPetVendor.combatPlayerHp(100.0);
+        nonPetVendor.questNpc(30, "Blacksmith");
+        nonPetVendor.actorStatusValues(Map.of("TierAttackPower", 600.0));
+        assertOnlineRejected(fx, ctx, ch, nonPetVendor, P12InventoryTransformService.OP_SHOP_ADOPT_PET, adoptGated);
+        assertOnlineRejected(fx, ctx, ch, nonPetVendor, P12InventoryTransformService.OP_SHOP_ADOPT_PET, adoptValidGold);
+        assertOnlineRejected(fx, ctx, ch, nonPetVendor, P12InventoryTransformService.OP_SHOP_ADOPT_PET, adoptContentOnly);
+        fx.wallet(1, 1_000_000L, 10_000L);
+        fx.check(fx.value("SELECT count(*) FROM character_inventory WHERE character_id=1") == 0,
+            "cross-shop 0xAFE6 must not grant pet");
+        fx.check(fx.value(JOURNAL) == 0, "cross-shop 0xAFE6 must not write journal");
+
+        // 2. Standing next to canonical pet shop NPC (Gilbert, Shop 10) but failing tier/level/class gates or content-only
+        Session petVendor = new Session("online-g-gilbert", ch, Stage.GAME);
+        petVendor.account("LedgerAlice");
+        petVendor.accountId(101L);
+        petVendor.characterId(1);
+        petVendor.playerSerial(501);
+        petVendor.villageEntry(true);
+        petVendor.combatPlayerHp(100.0);
+        petVendor.questNpc(10, VENDOR);
+
+        // 2a. Insufficient TierAttackPower (100 < 500) -> rejected (no fallback to p12_content_shop_item)
+        petVendor.actorStatusValues(Map.of("TierAttackPower", 100.0));
+        assertOnlineRejected(fx, ctx, ch, petVendor, P12InventoryTransformService.OP_SHOP_ADOPT_PET, adoptGated);
+
+        // 2b. Insufficient level (50 < 60) -> rejected
+        petVendor.actorStatusValues(Map.of("TierAttackPower", 600.0));
+        fx.exec("UPDATE game_character SET level=50, class_id=1 WHERE id=1");
+        assertOnlineRejected(fx, ctx, ch, petVendor, P12InventoryTransformService.OP_SHOP_ADOPT_PET, adoptGated);
+
+        // 2c. Wrong class (ROGUE != WARRIOR) -> rejected
+        fx.exec("UPDATE game_character SET level=60, class_id=2 WHERE id=1");
+        assertOnlineRejected(fx, ctx, ch, petVendor, P12InventoryTransformService.OP_SHOP_ADOPT_PET, adoptGated);
+
+        // 2d. Content-only pet (absent from SellItem) -> rejected even with valid stats at pet shop
+        fx.exec("UPDATE game_character SET level=60, class_id=1 WHERE id=1");
+        assertOnlineRejected(fx, ctx, ch, petVendor, P12InventoryTransformService.OP_SHOP_ADOPT_PET, adoptContentOnly);
+        fx.wallet(1, 1_000_000L, 10_000L);
+        fx.check(fx.value("SELECT count(*) FROM character_inventory WHERE character_id=1") == 0,
+            "gated/content-only 0xAFE6 rejections must not grant pet");
+        fx.check(fx.value(JOURNAL) == 0, "gated/content-only 0xAFE6 rejections must not write journal");
+
+        // 3. Standing next to Gilbert with all gates satisfied -> succeeds at canonical SellItem price (700, not 100)
+        drainPackets(ch);
+        fx.check(
+            P12WaveRouter.tryHandle(
+                ctx,
+                petVendor,
+                LedgerFixture.signed(P12InventoryTransformService.OP_SHOP_ADOPT_PET, adoptGated)),
+            "eligible canonical pet adoption handled");
+        List<Packet> frames = drainPackets(ch);
+        fx.wallet(1, 999_300L, 10_000L);
+        fx.check(
+            fx.value("SELECT count(*) FROM character_inventory WHERE character_id=1 AND item_id='Pet_GatedApex' AND tab=6 AND slot_index=0 AND stack_count=1") == 1,
+            "eligible canonical pet stored in PET_TAB=6 slot 0");
+        fx.check(frames.stream().anyMatch(p -> p.opcode() == 9317), "eligible canonical pet sends gold sync 9317");
+        List<Packet> invFrames = frames.stream().filter(p -> p.opcode() == 60812).toList();
+        fx.check(invFrames.size() == 1, "eligible canonical pet sends 60812 slot sync");
+        assertSlotSync(fx, invFrames.getFirst(), 6L, 0L, 1L);
+        fx.check(fx.value(JOURNAL + " WHERE reason_opcode=0xAFE6") == 4,
+            "eligible canonical pet writes 4 balanced journal rows");
+        fx.audit();
+        P12WaveRouter.shutdownBatchEngine(fx.db);
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(fx.db);
+        ch.finishAndReleaseAll();
+      }
+      return fx.checks();
+    }
   }
 
   private static void prepareOnlineSchema(LedgerFixture fx) throws Exception {
