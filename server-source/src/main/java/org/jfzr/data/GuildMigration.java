@@ -104,19 +104,34 @@ public final class GuildMigration {
     }
   }
 
-  private static String locale(Connection connection, String localeKey) throws Exception {
-    try (PreparedStatement findLocaleText =
-        connection.prepareStatement("SELECT zh FROM locale_text WHERE key=?")) {
-      findLocaleText.setString(1, localeKey);
-
-      try (ResultSet rows = findLocaleText.executeQuery()) {
+  private static String locale(Connection connection, Path root, String localeKey) throws SQLException {
+    try (PreparedStatement find = connection.prepareStatement("SELECT zh FROM locale_text WHERE key=?")) {
+      find.setString(1, localeKey);
+      try (ResultSet rows = find.executeQuery()) {
         if (rows.next()) {
           return rows.getString(1);
         }
       }
-    }
 
-    throw new IllegalStateException("Missing guild locale " + localeKey);
+      // A nonempty administrator-maintained catalog may omit a required original guild key.
+      String translation = Locale.loadEntries(root.toString()).get(localeKey);
+      if (translation == null || translation.isBlank()) {
+        throw new IllegalStateException("Missing guild locale " + localeKey);
+      }
+      try (PreparedStatement insert = connection.prepareStatement("INSERT INTO locale_text(key,zh) VALUES(?,?)")) {
+        insert.setString(1, localeKey);
+        insert.setString(2, translation);
+        if (insert.executeUpdate() != 1) {
+          throw new SQLException("Required guild locale not inserted: " + localeKey);
+        }
+      }
+      try (ResultSet rows = find.executeQuery()) {
+        if (!rows.next() || !translation.equals(rows.getString(1))) {
+          throw new SQLException("Required guild locale differs after insert: " + localeKey);
+        }
+      }
+      return translation;
+    }
   }
 
   private static void createGuildTables(Statement statement) throws Exception {
@@ -171,10 +186,10 @@ public final class GuildMigration {
     rules.add(new Rule("novice_id", novice.value("GuildId"), source));
     rules.add(new Rule("novice_capacity", novice.value("MaxGuildMember"), source));
     rules.add(new Rule("novice_level", novice.value("DefaultLevel"), source));
-    rules.add(new Rule("novice_name", locale(connection, novice.value("GuildName")), translated));
-    rules.add(new Rule("novice_master", locale(connection, novice.value("GuildMasterName")), translated));
-    rules.add(new Rule("novice_notice_title", locale(connection, novice.value("NoticeTitle")), translated));
-    rules.add(new Rule("novice_notice_content", locale(connection, novice.value("NoticeDesc")), translated));
+    rules.add(new Rule("novice_name", locale(connection, path, novice.value("GuildName")), translated));
+    rules.add(new Rule("novice_master", locale(connection, path, novice.value("GuildMasterName")), translated));
+    rules.add(new Rule("novice_notice_title", locale(connection, path, novice.value("NoticeTitle")), translated));
+    rules.add(new Rule("novice_notice_content", locale(connection, path, novice.value("NoticeDesc")), translated));
     rules.add(new Rule("novice_join_level", "1", "user/T10 (overrides client minimum 3)"));
     rules.add(new Rule("novice_leave_level", "50", "user/T10"));
     saveMissingRules(connection, rules);

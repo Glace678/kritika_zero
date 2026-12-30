@@ -274,6 +274,42 @@ public final class GuildMigrationStorageCases {
     }
   }
 
+  private static void sourceLocale(Path path, Path config) throws Exception {
+    Path dictionary = config.resolve("Common/Database/FontConfig_zh-Hans.txt");
+    Files.writeString(dictionary, """
+        tr "fixture-name" = "from-source-name"
+        tr "fixture-master" = "from-source-master"
+        tr "fixture-title" = "from-source-title"
+        tr "fixture-notice" = "from-source-notice"
+        """);
+    try (var db = new Database(path.toString())) {
+      seed(db);
+      sql(db, "UPDATE locale_text SET zh='admin-name' WHERE key='fixture-name'",
+          "DELETE FROM locale_text WHERE key<>'fixture-name'",
+          "CREATE TRIGGER guild_locale_bad AFTER INSERT ON locale_text WHEN NEW.key='fixture-notice'"
+              + " BEGIN UPDATE locale_text SET zh='wrong' WHERE key=NEW.key; END");
+      try {
+        GuildMigration.apply(db, config.toString());
+        throw new AssertionError("rewritten required guild translation accepted");
+      } catch (IllegalStateException failure) {
+        check(failure.getCause() instanceof SQLException, "required translation write not diagnosed");
+      }
+      check(count(db, "SELECT count(*) FROM locale_text") == 1, "partial locale repair not rolled back");
+      sql(db, "DROP TRIGGER guild_locale_bad");
+      GuildMigration.apply(db, config.toString());
+      GuildMigration.apply(db, config.toString());
+      check(count(db, "SELECT count(*) FROM locale_text WHERE key='fixture-name' AND zh='admin-name'") == 1,
+          "administrator translation changed");
+      check(count(db, "SELECT count(*) FROM locale_text WHERE zh IN"
+          + " ('from-source-master','from-source-title','from-source-notice')") == 3,
+          "required original translations absent");
+      check(count(db, "SELECT count(*) FROM guild_rule WHERE value IN"
+          + " ('admin-name','from-source-master','from-source-title','from-source-notice')") == 4,
+          "guild rules do not match stored original and administrator translations");
+    }
+    System.out.println("GUILD_BOOT_SOURCE_LOCALE missing original keys, rollback, retry, repeat PASS");
+  }
+
   public static void run(Path root) throws Exception {
     Files.createDirectory(root);
     Path config = resources(root);
@@ -287,6 +323,10 @@ public final class GuildMigrationStorageCases {
 
   public static void main(String[] args) throws Exception {
     Path root = Files.createDirectory(Path.of(args[0]));
+    if (args[1].equals("source-locale")) {
+      sourceLocale(root.resolve("owned.sqlite"), resources(root));
+      return;
+    }
     if (args[1].equals("dungeon")) {
       dungeon(root.resolve("owned.sqlite"));
       return;

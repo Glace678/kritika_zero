@@ -44,13 +44,18 @@ public final class LocaleImportRegression {
       verifyCatalogWriteFault(Files.createTempDirectory("owned-locale-catalog-"), args[1]);
       return;
     }
+    if (args.length == 1 && args[0].equals("--empty-existing-missing")) {
+      verifyEmptyExistingMissing(Files.createTempDirectory("owned-empty-existing-locale-"));
+      return;
+    }
     verifyImport(args);
   }
 
   private static void verifyImport(String[] args) throws Exception {
-    if (args.length != 3 || !List.of("full", "cold", "absent", "source-switch", "cold-race").contains(args[0])) {
+    if (args.length != 3
+        || !List.of("full", "cold", "cold-empty", "absent", "source-switch", "cold-race").contains(args[0])) {
       throw new IllegalArgumentException(
-          "full|cold|absent|source-switch|cold-race <original Resource> <new temporary database>");
+          "full|cold|cold-empty|absent|source-switch|cold-race <original Resource> <new temporary database>");
     }
     Path root = Path.of(args[1]).toRealPath();
     Path destination = Path.of(args[2]).toAbsolutePath();
@@ -69,7 +74,11 @@ public final class LocaleImportRegression {
         verifyMissingSource(database, root);
         return;
       }
-      if (args[0].equals("cold")) {
+      boolean cold = args[0].equals("cold") || args[0].equals("cold-empty");
+      if (args[0].equals("cold-empty")) {
+        emptyLocaleTable(database);
+      }
+      if (cold) {
         require(!Locale.isLoaded(), "cold test must start before the normal dictionary loader");
         LocaleTextCatalog.ensurePresent(database, root.toString());
         require(Locale.isLoaded(), "cold initialization did not read the original dictionary");
@@ -82,7 +91,7 @@ public final class LocaleImportRegression {
       require(keys.size() == 2, "actual source dictionary not populated");
       String first = keys.get(0);
       String next = keys.get(1);
-      if (args[0].equals("cold")) {
+      if (cold) {
         verifyCold(database, root, first);
       }
       verifyColumns(database, first, next);
@@ -254,6 +263,28 @@ public final class LocaleImportRegression {
     }
     require("second".equals(Locale.zh(key)), "normal lookup remained on the earlier source");
     System.out.println("PASS both roots, missing source, subsequent source install, and stored translation");
+  }
+
+  private static void emptyLocaleTable(Database database) throws Exception {
+    try (var connection = database.open(); var sql = connection.createStatement()) {
+      sql.execute("CREATE TABLE locale_text(key TEXT PRIMARY KEY,zh TEXT)");
+    }
+  }
+
+  private static void verifyEmptyExistingMissing(Path root) throws Exception {
+    try (var database = new Database(root.resolve("owned.db").toString())) {
+      emptyLocaleTable(database);
+      try {
+        LocaleTextCatalog.ensurePresent(database, root.toString());
+        throw new AssertionError("empty existing locale catalog accepted without source");
+      } catch (IllegalStateException expected) {
+        require(expected.getMessage().contains("without original translations"), "missing source diagnostic");
+      }
+      try (var connection = database.open()) {
+        require(catalogRows(connection).isEmpty(), "empty existing catalog was fabricated");
+      }
+    }
+    System.out.println("PASS preexisting empty catalog rejects missing original dictionary atomically");
   }
 
   private static void verifyMissingSource(Database database, Path root) throws Exception {

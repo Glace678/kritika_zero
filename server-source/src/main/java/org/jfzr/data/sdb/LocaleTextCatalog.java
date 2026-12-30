@@ -1,5 +1,5 @@
 /* 【模块职责】从原始简体中文词典生成 SQLite locale_text，供启动迁移和完整本地化共用。
- * 【上下游】正常启动仅在已有静态目录缺少本地化表时补建；显式本地化仍按原规则覆盖词条。
+ * 【上下游】正常启动补齐缺失或空的本地化目录；非空目录只读，显式本地化仍按原规则覆盖词条。
  * 【事务】建表和所有词条一次提交；已有表原样保留，不覆盖管理员修改或编造译文。
  * 【验证】使用独立原始词典、新空表与已有定制表验证冷、热两条路径。
  */
@@ -24,7 +24,7 @@ public final class LocaleTextCatalog {
 
   public static void ensurePresent(Database database, String resourceRoot) {
     try (var connection = database.open()) {
-      if (hasCatalog(connection)) {
+      if (hasTranslations(connection)) {
         return;
       }
       var translations = Locale.loadEntries(resourceRoot);
@@ -33,8 +33,8 @@ public final class LocaleTextCatalog {
         throw new IllegalStateException("Cannot create locale_text without original translations: " + source);
       }
       try (var tx = new WriteTxn(connection)) {
-        // A concurrent cold start may have already installed the table while we read the file.
-        if (!hasCatalog(connection)) {
+        // Another initializer may have inserted the first translations while we read the source.
+        if (!hasTranslations(connection)) {
           writeRows(connection, translations);
         }
         tx.commit();
@@ -44,9 +44,15 @@ public final class LocaleTextCatalog {
     }
   }
 
-  private static boolean hasCatalog(Connection connection) throws SQLException {
+  private static boolean hasTranslations(Connection connection) throws SQLException {
     String sql = "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='locale_text'";
     try (var check = connection.prepareStatement(sql); var row = check.executeQuery()) {
+      if (!row.next()) {
+        return false;
+      }
+    }
+    try (var query = connection.createStatement();
+        var row = query.executeQuery("SELECT 1 FROM locale_text LIMIT 1")) {
       return row.next();
     }
   }
