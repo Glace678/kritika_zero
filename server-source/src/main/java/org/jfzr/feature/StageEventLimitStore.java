@@ -12,9 +12,6 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Clock;
 import java.time.Instant;
-import java.time.LocalDate;
-import java.time.ZoneOffset;
-import java.time.temporal.WeekFields;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -34,6 +31,7 @@ public final class StageEventLimitStore {
   public static final String DEFAULT_GRADED_STAGE = StageGradedRewardStore.DEFAULT_GRADED_STAGE;
   public static final int DEFAULT_EVENT_DAILY_LIMIT = 3;
   public static final int DEFAULT_EVENT_WEEKLY_LIMIT = 10;
+  public static final long HUNTING_SESSION_TTL_MS = 30L * 60L * 1000L;
   private static final long UNRESOLVED_ACCOUNT_ID = 0L;
   private static final int END_TYPE_CLEAR = 0;
   private static final int END_TYPE_FAIL = 1;
@@ -237,7 +235,11 @@ public final class StageEventLimitStore {
   }
 
   static void handleNpcHuntingEnd(
-      P12WaveStateDao dao, int characterId, Packet packet, Map<String, Object> overrides) {
+      P12WaveStateDao dao,
+      int characterId,
+      Session clientSession,
+      Packet packet,
+      Map<String, Object> overrides) {
     byte[] body = packet == null || packet.body() == null ? new byte[0] : packet.body();
     int requestedEndType = body.length >= 4 ? P12WireDecoders.readIntAt(body, 0) : END_TYPE_CLEAR;
     if (dao == null
@@ -247,9 +249,18 @@ public final class StageEventLimitStore {
       overrides.put("EndType", END_TYPE_FAIL);
       return;
     }
+    if (requestedEndType == END_TYPE_CLEAR && !hasAuthoritativeHuntingClear(clientSession)) {
+      log.warn(
+          "[event-stage] rejected unverified hunting clear char={} stage={}",
+          characterId,
+          clientSession == null ? "" : clientSession.currentStage());
+      overrides.put("EndType", END_TYPE_FAIL);
+      return;
+    }
     long nowMs = clock.millis();
     boolean closedActive = dao.runAtomic(true, conn -> {
       ensureSchema(conn);
+      expireStaleHuntingSessions(conn, characterId, nowMs);
       String sql =
           "UPDATE g12_npc_hunting_session SET state = 'ENDED', ended_at = ? "
               + "WHERE character_id = ? AND state = 'ACTIVE'";
@@ -269,6 +280,20 @@ public final class StageEventLimitStore {
     }
   }
 
+  private static boolean hasAuthoritativeHuntingClear(Session clientSession) {
+    if (clientSession == null || clientSession.channel() == null) {
+      return true;
+    }
+    if (clientSession.villageEntry()) {
+      return false;
+    }
+    String stage = clientSession.currentStage();
+    if (stage == null || stage.isBlank()) {
+      return false;
+    }
+    return clientSession.stageRoom() != null && clientSession.stageRoom().combat().settlementDone();
+  }
+
   private static boolean tryConsumeEventEntryAtomic(
       Connection conn,
       long accountId,
@@ -277,6 +302,7 @@ public final class StageEventLimitStore {
       String today,
       String thisWeek,
       long nowMs) throws SQLException {
+    expireStaleHuntingSessions(conn, characterId, nowMs);
     LimitRule rule = loadRule(conn, stageKey);
     if (!rule.enabled()
         || !meetsCharacterLevel(conn, characterId, rule.minLevel())
@@ -358,6 +384,20 @@ public final class StageEventLimitStore {
       ps.setString(3, periodType);
       ps.setString(4, periodKey);
       ps.setLong(5, nowMs);
+      ps.executeUpdate();
+    }
+  }
+
+  private static void expireStaleHuntingSessions(Connection conn, int characterId, long nowMs)
+      throws SQLException {
+    long expireBeforeMs = nowMs - HUNTING_SESSION_TTL_MS;
+    String sql =
+        "UPDATE g12_npc_hunting_session SET state = 'EXPIRED', ended_at = ? "
+            + "WHERE character_id = ? AND state = 'ACTIVE' AND started_at <= ?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, nowMs);
+      ps.setInt(2, characterId);
+      ps.setLong(3, expireBeforeMs);
       ps.executeUpdate();
     }
   }

@@ -640,11 +640,43 @@ public final class LoopG12StageRankingEventRegression {
           }
         }
 
-        // Valid EndType=0 closes active session on online connection
+        // Unverified online EndType=0 without authoritative combat clear must be rejected
+        Map<String, Object> unverifiedEnd = dispatchAndDecode(
+            db, onlineOwner, P12CombatStageService.OP_NPC_HUNTING_END, new PacketWriter().u32(0).toByteArray());
+        check(asInt(unverifiedEnd, "EndType") == 1 && dao.loadProgressionLevel(410, "npc_hunting_clears", 0) == 0,
+            "online EndType=0 without combat clear rejected with EndType=1");
+
+        // Active session must remain intact after unverified EndType=0 attempt
+        try (Connection conn = db.open();
+            PreparedStatement ps = conn.prepareStatement(
+                "SELECT stage_key, state FROM g12_npc_hunting_session WHERE character_id = ?")) {
+          ps.setInt(1, 410);
+          try (ResultSet rs = ps.executeQuery()) {
+            check(rs.next() && "Event_Hardening".equals(rs.getString(1)) && "ACTIVE".equals(rs.getString(2)),
+                "unverified online EndType=0 keeps ACTIVE hunting session intact");
+          }
+        }
+
+        // Village scene with EndType=0 must also be rejected even if stage string is set
+        onlineOwner.currentStage("Event_Hardening");
+        onlineOwner.villageEntry(true);
+        Map<String, Object> villageEnd = dispatchAndDecode(
+            db, onlineOwner, P12CombatStageService.OP_NPC_HUNTING_END, new PacketWriter().u32(0).toByteArray());
+        check(asInt(villageEnd, "EndType") == 1 && dao.loadProgressionLevel(410, "npc_hunting_clears", 0) == 0,
+            "online EndType=0 in village rejected");
+
+        // Authoritative combat boss clear unlocks valid EndType=0 on online connection
+        onlineOwner.villageEntry(false);
+        onlineOwner.combatSector("BossSector");
+        onlineOwner.combatBossSector(true);
+        onlineOwner.stageRoom().combat().setBossSerial(7701);
+        onlineOwner.stageRoom().combat().onMonsterDeath(onlineOwner, 7701);
+        check(onlineOwner.stageRoom().combat().settlementDone(), "online boss death publishes settlementDone");
+
         Map<String, Object> validEnd = dispatchAndDecode(
             db, onlineOwner, P12CombatStageService.OP_NPC_HUNTING_END, new PacketWriter().u32(0).toByteArray());
         check(asInt(validEnd, "EndType") == 0 && dao.loadProgressionLevel(410, "npc_hunting_clears", 0) == 1,
-            "online valid EndType=0 closes active session and increments clears");
+            "online valid EndType=0 after authoritative clear closes active session and increments clears");
 
         // No active session on online connection must STILL emit explicit reply (EndType=1)
         Map<String, Object> noActiveOnline = dispatchAndDecode(
@@ -657,14 +689,91 @@ public final class LoopG12StageRankingEventRegression {
             dispatchAndDecode(db, onlineOwner, P12CombatStageService.OP_START_EVENT_STAGE, hardeningBody)
                 .get("IsValidationPass")),
             "char 410 can re-enter after closing previous active session");
+
+        // Online abort (EndType=2) without clear state still closes active session cleanly
+        onlineOwner.resetCharacterRuntimeState();
+        Map<String, Object> onlineAbort = dispatchAndDecode(
+            db, onlineOwner, P12CombatStageService.OP_NPC_HUNTING_END, new PacketWriter().u32(2).toByteArray());
+        check(asInt(onlineAbort, "EndType") == 2 && dao.loadProgressionLevel(410, "npc_hunting_clears", 0) == 1,
+            "online EndType=2 closes active session without combat clear and without incrementing clears");
       } finally {
         channel.finishAndReleaseAll();
       }
+
+      // 5. Hunting session TTL automatic expiration and stale lock recovery
+      verifyHuntingSessionTtlCleanup(db, dao, fixedNow);
 
       // 1b & 1c. Isolated offline DB without game_character (negative namespace) + SQL error fail-closed
       verifyOfflineAndSqlFailureAccountIsolation(fixedNow);
     } finally {
       StageEventLimitStore.resetClock();
+    }
+  }
+
+  private static void verifyHuntingSessionTtlCleanup(
+      Database db, P12WaveStateDao dao, Instant baseTime) throws Exception {
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute(
+          "INSERT OR REPLACE INTO game_character(id, account_id, level) "
+              + "VALUES (411, 9011, 50), (412, 9012, 50)");
+    }
+    StageEventLimitStore.configureStageLimitRule(dao, "Event_TtlCheck", 5, 10, true, 1);
+    byte[] ttlBody = RoleListBuilder.wstr("Event_TtlCheck");
+
+    Session ttlReenter = makeSession(411, 9011L, 4110, "TtlReenter");
+    Session ttlEndCheck = makeSession(412, 9012L, 4120, "TtlEndCheck");
+
+    StageEventLimitStore.useClock(Clock.fixed(baseTime, ZoneOffset.UTC));
+    check(Boolean.TRUE.equals(
+        dispatchAndDecode(db, ttlReenter, P12CombatStageService.OP_START_EVENT_STAGE, ttlBody)
+            .get("IsValidationPass")),
+        "ttl char 411 starts active hunting session");
+    check(Boolean.TRUE.equals(
+        dispatchAndDecode(db, ttlEndCheck, P12CombatStageService.OP_START_EVENT_STAGE, ttlBody)
+            .get("IsValidationPass")),
+        "ttl char 412 starts active hunting session");
+
+    // 1ms before TTL expires: duplicate 0x81A0 must still be blocked without deducting quota
+    Instant justBeforeExpiry = baseTime.plusMillis(StageEventLimitStore.HUNTING_SESSION_TTL_MS - 1L);
+    StageEventLimitStore.useClock(Clock.fixed(justBeforeExpiry, ZoneOffset.UTC));
+    check(Boolean.FALSE.equals(
+        dispatchAndDecode(db, ttlReenter, P12CombatStageService.OP_START_EVENT_STAGE, ttlBody)
+            .get("IsValidationPass")),
+        "active hunting session still blocks 0x81A0 1ms before TTL");
+    check(Integer.valueOf(1).equals(
+        StageEventLimitStore.listAccountLimits(dao, 9011L, justBeforeExpiry).dailyUsed().get("Event_TtlCheck")),
+        "pre-TTL active-session rejection does not deduct quota");
+
+    // At TTL boundary: stale ACTIVE session auto-expires on 0x81A0 and allows re-entry
+    Instant atExpiry = baseTime.plusMillis(StageEventLimitStore.HUNTING_SESSION_TTL_MS);
+    StageEventLimitStore.useClock(Clock.fixed(atExpiry, ZoneOffset.UTC));
+    check(Boolean.TRUE.equals(
+        dispatchAndDecode(db, ttlReenter, P12CombatStageService.OP_START_EVENT_STAGE, ttlBody)
+            .get("IsValidationPass")),
+        "expired hunting session auto-cleans on 0x81A0 and unlocks re-entry");
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement(
+            "SELECT state, started_at FROM g12_npc_hunting_session WHERE character_id = ?")) {
+      ps.setInt(1, 411);
+      try (ResultSet rs = ps.executeQuery()) {
+        check(rs.next() && "ACTIVE".equals(rs.getString(1)) && rs.getLong(2) == atExpiry.toEpochMilli(),
+            "re-entry after TTL records fresh ACTIVE session started_at");
+      }
+    }
+
+    // At TTL boundary: 0xEB76 on expired session must reject and transition row to EXPIRED
+    Map<String, Object> expiredEnd = dispatchAndDecode(
+        db, ttlEndCheck, P12CombatStageService.OP_NPC_HUNTING_END, new PacketWriter().u32(0).toByteArray());
+    check(asInt(expiredEnd, "EndType") == 1 && dao.loadProgressionLevel(412, "npc_hunting_clears", 0) == 0,
+        "0xEB76 rejects expired hunting session without incrementing clears");
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement(
+            "SELECT state, ended_at FROM g12_npc_hunting_session WHERE character_id = ?")) {
+      ps.setInt(1, 412);
+      try (ResultSet rs = ps.executeQuery()) {
+        check(rs.next() && "EXPIRED".equals(rs.getString(1)) && rs.getLong(2) == atExpiry.toEpochMilli(),
+            "0xEB76 transitions expired session to EXPIRED with ended_at=nowMs");
+      }
     }
   }
 
