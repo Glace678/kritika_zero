@@ -195,9 +195,7 @@ public final class LocalizeImporter {
                     + fillPipedKey
                     + " = ? WHERE "
                     + inputFillPipedKey
-                    + " = ? AND "
-                    + fillPipedKey
-                    + " IS NULL");
+                    + " = ?");
         Statement currentStatement = connection.createStatement();
         ResultSet currentRows =
             currentStatement.executeQuery(
