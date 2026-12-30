@@ -28,6 +28,16 @@ final class TowerSettlement {
 
   static void prepare(
       GameContext ctx, Session clientSession, String id, List<Reward> items, int level) {
+    prepare(ctx, clientSession, id, items, level, clientSession.dungeonDifficulty());
+  }
+
+  static void prepare(
+      GameContext ctx,
+      Session clientSession,
+      String id,
+      List<Reward> items,
+      int level,
+      int difficultyTier) {
     if (items == null
         || items.isEmpty()
         || items.size() > 16
@@ -39,6 +49,9 @@ final class TowerSettlement {
     }
 
     var db = ctx.database();
+    Path resourceRoot = Path.of(ctx.config().effectiveResourceRoot());
+    int clearedTier = difficultyTier > 0 ? difficultyTier : Math.max(1, clientSession.dungeonDifficulty());
+    int nextUnlockedDifficulty = nextUnlockedDifficulty(resourceRoot, clearedTier);
     String difficulty = ctx.stageLicenses().difficulty(clientSession.dungeonDifficulty());
     long elapsed =
         clientSession.dungeonRunStartedAtMillis() > 0
@@ -50,7 +63,7 @@ final class TowerSettlement {
                 .stageRoom()
                 .metrics()
                 .snapshot(
-                    RunMetrics.Weights.load(Path.of(ctx.config().effectiveResourceRoot())),
+                    RunMetrics.Weights.load(resourceRoot),
                     elapsed,
                     org.jfzr.balance.SoloLootPolicy.difficulty(difficulty))
             : null;
@@ -58,7 +71,18 @@ final class TowerSettlement {
     int owner = clientSession.characterId();
     String run = clientSession.dungeonRunId();
     final int cards = 4;
-    prepareTransaction(db, owner, run, difficulty, rank, id, level, items, cards, metrics);
+    prepareTransaction(
+        db, owner, run, difficulty, rank, id, level, items, cards, metrics, nextUnlockedDifficulty);
+  }
+
+  private static int nextUnlockedDifficulty(Path resourceRoot, int clearedTier) {
+    NavigableSet<Integer> configured = ChaosTowerPlanFiles.validDifficulties(resourceRoot);
+    if (!configured.isEmpty()) {
+      Integer next = configured.higher(clearedTier);
+      return next != null ? next : configured.last();
+    }
+    int maxCap = org.jfzr.feature.StageLobbyStateStore.MAX_CHAOS_DIFFICULTY;
+    return Math.clamp(Math.max(1, clearedTier) + 1, 1, maxCap);
   }
 
   private static void prepareTransaction(
@@ -71,13 +95,26 @@ final class TowerSettlement {
       int level,
       List<Reward> items,
       int cards,
-      RunMetrics.Snapshot metrics) {
+      RunMetrics.Snapshot metrics,
+      int nextUnlockedDifficulty) {
     try (Connection connection = db.open();
         Statement tx = connection.createStatement()) {
       tx.execute("PRAGMA busy_timeout=5000");
       tx.execute("BEGIN IMMEDIATE");
       persistEarnedRun(
-          db, connection, tx, owner, run, difficulty, rank, id, level, items, cards, metrics);
+          db,
+          connection,
+          tx,
+          owner,
+          run,
+          difficulty,
+          rank,
+          id,
+          level,
+          items,
+          cards,
+          metrics,
+          nextUnlockedDifficulty);
     } catch (SQLException ex) {
       throw new IllegalStateException("Cannot prepare tower settlement", ex);
     }
@@ -95,7 +132,8 @@ final class TowerSettlement {
       int level,
       List<Reward> items,
       int cards,
-      RunMetrics.Snapshot metrics)
+      RunMetrics.Snapshot metrics,
+      int nextUnlockedDifficulty)
       throws SQLException {
     try {
       if (commitExistingRun(connection, tx, owner, run, difficulty, id)) {
@@ -107,10 +145,43 @@ final class TowerSettlement {
       recordPerformance(connection, owner, run, metrics);
       insertRewards(connection, owner, run, items, cards);
       requirePreparedRows(connection, owner, run, items.size() * cards, metrics != null);
+      advanceDifficultyUnlock(connection, owner, nextUnlockedDifficulty);
       tx.execute("COMMIT");
     } catch (SQLException | RuntimeException | Error ex) {
       rollback(tx, ex);
       throw ex;
+    }
+  }
+
+  private static void advanceDifficultyUnlock(
+      Connection connection, int owner, int nextUnlockedDifficulty) throws SQLException {
+    if (owner <= 0 || nextUnlockedDifficulty <= 0) {
+      return;
+    }
+    try (Statement ddl = connection.createStatement()) {
+      ddl.execute(
+          "CREATE TABLE IF NOT EXISTS p12_progression_state ("
+              + "character_id INTEGER NOT NULL,"
+              + "state_key TEXT NOT NULL,"
+              + "state_value TEXT NOT NULL DEFAULT '',"
+              + "level_value INTEGER NOT NULL DEFAULT 0,"
+              + "updated_at INTEGER NOT NULL,"
+              + "PRIMARY KEY (character_id, state_key))");
+    }
+    String sql =
+        "INSERT INTO p12_progression_state "
+            + "(character_id, state_key, state_value, level_value, updated_at) "
+            + "VALUES (?, 'chaos_tower_max_difficulty', ?, ?, ?) "
+            + "ON CONFLICT(character_id, state_key) DO UPDATE SET "
+            + "level_value = MAX(level_value, excluded.level_value), "
+            + "state_value = CAST(MAX(level_value, excluded.level_value) AS TEXT), "
+            + "updated_at = excluded.updated_at";
+    try (PreparedStatement ps = connection.prepareStatement(sql)) {
+      ps.setInt(1, owner);
+      ps.setString(2, Integer.toString(nextUnlockedDifficulty));
+      ps.setInt(3, nextUnlockedDifficulty);
+      ps.setLong(4, System.currentTimeMillis());
+      ps.executeUpdate();
     }
   }
 

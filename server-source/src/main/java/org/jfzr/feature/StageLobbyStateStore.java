@@ -15,15 +15,20 @@ import java.util.Locale;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.NavigableSet;
 import java.util.concurrent.ConcurrentHashMap;
+import org.jfzr.combat.ChaosTowerPlanFiles;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.session.Session;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 public final class StageLobbyStateStore {
+  private static final Logger log = LoggerFactory.getLogger(StageLobbyStateStore.class);
   public static final int MAX_CHAOS_DIFFICULTY = 10;
   public static final long MAX_VALID_VILLAGE_DPS = 10_000_000_000L;
   private static final SecureRandom DICE_RNG = new SecureRandom();
@@ -267,11 +272,23 @@ public final class StageLobbyStateStore {
       return;
     }
     int difficulty = P12WireDecoders.readIntAt(packet.body(), 0);
-    if (difficulty < 1 || difficulty > MAX_CHAOS_DIFFICULTY) {
+    NavigableSet<Integer> configured = ChaosTowerPlanFiles.validDifficulties();
+    int minDifficulty = configured.isEmpty() ? 1 : configured.first();
+    int maxDifficulty = configured.isEmpty() ? MAX_CHAOS_DIFFICULTY : configured.last();
+    if (configured.isEmpty()) {
+      log.warn(
+          "[chaos-tower] Using fallback difficulty range [1..{}] because ChaosTowerInfo_CN.xml is unavailable",
+          MAX_CHAOS_DIFFICULTY);
+      if (difficulty < 1 || difficulty > MAX_CHAOS_DIFFICULTY) {
+        return;
+      }
+    } else if (!configured.contains(difficulty)) {
       return;
     }
-    int maxUnlocked = dao.loadProgressionLevel(characterId, "chaos_tower_max_difficulty", MAX_CHAOS_DIFFICULTY);
-    int clampedCap = Math.clamp(maxUnlocked <= 0 ? 1 : maxUnlocked, 1, MAX_CHAOS_DIFFICULTY);
+    int maxUnlocked =
+        dao.loadProgressionLevel(characterId, "chaos_tower_max_difficulty", minDifficulty);
+    int clampedCap =
+        Math.clamp(maxUnlocked <= 0 ? minDifficulty : maxUnlocked, minDifficulty, maxDifficulty);
     if (difficulty > clampedCap) {
       return;
     }
